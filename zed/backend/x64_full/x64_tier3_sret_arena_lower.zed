@@ -1,0 +1,487 @@
+//! Additive x86-64 native lowering for Tier-3 `sret` (`s1_tier3_sret_slot` / `-20`) and frame bump-arena
+//! (`s1_tier3_arena_{mark,alloc,rewind}` / `-21..-23`) emitting ZERO C runtime calls (`PortCaps = []`).
+//! Enforces `@cryptosafe`, 16B alignment, 4 KiB stack-probe safety, and strict pointer-kind separation.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, fits_i32, gi, patch_i32, si};
+import decode.{decode_stream};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import lower.{RELOC, UnitImage};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import x64_abi_consts.{ABI, abi_reg_valid};
+import x64_peephole.{PeepDecStream, PeepPinInfo, peep_build_pin_info, peep_decode_with_pcs};
+
+T3_SYM_SRET_SLOT = -20;
+
+T3_SYM_ARENA_MARK = -21;
+
+T3_SYM_ARENA_ALLOC = -22;
+
+T3_SYM_ARENA_REWIND = -23;
+
+T3_KIND_SRET_SLOT = 1;
+
+T3_KIND_ARENA_MARK = 2;
+
+T3_KIND_ARENA_ALLOC = 3;
+
+T3_KIND_ARENA_REWIND = 4;
+
+struct Tier3LowerCfg { max_arena: int, def_sret: int, allow_dyn: bool }
+
+struct Tier3LowerStats {
+    sret: int,
+    marks: int,
+    alloc_const: int,
+    alloc_dyn: int,
+    rewinds: int,
+    extra_sret: int,
+    probes: int,
+    skip_cs: int,
+    ptr_viol: int,
+    reverted: int,
+}
+
+local struct SretPlan { ok: bool, offs: [int], new_sub: int, extra: int }
+
+local struct LowerAcc {
+    b: [int],
+    npc: [int],
+    rels: ([int], [int], [int], [int]),
+    ib: [(int, int, int)],
+    st: Tier3LowerStats,
+    fl: (bool, bool),
+}
+
+tier3_lower_default_cfg() -> Tier3LowerCfg = Tier3LowerCfg(max_arena: 65536, def_sret: 128, allow_dyn: true);
+
+tier3_lower_stats_zero() -> Tier3LowerStats = Tier3LowerStats(
+    sret: 0,
+    marks: 0,
+    alloc_const: 0,
+    alloc_dyn: 0,
+    rewinds: 0,
+    extra_sret: 0,
+    probes: 0,
+    skip_cs: 0,
+    ptr_viol: 0,
+    reverted: 0,
+);
+
+tier3_total_lowered(st: Tier3LowerStats) -> int = st.sret
+    + st.marks
+    + st.alloc_const
+    + st.alloc_dyn
+    + st.rewinds;
+
+align16_bytes(n: int) -> int = if n <= 0 then 0 else (n + 15) div 16 * 16;
+
+classify_tier3_sym_name(nm: Utf8String) -> int = if nm == "s1_tier3_sret_slot" {
+    T3_KIND_SRET_SLOT
+} else if nm == "s1_tier3_arena_mark" { T3_KIND_ARENA_MARK } else if nm == "s1_tier3_arena_alloc" {
+    T3_KIND_ARENA_ALLOC
+} else if nm == "s1_tier3_arena_rewind" { T3_KIND_ARENA_REWIND } else { 0 };
+
+classify_tier3_sym_id(sym: int, fc: int, exts: [Utf8String]) -> int = if sym == T3_SYM_SRET_SLOT {
+    T3_KIND_SRET_SLOT
+} else if sym == T3_SYM_ARENA_MARK { T3_KIND_ARENA_MARK } else if sym == T3_SYM_ARENA_ALLOC {
+    T3_KIND_ARENA_ALLOC
+} else if sym == T3_SYM_ARENA_REWIND { T3_KIND_ARENA_REWIND } else if sym >= fc && sym - fc < exts.len {
+    classify_tier3_sym_name(exts[sym - fc])
+} else { 0 };
+
+is_rc_runtime_name(nm: Utf8String) -> bool = nm.len > 0
+    && ("|s1_rc_dup|s1_rc_drop|s1_rc_dup_tagged|s1_rc_drop_tagged|"
+        ++ "s1_rc_dup_taglist|s1_rc_drop_taglist|s1_int_dup|s1_int_drop|").contains("|" ++ nm ++ "|");
+
+local is_gp(r: int) -> bool = abi_reg_valid(r) && r != REG[#rsp] && r != REG[#rbp];
+
+local jcc0(cc: int) -> X64Inst = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0);
+
+local jmp0() -> X64Inst = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0);
+
+local fin_b(p: ([int], bool)) -> [int] | #encodeErr = if p[1] then p[0] else #encodeErr;
+
+local enc_ok(b: [int], ok: bool, i: X64Inst) -> ([int], bool) = if !ok { (b, false) } else {
+    match encode_inst_into(b, i) { #invalidInst -> (b, false), nb -> (nb, true) }
+};
+
+local enc_seq_ok(b: [int], ok: bool, xs: [X64Inst]) -> ([int], bool) = loop k {
+    initial .p = (b, ok);
+    while k < xs.len && p[1];
+    p' = enc_ok(p[0], p[1], xs[k]);
+}.p;
+
+local unwrap_b(r: [int] | #encodeErr) -> ([int], bool) = match r {
+    #encodeErr -> ([], false),
+    bs -> (bs, true),
+};
+
+local unwrap_bp(r: ([int], int) | #encodeErr) -> ([int], int, bool) = match r {
+    #encodeErr -> ([], 0, false),
+    (bs, pr) -> (bs, pr, true),
+};
+
+reserve_sret_slot(cur_f: int, sz: int) -> (int, int) | #err = if cur_f < 0 || sz <= 0 || sz > 4096 {
+    #err
+} else {
+    nxt = align16_bytes(cur_f) + align16_bytes(sz);
+    if !fits_i32(-nxt) then #err else (nxt, nxt)
+};
+
+local emit_probed_sub_rsp(buf: [int], bytes: int) -> ([int], int, bool) {
+    pg = 4096;
+    if bytes <= 0 { (buf, 0, true) } else if bytes <= pg {
+        (b1, ok) = enc_ok(buf, true, inst_ri(OP[#sub_ri], REG[#rsp], bytes));
+        (b1, 0, ok)
+    } else {
+        st = loop {
+            initial .p = (buf, bytes, 0, true);
+            while p[1] > pg && p[3];
+            (nb, nok) = enc_seq_ok(
+                p[0],
+                true,
+                [inst_ri(OP[#sub_ri], REG[#rsp], pg), inst_mem(OP[#load_mem], REG[#r11], REG[#rsp], 0)],
+            );
+            p' = (nb, p[1] - pg, p[2] + 1, nok);
+        }.p;
+        (b2, ok2) = enc_ok(st[0], st[3], inst_ri(OP[#sub_ri], REG[#rsp], st[1]));
+        (b2, st[2], ok2)
+    }
+}
+
+emit_tier3_sret_slot(dst: int, rbp_off: int) -> [int] | #encodeErr = fin_b(
+    enc_ok(
+        [],
+        is_gp(dst) && rbp_off > 0 && rbp_off mod 16 == 0 && fits_i32(-rbp_off),
+        inst_mem(OP[#lea_mem], dst, REG[#rbp], -rbp_off),
+    ),
+);
+
+emit_tier3_arena_mark(dst: int) -> [int] | #encodeErr = fin_b(
+    enc_ok([], is_gp(dst), inst_rr(OP[#mov_rr], dst, REG[#rsp])),
+);
+
+emit_tier3_arena_rewind(mark: int) -> [int] | #encodeErr = fin_b(
+    enc_ok([], is_gp(mark), inst_rr(OP[#mov_rr], REG[#rsp], mark)),
+);
+
+emit_tier3_arena_alloc_const(dst: int, n: int, max_b: int) -> ([int], int) | #encodeErr {
+    if !is_gp(dst) || max_b <= 0 || n < 0 || n > max_b { #encodeErr } else {
+        (b1, pr, ok1) = emit_probed_sub_rsp([], align16_bytes(n));
+        (b2, ok2) = enc_ok(b1, ok1, inst_rr(OP[#mov_rr], dst, REG[#rsp]));
+        if ok2 then (b2, pr) else #encodeErr
+    }
+}
+
+local emit_dyn_probe_loop(b: [int], ok: bool) -> ([int], bool) {
+    (lp, pg) = (b.len, 4096);
+    (b1, ok1) = enc_seq_ok(b, ok, [inst_ri(OP[#cmp_ri], REG[#r10], pg), jcc0(CC[#be])]);
+    (jp, jn) = (b1.len - 4, b1.len);
+    (b2, ok2) = enc_seq_ok(
+        b1,
+        ok1,
+        [
+            inst_ri(OP[#sub_ri], REG[#rsp], pg),
+            inst_mem(OP[#load_mem], REG[#r11], REG[#rsp], 0),
+            inst_ri(OP[#sub_ri], REG[#r10], pg),
+            jmp0(),
+        ],
+    );
+    if !ok2 then (b2, false) else (patch_i32(patch_i32(b2, b2.len - 4, lp - b2.len), jp, b2.len - jn), true)
+}
+
+/// Emits dynamic-size `arena_alloc(sz_reg)`: unsigned bounded-size guard (`cmp + ja -> ud2`), 16-byte
+/// alignment (`add 15; and -16`), 4 KiB stack-probe loop when `max_b > 4096`, `sub rsp, r10`, and
+/// `mov dst, rsp`, with ZERO runtime calls.
+emit_tier3_arena_alloc_dyn(dst: int, sz_reg: int, max_b: int) -> ([int], int) | #encodeErr {
+    ok0 = is_gp(dst) && is_gp(sz_reg) && max_b > 0 && fits_i32(max_b);
+    (b0, ok1) = if sz_reg == REG[#r10] then ([], ok0) else enc_ok(
+        [],
+        ok0,
+        inst_rr(OP[#mov_rr], REG[#r10], sz_reg),
+    );
+    (b1, ok2) = enc_seq_ok(b0, ok1, [inst_ri(OP[#cmp_ri], REG[#r10], max_b), jcc0(CC[#a])]);
+    (ja_p, ja_n) = (b1.len - 4, b1.len);
+    (b2, ok3) = enc_seq_ok(
+        b1,
+        ok2,
+        [inst_ri(OP[#add_ri], REG[#r10], 15), inst_ri(OP[#and_ri], REG[#r10], -16)],
+    );
+    (b3, ok4, pr) = if max_b > 4096 {
+        (bx, ox) = emit_dyn_probe_loop(b2, ok3);
+        (bx, ox, 1)
+    } else { (b2, ok3, 0) };
+    (b4, ok5) = enc_seq_ok(
+        b3,
+        ok4,
+        [inst_rr(OP[#sub_rr], REG[#rsp], REG[#r10]), inst_rr(OP[#mov_rr], dst, REG[#rsp]), jmp0()],
+    );
+    (jp, jn, trp) = (b4.len - 4, b4.len, b4.len);
+    (b5, ok6) = enc_ok(b4, ok5, inst_zero(OP[#ud2]));
+    if !ok6 then #encodeErr else (patch_i32(patch_i32(b5, ja_p, trp - ja_n), jp, b5.len - jn), pr)
+}
+
+local prop_t3_ptrs(f: IrFunc, seed: [int]) -> [int] = loop pass {
+    initial .p = (seed, true);
+    while pass < f.ops.len && p[1];
+    p' = loop i {
+        initial .q = (p[0], false);
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if gi(q[0], i, 0) == 0 && (op == IR[#add] || op == IR[#sub] || op == IR[#select]) {
+            (u, v) = if op == IR[#select] then (gi(f.a1, i, -1), gi(f.a2, i, -1)) else (
+                gi(f.a0, i, -1),
+                gi(f.a1, i, -1),
+            );
+            k0 = if gi(q[0], u, 0) >= 2 then gi(q[0], u, 0) else gi(q[0], v, 0);
+            if k0 >= 2 {
+                q' = (si(q[0], i, k0), true);
+            };
+        };
+    }.q;
+}.p[0];
+
+verify_tier3_ptr_sep_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> bool {
+    n = f.ops.len;
+    if n == 0 {
+        return true;
+    };
+    if !(ir_validate(f) is [int]) {
+        return false;
+    };
+    seed = loop i {
+        initial .pk = fill_ints(n, 0);
+        while i < n;
+        kd = if gi(f.ops, i, -1) == IR[#call] then classify_tier3_sym_id(gi(f.a0, i, -1), fc, exts) else 0;
+        if kd == T3_KIND_SRET_SLOT || kd == T3_KIND_ARENA_ALLOC {
+            pk' = si(pk, i, if kd == T3_KIND_SRET_SLOT then 2 else 3);
+        };
+    }.pk;
+    pk = prop_t3_ptrs(f, seed);
+    loop i {
+        initial .ok = true;
+        while i < n && ok;
+        (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        im = gi(f.imm, i, 0);
+        if gi(f.secret, i, 0) != 0 && (gi(pk, i, 0) >= 2 || gi(pk, a0, 0) >= 2) {
+            ok' = false;
+        } else if (op == IR[#ret] || op == IR[#ret_word])
+            && (gi(pk, a0, 0) >= 2 || op == IR[#ret_word] && gi(pk, a1, 0) >= 2) {
+            ok' = false;
+        } else if op == IR[#store_i64] && gi(pk, a1, 0) >= 2 && gi(pk, a0, 0) < 2 {
+            ok' = false;
+        } else if op == IR[#call] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            rc_im = im == IR_RC_DUP_INLINE || im == IR_RC_DROP_INLINE || im == IR_INT_RC_GUARD;
+            nm = if a0 >= fc && a0 - fc < exts.len then exts[a0 - fc] else "";
+            if op != IR[#call] || rc_im || is_rc_runtime_name(nm) {
+                ok' = loop c {
+                    initial .cok = true;
+                    while c < a2 && cok;
+                    cok' = gi(pk, gi(f.call_args, a1 + c, -1), 0) < 2;
+                }.cok;
+            };
+        };
+    }.ok
+}
+
+local imm_into_rdi(ds: PeepDecStream, k: int) -> (bool, int) = if k <= 0 { (false, 0) } else {
+    p = ds.insts[k - 1];
+    if (p.op == OP[#mov_ri32] || p.op == OP[#movabs]) && p.dst == REG[#rdi] then (true, p.imm) else (false, 0)
+};
+
+local plan_sret(
+    u: UnitImage,
+    ds: PeepDecStream,
+    pi: PeepPinInfo,
+    fc: int,
+    exts: [Utf8String],
+    cfg: Tier3LowerCfg,
+) -> SretPlan {
+    m = ds.insts.len;
+    st = loop k {
+        initial .p = (fill_ints(m, 0), align16_bytes(u.callee_count * 8 + u.sub_rsp), 0, true);
+        while k < m && p[3];
+        ri = gi(pi.rel_inst, k, -1);
+        if ds.insts[k].op == OP[#call_rel32]
+            && ri >= 0
+            && classify_tier3_sym_id(gi(u.reloc_syms, ri, 0), fc, exts) == T3_KIND_SRET_SLOT {
+            (hc, w) = imm_into_rdi(ds, k);
+            sz = if hc then if w <= 0 || w > 16 then -1 else w * 8 else cfg.def_sret;
+            match reserve_sret_slot(p[1], sz) {
+                #err -> {
+                    p' = (p[0], p[1], p[2], false);
+                },
+                (off, nf) -> {
+                    p' = (si(p[0], k, off), nf, p[2] + (nf - p[1]), true);
+                },
+            };
+        };
+    }.p;
+    SretPlan(ok: st[3], offs: st[0], new_sub: align16_bytes(u.sub_rsp + st[2]), extra: st[2])
+}
+
+local emit_t3_site(
+    kd: int,
+    ds: PeepDecStream,
+    k: int,
+    sp: SretPlan,
+    cfg: Tier3LowerCfg,
+    st: Tier3LowerStats,
+) -> ([int], Tier3LowerStats, bool) = if kd == T3_KIND_SRET_SLOT {
+    (bs, ok) = unwrap_b(emit_tier3_sret_slot(REG[#rax], gi(sp.offs, k, 0)));
+    (bs, st with { sret = st.sret + 1 }, ok)
+} else if kd == T3_KIND_ARENA_MARK {
+    (bs, ok) = unwrap_b(emit_tier3_arena_mark(REG[#rax]));
+    (bs, st with { marks = st.marks + 1 }, ok)
+} else if kd == T3_KIND_ARENA_REWIND {
+    (bs, ok) = unwrap_b(emit_tier3_arena_rewind(REG[#rdi]));
+    (bs, st with { rewinds = st.rewinds + 1 }, ok)
+} else {
+    (hc, imm_n) = imm_into_rdi(ds, k);
+    if hc {
+        (bs, pr, ok) = unwrap_bp(emit_tier3_arena_alloc_const(REG[#rax], imm_n, cfg.max_arena));
+        (bs, st with { alloc_const = st.alloc_const + 1, probes = st.probes + pr }, ok)
+    } else if !cfg.allow_dyn { ([], st, false) } else {
+        (bs, pr, ok) = unwrap_bp(emit_tier3_arena_alloc_dyn(REG[#rax], REG[#rdi], cfg.max_arena));
+        (bs, st with { alloc_dyn = st.alloc_dyn + 1, probes = st.probes + pr }, ok)
+    }
+};
+
+local struct LowerCtx {
+    u: UnitImage,
+    ds: PeepDecStream,
+    pi: PeepPinInfo,
+    sp: SretPlan,
+    env: (int, [Utf8String], Tier3LowerCfg),
+}
+
+local step_lower(c: LowerCtx, acc: LowerAcc, k: int) -> LowerAcc {
+    inst = c.ds.insts[k];
+    off0 = acc.b.len;
+    a0 = acc with { npc = si(acc.npc, k, off0) };
+    ri = gi(c.pi.rel_inst, k, -1);
+    kd = if inst.op == OP[#call_rel32] && ri >= 0 {
+        classify_tier3_sym_id(gi(c.u.reloc_syms, ri, 0), c.env[0], c.env[1])
+    } else { 0 };
+    need = c.sp.extra > 0;
+    if kd != 0 {
+        (bs, st1, ok1) = emit_t3_site(kd, c.ds, k, c.sp, c.env[2], a0.st);
+        if !ok1 then a0 with { fl = (false, a0.fl[1]) } else a0 with { b = append_ints(a0.b, bs), st = st1 }
+    } else if need
+        && !a0.fl[1]
+        && inst.op == OP[#sub_ri]
+        && inst.dst == REG[#rsp]
+        && inst.imm == c.u.sub_rsp {
+        (b1, pr, ok1) = emit_probed_sub_rsp(a0.b, c.sp.new_sub);
+        a0 with { b = b1, fl = (ok1, ok1), st = a0.st with { probes = a0.st.probes + pr } }
+    } else if need && inst.op == OP[#add_ri] && inst.dst == REG[#rsp] && inst.imm == c.u.sub_rsp {
+        (b1, ok1) = enc_ok(a0.b, true, inst_ri(OP[#add_ri], REG[#rsp], c.sp.new_sub));
+        a0 with { b = b1, fl = (ok1, a0.fl[1]) }
+    } else {
+        (b1, ok1) = enc_ok(a0.b, true, inst);
+        ins = need
+            && c.u.sub_rsp == 0
+            && !a0.fl[1]
+            && inst.op == OP[#mov_rr]
+            && inst.dst == REG[#rbp]
+            && inst.src == REG[#rsp];
+        (b2, _, ok2) = if ins && ok1 then emit_probed_sub_rsp(b1, c.sp.new_sub) else (b1, 0, ok1);
+        tgt = gi(c.pi.inline_tgt, k, -1);
+        ib1 = if tgt >= 0 && ri < 0 then a0.ib.push((b1.len - 4, tgt, k + 1)) else a0.ib;
+        (ro, rk, rs, ra) = a0.rels;
+        rels1 = if ri < 0 then a0.rels else (
+            ro.push(off0 + gi(c.pi.rel_delta, ri, 0)),
+            rk.push(gi(c.u.reloc_kinds, ri, RELOC[#plt32])),
+            rs.push(gi(c.u.reloc_syms, ri, 0)),
+            ra.push(gi(c.u.reloc_addends, ri, ABI[#reloc_pc32_addend])),
+        );
+        a0 with { b = b2, fl = (ok2, a0.fl[1] || ins && ok2), ib = ib1, rels = rels1 }
+    }
+}
+
+x64_lower_tier3_sret_arena_unit_cfg(u: UnitImage, fc: int, exts: [Utf8String], cfg: Tier3LowerCfg) -> (
+    UnitImage,
+    Tier3LowerStats,
+) {
+    z = tier3_lower_stats_zero();
+    rn = u.reloc_offs.len;
+    bad_m = u.code.len == 0 || rn != u.reloc_kinds.len || rn != u.reloc_syms.len || rn != u.reloc_addends.len;
+    if u.cryptosafe { (u, z with { skip_cs = 1 }) } else if bad_m { (u, z with { reverted = 1 }) } else {
+        ds = peep_decode_with_pcs(u.code);
+        pi = if ds.ok then peep_build_pin_info(ds, [], [], u.reloc_offs) else peep_build_pin_info(
+            ds,
+            [],
+            [],
+            [-1],
+        );
+        sp = if ds.ok && pi.ok then plan_sret(u, ds, pi, fc, exts, cfg) else SretPlan(
+            ok: false,
+            offs: [],
+            new_sub: u.sub_rsp,
+            extra: 0,
+        );
+        if !ds.ok || !pi.ok || !sp.ok { (u, z with { reverted = 1 }) } else {
+            m = ds.insts.len;
+            ctx = LowerCtx(u:, ds:, pi:, sp:, env: (fc, exts, cfg));
+            fin = loop k {
+                initial .a = LowerAcc(
+                    b: [],
+                    npc: fill_ints(m + 1, 0),
+                    rels: ([], [], [], []),
+                    ib: [],
+                    st: z,
+                    fl: (true, false),
+                );
+                while k < m && a.fl[0];
+                a' = step_lower(ctx, a, k);
+            }.a;
+            npc_f = si(fin.npc, m, fin.b.len);
+            if !fin.fl[0] { (u, z with { reverted = 1 }) } else if tier3_total_lowered(fin.st) == 0 {
+                (u, z)
+            } else {
+                b_fin = loop j {
+                    initial .cur = fin.b;
+                    while j < fin.ib.len;
+                    (bo, bt, bn) = fin.ib[j];
+                    cur' = patch_i32(cur, bo, gi(npc_f, bt, 0) - gi(npc_f, bn, 0));
+                }.cur;
+                (ro, rk, rs, ra) = fin.rels;
+                if !(decode_stream(b_fin) is [X64Inst]) { (u, z with { reverted = 1 }) } else {
+                    (
+                        u with {
+                            code = b_fin,
+                            reloc_offs = ro,
+                            reloc_kinds = rk,
+                            reloc_syms = rs,
+                            reloc_addends = ra,
+                            sub_rsp = sp.new_sub,
+                        },
+                        fin.st with { extra_sret = sp.extra },
+                    )
+                }
+            }
+        }
+    }
+}
+
+x64_lower_tier3_sret_arena_unit(u: UnitImage, fc: int, exts: [Utf8String]) -> (
+    UnitImage,
+    Tier3LowerStats,
+) = x64_lower_tier3_sret_arena_unit_cfg(u, fc, exts, tier3_lower_default_cfg());
+
+x64_lower_tier3_sret_arena_checked(
+    fn: IrFunc,
+    u: UnitImage,
+    fc: int,
+    exts: [Utf8String],
+    cfg: Tier3LowerCfg,
+) -> (UnitImage, Tier3LowerStats) = if fn.cryptosafe || u.cryptosafe {
+    (u, tier3_lower_stats_zero() with { skip_cs = 1 })
+} else if !verify_tier3_ptr_sep_fn(fn, fc, exts) {
+    (u, tier3_lower_stats_zero() with { ptr_viol = 1, reverted = 1 })
+} else { x64_lower_tier3_sret_arena_unit_cfg(u, fc, exts, cfg) };
