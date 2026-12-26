@@ -1,0 +1,663 @@
+//! Mamba Selective State-Space Model (SSM) Associative Blelloch Scan + SiLU Gating Benchmark (Pure Zed).
+//!
+//! 2-layer Mamba selective SSM forward pass over power-of-2 sequences (T=256) with pre-RMSNorm, expanded
+//! input projection (D_MODEL=64 -> x, z in R^{D_INNER=128}), causal depthwise 1D conv (K=4)
+//! + SiLU, low-rank delta projection (DT_RANK=8) + softplus, B/C projections (D_STATE=16), ZOH
+//!   discretization, associative Blelloch parallel-prefix scan (up-sweep + down-sweep) on the affine
+//!   semigroup, SiLU(z) output gating, output projection + residual, final RMSNorm, and bit-exact IEEE-754
+//!   f64 parity with C99 (`PortCaps = []`, scalar `local` constants only).
+
+PortCaps = [];
+
+local N_LAYERS: int = 2;
+
+local D_MODEL: int = 64;
+
+local D_INNER: int = 128;
+
+local D_CONV: int = 4;
+
+local DT_RANK: int = 8;
+
+local D_STATE: int = 16;
+
+local SEQ_LEN: int = 256;
+
+local SEQS_PER_SCALE: int = 2;
+
+local L_GAMMA: int = 0;
+
+local L_WX: int = 64;
+
+local L_WZ: int = 8256;
+
+local L_WCONV: int = 16448;
+
+local L_BCONV: int = 16960;
+
+local L_WDT_IN: int = 17088;
+
+local L_WDT_OUT: int = 18112;
+
+local L_BDT: int = 19136;
+
+local L_WB: int = 19264;
+
+local L_WC: int = 21312;
+
+local L_A: int = 23360;
+
+local L_DSKIP: int = 25408;
+
+local L_WOUT: int = 25536;
+
+local LAYER_STRIDE: int = 33728;
+
+local W_GAMMA_FINAL: int = 67456;
+
+local W_SIZE: int = 67520;
+
+local RMS_EPS: f64 = 1.0e-5;
+
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+struct Stats {
+    tokens: int = 0,
+    scan_ops: int = 0,
+    sum_y_norm: f64 = 0.0,
+    sum_h_norm: f64 = 0.0,
+    sum_dt: f64 = 0.0,
+    sum_gate: f64 = 0.0,
+    out_hash: Hash64 = Hash64(),
+    state_hash: Hash64 = Hash64(),
+}
+
+struct Workspace {
+    u: [f64] = [],
+    un: [f64] = [],
+    x: [f64] = [],
+    z: [f64] = [],
+    x_act: [f64] = [],
+    dt_mid: [f64] = [],
+    dt: [f64] = [],
+    b_proj: [f64] = [],
+    c_proj: [f64] = [],
+    y_ssm: [f64] = [],
+    oa: [f64] = [],
+    ob: [f64] = [],
+    sa: [f64] = [],
+    sb: [f64] = [],
+    h_last: [f64] = [],
+}
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local round_i64(x: f64) -> int = int(if x >= 0.0 { x + 0.5 } else { x - 0.5 }) else #notFinite -> @sentinel 0;
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { -1.0e30 } else {
+    dn = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m >= 1.4142135623730951;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m < 0.7071067811865476;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    p1 = 1.0 / 15.0 + u2 * (1.0 / 17.0 + u2 * (1.0 / 19.0));
+    p2 = 1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * (1.0 / 13.0 + u2 * p1));
+    p = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * p2)));
+    2.0 * u * p + f64(up.e) * 0.6931471805599453
+};
+
+local silu_d(x: f64) -> f64 = if x >= 0.0 { x / (1.0 + fast_exp(0.0 - x)) } else {
+    ex = fast_exp(x);
+    x * (ex / (1.0 + ex))
+};
+
+local softplus_d(x: f64) -> f64 = if x > 20.0 { x } else if x < -20.0 { fast_exp(x) } else {
+    fast_ln(1.0 + fast_exp(x))
+};
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), 4294967295);
+        (hi', lo') = (nhi, bitAnd(p, 4294967295));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv64_range(h0: Hash64, a: [f64], off: int, n: int) -> Hash64 = loop i {
+    initial .h = h0;
+    while i < n;
+    h' = fnv64_step(h, round_i64(gf(a, off + i) * 1.0e6));
+}.h;
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local l2_norm(a: [f64], off: int, n: int) -> f64 {
+    s = loop i {
+        initial .acc = 0.0;
+        while i < n;
+        v = gf(a, off + i);
+        acc' = acc + v * v;
+    }.acc;
+    sqrt(s)
+}
+
+local fill_lcg_range(
+    w0: [f64],
+    sd0: int,
+    off: int,
+    cnt: int,
+    mask: int,
+    denom: f64,
+    sub: f64,
+    scale: f64,
+    bias: f64,
+) -> ([f64], int) {
+    r = loop i {
+        initial .w = w0;
+        initial .sd = sd0;
+        while i < cnt;
+        ns = lcg_next(sd);
+        v = bias + (f64(bitAnd(ns, mask)) / denom - sub) * scale;
+        w' = sf(w, off + i, v);
+        sd' = ns;
+    };
+    (r.w, r.sd)
+}
+
+local init_layer_weights(w0: [f64], sd0: int, l: int) -> ([f64], int) {
+    base = l * LAYER_STRIDE;
+    (w1, s1) = fill_lcg_range(w0, sd0, base + L_GAMMA, D_MODEL, 1023, 1024.0, 0.0, 0.2, 0.9);
+    (w2, s2) = fill_lcg_range(w1, s1, base + L_WX, D_INNER * D_MODEL, 2047, 1024.0, 1.0, 0.125, 0.0);
+    (w3, s3) = fill_lcg_range(w2, s2, base + L_WZ, D_INNER * D_MODEL, 2047, 1024.0, 1.0, 0.125, 0.0);
+    (w4, s4) = fill_lcg_range(w3, s3, base + L_WCONV, D_INNER * D_CONV, 2047, 1024.0, 1.0, 0.25, 0.0);
+    (w5, s5) = fill_lcg_range(w4, s4, base + L_BCONV, D_INNER, 1023, 512.0, 1.0, 0.05, 0.0);
+    (w6, s6) = fill_lcg_range(w5, s5, base + L_WDT_IN, DT_RANK * D_INNER, 2047, 1024.0, 1.0, 0.08, 0.0);
+    (w7, s7) = fill_lcg_range(w6, s6, base + L_WDT_OUT, D_INNER * DT_RANK, 2047, 1024.0, 1.0, 0.18, 0.0);
+    (w8, s8) = fill_lcg_range(w7, s7, base + L_BDT, D_INNER, 1023, 1024.0, 0.0, 0.8, -2.2);
+    (w9, s9) = fill_lcg_range(w8, s8, base + L_WB, D_STATE * D_INNER, 2047, 1024.0, 1.0, 0.09, 0.0);
+    (w10, s10) = fill_lcg_range(w9, s9, base + L_WC, D_STATE * D_INNER, 2047, 1024.0, 1.0, 0.09, 0.0);
+    ra = loop d {
+        initial .w = w10;
+        initial .sd = s10;
+        while d < D_INNER;
+        rn = loop n {
+            initial .wn = w;
+            initial .sn = sd;
+            while n < D_STATE;
+            ns = lcg_next(sn);
+            jit = 0.9 + 0.2 * (f64(bitAnd(ns, 255)) / 256.0);
+            av = 0.0 - f64(n + 1) * 0.5 * jit;
+            wn' = sf(wn, base + L_A + d * D_STATE + n, av);
+            sn' = ns;
+        };
+        w' = rn.wn;
+        sd' = rn.sn;
+    };
+    (w11, s11) = fill_lcg_range(ra.w, ra.sd, base + L_DSKIP, D_INNER, 1023, 1024.0, 0.0, 0.4, 0.8);
+    fill_lcg_range(w11, s11, base + L_WOUT, D_MODEL * D_INNER, 2047, 1024.0, 1.0, 0.09, 0.0)
+}
+
+local init_weights() -> [f64] {
+    w0 = for _i in 0..<W_SIZE { 0.0 };
+    rl = loop l {
+        initial .w = w0;
+        initial .sd = 1357924681;
+        while l < N_LAYERS;
+        (w', sd') = init_layer_weights(w, sd, l);
+    };
+    (wf, _sf) = fill_lcg_range(rl.w, rl.sd, W_GAMMA_FINAL, D_MODEL, 1023, 1024.0, 0.0, 0.2, 0.9);
+    wf
+}
+
+local rmsnorm_seq(w: [f64], g_off: int, src: [f64], dst0: [f64]) -> [f64] = loop t {
+    initial .dst = dst0;
+    while t < SEQ_LEN;
+    base = t * D_MODEL;
+    ms = loop j {
+        initial .acc = 0.0;
+        while j < D_MODEL;
+        v = gf(src, base + j);
+        acc' = acc + v * v;
+    }.acc;
+    inv = 1.0 / sqrt(ms / f64(D_MODEL) + RMS_EPS);
+    dst' = loop j {
+        initial .d = dst;
+        while j < D_MODEL;
+        d' = sf(d, base + j, gf(src, base + j) * inv * gf(w, g_off + j));
+    }.d;
+}.dst;
+
+local project_in_and_conv(w: [f64], base: int, ws: Workspace) -> Workspace {
+    xz = loop d {
+        initial .xa = ws.x;
+        initial .za = ws.z;
+        while d < D_INNER;
+        wx_row = base + L_WX + d * D_MODEL;
+        wz_row = base + L_WZ + d * D_MODEL;
+        row_off = d * SEQ_LEN;
+        rt = loop t {
+            initial .xt = xa;
+            initial .zt = za;
+            while t < SEQ_LEN;
+            u_off = t * D_MODEL;
+            dp = loop j {
+                initial .sx = 0.0;
+                initial .sz = 0.0;
+                while j < D_MODEL;
+                uj = gf(ws.un, u_off + j);
+                sx' = sx + gf(w, wx_row + j) * uj;
+                sz' = sz + gf(w, wz_row + j) * uj;
+            };
+            xt' = sf(xt, row_off + t, dp.sx);
+            zt' = sf(zt, row_off + t, dp.sz);
+        };
+        xa' = rt.xt;
+        za' = rt.zt;
+    };
+    x_act = loop d {
+        initial .oa = ws.x_act;
+        while d < D_INNER;
+        c_off = base + L_WCONV + d * D_CONV;
+        bias = gf(w, base + L_BCONV + d);
+        row_off = d * SEQ_LEN;
+        oa' = loop t {
+            initial .ot = oa;
+            while t < SEQ_LEN;
+            acc = loop k {
+                initial .s = bias;
+                while k < D_CONV;
+                idx = t - k;
+                s' = if idx >= 0 { s + gf(w, c_off + k) * gf(xz.xa, row_off + idx) } else { s };
+            }.s;
+            ot' = sf(ot, row_off + t, silu_d(acc));
+        }.ot;
+    }.oa;
+    ws with { x = xz.xa, z = xz.za, x_act = x_act }
+}
+
+local project_selective_params(w: [f64], base: int, ws: Workspace) -> (Workspace, f64) {
+    dt_mid = loop t {
+        initial .dm = ws.dt_mid;
+        while t < SEQ_LEN;
+        dm' = loop r {
+            initial .dr = dm;
+            while r < DT_RANK;
+            w_row = base + L_WDT_IN + r * D_INNER;
+            acc = loop d {
+                initial .s = 0.0;
+                while d < D_INNER;
+                s' = s + gf(w, w_row + d) * gf(ws.x_act, d * SEQ_LEN + t);
+            }.s;
+            dr' = sf(dr, t * DT_RANK + r, acc);
+        }.dr;
+    }.dm;
+    rdt = loop d {
+        initial .dt = ws.dt;
+        initial .sum = 0.0;
+        while d < D_INNER;
+        w_row = base + L_WDT_OUT + d * DT_RANK;
+        bias = gf(w, base + L_BDT + d);
+        row_off = d * SEQ_LEN;
+        rt = loop t {
+            initial .dta = dt;
+            initial .sa = sum;
+            while t < SEQ_LEN;
+            m_off = t * DT_RANK;
+            acc = loop r {
+                initial .s = bias;
+                while r < DT_RANK;
+                s' = s + gf(w, w_row + r) * gf(dt_mid, m_off + r);
+            }.s;
+            dt_v = softplus_d(acc);
+            dta' = sf(dta, row_off + t, dt_v);
+            sa' = sa + dt_v;
+        };
+        dt' = rt.dta;
+        sum' = rt.sa;
+    };
+    rbc = loop n {
+        initial .bp = ws.b_proj;
+        initial .cp = ws.c_proj;
+        while n < D_STATE;
+        wb_row = base + L_WB + n * D_INNER;
+        wc_row = base + L_WC + n * D_INNER;
+        row_off = n * SEQ_LEN;
+        rt = loop t {
+            initial .bt = bp;
+            initial .ct = cp;
+            while t < SEQ_LEN;
+            dp = loop d {
+                initial .sb = 0.0;
+                initial .sc = 0.0;
+                while d < D_INNER;
+                xv = gf(ws.x_act, d * SEQ_LEN + t);
+                sb' = sb + gf(w, wb_row + d) * xv;
+                sc' = sc + gf(w, wc_row + d) * xv;
+            };
+            bt' = sf(bt, row_off + t, dp.sb);
+            ct' = sf(ct, row_off + t, dp.sc);
+        };
+        bp' = rt.bt;
+        cp' = rt.ct;
+    };
+    (ws with { dt_mid = dt_mid, dt = rdt.dt, b_proj = rbc.bp, c_proj = rbc.cp }, rdt.sum)
+}
+
+local blelloch_upsweep(sa0: [f64], sb0: [f64]) -> ([f64], [f64], int) {
+    r = loop {
+        initial .stride = 1;
+        initial .sa = sa0;
+        initial .sb = sb0;
+        initial .ops = 0;
+        while stride < SEQ_LEN;
+        step = stride * 2;
+        ri = loop {
+            initial .i = 0;
+            initial .a = sa;
+            initial .b = sb;
+            initial .op = ops;
+            while i < SEQ_LEN;
+            left = i + stride - 1;
+            right = i + step - 1;
+            aL = gf(a, left);
+            bL = gf(b, left);
+            aR = gf(a, right);
+            bR = gf(b, right);
+            a' = sf(a, right, aR * aL);
+            b' = sf(b, right, aR * bL + bR);
+            op' = op + 1;
+            i' = i + step;
+        };
+        stride' = step;
+        sa' = ri.a;
+        sb' = ri.b;
+        ops' = ri.op;
+    };
+    (r.sa, r.sb, r.ops)
+}
+
+local blelloch_downsweep(sa0: [f64], sb0: [f64]) -> ([f64], [f64], int) {
+    sa1 = sf(sa0, SEQ_LEN - 1, 1.0);
+    sb1 = sf(sb0, SEQ_LEN - 1, 0.0);
+    r = loop {
+        initial .stride = SEQ_LEN / 2;
+        initial .sa = sa1;
+        initial .sb = sb1;
+        initial .ops = 0;
+        while stride >= 1;
+        step = stride * 2;
+        ri = loop {
+            initial .i = 0;
+            initial .a = sa;
+            initial .b = sb;
+            initial .op = ops;
+            while i < SEQ_LEN;
+            left = i + stride - 1;
+            right = i + step - 1;
+            tA = gf(a, left);
+            tB = gf(b, left);
+            rA = gf(a, right);
+            rB = gf(b, right);
+            a1 = sf(a, left, rA);
+            b1 = sf(b, left, rB);
+            a' = sf(a1, right, tA * rA);
+            b' = sf(b1, right, tA * rB + tB);
+            op' = op + 1;
+            i' = i + step;
+        };
+        stride' = stride / 2;
+        sa' = ri.a;
+        sb' = ri.b;
+        ops' = ri.op;
+    };
+    (r.sa, r.sb, r.ops)
+}
+
+local blelloch_ssm_scan_layer(w: [f64], base: int, layer: int, ws: Workspace) -> (Workspace, int) {
+    rd = loop d {
+        initial .y_ssm = ws.y_ssm;
+        initial .oa = ws.oa;
+        initial .ob = ws.ob;
+        initial .sa = ws.sa;
+        initial .sb = ws.sb;
+        initial .h_last = ws.h_last;
+        initial .ops = 0;
+        while d < D_INNER;
+        d_off = d * SEQ_LEN;
+        d_skip = gf(w, base + L_DSKIP + d);
+        y0 = loop t {
+            initial .yt = y_ssm;
+            while t < SEQ_LEN;
+            yt' = sf(yt, d_off + t, d_skip * gf(ws.x_act, d_off + t));
+        }.yt;
+        rn = loop n {
+            initial .yn = y0;
+            initial .oan = oa;
+            initial .obn = ob;
+            initial .san = sa;
+            initial .sbn = sb;
+            initial .hln = h_last;
+            initial .opn = ops;
+            while n < D_STATE;
+            n_off = n * SEQ_LEN;
+            a_dn = gf(w, base + L_A + d * D_STATE + n);
+            disc = loop t {
+                initial .oa0 = oan;
+                initial .ob0 = obn;
+                initial .sa0 = san;
+                initial .sb0 = sbn;
+                while t < SEQ_LEN;
+                dt_v = gf(ws.dt, d_off + t);
+                av = fast_exp(dt_v * a_dn);
+                bv = dt_v * gf(ws.b_proj, n_off + t) * gf(ws.x_act, d_off + t);
+                oa0' = sf(oa0, t, av);
+                ob0' = sf(ob0, t, bv);
+                sa0' = sf(sa0, t, av);
+                sb0' = sf(sb0, t, bv);
+            };
+            (sa_up, sb_up, op_up) = blelloch_upsweep(disc.sa0, disc.sb0);
+            (sa_dn, sb_dn, op_dn) = blelloch_downsweep(sa_up, sb_up);
+            ro = loop t {
+                initial .yt = yn;
+                initial .hf = 0.0;
+                while t < SEQ_LEN;
+                ht = gf(disc.oa0, t) * gf(sb_dn, t) + gf(disc.ob0, t);
+                yt' = sf(yt, d_off + t, gf(yt, d_off + t) + gf(ws.c_proj, n_off + t) * ht);
+                hf' = ht;
+            };
+            yn' = ro.yt;
+            oan' = disc.oa0;
+            obn' = disc.ob0;
+            san' = sa_dn;
+            sbn' = sb_dn;
+            hln' = sf(hln, layer * (D_INNER * D_STATE) + d * D_STATE + n, ro.hf);
+            opn' = opn + op_up + op_dn;
+        };
+        y_ssm' = rn.yn;
+        oa' = rn.oan;
+        ob' = rn.obn;
+        sa' = rn.san;
+        sb' = rn.sbn;
+        h_last' = rn.hln;
+        ops' = rn.opn;
+    };
+    nws = ws with { y_ssm = rd.y_ssm, oa = rd.oa, ob = rd.ob, sa = rd.sa, sb = rd.sb, h_last = rd.h_last };
+    (nws, rd.ops)
+}
+
+local gate_and_project_out(w: [f64], base: int, ws: Workspace) -> (Workspace, f64) {
+    rg = loop d {
+        initial .y = ws.y_ssm;
+        initial .gsum = 0.0;
+        while d < D_INNER;
+        row_off = d * SEQ_LEN;
+        rt = loop t {
+            initial .yt = y;
+            initial .gs = gsum;
+            while t < SEQ_LEN;
+            g = silu_d(gf(ws.z, row_off + t));
+            yt' = sf(yt, row_off + t, gf(yt, row_off + t) * g);
+            gs' = gs + g;
+        };
+        y' = rt.yt;
+        gsum' = rt.gs;
+    };
+    u_out = loop t {
+        initial .ua = ws.u;
+        while t < SEQ_LEN;
+        u_off = t * D_MODEL;
+        ua' = loop m {
+            initial .um = ua;
+            while m < D_MODEL;
+            w_row = base + L_WOUT + m * D_INNER;
+            acc = loop d {
+                initial .s = 0.0;
+                while d < D_INNER;
+                s' = s + gf(w, w_row + d) * gf(rg.y, d * SEQ_LEN + t);
+            }.s;
+            um' = sf(um, u_off + m, gf(um, u_off + m) + acc);
+        }.um;
+    }.ua;
+    (ws with { y_ssm = rg.y, u = u_out }, rg.gsum)
+}
+
+local run_sequence(w: [f64], ws0: Workspace, st0: Stats, seq_idx: int) -> (Workspace, Stats) {
+    sd0 = 24681357 + seq_idx * 999983;
+    (u_in, _sd) = fill_lcg_range(ws0.u, sd0, 0, SEQ_LEN * D_MODEL, 2047, 1024.0, 1.0, 0.75, 0.0);
+    ws1 = ws0 with { u = u_in };
+    rl = loop l {
+        initial .ws = ws1;
+        initial .dt_s = st0.sum_dt;
+        initial .op_s = st0.scan_ops;
+        initial .gt_s = st0.sum_gate;
+        while l < N_LAYERS;
+        base = l * LAYER_STRIDE;
+        un1 = rmsnorm_seq(w, base + L_GAMMA, ws.u, ws.un);
+        ws_c = project_in_and_conv(w, base, ws with { un = un1 });
+        (ws_p, dt_a) = project_selective_params(w, base, ws_c);
+        (ws_s, op_a) = blelloch_ssm_scan_layer(w, base, l, ws_p);
+        (ws_o, gt_a) = gate_and_project_out(w, base, ws_s);
+        ws' = ws_o;
+        dt_s' = dt_s + dt_a;
+        op_s' = op_s + op_a;
+        gt_s' = gt_s + gt_a;
+    };
+    un_fin = rmsnorm_seq(w, W_GAMMA_FINAL, rl.ws.u, rl.ws.un);
+    y_norm = loop t {
+        initial .acc = st0.sum_y_norm;
+        while t < SEQ_LEN;
+        acc' = acc + l2_norm(un_fin, t * D_MODEL, D_MODEL);
+    }.acc;
+    oh = fnv64_range(st0.out_hash, un_fin, 0, SEQ_LEN * D_MODEL);
+    h_total = N_LAYERS * D_INNER * D_STATE;
+    h_norm = st0.sum_h_norm + l2_norm(rl.ws.h_last, 0, h_total);
+    sh = fnv64_range(st0.state_hash, rl.ws.h_last, 0, h_total);
+    nst = Stats(
+        tokens: st0.tokens + SEQ_LEN,
+        scan_ops: rl.op_s,
+        sum_y_norm: y_norm,
+        sum_h_norm: h_norm,
+        sum_dt: rl.dt_s,
+        sum_gate: rl.gt_s,
+        out_hash: oh,
+        state_hash: sh,
+    );
+    (rl.ws with { un = un_fin }, nst)
+}
+
+local parse_scale(args: [Utf8String]) -> int = if args.len <= 1 { 1 } else {
+    bs = args[1].bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i] else #outOfBounds -> @sentinel 0;
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { 1 }
+};
+
+/// CLI entrypoint for the Mamba selective SSM associative Blelloch scan + SiLU gating benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    n_seqs = SEQS_PER_SCALE * scale;
+    w = init_weights();
+    ws0 = Workspace(
+        u: for _i in 0..<SEQ_LEN * D_MODEL { 0.0 },
+        un: for _i in 0..<SEQ_LEN * D_MODEL { 0.0 },
+        x: for _i in 0..<D_INNER * SEQ_LEN { 0.0 },
+        z: for _i in 0..<D_INNER * SEQ_LEN { 0.0 },
+        x_act: for _i in 0..<D_INNER * SEQ_LEN { 0.0 },
+        dt_mid: for _i in 0..<SEQ_LEN * DT_RANK { 0.0 },
+        dt: for _i in 0..<D_INNER * SEQ_LEN { 0.0 },
+        b_proj: for _i in 0..<D_STATE * SEQ_LEN { 0.0 },
+        c_proj: for _i in 0..<D_STATE * SEQ_LEN { 0.0 },
+        y_ssm: for _i in 0..<D_INNER * SEQ_LEN { 0.0 },
+        oa: for _i in 0..<SEQ_LEN { 0.0 },
+        ob: for _i in 0..<SEQ_LEN { 0.0 },
+        sa: for _i in 0..<SEQ_LEN { 0.0 },
+        sb: for _i in 0..<SEQ_LEN { 0.0 },
+        h_last: for _i in 0..<N_LAYERS * D_INNER * D_STATE { 0.0 },
+    );
+    st = loop s {
+        initial .ws = ws0;
+        initial .acc = Stats();
+        while s < n_seqs;
+        (ws', acc') = run_sequence(w, ws, acc, s);
+    }.acc;
+    m.stdout <- "ml_mamba_selective_ssm scale=${scale} seqs=${n_seqs} layers=${N_LAYERS}"
+        ++ " d=${D_MODEL} inner=${D_INNER} state=${D_STATE} seq=${SEQ_LEN}"
+        ++ " tokens=${st.tokens} scan_ops=${st.scan_ops}\n"
+        ++ "result y_norm_e6=${round_i64(st.sum_y_norm * 1.0e6)}"
+        ++ " h_norm_e6=${round_i64(st.sum_h_norm * 1.0e6)}"
+        ++ " dt_sum_e6=${round_i64(st.sum_dt * 1.0e6)}"
+        ++ " gate_sum_e6=${round_i64(st.sum_gate * 1.0e6)}"
+        ++ " out_fnv64=${fnv_hex(st.out_hash)} state_fnv64=${fnv_hex(st.state_hash)}\n";
+    0
+}
