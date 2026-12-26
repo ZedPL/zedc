@@ -1,0 +1,489 @@
+//! Pure-Zed x86-64 256-bit AVX2 integer SIMD loop vectorizer (`vpaddq`/`vpmulld`/`vpxor`/`vpand`).
+//!
+//! Vectorizes proven-unboxed `i64` (`4x-i64`) and `u32` (`8x-i32`) inner loops (elementwise `add`, `sub`,
+//! `xor`, `and`, `or`, `mul` and associative reductions) into canonical 256-bit AVX2 `ymm` streams with
+//! scalar epilogue for tail `n % 4` (`i64`) / `n % 8` (`u32`) and canonical `vzeroupper` before `ret`. Fails
+//! closed on `@cryptosafe`, `#secret` taint, loop-carried dependencies, BigInt overflow risk, or missing AVX2
+//! support.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, push_u32, si};
+import inst.{CC, REG};
+import ir.{IR, IrFunc, TY};
+import isa_tiers.{FEAT, isa_has_features};
+
+/// Vectorized integer element width (`4x-i64` or `8x-i32`).
+type IntSimdWidth = #i64 | #u32;
+
+/// Supported integer SIMD arithmetic and bitwise operations.
+type IntSimdOp = #add | #sub | #xor | #and | #or | #mul;
+
+/// Supported integer SIMD loop shapes.
+type IntSimdMode = #elementwise | #reduction;
+
+/// Fail-closed rejection and encoding error tags.
+type Avx2IntErr = #rejectedCryptosafe
+    | #rejectedFeatures
+    | #rejectedLoopCarriedDep
+    | #rejectedBigIntOverflow
+    | #rejectedStride
+    | #rejectedUnsupportedOp
+    | #invalidInst;
+
+/// Input descriptor for 256-bit AVX2 integer loop vectorization planning.
+struct Avx2IntLoopDesc {
+    mode: IntSimdMode,
+    width: IntSimdWidth,
+    op: IntSimdOp,
+    trip_count: int,
+    stride_elems: int,
+    has_loop_dep: bool,
+    proven_unboxed: bool,
+    may_bigint_overflow: bool,
+    host_features: int,
+    cryptosafe: bool,
+}
+
+/// Verified 256-bit AVX2 integer vectorization plan.
+struct Avx2IntPlan {
+    mode: IntSimdMode,
+    width: IntSimdWidth,
+    op: IntSimdOp,
+    vec_width: int,
+    elem_bytes: int,
+    vec_iters: int,
+    scalar_tail: int,
+    needs_alias_guard: bool,
+    needs_vzeroupper: bool,
+}
+
+/// Byte-stream verification metrics for an emitted AVX2 integer kernel.
+struct Avx2IntStreamStats {
+    total_bytes: int,
+    ymm_insts: int,
+    vec_loads: int,
+    vec_stores: int,
+    has_vzeroupper: bool,
+    ends_with_vz_ret: bool,
+}
+
+/// Combined vectorization plan, emitted x86-64 machine-code bytes, and verification stats.
+struct Avx2IntVecResult { plan: Avx2IntPlan, code: [int], stats: Avx2IntStreamStats }
+
+local U32_MASK = 4294967295;
+
+/// Plans 256-bit AVX2 integer SIMD vectorization for [ld], failing closed on unsafe loops.
+plan_avx2_int_loop(ld: Avx2IntLoopDesc) -> Avx2IntPlan | Avx2IntErr = if ld.cryptosafe {
+    #rejectedCryptosafe
+} else if !isa_has_features(ld.host_features, FEAT[#avx2]) { #rejectedFeatures } else if ld.has_loop_dep {
+    #rejectedLoopCarriedDep
+} else if !ld.proven_unboxed || ld.may_bigint_overflow { #rejectedBigIntOverflow } else if ld.stride_elems
+    != 1 { #rejectedStride } else if ld.mode is #reduction && ld.op is #sub { #rejectedUnsupportedOp } else {
+    vw = if ld.width is #i64 then 4 else 8;
+    eb = if ld.width is #i64 then 8 else 4;
+    n = if ld.trip_count > 0 then ld.trip_count else 0;
+    Avx2IntPlan(
+        mode: ld.mode,
+        width: ld.width,
+        op: ld.op,
+        vec_width: vw,
+        elem_bytes: eb,
+        vec_iters: n div vw,
+        scalar_tail: n mod vw,
+        needs_alias_guard: ld.mode is #elementwise,
+        needs_vzeroupper: true,
+    )
+};
+
+local ir_scan_flags(fn: IrFunc) -> (bool, int, bool, bool, IntSimdOp | #none) {
+    st = loop i {
+        initial .sec = false;
+        initial .uk = 0;
+        initial .has_st = false;
+        initial .off_ld = false;
+        initial .lds = 0;
+        initial .found: IntSimdOp | #none = #none;
+        while i < fn.ops.len;
+        (op, ty) = (gi(fn.ops, i, -1), gi(fn.types, i, -1));
+        sec' = sec || gi(fn.secret, i, 0) != 0;
+        uk' = if uk != 0 { uk } else if ty == TY[#word_ptr] { 1 } else if op == IR[#call]
+            || op == IR[#call_indirect]
+            || op == IR[#call_word]
+            || op == IR[#div]
+            || op == IR[#mod] { 2 } else { 0 };
+        has_st' = has_st || op == IR[#store_i64];
+        off_ld' = off_ld || op == IR[#load_i64] && gi(fn.imm, i, 0) != 0;
+        lds' = lds + (if op == IR[#load_i64] then 1 else 0);
+        found' = if lds > 0 && found is #none {
+            if op == IR[#add] { #add } else if op == IR[#sub] { #sub } else if op == IR[#xor] {
+                #xor
+            } else if op == IR[#and] { #and } else if op == IR[#or] { #or } else if op == IR[#mul] {
+                #mul
+            } else { found }
+        } else { found };
+    };
+    (st.sec, st.uk, st.has_st && st.off_ld, st.has_st, st.found)
+}
+
+/// Analyzes a Low-ZIR [fn] for 256-bit AVX2 integer SIMD vectorization with strict safety checks.
+analyze_avx2_int_ir(
+    fn: IrFunc,
+    width: IntSimdWidth,
+    trip_count: int,
+    proven_unboxed: bool,
+    may_bigint_overflow: bool,
+) -> Avx2IntPlan | Avx2IntErr {
+    (sec, uk, dep, has_st, op_opt) = ir_scan_flags(fn);
+    if fn.cryptosafe || sec { #rejectedCryptosafe } else if !isa_has_features(fn.host_features, FEAT[#avx2]) {
+        #rejectedFeatures
+    } else if !proven_unboxed || may_bigint_overflow || uk == 1 { #rejectedBigIntOverflow } else if uk == 2 {
+        #rejectedUnsupportedOp
+    } else if dep { #rejectedLoopCarriedDep } else {
+        mode: IntSimdMode = if has_st then #elementwise else #reduction;
+        match op_opt {
+            #none -> #rejectedUnsupportedOp,
+            op -> plan_avx2_int_loop(
+                Avx2IntLoopDesc(
+                    mode:,
+                    width:,
+                    op:,
+                    trip_count:,
+                    stride_elems: 1,
+                    has_loop_dep: false,
+                    proven_unboxed:,
+                    may_bigint_overflow:,
+                    host_features: fn.host_features,
+                    cryptosafe: fn.cryptosafe,
+                ),
+            ),
+        }
+    }
+}
+
+local mrr(r: int, rm: int) -> int = 192 + bitAnd(r, 7) * 8 + bitAnd(rm, 7);
+
+local rex(w: int, r: int, b: int) -> int = 64 + w * 8 + r div 8 * 4 + b div 8;
+
+local enc_vex(b: [int], r: int, v: int, rm: int, mp: int, w: int, l: int, pp: int) -> [int] {
+    (ri, bi, vi) = (1 - r div 8, 1 - rm div 8, 15 - bitAnd(v, 15));
+    if mp == 1 && w == 0 && bi == 1 { b.push(197).push(ri * 128 + vi * 8 + l * 4 + pp) } else {
+        b.push(196).push(ri * 128 + 64 + bi * 32 + mp).push(w * 128 + vi * 8 + l * 4 + pp)
+    }
+}
+
+local enc_m0(b: [int], r: int, base: int) -> [int] {
+    (r3, b3) = (bitAnd(r, 7), bitAnd(base, 7));
+    if b3 == 4 { b.push(r3 * 8 + 4).push(36) } else if b3 == 5 { b.push(64 + r3 * 8 + 5).push(0) } else {
+        b.push(r3 * 8 + b3)
+    }
+}
+
+local vldst(b: [int], y: int, base: int, st: bool) -> [int] {
+    enc_m0(enc_vex(b, y, 0, base, 1, 0, 1, 2).push(if st then 127 else 111), y, base)
+}
+
+local vrrr(b: [int], mp: int, l: int, o: int, d: int, s1: int, s2: int) -> [int] = enc_vex(
+    b,
+    d,
+    s1,
+    s2,
+    mp,
+    0,
+    l,
+    1,
+)
+    .push(o)
+    .push(mrr(d, s2));
+
+local vsh(b: [int], l: int, e: int, d: int, s: int, i: int) -> [int] = enc_vex(b, 0, d, s, 1, 0, l, 1)
+    .push(115)
+    .push(mrr(e, s))
+    .push(bitAnd(i, 255));
+
+local enc_mul_i64(b: [int], l: int, d: int, s1: int, s2: int) -> [int] {
+    b1 = vsh(vsh(b, l, 2, 3, s1, 32), l, 2, 4, s2, 32);
+    b2 = vrrr(vrrr(b1, 1, l, 244, 3, 3, s2), 1, l, 244, 4, s1, 4);
+    b3 = vsh(vrrr(b2, 1, l, 212, 3, 3, 4), l, 6, 3, 3, 32);
+    vrrr(vrrr(b3, 1, l, 244, d, s1, s2), 1, l, 212, d, d, 3)
+}
+
+local valu(b: [int], w: IntSimdWidth, op: IntSimdOp, l: int, d: int, s1: int, s2: int) -> [int] = match op {
+    #add -> vrrr(b, 1, l, if w is #i64 then 212 else 254, d, s1, s2),
+    #sub -> vrrr(b, 1, l, if w is #i64 then 251 else 250, d, s1, s2),
+    #xor -> vrrr(b, 1, l, 239, d, s1, s2),
+    #and -> vrrr(b, 1, l, 219, d, s1, s2),
+    #or -> vrrr(b, 1, l, 235, d, s1, s2),
+    #mul -> if w is #u32 then vrrr(b, 2, l, 64, d, s1, s2) else enc_mul_i64(b, l, d, s1, s2),
+};
+
+local enc_hred(b: [int], w: IntSimdWidth, op: IntSimdOp) -> [int] {
+    b1 = enc_vex(b, 0, 0, 1, 3, 0, 1, 1).push(57).push(mrr(0, 1)).push(1);
+    b2 = valu(vsh(valu(b1, w, op, 0, 0, 0, 1), 0, 3, 1, 0, 8), w, op, 0, 0, 0, 1);
+    b3 = if w is #u32 then valu(vsh(b2, 0, 3, 1, 0, 4), w, op, 0, 0, 0, 1) else b2;
+    enc_vex(b3, 0, 0, REG[#rax], 1, if w is #i64 then 1 else 0, 0, 1).push(126).push(mrr(0, REG[#rax]))
+}
+
+local g1i(b: [int], e: int, r: int, i: int) -> [int] = b
+    .push(rex(1, 0, r))
+    .push(131)
+    .push(mrr(e, r))
+    .push(bitAnd(i, 255));
+
+local movrr(b: [int], d: int, s: int) -> [int] = b.push(rex(1, s, d)).push(137).push(mrr(s, d));
+
+local jcc_ph(b: [int], cc: int) -> ([int], int) {
+    b1 = push_u32(b.push(15).push(128 + cc), 0);
+    (b1, b1.len)
+}
+
+local patch_j(b: [int], je: int, tgt: int) -> [int] {
+    d = tgt - je;
+    b0 = si(si(b, je - 4, bitAnd(d, 255)), je - 3, bitAnd(shr(d, 8), 255));
+    si(si(b0, je - 2, bitAnd(shr(d, 16), 255)), je - 1, bitAnd(shr(d, 24), 255))
+}
+
+local sc_alu(b: [int], w: IntSimdWidth, op: IntSimdOp, dst: int, src: int) -> [int] {
+    rw = if w is #i64 then 1 else 0;
+    b0 = if rw == 1 || dst >= 8 || src >= 8 then b.push(rex(rw, src, dst)) else b;
+    match op {
+        #add -> b0.push(1).push(mrr(src, dst)),
+        #sub -> b0.push(41).push(mrr(src, dst)),
+        #xor -> b0.push(49).push(mrr(src, dst)),
+        #and -> b0.push(33).push(mrr(src, dst)),
+        #or -> b0.push(9).push(mrr(src, dst)),
+        #mul -> {
+            bm = if rw == 1 || dst >= 8 || src >= 8 then b.push(rex(rw, dst, src)) else b;
+            bm.push(15).push(175).push(mrr(dst, src))
+        },
+    }
+}
+
+local sc_mem(b: [int], w: IntSimdWidth, st: bool, r: int, base: int) -> [int] {
+    rw = if w is #i64 then 1 else 0;
+    b0 = if rw == 1 || r >= 8 || base >= 8 then b.push(rex(rw, r, base)) else b;
+    enc_m0(b0.push(if st then 137 else 139), r, base)
+}
+
+local alias_chk(b: [int], o: int, s: int) -> ([int], int) {
+    r10 = REG[#r10];
+    b1 = movrr(b, r10, o).push(rex(1, s, r10)).push(41).push(mrr(s, r10));
+    jcc_ph(g1i(g1i(b1, 5, r10, 1), 7, r10, 31), CC[#b])
+}
+
+local vz_ret(b: [int]) -> [int] = b.push(197).push(248).push(119).push(195);
+
+/// Emits a SysV AMD64 256-bit AVX2 elementwise kernel (`out: rdi, a: rsi, b: rdx, n: rcx -> rax=n`).
+local emit_elem_kernel(p: Avx2IntPlan) -> [int] {
+    (vw, eb, sh) = (p.vec_width, p.elem_bytes, if p.width is #i64 then 2 else 3);
+    (di, si_r, dx, cx, r8, r9, r10) = (7, 6, 2, 1, 8, 9, 10);
+    (b1, j_le) = jcc_ph([49, 192, rex(1, cx, cx), 133, mrr(cx, cx)], CC[#le]);
+    (b2, j_lt) = jcc_ph(g1i(movrr(b1, 0, cx), 7, cx, vw), CC[#l]);
+    (b3, j_a1) = alias_chk(b2, di, si_r);
+    (b4, j_a2) = alias_chk(b3, di, dx);
+    b5 = movrr(b4, r8, cx).push(rex(1, 0, r8)).push(193).push(mrr(5, r8)).push(sh);
+    vlp = b5.len;
+    b6 = vldst(valu(vldst(vldst(b5, 1, si_r, false), 2, dx, false), p.width, p.op, 1, 0, 1, 2), 0, di, true);
+    b7 = g1i(g1i(g1i(g1i(b6, 0, di, 32), 0, si_r, 32), 0, dx, 32), 5, r8, 1);
+    (b8, j_vlp) = jcc_ph(b7, CC[#ne]);
+    (b9, j_tz) = jcc_ph(g1i(patch_j(b8, j_vlp, vlp), 4, cx, vw - 1), CC[#e]);
+    tlp = b9.len;
+    b10 = patch_j(patch_j(patch_j(b9, j_lt, tlp), j_a1, tlp), j_a2, tlp);
+    b11 = sc_mem(
+        sc_alu(
+            sc_mem(sc_mem(b10, p.width, false, r9, si_r), p.width, false, r10, dx),
+            p.width,
+            p.op,
+            r9,
+            r10,
+        ),
+        p.width,
+        true,
+        di,
+        r9,
+    );
+    b12 = g1i(g1i(g1i(g1i(b11, 0, di, eb), 0, si_r, eb), 0, dx, eb), 5, cx, 1);
+    (b13, j_tlp) = jcc_ph(b12, CC[#ne]);
+    b14 = patch_j(b13, j_tlp, tlp);
+    done = b14.len;
+    vz_ret(patch_j(patch_j(b14, j_le, done), j_tz, done))
+}
+
+/// Emits a SysV AMD64 256-bit AVX2 reduction kernel (`a: rdi, n: rsi -> rax`).
+local emit_red_kernel(p: Avx2IntPlan) -> [int] {
+    (vw, eb, sh) = (p.vec_width, p.elem_bytes, if p.width is #i64 then 2 else 3);
+    (ax, cx, di, si_r, r9) = (0, 1, 7, 6, 9);
+    b0 = if p.op is #and { vrrr([], 1, 1, 118, 0, 0, 0) } else if p.op is #mul {
+        b_x = enc_vex(push_u32([184], 1), 0, 0, ax, 1, if p.width is #i64 then 1 else 0, 0, 1)
+            .push(110)
+            .push(mrr(0, ax));
+        enc_vex(b_x, 0, 0, 0, 2, 0, 1, 1).push(if p.width is #i64 then 89 else 88).push(mrr(0, 0))
+    } else { vrrr([], 1, 1, 239, 0, 0, 0) };
+    (b1, j_le) = jcc_ph(b0.push(rex(1, si_r, si_r)).push(133).push(mrr(si_r, si_r)), CC[#le]);
+    (b2, j_lt) = jcc_ph(g1i(b1, 7, si_r, vw), CC[#l]);
+    b3 = movrr(b2, cx, si_r).push(rex(1, 0, cx)).push(193).push(mrr(5, cx)).push(sh);
+    vlp = b3.len;
+    b4 = g1i(g1i(valu(vldst(b3, 1, di, false), p.width, p.op, 1, 0, 0, 1), 0, di, 32), 5, cx, 1);
+    (b5, j_vlp) = jcc_ph(b4, CC[#ne]);
+    b6 = enc_hred(patch_j(b5, j_vlp, vlp), p.width, p.op);
+    tchk = b6.len;
+    (b7, j_tz) = jcc_ph(g1i(patch_j(b6, j_lt, tchk), 4, si_r, vw - 1), CC[#e]);
+    tlp = b7.len;
+    b8 = g1i(g1i(sc_alu(sc_mem(b7, p.width, false, r9, di), p.width, p.op, ax, r9), 0, di, eb), 5, si_r, 1);
+    (b9, j_tlp) = jcc_ph(b8, CC[#ne]);
+    b10 = patch_j(b9, j_tlp, tlp);
+    done = b10.len;
+    vz_ret(patch_j(patch_j(b10, j_le, done), j_tz, done))
+}
+
+/// Emits a verified 256-bit AVX2 integer SIMD machine-code kernel for [plan].
+emit_avx2_int_kernel(plan: Avx2IntPlan) -> [int] | Avx2IntErr = if plan.mode is #reduction
+    && plan.op is #sub { #rejectedUnsupportedOp } else if plan.mode is #elementwise {
+    emit_elem_kernel(plan)
+} else { emit_red_kernel(plan) };
+
+/// Verifies emitted AVX2 integer machine-code bytes [code], checking VEX-256 ops and `vzeroupper; ret`.
+verify_avx2_int_stream(code: [int]) -> Avx2IntStreamStats | #invalidInst {
+    n = code.len;
+    ends_vz = n >= 4
+        && gi(code, n - 4, -1) == 197
+        && gi(code, n - 3, -1) == 248
+        && gi(code, n - 2, -1) == 119
+        && gi(code, n - 1, -1) == 195;
+    if !ends_vz { #invalidInst } else {
+        st = loop i {
+            initial .ymms = 0;
+            initial .lds = 0;
+            initial .sts = 0;
+            initial .has_vz = false;
+            while i < n;
+            (b0, b1, b2, b3) = (
+                gi(code, i, -1),
+                gi(code, i + 1, -1),
+                gi(code, i + 2, -1),
+                gi(code, i + 3, -1),
+            );
+            is_vz = b0 == 197 && b1 == 248 && b2 == 119;
+            v2 = b0 == 197 && !is_vz && bitAnd(b1 div 4, 1) == 1;
+            v3 = b0 == 196 && bitAnd(b2 div 4, 1) == 1;
+            has_vz' = has_vz || is_vz;
+            ymms' = ymms + (if v2 || v3 then 1 else 0);
+            lds' = lds + (if v2 && b2 == 111 || v3 && b3 == 111 then 1 else 0);
+            sts' = sts + (if v2 && b2 == 127 || v3 && b3 == 127 then 1 else 0);
+        };
+        if st.ymms < 2 || !st.has_vz { #invalidInst } else {
+            Avx2IntStreamStats(
+                total_bytes: n,
+                ymm_insts: st.ymms,
+                vec_loads: st.lds,
+                vec_stores: st.sts,
+                has_vzeroupper: st.has_vz,
+                ends_with_vz_ret: ends_vz,
+            )
+        }
+    }
+}
+
+/// End-to-end AVX2 integer SIMD vectorizer from [Avx2IntLoopDesc].
+vectorize_avx2_int_loop(ld: Avx2IntLoopDesc) -> Avx2IntVecResult | Avx2IntErr = match plan_avx2_int_loop(ld) {
+    (e is Avx2IntErr) -> e,
+    plan -> match emit_avx2_int_kernel(plan) {
+        (e is Avx2IntErr) -> e,
+        code -> match verify_avx2_int_stream(code) {
+            #invalidInst -> #invalidInst,
+            stats -> Avx2IntVecResult(plan:, code:, stats:),
+        },
+    },
+};
+
+/// Applies a single integer SIMD lane operation bit-exactly for [w] and [op].
+int_simd_lane_op(a: int, b: int, w: IntSimdWidth, op: IntSimdOp) -> int {
+    (x, y) = (if w is #u32 then bitAnd(a, U32_MASK) else a, if w is #u32 then bitAnd(b, U32_MASK) else b);
+    r = match op {
+        #add -> x + y,
+        #sub -> x - y,
+        #xor -> bitXor(x, y),
+        #and -> bitAnd(x, y),
+        #or -> bitOr(x, y),
+        #mul -> x * y,
+    };
+    if w is #u32 then bitAnd(r, U32_MASK) else r
+}
+
+/// Returns the algebraic identity element for associative reduction [op] at width [w].
+int_simd_red_identity(w: IntSimdWidth, op: IntSimdOp) -> int = match op {
+    #add -> 0,
+    #sub -> 0,
+    #xor -> 0,
+    #or -> 0,
+    #mul -> 1,
+    #and -> if w is #u32 then U32_MASK else -1,
+};
+
+/// Scalar reference evaluator for elementwise integer loops (`out[i] = a[i] op b[i]`).
+eval_scalar_int_elem(a: [int], b: [int], n: int, w: IntSimdWidth, op: IntSimdOp) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(int_simd_lane_op(gi(a, i, 0), gi(b, i, 0), w, op));
+}.out;
+
+/// Vectorized 256-bit AVX2 + `n % vec_width` scalar epilogue evaluator for elementwise loops.
+eval_avx2_int_elem(plan: Avx2IntPlan, a: [int], b: [int], n: int) -> [int] {
+    (vw, vlim) = (plan.vec_width, plan.vec_iters * plan.vec_width);
+    v_out = loop blk {
+        initial .out: [int] = [];
+        while blk < plan.vec_iters;
+        base = blk * vw;
+        out' = loop ln {
+            initial .acc = out;
+            while ln < vw;
+            acc' = acc.push(int_simd_lane_op(gi(a, base + ln, 0), gi(b, base + ln, 0), plan.width, plan.op));
+        }.acc;
+    }.out;
+    loop t {
+        initial .out = v_out;
+        while t < plan.scalar_tail && vlim + t < n;
+        idx = vlim + t;
+        out' = out.push(int_simd_lane_op(gi(a, idx, 0), gi(b, idx, 0), plan.width, plan.op));
+    }.out
+}
+
+/// Scalar reference evaluator for integer reductions (`acc = reduce(op, a[0..n])`).
+eval_scalar_int_red(a: [int], n: int, w: IntSimdWidth, op: IntSimdOp) -> int = loop i {
+    initial .acc = int_simd_red_identity(w, op);
+    while i < n;
+    acc' = int_simd_lane_op(acc, gi(a, i, 0), w, op);
+}.acc;
+
+/// Vectorized 256-bit AVX2 (tree horizontal fold + `n % vec_width` scalar epilogue) reduction evaluator.
+eval_avx2_int_red(plan: Avx2IntPlan, a: [int], n: int) -> int {
+    (vw, w, op) = (plan.vec_width, plan.width, plan.op);
+    id = int_simd_red_identity(w, op);
+    lanes = loop blk {
+        initial .acc = fill_ints(vw, id);
+        while blk < plan.vec_iters;
+        base = blk * vw;
+        acc' = loop ln {
+            initial .cur = acc;
+            while ln < vw;
+            cur' = si(cur, ln, int_simd_lane_op(gi(cur, ln, id), gi(a, base + ln, 0), w, op));
+        }.cur;
+    }.acc;
+    h1 = loop k {
+        initial .v: [int] = [];
+        while k < vw div 2;
+        v' = v.push(int_simd_lane_op(gi(lanes, k, id), gi(lanes, k + vw div 2, id), w, op));
+    }.v;
+    h2 = if vw == 8 {
+        [
+            int_simd_lane_op(gi(h1, 0, id), gi(h1, 2, id), w, op),
+            int_simd_lane_op(gi(h1, 1, id), gi(h1, 3, id), w, op),
+        ]
+    } else { h1 };
+    vlim = plan.vec_iters * vw;
+    loop t {
+        initial .acc = int_simd_lane_op(gi(h2, 0, id), gi(h2, 1, id), w, op);
+        while t < plan.scalar_tail && vlim + t < n;
+        acc' = int_simd_lane_op(acc, gi(a, vlim + t, 0), w, op);
+    }.acc
+}
