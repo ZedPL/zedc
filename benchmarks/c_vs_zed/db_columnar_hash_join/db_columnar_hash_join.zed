@@ -1,0 +1,421 @@
+//! Columnar Vectorized Hash Join + Bitmap Predicate Filter + Grouped SUM/MIN/MAX Aggregation Benchmark (Pure
+//! Zed).
+//!
+//! Deterministic workload (fixed LCG seed, zero external inputs, 1x and 4x scales):
+//!   - Dimension table: N_DIM = 32768 * scale rows (d_key, d_group, d_weight, d_tier)
+//!   - Hash table build: open-addressing linear-probing SoA hash table (50% load factor)
+//!   - Fact table: N_FACT = 262144 * scale rows (f_key, f_region, f_status, f_qty, f_price, f_disc)
+//!   - Phase 1: 32-row chunked columnar bitmap predicate filter (4 predicates -> 32-bit mask)
+//!   - Phase 2: bitmap-driven hash join probe (with mask==0 fast-skip) + grouped SUM/MIN/MAX/COUNT
+//!   - Phase 3: split-u32 FNV-1a 64-bit checksum over global totals and all active groups
+//!
+//! Bit-exact parity with C99 (`db_columnar_hash_join.c`).
+
+PortCaps = [];
+
+local BASE_DIM: int[1..] = 32768;
+
+local BASE_FACT: int[1..] = 262144;
+
+local N_GROUPS: int[1..] = 256;
+
+local WORD_BITS: int[1..] = 32;
+
+local INIT_SEED: int[1..] = 820713;
+
+local LCG_MASK: int[1..] = 2147483647;
+
+local LCG_MUL: int[1..] = 1103515245;
+
+local LCG_INC: int[1..] = 12345;
+
+local KEY_MASK: int[1..] = 1073741823;
+
+local KEY_XOR: int[1..] = 324478056;
+
+local MISS_BIT: int[1..] = 1073741824;
+
+local HASH_MULT: int[1..] = 2654435761;
+
+local U32_MASK: int[1..] = 4294967295;
+
+local FNV_INIT_HI: int[1..] = 3421674724;
+
+local FNV_INIT_LO: int[1..] = 2216829733;
+
+local INF_VAL: int[1..] = 9000000000000000000;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Columnar dimension table.
+struct DimTable {
+    d_key: [int],
+    d_group: [int],
+    d_weight: [int],
+    d_tier: [int],
+    n_dim: int = 0,
+    next_seed: int = 0,
+}
+
+/// Columnar fact table.
+struct FactTable {
+    f_key: [int],
+    f_region: [int],
+    f_status: [int],
+    f_qty: [int],
+    f_price: [int],
+    f_disc: [int],
+    n_fact: int = 0,
+}
+
+/// Open-addressing linear-probing SoA hash table on dimension keys.
+struct JoinHashTable { ht_key: [int], ht_val: [int], cap: int = 0, mask: int = 0, build_probes: int = 0 }
+
+/// Bitmap predicate filter result.
+struct BitmapResult { bitmap: [int], filtered: int = 0 }
+
+/// Grouped SUM/MIN/MAX/COUNT aggregation result.
+struct AggResult { g_cnt: [int], g_sum: [int], g_min: [int], g_max: [int], matched: int = 0, probes: int = 0 }
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * LCG_MUL + LCG_INC, LCG_MASK);
+
+local hash_slot(key: int, mask: int) -> int = bitAnd(bitXor(key, shr(key, 15)) * HASH_MULT, mask);
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local gs(a: [Utf8String], i: int) -> Utf8String = a[i] else #outOfBounds -> @sentinel "0";
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_i(n: int, v: int) -> [int] = for _ in 0..<n { v };
+
+local fnv64_mix_u32(h: Hash64, w: int) -> Hash64 {
+    xlo = bitAnd(bitXor(h.lo, bitAnd(w, U32_MASK)), U32_MASK);
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_mix_i64(h: Hash64, v: int) -> Hash64 {
+    lo = bitAnd(v, U32_MASK);
+    hi = bitAnd(shr(v, 32), U32_MASK);
+    fnv64_mix_u32(fnv64_mix_u32(h, lo), hi)
+}
+
+local u32_hex(w: int) -> Utf8String = loop k {
+    initial .acc = "";
+    while k < 8;
+    nib = bitAnd(shr(w, (7 - k) * 4), 15);
+    acc' = acc ++ gs(HEX_CH, nib);
+}.acc;
+
+local next_pow2_at_least(target: int) -> int = loop {
+    initial .cap = 64;
+    while cap < target;
+    cap' = shl(cap, 1);
+}.cap;
+
+local init_dim_table(n_dim: int, seed: int) -> DimTable {
+    res = loop i {
+        initial .s = seed;
+        initial .dk = fill_i(n_dim, 0);
+        initial .dg = fill_i(n_dim, 0);
+        initial .dw = fill_i(n_dim, 0);
+        initial .dt = fill_i(n_dim, 0);
+        while i < n_dim;
+        key = bitXor(bitAnd((i + 1) * HASH_MULT, KEY_MASK), KEY_XOR);
+        s1 = lcg_next(s);
+        grp = bitAnd(shr(s1, 12), 255);
+        wt = 1 + bitAnd(shr(s1, 20), 15);
+        s2 = lcg_next(s1);
+        tier = bitAnd(shr(s2, 18), 7);
+        s' = s2;
+        dk' = si(dk, i, key);
+        dg' = si(dg, i, grp);
+        dw' = si(dw, i, wt);
+        dt' = si(dt, i, tier);
+    };
+    DimTable(d_key: res.dk, d_group: res.dg, d_weight: res.dw, d_tier: res.dt, n_dim:, next_seed: res.s)
+}
+
+local build_hash_table(dim: DimTable) -> JoinHashTable {
+    cap = next_pow2_at_least(dim.n_dim * 2);
+    mask = cap - 1;
+    res = loop i {
+        initial .hk = fill_i(cap, -1);
+        initial .hv = fill_i(cap, 0);
+        initial .probes = 0;
+        while i < dim.n_dim;
+        k = gi(dim.d_key, i);
+        ins = loop {
+            initial .slot = hash_slot(k, mask);
+            initial .step = 0;
+            while gi(hk, slot) != -1;
+            slot' = bitAnd(slot + 1, mask);
+            step' = step + 1;
+        };
+        hk' = si(hk, ins.slot, k);
+        hv' = si(hv, ins.slot, i);
+        probes' = probes + ins.step + 1;
+    };
+    JoinHashTable(ht_key: res.hk, ht_val: res.hv, cap:, mask:, build_probes: res.probes)
+}
+
+local init_fact_table(dim: DimTable, n_fact: int, seed: int) -> FactTable {
+    n_dim = dim.n_dim;
+    res = loop r {
+        initial .s = seed;
+        initial .fk = fill_i(n_fact, 0);
+        initial .fr = fill_i(n_fact, 0);
+        initial .fs = fill_i(n_fact, 0);
+        initial .fq = fill_i(n_fact, 0);
+        initial .fp = fill_i(n_fact, 0);
+        initial .fd = fill_i(n_fact, 0);
+        while r < n_fact;
+        s1 = lcg_next(s);
+        hit_flag = bitAnd(shr(s1, 16), 3);
+        key = if hit_flag != 0 { gi(dim.d_key, shr(s1, 3) mod n_dim) } else {
+            bitOr(bitAnd(s1, KEY_MASK), MISS_BIT)
+        };
+        reg = bitAnd(shr(s1, 18), 15);
+        st = bitAnd(shr(s1, 22), 7);
+        s2 = lcg_next(s1);
+        qty = 1 + bitAnd(shr(s2, 10), 63);
+        price = 100 + bitAnd(shr(s2, 16), 4095);
+        disc = bitAnd(shr(s2, 26), 15);
+        s' = s2;
+        fk' = si(fk, r, key);
+        fr' = si(fr, r, reg);
+        fs' = si(fs, r, st);
+        fq' = si(fq, r, qty);
+        fp' = si(fp, r, price);
+        fd' = si(fd, r, disc);
+    };
+    FactTable(
+        f_key: res.fk,
+        f_region: res.fr,
+        f_status: res.fs,
+        f_qty: res.fq,
+        f_price: res.fp,
+        f_disc: res.fd,
+        n_fact:,
+    )
+}
+
+local build_predicate_bitmap(fact: FactTable, n_words: int) -> BitmapResult {
+    res = loop w {
+        initial .bm = fill_i(n_words, 0);
+        initial .filtered = 0;
+        while w < n_words;
+        base = w * WORD_BITS;
+        word = loop b {
+            initial .mask = 0;
+            initial .cnt = 0;
+            while b < WORD_BITS;
+            r = base + b;
+            reg = gi(fact.f_region, r);
+            st = gi(fact.f_status, r);
+            qty = gi(fact.f_qty, r);
+            disc = gi(fact.f_disc, r);
+            pass = reg >= 2 && reg <= 11 && st != 0 && st != 7 && qty >= 5 && disc <= 11;
+            mask' = if pass { bitOr(mask, shl(1, b)) } else { mask };
+            cnt' = if pass { cnt + 1 } else { cnt };
+        };
+        bm' = si(bm, w, word.mask);
+        filtered' = filtered + word.cnt;
+    };
+    BitmapResult(bitmap: res.bm, filtered: res.filtered)
+}
+
+local probe_word(
+    dim: DimTable,
+    ht: JoinHashTable,
+    fact: FactTable,
+    base: int,
+    mask0: int,
+    agg0: AggResult,
+) -> AggResult {
+    res = loop {
+        initial .mask = mask0;
+        initial .b = 0;
+        initial .gc = agg0.g_cnt;
+        initial .gs_arr = agg0.g_sum;
+        initial .gmn = agg0.g_min;
+        initial .gmx = agg0.g_max;
+        initial .matched = agg0.matched;
+        initial .probes = agg0.probes;
+        while mask != 0;
+        if bitAnd(mask, 1) != 0 {
+            r = base + b;
+            fk = gi(fact.f_key, r);
+            pr = loop {
+                initial .slot = hash_slot(fk, ht.mask);
+                initial .k = gi(ht.ht_key, hash_slot(fk, ht.mask));
+                initial .steps = 1;
+                while k != -1 && k != fk;
+                ns = bitAnd(slot + 1, ht.mask);
+                slot' = ns;
+                k' = gi(ht.ht_key, ns);
+                steps' = steps + 1;
+            };
+            if pr.k == fk {
+                drow = gi(ht.ht_val, pr.slot);
+                net = gi(fact.f_qty, r)
+                    * gi(fact.f_price, r)
+                    * (100 - gi(fact.f_disc, r))
+                    * gi(dim.d_weight, drow)
+                    + gi(dim.d_tier, drow) * 17;
+                g = gi(dim.d_group, drow);
+                cur_mn = gi(gmn, g);
+                cur_mx = gi(gmx, g);
+                gc' = si(gc, g, gi(gc, g) + 1);
+                gs_arr' = si(gs_arr, g, gi(gs_arr, g) + net);
+                gmn' = if net < cur_mn { si(gmn, g, net) } else { gmn };
+                gmx' = if net > cur_mx { si(gmx, g, net) } else { gmx };
+                matched' = matched + 1;
+                probes' = probes + pr.steps;
+            } else {
+                gc' = gc;
+                gs_arr' = gs_arr;
+                gmn' = gmn;
+                gmx' = gmx;
+                matched' = matched;
+                probes' = probes + pr.steps;
+            }
+        } else {
+            gc' = gc;
+            gs_arr' = gs_arr;
+            gmn' = gmn;
+            gmx' = gmx;
+            matched' = matched;
+            probes' = probes;
+        };
+        mask' = shr(mask, 1);
+        b' = b + 1;
+    };
+    AggResult(
+        g_cnt: res.gc,
+        g_sum: res.gs_arr,
+        g_min: res.gmn,
+        g_max: res.gmx,
+        matched: res.matched,
+        probes: res.probes,
+    )
+}
+
+local probe_and_aggregate(
+    dim: DimTable,
+    ht: JoinHashTable,
+    fact: FactTable,
+    bitmap: [int],
+    n_words: int,
+) -> AggResult {
+    agg0 = AggResult(
+        g_cnt: fill_i(N_GROUPS, 0),
+        g_sum: fill_i(N_GROUPS, 0),
+        g_min: fill_i(N_GROUPS, INF_VAL),
+        g_max: fill_i(N_GROUPS, 0 - INF_VAL),
+        matched: 0,
+        probes: 0,
+    );
+    res = loop w {
+        initial .agg = agg0;
+        while w < n_words;
+        mask = gi(bitmap, w);
+        agg' = if mask == 0 { agg } else { probe_word(dim, ht, fact, w * WORD_BITS, mask, agg) };
+    };
+    res.agg
+}
+
+local run_bench(scale: int) -> (Utf8String, int) {
+    n_dim = BASE_DIM * scale;
+    n_fact = BASE_FACT * scale;
+    n_words = n_fact / WORD_BITS;
+    dim = init_dim_table(n_dim, INIT_SEED);
+    ht = build_hash_table(dim);
+    fact = init_fact_table(dim, n_fact, dim.next_seed);
+    bm = build_predicate_bitmap(fact, n_words);
+    agg = probe_and_aggregate(dim, ht, fact, bm.bitmap, n_words);
+    h0 = fnv64_mix_i64(
+        fnv64_mix_i64(
+            fnv64_mix_i64(
+                fnv64_mix_i64(
+                    fnv64_mix_i64(
+                        fnv64_mix_i64(
+                            fnv64_mix_i64(
+                                fnv64_mix_i64(Hash64(hi: FNV_INIT_HI, lo: FNV_INIT_LO), scale),
+                                n_dim,
+                            ),
+                            n_fact,
+                        ),
+                        ht.cap,
+                    ),
+                    ht.build_probes,
+                ),
+                bm.filtered,
+            ),
+            agg.matched,
+        ),
+        agg.probes,
+    );
+    fold = loop g {
+        initial .active = 0;
+        initial .tsum = 0;
+        initial .gmn = INF_VAL;
+        initial .gmx = 0 - INF_VAL;
+        initial .hh = h0;
+        while g < N_GROUPS;
+        c = gi(agg.g_cnt, g);
+        if c > 0 {
+            sm = gi(agg.g_sum, g);
+            mn = gi(agg.g_min, g);
+            mx = gi(agg.g_max, g);
+            active' = active + 1;
+            tsum' = tsum + sm;
+            gmn' = if mn < gmn { mn } else { gmn };
+            gmx' = if mx > gmx { mx } else { gmx };
+            hh' = fnv64_mix_i64(
+                fnv64_mix_i64(fnv64_mix_i64(fnv64_mix_i64(fnv64_mix_i64(hh, g), c), sm), mn),
+                mx,
+            );
+        } else {
+            active' = active;
+            tsum' = tsum;
+            gmn' = gmn;
+            gmx' = gmx;
+            hh' = hh;
+        };
+    };
+    ok = bm.filtered > 0
+        && agg.matched > 0
+        && agg.matched <= bm.filtered
+        && fold.active > 0
+        && agg.probes >= bm.filtered
+        && fold.gmn <= fold.gmx;
+    ok_i = if ok { 1 } else { 0 };
+    chk = u32_hex(fold.hh.hi) ++ u32_hex(fold.hh.lo);
+    line = "db_columnar_hash_join scale=${scale} dim=${n_dim} fact=${n_fact} ht_cap=${ht.cap}"
+        ++ " filtered=${bm.filtered} matched=${agg.matched} groups=${fold.active}"
+        ++ " probes=${agg.probes} sum=${fold.tsum} min=${fold.gmn} max=${fold.gmx}"
+        ++ " ok=${ok_i} checksum=${chk}\n";
+    (line, if ok { 0 } else { 1 })
+}
+
+/// CLI entrypoint for the columnar vectorized hash join + bitmap predicate filter benchmark.
+main(m: MainArgs) -> int {
+    bs = if m.args.len > 1 { m.args[1].bytes() } else { "1".bytes() };
+    r = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if b >= 0 && b <= 9 && a <= 1000000 { (a * 10 + b, true) } else { (a, false) };
+    };
+    scale = if r.ok && r.a > 0 && r.a <= 1000000 { r.a } else { 1 };
+    (out, rc) = run_bench(scale);
+    m.stdout <- out;
+    rc
+}
