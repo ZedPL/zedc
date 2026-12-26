@@ -1,0 +1,466 @@
+//! Pure-Zed (`PortCaps = []`) EXDC (External Don't-Care) 6-input K-cut `LUT6` & 7-input `MUXF7` synthesizer
+//! for Xilinx Kintex-7 (`f4pga/prjxray` + `openXC7/nextpnr-xilinx`), exploiting ZIR `EdgeFact.domain`
+//! (`IntInterval`, `Congruence`, `finite_set`) to eliminate constant LSBs, synthesize exact
+//! `(on_mask, dc_mask)` 64-bit truth tables, collapse unreachable minterms, shrink `LUT6`/`MUXF7` trees, and
+//! prove exact output equivalence over all reachable inputs.
+
+PortCaps = [];
+
+import fpga_kintex7.kintex7_exdc_kcut_synth_helpers.{
+    ConstBitSummary,
+    CutWire,
+    EXDC_K6,
+    EXDC_K7,
+    ExdcEdgeDomain,
+    ExdcError,
+    ExdcLut6Cell,
+    ExdcSynthNode,
+    ExdcSynthReport,
+    Mask64,
+    exdc_analyze_const_bits,
+    exdc_popcount32,
+    exdc_signal_pattern_feasible,
+    exdc_validate_domain,
+    m64_all,
+    m64_and,
+    m64_bin64,
+    m64_get,
+    m64_is_zero,
+    m64_or,
+    m64_popcount,
+    m64_set,
+    m64_zero,
+};
+
+local struct Lut6Masks { on_mask: Mask64, dc_mask: Mask64, reachable: int }
+
+local struct SupportMatch { found: bool, sub: int, seen0: Mask64, seen1: Mask64 }
+
+local fmt_u(v: int) -> Utf8String = if v < 10 { from_codepoint(48 + v) } else {
+    fmt_u(v div 10) ++ from_codepoint(48 + v mod 10)
+};
+
+local bel_name(bel: int) -> Utf8String = if bel == 0 { "A" } else if bel == 1 { "B" } else if bel == 2 {
+    "C"
+} else { "D" };
+
+/// Compacts bits of [minterm] at positions set in bitmask [sub] into a contiguous low-bit index.
+local compact_bits(minterm: int, sub: int, k: int) -> int = loop i {
+    initial .out = 0;
+    initial .pos = 0;
+    while i < k;
+    if bitAnd(shr(sub, i), 1) == 1 {
+        b = bitAnd(shr(minterm, i), 1);
+        out' = if b == 1 { bitOr(out, shl(1, pos)) } else { out };
+        pos' = pos + 1;
+    };
+}.out;
+
+/// Replicates a `p`-input truth table (`0 <= p <= 6`) across all 64 `LUT6` `INIT` entries.
+local replicate_lut6_init(compact_tt: Mask64, p: int) -> Mask64 {
+    pmask = shl(1, p) - 1;
+    loop i {
+        initial .out = m64_zero();
+        while i < 64;
+        out' = if m64_get(compact_tt, bitAnd(i, pmask)) == 1 { m64_set(out, i) } else { out };
+    }.out
+}
+
+/// Validates a K-cut wire list against [signals] and maximum arity [max_k] fail-closed.
+exdc_validate_cut(signals: [ExdcEdgeDomain], wires: [CutWire], max_k: int) -> ExdcError | #ok {
+    if wires.len <= 0 || wires.len > max_k || signals.len <= 0 { #errInvalidCut } else {
+        loop i {
+            initial .err: ExdcError | #ok = #ok;
+            while err is #ok && i < wires.len;
+            w = wires[i];
+            if w.sig_id < 0 || w.sig_id >= signals.len {
+                err' = #errInvalidCut;
+            } else {
+                d = signals[w.sig_id];
+                if !exdc_validate_domain(d) {
+                    err' = #errInvalidDomain;
+                } else if !exdc_signal_pattern_feasible(d, 0, 0) {
+                    err' = #errUnsatDomain;
+                } else if w.bit_pos < 0 || w.bit_pos >= d.bit_width {
+                    err' = #errInvalidCut;
+                } else {
+                    dup = loop j {
+                        initial .d_hit = false;
+                        while !d_hit && j < i;
+                        wj = wires[j];
+                        if wj.sig_id == w.sig_id && wj.bit_pos == w.bit_pos {
+                            d_hit' = true;
+                        };
+                    }.d_hit;
+                    if dup {
+                        err' = #errInvalidCut;
+                    };
+                };
+            };
+        }.err
+    }
+}
+
+/// Returns `true` iff [minterm] over [wires] is simultaneously reachable under all [signals].
+exdc_minterm_reachable(signals: [ExdcEdgeDomain], wires: [CutWire], minterm: int) -> bool = loop i {
+    initial .ok = true;
+    while ok && i < wires.len;
+    sid = wires[i].sig_id;
+    first = loop prev {
+        initial .is_first = true;
+        while is_first && prev < i;
+        if wires[prev].sig_id == sid {
+            is_first' = false;
+        };
+    }.is_first;
+    if first {
+        req = loop j {
+            initial .rm = 0;
+            initial .rv = 0;
+            while j < wires.len;
+            wj = wires[j];
+            if wj.sig_id == sid {
+                bm = shl(1, wj.bit_pos);
+                rm' = bitOr(rm, bm);
+                if bitAnd(shr(minterm, j), 1) == 1 {
+                    rv' = bitOr(rv, bm);
+                };
+            };
+        };
+        ok' = exdc_signal_pattern_feasible(signals[sid], req.rm, req.rv);
+    };
+}.ok;
+
+/// Builds exact 64-bit `(on_mask, dc_mask, reachable)` for a `k <= 6` cut from [spec_on].
+local build_lut6_masks_raw(signals: [ExdcEdgeDomain], wires: [CutWire], spec_on: Mask64) -> Lut6Masks {
+    k = wires.len;
+    n_m = shl(1, k);
+    base = loop m {
+        initial .on_m = m64_zero();
+        initial .dc_m = m64_zero();
+        initial .rc = 0;
+        while m < n_m;
+        if exdc_minterm_reachable(signals, wires, m) {
+            rc' = rc + 1;
+            if m64_get(spec_on, m) == 1 {
+                on_m' = m64_set(on_m, m);
+            };
+        } else {
+            dc_m' = m64_set(dc_m, m);
+        };
+    };
+    Lut6Masks(
+        on_mask: replicate_lut6_init(base.on_m, k),
+        dc_mask: replicate_lut6_init(base.dc_m, k),
+        reachable: base.rc,
+    )
+}
+
+/// Public `(on_mask, dc_mask, reachable)` builder for a `k <= 6` K-cut with fail-closed validation.
+exdc_build_lut6_masks(signals: [ExdcEdgeDomain], wires: [CutWire], spec_on: Mask64) -> (Mask64, Mask64, int)
+    | ExdcError = match exdc_validate_cut(signals, wires, EXDC_K6) {
+    (e is ExdcError) -> e,
+    #ok -> {
+        r = build_lut6_masks_raw(signals, wires, spec_on);
+        if r.reachable == 0 { #errUnsatDomain } else { (r.on_mask, r.dc_mask, r.reachable) }
+    },
+};
+
+/// Tests whether support subset [sub] (`popcount(sub) <= 6`) separates all reachable `on`/`off` minterms.
+local test_support_subset(
+    on_lo: Mask64,
+    dc_lo: Mask64,
+    on_hi: Mask64,
+    dc_hi: Mask64,
+    k: int,
+    sub: int,
+) -> SupportMatch {
+    n_m = shl(1, k);
+    st = loop m {
+        initial .s0 = m64_zero();
+        initial .s1 = m64_zero();
+        while m < n_m;
+        is_dc = if m < 64 { m64_get(dc_lo, m) } else { m64_get(dc_hi, m - 64) };
+        if is_dc == 0 {
+            is_on = if m < 64 { m64_get(on_lo, m) } else { m64_get(on_hi, m - 64) };
+            idx = compact_bits(m, sub, k);
+            if is_on == 1 {
+                s1' = m64_set(s1, idx);
+            } else {
+                s0' = m64_set(s0, idx);
+            };
+        };
+    };
+    SupportMatch(found: m64_is_zero(m64_and(st.s0, st.s1)), sub:, seen0: st.s0, seen1: st.s1)
+}
+
+/// Searches subsets of `wires` (`k <= 7`) in increasing cardinality `0..=max_p` for globally optimal support.
+local find_min_support(
+    on_lo: Mask64,
+    dc_lo: Mask64,
+    on_hi: Mask64,
+    dc_hi: Mask64,
+    k: int,
+    max_p: int,
+) -> SupportMatch {
+    n_sub = shl(1, k);
+    loop p {
+        initial .best = SupportMatch(found: false, sub: 0, seen0: m64_zero(), seen1: m64_zero());
+        while !best.found && p <= max_p;
+        hit = loop sub {
+            initial .cur = SupportMatch(found: false, sub: 0, seen0: m64_zero(), seen1: m64_zero());
+            while !cur.found && sub < n_sub;
+            if exdc_popcount32(sub) == p {
+                cand = test_support_subset(on_lo, dc_lo, on_hi, dc_hi, k, sub);
+                if cand.found {
+                    cur' = cand;
+                };
+            };
+        }.cur;
+        if hit.found {
+            best' = hit;
+        };
+    }.best
+}
+
+/// Extracts the compacted wire list selected by support bitmask [sub].
+local select_wires(wires: [CutWire], sub: int) -> [CutWire] = loop i {
+    initial .out: [CutWire] = [];
+    while i < wires.len;
+    if bitAnd(shr(sub, i), 1) == 1 {
+        out*.push(wires[i]);
+    };
+}.out;
+
+/// Reads the bit value of wire [target] inside [minterm] over [orig_wires].
+local wire_bit_in_minterm(target: CutWire, orig_wires: [CutWire], minterm: int) -> int = loop j {
+    initial .v = 0;
+    while j < orig_wires.len;
+    ow = orig_wires[j];
+    if ow.sig_id == target.sig_id && ow.bit_pos == target.bit_pos {
+        v' = bitAnd(shr(minterm, j), 1);
+    };
+}.v;
+
+/// Evaluates a single synthesized [ExdcLut6Cell] on [minterm] over [orig_wires].
+local eval_lut6_cell(cell: ExdcLut6Cell, orig_wires: [CutWire], minterm: int) -> int {
+    addr = loop i {
+        initial .a = 0;
+        while i < cell.wires.len;
+        if wire_bit_in_minterm(cell.wires[i], orig_wires, minterm) == 1 {
+            a' = bitOr(a, shl(1, i));
+        };
+    }.a;
+    m64_get(cell.init, addr)
+}
+
+/// Evaluates a synthesized [ExdcSynthNode] on [minterm] over [orig_wires].
+local eval_synth_node(node: ExdcSynthNode, orig_wires: [CutWire], minterm: int) -> int = match node {
+    #const0 -> 0,
+    #const1 -> 1,
+    #singleLut6(c) -> eval_lut6_cell(c, orig_wires, minterm),
+    #muxf7Tree(lo_c, hi_c, sel_w) -> if wire_bit_in_minterm(sel_w, orig_wires, minterm) == 0 {
+        eval_lut6_cell(lo_c, orig_wires, minterm)
+    } else { eval_lut6_cell(hi_c, orig_wires, minterm) },
+};
+
+/// Exhaustively proves output equivalence of [node] against `(spec_lo, spec_hi)` over ALL reachable inputs.
+exdc_verify_synth_equiv(
+    signals: [ExdcEdgeDomain],
+    orig_wires: [CutWire],
+    spec_lo: Mask64,
+    spec_hi: Mask64,
+    node: ExdcSynthNode,
+) -> bool {
+    inv_ok = match node {
+        #const0 -> true,
+        #const1 -> true,
+        #singleLut6(c) -> m64_is_zero(m64_and(c.on_mask, c.dc_mask)),
+        #muxf7Tree(lo_c, hi_c, _) -> m64_is_zero(m64_and(lo_c.on_mask, lo_c.dc_mask))
+            && m64_is_zero(m64_and(hi_c.on_mask, hi_c.dc_mask)),
+    };
+    if !inv_ok { false } else {
+        n_m = shl(1, orig_wires.len);
+        loop m {
+            initial .ok = true;
+            while ok && m < n_m;
+            if exdc_minterm_reachable(signals, orig_wires, m) {
+                exp = if m < 64 { m64_get(spec_lo, m) } else { m64_get(spec_hi, m - 64) };
+                if exp != eval_synth_node(node, orig_wires, m) {
+                    ok' = false;
+                };
+            };
+        }.ok
+    }
+}
+
+/// Builds a [ExdcLut6Cell] from a valid support match and compacted masks.
+local make_lut6_cell(
+    wires: [CutWire],
+    m: SupportMatch,
+    on_m: Mask64,
+    dc_m: Mask64,
+    reachable: int,
+) -> ExdcLut6Cell {
+    kept = select_wires(wires, m.sub);
+    p = kept.len;
+    ExdcLut6Cell(
+        lut_k: p,
+        wires: kept,
+        init: replicate_lut6_init(m.seen1, p),
+        on_mask: on_m,
+        dc_mask: dc_m,
+        dropped_wires: wires.len - p,
+        reachable_minterms: reachable,
+    )
+}
+
+/// Synthesizes a 1..=6-input K-cut into a minimal Kintex-7 `LUT6` (or `CONST0`/`CONST1`) with EXDC.
+exdc_synth_lut6_cut(signals: [ExdcEdgeDomain], wires: [CutWire], spec_on: Mask64) -> ExdcSynthReport
+    | ExdcError = match exdc_validate_cut(signals, wires, EXDC_K6) {
+    (e is ExdcError) -> e,
+    #ok -> {
+        k = wires.len;
+        ms = build_lut6_masks_raw(signals, wires, spec_on);
+        if ms.reachable == 0 { #errUnsatDomain } else {
+            best = find_min_support(ms.on_mask, ms.dc_mask, m64_zero(), m64_zero(), k, k);
+            if !best.found { #errEquivMismatch } else {
+                p = exdc_popcount32(best.sub);
+                node = if p == 0 { if m64_get(best.seen1, 0) == 1 { #const1 } else { #const0 } } else {
+                    #singleLut6(make_lut6_cell(wires, best, ms.on_mask, ms.dc_mask, ms.reachable))
+                };
+                if !exdc_verify_synth_equiv(signals, wires, spec_on, m64_zero(), node) {
+                    #errEquivMismatch
+                } else {
+                    ExdcSynthReport(
+                        node:,
+                        orig_inputs: k,
+                        synth_inputs: p,
+                        luts_used: if p == 0 { 0 } else { 1 },
+                        muxf7_used: 0,
+                        reachable_minterms: ms.reachable,
+                        equiv_proven: true,
+                    )
+                }
+            }
+        }
+    },
+};
+
+/// Builds `(on_lo, dc_lo, on_hi, dc_hi, reachable)` for a 7-input `MUXF7` K-cut (`128` minterms).
+local build_muxf7_masks(signals: [ExdcEdgeDomain], wires: [CutWire], spec_lo: Mask64, spec_hi: Mask64) -> (
+    Mask64,
+    Mask64,
+    Mask64,
+    Mask64,
+    int,
+) {
+    st = loop m {
+        initial .on_lo = m64_zero();
+        initial .dc_lo = m64_zero();
+        initial .on_hi = m64_zero();
+        initial .dc_hi = m64_zero();
+        initial .rc = 0;
+        while m < 128;
+        reach = exdc_minterm_reachable(signals, wires, m);
+        if m < 64 {
+            if reach {
+                rc' = rc + 1;
+                if m64_get(spec_lo, m) == 1 {
+                    on_lo' = m64_set(on_lo, m);
+                };
+            } else {
+                dc_lo' = m64_set(dc_lo, m);
+            };
+        } else {
+            idx = m - 64;
+            if reach {
+                rc' = rc + 1;
+                if m64_get(spec_hi, idx) == 1 {
+                    on_hi' = m64_set(on_hi, idx);
+                };
+            } else {
+                dc_hi' = m64_set(dc_hi, idx);
+            };
+        };
+    };
+    (st.on_lo, st.dc_lo, st.on_hi, st.dc_hi, st.rc)
+}
+
+/// Synthesizes a 7-input K-cut into `CONST`, a collapsed single `LUT6`, or `2x LUT6 + MUXF7` with EXDC.
+exdc_synth_muxf7_cut(
+    signals: [ExdcEdgeDomain],
+    wires: [CutWire],
+    spec_lo: Mask64,
+    spec_hi: Mask64,
+) -> ExdcSynthReport | ExdcError = if wires.len != EXDC_K7 { #errInvalidCut } else {
+    match exdc_validate_cut(signals, wires, EXDC_K7) {
+        (e is ExdcError) -> e,
+        #ok -> {
+            (on_lo, dc_lo, on_hi, dc_hi, rc) = build_muxf7_masks(signals, wires, spec_lo, spec_hi);
+            if rc == 0 { #errUnsatDomain } else {
+                best = find_min_support(on_lo, dc_lo, on_hi, dc_hi, EXDC_K7, EXDC_K6);
+                if best.found {
+                    p = exdc_popcount32(best.sub);
+                    node = if p == 0 { if m64_get(best.seen1, 0) == 1 { #const1 } else { #const0 } } else {
+                        c_dc = replicate_lut6_init(m64_and(m64_or(best.seen0, best.seen1), m64_zero()), p);
+                        #singleLut6(make_lut6_cell(wires, best, replicate_lut6_init(best.seen1, p), c_dc, rc))
+                    };
+                    if !exdc_verify_synth_equiv(signals, wires, spec_lo, spec_hi, node) {
+                        #errEquivMismatch
+                    } else {
+                        ExdcSynthReport(
+                            node:,
+                            orig_inputs: EXDC_K7,
+                            synth_inputs: p,
+                            luts_used: if p == 0 { 0 } else { 1 },
+                            muxf7_used: 0,
+                            reachable_minterms: rc,
+                            equiv_proven: true,
+                        )
+                    }
+                } else {
+                    w6 = select_wires(wires, 63);
+                    b_lo = find_min_support(on_lo, dc_lo, m64_zero(), m64_zero(), EXDC_K6, EXDC_K6);
+                    b_hi = find_min_support(on_hi, dc_hi, m64_zero(), m64_zero(), EXDC_K6, EXDC_K6);
+                    c_lo = make_lut6_cell(w6, b_lo, on_lo, dc_lo, 64 - m64_popcount(dc_lo));
+                    c_hi = make_lut6_cell(w6, b_hi, on_hi, dc_hi, 64 - m64_popcount(dc_hi));
+                    node = #muxf7Tree(c_lo, c_hi, wires[EXDC_K6]);
+                    if !exdc_verify_synth_equiv(signals, wires, spec_lo, spec_hi, node) {
+                        #errEquivMismatch
+                    } else {
+                        ExdcSynthReport(
+                            node:,
+                            orig_inputs: EXDC_K7,
+                            synth_inputs: EXDC_K7,
+                            luts_used: 2,
+                            muxf7_used: 1,
+                            reachable_minterms: rc,
+                            equiv_proven: true,
+                        )
+                    }
+                }
+            }
+        },
+    }
+};
+
+/// Emits canonical `f4pga/prjxray` FASM `INIT[63:0]` / `F7AMUX` / `F7BMUX` lines for [node].
+k7_exdc_emit_fasm(node: ExdcSynthNode, tile_x: int, tile_y: int, slice_idx: int, bel_idx: int) -> Utf8String {
+    pfx = "CLBLL_L_X" ++ fmt_u(tile_x) ++ "Y" ++ fmt_u(tile_y) ++ ".SLICEL_X" ++ fmt_u(slice_idx) ++ ".";
+    match node {
+        #const0 -> pfx ++ bel_name(bel_idx) ++ "LUT.INIT[63:0]=64'b" ++ m64_bin64(m64_zero()),
+        #const1 -> pfx ++ bel_name(bel_idx) ++ "LUT.INIT[63:0]=64'b" ++ m64_bin64(m64_all()),
+        #singleLut6(c) -> pfx ++ bel_name(bel_idx) ++ "LUT.INIT[63:0]=64'b" ++ m64_bin64(c.init),
+        #muxf7Tree(lo_c, hi_c, _) -> {
+            b0 = if bel_idx < 2 { 0 } else { 2 };
+            mux_s = if bel_idx < 2 { "F7AMUX" } else { "F7BMUX" };
+            l0 = pfx ++ bel_name(b0) ++ "LUT.INIT[63:0]=64'b" ++ m64_bin64(lo_c.init);
+            l1 = pfx ++ bel_name(b0 + 1) ++ "LUT.INIT[63:0]=64'b" ++ m64_bin64(hi_c.init);
+            l0 ++ "\n" ++ l1 ++ "\n" ++ pfx ++ mux_s
+        },
+    }
+}
+
+/// Convenience wrapper exposing [exdc_analyze_const_bits] from the primary synthesizer module.
+exdc_drop_const_lsbs(d: ExdcEdgeDomain) -> ConstBitSummary | ExdcError = exdc_analyze_const_bits(d);
