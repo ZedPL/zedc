@@ -1,0 +1,482 @@
+//! Cross-module workspace range types, import seeding, type resolution, and expression/statement/declaration
+//! verification helpers (`PortCaps = []`, `@ws_strict`) for `static_ws_ranges.zed` (S43 & S61).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.call_arg_reorder.{slot_to_arg_index};
+import stage1_driver.mod_graph.{ParsedUnit};
+import stage1_driver.mod_topo.{ImportSpec};
+import stage1_driver.static_ext.{plan_static_call_arg_slots};
+import stage1_driver.static_facets.{
+    FnFacetInfo,
+    StaticTypeMeta,
+    empty_type_meta,
+    extract_type_meta_aliased_with_consts,
+    meta_hi_incl,
+    unwrap_decl_annots_static,
+};
+import stage1_driver.static_range_check.{
+    check_expr_range_static,
+    check_punned_range_static,
+    collect_unit_const_env,
+};
+import stage1_driver.static_range_check_decl.{expr_children};
+import stage1_driver.static_range_check_stmt.{check_loop_typed_initials};
+import stage1_driver.static_range_const.{join_ty_path_ext};
+import stage1_driver.static_range_eval.{RangeCtx};
+import stage1_driver.static_range_eval_ext.{iv_m, join_meta, unwrap_e};
+import stage1_driver.types.{CompileErr};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type CMap = Map(Utf8String, int);
+
+local type Env = Map(Utf8String, StaticTypeMeta);
+
+local type Fns = Map(Utf8String, FnFacetInfo);
+
+/// Per-struct field names and resolved range metadata for cross-module struct constructor checks.
+struct StructRangeInfo { field_names: [Str], field_metas: [StaticTypeMeta], any_range: bool }
+
+/// Exported cross-module range metadata collected from a single workspace unit.
+struct WsUnitExport {
+    pub_fns: Fns,
+    pub_ar: Map(Str, [int]),
+    pub_sts: Map(Str, StructRangeInfo),
+    pub_syms: [Str],
+    pub_env: Env,
+}
+
+/// Seeded import environment for a workspace unit prior to local declaration collection.
+struct UnitSeed {
+    fns: Fns,
+    ovl: Set(Str),
+    sts: Map(Str, StructRangeInfo),
+    als: Env,
+    st_canon: Map(Str, Str),
+    ws_env: Env,
+}
+
+/// Per-unit workspace range collection state combining seeded imports, local declarations, and exports.
+struct UnitCol {
+    sd: UnitSeed,
+    sf: Env,
+    mr: Fns,
+    u_fns: Map(int, FnFacetInfo),
+    u_mret: Map(int, StaticTypeMeta),
+    tbinds: [(ExprId, StaticTypeMeta)],
+    exp: WsUnitExport,
+}
+
+local sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Returns `true` iff function facet metadata [fi] carries any parameter or return integer range.
+fn_has_any_range(fi: FnFacetInfo) -> bool = fi.ret_meta.has_range
+    || loop i {
+        initial .h = false;
+        while i < fi.param_metas.len && !h;
+        h' = fi.param_metas[i].has_range;
+    }.h;
+
+/// Merges function facet metadata [fi] under key [k] in [m], joining return ranges on overloads.
+merge_fn_facet(m: Fns, k: Str, fi: FnFacetInfo) -> Fns = match m.get(k) {
+    #notFound -> m.set(k, fi),
+    prev -> m.set(k, prev with { ret_meta = join_meta(prev.ret_meta, fi.ret_meta) }),
+};
+
+/// Resolves static type metadata for [tid] using unit constants [ext], local aliases [al], and imported
+/// aliases [imp_al].
+resolve_ws_ty(
+    a: AstArena,
+    it: Sym,
+    ext: CMap,
+    al: Map(Str, TypeId),
+    imp_al: Env,
+    tid: TypeId,
+) -> StaticTypeMeta | CompileErr = match extract_type_meta_aliased_with_consts(a, it, ext, true, al, tid, 8) {
+    #err(e) -> #err(e),
+    m0 -> match arena_ty(a, tid) {
+        #name(ps) -> if m0.has_range || m0.elem_has_range then m0 else imp_al.get(join_ty_path_ext(it, ps))
+            else #notFound -> @sentinel m0,
+        #array(etid) -> if m0.elem_has_range { m0 } else {
+            match resolve_ws_ty(a, it, ext, al, imp_al, etid) {
+                #err(e) -> #err(e),
+                em -> if em.has_range || em.elem_has_range then m0 with {
+                    is_array = true,
+                    elem_has_range = true,
+                    elem_lo = if em.has_range then em.range_lo else em.elem_lo,
+                    elem_hi = if em.has_range then meta_hi_incl(em) else em.elem_hi,
+                } else m0,
+            }
+        },
+        _ -> m0,
+    },
+};
+
+local copy_env_tag(dst_e: Env, src_e: Env, sk: Str, dk: Str) -> Env = match src_e.get(sk) {
+    #notFound -> dst_e,
+    m -> dst_e.set(dk, m),
+};
+
+local copy_sym_seed(sd: UnitSeed, exp: WsUnitExport, src: Str, dst: Str) -> UnitSeed {
+    (ff1, ov1) = match exp.pub_ar.get(src) {
+        #notFound -> (sd.fns, sd.ovl),
+        ars -> {
+            ff0 = match exp.pub_fns.get(src) { #notFound -> sd.fns, fi -> merge_fn_facet(sd.fns, dst, fi) };
+            (
+                loop k {
+                    initial .m = ff0;
+                    while k < ars.len;
+                    a = gi(ars, k, 0);
+                    (sk, dk) = (src ++ "#" ++ span_int_to_dec(a), dst ++ "#" ++ span_int_to_dec(a));
+                    m' = match exp.pub_fns.get(sk) { #notFound -> m, fi -> merge_fn_facet(m, dk, fi) };
+                }.m,
+                if sd.fns.contains(dst) then sd.ovl.insert(dst) else sd.ovl,
+            )
+        },
+    };
+    e1 = copy_env_tag(sd.ws_env, exp.pub_env, "e:" ++ src, "@ws_else_ret:" ++ dst);
+    e2 = copy_env_tag(e1, exp.pub_env, "r:" ++ src, "@ws_ret_st:" ++ dst);
+    e3 = copy_env_tag(e2, exp.pub_env, "re:" ++ src, "@ws_ret_elem_st:" ++ dst);
+    e4 = copy_env_tag(e3, exp.pub_env, "c:" ++ src, dst);
+    (sc1, e5) = match exp.pub_env.get("s:" ++ src) {
+        #notFound -> (sd.st_canon, e4),
+        sm -> (sd.st_canon.set(dst, sm.order), e4.set("@ws_st:" ++ dst, sm)),
+    };
+    (als1, e6) = match exp.pub_env.get("a:" ++ src) {
+        #notFound -> (sd.als, e5),
+        am -> (sd.als.set(dst, am), e5.set("@ws_alias:" ++ dst, am)),
+    };
+    sts1 = match exp.pub_sts.get(src) { #notFound -> sd.sts, si -> sd.sts.set(dst, si) };
+    UnitSeed(fns: ff1, ovl: ov1, sts: sts1, als: als1, st_canon: sc1, ws_env: e6)
+}
+
+/// Seeds a unit's cross-module range environment from its [imps] and prior exported units [exps].
+seed_unit_ws(imps: [ImportSpec], exps: Map(Str, WsUnitExport)) -> UnitSeed = loop i {
+    initial .sd = UnitSeed(fns: Map(), ovl: Set(), sts: Map(), als: Map(), st_canon: Map(), ws_env: Map());
+    while i < imps.len;
+    imp = imps[i];
+    sd' = match exps.get(imp.mod_name) {
+        #notFound -> sd,
+        exp -> if imp.is_selective {
+            loop k {
+                initial .s = sd;
+                while k < imp.names.len;
+                s' = copy_sym_seed(s, exp, imp.names[k], imp.names[k]);
+            }.s
+        } else {
+            pfx = imp.alias ++ ".";
+            s1 = loop k {
+                initial .s = sd;
+                initial .ks = exp.pub_ar.keys();
+                while k < ks.len;
+                s' = copy_sym_seed(s, exp, ks[k], pfx ++ ks[k]);
+            }.s;
+            loop k {
+                initial .s = s1;
+                while k < exp.pub_syms.len;
+                s' = copy_sym_seed(s, exp, exp.pub_syms[k], pfx ++ exp.pub_syms[k]);
+            }.s
+        },
+    };
+}.sd;
+
+local find_sep7(k: Str, b3: int) -> int = loop i {
+    initial .hit = -1;
+    while i + 7 <= k.byte_len && hit < 0;
+    if (k.byte_at(i) else #outOfBounds -> @sentinel 0) == 95
+        && (k.byte_at(i + 1) else #outOfBounds -> @sentinel 0) == 95
+        && (k.byte_at(i + 2) else #outOfBounds -> @sentinel 0) == 36
+        && (k.byte_at(i + 3) else #outOfBounds -> @sentinel 0) == b3
+        && (k.byte_at(i + 4) else #outOfBounds -> @sentinel 0) == 36
+        && (k.byte_at(i + 5) else #outOfBounds -> @sentinel 0) == 95
+        && (k.byte_at(i + 6) else #outOfBounds -> @sentinel 0) == 95 {
+        hit' = i;
+    };
+}.hit;
+
+local merge_env_into(base: Env, add: Env) -> Env = loop k {
+    initial .e = base;
+    initial .ks = add.keys();
+    while k < ks.len;
+    e' = match add.get(ks[k]) { #notFound -> e, m -> e.set(ks[k], m) };
+}.e;
+
+local build_ws_rc(u: ParsedUnit, sd: UnitSeed, all_sf: Env, all_mret: Fns) -> RangeCtx {
+    e2 = merge_env_into(
+        merge_env_into(collect_unit_const_env(u.arena, u.it, u.top_decls), sd.ws_env),
+        all_sf,
+    );
+    e3 = loop k {
+        initial .e = e2;
+        initial .ks = u.scope.consts.keys();
+        while k < ks.len;
+        key = ks[k];
+        v = u.scope.consts.get(key) else #notFound -> @sentinel 0;
+        pk = find_sep7(key, 107);
+        pf = if pk < 0 then find_sep7(key, 102) else -1;
+        e' = if pk >= 0
+            && pk + 7 < key.byte_len
+            && (key.byte_at(pk + 7) else #outOfBounds -> @sentinel 0) == 35 {
+            e.set(key.slice(0, pk) ++ "[" ++ key.slice(pk + 7, key.byte_len) ++ "]", iv_m(v, v))
+        } else if pf >= 0 && pf + 7 < key.byte_len {
+            e.set(key.slice(0, pf) ++ "." ++ key.slice(pf + 7, key.byte_len), iv_m(v, v))
+        } else if pk < 0 { e.set(key, iv_m(v, v) with { order = "@c" }) } else { e };
+    }.e;
+    f_all = loop k {
+        initial .f = sd.fns;
+        initial .ks = all_mret.keys();
+        while k < ks.len;
+        f' = match all_mret.get(ks[k]) { #notFound -> f, fi -> f.set(ks[k], fi) };
+    }.f;
+    RangeCtx(arena: u.arena, it: u.it, fns: f_all, env: e3.set("@ws_strict", empty_type_meta()))
+}
+
+local check_ws_arg_list(
+    rc: RangeCtx,
+    call_eid: ExprId,
+    names: [Str],
+    metas: [StaticTypeMeta],
+    args: [CallArg],
+    ctx: Str,
+    is_ovl: bool,
+) -> CompileErr | #none = match plan_static_call_arg_slots(rc.it, names, args) {
+    #err(_) -> #none,
+    plan -> loop p {
+        initial .err: CompileErr | #none = #none;
+        while p < names.len && p < metas.len && err is #none;
+        if metas[p].has_range {
+            src = slot_to_arg_index(plan, p);
+            if src >= 0 && src < args.len {
+                err' = match args[src].value {
+                    #none -> match args[src].label {
+                        #none -> err,
+                        ls -> match check_punned_range_static(rc, call_eid, sym(rc.it, ls), metas[p]) {
+                            #err(e) -> #err(e),
+                            #ok -> err,
+                        },
+                    },
+                    av -> if is_ovl
+                        && match arena_expr(rc.arena, unwrap_e(rc.arena, av)) {
+                            (#string(_) | #stringInterp(_) | #float(_) | #bool(_) | #atom(_)) -> true,
+                            _ -> false,
+                        } { err } else {
+                        match check_expr_range_static(rc, av, metas[p], ctx, true) {
+                            #err(e) -> #err(e),
+                            #ok -> err,
+                        }
+                    },
+                };
+            };
+        };
+    }.err,
+};
+
+local lookup_ws_call_target(sd: UnitSeed, cn: Str, argc: int) -> (bool, [Str], [StaticTypeMeta], Str) = if cn
+    == "" { (false, [], [], "") } else {
+    match match sd.fns.get(cn ++ "#" ++ span_int_to_dec(argc)) { #notFound -> sd.fns.get(cn), f -> f } {
+        #notFound -> match sd.sts.get(cn) {
+            #notFound -> (false, [], [], ""),
+            si -> (si.any_range, si.field_names, si.field_metas, "struct field"),
+        },
+        fi -> (fn_has_any_range(fi), fi.param_names, fi.param_metas, "parameter"),
+    }
+};
+
+local check_fn_body_returns(rc: RangeCtx, body: ExprId, rm: StaticTypeMeta) -> CompileErr | #none {
+    re = match arena_expr(rc.arena, body) { #block(blk) -> blk.tail else #none -> @sentinel -1, _ -> body };
+    r0: CompileErr | #none = if re < 0 then #none else match check_expr_range_static(
+        rc,
+        re,
+        rm,
+        "return",
+        true,
+    ) {
+        #err(e) -> #err(e),
+        #ok -> #none,
+    };
+    match r0 {
+        #err(e) -> #err(e),
+        #none -> loop {
+            initial .stk: [int] = [body];
+            initial .err: CompileErr | #none = #none;
+            while stk.len > 0 && err is #none;
+            (top, rest) = (gi(stk, stk.len - 1, -1), stk.slice(0, stk.len - 1));
+            (stk', err') = match arena_expr(rc.arena, top) {
+                #lambda(_) -> (rest, err),
+                #block(blk) -> {
+                    bs = loop i {
+                        initial .s = match blk.tail { #none -> rest, te -> rest.push(te) };
+                        initial .er = err;
+                        while i < blk.stmts.len && er is #none;
+                        (s', er') = match arena_stmt(rc.arena, gi(blk.stmts, i, -1)) {
+                            #return(es) -> if es.len > 0 then (
+                                s,
+                                match check_expr_range_static(rc, gi(es, 0, -1), rm, "return", true) {
+                                    #err(e) -> #err(e),
+                                    #ok -> er,
+                                },
+                            ) else (s, er),
+                            #bind(sb) -> (s.push(sb.value), er),
+                            #initial(si) -> (s.push(si.value), er),
+                            (#while(e) | #until(e) | #expr(e)) -> (s.push(e), er),
+                            _ -> (s, er),
+                        };
+                    };
+                    (bs.s, bs.er)
+                },
+                _ -> (rest ++ expr_children(rc.arena, top), err),
+            };
+        }.err,
+    }
+}
+
+local check_ws_exprs(u: ParsedUnit, sd: UnitSeed, sf: Env, mr: Fns, rc0: RangeCtx | #none) -> (
+    RangeCtx | #none,
+    CompileErr | #none,
+) {
+    st = loop k {
+        initial .rc_o = rc0;
+        initial .err: CompileErr | #none = #none;
+        while k < u.arena.exprs.len && err is #none;
+        match arena_expr(u.arena, k) {
+            #call(c) -> {
+                cn = match arena_expr(u.arena, unwrap_e(u.arena, c.callee)) {
+                    #name(s) -> sym(u.it, s),
+                    #field(ef) -> match arena_expr(u.arena, ef.receiver) {
+                        #name(rs) -> sym(u.it, rs) ++ "." ++ sym(u.it, ef.field),
+                        _ -> "",
+                    },
+                    _ -> "",
+                };
+                (hit, nms, ms, ctx) = lookup_ws_call_target(sd, cn, c.args.len);
+                if hit {
+                    rc = match rc_o { #none -> build_ws_rc(u, sd, sf, mr), r -> r };
+                    (rc_o', err') = (rc, check_ws_arg_list(rc, k, nms, ms, c.args, ctx, sd.ovl.contains(cn)));
+                };
+            },
+            #methodCall(mc) -> {
+                cn = match arena_expr(u.arena, unwrap_e(u.arena, mc.receiver)) {
+                    #name(rs) -> if u.scope.unit_aliases.contains(sym(u.it, rs)) then sym(u.it, rs)
+                        ++ "."
+                        ++ sym(u.it, mc.method) else "",
+                    _ -> "",
+                };
+                (hit, nms, ms, ctx) = lookup_ws_call_target(sd, cn, mc.args.len);
+                if hit {
+                    rc = match rc_o { #none -> build_ws_rc(u, sd, sf, mr), r -> r };
+                    (rc_o', err') = (
+                        rc,
+                        check_ws_arg_list(rc, k, nms, ms, mc.args, ctx, sd.ovl.contains(cn)),
+                    );
+                };
+            },
+            #loop(lp) -> if match arena_expr(u.arena, unwrap_e(u.arena, lp.body)) {
+                #block(blk) -> loop i {
+                    initial .h = false;
+                    while i < blk.stmts.len && !h;
+                    h' = match arena_stmt(u.arena, gi(blk.stmts, i, -1)) {
+                        #initial(si) -> si.target is #typed(_),
+                        _ -> false,
+                    };
+                }.h,
+                _ -> false,
+            } {
+                rc = match rc_o { #none -> build_ws_rc(u, sd, sf, mr), r -> r };
+                (rc_o', err') = (
+                    rc,
+                    match check_loop_typed_initials(u.arena, u.it, rc.fns, rc.env, lp) {
+                        #err(e) -> #err(e),
+                        #ok -> err,
+                    },
+                );
+            },
+            _ -> {},
+        };
+    };
+    (st.rc_o, st.err)
+}
+
+local check_ws_stmts_and_decls(
+    u: ParsedUnit,
+    al: Map(Str, TypeId),
+    col: UnitCol,
+    rc0: RangeCtx | #none,
+) -> #ok | CompileErr {
+    st1 = loop i {
+        initial .rc_o = rc0;
+        initial .err: CompileErr | #none = #none;
+        while i < col.tbinds.len && err is #none;
+        rc = match rc_o { #none -> build_ws_rc(u, col.sd, col.sf, col.mr), r -> r };
+        (ve, tm) = col.tbinds[i];
+        (rc_o', err') = (
+            rc,
+            match check_expr_range_static(rc, ve, tm, "binding", true) { #err(e) -> #err(e), #ok -> err },
+        );
+    };
+    st2 = loop s {
+        initial .rc_o = st1.rc_o;
+        initial .err = st1.err;
+        while s < u.arena.stmts.len && err is #none;
+        (tid, ve) = match arena_stmt(u.arena, s) {
+            #bind(sb) -> (sb.ty else #none -> @sentinel -1, sb.value),
+            #initial(si) -> match si.target { #typed(itd) -> (itd.ty, si.value), _ -> (-1, -1) },
+            _ -> (-1, -1),
+        };
+        if tid >= 0 {
+            match resolve_ws_ty(u.arena, u.it, u.scope.consts, al, col.sd.als, tid) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                tm -> if tm.has_range {
+                    rc = match rc_o { #none -> build_ws_rc(u, col.sd, col.sf, col.mr), r -> r };
+                    (rc_o', err') = (
+                        rc,
+                        match check_expr_range_static(rc, ve, tm, "binding", true) {
+                            #err(e) -> #err(e),
+                            #ok -> err,
+                        },
+                    );
+                },
+            };
+        };
+    };
+    st3 = loop i {
+        initial .rc_o = st2.rc_o;
+        initial .err = st2.err;
+        while i < u.top_decls.len && err is #none;
+        (iid, _, _, _) = unwrap_decl_annots_static(u.arena, u.it, gi(u.top_decls, i, -1));
+        match arena_decl(u.arena, iid) {
+            #function(f) -> match col.u_fns.get(iid) {
+                #notFound -> {},
+                fi -> if fi.ret_meta.has_range {
+                    rc = match rc_o { #none -> build_ws_rc(u, col.sd, col.sf, col.mr), r -> r };
+                    (rc_o', err') = (rc, check_fn_body_returns(rc, f.body, fi.ret_meta));
+                },
+            },
+            #method(dm) -> match col.u_mret.get(iid) {
+                #notFound -> {},
+                rm -> if rm.has_range {
+                    rc = match rc_o { #none -> build_ws_rc(u, col.sd, col.sf, col.mr), r -> r };
+                    (rc_o', err') = (rc, check_fn_body_returns(rc, dm.body, rm));
+                },
+            },
+            _ -> {},
+        };
+    };
+    match st3.err { #err(e) -> #err(e), #none -> #ok }
+}
+
+/// Enforces cross-module `@ws_strict` range bounds on all calls, loops, bindings, and returns in [u].
+check_ws_unit(u: ParsedUnit, al: Map(Str, TypeId), col: UnitCol) -> #ok | CompileErr {
+    (rc1, e1) = check_ws_exprs(u, col.sd, col.sf, col.mr, #none);
+    match e1 { #err(e) -> #err(e), #none -> check_ws_stmts_and_decls(u, al, col, rc1) }
+}
