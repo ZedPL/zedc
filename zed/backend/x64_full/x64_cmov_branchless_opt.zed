@@ -1,0 +1,455 @@
+//! Branchless x86-64 `cmovcc` and `setcc` select fusion pass (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Operates over canonical x86-64 machine-code byte streams in `O(N)`:
+//! 1. Converts diamond register-select sequences (`cmp; jcc L1; mov r, a; jmp L2; L1: mov r, b; L2:`) into
+//!    branchless `cmp; mov r, a; cmovcc r, b` (or single `cmovcc` when `r == a` or `r == b` with inverted
+//!    condition code).
+//! 2. Converts single-arm triangle selects (`cmp; jcc L1; mov r, a; L1:`) into `cmp; cmov(!cc) r, a`.
+//! 3. Converts boolean 0/1 branch diamonds (`cmp; jcc L1; mov r, 0; jmp L2; L1: mov r, 1; L2:`) into
+//!    branchless `cmp; setcc r8; movzx r64, r8` (inverting `cc` for `1/0` polarity).
+//! 4. Preserves `@cryptosafe` functions verbatim and fails closed on side-effecting calls, potentially
+//!    faulting memory loads/stores, pinned branch targets, and relocated instructions.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import decode.{decode_inst};
+import encode.{encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, inst_rr, mk_inst};
+
+local REG_MAX = 15;
+
+local CC_MAX = 15;
+
+/// Telemetry counters emitted by [x64_cmov_branchless_opt].
+struct CmovOptStats {
+    cmov_fused: int,
+    setcc_fused: int,
+    tri_cmov_fused: int,
+    noop_elided: int,
+    rejected_side_effect: int,
+    rejected_mem_fault: int,
+    rejected_pinned: int,
+    skipped_cryptosafe: int,
+}
+
+/// Result of branchless `cmovcc`/`setcc` select fusion over an x86-64 machine-code buffer.
+struct CmovOptResult { code: [int], relocs: [int], changed: bool, stats: CmovOptStats }
+
+local struct DecStream { ok: bool, insts: [X64Inst], starts: [int], pc_to_idx: [int] }
+
+local struct CfgMeta { ok: bool, bt: [int], in_deg: [int], has_rel: [int], rel_inst: [int], rel_delta: [int] }
+
+local struct EmitAcc {
+    ins: [X64Inst],
+    bt: [int],
+    orig: [int],
+    old_to_new: [int],
+    stats: CmovOptStats,
+    changed: bool,
+}
+
+/// Returns a zero-initialized [CmovOptStats] record.
+cmov_opt_stats_zero() -> CmovOptStats = CmovOptStats(
+    cmov_fused: 0,
+    setcc_fused: 0,
+    tri_cmov_fused: 0,
+    noop_elided: 0,
+    rejected_side_effect: 0,
+    rejected_mem_fault: 0,
+    rejected_pinned: 0,
+    skipped_cryptosafe: 0,
+);
+
+/// Returns `true` iff [r] is a valid general-purpose select destination (excluding `rsp` and `rbp`).
+x64_is_valid_select_dst(r: int) -> bool = r >= 0 && r <= REG_MAX && r != REG[#rsp] && r != REG[#rbp];
+
+/// Returns `true` iff [op] produces architectural `RFLAGS` consumable by `jcc`/`cmovcc`/`setcc`.
+x64_is_flag_producer(op: int) -> bool = op == OP[#cmp_rr]
+    || op == OP[#cmp_ri]
+    || op == OP[#test_rr]
+    || op == OP[#ucomisd]
+    || op == OP[#sub_rr]
+    || op == OP[#sub_ri]
+    || op == OP[#add_rr]
+    || op == OP[#add_ri]
+    || op == OP[#and_rr]
+    || op == OP[#and_ri]
+    || op == OP[#or_rr]
+    || op == OP[#xor_rr];
+
+/// Returns `true` iff [op] performs a memory load or store that could fault or mutate memory if speculated.
+x64_is_mem_fault_op(op: int) -> bool = op == OP[#load_mem]
+    || op == OP[#load_sib]
+    || op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_load]
+    || op == OP[#movsd_store]
+    || op == OP[#movsd_rip]
+    || op == EXT_OP[#load_rip]
+    || op == EXT_OP[#store_sib]
+    || op == EXT_OP[#movaps_load]
+    || op == EXT_OP[#movaps_store]
+    || op == EXT_OP[#movsd_load_sib]
+    || op == EXT_OP[#movsd_store_sib]
+    || op == EXT_OP[#vmovsd_load_sib]
+    || op == EXT_OP[#vmovsd_store_sib];
+
+/// Returns `true` iff [op] has control-flow, stack, trap, or call side effects unsafe to speculate.
+x64_is_side_effect_op(op: int) -> bool = op == OP[#call_rel32]
+    || op == OP[#call_reg]
+    || op == OP[#jmp_reg]
+    || op == OP[#jmp_rel32]
+    || op == OP[#jcc_rel32]
+    || op == OP[#ret]
+    || op == OP[#ud2]
+    || op == OP[#idiv_r]
+    || op == OP[#push_r]
+    || op == OP[#pop_r];
+
+/// Returns `(is_const_01, dst_reg, value)` iff [inst] canonically materializes `0` or `1` into a GPR.
+local const_01_val(inst: X64Inst) -> (bool, int, int) {
+    op = inst.op;
+    if op == OP[#mov_ri32] && (inst.imm == 0 || inst.imm == 1) { (true, inst.dst, inst.imm) } else if op
+        == OP[#mov_eax_imm32]
+        && (inst.imm == 0 || inst.imm == 1) { (true, REG[#rax], inst.imm) } else if op == OP[#movabs]
+        && (inst.imm == 0 || inst.imm == 1) { (true, inst.dst, inst.imm) } else if (op == OP[#xor_rr]
+        || op == EXT_OP[#xor32_rr])
+        && inst.dst == inst.src { (true, inst.dst, 0) } else { (false, 0, 0) }
+}
+
+/// Decodes [code] into canonical instructions, start PCs, and a byte-PC-to-index lookup table in `O(N)`.
+local dec_stream_pcs(code: [int]) -> DecStream {
+    n = code.len;
+    st = loop {
+        initial off = 0;
+        initial .insts: [X64Inst] = [];
+        initial .starts: [int] = [];
+        initial .p2i = fill_ints(n + 1, -1);
+        initial .ok = true;
+        while off < n && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            res -> {
+                (p2i', off') = (si(p2i, off, insts.len), res.next_off);
+                insts*.push(res.inst);
+                starts*.push(off);
+            },
+        };
+    };
+    p2 = si(st.p2i, n, st.insts.len);
+    DecStream(ok: st.ok, insts: st.insts, starts: st.starts.push(n), pc_to_idx: p2)
+}
+
+/// Binary-searches [starts] for the unique instruction index `idx` with `starts[idx] <= off < starts[idx+1]`.
+local find_inst_for_off(starts: [int], m: int, off: int) -> int {
+    if m <= 0 || off < 0 || off >= gi(starts, m, 0) { -1 } else {
+        loop {
+            initial lo = 0;
+            initial hi = m - 1;
+            initial .ans = -1;
+            while lo <= hi && ans < 0;
+            mid = lo + (hi - lo) div 2;
+            (s, e) = (gi(starts, mid, 0), gi(starts, mid + 1, 0));
+            if off < s {
+                hi' = mid - 1;
+            } else if off >= e {
+                lo' = mid + 1;
+            } else {
+                ans' = mid;
+            };
+        }.ans
+    }
+}
+
+/// Resolves relocation ownership, intra-function branch target indices, and per-instruction in-degrees.
+local analyze_cfg_meta(ds: DecStream, relocs: [int], code_len: int) -> CfgMeta {
+    m = ds.insts.len;
+    r_st = loop r {
+        initial .has_r = fill_ints(m, 0);
+        initial .r_inst = fill_ints(relocs.len, -1);
+        initial .r_delta = fill_ints(relocs.len, 0);
+        initial .ok = ds.ok;
+        while r < relocs.len && ok;
+        ro = gi(relocs, r, -1);
+        idx = find_inst_for_off(ds.starts, m, ro);
+        if idx < 0 {
+            ok' = false;
+        } else {
+            (has_r', r_inst', r_delta') = (
+                si(has_r, idx, 1),
+                si(r_inst, r, idx),
+                si(r_delta, r, ro - gi(ds.starts, idx, 0)),
+            );
+        };
+    };
+    b_st = loop k {
+        initial .bt = fill_ints(m, -1);
+        initial .ind = fill_ints(m + 1, 0);
+        initial .ok = r_st.ok;
+        while k < m && ok;
+        op = ds.insts[k].op;
+        if (op == OP[#jcc_rel32] || op == OP[#jmp_rel32]) && gi(r_st.has_r, k, 0) == 0 {
+            tpc = gi(ds.starts, k + 1, 0) + ds.insts[k].disp;
+            tidx = if tpc >= 0 && tpc <= code_len then gi(ds.pc_to_idx, tpc, -1) else -1;
+            if tidx < 0 || tidx > m {
+                ok' = false;
+            } else {
+                (bt', ind') = (si(bt, k, tidx), si(ind, tidx, gi(ind, tidx, 0) + 1));
+            };
+        };
+    };
+    CfgMeta(
+        ok: b_st.ok,
+        bt: b_st.bt,
+        in_deg: b_st.ind,
+        has_rel: r_st.has_r,
+        rel_inst: r_st.r_inst,
+        rel_delta: r_st.r_delta,
+    )
+}
+
+local push_emit(acc: EmitAcc, inst: X64Inst, bt_old: int, orig_k: int) -> EmitAcc = acc with {
+    ins = acc.ins.push(inst),
+    bt = acc.bt.push(bt_old),
+    orig = acc.orig.push(orig_k),
+};
+
+/// Emits branchless `cmovcc` (or elides no-op) for a verified pure GPR-select diamond.
+local emit_diamond_cmov(acc: EmitAcc, r: int, sa: int, sb: int, cc: int, can_elide: bool) -> (EmitAcc, int) {
+    if r == sa && r == sb && can_elide {
+        (acc with { changed = true, stats = acc.stats with { noop_elided = acc.stats.noop_elided + 1 } }, 4)
+    } else if r == sa {
+        a1 = push_emit(acc, mk_inst(OP[#cmovcc], r, sb, 0, 0, cc, 0, 0), -1, -1);
+        (a1 with { changed = true, stats = a1.stats with { cmov_fused = a1.stats.cmov_fused + 1 } }, 4)
+    } else if r == sb {
+        a1 = push_emit(acc, mk_inst(OP[#cmovcc], r, sa, 0, 0, bitXor(cc, 1), 0, 0), -1, -1);
+        (a1 with { changed = true, stats = a1.stats with { cmov_fused = a1.stats.cmov_fused + 1 } }, 4)
+    } else {
+        a1 = push_emit(acc, inst_rr(OP[#mov_rr], r, sa), -1, -1);
+        a2 = push_emit(a1, mk_inst(OP[#cmovcc], r, sb, 0, 0, cc, 0, 0), -1, -1);
+        (a2 with { changed = true, stats = a2.stats with { cmov_fused = a2.stats.cmov_fused + 1 } }, 4)
+    }
+}
+
+/// Attempts diamond fusion (`jcc L1; arm_a; jmp L2; L1: arm_b; L2:`) at index [k].
+local try_fuse_diamond(acc: EmitAcc, ds: DecStream, meta: CfgMeta, k: int) -> (EmitAcc, int) {
+    (m, cc) = (ds.insts.len, ds.insts[k].cc);
+    if k + 4 > m
+        || cc < 0
+        || cc > CC_MAX
+        || gi(meta.bt, k, -1) != k + 3
+        || ds.insts[k + 2].op != OP[#jmp_rel32]
+        || gi(meta.has_rel, k + 2, 0) != 0
+        || gi(meta.bt, k + 2, -1) != k + 4 { (acc, 0) } else if gi(meta.has_rel, k + 1, 0) != 0
+        || gi(meta.has_rel, k + 3, 0) != 0
+        || gi(meta.in_deg, k + 1, 0) != 0
+        || gi(meta.in_deg, k + 2, 0) != 0
+        || gi(meta.in_deg, k + 3, 0) != 1 {
+        (acc with { stats = acc.stats with { rejected_pinned = acc.stats.rejected_pinned + 1 } }, 0)
+    } else {
+        (arm_a, arm_b) = (ds.insts[k + 1], ds.insts[k + 3]);
+        if x64_is_side_effect_op(arm_a.op) || x64_is_side_effect_op(arm_b.op) {
+            (
+                acc with {
+                    stats = acc.stats with { rejected_side_effect = acc.stats.rejected_side_effect + 1 },
+                },
+                0,
+            )
+        } else if x64_is_mem_fault_op(arm_a.op) || x64_is_mem_fault_op(arm_b.op) {
+            (acc with { stats = acc.stats with { rejected_mem_fault = acc.stats.rejected_mem_fault + 1 } }, 0)
+        } else {
+            (ok_a, da, va) = const_01_val(arm_a);
+            (ok_b, db, vb) = const_01_val(arm_b);
+            if ok_a && ok_b && da == db && x64_is_valid_select_dst(da) && va != vb {
+                scc = if va == 0 then cc else bitXor(cc, 1);
+                a1 = push_emit(acc, mk_inst(OP[#setcc], da, 0, 0, 0, scc, 0, 0), -1, -1);
+                a2 = push_emit(a1, inst_rr(OP[#movzx_r64_r8], da, da), -1, -1);
+                (
+                    a2 with {
+                        changed = true,
+                        stats = a2.stats with { setcc_fused = a2.stats.setcc_fused + 1 },
+                    },
+                    4,
+                )
+            } else if arm_a.op == OP[#mov_rr]
+                && arm_b.op == OP[#mov_rr]
+                && arm_a.dst == arm_b.dst
+                && x64_is_valid_select_dst(arm_a.dst) {
+                emit_diamond_cmov(acc, arm_a.dst, arm_a.src, arm_b.src, cc, k + 4 < m)
+            } else { (acc, 0) }
+        }
+    }
+}
+
+/// Attempts single-arm triangle fusion (`jcc L1; mov r, a; L1:`) at index [k].
+local try_fuse_triangle(acc: EmitAcc, ds: DecStream, meta: CfgMeta, k: int) -> (EmitAcc, int) {
+    (m, cc) = (ds.insts.len, ds.insts[k].cc);
+    if k + 2 > m || cc < 0 || cc > CC_MAX || gi(meta.bt, k, -1) != k + 2 { (acc, 0) } else if gi(
+        meta.has_rel,
+        k + 1,
+        0,
+    )
+        != 0
+        || gi(meta.in_deg, k + 1, 0) != 0 {
+        (acc with { stats = acc.stats with { rejected_pinned = acc.stats.rejected_pinned + 1 } }, 0)
+    } else {
+        arm = ds.insts[k + 1];
+        if x64_is_side_effect_op(arm.op) {
+            (
+                acc with {
+                    stats = acc.stats with { rejected_side_effect = acc.stats.rejected_side_effect + 1 },
+                },
+                0,
+            )
+        } else if x64_is_mem_fault_op(arm.op) {
+            (acc with { stats = acc.stats with { rejected_mem_fault = acc.stats.rejected_mem_fault + 1 } }, 0)
+        } else if arm.op == OP[#mov_rr] && x64_is_valid_select_dst(arm.dst) {
+            if arm.dst == arm.src && k + 2 < m {
+                (
+                    acc with {
+                        changed = true,
+                        stats = acc.stats with { noop_elided = acc.stats.noop_elided + 1 },
+                    },
+                    2,
+                )
+            } else {
+                a1 = push_emit(
+                    acc,
+                    mk_inst(OP[#cmovcc], arm.dst, arm.src, 0, 0, bitXor(cc, 1), 0, 0),
+                    -1,
+                    -1,
+                );
+                (
+                    a1 with {
+                        changed = true,
+                        stats = a1.stats with { tri_cmov_fused = a1.stats.tri_cmov_fused + 1 },
+                    },
+                    2,
+                )
+            }
+        } else { (acc, 0) }
+    }
+}
+
+/// Runs the linear rewrite scan over [ds], recording exact `old_to_new` index mappings.
+local rewrite_stream(ds: DecStream, meta: CfgMeta) -> EmitAcc {
+    m = ds.insts.len;
+    init_acc = EmitAcc(
+        ins: [],
+        bt: [],
+        orig: [],
+        old_to_new: fill_ints(m + 1, 0),
+        stats: cmov_opt_stats_zero(),
+        changed: false,
+    );
+    fin = loop {
+        initial k = 0;
+        initial .acc = init_acc;
+        while k < m;
+        acc0 = acc with { old_to_new = si(acc.old_to_new, k, acc.ins.len) };
+        can_try = ds.insts[k].op == OP[#jcc_rel32]
+            && gi(meta.has_rel, k, 0) == 0
+            && k > 0
+            && x64_is_flag_producer(ds.insts[k - 1].op);
+        if can_try {
+            (acc1, step1) = try_fuse_diamond(acc0, ds, meta, k);
+            if step1 > 0 {
+                (acc', k') = (acc1, k + step1);
+            } else {
+                (acc2, step2) = try_fuse_triangle(acc1, ds, meta, k);
+                if step2 > 0 {
+                    (acc', k') = (acc2, k + step2);
+                } else {
+                    (acc', k') = (push_emit(acc2, ds.insts[k], gi(meta.bt, k, -1), -1), k + 1);
+                };
+            };
+        } else {
+            orig_k = if gi(meta.has_rel, k, 0) != 0 then k else -1;
+            (acc', k') = (push_emit(acc0, ds.insts[k], gi(meta.bt, k, -1), orig_k), k + 1);
+        };
+    }.acc;
+    fin with { old_to_new = si(fin.old_to_new, m, fin.ins.len) }
+}
+
+/// Re-encodes [acc] with canonical `rel8`/`rel32` branch relaxation and remaps [relocs].
+local reencode_fused(
+    orig_code: [int],
+    orig_relocs: [int],
+    ds: DecStream,
+    meta: CfgMeta,
+    acc: EmitAcc,
+) -> CmovOptResult {
+    n2 = acc.ins.len;
+    prep = loop j {
+        initial .offs = fill_ints(n2, 0);
+        initial .ends = fill_ints(n2, 0);
+        initial .has_r = fill_ints(n2, 0);
+        initial .new_bt = fill_ints(n2, -1);
+        while j < n2;
+        ok_idx = gi(acc.orig, j, -1);
+        if ok_idx >= 0 {
+            (offs', ends', has_r') = (
+                si(offs, j, gi(ds.starts, ok_idx, 0)),
+                si(ends, j, gi(ds.starts, ok_idx + 1, 0)),
+                si(has_r, j, 1),
+            );
+        };
+        ob = gi(acc.bt, j, -1);
+        if ob >= 0 {
+            new_bt' = si(new_bt, j, gi(acc.old_to_new, ob, -1));
+        };
+    };
+    (new_code, new_offs, enc_ok) = encode_stream_relaxed(
+        orig_code,
+        acc.ins,
+        fill_ints(n2, 1),
+        prep.offs,
+        prep.ends,
+        prep.has_r,
+        prep.new_bt,
+    );
+    if !enc_ok {
+        CmovOptResult(code: orig_code, relocs: orig_relocs, changed: false, stats: acc.stats)
+    } else {
+        new_relocs = loop r {
+            initial .out: [int] = [];
+            while r < orig_relocs.len;
+            ni = gi(acc.old_to_new, gi(meta.rel_inst, r, 0), 0);
+            out*.push(gi(new_offs, ni, 0) + gi(meta.rel_delta, r, 0));
+        }.out;
+        CmovOptResult(code: new_code, relocs: new_relocs, changed: true, stats: acc.stats)
+    }
+}
+
+/// Fuses pure, trap-free x86-64 branch-select diamonds and triangles into branchless `cmovcc` and
+/// `setcc + movzx` sequences.
+///
+/// ## Params
+/// - [code]: Canonical x86-64 machine-code bytes.
+/// - [relocs]: Byte offsets of relocations within [code].
+/// - [cryptosafe]: When `true`, preserves [code] and [relocs] verbatim without rewriting.
+///
+/// ## Returns
+/// [CmovOptResult] with optimized bytes, remapped relocations, and fusion/rejection telemetry.
+x64_cmov_branchless_opt(code: [int], relocs: [int], cryptosafe: bool) -> CmovOptResult {
+    if cryptosafe {
+        CmovOptResult(
+            code:,
+            relocs:,
+            changed: false,
+            stats: cmov_opt_stats_zero() with { skipped_cryptosafe = 1 },
+        )
+    } else {
+        ds = dec_stream_pcs(code);
+        meta = analyze_cfg_meta(ds, relocs, code.len);
+        if !meta.ok { CmovOptResult(code:, relocs:, changed: false, stats: cmov_opt_stats_zero()) } else {
+            acc = rewrite_stream(ds, meta);
+            if !acc.changed { CmovOptResult(code:, relocs:, changed: false, stats: acc.stats) } else {
+                reencode_fused(code, relocs, ds, meta, acc)
+            }
+        }
+    }
+}
