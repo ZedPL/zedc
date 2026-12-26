@@ -1,0 +1,406 @@
+//! Pure-Zed (`PortCaps = []`) Myers `O(ND)` shortest-edit-script diff engine, unified diff hunk builder and
+//! formatter, and strict patch round-trip verifier (`zed/lib/coreutils/diff_myers.zed`).
+//!
+//! Implements Eugene W. Myers' `O(ND)` greedy shortest-edit-script algorithm with common prefix/suffix
+//! trimming, bounded edit limits, canonical deletion-before-insertion ordering, POSIX/GNU unified diff hunk
+//! coalescing and formatting (including `\ No newline at end of file` markers), and fail-closed edit-script
+//! and unified-hunk patch application.
+
+PortCaps = [];
+
+import coreutils.diff_myers_helpers.{
+    DIFF_NO_INDEX,
+    EditKind,
+    EditOp,
+    TextLines,
+    UnifiedHunk,
+    dm_abs,
+    dm_common_prefix,
+    dm_common_suffix,
+    dm_format_hunk_body,
+    dm_format_range,
+    dm_max2,
+    dm_min2,
+    dm_myers_backtrack,
+    dm_myers_forward,
+    dm_split_lines,
+};
+
+/// Default unified diff context line count (`diff -u` standard).
+DEFAULT_UNIFIED_CONTEXT = 3;
+
+/// Internal status codes for single-hunk patch application.
+local PATCH_OK = 0;
+
+local PATCH_ERR_MALFORMED = 1;
+
+local PATCH_ERR_CONFLICT = 2;
+
+/// Fail-closed error atoms returned by Myers diff, hunk building, and patch application.
+type DiffMyersErr = #invalidMaxEdit | #maxEditExceeded | #invalidContext | #patchConflict | #malformedHunk;
+
+/// Aggregate line-level statistics computed from a Myers edit script.
+struct DiffStats { equal_lines: int, deleted_lines: int, inserted_lines: int, edit_distance: int }
+
+/// Internal range descriptor for a single coalesced unified hunk over an edit script.
+local struct HunkSpan { start: int, end: int }
+
+/// Splits UTF-8 [text] on `\n` into lines while tracking whether a trailing newline was present.
+split_lines_strict(text: Utf8String) -> TextLines = dm_split_lines(text);
+
+/// Appends `#equal` operations for `count` lines starting at `(old_base, new_base)`.
+local push_equal_run(
+    dst: [EditOp],
+    old_lines: [Utf8String],
+    old_base: int,
+    new_base: int,
+    count: int,
+) -> [EditOp] = loop i {
+    initial .out = dst;
+    while i < count;
+    out*.push(
+        EditOp(kind: #equal, old_idx: old_base + i, new_idx: new_base + i, line: old_lines[old_base + i]),
+    );
+}.out;
+
+/// Appends all operations from [src] onto [dst].
+local append_ops(dst: [EditOp], src: [EditOp]) -> [EditOp] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out*.push(src[i]);
+}.out;
+
+/// Computes the Myers `O(ND)` shortest edit script from [old_lines] to [new_lines], failing closed with
+/// `#invalidMaxEdit` if `max_edit < 0` or `#maxEditExceeded` if the shortest edit distance exceeds
+/// `max_edit`.
+myers_diff_bounded(old_lines: [Utf8String], new_lines: [Utf8String], max_edit: int) -> [EditOp]
+    | #invalidMaxEdit
+    | #maxEditExceeded {
+    if max_edit < 0 { #invalidMaxEdit } else {
+        prefix = dm_common_prefix(old_lines, new_lines);
+        suffix = dm_common_suffix(old_lines, new_lines, prefix);
+        m = old_lines.len - prefix - suffix;
+        n = new_lines.len - prefix - suffix;
+        if m == 0 && n == 0 { push_equal_run([], old_lines, 0, 0, old_lines.len) } else if dm_abs(m - n)
+            > max_edit { #maxEditExceeded } else {
+            limit = dm_min2(m + n, max_edit);
+            fwd = dm_myers_forward(old_lines, new_lines, prefix, m, n, limit);
+            if !fwd.found { #maxEditExceeded } else {
+                mid = dm_myers_backtrack(old_lines, new_lines, prefix, m, n, fwd);
+                with_pref = push_equal_run([], old_lines, 0, 0, prefix);
+                with_mid = append_ops(with_pref, mid);
+                push_equal_run(with_mid, old_lines, old_lines.len - suffix, new_lines.len - suffix, suffix)
+            }
+        }
+    }
+}
+
+/// Computes the unbounded Myers `O(ND)` shortest edit script from [old_lines] to [new_lines].
+myers_diff(old_lines: [Utf8String], new_lines: [Utf8String]) -> [EditOp] = match myers_diff_bounded(
+    old_lines,
+    new_lines,
+    old_lines.len + new_lines.len,
+) {
+    #invalidMaxEdit -> [],
+    #maxEditExceeded -> [],
+    ops -> ops,
+};
+
+/// Computes aggregate equal, deleted, inserted, and total edit-distance counts from [ops].
+diff_stats(ops: [EditOp]) -> DiffStats {
+    st = loop i {
+        initial .eq = 0;
+        initial .del = 0;
+        initial .ins = 0;
+        while i < ops.len;
+        (eq', del', ins') = match ops[i].kind {
+            #equal -> (eq + 1, del, ins),
+            #delete -> (eq, del + 1, ins),
+            #insert -> (eq, del, ins + 1),
+        };
+    };
+    DiffStats(
+        equal_lines: st.eq,
+        deleted_lines: st.del,
+        inserted_lines: st.ins,
+        edit_distance: st.del + st.ins,
+    )
+}
+
+/// Returns the exact shortest edit distance (deletions + insertions) between [old_lines] and [new_lines].
+myers_edit_distance(old_lines: [Utf8String], new_lines: [Utf8String]) -> int = diff_stats(
+    myers_diff(old_lines, new_lines),
+).edit_distance;
+
+/// Returns `true` iff [op] is a non-equal edit (`#delete` or `#insert`).
+local is_change_op(op: EditOp) -> bool = match op.kind { #equal -> false, #delete -> true, #insert -> true };
+
+/// Coalesces non-equal operations in [ops] into inclusive index spans with up to [context] surrounding lines.
+local collect_hunk_spans(ops: [EditOp], context: int) -> [HunkSpan] {
+    n = ops.len;
+    st = loop i {
+        initial .spans: [HunkSpan] = [];
+        initial .active = false;
+        initial .h_start = 0;
+        initial .h_end = 0;
+        while i < n;
+        (spans', active', h_start', h_end') = if is_change_op(ops[i]) {
+            lo = dm_max2(0, i - context);
+            hi = dm_min2(n - 1, i + context);
+            if !active { (spans, true, lo, hi) } else if lo <= h_end + 1 {
+                (spans, true, h_start, dm_max2(h_end, hi))
+            } else { (spans ++ [HunkSpan(start: h_start, end: h_end)], true, lo, hi) }
+        } else { (spans, active, h_start, h_end) };
+    };
+    if st.active { st.spans ++ [HunkSpan(start: st.h_start, end: st.h_end)] } else { st.spans }
+}
+
+/// Computes `(old_pos, new_pos)` 0-based line cursors immediately before index [stop_idx] in [ops].
+local line_cursors_before(ops: [EditOp], stop_idx: int) -> (int, int) {
+    st = loop i {
+        initial .old_p = 0;
+        initial .new_p = 0;
+        while i < stop_idx && i < ops.len;
+        (old_p', new_p') = match ops[i].kind {
+            #equal -> (old_p + 1, new_p + 1),
+            #delete -> (old_p + 1, new_p),
+            #insert -> (old_p, new_p + 1),
+        };
+    };
+    (st.old_p, st.new_p)
+}
+
+/// Materializes one [UnifiedHunk] for inclusive span `[span.start, span.end]` inside [ops].
+local materialize_hunk(ops: [EditOp], span: HunkSpan) -> UnifiedHunk {
+    (old_begin, new_begin) = line_cursors_before(ops, span.start);
+    st = loop i {
+        initial .idx = span.start;
+        initial .old_c = 0;
+        initial .new_c = 0;
+        initial .h_ops: [EditOp] = [];
+        while idx <= span.end && idx < ops.len;
+        op = ops[idx];
+        (old_c', new_c') = match op.kind {
+            #equal -> (old_c + 1, new_c + 1),
+            #delete -> (old_c + 1, new_c),
+            #insert -> (old_c, new_c + 1),
+        };
+        h_ops*.push(op);
+        idx' = idx + 1;
+    };
+    old_start = if st.old_c == 0 { old_begin } else { old_begin + 1 };
+    new_start = if st.new_c == 0 { new_begin } else { new_begin + 1 };
+    UnifiedHunk(old_start:, old_count: st.old_c, new_start:, new_count: st.new_c, ops: st.h_ops)
+}
+
+/// Groups a Myers edit script [ops] into coalesced POSIX/GNU unified diff hunks with [context] lines of
+/// surrounding context, failing closed with `#invalidContext` if `context < 0`.
+build_unified_hunks(ops: [EditOp], context: int) -> [UnifiedHunk] | #invalidContext {
+    if context < 0 { #invalidContext } else {
+        spans = collect_hunk_spans(ops, context);
+        loop i {
+            initial .out: [UnifiedHunk] = [];
+            while i < spans.len;
+            out*.push(materialize_hunk(ops, spans[i]));
+        }.out
+    }
+}
+
+/// Formats the `@@ -a,b +c,d @@` header line (without trailing newline) for [hunk].
+format_hunk_header(hunk: UnifiedHunk) -> Utf8String = "@@ -"
+    ++ dm_format_range(hunk.old_start, hunk.old_count)
+    ++ " +"
+    ++ dm_format_range(hunk.new_start, hunk.new_count)
+    ++ " @@";
+
+/// Formats [hunks] into a complete unified diff with `--- old_label` and `+++ new_label` headers. Returns
+/// `""` when [hunks] is empty.
+format_unified_hunks(
+    hunks: [UnifiedHunk],
+    old_label: Utf8String,
+    new_label: Utf8String,
+) -> Utf8String = if hunks.len == 0 { "" } else {
+    header = "--- " ++ old_label ++ "\n+++ " ++ new_label ++ "\n";
+    loop i {
+        initial .out = header;
+        while i < hunks.len;
+        out' = out ++ dm_format_hunk_body(hunks[i], 0, 0, true, true);
+    }.out
+};
+
+/// Computes and formats a unified diff between [old_lines] and [new_lines] with [context] context lines,
+/// failing closed with `#invalidContext` if `context < 0`.
+format_unified_diff(
+    old_lines: [Utf8String],
+    new_lines: [Utf8String],
+    old_label: Utf8String,
+    new_label: Utf8String,
+    context: int,
+) -> Utf8String | #invalidContext = if context < 0 { #invalidContext } else {
+    ops = myers_diff(old_lines, new_lines);
+    match build_unified_hunks(ops, context) {
+        #invalidContext -> #invalidContext,
+        hunks -> format_unified_hunks(hunks, old_label, new_label),
+    }
+};
+
+/// Splits the trailing `#equal` op into `#delete` + `#insert` when EOF trailing-newline status differs.
+local adjust_eof_newline_ops(ops: [EditOp], old_nl: bool, new_nl: bool) -> [EditOp] {
+    if old_nl == new_nl || ops.len == 0 { ops } else {
+        last = ops[ops.len - 1];
+        match last.kind {
+            #equal -> {
+                prefix = loop i {
+                    initial .out: [EditOp] = [];
+                    while i < ops.len - 1;
+                    out*.push(ops[i]);
+                }.out;
+                prefix
+                    ++ [
+                        EditOp(kind: #delete, old_idx: last.old_idx, new_idx: DIFF_NO_INDEX, line: last.line),
+                        EditOp(kind: #insert, old_idx: DIFF_NO_INDEX, new_idx: last.new_idx, line: last.line),
+                    ]
+            },
+            _ -> ops,
+        }
+    }
+}
+
+/// Computes and formats a full unified diff between raw UTF-8 texts [old_text] and [new_text], including
+/// `\ No newline at end of file` markers when either side omits a trailing `\n`.
+format_unified_diff_text(
+    old_text: Utf8String,
+    new_text: Utf8String,
+    old_label: Utf8String,
+    new_label: Utf8String,
+    context: int,
+) -> Utf8String | #invalidContext {
+    if context < 0 { #invalidContext } else {
+        old_t = dm_split_lines(old_text);
+        new_t = dm_split_lines(new_text);
+        raw_ops = myers_diff(old_t.lines, new_t.lines);
+        ops = adjust_eof_newline_ops(raw_ops, old_t.trailing_newline, new_t.trailing_newline);
+        match build_unified_hunks(ops, context) {
+            #invalidContext -> #invalidContext,
+            hunks -> if hunks.len == 0 { "" } else {
+                header = "--- " ++ old_label ++ "\n+++ " ++ new_label ++ "\n";
+                loop i {
+                    initial .out = header;
+                    while i < hunks.len;
+                    out' = out
+                        ++ dm_format_hunk_body(
+                            hunks[i],
+                            old_t.lines.len,
+                            new_t.lines.len,
+                            old_t.trailing_newline,
+                            new_t.trailing_newline,
+                        );
+                }.out
+            },
+        }
+    }
+}
+
+/// Applies a full Myers edit script [ops] to [old_lines], verifying every `#equal` and `#delete` line and
+/// exact source consumption; fails closed with `#patchConflict` on any mismatch.
+apply_edit_script(old_lines: [Utf8String], ops: [EditOp]) -> [Utf8String] | #patchConflict {
+    st = loop i {
+        initial .old_i = 0;
+        initial .out: [Utf8String] = [];
+        initial .ok = true;
+        while ok && i < ops.len;
+        op = ops[i];
+        (old_i', out', ok') = match op.kind {
+            #equal -> if old_i < old_lines.len && old_lines[old_i] == op.line {
+                (old_i + 1, out ++ [op.line], true)
+            } else { (old_i, out, false) },
+            #delete -> if old_i < old_lines.len && old_lines[old_i] == op.line {
+                (old_i + 1, out, true)
+            } else { (old_i, out, false) },
+            #insert -> (old_i, out ++ [op.line], true),
+        };
+    };
+    if !st.ok || st.old_i != old_lines.len { #patchConflict } else { st.out }
+}
+
+/// Validates that [hunk] has consistent non-negative coordinates and op counts matching
+/// `old_count`/`new_count`.
+local hunk_counts_valid(hunk: UnifiedHunk) -> bool {
+    if hunk.old_start < 0 || hunk.old_count < 0 || hunk.new_start < 0 || hunk.new_count < 0 { false } else {
+        st = loop i {
+            initial .oc = 0;
+            initial .nc = 0;
+            while i < hunk.ops.len;
+            (oc', nc') = match hunk.ops[i].kind {
+                #equal -> (oc + 1, nc + 1),
+                #delete -> (oc + 1, nc),
+                #insert -> (oc, nc + 1),
+            };
+        };
+        st.oc == hunk.old_count && st.nc == hunk.new_count
+    }
+}
+
+/// Copies `old_lines[from_idx ..< to_idx]` onto [dst].
+local copy_line_range(
+    dst: [Utf8String],
+    old_lines: [Utf8String],
+    from_idx: int,
+    to_idx: int,
+) -> [Utf8String] = loop i {
+    initial .idx = from_idx;
+    initial .out = dst;
+    while idx < to_idx && idx < old_lines.len;
+    out*.push(old_lines[idx]);
+    idx' = idx + 1;
+}.out;
+
+/// Applies one validated [UnifiedHunk] at 0-based `cur_old` inside [old_lines].
+local apply_single_hunk(old_lines: [Utf8String], hunk: UnifiedHunk, cur_old: int, out_in: [Utf8String]) -> (
+    [Utf8String],
+    int,
+    int,
+) {
+    if !hunk_counts_valid(hunk) { (out_in, cur_old, PATCH_ERR_MALFORMED) } else {
+        target_old = if hunk.old_count == 0 { hunk.old_start } else { hunk.old_start - 1 };
+        if target_old < cur_old || target_old < 0 {
+            (out_in, cur_old, PATCH_ERR_MALFORMED)
+        } else if target_old + hunk.old_count > old_lines.len { (out_in, cur_old, PATCH_ERR_CONFLICT) } else {
+            copied = copy_line_range(out_in, old_lines, cur_old, target_old);
+            st = loop j {
+                initial .oi = target_old;
+                initial .acc = copied;
+                initial .ok = true;
+                while ok && j < hunk.ops.len;
+                op = hunk.ops[j];
+                (oi', acc', ok') = match op.kind {
+                    #equal -> if oi < old_lines.len && old_lines[oi] == op.line {
+                        (oi + 1, acc ++ [op.line], true)
+                    } else { (oi, acc, false) },
+                    #delete -> if oi < old_lines.len && old_lines[oi] == op.line {
+                        (oi + 1, acc, true)
+                    } else { (oi, acc, false) },
+                    #insert -> (oi, acc ++ [op.line], true),
+                };
+            };
+            if !st.ok { (st.acc, st.oi, PATCH_ERR_CONFLICT) } else { (st.acc, st.oi, PATCH_OK) }
+        }
+    }
+}
+
+/// Applies ordered [hunks] to [old_lines], failing closed with `#malformedHunk` on invalid coordinates,
+/// mismatched op counts, or overlapping hunks, and `#patchConflict` on line mismatch or out-of-range edits.
+apply_unified_hunks(old_lines: [Utf8String], hunks: [UnifiedHunk]) -> [Utf8String]
+    | #patchConflict
+    | #malformedHunk {
+    st = loop i {
+        initial .cur_old = 0;
+        initial .out: [Utf8String] = [];
+        initial .err = PATCH_OK;
+        while err == PATCH_OK && i < hunks.len;
+        (out', cur_old', err') = apply_single_hunk(old_lines, hunks[i], cur_old, out);
+    };
+    if st.err == PATCH_ERR_MALFORMED { #malformedHunk } else if st.err == PATCH_ERR_CONFLICT {
+        #patchConflict
+    } else { copy_line_range(st.out, old_lines, st.cur_old, old_lines.len) }
+}
