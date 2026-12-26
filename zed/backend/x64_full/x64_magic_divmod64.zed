@@ -1,0 +1,494 @@
+//! Hacker's Delight 64-bit signed/unsigned magic `div`/`mod`, parity-guarded `sar`, & `mov r32, r32`.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import decode.{decode_inst};
+import decode_mem.{DecodeResult, byte_at};
+import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan};
+import lower_ops.{emit_const_gpr_fast};
+import lower_ops_direct.{alloc_reg};
+import par_copy.{emit1, load_gpr, store_gpr};
+import x64_enc_consts.{MODRM, OPC, REGBITS, REX};
+
+/// Extended opcode tags for canonical decoding of 1-operand `mul`/`imul` and 32-bit `mov r32, r32`.
+MAGIC_EXT_OP = { #mul1_r64 -> 90, #imul1_r64 -> 91, #mov32_rr -> 92 };
+
+local MAX_I64 = 9223372036854775807;
+
+local MIN_I64 = -9223372036854775807 - 1;
+
+local M21 = 2097151;
+
+local M22 = 4194303;
+
+local M32 = 4294967295;
+
+local TWO32 = 4294967296;
+
+/// Signed 64-bit Hacker's Delight magic-multiplier plan (`2 <= |divisor| <= 2^63 - 1`).
+struct X64MagicS64 { valid: bool, divisor: int, magic: int, shift: int, adj: int }
+
+/// Unsigned 64-bit Hacker's Delight magic-multiplier plan (`2 <= divisor <= 2^63 - 1`).
+struct X64MagicU64 { valid: bool, divisor: int, magic: int, shift: int, add_ind: bool }
+
+local e3(b: [int], a: X64Inst, c: X64Inst, d: X64Inst) -> [int] = emit1(emit1(emit1(b, a), c), d);
+
+// --- 1. Overflow-Free 64-Bit Unsigned & Widening Multiply Helpers (Zero BigInt Allocation) ---
+
+local u64_shr(x: int, k: int) -> int = if k <= 0 then x else if x >= 0 then shr(x, k) else bitAnd(
+    shr(x, k),
+    shr(MAX_I64, k - 1),
+);
+
+local to_s64(hi: int, lo: int) -> int = (if hi >= 2147483648 then hi - TWO32 else hi) * TWO32 + lo;
+
+local u64_lt(a: int, b: int) -> bool = if a < 0 == b < 0 then a < b else a >= 0;
+
+local u64_add(a: int, b: int) -> int {
+    lo = bitAnd(a, M32) + bitAnd(b, M32);
+    to_s64(bitAnd(u64_shr(a, 32) + u64_shr(b, 32) + shr(lo, 32), M32), bitAnd(lo, M32))
+}
+
+local u64_sub(a: int, b: int) -> int {
+    lo = bitAnd(a, M32) - bitAnd(b, M32);
+    hi = bitAnd(u64_shr(a, 32) - u64_shr(b, 32) - (if lo < 0 then 1 else 0), M32);
+    to_s64(hi, if lo < 0 then lo + TWO32 else lo)
+}
+
+local divmod_two63(x: int) -> (int, int) {
+    (q, r) = (MAX_I64 div x, MAX_I64 mod x);
+    if r + 1 == x then (q + 1, 0) else (q, r + 1)
+}
+
+local u64_mul_128(a: int, b: int) -> (int, int) {
+    (a0, a1, a2) = (bitAnd(a, M21), bitAnd(u64_shr(a, 21), M21), bitAnd(u64_shr(a, 42), M22));
+    (b0, b1, b2) = (bitAnd(b, M21), bitAnd(u64_shr(b, 21), M21), bitAnd(u64_shr(b, 42), M22));
+    c0 = a0 * b0;
+    c1 = a0 * b1 + a1 * b0 + shr(c0, 21);
+    c2 = a0 * b2 + a1 * b1 + a2 * b0 + shr(c1, 21);
+    t3 = shr(c2, 21) + a1 * b2 + a2 * b1;
+    lo_lo = bitAnd(c0, M21) + shl(bitAnd(c1, 2047), 21);
+    lo_hi = bitAnd(shr(c1, 11), 1023) + shl(bitAnd(c2, M21), 10) + shl(bitAnd(t3, 1), 31);
+    (p22, s_hi) = (a2 * b2, shr(t3, 1));
+    hi_lo = bitAnd(s_hi, M32) + shl(bitAnd(p22, 4095), 20);
+    hi_hi = bitAnd(shr(s_hi, 32) + shr(p22, 12) + shr(hi_lo, 32), M32);
+    (to_s64(hi_hi, bitAnd(hi_lo, M32)), to_s64(lo_hi, lo_lo))
+}
+
+local s64_mul_hi(a: int, b: int) -> int {
+    (h0, _) = u64_mul_128(a, b);
+    h1 = if a < 0 then u64_sub(h0, b) else h0;
+    if b < 0 then u64_sub(h1, a) else h1
+}
+
+// --- 2. Hacker's Delight 64-Bit Signed & Unsigned Magic-Multiplier Planners & Evaluators ---
+
+/// Computes exact Hacker's Delight Fig. 10-1 signed 64-bit magic multiplier for `2 <= |d| <= 2^63 - 1`.
+x64_magic_sdiv64_plan(d: int) -> X64MagicS64 {
+    if d == 0 || d == 1 || d == -1 || d == MIN_I64 {
+        X64MagicS64(valid: false, divisor: d, magic: 0, shift: 0, adj: 0)
+    } else {
+        ad = if d < 0 then 0 - d else d;
+        (q2_0, r2_0) = divmod_two63(ad);
+        (anc_t63, anc) = if d > 0 { (false, MAX_I64 - r2_0) } else {
+            tr = if r2_0 + 1 == ad then 0 else r2_0 + 1;
+            if tr == 0 then (true, 0) else (false, MAX_I64 - (tr - 1))
+        };
+        (q1_0, r1_0) = if anc_t63 then (1, 0) else divmod_two63(anc);
+        st = loop {
+            initial .p = 63;
+            initial .q1 = q1_0;
+            initial .r1 = r1_0;
+            initial .q2 = q2_0;
+            initial .r2 = r2_0;
+            initial .done = false;
+            while !done && p < 127;
+            (nq1, nr1) = if anc_t63 { (u64_add(q1, q1), 0) } else if r1 >= anc - r1 {
+                (u64_add(u64_add(q1, q1), 1), r1 - (anc - r1))
+            } else { (u64_add(q1, q1), r1 + r1) };
+            (nq2, nr2) = if r2 >= ad - r2 { (u64_add(u64_add(q2, q2), 1), r2 - (ad - r2)) } else {
+                (u64_add(q2, q2), r2 + r2)
+            };
+            delta = ad - nr2;
+            more = u64_lt(nq1, delta) || nq1 == delta && nr1 == 0;
+            (p', q1', r1', q2', r2', done') = (p + 1, nq1, nr1, nq2, nr2, !more);
+        };
+        m0 = u64_add(st.q2, 1);
+        m_s = if d < 0 then u64_sub(0, m0) else m0;
+        adj = if d > 0 && m_s < 0 then 1 else if d < 0 && m_s > 0 then -1 else 0;
+        X64MagicS64(valid: true, divisor: d, magic: m_s, shift: st.p - 64, adj:)
+    }
+}
+
+/// Computes unsigned 64-bit magic multiplier for non-negative `0 <= x <= 2^63 - 1` (`add_ind == false`).
+x64_magic_udiv64_nn_plan(d: int) -> X64MagicU64 {
+    s = x64_magic_sdiv64_plan(d);
+    if d < 2 || !s.valid { X64MagicU64(valid: false, divisor: d, magic: 0, shift: 0, add_ind: false) } else {
+        X64MagicU64(valid: true, divisor: d, magic: s.magic, shift: s.shift, add_ind: false)
+    }
+}
+
+/// Computes Hacker's Delight Fig. 10-2 full-range unsigned 64-bit magic multiplier (`0 <= x <= 2^64-1`).
+x64_magic_udiv64_plan(d: int) -> X64MagicU64 {
+    if d < 2 || d > MAX_I64 {
+        X64MagicU64(valid: false, divisor: d, magic: 0, shift: 0, add_ind: false)
+    } else {
+        (_, r_h) = divmod_two63(d);
+        nc_s = u64_sub(-1, if r_h >= d - r_h then r_h - (d - r_h) else r_h + r_h);
+        st = loop {
+            initial .p = 63;
+            initial .q1 = 0;
+            initial .r1 = MIN_I64;
+            initial .q2 = MAX_I64 div d;
+            initial .r2 = MAX_I64 mod d;
+            initial .ai = false;
+            initial .done = false;
+            while !done && p < 128;
+            d_nc = u64_sub(nc_s, r1);
+            (nq1, nr1) = if !u64_lt(r1, d_nc) { (u64_add(u64_add(q1, q1), 1), u64_sub(r1, d_nc)) } else {
+                (u64_add(q1, q1), u64_add(r1, r1))
+            };
+            (nq2, nr2, nai) = if r2 + 1 >= d - r2 {
+                (u64_add(u64_add(q2, q2), 1), r2 + 1 - (d - r2), ai || q2 < 0 || q2 == MAX_I64)
+            } else { (u64_add(q2, q2), r2 + r2 + 1, ai || q2 < 0) };
+            delta = d - 1 - nr2;
+            more = u64_lt(nq1, delta) || nq1 == delta && nr1 == 0;
+            (p', q1', r1', q2', r2', ai', done') = (p + 1, nq1, nr1, nq2, nr2, nai, !more);
+        };
+        X64MagicU64(valid: true, divisor: d, magic: u64_add(st.q2, 1), shift: st.p - 64, add_ind: st.ai)
+    }
+}
+
+/// Evaluates signed 64-bit `x / p.divisor` using the exact branchless magic-multiplier sequence.
+x64_eval_magic_sdiv64(x: int, p: X64MagicS64) -> int {
+    h0 = s64_mul_hi(x, p.magic);
+    h1 = if p.adj == 1 then u64_add(h0, x) else if p.adj == -1 then u64_sub(h0, x) else h0;
+    h2 = if p.shift > 0 then shr(h1, p.shift) else h1;
+    u64_add(h2, u64_shr(h2, 63))
+}
+
+/// Evaluates signed 64-bit `x % p.divisor` via `x - q * d` using [x64_eval_magic_sdiv64].
+x64_eval_magic_smod64(x: int, p: X64MagicS64) -> int {
+    (_, qd) = u64_mul_128(x64_eval_magic_sdiv64(x, p), p.divisor);
+    u64_sub(x, qd)
+}
+
+/// Evaluates unsigned 64-bit `x /u p.divisor` using the exact branchless magic-multiplier sequence.
+x64_eval_magic_udiv64(x: int, p: X64MagicU64) -> int {
+    (hi, _) = u64_mul_128(x, p.magic);
+    if p.add_ind {
+        t = u64_add(u64_shr(u64_sub(x, hi), 1), hi);
+        if p.shift > 1 then u64_shr(t, p.shift - 1) else t
+    } else if p.shift > 0 { u64_shr(hi, p.shift) } else { hi }
+}
+
+/// Evaluates unsigned 64-bit `x %u p.divisor` via `x - q * d` using [x64_eval_magic_udiv64].
+x64_eval_magic_umod64(x: int, p: X64MagicU64) -> int {
+    (_, qd) = u64_mul_128(x64_eval_magic_udiv64(x, p), p.divisor);
+    u64_sub(x, qd)
+}
+
+// --- 3. Canonical x86-64 Emitters: 1-Operand `mul`/`imul` (`RDX:RAX`) & 2-3B `mov r32, r32` ---
+
+local emit_grp3(buf: [int], ext: int, r: int) -> [int] = if !reg_ok(r) then buf else push_opt_rex(
+    buf,
+    1,
+    0,
+    0,
+    r,
+    true,
+)
+    .push(OPC[#grp3])
+    .push(calc_modrm_rr(ext, r));
+
+/// Emits 3-byte 1-operand unsigned `mul r64` (`[48|49] F7 E0+r`, computing `RDX:RAX = RAX * r64`).
+x64_emit_mul1_r64(buf: [int], r: int) -> [int] = emit_grp3(buf, 4, r);
+
+/// Emits 3-byte 1-operand signed `imul r64` (`[48|49] F7 E8+r`, computing `RDX:RAX = RAX * r64`).
+x64_emit_imul1_r64(buf: [int], r: int) -> [int] = emit_grp3(buf, 5, r);
+
+/// Emits 2-3 byte 32-bit `mov dst32, src32` (`[REX] 89 C0+...`), implicitly zero-extending to 64 bits.
+x64_emit_mov32_zext(buf: [int], dst: int, src: int) -> [int] = if !reg_ok(dst)
+    || !reg_ok(src) then buf else push_opt_rex(buf, 0, src, 0, dst, false)
+    .push(OPC[#mov_mr])
+    .push(calc_modrm_rr(src, dst));
+
+local load_v(b: [int], ra: RegAllocPlan, cok: [int], cv: [int], v: int, dst: int) -> [int] {
+    r = alloc_reg(ra, v);
+    if r >= 0 { if r == dst then b else emit1(b, inst_rr(OP[#mov_rr], dst, r)) } else if gi(cok, v, 0) != 0 {
+        emit_const_gpr_fast(b, dst, gi(cv, v, 0))
+    } else { load_gpr(b, ra, v, dst) }
+}
+
+local emit_mod_sub(b: [int], ra: RegAllocPlan, i: int, dv: int) -> [int] {
+    b1 = emit_const_gpr_fast(b, REG[#r10], dv);
+    b2 = emit1(
+        emit1(b1, inst_rr(OP[#imul_rr], REG[#rdx], REG[#r10])),
+        inst_rr(OP[#sub_rr], REG[#r11], REG[#rdx]),
+    );
+    store_gpr(b2, ra, i, REG[#r11])
+}
+
+/// Emits branchless 4-7 instruction 64-bit magic-multiplier `div`/`mod` for any `3 <= |dv| <= 2^63 - 1`.
+x64_emit_magic_sdivmod64(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    i: int,
+    op: int,
+    u0: int,
+    dv: int,
+    is_nn: bool,
+) -> ([int], bool) {
+    if dv == 0 || dv == 1 || dv == -1 || dv == MIN_I64 { (b, false) } else if is_nn {
+        ad = if dv < 0 then 0 - dv else dv;
+        p = x64_magic_udiv64_nn_plan(ad);
+        if !p.valid { (b, false) } else {
+            b0 = load_v(b, ra, cok, cv, u0, REG[#rax]);
+            b1 = if op == IR[#mod] then emit1(b0, inst_rr(OP[#mov_rr], REG[#r11], REG[#rax])) else b0;
+            b2 = x64_emit_mul1_r64(emit1(b1, inst_ri(OP[#movabs], REG[#r10], p.magic)), REG[#r10]);
+            b3 = if p.shift > 0 then emit1(b2, inst_ri(OP[#shr_ri], REG[#rdx], p.shift)) else b2;
+            if op == IR[#div] {
+                b4 = if dv < 0 then emit1(b3, mk_inst(OP[#neg_r], REG[#rdx], 0, 0, 0, 0, 0, 0)) else b3;
+                (store_gpr(b4, ra, i, REG[#rdx]), true)
+            } else { (emit_mod_sub(b3, ra, i, ad), true) }
+        }
+    } else {
+        p = x64_magic_sdiv64_plan(dv);
+        if !p.valid { (b, false) } else {
+            b0 = load_v(b, ra, cok, cv, u0, REG[#rax]);
+            b1 = if op == IR[#mod] || p.adj != 0 then emit1(
+                b0,
+                inst_rr(OP[#mov_rr], REG[#r11], REG[#rax]),
+            ) else b0;
+            b2 = x64_emit_imul1_r64(emit1(b1, inst_ri(OP[#movabs], REG[#r10], p.magic)), REG[#r10]);
+            b3 = if p.adj == 1 { emit1(b2, inst_rr(OP[#add_rr], REG[#rdx], REG[#r11])) } else if p.adj == -1 {
+                emit1(b2, inst_rr(OP[#sub_rr], REG[#rdx], REG[#r11]))
+            } else { b2 };
+            b4 = if p.shift > 0 then emit1(b3, inst_ri(OP[#sar_ri], REG[#rdx], p.shift)) else b3;
+            b5 = e3(
+                b4,
+                inst_rr(OP[#mov_rr], REG[#r10], REG[#rdx]),
+                inst_ri(OP[#shr_ri], REG[#r10], 63),
+                inst_rr(OP[#add_rr], REG[#rdx], REG[#r10]),
+            );
+            if op == IR[#div] { (store_gpr(b5, ra, i, REG[#rdx]), true) } else {
+                (emit_mod_sub(b5, ra, i, dv), true)
+            }
+        }
+    }
+}
+
+/// Emits branchless full-range unsigned 64-bit `RAX /u d` or `RAX %u d` (result in `RAX`), DOIT-safe.
+x64_emit_magic_udivmod64_full(b: [int], op: int, d: int) -> ([int], bool) {
+    p = x64_magic_udiv64_plan(d);
+    if !p.valid { (b, false) } else {
+        b0 = if op == IR[#mod] || p.add_ind then emit1(b, inst_rr(OP[#mov_rr], REG[#r11], REG[#rax])) else b;
+        b1 = x64_emit_mul1_r64(emit1(b0, inst_ri(OP[#movabs], REG[#r10], p.magic)), REG[#r10]);
+        b2 = if p.add_ind {
+            ba = e3(
+                b1,
+                inst_rr(OP[#mov_rr], REG[#r10], REG[#r11]),
+                inst_rr(OP[#sub_rr], REG[#r10], REG[#rdx]),
+                inst_ri(OP[#shr_ri], REG[#r10], 1),
+            );
+            bb = emit1(ba, inst_rr(OP[#add_rr], REG[#r10], REG[#rdx]));
+            bc = if p.shift > 1 then emit1(bb, inst_ri(OP[#shr_ri], REG[#r10], p.shift - 1)) else bb;
+            emit1(bc, inst_rr(OP[#mov_rr], REG[#rdx], REG[#r10]))
+        } else if p.shift > 0 { emit1(b1, inst_ri(OP[#shr_ri], REG[#rdx], p.shift)) } else { b1 };
+        if op == IR[#div] { (emit1(b2, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx])), true) } else {
+            b3 = emit_const_gpr_fast(b2, REG[#r10], d);
+            (
+                e3(
+                    b3,
+                    inst_rr(OP[#imul_rr], REG[#rdx], REG[#r10]),
+                    inst_rr(OP[#sub_rr], REG[#r11], REG[#rdx]),
+                    inst_rr(OP[#mov_rr], REG[#rax], REG[#r11]),
+                ),
+                true,
+            )
+        }
+    }
+}
+
+// --- 4. Parity-Guarded `(x & (2^k - 1)) == 0 => x / 2^k` -> Single `sar x, k` ---
+
+local ctz_bits(v: int, is_mask: bool) -> int = if is_mask && (v < 1 || bitAnd(v + 1, v) != 0) {
+    0
+} else if !is_mask && v == 0 { 62 } else {
+    loop k {
+        initial .x = v;
+        initial .s = 0;
+        while k < 62 && (if is_mask then x > 0 else bitAnd(x, 1) == 0);
+        (x', s') = (shr(x, 1), s + 1);
+    }.s
+};
+
+local match_parity_cmp(fn: IrFunc, c_idx: int) -> (int, int, int) {
+    (ca0, ca1, cc) = (gi(fn.a0, c_idx, -1), gi(fn.a1, c_idx, -1), gi(fn.a2, c_idx, -1));
+    if c_idx < 0
+        || gi(fn.ops, c_idx, -1) != IR[#cmp]
+        || gi(fn.imm, c_idx, 0) != 0
+        || cc != CC[#e] && cc != CC[#ne] { (-1, 0, 0) } else {
+        av = if gi(fn.ops, ca1, -1) == IR[#const_i64] && gi(fn.imm, ca1, 1) == 0 then ca0 else if gi(
+            fn.ops,
+            ca0,
+            -1,
+        )
+            == IR[#const_i64]
+            && gi(fn.imm, ca0, 1) == 0 then ca1 else -1;
+        if av < 0 || gi(fn.ops, av, -1) != IR[#and] || gi(fn.imm, av, 0) != 0 { (-1, 0, 0) } else {
+            (aa0, aa1) = (gi(fn.a0, av, -1), gi(fn.a1, av, -1));
+            (xv, mv) = if gi(fn.ops, aa1, -1) == IR[#const_i64] then (aa0, gi(fn.imm, aa1, 0)) else if gi(
+                fn.ops,
+                aa0,
+                -1,
+            )
+                == IR[#const_i64] then (aa1, gi(fn.imm, aa0, 0)) else (-1, 0);
+            pk = ctz_bits(mv, true);
+            if xv >= 0 && pk >= 1 then (xv, pk, if cc == CC[#e] then 1 else 2) else (-1, 0, 0)
+        }
+    }
+}
+
+local def_ctz(fn: IrFunc, u0: int) -> int {
+    (uop, r1) = (gi(fn.ops, u0, -1), gi(fn.a1, u0, -1));
+    if uop == IR[#const_i64] { ctz_bits(gi(fn.imm, u0, 1), false) } else if uop == IR[#shl]
+        && gi(fn.imm, u0, 0) == 0
+        && gi(fn.ops, r1, -1) == IR[#const_i64] {
+        s = gi(fn.imm, r1, 0);
+        if s >= 1 && s <= 62 then s else 0
+    } else if uop == IR[#and] && gi(fn.imm, u0, 0) == 0 && gi(fn.ops, r1, -1) == IR[#const_i64] {
+        ctz_bits(gi(fn.imm, r1, 1), false)
+    } else { 0 }
+}
+
+/// Computes per-inst proven low-bit zero count `k` (`0..=62`) for `IR_DIV`/`IR_MOD` (0 under `@cryptosafe`).
+x64_find_parity_guarded_pow2_divs(fn: IrFunc) -> [int] {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    if fn.cryptosafe || n == 0 || nb == 0 { fill_ints(n, 0) } else {
+        pr = loop b {
+            initial .p = fill_ints(nb, 0);
+            while b < nb;
+            (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            ti = bs + bl - 1;
+            top = if bl > 0 then gi(fn.ops, ti, -1) else -1;
+            if top == IR[#jmp] {
+                t = gi(fn.a0, ti, -1);
+                if t >= 0 && t < nb {
+                    p' = si(p, t, gi(p, t, 0) + 1);
+                };
+            } else if top == IR[#br_if] {
+                (tb, fb) = (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+                p1 = if tb >= 0 && tb < nb then si(p, tb, gi(p, tb, 0) + 1) else p;
+                p' = if fb >= 0 && fb < nb && fb != tb then si(p1, fb, gi(p1, fb, 0) + 1) else p1;
+            };
+        }.p;
+        gd = loop b {
+            initial .gv = fill_ints(nb, -1);
+            initial .gk = fill_ints(nb, 0);
+            while b < nb;
+            ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+            if gi(fn.block_len, b, 0) > 0 && gi(fn.ops, ti, -1) == IR[#br_if] {
+                (xv, pk, dir) = match_parity_cmp(fn, gi(fn.a0, ti, -1));
+                tgt = if dir == 1 then gi(fn.a1, ti, -1) else if dir == 2 then gi(fn.a2, ti, -1) else -1;
+                if tgt > 0 && tgt < nb && gi(pr, tgt, 0) == 1 && pk > gi(gk, tgt, 0) {
+                    (gv', gk') = (si(gv, tgt, xv), si(gk, tgt, pk));
+                };
+            };
+        };
+        loop b {
+            initial .out = fill_ints(n, 0);
+            while b < nb;
+            (bs, bl, bx, bk) = (
+                gi(fn.block_start, b, 0),
+                gi(fn.block_len, b, 0),
+                gi(gd.gv, b, -1),
+                gi(gd.gk, b, 0),
+            );
+            out' = loop j {
+                initial .o = out;
+                while j < bl;
+                idx = bs + j;
+                op = gi(fn.ops, idx, -1);
+                if (op == IR[#div] || op == IR[#mod]) && gi(fn.imm, idx, 0) == 0 {
+                    u0 = gi(fn.a0, idx, -1);
+                    (kb, kd) = (if u0 == bx then bk else 0, def_ctz(fn, u0));
+                    best = if kb > kd then kb else kd;
+                    if best > 0 {
+                        o' = si(o, idx, best);
+                    };
+                };
+            }.o;
+        }.out
+    }
+}
+
+/// Appends [x64_find_parity_guarded_pow2_divs] onto [u31] iff any parity-guarded `div`/`mod` site exists.
+x64_attach_parity_pow2(fn: IrFunc, u31: [int]) -> [int] {
+    p2 = x64_find_parity_guarded_pow2_divs(fn);
+    if p2.any(k -> k > 0) then append_ints(u31, p2) else u31
+}
+
+// --- 5. Canonical Decoder for `mul r64`, `imul r64`, & 32-Bit `mov r32, r32` ---
+
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel -1;
+
+local dec_magic_ext(buf: [int], off: int) -> DecodeResult | #decodeError {
+    b0 = b_at(buf, off);
+    if b0 < 0 { #decodeError } else {
+        hrex = b0 >= REX[#base] && b0 <= REX[#max];
+        (rw, rr, rx, rb) = if hrex then (
+            bitAnd(shr(b0, 3), 1),
+            bitAnd(shr(b0, 2), 1),
+            bitAnd(shr(b0, 1), 1),
+            bitAnd(b0, 1),
+        ) else (0, 0, 0, 0);
+        cur = off + (if hrex then 1 else 0);
+        (opc, m) = (b_at(buf, cur), b_at(buf, cur + 1));
+        if opc < 0 || m < 0 || rx != 0 || m div MODRM[#mod_disp8] != MODRM[#mod_reg_val] {
+            #decodeError
+        } else {
+            (reg3, rm3) = (bitAnd(shr(m, 3), REGBITS[#low3_mask]), bitAnd(m, REGBITS[#low3_mask]));
+            if opc == OPC[#grp3] && hrex && rw == 1 && rr == 0 && (reg3 == 4 || reg3 == 5) {
+                op = if reg3 == 4 then MAGIC_EXT_OP[#mul1_r64] else MAGIC_EXT_OP[#imul1_r64];
+                DecodeResult(inst: mk_inst(op, 0, rm3 + rb * 8, 0, 0, 0, 0, 0), next_off: cur + 2)
+            } else if opc == OPC[#mov_mr] && rw == 0 && (!hrex || rr != 0 || rb != 0) {
+                DecodeResult(
+                    inst: inst_rr(MAGIC_EXT_OP[#mov32_rr], rm3 + rb * 8, reg3 + rr * 8),
+                    next_off: cur + 2,
+                )
+            } else { #decodeError }
+        }
+    }
+}
+
+/// Decodes one x86-64 instruction including `MAGIC_EXT_OP` (`mul r64`, `imul r64`, `mov r32, r32`).
+x64_magic_decode_inst(buf: [int], off: int) -> DecodeResult | #decodeError = match decode_inst(buf, off) {
+    (dr is DecodeResult) -> dr,
+    #decodeError -> dec_magic_ext(buf, off),
+};
+
+/// Decodes an entire x86-64 byte stream including `MAGIC_EXT_OP` instructions.
+x64_magic_decode_stream(buf: [int]) -> [X64Inst] | #decodeError {
+    st = loop {
+        initial off = 0;
+        initial .out: [X64Inst] = [];
+        initial .ok = true;
+        while off < buf.len && ok;
+        match x64_magic_decode_inst(buf, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            dr -> {
+                out*.push(dr.inst);
+                off' = dr.next_off;
+            },
+        };
+    };
+    if st.ok then st.out else #decodeError
+}
