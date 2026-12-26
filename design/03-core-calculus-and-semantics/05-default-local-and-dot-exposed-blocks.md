@@ -19,11 +19,9 @@ static control-flow semantics:
    branch implicitly carries forward (`x' = x`), outer-scope `x'` mutations
    NEVER participate in `if`/`match` branch-field-set agreement, and writing an
    explicit no-op `x' = x;` emits `W_REDUNDANT_SELF_NEXT_ASSIGN`.
-4. **Nested `if..else` tree branch-shape trichotomy, `.x` lifting, exact
-   exposed-field-set agreement, and Form 3 union-of-return-types typing**
-   ($`\bigcup_{i=1}^k T_i`$, `E_BRANCH_SHAPE_MISMATCH`,
-   `E_BRANCH_EXPOSED_MISMATCH`) enforced across `zed/selfhost/check/` and
-   `zed/selfhost/check/`.
+4. **Nested `if..else` tree branch-shape trichotomy, `.x` lifting, exact exposed-field-set agreement, and
+   Form 3 union-of-return-types typing** ($`\bigcup_{i=1}^k T_i`$, `E_BRANCH_SHAPE_MISMATCH`,
+   `E_BRANCH_EXPOSED_MISMATCH`) enforced across `zed/selfhost/check/`.
 5. **Unused computed-value warning (`W_UNUSED_VALUE`)** whenever a computed
    binding or value-producing expression has **zero downstream consumers**
    (conditional use on at least one reachable branch counts as a use), catching
@@ -35,12 +33,10 @@ static control-flow semantics:
 7. **Compiler, canonical formatter, and verification contracts** across the
    Rust bootstrap compiler (`crates/`) and self-hosted compiler (`zed/selfhost/`).
 
-> **Normative Status:** Ratified and implemented across `zed/grammar/syntax.peg`,
-> `zed-syntax` (`SyntaxMode::DotAssign`), `zed-resolve`, `zed-check`
-> (`CheckConfig::DOT_ASSIGN`), `zed-driver`, `zedc --dot-assign`, and
-> `zed/selfhost/`. This
-> chapter amends the block-binding surface syntax and diagnostic contracts of
-> [Part II.2 — Surface Grammar & Desugaring](../02-lexical-and-syntax/02-grammar-and-surface.md),
+> **Normative Status:** Ratified and implemented across `zed/grammar/syntax.peg`, `zed-syntax`
+> (`SyntaxMode::DotAssign`), `zed-resolve`, `zed-check` (`CheckConfig::DOT_ASSIGN`), `zed-driver`,
+> `zedc --dot-assign`, and `zed/selfhost/`. This chapter amends the block-binding surface syntax and
+> diagnostic contracts of [Part II.2 — Surface Grammar & Desugaring](../02-lexical-and-syntax/02-grammar-and-surface.md),
 > [Part II.3 — Canonical Formatting](../02-lexical-and-syntax/03-canonical-formatting.md),
 > [Part III.2 §2.1 — Blocks, Exposed Bindings, and `return`](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return),
 > and [Part III.4 §4.1–§4.4 — Generations and Loops](./04-generations-and-recursion.md).
@@ -51,23 +47,19 @@ static control-flow semantics:
 
 ### 1.1 Motivation and Empirical Signal (Informative)
 
-Under the bootstrap syntax, every bare binding inside a block (`x = expr;`)
-exported a field on the enclosing block's Form 2 record unless masked with
-`local x = expr;`. Because the vast majority of bindings inside functions,
-loops, and expressions are private intermediate helpers, large pure-Zed
-modules — such as `zed/lib/crypto/*.zed`, `zed/lib/formats/*.zed`,
-`zed/lib/dataframe/*.zed`, `zed/backend/*.zed`, and `zed/selfhost/` —
-accumulated thousands of repetitive `local ` prefixes (roughly 89% of all
-`local` occurrences across `zed/` are block-local helpers, while unit-top-level
-private declarations and private struct fields account for the remainder).
+Under the bootstrap syntax, every bare binding inside a block (`x = expr;`) exported a field on the enclosing
+block's Form 2 record unless masked with `local x = expr;`. Because the vast majority of bindings inside
+functions, loops, and expressions are private intermediate helpers, large pure-Zed modules — such as
+`zed/lib/crypto/*.zed`, `zed/lib/formats/*.zed`, `zed/lib/dataframe/*.zed`, `zed/backend/*.zed`, and
+`zed/selfhost/` — accumulated thousands of repetitive `local ` prefixes (roughly 89% of all `local`
+occurrences across `zed/` are block-local helpers, while unit-top-level private declarations and private
+struct fields account for the remainder).
 
-Inverting the default inside blocks aligns syntactic weight with programmer
-intent:
+Inverting the default inside blocks aligns syntactic weight with programmer intent:
 
 - **Common case (private block-local helper):** bare `x = expr;` — zero prefix.
-- **Explicit case (block record/morphism output field):** leading-dot
-  `.x = expr;` — visually mirrors the field projection `res.x` that callers
-  will read from the enclosing block's result.
+- **Explicit case (block record/morphism output field):** leading-dot `.x = expr;` — visually mirrors the
+  field projection `res.x` that callers will read from the enclosing block's result.
 
 <pre><code><i>// Form 3 bare-return function: zero `local` clutter</i>
 hypot_scaled(x: <b>f64</b>, y: <b>f64</b>) -&gt; <b>f64</b> {
@@ -134,25 +126,19 @@ braced function, method, or lambda bodies:
        exposes `x`, and keeps `y` block-local.
 
 3. **Forbidden dot forms (fail-closed):**
-   - `._` (dot on wildcard) **MUST** be rejected (`E_DOT_WILDCARD`) with
-     verified repair stripping `.` (`_`).
-   - Nested/redundant whole-group dot such as `.(.a, b) = expr;` or
-     `.{ .a, b } = expr;` **MUST** be rejected (`E_REDUNDANT_DOT_EXPOSURE`)
-     with verified repairs removing either the outer `.` or the inner `.`.
-   - Whole-group shorthand containing only wildcards (`.(_, _) = expr;` or
-     `.{ a: _ } = expr;`) **MUST** be rejected (`E_EMPTY_DOT_EXPOSURE`) with
-     repair stripping the leading `.`.
-   - Reading `.x` in expression position outside a `loop` declaring `initial .x`
-     (`y = .x + 1;` in an ordinary block) **MUST** be rejected
-     (`E_LEADING_DOT_EXPR`) with verified repair `x`: in non-loop Form 2 blocks,
-     `.x` is strictly an LHS exposure marker and reads use the un-dotted name `x`.
-     **By contrast, inside any `loop` declaring `initial .acc = e0;`**, ALL reads
-     (`.acc`, `.acc'`, `while .acc < n;`), writes (`.acc' = ...;` at loop
-     top-level AND inside nested `if`/`match` branches), and mutating method
-     calls (`.acc*.push(v);`) of that exposed loop field **MUST** carry the
-     explicit leading `.` prefix; any undotted read or write (`acc`, `acc'`,
-     `acc*.push(v)`) fails closed with **`E_SYN_UNDOTTED_FIELD_REF`** and a
-     verified `FormatOnly` repair inserting `.`!
+   - `._` (dot on wildcard) **MUST** be rejected (`E_DOT_WILDCARD`) with verified repair stripping `.` (`_`).
+   - Nested/redundant whole-group dot such as `.(.a, b) = expr;` or `.{ .a, b } = expr;` **MUST** be rejected
+     (`E_REDUNDANT_DOT_EXPOSURE`) with verified repairs removing either the outer `.` or the inner `.`.
+   - Whole-group shorthand containing only wildcards (`.(_, _) = expr;` or `.{ a: _ } = expr;`) **MUST** be
+     rejected (`E_EMPTY_DOT_EXPOSURE`) with repair stripping the leading `.`.
+   - Reading `.x` in expression position outside a `loop` declaring `initial .x` (`y = .x + 1;` in an ordinary
+     block) **MUST** be rejected (`E_LEADING_DOT_EXPR`) with verified repair `x`: in non-loop Form 2 blocks,
+     `.x` is strictly an LHS exposure marker and reads use the un-dotted name `x`. **By contrast, inside any
+     `loop` declaring `initial .acc = e0;`**, ALL reads (`.acc`, `.acc'`, `while .acc < n;`), writes
+     (`.acc' = ...;` at loop top-level AND inside nested `if`/`match` branches), and mutating method calls
+     (`.acc*.push(v);`) of that exposed loop field **MUST** carry the explicit leading `.` prefix; any
+     undotted read or write (`acc`, `acc'`, `acc*.push(v)`) fails closed with **`E_SYN_UNDOTTED_FIELD_REF`**
+     and a verified `FormatOnly` repair inserting `.`!
    - **Unbound / non-bindable block context (`E_DOT_EXPOSED_UNBOUND_BLOCK`):**
      A dot-exposed binding (`.x = expr;`, `.x: T = expr;`, `(.a, .b) = expr;`,
      `.(a, b) = expr;`, `.{ a, b } = expr;`, `{ .a, b } = expr;`,
@@ -474,35 +460,28 @@ sign_b = <b>if</b> x &lt; 0 { -1 } <b>else</b> <b>if</b> x &gt; 0 { 1 } <b>else<
 
 Normative rules:
 
-1. **Position-sensitive `then`:** `then` is recognized solely directly after
-   `'if' head(Expr12)` (and in `AnnotEnd`); it remains an ordinary identifier
-   and method/field name everywhere else (e.g. `outer.then(inner)`).
-2. **Strict branch-form symmetry (`E_MIXED_IF_BRANCH_FORM`):** Within any `if`
-   expression or `else if` chain, either **all** branches are braced `Block`s
-   (`IfStyle::Block`), or **all** branches are single non-block `Or`
-   expressions (`IfStyle::ThenElse`). Every mixed form — `if c then e1 else { ... }`,
-   `if c { e1 } else e2`, `if c then { x = 1; x } else e2`,
-   `if c1 then e1 else if c2 { ... } else { ... }`, or
-   `if c1 { ... } else if c2 then e2 else e3` — **MUST** fail closed with
-   `E_MIXED_IF_BRANCH_FORM` and verified repairs offering both-expression or
-   both-block syntax. Display expressions (`{ a: 1 }`, `{}`) are valid inside
-   `IfExprArm` because they are expressions rather than statement `Block`s.
-3. **Mandatory `else` (`E_IF_THEN_MISSING_ELSE`):** Expression-form `if` always
-   produces a value and **MUST** have an `else` branch. Writing `if c then e1;`
-   without `else` fails closed with `E_IF_THEN_MISSING_ELSE` (offering either
-   adding `else <expr>` or switching to one-armed block form `if c { ... }`).
-4. **`Or`-level branch precedence:** Each `IfExprArm` parses at `Or` (below
-   `ElseTail`), so `if c then a + b else c + d`, nested
-   `if c1 then if c2 then a else b else c`, and outer fallback
-   `if c then f() else g() else #err -> 0` parse unambiguously without stealing
-   `else`. Error fallbacks inside a branch are written parenthesized:
-   `if c then (f() else #err -> 0) else 1`.
-5. **Identical semantics & AST style preservation:** `if c then e1 else e2`
-   has identical type-checking, narrowing, dead-branch exclusion, union return
-   typing ($`\bigcup_i T_i`$), `W_UNUSED_VALUE`, and ZIR/kernel lowering semantics
-   to `if c { e1 } else { e2 }`. `Expr::If` records `style: IfStyle`
-   (`Block` vs `ThenElse`) so `zedc --format` preserves the author's chosen
-   valid form idempotently (`format(parse(format(src))) == format(src)`).
+1. **Position-sensitive `then`:** `then` is recognized solely directly after `'if' head(Expr12)` (and in
+   `AnnotEnd`); it remains an ordinary identifier and method/field name everywhere else (e.g.
+   `outer.then(inner)`).
+2. **Strict branch-form symmetry (`E_MIXED_IF_BRANCH_FORM`):** Within any `if` expression or `else if` chain,
+   either **all** branches are braced `Block`s (`IfStyle::Block`), or **all** branches are single non-block
+   `Or` expressions (`IfStyle::ThenElse`). Every mixed form — `if c then e1 else { ... }`,
+   `if c { e1 } else e2`, `if c then { x = 1; x } else e2`, `if c1 then e1 else if c2 { ... } else { ... }`,
+   or `if c1 { ... } else if c2 then e2 else e3` — **MUST** fail closed with `E_MIXED_IF_BRANCH_FORM` and
+   verified repairs offering both-expression or both-block syntax. Display expressions (`{ a: 1 }`, `{}`) are
+   valid inside `IfExprArm` because they are expressions rather than statement `Block`s.
+3. **Mandatory `else` (`E_IF_THEN_MISSING_ELSE`):** Expression-form `if` always produces a value and **MUST**
+   have an `else` branch. Writing `if c then e1;` without `else` fails closed with `E_IF_THEN_MISSING_ELSE`
+   (offering either adding `else <expr>` or switching to one-armed block form `if c { ... }`).
+4. **`Or`-level branch precedence:** Each `IfExprArm` parses at `Or` (below `ElseTail`), so
+   `if c then a + b else c + d`, nested `if c1 then if c2 then a else b else c`, and outer fallback
+   `if c then f() else g() else #err -> 0` parse unambiguously without stealing `else`. Error fallbacks inside
+   a branch are written parenthesized: `if c then (f() else #err -> 0) else 1`.
+5. **Identical semantics & AST style preservation:** `if c then e1 else e2` has identical type-checking,
+   narrowing, dead-branch exclusion, union return typing ($`\bigcup_i T_i`$), `W_UNUSED_VALUE`, and
+   ZIR/kernel lowering semantics to `if c { e1 } else { e2 }`. `Expr::If` records `style: IfStyle` (`Block` vs
+   `ThenElse`) so `zedc --format` preserves the author's chosen valid form idempotently
+   (`format(parse(format(src))) == format(src)`).
 
 ---
 

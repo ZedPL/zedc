@@ -1,21 +1,18 @@
 # 6. Ports, Capabilities, Stores, and Compilation Units
 
-This chapter specifies Zed's boundary to the outside world: port purity and
-determinism, push vs pull ports, `IoReason`, filesystem and process semantics,
-`main` resource limits and signal takeover, commutation and seeded PRNG rules,
-logging, stored collections and schema agreement, bounded queues and overflow
-policies, and compilation units with content-address pinning and capability
-grants.
+This chapter specifies Zed's boundary to the outside world: port purity and determinism, push vs pull ports,
+`IoReason`, filesystem and process semantics, `main` resource limits and signal takeover, commutation and
+seeded PRNG rules, logging, stored collections and schema agreement, bounded queues and overflow policies, and
+compilation units with content-address pinning and capability grants.
 
 ---
 
 ## 6.1 Ports, Purity, Commit Strength, and the Determinism Contract
 
-**Normative.** **Ports are the only outside world.** Purity in Zed is
-structural: no hidden ambient state exists, and every interaction with external
-state — standard I/O, files, clocks, OS entropy, sockets, child processes,
-databases, foreign libraries, and `log` pushes — is a `port` operation. Every
-value read from an input port carries the prelude taint `#untrusted`.
+**Normative.** **Ports are the only outside world.** Purity in Zed is structural: no hidden ambient state
+exists, and every interaction with external state — standard I/O, files, clocks, OS entropy, sockets, child
+processes, databases, foreign libraries, and `log` pushes — is a `port` operation. Every value read from an
+input port carries the prelude taint `#untrusted`.
 
 ### Implicit External-Effect Facts (`readsExternal` and `writesExternal`)
 

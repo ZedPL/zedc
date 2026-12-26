@@ -446,10 +446,16 @@ async function withServer(handler, fn) {
     ];
     for (const t of targets) {
       const binDir = path.join(binariesRoot, t.dir, 'bin');
+      const libDir = path.join(binariesRoot, t.dir, 'lib', 'zed');
+      const shareDir = path.join(binariesRoot, t.dir, 'share', 'zed');
       await fs.mkdir(binDir, { recursive: true });
+      await fs.mkdir(libDir, { recursive: true });
+      await fs.mkdir(shareDir, { recursive: true });
       for (const bin of ['zedc', 'zedi', 'zedsh']) {
         await fs.writeFile(path.join(binDir, `${bin}${t.ext}`), t.data, { mode: 0o755 });
       }
+      await fs.writeFile(path.join(libDir, 'rt_shim.o'), Buffer.from('mock-rt-shim-obj'));
+      await fs.writeFile(path.join(shareDir, 'rt_shim.c'), '/* mock rt_shim.c */\n');
     }
 
     const outPypi = path.join(tmpDir, 'dist-pypi');
