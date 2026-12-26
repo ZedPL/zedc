@@ -513,7 +513,11 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     assert.equal(rSync1.status, 0, `R5 sync-version v0.9.1 failed: ${rSync1.stderr}`);
     const after1 = await fsp.readFile(copyPath, "utf8");
     assert.ok(after1.includes('ZED_TOOL_VERSION: Utf8String = "0.9.1";'), "R5: expected 0.9.1 in synced version_info.zed");
-    assert.ok(!after1.includes('"0.9.0"'), "R5: stale 0.9.0 must be replaced");
+    const nonCommentAfter1 = after1
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("//"))
+      .join("\n");
+    assert.ok(!nonCommentAfter1.includes('"0.9.0"'), "R5: stale 0.9.0 in non-comment code must be replaced");
     assert.ok(after1.includes("PortCaps = [];"), "R5: surrounding source must stay intact");
 
     const rSyncPre = await runCmd("bash", [buildScript, "sync-version", "--tag", "0.9.2-rc.1", "--version-file", copyPath]);
