@@ -1,0 +1,490 @@
+//! DAG Static Timing Analysis (STA) engine for Kintex-7 FPGAs (`zed/lib/fpga/kintex7_sta_engine.zed`,
+//! `PortCaps = []`). Computes Kahn topological order with fail-closed cycle detection, forward latest-arrival
+//! times, backward earliest-required times, per-node slacks, worst negative slack (WNS), total negative slack
+//! (TNS), exact critical path, minimum achievable period (`F_max`), hold-time slack, and path delay checks.
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{CellKind, SliceLoc, rtl_gi};
+
+/// Kintex-7 `-2` typical `LUT6` / `LUT6_2` propagation delay (`T_ILO`) in picoseconds.
+STA_DELAY_LUT6_PS = 100;
+
+/// Kintex-7 `-2` typical `CARRY4` carry-chain stage delay in picoseconds.
+STA_DELAY_CARRY4_PS = 60;
+
+/// Kintex-7 `-2` typical `MUXF7` wide-mux delay in picoseconds.
+STA_DELAY_MUXF7_PS = 170;
+
+/// Kintex-7 `-2` `FDRE` clock-to-Q launch delay (`T_CKO`) in picoseconds.
+STA_DELAY_FDRE_CLKQ_PS = 456;
+
+/// Kintex-7 `-2` `FDRE` data-to-clock setup requirement (`T_DCK`) in picoseconds.
+STA_DELAY_FDRE_SETUP_PS = 64;
+
+/// Kintex-7 `-2` `FDRE` data hold requirement (`T_CKD`) in picoseconds.
+STA_DELAY_FDRE_HOLD_PS = 46;
+
+/// Kintex-7 `-2` `IBUF` input buffer delay in picoseconds.
+STA_DELAY_IBUF_PS = 650;
+
+/// Kintex-7 `-2` `OBUF` output buffer delay in picoseconds.
+STA_DELAY_OBUF_PS = 1400;
+
+/// Kintex-7 `-2` `BUFG` global clock buffer delay in picoseconds.
+STA_DELAY_BUFG_PS = 90;
+
+/// Base local-interconnect wire delay in picoseconds.
+STA_WIRE_BASE_PS = 120;
+
+/// Incremental interconnect delay per Manhattan CLB tile hop in picoseconds.
+STA_WIRE_HOP_PS = 85;
+
+/// Positive sentinel (`1e9 ps`) for unconstrained required time or slack.
+STA_UNREACHABLE_POS = 1000000000;
+
+/// Negative sentinel (`-1e9 ps`) for unreachable arrival time.
+STA_UNREACHABLE_NEG = -1000000000;
+
+/// Fail-closed error atoms returned by Kintex-7 STA operations.
+type StaErr = #invalidNode
+    | #invalidEdge
+    | #negativeDelay
+    | #cycleDetected
+    | #invalidPeriod
+    | #emptyGraph
+    | #noTimingEndpoints;
+
+/// Timing-graph vertex role within a synchronous FPGA timing DAG.
+type StaNodeKind = #primaryInput | #primaryOutput | #regLaunch | #regCapture | #combCell;
+
+/// Timing-graph node storing intrinsic cell delay and optional startpoint/endpoint timing offsets (ps).
+struct StaNode {
+    id: int,
+    kind: StaNodeKind,
+    cell_delay_ps: int,
+    launch_offset_ps: int,
+    capture_offset_ps: int,
+    is_startpoint: bool,
+    is_endpoint: bool,
+}
+
+/// Directed interconnect timing arc from `src` to `dst` with non-negative `net_delay_ps` (ps).
+struct StaEdge { src: int, dst: int, net_delay_ps: int }
+
+/// Directed acyclic timing graph for Static Timing Analysis.
+struct StaGraph { nodes: [StaNode], edges: [StaEdge] }
+
+/// Complete STA timing report for a target `clock_period_ps` (ps). `wns_ps` is the minimum slack across all
+/// constrained endpoints (`>= 0` when met, `< 0` when violated); `tns_ps` is the sum of negative endpoint
+/// slacks (`<= 0`, `0` when timing is met).
+struct StaReport {
+    clock_period_ps: int,
+    topo_order: [int],
+    arrival_ps: [int],
+    required_ps: [int],
+    slack_ps: [int],
+    crit_pred: [int],
+    wns_ps: int,
+    tns_ps: int,
+    worst_endpoint: int,
+    critical_path: [int],
+    failing_endpoints: int,
+    timing_met: bool,
+    fmax_khz: int,
+}
+
+local struct StaCsr { out_head: [int], out_edges: [int], in_deg: [int] }
+
+local struct StaFwdRes { arrival_ps: [int], has_arr: [int], crit_pred: [int] }
+
+local struct StaBwdRes { required_ps: [int], has_req: [int] }
+
+local struct StaPrep { csr: StaCsr, topo: [int] }
+
+local fill_int(n: int, val: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out*.push(val);
+}.out;
+
+/// Returns the Kintex-7 `-2` intrinsic propagation delay (ps) for a primitive [CellKind].
+sta_kintex7_cell_delay_ps(kind: CellKind) -> int = match kind {
+    #lut6 -> STA_DELAY_LUT6_PS,
+    #lut6_2 -> STA_DELAY_LUT6_PS,
+    #fdre -> STA_DELAY_FDRE_CLKQ_PS,
+    #carry4 -> STA_DELAY_CARRY4_PS,
+    #muxf7 -> STA_DELAY_MUXF7_PS,
+    #ibuf -> STA_DELAY_IBUF_PS,
+    #obuf -> STA_DELAY_OBUF_PS,
+    #bufg -> STA_DELAY_BUFG_PS,
+};
+
+/// Estimates Manhattan interconnect wire delay (ps) between two [SliceLoc] placements.
+sta_kintex7_wire_delay_ps(src: SliceLoc, dst: SliceLoc) -> int = if src.placed && dst.placed {
+    dx = src.tile_x - dst.tile_x;
+    dy = src.tile_y - dst.tile_y;
+    STA_WIRE_BASE_PS + (if dx < 0 { -dx } else { dx } + if dy < 0 { -dy } else { dy }) * STA_WIRE_HOP_PS
+} else { STA_WIRE_BASE_PS };
+
+/// Creates an empty [StaGraph].
+sta_new() -> StaGraph = StaGraph(nodes: [], edges: []);
+
+/// Adds a general timing node to [g], returning `(updated_graph, node_id)`.
+sta_add_node(
+    g: StaGraph,
+    kind: StaNodeKind,
+    cell_ps: int,
+    launch_ps: int,
+    capture_ps: int,
+    is_sp: bool,
+    is_ep: bool,
+) -> (StaGraph, int) | StaErr = if cell_ps < 0 || launch_ps < 0 || capture_ps < 0 { #negativeDelay } else {
+    nid = g.nodes.len;
+    nd = StaNode(
+        id: nid,
+        kind:,
+        cell_delay_ps: cell_ps,
+        launch_offset_ps: launch_ps,
+        capture_offset_ps: capture_ps,
+        is_startpoint: is_sp,
+        is_endpoint: is_ep,
+    );
+    (g with { nodes = g.nodes.push(nd) }, nid)
+};
+
+/// Adds a timing startpoint (primary input or register launch pin) to [g].
+sta_add_startpoint(g: StaGraph, k: StaNodeKind, launch_ps: int, cell_ps: int) -> (StaGraph, int)
+    | StaErr = sta_add_node(g, k, cell_ps, launch_ps, 0, true, false);
+
+/// Adds a timing endpoint (primary output or register capture pin) to [g].
+sta_add_endpoint(g: StaGraph, k: StaNodeKind, capture_ps: int, cell_ps: int) -> (StaGraph, int)
+    | StaErr = sta_add_node(g, k, cell_ps, 0, capture_ps, false, true);
+
+/// Adds an interior combinational cell node to [g].
+sta_add_comb(g: StaGraph, cell_ps: int) -> (StaGraph, int) | StaErr {
+    sta_add_node(g, #combCell, cell_ps, 0, 0, false, false)
+}
+
+/// Adds a directed timing arc `src -> dst` with wire delay `net_delay_ps` (ps) to [g].
+sta_add_edge(g: StaGraph, src: int, dst: int, net_delay_ps: int) -> StaGraph | StaErr {
+    n = g.nodes.len;
+    if src < 0 || src >= n || dst < 0 || dst >= n { #invalidEdge } else if net_delay_ps < 0 {
+        #negativeDelay
+    } else { StaGraph(nodes: g.nodes, edges: g.edges.push(StaEdge(src:, dst:, net_delay_ps:))) }
+}
+
+local validate_graph(g: StaGraph) -> StaErr | bool {
+    n = g.nodes.len;
+    if n == 0 { #emptyGraph } else {
+        nc = loop i {
+            initial .bad = false;
+            while !bad && i < n;
+            nd = g.nodes[i];
+            bad' = nd.cell_delay_ps < 0 || nd.launch_offset_ps < 0 || nd.capture_offset_ps < 0;
+        }.bad;
+        ec = loop i {
+            initial .code = if nc { 2 } else { 0 };
+            while code == 0 && i < g.edges.len;
+            e = g.edges[i];
+            code' = if e.src < 0 || e.src >= n || e.dst < 0 || e.dst >= n { 1 } else if e.net_delay_ps < 0 {
+                2
+            } else { 0 };
+        }.code;
+        if ec == 1 { #invalidEdge } else if ec == 2 { #negativeDelay } else { true }
+    }
+}
+
+local build_csr(g: StaGraph) -> StaCsr {
+    n = g.nodes.len;
+    m = g.edges.len;
+    cnts = loop i {
+        initial .od = fill_int(n, 0);
+        initial .id = fill_int(n, 0);
+        while i < m;
+        e = g.edges[i];
+        od' = od.set(e.src, od[e.src] + 1);
+        id' = id.set(e.dst, id[e.dst] + 1);
+    };
+    out_head = loop i {
+        initial .hd: [int] = [0];
+        initial .acc = 0;
+        while i < n;
+        nxt = acc + cnts.od[i];
+        hd*.push(nxt);
+        acc' = nxt;
+    }.hd;
+    out_edges = loop i {
+        initial .cur = out_head;
+        initial .oe = fill_int(m, 0);
+        while i < m;
+        u = g.edges[i].src;
+        pos = cur[u];
+        oe' = oe.set(pos, i);
+        cur' = cur.set(u, pos + 1);
+    }.oe;
+    StaCsr(out_head:, out_edges:, in_deg: cnts.id)
+}
+
+local kahn_topo(g: StaGraph, csr: StaCsr) -> [int] | StaErr {
+    n = g.nodes.len;
+    q0 = loop i {
+        initial .q: [int] = [];
+        while i < n;
+        if csr.in_deg[i] == 0 {
+            q*.push(i);
+        }
+    }.q;
+    res = loop {
+        initial .q = q0;
+        initial .head = 0;
+        initial .ind = csr.in_deg;
+        initial .order: [int] = [];
+        while head < q.len;
+        u = q[head];
+        order*.push(u);
+        s = csr.out_head[u];
+        e_end = csr.out_head[u + 1];
+        upd = loop k {
+            initial .ind2 = ind;
+            initial .q2 = q;
+            while s + k < e_end;
+            v = g.edges[csr.out_edges[s + k]].dst;
+            nv = ind2[v] - 1;
+            ind2' = ind2.set(v, nv);
+            q2' = if nv == 0 { q2.push(v) } else { q2 };
+        };
+        ind' = upd.ind2;
+        q' = upd.q2;
+        head' = head + 1;
+    };
+    if res.order.len != n { #cycleDetected } else { res.order }
+}
+
+/// Computes Kahn's topological order for [g], failing closed with `#cycleDetected` on any cycle.
+sta_topo_sort(g: StaGraph) -> [int] | StaErr = match prep_dag(g) {
+    (err is StaErr) -> err,
+    (p is StaPrep) -> p.topo,
+};
+
+local propagate_arrivals(g: StaGraph, csr: StaCsr, topo: [int], is_max: bool) -> StaFwdRes {
+    n = g.nodes.len;
+    sent = if is_max { STA_UNREACHABLE_NEG } else { STA_UNREACHABLE_POS };
+    init_st = loop i {
+        initial .arr = fill_int(n, sent);
+        initial .has = fill_int(n, 0);
+        initial .pred = fill_int(n, -1);
+        while i < n;
+        nd = g.nodes[i];
+        arr' = if nd.is_startpoint { arr.set(i, nd.launch_offset_ps + nd.cell_delay_ps) } else { arr };
+        has' = if nd.is_startpoint { has.set(i, 1) } else { has };
+        pred' = pred;
+    };
+    st = loop i {
+        initial .arr = init_st.arr;
+        initial .has = init_st.has;
+        initial .pred = init_st.pred;
+        while i < topo.len;
+        u = topo[i];
+        s = csr.out_head[u];
+        e_end = if has[u] == 1 { csr.out_head[u + 1] } else { s };
+        au = arr[u];
+        upd = loop k {
+            initial .a2 = arr;
+            initial .h2 = has;
+            initial .p2 = pred;
+            while s + k < e_end;
+            edge = g.edges[csr.out_edges[s + k]];
+            v = edge.dst;
+            cand = au + edge.net_delay_ps + g.nodes[v].cell_delay_ps;
+            better = h2[v] == 0 || if is_max { cand > a2[v] } else { cand < a2[v] };
+            a2' = if better { a2.set(v, cand) } else { a2 };
+            h2' = if better { h2.set(v, 1) } else { h2 };
+            p2' = if better { p2.set(v, u) } else { p2 };
+        };
+        arr' = upd.a2;
+        has' = upd.h2;
+        pred' = upd.p2;
+    };
+    StaFwdRes(arrival_ps: st.arr, has_arr: st.has, crit_pred: st.pred)
+}
+
+local compute_required(g: StaGraph, csr: StaCsr, topo: [int], period_ps: int) -> StaBwdRes {
+    n = g.nodes.len;
+    init_st = loop i {
+        initial .req = fill_int(n, STA_UNREACHABLE_POS);
+        initial .has = fill_int(n, 0);
+        while i < n;
+        nd = g.nodes[i];
+        req' = if nd.is_endpoint { req.set(i, period_ps - nd.capture_offset_ps) } else { req };
+        has' = if nd.is_endpoint { has.set(i, 1) } else { has };
+    };
+    st = loop i {
+        initial .req = init_st.req;
+        initial .has = init_st.has;
+        while i < topo.len;
+        u = topo[topo.len - 1 - i];
+        s = csr.out_head[u];
+        e_end = csr.out_head[u + 1];
+        upd = loop k {
+            initial .ru = req[u];
+            initial .hu = has[u];
+            while s + k < e_end;
+            edge = g.edges[csr.out_edges[s + k]];
+            v = edge.dst;
+            cand = req[v] - g.nodes[v].cell_delay_ps - edge.net_delay_ps;
+            better = has[v] == 1 && (hu == 0 || cand < ru);
+            ru' = if better { cand } else { ru };
+            hu' = if better { 1 } else { hu };
+        };
+        req' = if upd.hu == 1 { req.set(u, upd.ru) } else { req };
+        has' = if upd.hu == 1 { has.set(u, 1) } else { has };
+    };
+    StaBwdRes(required_ps: st.req, has_req: st.has)
+}
+
+local reconstruct_crit_path(pred: [int], end_node: int, lim: int) -> [int] {
+    rev = loop i {
+        initial .cur = end_node;
+        initial .p: [int] = [];
+        while cur >= 0 && i < lim;
+        p*.push(cur);
+        cur' = rtl_gi(pred, cur);
+    }.p;
+    loop i {
+        initial .out: [int] = [];
+        while i < rev.len;
+        out*.push(rev[rev.len - 1 - i]);
+    }.out
+}
+
+local summarize_report(g: StaGraph, topo: [int], fwd: StaFwdRes, bwd: StaBwdRes, period_ps: int) -> StaReport
+    | StaErr {
+    n = g.nodes.len;
+    slacks = loop i {
+        initial .sl: [int] = [];
+        while i < n;
+        v = if fwd.has_arr[i] == 1 && bwd.has_req[i] == 1 { bwd.required_ps[i] - fwd.arrival_ps[i] } else {
+            STA_UNREACHABLE_POS
+        };
+        sl*.push(v);
+    }.sl;
+    agg = loop i {
+        initial .found = false;
+        initial .wns = STA_UNREACHABLE_POS;
+        initial .tns = 0;
+        initial .worst_ep = -1;
+        initial .fail_cnt = 0;
+        while i < n;
+        is_ep = g.nodes[i].is_endpoint && fwd.has_arr[i] == 1;
+        s = period_ps - g.nodes[i].capture_offset_ps - fwd.arrival_ps[i];
+        upd_w = is_ep && (!found || s < wns);
+        wns' = if upd_w { s } else { wns };
+        worst_ep' = if upd_w { i } else { worst_ep };
+        found' = found || is_ep;
+        tns' = if is_ep && s < 0 { tns + s } else { tns };
+        fail_cnt' = if is_ep && s < 0 { fail_cnt + 1 } else { fail_cnt };
+    };
+    if !agg.found { #noTimingEndpoints } else {
+        cpath = reconstruct_crit_path(fwd.crit_pred, agg.worst_ep, n);
+        crit_delay = period_ps - agg.wns;
+        fmax_khz = if crit_delay > 0 { 1000000000 div crit_delay } else { 0 };
+        StaReport(
+            clock_period_ps: period_ps,
+            topo_order: topo,
+            arrival_ps: fwd.arrival_ps,
+            required_ps: bwd.required_ps,
+            slack_ps: slacks,
+            crit_pred: fwd.crit_pred,
+            wns_ps: agg.wns,
+            tns_ps: agg.tns,
+            worst_endpoint: agg.worst_ep,
+            critical_path: cpath,
+            failing_endpoints: agg.fail_cnt,
+            timing_met: agg.wns >= 0,
+            fmax_khz:,
+        )
+    }
+}
+
+local prep_dag(g: StaGraph) -> StaPrep | StaErr = match validate_graph(g) {
+    (err is StaErr) -> err,
+    _ -> {
+        csr = build_csr(g);
+        match kahn_topo(g, csr) { (err is StaErr) -> err, (topo is [int]) -> StaPrep(csr:, topo:) }
+    },
+};
+
+/// Runs full DAG Static Timing Analysis on [g] at target [clock_period_ps] (ps).
+sta_analyze(g: StaGraph, clock_period_ps: int) -> StaReport | StaErr = if clock_period_ps <= 0 {
+    #invalidPeriod
+} else {
+    match prep_dag(g) {
+        (err is StaErr) -> err,
+        (p is StaPrep) -> {
+            fwd = propagate_arrivals(g, p.csr, p.topo, true);
+            bwd = compute_required(g, p.csr, p.topo, clock_period_ps);
+            summarize_report(g, p.topo, fwd, bwd, clock_period_ps)
+        },
+    }
+};
+
+/// Computes the exact minimum achievable clock period (ps) where `wns_ps == 0`.
+sta_min_period_ps(g: StaGraph) -> int | StaErr = match sta_analyze(g, 1) {
+    (err is StaErr) -> err,
+    (rep is StaReport) -> 1 - rep.wns_ps,
+};
+
+/// Computes worst (minimum) hold-time slack (ps) across all startpoint-to-endpoint shortest paths.
+sta_hold_slack_ps(g: StaGraph, hold_req_ps: int) -> int | StaErr = if hold_req_ps < 0 {
+    #negativeDelay
+} else {
+    match validate_graph(g) {
+        (err is StaErr) -> err,
+        _ -> {
+            csr = build_csr(g);
+            match kahn_topo(g, csr) {
+                (err is StaErr) -> err,
+                (topo is [int]) -> {
+                    fwd = propagate_arrivals(g, csr, topo, false);
+                    agg = loop i {
+                        initial .found = false;
+                        initial .whs = STA_UNREACHABLE_POS;
+                        while i < g.nodes.len;
+                        is_ep = g.nodes[i].is_endpoint && fwd.has_arr[i] == 1;
+                        hs = fwd.arrival_ps[i] - hold_req_ps;
+                        whs' = if is_ep && (!found || hs < whs) { hs } else { whs };
+                        found' = found || is_ep;
+                    };
+                    if !agg.found { #noTimingEndpoints } else { agg.whs }
+                },
+            }
+        },
+    }
+};
+
+/// Computes worst-case delay (ps) along an explicit node sequence [path] in [g].
+sta_path_delay_ps(g: StaGraph, path: [int]) -> int | StaErr {
+    n = g.nodes.len;
+    if path.len == 0 || path[0] < 0 || path[0] >= n { #invalidNode } else {
+        first = g.nodes[path[0]];
+        st = loop i {
+            initial .ok = true;
+            initial .tot = first.launch_offset_ps + first.cell_delay_ps;
+            while ok && i + 1 < path.len;
+            u = path[i];
+            v = path[i + 1];
+            ed = if v >= 0 && v < n {
+                loop j {
+                    initial .mx = -1;
+                    while j < g.edges.len;
+                    e = g.edges[j];
+                    mx' = if e.src == u && e.dst == v && e.net_delay_ps > mx { e.net_delay_ps } else { mx };
+                }.mx
+            } else { -1 };
+            ok' = ed >= 0;
+            tot' = if ed >= 0 { tot + ed + g.nodes[v].cell_delay_ps } else { tot };
+        };
+        if !st.ok { #invalidEdge } else { st.tot }
+    }
+}
