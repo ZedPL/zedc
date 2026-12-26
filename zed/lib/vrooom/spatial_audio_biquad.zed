@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) 3D spatial audio ITD/ILD panning, RBJ cascaded biquad IIR filter bank, and
+//! radix-2 FFT overlap-add (OLA) HRTF convolution engine (`zed/lib/vrooom/spatial_audio_biquad.zed`).
+
+PortCaps = [];
+
+import vrooom.spatial_audio_biquad_helpers.{
+    SA_TWO_PI,
+    abs_f,
+    all_fin,
+    biquad_resp_eval,
+    biquad_tdf2_run,
+    clamp_f,
+    delay_ring_run,
+    direct_conv_raw,
+    eval_atten_raw,
+    fft_radix2,
+    floor_f,
+    is_fin,
+    min_f,
+    next_pow2,
+    ola_fft_step,
+    pad_zero,
+    rbj_raw_coeffs,
+    spatial_cue_raw,
+    sqrt_f,
+    wrap_phase,
+    zeros_f,
+};
+
+/// Default audio sample rate in Hz (`48000.0`).
+AUDIO_DEFAULT_SAMPLE_RATE = 48000.0;
+
+/// Standard spherical head radius in meters (`0.0875`, Woodworth / CIPIC model).
+AUDIO_HEAD_RADIUS_M = 0.0875;
+
+/// Standard dry-air speed of sound in m/s (`343.0`).
+AUDIO_SPEED_OF_SOUND = 343.0;
+
+/// Minimum supported sample rate in Hz (`8000.0`).
+AUDIO_MIN_SAMPLE_RATE = 8000.0;
+
+/// Maximum supported sample rate in Hz (`384000.0`).
+AUDIO_MAX_SAMPLE_RATE = 384000.0;
+
+/// Maximum absolute shelf/peaking EQ gain in dB (`60.0`).
+AUDIO_MAX_GAIN_DB = 60.0;
+
+/// Minimum contralateral head-shadowing low-pass cutoff in Hz (`1800.0`).
+AUDIO_SHADOW_MIN_HZ = 1800.0;
+
+/// Open-ear head-shadowing low-pass cutoff in Hz (`18000.0`).
+AUDIO_SHADOW_MAX_HZ = 18000.0;
+
+local SA_EPS = 1e-12;
+
+local SA_BUTTERWORTH_Q = 0.7071067811865476;
+
+/// Fail-closed validation error atoms returned by spatial audio, biquad, and convolution routines.
+type SpatialAudioErr = #invalidSampleRate
+    | #invalidFreq
+    | #invalidQ
+    | #invalidGain
+    | #invalidGeometry
+    | #invalidDistance
+    | #invalidDelay
+    | #invalidBlockSize
+    | #emptyInput
+    | #unstableFilter
+    | #nonFinite;
+
+/// Distance attenuation roll-off law for 3D sound sources.
+type AttenuationModel = #inverseDistance | #linearRollOff | #exponentialRollOff;
+
+/// Robert Bristow-Johnson (RBJ) Audio EQ Cookbook second-order IIR biquad filter families.
+type BiquadType = #lowPass | #highPass | #bandPass | #notch | #peakingEq | #lowShelf | #highShelf | #allPass;
+
+/// 3D Cartesian vector or point in IEEE-754 `f64` meters.
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+/// Right-handed 3D listener pose and acoustic head model parameters.
+struct ListenerPose { position: Vec3, forward: Vec3, up: Vec3, head_radius_m: f64, speed_of_sound: f64 }
+
+/// 3D point sound source coordinates and distance attenuation parameters.
+struct SourceParams {
+    position: Vec3,
+    ref_distance: f64,
+    max_distance: f64,
+    rolloff: f64,
+    model: AttenuationModel,
+}
+
+/// Computed 3D binaural spatialization cues (azimuth, elevation, Woodworth ITD, ILD gains, head shadow).
+struct SpatialCue {
+    azimuth_rad: f64,
+    elevation_rad: f64,
+    distance_m: f64,
+    itd_sec: f64,
+    itd_samples: f64,
+    distance_gain: f64,
+    left_gain: f64,
+    right_gain: f64,
+    head_shadow_cutoff_hz: f64,
+}
+
+/// Stereo audio block with equal-length `left` and `right` sample buffers.
+struct StereoBlock { left: [f64], right: [f64] }
+
+/// Circular fractional-sample delay line for binaural ITD ear rendering.
+struct DelayLine { buf: [f64], write_idx: int }
+
+/// Normalized second-order IIR biquad coefficients (`(b0 + b1 z^-1 + b2 z^-2)/(1 + a1 z^-1 + a2 z^-2)`).
+struct BiquadCoeffs { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+/// Transposed Direct Form II biquad delay state `(z1, z2)`.
+struct BiquadState { z1: f64, z2: f64 }
+
+/// Stateful single biquad filter stage pairing immutable coefficients with TDF-II delay state.
+struct BiquadStage { coeffs: BiquadCoeffs, state: BiquadState }
+
+/// Cascaded multi-stage biquad IIR filter bank.
+struct BiquadBank { stages: [BiquadStage] }
+
+/// Streaming radix-2 FFT overlap-add (OLA) linear convolution engine with precomputed IR spectrum.
+struct OlaConvolver { ir: [f64], block_size: int, fft_size: int, ir_re: [f64], ir_im: [f64], overlap: [f64] }
+
+/// Paired left/right streaming HRTF overlap-add convolution engine.
+struct HrtfEarPair { left_conv: OlaConvolver, right_conv: OlaConvolver }
+
+local v3_fin(v: Vec3) -> bool = is_fin(v.x) && is_fin(v.y) && is_fin(v.z);
+
+local v3_sub(a: Vec3, b: Vec3) -> Vec3 = Vec3(x: a.x - b.x, y: a.y - b.y, z: a.z - b.z);
+
+local v3_dot(a: Vec3, b: Vec3) -> f64 = a.x * b.x + a.y * b.y + a.z * b.z;
+
+local v3_cross(a: Vec3, b: Vec3) -> Vec3 = Vec3(
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+);
+
+local v3_unit(v: Vec3) -> (f64, Vec3) {
+    n = sqrt_f(v3_dot(v, v));
+    if n <= SA_EPS { (0.0, v) } else { (n, Vec3(x: v.x / n, y: v.y / n, z: v.z / n)) }
+}
+
+local valid_sr(sr: f64) -> bool = is_fin(sr) && sr >= AUDIO_MIN_SAMPLE_RATE && sr <= AUDIO_MAX_SAMPLE_RATE;
+
+/// Constructs a 3D Cartesian vector `(x, y, z)`.
+vec3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+/// Constructs a validated right-handed [ListenerPose] with orthonormalized basis vectors.
+listener_pose(pos: Vec3, fwd: Vec3, up: Vec3, head_radius_m: f64, speed_of_sound: f64) -> ListenerPose
+    | SpatialAudioErr {
+    if !v3_fin(pos) || !v3_fin(fwd) || !v3_fin(up) || !is_fin(head_radius_m) || !is_fin(speed_of_sound) {
+        #nonFinite
+    } else if head_radius_m <= 0.0 || speed_of_sound <= 0.0 { #invalidGeometry } else {
+        (fn_len, f_u) = v3_unit(fwd);
+        (rn_len, r_u) = v3_unit(v3_cross(f_u, up));
+        if fn_len <= SA_EPS || rn_len <= SA_EPS { #invalidGeometry } else {
+            ListenerPose(position: pos, forward: f_u, up: v3_cross(r_u, f_u), head_radius_m:, speed_of_sound:)
+        }
+    }
+}
+
+/// Returns the default listener pose at the origin facing `-Z` with `+Y` up and standard acoustic constants.
+default_listener_pose() -> ListenerPose = ListenerPose(
+    position: vec3(0.0, 0.0, 0.0),
+    forward: vec3(0.0, 0.0, -1.0),
+    up: vec3(0.0, 1.0, 0.0),
+    head_radius_m: AUDIO_HEAD_RADIUS_M,
+    speed_of_sound: AUDIO_SPEED_OF_SOUND,
+);
+
+/// Constructs validated 3D sound source parameters with distance attenuation bounds.
+source_params(pos: Vec3, ref_dist: f64, max_dist: f64, rolloff: f64, model: AttenuationModel) -> SourceParams
+    | SpatialAudioErr = if !v3_fin(pos) || !is_fin(ref_dist) || !is_fin(max_dist) || !is_fin(rolloff) {
+    #nonFinite
+} else if ref_dist <= 0.0 || max_dist < ref_dist || rolloff < 0.0 { #invalidDistance } else {
+    SourceParams(position: pos, ref_distance: ref_dist, max_distance: max_dist, rolloff:, model:)
+};
+
+local atten_code(m: AttenuationModel) -> int = match m {
+    #inverseDistance -> 0,
+    #linearRollOff -> 1,
+    #exponentialRollOff -> 2,
+};
+
+/// Computes 3D azimuth, elevation, Woodworth ITD, equal-power ILD, distance gain, and head-shadow cutoff.
+compute_spatial_cue(listener: ListenerPose, source: SourceParams, sample_rate: f64) -> SpatialCue
+    | SpatialAudioErr {
+    if !v3_fin(listener.position)
+        || !v3_fin(listener.forward)
+        || !v3_fin(listener.up)
+        || !v3_fin(source.position)
+        || !is_fin(sample_rate)
+        || !is_fin(listener.head_radius_m)
+        || !is_fin(listener.speed_of_sound) { #nonFinite } else if !valid_sr(sample_rate) {
+        #invalidSampleRate
+    } else if listener.head_radius_m <= 0.0 || listener.speed_of_sound <= 0.0 {
+        #invalidGeometry
+    } else if source.ref_distance <= 0.0
+        || source.max_distance < source.ref_distance
+        || source.rolloff < 0.0 { #invalidDistance } else {
+        (rn, right) = v3_unit(v3_cross(listener.forward, listener.up));
+        if rn <= SA_EPS { #invalidGeometry } else {
+            delta = v3_sub(source.position, listener.position);
+            dist = sqrt_f(v3_dot(delta, delta));
+            dg = eval_atten_raw(
+                atten_code(source.model),
+                dist,
+                source.ref_distance,
+                source.max_distance,
+                source.rolloff,
+            );
+            if dist <= SA_EPS {
+                eq = SA_BUTTERWORTH_Q * dg;
+                SpatialCue(
+                    azimuth_rad: 0.0,
+                    elevation_rad: 0.0,
+                    distance_m: 0.0,
+                    itd_sec: 0.0,
+                    itd_samples: 0.0,
+                    distance_gain: dg,
+                    left_gain: eq,
+                    right_gain: eq,
+                    head_shadow_cutoff_hz: min_f(AUDIO_SHADOW_MAX_HZ, sample_rate * 0.45),
+                )
+            } else {
+                (az, el, itd_s, lg, rg, cut) = spatial_cue_raw(
+                    v3_dot(delta, right),
+                    v3_dot(delta, listener.up),
+                    v3_dot(delta, listener.forward),
+                    dist,
+                    listener.head_radius_m,
+                    listener.speed_of_sound,
+                    sample_rate,
+                    dg,
+                    AUDIO_SHADOW_MIN_HZ,
+                    AUDIO_SHADOW_MAX_HZ,
+                );
+                SpatialCue(
+                    azimuth_rad: az,
+                    elevation_rad: el,
+                    distance_m: dist,
+                    itd_sec: itd_s,
+                    itd_samples: itd_s * sample_rate,
+                    distance_gain: dg,
+                    left_gain: lg,
+                    right_gain: rg,
+                    head_shadow_cutoff_hz: cut,
+                )
+            }
+        }
+    }
+}
+
+/// Allocates a zero-initialized circular fractional [DelayLine] of length `capacity >= 2`.
+delay_line_new(capacity: int) -> DelayLine | SpatialAudioErr = if capacity < 2 { #invalidDelay } else {
+    DelayLine(buf: zeros_f(capacity), write_idx: 0)
+};
+
+/// Processes `input` through circular fractional [DelayLine] via linear interpolation for ITD.
+delay_line_process_block(dl: DelayLine, input: [f64], delay_samples: f64) -> ([f64], DelayLine)
+    | SpatialAudioErr = if !is_fin(delay_samples) || !all_fin(input) { #nonFinite } else if dl.buf.len < 2
+    || delay_samples < 0.0
+    || delay_samples >= f64(dl.buf.len - 1) { #invalidDelay } else {
+    (out, buf1, w1) = delay_ring_run(dl.buf, dl.write_idx, input, delay_samples);
+    (out, DelayLine(buf: buf1, write_idx: w1))
+};
+
+/// Returns `true` iff `c` is finite and satisfies the exact Jury stability criterion (poles inside |z| < 1).
+biquad_is_stable(c: BiquadCoeffs) -> bool = is_fin(c.b0)
+    && is_fin(c.b1)
+    && is_fin(c.b2)
+    && is_fin(c.a1)
+    && is_fin(c.a2)
+    && abs_f(c.a2) < 1.0
+    && 1.0 + c.a1 + c.a2 > 0.0
+    && 1.0 - c.a1 + c.a2 > 0.0;
+
+local biquad_code(kind: BiquadType) -> int = match kind {
+    #lowPass -> 0,
+    #highPass -> 1,
+    #bandPass -> 2,
+    #notch -> 3,
+    #allPass -> 4,
+    #peakingEq -> 5,
+    #lowShelf -> 6,
+    #highShelf -> 7,
+};
+
+/// Designs normalized RBJ Audio EQ Cookbook biquad coefficients with Nyquist and Jury stability checks.
+biquad_design(kind: BiquadType, sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> BiquadCoeffs
+    | SpatialAudioErr = if !is_fin(sample_rate) || !is_fin(freq_hz) || !is_fin(q) || !is_fin(gain_db) {
+    #nonFinite
+} else if !valid_sr(sample_rate) { #invalidSampleRate } else if freq_hz <= 0.0
+    || freq_hz >= sample_rate * 0.5 { #invalidFreq } else if q <= 0.0 { #invalidQ } else if abs_f(gain_db)
+    > AUDIO_MAX_GAIN_DB { #invalidGain } else {
+    raw = rbj_raw_coeffs(biquad_code(kind), sample_rate, freq_hz, q, gain_db);
+    if !is_fin(raw.a0) || abs_f(raw.a0) <= SA_EPS { #unstableFilter } else {
+        inv = 1.0 / raw.a0;
+        c = BiquadCoeffs(
+            b0: raw.b0 * inv,
+            b1: raw.b1 * inv,
+            b2: raw.b2 * inv,
+            a1: raw.a1 * inv,
+            a2: raw.a2 * inv,
+        );
+        if biquad_is_stable(c) { c } else { #unstableFilter }
+    }
+};
+
+local zero_stage(c: BiquadCoeffs) -> BiquadStage = BiquadStage(
+    coeffs: c,
+    state: BiquadState(z1: 0.0, z2: 0.0),
+);
+
+/// Creates a zero-state [BiquadStage] from Jury-stable [BiquadCoeffs].
+biquad_stage_new(c: BiquadCoeffs) -> BiquadStage | SpatialAudioErr = if !biquad_is_stable(c) {
+    #unstableFilter
+} else { zero_stage(c) };
+
+/// Evaluates the exact complex frequency response `(magnitude, phase_rad)` of `c` at `freq_hz`
+/// (`0 <= f <= fs/2`).
+biquad_freq_response(c: BiquadCoeffs, sample_rate: f64, freq_hz: f64) -> (f64, f64)
+    | SpatialAudioErr = if !is_fin(sample_rate)
+    || !is_fin(freq_hz)
+    || !is_fin(c.b0)
+    || !is_fin(c.b1)
+    || !is_fin(c.b2)
+    || !is_fin(c.a1)
+    || !is_fin(c.a2) { #nonFinite } else if !valid_sr(sample_rate) { #invalidSampleRate } else if freq_hz
+    < 0.0
+    || freq_hz > sample_rate * 0.5 { #invalidFreq } else {
+    (ok, mag, ph) = biquad_resp_eval(c.b0, c.b1, c.b2, c.a1, c.a2, SA_TWO_PI * freq_hz / sample_rate);
+    if !ok { #unstableFilter } else { (mag, ph) }
+};
+
+/// Filters `input` through a single [BiquadStage] using Transposed Direct Form II, preserving state across
+/// blocks.
+biquad_process_block(stage: BiquadStage, input: [f64]) -> ([f64], BiquadStage) | SpatialAudioErr {
+    c = stage.coeffs;
+    if !all_fin(input) || !is_fin(stage.state.z1) || !is_fin(stage.state.z2) {
+        #nonFinite
+    } else if !biquad_is_stable(c) { #unstableFilter } else {
+        (out, z1, z2) = biquad_tdf2_run(c.b0, c.b1, c.b2, c.a1, c.a2, stage.state.z1, stage.state.z2, input);
+        (out, BiquadStage(coeffs: c, state: BiquadState(z1:, z2:)))
+    }
+}
+
+/// Builds a cascaded [BiquadBank] from a non-empty list of Jury-stable [BiquadCoeffs].
+biquad_bank_new(coeffs_list: [BiquadCoeffs]) -> BiquadBank | SpatialAudioErr = if coeffs_list.len == 0 {
+    #emptyInput
+} else {
+    ok = loop i {
+        initial .valid = true;
+        while valid && i < coeffs_list.len;
+        valid' = biquad_is_stable(coeffs_list[i]);
+    }.valid;
+    if !ok { #unstableFilter } else {
+        BiquadBank(stages: for i in 0..<coeffs_list.len { zero_stage(coeffs_list[i]) })
+    }
+};
+
+/// Streams `input` sequentially through all stages of `bank`, returning the filtered block and updated bank.
+biquad_bank_process(bank: BiquadBank, input: [f64]) -> ([f64], BiquadBank) | SpatialAudioErr {
+    if bank.stages.len == 0 { #emptyInput } else if !all_fin(input) { #nonFinite } else {
+        st = loop i {
+            initial .sig = input;
+            initial .ns = bank.stages;
+            initial .ok = true;
+            while ok && i < bank.stages.len;
+            r = biquad_process_block(bank.stages[i], sig);
+            if r is ([f64], BiquadStage) {
+                (y, st1) = r;
+                sig' = y;
+                ns' = ns.set(i, st1);
+            } else {
+                ok' = false;
+            };
+        };
+        if !st.ok { #unstableFilter } else { (st.sig, BiquadBank(stages: st.ns)) }
+    }
+}
+
+/// Evaluates the cascaded frequency response `(magnitude, phase_rad)` of `bank` at `freq_hz`.
+biquad_bank_freq_response(bank: BiquadBank, sample_rate: f64, freq_hz: f64) -> (f64, f64) | SpatialAudioErr {
+    if bank.stages.len == 0 { #emptyInput } else if !is_fin(sample_rate) || !is_fin(freq_hz) {
+        #nonFinite
+    } else if !valid_sr(sample_rate) { #invalidSampleRate } else if freq_hz < 0.0
+        || freq_hz > sample_rate * 0.5 { #invalidFreq } else {
+        st = loop i {
+            initial .mag = 1.0;
+            initial .ph = 0.0;
+            initial .ok = true;
+            while ok && i < bank.stages.len;
+            r = biquad_freq_response(bank.stages[i].coeffs, sample_rate, freq_hz);
+            if r is (f64, f64) {
+                (m, p) = r;
+                mag' = mag * m;
+                ph' = ph + p;
+            } else {
+                ok' = false;
+            };
+        };
+        if !st.ok { #unstableFilter } else { (st.mag, wrap_phase(st.ph)) }
+    }
+}
+
+/// Spatializes `mono` into stereo with Woodworth fractional ITD, head-shadow LPF, and ILD/distance gains.
+spatialize_mono_block(mono: [f64], cue: SpatialCue, sample_rate: f64) -> StereoBlock | SpatialAudioErr {
+    if mono.len == 0 { #emptyInput } else if !all_fin(mono)
+        || !is_fin(sample_rate)
+        || !is_fin(cue.itd_samples)
+        || !is_fin(cue.left_gain)
+        || !is_fin(cue.right_gain)
+        || !is_fin(cue.head_shadow_cutoff_hz) { #nonFinite } else if !valid_sr(sample_rate) {
+        #invalidSampleRate
+    } else {
+        abs_itd = abs_f(cue.itd_samples);
+        (delayed, _b1, _w1) = delay_ring_run(zeros_f(int(floor_f(abs_itd)) + 4), 0, mono, abs_itd);
+        cut = clamp_f(cue.head_shadow_cutoff_hz, AUDIO_SHADOW_MIN_HZ, sample_rate * 0.48);
+        shadowed = if cut < sample_rate * 0.42 {
+            lp = biquad_design(#lowPass, sample_rate, cut, SA_BUTTERWORTH_Q, 0.0);
+            if lp is BiquadCoeffs {
+                (y, _z1, _z2) = biquad_tdf2_run(lp.b0, lp.b1, lp.b2, lp.a1, lp.a2, 0.0, 0.0, delayed);
+                y
+            } else { delayed }
+        } else { delayed };
+        l_raw = if cue.itd_samples > 0.0 { shadowed } else { mono };
+        r_raw = if cue.itd_samples < 0.0 { shadowed } else { mono };
+        StereoBlock(
+            left: for i in 0..<mono.len { l_raw[i] * cue.left_gain },
+            right: for i in 0..<mono.len { r_raw[i] * cue.right_gain },
+        )
+    }
+}
+
+/// Computes exact time-domain linear convolution `signal * ir` of length `signal.len + ir.len - 1`.
+direct_convolve(signal: [f64], ir: [f64]) -> [f64] | SpatialAudioErr = if signal.len == 0 || ir.len == 0 {
+    #emptyInput
+} else if !all_fin(signal) || !all_fin(ir) { #nonFinite } else { direct_conv_raw(signal, ir) };
+
+/// Initializes a streaming radix-2 FFT overlap-add [OlaConvolver] for impulse response `ir` and `block_size`.
+ola_convolver_new(ir: [f64], block_size: int) -> OlaConvolver | SpatialAudioErr = if ir.len == 0 {
+    #emptyInput
+} else if block_size <= 0 { #invalidBlockSize } else if !all_fin(ir) { #nonFinite } else {
+    fft_n = next_pow2(block_size + ir.len - 1);
+    (ir_re, ir_im) = fft_radix2(pad_zero(ir, fft_n), zeros_f(fft_n), false);
+    OlaConvolver(ir:, block_size:, fft_size: fft_n, ir_re:, ir_im:, overlap: zeros_f(ir.len - 1))
+};
+
+local with_ov(c: OlaConvolver, ov: [f64]) -> OlaConvolver = OlaConvolver(
+    ir: c.ir,
+    block_size: c.block_size,
+    fft_size: c.fft_size,
+    ir_re: c.ir_re,
+    ir_im: c.ir_im,
+    overlap: ov,
+);
+
+/// Convolves one input `block` (of length `conv.block_size`) via radix-2 FFT overlap-add.
+ola_convolver_process(conv: OlaConvolver, block: [f64]) -> ([f64], OlaConvolver)
+    | SpatialAudioErr = if block.len == 0 { #emptyInput } else if block.len != conv.block_size {
+    #invalidBlockSize
+} else if !all_fin(block) { #nonFinite } else {
+    (out, next_ov) = ola_fft_step(block, conv.fft_size, conv.ir_re, conv.ir_im, conv.overlap);
+    (out, with_ov(conv, next_ov))
+};
+
+/// Flushes the remaining overlap tail from `conv` and resets its overlap buffer to zeros.
+ola_convolver_flush(conv: OlaConvolver) -> ([f64], OlaConvolver) = (
+    conv.overlap,
+    with_ov(conv, zeros_f(conv.overlap.len)),
+);
+
+/// Initializes a paired left/right streaming HRTF overlap-add convolution engine.
+hrtf_convolver_new(hrir_left: [f64], hrir_right: [f64], block_size: int) -> HrtfEarPair | SpatialAudioErr {
+    lc = ola_convolver_new(hrir_left, block_size);
+    rc = ola_convolver_new(hrir_right, block_size);
+    if !(lc is OlaConvolver) { lc } else if !(rc is OlaConvolver) { rc } else {
+        HrtfEarPair(left_conv: lc, right_conv: rc)
+    }
+}
+
+/// Convolves a mono audio block with a stereo HRTF ear pair via streaming FFT overlap-add.
+hrtf_convolver_process(pair: HrtfEarPair, mono_block: [f64]) -> (StereoBlock, HrtfEarPair) | SpatialAudioErr {
+    lr = ola_convolver_process(pair.left_conv, mono_block);
+    rr = ola_convolver_process(pair.right_conv, mono_block);
+    if !(lr is ([f64], OlaConvolver)) { lr } else if !(rr is ([f64], OlaConvolver)) { rr } else {
+        (l_out, l_next) = lr;
+        (r_out, r_next) = rr;
+        (StereoBlock(left: l_out, right: r_out), HrtfEarPair(left_conv: l_next, right_conv: r_next))
+    }
+}
