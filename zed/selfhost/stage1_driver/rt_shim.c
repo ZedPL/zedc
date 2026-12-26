@@ -33,6 +33,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(__wasm__)
+#include <dlfcn.h>
+#include <sys/mman.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -8071,7 +8075,7 @@ int64_t s1_argv_get(void) {
     return arr;
 }
 
-#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#if !defined(__wasm__) && (defined(_WIN32) || defined(__APPLE__) || defined(__linux__))
 static char g_s1_self_exe_buf[4096];
 
 static char *s1_self_exe_alloc_heap(size_t cap) {
@@ -8089,7 +8093,9 @@ static char *s1_self_exe_alloc_heap(size_t cap) {
 #endif
 
 const char *s1_self_exe_path(void) {
-#if defined(_WIN32)
+#if defined(__wasm__)
+    return "";
+#elif defined(_WIN32)
     wchar_t wstk[1024];
     wchar_t *wbuf = wstk;
     DWORD wcap = (DWORD)(sizeof(wstk) / sizeof(wstk[0]));
@@ -8135,20 +8141,40 @@ const char *s1_self_exe_path(void) {
     return dst;
 #elif defined(__APPLE__)
     uint32_t sz = (uint32_t)sizeof(g_s1_self_exe_buf);
+    char *raw = g_s1_self_exe_buf;
     if (_NSGetExecutablePath(g_s1_self_exe_buf, &sz) == 0) {
         g_s1_self_exe_buf[sizeof(g_s1_self_exe_buf) - 1u] = '\0';
-        return g_s1_self_exe_buf;
+    } else {
+        if (sz == 0u || sz > 65536u) return "";
+        char *heap = s1_self_exe_alloc_heap((size_t)sz + 1u);
+        if (heap == NULL) return "";
+        uint32_t sz2 = sz + 1u;
+        if (_NSGetExecutablePath(heap, &sz2) != 0) {
+            heap[0] = '\0';
+            return "";
+        }
+        heap[sz] = '\0';
+        raw = heap;
     }
-    if (sz == 0u || sz > 65536u) return "";
-    char *heap = s1_self_exe_alloc_heap((size_t)sz + 1u);
-    if (heap == NULL) return "";
-    uint32_t sz2 = sz + 1u;
-    if (_NSGetExecutablePath(heap, &sz2) != 0) {
-        heap[0] = '\0';
-        return "";
+    char *canon = realpath(raw, NULL);
+    if (canon != NULL) {
+        size_t clen = strlen(canon);
+        if (clen < sizeof(g_s1_self_exe_buf)) {
+            memcpy(g_s1_self_exe_buf, canon, clen + 1u);
+            free(canon);
+            return g_s1_self_exe_buf;
+        }
+        if (clen <= 65536u) {
+            char *dst = s1_self_exe_alloc_heap(clen + 1u);
+            if (dst != NULL) {
+                memcpy(dst, canon, clen + 1u);
+                free(canon);
+                return dst;
+            }
+        }
+        free(canon);
     }
-    heap[sz] = '\0';
-    return heap;
+    return raw;
 #elif defined(__linux__)
     ssize_t n = readlink("/proc/self/exe", g_s1_self_exe_buf, sizeof(g_s1_self_exe_buf) - 1u);
     if (n <= 0) return "";
@@ -19738,4 +19764,446 @@ int64_t s1_compile_partial(int64_t clo_ptr, int64_t static_box, int64_t n_static
     else if (n_static == 4) tfn = (void *)s1_compile_thunk4;
     else if (n_static >= 5) tfn = (void *)s1_compile_thunk5;
     return s1_box_pair_rc((int64_t)(uintptr_t)tfn, env, S1_PAIR_W1_RC);
+}
+
+/* --- ZABI v1 Dynamic-Library Loading, Shared Perceus Context, and RELRO Primitives --- */
+#define ZED_RT_CTX_V1_MAGIC   0x5A41424931000001ULL
+#define ZED_RT_CTX_V1_VERSION 1ULL
+#define S1_DL_ERR_CAP         1024u
+
+#if defined(_MSC_VER)
+#define S1_DL_TLS __declspec(thread)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__) && !defined(__wasm__)
+#define S1_DL_TLS _Thread_local
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
+#define S1_DL_TLS __thread
+#else
+#define S1_DL_TLS
+#endif
+
+static S1_DL_TLS char g_s1_dl_err[S1_DL_ERR_CAP];
+
+static void s1_dl_set_error(const char *msg) {
+    if (msg == NULL || msg[0] == '\0') {
+        g_s1_dl_err[0] = '\0';
+        return;
+    }
+    size_t n = strlen(msg);
+    if (n >= S1_DL_ERR_CAP) n = S1_DL_ERR_CAP - 1u;
+    memcpy(g_s1_dl_err, msg, n);
+    g_s1_dl_err[n] = '\0';
+}
+
+#if !defined(__wasm__)
+static void s1_dl_clear_error(void) { g_s1_dl_err[0] = '\0'; }
+#endif
+
+#if defined(_WIN32) && !defined(__wasm__)
+static void s1_dl_set_win32_error(DWORD err_code) {
+    wchar_t wmsg[512];
+    DWORD n = FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, err_code, 0, wmsg, (DWORD)(sizeof(wmsg) / sizeof(wmsg[0])), NULL);
+    if (n == 0u) {
+        snprintf(g_s1_dl_err, S1_DL_ERR_CAP, "win32 error %lu", (unsigned long)err_code);
+        return;
+    }
+    while (n > 0u && (wmsg[n - 1u] == L'\r' || wmsg[n - 1u] == L'\n')) {
+        wmsg[--n] = L'\0';
+    }
+    int wrote = WideCharToMultiByte(
+        CP_UTF8, 0, wmsg, (int)n, g_s1_dl_err, (int)(S1_DL_ERR_CAP - 1u), NULL, NULL);
+    if (wrote > 0) g_s1_dl_err[wrote] = '\0';
+    else snprintf(g_s1_dl_err, S1_DL_ERR_CAP, "win32 error %lu", (unsigned long)err_code);
+}
+#endif
+
+void s1_rc_inc(int64_t p_i64) { s1_rc_dup(p_i64); }
+
+int64_t s1_arr_new(void) { return s1_arr_empty(); }
+
+static int64_t s1_zabi_str_from_raw(const uint8_t *bytes, int64_t len) {
+    if (bytes == NULL || len <= 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    S1Str *s = s1_str_alloc(len);
+    memcpy(s->bytes, bytes, (size_t)len);
+    if (s1_valid_utf8(s->bytes, len) == 0) {
+        for (int64_t i = 0; i < len; ++i) {
+            if (s->bytes[i] >= 0x80u) s->bytes[i] = (uint8_t)'?';
+        }
+    }
+    s1_str_finalize_ascii(s);
+    return (int64_t)(uintptr_t)s;
+}
+
+#if !defined(__wasm__)
+static int64_t s1_zabi_arr_len(int64_t a_ptr) {
+    if (a_ptr == 0) return 0;
+    s1_strict_check_kind(a_ptr, S1_KIND_ARR, "s1_zabi_arr_len");
+    return ((const S1Arr *)(uintptr_t)a_ptr)->len;
+}
+
+static int64_t s1_zabi_live_objects(void) { return s1_exact_live_objects(); }
+
+static int64_t s1_zabi_bytes_from_raw(const uint8_t *bytes, int64_t len) {
+    if (bytes == NULL || len <= 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    S1Str *s = s1_str_alloc(len);
+    memcpy(s->bytes, bytes, (size_t)len);
+    s1_str_finalize_ascii(s);
+    return (int64_t)(uintptr_t)s;
+}
+#endif
+
+typedef struct ZedRtContextV1 {
+    uint64_t magic;
+    uint64_t version;
+    uint64_t struct_size;
+    uint64_t rc_layout_version;
+    uint64_t rc_hdr_bytes;
+    uint64_t flags;
+    int64_t (*box_alloc)(int64_t nwords, int64_t ptr_mask48);
+    int64_t (*box_alloc_big)(int64_t nwords, int64_t rodata_bm_ptr);
+    int64_t (*heap_alloc)(int64_t nbytes);
+    void    (*rc_inc)(int64_t p_i64);
+    void    (*rc_dup)(int64_t p_i64);
+    void    (*rc_drop)(int64_t p_i64);
+    S1Word  (*str_from_bytes)(int64_t bs_ptr, int64_t bad_tag);
+    int64_t (*str_from_raw)(const uint8_t *bytes, int64_t len);
+    int64_t (*bytes_from_raw)(const uint8_t *bytes, int64_t len);
+    int64_t (*str_concat)(int64_t a_ptr, int64_t b_ptr);
+    int64_t (*arr_new)(void);
+    int64_t (*arr_push_rc)(int64_t a_ptr, int64_t val, int64_t elem_rc_i);
+    int64_t (*arr_len)(int64_t a_ptr);
+    int64_t (*live_objects)(void);
+} ZedRtContextV1;
+
+#if !defined(__wasm__)
+static const ZedRtContextV1 g_s1_rt_ctx_v1 = {
+    ZED_RT_CTX_V1_MAGIC,
+    ZED_RT_CTX_V1_VERSION,
+    (uint64_t)sizeof(ZedRtContextV1),
+    1ULL,
+    (uint64_t)sizeof(S1RcHdr),
+    0ULL,
+    s1_box_alloc,
+    s1_box_alloc_big,
+    s1_heap_alloc,
+    s1_rc_inc,
+    s1_rc_dup,
+    s1_rc_drop,
+    s1_str_from_bytes,
+    s1_zabi_str_from_raw,
+    s1_zabi_bytes_from_raw,
+    s1_str_concat,
+    s1_arr_new,
+    s1_arr_push_rc,
+    s1_zabi_arr_len,
+    s1_zabi_live_objects
+};
+#endif
+
+int64_t s1_rt_context_ptr(void) {
+#if defined(__wasm__)
+    return 0;
+#else
+    return (int64_t)(uintptr_t)&g_s1_rt_ctx_v1;
+#endif
+}
+
+int64_t s1_cstr_to_utf8(int64_t cstr_ptr) {
+    if (cstr_ptr == 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    const char *cs = (const char *)(uintptr_t)cstr_ptr;
+    size_t n = strlen(cs);
+    if (n == 0u || n > (size_t)INT64_MAX) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    return s1_zabi_str_from_raw((const uint8_t *)cs, (int64_t)n);
+}
+
+int64_t s1_os_getenv(int64_t name_ptr) {
+#if defined(__wasm__)
+    (void)name_ptr;
+    return (int64_t)(uintptr_t)g_empty_str_ptr;
+#else
+    if (name_ptr == 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    const S1Str *nm = s1_as_str(name_ptr);
+    if (nm->len <= 0 || memchr(nm->bytes, 0, (size_t)nm->len) != NULL) {
+        return (int64_t)(uintptr_t)g_empty_str_ptr;
+    }
+    char stk[256];
+    char *cname = s1_cpath_copy(nm, stk, sizeof(stk));
+    if (cname == NULL) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    const char *val = getenv(cname);
+    if (cname != stk) free(cname);
+    if (val == NULL || val[0] == '\0') return (int64_t)(uintptr_t)g_empty_str_ptr;
+    return s1_zabi_str_from_raw((const uint8_t *)val, (int64_t)strlen(val));
+#endif
+}
+
+int64_t s1_os_path_exists(int64_t path_ptr) {
+#if defined(__wasm__)
+    (void)path_ptr;
+    return 0;
+#else
+    if (path_ptr == 0) return 0;
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) return 0;
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) return 0;
+    int rc = s1_os_stat_path(cpath);
+    if (cpath != stk) free(cpath);
+    return rc == 0 ? 1 : 0;
+#endif
+}
+
+int64_t s1_dl_open(int64_t path_ptr) {
+#if defined(__wasm__)
+    (void)path_ptr;
+    s1_dl_set_error("s1_dl_open unsupported on wasm");
+    return 0;
+#else
+    if (path_ptr == 0) {
+        s1_dl_set_error("s1_dl_open: empty or null path");
+        return 0;
+    }
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) {
+        s1_dl_set_error("s1_dl_open: invalid path");
+        return 0;
+    }
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) {
+        s1_dl_set_error("s1_dl_open: out of memory");
+        return 0;
+    }
+#if defined(_WIN32)
+    int wneed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cpath, -1, NULL, 0);
+    if (wneed <= 0) {
+        if (cpath != stk) free(cpath);
+        s1_dl_set_win32_error(GetLastError());
+        return 0;
+    }
+    wchar_t wstk[512];
+    wchar_t *wpath = ((size_t)wneed <= sizeof(wstk) / sizeof(wstk[0]))
+        ? wstk
+        : (wchar_t *)malloc((size_t)wneed * sizeof(wchar_t));
+    if (wpath == NULL) {
+        if (cpath != stk) free(cpath);
+        s1_dl_set_error("s1_dl_open: out of memory");
+        return 0;
+    }
+    int wgot = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cpath, -1, wpath, wneed);
+    if (cpath != stk) free(cpath);
+    if (wgot <= 0) {
+        if (wpath != wstk) free(wpath);
+        s1_dl_set_win32_error(GetLastError());
+        return 0;
+    }
+    HMODULE h = LoadLibraryExW(wpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (wpath != wstk) free(wpath);
+    if (h == NULL) {
+        s1_dl_set_win32_error(GetLastError());
+        return 0;
+    }
+    s1_dl_clear_error();
+    return (int64_t)(uintptr_t)h;
+#else
+    (void)dlerror();
+    void *h = dlopen(cpath, RTLD_NOW | RTLD_LOCAL);
+    if (cpath != stk) free(cpath);
+    if (h == NULL) {
+        const char *e = dlerror();
+        s1_dl_set_error(e != NULL ? e : "dlopen failed");
+        return 0;
+    }
+    s1_dl_clear_error();
+    return (int64_t)(uintptr_t)h;
+#endif
+#endif
+}
+
+int64_t s1_dl_sym(int64_t handle, int64_t sym_ptr) {
+#if defined(__wasm__)
+    (void)handle;
+    (void)sym_ptr;
+    s1_dl_set_error("s1_dl_sym unsupported on wasm");
+    return 0;
+#else
+    if (handle == 0) {
+        s1_dl_set_error("s1_dl_sym: null library handle");
+        return 0;
+    }
+    if (sym_ptr == 0) {
+        s1_dl_set_error("s1_dl_sym: empty or null symbol");
+        return 0;
+    }
+    const S1Str *s = s1_as_str(sym_ptr);
+    if (s->len <= 0 || memchr(s->bytes, 0, (size_t)s->len) != NULL) {
+        s1_dl_set_error("s1_dl_sym: invalid symbol name");
+        return 0;
+    }
+    char stk[256];
+    char *csym = s1_cpath_copy(s, stk, sizeof(stk));
+    if (csym == NULL) {
+        s1_dl_set_error("s1_dl_sym: out of memory");
+        return 0;
+    }
+#if defined(_WIN32)
+    FARPROC p = GetProcAddress((HMODULE)(uintptr_t)handle, csym);
+    if (csym != stk) free(csym);
+    if (p == NULL) {
+        s1_dl_set_win32_error(GetLastError());
+        return 0;
+    }
+    s1_dl_clear_error();
+    uintptr_t addr = 0u;
+    memcpy(&addr, &p, sizeof(addr));
+    return (int64_t)addr;
+#else
+    (void)dlerror();
+    void *p = dlsym((void *)(uintptr_t)handle, csym);
+    const char *e = dlerror();
+    if (csym != stk) free(csym);
+    if (e != NULL || p == NULL) {
+        s1_dl_set_error(e != NULL ? e : "symbol not found");
+        return 0;
+    }
+    s1_dl_clear_error();
+    return (int64_t)(uintptr_t)p;
+#endif
+#endif
+}
+
+int64_t s1_dl_close(int64_t handle) {
+#if defined(__wasm__)
+    (void)handle;
+    s1_dl_set_error("s1_dl_close unsupported on wasm");
+    return -1;
+#else
+    if (handle == 0) {
+        s1_dl_set_error("s1_dl_close: null library handle");
+        return -1;
+    }
+#if defined(_WIN32)
+    if (!FreeLibrary((HMODULE)(uintptr_t)handle)) {
+        s1_dl_set_win32_error(GetLastError());
+        return -1;
+    }
+    s1_dl_clear_error();
+    return 0;
+#else
+    (void)dlerror();
+    if (dlclose((void *)(uintptr_t)handle) != 0) {
+        const char *e = dlerror();
+        s1_dl_set_error(e != NULL ? e : "dlclose failed");
+        return -1;
+    }
+    s1_dl_clear_error();
+    return 0;
+#endif
+#endif
+}
+
+int64_t s1_dl_last_error(void) {
+    if (g_s1_dl_err[0] == '\0') return (int64_t)(uintptr_t)g_empty_str_ptr;
+    return s1_zabi_str_from_raw((const uint8_t *)g_s1_dl_err, (int64_t)strlen(g_s1_dl_err));
+}
+
+typedef int64_t (*S1ZabiInitFn)(int64_t ctx_ptr);
+typedef int64_t (*S1ZabiBackendV1Fn)(int64_t ctx_ptr, int64_t req_bytes_ptr);
+
+int64_t s1_zabi_call_init(int64_t fn_ptr, int64_t ctx_ptr) {
+#if defined(__wasm__)
+    (void)fn_ptr;
+    (void)ctx_ptr;
+    s1_dl_set_error("s1_zabi_call_init unsupported on wasm");
+    return -1;
+#else
+    if (fn_ptr == 0) {
+        s1_dl_set_error("s1_zabi_call_init: null function pointer");
+        return -1;
+    }
+    int64_t eff_ctx = ctx_ptr != 0 ? ctx_ptr : s1_rt_context_ptr();
+    S1ZabiInitFn fn = NULL;
+    uintptr_t addr = (uintptr_t)fn_ptr;
+    memcpy(&fn, &addr, sizeof(fn));
+    s1_dl_clear_error();
+    return fn(eff_ctx);
+#endif
+}
+
+int64_t s1_zabi_call_backend_v1(int64_t fn_ptr, int64_t req_bytes) {
+#if defined(__wasm__)
+    (void)fn_ptr;
+    (void)req_bytes;
+    s1_dl_set_error("s1_zabi_call_backend_v1 unsupported on wasm");
+    return (int64_t)(uintptr_t)g_empty_str_ptr;
+#else
+    if (fn_ptr == 0) {
+        s1_dl_set_error("s1_zabi_call_backend_v1: null function pointer");
+        return (int64_t)(uintptr_t)g_empty_str_ptr;
+    }
+    const S1Str *req = s1_as_str(req_bytes);
+    int64_t ctx_ptr = s1_rt_context_ptr();
+    S1ZabiBackendV1Fn fn = NULL;
+    uintptr_t addr = (uintptr_t)fn_ptr;
+    memcpy(&fn, &addr, sizeof(fn));
+    s1_dl_clear_error();
+    int64_t res_ptr = fn(ctx_ptr, (int64_t)(uintptr_t)req);
+    if (res_ptr == 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    s1_strict_check_kind(res_ptr, S1_KIND_STR, "s1_zabi_call_backend_v1");
+    return res_ptr;
+#endif
+}
+
+int64_t s1_mprotect_ro(int64_t addr, int64_t len) {
+#if defined(__wasm__)
+    (void)addr;
+    (void)len;
+    s1_dl_set_error("s1_mprotect_ro unsupported on wasm");
+    return -1;
+#else
+    if (addr == 0 || len <= 0) {
+        s1_dl_set_error("s1_mprotect_ro: invalid address or length");
+        return -1;
+    }
+    uintptr_t uaddr = (uintptr_t)addr;
+    uintptr_t ulen = (uintptr_t)len;
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t ps = si.dwPageSize != 0u ? (uintptr_t)si.dwPageSize : (uintptr_t)4096u;
+#else
+    long ps_raw = sysconf(_SC_PAGESIZE);
+    uintptr_t ps = (ps_raw > 0) ? (uintptr_t)ps_raw : (uintptr_t)4096u;
+#endif
+    if (ps == 0u || (ps & (ps - 1u)) != 0u) ps = (uintptr_t)4096u;
+    uintptr_t start = uaddr & ~(ps - 1u);
+    uintptr_t delta = uaddr - start;
+    if (ulen > UINTPTR_MAX - delta) {
+        s1_dl_set_error("s1_mprotect_ro: length overflow");
+        return -1;
+    }
+    uintptr_t span = delta + ulen;
+    if (span > UINTPTR_MAX - (ps - 1u)) {
+        s1_dl_set_error("s1_mprotect_ro: alignment overflow");
+        return -1;
+    }
+    uintptr_t aligned_len = (span + ps - 1u) & ~(ps - 1u);
+#if defined(_WIN32)
+    DWORD old_prot = 0;
+    if (!VirtualProtect((LPVOID)start, (SIZE_T)aligned_len, PAGE_READONLY, &old_prot)) {
+        s1_dl_set_win32_error(GetLastError());
+        return -1;
+    }
+    s1_dl_clear_error();
+    return 0;
+#else
+    if (mprotect((void *)start, (size_t)aligned_len, PROT_READ) != 0) {
+        s1_dl_set_error(strerror(errno));
+        return -1;
+    }
+    s1_dl_clear_error();
+    return 0;
+#endif
+#endif
 }
