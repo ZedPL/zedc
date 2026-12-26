@@ -1,0 +1,456 @@
+//! Pure-Zed (`PortCaps = []`) RFC 7541 HTTP/2 HPACK static/dynamic table codec
+//! (`zed/lib/net/hpack_static_dyn.zed`): Appendix A 61-entry static table, bounded FIFO dynamic table
+//! eviction/compaction, §4.2 size updates, §5.1 integer prefix codec, and §6 header block round-trip
+//! encoder/decoder.
+
+PortCaps = [];
+
+import net.hpack_static_dyn_aux.{
+    HPACK_SD_DEFAULT_MAX_SIZE,
+    HPACK_SD_EC,
+    HPACK_SD_STATIC_LEN,
+    HpackSdErr,
+    HpackSdField,
+    HpackSdIndexMode,
+    HpackSdLookup,
+    hpack_sd_bytes_of,
+    hpack_sd_dec_int_raw,
+    hpack_sd_dec_str_raw,
+    hpack_sd_enc_int_raw,
+    hpack_sd_enc_str_raw,
+    hpack_sd_entry_size,
+    hpack_sd_ok_bytes,
+    hpack_sd_static_find,
+    hpack_sd_static_get,
+    hpack_sd_to_err,
+};
+
+/// Internal RFC 7541 §6 representation tags, masks, prefix widths, and compaction threshold.
+local K = {
+    #idx_mask -> 0x80,
+    #inc_mask -> 0xC0,
+    #inc_tag -> 0x40,
+    #upd_mask -> 0xE0,
+    #upd_tag -> 0x20,
+    #lit_mask -> 0xF0,
+    #nev_tag -> 0x10,
+    #compact_min -> 16,
+    #pb_idx -> 7,
+    #pb_inc -> 6,
+    #pb_upd -> 5,
+    #pb_lit -> 4,
+};
+
+/// Decoded RFC 7541 §5.1 prefix integer [value] paired with next unread byte offset [next_off].
+struct HpackSdIntOut { value: int = 0, next_off: int = 0 }
+
+/// Decoded RFC 7541 §5.2 raw string literal [value] paired with next unread byte offset [next_off].
+struct HpackSdStrOut { value: Utf8String = "", next_off: int = 0 }
+
+/// RFC 7541 §4 bounded FIFO dynamic table (newest entry at back = index 62; oldest at [head]).
+struct HpackSdDynTable {
+    entries: [HpackSdField] = [],
+    head: int = 0,
+    cur_size: int = 0,
+    max_size: int = HPACK_SD_DEFAULT_MAX_SIZE,
+    protocol_limit: int = HPACK_SD_DEFAULT_MAX_SIZE,
+    evicted_count: int = 0,
+    pending_min_size: int = -1,
+    pending_max_size: int = -1,
+}
+
+/// Encoded RFC 7541 header block [block] paired with updated dynamic table [table].
+struct HpackSdEncodeOut { table: HpackSdDynTable = HpackSdDynTable(), block: Bytes = Bytes() }
+
+/// Decoded RFC 7541 header list [fields] paired with updated dynamic table [table].
+struct HpackSdDecodeOut { table: HpackSdDynTable = HpackSdDynTable(), fields: [HpackSdField] = [] }
+
+/// Encodes non-negative integer [val] with RFC 7541 §5.1 [pb] (`1..=8`) prefix bits and [pm] high mask.
+hpack_sd_encode_int(pb: int, pm: int, val: int) -> Bytes | HpackSdErr = hpack_sd_ok_bytes(
+    hpack_sd_enc_int_raw([], pb, pm, val),
+);
+
+/// Decodes an RFC 7541 §5.1 prefix integer at [off] in [buf] using [pb] (`1..=8`) prefix bits.
+hpack_sd_decode_int(buf: Bytes, off: int, pb: int) -> HpackSdIntOut | HpackSdErr {
+    (v, no, err) = hpack_sd_dec_int_raw(buf, off, pb);
+    if err != HPACK_SD_EC[#ok] { hpack_sd_to_err(err) } else { HpackSdIntOut(value: v, next_off: no) }
+}
+
+/// Encodes UTF-8 string [s] as an RFC 7541 §5.2 raw string literal (`H = 0`).
+hpack_sd_encode_string(s: Utf8String) -> Bytes | HpackSdErr = hpack_sd_ok_bytes(hpack_sd_enc_str_raw([], s));
+
+/// Decodes an RFC 7541 §5.2 raw string literal at [off] in [buf].
+hpack_sd_decode_string(buf: Bytes, off: int) -> HpackSdStrOut | HpackSdErr {
+    (s, no, err) = hpack_sd_dec_str_raw(buf, off);
+    if err != HPACK_SD_EC[#ok] { hpack_sd_to_err(err) } else { HpackSdStrOut(value: s, next_off: no) }
+}
+
+/// Creates a new empty RFC 7541 dynamic table with protocol limit [protocol_limit] (`>= 0`).
+hpack_sd_table_new(protocol_limit: int) -> HpackSdDynTable | HpackSdErr = if protocol_limit < 0 {
+    #invalidInput
+} else {
+    HpackSdDynTable(
+        entries: [],
+        head: 0,
+        cur_size: 0,
+        max_size: protocol_limit,
+        protocol_limit:,
+        evicted_count: 0,
+        pending_min_size: -1,
+        pending_max_size: -1,
+    )
+};
+
+/// Returns the number of active entries currently stored in dynamic table [tbl].
+hpack_sd_table_len(tbl: HpackSdDynTable) -> int = tbl.entries.len - tbl.head;
+
+/// Returns the current RFC 7541 §4.1 byte size of dynamic table [tbl].
+hpack_sd_table_size(tbl: HpackSdDynTable) -> int = tbl.cur_size;
+
+/// Compacts consumed FIFO prefix slots in [entries] when [head] grows past threshold.
+local compact_entries(entries: [HpackSdField], head: int) -> ([HpackSdField], int) {
+    if head >= entries.len { ([], 0) } else if head >= K[#compact_min] && head * 2 >= entries.len {
+        (for i in head..<entries.len { entries[i] }, 0)
+    } else { (entries, head) }
+}
+
+/// Evicts oldest FIFO entries from [tbl] until `cur_size <= target_size`.
+hpack_sd_table_evict_to(tbl: HpackSdDynTable, target_size: int) -> HpackSdDynTable {
+    lim = if target_size < 0 { 0 } else { target_size };
+    lp = loop _k {
+        initial .hd = tbl.head;
+        initial .sz = tbl.cur_size;
+        initial .ev = tbl.evicted_count;
+        while hd < tbl.entries.len && sz > lim;
+        e = tbl.entries[hd];
+        sz' = sz - hpack_sd_entry_size(e.name, e.value);
+        hd' = hd + 1;
+        ev' = ev + 1;
+    };
+    (ne, nh) = compact_entries(tbl.entries, lp.hd);
+    HpackSdDynTable(
+        entries: ne,
+        head: nh,
+        cur_size: lp.sz,
+        max_size: tbl.max_size,
+        protocol_limit: tbl.protocol_limit,
+        evicted_count: lp.ev,
+        pending_min_size: tbl.pending_min_size,
+        pending_max_size: tbl.pending_max_size,
+    )
+}
+
+/// Inserts [field] at dynamic index `62` per RFC 7541 §4.4, evicting FIFO entries as needed.
+hpack_sd_table_insert(tbl: HpackSdDynTable, field: HpackSdField) -> HpackSdDynTable {
+    esz = hpack_sd_entry_size(field.name, field.value);
+    if esz > tbl.max_size {
+        active = hpack_sd_table_len(tbl);
+        HpackSdDynTable(
+            entries: [],
+            head: 0,
+            cur_size: 0,
+            max_size: tbl.max_size,
+            protocol_limit: tbl.protocol_limit,
+            evicted_count: tbl.evicted_count + active,
+            pending_min_size: tbl.pending_min_size,
+            pending_max_size: tbl.pending_max_size,
+        )
+    } else {
+        ev = hpack_sd_table_evict_to(tbl, tbl.max_size - esz);
+        stored = HpackSdField(name: field.name, value: field.value, never_index: false);
+        HpackSdDynTable(
+            entries: ev.entries.push(stored),
+            head: ev.head,
+            cur_size: ev.cur_size + esz,
+            max_size: ev.max_size,
+            protocol_limit: ev.protocol_limit,
+            evicted_count: ev.evicted_count,
+            pending_min_size: ev.pending_min_size,
+            pending_max_size: ev.pending_max_size,
+        )
+    }
+}
+
+/// Updates dynamic table [tbl] max size to [new_max] (`0 <= new_max <= protocol_limit`), tracking §4.2
+/// updates.
+hpack_sd_table_set_max_size(tbl: HpackSdDynTable, new_max: int) -> HpackSdDynTable | HpackSdErr {
+    if new_max < 0 { #invalidInput } else if new_max > tbl.protocol_limit { #tableOverflow } else {
+        ev = hpack_sd_table_evict_to(tbl, new_max);
+        pmin = if ev.pending_min_size < 0 || new_max < ev.pending_min_size { new_max } else {
+            ev.pending_min_size
+        };
+        HpackSdDynTable(
+            entries: ev.entries,
+            head: ev.head,
+            cur_size: ev.cur_size,
+            max_size: new_max,
+            protocol_limit: ev.protocol_limit,
+            evicted_count: ev.evicted_count,
+            pending_min_size: pmin,
+            pending_max_size: new_max,
+        )
+    }
+}
+
+/// Updates protocol limit (`SETTINGS_HEADER_TABLE_SIZE`) of [tbl] to [new_limit] (`>= 0`).
+hpack_sd_table_set_protocol_limit(tbl: HpackSdDynTable, new_limit: int) -> HpackSdDynTable | HpackSdErr {
+    if new_limit < 0 { #invalidInput } else if tbl.max_size > new_limit {
+        ev = hpack_sd_table_evict_to(tbl, new_limit);
+        pmin = if ev.pending_min_size < 0 || new_limit < ev.pending_min_size { new_limit } else {
+            ev.pending_min_size
+        };
+        HpackSdDynTable(
+            entries: ev.entries,
+            head: ev.head,
+            cur_size: ev.cur_size,
+            max_size: new_limit,
+            protocol_limit: new_limit,
+            evicted_count: ev.evicted_count,
+            pending_min_size: pmin,
+            pending_max_size: new_limit,
+        )
+    } else {
+        HpackSdDynTable(
+            entries: tbl.entries,
+            head: tbl.head,
+            cur_size: tbl.cur_size,
+            max_size: tbl.max_size,
+            protocol_limit: new_limit,
+            evicted_count: tbl.evicted_count,
+            pending_min_size: tbl.pending_min_size,
+            pending_max_size: tbl.pending_max_size,
+        )
+    }
+}
+
+/// Looks up unified 1-based HPACK index [idx] (`1..=61` static, `62..` dynamic newest-first).
+hpack_sd_table_get(tbl: HpackSdDynTable, idx: int) -> HpackSdField | HpackSdErr {
+    if idx < 1 { #outOfBounds } else if idx <= HPACK_SD_STATIC_LEN { hpack_sd_static_get(idx) } else {
+        dpos = idx - HPACK_SD_STATIC_LEN - 1;
+        active = hpack_sd_table_len(tbl);
+        if dpos >= active { #outOfBounds } else { tbl.entries[tbl.entries.len - 1 - dpos] }
+    }
+}
+
+/// Searches static and dynamic tables for [name]/[value], preferring `#exact` over `#nameOnly`.
+hpack_sd_table_find(tbl: HpackSdDynTable, name: Utf8String, value: Utf8String) -> HpackSdLookup {
+    st = hpack_sd_static_find(name, value);
+    match st.kind {
+        #exact -> st,
+        _ -> {
+            active = hpack_sd_table_len(tbl);
+            lp = loop i {
+                initial .ex = 0;
+                initial .nm = st.index;
+                while i < active && ex == 0;
+                e = tbl.entries[tbl.entries.len - 1 - i];
+                idx = HPACK_SD_STATIC_LEN + 1 + i;
+                hit = e.name == name;
+                ex' = if hit && e.value == value { idx } else { ex };
+                nm' = if hit && nm == 0 { idx } else { nm };
+            };
+            if lp.ex != 0 { HpackSdLookup(index: lp.ex, kind: #exact) } else if lp.nm != 0 {
+                HpackSdLookup(index: lp.nm, kind: #nameOnly)
+            } else { HpackSdLookup(index: 0, kind: #miss) }
+        },
+    }
+}
+
+/// Emits pending RFC 7541 §4.2 dynamic table size updates into [dst] and clears pending markers.
+local flush_size_updates(dst: [int], tbl: HpackSdDynTable) -> ([int], HpackSdDynTable, int) {
+    if tbl.pending_max_size < 0 { (dst, tbl, HPACK_SD_EC[#ok]) } else {
+        (d1, e1) = if tbl.pending_min_size >= 0 && tbl.pending_min_size < tbl.pending_max_size {
+            hpack_sd_enc_int_raw(dst, K[#pb_upd], K[#upd_tag], tbl.pending_min_size)
+        } else { (dst, HPACK_SD_EC[#ok]) };
+        if e1 != HPACK_SD_EC[#ok] { (dst, tbl, e1) } else {
+            (d2, e2) = hpack_sd_enc_int_raw(d1, K[#pb_upd], K[#upd_tag], tbl.pending_max_size);
+            nt = HpackSdDynTable(
+                entries: tbl.entries,
+                head: tbl.head,
+                cur_size: tbl.cur_size,
+                max_size: tbl.max_size,
+                protocol_limit: tbl.protocol_limit,
+                evicted_count: tbl.evicted_count,
+                pending_min_size: -1,
+                pending_max_size: -1,
+            );
+            (d2, nt, e2)
+        }
+    }
+}
+
+/// Encodes one header [field] into [dst] under [mode], returning `(octets, next_table, err_code)`.
+local enc_field_raw(dst: [int], tbl: HpackSdDynTable, field: HpackSdField, mode: HpackSdIndexMode) -> (
+    [int],
+    HpackSdDynTable,
+    int,
+) {
+    eff = if field.never_index { #neverIndexed } else { mode };
+    hit = hpack_sd_table_find(tbl, field.name, field.value);
+    use_indexed = match (hit.kind, eff) { (#exact, #neverIndexed) -> false, (#exact, _) -> true, _ -> false };
+    if use_indexed {
+        (d1, e1) = hpack_sd_enc_int_raw(dst, K[#pb_idx], K[#idx_mask], hit.index);
+        (d1, tbl, e1)
+    } else {
+        (pb, pm, do_ins) = match eff {
+            #incremental -> (K[#pb_inc], K[#inc_tag], true),
+            #withoutIndexing -> (K[#pb_lit], 0, false),
+            #neverIndexed -> (K[#pb_lit], K[#nev_tag], false),
+        };
+        nidx = match hit.kind { #miss -> 0, _ -> hit.index };
+        (d1, e1) = hpack_sd_enc_int_raw(dst, pb, pm, nidx);
+        if e1 != HPACK_SD_EC[#ok] { (dst, tbl, e1) } else {
+            (d2, e2) = if nidx == 0 { hpack_sd_enc_str_raw(d1, field.name) } else { (d1, HPACK_SD_EC[#ok]) };
+            if e2 != HPACK_SD_EC[#ok] { (dst, tbl, e2) } else {
+                (d3, e3) = hpack_sd_enc_str_raw(d2, field.value);
+                if e3 != HPACK_SD_EC[#ok] { (dst, tbl, e3) } else {
+                    nt = if do_ins { hpack_sd_table_insert(tbl, field) } else { tbl };
+                    (d3, nt, HPACK_SD_EC[#ok])
+                }
+            }
+        }
+    }
+}
+
+/// Encodes a single header [field] under [mode] (flushing any pending §4.2 size updates first).
+hpack_sd_encode_field(tbl: HpackSdDynTable, field: HpackSdField, mode: HpackSdIndexMode) -> HpackSdEncodeOut
+    | HpackSdErr {
+    (d0, t0, e0) = flush_size_updates([], tbl);
+    if e0 != HPACK_SD_EC[#ok] { hpack_sd_to_err(e0) } else {
+        (d1, t1, e1) = enc_field_raw(d0, t0, field, mode);
+        if e1 != HPACK_SD_EC[#ok] { hpack_sd_to_err(e1) } else {
+            HpackSdEncodeOut(table: t1, block: hpack_sd_bytes_of(d1))
+        }
+    }
+}
+
+/// Encodes a header block [fields] under default [mode] (`never_index` fields always use §6.2.3).
+hpack_sd_encode_block(
+    tbl: HpackSdDynTable,
+    fields: [HpackSdField],
+    mode: HpackSdIndexMode,
+) -> HpackSdEncodeOut | HpackSdErr {
+    (d0, t0, e0) = flush_size_updates([], tbl);
+    if e0 != HPACK_SD_EC[#ok] { hpack_sd_to_err(e0) } else {
+        lp = loop i {
+            initial .out = d0;
+            initial .cur = t0;
+            initial .err = HPACK_SD_EC[#ok];
+            while i < fields.len && err == HPACK_SD_EC[#ok];
+            (no, nt, ne) = enc_field_raw(out, cur, fields[i], mode);
+            out' = no;
+            cur' = nt;
+            err' = ne;
+        };
+        if lp.err != HPACK_SD_EC[#ok] { hpack_sd_to_err(lp.err) } else {
+            HpackSdEncodeOut(table: lp.cur, block: hpack_sd_bytes_of(lp.out))
+        }
+    }
+}
+
+/// Decodes a literal header representation at [off] with prefix [pb], returning `(field, next_off, err)`.
+local dec_literal_raw(tbl: HpackSdDynTable, buf: Bytes, off: int, pb: int, never_index: bool) -> (
+    HpackSdField,
+    int,
+    int,
+) {
+    (nidx, p1, e1) = hpack_sd_dec_int_raw(buf, off, pb);
+    if e1 != HPACK_SD_EC[#ok] { (HpackSdField(), off, e1) } else {
+        (nm, p2, e2) = if nidx == 0 { hpack_sd_dec_str_raw(buf, p1) } else {
+            match hpack_sd_table_get(tbl, nidx) {
+                #outOfBounds -> ("", off, HPACK_SD_EC[#oob]),
+                #invalidInput -> ("", off, HPACK_SD_EC[#inv]),
+                #unexpectedEof -> ("", off, HPACK_SD_EC[#eof]),
+                #overflow -> ("", off, HPACK_SD_EC[#ovf]),
+                #tableOverflow -> ("", off, HPACK_SD_EC[#tbl]),
+                #invalidUtf8 -> ("", off, HPACK_SD_EC[#utf]),
+                #unsupportedHuffman -> ("", off, HPACK_SD_EC[#huf]),
+                f -> (f.name, p1, HPACK_SD_EC[#ok]),
+            }
+        };
+        if e2 != HPACK_SD_EC[#ok] { (HpackSdField(), off, e2) } else {
+            (vl, p3, e3) = hpack_sd_dec_str_raw(buf, p2);
+            if e3 != HPACK_SD_EC[#ok] { (HpackSdField(), off, e3) } else {
+                (HpackSdField(name: nm, value: vl, never_index:), p3, HPACK_SD_EC[#ok])
+            }
+        }
+    }
+}
+
+/// Decodes one RFC 7541 §6 representation at [pos] in [buf].
+local dec_step(tbl: HpackSdDynTable, buf: Bytes, pos: int, seen_hdr: bool) -> (
+    HpackSdDynTable,
+    [HpackSdField],
+    int,
+    bool,
+    int,
+) {
+    b = buf[pos];
+    if bitAnd(b, K[#idx_mask]) != 0 {
+        (idx, p1, e1) = hpack_sd_dec_int_raw(buf, pos, K[#pb_idx]);
+        if e1 != HPACK_SD_EC[#ok] { (tbl, [], pos, seen_hdr, e1) } else {
+            match hpack_sd_table_get(tbl, idx) {
+                #outOfBounds -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#oob]),
+                #invalidInput -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#inv]),
+                #unexpectedEof -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#eof]),
+                #overflow -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#ovf]),
+                #tableOverflow -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#tbl]),
+                #invalidUtf8 -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#utf]),
+                #unsupportedHuffman -> (tbl, [], pos, seen_hdr, HPACK_SD_EC[#huf]),
+                f -> (tbl, [f], p1, true, HPACK_SD_EC[#ok]),
+            }
+        }
+    } else if bitAnd(b, K[#inc_mask]) == K[#inc_tag] {
+        (f, p1, e1) = dec_literal_raw(tbl, buf, pos, K[#pb_inc], false);
+        if e1 != HPACK_SD_EC[#ok] { (tbl, [], pos, seen_hdr, e1) } else {
+            (hpack_sd_table_insert(tbl, f), [f], p1, true, HPACK_SD_EC[#ok])
+        }
+    } else if bitAnd(b, K[#upd_mask]) == K[#upd_tag] {
+        if seen_hdr { (tbl, [], pos, seen_hdr, HPACK_SD_EC[#inv]) } else {
+            (nsz, p1, e1) = hpack_sd_dec_int_raw(buf, pos, K[#pb_upd]);
+            if e1 != HPACK_SD_EC[#ok] { (tbl, [], pos, seen_hdr, e1) } else if nsz > tbl.protocol_limit {
+                (tbl, [], pos, seen_hdr, HPACK_SD_EC[#tbl])
+            } else {
+                ev = hpack_sd_table_evict_to(tbl, nsz);
+                nt = HpackSdDynTable(
+                    entries: ev.entries,
+                    head: ev.head,
+                    cur_size: ev.cur_size,
+                    max_size: nsz,
+                    protocol_limit: ev.protocol_limit,
+                    evicted_count: ev.evicted_count,
+                    pending_min_size: -1,
+                    pending_max_size: -1,
+                );
+                (nt, [], p1, false, HPACK_SD_EC[#ok])
+            }
+        }
+    } else {
+        nev = bitAnd(b, K[#lit_mask]) == K[#nev_tag];
+        (f, p1, e1) = dec_literal_raw(tbl, buf, pos, K[#pb_lit], nev);
+        if e1 != HPACK_SD_EC[#ok] { (tbl, [], pos, seen_hdr, e1) } else {
+            (tbl, [f], p1, true, HPACK_SD_EC[#ok])
+        }
+    }
+}
+
+/// Decodes a complete RFC 7541 §6 header block [block] against dynamic table [tbl].
+hpack_sd_decode_block(tbl: HpackSdDynTable, block: Bytes) -> HpackSdDecodeOut | HpackSdErr {
+    lp = loop _k {
+        initial .cur = tbl;
+        initial .out: [HpackSdField] = [];
+        initial .pos = 0;
+        initial .seen = false;
+        initial .err = HPACK_SD_EC[#ok];
+        while pos < block.len && err == HPACK_SD_EC[#ok];
+        (nt, fs, np, ns, ne) = dec_step(cur, block, pos, seen);
+        cur' = nt;
+        out' = if fs.len > 0 { out.push(fs[0]) } else { out };
+        pos' = np;
+        seen' = ns;
+        err' = ne;
+    };
+    if lp.err != HPACK_SD_EC[#ok] { hpack_sd_to_err(lp.err) } else {
+        HpackSdDecodeOut(table: lp.cur, fields: lp.out)
+    }
+}
