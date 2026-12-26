@@ -1,0 +1,451 @@
+//! Lexical-shadowing, chain-resolution, parameter-range, and physical-unit helpers (`PortCaps = []`) for
+//! `stage1_driver.lower_mix` and `stage1_driver.lower_call`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import stage1_driver.closure_fv.{FreeTask, fv_step_children};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, PendingClosure};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.static_facets_units_aux.{collect_unit_aliases, type_unit_aliased};
+import stage1_driver.static_range_check.{check_expr_range_static};
+import stage1_driver.static_range_check_decl.{collect_arena_const_env};
+import stage1_driver.static_range_eval.{RangeCtx};
+import stage1_driver.static_range_eval_ext.{ty_meta_u};
+import stage1_driver.static_units_algebra.{alg_unit_commensurable};
+import stage1_driver.static_units_infer.{build_caller_unit_table_for_expr, infer_expr_unit_in_tbl};
+import stage1_driver.static_units_lower.{rescale_call_args_units};
+import stage1_driver.static_units_table_shape.{us_scalar, us_zero};
+import stage1_driver.types.{CompileErr, FnSig, err_check};
+
+local type Str = Utf8String;
+
+local MIX_MIN_ARGS = 2;
+
+local MIX_MAX_CHAIN_DEPTH = 16;
+
+/// Resolved target function chain for `mix(fn, s0, ...)` (supporting curried top-level `mix` aliases).
+struct MixChain {
+    base_sig: FnSig,
+    body_eid: ExprId,
+    static_eids: [ExprId],
+    param_names: [Str],
+    param_types: [S1Type],
+}
+
+/// Returns `true` iff [eid] is a surface `mix(...)` call expression.
+mix_is_call_expr(arena: AstArena, it: StringInterner, eid: ExprId) -> bool = match arena_expr(arena, eid) {
+    #call(c) -> match arena_expr(arena, c.callee) {
+        #name(sym) -> interner_resolve_or_empty(it, sym) == "mix",
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Extracts positional argument `ExprId`s from [args] starting at index 1, or `#none` on labeled/missing.
+mix_extract_arg_eids(args: [CallArg]) -> [ExprId] | #none {
+    st = loop k {
+        initial .out: [ExprId] = [];
+        initial .ok = args.len >= MIX_MIN_ARGS;
+        while k < args.len && ok;
+        if k >= 1 {
+            (out', ok') = match (args[k].label, args[k].value) {
+                (#none, (ve is int)) -> (out.push(ve), ok),
+                _ -> (out, false),
+            };
+        };
+    };
+    if st.ok then st.out else #none
+}
+
+/// Extracts target function name from `args[0]` of a `mix(...)` call, or `""` if not a bare identifier.
+mix_extract_target_name(arena: AstArena, it: StringInterner, args: [CallArg]) -> Str = if args.len < 1 {
+    ""
+} else {
+    match (args[0].label, args[0].value) {
+        (#none, (fe is int)) -> match arena_expr(arena, fe) {
+            #name(sym) -> interner_resolve_or_empty(it, sym),
+            _ -> "",
+        },
+        _ -> "",
+    }
+};
+
+/// Resolves a same-unit `mix` call against `(fns, fn_by_name)` to its underlying `#function` and static args.
+mix_resolve_chain_in(
+    arena: AstArena,
+    it: StringInterner,
+    fns: [FnSig],
+    fn_by_name: Map(Str, int),
+    unit_idx: int,
+    mix_eid: ExprId,
+) -> MixChain | #none {
+    st = loop step {
+        initial .cur = mix_eid;
+        initial .gs: [[ExprId]] = [];
+        initial .fnd: (FnSig, ExprId) | #none = #none;
+        while step < MIX_MAX_CHAIN_DEPTH && cur >= 0;
+        (cur', gs', fnd') = match arena_expr(arena, cur) {
+            #call(c) -> match mix_extract_arg_eids(c.args) {
+                #none -> (-1, gs, fnd),
+                eids -> {
+                    fi = fn_by_name.get(mix_extract_target_name(arena, it, c.args))
+                        else #notFound -> @sentinel -1;
+                    if fi < 0
+                        || fi >= fns.len
+                        || fns[fi].unit_idx != unit_idx
+                        || fns[fi].is_foreign
+                        || fns[fi].is_method { (-1, gs, fnd) } else {
+                        g2 = gs.push(eids);
+                        match arena_decl(arena, fns[fi].decl_id) {
+                            #function(f) -> (-1, g2, (fns[fi], f.body)),
+                            #bind(db) -> if mix_is_call_expr(arena, it, db.value) {
+                                (db.value, g2, fnd)
+                            } else { (-1, g2, fnd) },
+                            _ -> (-1, g2, fnd),
+                        }
+                    }
+                },
+            },
+            _ -> (-1, gs, fnd),
+        };
+    };
+    match st.fnd {
+        #none -> #none,
+        (bs, body_eid) -> {
+            flat = loop i {
+                initial .acc: [ExprId] = [];
+                while i < st.gs.len;
+                acc' = acc ++ st.gs[st.gs.len - 1 - i];
+            }.acc;
+            if flat.len > bs.arity then #none else MixChain(
+                base_sig: bs,
+                body_eid:,
+                static_eids: flat,
+                param_names: bs.param_names,
+                param_types: bs.param_types,
+            )
+        },
+    }
+}
+
+/// Unwraps `#annotated` layers on [did] and returns the underlying `#function` parameters (or `[]`).
+mix_base_fn_params(arena: AstArena, did: DeclId) -> [Param] {
+    inner = loop {
+        initial .d = did;
+        while d >= 0 && arena_decl(arena, d) is #annotated(_);
+        d' = match arena_decl(arena, d) { #annotated(da) -> da.decl, _ -> -1 };
+    }.d;
+    if inner < 0 then [] else match arena_decl(arena, inner) { #function(f) -> f.params, _ -> [] }
+}
+
+local step_scope(
+    arena: AstArena,
+    it: StringInterner,
+    rest: [FreeTask],
+    t: FreeTask,
+) -> [FreeTask] = match arena_expr(arena, t.eid) {
+    #if(ei) -> {
+        s1 = rest
+            .push(FreeTask(eid: ei.cond, bound: t.bound))
+            .push(FreeTask(eid: ei.then_branch, bound: t.bound));
+        match ei.else_branch { #none -> s1, eb -> s1.push(FreeTask(eid: eb, bound: t.bound)) }
+    },
+    _ -> fv_step_children(arena, it, rest, t.bound, t.eid),
+};
+
+local mix_call_used_names(arena: AstArena, it: StringInterner, args: [CallArg]) -> [Str] {
+    init = loop k {
+        initial .stk: [FreeTask] = [];
+        initial .out: [Str] = ["mix"];
+        initial .seen: Set(Str) = Set().insert("mix");
+        while k < args.len;
+        (stk', out', seen') = match args[k].value {
+            #none -> match args[k].label {
+                #none -> (stk, out, seen),
+                ls -> {
+                    nm = interner_resolve_or_empty(it, ls);
+                    if seen.contains(nm) then (stk, out, seen) else (stk, out.push(nm), seen.insert(nm))
+                },
+            },
+            ve -> (stk.push(FreeTask(eid: ve, bound: Set())), out, seen),
+        };
+    };
+    loop {
+        initial stk = init.stk;
+        initial seen = init.seen;
+        initial .out = init.out;
+        while stk.len > 0;
+        (rest, task) = match stk.pop() { p -> p };
+        (stk', seen', out') = match arena_expr(arena, task.eid) {
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(it, sym);
+                if task.bound.contains(nm) || seen.contains(nm) then (rest, seen, out) else (
+                    rest,
+                    seen.insert(nm),
+                    out.push(nm),
+                )
+            },
+            _ -> (step_scope(arena, it, rest, task), seen, out),
+        };
+    }.out
+}
+
+/// Returns `true` iff any name referenced by `mix(...)` call [args] (or `"mix"`) is bound in live [env].
+mix_env_shadows_call(arena: AstArena, it: StringInterner, env: Map(Str, LowerVal), args: [CallArg]) -> bool {
+    nms = mix_call_used_names(arena, it, args);
+    loop k {
+        initial .hit = false;
+        while k < nms.len && !hit;
+        hit' = env.contains(nms[k]);
+    }.hit
+}
+
+local add_pnames(it: StringInterner, b0: Set(Str), ps: [Param]) -> Set(Str) = loop j {
+    initial .bb = b0;
+    while j < ps.len;
+    bb' = bb.insert(interner_resolve_or_empty(it, ps[j].name));
+}.bb;
+
+local find_lexical_bound_at(arena: AstArena, it: StringInterner, target_eid: ExprId) -> Set(Str) | #notFound {
+    ldids = loop sid {
+        initial .s: Set(int) = Set();
+        while sid < arena.stmts.len;
+        s' = match arena_stmt(arena, sid) {
+            #decl(did) -> loop {
+                initial .c = did;
+                initial .a = s;
+                while c >= 0 && !a.contains(c);
+                a1 = a.insert(c);
+                (c', a') = match arena_decl(arena, c) { #annotated(da) -> (da.decl, a1), _ -> (-1, a1) };
+            }.a,
+            _ -> s,
+        };
+    }.s;
+    init_stk = loop d {
+        initial .stk: [FreeTask] = [];
+        while d < arena.decls.len;
+        if !ldids.contains(d) {
+            stk' = match arena_decl(arena, d) {
+                #function(f) -> stk.push(FreeTask(eid: f.body, bound: add_pnames(it, Set(), f.params))),
+                #method(m) -> stk.push(
+                    FreeTask(eid: m.body, bound: add_pnames(it, Set().insert("this"), m.params)),
+                ),
+                #bind(db) -> stk.push(FreeTask(eid: db.value, bound: Set())),
+                _ -> stk,
+            };
+        };
+    }.stk;
+    loop {
+        initial stk = init_stk;
+        initial .found: Set(Str) | #notFound = #notFound;
+        while stk.len > 0 && found is #notFound;
+        (rest, task) = match stk.pop() { p -> p };
+        (stk', found') = if task.eid == target_eid { (rest, task.bound) } else {
+            (step_scope(arena, it, rest, task), found)
+        };
+    }.found
+}
+
+/// Returns `true` iff any name referenced by `mix(...)` call [eid]/[args] is shadowed in its lexical scope.
+mix_is_lexically_shadowed(
+    arena: AstArena,
+    it: StringInterner,
+    eid: ExprId,
+    args: [CallArg],
+) -> bool = match find_lexical_bound_at(arena, it, eid) {
+    #notFound -> true,
+    bound -> {
+        nms = mix_call_used_names(arena, it, args);
+        loop k {
+            initial .hit = false;
+            while k < nms.len && !hit;
+            hit' = bound.contains(nms[k]);
+        }.hit
+    },
+};
+
+local check_param_range(rc: RangeCtx, p: Param, ae: ExprId) -> #ok | CompileErr {
+    tid = match p.ty { #none -> @sentinel -1, t -> t };
+    if tid < 0 || ae < 0 { #ok } else {
+        match ty_meta_u(rc.arena, rc.it, tid) {
+            #err(e) -> #err(e),
+            tgt -> if !tgt.has_range then #ok else check_expr_range_static(rc, ae, tgt, "parameter", true),
+        }
+    }
+}
+
+/// Checks compile-time static arguments [static_eids] against parameter range facets of [base_decl_id].
+mix_check_static_arg_ranges(
+    arena: AstArena,
+    it: StringInterner,
+    base_decl_id: DeclId,
+    static_eids: [ExprId],
+) -> #ok | CompileErr {
+    ps = mix_base_fn_params(arena, base_decl_id);
+    if ps.len == 0 { #ok } else {
+        rc = RangeCtx(arena:, it:, fns: Map(), env: collect_arena_const_env(arena, it));
+        loop k {
+            initial .res: #ok | CompileErr = #ok;
+            while k < static_eids.len && k < ps.len && res is #ok;
+            res' = check_param_range(rc, ps[k], static_eids[k]);
+        }.res
+    }
+}
+
+local resolve_arg_pidx(it: StringInterner, rem_ps: [Param], arg: CallArg, pos: int) -> int = match arg.label {
+    #none -> pos,
+    ls -> {
+        ln = interner_resolve_or_empty(it, ls);
+        loop j {
+            initial .h = -1;
+            while j < rem_ps.len && h < 0;
+            if interner_resolve_or_empty(it, rem_ps[j].name) == ln {
+                h' = j;
+            };
+        }.h
+    },
+};
+
+/// Checks call arguments [args] against remaining parameter range constraints [rem_ps].
+mix_check_rem_param_ranges(ro: LowerRo, rem_ps: [Param], args: [CallArg]) -> #ok | CompileErr {
+    rc = RangeCtx(arena: ro.arena, it: ro.it, fns: Map(), env: collect_arena_const_env(ro.arena, ro.it));
+    loop k {
+        initial .res: #ok | CompileErr = #ok;
+        while k < args.len && res is #ok;
+        pi = resolve_arg_pidx(ro.it, rem_ps, args[k], k);
+        if pi >= 0 && pi < rem_ps.len {
+            res' = check_param_range(rc, rem_ps[pi], match args[k].value { #none -> @sentinel -1, ev -> ev });
+        };
+    }.res
+}
+
+/// Checks physical unit compatibility of call arguments [args] against [rem_ps] (without IR rescaling).
+mix_check_rem_param_units_only(ro: LowerRo, rem_ps: [Param], args: [CallArg]) -> #ok | CompileErr {
+    al = collect_unit_aliases(ro.arena, ro.it);
+    first_ev = loop k {
+        initial .eid = -1;
+        while k < args.len && eid < 0;
+        eid' = match args[k].value { #none -> eid, ev -> ev };
+    }.eid;
+    tbl = build_caller_unit_table_for_expr(ro, first_ev);
+    loop k {
+        initial .res: #ok | CompileErr = #ok;
+        while k < args.len && res is #ok;
+        pi = resolve_arg_pidx(ro.it, rem_ps, args[k], k);
+        if pi >= 0 && pi < rem_ps.len {
+            pu = match rem_ps[pi].ty { #none -> "", t -> type_unit_aliased(ro.arena, ro.it, al, t, 6) };
+            au = if pu == "" { "" } else {
+                match args[k].value {
+                    #none -> match tbl.pun_u.get(args[k].span.start.raw) {
+                        #notFound -> match args[k].label {
+                            #none -> "",
+                            ls -> us_scalar(
+                                tbl.top_vu.get(interner_resolve_or_empty(ro.it, ls))
+                                    else #notFound -> us_zero(),
+                            ),
+                        },
+                        u -> us_scalar(u),
+                    },
+                    ev -> infer_expr_unit_in_tbl(ro, tbl, ev),
+                }
+            };
+            if pu != "" && au != "" && !alg_unit_commensurable(au, pu) {
+                res' = err_check("E_UNIT_MISMATCH: unit `" ++ au ++ "` != `" ++ pu ++ "`");
+            };
+        };
+    }.res
+}
+
+local mix_remaining_params(ro: LowerRo, mix_eid: ExprId, check_shadow: bool) -> [Param] {
+    shadowed = if !check_shadow { false } else {
+        match arena_expr(ro.arena, mix_eid) {
+            #call(c) -> match find_lexical_bound_at(ro.arena, ro.it, mix_eid) {
+                #notFound -> true,
+                bnd -> {
+                    tnm = mix_extract_target_name(ro.arena, ro.it, c.args);
+                    tnm == "" || bnd.contains("mix") || bnd.contains(tnm)
+                },
+            },
+            _ -> true,
+        }
+    };
+    if shadowed { [] } else {
+        match mix_resolve_chain_in(
+            ro.arena,
+            ro.it,
+            ro.mod_env.fns,
+            ro.mod_env.fn_by_name,
+            ro.unit_idx,
+            mix_eid,
+        ) {
+            #none -> [],
+            ch -> {
+                ps = mix_base_fn_params(ro.arena, ch.base_sig.decl_id);
+                if ch.static_eids.len <= ps.len then ps.slice(ch.static_eids.len, ps.len) else []
+            },
+        }
+    }
+}
+
+local mix_bind_eid(ro: LowerRo, sig: FnSig) -> ExprId = if sig.unit_idx != ro.unit_idx || sig.decl_id < 0 {
+    -1
+} else {
+    match arena_decl(ro.arena, sig.decl_id) {
+        #bind(db) -> if mix_is_call_expr(ro.arena, ro.it, db.value) then db.value else -1,
+        _ -> -1,
+    }
+};
+
+/// Enforces residual parameter ranges & physical units for direct calls to top-level `mix` sigs.
+mix_check_sig_call(ro: LowerRo, em: Emit, sig: FnSig, args: [CallArg], avs: [LowerVal]) -> (Emit, [LowerVal])
+    | CompileErr {
+    meid = mix_bind_eid(ro, sig);
+    rem_ps = if meid < 0 then [] else mix_remaining_params(ro, meid, false);
+    if rem_ps.len == 0 { (em, avs) } else {
+        match mix_check_rem_param_ranges(ro, rem_ps, args) {
+            #err(e) -> #err(e),
+            #ok -> {
+                slots = for p in 0..<rem_ps.len {
+                    pnm = interner_resolve_or_empty(ro.it, rem_ps[p].name);
+                    loop k {
+                        initial .f = -1;
+                        while k < args.len && f < 0;
+                        if match args[k].label {
+                            #none -> k == p,
+                            ls -> interner_resolve_or_empty(ro.it, ls) == pnm,
+                        } {
+                            f' = k;
+                        };
+                    }.f
+                };
+                rescale_call_args_units(ro, ro, em, rem_ps, 0, args, slots, avs, false)
+            },
+        }
+    }
+}
+
+/// Checks residual `mix` ranges & physical units on indirect closure/fnref calls.
+mix_check_ind_call(ro: LowerRo, pcs: [PendingClosure], ksym: int, orig: int, args: [CallArg]) -> #ok
+    | CompileErr {
+    pc_eid = loop k {
+        initial .h = -1;
+        while k < pcs.len && h < 0;
+        if pcs[k].sym_idx == ksym && pcs[k].eid >= 0 && mix_is_call_expr(ro.arena, ro.it, pcs[k].eid) {
+            h' = pcs[k].eid;
+        };
+    }.h;
+    (meid, is_loc) = if pc_eid >= 0 { (pc_eid, true) } else if orig >= 0 && orig < ro.mod_env.fns.len {
+        (mix_bind_eid(ro, ro.mod_env.fns[orig]), false)
+    } else { (-1, false) };
+    rem_ps = if meid < 0 then [] else mix_remaining_params(ro, meid, is_loc);
+    if rem_ps.len == 0 { #ok } else {
+        match mix_check_rem_param_ranges(ro, rem_ps, args) {
+            #err(e) -> #err(e),
+            #ok -> mix_check_rem_param_units_only(ro, rem_ps, args),
+        }
+    }
+}
