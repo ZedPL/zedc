@@ -1,0 +1,439 @@
+//! Pure-Zed (`PortCaps = []`) Xilinx 7-Series / Kintex-7 `SRLC32E` shift-register LUT compaction from
+//! flip-flop chains, dynamic tap selection (`A[4:0]` + `MUXF7`/`MUXF8` cascade), cascade depth sizing,
+//! cycle-accurate simulation, and deterministic Verilog-2001 emission (`zed/lib/fpga/srl32_shift_reg.zed`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{rtl_hex_u32, rtl_int_to_str, rtl_valid_ident};
+
+/// Maximum shift depth (cycles) packed into a single Xilinx 7-Series SLICEM `SRLC32E` LUT6 primitive.
+SRLC32E_MAX_DEPTH = 32;
+
+/// Native address bus width (`A[4:0]`) of a single `SRLC32E` primitive.
+SRLC32E_ADDR_BITS = 5;
+
+/// Number of `SRLC32E` LUT6 BELs per Kintex-7 SLICEM (`A`, `B`, `C`, `D`).
+SRLC32E_PER_SLICEM = 4;
+
+/// Maximum shift depth achievable inside a single SLICEM via dedicated `Q31 -> MC31` cascade (`4 * 32`).
+SRLC32E_SLICEM_CASCADE_DEPTH = 128;
+
+/// Default minimum FF chain depth before compacting into `SRLC32E` LUT fabric.
+SRLC32E_DEFAULT_MIN_DEPTH = 3;
+
+/// Maximum bus bit-width supported per shift-register bank.
+SRLC32E_MAX_WIDTH = 256;
+
+/// Maximum number of cascaded `SRLC32E` stages per bit lane (`16 * 32 = 512` cycles = 4 SLICEMs).
+SRLC32E_MAX_CASCADE_STAGES = 16;
+
+/// Unsigned 32-bit mask for `SRLC32E` `INIT[31:0]` shift-register state.
+SRLC32E_INIT_MASK = 4294967295;
+
+/// Fail-closed error atoms returned by `SRLC32E` compaction, sizing, simulation, and emission operations.
+type SrlErr = #invalidName
+    | #invalidDepth
+    | #invalidWidth
+    | #invalidTap
+    | #invalidChain
+    | #resetNotSupported
+    | #midTapConflict
+    | #clockMismatch
+    | #ceMismatch
+    | #cascadeOverflow;
+
+/// Packing mode controlling tap addressing and output timing pipeline extraction.
+type SrlPackMode = #fixedTap | #dynamicTap | #pipelinedTail;
+
+/// One flip-flop stage in a candidate shift-register chain (stage 0 is closest to serial data input `D`).
+struct FfStageSpec {
+    name: Utf8String,
+    clk: Utf8String,
+    ce: Utf8String,
+    has_sync_reset: bool,
+    has_async_reset: bool,
+    init_bit: int,
+    has_external_tap: bool,
+}
+
+/// Candidate flip-flop shift chain submitted for `SRLC32E` LUT compaction analysis.
+struct FfChainSpec {
+    name: Utf8String,
+    width: int,
+    mode: SrlPackMode,
+    min_compact_depth: int,
+    stages: [FfStageSpec],
+}
+
+/// Per-stage configuration of one `SRLC32E` primitive within a cascaded shift-register bit lane.
+struct SrlStageConfig {
+    stage_idx: int,
+    depth_used: int,
+    addr_const: int,
+    init_u32: int,
+    uses_q31_cascade: bool,
+}
+
+/// Complete `SRLC32E` compaction, cascade depth sizing, and SLICEM/MUX resource plan.
+struct SrlCascadePlan {
+    name: Utf8String,
+    width: int,
+    mode: SrlPackMode,
+    total_depth: int,
+    srl_depth: int,
+    tail_ff_count: int,
+    tail_ff_init: int,
+    stages_per_bit: int,
+    total_srlc32e: int,
+    total_muxf7: int,
+    total_muxf8: int,
+    extra_lut6_mux: int,
+    slicem_count: int,
+    addr_bits: int,
+    ffs_before: int,
+    ffs_saved: int,
+    compacted: bool,
+    stage_configs: [SrlStageConfig],
+}
+
+/// Cycle-accurate simulation state for a 1-bit `SRLC32E` cascade (with optional pipelined tail `FDRE`).
+struct SrlCascadeState { stages_per_bit: int, srl_depth: int, has_tail_ff: bool, regs: [int], tail_ff: int }
+
+/// Output produced by advancing [SrlCascadeState] by one clock cycle.
+struct SrlSimOut { state: SrlCascadeState, q_out: int, q31_out: int }
+
+/// Per-bit dynamic-tap `MUXF7`/`MUXF8`/LUT6 mux counts for cascaded `SRLC32E` stages.
+struct MuxCounts { f7: int, f8: int, extra: int }
+
+local ceil_log2(n: int) -> int = if n <= 1 { 1 } else {
+    loop {
+        initial .p = 1;
+        initial .bits = 0;
+        while p < n;
+        p' = p * 2;
+        bits' = bits + 1;
+    }.bits
+};
+
+local mux_counts_per_bit(stages: int, mode: SrlPackMode) -> MuxCounts {
+    if mode != #dynamicTap || stages <= 1 { MuxCounts(f7: 0, f8: 0, extra: 0) } else {
+        full_slicems = stages div SRLC32E_PER_SLICEM;
+        rem = stages mod SRLC32E_PER_SLICEM;
+        rem_f7 = if rem <= 1 { 0 } else if rem == 2 { 1 } else { 2 };
+        rem_f8 = if rem >= 3 { 1 } else { 0 };
+        f7 = full_slicems * 2 + rem_f7;
+        f8 = full_slicems + rem_f8;
+        groups = (stages + SRLC32E_PER_SLICEM - 1) div SRLC32E_PER_SLICEM;
+        extra = if groups <= 1 { 0 } else { (groups - 1 + 2) div 3 };
+        MuxCounts(f7:, f8:, extra:)
+    }
+}
+
+local pack_stage_init(stages: [FfStageSpec], start: int, count: int) -> int = loop i {
+    initial .acc = 0;
+    while i < count;
+    if stages[start + i].init_bit == 1 {
+        acc' = bitOr(acc, shl(1, i));
+    };
+}.acc;
+
+local build_stage_configs(
+    stages: [FfStageSpec],
+    use_chain_init: bool,
+    srl_depth: int,
+    mode: SrlPackMode,
+) -> [SrlStageConfig] {
+    n_stages = (srl_depth + SRLC32E_MAX_DEPTH - 1) div SRLC32E_MAX_DEPTH;
+    loop s {
+        initial .out: [SrlStageConfig] = [];
+        while s < n_stages;
+        start = s * SRLC32E_MAX_DEPTH;
+        rem = srl_depth - start;
+        used = if rem > SRLC32E_MAX_DEPTH { SRLC32E_MAX_DEPTH } else { rem };
+        is_last = s == n_stages - 1;
+        addr_c = if mode == #dynamicTap { -1 } else { used - 1 };
+        init_w = if use_chain_init { pack_stage_init(stages, start, used) } else { 0 };
+        out*.push(
+            SrlStageConfig(
+                stage_idx: s,
+                depth_used: used,
+                addr_const: addr_c,
+                init_u32: init_w,
+                uses_q31_cascade: !is_last,
+            ),
+        );
+    }.out
+}
+
+/// Validates a candidate flip-flop shift chain for `SRLC32E` compaction compatibility (fail-closed).
+srl_validate_chain(spec: FfChainSpec) -> bool | SrlErr {
+    depth = spec.stages.len;
+    if !rtl_valid_ident(spec.name) { #invalidName } else if depth < 1 || spec.min_compact_depth < 1 {
+        #invalidDepth
+    } else if spec.width < 1 || spec.width > SRLC32E_MAX_WIDTH { #invalidWidth } else if spec.mode
+        == #pipelinedTail
+        && depth < 2 { #invalidDepth } else {
+        srl_depth = if spec.mode == #pipelinedTail { depth - 1 } else { depth };
+        n_stages = (srl_depth + SRLC32E_MAX_DEPTH - 1) div SRLC32E_MAX_DEPTH;
+        if n_stages > SRLC32E_MAX_CASCADE_STAGES { #cascadeOverflow } else {
+            clk0 = spec.stages[0].clk;
+            ce0 = spec.stages[0].ce;
+            if !rtl_valid_ident(clk0) { #clockMismatch } else {
+                res = loop i {
+                    initial .err = 0;
+                    while err == 0 && i < depth;
+                    st = spec.stages[i];
+                    is_tail = spec.mode == #pipelinedTail && i == depth - 1;
+                    is_last = i == depth - 1;
+                    is_q31 = (i + 1) mod SRLC32E_MAX_DEPTH == 0;
+                    if st.init_bit != 0 && st.init_bit != 1 {
+                        err' = 1;
+                    } else if st.has_async_reset || st.has_sync_reset && !is_tail {
+                        err' = 2;
+                    } else if st.clk != clk0 {
+                        err' = 3;
+                    } else if st.ce != ce0 {
+                        err' = 4;
+                    } else if st.has_external_tap && !is_last {
+                        if spec.mode == #dynamicTap || !is_q31 {
+                            err' = 5;
+                        };
+                    };
+                }.err;
+                if res == 1 { #invalidChain } else if res == 2 { #resetNotSupported } else if res == 3 {
+                    #clockMismatch
+                } else if res == 4 { #ceMismatch } else if res == 5 { #midTapConflict } else { true }
+            }
+        }
+    }
+}
+
+/// Computes exact `SRLC32E` cascade sizing and SLICEM/`MUXF7`/`MUXF8` counts for `(depth, width, mode)`.
+srl_cascade_sizing(depth: int, width: int, mode: SrlPackMode) -> SrlCascadePlan | SrlErr {
+    if depth < 1 || mode == #pipelinedTail && depth < 2 { #invalidDepth } else if width < 1
+        || width > SRLC32E_MAX_WIDTH { #invalidWidth } else {
+        srl_depth = if mode == #pipelinedTail { depth - 1 } else { depth };
+        stages_per_bit = (srl_depth + SRLC32E_MAX_DEPTH - 1) div SRLC32E_MAX_DEPTH;
+        if stages_per_bit > SRLC32E_MAX_CASCADE_STAGES { #cascadeOverflow } else {
+            tail_ff_count = if mode == #pipelinedTail { width } else { 0 };
+            total_srlc32e = stages_per_bit * width;
+            mc = mux_counts_per_bit(stages_per_bit, mode);
+            total_muxf7 = mc.f7 * width;
+            total_muxf8 = mc.f8 * width;
+            extra_lut6_mux = mc.extra * width;
+            slicem_count = (total_srlc32e + SRLC32E_PER_SLICEM - 1) div SRLC32E_PER_SLICEM;
+            addr_bits = if mode == #dynamicTap { ceil_log2(srl_depth) } else { SRLC32E_ADDR_BITS };
+            ffs_before = depth * width;
+            ffs_saved = ffs_before - tail_ff_count;
+            cfgs = build_stage_configs([], false, srl_depth, mode);
+            SrlCascadePlan(
+                name: "srl_cascade",
+                width:,
+                mode:,
+                total_depth: depth,
+                srl_depth:,
+                tail_ff_count:,
+                tail_ff_init: 0,
+                stages_per_bit:,
+                total_srlc32e:,
+                total_muxf7:,
+                total_muxf8:,
+                extra_lut6_mux:,
+                slicem_count:,
+                addr_bits:,
+                ffs_before:,
+                ffs_saved:,
+                compacted: true,
+                stage_configs: cfgs,
+            )
+        }
+    }
+}
+
+/// Compacts a validated FF shift chain into a cascaded `SRLC32E` plan (or keeps FFs below threshold).
+srl_compact_ff_chain(spec: FfChainSpec) -> SrlCascadePlan | SrlErr = match srl_validate_chain(spec) {
+    (e is SrlErr) -> e,
+    _ -> {
+        depth = spec.stages.len;
+        if depth < spec.min_compact_depth {
+            ffs_all = depth * spec.width;
+            SrlCascadePlan(
+                name: spec.name,
+                width: spec.width,
+                mode: spec.mode,
+                total_depth: depth,
+                srl_depth: 0,
+                tail_ff_count: ffs_all,
+                tail_ff_init: spec.stages[depth - 1].init_bit,
+                stages_per_bit: 0,
+                total_srlc32e: 0,
+                total_muxf7: 0,
+                total_muxf8: 0,
+                extra_lut6_mux: 0,
+                slicem_count: 0,
+                addr_bits: 0,
+                ffs_before: ffs_all,
+                ffs_saved: 0,
+                compacted: false,
+                stage_configs: [],
+            )
+        } else {
+            match srl_cascade_sizing(depth, spec.width, spec.mode) {
+                (e is SrlErr) -> e,
+                (base is SrlCascadePlan) -> {
+                    cfgs = build_stage_configs(spec.stages, true, base.srl_depth, spec.mode);
+                    t_init = if spec.mode == #pipelinedTail { spec.stages[depth - 1].init_bit } else { 0 };
+                    base with { name = spec.name, tail_ff_init = t_init, stage_configs = cfgs }
+                },
+            }
+        }
+    },
+};
+
+/// Initializes cycle-accurate 1-bit `SRLC32E` cascade state from a compacted [SrlCascadePlan].
+srl_init_state(plan: SrlCascadePlan) -> SrlCascadeState | SrlErr {
+    if !plan.compacted || plan.stages_per_bit < 1 || plan.stage_configs.len != plan.stages_per_bit {
+        #invalidChain
+    } else {
+        regs = loop i {
+            initial .out: [int] = [];
+            while i < plan.stages_per_bit;
+            out*.push(bitAnd(plan.stage_configs[i].init_u32, SRLC32E_INIT_MASK));
+        }.out;
+        SrlCascadeState(
+            stages_per_bit: plan.stages_per_bit,
+            srl_depth: plan.srl_depth,
+            has_tail_ff: plan.mode == #pipelinedTail,
+            regs:,
+            tail_ff: plan.tail_ff_init,
+        )
+    }
+}
+
+/// Reads dynamic tap [tap_idx] (`0 <= tap_idx < st.srl_depth`) from a cascaded `SRLC32E` state.
+srl_read_tap(st: SrlCascadeState, tap_idx: int) -> int | SrlErr {
+    if tap_idx < 0 || tap_idx >= st.srl_depth { #invalidTap } else {
+        stage = tap_idx div SRLC32E_MAX_DEPTH;
+        local_a = tap_idx mod SRLC32E_MAX_DEPTH;
+        if stage < 0 || stage >= st.regs.len { #invalidTap } else { bitAnd(shr(st.regs[stage], local_a), 1) }
+    }
+}
+
+/// Advances [SrlCascadeState] one clock edge with input [d_in] (`0|1`), enable [ce], and [tap_idx].
+srl_step(st: SrlCascadeState, d_in: int, ce: bool, tap_idx: int) -> SrlSimOut | SrlErr {
+    if d_in != 0 && d_in != 1 { #invalidChain } else if tap_idx < 0 || tap_idx >= st.srl_depth {
+        #invalidTap
+    } else if st.regs.len != st.stages_per_bit || st.stages_per_bit < 1 { #invalidChain } else {
+        old_last_tap = match srl_read_tap(st, st.srl_depth - 1) { (b is int) -> b, _ -> 0 };
+        new_regs = if !ce { st.regs } else {
+            loop s {
+                initial .out: [int] = [];
+                initial .carry_bit = d_in;
+                while s < st.stages_per_bit;
+                cur = st.regs[s];
+                q31 = bitAnd(shr(cur, 31), 1);
+                nxt = bitAnd(bitOr(shl(cur, 1), carry_bit), SRLC32E_INIT_MASK);
+                out*.push(nxt);
+                carry_bit' = q31;
+            }.out
+        };
+        new_tail = if st.has_tail_ff && ce { old_last_tap } else { st.tail_ff };
+        new_st = st with { regs = new_regs, tail_ff = new_tail };
+        q31_final = bitAnd(shr(new_regs[st.stages_per_bit - 1], 31), 1);
+        q_val = if st.has_tail_ff { new_tail } else {
+            match srl_read_tap(new_st, tap_idx) { (b is int) -> b, _ -> 0 }
+        };
+        SrlSimOut(state: new_st, q_out: q_val, q31_out: q31_final)
+    }
+}
+
+local emit_stage_inst(
+    cfg: SrlStageConfig,
+    clk: Utf8String,
+    ce: Utf8String,
+    mode: SrlPackMode,
+    lane_suffix: Utf8String,
+) -> Utf8String {
+    s_idx = rtl_int_to_str(cfg.stage_idx);
+    d_sig = if cfg.stage_idx == 0 { "d_in" ++ lane_suffix } else {
+        "q31_" ++ rtl_int_to_str(cfg.stage_idx - 1) ++ lane_suffix
+    };
+    a_sig = if mode == #dynamicTap { "addr[4:0]" } else { "5'd" ++ rtl_int_to_str(cfg.addr_const) };
+    q_sig = "q_s" ++ s_idx ++ lane_suffix;
+    q31_sig = if cfg.uses_q31_cascade { "q31_" ++ s_idx ++ lane_suffix } else { "" };
+    "  SRLC32E #(.INIT(32'h"
+        ++ rtl_hex_u32(cfg.init_u32)
+        ++ ")) u_srl_"
+        ++ s_idx
+        ++ lane_suffix
+        ++ " (.Q("
+        ++ q_sig
+        ++ "), .Q31("
+        ++ q31_sig
+        ++ "), .A("
+        ++ a_sig
+        ++ "), .CE("
+        ++ ce
+        ++ "), .CLK("
+        ++ clk
+        ++ "), .D("
+        ++ d_sig
+        ++ "));\n"
+}
+
+/// Emits deterministic Xilinx 7-Series Verilog-2001 for a compacted `SRLC32E` cascade plan.
+srl_emit_verilog(plan: SrlCascadePlan, clk_name: Utf8String, ce_name: Utf8String) -> Utf8String | SrlErr {
+    if !plan.compacted || plan.stage_configs.len != plan.stages_per_bit {
+        #invalidChain
+    } else if !rtl_valid_ident(plan.name) || !rtl_valid_ident(clk_name) || !rtl_valid_ident(ce_name) {
+        #invalidName
+    } else {
+        w_str = rtl_int_to_str(plan.width - 1);
+        a_hi = rtl_int_to_str(if plan.addr_bits > 0 { plan.addr_bits - 1 } else { 0 });
+        addr_port = if plan.mode == #dynamicTap { ", input wire [" ++ a_hi ++ ":0] addr" } else { "" };
+        hdr = "module "
+            ++ plan.name
+            ++ " (input wire "
+            ++ clk_name
+            ++ ", input wire "
+            ++ ce_name
+            ++ addr_port
+            ++ ", input wire ["
+            ++ w_str
+            ++ ":0] d_in, output wire ["
+            ++ w_str
+            ++ ":0] q_out);\n";
+        meta = "  // SRLC32E cascade: depth="
+            ++ rtl_int_to_str(plan.total_depth)
+            ++ " srl_depth="
+            ++ rtl_int_to_str(plan.srl_depth)
+            ++ " stages="
+            ++ rtl_int_to_str(plan.stages_per_bit)
+            ++ " slicems="
+            ++ rtl_int_to_str(plan.slicem_count)
+            ++ " muxf7="
+            ++ rtl_int_to_str(plan.total_muxf7)
+            ++ " muxf8="
+            ++ rtl_int_to_str(plan.total_muxf8)
+            ++ " ffs_saved="
+            ++ rtl_int_to_str(plan.ffs_saved)
+            ++ "\n";
+        body = loop s {
+            initial .lines: [Utf8String] = [];
+            while s < plan.stages_per_bit;
+            lines*.push(emit_stage_inst(plan.stage_configs[s], clk_name, ce_name, plan.mode, "_b0"));
+        }.lines.concat("");
+        tail = if plan.mode == #pipelinedTail {
+            "  FDRE #(.INIT(1'b"
+                ++ rtl_int_to_str(plan.tail_ff_init)
+                ++ ")) u_tail_ff_b0 (.C("
+                ++ clk_name
+                ++ "), .CE("
+                ++ ce_name
+                ++ "), .R(1'b0), .D(q_s"
+                ++ rtl_int_to_str(plan.stages_per_bit - 1)
+                ++ "_b0), .Q(q_out[0]));\n"
+        } else { "  assign q_out[0] = q_s" ++ rtl_int_to_str(plan.stages_per_bit - 1) ++ "_b0;\n" };
+        hdr ++ meta ++ body ++ tail ++ "endmodule\n"
+    }
+}
