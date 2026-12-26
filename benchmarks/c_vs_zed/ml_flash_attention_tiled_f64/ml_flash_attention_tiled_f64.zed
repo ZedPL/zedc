@@ -1,0 +1,434 @@
+//! Exact Online-Softmax Tiled FlashAttention Forward Pass Benchmark (Pure Zed, `PortCaps = [Io]`).
+//!
+//! Implements outer-Q / inner-KV L1-friendly block tiling (`BR=16`, `BC=16`, `HEAD_DIM=64`) with exact online
+//! max/sum softmax rescaling, deferred output normalization, LogSumExp epilogue, multi-layer residual
+//! feedback, and unfused two-pass reference probe verification (bit-exact IEEE-754 f64 parity with C99).
+
+PortCaps = [#Io];
+
+local DEFAULT_SCALE = 1;
+
+local N_HEADS = 4;
+
+local SEQ_LEN = 192;
+
+local HEAD_DIM = 64;
+
+local BR = 16;
+
+local BC = 16;
+
+local N_Q_TILES = 12;
+
+local N_KV_TILES = 12;
+
+local HEAD_ELEMS = 12288;
+
+local TENSOR_ELEMS = 49152;
+
+local LSE_ELEMS = 768;
+
+local LAYERS_PER_SCALE = 2;
+
+local S_TILE_ELEMS = 256;
+
+local O_TILE_ELEMS = 1024;
+
+local U32_MASK = 4294967295;
+
+local INV_SQRT_D: f64 = 0.125;
+
+local NEG_INF: f64 = -1.0e30;
+
+local LN2_VAL: f64 = 0.69314718055994530942;
+
+local SQRT2_VAL: f64 = 1.41421356237309504880;
+
+local SQRT_HALF_VAL: f64 = 0.70710678118654752440;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Aggregated FlashAttention tile counters, norms, probe errors, and split 64-bit FNV-1a checksum.
+struct Stats {
+    tiles_computed: int = 0,
+    sum_o_sq: f64 = 0.0,
+    sum_lse: f64 = 0.0,
+    max_probe_err: f64 = 0.0,
+    max_lse_err: f64 = 0.0,
+    hi: int = 3421674724,
+    lo: int = 2216829733,
+}
+
+/// Output buffers from one FlashAttention forward pass.
+struct LayerOut { out: [f64] = [], lse: [f64] = [], tiles: int = 0 }
+
+local dabs(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local round_i64(x: f64) -> int = int(if x >= 0.0 { x + 0.5 } else { x - 0.5 }) else #notFinite -> @sentinel 0;
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_f(n: int) -> [f64] = for _ in 0..<n { 0.0 };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { NEG_INF } else {
+    dn = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m >= SQRT2_VAL;
+        m' = m * 0.5;
+        k' = k + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .k = dn.k;
+        while m < SQRT_HALF_VAL;
+        m' = m * 2.0;
+        k' = k - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    tail = 1.0 / 13.0 + u2 * (1.0 / 15.0 + u2 * (1.0 / 17.0));
+    t1 = 1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * tail));
+    poly = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * t1));
+    2.0 * u * poly + f64(up.k) * LN2_VAL
+};
+
+local fnv_fold_i64(hi0: int, lo0: int, v: int) -> (int, int) {
+    r = loop k {
+        initial .hi = hi0;
+        initial .lo = lo0;
+        while k < 8;
+        xlo = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        plo = xlo * 435;
+        hi' = bitAnd(hi * 435 + shr(plo, 32) + bitAnd(xlo, 16777215) * 256, U32_MASK);
+        lo' = bitAnd(plo, U32_MASK);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String {
+    loop i {
+        initial .s = "";
+        while i < 8;
+        d = bitAnd(shr(v, 28 - i * 4), 15);
+        s' = s ++ (HEX_CH[d] else #outOfBounds -> "0");
+    }.s
+}
+
+local fmt_fixed(v: f64, scale_f: f64, denom: int, digits: int) -> Utf8String {
+    q = round_i64(v * scale_f);
+    if q == 0 {
+        zeros = loop i {
+            initial .z = "";
+            while i < digits;
+            z' = z ++ "0";
+        }.z;
+        return "0." ++ zeros;
+    };
+    (neg, aq) = (q < 0, if q < 0 { 0 - q } else { q });
+    fs = int_to_dec(aq mod denom);
+    pad = loop i {
+        initial .z = "";
+        while i < digits - fs.len;
+        z' = z ++ "0";
+    }.z;
+    pref = if neg { "-" } else { "" };
+    pref ++ int_to_dec(aq div denom) ++ "." ++ pad ++ fs
+}
+
+local init_tensor(seed0: int, amp: f64) -> [f64] {
+    loop i {
+        initial .a = zeros_f(TENSOR_ELEMS);
+        initial .s = seed0;
+        while i < TENSOR_ELEMS;
+        ns = lcg_next(s);
+        bucket = bitAnd(shr(ns, 15), 65535);
+        u = f64(bucket) / 32768.0 - 1.0;
+        a' = sf(a, i, u * amp);
+        s' = ns;
+    }.a
+}
+
+local compute_s_tile(q: [f64], k: [f64], s0: [f64], h_base: int, r0: int, c0: int) -> [f64] {
+    loop r {
+        initial .s_tile = s0;
+        while r < BR;
+        q_row = h_base + (r0 + r) * HEAD_DIM;
+        s_row = r * BC;
+        s_tile' = loop c {
+            initial .st = s_tile;
+            while c < BC;
+            k_row = h_base + (c0 + c) * HEAD_DIM;
+            dot = loop d {
+                initial .acc = 0.0;
+                while d < HEAD_DIM;
+                acc' = acc + gf(q, q_row + d) * gf(k, k_row + d);
+            }.acc;
+            st' = sf(st, s_row + c, dot * INV_SQRT_D);
+        }.st;
+    }.s_tile
+}
+
+local update_tile_softmax_pv(
+    v: [f64],
+    s_in: [f64],
+    o_in: [f64],
+    m_in: [f64],
+    l_in: [f64],
+    h_base: int,
+    c0: int,
+    kj: int,
+) -> ([f64], [f64], [f64], [f64]) {
+    res = loop r {
+        initial .s_tile = s_in;
+        initial .o_tile = o_in;
+        initial .m_tile = m_in;
+        initial .l_tile = l_in;
+        while r < BR;
+        s_row = r * BC;
+        m_blk = loop c {
+            initial .mx = gf(s_tile, s_row);
+            while c < BC;
+            sv = gf(s_tile, s_row + c);
+            mx' = if sv > mx { sv } else { mx };
+        }.mx;
+        m_old = gf(m_tile, r);
+        m_new = if m_blk > m_old { m_blk } else { m_old };
+        alpha = if kj == 0 { 0.0 } else { fast_exp(m_old - m_new) };
+        p_res = loop c {
+            initial .st = s_tile;
+            initial .rsum = 0.0;
+            while c < BC;
+            p = fast_exp(gf(st, s_row + c) - m_new);
+            st' = sf(st, s_row + c, p);
+            rsum' = rsum + p;
+        };
+        s_cur = p_res.st;
+        l_tile' = sf(l_tile, r, gf(l_tile, r) * alpha + p_res.rsum);
+        m_tile' = sf(m_tile, r, m_new);
+        o_row = r * HEAD_DIM;
+        o_tile' = loop d {
+            initial .ot = o_tile;
+            while d < HEAD_DIM;
+            acc = loop c {
+                initial .a = gf(ot, o_row + d) * alpha;
+                while c < BC;
+                v_idx = h_base + (c0 + c) * HEAD_DIM + d;
+                a' = a + gf(s_cur, s_row + c) * gf(v, v_idx);
+            }.a;
+            ot' = sf(ot, o_row + d, acc);
+        }.ot;
+        s_tile' = s_cur;
+    };
+    (res.s_tile, res.o_tile, res.m_tile, res.l_tile)
+}
+
+local run_q_tile(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    out0: [f64],
+    lse0: [f64],
+    h_base: int,
+    lse_base: int,
+    r0: int,
+) -> LayerOut {
+    kv = loop kj {
+        initial .s_tile = zeros_f(S_TILE_ELEMS);
+        initial .o_tile = zeros_f(O_TILE_ELEMS);
+        initial .m_tile = for _ in 0..<BR { NEG_INF };
+        initial .l_tile = zeros_f(BR);
+        while kj < N_KV_TILES;
+        c0 = kj * BC;
+        s1 = compute_s_tile(q, k, s_tile, h_base, r0, c0);
+        (s2, o2, m2, l2) = update_tile_softmax_pv(v, s1, o_tile, m_tile, l_tile, h_base, c0, kj);
+        (s_tile', o_tile', m_tile', l_tile') = (s2, o2, m2, l2);
+    };
+    ep = loop r {
+        initial .out = out0;
+        initial .lse = lse0;
+        while r < BR;
+        lr = gf(kv.l_tile, r);
+        inv_l = 1.0 / lr;
+        lse' = sf(lse, lse_base + r0 + r, gf(kv.m_tile, r) + fast_ln(lr));
+        o_row = r * HEAD_DIM;
+        out_row = h_base + (r0 + r) * HEAD_DIM;
+        out' = loop d {
+            initial .oa = out;
+            while d < HEAD_DIM;
+            oa' = sf(oa, out_row + d, gf(kv.o_tile, o_row + d) * inv_l);
+        }.oa;
+    };
+    LayerOut(out: ep.out, lse: ep.lse, tiles: N_KV_TILES)
+}
+
+local flash_attn_forward_layer(q: [f64], k: [f64], v: [f64], out0: [f64], lse0: [f64]) -> LayerOut {
+    res = loop h {
+        initial .out = out0;
+        initial .lse = lse0;
+        initial .tiles = 0;
+        while h < N_HEADS;
+        h_base = h * HEAD_ELEMS;
+        lse_base = h * SEQ_LEN;
+        hq = loop qi {
+            initial .ho = out;
+            initial .hl = lse;
+            initial .ht = tiles;
+            while qi < N_Q_TILES;
+            lo = run_q_tile(q, k, v, ho, hl, h_base, lse_base, qi * BR);
+            (ho', hl', ht') = (lo.out, lo.lse, ht + lo.tiles);
+        };
+        (out', lse', tiles') = (hq.ho, hq.hl, hq.ht);
+    };
+    LayerOut(out: res.out, lse: res.lse, tiles: res.tiles)
+}
+
+local residual_update_q(q: [f64], out: [f64]) -> [f64] {
+    loop i {
+        initial .qa = q;
+        while i < TENSOR_ELEMS;
+        qa' = sf(qa, i, 0.75 * gf(qa, i) + 0.25 * gf(out, i));
+    }.qa
+}
+
+local verify_probe_row(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    out: [f64],
+    lse: [f64],
+    h: int,
+    row: int,
+    max_o0: f64,
+    max_l0: f64,
+) -> (f64, f64) {
+    h_base = h * HEAD_ELEMS;
+    q_row = h_base + row * HEAD_DIM;
+    sc = loop c {
+        initial .arr = zeros_f(SEQ_LEN);
+        initial .m_ref = NEG_INF;
+        while c < SEQ_LEN;
+        k_row = h_base + c * HEAD_DIM;
+        dot = loop d {
+            initial .acc = 0.0;
+            while d < HEAD_DIM;
+            acc' = acc + gf(q, q_row + d) * gf(k, k_row + d);
+        }.acc;
+        sv = dot * INV_SQRT_D;
+        arr' = sf(arr, c, sv);
+        m_ref' = if sv > m_ref { sv } else { m_ref };
+    };
+    wt = loop c {
+        initial .arr = sc.arr;
+        initial .l_ref = 0.0;
+        while c < SEQ_LEN;
+        w = fast_exp(gf(arr, c) - sc.m_ref);
+        arr' = sf(arr, c, w);
+        l_ref' = l_ref + w;
+    };
+    lse_ref = sc.m_ref + fast_ln(wt.l_ref);
+    lse_err = dabs(gf(lse, h * SEQ_LEN + row) - lse_ref);
+    max_l = if lse_err > max_l0 { lse_err } else { max_l0 };
+    inv_l = 1.0 / wt.l_ref;
+    out_row = h_base + row * HEAD_DIM;
+    max_o = loop d {
+        initial .mo = max_o0;
+        while d < HEAD_DIM;
+        acc = loop c {
+            initial .a = 0.0;
+            while c < SEQ_LEN;
+            a' = a + gf(wt.arr, c) * gf(v, h_base + c * HEAD_DIM + d);
+        }.a;
+        err = dabs(gf(out, out_row + d) - acc * inv_l);
+        mo' = if err > mo { err } else { mo };
+    }.mo;
+    (max_o, max_l)
+}
+
+local run_bench(scale: int) -> Utf8String {
+    total_layers = LAYERS_PER_SCALE * scale;
+    q0 = init_tensor(135792468, 0.85);
+    k = init_tensor(246813579, 0.85);
+    v = init_tensor(987654321, 0.75);
+    run = loop layer {
+        initial .q = q0;
+        initial .out = zeros_f(TENSOR_ELEMS);
+        initial .lse = zeros_f(LSE_ELEMS);
+        initial .tiles = 0;
+        while layer < total_layers;
+        lo = flash_attn_forward_layer(q, k, v, out, lse);
+        nq = if layer + 1 < total_layers { residual_update_q(q, lo.out) } else { q };
+        (q', out', lse', tiles') = (nq, lo.out, lo.lse, tiles + lo.tiles);
+    };
+    (e1, l1) = verify_probe_row(run.q, k, v, run.out, run.lse, 0, 0, 0.0, 0.0);
+    (e2, l2) = verify_probe_row(run.q, k, v, run.out, run.lse, 0, 96, e1, l1);
+    (e3, l3) = verify_probe_row(run.q, k, v, run.out, run.lse, 0, 191, e2, l2);
+    (e4, l4) = verify_probe_row(run.q, k, v, run.out, run.lse, 3, 0, e3, l3);
+    (e5, l5) = verify_probe_row(run.q, k, v, run.out, run.lse, 3, 96, e4, l4);
+    (max_o_err, max_l_err) = verify_probe_row(run.q, k, v, run.out, run.lse, 3, 191, e5, l5);
+    so = loop i {
+        initial .sum_sq = 0.0;
+        initial .hi = 3421674724;
+        initial .lo = 2216829733;
+        while i < TENSOR_ELEMS;
+        ov = gf(run.out, i);
+        sum_sq' = sum_sq + ov * ov;
+        (hi', lo') = fnv_fold_i64(hi, lo, round_i64(ov * 1.0e9));
+    };
+    sl = loop i {
+        initial .sum_lse = 0.0;
+        initial .hi = so.hi;
+        initial .lo = so.lo;
+        while i < LSE_ELEMS;
+        lv = gf(run.lse, i);
+        sum_lse' = sum_lse + lv;
+        (hi', lo') = fnv_fold_i64(hi, lo, round_i64(lv * 1.0e9));
+    };
+    st = Stats(
+        tiles_computed: run.tiles,
+        sum_o_sq: so.sum_sq,
+        sum_lse: sl.sum_lse,
+        max_probe_err: max_o_err,
+        max_lse_err: max_l_err,
+        hi: sl.hi,
+        lo: sl.lo,
+    );
+    s_osq = fmt_fixed(st.sum_o_sq, 1000000.0, 1000000, 6);
+    s_lse = fmt_fixed(st.sum_lse, 1000000.0, 1000000, 6);
+    s_perr = fmt_fixed(st.max_probe_err, 1000000000.0, 1000000000, 9);
+    s_lerr = fmt_fixed(st.max_lse_err, 1000000000.0, 1000000000, 9);
+    hex = u32_hex(st.hi) ++ u32_hex(st.lo);
+    "ml_flash_attention_tiled_f64 scale=${scale} heads=${N_HEADS} seq=${SEQ_LEN} "
+        ++ "dim=${HEAD_DIM} br=${BR} bc=${BC} layers=${total_layers} "
+        ++ "tiles=${st.tiles_computed} sum_o_sq=${s_osq} sum_lse=${s_lse} "
+        ++ "max_probe_err=${s_perr} max_lse_err=${s_lerr} fnv64=${hex}"
+}
+
+/// Entrypoint for the exact online-softmax tiled FlashAttention f64 benchmark.
+main() -> int {
+    _ = writeStdout(run_bench(DEFAULT_SCALE) ++ "\n");
+    0
+}
