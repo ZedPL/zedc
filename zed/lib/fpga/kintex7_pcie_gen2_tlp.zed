@@ -1,0 +1,362 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 Kintex-7 (`PCIE_2_1`, UG477/PG054) PCIe Gen2 Transaction Layer Packet
+//! (TLP) ECRC-32 engine, full frame encoder/decoder, 64-bit AXI4-Stream beat framing, and 3-channel
+//! (P/NP/CPL) modular credit flow controller (`zed/lib/fpga/kintex7_pcie_gen2_tlp.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_pcie_gen2_tlp_helpers.{
+    K7Axis64Beat,
+    K7FcChannel,
+    K7FcPool,
+    K7FcState,
+    K7PcieLinkWidth,
+    K7TlpErr,
+    K7TlpFrame,
+    K7TlpHeader,
+    K7_PCIE_ECRC_DW0_MASK,
+    K7_PCIE_ECRC_INIT,
+    K7_PCIE_ECRC_POLY_REF,
+    K7_PCIE_FC_DATA_HALF,
+    K7_PCIE_FC_DATA_MOD,
+    K7_PCIE_FC_HDR_HALF,
+    K7_PCIE_FC_HDR_MOD,
+    k7_tlp_data_credits,
+    k7_tlp_decode_header,
+    k7_tlp_encode_header,
+    k7_tlp_fc_channel,
+    k7_tlp_has_data,
+    k7_tlp_is_4dw,
+    k7_tlp_is_u32,
+};
+
+local crc32_step_byte(crc: int, byte_val: int) -> int = loop b {
+    initial .c = bitXor(crc, bitAnd(byte_val, 255));
+    while b < 8;
+    lsb = bitAnd(c, 1);
+    shifted = shr(c, 1);
+    c' = if lsb != 0 { bitXor(shifted, K7_PCIE_ECRC_POLY_REF) } else { shifted };
+}.c;
+
+local crc32_step_dw_be(crc: int, dw: int) -> int {
+    c1 = crc32_step_byte(crc, bitAnd(shr(dw, 24), 255));
+    c2 = crc32_step_byte(c1, bitAnd(shr(dw, 16), 255));
+    c3 = crc32_step_byte(c2, bitAnd(shr(dw, 8), 255));
+    crc32_step_byte(c3, bitAnd(dw, 255))
+}
+
+/// Byte-swaps a 32-bit word between host big-endian DW order and PCIe wire ECRC byte order.
+k7_pcie_bswap32(w: int) -> int = bitOr(
+    bitOr(shl(bitAnd(w, 255), 24), shl(bitAnd(shr(w, 8), 255), 16)),
+    bitOr(shl(bitAnd(shr(w, 16), 255), 8), bitAnd(shr(w, 24), 255)),
+);
+
+/// Computes standard reflected IEEE 802.3 CRC-32 over [bytes] (check value `"123456789"` = `0xCBF43926`).
+k7_pcie_crc32_bytes(bytes: [int]) -> int | K7TlpErr {
+    res = loop i {
+        initial .c = K7_PCIE_ECRC_INIT;
+        initial .bad = false;
+        while i < bytes.len && !bad;
+        b = bytes[i];
+        if b < 0 || b > 255 {
+            bad' = true;
+        } else {
+            c' = crc32_step_byte(c, b);
+        }
+    };
+    if res.bad { #invalidWord } else { bitXor(res.c, K7_PCIE_ECRC_INIT) }
+}
+
+/// Computes PCIe Base Spec 2.1 ECRC-32 over [tlp_no_ecrc] with DW0 invariant masking (`Type[0]=1`, `EP=1`).
+k7_tlp_ecrc32_compute(tlp_no_ecrc: [int]) -> int | K7TlpErr {
+    if tlp_no_ecrc.len < 3 { #truncatedPacket } else {
+        res = loop i {
+            initial .c = K7_PCIE_ECRC_INIT;
+            initial .bad = false;
+            while i < tlp_no_ecrc.len && !bad;
+            w = tlp_no_ecrc[i];
+            if !k7_tlp_is_u32(w) {
+                bad' = true;
+            } else {
+                masked = if i == 0 { bitOr(w, K7_PCIE_ECRC_DW0_MASK) } else { w };
+                c' = crc32_step_dw_be(c, masked);
+            }
+        };
+        if res.bad { #invalidWord } else { bitXor(res.c, K7_PCIE_ECRC_INIT) }
+    }
+}
+
+/// Verifies the trailing ECRC-32 digest word on [words_with_ecrc], requiring `TD=1` in DW0.
+k7_tlp_ecrc32_verify(words_with_ecrc: [int]) -> bool | K7TlpErr {
+    if words_with_ecrc.len < 4 { #truncatedPacket } else if !k7_tlp_is_u32(words_with_ecrc[0]) {
+        #invalidWord
+    } else if bitAnd(shr(words_with_ecrc[0], 15), 1) == 0 { #missingEcrc } else {
+        n = words_with_ecrc.len - 1;
+        body = loop i {
+            initial .out: [int] = [];
+            while i < n;
+            out' = out.push(words_with_ecrc[i]);
+        }.out;
+        expected = words_with_ecrc[n];
+        if !k7_tlp_is_u32(expected) { #invalidWord } else {
+            match k7_tlp_ecrc32_compute(body) { (e is K7TlpErr) -> e, (calc is int) -> calc == expected }
+        }
+    }
+}
+
+/// Encodes a complete TLP frame (header + payload + computed ECRC-32 when `hdr.td == true`).
+k7_tlp_encode_frame(hdr: K7TlpHeader, payload: [int], mps_bytes: int) -> [int] | K7TlpErr {
+    exp_pay = if k7_tlp_has_data(hdr.kind) { hdr.length_dw } else { 0 };
+    if payload.len != exp_pay { #payloadLengthMismatch } else {
+        match k7_tlp_encode_header(hdr, mps_bytes) {
+            (e is K7TlpErr) -> e,
+            (hws is [int]) -> {
+                joined = loop i {
+                    initial .out = hws;
+                    initial .bad = false;
+                    while i < payload.len && !bad;
+                    w = payload[i];
+                    if !k7_tlp_is_u32(w) {
+                        bad' = true;
+                    } else {
+                        out' = out.push(w);
+                    }
+                };
+                if joined.bad { #invalidWord } else if !hdr.td { joined.out } else {
+                    match k7_tlp_ecrc32_compute(joined.out) {
+                        (ce is K7TlpErr) -> ce,
+                        (ecrc is int) -> joined.out.push(ecrc),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Decodes and validates a complete TLP frame, verifying trailing ECRC-32 when `TD=1`.
+k7_tlp_decode_frame(words: [int], mps_bytes: int) -> K7TlpFrame | K7TlpErr {
+    match k7_tlp_decode_header(words, mps_bytes) {
+        (e is K7TlpErr) -> e,
+        (hdr is K7TlpHeader) -> {
+            hdr_dws = if k7_tlp_is_4dw(hdr.kind) { 4 } else { 3 };
+            pay_dws = if k7_tlp_has_data(hdr.kind) { hdr.length_dw } else { 0 };
+            ecrc_dws = if hdr.td { 1 } else { 0 };
+            if words.len != hdr_dws + pay_dws + ecrc_dws { #payloadLengthMismatch } else {
+                scan = loop i {
+                    initial .out: [int] = [];
+                    initial .bad = false;
+                    while i < pay_dws && !bad;
+                    w = words[hdr_dws + i];
+                    if !k7_tlp_is_u32(w) {
+                        bad' = true;
+                    } else {
+                        out' = out.push(w);
+                    }
+                };
+                if scan.bad { #invalidWord } else if !hdr.td {
+                    K7TlpFrame(header: hdr, payload: scan.out, ecrc_word: 0, has_ecrc: false)
+                } else {
+                    match k7_tlp_ecrc32_verify(words) {
+                        (ve is K7TlpErr) -> ve,
+                        (ok is bool) -> if !ok { #ecrcMismatch } else {
+                            K7TlpFrame(
+                                header: hdr,
+                                payload: scan.out,
+                                ecrc_word: words[hdr_dws + pay_dws],
+                                has_ecrc: true,
+                            )
+                        },
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Packs TLP 32-bit DWs into 64-bit Kintex-7 `PCIE_2_1` AXI4-Stream beats (`s_axis_tx`).
+k7_tlp_to_axis64(words: [int]) -> [K7Axis64Beat] | K7TlpErr {
+    if words.len == 0 { #invalidAxisStream } else {
+        n_beats = (words.len + 1) / 2;
+        res = loop b {
+            initial .out: [K7Axis64Beat] = [];
+            initial .bad = false;
+            while b < n_beats && !bad;
+            idx = b * 2;
+            lo = words[idx];
+            has_hi = idx + 1 < words.len;
+            hi = if has_hi { words[idx + 1] } else { 0 };
+            if !k7_tlp_is_u32(lo) || !k7_tlp_is_u32(hi) {
+                bad' = true;
+            } else {
+                out' = out.push(K7Axis64Beat(dw_lo: lo, dw_hi: hi, keep_hi: has_hi, tlast: b + 1 == n_beats));
+            }
+        };
+        if res.bad { #invalidWord } else { res.out }
+    }
+}
+
+/// Unpacks 64-bit Kintex-7 `PCIE_2_1` AXI4-Stream beats (`m_axis_rx`) back into TLP DWs.
+k7_axis64_to_tlp(beats: [K7Axis64Beat]) -> [int] | K7TlpErr {
+    if beats.len == 0 { #invalidAxisStream } else {
+        res = loop i {
+            initial .out: [int] = [];
+            initial .err: K7TlpErr | #ok = #ok;
+            while i < beats.len && err == #ok;
+            bt = beats[i];
+            is_last = i + 1 == beats.len;
+            if !k7_tlp_is_u32(bt.dw_lo) || !k7_tlp_is_u32(bt.dw_hi) {
+                err' = #invalidWord;
+            } else if is_last != bt.tlast {
+                err' = #invalidAxisStream;
+            } else if !is_last && !bt.keep_hi {
+                err' = #invalidAxisStream;
+            } else {
+                o1 = out.push(bt.dw_lo);
+                out' = if bt.keep_hi { o1.push(bt.dw_hi) } else { o1 };
+            }
+        };
+        match res.err { (e is K7TlpErr) -> e, #ok -> res.out }
+    }
+}
+
+/// Constructs a Flow Control credit pool (`0` advertises infinite credits per PCIe 2.1 `InitFC`).
+k7_fc_make_pool(hdr_limit: int, data_limit: int) -> K7FcPool | K7TlpErr {
+    if hdr_limit < 0
+        || hdr_limit >= K7_PCIE_FC_HDR_MOD
+        || data_limit < 0
+        || data_limit >= K7_PCIE_FC_DATA_MOD { #invalidCreditUpdate } else {
+        K7FcPool(
+            hdr_consumed: 0,
+            hdr_limit:,
+            hdr_inf: hdr_limit == 0,
+            data_consumed: 0,
+            data_limit:,
+            data_inf: data_limit == 0,
+        )
+    }
+}
+
+/// Returns default Xilinx Kintex-7 `PCIE_2_1` (PG054) VC0 Flow Control credit state for [width].
+k7_fc_default_state(width: K7PcieLinkWidth) -> K7FcState {
+    data_lim = match width { #x1 -> 154, #x2 -> 154, #x4 -> 308, #x8 -> 436 };
+    p = K7FcPool(
+        hdr_consumed: 0,
+        hdr_limit: 32,
+        hdr_inf: false,
+        data_consumed: 0,
+        data_limit: data_lim,
+        data_inf: false,
+    );
+    np = K7FcPool(
+        hdr_consumed: 0,
+        hdr_limit: 32,
+        hdr_inf: false,
+        data_consumed: 0,
+        data_limit: 32,
+        data_inf: false,
+    );
+    cpl = K7FcPool(
+        hdr_consumed: 0,
+        hdr_limit: 36,
+        hdr_inf: false,
+        data_consumed: 0,
+        data_limit: data_lim,
+        data_inf: false,
+    );
+    K7FcState(posted: p, non_posted: np, completion: cpl, tx_packets: 0, tx_dws: 0, stall_count: 0)
+}
+
+local mod_avail(limit: int, consumed: int, mod_n: int, half_n: int) -> int {
+    diff = bitAnd(limit - consumed + mod_n, mod_n - 1);
+    if diff >= half_n { 0 } else { diff }
+}
+
+/// Returns remaining header credits in [pool] (`-1` if infinite).
+k7_fc_hdr_avail(pool: K7FcPool) -> int = if pool.hdr_inf { -1 } else {
+    mod_avail(pool.hdr_limit, pool.hdr_consumed, K7_PCIE_FC_HDR_MOD, K7_PCIE_FC_HDR_HALF)
+};
+
+/// Returns remaining 16-byte data credits in [pool] (`-1` if infinite).
+k7_fc_data_avail(pool: K7FcPool) -> int = if pool.data_inf { -1 } else {
+    mod_avail(pool.data_limit, pool.data_consumed, K7_PCIE_FC_DATA_MOD, K7_PCIE_FC_DATA_HALF)
+};
+
+local pool_for_ch(st: K7FcState, ch: K7FcChannel) -> K7FcPool = match ch {
+    #posted -> st.posted,
+    #nonPosted -> st.non_posted,
+    #completion -> st.completion,
+};
+
+local pool_has_credits(p: K7FcPool, need_d: int) -> bool {
+    h_ok = p.hdr_inf || k7_fc_hdr_avail(p) >= 1;
+    d_ok = need_d == 0 || p.data_inf || k7_fc_data_avail(p) >= need_d;
+    h_ok && d_ok
+}
+
+/// Returns `true` iff [st] has sufficient VC0 header and data credits to transmit [hdr].
+k7_fc_can_send(st: K7FcState, hdr: K7TlpHeader) -> bool {
+    p = pool_for_ch(st, k7_tlp_fc_channel(hdr.kind));
+    pool_has_credits(p, k7_tlp_data_credits(hdr.kind, hdr.length_dw))
+}
+
+/// Consumes VC0 header and data credits for [hdr] using modular 8-bit/12-bit counters.
+k7_fc_consume(st: K7FcState, hdr: K7TlpHeader) -> K7FcState | K7TlpErr {
+    ch = k7_tlp_fc_channel(hdr.kind);
+    need_d = k7_tlp_data_credits(hdr.kind, hdr.length_dw);
+    p = pool_for_ch(st, ch);
+    if !pool_has_credits(p, need_d) { #insufficientCredits } else {
+        p2 = K7FcPool(
+            hdr_consumed: if p.hdr_inf { p.hdr_consumed } else {
+                bitAnd(p.hdr_consumed + 1, K7_PCIE_FC_HDR_MOD - 1)
+            },
+            hdr_limit: p.hdr_limit,
+            hdr_inf: p.hdr_inf,
+            data_consumed: if p.data_inf || need_d == 0 { p.data_consumed } else {
+                bitAnd(p.data_consumed + need_d, K7_PCIE_FC_DATA_MOD - 1)
+            },
+            data_limit: p.data_limit,
+            data_inf: p.data_inf,
+        );
+        dws = if k7_tlp_has_data(hdr.kind) { hdr.length_dw } else { 0 };
+        K7FcState(
+            posted: if ch == #posted { p2 } else { st.posted },
+            non_posted: if ch == #nonPosted { p2 } else { st.non_posted },
+            completion: if ch == #completion { p2 } else { st.completion },
+            tx_packets: st.tx_packets + 1,
+            tx_dws: st.tx_dws + dws,
+            stall_count: st.stall_count,
+        )
+    }
+}
+
+/// Applies an `UpdateFC` DLLP credit limit advance to channel [ch], rejecting backwards wraps.
+k7_fc_update_limit(st: K7FcState, ch: K7FcChannel, new_hdr_lim: int, new_data_lim: int) -> K7FcState
+    | K7TlpErr {
+    if new_hdr_lim < 0
+        || new_hdr_lim >= K7_PCIE_FC_HDR_MOD
+        || new_data_lim < 0
+        || new_data_lim >= K7_PCIE_FC_DATA_MOD { #invalidCreditUpdate } else {
+        p = pool_for_ch(st, ch);
+        h_adv = bitAnd(new_hdr_lim - p.hdr_limit + K7_PCIE_FC_HDR_MOD, K7_PCIE_FC_HDR_MOD - 1);
+        d_adv = bitAnd(new_data_lim - p.data_limit + K7_PCIE_FC_DATA_MOD, K7_PCIE_FC_DATA_MOD - 1);
+        h_bad = !p.hdr_inf && h_adv >= K7_PCIE_FC_HDR_HALF;
+        d_bad = !p.data_inf && d_adv >= K7_PCIE_FC_DATA_HALF;
+        if h_bad || d_bad { #invalidCreditUpdate } else {
+            p2 = K7FcPool(
+                hdr_consumed: p.hdr_consumed,
+                hdr_limit: if p.hdr_inf { 0 } else { new_hdr_lim },
+                hdr_inf: p.hdr_inf,
+                data_consumed: p.data_consumed,
+                data_limit: if p.data_inf { 0 } else { new_data_lim },
+                data_inf: p.data_inf,
+            );
+            K7FcState(
+                posted: if ch == #posted { p2 } else { st.posted },
+                non_posted: if ch == #nonPosted { p2 } else { st.non_posted },
+                completion: if ch == #completion { p2 } else { st.completion },
+                tx_packets: st.tx_packets,
+                tx_dws: st.tx_dws,
+                stall_count: st.stall_count,
+            )
+        }
+    }
+}
