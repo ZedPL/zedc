@@ -1,0 +1,393 @@
+//! Pure-Zed (`PortCaps = []`) POSIX `patch` unified-diff (`@@ -a,b +c,d @@`) hunk parser, context matcher
+//! with fuzz and offset search, and reverse-apply (`-R`) engine
+//! (`zed/lib/coreutils/patch_unified_apply.zed`).
+
+PortCaps = [];
+
+import coreutils.patch_unified_apply_helpers.{
+    HunkLine,
+    HunkLineKind,
+    PatchApplyErr,
+    UnifiedHunk,
+    UnifiedPatch,
+    pua_abs,
+    pua_hk_at,
+    pua_hl_at,
+    pua_join_lines,
+    pua_lines_match,
+    pua_max,
+    pua_min,
+    pua_parse_hunk_header,
+    pua_parse_uint_exact,
+    pua_parse_unified_patch,
+    pua_s_at,
+    pua_slc_str,
+    pua_split_lines,
+    pua_starts_with,
+    pua_strip_path_prefix,
+};
+
+local MAX_FUZZ_LIMIT = 64;
+
+local MAX_OFFSET_LIMIT = 1000000;
+
+/// Configuration for POSIX unified-diff `patch` application (`-R`, `-F`, `-p`, `-l`, `--dry-run`).
+struct PatchApplyConfig {
+    reverse: bool = false,
+    max_fuzz: int = 2,
+    max_offset: int = 10000,
+    strip_prefix: int = 0,
+    ignore_whitespace: bool = false,
+    dry_run: bool = false,
+    allow_partial: bool = false,
+    detect_reversed: bool = true,
+    max_hunks: int = 4096,
+}
+
+/// Per-hunk matching and application record returned inside [PatchApplyResult].
+struct HunkApplyReport {
+    hunk_index: int = 0,
+    matched_line: int = 0,
+    offset: int = 0,
+    fuzz: int = 0,
+    applied: bool = false,
+}
+
+/// Result of applying a parsed or raw unified diff patch to a source document.
+struct PatchApplyResult {
+    output: Utf8String = "",
+    old_path: Utf8String = "",
+    new_path: Utf8String = "",
+    hunks_applied: int = 0,
+    hunks_rejected: int = 0,
+    max_fuzz_used: int = 0,
+    max_offset_used: int = 0,
+    reports: [HunkApplyReport] = [],
+    rejected_hunks: [UnifiedHunk] = [],
+}
+
+/// Result of searching a document for the best fuzz/offset match of a single hunk.
+struct HunkMatchHit { found: bool = false, pos: int = 0, offset: int = 0, fuzz: int = 0 }
+
+local struct ApplyLoopSt {
+    doc: [Utf8String] = [],
+    nl: bool = true,
+    min_p: int = 0,
+    delta: int = 0,
+    applied: int = 0,
+    rejected: int = 0,
+    max_fz: int = 0,
+    max_off: int = 0,
+    reps: [HunkApplyReport] = [],
+    rejs: [UnifiedHunk] = [],
+    err: PatchApplyErr | #ok = #ok,
+}
+
+/// Strips [strip_count] leading slash-delimited path components (POSIX `patch -p N`).
+strip_path_prefix(path: Utf8String, strip_count: int) -> Utf8String = pua_strip_path_prefix(
+    path,
+    strip_count,
+);
+
+/// Parses a single POSIX unified diff hunk header (`@@ -a[,b] +c[,d] @@[ heading]`).
+parse_hunk_header(line: Utf8String) -> UnifiedHunk | PatchApplyErr = pua_parse_hunk_header(line);
+
+/// Parses a POSIX unified diff patch into file headers and validated [UnifiedHunk] entries.
+parse_unified_patch(patch_text: Utf8String, max_hunks: int) -> UnifiedPatch
+    | PatchApplyErr = pua_parse_unified_patch(patch_text, max_hunks);
+
+/// Reverses a single unified diff hunk for POSIX `patch -R` (swapping old/new ranges and `-`/`+`).
+reverse_hunk(hunk: UnifiedHunk) -> UnifiedHunk {
+    rev_lines = loop i {
+        initial .out: [HunkLine] = [];
+        while i < hunk.lines.len;
+        hl = pua_hl_at(hunk.lines, i);
+        nk = match hl.kind { #ctx -> #ctx, #del -> #add, #add -> #del };
+        out' = out.push(hl with { kind = nk });
+    }.out;
+    UnifiedHunk(
+        old_start: hunk.new_start,
+        old_count: hunk.new_count,
+        new_start: hunk.old_start,
+        new_count: hunk.old_count,
+        heading: hunk.heading,
+        lines: rev_lines,
+    )
+}
+
+/// Reverses an entire [UnifiedPatch] for POSIX `patch -R` (exact involution).
+reverse_patch(patch: UnifiedPatch) -> UnifiedPatch {
+    rev_hunks = loop i {
+        initial .out: [UnifiedHunk] = [];
+        while i < patch.hunks.len;
+        out' = out.push(reverse_hunk(pua_hk_at(patch.hunks, i)));
+    }.out;
+    UnifiedPatch(old_path: patch.new_path, new_path: patch.old_path, hunks: rev_hunks)
+}
+
+local count_edge_ctx(lines: [HunkLine]) -> (int, int) {
+    lead = loop {
+        initial .i = 0;
+        while i < lines.len && pua_hl_at(lines, i).kind == #ctx;
+        i' = i + 1;
+    }.i;
+    trail = loop {
+        initial .k = 0;
+        while k < lines.len - lead && pua_hl_at(lines, lines.len - 1 - k).kind == #ctx;
+        k' = k + 1;
+    }.k;
+    (lead, trail)
+}
+
+local fuzz_bounds(hunk: UnifiedHunk, fuzz: int) -> (int, int, bool) {
+    (lead, trail) = count_edge_ctx(hunk.lines);
+    tl = pua_min(fuzz, lead);
+    tr = pua_min(fuzz, trail);
+    if fuzz > 0 && tl == 0 && tr == 0 { (0, 0, false) } else if hunk.old_count > 0
+        && hunk.old_count - tl - tr <= 0 { (0, 0, false) } else { (tl, tr, true) }
+}
+
+/// Checks whether [hunk] matches [doc_lines] at 0-based anchor [pos] under [fuzz] and [ignore_ws].
+match_hunk_at(
+    doc_lines: [Utf8String],
+    hunk: UnifiedHunk,
+    pos: int,
+    fuzz: int,
+    ignore_ws: bool,
+) -> bool = if fuzz < 0 { false } else {
+    (tl, tr, ok_f) = fuzz_bounds(hunk, fuzz);
+    eff_start = pos + tl;
+    eff_old = hunk.old_count - tl - tr;
+    if !ok_f || eff_start < 0 || eff_start + eff_old > doc_lines.len { false } else {
+        hi = hunk.lines.len - tr;
+        loop {
+            initial .i = tl;
+            initial .di = eff_start;
+            initial .ok = true;
+            while i < hi && ok;
+            hl = pua_hl_at(hunk.lines, i);
+            (i', di', ok') = match hl.kind {
+                #add -> (i + 1, di, true),
+                #ctx -> (i + 1, di + 1, pua_lines_match(pua_s_at(doc_lines, di), hl.text, ignore_ws)),
+                #del -> (i + 1, di + 1, pua_lines_match(pua_s_at(doc_lines, di), hl.text, ignore_ws)),
+            };
+        }.ok
+    }
+};
+
+/// Searches [doc_lines] for the minimum-fuzz, minimum-offset match of [hunk] at or after [min_pos].
+find_hunk_match(
+    doc_lines: [Utf8String],
+    hunk: UnifiedHunk,
+    expected_pos: int,
+    min_pos: int,
+    cfg: PatchApplyConfig,
+) -> HunkMatchHit = loop {
+    initial .fz = 0;
+    initial .hit = HunkMatchHit();
+    while fz <= cfg.max_fuzz && !hit.found;
+    (tl, tr, ok_f) = fuzz_bounds(hunk, fz);
+    found_d = if !ok_f { HunkMatchHit() } else {
+        eff_old = hunk.old_count - tl - tr;
+        loop {
+            initial .d = 0;
+            initial .res = HunkMatchHit();
+            while d <= cfg.max_offset && !res.found;
+            p_plus = expected_pos + d;
+            ok_p = p_plus + tl >= min_pos
+                && p_plus + tl + eff_old <= doc_lines.len
+                && match_hunk_at(doc_lines, hunk, p_plus, fz, cfg.ignore_whitespace);
+            p_minus = expected_pos - d;
+            ok_m = d > 0
+                && !ok_p
+                && p_minus + tl >= min_pos
+                && p_minus + tl + eff_old <= doc_lines.len
+                && match_hunk_at(doc_lines, hunk, p_minus, fz, cfg.ignore_whitespace);
+            (d', res') = if ok_p {
+                (d, HunkMatchHit(found: true, pos: p_plus, offset: d, fuzz: fz))
+            } else if ok_m { (d, HunkMatchHit(found: true, pos: p_minus, offset: -d, fuzz: fz)) } else {
+                (d + 1, res)
+            };
+        }.res
+    };
+    (fz', hit') = (fz + 1, found_d);
+}.hit;
+
+local splice_hunk(doc_lines: [Utf8String], has_nl: bool, hunk: UnifiedHunk, hit: HunkMatchHit) -> (
+    [Utf8String],
+    bool,
+    int,
+    int,
+) {
+    (tl, tr, _) = fuzz_bounds(hunk, hit.fuzz);
+    eff_start = hit.pos + tl;
+    eff_old = hunk.old_count - tl - tr;
+    eff_end = eff_start + eff_old;
+    prefix = loop i {
+        initial .out: [Utf8String] = [];
+        while i < eff_start;
+        out' = out.push(pua_s_at(doc_lines, i));
+    }.out;
+    hi = hunk.lines.len - tr;
+    mid_st = loop {
+        initial .i = tl;
+        initial .di = eff_start;
+        initial .out = prefix;
+        initial .last_no_nl = false;
+        initial .emitted = 0;
+        while i < hi;
+        hl = pua_hl_at(hunk.lines, i);
+        (i', di', out', last_no_nl', emitted') = match hl.kind {
+            #ctx -> (i + 1, di + 1, out.push(pua_s_at(doc_lines, di)), hl.no_nl, emitted + 1),
+            #del -> (i + 1, di + 1, out, last_no_nl, emitted),
+            #add -> (i + 1, di, out.push(hl.text), hl.no_nl, emitted + 1),
+        };
+    };
+    full = loop {
+        initial .i = eff_end;
+        initial .out = mid_st.out;
+        while i < doc_lines.len;
+        (i', out') = (i + 1, out.push(pua_s_at(doc_lines, i)));
+    }.out;
+    next_nl = if full.len == 0 { true } else if eff_end == doc_lines.len && tr == 0 && mid_st.emitted > 0 {
+        !mid_st.last_no_nl
+    } else { has_nl };
+    (full, next_nl, eff_start + mid_st.emitted, mid_st.emitted - eff_old)
+}
+
+local validate_config(cfg: PatchApplyConfig) -> bool = cfg.max_fuzz >= 0
+    && cfg.max_fuzz <= MAX_FUZZ_LIMIT
+    && cfg.max_offset >= 0
+    && cfg.max_offset <= MAX_OFFSET_LIMIT
+    && cfg.strip_prefix >= 0
+    && cfg.max_hunks >= 1;
+
+local expected_anchor(hunk: UnifiedHunk, cum_delta: int) -> int = if hunk.old_count == 0 {
+    pua_max(0, hunk.old_start + cum_delta)
+} else { pua_max(0, hunk.old_start - 1 + cum_delta) };
+
+local apply_one_hunk(st: ApplyLoopSt, idx: int, hk: UnifiedHunk, cfg: PatchApplyConfig) -> ApplyLoopSt {
+    exp = expected_anchor(hk, st.delta);
+    hit = find_hunk_match(st.doc, hk, exp, st.min_p, cfg);
+    if hit.found {
+        (ndoc, nnl, nmin, dlt) = splice_hunk(st.doc, st.nl, hk, hit);
+        rep = HunkApplyReport(
+            hunk_index: idx,
+            matched_line: hit.pos + 1,
+            offset: hit.offset,
+            fuzz: hit.fuzz,
+            applied: true,
+        );
+        st with {
+            doc = ndoc,
+            nl = nnl,
+            min_p = nmin,
+            delta = st.delta + dlt,
+            applied = st.applied + 1,
+            max_fz = pua_max(st.max_fz, hit.fuzz),
+            max_off = pua_max(st.max_off, pua_abs(hit.offset)),
+            reps = st.reps.push(rep),
+        }
+    } else if cfg.allow_partial {
+        rep = HunkApplyReport(hunk_index: idx, matched_line: 0, offset: 0, fuzz: 0, applied: false);
+        st with { rejected = st.rejected + 1, reps = st.reps.push(rep), rejs = st.rejs.push(hk) }
+    } else {
+        rev_hk = reverse_hunk(hk);
+        rev_cfg = cfg with { max_fuzz = 0 };
+        rev_hit = if cfg.detect_reversed {
+            find_hunk_match(st.doc, rev_hk, expected_anchor(rev_hk, st.delta), st.min_p, rev_cfg)
+        } else { HunkMatchHit() };
+        st with { err = if rev_hit.found { #alreadyApplied } else { #hunkRejected } }
+    }
+}
+
+/// Applies a parsed [UnifiedPatch] to [source] with fuzz/offset matching and optional `-R` reversal.
+apply_parsed_patch(source: Utf8String, patch: UnifiedPatch, cfg: PatchApplyConfig) -> PatchApplyResult
+    | PatchApplyErr = if !validate_config(cfg) { #invalidConfig } else if patch.hunks.len == 0 {
+    #emptyPatch
+} else {
+    eff_patch = if cfg.reverse { reverse_patch(patch) } else { patch };
+    (doc0, nl0) = pua_split_lines(source);
+    fin = loop {
+        initial .idx = 0;
+        initial .st = ApplyLoopSt(doc: doc0, nl: nl0);
+        while idx < eff_patch.hunks.len && st.err == #ok;
+        (idx', st') = (idx + 1, apply_one_hunk(st, idx, pua_hk_at(eff_patch.hunks, idx), cfg));
+    }.st;
+    match fin.err {
+        #ok -> PatchApplyResult(
+            output: if cfg.dry_run { source } else { pua_join_lines(fin.doc, fin.nl) },
+            old_path: pua_strip_path_prefix(eff_patch.old_path, cfg.strip_prefix),
+            new_path: pua_strip_path_prefix(eff_patch.new_path, cfg.strip_prefix),
+            hunks_applied: fin.applied,
+            hunks_rejected: fin.rejected,
+            max_fuzz_used: fin.max_fz,
+            max_offset_used: fin.max_off,
+            reports: fin.reps,
+            rejected_hunks: fin.rejs,
+        ),
+        e -> e,
+    }
+};
+
+/// Parses [patch_text] and applies it to [source] using [cfg].
+apply_unified_patch(source: Utf8String, patch_text: Utf8String, cfg: PatchApplyConfig) -> PatchApplyResult
+    | PatchApplyErr = if !validate_config(cfg) { #invalidConfig } else {
+    match pua_parse_unified_patch(patch_text, cfg.max_hunks) {
+        #invalidOption -> #invalidOption,
+        #invalidConfig -> #invalidConfig,
+        #emptyPatch -> #emptyPatch,
+        #malformedHeader -> #malformedHeader,
+        #invalidRange -> #invalidRange,
+        #malformedHunkLine -> #malformedHunkLine,
+        #hunkCountMismatch -> #hunkCountMismatch,
+        #tooManyHunks -> #tooManyHunks,
+        #hunkRejected -> #hunkRejected,
+        #alreadyApplied -> #alreadyApplied,
+        parsed -> apply_parsed_patch(source, parsed, cfg),
+    }
+};
+
+local parse_opt_int(args: [Utf8String], i: int, inline: Utf8String) -> (int, int, bool) = if inline != "" {
+    (v, ok) = pua_parse_uint_exact(inline);
+    (v, i + 1, ok)
+} else if i + 1 >= args.len { (0, i, false) } else {
+    (v, ok) = pua_parse_uint_exact(pua_s_at(args, i + 1));
+    (v, i + 2, ok)
+};
+
+/// Parses POSIX `patch` CLI flags (`-R`, `-F`, `-p`, `-l`, `--dry-run`, `--partial`).
+patch_parse_args(args: [Utf8String]) -> PatchApplyConfig | PatchApplyErr {
+    st = loop {
+        initial .i = 0;
+        initial .cfg = PatchApplyConfig();
+        initial .ok = true;
+        while i < args.len && ok;
+        a = pua_s_at(args, i);
+        ab = a.bytes();
+        (i', cfg', ok') = if a == "-R" || a == "--reverse" {
+            (i + 1, cfg with { reverse = true }, true)
+        } else if a == "-l" || a == "--ignore-whitespace" {
+            (i + 1, cfg with { ignore_whitespace = true }, true)
+        } else if a == "--dry-run" { (i + 1, cfg with { dry_run = true }, true) } else if a == "--partial" {
+            (i + 1, cfg with { allow_partial = true }, true)
+        } else if a == "--no-detect-reversed" {
+            (i + 1, cfg with { detect_reversed = false }, true)
+        } else if pua_starts_with(ab, "-F".bytes()) {
+            (v, ni, vok) = parse_opt_int(args, i, pua_slc_str(ab, 2, ab.len));
+            if vok && v <= MAX_FUZZ_LIMIT { (ni, cfg with { max_fuzz = v }, true) } else { (i, cfg, false) }
+        } else if pua_starts_with(ab, "--fuzz=".bytes()) {
+            (v, vok) = pua_parse_uint_exact(pua_slc_str(ab, 7, ab.len));
+            if vok && v <= MAX_FUZZ_LIMIT { (i + 1, cfg with { max_fuzz = v }, true) } else {
+                (i, cfg, false)
+            }
+        } else if pua_starts_with(ab, "-p".bytes()) {
+            (v, ni, vok) = parse_opt_int(args, i, pua_slc_str(ab, 2, ab.len));
+            if vok { (ni, cfg with { strip_prefix = v }, true) } else { (i, cfg, false) }
+        } else if pua_starts_with(ab, "--strip=".bytes()) {
+            (v, vok) = pua_parse_uint_exact(pua_slc_str(ab, 8, ab.len));
+            if vok { (i + 1, cfg with { strip_prefix = v }, true) } else { (i, cfg, false) }
+        } else { (i, cfg, false) };
+    };
+    if st.ok { st.cfg } else { #invalidOption }
+}
