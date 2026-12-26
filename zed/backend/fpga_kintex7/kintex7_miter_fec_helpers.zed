@@ -1,0 +1,488 @@
+//! Types and deterministic conflict-budgeted pure-Zed incremental CDCL SAT core for Kintex-7 post-techmap
+//! formal equivalence checking (`zed/backend/fpga_kintex7/kintex7_miter_fec_helpers.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+/// Default deterministic per-cut CDCL conflict limit.
+FEC_DEFAULT_CUT_CONFLICTS = 2000;
+
+/// Default deterministic total CDCL conflict limit across all cuts.
+FEC_DEFAULT_TOTAL_CONFLICTS = 5000;
+
+/// Default deterministic per-cut BCP propagation limit.
+FEC_DEFAULT_PROP_LIMIT = 200000;
+
+/// Sentinel for unassigned SAT variables.
+FEC_UNASSIGNED = -1;
+
+/// Sentinel for decision variables (no antecedent clause).
+FEC_NO_REASON = -1;
+
+/// Deterministic integer VSIDS rescaling threshold.
+local FEC_VSIDS_RESCALE = 1000000;
+
+/// Final verdict returned by post-techmap formal equivalence checking.
+type FecVerdict = #provedEquiv | #counterexample([int]) | #budgetExhausted(int);
+
+/// Internal status returned by the bounded CDCL SAT solver.
+type SatStatus = #sat([int]) | #unsat | #budgetHit;
+
+/// Xilinx 7-series `LUT6` primitive (`init_lo` holds entries `0..31`, `init_hi` holds `32..63`).
+struct K7Lut6 { init_lo: int, init_hi: int, inputs: [int] }
+
+/// Xilinx 7-series `CARRY4` fast carry-chain primitive (`ci < 0` selects `cyinit`).
+struct K7Carry4 { ci: int, cyinit: int, di: [int], s: [int] }
+
+/// Synchronous D flip-flop with clock enable `ce`, synchronous reset `r`, reset value `init_val`, and
+/// `q_ppi`.
+struct FdreCell { d: int, ce: int, r: int, init_val: int, q_ppi: int }
+
+/// Node in a source ZIR synchronous Boolean circuit.
+type ZirNode = #zConst0
+    | #zConst1
+    | #zPi(int)
+    | #zPpi(int)
+    | #zNot(int)
+    | #zAnd(int, int)
+    | #zOr(int, int)
+    | #zXor(int, int)
+    | #zMux(int, int, int)
+    | #zFdre(FdreCell);
+
+/// Cell in a technology-mapped Kintex-7 `LUT6`/`CARRY4`/`FDRE` netlist.
+type K7Cell = #kConst0
+    | #kConst1
+    | #kPi(int)
+    | #kPpi(int)
+    | #kLut6(K7Lut6)
+    | #kCarry4(K7Carry4)
+    | #kCarry4Out(int, int)
+    | #kFdre(FdreCell);
+
+/// Structural cut-point pairing a ZIR node index with a mapped Kintex-7 cell index.
+struct CutPair { cut_id: int, zir_node: int, k7_node: int }
+
+/// Source ZIR synchronous circuit with primary inputs, state PPIs, outputs, next-state regs, and don't-cares.
+struct ZirSyncCircuit {
+    num_inputs: int,
+    num_regs: int,
+    nodes: [ZirNode],
+    outputs: [int],
+    next_regs: [int],
+    domain_clauses: [[int]],
+}
+
+/// Technology-mapped Kintex-7 synchronous netlist.
+struct K7MappedNetlist { num_inputs: int, num_regs: int, cells: [K7Cell], outputs: [int], next_regs: [int] }
+
+/// Deterministic conflict and propagation budgets for bounded-CDCL FEC.
+struct FecConfig { cut_conflict_limit: int, total_conflict_limit: int, prop_limit: int }
+
+/// Full diagnostic report returned by [fec_verify_miter_report].
+struct FecReport {
+    verdict: FecVerdict,
+    cuts_proved: int,
+    total_conflicts: int,
+    total_propagations: int,
+    learned_clauses: int,
+}
+
+/// Outcome returned by [cdcl_solve].
+struct CdclOutcome { status: SatStatus, conflicts: int, propagations: int, learned: int }
+
+/// Internal mutable state of the bounded 2-watched-literal CDCL SAT solver.
+local struct CdclState {
+    num_vars: int,
+    clauses: [[int]],
+    watches: [[int]],
+    vals: [int],
+    levels: [int],
+    reasons: [int],
+    trail: [int],
+    trail_lim: [int],
+    qhead: int,
+    activity: [int],
+    conflicts: int,
+    propagations: int,
+    learned: int,
+    ok: bool,
+}
+
+/// Result of 1-UIP conflict analysis.
+local struct AnalyzeRes { st: CdclState, learnt: [int], bt_level: int }
+
+/// Allocates an integer array of length `n` filled with `v`.
+fec_fill_int(n: int, v: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out*.push(v);
+}.out;
+
+/// Safe integer array set with explicit bounds guard.
+fec_set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len { xs.set(idx, val) } else {
+    xs
+};
+
+/// Safe nested array set with explicit bounds guard.
+local set_list(xs: [[int]], idx: int, val: [int]) -> [[int]] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, val)
+} else { xs };
+
+/// Converts a 1-based signed DIMACS literal into a 0-based internal literal (`2*v + sign`).
+local dimacs_to_lit(d: int) -> int = if d > 0 { shl(d - 1, 1) } else { shl(-d - 1, 1) + 1 };
+
+/// Evaluates an internal literal under `vals` (`1` = true, `0` = false, `-1` = unassigned).
+local lit_val(vals: [int], lit: int) -> int {
+    v = shr(lit, 1);
+    if v < 0 || v >= vals.len { FEC_UNASSIGNED } else {
+        av = vals[v];
+        if av == FEC_UNASSIGNED { FEC_UNASSIGNED } else { bitXor(av, bitAnd(lit, 1)) }
+    }
+}
+
+/// Enqueues `lit` as true with antecedent `reason`; sets `ok = false` on immediate contradiction.
+local enqueue(st: CdclState, lit: int, reason: int) -> CdclState {
+    lv = lit_val(st.vals, lit);
+    if lv == 1 { st } else if lv == 0 { st with { ok = false } } else {
+        v = shr(lit, 1);
+        asgn = bitXor(1, bitAnd(lit, 1));
+        st with {
+            vals = fec_set_int(st.vals, v, asgn),
+            levels = fec_set_int(st.levels, v, st.trail_lim.len),
+            reasons = fec_set_int(st.reasons, v, reason),
+            trail = st.trail.push(lit),
+        }
+    }
+}
+
+/// Appends clause index `ci` to `watches[wlit]`.
+local add_watch(watches: [[int]], wlit: int, ci: int) -> [[int]] = if wlit >= 0 && wlit < watches.len {
+    set_list(watches, wlit, watches[wlit].push(ci))
+} else { watches };
+
+/// Adds a converted internal clause to `st`, enqueuing units and registering 2-watched literals.
+local add_internal_clause(st: CdclState, cl: [int]) -> CdclState = if !st.ok { st } else if cl.len == 0 {
+    st with { ok = false }
+} else if cl.len == 1 { enqueue(st, cl[0], FEC_NO_REASON) } else {
+    ci = st.clauses.len;
+    w0 = add_watch(st.watches, bitXor(cl[0], 1), ci);
+    w1 = add_watch(w0, bitXor(cl[1], 1), ci);
+    st with { clauses = st.clauses.push(cl), watches = w1 }
+};
+
+/// Initializes [CdclState] from 1-based DIMACS clauses.
+local init_cdcl(num_vars: int, dimacs: [[int]]) -> CdclState {
+    n = if num_vars < 0 { 0 } else { num_vars };
+    ws0 = loop i {
+        initial .out: [[int]] = [];
+        while i < shl(n, 1);
+        out*.push([]);
+    }.out;
+    st0 = CdclState(
+        num_vars: n,
+        clauses: [],
+        watches: ws0,
+        vals: fec_fill_int(n, FEC_UNASSIGNED),
+        levels: fec_fill_int(n, 0),
+        reasons: fec_fill_int(n, FEC_NO_REASON),
+        trail: [],
+        trail_lim: [],
+        qhead: 0,
+        activity: fec_fill_int(n, 1),
+        conflicts: 0,
+        propagations: 0,
+        learned: 0,
+        ok: true,
+    );
+    loop i {
+        initial .st = st0;
+        while st.ok && i < dimacs.len;
+        raw = dimacs[i];
+        cl = loop j {
+            initial .out: [int] = [];
+            while j < raw.len;
+            d = raw[j];
+            if d != 0 {
+                l = dimacs_to_lit(d);
+                if shr(l, 1) < n { out*.push(l) }
+            }
+        }.out;
+        st' = add_internal_clause(st, cl);
+    }.st
+}
+
+/// Processes one watched clause `ci` when `false_lit` becomes false.
+local step_watch(st: CdclState, ci: int, false_lit: int, new_w: [int]) -> (CdclState, [int], int) {
+    c0 = st.clauses[ci];
+    cl = if c0[0] == false_lit { fec_set_int(fec_set_int(c0, 0, c0[1]), 1, false_lit) } else { c0 };
+    first_lit = cl[0];
+    if lit_val(st.vals, first_lit) == 1 {
+        (st with { clauses = set_list(st.clauses, ci, cl) }, new_w.push(ci), -1)
+    } else {
+        rk = loop k {
+            initial .found = -1;
+            while found < 0 && k + 2 < cl.len;
+            if lit_val(st.vals, cl[k + 2]) != 0 {
+                found' = k + 2;
+            }
+        }.found;
+        if rk >= 2 {
+            repl = cl[rk];
+            cl2 = fec_set_int(fec_set_int(cl, 1, repl), rk, false_lit);
+            st1 = st with {
+                clauses = set_list(st.clauses, ci, cl2),
+                watches = add_watch(st.watches, bitXor(repl, 1), ci),
+            };
+            (st1, new_w, -1)
+        } else {
+            st1 = st with { clauses = set_list(st.clauses, ci, cl) };
+            nw = new_w.push(ci);
+            if lit_val(st1.vals, first_lit) == 0 { (st1, nw, ci) } else {
+                (enqueue(st1, first_lit, ci), nw, -1)
+            }
+        }
+    }
+}
+
+/// Runs deterministic 2-watched-literal BCP up to `prop_limit`. Returns `(st, conflict_ci, hit_budget)`.
+local cdcl_bcp(st0: CdclState, prop_limit: int) -> (CdclState, int, bool) {
+    res = loop {
+        initial .st = st0;
+        initial .confl = -1;
+        initial .budget = false;
+        while confl < 0 && !budget && st.qhead < st.trail.len;
+        if st.propagations >= prop_limit {
+            budget' = true;
+        } else {
+            p = st.trail[st.qhead];
+            false_lit = bitXor(p, 1);
+            ws = st.watches[p];
+            st_a = st with {
+                qhead = st.qhead + 1,
+                propagations = st.propagations + 1,
+                watches = set_list(st.watches, p, []),
+            };
+            wres = loop wi {
+                initial .ws_st = st_a;
+                initial .nw: [int] = [];
+                initial .c_hit = -1;
+                while wi < ws.len;
+                ci = ws[wi];
+                if c_hit >= 0 { nw*.push(ci) } else {
+                    (s_next, nw_next, cf) = step_watch(ws_st, ci, false_lit, nw);
+                    ws_st' = s_next;
+                    nw' = nw_next;
+                    c_hit' = cf;
+                }
+            };
+            st' = wres.ws_st with { watches = set_list(wres.ws_st.watches, p, wres.nw) };
+            confl' = wres.c_hit;
+        }
+    };
+    (res.st, res.confl, res.budget)
+}
+
+/// Bumps deterministic integer VSIDS activity for variable `v`, halving all scores on overflow.
+local bump_activity(act: [int], v: int) -> [int] = if v < 0 || v >= act.len { act } else {
+    nv = act[v] + 1;
+    a1 = fec_set_int(act, v, nv);
+    if nv < FEC_VSIDS_RESCALE { a1 } else {
+        loop i {
+            initial .out: [int] = [];
+            while i < a1.len;
+            h = shr(a1[i], 1);
+            out*.push(if h < 1 { 1 } else { h });
+        }.out
+    }
+};
+
+/// Performs 1-UIP conflict analysis on conflict clause `confl_ci`.
+local cdcl_analyze(st0: CdclState, confl_ci: int) -> AnalyzeRes {
+    dl = st0.trail_lim.len;
+    r = loop {
+        initial .st = st0;
+        initial .seen = fec_fill_int(st0.num_vars, 0);
+        initial .learnt: [int] = [0];
+        initial .path_c = 0;
+        initial .bt_lvl = 0;
+        initial .t_idx = st0.trail.len - 1;
+        initial .cur_ci = confl_ci;
+        initial .p_lit = -1;
+        initial .done = false;
+        while !done;
+        cl = st.clauses[cur_ci];
+        scan = loop j {
+            initial .s_act = st.activity;
+            initial .s_seen = seen;
+            initial .s_learnt = learnt;
+            initial .s_pc = path_c;
+            initial .s_bt = bt_lvl;
+            while j < cl.len;
+            q = cl[j];
+            if q != p_lit {
+                v = shr(q, 1);
+                lvl = st.levels[v];
+                if s_seen[v] == 0 && lvl > 0 {
+                    s_seen' = fec_set_int(s_seen, v, 1);
+                    s_act' = bump_activity(s_act, v);
+                    if lvl >= dl {
+                        s_pc' = s_pc + 1;
+                    } else {
+                        s_learnt*.push(q);
+                        if lvl > s_bt {
+                            s_bt' = lvl;
+                        }
+                    }
+                }
+            }
+        };
+        st1 = st with { activity = scan.s_act };
+        next_i = loop {
+            initial .k = t_idx;
+            while k > 0 && scan.s_seen[shr(st1.trail[k], 1)] == 0;
+            k' = k - 1;
+        }.k;
+        picked = st1.trail[next_i];
+        pv = shr(picked, 1);
+        pc2 = scan.s_pc - 1;
+        if pc2 <= 0 {
+            learnt' = fec_set_int(scan.s_learnt, 0, bitXor(picked, 1));
+            bt_lvl' = scan.s_bt;
+            st' = st1;
+            done' = true;
+        } else {
+            st' = st1;
+            seen' = fec_set_int(scan.s_seen, pv, 0);
+            learnt' = scan.s_learnt;
+            path_c' = pc2;
+            bt_lvl' = scan.s_bt;
+            t_idx' = next_i - 1;
+            cur_ci' = st1.reasons[pv];
+            p_lit' = picked;
+        }
+    };
+    AnalyzeRes(st: r.st, learnt: r.learnt, bt_level: r.bt_lvl)
+}
+
+/// Non-chronologically backjumps `st` to decision level `target_lvl`.
+local cdcl_backjump(st: CdclState, target_lvl: int) -> CdclState = if st.trail_lim.len <= target_lvl {
+    st
+} else {
+    cut = st.trail_lim[target_lvl];
+    u = loop {
+        initial .vals = st.vals;
+        initial .lvls = st.levels;
+        initial .rsns = st.reasons;
+        initial .i = st.trail.len;
+        while i > cut;
+        ni = i - 1;
+        v = shr(st.trail[ni], 1);
+        vals' = fec_set_int(vals, v, FEC_UNASSIGNED);
+        lvls' = fec_set_int(lvls, v, 0);
+        rsns' = fec_set_int(rsns, v, FEC_NO_REASON);
+        i' = ni;
+    };
+    new_trail = loop i {
+        initial .out: [int] = [];
+        while i < cut;
+        out*.push(st.trail[i]);
+    }.out;
+    new_lim = loop i {
+        initial .out: [int] = [];
+        while i < target_lvl;
+        out*.push(st.trail_lim[i]);
+    }.out;
+    st with {
+        vals = u.vals,
+        levels = u.lvls,
+        reasons = u.rsns,
+        trail = new_trail,
+        trail_lim = new_lim,
+        qhead = cut,
+    }
+};
+
+/// Installs a learned 1-UIP clause into `st`, backjumps, and enqueues the asserting literal.
+local learn_and_backjump(res: AnalyzeRes) -> CdclState {
+    st1 = cdcl_backjump(res.st, res.bt_level);
+    l0 = res.learnt;
+    if l0.len == 1 { enqueue(st1 with { learned = st1.learned + 1 }, l0[0], FEC_NO_REASON) } else {
+        max_i = loop i {
+            initial .best = 1;
+            while i + 1 < l0.len;
+            idx = i + 1;
+            if st1.levels[shr(l0[idx], 1)] == res.bt_level {
+                best' = idx;
+            }
+        }.best;
+        cl = if max_i != 1 { fec_set_int(fec_set_int(l0, 1, l0[max_i]), max_i, l0[1]) } else { l0 };
+        ci = st1.clauses.len;
+        w0 = add_watch(st1.watches, bitXor(cl[0], 1), ci);
+        w1 = add_watch(w0, bitXor(cl[1], 1), ci);
+        st2 = st1 with { clauses = st1.clauses.push(cl), watches = w1, learned = st1.learned + 1 };
+        enqueue(st2, cl[0], ci)
+    }
+}
+
+/// Deterministically selects the highest-activity unassigned variable (`-1` if all assigned).
+local pick_branch_var(st: CdclState) -> int = loop v {
+    initial .best = -1;
+    initial .best_act = -1;
+    while v < st.num_vars;
+    if st.vals[v] == FEC_UNASSIGNED && st.activity[v] > best_act {
+        best' = v;
+        best_act' = st.activity[v];
+    }
+}.best;
+
+/// Solves a 1-based DIMACS CNF under strict deterministic conflict and propagation budgets.
+cdcl_solve(num_vars: int, clauses: [[int]], conflict_limit: int, prop_limit: int) -> CdclOutcome {
+    st0 = init_cdcl(num_vars, clauses);
+    if !st0.ok { CdclOutcome(status: #unsat, conflicts: 0, propagations: 0, learned: 0) } else {
+        r = loop {
+            initial .st = st0;
+            initial .done = false;
+            initial .status: SatStatus = #unsat;
+            while !done;
+            (st1, confl, hit_prop) = cdcl_bcp(st, prop_limit);
+            if hit_prop {
+                st' = st1;
+                status' = #budgetHit;
+                done' = true;
+            } else if confl >= 0 {
+                if st1.trail_lim.len == 0 {
+                    st' = st1 with { conflicts = st1.conflicts + 1 };
+                    status' = #unsat;
+                    done' = true;
+                } else if st1.conflicts + 1 >= conflict_limit {
+                    st' = st1 with { conflicts = st1.conflicts + 1 };
+                    status' = #budgetHit;
+                    done' = true;
+                } else {
+                    st' = learn_and_backjump(cdcl_analyze(st1 with { conflicts = st1.conflicts + 1 }, confl));
+                }
+            } else {
+                bv = pick_branch_var(st1);
+                if bv < 0 {
+                    mdl = loop v {
+                        initial .out: [int] = [];
+                        while v < st1.num_vars;
+                        out*.push(if st1.vals[v] == 1 { 1 } else { 0 });
+                    }.out;
+                    st' = st1;
+                    status' = #sat(mdl);
+                    done' = true;
+                } else {
+                    st_d = st1 with { trail_lim = st1.trail_lim.push(st1.trail.len) };
+                    st' = enqueue(st_d, shl(bv, 1) + 1, FEC_NO_REASON);
+                }
+            }
+        };
+        CdclOutcome(
+            status: r.status,
+            conflicts: r.st.conflicts,
+            propagations: r.st.propagations,
+            learned: r.st.learned,
+        )
+    }
+}

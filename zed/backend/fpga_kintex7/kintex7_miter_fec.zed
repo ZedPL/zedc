@@ -1,0 +1,494 @@
+//! Post-techmap Kintex-7 (`LUT6`/`CARRY4`/`FDRE`) Formal Equivalence Checker (FEC) using structural cut-point
+//! XOR miters, don't-care domain constraints, and deterministic conflict-budgeted pure-Zed CDCL SAT
+//! (`zed/backend/fpga_kintex7/kintex7_miter_fec.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import kintex7_miter_fec_helpers.{
+    CdclOutcome,
+    CutPair,
+    FEC_DEFAULT_CUT_CONFLICTS,
+    FEC_DEFAULT_PROP_LIMIT,
+    FEC_DEFAULT_TOTAL_CONFLICTS,
+    FdreCell,
+    FecConfig,
+    FecReport,
+    FecVerdict,
+    K7Carry4,
+    K7Cell,
+    K7Lut6,
+    K7MappedNetlist,
+    SatStatus,
+    ZirNode,
+    ZirSyncCircuit,
+    cdcl_solve,
+    fec_fill_int,
+};
+
+/// SAT variable index reserved for constant `0`.
+local VAR_CONST0 = 1;
+
+/// SAT variable index reserved for constant `1`.
+local VAR_CONST1 = 2;
+
+/// First SAT variable index assigned to primary inputs (`0`-based PI `i` maps to `VAR_PI_BASE + i`).
+local VAR_PI_BASE = 3;
+
+/// Offset added to primary-output cut IDs in `#budgetExhausted(cut_id)`.
+local PO_CUT_ID_BASE = 10000;
+
+/// Offset added to next-state `FDRE` cut IDs in `#budgetExhausted(cut_id)`.
+local REG_CUT_ID_BASE = 20000;
+
+/// Number of inputs to a Xilinx 7-series `LUT6`.
+local K7_LUT6_WIDTH = 6;
+
+/// Number of stages in a Xilinx 7-series `CARRY4`.
+local K7_CARRY4_STAGES = 4;
+
+/// Incremental Tseitin CNF accumulator.
+local struct CnfBuilder { num_vars: int, clauses: [[int]] }
+
+/// Encoded Kintex-7 netlist SAT variable tables (`c4_outs[cell][0..3]=O`, `[4..7]=CO`).
+local struct K7Encoded { cnf: CnfBuilder, vars: [int], c4_outs: [[int]] }
+
+/// Internal miter cut target pairing a cut ID with SAT variables `(z_var, k_var)`.
+local struct MiterTarget { cut_id: int, z_var: int, k_var: int }
+
+/// Returns the default deterministic conflict-budgeted [FecConfig] (`2000`/cut, `5000` total).
+default_fec_config() -> FecConfig = FecConfig(
+    cut_conflict_limit: FEC_DEFAULT_CUT_CONFLICTS,
+    total_conflict_limit: FEC_DEFAULT_TOTAL_CONFLICTS,
+    prop_limit: FEC_DEFAULT_PROP_LIMIT,
+);
+
+/// Extracts bit `addr` (`0..63`) from a 64-bit split `LUT6` INIT `(init_lo, init_hi)`.
+lut6_eval_bit(init_lo: int, init_hi: int, addr: int) -> int = if addr < 32 {
+    bitAnd(shr(init_lo, addr), 1)
+} else { bitAnd(shr(init_hi, addr - 32), 1) };
+
+/// Safe bounds-checked integer lookup with default `def`.
+local gi(xs: [int], idx: int, def: int) -> int = if idx >= 0 && idx < xs.len { xs[idx] } else { def };
+
+/// Allocates a fresh 1-based SAT variable.
+local cnf_fresh(b: CnfBuilder) -> (CnfBuilder, int) {
+    v = b.num_vars + 1;
+    (b with { num_vars = v }, v)
+}
+
+/// Adds Tseitin clauses for `y = !a`.
+local cnf_not(b: CnfBuilder, a: int) -> (CnfBuilder, int) {
+    (b1, y) = cnf_fresh(b);
+    (b1 with { clauses = b1.clauses.push([-y, -a]).push([y, a]) }, y)
+}
+
+/// Adds Tseitin clauses for `y = a & c`.
+local cnf_and(b: CnfBuilder, a: int, c: int) -> (CnfBuilder, int) {
+    (b1, y) = cnf_fresh(b);
+    (b1 with { clauses = b1.clauses.push([-y, a]).push([-y, c]).push([y, -a, -c]) }, y)
+}
+
+/// Adds Tseitin clauses for `y = a | c`.
+local cnf_or(b: CnfBuilder, a: int, c: int) -> (CnfBuilder, int) {
+    (b1, y) = cnf_fresh(b);
+    (b1 with { clauses = b1.clauses.push([y, -a]).push([y, -c]).push([-y, a, c]) }, y)
+}
+
+/// Adds Tseitin clauses for `y = a ^ c`.
+local cnf_xor(b: CnfBuilder, a: int, c: int) -> (CnfBuilder, int) {
+    (b1, y) = cnf_fresh(b);
+    cl = b1.clauses.push([-y, -a, -c]).push([-y, a, c]).push([y, -a, c]).push([y, a, -c]);
+    (b1 with { clauses = cl }, y)
+}
+
+/// Adds Tseitin clauses for `y = if sel == 1 { t } else { f }`.
+local cnf_mux(b: CnfBuilder, sel: int, t: int, f: int) -> (CnfBuilder, int) {
+    (b1, y) = cnf_fresh(b);
+    cl = b1.clauses.push([-sel, -t, y]).push([-sel, t, -y]).push([sel, -f, y]).push([sel, f, -y]);
+    (b1 with { clauses = cl }, y)
+}
+
+/// Encodes synchronous `FDRE` next-state logic: `if r { init_val } else if ce { d } else { q_ppi }`.
+local encode_fdre(b: CnfBuilder, vars: [int], f: FdreCell) -> (CnfBuilder, int) {
+    rst_v = if f.init_val != 0 { VAR_CONST1 } else { VAR_CONST0 };
+    (b1, ce_out) = cnf_mux(
+        b,
+        gi(vars, f.ce, VAR_CONST0),
+        gi(vars, f.d, VAR_CONST0),
+        gi(vars, f.q_ppi, VAR_CONST0),
+    );
+    cnf_mux(b1, gi(vars, f.r, VAR_CONST0), rst_v, ce_out)
+}
+
+/// Encodes all nodes of a [ZirSyncCircuit] into `b0`, returning `(cnf, node_vars)`.
+local encode_zir(b0: CnfBuilder, zir: ZirSyncCircuit) -> (CnfBuilder, [int]) {
+    r = loop i {
+        initial .b = b0;
+        initial .vars: [int] = [];
+        while i < zir.nodes.len;
+        (b1, v) = match zir.nodes[i] {
+            #zConst0 -> (b, VAR_CONST0),
+            #zConst1 -> (b, VAR_CONST1),
+            #zPi(idx) -> (b, VAR_PI_BASE + idx),
+            #zPpi(idx) -> (b, VAR_PI_BASE + zir.num_inputs + idx),
+            #zNot(a) -> cnf_not(b, gi(vars, a, VAR_CONST0)),
+            #zAnd(a, c) -> cnf_and(b, gi(vars, a, VAR_CONST0), gi(vars, c, VAR_CONST0)),
+            #zOr(a, c) -> cnf_or(b, gi(vars, a, VAR_CONST0), gi(vars, c, VAR_CONST0)),
+            #zXor(a, c) -> cnf_xor(b, gi(vars, a, VAR_CONST0), gi(vars, c, VAR_CONST0)),
+            #zMux(s, t, f) -> cnf_mux(
+                b,
+                gi(vars, s, VAR_CONST0),
+                gi(vars, t, VAR_CONST0),
+                gi(vars, f, VAR_CONST0),
+            ),
+            #zFdre(fd) -> encode_fdre(b, vars, fd),
+        };
+        b' = b1;
+        vars*.push(v);
+    };
+    (r.b, r.vars)
+}
+
+/// Encodes a Xilinx 7-series `LUT6` truth table over its active input support into Tseitin clauses.
+local encode_k7_lut6(b0: CnfBuilder, vars: [int], lut: K7Lut6) -> (CnfBuilder, int) {
+    act = loop p {
+        initial .pos: [int] = [];
+        initial .in_v: [int] = [];
+        while p < K7_LUT6_WIDTH && p < lut.inputs.len;
+        inp = lut.inputs[p];
+        if inp >= 0 {
+            pos*.push(p);
+            in_v*.push(gi(vars, inp, VAR_CONST0));
+        }
+    };
+    k = act.pos.len;
+    if k == 0 {
+        (b0, if lut6_eval_bit(lut.init_lo, lut.init_hi, 0) != 0 { VAR_CONST1 } else { VAR_CONST0 })
+    } else {
+        (b1, y) = cnf_fresh(b0);
+        rows = shl(1, k);
+        b2 = loop m {
+            initial .b = b1;
+            while m < rows;
+            addr = loop j {
+                initial .a = 0;
+                while j < k;
+                if bitAnd(shr(m, j), 1) == 1 {
+                    a' = bitOr(a, shl(1, act.pos[j]));
+                }
+            }.a;
+            ob = lut6_eval_bit(lut.init_lo, lut.init_hi, addr);
+            cl = loop j {
+                initial .out: [int] = [if ob == 1 { y } else { -y }];
+                while j < k;
+                iv = act.in_v[j];
+                out*.push(if bitAnd(shr(m, j), 1) == 1 { -iv } else { iv });
+            }.out;
+            b' = b with { clauses = b.clauses.push(cl) };
+        }.b;
+        (b2, y)
+    }
+}
+
+/// Encodes a Xilinx 7-series `CARRY4` primitive (`O[0..3]` and `CO[0..3]`) per UG474 equations.
+local encode_k7_carry4(b0: CnfBuilder, vars: [int], c4: K7Carry4) -> (CnfBuilder, [int]) {
+    c_start = if c4.ci >= 0 { gi(vars, c4.ci, VAR_CONST0) } else { gi(vars, c4.cyinit, VAR_CONST0) };
+    r = loop k {
+        initial .b = b0;
+        initial .c_prev = c_start;
+        initial .o_vars: [int] = [];
+        initial .co_vars: [int] = [];
+        while k < K7_CARRY4_STAGES;
+        sk = gi(vars, gi(c4.s, k, -1), VAR_CONST0);
+        dik = gi(vars, gi(c4.di, k, -1), VAR_CONST0);
+        (b1, ok) = cnf_xor(b, sk, c_prev);
+        (b2, cok) = cnf_mux(b1, sk, c_prev, dik);
+        b' = b2;
+        c_prev' = cok;
+        o_vars*.push(ok);
+        co_vars*.push(cok);
+    };
+    (r.b, r.o_vars ++ r.co_vars)
+}
+
+/// Encodes all cells of a [K7MappedNetlist] into `b0`.
+local encode_k7(b0: CnfBuilder, k7: K7MappedNetlist) -> K7Encoded {
+    r = loop i {
+        initial .b = b0;
+        initial .vars: [int] = [];
+        initial .c4_outs: [[int]] = [];
+        while i < k7.cells.len;
+        (b1, v, c4o) = match k7.cells[i] {
+            #kConst0 -> (b, VAR_CONST0, []),
+            #kConst1 -> (b, VAR_CONST1, []),
+            #kPi(idx) -> (b, VAR_PI_BASE + idx, []),
+            #kPpi(idx) -> (b, VAR_PI_BASE + k7.num_inputs + idx, []),
+            #kLut6(lut) -> {
+                (bn, y) = encode_k7_lut6(b, vars, lut);
+                (bn, y, [])
+            },
+            #kCarry4(c4) -> {
+                (bn, outs) = encode_k7_carry4(b, vars, c4);
+                (bn, gi(outs, 0, VAR_CONST0), outs)
+            },
+            #kCarry4Out(ci, port) -> {
+                ov = if ci >= 0 && ci < c4_outs.len { gi(c4_outs[ci], port, VAR_CONST0) } else { VAR_CONST0 };
+                (b, ov, [])
+            },
+            #kFdre(fd) -> {
+                (bn, y) = encode_fdre(b, vars, fd);
+                (bn, y, [])
+            },
+        };
+        b' = b1;
+        vars*.push(v);
+        c4_outs*.push(c4o);
+    };
+    K7Encoded(cnf: r.b, vars: r.vars, c4_outs: r.c4_outs)
+}
+
+/// Adds reachable-domain / don't-care clauses (1-based PI/PPI DIMACS literals) to `b0`.
+local encode_domain_clauses(b0: CnfBuilder, domain_clauses: [[int]], total_in: int) -> CnfBuilder = loop i {
+    initial .b = b0;
+    while i < domain_clauses.len;
+    raw = domain_clauses[i];
+    mapped = loop j {
+        initial .out: [int] = [];
+        while j < raw.len;
+        d = raw[j];
+        ad = if d < 0 { -d } else { d };
+        if ad >= 1 && ad <= total_in { out*.push(if d < 0 { -(ad + 2) } else { ad + 2 }) }
+    }.out;
+    if mapped.len > 0 {
+        b' = b with { clauses = b.clauses.push(mapped) };
+    }
+}.b;
+
+/// Assembles the ordered list of structural cut-points, primary outputs, and next-state register targets.
+local build_targets(
+    zir: ZirSyncCircuit,
+    k7: K7MappedNetlist,
+    z_vars: [int],
+    k_vars: [int],
+    cuts: [CutPair],
+) -> [MiterTarget] {
+    t1 = loop i {
+        initial .out: [MiterTarget] = [];
+        while i < cuts.len;
+        c = cuts[i];
+        out*.push(
+            MiterTarget(
+                cut_id: c.cut_id,
+                z_var: gi(z_vars, c.zir_node, VAR_CONST0),
+                k_var: gi(k_vars, c.k7_node, VAR_CONST0),
+            ),
+        );
+    }.out;
+    t2 = loop i {
+        initial .out = t1;
+        while i < zir.outputs.len && i < k7.outputs.len;
+        out*.push(
+            MiterTarget(
+                cut_id: PO_CUT_ID_BASE + i,
+                z_var: gi(z_vars, zir.outputs[i], VAR_CONST0),
+                k_var: gi(k_vars, k7.outputs[i], VAR_CONST0),
+            ),
+        );
+    }.out;
+    loop i {
+        initial .out = t2;
+        while i < zir.next_regs.len && i < k7.next_regs.len;
+        out*.push(
+            MiterTarget(
+                cut_id: REG_CUT_ID_BASE + i,
+                z_var: gi(z_vars, zir.next_regs[i], VAR_CONST0),
+                k_var: gi(k_vars, k7.next_regs[i], VAR_CONST0),
+            ),
+        );
+    }.out
+}
+
+/// Solves ordered miter targets incrementally, asserting proved cut equivalences downstream.
+local solve_targets(cnf0: CnfBuilder, targets: [MiterTarget], total_in: int, cfg: FecConfig) -> FecReport {
+    r = loop i {
+        initial .cnf = cnf0;
+        initial .verdict: FecVerdict = #provedEquiv;
+        initial .proved = 0;
+        initial .tot_c = 0;
+        initial .tot_p = 0;
+        initial .tot_l = 0;
+        initial .stopped = false;
+        while !stopped && i < targets.len;
+        t = targets[i];
+        if t.z_var == t.k_var {
+            proved' = proved + 1;
+        } else {
+            rem = cfg.total_conflict_limit - tot_c;
+            cut_lim = if rem < cfg.cut_conflict_limit { rem } else { cfg.cut_conflict_limit };
+            if cut_lim <= 0 {
+                verdict' = #budgetExhausted(t.cut_id);
+                stopped' = true;
+            } else {
+                miter_cl = cnf.clauses.push([t.z_var, t.k_var]).push([-t.z_var, -t.k_var]);
+                out = cdcl_solve(cnf.num_vars, miter_cl, cut_lim, cfg.prop_limit);
+                tot_c' = tot_c + out.conflicts;
+                tot_p' = tot_p + out.propagations;
+                tot_l' = tot_l + out.learned;
+                match out.status {
+                    #unsat -> {
+                        cnf' = cnf with {
+                            clauses = cnf.clauses.push([-t.z_var, t.k_var]).push([t.z_var, -t.k_var]),
+                        };
+                        proved' = proved + 1;
+                    },
+                    #sat(model) -> {
+                        cex = loop j {
+                            initial .bits: [int] = [];
+                            while j < total_in;
+                            bits*.push(gi(model, j + 2, 0));
+                        }.bits;
+                        verdict' = #counterexample(cex);
+                        stopped' = true;
+                    },
+                    #budgetHit -> {
+                        verdict' = #budgetExhausted(t.cut_id);
+                        stopped' = true;
+                    },
+                }
+            }
+        }
+    };
+    FecReport(
+        verdict: r.verdict,
+        cuts_proved: r.proved,
+        total_conflicts: r.tot_c,
+        total_propagations: r.tot_p,
+        learned_clauses: r.tot_l,
+    )
+}
+
+/// Runs incremental cut-point XOR miter FEC and returns a full [FecReport].
+fec_verify_miter_report(
+    zir: ZirSyncCircuit,
+    k7: K7MappedNetlist,
+    cuts: [CutPair],
+    cfg: FecConfig,
+) -> FecReport {
+    total_in = zir.num_inputs + zir.num_regs;
+    if zir.num_inputs != k7.num_inputs
+        || zir.num_regs != k7.num_regs
+        || zir.outputs.len != k7.outputs.len
+        || zir.next_regs.len != k7.next_regs.len {
+        FecReport(
+            verdict: #counterexample(fec_fill_int(total_in, 0)),
+            cuts_proved: 0,
+            total_conflicts: 0,
+            total_propagations: 0,
+            learned_clauses: 0,
+        )
+    } else {
+        b_init = CnfBuilder(num_vars: 2 + total_in, clauses: [[-VAR_CONST0], [VAR_CONST1]]);
+        b0 = encode_domain_clauses(b_init, zir.domain_clauses, total_in);
+        (b1, z_vars) = encode_zir(b0, zir);
+        k_enc = encode_k7(b1, k7);
+        solve_targets(k_enc.cnf, build_targets(zir, k7, z_vars, k_enc.vars, cuts), total_in, cfg)
+    }
+}
+
+/// Runs post-techmap formal equivalence checking and returns
+/// `#provedEquiv | #counterexample(bits) | #budgetExhausted(cut_id)`.
+fec_verify_miter(
+    zir: ZirSyncCircuit,
+    k7: K7MappedNetlist,
+    cuts: [CutPair],
+    cfg: FecConfig,
+) -> FecVerdict = fec_verify_miter_report(zir, k7, cuts, cfg).verdict;
+
+/// Evaluates an `FDRE` cell directly given node value array `vs`.
+local eval_fdre_bit(vs: [int], fd: FdreCell) -> int = if gi(vs, fd.r, 0) == 1 {
+    bitAnd(fd.init_val, 1)
+} else if gi(vs, fd.ce, 0) == 1 { gi(vs, fd.d, 0) } else { gi(vs, fd.q_ppi, 0) };
+
+/// Gathers bit values at indices `ids` from `vs`.
+local gather_bits(vs: [int], ids: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < ids.len;
+    out*.push(gi(vs, ids[i], 0));
+}.out;
+
+/// Evaluates a [ZirSyncCircuit] directly on input/PPI bit vector `bits`, returning `(outputs, next_regs)`.
+eval_zir_circuit(zir: ZirSyncCircuit, bits: [int]) -> ([int], [int]) {
+    vals = loop i {
+        initial .vs: [int] = [];
+        while i < zir.nodes.len;
+        v = match zir.nodes[i] {
+            #zConst0 -> 0,
+            #zConst1 -> 1,
+            #zPi(idx) -> bitAnd(gi(bits, idx, 0), 1),
+            #zPpi(idx) -> bitAnd(gi(bits, zir.num_inputs + idx, 0), 1),
+            #zNot(a) -> bitXor(gi(vs, a, 0), 1),
+            #zAnd(a, c) -> bitAnd(gi(vs, a, 0), gi(vs, c, 0)),
+            #zOr(a, c) -> bitOr(gi(vs, a, 0), gi(vs, c, 0)),
+            #zXor(a, c) -> bitXor(gi(vs, a, 0), gi(vs, c, 0)),
+            #zMux(s, t, f) -> if gi(vs, s, 0) == 1 { gi(vs, t, 0) } else { gi(vs, f, 0) },
+            #zFdre(fd) -> eval_fdre_bit(vs, fd),
+        };
+        vs*.push(v);
+    }.vs;
+    (gather_bits(vals, zir.outputs), gather_bits(vals, zir.next_regs))
+}
+
+/// Evaluates a [K7MappedNetlist] directly on input/PPI bit vector `bits`, returning `(outputs, next_regs)`.
+eval_k7_netlist(k7: K7MappedNetlist, bits: [int]) -> ([int], [int]) {
+    res = loop i {
+        initial .vs: [int] = [];
+        initial .c4s: [[int]] = [];
+        while i < k7.cells.len;
+        (v, c4o) = match k7.cells[i] {
+            #kConst0 -> (0, []),
+            #kConst1 -> (1, []),
+            #kPi(idx) -> (bitAnd(gi(bits, idx, 0), 1), []),
+            #kPpi(idx) -> (bitAnd(gi(bits, k7.num_inputs + idx, 0), 1), []),
+            #kLut6(lut) -> {
+                addr = loop p {
+                    initial .a = 0;
+                    while p < K7_LUT6_WIDTH && p < lut.inputs.len;
+                    if gi(vs, lut.inputs[p], 0) == 1 {
+                        a' = bitOr(a, shl(1, p));
+                    }
+                }.a;
+                (lut6_eval_bit(lut.init_lo, lut.init_hi, addr), [])
+            },
+            #kCarry4(c4) -> {
+                c_in = if c4.ci >= 0 { gi(vs, c4.ci, 0) } else { gi(vs, c4.cyinit, 0) };
+                cr = loop k {
+                    initial .cp = c_in;
+                    initial .os: [int] = [];
+                    initial .cos: [int] = [];
+                    while k < K7_CARRY4_STAGES;
+                    sk = gi(vs, gi(c4.s, k, -1), 0);
+                    dk = gi(vs, gi(c4.di, k, -1), 0);
+                    os*.push(bitXor(sk, cp));
+                    ck = if sk == 1 { cp } else { dk };
+                    cos*.push(ck);
+                    cp' = ck;
+                };
+                outs = cr.os ++ cr.cos;
+                (gi(outs, 0, 0), outs)
+            },
+            #kCarry4Out(ci, port) -> (if ci >= 0 && ci < c4s.len { gi(c4s[ci], port, 0) } else { 0 }, []),
+            #kFdre(fd) -> (eval_fdre_bit(vs, fd), []),
+        };
+        vs*.push(v);
+        c4s*.push(c4o);
+    };
+    (gather_bits(res.vs, k7.outputs), gather_bits(res.vs, k7.next_regs))
+}
+
+/// Independently simulates `zir` and `k7` on counterexample `bits`, returning `true` iff a bit mismatch
+/// occurs.
+fec_verify_counterexample(zir: ZirSyncCircuit, k7: K7MappedNetlist, bits: [int]) -> bool {
+    (z_po, z_nr) = eval_zir_circuit(zir, bits);
+    (k_po, k_nr) = eval_k7_netlist(k7, bits);
+    z_po != k_po || z_nr != k_nr
+}
