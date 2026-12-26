@@ -1,0 +1,287 @@
+//! Path-B ZIR port lowering (`#portCall` -> WASI Preview 1 / standalone `("zed", "read")`), `@export`
+//! reachability/naming (ZED-002), and extended constant lowering (`#f64`, `#f32`, `#str`, `#bytes`) backing
+//! `zedc_full.target_emit_wasi_zir` (`PortCaps = []`, ZERO `"env"` imports).
+
+PortCaps = [];
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_region_at};
+import intern.interner.{StringInterner};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId};
+import zir.ir_ops.{ConstVal, PortOp};
+import zedc_full.target_emit_common.{ReachablePlan};
+import zedc_full.target_emit_wasi.{WASM_BLOCK_VOID, WASM_VAL_I64, WBR_OP, buf_u32_le};
+import zedc_full.target_emit_wasi_rt.{WASM_RT_MEM};
+
+/// Shared accumulator state for lowering one ZIR function into `WasmBridgeFunc` with `.rodata` pool.
+struct WasmLowerAcc {
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    lmap: Map(int, int),
+    range_map: Map(int, (int, int, bool)),
+    next_loc: int,
+    ltys: [int],
+    rodata: [int],
+    is_wasi: bool,
+    is_cryptosafe: bool,
+    it: StringInterner,
+    err: Utf8String,
+}
+
+/// Appends one `(op, u0, u1)` instruction triple onto [acc].
+wop_push(acc: WasmLowerAcc, op: int, u0: int, u1: int) -> WasmLowerAcc = acc with {
+    ops = acc.ops.push(op),
+    a0 = acc.a0.push(u0),
+    a1 = acc.a1.push(u1),
+};
+
+/// Appends `local.get la; local.get lb; wop` onto [acc].
+wop_bin(acc: WasmLowerAcc, la: int, lb: int, wop: int) -> WasmLowerAcc = wop_push(
+    wop_push(wop_push(acc, WBR_OP[#localGet], la, 0), WBR_OP[#localGet], lb, 0),
+    wop,
+    0,
+    0,
+);
+
+/// Appends `local.get la; i64.const k; wop` onto [acc].
+wop_cmp_k(acc: WasmLowerAcc, la: int, k: int, wop: int) -> WasmLowerAcc = wop_push(
+    wop_push(wop_push(acc, WBR_OP[#localGet], la, 0), WBR_OP[#i64Const], k, 0),
+    wop,
+    0,
+    0,
+);
+
+/// Appends `if (void) unreachable end` trap onto [acc].
+wop_trap_if(acc: WasmLowerAcc) -> WasmLowerAcc = wop_push(
+    wop_push(wop_push(acc, WBR_OP[#if], WASM_BLOCK_VOID, 0), WBR_OP[#unreachable], 0, 0),
+    WBR_OP[#end],
+    0,
+    0,
+);
+
+/// Allocates a fresh local of Wasm type [wty], storing top-of-stack and optionally binding [out_vid].
+wop_store_typed(acc: WasmLowerAcc, out_vid: int, wty: int) -> (WasmLowerAcc, int) {
+    loc = acc.next_loc;
+    lmap2 = if out_vid >= 0 then acc.lmap.set(out_vid, loc) else acc.lmap;
+    a1 = wop_push(acc, WBR_OP[#localSet], loc, 0) with {
+        lmap = lmap2,
+        next_loc = loc + 1,
+        ltys = acc.ltys.push(wty),
+    };
+    (a1, loc)
+}
+
+/// Allocates a fresh `i64` local storing top-of-stack and binds [out_vid].
+wop_store_i64(acc: WasmLowerAcc, out_vid: int) -> (WasmLowerAcc, int) = wop_store_typed(
+    acc,
+    out_vid,
+    WASM_VAL_I64,
+);
+
+/// Resolves [n] SSA operand IDs from [ins] via `acc.lmap`, failing closed on missing values.
+wop_resolve_ins(lmap: Map(int, int), ins: [int], n: int) -> #ok([int]) | #err(Utf8String) = if ins.len < n {
+    #err("wasm bridge: missing operand(s) in ZIR node")
+} else {
+    st = loop k {
+        initial .out: [int] = [];
+        initial .miss = false;
+        while k < n && !miss;
+        match lmap.get(ins[k]) {
+            #notFound -> {
+                miss' = true;
+            },
+            loc -> {
+                out*.push(loc);
+            },
+        };
+    };
+    if st.miss then #err("wasm bridge: unresolved SSA operand") else #ok(st.out)
+};
+
+/// Appends an aligned `[len: u32_le, cap: u32_le, payload...]` constant into `acc.rodata` and emits its
+/// linear-memory pointer `i64.const (WASM_RT_MEM[#rodataBase] + off)`.
+local emit_rodata_seq_const(acc: WasmLowerAcc, payload: [int], out_vid: int) -> WasmLowerAcc {
+    pad = (8 - acc.rodata.len mod 8) mod 8;
+    r0 = loop k {
+        initial .bs = acc.rodata;
+        while k < pad;
+        bs*.push(0);
+    }.bs;
+    off = r0.len;
+    r1 = buf_u32_le(buf_u32_le(r0, payload.len), payload.len);
+    r2 = loop k {
+        initial .bs = r1;
+        while k < payload.len;
+        bs*.push(bitAnd(payload[k], 255));
+    }.bs;
+    ptr = WASM_RT_MEM[#rodataBase] + off;
+    (a1, _) = wop_store_i64(wop_push(acc with { rodata = r2 }, WBR_OP[#i64Const], ptr, 0), out_vid);
+    a1
+}
+
+/// Converts unsigned 64-bit IEEE bit pattern [u] into a signed 64-bit integer for `i64.const`.
+local u64_bits_to_signed_i64(u: int) -> int {
+    i64_max = 9223372036854775807;
+    if u > i64_max then u - i64_max - 1 - i64_max - 1 else u
+}
+
+/// Lowers extended constants (`#unit`, `#f64`, `#f32`, `#str`, `#bytes`) into `WasmBridgeFunc` ops.
+lower_wasm_ext_const(acc: WasmLowerAcc, cv: ConstVal, out_vid: int) -> WasmLowerAcc = match cv {
+    #unit -> {
+        (a1, _) = wop_store_i64(wop_push(acc, WBR_OP[#i64Const], 0, 0), out_vid);
+        a1
+    },
+    #f64(cf) -> {
+        (a1, _) = wop_store_i64(
+            wop_push(acc, WBR_OP[#i64Const], u64_bits_to_signed_i64(cf.bits), 0),
+            out_vid,
+        );
+        a1
+    },
+    #f32(cf) -> {
+        (a1, _) = wop_store_i64(wop_push(acc, WBR_OP[#i64Const], bitAnd(cf.bits, 4294967295), 0), out_vid);
+        a1
+    },
+    #str(s) -> {
+        bs = s.bytes();
+        ints = loop i {
+            initial .out: [int] = [];
+            while i < bs.len;
+            out*.push(bs[i]);
+        }.out;
+        emit_rodata_seq_const(acc, ints, out_vid)
+    },
+    #bytes(bs) -> emit_rodata_seq_const(acc, bs, out_vid),
+    _ -> acc with { err = "unsupported constant for wasm bridge" },
+};
+
+/// ZED-019 & ZED-002: Lowers `#portCall(port_sym, port_op)` into WASI Preview 1 `fd_read`, `read_line`,
+/// `fd_write`, `clock_time_get`, `args_get`, `environ_get`, or standalone `("zed", "read")` (ZERO `"env"`).
+lower_wasm_port_call(
+    acc: WasmLowerAcc,
+    port_name: Utf8String,
+    port_op: PortOp,
+    ins: [int],
+    out_vid: int,
+) -> WasmLowerAcc = if acc.is_cryptosafe {
+    acc with { err = "wasm bridge: @cryptosafe forbids port call `" ++ port_name ++ "`" }
+} else if port_name == "stdin" && (port_op is #read || port_op is #sync) {
+    wop = if !acc.is_wasi { WBR_OP[#standaloneZedRead] } else if port_op is #read {
+        WBR_OP[#wasiReadLine]
+    } else { WBR_OP[#wasiFdRead] };
+    (a1, _) = wop_store_i64(wop_push(acc, wop, 0, 0), out_vid);
+    a1
+} else if !acc.is_wasi {
+    acc with { err = "wasm standalone: WASI port `" ++ port_name ++ "` requires --target wasm32-wasi" }
+} else if port_name == "clock" && (port_op is #read || port_op is #sync) {
+    (a1, _) = wop_store_i64(wop_push(acc, WBR_OP[#wasiClockNow], 0, 0), out_vid);
+    a1
+} else if port_name == "args" && (port_op is #read || port_op is #sync) {
+    (a1, _) = wop_store_i64(wop_push(acc, WBR_OP[#wasiArgsGet], 0, 0), out_vid);
+    a1
+} else if port_name == "env" && (port_op is #read || port_op is #sync) {
+    (a1, _) = wop_store_i64(wop_push(acc, WBR_OP[#wasiEnvironGet], 0, 0), out_vid);
+    a1
+} else if (port_name == "stdout" || port_name == "stderr") && port_op is #push {
+    val_idx = if ins.len >= 2 then 1 else 0;
+    if ins.len == 0 {
+        acc with { err = "wasm bridge: missing value operand for `" ++ port_name ++ "` push" }
+    } else {
+        match acc.lmap.get(ins[val_idx]) {
+            #notFound -> acc with { err = "wasm bridge: unresolved operand for `" ++ port_name ++ "` push" },
+            lval -> {
+                fd = if port_name == "stdout" then 1 else 2;
+                a1 = wop_push(
+                    wop_push(wop_push(acc, WBR_OP[#i64Const], fd, 0), WBR_OP[#localGet], lval, 0),
+                    WBR_OP[#wasiFdWrite],
+                    0,
+                    0,
+                );
+                (a2, _) = wop_store_i64(a1, out_vid);
+                a2
+            },
+        }
+    }
+} else { acc with { err = "wasm bridge: unsupported port `" ++ port_name ++ "`" } };
+
+/// ZED-002: Computes reachability seeded with `[entry_fid]` PLUS every `@export` function in `zir.c_exports`.
+compute_wasm_reachable_with_exports(zir: ZirModule, entry_fid: FuncId) -> #ok(ReachablePlan)
+    | #err(Utf8String) = if entry_fid < 0 || entry_fid >= zir.funcs.len { #err("invalid FuncId") } else {
+    seed = loop i {
+        initial .ord: [int] = [entry_fid];
+        initial .imap: Map(int, int) = Map().set(entry_fid, 0);
+        initial .err = "";
+        while i < zir.c_exports.len && err == "";
+        cf = zir.c_exports[i].func;
+        if cf < 0 || cf >= zir.funcs.len {
+            err' = "wasm bridge: @export function id out of bounds";
+        } else if !imap.contains(cf) {
+            idx = ord.len;
+            ord*.push(cf);
+            imap' = imap.set(cf, idx);
+        };
+    };
+    if seed.err != "" { #err(seed.err) } else {
+        st = loop {
+            initial .order = seed.ord;
+            initial .id_map = seed.imap;
+            initial .head = 0;
+            while head < order.len;
+            fid = order[head];
+            reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+            step = loop ni {
+                initial .ord = order;
+                initial .imap = id_map;
+                while ni < reg.nodes.len;
+                match s3_node_at(zir, reg.nodes[ni]).kind {
+                    #apply(#direct(callee)) -> if callee >= 0
+                        && callee < zir.funcs.len
+                        && !imap.contains(callee) {
+                        idx = ord.len;
+                        ord*.push(callee);
+                        imap' = imap.set(callee, idx);
+                    },
+                    _ -> {},
+                };
+            };
+            order' = step.ord;
+            id_map' = step.imap;
+            head' = head + 1;
+        };
+        #ok(ReachablePlan(order: st.order, id_map: st.id_map))
+    }
+};
+
+/// Applies explicit `@export("c"/"wasm", name: ...)` names from `zir.c_exports` onto resolved [names].
+apply_wasm_c_export_names(zir: ZirModule, order: [int], names: [Utf8String]) -> #ok([Utf8String])
+    | #err(Utf8String) {
+    cmap = loop i {
+        initial .m: Map(int, Utf8String) = Map();
+        initial .seen: Set(Utf8String) = Set();
+        initial .err = "";
+        while i < zir.c_exports.len && err == "";
+        ce = zir.c_exports[i];
+        if ce.c_symbol == "" {
+            err' = "wasm bridge: empty @export symbol name";
+        } else if seen.contains(ce.c_symbol) {
+            err' = "wasm bridge: duplicate @export symbol `" ++ ce.c_symbol ++ "`";
+        } else {
+            m' = m.set(ce.func, ce.c_symbol);
+            seen' = seen.insert(ce.c_symbol);
+        };
+    };
+    if cmap.err != "" { #err(cmap.err) } else {
+        #ok(
+            loop k {
+                initial .out: [Utf8String] = [];
+                while k < order.len;
+                nm = match cmap.m.get(order[k]) {
+                    #notFound -> if k < names.len then names[k] else "",
+                    csym -> csym,
+                };
+                out*.push(nm);
+            }.out,
+        )
+    }
+}
