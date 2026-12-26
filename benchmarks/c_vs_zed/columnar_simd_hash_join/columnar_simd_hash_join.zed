@@ -1,0 +1,646 @@
+//! Vectorized Columnar Late-Materialization Robin-Hood Hash Join + Multi-Key Hash Aggregation Pipeline
+//! Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! Deterministic workload (fixed LCG seed 901247, zero external inputs, CLI scale >= 1):
+//!   - Dimension table: N_DIM = 32768 * scale rows (d_key, d_dept, d_tier, d_margin, d_tax_bp)
+//!   - Stage 1: Robin-Hood open-addressing SoA hash table build (50% load factor, PSL tracking)
+//!   - Fact table: N_FACT = 262144 * scale rows (f_key, f_region, f_channel, f_flag, f_qty, f_price, f_disc)
+//!   - Stage 2a: Vectorized 1024-row batch 4-lane unrolled columnar predicate filter -> selection vector
+//!   - Stage 2b: Vectorized Robin-Hood hash join probe with PSL early-exit -> late-mat (fid, did) vectors
+//!   - Stage 2c: Late materialization of payload columns + 4-key Robin-Hood hash aggregation
+//!   - Stage 3: Split-u32 FNV-1a 64-bit deterministic checksum over global totals and all active groups
+//!
+//! Bit-exact parity with C99 (`columnar_simd_hash_join.c`).
+
+PortCaps = [];
+
+local BASE_DIM: int[1..] = 32768;
+
+local BASE_FACT: int[1..] = 262144;
+
+local VEC_SIZE: int[1..] = 1024;
+
+local AGG_CAP: int[1..] = 32768;
+
+local AGG_MASK: int = 32767;
+
+local INIT_SEED: int = 901247;
+
+local LCG_MASK: int = 2147483647;
+
+local LCG_MUL: int = 1103515245;
+
+local LCG_INC: int = 12345;
+
+local KEY_MASK: int = 1073741823;
+
+local KEY_XOR: int = 439041101;
+
+local MISS_BIT: int = 1073741824;
+
+local HASH_MULT: int = 2654435761;
+
+local U32_MASK: int = 4294967295;
+
+local FNV_INIT_HI: int = 3421674724;
+
+local FNV_INIT_LO: int = 2216829733;
+
+local INF_VAL: int = 9000000000000000000;
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Columnar dimension table.
+struct DimTable {
+    d_key: [int],
+    d_dept: [int],
+    d_tier: [int],
+    d_margin: [int],
+    d_tax_bp: [int],
+    n_dim: int[1..] = 32768,
+    next_seed: int = 0,
+}
+
+/// Columnar fact table with separated filter, join-key, and late-materialized payload columns.
+struct FactTable {
+    f_key: [int],
+    f_region: [int],
+    f_channel: [int],
+    f_flag: [int],
+    f_qty: [int],
+    f_price: [int],
+    f_disc: [int],
+    n_fact: int[1..] = 262144,
+}
+
+/// Open-addressing Robin-Hood SoA hash table with explicit probe-sequence lengths.
+struct RobinHoodHT {
+    ht_key: [int],
+    ht_row: [int],
+    ht_psl: [int],
+    cap: int = 0,
+    mask: int = 0,
+    build_probes: int = 0,
+    rh_swaps: int = 0,
+    max_psl: int = 0,
+}
+
+/// Multi-key Robin-Hood aggregation hash table and pipeline telemetry.
+struct PipelineResult {
+    agg_key: [int],
+    agg_psl: [int],
+    agg_cnt: [int],
+    agg_rev: [int],
+    agg_profit: [int],
+    agg_min: [int],
+    agg_max: [int],
+    filtered: int = 0,
+    matched: int = 0,
+    probes: int = 0,
+    early_exits: int = 0,
+    agg_probes: int = 0,
+    agg_swaps: int = 0,
+}
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * LCG_MUL + LCG_INC, LCG_MASK);
+
+local hash_slot(key: int, mask: int) -> int = bitAnd(
+    bitAnd(bitXor(key, shr(key, 16)), KEY_MASK) * HASH_MULT,
+    mask,
+);
+
+local agg_hash_slot(key: int, mask: int) -> int = bitAnd(shr(bitXor(key, shr(key, 7)) * HASH_MULT, 12), mask);
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_i(n: int, v: int) -> [int] = for _ in 0..<n { v };
+
+local fnv64_mix_u32(h: Hash64, w: int) -> Hash64 {
+    xlo = bitAnd(bitXor(h.lo, bitAnd(w, U32_MASK)), U32_MASK);
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_mix_i64(h: Hash64, v: int) -> Hash64 {
+    lo = bitAnd(v, U32_MASK);
+    hi = bitAnd(shr(v, 32), U32_MASK);
+    fnv64_mix_u32(fnv64_mix_u32(h, lo), hi)
+}
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local next_pow2_at_least(target: int) -> int = loop {
+    initial .cap = 64;
+    while cap < target;
+    cap' = shl(cap, 1);
+}.cap;
+
+local init_dim_table(n_dim: int[1..], seed: int) -> DimTable {
+    res = loop i {
+        initial .s = seed;
+        initial .dk = fill_i(n_dim, 0);
+        initial .dd = fill_i(n_dim, 0);
+        initial .dt = fill_i(n_dim, 0);
+        initial .dm = fill_i(n_dim, 0);
+        initial .dx = fill_i(n_dim, 0);
+        while i < n_dim;
+        key = bitXor(bitAnd((i + 1) * HASH_MULT, KEY_MASK), KEY_XOR) + 1;
+        s1 = lcg_next(s);
+        dept = bitAnd(shr(s1, 11), 31);
+        tier = bitAnd(shr(s1, 16), 7);
+        margin = 10 + shr(s1, 19) mod 51;
+        s2 = lcg_next(s1);
+        tax_bp = shr(s2, 10) mod 251;
+        s' = s2;
+        dk' = si(dk, i, key);
+        dd' = si(dd, i, dept);
+        dt' = si(dt, i, tier);
+        dm' = si(dm, i, margin);
+        dx' = si(dx, i, tax_bp);
+    };
+    DimTable(
+        d_key: res.dk,
+        d_dept: res.dd,
+        d_tier: res.dt,
+        d_margin: res.dm,
+        d_tax_bp: res.dx,
+        n_dim:,
+        next_seed: res.s,
+    )
+}
+
+local build_robin_hood_ht(dim: DimTable) -> RobinHoodHT {
+    cap = next_pow2_at_least(dim.n_dim * 2);
+    mask = cap - 1;
+    res = loop i {
+        initial .hk = fill_i(cap, 0);
+        initial .hr = fill_i(cap, 0);
+        initial .hp = fill_i(cap, 0);
+        initial .probes = 0;
+        initial .swaps = 0;
+        initial .max_psl = 0;
+        while i < dim.n_dim;
+        k0 = gi(dim.d_key, i);
+        ins = loop {
+            initial .hk_i = hk;
+            initial .hr_i = hr;
+            initial .hp_i = hp;
+            initial .cur_k = k0;
+            initial .cur_r = i;
+            initial .cur_psl = 0;
+            initial .pos = hash_slot(k0, mask);
+            initial .pr = probes;
+            initial .sw = swaps;
+            while gi(hk_i, pos) != 0;
+            ep = gi(hp_i, pos);
+            if ep < cur_psl {
+                tk = gi(hk_i, pos);
+                tr = gi(hr_i, pos);
+                hk_i' = si(hk_i, pos, cur_k);
+                hr_i' = si(hr_i, pos, cur_r);
+                hp_i' = si(hp_i, pos, cur_psl);
+                cur_k' = tk;
+                cur_r' = tr;
+                cur_psl' = ep + 1;
+                sw' = sw + 1;
+            } else {
+                cur_psl' = cur_psl + 1;
+            };
+            pos' = bitAnd(pos + 1, mask);
+            pr' = pr + 1;
+        };
+        hk' = si(ins.hk_i, ins.pos, ins.cur_k);
+        hr' = si(ins.hr_i, ins.pos, ins.cur_r);
+        hp' = si(ins.hp_i, ins.pos, ins.cur_psl);
+        probes' = ins.pr + 1;
+        swaps' = ins.sw;
+        max_psl' = if ins.cur_psl > max_psl { ins.cur_psl } else { max_psl };
+    };
+    RobinHoodHT(
+        ht_key: res.hk,
+        ht_row: res.hr,
+        ht_psl: res.hp,
+        cap:,
+        mask:,
+        build_probes: res.probes,
+        rh_swaps: res.swaps,
+        max_psl: res.max_psl,
+    )
+}
+
+local init_fact_table(dim: DimTable, n_fact: int[1..], seed: int) -> FactTable {
+    n_dim = dim.n_dim;
+    hot_raw = n_dim div 8;
+    hot_n: int[1..] = if hot_raw > 0 { hot_raw } else { 1 };
+    res = loop r {
+        initial .s = seed;
+        initial .fk = fill_i(n_fact, 0);
+        initial .fr = fill_i(n_fact, 0);
+        initial .fc = fill_i(n_fact, 0);
+        initial .ff = fill_i(n_fact, 0);
+        initial .fq = fill_i(n_fact, 0);
+        initial .fp = fill_i(n_fact, 0);
+        initial .fd = fill_i(n_fact, 0);
+        while r < n_fact;
+        s1 = lcg_next(s);
+        sel_mode = bitAnd(shr(s1, 16), 3);
+        key = if sel_mode == 0 { bitOr(bitAnd(s1, KEY_MASK), MISS_BIT) + 1 } else if sel_mode == 1
+            || sel_mode == 2 { gi(dim.d_key, shr(s1, 3) mod hot_n) } else {
+            gi(dim.d_key, shr(s1, 3) mod n_dim)
+        };
+        reg = bitAnd(shr(s1, 18), 15);
+        chan = bitAnd(shr(s1, 22), 7);
+        flag = bitAnd(shr(s1, 25), 7);
+        s2 = lcg_next(s1);
+        qty = 1 + bitAnd(shr(s2, 8), 63);
+        price = 100 + shr(s2, 14) mod 4901;
+        disc_raw = bitAnd(shr(s2, 26), 31);
+        disc = if disc_raw > 30 { 30 } else { disc_raw };
+        s' = s2;
+        fk' = si(fk, r, key);
+        fr' = si(fr, r, reg);
+        fc' = si(fc, r, chan);
+        ff' = si(ff, r, flag);
+        fq' = si(fq, r, qty);
+        fp' = si(fp, r, price);
+        fd' = si(fd, r, disc);
+    };
+    FactTable(
+        f_key: res.fk,
+        f_region: res.fr,
+        f_channel: res.fc,
+        f_flag: res.ff,
+        f_qty: res.fq,
+        f_price: res.fp,
+        f_disc: res.fd,
+        n_fact:,
+    )
+}
+
+local pred_row(fact: FactTable, r: int) -> bool {
+    reg = gi(fact.f_region, r);
+    fl = gi(fact.f_flag, r);
+    qty = gi(fact.f_qty, r);
+    ch = gi(fact.f_channel, r);
+    reg >= 2 && reg <= 13 && fl != 0 && fl != 7 && qty >= 4 && ch < 6
+}
+
+local run_vectorized_pipeline(dim: DimTable, ht: RobinHoodHT, fact: FactTable) -> PipelineResult {
+    ht_key = ht.ht_key;
+    ht_row = ht.ht_row;
+    ht_psl = ht.ht_psl;
+    ht_mask = ht.mask;
+    fin = loop {
+        initial .base = 0;
+        initial .sel_fact = fill_i(VEC_SIZE, 0);
+        initial .match_fact = fill_i(VEC_SIZE, 0);
+        initial .match_dim = fill_i(VEC_SIZE, 0);
+        initial .ak = fill_i(AGG_CAP, 0);
+        initial .ap = fill_i(AGG_CAP, 0);
+        initial .ac = fill_i(AGG_CAP, 0);
+        initial .ar = fill_i(AGG_CAP, 0);
+        initial .af = fill_i(AGG_CAP, 0);
+        initial .amn = fill_i(AGG_CAP, INF_VAL);
+        initial .amx = fill_i(AGG_CAP, 0);
+        initial .filtered = 0;
+        initial .matched = 0;
+        initial .probes = 0;
+        initial .early_exits = 0;
+        initial .agg_probes = 0;
+        initial .agg_swaps = 0;
+        while base < fact.n_fact;
+        end = if base + VEC_SIZE < fact.n_fact { base + VEC_SIZE } else { fact.n_fact };
+
+        // Stage 2a: Vectorized 4-lane unrolled predicate filter -> selection vector
+        f4 = loop {
+            initial .r = base;
+            initial .sf = sel_fact;
+            initial .sl = 0;
+            while r + 4 <= end;
+            p0 = pred_row(fact, r);
+            sf0 = if p0 { si(sf, sl, r) } else { sf };
+            sl0 = if p0 { sl + 1 } else { sl };
+            p1 = pred_row(fact, r + 1);
+            sf1 = if p1 { si(sf0, sl0, r + 1) } else { sf0 };
+            sl1 = if p1 { sl0 + 1 } else { sl0 };
+            p2 = pred_row(fact, r + 2);
+            sf2 = if p2 { si(sf1, sl1, r + 2) } else { sf1 };
+            sl2 = if p2 { sl1 + 1 } else { sl1 };
+            p3 = pred_row(fact, r + 3);
+            sf' = if p3 { si(sf2, sl2, r + 3) } else { sf2 };
+            sl' = if p3 { sl2 + 1 } else { sl2 };
+            r' = r + 4;
+        };
+        ft = loop {
+            initial .r = f4.r;
+            initial .sf = f4.sf;
+            initial .sl = f4.sl;
+            while r < end;
+            if pred_row(fact, r) {
+                sf' = si(sf, sl, r);
+                sl' = sl + 1;
+            };
+            r' = r + 1;
+        };
+        sel_len = ft.sl;
+
+        // Stage 2b: Vectorized Robin-Hood hash join probe with PSL early-exit
+        prb = loop i {
+            initial .mf = match_fact;
+            initial .md = match_dim;
+            initial .ml = 0;
+            initial .pr = probes;
+            initial .ee = early_exits;
+            while i < sel_len;
+            fid = gi(ft.sf, i);
+            fk = gi(fact.f_key, fid);
+            st = loop {
+                initial .pos = hash_slot(fk, ht_mask);
+                initial .psl = 0;
+                initial .done = false;
+                initial .hit = false;
+                initial .hrow = 0;
+                initial .steps = 0;
+                initial .ex = 0;
+                while !done;
+                k = gi(ht_key, pos);
+                steps' = steps + 1;
+                if k == fk {
+                    done' = true;
+                    hit' = true;
+                    hrow' = gi(ht_row, pos);
+                } else if k == 0 {
+                    done' = true;
+                } else if psl > gi(ht_psl, pos) {
+                    done' = true;
+                    ex' = 1;
+                } else {
+                    pos' = bitAnd(pos + 1, ht_mask);
+                    psl' = psl + 1;
+                };
+            };
+            if st.hit {
+                mf' = si(mf, ml, fid);
+                md' = si(md, ml, st.hrow);
+                ml' = ml + 1;
+            };
+            pr' = pr + st.steps;
+            ee' = ee + st.ex;
+        };
+        m_len = prb.ml;
+
+        // Stage 2c: Late materialization + 4-key Robin-Hood hash aggregation
+        ag = loop i {
+            initial .ak_i = ak;
+            initial .ap_i = ap;
+            initial .ac_i = ac;
+            initial .ar_i = ar;
+            initial .af_i = af;
+            initial .amn_i = amn;
+            initial .amx_i = amx;
+            initial .apr = agg_probes;
+            initial .asw = agg_swaps;
+            while i < m_len;
+            fid = gi(prb.mf, i);
+            did = gi(prb.md, i);
+            qty = gi(fact.f_qty, fid);
+            price = gi(fact.f_price, fid);
+            disc = gi(fact.f_disc, fid);
+            margin = gi(dim.d_margin, did);
+            tax_bp = gi(dim.d_tax_bp, did);
+            net_rev = qty * price * (100 - disc);
+            profit = net_rev * margin div 100 - net_rev * tax_bp div 10000;
+            gkey = bitOr(
+                bitOr(shl(gi(fact.f_region, fid), 11), shl(gi(fact.f_channel, fid), 8)),
+                bitOr(shl(gi(dim.d_dept, did), 3), gi(dim.d_tier, did)),
+            )
+                + 1;
+            up = loop {
+                initial .uk = ak_i;
+                initial .up_p = ap_i;
+                initial .uc = ac_i;
+                initial .ur = ar_i;
+                initial .uf = af_i;
+                initial .umn = amn_i;
+                initial .umx = amx_i;
+                initial .pos = agg_hash_slot(gkey, AGG_MASK);
+                initial .cur_psl = 0;
+                initial .ck = gkey;
+                initial .ccnt = 1;
+                initial .crev = net_rev;
+                initial .cprof = profit;
+                initial .cmin = net_rev;
+                initial .cmax = net_rev;
+                initial .ins = false;
+                initial .done = false;
+                initial .pr = apr;
+                initial .sw = asw;
+                while !done;
+                pr' = pr + 1;
+                ek = gi(uk, pos);
+                if ek == 0 {
+                    uk' = si(uk, pos, ck);
+                    up_p' = si(up_p, pos, cur_psl);
+                    uc' = si(uc, pos, ccnt);
+                    ur' = si(ur, pos, crev);
+                    uf' = si(uf, pos, cprof);
+                    umn' = si(umn, pos, cmin);
+                    umx' = si(umx, pos, cmax);
+                    done' = true;
+                } else if !ins && ek == ck {
+                    uc' = si(uc, pos, gi(uc, pos) + 1);
+                    ur' = si(ur, pos, gi(ur, pos) + crev);
+                    uf' = si(uf, pos, gi(uf, pos) + cprof);
+                    old_mn = gi(umn, pos);
+                    old_mx = gi(umx, pos);
+                    umn' = if cmin < old_mn { si(umn, pos, cmin) } else { umn };
+                    umx' = if cmax > old_mx { si(umx, pos, cmax) } else { umx };
+                    done' = true;
+                } else {
+                    ep = gi(up_p, pos);
+                    if ep < cur_psl {
+                        tk = ek;
+                        tc = gi(uc, pos);
+                        tr = gi(ur, pos);
+                        tf = gi(uf, pos);
+                        tmn = gi(umn, pos);
+                        tmx = gi(umx, pos);
+                        uk' = si(uk, pos, ck);
+                        up_p' = si(up_p, pos, cur_psl);
+                        uc' = si(uc, pos, ccnt);
+                        ur' = si(ur, pos, crev);
+                        uf' = si(uf, pos, cprof);
+                        umn' = si(umn, pos, cmin);
+                        umx' = si(umx, pos, cmax);
+                        ck' = tk;
+                        cur_psl' = ep + 1;
+                        ccnt' = tc;
+                        crev' = tr;
+                        cprof' = tf;
+                        cmin' = tmn;
+                        cmax' = tmx;
+                        ins' = true;
+                        sw' = sw + 1;
+                    } else {
+                        cur_psl' = cur_psl + 1;
+                    };
+                    pos' = bitAnd(pos + 1, AGG_MASK);
+                };
+            };
+            ak_i' = up.uk;
+            ap_i' = up.up_p;
+            ac_i' = up.uc;
+            ar_i' = up.ur;
+            af_i' = up.uf;
+            amn_i' = up.umn;
+            amx_i' = up.umx;
+            apr' = up.pr;
+            asw' = up.sw;
+        };
+
+        sel_fact' = ft.sf;
+        match_fact' = prb.mf;
+        match_dim' = prb.md;
+        ak' = ag.ak_i;
+        ap' = ag.ap_i;
+        ac' = ag.ac_i;
+        ar' = ag.ar_i;
+        af' = ag.af_i;
+        amn' = ag.amn_i;
+        amx' = ag.amx_i;
+        filtered' = filtered + sel_len;
+        matched' = matched + m_len;
+        probes' = prb.pr;
+        early_exits' = prb.ee;
+        agg_probes' = ag.apr;
+        agg_swaps' = ag.asw;
+        base' = base + VEC_SIZE;
+    };
+    PipelineResult(
+        agg_key: fin.ak,
+        agg_psl: fin.ap,
+        agg_cnt: fin.ac,
+        agg_rev: fin.ar,
+        agg_profit: fin.af,
+        agg_min: fin.amn,
+        agg_max: fin.amx,
+        filtered: fin.filtered,
+        matched: fin.matched,
+        probes: fin.probes,
+        early_exits: fin.early_exits,
+        agg_probes: fin.agg_probes,
+        agg_swaps: fin.agg_swaps,
+    )
+}
+
+local parse_scale(args: [Utf8String]) -> int[1..] {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+/// CLI entrypoint for the vectorized columnar Robin-Hood hash join + multi-key aggregation benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    n_dim: int[1..] = BASE_DIM * scale;
+    n_fact: int[1..] = BASE_FACT * scale;
+
+    dim = init_dim_table(n_dim, INIT_SEED);
+    ht = build_robin_hood_ht(dim);
+    fact = init_fact_table(dim, n_fact, dim.next_seed);
+    res = run_vectorized_pipeline(dim, ht, fact);
+
+    h0 = fnv64_mix_i64(
+        fnv64_mix_i64(
+            fnv64_mix_i64(
+                fnv64_mix_i64(
+                    fnv64_mix_i64(
+                        fnv64_mix_i64(
+                            fnv64_mix_i64(
+                                fnv64_mix_i64(
+                                    fnv64_mix_i64(
+                                        fnv64_mix_i64(
+                                            fnv64_mix_i64(
+                                                fnv64_mix_i64(
+                                                    fnv64_mix_i64(
+                                                        Hash64(hi: FNV_INIT_HI, lo: FNV_INIT_LO),
+                                                        scale,
+                                                    ),
+                                                    n_dim,
+                                                ),
+                                                n_fact,
+                                            ),
+                                            ht.cap,
+                                        ),
+                                        ht.build_probes,
+                                    ),
+                                    ht.rh_swaps,
+                                ),
+                                ht.max_psl,
+                            ),
+                            res.filtered,
+                        ),
+                        res.matched,
+                    ),
+                    res.probes,
+                ),
+                res.early_exits,
+            ),
+            res.agg_probes,
+        ),
+        res.agg_swaps,
+    );
+
+    fin = loop i {
+        initial .h = h0;
+        initial .active_groups = 0;
+        initial .total_rev = 0;
+        initial .total_profit = 0;
+        initial .global_min = INF_VAL;
+        initial .global_max = 0;
+        while i < AGG_CAP;
+        k = gi(res.agg_key, i);
+        if k != 0 {
+            rv = gi(res.agg_rev, i);
+            pf = gi(res.agg_profit, i);
+            mn = gi(res.agg_min, i);
+            mx = gi(res.agg_max, i);
+            active_groups' = active_groups + 1;
+            total_rev' = total_rev + rv;
+            total_profit' = total_profit + pf;
+            global_min' = if mn < global_min { mn } else { global_min };
+            global_max' = if mx > global_max { mx } else { global_max };
+            h1 = fnv64_mix_i64(h, i);
+            h2 = fnv64_mix_i64(h1, k);
+            h3 = fnv64_mix_i64(h2, gi(res.agg_cnt, i));
+            h4 = fnv64_mix_i64(h3, rv);
+            h5 = fnv64_mix_i64(h4, pf);
+            h6 = fnv64_mix_i64(h5, mn);
+            h' = fnv64_mix_i64(h6, mx);
+        };
+    };
+
+    out_min = if fin.active_groups == 0 { 0 } else { fin.global_min };
+    m.stdout <- "columnar_simd_hash_join scale=${scale} dim=${n_dim} fact=${n_fact}"
+        ++ " ht_cap=${ht.cap} agg_cap=${AGG_CAP} filtered=${res.filtered} matched=${res.matched}"
+        ++ " groups=${fin.active_groups} rh_swaps=${ht.rh_swaps} max_psl=${ht.max_psl}"
+        ++ " probes=${res.probes} early_exits=${res.early_exits} agg_probes=${res.agg_probes}"
+        ++ " agg_swaps=${res.agg_swaps} total_rev=${fin.total_rev} total_profit=${fin.total_profit}"
+        ++ " min_rev=${out_min} max_rev=${fin.global_max} checksum=${fnv_hex(fin.h)}\n";
+    0
+}
