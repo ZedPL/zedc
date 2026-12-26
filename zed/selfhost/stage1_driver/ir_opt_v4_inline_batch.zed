@@ -1,0 +1,495 @@
+//! Batched `O(N + sum callee_ops)` multi-site caller inliner (`1.35x` module cap, phase-boundary
+//! `ir_validate`, `@cryptosafe`-safe) and `-O0`/`-O1` fast dev-tier helpers (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pgo_inline.{
+    InlineBudgetConfig,
+    InlinePlanEntry,
+    plan_workspace_inlines_with_exts,
+};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice, ir_remap_inst};
+import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_fn};
+import stage1_driver.ir_opt_rc_coalesce.{optimize_rc_coalesce_fn};
+import stage1_driver.ir_opt_scalar.{optimize_ir_func};
+import stage1_driver.ir_opt_sccp.{optimize_sccp_fn};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.pgo_driver.{WorkspacePgoProfile};
+import stage1_driver.types.{FnSig};
+
+/// Whole-module inline growth cap (`135/100 = 1.35x`) and per-caller op ceiling (`4800`).
+V4_INL_GROWTH_NUM = 135;
+
+V4_INL_GROWTH_DEN = 100;
+
+V4_INL_MAX_CALLER_OPS = 4800;
+
+/// Summary metrics for one batched workspace inlining pass.
+struct BatchInlineStats {
+    sites_inlined: int,
+    callers_touched: int,
+    orig_total_ops: int,
+    final_total_ops: int,
+    growth_cap_ops: int,
+    skipped_by_growth_cap: int,
+    skipped_by_validate: int,
+}
+
+local struct BatchLayout {
+    fv: [int],
+    blk_entry: [int],
+    site_base_v: [int],
+    site_m: [int],
+    site_base_b: [int],
+}
+
+/// Computes the strict `1.35x` whole-module op ceiling for [orig_total_ops].
+v4_inline_growth_cap(n: int) -> int = if n <= 0 then 0 else n * V4_INL_GROWTH_NUM div V4_INL_GROWTH_DEN;
+
+local param_cnt(g: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(g.block_len, 0, 0) && gi(g.ops, k, -1) == IR[#param];
+    c' = c + 1;
+}.c;
+
+local call_word_has_hi(f: IrFunc, ci: int) -> bool = gi(f.ops, ci, -1) == IR[#call_word]
+    && ci + 1 < f.ops.len
+    && gi(f.ops, ci + 1, -1) == IR[#word_hi]
+    && gi(f.a0, ci + 1, -1) == ci;
+
+local callee_targets_blk0(g: IrFunc) -> bool = loop i {
+    initial .h = false;
+    while i < g.ops.len && !h;
+    op = gi(g.ops, i, -1);
+    h' = op == IR[#jmp] && gi(g.a0, i, -1) == 0
+        || op == IR[#br_if] && (gi(g.a1, i, -1) == 0 || gi(g.a2, i, -1) == 0);
+}.h;
+
+local callee_splice_ok(g: IrFunc, is_w: bool) -> bool {
+    (n, rok, rbad) = (
+        g.ops.len,
+        if is_w then IR[#ret_word] else IR[#ret],
+        if is_w then IR[#ret] else IR[#ret_word],
+    );
+    if g.cryptosafe || n <= 0 || g.num_blocks <= 0 { false } else {
+        st = loop i {
+            initial .ok = true;
+            initial .rets = 0;
+            while i < n && ok;
+            op = gi(g.ops, i, -1);
+            bad = op == rbad || op == IR[#tail_call] || op == IR[#tail_call_indirect];
+            (ok', rets') = if bad then (false, rets) else (ok, rets + (if op == rok then 1 else 0));
+        };
+        st.ok && st.rets > 0 && (g.num_blocks > 1 || gi(g.ops, n - 1, -1) == rok)
+    }
+}
+
+local site_op_growth(g: IrFunc) -> int {
+    d = g.ops.len
+        - param_cnt(g)
+        + (if g.num_blocks == 1 then -2 else if callee_targets_blk0(g) then 1 else 0);
+    if d > 0 then d else 0
+}
+
+local emit_raw(a: IrFunc, op: int, ty: int, x: (int, int, int), p: (int, int, bool)) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(x[0]),
+    a1 = a.a1.push(x[1]),
+    a2 = a.a2.push(x[2]),
+    imm = a.imm.push(0),
+    secret = a.secret.push(0),
+    phi_dsts = if p[2] then a.phi_dsts.push(p[0]) else a.phi_dsts,
+    phi_srcs = if p[2] then a.phi_srcs.push(p[1]) else a.phi_srcs,
+};
+
+local remap_caller_inst(src: IrFunc, idx: int, fv: [int], blk_entry: [int], acc: IrFunc) -> IrFunc {
+    (op, u0, u1, u2) = (gi(src.ops, idx, 0), gi(src.a0, idx, 0), gi(src.a1, idx, 0), gi(src.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(fv, u0, u0) else if op == IR[#jmp] then gi(blk_entry, u0, u0) else u0;
+    m1 = if ir_uses_a1(op) then gi(fv, u1, u1) else if op == IR[#br_if] then gi(blk_entry, u1, u1) else u1;
+    m2 = if ir_uses_a2(op) then gi(fv, u2, u2) else if op == IR[#br_if] then gi(blk_entry, u2, u2) else u2;
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    a1 = acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(src.types, idx, 0)),
+        a0 = acc.a0.push(m0),
+        a1 = acc.a1.push(if ca then acc.call_args.len else if jm then acc.phi_dsts.len else m1),
+        a2 = acc.a2.push(if ca || jm then u2 else m2),
+        imm = acc.imm.push(gi(src.imm, idx, 0)),
+        secret = acc.secret.push(gi(src.secret, idx, 0)),
+    };
+    a1 with {
+        call_args = if ca then ir_push_mapped_slice(
+            a1.call_args,
+            src.call_args,
+            fv,
+            u1,
+            u2,
+        ) else a1.call_args,
+        phi_dsts = if jm then ir_push_mapped_slice(a1.phi_dsts, src.phi_dsts, fv, u1, u2) else a1.phi_dsts,
+        phi_srcs = if jm then ir_push_mapped_slice(a1.phi_srcs, src.phi_srcs, fv, u1, u2) else a1.phi_srcs,
+    }
+}
+
+local build_site_map(f: IrFunc, snap: [IrFunc], entries: [InlinePlanEntry]) -> ([int], int) {
+    n = f.ops.len;
+    st = loop k {
+        initial .sm = fill_ints(n, -1);
+        initial .cnt = 0;
+        initial .cur_ops = n;
+        while k < entries.len;
+        (ci, gid) = (entries[k].call_idx, entries[k].callee_idx);
+        if ci >= 0 && ci < n && gid >= 0 && gid < snap.len && gi(sm, ci, -1) < 0 {
+            (cop, g) = (gi(f.ops, ci, -1), snap[gid]);
+            is_w = cop == IR[#call_word];
+            ok_c = (cop == IR[#call] || is_w)
+                && gi(f.imm, ci, 0) == 0
+                && gi(f.a0, ci, -1) == gid
+                && gi(f.a2, ci, -1) == param_cnt(g)
+                && gi(f.a1, ci, 0) + gi(f.a2, ci, 0) <= f.call_args.len
+                && callee_splice_ok(g, is_w);
+            gr = site_op_growth(g);
+            if ok_c && cur_ops + gr <= V4_INL_MAX_CALLER_OPS {
+                (sm', cnt', cur_ops') = (si(sm, ci, gid), cnt + 1, cur_ops + gr);
+            };
+        };
+    };
+    (st.sm, st.cnt)
+}
+
+local resolve_fv_aliases(fv0: [int]) -> [int] = loop i {
+    initial .fv = fv0;
+    while i < fv0.len;
+    v0 = gi(fv, i, 0);
+    if v0 < 0 {
+        r = loop step {
+            initial .x = v0;
+            while x < 0 && step < 64;
+            x' = gi(fv, 0 - x - 1, 0);
+        }.x;
+        fv' = si(fv, i, if r >= 0 then r else 0);
+    };
+}.fv;
+
+local batch_compute_layout(f: IrFunc, snap: [IrFunc], site_map: [int]) -> BatchLayout {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    st = loop b {
+        initial .fv = fill_ints(n, 0);
+        initial .be = fill_ints(nb, 0);
+        initial .sbv = fill_ints(n, 0);
+        initial .sm = fill_ints(n, 0);
+        initial .sbb = fill_ints(n, 0);
+        initial .cv = 0;
+        initial .cb = 0;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop {
+            initial k = 0;
+            initial .fv1 = fv;
+            initial .sbv1 = sbv;
+            initial .sm1 = sm;
+            initial .sbb1 = sbb;
+            initial .cv1 = cv;
+            initial .cb1 = cb;
+            while k < bl;
+            i = bs + k;
+            gid = gi(site_map, i, -1);
+            if gid < 0 {
+                (fv1', cv1', k') = (si(fv1, i, cv1), cv1 + 1, k + 1);
+            } else {
+                g = snap[gid];
+                (has_wh, p, ast) = (call_word_has_hi(f, i), param_cnt(g), gi(f.a1, i, 0));
+                skip = if has_wh then 2 else 1;
+                sbv1' = si(sbv1, i, cv1);
+                if g.num_blocks == 1 {
+                    bend = g.ops.len - 1;
+                    (rv0, rh0) = (gi(g.a0, bend, 0), gi(g.a1, bend, 0));
+                    r0 = if rv0 < p then 0 - gi(f.call_args, ast + rv0, 0) - 1 else cv1 + (rv0 - p);
+                    r1 = if rh0 < p then 0 - gi(f.call_args, ast + rh0, 0) - 1 else cv1 + (rh0 - p);
+                    fva = si(fv1, i, r0);
+                    (fv1', cv1', k') = (
+                        if has_wh then si(fva, i + 1, r1) else fva,
+                        cv1 + (bend - p),
+                        k + skip,
+                    );
+                } else {
+                    m = if callee_targets_blk0(g) then 1 else 0;
+                    cont_bp = cv1 + m + g.ops.len - p;
+                    fva = si(fv1, i, cont_bp);
+                    (fv1', sm1', sbb1') = (
+                        if has_wh then si(fva, i + 1, cont_bp + 1) else fva,
+                        si(sm1, i, m),
+                        si(sbb1, i, cb1),
+                    );
+                    (cv1', cb1', k') = (cont_bp + skip, cb1 + g.num_blocks + m, k + skip);
+                };
+            };
+        };
+        (fv', be', sbv', sm', sbb') = (inn.fv1, si(be, b, cb), inn.sbv1, inn.sm1, inn.sbb1);
+        (cv', cb') = (inn.cv1, inn.cb1 + 1);
+    };
+    BatchLayout(
+        fv: resolve_fv_aliases(st.fv),
+        blk_entry: st.be,
+        site_base_v: st.sbv,
+        site_m: st.sm,
+        site_base_b: st.sbb,
+    )
+}
+
+local push_blk(a: IrFunc, bs: int) -> IrFunc = a with {
+    block_start = a.block_start.push(bs),
+    block_len = a.block_len.push(a.ops.len - bs),
+};
+
+local emit_callee_blk_ops(
+    g: IrFunc,
+    gv: [int],
+    c: (int, int, int, int, int),
+    hw: bool,
+    acc0: IrFunc,
+) -> IrFunc {
+    (gbs, gbl, skip) = (gi(g.block_start, c[0], 0), gi(g.block_len, c[0], 0), if hw then 2 else 1);
+    loop k {
+        initial .a = acc0;
+        while c[1] + k < gbl;
+        gi_i = gbs + c[1] + k;
+        gop = gi(g.ops, gi_i, -1);
+        a' = if gop == IR[#ret] || gop == IR[#ret_word] {
+            aj = emit_raw(
+                a,
+                IR[#jmp],
+                TY[#i64],
+                (c[3], a.phi_dsts.len, skip),
+                (c[4], gi(gv, gi(g.a0, gi_i, 0), 0), true),
+            );
+            if !hw then aj else aj with {
+                phi_dsts = aj.phi_dsts.push(c[4] + 1),
+                phi_srcs = aj.phi_srcs.push(gi(gv, gi(g.a1, gi_i, 0), 0)),
+            }
+        } else { ir_remap_inst(g, gi_i, gv, c[2], 0, true, a) };
+    }.a
+}
+
+local splice_mblk_site(f: IrFunc, g: IrFunc, i: int, lay: BatchLayout, cur_bs: int, acc0: IrFunc) -> (
+    IrFunc,
+    int,
+) {
+    (kb, p, ast, hw) = (g.num_blocks, param_cnt(g), gi(f.a1, i, 0), call_word_has_hi(f, i));
+    (bv, m, cb_out) = (gi(lay.site_base_v, i, 0), gi(lay.site_m, i, 0), gi(lay.site_base_b, i, 0));
+    (cb, cbp) = (cb_out + kb + m, gi(lay.fv, i, 0));
+    gv = for j in 0..<g.ops.len {
+        if j < p then gi(lay.fv, gi(f.call_args, ast + j, 0), 0) else bv + m + (j - p)
+    };
+    a0 = if m == 1 then emit_raw(
+        acc0,
+        IR[#jmp],
+        TY[#i64],
+        (cb_out + 1, acc0.phi_dsts.len, 0),
+        (0, 0, false),
+    ) else emit_callee_blk_ops(g, gv, (0, p, cb_out, cb, cbp), hw, acc0);
+    a1 = push_blk(a0, cur_bs);
+    gbs0 = if m == 1 then 0 else 1;
+    a2 = loop k {
+        initial .a = a1;
+        while gbs0 + k < kb;
+        (gb, out_bs) = (gbs0 + k, a.ops.len);
+        a' = push_blk(
+            emit_callee_blk_ops(g, gv, (gb, if gb == 0 then p else 0, cb_out + m, cb, cbp), hw, a),
+            out_bs,
+        );
+    }.a;
+    a3 = emit_raw(a2, IR[#block_param], gi(f.types, i, 0), (0, 0, 0), (0, 0, false));
+    a4 = if hw then emit_raw(a3, IR[#block_param], gi(f.types, i + 1, 0), (0, 0, 0), (0, 0, false)) else a3;
+    (a4, a2.ops.len)
+}
+
+local batch_emit_spliced(f: IrFunc, snap: [IrFunc], site_map: [int], lay: BatchLayout) -> IrFunc {
+    res = loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop {
+            initial k = 0;
+            initial .a = acc;
+            initial .cbs = acc.ops.len;
+            while k < bl;
+            i = bs + k;
+            gid = gi(site_map, i, -1);
+            if gid < 0 {
+                (a', k') = (remap_caller_inst(f, i, lay.fv, lay.blk_entry, a), k + 1);
+            } else {
+                g = snap[gid];
+                (has_wh, p, ast) = (call_word_has_hi(f, i), param_cnt(g), gi(f.a1, i, 0));
+                skip = if has_wh then 2 else 1;
+                if g.num_blocks == 1 {
+                    (bend, bv) = (g.ops.len - 1, gi(lay.site_base_v, i, 0));
+                    gv = for j in 0..<g.ops.len {
+                        if j < p then gi(lay.fv, gi(f.call_args, ast + j, 0), 0) else bv + (j - p)
+                    };
+                    a' = loop j {
+                        initial .aa = a;
+                        while p + j < bend;
+                        aa' = ir_remap_inst(g, p + j, gv, 0, 0, true, aa);
+                    }.aa;
+                    k' = k + skip;
+                } else {
+                    (a', cbs') = splice_mblk_site(f, g, i, lay, cbs, a);
+                    k' = k + skip;
+                };
+            };
+        };
+        acc' = push_blk(inn.a, inn.cbs);
+    }.acc;
+    res with { num_blocks = res.block_start.len }
+}
+
+/// Splices all approved callsites [entries] into caller [f0] in one `O(N + sum callee_ops)` pass, gated
+/// fail-closed by a single phase-boundary `ir_validate`.
+v4_batch_splice_caller(f0: IrFunc, snap: [IrFunc], entries: [InlinePlanEntry]) -> (IrFunc, int) {
+    if f0.cryptosafe || entries.len == 0 { (f0, 0) } else {
+        (site_map, cnt) = build_site_map(f0, snap, entries);
+        if cnt == 0 { (f0, 0) } else {
+            lay = batch_compute_layout(f0, snap, site_map);
+            cand = batch_emit_spliced(f0, snap, site_map, lay);
+            if ir_validate(cand) is [int] then (cand, cnt) else (f0, 0)
+        }
+    }
+}
+
+/// Applies [plan] across [irs] using single-pass batch splicing, enforcing a strict `[max_growth_num]/100`
+/// whole-module op growth cap (`135` = `1.35x`) and returning `(new_irs, fn_touched, stats)`.
+v4_batch_inline_with_plan(irs: [IrFunc], plan: [InlinePlanEntry], max_growth_num: int) -> (
+    [IrFunc],
+    [int],
+    BatchInlineStats,
+) {
+    n = irs.len;
+    orig_tot = loop i {
+        initial .s = 0;
+        while i < n;
+        s' = s + irs[i].ops.len;
+    }.s;
+    cap_ops = if orig_tot <= 0 then 0 else orig_tot * max_growth_num div V4_INL_GROWTH_DEN;
+    flt = loop k {
+        initial .by_u: Map(int, [InlinePlanEntry]) = Map();
+        initial .cur_tot = orig_tot;
+        initial .cops = for i in 0..<n { irs[i].ops.len };
+        initial .sk_cap = 0;
+        while k < plan.len;
+        e = plan[k];
+        (u, v) = (e.caller_idx, e.callee_idx);
+        if u >= 0 && u < n && v >= 0 && v < n && u != v && !irs[u].cryptosafe && !irs[v].cryptosafe {
+            (gr, cu) = (site_op_growth(irs[v]), gi(cops, u, 0));
+            if cur_tot + gr <= cap_ops && cu + gr <= V4_INL_MAX_CALLER_OPS {
+                prev = match by_u.get(u) { #notFound -> [], xs -> xs };
+                (by_u', cur_tot', cops') = (by_u.set(u, prev.push(e)), cur_tot + gr, si(cops, u, cu + gr));
+            } else {
+                sk_cap' = sk_cap + 1;
+            };
+        };
+    };
+    ap = loop u {
+        initial .out: [IrFunc] = [];
+        initial .touched = fill_ints(n, 0);
+        initial .sites = 0;
+        initial .ct = 0;
+        initial .sk_val = 0;
+        initial .fin_tot = 0;
+        while u < n;
+        (fu, did, sv) = match flt.by_u.get(u) {
+            #notFound -> (irs[u], 0, 0),
+            es -> {
+                (f1, c1) = v4_batch_splice_caller(irs[u], irs, es);
+                if c1 > 0 then (f1, c1, 0) else (irs[u], 0, 1)
+            },
+        };
+        (out', touched') = (out.push(fu), if did > 0 then si(touched, u, 1) else touched);
+        (sites', ct', sk_val', fin_tot') = (
+            sites + did,
+            ct + (if did > 0 then 1 else 0),
+            sk_val + sv,
+            fin_tot + fu.ops.len,
+        );
+    };
+    (
+        ap.out,
+        ap.touched,
+        BatchInlineStats(
+            sites_inlined: ap.sites,
+            callers_touched: ap.ct,
+            orig_total_ops: orig_tot,
+            final_total_ops: ap.fin_tot,
+            growth_cap_ops: cap_ops,
+            skipped_by_growth_cap: flt.sk_cap,
+            skipped_by_validate: ap.sk_val,
+        ),
+    )
+}
+
+/// Plans and executes one batched workspace inline round with strict `1.35x` whole-module growth cap, running
+/// post-inline `optimize_ir_func` ONLY on touched callers (`PortCaps = []`).
+v4_batch_inline_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> ([IrFunc], [int], BatchInlineStats) {
+    if fns.len != irs.len || irs.len == 0 { v4_batch_inline_with_plan(irs, [], V4_INL_GROWTH_NUM) } else {
+        names = for i in 0..<fns.len { fns[i].export_name };
+        prof = WorkspacePgoProfile(funcs: Map(), callgraph: #none, valid_funcs: 0);
+        cfg = InlineBudgetConfig(
+            hot_max_ops: 280,
+            warm_max_ops: 140,
+            cold_max_ops: 0,
+            max_caller_growth_ops: 2400,
+            rc_elision_bonus: 18,
+            const_arg_bonus: 24,
+            loop_depth_multiplier: 2,
+        );
+        plan = plan_workspace_inlines_with_exts(names, irs, exts.names, prof, cfg);
+        (inlined, touched, st) = v4_batch_inline_with_plan(irs, plan, V4_INL_GROWTH_NUM);
+        if st.sites_inlined == 0 { (irs, touched, st) } else {
+            opt = for u in 0..<inlined.len {
+                if gi(touched, u, 0) != 0 then optimize_ir_func(inlined[u], exts, fns.len) else inlined[u]
+            };
+            (opt, touched, st)
+        }
+    }
+}
+
+/// Parses `-O0`/`-O1`/`-O2`/`-O3` CLI flags (before `--`) with `ZED_OPT_LEVEL` fallback.
+parse_fast_opt_tier(raw_argv: [Utf8String], env_opt: Utf8String) -> (int, [Utf8String]) {
+    st = loop i {
+        initial .ct = -1;
+        initial .tail = false;
+        initial .kept: [Utf8String] = [];
+        while i < raw_argv.len;
+        tok = raw_argv[i] else #outOfBounds -> @sentinel "";
+        if i == 0 || tail {
+            kept*.push(tok);
+        } else if tok == "--" {
+            (tail', kept') = (true, kept.push(tok));
+        } else if tok == "-O0" || tok == "-O1" || tok == "-O2" || tok == "-O3" {
+            ct' = if tok == "-O0" then 0 else if tok == "-O1" then 1 else 2;
+        } else {
+            kept*.push(tok);
+        };
+    };
+    et = if env_opt == "0" then 0 else if env_opt == "1" then 1 else 2;
+    (if st.ct >= 0 then st.ct else et, st.kept)
+}
+
+/// Fast dev-compile optimizer (`0`: validate-only `-O0`; `1`: single-pass `-O1`), preserving `@cryptosafe`.
+fast_opt_workspace_tier(irs: [IrFunc], exts: ExtPool, opt_tier: int) -> [IrFunc] = if opt_tier <= 0
+    || irs.len == 0 { irs } else {
+    (fc, en) = (irs.len, exts.names);
+    for i in 0..<fc {
+        f0 = irs[i];
+        if f0.cryptosafe || f0.ops.len == 0 { f0 } else {
+            f1 = optimize_ir_func(f0, exts, fc);
+            (f2, _) = optimize_cfg_simplify_fn(f1);
+            (f3, _) = optimize_sccp_fn(f2);
+            (f4, _) = optimize_rc_coalesce_fn(f3, fc, en);
+            if ir_validate(f4) is [int] then f4 else f0
+        }
+    }
+};
