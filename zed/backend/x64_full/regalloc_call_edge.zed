@@ -1,0 +1,288 @@
+//! Call-boundary volatile allocation hints, single-use immediate-consumer transient elision, and
+//! flag-arithmetic conditional increment (`cmp; adc/sbb`) helpers for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Consumed by `regalloc.zed` and RTG verification suites.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
+import if_convert.{x64_count_val_uses};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_call_args, ra_sysv_gpr_arg};
+import liveness.{LiveInfo};
+import lower_bigint.{BI_RELOC};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{OPC, WIDTH};
+
+/// Constants for call-edge hints, single-use elision tags, and x86-64 `adc`/`sbb` encoding.
+local CE_K = {
+    #none -> -1,
+    #no -> 0,
+    #yes -> 1,
+    #elide_alu -> 1,
+    #elide_call -> 2,
+    #bit_on -> 1,
+    #rex_w64 -> 1,
+    #ext_adc -> 2,
+    #ext_sbb -> 3,
+    #imm_zero -> 0,
+    #imm_neg1 -> -1,
+    #sign_shift -> 63,
+};
+
+/// Call-boundary volatile-allocation and single-use immediate-elision plan for `regalloc_fn`.
+///
+/// ## Fields
+/// - [gpr_hint]: Preferred SysV ABI volatile GPR (`rdi,rsi,rdx,rcx,r8,r9`) for call-dead args, or `-1`.
+/// - [xmm_hint]: Preferred SysV ABI volatile XMM (`0..=7`) for call-dead `f64` args, or `-1`.
+/// - [call_dead]: `1` iff vreg `v` is dead AT a call site (`end_pos[v] == call_idx && crosses_call == 0`).
+/// - [single_imm]: `1` (ALU imm) or `2` (call arg) iff single-use `const_i64` consumed directly by `v + 1`.
+struct CallEdgePlan { gpr_hint: [int], xmm_hint: [int], call_dead: [int], single_imm: [int] }
+
+/// Detected flag-arithmetic conditional increment/decrement site (`cnt += (a <u b)` -> `cmp; adc/sbb`).
+///
+/// ## Fields
+/// - [cmp_v]: Instruction index of the unsigned `IR_CMP`.
+/// - [acc_v]: Instruction index of the immediately following `IR_ADD` or `IR_SUB`.
+/// - [cnt_v]: Accumulator vreg (`cnt`) updated by the carry flag.
+/// - [lhs_v]: Left operand of the unsigned comparison.
+/// - [rhs_v]: Right operand of the unsigned comparison.
+/// - [cc]: Unsigned x86-64 condition code (`CC[#b]`, `CC[#ae]`, `CC[#a]`, or `CC[#be]`).
+/// - [use_sbb]: `true` when emitted with `sbb` (`sbb cnt, -1` or `sbb cnt, 0`), `false` for `adc`.
+/// - [swap_cmp]: `true` when operands are swapped (`cmp rhs, lhs`) to normalize `>u`/`<=u` into `CF`.
+/// - [is_sub]: `true` for conditional decrement (`cnt -= cond`), `false` for increment (`cnt += cond`).
+struct FlagArithSite {
+    cmp_v: int,
+    acc_v: int,
+    cnt_v: int,
+    lhs_v: int,
+    rhs_v: int,
+    cc: int,
+    use_sbb: bool,
+    swap_cmp: bool,
+    is_sub: bool,
+}
+
+/// Returns `true` iff [r] is a System V AMD64 volatile (caller-saved) GPR (`rax,rcx,rdx,rsi,rdi,r8..r11`).
+ra_call_edge_is_volatile_gpr(r: int) -> bool = r >= 0
+    && r < ABI[#reg_count]
+    && bitAnd(shr(ABI[#sysv_caller_saved_gpr_mask], r), CE_K[#bit_on]) != 0;
+
+/// Returns `true` iff [r] is a System V AMD64 volatile XMM register (`xmm0..xmm15`).
+ra_call_edge_is_volatile_xmm(r: int) -> bool = r >= 0 && r < ABI[#reg_count];
+
+/// Returns `true` iff vreg [v] is dead AT [call_idx] (`end_pos[v] == call_idx`) and NOT live past any call.
+ra_call_edge_can_use_volatile(live: LiveInfo, v: int, call_idx: int) -> bool = v >= 0
+    && v < live.end_pos.len
+    && call_idx >= 0
+    && gi(live.end_pos, v, CE_K[#none]) == call_idx
+    && gi(live.crosses_call, v, CE_K[#yes]) == CE_K[#no];
+
+/// Returns `true` iff [call_args[start .. start + len)] contains vreg [v].
+local call_args_has(fn: IrFunc, start: int, len: int, v: int) -> bool = loop k {
+    initial .found = false;
+    while k < len && !found;
+    if gi(fn.call_args, start + k, CE_K[#none]) == v {
+        found' = true;
+    };
+}.found;
+
+/// Records SysV ABI volatile arg-register hints for all arguments dead AT call instruction [ci].
+local scan_call_edge_at(fn: IrFunc, live: LiveInfo, ci: int, gh0: [int], xh0: [int], cd0: [int]) -> (
+    [int],
+    [int],
+    [int],
+) {
+    (start, len) = (gi(fn.a1, ci, 0), gi(fn.a2, ci, 0));
+    res = loop k {
+        initial .gh = gh0;
+        initial .xh = xh0;
+        initial .cd = cd0;
+        initial g_idx = 0;
+        initial x_idx = 0;
+        while k < len;
+        av = gi(fn.call_args, start + k, CE_K[#none]);
+        is_f64 = av >= 0 && gi(fn.types, av, 0) == TY[#f64];
+        if ra_call_edge_can_use_volatile(live, av, ci) {
+            cd' = si(cd, av, CE_K[#yes]);
+            if is_f64 {
+                if x_idx < ABI[#sysv_xmm_arg_max] && gi(xh, av, CE_K[#none]) < 0 {
+                    xh' = si(xh, av, x_idx);
+                };
+            } else {
+                if g_idx < ABI[#sysv_gpr_arg_max] && gi(gh, av, CE_K[#none]) < 0 {
+                    gh' = si(gh, av, ra_sysv_gpr_arg(g_idx));
+                };
+            };
+        };
+        if is_f64 {
+            x_idx' = x_idx + 1;
+        } else {
+            g_idx' = g_idx + 1;
+        };
+    };
+    (res.gh, res.xh, res.cd)
+}
+
+/// Computes single-use immediate-consumer transient elision flags (`1` ALU, `2` call arg, `0` otherwise).
+local compute_single_imm_elide(
+    fn: IrFunc,
+    vblk: [int],
+    live: LiveInfo,
+    raw_uses: [int],
+    imm_only: [int],
+) -> [int] {
+    n = fn.ops.len;
+    for i in 0..<n {
+        op = gi(fn.ops, i, CE_K[#none]);
+        nxt = i + 1;
+        base_ok = op == IR[#const_i64]
+            && fits_i32(gi(fn.imm, i, 0))
+            && gi(raw_uses, i, 0) == CE_K[#yes]
+            && nxt < n
+            && gi(vblk, i, CE_K[#none]) == gi(vblk, nxt, CE_K[#none] - 1)
+            && gi(live.end_pos, i, CE_K[#none]) == nxt;
+        if !base_ok { CE_K[#no] } else if gi(imm_only, i, CE_K[#no]) != CE_K[#no] { CE_K[#elide_alu] } else {
+            nop = gi(fn.ops, nxt, CE_K[#none]);
+            not_fp = !(nop == IR[#call_indirect] || nop == IR[#tail_call_indirect])
+                || gi(fn.a0, nxt, CE_K[#none]) != i;
+            if ir_uses_call_args(nop)
+                && not_fp
+                && call_args_has(fn, gi(fn.a1, nxt, 0), gi(fn.a2, nxt, 0), i) { CE_K[#elide_call] } else {
+                CE_K[#no]
+            }
+        }
+    }
+}
+
+/// Analyzes call-boundary volatile register hints and single-use immediate-consumer elision in `O(N + A)`.
+///
+/// Strictly returns a neutral all-disabled plan when `fn.cryptosafe` is `true`.
+ra_analyze_call_edges(fn: IrFunc, vblk: [int], live: LiveInfo, imm_only: [int]) -> CallEdgePlan {
+    n = fn.ops.len;
+    if fn.cryptosafe {
+        CallEdgePlan(
+            gpr_hint: fill_ints(n, CE_K[#none]),
+            xmm_hint: fill_ints(n, CE_K[#none]),
+            call_dead: fill_ints(n, CE_K[#no]),
+            single_imm: fill_ints(n, CE_K[#no]),
+        )
+    } else {
+        raw_uses = x64_count_val_uses(fn);
+        hints = loop i {
+            initial .gh = fill_ints(n, CE_K[#none]);
+            initial .xh = fill_ints(n, CE_K[#none]);
+            initial .cd = fill_ints(n, CE_K[#no]);
+            while i < n;
+            if ir_uses_call_args(gi(fn.ops, i, CE_K[#none])) {
+                (gh', xh', cd') = scan_call_edge_at(fn, live, i, gh, xh, cd);
+            };
+        };
+        si_el = compute_single_imm_elide(fn, vblk, live, raw_uses, imm_only);
+        CallEdgePlan(gpr_hint: hints.gh, xmm_hint: hints.xh, call_dead: hints.cd, single_imm: si_el)
+    }
+}
+
+/// Returns `true` iff [cc] is an unsigned carry-flag condition code (`<u`, `>=u`, `>u`, `<=u`).
+ra_flag_arith_cc_supported(cc: int) -> bool = cc == CC[#b] || cc == CC[#ae] || cc == CC[#a] || cc == CC[#be];
+
+/// Computes `(use_sbb, swap_cmp, imm_val)` for flag-arithmetic `cnt +/-= (lhs <cc> rhs)`.
+local flag_arith_mode(cc: int, is_sub: bool) -> (bool, bool, int) {
+    swap_cmp = cc == CC[#a] || cc == CC[#be];
+    cf_is_one = cc == CC[#b] || cc == CC[#a];
+    if !is_sub {
+        if cf_is_one then (false, swap_cmp, CE_K[#imm_zero]) else (true, swap_cmp, CE_K[#imm_neg1])
+    } else { if cf_is_one then (true, swap_cmp, CE_K[#imm_zero]) else (false, swap_cmp, CE_K[#imm_neg1]) }
+}
+
+/// Detects adjacent `IR_CMP(a, b, unsigned_cc) -> IR_ADD/IR_SUB(cnt, cmp)` sites outside `@cryptosafe`.
+ra_detect_flag_arith_sites(fn: IrFunc, vblk: [int]) -> [FlagArithSite] = if fn.cryptosafe { [] } else {
+    raw_uses = x64_count_val_uses(fn);
+    n = fn.ops.len;
+    loop i {
+        initial .out: [FlagArithSite] = [];
+        while i + 1 < n;
+        op = gi(fn.ops, i, CE_K[#none]);
+        cc = gi(fn.a2, i, CE_K[#none]);
+        cmp_ok = op == IR[#cmp]
+            && gi(fn.imm, i, CE_K[#no]) != BI_RELOC[#ir_int_checked]
+            && ra_flag_arith_cc_supported(cc)
+            && gi(raw_uses, i, 0) == CE_K[#yes]
+            && gi(vblk, i, CE_K[#none]) == gi(vblk, i + 1, CE_K[#none] - 1);
+        if cmp_ok {
+            j = i + 1;
+            nop = gi(fn.ops, j, CE_K[#none]);
+            unchk = gi(fn.imm, j, CE_K[#no]) != BI_RELOC[#ir_int_checked];
+            (u0, u1) = (gi(fn.a0, j, CE_K[#none]), gi(fn.a1, j, CE_K[#none]));
+            if unchk && nop == IR[#add] && (u0 == i || u1 == i) && u0 != u1 {
+                cnt_v = if u0 == i then u1 else u0;
+                (use_sbb, swap_cmp, _) = flag_arith_mode(cc, false);
+                out*.push(
+                    FlagArithSite(
+                        cmp_v: i,
+                        acc_v: j,
+                        cnt_v:,
+                        lhs_v: gi(fn.a0, i, CE_K[#none]),
+                        rhs_v: gi(fn.a1, i, CE_K[#none]),
+                        cc:,
+                        use_sbb:,
+                        swap_cmp:,
+                        is_sub: false,
+                    ),
+                );
+            } else if unchk && nop == IR[#sub] && u1 == i && u0 != i {
+                (use_sbb, swap_cmp, _) = flag_arith_mode(cc, true);
+                out*.push(
+                    FlagArithSite(
+                        cmp_v: i,
+                        acc_v: j,
+                        cnt_v: u0,
+                        lhs_v: gi(fn.a0, i, CE_K[#none]),
+                        rhs_v: gi(fn.a1, i, CE_K[#none]),
+                        cc:,
+                        use_sbb:,
+                        swap_cmp:,
+                        is_sub: true,
+                    ),
+                );
+            };
+        };
+    }.out
+};
+
+/// Emits 7-byte x86-64 `cmp r_a, r_b; adc/sbb cnt_reg, 0/-1` for conditional increment/decrement.
+///
+/// Fails closed with `#cryptosafeBlocked` when [cryptosafe] is `true`.
+emit_flag_arith_cond_inc(
+    buf: [int],
+    cryptosafe: bool,
+    cnt_reg: int,
+    lhs_reg: int,
+    rhs_reg: int,
+    cc: int,
+    is_sub: bool,
+) -> [int] | #cryptosafeBlocked | #invalidReg | #unsupportedCc = if cryptosafe {
+    #cryptosafeBlocked
+} else if !reg_ok(cnt_reg) || !reg_ok(lhs_reg) || !reg_ok(rhs_reg) {
+    #invalidReg
+} else if !ra_flag_arith_cc_supported(cc) { #unsupportedCc } else {
+    (use_sbb, swap_cmp, imm_val) = flag_arith_mode(cc, is_sub);
+    (ra, rb) = if swap_cmp then (rhs_reg, lhs_reg) else (lhs_reg, rhs_reg);
+    ext = if use_sbb then CE_K[#ext_sbb] else CE_K[#ext_adc];
+    b1 = push_opt_rex(buf, CE_K[#rex_w64], rb, 0, ra, true).push(OPC[#cmp_rr]).push(calc_modrm_rr(rb, ra));
+    push_opt_rex(b1, CE_K[#rex_w64], 0, 0, cnt_reg, true)
+        .push(OPC[#alu_ri8])
+        .push(calc_modrm_rr(ext, cnt_reg))
+        .push(bitAnd(imm_val, WIDTH[#byte_mask]))
+};
+
+/// Evaluates exact 64-bit x86-64 `cmp; adc/sbb` carry-flag semantics for `(cnt, lhs, rhs, cc, is_sub)`.
+eval_flag_arith_cond_inc(cnt: int, lhs: int, rhs: int, cc: int, is_sub: bool) -> int
+    | #unsupportedCc = if !ra_flag_arith_cc_supported(cc) { #unsupportedCc } else {
+    (use_sbb, swap_cmp, imm_val) = flag_arith_mode(cc, is_sub);
+    (a, b) = if swap_cmp then (rhs, lhs) else (lhs, rhs);
+    sign_bit = shl(CE_K[#bit_on], CE_K[#sign_shift]);
+    cf = if bitXor(a, sign_bit) < bitXor(b, sign_bit) then CE_K[#yes] else CE_K[#no];
+    if use_sbb then cnt - (imm_val + cf) else cnt + imm_val + cf
+};
