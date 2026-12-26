@@ -14861,19 +14861,27 @@ static inline uint64_t s1_win_floor_rem_u64(int64_t ts, int64_t step) {
     return (r >= 0) ? (uint64_t)r : ((uint64_t)step - (uint64_t)(0ULL - (uint64_t)r));
 }
 
-/* Overflow-free clipped window bounds `[clamp(ts - d), clamp(ts + (wsize - d))]` for `0 <= d < wsize`. */
-static inline void s1_win_bounds_clipped(
+static inline int64_t s1_win_clamp_i64(s1_i128 v) {
+    if (v < (s1_i128)INT64_MIN) return INT64_MIN;
+    if (v > (s1_i128)INT64_MAX) return INT64_MAX;
+    return (int64_t)v;
+}
+
+/* Overflow-free __int128 window bounds `[clamp(ts - d), clamp(ts - d + wsize)]` for `0 <= d < wsize`.
+ * Returns the exact unclamped mathematical end `ts - d + wsize` so watermark comparisons at INT64_MAX
+ * do not spuriously drop events in the active terminal window. */
+static inline s1_i128 s1_win_bounds_clipped(
     int64_t ts,
     int64_t wsize,
     uint64_t d,
     int64_t *out_start,
     int64_t *out_end
 ) {
-    uint64_t dist_min = (uint64_t)ts - (uint64_t)INT64_MIN;
-    *out_start = (d >= dist_min) ? INT64_MIN : (int64_t)((uint64_t)ts - d);
-    uint64_t rem_up = (uint64_t)wsize - d;
-    uint64_t dist_max = (uint64_t)INT64_MAX - (uint64_t)ts;
-    *out_end = (rem_up >= dist_max) ? INT64_MAX : (int64_t)((uint64_t)ts + rem_up);
+    s1_i128 bstart_exact = (s1_i128)ts - (s1_i128)d;
+    s1_i128 bend_exact = bstart_exact + (s1_i128)wsize;
+    *out_start = s1_win_clamp_i64(bstart_exact);
+    *out_end = s1_win_clamp_i64(bend_exact);
+    return bend_exact;
 }
 
 int64_t s1_arr_window_late(int64_t arr_ptr, int64_t wsize, int64_t lateness) {
@@ -14894,12 +14902,10 @@ int64_t s1_arr_window_late(int64_t arr_ptr, int64_t wsize, int64_t lateness) {
             int64_t ts = ws[0];
             uint64_t d = s1_win_floor_rem_u64(ts, wsize);
             int64_t bstart = 0, bend = 0;
-            s1_win_bounds_clipped(ts, wsize, d, &bstart, &bend);
+            s1_i128 bend_exact = s1_win_bounds_clipped(ts, wsize, d, &bstart, &bend);
             if (has_max && lateness >= 0) {
-                uint64_t dist_min = (uint64_t)max_ts - (uint64_t)INT64_MIN;
-                int64_t wm = ((uint64_t)lateness >= dist_min)
-                    ? INT64_MIN : (int64_t)((uint64_t)max_ts - (uint64_t)lateness);
-                if (bend <= wm) continue;
+                s1_i128 wm = (s1_i128)max_ts - (s1_i128)lateness;
+                if (bend_exact <= wm) continue;
             }
             if (!has_max || ts > max_ts) { max_ts = ts; has_max = 1; }
             if (ws[3] == 0) continue;
