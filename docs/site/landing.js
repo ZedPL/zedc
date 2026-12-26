@@ -10,15 +10,15 @@ export const SHOWCASE_EXAMPLES = [
   {
     id: 'loops-records',
     tab: '1. Pure Functions & Loops',
-    kicker: 'Lesson 1 · Pure expressions, records & loop generations',
-    title: 'Clear state transitions with acc\' and dot-exposed .total\'',
+    kicker: 'Lesson 1 · Pure expressions, dot-exposed records & loop generations',
+    title: 'Clear state transitions with acc\' loops and dot-exposed .total / .count fields',
     blurb:
-      'Values never secretly mutate. In a loop, write a trailing acc\' to return one scalar value, or dot-expose .total\' and .count\' to return a named record — both compile to tight register loops with zero heap allocations.',
+      'Values never secretly mutate. Private loop accumulators return their final generation with a trailing acc\' (while dot-exposed initial .acc loop frames always use explicit .acc / .acc\'), and blocks expose named record fields with leading .total / .count — compiling to tight register loops with zero heap allocations.',
     topicAnchor: '#showcase-overview',
     topicLabel: 'Try loop generations live',
     expected: 'int:185',
     output: '185',
-    code: `// Loop generations: trailing \`acc'\` returns one value; dot-exposed \`.total'\` returns a record.
+    code: `// Loop generations: trailing \`acc'\` returns a scalar; dot-exposed \`.total\` / \`.count\` return a record.
 sumTriples(n: int[1..]) -> int = loop i {
   initial acc = 0;
   while i < n;
@@ -26,13 +26,15 @@ sumTriples(n: int[1..]) -> int = loop i {
   acc'
 };
 
-tally(n: int[1..]) = loop i {
-  initial .total = 0;
-  initial .count = 0;
-  while i < n;
-  .total' = total + (i + 1) * 10;
-  .count' = count + 1;
-};
+tally(n: int[1..]) {
+  .total = loop i {
+    initial acc = 0;
+    while i < n;
+    acc' = acc + (i + 1) * 10;
+    acc'
+  };
+  .count = n;
+}
 
 stats = tally(5);
 sumTriples(4) + stats.total + stats.count`,
@@ -184,11 +186,11 @@ velocity(3.0 with units("s"))`,
   },
   {
     id: 'partial-evaluation',
-    tab: '8. Unified PE & 6+1 Targets',
-    kicker: 'Lesson 8 · Unified partial evaluation (mix / Futamura), 536 B ELF & 6+1 targets',
-    title: 'One pure function: folded, Futamura-specialized, or pruned to a 536 B ELF',
+    tab: '8. Unified PE, ZABI v1 & Kintex-7',
+    kicker: 'Lesson 8 · Unified partial evaluation (mix / Futamura), ZABI v1 cross-targets & Kintex-7 .bit',
+    title: 'One pure function: folded, Futamura-specialized, 536 B ELF, or direct Kintex-7 .bit',
     blurb:
-      'There is no separate compile-time dialect. Unified partial evaluation (mix) folds constants, specializes interpreters via Futamura projection, bakes tables into .rodata, and cross-compiles natively to 6 native targets + WASI (down to a 536 B static-syscall Linux ELF).',
+      'There is no separate compile-time dialect. Unified partial evaluation (mix) folds constants, specializes interpreters via Futamura projection, bakes tables into .rodata, and compiles through zedc (static host) and zedc-cross (ZABI v1 dynlibs) to 6 native targets + WASI (down to a 536 B static-syscall Linux ELF) plus direct Kintex-7 xc7k70t .bit FPGA bitstreams.',
     topicAnchor: '#interleaved-pe',
     topicLabel: 'See partial evaluation live',
     expected: 'int:256',
