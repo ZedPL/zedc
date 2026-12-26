@@ -1,0 +1,495 @@
+//! Shared struct-pattern resolution (`S63`) and iterative pattern typechecking (`S64`) for `match` arms and
+//! pattern destructuring (`PortCaps = []`, zero recursion).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
+import syntax.ast.{arena_pat, arena_ty};
+import syntax.ast.ids.{PatId};
+import syntax.ast.ty_pat.{PatAtom, PatCtor, PatField, PatIs, PatList};
+import stage1_driver.lower_frames.{LowerRo};
+import stage1_driver.lower_union.{s1_find_field_pos, s1_lookup_struct_layout, s1_struct_same_layout};
+import stage1_driver.lower_union.{s1_type_compat_env};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_describe, s1_union_members_env};
+import stage1_driver.s1_types.{s1_union_merge};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+local type Str = Utf8String;
+
+local type SubList = [(PatId, S1Type)];
+
+local type PatStepRes = (S1Type, SubList);
+
+type GuardTagTarget = #tuple(int) | #ctor(Str) | #rec([PatField]) | #list;
+
+local rsym(ro: LowerRo, s: SymId) -> Str = interner_resolve_or_empty(ro.it, s);
+
+local ty_at(ts: [S1Type], i: int) -> S1Type = if i >= 0 && i < ts.len then ts[i] else #any;
+
+local unr_err(w: Str, ty: S1Type) -> CompileErr = err_check(
+    "E_UNREACHABLE_MATCH_ARM: " ++ w ++ " cannot match `" ++ s1_type_describe(ty) ++ "`",
+);
+
+local unk_field(fnm: Str, on: Str) -> CompileErr = err_check(
+    "E_UNKNOWN_FIELD: unknown field `" ++ fnm ++ "` on " ++ on,
+);
+
+local join_pat_path(ro: LowerRo, segs: [SymId]) -> Str = if segs.len == 0 { "" } else if segs.len == 1 {
+    rsym(ro, segs[0])
+} else { for k in 0..<segs.len { rsym(ro, segs[k]) }.concat(".") };
+
+/// Resolves the canonical struct name of constructor pattern [pc] using the full module-aliased path,
+/// returning `E_RES_UNRESOLVED` when no such struct exists in scope (`S63`).
+resolve_pat_struct(ro: LowerRo, pc: PatCtor) -> Str | CompileErr {
+    qnm = join_pat_path(ro, pc.path);
+    me = ro.mod_env;
+    cand: Str = if me.struct_canon.contains(qnm) { me.struct_canon.get(qnm) } else if me.alias_canon.contains(
+        qnm,
+    ) {
+        match s1_expand_alias(me.aliases, #alias(me.alias_canon.get(qnm))) { #struct(sn) -> sn, _ -> "" }
+    } else if me.aliases.contains(qnm) {
+        match s1_expand_alias(me.aliases, me.aliases.get(qnm)) { #struct(sn) -> sn, _ -> "" }
+    } else {
+        match me.struct_by_name.get(qnm) {
+            #notFound -> "",
+            si -> if si >= 0 && si < me.structs.len then me.structs[si].name else "",
+        }
+    };
+    if cand == "" || s1_lookup_struct_layout(me, cand).name == "" {
+        err_check("E_RES_UNRESOLVED: unknown struct `" ++ qnm ++ "` in pattern")
+    } else { cand }
+}
+
+local has_any_m(ms: [S1Type]) -> bool = loop k {
+    initial .y = false;
+    while k < ms.len && !y;
+    y' = ms[k] is #any || ms[k] is #alias(_);
+}.y;
+
+local merge_opt(c: S1Type | #none, a: S1Type) -> S1Type = match c { #none -> a, p -> s1_union_merge(p, a) };
+
+local merge_vec(acc: [S1Type], ts: [S1Type], hit: bool) -> [S1Type] = if !hit { ts } else {
+    for j in 0..<ts.len { s1_union_merge(acc[j], ts[j]) }
+};
+
+local mk_subs(ps: [PatId], ty: S1Type) -> SubList = for k in 0..<ps.len { (gi(ps, k, -1), ty) };
+
+local field_subs(rfs: [PatField], fts: [S1Type], use_fts: bool) -> SubList = loop k {
+    initial .o: SubList = [];
+    while k < rfs.len;
+    o' = match rfs[k].pat { #none -> o, sp -> o.push((sp, if use_fts then ty_at(fts, k) else #any)) };
+}.o;
+
+local atom_overlap(ro: LowerRo, ma: S1Type, mb: S1Type) -> bool = ma is #any
+    || mb is #any
+    || ma is #alias(_)
+    || mb is #alias(_)
+    || s1_type_compat_env(ro.mod_env, ma, mb)
+    || s1_type_compat_env(ro.mod_env, mb, ma)
+    || match (ma, mb) {
+        ((#atom(na), #atomVal(nb, _))
+        | (#atomVal(na, _), #atom(nb))
+        | (#atomVal(na, _), #atomVal(nb, _))) -> na == nb,
+        (#unit, #tuple(tb)) -> tb.len == 0,
+        (#tuple(ta), #unit) -> ta.len == 0,
+        (#tuple(ta), #tuple(tb)) -> ta.len == tb.len,
+        ((#array(_), #array(_)) | (#set(_), #set(_)) | (#map(_, _), #map(_, _))) -> true,
+        (#fn(pa, _), #fn(pb, _)) -> pa.len == pb.len,
+        _ -> false,
+    };
+
+/// Returns `true` iff types [a] and [b] have a non-empty runtime overlap under `ro.mod_env.aliases`.
+s1_types_overlap(ro: LowerRo, a: S1Type, b: S1Type) -> bool {
+    (ams, bms) = (s1_union_members_env(ro.mod_env.aliases, a), s1_union_members_env(ro.mod_env.aliases, b));
+    loop i {
+        initial .hit = false;
+        while i < ams.len && !hit;
+        hit' = loop j {
+            initial .h = false;
+            while j < bms.len && !h;
+            h' = atom_overlap(ro, ams[i], bms[j]);
+        }.h;
+    }.hit
+}
+
+local check_rec_member(ro: LowerRo, mt: S1Type, rfs: [PatField]) -> [S1Type] | #missing(Str) | #notRec {
+    spec: ([Str], [S1Type]) | #no = match mt {
+        #struct(sn) -> {
+            sl = s1_lookup_struct_layout(ro.mod_env, sn);
+            if sl.name != "" then (sl.fields, sl.field_types) else #no
+        },
+        #record(rfns, rftys) -> (rfns, rftys),
+        #mainArgs -> (["args"], [#array(#str)]),
+        _ -> #no,
+    };
+    match spec {
+        #no -> #notRec,
+        (fns, ftys) -> {
+            st = loop k {
+                initial .ts: [S1Type] = [];
+                initial .miss = "";
+                while k < rfs.len && miss == "";
+                fnm = rsym(ro, rfs[k].name);
+                fp = s1_find_field_pos(fns, fnm);
+                (ts', miss') = if fp < 0 then (ts, fnm) else (ts.push(ty_at(ftys, fp)), miss);
+            };
+            if st.miss != "" then #missing(st.miss) else st.ts
+        },
+    }
+}
+
+local check_ctor_pat(ro: LowerRo, pc: PatCtor, cty: S1Type, ms: [S1Type], ha: bool) -> PatStepRes
+    | CompileErr = match resolve_pat_struct(ro, pc) {
+    #err(e) -> #err(e),
+    cnm -> match check_rec_member(ro, #struct(cnm), pc.fields) {
+        #missing(fm) -> unk_field(fm, "struct `" ++ cnm ++ "`"),
+        #notRec -> err_check("E_RES_UNRESOLVED: unknown struct `" ++ cnm ++ "` in pattern"),
+        fts -> {
+            subs = field_subs(pc.fields, fts, true);
+            mr = loop k {
+                initial .f: S1Type | #none = #none;
+                while k < ms.len && f is #none;
+                f' = match ms[k] {
+                    #struct(sn) -> if sn == cnm
+                        || s1_struct_same_layout(ro.mod_env, sn, cnm) then ms[k] else f,
+                    _ -> f,
+                };
+            }.f;
+            match mr {
+                #none -> if ha then (#struct(cnm), subs) else unr_err("struct `" ++ cnm ++ "`", cty),
+                mt -> (mt, subs),
+            }
+        },
+    },
+};
+
+local match_tuple_arity(ro: LowerRo, pty: S1Type, ar: int) -> [S1Type] | #anyMatch | #noMatch {
+    pms = s1_union_members_env(ro.mod_env.aliases, pty);
+    st = loop k {
+        initial .acc: [S1Type] = [];
+        initial .hit = false;
+        initial .am = false;
+        while k < pms.len;
+        (acc', hit', am') = match pms[k] {
+            (#any | #alias(_)) -> (acc, hit, true),
+            #tuple(ts) -> if ts.len == ar then (merge_vec(acc, ts, hit), true, am) else (acc, hit, am),
+            _ -> (acc, hit, am),
+        };
+    };
+    if st.hit then st.acc else if st.am then #anyMatch else #noMatch
+}
+
+local check_atom_ord(ro: LowerRo, anm: Str, ord: [PatId], cty: S1Type, ms: [S1Type], ha: bool) -> PatStepRes
+    | CompileErr {
+    st = loop k {
+        initial .mty: S1Type | #none = #none;
+        initial .p1: S1Type | #none = #none;
+        initial .pt: [S1Type] = [];
+        initial .ph = false;
+        initial .pa = false;
+        while k < ms.len;
+        match ms[k] {
+            #atomVal(nm, pty) -> if nm == anm {
+                if ord.len == 1 {
+                    (mty', p1') = (merge_opt(mty, ms[k]), merge_opt(p1, pty));
+                } else {
+                    match match_tuple_arity(ro, pty, ord.len) {
+                        #noMatch -> {},
+                        #anyMatch -> {
+                            (mty', pa') = (merge_opt(mty, ms[k]), true);
+                        },
+                        etys -> {
+                            (mty', pt', ph') = (merge_opt(mty, ms[k]), merge_vec(pt, etys, ph), true);
+                        },
+                    };
+                };
+            },
+            _ -> {},
+        };
+    };
+    match st.mty {
+        #none -> if ha then (#atomVal(anm, #any), mk_subs(ord, #any)) else unr_err(
+            "atom `#" ++ anm ++ "` (" ++ span_int_to_dec(ord.len) ++ " args)",
+            cty,
+        ),
+        mt -> if ord.len == 1 { (mt, [(gi(ord, 0, -1), match st.p1 { #none -> #any, t -> t })]) } else {
+            (mt, for j in 0..<ord.len { (gi(ord, j, -1), if st.ph && !st.pa then ty_at(st.pt, j) else #any) })
+        },
+    }
+}
+
+local check_atom_named(
+    ro: LowerRo,
+    anm: Str,
+    fs: [PatField],
+    cty: S1Type,
+    ms: [S1Type],
+    ha: bool,
+) -> PatStepRes | CompileErr {
+    st = loop k {
+        initial .mty: S1Type | #none = #none;
+        initial .pty: S1Type | #none = #none;
+        while k < ms.len;
+        (mty', pty') = match ms[k] {
+            #atomVal(nm, p) -> if nm == anm then (merge_opt(mty, ms[k]), merge_opt(pty, p)) else (mty, pty),
+            _ -> (mty, pty),
+        };
+    };
+    if st.mty is #none && !ha { unr_err("atom `#" ++ anm ++ "(..)`", cty) } else {
+        pty = match st.pty { #none -> #any, t -> t };
+        fns: [Str] = if ro.mod_env.atom_fields.contains(anm) then ro.mod_env.atom_fields.get(anm) else [];
+        pe = s1_expand_alias(ro.mod_env.aliases, pty);
+        etys: [S1Type] = match pe { #tuple(ts) -> ts, _ -> [] };
+        chk = loop k {
+            initial .subs: SubList = [];
+            initial .err: CompileErr | #none = #none;
+            while k < fs.len && err is #none;
+            fnm = rsym(ro, fs[k].name);
+            ft: S1Type | CompileErr = if fns.len > 0 {
+                sl = s1_find_field_pos(fns, fnm);
+                if sl < 0 then unk_field(fnm, "atom `#" ++ anm ++ "`") else if fns.len
+                    == 1 then pty else ty_at(etys, sl)
+            } else {
+                match pe {
+                    #record(rfns, rftys) -> {
+                        sl = s1_find_field_pos(rfns, fnm);
+                        if sl < 0 then unk_field(fnm, "atom `#" ++ anm ++ "`") else ty_at(rftys, sl)
+                    },
+                    #any -> #any,
+                    _ -> if fs.len == 1 then pty else if etys.len >= fs.len then ty_at(etys, k) else unr_err(
+                        "atom `#" ++ anm ++ "` field count",
+                        cty,
+                    ),
+                }
+            };
+            (subs', err') = match ft {
+                #err(e) -> (subs, #err(e)),
+                t -> (match fs[k].pat { #none -> subs, sp -> subs.push((sp, t)) }, err),
+            };
+        };
+        match chk.err {
+            #err(e) -> #err(e),
+            #none -> (match st.mty { #none -> #atomVal(anm, #any), mt -> mt }, chk.subs),
+        }
+    }
+}
+
+local check_atom_pat(ro: LowerRo, pa: PatAtom, cty: S1Type, ms: [S1Type], ha: bool) -> PatStepRes
+    | CompileErr {
+    anm = rsym(ro, pa.name);
+    if pa.ordered.len > 0 { check_atom_ord(ro, anm, pa.ordered, cty, ms, ha) } else if pa.fields.len > 0 {
+        check_atom_named(ro, anm, pa.fields, cty, ms, ha)
+    } else {
+        hit = loop k {
+            initial .f = false;
+            while k < ms.len && !f;
+            f' = match ms[k] { #atom(nm) -> nm == anm, _ -> false };
+        }.f;
+        if hit || ha then (#atom(anm), []) else unr_err("bare atom `#" ++ anm ++ "`", cty)
+    }
+}
+
+local check_tuple_pat(ro: LowerRo, ps: [PatId], cty: S1Type, ms: [S1Type], ha: bool) -> PatStepRes
+    | CompileErr = if ps.len == 0 {
+    hit = loop k {
+        initial .h = false;
+        while k < ms.len && !h;
+        h' = match ms[k] { #unit -> true, #tuple(ts) -> ts.len == 0, _ -> false };
+    }.h;
+    if hit || ha then (#unit, []) else unr_err("unit `()`", cty)
+} else {
+    match match_tuple_arity(ro, cty, ps.len) {
+        #noMatch -> unr_err("tuple of length " ++ span_int_to_dec(ps.len), cty),
+        #anyMatch -> (#any, mk_subs(ps, #any)),
+        etys -> (#tuple(etys), for k in 0..<ps.len { (gi(ps, k, -1), etys[k]) }),
+    }
+};
+
+local check_record_pat(ro: LowerRo, rfs: [PatField], cty: S1Type, ms: [S1Type], ha: bool) -> PatStepRes
+    | CompileErr {
+    st = loop i {
+        initial .mty: S1Type | #none = #none;
+        initial .fts: [S1Type] = [];
+        initial .hit = false;
+        initial .ar = false;
+        initial .miss = "";
+        while i < ms.len;
+        match check_rec_member(ro, ms[i], rfs) {
+            #notRec -> {},
+            #missing(fm) -> {
+                (ar', miss') = (true, if miss == "" then fm else miss);
+            },
+            ts -> {
+                (ar', mty', fts', hit') = (true, merge_opt(mty, ms[i]), merge_vec(fts, ts, hit), true);
+            },
+        };
+    };
+    if st.hit || ha {
+        (match st.mty { #none -> #any, mt -> mt }, field_subs(rfs, st.fts, st.hit))
+    } else if st.ar { unk_field(st.miss, "`" ++ s1_type_describe(cty) ++ "`") } else {
+        unr_err("record pattern", cty)
+    }
+}
+
+local check_list_pat(pl: PatList, cty: S1Type, ms: [S1Type], ha: bool) -> PatStepRes
+    | CompileErr = match loop k {
+    initial .e: S1Type | #none = #none;
+    while k < ms.len;
+    e' = match ms[k] { #array(x) -> merge_opt(e, x), _ -> e };
+}.e {
+    #none -> if ha then (#array(#any), mk_subs(pl.items, #any)) else unr_err("list pattern", cty),
+    x -> (#array(x), mk_subs(pl.items, x)),
+};
+
+local check_is_pat(ro: LowerRo, pi: PatIs, cty: S1Type, ms: [S1Type], ha: bool) -> S1Type
+    | CompileErr = if arena_ty(ro.arena, pi.ty) is #anyAtom {
+    match loop k {
+        initial .a: S1Type | #none = #none;
+        while k < ms.len;
+        a' = match ms[k] { (#atom(_) | #atomVal(_, _)) -> merge_opt(a, ms[k]), _ -> a };
+    }.a {
+        #none -> if ha then #any else unr_err("`#_` pattern", cty),
+        mt -> mt,
+    }
+} else {
+    me = ro.mod_env;
+    match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, pi.ty) {
+        #unknownType(u) -> err_check("E_RES_UNRESOLVED: unknown type `" ++ u ++ "` in `is` pattern"),
+        wty -> match loop k {
+            initial .a: S1Type | #none = #none;
+            while k < ms.len;
+            a' = if s1_types_overlap(ro, ms[k], wty) then merge_opt(a, ms[k]) else a;
+        }.a {
+            #none -> if ha then wty else unr_err("`is " ++ s1_type_describe(wty) ++ "`", cty),
+            mt -> if ha then wty else mt,
+        },
+    }
+};
+
+local check_scalar_pat(cty: S1Type, ms: [S1Type], ha: bool, w: S1Type, lbl: Str) -> PatStepRes
+    | CompileErr = if ha
+    || loop k {
+        initial .h = false;
+        while k < ms.len && !h;
+        h' = match (w, ms[k]) {
+            ((#bool, #bool)
+            | (#int, #int)
+            | (#f64, #f64)
+            | (#rat, #rat)
+            | (#rat, #f64)
+            | (#str, #str)) -> true,
+            _ -> false,
+        };
+    }.h then (w, []) else unr_err(lbl ++ " pattern", cty);
+
+/// Checks pattern [pid] iteratively against scrutinee type [ty], rejecting unresolved structs, unknown
+/// fields, wrong arities, and disjoint arms (`S63`/`S64`). Returns the narrowed matched `S1Type`.
+check_pat_type(ro: LowerRo, pid: PatId, ty: S1Type) -> S1Type | CompileErr {
+    run = loop {
+        initial .stk: [(PatId, S1Type, bool)] = [(pid, ty, true)];
+        initial .root_ty: S1Type | #none = #none;
+        initial .err: CompileErr | #none = #none;
+        while stk.len > 0 && err is #none;
+        (rest, item) = match stk.pop() { p -> p };
+        (cpid, cty, is_root) = item;
+        p = arena_pat(ro.arena, cpid);
+        match p {
+            #or(alts) -> if alts.len == 0 {
+                err' = err_check("E_UNREACHABLE_MATCH_ARM: empty or-pattern");
+            } else {
+                stk' = loop k {
+                    initial .s = rest;
+                    while k < alts.len;
+                    s' = s.push((gi(alts, alts.len - 1 - k, -1), cty, is_root));
+                }.s;
+            },
+            _ -> {
+                ms = s1_union_members_env(ro.mod_env.aliases, cty);
+                ha = has_any_m(ms);
+                step: PatStepRes | CompileErr = match p {
+                    (#wild | #name(_)) -> (cty, []),
+                    #bool(_) -> check_scalar_pat(cty, ms, ha, #bool, "bool"),
+                    #int(_) -> check_scalar_pat(cty, ms, ha, #int, "integer"),
+                    #range(_) -> check_scalar_pat(cty, ms, ha, #int, "range"),
+                    #float(_) -> check_scalar_pat(cty, ms, ha, #f64, "float"),
+                    #rat(_) -> check_scalar_pat(cty, ms, ha, #rat, "rational"),
+                    #string(_) -> check_scalar_pat(cty, ms, ha, #str, "string"),
+                    #atom(pa) -> check_atom_pat(ro, pa, cty, ms, ha),
+                    #ctor(pc) -> check_ctor_pat(ro, pc, cty, ms, ha),
+                    #tuple(ps) -> check_tuple_pat(ro, ps, cty, ms, ha),
+                    #record(rfs) -> check_record_pat(ro, rfs, cty, ms, ha),
+                    #list(pl) -> check_list_pat(pl, cty, ms, ha),
+                    #is(pi) -> match check_is_pat(ro, pi, cty, ms, ha) { #err(e) -> #err(e), mt -> (mt, []) },
+                    _ -> (cty, []),
+                };
+                match step {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (mty, subs) -> {
+                        stk' = loop k {
+                            initial .s = rest;
+                            while k < subs.len;
+                            s' = s.push((subs[subs.len - 1 - k][0], subs[subs.len - 1 - k][1], false));
+                        }.s;
+                        root_ty' = if is_root then merge_opt(root_ty, mty) else root_ty;
+                    },
+                };
+            },
+        };
+    };
+    match run.err { #err(e) -> #err(e), #none -> match run.root_ty { #none -> ty, rt -> rt } }
+}
+
+/// Returns all `#struct`/`#record`/`#mainArgs` members in [bty] defining every field in [rfs] (`S38`).
+find_rec_pat_union_members(ro: LowerRo, bty: S1Type, rfs: [PatField]) -> [S1Type] {
+    ms = s1_union_members_env(ro.mod_env.aliases, bty);
+    loop k {
+        initial .out: [S1Type] = [];
+        while k < ms.len;
+        out' = match check_rec_member(ro, ms[k], rfs) {
+            (#notRec | #missing(_)) -> out,
+            _ -> out.push(ms[k]),
+        };
+    }.out
+}
+
+/// Selects the concrete union member of [bty] matching [tgt], failing closed instead of tag `0`
+/// (`S63`/`S64`).
+resolve_guard_tagged_member(ro: LowerRo, bty: S1Type, tgt: GuardTagTarget) -> S1Type | CompileErr {
+    ms = s1_union_members_env(ro.mod_env.aliases, bty);
+    scan = loop k {
+        initial .f: S1Type | #none = #none;
+        initial .ha = false;
+        while k < ms.len && f is #none;
+        mt = ms[k];
+        if mt is #any || mt is #alias(_) {
+            ha' = true;
+        } else if match tgt {
+            #tuple(ar) -> match mt { #tuple(ts) -> ts.len == ar, _ -> false },
+            #ctor(cn) -> match mt {
+                #struct(sn) -> sn == cn || s1_struct_same_layout(ro.mod_env, sn, cn),
+                _ -> false,
+            },
+            #rec(_) -> false,
+            #list -> mt is #array(_),
+        } {
+            f' = mt;
+        };
+    };
+    rm = match tgt { #rec(rfs) -> find_rec_pat_union_members(ro, bty, rfs), _ -> [] };
+    match if rm.len > 0 then rm[0] else scan.f {
+        #none -> if scan.ha {
+            match tgt {
+                #ctor(cn) -> #struct(cn),
+                #list -> #array(#any),
+                #tuple(ar) -> #tuple(for _j in 0..<ar { #any }),
+                #rec(_) -> #any,
+            }
+        } else { err_lower("internal error: no union member in `" ++ s1_type_describe(bty) ++ "` matches") },
+        mt -> mt,
+    }
+}
