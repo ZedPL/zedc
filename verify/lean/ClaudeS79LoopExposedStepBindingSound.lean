@@ -20,6 +20,12 @@
     5. Concrete positive witnesses and 5 negative-control counterexample theorems
        proving every precondition (`mayZero`, `mayBrk`, `init_k = 0`, break trampoline)
        is strictly necessary.
+    6. L11 multi-binding loop-step model with explicit per-guard variable read-sets
+       (`StepItem`, `BreakGuard.reads`, `ReadsOnly`, `StepWellFormed`), proving the
+       exact design-spec break rule:
+       - bindings required by a firing `break`'s condition ARE evaluated and exposed;
+       - bindings strictly after / independent of a firing `break` are skipped;
+       - read-set independence & multi-iteration `StateInv` / zero-fault soundness.
   Verify:
     lean --trust=0 -DwarningAsError=true verify/lean/ClaudeS79LoopExposedStepBindingSound.lean
 -/
@@ -431,6 +437,472 @@ theorem neg_forged_init_and_break_trampoline :
     wrapExposed ⟨true, true⟩ (runTrace badInit []).1 = .nullDerefFault ∧
     wrapExposed ⟨true, true⟩
       (runTrace initLoopState [.bindContinue (.ptr 7), .breakBeforeBind]).1 = .skippedByBreak := by
+  decide
+
+
+/-! ## Section 7: Multi-Binding Loop-Step Model with Break-Guard Read-Sets (L11) -/
+
+/-- Variable identifier for exposed step bindings and break-guard read-sets. -/
+abbrev VarName := String
+
+/-- Per-iteration evaluation environment mapping variable names to bound values. -/
+abbrev VarEnv := VarName → Option Val
+
+/-- Empty per-iteration environment before any step binding has executed. -/
+def emptyEnv : VarEnv := fun _ => none
+
+/-- Functional update of `VarEnv` at variable `x` with value `v`. -/
+def updateEnv (env : VarEnv) (x : VarName) (v : Val) : VarEnv :=
+  fun y => if y = x then some v else env y
+
+/-- A single exposed step binding `.name = eval(env)`. -/
+structure StepBinding where
+  name : VarName
+  eval : VarEnv → Val
+
+/-- A `break` guard carrying the exact list of variable names its condition reads. -/
+structure BreakGuard where
+  reads : List VarName
+  cond  : VarEnv → Bool
+
+/-- An item in a loop step body: either an exposed binding or a conditional `break` guard. -/
+inductive StepItem where
+  | bind  (b : StepBinding)
+  | guard (g : BreakGuard)
+
+/-- Read-set soundness: `cond` depends exclusively on the variables listed in `reads`. -/
+def ReadsOnly (reads : List VarName) (cond : VarEnv → Bool) : Prop :=
+  ∀ env1 env2 : VarEnv, (∀ x, x ∈ reads → env1 x = env2 x) → cond env1 = cond env2
+
+/-- List of all variable names bound by a sequence of `StepItem`s. -/
+def boundNames : List StepItem → List VarName
+  | []              => []
+  | .bind b :: rest => b.name :: boundNames rest
+  | .guard _ :: rest => boundNames rest
+
+/-- Well-formedness of a loop step suffix given already-defined variables `defined`:
+    - unique binding names (`b.name ∉ defined`),
+    - every binding evaluates to a non-null runtime value,
+    - every break guard's read-set `g.reads` is defined strictly before `g` and satisfies `ReadsOnly`. -/
+def StepWellFormedFrom (defined : List VarName) : List StepItem → Prop
+  | [] => True
+  | .bind b :: rest =>
+      b.name ∉ defined ∧
+      (∀ env, NonNull (b.eval env)) ∧
+      StepWellFormedFrom (b.name :: defined) rest
+  | .guard g :: rest =>
+      (∀ x, x ∈ g.reads → x ∈ defined) ∧
+      ReadsOnly g.reads g.cond ∧
+      StepWellFormedFrom defined rest
+
+/-- Top-level well-formedness of a complete loop step body. -/
+def StepWellFormed (step : List StepItem) : Prop :=
+  StepWellFormedFrom [] step
+
+/-- Loop-carried `LoopState` map across all exposed variable names in a loop. -/
+abbrev MultiState := VarName → LoopState
+
+/-- Initial multi-variable loop state before iteration 0. -/
+def initMultiState : MultiState := fun _ => initLoopState
+
+/-- Pointwise update of `MultiState` at variable `x`. -/
+def setMulti (ms : MultiState) (x : VarName) (st : LoopState) : MultiState :=
+  fun y => if y = x then st else ms y
+
+/-- Break trampoline: marks every exposed binding strictly after a firing `break` as `skippedByBreak`. -/
+def skipRemaining (ms : MultiState) : List StepItem → MultiState
+  | []               => ms
+  | .bind b :: rest  =>
+      skipRemaining (setMulti ms b.name { ms b.name with initFlag := .skippedByBreak }) rest
+  | .guard _ :: rest =>
+      skipRemaining ms rest
+
+/-- Record of a firing `break` guard together with the remaining skipped step items. -/
+structure FiredBreak where
+  guard : BreakGuard
+  after : List StepItem
+
+/-- Operational semantics of one loop iteration over a list of bindings and `break` guards. -/
+def execStepBody (ms : MultiState) (env : VarEnv) :
+    List StepItem → MultiState × VarEnv × Option FiredBreak
+  | [] => (ms, env, none)
+  | .bind b :: rest =>
+      let v := b.eval env
+      let st := ms b.name
+      let st' : LoopState :=
+        { slot := v, initFlag := .bound, completed := st.completed + 1, lastBound := some v }
+      execStepBody (setMulti ms b.name st') (updateEnv env b.name v) rest
+  | .guard g :: rest =>
+      if g.cond env then
+        (skipRemaining ms rest, env, some ⟨g, rest⟩)
+      else
+        execStepBody ms env rest
+
+/-- Execute a finite multi-iteration trace of loop steps until `while` exits or a `break` fires. -/
+def runMultiTrace (ms : MultiState) : List (List StepItem) → MultiState × Option FiredBreak
+  | [] => (ms, none)
+  | step :: rest =>
+      match execStepBody ms emptyEnv step with
+      | (ms', _, none)    => runMultiTrace ms' rest
+      | (ms', _, some fb) => (ms', some fb)
+
+theorem initMultiState_inv (x : VarName) : StateInv (initMultiState x) :=
+  initLoopState_inv
+
+theorem skipRemaining_not_mem (ms : MultiState) :
+    ∀ (items : List StepItem) (x : VarName),
+      x ∉ boundNames items → skipRemaining ms items x = ms x
+  | [], _, _ => rfl
+  | .bind b :: rest, x, hnot => by
+      have hne : x ≠ b.name := fun h => hnot (by simp [boundNames, h])
+      have hrest : x ∉ boundNames rest := fun h => hnot (by simp [boundNames, h])
+      simp only [skipRemaining]
+      rw [skipRemaining_not_mem _ rest x hrest]
+      simp [setMulti, hne]
+  | .guard _ :: rest, x, hnot => by
+      simp only [skipRemaining]
+      exact skipRemaining_not_mem ms rest x hnot
+
+theorem skipRemaining_mem (ms : MultiState) :
+    ∀ (items : List StepItem) (x : VarName),
+      x ∈ boundNames items → (skipRemaining ms items x).initFlag = .skippedByBreak
+  | [], _, hmem => by cases hmem
+  | .bind b :: rest, x, hmem => by
+      simp only [skipRemaining]
+      by_cases hrest : x ∈ boundNames rest
+      · exact skipRemaining_mem _ rest x hrest
+      · have hxeq : x = b.name := by
+          simp only [boundNames, List.mem_cons] at hmem
+          cases hmem with
+          | inl h => exact h
+          | inr h => exact absurd h hrest
+        rw [skipRemaining_not_mem _ rest x hrest]
+        simp [setMulti, hxeq]
+  | .guard _ :: rest, x, hmem => by
+      simp only [skipRemaining]
+      exact skipRemaining_mem ms rest x hmem
+
+theorem skipRemaining_preserves_inv :
+    ∀ (items : List StepItem) (ms : MultiState),
+      (∀ y, StateInv (ms y)) → ∀ y, StateInv (skipRemaining ms items y)
+  | [], _, hinv, y => hinv y
+  | .bind b :: rest, ms, hinv, y => by
+      simp only [skipRemaining]
+      apply skipRemaining_preserves_inv rest
+      intro z
+      by_cases hzb : z = b.name
+      · subst hzb
+        simp only [setMulti, ↓reduceIte]
+        refine ⟨?_, ?_, ?_, ?_, (hinv b.name).last_nonNull⟩ <;> (intro h; cases h)
+      · simp only [setMulti, hzb, ↓reduceIte]
+        exact hinv z
+  | .guard _ :: rest, ms, hinv, y => by
+      simp only [skipRemaining]
+      exact skipRemaining_preserves_inv rest ms hinv y
+
+theorem stepWellFormedFrom_disjoint :
+    ∀ (items : List StepItem) (defined : List VarName),
+      StepWellFormedFrom defined items →
+      ∀ x, x ∈ defined → x ∉ boundNames items
+  | [], _, _, _, _ => by simp [boundNames]
+  | .bind b :: rest, defined, ⟨hnd, _, hwf⟩, x, hdef => by
+      intro hmem
+      simp only [boundNames, List.mem_cons] at hmem
+      cases hmem with
+      | inl h =>
+          subst h
+          exact hnd hdef
+      | inr h =>
+          exact stepWellFormedFrom_disjoint rest (b.name :: defined) hwf x
+            (List.mem_cons_of_mem b.name hdef) h
+  | .guard _ :: rest, defined, ⟨_, _, hwf⟩, x, hdef =>
+      stepWellFormedFrom_disjoint rest defined hwf x hdef
+
+/-- Predicate asserting that every variable in `defined` is currently bound in `(ms, env)`
+    with a non-null value matching its slot and `lastBound`. -/
+def DefinedBound (defined : List VarName) (ms : MultiState) (env : VarEnv) : Prop :=
+  ∀ x, x ∈ defined →
+    ∃ v, env x = some v ∧ NonNull v ∧
+         (ms x).initFlag = .bound ∧ (ms x).slot = v ∧ (ms x).lastBound = some v
+
+/-- Structural induction invariant for `execStepBody`: preserves `StateInv`, preserves all
+    already-defined bindings, evaluates & exposes all variables in a firing break's read-set,
+    and skips all bindings strictly after a firing break. -/
+theorem execStepBody_spec :
+    ∀ (items : List StepItem) (defined : List VarName) (ms : MultiState) (env : VarEnv),
+      StepWellFormedFrom defined items →
+      (∀ y, StateInv (ms y)) →
+      DefinedBound defined ms env →
+      let r := execStepBody ms env items
+      (∀ y, StateInv (r.1 y)) ∧
+      (∀ x, x ∈ defined → r.1 x = ms x ∧ r.2.1 x = env x) ∧
+      (match r.2.2 with
+       | some fb =>
+           (∀ x, x ∈ fb.guard.reads →
+              ∃ v, r.2.1 x = some v ∧ NonNull v ∧
+                   (r.1 x).initFlag = .bound ∧ (r.1 x).slot = v ∧ (r.1 x).lastBound = some v) ∧
+           (∀ x, x ∈ boundNames fb.after →
+              x ∉ fb.guard.reads ∧ (r.1 x).initFlag = .skippedByBreak)
+       | none =>
+           ∀ x, x ∈ boundNames items →
+              ∃ v, r.2.1 x = some v ∧ NonNull v ∧
+                   (r.1 x).initFlag = .bound ∧ (r.1 x).slot = v ∧ (r.1 x).lastBound = some v)
+  | [], defined, ms, env, _, hinv, _ => by
+      refine ⟨hinv, fun _ _ => ⟨rfl, rfl⟩, fun x hx => by cases hx⟩
+  | .bind b :: rest, defined, ms, env, ⟨hnd, hnn, hwf⟩, hinv, hdb => by
+      let v := b.eval env
+      let st' : LoopState :=
+        { slot := v, initFlag := .bound, completed := (ms b.name).completed + 1, lastBound := some v }
+      let ms1 := setMulti ms b.name st'
+      let env1 := updateEnv env b.name v
+      have hinv1 : ∀ y, StateInv (ms1 y) := by
+        intro y
+        by_cases hy : y = b.name
+        · subst hy
+          simp only [ms1, setMulti, ↓reduceIte]
+          refine ⟨fun _ => hnn env, fun _ => Nat.succ_pos _, fun _ => rfl, ?_, ?_⟩
+          · intro h; cases h
+          · intro w hw; cases hw; exact hnn env
+        · simp only [ms1, setMulti, hy, ↓reduceIte]
+          exact hinv y
+      have hdb1 : DefinedBound (b.name :: defined) ms1 env1 := by
+        intro x hx
+        simp only [List.mem_cons] at hx
+        cases hx with
+        | inl h =>
+            subst h
+            exact ⟨v, by simp [env1, updateEnv], hnn env,
+                   by simp [ms1, setMulti, st'], by simp [ms1, setMulti, st'],
+                   by simp [ms1, setMulti, st']⟩
+        | inr h =>
+            have hne : x ≠ b.name := fun heq => hnd (heq ▸ h)
+            obtain ⟨w, hew, hwnn, hwf1, hws, hwl⟩ := hdb x h
+            exact ⟨w, by simp [env1, updateEnv, hne, hew], hwnn,
+                   by simp [ms1, setMulti, hne, hwf1], by simp [ms1, setMulti, hne, hws],
+                   by simp [ms1, setMulti, hne, hwl]⟩
+      have ih := execStepBody_spec rest (b.name :: defined) ms1 env1 hwf hinv1 hdb1
+      rcases ih with ⟨hinvR, hpresR, hmatchR⟩
+      refine ⟨hinvR, ?_, ?_⟩
+      · intro x hx
+        have hne : x ≠ b.name := fun heq => hnd (heq ▸ hx)
+        have ⟨hm, he⟩ := hpresR x (List.mem_cons_of_mem b.name hx)
+        exact ⟨hm.trans (by simp [ms1, setMulti, hne]), he.trans (by simp [env1, updateEnv, hne])⟩
+      · simp only [execStepBody]
+        cases hfb : (execStepBody ms1 env1 rest).2.2 with
+        | some fb =>
+            rw [hfb] at hmatchR
+            exact hmatchR
+        | none =>
+            rw [hfb] at hmatchR
+            intro x hx
+            simp only [boundNames, List.mem_cons] at hx
+            cases hx with
+            | inl h =>
+                subst h
+                have ⟨hm, he⟩ := hpresR b.name (List.mem_cons_self ..)
+                exact ⟨v, he.trans (by simp [env1, updateEnv]), hnn env,
+                       by rw [hm]; simp [ms1, setMulti, st'],
+                       by rw [hm]; simp [ms1, setMulti, st'],
+                       by rw [hm]; simp [ms1, setMulti, st']⟩
+            | inr h =>
+                exact hmatchR x h
+  | .guard g :: rest, defined, ms, env, ⟨hreads, _, hwf⟩, hinv, hdb => by
+      simp only [execStepBody]
+      cases hcond : g.cond env with
+      | false =>
+          exact execStepBody_spec rest defined ms env hwf hinv hdb
+      | true =>
+          simp only [↓reduceIte]
+          refine ⟨skipRemaining_preserves_inv rest ms hinv, ?_, ?_, ?_⟩
+          · intro x hx
+            have hnot : x ∉ boundNames rest := stepWellFormedFrom_disjoint rest defined hwf x hx
+            exact ⟨skipRemaining_not_mem ms rest x hnot, trivial⟩
+          · intro x hxr
+            have hxdef : x ∈ defined := hreads x hxr
+            have hnot : x ∉ boundNames rest := stepWellFormedFrom_disjoint rest defined hwf x hxdef
+            obtain ⟨v, hev, hvnn, hfl, hsl, hlb⟩ := hdb x hxdef
+            rw [skipRemaining_not_mem ms rest x hnot]
+            exact ⟨v, hev, hvnn, hfl, hsl, hlb⟩
+          · intro x hxafter
+            refine ⟨?_, skipRemaining_mem ms rest x hxafter⟩
+            intro hxr
+            have hxdef : x ∈ defined := hreads x hxr
+            exact stepWellFormedFrom_disjoint rest defined hwf x hxdef hxafter
+
+/-- Theorem 6 (Design-Spec Break Rule — Part 1: Required Bindings Are Evaluated & Exposed):
+    In any well-formed loop step where a `break` guard `fb.guard` fires, EVERY variable
+    `x ∈ fb.guard.reads` required by the firing break's condition WAS evaluated in that
+    iteration, has `initFlag = .bound` with its exact non-null value `v`, and `wrapExposed`
+    exposes `.ok v` with zero null-pointer dereferences for ANY `ExposedType`. -/
+theorem design_spec_firing_break_required_exposed
+    (step : List StepItem) (ms : MultiState) (hwf : StepWellFormed step)
+    (hinv : ∀ y, StateInv (ms y)) (fb : FiredBreak)
+    (hfire : (execStepBody ms emptyEnv step).2.2 = some fb) :
+    let r := execStepBody ms emptyEnv step
+    ∀ (x : VarName), x ∈ fb.guard.reads → ∀ (ty : ExposedType),
+      ∃ v, r.2.1 x = some v ∧ NonNull v ∧
+           (r.1 x).initFlag = .bound ∧
+           wrapExposed ty (r.1 x) = .ok v ∧
+           wrapExposed ty (r.1 x) ≠ .nullDerefFault := by
+  have hspec := execStepBody_spec step [] ms emptyEnv hwf hinv (fun _ h => by cases h)
+  rcases hspec with ⟨_, _, hmatch⟩
+  rw [hfire] at hmatch
+  rcases hmatch with ⟨hreq, _⟩
+  dsimp only
+  intro x hxr ty
+  obtain ⟨v, hev, hvnn, hfl, hsl, _⟩ := hreq x hxr
+  refine ⟨v, hev, hvnn, hfl, ?_, ?_⟩
+  · cases hmz : ty.mayZero <;> cases hmb : ty.mayBrk <;>
+      simp [wrapExposed, hmz, hmb, hfl, hsl, derefAndBox_nonNull hvnn]
+  · cases hmz : ty.mayZero <;> cases hmb : ty.mayBrk <;>
+      simp [wrapExposed, hmz, hmb, hfl, hsl, derefAndBox_nonNull hvnn]
+
+/-- Theorem 7 (Design-Spec Break Rule — Part 2: Bindings Strictly After Firing Break Are Skipped):
+    In any well-formed loop step where a `break` guard `fb.guard` fires, EVERY binding
+    `x ∈ boundNames fb.after` strictly after (and disjoint from) the firing break is NOT in
+    `fb.guard.reads`, has `initFlag = .skippedByBreak`, and `wrapExposed` produces
+    `.skippedByBreak` with zero null-pointer dereferences whenever `ty.mayBrk = true`. -/
+theorem design_spec_firing_break_after_skipped
+    (step : List StepItem) (ms : MultiState) (hwf : StepWellFormed step)
+    (hinv : ∀ y, StateInv (ms y)) (fb : FiredBreak)
+    (hfire : (execStepBody ms emptyEnv step).2.2 = some fb) :
+    let r := execStepBody ms emptyEnv step
+    ∀ (x : VarName), x ∈ boundNames fb.after → ∀ (ty : ExposedType),
+      ty.mayBrk = true →
+      x ∉ fb.guard.reads ∧
+      (r.1 x).initFlag = .skippedByBreak ∧
+      wrapExposed ty (r.1 x) = .skippedByBreak ∧
+      wrapExposed ty (r.1 x) ≠ .nullDerefFault := by
+  have hspec := execStepBody_spec step [] ms emptyEnv hwf hinv (fun _ h => by cases h)
+  rcases hspec with ⟨_, _, hmatch⟩
+  rw [hfire] at hmatch
+  rcases hmatch with ⟨_, hafter⟩
+  dsimp only
+  intro x hxa ty hmb
+  obtain ⟨hnr, hfl⟩ := hafter x hxa
+  refine ⟨hnr, hfl, ?_, ?_⟩
+  · cases hmz : ty.mayZero <;> simp [wrapExposed, hmz, hmb, hfl]
+  · cases hmz : ty.mayZero <;> simp [wrapExposed, hmz, hmb, hfl]
+
+/-- Theorem 8 (Read-Set Independence / Frame Property):
+    Updating any variable `y ∉ g.reads` cannot change whether break guard `g` fires. -/
+theorem break_guard_readset_independence (g : BreakGuard) (hro : ReadsOnly g.reads g.cond)
+    (env : VarEnv) (y : VarName) (v : Val) (hy : y ∉ g.reads) :
+    g.cond (updateEnv env y v) = g.cond env := by
+  apply hro
+  intro x hx
+  have hne : x ≠ y := fun h => hy (h ▸ hx)
+  simp [updateEnv, hne]
+
+/-- Theorem 9 (Multi-Iteration Multi-Binding Design-Spec Soundness):
+    Across any finite trace of well-formed loop steps, `runMultiTrace` preserves `StateInv`
+    for every variable; and whenever the loop exits via a firing `break` guard `fb`, every
+    variable in `fb.guard.reads` is evaluated & exposed as `.ok v` while every binding in
+    `fb.after` is skipped as `.skippedByBreak`, with zero null-pointer dereferences. -/
+theorem runMultiTrace_design_spec_sound :
+    ∀ (steps : List (List StepItem)) (ms : MultiState),
+      (∀ s, s ∈ steps → StepWellFormed s) →
+      (∀ y, StateInv (ms y)) →
+      let r := runMultiTrace ms steps
+      (∀ y, StateInv (r.1 y)) ∧
+      (∀ fb, r.2 = some fb →
+        (∀ x, x ∈ fb.guard.reads → ∀ ty,
+          ∃ v, NonNull v ∧ wrapExposed ty (r.1 x) = .ok v ∧
+               wrapExposed ty (r.1 x) ≠ .nullDerefFault) ∧
+        (∀ x, x ∈ boundNames fb.after → ∀ ty, ty.mayBrk = true →
+          x ∉ fb.guard.reads ∧ wrapExposed ty (r.1 x) = .skippedByBreak ∧
+          wrapExposed ty (r.1 x) ≠ .nullDerefFault))
+  | [], ms, _, hinv => ⟨hinv, fun _ h => by cases h⟩
+  | step :: rest, ms, hwfAll, hinv => by
+      have hwf : StepWellFormed step := hwfAll step (List.mem_cons_self ..)
+      have hwfRest : ∀ s, s ∈ rest → StepWellFormed s :=
+        fun s hs => hwfAll s (List.mem_cons_of_mem step hs)
+      have hspec := execStepBody_spec step [] ms emptyEnv hwf hinv (fun _ h => by cases h)
+      simp only [runMultiTrace]
+      cases hstep : execStepBody ms emptyEnv step with
+      | mk ms' p =>
+          cases p with
+          | mk env' fbOpt =>
+              cases fbOpt with
+              | none =>
+                  have hinv' : ∀ y, StateInv (ms' y) := by
+                    have h1 := hspec.1
+                    rw [hstep] at h1
+                    exact h1
+                  exact runMultiTrace_design_spec_sound rest ms' hwfRest hinv'
+              | some fb =>
+                  have hfire : (execStepBody ms emptyEnv step).2.2 = some fb := by rw [hstep]
+                  have hinv' : ∀ y, StateInv (ms' y) := by
+                    have h1 := hspec.1
+                    rw [hstep] at h1
+                    exact h1
+                  refine ⟨hinv', ?_⟩
+                  intro fb' hfbEq
+                  cases hfbEq
+                  refine ⟨?_, ?_⟩
+                  · intro x hxr ty
+                    have hreq := design_spec_firing_break_required_exposed step ms hwf hinv fb hfire x hxr ty
+                    rw [hstep] at hreq
+                    obtain ⟨v, _, hvnn, _, hok, hnf⟩ := hreq
+                    exact ⟨v, hvnn, hok, hnf⟩
+                  · intro x hxa ty hmb
+                    have hsk := design_spec_firing_break_after_skipped step ms hwf hinv fb hfire x hxa ty hmb
+                    rw [hstep] at hsk
+                    obtain ⟨hnr, _, hskEq, hnf⟩ := hsk
+                    exact ⟨hnr, hskEq, hnf⟩
+
+/-! ## Section 8: Multi-Binding Concrete Witnesses & Negative Controls (L11) -/
+
+/-- Concrete step body:
+      `.a = aVal`
+      `.b = a + 5`
+      `break if b == 15` (reads `["b"]`)
+      `.c = 99` -/
+def demoStep (aVal : Int) : List StepItem :=
+  [ .bind ⟨"a", fun _ => .int aVal⟩,
+    .bind ⟨"b", fun env => match env "a" with | some (.int n) => .int (n + 5) | _ => .int 0⟩,
+    .guard ⟨["b"], fun env => env "b" == some (.int 15)⟩,
+    .bind ⟨"c", fun _ => .int 99⟩ ]
+
+/-- Positive Witness 3 (Single-Iteration Firing Break):
+    On `demoStep 10`, `b = 15` fires `break`; `"a"` (`10`) and `"b"` (`15`, in `reads`) are
+    evaluated & exposed, while `"c"` (strictly after `break`) is skipped (`#skippedByBreak`). -/
+theorem witness_multi_firing_break_exposes_required_and_skips_after :
+    let msF := (runMultiTrace initMultiState [demoStep 10]).1
+    wrapExposed ⟨true, true⟩ (msF "a") = .ok (.int 10) ∧
+    wrapExposed ⟨true, true⟩ (msF "b") = .ok (.int 15) ∧
+    wrapExposed ⟨true, true⟩ (msF "c") = .skippedByBreak := by
+  decide
+
+/-- Positive Witness 4 (Multi-Iteration Trace Ending in Firing Break):
+    Iter 0 (`demoStep 1`) binds `a=1, b=6, c=99` without breaking; Iter 1 (`demoStep 10`)
+    fires `break` after `b=15`: `"a"` and `"b"` expose `10` and `15`, while `"c"` transitions
+    to `#skippedByBreak` (never leaking stale `99` from Iter 0). -/
+theorem witness_multi_iter_then_break_overrides_stale_after :
+    let msF := (runMultiTrace initMultiState [demoStep 1, demoStep 10]).1
+    wrapExposed ⟨true, true⟩ (msF "a") = .ok (.int 10) ∧
+    wrapExposed ⟨true, true⟩ (msF "b") = .ok (.int 15) ∧
+    wrapExposed ⟨true, true⟩ (msF "c") = .skippedByBreak := by
+  decide
+
+/-- Negative Control 6 (Naive Skip-All Trampoline Violates Design-Spec Rule):
+    A buggy break trampoline that marks ALL step bindings (including `"b" ∈ g.reads`) as
+    `skippedByBreak` wrongly hides `"b"` instead of exposing `.ok (.int 15)`. -/
+theorem neg_multi_naive_skip_all_breaks_required_var :
+    let msF := (runMultiTrace initMultiState [demoStep 10]).1
+    let buggyMs := skipRemaining msF (demoStep 10)
+    wrapExposed ⟨true, true⟩ (buggyMs "b") = .skippedByBreak ∧
+    wrapExposed ⟨true, true⟩ (buggyMs "b") ≠ .ok (.int 15) := by
+  decide
+
+/-- Negative Control 7 (Omitting Skip-After Trampoline Faults / Misreports on Iter-0 Break):
+    If `"c"` (strictly after the firing break on iter 0) is not marked `skippedByBreak`,
+    it remains `.uninit` -> `nullDerefFault` unguarded and wrong `.outOfBounds` guarded. -/
+theorem neg_multi_missing_skip_after_faults_on_iter0_break :
+    let stUninit := initMultiState "c"
+    wrapExposed ⟨false, false⟩ stUninit = .nullDerefFault ∧
+    wrapExposed ⟨true, true⟩ stUninit = .outOfBounds ∧
+    wrapExposed ⟨true, true⟩ stUninit ≠ .skippedByBreak := by
   decide
 
 end ZedVerify.ClaudeS79LoopExposedStepBindingSound
