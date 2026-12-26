@@ -1,31 +1,30 @@
 /*
  * Deterministic Dinic's Maximum Flow + Min-Cut Residual Verification Benchmark (C99).
  *
- * Runs Dinic's algorithm (BFS level graphs + iterative DFS blocking flows with
- * current-arc pointer and dead-end pruning) on deterministic layered and random
- * capacitated networks, followed by residual S-T min-cut and flow-conservation
- * verification and 64-bit FNV-1a checksums.
+ * Runs Dinic's blocking-flow algorithm (BFS level graph + iterative DFS blocking flow
+ * with current-arc pointer and dead-end pruning) over deterministic 512-node, 8,192-edge
+ * layered residual networks (16,384 paired residual half-edges), followed by residual
+ * S-T min-cut and flow-conservation verification and 64-bit FNV-1a checksums.
  */
 
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #define FLOW_INF 1000000000000LL
-#define INSTS_PER_SCALE 48
-#define LAYER_COUNT 14
-#define LAYER_WIDTH 24
-#define RAND_NODES 384
-#define RAND_EDGES 3072
+#define INSTS_PER_SCALE 16
+#define LAYER_COUNT 15
+#define LAYER_WIDTH 34
+#define NET_NODES (2 + LAYER_COUNT * LAYER_WIDTH)
+#define NET_EDGES 8192
+#define LONG_SKIP_EDGES 100
 
 typedef struct {
     int64_t n;
     int64_t m;
     int64_t s;
     int64_t t;
-    int64_t cap_alloc;
     int64_t *head;
     int64_t *to;
     int64_t *nxt;
@@ -84,7 +83,6 @@ static void graph_init(Graph *g, int64_t n, int64_t s, int64_t t, int64_t max_ha
     g->m = 0;
     g->s = s;
     g->t = t;
-    g->cap_alloc = max_half_edges;
     g->head = (int64_t *)malloc((size_t)n * sizeof(int64_t));
     g->to = (int64_t *)malloc((size_t)max_half_edges * sizeof(int64_t));
     g->nxt = (int64_t *)malloc((size_t)max_half_edges * sizeof(int64_t));
@@ -112,79 +110,78 @@ static void add_edge(Graph *g, int64_t u, int64_t v, int64_t c) {
     g->m = idx + 2;
 }
 
-static void build_layered_net(Graph *g, int64_t layers, int64_t width, int64_t seed0) {
-    int64_t n = 2 + layers * width;
-    int64_t max_edges = 2 * width + layers * width * 6 + 64;
-    graph_init(g, n, 0, n - 1, max_edges * 2);
+/*
+ * Builds a deterministic 512-node, 8,192-edge layered capacitated residual network:
+ *   - Source s = 0, sink t = 511, 15 layers x 34 nodes = 510 interior nodes (N = 512)
+ *   - Source fan-out (34) + sink fan-in (34)
+ *   - Intra-layer ring arcs (15 * 34 = 510)
+ *   - Forward adjacent-layer arcs: 2 structured + 10 pseudorandom per node (14 * 34 * 12 = 5,712)
+ *   - Skip-layer (L -> L+2) arcs: 3 per node (13 * 34 * 3 = 1,326)
+ *   - Backward feedback (L -> L-1) arcs: 1 per node (14 * 34 = 476)
+ *   - Long-range skip (L -> L+3) arcs: 100
+ *   Total directed edges = 34 + 34 + 510 + 5712 + 1326 + 476 + 100 = 8,192 (16,384 half-edges).
+ */
+static void build_layered_512_8192(Graph *g, int64_t seed0) {
+    graph_init(g, NET_NODES, 0, NET_NODES - 1, NET_EDGES * 2);
     int64_t rng = seed0;
-    for (int64_t i = 0; i < width; i++) {
+
+    for (int64_t i = 0; i < LAYER_WIDTH; i++) {
         rng = lcg_next(rng);
-        int64_t c_in = 25 + (rng % 76);
-        add_edge(g, 0, 1 + i, c_in);
+        add_edge(g, 0, 1 + i, 40 + (rng % 121));
         rng = lcg_next(rng);
-        int64_t c_out = 25 + (rng % 76);
-        add_edge(g, 1 + (layers - 1) * width + i, n - 1, c_out);
+        add_edge(g, 1 + (LAYER_COUNT - 1) * LAYER_WIDTH + i, NET_NODES - 1, 40 + (rng % 121));
     }
-    for (int64_t l = 0; l < layers; l++) {
-        int64_t base = 1 + l * width;
-        for (int64_t i = 0; i < width; i++) {
+
+    for (int64_t l = 0; l < LAYER_COUNT; l++) {
+        int64_t base = 1 + l * LAYER_WIDTH;
+        for (int64_t i = 0; i < LAYER_WIDTH; i++) {
             int64_t u = base + i;
             rng = lcg_next(rng);
-            add_edge(g, u, base + ((i + 1) % width), 4 + (rng % 19));
-            if (l + 1 < layers) {
-                int64_t nb = 1 + (l + 1) * width;
+            add_edge(g, u, base + ((i + 1) % LAYER_WIDTH), 4 + (rng % 19));
+
+            if (l + 1 < LAYER_COUNT) {
+                int64_t nb = 1 + (l + 1) * LAYER_WIDTH;
                 rng = lcg_next(rng);
                 add_edge(g, u, nb + i, 8 + (rng % 45));
                 rng = lcg_next(rng);
-                add_edge(g, u, nb + ((i + 1) % width), 6 + (rng % 39));
-                rng = lcg_next(rng);
-                int64_t r_dst = rng % width;
-                rng = lcg_next(rng);
-                add_edge(g, u, nb + r_dst, 5 + (rng % 35));
+                add_edge(g, u, nb + ((i + 1) % LAYER_WIDTH), 6 + (rng % 39));
+                for (int64_t k = 0; k < 10; k++) {
+                    rng = lcg_next(rng);
+                    int64_t dst = rng % LAYER_WIDTH;
+                    rng = lcg_next(rng);
+                    add_edge(g, u, nb + dst, 3 + (rng % 33));
+                }
             }
-            if (l + 2 < layers && ((i + l) % 3) == 0) {
-                int64_t sb = 1 + (l + 2) * width;
-                rng = lcg_next(rng);
-                int64_t s_dst = rng % width;
-                rng = lcg_next(rng);
-                add_edge(g, u, sb + s_dst, 4 + (rng % 27));
+
+            if (l + 2 < LAYER_COUNT) {
+                int64_t sb = 1 + (l + 2) * LAYER_WIDTH;
+                for (int64_t k = 0; k < 3; k++) {
+                    rng = lcg_next(rng);
+                    int64_t dst = rng % LAYER_WIDTH;
+                    rng = lcg_next(rng);
+                    add_edge(g, u, sb + dst, 4 + (rng % 27));
+                }
             }
-            if (l > 0 && ((i * 7 + l) % 11) == 0) {
-                int64_t pb = 1 + (l - 1) * width;
+
+            if (l > 0) {
+                int64_t pb = 1 + (l - 1) * LAYER_WIDTH;
                 rng = lcg_next(rng);
-                add_edge(g, u, pb + ((i + 3) % width), 2 + (rng % 13));
+                int64_t dst = rng % LAYER_WIDTH;
+                rng = lcg_next(rng);
+                add_edge(g, u, pb + dst, 2 + (rng % 15));
             }
         }
     }
-}
 
-static void build_random_net(Graph *g, int64_t n, int64_t n_edges, int64_t seed0) {
-    int64_t inner = n - 2;
-    graph_init(g, n, 0, n - 1, (n_edges + inner + 128) * 2);
-    int64_t rng = seed0;
-    for (int64_t i = 0; i < 32; i++) {
+    for (int64_t k = 0; k < LONG_SKIP_EDGES; k++) {
         rng = lcg_next(rng);
-        int64_t v = 1 + (rng % inner);
+        int64_t l1 = rng % (LAYER_COUNT - 3);
         rng = lcg_next(rng);
-        add_edge(g, 0, v, 40 + (rng % 121));
+        int64_t u = 1 + l1 * LAYER_WIDTH + (rng % LAYER_WIDTH);
         rng = lcg_next(rng);
-        int64_t u = 1 + (rng % inner);
+        int64_t v = 1 + (l1 + 3) * LAYER_WIDTH + (rng % LAYER_WIDTH);
         rng = lcg_next(rng);
-        add_edge(g, u, n - 1, 40 + (rng % 121));
-    }
-    for (int64_t i = 0; i < inner - 1; i++) {
-        rng = lcg_next(rng);
-        add_edge(g, 1 + i, 2 + i, 6 + (rng % 25));
-    }
-    for (int64_t e = 0; e < n_edges; e++) {
-        rng = lcg_next(rng);
-        int64_t u = 1 + (rng % inner);
-        rng = lcg_next(rng);
-        int64_t v = 1 + (rng % inner);
-        if (v == u) v = 1 + ((u) % inner);
-        rng = lcg_next(rng);
-        int64_t c = ((e & 7) == 0) ? (45 + (rng % 110)) : (2 + (rng % 53));
-        add_edge(g, u, v, c);
+        add_edge(g, u, v, 5 + (rng % 31));
     }
 }
 
@@ -198,92 +195,75 @@ static int64_t dinic_bfs(const Graph *g, int64_t *lvl, int64_t *q) {
         int64_t u = q[qh++];
         int64_t lu = lvl[u] + 1;
         for (int64_t e = g->head[u]; e != -1; e = g->nxt[e]) {
-            if (g->cap[e] > 0) {
-                int64_t v = g->to[e];
-                if (lvl[v] < 0) {
-                    lvl[v] = lu;
-                    q[qt++] = v;
-                }
+            int64_t v = g->to[e];
+            if (g->cap[e] > 0 && lvl[v] < 0) {
+                lvl[v] = lu;
+                q[qt++] = v;
             }
         }
     }
     return lvl[g->t];
 }
 
-static int64_t dinic_push_path(Graph *g, const int64_t *stk_e, int64_t *stk_b, int64_t top,
-                               int64_t bn) {
-    int64_t ret_top = top;
-    for (int64_t k = top; k >= 1; k--) {
-        int64_t e = stk_e[k];
-        int64_t nc = g->cap[e] - bn;
-        g->cap[e] = nc;
-        g->cap[e ^ 1] += bn;
-        stk_b[k] -= bn;
-        if (nc == 0) ret_top = k - 1;
-    }
-    return ret_top;
-}
-
-static int64_t dinic_scan_arc(const Graph *g, const int64_t *lvl, int64_t e, int64_t lvl_next) {
-    while (e != -1 && (g->cap[e] <= 0 || lvl[g->to[e]] != lvl_next)) {
-        e = g->nxt[e];
-    }
-    return e;
-}
-
-static void dinic_dfs_phase(Graph *g, int64_t *lvl, int64_t *ptr, int64_t *stk_u, int64_t *stk_e,
-                            int64_t *stk_b, int64_t *out_flow, int64_t *out_paths) {
-    for (int64_t i = 0; i < g->n; i++) ptr[i] = g->head[i];
-    int64_t top = 0;
-    stk_u[0] = g->s;
-    stk_e[0] = -1;
-    stk_b[0] = FLOW_INF;
-    int64_t flow = 0;
+static DinicRes dinic_solve(Graph *g, int64_t *lvl, int64_t *q, int64_t *ptr,
+                            int64_t *stk_u, int64_t *stk_e, int64_t *stk_b) {
+    int64_t total_flow = 0;
+    int64_t phases = 0;
     int64_t paths = 0;
-    while (top >= 0) {
-        int64_t u = stk_u[top];
-        if (u == g->t) {
-            int64_t bn = stk_b[top];
-            top = dinic_push_path(g, stk_e, stk_b, top, bn);
-            flow += bn;
-            paths += 1;
-        } else {
-            int64_t e = dinic_scan_arc(g, lvl, ptr[u], lvl[u] + 1);
-            ptr[u] = e;
-            if (e != -1) {
-                int64_t v = g->to[e];
-                int64_t nb = min_i64(stk_b[top], g->cap[e]);
-                top += 1;
-                stk_u[top] = v;
-                stk_e[top] = e;
-                stk_b[top] = nb;
+
+    while (dinic_bfs(g, lvl, q) >= 0) {
+        phases++;
+        for (int64_t i = 0; i < g->n; i++) ptr[i] = g->head[i];
+        int64_t top = 0;
+        stk_u[0] = g->s;
+        stk_e[0] = -1;
+        stk_b[0] = FLOW_INF;
+
+        while (top >= 0) {
+            int64_t u = stk_u[top];
+            if (u == g->t) {
+                int64_t bn = stk_b[top];
+                int64_t ret_top = top;
+                for (int64_t k = top; k >= 1; k--) {
+                    int64_t e = stk_e[k];
+                    int64_t nc = g->cap[e] - bn;
+                    g->cap[e] = nc;
+                    g->cap[e ^ 1] += bn;
+                    stk_b[k] -= bn;
+                    if (nc == 0) ret_top = k - 1;
+                }
+                total_flow += bn;
+                paths++;
+                top = ret_top;
             } else {
-                lvl[u] = -1;
-                top -= 1;
-                if (top >= 0) {
-                    int64_t pu = stk_u[top];
-                    int64_t pe = ptr[pu];
-                    if (pe != -1) ptr[pu] = g->nxt[pe];
+                int64_t e = ptr[u];
+                int64_t lvl_next = lvl[u] + 1;
+                while (e != -1 && (g->cap[e] <= 0 || lvl[g->to[e]] != lvl_next)) {
+                    e = g->nxt[e];
+                }
+                ptr[u] = e;
+                if (e != -1) {
+                    int64_t v = g->to[e];
+                    int64_t nb = min_i64(stk_b[top], g->cap[e]);
+                    top++;
+                    stk_u[top] = v;
+                    stk_e[top] = e;
+                    stk_b[top] = nb;
+                } else {
+                    lvl[u] = -1;
+                    top--;
+                    if (top >= 0) {
+                        int64_t pu = stk_u[top];
+                        int64_t pe = ptr[pu];
+                        if (pe != -1) ptr[pu] = g->nxt[pe];
+                    }
                 }
             }
         }
     }
-    *out_flow = flow;
-    *out_paths = paths;
-}
 
-static DinicRes dinic_solve(Graph *g, int64_t *lvl, int64_t *q, int64_t *ptr, int64_t *stk_u,
-                            int64_t *stk_e, int64_t *stk_b) {
-    DinicRes res = {0, 0, 0};
-    while (dinic_bfs(g, lvl, q) >= 0) {
-        int64_t pf = 0;
-        int64_t pp = 0;
-        dinic_dfs_phase(g, lvl, ptr, stk_u, stk_e, stk_b, &pf, &pp);
-        res.flow += pf;
-        res.phases += 1;
-        res.paths += pp;
-    }
-    return res;
+    DinicRes r = {total_flow, phases, paths};
+    return r;
 }
 
 static CutRes verify_min_cut(const Graph *g, int64_t max_flow, int64_t *lvl, int64_t *q,
@@ -292,7 +272,7 @@ static CutRes verify_min_cut(const Graph *g, int64_t max_flow, int64_t *lvl, int
     int64_t s_nodes = 0;
     for (int64_t i = 0; i < g->n; i++) {
         bal[i] = 0;
-        if (lvl[i] >= 0) s_nodes += 1;
+        if (lvl[i] >= 0) s_nodes++;
     }
     int64_t cut_cap = 0;
     int64_t cut_edges = 0;
@@ -303,26 +283,26 @@ static CutRes verify_min_cut(const Graph *g, int64_t max_flow, int64_t *lvl, int
         int64_t v = g->to[e];
         int64_t rc_fwd = g->cap[e];
         int64_t rc_rev = g->cap[e + 1];
-        if (rc_fwd < 0 || rc_rev < 0) cap_err += 1;
+        int ru = (lvl[u] >= 0);
+        int rv = (lvl[v] >= 0);
         bal[u] += rc_rev;
         bal[v] -= rc_rev;
-        int64_t ru = (lvl[u] >= 0) ? 1 : 0;
-        int64_t rv = (lvl[v] >= 0) ? 1 : 0;
-        if (ru == 1 && rv == 0) {
+        if (rc_fwd < 0 || rc_rev < 0) cap_err++;
+        if (ru && !rv) {
             cut_cap += rc_fwd + rc_rev;
-            cut_edges += 1;
-            if (rc_fwd != 0) cut_err += 1;
-        } else if (ru == 0 && rv == 1) {
-            if (rc_rev != 0) cut_err += 1;
+            cut_edges++;
+            if (rc_fwd != 0) cut_err++;
+        } else if (!ru && rv) {
+            if (rc_rev != 0) cut_err++;
         }
     }
     int64_t cons_err = 0;
     for (int64_t i = 0; i < g->n; i++) {
         int64_t exp_b = (i == g->s) ? max_flow : ((i == g->t) ? -max_flow : 0);
-        if (bal[i] != exp_b) cons_err += 1;
+        if (bal[i] != exp_b) cons_err++;
     }
-    int64_t ok = (lvl[g->s] == 0 && t_lvl < 0 && cut_cap == max_flow && cap_err == 0
-                  && cut_err == 0 && cons_err == 0)
+    int64_t ok = (lvl[g->s] == 0 && t_lvl < 0 && cut_cap == max_flow && cap_err == 0 &&
+                  cut_err == 0 && cons_err == 0)
                      ? 1
                      : 0;
     CutRes r = {ok, cut_cap, cut_edges, s_nodes};
@@ -332,16 +312,13 @@ static CutRes verify_min_cut(const Graph *g, int64_t max_flow, int64_t *lvl, int
 int main(int argc, char **argv) {
     int64_t scale = ((argc > 1) ? parse_pos_int(argv[1], 1) : 1) & 1048575LL;
     int64_t n_inst = scale * INSTS_PER_SCALE;
-    int64_t max_n = (2 + LAYER_COUNT * LAYER_WIDTH > RAND_NODES)
-                        ? (2 + LAYER_COUNT * LAYER_WIDTH)
-                        : RAND_NODES;
-    int64_t *lvl = (int64_t *)malloc((size_t)max_n * sizeof(int64_t));
-    int64_t *q = (int64_t *)malloc((size_t)max_n * sizeof(int64_t));
-    int64_t *ptr = (int64_t *)malloc((size_t)max_n * sizeof(int64_t));
-    int64_t *stk_u = (int64_t *)malloc((size_t)(max_n + 1) * sizeof(int64_t));
-    int64_t *stk_e = (int64_t *)malloc((size_t)(max_n + 1) * sizeof(int64_t));
-    int64_t *stk_b = (int64_t *)malloc((size_t)(max_n + 1) * sizeof(int64_t));
-    int64_t *bal = (int64_t *)malloc((size_t)max_n * sizeof(int64_t));
+    int64_t *lvl = (int64_t *)malloc((size_t)NET_NODES * sizeof(int64_t));
+    int64_t *q = (int64_t *)malloc((size_t)NET_NODES * sizeof(int64_t));
+    int64_t *ptr = (int64_t *)malloc((size_t)NET_NODES * sizeof(int64_t));
+    int64_t *stk_u = (int64_t *)malloc((size_t)(NET_NODES + 1) * sizeof(int64_t));
+    int64_t *stk_e = (int64_t *)malloc((size_t)(NET_NODES + 1) * sizeof(int64_t));
+    int64_t *stk_b = (int64_t *)malloc((size_t)(NET_NODES + 1) * sizeof(int64_t));
+    int64_t *bal = (int64_t *)malloc((size_t)NET_NODES * sizeof(int64_t));
 
     int64_t tot_flow = 0;
     int64_t tot_cut = 0;
@@ -357,11 +334,7 @@ int main(int argc, char **argv) {
     for (int64_t idx = 0; idx < n_inst; idx++) {
         int64_t seed0 = (135792468LL + idx * 2654435761LL) & 2147483647LL;
         Graph g;
-        if ((idx & 1) == 0) {
-            build_layered_net(&g, LAYER_COUNT, LAYER_WIDTH, seed0);
-        } else {
-            build_random_net(&g, RAND_NODES, RAND_EDGES, seed0);
-        }
+        build_layered_512_8192(&g, seed0);
         DinicRes dr = dinic_solve(&g, lvl, q, ptr, stk_u, stk_e, stk_b);
         CutRes cr = verify_min_cut(&g, dr.flow, lvl, q, bal);
         tot_flow += dr.flow;
