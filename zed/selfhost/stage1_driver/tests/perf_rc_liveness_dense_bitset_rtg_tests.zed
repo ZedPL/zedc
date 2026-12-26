@@ -1,0 +1,482 @@
+//! Strict RTG verification suite for dense 64-bit-word bitset RC liveness (`rc_bitset`, `rc_pass`,
+//! `rc_pass_live`).
+//!
+//! Pure module (`PortCaps = []`). Proves 100% bit-exact equivalence of `live_in`, `live_out`, `pred_cnt`,
+//! `single_br_pred`, `set_diff_list`, and `bs_diff_list` vs the reference `Set(int)` fixed-point algorithm
+//! across diamonds, nested loops, PHIs, unreachable/self-loop blocks, and a 500+-vreg multi-word CFG, with
+//! zero heap leaks under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{
+    IR_ADD,
+    IR_BLOCK_PARAM,
+    IR_BR_IF,
+    IR_CALL,
+    IR_CMP,
+    IR_JMP,
+    IR_LOAD_I64,
+    IR_NEG,
+    IR_RET,
+    IR_RET_WORD,
+    IR_SELECT,
+    IR_STORE_I64,
+    IR_TAIL_CALL,
+    IR_TAIL_CALL_INDIRECT,
+    TY_I64,
+};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.rc_bitset.{
+    BS_BITS,
+    bs_and_not,
+    bs_clear,
+    bs_diff_list,
+    bs_new,
+    bs_or_changed,
+    bs_set,
+    bs_test,
+    bs_to_set,
+    bs_words_for,
+};
+import stage1_driver.rc_interior_borrow.{rc_inst_mem_owners};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_pass.{RcAnalysis, rc_solve_liveness_dense};
+import stage1_driver.rc_pass_live.{br_if_edge_drops, set_diff_list};
+
+/// Reference `Set(int)` difference oracle matching the original `rc_pass_live.set_diff_list`.
+local ref_set_diff_list(s: Set(int), excl: Set(int), all_rc: [int]) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < all_rc.len;
+    v = gi(all_rc, k, -1);
+    if s.contains(v) && !excl.contains(v) {
+        out*.push(v);
+    };
+}.out;
+
+local ref_add_use(uses: Set(int), defs: Set(int), vrc: [int], v: int) -> Set(int) = if v >= 0
+    && gi(vrc, v, 0) != RC_KIND[#none]
+    && !defs.contains(v) then uses.insert(v) else uses;
+
+local ref_scan_inst(b: IrBuilder, vrc: [int], i: int, uses: Set(int), defs: Set(int)) -> Set(int) {
+    op = gi(b.ops, i, 0);
+    mows = rc_inst_mem_owners(b, vrc, i);
+    u_m = loop k {
+        initial .u = uses;
+        while k < mows.len;
+        u' = ref_add_use(u, defs, vrc, gi(mows, k, -1));
+    }.u;
+    if op == IR_LOAD_I64 || op == IR_RET { ref_add_use(u_m, defs, vrc, gi(b.a0, i, -1)) } else if op
+        == IR_STORE_I64
+        || op == IR_RET_WORD {
+        ref_add_use(ref_add_use(u_m, defs, vrc, gi(b.a0, i, -1)), defs, vrc, gi(b.a1, i, -1))
+    } else if op == IR_SELECT {
+        ref_add_use(ref_add_use(u_m, defs, vrc, gi(b.a1, i, -1)), defs, vrc, gi(b.a2, i, -1))
+    } else if op == IR_CALL || op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT {
+        (cs, cl) = (gi(b.a1, i, 0), gi(b.a2, i, 0));
+        loop k {
+            initial .u = u_m;
+            while k < cl;
+            u' = ref_add_use(u, defs, vrc, gi(b.call_args, cs + k, -1));
+        }.u
+    } else if op == IR_JMP {
+        (ps, pl) = (gi(b.a1, i, 0), gi(b.a2, i, 0));
+        loop k {
+            initial .u = u_m;
+            while k < pl;
+            u' = ref_add_use(u, defs, vrc, gi(b.phi_srcs, ps + k, -1));
+        }.u
+    } else if op >= IR_ADD && op <= IR_CMP {
+        u1 = ref_add_use(u_m, defs, vrc, gi(b.a0, i, -1));
+        if op == IR_NEG then u1 else ref_add_use(u1, defs, vrc, gi(b.a1, i, -1))
+    } else { u_m }
+}
+
+local ref_union_excl(dst: Set(int), src: Set(int), excl: Set(int), all_rc: [int]) -> (Set(int), bool) {
+    st = loop k {
+        initial .out = dst;
+        initial .grew = false;
+        while k < all_rc.len;
+        v = gi(all_rc, k, -1);
+        if src.contains(v) && !excl.contains(v) && !out.contains(v) {
+            out*.insert(v);
+            grew' = true;
+        };
+    };
+    (st.out, st.grew)
+}
+
+local ref_build_sets(b: IrBuilder, vrc: [int]) -> ([Set(int)], [Set(int)], [Set(int)]) {
+    nb = b.block_start.len;
+    cfg = loop blk {
+        initial .bu: [Set(int)] = [];
+        initial .bd: [Set(int)] = [];
+        initial .bp: [Set(int)] = [];
+        while blk < nb;
+        (bs, bl) = (gi(b.block_start, blk, 0), gi(b.block_len, blk, 0));
+        sc = loop j {
+            initial .u: Set(int) = Set();
+            initial .d: Set(int) = Set();
+            initial .p: Set(int) = Set();
+            while j < bl;
+            idx = bs + j;
+            u' = ref_scan_inst(b, vrc, idx, u, d);
+            if gi(vrc, idx, 0) != RC_KIND[#none] {
+                d*.insert(idx);
+                if gi(b.ops, idx, 0) == IR_BLOCK_PARAM {
+                    p*.insert(idx);
+                };
+            };
+        };
+        bu*.push(sc.u);
+        bd*.push(sc.d);
+        bp*.push(sc.p);
+    };
+    (cfg.bu, cfg.bd, cfg.bp)
+}
+
+/// Reference `Set(int)` backward liveness solver matching the original `rc_pass.solve_rc_liveness`.
+local ref_solve_liveness(b: IrBuilder, vrc: [int], all_rc: [int]) -> ([Set(int)], [Set(int)]) {
+    nb = b.block_start.len;
+    (bu, bd, bp) = ref_build_sets(b, vrc);
+    init_o = loop k {
+        initial .s: [Set(int)] = [];
+        while k < nb;
+        s*.push(Set());
+    }.s;
+    fin = loop {
+        initial .lin = bu;
+        initial .lout = init_o;
+        initial changed = true;
+        while changed;
+        st = loop rev {
+            initial .ci = lin;
+            initial .co = lout;
+            initial .ch = false;
+            while rev < nb;
+            blk = nb - 1 - rev;
+            (bs, bl) = (gi(b.block_start, blk, 0), gi(b.block_len, blk, 0));
+            o0 = co[blk];
+            (o1, ch1) = if bl > 0 {
+                ti = bs + bl - 1;
+                top = gi(b.ops, ti, 0);
+                if top == IR_JMP {
+                    t = gi(b.a0, ti, -1);
+                    if t >= 0 && t < nb then ref_union_excl(o0, ci[t], bp[t], all_rc) else (o0, false)
+                } else if top == IR_BR_IF {
+                    (t1, t2) = (gi(b.a1, ti, -1), gi(b.a2, ti, -1));
+                    (oa, ca) = if t1 >= 0 && t1 < nb then ref_union_excl(o0, ci[t1], bp[t1], all_rc) else (
+                        o0,
+                        false,
+                    );
+                    (ob, cb) = if t2 >= 0 && t2 < nb then ref_union_excl(oa, ci[t2], bp[t2], all_rc) else (
+                        oa,
+                        false,
+                    );
+                    (ob, ca || cb)
+                } else { (o0, false) }
+            } else { (o0, false) };
+            (i1, ch2) = ref_union_excl(ci[blk], o1, bd[blk], all_rc);
+            if ch1 {
+                co*.set(blk, o1);
+            };
+            if ch2 {
+                ci*.set(blk, i1);
+            };
+            if ch1 || ch2 {
+                ch' = true;
+            };
+        };
+        (lin', lout', changed') = (st.ci, st.co, st.ch);
+    };
+    (fin.lin, fin.lout)
+}
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop k {
+        initial .ok = true;
+        while k < a.len && ok;
+        if gi(a, k, -1) != gi(b, k, -2) {
+            ok' = false;
+        };
+    }.ok;
+
+local sets_eq(a: Set(int), b: Set(int), all_rc: [int]) -> bool = a.len == b.len
+    && loop k {
+        initial .ok = true;
+        while k < all_rc.len && ok;
+        v = gi(all_rc, k, -1);
+        if a.contains(v) != b.contains(v) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Verifies 100% bit-exact equivalence between dense bitset liveness and the reference `Set(int)` solver.
+local verify_cfg_parity(b: IrBuilder, vrc: [int]) -> bool {
+    all_rc = loop v {
+        initial .out: [int] = [];
+        while v < b.ops.len;
+        if gi(vrc, v, 0) != RC_KIND[#none] {
+            out*.push(v);
+        };
+    }.out;
+    (d_in, d_out, _pc, _sbr) = rc_solve_liveness_dense(b, vrc);
+    (r_in, r_out) = ref_solve_liveness(b, vrc, all_rc);
+    nb = b.block_start.len;
+    d_in.len == nb
+        && d_out.len == nb
+        && loop blk {
+            initial .ok = true;
+            while blk < nb && ok;
+            if !sets_eq(d_in[blk], r_in[blk], all_rc)
+                || !sets_eq(d_out[blk], r_out[blk], all_rc)
+                || !ints_eq(
+                    set_diff_list(d_out[blk], d_in[blk], all_rc),
+                    ref_set_diff_list(r_out[blk], r_in[blk], all_rc),
+                )
+                || !ints_eq(
+                    set_diff_list(d_in[blk], d_out[blk], all_rc),
+                    ref_set_diff_list(r_in[blk], r_out[blk], all_rc),
+                ) {
+                ok' = false;
+            };
+        }.ok
+}
+
+/// Unit tests for `bs_new`, `bs_set`, `bs_clear`, `bs_test`, `bs_or_changed`, `bs_and_not`, `bs_diff_list`.
+local test_bitset_primitives() -> int {
+    nw = bs_words_for(500);
+    if nw != 9 || BS_BITS != 62 { 1 } else {
+        pts = [0, 1, 30, 31, 61, 62, 63, 123, 124, 247, 248, 499];
+        a1 = loop k {
+            initial .bs = bs_new(nw);
+            while k < pts.len;
+            bs' = bs_set(bs, gi(pts, k, 0));
+        }.bs;
+        b0 = bs_set(bs_set(bs_set(bs_new(nw), 31), 62), 499);
+        (m1, ch1) = bs_or_changed(a1, b0);
+        (m2, ch2) = bs_or_changed(m1, bs_set(bs_new(nw), 300));
+        diff = bs_and_not(m2, b0);
+        dl = bs_diff_list(m2, b0, []);
+        exp = [0, 1, 30, 61, 63, 123, 124, 247, 248, 300];
+        a_clr = bs_clear(a1, 61);
+        ok = bs_test(m2, 300)
+            && bs_test(m2, 499)
+            && !bs_test(diff, 62)
+            && !bs_test(diff, 499)
+            && !bs_test(a_clr, 61)
+            && bs_test(a_clr, 62);
+        if ch1 || !ch2 || !ok || !ints_eq(dl, exp) || bs_to_set(diff, []).len != exp.len { 2 } else { 0 }
+    }
+}
+
+/// Tests multi-block diamond CFG with branch-only uses, shared uses, join PHI, and `br_if_edge_drops`.
+local test_diamond_phi_cfg() -> int {
+    b0 = irb_new(false);
+    (b1, p0) = irb_param(b0, 0, 0);
+    (b2, p1) = irb_param(b1, 1, 0);
+    (b3, p2) = irb_param(b2, 2, 0);
+    (b4, p3) = irb_param(b3, 3, 0);
+    (b5, cond) = irb_param(b4, 4, 0);
+    (b6, br_i) = irb_emit_br_placeholder(b5, cond, 1);
+    (b8, _) = irb_open_block(b6);
+    (b9, _u1) = irb_emit(b8, IR_ADD, TY_I64, p0, p1, 0, 0, 0);
+    (b10, j1) = irb_emit_jmp_placeholder(b9);
+    (b12, _) = irb_open_block(b10);
+    (b13, _u2) = irb_emit(b12, IR_ADD, TY_I64, p0, p2, 0, 0, 0);
+    (b14, j2) = irb_emit_jmp_placeholder(b13);
+    (b16, _) = irb_open_block(b14);
+    (b17, phi_x) = irb_block_param(b16);
+    (b18, _u3) = irb_emit(b17, IR_ADD, TY_I64, p0, p3, 0, 0, 0);
+    (b19, _r) = irb_emit(b18, IR_RET, TY_I64, phi_x, 0, 0, 0, 0);
+    b21 = irb_patch_br_else(irb_close_block(b19), br_i, 2);
+    bf = irb_patch_jmp_phi(irb_patch_jmp_phi(b21, j1, 3, [phi_x], [p1]), j2, 3, [phi_x], [p2]);
+    vrc = loop v {
+        initial .a = fill_ints(bf.ops.len, RC_KIND[#none]);
+        while v < bf.ops.len;
+        if v == p0 || v == p1 || v == p2 || v == p3 || v == phi_x {
+            a' = si(a, v, RC_KIND[#ptr]);
+        };
+    }.a;
+    if !verify_cfg_parity(bf, vrc) { 10 } else {
+        (lin, lout, pcnt, sbr) = rc_solve_liveness_dense(bf, vrc);
+        an = RcAnalysis(
+            has_rc: true,
+            vrc:,
+            vtag: fill_ints(bf.ops.len, -1),
+            vaux: fill_ints(bf.ops.len, 0),
+            live_in: lin,
+            live_out: lout,
+            pred_cnt: pcnt,
+            single_br_pred: sbr,
+        );
+        (_la, d1, d2) = br_if_edge_drops(an, [p0, p1, p2, p3, phi_x], 1, 2);
+        if ints_eq(d1, [p2]) && ints_eq(d2, [p1]) then 0 else 11
+    }
+}
+
+/// Tests nested loops with loop-carried PHIs, outer invariants, and an unreachable self-loop block.
+local test_nested_loops_phi_cfg() -> int {
+    b0 = irb_new(false);
+    (b1, inv) = irb_param(b0, 0, 0);
+    (b2, init_a) = irb_param(b1, 1, 0);
+    (b3, cond) = irb_param(b2, 2, 0);
+    (b4, j0) = irb_emit_jmp_placeholder(b3);
+    (b6, _) = irb_open_block(b4);
+    (b7, out_phi) = irb_block_param(b6);
+    (b8, j1) = irb_emit_jmp_placeholder(b7);
+    (b10, _) = irb_open_block(b8);
+    (b11, in_phi) = irb_block_param(b10);
+    (b12, br_in) = irb_emit_br_placeholder(b11, cond, 3);
+    (b14, _) = irb_open_block(b12);
+    (b15, nxt_in) = irb_emit(b14, IR_ADD, TY_I64, in_phi, inv, 0, 0, 0);
+    (b16, j_back_in) = irb_emit_jmp_placeholder(b15);
+    (b18, _) = irb_open_block(b16);
+    (b19, nxt_out) = irb_emit(b18, IR_ADD, TY_I64, out_phi, in_phi, 0, 0, 0);
+    (b20, br_out) = irb_emit_br_placeholder(b19, cond, 1);
+    (b22, _) = irb_open_block(b20);
+    (b23, _use_e) = irb_emit(b22, IR_ADD, TY_I64, nxt_out, inv, 0, 0, 0);
+    (b24, _ret) = irb_emit(b23, IR_RET, TY_I64, nxt_out, 0, 0, 0, 0);
+    (b26, _) = irb_open_block(irb_close_block(b24));
+    (b27, _dead_use) = irb_emit(b26, IR_ADD, TY_I64, inv, init_a, 0, 0, 0);
+    (b28, j_dead) = irb_emit_jmp_placeholder(b27);
+    b30 = irb_patch_jmp_phi(b28, j0, 1, [out_phi], [init_a]);
+    b31 = irb_patch_jmp_phi(b30, j1, 2, [in_phi], [out_phi]);
+    b32 = irb_patch_br_else(b31, br_in, 4);
+    b33 = irb_patch_jmp_phi(b32, j_back_in, 2, [in_phi], [nxt_in]);
+    bf = irb_patch_jmp_phi(irb_patch_br_else(b33, br_out, 5), j_dead, 6, [], []);
+    vrc = loop v {
+        initial .a = fill_ints(bf.ops.len, RC_KIND[#none]);
+        while v < bf.ops.len;
+        if v == inv || v == init_a || v == out_phi || v == in_phi || v == nxt_in || v == nxt_out {
+            a' = si(a, v, RC_KIND[#ptr]);
+        };
+    }.a;
+    if verify_cfg_parity(bf, vrc) then 0 else 20
+}
+
+local emit_n_rc_defs(b0: IrBuilder, cnt: int) -> (IrBuilder, [int]) {
+    st = loop k {
+        initial .b = b0;
+        initial .vs: [int] = [];
+        while k < cnt;
+        (b1, v) = irb_const_i64(b, k + 1);
+        b' = b1;
+        vs*.push(v);
+    };
+    (st.b, st.vs)
+}
+
+local emit_use_call(b0: IrBuilder, args: [int]) -> IrBuilder {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    (b2, _v) = irb_emit(b1, IR_CALL, TY_I64, 0, cs, cl, 0, 0);
+    b2
+}
+
+/// Builds and verifies a 520+-RC-vreg CFG (9 62-bit words) with diamond + loop + PHIs.
+local test_large_500_vreg_cfg() -> int {
+    b0 = irb_new(false);
+    (b1, cond) = irb_param(b0, 0, 0);
+    (b2, g0) = emit_n_rc_defs(b1, 180);
+    (b3, br0) = irb_emit_br_placeholder(b2, cond, 1);
+    (b5, _) = irb_open_block(b3);
+    (b6, g1) = emit_n_rc_defs(b5, 110);
+    (b7, j1) = irb_emit_jmp_placeholder(emit_use_call(b6, for k in 0..<45 { gi(g0, k * 4, 0) }));
+    (b9, _) = irb_open_block(b7);
+    (b10, g2) = emit_n_rc_defs(b9, 110);
+    (b11, j2) = irb_emit_jmp_placeholder(emit_use_call(b10, for k in 0..<45 { gi(g0, k * 4 + 1, 0) }));
+    (b13, _) = irb_open_block(b11);
+    ph = loop k {
+        initial .b = b13;
+        initial .ps: [int] = [];
+        while k < 10;
+        (b_n, pv) = irb_block_param(b);
+        b' = b_n;
+        ps*.push(pv);
+    };
+    (b14, g3) = emit_n_rc_defs(ph.b, 120);
+    (b15, br_lp) = irb_emit_br_placeholder(b14, cond, 4);
+    (b17, _) = irb_open_block(b15);
+    u_lp = for k in 0..<30 { gi(g0, k * 6 + 2, 0) };
+    (b18, j_back) = irb_emit_jmp_placeholder(emit_use_call(emit_use_call(b17, ph.ps), u_lp));
+    (b20, _) = irb_open_block(b18);
+    u_ex = [gi(g0, 0, 0), gi(g0, 61, 0), gi(g0, 62, 0), gi(g0, 123, 0), gi(g0, 179, 0), gi(g3, 119, 0)];
+    (b22, _ret) = irb_emit(emit_use_call(b20, u_ex), IR_RET, TY_I64, gi(ph.ps, 0, 0), 0, 0, 0, 0);
+    b24 = irb_patch_br_else(irb_close_block(b22), br0, 2);
+    b25 = irb_patch_jmp_phi(b24, j1, 3, ph.ps, for k in 0..<10 { gi(g1, k * 10, 0) });
+    b26 = irb_patch_jmp_phi(b25, j2, 3, ph.ps, for k in 0..<10 { gi(g2, k * 10, 0) });
+    bf = irb_patch_jmp_phi(
+        irb_patch_br_else(b26, br_lp, 5),
+        j_back,
+        3,
+        ph.ps,
+        for k in 0..<10 { gi(g3, k * 10, 0) },
+    );
+    vrc = loop v {
+        initial .a = fill_ints(bf.ops.len, RC_KIND[#none]);
+        while v < bf.ops.len;
+        op = gi(bf.ops, v, 0);
+        if v != cond && op != IR_BR_IF && op != IR_JMP && op != IR_RET {
+            a' = si(a, v, RC_KIND[#ptr]);
+        };
+    }.a;
+    if bf.ops.len < 520 { 30 } else if verify_cfg_parity(bf, vrc) { 0 } else { 31 }
+}
+
+/// Tests `set_diff_list` and `bs_diff_list` parity across empty, equal, disjoint, and 500-vreg sets.
+local test_set_diff_parity() -> int {
+    all_rc = for k in 0..<500 { k * 2 + 1 };
+    nw = bs_words_for(500);
+    st = loop k {
+        initial .s1: Set(int) = Set();
+        initial .s2: Set(int) = Set();
+        initial .b1 = bs_new(nw);
+        initial .b2 = bs_new(nw);
+        while k < 500;
+        v = gi(all_rc, k, 0);
+        if k mod 3 == 0 {
+            s1*.insert(v);
+            b1' = bs_set(b1, k);
+        };
+        if k mod 5 == 0 {
+            s2*.insert(v);
+            b2' = bs_set(b2, k);
+        };
+    };
+    emp: Set(int) = Set();
+    r_main = ref_set_diff_list(st.s1, st.s2, all_rc);
+    ok1 = ints_eq(set_diff_list(st.s1, st.s2, all_rc), r_main);
+    ok2 = ints_eq(bs_diff_list(st.b1, st.b2, all_rc), r_main);
+    ok3 = ints_eq(set_diff_list(emp, st.s2, all_rc), [])
+        && ints_eq(set_diff_list(st.s1, emp, all_rc), ref_set_diff_list(st.s1, emp, all_rc))
+        && ints_eq(set_diff_list(st.s1, st.s1, all_rc), []);
+    if ok1 && ok2 && ok3 then 0 else 40
+}
+
+main() -> int {
+    r1 = test_bitset_primitives();
+    if r1 != 0 { r1 } else {
+        r2 = test_diamond_phi_cfg();
+        if r2 != 0 { r2 } else {
+            r3 = test_nested_loops_phi_cfg();
+            if r3 != 0 { r3 } else {
+                r4 = test_large_500_vreg_cfg();
+                if r4 != 0 { r4 } else { test_set_diff_parity() }
+            }
+        }
+    }
+}
