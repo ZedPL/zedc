@@ -1,0 +1,651 @@
+//! Columnar SQL Volcano Executor: Filter + Robin-Hood Hash Join + Grouped Multi-Aggregate
+//! (SUM/MIN/MAX/COUNT) + Top-K Sort (Pure Zed).
+//!
+//! Bit-exact Pure-Zed counterpart to `db_sql_volcano_hash_join.c` (`PortCaps = []`).
+
+PortCaps = [];
+
+local BASE_QUERIES = 16;
+
+local BATCH_SIZE = 256;
+
+local TOP_K = 16;
+
+local M31 = 2147483647;
+
+local M32 = 4294967295;
+
+local LCG_MUL = 1103515245;
+
+local LCG_INC = 12345;
+
+local SEED_BASE = 246813579;
+
+local SEED_STRIDE = 19349663;
+
+local HASH_MUL1 = 73244475;
+
+local HASH_MUL2 = 45875231;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Columnar dimension table (hash join build side).
+struct DimTable {
+    n_rows: int = 0,
+    key: [int] = [],
+    cat: [int] = [],
+    region: [int] = [],
+    weight: [int] = [],
+    active: [int] = [],
+}
+
+/// Columnar fact table (hash join probe side).
+struct FactTable {
+    n_rows: int = 0,
+    fk: [int] = [],
+    qty: [int] = [],
+    disc: [int] = [],
+    day: [int] = [],
+    flag: [int] = [],
+}
+
+/// Open-addressing Robin-Hood hash join table.
+struct JoinHT {
+    cap: int = 0,
+    mask: int = 0,
+    count: int = 0,
+    swaps: int = 0,
+    max_psl: int = 0,
+    state: [int] = [],
+    key: [int] = [],
+    psl: [int] = [],
+    cat: [int] = [],
+    weight: [int] = [],
+    region: [int] = [],
+}
+
+/// Open-addressing Robin-Hood grouped multi-aggregate table.
+struct AggHT {
+    cap: int = 0,
+    mask: int = 0,
+    groups: int = 0,
+    swaps: int = 0,
+    state: [int] = [],
+    key: [int] = [],
+    psl: [int] = [],
+    sum_v: [int] = [],
+    min_v: [int] = [],
+    max_v: [int] = [],
+    cnt_v: [int] = [],
+}
+
+/// Bounded sorted Top-K output columns.
+struct TopKResult {
+    len: int = 0,
+    key: [int] = [],
+    sum_v: [int] = [],
+    min_v: [int] = [],
+    max_v: [int] = [],
+    cnt_v: [int] = [],
+}
+
+/// Cumulative metrics and checksum across all executed SQL queries.
+struct BenchSummary {
+    build_rows: int = 0,
+    probe_rows: int = 0,
+    filtered_rows: int = 0,
+    joined_rows: int = 0,
+    total_groups: int = 0,
+    total_topk: int = 0,
+    probe_steps: int = 0,
+    rh_swaps: int = 0,
+    verify_err: int = 0,
+    h: U64 = U64(),
+}
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_i(n: int, v: int) -> [int] = for _i in 0..<n { v };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, M31) * LCG_MUL + LCG_INC, M31);
+
+local hash_key(k: int) -> int {
+    x = bitAnd(bitXor(k, shr(k, 16)), M31) * HASH_MUL1;
+    y = bitXor(bitAnd(x, M31), bitAnd(shr(x, 15), M31)) * HASH_MUL2;
+    bitAnd(bitXor(y, shr(y, 16)), M31)
+}
+
+local next_pow2(n: int) -> int = loop _i {
+    initial .p = 1;
+    while p < n;
+    p' = p * 2;
+}.p;
+
+local fnv_i64(h: U64, v: int) -> U64 = loop k {
+    initial .c = h;
+    while k < 8;
+    x = bitXor(c.lo, bitAnd(shr(v, k * 8), 255));
+    nh = bitAnd(c.hi * 435 + shr(x * 435, 32) + bitAnd(x, 16777215) * 256, M32);
+    c' = U64(hi: nh, lo: bitAnd(x * 435, M32));
+}.c;
+
+local fnv_hex(h: U64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local gen_dim_table(q: int, s0: int) -> (DimTable, int) {
+    n_dim = 2048 + q mod 4 * 512;
+    n_cats = 32 + q mod 4 * 16;
+    key_base = 100000 + q * 4096;
+    r = loop i {
+        initial .s = s0;
+        initial .key = fill_i(n_dim, 0);
+        initial .cat = fill_i(n_dim, 0);
+        initial .reg = fill_i(n_dim, 0);
+        initial .wt = fill_i(n_dim, 0);
+        initial .act = fill_i(n_dim, 0);
+        while i < n_dim;
+        s1 = lcg_next(s);
+        c = shr(s1, 8) mod n_cats;
+        s2 = lcg_next(s1);
+        rg = bitAnd(shr(s2, 10), 7);
+        s3 = lcg_next(s2);
+        w = 10 + shr(s3, 8) mod 491;
+        s4 = lcg_next(s3);
+        a = if bitAnd(shr(s4, 12), 3) != 0 { 1 } else { 0 };
+        s' = s4;
+        key' = si(key, i, key_base + i * 3 + bitAnd(i, 1));
+        cat' = si(cat, i, c);
+        reg' = si(reg, i, rg);
+        wt' = si(wt, i, w);
+        act' = si(act, i, a);
+    };
+    (DimTable(n_rows: n_dim, key: r.key, cat: r.cat, region: r.reg, weight: r.wt, active: r.act), r.s)
+}
+
+local gen_fact_table(q: int, dim: DimTable, s0: int) -> (FactTable, int) {
+    n_fact = 16384 + q mod 4 * 4096;
+    n_dim = dim.n_rows;
+    hot_n = n_dim div 8;
+    r = loop i {
+        initial .s = s0;
+        initial .fk = fill_i(n_fact, 0);
+        initial .qty = fill_i(n_fact, 0);
+        initial .disc = fill_i(n_fact, 0);
+        initial .day = fill_i(n_fact, 0);
+        initial .flag = fill_i(n_fact, 0);
+        while i < n_fact;
+        s1 = lcg_next(s);
+        mode = shr(s1, 12) mod 10;
+        s2 = lcg_next(s1);
+        fk_v = if mode < 5 { gi(dim.key, shr(s2, 8) mod hot_n) } else if mode < 8 {
+            gi(dim.key, shr(s2, 8) mod n_dim)
+        } else { 9000000 + shr(s2, 8) mod 50000 };
+        s3 = lcg_next(s2);
+        qv = 1 + shr(s3, 8) mod 50;
+        s4 = lcg_next(s3);
+        dv = shr(s4, 10) mod 26 * 100;
+        s5 = lcg_next(s4);
+        dy = shr(s5, 8) mod 365;
+        s6 = lcg_next(s5);
+        fl = bitAnd(shr(s6, 12), 3);
+        s' = s6;
+        fk' = si(fk, i, fk_v);
+        qty' = si(qty, i, qv);
+        disc' = si(disc, i, dv);
+        day' = si(day, i, dy);
+        flag' = si(flag, i, fl);
+    };
+    (FactTable(n_rows: n_fact, fk: r.fk, qty: r.qty, disc: r.disc, day: r.day, flag: r.flag), r.s)
+}
+
+local join_ht_insert(ht0: JoinHT, k0: int, c0: int, w0: int, r0: int) -> JoinHT {
+    r = loop _step {
+        initial .ht = ht0;
+        initial .ck = k0;
+        initial .cc = c0;
+        initial .cw = w0;
+        initial .cr = r0;
+        initial .cp = 0;
+        initial .pos = bitAnd(hash_key(k0), ht0.mask);
+        initial .done = false;
+        while !done;
+        st = gi(ht.state, pos);
+        cur_p = gi(ht.psl, pos);
+        (ht', ck', cc', cw', cr', cp', pos', done') = if st == 0 {
+            nmax = if cp > ht.max_psl { cp } else { ht.max_psl };
+            nht = ht with {
+                count = ht.count + 1,
+                max_psl = nmax,
+                state = si(ht.state, pos, 1),
+                key = si(ht.key, pos, ck),
+                psl = si(ht.psl, pos, cp),
+                cat = si(ht.cat, pos, cc),
+                weight = si(ht.weight, pos, cw),
+                region = si(ht.region, pos, cr),
+            };
+            (nht, ck, cc, cw, cr, cp, pos, true)
+        } else if cur_p < cp {
+            tk = gi(ht.key, pos);
+            tc = gi(ht.cat, pos);
+            tw = gi(ht.weight, pos);
+            tr = gi(ht.region, pos);
+            nmax = if cp > ht.max_psl { cp } else { ht.max_psl };
+            nht = ht with {
+                swaps = ht.swaps + 1,
+                max_psl = nmax,
+                key = si(ht.key, pos, ck),
+                psl = si(ht.psl, pos, cp),
+                cat = si(ht.cat, pos, cc),
+                weight = si(ht.weight, pos, cw),
+                region = si(ht.region, pos, cr),
+            };
+            (nht, tk, tc, tw, tr, cur_p + 1, bitAnd(pos + 1, ht.mask), false)
+        } else { (ht, ck, cc, cw, cr, cp + 1, bitAnd(pos + 1, ht.mask), false) };
+    };
+    r.ht
+}
+
+local build_join_ht(dim: DimTable, excl_reg: int, min_wt: int) -> JoinHT {
+    cap = next_pow2(dim.n_rows * 2);
+    ht0 = JoinHT(
+        cap:,
+        mask: cap - 1,
+        state: fill_i(cap, 0),
+        key: fill_i(cap, 0),
+        psl: fill_i(cap, 0),
+        cat: fill_i(cap, 0),
+        weight: fill_i(cap, 0),
+        region: fill_i(cap, 0),
+    );
+    loop _b {
+        initial .base = 0;
+        initial .ht = ht0;
+        while base < dim.n_rows;
+        lim0 = base + BATCH_SIZE;
+        lim = if lim0 > dim.n_rows { dim.n_rows } else { lim0 };
+        ht1 = loop _r {
+            initial .r = base;
+            initial .cur = ht;
+            while r < lim;
+            keep = gi(dim.active, r) == 1 && gi(dim.region, r) != excl_reg && gi(dim.weight, r) >= min_wt;
+            cur' = if keep {
+                join_ht_insert(cur, gi(dim.key, r), gi(dim.cat, r), gi(dim.weight, r), gi(dim.region, r))
+            } else { cur };
+            r' = r + 1;
+        }.cur;
+        base' = base + BATCH_SIZE;
+        ht' = ht1;
+    }.ht
+}
+
+local agg_upsert(agg0: AggHT, gkey: int, val: int) -> AggHT {
+    r = loop _step {
+        initial .agg = agg0;
+        initial .ck = gkey;
+        initial .cp = 0;
+        initial .cs = val;
+        initial .cmin = val;
+        initial .cmax = val;
+        initial .ccnt = 1;
+        initial .pos = bitAnd(hash_key(gkey), agg0.mask);
+        initial .done = false;
+        while !done;
+        st = gi(agg.state, pos);
+        rk = gi(agg.key, pos);
+        rp = gi(agg.psl, pos);
+        (agg', ck', cp', cs', cmin', cmax', ccnt', pos', done') = if st == 0 {
+            na = agg with {
+                groups = agg.groups + 1,
+                state = si(agg.state, pos, 1),
+                key = si(agg.key, pos, ck),
+                psl = si(agg.psl, pos, cp),
+                sum_v = si(agg.sum_v, pos, cs),
+                min_v = si(agg.min_v, pos, cmin),
+                max_v = si(agg.max_v, pos, cmax),
+                cnt_v = si(agg.cnt_v, pos, ccnt),
+            };
+            (na, ck, cp, cs, cmin, cmax, ccnt, pos, true)
+        } else if rk == ck {
+            omin = gi(agg.min_v, pos);
+            omax = gi(agg.max_v, pos);
+            nmin = if cmin < omin { cmin } else { omin };
+            nmax = if cmax > omax { cmax } else { omax };
+            na = agg with {
+                sum_v = si(agg.sum_v, pos, gi(agg.sum_v, pos) + cs),
+                min_v = si(agg.min_v, pos, nmin),
+                max_v = si(agg.max_v, pos, nmax),
+                cnt_v = si(agg.cnt_v, pos, gi(agg.cnt_v, pos) + ccnt),
+            };
+            (na, ck, cp, cs, cmin, cmax, ccnt, pos, true)
+        } else if rp < cp {
+            ts = gi(agg.sum_v, pos);
+            tmin = gi(agg.min_v, pos);
+            tmax = gi(agg.max_v, pos);
+            tcnt = gi(agg.cnt_v, pos);
+            na = agg with {
+                swaps = agg.swaps + 1,
+                key = si(agg.key, pos, ck),
+                psl = si(agg.psl, pos, cp),
+                sum_v = si(agg.sum_v, pos, cs),
+                min_v = si(agg.min_v, pos, cmin),
+                max_v = si(agg.max_v, pos, cmax),
+                cnt_v = si(agg.cnt_v, pos, ccnt),
+            };
+            (na, rk, rp + 1, ts, tmin, tmax, tcnt, bitAnd(pos + 1, agg.mask), false)
+        } else { (agg, ck, cp + 1, cs, cmin, cmax, ccnt, bitAnd(pos + 1, agg.mask), false) };
+    };
+    r.agg
+}
+
+local probe_join_ht(jht: JoinHT, fk: int) -> (int, int) {
+    r = loop _step {
+        initial .pos = bitAnd(hash_key(fk), jht.mask);
+        initial .dist = 0;
+        initial .steps = 0;
+        initial .found = -1;
+        initial .done = false;
+        while !done;
+        keep = gi(jht.state, pos) != 0 && dist <= gi(jht.psl, pos);
+        (pos', dist', steps', found', done') = if !keep { (pos, dist, steps, -1, true) } else if gi(
+            jht.key,
+            pos,
+        )
+            == fk { (pos, dist, steps + 1, pos, true) } else {
+            (bitAnd(pos + 1, jht.mask), dist + 1, steps + 1, -1, false)
+        };
+    };
+    (r.found, r.steps)
+}
+
+local group_better(
+    ak: int,
+    as_v: int,
+    amax: int,
+    acnt: int,
+    bk: int,
+    bs_v: int,
+    bmax: int,
+    bcnt: int,
+) -> bool = if as_v != bs_v { as_v > bs_v } else if acnt != bcnt { acnt > bcnt } else if amax != bmax {
+    amax > bmax
+} else { ak < bk };
+
+local topk_insert(
+    res0: TopKResult,
+    k_lim: int,
+    gk: int,
+    gs: int,
+    gmin: int,
+    gmax: int,
+    gcnt: int,
+) -> TopKResult {
+    skip = res0.len == k_lim
+        && !group_better(
+            gk,
+            gs,
+            gmax,
+            gcnt,
+            gi(res0.key, k_lim - 1),
+            gi(res0.sum_v, k_lim - 1),
+            gi(res0.max_v, k_lim - 1),
+            gi(res0.cnt_v, k_lim - 1),
+        );
+    if skip { res0 } else {
+        ins0 = if res0.len < k_lim { res0.len } else { k_lim - 1 };
+        nlen = if res0.len < k_lim { res0.len + 1 } else { res0.len };
+        sh = loop _s {
+            initial .ins = ins0;
+            initial .rk = res0.key;
+            initial .rs = res0.sum_v;
+            initial .rmin = res0.min_v;
+            initial .rmax = res0.max_v;
+            initial .rcnt = res0.cnt_v;
+            while ins > 0
+                && group_better(
+                    gk,
+                    gs,
+                    gmax,
+                    gcnt,
+                    gi(rk, ins - 1),
+                    gi(rs, ins - 1),
+                    gi(rmax, ins - 1),
+                    gi(rcnt, ins - 1),
+                );
+            rk' = si(rk, ins, gi(rk, ins - 1));
+            rs' = si(rs, ins, gi(rs, ins - 1));
+            rmin' = si(rmin, ins, gi(rmin, ins - 1));
+            rmax' = si(rmax, ins, gi(rmax, ins - 1));
+            rcnt' = si(rcnt, ins, gi(rcnt, ins - 1));
+            ins' = ins - 1;
+        };
+        TopKResult(
+            len: nlen,
+            key: si(sh.rk, sh.ins, gk),
+            sum_v: si(sh.rs, sh.ins, gs),
+            min_v: si(sh.rmin, sh.ins, gmin),
+            max_v: si(sh.rmax, sh.ins, gmax),
+            cnt_v: si(sh.rcnt, sh.ins, gcnt),
+        )
+    }
+}
+
+local compute_topk(agg: AggHT, k_lim: int) -> TopKResult {
+    res0 = TopKResult(
+        len: 0,
+        key: fill_i(k_lim, 0),
+        sum_v: fill_i(k_lim, 0),
+        min_v: fill_i(k_lim, 0),
+        max_v: fill_i(k_lim, 0),
+        cnt_v: fill_i(k_lim, 0),
+    );
+    loop slot {
+        initial .res = res0;
+        while slot < agg.cap;
+        res' = if gi(agg.state, slot) != 0 {
+            topk_insert(
+                res,
+                k_lim,
+                gi(agg.key, slot),
+                gi(agg.sum_v, slot),
+                gi(agg.min_v, slot),
+                gi(agg.max_v, slot),
+                gi(agg.cnt_v, slot),
+            )
+        } else { res };
+    }.res
+}
+
+local verify_query_invariants(agg: AggHT, topk: TopKResult, joined: int) -> int {
+    chk = loop slot {
+        initial .cnt_sum = 0;
+        initial .err = 0;
+        while slot < agg.cap;
+        occ = gi(agg.state, slot) != 0;
+        cnt_v = gi(agg.cnt_v, slot);
+        min_v = gi(agg.min_v, slot);
+        max_v = gi(agg.max_v, slot);
+        sum_v = gi(agg.sum_v, slot);
+        bad = occ && (min_v > max_v || min_v * cnt_v > sum_v || max_v * cnt_v < sum_v);
+        cnt_sum' = cnt_sum + if occ { cnt_v } else { 0 };
+        err' = err + if bad { 1 } else { 0 };
+    };
+    e1 = chk.err + if chk.cnt_sum != joined { 1 } else { 0 };
+    exp_topk = if agg.groups < TOP_K { agg.groups } else { TOP_K };
+    e2 = e1 + if topk.len != exp_topk { 1 } else { 0 };
+    loop i {
+        initial .err = e2;
+        while i < topk.len;
+        bad = i > 0
+            && !group_better(
+                gi(topk.key, i - 1),
+                gi(topk.sum_v, i - 1),
+                gi(topk.max_v, i - 1),
+                gi(topk.cnt_v, i - 1),
+                gi(topk.key, i),
+                gi(topk.sum_v, i),
+                gi(topk.max_v, i),
+                gi(topk.cnt_v, i),
+            );
+        err' = err + if bad { 1 } else { 0 };
+    }.err
+}
+
+local run_volcano_probe(fact: FactTable, jht: JoinHT, day_lo: int, day_hi: int, min_qty: int) -> (
+    AggHT,
+    int,
+    int,
+    int,
+) {
+    agg_cap = 2048;
+    agg0 = AggHT(
+        cap: agg_cap,
+        mask: agg_cap - 1,
+        state: fill_i(agg_cap, 0),
+        key: fill_i(agg_cap, 0),
+        psl: fill_i(agg_cap, 0),
+        sum_v: fill_i(agg_cap, 0),
+        min_v: fill_i(agg_cap, 0),
+        max_v: fill_i(agg_cap, 0),
+        cnt_v: fill_i(agg_cap, 0),
+    );
+    out = loop _b {
+        initial .base = 0;
+        initial .agg = agg0;
+        initial .b_gkey = fill_i(BATCH_SIZE, 0);
+        initial .b_val = fill_i(BATCH_SIZE, 0);
+        initial .filtered = 0;
+        initial .joined = 0;
+        initial .psteps = 0;
+        while base < fact.n_rows;
+        lim0 = base + BATCH_SIZE;
+        lim = if lim0 > fact.n_rows { fact.n_rows } else { lim0 };
+        bat = loop _r {
+            initial .r = base;
+            initial .blen = 0;
+            initial .gk = b_gkey;
+            initial .gv = b_val;
+            initial .flt = filtered;
+            initial .jnd = joined;
+            initial .pst = psteps;
+            while r < lim;
+            pass = gi(fact.day, r) >= day_lo
+                && gi(fact.day, r) <= day_hi
+                && gi(fact.flag, r) != 0
+                && gi(fact.qty, r) >= min_qty;
+            (blen', gk', gv', flt', jnd', pst') = if !pass { (blen, gk, gv, flt, jnd, pst) } else {
+                (slot, stp) = probe_join_ht(jht, gi(fact.fk, r));
+                if slot >= 0 {
+                    gkey = gi(jht.cat, slot) * 8 + gi(jht.region, slot);
+                    val = gi(fact.qty, r) * gi(jht.weight, slot) * (10000 - gi(fact.disc, r)) div 10000;
+                    (blen + 1, si(gk, blen, gkey), si(gv, blen, val), flt + 1, jnd + 1, pst + stp)
+                } else { (blen, gk, gv, flt + 1, jnd, pst + stp) }
+            };
+            r' = r + 1;
+        };
+        agg1 = loop bi {
+            initial .a = agg;
+            while bi < bat.blen;
+            a' = agg_upsert(a, gi(bat.gk, bi), gi(bat.gv, bi));
+        }.a;
+        base' = base + BATCH_SIZE;
+        agg' = agg1;
+        b_gkey' = bat.gk;
+        b_val' = bat.gv;
+        filtered' = bat.flt;
+        joined' = bat.jnd;
+        psteps' = bat.pst;
+    };
+    (out.agg, out.filtered, out.joined, out.psteps)
+}
+
+local run_query(q: int, sum: BenchSummary) -> BenchSummary {
+    s0 = lcg_next(bitAnd(SEED_BASE + q * SEED_STRIDE, M31));
+    (dim, s1) = gen_dim_table(q, s0);
+    (fact, _s2) = gen_fact_table(q, dim, s1);
+    excl_reg = bitAnd(q, 7);
+    min_wt = 40 + q mod 5 * 20;
+    day_lo = q mod 6 * 20;
+    day_hi = day_lo + 220;
+    min_qty = 2 + q mod 4;
+    jht = build_join_ht(dim, excl_reg, min_wt);
+    (agg, filtered, joined, probe_steps) = run_volcano_probe(fact, jht, day_lo, day_hi, min_qty);
+    topk = compute_topk(agg, TOP_K);
+    inv_err = verify_query_invariants(agg, topk, joined);
+    h0 = fnv_i64(
+        fnv_i64(fnv_i64(fnv_i64(fnv_i64(sum.h, jht.count), filtered), joined), agg.groups),
+        jht.max_psl,
+    );
+    hf = loop i {
+        initial .h = h0;
+        while i < topk.len;
+        h1 = fnv_i64(fnv_i64(h, gi(topk.key, i)), gi(topk.sum_v, i));
+        h' = fnv_i64(fnv_i64(fnv_i64(h1, gi(topk.min_v, i)), gi(topk.max_v, i)), gi(topk.cnt_v, i));
+    }.h;
+    sum with {
+        build_rows = sum.build_rows + jht.count,
+        probe_rows = sum.probe_rows + fact.n_rows,
+        filtered_rows = sum.filtered_rows + filtered,
+        joined_rows = sum.joined_rows + joined,
+        total_groups = sum.total_groups + agg.groups,
+        total_topk = sum.total_topk + topk.len,
+        probe_steps = sum.probe_steps + probe_steps,
+        rh_swaps = sum.rh_swaps + jht.swaps + agg.swaps,
+        verify_err = sum.verify_err + inv_err,
+        h = hf,
+    }
+}
+
+local parse_pos_int(s: Utf8String) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if b >= 0 && b <= 9 && a <= 1000000 { (a * 10 + b, true) } else { (a, false) };
+    };
+    if r.ok && r.a > 0 && r.a <= 1000000 { r.a } else { 0 }
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    found = loop i {
+        initial .val = 0;
+        while i < args.len && val == 0;
+        has_n = args[i] == "--scale" && i + 1 < args.len;
+        v = if has_n { parse_pos_int(args[i + 1]) } else { 0 };
+        val' = if has_n { if v > 0 { v } else { 1 } } else { 0 };
+    }.val;
+    v1 = if found > 0 { found } else if args.len > 1 { parse_pos_int(args[1]) } else { 1 };
+    if v1 > 0 { v1 } else { 1 }
+}
+
+/// CLI entrypoint for the columnar SQL Volcano hash join + aggregate + top-K benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    total_queries = BASE_QUERIES * scale;
+    sum = loop q {
+        initial .s = BenchSummary();
+        while q < total_queries;
+        s' = run_query(q, s);
+    }.s;
+    h1 = fnv_i64(fnv_i64(fnv_i64(sum.h, total_queries), sum.build_rows), sum.filtered_rows);
+    hf = fnv_i64(
+        fnv_i64(fnv_i64(fnv_i64(h1, sum.joined_rows), sum.total_groups), sum.probe_steps),
+        sum.rh_swaps,
+    );
+    ok = sum.verify_err == 0 && sum.joined_rows > 0 && sum.total_groups > 0 && sum.total_topk > 0;
+    ok_i = if ok { 1 } else { 0 };
+    m.stdout <- "db_sql_volcano_hash_join scale=${scale} queries=${total_queries}"
+        ++ " build=${sum.build_rows} probe=${sum.probe_rows} filtered=${sum.filtered_rows}"
+        ++ " joined=${sum.joined_rows} groups=${sum.total_groups} topk=${sum.total_topk}"
+        ++ " probe_steps=${sum.probe_steps} rh_swaps=${sum.rh_swaps} ok=${ok_i}"
+        ++ " checksum=${fnv_hex(hf)}\n";
+    if ok { 0 } else { 1 }
+}
