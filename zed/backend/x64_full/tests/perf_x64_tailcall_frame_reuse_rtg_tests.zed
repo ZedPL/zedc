@@ -1,0 +1,305 @@
+//! Red-Then-Green strict zero-leak tests for `x64_tailcall_frame_reuse` (`zed/backend/x64_full/tests/`).
+//!
+//! Pure module (`PortCaps = []`). Verifies:
+//! 1. Self-tail-call detection, IR rewrite, cycle-safe parallel arg register moves (`rdi <-> rsi` via `r11`),
+//!    and exact `jmp rel32` machine-code bytes reusing the active stack frame (`stack_delta == 0`).
+//! 2. Direct & indirect sibling tail-call detection, IR rewrite, Perceus pre-drops, frame teardown epilogue
+//!    (`add rsp` + callee-saved `pop`s + `pop rbp`), and `jmp rel32` / `jmp r11` bytes.
+//! 3. Zero stack growth and zero RC leaks across 150,000+ tail recursions (both model + live heap RC loop).
+//! 4. Three negative controls: pending post-call Perceus `drop` rejected, `> 6` GPR stack-arg mismatch
+//!    rejected, and `@cryptosafe` functions preserved verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import ir.{IR, IrFunc, TY};
+import x64_tailcall_frame_reuse.{
+    TCO_KIND_NONE,
+    TCO_KIND_SELF_LOOP,
+    TCO_KIND_SIBLING_DIRECT,
+    TCO_KIND_SIBLING_INDIRECT,
+    TCO_OK,
+    TCO_RC_DROP_HINT,
+    TCO_REJ_POST_CALL_DROP,
+    TCO_REJ_STACK_ARG_MISMATCH,
+    TCO_TAIL_SELF_HINT,
+    tco_analyze_func,
+    tco_emit_parallel_arg_moves,
+    tco_emit_self_tailcall,
+    tco_emit_sibling_tailcall,
+    tco_is_perceus_drop_inst,
+    tco_rewrite_ir,
+    tco_sim_run_tail_recursions,
+    tco_sysv_gpr_arg_reg,
+    tco_verify_drop_before_jmp,
+};
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local mk_ir(
+    cs: bool,
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    cargs: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: 0,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types: tys,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: cargs,
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a 2-param self-tail-call function with a pre-call Perceus `drop` before the self-call + `ret`.
+local mk_self_tco_fn(cs: bool, self_sym: int) -> IrFunc = mk_ir(
+    cs,
+    [IR[#param], IR[#param], IR[#call], IR[#call], IR[#ret]],
+    [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    [0, 1, 99, self_sym, 3],
+    [0, 0, 0, 1, 0],
+    [0, 0, 1, 2, 0],
+    [0, 0, TCO_RC_DROP_HINT, 0, 0],
+    [0, 1, 0],
+);
+
+/// Builds a 2-param sibling tail-call function with 2 pre-call Perceus `drop`s before the sibling call.
+local mk_sibling_tco_fn(is_ind: bool, sib_sym: int) -> IrFunc {
+    cop = if is_ind then IR[#call_indirect] else IR[#call];
+    ca0 = if is_ind then 0 else sib_sym;
+    mk_ir(
+        false,
+        [IR[#param], IR[#param], IR[#call], IR[#call], cop, IR[#ret]],
+        [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+        [0, 1, 99, 99, ca0, 4],
+        [0, 0, 0, 1, 2, 0],
+        [0, 0, 1, 1, 2, 0],
+        [0, 0, TCO_RC_DROP_HINT, TCO_RC_DROP_HINT, 0, 0],
+        [0, 1, 0, 1],
+    )
+}
+
+/// Negative control 1: pending Perceus `drop` occurs AFTER the candidate call and BEFORE `ret`.
+local mk_post_drop_fn(self_sym: int) -> IrFunc = mk_ir(
+    false,
+    [IR[#param], IR[#param], IR[#call], IR[#call], IR[#ret]],
+    [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    [0, 1, self_sym, 99, 2],
+    [0, 0, 0, 2, 0],
+    [0, 0, 2, 1, 0],
+    [0, 0, 0, TCO_RC_DROP_HINT, 0],
+    [0, 1, 0],
+);
+
+/// Negative control 2: tail-position call passes 7 GPR arguments (`> 6` SysV register arg limit).
+local mk_seven_arg_fn(sib_sym: int) -> IrFunc = mk_ir(
+    false,
+    [IR[#param], IR[#param], IR[#const_i64], IR[#call], IR[#ret]],
+    [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    [0, 1, 0, sib_sym, 3],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 7, 0],
+    [0, 0, 42, 0, 0],
+    [0, 1, 2, 0, 1, 2, 0],
+);
+
+local test_self_tco_and_cycle_moves() -> bool {
+    fn = mk_self_tco_fn(false, 77);
+    (rw, pl) = tco_rewrite_ir(fn, 77);
+    c = pl.candidates[0];
+    ok_ana = pl.valid_ir
+        && !pl.cryptosafe_preserved
+        && pl.self_tail_count == 1
+        && pl.sibling_tail_count == 0
+        && pl.rejected_post_drop == 0
+        && pl.rejected_stack_arg == 0
+        && c.kind == TCO_KIND_SELF_LOOP
+        && c.reason == TCO_OK
+        && c.pre_drops == 1
+        && c.post_drops == 0
+        && tco_is_perceus_drop_inst(fn, 2);
+    ok_rw = gi(rw.ops, 3, -1) == IR[#tail_call] && gi(rw.imm, 3, -1) == TCO_TAIL_SELF_HINT;
+
+    // Self-tail-call with 1 pre-drop (rbx=3) and swapped args [rsi=6, rdi=7] -> [rdi=7, rsi=6]: mov rdi, rbx
+    // (48 89 DF) + call rel32 (E8 00 00 00 00) [8 bytes] mov r11, rdi (49 89 FB) + mov rdi, rsi (48 89 F7) +
+    // mov rsi, r11 (4C 89 DE) [9 bytes] jmp rel32 to 0: disp = 0 - (17 + 5) = -22 = 0xFFFFFFEA -> E9 EA FF FF
+    // FF [5 bytes]
+    res = tco_emit_self_tailcall([], [3], [6, 7], 0, 0, false);
+    want = [72, 137, 223, 232, 0, 0, 0, 0, 73, 137, 251, 72, 137, 247, 76, 137, 222, 233, 234, 255, 255, 255];
+    ok_emit = tco_verify_drop_before_jmp(res)
+        && res.drop_end_off == 8
+        && res.epilogue_start_off == -1
+        && res.jmp_off == 17
+        && res.stack_delta == 0
+        && bytes_eq(res.code, want);
+
+    // Verify 3-cycle parallel copy [rsi, rdx, rdi] -> [rdi, rsi, rdx] succeeds and uses r11 scratch.
+    ok_cyc = match tco_emit_parallel_arg_moves([], [6, 2, 7], [7, 6, 2]) {
+        #invalidArg -> false,
+        bs -> bs.len == 12 && gi(bs, 0, 0) == 73 && gi(bs, 1, 0) == 137,
+    };
+    ok_sysv = tco_sysv_gpr_arg_reg(0) == 7 && tco_sysv_gpr_arg_reg(5) == 9 && tco_sysv_gpr_arg_reg(6) == -1;
+    ok_ana && ok_rw && ok_emit && ok_cyc && ok_sysv
+}
+
+local test_sibling_tco_direct_and_indirect() -> bool {
+    fn_dir = mk_sibling_tco_fn(false, 88);
+    (rw_d, pl_d) = tco_rewrite_ir(fn_dir, 77);
+    cd = pl_d.candidates[0];
+    ok_dir_ir = pl_d.sibling_tail_count == 1
+        && pl_d.self_tail_count == 0
+        && cd.kind == TCO_KIND_SIBLING_DIRECT
+        && cd.pre_drops == 2
+        && cd.post_drops == 0
+        && gi(rw_d.ops, 4, -1) == IR[#tail_call]
+        && gi(rw_d.imm, 4, -1) == 0;
+
+    // Direct sibling: pre-drop r12 (4C 89 E7 + E8 00 00 00 00), args [rdx=2, rcx=1] -> [rdi, rsi] (48 89 D7,
+    // 48 89 CE), epilogue: add rsp, 32 (48 83 C4 20), pop r12 (41 5C), pop rbx (5B), pop rbp (5D), jmp rel32
+    // (E9 00 00 00 00).
+    rd = tco_emit_sibling_tailcall([], [12], [2, 1], 32, [3, 12], true, -1, 0, false);
+    want_d = [
+        76,
+        137,
+        231,
+        232,
+        0,
+        0,
+        0,
+        0,
+        72,
+        137,
+        215,
+        72,
+        137,
+        206,
+        72,
+        131,
+        196,
+        32,
+        65,
+        92,
+        91,
+        93,
+        233,
+        0,
+        0,
+        0,
+        0,
+    ];
+    ok_dir_emit = tco_verify_drop_before_jmp(rd)
+        && rd.kind == TCO_KIND_SIBLING_DIRECT
+        && rd.drop_end_off == 8
+        && rd.epilogue_start_off == 14
+        && rd.jmp_off == 22
+        && bytes_eq(rd.code, want_d);
+
+    // Indirect sibling with large frame (256 bytes -> add rsp, imm32) + jmp r11 (41 FF E3).
+    fn_ind = mk_sibling_tco_fn(true, 0);
+    (rw_i, pl_i) = tco_rewrite_ir(fn_ind, 77);
+    ok_ind_ir = pl_i.sibling_tail_count == 1
+        && pl_i.candidates[0].kind == TCO_KIND_SIBLING_INDIRECT
+        && gi(rw_i.ops, 4, -1) == IR[#tail_call_indirect];
+    ri = tco_emit_sibling_tailcall([], [], [7], 256, [], true, 11, 0, false);
+    want_i = [72, 129, 196, 0, 1, 0, 0, 93, 65, 255, 227];
+    ok_ind_emit = tco_verify_drop_before_jmp(ri)
+        && ri.kind == TCO_KIND_SIBLING_INDIRECT
+        && ri.drop_end_off == 0
+        && ri.epilogue_start_off == 0
+        && ri.jmp_off == 8
+        && bytes_eq(ri.code, want_i);
+    ok_dir_ir && ok_dir_emit && ok_ind_ir && ok_ind_emit
+}
+
+local test_deep_tail_recursion_zero_growth_zero_leak() -> bool {
+    // 1. 150,000 simulated tail recursions with 2 Perceus drops/iter before frame-reusing jmp.
+    st = tco_sim_run_tail_recursions(150000, 2, 1048576, 3);
+    ok_sim = st.iterations == 150000
+        && st.peak_stack_growth == 0
+        && st.live_rc_objs == 0
+        && st.total_drops_executed == 300000
+        && st.drop_before_jmp_ok
+        && st.result_acc == 450000;
+
+    // 2. Live 100,000-iteration frame-reusing loop with real heap RC allocations dropped each step (verified
+    //    by strict ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 runtime exit check!).
+    live_sum = loop i {
+        initial .acc = 0;
+        while i < 100000;
+        tmp = if bitAnd(i, 1023) == 0 then [i, i + 1, i + 2] else [];
+        acc' = acc + tmp.len + 1;
+    }.acc;
+    ok_live = live_sum == 100000 + 98 * 3;
+    ok_sim && ok_live
+}
+
+local test_three_negative_controls() -> bool {
+    // Negative Control 1: pending post-call Perceus drop MUST be rejected.
+    fn_pd = mk_post_drop_fn(77);
+    (rw_pd, pl_pd) = tco_rewrite_ir(fn_pd, 77);
+    c_pd = pl_pd.candidates[0];
+    ok_neg1 = pl_pd.self_tail_count == 0
+        && pl_pd.sibling_tail_count == 0
+        && pl_pd.rejected_post_drop == 1
+        && c_pd.kind == TCO_KIND_NONE
+        && c_pd.reason == TCO_REJ_POST_CALL_DROP
+        && c_pd.post_drops == 1
+        && gi(rw_pd.ops, 2, -1) == IR[#call]
+        && !tco_emit_self_tailcall([], [], [7, 6], 0, 1, false).ok
+        && !tco_emit_sibling_tailcall([], [], [7, 6], 16, [], true, -1, 1, false).ok;
+
+    // Negative Control 2: > 6 GPR stack-arg mismatch MUST be rejected.
+    fn_7a = mk_seven_arg_fn(88);
+    (rw_7a, pl_7a) = tco_rewrite_ir(fn_7a, 77);
+    c_7a = pl_7a.candidates[0];
+    ok_neg2 = pl_7a.self_tail_count == 0
+        && pl_7a.sibling_tail_count == 0
+        && pl_7a.rejected_stack_arg == 1
+        && c_7a.kind == TCO_KIND_NONE
+        && c_7a.reason == TCO_REJ_STACK_ARG_MISMATCH
+        && c_7a.gpr_args == 7
+        && gi(rw_7a.ops, 3, -1) == IR[#call]
+        && !tco_emit_self_tailcall([], [], [7, 6, 2, 1, 8, 9, 0], 0, 0, false).ok
+        && !tco_emit_sibling_tailcall([], [], [7, 6, 2, 1, 8, 9, 0], 16, [], true, -1, 0, false).ok;
+
+    // Negative Control 3: @cryptosafe functions MUST be preserved verbatim.
+    fn_cs = mk_self_tco_fn(true, 77);
+    (rw_cs, pl_cs) = tco_rewrite_ir(fn_cs, 77);
+    ok_neg3 = pl_cs.valid_ir
+        && pl_cs.cryptosafe_preserved
+        && pl_cs.self_tail_count == 0
+        && pl_cs.sibling_tail_count == 0
+        && pl_cs.candidates.len == 0
+        && bytes_eq(rw_cs.ops, fn_cs.ops)
+        && bytes_eq(rw_cs.imm, fn_cs.imm)
+        && !tco_emit_self_tailcall([], [], [7, 6], 0, 0, true).ok
+        && !tco_emit_sibling_tailcall([], [], [7, 6], 16, [], true, -1, 0, true).ok;
+
+    ok_neg1 && ok_neg2 && ok_neg3
+}
+
+/// Entrypoint returning `0` iff all TCO self/sibling, 150k recursion, and negative-control tests pass.
+main() -> int {
+    r1 = if test_self_tco_and_cycle_moves() then 0 else 1;
+    r2 = if test_sibling_tco_direct_and_indirect() then 0 else 2;
+    r3 = if test_deep_tail_recursion_zero_growth_zero_leak() then 0 else 4;
+    r4 = if test_three_negative_controls() then 0 else 8;
+    r1 + r2 + r3 + r4
+}

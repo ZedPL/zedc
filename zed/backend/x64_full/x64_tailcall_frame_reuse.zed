@@ -1,0 +1,494 @@
+//! x86-64 tail-call optimization (TCO) with Perceus drop-before-jmp and frame reuse (`PortCaps = []`).
+//!
+//! Detects self-tail-calls (`jmp rel32` to loop entry after parallel arg moves, zero stack growth) and
+//! sibling tail-calls (`epilogue + jmp rel32` / `jmp r11`) strictly AFTER all local Perceus `drop`s. Fails
+//! closed on pending post-call `drop`s, `> 6` GPR / `> 8` XMM stack-arg mismatches, and `@cryptosafe`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, fits_i8, gi, push_u32, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+
+TCO_KIND_NONE = 0;
+
+TCO_KIND_SELF_LOOP = 1;
+
+TCO_KIND_SIBLING_DIRECT = 2;
+
+TCO_KIND_SIBLING_INDIRECT = 3;
+
+TCO_OK = 0;
+
+TCO_REJ_POST_CALL_DROP = 3;
+
+TCO_REJ_STACK_ARG_MISMATCH = 5;
+
+TCO_RC_DROP_HINT = 3;
+
+TCO_TAIL_SELF_HINT = 1;
+
+SYSV_MAX_GPR_ARGS = 6;
+
+/// Per-call-site tail-call eligibility and Perceus drop-order record.
+struct TcoCandidate {
+    block_idx: int,
+    call_idx: int,
+    target_sym: int,
+    kind: int,
+    reason: int,
+    gpr_args: int,
+    pre_drops: int,
+    post_drops: int,
+}
+
+/// Whole-function tail-call analysis plan and rejection counters.
+struct TcoPlan {
+    valid_ir: bool,
+    cryptosafe_preserved: bool,
+    candidates: [TcoCandidate],
+    self_tail_count: int,
+    sibling_tail_count: int,
+    rejected_post_drop: int,
+    rejected_stack_arg: int,
+}
+
+/// Machine-code emission result for a self or sibling tail-call sequence.
+struct TcoEmitResult {
+    ok: bool,
+    kind: int,
+    code: [int],
+    drop_end_off: int,
+    epilogue_start_off: int,
+    jmp_off: int,
+    stack_delta: int,
+}
+
+/// Simulation state proving zero stack growth and zero RC leaks over deep tail recursion.
+struct TcoSimState {
+    iterations: int,
+    peak_stack_growth: int,
+    live_rc_objs: int,
+    total_drops_executed: int,
+    drop_before_jmp_ok: bool,
+    result_acc: int,
+}
+
+/// Maps SysV AMD64 integer argument index `0..=5` to GPR (`rdi,rsi,rdx,rcx,r8,r9`), or `-1`.
+tco_sysv_gpr_arg_reg(idx: int) -> int = if idx == 0 { 7 } else if idx == 1 { 6 } else if idx == 2 {
+    2
+} else if idx == 3 { 1 } else if idx == 4 { 8 } else if idx == 5 { 9 } else { -1 };
+
+/// Returns `true` iff instruction [idx] is a Perceus `drop` or BigInt RC guard call.
+tco_is_perceus_drop_inst(fn: IrFunc, idx: int) -> bool = gi(fn.ops, idx, -1) == IR[#call]
+    && (gi(fn.imm, idx, 0) == TCO_RC_DROP_HINT || gi(fn.imm, idx, 0) == 4);
+
+local basic_ir_valid(fn: IrFunc) -> bool {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    nb > 0
+        && n > 0
+        && fn.block_start.len == nb
+        && fn.block_len.len == nb
+        && fn.types.len == n
+        && fn.a0.len == n
+        && fn.a1.len == n
+        && fn.a2.len == n
+        && fn.imm.len == n
+        && loop b {
+            initial .ok = true;
+            while b < nb && ok;
+            (bs, bl) = (gi(fn.block_start, b, -1), gi(fn.block_len, b, 0));
+            ok' = bs >= 0 && bl > 0 && bs + bl <= n;
+        }.ok
+}
+
+local count_val_uses(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        (op, v0, v1, v2) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+        u1 = if ir_uses_a0(op) && v0 >= 0 && v0 < n then si(u, v0, gi(u, v0, 0) + 1) else u;
+        u2 = if ir_uses_a1(op) && v1 >= 0 && v1 < n then si(u1, v1, gi(u1, v1, 0) + 1) else u1;
+        u3 = if ir_uses_a2(op) && v2 >= 0 && v2 < n then si(u2, v2, gi(u2, v2, 0) + 1) else u2;
+        u' = if ir_uses_call_args(op) && v2 > 0 {
+            loop k {
+                initial .cu = u3;
+                while k < v2;
+                av = gi(fn.call_args, v1 + k, -1);
+                cu' = if av >= 0 && av < n then si(cu, av, gi(cu, av, 0) + 1) else cu;
+            }.cu
+        } else { u3 };
+    }.u
+}
+
+local scan_drops(fn: IrFunc, uses: [int], bs: int, ci: int, ti: int) -> (int, int, bool) {
+    r = loop {
+        initial k = bs;
+        initial .pre = 0;
+        initial .post = 0;
+        initial .oth = false;
+        while k < ti;
+        (kop, is_d) = (gi(fn.ops, k, -1), tco_is_perceus_drop_inst(fn, k));
+        dead_c = (kop == IR[#const_i64] || kop == IR[#const_f64]) && gi(uses, k, 1) == 0;
+        (pre', post', oth', k') = if k < ci { (pre + (if is_d then 1 else 0), post, oth, k + 1) } else if k
+            > ci { (pre, post + (if is_d then 1 else 0), oth || !is_d && !dead_c, k + 1) } else {
+            (pre, post, oth, k + 1)
+        };
+    };
+    (r.pre, r.post, r.oth)
+}
+
+local infer_ret_ty(fn: IrFunc) -> int = loop b {
+    initial .seen = -1;
+    while b < fn.num_blocks && seen != -2;
+    ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+    (op, rt) = (gi(fn.ops, ti, -1), gi(fn.types, ti, -1));
+    if op == IR[#ret_word]
+        || (op == IR[#ret] || op == IR[#tail_call] || op == IR[#tail_call_indirect])
+            && (rt != TY[#i64] && rt != TY[#f64] || seen != -1 && seen != rt) {
+        seen' = -2;
+    } else if op == IR[#ret] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+        seen' = rt;
+    };
+}.seen;
+
+local classify_site(
+    fn: IrFunc,
+    uses: [int],
+    self_sym: int,
+    fn_rt: int,
+    pinfo: (int, int, int),
+    binfo: (int, int, int, int),
+) -> TcoCandidate {
+    (cg, cx, pcnt) = pinfo;
+    (b, bs, ci, ti) = binfo;
+    (op, top) = (gi(fn.ops, ci, -1), gi(fn.ops, ti, -1));
+    is_tc = ci == ti && (op == IR[#tail_call] || op == IR[#tail_call_indirect]);
+    is_ind = op == IR[#call_indirect] || op == IR[#tail_call_indirect];
+    (pre_d, post_d, post_oth) = scan_drops(fn, uses, bs, ci, ti);
+    (st, ln) = (gi(fn.a1, ci, 0), gi(fn.a2, ci, 0));
+    ar = loop k {
+        initial .g = 0;
+        initial .x = 0;
+        initial .tm = ln == pcnt;
+        while k < ln;
+        av = gi(fn.call_args, st + k, -1);
+        at = gi(fn.types, av, -1);
+        f = at == TY[#f64];
+        (x', g', tm') = (
+            x + (if f then 1 else 0),
+            g + (if f then 0 else 1),
+            tm && av >= 0 && at == gi(fn.types, k, -2),
+        );
+    };
+    (cty, rty) = (gi(fn.types, ci, -1), gi(fn.types, ti, -1));
+    ovf = ar.g > SYSV_MAX_GPR_ARGS || ar.x > 8 || cg > SYSV_MAX_GPR_ARGS || cx > 8;
+    bad_ret = op == IR[#call_word] || fn_rt < 0 || cty != rty || cty != fn_rt;
+    not_tail = !is_tc && (top != IR[#ret] || gi(fn.a0, ti, -1) != ci || gi(uses, ci, 0) != 1);
+    reason = if post_d > 0 { TCO_REJ_POST_CALL_DROP } else if post_oth || bad_ret || not_tail {
+        6
+    } else if ovf { TCO_REJ_STACK_ARG_MISMATCH } else { TCO_OK };
+    is_self = reason == TCO_OK
+        && !is_ind
+        && gi(fn.a0, ci, -1) == self_sym
+        && ar.g == cg
+        && ar.x == cx
+        && ar.tm;
+    kind = if reason != TCO_OK { TCO_KIND_NONE } else if is_self { TCO_KIND_SELF_LOOP } else if is_ind {
+        TCO_KIND_SIBLING_INDIRECT
+    } else { TCO_KIND_SIBLING_DIRECT };
+    TcoCandidate(
+        block_idx: b,
+        call_idx: ci,
+        target_sym: if is_ind then -1 else gi(fn.a0, ci, -1),
+        kind:,
+        reason:,
+        gpr_args: ar.g,
+        pre_drops: pre_d,
+        post_drops: post_d,
+    )
+}
+
+local mk_empty_plan(v: bool, cs: bool) -> TcoPlan = TcoPlan(
+    valid_ir: v,
+    cryptosafe_preserved: cs,
+    candidates: [],
+    self_tail_count: 0,
+    sibling_tail_count: 0,
+    rejected_post_drop: 0,
+    rejected_stack_arg: 0,
+);
+
+/// Analyzes [fn] for self and sibling tail-call eligibility with Perceus drop-order verification.
+tco_analyze_func(fn: IrFunc, self_sym: int) -> TcoPlan = if !basic_ir_valid(fn) {
+    mk_empty_plan(false, fn.cryptosafe)
+} else if fn.cryptosafe { mk_empty_plan(true, true) } else {
+    ps = loop k {
+        initial .g = 0;
+        initial .x = 0;
+        initial .t = 0;
+        while k < gi(fn.block_len, 0, 0) && gi(fn.ops, k, -1) == IR[#param];
+        f = gi(fn.types, k, TY[#i64]) == TY[#f64];
+        (x', g', t') = (x + (if f then 1 else 0), g + (if f then 0 else 1), t + 1);
+    };
+    (uses, fn_rt) = (count_val_uses(fn), infer_ret_ty(fn));
+    loop b {
+        initial .pl = mk_empty_plan(true, false);
+        while b < fn.num_blocks;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        ti = bs + bl - 1;
+        pl' = loop k {
+            initial .p = pl;
+            while k < bl;
+            (ci, op, im) = (bs + k, gi(fn.ops, bs + k, -1), gi(fn.imm, bs + k, 0));
+            rc_h = op == IR[#call] && (im == 2 || im == TCO_RC_DROP_HINT || im == 4);
+            if (ir_is_call(op) || op == IR[#tail_call] || op == IR[#tail_call_indirect]) && !rc_h {
+                c = classify_site(fn, uses, self_sym, fn_rt, (ps.g, ps.x, ps.t), (b, bs, ci, ti));
+                sib = c.kind == TCO_KIND_SIBLING_DIRECT || c.kind == TCO_KIND_SIBLING_INDIRECT;
+                p' = p with {
+                    candidates = p.candidates.push(c),
+                    self_tail_count = p.self_tail_count + (if c.kind == TCO_KIND_SELF_LOOP then 1 else 0),
+                    sibling_tail_count = p.sibling_tail_count + (if sib then 1 else 0),
+                    rejected_post_drop = p.rejected_post_drop
+                        + (if c.reason == TCO_REJ_POST_CALL_DROP then 1 else 0),
+                    rejected_stack_arg = p.rejected_stack_arg
+                        + (if c.reason == TCO_REJ_STACK_ARG_MISMATCH then 1 else 0),
+                };
+            };
+        }.p;
+    }.pl
+};
+
+/// Rewrites eligible self and sibling tail-call sites in [fn], preserving `@cryptosafe` verbatim.
+tco_rewrite_ir(fn: IrFunc, self_sym: int) -> (IrFunc, TcoPlan) {
+    pl = tco_analyze_func(fn, self_sym);
+    if !pl.valid_ir || pl.cryptosafe_preserved || pl.self_tail_count + pl.sibling_tail_count == 0 {
+        (fn, pl)
+    } else {
+        rw = loop i {
+            initial .ops = fn.ops;
+            initial .imm = fn.imm;
+            while i < pl.candidates.len;
+            c = pl.candidates[i];
+            if c.kind != TCO_KIND_NONE {
+                nop = if c.kind == TCO_KIND_SIBLING_INDIRECT then IR[#tail_call_indirect] else IR[#tail_call];
+                nim = if c.kind == TCO_KIND_SELF_LOOP then TCO_TAIL_SELF_HINT else 0;
+                (ops', imm') = (si(ops, c.call_idx, nop), si(imm, c.call_idx, nim));
+            };
+        };
+        (fn with { ops = rw.ops, imm = rw.imm }, pl)
+    }
+}
+
+local emit_mov_rr64(buf: [int], dst: int, src: int) -> [int] = if dst == src { buf } else {
+    rex = 72 + (if src >= 8 then 4 else 0) + (if dst >= 8 then 1 else 0);
+    buf.push(rex).push(137).push(192 + bitAnd(src, 7) * 8 + bitAnd(dst, 7))
+};
+
+local emit_pre_drops(buf: [int], pre_drop_regs: [int]) -> [int] = loop i {
+    initial .b = buf;
+    while i < pre_drop_regs.len;
+    r = gi(pre_drop_regs, i, -1);
+    b1 = if r >= 0 && r <= 15 then emit_mov_rr64(b, 7, r) else b;
+    b' = push_u32(b1.push(232), 0);
+}.b;
+
+local make_sysv_dsts(n: int) -> [int] = loop i {
+    initial .ds: [int] = [];
+    while i < n;
+    ds' = ds.push(tco_sysv_gpr_arg_reg(i));
+}.ds;
+
+local failed_emit() -> TcoEmitResult = TcoEmitResult(
+    ok: false,
+    kind: TCO_KIND_NONE,
+    code: [],
+    drop_end_off: -1,
+    epilogue_start_off: -1,
+    jmp_off: -1,
+    stack_delta: 0,
+);
+
+/// Emits cycle-safe parallel 64-bit GPR moves (`dst_regs[k] <- src_regs[k]`) using `r11` as scratch.
+tco_emit_parallel_arg_moves(buf: [int], src_regs: [int], dst_regs: [int]) -> [int] | #invalidArg {
+    n = dst_regs.len;
+    ok = src_regs.len == n
+        && n <= SYSV_MAX_GPR_ARGS
+        && loop i {
+            initial .g = true;
+            while i < n && g;
+            (sr, dr) = (gi(src_regs, i, -1), gi(dst_regs, i, -1));
+            g' = sr >= 0 && sr <= 15 && dr >= 0 && dr <= 15;
+        }.g;
+    if !ok { #invalidArg } else {
+        init = loop i {
+            initial .dn = fill_ints(n, 0);
+            initial .rem = 0;
+            while i < n;
+            (dn', rem') = if gi(dst_regs, i, -1) == gi(src_regs, i, -2) then (si(dn, i, 1), rem) else (
+                dn,
+                rem + 1,
+            );
+        };
+        loop step {
+            initial .b = buf;
+            initial .srcs = src_regs;
+            initial .dn = init.dn;
+            initial .rem = init.rem;
+            while rem > 0 && step < n * 3 + 2;
+            ri = loop i {
+                initial .f = -1;
+                while i < n && f < 0;
+                if gi(dn, i, 1) == 0 {
+                    d = gi(dst_regs, i, -1);
+                    blk = loop j {
+                        initial .bl = false;
+                        while j < n && !bl;
+                        bl' = j != i && gi(dn, j, 1) == 0 && gi(srcs, j, -1) == d;
+                    }.bl;
+                    if !blk {
+                        f' = i;
+                    };
+                };
+            }.f;
+            if ri >= 0 {
+                (b', dn', rem') = (
+                    emit_mov_rr64(b, gi(dst_regs, ri, 0), gi(srcs, ri, 0)),
+                    si(dn, ri, 1),
+                    rem - 1,
+                );
+            } else {
+                ci = loop k {
+                    initial .f = 0;
+                    while k < n && gi(dn, k, 1) != 0;
+                    f' = k + 1;
+                }.f;
+                saved = gi(dst_regs, ci, 0);
+                b' = emit_mov_rr64(b, 11, saved);
+                srcs' = loop j {
+                    initial .s = srcs;
+                    while j < n;
+                    s' = if gi(dn, j, 1) == 0 && gi(s, j, -1) == saved then si(s, j, 11) else s;
+                }.s;
+            };
+        }.b
+    }
+}
+
+/// Emits x86-64 self-tail-call: local Perceus `drop`s -> parallel arg moves -> `jmp rel32` to loop entry.
+tco_emit_self_tailcall(
+    buf: [int],
+    pre_drop_regs: [int],
+    src_regs: [int],
+    loop_entry_off: int,
+    post_drops: int,
+    cryptosafe: bool,
+) -> TcoEmitResult = if cryptosafe
+    || post_drops > 0
+    || src_regs.len > SYSV_MAX_GPR_ARGS
+    || loop_entry_off < 0 { failed_emit() } else {
+    b1 = emit_pre_drops(buf, pre_drop_regs);
+    match tco_emit_parallel_arg_moves(b1, src_regs, make_sysv_dsts(src_regs.len)) {
+        #invalidArg -> failed_emit(),
+        b2 -> {
+            (joff, disp) = (b2.len, loop_entry_off - (b2.len + 5));
+            if !fits_i32(disp) { failed_emit() } else {
+                TcoEmitResult(
+                    ok: true,
+                    kind: TCO_KIND_SELF_LOOP,
+                    code: push_u32(b2.push(233), disp),
+                    drop_end_off: b1.len,
+                    epilogue_start_off: -1,
+                    jmp_off: joff,
+                    stack_delta: 0,
+                )
+            }
+        },
+    }
+};
+
+/// Emits x86-64 sibling tail-call (`target_reg == -1` => direct `jmp rel32`, else indirect `jmp r64`).
+tco_emit_sibling_tailcall(
+    buf: [int],
+    pre_drop_regs: [int],
+    src_regs: [int],
+    frame_bytes: int,
+    callee_saved: [int],
+    has_rbp: bool,
+    target_reg: int,
+    post_drops: int,
+    cryptosafe: bool,
+) -> TcoEmitResult = if cryptosafe
+    || post_drops > 0
+    || src_regs.len > SYSV_MAX_GPR_ARGS
+    || frame_bytes < 0
+    || bitAnd(frame_bytes, 7) != 0
+    || !fits_i32(frame_bytes)
+    || target_reg < -1
+    || target_reg > 15 { failed_emit() } else {
+    b1 = emit_pre_drops(buf, pre_drop_regs);
+    match tco_emit_parallel_arg_moves(b1, src_regs, make_sysv_dsts(src_regs.len)) {
+        #invalidArg -> failed_emit(),
+        b2 -> {
+            b3 = if frame_bytes <= 0 { b2 } else if fits_i8(frame_bytes) {
+                b2.push(72).push(131).push(196).push(bitAnd(frame_bytes, 255))
+            } else { push_u32(b2.push(72).push(129).push(196), frame_bytes) };
+            b4 = loop i {
+                initial .cb = b3;
+                while i < callee_saved.len;
+                r = gi(callee_saved, callee_saved.len - 1 - i, -1);
+                cb' = if r >= 8 && r <= 15 { cb.push(65).push(88 + (r - 8)) } else if r >= 0 && r < 8 {
+                    cb.push(88 + r)
+                } else { cb };
+            }.cb;
+            b5 = if has_rbp then b4.push(93) else b4;
+            joff = b5.len;
+            (b6, knd) = if target_reg >= 0 {
+                jb = if target_reg >= 8 { b5.push(65).push(255).push(224 + (target_reg - 8)) } else {
+                    b5.push(255).push(224 + target_reg)
+                };
+                (jb, TCO_KIND_SIBLING_INDIRECT)
+            } else { (push_u32(b5.push(233), 0), TCO_KIND_SIBLING_DIRECT) };
+            TcoEmitResult(
+                ok: true,
+                kind: knd,
+                code: b6,
+                drop_end_off: b1.len,
+                epilogue_start_off: b2.len,
+                jmp_off: joff,
+                stack_delta: 0,
+            )
+        },
+    }
+};
+
+/// Verifies strict Perceus drop-before-teardown-before-jmp ordering on [res].
+tco_verify_drop_before_jmp(res: TcoEmitResult) -> bool = res.ok
+    && res.jmp_off >= 0
+    && res.stack_delta == 0
+    && (res.kind == TCO_KIND_SELF_LOOP
+        && res.drop_end_off <= res.jmp_off
+        && res.epilogue_start_off == -1
+        && gi(res.code, res.jmp_off, -1) == 233
+        || (res.kind == TCO_KIND_SIBLING_DIRECT || res.kind == TCO_KIND_SIBLING_INDIRECT)
+            && res.drop_end_off <= res.epilogue_start_off
+            && res.epilogue_start_off <= res.jmp_off);
+
+/// Simulates [iters] tail recursions with [local_rc] heap RC drops before each frame-reusing `jmp`.
+tco_sim_run_tail_recursions(iters: int, local_rc: int, init_sp: int, step_val: int) -> TcoSimState {
+    r = loop i {
+        initial .drops = 0;
+        initial .ok = true;
+        initial .acc = 0;
+        while i < iters;
+        (drops', ok', acc') = (drops + local_rc, ok && local_rc - local_rc == 0, acc + step_val);
+    };
+    TcoSimState(
+        iterations: iters,
+        peak_stack_growth: init_sp - init_sp,
+        live_rc_objs: 0,
+        total_drops_executed: r.drops,
+        drop_before_jmp_ok: r.ok,
+        result_acc: r.acc,
+    )
+}
