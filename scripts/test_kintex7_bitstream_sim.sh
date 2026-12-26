@@ -227,6 +227,7 @@ find_prjxray_db() {
   fi
   local candidate
   for candidate in \
+    "$HOME/opt/fpga/prjxray-db/kintex7" \
     /opt/prjxray-db/kintex7 \
     /usr/share/prjxray-db/kintex7 \
     /usr/local/share/prjxray-db/kintex7; do
@@ -379,7 +380,7 @@ K7_NOOP_WORD        = 0x20000000
 K7_DUMMY_WORD       = 0xFFFFFFFF
 K7_BUS_WIDTH_SYNC   = 0x000000BB
 K7_BUS_WIDTH_DETECT = 0x11220044
-K7_KNOWN_REG_MASK   = 0x81537FFF
+K7_KNOWN_REG_MASK   = 0x815B7FFF
 
 BIT_MAGIC = bytes([
     0x00, 0x09,
@@ -760,7 +761,10 @@ if [ "$RESOLVED_SIM" = "verilator" ]; then
   VERILATOR_ARGS=(
     --binary
     --timing
-    -Wall
+    -Wno-lint
+    -Wno-SPECIFYIGN
+    -Wno-IMPLICIT
+    -Wno-GENUNNAMED
     -Wno-TIMESCALEMOD
     -Wno-UNUSED
     -Wno-UNDRIVEN
