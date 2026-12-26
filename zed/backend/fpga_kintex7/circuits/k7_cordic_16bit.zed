@@ -1,0 +1,492 @@
+//! Pure-Zed (`PortCaps = []`) 16-bit fixed-point (Q1.14 / 16-bit BAM) pipelined CORDIC sin/cos rotator
+//! lowering to Xilinx Kintex-7 (`xc7k325tffg900-2`) `CARRY4` add/sub stages + 16-bit `LUT6` atan ROM with
+//! cycle-accurate pipeline stepping and quadrant symmetry verification
+//! (`zed/backend/fpga_kintex7/circuits/k7_cordic_16bit.zed`).
+
+PortCaps = [];
+
+/// Datapath bit-width for the 16-bit fixed-point CORDIC rotator.
+K7_CORDIC_WIDTH = 16;
+
+/// Number of vertically chained `CARRY4` primitives per 16-bit add/sub (`ceil(16 / 4)`).
+K7_CORDIC_CARRY4_PER_ADDER = 4;
+
+/// Default CORDIC iteration depth for 16-bit Q1.14 / BAM precision.
+K7_CORDIC_DEFAULT_STAGES = 14;
+
+/// Minimum supported CORDIC iteration depth.
+K7_CORDIC_MIN_STAGES = 1;
+
+/// Maximum supported CORDIC iteration depth (`atan(2^-14) = 1` BAM LSB).
+K7_CORDIC_MAX_STAGES = 15;
+
+/// Unit magnitude `1.0` in signed Q1.14 fixed-point (`2^14`).
+K7_CORDIC_Q14_ONE = 16384;
+
+/// Quarter-turn (`+90 deg` / `+pi/2`) in 16-bit signed binary angular measure (BAM).
+K7_CORDIC_QUAD_90 = 16384;
+
+/// Exact 32-bit half of the 64-bit `LUT6` `INIT` for `S = I0 ^ I1 ^ I2` (`0x96969696`).
+K7_CORDIC_LUT6_ADDSUB_INIT = 2526451350;
+
+local K7_MAX_SLICE_X = 111;
+
+local K7_MAX_SLICE_Y = 349;
+
+local MASK16 = 65535;
+
+local MASK32 = 4294967295;
+
+/// Fail-closed synthesis, validation, and verification error atoms.
+type K7CordicErr = #invalidStages
+    | #invalidPlacement
+    | #invalidStageIdx
+    | #invalidLutInit
+    | #invalidCarry4Chain
+    | #emptyPlan
+    | #invalidTolerance;
+
+/// Single Kintex-7 `LUT6` primitive storing one bit-slice of the `atan(2^-i)` ROM.
+struct K7CordicLut6 { bit_idx: int, init_lo: int, init_hi: int }
+
+/// Single Kintex-7 `CARRY4` primitive inside a 16-bit controlled add/sub carry chain.
+struct K7CordicCarry4 {
+    cell_idx: int,
+    slice_x: int,
+    slice_y: int,
+    bit_lo: int,
+    bit_hi: int,
+    uses_cyinit: bool,
+    s_lut_init_lo: int,
+    s_lut_init_hi: int,
+}
+
+/// Complete vertical column of 4 `CARRY4` primitives implementing one 16-bit add/sub.
+struct K7CordicAdderChain { width: int, base_x: int, base_y: int, cells: [K7CordicCarry4] }
+
+/// One pipelined CORDIC micro-rotation stage lowered to `X`/`Y`/`Z` `CARRY4` add/sub chains.
+struct K7CordicStage {
+    stage_idx: int,
+    shift_amt: int,
+    atan_const: int,
+    x_adder: K7CordicAdderChain,
+    y_adder: K7CordicAdderChain,
+    z_adder: K7CordicAdderChain,
+}
+
+/// Synthesized Kintex-7 pipelined 16-bit CORDIC sin/cos rotator plan and resource totals.
+struct K7CordicPlan {
+    stages_count: int,
+    latency: int,
+    k_inv_q14: int,
+    base_x: int,
+    base_y: int,
+    atan_rom_luts: [K7CordicLut6],
+    stages: [K7CordicStage],
+    total_carry4: int,
+    total_lut6: int,
+    total_fdre: int,
+}
+
+/// Registered `(valid, x, y, z)` pipeline stage state (`FDRE` register bank).
+struct K7CordicReg { valid: bool, x: int, y: int, z: int }
+
+/// Full cycle-accurate hardware pipeline register state for the CORDIC rotator.
+struct K7CordicPipeState { cycle: int, pre_reg: K7CordicReg, stage_regs: [K7CordicReg] }
+
+/// Output of one clock cycle of the pipelined Kintex-7 CORDIC hardware evaluator.
+struct K7CordicStepOut { state: K7CordicPipeState, out_valid: bool, cos_out: int, sin_out: int, z_rem: int }
+
+/// Result of 4-quadrant symmetry and Pythagorean unit-circle verification for one angle.
+struct K7CordicQuadSymReport {
+    angle: int,
+    cos_a: int,
+    sin_a: int,
+    max_sym_err: int,
+    norm_err: int,
+    passed: bool,
+}
+
+/// Wraps an integer to an exact unsigned 16-bit value in `[0, 65535]`.
+k7_cordic_mask16(x: int) -> int {
+    r = x mod 65536;
+    if r < 0 { r + 65536 } else { r }
+}
+
+/// Sign-extends the low 16 bits of [x] to signed two's-complement `[-32768, 32767]`.
+k7_cordic_sext16(x: int) -> int {
+    u = k7_cordic_mask16(x);
+    if u >= 32768 { u - 65536 } else { u }
+}
+
+/// Performs exact 16-bit signed arithmetic right shift `sext16(x) >>> sh`.
+k7_cordic_ashr16(x: int, sh: int) -> int {
+    s = k7_cordic_sext16(x);
+    if sh <= 0 { s } else if sh >= 15 { if s < 0 { -1 } else { 0 } } else {
+        p = shl(1, sh);
+        if s >= 0 { s div p } else { -((-s + p - 1) div p) }
+    }
+}
+
+/// Returns the exact 16-bit BAM constant `round(atan(2^-stage_idx) * 32768 / pi)` for `0..=15`.
+k7_cordic_atan_const(stage_idx: int) -> int | K7CordicErr = if stage_idx == 0 { 8192 } else if stage_idx
+    == 1 { 4836 } else if stage_idx == 2 { 2555 } else if stage_idx == 3 { 1297 } else if stage_idx == 4 {
+    651
+} else if stage_idx == 5 { 326 } else if stage_idx == 6 { 163 } else if stage_idx == 7 {
+    81
+} else if stage_idx == 8 { 41 } else if stage_idx == 9 { 20 } else if stage_idx == 10 { 10 } else if stage_idx
+    == 11 { 5 } else if stage_idx == 12 { 3 } else if stage_idx == 13 { 1 } else if stage_idx == 14 {
+    1
+} else if stage_idx == 15 { 0 } else { #invalidStageIdx };
+
+/// Returns the exact Q1.14 inverse CORDIC gain `round(16384 / prod(sqrt(1 + 2^-2i)))` for `1..=15` stages.
+k7_cordic_gain_inv_q14(stages: int) -> int | K7CordicErr = if stages < K7_CORDIC_MIN_STAGES
+    || stages > K7_CORDIC_MAX_STAGES { #invalidStages } else if stages == 1 { 11585 } else if stages == 2 {
+    10362
+} else if stages == 3 { 10053 } else if stages == 4 { 9975 } else if stages == 5 { 9956 } else if stages
+    == 6 { 9951 } else if stages == 7 { 9950 } else { 9949 };
+
+/// Evaluates a 64-bit Kintex-7 `LUT6` truth table (`init_lo`/`init_hi`) at 6-bit address [addr6].
+k7_cordic_eval_lut6(lut: K7CordicLut6, addr6: int) -> int {
+    a = bitAnd(addr6, 63);
+    if a < 32 { bitAnd(shr(lut.init_lo, a), 1) } else { bitAnd(shr(lut.init_hi, a - 32), 1) }
+}
+
+/// Builds the 16 Kintex-7 `LUT6` ROM primitives storing bits `0..15` of the `atan(2^-i)` table.
+k7_cordic_build_atan_rom() -> [K7CordicLut6] = loop b {
+    initial .out: [K7CordicLut6] = [];
+    while b < K7_CORDIC_WIDTH;
+    lo = loop k {
+        initial .mask = 0;
+        while k < 16;
+        c = k7_cordic_atan_const(k) else #_ -> 0;
+        bit_v = bitAnd(shr(c, b), 1);
+        mask' = if bit_v != 0 { bitOr(mask, shl(1, k)) } else { mask };
+    }.mask;
+    out' = out.push(K7CordicLut6(bit_idx: b, init_lo: lo, init_hi: 0));
+}.out;
+
+/// Reads a 16-bit `atan(2^-stage_idx)` word directly from the 16 `LUT6` ROM primitives.
+k7_cordic_read_atan_lut6(rom: [K7CordicLut6], stage_idx: int) -> int | K7CordicErr {
+    if stage_idx < 0 || stage_idx > 15 { #invalidStageIdx } else if rom.len != K7_CORDIC_WIDTH {
+        #invalidLutInit
+    } else {
+        loop b {
+            initial .acc = 0;
+            while b < K7_CORDIC_WIDTH;
+            lut = rom[b];
+            v = k7_cordic_eval_lut6(lut, stage_idx);
+            acc' = if v != 0 { bitOr(acc, shl(1, b)) } else { acc };
+        }.acc
+    }
+}
+
+/// Evaluates one 4-bit Kintex-7 `CARRY4` primitive with `LUT6`-driven `S[3:0]` and `DI[3:0] = A[3:0]`.
+k7_cordic_eval_carry4_nibble(a4: int, b4: int, sub: int, cin: int, init_lo: int, init_hi: int) -> (int, int) {
+    s_lut = K7CordicLut6(bit_idx: 0, init_lo:, init_hi:);
+    res = loop j {
+        initial .o4 = 0;
+        initial .cy = bitAnd(cin, 1);
+        while j < 4;
+        aj = bitAnd(shr(a4, j), 1);
+        bj = bitAnd(shr(b4, j), 1);
+        addr = bitOr(aj, bitOr(shl(bj, 1), shl(bitAnd(sub, 1), 2)));
+        sj = k7_cordic_eval_lut6(s_lut, addr);
+        oj = bitXor(sj, cy);
+        coj = if sj == 1 { cy } else { aj };
+        o4' = if oj != 0 { bitOr(o4, shl(1, j)) } else { o4 };
+        cy' = coj;
+    };
+    (res.o4, res.cy)
+}
+
+local is_u32(v: int) -> bool = v >= 0 && v <= MASK32;
+
+local validate_chain(chain: K7CordicAdderChain) -> bool | K7CordicErr {
+    if chain.width != K7_CORDIC_WIDTH || chain.cells.len != K7_CORDIC_CARRY4_PER_ADDER {
+        #invalidCarry4Chain
+    } else {
+        loop i {
+            initial .ok = true;
+            while ok && i < K7_CORDIC_CARRY4_PER_ADDER;
+            c = chain.cells[i];
+            geom_ok = c.cell_idx == i
+                && c.slice_x == chain.base_x
+                && c.slice_y == chain.base_y + i
+                && c.bit_lo == i * 4
+                && c.bit_hi == i * 4 + 3
+                && c.uses_cyinit == (i == 0)
+                && is_u32(c.s_lut_init_lo)
+                && is_u32(c.s_lut_init_hi);
+            ok' = geom_ok;
+        }.ok
+    }
+}
+
+/// Evaluates a 16-bit controlled add/sub (`is_sub`: `false` = `a + b`, `true` = `a - b`) via `CARRY4` cells.
+k7_cordic_eval_adder_chain(chain: K7CordicAdderChain, a: int, b: int, is_sub: bool) -> int | K7CordicErr {
+    chk = validate_chain(chain);
+    if chk is K7CordicErr { chk } else if !chk { #invalidCarry4Chain } else {
+        ua = k7_cordic_mask16(a);
+        ub = k7_cordic_mask16(b);
+        sub_b = if is_sub { 1 } else { 0 };
+        res = loop i {
+            initial .sum16 = 0;
+            initial .cy = sub_b;
+            while i < K7_CORDIC_CARRY4_PER_ADDER;
+            cell = chain.cells[i];
+            a4 = bitAnd(shr(ua, i * 4), 15);
+            b4 = bitAnd(shr(ub, i * 4), 15);
+            (o4, co3) = k7_cordic_eval_carry4_nibble(
+                a4,
+                b4,
+                sub_b,
+                cy,
+                cell.s_lut_init_lo,
+                cell.s_lut_init_hi,
+            );
+            sum16' = bitOr(sum16, shl(o4, i * 4));
+            cy' = co3;
+        };
+        k7_cordic_sext16(res.sum16)
+    }
+}
+
+local build_adder_chain(base_x: int, base_y: int) -> K7CordicAdderChain {
+    cells = loop i {
+        initial .out: [K7CordicCarry4] = [];
+        while i < K7_CORDIC_CARRY4_PER_ADDER;
+        c = K7CordicCarry4(
+            cell_idx: i,
+            slice_x: base_x,
+            slice_y: base_y + i,
+            bit_lo: i * 4,
+            bit_hi: i * 4 + 3,
+            uses_cyinit: i == 0,
+            s_lut_init_lo: K7_CORDIC_LUT6_ADDSUB_INIT,
+            s_lut_init_hi: K7_CORDIC_LUT6_ADDSUB_INIT,
+        );
+        out' = out.push(c);
+    }.out;
+    K7CordicAdderChain(width: K7_CORDIC_WIDTH, base_x:, base_y:, cells:)
+}
+
+/// Synthesizes a Kintex-7 pipelined 16-bit CORDIC rotator lowered to `CARRY4` add/sub chains + `LUT6` ROM.
+k7_cordic_synthesize(stages: int, base_x: int, base_y: int) -> K7CordicPlan | K7CordicErr {
+    if stages < K7_CORDIC_MIN_STAGES || stages > K7_CORDIC_MAX_STAGES { #invalidStages } else if base_x < 0
+        || base_x + stages * 3 - 1 > K7_MAX_SLICE_X
+        || base_y < 0
+        || base_y + K7_CORDIC_CARRY4_PER_ADDER - 1 > K7_MAX_SLICE_Y { #invalidPlacement } else {
+        k_inv = k7_cordic_gain_inv_q14(stages) else #_ -> 9949;
+        rom = k7_cordic_build_atan_rom();
+        st_arr = loop i {
+            initial .out: [K7CordicStage] = [];
+            while i < stages;
+            ac = k7_cordic_atan_const(i) else #_ -> 0;
+            sx = base_x + i * 3;
+            st = K7CordicStage(
+                stage_idx: i,
+                shift_amt: i,
+                atan_const: ac,
+                x_adder: build_adder_chain(sx, base_y),
+                y_adder: build_adder_chain(sx + 1, base_y),
+                z_adder: build_adder_chain(sx + 2, base_y),
+            );
+            out' = out.push(st);
+        }.out;
+        c4_tot = stages * 3 * K7_CORDIC_CARRY4_PER_ADDER + K7_CORDIC_CARRY4_PER_ADDER;
+        lut_tot = stages * 3 * K7_CORDIC_WIDTH + K7_CORDIC_WIDTH + K7_CORDIC_WIDTH * 3;
+        fdre_tot = (stages + 1) * (K7_CORDIC_WIDTH * 3 + 1);
+        K7CordicPlan(
+            stages_count: stages,
+            latency: stages + 1,
+            k_inv_q14: k_inv,
+            base_x:,
+            base_y:,
+            atan_rom_luts: rom,
+            stages: st_arr,
+            total_carry4: c4_tot,
+            total_lut6: lut_tot,
+            total_fdre: fdre_tot,
+        )
+    }
+}
+
+/// Validates plan bounds, `CARRY4` vertical contiguity, and `LUT6` atan ROM bit-exactness.
+k7_cordic_validate_plan(plan: K7CordicPlan) -> bool | K7CordicErr {
+    if plan.stages.len == 0 || plan.stages_count <= 0 { #emptyPlan } else if plan.stages.len
+        != plan.stages_count
+        || plan.stages_count > K7_CORDIC_MAX_STAGES { #invalidStages } else if plan.base_x < 0
+        || plan.base_x + plan.stages_count * 3 - 1 > K7_MAX_SLICE_X
+        || plan.base_y < 0
+        || plan.base_y + K7_CORDIC_CARRY4_PER_ADDER - 1 > K7_MAX_SLICE_Y {
+        #invalidPlacement
+    } else if plan.atan_rom_luts.len != K7_CORDIC_WIDTH { #invalidLutInit } else {
+        rom_ok = loop k {
+            initial .ok = true;
+            while ok && k < plan.stages_count;
+            got = k7_cordic_read_atan_lut6(plan.atan_rom_luts, k) else #_ -> -1;
+            exp = k7_cordic_atan_const(k) else #_ -> -2;
+            ok' = got == exp && is_u32(plan.atan_rom_luts[k].init_lo) && plan.atan_rom_luts[k].init_hi == 0;
+        }.ok;
+        if !rom_ok { #invalidLutInit } else {
+            st_ok = loop i {
+                initial .ok = true;
+                while ok && i < plan.stages_count;
+                st = plan.stages[i];
+                cx = validate_chain(st.x_adder) else #_ -> false;
+                cy = validate_chain(st.y_adder) else #_ -> false;
+                cz = validate_chain(st.z_adder) else #_ -> false;
+                ok' = st.stage_idx == i && st.shift_amt == i && cx && cy && cz;
+            }.ok;
+            if st_ok { true } else { #invalidCarry4Chain }
+        }
+    }
+}
+
+/// Performs exact 90-degree quadrant pre-rotation folding any 16-bit angle into `[-90 deg, +90 deg]`.
+k7_cordic_pre_rotate(x: int, y: int, angle: int) -> K7CordicReg {
+    u = k7_cordic_mask16(angle);
+    q = bitAnd(shr(u, 14), 3);
+    sx = k7_cordic_sext16(x);
+    sy = k7_cordic_sext16(y);
+    sz = k7_cordic_sext16(u);
+    if q == 1 {
+        K7CordicReg(valid: true, x: k7_cordic_sext16(-sy), y: sx, z: k7_cordic_sext16(sz - K7_CORDIC_QUAD_90))
+    } else if q == 2 {
+        K7CordicReg(valid: true, x: sy, y: k7_cordic_sext16(-sx), z: k7_cordic_sext16(sz + K7_CORDIC_QUAD_90))
+    } else { K7CordicReg(valid: true, x: sx, y: sy, z: sz) }
+}
+
+/// Initializes a zeroed [K7CordicPipeState] with all `FDRE` registers cleared.
+k7_cordic_pipe_init(plan: K7CordicPlan) -> K7CordicPipeState {
+    zr = K7CordicReg(valid: false, x: 0, y: 0, z: 0);
+    regs = loop i {
+        initial .out: [K7CordicReg] = [];
+        while i < plan.stages_count;
+        out' = out.push(zr);
+    }.out;
+    K7CordicPipeState(cycle: 0, pre_reg: zr, stage_regs: regs)
+}
+
+local eval_hw_stage(plan: K7CordicPlan, st: K7CordicStage, prev: K7CordicReg) -> K7CordicReg {
+    if !prev.valid { K7CordicReg(valid: false, x: 0, y: 0, z: 0) } else {
+        dx = k7_cordic_ashr16(prev.y, st.shift_amt);
+        dy = k7_cordic_ashr16(prev.x, st.shift_amt);
+        dz = k7_cordic_read_atan_lut6(plan.atan_rom_luts, st.stage_idx) else #_ -> 0;
+        ccw = prev.z >= 0;
+        nx = k7_cordic_eval_adder_chain(st.x_adder, prev.x, dx, ccw) else #_ -> 0;
+        ny = k7_cordic_eval_adder_chain(st.y_adder, prev.y, dy, !ccw) else #_ -> 0;
+        nz = k7_cordic_eval_adder_chain(st.z_adder, prev.z, dz, ccw) else #_ -> 0;
+        K7CordicReg(valid: true, x: nx, y: ny, z: nz)
+    }
+}
+
+/// Steps the pipelined Kintex-7 `CARRY4`+`LUT6`+`FDRE` CORDIC hardware by one clock cycle.
+k7_cordic_pipe_step(
+    plan: K7CordicPlan,
+    st: K7CordicPipeState,
+    ce: bool,
+    rst: bool,
+    in_valid: bool,
+    x_in: int,
+    y_in: int,
+    angle_in: int,
+) -> K7CordicStepOut {
+    if rst {
+        ns = k7_cordic_pipe_init(plan) with { cycle = st.cycle + 1 };
+        K7CordicStepOut(state: ns, out_valid: false, cos_out: 0, sin_out: 0, z_rem: 0)
+    } else if !ce {
+        last = st.stage_regs[plan.stages_count - 1];
+        K7CordicStepOut(
+            state: st with { cycle = st.cycle + 1 },
+            out_valid: last.valid,
+            cos_out: last.x,
+            sin_out: last.y,
+            z_rem: last.z,
+        )
+    } else {
+        n_pre = if in_valid { k7_cordic_pre_rotate(x_in, y_in, angle_in) } else {
+            K7CordicReg(valid: false, x: 0, y: 0, z: 0)
+        };
+        n_regs = loop i {
+            initial .out: [K7CordicReg] = [];
+            while i < plan.stages_count;
+            prev = if i == 0 { st.pre_reg } else { st.stage_regs[i - 1] };
+            out' = out.push(eval_hw_stage(plan, plan.stages[i], prev));
+        }.out;
+        last = n_regs[plan.stages_count - 1];
+        ns = K7CordicPipeState(cycle: st.cycle + 1, pre_reg: n_pre, stage_regs: n_regs);
+        K7CordicStepOut(state: ns, out_valid: last.valid, cos_out: last.x, sin_out: last.y, z_rem: last.z)
+    }
+}
+
+/// Evaluates `(cos, sin, z_rem)` for a single 16-bit BAM angle by stepping the full hardware pipeline.
+k7_cordic_eval_hw_sincos(plan: K7CordicPlan, angle: int) -> (int, int, int) {
+    res = loop c {
+        initial .st = k7_cordic_pipe_init(plan);
+        initial .out = (0, 0, 0);
+        while c < plan.latency;
+        step = k7_cordic_pipe_step(plan, st, true, false, c == 0, plan.k_inv_q14, 0, angle);
+        st' = step.state;
+        out' = (step.cos_out, step.sin_out, step.z_rem);
+    };
+    res.out
+}
+
+/// Pure mathematical 16-bit fixed-point CORDIC rotator oracle for bit-exact equivalence verification.
+k7_cordic_eval_behavioral_rot(stages: int, x_in: int, y_in: int, angle: int) -> (int, int, int)
+    | K7CordicErr {
+    if stages < K7_CORDIC_MIN_STAGES || stages > K7_CORDIC_MAX_STAGES { #invalidStages } else {
+        pre = k7_cordic_pre_rotate(x_in, y_in, angle);
+        res = loop i {
+            initial .rx = pre.x;
+            initial .ry = pre.y;
+            initial .rz = pre.z;
+            while i < stages;
+            dx = k7_cordic_ashr16(ry, i);
+            dy = k7_cordic_ashr16(rx, i);
+            dz = k7_cordic_atan_const(i) else #_ -> 0;
+            if rz >= 0 {
+                rx' = k7_cordic_sext16(rx - dx);
+                ry' = k7_cordic_sext16(ry + dy);
+                rz' = k7_cordic_sext16(rz - dz);
+            } else {
+                rx' = k7_cordic_sext16(rx + dx);
+                ry' = k7_cordic_sext16(ry - dy);
+                rz' = k7_cordic_sext16(rz + dz);
+            };
+        };
+        (res.rx, res.ry, res.rz)
+    }
+}
+
+local max2(a: int, b: int) -> int = if a >= b { a } else { b };
+
+/// Verifies 4-quadrant trig symmetries (`-a`, `a+90`, `a+180`) and Pythagorean norm `cos^2 + sin^2 == 1`.
+k7_cordic_check_quadrant_symmetry(
+    plan: K7CordicPlan,
+    angle: int,
+    sym_tol: int,
+    norm_tol: int,
+) -> K7CordicQuadSymReport | K7CordicErr {
+    if sym_tol < 0 || norm_tol < 0 { #invalidTolerance } else {
+        (ca, sa, _) = k7_cordic_eval_hw_sincos(plan, angle);
+        (cm, sm, _) = k7_cordic_eval_hw_sincos(plan, -angle);
+        (cp, sp, _) = k7_cordic_eval_hw_sincos(plan, angle + 32768);
+        (cq, sq, _) = k7_cordic_eval_hw_sincos(plan, angle + K7_CORDIC_QUAD_90);
+        e1 = max2(abs(cm - ca), abs(sm + sa));
+        e2 = max2(abs(cp + ca), abs(sp + sa));
+        e3 = max2(abs(cq + sa), abs(sq - ca));
+        max_sym = max2(e1, max2(e2, e3));
+        n_err = abs(ca * ca + sa * sa - K7_CORDIC_Q14_ONE * K7_CORDIC_Q14_ONE);
+        K7CordicQuadSymReport(
+            angle: k7_cordic_sext16(angle),
+            cos_a: ca,
+            sin_a: sa,
+            max_sym_err: max_sym,
+            norm_err: n_err,
+            passed: max_sym <= sym_tol && n_err <= norm_tol,
+        )
+    }
+}
