@@ -1,0 +1,475 @@
+//! Standalone V13 Non-Escaping Small Struct/Tuple Stack-Slot Promotion Pass (`PortCaps = []`).
+//!
+//! Runs fail-closed intraprocedural escape analysis on small fixed-size heap structs and tuples (`1..=4`
+//! scalar fields, zero RC/BigInt field masks) allocated via `s1_box_alloc`, `s1_box_alloc_rc`, `s1_box_pair`,
+//! `s1_box_pair_rc`, `zed_s1_alloc`, or `s1_heap_alloc` (or `IR_V13_STACK_LOCAL_BOX` hint-tagged calls when
+//! invoked without an external symbol table). Non-escaping candidates with exact path-wise Perceus RC balance
+//! are promoted to SSA register/stack slots, forwarding field loads (including intra-block overwrites and
+//! dominated cross-block reads) and eliminating heap allocation, stores, and `s1_rc_dup`/`s1_rc_drop` ops.
+//! Skips `@cryptosafe` functions verbatim and gates every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{IrValidInfo, ir_validate, ir_validate_with_dom};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    bp_count_uses,
+    bp_ext_name,
+    bp_is_c64,
+    bp_rebuild_ir,
+    bp_slice_cnt,
+    bp_verify_rc_balance,
+};
+
+/// `imm` hint tag allowing 1-arg `run_ir_opt_v13_escape_stack_promote` to identify small stack-local box
+/// allocations without an external symbol table.
+IR_V13_STACK_LOCAL_BOX = 9;
+
+local K = { #none -> -1, #max_fields -> 4, #word_bytes -> 8, #max_rounds -> 8 };
+
+/// Rewrite and escape-analysis telemetry returned by the V13 stack-slot promotion pass.
+struct V13EscapeStackPromoteStats {
+    candidates_analyzed: int,
+    structs_promoted: int,
+    loads_forwarded: int,
+    stores_elided: int,
+    rc_dups_elided: int,
+    rc_drops_elided: int,
+    skipped_escaped: int,
+    skipped_cryptosafe: int,
+    reverted_validate: int,
+}
+
+/// Returns a zeroed [V13EscapeStackPromoteStats] record.
+v13_escape_stack_promote_stats_zero() -> V13EscapeStackPromoteStats = V13EscapeStackPromoteStats(
+    candidates_analyzed: 0,
+    structs_promoted: 0,
+    loads_forwarded: 0,
+    stores_elided: 0,
+    rc_dups_elided: 0,
+    rc_drops_elided: 0,
+    skipped_escaped: 0,
+    skipped_cryptosafe: 0,
+    reverted_validate: 0,
+);
+
+local struct AllocSpec { nw: int, sv: [int], st: [int] }
+
+local struct CandCtx {
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    dom: DomTree,
+    us: [int],
+    av: int,
+    ab: int,
+    nw: int,
+}
+
+local struct ScanAcc {
+    ok: bool,
+    sv: [int],
+    st: [int],
+    stores: [int],
+    loads: [int],
+    lvals: [int],
+    dups: [int],
+    drops: [int],
+    delta: [int],
+}
+
+local empty_spec() -> AllocSpec {
+    e: [int] = [];
+    AllocSpec(nw: 0, sv: e, st: e)
+}
+
+local empty_scan() -> ScanAcc {
+    e: [int] = [];
+    ScanAcc(ok: false, sv: e, st: e, stores: e, loads: e, lvals: e, dups: e, drops: e, delta: e)
+}
+
+local mk_spec(nw: int) -> AllocSpec = AllocSpec(
+    nw:,
+    sv: fill_ints(nw, K[#none]),
+    st: fill_ints(nw, K[#none]),
+);
+
+local const_i64(f: IrFunc, v: int) -> (bool, int) = if bp_is_c64(f, v) && gi(f.secret, v, 0) == 0 {
+    (true, gi(f.imm, v, 0))
+} else { (false, 0) };
+
+local is_rc_call(f: IrFunc, fc: int, en: [Utf8String], i: int, nm: Utf8String, hint: int) -> bool = gi(
+    f.ops,
+    i,
+    K[#none],
+)
+    == IR[#call]
+    && gi(f.a2, i, 0) == 1
+    && gi(f.secret, i, 0) == 0
+    && (if en.len > 0 then bp_ext_name(en, fc, gi(f.a0, i, K[#none])) == nm else gi(f.imm, i, 0) == hint);
+
+local count_rc_ops(f: IrFunc, fc: int, en: [Utf8String]) -> (int, int, int, int) {
+    r = loop i {
+        initial .du = 0;
+        initial .dr = 0;
+        initial .id = 0;
+        initial .ir = 0;
+        while i < f.ops.len;
+        du' = du + (if is_rc_call(f, fc, en, i, "s1_rc_dup", IR_RC_DUP_INLINE) then 1 else 0);
+        dr' = dr + (if is_rc_call(f, fc, en, i, "s1_rc_drop", IR_RC_DROP_INLINE) then 1 else 0);
+        id' = id + (if is_rc_call(f, fc, en, i, "s1_int_dup", IR_INT_RC_GUARD) then 1 else 0);
+        ir' = ir + (if is_rc_call(f, fc, en, i, "s1_int_drop", IR_INT_RC_GUARD) then 1 else 0);
+    };
+    (r.du, r.dr, r.id, r.ir)
+}
+
+/// Verifies that [after] passes `ir_validate`, preserves `s1_int_dup`/`s1_int_drop` counts verbatim, and
+/// reduces `s1_rc_dup` and `s1_rc_drop` by exactly [elim_dups] and [elim_drops].
+v13_escape_stack_promote_verify_rc_balance(
+    before: IrFunc,
+    after: IrFunc,
+    fn_cnt: int,
+    exts: [Utf8String],
+    elim_dups: int,
+    elim_drops: int,
+) -> bool {
+    if !(ir_validate(after) is [int]) || elim_dups < 0 || elim_drops < 0 { false } else {
+        (b_du, b_dr, b_id, b_ir) = count_rc_ops(before, fn_cnt, exts);
+        (a_du, a_dr, a_id, a_ir) = count_rc_ops(after, fn_cnt, exts);
+        a_du == b_du - elim_dups && a_dr == b_dr - elim_drops && a_id == b_id && a_ir == b_ir
+    }
+}
+
+/// Matches small fixed-size scalar struct/tuple allocation (`1..=4` fields) at instruction [i].
+local match_small_alloc(f: IrFunc, fc: int, en: [Utf8String], i: int) -> AllocSpec {
+    (op, cs, cl) = (gi(f.ops, i, K[#none]), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    if op != IR[#call] || gi(f.secret, i, 0) != 0 || cs < 0 || cl <= 0 || cs + cl > f.call_args.len {
+        return empty_spec();
+    };
+    a0 = gi(f.call_args, cs, K[#none]);
+    (k0, v0) = const_i64(f, a0);
+    ok_nw = k0 && v0 >= 1 && v0 <= K[#max_fields];
+    if en.len == 0 {
+        if gi(f.imm, i, 0) != IR_V13_STACK_LOCAL_BOX || !ok_nw {
+            return empty_spec();
+        };
+        if cl == 1 {
+            return mk_spec(v0);
+        };
+        (k1, pm) = if cl == 2 then const_i64(f, gi(f.call_args, cs + 1, K[#none])) else (false, -1);
+        return if k1 && pm == 0 then mk_spec(v0) else empty_spec();
+    };
+    nm = bp_ext_name(en, fc, gi(f.a0, i, K[#none]));
+    if nm == "s1_box_alloc" && cl == 2 {
+        (k1, pm) = const_i64(f, gi(f.call_args, cs + 1, K[#none]));
+        if ok_nw && k1 && pm == 0 then mk_spec(v0) else empty_spec()
+    } else if nm == "s1_box_alloc_rc" && cl == 3 {
+        (k1, pm) = const_i64(f, gi(f.call_args, cs + 1, K[#none]));
+        (k2, im) = const_i64(f, gi(f.call_args, cs + 2, K[#none]));
+        if ok_nw && k1 && pm == 0 && k2 && im == 0 then mk_spec(v0) else empty_spec()
+    } else if nm == "zed_s1_alloc" && cl == 1 && ok_nw { mk_spec(v0) } else if nm == "s1_heap_alloc"
+        && cl == 1
+        && k0 {
+        nw = v0 div K[#word_bytes];
+        if v0 >= K[#word_bytes] && nw * K[#word_bytes] == v0 && nw <= K[#max_fields] then mk_spec(
+            nw,
+        ) else empty_spec()
+    } else if nm == "s1_box_pair" && cl == 2 || nm == "s1_box_pair_rc" && cl == 3 {
+        w1 = gi(f.call_args, cs + 1, K[#none]);
+        (ke, enc) = if cl == 2 then (true, 0) else const_i64(f, gi(f.call_args, cs + 2, K[#none]));
+        ok_p = ke
+            && enc == 0
+            && a0 >= 0
+            && a0 < i
+            && w1 >= 0
+            && w1 < i
+            && gi(f.secret, a0, 0) == 0
+            && gi(f.secret, w1, 0) == 0
+            && gi(f.types, a0, TY[#f64]) == TY[#i64]
+            && gi(f.types, w1, TY[#f64]) == TY[#i64];
+        if ok_p then AllocSpec(nw: 2, sv: [a0, w1], st: [TY[#i64], TY[#i64]]) else empty_spec()
+    } else { empty_spec() }
+}
+
+local step_mem(f: IrFunc, c: CandCtx, s: ScanAcc, j: int, same_b: bool) -> ScanAcc {
+    (op, u1, im, jb) = (
+        gi(f.ops, j, K[#none]),
+        gi(f.a1, j, K[#none]),
+        gi(f.imm, j, K[#none]),
+        gi(c.vb, j, K[#none]),
+    );
+    sl = im div K[#word_bytes];
+    sl_ok = im >= 0 && sl * K[#word_bytes] == im && sl < c.nw;
+    if op == IR[#store_i64] || op == IR[#store_f64] {
+        ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+        tok = same_b
+            && jb == c.ab
+            && sl_ok
+            && u1 >= 0
+            && u1 < j
+            && u1 != c.av
+            && gi(f.secret, u1, 0) == 0
+            && gi(f.types, u1, K[#none]) == ty;
+        if tok { s with { sv = si(s.sv, sl, u1), st = si(s.st, sl, ty), stores = s.stores.push(j) } } else {
+            s with { ok = false }
+        }
+    } else if op == IR[#load_i64] || op == IR[#load_f64] {
+        ty = if op == IR[#load_f64] then TY[#f64] else TY[#i64];
+        val = if sl_ok then gi(s.sv, sl, K[#none]) else K[#none];
+        dom_ok = jb == c.ab || !same_b && jb >= 0 && ir_dom_dominates(c.dom, c.ab, jb);
+        tok = sl_ok
+            && dom_ok
+            && val >= 0
+            && val < j
+            && gi(s.st, sl, K[#none]) == ty
+            && gi(f.types, j, K[#none]) == ty;
+        if tok then s with { loads = s.loads.push(j), lvals = s.lvals.push(val) } else s with { ok = false }
+    } else { s with { ok = false } }
+}
+
+local step_call(f: IrFunc, c: CandCtx, s: ScanAcc, j: int, same_b: bool) -> ScanAcc {
+    (u0, cs, cl) = (gi(f.a0, j, K[#none]), gi(f.a1, j, 0), gi(f.a2, j, 0));
+    arg0 = gi(f.call_args, cs, K[#none]);
+    if is_rc_call(f, c.fc, c.en, j, "s1_rc_dup", IR_RC_DUP_INLINE) && arg0 == c.av && gi(c.us, j, 1) == 0 {
+        s with { dups = s.dups.push(j), delta = si(s.delta, j, 1) }
+    } else if is_rc_call(f, c.fc, c.en, j, "s1_rc_drop", IR_RC_DROP_INLINE)
+        && arg0 == c.av
+        && gi(c.us, j, 1) == 0 {
+        s with { drops = s.drops.push(j), delta = si(s.delta, j, -1) }
+    } else if c.en.len > 0 && bp_ext_name(c.en, c.fc, u0) == "s1_box_get" && cl == 2 && arg0 == c.av {
+        iv = gi(f.call_args, cs + 1, K[#none]);
+        (ki, sl) = const_i64(f, iv);
+        val = if ki && sl >= 0 && sl < c.nw then gi(s.sv, sl, K[#none]) else K[#none];
+        jb = gi(c.vb, j, K[#none]);
+        dom_ok = jb == c.ab || !same_b && jb >= 0 && ir_dom_dominates(c.dom, c.ab, jb);
+        tok = dom_ok
+            && iv != c.av
+            && val >= 0
+            && val < j
+            && gi(s.st, sl, K[#none]) == TY[#i64]
+            && gi(f.types, j, K[#none]) == TY[#i64];
+        if tok then s with { loads = s.loads.push(j), lvals = s.lvals.push(val) } else s with { ok = false }
+    } else { s with { ok = false } }
+}
+
+local step_inst(f: IrFunc, c: CandCtx, s: ScanAcc, j: int, same_b: bool) -> ScanAcc {
+    (op, u0, u1, u2) = (
+        gi(f.ops, j, K[#none]),
+        gi(f.a0, j, K[#none]),
+        gi(f.a1, j, K[#none]),
+        gi(f.a2, j, K[#none]),
+    );
+    (ua0, ua1, ua2) = (
+        ir_uses_a0(op) && u0 == c.av,
+        ir_uses_a1(op) && u1 == c.av,
+        ir_uses_a2(op) && u2 == c.av,
+    );
+    ca_c = if ir_uses_call_args(op) then bp_slice_cnt(f.call_args, u1, u2, c.av) else 0;
+    ph_c = if op == IR[#jmp] then bp_slice_cnt(f.phi_srcs, u1, u2, c.av) else 0;
+    if !ua0 && !ua1 && !ua2 && ca_c == 0 && ph_c == 0 { s } else if j <= c.av
+        || ph_c != 0
+        || ua1
+        || ua2
+        || gi(f.secret, j, 0) != 0 { s with { ok = false } } else if ua0 && ca_c == 0 {
+        step_mem(f, c, s, j, same_b)
+    } else if !ua0 && op == IR[#call] && ca_c == 1 { step_call(f, c, s, j, same_b) } else {
+        s with { ok = false }
+    }
+}
+
+local analyze_candidate(f: IrFunc, c: CandCtx, spec: AllocSpec) -> ScanAcc {
+    if c.ab < 0 {
+        return empty_scan();
+    };
+    (n, abs, abl) = (f.ops.len, gi(f.block_start, c.ab, 0), gi(f.block_len, c.ab, 0));
+    e: [int] = [];
+    init = ScanAcc(
+        ok: true,
+        sv: spec.sv,
+        st: spec.st,
+        stores: e,
+        loads: e,
+        lvals: e,
+        dups: e,
+        drops: e,
+        delta: fill_ints(n, 0),
+    );
+    p1 = loop k {
+        initial .s = init;
+        while k < abl && s.ok;
+        s' = step_inst(f, c, s, abs + k, true);
+    }.s;
+    if !p1.ok {
+        return empty_scan();
+    };
+    p2 = loop j {
+        initial .s = p1;
+        while j < n && s.ok;
+        if j < abs || j >= abs + abl {
+            s' = step_inst(f, c, s, j, false);
+        };
+    }.s;
+    if p2.ok
+        && p2.drops.len > 0
+        && bp_verify_rc_balance(f, c.dom, c.av, c.ab, c.av + 1, p2.delta) then p2 else empty_scan()
+}
+
+local mark_list(d: [int], xs: [int]) -> [int] = loop k {
+    initial .o = d;
+    while k < xs.len;
+    o' = si(o, gi(xs, k, 0), 1);
+}.o;
+
+local mark_plan(dead: [int], alias: [int], i: int, pl: ScanAcc) -> ([int], [int]) {
+    d1 = mark_list(mark_list(mark_list(si(dead, i, 1), pl.stores), pl.dups), pl.drops);
+    la = loop k {
+        initial .d = d1;
+        initial .a = alias;
+        while k < pl.loads.len;
+        li = gi(pl.loads, k, 0);
+        (d', a') = (si(d, li, 1), si(a, li, gi(pl.lvals, k, K[#none])));
+    };
+    (la.d, la.a)
+}
+
+local run_promote_round(f: IrFunc, fc: int, en: [Utf8String], vi: IrValidInfo, first: bool) -> (
+    IrFunc,
+    V13EscapeStackPromoteStats,
+    bool,
+) {
+    (n, us) = (f.ops.len, bp_count_uses(f));
+    sc = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .alias = fill_ints(n, K[#none]);
+        initial .ca = 0;
+        initial .sp = 0;
+        initial .lf = 0;
+        initial .se = 0;
+        initial .du = 0;
+        initial .dr = 0;
+        initial .sk = 0;
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            spec = match_small_alloc(f, fc, en, i);
+            if spec.nw > 0 {
+                ca' = if first then ca + 1 else ca;
+                ctx = CandCtx(
+                    fc:,
+                    en:,
+                    vb: vi.vblk,
+                    dom: vi.dom,
+                    us:,
+                    av: i,
+                    ab: gi(vi.vblk, i, K[#none]),
+                    nw: spec.nw,
+                );
+                pl = analyze_candidate(f, ctx, spec);
+                if pl.ok {
+                    (d2, a2) = mark_plan(dead, alias, i, pl);
+                    (dead', alias', sp', lf', se', du', dr') = (
+                        d2,
+                        a2,
+                        sp + 1,
+                        lf + pl.loads.len,
+                        se + pl.stores.len,
+                        du + pl.dups.len,
+                        dr + pl.drops.len,
+                    );
+                } else if first {
+                    sk' = sk + 1;
+                };
+            };
+        };
+    };
+    z = v13_escape_stack_promote_stats_zero();
+    if sc.sp == 0 { (f, z with { candidates_analyzed = sc.ca, skipped_escaped = sc.sk }, false) } else {
+        cand = bp_rebuild_ir(f, sc.dead, sc.alias, [], [], K[#none], 0);
+        if v13_escape_stack_promote_verify_rc_balance(f, cand, fc, en, sc.du, sc.dr) {
+            (
+                cand,
+                V13EscapeStackPromoteStats(
+                    candidates_analyzed: sc.ca,
+                    structs_promoted: sc.sp,
+                    loads_forwarded: sc.lf,
+                    stores_elided: sc.se,
+                    rc_dups_elided: sc.du,
+                    rc_drops_elided: sc.dr,
+                    skipped_escaped: sc.sk,
+                    skipped_cryptosafe: 0,
+                    reverted_validate: 0,
+                ),
+                true,
+            )
+        } else {
+            (f, z with { candidates_analyzed = sc.ca, skipped_escaped = sc.sk, reverted_validate = 1 }, false)
+        }
+    }
+}
+
+local add_stats(
+    a: V13EscapeStackPromoteStats,
+    b: V13EscapeStackPromoteStats,
+) -> V13EscapeStackPromoteStats = V13EscapeStackPromoteStats(
+    candidates_analyzed: a.candidates_analyzed + b.candidates_analyzed,
+    structs_promoted: a.structs_promoted + b.structs_promoted,
+    loads_forwarded: a.loads_forwarded + b.loads_forwarded,
+    stores_elided: a.stores_elided + b.stores_elided,
+    rc_dups_elided: a.rc_dups_elided + b.rc_dups_elided,
+    rc_drops_elided: a.rc_drops_elided + b.rc_drops_elided,
+    skipped_escaped: a.skipped_escaped + b.skipped_escaped,
+    skipped_cryptosafe: a.skipped_cryptosafe + b.skipped_cryptosafe,
+    reverted_validate: a.reverted_validate + b.reverted_validate,
+);
+
+/// Runs V13 non-escaping small struct/tuple stack-slot promotion at workspace symbol offset [fn_cnt] with
+/// external symbol table [exts], returning `(rewritten_fn, stats)`. Skips `@cryptosafe` functions verbatim.
+run_ir_opt_v13_escape_stack_promote_at(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (
+    IrFunc,
+    V13EscapeStackPromoteStats,
+) {
+    if f.cryptosafe {
+        return (f, v13_escape_stack_promote_stats_zero() with { skipped_cryptosafe = 1 });
+    };
+    if f.ops.len == 0 || f.num_blocks <= 0 {
+        return (f, v13_escape_stack_promote_stats_zero());
+    };
+    fp = loop round {
+        initial .cur = f;
+        initial .tot = v13_escape_stack_promote_stats_zero();
+        initial .go = true;
+        while round < K[#max_rounds] && go;
+        match ir_validate_with_dom(cur) {
+            (vi is IrValidInfo) -> {
+                (nxt, st, ch) = run_promote_round(cur, fn_cnt, exts, vi, round == 0);
+                (cur', tot', go') = (nxt, add_stats(tot, st), ch);
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    (fp.cur, fp.tot)
+}
+
+/// Runs V13 non-escaping small struct/tuple stack-slot promotion on [f] with external symbol table [exts],
+/// returning both the transformed [IrFunc] and [V13EscapeStackPromoteStats].
+run_ir_opt_v13_escape_stack_promote_with_stats(f: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V13EscapeStackPromoteStats,
+) = run_ir_opt_v13_escape_stack_promote_at(f, 0, exts);
+
+/// Runs V13 non-escaping small struct/tuple stack-slot promotion on [f] in standalone hint mode (empty
+/// external symbol table), returning `(rewritten_fn, stats)`.
+run_ir_opt_v13_escape_stack_promote_stats(f: IrFunc) -> (
+    IrFunc,
+    V13EscapeStackPromoteStats,
+) = run_ir_opt_v13_escape_stack_promote_at(f, 0, []);
+
+/// Runs V13 non-escaping small struct/tuple stack-slot promotion on [f] and returns the verified [IrFunc].
+run_ir_opt_v13_escape_stack_promote(f: IrFunc) -> IrFunc {
+    (out, _) = run_ir_opt_v13_escape_stack_promote_at(f, 0, []);
+    out
+}
