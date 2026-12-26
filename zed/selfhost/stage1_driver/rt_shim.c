@@ -10077,13 +10077,21 @@ double s1_f64_ceil(double x) {
 }
 double s1_f64_round(double x) {
     if (s1_f64_isnan(x) || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0) return x;
+    double fl = s1_f64_floor(x);
+    double d = x - fl;
+    double r = (d > 0.5 || (d == 0.5 && ((((uint64_t)(int64_t)fl) & 1ULL) != 0ULL))) ? (fl + 1.0) : fl;
+    if (r == 0.0) return s1_u64_to_dbl(s1_dbl_to_u64(x) & (1ULL << 63));
+    return r;
+}
+double s1_f64_round_away(double x) {
+    if (s1_f64_isnan(x) || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0) return x;
     if (x > 0.0) {
         double fl = s1_f64_floor(x);
         return (x - fl >= 0.5) ? (fl + 1.0) : fl;
     }
     double ce = s1_f64_ceil(x);
     double r = (ce - x >= 0.5) ? (ce - 1.0) : ce;
-    return (r == 0.0) ? -0.0 : r;
+    return (r == 0.0) ? s1_u64_to_dbl(1ULL << 63) : r;
 }
 /* Portable FMA-immune double-double helpers for <= 1 ULP pow/log/exp/expm1/sinh/tanh (C20, zero -lm). */
 typedef struct { double hi, lo; } S1DD;
@@ -16316,6 +16324,7 @@ int64_t s1_f64_bits_round_i64(int64_t op, int64_t a_bits) {
     if (op == 0) r = s1_f64_floor(x);
     else if (op == 1) r = s1_f64_ceil(x);
     else if (op == 2) r = (x >= 0.0) ? s1_f64_floor(x) : s1_f64_ceil(x);
+    else if (op == 4) r = s1_f64_round_away(x);
     else r = s1_f64_round(x);
     if (s1_f64_isnan(r)) return 0;
     if (s1_f64_isinf(r)) return s1_f64_signbit(r) ? INT64_MIN : INT64_MAX;
@@ -16343,6 +16352,42 @@ int64_t s1_f64_bits_round_i64(int64_t op, int64_t a_bits) {
         limbs[wshift + 2u] = m1 >> (32u - bshift);
     }
     return s1_bi_from_mag(sign, limbs, wshift + 3u);
+}
+
+S1Word s1_f64_trunc_to_int(double x, int64_t not_finite_tag) {
+    S1Word w;
+    if (s1_f64_isnan(x) || s1_f64_isinf(x)) {
+        w.tag = not_finite_tag;
+        w.val = 0;
+        return w;
+    }
+    w.tag = 0;
+    w.val = s1_f64_bits_round_i64(2, s1_f64_to_bits(x));
+    return w;
+}
+
+S1Word s1_f64_round_to_int(double x, int64_t not_finite_tag) {
+    S1Word w;
+    if (s1_f64_isnan(x) || s1_f64_isinf(x)) {
+        w.tag = not_finite_tag;
+        w.val = 0;
+        return w;
+    }
+    w.tag = 0;
+    w.val = s1_f64_bits_round_i64(3, s1_f64_to_bits(x));
+    return w;
+}
+
+S1Word s1_f64_round_away_to_int(double x, int64_t not_finite_tag) {
+    S1Word w;
+    if (s1_f64_isnan(x) || s1_f64_isinf(x)) {
+        w.tag = not_finite_tag;
+        w.val = 0;
+        return w;
+    }
+    w.tag = 0;
+    w.val = s1_f64_bits_round_i64(4, s1_f64_to_bits(x));
+    return w;
 }
 
 int64_t s1_math_clamp(int64_t x, int64_t lo, int64_t hi) {
@@ -16493,12 +16538,14 @@ static void s1_lowfloat_params(int64_t uop, int *exp_bits, int *mant_bits) {
 double s1_int_to_lowfloat(int64_t iv, int64_t uop) {
     S1BiView v;
     s1_bi_view(iv, &v);
+    while (v.len > 0u && v.limbs[v.len - 1u] == 0u) v.len -= 1u;
     if (v.sign == 0 || v.len == 0u) return 0.0;
     int exp_bits = 11, mant_bits = 52;
     s1_lowfloat_params(uop, &exp_bits, &mant_bits);
-    int top_bit = (int)(v.len - 1u) * 32 + (31 - __builtin_clz(v.limbs[v.len - 1u]));
     int bias = (1 << (exp_bits - 1)) - 1;
     uint64_t sign = v.sign < 0 ? (1ULL << 63) : 0ULL;
+    if (v.len > 64u) return s1_f64_from_bits((int64_t)(sign | (0x7FFULL << 52)));
+    int top_bit = (int)(v.len - 1u) * 32 + (31 - __builtin_clz(v.limbs[v.len - 1u]));
     if (top_bit > bias) return s1_f64_from_bits((int64_t)(sign | (0x7FFULL << 52)));
     int need = mant_bits + 1;
     uint64_t q = 0u;
@@ -16543,19 +16590,7 @@ int64_t s1_f64_bits_unary(int64_t op, int64_t x_bits) {
         case 12: r = (x == 0.0 || s1_f64_isnan(x)) ? x : ((x > 0.0) ? s1_f64_floor(x) : s1_f64_ceil(x)); break;
         case 13: r = (x == 0.0) ? s1_f64_qnan() : (1.0 / x); break;          /* inv */
         case 14: { float f = (float)x; r = (double)f; break; }  /* f32 */
-        case 15: {                                              /* round_even */
-            if (s1_f64_isnan(x) || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0) {
-                r = x;
-            } else {
-                double fl = s1_f64_floor(x);
-                double frac = x - fl;
-                if (frac < 0.5) r = fl;
-                else if (frac > 0.5) r = fl + 1.0;
-                else { int64_t iv = (int64_t)fl; r = (iv & 1) ? (fl + 1.0) : fl; }
-                if (r == 0.0 && x < 0.0) r = -0.0;
-            }
-            break;
-        }
+        case 15: r = s1_f64_round(x); break;                    /* round_even */
         case 16: r = s1_f64_to_lowfloat(x, 5, 10); break;       /* f16 */
         case 17: r = s1_f64_to_lowfloat(x, 8, 7); break;        /* bf16 */
         case 18: r = s1_f64_to_lowfloat(x, 8, 10); break;       /* tf32 */
