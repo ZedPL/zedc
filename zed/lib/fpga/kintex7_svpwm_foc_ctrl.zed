@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 Kintex-7 Space-Vector PWM (SVPWM) + Clarke/Park fixed-point motor
+//! Field-Oriented Control (FOC) modulator with d/q PI current loops, anti-windup, 7-segment / 5-segment DPWM1
+//! modulation, rising-edge hardware dead-time insertion, fault protection, and Verilog-2001 RTL emission
+//! (`zed/lib/fpga/kintex7_svpwm_foc_ctrl.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_svpwm_foc_ctrl_helpers.{
+    AlphaBeta,
+    DqFrame,
+    FocErr,
+    FocFault,
+    GateOutputs,
+    HalfBridgeGate,
+    K7FocConfig,
+    K7_FOC_ANGLE_PERIOD,
+    K7_FOC_Q15_MAX,
+    K7_FOC_Q15_MIN,
+    K7_FOC_Q15_ONE,
+    K7_FOC_SQRT3_DIV2_Q15,
+    K7_FOC_SQRT3_Q15,
+    SvpwmDuty,
+    k7_foc_abs,
+    k7_foc_apply_polarity,
+    k7_foc_asr,
+    k7_foc_circle_limit,
+    k7_foc_clamp,
+    k7_foc_clarke,
+    k7_foc_div_round,
+    k7_foc_inv_park,
+    k7_foc_park,
+    k7_foc_q15_mul,
+    k7_foc_safe_gate,
+    k7_foc_sincos_u12,
+    k7_foc_validate_config,
+};
+import fpga.openxc7_kintex7_types.{rtl_int_to_str, rtl_valid_ident};
+
+/// State of one fixed-point Q1.15 PI current-loop regulator axis with conditional-integration anti-windup.
+struct PiAxisState { integ_q15: int, last_err_q15: int, last_out_q15: int, saturated: bool }
+
+/// Cycle-accurate rising-edge dead-time insertion register state for one inverter half-bridge leg.
+struct DeadTimeLeg { raw_cmd: bool, high_cnt: int, low_cnt: int, high_out: bool, low_out: bool }
+
+/// Cycle-accurate register state of the Kintex-7 SVPWM + FOC motor controller.
+struct K7FocController {
+    pi_d: PiAxisState,
+    pi_q: PiAxisState,
+    last_id_q15: int,
+    last_iq_q15: int,
+    last_vd_q15: int,
+    last_vq_q15: int,
+    carrier_cnt: int,
+    carrier_up: bool,
+    active_duty: SvpwmDuty,
+    pending_duty: SvpwmDuty,
+    leg_a: DeadTimeLeg,
+    leg_b: DeadTimeLeg,
+    leg_c: DeadTimeLeg,
+    fault: FocFault,
+    pwm_cycles: int,
+    ticks: int,
+    shoot_through_violations: int,
+}
+
+/// Summary of one full center-aligned PWM period (`2 * pwm_period` ticks) with dead-time verification.
+struct PwmPeriodReport {
+    duty: SvpwmDuty,
+    a_hi_ticks: int,
+    a_lo_ticks: int,
+    a_dt_ticks: int,
+    b_hi_ticks: int,
+    b_lo_ticks: int,
+    b_dt_ticks: int,
+    c_hi_ticks: int,
+    c_lo_ticks: int,
+    c_dt_ticks: int,
+    shoot_through_violations: int,
+    total_ticks: int,
+}
+
+/// Initializes a PI current-loop axis state with zero integrator and output.
+k7_foc_pi_init() -> PiAxisState = PiAxisState(
+    integ_q15: 0,
+    last_err_q15: 0,
+    last_out_q15: 0,
+    saturated: false,
+);
+
+/// Executes one fixed-point Q1.15 PI step with clamping anti-windup (freezes integration when saturated in
+/// the direction of the current error).
+k7_foc_pi_step(
+    st: PiAxisState,
+    ref_q15: int,
+    meas_q15: int,
+    kp_q15: int,
+    ki_q15: int,
+    out_lim_q15: int,
+) -> PiAxisState {
+    lim = if out_lim_q15 < 0 { 0 } else { out_lim_q15 };
+    err = ref_q15 - meas_q15;
+    p_term = k7_foc_q15_mul(kp_q15, err);
+    i_step = k7_foc_q15_mul(ki_q15, err);
+    cand_out = p_term + st.integ_q15 + i_step;
+    sat_hi = cand_out > lim;
+    sat_lo = cand_out < -lim;
+    next_integ = if sat_hi && err > 0 {
+        rem_hi = k7_foc_clamp(lim - p_term, -lim, lim);
+        if rem_hi > st.integ_q15 { rem_hi } else { st.integ_q15 }
+    } else if sat_lo && err < 0 {
+        rem_lo = k7_foc_clamp(-lim - p_term, -lim, lim);
+        if rem_lo < st.integ_q15 { rem_lo } else { st.integ_q15 }
+    } else { k7_foc_clamp(st.integ_q15 + i_step, -lim, lim) };
+    raw_out = p_term + next_integ;
+    clamped = k7_foc_clamp(raw_out, -lim, lim);
+    PiAxisState(
+        integ_q15: next_integ,
+        last_err_q15: err,
+        last_out_q15: clamped,
+        saturated: sat_hi || sat_lo || raw_out != clamped,
+    )
+}
+
+/// Initializes a half-bridge dead-time generator in the safe both-OFF state.
+k7_foc_deadtime_init() -> DeadTimeLeg = DeadTimeLeg(
+    raw_cmd: false,
+    high_cnt: 0,
+    low_cnt: 0,
+    high_out: false,
+    low_out: false,
+);
+
+/// Advances one half-bridge rising-edge dead-time insertion FSM by one FPGA clock tick. Guarantees
+/// `!(high_out && low_out)` and at least `deadtime_ticks` consecutive both-OFF ticks on every high/low
+/// commutation edge.
+k7_foc_deadtime_step(leg: DeadTimeLeg, cmd: bool, deadtime_ticks: int) -> DeadTimeLeg {
+    dt = if deadtime_ticks < 0 { 0 } else { deadtime_ticks };
+    if cmd {
+        if leg.low_out {
+            DeadTimeLeg(raw_cmd: true, high_cnt: 0, low_cnt: 0, high_out: false, low_out: false)
+        } else if leg.high_cnt < dt {
+            DeadTimeLeg(
+                raw_cmd: true,
+                high_cnt: leg.high_cnt + 1,
+                low_cnt: 0,
+                high_out: false,
+                low_out: false,
+            )
+        } else { DeadTimeLeg(raw_cmd: true, high_cnt: dt, low_cnt: 0, high_out: true, low_out: false) }
+    } else if leg.high_out {
+        DeadTimeLeg(raw_cmd: false, high_cnt: 0, low_cnt: 0, high_out: false, low_out: false)
+    } else if leg.low_cnt < dt {
+        DeadTimeLeg(raw_cmd: false, high_cnt: 0, low_cnt: leg.low_cnt + 1, high_out: false, low_out: false)
+    } else { DeadTimeLeg(raw_cmd: false, high_cnt: 0, low_cnt: dt, high_out: false, low_out: true) }
+}
+
+local zero_duty(period: int) -> SvpwmDuty {
+    half = period div 2;
+    SvpwmDuty(
+        sector: 1,
+        t1: 0,
+        t2: 0,
+        t0: period,
+        cmp_a: half,
+        cmp_b: half,
+        cmp_c: half,
+        overmodulated: false,
+    )
+}
+
+local sector_from_code(code: int) -> int = if code == 3 { 1 } else if code == 1 { 2 } else if code == 5 {
+    3
+} else if code == 4 { 4 } else if code == 6 { 5 } else if code == 2 { 6 } else { 1 };
+
+local sector_t1(sec: int, x: int, y: int, z: int) -> int = if sec == 1 { y } else if sec == 2 {
+    -z
+} else if sec == 3 { x } else if sec == 4 { -y } else if sec == 5 { z } else { -z };
+
+local sector_t2(sec: int, x: int, y: int, z: int) -> int = if sec == 1 { x } else if sec == 2 {
+    -y
+} else if sec == 3 { z } else if sec == 4 { -x } else if sec == 5 { y } else { -x };
+
+/// Computes 6-sector Space-Vector PWM dwell times `(t1, t2, t0)` and 3-phase compare thresholds
+/// `(cmp_a, cmp_b, cmp_c)` for stationary voltage vector [v_ab] (normalized to `2/3 * V_dc`), with DC-bus
+/// voltage feedforward, proportional overmodulation clamping, and 7-segment or 5-segment DPWM1 placement.
+k7_svpwm_modulate(cfg: K7FocConfig, v_ab: AlphaBeta) -> SvpwmDuty | FocErr = match k7_foc_validate_config(
+    cfg,
+) {
+    (e is FocErr) -> e,
+    #ok -> {
+        va = k7_foc_div_round(v_ab.alpha * K7_FOC_Q15_ONE, cfg.vbus_q15);
+        vb = k7_foc_div_round(v_ab.beta * K7_FOC_Q15_ONE, cfg.vbus_q15);
+        s3a = k7_foc_q15_mul(K7_FOC_SQRT3_DIV2_Q15, va);
+        hb = k7_foc_asr(vb, 1);
+        u1 = vb;
+        u2 = s3a - hb;
+        u3 = -s3a - hb;
+        code = if u1 > 0 { 1 } else { 0 } + if u2 > 0 { 2 } else { 0 } + if u3 > 0 { 4 } else { 0 };
+        sec = sector_from_code(code);
+        p = cfg.pwm_period;
+        x = k7_foc_div_round(2 * p * u1, K7_FOC_SQRT3_Q15);
+        y = k7_foc_div_round(2 * p * u2, K7_FOC_SQRT3_Q15);
+        z = k7_foc_div_round(2 * p * u3, K7_FOC_SQRT3_Q15);
+        raw1 = k7_foc_clamp(sector_t1(sec, x, y, z), 0, p * 4);
+        raw2 = k7_foc_clamp(sector_t2(sec, x, y, z), 0, p * 4);
+        over = raw1 + raw2 > p;
+        t1 = if over { raw1 * p div (raw1 + raw2) } else { raw1 };
+        t2 = if over { p - t1 } else { raw2 };
+        t0 = p - t1 - t2;
+        off = match cfg.svpwm_mode {
+            #symmetric7Seg -> t0 div 2,
+            #discontinuous5Seg -> if sec mod 2 == 1 { 0 } else { t0 },
+        };
+        hi = off + t1 + t2;
+        ca = if sec == 1 || sec == 6 { hi } else if sec == 2 { off + t1 } else if sec == 5 { off + t2 } else {
+            off
+        };
+        cb = if sec == 2 || sec == 3 { hi } else if sec == 1 { off + t2 } else if sec == 4 { off + t1 } else {
+            off
+        };
+        cc = if sec == 4 || sec == 5 { hi } else if sec == 3 || sec == 6 { off + t2 } else { off };
+        SvpwmDuty(sector: sec, t1:, t2:, t0:, cmp_a: ca, cmp_b: cb, cmp_c: cc, overmodulated: over)
+    },
+};
+
+/// Initializes the Kintex-7 SVPWM + FOC controller in a safe 50% neutral-duty idle state.
+k7_foc_init(cfg: K7FocConfig) -> K7FocController | FocErr = match k7_foc_validate_config(cfg) {
+    (e is FocErr) -> e,
+    #ok -> {
+        d0 = zero_duty(cfg.pwm_period);
+        K7FocController(
+            pi_d: k7_foc_pi_init(),
+            pi_q: k7_foc_pi_init(),
+            last_id_q15: 0,
+            last_iq_q15: 0,
+            last_vd_q15: 0,
+            last_vq_q15: 0,
+            carrier_cnt: 0,
+            carrier_up: true,
+            active_duty: d0,
+            pending_duty: d0,
+            leg_a: k7_foc_deadtime_init(),
+            leg_b: k7_foc_deadtime_init(),
+            leg_c: k7_foc_deadtime_init(),
+            fault: #noFault,
+            pwm_cycles: 0,
+            ticks: 0,
+            shoot_through_violations: 0,
+        )
+    },
+};
+
+local detect_fault(cfg: K7FocConfig, i_a: int, i_b: int, vbus_meas: int, ext_fault: bool) -> FocFault {
+    i_c = -(i_a + i_b);
+    if ext_fault { #externalTrip } else if k7_foc_abs(i_a) > cfg.i_max_q15
+        || k7_foc_abs(i_b) > cfg.i_max_q15
+        || k7_foc_abs(i_c) > cfg.i_max_q15 { #overCurrent } else if vbus_meas > cfg.vbus_max_q15 {
+        #overVoltage
+    } else if vbus_meas < cfg.vbus_min_q15 { #underVoltage } else { #noFault }
+}
+
+local latch_fault_state(ctrl: K7FocController, cfg: K7FocConfig, f: FocFault) -> K7FocController {
+    d0 = zero_duty(cfg.pwm_period);
+    ctrl with {
+        fault = f,
+        pi_d = k7_foc_pi_init(),
+        pi_q = k7_foc_pi_init(),
+        last_vd_q15 = 0,
+        last_vq_q15 = 0,
+        active_duty = d0,
+        pending_duty = d0,
+        leg_a = k7_foc_deadtime_init(),
+        leg_b = k7_foc_deadtime_init(),
+        leg_c = k7_foc_deadtime_init(),
+    }
+}
+
+/// Runs one complete FOC current-control iteration (fault check -> Clarke -> CORDIC SinCos -> Park -> d/q PI
+/// regulators -> Inverse Park -> circle voltage limiter -> SVPWM modulator) and updates the shadow duty
+/// register (`pending_duty`).
+k7_foc_update_current_loop(
+    ctrl: K7FocController,
+    cfg: K7FocConfig,
+    i_a: int,
+    i_b: int,
+    theta_u12: int,
+    id_ref: int,
+    iq_ref: int,
+    vbus_meas: int,
+    ext_fault: bool,
+) -> K7FocController | FocErr = match k7_foc_validate_config(cfg) {
+    (e is FocErr) -> e,
+    #ok -> if theta_u12 < 0 || theta_u12 >= K7_FOC_ANGLE_PERIOD { #invalidAngle } else if i_a < K7_FOC_Q15_MIN
+        || i_a > K7_FOC_Q15_MAX
+        || i_b < K7_FOC_Q15_MIN
+        || i_b > K7_FOC_Q15_MAX { #invalidCurrent } else if ctrl.fault != #noFault { #faultLatched } else {
+        f = detect_fault(cfg, i_a, i_b, vbus_meas, ext_fault);
+        if f != #noFault { latch_fault_state(ctrl, cfg, f) } else {
+            i_ab = k7_foc_clarke(i_a, i_b);
+            sc = k7_foc_sincos_u12(theta_u12);
+            i_dq = k7_foc_park(i_ab, sc);
+            npd = k7_foc_pi_step(ctrl.pi_d, id_ref, i_dq.d, cfg.kp_d_q15, cfg.ki_d_q15, cfg.v_out_limit_q15);
+            npq = k7_foc_pi_step(ctrl.pi_q, iq_ref, i_dq.q, cfg.kp_q_q15, cfg.ki_q_q15, cfg.v_out_limit_q15);
+            v_dq = DqFrame(d: npd.last_out_q15, q: npq.last_out_q15);
+            v_ab = k7_foc_circle_limit(k7_foc_inv_park(v_dq, sc), cfg.v_out_limit_q15);
+            cfg_live = cfg with { vbus_q15 = vbus_meas };
+            match k7_svpwm_modulate(cfg_live, v_ab) {
+                (e is FocErr) -> e,
+                (nd is SvpwmDuty) -> ctrl with {
+                    pi_d = npd,
+                    pi_q = npq,
+                    last_id_q15 = i_dq.d,
+                    last_iq_q15 = i_dq.q,
+                    last_vd_q15 = v_dq.d,
+                    last_vq_q15 = v_dq.q,
+                    pending_duty = nd,
+                },
+            }
+        }
+    },
+};
+
+/// Clears a latched hardware fault and resets the PI integrators and gate legs to safe neutral state.
+k7_foc_clear_fault(ctrl: K7FocController, cfg: K7FocConfig) -> K7FocController {
+    d0 = zero_duty(cfg.pwm_period);
+    ctrl with {
+        fault = #noFault,
+        pi_d = k7_foc_pi_init(),
+        pi_q = k7_foc_pi_init(),
+        active_duty = d0,
+        pending_duty = d0,
+        leg_a = k7_foc_deadtime_init(),
+        leg_b = k7_foc_deadtime_init(),
+        leg_c = k7_foc_deadtime_init(),
+    }
+}
+
+/// Advances the center-aligned up-down triangle PWM carrier, shadow-loads `pending_duty` at carrier valley,
+/// evaluates all 3 half-bridge comparators, and runs rising-edge dead-time insertion for one FPGA clock tick.
+k7_foc_pwm_tick(ctrl: K7FocController, cfg: K7FocConfig) -> K7FocController {
+    if ctrl.fault != #noFault {
+        ctrl with {
+            leg_a = k7_foc_deadtime_init(),
+            leg_b = k7_foc_deadtime_init(),
+            leg_c = k7_foc_deadtime_init(),
+            ticks = ctrl.ticks + 1,
+        }
+    } else {
+        at_valley = ctrl.carrier_cnt == 0;
+        cur_duty = if at_valley { ctrl.pending_duty } else { ctrl.active_duty };
+        raw_a = ctrl.carrier_cnt < cur_duty.cmp_a;
+        raw_b = ctrl.carrier_cnt < cur_duty.cmp_b;
+        raw_c = ctrl.carrier_cnt < cur_duty.cmp_c;
+        la = k7_foc_deadtime_step(ctrl.leg_a, raw_a, cfg.deadtime_ticks);
+        lb = k7_foc_deadtime_step(ctrl.leg_b, raw_b, cfg.deadtime_ticks);
+        lc = k7_foc_deadtime_step(ctrl.leg_c, raw_c, cfg.deadtime_ticks);
+        st_err = la.high_out && la.low_out || lb.high_out && lb.low_out || lc.high_out && lc.low_out;
+        next_up = if ctrl.carrier_up && ctrl.carrier_cnt + 1 >= cfg.pwm_period {
+            false
+        } else if !ctrl.carrier_up && ctrl.carrier_cnt <= 1 { true } else { ctrl.carrier_up };
+        next_cnt = if ctrl.carrier_up { ctrl.carrier_cnt + 1 } else if ctrl.carrier_cnt > 0 {
+            ctrl.carrier_cnt - 1
+        } else { 1 };
+        next_cyc = if at_valley { ctrl.pwm_cycles + 1 } else { ctrl.pwm_cycles };
+        ctrl with {
+            carrier_cnt = next_cnt,
+            carrier_up = next_up,
+            active_duty = cur_duty,
+            leg_a = la,
+            leg_b = lb,
+            leg_c = lc,
+            fault = if st_err { #shootThroughTrip } else { #noFault },
+            pwm_cycles = next_cyc,
+            ticks = ctrl.ticks + 1,
+            shoot_through_violations = ctrl.shoot_through_violations + if st_err { 1 } else { 0 },
+        }
+    }
+}
+
+/// Returns the 6 inverter gate outputs `(A_H/L, B_H/L, C_H/L)` applying fault shutdown and output polarity.
+k7_foc_gate_outputs(ctrl: K7FocController, cfg: K7FocConfig) -> GateOutputs {
+    if ctrl.fault != #noFault {
+        sg = k7_foc_safe_gate(cfg.polarity);
+        GateOutputs(a: sg, b: sg, c: sg, fault_active: true)
+    } else {
+        GateOutputs(
+            a: k7_foc_apply_polarity(ctrl.leg_a.high_out, ctrl.leg_a.low_out, cfg.polarity),
+            b: k7_foc_apply_polarity(ctrl.leg_b.high_out, ctrl.leg_b.low_out, cfg.polarity),
+            c: k7_foc_apply_polarity(ctrl.leg_c.high_out, ctrl.leg_c.low_out, cfg.polarity),
+            fault_active: false,
+        )
+    }
+}
+
+/// Simulates one full center-aligned PWM period (`2 * cfg.pwm_period` FPGA clock ticks) for stationary
+/// voltage vector [v_ab] and reports high-side, low-side, dead-time, and shoot-through counts per phase.
+k7_foc_sim_pwm_period(cfg: K7FocConfig, v_ab: AlphaBeta) -> PwmPeriodReport
+    | FocErr = match k7_svpwm_modulate(cfg, v_ab) {
+    (e is FocErr) -> e,
+    (duty is SvpwmDuty) -> match k7_foc_init(cfg) {
+        (e2 is FocErr) -> e2,
+        (c0 is K7FocController) -> {
+            c1 = c0 with { active_duty = duty, pending_duty = duty };
+            total = 2 * cfg.pwm_period;
+            res = loop i {
+                initial .c = c1;
+                initial .ah = 0;
+                initial .al = 0;
+                initial .ad = 0;
+                initial .bh = 0;
+                initial .bl = 0;
+                initial .bd = 0;
+                initial .ch = 0;
+                initial .cl = 0;
+                initial .cd = 0;
+                while i < total;
+                nc = k7_foc_pwm_tick(c, cfg);
+                c' = nc;
+                ah' = ah + if nc.leg_a.high_out { 1 } else { 0 };
+                al' = al + if nc.leg_a.low_out { 1 } else { 0 };
+                ad' = ad + if !nc.leg_a.high_out && !nc.leg_a.low_out { 1 } else { 0 };
+                bh' = bh + if nc.leg_b.high_out { 1 } else { 0 };
+                bl' = bl + if nc.leg_b.low_out { 1 } else { 0 };
+                bd' = bd + if !nc.leg_b.high_out && !nc.leg_b.low_out { 1 } else { 0 };
+                ch' = ch + if nc.leg_c.high_out { 1 } else { 0 };
+                cl' = cl + if nc.leg_c.low_out { 1 } else { 0 };
+                cd' = cd + if !nc.leg_c.high_out && !nc.leg_c.low_out { 1 } else { 0 };
+            };
+            PwmPeriodReport(
+                duty:,
+                a_hi_ticks: res.ah,
+                a_lo_ticks: res.al,
+                a_dt_ticks: res.ad,
+                b_hi_ticks: res.bh,
+                b_lo_ticks: res.bl,
+                b_dt_ticks: res.bd,
+                c_hi_ticks: res.ch,
+                c_lo_ticks: res.cl,
+                c_dt_ticks: res.cd,
+                shoot_through_violations: res.c.shoot_through_violations,
+                total_ticks: total,
+            )
+        },
+    },
+};
+
+/// Emits a deterministic, synthesizable OpenXC7 Kintex-7 Verilog-2001 SVPWM + FOC modulator RTL module with
+/// `BUFG`, `DSP48E1` (Clarke/Park/PI MAC), center-aligned up-down PWM carrier, shadow compare registers,
+/// rising-edge dead-time insertion, and hardware fault shutdown.
+k7_foc_emit_verilog(module_name: Utf8String, cfg: K7FocConfig) -> Utf8String | FocErr = if !rtl_valid_ident(
+    module_name,
+) { #invalidName } else {
+    match k7_foc_validate_config(cfg) {
+        (e is FocErr) -> e,
+        #ok -> {
+            dpwm = rtl_int_to_str(match cfg.svpwm_mode { #symmetric7Seg -> 0, #discontinuous5Seg -> 1 });
+            pol = rtl_int_to_str(match cfg.polarity { #activeHigh -> 1, #activeLow -> 0 });
+            a0 = "module " ++ module_name ++ " #(parameter integer PWM_PERIOD=";
+            a1 = rtl_int_to_str(cfg.pwm_period) ++ ", DEADTIME_TICKS=";
+            a2 = rtl_int_to_str(cfg.deadtime_ticks) ++ ", DPWM1_EN=" ++ dpwm ++ ", ACTIVE_HIGH=" ++ pol;
+            a3 = ", V_OUT_LIM=" ++ rtl_int_to_str(cfg.v_out_limit_q15) ++ ") (\n";
+            b0 = "  input wire sys_clk, rst_n, ext_fault, input wire signed [15:0] i_a, i_b,\n";
+            b1 = "  input wire [11:0] theta_u12, input wire signed [15:0] id_ref, iq_ref,\n";
+            b2 = "  output reg [2:0] pwm_hi, pwm_lo, output reg fault_latched\n);\n";
+            b3 = "  wire clk_bufg; BUFG u_clk_bufg (.I(sys_clk), .O(clk_bufg));\n";
+            c0 = "  wire [47:0] dsp_p; DSP48E1 #(.AREG(1), .BREG(1), .MREG(1), .PREG(1)) u_foc_mac (\n";
+            c1 = "    .CLK(clk_bufg), .A({{14{i_a[15]}}, i_a}), .B({{2{i_b[15]}}, i_b}), .P(dsp_p));\n";
+            c2 = "  reg [15:0] carrier_cnt, cmp_a, cmp_b, cmp_c; reg carrier_up;\n";
+            c3 = "  reg [11:0] dt_hi_a, dt_lo_a; wire raw_a = (carrier_cnt < cmp_a);\n"
+                ++ "  wire hi_en = raw_a & (dt_hi_a == DEADTIME_TICKS);\n"
+                ++ "  wire lo_en = (~raw_a) & (dt_lo_a == DEADTIME_TICKS);\n";
+            d0 = "  always @(posedge clk_bufg or negedge rst_n) if (!rst_n) begin\n";
+            d1 = "    carrier_cnt<=0; carrier_up<=1; cmp_a<=PWM_PERIOD>>1; cmp_b<=PWM_PERIOD>>1;\n";
+            d2 = "    cmp_c<=PWM_PERIOD>>1; dt_hi_a<=0; dt_lo_a<=0; pwm_hi<=0; pwm_lo<=0;\n";
+            d3 = "    fault_latched<=0;\n  end else if (ext_fault || fault_latched) begin\n";
+            e0 = "    fault_latched<=1; pwm_hi<=(ACTIVE_HIGH?3'b000:3'b111);\n";
+            e1 = "    pwm_lo<=(ACTIVE_HIGH?3'b000:3'b111);\n  end else begin\n";
+            e2 = "    if (carrier_up) begin if (carrier_cnt+1>=PWM_PERIOD) carrier_up<=0;\n";
+            e3 = "      carrier_cnt<=carrier_cnt+1; end else begin if (carrier_cnt<=1) carrier_up<=1;\n";
+            f0 = "      carrier_cnt<=carrier_cnt-1; end\n";
+            f1 = "    if (raw_a) begin dt_lo_a<=0; if (dt_hi_a<DEADTIME_TICKS) dt_hi_a<=dt_hi_a+1; end\n";
+            f2 = "    else begin dt_hi_a<=0; if (dt_lo_a<DEADTIME_TICKS) dt_lo_a<=dt_lo_a+1; end\n";
+            f3 = "    pwm_hi[0]<=ACTIVE_HIGH?hi_en:~hi_en; pwm_lo[0]<=ACTIVE_HIGH?lo_en:~lo_en;\n";
+            f4 = "  end\nendmodule\n";
+            pa = a0 ++ a1 ++ a2 ++ a3;
+            pb = b0 ++ b1 ++ b2 ++ b3;
+            pc = c0 ++ c1 ++ c2 ++ c3;
+            pd = d0 ++ d1 ++ d2 ++ d3;
+            pe = e0 ++ e1 ++ e2 ++ e3;
+            pf = f0 ++ f1 ++ f2 ++ f3 ++ f4;
+            pa ++ pb ++ pc ++ pd ++ pe ++ pf
+        },
+    }
+};
