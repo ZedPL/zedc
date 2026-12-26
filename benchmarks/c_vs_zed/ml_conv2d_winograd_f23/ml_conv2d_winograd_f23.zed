@@ -1,0 +1,573 @@
+//! Winograd F(2x2, 3x3) 2D Convolution Transform + Fused BatchNorm + SiLU Activation Benchmark (Pure Zed,
+//! `PortCaps = []`).
+//!
+//! Deterministic CNN Winograd workload (fixed LCG seed, zero external inputs):
+//!   - Input feature map: 32x32x32 (NCHW: C_IN=32, H=32, W=32)
+//!   - 32 3x3 filters (C_OUT=32, C_IN=32, KH=3, KW=3, PAD=1, STRIDE=1 -> 32x32x32 output)
+//!   - Winograd F(2x2, 3x3): 16x16 = 256 output tiles (2x2 each), 4x4 transform tiles
+//!     1. Filter transform: U = G * g * G^T -> [16, C_OUT, C_IN]
+//!     2. Input transform: V = B^T * d * B -> [16, C_IN, P]
+//!     3. Batched GEMM: M[k] = U[k] @ V[k] -> [16, C_OUT, P]
+//!     4. Output transform: Y = A^T * M * A + b -> [C_OUT, H, W]
+//!     5. Fused per-channel BatchNorm + exact Padé [7/6] SiLU activation + residual feedback
+//!   - Direct 3x3 sliding-window Conv2D spot-check verifying Winograd algebraic exactness
+//!   - Bit-exact IEEE-754 parity with C99 (`ml_conv2d_winograd_f23.c`) and zero leaks
+
+PortCaps = [];
+
+local H_IN: int = 32;
+
+local W_IN: int = 32;
+
+local C_IN: int = 32;
+
+local C_OUT: int = 32;
+
+local KH: int = 3;
+
+local KW: int = 3;
+
+local PAD: int = 1;
+
+local TILE_H: int = 16;
+
+local TILE_W: int = 16;
+
+local N_TILES: int = 256;
+
+local HW_LEN: int = 1024;
+
+local X_LEN: int = 32768;
+
+local Y_LEN: int = 32768;
+
+local F_LEN: int = 9216;
+
+local U_LEN: int = 16384;
+
+local V_LEN: int = 131072;
+
+local M_LEN: int = 131072;
+
+local BASE_ITERS: int = 4;
+
+local INIT_SEED: int = 2026091;
+
+local BN_EPS: f64 = 1.0e-5;
+
+local INV_HW: f64 = 1.0 / 1024.0;
+
+local U32_MASK: int = 4294967295;
+
+local LCG_MASK: int = 2147483647;
+
+/// Split-32 64-bit unsigned FNV-1a hash accumulator (offset basis 0xcbf29ce484222325).
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Immutable filter, BatchNorm, and Winograd-transformed weight tensors.
+struct Weights {
+    filt: [f64] = [],
+    bias: [f64] = [],
+    bn_gamma: [f64] = [],
+    bn_beta: [f64] = [],
+    u_buf: [f64] = [],
+}
+
+/// Reusable activation, Winograd scratch buffers, and running benchmark statistics.
+struct State {
+    x: [f64] = [],
+    v_buf: [f64] = [],
+    m_buf: [f64] = [],
+    pre: [f64] = [],
+    act: [f64] = [],
+    pos_count: int = 0,
+    act_l2: f64 = 0.0,
+    max_act: f64 = -1.0e30,
+    max_spot_err: f64 = 0.0,
+    direct_ok: int = 1,
+    y_hash: Hash64 = Hash64(),
+    u_hash: Hash64 = Hash64(),
+}
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local ri64(v: f64) -> int = f64_to_int(if v >= 0.0 { v + 0.5 } else { v - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local spot_coord(idx: int) -> int = if idx == 0 { 0 } else if idx == 1 { 7 } else if idx == 2 { 18 } else {
+    31
+};
+
+local pade_tanh(x: f64) -> f64 = if x > 20.0 { 1.0 } else if x < -20.0 { -1.0 } else {
+    v = x * 0.0625;
+    v2 = v * v;
+    num = v * (135135.0 + v2 * (17325.0 + v2 * (378.0 + v2)));
+    den = 135135.0 + v2 * (62370.0 + v2 * (3150.0 + 28.0 * v2));
+    t0 = num / den;
+    t1 = 2.0 * t0 / (1.0 + t0 * t0);
+    t2 = 2.0 * t1 / (1.0 + t1 * t1);
+    t3 = 2.0 * t2 / (1.0 + t2 * t2);
+    2.0 * t3 / (1.0 + t3 * t3)
+};
+
+local silu_exact(x: f64) -> f64 = 0.5 * x * (1.0 + pade_tanh(0.5 * x));
+
+local f64_bits_hl(x: f64) -> (int, int) = if x == 0.0 { (0, 0) } else {
+    ax = fabs_d(x);
+    small = ax < 0.0009765625 && ax > 0.0;
+    dn = loop {
+        initial .m = if small { ax * 1024.0 } else { ax };
+        initial .e = if small { 1013 } else { 1023 };
+        while m >= 2.0 && e < 2046;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m > 0.0 && m < 1.0 && e > 0;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+    mhi = bitAnd(f64_to_int(t), 1048575);
+    whi = if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi;
+    wlo = bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), U32_MASK);
+    (whi, wlo)
+};
+
+local fnv64_mix(h: Hash64, whi: int, wlo: int) -> Hash64 {
+    xlo = bitXor(h.lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(h.hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_slice(h0: Hash64, buf: [f64], n: int) -> Hash64 = loop i {
+    initial .h = h0;
+    while i < n;
+    (whi, wlo) = f64_bits_hl(gf(buf, i));
+    h' = fnv64_mix(h, whi, wlo);
+}.h;
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local fill_centered(n: int, seed0: int, sc: f64) -> ([f64], int) {
+    res = loop i {
+        initial .buf = for _k in 0..<n { 0.0 };
+        initial .s = seed0;
+        while i < n;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 65535)) * (1.0 / 32768.0) - 1.0;
+        buf' = sf(buf, i, u * sc);
+        s' = ns;
+    };
+    (res.buf, res.s)
+}
+
+local fill_positive(n: int, seed0: int, lo: f64, span: f64) -> ([f64], int) {
+    res = loop i {
+        initial .buf = for _k in 0..<n { 0.0 };
+        initial .s = seed0;
+        while i < n;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 65535)) * (1.0 / 65536.0);
+        buf' = sf(buf, i, lo + u * span);
+        s' = ns;
+    };
+    (res.buf, res.s)
+}
+
+/// Winograd F(2x2, 3x3) filter transform: U = G * g * G^T stored as U[k, co, ci].
+local winograd_transform_filters(filt: [f64]) -> [f64] {
+    u0 = for _k in 0..<U_LEN { 0.0 };
+    u_plane = C_OUT * C_IN;
+    loop co {
+        initial .ub = u0;
+        while co < C_OUT;
+        ub' = loop ci {
+            initial .u1 = ub;
+            while ci < C_IN;
+            fb = (co * C_IN + ci) * 9;
+            g00 = gf(filt, fb + 0);
+            g01 = gf(filt, fb + 1);
+            g02 = gf(filt, fb + 2);
+            g10 = gf(filt, fb + 3);
+            g11 = gf(filt, fb + 4);
+            g12 = gf(filt, fb + 5);
+            g20 = gf(filt, fb + 6);
+            g21 = gf(filt, fb + 7);
+            g22 = gf(filt, fb + 8);
+
+            t00 = g00;
+            t01 = g01;
+            t02 = g02;
+            t10 = 0.5 * (g00 + g10 + g20);
+            t11 = 0.5 * (g01 + g11 + g21);
+            t12 = 0.5 * (g02 + g12 + g22);
+            t20 = 0.5 * (g00 - g10 + g20);
+            t21 = 0.5 * (g01 - g11 + g21);
+            t22 = 0.5 * (g02 - g12 + g22);
+            t30 = g20;
+            t31 = g21;
+            t32 = g22;
+
+            po = co * C_IN + ci;
+            u2 = sf(u1, 0 * u_plane + po, t00);
+            u3 = sf(u2, 1 * u_plane + po, 0.5 * (t00 + t01 + t02));
+            u4 = sf(u3, 2 * u_plane + po, 0.5 * (t00 - t01 + t02));
+            u5 = sf(u4, 3 * u_plane + po, t02);
+
+            u6 = sf(u5, 4 * u_plane + po, t10);
+            u7 = sf(u6, 5 * u_plane + po, 0.5 * (t10 + t11 + t12));
+            u8 = sf(u7, 6 * u_plane + po, 0.5 * (t10 - t11 + t12));
+            u9 = sf(u8, 7 * u_plane + po, t12);
+
+            u10 = sf(u9, 8 * u_plane + po, t20);
+            u11 = sf(u10, 9 * u_plane + po, 0.5 * (t20 + t21 + t22));
+            u12 = sf(u11, 10 * u_plane + po, 0.5 * (t20 - t21 + t22));
+            u13 = sf(u12, 11 * u_plane + po, t22);
+
+            u14 = sf(u13, 12 * u_plane + po, t30);
+            u15 = sf(u14, 13 * u_plane + po, 0.5 * (t30 + t31 + t32));
+            u16 = sf(u15, 14 * u_plane + po, 0.5 * (t30 - t31 + t32));
+            u1' = sf(u16, 15 * u_plane + po, t32);
+        }.u1;
+    }.ub
+}
+
+local sample_x(x: [f64], c_base: int, r: int, c: int) -> f64 = if r >= 0 && r < H_IN && c >= 0 && c < W_IN {
+    gf(x, c_base + r * W_IN + c)
+} else { 0.0 };
+
+/// Winograd F(2x2, 3x3) input transform: V = B^T * d * B stored as V[k, ci, p].
+local winograd_transform_input(x: [f64], v0: [f64]) -> [f64] {
+    stride = C_IN * N_TILES;
+    loop ci {
+        initial .vb = v0;
+        while ci < C_IN;
+        c_base = ci * HW_LEN;
+        vb' = loop ty {
+            initial .v1 = vb;
+            while ty < TILE_H;
+            r0 = ty * 2 - PAD;
+            v1' = loop tx {
+                initial .v2 = v1;
+                while tx < TILE_W;
+                c0 = tx * 2 - PAD;
+                p = ty * TILE_W + tx;
+
+                d00 = sample_x(x, c_base, r0 + 0, c0 + 0);
+                d01 = sample_x(x, c_base, r0 + 0, c0 + 1);
+                d02 = sample_x(x, c_base, r0 + 0, c0 + 2);
+                d03 = sample_x(x, c_base, r0 + 0, c0 + 3);
+                d10 = sample_x(x, c_base, r0 + 1, c0 + 0);
+                d11 = sample_x(x, c_base, r0 + 1, c0 + 1);
+                d12 = sample_x(x, c_base, r0 + 1, c0 + 2);
+                d13 = sample_x(x, c_base, r0 + 1, c0 + 3);
+                d20 = sample_x(x, c_base, r0 + 2, c0 + 0);
+                d21 = sample_x(x, c_base, r0 + 2, c0 + 1);
+                d22 = sample_x(x, c_base, r0 + 2, c0 + 2);
+                d23 = sample_x(x, c_base, r0 + 2, c0 + 3);
+                d30 = sample_x(x, c_base, r0 + 3, c0 + 0);
+                d31 = sample_x(x, c_base, r0 + 3, c0 + 1);
+                d32 = sample_x(x, c_base, r0 + 3, c0 + 2);
+                d33 = sample_x(x, c_base, r0 + 3, c0 + 3);
+
+                t00 = d00 - d20;
+                t01 = d01 - d21;
+                t02 = d02 - d22;
+                t03 = d03 - d23;
+                t10 = d10 + d20;
+                t11 = d11 + d21;
+                t12 = d12 + d22;
+                t13 = d13 + d23;
+                t20 = d20 - d10;
+                t21 = d21 - d11;
+                t22 = d22 - d12;
+                t23 = d23 - d13;
+                t30 = d10 - d30;
+                t31 = d11 - d31;
+                t32 = d12 - d32;
+                t33 = d13 - d33;
+
+                cp = ci * N_TILES + p;
+                w0 = sf(v2, 0 * stride + cp, t00 - t02);
+                w1 = sf(w0, 1 * stride + cp, t01 + t02);
+                w2 = sf(w1, 2 * stride + cp, t02 - t01);
+                w3 = sf(w2, 3 * stride + cp, t01 - t03);
+
+                w4 = sf(w3, 4 * stride + cp, t10 - t12);
+                w5 = sf(w4, 5 * stride + cp, t11 + t12);
+                w6 = sf(w5, 6 * stride + cp, t12 - t11);
+                w7 = sf(w6, 7 * stride + cp, t11 - t13);
+
+                w8 = sf(w7, 8 * stride + cp, t20 - t22);
+                w9 = sf(w8, 9 * stride + cp, t21 + t22);
+                w10 = sf(w9, 10 * stride + cp, t22 - t21);
+                w11 = sf(w10, 11 * stride + cp, t21 - t23);
+
+                w12 = sf(w11, 12 * stride + cp, t30 - t32);
+                w13 = sf(w12, 13 * stride + cp, t31 + t32);
+                w14 = sf(w13, 14 * stride + cp, t32 - t31);
+                v2' = sf(w14, 15 * stride + cp, t31 - t33);
+            }.v2;
+        }.v1;
+    }.vb
+}
+
+/// 16 batched frequency-plane GEMMs: M[k, co, p] = sum_ci U[k, co, ci] * V[k, ci, p].
+local winograd_batched_gemm(u_buf: [f64], v_buf: [f64], m0: [f64]) -> [f64] {
+    u_plane = C_OUT * C_IN;
+    v_plane = C_IN * N_TILES;
+    m_plane = C_OUT * N_TILES;
+    loop k {
+        initial .mb = m0;
+        while k < 16;
+        uk_base = k * u_plane;
+        vk_base = k * v_plane;
+        mk_base = k * m_plane;
+        mb' = loop co {
+            initial .m1 = mb;
+            while co < C_OUT;
+            u_row = uk_base + co * C_IN;
+            m_row = mk_base + co * N_TILES;
+            m1' = loop p {
+                initial .m2 = m1;
+                while p < N_TILES;
+                acc = loop ci {
+                    initial .s = 0.0;
+                    while ci < C_IN;
+                    s' = s + gf(u_buf, u_row + ci) * gf(v_buf, vk_base + ci * N_TILES + p);
+                }.s;
+                m2' = sf(m2, m_row + p, acc);
+            }.m2;
+        }.m1;
+    }.mb
+}
+
+/// Winograd F(2x2, 3x3) output inverse transform: Y = A^T * M * A + bias.
+local winograd_transform_output(m_buf: [f64], bias: [f64], pre0: [f64]) -> [f64] {
+    m_plane = C_OUT * N_TILES;
+    loop co {
+        initial .pb = pre0;
+        while co < C_OUT;
+        b = gf(bias, co);
+        y_base = co * HW_LEN;
+        pb' = loop ty {
+            initial .p1 = pb;
+            while ty < TILE_H;
+            oy = ty * 2;
+            p1' = loop tx {
+                initial .p2 = p1;
+                while tx < TILE_W;
+                ox = tx * 2;
+                p = ty * TILE_W + tx;
+                cp = co * N_TILES + p;
+
+                m00 = gf(m_buf, 0 * m_plane + cp);
+                m01 = gf(m_buf, 1 * m_plane + cp);
+                m02 = gf(m_buf, 2 * m_plane + cp);
+                m03 = gf(m_buf, 3 * m_plane + cp);
+                m10 = gf(m_buf, 4 * m_plane + cp);
+                m11 = gf(m_buf, 5 * m_plane + cp);
+                m12 = gf(m_buf, 6 * m_plane + cp);
+                m13 = gf(m_buf, 7 * m_plane + cp);
+                m20 = gf(m_buf, 8 * m_plane + cp);
+                m21 = gf(m_buf, 9 * m_plane + cp);
+                m22 = gf(m_buf, 10 * m_plane + cp);
+                m23 = gf(m_buf, 11 * m_plane + cp);
+                m30 = gf(m_buf, 12 * m_plane + cp);
+                m31 = gf(m_buf, 13 * m_plane + cp);
+                m32 = gf(m_buf, 14 * m_plane + cp);
+                m33 = gf(m_buf, 15 * m_plane + cp);
+
+                t00 = m00 + m10 + m20;
+                t01 = m01 + m11 + m21;
+                t02 = m02 + m12 + m22;
+                t03 = m03 + m13 + m23;
+                t10 = m10 - m20 - m30;
+                t11 = m11 - m21 - m31;
+                t12 = m12 - m22 - m32;
+                t13 = m13 - m23 - m33;
+
+                q0 = sf(p2, y_base + oy * W_IN + ox, t00 + t01 + t02 + b);
+                q1 = sf(q0, y_base + oy * W_IN + ox + 1, t01 - t02 - t03 + b);
+                q2 = sf(q1, y_base + (oy + 1) * W_IN + ox, t10 + t11 + t12 + b);
+                p2' = sf(q2, y_base + (oy + 1) * W_IN + ox + 1, t11 - t12 - t13 + b);
+            }.p2;
+        }.p1;
+    }.pb
+}
+
+/// Direct 3x3 Conv2D spot-check at a single output coordinate.
+local direct_conv_point(x: [f64], filt: [f64], bias: [f64], co: int, oy: int, ox: int) -> f64 {
+    acc = loop ci {
+        initial .s = 0.0;
+        while ci < C_IN;
+        c_base = ci * HW_LEN;
+        f_base = (co * C_IN + ci) * 9;
+        s' = loop kh {
+            initial .s1 = s;
+            while kh < 3;
+            iy = oy + kh - PAD;
+            s1' = if iy < 0 || iy >= H_IN { s1 } else {
+                loop kw {
+                    initial .s2 = s1;
+                    while kw < 3;
+                    ix = ox + kw - PAD;
+                    s2' = if ix < 0 || ix >= W_IN { s2 } else {
+                        s2 + gf(x, c_base + iy * W_IN + ix) * gf(filt, f_base + kh * 3 + kw)
+                    };
+                }.s2
+            };
+        }.s1;
+    }.s;
+    acc + gf(bias, co)
+}
+
+/// Verify Winograd pre-activation output against direct 3x3 Conv2D at 64 points.
+local verify_winograd_spot(x: [f64], filt: [f64], bias: [f64], pre: [f64]) -> f64 = loop ci {
+    initial .me = 0.0;
+    while ci < 4;
+    co0 = ci * 9 + 1;
+    co = if co0 >= C_OUT { C_OUT - 1 } else { co0 };
+    me' = loop yi {
+        initial .me1 = me;
+        while yi < 4;
+        oy = spot_coord(yi);
+        me1' = loop xi {
+            initial .me2 = me1;
+            while xi < 4;
+            ox = spot_coord(xi);
+            ref = direct_conv_point(x, filt, bias, co, oy, ox);
+            got = gf(pre, co * HW_LEN + oy * W_IN + ox);
+            err = fabs_d(ref - got);
+            me2' = if err > me2 { err } else { me2 };
+        }.me2;
+    }.me1;
+}.me;
+
+/// Fused per-channel BatchNorm + exact SiLU activation + residual feedback into x.
+local fused_bn_silu_residual(w: Weights, st: State) -> State {
+    res = loop co {
+        initial .x = st.x;
+        initial .act = st.act;
+        initial .pos = st.pos_count;
+        initial .l2 = st.act_l2;
+        initial .mx = st.max_act;
+        while co < C_OUT;
+        base = co * HW_LEN;
+        sum = loop i {
+            initial .s = 0.0;
+            while i < HW_LEN;
+            s' = s + gf(st.pre, base + i);
+        }.s;
+        mean = sum * INV_HW;
+        vsum = loop i {
+            initial .vs = 0.0;
+            while i < HW_LEN;
+            d = gf(st.pre, base + i) - mean;
+            vs' = vs + d * d;
+        }.vs;
+        inv_std = 1.0 / sqrt(vsum * INV_HW + BN_EPS);
+        scale_bn = gf(w.bn_gamma, co) * inv_std;
+        shift_bn = gf(w.bn_beta, co) - mean * scale_bn;
+
+        ch = loop i {
+            initial .xc = x;
+            initial .ac = act;
+            initial .pc = pos;
+            initial .lc = l2;
+            initial .mc = mx;
+            while i < HW_LEN;
+            idx = base + i;
+            bn = gf(st.pre, idx) * scale_bn + shift_bn;
+            a = silu_exact(bn);
+            ac' = sf(ac, idx, a);
+            xc' = sf(xc, idx, 0.5 * gf(xc, idx) + 0.5 * a);
+            pc' = if a > 0.0 { pc + 1 } else { pc };
+            lc' = lc + a * a;
+            mc' = if a > mc { a } else { mc };
+        };
+        x' = ch.xc;
+        act' = ch.ac;
+        pos' = ch.pc;
+        l2' = ch.lc;
+        mx' = ch.mc;
+    };
+    st with { x = res.x, act = res.act, pos_count = res.pos, act_l2 = res.l2, max_act = res.mx }
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+/// CLI entrypoint for the Winograd F(2x2, 3x3) + Fused BatchNorm + SiLU benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    iters = BASE_ITERS * scale;
+
+    (filt, s1) = fill_centered(F_LEN, INIT_SEED, 0.25);
+    (bias, s2) = fill_centered(C_OUT, s1, 0.1);
+    (bn_gamma, s3) = fill_positive(C_OUT, s2, 0.75, 0.5);
+    (bn_beta, s4) = fill_centered(C_OUT, s3, 0.15);
+    (x0, _s5) = fill_centered(X_LEN, s4, 1.0);
+
+    u_buf = winograd_transform_filters(filt);
+    u_hash = fnv64_slice(Hash64(), u_buf, U_LEN);
+
+    w = Weights(filt:, bias:, bn_gamma:, bn_beta:, u_buf:);
+    st0 = State(
+        x: x0,
+        v_buf: for _k in 0..<V_LEN { 0.0 },
+        m_buf: for _k in 0..<M_LEN { 0.0 },
+        pre: for _k in 0..<Y_LEN { 0.0 },
+        act: for _k in 0..<Y_LEN { 0.0 },
+        u_hash:,
+    );
+
+    fin = loop it {
+        initial .st = st0;
+        while it < iters;
+        v1 = winograd_transform_input(st.x, st.v_buf);
+        m1 = winograd_batched_gemm(w.u_buf, v1, st.m_buf);
+        pre1 = winograd_transform_output(m1, w.bias, st.pre);
+        (spot_err, d_ok) = if it == 0 {
+            err = verify_winograd_spot(st.x, w.filt, w.bias, pre1);
+            (err, if err < 1.0e-11 { 1 } else { 0 })
+        } else { (st.max_spot_err, st.direct_ok) };
+        st1 = st with { v_buf = v1, m_buf = m1, pre = pre1, max_spot_err = spot_err, direct_ok = d_ok };
+        st2 = fused_bn_silu_residual(w, st1);
+        yh = fnv64_slice(st2.y_hash, st2.act, Y_LEN);
+        st' = st2 with { y_hash = yh };
+    }.st;
+
+    m.stdout <- "ml_conv2d_winograd_f23 scale=${scale} in=${C_IN}x${H_IN}x${W_IN}"
+        ++ " out=${C_OUT}x${H_IN}x${W_IN} tiles=${TILE_H}x${TILE_W} iters=${iters}\n"
+        ++ "stats direct_ok=${fin.direct_ok} spot_err_e12=${ri64(fin.max_spot_err * 1.0e12)}"
+        ++ " pos_act=${fin.pos_count} max_act_e4=${ri64(fin.max_act * 10000.0)}"
+        ++ " act_l2_e4=${ri64(fin.act_l2 * 10000.0)}\n"
+        ++ "result u_fnv64=${fnv_hex(fin.u_hash)} y_fnv64=${fnv_hex(fin.y_hash)}\n";
+    0
+}
