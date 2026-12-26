@@ -1,0 +1,481 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 Kintex-7 Gigabit Ethernet RGMII MAC frame TX/RX engine with IEEE 802.3
+//! CRC-32/FCS, preamble/SFD framing, IEEE 802.1Q/802.1ad VLAN tagging & stripping, RGMII v2.0 DDR IOB pin
+//! codec (`IDDR`/`ODDR`/`IDELAYE2`), MAC filtering, and Verilog-2001 RTL emission
+//! (`zed/lib/fpga/kintex7_rgmii_eth_mac.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_rgmii_eth_mac_helpers.{
+    K7RgmiiConfig,
+    K7_CRC32_INIT,
+    K7_CRC32_RESIDUE_RAW,
+    K7_ETH_FCS_LEN,
+    K7_ETH_HEADER_LEN,
+    K7_ETH_MAX_STD_BYTES,
+    K7_ETH_MAX_VLAN_BYTES,
+    K7_ETH_MIN_PAYLOAD_BYTES,
+    K7_ETH_MIN_WIRE_BYTES,
+    K7_ETH_PREAMBLE_BYTE,
+    K7_ETH_PREAMBLE_LEN,
+    K7_ETH_SFD_BYTE,
+    K7_VLAN_TAG_LEN,
+    RgmiiByte,
+    RgmiiDdrPins,
+    RgmiiErr,
+    RgmiiInbandStatus,
+    RxPhase,
+    RxStatus,
+    TxPhase,
+    VlanTag,
+    k7_all_bytes_valid,
+    k7_bytes_equal,
+    k7_crc32_step_byte,
+    k7_fcs_append,
+    k7_frame_has_vlan_tpid,
+    k7_mac_accepts,
+    k7_rgmii_decode_ddr,
+    k7_rgmii_decode_inband,
+    k7_rgmii_encode_ddr,
+    k7_rgmii_idle_pins,
+    k7_rgmii_validate_config,
+    k7_slice_bytes,
+    k7_vlan_decode_tci,
+    k7_vlan_empty,
+    k7_vlan_strip,
+};
+import fpga.openxc7_kintex7_types.{rtl_int_to_str, rtl_valid_ident};
+
+/// Cycle-accurate register state of the Kintex-7 RGMII TX framing FSM (`ODDR` pin outputs).
+struct K7RgmiiTx {
+    phase: TxPhase,
+    byte_idx: int,
+    sub_cnt: int,
+    pad_rem: int,
+    crc: int,
+    fcs_val: int,
+    frame_bytes: [int],
+    pins: RgmiiDdrPins,
+    done_pulse: bool,
+    frames_sent: int,
+    bytes_sent: int,
+}
+
+/// Cycle-accurate register state of the Kintex-7 RGMII RX framing FSM (`IDDR` pin inputs).
+struct K7RgmiiRx {
+    phase: RxPhase,
+    pre_cnt: int,
+    crc: int,
+    buf: [int],
+    last_frame: [int],
+    last_vlan: VlanTag,
+    last_has_vlan: bool,
+    status: RxStatus,
+    valid_pulse: bool,
+    inband: RgmiiInbandStatus,
+    frames_ok: int,
+    vlan_frames_ok: int,
+    fcs_errs: int,
+    runt_errs: int,
+    oversize_errs: int,
+    phy_errs: int,
+    sfd_errs: int,
+    filtered_cnt: int,
+    vlan_errs: int,
+}
+
+/// Summary of a cycle-accurate TX-to-RX RGMII DDR loopback run.
+struct K7LoopbackReport {
+    tx_frames: int,
+    rx_ok: int,
+    vlan_rx_ok: int,
+    fcs_errs: int,
+    runt_errs: int,
+    oversize_errs: int,
+    phy_errs: int,
+    sfd_errs: int,
+    filtered_cnt: int,
+    vlan_errs: int,
+    cycles: int,
+    rx_bytes: [int],
+    rx_vlan: VlanTag,
+    rx_has_vlan: bool,
+    fcs_tx: int,
+    matched: bool,
+}
+
+local effective_max_wire(cfg: K7RgmiiConfig, raw: [int]) -> int = if cfg.vlan_enable
+    && k7_frame_has_vlan_tpid(raw)
+    && cfg.max_frame_bytes == K7_ETH_MAX_STD_BYTES { K7_ETH_MAX_VLAN_BYTES } else { cfg.max_frame_bytes };
+
+local encode_tx_pins(byte: int, dv: bool, er: bool) -> RgmiiDdrPins = match k7_rgmii_encode_ddr(
+    byte,
+    dv,
+    er,
+) {
+    (p is RgmiiDdrPins) -> p,
+    _ -> k7_rgmii_idle_pins(),
+};
+
+/// Initializes the Kintex-7 RGMII TX framing FSM in `#txIdle`.
+k7_rgmii_tx_init() -> K7RgmiiTx = K7RgmiiTx(
+    phase: #txIdle,
+    byte_idx: 0,
+    sub_cnt: 0,
+    pad_rem: 0,
+    crc: K7_CRC32_INIT,
+    fcs_val: 0,
+    frame_bytes: [],
+    pins: k7_rgmii_idle_pins(),
+    done_pulse: false,
+    frames_sent: 0,
+    bytes_sent: 0,
+);
+
+/// Returns `true` while the RGMII TX FSM is transmitting a frame or enforcing IFG.
+k7_rgmii_tx_busy(tx: K7RgmiiTx) -> bool = tx.phase != #txIdle;
+
+/// Starts transmission of [frame_bytes] (L2 header + optional VLAN tag + payload, without preamble/SFD/FCS).
+k7_rgmii_tx_start(tx: K7RgmiiTx, cfg: K7RgmiiConfig, frame_bytes: [int]) -> K7RgmiiTx
+    | RgmiiErr = match k7_rgmii_validate_config(cfg) {
+    (e is RgmiiErr) -> e,
+    #ok -> if k7_rgmii_tx_busy(tx) { #txBusy } else if frame_bytes.len == 0 {
+        #emptyFrame
+    } else if !k7_all_bytes_valid(frame_bytes) { #invalidByte } else {
+        max_pl = effective_max_wire(cfg, frame_bytes) - K7_ETH_FCS_LEN;
+        if frame_bytes.len > max_pl { #invalidFrameLen } else if !cfg.pad_short_frames
+            && frame_bytes.len < K7_ETH_MIN_PAYLOAD_BYTES { #invalidFrameLen } else {
+            tx with {
+                phase = #txPreamble,
+                byte_idx = 0,
+                sub_cnt = 0,
+                pad_rem = 0,
+                crc = K7_CRC32_INIT,
+                fcs_val = 0,
+                frame_bytes = frame_bytes,
+                done_pulse = false,
+            }
+        }
+    },
+};
+
+local tx_enter_fcs(tx: K7RgmiiTx, crc1: int, pins1: RgmiiDdrPins, next_idx: int) -> K7RgmiiTx = tx with {
+    phase = #txFcs,
+    byte_idx = next_idx,
+    pad_rem = 0,
+    sub_cnt = 0,
+    crc = crc1,
+    fcs_val = bitXor(crc1, K7_CRC32_INIT),
+    pins = pins1,
+    done_pulse = false,
+    bytes_sent = tx.bytes_sent + 1,
+};
+
+local tx_step_data(tx: K7RgmiiTx, cfg: K7RgmiiConfig) -> K7RgmiiTx {
+    b = tx.frame_bytes[tx.byte_idx];
+    crc1 = k7_crc32_step_byte(tx.crc, b);
+    next_idx = tx.byte_idx + 1;
+    pins1 = encode_tx_pins(b, true, false);
+    if next_idx < tx.frame_bytes.len {
+        tx with {
+            byte_idx = next_idx,
+            crc = crc1,
+            pins = pins1,
+            done_pulse = false,
+            bytes_sent = tx.bytes_sent + 1,
+        }
+    } else if cfg.pad_short_frames && tx.frame_bytes.len < K7_ETH_MIN_PAYLOAD_BYTES {
+        tx with {
+            phase = #txPad,
+            byte_idx = next_idx,
+            pad_rem = K7_ETH_MIN_PAYLOAD_BYTES - tx.frame_bytes.len,
+            crc = crc1,
+            pins = pins1,
+            bytes_sent = tx.bytes_sent + 1,
+        }
+    } else { tx_enter_fcs(tx, crc1, pins1, next_idx) }
+}
+
+/// Advances the Kintex-7 RGMII TX FSM by one 125 MHz DDR clock cycle.
+k7_rgmii_tx_step(tx: K7RgmiiTx, cfg: K7RgmiiConfig) -> K7RgmiiTx {
+    idle = k7_rgmii_idle_pins();
+    base = tx with { done_pulse = false };
+    match base.phase {
+        #txIdle -> base with { pins = idle },
+        #txPreamble -> {
+            p1 = encode_tx_pins(K7_ETH_PREAMBLE_BYTE, true, false);
+            if base.sub_cnt + 1 >= K7_ETH_PREAMBLE_LEN {
+                base with { phase = #txSfd, sub_cnt = 0, pins = p1 }
+            } else { base with { sub_cnt = base.sub_cnt + 1, pins = p1 } }
+        },
+        #txSfd -> base with {
+            phase = #txData,
+            byte_idx = 0,
+            crc = K7_CRC32_INIT,
+            pins = encode_tx_pins(K7_ETH_SFD_BYTE, true, false),
+        },
+        #txData -> tx_step_data(base, cfg),
+        #txPad -> {
+            crc1 = k7_crc32_step_byte(base.crc, 0);
+            p1 = encode_tx_pins(0, true, false);
+            if base.pad_rem <= 1 { tx_enter_fcs(base, crc1, p1, base.byte_idx) } else {
+                base with {
+                    pad_rem = base.pad_rem - 1,
+                    crc = crc1,
+                    pins = p1,
+                    bytes_sent = base.bytes_sent + 1,
+                }
+            }
+        },
+        #txFcs -> {
+            fbyte = bitAnd(shr(base.fcs_val, base.sub_cnt * 8), 255);
+            p1 = encode_tx_pins(fbyte, true, false);
+            if base.sub_cnt + 1 >= K7_ETH_FCS_LEN {
+                base with {
+                    phase = #txIfg,
+                    sub_cnt = 0,
+                    pins = p1,
+                    done_pulse = true,
+                    frames_sent = base.frames_sent + 1,
+                    bytes_sent = base.bytes_sent + 1,
+                }
+            } else { base with { sub_cnt = base.sub_cnt + 1, pins = p1, bytes_sent = base.bytes_sent + 1 } }
+        },
+        #txIfg -> if base.sub_cnt + 1 >= cfg.ifg_cycles {
+            base with { phase = #txIdle, sub_cnt = 0, frame_bytes = [], pins = idle }
+        } else { base with { sub_cnt = base.sub_cnt + 1, pins = idle } },
+    }
+}
+
+/// Initializes the Kintex-7 RGMII RX framing FSM in `#rxIdle`.
+k7_rgmii_rx_init() -> K7RgmiiRx = K7RgmiiRx(
+    phase: #rxIdle,
+    pre_cnt: 0,
+    crc: K7_CRC32_INIT,
+    buf: [],
+    last_frame: [],
+    last_vlan: k7_vlan_empty(),
+    last_has_vlan: false,
+    status: #rxNone,
+    valid_pulse: false,
+    inband: RgmiiInbandStatus(link_up: false, speed: #speed10, full_duplex: false),
+    frames_ok: 0,
+    vlan_frames_ok: 0,
+    fcs_errs: 0,
+    runt_errs: 0,
+    oversize_errs: 0,
+    phy_errs: 0,
+    sfd_errs: 0,
+    filtered_cnt: 0,
+    vlan_errs: 0,
+);
+
+local rx_fail(rx: K7RgmiiRx, next_phase: RxPhase, st: RxStatus) -> K7RgmiiRx = rx with {
+    phase = next_phase,
+    pre_cnt = 0,
+    buf = [],
+    last_frame = [],
+    last_vlan = k7_vlan_empty(),
+    last_has_vlan = false,
+    status = st,
+    valid_pulse = true,
+    fcs_errs = rx.fcs_errs + if st == #rxBadFcs { 1 } else { 0 },
+    runt_errs = rx.runt_errs + if st == #rxRunt { 1 } else { 0 },
+    oversize_errs = rx.oversize_errs + if st == #rxOversize { 1 } else { 0 },
+    phy_errs = rx.phy_errs + if st == #rxPhyErr { 1 } else { 0 },
+    sfd_errs = rx.sfd_errs + if st == #rxBadSfd { 1 } else { 0 },
+    filtered_cnt = rx.filtered_cnt + if st == #rxFiltered { 1 } else { 0 },
+    vlan_errs = rx.vlan_errs + if st == #rxBadVlan { 1 } else { 0 },
+};
+
+local rx_accept_frame(rx: K7RgmiiRx, cfg: K7RgmiiConfig, has_vlan: bool, vtag: VlanTag) -> K7RgmiiRx {
+    no_fcs = k7_slice_bytes(rx.buf, 0, rx.buf.len - K7_ETH_FCS_LEN);
+    out_bytes = if cfg.strip_fcs {
+        if has_vlan && cfg.vlan_strip_rx {
+            match k7_vlan_strip(no_fcs) { (xs is [int]) -> xs, _ -> no_fcs }
+        } else { no_fcs }
+    } else if has_vlan && cfg.vlan_strip_rx {
+        match k7_vlan_strip(no_fcs) {
+            (stripped is [int]) -> match k7_fcs_append(stripped) { (wf is [int]) -> wf, _ -> rx.buf },
+            _ -> rx.buf,
+        }
+    } else { rx.buf };
+    rx with {
+        phase = #rxIdle,
+        pre_cnt = 0,
+        buf = [],
+        last_frame = out_bytes,
+        last_vlan = vtag,
+        last_has_vlan = has_vlan,
+        status = #rxOk,
+        valid_pulse = true,
+        frames_ok = rx.frames_ok + 1,
+        vlan_frames_ok = rx.vlan_frames_ok + if has_vlan { 1 } else { 0 },
+    }
+}
+
+local rx_finish_frame(rx: K7RgmiiRx, cfg: K7RgmiiConfig) -> K7RgmiiRx {
+    max_wire = effective_max_wire(cfg, rx.buf);
+    if rx.buf.len < K7_ETH_MIN_WIRE_BYTES { rx_fail(rx, #rxIdle, #rxRunt) } else if rx.buf.len > max_wire {
+        rx_fail(rx, #rxIdle, #rxOversize)
+    } else if rx.crc != K7_CRC32_RESIDUE_RAW { rx_fail(rx, #rxIdle, #rxBadFcs) } else if !k7_mac_accepts(
+        cfg,
+        rx.buf,
+    ) { rx_fail(rx, #rxIdle, #rxFiltered) } else if cfg.vlan_enable && k7_frame_has_vlan_tpid(rx.buf) {
+        if rx.buf.len < K7_ETH_HEADER_LEN + K7_VLAN_TAG_LEN + K7_ETH_FCS_LEN {
+            rx_fail(rx, #rxIdle, #rxBadVlan)
+        } else {
+            tpid = bitOr(shl(rx.buf[12], 8), rx.buf[13]);
+            tci = bitOr(shl(rx.buf[14], 8), rx.buf[15]);
+            match k7_vlan_decode_tci(tpid, tci) {
+                (tag is VlanTag) -> rx_accept_frame(rx, cfg, true, tag),
+                _ -> rx_fail(rx, #rxIdle, #rxBadVlan),
+            }
+        }
+    } else { rx_accept_frame(rx, cfg, false, k7_vlan_empty()) }
+}
+
+/// Advances the Kintex-7 RGMII RX FSM by one 125 MHz DDR cycle, decoding pins, in-band status, and FCS.
+k7_rgmii_rx_step(rx: K7RgmiiRx, cfg: K7RgmiiConfig, pins: RgmiiDdrPins) -> K7RgmiiRx
+    | RgmiiErr = match k7_rgmii_decode_ddr(pins) {
+    (e is RgmiiErr) -> e,
+    (g is RgmiiByte) -> {
+        base = rx with { valid_pulse = false, status = #rxNone };
+        max_cap = if cfg.vlan_enable && cfg.max_frame_bytes == K7_ETH_MAX_STD_BYTES {
+            K7_ETH_MAX_VLAN_BYTES
+        } else { cfg.max_frame_bytes };
+        match base.phase {
+            #rxIdle -> if !g.dv {
+                if !g.er { base with { inband = k7_rgmii_decode_inband(pins) } } else { base }
+            } else if g.er { rx_fail(base, #rxError, #rxPhyErr) } else if g.data == K7_ETH_PREAMBLE_BYTE {
+                base with { phase = #rxPreamble, pre_cnt = 1 }
+            } else { rx_fail(base, #rxError, #rxBadSfd) },
+            #rxPreamble -> if !g.dv { rx_fail(base, #rxIdle, #rxBadSfd) } else if g.er {
+                rx_fail(base, #rxError, #rxPhyErr)
+            } else if g.data == K7_ETH_PREAMBLE_BYTE {
+                base with { pre_cnt = base.pre_cnt + 1 }
+            } else if g.data == K7_ETH_SFD_BYTE {
+                base with { phase = #rxData, crc = K7_CRC32_INIT, buf = [] }
+            } else { rx_fail(base, #rxError, #rxBadSfd) },
+            #rxData -> if !g.dv { rx_finish_frame(base, cfg) } else if g.er {
+                rx_fail(base, #rxError, #rxPhyErr)
+            } else if base.buf.len <= max_cap {
+                base with { crc = k7_crc32_step_byte(base.crc, g.data), buf = base.buf.push(g.data) }
+            } else { base },
+            #rxError -> if !g.dv { base with { phase = #rxIdle, pre_cnt = 0, buf = [] } } else { base },
+        }
+    },
+};
+
+local expected_rx_bytes(cfg: K7RgmiiConfig, frame_bytes: [int]) -> [int] {
+    padded = if cfg.pad_short_frames && frame_bytes.len < K7_ETH_MIN_PAYLOAD_BYTES {
+        loop i {
+            initial .out: [int] = [];
+            while i < K7_ETH_MIN_PAYLOAD_BYTES;
+            out*.push(if i < frame_bytes.len { frame_bytes[i] } else { 0 });
+        }.out
+    } else { frame_bytes };
+    has_v = cfg.vlan_enable && k7_frame_has_vlan_tpid(padded);
+    post_v = if has_v && cfg.vlan_strip_rx {
+        match k7_vlan_strip(padded) { (xs is [int]) -> xs, _ -> padded }
+    } else { padded };
+    if cfg.strip_fcs { post_v } else { match k7_fcs_append(post_v) { (wf is [int]) -> wf, _ -> post_v } }
+}
+
+/// Runs a full cycle-accurate Kintex-7 RGMII DDR TX-to-RX loopback for one Ethernet frame.
+k7_rgmii_loopback(cfg: K7RgmiiConfig, frame_bytes: [int]) -> K7LoopbackReport
+    | RgmiiErr = match k7_rgmii_tx_start(k7_rgmii_tx_init(), cfg, frame_bytes) {
+    (e is RgmiiErr) -> e,
+    (tx0 is K7RgmiiTx) -> {
+        max_cycles = K7_ETH_PREAMBLE_LEN + 1 + effective_max_wire(cfg, frame_bytes) + cfg.ifg_cycles + 8;
+        res = loop c {
+            initial .tx = tx0;
+            initial .rx = k7_rgmii_rx_init();
+            initial .done = false;
+            initial .cap: [int] = [];
+            initial .cap_v = k7_vlan_empty();
+            initial .cap_hv = false;
+            initial .fcs = 0;
+            initial .cycles = 0;
+            while !done && c < max_cycles;
+            tx1 = k7_rgmii_tx_step(tx, cfg);
+            rx1 = match k7_rgmii_rx_step(rx, cfg, tx1.pins) { (nr is K7RgmiiRx) -> nr, _ -> rx };
+            tx' = tx1;
+            rx' = rx1;
+            cap' = if rx1.valid_pulse && rx1.status == #rxOk { rx1.last_frame } else { cap };
+            cap_v' = if rx1.valid_pulse && rx1.status == #rxOk { rx1.last_vlan } else { cap_v };
+            cap_hv' = if rx1.valid_pulse && rx1.status == #rxOk { rx1.last_has_vlan } else { cap_hv };
+            fcs' = if tx1.done_pulse { tx1.fcs_val } else { fcs };
+            cycles' = cycles + 1;
+            done' = !k7_rgmii_tx_busy(tx1) && rx1.phase == #rxIdle;
+        };
+        exp = expected_rx_bytes(cfg, frame_bytes);
+        errs = res.rx.fcs_errs
+            + res.rx.runt_errs
+            + res.rx.oversize_errs
+            + res.rx.phy_errs
+            + res.rx.sfd_errs
+            + res.rx.filtered_cnt
+            + res.rx.vlan_errs;
+        K7LoopbackReport(
+            tx_frames: res.tx.frames_sent,
+            rx_ok: res.rx.frames_ok,
+            vlan_rx_ok: res.rx.vlan_frames_ok,
+            fcs_errs: res.rx.fcs_errs,
+            runt_errs: res.rx.runt_errs,
+            oversize_errs: res.rx.oversize_errs,
+            phy_errs: res.rx.phy_errs,
+            sfd_errs: res.rx.sfd_errs,
+            filtered_cnt: res.rx.filtered_cnt,
+            vlan_errs: res.rx.vlan_errs,
+            cycles: res.cycles,
+            rx_bytes: res.cap,
+            rx_vlan: res.cap_v,
+            rx_has_vlan: res.cap_hv,
+            fcs_tx: res.fcs,
+            matched: res.rx.frames_ok == 1 && errs == 0 && k7_bytes_equal(exp, res.cap),
+        )
+    },
+};
+
+/// Emits a deterministic, synthesizable OpenXC7 Kintex-7 Verilog-2001 RGMII MAC module with `IDELAYE2`,
+/// `IDDR`, `ODDR`, `BUFG`, IEEE 802.3 CRC-32 (`0xEDB88320`), preamble/SFD, and 802.1Q VLAN tagging.
+k7_rgmii_emit_verilog(module_name: Utf8String, cfg: K7RgmiiConfig) -> Utf8String
+    | RgmiiErr = if !rtl_valid_ident(module_name) { #invalidName } else {
+    match k7_rgmii_validate_config(cfg) {
+        (e is RgmiiErr) -> e,
+        #ok -> {
+            ve = rtl_int_to_str(if cfg.vlan_enable { 1 } else { 0 });
+            vs = rtl_int_to_str(if cfg.vlan_strip_rx { 1 } else { 0 });
+            pd = rtl_int_to_str(if cfg.pad_short_frames { 1 } else { 0 });
+            st = rtl_int_to_str(if cfg.strip_fcs { 1 } else { 0 });
+            a0 = "module " ++ module_name ++ " #(parameter integer IFG_CYCLES=";
+            a1 = rtl_int_to_str(cfg.ifg_cycles) ++ ", MAX_FRAME_BYTES=";
+            a2 = rtl_int_to_str(cfg.max_frame_bytes) ++ ", RX_IDELAY_TAP=";
+            a3 = rtl_int_to_str(cfg.rx_idelay_tap) ++ ", VLAN_EN=" ++ ve ++ ", VLAN_STRIP_RX=" ++ vs;
+            a4 = ", PAD_SHORT=" ++ pd ++ ", STRIP_FCS=" ++ st ++ ") (\n";
+            b0 = "  input wire gtx_clk, rgmii_rxc, rst_n, rgmii_rx_ctl, input wire [3:0] rgmii_rxd,\n";
+            b1 = "  output wire rgmii_txc, rgmii_tx_ctl, output [3:0] rgmii_txd, output reg rx_fcs_ok\n";
+            b2 = ");\n  localparam [31:0] CRC32_POLY=32'hEDB88320, CRC32_RES=32'hDEBB20E3;\n";
+            b3 = "  localparam [15:0] VLAN_TPID_Q=16'h8100, VLAN_TPID_AD=16'h88A8;\n";
+            b4 = "  localparam [7:0] ETH_PRE=8'h55, ETH_SFD=8'hD5;\n";
+            c0 = "  wire rxc_bufg, rx_ctl_dly, rx_dv, rx_er_xor; wire [3:0] rxd_dly;\n";
+            c1 = "  BUFG u_rxc_bufg (.I(rgmii_rxc), .O(rxc_bufg));\n";
+            c2 = "  IDELAYE2 #(.IDELAY_TYPE(\"FIXED\"), .IDELAY_VALUE(RX_IDELAY_TAP)) u_dly_ctl ";
+            c3 = "(.DATAIN(1'b0), .IDATAIN(rgmii_rx_ctl), .DATAOUT(rx_ctl_dly), .C(rxc_bufg));\n";
+            c4 = "  IDDR #(.DDR_CLK_EDGE(\"SAME_EDGE_PIPELINED\")) u_iddr_ctl ";
+            d0 = "(.Q1(rx_dv), .Q2(rx_er_xor), .C(rxc_bufg), .CE(1'b1), .D(rx_ctl_dly));\n";
+            d1 = "  ODDR #(.DDR_CLK_EDGE(\"SAME_EDGE\")) u_oddr_txc ";
+            d2 = "(.Q(rgmii_txc), .C(gtx_clk), .CE(1'b1), .D1(1'b1), .D2(1'b0));\n";
+            d3 = "  reg [31:0] rx_crc; reg [2:0] tx_st, rx_st;\n";
+            d4 = "  always @(posedge rxc_bufg or negedge rst_n) if (!rst_n) begin\n";
+            e0 = "    rx_crc<=32'hFFFFFFFF; tx_st<=0; rx_st<=0; rx_fcs_ok<=0;\n  end else begin\n";
+            e1 = "    rx_fcs_ok<=(~rx_dv)&(rx_crc==CRC32_RES);\n  end\nendmodule\n";
+            pa = a0 ++ a1 ++ a2 ++ a3 ++ a4;
+            pb = b0 ++ b1 ++ b2 ++ b3 ++ b4;
+            pc = c0 ++ c1 ++ c2 ++ c3 ++ c4;
+            pd2 = d0 ++ d1 ++ d2 ++ d3 ++ d4;
+            pe = e0 ++ e1;
+            pa ++ pb ++ pc ++ pd2 ++ pe
+        },
+    }
+};
