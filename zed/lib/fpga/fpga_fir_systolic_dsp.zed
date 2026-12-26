@@ -1,0 +1,472 @@
+//! Pure-Zed (`PortCaps = []`) transposed systolic symmetric FIR filter mapped onto cascaded Xilinx 7-series /
+//! Kintex-7 `DSP48E1` `PCIN`/`PCOUT` and `ACIN`/`ACOUT` chains with exact impulse response, deterministic
+//! UNISIM Verilog-2001 emission, and cycle-accurate simulation (`zed/lib/fpga/fpga_fir_systolic_dsp.zed`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{Kintex7Part, rtl_int_to_str, rtl_valid_ident};
+
+/// Maximum supported FIR tap count per cascaded `DSP48E1` column chain.
+FIR_MAX_TAPS = 64;
+
+/// Signed bit width of the `DSP48E1` A and D pre-adder / multiplier inputs (`A[24:0]`, `D[24:0]`).
+FIR_DSP_A_BITS = 25;
+
+/// Signed bit width of the `DSP48E1` B coefficient multiplier input (`B[17:0]`).
+FIR_DSP_B_BITS = 18;
+
+/// Signed bit width of the `DSP48E1` `PCIN`/`PCOUT`/`P` cascade accumulator (`P[47:0]`).
+FIR_DSP_P_BITS = 48;
+
+/// Two's-complement 24-bit signed half-range (`2^23`), ensuring `D +/- A` fits in 25-bit signed.
+local FIR_SIGN24 = 8388608;
+
+/// Two's-complement 25-bit signed half-range (`2^24`).
+local FIR_SIGN25 = 16777216;
+
+/// Two's-complement 25-bit signed modulus (`2^25`).
+local FIR_MOD25 = 33554432;
+
+/// Two's-complement 18-bit signed half-range (`2^17`).
+local FIR_SIGN18 = 131072;
+
+/// Two's-complement 48-bit signed half-range (`2^47`).
+local FIR_SIGN48 = 140737488355328;
+
+/// Two's-complement 48-bit signed modulus (`2^48`).
+local FIR_MOD48 = 281474976710656;
+
+/// Coefficient symmetry class detected for a linear-phase or general FIR kernel.
+type FirSymmetry = #evenSym | #oddSym | #asymmetric;
+
+/// Pipeline register policy trading latency against `DSP48E1` cascade Fmax.
+type FirPipePolicy = #minLatency | #balanced | #maxFmax;
+
+/// Fail-closed validation errors returned by systolic `DSP48E1` FIR mapping.
+type FirMapErr = #emptyTaps
+    | #tooManyTaps
+    | #invalidName
+    | #invalidInputBounds
+    | #sampleTooWide
+    | #coeffTooWide
+    | #accumulatorOverflow;
+
+/// Specification for mapping a fixed-point FIR kernel onto cascaded `DSP48E1` slices.
+struct FirSpec {
+    inst_name: Utf8String,
+    part: Kintex7Part,
+    taps: [int],
+    x_lo: int,
+    x_hi: int,
+    policy: FirPipePolicy,
+    fold_symmetric: bool,
+}
+
+/// Hardware configuration of one `DSP48E1` slice inside the `PCIN`/`PCOUT` cascade chain.
+struct FirDspSlicePlan {
+    slice_idx: int,
+    coeff: int,
+    is_first: bool,
+    is_last: bool,
+    is_center_only: bool,
+    use_dport: bool,
+    pre_sub: bool,
+    areg: int,
+    acascreg: int,
+    breg: int,
+    dreg: int,
+    adreg: int,
+    mreg: int,
+    preg: int,
+    inmode: Utf8String,
+    opmode: Utf8String,
+    alumode: Utf8String,
+}
+
+/// Complete mapped `DSP48E1` systolic/transposed FIR cascade plan and timing/growth summary.
+struct FirCascadePlan {
+    inst_name: Utf8String,
+    part: Kintex7Part,
+    taps: [int],
+    symmetry: FirSymmetry,
+    folded: bool,
+    num_taps: int,
+    num_slices: int,
+    total_latency: int,
+    l1_gain: int,
+    max_abs_out: int,
+    est_fmax_mhz: int,
+    slices: [FirDspSlicePlan],
+}
+
+/// Per-slice pipeline register state in cycle-accurate `DSP48E1` cascade simulation.
+struct FirSliceRegState { a1: int, a2: int, d_reg: int, ad_reg: int, m_reg: int, p_reg: int }
+
+/// Cycle-accurate simulation state across all cascaded `DSP48E1` slices.
+struct FirSimState { slices: [FirSliceRegState], p_out: int, overflow_flag: bool, cycle: int }
+
+local abs_i(v: int) -> int = if v < 0 { -v } else { v };
+
+local max2(a: int, b: int) -> int = if a > b { a } else { b };
+
+local wrap_signed(v: int, half: int, full: int) -> int {
+    r = v mod full;
+    r2 = if r < 0 { r + full } else { r };
+    if r2 >= half { r2 - full } else { r2 }
+}
+
+local wrap_a25(v: int) -> int = wrap_signed(v, FIR_SIGN25, FIR_MOD25);
+
+local wrap_p48(v: int) -> int = wrap_signed(v, FIR_SIGN48, FIR_MOD48);
+
+/// Detects whether [taps] is even-symmetric (`h[k] == h[N-1-k]`), odd-symmetric (`h[k] == -h[N-1-k]`), or
+/// asymmetric.
+fir_detect_symmetry(taps: [int]) -> FirSymmetry {
+    n = taps.len;
+    if n == 0 { #asymmetric } else {
+        even_ok = loop i {
+            initial .ok = true;
+            while ok && i < n;
+            ok' = taps[i] == taps[n - 1 - i];
+        }.ok;
+        if even_ok { #evenSym } else {
+            odd_ok = loop i {
+                initial .ok = true;
+                while ok && i < n;
+                ok' = taps[i] == -taps[n - 1 - i];
+            }.ok;
+            if odd_ok { #oddSym } else { #asymmetric }
+        }
+    }
+}
+
+/// Returns the number of `DSP48E1` slices required for [num_taps] under [sym] and [fold_symmetric].
+fir_expected_dsp_count(num_taps: int, sym: FirSymmetry, fold_symmetric: bool) -> int {
+    if num_taps <= 0 { 0 } else if fold_symmetric && (sym == #evenSym || sym == #oddSym) {
+        (num_taps + 1) div 2
+    } else { num_taps }
+}
+
+local estimate_cascade_fmax_mhz(part: Kintex7Part, policy: FirPipePolicy, folded: bool) -> int {
+    base = match part { #xc7k70t -> 460, #xc7k160t -> 510, #xc7k325t -> 540, #xc7k410t -> 540 };
+    pen = match policy {
+        #minLatency -> if folded { 215 } else { 160 },
+        #balanced -> if folded { 55 } else { 20 },
+        #maxFmax -> 0,
+    };
+    raw = base - pen;
+    if raw < 120 { 120 } else { raw }
+}
+
+local compute_l1_gain(taps: [int]) -> int = loop i {
+    initial .acc = 0;
+    while i < taps.len;
+    acc' = acc + abs_i(taps[i]);
+}.acc;
+
+local coeffs_fit_b18(taps: [int]) -> bool = loop i {
+    initial .ok = true;
+    while ok && i < taps.len;
+    c = taps[i];
+    ok' = c >= -FIR_SIGN18 && c < FIR_SIGN18;
+}.ok;
+
+local build_slice_inmode(
+    folded: bool,
+    is_center_only: bool,
+    pre_sub: bool,
+    odd_len: bool,
+    areg: int,
+) -> Utf8String {
+    if !folded { if areg == 1 { "00001" } else { "00000" } } else if is_center_only { "00100" } else {
+        a_bit = if odd_len { "1" } else { "0" };
+        if pre_sub { "0110" ++ a_bit } else { "0010" ++ a_bit }
+    }
+}
+
+local build_cascade_slices(
+    taps: [int],
+    sym: FirSymmetry,
+    folded: bool,
+    policy: FirPipePolicy,
+) -> [FirDspSlicePlan] {
+    n = taps.len;
+    k = fir_expected_dsp_count(n, sym, folded);
+    odd_len = n mod 2 == 1;
+    pre_sub = folded && sym == #oddSym;
+    areg = if folded { 2 } else if policy == #maxFmax { 2 } else { 1 };
+    acascreg = if folded { 2 } else { 0 };
+    dreg = if folded { 1 } else { 0 };
+    adreg = if folded && policy == #maxFmax { 1 } else { 0 };
+    mreg = if policy == #minLatency { 0 } else { 1 };
+    loop i {
+        initial .out: [FirDspSlicePlan] = [];
+        while i < k;
+        tap_idx = k - 1 - i;
+        is_center = folded && odd_len && i == 0;
+        inm = build_slice_inmode(folded, is_center, pre_sub, odd_len, areg);
+        opm = if i == 0 { "0000101" } else { "0010101" };
+        sl = FirDspSlicePlan(
+            slice_idx: i,
+            coeff: taps[tap_idx],
+            is_first: i == 0,
+            is_last: i == k - 1,
+            is_center_only: is_center,
+            use_dport: folded,
+            pre_sub: pre_sub && !is_center,
+            areg:,
+            acascreg:,
+            breg: 0,
+            dreg:,
+            adreg:,
+            mreg:,
+            preg: 1,
+            inmode: inm,
+            opmode: opm,
+            alumode: "0000",
+        );
+        out' = out.push(sl);
+    }.out
+}
+
+/// Validates [spec] and maps the FIR kernel onto a cascaded `DSP48E1` `PCIN`/`PCOUT` chain.
+fir_map_systolic_dsp(spec: FirSpec) -> FirCascadePlan | FirMapErr {
+    n = spec.taps.len;
+    if !rtl_valid_ident(spec.inst_name) { #invalidName } else if n == 0 { #emptyTaps } else if n
+        > FIR_MAX_TAPS { #tooManyTaps } else if spec.x_lo > spec.x_hi {
+        #invalidInputBounds
+    } else if !coeffs_fit_b18(spec.taps) { #coeffTooWide } else {
+        sym = fir_detect_symmetry(spec.taps);
+        folded = spec.fold_symmetric && (sym == #evenSym || sym == #oddSym);
+        x_lim = if folded { FIR_SIGN24 } else { FIR_SIGN25 };
+        if spec.x_lo < -x_lim || spec.x_hi >= x_lim { #sampleTooWide } else {
+            l1 = compute_l1_gain(spec.taps);
+            max_x = max2(abs_i(spec.x_lo), abs_i(spec.x_hi));
+            max_out = max_x * l1;
+            if max_out >= FIR_SIGN48 { #accumulatorOverflow } else {
+                slices = build_cascade_slices(spec.taps, sym, folded, spec.policy);
+                lat = match spec.policy { #minLatency -> 2, #balanced -> 3, #maxFmax -> 4 };
+                FirCascadePlan(
+                    inst_name: spec.inst_name,
+                    part: spec.part,
+                    taps: spec.taps,
+                    symmetry: sym,
+                    folded:,
+                    num_taps: n,
+                    num_slices: slices.len,
+                    total_latency: lat,
+                    l1_gain: l1,
+                    max_abs_out: max_out,
+                    est_fmax_mhz: estimate_cascade_fmax_mhz(spec.part, spec.policy, folded),
+                    slices:,
+                )
+            }
+        }
+    }
+}
+
+local zero_slice_regs(k: int) -> [FirSliceRegState] = loop i {
+    initial .out: [FirSliceRegState] = [];
+    while i < k;
+    out' = out.push(FirSliceRegState(a1: 0, a2: 0, d_reg: 0, ad_reg: 0, m_reg: 0, p_reg: 0));
+}.out;
+
+/// Returns the zero-initialized reset state for simulating [plan].
+fir_sim_reset(plan: FirCascadePlan) -> FirSimState = FirSimState(
+    slices: zero_slice_regs(plan.num_slices),
+    p_out: 0,
+    overflow_flag: false,
+    cycle: 0,
+);
+
+/// Advances the cascaded `DSP48E1` FIR chain by one rising clock edge with exact `PCIN`/`PCOUT` and
+/// `ACIN`/`ACOUT` pipeline register semantics.
+fir_sim_step(plan: FirCascadePlan, st: FirSimState, x_in: int, ce: bool, rst: bool) -> FirSimState {
+    if rst {
+        FirSimState(
+            slices: zero_slice_regs(plan.num_slices),
+            p_out: 0,
+            overflow_flag: false,
+            cycle: st.cycle + 1,
+        )
+    } else if !ce {
+        FirSimState(slices: st.slices, p_out: st.p_out, overflow_flag: st.overflow_flag, cycle: st.cycle + 1)
+    } else {
+        x_w = wrap_a25(x_in);
+        odd_len = plan.num_taps mod 2 == 1;
+        res = loop i {
+            initial .next_slices: [FirSliceRegState] = [];
+            initial .any_ovf = false;
+            initial .last_p = 0;
+            while i < plan.num_slices;
+            sl = plan.slices[i];
+            prev = st.slices[i];
+            a_in = if plan.folded && i > 0 { st.slices[i - 1].a2 } else { x_w };
+            a_eff = if plan.folded {
+                if sl.is_center_only { 0 } else if odd_len { prev.a1 } else { prev.a2 }
+            } else if sl.areg == 1 { prev.a1 } else { prev.a2 };
+            ad_comb = if sl.use_dport {
+                if sl.is_center_only { prev.d_reg } else if sl.pre_sub { wrap_a25(prev.d_reg - a_eff) } else {
+                    wrap_a25(prev.d_reg + a_eff)
+                }
+            } else { a_eff };
+            ad_eff = if sl.adreg == 1 { prev.ad_reg } else { ad_comb };
+            m_comb = ad_eff * sl.coeff;
+            m_eff = if sl.mreg == 1 { prev.m_reg } else { m_comb };
+            pcin = if i == 0 { 0 } else { st.slices[i - 1].p_reg };
+            p_raw = pcin + m_eff;
+            ovf = p_raw < -FIR_SIGN48 || p_raw >= FIR_SIGN48;
+            p_w = wrap_p48(p_raw);
+            ns = FirSliceRegState(
+                a1: a_in,
+                a2: if sl.areg == 2 { prev.a1 } else { 0 },
+                d_reg: if sl.dreg == 1 { x_w } else { 0 },
+                ad_reg: if sl.adreg == 1 { ad_comb } else { 0 },
+                m_reg: if sl.mreg == 1 { m_comb } else { 0 },
+                p_reg: p_w,
+            );
+            next_slices' = next_slices.push(ns);
+            any_ovf' = any_ovf || ovf;
+            last_p' = p_w;
+        };
+        FirSimState(
+            slices: res.next_slices,
+            p_out: res.last_p,
+            overflow_flag: res.any_ovf,
+            cycle: st.cycle + 1,
+        )
+    }
+}
+
+/// Simulates [plan] across [samples] with `ce = true, rst = false`, returning the per-cycle output.
+fir_sim_run(plan: FirCascadePlan, samples: [int]) -> [int] = loop i {
+    initial .st = fir_sim_reset(plan);
+    initial .trace: [int] = [];
+    while i < samples.len;
+    ns = fir_sim_step(plan, st, samples[i], true, false);
+    st' = ns;
+    trace' = trace.push(ns.p_out);
+}.trace;
+
+/// Computes the exact direct-form reference FIR convolution `y[n] = sum_k taps[k] * samples[n - k]`.
+fir_reference_convolve(taps: [int], samples: [int]) -> [int] = loop n {
+    initial .out: [int] = [];
+    while n < samples.len;
+    acc = loop k {
+        initial .s = 0;
+        while k < taps.len;
+        term = if n >= k { taps[k] * samples[n - k] } else { 0 };
+        s' = s + term;
+    }.s;
+    out' = out.push(acc);
+}.out;
+
+/// Drives a unit impulse `[1, 0, ...]` through [plan] and extracts the `num_taps` aligned samples.
+fir_impulse_response(plan: FirCascadePlan) -> [int] {
+    total_cycles = plan.total_latency + plan.num_taps + 1;
+    stim = loop i {
+        initial .xs: [int] = [];
+        while i < total_cycles;
+        xs' = xs.push(if i == 0 { 1 } else { 0 });
+    }.xs;
+    tr = fir_sim_run(plan, stim);
+    start = plan.total_latency - 1;
+    loop k {
+        initial .imp: [int] = [];
+        while k < plan.num_taps;
+        imp' = imp.push(tr[start + k]);
+    }.imp
+}
+
+/// Returns `true` iff the simulated impulse response of [plan] equals `plan.taps` with zero pre/post leakage
+/// on all cycles.
+fir_verify_impulse_exact(plan: FirCascadePlan) -> bool {
+    total_cycles = plan.total_latency + plan.num_taps + 2;
+    stim = loop i {
+        initial .xs: [int] = [];
+        while i < total_cycles;
+        xs' = xs.push(if i == 0 { 1 } else { 0 });
+    }.xs;
+    tr = fir_sim_run(plan, stim);
+    start = plan.total_latency - 1;
+    loop t {
+        initial .ok = true;
+        while ok && t < tr.len;
+        expected = if t >= start && t < start + plan.num_taps { plan.taps[t - start] } else { 0 };
+        ok' = tr[t] == expected;
+    }.ok
+}
+
+local emit_slice_verilog(sl: FirDspSlicePlan, folded: bool) -> Utf8String {
+    idx_s = rtl_int_to_str(sl.slice_idx);
+    prev_s = rtl_int_to_str(sl.slice_idx - 1);
+    a_inp_attr = if folded && !sl.is_first { "\"CASCADE\"" } else { "\"DIRECT\"" };
+    use_d_attr = if sl.use_dport { "\"TRUE\"" } else { "\"FALSE\"" };
+    a_port = if folded && !sl.is_first { "30'sd0" } else { "{{5{x_in[24]}}, x_in}" };
+    acin_port = if folded && !sl.is_first { "ac_" ++ prev_s } else { "30'sd0" };
+    pcin_port = if sl.is_first { "48'sd0" } else { "pc_" ++ prev_s };
+    d_port = if sl.use_dport { "x_in" } else { "25'sd0" };
+    b_lit = if sl.coeff < 0 { "-18'sd" ++ rtl_int_to_str(-sl.coeff) } else {
+        "18'sd" ++ rtl_int_to_str(sl.coeff)
+    };
+    lines: [Utf8String] = [
+        "  DSP48E1 #(",
+        "    .A_INPUT(" ++ a_inp_attr ++ "),",
+        "    .AREG(" ++ rtl_int_to_str(sl.areg) ++ "),",
+        "    .ACASCREG(" ++ rtl_int_to_str(sl.acascreg) ++ "),",
+        "    .BREG(" ++ rtl_int_to_str(sl.breg) ++ "),",
+        "    .DREG(" ++ rtl_int_to_str(sl.dreg) ++ "),",
+        "    .ADREG(" ++ rtl_int_to_str(sl.adreg) ++ "),",
+        "    .MREG(" ++ rtl_int_to_str(sl.mreg) ++ "),",
+        "    .PREG(" ++ rtl_int_to_str(sl.preg) ++ "),",
+        "    .USE_DPORT(" ++ use_d_attr ++ "),",
+        "    .USE_MULT(\"MULTIPLY\")",
+        "  ) u_dsp_" ++ idx_s ++ " (",
+        "    .CLK(clk), .CEA1(ce), .CEA2(ce), .CED(ce), .CEAD(ce), .CEM(ce), .CEP(ce),",
+        "    .RSTA(rst), .RSTD(rst), .RSTM(rst), .RSTP(rst),",
+        "    .A(" ++ a_port ++ "), .ACIN(" ++ acin_port ++ "), .ACOUT(ac_" ++ idx_s ++ "),",
+        "    .B(" ++ b_lit ++ "), .D(" ++ d_port ++ "),",
+        "    .INMODE(5'b" ++ sl.inmode ++ "),",
+        "    .OPMODE(7'b" ++ sl.opmode ++ "),",
+        "    .ALUMODE(4'b" ++ sl.alumode ++ "),",
+        "    .PCIN(" ++ pcin_port ++ "), .PCOUT(pc_" ++ idx_s ++ "), .P(p_" ++ idx_s ++ ")",
+        "  );",
+    ];
+    lines.concat("\n")
+}
+
+/// Emits a deterministic Xilinx 7-series UNISIM Verilog-2001 module for the cascaded `DSP48E1` FIR filter
+/// described by [plan].
+fir_emit_verilog(plan: FirCascadePlan) -> Utf8String {
+    header: [Utf8String] = [
+        "module " ++ plan.inst_name ++ " (",
+        "  input wire clk,",
+        "  input wire ce,",
+        "  input wire rst,",
+        "  input wire signed [24:0] x_in,",
+        "  output wire signed [47:0] y_out",
+        ");",
+    ];
+    wires = loop i {
+        initial .ws: [Utf8String] = [];
+        while i < plan.num_slices;
+        s = rtl_int_to_str(i);
+        ws1 = ws.push("  wire [29:0] ac_" ++ s ++ ";");
+        ws2 = ws1.push("  wire [47:0] pc_" ++ s ++ ";");
+        ws' = ws2.push("  wire [47:0] p_" ++ s ++ ";");
+    }.ws;
+    insts = loop i {
+        initial .bs: [Utf8String] = [];
+        while i < plan.num_slices;
+        bs' = bs.push(emit_slice_verilog(plan.slices[i], plan.folded));
+    }.bs;
+    last_s = rtl_int_to_str(plan.num_slices - 1);
+    footer: [Utf8String] = ["  assign y_out = p_" ++ last_s ++ ";", "endmodule"];
+    header.concat("\n")
+        ++ "\n"
+        ++ wires.concat("\n")
+        ++ "\n"
+        ++ insts.concat("\n")
+        ++ "\n"
+        ++ footer.concat("\n")
+}
