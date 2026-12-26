@@ -1,13 +1,14 @@
 //! Pure streaming & batch stdio JSON-RPC servers for `zedc mcp` (newline-delimited) and `zedc lsp`
-//! (`Content-Length`-framed) with persistent workspace session state, atomic `patch_apply` persistence, and
-//! lazy OS file/import preloading (`PortCaps = []`, zero `driver.workspace_loader` / `zir.rc_verify` deps).
+//! (`Content-Length`-framed) with persistent workspace session state, D24 fail-closed disk-conflict guarded
+//! `patch_apply` persistence, D23.1 incremental sibling preloading, D23.2 honest per-file atomic writes, and
+//! D23.3 syntax + semantic/type-checked `patch_apply` (`PortCaps = []`, zero `driver.workspace_loader` /
+//! `zir.rc_verify` deps, zero module-level heap maps).
 
 PortCaps = [];
 
 import diag.text_util.{str_trim};
 import syntax.ast.dot_assign.{SyntaxMode};
 import syntax.format.text_util.{join_balanced};
-import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_raw, jw_field_str, jw_finish, jw_new};
 import zedc.core.text.{parse_uint_dec};
 import zedc.lsp_commands.{LspServer, lsp_handle_message, lsp_server_enable_live_patch, lsp_server_new};
 import zedc.lsp_framing.{
@@ -18,14 +19,9 @@ import zedc.lsp_framing.{
 };
 import zedc.lsp_reflow.{json_rpc_error};
 import zedc.mcp_patch_rpc.{mcp_hash_source_hex};
-import zedc.mcp_schemas.{write_mcp_tool_call_result};
-import zedc.protocol_commands.{
-    McpServerSession,
-    extract_json_id,
-    handle_mcp_request_session,
-    mcp_server_session_new,
-};
+import zedc.protocol_commands.{McpServerSession, mcp_server_session_new};
 import zedc_full.cli_stdio_frame as csf;
+import zedc_full.cli_stdio_rpc_sync as rsync;
 import zedc_full.mcp_install_types.{
     McpCliOutcome,
     McpFsBridge,
@@ -38,8 +34,14 @@ import zedc_full.mcp_install_types.{
 /// Re-exported injectable single-message streaming stdio transport.
 type StdioStream = csf.StdioStream;
 
-/// Protocol defaults, exit codes, preload cap, and JSON-RPC error code constants.
-local RPC_K = { #errCode -> 1, #usageCode -> 2, #lspWidth -> 110, #rpcParseErr -> -32700 };
+/// Plain scalar protocol defaults, exit codes, and JSON-RPC error code constants (zero module-level maps).
+local RPC_ERR_CODE = 1;
+
+local RPC_USAGE_CODE = 2;
+
+local RPC_LSP_WIDTH = 110;
+
+local RPC_PARSE_ERR = -32700;
 
 /// Default JSON-RPC 2.0 `initialize` request used by batch transcript helpers when stdin is empty.
 local DEFAULT_INIT_RPC = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
@@ -67,7 +69,7 @@ local parse_lsp_opts(args: [Utf8String]) -> LspCliOpts {
         initial .once = false;
         initial .dot = true;
         initial .live = false;
-        initial .width = RPC_K[#lspWidth];
+        initial .width = RPC_LSP_WIDTH;
         initial .err = "";
         while i < args.len && err == "";
         tok = args[i];
@@ -132,21 +134,15 @@ local parse_mcp_opts(args: [Utf8String]) -> McpCliOpts {
     McpCliOpts(once: st.once, root: st.root, err: st.err)
 }
 
-/// Serializes a fail-closed MCP `tools/call` error reply preserving the original JSON-RPC `id`.
-local write_persist_err_reply(req: Utf8String, msg: Utf8String) -> Utf8String {
-    w0 = jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0");
-    w1 = match extract_json_id(req) {
-        #idStr(s) -> jw_field_str(w0, "id", s),
-        #idNum(n) -> jw_field_raw(w0, "id", n),
-        #idNull -> jw_field_raw(w0, "id", "null"),
-    };
-    jw_finish(jw_end_obj(write_mcp_tool_call_result(w1, msg, true)))
-}
-
-/// Atomically persists any file modifications produced by `patch_apply` from [s_after.files] to [fs] (staging
-/// all `.zed-tmp` files before committing multi-file batches), updating [hashes_before] or rolling back to
-/// [s_before] on write error.
-local persist_session_writes(
+/// Persists each modified file from [s_after.files] to [fs] via per-file atomic write (`mcp_fs_write`), AFTER
+/// re-reading every pending target file from disk and refusing fail-closed with a conflict diagnostic (ZERO
+/// writes) whenever any file changed externally since the session recorded [hashes_before].
+///
+/// Note on multi-file batches: `patch_apply` modifies at most one file per call. Each file is written
+/// atomically by `mcp_fs_write`; if a later write in a multi-file batch fails, earlier per-file commits are
+/// not transactionally rolled back on disk while the in-memory session rolls back to
+/// `(s_before, hashes_before)`.
+persist_session_writes_checked(
     req: Utf8String,
     s_before: McpServerSession,
     s_after: McpServerSession,
@@ -166,27 +162,15 @@ local persist_session_writes(
         };
     }.acc;
     if pending.len == 0 { (s_after, hashes_before, resp) } else {
-        stage_err = if pending.len > 1 && !fs.stateless_stub {
-            loop i {
-                initial .err = "";
-                while i < pending.len && err == "";
-                (p, new_src) = pending[i];
-                match mcp_fs_write(fs, p ++ ".zed-tmp", str_to_bytes(new_src)) {
-                    #ok -> {},
-                    #err(werr) -> {
-                        err' = "failed to stage patched file `" ++ p ++ "`: " ++ werr;
-                    },
-                };
-            }.err
-        } else { "" };
-        if stage_err != "" { (s_before, hashes_before, write_persist_err_reply(req, stage_err)) } else {
+        conflict = rsync.verify_pending_disk_unchanged(pending, hashes_before, fs);
+        if conflict != "" { (s_before, hashes_before, rsync.write_tool_reply(req, conflict, true)) } else {
             st = loop i {
                 initial .h = hashes_before;
                 initial .err = "";
                 while i < pending.len && err == "";
                 (p, new_src) = pending[i];
                 match mcp_fs_write(fs, p, str_to_bytes(new_src)) {
-                    #ok -> {
+                    #ok -> if !fs.stateless_stub {
                         h' = h.set(p, mcp_hash_source_hex(new_src));
                     },
                     #err(werr) -> {
@@ -194,7 +178,7 @@ local persist_session_writes(
                     },
                 };
             };
-            if st.err != "" { (s_before, hashes_before, write_persist_err_reply(req, st.err)) } else {
+            if st.err != "" { (s_before, hashes_before, rsync.write_tool_reply(req, st.err, true)) } else {
                 (s_after, st.h, resp)
             }
         }
@@ -213,20 +197,29 @@ local seed_disk_hashes(files: Map(Utf8String, Utf8String)) -> Map(Utf8String, Ut
     }.h
 }
 
-/// Executes ONE MCP JSON-RPC line against persistent [sess], [disk_hashes], and [fs]: syncs external disk
-/// edits, preloads imported siblings only for newly added/reloaded files, dispatches, and persists writes.
+/// Executes ONE MCP JSON-RPC line against persistent [sess], [disk_hashes], and [fs]: checks unguarded
+/// `patch_apply` external-edit conflicts, syncs external disk edits, preloads imported siblings ONLY for
+/// newly added/reloaded files, dispatches checked tools, and verifies disk before per-file atomic writes.
 step_mcp_session_line_synced(
     line: Utf8String,
     root_opt: Utf8String | #none,
     fs: McpFsBridge,
     sess: McpServerSession,
     disk_hashes: Map(Utf8String, Utf8String),
-) -> (McpServerSession, Map(Utf8String, Utf8String), Utf8String) {
-    (s0, h0, dirty) = csf.sync_mcp_request_files(line, root_opt, fs, sess, disk_hashes);
-    (s1, h1) = csf.preload_imported_siblings_for(dirty, root_opt, fs, s0, h0);
-    (s2, resp) = handle_mcp_request_session(line, s1);
-    persist_session_writes(line, s1, s2, h1, resp, fs)
-}
+) -> (McpServerSession, Map(Utf8String, Utf8String), Utf8String) = match rsync.sync_mcp_request_files_checked(
+    line,
+    root_opt,
+    fs,
+    sess,
+    disk_hashes,
+) {
+    #syncConflict(msg) -> (sess, disk_hashes, rsync.write_tool_reply(line, msg, true)),
+    #syncOk((s0, h0, dirty)) -> {
+        (s1, h1) = rsync.preload_imported_siblings_for(dirty, root_opt, fs, s0, h0);
+        (s2, resp) = rsync.dispatch_mcp_line_checked(line, s1);
+        persist_session_writes_checked(line, s1, s2, h1, resp, fs)
+    },
+};
 
 /// Executes ONE MCP JSON-RPC line against persistent [sess] and [fs], syncing external disk edits.
 step_mcp_session_line(
@@ -243,7 +236,7 @@ step_mcp_session_line(
 /// immediately after every response and threading persistent session & workspace documents across requests.
 run_mcp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> McpCliOutcome {
     opts = parse_mcp_opts(args);
-    if opts.err != "" { mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n") } else {
+    if opts.err != "" { mcp_cli_fail(RPC_USAGE_CODE, opts.err ++ "\n") } else {
         root_opt: Utf8String | #none = if opts.root != "" then opts.root else #none;
         write_fn = io.write_stdout;
         flush_fn = io.flush_stdout;
@@ -258,7 +251,7 @@ run_mcp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> Mc
                     done' = true;
                 },
                 #err(msg) -> {
-                    err_resp = json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg);
+                    err_resp = json_rpc_error(#rpcNull, RPC_PARSE_ERR, msg);
                     _ = write_fn(err_resp ++ "\n");
                     _ = flush_fn();
                     err' = "error: " ++ msg ++ "\n";
@@ -281,7 +274,7 @@ run_mcp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> Mc
                 },
             };
         };
-        if st.err != "" then mcp_cli_fail(RPC_K[#errCode], st.err) else mcp_cli_ok("")
+        if st.err != "" then mcp_cli_fail(RPC_ERR_CODE, st.err) else mcp_cli_ok("")
     }
 }
 
@@ -297,7 +290,7 @@ local lsp_frame_outcome(clean: bool, out_txt: Utf8String) -> McpCliOutcome = if 
     mcp_cli_ok(out_txt)
 } else {
     McpCliOutcome(
-        exit_code: RPC_K[#errCode],
+        exit_code: RPC_ERR_CODE,
         stdout: out_txt,
         stderr: "error: malformed LSP JSON-RPC frame\n",
         artifact_bytes: [],
@@ -308,7 +301,7 @@ local lsp_frame_outcome(clean: bool, out_txt: Utf8String) -> McpCliOutcome = if 
 /// immediately after every response and threading persistent [LspServer] state across requests.
 run_lsp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> McpCliOutcome {
     opts = parse_lsp_opts(args);
-    if opts.err != "" { mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n") } else {
+    if opts.err != "" { mcp_cli_fail(RPC_USAGE_CODE, opts.err ++ "\n") } else {
         write_fn = io.write_stdout;
         flush_fn = io.flush_stdout;
         st = loop {
@@ -321,7 +314,7 @@ run_lsp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> Mc
                     done' = true;
                 },
                 #err(msg) -> {
-                    _ = write_fn(write_lsp_frame_bytes(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg)));
+                    _ = write_fn(write_lsp_frame_bytes(json_rpc_error(#rpcNull, RPC_PARSE_ERR, msg)));
                     _ = flush_fn();
                     clean' = false;
                     done' = true;
@@ -378,7 +371,7 @@ run_mcp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int])
     [Utf8String],
 ) {
     opts = parse_mcp_opts(args);
-    if opts.err != "" { (mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n"), []) } else {
+    if opts.err != "" { (mcp_cli_fail(RPC_USAGE_CODE, opts.err ++ "\n"), []) } else {
         root_opt: Utf8String | #none = if opts.root != "" then opts.root else #none;
         raw_bs = ints_to_bytes(input_bytes);
         st = loop {
@@ -394,7 +387,7 @@ run_mcp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int])
                     done' = true;
                 },
                 #err(msg) -> {
-                    flushed*.push(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg) ++ "\n");
+                    flushed*.push(json_rpc_error(#rpcNull, RPC_PARSE_ERR, msg) ++ "\n");
                     err' = "error: " ++ msg ++ "\n";
                     done' = true;
                 },
@@ -415,7 +408,7 @@ run_mcp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int])
                 },
             };
         };
-        out = if st.err != "" then mcp_cli_fail(RPC_K[#errCode], st.err) else mcp_cli_ok(
+        out = if st.err != "" then mcp_cli_fail(RPC_ERR_CODE, st.err) else mcp_cli_ok(
             join_balanced(st.flushed),
         );
         (out, st.flushed)
@@ -429,7 +422,7 @@ run_lsp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int])
     [Utf8String],
 ) {
     opts = parse_lsp_opts(args);
-    if opts.err != "" { (mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n"), []) } else {
+    if opts.err != "" { (mcp_cli_fail(RPC_USAGE_CODE, opts.err ++ "\n"), []) } else {
         raw_bs = ints_to_bytes(input_bytes);
         st = loop {
             initial .off = 0;
@@ -443,7 +436,7 @@ run_lsp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int])
                     done' = true;
                 },
                 #err(msg) -> {
-                    flushed*.push(write_lsp_frame_bytes(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg)));
+                    flushed*.push(write_lsp_frame_bytes(json_rpc_error(#rpcNull, RPC_PARSE_ERR, msg)));
                     clean' = false;
                     done' = true;
                 },

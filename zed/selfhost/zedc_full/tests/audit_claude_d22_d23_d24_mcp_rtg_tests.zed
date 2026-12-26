@@ -1,0 +1,437 @@
+//! Red-Then-Green native verification suite for Claude audit D24 (HIGH), D22 (MEDIUM), and D23 (LOW)
+//! (`PortCaps = []`, zero module-level heap maps):
+//! - D24 HIGH: On-disk BLAKE3 hash tracking, external-edit reload across `dev`/`patch_apply`, fail-closed
+//!   conflict refusal on unguarded `patch_apply` after external edit, and pre-write disk re-read TOCTOU
+//!   conflict refusal with zero disk writes and session rollback.
+//! - D22 MEDIUM: Every valid YAML/TOML row from D22 (apostrophes in plain scalars, unindented sequence items
+//!   under a key, `|`/`>` block scalar indent+chomp+comment, multiline quoted YAML strings, `}`/`]` as plain
+//!   text outside flow collections, TOML `"""a""""` / `"""a"""""`) accepted while invalid TOML (`a = = 3`,
+//!   6-quote run, missing value) and corrupt YAML fail closed.
+//! - D23 LOW: Incremental sibling preloading skips `ping` and unchanged files (trap-file proof); honest
+//!   per-file atomic write with rollback on error; checked `patch_apply` feeds real diagnostics to
+//!   `repair_index` and rejects edits introducing `E_TYPE_MISMATCH` / `E_RES_UNRESOLVED` fail-closed.
+
+PortCaps = [];
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+import zedc.core.text.{str_contains};
+import zedc.lsp_json_lex.{json_as_arr, json_as_str, json_get};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.mcp_patch_rpc.{mcp_hash_source_hex};
+import zedc.protocol_commands.{McpServerSession, mcp_server_session_new, mcp_server_session_put_file};
+import zedc_full.cli_stdio_rpc.{
+    persist_session_writes_checked,
+    step_mcp_session_line,
+    step_mcp_session_line_synced,
+};
+import zedc_full.mcp_install_ops.{upsert_for_fmt};
+import zedc_full.mcp_install_types.{McpFsBridge, mcp_fs_with_writer, str_to_bytes};
+import zedc_full.mcp_install_validate.{validate_toml_config, validate_yaml_config};
+import zedc_full.mcp_patch_check.{collect_patch_check_diags};
+
+/// Extracts `result.content[0].text` from a JSON-RPC 2.0 MCP `tools/call` response.
+local extract_tool_text(resp_json: Utf8String) -> Utf8String = match parse_json(resp_json) {
+    #err(_) -> "",
+    #ok(doc) -> match json_get(doc, doc.root, "result") {
+        #none -> "",
+        rid -> match json_get(doc, rid, "content") {
+            #none -> "",
+            cid -> match json_as_arr(doc, cid) {
+                #none -> "",
+                items -> if items.len == 0 { "" } else {
+                    match json_get(doc, items[0], "text") {
+                        #none -> "",
+                        tid -> json_as_str(doc, tid) else #none -> @sentinel "",
+                    }
+                },
+            },
+        },
+    },
+};
+
+/// Builds a JSON-RPC `tools/call` request with integer [id], [tool], and raw JSON [args_obj].
+local mk_tool_req(id: int, tool: Utf8String, args_obj: Utf8String) -> Utf8String = "{\"jsonrpc\":\"2.0\","
+    ++ "\"id\":"
+    ++ diag_int_dec(id)
+    ++ ",\"method\":\"tools/call\",\"params\":{\"name\":"
+    ++ json_quote_str(tool)
+    ++ ",\"arguments\":"
+    ++ args_obj
+    ++ "}}";
+
+/// Builds a `patch_apply` request for [file] with optional [hash_s] (`""` omits `expect_hash`) and [body].
+local mk_patch(id: int, file: Utf8String, hash_s: Utf8String, body: Utf8String) -> Utf8String {
+    hpart = if hash_s == "" then "" else ",\"expect_hash\":" ++ json_quote_str(hash_s);
+    mk_tool_req(id, "patch_apply", "{\"file\":" ++ json_quote_str(file) ++ hpart ++ "," ++ body ++ "}")
+}
+
+/// Checks byte-for-byte equality of two `[int]` byte buffers.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = a[i] == b[i];
+    }.ok;
+
+/// Constructs a verifying (`stateless_stub: false`) `McpFsBridge` over [files] with [writer].
+local mk_fs(
+    files: Map(Utf8String, Utf8String),
+    writer: (Utf8String, [int]) -> #ok | #err(Utf8String),
+) -> McpFsBridge = McpFsBridge(
+    read_utf8: p -> match files.get(p) { #notFound -> #err("not found: " ++ p), s -> #ok(s) },
+    exists: p -> files.contains(p),
+    write_bin: writer,
+    stateless_stub: false,
+);
+
+/// Writer that always rejects writes to prove zero disk mutations occur.
+local deny_wr(_p: Utf8String, _bs: [int]) -> #ok | #err(Utf8String) = #err("FORBIDDEN_WRITE");
+
+/// Runs one synced MCP request against a fresh `/ws` session.
+local step_fresh(req: Utf8String, fs: McpFsBridge) -> (
+    McpServerSession,
+    Map(Utf8String, Utf8String),
+    Utf8String,
+) = step_mcp_session_line_synced(req, "/ws", fs, mcp_server_session_new("/ws", Map()), Map());
+
+/// D24 HIGH (part 1): Exact 5-step audit workflow through both `step_mcp_session_line_synced` and 4-arg
+/// `step_mcp_session_line` (including `mcp_fs_with_writer`), preserving external edits in steps 3..5.
+local test_d24_five_step_and_step_line() -> int {
+    src_f = "f(x: int) -> int = x + 1;\n";
+    src_fg = src_f ++ "g(y: int) -> int = y * 2;\n";
+    src_f2g = "f(x: int) -> int = x + 2;\n\ng(y: int) -> int = y * 2;\n";
+    if src_f.byte_len != 26 || src_fg.byte_len != 52 {
+        return 1;
+    };
+    h_fg = mcp_hash_source_hex(src_fg);
+    dev_req = mk_tool_req(1, "dev", "{\"file\":\"app.zed\"}");
+    ed = "\"edits\":[{\"start\":23,\"end\":24,\"replacement\":\"2\"}]";
+    patch_no_hash = mk_patch(2, "app.zed", "", ed);
+    patch_with_hash = mk_patch(3, "app.zed", h_fg, ed);
+    exp_bs = str_to_bytes(src_f2g);
+    wr_chk = (p: Utf8String, bs: [int]) -> if p == "/ws/app.zed" && bytes_eq(bs, exp_bs) { #ok } else {
+        #err("BAD_WRITE:" ++ p)
+    };
+    fs1 = mk_fs(Map().set("/ws/app.zed", src_f), deny_wr);
+    fs2_ro = mk_fs(Map().set("/ws/app.zed", src_fg), deny_wr);
+    fs2_wr = mk_fs(Map().set("/ws/app.zed", src_fg), wr_chk);
+
+    // Step 1: `dev` reads 26-byte `f` only; Step 2-3: external `g` appended, `dev` lists `f` and `g`.
+    (s1, h1, r1) = step_fresh(dev_req, fs1);
+    t1 = extract_tool_text(r1);
+    if !str_contains(t1, "\"name\":\"f\"") || str_contains(t1, "\"name\":\"g\"") {
+        return 2;
+    };
+    (s2, h2, r2) = step_mcp_session_line_synced(dev_req, "/ws", fs2_ro, s1, h1);
+    t2 = extract_tool_text(r2);
+    if !str_contains(t2, "\"name\":\"f\"") || !str_contains(t2, "\"name\":\"g\"") {
+        return 3;
+    };
+
+    // Step 4: `patch_apply` without hash after step 3 writes `f' + g` (preserving `g`).
+    (s3, _h3, r3) = step_mcp_session_line_synced(patch_no_hash, "/ws", fs2_wr, s2, h2);
+    if !str_contains(extract_tool_text(r3), "\"applied\":true")
+        || !str_contains(s3.files.get("/ws/app.zed") else #notFound -> @sentinel "", "g(y: int)") {
+        return 4;
+    };
+
+    // Step 5: `patch_apply` with disk `expect_hash` from stale `s1` reloads disk & preserves `g`.
+    (s4, _h4, r4) = step_mcp_session_line_synced(patch_with_hash, "/ws", fs2_wr, s1, h1);
+    if !str_contains(extract_tool_text(r4), "\"applied\":true")
+        || !str_contains(s4.files.get("/ws/app.zed") else #notFound -> @sentinel "", "g(y: int)") {
+        return 5;
+    };
+
+    // Exact 4-arg `step_mcp_session_line` with `mcp_fs_with_writer` also passes steps 1..5!
+    st_fs1 = mcp_fs_with_writer(Map().set("/ws/app.zed", src_f), deny_wr);
+    st_fs2 = mcp_fs_with_writer(Map().set("/ws/app.zed", src_fg), wr_chk);
+    (a1, _) = step_mcp_session_line(dev_req, "/ws", st_fs1, mcp_server_session_new("/ws", Map()));
+    (a2, ra2) = step_mcp_session_line(dev_req, "/ws", st_fs2, a1);
+    (_, ra3) = step_mcp_session_line(patch_no_hash, "/ws", st_fs2, a2);
+    (_, ra4) = step_mcp_session_line(patch_with_hash, "/ws", st_fs2, a1);
+    if !str_contains(extract_tool_text(ra2), "\"name\":\"g\"")
+        || !str_contains(extract_tool_text(ra3), "\"applied\":true")
+        || !str_contains(extract_tool_text(ra4), "\"applied\":true") {
+        return 6;
+    };
+    0
+}
+
+/// D24 HIGH (part 2): Fail-closed conflict refusal with ZERO writes on (a) unguarded `patch_apply` after
+/// external disk edit, (b) stale `expect_hash`, (c) mid-request TOCTOU disk change immediately before write,
+/// and (d) file vanishing on disk immediately before write.
+local test_d24_fail_closed_conflicts() -> int {
+    src_f = "f(x: int) -> int = x + 1;\n";
+    src_f2 = "f(x: int) -> int = x + 2;\n";
+    src_fg = src_f ++ "g(y: int) -> int = y * 2;\n";
+    h_f = mcp_hash_source_hex(src_f);
+    ed = "\"edits\":[{\"start\":23,\"end\":24,\"replacement\":\"2\"}]";
+    patch_no_hash = mk_patch(11, "app.zed", "", ed);
+    patch_stale = mk_patch(12, "app.zed", h_f, ed);
+    fs1 = mk_fs(Map().set("/ws/app.zed", src_f), deny_wr);
+    fs2 = mk_fs(Map().set("/ws/app.zed", src_fg), deny_wr);
+    (s1, h1, _) = step_fresh(mk_tool_req(10, "dev", "{\"file\":\"app.zed\"}"), fs1);
+
+    // (a) Direct unguarded `patch_apply` (no hash, no intervening `dev`) after external edit -> CONFLICT!
+    (sc, hc, rc) = step_mcp_session_line_synced(patch_no_hash, "/ws", fs2, s1, h1);
+    if !str_contains(rc, "\"isError\":true")
+        || !str_contains(rc, "file changed on disk")
+        || str_contains(rc, "FORBIDDEN_WRITE")
+        || (sc.files.get("/ws/app.zed") else #notFound -> @sentinel "") != src_f
+        || (hc.get("/ws/app.zed") else #notFound -> @sentinel "") != h_f {
+        return 1;
+    };
+
+    // (b) Stale `expect_hash` -> rejected fail-closed with zero writes!
+    (_, _, rs) = step_mcp_session_line_synced(patch_stale, "/ws", fs2, s1, h1);
+    if !str_contains(rs, "\"isError\":true")
+        || !str_contains(rs, "stale buffer hash")
+        || str_contains(rs, "FORBIDDEN_WRITE") {
+        return 2;
+    };
+
+    // (c) Mid-request TOCTOU race: `persist_session_writes_checked` re-reads disk immediately before write!
+    s_patched = mcp_server_session_put_file(s1, "/ws/app.zed", src_f2);
+    (s_rb, h_rb, r_tc) = persist_session_writes_checked(patch_no_hash, s1, s_patched, h1, "{\"ok\":1}", fs2);
+    if !str_contains(r_tc, "\"isError\":true")
+        || !str_contains(r_tc, "file changed on disk")
+        || str_contains(r_tc, "FORBIDDEN_WRITE")
+        || (s_rb.files.get("/ws/app.zed") else #notFound -> @sentinel "") != src_f
+        || (h_rb.get("/ws/app.zed") else #notFound -> @sentinel "") != h_f {
+        return 3;
+    };
+
+    // (d) File deleted externally immediately before write -> fail-closed conflict, zero writes!
+    (_, _, r_g) = persist_session_writes_checked(
+        patch_no_hash,
+        s1,
+        s_patched,
+        h1,
+        "{\"ok\":1}",
+        mk_fs(Map(), deny_wr),
+    );
+    if !str_contains(r_g, "\"isError\":true")
+        || !str_contains(r_g, "file changed on disk")
+        || str_contains(r_g, "FORBIDDEN_WRITE") {
+        return 4;
+    };
+    0
+}
+
+/// D22 MEDIUM (YAML): Proves all 6 valid YAML rows from D22, Goose upsert round-trip, and negative controls.
+local test_d22_yaml_all_rows() -> int {
+    r1 = "instructions: don't edit generated files\n";
+    r2 = "args:\n- --root\n";
+    r3 = "k: |2\n  don't parse apostrophes here\n";
+    r3b = "user's_k: >2- # chomp + indent + comment\n  don't break 'quotes'\n";
+    r4 = "k: | # note\n  don't parse apostrophes here\n";
+    r5_dq = "msg: \"hello\n  still \\\"quoted\\\" world\"\n";
+    r5_sq = "msg: 'hello\n  don''t break'\n";
+    r6 = "fmt: a } b\nfmt2: a ] b\nfmt3: a { b\nfmt4: a [ b\n";
+    if !(validate_yaml_config(r1, false) is #ok)
+        || !(validate_yaml_config(r2, false) is #ok)
+        || !(validate_yaml_config(r3, false) is #ok)
+        || !(validate_yaml_config(r3b, false) is #ok)
+        || !(validate_yaml_config(r4, false) is #ok)
+        || !(validate_yaml_config(r5_dq, false) is #ok)
+        || !(validate_yaml_config(r5_sq, false) is #ok)
+        || !(validate_yaml_config(r6, false) is #ok) {
+        return 1;
+    };
+    comb = r1 ++ r2 ++ r3 ++ r4 ++ r5_dq ++ "fmt: a } b\nextensions:\n  other:\n    enabled: true\n";
+    match upsert_for_fmt(comb, true, #yamlGoose, "zedc", "/ws") {
+        #err(_) -> {
+            return 2;
+        },
+        #ok((out_y, chg_y)) -> if !chg_y
+            || !str_contains(out_y, "instructions: don't edit generated files")
+            || !str_contains(out_y, "- --root")
+            || !str_contains(out_y, "fmt: a } b")
+            || !str_contains(out_y, "  zed:") {
+            return 3;
+        },
+    };
+    if !(validate_yaml_config("name: \"unterminated\n", false) is #err(_))
+        || !(validate_yaml_config("name: \"line1\n  still open\n", false) is #err(_))
+        || !(validate_yaml_config("name: 'unterminated\n", false) is #err(_))
+        || !(validate_yaml_config("\tbad: 1\n", false) is #err(_))
+        || !(validate_yaml_config("fmt: [1, 2}\n", false) is #err(_))
+        || !(validate_yaml_config("fmt: {a: 1]\n", false) is #err(_))
+        || !(validate_yaml_config("fmt: {a: 1\n", false) is #err(_))
+        || !(validate_yaml_config("garbage_no_colon\n", false) is #err(_))
+        || !(validate_yaml_config("- orphan_without_key\n", false) is #err(_)) {
+        return 4;
+    };
+    0
+}
+
+/// D22 MEDIUM (TOML): Proves valid Row 7 (`"""a""""`, 5-quote, literal), invalid Row 8 (`a = = 3`), Codex
+/// upsert round-trip, and extra TOML negative/positive controls.
+local test_d22_toml_all_rows() -> int {
+    toml_r7 = "s = \"\"\"a\"\"\"\"\n";
+    toml_r7b = "s = \"\"\"a\"\"\"\"\"\nl = '''a''''\nl2 = '''a'''''\n";
+    toml_eq_ok = "\"a=b\" = 3\na = { b = 1, c = \"=\" }\nx = 1 # y = 2\n";
+    if !(validate_toml_config(toml_r7) is #ok)
+        || !(validate_toml_config(toml_r7b) is #ok)
+        || !(validate_toml_config(toml_eq_ok) is #ok) {
+        return 1;
+    };
+    match upsert_for_fmt(toml_r7 ++ "[model]\nname = \"gpt-5\"\n", true, #tomlCodex, "zedc", "/ws") {
+        #err(_) -> {
+            return 2;
+        },
+        #ok((out_t, chg_t)) -> if !chg_t
+            || !str_contains(out_t, "s = \"\"\"a\"\"\"\"")
+            || !str_contains(out_t, "[mcp_servers.zed]") {
+            return 3;
+        },
+    };
+    if !(validate_toml_config("a = = 3\n") is #err(_))
+        || !(validate_toml_config("a = { b = = 3 }\n") is #err(_))
+        || !(validate_toml_config("a = 1 = 2\n") is #err(_))
+        || !(validate_toml_config("a = \n") is #err(_))
+        || !(validate_toml_config("s = \"\"\"a\"\"\"\"\"\"\n") is #err(_))
+        || !(validate_toml_config("[a = b]\n") is #err(_))
+        || !(validate_toml_config("[broken\n") is #err(_))
+        || !(validate_toml_config("x = \"unterminated\n") is #err(_))
+        || !(upsert_for_fmt("a = = 3\n", true, #tomlCodex, "zedc", "/ws") is #err(_)) {
+        return 4;
+    };
+    0
+}
+
+/// D23 LOW (part 1 & 2): Trap-file proof that `ping` and unchanged requests NEVER re-scan existing files'
+/// missing imports, while adding a new file scans ONLY that new file; write failure rolls back cleanly.
+local test_d23_incremental_preload_and_rollback() -> int {
+    main_src = "import missing_sib.{foo};\nf() -> int = 1;\n";
+    b_src = "import sib_b.{bar};\ng() -> int = bar();\n";
+    sib_b_src = "bar() -> int = 42;\n";
+    trap_src = "trap_fn() -> int = 999;\n";
+    dev_main = mk_tool_req(20, "dev", "{\"file\":\"main.zed\"}");
+    dev_b = mk_tool_req(23, "dev", "{\"file\":\"b.zed\"}");
+    ping = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"ping\",\"params\":{}}";
+
+    (s1, h1, _) = step_fresh(dev_main, mk_fs(Map().set("/ws/main.zed", main_src), deny_wr));
+    if !s1.files.contains("/ws/main.zed") || s1.files.contains("/ws/missing_sib.zed") {
+        return 1;
+    };
+    fs_trap = mk_fs(
+        Map()
+            .set("/ws/main.zed", main_src)
+            .set("/ws/b.zed", b_src)
+            .set("/ws/sib_b.zed", sib_b_src)
+            .set("/ws/missing_sib.zed", trap_src),
+        deny_wr,
+    );
+    (s2, h2, r_ping) = step_mcp_session_line_synced(ping, "/ws", fs_trap, s1, h1);
+    if !str_contains(r_ping, "\"result\":{}") || s2.files.contains("/ws/missing_sib.zed") {
+        return 2;
+    };
+    (s3, h3, _) = step_mcp_session_line_synced(dev_main, "/ws", fs_trap, s2, h2);
+    if s3.files.contains("/ws/missing_sib.zed") {
+        return 3;
+    };
+    (s4, _h4, _) = step_mcp_session_line_synced(dev_b, "/ws", fs_trap, s3, h3);
+    if !s4.files.contains("/ws/b.zed")
+        || !s4.files.contains("/ws/sib_b.zed")
+        || s4.files.contains("/ws/missing_sib.zed") {
+        return 4;
+    };
+    s_mod = mcp_server_session_put_file(s1, "/ws/main.zed", "f() -> int = 2;\n");
+    fs_enospc = mk_fs(Map().set("/ws/main.zed", main_src), (_p, _bs) -> #err("ENOSPC"));
+    (s_rb, _h_rb, r_wf) = persist_session_writes_checked(
+        mk_tool_req(24, "patch_apply", "{\"file\":\"main.zed\"}"),
+        s1,
+        s_mod,
+        h1,
+        "{\"ok\":1}",
+        fs_enospc,
+    );
+    if !str_contains(r_wf, "\"isError\":true")
+        || !str_contains(r_wf, "ENOSPC")
+        || (s_rb.files.get("/ws/main.zed") else #notFound -> @sentinel "") != main_src {
+        return 5;
+    };
+    0
+}
+
+/// D23 LOW (part 3): Checked `patch_apply` feeds real diagnostics into `repair_index`, rejects edits
+/// introducing `E_TYPE_MISMATCH` / `E_RES_UNRESOLVED` fail-closed, emits real `DiagDoc` JSON on `force`, and
+/// accepts valid generic functions without false positives.
+local test_d23_patch_apply_diags_and_typecheck() -> int {
+    bad_mod = "f(a: int, b: int) -> int = a % b;\n";
+    rep_req = mk_patch(
+        30,
+        "fix.zed",
+        mcp_hash_source_hex(bad_mod),
+        "\"repair_index\":0,\"max_safety\":\"behavior_preserving\",\"edits\":[]",
+    );
+    (sr, _, rr) = step_fresh(rep_req, mk_fs(Map().set("/ws/fix.zed", bad_mod), (_p, _bs) -> #ok));
+    tr = extract_tool_text(rr);
+    fixed = sr.files.get("/ws/fix.zed") else #notFound -> @sentinel "";
+    if !str_contains(tr, "\"applied\":true")
+        || !str_contains(tr, "\"after_errors\":0")
+        || str_contains(fixed, "%")
+        || !str_contains(fixed, "a mod b") {
+        return 1;
+    };
+    good_src = "f(x: int) -> int = x + 1;\n";
+    h_good = mcp_hash_source_hex(good_src);
+    fs_good = mk_fs(Map().set("/ws/t.zed", good_src), deny_wr);
+    bad_ty_ed = "\"edits\":[{\"start\":19,\"end\":24,\"replacement\":\"\\\"bad\\\"\"}]";
+    (_, _, r_ty) = step_fresh(mk_patch(31, "t.zed", h_good, bad_ty_ed), fs_good);
+    if !str_contains(r_ty, "\"isError\":true")
+        || !str_contains(r_ty, "E_TYPE_MISMATCH")
+        || str_contains(r_ty, "FORBIDDEN_WRITE") {
+        return 2;
+    };
+    unres_ed = "\"edits\":[{\"start\":5,\"end\":8,\"replacement\":\"NoSuchType\"}]";
+    (_, _, r_un) = step_fresh(mk_patch(32, "t.zed", h_good, unres_ed), fs_good);
+    if !str_contains(r_un, "\"isError\":true")
+        || !str_contains(r_un, "E_RES_UNRESOLVED")
+        || str_contains(r_un, "FORBIDDEN_WRITE") {
+        return 3;
+    };
+    force_body = "\"dry_run\":true,\"force\":true," ++ bad_ty_ed;
+    (_, _, r_fc) = step_fresh(mk_patch(33, "t.zed", h_good, force_body), fs_good);
+    t_fc = extract_tool_text(r_fc);
+    if !str_contains(t_fc, "\"applied\":true")
+        || !str_contains(t_fc, "\"after_errors\":1")
+        || !str_contains(t_fc, "E_TYPE_MISMATCH") {
+        return 4;
+    };
+    (g_ds, _) = collect_patch_check_diags("struct Box(T) { val: T }\n", #dotAssign);
+    if g_ds.len != 0 {
+        return 5;
+    };
+    0
+}
+
+/// Native test runner returning `0` on full pass under both normal and strict zero-leak runtime modes.
+main() -> int {
+    r1 = test_d24_five_step_and_step_line();
+    if r1 != 0 {
+        return 10 + r1;
+    };
+    r2 = test_d24_fail_closed_conflicts();
+    if r2 != 0 {
+        return 20 + r2;
+    };
+    r3 = test_d22_yaml_all_rows();
+    if r3 != 0 {
+        return 30 + r3;
+    };
+    r4 = test_d22_toml_all_rows();
+    if r4 != 0 {
+        return 40 + r4;
+    };
+    r5 = test_d23_incremental_preload_and_rollback();
+    if r5 != 0 {
+        return 50 + r5;
+    };
+    r6 = test_d23_patch_apply_diags_and_typecheck();
+    if r6 != 0 {
+        return 60 + r6;
+    };
+    0
+}

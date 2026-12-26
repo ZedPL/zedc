@@ -1,0 +1,422 @@
+//! D24 fail-closed disk-sync conflict detection and D23.1 incremental imported-sibling preloading for
+//! `zedc mcp` stdio sessions (`PortCaps = []`, zero module-level heap maps).
+
+PortCaps = [];
+
+import diag.text_util.{str_trim};
+import syntax.format.text_util.{str_starts_with};
+import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_raw, jw_field_str, jw_finish, jw_new};
+import zedc.core.text.{path_parent};
+import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get, json_is_obj, json_node};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.lsp_workspace.{extract_import_module_paths, file_uri_to_path};
+import zedc.mcp_patch_rpc.{confine_mcp_virtual_path, mcp_hash_source_hex};
+import zedc.mcp_schemas.{write_mcp_tool_call_result};
+import zedc.protocol_commands.{
+    McpServerSession,
+    extract_json_id,
+    handle_mcp_request_session,
+    mcp_server_session_put_file,
+};
+import zedc_full.mcp_install_types.{McpFsBridge, mcp_fs_read};
+import zedc_full.mcp_patch_check.{handle_mcp_patch_apply_checked};
+
+/// Maximum number of newly added or reloaded files scanned for imported siblings in one request.
+local MAX_PRELOAD_FILES = 32;
+
+/// Outcome of synchronizing an incoming MCP request against disk before tool dispatch.
+type SyncReqResult = #syncOk((McpServerSession, Map(Utf8String, Utf8String), [Utf8String]))
+    | #syncConflict(Utf8String);
+
+/// Normalizes a raw file path or `file://` URI and confines it inside [root_opt].
+local confine_req_path(root_opt: Utf8String | #none, raw_path: Utf8String) -> #ok(Utf8String)
+    | #err(Utf8String) {
+    clean_p = if str_starts_with(raw_path, "file://") {
+        file_uri_to_path(raw_path) else #none -> @sentinel raw_path
+    } else { raw_path };
+    confine_mcp_virtual_path(root_opt, clean_p)
+}
+
+/// Checks whether an unguarded `patch_apply` request (no `expect_hash`, no inline `source`) targets a file
+/// already loaded in [sess] whose on-disk hash changed externally since the session read it.
+local check_unguarded_patch_conflict(
+    doc: JsonDoc,
+    aid: int,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> Utf8String {
+    has_hash = match json_get(doc, aid, "expect_hash") {
+        #none -> false,
+        hid -> match json_as_str(doc, hid) { #none -> false, s -> str_trim(s).byte_len > 0 },
+    };
+    has_src = match json_get(doc, aid, "source") {
+        #none -> false,
+        sid -> json_as_str(doc, sid) is not #none,
+    };
+    if has_hash || has_src { "" } else {
+        match json_get(doc, aid, "file") {
+            #none -> "",
+            fid -> match json_as_str(doc, fid) {
+                #none -> "",
+                raw_f -> match confine_req_path(root_opt, raw_f) {
+                    #err(_) -> "",
+                    #ok(cf) -> match sess.files.get(cf) {
+                        #notFound -> "",
+                        old_src -> {
+                            prev_h = hashes.get(cf) else #notFound -> @sentinel mcp_hash_source_hex(old_src);
+                            match mcp_fs_read(fs, cf) {
+                                #ok(disk_now) -> {
+                                    cur_h = mcp_hash_source_hex(disk_now);
+                                    if cur_h != prev_h {
+                                        "conflict: file changed on disk for `"
+                                            ++ cf
+                                            ++ "` (expected "
+                                            ++ prev_h
+                                            ++ ", actual "
+                                            ++ cur_h
+                                            ++ "); re-read file or supply current `expect_hash`"
+                                    } else { "" }
+                                },
+                                #err(rerr) -> if fs.stateless_stub { "" } else {
+                                    "conflict: file changed on disk (unreadable) for `" ++ cf ++ "`: " ++ rerr
+                                },
+                            }
+                        },
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Re-reads all loaded session files from [fs] and reloads any file whose disk BLAKE3 hash differs from the
+/// last recorded disk hash in [hashes], returning `(next_sess, next_hashes, reloaded_paths)`.
+local sync_existing_session_files(
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) {
+    ks = sess.files.keys();
+    st = loop i {
+        initial .s = sess;
+        initial .h = hashes;
+        initial .dirty: [Utf8String] = [];
+        while i < ks.len;
+        p = ks[i];
+        match mcp_fs_read(fs, p) {
+            #err(_) -> {},
+            #ok(disk_src) -> {
+                dh = mcp_hash_source_hex(disk_src);
+                prev_h = h.get(p);
+                changed = match prev_h {
+                    #notFound -> (s.files.get(p) else #notFound -> @sentinel "") != disk_src,
+                    lh -> lh != dh,
+                };
+                if changed {
+                    s' = mcp_server_session_put_file(s, p, disk_src);
+                    h' = h.set(p, dh);
+                    dirty*.push(p);
+                } else if prev_h is #notFound {
+                    h' = h.set(p, dh);
+                };
+            },
+        };
+    };
+    (st.s, st.h, st.dirty)
+}
+
+/// Lazily loads confined virtual path [raw_path] into [sess] when absent, recording its disk BLAKE3 hash.
+local sync_one_mcp_file(
+    raw_path: Utf8String,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+    dirty: [Utf8String],
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) = match confine_req_path(
+    root_opt,
+    raw_path,
+) {
+    #err(_) -> (sess, hashes, dirty),
+    #ok(cf) -> if sess.files.contains(cf) { (sess, hashes, dirty) } else {
+        rd = match mcp_fs_read(fs, cf) {
+            #ok(src) -> #ok(src),
+            #err(_) -> if root_opt is #none && raw_path != cf { mcp_fs_read(fs, raw_path) } else { #err("") },
+        };
+        match rd {
+            #err(_) -> (sess, hashes, dirty),
+            #ok(src) -> (
+                mcp_server_session_put_file(sess, cf, src),
+                hashes.set(cf, mcp_hash_source_hex(src)),
+                dirty.push(cf),
+            ),
+        }
+    },
+};
+
+/// Loads `file` (when no transient `content` override) and `files` entries from `arguments` [aid].
+local sync_mcp_args_files(
+    doc: JsonDoc,
+    aid: int,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    s0: McpServerSession,
+    h0: Map(Utf8String, Utf8String),
+    d0: [Utf8String],
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) {
+    has_ov = match json_get(doc, aid, "content") {
+        #none -> false,
+        cid -> json_as_str(doc, cid) is not #none,
+    };
+    (sa, ha, da) = if !has_ov {
+        match json_get(doc, aid, "file") {
+            #none -> (s0, h0, d0),
+            fid -> match json_as_str(doc, fid) {
+                #none -> (s0, h0, d0),
+                f -> sync_one_mcp_file(f, root_opt, fs, s0, h0, d0),
+            },
+        }
+    } else { (s0, h0, d0) };
+    match json_get(doc, aid, "files") {
+        #none -> (sa, ha, da),
+        flid -> match json_as_arr(doc, flid) {
+            #none -> (sa, ha, da),
+            items -> {
+                st = loop i {
+                    initial .cur = sa;
+                    initial .ch = ha;
+                    initial .cd = da;
+                    while i < items.len;
+                    match json_as_str(doc, items[i]) {
+                        #none -> {},
+                        fp -> {
+                            (ns, nh, nd) = sync_one_mcp_file(fp, root_opt, fs, cur, ch, cd);
+                            cur' = ns;
+                            ch' = nh;
+                            cd' = nd;
+                        },
+                    };
+                };
+                (st.cur, st.ch, st.cd)
+            },
+        },
+    }
+}
+
+/// Synchronizes already-loaded session files with disk and lazily loads any new files referenced by an MCP
+/// `tools/call` [req]. Non-`tools/call` requests (such as `ping`) do ZERO disk reads. Fails closed with
+/// `#syncConflict` when an unguarded `patch_apply` targets a file whose on-disk content changed externally.
+sync_mcp_request_files_checked(
+    req: Utf8String,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> SyncReqResult = match parse_json(req) {
+    #err(_) -> #syncOk((sess, hashes, [])),
+    #ok(doc) -> match json_get(doc, doc.root, "method") {
+        #none -> #syncOk((sess, hashes, [])),
+        mid -> if (json_as_str(doc, mid) else #none -> @sentinel "") != "tools/call" {
+            #syncOk((sess, hashes, []))
+        } else {
+            match json_get(doc, doc.root, "params") {
+                #none -> #syncOk(sync_existing_session_files(fs, sess, hashes)),
+                pid -> {
+                    tool = match json_get(doc, pid, "name") {
+                        #none -> "",
+                        nid -> json_as_str(doc, nid) else #none -> @sentinel "",
+                    };
+                    conflict = if tool == "patch_apply" {
+                        match json_get(doc, pid, "arguments") {
+                            #none -> "",
+                            aid -> check_unguarded_patch_conflict(doc, aid, root_opt, fs, sess, hashes),
+                        }
+                    } else { "" };
+                    if conflict != "" { #syncConflict(conflict) } else {
+                        (s0, h0, d0) = sync_existing_session_files(fs, sess, hashes);
+                        (s1, h1, d1) = match json_get(doc, pid, "arguments") {
+                            #none -> (s0, h0, d0),
+                            aid -> sync_mcp_args_files(doc, aid, root_opt, fs, s0, h0, d0),
+                        };
+                        if tool == "lsp_workspace_symbols" && s1.files.keys().len == 0 {
+                            #syncOk(sync_one_mcp_file("main.zed", root_opt, fs, s1, h1, d1))
+                        } else { #syncOk((s1, h1, d1)) }
+                    }
+                },
+            }
+        },
+    },
+};
+
+/// Loads the first readable confined sibling path from [cands] into [sess] and records its disk hash.
+local preload_sibling_candidates(
+    cands: [Utf8String],
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String)) {
+    st = loop j {
+        initial .cur = sess;
+        initial .ch = hashes;
+        initial .done = false;
+        while j < cands.len && !done;
+        match confine_mcp_virtual_path(root_opt, cands[j]) {
+            #err(_) -> {},
+            #ok(cf) -> if cur.files.contains(cf) {
+                done' = true;
+            } else {
+                match mcp_fs_read(fs, cf) {
+                    #ok(sib_src) -> {
+                        cur' = mcp_server_session_put_file(cur, cf, sib_src);
+                        ch' = ch.set(cf, mcp_hash_source_hex(sib_src));
+                        done' = true;
+                    },
+                    #err(_) -> {},
+                };
+            },
+        };
+    };
+    (st.cur, st.ch)
+}
+
+/// Lazily preloads confined direct imported `.zed` / `/lib.zed` siblings ONLY for newly added or reloaded
+/// files in [dirty] (never scanning unchanged session files or `ping` requests).
+preload_imported_siblings_for(
+    dirty: [Utf8String],
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String)) = if dirty.len == 0 { (sess, hashes) } else {
+    lim = min(dirty.len, MAX_PRELOAD_FILES);
+    st = loop i {
+        initial .cur = sess;
+        initial .ch = hashes;
+        while i < lim;
+        p = dirty[i];
+        src = cur.files.get(p) else #notFound -> @sentinel "";
+        rels = extract_import_module_paths(src);
+        par = path_parent(p);
+        sub = loop k {
+            initial .s = cur;
+            initial .h = ch;
+            while k < rels.len;
+            rel = rels[k];
+            c0: [Utf8String] = if par.byte_len > 0 {
+                [par ++ "/" ++ rel ++ ".zed", par ++ "/" ++ rel ++ "/lib.zed"]
+            } else { [] };
+            c1: [Utf8String] = match root_opt {
+                #none -> if par.byte_len == 0 { c0.push(rel ++ ".zed").push(rel ++ "/lib.zed") } else { c0 },
+                rt -> c0.push(rt ++ "/" ++ rel ++ ".zed").push(rt ++ "/" ++ rel ++ "/lib.zed"),
+            };
+            (ns, nh) = preload_sibling_candidates(c1, root_opt, fs, s, h);
+            s' = ns;
+            h' = nh;
+        };
+        cur' = sub.s;
+        ch' = sub.h;
+    };
+    (st.cur, st.ch)
+};
+
+/// Re-reads every pending write target from [fs] IMMEDIATELY BEFORE writing and verifies its on-disk BLAKE3
+/// hash still matches [hashes_before], returning a fail-closed conflict diagnostic string on any external
+/// disk change (or `""` when safe to write).
+verify_pending_disk_unchanged(
+    pending: [(Utf8String, Utf8String)],
+    hashes_before: Map(Utf8String, Utf8String),
+    fs: McpFsBridge,
+) -> Utf8String = loop i {
+    initial .err = "";
+    while i < pending.len && err == "";
+    (p, _) = pending[i];
+    prev_h = hashes_before.get(p);
+    match mcp_fs_read(fs, p) {
+        #ok(disk_now) -> {
+            cur_h = mcp_hash_source_hex(disk_now);
+            match prev_h {
+                #notFound -> if !fs.stateless_stub {
+                    err' = "conflict: file changed on disk (created externally) for `" ++ p ++ "`";
+                },
+                exp_h -> if cur_h != exp_h {
+                    err' = "conflict: file changed on disk for `"
+                        ++ p
+                        ++ "` (expected "
+                        ++ exp_h
+                        ++ ", actual "
+                        ++ cur_h
+                        ++ ")";
+                },
+            };
+        },
+        #err(rerr) -> match prev_h {
+            #notFound -> {},
+            _ -> if !fs.stateless_stub {
+                err' = "conflict: file changed on disk (unreadable) for `" ++ p ++ "`: " ++ rerr;
+            },
+        },
+    };
+}.err;
+
+/// Serializes an MCP `tools/call` reply preserving the original JSON-RPC `id`.
+write_tool_reply(req: Utf8String, payload: Utf8String, is_err: bool) -> Utf8String {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0");
+    w1 = match extract_json_id(req) {
+        #idStr(s) -> jw_field_str(w0, "id", s),
+        #idNum(n) -> jw_field_raw(w0, "id", n),
+        #idNull -> jw_field_raw(w0, "id", "null"),
+    };
+    jw_finish(jw_end_obj(write_mcp_tool_call_result(w1, payload, is_err)))
+}
+
+/// Returns `true` iff [req] is a well-formed non-notification JSON-RPC 2.0 `tools/call` targeting
+/// `patch_apply` with a JSON object `arguments` member.
+local is_checked_patch_apply_req(req: Utf8String) -> bool = match parse_json(req) {
+    #err(_) -> false,
+    #ok(doc) -> if !json_is_obj(doc, doc.root) { false } else {
+        ver_ok = match json_get(doc, doc.root, "jsonrpc") {
+            #none -> true,
+            vid -> match json_as_str(doc, vid) { #none -> false, v -> v == "2.0" },
+        };
+        id_ok = match json_get(doc, doc.root, "id") {
+            #none -> false,
+            iid -> match json_node(doc, iid) { (#jStr(_) | #jNum(_) | #jNull) -> true, _ -> false },
+        };
+        meth_ok = match json_get(doc, doc.root, "method") {
+            #none -> false,
+            mid -> (json_as_str(doc, mid) else #none -> @sentinel "") == "tools/call",
+        };
+        if !ver_ok || !id_ok || !meth_ok { false } else {
+            match json_get(doc, doc.root, "params") {
+                #none -> false,
+                pid -> if !json_is_obj(doc, pid) { false } else {
+                    tool = match json_get(doc, pid, "name") {
+                        #none -> "",
+                        nid -> json_as_str(doc, nid) else #none -> @sentinel "",
+                    };
+                    tool == "patch_apply"
+                        && match json_get(doc, pid, "arguments") {
+                            #none -> false,
+                            aid -> json_is_obj(doc, aid),
+                        }
+                },
+            }
+        }
+    },
+};
+
+/// Dispatches ONE MCP JSON-RPC line against [sess], routing `patch_apply` through syntax + semantic/type
+/// checked [handle_mcp_patch_apply_checked] and all other methods through [handle_mcp_request_session].
+dispatch_mcp_line_checked(line: Utf8String, sess: McpServerSession) -> (
+    McpServerSession,
+    Utf8String,
+) = if is_checked_patch_apply_req(line) {
+    (s2, res) = handle_mcp_patch_apply_checked(line, sess);
+    match res {
+        #ok(payload) -> (s2, write_tool_reply(line, payload, false)),
+        #err(msg) -> (s2, write_tool_reply(line, msg, true)),
+    }
+} else { handle_mcp_request_session(line, sess) };
