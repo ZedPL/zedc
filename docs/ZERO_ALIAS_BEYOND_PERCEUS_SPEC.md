@@ -1,14 +1,14 @@
 # Zero-Aliasing & Algebraic Beyond-Perceus Compiler Optimization Specification
 
 **Status:** Normative Compiler-Engineering Specification (`ZedPL/zedc`, pure-Zed self-hosted compiler)
-**Scope:** Catalog of compiler optimizations, static invariants, tiny-TCB verification gates, and zero-trust Lean 4 soundness theorems unlocked beyond Koka and Lean 4 Perceus by Zed's impossibility of value aliasing and its algebraic/category-theoretic core.
+**Scope:** Catalog of compiler optimizations, static invariants, tiny trusted-computing-base (TCB) verification gates, and zero-trust Lean 4 soundness theorems unlocked beyond Koka and Lean 4 Perceus by Zed's impossibility of value aliasing and its algebraic/category-theoretic core.
 **Normative Cross-References:** [design/05-compilation-and-runtime/01-zir-and-memory.md](../design/05-compilation-and-runtime/01-zir-and-memory.md), [design/05-compilation-and-runtime/03-optimization-and-certs.md](../design/05-compilation-and-runtime/03-optimization-and-certs.md), [design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md](../design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md), [design/05-compilation-and-runtime/10-unified-memory-plan.md](../design/05-compilation-and-runtime/10-unified-memory-plan.md).
 
 ---
 
 ## 1. Architectural Premise: Why Zed Surpasses Koka & Lean 4 Perceus
 
-Classical Perceus (Koka, Lean 4 FBIP) solves garbage-free functional memory management by inserting exact reference-count (`dup`/`drop`) operations and pairing last-use drops with same-shape reuse tokens (`reset`/`reuse`) checked dynamically at runtime (`if rc == 1`). Zed inherits exact Perceus reference counting as its **fail-closed fallback floor**, then systematically compiles away headers, `rc == 1` branches, interior RC traffic, intermediate heap allocations, coordination barriers, and runtime alias checks via two structural axioms enforced across the entire language and IR:
+Classical Perceus (Koka, Lean 4 functional-but-in-place, FBIP) solves garbage-free functional memory management by inserting exact reference-count (`dup`/`drop`) operations and pairing last-use drops with same-shape reuse tokens (`reset`/`reuse`) checked dynamically at runtime (`if rc == 1`). Zed inherits exact Perceus reference counting as its **fail-closed fallback floor**, then systematically compiles away headers, `rc == 1` branches, interior RC traffic, intermediate heap allocations, coordination barriers, and runtime alias checks via two structural axioms enforced across the entire language and IR:
 
 1. **Axiom Z1 — Impossibility of Value Aliasing ("No Current Value of a Mutable Place"):**
    - Zed has no mutable references, no interior mutability (`RefCell`/`IORef`), and no cyclic value pointers. Every heap cell is born strictly after all children it points to (`SingleOriginDag` / `HeapDAG`: $\forall p, c.\; \text{ChildEdge}(H, p, c) \implies c < p$).
@@ -26,14 +26,14 @@ Classical Perceus (Koka, Lean 4 FBIP) solves garbage-free functional memory mana
 
 | Optimization Axis | Koka Perceus / FBIP | Lean 4 Perceus / FBIP | ZedPL Beyond-Perceus (UMP + Passes #1–#9) |
 |---|---|---|---|
-| `rc == 1` uniqueness checks | Dynamic `if rc == 1` at reuse/CoW | Dynamic `isExclusive` at reuse/CoW | **Static `UNIQ=1` branch & CoW slow-path elision** + loop-preheader hoisting (`ir_opt_arr_uniq.zed`, `ssa_ump_elide.zed`) |
+| `rc == 1` uniqueness checks | Dynamic `if rc == 1` at reuse/copy-on-write (CoW) | Dynamic `isExclusive` at reuse/CoW | **Static `UNIQ=1` branch & CoW slow-path elision** + loop-preheader hoisting (`ir_opt_arr_uniq.zed`, `ssa_ump_elide.zed`) |
 | Header overhead on linear values | Full RC header on all heap objects | Full RC header on all heap objects | **Pass #1: 16 B `S1RcHdr` elided (`16 -> 0` B)** on non-escaping `#card1Linear` values (`card1_elision.zed`) |
 | Multi-consumer shared lifetimes | Per-consumer `dup`/`drop` pairs | Borrow inference for calls; RC in forks | **Pass #2: Region-dominated borrow elision** (`0` interior RC ops across `ParFork`/`Gamma` joins, `region_borrow.zed`) |
 | Fallible update ownership | Conservative `dup` before fallible call | Conservative `dup` on error arms | **Outcome-conditioned argument restitution** ($O(P \cdot (V+E))$) + residual-shell `DismantleTake` (`outcome_disjoint.zed`) |
 | Borrowed interior pointers & slices | Heap slice or boxed view with RC | Subarray wrapper with RC | **Pass #6: 2-register `(ptr, len)` `BorrowedSlice`** + `ir_verify_no_interior_uaf` (`ir_opt_borrow_slice.zed`) |
 | Loop-carried aggregate boxing | Boxed per iteration or reuse token | Boxed per iteration or reuse token | **Multi-block diamond PHI & `Theta` nested-record SROA** + inter-procedural `UMP-3A` SROA (`ir_opt_escape_sroa.zed`, `loop_record_sroa.zed`) |
 | Slot reuse across types / sizes | Same-constructor / same-size reuse | Same-size constructor reuse | **Pass #4: Cross-type size-class reuse (`16..=4096` B)** with 2-way split & adjacent coalesce (`size_class_reuse.zed`) |
-| Subgraph / tree reclamation | Per-node recursive/iterative drop | Per-node drop | **Passes #3 & #5: SESE bump-arena mark-reset** (`O(1)` bulk drop + `@cryptosafe` wipe, `bump_frame.zed`, `ir_opt_bump_arena.zed`) |
+| Subgraph / tree reclamation | Per-node recursive/iterative drop | Per-node drop | **Passes #3 & #5: single-entry single-exit (SESE) bump-arena mark-reset** (`O(1)` bulk drop + `@cryptosafe` wipe, `bump_frame.zed`, `ir_opt_bump_arena.zed`) |
 | Multi-stage collection & codec pipelines | Local stream fusion | Local array/list fusion | **Laws `M1`–`M6`: Algebraic map/set deforestation & $k$-stage push-automaton codec fusion** (`cross_fn_fuse/`, `carrier_fuse/`, `codec_fuse/`) |
 | Distributed / fixpoint coordination | N/A | N/A | **CALM monotone `fix` (pen-lane) vs. `gen` (commitment-lane) minimal barrier elision** (`calm_verdict.zed`, `ir_opt_monotone_fix.zed`) |
 | Vectorization alias checks & codegen safety | Backend heuristic / none | C/LLVM backend alias analysis | **Pass #8: Zero-overlap-check AVX2/NEON `NoAlias`** + typed Low-ZIR/RC/MOP verifier (`noalias_vec.zed`, `mop_verify/`) |
@@ -108,7 +108,7 @@ When optimizations derive interior pointers into heap arrays, structs, or BigInt
 1. **Interior-Pointer Owner Derivation (`rcMemBaseOwners`, `rcInstMemOwners`):** Monotonically tracks the set of owning base heap objects through pointer arithmetic (`IR_ADD`), field/header loads (`IR_LOAD_I64`), and conditional selects (`IR_SELECT`), preserving frame safety.
 2. **Floating-Point Memory Owner Liveness (`rc_pass_live.zed`):** Intra-block backward liveness treats `IR_LOAD_F64` and `IR_STORE_F64` as full owner-keeping uses so flat `f64` array loads/stores never trigger premature parent drops.
 3. **Guarded BigInt `s1_int_dup` Owner Preservation:** Small-int fast paths execute as a zero-RC no-op while heap BigInts conserve exact refcounts under strict load-dup-drop ordering.
-4. **Fail-Closed `ir_verify_no_interior_uaf`:** Independent post-pass verifier rejecting any schedule where a base owner's `Drop` precedes or dominates an interior-pointer use, guaranteeing zero UAF traps.
+4. **Fail-Closed `ir_verify_no_interior_uaf`:** Independent post-pass verifier rejecting any schedule where a base owner's `Drop` precedes or dominates an interior-pointer use, guaranteeing zero use-after-free (UAF) traps.
 5. **`pmu_is_ro_call` `s1_int_drop` Exclusion (`ir_opt_pmu_helpers_ext.zed`):** Unconditionally excludes `s1_int_drop` from read-only call classification under all hints so GVN/CSE and load-forwarding treat drops as hard memory-write barriers.
 
 ### 3.3 Pass #6 Dominated-Lifetime `BorrowedSlice` & Passes #3/#5 Bump-Arena Mark-Reset Frames
@@ -201,7 +201,7 @@ Every compiled unit passes through a strictly fail-closed multi-stage verificati
 | **1. Typed Low-ZIR & PHI** | `x64_full/ir_rep_types.zed`, `ir_validate.zed` | Exact `IrRep` (`Scalar`, `RcPtr`, `BigInt`, `Tagged`, `StructBox`, `VoidRep`) width/tag/family match on `phi_rep_check`, `PairRcPolicy` exactness, and dominating `TagGuard` before every tagged unwrap (17 negative controls in `TypedIrRepPhiSafetySound.lean`). | $O(V + E)$ |
 | **2. Dominance & Reducibility** | `x64_full/ir_dom.zed` | Euler-tour $O(1)$ `ir_dom_dominates`, canonical reducible RPO (`cfg_edges_rpo_reducible`), and SSA def-before-use dominance (`dom_use_ok`). | $O(V + E)$ |
 | **3. Linear Perceus Ownership** | `x64_full/rc_verify.zed` | Iterative worklist abstract interpreter over `{#untracked, #owned, #borrowed, #moved, #dead}` requiring exact predecessor state equality at joins, zero use of `#dead`/`#moved`, and zero leaks on exit (`verify_perceus_ownership`). | $O(V + E)$ |
-| **4. MOP & `#secret` DOIT** | `mop_verify/`, `x64_full/mop_verify.zed` | Decoded machine-instruction verification (`verify_machine_code`): `Meets` stack-pointer delta & frame bounds (`is_bad_frame_load`/`store`), valid branch targets, and 1-bit `#secret` constant-time hardware-DOIT enforcement (`code_is_doit_safe`, `ct_inst_ok`). | $O(I)$ |
+| **4. Machine-Op (MOP) & `#secret` DOIT** | `mop_verify/`, `x64_full/mop_verify.zed` | Decoded machine-instruction verification (`verify_machine_code`): `Meets` stack-pointer delta & frame bounds (`is_bad_frame_load`/`store`), valid branch targets, and 1-bit `#secret` constant-time data-operand-independent-timing (DOIT) enforcement (`code_is_doit_safe`, `ct_inst_ok`). | $O(I)$ |
 | **5. Whole-Program Stack Depth** | `link/stack_and_frames/stack_depth.zed` | Combines concrete `FrameMetric.mop_frame_depth`, call graph, iterative Tarjan SCC cycle extraction, and `TerminationCert` bounds to certify `@stack(bytes: N)` and the `8 MiB` global budget (`verify_stack_budget`). | $O(V + E)$ |
 
 ### 7.3 `@cryptosafe` & `@fuel` Isolation Invariants (Normative)

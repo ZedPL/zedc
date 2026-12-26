@@ -1,7 +1,7 @@
 # Zed Canonical Style Guide (`zedpl`)
 
 > **Purpose:** Authoritative guidelines for writing clean, elegant, idiomatic **Zed** code
-> across Zed **packages** (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`,
+> across Zed **packages** (canonical `.field = val;` `DotAssign` syntax, **4-space** indent, `110`-column `CanonFmt` formatter,
 > `<= 500` LOC/file, `<= 80` LOC/fn). Served as MCP resource `zed://docs/style-guide` and
 > prompt `zed-style-guide` by `zedc mcp` (3-binary `zedpl` suite: `zedc`, `zedi` "Jedi",
 > `zedsh`; auto-configured across 46 AI coding agent harnesses via `zedc mcp install`).
@@ -21,10 +21,10 @@
 3. **Total singleton-key maps (`K -> V`) over flat constant clusters:** Never write flat
    `OP_BIC = 0; OP_ORN = 1; OP_EON = 2;` clusters. Group wire/ABI constants in a map literal
    `{ #bic -> 0, #orn -> 1, #eon -> 2 }`. Indexing by an in-domain key is statically total
-   (zero `#notFound`, zero `else` boilerplate) and constant-folds at compile time (`S0`).
+   (zero `#notFound`, zero `else` boilerplate) and constant-folds at compile time (stage 0, `S0`).
 4. **First-class bijective maps (`K <-> V` + `.inv`):** Use `{ #fp <-> 29, #lr <-> 30 }` for
    invertible tables. Both `REG[#lr]` and `REG.inv[30]` are statically total and fold to
-   immediates without UFCS shadowing. Reserve `K <-> V` for tables whose `.inv` is actually
+   immediates without uniform function call syntax (UFCS) shadowing. Reserve `K <-> V` for tables whose `.inv` is actually
    queried; use one-way `K -> V` when only forward lookup is needed (especially for
    string-valued tables).
 5. **Preserve singleton types on scalar constants:** Omit `: int` on top-level integer
@@ -66,7 +66,7 @@ main() -&gt; <b>int</b> {
    Never write `local x = e;` inside blocks (top-level only).
 2. **Pure methods + `x*.method()`:** Never look for a `mut` keyword. Write pure methods
    returning `S` (`c*.bump(d);` desugars to `c' = c.bump(d);`) or `(S, R)` (`old = c*.take(d);`
-   desugars to `(c', old) = c.take(d);`). Loop `Theta` SROA keeps fields in registers (`0 B`).
+   desugars to `(c', old) = c.take(d);`). Loop-state scalar replacement of aggregates (`Theta` SROA) keeps fields in registers (`0 B`).
 3. **Two canonical loop read-out styles (never mix them):**
    - **Form 3 (last-expression, no leading `.`):** Declare private `initial c = ...;`, update
      via `c*.bump(d);` or `c' = ...;`, and end with bare trailing **`c'`** (final post-step
@@ -149,7 +149,7 @@ main() -&gt; <b>int</b> = run_tail(5) + run_frame(4) + mk_grid(3).count;</code><
 2. **Comprehensions & fused pipelines:** Prefer `for i in 0..<n { expr }` (never wrap in
    `[for ...]`, as `for` already yields `[T]`), `.where`, `.map`, `.any`/`.all`, `.scan`,
    `.foldl`, `Set(int)` + `.orderedValues` (for `O(n log n)` deduplication), and `.orderedValues`
-   over hand-allocated `loop`/`.push` fillers — UMP fuses them in registers with zero
+   over hand-allocated `loop`/`.push` fillers — the Unified Memory Plan (UMP) fuses them in registers with zero
    intermediate heap allocations. Note `++` concatenates `Utf8String`, while `[T]` uses
    `.concat(...)` / `.push(...)`; partial maps `K ->? V` have no `.len` (`E_NON_FINITE_OP`).
 3. **Deterministic parallel reductions (`><`):** Use `xs >< (+) tree` (default canonical
@@ -361,10 +361,19 @@ main() -&gt; <b>int</b> {
 
 <pre><code>ESCAPE_CP = <b>IntervalSet</b>([0..&lt;32, 34, 92, 127]);
 
+<b>type</b> Grid2x3 = [<b>int</b>; 2, 3];
+
 needs_escape(cp: <b>int</b>[0..=0x10FFFF]) -&gt; <b>bool</b> = cp <b>in</b> ESCAPE_CP;
 
 speed(dist: <b>f64</b> <b>with</b> <b>units</b>("m"), time: <b>f64</b> <b>with</b> <b>units</b>("s")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("m/s") {
     dist / time
+}
+
+spin_metrics(grid: Grid2x3) {
+    q = quat(1.0, 0.0, 1.0, 0.0);
+    o = oct(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    .grid = grid;
+    .norm_total = normSq(q) + normSq(o);
 }
 
 main() -&gt; <b>int</b> {
@@ -379,11 +388,11 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 
 | Pillar | Standard | Verification Gate |
 |---|---|---|
-| **3-Level DAG Layering** | Outer **rings** (`R0 -> R1 -> ...`), middle **goal/package** acyclic DAG, inner **task/file** sub-DAG ([`make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)). Always call Zed modules/libraries **packages** (never "crates", which is Rust/Cargo terminology). Zero cycles or layer skips. | `cargo run -p xtask -- check-dag` |
+| **3-Level DAG Layering** | Outer **rings** (`R0 -> R1 -> ...`), middle **goal/package** acyclic directed graph (DAG), inner **task/file** sub-DAG ([`make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)). Always call Zed modules/libraries **packages** (never "crates"). Zero cycles or layer skips. | `zedc check --deny-warnings`, `zedc ports` |
 | **Modularity Ceilings** | Every durable source file `<= 500` LOC (`OVER_500 = 0`), every prod fn `<= 80` LOC, lines `<= 110` cols (`<= 92` cols in Markdown fences). | `zedc fmt --check` |
 | **DRY & Layer Pushdown** | Search `zed/prelude`, `zed/lib`, `libzed.<domain>.<mod>`, and lower rings first. Push reusable logic down instead of copying across siblings. | Code & DAG audit |
-| **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded R/F/L coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover`, `llvm-cov` |
-| **`<= O(n log n)` PMU** | `1x -> 8x` hardware-PMU scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
+| **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded region/function/line coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover --workspace --min-pct 95.0` |
+| **`<= O(n log n)` PMU** | `1x -> 8x` hardware performance-counter (PMU) scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
 | **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]`); backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
 | **Pure-Zed Cross-Builds** | Zero-LLVM, zero-Xcode, zero-Windows-SDK native cross-compilation across all 7 targets (`x86_64`/`aarch64` Linux, macOS, Windows + `wasm32-wasi`) via built-in pure-Zed emitters/linkers (`zed/backend/link/`), plus fast pure-Zed compilation (`--backend pure-zed`, `ZED_COMPILE_JOBS=<N>`). | `zedc build --target <triple> --strip`, `zedc check-exe` |
 | **Capabilities, Paths & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, Unix-structured paths (`/c/work/app.zed`, `//server/share/a.zed`, never raw `\`), nanosecond monotonic clock (`monotonic_ns_fast()` / `Timer`, never wall clock for elapsed timing), pure value-threaded `Random.from_seed(seed)` vs. `Random.system()` / `CryptoRandom` (ChaCha20 DRBG + continuous NIST SP 800-90B RCT/APT `EntropyMonitor`), `with taint(...)` + `@sanitizer`, and `@cryptosafe(#secret)`. | `zedc ports`, `zedc diff` |
@@ -420,4 +429,4 @@ workspace for legacy anti-patterns in seconds. Patterns use conflict-free braced
 | Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
 | Shell pipe `with prop: val` | ``'`${cmd}`[${args}] with ${prop:with_opt}: ${val}'`` *(braced `${...}` eliminates `:` conflict)* |
 
-> **Fast Pure-Zed Compilation, RP-DAG LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for fast zero-LLVM/zero-Xcode native compilation across all 7 targets, and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an RP-DAG incremental file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 46 AI coding agent harnesses on Linux, macOS, and Windows.
+> **Fast Zero-LLVM Pure-Zed Compilation, Incremental LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for fast zero-LLVM/zero-Xcode native compilation across all 7 targets, and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an incremental reverse-propagation dependency-graph (RP-DAG) file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 46 AI coding agent harnesses on Linux, macOS, and Windows.

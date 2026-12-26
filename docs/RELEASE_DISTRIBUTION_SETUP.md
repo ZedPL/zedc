@@ -67,7 +67,7 @@ Create these empty public GitHub repos under `https://github.com/ZedPL/`:
 Create a **Fine-Grained GitHub PAT** with `Contents: Read and write` scoped to `ZedPL/homebrew-tap`, `ZedPL/scoop-bucket`, `ZedPL/setup-zed`, and `ZedPL/zedpl.github.io`, and save it as secret:
 - `CHANNEL_BOT_PAT`
 
-*(GitHub Releases, GHCR `ghcr.io/zedpl/zedpl`, SLSA provenance, and `flake.nix` require **zero** extra secrets — they use `GITHUB_TOKEN` automatically!)*
+*(GitHub Releases, GitHub Container Registry (GHCR) `ghcr.io/zedpl/zedpl`, SLSA build provenance, and `flake.nix` require **zero** extra secrets — they use `GITHUB_TOKEN` automatically!)*
 
 ---
 
@@ -82,7 +82,7 @@ Every external publisher below skips cleanly if its secret is unset, so you can 
 | **Arch AUR (`zedpl-bin`) *(Deferred — AUR sign-ups closed)*** | **Currently skipped automatically** because AUR is not accepting new account sign-ups. Omarchy and Arch Linux users are served directly via the Channel 9 `zedpl` pacman repo and `PKGBUILD`. When AUR reopens sign-ups, create an account at <https://aur.archlinux.org/>, upload an Ed25519 SSH key, and add `AUR_SSH_PRIVATE_KEY` to activate automatically. | `AUR_SSH_PRIVATE_KEY` *(optional / deferred)* |
 | **Fedora COPR (`zedpl/zedpl`)** | Create a Fedora Account at <https://accounts.fedoraproject.org/>, sign in at <https://copr.fedorainfracloud.org/>, create project `zedpl` (enable Fedora + EPEL x86_64/aarch64 chroots), and copy your API token block from <https://copr.fedorainfracloud.org/api/>. | `COPR_CONFIG` (full `~/.config/copr` block), optional `COPR_PROJECT` (defaults to `zedpl/zedpl`) |
 | **npm (`@zedpl/cli`)** | The npm user `zedpl` owns the `@zedpl` scope, so no organization is needed. Shortly before the release, create a granular access token limited to staged publishing for `@zedpl/*`. The workflow stages all 7 packages; approve the 6 platform packages and then `@zedpl/cli` on npmjs.com. After that, switch to Trusted Publishing (a new configuration expires if unused for 2 days). | `NPM_TOKEN` |
-| **PyPI (`zedpl`)** | Create PyPI account at <https://pypi.org/>; under **Your Account → Publishing → Add a new pending publisher**, add GitHub owner `ZedPL`, repo `zedc`, workflow `release.yml` (passwordless OIDC!), then set secret `PYPI_ENABLED=true` (or provide `PYPI_API_TOKEN`). | `PYPI_ENABLED` (`true`) or `PYPI_API_TOKEN` |
+| **PyPI (`zedpl`)** | Create PyPI account at <https://pypi.org/>; under **Your Account → Publishing → Add a new pending publisher**, add GitHub owner `ZedPL`, repo `zedc`, workflow `release.yml` (passwordless OpenID Connect, OIDC!), then set secret `PYPI_ENABLED=true` (or provide `PYPI_API_TOKEN`). | `PYPI_ENABLED` (`true`) or `PYPI_API_TOKEN` |
 | **Chocolatey (`zedpl`)** | Create account at <https://community.chocolatey.org/> and copy your API key. | `CHOCO_API_KEY` |
 | **VS Code Marketplace** | Sign in to Azure DevOps / Visual Studio Marketplace under publisher `zedpl`. Do not run `vsce unpublish`: it deletes the whole extension, not one version (see section 4). Enable OIDC Trusted Publishing or create a Marketplace PAT. | `VSCE_PAT` (optional if OIDC configured) |
 | **Open VSX Registry** | Sign in at <https://open-vsx.org/>, claim namespace `zedpl`, and generate an access token. | `OVSX_PAT` |

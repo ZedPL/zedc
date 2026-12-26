@@ -1,6 +1,6 @@
 # Bootstrapping Zed (`zedc`) from Source
 
-This guide documents how to independently reproduce the fast, pure-Zed self-hosted compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Xcode / zero-Windows-SDK** native cross-compilation across all 7 distribution targets, and verify zero external SDK dependencies.
+This guide documents how to independently reproduce the fast, pure-Zed self-hosted compiler (`zedc`) with **zero Rust/Cargo toolchain**, verify the hermetic bit-identical multi-stage fixpoint (`stage3.o == stage4.o`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Xcode / zero-Windows-SDK** native cross-compilation across all 7 distribution targets, and verify zero external SDK dependencies.
 
 - **Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -8,95 +8,104 @@ This guide documents how to independently reproduce the fast, pure-Zed self-host
 
 ---
 
-## 1. Pinned Rust Genesis Anchor
+## 1. Pure-Zed Seed Anchor (Zero-Rust Bootstrap)
 
-Compiled executables are never committed to Git history. The complete trust chain is anchored to an immutable, signed genesis source tag in [`ZedPL/zedc`](https://github.com/ZedPL/zedc):
+Compiled executables are never committed to Git history. Rebuilding `zedc` from source requires **no Rust or Cargo toolchain** — only a verified prior pure-Zed `zedc` release binary (or any installed `zedc`) and a C99 compiler for the minimal runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`, compiled with zero `-lm`).
 
-| Anchor | Pinned Git Commit | Role |
-| --- | --- | --- |
-| `<rust-genesis-tag>` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Genesis Rust bootstrap compiler (`stage0` / `zedc-Rust`) |
-| `<zed0-seal-tag>` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
-
-### Check Out and Verify the Pinned Anchor
+### Fetch and Verify a Pinned Pure-Zed Seed Binary
 
 ```bash
 git clone https://github.com/ZedPL/zedc.git
 git clone https://github.com/ZedPL/libzed.git
 cd zedc
-git checkout <rust-genesis-tag>
-test "$(git rev-parse HEAD)" = "96d04e55267b5d28ba0c5eeb716d9fdf40fb6660"
+export ZED_LIBZED_DIR="$(cd ../libzed && pwd)"
+
+# Download and SHA-256 verify a pinned prior pure-Zed release seed binary
+scripts/build_pure_zed_release.sh bootstrap --out build/bootstrap/seed_zedc
+build/bootstrap/seed_zedc --version
+build/bootstrap/seed_zedc info --json
 ```
+
+You can also verify any downloaded release archive independently against `SHA256SUMS.txt` and its cryptographic SLSA (Supply-chain Levels for Software Artifacts) build provenance attestation (`gh attestation verify <archive> --repo ZedPL/zedc`).
 
 ---
 
-## 2. Build `stage0` (`zedc-Rust`)
+## 2. Verify Workspace Formatting, Type Safety, & Formal Lean 4 Soundness
 
-Build the genesis Rust compiler with locked dependencies using the toolchain pinned in `rust-toolchain.toml`:
-
-```bash
-export ZED_LIBZED_DIR="$(cd ../libzed && pwd)"
-cargo build --release --locked -p zedc
-build/cargo/release/zedc --version
-build/cargo/release/zedc info --json
-```
-
-Verify workspace architecture, formatting, documentation, and formal Lean 4 proof kernel soundness (`--trust=0`, zero `sorryAx`):
+Before building the next stage, verify canonical formatting, static checking, capability isolation, and zero-trust Lean 4 proof kernel soundness (`--trust=0`, zero `sorryAx`):
 
 ```bash
-cargo fmt --all -- --check
-cargo run --offline -p xtask -- check-dag
+build/bootstrap/seed_zedc fmt --check zed/selfhost/zedc_full/boot_main.zed
+build/bootstrap/seed_zedc check --deny-warnings --dot-assign zed/selfhost/zedc_full/boot_main.zed
+build/bootstrap/seed_zedc ports zed/selfhost/zedc_full/boot_main.zed
 lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
 ```
 
 ---
 
-## 3. Compile `stage1` (`zedc-Zed`) from `stage0`
+## 3. Compile `stage2` (`zedc`) from the Pure-Zed Seed
 
-Use `stage0` (`zedc-Rust`) to compile the pure-Zed self-hosting compiler (`zed/selfhost/stage1_driver/main.zed`, `zed/backend/x64_full/`, and `zed/selfhost/{span,intern,hash,ds,syntax}/`) into the genesis self-hosted binary `stage1`:
+Use the verified seed binary (`seed_zedc`) to compile the pure-Zed self-hosting compiler (`zed/selfhost/zedc_full/boot_main.zed`) and link it with the minimal runtime shim (`zed/selfhost/stage1_driver/rt_shim.c` + `zed/selfhost/zedc_full/mcp_tty_bridge.c`, zero `-lm`):
 
 ```bash
 mkdir -p build/bootstrap/{dir_a,dir_b,out}
 cp -R zed/selfhost zed/backend build/bootstrap/dir_a/
 cp -R zed/selfhost zed/backend build/bootstrap/dir_b/
 
-build/cargo/release/zedc check --deny-warnings --dot-assign \
-  zed/selfhost/stage1_driver/main.zed
+# Compile the minimal C runtime shims once (zero -lm)
+cc -O2 -Wall -Wextra -Werror -c zed/selfhost/stage1_driver/rt_shim.c \
+  -o build/bootstrap/out/rt_shim.o
+cc -O2 -Wall -Wextra -Werror -c zed/selfhost/zedc_full/mcp_tty_bridge.c \
+  -o build/bootstrap/out/tty_shim.o
 
-build/cargo/release/zedc build --dot-assign --strip --no-dwarf --opt release \
-  zed/selfhost/stage1_driver/main.zed -o build/bootstrap/out/stage1
+# Seed binary compiles the pure-Zed compiler -> stage2.o -> stage2
+ZED_S1_VERIFY_LIVE_ZERO=1 build/bootstrap/seed_zedc emit-obj \
+  zed/selfhost/zedc_full/boot_main.zed \
+  build/bootstrap/out/stage2.o
+
+cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/stage2.o \
+  build/bootstrap/out/rt_shim.o \
+  build/bootstrap/out/tty_shim.o \
+  -o build/bootstrap/out/stage2
 ```
 
-`stage1` is host-compiled by `stage0` (`zedc-Rust`) and is expected to differ bit-for-bit from self-compiled `stage2`.
+For automated end-to-end native or WASI release builds (including multicall `zedi`/`zedsh -> zedc` links and full test verification), run:
+
+```bash
+scripts/build_pure_zed_release.sh build-native --target x86_64-linux --tag <release-tag>
+```
 
 ---
 
-## 4. Verify Hermetic Bit-Identical Fixpoint (`stage2 == stage3`)
+## 4. Verify Hermetic Bit-Identical Fixpoint (`stage3 == stage4`)
 
-Every self-compilation step runs under a completely cleared environment (`env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`) from two distinct source directory paths (`dir_a` vs. `dir_b`) to prove zero ambient tool dependency, zero timestamp leakage, and zero host-path leakage:
+Every self-compilation step runs under a completely cleared environment (`env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1`) from two distinct source directory paths (`dir_a` vs. `dir_b`) to prove zero ambient tool dependency, zero timestamp leakage, zero host-path leakage, and zero runtime memory leaks:
 
 ```bash
-# Stage 1 compiles the pure-Zed compiler from dir_a -> stage2.o / stage2
-env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
-  ./build/bootstrap/out/stage1 emit-obj \
-  build/bootstrap/dir_a/selfhost/stage1_driver/main.zed \
-  build/bootstrap/out/stage2.o
-
-# Link stage2 using the minimal pure-C99 bootstrap runtime shim (or built-in pure-Zed ELF64 linker)
-cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
-  build/bootstrap/out/stage2.o \
-  zed/selfhost/stage1_driver/rt_shim.c \
-  -lm -o build/bootstrap/out/stage2
-
-# Stage 2 compiles the identical pure-Zed compiler from dir_b -> stage3.o / stage3
-env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
+# Stage 2 compiles the pure-Zed compiler from dir_a -> stage3.o / stage3
+env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1 \
   ./build/bootstrap/out/stage2 emit-obj \
-  build/bootstrap/dir_b/selfhost/stage1_driver/main.zed \
+  build/bootstrap/dir_a/selfhost/zedc_full/boot_main.zed \
   build/bootstrap/out/stage3.o
 
 cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
   build/bootstrap/out/stage3.o \
-  zed/selfhost/stage1_driver/rt_shim.c \
-  -lm -o build/bootstrap/out/stage3
+  build/bootstrap/out/rt_shim.o \
+  build/bootstrap/out/tty_shim.o \
+  -o build/bootstrap/out/stage3
+
+# Stage 3 compiles the identical pure-Zed compiler from dir_b -> stage4.o / stage4
+env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1 \
+  ./build/bootstrap/out/stage3 emit-obj \
+  build/bootstrap/dir_b/selfhost/zedc_full/boot_main.zed \
+  build/bootstrap/out/stage4.o
+
+cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/stage4.o \
+  build/bootstrap/out/rt_shim.o \
+  build/bootstrap/out/tty_shim.o \
+  -o build/bootstrap/out/stage4
 ```
 
 ### Cryptographic Fixpoint Check (SHA-256 and BLAKE3)
@@ -104,49 +113,41 @@ cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
 Both the relocatable object files and the linked stripped executables must be bit-for-bit identical:
 
 ```bash
-cmp -s build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o
-cmp -s build/bootstrap/out/stage2   build/bootstrap/out/stage3
+cmp -s build/bootstrap/out/stage3.o build/bootstrap/out/stage4.o
+cmp -s build/bootstrap/out/stage3   build/bootstrap/out/stage4
 
-sha256sum build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o \
-          build/bootstrap/out/stage2   build/bootstrap/out/stage3
+sha256sum build/bootstrap/out/stage3.o build/bootstrap/out/stage4.o \
+          build/bootstrap/out/stage3   build/bootstrap/out/stage4
 
-b3sum build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o \
-      build/bootstrap/out/stage2   build/bootstrap/out/stage3
+b3sum build/bootstrap/out/stage3.o build/bootstrap/out/stage4.o \
+      build/bootstrap/out/stage3   build/bootstrap/out/stage4
 ```
 
-Reference verified `x86_64-linux` fixpoint digests from the initial `zed0` seal:
-
-| Artifact | Size (bytes) | SHA-256 | BLAKE3-256 |
-| --- | ---: | --- | --- |
-| `stage1` (host `stage0`, `release_speed_lld`, `72.57s`) | `6,869,832` | `cdb643057c6ee43ef8da89f843d14e2dcd319eef6560ba54d7cff17f11b3f383` | distinct host-compiled genesis |
-| `stage2.o == stage3.o` (`s1->s2`: `16.50s`, `s2->s3`: `7.93s`, `1,397` fns) | `1,840,720` | `c9f23b1a4acbbe443c207b103c4985d2476902c77d4ab88c73b934d32d315138` | deterministic per-stage seal |
-| `stage2 == stage3` (stripped ELF64) | `1,349,776` | `e1d02d6d0fefad357b18f9c9381240a1b7ef7c5134dac4b340bd83252b053288` | `8838ba2074fa83174181470ea408d2393b238c7155d89f7d591b77d3fcc1efd7` |
-
-Self-compiled `stage2` / `stage3` (`zedc`) also natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, and hermetic `emit-obj <in.zed> <out.o>` without invoking `stage0` (`zedc-Rust`).
+Self-compiled `zedc` natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, `test`, `bench`, `lsp`, `mcp`, and hermetic `emit-obj <in.zed> <out.o>` with zero external compiler dependencies.
 
 ### Wheeler Diverse Double-Compiling (DDC) Verification
 
-To guard against self-reproducing Trusting-Trust compiler backdoors, build two genuinely distinct genesis compilers (`stage1_A` using release middle-end + speed codegen + `ld.lld`; `stage1_B` using unoptimized middle-end + fast codegen + system linker or `zedc-wasm32-wasi.wasm`), hermetically compile the pure-Zed compiler source with each, and verify:
+To guard against self-reproducing Trusting-Trust compiler backdoors, build from two genuinely distinct seed compilers (e.g., a native `x86_64-linux` seed vs. the portable `zedc-wasm32-wasi.wasm` seed executed under `wasmtime`), hermetically compile the pure-Zed compiler source with each, and verify:
 
-1. `sha256(stage1_A) != sha256(stage1_B)` (genuinely diverse compilation paths), AND
-2. `sha256(stage2_A) == sha256(stage2_B)` and `blake3(stage2_A) == blake3(stage2_B)` (bit-identical self-compiled outputs).
+1. `sha256(seed_A) != sha256(seed_B)` (genuinely diverse compilation paths), AND
+2. `sha256(stage3_A.o) == sha256(stage3_B.o)` and `blake3(stage3_A.o) == blake3(stage3_B.o)` (bit-identical self-compiled outputs).
 
-For the permanent **Trusting-Trust genesis migration plan**, stepping-stone invariant (`bootstrap-step-N`), and full breaking-change migration ledger ahead of Rust retirement, see [Bootstrapping §5 on the GitHub Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping#5-trusting-trust-bootstrap-chain--breaking-change-migration-ledger).
+For the permanent **Trusting-Trust genesis migration plan**, stepping-stone invariant (`bootstrap-step-N`), and full breaking-change migration ledger, see [Bootstrapping §5 on the GitHub Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping#5-trusting-trust-bootstrap-chain--breaking-change-migration-ledger).
 
 ---
 
 ## 5. Verify All 7 Zero-LLVM / Zero-Xcode Cross-Compilation Targets
 
-Zed ships **7 distribution artifacts** spanning 6 native OS/ISA platforms plus portable `wasm32-wasi` — compiled and linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/link/`) with **zero LLVM, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
+Zed ships **7 distribution artifacts** spanning 6 native OS × CPU-architecture platforms plus portable `wasm32-wasi` — compiled and linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/link/`) with **zero LLVM, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
 
 | # | Target ID | Distribution Artifact | ABI Profile | Binary Format | Native CI Runner |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `x86_64-linux` | `zedc-x86_64-linux` | SysV AMD64 | ELF64 (`W^X`, static/dynamic) | `ubuntu-latest` |
+| 1 | `x86_64-linux` | `zedc-x86_64-linux` | SysV AMD64 | ELF64 (Write-XOR-Execute `W^X`, static/dynamic) | `ubuntu-latest` |
 | 2 | `aarch64-linux` | `zedc-aarch64-linux` | AAPCS64 Linux | ELF64 (`W^X`, static/dynamic) | `ubuntu-24.04-arm` |
 | 3 | `x86_64-macos` | `zedc-x86_64-macos` | SysV AMD64 (`_` prefix) | Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE` | `macos-15-intel` |
 | 4 | `aarch64-macos` | `zedc-aarch64-macos` | Apple ARM64 (`x18` reserved) | Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE` | `macos-15` |
-| 5 | `x86_64-windows` | `zedc-x86_64-windows.exe` | Win64 x64 (32 B shadow, SEH) | PE32+ / COFF + IAT + `.pdata`/`.xdata` + `.reloc` | `windows-latest` |
-| 6 | `aarch64-windows` | `zedc-aarch64-windows.exe` | Windows ARM64 (`x18` TEB, SEH) | PE32+ / COFF ARM64 + IAT + `.pdata`/`.xdata` + `.reloc` | `windows-11-arm` |
+| 5 | `x86_64-windows` | `zedc-x86_64-windows.exe` | Win64 x64 (32 B shadow, Windows SEH unwind) | PE32+ / COFF + import table (IAT) + `.pdata`/`.xdata` + `.reloc` | `windows-latest` |
+| 6 | `aarch64-windows` | `zedc-aarch64-windows.exe` | Windows ARM64 (`x18` TEB, SEH unwind) | PE32+ / COFF ARM64 + IAT + `.pdata`/`.xdata` + `.reloc` | `windows-11-arm` |
 | 7 | `wasm32-wasi` | `zedc-wasm32-wasi.wasm` | Wasm32 WASI Preview 1 | Wasm32 binary (`wasi_snapshot_preview1`) | `ubuntu-latest` (`wasmtime`) |
 
 ### Native Self-Test & Release Checksum Verification
@@ -194,7 +195,7 @@ done
 
 # WASI Preview 1 validation and live execution
 wasm-validate zedc-wasm32-wasi.wasm
-wasmtime run zedc-wasm32-wasi.wasm version
+wasmtime run zedc-wasm32-wasi.wasm --version
 
 # Verify all 7 published release artifacts against SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
@@ -202,20 +203,20 @@ sha256sum -c SHA256SUMS.txt
 
 ### Cross-Host Bit-Identity Attestation
 
-Selecting `--target <target_id>` constructs a pure `S0` `TargetSpec` containing zero host-environment paths, timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for any target triple on Linux, macOS, Windows, or `zedc-wasm32-wasi.wasm` produces identical SHA-256 and BLAKE3 digests across every host.
+Selecting `--target <target_id>` constructs a pure compile-time (stage 0, `S0`) `TargetSpec` containing zero host-environment paths, timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for any target triple on Linux, macOS, Windows, or `zedc-wasm32-wasi.wasm` produces identical SHA-256 and BLAKE3 digests across every host.
 
 ---
 
 ## 6. Verify Zero LLVM, Zero Xcode, & Zero External SDK Dependencies
 
-Self-hosted `zedc` embeds declarative ABI specs (`zed/backend/abi/`), `S0`-selected OS/ISA adapters (`libzed.sys.arch`), and built-in pure-Zed 7-target binary emitters/linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with synthesized OS DLL import tables and SEH `.pdata`/`.xdata`, and Wasm32 WASI Preview 1).
+Self-hosted `zedc` embeds declarative ABI specs (`zed/backend/abi/`), compile-time (`S0`) selected OS/architecture adapters (`libzed.sys.arch`), and built-in pure-Zed 7-target binary emitters/linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with synthesized OS DLL import tables and Windows SEH `.pdata`/`.xdata` unwind tables, and Wasm32 WASI Preview 1).
 
 Verify zero ambient SDK, C-compiler, or system-linker reliance:
 
 1. **Empty `PATH` hermetic invocation:**
    ```bash
    env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
-     ./build/bootstrap/out/stage2 emit-obj input.zed output.o
+     ./build/bootstrap/out/stage3 emit-obj input.zed output.o
    ```
    A build that attempts to shell out to `gcc`, `clang`, `ld`, `lld`, `link.exe`, Apple `ld64`, `codesign`, or `wasm-ld` fails immediately when `PATH=/nonexistent`.
 2. **Standalone binary hygiene audit:**
@@ -231,14 +232,15 @@ Verify zero ambient SDK, C-compiler, or system-linker reliance:
 
 ---
 
-## 7. Hardware-PMU WASI vs. Native Compile-Speed Verification
+## 7. Hardware-PMU Scaling & Native vs. WASI Parity Verification
 
-To reproduce the bare-metal hardware-PMU compile-speed comparison between native `zedc` and WASI Preview 1 (`wasmtime`), run the pinned single-core benchmark suite:
+To reproduce bare-metal hardware performance-counter (PMU) `1x -> 8x` scaling checks and native vs. WASI Preview 1 output parity using pure-Zed `zedc` (zero Cargo/Rust), run the pinned single-core benchmark suite:
 
 ```bash
-ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 \
-  cargo test --profile bench-test --all-features -p zed-driver \
-  --test r10_wasi_vs_native_compile_bench -- --test-threads=1 --nocapture
+for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
+  ZED_RT_ASSERT_UNIQUE=1 ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 \
+    ./zedc-x86_64-linux bench --require-pmu --dot-assign --size 64 --runs 5 "$suite"
+done
 ```
 
-This verifies 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`), exact `native == wasi` output equality, `1x -> 8x` hardware `RetiredInstructions` scaling (`<= 9.0x` preferred / `< 10.5x` hard cap), peak RSS, binary sizes, and fail-closed benchmark negative controls.
+This verifies bit-identical differential parity (`zed-kernel == JIT == stripped AOT ELF < 1 MB`), exact `native == wasi` output equality, `1x -> 8x` hardware `RetiredInstructions` scaling (`<= 9.0x` preferred / `< 10.5x` hard cap), peak RSS, binary sizes, and zero live heap leaks (`live_objects() == 0`).

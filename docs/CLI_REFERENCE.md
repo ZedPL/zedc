@@ -6,7 +6,7 @@ Authoritative reference for the 3-binary **`zedpl`** suite — **`zedc`** (compi
 - **MCP access:** Served directly by `zedc mcp` at resource URI `zed://docs/cli-reference` and MCP prompt `zed-cli`.
 - **Portable Unix-structured paths on Windows:** All Zed path arguments and runtime port paths use Unix `/` separators (`/c/work/app.zed` ↔ `\\?\C:\work\app.zed`, `//server/share/a.zed` ↔ `\\?\UNC\server\share\a.zed`, relative `a/b` ↔ `a\b`; `zed/selfhost/rt/win_path.zed`). Raw `\`, `..` traversal, forbidden Win32 characters, trailing `.`/space, and DOS device names (`CON`, `NUL`, `COM0..9`, `LPT0..9`) fail closed with `#invalidPath`.
 - **Top-level formatting shorthand:** `zedc --format [--check] <PATH>`, `zedc --format=<PATH>`, `zedc --check --format <PATH>`, and `zedc --check --format=<PATH>` are normalized directly to `zedc fmt [--check] <PATH>`.
-- **Process-isolated FFI robustness (`--zed-isolate-worker`):** `zedc --zed-isolate-worker` (`zed/selfhost/zedc_full/main.zed`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls (guarded by Landlock/OS sandboxing, framed IPC, and handle-loss tracking in `zed/selfhost/rt/ffi_isolate_handle/` so foreign crashes fail deterministically with `#lost` without corrupting the host process) and is not intended for direct user invocation.
+- **FFI child-crash containment (`--zed-isolate-worker`):** `zedc --zed-isolate-worker` (`zed/selfhost/zedc_full/main.zed`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls (guarded by Landlock/OS sandboxing, framed inter-process communication (IPC), and handle-loss tracking in `zed/selfhost/rt/ffi_isolate_handle/` so foreign library crashes or aborts are contained to the child worker and fail deterministically with `#lost` without crashing or corrupting the host process) and is not intended for direct user invocation.
 
 ### The 3-Binary `zedpl` Suite
 
@@ -26,7 +26,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | --- | --- | --- | --- |
 | `-h`, `--help` | — | All commands | Print usage help for `zedc` or a subcommand. |
 | `-V`, `--version` | — | Top-level | Print the `zedc` compiler version. |
-| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`, or 7-target release triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class or zero-LLVM / zero-Xcode / zero-Windows-SDK native cross-compilation triple (built-in pure-Zed ELF64, Mach-O 64 + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ + SEH/IAT, and Wasm32 WASI emitters/linkers in `zed/backend/link/`). |
+| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`, or 7-target release triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class or zero-LLVM / zero-Xcode / zero-Windows-SDK native cross-compilation triple (built-in pure-Zed ELF64, Mach-O 64 + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ + Windows unwind/import tables (SEH/IAT), and Wasm32 WASI emitters/linkers in `zed/backend/link/`). |
 | `--backend <BACKEND>` | `cranelift`, `pure-zed`, `mlir-llvm`, `wami` | `build`, `run` | Select the codegen backend — `pure-zed` runs the fast self-hosted pure-Zed native compiler with zero LLVM/Xcode/C-toolchain dependencies (no silent fallback; unsupported pairs fail closed with `TargetBlocker`). |
 | `--gpu-backend <DEVICE>` | `cuda`, `spirv` | `build`, `run` (with `--target gpu`) | Select CUDA executable or validated Vulkan SPIR-V shader format. |
 | `--wasi` | flag (default for `--target wasm`, conflicts with `--standalone`) | `build`, `run` | Build/run a WASI Preview 1 command module. |
@@ -64,7 +64,7 @@ zedc run <FILE> [OPTIONS] [-- <ARGS>...]
 | Switch | Values / Default | Description |
 | --- | --- | --- |
 | `<FILE>` | path (required) | Entry `.zed` source file. |
-| `--opt <LEVEL>` | `release` (default), `off`, `debug`, `fast`, `speed` | Optimization & middle-end level (`off` disables middle-end optimizations, UMP allocation elision, and proof-driven opts for debugging; `debug`/`fast` = fast codegen + debug middle-end; `release`/`speed` = full UMP + release middle-end + speed codegen). |
+| `--opt <LEVEL>` | `release` (default), `off`, `debug`, `fast`, `speed` | Optimization & middle-end level (`off` disables middle-end optimizations, Unified Memory Plan (UMP) allocation elision, and proof-driven opts for debugging; `debug`/`fast` = fast codegen + debug middle-end; `release`/`speed` = full UMP + release middle-end + speed codegen). |
 | `--no-proof-opts` | flag | Disable proof-driven lowering optimizations (automatically disabled under `--opt off`). |
 | `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion call depth. |
 | `--verify-pins` | flag | Enforce strict framed BLAKE3 `@hash` import and `zed.pins` verification. |
@@ -481,7 +481,7 @@ zedc info [--path <DIR_OR_FILE>] [--json]
 
 ### 5.10 `zedc kernel-gate`, `cache`, and `opt-audit`
 
-Rattle/Rain-inspired verification, caching, and optimizer telemetry commands wired in `zed/selfhost/zedc/cli_tools_wire/`:
+Formal-kernel verification, content-addressed build caching, and optimizer telemetry commands wired in `zed/selfhost/zedc/cli_tools_wire/`:
 
 ```text
 zedc kernel-gate [--self-test] [--json]
@@ -738,7 +738,7 @@ zedc mcp install [--dry-run] [--uninstall] [--root <DIR>] [--binary <PATH>] [--j
 
 ### 7.3 `zedc lsp`
 
-Run the stdio Language Server Protocol server with RP-DAG incremental file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, intra-doc `[symbol]` link hover/definition/`textDocument/documentLink` (`zed/selfhost/lsp/doc_links_*.zed`), references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
+Run the stdio Language Server Protocol server with incremental reverse-propagation dependency-graph (RP-DAG) file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, intra-doc `[symbol]` link hover/definition/`textDocument/documentLink` (`zed/selfhost/lsp/doc_links_*.zed`), references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
 
 ```text
 zedc lsp [--max-width <N>] [--dot-assign] [--once] [--live-patch]
@@ -749,7 +749,7 @@ zedc lsp [--max-width <N>] [--dot-assign] [--once] [--live-patch]
 | `--max-width <N>` | `110` (default, `CANON_LINE_WIDTH`) | Target max rendered line width for comment reflow. |
 | `--dot-assign` | flag | Format documents using `SyntaxMode::DotAssign`. |
 | `--once` | flag | Exit cleanly after processing a single framed JSON-RPC message. |
-| `--live-patch` | flag | Authorize W^X single-function live patching (`zed/livePatch`). |
+| `--live-patch` | flag | Authorize Write-XOR-Execute (W^X) single-function live patching (`zed/livePatch`). |
 
 ### 7.4 `zedc kernel`
 

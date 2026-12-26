@@ -12,11 +12,11 @@
 
 A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom `zedc` binary—from a full cross-compiling workstation toolchain to a sub-megabyte single-target compiler or a browser-embedded `wasm32-wasi` compiler—with **zero C preprocessor `#ifdef` directives, zero Cargo feature-flag combinatorial explosion, and zero runtime dispatch overhead for excluded targets**.
 
-Instead, `zedc` is parameterized by two orthogonal compile-time (`S0`) records:
+Instead, `zedc` is parameterized by two orthogonal compile-time (stage 0, `S0`) records:
 
 $$\text{CompilerBuild} = \text{HostSpec} \times \text{CompilerTargetProfile}$$
 
-1. **Axis 1 (`HostSpec`)** — *Where `zedc` itself executes*: host OS, CPU ISA, ABI, page size, core/thread budget, scheduler model, atomic vs. non-atomic RC, W^X JIT memory policy, hardware PMU support, and host SIMD tier.
+1. **Axis 1 (`HostSpec`)** — *Where `zedc` itself executes*: host OS, CPU ISA, ABI, page size, core/thread budget, scheduler model, atomic vs. non-atomic RC, Write-XOR-Execute (W^X) JIT memory policy, hardware performance-counter (PMU) support, and host SIMD tier.
 2. **Axis 2 (`CompilerTargetProfile`, referred to as `TargetProfile` in §7.7 / CLI)** — *What `zedc` is compiled to emit and run*: the exact subset of output ISA backends, container linkers, GPU/HDL/MLIR/MCU emitters, and optional CLI subsystems (LSP, MCP, REPL, DWARF, live debug, proof/ABI tools).
 
 Because both records are concrete `S0` constants at the chosen compiler entry point (`zedc build --entry <name> --target <host>`), `S0` partial evaluation (`zed/selfhost/stage/pipeline_pe.zed`) statically folds every host/target dispatch branch and prunes dead match arms (`PePrunedArms`), after which interprocedural tree-shaking (`zed/selfhost/stage/tree_shake.zed` and `zed/selfhost/codegen/tree_shake_cg.zed`) eliminates every unreachable backend, linker, scheduler, and CLI subsystem down to **0 bytes** in the emitted binary.
@@ -371,8 +371,8 @@ When building `zedc-x86_64-linux-self` via `zedc build --entry main_self --targe
    - Every unreachable function, module, static table, and string literal belonging to excluded backends or subsystems is dropped; `compose_func_remap` compacts function IDs and updates `TreeShakeStats` (`compose_tree_shake_stats`).
 4. **Stage 4 — Codegen Defensive Tree-Shake & Stack/Leaf Preparation (`zed/selfhost/codegen/tree_shake_cg.zed`):**
    - `defensive_shake_if_needed` verifies that no dead functions survived post-PE lowering and prunes any newly orphaned helpers after `maybe_inline_leaf_calls` and `contify_module_in_place` inside `run_prepare_module`.
-   - `compute_func_stack_guards_and_leaves` runs iterative $O(V + E)$ Tarjan SCC (with `MAX_BOUNDED_ACYCLIC_DEPTH = 16`) over the compacted residual call graph, remapping `share_roots` (`remap_share_roots`), `jit_overrides` (`remap_jit_overrides`), and `backend_bundle` (`remap_backend_bundle_opt`) into the final `PreparedModule`.
-5. **Stage 5 — Linker ICF & Zero-SDK Container Emission (`zed/backend/link/{icf,dispatch}.zed`):**
+   - `compute_func_stack_guards_and_leaves` runs iterative $O(V + E)$ Tarjan strongly connected components (SCC, with `MAX_BOUNDED_ACYCLIC_DEPTH = 16`) over the compacted residual call graph, remapping `share_roots` (`remap_share_roots`), `jit_overrides` (`remap_jit_overrides`), and `backend_bundle` (`remap_backend_bundle_opt`) into the final `PreparedModule`.
+5. **Stage 5 — Linker Identical Code Folding (ICF) & Zero-SDK Container Emission (`zed/backend/link/{icf,dispatch}.zed`):**
    - `ui_safe_icf` (`zed/backend/link/icf.zed`) merges identical read-only functions and constant blobs in `UnitImage`.
    - The host's native container linker (`elf64_link`, `macho64_link`, `pe_coff_link`, or `wasm32_wasi_link`) emits a stripped standalone executable with zero external SDK or libc bloat, verified by `zed/selfhost/driver/pure_zed_be/audit.zed`.
 
