@@ -1,0 +1,742 @@
+//! Whisper-Style Audio Mel-Filterbank DFT Spectrogram + Dual 1D Conv-GELU Stem
+//! + Transformer Encoder Block (Pure Zed, `PortCaps = []`).
+//!
+//! Pipeline on deterministic 16 kHz multi-formant speech-like PCM chunks:
+//!   1. Hann window + precomputed-twiddle 256-pt real DFT power spectrum (129 bins, 96 frames)
+//!   2. 64-bin HTK triangular Mel filterbank + log10 dynamic-range clamping & normalization
+//!   3. Dual 1D Conv-GELU stem: Conv1D(64->96, k=3, s=1) + GELU, Conv1D(96->96, k=3, s=2) + GELU
+//!      + sinusoidal positional encoding (downsampling 96 -> 48 encoder frames)
+//!   4. Pre-LN Multi-Head Self-Attention (d=96, h=6, dh=16) + Pre-LN GELU FFN (d_ff=192)
+//!      + Post-LayerNorm
+//!
+//! Bit-exact IEEE-754 f64 parity with C99 (`ml_whisper_mel_conv_enc.c`).
+
+PortCaps = [];
+
+local N_DFT: int = 256;
+
+local N_BINS: int = 129;
+
+local HOP: int = 128;
+
+local N_FRAMES: int = 96;
+
+local PCM_LEN: int = 12416;
+
+local N_MELS: int = 64;
+
+local D_MODEL: int = 96;
+
+local T_ENC: int = 48;
+
+local N_HEADS: int = 6;
+
+local D_HEAD: int = 16;
+
+local D_FF: int = 192;
+
+local CHUNKS_PER_SCALE: int = 12;
+
+local W_C1_W: int = 0;
+
+local W_C1_B: int = 18432;
+
+local W_C2_W: int = 18528;
+
+local W_C2_B: int = 46176;
+
+local W_LN1_G: int = 46272;
+
+local W_LN1_B: int = 46368;
+
+local W_WQ: int = 46464;
+
+local W_BQ: int = 55680;
+
+local W_WK: int = 55776;
+
+local W_BK: int = 64992;
+
+local W_WV: int = 65088;
+
+local W_BV: int = 74304;
+
+local W_WO: int = 74400;
+
+local W_BO: int = 83616;
+
+local W_LN2_G: int = 83712;
+
+local W_LN2_B: int = 83808;
+
+local W_FF1_W: int = 83904;
+
+local W_FF1_B: int = 102336;
+
+local W_FF2_W: int = 102528;
+
+local W_FF2_B: int = 120960;
+
+local W_LNF_G: int = 121056;
+
+local W_LNF_B: int = 121152;
+
+local W_TOTAL: int = 121248;
+
+local SR_HZ: f64 = 16000.0;
+
+local PI_VAL: f64 = 3.141592653589793;
+
+local TWO_PI: f64 = 6.283185307179586;
+
+local HALF_PI: f64 = 1.5707963267948966;
+
+local LN2_VAL: f64 = 0.6931471805599453;
+
+local INV_LN10: f64 = 0.4342944819032518;
+
+local LN10_VAL: f64 = 2.302585092994046;
+
+local SQRT_2_OVER_PI: f64 = 0.7978845608028654;
+
+local LN_EPS: f64 = 1.0e-5;
+
+local MEL_FLOOR: f64 = 1.0e-10;
+
+local ATTN_SCALE: f64 = 0.25;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+struct Tables {
+    win: [f64] = [],
+    dft_cos: [f64] = [],
+    dft_sin: [f64] = [],
+    mel_fb: [f64] = [],
+    mel_lo: [int] = [],
+    mel_hi: [int] = [],
+    pos_emb: [f64] = [],
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local floor_i64(x: f64) -> int {
+    k = f64_to_int(x);
+    if f64(k) > x { k - 1 } else { k }
+}
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local max_d(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local at_i(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local set_i(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local sqrt_d(x: f64) -> f64 = if x <= 0.0 { 0.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .sc = 1.0;
+        while m >= 2.0;
+        m' = m * 0.25;
+        sc' = sc * 2.0;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .sc = dn.sc;
+        while m < 0.5;
+        m' = m * 4.0;
+        sc' = sc * 0.5;
+    };
+    y = loop i {
+        initial .v = 0.5 * (up.m + 1.0);
+        while i < 8;
+        v' = 0.5 * (v + up.m / v);
+    }.v;
+    y * up.sc
+};
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { -100.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m >= 1.4142135623730951;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m < 0.7071067811865476;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    p = 1.0 / 13.0 + u2 * (1.0 / 15.0 + u2 * (1.0 / 17.0));
+    q = 1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * p)));
+    poly = 2.0 * u * (1.0 + u2 * (1.0 / 3.0 + u2 * q));
+    poly + f64(up.e) * LN2_VAL
+};
+
+local fast_log10(x: f64) -> f64 = fast_ln(x) * INV_LN10;
+
+local fast_sin(x: f64) -> f64 {
+    q = floor_i64((x + PI_VAL) / TWO_PI);
+    r = x - f64(q) * TWO_PI;
+    a = if r > HALF_PI { PI_VAL - r } else if r < 0.0 - HALF_PI { 0.0 - PI_VAL - r } else { r };
+    a2 = a * a;
+    t1 = 1.0 - a2 * (1.0 / 110.0);
+    t2 = 1.0 - a2 * (1.0 / 72.0) * t1;
+    t3 = 1.0 - a2 * (1.0 / 42.0) * t2;
+    t4 = 1.0 - a2 * (1.0 / 20.0) * t3;
+    a * (1.0 - a2 * (1.0 / 6.0) * t4)
+}
+
+local fast_cos(x: f64) -> f64 = fast_sin(x + HALF_PI);
+
+local gelu(x: f64) -> f64 {
+    z = SQRT_2_OVER_PI * (x + 0.044715 * x * x * x);
+    az = fabs_d(z);
+    e2 = fast_exp(-2.0 * az);
+    t = (1.0 - e2) / (1.0 + e2);
+    th = if z >= 0.0 { t } else { 0.0 - t };
+    0.5 * x * (1.0 + th)
+}
+
+local hz_to_mel(hz: f64) -> f64 = 2595.0 * fast_log10(1.0 + hz / 700.0);
+
+local mel_to_hz(mel: f64) -> f64 = 700.0 * (fast_exp(mel / 2595.0 * LN10_VAL) - 1.0);
+
+local build_mel_fb() -> ([f64], [int], [int]) {
+    m_lo = hz_to_mel(0.0);
+    m_hi = hz_to_mel(SR_HZ * 0.5);
+    pts = for i in 0..<N_MELS + 2 { mel_to_hz(m_lo + (m_hi - m_lo) * f64(i) / f64(N_MELS + 1)) };
+    st = loop m {
+        initial .fb = for _i in 0..<N_MELS * N_BINS { 0.0 };
+        initial .lo_a = for _i in 0..<N_MELS { 0 };
+        initial .hi_a = for _i in 0..<N_MELS { 0 };
+        while m < N_MELS;
+        f_l = at_f(pts, m);
+        f_c = at_f(pts, m + 1);
+        f_r = at_f(pts, m + 2);
+        norm = 2.0 / max_d(f_r - f_l, 1.0);
+        row = loop k {
+            initial .f = fb;
+            initial .lo = N_BINS;
+            initial .hi = 0;
+            while k < N_BINS;
+            fk = f64(k) * SR_HZ / f64(N_DFT);
+            wt = if fk > f_l && fk <= f_c { (fk - f_l) / max_d(f_c - f_l, 1.0e-9) * norm } else if fk > f_c
+                && fk < f_r { (f_r - fk) / max_d(f_r - f_c, 1.0e-9) * norm } else { 0.0 };
+            f' = set_f(f, m * N_BINS + k, wt);
+            lo' = if wt > 0.0 && k < lo { k } else { lo };
+            hi' = if wt > 0.0 && k + 1 > hi { k + 1 } else { hi };
+        };
+        fb' = row.f;
+        lo_a' = set_i(lo_a, m, if row.lo < row.hi { row.lo } else { 0 });
+        hi_a' = set_i(hi_a, m, if row.lo < row.hi { row.hi } else { 0 });
+    };
+    (st.fb, st.lo_a, st.hi_a)
+}
+
+local init_tables() -> Tables {
+    win = for n in 0..<N_DFT { 0.5 * (1.0 - fast_cos(TWO_PI * f64(n) / f64(N_DFT))) };
+    tw = loop k {
+        initial .ct = for _i in 0..<N_BINS * N_DFT { 0.0 };
+        initial .st = for _i in 0..<N_BINS * N_DFT { 0.0 };
+        while k < N_BINS;
+        w_k = TWO_PI * f64(k) / f64(N_DFT);
+        base = k * N_DFT;
+        row = loop n {
+            initial .c = ct;
+            initial .s = st;
+            while n < N_DFT;
+            ang = w_k * f64(n);
+            c' = set_f(c, base + n, fast_cos(ang));
+            s' = set_f(s, base + n, fast_sin(ang));
+        };
+        ct' = row.c;
+        st' = row.s;
+    };
+    (mel_fb, mel_lo, mel_hi) = build_mel_fb();
+    half_d = f64(D_MODEL / 2);
+    pos_emb = loop t {
+        initial .pe = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        while t < T_ENC;
+        pe' = loop i {
+            initial .p = pe;
+            while i < D_MODEL / 2;
+            inv_f = fast_exp(-LN10_VAL * 4.0 * f64(i) / half_d);
+            ang = f64(t) * inv_f;
+            p1 = set_f(p, t * D_MODEL + 2 * i, fast_sin(ang));
+            p' = set_f(p1, t * D_MODEL + 2 * i + 1, fast_cos(ang));
+        }.p;
+    }.pe;
+    Tables(win:, dft_cos: tw.ct, dft_sin: tw.st, mel_fb:, mel_lo:, mel_hi:, pos_emb:)
+}
+
+local init_weights() -> [f64] {
+    w0 = loop i {
+        initial .w = for _k in 0..<W_TOTAL { 0.0 };
+        initial .s = 135792468;
+        while i < W_TOTAL;
+        ns = lcg_next(s);
+        u = f64(ns) / 1073741824.0 - 1.0;
+        w' = set_f(w, i, u * 0.08);
+        s' = ns;
+    }.w;
+    loop i {
+        initial .w = w0;
+        while i < D_MODEL;
+        w1 = set_f(w, W_LN1_G + i, 1.0 + at_f(w, W_LN1_G + i) * 0.1);
+        w2 = set_f(w1, W_LN1_B + i, at_f(w1, W_LN1_B + i) * 0.05);
+        w3 = set_f(w2, W_LN2_G + i, 1.0 + at_f(w2, W_LN2_G + i) * 0.1);
+        w4 = set_f(w3, W_LN2_B + i, at_f(w3, W_LN2_B + i) * 0.05);
+        w5 = set_f(w4, W_LNF_G + i, 1.0 + at_f(w4, W_LNF_G + i) * 0.1);
+        w' = set_f(w5, W_LNF_B + i, at_f(w5, W_LNF_B + i) * 0.05);
+    }.w
+}
+
+local gen_pcm_chunk(pcm_in: [f64], seed: int, chunk_idx: int) -> ([f64], int) {
+    f0 = 110.0 + f64(chunk_idx - chunk_idx / 7 * 7) * 18.5;
+    c3 = chunk_idx * 3;
+    f1 = 520.0 + f64(c3 - c3 / 5 * 5) * 95.0;
+    c5 = chunk_idx * 5;
+    f2 = 1480.0 + f64(c5 - c5 / 6 * 6) * 140.0;
+    c2 = chunk_idx * 2;
+    f3 = 2650.0 + f64(c2 - c2 / 4 * 4) * 110.0;
+    r = loop i {
+        initial .pcm = pcm_in;
+        initial .s = seed;
+        while i < PCM_LEN;
+        ns = lcg_next(s);
+        t = f64(i) / SR_HZ;
+        env = 0.55 + 0.45 * fast_sin(TWO_PI * 2.5 * t + f64(chunk_idx) * 0.4);
+        sig = 0.42 * fast_sin(TWO_PI * f0 * t)
+            + 0.28 * fast_sin(TWO_PI * f1 * t + 0.3)
+            + 0.18 * fast_sin(TWO_PI * f2 * t + 0.7)
+            + 0.10 * fast_sin(TWO_PI * f3 * t + 1.1);
+        noise = (f64(ns) / 1073741824.0 - 1.0) * 0.03;
+        pcm' = set_f(pcm, i, env * sig + noise);
+        s' = ns;
+    };
+    (r.pcm, r.s)
+}
+
+local compute_log_mel_dft(pcm: [f64], mel_in: [f64], wbuf_in: [f64], pwr_in: [f64], tb: Tables) -> (
+    [f64],
+    [f64],
+    [f64],
+) {
+    st = loop f {
+        initial .mel = mel_in;
+        initial .wbuf = wbuf_in;
+        initial .pwr = pwr_in;
+        initial .max_log = -1.0e9;
+        while f < N_FRAMES;
+        off = f * HOP;
+        wb = loop n {
+            initial .b = wbuf;
+            while n < N_DFT;
+            b' = set_f(b, n, at_f(pcm, off + n) * at_f(tb.win, n));
+        }.b;
+        pw = loop k {
+            initial .p = pwr;
+            while k < N_BINS;
+            base = k * N_DFT;
+            acc = loop n {
+                initial .re = 0.0;
+                initial .im = 0.0;
+                while n < N_DFT;
+                x = at_f(wb, n);
+                re' = re + x * at_f(tb.dft_cos, base + n);
+                im' = im - x * at_f(tb.dft_sin, base + n);
+            };
+            p' = set_f(p, k, acc.re * acc.re + acc.im * acc.im);
+        }.p;
+        mr = loop m {
+            initial .ml = mel;
+            initial .mx = max_log;
+            while m < N_MELS;
+            lo = at_i(tb.mel_lo, m);
+            hi = at_i(tb.mel_hi, m);
+            e = loop {
+                initial .k = lo;
+                initial .s = 0.0;
+                while k < hi;
+                s' = s + at_f(tb.mel_fb, m * N_BINS + k) * at_f(pw, k);
+                k' = k + 1;
+            }.s;
+            lv = fast_log10(max_d(e, MEL_FLOOR));
+            ml' = set_f(ml, m * N_FRAMES + f, lv);
+            mx' = if lv > mx { lv } else { mx };
+        };
+        mel' = mr.ml;
+        wbuf' = wb;
+        pwr' = pw;
+        max_log' = mr.mx;
+    };
+    floor_val = st.max_log - 8.0;
+    m_out = loop i {
+        initial .ml = st.mel;
+        while i < N_MELS * N_FRAMES;
+        v = max_d(at_f(ml, i), floor_val);
+        ml' = set_f(ml, i, (v + 4.0) * 0.25);
+    }.ml;
+    (m_out, st.wbuf, st.pwr)
+}
+
+local conv1d_gelu(
+    inp: [f64],
+    out_in: [f64],
+    w: [f64],
+    w_off: int,
+    b_off: int,
+    c_in: int,
+    c_out: int,
+    t_in: int,
+    stride: int,
+    add_pos: bool,
+    pos_emb: [f64],
+) -> [f64] {
+    t_out = t_in / stride;
+    loop oc {
+        initial .out = out_in;
+        while oc < c_out;
+        bias = at_f(w, b_off + oc);
+        oc_w = w_off + oc * c_in * 3;
+        out' = loop to {
+            initial .o = out;
+            while to < t_out;
+            tc = to * stride;
+            acc = loop ic {
+                initial .s = bias;
+                while ic < c_in;
+                iw = oc_w + ic * 3;
+                ib = ic * t_in;
+                s1 = if tc > 0 { s + at_f(inp, ib + tc - 1) * at_f(w, iw) } else { s };
+                s2 = s1 + at_f(inp, ib + tc) * at_f(w, iw + 1);
+                s' = if tc + 1 < t_in { s2 + at_f(inp, ib + tc + 1) * at_f(w, iw + 2) } else { s2 };
+            }.s;
+            val = gelu(acc);
+            o' = if add_pos { set_f(o, to * c_out + oc, val + at_f(pos_emb, to * c_out + oc)) } else {
+                set_f(o, oc * t_out + to, val)
+            };
+        }.o;
+    }.out
+}
+
+local layernorm(inp: [f64], out_in: [f64], w: [f64], g_off: int, b_off: int) -> [f64] {
+    inv_d = 1.0 / f64(D_MODEL);
+    loop t {
+        initial .out = out_in;
+        while t < T_ENC;
+        base = t * D_MODEL;
+        sum = loop d {
+            initial .s = 0.0;
+            while d < D_MODEL;
+            s' = s + at_f(inp, base + d);
+        }.s;
+        mean = sum * inv_d;
+        vs = loop d {
+            initial .s = 0.0;
+            while d < D_MODEL;
+            diff = at_f(inp, base + d) - mean;
+            s' = s + diff * diff;
+        }.s;
+        inv_std = 1.0 / sqrt_d(vs * inv_d + LN_EPS);
+        out' = loop d {
+            initial .o = out;
+            while d < D_MODEL;
+            n = (at_f(inp, base + d) - mean) * inv_std;
+            o' = set_f(o, base + d, n * at_f(w, g_off + d) + at_f(w, b_off + d));
+        }.o;
+    }.out
+}
+
+local linear_proj(
+    inp: [f64],
+    out_in: [f64],
+    w: [f64],
+    w_off: int,
+    b_off: int,
+    d_in: int,
+    d_out: int,
+    use_gelu: bool,
+) -> [f64] = loop t {
+    initial .out = out_in;
+    while t < T_ENC;
+    ib = t * d_in;
+    ob = t * d_out;
+    out' = loop o {
+        initial .ot = out;
+        while o < d_out;
+        wb = w_off + o * d_in;
+        acc = loop i {
+            initial .s = at_f(w, b_off + o);
+            while i < d_in;
+            s' = s + at_f(inp, ib + i) * at_f(w, wb + i);
+        }.s;
+        ot' = set_f(ot, ob + o, if use_gelu { gelu(acc) } else { acc });
+    }.ot;
+}.out;
+
+local mhsa_core(q: [f64], k: [f64], v: [f64], ctx_in: [f64], sc_in: [f64]) -> ([f64], [f64]) {
+    st = loop h {
+        initial .ctx = ctx_in;
+        initial .sc = sc_in;
+        while h < N_HEADS;
+        hd = h * D_HEAD;
+        qr = loop tq {
+            initial .c = ctx;
+            initial .s = sc;
+            while tq < T_ENC;
+            qb = tq * D_MODEL + hd;
+            sr = loop tk {
+                initial .sa = s;
+                initial .mx = -1.0e9;
+                while tk < T_ENC;
+                kb = tk * D_MODEL + hd;
+                dot = loop d {
+                    initial .a = 0.0;
+                    while d < D_HEAD;
+                    a' = a + at_f(q, qb + d) * at_f(k, kb + d);
+                }.a;
+                sv = dot * ATTN_SCALE;
+                sa' = set_f(sa, tk, sv);
+                mx' = if sv > mx { sv } else { mx };
+            };
+            er = loop tk {
+                initial .sa = sr.sa;
+                initial .se = 0.0;
+                while tk < T_ENC;
+                ev = fast_exp(at_f(sa, tk) - sr.mx);
+                sa' = set_f(sa, tk, ev);
+                se' = se + ev;
+            };
+            inv_s = 1.0 / er.se;
+            c' = loop d {
+                initial .ca = c;
+                while d < D_HEAD;
+                acc = loop tk {
+                    initial .a = 0.0;
+                    while tk < T_ENC;
+                    a' = a + at_f(er.sa, tk) * inv_s * at_f(v, tk * D_MODEL + hd + d);
+                }.a;
+                ca' = set_f(ca, qb + d, acc);
+            }.ca;
+            s' = er.sa;
+        };
+        ctx' = qr.c;
+        sc' = qr.s;
+    };
+    (st.ctx, st.sc)
+}
+
+local add_res(x_in: [f64], p: [f64]) -> [f64] = loop i {
+    initial .x = x_in;
+    while i < T_ENC * D_MODEL;
+    x' = set_f(x, i, at_f(x, i) + at_f(p, i));
+}.x;
+
+local encoder_block(
+    x: [f64],
+    ln_b: [f64],
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    ctx: [f64],
+    proj: [f64],
+    ff_h: [f64],
+    scores: [f64],
+    w: [f64],
+) -> ([f64], [f64], [f64], [f64], [f64], [f64], [f64], [f64], [f64]) {
+    ln1 = layernorm(x, ln_b, w, W_LN1_G, W_LN1_B);
+    q1 = linear_proj(ln1, q, w, W_WQ, W_BQ, D_MODEL, D_MODEL, false);
+    k1 = linear_proj(ln1, k, w, W_WK, W_BK, D_MODEL, D_MODEL, false);
+    v1 = linear_proj(ln1, v, w, W_WV, W_BV, D_MODEL, D_MODEL, false);
+    (ctx1, sc1) = mhsa_core(q1, k1, v1, ctx, scores);
+    p1 = linear_proj(ctx1, proj, w, W_WO, W_BO, D_MODEL, D_MODEL, false);
+    x1 = add_res(x, p1);
+    ln2 = layernorm(x1, ln1, w, W_LN2_G, W_LN2_B);
+    ff1 = linear_proj(ln2, ff_h, w, W_FF1_W, W_FF1_B, D_MODEL, D_FF, true);
+    p2 = linear_proj(ff1, p1, w, W_FF2_W, W_FF2_B, D_FF, D_MODEL, false);
+    x2 = add_res(x1, p2);
+    (x2, ln2, q1, k1, v1, ctx1, p2, ff1, sc1)
+}
+
+local l2_norm(a: [f64], n: int) -> f64 = sqrt_d(
+    loop i {
+        initial .s = 0.0;
+        while i < n;
+        v = at_f(a, i);
+        s' = s + v * v;
+    }.s,
+);
+
+local fnv64_byte(hi: int, lo: int, b: int) -> (int, int) {
+    xlo = bitXor(lo, bitAnd(b, 255));
+    plo = xlo * 435;
+    nlo = bitAnd(plo, 4294967295);
+    carry = shr(plo, 32);
+    nhi = bitAnd(hi * 435 + xlo * 256 + carry, 4294967295);
+    (nhi, nlo)
+}
+
+local fnv64_range(hh: int, hl: int, a: [f64], n: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < n;
+        q = round_i64(at_f(a, i) * 1.0e6);
+        (h1, l1) = fnv64_byte(hi, lo, bitAnd(q, 255));
+        (h2, l2) = fnv64_byte(h1, l1, bitAnd(shr(q, 8), 255));
+        (h3, l3) = fnv64_byte(h2, l2, bitAnd(shr(q, 16), 255));
+        (h4, l4) = fnv64_byte(h3, l3, bitAnd(shr(q, 24), 255));
+        hi' = h4;
+        lo' = l4;
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    ch = HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0";
+    s' = s ++ ch;
+}.s;
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+/// CLI entrypoint for the Mel-Filterbank DFT Spectrogram + Dual Conv1D-GELU Stem + Encoder benchmark.
+main(m: MainArgs) -> int {
+    argv = m.args;
+    scale = if argv.len > 1 {
+        arg1 = argv[1] else #outOfBounds -> @sentinel "";
+        parse_pos_int(arg1, 1)
+    } else { 1 };
+    chunks = CHUNKS_PER_SCALE * scale;
+    tb = init_tables();
+    w = init_weights();
+    res = loop c {
+        initial .pcm = for _i in 0..<PCM_LEN { 0.0 };
+        initial .wbuf = for _i in 0..<N_DFT { 0.0 };
+        initial .pwr = for _i in 0..<N_BINS { 0.0 };
+        initial .mel = for _i in 0..<N_MELS * N_FRAMES { 0.0 };
+        initial .c1 = for _i in 0..<D_MODEL * N_FRAMES { 0.0 };
+        initial .x = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .ln_b = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .q = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .k = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .v = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .ctx = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .proj = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .ff_h = for _i in 0..<T_ENC * D_FF { 0.0 };
+        initial .scores = for _i in 0..<T_ENC { 0.0 };
+        initial .out = for _i in 0..<T_ENC * D_MODEL { 0.0 };
+        initial .seed = 271828182;
+        initial .mel_l2 = 0.0;
+        initial .stem_l2 = 0.0;
+        initial .enc_l2 = 0.0;
+        initial .h_hi = 3421674724;
+        initial .h_lo = 2216829733;
+        while c < chunks;
+        (p1, s1) = gen_pcm_chunk(pcm, seed, c);
+        (m1, wb1, pw1) = compute_log_mel_dft(p1, mel, wbuf, pwr, tb);
+        h1 = conv1d_gelu(m1, c1, w, W_C1_W, W_C1_B, N_MELS, D_MODEL, N_FRAMES, 1, false, tb.pos_emb);
+        x0 = conv1d_gelu(h1, x, w, W_C2_W, W_C2_B, D_MODEL, D_MODEL, N_FRAMES, 2, true, tb.pos_emb);
+        sl = stem_l2 + l2_norm(x0, T_ENC * D_MODEL);
+        (hh1, hl1) = fnv64_range(h_hi, h_lo, m1, N_MELS * N_FRAMES);
+        (hh2, hl2) = fnv64_range(hh1, hl1, x0, T_ENC * D_MODEL);
+        (x1, l1, q1, k1, v1, ct1, pr1, f1, sc1) = encoder_block(
+            x0,
+            ln_b,
+            q,
+            k,
+            v,
+            ctx,
+            proj,
+            ff_h,
+            scores,
+            w,
+        );
+        o1 = layernorm(x1, out, w, W_LNF_G, W_LNF_B);
+        (hh3, hl3) = fnv64_range(hh2, hl2, o1, T_ENC * D_MODEL);
+        pcm' = p1;
+        wbuf' = wb1;
+        pwr' = pw1;
+        mel' = m1;
+        c1' = h1;
+        x' = x1;
+        ln_b' = l1;
+        q' = q1;
+        k' = k1;
+        v' = v1;
+        ctx' = ct1;
+        proj' = pr1;
+        ff_h' = f1;
+        scores' = sc1;
+        out' = o1;
+        seed' = s1;
+        mel_l2' = mel_l2 + l2_norm(m1, N_MELS * N_FRAMES);
+        stem_l2' = sl;
+        enc_l2' = enc_l2 + l2_norm(o1, T_ENC * D_MODEL);
+        h_hi' = hh3;
+        h_lo' = hl3;
+    };
+    st = loop i {
+        initial .sum = 0.0;
+        initial .mx = 0.0;
+        while i < T_ENC * D_MODEL;
+        val = at_f(res.out, i);
+        av = fabs_d(val);
+        sum' = sum + val;
+        mx' = if av > mx { av } else { mx };
+    };
+    m.stdout <- "ml_whisper_mel_conv_enc scale=${scale} chunks=${chunks} frames=${chunks * N_FRAMES}"
+        ++ " n_dft=${N_DFT} n_mels=${N_MELS} d_model=${D_MODEL} t_enc=${T_ENC}\n"
+        ++ "metrics mel_l2_e6=${round_i64(res.mel_l2 * 1.0e6)} stem_l2_e6=${round_i64(res.stem_l2 * 1.0e6)}"
+        ++ " enc_l2_e6=${round_i64(res.enc_l2 * 1.0e6)}"
+        ++ " enc_mean_e6=${round_i64(st.sum / f64(T_ENC * D_MODEL) * 1.0e6)}"
+        ++ " enc_max_e6=${round_i64(st.mx * 1.0e6)} fnv64=${u32_hex(res.h_hi) ++ u32_hex(res.h_lo)}\n";
+    0
+}
