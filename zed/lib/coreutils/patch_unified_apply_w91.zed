@@ -1,0 +1,437 @@
+//! Pure-Zed (`PortCaps = []`) coreutils unified diff (`diff -u`) parser, hunk context matcher with fuzz and
+//! offset search, and forward/reverse patch applier (`zed/lib/coreutils/patch_unified_apply_w91.zed`).
+
+PortCaps = [];
+
+import coreutils.patch_unified_apply_w91_helpers.{
+    DiffLine,
+    Hunk,
+    MultiFileDiff,
+    OpKind,
+    PatchErr,
+    UnifiedDiff,
+    w91_abs,
+    w91_dl_at,
+    w91_hk_at,
+    w91_join_lines,
+    w91_lines_eq,
+    w91_max,
+    w91_min,
+    w91_parse_hunk_hdr,
+    w91_parse_multi_diff,
+    w91_parse_unified_diff,
+    w91_s_at,
+    w91_split_lines,
+    w91_strip_prefix,
+};
+
+local MAX_FUZZ_CAP = 64;
+
+local MAX_OFFSET_CAP = 1000000;
+
+local MAX_HUNKS_CAP = 100000;
+
+/// Options controlling unified-diff patch matching and application (`-R`, `-F`, `-p`, `-l`).
+struct PatchOpts {
+    reverse: bool = false,
+    max_fuzz: int = 2,
+    max_offset: int = 10000,
+    strip_level: int = 0,
+    ignore_ws: bool = false,
+    dry_run: bool = false,
+    keep_partial: bool = false,
+    detect_reversed: bool = true,
+    max_hunks: int = 4096,
+}
+
+/// Per-hunk application outcome recorded in [PatchOutcome].
+struct HunkOutcome {
+    index: int = 0,
+    target_line: int = 0,
+    matched_line: int = 0,
+    offset: int = 0,
+    fuzz: int = 0,
+    applied: bool = false,
+}
+
+/// Result of applying a unified diff to a document.
+struct PatchOutcome {
+    text: Utf8String = "",
+    old_file: Utf8String = "",
+    new_file: Utf8String = "",
+    applied_count: int = 0,
+    rejected_count: int = 0,
+    max_fuzz_used: int = 0,
+    max_offset_used: int = 0,
+    outcomes: [HunkOutcome] = [],
+    rejected: [Hunk] = [],
+}
+
+/// Match location returned by [find_hunk_match].
+struct MatchLoc {
+    matched: bool = false,
+    line_idx: int = 0,
+    offset: int = 0,
+    fuzz: int = 0,
+    lead_trim: int = 0,
+    trail_trim: int = 0,
+}
+
+local struct HunkMeta {
+    old_lines: [Utf8String] = [],
+    lead_ctx: int = 0,
+    trail_ctx: int = 0,
+    has_del: bool = false,
+}
+
+local struct ApplyState {
+    doc: [Utf8String] = [],
+    has_nl: bool = true,
+    min_pos: int = 0,
+    cum_delta: int = 0,
+    applied: int = 0,
+    rejected: int = 0,
+    max_fz: int = 0,
+    max_off: int = 0,
+    outcomes: [HunkOutcome] = [],
+    rejs: [Hunk] = [],
+    err: PatchErr | #ok = #ok,
+}
+
+/// Strips [level] leading slash-delimited path components (POSIX `patch -p N`).
+strip_path_prefix(path: Utf8String, level: int) -> Utf8String = w91_strip_prefix(path, level);
+
+/// Parses a single unified diff hunk header (`@@ -a[,b] +c[,d] @@[ section]`).
+parse_hunk_header(line: Utf8String) -> Hunk | PatchErr = w91_parse_hunk_hdr(line);
+
+/// Parses a single-file unified diff patch into file headers and validated [Hunk] entries.
+parse_unified_diff(patch_text: Utf8String, max_hunks: int) -> UnifiedDiff | PatchErr = w91_parse_unified_diff(
+    patch_text,
+    max_hunks,
+);
+
+/// Parses a multi-file unified diff stream into a [MultiFileDiff].
+parse_multi_unified_diff(patch_text: Utf8String, max_hunks: int) -> MultiFileDiff
+    | PatchErr = w91_parse_multi_diff(patch_text, max_hunks);
+
+/// Reverses a single [Hunk] for `patch -R` (exact involution).
+reverse_hunk(hunk: Hunk) -> Hunk {
+    rev_lines = loop i {
+        initial .out: [DiffLine] = [];
+        while i < hunk.lines.len;
+        dl = w91_dl_at(hunk.lines, i);
+        nk = match dl.kind { #ctx -> #ctx, #del -> #add, #add -> #del };
+        out' = out.push(dl with { kind = nk });
+    }.out;
+    Hunk(
+        old_start: hunk.new_start,
+        old_count: hunk.new_count,
+        new_start: hunk.old_start,
+        new_count: hunk.old_count,
+        section: hunk.section,
+        lines: rev_lines,
+    )
+}
+
+/// Reverses an entire [UnifiedDiff] for `patch -R` (exact involution).
+reverse_diff(diff: UnifiedDiff) -> UnifiedDiff {
+    rev_hunks = loop i {
+        initial .out: [Hunk] = [];
+        while i < diff.hunks.len;
+        out' = out.push(reverse_hunk(w91_hk_at(diff.hunks, i)));
+    }.out;
+    UnifiedDiff(
+        old_file: diff.new_file,
+        new_file: diff.old_file,
+        old_ts: diff.new_ts,
+        new_ts: diff.old_ts,
+        hunks: rev_hunks,
+    )
+}
+
+local validate_opts(opts: PatchOpts) -> PatchErr | #ok = if opts.max_fuzz < 0
+    || opts.max_fuzz > MAX_FUZZ_CAP
+    || opts.max_offset < 0
+    || opts.max_offset > MAX_OFFSET_CAP
+    || opts.strip_level < 0
+    || opts.max_hunks <= 0
+    || opts.max_hunks > MAX_HUNKS_CAP { #invalidConfig } else { #ok };
+
+local inspect_hunk(hunk: Hunk) -> HunkMeta {
+    old_st = loop i {
+        initial .old_lines: [Utf8String] = [];
+        initial .has_del = false;
+        while i < hunk.lines.len;
+        dl = w91_dl_at(hunk.lines, i);
+        (old_lines', has_del') = match dl.kind {
+            #ctx -> (old_lines.push(dl.text), has_del),
+            #del -> (old_lines.push(dl.text), true),
+            #add -> (old_lines, has_del),
+        };
+    };
+    lead = loop i {
+        initial .cnt = 0;
+        initial .active = true;
+        while i < hunk.lines.len && active;
+        dl = w91_dl_at(hunk.lines, i);
+        (cnt', active') = if dl.kind is #ctx { (cnt + 1, true) } else { (cnt, false) };
+    }.cnt;
+    trail = loop i {
+        initial .cnt = 0;
+        initial .active = true;
+        while i < hunk.lines.len && active;
+        dl = w91_dl_at(hunk.lines, hunk.lines.len - 1 - i);
+        (cnt', active') = if dl.kind is #ctx { (cnt + 1, true) } else { (cnt, false) };
+    }.cnt;
+    HunkMeta(old_lines: old_st.old_lines, lead_ctx: lead, trail_ctx: trail, has_del: old_st.has_del)
+}
+
+local match_slice_at(
+    doc: [Utf8String],
+    pos: int,
+    old_lines: [Utf8String],
+    lead_trim: int,
+    match_len: int,
+    ignore_ws: bool,
+) -> bool = if pos < 0 || pos + match_len > doc.len { false } else {
+    loop i {
+        initial .ok = true;
+        while i < match_len && ok;
+        ok' = w91_lines_eq(w91_s_at(doc, pos + i), w91_s_at(old_lines, lead_trim + i), ignore_ws);
+    }.ok
+};
+
+local search_at_fuzz(
+    doc: [Utf8String],
+    meta: HunkMeta,
+    base_pos: int,
+    min_pos: int,
+    max_offset: int,
+    fuzz: int,
+    ignore_ws: bool,
+) -> MatchLoc {
+    lead_trim = w91_min(fuzz, meta.lead_ctx);
+    trail_trim = w91_min(fuzz, meta.trail_ctx);
+    old_total = meta.old_lines.len;
+    match_len = old_total - lead_trim - trail_trim;
+    invalid_pure_ins = old_total > 0 && !meta.has_del && match_len <= 0;
+    if match_len < 0 || invalid_pure_ins { MatchLoc(matched: false) } else if old_total == 0 {
+        p = w91_max(min_pos, w91_min(base_pos, doc.len));
+        if fuzz == 0 {
+            MatchLoc(matched: true, line_idx: p, offset: p - base_pos, fuzz: 0, lead_trim: 0, trail_trim: 0)
+        } else { MatchLoc(matched: false) }
+    } else {
+        exp_pos = base_pos + lead_trim;
+        max_start = doc.len - match_len;
+        eff_max = w91_min(max_offset, doc.len + w91_abs(exp_pos) + 1);
+        st = loop d {
+            initial .hit = MatchLoc(matched: false);
+            while d <= eff_max && !hit.matched;
+            p_plus = exp_pos + d;
+            ok_plus = p_plus >= min_pos
+                && p_plus <= max_start
+                && match_slice_at(doc, p_plus, meta.old_lines, lead_trim, match_len, ignore_ws);
+            p_minus = exp_pos - d;
+            ok_minus = d > 0
+                && !ok_plus
+                && p_minus >= min_pos
+                && p_minus <= max_start
+                && match_slice_at(doc, p_minus, meta.old_lines, lead_trim, match_len, ignore_ws);
+            hit' = if ok_plus {
+                MatchLoc(matched: true, line_idx: p_plus, offset: d, fuzz:, lead_trim:, trail_trim:)
+            } else if ok_minus {
+                MatchLoc(matched: true, line_idx: p_minus, offset: -d, fuzz:, lead_trim:, trail_trim:)
+            } else { hit };
+        };
+        st.hit
+    }
+}
+
+/// Searches [doc] for the best fuzz/offset match of [hunk] starting at [expected_pos] (>= [min_pos]).
+find_hunk_match(doc: [Utf8String], hunk: Hunk, expected_pos: int, min_pos: int, opts: PatchOpts) -> MatchLoc {
+    meta = inspect_hunk(hunk);
+    max_ctx = w91_max(meta.lead_ctx, meta.trail_ctx);
+    eff_fuzz = w91_min(opts.max_fuzz, max_ctx);
+    loop f {
+        initial .best = MatchLoc(matched: false);
+        while f <= eff_fuzz && !best.matched;
+        best' = search_at_fuzz(doc, meta, expected_pos, min_pos, opts.max_offset, f, opts.ignore_ws);
+    }.best
+}
+
+local hunk_ends_no_nl(hunk: Hunk) -> (bool, bool) {
+    // Returns (has_new_side_line, last_new_side_no_newline).
+    st = loop i {
+        initial .found = false;
+        initial .no_nl = false;
+        while i < hunk.lines.len;
+        dl = w91_dl_at(hunk.lines, i);
+        (found', no_nl') = match dl.kind {
+            #ctx -> (true, dl.no_newline),
+            #add -> (true, dl.no_newline),
+            #del -> (found, no_nl),
+        };
+    };
+    (st.found, st.no_nl)
+}
+
+local splice_hunk(doc: [Utf8String], has_nl: bool, hunk: Hunk, loc: MatchLoc) -> ([Utf8String], bool, int) {
+    old_span = hunk.old_count - loc.lead_trim - loc.trail_trim;
+    suffix_start = loc.line_idx + old_span;
+    core_end_idx = hunk.lines.len - loc.trail_trim;
+    pref = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < loc.line_idx;
+        acc' = acc.push(w91_s_at(doc, i));
+    }.acc;
+    mid = loop i {
+        initial .acc = pref;
+        initial .doc_i = loc.line_idx;
+        initial .emitted = 0;
+        while loc.lead_trim + i < core_end_idx;
+        dl = w91_dl_at(hunk.lines, loc.lead_trim + i);
+        (acc', doc_i', emitted') = match dl.kind {
+            #ctx -> (acc.push(w91_s_at(doc, doc_i)), doc_i + 1, emitted + 1),
+            #del -> (acc, doc_i + 1, emitted),
+            #add -> (acc.push(dl.text), doc_i, emitted + 1),
+        };
+    };
+    full = loop i {
+        initial .acc = mid.acc;
+        while suffix_start + i < doc.len;
+        acc' = acc.push(w91_s_at(doc, suffix_start + i));
+    }.acc;
+    next_nl = if full.len == 0 { true } else if suffix_start == doc.len {
+        (has_new, last_no_nl) = hunk_ends_no_nl(hunk);
+        if has_new { !last_no_nl } else { has_nl }
+    } else { has_nl };
+    (full, next_nl, mid.emitted)
+}
+
+local step_apply_hunk(st: ApplyState, idx: int, hunk: Hunk, opts: PatchOpts) -> ApplyState {
+    base_pos = if hunk.old_start == 0 { 0 } else { hunk.old_start - 1 + st.cum_delta };
+    loc = find_hunk_match(st.doc, hunk, base_pos, st.min_pos, opts);
+    if loc.matched {
+        (ndoc, nnl, core_new) = splice_hunk(st.doc, st.has_nl, hunk, loc);
+        core_old = hunk.old_count - loc.lead_trim - loc.trail_trim;
+        rep = HunkOutcome(
+            index: idx,
+            target_line: if hunk.old_start == 0 { 1 } else { hunk.old_start },
+            matched_line: w91_max(1, loc.line_idx - loc.lead_trim + 1),
+            offset: loc.offset,
+            fuzz: loc.fuzz,
+            applied: true,
+        );
+        st with {
+            doc = ndoc,
+            has_nl = nnl,
+            min_pos = loc.line_idx + core_new,
+            cum_delta = st.cum_delta + (core_new - core_old),
+            applied = st.applied + 1,
+            max_fz = w91_max(st.max_fz, loc.fuzz),
+            max_off = w91_max(st.max_off, w91_abs(loc.offset)),
+            outcomes = st.outcomes.push(rep),
+        }
+    } else {
+        rev_opts = opts with { max_fuzz = 0 };
+        rev_hk = reverse_hunk(hunk);
+        rev_base = if rev_hk.old_start == 0 { 0 } else { rev_hk.old_start - 1 + st.cum_delta };
+        is_already = opts.detect_reversed
+            && st.applied == 0
+            && find_hunk_match(st.doc, rev_hk, rev_base, st.min_pos, rev_opts).matched;
+        if is_already { st with { err = #alreadyApplied } } else if opts.keep_partial {
+            rep = HunkOutcome(
+                index: idx,
+                target_line: if hunk.old_start == 0 { 1 } else { hunk.old_start },
+                matched_line: 0,
+                offset: 0,
+                fuzz: 0,
+                applied: false,
+            );
+            st with {
+                rejected = st.rejected + 1,
+                outcomes = st.outcomes.push(rep),
+                rejs = st.rejs.push(hunk),
+            }
+        } else { st with { err = #hunkRejected } }
+    }
+}
+
+/// Applies a parsed [UnifiedDiff] to [source] using [opts].
+apply_parsed_diff(source: Utf8String, diff: UnifiedDiff, opts: PatchOpts) -> PatchOutcome | PatchErr {
+    v = validate_opts(opts);
+    if v is PatchErr { v } else {
+        eff = if opts.reverse { reverse_diff(diff) } else { diff };
+        if eff.hunks.len == 0 { #emptyPatch } else {
+            (lines, has_nl) = w91_split_lines(source);
+            st = loop i {
+                initial .cur = ApplyState(doc: lines, has_nl:);
+                while i < eff.hunks.len && cur.err is #ok;
+                cur' = step_apply_hunk(cur, i, w91_hk_at(eff.hunks, i), opts);
+            }.cur;
+            if st.err is PatchErr { st.err } else {
+                out_text = if opts.dry_run { source } else { w91_join_lines(st.doc, st.has_nl) };
+                PatchOutcome(
+                    text: out_text,
+                    old_file: w91_strip_prefix(eff.old_file, opts.strip_level),
+                    new_file: w91_strip_prefix(eff.new_file, opts.strip_level),
+                    applied_count: st.applied,
+                    rejected_count: st.rejected,
+                    max_fuzz_used: st.max_fz,
+                    max_offset_used: st.max_off,
+                    outcomes: st.outcomes,
+                    rejected: st.rejs,
+                )
+            }
+        }
+    }
+}
+
+/// Parses [patch_text] and applies it to [source] using [opts].
+apply_unified_diff(source: Utf8String, patch_text: Utf8String, opts: PatchOpts) -> PatchOutcome | PatchErr {
+    v = validate_opts(opts);
+    if v is PatchErr { v } else {
+        parsed = w91_parse_unified_diff(patch_text, opts.max_hunks);
+        if parsed is PatchErr { parsed } else { apply_parsed_diff(source, parsed, opts) }
+    }
+}
+
+local format_hunk_lines(hk: Hunk) -> [Utf8String] {
+    sec = if hk.section == "" { "" } else { " " ++ hk.section };
+    hdr = "@@ -${hk.old_start},${hk.old_count} +${hk.new_start},${hk.new_count} @@${sec}";
+    loop i {
+        initial .out: [Utf8String] = [hdr];
+        while i < hk.lines.len;
+        dl = w91_dl_at(hk.lines, i);
+        pfx = match dl.kind { #ctx -> " ", #del -> "-", #add -> "+" };
+        o1 = out.push(pfx ++ dl.text);
+        out' = if dl.no_newline { o1.push("\\ No newline at end of file") } else { o1 };
+    }.out
+}
+
+/// Serializes [diff] back into canonical unified diff (`diff -u`) text.
+format_unified_diff(diff: UnifiedDiff) -> Utf8String {
+    old_h = if diff.old_ts == "" { "--- " ++ diff.old_file } else {
+        "--- " ++ diff.old_file ++ "\t" ++ diff.old_ts
+    };
+    new_h = if diff.new_ts == "" { "+++ " ++ diff.new_file } else {
+        "+++ " ++ diff.new_file ++ "\t" ++ diff.new_ts
+    };
+    init_lines: [Utf8String] = if diff.old_file == "" && diff.new_file == "" { [] } else { [old_h, new_h] };
+    all = loop i {
+        initial .acc = init_lines;
+        while i < diff.hunks.len;
+        hlines = format_hunk_lines(w91_hk_at(diff.hunks, i));
+        acc' = loop j {
+            initial .a = acc;
+            while j < hlines.len;
+            a' = a.push(w91_s_at(hlines, j));
+        }.a;
+    }.acc;
+    w91_join_lines(all, true)
+}
+
+/// Formats rejected hunks from [diff] into a standard `.rej` unified diff document.
+format_reject_file(diff: UnifiedDiff, rejected: [Hunk]) -> Utf8String = if rejected.len == 0 { "" } else {
+    format_unified_diff(diff with { hunks = rejected })
+};
