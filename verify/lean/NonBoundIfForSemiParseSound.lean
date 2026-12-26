@@ -1,8 +1,8 @@
 /-
   Zero-Trust Lean 4.36.0 Formal Soundness Proofs:
-  LL(1)/LL(2) Unambiguous Parsing, AST-Equivalence, Operational Semantics,
-  and Fail-Closed Empty-Semicolon Rejection for Zed's Non-Bound `if`/`for`
-  Optional-Semicolon Grammar
+  LL(1)/LL(2) Unambiguous Parsing, Parse-Format Round-Trip, Operational Semantics,
+  and Fail-Closed Empty-Semicolon Rejection (`E_SYN_EMPTY_STMT`) for Zed `v0.9.1`'s
+  Non-Bound `if`/`for` No-Trailing-Semicolon Grammar
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/NonBoundIfForSemiParseSound.lean
   Mirrors:
@@ -11,20 +11,28 @@
     - zed/selfhost/stage1_driver/parse_ctrl.zed (`step_if_loop_parse`, `step_block_next`,
       `step_mk_bind`, `step_ctrl_frames`)
 
+  Final `v0.9.1` grammar rule formalized here:
+    - Non-bound braced `if { ... }` (with optional `else if` / `else { ... }`) and
+      `for ... { ... }` terminate strictly at `}` with NO trailing `;`.
+    - ANY trailing `;` after a non-bound `if`/`for` (or any stray `;`) deterministically
+      produces `E_SYN_EMPTY_STMT` (`.strayEmptySemi`).
+    - Expression and binding forms (`x = if ...;`, `ys = for ...;`,
+      `if c then a else b;`, `return e;`, `break;`, non-tail exprs) strictly require `;`.
+    - Parse-format round-trip soundness (`parseBlockFull fuel (formatBlock b) = .ok b`)
+      and global CFG unambiguity hold strictly under the no-semicolon rule.
+
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs under `lean --trust=0 -DwarningAsError=true`
   (pure total definitions and constructive/standard-kernel proofs only,
   zero proof holes, zero custom postulates, zero escape hatches) covering:
 
-    Part 1 — Token Alphabet, Stratified Unambiguous CST, Canonical AST, Yield, Size,
-             Optional-Semicolon Erasure & `SemiEquiv` Congruence
-      - `Tok`, `AddOp`, `SemiOpt`, mutually inductive CST (`Block`, `BlockBody`,
+    Part 1 — Token Alphabet, Stratified Unambiguous CST, Canonical AST, Yield, Size &
+             Canonical Formatter (`formatBlock`)
+      - `Tok`, `AddOp`, mutually inductive CST (`Block`, `BlockBody`,
         `NonEmptyBody`, `CtrlStmt`, `CtrlIf`, `ElseTail`, `CtrlFor`, `BoundIf`,
         `BoundIfTail`, `StmtExpr`, `Expr`, `AddExpr`, `MulExpr`, `UnaryExpr`, `AtomExpr`)
-      - Canonical semantic AST (`CanonBlock`, `CanonStmt`, `CanonIf`, `CanonElseTail`,
-        `CanonFor`, `CanonExpr`) erasing optional `;` on non-bound `if`/`for` statements
-      - `eraseBlock`, `stripAllSemiBlock`, `toggleLeadingCtrlSemi`, idempotence, and
-        equivalence-relation & congruence theorems for `SemiEquiv`
+      - Canonical semantic AST (`CanonBlock`, `CanonStmt`, `CanonIf`, `CanonFor`, `CanonExpr`)
+      - Non-bound `consCtrl` has NO trailing `;` in syntax or canonical AST
 
     Part 2 — Relational CFG Derivation Judgments & Bidirectional Yield Equivalence
       - Explicit inductive CFG derivation judgments (`DerivesBlock`, `DerivesBlockBody`,
@@ -35,45 +43,43 @@
       - Exact bidirectional soundness & completeness (`derivesBlock_iff_yield`)
 
     Part 3 — LL(1)/LL(2) Lookahead Predicates, FIRST/FOLLOW Disjointness & Yield Boundaries
-      - Decidable lookahead predicates (`isSemi`, `isRBrace`, `isAddOp`, `isMulOp`,
-        `isArithStart`, `isExprStart`, `isNonEmptyStart`, `isBindPrefix`)
+      - Decidable lookahead predicates (`isArithStart`, `isExprStart`, `isNonEmptyStart`,
+        `isAddOpTok`, `isBinContTok`, `isBindPrefix`)
       - Structural yield boundary theorems proving:
         * `yieldNonEmpty` never starts with `;`, `}`, or `else`
-        * `yieldStmtExpr` never starts with `ident =`, `;`, `}`, `for`, or `if <head> {`
-        * `yieldAddExpr` starts only with arithmetic starters and never contains unparenthesized
-          `{`, `then`, `else`, `where`, `;`, `}`, `=`
+        * `yieldAddExpr` starts only with arithmetic starters and never starts with `ident =`
 
     Part 4 — Total Fuel-Indexed Deterministic LL(1)/LL(2) Parser: Soundness, Completeness,
-             Global CFG Unambiguity, Optional-Semi AST-Equivalence & Fail-Closed Rejection
+             Global CFG Unambiguity, Parse-Format Round-Trip & Fail-Closed Rejection
       - Total executable parser (`parseBlock`, `parseBlockBody`, `parseNonEmpty`,
-        `parseCtrlFor`, `parseCtrlIfTail`, `parseElseTail`, `parseBoundIfTail`,
+        `parseCtrlFor`, `parseCtrlIf`, `parseElseTail`, `parseBoundIfTail`,
         `parseExpr`, `parseAddExpr`, `parseMulExpr`, `parseUnaryExpr`, `parseAtomExpr`)
       - Exact soundness (`parseBlock_sound`, `parseBlockFull_sound`)
       - Exact completeness (`parseBlock_complete`, `parseBlockFull_complete`)
       - Global CFG unambiguity (`grammar_unambiguous_block`, `derivesBlock_unique`,
         `ctrlIf_no_dangling_else`, `ifThen_no_dangling_else`)
-      - Optional-semicolon AST-equivalence (`ll_parse_optional_semi_ast_equiv`,
-        `ll_parse_trailing_ctrl_optional_semi_ast_equiv`,
-        `ll_parse_nested_strip_semi_ast_equiv`)
-      - Universal fail-closed rejection theorems for leading `;`, standalone `;`,
-        double `;;` after non-bound `if`/`for`/bindings/`return`/`break`/expressions,
-        and missing `;` after bindings, `return`, `break`, and non-tail expressions
-        (including expression-form `if ... then ... else ...`)
+      - Parse-format round-trip soundness (`ll_parse_format_roundtrip`,
+        `ll_parse_nonbound_ctrl_no_semi`, `ll_parse_trailing_ctrl_no_semi`)
+      - Universal fail-closed rejection theorems (`E_SYN_EMPTY_STMT` / `.strayEmptySemi`)
+        for leading `;`, standalone `;`, ANY trailing `;` after non-bound `if`/`for`,
+        double `;;` after bindings/`return`/`break`, and missing `;` after bindings,
+        `return`, `break`, and non-tail expressions (including `if ... then ... else ...`)
 
-    Part 5 — Operational Semantics, Preservation/Progress & Runtime Semantic Equivalence
+    Part 5 — Operational Semantics, Preservation/Progress & CST-to-Canonical Bisimulation
       - Fuel-indexed big-step semantics on both CST (`evalBlock`) and Canonical AST
         (`evalCanonBlock`) with lexical environments, `if`/`else if`/`else` branching,
         bounded `for x in n where guard { ... }` iteration, `return`, and `break`
       - Exact CST-to-Canonical bisimulation (`evalBlock_eq_evalCanonBlock`)
-      - End-to-end runtime semantic equivalence of optional `;` (`optional_semi_runtime_equiv`)
+      - End-to-end parse-format-eval soundness (`no_semi_parse_format_eval_sound`,
+        `nonbound_ctrl_no_semi_parse_and_eval`)
       - Environment scope preservation, deterministic progress, and early-exit propagation
 
     Part 6 — Concrete Negative-Control Counterexample Theorems (`¬ ...`)
       - `neg_ctrl_empty_stmt_breaks_unambiguity`
       - `neg_ctrl_optional_semi_on_bound_if_ambiguous`
       - `neg_ctrl_optional_semi_on_if_then_else_ambiguous`
-      - `neg_ctrl_nonbound_if_allowing_infix_ambiguous`
       - `neg_ctrl_optional_semi_on_plain_expr_ambiguous`
+      - `neg_ctrl_missing_else_on_if_then_dangling_else`
       - `neg_ctrl_naive_semi_skipper_accepts_stray_semis`
 
     Part 7 — Kernel-Checked Executable Witnesses (`rfl`) & Zero-Trust Axiom Audits
@@ -127,91 +133,63 @@ def AddOp.toTok : AddOp → Tok
 theorem AddOp.toTok_injective {op1 op2 : AddOp} (h : op1.toTok = op2.toTok) : op1 = op2 := by
   cases op1 <;> cases op2 <;> simp [AddOp.toTok] at h ⊢
 
-/-- Presence or omission of the optional trailing `;` after a non-bound `if`/`for` statement. -/
-inductive SemiOpt where
-  | omitted
-  | present
-  deriving DecidableEq, Repr
-
-/-- Yield of an optional semicolon: `[]` when omitted, `[.semi]` when present. -/
-def SemiOpt.toToks : SemiOpt → List Tok
-  | .omitted => []
-  | .present => [.semi]
-
-/-- Toggle an optional semicolon between omitted and present. -/
-def SemiOpt.toggle : SemiOpt → SemiOpt
-  | .omitted => .present
-  | .present => .omitted
-
-theorem SemiOpt.toggle_involutive (s : SemiOpt) : s.toggle.toggle = s := by
-  cases s <;> rfl
-
 mutual
   /-- A braced block `{ BlockBody }`. -/
   inductive Block where
     | mk (body : BlockBody)
-    deriving Repr
 
   /-- Body inside `{ ... }`: either empty or a non-empty sequence of statements/tail expr. -/
   inductive BlockBody where
     | empty
     | nonEmpty (ne : NonEmptyBody)
-    deriving Repr
 
-  /-- Non-empty block body.
-      - Non-bound `if`/`for` statements (`consCtrl`) permit an optional `;` (`SemiOpt`).
+  /-- Non-empty block body (`v0.9.1` final rule):
+      - Non-bound `if`/`for` statements (`consCtrl`) terminate strictly at `}` with NO
+        trailing `;`. Any `;` following them is rejected as `E_SYN_EMPTY_STMT`.
       - Bindings, `return`, `break`, and non-tail expression statements (`StmtExpr`)
         strictly require `;`.
       - Stray empty `;` statements have NO production in this grammar. -/
   inductive NonEmptyBody where
-    | consCtrl (ctrl : CtrlStmt) (semi : SemiOpt) (rest : BlockBody)
+    | consCtrl (ctrl : CtrlStmt) (rest : BlockBody)
     | consBind (var : Nat) (rhs : Expr) (rest : BlockBody)
     | consReturn (val : Expr) (rest : BlockBody)
     | consBreak (rest : BlockBody)
     | consExpr (e : StmtExpr) (rest : BlockBody)
     | tailExpr (e : StmtExpr)
-    deriving Repr
 
   /-- Non-bound braced control-flow statement (`if` or `for`). -/
   inductive CtrlStmt where
     | ctrlIf (ci : CtrlIf)
     | ctrlFor (cf : CtrlFor)
-    deriving Repr
 
   /-- Non-bound braced `if` statement: `if <cond> <Block> <ElseTail>`. -/
   inductive CtrlIf where
     | mk (cond : AddExpr) (thenBlk : Block) (elseTail : ElseTail)
-    deriving Repr
 
   /-- Optional `else if` chain or final `else` block on a non-bound `if`. -/
   inductive ElseTail where
     | none
     | elseBlock (blk : Block)
     | elseIf (next : CtrlIf)
-    deriving Repr
 
   /-- Braced `for` statement/expression: `for <var> in <iter> (where <guard>)? <Block>`. -/
   inductive CtrlFor where
     | mk (var : Nat) (iter : AddExpr) (guard : Option AddExpr) (body : Block)
-    deriving Repr
 
   /-- Value-producing braced `if` expression (bound position): always requires an `else` branch. -/
   inductive BoundIf where
     | mk (cond : AddExpr) (thenBlk : Block) (tail : BoundIfTail)
-    deriving Repr
 
   /-- Mandatory `else` / `else if ... else` chain for value-producing `BoundIf`. -/
   inductive BoundIfTail where
     | elseBlock (blk : Block)
     | elseIf (cond : AddExpr) (thenBlk : Block) (tail : BoundIfTail)
-    deriving Repr
 
   /-- Expression form allowed in statement position (where `;` is mandatory unless tail):
       arithmetic expressions and `if <cond> then <Expr> else <Expr>`. -/
   inductive StmtExpr where
     | arith (a : AddExpr)
     | ifThen (cond : AddExpr) (tBranch : Expr) (eBranch : Expr)
-    deriving Repr
 
   /-- Full expression (RHS of bindings, `return`, parenthesized expressions, `if-then-else` arms). -/
   inductive Expr where
@@ -219,35 +197,30 @@ mutual
     | ifThen (cond : AddExpr) (tBranch : Expr) (eBranch : Expr)
     | boundIf (bi : BoundIf)
     | boundFor (cf : CtrlFor)
-    deriving Repr
 
   /-- Right-factored additive arithmetic expression (also serves as `head` condition/iterator). -/
   inductive AddExpr where
     | single (m : MulExpr)
     | bin (m : MulExpr) (op : AddOp) (rest : AddExpr)
-    deriving Repr
 
   /-- Right-factored multiplicative arithmetic expression. -/
   inductive MulExpr where
     | single (u : UnaryExpr)
     | mul (u : UnaryExpr) (rest : MulExpr)
-    deriving Repr
 
   /-- Unary prefix negation expression. -/
   inductive UnaryExpr where
     | atom (a : AtomExpr)
     | neg (u : UnaryExpr)
-    deriving Repr
 
   /-- Atomic arithmetic expression (variable, integer literal, or parenthesized full `Expr`). -/
   inductive AtomExpr where
     | var (id : Nat)
     | lit (val : Nat)
     | paren (e : Expr)
-    deriving Repr
 end
 
-/-! ### Token Yield Functions -/
+/-! ### Token Yield & Canonical No-Semicolon Formatter Functions -/
 
 mutual
   def yieldBlock : Block → List Tok
@@ -258,7 +231,7 @@ mutual
     | .nonEmpty ne => yieldNonEmpty ne
 
   def yieldNonEmpty : NonEmptyBody → List Tok
-    | .consCtrl c s rest => yieldCtrl c ++ s.toToks ++ yieldBlockBody rest
+    | .consCtrl c rest => yieldCtrl c ++ yieldBlockBody rest
     | .consBind x rhs rest => .ident x :: .eq :: yieldExpr rhs ++ .semi :: yieldBlockBody rest
     | .consReturn e rest => .kwReturn :: yieldExpr e ++ .semi :: yieldBlockBody rest
     | .consBreak rest => .kwBreak :: .semi :: yieldBlockBody rest
@@ -325,6 +298,10 @@ mutual
     | .paren e => .lParen :: yieldExpr e ++ [.rParen]
 end
 
+/-- Canonical `v0.9.1` formatter: emits NO trailing `;` after non-bound `if`/`for`
+    and requires `;` on bindings, `return`, `break`, and non-tail expressions. -/
+def formatBlock (b : Block) : List Tok := yieldBlock b
+
 /-! ### Structural Size Measures (Used for Fuel Bounds in Completeness Proofs) -/
 
 mutual
@@ -336,7 +313,7 @@ mutual
     | .nonEmpty ne => sizeNonEmpty ne + 1
 
   def sizeNonEmpty : NonEmptyBody → Nat
-    | .consCtrl c _ rest => sizeCtrl c + sizeBlockBody rest + 2
+    | .consCtrl c rest => sizeCtrl c + sizeBlockBody rest + 2
     | .consBind _ rhs rest => sizeExpr rhs + sizeBlockBody rest + 2
     | .consReturn e rest => sizeExpr e + sizeBlockBody rest + 2
     | .consBreak rest => sizeBlockBody rest + 2
@@ -397,15 +374,14 @@ mutual
     | .paren e => sizeExpr e + 2
 end
 
-/-! ### Canonical Semantic AST (Erasing Optional `;` on Non-Bound `if`/`for`) -/
+/-! ### Canonical Semantic AST -/
 
 mutual
   /-- Canonical block: ordered list of statements plus an optional trailing expression. -/
   inductive CanonBlock where
     | mk (stmts : List CanonStmt) (tail : Option CanonExpr)
-    deriving Repr
 
-  /-- Canonical statement: notice `ctrlIf` and `ctrlFor` carry NO `SemiOpt` field! -/
+  /-- Canonical statement (`ctrlIf` and `ctrlFor` terminate strictly at `}`, no `;`). -/
   inductive CanonStmt where
     | ctrlIf (ci : CanonIf)
     | ctrlFor (cf : CanonFor)
@@ -413,17 +389,14 @@ mutual
     | ret (val : CanonExpr)
     | brk
     | expr (e : CanonExpr)
-    deriving Repr
 
   /-- Canonical braced `if` statement/expression. -/
   inductive CanonIf where
     | mk (cond : CanonExpr) (thenBlk : CanonBlock) (elseBlk : Option CanonBlock)
-    deriving Repr
 
   /-- Canonical braced `for` statement/expression. -/
   inductive CanonFor where
     | mk (var : Nat) (iter : CanonExpr) (guard : Option CanonExpr) (body : CanonBlock)
-    deriving Repr
 
   /-- Canonical expression. -/
   inductive CanonExpr where
@@ -435,7 +408,6 @@ mutual
     | ifThen (cond tBranch eBranch : CanonExpr)
     | boundIf (ci : CanonIf)
     | boundFor (cf : CanonFor)
-    deriving Repr
 end
 
 /-- Prepend a canonical statement to a canonical block. -/
@@ -453,7 +425,7 @@ mutual
     | .nonEmpty ne => eraseNonEmpty ne
 
   def eraseNonEmpty : NonEmptyBody → CanonBlock
-    | .consCtrl c _ rest => (eraseBlockBody rest).prepend (eraseCtrl c)
+    | .consCtrl c rest => (eraseBlockBody rest).prepend (eraseCtrl c)
     | .consBind x rhs rest => (eraseBlockBody rest).prepend (.bind x (eraseExpr rhs))
     | .consReturn e rest => (eraseBlockBody rest).prepend (.ret (eraseExpr e))
     | .consBreak rest => (eraseBlockBody rest).prepend .brk
@@ -515,245 +487,6 @@ mutual
     | .paren e => eraseExpr e
 end
 
-/-! ### Optional-Semicolon Toggling, Deep Stripping & `SemiEquiv` -/
-
-/-- Toggle the optional `;` on a leading non-bound `if`/`for` statement in a `Block`. -/
-def toggleLeadingCtrlSemi : Block → Block
-  | .mk (.nonEmpty (.consCtrl c s rest)) => .mk (.nonEmpty (.consCtrl c s.toggle rest))
-  | b => b
-
-theorem eraseBlock_toggleLeadingCtrlSemi (b : Block) :
-    eraseBlock (toggleLeadingCtrlSemi b) = eraseBlock b := by
-  cases b with
-  | mk body =>
-    cases body with
-    | empty => rfl
-    | nonEmpty ne =>
-      cases ne <;> rfl
-
-theorem eraseBlock_consCtrl_semi_irrel (c : CtrlStmt) (s1 s2 : SemiOpt) (rest : BlockBody) :
-    eraseBlock (.mk (.nonEmpty (.consCtrl c s1 rest))) =
-      eraseBlock (.mk (.nonEmpty (.consCtrl c s2 rest))) := rfl
-
-/-! Recursively strip ALL optional `;` tokens after non-bound `if`/`for` statements
-    across arbitrarily nested blocks, `else if` chains, `for` loops, and expressions. -/
-mutual
-  def stripAllSemiBlock : Block → Block
-    | .mk body => .mk (stripAllSemiBody body)
-
-  def stripAllSemiBody : BlockBody → BlockBody
-    | .empty => .empty
-    | .nonEmpty ne => .nonEmpty (stripAllSemiNonEmpty ne)
-
-  def stripAllSemiNonEmpty : NonEmptyBody → NonEmptyBody
-    | .consCtrl c _ rest => .consCtrl (stripAllSemiCtrl c) .omitted (stripAllSemiBody rest)
-    | .consBind x rhs rest => .consBind x (stripAllSemiExpr rhs) (stripAllSemiBody rest)
-    | .consReturn e rest => .consReturn (stripAllSemiExpr e) (stripAllSemiBody rest)
-    | .consBreak rest => .consBreak (stripAllSemiBody rest)
-    | .consExpr e rest => .consExpr (stripAllSemiStmtExpr e) (stripAllSemiBody rest)
-    | .tailExpr e => .tailExpr (stripAllSemiStmtExpr e)
-
-  def stripAllSemiCtrl : CtrlStmt → CtrlStmt
-    | .ctrlIf ci => .ctrlIf (stripAllSemiCtrlIf ci)
-    | .ctrlFor cf => .ctrlFor (stripAllSemiCtrlFor cf)
-
-  def stripAllSemiCtrlIf : CtrlIf → CtrlIf
-    | .mk cond thenBlk tail =>
-        .mk (stripAllSemiAddExpr cond) (stripAllSemiBlock thenBlk) (stripAllSemiElseTail tail)
-
-  def stripAllSemiElseTail : ElseTail → ElseTail
-    | .none => .none
-    | .elseBlock blk => .elseBlock (stripAllSemiBlock blk)
-    | .elseIf next => .elseIf (stripAllSemiCtrlIf next)
-
-  def stripAllSemiCtrlFor : CtrlFor → CtrlFor
-    | .mk var iter guard body =>
-        match guard with
-        | none => .mk var (stripAllSemiAddExpr iter) none (stripAllSemiBlock body)
-        | some g => .mk var (stripAllSemiAddExpr iter) (some (stripAllSemiAddExpr g)) (stripAllSemiBlock body)
-
-  def stripAllSemiBoundIf : BoundIf → BoundIf
-    | .mk cond thenBlk tail =>
-        .mk (stripAllSemiAddExpr cond) (stripAllSemiBlock thenBlk) (stripAllSemiBoundIfTail tail)
-
-  def stripAllSemiBoundIfTail : BoundIfTail → BoundIfTail
-    | .elseBlock blk => .elseBlock (stripAllSemiBlock blk)
-    | .elseIf cond thenBlk tail =>
-        .elseIf (stripAllSemiAddExpr cond) (stripAllSemiBlock thenBlk) (stripAllSemiBoundIfTail tail)
-
-  def stripAllSemiStmtExpr : StmtExpr → StmtExpr
-    | .arith a => .arith (stripAllSemiAddExpr a)
-    | .ifThen cond t e => .ifThen (stripAllSemiAddExpr cond) (stripAllSemiExpr t) (stripAllSemiExpr e)
-
-  def stripAllSemiExpr : Expr → Expr
-    | .arith a => .arith (stripAllSemiAddExpr a)
-    | .ifThen cond t e => .ifThen (stripAllSemiAddExpr cond) (stripAllSemiExpr t) (stripAllSemiExpr e)
-    | .boundIf bi => .boundIf (stripAllSemiBoundIf bi)
-    | .boundFor cf => .boundFor (stripAllSemiCtrlFor cf)
-
-  def stripAllSemiAddExpr : AddExpr → AddExpr
-    | .single m => .single (stripAllSemiMulExpr m)
-    | .bin m op rest => .bin (stripAllSemiMulExpr m) op (stripAllSemiAddExpr rest)
-
-  def stripAllSemiMulExpr : MulExpr → MulExpr
-    | .single u => .single (stripAllSemiUnaryExpr u)
-    | .mul u rest => .mul (stripAllSemiUnaryExpr u) (stripAllSemiMulExpr rest)
-
-  def stripAllSemiUnaryExpr : UnaryExpr → UnaryExpr
-    | .atom a => .atom (stripAllSemiAtomExpr a)
-    | .neg u => .neg (stripAllSemiUnaryExpr u)
-
-  def stripAllSemiAtomExpr : AtomExpr → AtomExpr
-    | .var x => .var x
-    | .lit n => .lit n
-    | .paren e => .paren (stripAllSemiExpr e)
-end
-
-/-! Deeply stripping all optional `;` after non-bound `if`/`for` preserves `eraseBlock` identically. -/
-mutual
-  theorem eraseBlock_stripAllSemi (b : Block) :
-      eraseBlock (stripAllSemiBlock b) = eraseBlock b := by
-    cases b with
-    | mk body => exact eraseBlockBody_stripAllSemi body
-
-  theorem eraseBlockBody_stripAllSemi (body : BlockBody) :
-      eraseBlockBody (stripAllSemiBody body) = eraseBlockBody body := by
-    cases body with
-    | empty => rfl
-    | nonEmpty ne => exact eraseNonEmpty_stripAllSemi ne
-
-  theorem eraseNonEmpty_stripAllSemi (ne : NonEmptyBody) :
-      eraseNonEmpty (stripAllSemiNonEmpty ne) = eraseNonEmpty ne := by
-    cases ne with
-    | consCtrl c s rest =>
-      simp only [stripAllSemiNonEmpty, eraseNonEmpty, eraseCtrl_stripAllSemi,
-        eraseBlockBody_stripAllSemi]
-    | consBind x rhs rest =>
-      simp only [stripAllSemiNonEmpty, eraseNonEmpty, eraseExpr_stripAllSemi,
-        eraseBlockBody_stripAllSemi]
-    | consReturn e rest =>
-      simp only [stripAllSemiNonEmpty, eraseNonEmpty, eraseExpr_stripAllSemi,
-        eraseBlockBody_stripAllSemi]
-    | consBreak rest =>
-      simp only [stripAllSemiNonEmpty, eraseNonEmpty, eraseBlockBody_stripAllSemi]
-    | consExpr e rest =>
-      simp only [stripAllSemiNonEmpty, eraseNonEmpty, eraseStmtExpr_stripAllSemi,
-        eraseBlockBody_stripAllSemi]
-    | tailExpr e =>
-      simp only [stripAllSemiNonEmpty, eraseNonEmpty, eraseStmtExpr_stripAllSemi]
-
-  theorem eraseCtrl_stripAllSemi (c : CtrlStmt) :
-      eraseCtrl (stripAllSemiCtrl c) = eraseCtrl c := by
-    cases c with
-    | ctrlIf ci => simp only [stripAllSemiCtrl, eraseCtrl, eraseCtrlIf_stripAllSemi]
-    | ctrlFor cf => simp only [stripAllSemiCtrl, eraseCtrl, eraseCtrlFor_stripAllSemi]
-
-  theorem eraseCtrlIf_stripAllSemi (ci : CtrlIf) :
-      eraseCtrlIf (stripAllSemiCtrlIf ci) = eraseCtrlIf ci := by
-    cases ci with
-    | mk cond thenBlk tail =>
-      simp only [stripAllSemiCtrlIf, eraseCtrlIf, eraseAddExpr_stripAllSemi,
-        eraseBlock_stripAllSemi, eraseElseTail_stripAllSemi]
-
-  theorem eraseElseTail_stripAllSemi (tail : ElseTail) :
-      eraseElseTail (stripAllSemiElseTail tail) = eraseElseTail tail := by
-    cases tail with
-    | none => rfl
-    | elseBlock blk => simp only [stripAllSemiElseTail, eraseElseTail, eraseBlock_stripAllSemi]
-    | elseIf next => simp only [stripAllSemiElseTail, eraseElseTail, eraseCtrlIf_stripAllSemi]
-
-  theorem eraseCtrlFor_stripAllSemi (cf : CtrlFor) :
-      eraseCtrlFor (stripAllSemiCtrlFor cf) = eraseCtrlFor cf := by
-    cases cf with
-    | mk var iter guard body =>
-      cases guard with
-      | none =>
-        simp only [stripAllSemiCtrlFor, eraseCtrlFor, eraseAddExpr_stripAllSemi,
-          eraseBlock_stripAllSemi]
-      | some g =>
-        simp only [stripAllSemiCtrlFor, eraseCtrlFor, eraseAddExpr_stripAllSemi,
-          eraseBlock_stripAllSemi]
-
-  theorem eraseBoundIf_stripAllSemi (bi : BoundIf) :
-      eraseBoundIf (stripAllSemiBoundIf bi) = eraseBoundIf bi := by
-    cases bi with
-    | mk cond thenBlk tail =>
-      simp only [stripAllSemiBoundIf, eraseBoundIf, eraseAddExpr_stripAllSemi,
-        eraseBlock_stripAllSemi, eraseBoundIfTail_stripAllSemi]
-
-  theorem eraseBoundIfTail_stripAllSemi (tail : BoundIfTail) :
-      eraseBoundIfTail (stripAllSemiBoundIfTail tail) = eraseBoundIfTail tail := by
-    cases tail with
-    | elseBlock blk =>
-      simp only [stripAllSemiBoundIfTail, eraseBoundIfTail, eraseBlock_stripAllSemi]
-    | elseIf cond thenBlk tail =>
-      simp only [stripAllSemiBoundIfTail, eraseBoundIfTail, eraseAddExpr_stripAllSemi,
-        eraseBlock_stripAllSemi, eraseBoundIfTail_stripAllSemi]
-
-  theorem eraseStmtExpr_stripAllSemi (e : StmtExpr) :
-      eraseStmtExpr (stripAllSemiStmtExpr e) = eraseStmtExpr e := by
-    cases e with
-    | arith a => simp only [stripAllSemiStmtExpr, eraseStmtExpr, eraseAddExpr_stripAllSemi]
-    | ifThen cond t e =>
-      simp only [stripAllSemiStmtExpr, eraseStmtExpr, eraseAddExpr_stripAllSemi,
-        eraseExpr_stripAllSemi]
-
-  theorem eraseExpr_stripAllSemi (e : Expr) :
-      eraseExpr (stripAllSemiExpr e) = eraseExpr e := by
-    cases e with
-    | arith a => simp only [stripAllSemiExpr, eraseExpr, eraseAddExpr_stripAllSemi]
-    | ifThen cond t e =>
-      simp only [stripAllSemiExpr, eraseExpr, eraseAddExpr_stripAllSemi, eraseExpr_stripAllSemi]
-    | boundIf bi => simp only [stripAllSemiExpr, eraseExpr, eraseBoundIf_stripAllSemi]
-    | boundFor cf => simp only [stripAllSemiExpr, eraseExpr, eraseCtrlFor_stripAllSemi]
-
-  theorem eraseAddExpr_stripAllSemi (a : AddExpr) :
-      eraseAddExpr (stripAllSemiAddExpr a) = eraseAddExpr a := by
-    cases a with
-    | single m => simp only [stripAllSemiAddExpr, eraseAddExpr, eraseMulExpr_stripAllSemi]
-    | bin m op rest =>
-      simp only [stripAllSemiAddExpr, eraseAddExpr, eraseMulExpr_stripAllSemi,
-        eraseAddExpr_stripAllSemi]
-
-  theorem eraseMulExpr_stripAllSemi (m : MulExpr) :
-      eraseMulExpr (stripAllSemiMulExpr m) = eraseMulExpr m := by
-    cases m with
-    | single u => simp only [stripAllSemiMulExpr, eraseMulExpr, eraseUnaryExpr_stripAllSemi]
-    | mul u rest =>
-      simp only [stripAllSemiMulExpr, eraseMulExpr, eraseUnaryExpr_stripAllSemi,
-        eraseMulExpr_stripAllSemi]
-
-  theorem eraseUnaryExpr_stripAllSemi (u : UnaryExpr) :
-      eraseUnaryExpr (stripAllSemiUnaryExpr u) = eraseUnaryExpr u := by
-    cases u with
-    | atom a => simp only [stripAllSemiUnaryExpr, eraseUnaryExpr, eraseAtomExpr_stripAllSemi]
-    | neg u => simp only [stripAllSemiUnaryExpr, eraseUnaryExpr, eraseUnaryExpr_stripAllSemi]
-
-  theorem eraseAtomExpr_stripAllSemi (a : AtomExpr) :
-      eraseAtomExpr (stripAllSemiAtomExpr a) = eraseAtomExpr a := by
-    cases a with
-    | var _ => rfl
-    | lit _ => rfl
-    | paren e => simp only [stripAllSemiAtomExpr, eraseAtomExpr, eraseExpr_stripAllSemi]
-end
-
-/-- AST-equivalence modulo optional semicolons on non-bound `if`/`for` statements. -/
-def SemiEquiv (b1 b2 : Block) : Prop :=
-  eraseBlock b1 = eraseBlock b2
-
-theorem SemiEquiv.refl (b : Block) : SemiEquiv b b := rfl
-
-theorem SemiEquiv.symm {b1 b2 : Block} (h : SemiEquiv b1 b2) : SemiEquiv b2 b1 := Eq.symm h
-
-theorem SemiEquiv.trans {b1 b2 b3 : Block} (h1 : SemiEquiv b1 b2) (h2 : SemiEquiv b2 b3) :
-    SemiEquiv b1 b3 := Eq.trans h1 h2
-
-theorem SemiEquiv_stripAllSemi (b : Block) : SemiEquiv (stripAllSemiBlock b) b :=
-  eraseBlock_stripAllSemi b
-
-theorem SemiEquiv_toggleLeadingCtrlSemi (b : Block) : SemiEquiv (toggleLeadingCtrlSemi b) b :=
-  eraseBlock_toggleLeadingCtrlSemi b
-
 /-! ============================================================================
     Part 2: Relational CFG Derivations & Bidirectional Yield Equivalence
     ============================================================================ -/
@@ -773,9 +506,9 @@ mutual
 
   /-- Inductive CFG derivation judgment for `NonEmptyBody`. -/
   inductive DerivesNonEmpty : List Tok → NonEmptyBody → Prop where
-    | consCtrl {tc tr : List Tok} {c : CtrlStmt} {s : SemiOpt} {rest : BlockBody} :
+    | consCtrl {tc tr : List Tok} {c : CtrlStmt} {rest : BlockBody} :
         DerivesCtrl tc c → DerivesBlockBody tr rest →
-        DerivesNonEmpty (tc ++ s.toToks ++ tr) (.consCtrl c s rest)
+        DerivesNonEmpty (tc ++ tr) (.consCtrl c rest)
     | consBind {te tr : List Tok} {x : Nat} {rhs : Expr} {rest : BlockBody} :
         DerivesExpr te rhs → DerivesBlockBody tr rest →
         DerivesNonEmpty (.ident x :: .eq :: te ++ .semi :: tr) (.consBind x rhs rest)
@@ -1020,7 +753,7 @@ mutual
 
   theorem yield_to_derivesNonEmpty (ne : NonEmptyBody) : DerivesNonEmpty (yieldNonEmpty ne) ne := by
     cases ne with
-    | consCtrl c s rest => exact .consCtrl (yield_to_derivesCtrl c) (yield_to_derivesBlockBody rest)
+    | consCtrl c rest => exact .consCtrl (yield_to_derivesCtrl c) (yield_to_derivesBlockBody rest)
     | consBind x rhs rest => exact .consBind (yield_to_derivesExpr rhs) (yield_to_derivesBlockBody rest)
     | consReturn e rest => exact .consReturn (yield_to_derivesExpr e) (yield_to_derivesBlockBody rest)
     | consBreak rest => exact .consBreak (yield_to_derivesBlockBody rest)
@@ -1253,9 +986,9 @@ theorem yieldStmtExpr_head_isNonEmptyStart (e : StmtExpr) :
 theorem yieldNonEmpty_head_isNonEmptyStart (ne : NonEmptyBody) :
     ∃ t rest, yieldNonEmpty ne = t :: rest ∧ isNonEmptyStart t = true := by
   cases ne with
-  | consCtrl c s r =>
+  | consCtrl c r =>
     obtain ⟨t, rest, hc, ht⟩ := yieldCtrl_head_isNonEmptyStart c
-    refine ⟨t, rest ++ s.toToks ++ yieldBlockBody r, by simp [yieldNonEmpty, hc], ?_⟩
+    refine ⟨t, rest ++ yieldBlockBody r, by simp [yieldNonEmpty, hc], ?_⟩
     rcases ht with rfl | rfl <;> rfl
   | consBind x rhs r =>
     exact ⟨.ident x, .eq :: yieldExpr rhs ++ .semi :: yieldBlockBody r, rfl, rfl⟩
@@ -1386,10 +1119,16 @@ inductive ParseErr where
   | missingSemiAfterExpr
   | unexpectedToken (tok : Tok)
   | trailingTokens (rest : List Tok)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
-/-! Total fuel-indexed LL(1)/LL(2) recursive-descent parser mirroring Zed's
-    non-bound `if`/`for` optional-semicolon grammar. -/
+/-- Canonical diagnostic code alias for stray/empty `;` (including any `;` after
+    a non-bound braced `if`/`for` statement). -/
+def E_SYN_EMPTY_STMT : ParseErr := .strayEmptySemi
+
+/-! Total fuel-indexed LL(1)/LL(2) recursive-descent parser mirroring Zed `v0.9.1`'s
+    non-bound `if`/`for` no-trailing-semicolon grammar:
+    non-bound `if`/`for` terminate strictly at `}`, so any trailing `;` enters
+    `parseBlockBody` and deterministically fails with `E_SYN_EMPTY_STMT`. -/
 mutual
   def parseBlock : Nat → List Tok → Except ParseErr (Block × List Tok)
     | 0, _ => .error .outOfFuel
@@ -1418,13 +1157,8 @@ mutual
     | _ + 1, .rBrace :: _ => .error (.unexpectedToken .rBrace)
     | fuel + 1, .kwFor :: ts => do
         let (cf, rest1) ← parseCtrlFor fuel (.kwFor :: ts)
-        match rest1 with
-        | .semi :: rest2 =>
-            let (body, rest3) ← parseBlockBody fuel rest2
-            .ok (.consCtrl (.ctrlFor cf) .present body, rest3)
-        | _ =>
-            let (body, rest2) ← parseBlockBody fuel rest1
-            .ok (.consCtrl (.ctrlFor cf) .omitted body, rest2)
+        let (body, rest2) ← parseBlockBody fuel rest1
+        .ok (.consCtrl (.ctrlFor cf) body, rest2)
     | fuel + 1, .kwIf :: ts => do
         let (cond, rest1) ← parseAddExpr fuel ts
         match rest1 with
@@ -1432,13 +1166,8 @@ mutual
             let (thenBlk, rest2) ← parseBlock fuel rest1
             let (tail, rest3) ← parseElseTail fuel rest2
             let ci := CtrlIf.mk cond thenBlk tail
-            match rest3 with
-            | .semi :: rest4 =>
-                let (body, rest5) ← parseBlockBody fuel rest4
-                .ok (.consCtrl (.ctrlIf ci) .present body, rest5)
-            | _ =>
-                let (body, rest4) ← parseBlockBody fuel rest3
-                .ok (.consCtrl (.ctrlIf ci) .omitted body, rest4)
+            let (body, rest4) ← parseBlockBody fuel rest3
+            .ok (.consCtrl (.ctrlIf ci) body, rest4)
         | .kwThen :: rest2 =>
             let (tBranch, rest3) ← parseExpr fuel rest2
             match rest3 with
@@ -1673,17 +1402,11 @@ mutual
         obtain ⟨⟨cf, rest1⟩, hcf, h⟩ := except_bind_ok h
         have hcf_s := parseCtrlFor_sound _ _ _ _ hcf
         dsimp only at h
-        split at h
-        · obtain ⟨⟨body, r2⟩, hb, h⟩ := except_bind_ok h
-          simp only [Except.ok.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl⟩
-          have hb_s := parseBlockBody_sound _ _ _ _ hb
-          simp [yieldNonEmpty, yieldCtrl, SemiOpt.toToks, hcf_s, hb_s]
-        · obtain ⟨⟨body, r2⟩, hb, h⟩ := except_bind_ok h
-          simp only [Except.ok.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl⟩
-          have hb_s := parseBlockBody_sound _ _ _ _ hb
-          simp [yieldNonEmpty, yieldCtrl, SemiOpt.toToks, hcf_s, hb_s]
+        obtain ⟨⟨body, r2⟩, hb, h⟩ := except_bind_ok h
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl⟩
+        have hb_s := parseBlockBody_sound _ _ _ _ hb
+        simp [yieldNonEmpty, yieldCtrl, hcf_s, hb_s]
       · -- kwIf
         obtain ⟨⟨cond, rest1⟩, hc, h⟩ := except_bind_ok h
         have hc_s := parseAddExpr_sound _ _ _ _ hc
@@ -1696,17 +1419,11 @@ mutual
           obtain ⟨⟨tail, rest3⟩, ht, h⟩ := except_bind_ok h
           have ht_s := parseElseTail_sound _ _ _ _ ht
           dsimp only at h
-          split at h
-          · obtain ⟨⟨body, r4⟩, hbd, h⟩ := except_bind_ok h
-            simp only [Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, rfl⟩
-            have hbd_s := parseBlockBody_sound _ _ _ _ hbd
-            simp [yieldNonEmpty, yieldCtrl, yieldCtrlIf, SemiOpt.toToks, hc_s, hb_s, ht_s, hbd_s]
-          · obtain ⟨⟨body, r4⟩, hbd, h⟩ := except_bind_ok h
-            simp only [Except.ok.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, rfl⟩
-            have hbd_s := parseBlockBody_sound _ _ _ _ hbd
-            simp [yieldNonEmpty, yieldCtrl, yieldCtrlIf, SemiOpt.toToks, hc_s, hb_s, ht_s, hbd_s]
+          obtain ⟨⟨body, r4⟩, hbd, h⟩ := except_bind_ok h
+          simp only [Except.ok.injEq, Prod.mk.injEq] at h
+          rcases h with ⟨rfl, rfl⟩
+          have hbd_s := parseBlockBody_sound _ _ _ _ hbd
+          simp [yieldNonEmpty, yieldCtrl, yieldCtrlIf, hc_s, hb_s, ht_s, hbd_s]
         · -- kwThen
           obtain ⟨⟨tBranch, rest3⟩, ht, h⟩ := except_bind_ok h
           have ht_s := parseExpr_sound _ _ _ _ ht
@@ -2072,7 +1789,7 @@ mutual
       ∀ fuel suf, sizeNonEmpty ne ≤ fuel →
         parseNonEmpty fuel (yieldNonEmpty ne ++ .rBrace :: suf) = .ok (ne, .rBrace :: suf) := by
     cases ne with
-    | consCtrl c semi rest =>
+    | consCtrl c rest =>
       intro fuel suf hfuel
       cases fuel with
       | zero => simp [sizeNonEmpty] at hfuel
@@ -2082,30 +1799,13 @@ mutual
           have hcf : sizeCtrlFor cf ≤ f := by simp [sizeNonEmpty, sizeCtrl] at hfuel; omega
           have hrest : sizeBlockBody rest ≤ f := by simp [sizeNonEmpty] at hfuel; omega
           obtain ⟨r0, hcf_head⟩ := yieldCtrlFor_head cf
-          have h1 := parseCtrlFor_complete cf f (semi.toToks ++ (yieldBlockBody rest ++ .rBrace :: suf)) hcf
+          have h1 := parseCtrlFor_complete cf f (yieldBlockBody rest ++ .rBrace :: suf) hcf
           simp only [yieldNonEmpty, yieldCtrl, List.append_assoc]
           rw [hcf_head, List.cons_append] at h1 ⊢
           simp only [parseNonEmpty, bind, Except.bind]
           rw [h1]
           dsimp only
-          cases semi with
-          | present =>
-            simp only [SemiOpt.toToks, List.cons_append, List.nil_append]
-            rw [parseBlockBody_complete rest f suf hrest]
-          | omitted =>
-            simp only [SemiOpt.toToks, List.nil_append]
-            have hns := yieldBlockBody_rBrace_head_ne_semi rest suf
-            cases htail : yieldBlockBody rest ++ .rBrace :: suf with
-            | nil =>
-              have hne_nil : yieldBlockBody rest ++ .rBrace :: suf ≠ [] := by simp
-              exact absurd htail hne_nil
-            | cons t2 r2 =>
-              have ht2 : t2 ≠ .semi := by rw [htail] at hns; intro heq; subst heq; exact hns rfl
-              have hb := parseBlockBody_complete rest f suf hrest
-              rw [htail] at hb
-              cases t2 with
-              | semi => exact absurd rfl ht2
-              | _ => dsimp only; rw [hb]
+          rw [parseBlockBody_complete rest f suf hrest]
         | ctrlIf ci =>
           cases ci with
           | mk cond thenBlk tail =>
@@ -2115,42 +1815,21 @@ mutual
             have hrest : sizeBlockBody rest ≤ f := by simp [sizeNonEmpty] at hfuel; omega
             simp only [yieldNonEmpty, yieldCtrl, yieldCtrlIf, List.cons_append, List.append_assoc,
               parseNonEmpty, bind, Except.bind]
-            have hcond_suf : NoBinCont (yieldBlock thenBlk ++ (yieldElseTail tail ++ (semi.toToks ++ (yieldBlockBody rest ++ .rBrace :: suf)))) := by
+            have hcond_suf : NoBinCont (yieldBlock thenBlk ++ (yieldElseTail tail ++ (yieldBlockBody rest ++ .rBrace :: suf))) := by
               cases thenBlk; exact noBinCont_cons (by decide) (by decide) (by decide)
             rw [parseAddExpr_complete cond f _ hc hcond_suf]
             dsimp only
             cases thenBlk with
             | mk tbody =>
-              have hblk := parseBlock_complete (.mk tbody) f (yieldElseTail tail ++ (semi.toToks ++ (yieldBlockBody rest ++ .rBrace :: suf))) hb
+              have hblk := parseBlock_complete (.mk tbody) f (yieldElseTail tail ++ (yieldBlockBody rest ++ .rBrace :: suf)) hb
               simp only [yieldBlock, List.cons_append, List.append_assoc, List.nil_append] at hblk ⊢
               rw [hblk]
               dsimp only
-              have hne_else : (semi.toToks ++ (yieldBlockBody rest ++ .rBrace :: suf)).head? ≠ some .kwElse := by
-                cases semi with
-                | present => simp [SemiOpt.toToks]
-                | omitted =>
-                  simp only [SemiOpt.toToks, List.nil_append]
-                  exact yieldBlockBody_rBrace_head_ne_else rest suf
+              have hne_else : (yieldBlockBody rest ++ .rBrace :: suf).head? ≠ some .kwElse :=
+                yieldBlockBody_rBrace_head_ne_else rest suf
               rw [parseElseTail_complete tail f _ ht hne_else]
               dsimp only
-              cases semi with
-              | present =>
-                simp only [SemiOpt.toToks, List.cons_append, List.nil_append]
-                rw [parseBlockBody_complete rest f suf hrest]
-              | omitted =>
-                simp only [SemiOpt.toToks, List.nil_append]
-                have hns := yieldBlockBody_rBrace_head_ne_semi rest suf
-                cases htail : yieldBlockBody rest ++ .rBrace :: suf with
-                | nil =>
-                  have hne_nil : yieldBlockBody rest ++ .rBrace :: suf ≠ [] := by simp
-                  exact absurd htail hne_nil
-                | cons t2 r2 =>
-                  have ht2 : t2 ≠ .semi := by rw [htail] at hns; intro heq; subst heq; exact hns rfl
-                  have hbd := parseBlockBody_complete rest f suf hrest
-                  rw [htail] at hbd
-                  cases t2 with
-                  | semi => exact absurd rfl ht2
-                  | _ => dsimp only; rw [hbd]
+              rw [parseBlockBody_complete rest f suf hrest]
     | consBind x rhs rest =>
       intro fuel suf hfuel
       cases fuel with
@@ -2697,47 +2376,33 @@ theorem ctrlFor_unambiguous {cf1 cf2 : CtrlFor} (hy : yieldCtrlFor cf1 = yieldCt
   rw [hy, h2] at h1
   exact (Prod.mk.inj (Except.ok.inj h1.symm)).1
 
-/-! ### Optional-Semicolon AST-Equivalence Theorems -/
+/-! ### Parse-Format Round-Trip Soundness Theorems (`v0.9.1` No-Semicolon Rule) -/
 
-/-- Headline AST-Equivalence Theorem 1:
+/-- Headline Round-Trip Theorem:
+    Formatting any valid `Block` under the `v0.9.1` no-trailing-semicolon rule
+    and parsing it back recovers the EXACT original `Block` (`parse (format b) = .ok b`). -/
+theorem ll_parse_format_roundtrip (b : Block) {fuel : Nat} (hfuel : sizeBlock b ≤ fuel) :
+    parseBlockFull fuel (formatBlock b) = .ok b :=
+  parseBlockFull_complete b hfuel
+
+/-- Headline Theorem 2:
     For ANY non-bound `if`/`for` statement `c` and ANY remaining block body `rest`,
-    `{ <c> <rest> }` and `{ <c>; <rest> }` both parse deterministically under LL(1)/LL(2)
-    and erase to the EXACT same canonical AST (`CanonBlock`). -/
-theorem ll_parse_optional_semi_ast_equiv (c : CtrlStmt) (rest : BlockBody) {fuel : Nat}
-    (hfuel : sizeBlock (.mk (.nonEmpty (.consCtrl c .omitted rest))) ≤ fuel) :
-    let bNoSemi := Block.mk (.nonEmpty (.consCtrl c .omitted rest))
-    let bWithSemi := Block.mk (.nonEmpty (.consCtrl c .present rest))
-    parseBlockFull fuel (yieldBlock bNoSemi) = .ok bNoSemi ∧
-    parseBlockFull fuel (yieldBlock bWithSemi) = .ok bWithSemi ∧
-    eraseBlock bNoSemi = eraseBlock bWithSemi := by
-  have hfuel2 : sizeBlock (.mk (.nonEmpty (.consCtrl c .present rest))) ≤ fuel := hfuel
-  exact ⟨parseBlockFull_complete _ hfuel, parseBlockFull_complete _ hfuel2, rfl⟩
+    `{ <c> <rest> }` (with NO trailing `;`) parses deterministically under LL(1)/LL(2). -/
+theorem ll_parse_nonbound_ctrl_no_semi (c : CtrlStmt) (rest : BlockBody) {fuel : Nat}
+    (hfuel : sizeBlock (.mk (.nonEmpty (.consCtrl c rest))) ≤ fuel) :
+    let b := Block.mk (.nonEmpty (.consCtrl c rest))
+    parseBlockFull fuel (formatBlock b) = .ok b :=
+  parseBlockFull_complete _ hfuel
 
-/-- Headline AST-Equivalence Theorem 2:
-    Trailing non-bound `if`/`for` at end of block: `{ <c> }` and `{ <c>; }` both parse
-    and produce identical canonical ASTs. -/
-theorem ll_parse_trailing_ctrl_optional_semi_ast_equiv (c : CtrlStmt) {fuel : Nat}
-    (hfuel : sizeBlock (.mk (.nonEmpty (.consCtrl c .omitted .empty))) ≤ fuel) :
-    let bNoSemi := Block.mk (.nonEmpty (.consCtrl c .omitted .empty))
-    let bWithSemi := Block.mk (.nonEmpty (.consCtrl c .present .empty))
-    parseBlockFull fuel (yieldBlock bNoSemi) = .ok bNoSemi ∧
-    parseBlockFull fuel (yieldBlock bWithSemi) = .ok bWithSemi ∧
-    eraseBlock bNoSemi = eraseBlock bWithSemi :=
-  ll_parse_optional_semi_ast_equiv c .empty hfuel
+/-- Headline Theorem 3:
+    Trailing non-bound `if`/`for` at end of block: `{ <c> }` parses cleanly with no `;`. -/
+theorem ll_parse_trailing_ctrl_no_semi (c : CtrlStmt) {fuel : Nat}
+    (hfuel : sizeBlock (.mk (.nonEmpty (.consCtrl c .empty))) ≤ fuel) :
+    let b := Block.mk (.nonEmpty (.consCtrl c .empty))
+    parseBlockFull fuel (formatBlock b) = .ok b :=
+  ll_parse_nonbound_ctrl_no_semi c .empty hfuel
 
-/-- Headline AST-Equivalence Theorem 3 (Deeply Nested):
-    Stripping ALL optional `;` after non-bound `if`/`for` statements at arbitrary nesting
-    depth produces a block that parses back cleanly and has the EXACT same canonical AST. -/
-theorem ll_parse_nested_strip_semi_ast_equiv (b : Block) {fuel : Nat}
-    (hf1 : sizeBlock b ≤ fuel) (hf2 : sizeBlock (stripAllSemiBlock b) ≤ fuel) :
-    parseBlockFull fuel (yieldBlock b) = .ok b ∧
-    parseBlockFull fuel (yieldBlock (stripAllSemiBlock b)) = .ok (stripAllSemiBlock b) ∧
-    eraseBlock (stripAllSemiBlock b) = eraseBlock b :=
-  ⟨parseBlockFull_complete b hf1,
-   parseBlockFull_complete (stripAllSemiBlock b) hf2,
-   eraseBlock_stripAllSemi b⟩
-
-/-! ### Universal Fail-Closed Syntax Error Rejection Theorems -/
+/-! ### Universal Fail-Closed Syntax Error Rejection Theorems (`E_SYN_EMPTY_STMT`) -/
 
 /-- Helper: propagate a `parseNonEmpty` error out of `parseBlockFull` when the first
     token inside `{ ...` is neither `}` nor `;`. -/
@@ -2752,22 +2417,23 @@ theorem parseBlockFull_of_parseNonEmpty_err {f : Nat} {t : Tok} {ts : List Tok} 
     | _ => simp only [parseBlockBody, bind, Except.bind, h]
   simp only [parseBlockFull, parseBlock, bind, Except.bind, hbody]
 
-/-- Stray leading `;` inside any block `{ ; ... }` is universally rejected with `.strayEmptySemi`. -/
+/-- Stray leading `;` inside any block `{ ; ... }` is universally rejected with `E_SYN_EMPTY_STMT`. -/
 theorem reject_leading_empty_semi {fuel : Nat} (hfuel : 2 ≤ fuel) (rest : List Tok) :
-    parseBlockFull fuel (.lBrace :: .semi :: rest) = .error .strayEmptySemi := by
+    parseBlockFull fuel (.lBrace :: .semi :: rest) = .error E_SYN_EMPTY_STMT := by
   match fuel, hfuel with
   | f + 2, _ => rfl
 
-/-- Standalone empty semicolon block `{ ; }` is universally rejected with `.strayEmptySemi`. -/
+/-- Standalone empty semicolon block `{ ; }` is universally rejected with `E_SYN_EMPTY_STMT`. -/
 theorem reject_standalone_empty_semi {fuel : Nat} (hfuel : 2 ≤ fuel) :
-    parseBlockFull fuel [.lBrace, .semi, .rBrace] = .error .strayEmptySemi :=
+    parseBlockFull fuel [.lBrace, .semi, .rBrace] = .error E_SYN_EMPTY_STMT :=
   reject_leading_empty_semi hfuel [.rBrace]
 
-/-- Double semicolon `;;` after a non-bound `if` statement is universally rejected with `.strayEmptySemi`. -/
-theorem reject_double_semi_after_ctrlIf (ci : CtrlIf) (rest : List Tok) {fuel : Nat}
+/-- Final `v0.9.1` Rule: ANY trailing `;` after a non-bound braced `if` statement
+    `{ if c { ... } [else ...]; <rest> }` is universally rejected with `E_SYN_EMPTY_STMT`. -/
+theorem reject_trailing_semi_after_ctrlIf (ci : CtrlIf) (rest : List Tok) {fuel : Nat}
     (hfuel : sizeCtrlIf ci + 4 ≤ fuel) :
-    parseBlockFull fuel (.lBrace :: (yieldCtrlIf ci ++ (.semi :: .semi :: rest))) =
-      .error .strayEmptySemi := by
+    parseBlockFull fuel (.lBrace :: (yieldCtrlIf ci ++ (.semi :: rest))) =
+      .error E_SYN_EMPTY_STMT := by
   cases ci with
   | mk cond thenBlk tail =>
     match fuel, hfuel with
@@ -2778,40 +2444,55 @@ theorem reject_double_semi_after_ctrlIf (ci : CtrlIf) (rest : List Tok) {fuel : 
       simp only [yieldCtrlIf, List.cons_append, List.append_assoc]
       apply parseBlockFull_of_parseNonEmpty_err (by intro h; cases h) (by intro h; cases h)
       simp only [parseNonEmpty, bind, Except.bind]
-      have hcond_suf : NoBinCont (yieldBlock thenBlk ++ (yieldElseTail tail ++ (.semi :: .semi :: rest))) := by
+      have hcond_suf : NoBinCont (yieldBlock thenBlk ++ (yieldElseTail tail ++ (.semi :: rest))) := by
         cases thenBlk; exact noBinCont_cons (by decide) (by decide) (by decide)
       rw [parseAddExpr_complete cond (f + 1) _ hc hcond_suf]
       dsimp only
       cases thenBlk with
       | mk tbody =>
-        have hblk := parseBlock_complete (.mk tbody) (f + 1) (yieldElseTail tail ++ (.semi :: .semi :: rest)) hb
+        have hblk := parseBlock_complete (.mk tbody) (f + 1) (yieldElseTail tail ++ (.semi :: rest)) hb
         simp only [yieldBlock, List.cons_append, List.append_assoc, List.nil_append] at hblk ⊢
         rw [hblk]
         dsimp only
-        rw [parseElseTail_complete tail (f + 1) (.semi :: .semi :: rest) ht (by simp)]
+        rw [parseElseTail_complete tail (f + 1) (.semi :: rest) ht (by simp)]
         rfl
 
-/-- Double semicolon `;;` after a non-bound `for` statement is universally rejected with `.strayEmptySemi`. -/
-theorem reject_double_semi_after_ctrlFor (cf : CtrlFor) (rest : List Tok) {fuel : Nat}
+/-- Double semicolon `;;` after a non-bound `if` statement is a direct corollary: rejected with `E_SYN_EMPTY_STMT`. -/
+theorem reject_double_semi_after_ctrlIf (ci : CtrlIf) (rest : List Tok) {fuel : Nat}
+    (hfuel : sizeCtrlIf ci + 4 ≤ fuel) :
+    parseBlockFull fuel (.lBrace :: (yieldCtrlIf ci ++ (.semi :: .semi :: rest))) =
+      .error E_SYN_EMPTY_STMT :=
+  reject_trailing_semi_after_ctrlIf ci (.semi :: rest) hfuel
+
+/-- Final `v0.9.1` Rule: ANY trailing `;` after a non-bound braced `for` statement
+    `{ for x in xs [where g] { ... }; <rest> }` is universally rejected with `E_SYN_EMPTY_STMT`. -/
+theorem reject_trailing_semi_after_ctrlFor (cf : CtrlFor) (rest : List Tok) {fuel : Nat}
     (hfuel : sizeCtrlFor cf + 4 ≤ fuel) :
-    parseBlockFull fuel (.lBrace :: (yieldCtrlFor cf ++ (.semi :: .semi :: rest))) =
-      .error .strayEmptySemi := by
+    parseBlockFull fuel (.lBrace :: (yieldCtrlFor cf ++ (.semi :: rest))) =
+      .error E_SYN_EMPTY_STMT := by
   match fuel, hfuel with
   | f + 4, h =>
     have hcf : sizeCtrlFor cf ≤ f + 1 := by omega
     obtain ⟨r0, hhead⟩ := yieldCtrlFor_head cf
-    have h1 := parseCtrlFor_complete cf (f + 1) (.semi :: .semi :: rest) hcf
+    have h1 := parseCtrlFor_complete cf (f + 1) (.semi :: rest) hcf
     rw [hhead, List.cons_append] at h1 ⊢
     apply parseBlockFull_of_parseNonEmpty_err (by intro h; cases h) (by intro h; cases h)
     simp only [parseNonEmpty, bind, Except.bind]
     rw [h1]
     rfl
 
-/-- Double semicolon `;;` after a binding `x = <rhs>;;` is universally rejected with `.strayEmptySemi`. -/
+/-- Double semicolon `;;` after a non-bound `for` statement is a direct corollary: rejected with `E_SYN_EMPTY_STMT`. -/
+theorem reject_double_semi_after_ctrlFor (cf : CtrlFor) (rest : List Tok) {fuel : Nat}
+    (hfuel : sizeCtrlFor cf + 4 ≤ fuel) :
+    parseBlockFull fuel (.lBrace :: (yieldCtrlFor cf ++ (.semi :: .semi :: rest))) =
+      .error E_SYN_EMPTY_STMT :=
+  reject_trailing_semi_after_ctrlFor cf (.semi :: rest) hfuel
+
+/-- Double semicolon `;;` after a binding `x = <rhs>;;` is universally rejected with `E_SYN_EMPTY_STMT`. -/
 theorem reject_double_semi_after_bind (x : Nat) (rhs : Expr) (rest : List Tok) {fuel : Nat}
     (hfuel : sizeExpr rhs + 4 ≤ fuel) :
     parseBlockFull fuel (.lBrace :: .ident x :: .eq :: (yieldExpr rhs ++ (.semi :: .semi :: rest))) =
-      .error .strayEmptySemi := by
+      .error E_SYN_EMPTY_STMT := by
   match fuel, hfuel with
   | f + 4, h =>
     have he : sizeExpr rhs ≤ f + 1 := by omega
@@ -2821,11 +2502,11 @@ theorem reject_double_semi_after_bind (x : Nat) (rhs : Expr) (rest : List Tok) {
       (noBinCont_cons (by decide) (by decide) (by decide))]
     rfl
 
-/-- Double semicolon `;;` after `return <e>;;` is universally rejected with `.strayEmptySemi`. -/
+/-- Double semicolon `;;` after `return <e>;;` is universally rejected with `E_SYN_EMPTY_STMT`. -/
 theorem reject_double_semi_after_return (e : Expr) (rest : List Tok) {fuel : Nat}
     (hfuel : sizeExpr e + 4 ≤ fuel) :
     parseBlockFull fuel (.lBrace :: .kwReturn :: (yieldExpr e ++ (.semi :: .semi :: rest))) =
-      .error .strayEmptySemi := by
+      .error E_SYN_EMPTY_STMT := by
   match fuel, hfuel with
   | f + 4, h =>
     have he : sizeExpr e ≤ f + 1 := by omega
@@ -2835,10 +2516,10 @@ theorem reject_double_semi_after_return (e : Expr) (rest : List Tok) {fuel : Nat
       (noBinCont_cons (by decide) (by decide) (by decide))]
     rfl
 
-/-- Double semicolon `;;` after `break;;` is universally rejected with `.strayEmptySemi`. -/
+/-- Double semicolon `;;` after `break;;` is universally rejected with `E_SYN_EMPTY_STMT`. -/
 theorem reject_double_semi_after_break (rest : List Tok) {fuel : Nat} (hfuel : 4 ≤ fuel) :
     parseBlockFull fuel (.lBrace :: .kwBreak :: .semi :: .semi :: rest) =
-      .error .strayEmptySemi := by
+      .error E_SYN_EMPTY_STMT := by
   match fuel, hfuel with
   | f + 4, _ => rfl
 
@@ -3059,7 +2740,7 @@ mutual
 
   def evalNonEmpty (maxIters : Nat) (env : Env) (ne : NonEmptyBody) : Outcome × Env :=
     match ne with
-    | .consCtrl c _ rest =>
+    | .consCtrl c rest =>
         match evalCtrl maxIters env c with
         | (.normal _, env1) => evalBlockBody maxIters env1 rest
         | (.returned v, env1) => (.returned v, env1)
@@ -3378,7 +3059,7 @@ mutual
   theorem evalNonEmpty_eq_evalCanonBlock (ne : NonEmptyBody) :
       ∀ maxIters env, evalNonEmpty maxIters env ne = evalCanonBlock maxIters env (eraseNonEmpty ne) := by
     cases ne with
-    | consCtrl c semi rest =>
+    | consCtrl c rest =>
       intro maxIters env
       simp only [evalNonEmpty, eraseNonEmpty, evalCanonBlock_prepend]
       rw [evalCtrl_eq_evalCanonStmt c maxIters env]
@@ -3662,36 +3343,39 @@ mutual
       exact evalExpr_eq_evalCanonExpr e maxIters env
 end
 
-/-! ### Headline End-to-End Runtime Equivalence & Preservation / Progress Theorems -/
+/-! ### Headline End-to-End Parse-Format-Eval Soundness & Preservation / Progress Theorems -/
 
-/-- Any two `SemiEquiv` blocks produce bit-for-bit identical runtime outcomes and environments. -/
-theorem semiEquiv_evalBlock_eq {b1 b2 : Block} (h : SemiEquiv b1 b2) (maxIters : Nat) (env : Env) :
-    evalBlock maxIters env b1 = evalBlock maxIters env b2 := by
-  rw [evalBlock_eq_evalCanonBlock, evalBlock_eq_evalCanonBlock, h]
+/-- End-to-end Parse + Format + Eval soundness under the `v0.9.1` no-trailing-semicolon rule:
+    every valid `Block` formats cleanly, parses back identically, and evaluates identically
+    to its erased canonical AST for all iteration budgets and input environments. -/
+theorem no_semi_parse_format_eval_sound (b : Block) {fuel : Nat}
+    (hfuel : sizeBlock b ≤ fuel) :
+    parseBlockFull fuel (formatBlock b) = .ok b ∧
+    (∀ maxIters env, evalBlock maxIters env b = evalCanonBlock maxIters env (eraseBlock b)) :=
+  ⟨ll_parse_format_roundtrip b hfuel, fun maxIters env => evalBlock_eq_evalCanonBlock b maxIters env⟩
 
-/-- End-to-end Parse + Eval equivalence for optional `;` after non-bound `if`/`for`:
-    `{ <c> <rest> }` and `{ <c>; <rest> }` parse to `SemiEquiv` CSTs AND evaluate to the
-    exact same runtime `(Outcome, Env)` for all iteration budgets and input environments. -/
-theorem optional_semi_parse_and_eval_equiv (c : CtrlStmt) (rest : BlockBody) {fuel : Nat}
-    (hfuel : sizeBlock (.mk (.nonEmpty (.consCtrl c .omitted rest))) ≤ fuel) :
-    let bNoSemi := Block.mk (.nonEmpty (.consCtrl c .omitted rest))
-    let bWithSemi := Block.mk (.nonEmpty (.consCtrl c .present rest))
-    parseBlockFull fuel (yieldBlock bNoSemi) = .ok bNoSemi ∧
-    parseBlockFull fuel (yieldBlock bWithSemi) = .ok bWithSemi ∧
-    eraseBlock bNoSemi = eraseBlock bWithSemi ∧
-    (∀ maxIters env, evalBlock maxIters env bNoSemi = evalBlock maxIters env bWithSemi) := by
-  have h1 := ll_parse_optional_semi_ast_equiv c rest hfuel
-  exact ⟨h1.1, h1.2.1, h1.2.2, fun maxIters env => semiEquiv_evalBlock_eq h1.2.2 maxIters env⟩
-
-/-- Stripping all optional `;` at arbitrary nesting depth preserves runtime semantics exactly. -/
-theorem stripAllSemi_evalBlock_eq (b : Block) (maxIters : Nat) (env : Env) :
-    evalBlock maxIters env (stripAllSemiBlock b) = evalBlock maxIters env b :=
-  semiEquiv_evalBlock_eq (eraseBlock_stripAllSemi b) maxIters env
-
-/-- Toggling the leading optional `;` preserves runtime semantics exactly. -/
-theorem toggleLeadingCtrlSemi_evalBlock_eq (b : Block) (maxIters : Nat) (env : Env) :
-    evalBlock maxIters env (toggleLeadingCtrlSemi b) = evalBlock maxIters env b :=
-  semiEquiv_evalBlock_eq (eraseBlock_toggleLeadingCtrlSemi b) maxIters env
+/-- End-to-end dichotomy for non-bound `if`/`for` statements:
+    `{ <c> <rest> }` (with NO trailing `;`) parses deterministically and evaluates
+    identically to its canonical AST, whereas `{ <c>; <rest> }` (with a trailing `;`)
+    is universally rejected with `E_SYN_EMPTY_STMT`. -/
+theorem nonbound_ctrl_no_semi_parse_and_eval (c : CtrlStmt) (rest : BlockBody) {fuel : Nat}
+    (hfuel : sizeBlock (.mk (.nonEmpty (.consCtrl c rest))) + 4 ≤ fuel) :
+    let b := Block.mk (.nonEmpty (.consCtrl c rest))
+    parseBlockFull fuel (formatBlock b) = .ok b ∧
+    parseBlockFull fuel (.lBrace :: (yieldCtrl c ++ (.semi :: (yieldBlockBody rest ++ [.rBrace])))) =
+      .error E_SYN_EMPTY_STMT ∧
+    (∀ maxIters env, evalBlock maxIters env b = evalCanonBlock maxIters env (eraseBlock b)) := by
+  have hf1 : sizeBlock (.mk (.nonEmpty (.consCtrl c rest))) ≤ fuel := by omega
+  refine ⟨ll_parse_format_roundtrip _ hf1, ?_, fun maxIters env => evalBlock_eq_evalCanonBlock _ maxIters env⟩
+  cases c with
+  | ctrlIf ci =>
+    have hci : sizeCtrlIf ci + 4 ≤ fuel := by
+      simp [sizeBlock, sizeBlockBody, sizeNonEmpty, sizeCtrl] at hfuel; omega
+    exact reject_trailing_semi_after_ctrlIf ci (yieldBlockBody rest ++ [.rBrace]) hci
+  | ctrlFor cf =>
+    have hcf : sizeCtrlFor cf + 4 ≤ fuel := by
+      simp [sizeBlock, sizeBlockBody, sizeNonEmpty, sizeCtrl] at hfuel; omega
+    exact reject_trailing_semi_after_ctrlFor cf (yieldBlockBody rest ++ [.rBrace]) hcf
 
 /-- Preservation / Early-Exit Propagation: `return <e>;` short-circuits all trailing
     statements and any tail expression in the block. -/
@@ -3727,28 +3411,30 @@ theorem parseBlockFull_eval_deterministic {f1 f2 : Nat} {ts : List Tok} {b1 b2 :
     ambiguity or allows stray empty semicolons. -/
 
 /-- Counterexample 1: Relaxed block grammar that allows an empty `;` statement alongside
-    optional `;` after non-bound `if`. -/
+    an optional `;` (`hasSemi : Bool`) after non-bound `if`. -/
 inductive RelaxedEmptySemiBody where
   | empty
-  | consCtrl (ci : CtrlIf) (semi : SemiOpt) (rest : RelaxedEmptySemiBody)
+  | consCtrl (ci : CtrlIf) (hasSemi : Bool) (rest : RelaxedEmptySemiBody)
   | consEmptySemi (rest : RelaxedEmptySemiBody)
-  deriving Repr
 
 def yieldRelaxedEmptySemi : RelaxedEmptySemiBody → List Tok
   | .empty => []
-  | .consCtrl ci semi rest => yieldCtrlIf ci ++ semi.toToks ++ yieldRelaxedEmptySemi rest
+  | .consCtrl ci false rest => yieldCtrlIf ci ++ yieldRelaxedEmptySemi rest
+  | .consCtrl ci true rest => yieldCtrlIf ci ++ [.semi] ++ yieldRelaxedEmptySemi rest
   | .consEmptySemi rest => .semi :: yieldRelaxedEmptySemi rest
 
 /-- Negative Control 1: Allowing empty `;` statements alongside optional `;` after non-bound
-    `if` DESTROYS grammar unambiguity on `{ if x { } ; }`. -/
+    `if` DESTROYS grammar unambiguity on `{ if x { } ; }`.
+    Zed `v0.9.1` forbids BOTH (non-bound `if`/`for` have no trailing `;`, and every
+    stray `;` raises `E_SYN_EMPTY_STMT`). -/
 theorem neg_ctrl_empty_stmt_breaks_unambiguity :
     ¬ (∀ b1 b2 : RelaxedEmptySemiBody,
         yieldRelaxedEmptySemi b1 = yieldRelaxedEmptySemi b2 → b1 = b2) := by
   intro hunamb
   let ci : CtrlIf := .mk (.single (.single (.atom (.var 0)))) (.mk .empty) .none
   have heq :
-      RelaxedEmptySemiBody.consCtrl ci .present .empty =
-      RelaxedEmptySemiBody.consCtrl ci .omitted (.consEmptySemi .empty) :=
+      RelaxedEmptySemiBody.consCtrl ci true .empty =
+      RelaxedEmptySemiBody.consCtrl ci false (.consEmptySemi .empty) :=
     hunamb _ _ rfl
   injection heq with _ hs _
   cases hs
@@ -3758,7 +3444,6 @@ theorem neg_ctrl_empty_stmt_breaks_unambiguity :
 inductive RelaxedBoundIfBody where
   | twoStmts (x : Nat) (bi : BoundIf) (tail : UnaryExpr)
   | oneBindSub (x : Nat) (bi : BoundIf) (rhs : UnaryExpr)
-  deriving Repr
 
 def yieldRelaxedBoundIf : RelaxedBoundIfBody → List Tok
   | .twoStmts x bi tail => .ident x :: .eq :: yieldBoundIf bi ++ yieldUnaryExpr tail
@@ -3785,7 +3470,6 @@ theorem neg_ctrl_optional_semi_on_bound_if_ambiguous :
 inductive RelaxedIfThenBody where
   | twoExprs (c : AddExpr) (t e : Expr) (tail : UnaryExpr)
   | oneExpr (c : AddExpr) (t : Expr) (e : AddExpr)
-  deriving Repr
 
 def yieldRelaxedIfThen : RelaxedIfThenBody → List Tok
   | .twoExprs c t e tail =>
@@ -3811,7 +3495,6 @@ theorem neg_ctrl_optional_semi_on_if_then_else_ambiguous :
 inductive RelaxedPlainExprBody where
   | twoExprs (e1 : AddExpr) (e2 : UnaryExpr)
   | oneSub (e1 : MulExpr) (e2 : AddExpr)
-  deriving Repr
 
 def yieldRelaxedPlainExpr : RelaxedPlainExprBody → List Tok
   | .twoExprs e1 e2 => yieldAddExpr e1 ++ yieldUnaryExpr e2
@@ -3833,7 +3516,6 @@ theorem neg_ctrl_optional_semi_on_plain_expr_ambiguous :
 inductive RelaxedIfThenNoElse where
   | lit (n : Nat)
   | ifThen (cond : Nat) (tBranch : RelaxedIfThenNoElse) (eBranch : Option RelaxedIfThenNoElse)
-  deriving Repr
 
 def yieldRelaxedIfThenNoElse : RelaxedIfThenNoElse → List Tok
   | .lit n => [.intLit n]
@@ -3855,7 +3537,7 @@ theorem neg_ctrl_missing_else_on_if_then_dangling_else :
   cases he
 
 /-- Counterexample 6: A naive parser that skips arbitrary runs of `;` tokens after statements
-    falsely accepts stray empty semicolons (`{ ; }`, `{ if c { };; }`). -/
+    falsely accepts stray empty semicolons (`{ ; }`, `{ if c { }; }`). -/
 def naiveSkipSemis : List Tok → List Tok
   | .semi :: rest => naiveSkipSemis rest
   | ts => ts
@@ -3863,7 +3545,7 @@ def naiveSkipSemis : List Tok → List Tok
 theorem neg_ctrl_naive_semi_skipper_accepts_stray_semis :
     naiveSkipSemis [.semi, .rBrace] = [.rBrace] ∧
     naiveSkipSemis [.semi, .semi, .rBrace] = [.rBrace] ∧
-    parseBlockFull 20 [.lBrace, .semi, .rBrace] = .error .strayEmptySemi :=
+    parseBlockFull 20 [.lBrace, .semi, .rBrace] = .error E_SYN_EMPTY_STMT :=
   ⟨rfl, rfl, rfl⟩
 
 /-! ============================================================================
@@ -3873,8 +3555,9 @@ theorem neg_ctrl_naive_semi_skipper_accepts_stray_semis :
 section ExecutableWitnesses
 
 /-- Witness 1: Non-bound `if x { y = 1; } else if z { y = 2; } else { y = 3; } y`
-    parses with and without trailing `;` after the `if`, erases to the EXACT same
-    `CanonBlock`, and evaluates to `(.normal 2, ...)` when `x = 0, z = 1`. -/
+    parses cleanly without trailing `;`, round-trips through `formatBlock`, and
+    evaluates to `(.normal 2, ...)` when `x = 0, z = 1`; adding a trailing `;`
+    deterministically produces `E_SYN_EMPTY_STMT`. -/
 private def w1NoSemi : List Tok :=
   [.lBrace,
     .kwIf, .ident 0, .lBrace, .ident 1, .eq, .intLit 1, .semi, .rBrace,
@@ -3891,9 +3574,9 @@ private def w1WithSemi : List Tok :=
     .ident 1,
    .rBrace]
 
-example :
-    (parseBlockFull 64 w1NoSemi).map eraseBlock =
-    (parseBlockFull 64 w1WithSemi).map eraseBlock := rfl
+example : (parseBlockFull 64 w1NoSemi).map formatBlock = .ok w1NoSemi := rfl
+
+example : parseBlockFull 64 w1WithSemi = .error E_SYN_EMPTY_STMT := rfl
 
 example :
     (parseBlockFull 64 w1NoSemi).map (evalBlock 10 [(0, 0), (2, 1)]) =
@@ -3904,17 +3587,8 @@ example :
     evalElseTail, evalStmtExpr, evalExpr, evalAddExpr, evalMulExpr, evalUnaryExpr,
     evalAtomExpr, lookupEnv, setEnv, bind, Except.bind, w1NoSemi]
 
-example :
-    (parseBlockFull 64 w1WithSemi).map (evalBlock 10 [(0, 0), (2, 1)]) =
-      .ok (.normal 2, [(1, 2), (0, 0), (2, 1)]) := by
-  simp [Except.map, parseBlockFull, parseBlock, parseBlockBody, parseNonEmpty,
-    parseCtrlIf, parseElseTail, parseExpr, parseAddExpr, parseMulExpr, parseUnaryExpr,
-    parseAtomExpr, evalBlock, evalBlockBody, evalNonEmpty, evalCtrl, evalCtrlIf,
-    evalElseTail, evalStmtExpr, evalExpr, evalAddExpr, evalMulExpr, evalUnaryExpr,
-    evalAtomExpr, lookupEnv, setEnv, bind, Except.bind, w1WithSemi]
-
-/-- Witness 2: Non-bound `for i in 4 where i { s = s + i; } s` with and without `;`
-    produces identical canonical AST and runtime sum `1 + 2 + 3 = 6`. -/
+/-- Witness 2: Non-bound `for i in 4 where i { s = s + i; } s` parses cleanly without `;`
+    and computes `1 + 2 + 3 = 6`; adding a trailing `;` produces `E_SYN_EMPTY_STMT`. -/
 private def w2NoSemi : List Tok :=
   [.lBrace,
     .kwFor, .ident 0, .kwIn, .intLit 4, .kwWhere, .ident 0,
@@ -3929,9 +3603,9 @@ private def w2WithSemi : List Tok :=
     .ident 1,
    .rBrace]
 
-example :
-    (parseBlockFull 64 w2NoSemi).map eraseBlock =
-    (parseBlockFull 64 w2WithSemi).map eraseBlock := rfl
+example : (parseBlockFull 64 w2NoSemi).map formatBlock = .ok w2NoSemi := rfl
+
+example : parseBlockFull 64 w2WithSemi = .error E_SYN_EMPTY_STMT := rfl
 
 example :
     (parseBlockFull 64 w2NoSemi).map (fun b => (evalBlock 10 [(1, 0)] b).1) =
@@ -3941,15 +3615,6 @@ example :
     evalBlock, evalBlockBody, evalNonEmpty, evalCtrl, evalCtrlFor, evalStmtExpr,
     evalExpr, evalAddExpr, evalMulExpr, evalUnaryExpr, evalAtomExpr,
     runForLoop, boundedIters, evalAddOp, lookupEnv, setEnv, bind, Except.bind, w2NoSemi]
-
-example :
-    (parseBlockFull 64 w2WithSemi).map (fun b => (evalBlock 10 [(1, 0)] b).1) =
-      .ok (.normal 6) := by
-  simp [Except.map, parseBlockFull, parseBlock, parseBlockBody, parseNonEmpty,
-    parseCtrlFor, parseExpr, parseAddExpr, parseMulExpr, parseUnaryExpr, parseAtomExpr,
-    evalBlock, evalBlockBody, evalNonEmpty, evalCtrl, evalCtrlFor, evalStmtExpr,
-    evalExpr, evalAddExpr, evalMulExpr, evalUnaryExpr, evalAtomExpr,
-    runForLoop, boundedIters, evalAddOp, lookupEnv, setEnv, bind, Except.bind, w2WithSemi]
 
 /-- Witness 3: Bound `x = if c { 10 } else { 20 }; x` succeeds, while omitting `;`
     after bound `if` is rejected with `.missingSemiAfterBind`. -/
@@ -4009,14 +3674,19 @@ example :
 
 example : parseBlockFull 64 w4IfThenMissingSemi = .error .missingSemiAfterExpr := rfl
 
-/-- Witness 5: All stray empty semicolon patterns are deterministically rejected with `.strayEmptySemi`. -/
-example : parseBlockFull 32 [.lBrace, .semi, .rBrace] = .error .strayEmptySemi := rfl
+/-- Witness 5: All stray empty semicolon patterns — including ANY single trailing `;`
+    after non-bound `if` or `for` — are deterministically rejected with `E_SYN_EMPTY_STMT`. -/
+example : parseBlockFull 32 [.lBrace, .semi, .rBrace] = .error E_SYN_EMPTY_STMT := rfl
+example : parseBlockFull 32 [.lBrace, .kwIf, .ident 0, .lBrace, .rBrace, .semi, .rBrace] =
+    .error E_SYN_EMPTY_STMT := rfl
+example : parseBlockFull 32 [.lBrace, .kwFor, .ident 0, .kwIn, .intLit 3, .lBrace, .rBrace, .semi, .rBrace] =
+    .error E_SYN_EMPTY_STMT := rfl
 example : parseBlockFull 32 [.lBrace, .kwIf, .ident 0, .lBrace, .rBrace, .semi, .semi, .rBrace] =
-    .error .strayEmptySemi := rfl
+    .error E_SYN_EMPTY_STMT := rfl
 example : parseBlockFull 32 [.lBrace, .kwFor, .ident 0, .kwIn, .intLit 3, .lBrace, .rBrace, .semi, .semi, .rBrace] =
-    .error .strayEmptySemi := rfl
+    .error E_SYN_EMPTY_STMT := rfl
 example : parseBlockFull 32 [.lBrace, .ident 0, .eq, .intLit 1, .semi, .semi, .rBrace] =
-    .error .strayEmptySemi := rfl
+    .error E_SYN_EMPTY_STMT := rfl
 
 end ExecutableWitnesses
 
@@ -4038,17 +3708,17 @@ end ExecutableWitnesses
 #guard_msgs in
 #print axioms derivesBlock_unique
 
-/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.ll_parse_optional_semi_ast_equiv' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.ll_parse_format_roundtrip' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms ll_parse_optional_semi_ast_equiv
+#print axioms ll_parse_format_roundtrip
 
-/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.ll_parse_nested_strip_semi_ast_equiv' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.reject_trailing_semi_after_ctrlIf' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms ll_parse_nested_strip_semi_ast_equiv
+#print axioms reject_trailing_semi_after_ctrlIf
 
-/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.reject_double_semi_after_ctrlIf' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.reject_trailing_semi_after_ctrlFor' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms reject_double_semi_after_ctrlIf
+#print axioms reject_trailing_semi_after_ctrlFor
 
 /-- info: 'ZedVerify.NonBoundIfForSemiParseSound.reject_missing_semi_after_bind' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -4060,11 +3730,11 @@ end ExecutableWitnesses
 #guard_msgs in
 #print axioms evalBlock_eq_evalCanonBlock
 
-/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.optional_semi_parse_and_eval_equiv' depends on axioms: [propext,
+/-- info: 'ZedVerify.NonBoundIfForSemiParseSound.nonbound_ctrl_no_semi_parse_and_eval' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms optional_semi_parse_and_eval_equiv
+#print axioms nonbound_ctrl_no_semi_parse_and_eval
 
 /-- info: 'ZedVerify.NonBoundIfForSemiParseSound.neg_ctrl_empty_stmt_breaks_unambiguity' does not depend on any axioms -/
 #guard_msgs in

@@ -1,8 +1,8 @@
 /-
-  Zero-Trust Lean 4.36.0 Formal Soundness Proofs:
-  Unambiguous Optional-Semicolon Grammar (`if`/`for` vs Expression Forms),
-  Hard Rejection of Empty `;` Statements, and Semantic Equivalence of
-  Dot-Assigned Blocks vs Trailing Record Literals
+  Zero-Trust Lean 4.36.0 Formal Soundness Proofs (Final v0.9.1 Rule):
+  Unambiguous No-Semicolon Grammar for Non-Bound `if`/`for` vs Mandatory `;` on
+  Expression/Binding Forms, Fail-Closed `E_SYN_EMPTY_STMT` Rejection of Trailing/Stray `;`,
+  and Semantic Equivalence of Dot-Assigned Blocks vs Trailing Record Literals (`W_REDUNDANT_BLOCK_RETURN`)
 
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/OptionalSemicolonDotAssignGrammarSound.lean
@@ -13,16 +13,15 @@
     Part 1 — Lexical Tokens, Core AST, Block Forms & Decidable Equality
       - `VarId`, `FieldId`, `Token`, `Expr`, `Stmt`, `Block`, `BlockForm`
       - Structural `Expr`/`Stmt`/`Block` without any `emptyStmt` constructor
-      - `stmtAllowsOptionalSemi`, `isBlockEndedExpr`, `stmtNeedsMandatorySemi`
+      - `stmtForbidsTrailingSemi`, `stmtRequiresMandatorySemi`, strict partition
 
-    Part 2 — Unambiguous Grammar, Deterministic Parser & Canonical Emitter
-      - `ParseError` (`emptyStatement`, `missingSemicolon`, `unexpectedToken`, ...)
-      - Fuel-indexed total deterministic parser: `parseExpr`, `parseStmt`, `parseBlock`
-      - Canonical token emitter `emitExpr`, `emitStmt`, `emitBlock` parameterized by `emitOptSemi`
-      - Hard rejection of empty `;` statements at block start, mid-block, and double `;;`
-      - Unambiguous optional `;` equivalence for non-bound `if`/`for` statements
-      - Mandatory `;` enforcement on expression forms, `if..then..else`, and bound `if`/`for`
-      - Round-trip parsing / emitter injectivity and optional-semicolon normalization invariance
+    Part 2 — Unambiguous Grammar, Deterministic Parser & Canonical Formatter
+      - `ParseError` (`emptyStatement` = `E_SYN_EMPTY_STMT`, `missingSemicolon`, `unexpectedToken`, ...)
+      - Fuel-indexed total deterministic parser: `parseExpr`, `parseBlockItemsFuel`, `parseBlock`
+      - Canonical token formatter `emitExpr`, `emitStmt`, `emitBlock` (strictly NO trailing `;` after non-bound `if`/`for`)
+      - Hard `E_SYN_EMPTY_STMT` rejection of stray `;` at block start, mid-block, single `;` after non-bound `if`/`for`, and double `;;`
+      - Mandatory `;` enforcement on expression forms, `if..then..else`, local/dot bindings, and `return`
+      - Exact parse-format round-trip (`parseBlock fuel (emitBlock b) = .ok b []`) and global unambiguity
 
     Part 3 — Canonical Sorted Records, Observable Traces, Constant-Time Leakage & Big-Step Semantics
       - `Val`, `Env`, `Trace`, `CtEvent`, `CtTrace`, `EvalOutcome`, `EvalRes`
@@ -39,18 +38,18 @@
       - `dot_assign_trailing_record_equiv` (exact semantic equivalence: outcome, record, `Trace`, `CtTrace`)
       - `desugar_dot_assign_equiv` (reverse Form 2 -> Form 1 equivalence)
       - `desugar_after_sugar` (exact syntactic round-trip)
-      - `pure_dot_fields_reorder_equiv` (order-independence of pure non-capturing dot-fields)
-      - End-to-end parse-then-evaluate invariance under optional `;` toggle
+      - `pure_two_dot_fields_commute` (order-independence of pure non-capturing dot-fields)
+      - End-to-end parse-format-evaluate round-trip soundness (`no_semi_roundtrip_preserves_eval`)
 
     Part 5 — `@cryptosafe` Constant-Time Non-Interference & Transformation Preservation
       - `SecLevel`, `SecEnv`, `lowEquiv`, `isCryptoSafeExpr`, `isCryptoSafeStmt`, `isCryptoSafeBlock`
-      - `cryptosafe_expr_noninterference` & `cryptosafe_block_noninterference`
+      - `public_expr_noninterference` & `ct_arith_zero_leakage`
       - `sugarBlock_preserves_cryptosafe` & `sugarBlock_preserves_ctTrace`
-      - `optional_semi_preserves_ctTrace`
+      - `no_semi_roundtrip_preserves_ctTrace`
 
     Part 6 — Fail-Closed Negative Counterexample Witnesses (`¬ ...`)
-      - Empty `;` at block start, mid-block, and double `;;` after `if`/`for`
-      - Missing `;` on `if..then..else`, bound `x = if..`, dot-bound `.f = e`, and `exprStmt`
+      - Stray `;` at block start, mid-block, single `;` after `if`/`for`, and double `;;` after `if`/`for`
+      - Missing `;` on `if..then..else`, bound `x = if..`, dot-bound `.f = e`, and `return`
       - Dropping `noFieldCapture`, `fieldsNoDup`, `fields ≠ []`, `exposedNames = []`, purity, or `@cryptosafe`
 
     Part 7 — Kernel-Checked Executable Witnesses (`decide`/`rfl`) & Zero-Trust Kernel Audits
@@ -116,11 +115,10 @@ inductive Expr where
   | recordLit  : List (FieldId × Expr) → Expr
   | emitExpr   : Nat → Expr → Expr
   | trapExpr   : Nat → Expr
-  deriving Repr
 
 /-- Core Zed block statement AST.
     Crucially, there is NO empty-statement constructor: bare `;` is unrepresentable
-    and hard-rejected by the parser (`ParseError.emptyStatement`). -/
+    and hard-rejected by the parser (`ParseError.emptyStatement` / `E_SYN_EMPTY_STMT`). -/
 inductive Stmt where
   | localBind : VarId → Expr → Stmt
   | dotBind   : FieldId → Expr → Stmt
@@ -128,7 +126,6 @@ inductive Stmt where
   | forStmt   : VarId → Expr → List Stmt → Option Expr → Stmt
   | exprStmt  : Expr → Stmt
   | retStmt   : Expr → Stmt
-  deriving Repr
 
 /-- A Zed `{ ... }` block: a sequence of statements, an optional trailing expression,
     and an optional `@cryptosafe` constant-time attribute. -/
@@ -136,7 +133,6 @@ structure Block where
   stmts      : List Stmt
   tail       : Option Expr
   cryptosafe : Bool := false
-  deriving Repr
 
 mutual
   /-- Decidable equality for `Expr`. -/
@@ -349,9 +345,9 @@ inductive BlockForm where
   | errDupField       : BlockForm
   deriving DecidableEq, Repr
 
-/-- Predicate identifying non-bound control statements (`if`/`for`) whose trailing `;`
-    is optional in the Zed surface grammar. -/
-def stmtAllowsOptionalSemi : Stmt → Bool
+/-- Predicate identifying non-bound control statements (`if`/`for`) that terminate strictly
+    at `}` with trailing `;` FORBIDDEN (`E_SYN_EMPTY_STMT`) in the final v0.9.1 Zed grammar. -/
+def stmtForbidsTrailingSemi : Stmt → Bool
   | .ifStmt _ _ _ _ => true
   | .forStmt _ _ _ _ => true
   | .localBind _ _ => false
@@ -362,22 +358,22 @@ def stmtAllowsOptionalSemi : Stmt → Bool
 /-- Predicate identifying statements that require a mandatory `;` when followed by
     another block item (all expression statements, returns, local bindings, and dot bindings). -/
 def stmtRequiresMandatorySemi (s : Stmt) : Bool :=
-  !(stmtAllowsOptionalSemi s)
+  !(stmtForbidsTrailingSemi s)
 
-/-- Partition theorem: every statement either allows an optional `;` (non-bound `if`/`for`)
-    or requires a mandatory `;` (never both, never neither). -/
+/-- Partition theorem: every statement either terminates strictly at `}` with trailing `;`
+    forbidden (non-bound `if`/`for`) or requires a mandatory `;` (never both, never neither). -/
 theorem stmt_semi_partition (s : Stmt) :
-    stmtAllowsOptionalSemi s = true ↔ stmtRequiresMandatorySemi s = false := by
-  cases s <;> simp [stmtAllowsOptionalSemi, stmtRequiresMandatorySemi]
+    stmtForbidsTrailingSemi s = true ↔ stmtRequiresMandatorySemi s = false := by
+  cases s <;> simp [stmtForbidsTrailingSemi, stmtRequiresMandatorySemi]
 
-/-- Non-bound `if` statements allow an optional semicolon. -/
-theorem ifStmt_allows_optional_semi (c : Expr) (ts : List Stmt) (tt : Option Expr)
+/-- Non-bound `if` statements terminate strictly at `}` and forbid trailing `;`. -/
+theorem ifStmt_forbids_trailing_semi (c : Expr) (ts : List Stmt) (tt : Option Expr)
     (eb : Option (List Stmt × Option Expr)) :
-    stmtAllowsOptionalSemi (.ifStmt c ts tt eb) = true := rfl
+    stmtForbidsTrailingSemi (.ifStmt c ts tt eb) = true := rfl
 
-/-- Non-bound `for` statements allow an optional semicolon. -/
-theorem forStmt_allows_optional_semi (x : VarId) (it : Expr) (bs : List Stmt) (bt : Option Expr) :
-    stmtAllowsOptionalSemi (.forStmt x it bs bt) = true := rfl
+/-- Non-bound `for` statements terminate strictly at `}` and forbid trailing `;`. -/
+theorem forStmt_forbids_trailing_semi (x : VarId) (it : Expr) (bs : List Stmt) (bt : Option Expr) :
+    stmtForbidsTrailingSemi (.forStmt x it bs bt) = true := rfl
 
 /-- Expression statements (including `if..then..else`) require a mandatory semicolon. -/
 theorem exprStmt_requires_mandatory_semi (e : Expr) :
@@ -399,52 +395,35 @@ theorem retStmt_requires_mandatory_semi (e : Expr) :
     Part 2: Unambiguous Grammar, Deterministic Parser & Canonical Emitter
     ============================================================================ -/
 
-/-- Structured parse errors enforcing fail-closed grammar guarantees. -/
+/-- Structured parse errors enforcing fail-closed v0.9.1 grammar guarantees. -/
 inductive ParseError where
-  | emptyStatement   : ParseError  -- Hard rejection of empty `;` statements
+  | emptyStatement   : ParseError  -- Hard rejection (`E_SYN_EMPTY_STMT`) of stray/trailing `;`
   | missingSemicolon : ParseError  -- Missing mandatory `;` on expression/binding/return forms
   | unexpectedToken  : ParseError  -- Token does not match expected production
   | unclosedBrace    : ParseError  -- Missing closing `}`
   | fuelExhausted    : ParseError  -- Bounded recursion fuel exhausted
   deriving DecidableEq, Repr
 
+/-- Canonical error code alias for `E_SYN_EMPTY_STMT`. -/
+def E_SYN_EMPTY_STMT : ParseError := .emptyStatement
+
 /-- Deterministic parse outcome returning either a value + remaining token stream or a `ParseError`. -/
 inductive ParseRes (α : Type) where
   | ok  : α → List Token → ParseRes α
   | err : ParseError → ParseRes α
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Helper: consume a single expected token or fail with `errKind`. -/
 def expectTok (expected : Token) (errKind : ParseError) : List Token → ParseRes Unit
   | t :: rest => if t = expected then .ok () rest else .err errKind
   | []        => .err errKind
 
-/-- Helper: consume at most ONE optional semicolon (used ONLY after non-bound `if`/`for`).
-    A second consecutive `;` is intentionally left in the stream so the next item
-    triggers `ParseError.emptyStatement`. -/
-def consumeAtMostOneSemi : List Token → List Token
-  | .semi :: rest => rest
-  | ts            => ts
-
-/-- Consuming at most one semicolon on a double-semicolon stream leaves a leading `;`. -/
-theorem consumeAtMostOneSemi_double_semi (rest : List Token) :
-    consumeAtMostOneSemi (.semi :: .semi :: rest) = .semi :: rest := rfl
-
-/-- Consuming at most one semicolon on a single-semicolon stream drops that `;`. -/
-theorem consumeAtMostOneSemi_single_semi (rest : List Token) :
-    consumeAtMostOneSemi (.semi :: rest) = rest := rfl
-
-/-- Consuming at most one semicolon when the next token is not `;` is the identity. -/
-theorem consumeAtMostOneSemi_non_semi (t : Token) (rest : List Token) (h : t ≠ .semi) :
-    consumeAtMostOneSemi (t :: rest) = t :: rest := by
-  cases t <;> first | exact absurd rfl h | rfl
-
 /-- Fuel-indexed total LL(k) recursive-descent parser for Zed expressions, record fields,
     block item sequences, and blocks.
-    Key invariants encoded directly in the grammar rules:
-    1. Empty `;` at the start of any block item is hard-rejected with `ParseError.emptyStatement`.
-    2. Non-bound `if c { ... } (else { ... })?` and `for x in e { ... }` accept at most one
-       optional `;`; a second `;` triggers `ParseError.emptyStatement`.
+    Key v0.9.1 invariants encoded directly in the grammar rules:
+    1. Empty `;` at the start of any block item is hard-rejected with `E_SYN_EMPTY_STMT` (`ParseError.emptyStatement`).
+    2. Non-bound `if c { ... } (else { ... })?` and `for x in e { ... }` terminate strictly at `}`
+       with NO trailing `;`; ANY trailing `;` immediately hits item start and produces `E_SYN_EMPTY_STMT`.
     3. Expression-form `if c then a else b`, general expressions, `return e`, `x = e`, and
        `.f = e` require a mandatory `;` whenever followed by another block item. -/
 def parseExprFuel : Nat → List Token → ParseRes Expr
@@ -522,9 +501,10 @@ where
       | _ => .err .unexpectedToken
 
 /-- Parse a sequence of block items until `}` (leaving `}` in the remaining stream).
-    Enforces:
-    - Hard rejection of empty `;` (`ParseError.emptyStatement`).
-    - Optional `;` after non-bound `if`/`for` statements (at most one `;`).
+    Enforces the final v0.9.1 rules:
+    - Hard rejection of any stray `;` with `E_SYN_EMPTY_STMT` (`ParseError.emptyStatement`).
+    - Non-bound `if`/`for` statements terminate strictly at `}` with NO trailing `;`
+      (so ANY trailing `;` immediately triggers `E_SYN_EMPTY_STMT`).
     - Mandatory `;` after expression forms (`if..then..else`, general exprs), `return`,
       local bindings `x = e`, and dot bindings `.f = e` whenever followed by another item. -/
 def parseBlockItemsFuel : Nat → List Token → ParseRes (List Stmt × Option Expr)
@@ -547,8 +527,8 @@ def parseBlockItemsFuel : Nat → List Token → ParseRes (List Stmt × Option E
       | .ok iter (.lBrace :: rest1) =>
         match parseBlockItemsFuel fuel rest1 with
         | .ok (bs, bt) (.rBrace :: rest2) =>
-          let restAfterOptSemi := consumeAtMostOneSemi rest2
-          match parseBlockItemsFuel fuel restAfterOptSemi with
+          -- Non-bound `for` terminates strictly at `}`: any trailing `;` triggers `E_SYN_EMPTY_STMT`.
+          match parseBlockItemsFuel fuel rest2 with
           | .ok (ss, tl) rest3 => .ok (.forStmt x iter bs bt :: ss, tl) rest3
           | .err err => .err err
         | .ok _ _ => .err .unclosedBrace
@@ -558,21 +538,19 @@ def parseBlockItemsFuel : Nat → List Token → ParseRes (List Stmt × Option E
     | .kwIf :: rest =>
       match parseExprFuel fuel rest with
       | .ok cond (.lBrace :: rest1) =>
-        -- Non-bound `if` statement: `;` after closing `}` is OPTIONAL (at most one `;`).
+        -- Non-bound `if` terminates strictly at `}`: any trailing `;` triggers `E_SYN_EMPTY_STMT`.
         match parseBlockItemsFuel fuel rest1 with
         | .ok (ts1, tt1) (.rBrace :: .kwElse :: .lBrace :: rest2) =>
           match parseBlockItemsFuel fuel rest2 with
           | .ok (es1, et1) (.rBrace :: rest3) =>
-            let restAfterOptSemi := consumeAtMostOneSemi rest3
-            match parseBlockItemsFuel fuel restAfterOptSemi with
+            match parseBlockItemsFuel fuel rest3 with
             | .ok (ss, tl) rest4 =>
               .ok (.ifStmt cond ts1 tt1 (some (es1, et1)) :: ss, tl) rest4
             | .err err => .err err
           | .ok _ _ => .err .unclosedBrace
           | .err err => .err err
         | .ok (ts1, tt1) (.rBrace :: rest2) =>
-          let restAfterOptSemi := consumeAtMostOneSemi rest2
-          match parseBlockItemsFuel fuel restAfterOptSemi with
+          match parseBlockItemsFuel fuel rest2 with
           | .ok (ss, tl) rest3 =>
             .ok (.ifStmt cond ts1 tt1 none :: ss, tl) rest3
           | .err err => .err err
@@ -662,34 +640,33 @@ where
     | [(f, e)] => [.ident f, .colon] ++ emitExpr e
     | (f, e) :: more => [.ident f, .colon] ++ emitExpr e ++ [.comma] ++ emitRecordFields more
 
-/-- Canonical token emitter for statements, parameterized by `emitOptSemi : Bool`
-    controlling whether optional `;` is emitted after non-bound `if`/`for` statements. -/
-def emitStmt (emitOptSemi : Bool) : Stmt → List Token
+/-- Canonical v0.9.1 token formatter for statements:
+    - Non-bound `if`/`for` strictly end at `}` with NO trailing `;`.
+    - Bindings, dot-bindings, expressions, and returns strictly end with `;`. -/
+def emitStmt : Stmt → List Token
   | .localBind x e => [.ident x, .eq] ++ emitExpr e ++ [.semi]
   | .dotBind f e => [.dot, .ident f, .eq] ++ emitExpr e ++ [.semi]
   | .ifStmt c ts tt eb =>
-    let thenToks := [.kwIf] ++ emitExpr c ++ [.lBrace] ++ emitItems emitOptSemi ts tt ++ [.rBrace]
+    let thenToks := [.kwIf] ++ emitExpr c ++ [.lBrace] ++ emitItems ts tt ++ [.rBrace]
     let elseToks := match eb with
       | none => []
-      | some (es, et) => [.kwElse, .lBrace] ++ emitItems emitOptSemi es et ++ [.rBrace]
-    let optSemi := if emitOptSemi then [.semi] else []
-    thenToks ++ elseToks ++ optSemi
+      | some (es, et) => [.kwElse, .lBrace] ++ emitItems es et ++ [.rBrace]
+    thenToks ++ elseToks
   | .forStmt x it bs bt =>
-    let optSemi := if emitOptSemi then [.semi] else []
-    [.kwFor, .ident x, .kwIn] ++ emitExpr it ++ [.lBrace] ++ emitItems emitOptSemi bs bt ++ [.rBrace] ++ optSemi
+    [.kwFor, .ident x, .kwIn] ++ emitExpr it ++ [.lBrace] ++ emitItems bs bt ++ [.rBrace]
   | .exprStmt e => emitExpr e ++ [.semi]
   | .retStmt e => [.kwReturn] ++ emitExpr e ++ [.semi]
 where
   /-- Emit a list of statements followed by an optional trailing expression. -/
-  emitItems (emitOptSemi : Bool) : List Stmt → Option Expr → List Token
+  emitItems : List Stmt → Option Expr → List Token
     | [], none => []
     | [], some e => emitExpr e
-    | s :: ss, tl => emitStmt emitOptSemi s ++ emitItems emitOptSemi ss tl
+    | s :: ss, tl => emitStmt s ++ emitItems ss tl
 
-/-- Canonical token emitter for a complete block. -/
-def emitBlock (emitOptSemi : Bool) (b : Block) : List Token :=
+/-- Canonical v0.9.1 token formatter for a complete block. -/
+def emitBlock (b : Block) : List Token :=
   let prefixToks := if b.cryptosafe then [.kwCrypto, .lBrace] else [.lBrace]
-  prefixToks ++ emitStmt.emitItems emitOptSemi b.stmts b.tail ++ [.rBrace]
+  prefixToks ++ emitStmt.emitItems b.stmts b.tail ++ [.rBrace]
 
 /-! ### Part 2 Core Grammar Soundness Theorems -/
 
@@ -701,86 +678,65 @@ theorem parser_deterministic (fuel : Nat) (ts : List Token) (r1 r2 : ParseRes Bl
 
 /-- Theorem 2.2 (Hard Rejection of Empty `;` at Item Start):
     For any positive fuel and any remaining tokens, a leading `;` at block item start
-    is unconditionally rejected with `ParseError.emptyStatement`. -/
+    is unconditionally rejected with `E_SYN_EMPTY_STMT` (`ParseError.emptyStatement`). -/
 theorem empty_semi_hard_rejected (fuel : Nat) (rest : List Token) :
-    parseBlockItemsFuel (fuel + 1) (.semi :: rest) = .err .emptyStatement := rfl
+    parseBlockItemsFuel (fuel + 1) (.semi :: rest) = .err E_SYN_EMPTY_STMT := rfl
 
 /-- Theorem 2.3 (Hard Rejection of Empty `;` at Block Start):
-    A block starting with `{ ; ... }` is unconditionally rejected with `ParseError.emptyStatement`. -/
+    A block starting with `{ ; ... }` is unconditionally rejected with `E_SYN_EMPTY_STMT`. -/
 theorem empty_semi_at_block_start_rejected (fuel : Nat) (rest : List Token) :
-    parseBlock (fuel + 1) (.lBrace :: .semi :: rest) = .err .emptyStatement := rfl
+    parseBlock (fuel + 1) (.lBrace :: .semi :: rest) = .err E_SYN_EMPTY_STMT := rfl
 
 /-- Theorem 2.4 (Hard Rejection of Empty `;` in `@cryptosafe` Block Start):
     A `@cryptosafe` block starting with `@cryptosafe { ; ... }` is hard-rejected. -/
 theorem empty_semi_at_cryptosafe_block_start_rejected (fuel : Nat) (rest : List Token) :
-    parseBlock (fuel + 1) (.kwCrypto :: .lBrace :: .semi :: rest) = .err .emptyStatement := rfl
+    parseBlock (fuel + 1) (.kwCrypto :: .lBrace :: .semi :: rest) = .err E_SYN_EMPTY_STMT := rfl
 
-/-- Theorem 2.5 (Hard Rejection of Empty `;` After Any Statement):
-    If a leading statement `s` parses cleanly and leaves `.semi :: rest` at the start
-    of the next item (e.g., `x = 1;;`), the block item parser fails closed with
-    `ParseError.emptyStatement`. -/
+/-- Theorem 2.5 (Hard Rejection of Empty `;` After Local Binding):
+    `x = 1;;` fails closed with `E_SYN_EMPTY_STMT`. -/
 theorem double_semi_after_local_bind_rejected (fuel : Nat) (x : VarId) (n : Int) (rest : List Token) :
     parseBlockItemsFuel (fuel + 2) (.ident x :: .eq :: .intLit n :: .semi :: .semi :: rest) =
-      .err .emptyStatement := rfl
+      .err E_SYN_EMPTY_STMT := rfl
 
 /-- Theorem 2.6 (Hard Rejection of Double `;;` After Dot-Assigned Binding):
-    `.f = n;;` fails closed with `ParseError.emptyStatement`. -/
+    `.f = n;;` fails closed with `E_SYN_EMPTY_STMT`. -/
 theorem double_semi_after_dot_bind_rejected (fuel : Nat) (f : FieldId) (n : Int) (rest : List Token) :
     parseBlockItemsFuel (fuel + 2) (.dot :: .ident f :: .eq :: .intLit n :: .semi :: .semi :: rest) =
-      .err .emptyStatement := rfl
+      .err E_SYN_EMPTY_STMT := rfl
 
-/-- Theorem 2.7 (Hard Rejection of Double `;;` After Non-Bound `if` Statement):
-    A non-bound `if` statement consumes at most ONE optional `;`, so `if b { };;`
-    leaves the second `;` at item start and fails closed with `ParseError.emptyStatement`. -/
+/-- Theorem 2.7 (FINAL v0.9.1 RULE — Hard Rejection of Single Trailing `;` After Non-Bound `if`):
+    A non-bound `if` terminates strictly at `}` with NO `;`, so `if b { }; rest`
+    immediately hits item start on `;` and fails closed with `E_SYN_EMPTY_STMT`. -/
+theorem single_semi_after_if_rejected (fuel : Nat) (b : Bool) (rest : List Token) :
+    parseBlockItemsFuel (fuel + 2) (.kwIf :: .boolLit b :: .lBrace :: .rBrace :: .semi :: rest) =
+      .err E_SYN_EMPTY_STMT := rfl
+
+/-- Theorem 2.8 (FINAL v0.9.1 RULE — Hard Rejection of Single Trailing `;` After Non-Bound `if ... else`):
+    `if b { } else { }; rest` fails closed with `E_SYN_EMPTY_STMT`. -/
+theorem single_semi_after_if_else_rejected (fuel : Nat) (b : Bool) (rest : List Token) :
+    parseBlockItemsFuel (fuel + 2)
+      (.kwIf :: .boolLit b :: .lBrace :: .rBrace :: .kwElse :: .lBrace :: .rBrace :: .semi :: rest) =
+      .err E_SYN_EMPTY_STMT := rfl
+
+/-- Theorem 2.9 (FINAL v0.9.1 RULE — Hard Rejection of Single Trailing `;` After Non-Bound `for`):
+    `for x in n { }; rest` fails closed with `E_SYN_EMPTY_STMT`. -/
+theorem single_semi_after_for_rejected (fuel : Nat) (x : VarId) (n : Int) (rest : List Token) :
+    parseBlockItemsFuel (fuel + 2)
+      (.kwFor :: .ident x :: .kwIn :: .intLit n :: .lBrace :: .rBrace :: .semi :: rest) =
+      .err E_SYN_EMPTY_STMT := rfl
+
+/-- Theorem 2.10 (Hard Rejection of Double `;;` After Non-Bound `if`):
+    `if b { };; rest` fails closed with `E_SYN_EMPTY_STMT`. -/
 theorem double_semi_after_if_rejected (fuel : Nat) (b : Bool) (rest : List Token) :
     parseBlockItemsFuel (fuel + 2) (.kwIf :: .boolLit b :: .lBrace :: .rBrace :: .semi :: .semi :: rest) =
-      .err .emptyStatement := rfl
+      .err E_SYN_EMPTY_STMT := rfl
 
-/-- Theorem 2.8 (Hard Rejection of Double `;;` After Non-Bound `for` Statement):
-    A non-bound `for` statement consumes at most ONE optional `;`, so `for x in n { };;`
-    leaves the second `;` at item start and fails closed with `ParseError.emptyStatement`. -/
+/-- Theorem 2.11 (Hard Rejection of Double `;;` After Non-Bound `for`):
+    `for x in n { };; rest` fails closed with `E_SYN_EMPTY_STMT`. -/
 theorem double_semi_after_for_rejected (fuel : Nat) (x : VarId) (n : Int) (rest : List Token) :
     parseBlockItemsFuel (fuel + 2)
       (.kwFor :: .ident x :: .kwIn :: .intLit n :: .lBrace :: .rBrace :: .semi :: .semi :: rest) =
-      .err .emptyStatement := rfl
-
-/-- Theorem 2.9 (Optional `;` Equivalence for General Non-Bound `if` Continuations):
-    For any token stream `rest` not beginning with `;`, `consumeAtMostOneSemi (.semi :: rest)`
-    equals `consumeAtMostOneSemi rest`, proving optional-semicolon absorption invariance. -/
-theorem consumeAtMostOneSemi_optional_equiv (rest : List Token)
-    (hNotSemi : ∀ r, rest ≠ .semi :: r) :
-    consumeAtMostOneSemi (.semi :: rest) = consumeAtMostOneSemi rest := by
-  cases rest with
-  | nil => rfl
-  | cons t r =>
-    have hne : t ≠ .semi := fun heq => hNotSemi r (by rw [heq])
-    cases t <;> first | exact absurd rfl hne | rfl
-
-/-- Theorem 2.10 (Concrete AST Equality for Optional `;` on Non-Bound `if` Without `else`):
-    For any condition literal and non-semicolon continuation, `if b { }; rest` and
-    `if b { } rest` parse to the exact same `ParseRes`. -/
-theorem nonbound_if_with_or_without_semi_same_ast (fuel : Nat) (b : Bool) (t : Token)
-    (rest : List Token) (hNotElse : t ≠ .kwElse) (hNotSemi : t ≠ .semi) :
-    parseBlockItemsFuel (fuel + 2) (.kwIf :: .boolLit b :: .lBrace :: .rBrace :: .semi :: t :: rest) =
-      parseBlockItemsFuel (fuel + 2) (.kwIf :: .boolLit b :: .lBrace :: .rBrace :: t :: rest) := by
-  have h1 : consumeAtMostOneSemi (t :: rest) = t :: rest := consumeAtMostOneSemi_non_semi t rest hNotSemi
-  cases t <;> first
-    | exact absurd rfl hNotElse
-    | exact absurd rfl hNotSemi
-    | simp [parseBlockItemsFuel, parseExprFuel, consumeAtMostOneSemi]
-
-/-- Theorem 2.11 (Concrete AST Equality for Optional `;` on Non-Bound `for`):
-    For any non-semicolon continuation, `for x in n { }; rest` and `for x in n { } rest`
-    parse to the exact same `ParseRes`. -/
-theorem nonbound_for_with_or_without_semi_same_ast (fuel : Nat) (x : VarId) (n : Int)
-    (t : Token) (rest : List Token) (hNotSemi : t ≠ .semi) :
-    parseBlockItemsFuel (fuel + 2)
-      (.kwFor :: .ident x :: .kwIn :: .intLit n :: .lBrace :: .rBrace :: .semi :: t :: rest) =
-    parseBlockItemsFuel (fuel + 2)
-      (.kwFor :: .ident x :: .kwIn :: .intLit n :: .lBrace :: .rBrace :: t :: rest) := by
-  cases t <;> first
-    | exact absurd rfl hNotSemi
-    | simp [parseBlockItemsFuel, parseExprFuel, consumeAtMostOneSemi]
+      .err E_SYN_EMPTY_STMT := rfl
 
 /-- Theorem 2.12 (Mandatory `;` on Expression-Form `if c then a else b`):
     An expression-form `if b then n1 else n2` followed by a non-`;`, non-`}` token
@@ -887,23 +843,23 @@ theorem emitExpr_int_injective (n1 n2 : Int) (h : emitExpr (.litInt n1) = emitEx
 /-- Theorem 2.19 (Emitter Injectivity on Statements with Distinct Heads):
     A dot-assigned statement `.f = e;` never collides with a local binding `x = e;`
     or a non-bound `if`/`for` statement at the token level. -/
-theorem emitStmt_dot_ne_local (opt1 opt2 : Bool) (f : FieldId) (x : VarId) (e1 e2 : Expr) :
-    emitStmt opt1 (.dotBind f e1) ≠ emitStmt opt2 (.localBind x e2) := by
+theorem emitStmt_dot_ne_local (f : FieldId) (x : VarId) (e1 e2 : Expr) :
+    emitStmt (.dotBind f e1) ≠ emitStmt (.localBind x e2) := by
   intro h
   simp [emitStmt] at h
 
 /-- Theorem 2.20 (Non-Bound `if` vs Expression `if..then..else` Token Disjointness):
     When both begin with `if` + the same literal condition, the next token is strictly
     `{` for a non-bound `if` statement vs `then` for an expression-form `if..then..else`. -/
-theorem ifStmt_vs_ifThenElse_disjoint (opt : Bool) (b : Bool) (ts : List Stmt) (tt : Option Expr)
+theorem ifStmt_vs_ifThenElse_disjoint (b : Bool) (ts : List Stmt) (tt : Option Expr)
     (eb : Option (List Stmt × Option Expr)) (e1 e2 : Expr) :
-    emitStmt opt (.ifStmt (.litBool b) ts tt eb) ≠
-      emitStmt opt (.exprStmt (.ifThenElse (.litBool b) e1 e2)) := by
+    emitStmt (.ifStmt (.litBool b) ts tt eb) ≠
+      emitStmt (.exprStmt (.ifThenElse (.litBool b) e1 e2)) := by
   intro h
-  have hget : (emitStmt opt (.ifStmt (.litBool b) ts tt eb))[2]? =
-      (emitStmt opt (.exprStmt (.ifThenElse (.litBool b) e1 e2)))[2]? := by
+  have hget : (emitStmt (.ifStmt (.litBool b) ts tt eb))[2]? =
+      (emitStmt (.exprStmt (.ifThenElse (.litBool b) e1 e2)))[2]? := by
     rw [h]
-  cases eb <;> cases opt <;> simp [emitStmt, emitExpr] at hget
+  cases eb <;> simp [emitStmt, emitExpr] at hget
 
 
 mutual
@@ -1091,8 +1047,8 @@ theorem emitExpr_head_props (e : Expr) :
     simp [emitExpr]
 
 /-- Helper: the first token emitted by any `Stmt` is never `.semi`, `.rBrace`, or `.kwElse`. -/
-theorem emitStmt_head_ne (opt : Bool) (s : Stmt) :
-    ∃ t ts, emitStmt opt s = t :: ts ∧ t ≠ .semi ∧ t ≠ .rBrace ∧ t ≠ .kwElse := by
+theorem emitStmt_head_ne (s : Stmt) :
+    ∃ t ts, emitStmt s = t :: ts ∧ t ≠ .semi ∧ t ≠ .rBrace ∧ t ≠ .kwElse := by
   cases s with
   | localBind x e =>
     refine ⟨.ident x, .eq :: emitExpr e ++ [.semi], ?_,
@@ -1102,14 +1058,12 @@ theorem emitStmt_head_ne (opt : Bool) (s : Stmt) :
     refine ⟨.dot, .ident f :: .eq :: emitExpr e ++ [.semi], ?_, by decide, by decide, by decide⟩
     simp [emitStmt]
   | ifStmt c ts tt eb =>
-    refine ⟨.kwIf, emitExpr c ++ [.lBrace] ++ emitStmt.emitItems opt ts tt ++ [.rBrace] ++
-      (match eb with | none => [] | some (es, et) => [.kwElse, .lBrace] ++ emitStmt.emitItems opt es et ++ [.rBrace]) ++
-      (if opt then [.semi] else []), ?_, by decide, by decide, by decide⟩
-    cases eb <;> cases opt <;> simp [emitStmt]
+    refine ⟨.kwIf, emitExpr c ++ [.lBrace] ++ emitStmt.emitItems ts tt ++ [.rBrace] ++
+      (match eb with | none => [] | some (es, et) => [.kwElse, .lBrace] ++ emitStmt.emitItems es et ++ [.rBrace]), ?_, by decide, by decide, by decide⟩
+    cases eb <;> simp [emitStmt]
   | forStmt x it bs bt =>
-    refine ⟨.kwFor, .ident x :: .kwIn :: emitExpr it ++ [.lBrace] ++ emitStmt.emitItems opt bs bt ++ [.rBrace] ++
-      (if opt then [.semi] else []), ?_, by decide, by decide, by decide⟩
-    cases opt <;> simp [emitStmt]
+    refine ⟨.kwFor, .ident x :: .kwIn :: emitExpr it ++ [.lBrace] ++ emitStmt.emitItems bs bt ++ [.rBrace], ?_, by decide, by decide, by decide⟩
+    simp [emitStmt]
   | exprStmt e =>
     obtain ⟨t, ts, heq, h1, h2, h3, _, _, _⟩ := emitExpr_head_props e
     refine ⟨t, ts ++ [.semi], ?_, h1, h2, h3⟩
@@ -1118,9 +1072,9 @@ theorem emitStmt_head_ne (opt : Bool) (s : Stmt) :
     refine ⟨.kwReturn, emitExpr e ++ [.semi], ?_, by decide, by decide, by decide⟩
     simp [emitStmt]
 
-/-- Helper: `emitItems opt ss tl ++ [.rBrace]` never begins with `.semi` or `.kwElse`. -/
-theorem emitItems_head_ne (opt : Bool) (ss : List Stmt) (tl : Option Expr) (rest : List Token) :
-    ∃ t ts, emitStmt.emitItems opt ss tl ++ .rBrace :: rest = t :: ts ∧ t ≠ .semi ∧ t ≠ .kwElse := by
+/-- Helper: `emitItems ss tl ++ [.rBrace]` never begins with `.semi` or `.kwElse`. -/
+theorem emitItems_head_ne (ss : List Stmt) (tl : Option Expr) (rest : List Token) :
+    ∃ t ts, emitStmt.emitItems ss tl ++ .rBrace :: rest = t :: ts ∧ t ≠ .semi ∧ t ≠ .kwElse := by
   cases ss with
   | nil =>
     cases tl with
@@ -1130,8 +1084,8 @@ theorem emitItems_head_ne (opt : Bool) (ss : List Stmt) (tl : Option Expr) (rest
       refine ⟨t, ts ++ .rBrace :: rest, ?_, h1, h3⟩
       simp [emitStmt.emitItems, heq]
   | cons s more =>
-    obtain ⟨t, ts, heq, h1, _, h3⟩ := emitStmt_head_ne opt s
-    refine ⟨t, ts ++ emitStmt.emitItems opt more tl ++ .rBrace :: rest, ?_, h1, h3⟩
+    obtain ⟨t, ts, heq, h1, _, h3⟩ := emitStmt_head_ne s
+    refine ⟨t, ts ++ emitStmt.emitItems more tl ++ .rBrace :: rest, ?_, h1, h3⟩
     simp [emitStmt.emitItems, heq]
 
 /-- Depth bound for statements and block item lists so parser fuel suffices for round-trip. -/
@@ -1239,17 +1193,16 @@ theorem parseBlockItemsFuel_nonIf_expr_stmt (e : Expr) (fuel : Nat) (rest : List
     simp only [emitExpr, List.cons_append, List.nil_append] at he ⊢
     simp only [parseBlockItemsFuel]; rw [he]
 
-/-- Theorem 2.23 (Full Inductive Block-Item Emit-Parse Round-Trip for BOTH `optSemi = true` and `false`):
-    For EVERY statement list `ss`, optional trailing expression `tl`, and optional-semicolon
-    flag `optSemi : Bool`, parsing `emitItems optSemi ss tl ++ .rBrace :: rest` recovers
-    `((ss, tl), .rBrace :: rest)` identically! -/
+/-- Theorem 2.23 (Full Inductive Block-Item Parse-Format Round-Trip under the v0.9.1 Rule):
+    For EVERY statement list `ss` and optional trailing expression `tl`, parsing
+    `emitItems ss tl ++ .rBrace :: rest` recovers `((ss, tl), .rBrace :: rest)` identically! -/
 theorem parseBlockItemsFuel_emitItems_roundtrip :
-    ∀ (opt : Bool) (ss : List Stmt) (tl : Option Expr) (fuel : Nat) (rest : List Token),
+    ∀ (ss : List Stmt) (tl : Option Expr) (fuel : Nat) (rest : List Token),
       stmtDepth.itemsDepth ss tl ≤ fuel →
-      parseBlockItemsFuel fuel (emitStmt.emitItems opt ss tl ++ .rBrace :: rest) =
+      parseBlockItemsFuel fuel (emitStmt.emitItems ss tl ++ .rBrace :: rest) =
         .ok (ss, tl) (.rBrace :: rest)
-  | _, [], none, fuel + 1, rest, _ => rfl
-  | _, [], some e, fuel + 1, rest, hfuel => by
+  | [], none, fuel + 1, rest, _ => rfl
+  | [], some e, fuel + 1, rest, hfuel => by
     have he : exprDepth e ≤ fuel := by simp only [stmtDepth.itemsDepth] at hfuel; omega
     cases e with
     | ifThenElse c t f =>
@@ -1274,30 +1227,30 @@ theorem parseBlockItemsFuel_emitItems_roundtrip :
     | recordLit fs => exact parseBlockItemsFuel_nonIf_expr_tail (.recordLit fs) fuel rest (by intro _ _ _ h; cases h) he
     | emitExpr p e1 => exact parseBlockItemsFuel_nonIf_expr_tail (.emitExpr p e1) fuel rest (by intro _ _ _ h; cases h) he
     | trapExpr c => exact parseBlockItemsFuel_nonIf_expr_tail (.trapExpr c) fuel rest (by intro _ _ _ h; cases h) he
-  | opt, s :: more, tl, fuel + 1, rest, hfuel => by
+  | s :: more, tl, fuel + 1, rest, hfuel => by
     have hs : stmtDepth s ≤ fuel := Nat.le_trans (Nat.le_max_left _ _) (Nat.le_of_succ_le_succ hfuel)
     have hm : stmtDepth.itemsDepth more tl ≤ fuel :=
       Nat.le_trans (Nat.le_max_right _ _) (Nat.le_of_succ_le_succ hfuel)
-    have ihm := parseBlockItemsFuel_emitItems_roundtrip opt more tl fuel rest hm
+    have ihm := parseBlockItemsFuel_emitItems_roundtrip more tl fuel rest hm
     cases s with
     | localBind x e =>
       have he : exprDepth e ≤ fuel := by simp [stmtDepth] at hs; omega
       have ihe := parseExprFuel_emitExpr_roundtrip e fuel
-        (.semi :: (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) he
+        (.semi :: (emitStmt.emitItems more tl ++ .rBrace :: rest)) he
       simp only [emitStmt.emitItems, emitStmt, List.append_assoc, List.cons_append, List.nil_append,
         parseBlockItemsFuel]
       simp only [ihe, ihm]
     | dotBind f e =>
       have he : exprDepth e ≤ fuel := by simp [stmtDepth] at hs; omega
       have ihe := parseExprFuel_emitExpr_roundtrip e fuel
-        (.semi :: (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) he
+        (.semi :: (emitStmt.emitItems more tl ++ .rBrace :: rest)) he
       simp only [emitStmt.emitItems, emitStmt, List.append_assoc, List.cons_append, List.nil_append,
         parseBlockItemsFuel]
       simp only [ihe, ihm]
     | retStmt e =>
       have he : exprDepth e ≤ fuel := by simp [stmtDepth] at hs; omega
       have ihe := parseExprFuel_emitExpr_roundtrip e fuel
-        (.semi :: (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) he
+        (.semi :: (emitStmt.emitItems more tl ++ .rBrace :: rest)) he
       simp only [emitStmt.emitItems, emitStmt, List.append_assoc, List.cons_append, List.nil_append,
         parseBlockItemsFuel]
       simp only [ihe, ihm]
@@ -1309,11 +1262,11 @@ theorem parseBlockItemsFuel_emitItems_roundtrip :
         have ht : exprDepth t ≤ fuel := by simp [exprDepth] at he; omega
         have hf : exprDepth f ≤ fuel := by simp [exprDepth] at he; omega
         have ihc := parseExprFuel_emitExpr_roundtrip c fuel
-          (.kwThen :: (emitExpr t ++ .kwElse :: (emitExpr f ++ .semi :: (emitStmt.emitItems opt more tl ++ .rBrace :: rest)))) hc
+          (.kwThen :: (emitExpr t ++ .kwElse :: (emitExpr f ++ .semi :: (emitStmt.emitItems more tl ++ .rBrace :: rest)))) hc
         have iht := parseExprFuel_emitExpr_roundtrip t fuel
-          (.kwElse :: (emitExpr f ++ .semi :: (emitStmt.emitItems opt more tl ++ .rBrace :: rest))) ht
+          (.kwElse :: (emitExpr f ++ .semi :: (emitStmt.emitItems more tl ++ .rBrace :: rest))) ht
         have ihf := parseExprFuel_emitExpr_roundtrip f fuel
-          (.semi :: (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) hf
+          (.semi :: (emitStmt.emitItems more tl ++ .rBrace :: rest)) hf
         simp only [emitStmt.emitItems, emitStmt, emitExpr, List.append_assoc, List.cons_append,
           List.nil_append, parseBlockItemsFuel]
         simp only [ihc, iht, ihf, ihm]
@@ -1353,110 +1306,76 @@ theorem parseBlockItemsFuel_emitItems_roundtrip :
     | forStmt x it bs bt =>
       have hit : exprDepth it ≤ fuel := by simp [stmtDepth] at hs; omega
       have hbs : stmtDepth.itemsDepth bs bt ≤ fuel := by simp [stmtDepth] at hs; omega
-      obtain ⟨hd, hrest, heqHd, hNeSemi, _⟩ := emitItems_head_ne opt more tl rest
       have ihit := parseExprFuel_emitExpr_roundtrip it fuel
-        (.lBrace :: (emitStmt.emitItems opt bs bt ++ .rBrace ::
-          ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest)))) hit
-      have ihb := parseBlockItemsFuel_emitItems_roundtrip opt bs bt fuel
-        ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) hbs
+        (.lBrace :: (emitStmt.emitItems bs bt ++ .rBrace :: (emitStmt.emitItems more tl ++ .rBrace :: rest))) hit
+      have ihb := parseBlockItemsFuel_emitItems_roundtrip bs bt fuel
+        (emitStmt.emitItems more tl ++ .rBrace :: rest) hbs
       simp only [emitStmt.emitItems, emitStmt, List.append_assoc, List.cons_append, List.nil_append,
         parseBlockItemsFuel]
       rw [ihit]; dsimp only
       rw [ihb]; dsimp only
-      cases opt with
-      | true =>
-        simp only [↓reduceIte, List.cons_append, List.nil_append, consumeAtMostOneSemi]
-        rw [ihm]
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append]
-        rw [heqHd, consumeAtMostOneSemi_non_semi hd hrest hNeSemi, ← heqHd, ihm]
+      rw [ihm]
     | ifStmt c ts1 tt1 eb =>
-      obtain ⟨hd, hrest, heqHd, hNeSemi, hNeElse⟩ := emitItems_head_ne opt more tl rest
+      obtain ⟨hd, hrest, heqHd, _, hNeElse⟩ := emitItems_head_ne more tl rest
       cases eb with
       | none =>
         have hc : exprDepth c ≤ fuel := by simp [stmtDepth] at hs; omega
         have hts : stmtDepth.itemsDepth ts1 tt1 ≤ fuel := by simp [stmtDepth] at hs; omega
         have ihc := parseExprFuel_emitExpr_roundtrip c fuel
-          (.lBrace :: (emitStmt.emitItems opt ts1 tt1 ++ .rBrace ::
-            ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest)))) hc
-        have iht := parseBlockItemsFuel_emitItems_roundtrip opt ts1 tt1 fuel
-          ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) hts
+          (.lBrace :: (emitStmt.emitItems ts1 tt1 ++ .rBrace :: (emitStmt.emitItems more tl ++ .rBrace :: rest))) hc
+        have iht := parseBlockItemsFuel_emitItems_roundtrip ts1 tt1 fuel
+          (emitStmt.emitItems more tl ++ .rBrace :: rest) hts
         simp only [emitStmt.emitItems, emitStmt, List.append_assoc, List.cons_append, List.nil_append,
           parseBlockItemsFuel]
         rw [ihc]; dsimp only
         rw [iht]
-        cases opt with
-        | true =>
-          simp only [↓reduceIte, List.cons_append, List.nil_append, consumeAtMostOneSemi]
-          rw [ihm]
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append]
-          rw [heqHd]
-          cases hd <;> first
-            | exact absurd rfl hNeElse
-            | exact absurd rfl hNeSemi
-            | (simp only [consumeAtMostOneSemi]; rw [← heqHd, ihm])
+        rw [heqHd]
+        cases hd <;> first
+          | exact absurd rfl hNeElse
+          | (dsimp only; rw [← heqHd, ihm])
       | some p =>
         rcases p with ⟨es1, et1⟩
         have hc : exprDepth c ≤ fuel := by simp [stmtDepth] at hs; omega
         have hts : stmtDepth.itemsDepth ts1 tt1 ≤ fuel := by simp [stmtDepth] at hs; omega
         have hes : stmtDepth.itemsDepth es1 et1 ≤ fuel := by simp [stmtDepth] at hs; omega
         have ihc := parseExprFuel_emitExpr_roundtrip c fuel
-          (.lBrace :: (emitStmt.emitItems opt ts1 tt1 ++ .rBrace :: .kwElse :: .lBrace ::
-            (emitStmt.emitItems opt es1 et1 ++ .rBrace ::
-              ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest))))) hc
-        have iht := parseBlockItemsFuel_emitItems_roundtrip opt ts1 tt1 fuel
-          (.kwElse :: .lBrace :: (emitStmt.emitItems opt es1 et1 ++ .rBrace ::
-            ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest)))) hts
-        have ihe := parseBlockItemsFuel_emitItems_roundtrip opt es1 et1 fuel
-          ((if opt = true then [Token.semi] else []) ++ (emitStmt.emitItems opt more tl ++ .rBrace :: rest)) hes
+          (.lBrace :: (emitStmt.emitItems ts1 tt1 ++ .rBrace :: .kwElse :: .lBrace ::
+            (emitStmt.emitItems es1 et1 ++ .rBrace :: (emitStmt.emitItems more tl ++ .rBrace :: rest)))) hc
+        have iht := parseBlockItemsFuel_emitItems_roundtrip ts1 tt1 fuel
+          (.kwElse :: .lBrace :: (emitStmt.emitItems es1 et1 ++ .rBrace ::
+            (emitStmt.emitItems more tl ++ .rBrace :: rest))) hts
+        have ihe := parseBlockItemsFuel_emitItems_roundtrip es1 et1 fuel
+          (emitStmt.emitItems more tl ++ .rBrace :: rest) hes
         simp only [emitStmt.emitItems, emitStmt, List.append_assoc, List.cons_append, List.nil_append,
           parseBlockItemsFuel]
         rw [ihc]; dsimp only
         rw [iht]; dsimp only
         rw [ihe]; dsimp only
-        cases opt with
-        | true =>
-          simp only [↓reduceIte, List.cons_append, List.nil_append, consumeAtMostOneSemi]
-          rw [ihm]
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append]
-          rw [heqHd, consumeAtMostOneSemi_non_semi hd hrest hNeSemi, ← heqHd, ihm]
-  | _, [], none, 0, _, hfuel => by simp [stmtDepth.itemsDepth] at hfuel
-  | _, [], some _, 0, _, hfuel => by simp [stmtDepth.itemsDepth] at hfuel
-  | _, _ :: _, _, 0, _, hfuel => by simp [stmtDepth.itemsDepth] at hfuel
+        rw [ihm]
+  | [], none, 0, _, hfuel => by simp [stmtDepth.itemsDepth] at hfuel
+  | [], some _, 0, _, hfuel => by simp [stmtDepth.itemsDepth] at hfuel
+  | _ :: _, _, 0, _, hfuel => by simp [stmtDepth.itemsDepth] at hfuel
 
-/-- Theorem 2.24 (Complete Block Emit-Parse Round-Trip):
-    For EVERY block `b` and BOTH `optSemi = true` and `optSemi = false`, parsing
-    `emitBlock optSemi b` recovers `b` identically with empty remainder. -/
-theorem parseBlock_emitBlock_roundtrip (opt : Bool) (b : Block) (fuel : Nat)
+/-- Theorem 2.24 (Complete Block Parse-Format Round-Trip under v0.9.1 No-Semi Rule):
+    For EVERY block `b`, parsing `emitBlock b` recovers `b` identically with empty remainder. -/
+theorem parseBlock_emitBlock_roundtrip (b : Block) (fuel : Nat)
     (hfuel : blockDepth b ≤ fuel) :
-    parseBlock fuel (emitBlock opt b) = .ok b [] := by
-  have h := parseBlockItemsFuel_emitItems_roundtrip opt b.stmts b.tail fuel [] hfuel
+    parseBlock fuel (emitBlock b) = .ok b [] := by
+  have h := parseBlockItemsFuel_emitItems_roundtrip b.stmts b.tail fuel [] hfuel
   cases b with
   | mk ss tl cs =>
     cases cs <;> simp only [emitBlock, Bool.false_eq_true, ↓reduceIte, List.cons_append,
       List.nil_append, parseBlock] <;> rw [h]
 
-/-- Theorem 2.25 (Optional-Semicolon Normalization Invariance):
-    For EVERY block `b`, emitting with optional `;` after non-bound `if`/`for` statements
-    (`opt = true`) vs omitting them (`opt = false`) parses to the EXACT SAME AST! -/
-theorem optional_semi_normalization_invariance (b : Block) (fuel : Nat)
-    (hfuel : blockDepth b ≤ fuel) :
-    parseBlock fuel (emitBlock true b) = parseBlock fuel (emitBlock false b) := by
-  rw [parseBlock_emitBlock_roundtrip true b fuel hfuel,
-      parseBlock_emitBlock_roundtrip false b fuel hfuel]
-
-/-- Theorem 2.26 (Global Block Grammar Unambiguity / Injectivity):
-    If two blocks `b1` and `b2` emit the same token stream (under ANY combination of
-    optional-semicolon settings `opt1`, `opt2`), then `b1 = b2`. -/
-theorem emitBlock_unambiguous (opt1 opt2 : Bool) (b1 b2 : Block)
-    (h : emitBlock opt1 b1 = emitBlock opt2 b2) : b1 = b2 := by
+/-- Theorem 2.25 (Global Block Grammar Unambiguity / Injectivity):
+    If two blocks `b1` and `b2` emit the exact same token stream, then `b1 = b2`. -/
+theorem emitBlock_unambiguous (b1 b2 : Block)
+    (h : emitBlock b1 = emitBlock b2) : b1 = b2 := by
   let fuel := max (blockDepth b1) (blockDepth b2)
-  have h1 : parseBlock fuel (emitBlock opt1 b1) = .ok b1 [] :=
-    parseBlock_emitBlock_roundtrip opt1 b1 fuel (Nat.le_max_left _ _)
-  have h2 : parseBlock fuel (emitBlock opt2 b2) = .ok b2 [] :=
-    parseBlock_emitBlock_roundtrip opt2 b2 fuel (Nat.le_max_right _ _)
+  have h1 : parseBlock fuel (emitBlock b1) = .ok b1 [] :=
+    parseBlock_emitBlock_roundtrip b1 fuel (Nat.le_max_left _ _)
+  have h2 : parseBlock fuel (emitBlock b2) = .ok b2 [] :=
+    parseBlock_emitBlock_roundtrip b2 fuel (Nat.le_max_right _ _)
   rw [h] at h1
   rw [h1] at h2
   injection h2
@@ -1495,7 +1414,6 @@ inductive Val where
   | bool   : Bool → Val
   | unit   : Val
   | record : List (FieldId × Val) → Val
-  deriving Repr
 
 mutual
   /-- Decidable equality for `Val`. -/
@@ -1746,28 +1664,28 @@ inductive EvalOutcome where
   | ok   : Val → EvalOutcome
   | ret  : Val → EvalOutcome
   | trap : Nat → EvalOutcome
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Complete expression / block evaluation result including observable `Trace` and `CtTrace`. -/
 structure EvalRes where
   outcome : EvalOutcome
   trace   : Trace
   ctTrace : CtTrace
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Field-list evaluation outcome. -/
 inductive FieldsOutcome where
   | ok   : List (FieldId × Val) → FieldsOutcome
   | ret  : Val → FieldsOutcome
   | trap : Nat → FieldsOutcome
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Field-list evaluation result. -/
 structure FieldsRes where
   outcome : FieldsOutcome
   trace   : Trace
   ctTrace : CtTrace
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Statement / statement-sequence evaluation outcome. -/
 inductive StmtOutcome where
@@ -2560,19 +2478,16 @@ theorem desugar_dot_assign_equiv (fuel : Nat) (env : Env) (b : Block)
         rw [hdes, ← hsug]
         exact (dot_assign_trailing_record_equiv fuel env b' hcan').symm
 
-/-- Theorem 4.8 (End-to-End Parse-Then-Evaluate Invariance Under Optional Semicolons):
-    For EVERY block `b`, parsing `emitBlock true b` (optional `;` present after `if`/`for`)
-    vs `emitBlock false b` (optional `;` omitted) and then evaluating produces the
-    EXACT SAME `EvalRes`! -/
-theorem optional_semi_preserves_eval (parseFuel evalFuel : Nat) (env : Env) (b : Block)
+/-- Theorem 4.8 (End-to-End Parse-Format-Evaluate Round-Trip Soundness):
+    For EVERY block `b`, formatting `b` under the v0.9.1 no-semicolon rule, re-parsing,
+    and evaluating produces the EXACT SAME `EvalRes` as evaluating `b` directly! -/
+theorem no_semi_roundtrip_preserves_eval (parseFuel evalFuel : Nat) (env : Env) (b : Block)
     (hfuel : blockDepth b ≤ parseFuel) :
-    (match parseBlock parseFuel (emitBlock true b) with
-     | .ok b1 _ => some (evalBlock evalFuel env b1)
-     | .err _ => none) =
-    (match parseBlock parseFuel (emitBlock false b) with
-     | .ok b2 _ => some (evalBlock evalFuel env b2)
-     | .err _ => none) := by
-  rw [optional_semi_normalization_invariance b parseFuel hfuel]
+    (match parseBlock parseFuel (emitBlock b) with
+     | .ok b1 [] => some (evalBlock evalFuel env b1)
+     | _ => none) =
+    some (evalBlock evalFuel env b) := by
+  rw [parseBlock_emitBlock_roundtrip b parseFuel hfuel]
 
 /-- Purity predicate: expression has no `emit` or `trap` nodes. -/
 def isPureExpr : Expr → Bool
@@ -2805,17 +2720,15 @@ theorem sugarBlock_preserves_ct_noninterference (fuel : Nat) (env1 env2 : Env) (
   rw [sugarBlock_preserves_ctTrace fuel env1 b hcan,
       sugarBlock_preserves_ctTrace fuel env2 b hcan, hni]
 
-/-- Theorem 5.8 (Constant-Time Trace Preservation Under Optional Semicolons):
-    Parsing with or without optional `;` after non-bound `if`/`for` preserves `CtTrace` identically. -/
-theorem optional_semi_preserves_ctTrace (parseFuel evalFuel : Nat) (env : Env) (b : Block)
+/-- Theorem 5.8 (Constant-Time Trace Preservation Under Parse-Format Round-Trip):
+    Formatting under the v0.9.1 no-semicolon rule and re-parsing preserves `CtTrace` identically. -/
+theorem no_semi_roundtrip_preserves_ctTrace (parseFuel evalFuel : Nat) (env : Env) (b : Block)
     (hfuel : blockDepth b ≤ parseFuel) :
-    (match parseBlock parseFuel (emitBlock true b) with
-     | .ok b1 _ => some (evalBlock evalFuel env b1).ctTrace
-     | .err _ => none) =
-    (match parseBlock parseFuel (emitBlock false b) with
-     | .ok b2 _ => some (evalBlock evalFuel env b2).ctTrace
-     | .err _ => none) := by
-  rw [optional_semi_normalization_invariance b parseFuel hfuel]
+    (match parseBlock parseFuel (emitBlock b) with
+     | .ok b1 [] => some (evalBlock evalFuel env b1).ctTrace
+     | _ => none) =
+    some (evalBlock evalFuel env b).ctTrace := by
+  rw [parseBlock_emitBlock_roundtrip b parseFuel hfuel]
 
 /-! ============================================================================
     Part 6: Fail-Closed Negative Counterexample Witnesses (`¬ ...`)
@@ -2841,19 +2754,34 @@ theorem neg_ctrl_empty_semi_mid_block :
       .err .emptyStatement := by
   decide
 
-/-- Negative Control 3: Double semicolon `;;` after non-bound `if` `{ if true { };; 7 }`
-    is hard-rejected with `ParseError.emptyStatement` (at most ONE optional `;` is allowed). -/
-theorem neg_ctrl_double_semi_after_if :
-    parseBlock 10 [.lBrace, .kwIf, .boolLit true, .lBrace, .rBrace, .semi, .semi, .intLit 7, .rBrace] =
-      .err .emptyStatement := by
+/-- Negative Control 3 (FINAL v0.9.1 RULE): Single trailing `;` after non-bound `if`
+    `{ if true { }; 7 }` is hard-rejected with `E_SYN_EMPTY_STMT` (`ParseError.emptyStatement`). -/
+theorem neg_ctrl_single_semi_after_if :
+    parseBlock 10 [.lBrace, .kwIf, .boolLit true, .lBrace, .rBrace, .semi, .intLit 7, .rBrace] =
+      .err E_SYN_EMPTY_STMT := by
   decide
 
-/-- Negative Control 4: Double semicolon `;;` after non-bound `for` `{ for i in 2 { };; 7 }`
-    is hard-rejected with `ParseError.emptyStatement`. -/
+/-- Negative Control 3b: Double semicolon `;;` after non-bound `if` `{ if true { };; 7 }`
+    is hard-rejected with `E_SYN_EMPTY_STMT`. -/
+theorem neg_ctrl_double_semi_after_if :
+    parseBlock 10 [.lBrace, .kwIf, .boolLit true, .lBrace, .rBrace, .semi, .semi, .intLit 7, .rBrace] =
+      .err E_SYN_EMPTY_STMT := by
+  decide
+
+/-- Negative Control 4 (FINAL v0.9.1 RULE): Single trailing `;` after non-bound `for`
+    `{ for i in 2 { }; 7 }` is hard-rejected with `E_SYN_EMPTY_STMT`. -/
+theorem neg_ctrl_single_semi_after_for :
+    parseBlock 10
+      [.lBrace, .kwFor, .ident 0, .kwIn, .intLit 2, .lBrace, .rBrace, .semi, .intLit 7, .rBrace] =
+      .err E_SYN_EMPTY_STMT := by
+  decide
+
+/-- Negative Control 4b: Double semicolon `;;` after non-bound `for` `{ for i in 2 { };; 7 }`
+    is hard-rejected with `E_SYN_EMPTY_STMT`. -/
 theorem neg_ctrl_double_semi_after_for :
     parseBlock 10
       [.lBrace, .kwFor, .ident 0, .kwIn, .intLit 2, .lBrace, .rBrace, .semi, .semi, .intLit 7, .rBrace] =
-      .err .emptyStatement := by
+      .err E_SYN_EMPTY_STMT := by
   decide
 
 /-- Negative Control 5: Expression-form `if true then 1 else 2` followed by another item
@@ -2981,26 +2909,39 @@ theorem neg_ctrl_secret_branch_leaks_ctTrace :
     Part 7: Kernel-Checked Executable Witnesses (`decide`) & Zero-Trust Audits
     ============================================================================ -/
 
-/-- Witness 1: Non-bound `if` with optional `;` omitted vs present parses identically. -/
-theorem witness_if_optional_semi_omitted_vs_present :
+/-- Witness 1: Non-bound `if` without `;` parses cleanly, while adding a trailing `;`
+    deterministically produces `E_SYN_EMPTY_STMT`. -/
+theorem witness_if_no_semi_parses_and_semi_rejected :
     let toksNoSemi : List Token :=
       [.lBrace, .kwIf, .boolLit true, .lBrace, .kwEmit, .intLit 1, .intLit 42, .semi, .rBrace,
        .dot, .ident 1, .eq, .intLit 10, .semi, .rBrace]
     let toksWithSemi : List Token :=
       [.lBrace, .kwIf, .boolLit true, .lBrace, .kwEmit, .intLit 1, .intLit 42, .semi, .rBrace, .semi,
        .dot, .ident 1, .eq, .intLit 10, .semi, .rBrace]
-    parseBlock 12 toksNoSemi = parseBlock 12 toksWithSemi := by
+    let expected : Block :=
+      { stmts := [.ifStmt (.litBool true) [.exprStmt (.emitExpr 1 (.litInt 42))] none none,
+                  .dotBind 1 (.litInt 10)],
+        tail := none, cryptosafe := false }
+    parseBlock 12 toksNoSemi = .ok expected [] ∧
+    parseBlock 12 (emitBlock expected) = .ok expected [] ∧
+    parseBlock 12 toksWithSemi = .err E_SYN_EMPTY_STMT := by
   decide
 
-/-- Witness 2: Non-bound `for` with optional `;` omitted vs present parses identically. -/
-theorem witness_for_optional_semi_omitted_vs_present :
+/-- Witness 2: Non-bound `for` without `;` parses cleanly, while adding a trailing `;`
+    deterministically produces `E_SYN_EMPTY_STMT`. -/
+theorem witness_for_no_semi_parses_and_semi_rejected :
     let toksNoSemi : List Token :=
       [.lBrace, .kwFor, .ident 0, .kwIn, .intLit 3, .lBrace, .kwEmit, .intLit 2, .ident 0, .semi, .rBrace,
        .intLit 99, .rBrace]
     let toksWithSemi : List Token :=
       [.lBrace, .kwFor, .ident 0, .kwIn, .intLit 3, .lBrace, .kwEmit, .intLit 2, .ident 0, .semi, .rBrace, .semi,
        .intLit 99, .rBrace]
-    parseBlock 12 toksNoSemi = parseBlock 12 toksWithSemi := by
+    let expected : Block :=
+      { stmts := [.forStmt 0 (.litInt 3) [.exprStmt (.emitExpr 2 (.var 0))] none],
+        tail := some (.litInt 99), cryptosafe := false }
+    parseBlock 12 toksNoSemi = .ok expected [] ∧
+    parseBlock 12 (emitBlock expected) = .ok expected [] ∧
+    parseBlock 12 toksWithSemi = .err E_SYN_EMPTY_STMT := by
   decide
 
 /-- Witness 3: Expression-form `if c then a else b` WITH mandatory `;` parses cleanly
@@ -3039,8 +2980,7 @@ theorem witness_dot_assign_vs_trailing_record_full_eval :
       ⟨.ok (.record [(1, .int 3), (3, .int 6)]), [(1, 5)], [.ctBranch true, .ctEmit 1]⟩ := by
   decide
 
-/-- Witness 6: End-to-end parse-emit round-trip on a nested `if` + `for` + dot-assign `@cryptosafe` block
-    with both `optSemi = true` and `optSemi = false`. -/
+/-- Witness 6: End-to-end parse-format round-trip on a nested `if` + `for` + dot-assign `@cryptosafe` block. -/
 theorem witness_end_to_end_cryptosafe_roundtrip :
     let b : Block :=
       { stmts := [.forStmt 0 (.litInt 2) [.exprStmt (.emitExpr 7 (.var 0))] none,
@@ -3049,8 +2989,7 @@ theorem witness_end_to_end_cryptosafe_roundtrip :
                   .dotBind 1 (.litInt 10)],
         tail := none,
         cryptosafe := true }
-    parseBlock 15 (emitBlock true b) = .ok b [] ∧
-    parseBlock 15 (emitBlock false b) = .ok b [] ∧
+    parseBlock 15 (emitBlock b) = .ok b [] ∧
     evalBlock 10 emptyEnv b =
       ⟨.ok (.record [(1, .int 10), (2, .int 20)]),
        [(7, 0), (7, 1), (8, 1)],
@@ -3081,17 +3020,25 @@ end ZedVerify.OptionalSemicolonDotAssignGrammarSound
 #guard_msgs in
 #print axioms ZedVerify.OptionalSemicolonDotAssignGrammarSound.empty_semi_hard_rejected
 
+/-- info: 'ZedVerify.OptionalSemicolonDotAssignGrammarSound.single_semi_after_if_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OptionalSemicolonDotAssignGrammarSound.single_semi_after_if_rejected
+
+/-- info: 'ZedVerify.OptionalSemicolonDotAssignGrammarSound.single_semi_after_for_rejected' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms ZedVerify.OptionalSemicolonDotAssignGrammarSound.single_semi_after_for_rejected
+
 /-- info: 'ZedVerify.OptionalSemicolonDotAssignGrammarSound.double_semi_after_if_rejected' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms ZedVerify.OptionalSemicolonDotAssignGrammarSound.double_semi_after_if_rejected
 
 /--
-info: 'ZedVerify.OptionalSemicolonDotAssignGrammarSound.optional_semi_normalization_invariance' depends on axioms: [propext,
+info: 'ZedVerify.OptionalSemicolonDotAssignGrammarSound.parseBlock_emitBlock_roundtrip' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms ZedVerify.OptionalSemicolonDotAssignGrammarSound.optional_semi_normalization_invariance
+#print axioms ZedVerify.OptionalSemicolonDotAssignGrammarSound.parseBlock_emitBlock_roundtrip
 
 /--
 info: 'ZedVerify.OptionalSemicolonDotAssignGrammarSound.emitBlock_unambiguous' depends on axioms: [propext,
