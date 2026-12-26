@@ -1,0 +1,484 @@
+//! Non-contracting WebAssembly SIMD128 `f64x2` loop vectorizer (exact `n % 2` scalar tail + aliasing
+//! fallback) and 16B/iter `i8x16.eq` + `i8x16.bitmask` + `i32.popcnt` byte-predicate counter
+//! (`PortCaps = []`, strict `-ffp-contract=off`, `@cryptosafe` skipped verbatim).
+//!
+//! Emits real Wasm 2.0 SIMD128 (`0xFD` + canonical ULEB128): `v128.load` (`0xFD 0x00`), `v128.store`
+//! (`0xFD 0x0B`), `f64x2.add` (`0xFD 0xF0 0x01`), `f64x2.sub` (`0xFD 0xF1 0x01`), `f64x2.mul`
+//! (`0xFD 0xF2 0x01`), `i8x16.eq` (`0xFD 0x23`), `i8x16.bitmask` (`0xFD 0x64`), and `i32.popcnt` (`0x69`).
+
+PortCaps = [];
+
+/// Supported `f64x2` vector loop kernels (`#f64x2RelaxedFma` forbidden unless `@approx`).
+type WasmF64LoopKind = #f64x2Add | #f64x2Sub | #f64x2Mul | #f64x2MulAdd | #f64x2ScaleAdd | #f64x2RelaxedFma;
+
+type WasmF64SimdOp = #add | #sub | #mul | #splat;
+
+type WasmI8SimdOp = #splat | #eq | #sub | #leU | #bitmask;
+
+type WasmBytePredKind = #eqByte | #rangeByte;
+
+type WasmSimdVecErr = #simdDisabled
+    | #cryptosafeSkipped
+    | #fmaContractForbidden
+    | #aliasingStoreFallback
+    | #invalidInst;
+
+/// Policy gating SIMD128, `-ffp-contract=off` (`allow_approx`), `@cryptosafe`, and runtime alias guards.
+struct WasmSimdPolicy {
+    simd128_enabled: bool,
+    relaxed_simd_enabled: bool,
+    allow_approx: bool,
+    cryptosafe: bool,
+    require_alias_guard: bool,
+}
+
+/// Unified verified SIMD128 instruction counts for `f64x2` and 16B/iter `i8x16` byte-counter bodies.
+struct WasmSimdStats {
+    total_bytes: int,
+    v128_load_cnt: int,
+    v128_store_cnt: int,
+    f64x2_add_cnt: int,
+    f64x2_sub_cnt: int,
+    f64x2_mul_cnt: int,
+    f64x2_splat_cnt: int,
+    relaxed_fma_cnt: int,
+    i8x16_splat_cnt: int,
+    i8x16_eq_cnt: int,
+    i8x16_sub_cnt: int,
+    i8x16_le_u_cnt: int,
+    i8x16_bitmask_cnt: int,
+    i32_popcnt_cnt: int,
+    alias_guards: int,
+    has_scalar_tail: bool,
+    strict_non_contracting: bool,
+}
+
+/// Lowered SIMD128 kernel result with Wasm signature/locals metadata and verified [WasmSimdStats].
+struct WasmSimdVecResult {
+    params: [int],
+    results: [int],
+    locals_hdr: [int],
+    code: [int],
+    stats: WasmSimdStats,
+    lanes: int,
+}
+
+/// Result of a safe pass wrapper that either vectorizes, skips `@cryptosafe` verbatim, or falls back.
+struct WasmVecFallbackResult { vectorized: bool, skipped_cs: bool, fell_back: bool, code: [int] }
+
+local gb(buf: [int], idx: int, fb: int) -> int = buf[idx] else #outOfBounds -> @sentinel fb;
+
+local inc_c(c: [int], k: int) -> [int] = if k >= 0 && k < c.len then c.set(k, gb(c, k, 0) + 1) else c;
+
+local gf(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> @sentinel 0.0;
+
+local app(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(gb(src, i, 0));
+}.out;
+
+local push_uleb(buf: [int], val: int) -> [int] = if val <= 0 { buf.push(0) } else {
+    loop t {
+        initial rem = val;
+        initial .out = buf;
+        initial done = false;
+        while !done && t < 10;
+        (b7, nxt) = (bitAnd(rem, 127), shr(rem, 7));
+        (out', rem', done') = (out.push(if nxt == 0 then b7 else b7 + 128), nxt, nxt == 0);
+    }.out
+};
+
+// --- 1. Exact WebAssembly 2.0 SIMD128 (`0xFD` + ULEB128) Encoders ---
+
+/// Emits `0xFD` followed by canonical ULEB128 [sub_op] onto [buf].
+wasm_emit_simd_op(buf: [int], sub_op: int[0..]) -> [int] = push_uleb(buf.push(0xfd), sub_op);
+
+/// Emits `v128.load` (`0xFD 0x00 <al> <off>`) or `v128.store` (`0xFD 0x0B <al> <off>`).
+wasm_emit_v128_load(b: [int], al: int[0..=4], off: int[0..]) -> [int] = push_uleb(
+    push_uleb(wasm_emit_simd_op(b, 0x00), al),
+    off,
+);
+
+wasm_emit_v128_store(b: [int], al: int[0..=4], off: int[0..]) -> [int] = push_uleb(
+    push_uleb(wasm_emit_simd_op(b, 0x0b), al),
+    off,
+);
+
+/// Emits strictly IEEE-754 `f64x2` ops (`add=0xF0`, `sub=0xF1`, `mul=0xF2`, `splat=0x14`).
+wasm_emit_f64x2_op(buf: [int], op: WasmF64SimdOp) -> [int] = wasm_emit_simd_op(
+    buf,
+    match op { #add -> 0xf0, #sub -> 0xf1, #mul -> 0xf2, #splat -> 0x14 },
+);
+
+/// Emits `f64x2.relaxed_madd` (`0xFD 0x87 0x02`) ONLY when `allow_approx && relaxed_en`.
+wasm_emit_f64x2_relaxed_madd(b: [int], allow_approx: bool, relaxed_en: bool) -> [int]
+    | WasmSimdVecErr = if !allow_approx { #fmaContractForbidden } else if !relaxed_en { #simdDisabled } else {
+    wasm_emit_simd_op(b, 0x107)
+};
+
+/// Emits `i8x16` byte-predicate ops (`splat=0x0F`, `eq=0x23`, `sub=0x71`, `le_u=0x2A`, `bitmask=0x64`).
+wasm_emit_i8x16_op(buf: [int], op: WasmI8SimdOp) -> [int] = wasm_emit_simd_op(
+    buf,
+    match op { #splat -> 0x0f, #eq -> 0x23, #sub -> 0x71, #leU -> 0x2a, #bitmask -> 0x64 },
+);
+
+wasm_emit_i32_popcnt(buf: [int]) -> [int] = buf.push(0x69);
+
+// --- 2. Alias Safety & Non-Contracting `f64x2` Loop Vectorizer with Exact `n % 2` Tail ---
+
+wasm_alias_ranges_safe(dst: int, src: int, n: int, eb: int) -> bool = n <= 0
+    || eb <= 0
+    || dst == src
+    || dst + n * eb <= src
+    || src + n * eb <= dst;
+
+wasm_static_alias_safe(db: int, do_: int, sb: int, so: int) -> bool = db != sb
+    || do_ == so
+    || abs(do_ - so) >= 16;
+
+local ea(b: [int], base: int, off: int) -> [int] = app(b, [0x20, base, 0x20, off, 0x6a]);
+
+local fld(b: [int], bs: int, of: int) -> [int] = app(ea(b, bs, of), [0x2b, 3, 0]);
+
+local vld(b: [int], bs: int, of: int) -> [int] = wasm_emit_v128_load(ea(b, bs, of), 3, 0);
+
+local emit_guard(b: [int], d: int, s: int, bl: int) -> [int] = app(
+    app(app(b, [0x20, d, 0x20, s, 0x47, 0x20, d, 0x20, s, 0x6b]), [0x20, bl, 0x49, 0x20, s, 0x20, d, 0x6b]),
+    [0x20, bl, 0x49, 0x72, 0x71, 0x0d, 0],
+);
+
+local emit_f64_scalar(b: [int], k: WasmF64LoopKind, nl: int, ix: int, of: int, i3: bool, sc: bool) -> [int] {
+    h = app(b, [0x02, 0x40, 0x03, 0x40, 0x20, ix, 0x20, nl, 0x4e, 0x0d, 1]);
+    b0 = ea(app(h, [0x20, ix, 0x41, 3, 0x74, 0x21, of]), 0, of);
+    b1 = if sc { fld(fld(b0.push(0x20).push(4), 1, of).push(0xa2), 2, of).push(0xa0) } else if i3 {
+        fld(fld(fld(b0, 1, of), 2, of).push(0xa2), 3, of).push(0xa0)
+    } else { fld(fld(b0, 1, of), 2, of).push(match k { #f64x2Sub -> 0xa1, #f64x2Mul -> 0xa2, _ -> 0xa0 }) };
+    app(app(b1, [0x39, 3, 0, 0x20, ix, 0x41, 1, 0x6a]), [0x21, ix, 0x0c, 0, 0x0b, 0x0b])
+}
+
+local emit_f64_body(k: WasmF64LoopKind, grd: bool) -> ([int], [int], [int], int) {
+    (i3, sc) = (k is #f64x2MulAdd || k is #f64x2RelaxedFma, k is #f64x2ScaleAdd);
+    (nl, ix, of, bl) = if i3 || sc then (if i3 then 4 else 3, 5, 6, 7) else (3, 4, 5, 6);
+    p0 = if sc then wasm_emit_f64x2_op([0x20, 4], #splat).push(0x21).push(8) else [];
+    b0 = app(p0, [0x02, 0x40, 0x20, nl, 0x41, 2, 0x48, 0x0d, 0]);
+    (b1, ng) = if grd {
+        g1 = emit_guard(emit_guard(app(b0, [0x20, nl, 0x41, 3, 0x74, 0x21, bl]), 0, 1, bl), 0, 2, bl);
+        if i3 then (emit_guard(g1, 0, 3, bl), 3) else (g1, 2)
+    } else { (b0, 0) };
+    b2 = app(b1, [0x03, 0x40, 0x20, nl, 0x20, ix, 0x6b, 0x41, 2, 0x48, 0x0d, 1]);
+    d0 = ea(app(b2, [0x20, ix, 0x41, 3, 0x74, 0x21, of]), 0, of);
+    vs = if sc {
+        wasm_emit_f64x2_op(vld(wasm_emit_f64x2_op(vld(d0.push(0x20).push(8), 1, of), #mul), 2, of), #add)
+    } else if k is #f64x2RelaxedFma {
+        wasm_emit_simd_op(vld(vld(vld(d0, 1, of), 2, of), 3, of), 0x107)
+    } else if k is #f64x2MulAdd {
+        wasm_emit_f64x2_op(vld(wasm_emit_f64x2_op(vld(vld(d0, 1, of), 2, of), #mul), 3, of), #add)
+    } else {
+        wasm_emit_f64x2_op(
+            vld(vld(d0, 1, of), 2, of),
+            match k { #f64x2Sub -> #sub, #f64x2Mul -> #mul, _ -> #add },
+        )
+    };
+    b3 = app(wasm_emit_v128_store(vs, 3, 0), [0x20, ix, 0x41, 2, 0x6a, 0x21, ix, 0x0c, 0, 0x0b, 0x0b]);
+    code = emit_f64_scalar(b3, k, nl, ix, of, i3, sc).push(0x0b);
+    ps = if sc { [0x7f, 0x7f, 0x7f, 0x7f, 0x7c] } else if i3 { [0x7f, 0x7f, 0x7f, 0x7f, 0x7f] } else {
+        [0x7f, 0x7f, 0x7f, 0x7f]
+    };
+    (ps, if sc then [2, 3, 0x7f, 1, 0x7b] else [1, 3, 0x7f], code, ng)
+}
+
+/// Lowers a 2-wide non-contracting `f64x2` loop with runtime alias guards and exact `n % 2` scalar tail.
+wasm_lower_f64x2_loop(kind: WasmF64LoopKind, pol: WasmSimdPolicy) -> WasmSimdVecResult
+    | WasmSimdVecErr = if pol.cryptosafe { #cryptosafeSkipped } else if !pol.simd128_enabled {
+    #simdDisabled
+} else if kind is #f64x2RelaxedFma && !pol.allow_approx {
+    #fmaContractForbidden
+} else if kind is #f64x2RelaxedFma && !pol.relaxed_simd_enabled { #simdDisabled } else {
+    (params, lhdr, code, ng) = emit_f64_body(kind, pol.require_alias_guard);
+    match wasm_verify_simd128_stream(code, pol.allow_approx, ng, false) {
+        (e is WasmSimdVecErr) -> e,
+        stats -> WasmSimdVecResult(params:, results: [], locals_hdr: lhdr, code:, stats:, lanes: 2),
+    }
+};
+
+local mk_fb(v: bool, cs: bool, fb: bool, code: [int]) -> WasmVecFallbackResult = WasmVecFallbackResult(
+    vectorized: v,
+    skipped_cs: cs,
+    fell_back: fb,
+    code:,
+);
+
+/// Checked `f64x2` loop vectorizer rejecting `@cryptosafe` and static aliasing stores fail-closed.
+wasm_lower_f64x2_loop_checked(
+    k: WasmF64LoopKind,
+    db: int,
+    do_: int,
+    sb: int,
+    so: int,
+    pol: WasmSimdPolicy,
+) -> WasmSimdVecResult | WasmSimdVecErr = if pol.cryptosafe {
+    #cryptosafeSkipped
+} else if !wasm_static_alias_safe(db, do_, sb, so) { #aliasingStoreFallback } else {
+    wasm_lower_f64x2_loop(k, pol)
+};
+
+/// Safe `f64x2` wrapper: skips `@cryptosafe` verbatim and emits scalar-only fallback on aliasing store.
+wasm_lower_f64x2_or_scalar_fallback(
+    k: WasmF64LoopKind,
+    db: int,
+    do_: int,
+    sb: int,
+    so: int,
+    pol: WasmSimdPolicy,
+) -> WasmVecFallbackResult {
+    (i3, sc) = (k is #f64x2MulAdd || k is #f64x2RelaxedFma, k is #f64x2ScaleAdd);
+    (nl, ix, of) = if i3 || sc then (if i3 then 4 else 3, 5, 6) else (3, 4, 5);
+    sc_code = emit_f64_scalar([], k, nl, ix, of, i3, sc).push(0x0b);
+    if pol.cryptosafe || !wasm_static_alias_safe(db, do_, sb, so) {
+        mk_fb(false, pol.cryptosafe, true, sc_code)
+    } else {
+        match wasm_lower_f64x2_loop(k, pol) {
+            (r is WasmSimdVecResult) -> mk_fb(true, false, false, r.code),
+            _ -> mk_fb(false, false, true, sc_code),
+        }
+    }
+}
+
+// --- 3. 16B/iter `i8x16.eq` + `i8x16.bitmask` + `i32.popcnt` Byte-Predicate Counter ---
+
+local bc_wrap(pre: [int], vs: [int], ts: [int], il: int, cl: int) -> [int] {
+    b0 = app(pre, [0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, il, 0x6b, 0x41, 16, 0x48, 0x0d, 1]);
+    b1 = app(wasm_emit_v128_load(app(b0, [0x20, cl, 0x20, 0, 0x20, il, 0x6a]), 0, 0), vs);
+    b2 = app(b1, [0x6a, 0x21, cl, 0x20, il, 0x41, 16, 0x6a, 0x21, il, 0x0c, 0, 0x0b, 0x0b]);
+    b3 = app(b2, [0x02, 0x40, 0x03, 0x40, 0x20, il, 0x20, 1, 0x4e, 0x0d, 1]);
+    b4 = app(app(b3, [0x20, cl, 0x20, 0, 0x20, il, 0x6a, 0x2d, 0, 0]), ts);
+    app(app(b4, [0x6a, 0x21, cl, 0x20, il, 0x41, 1, 0x6a, 0x21, il]), [0x0c, 0, 0x0b, 0x0b, 0x20, cl, 0x0b])
+}
+
+local emit_bc_body(pred: WasmBytePredKind) -> ([int], [int], [int]) = if pred is #eqByte {
+    pre = wasm_emit_i8x16_op([0x20, 1, 0x41, 0, 0x4c, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b, 0x20, 2], #splat);
+    vs = wasm_emit_i32_popcnt(wasm_emit_i8x16_op(wasm_emit_i8x16_op([0x20, 5], #eq), #bitmask));
+    code = bc_wrap(app(pre, [0x21, 5]), vs, [0x20, 2, 0x41, 0xff, 0x01, 0x71, 0x46], 3, 4);
+    ([0x7f, 0x7f, 0x7f], [2, 2, 0x7f, 1, 0x7b], code)
+} else {
+    p0 = app([0x20, 2, 0x41, 0xff, 0x01, 0x71, 0x21, 2], [0x20, 3, 0x41, 0xff, 0x01, 0x71, 0x21, 3]);
+    p1 = app(p0, [0x20, 1, 0x41, 0, 0x4c, 0x20, 2, 0x20, 3, 0x4a, 0x72, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b]);
+    p2 = wasm_emit_i8x16_op(app(p1, [0x20, 3, 0x20, 2, 0x6b, 0x21, 6, 0x20, 2]), #splat);
+    pre = app(wasm_emit_i8x16_op(app(p2, [0x21, 7, 0x20, 6]), #splat), [0x21, 8]);
+    v0 = wasm_emit_i8x16_op(app(wasm_emit_i8x16_op([0x20, 7], #sub), [0x20, 8]), #leU);
+    vs = wasm_emit_i32_popcnt(wasm_emit_i8x16_op(v0, #bitmask));
+    code = bc_wrap(pre, vs, [0x20, 2, 0x6b, 0x41, 0xff, 0x01, 0x71, 0x20, 6, 0x4d], 4, 5);
+    ([0x7f, 0x7f, 0x7f, 0x7f], [2, 3, 0x7f, 2, 0x7b], code)
+};
+
+/// Lowers a 16B/iter SIMD128 byte-predicate counter, skipping `@cryptosafe` with `#cryptosafeSkipped`.
+wasm_lower_byte_count(pred: WasmBytePredKind, pol: WasmSimdPolicy) -> WasmSimdVecResult
+    | WasmSimdVecErr = if pol.cryptosafe { #cryptosafeSkipped } else if !pol.simd128_enabled {
+    #simdDisabled
+} else {
+    (params, lhdr, code) = emit_bc_body(pred);
+    match wasm_verify_simd128_stream(code, false, 0, true) {
+        (e is WasmSimdVecErr) -> e,
+        stats -> WasmSimdVecResult(params:, results: [0x7f], locals_hdr: lhdr, code:, stats:, lanes: 16),
+    }
+};
+
+/// Safe byte-counter pass wrapper preserving [orig_code] verbatim under `@cryptosafe`.
+wasm_opt_byte_count_passthrough(
+    orig_code: [int],
+    pred: WasmBytePredKind,
+    pol: WasmSimdPolicy,
+) -> WasmVecFallbackResult = if pol.cryptosafe { mk_fb(false, true, false, orig_code) } else {
+    match wasm_lower_byte_count(pred, pol) {
+        (r is WasmSimdVecResult) -> mk_fb(true, false, false, r.code),
+        _ -> mk_fb(false, false, true, orig_code),
+    }
+};
+
+// --- 4. Byte-Exact SIMD128 Stream Verifier, Module Wrapper & Reference Evaluators ---
+
+local read_u32(buf: [int], pos: int) -> (int, int) {
+    st = loop k {
+        initial .cur = pos;
+        initial .acc = 0;
+        initial .sh = 0;
+        initial .done = false;
+        initial .ok = true;
+        while k < 5 && !done && ok;
+        b = gb(buf, cur, -1);
+        ok' = cur < buf.len && b is int[0..=255];
+        if ok' {
+            (acc', sh', cur', done') = (acc + shl(bitAnd(b, 127), sh), sh + 7, cur + 1, b < 128);
+        };
+    };
+    if st.ok && st.done then (st.acc, st.cur) else (-1, -1)
+}
+
+local struct ScanSt { p: int, dep: int, c: [int], err: #ok | WasmSimdVecErr }
+
+local step_simd(code: [int], s: ScanSt, approx: bool) -> ScanSt {
+    (sub, p1) = read_u32(code, s.p + 1);
+    if p1 < 0 { s with { err = #invalidInst } } else if sub == 0x00 || sub == 0x0b {
+        (al, p2) = read_u32(code, p1);
+        (_, p3) = if p2 >= 0 then read_u32(code, p2) else (-1, -1);
+        if p3 < 0 || al > 4 then s with { err = #invalidInst } else s with {
+            p = p3,
+            c = inc_c(s.c, if sub == 0 then 0 else 1),
+        }
+    } else if sub == 0x107 {
+        if !approx then s with { err = #fmaContractForbidden } else s with { p = p1, c = inc_c(s.c, 6) }
+    } else {
+        sl = if sub == 0xf0 then 2 else if sub == 0xf1 then 3 else if sub == 0xf2 then 4 else if sub
+            == 0x14 then 5 else if sub == 0x0f then 7 else if sub == 0x23 then 8 else if sub
+            == 0x71 then 9 else if sub == 0x2a then 10 else if sub == 0x64 then 11 else -1;
+        if sl < 0 then s with { err = #invalidInst } else s with { p = p1, c = inc_c(s.c, sl) }
+    }
+}
+
+/// Decodes and verifies every byte of a `f64x2` or 16B/iter `i8x16` SIMD128 body fail-closed.
+wasm_verify_simd128_stream(
+    code: [int],
+    allow_approx: bool,
+    alias_guards: int,
+    require_byte_ops: bool,
+) -> WasmSimdStats | WasmSimdVecErr {
+    fin = loop {
+        initial .s = ScanSt(p: 0, dep: 0, c: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], err: #ok);
+        while s.p < code.len && s.err is #ok;
+        op = gb(code, s.p, -1);
+        s' = if op is int[0x02..=0x04] {
+            if s.p + 1 < code.len && gb(code, s.p + 1, -1) == 0x40 then s with {
+                p = s.p + 2,
+                dep = s.dep + 1,
+            } else s with { err = #invalidInst }
+        } else if op == 0x0b {
+            if s.dep == 0 && s.p + 1 != code.len then s with { err = #invalidInst } else s with {
+                p = s.p + 1,
+                dep = if s.dep > 0 then s.dep - 1 else -1,
+            }
+        } else if op is int[0x0c..=0x0d, 0x20..=0x22, 0x41] {
+            (_, nx) = read_u32(code, s.p + 1);
+            if nx < 0 then s with { err = #invalidInst } else s with { p = nx }
+        } else if op is int[0x2b, 0x2d, 0x39] {
+            (al, p1) = read_u32(code, s.p + 1);
+            (_, p2) = if p1 >= 0 then read_u32(code, p1) else (-1, -1);
+            if p2 < 0 || al > 3 then s with { err = #invalidInst } else s with {
+                p = p2,
+                c = if op == 0x2d then inc_c(s.c, 14) else s.c,
+            }
+        } else if op == 0xfd {
+            step_simd(code, s, allow_approx)
+        } else if op is int[0x0f, 0x46..=0x4f, 0x69..=0x6b, 0x71..=0x72, 0x74, 0xa0..=0xa2] {
+            nc = if op == 0x69 { inc_c(s.c, 12) } else if op is int[0xa0..=0xa2] { inc_c(s.c, 13) } else {
+                s.c
+            };
+            s with { p = s.p + 1, c = nc }
+        } else { s with { err = #invalidInst } };
+    }.s;
+    match fin.err {
+        (e is WasmSimdVecErr) -> e,
+        #ok -> {
+            fc = fin.c;
+            bad_b = require_byte_ops && (gb(fc, 0, 0) < 1 || gb(fc, 11, 0) < 1 || gb(fc, 12, 0) < 1);
+            if fin.dep != -1 || bad_b { #invalidInst } else {
+                WasmSimdStats(
+                    total_bytes: code.len,
+                    v128_load_cnt: gb(fc, 0, 0),
+                    v128_store_cnt: gb(fc, 1, 0),
+                    f64x2_add_cnt: gb(fc, 2, 0),
+                    f64x2_sub_cnt: gb(fc, 3, 0),
+                    f64x2_mul_cnt: gb(fc, 4, 0),
+                    f64x2_splat_cnt: gb(fc, 5, 0),
+                    relaxed_fma_cnt: gb(fc, 6, 0),
+                    i8x16_splat_cnt: gb(fc, 7, 0),
+                    i8x16_eq_cnt: gb(fc, 8, 0),
+                    i8x16_sub_cnt: gb(fc, 9, 0),
+                    i8x16_le_u_cnt: gb(fc, 10, 0),
+                    i8x16_bitmask_cnt: gb(fc, 11, 0),
+                    i32_popcnt_cnt: gb(fc, 12, 0),
+                    alias_guards:,
+                    has_scalar_tail: if require_byte_ops then gb(fc, 14, 0) > 0 else gb(fc, 13, 0) > 0,
+                    strict_non_contracting: gb(fc, 6, 0) == 0,
+                )
+            }
+        },
+    }
+}
+
+local fsec(sid: int, pl: [int]) -> [int] = app(push_uleb([sid], pl.len), pl);
+
+/// Wraps an emitted SIMD128 kernel into a standalone core WebAssembly 2.0 + SIMD128 binary module.
+wasm_wrap_simd128_module(params: [int], results: [int], locals_hdr: [int], code: [int]) -> [int] {
+    ft = app(push_uleb(app(push_uleb([1, 0x60], params.len), params), results.len), results);
+    fb = app(locals_hdr, code);
+    s = app(app(app([0, 97, 115, 109, 1, 0, 0, 0], fsec(1, ft)), fsec(3, [1, 0])), fsec(5, [1, 0, 1]));
+    app(app(s, fsec(7, [2, 1, 109, 2, 0, 1, 107, 0, 0])), fsec(10, app(push_uleb([1], fb.len), fb)))
+}
+
+local muladd_at(m: [f64], dst: int, a: int, b: int, c: int, k: int) -> [f64] {
+    idx = dst + k;
+    if idx >= 0 && idx < m.len then m.set(idx, gf(m, a + k) * gf(m, b + k) + gf(m, c + k)) else m
+}
+
+/// Reference evaluator for non-contracting `f64x2` `dst[i] = (a[i] * b[i]) + c[i]` with overlap fallback.
+wasm_eval_f64x2_muladd_mem(mem: [f64], dst: int, a: int, b: int, c: int, n: int) -> ([f64], bool) {
+    safe = wasm_alias_ranges_safe(dst, a, n, 1)
+        && wasm_alias_ranges_safe(dst, b, n, 1)
+        && wasm_alias_ranges_safe(dst, c, n, 1);
+    if !safe || n < 2 {
+        out = loop i {
+            initial .m = mem;
+            while i < n;
+            m' = muladd_at(m, dst, a, b, c, i);
+        }.m;
+        (out, false)
+    } else {
+        st = loop {
+            initial .i = 0;
+            initial .m = mem;
+            while i + 2 <= n;
+            (m', i') = (muladd_at(muladd_at(m, dst, a, b, c, i), dst, a, b, c, i + 1), i + 2);
+        };
+        (if st.i < n then muladd_at(st.m, dst, a, b, c, st.i) else st.m, true)
+    }
+}
+
+local bc_hit(b: int, rng: bool, lo8: int, sp: int) -> bool = if rng { bitAnd(b - lo8, 255) <= sp } else {
+    bitAnd(b, 255) == lo8
+};
+
+local eval_bc(buf: [int], rng: bool, lo: int, hi: int) -> int {
+    (n, lo8, hi8) = (buf.len, bitAnd(lo, 255), bitAnd(hi, 255));
+    if n <= 0 || rng && lo8 > hi8 { 0 } else {
+        sp = hi8 - lo8;
+        st = loop {
+            initial .i = 0;
+            initial .tot = 0;
+            while i + 16 <= n;
+            bm = loop l {
+                initial .m = 0;
+                while l < 16;
+                m' = if bc_hit(gb(buf, i + l, 0), rng, lo8, sp) then bitOr(m, shl(1, l)) else m;
+            }.m;
+            pc = loop k {
+                initial .c = 0;
+                while k < 16;
+                c' = c + bitAnd(shr(bm, k), 1);
+            }.c;
+            (i', tot') = (i + 16, tot + pc);
+        };
+        loop {
+            initial .i = st.i;
+            initial .tot = st.tot;
+            while i < n;
+            (i', tot') = (i + 1, tot + (if bc_hit(gb(buf, i, 0), rng, lo8, sp) then 1 else 0));
+        }.tot
+    }
+}
+
+/// Exact 16B/iter `i8x16.eq` + `i8x16.bitmask` + `i32.popcnt` + `n % 16` scalar tail byte counter.
+wasm_eval_byte_count_eq(buf: [int], target: int) -> int = eval_bc(buf, false, target, target);
+
+/// Exact 16B/iter `i8x16.sub` + `i8x16.le_u` + `i8x16.bitmask` + `i32.popcnt` + `n % 16` scalar tail counter.
+wasm_eval_byte_count_range(buf: [int], lo: int, hi: int) -> int = eval_bc(buf, true, lo, hi);
