@@ -607,10 +607,24 @@ async function verifyPlaygroundWasm() {
   assert.ok(!appSrc.includes('Recent Wasm results'), 'app.js must not show internal Recent Wasm results chart');
   assert.ok(!appSrc.includes('data-reference'), 'app.js must not show internal Reference input');
 
-  const wasmFiles = fs.readdirSync(path.join(siteDir, 'wasm')).filter((f) => f.endsWith('.wasm'));
-  assert.deepEqual(wasmFiles, ['zed_playground.wasm']);
+  const wasmFiles = fs.readdirSync(path.join(siteDir, 'wasm')).filter((f) => f.endsWith('.wasm')).sort();
+  assert.ok(wasmFiles.includes('zed_playground.wasm'), 'missing required wasm/zed_playground.wasm');
+  const allowedWasm = new Set(['zed_playground.wasm', 'zedc-wasm32-wasi.wasm']);
+  assert.deepEqual(
+    wasmFiles.filter((f) => !allowedWasm.has(f)),
+    [],
+    `unexpected .wasm artifact(s) in docs/site/wasm: ${wasmFiles.join(', ')}`,
+  );
   const bytes = fs.statSync(path.join(siteDir, 'wasm/zed_playground.wasm')).size;
   assert.ok(bytes > 100000, 'zed_playground.wasm unexpectedly small');
+  for (const wf of wasmFiles) {
+    const hdr = fs.readFileSync(path.join(siteDir, 'wasm', wf)).subarray(0, 8);
+    assert.deepEqual(
+      Array.from(hdr),
+      [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+      `invalid WebAssembly header in wasm/${wf}`,
+    );
+  }
 
   for (const file of ['toc.json', ...fs.readdirSync(path.join(siteDir, 'pages')).map((f) => 'pages/' + f)]) {
     assert.doesNotMatch(fs.readFileSync(path.join(siteDir, file), 'utf8'), /\blocal\s|position(?:al)/);
