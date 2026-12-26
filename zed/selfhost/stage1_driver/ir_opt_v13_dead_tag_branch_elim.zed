@@ -1,0 +1,479 @@
+//! V13 Dominating Guard Tag-Narrowing & Dead Failure-Arm Elimination pass (`PortCaps = []`).
+//!
+//! Propagates proven tag equalities (`t == K`) and inequalities (`t != K`) across dominating `IR_BR_IF` edges
+//! (including clobber-checked `IR_LOAD_I64` tag loads) to fold redundant `IR_CMP` tag checks, `IR_BR_IF`
+//! guards, and `IR_SELECT` ops, then prunes unreachable `#outOfBounds`/`#none` failure arms. Preserves
+//! `ir_validate` and Perceus RC balance fail-closed, and skips `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_rep_verify_v4_ext.{ir_dom_edge_dominates_fast, ir_dom_unique_entry_preds};
+import ir_validate.{IrValidInfo, ir_validate, ir_validate_with_dom};
+import stage1_driver.ir_opt_cfg_devirt_ext.{ext_swap_cc};
+import stage1_driver.ir_opt_mem_licm_helpers.{licm_empty_ir};
+import stage1_driver.ir_opt_sccp_eval.{ir_push_mapped_inst, ir_resolve_chain, sccp_eval_cmp16};
+
+local FK = { #none -> -1, #eq -> 1, #ne -> 2 };
+
+local LIM = { #max_passes -> 4, #max_depth -> 6, #bool_depth -> 4 };
+
+/// Diagnostic telemetry counters returned by [run_ir_opt_v13_dead_tag_branch_elim_with_stats].
+struct V13DeadTagBranchStats {
+    tag_facts_collected: int,
+    cmps_folded: int,
+    branches_folded: int,
+    selects_folded: int,
+    dead_blocks_pruned: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [V13DeadTagBranchStats] record.
+v13_dead_tag_branch_stats_zero() -> V13DeadTagBranchStats = V13DeadTagBranchStats(
+    tag_facts_collected: 0,
+    cmps_folded: 0,
+    branches_folded: 0,
+    selects_folded: 0,
+    dead_blocks_pruned: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local struct TagFacts { src_blk: [int], dst_blk: [int], kind: [int], val: [int], by_var: Map(int, [int]) }
+
+local struct EvalCtx { f: IrFunc, dom: DomTree, u_pred: [int], canon: [int], ft: TagFacts }
+
+local is_bool01(f: IrFunc, v: int, d: int) -> bool {
+    (op, im) = (if v >= 0 then gi(f.ops, v, -1) else -1, gi(f.imm, v, 0));
+    op == IR[#cmp] && im == 0
+        || op == IR[#fcmp]
+        || op == IR[#const_i64] && (im == 0 || im == 1)
+        || d < LIM[#bool_depth]
+            && im == 0
+            && (op == IR[#and] || op == IR[#or])
+            && is_bool01(f, gi(f.a0, v, -1), d + 1)
+            && is_bool01(f, gi(f.a1, v, -1), d + 1)
+}
+
+local compute_preds(f: IrFunc) -> [int] = loop b {
+    initial .p = fill_ints(f.num_blocks, 0);
+    while b < f.num_blocks;
+    (nb, bl) = (f.num_blocks, gi(f.block_len, b, 0));
+    t = gi(f.block_start, b, 0) + bl - 1;
+    op = if bl > 0 then gi(f.ops, t, -1) else -1;
+    if op == IR[#jmp] {
+        d = gi(f.a0, t, -1);
+        p' = if d >= 0 && d < nb then si(p, d, gi(p, d, 0) + 1) else p;
+    } else if op == IR[#br_if] {
+        (tb, fb) = (gi(f.a1, t, -1), gi(f.a2, t, -1));
+        p1 = if tb >= 0 && tb < nb then si(p, tb, gi(p, tb, 0) + 1) else p;
+        p' = if fb >= 0 && fb < nb then si(p1, fb, gi(p1, fb, 0) + 1) else p1;
+    };
+}.p;
+
+local range_has_clobber(f: IrFunc, lo: int, hi: int) -> bool = loop i {
+    initial .hit = false;
+    while lo + i < hi && !hit;
+    op = gi(f.ops, lo + i, -1);
+    hit' = op == IR[#store_i64] || op == IR[#store_f64] || ir_is_call(op);
+}.hit;
+
+local path_clobber_free(
+    f: IrFunc,
+    dom: DomTree,
+    pu: ([int], [int], [int]),
+    p1: (int, int),
+    p2: (int, int),
+) -> bool {
+    (preds, u_pred, bclob) = pu;
+    (b1, i1, b2, i2) = (p1[0], p1[1], p2[0], p2[1]);
+    if b1 == b2 { !range_has_clobber(f, i1 + 1, i2) } else if !ir_dom_dominates(dom, b1, b2) { false } else {
+        (bs1, bl1, bs2) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0), gi(f.block_start, b2, 0));
+        if range_has_clobber(f, i1 + 1, bs1 + bl1) || range_has_clobber(f, bs2, i2) { false } else {
+            st = loop steps {
+                initial .cur = b2;
+                initial .ok = true;
+                while cur != b1 && ok && steps < f.num_blocks;
+                par = gi(u_pred, cur, -1);
+                if gi(preds, cur, 0) != 1 || cur != b2 && gi(bclob, cur, 1) != 0 || par < 0 || par == cur {
+                    ok' = false;
+                } else {
+                    cur' = par;
+                };
+            };
+            st.ok && st.cur == b1
+        }
+    }
+}
+
+local build_load_canon(f: IrFunc, vblk: [int], dom: DomTree, preds: [int], u_pred: [int]) -> [int] {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    bclob = loop b {
+        initial .bc = fill_ints(nb, 0);
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        bc' = if range_has_clobber(f, bs, bs + bl) then si(bc, b, 1) else bc;
+    }.bc;
+    pu = (preds, u_pred, bclob);
+    loop i {
+        initial .canon = for k in 0..<n { k };
+        initial .loads: [int] = [];
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#load_i64] && gi(f.imm, i, -1) >= 0 {
+            (base, disp, ib) = (gi(f.a0, i, -1), gi(f.imm, i, 0), gi(vblk, i, -1));
+            hit = loop k {
+                initial .found = -1;
+                while k < loads.len && found < 0;
+                p = gi(loads, k, -1);
+                if p >= 0
+                    && gi(f.a0, p, -1) == base
+                    && gi(f.imm, p, -1) == disp
+                    && path_clobber_free(f, dom, pu, (gi(vblk, p, -1), p), (ib, i)) {
+                    found' = gi(canon, p, p);
+                };
+            }.found;
+            (canon', loads') = (if hit >= 0 then si(canon, i, hit) else canon, loads.push(i));
+        };
+    }.canon
+}
+
+local add_var_fact(ft: TagFacts, canon: [int], edge: (int, int), v: int, k: int, val: int) -> TagFacts {
+    (cv, fid) = (gi(canon, v, v), ft.src_blk.len);
+    m1 = ft.by_var.set(cv, (ft.by_var.get(cv) else #notFound -> @sentinel []).push(fid));
+    m2 = if cv != v then m1.set(v, (m1.get(v) else #notFound -> @sentinel []).push(fid)) else m1;
+    ft with {
+        src_blk = ft.src_blk.push(edge[0]),
+        dst_blk = ft.dst_blk.push(edge[1]),
+        kind = ft.kind.push(k),
+        val = ft.val.push(val),
+        by_var = m2,
+    }
+}
+
+local extract_facts(
+    ft: TagFacts,
+    f: IrFunc,
+    tc: ([int], [int]),
+    args: (int, int, int, int),
+    depth: int,
+) -> TagFacts {
+    (taint, canon) = tc;
+    (src_b, dst_b, cond, truth) = args;
+    if cond < 0 || depth > LIM[#max_depth] || gi(taint, cond, 0) != 0 {
+        return ft;
+    };
+    (op, im, edge) = (gi(f.ops, cond, -1), gi(f.imm, cond, 0), (src_b, dst_b));
+    if op == IR[#cmp] && im == 0 {
+        (u0, u1, cc) = (gi(f.a0, cond, -1), gi(f.a1, cond, -1), gi(f.a2, cond, -1));
+        eff = if truth == 1 then cc else bitXor(cc, 1);
+        (v, k, ncc) = if u1 >= 0 && gi(f.ops, u1, -1) == IR[#const_i64] {
+            (u0, gi(f.imm, u1, 0), eff)
+        } else if u0 >= 0 && gi(f.ops, u0, -1) == IR[#const_i64] {
+            (u1, gi(f.imm, u0, 0), ext_swap_cc(eff))
+        } else { (-1, 0, -1) };
+        if v < 0 || gi(taint, v, 0) != 0 { ft } else if ncc == CC[#e] {
+            add_var_fact(ft, canon, edge, v, FK[#eq], k)
+        } else if ncc == CC[#ne] { add_var_fact(ft, canon, edge, v, FK[#ne], k) } else { ft }
+    } else if im == 0 && (truth == 1 && op == IR[#and] || truth == 0 && op == IR[#or]) {
+        ft1 = extract_facts(ft, f, tc, (src_b, dst_b, gi(f.a0, cond, -1), truth), depth + 1);
+        extract_facts(ft1, f, tc, (src_b, dst_b, gi(f.a1, cond, -1), truth), depth + 1)
+    } else if op != IR[#cmp] {
+        add_var_fact(ft, canon, edge, cond, if truth == 0 then FK[#eq] else FK[#ne], 0)
+    } else { ft }
+}
+
+local collect_tag_facts(f: IrFunc, u_pred: [int], taint: [int], canon: [int]) -> TagFacts {
+    z: [int] = [];
+    bm: Map(int, [int]) = {};
+    tc = (taint, canon);
+    loop b {
+        initial .ft = TagFacts(src_blk: z, dst_blk: z, kind: z, val: z, by_var: bm);
+        while b < f.num_blocks;
+        bl = gi(f.block_len, b, 0);
+        t = gi(f.block_start, b, 0) + bl - 1;
+        if bl > 0 && gi(f.ops, t, -1) == IR[#br_if] && gi(taint, t, 0) == 0 {
+            (cond, tb, fb) = (gi(f.a0, t, -1), gi(f.a1, t, -1), gi(f.a2, t, -1));
+            if cond >= 0 && tb != fb && gi(taint, cond, 0) == 0 {
+                f1 = if tb > 0 && tb != b && gi(u_pred, tb, -1) == b then extract_facts(
+                    ft,
+                    f,
+                    tc,
+                    (b, tb, cond, 1),
+                    0,
+                ) else ft;
+                ft' = if fb > 0 && fb != b && gi(u_pred, fb, -1) == b then extract_facts(
+                    f1,
+                    f,
+                    tc,
+                    (b, fb, cond, 0),
+                    0,
+                ) else f1;
+            };
+        };
+    }.ft
+}
+
+local query_tag(ctx: EvalCtx, cur_b: int, v: int, check_ne: bool, k_ne: int) -> (int, int) = if v < 0 {
+    (FK[#none], 0)
+} else if gi(ctx.f.ops, v, -1) == IR[#const_i64] { (FK[#eq], gi(ctx.f.imm, v, 0)) } else {
+    match ctx.ft.by_var.get(gi(ctx.canon, v, v)) {
+        #notFound -> (FK[#none], 0),
+        fids -> {
+            r = loop k {
+                initial .rk = FK[#none];
+                initial .rv = 0;
+                while k < fids.len && rk != FK[#eq];
+                fid = gi(fids, k, -1);
+                if fid >= 0
+                    && ir_dom_edge_dominates_fast(
+                        ctx.u_pred,
+                        ctx.dom,
+                        gi(ctx.ft.src_blk, fid, -1),
+                        gi(ctx.ft.dst_blk, fid, -1),
+                        cur_b,
+                    ) {
+                    (fk, fv) = (gi(ctx.ft.kind, fid, 0), gi(ctx.ft.val, fid, 0));
+                    if fk == FK[#eq] {
+                        (rk', rv') = (FK[#eq], fv);
+                    } else if check_ne && fk == FK[#ne] && fv == k_ne {
+                        rk' = FK[#ne];
+                    };
+                };
+            };
+            (r.rk, r.rv)
+        },
+    }
+};
+
+local eval_cmp_in_block(ctx: EvalCtx, cur_b: int, i: int) -> int {
+    f = ctx.f;
+    if i < 0 || gi(f.ops, i, -1) != IR[#cmp] || gi(f.imm, i, 0) != 0 {
+        return FK[#none];
+    };
+    (u0, u1, cc) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    (k0_t, k0) = query_tag(ctx, cur_b, u0, false, 0);
+    (k1_t, k1) = query_tag(ctx, cur_b, u1, false, 0);
+    if k0_t == FK[#eq] && k1_t == FK[#eq] { sccp_eval_cmp16(cc, k0, k1) } else if cc == CC[#e]
+        || cc == CC[#ne] {
+        ne_hit = k1_t == FK[#eq] && query_tag(ctx, cur_b, u0, true, k1)[0] == FK[#ne]
+            || k0_t == FK[#eq] && query_tag(ctx, cur_b, u1, true, k0)[0] == FK[#ne];
+        if ne_hit then if cc == CC[#e] then 0 else 1 else FK[#none]
+    } else { FK[#none] }
+}
+
+local eval_cond_in_block(ctx: EvalCtx, cur_b: int, cond: int, depth: int) -> int {
+    if cond < 0 || depth > LIM[#max_depth] {
+        return FK[#none];
+    };
+    (f, op, im) = (ctx.f, gi(ctx.f.ops, cond, -1), gi(ctx.f.imm, cond, 0));
+    if op == IR[#const_i64] { if im != 0 then 1 else 0 } else if op == IR[#cmp] && im == 0 {
+        eval_cmp_in_block(ctx, cur_b, cond)
+    } else if im == 0 && (op == IR[#and] || op == IR[#or]) {
+        (u0, u1) = (gi(f.a0, cond, -1), gi(f.a1, cond, -1));
+        (e0, e1) = (
+            eval_cond_in_block(ctx, cur_b, u0, depth + 1),
+            eval_cond_in_block(ctx, cur_b, u1, depth + 1),
+        );
+        if op == IR[#and] {
+            if e0 == 0 || e1 == 0 { 0 } else if e0 == 1
+                && e1 == 1
+                && is_bool01(f, u0, 0)
+                && is_bool01(f, u1, 0) { 1 } else { FK[#none] }
+        } else if e0 == 1 || e1 == 1 { 1 } else if e0 == 0 && e1 == 0 { 0 } else { FK[#none] }
+    } else if op != IR[#cmp] {
+        (qt, qv) = query_tag(ctx, cur_b, cond, true, 0);
+        if qt == FK[#eq] { if qv != 0 then 1 else 0 } else if qt == FK[#ne] { 1 } else { FK[#none] }
+    } else { FK[#none] }
+}
+
+local compact_reachable(f: IrFunc, dead: [int], alias: [int]) -> (IrFunc, int) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    reach = loop {
+        initial .r = si(fill_ints(nb, 0), 0, 1);
+        initial .stk = si(fill_ints(nb, 0), 0, 0);
+        initial .sp = 1;
+        while sp > 0;
+        u = gi(stk, sp - 1, 0);
+        bl = gi(f.block_len, u, 0);
+        t = gi(f.block_start, u, 0) + bl - 1;
+        op = if bl > 0 then gi(f.ops, t, -1) else -1;
+        s0 = if op == IR[#jmp] { gi(f.a0, t, -1) } else if op == IR[#br_if] { gi(f.a1, t, -1) } else { -1 };
+        s1 = if op == IR[#br_if] then gi(f.a2, t, -1) else -1;
+        sp0 = sp - 1;
+        (r1, st1, sp1) = if s0 >= 0 && s0 < nb && gi(r, s0, 1) == 0 then (
+            si(r, s0, 1),
+            si(stk, sp0, s0),
+            sp0 + 1,
+        ) else (r, stk, sp0);
+        (r', stk', sp') = if s1 >= 0 && s1 < nb && gi(r1, s1, 1) == 0 then (
+            si(r1, s1, 1),
+            si(st1, sp1, s1),
+            sp1 + 1,
+        ) else (r1, st1, sp1);
+    }.r;
+    p = loop b {
+        initial .vm = fill_ints(n, -1);
+        initial .bm = fill_ints(nb, -1);
+        initial .nv = 0;
+        initial .nb2 = 0;
+        initial .pruned = 0;
+        while b < nb;
+        if gi(reach, b, 0) == 1 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            inner = loop k {
+                initial .v = vm;
+                initial .c = nv;
+                while k < bl;
+                (v', c') = if gi(dead, bs + k, 0) == 0 then (si(v, bs + k, c), c + 1) else (v, c);
+            };
+            (vm', bm', nv', nb2') = (inner.v, si(bm, b, nb2), inner.c, nb2 + 1);
+        } else {
+            pruned' = pruned + 1;
+        };
+    };
+    vm2 = loop i {
+        initial .v = p.vm;
+        while i < n;
+        rt = if gi(alias, i, -1) >= 0 then ir_resolve_chain(alias, i, n + 1) else -1;
+        v' = if rt >= 0 then si(v, i, gi(p.vm, rt, -1)) else v;
+    }.v;
+    out = loop b {
+        initial .acc = licm_empty_ir(f);
+        while b < nb;
+        if gi(p.bm, b, -1) >= 0 {
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            acc2 = loop k {
+                initial .ia = acc;
+                while k < bl;
+                ia' = if gi(dead, bs + k, 0) == 0 then ir_push_mapped_inst(
+                    f,
+                    dead,
+                    vm2,
+                    p.bm,
+                    ia,
+                    bs + k,
+                ) else ia;
+            }.ia;
+            acc' = acc2 with {
+                num_blocks = acc2.num_blocks + 1,
+                block_start = acc2.block_start.push(ns),
+                block_len = acc2.block_len.push(acc2.ops.len - ns),
+            };
+        };
+    }.acc;
+    (out, p.pruned)
+}
+
+local run_v13_round(f: IrFunc) -> (IrFunc, V13DeadTagBranchStats) = match ir_validate_with_dom(f) {
+    #invalidIr -> (f, v13_dead_tag_branch_stats_zero()),
+    #cryptoViolation -> (f, v13_dead_tag_branch_stats_zero()),
+    info -> {
+        (vblk, dom, taint) = (info.vblk, info.dom, info.taint);
+        (preds, u_pred) = (compute_preds(f), ir_dom_unique_entry_preds(f, dom));
+        canon = build_load_canon(f, vblk, dom, preds, u_pred);
+        ft = collect_tag_facts(f, u_pred, taint, canon);
+        ctx = EvalCtx(f:, dom:, u_pred:, canon:, ft:);
+        n = f.ops.len;
+        rew = loop i {
+            initial .ops = f.ops;
+            initial .a0 = f.a0;
+            initial .a1 = f.a1;
+            initial .a2 = f.a2;
+            initial .imm = f.imm;
+            initial .dead = fill_ints(n, 0);
+            initial .alias = fill_ints(n, -1);
+            initial .cf = 0;
+            initial .bf = 0;
+            initial .sf = 0;
+            while i < n;
+            (op, cur_b) = (gi(ops, i, -1), gi(vblk, i, 0));
+            if gi(taint, i, 0) == 0 {
+                if op == IR[#cmp] && gi(imm, i, 0) == 0 {
+                    tv = eval_cmp_in_block(ctx, cur_b, i);
+                    if tv == 0 || tv == 1 {
+                        (ops', a0', a1', a2', imm', cf') = (
+                            si(ops, i, IR[#const_i64]),
+                            si(a0, i, 0),
+                            si(a1, i, 0),
+                            si(a2, i, 0),
+                            si(imm, i, tv),
+                            cf + 1,
+                        );
+                    };
+                } else if op == IR[#br_if] || op == IR[#select] {
+                    cond = gi(a0, i, -1);
+                    if cond >= 0 && gi(taint, cond, 0) == 0 {
+                        tv = eval_cond_in_block(ctx, cur_b, cond, 0);
+                        if tv == 0 || tv == 1 {
+                            arm = if tv == 1 then gi(a1, i, 0) else gi(a2, i, 0);
+                            if op == IR[#br_if] {
+                                (ops', a0', a1', a2', bf') = (
+                                    si(ops, i, IR[#jmp]),
+                                    si(a0, i, arm),
+                                    si(a1, i, 0),
+                                    si(a2, i, 0),
+                                    bf + 1,
+                                );
+                            } else {
+                                (dead', alias', sf') = (si(dead, i, 1), si(alias, i, arm), sf + 1);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if rew.cf == 0 && rew.bf == 0 && rew.sf == 0 { (f, v13_dead_tag_branch_stats_zero()) } else {
+            mid = f with { ops = rew.ops, a0 = rew.a0, a1 = rew.a1, a2 = rew.a2, imm = rew.imm };
+            (cand, pruned) = compact_reachable(mid, rew.dead, rew.alias);
+            st = v13_dead_tag_branch_stats_zero() with {
+                tag_facts_collected = ft.src_blk.len,
+                cmps_folded = rew.cf,
+                branches_folded = rew.bf,
+                selects_folded = rew.sf,
+                dead_blocks_pruned = pruned,
+            };
+            if ir_validate(cand) is [int] then (cand, st) else (f, v13_dead_tag_branch_stats_zero())
+        }
+    },
+};
+
+/// Runs V13 Dominating Guard Tag-Narrowing & Dead Failure-Arm Elimination on [f], returning the transformed
+/// [IrFunc] and [V13DeadTagBranchStats]. Skips `@cryptosafe` functions verbatim and validates fail-closed.
+run_ir_opt_v13_dead_tag_branch_elim_with_stats(f: IrFunc) -> (IrFunc, V13DeadTagBranchStats) {
+    if f.cryptosafe {
+        return (f, v13_dead_tag_branch_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if f.num_blocks <= 0 || f.ops.len <= 0 || !(ir_validate(f) is [int]) {
+        return (f, v13_dead_tag_branch_stats_zero());
+    };
+    res = loop step {
+        initial .cur = f;
+        initial .tot = v13_dead_tag_branch_stats_zero();
+        initial .go = true;
+        while step < LIM[#max_passes] && go;
+        (nxt, st) = run_v13_round(cur);
+        if st.cmps_folded > 0 || st.branches_folded > 0 || st.selects_folded > 0 {
+            cur' = nxt;
+            tot' = tot with {
+                tag_facts_collected = tot.tag_facts_collected + st.tag_facts_collected,
+                cmps_folded = tot.cmps_folded + st.cmps_folded,
+                branches_folded = tot.branches_folded + st.branches_folded,
+                selects_folded = tot.selects_folded + st.selects_folded,
+                dead_blocks_pruned = tot.dead_blocks_pruned + st.dead_blocks_pruned,
+            };
+        } else {
+            go' = false;
+        };
+    };
+    (res.cur, res.tot)
+}
+
+/// Runs V13 Dominating Guard Tag-Narrowing & Dead Failure-Arm Elimination on [f].
+///
+/// Skips `@cryptosafe` functions verbatim and preserves `ir_validate` and Perceus RC balance fail-closed.
+run_ir_opt_v13_dead_tag_branch_elim(f: IrFunc) -> IrFunc {
+    (out, _) = run_ir_opt_v13_dead_tag_branch_elim_with_stats(f);
+    out
+}
