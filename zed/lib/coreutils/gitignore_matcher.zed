@@ -1,0 +1,426 @@
+//! Pure-Zed (`PortCaps = []`) hierarchical `.gitignore` multi-rule matcher supporting `!negation`, `**`
+//! directory wildcards, trailing `/` directory-only rules, anchored vs. unanchored patterns, character
+//! classes, backslash escapes, multi-layer precedence (global, `.git/info/exclude`, nested `.gitignore`
+//! files, overrides), and Git parent-directory exclusion semantics.
+
+PortCaps = [];
+
+import coreutils.gitignore_matcher_helpers.{
+    GI_ERR_INVALID_BASE,
+    GI_ERR_INVALID_PATH,
+    GI_ERR_NONE,
+    GI_ERR_TOO_COMPLEX,
+    GiCompiled,
+    gi_b_at,
+    gi_basename,
+    gi_compile_glob,
+    gi_match_compiled,
+    gi_normalize_base_dir,
+    gi_normalize_rel_path,
+    gi_parent_dirs,
+    gi_path_depth,
+    gi_rel_under_base,
+    gi_slice_str,
+    gi_strip_cr,
+    gi_strip_trailing_spaces,
+};
+
+/// Lowest precedence layer (e.g. `core.excludesFile` / global gitignore).
+PRIORITY_GLOBAL = 0;
+
+/// Repository-local `.git/info/exclude` precedence layer.
+PRIORITY_INFO_EXCLUDE = 1;
+
+/// Standard tracked `.gitignore` file precedence layer (ordered by directory depth).
+PRIORITY_GITIGNORE = 2;
+
+/// Highest precedence override layer (e.g. CLI exclude overrides).
+PRIORITY_OVERRIDE = 3;
+
+local CH_LF = 10;
+
+local CH_BANG = 33;
+
+local CH_HASH = 35;
+
+local CH_SLASH = 47;
+
+/// Fail-closed error codes for malformed patterns, paths, or base directories.
+type GitIgnoreErr = #invalidPattern | #patternTooComplex | #invalidPath | #invalidBaseDir;
+
+/// Rule evaluation outcome for a single path.
+type MatchDecision = #ignored | #included | #unmatched;
+
+/// One compiled `.gitignore` rule with negation, directory-only, and anchor flags.
+struct IgnoreRule {
+    raw_pattern: Utf8String,
+    line_no: int,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    compiled: GiCompiled,
+}
+
+/// One `.gitignore` rule layer anchored at [base_dir] with precedence [priority] and nesting [depth].
+struct IgnoreLayer { base_dir: Utf8String, depth: int, priority: int, layer_id: int, rules: [IgnoreRule] }
+
+/// Multi-layer hierarchical `.gitignore` matcher kept sorted in ascending precedence order.
+struct GitIgnoreMatcher { layers: [IgnoreLayer], casefold: bool, next_layer_id: int }
+
+/// Detailed match provenance returned by [check_ignore] and [match_path_direct].
+struct MatchResult {
+    decision: MatchDecision,
+    matched_base_dir: Utf8String,
+    matched_pattern: Utf8String,
+    matched_line_no: int,
+    matched_priority: int,
+    negated: bool,
+    blocked_by_parent: bool,
+    blocking_parent: Utf8String,
+}
+
+/// Directory-walk entry pairing a relative POSIX path with whether it is a directory.
+struct PathEntry { path: Utf8String, is_dir: bool }
+
+local struct LineParseRes { has_rule: bool, rule: IgnoreRule, err_code: int }
+
+/// Maps an internal error code to [GitIgnoreErr].
+local code_to_err(code: int) -> GitIgnoreErr = if code == GI_ERR_TOO_COMPLEX {
+    #patternTooComplex
+} else if code == GI_ERR_INVALID_PATH { #invalidPath } else if code == GI_ERR_INVALID_BASE {
+    #invalidBaseDir
+} else { #invalidPattern };
+
+/// Returns an empty `#unmatched` [MatchResult].
+local unmatched_result() -> MatchResult = MatchResult(
+    decision: #unmatched,
+    matched_base_dir: "",
+    matched_pattern: "",
+    matched_line_no: 0,
+    matched_priority: -1,
+    negated: false,
+    blocked_by_parent: false,
+    blocking_parent: "",
+);
+
+/// Returns an empty dummy [IgnoreRule] for skipped lines.
+local empty_rule() -> IgnoreRule = IgnoreRule(
+    raw_pattern: "",
+    line_no: 0,
+    negated: false,
+    dir_only: false,
+    anchored: false,
+    compiled: GiCompiled(tokens: [], classes: [], ranges: [], casefold: false),
+);
+
+/// Creates an empty case-sensitive [GitIgnoreMatcher].
+matcher_new() -> GitIgnoreMatcher = GitIgnoreMatcher(layers: [], casefold: false, next_layer_id: 0);
+
+/// Creates an empty [GitIgnoreMatcher] with configurable ASCII case-folding.
+matcher_new_casefold(casefold: bool) -> GitIgnoreMatcher = GitIgnoreMatcher(
+    layers: [],
+    casefold:,
+    next_layer_id: 0,
+);
+
+/// Returns the number of registered layers in [m].
+matcher_layer_count(m: GitIgnoreMatcher) -> int = m.layers.len;
+
+/// Returns the total number of compiled rules across all layers in [m].
+matcher_rule_count(m: GitIgnoreMatcher) -> int {
+    loop i {
+        initial .tot = 0;
+        while i < m.layers.len;
+        tot' = tot + m.layers[i].rules.len;
+    }.tot
+}
+
+/// Checks whether byte slice `bs[lo..hi)` contains ASCII `/`.
+local has_slash(bs: Bytes, lo: int, hi: int) -> bool {
+    loop i {
+        initial .found = false;
+        while lo + i < hi && !found;
+        found' = gi_b_at(bs, lo + i) == CH_SLASH;
+    }.found
+}
+
+/// Parses one `.gitignore` line `bs[lo..hi)` (1-based [line_no]) into a compiled [IgnoreRule] or skip.
+local parse_line_slice(bs: Bytes, lo: int, hi: int, line_no: int, casefold: bool) -> LineParseRes {
+    e0 = gi_strip_cr(bs, lo, hi);
+    end = gi_strip_trailing_spaces(bs, lo, e0);
+    if end <= lo || gi_b_at(bs, lo) == CH_HASH {
+        LineParseRes(has_rule: false, rule: empty_rule(), err_code: GI_ERR_NONE)
+    } else {
+        negated = gi_b_at(bs, lo) == CH_BANG;
+        p0 = if negated { lo + 1 } else { lo };
+        if p0 >= end { LineParseRes(has_rule: false, rule: empty_rule(), err_code: 1) } else {
+            dir_only = gi_b_at(bs, end - 1) == CH_SLASH;
+            p1 = if dir_only { end - 1 } else { end };
+            if p1 <= p0 { LineParseRes(has_rule: false, rule: empty_rule(), err_code: 1) } else {
+                lead_slash = gi_b_at(bs, p0) == CH_SLASH;
+                pat_lo = if lead_slash { p0 + 1 } else { p0 };
+                anchored = lead_slash || has_slash(bs, pat_lo, p1);
+                if pat_lo >= p1 { LineParseRes(has_rule: false, rule: empty_rule(), err_code: 1) } else {
+                    co = gi_compile_glob(bs, pat_lo, p1, casefold);
+                    if co.err_code != GI_ERR_NONE {
+                        LineParseRes(has_rule: false, rule: empty_rule(), err_code: co.err_code)
+                    } else {
+                        rule = IgnoreRule(
+                            raw_pattern: gi_slice_str(bs, lo, end),
+                            line_no:,
+                            negated:,
+                            dir_only:,
+                            anchored:,
+                            compiled: co.compiled,
+                        );
+                        LineParseRes(has_rule: true, rule:, err_code: GI_ERR_NONE)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a complete `.gitignore` text [content] into an [IgnoreLayer] rooted at [base_dir].
+local parse_layer(
+    base_dir: Utf8String,
+    content: Utf8String,
+    priority: int,
+    layer_id: int,
+    casefold: bool,
+) -> IgnoreLayer | GitIgnoreErr {
+    nb = gi_normalize_base_dir(base_dir);
+    if nb.err_code != GI_ERR_NONE { code_to_err(nb.err_code) } else {
+        bs = content.bytes();
+        n = bs.len;
+        r = loop {
+            initial .i = 0;
+            initial .line_no = 1;
+            initial .rules: [IgnoreRule] = [];
+            initial .err = GI_ERR_NONE;
+            while i < n && err == GI_ERR_NONE;
+            j = loop {
+                initial .p = i;
+                while p < n && gi_b_at(bs, p) != CH_LF;
+                p' = p + 1;
+            }.p;
+            lp = parse_line_slice(bs, i, j, line_no, casefold);
+            if lp.err_code != GI_ERR_NONE {
+                i' = n;
+                line_no' = line_no + 1;
+                err' = lp.err_code;
+            } else {
+                if lp.has_rule {
+                    rules*.push(lp.rule);
+                };
+                i' = if j < n { j + 1 } else { n };
+                line_no' = line_no + 1;
+                err' = GI_ERR_NONE;
+            }
+        };
+        if r.err != GI_ERR_NONE { code_to_err(r.err) } else {
+            IgnoreLayer(
+                base_dir: nb.path,
+                depth: gi_path_depth(nb.path),
+                priority:,
+                layer_id:,
+                rules: r.rules,
+            )
+        }
+    }
+}
+
+/// Returns `true` iff layer [a] precedes layer [b] in evaluation order `(priority, depth, layer_id)`.
+local layer_before(a: IgnoreLayer, b: IgnoreLayer) -> bool = if a.priority != b.priority {
+    a.priority < b.priority
+} else if a.depth != b.depth { a.depth < b.depth } else { a.layer_id < b.layer_id };
+
+/// Inserts [layer] into sorted [layers] maintaining ascending precedence order.
+local insert_layer_sorted(layers: [IgnoreLayer], layer: IgnoreLayer) -> [IgnoreLayer] {
+    r = loop i {
+        initial .out: [IgnoreLayer] = [];
+        initial .inserted = false;
+        while i < layers.len;
+        cur = layers[i];
+        if !inserted && layer_before(layer, cur) {
+            out*.push(layer);
+            out*.push(cur);
+            inserted' = true;
+        } else {
+            out*.push(cur);
+            inserted' = inserted;
+        }
+    };
+    if r.inserted { r.out } else { r.out ++ [layer] }
+}
+
+/// Adds a `.gitignore` layer at [base_dir] with explicit precedence [priority].
+matcher_add_layer(
+    m: GitIgnoreMatcher,
+    base_dir: Utf8String,
+    content: Utf8String,
+    priority: int,
+) -> GitIgnoreMatcher | GitIgnoreErr {
+    match parse_layer(base_dir, content, priority, m.next_layer_id, m.casefold) {
+        #invalidPattern -> #invalidPattern,
+        #patternTooComplex -> #patternTooComplex,
+        #invalidPath -> #invalidPath,
+        #invalidBaseDir -> #invalidBaseDir,
+        layer -> GitIgnoreMatcher(
+            layers: insert_layer_sorted(m.layers, layer),
+            casefold: m.casefold,
+            next_layer_id: m.next_layer_id + 1,
+        ),
+    }
+}
+
+/// Adds a tracked `.gitignore` file layer anchored at relative directory [base_dir].
+matcher_add_gitignore(m: GitIgnoreMatcher, base_dir: Utf8String, content: Utf8String) -> GitIgnoreMatcher
+    | GitIgnoreErr = matcher_add_layer(m, base_dir, content, PRIORITY_GITIGNORE);
+
+/// Adds a global excludes layer (lowest precedence, anchored at repository root).
+matcher_add_global(m: GitIgnoreMatcher, content: Utf8String) -> GitIgnoreMatcher
+    | GitIgnoreErr = matcher_add_layer(m, "", content, PRIORITY_GLOBAL);
+
+/// Adds a `.git/info/exclude` layer (above global, below tracked `.gitignore`).
+matcher_add_info_exclude(m: GitIgnoreMatcher, content: Utf8String) -> GitIgnoreMatcher
+    | GitIgnoreErr = matcher_add_layer(m, "", content, PRIORITY_INFO_EXCLUDE);
+
+/// Adds an override layer (highest precedence, anchored at repository root).
+matcher_add_override(m: GitIgnoreMatcher, content: Utf8String) -> GitIgnoreMatcher
+    | GitIgnoreErr = matcher_add_layer(m, "", content, PRIORITY_OVERRIDE);
+
+/// Convenience constructor building a matcher from a single root `.gitignore` [content].
+matcher_from_gitignore(content: Utf8String) -> GitIgnoreMatcher | GitIgnoreErr = matcher_add_gitignore(
+    matcher_new(),
+    "",
+    content,
+);
+
+/// Evaluates whether [rule] matches relative sub-path [sub_path] with directory flag [is_dir].
+local rule_matches(rule: IgnoreRule, sub_path: Utf8String, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir { false } else if rule.anchored {
+        gi_match_compiled(rule.compiled, sub_path)
+    } else { gi_match_compiled(rule.compiled, gi_basename(sub_path)) }
+}
+
+/// Evaluates all rules in [layer] against normalized [norm_path], returning updated [cur] result.
+local eval_layer(layer: IgnoreLayer, norm_path: Utf8String, is_dir: bool, cur: MatchResult) -> MatchResult {
+    sub = gi_rel_under_base(layer.base_dir, norm_path);
+    if sub == "" { cur } else {
+        loop i {
+            initial .best = cur;
+            while i < layer.rules.len;
+            rule = layer.rules[i];
+            best' = if rule_matches(rule, sub, is_dir) {
+                MatchResult(
+                    decision: if rule.negated { #included } else { #ignored },
+                    matched_base_dir: layer.base_dir,
+                    matched_pattern: rule.raw_pattern,
+                    matched_line_no: rule.line_no,
+                    matched_priority: layer.priority,
+                    negated: rule.negated,
+                    blocked_by_parent: false,
+                    blocking_parent: "",
+                )
+            } else { best };
+        }.best
+    }
+}
+
+/// Evaluates all layers in precedence order for normalized [norm_path] without parent pruning.
+local eval_direct_norm(m: GitIgnoreMatcher, norm_path: Utf8String, is_dir: bool) -> MatchResult {
+    loop i {
+        initial .res = unmatched_result();
+        while i < m.layers.len;
+        res' = eval_layer(m.layers[i], norm_path, is_dir, res);
+    }.res
+}
+
+/// Evaluates [path] directly against all applicable layers (without ancestor-directory pruning).
+match_path_direct(m: GitIgnoreMatcher, path: Utf8String, is_dir: bool) -> MatchResult | GitIgnoreErr {
+    np = gi_normalize_rel_path(path);
+    if np.err_code != GI_ERR_NONE { code_to_err(np.err_code) } else { eval_direct_norm(m, np.path, is_dir) }
+}
+
+/// Evaluates [path] with full Git hierarchical semantics: if any ancestor directory is ignored,
+/// short-circuits with `#ignored` and `blocked_by_parent = true` (cannot re-include inside ignored dir).
+check_ignore(m: GitIgnoreMatcher, path: Utf8String, is_dir: bool) -> MatchResult | GitIgnoreErr {
+    np = gi_normalize_rel_path(path);
+    if np.err_code != GI_ERR_NONE { code_to_err(np.err_code) } else {
+        parents = gi_parent_dirs(np.path);
+        pr = loop i {
+            initial .blocked = false;
+            initial .res = unmatched_result();
+            while i < parents.len && !blocked;
+            p = parents[i];
+            r = eval_direct_norm(m, p, true);
+            is_ign = match r.decision { #ignored -> true, _ -> false };
+            if is_ign {
+                blocked' = true;
+                res' = MatchResult(
+                    decision: #ignored,
+                    matched_base_dir: r.matched_base_dir,
+                    matched_pattern: r.matched_pattern,
+                    matched_line_no: r.matched_line_no,
+                    matched_priority: r.matched_priority,
+                    negated: false,
+                    blocked_by_parent: true,
+                    blocking_parent: p,
+                );
+            } else {
+                blocked' = false;
+                res' = res;
+            }
+        };
+        if pr.blocked { pr.res } else { eval_direct_norm(m, np.path, is_dir) }
+    }
+}
+
+/// Returns `true` iff [path] is ignored under full Git hierarchical rules.
+is_ignored(m: GitIgnoreMatcher, path: Utf8String, is_dir: bool) -> bool | GitIgnoreErr {
+    match check_ignore(m, path, is_dir) {
+        #invalidPattern -> #invalidPattern,
+        #patternTooComplex -> #patternTooComplex,
+        #invalidPath -> #invalidPath,
+        #invalidBaseDir -> #invalidBaseDir,
+        res -> match res.decision { #ignored -> true, _ -> false },
+    }
+}
+
+/// Filters [entries] in original order, returning only non-ignored entries (fails closed on bad paths).
+filter_entries(m: GitIgnoreMatcher, entries: [PathEntry]) -> [PathEntry] | GitIgnoreErr {
+    r = loop i {
+        initial .kept: [PathEntry] = [];
+        initial .has_err = false;
+        initial .err: GitIgnoreErr = #invalidPath;
+        while i < entries.len && !has_err;
+        e = entries[i];
+        match is_ignored(m, e.path, e.is_dir) {
+            #invalidPattern -> {
+                has_err' = true;
+                err' = #invalidPattern;
+            },
+            #patternTooComplex -> {
+                has_err' = true;
+                err' = #patternTooComplex;
+            },
+            #invalidPath -> {
+                has_err' = true;
+                err' = #invalidPath;
+            },
+            #invalidBaseDir -> {
+                has_err' = true;
+                err' = #invalidBaseDir;
+            },
+            ign -> {
+                if !ign {
+                    kept*.push(e);
+                };
+                has_err' = false;
+                err' = err;
+            },
+        };
+    };
+    if r.has_err { r.err } else { r.kept }
+}
