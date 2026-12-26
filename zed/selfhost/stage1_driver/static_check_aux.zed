@@ -1,0 +1,192 @@
+//! Pure non-recursive static-check helpers (`PortCaps = []`) extracted from `static_check.zed` so every unit
+//! stays concise (`<= 495L`) and modular.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.decl.{StmtInitial};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+import stage1_driver.lower_compat.{is_ctrl_flow_expr};
+import stage1_driver.static_crypto.{
+    check_cs_binary,
+    collect_unit_fn_facets,
+    enrich_bind_meta,
+    resolve_initial_target,
+};
+import stage1_driver.static_ext.{infer_expr_facets_tbl};
+import stage1_driver.static_ext_calls.{
+    check_binary_units_pair,
+    check_fn_ret_facets,
+    check_method_facets_static,
+    resolve_and_check_bind_meta,
+};
+import stage1_driver.static_facets.{FnFacetInfo, StaticTypeMeta, empty_type_meta, is_tainted};
+import stage1_driver.static_pure_s11_aux.{clear_overloaded_impure_flags};
+import stage1_driver.static_range_check.{
+    check_expr_range_static,
+    collect_unit_const_env,
+    mark_transitive_impure_fns,
+};
+import stage1_driver.static_range_eval.{RangeCtx};
+import stage1_driver.static_taint_pure_ext.{bind_local_struct_env, merge_seed_fn_facets};
+import stage1_driver.static_taint_pure_ext2.{UnitTypeTables};
+import stage1_driver.static_taint_tables.{build_unit_type_tables};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+local type Env = Map(Str, StaticTypeMeta);
+
+local type Fns = Map(Str, FnFacetInfo);
+
+/// Per-function immutable static-checking context shared between `static_check.zed` and its helpers.
+struct StaticCtx {
+    arena: AstArena,
+    it: StringInterner,
+    structs: Map(Str, int),
+    aliases: Map(Str, TypeId),
+    tbl: UnitTypeTables,
+    fns: Fns,
+    is_pure: bool,
+    is_cryptosafe: bool,
+    ret_meta: StaticTypeMeta,
+}
+
+/// Infers static `(taint, unit)` facets of [eid] using [cx.tbl].
+inf_ctx(cx: StaticCtx, env: Env, eid: ExprId) -> (Str, Str) = infer_expr_facets_tbl(
+    cx.arena,
+    cx.it,
+    cx.tbl,
+    cx.fns,
+    env,
+    eid,
+);
+
+/// Resolves and checks binding metadata for [val_id] against optional declared type [tid].
+bind_meta_ctx(cx: StaticCtx, env: Env, tid: int, val_id: ExprId) -> (StaticTypeMeta, CompileErr | #none) {
+    (vt, vu) = inf_ctx(cx, env, val_id);
+    (m0, r_err) = resolve_and_check_bind_meta(cx.arena, cx.it, cx.fns, env, cx.aliases, tid, val_id, vt, vu);
+    (enrich_bind_meta(cx.arena, cx.it, cx.fns, env, m0, tid, val_id), r_err)
+}
+
+/// Returns `true` iff [eid] is control flow or a mutating method call (not a bare expression value).
+is_non_bare(a: AstArena, eid: ExprId) -> bool = is_ctrl_flow_expr(a, eid)
+    || match arena_expr(a, eid) { #mutMethodCall(_) -> true, _ -> false };
+
+/// Binds single or tuple assignment targets [targets] of [val_id] into [env] with range/taint checks.
+bind_targets_env(cx: StaticCtx, env: Env, ty_opt: int | #none, targets: [BindTarget], val_id: ExprId) -> (
+    Env,
+    CompileErr | #none,
+) {
+    tid0 = ty_opt else #none -> @sentinel -1;
+    (m_ty, r_err) = bind_meta_ctx(cx, env, tid0, val_id);
+    env2 = if targets.len <= 1 {
+        match targets[0] {
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(cx.it, sym);
+                bind_local_struct_env(cx.arena, cx.it, cx.tbl, cx.fns, env.set(nm, m_ty), nm, tid0, val_id)
+            },
+            _ -> env,
+        }
+    } else {
+        raw_v = match arena_expr(cx.arena, val_id) { #annotated(an) -> an.expr, _ -> val_id };
+        tup = match arena_expr(cx.arena, raw_v) { #tuple(es) -> es, _ -> [] };
+        loop k {
+            initial .e = env;
+            while k < targets.len;
+            e' = match targets[k] {
+                #name(sym) -> {
+                    bm = if k < tup.len {
+                        (et, eu) = inf_ctx(cx, env, tup[k]);
+                        b0 = empty_type_meta() with { taint = et, elem_taint = et, unit = eu };
+                        enrich_bind_meta(cx.arena, cx.it, cx.fns, env, b0, -1, tup[k])
+                    } else { m_ty };
+                    e.set(interner_resolve_or_empty(cx.it, sym), bm)
+                },
+                _ -> e,
+            };
+        }.e
+    };
+    (env2, r_err)
+}
+
+/// Binds a loop `initial` statement [si] into [env] after its RHS expression has been checked.
+bind_init_env(cx: StaticCtx, env: Env, si: StmtInitial) -> (Env, CompileErr | #none) {
+    (nm, tid) = resolve_initial_target(cx.it, si.target);
+    (m_ty, r_err) = bind_meta_ctx(cx, env, tid, si.value);
+    (if nm != "" then env.set(nm, m_ty) else env, r_err)
+}
+
+/// Checks `@cryptosafe` and unit compatibility of binary expression `(op, lhs, rhs)`.
+check_bin_ctx(cx: StaticCtx, env: Env, op: BinOp, lhs: ExprId, rhs: ExprId) -> #ok | CompileErr {
+    cs_r = if cx.is_cryptosafe then check_cs_binary(cx.arena, cx.it, cx.fns, env, op, lhs, rhs) else #ok;
+    match cs_r {
+        #err(e) -> #err(e),
+        #ok -> check_binary_units_pair(op, inf_ctx(cx, env, lhs)[1], inf_ctx(cx, env, rhs)[1]),
+    }
+}
+
+/// Checks method-level static facets (including `.to(...)` unit conversions).
+check_method_call_ctx(cx: StaticCtx, env: Env, recv: ExprId, msym: SymId, args: [CallArg]) -> #ok
+    | CompileErr {
+    mnm = interner_resolve_or_empty(cx.it, msym);
+    bu = if mnm == "to" then inf_ctx(cx, env, recv)[1] else "";
+    check_method_facets_static(cx.arena, cx.it, env, recv, bu, mnm, args)
+}
+
+/// Checks declared return range constraints on `#return(es)` expressions.
+check_return_range_ctx(cx: StaticCtx, env: Env, es: [ExprId], err: CompileErr | #none) -> CompileErr
+    | #none = if cx.ret_meta.has_range && es.len > 0 {
+    rc = RangeCtx(arena: cx.arena, it: cx.it, fns: cx.fns, env:);
+    match check_expr_range_static(rc, gi(es, 0, -1), cx.ret_meta, "return", true) {
+        #err(er) -> #err(er),
+        #ok -> err,
+    }
+} else { err };
+
+/// Checks `@pure` and taint sink constraints on `#push` before recursing into its operand.
+check_push_pre_ctx(cx: StaticCtx, env: Env, val_id: ExprId) -> #ok | CompileErr = if cx.is_pure {
+    err_check("E_CAPABILITY_DENIED: `@pure` function cannot push to output port")
+} else if is_tainted(inf_ctx(cx, env, val_id)[0]) {
+    err_check("E_TAINT_SINK_VIOLATION: tainted value pushed to output sink")
+} else { #ok };
+
+/// Checks function return facets against the tail/body expression of [f].
+check_fn_ret_body_ctx(cx: StaticCtx, env_out: Env, f: DeclFunction, fi: FnFacetInfo) -> #ok | CompileErr {
+    ret_e = match arena_expr(cx.arena, f.body) {
+        #block(blk) -> blk.tail else #none -> @sentinel f.body,
+        _ -> f.body,
+    };
+    (rt, ru) = inf_ctx(cx, env_out, ret_e);
+    check_fn_ret_facets(cx.arena, cx.it, cx.fns, env_out, f, fi, ret_e, rt, ru)
+}
+
+/// Collects unit aliases, type tables, merged function facets, and constant bindings for core static checks.
+prepare_unit_static_env(
+    arena: AstArena,
+    it: StringInterner,
+    top_decls: [DeclId],
+    seed_tbl: UnitTypeTables,
+) -> (Map(Str, TypeId), UnitTypeTables, Fns, Env) | CompileErr = match collect_unit_fn_facets(
+    arena,
+    it,
+    top_decls,
+) {
+    #err(e) -> #err(e),
+    (aliases, ff0) -> {
+        tbl = build_unit_type_tables(arena, it, top_decls, seed_tbl);
+        ff1 = clear_overloaded_impure_flags(
+            arena,
+            it,
+            top_decls,
+            mark_transitive_impure_fns(arena, it, top_decls, ff0),
+        );
+        ff = merge_seed_fn_facets(seed_tbl, ff1);
+        (aliases, tbl, ff, collect_unit_const_env(arena, it, top_decls))
+    },
+};
