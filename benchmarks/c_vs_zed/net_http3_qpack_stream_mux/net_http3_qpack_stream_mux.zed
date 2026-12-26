@@ -1,0 +1,1649 @@
+//! HTTP/3 QPACK Dynamic-Table Encoder/Decoder + QUIC Stream Multiplexing Frame Scheduler & Wire Reassembler
+//! over Synthetic Request Batches (Pure Zed).
+//!
+//! Bit-exact Pure-Zed counterpart to `net_http3_qpack_stream_mux.c` (`PortCaps = []`).
+
+PortCaps = [];
+
+local BASE_BATCHES = 256;
+
+local STREAMS_PER_BATCH = 16;
+
+local MAX_HDRS_PER_STREAM = 10;
+
+local STATIC_COUNT = 16;
+
+local DYN_SLOTS = 128;
+
+local DYN_MASK = 127;
+
+local NAME_STRIDE = 24;
+
+local VAL_STRIDE = 40;
+
+local QPACK_CAP = 4096;
+
+local ENTRY_OVERHEAD = 32;
+
+local QUIC_MTU = 1200;
+
+local INC_SLICE = 256;
+
+local STREAM_INIT_WIN = 768;
+
+local CONN_INIT_WIN = 4096;
+
+local STREAM_BUF_CAP = 2048;
+
+local ENC_BUF_CAP = 16384;
+
+local WIRE_BUF_CAP = 65536;
+
+local M31 = 2147483647;
+
+local M32 = 4294967295;
+
+local LCG_MUL = 1103515245;
+
+local LCG_INC = 12345;
+
+local SEED_BASE = 246813579;
+
+local SEED_STRIDE = 26544357;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Canonical HTTP/3 QPACK static table stored in flat byte pools.
+struct StaticTable {
+    name_len: [int] = [],
+    val_len: [int] = [],
+    name_hash: [int] = [],
+    val_hash: [int] = [],
+    name_buf: [int] = [],
+    val_buf: [int] = [],
+}
+
+/// QPACK dynamic table ring buffer with FIFO eviction and capacity tracking.
+struct QpackTable {
+    cap: int = 4096,
+    size: int = 0,
+    insert_count: int = 0,
+    dropped_count: int = 0,
+    known_rcvd: int = 0,
+    evictions: int = 0,
+    name_len: [int] = [],
+    val_len: [int] = [],
+    name_hash: [int] = [],
+    val_hash: [int] = [],
+    name_buf: [int] = [],
+    val_buf: [int] = [],
+}
+
+/// Synthetic HTTP/3 request batch across concurrent QUIC streams.
+struct BatchReq {
+    n_hdrs: [int] = [],
+    urgency: [int] = [],
+    incremental: [int] = [],
+    body_len: [int] = [],
+    hdr_name_len: [int] = [],
+    hdr_val_len: [int] = [],
+    hdr_name_hash: [int] = [],
+    hdr_val_hash: [int] = [],
+    hdr_name_buf: [int] = [],
+    hdr_val_buf: [int] = [],
+}
+
+/// Reusable scratch buffers threaded across batches to avoid reallocation.
+struct WorkBufs {
+    br: BatchReq = BatchReq(),
+    send_buf: [int] = [],
+    recv_buf: [int] = [],
+    enc_stream_buf: [int] = [],
+    recv_enc_buf: [int] = [],
+    wire_buf: [int] = [],
+    dec_stream_buf: [int] = [],
+    field_buf: [int] = [],
+    tmp_n: [int] = [],
+    tmp_v: [int] = [],
+}
+
+/// Cumulative metrics and checksum across all HTTP/3 QPACK + QUIC mux batches.
+struct BenchSummary {
+    total_streams: int = 0,
+    total_headers: int = 0,
+    static_hits: int = 0,
+    dynamic_hits: int = 0,
+    literal_hdrs: int = 0,
+    dyn_inserts: int = 0,
+    dyn_dups: int = 0,
+    dyn_evictions: int = 0,
+    total_packets: int = 0,
+    total_frames: int = 0,
+    wire_bytes: int = 0,
+    fc_refills: int = 0,
+    verify_err: int = 0,
+    h: U64 = U64(),
+}
+
+/// Threaded state for QUIC priority packet scheduling.
+struct MuxState {
+    wire_buf: [int] = [],
+    wire_pos: int = 0,
+    enc_sent: int = 0,
+    st_sent: [int] = [],
+    st_win: [int] = [],
+    rr_cur: [int] = [],
+    conn_win: int = 4096,
+    pkt_count: int = 0,
+    frame_count: int = 0,
+    fc_refills: int = 0,
+}
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_i(n: int, v: int) -> [int] = for _i in 0..<n { v };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, M31) * LCG_MUL + LCG_INC, M31);
+
+local fnv_i64(h: U64, v: int) -> U64 = loop k {
+    initial .c = h;
+    while k < 8;
+    x = bitXor(c.lo, bitAnd(shr(v, k * 8), 255));
+    nh = bitAnd(c.hi * 435 + shr(x * 435, 32) + bitAnd(x, 16777215) * 256, M32);
+    c' = U64(hi: nh, lo: bitAnd(x * 435, M32));
+}.c;
+
+local fnv_hex(h: U64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local hash_bytes(buf: [int], off: int, len: int) -> int = loop i {
+    initial .h = 216613626;
+    while i < len;
+    h' = bitAnd(bitXor(h, bitAnd(gi(buf, off + i), 255)) * 16777619, M31);
+}.h;
+
+local bytes_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool = loop i {
+    initial .ok = true;
+    while i < len && ok;
+    ok' = gi(a, a_off + i) == gi(b, b_off + i);
+}.ok;
+
+local copy_bytes(dst: [int], dst_off: int, src: [int], src_off: int, len: int) -> [int] = loop i {
+    initial .d = dst;
+    while i < len;
+    d' = si(d, dst_off + i, gi(src, src_off + i));
+}.d;
+
+local copy_str_to_buf(buf: [int], off: int, s: Utf8String) -> ([int], int, int) {
+    bs = s.bytes();
+    nb = loop i {
+        initial .b = buf;
+        while i < bs.len;
+        b' = si(b, off + i, bitAnd(bs[i], 255));
+    }.b;
+    h = hash_bytes(nb, off, bs.len);
+    (nb, bs.len, h)
+}
+
+local build_static_table() -> StaticTable {
+    names = [
+        ":authority",
+        ":path",
+        ":method",
+        ":method",
+        ":scheme",
+        ":status",
+        ":status",
+        "accept",
+        "accept-encoding",
+        "cache-control",
+        "content-type",
+        "content-type",
+        "user-agent",
+        "x-request-id",
+        "x-trace-token",
+        "x-tenant-shard",
+    ];
+    vals = [
+        "",
+        "/",
+        "GET",
+        "POST",
+        "https",
+        "200",
+        "404",
+        "*/*",
+        "gzip, br",
+        "max-age=0",
+        "application/json",
+        "text/html",
+        "zed-h3/1.0",
+        "",
+        "",
+        "",
+    ];
+    loop i {
+        initial .st = StaticTable(
+            name_len: fill_i(STATIC_COUNT, 0),
+            val_len: fill_i(STATIC_COUNT, 0),
+            name_hash: fill_i(STATIC_COUNT, 0),
+            val_hash: fill_i(STATIC_COUNT, 0),
+            name_buf: fill_i(STATIC_COUNT * NAME_STRIDE, 0),
+            val_buf: fill_i(STATIC_COUNT * VAL_STRIDE, 0),
+        );
+        while i < STATIC_COUNT;
+        (nb, nl, nh) = copy_str_to_buf(st.name_buf, i * NAME_STRIDE, names[i]);
+        (vb, vl, vh) = copy_str_to_buf(st.val_buf, i * VAL_STRIDE, vals[i]);
+        st' = st with {
+            name_len = si(st.name_len, i, nl),
+            val_len = si(st.val_len, i, vl),
+            name_hash = si(st.name_hash, i, nh),
+            val_hash = si(st.val_hash, i, vh),
+            name_buf = nb,
+            val_buf = vb,
+        };
+    }.st
+}
+
+local qpack_table_init() -> QpackTable = QpackTable(
+    cap: QPACK_CAP,
+    size: 0,
+    insert_count: 0,
+    dropped_count: 0,
+    known_rcvd: 0,
+    evictions: 0,
+    name_len: fill_i(DYN_SLOTS, 0),
+    val_len: fill_i(DYN_SLOTS, 0),
+    name_hash: fill_i(DYN_SLOTS, 0),
+    val_hash: fill_i(DYN_SLOTS, 0),
+    name_buf: fill_i(DYN_SLOTS * NAME_STRIDE, 0),
+    val_buf: fill_i(DYN_SLOTS * VAL_STRIDE, 0),
+);
+
+local qpack_table_insert(
+    t: QpackTable,
+    nbuf: [int],
+    noff: int,
+    nlen: int,
+    nhash: int,
+    vbuf: [int],
+    voff: int,
+    vlen: int,
+    vhash: int,
+) -> QpackTable {
+    entry_sz = nlen + vlen + ENTRY_OVERHEAD;
+    if entry_sz > t.cap { t } else {
+        ev = loop _s {
+            initial .sz = t.size;
+            initial .dr = t.dropped_count;
+            initial .evc = t.evictions;
+            while sz + entry_sz > t.cap && dr < t.insert_count || t.insert_count - dr >= DYN_SLOTS;
+            dslot = bitAnd(dr, DYN_MASK);
+            dsz = gi(t.name_len, dslot) + gi(t.val_len, dslot) + ENTRY_OVERHEAD;
+            sz' = sz - dsz;
+            dr' = dr + 1;
+            evc' = evc + 1;
+        };
+        slot = bitAnd(t.insert_count, DYN_MASK);
+        nb = copy_bytes(t.name_buf, slot * NAME_STRIDE, nbuf, noff, nlen);
+        vb = copy_bytes(t.val_buf, slot * VAL_STRIDE, vbuf, voff, vlen);
+        t with {
+            size = ev.sz + entry_sz,
+            insert_count = t.insert_count + 1,
+            dropped_count = ev.dr,
+            evictions = ev.evc,
+            name_len = si(t.name_len, slot, nlen),
+            val_len = si(t.val_len, slot, vlen),
+            name_hash = si(t.name_hash, slot, nhash),
+            val_hash = si(t.val_hash, slot, vhash),
+            name_buf = nb,
+            val_buf = vb,
+        }
+    }
+}
+
+local qpack_find_static(
+    st: StaticTable,
+    nbuf: [int],
+    noff: int,
+    nlen: int,
+    nhash: int,
+    vbuf: [int],
+    voff: int,
+    vlen: int,
+    vhash: int,
+) -> (int, int) {
+    r = loop i {
+        initial .exact = -1;
+        initial .nm = -1;
+        while i < STATIC_COUNT && exact < 0;
+        n_ok = gi(st.name_len, i) == nlen
+            && gi(st.name_hash, i) == nhash
+            && bytes_eq(st.name_buf, i * NAME_STRIDE, nbuf, noff, nlen);
+        nm1 = if n_ok && nm < 0 { i } else { nm };
+        v_ok = n_ok
+            && gi(st.val_len, i) == vlen
+            && gi(st.val_hash, i) == vhash
+            && bytes_eq(st.val_buf, i * VAL_STRIDE, vbuf, voff, vlen);
+        exact' = if v_ok { i } else { -1 };
+        nm' = nm1;
+    };
+    (r.exact, r.nm)
+}
+
+local qpack_find_dyn(
+    t: QpackTable,
+    nbuf: [int],
+    noff: int,
+    nlen: int,
+    nhash: int,
+    vbuf: [int],
+    voff: int,
+    vlen: int,
+    vhash: int,
+) -> (int, int) {
+    cnt = t.insert_count - t.dropped_count;
+    r = loop step {
+        initial .exact = -1;
+        initial .nm = -1;
+        while step < cnt && exact < 0;
+        abs_i = t.insert_count - 1 - step;
+        slot = bitAnd(abs_i, DYN_MASK);
+        n_ok = gi(t.name_len, slot) == nlen
+            && gi(t.name_hash, slot) == nhash
+            && bytes_eq(t.name_buf, slot * NAME_STRIDE, nbuf, noff, nlen);
+        nm1 = if n_ok && nm < 0 { abs_i } else { nm };
+        v_ok = n_ok
+            && gi(t.val_len, slot) == vlen
+            && gi(t.val_hash, slot) == vhash
+            && bytes_eq(t.val_buf, slot * VAL_STRIDE, vbuf, voff, vlen);
+        exact' = if v_ok { abs_i } else { -1 };
+        nm' = nm1;
+    };
+    (r.exact, r.nm)
+}
+
+local enc_pref_int(buf: [int], pos: int, val: int, pbits: int, mask_hi: int) -> ([int], int) {
+    max_p = shl(1, pbits) - 1;
+    if val < max_p { (si(buf, pos, bitOr(mask_hi, val)), pos + 1) } else {
+        b0 = si(buf, pos, bitOr(mask_hi, max_p));
+        r = loop _s {
+            initial .b = b0;
+            initial .p = pos + 1;
+            initial .rem = val - max_p;
+            while rem >= 128;
+            b' = si(b, p, bitOr(bitAnd(rem, 127), 128));
+            p' = p + 1;
+            rem' = shr(rem, 7);
+        };
+        (si(r.b, r.p, bitAnd(r.rem, 127)), r.p + 1)
+    }
+}
+
+local dec_pref_int(buf: [int], pos: int, lim: int, pbits: int) -> (int, int) {
+    max_p = shl(1, pbits) - 1;
+    if pos >= lim { (-1, pos) } else {
+        v0 = bitAnd(gi(buf, pos), max_p);
+        p1 = pos + 1;
+        if v0 < max_p { (v0, p1) } else {
+            r = loop _s {
+                initial .p = p1;
+                initial .v = v0;
+                initial .sh = 0;
+                initial .done = false;
+                while p < lim && !done;
+                b = gi(buf, p);
+                v' = v + shl(bitAnd(b, 127), sh);
+                p' = p + 1;
+                sh' = sh + 7;
+                done' = bitAnd(b, 128) == 0;
+            };
+            if r.done { (r.v, r.p) } else { (-1, r.p) }
+        }
+    }
+}
+
+local enc_varint(buf: [int], pos: int, val: int) -> ([int], int) {
+    if val < 64 { (si(buf, pos, bitAnd(val, 63)), pos + 1) } else if val < 16384 {
+        b1 = si(buf, pos, bitOr(64, bitAnd(shr(val, 8), 63)));
+        (si(b1, pos + 1, bitAnd(val, 255)), pos + 2)
+    } else {
+        b1 = si(buf, pos, bitOr(128, bitAnd(shr(val, 24), 63)));
+        b2 = si(b1, pos + 1, bitAnd(shr(val, 16), 255));
+        b3 = si(b2, pos + 2, bitAnd(shr(val, 8), 255));
+        (si(b3, pos + 3, bitAnd(val, 255)), pos + 4)
+    }
+}
+
+local dec_varint(buf: [int], pos: int, lim: int) -> (int, int) {
+    if pos >= lim { (-1, pos) } else {
+        b0 = gi(buf, pos);
+        tag = bitAnd(shr(b0, 6), 3);
+        if tag == 0 { (bitAnd(b0, 63), pos + 1) } else if tag == 1 && pos + 2 <= lim {
+            v = bitOr(shl(bitAnd(b0, 63), 8), bitAnd(gi(buf, pos + 1), 255));
+            (v, pos + 2)
+        } else if tag == 2 && pos + 4 <= lim {
+            v0 = shl(bitAnd(b0, 63), 24);
+            v1 = shl(bitAnd(gi(buf, pos + 1), 255), 16);
+            v2 = shl(bitAnd(gi(buf, pos + 2), 255), 8);
+            v3 = bitAnd(gi(buf, pos + 3), 255);
+            (bitOr(bitOr(v0, v1), bitOr(v2, v3)), pos + 4)
+        } else { (-1, lim) }
+    }
+}
+
+local write_ascii_2d(buf: [int], pos: int, v: int) -> ([int], int) {
+    d = v mod 100;
+    b1 = si(buf, pos, 48 + d / 10);
+    (si(b1, pos + 1, 48 + d mod 10), pos + 2)
+}
+
+local write_ascii_hex4(buf: [int], pos: int, v: int) -> ([int], int) {
+    b = loop i {
+        initial .a = buf;
+        while i < 4;
+        nib = bitAnd(shr(v, (3 - i) * 4), 15);
+        ch = if nib < 10 { 48 + nib } else { 87 + nib };
+        a' = si(a, pos + i, ch);
+    }.a;
+    (b, pos + 4)
+}
+
+local set_hdr_raw(
+    br: BatchReq,
+    st_idx: int,
+    hi: int,
+    nbuf: [int],
+    noff: int,
+    nlen: int,
+    vbuf: [int],
+    voff: int,
+    vlen: int,
+) -> BatchReq {
+    idx = st_idx * MAX_HDRS_PER_STREAM + hi;
+    d_noff = idx * NAME_STRIDE;
+    d_voff = idx * VAL_STRIDE;
+    nb = copy_bytes(br.hdr_name_buf, d_noff, nbuf, noff, nlen);
+    vb = copy_bytes(br.hdr_val_buf, d_voff, vbuf, voff, vlen);
+    nh = hash_bytes(nb, d_noff, nlen);
+    vh = hash_bytes(vb, d_voff, vlen);
+    br with {
+        hdr_name_len = si(br.hdr_name_len, idx, nlen),
+        hdr_val_len = si(br.hdr_val_len, idx, vlen),
+        hdr_name_hash = si(br.hdr_name_hash, idx, nh),
+        hdr_val_hash = si(br.hdr_val_hash, idx, vh),
+        hdr_name_buf = nb,
+        hdr_val_buf = vb,
+    }
+}
+
+local gen_extra_hdrs(
+    st: StaticTable,
+    br0: BatchReq,
+    k: int,
+    n_hdrs: int,
+    s0: int,
+    nb0: [int],
+    vb0: [int],
+) -> (BatchReq, int, [int], [int]) {
+    r = loop step {
+        initial .br = br0;
+        initial .s = s0;
+        initial .nb = nb0;
+        initial .vb = vb0;
+        while 6 + step < n_hdrs;
+        hi = 6 + step;
+        s1 = lcg_next(s);
+        mode = shr(s1, 8) mod 3;
+        (br', nb', vb') = if mode == 0 {
+            tv = shr(s1, 12) mod 12;
+            v1 = si(si(vb, 0, 116), 1, 45);
+            (v2, vp) = write_ascii_2d(v1, 2, tv);
+            b_next = set_hdr_raw(br, k, hi, st.name_buf, 15 * NAME_STRIDE, gi(st.name_len, 15), v2, 0, vp);
+            (b_next, nb, v2)
+        } else if mode == 1 {
+            tok = if shr(s1, 10) mod 10 < 4 { shr(s1, 14) mod 24 } else { bitAnd(shr(s1, 8), 65535) };
+            v1 = si(si(si(vb, 0, 116), 1, 114), 2, 45);
+            (v2, vp) = write_ascii_hex4(v1, 3, tok);
+            b_next = set_hdr_raw(br, k, hi, st.name_buf, 14 * NAME_STRIDE, gi(st.name_len, 14), v2, 0, vp);
+            (b_next, nb, v2)
+        } else {
+            cid = shr(s1, 10) mod 10;
+            n1 = si(si(si(si(si(si(nb, 0, 120), 1, 45), 2, 104), 3, 100), 4, 114), 5, 45);
+            (n2, np) = write_ascii_2d(n1, 6, cid);
+            cv = if shr(s1, 14) mod 10 < 6 { shr(s1, 16) mod 20 } else { bitAnd(shr(s1, 8), 65535) };
+            v1 = si(si(si(si(vb, 0, 118), 1, 97), 2, 108), 3, 45);
+            (v2, vp) = write_ascii_hex4(v1, 4, cv);
+            b_next = set_hdr_raw(br, k, hi, n2, 0, np, v2, 0, vp);
+            (b_next, n2, v2)
+        };
+        s' = s1;
+    };
+    (r.br, r.s, r.nb, r.vb)
+}
+
+local gen_batch_requests(st: StaticTable, batch_idx: int, br0: BatchReq, nb0: [int], vb0: [int]) -> (
+    BatchReq,
+    [int],
+    [int],
+) {
+    s_init = lcg_next(bitAnd(SEED_BASE + batch_idx * SEED_STRIDE, M31));
+    oct_bytes = "application/octet-stream".bytes();
+    r = loop k {
+        initial .br = br0;
+        initial .s = s_init;
+        initial .nb = nb0;
+        initial .vb = vb0;
+        while k < STREAMS_PER_BATCH;
+        s1 = lcg_next(s);
+        urg = shr(s1, 8) mod 8;
+        inc = bitAnd(shr(s1, 16), 1);
+        s2 = lcg_next(s1);
+        is_post = bitAnd(shr(s2, 12), 1);
+        n_hdrs = 6 + shr(s2, 14) mod 5;
+        s3 = lcg_next(s2);
+        blen = if is_post != 0 { 256 + shr(s3, 8) mod 512 } else { 48 + shr(s3, 8) mod 144 };
+        br1 = br with {
+            urgency = si(br.urgency, k, urg),
+            incremental = si(br.incremental, k, inc),
+            n_hdrs = si(br.n_hdrs, k, n_hdrs),
+            body_len = si(br.body_len, k, blen),
+        };
+        m_idx = if is_post != 0 { 3 } else { 2 };
+        br2 = set_hdr_raw(
+            br1,
+            k,
+            0,
+            st.name_buf,
+            m_idx * NAME_STRIDE,
+            gi(st.name_len, m_idx),
+            st.val_buf,
+            m_idx * VAL_STRIDE,
+            gi(st.val_len, m_idx),
+        );
+        br3 = set_hdr_raw(
+            br2,
+            k,
+            1,
+            st.name_buf,
+            4 * NAME_STRIDE,
+            gi(st.name_len, 4),
+            st.val_buf,
+            4 * VAL_STRIDE,
+            gi(st.val_len, 4),
+        );
+        s4 = lcg_next(s3);
+        shard = shr(s4, 8) mod 8;
+        v_a0 = si(si(si(si(vb, 0, 97), 1, 112), 2, 105), 3, 45);
+        (v_a1, vp_a) = write_ascii_2d(v_a0, 4, shard);
+        v_a2 = si(
+            si(
+                si(
+                    si(
+                        si(
+                            si(si(si(si(v_a1, vp_a, 46), vp_a + 1, 101), vp_a + 2, 100), vp_a + 3, 103),
+                            vp_a + 4,
+                            101,
+                        ),
+                        vp_a + 5,
+                        46,
+                    ),
+                    vp_a + 6,
+                    110,
+                ),
+                vp_a + 7,
+                101,
+            ),
+            vp_a + 8,
+            116,
+        );
+        br4 = set_hdr_raw(br3, k, 2, st.name_buf, 0, gi(st.name_len, 0), v_a2, 0, vp_a + 9);
+        s5 = lcg_next(s4);
+        hot_p = shr(s5, 8) mod 10 < 7;
+        bucket = shr(s5, 12) mod 12;
+        obj_id = if hot_p { shr(s5, 16) mod 16 } else { bitAnd(shr(s5, 10), 65535) };
+        v_p0 = si(si(si(si(si(v_a2, 0, 47), 1, 118), 2, 49), 3, 47), 4, 114);
+        (v_p1, vp_p) = write_ascii_2d(v_p0, 5, bucket);
+        v_p2 = si(v_p1, vp_p, 47);
+        (v_p3, vp_p2) = write_ascii_hex4(v_p2, vp_p + 1, obj_id);
+        br5 = set_hdr_raw(br4, k, 3, st.name_buf, NAME_STRIDE, gi(st.name_len, 1), v_p3, 0, vp_p2);
+        s6 = lcg_next(s5);
+        ct_sel = shr(s6, 8) mod 3;
+        (br6, v_ct) = if ct_sel < 2 {
+            ci = if ct_sel == 0 { 10 } else { 11 };
+            b_c = set_hdr_raw(
+                br5,
+                k,
+                4,
+                st.name_buf,
+                ci * NAME_STRIDE,
+                gi(st.name_len, ci),
+                st.val_buf,
+                ci * VAL_STRIDE,
+                gi(st.val_len, ci),
+            );
+            (b_c, v_p3)
+        } else {
+            vo = loop j {
+                initial .a = v_p3;
+                while j < oct_bytes.len;
+                a' = si(a, j, bitAnd(oct_bytes[j], 255));
+            }.a;
+            b_c = set_hdr_raw(
+                br5,
+                k,
+                4,
+                st.name_buf,
+                10 * NAME_STRIDE,
+                gi(st.name_len, 10),
+                vo,
+                0,
+                oct_bytes.len,
+            );
+            (b_c, vo)
+        };
+        s7 = lcg_next(s6);
+        st_pick = shr(s7, 8) mod 4;
+        sm = if st_pick == 0 { 7 } else if st_pick == 1 { 8 } else if st_pick == 2 { 9 } else { 12 };
+        br7 = set_hdr_raw(
+            br6,
+            k,
+            5,
+            st.name_buf,
+            sm * NAME_STRIDE,
+            gi(st.name_len, sm),
+            st.val_buf,
+            sm * VAL_STRIDE,
+            gi(st.val_len, sm),
+        );
+        (br', s', nb', vb') = gen_extra_hdrs(st, br7, k, n_hdrs, s7, nb, v_ct);
+    };
+    (r.br, r.nb, r.vb)
+}
+
+local body_byte_at(batch_idx: int, st_idx: int, pos: int) -> int = bitAnd(
+    bitXor(batch_idx * 37 + st_idx * 17 + pos * 13 + shr(pos, 3), 90),
+    255,
+);
+
+local apply_encoder_stream(
+    st: StaticTable,
+    dec_tbl0: QpackTable,
+    enc_buf: [int],
+    enc_len: int,
+    nb0: [int],
+    vb0: [int],
+) -> (QpackTable, int, [int], [int]) {
+    r = loop _s {
+        initial .dt = dec_tbl0;
+        initial .pos = 0;
+        initial .err = 0;
+        initial .nb = nb0;
+        initial .vb = vb0;
+        while pos < enc_len && err == 0;
+        b0 = gi(enc_buf, pos);
+        (dt', pos', err', nb', vb') = if bitAnd(b0, 128) != 0 {
+            is_st = bitAnd(shr(b0, 6), 1);
+            (nidx, npos) = dec_pref_int(enc_buf, pos, enc_len, 6);
+            (vlen, p2) = dec_pref_int(enc_buf, npos, enc_len, 7);
+            if nidx < 0 || vlen < 0 || vlen > VAL_STRIDE || p2 + vlen > enc_len {
+                (dt, p2, err + 1, nb, vb)
+            } else {
+                v1 = copy_bytes(vb, 0, enc_buf, p2, vlen);
+                p3 = p2 + vlen;
+                vh = hash_bytes(v1, 0, vlen);
+                if is_st != 0 {
+                    if nidx >= STATIC_COUNT { (dt, p3, err + 1, nb, v1) } else {
+                        dt1 = qpack_table_insert(
+                            dt,
+                            st.name_buf,
+                            nidx * NAME_STRIDE,
+                            gi(st.name_len, nidx),
+                            gi(st.name_hash, nidx),
+                            v1,
+                            0,
+                            vlen,
+                            vh,
+                        );
+                        (dt1, p3, err, nb, v1)
+                    }
+                } else {
+                    abs_i = dt.insert_count - 1 - nidx;
+                    if abs_i < dt.dropped_count || abs_i >= dt.insert_count {
+                        (dt, p3, err + 1, nb, v1)
+                    } else {
+                        slot = bitAnd(abs_i, DYN_MASK);
+                        nlen = gi(dt.name_len, slot);
+                        n1 = copy_bytes(nb, 0, dt.name_buf, slot * NAME_STRIDE, nlen);
+                        dt1 = qpack_table_insert(dt, n1, 0, nlen, gi(dt.name_hash, slot), v1, 0, vlen, vh);
+                        (dt1, p3, err, n1, v1)
+                    }
+                }
+            }
+        } else if bitAnd(b0, 64) != 0 {
+            (nlen, npos) = dec_pref_int(enc_buf, pos, enc_len, 5);
+            if nlen < 0 || nlen > NAME_STRIDE || npos + nlen > enc_len { (dt, npos, err + 1, nb, vb) } else {
+                n1 = copy_bytes(nb, 0, enc_buf, npos, nlen);
+                p2 = npos + nlen;
+                (vlen, p3) = dec_pref_int(enc_buf, p2, enc_len, 7);
+                if vlen < 0 || vlen > VAL_STRIDE || p3 + vlen > enc_len { (dt, p3, err + 1, n1, vb) } else {
+                    v1 = copy_bytes(vb, 0, enc_buf, p3, vlen);
+                    p4 = p3 + vlen;
+                    dt1 = qpack_table_insert(
+                        dt,
+                        n1,
+                        0,
+                        nlen,
+                        hash_bytes(n1, 0, nlen),
+                        v1,
+                        0,
+                        vlen,
+                        hash_bytes(v1, 0, vlen),
+                    );
+                    (dt1, p4, err, n1, v1)
+                }
+            }
+        } else {
+            (ridx, p2) = dec_pref_int(enc_buf, pos, enc_len, 5);
+            abs_i = dt.insert_count - 1 - ridx;
+            if ridx < 0 || abs_i < dt.dropped_count || abs_i >= dt.insert_count {
+                (dt, p2, err + 1, nb, vb)
+            } else {
+                slot = bitAnd(abs_i, DYN_MASK);
+                nlen = gi(dt.name_len, slot);
+                vlen = gi(dt.val_len, slot);
+                n1 = copy_bytes(nb, 0, dt.name_buf, slot * NAME_STRIDE, nlen);
+                v1 = copy_bytes(vb, 0, dt.val_buf, slot * VAL_STRIDE, vlen);
+                dt1 = qpack_table_insert(
+                    dt,
+                    n1,
+                    0,
+                    nlen,
+                    gi(dt.name_hash, slot),
+                    v1,
+                    0,
+                    vlen,
+                    gi(dt.val_hash, slot),
+                );
+                (dt1, p2, err, n1, v1)
+            }
+        };
+    };
+    (r.dt, r.err, r.nb, r.vb)
+}
+
+local verify_field_section(
+    st: StaticTable,
+    dec_tbl: QpackTable,
+    br: BatchReq,
+    st_idx: int,
+    buf: [int],
+    start: int,
+    len: int,
+    h0: U64,
+    nb0: [int],
+    vb0: [int],
+) -> (int, U64, [int], [int]) {
+    lim = start + len;
+    (ric, p1) = dec_pref_int(buf, start, lim, 8);
+    (dbase, p2) = dec_pref_int(buf, p1, lim, 7);
+    if ric < 0 || dbase != 0 || ric > dec_tbl.insert_count { (1, h0, nb0, vb0) } else {
+        exp_hdrs = gi(br.n_hdrs, st_idx);
+        r = loop _s {
+            initial .pos = p2;
+            initial .hi = 0;
+            initial .err = 0;
+            initial .h = h0;
+            initial .nb = nb0;
+            initial .vb = vb0;
+            while pos < lim && hi < exp_hdrs && err == 0;
+            b0 = gi(buf, pos);
+            (ok, nlen, vlen, np, n1, v1) = if bitAnd(b0, 128) != 0 {
+                is_st = bitAnd(shr(b0, 6), 1);
+                (idx, p_a) = dec_pref_int(buf, pos, lim, 6);
+                if idx < 0 { (false, 0, 0, p_a, nb, vb) } else if is_st != 0 {
+                    if idx >= STATIC_COUNT { (false, 0, 0, p_a, nb, vb) } else {
+                        nl = gi(st.name_len, idx);
+                        vl = gi(st.val_len, idx);
+                        (
+                            true,
+                            nl,
+                            vl,
+                            p_a,
+                            copy_bytes(nb, 0, st.name_buf, idx * NAME_STRIDE, nl),
+                            copy_bytes(vb, 0, st.val_buf, idx * VAL_STRIDE, vl),
+                        )
+                    }
+                } else {
+                    abs_i = ric - 1 - idx;
+                    if abs_i < dec_tbl.dropped_count || abs_i >= dec_tbl.insert_count {
+                        (false, 0, 0, p_a, nb, vb)
+                    } else {
+                        slot = bitAnd(abs_i, DYN_MASK);
+                        nl = gi(dec_tbl.name_len, slot);
+                        vl = gi(dec_tbl.val_len, slot);
+                        (
+                            true,
+                            nl,
+                            vl,
+                            p_a,
+                            copy_bytes(nb, 0, dec_tbl.name_buf, slot * NAME_STRIDE, nl),
+                            copy_bytes(vb, 0, dec_tbl.val_buf, slot * VAL_STRIDE, vl),
+                        )
+                    }
+                }
+            } else if bitAnd(b0, 64) != 0 {
+                is_st = bitAnd(shr(b0, 4), 1);
+                (nidx, p_a) = dec_pref_int(buf, pos, lim, 4);
+                (vl, p_b) = dec_pref_int(buf, p_a, lim, 7);
+                if nidx < 0 || vl < 0 || vl > VAL_STRIDE || p_b + vl > lim {
+                    (false, 0, 0, p_b, nb, vb)
+                } else {
+                    v_c = copy_bytes(vb, 0, buf, p_b, vl);
+                    p_c = p_b + vl;
+                    if is_st != 0 {
+                        if nidx >= STATIC_COUNT { (false, 0, 0, p_c, nb, v_c) } else {
+                            nl = gi(st.name_len, nidx);
+                            (true, nl, vl, p_c, copy_bytes(nb, 0, st.name_buf, nidx * NAME_STRIDE, nl), v_c)
+                        }
+                    } else {
+                        abs_i = ric - 1 - nidx;
+                        if abs_i < dec_tbl.dropped_count || abs_i >= dec_tbl.insert_count {
+                            (false, 0, 0, p_c, nb, v_c)
+                        } else {
+                            slot = bitAnd(abs_i, DYN_MASK);
+                            nl = gi(dec_tbl.name_len, slot);
+                            (
+                                true,
+                                nl,
+                                vl,
+                                p_c,
+                                copy_bytes(nb, 0, dec_tbl.name_buf, slot * NAME_STRIDE, nl),
+                                v_c,
+                            )
+                        }
+                    }
+                }
+            } else {
+                (nl, p_a) = dec_pref_int(buf, pos, lim, 3);
+                if nl < 0 || nl > NAME_STRIDE || p_a + nl > lim { (false, 0, 0, p_a, nb, vb) } else {
+                    n_c = copy_bytes(nb, 0, buf, p_a, nl);
+                    p_b = p_a + nl;
+                    (vl, p_c) = dec_pref_int(buf, p_b, lim, 7);
+                    if vl < 0 || vl > VAL_STRIDE || p_c + vl > lim { (false, 0, 0, p_c, n_c, vb) } else {
+                        (true, nl, vl, p_c + vl, n_c, copy_bytes(vb, 0, buf, p_c, vl))
+                    }
+                }
+            };
+            exp_idx = st_idx * MAX_HDRS_PER_STREAM + hi;
+            eq_ok = ok
+                && nlen == gi(br.hdr_name_len, exp_idx)
+                && vlen == gi(br.hdr_val_len, exp_idx)
+                && bytes_eq(n1, 0, br.hdr_name_buf, exp_idx * NAME_STRIDE, nlen)
+                && bytes_eq(v1, 0, br.hdr_val_buf, exp_idx * VAL_STRIDE, vlen);
+            err' = if eq_ok { err } else { err + 1 };
+            h' = if ok { fnv_i64(h, bitXor(hash_bytes(n1, 0, nlen), hash_bytes(v1, 0, vlen))) } else { h };
+            pos' = np;
+            hi' = if ok { hi + 1 } else { hi };
+            nb' = n1;
+            vb' = v1;
+        };
+        extra_err = if r.hi != exp_hdrs || r.pos != lim { 1 } else { 0 };
+        (r.err + extra_err, r.h, r.nb, r.vb)
+    }
+}
+
+local prepass_encoder_stream(
+    st: StaticTable,
+    br: BatchReq,
+    et0: QpackTable,
+    esb0: [int],
+    nb0: [int],
+    vb0: [int],
+) -> (QpackTable, [int], int, int, int, int, int, [int], [int]) {
+    r = loop k {
+        initial .et = et0;
+        initial .esb = esb0;
+        initial .elen = 0;
+        initial .ins = 0;
+        initial .dups = 0;
+        initial .hdrs = 0;
+        initial .nb = nb0;
+        initial .vb = vb0;
+        while k < STREAMS_PER_BATCH;
+        nh = gi(br.n_hdrs, k);
+        inner = loop hi {
+            initial .et1 = et;
+            initial .es1 = esb;
+            initial .el1 = elen;
+            initial .in1 = ins;
+            initial .du1 = dups;
+            initial .n1 = nb;
+            initial .v1 = vb;
+            while hi < nh;
+            idx = k * MAX_HDRS_PER_STREAM + hi;
+            nlen = gi(br.hdr_name_len, idx);
+            vlen = gi(br.hdr_val_len, idx);
+            nhash = gi(br.hdr_name_hash, idx);
+            vhash = gi(br.hdr_val_hash, idx);
+            noff = idx * NAME_STRIDE;
+            voff = idx * VAL_STRIDE;
+            (st_ex, st_nm) = qpack_find_static(
+                st,
+                br.hdr_name_buf,
+                noff,
+                nlen,
+                nhash,
+                br.hdr_val_buf,
+                voff,
+                vlen,
+                vhash,
+            );
+            (et1', es1', el1', in1', du1', n1', v1') = if st_ex >= 0 {
+                (et1, es1, el1, in1, du1, n1, v1)
+            } else {
+                (dy_ex, dy_nm) = qpack_find_dyn(
+                    et1,
+                    br.hdr_name_buf,
+                    noff,
+                    nlen,
+                    nhash,
+                    br.hdr_val_buf,
+                    voff,
+                    vlen,
+                    vhash,
+                );
+                if dy_ex >= 0 {
+                    if dy_ex - et1.dropped_count < 4 && et1.insert_count - et1.dropped_count > 12 {
+                        ridx = et1.insert_count - 1 - dy_ex;
+                        (es2, el2) = enc_pref_int(es1, el1, ridx, 5, 0);
+                        slot = bitAnd(dy_ex, DYN_MASK);
+                        nl = gi(et1.name_len, slot);
+                        vl = gi(et1.val_len, slot);
+                        na = copy_bytes(n1, 0, et1.name_buf, slot * NAME_STRIDE, nl);
+                        va = copy_bytes(v1, 0, et1.val_buf, slot * VAL_STRIDE, vl);
+                        et2 = qpack_table_insert(
+                            et1,
+                            na,
+                            0,
+                            nl,
+                            gi(et1.name_hash, slot),
+                            va,
+                            0,
+                            vl,
+                            gi(et1.val_hash, slot),
+                        );
+                        (et2, es2, el2, in1, du1 + 1, na, va)
+                    } else { (et1, es1, el1, in1, du1, n1, v1) }
+                } else if vlen <= 28 && (hi != nh - 1 || bitAnd(k, 1) == 0) {
+                    (es2, el2) = if st_nm >= 0 {
+                        (ea, la) = enc_pref_int(es1, el1, st_nm, 6, 192);
+                        (eb, lb) = enc_pref_int(ea, la, vlen, 7, 0);
+                        (copy_bytes(eb, lb, br.hdr_val_buf, voff, vlen), lb + vlen)
+                    } else if dy_nm >= 0 {
+                        ridx = et1.insert_count - 1 - dy_nm;
+                        (ea, la) = enc_pref_int(es1, el1, ridx, 6, 128);
+                        (eb, lb) = enc_pref_int(ea, la, vlen, 7, 0);
+                        (copy_bytes(eb, lb, br.hdr_val_buf, voff, vlen), lb + vlen)
+                    } else {
+                        (ea, la) = enc_pref_int(es1, el1, nlen, 5, 64);
+                        eb = copy_bytes(ea, la, br.hdr_name_buf, noff, nlen);
+                        (ec, lc) = enc_pref_int(eb, la + nlen, vlen, 7, 0);
+                        (copy_bytes(ec, lc, br.hdr_val_buf, voff, vlen), lc + vlen)
+                    };
+                    et2 = qpack_table_insert(
+                        et1,
+                        br.hdr_name_buf,
+                        noff,
+                        nlen,
+                        nhash,
+                        br.hdr_val_buf,
+                        voff,
+                        vlen,
+                        vhash,
+                    );
+                    (et2, es2, el2, in1 + 1, du1, n1, v1)
+                } else { (et1, es1, el1, in1, du1, n1, v1) }
+            };
+        };
+        et' = inner.et1;
+        esb' = inner.es1;
+        elen' = inner.el1;
+        ins' = inner.in1;
+        dups' = inner.du1;
+        hdrs' = hdrs + nh;
+        nb' = inner.n1;
+        vb' = inner.v1;
+    };
+    (r.et, r.esb, r.elen, STREAMS_PER_BATCH, r.hdrs, r.ins, r.dups, r.nb, r.vb)
+}
+
+local encode_streams_h3(
+    st: StaticTable,
+    et: QpackTable,
+    br: BatchReq,
+    batch_idx: int,
+    sb0: [int],
+    fb0: [int],
+) -> ([int], [int], [int], int, int, int) {
+    ric = et.insert_count;
+    r = loop k {
+        initial .sb = sb0;
+        initial .fb = fb0;
+        initial .slen = fill_i(STREAMS_PER_BATCH, 0);
+        initial .sh = 0;
+        initial .dh = 0;
+        initial .lit = 0;
+        while k < STREAMS_PER_BATCH;
+        nh = gi(br.n_hdrs, k);
+        (fb1, fp1) = enc_pref_int(fb, 0, ric, 8, 0);
+        (fb2, fp2) = enc_pref_int(fb1, fp1, 0, 7, 0);
+        ef = loop hi {
+            initial .f = fb2;
+            initial .fp = fp2;
+            initial .sh1 = sh;
+            initial .dh1 = dh;
+            initial .lt1 = lit;
+            while hi < nh;
+            idx = k * MAX_HDRS_PER_STREAM + hi;
+            nlen = gi(br.hdr_name_len, idx);
+            vlen = gi(br.hdr_val_len, idx);
+            nhash = gi(br.hdr_name_hash, idx);
+            vhash = gi(br.hdr_val_hash, idx);
+            noff = idx * NAME_STRIDE;
+            voff = idx * VAL_STRIDE;
+            (st_ex, st_nm) = qpack_find_static(
+                st,
+                br.hdr_name_buf,
+                noff,
+                nlen,
+                nhash,
+                br.hdr_val_buf,
+                voff,
+                vlen,
+                vhash,
+            );
+            (f', fp', sh1', dh1', lt1') = if st_ex >= 0 {
+                (fa, pa) = enc_pref_int(f, fp, st_ex, 6, 192);
+                (fa, pa, sh1 + 1, dh1, lt1)
+            } else {
+                (dy_ex, dy_nm) = qpack_find_dyn(
+                    et,
+                    br.hdr_name_buf,
+                    noff,
+                    nlen,
+                    nhash,
+                    br.hdr_val_buf,
+                    voff,
+                    vlen,
+                    vhash,
+                );
+                if dy_ex >= 0 {
+                    (fa, pa) = enc_pref_int(f, fp, ric - 1 - dy_ex, 6, 128);
+                    (fa, pa, sh1, dh1 + 1, lt1)
+                } else if st_nm >= 0 {
+                    (fa, pa) = enc_pref_int(f, fp, st_nm, 4, 80);
+                    (fb_x, pb) = enc_pref_int(fa, pa, vlen, 7, 0);
+                    (copy_bytes(fb_x, pb, br.hdr_val_buf, voff, vlen), pb + vlen, sh1, dh1, lt1 + 1)
+                } else if dy_nm >= 0 {
+                    (fa, pa) = enc_pref_int(f, fp, ric - 1 - dy_nm, 4, 64);
+                    (fb_x, pb) = enc_pref_int(fa, pa, vlen, 7, 0);
+                    (copy_bytes(fb_x, pb, br.hdr_val_buf, voff, vlen), pb + vlen, sh1, dh1, lt1 + 1)
+                } else {
+                    (fa, pa) = enc_pref_int(f, fp, nlen, 3, 32);
+                    fb_x = copy_bytes(fa, pa, br.hdr_name_buf, noff, nlen);
+                    (fc, pc) = enc_pref_int(fb_x, pa + nlen, vlen, 7, 0);
+                    (copy_bytes(fc, pc, br.hdr_val_buf, voff, vlen), pc + vlen, sh1, dh1, lt1 + 1)
+                }
+            };
+        };
+        sb_off = k * STREAM_BUF_CAP;
+        (sb1, p1) = enc_varint(sb, sb_off, 1);
+        (sb2, p2) = enc_varint(sb1, p1, ef.fp);
+        sb3 = copy_bytes(sb2, p2, ef.f, 0, ef.fp);
+        blen = gi(br.body_len, k);
+        (sb4, p3) = enc_varint(sb3, p2 + ef.fp, 0);
+        (sb5, p4) = enc_varint(sb4, p3, blen);
+        sb6 = loop j {
+            initial .a = sb5;
+            while j < blen;
+            a' = si(a, p4 + j, body_byte_at(batch_idx, k, j));
+        }.a;
+        sb' = sb6;
+        fb' = ef.f;
+        slen' = si(slen, k, p4 + blen - sb_off);
+        sh' = ef.sh1;
+        dh' = ef.dh1;
+        lit' = ef.lt1;
+    };
+    (r.sb, r.fb, r.slen, r.sh, r.dh, r.lit)
+}
+
+local emit_quic_stream_frame(
+    wb: [int],
+    wp: int,
+    sid: int,
+    off: int,
+    take: int,
+    fin: int,
+    src: [int],
+    src_off: int,
+) -> ([int], int) {
+    w1 = si(wb, wp, bitOr(14, fin));
+    (w2, p2) = enc_varint(w1, wp + 1, sid);
+    (w3, p3) = enc_varint(w2, p2, off);
+    (w4, p4) = enc_varint(w3, p3, take);
+    (copy_bytes(w4, p4, src, src_off, take), p4 + take)
+}
+
+local schedule_urgency_pass(
+    br: BatchReq,
+    send_buf: [int],
+    send_len: [int],
+    ms0: MuxState,
+    pkt_rem0: int,
+    pkt_frames0: int,
+) -> (MuxState, int, int) {
+    r = loop u {
+        initial .ms = ms0;
+        initial .prem = pkt_rem0;
+        initial .pfr = pkt_frames0;
+        while u < 8 && prem > 20 && ms.conn_win > 0;
+        /* Non-incremental streams at urgency u */
+        ni = loop k {
+            initial .m1 = ms;
+            initial .pr1 = prem;
+            initial .pf1 = pfr;
+            while k < STREAMS_PER_BATCH && pr1 > 20 && m1.conn_win > 0;
+            sent = gi(m1.st_sent, k);
+            tot = gi(send_len, k);
+            sw = gi(m1.st_win, k) - sent;
+            elig = gi(br.urgency, k) == u && gi(br.incremental, k) == 0 && sent < tot && sw > 0;
+            (m1', pr1', pf1') = if !elig { (m1, pr1, pf1) } else {
+                t0 = tot - sent;
+                t1 = if t0 < pr1 - 14 { t0 } else { pr1 - 14 };
+                t2 = if t1 < sw { t1 } else { sw };
+                take = if t2 < m1.conn_win { t2 } else { m1.conn_win };
+                if take <= 0 { (m1, pr1, pf1) } else {
+                    fin = if sent + take == tot { 1 } else { 0 };
+                    f0 = m1.wire_pos;
+                    (wb1, wp1) = emit_quic_stream_frame(
+                        m1.wire_buf,
+                        f0,
+                        k * 4,
+                        sent,
+                        take,
+                        fin,
+                        send_buf,
+                        k * STREAM_BUF_CAP + sent,
+                    );
+                    m2 = m1 with {
+                        wire_buf = wb1,
+                        wire_pos = wp1,
+                        st_sent = si(m1.st_sent, k, sent + take),
+                        conn_win = m1.conn_win - take,
+                    };
+                    (m2, pr1 - (wp1 - f0), pf1 + 1)
+                }
+            };
+        };
+        /* Incremental streams at urgency u: round-robin slices */
+        inc = loop step {
+            initial .m2 = ni.m1;
+            initial .pr2 = ni.pr1;
+            initial .pf2 = ni.pf1;
+            while step < STREAMS_PER_BATCH && pr2 > 20 && m2.conn_win > 0;
+            k = (gi(m2.rr_cur, u) + step) mod STREAMS_PER_BATCH;
+            sent = gi(m2.st_sent, k);
+            tot = gi(send_len, k);
+            sw = gi(m2.st_win, k) - sent;
+            elig = gi(br.urgency, k) == u && gi(br.incremental, k) == 1 && sent < tot && sw > 0;
+            (m2', pr2', pf2') = if !elig { (m2, pr2, pf2) } else {
+                t0 = tot - sent;
+                t1 = if t0 < INC_SLICE { t0 } else { INC_SLICE };
+                t2 = if t1 < pr2 - 14 { t1 } else { pr2 - 14 };
+                t3 = if t2 < sw { t2 } else { sw };
+                take = if t3 < m2.conn_win { t3 } else { m2.conn_win };
+                if take <= 0 { (m2, pr2, pf2) } else {
+                    fin = if sent + take == tot { 1 } else { 0 };
+                    f0 = m2.wire_pos;
+                    (wb1, wp1) = emit_quic_stream_frame(
+                        m2.wire_buf,
+                        f0,
+                        k * 4,
+                        sent,
+                        take,
+                        fin,
+                        send_buf,
+                        k * STREAM_BUF_CAP + sent,
+                    );
+                    m3 = m2 with {
+                        wire_buf = wb1,
+                        wire_pos = wp1,
+                        st_sent = si(m2.st_sent, k, sent + take),
+                        rr_cur = si(m2.rr_cur, u, (k + 1) mod STREAMS_PER_BATCH),
+                        conn_win = m2.conn_win - take,
+                    };
+                    (m3, pr2 - (wp1 - f0), pf2 + 1)
+                }
+            };
+        };
+        ms' = inc.m2;
+        prem' = inc.pr2;
+        pfr' = inc.pf2;
+    };
+    (r.ms, r.prem, r.pfr)
+}
+
+local remaining_bytes(enc_len: int, enc_sent: int, send_len: [int], st_sent: [int]) -> int = loop k {
+    initial .acc = enc_len - enc_sent;
+    while k < STREAMS_PER_BATCH;
+    acc' = acc + (gi(send_len, k) - gi(st_sent, k));
+}.acc;
+
+local schedule_quic_packets(
+    br: BatchReq,
+    enc_stream_buf: [int],
+    enc_len: int,
+    send_buf: [int],
+    send_len: [int],
+    wire_buf0: [int],
+) -> MuxState {
+    ms_init = MuxState(
+        wire_buf: wire_buf0,
+        wire_pos: 0,
+        enc_sent: 0,
+        st_sent: fill_i(STREAMS_PER_BATCH, 0),
+        st_win: fill_i(STREAMS_PER_BATCH, STREAM_INIT_WIN),
+        rr_cur: fill_i(8, 0),
+        conn_win: CONN_INIT_WIN,
+        pkt_count: 0,
+        frame_count: 0,
+        fc_refills: 0,
+    );
+    loop _pkt {
+        initial .ms = ms_init;
+        while remaining_bytes(enc_len, ms.enc_sent, send_len, ms.st_sent) > 0;
+        hdr_pos = ms.wire_pos;
+        ms1 = ms with { wire_pos = hdr_pos + 4 };
+        prem0 = QUIC_MTU - 4;
+        (ms2, prem1, pfr1) = if ms1.enc_sent < enc_len && prem0 > 16 {
+            avail = enc_len - ms1.enc_sent;
+            take = if avail < prem0 - 12 { avail } else { prem0 - 12 };
+            fin = if ms1.enc_sent + take == enc_len { 1 } else { 0 };
+            f0 = ms1.wire_pos;
+            (wb1, wp1) = emit_quic_stream_frame(
+                ms1.wire_buf,
+                f0,
+                2,
+                ms1.enc_sent,
+                take,
+                fin,
+                enc_stream_buf,
+                ms1.enc_sent,
+            );
+            (
+                ms1 with { wire_buf = wb1, wire_pos = wp1, enc_sent = ms1.enc_sent + take },
+                prem0 - (wp1 - f0),
+                1,
+            )
+        } else { (ms1, prem0, 0) };
+        (ms3, _prem2, pfr2) = schedule_urgency_pass(br, send_buf, send_len, ms2, prem1, pfr1);
+        ms' = if pfr2 == 0 {
+            nwin = loop k {
+                initial .w = ms3.st_win;
+                while k < STREAMS_PER_BATCH;
+                need = gi(ms3.st_sent, k) < gi(send_len, k) && gi(w, k) <= gi(ms3.st_sent, k);
+                w' = if need { si(w, k, gi(w, k) + STREAM_INIT_WIN) } else { w };
+            }.w;
+            ms3 with {
+                wire_pos = hdr_pos,
+                conn_win = ms3.conn_win + CONN_INIT_WIN,
+                st_win = nwin,
+                fc_refills = ms3.fc_refills + 1,
+            }
+        } else {
+            blen = ms3.wire_pos - (hdr_pos + 4);
+            wb_a = si(ms3.wire_buf, hdr_pos, bitAnd(shr(ms3.pkt_count, 8), 255));
+            wb_b = si(wb_a, hdr_pos + 1, bitAnd(ms3.pkt_count, 255));
+            wb_c = si(wb_b, hdr_pos + 2, bitAnd(shr(blen, 8), 255));
+            wb_d = si(wb_c, hdr_pos + 3, bitAnd(blen, 255));
+            ms3 with { wire_buf = wb_d, pkt_count = ms3.pkt_count + 1, frame_count = ms3.frame_count + pfr2 }
+        };
+    }.ms
+}
+
+local demux_wire_packets(wire_buf: [int], wire_pos: int, recv_buf0: [int], recv_enc_buf0: [int]) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    int,
+    int,
+    int,
+) {
+    r = loop _p {
+        initial .rp = 0;
+        initial .pkts = 0;
+        initial .err = 0;
+        initial .rb = recv_buf0;
+        initial .reb = recv_enc_buf0;
+        initial .rlen = fill_i(STREAMS_PER_BATCH, 0);
+        initial .rfin = fill_i(STREAMS_PER_BATCH, 0);
+        initial .relen = 0;
+        while rp + 4 <= wire_pos;
+        plen = bitOr(shl(gi(wire_buf, rp + 2), 8), gi(wire_buf, rp + 3));
+        p0 = rp + 4;
+        pend = p0 + plen;
+        (rp', pkts', err', rb', reb', rlen', rfin', relen') = if pend > wire_pos {
+            (wire_pos, pkts, err + 1, rb, reb, rlen, rfin, relen)
+        } else {
+            fr = loop _f {
+                initial .fp = p0;
+                initial .fe = err;
+                initial .rb1 = rb;
+                initial .reb1 = reb;
+                initial .rl1 = rlen;
+                initial .rf1 = rfin;
+                initial .re1 = relen;
+                while fp < pend;
+                ftype = gi(wire_buf, fp);
+                fin = bitAnd(ftype, 1);
+                (sid, p1) = dec_varint(wire_buf, fp + 1, pend);
+                (off, p2) = dec_varint(wire_buf, p1, pend);
+                (flen, p3) = dec_varint(wire_buf, p2, pend);
+                (fp', fe', rb1', reb1', rl1', rf1', re1') = if sid < 0
+                    || off < 0
+                    || flen < 0
+                    || p3 + flen > pend { (pend, fe + 1, rb1, reb1, rl1, rf1, re1) } else if sid == 2 {
+                    reb2 = copy_bytes(reb1, off, wire_buf, p3, flen);
+                    re2 = if off + flen > re1 { off + flen } else { re1 };
+                    (p3 + flen, fe, rb1, reb2, rl1, rf1, re2)
+                } else {
+                    k = shr(sid, 2);
+                    if k < 0 || k >= STREAMS_PER_BATCH || off + flen > STREAM_BUF_CAP {
+                        (p3 + flen, fe + 1, rb1, reb1, rl1, rf1, re1)
+                    } else {
+                        rb2 = copy_bytes(rb1, k * STREAM_BUF_CAP + off, wire_buf, p3, flen);
+                        cur_l = gi(rl1, k);
+                        rl2 = if off + flen > cur_l { si(rl1, k, off + flen) } else { rl1 };
+                        rf2 = if fin != 0 { si(rf1, k, 1) } else { rf1 };
+                        (p3 + flen, fe, rb2, reb1, rl2, rf2, re1)
+                    }
+                };
+            };
+            (pend, pkts + 1, fr.fe, fr.rb1, fr.reb1, fr.rl1, fr.rf1, fr.re1)
+        };
+    };
+    (r.rb, r.reb, r.rlen, r.rfin, r.relen, r.pkts, r.err)
+}
+
+local verify_streams_h3(
+    st: StaticTable,
+    dec_tbl: QpackTable,
+    br: BatchReq,
+    batch_idx: int,
+    send_len: [int],
+    recv_buf: [int],
+    recv_len: [int],
+    recv_fin: [int],
+    dsb0: [int],
+    h0: U64,
+    nb0: [int],
+    vb0: [int],
+) -> (int, [int], int, U64, [int], [int]) {
+    r = loop k {
+        initial .err = 0;
+        initial .dsb = dsb0;
+        initial .dlen = 0;
+        initial .h = h0;
+        initial .nb = nb0;
+        initial .vb = vb0;
+        while k < STREAMS_PER_BATCH;
+        rl = gi(recv_len, k);
+        (err', dsb', dlen', h', nb', vb') = if rl != gi(send_len, k) || gi(recv_fin, k) != 1 {
+            (err + 1, dsb, dlen, h, nb, vb)
+        } else {
+            base_off = k * STREAM_BUF_CAP;
+            lim = base_off + rl;
+            (ht, p1) = dec_varint(recv_buf, base_off, lim);
+            (hl, p2) = dec_varint(recv_buf, p1, lim);
+            if ht != 1 || hl < 0 || p2 + hl > lim { (err + 1, dsb, dlen, h, nb, vb) } else {
+                (ferr, h1, n1, v1) = verify_field_section(st, dec_tbl, br, k, recv_buf, p2, hl, h, nb, vb);
+                p3 = p2 + hl;
+                (dsb1, dlen1) = enc_pref_int(dsb, dlen, k * 4, 7, 128);
+                (dt, p4) = dec_varint(recv_buf, p3, lim);
+                (dl, p5) = dec_varint(recv_buf, p4, lim);
+                if dt != 0 || dl != gi(br.body_len, k) || p5 + dl != lim {
+                    (err + ferr + 1, dsb1, dlen1, h1, n1, v1)
+                } else {
+                    bd = loop j {
+                        initial .bh = 0;
+                        initial .be = 0;
+                        while j < dl;
+                        got = gi(recv_buf, p5 + j);
+                        exp = body_byte_at(batch_idx, k, j);
+                        be' = if got != exp { be + 1 } else { be };
+                        bh' = bitAnd(bitXor(bh * 33, got), M31);
+                    };
+                    (err + ferr + bd.be, dsb1, dlen1, fnv_i64(h1, bd.bh), n1, v1)
+                }
+            }
+        };
+    };
+    (r.err, r.dsb, r.dlen, r.h, r.nb, r.vb)
+}
+
+local run_batch(
+    st: StaticTable,
+    et0: QpackTable,
+    dt0: QpackTable,
+    batch_idx: int,
+    sum0: BenchSummary,
+    wb0: WorkBufs,
+) -> (QpackTable, QpackTable, BenchSummary, WorkBufs) {
+    (br1, n1, v1) = gen_batch_requests(st, batch_idx, wb0.br, wb0.tmp_n, wb0.tmp_v);
+    (et1, esb1, enc_len, n_st, n_hd, n_ins, n_dup, n2, v2) = prepass_encoder_stream(
+        st,
+        br1,
+        et0,
+        wb0.enc_stream_buf,
+        n1,
+        v1,
+    );
+    (sb1, fb1, send_len, n_sh, n_dh, n_lit) = encode_streams_h3(
+        st,
+        et1,
+        br1,
+        batch_idx,
+        wb0.send_buf,
+        wb0.field_buf,
+    );
+    ms = schedule_quic_packets(br1, esb1, enc_len, sb1, send_len, wb0.wire_buf);
+    (rb1, reb1, recv_len, recv_fin, recv_enc_len, parsed_pkts, dm_err) = demux_wire_packets(
+        ms.wire_buf,
+        ms.wire_pos,
+        wb0.recv_buf,
+        wb0.recv_enc_buf,
+    );
+    e_cnt = if parsed_pkts != ms.pkt_count || recv_enc_len != enc_len { 1 } else { 0 };
+    (dt1, es_err, n3, v3) = apply_encoder_stream(st, dt0, reb1, recv_enc_len, n2, v2);
+    t_err = if dt1.insert_count != et1.insert_count
+        || dt1.dropped_count != et1.dropped_count
+        || dt1.size != et1.size { 1 } else { 0 };
+    (v_err, dsb1, dlen, h1, n4, v4) = verify_streams_h3(
+        st,
+        dt1,
+        br1,
+        batch_idx,
+        send_len,
+        rb1,
+        recv_len,
+        recv_fin,
+        wb0.dec_stream_buf,
+        sum0.h,
+        n3,
+        v3,
+    );
+    ack = loop _a {
+        initial .dp = 0;
+        initial .cnt = 0;
+        initial .ae = 0;
+        while dp < dlen && ae == 0;
+        (sid, dp2) = dec_pref_int(dsb1, dp, dlen, 7);
+        (dp', cnt', ae') = if sid < 0 || bitAnd(sid, 3) != 0 { (dp2, cnt, ae + 1) } else {
+            (dp2, cnt + 1, ae)
+        };
+    };
+    a_err = ack.ae + if ack.cnt != STREAMS_PER_BATCH { 1 } else { 0 };
+    et2 = et1 with { known_rcvd = et1.insert_count };
+    h2 = fnv_i64(
+        fnv_i64(
+            fnv_i64(
+                fnv_i64(fnv_i64(fnv_i64(h1, ms.wire_pos), ms.pkt_count), ms.frame_count),
+                et2.insert_count,
+            ),
+            et2.size,
+        ),
+        hash_bytes(ms.wire_buf, 0, ms.wire_pos),
+    );
+    sum1 = sum0 with {
+        total_streams = sum0.total_streams + n_st,
+        total_headers = sum0.total_headers + n_hd,
+        static_hits = sum0.static_hits + n_sh,
+        dynamic_hits = sum0.dynamic_hits + n_dh,
+        literal_hdrs = sum0.literal_hdrs + n_lit,
+        dyn_inserts = sum0.dyn_inserts + n_ins,
+        dyn_dups = sum0.dyn_dups + n_dup,
+        total_packets = sum0.total_packets + ms.pkt_count,
+        total_frames = sum0.total_frames + ms.frame_count,
+        wire_bytes = sum0.wire_bytes + ms.wire_pos,
+        fc_refills = sum0.fc_refills + ms.fc_refills,
+        verify_err = sum0.verify_err + dm_err + e_cnt + es_err + t_err + v_err + a_err,
+        h = h2,
+    };
+    wb1 = WorkBufs(
+        br: br1,
+        send_buf: sb1,
+        recv_buf: rb1,
+        enc_stream_buf: esb1,
+        recv_enc_buf: reb1,
+        wire_buf: ms.wire_buf,
+        dec_stream_buf: dsb1,
+        field_buf: fb1,
+        tmp_n: n4,
+        tmp_v: v4,
+    );
+    (et2, dt1, sum1, wb1)
+}
+
+local init_work_bufs() -> WorkBufs {
+    hdr_tot = STREAMS_PER_BATCH * MAX_HDRS_PER_STREAM;
+    br = BatchReq(
+        n_hdrs: fill_i(STREAMS_PER_BATCH, 0),
+        urgency: fill_i(STREAMS_PER_BATCH, 0),
+        incremental: fill_i(STREAMS_PER_BATCH, 0),
+        body_len: fill_i(STREAMS_PER_BATCH, 0),
+        hdr_name_len: fill_i(hdr_tot, 0),
+        hdr_val_len: fill_i(hdr_tot, 0),
+        hdr_name_hash: fill_i(hdr_tot, 0),
+        hdr_val_hash: fill_i(hdr_tot, 0),
+        hdr_name_buf: fill_i(hdr_tot * NAME_STRIDE, 0),
+        hdr_val_buf: fill_i(hdr_tot * VAL_STRIDE, 0),
+    );
+    WorkBufs(
+        br:,
+        send_buf: fill_i(STREAMS_PER_BATCH * STREAM_BUF_CAP, 0),
+        recv_buf: fill_i(STREAMS_PER_BATCH * STREAM_BUF_CAP, 0),
+        enc_stream_buf: fill_i(ENC_BUF_CAP, 0),
+        recv_enc_buf: fill_i(ENC_BUF_CAP, 0),
+        wire_buf: fill_i(WIRE_BUF_CAP, 0),
+        dec_stream_buf: fill_i(256, 0),
+        field_buf: fill_i(1024, 0),
+        tmp_n: fill_i(NAME_STRIDE, 0),
+        tmp_v: fill_i(VAL_STRIDE, 0),
+    )
+}
+
+local parse_pos_int(s: Utf8String) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if b >= 0 && b <= 9 && a <= 1000000 { (a * 10 + b, true) } else { (a, false) };
+    };
+    if r.ok && r.a > 0 && r.a <= 1000000 { r.a } else { 0 }
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    found = loop i {
+        initial .val = 0;
+        while i < args.len && val == 0;
+        has_n = args[i] == "--scale" && i + 1 < args.len;
+        v = if has_n { parse_pos_int(args[i + 1]) } else { 0 };
+        val' = if has_n { if v > 0 { v } else { 1 } } else { 0 };
+    }.val;
+    v1 = if found > 0 { found } else if args.len > 1 { parse_pos_int(args[1]) } else { 1 };
+    if v1 > 0 { v1 } else { 1 }
+}
+
+/// CLI entrypoint for the HTTP/3 QPACK dynamic-table + QUIC stream multiplexing frame scheduler benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    total_batches = BASE_BATCHES * scale;
+    st = build_static_table();
+    res = loop b {
+        initial .et = qpack_table_init();
+        initial .dt = qpack_table_init();
+        initial .sum = BenchSummary();
+        initial .wb = init_work_bufs();
+        while b < total_batches;
+        (et', dt', sum', wb') = run_batch(st, et, dt, b, sum, wb);
+    };
+    sum = res.sum with { dyn_evictions = res.et.evictions };
+    h1 = fnv_i64(
+        fnv_i64(
+            fnv_i64(
+                fnv_i64(fnv_i64(fnv_i64(sum.h, total_batches), sum.total_streams), sum.total_headers),
+                sum.static_hits,
+            ),
+            sum.dynamic_hits,
+        ),
+        sum.dyn_inserts,
+    );
+    hf = fnv_i64(
+        fnv_i64(
+            fnv_i64(
+                fnv_i64(fnv_i64(fnv_i64(h1, sum.dyn_dups), sum.dyn_evictions), sum.total_packets),
+                sum.total_frames,
+            ),
+            sum.wire_bytes,
+        ),
+        sum.fc_refills,
+    );
+    ok = sum.verify_err == 0
+        && sum.total_streams == total_batches * STREAMS_PER_BATCH
+        && sum.static_hits > 0
+        && sum.dynamic_hits > 0
+        && sum.dyn_inserts > 0
+        && sum.total_packets > 0
+        && res.et.known_rcvd == res.et.insert_count;
+    ok_i = if ok { 1 } else { 0 };
+    m.stdout <- "net_http3_qpack_stream_mux scale=${scale} batches=${total_batches}"
+        ++ " streams=${sum.total_streams} headers=${sum.total_headers}"
+        ++ " sh=${sum.static_hits} dh=${sum.dynamic_hits} lit=${sum.literal_hdrs}"
+        ++ " ins=${sum.dyn_inserts} dup=${sum.dyn_dups} evict=${sum.dyn_evictions}"
+        ++ " pkts=${sum.total_packets} frames=${sum.total_frames}"
+        ++ " wire=${sum.wire_bytes} fc=${sum.fc_refills}"
+        ++ " ok=${ok_i} checksum=${fnv_hex(hf)}\n";
+    if ok { 0 } else { 1 }
+}
