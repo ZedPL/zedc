@@ -1,0 +1,472 @@
+//! Iterative RVSDG control-flow, SSA parameter, PHI, direct/indirect call, `#gamma` (`CondBr`/`Br`/`Switch`),
+//! and `#theta` loop lowering into `x64_full.ir.IrFunc` (`PortCaps = []`, zero recursion).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+import inst.{CC};
+import ir.{IR_BLOCK_PARAM, IR_CALL, IR_CALL_INDIRECT, IR_CMP, IR_PARAM, IR_RET, IrFunc, TY_F64, TY_I64};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import zedc_full.verified_zir_to_lowzir_ops.{
+    VzBuilder,
+    VzModPools,
+    vz_bind,
+    vz_close_block,
+    vz_const_i64,
+    vz_emit,
+    vz_emit_br_ph,
+    vz_emit_jmp_ph,
+    vz_fail,
+    vz_lookup,
+    vz_lower_const,
+    vz_lower_prim,
+    vz_open_block,
+    vz_patch_br,
+    vz_patch_jmp,
+    vz_push_call_args,
+    vz_resolve_ins,
+    vz_vreg_is_f64,
+    vz_zir_val_ty,
+};
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_region_pool_slice};
+import zir.ir_ids.{FuncId};
+
+/// Active `#gamma` lowering frame tracking branch dispatch, pending `br_if`, and merge PHI edges.
+local struct VzGammaFrame {
+    pred_vreg: int,
+    branch_rids: [int],
+    arg_vregs: [int],
+    out_vids: [int],
+    next_bi: int,
+    false_br_idx: int,
+    arm_jmps: [int],
+    arm_res: [[int]],
+}
+
+/// Active `#theta` loop lowering frame tracking header block, loop PHI vregs, body region, and outputs.
+local struct VzThetaFrame { header_blk: int, loop_phis: [int], body_rid: int, out_vids: [int] }
+
+/// Explicit iterative workstack item for region, `#gamma`, and `#theta` lowering.
+local type VzTask = #emitNodes(int, [int], int) | #gammaStep | #gammaAfterArm(int) | #thetaFinish;
+
+/// Full per-function lowering state combining [VzBuilder] with explicit control-flow stacks.
+local struct VzCtrlSt {
+    b: VzBuilder,
+    param_vregs: [int],
+    work: [VzTask],
+    gstack: [VzGammaFrame],
+    tstack: [VzThetaFrame],
+    explicit_ret: int,
+}
+
+/// Pushes one [VzTask] onto [w].
+local push_vtask(w: [VzTask], t: VzTask) -> [VzTask] = w.push(t);
+
+/// Pops the top [VzTask] from non-empty [w].
+local pop_vtask(w: [VzTask]) -> ([VzTask], VzTask) = (w.slice(0, w.len - 1), w[w.len - 1]);
+
+/// Binds region parameters [rparams] 1-to-1 to incoming Low-ZIR vregs [arg_vregs].
+local bind_region_params(b: VzBuilder, rparams: [int], arg_vregs: [int]) -> VzBuilder {
+    if rparams.len != arg_vregs.len {
+        vz_fail(b, "region parameter arity mismatch in verified Low-ZIR bridge")
+    } else {
+        loop i {
+            initial .cur = b;
+            while i < rparams.len;
+            cur' = vz_bind(cur, rparams[i], arg_vregs[i]);
+        }.cur
+    }
+}
+
+/// Patches only the true target (`a1`) of `IR_BR_IF` instruction [br_idx].
+local patch_br_true(b: VzBuilder, br_idx: int, t_blk: int) -> VzBuilder = b with {
+    a1 = si(b.a1, br_idx, t_blk),
+};
+
+/// Patches only the false target (`a2`) of `IR_BR_IF` instruction [br_idx].
+local patch_br_false(b: VzBuilder, br_idx: int, f_blk: int) -> VzBuilder = b with {
+    a2 = si(b.a2, br_idx, f_blk),
+};
+
+/// Lowers `#apply(#direct(fid))` and `#apply(#indirect)` call nodes into `IR_CALL` / `IR_CALL_INDIRECT`.
+local lower_apply_node(
+    zir: ZirModule,
+    st: VzCtrlSt,
+    is_direct: bool,
+    fid: int,
+    ins: [int],
+    outs: [int],
+) -> VzCtrlSt {
+    if outs.len > 1 {
+        st with { b = vz_fail(st.b, "multi-result apply unsupported in Low-ZIR bridge") }
+    } else {
+        out_vid = if outs.len == 1 then outs[0] else -1;
+        ret_ty = if out_vid >= 0 then vz_zir_val_ty(zir, out_vid) else TY_I64;
+        (b1, vs) = vz_resolve_ins(st.b, ins);
+        if b1.err != "" { st with { b = b1 } } else if is_direct {
+            if fid < 0 || fid >= zir.funcs.len {
+                st with { b = vz_fail(b1, "direct call FuncId out of bounds") }
+            } else {
+                (b2, astart, alen) = vz_push_call_args(b1, vs);
+                (b3, cv) = vz_emit(b2, IR_CALL, ret_ty, fid, astart, alen, 0, 0);
+                st with { b = vz_bind(b3, out_vid, cv) }
+            }
+        } else if vs.len == 0 { st with { b = vz_fail(b1, "indirect apply missing callee operand") } } else {
+            callee = vs[0];
+            cargs = vs.slice(1, vs.len);
+            (b2, astart, alen) = vz_push_call_args(b1, cargs);
+            (b3, cv) = vz_emit(b2, IR_CALL_INDIRECT, ret_ty, callee, astart, alen, 0, 0);
+            st with { b = vz_bind(b3, out_vid, cv) }
+        }
+    }
+}
+
+/// Validates and pushes a `#gamma` structured branch frame onto [st].
+local start_gamma_node(
+    zir: ZirModule,
+    st: VzCtrlSt,
+    rids_opt: #none | #some([int]),
+    ins: [int],
+    outs: [int],
+) -> VzCtrlSt = match rids_opt {
+    #none -> st with { b = vz_fail(st.b, "gamma branch region span out of bounds") },
+    #some(rids) -> if rids.len < 2 || ins.len < 1 {
+        st with { b = vz_fail(st.b, "gamma node requires >= 2 branches and predicate input") }
+    } else {
+        (b1, vs) = vz_resolve_ins(st.b, ins);
+        if b1.err != "" { st with { b = b1 } } else {
+            bad_r = loop i {
+                initial .bad = false;
+                while i < rids.len && !bad;
+                r = rids[i];
+                bad' = r < 0 || r >= zir.regions.len;
+            }.bad;
+            if bad_r { st with { b = vz_fail(b1, "gamma branch RegionId out of bounds") } } else {
+                fr = VzGammaFrame(
+                    pred_vreg: vs[0],
+                    branch_rids: rids,
+                    arg_vregs: vs.slice(1, vs.len),
+                    out_vids: outs,
+                    next_bi: 0,
+                    false_br_idx: -1,
+                    arm_jmps: [],
+                    arm_res: [],
+                );
+                st with { b = b1, gstack = st.gstack.push(fr), work = push_vtask(st.work, #gammaStep) }
+            }
+        }
+    },
+};
+
+/// Validates and starts a tail-controlled `#theta` loop with header `IR_BLOCK_PARAM` PHIs.
+local start_theta_node(zir: ZirModule, st: VzCtrlSt, body_rid: int, ins: [int], outs: [int]) -> VzCtrlSt {
+    if body_rid < 0 || body_rid >= zir.regions.len {
+        st with { b = vz_fail(st.b, "theta body RegionId out of bounds") }
+    } else {
+        (b1, init_vs) = vz_resolve_ins(st.b, ins);
+        if b1.err != "" { st with { b = b1 } } else {
+            body_reg = s3_region_at(zir, body_rid);
+            if body_reg.params.len != init_vs.len {
+                st with { b = vz_fail(b1, "theta body parameter arity mismatch") }
+            } else {
+                (b2, entry_jmp) = vz_emit_jmp_ph(b1);
+                (b3, hdr_blk) = vz_open_block(b2);
+                ph = loop i {
+                    initial .cur = b3;
+                    initial .phis: [int] = [];
+                    while i < body_reg.params.len;
+                    ty = if vz_vreg_is_f64(cur, init_vs[i]) then TY_F64 else TY_I64;
+                    (c1, pv) = vz_emit(cur, IR_BLOCK_PARAM, ty, 0, 0, 0, 0, 0);
+                    cur' = vz_bind(c1, body_reg.params[i], pv);
+                    phis*.push(pv);
+                };
+                b4 = vz_patch_jmp(ph.cur, entry_jmp, hdr_blk, ph.phis, init_vs);
+                tf = VzThetaFrame(header_blk: hdr_blk, loop_phis: ph.phis, body_rid:, out_vids: outs);
+                w1 = push_vtask(st.work, #thetaFinish);
+                w2 = push_vtask(w1, #emitNodes(body_rid, body_reg.nodes, 0));
+                st with { b = b4, tstack = st.tstack.push(tf), work = w2 }
+            }
+        }
+    }
+}
+
+/// Closes a completed `#gamma` by opening the merge block, emitting PHI `IR_BLOCK_PARAM`s, and patching arms.
+local finish_gamma_merge(
+    zir: ZirModule,
+    st: VzCtrlSt,
+    fr: VzGammaFrame,
+    gstack_rest: [VzGammaFrame],
+) -> VzCtrlSt {
+    (b1, merge_blk) = vz_open_block(st.b);
+    ph = loop j {
+        initial .cur = b1;
+        initial .dsts: [int] = [];
+        while j < fr.out_vids.len;
+        ov = fr.out_vids[j];
+        ty = if fr.arm_res.len > 0 && j < fr.arm_res[0].len {
+            if vz_vreg_is_f64(cur, fr.arm_res[0][j]) then TY_F64 else TY_I64
+        } else { vz_zir_val_ty(zir, ov) };
+        (c1, pv) = vz_emit(cur, IR_BLOCK_PARAM, ty, 0, 0, 0, 0, 0);
+        cur' = vz_bind(c1, ov, pv);
+        dsts*.push(pv);
+    };
+    patched = loop k {
+        initial .cur = ph.cur;
+        while k < fr.arm_jmps.len && cur.err == "";
+        res_k = fr.arm_res[k];
+        if res_k.len != ph.dsts.len {
+            cur' = vz_fail(cur, "gamma branch result arity mismatch at PHI merge");
+        } else {
+            tm = loop j {
+                initial .bad = false;
+                while j < ph.dsts.len && !bad;
+                bad' = vz_vreg_is_f64(cur, ph.dsts[j]) != vz_vreg_is_f64(cur, res_k[j]);
+            }.bad;
+            if tm {
+                cur' = vz_fail(cur, "gamma branch result scalar type mismatch at PHI merge");
+            } else {
+                cur' = vz_patch_jmp(cur, fr.arm_jmps[k], merge_blk, ph.dsts, res_k);
+            };
+        };
+    }.cur;
+    st with { b = patched, gstack = gstack_rest }
+}
+
+/// Dispatches one step of `#gamma` (`if`/`else` for 2 arms or cascaded `Switch` for `> 2` arms).
+local step_gamma_frame(zir: ZirModule, st: VzCtrlSt) -> VzCtrlSt {
+    gn = st.gstack.len;
+    if gn == 0 { st with { b = vz_fail(st.b, "internal gamma stack underflow") } } else {
+        fr = st.gstack[gn - 1];
+        rest = st.gstack.slice(0, gn - 1);
+        k = fr.branch_rids.len;
+        if fr.next_bi >= k { finish_gamma_merge(zir, st, fr, rest) } else if k == 2 && fr.next_bi == 0 {
+            (b1, br_idx) = vz_emit_br_ph(st.b, fr.pred_vreg);
+            (b2, t_blk) = vz_open_block(b1);
+            b3 = patch_br_true(b2, br_idx, t_blk);
+            rid = fr.branch_rids[1];
+            reg = s3_region_at(zir, rid);
+            b4 = bind_region_params(b3, reg.params, fr.arg_vregs);
+            fr2 = fr with { next_bi = 1, false_br_idx = br_idx };
+            w1 = push_vtask(push_vtask(st.work, #gammaAfterArm(rid)), #emitNodes(rid, reg.nodes, 0));
+            st with { b = b4, gstack = rest.push(fr2), work = w1 }
+        } else if k == 2 && fr.next_bi == 1 {
+            (b1, f_blk) = vz_open_block(st.b);
+            b2 = patch_br_false(b1, fr.false_br_idx, f_blk);
+            rid = fr.branch_rids[0];
+            reg = s3_region_at(zir, rid);
+            b3 = bind_region_params(b2, reg.params, fr.arg_vregs);
+            fr2 = fr with { next_bi = 2, false_br_idx = -1 };
+            w1 = push_vtask(push_vtask(st.work, #gammaAfterArm(rid)), #emitNodes(rid, reg.nodes, 0));
+            st with { b = b3, gstack = rest.push(fr2), work = w1 }
+        } else {
+            b0 = if fr.false_br_idx >= 0 {
+                (ba, dblk) = vz_open_block(st.b);
+                patch_br_false(ba, fr.false_br_idx, dblk)
+            } else { st.b };
+            rid = fr.branch_rids[fr.next_bi];
+            reg = s3_region_at(zir, rid);
+            if fr.next_bi + 1 < k {
+                (b1, cv) = vz_const_i64(b0, fr.next_bi);
+                (b2, eq) = vz_emit(b1, IR_CMP, TY_I64, fr.pred_vreg, cv, CC[#e], 0, 0);
+                (b3, br_idx) = vz_emit_br_ph(b2, eq);
+                (b4, ablk) = vz_open_block(b3);
+                b5 = bind_region_params(patch_br_true(b4, br_idx, ablk), reg.params, fr.arg_vregs);
+                fr2 = fr with { next_bi = fr.next_bi + 1, false_br_idx = br_idx };
+                w1 = push_vtask(push_vtask(st.work, #gammaAfterArm(rid)), #emitNodes(rid, reg.nodes, 0));
+                st with { b = b5, gstack = rest.push(fr2), work = w1 }
+            } else {
+                b1 = bind_region_params(b0, reg.params, fr.arg_vregs);
+                fr2 = fr with { next_bi = fr.next_bi + 1, false_br_idx = -1 };
+                w1 = push_vtask(push_vtask(st.work, #gammaAfterArm(rid)), #emitNodes(rid, reg.nodes, 0));
+                st with { b = b1, gstack = rest.push(fr2), work = w1 }
+            }
+        }
+    }
+}
+
+/// Closes one lowered `#gamma` arm with a placeholder `IR_JMP` and records its output vregs.
+local finish_gamma_arm(zir: ZirModule, st: VzCtrlSt, arm_rid: int) -> VzCtrlSt {
+    gn = st.gstack.len;
+    if gn == 0 { st with { b = vz_fail(st.b, "internal gamma stack underflow on arm exit") } } else {
+        reg = s3_region_at(zir, arm_rid);
+        (b1, res_vs) = vz_resolve_ins(st.b, reg.results);
+        if b1.err != "" { st with { b = b1 } } else {
+            (b2, jmp_idx) = vz_emit_jmp_ph(b1);
+            fr = st.gstack[gn - 1];
+            fr2 = fr with { arm_jmps = fr.arm_jmps.push(jmp_idx), arm_res = fr.arm_res.push(res_vs) };
+            gs2 = st.gstack.slice(0, gn - 1).push(fr2);
+            st with { b = b2, gstack = gs2, work = push_vtask(st.work, #gammaStep) }
+        }
+    }
+}
+
+/// Finalizes a `#theta` loop with critical-edge-split backedge `IR_JMP` and loop-exit block.
+local finish_theta_frame(zir: ZirModule, st: VzCtrlSt) -> VzCtrlSt {
+    tn = st.tstack.len;
+    if tn == 0 { st with { b = vz_fail(st.b, "internal theta stack underflow") } } else {
+        tf = st.tstack[tn - 1];
+        rest = st.tstack.slice(0, tn - 1);
+        reg = s3_region_at(zir, tf.body_rid);
+        (b1, rvs) = vz_resolve_ins(st.b, reg.results);
+        if b1.err != "" { st with { b = b1 } } else if rvs.len < 1 {
+            st with { b = vz_fail(b1, "theta body missing continuation predicate result") }
+        } else {
+            pred = rvs[0];
+            next_vals = rvs.slice(1, rvs.len);
+            if next_vals.len != tf.loop_phis.len || next_vals.len != tf.out_vids.len {
+                st with { b = vz_fail(b1, "theta carried-value arity mismatch") }
+            } else {
+                (b2, br_idx) = vz_emit_br_ph(b1, pred);
+                (b3, back_blk) = vz_open_block(b2);
+                (b4, bjmp) = vz_emit_jmp_ph(b3);
+                b5 = vz_patch_jmp(b4, bjmp, tf.header_blk, tf.loop_phis, next_vals);
+                (b6, exit_blk) = vz_open_block(b5);
+                b7 = vz_patch_br(b6, br_idx, back_blk, exit_blk);
+                b8 = loop j {
+                    initial .cur = b7;
+                    while j < tf.out_vids.len;
+                    cur' = vz_bind(cur, tf.out_vids[j], next_vals[j]);
+                }.cur;
+                st with { b = b8, tstack = rest }
+            }
+        }
+    }
+}
+
+/// Lowers one RVSDG node inside the current region, failing closed on any unhandled `NodeKind`.
+local lower_one_zir_node(zir: ZirModule, st: VzCtrlSt, nid: int) -> VzCtrlSt {
+    nd = s3_node_at(zir, nid);
+    ins = s3_node_ins(zir, nid);
+    outs = s3_node_outs(zir, nid);
+    out_vid = if outs.len > 0 then outs[0] else -1;
+    match nd.kind {
+        #constVal(cid) -> st with { b = vz_lower_const(st.b, zir, cid, out_vid) },
+        #prim(op) -> st with { b = vz_lower_prim(st.b, zir, op, ins, outs) },
+        #apply(#direct(fid)) -> lower_apply_node(zir, st, true, fid, ins, outs),
+        #apply(#indirect) -> lower_apply_node(zir, st, false, -1, ins, outs),
+        #gamma(sp) -> start_gamma_node(zir, st, zir_region_pool_slice(zir, sp), ins, outs),
+        #theta(body_rid) -> start_theta_node(zir, st, body_rid, ins, outs),
+        #loadParam(idx) -> if idx < 0 || idx >= st.param_vregs.len {
+            st with { b = vz_fail(st.b, "loadParam index out of bounds") }
+        } else { st with { b = vz_bind(st.b, out_vid, st.param_vregs[idx]) } },
+        #returnNode -> {
+            (b1, rvs) = vz_resolve_ins(st.b, ins);
+            if b1.err != "" { st with { b = b1 } } else {
+                rv = if rvs.len > 0 then rvs[0] else -1;
+                b2 = if out_vid >= 0 && rv >= 0 then vz_bind(b1, out_vid, rv) else b1;
+                st with { b = b2, explicit_ret = rv }
+            }
+        },
+        #lambda(_, _, _) -> st with {
+            b = vz_fail(st.b, "unsupported ZIR node #lambda (requires lambda-lifting before Low-ZIR)"),
+        },
+        #parBool(_, _, _) -> st with { b = vz_fail(st.b, "unsupported ZIR node #parBool in Low-ZIR bridge") },
+        #parFork(_, _, _, _) -> st with {
+            b = vz_fail(st.b, "unsupported ZIR node #parFork in Low-ZIR bridge"),
+        },
+        #dagSchedule(_, _, _) -> st with {
+            b = vz_fail(st.b, "unsupported ZIR node #dagSchedule in Low-ZIR bridge"),
+        },
+        #elseHandle(_, _, _) -> st with {
+            b = vz_fail(st.b, "unsupported ZIR node #elseHandle in Low-ZIR bridge"),
+        },
+        #portCall(_, _) -> st with { b = vz_fail(st.b, "unsupported ZIR node #portCall in Low-ZIR bridge") },
+    }
+}
+
+/// Creates a fresh [VzBuilder] for one function with entry block `0` open.
+local vz_builder_new(cryptosafe: bool, pools: VzModPools) -> VzBuilder = VzBuilder(
+    cryptosafe:,
+    host_features: TIER_V3_PLUS_MASK,
+    block_start: [0],
+    block_len: [0],
+    cur_block: 0,
+    ops: [],
+    types: [],
+    a0: [],
+    a1: [],
+    a2: [],
+    imm: [],
+    secret: [],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+    vmap: Map(),
+    pools:,
+    err: "",
+);
+
+/// Finalizes [b] into an immutable `x64_full.ir.IrFunc`.
+local vz_finish(b: VzBuilder) -> IrFunc = IrFunc(
+    cryptosafe: b.cryptosafe,
+    host_features: b.host_features,
+    num_blocks: b.block_start.len,
+    block_start: b.block_start,
+    block_len: b.block_len,
+    ops: b.ops,
+    types: b.types,
+    a0: b.a0,
+    a1: b.a1,
+    a2: b.a2,
+    imm: b.imm,
+    secret: b.secret,
+    call_args: b.call_args,
+    phi_dsts: b.phi_dsts,
+    phi_srcs: b.phi_srcs,
+);
+
+/// Lowers one top-level `FuncId` [fid] of verified [zir] into an `x64_full.ir.IrFunc` and updated pools.
+vz_lower_func(zir: ZirModule, fid: FuncId, pools: VzModPools) -> #ok((IrFunc, VzModPools))
+    | #unsupportedZir(Utf8String) {
+    if fid < 0 || fid >= zir.funcs.len { #unsupportedZir("FuncId out of bounds") } else {
+        cs = zir_is_cryptosafe_func(zir, fid);
+        body_rid = s3_func_at(zir, fid).body;
+        reg = s3_region_at(zir, body_rid);
+        sec_bit = if cs then 1 else 0;
+        pinit = loop i {
+            initial .cur = vz_builder_new(cs, pools);
+            initial .pvs: [int] = [];
+            while i < reg.params.len;
+            pvid = reg.params[i];
+            pty = vz_zir_val_ty(zir, pvid);
+            (c1, pv) = vz_emit(cur, IR_PARAM, pty, 0, 0, 0, i, sec_bit);
+            cur' = vz_bind(c1, pvid, pv);
+            pvs*.push(pv);
+        };
+        st0 = VzCtrlSt(
+            b: pinit.cur,
+            param_vregs: pinit.pvs,
+            work: [#emitNodes(body_rid, reg.nodes, 0)],
+            gstack: [],
+            tstack: [],
+            explicit_ret: -1,
+        );
+        st1 = loop _step {
+            initial .cur = st0;
+            while cur.work.len > 0 && cur.b.err == "";
+            (w_rest, task) = pop_vtask(cur.work);
+            cur0 = cur with { work = w_rest };
+            cur' = match task {
+                #emitNodes(rid, nodes, idx) -> if idx >= nodes.len { cur0 } else {
+                    cur1 = cur0 with { work = push_vtask(cur0.work, #emitNodes(rid, nodes, idx + 1)) };
+                    lower_one_zir_node(zir, cur1, nodes[idx])
+                },
+                #gammaStep -> step_gamma_frame(zir, cur0),
+                #gammaAfterArm(arm_rid) -> finish_gamma_arm(zir, cur0, arm_rid),
+                #thetaFinish -> finish_theta_frame(zir, cur0),
+            };
+        }.cur;
+        if st1.b.err != "" { #unsupportedZir(st1.b.err) } else {
+            (bfin, ret_v) = if reg.results.len > 0 {
+                rv = vz_lookup(st1.b, reg.results[0]);
+                if rv < 0 then (vz_fail(st1.b, "unbound function return ValueId"), -1) else (st1.b, rv)
+            } else if st1.explicit_ret >= 0 { (st1.b, st1.explicit_ret) } else { vz_const_i64(st1.b, 0) };
+            if bfin.err != "" { #unsupportedZir(bfin.err) } else {
+                (b_ret, _) = vz_emit(bfin, IR_RET, TY_I64, ret_v, 0, 0, 0, 0);
+                closed = vz_close_block(b_ret);
+                #ok((vz_finish(closed), closed.pools))
+            }
+        }
+    }
+}

@@ -1,0 +1,488 @@
+//! Low-ZIR builder state, `.rodata` / `rt_shim.c` symbol pools, constant lowering, and primitive operation
+//! lowering for the verified RVSDG ZIR -> `x64_full.ir.IrFunc` bridge (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC};
+import ir.{IR, TY_F64, TY_I64};
+import lower_bigint.{IR_INT_CHECKED};
+import num.float.{canon_f64_to_bits, f64_to_bits};
+import num.float32.{canon_f32_to_f64};
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
+import zir.ir_ops.{PrimOp};
+
+/// Fail-closed error returned when a verified ZIR module contains any unhandled construct.
+type VzErr = #unsupportedZir(Utf8String);
+
+/// Module-wide runtime hook table and `.rodata` byte pool shared across lowered `IrFunc`s.
+struct VzModPools { ext_names: [Utf8String], ext_map: Map(Utf8String, int), rodata: [int], func_count: int }
+
+/// Flat-arena SSA CFG builder threaded purely through RVSDG ZIR -> `IrFunc` lowering.
+struct VzBuilder {
+    cryptosafe: bool,
+    host_features: int,
+    block_start: [int],
+    block_len: [int],
+    cur_block: int,
+    ops: [int],
+    types: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    secret: [int],
+    call_args: [int],
+    phi_dsts: [int],
+    phi_srcs: [int],
+    vmap: Map(int, int),
+    pools: VzModPools,
+    err: Utf8String,
+}
+
+/// Named ABI, alignment, sign-bit, and i64-bound constants for Low-ZIR emission.
+local VZ_K = {
+    #noTarget -> -1,
+    #wordBytes -> 8,
+    #byteMask -> 255,
+    #i64Min -> 0 - 9223372036854775807 - 1,
+    #i64Max -> 9223372036854775807,
+    #f64SignBit -> 0 - 9223372036854775807 - 1,
+};
+
+/// Records fail-closed error [msg] on [b] if no earlier error is set.
+vz_fail(b: VzBuilder, msg: Utf8String) -> VzBuilder = if b.err == "" then b with { err = msg } else b;
+
+/// Appends one raw Low-ZIR instruction to the open block and returns `(updated_builder, vreg_id)`.
+vz_emit(b: VzBuilder, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sec: int) -> (VzBuilder, int) {
+    id = b.ops.len;
+    (
+        b with {
+            ops = b.ops.push(op),
+            types = b.types.push(ty),
+            a0 = b.a0.push(u0),
+            a1 = b.a1.push(u1),
+            a2 = b.a2.push(u2),
+            imm = b.imm.push(im),
+            secret = b.secret.push(sec),
+        },
+        id,
+    )
+}
+
+/// Binds ZIR `ValueId` [vid] to Low-ZIR vreg [vreg] when `vid >= 0`.
+vz_bind(b: VzBuilder, vid: int, vreg: int) -> VzBuilder = if vid >= 0 then b with {
+    vmap = b.vmap.set(vid, vreg),
+} else b;
+
+/// Emits one instruction and binds its resulting vreg to [vid].
+local vz_eb(b: VzBuilder, vid: int, op: int, ty: int, u0: int, u1: int, u2: int, im: int) -> VzBuilder {
+    (b1, v) = vz_emit(b, op, ty, u0, u1, u2, im, 0);
+    vz_bind(b1, vid, v)
+}
+
+/// Looks up the Low-ZIR vreg bound to ZIR `ValueId` [vid], or `-1` if absent.
+vz_lookup(b: VzBuilder, vid: int) -> int = match b.vmap.get(vid) { #notFound -> @sentinel -1, v -> v };
+
+/// Returns `true` iff Low-ZIR vreg [vreg] carries `TY_F64`.
+vz_vreg_is_f64(b: VzBuilder, vreg: int) -> bool = vreg >= 0
+    && vreg < b.types.len
+    && gi(b.types, vreg, TY_I64) == TY_F64;
+
+/// Infers Low-ZIR scalar type (`TY_F64` or `TY_I64`) for ZIR `ValueId` [vid] from `edge_facts`.
+vz_zir_val_ty(zir: ZirModule, vid: int) -> int = match zir_edge_fact(zir, vid) {
+    #some(ef) -> match ef.ty { (#f64 | #f32) -> TY_F64, _ -> TY_I64 },
+    #none -> TY_I64,
+};
+
+/// Emits `IR_CONST_I64` with immediate [k].
+vz_const_i64(b: VzBuilder, k: int) -> (VzBuilder, int) = vz_emit(b, IR[#const_i64], TY_I64, 0, 0, 0, k, 0);
+
+/// Closes the currently open basic block by recording its exact instruction length.
+vz_close_block(b: VzBuilder) -> VzBuilder = b with {
+    block_len = si(b.block_len, b.cur_block, b.ops.len - gi(b.block_start, b.cur_block, 0)),
+};
+
+/// Opens a new sequential basic block immediately following the previously closed block.
+vz_open_block(b: VzBuilder) -> (VzBuilder, int) {
+    bid = b.block_start.len;
+    (
+        b with {
+            block_start = b.block_start.push(b.ops.len),
+            block_len = b.block_len.push(0),
+            cur_block = bid,
+        },
+        bid,
+    )
+}
+
+/// Emits a placeholder `IR_JMP(-1, 0, 0)`, closes the current block, and returns its instruction index.
+vz_emit_jmp_ph(b: VzBuilder) -> (VzBuilder, int) {
+    (b1, idx) = vz_emit(b, IR[#jmp], TY_I64, VZ_K[#noTarget], 0, 0, 0, 0);
+    (vz_close_block(b1), idx)
+}
+
+/// Patches `IR_JMP` [jmp_idx] to target [tgt_blk] with parallel phi edges `(dsts[k] <- srcs[k])`.
+vz_patch_jmp(b: VzBuilder, jmp_idx: int, tgt_blk: int, dsts: [int], srcs: [int]) -> VzBuilder {
+    pstart = b.phi_dsts.len;
+    app = loop k {
+        initial .pd = b.phi_dsts;
+        initial .ps = b.phi_srcs;
+        while k < dsts.len;
+        pd*.push(gi(dsts, k, 0));
+        ps*.push(gi(srcs, k, 0));
+    };
+    b with {
+        a0 = si(b.a0, jmp_idx, tgt_blk),
+        a1 = si(b.a1, jmp_idx, pstart),
+        a2 = si(b.a2, jmp_idx, dsts.len),
+        phi_dsts = app.pd,
+        phi_srcs = app.ps,
+    }
+}
+
+/// Emits a placeholder `IR_BR_IF(cond, -1, -1)`, closes the current block, and returns its index.
+vz_emit_br_ph(b: VzBuilder, cond: int) -> (VzBuilder, int) {
+    (b1, idx) = vz_emit(b, IR[#br_if], TY_I64, cond, VZ_K[#noTarget], VZ_K[#noTarget], 0, 0);
+    (vz_close_block(b1), idx)
+}
+
+/// Patches true target [t_blk] and false target [f_blk] on `IR_BR_IF` [br_idx].
+vz_patch_br(b: VzBuilder, br_idx: int, t_blk: int, f_blk: int) -> VzBuilder = b with {
+    a1 = si(b.a1, br_idx, t_blk),
+    a2 = si(b.a2, br_idx, f_blk),
+};
+
+/// Appends [args] onto `b.call_args` and returns `(updated_builder, start, len)`.
+vz_push_call_args(b: VzBuilder, args: [int]) -> (VzBuilder, int, int) {
+    start = b.call_args.len;
+    ca = loop k {
+        initial .out = b.call_args;
+        while k < args.len;
+        out*.push(gi(args, k, 0));
+    }.out;
+    (b with { call_args = ca }, start, args.len)
+}
+
+/// Interns external `rt_shim.c` symbol [name] and returns its global ELF symbol index (`func_count + idx`).
+vz_intern_ext(b: VzBuilder, name: Utf8String) -> (VzBuilder, int) = match b.pools.ext_map.get(name) {
+    #notFound -> {
+        idx = b.pools.ext_names.len;
+        p2 = b.pools with {
+            ext_names = b.pools.ext_names.push(name),
+            ext_map = b.pools.ext_map.set(name, idx),
+        };
+        (b with { pools = p2 }, p2.func_count + idx)
+    },
+    idx -> (b, b.pools.func_count + idx),
+};
+
+/// Emits a direct `IR_CALL` to external `rt_shim.c` hook [name] with [args] and return type [ret_ty].
+vz_emit_rt_call(b: VzBuilder, name: Utf8String, args: [int], ret_ty: int) -> (VzBuilder, int) {
+    (b1, sym_idx) = vz_intern_ext(b, name);
+    (b2, astart, alen) = vz_push_call_args(b1, args);
+    vz_emit(b2, IR[#call], ret_ty, sym_idx, astart, alen, 0, 0)
+}
+
+/// Appends length-prefixed, NUL-terminated, 8-byte-aligned bytes onto `.rodata` and emits `IR_RODATA_ADDR`.
+local vz_emit_rodata_bytes(b: VzBuilder, payload: [int], ov: int) -> VzBuilder {
+    off = b.pools.rodata.len;
+    n = payload.len;
+    tot = VZ_K[#wordBytes] + n + 1;
+    pad = (VZ_K[#wordBytes] - tot mod VZ_K[#wordBytes]) mod VZ_K[#wordBytes];
+    r = loop i {
+        initial .out = b.pools.rodata;
+        while i < tot + pad;
+        byte = if i < VZ_K[#wordBytes] { bitAnd(shr(n, i * 8), VZ_K[#byteMask]) } else if i - VZ_K[#wordBytes]
+            < n { bitAnd(payload[i - VZ_K[#wordBytes]], VZ_K[#byteMask]) } else { 0 };
+        out*.push(byte);
+    }.out;
+    vz_eb(b with { pools = b.pools with { rodata = r } }, ov, IR[#rodata_addr], TY_I64, 0, 0, 0, off)
+}
+
+/// Lowers one `#constVal(cid)` node into Low-ZIR, failing closed on unsupported constants.
+vz_lower_const(b: VzBuilder, zir: ZirModule, cid: int, ov: int) -> VzBuilder = match zir_const_val(zir, cid) {
+    #none -> vz_fail(b, "constVal ConstId out of bounds"),
+    #some(cv) -> match cv {
+        #unit -> vz_eb(b, ov, IR[#const_i64], TY_I64, 0, 0, 0, 0),
+        #bool(bv) -> vz_eb(b, ov, IR[#const_i64], TY_I64, 0, 0, 0, if bv then 1 else 0),
+        #atom(sym) -> vz_eb(b, ov, IR[#const_i64], TY_I64, 0, 0, 0, sym.raw),
+        #int(k) -> if k < VZ_K[#i64Min] || k > VZ_K[#i64Max] {
+            vz_fail(b, "integer constant outside signed i64 immediate range")
+        } else { vz_eb(b, ov, IR[#const_i64], TY_I64, 0, 0, 0, k) },
+        #f64(cf) -> vz_eb(b, ov, IR[#const_f64], TY_F64, 0, 0, 0, canon_f64_to_bits(cf)),
+        #f32(cf) -> vz_eb(b, ov, IR[#const_f64], TY_F64, 0, 0, 0, f64_to_bits(canon_f32_to_f64(cf))),
+        #str(s) -> vz_emit_rodata_bytes(b, for i in 0..<s.byte_len { s.byte_at(i) }, ov),
+        #bytes(bs) -> vz_emit_rodata_bytes(b, bs, ov),
+        #rat(_) -> vz_fail(b, "unsupported constant #rat in verified Low-ZIR bridge"),
+    },
+};
+
+/// Resolves every input `ValueId` in [ins] to its Low-ZIR vreg, failing closed on any unbound operand.
+vz_resolve_ins(b: VzBuilder, ins: [int]) -> (VzBuilder, [int]) {
+    st = loop i {
+        initial .out: [int] = [];
+        initial .err = "";
+        while i < ins.len && err == "";
+        v = vz_lookup(b, ins[i]);
+        if v < 0 {
+            err' = "unbound ZIR ValueId input in verified Low-ZIR bridge";
+        } else {
+            out*.push(v);
+        };
+    };
+    if st.err != "" then (vz_fail(b, st.err), []) else (b, st.out)
+}
+
+/// Lowers strict IEEE-754 `f64` unary/binary arithmetic and NaN-safe comparisons.
+local vz_lower_f64_prim(b: VzBuilder, op: PrimOp, vs: [int], ov: int) -> #some(VzBuilder) | #none {
+    if op is #neg {
+        if vs.len != 1 { #some(vz_fail(b, "f64 neg arity")) } else {
+            (b1, bits) = vz_emit(b, IR[#f64_to_bits], TY_I64, vs[0], 0, 0, 0, 0);
+            (b2, mask) = vz_const_i64(b1, VZ_K[#f64SignBit]);
+            (b3, fl) = vz_emit(b2, IR[#xor], TY_I64, bits, mask, 0, 0, 0);
+            #some(vz_eb(b3, ov, IR[#f64_from_bits], TY_F64, fl, 0, 0, 0))
+        }
+    } else {
+        (fop, ty, cc) = match op {
+            #add -> (IR[#fadd], TY_F64, 0),
+            #sub -> (IR[#fsub], TY_F64, 0),
+            #mul -> (IR[#fmul], TY_F64, 0),
+            #div -> (IR[#fdiv], TY_F64, 0),
+            #eq -> (IR[#fcmp], TY_I64, CC[#e]),
+            #ne -> (IR[#fcmp], TY_I64, CC[#ne]),
+            #lt -> (IR[#fcmp], TY_I64, CC[#l]),
+            #le -> (IR[#fcmp], TY_I64, CC[#le]),
+            #gt -> (IR[#fcmp], TY_I64, CC[#g]),
+            #ge -> (IR[#fcmp], TY_I64, CC[#ge]),
+            _ -> (-1, 0, 0),
+        };
+        if fop < 0 { #none } else if vs.len != 2 { #some(vz_fail(b, "f64 binary arity")) } else {
+            #some(vz_eb(b, ov, fop, ty, vs[0], vs[1], cc, 0))
+        }
+    }
+}
+
+/// Lowers checked BigInt/i64 arithmetic, bitwise, logical, shift, and comparison primitives.
+local vz_lower_int_prim(b: VzBuilder, op: PrimOp, vs: [int], ov: int) -> #some(VzBuilder) | #none {
+    chk = if b.cryptosafe then 0 else IR_INT_CHECKED;
+    if op is #neg {
+        #some(if vs.len == 1 then vz_eb(b, ov, IR[#neg], TY_I64, vs[0], 0, 0, chk) else vz_fail(b, "neg"))
+    } else if op is #abs {
+        if vs.len != 1 { #some(vz_fail(b, "abs arity")) } else {
+            (b1, z) = vz_const_i64(b, 0);
+            (b2, neg) = vz_emit(b1, IR[#neg], TY_I64, vs[0], 0, 0, chk, 0);
+            (b3, is_neg) = vz_emit(b2, IR[#cmp], TY_I64, vs[0], z, CC[#l], chk, 0);
+            #some(vz_eb(b3, ov, IR[#select], TY_I64, is_neg, neg, vs[0], 0))
+        }
+    } else if op is #not || op is #bitNot {
+        if vs.len != 1 { #some(vz_fail(b, "not arity")) } else {
+            (b1, m) = vz_const_i64(b, if op is #not then 1 else -1);
+            #some(vz_eb(b1, ov, IR[#xor], TY_I64, vs[0], m, 0, if op is #not then 0 else chk))
+        }
+    } else if op is #pow {
+        if vs.len != 2 { #some(vz_fail(b, "pow arity")) } else {
+            (b1, v) = vz_emit_rt_call(b, "s1_int_pow", vs, TY_I64);
+            #some(vz_bind(b1, ov, v))
+        }
+    } else {
+        (iop, cc, uc) = match op {
+            #add -> (IR[#add], 0, chk),
+            #sub -> (IR[#sub], 0, chk),
+            #mul -> (IR[#mul], 0, chk),
+            #div -> (IR[#div], 0, chk),
+            #mod -> (IR[#mod], 0, chk),
+            #and -> (IR[#and], 0, 0),
+            #or -> (IR[#or], 0, 0),
+            #xor -> (IR[#xor], 0, 0),
+            #bitAnd -> (IR[#and], 0, chk),
+            #bitOr -> (IR[#or], 0, chk),
+            #bitXor -> (IR[#xor], 0, chk),
+            #shl -> (IR[#shl], 0, chk),
+            #shr -> (IR[#sar], 0, chk),
+            #eq -> (IR[#cmp], CC[#e], chk),
+            #ne -> (IR[#cmp], CC[#ne], chk),
+            #lt -> (IR[#cmp], CC[#l], chk),
+            #le -> (IR[#cmp], CC[#le], chk),
+            #gt -> (IR[#cmp], CC[#g], chk),
+            #ge -> (IR[#cmp], CC[#ge], chk),
+            _ -> (-1, 0, 0),
+        };
+        if iop < 0 { #none } else if vs.len != 2 { #some(vz_fail(b, "binary int arity")) } else {
+            #some(vz_eb(b, ov, iop, TY_I64, vs[0], vs[1], cc, uc))
+        }
+    }
+}
+
+/// Maps fixed-arity runtime-hook `PrimOp`s to `(rt_shim_name, required_arity, zero_pad_args)`.
+local vz_rt_hook_spec(op: PrimOp) -> (Utf8String, int, int) = match op {
+    #arrayGet -> ("s1_arr_get_unchecked", 2, 0),
+    #arrayPush -> ("s1_arr_push_rc", 2, 1),
+    #arraySet -> ("s1_arr_set_checked", 3, 1),
+    #arrayPop -> ("s1_arr_pop_checked", 1, 1),
+    #arraySlice -> ("s1_arr_slice", 3, 0),
+    #arrayConcat -> ("s1_arr_concat", 2, 0),
+    #mapGet -> ("s1_map_get", 2, 2),
+    #mapSet -> ("s1_map_set", 3, 1),
+    #mapRemove -> ("s1_map_remove", 2, 1),
+    #mapLen -> ("s1_map_len", 1, 0),
+    #mapContains -> ("s1_map_contains", 2, 1),
+    #mapKeys -> ("s1_map_to_keys_arr", 1, 0),
+    #mapValues -> ("s1_map_to_vals_arr", 1, 0),
+    #strLen -> ("s1_str_char_len", 1, 0),
+    #strSlice -> ("s1_str_slice", 3, 0),
+    #strTrim -> ("s1_str_trim", 1, 0),
+    #strLower -> ("s1_str_lower", 1, 0),
+    #strUpper -> ("s1_str_upper", 1, 0),
+    #strSplit -> ("s1_str_split", 2, 0),
+    #strJoin -> ("s1_str_join", 2, 0),
+    _ -> ("", 0, 0),
+};
+
+/// Resolves record field offset index and total field count from `edge_facts` on [rv].
+local vz_rec_field(z: ZirModule, rv: int, fraw: int) -> (int, int) = match zir_edge_fact(z, rv) {
+    #some(ef) -> match ef.ty {
+        #record(fs) -> (
+            loop i {
+                initial .f = -1;
+                while i < fs.len && f < 0;
+                if fs[i].field.raw == fraw {
+                    f' = i;
+                };
+            }.f,
+            fs.len,
+        ),
+        _ -> (-1, 0),
+    },
+    #none -> (-1, 0),
+};
+
+/// Lowers box/tuple/record/array/map construction and field-access primitives (`rt_shim.c`).
+local vz_lower_struct_prim(
+    b: VzBuilder,
+    zir: ZirModule,
+    op: PrimOp,
+    ins: [int],
+    vs: [int],
+    ov: int,
+) -> VzBuilder = match op {
+    (#tupleMake | #recordMake) -> if vs.len == 0 { vz_eb(b, ov, IR[#const_i64], TY_I64, 0, 0, 0, 0) } else {
+        (b1, nw) = vz_const_i64(b, vs.len);
+        (b2, pm) = vz_const_i64(b1, 0);
+        (b3, ptr) = vz_emit_rt_call(b2, "s1_box_alloc", [nw, pm], TY_I64);
+        b4 = loop i {
+            initial .cur = b3;
+            while i < vs.len;
+            (c1, _) = vz_emit(cur, IR[#store_i64], TY_I64, ptr, vs[i], 0, i * VZ_K[#wordBytes], 0);
+            cur' = c1;
+        }.cur;
+        vz_bind(b4, ov, ptr)
+    },
+    #tupleGet(idx) -> if vs.len == 1 && idx >= 0 {
+        vz_eb(b, ov, IR[#load_i64], TY_I64, vs[0], 0, 0, idx * VZ_K[#wordBytes])
+    } else { vz_fail(b, "invalid tupleGet index or arity") },
+    #recordGet(sym) -> if vs.len == 1 && ins.len == 1 {
+        (idx, _) = vz_rec_field(zir, ins[0], sym.raw);
+        if idx < 0 { vz_fail(b, "unresolved recordGet field") } else {
+            vz_eb(b, ov, IR[#load_i64], TY_I64, vs[0], 0, 0, idx * VZ_K[#wordBytes])
+        }
+    } else { vz_fail(b, "invalid recordGet arity") },
+    #recordWith(sym) -> if vs.len == 2 && ins.len == 2 {
+        (idx, nwords) = vz_rec_field(zir, ins[0], sym.raw);
+        if idx < 0 { vz_fail(b, "unresolved recordWith field") } else {
+            (b1, nw) = vz_const_i64(b, nwords);
+            (b2, fp) = vz_const_i64(b1, idx);
+            (b3, v) = vz_emit_rt_call(b2, "s1_box_set", [vs[0], nw, fp, vs[1]], TY_I64);
+            vz_bind(b3, ov, v)
+        }
+    } else { vz_fail(b, "invalid recordWith arity") },
+    #arrayMake -> {
+        (b1, a0) = vz_emit_rt_call(b, "s1_arr_empty", [], TY_I64);
+        (b2, rc0) = vz_const_i64(b1, 0);
+        st = loop i {
+            initial .cur = b2;
+            initial .arr = a0;
+            while i < vs.len;
+            (c1, a1) = vz_emit_rt_call(cur, "s1_arr_push_rc", [arr, vs[i], rc0], TY_I64);
+            (cur', arr') = (c1, a1);
+        };
+        vz_bind(st.cur, ov, st.arr)
+    },
+    #mapMake -> if vs.len mod 2 != 0 { vz_fail(b, "odd operand count in mapMake") } else {
+        (b1, m0) = vz_emit_rt_call(b, "s1_map_new", [], TY_I64);
+        (b2, kk) = vz_const_i64(b1, 0);
+        st = loop i {
+            initial .cur = b2;
+            initial .mp = m0;
+            while i * 2 < vs.len;
+            (c1, m1) = vz_emit_rt_call(cur, "s1_map_set", [mp, vs[i * 2], vs[i * 2 + 1], kk], TY_I64);
+            (cur', mp') = (c1, m1);
+        };
+        vz_bind(st.cur, ov, st.mp)
+    },
+    _ -> vz_fail(b, "unsupported ZIR PrimOp in verified Low-ZIR bridge"),
+};
+
+/// Lowers runtime-hook, atom, string-header, and cast primitives, delegating aggregates.
+local vz_lower_agg_prim(
+    b: VzBuilder,
+    zir: ZirModule,
+    op: PrimOp,
+    ins: [int],
+    vs: [int],
+    ov: int,
+) -> VzBuilder {
+    (rt_nm, want, zpad) = vz_rt_hook_spec(op);
+    if rt_nm != "" {
+        if vs.len != want { vz_fail(b, "invalid arity for " ++ rt_nm) } else {
+            st = loop i {
+                initial .cur = b;
+                initial .args = vs;
+                while i < zpad;
+                (c1, z) = vz_const_i64(cur, 0);
+                (cur', args') = (c1, args.push(z));
+            };
+            (b2, v) = vz_emit_rt_call(st.cur, rt_nm, st.args, TY_I64);
+            vz_bind(b2, ov, v)
+        }
+    } else {
+        match op {
+            (#arrayLen | #atomTag | #strByteLen) -> if vs.len == 1 {
+                vz_eb(b, ov, IR[#load_i64], TY_I64, vs[0], 0, 0, 0)
+            } else { vz_fail(b, "unary load arity") },
+            #atomPayload -> if vs.len == 1 {
+                vz_eb(b, ov, IR[#load_i64], TY_I64, vs[0], 0, 0, VZ_K[#wordBytes])
+            } else { vz_fail(b, "atomPayload arity") },
+            #atomWrap(sym) -> if vs.len == 1 {
+                (b1, tg) = vz_const_i64(b, sym.raw);
+                (b2, v) = vz_emit_rt_call(b1, "s1_box_pair", [tg, vs[0]], TY_I64);
+                vz_bind(b2, ov, v)
+            } else { vz_fail(b, "invalid atomWrap arity") },
+            #atomIs(sym) -> if vs.len == 1 {
+                (b1, tg) = vz_const_i64(b, sym.raw);
+                vz_eb(b1, ov, IR[#cmp], TY_I64, vs[0], tg, CC[#e], 0)
+            } else { vz_fail(b, "invalid atomIs arity") },
+            #castToF64 -> if vs.len != 1 { vz_fail(b, "castToF64 arity") } else if vz_vreg_is_f64(b, vs[0]) {
+                vz_bind(b, ov, vs[0])
+            } else { vz_eb(b, ov, IR[#i2f], TY_F64, vs[0], 0, 0, 0) },
+            #castToInt -> if vs.len != 1 { vz_fail(b, "castToInt arity") } else if !vz_vreg_is_f64(b, vs[0]) {
+                vz_bind(b, ov, vs[0])
+            } else { vz_eb(b, ov, IR[#f2i], TY_I64, vs[0], 0, 0, 0) },
+            _ -> vz_lower_struct_prim(b, zir, op, ins, vs, ov),
+        }
+    }
+}
+
+/// Lowers one `#prim(op)` node into Low-ZIR, routing `f64` vs checked `i64`/BigInt vs runtime hooks.
+vz_lower_prim(b: VzBuilder, zir: ZirModule, op: PrimOp, ins: [int], outs: [int]) -> VzBuilder {
+    if outs.len > 1 { vz_fail(b, "multi-output PrimOp unsupported in verified Low-ZIR bridge") } else {
+        ov = if outs.len == 1 then outs[0] else -1;
+        (b1, vs) = vz_resolve_ins(b, ins);
+        if b1.err != "" { b1 } else {
+            sc = if vs.len > 0 && vz_vreg_is_f64(b1, vs[0]) { vz_lower_f64_prim(b1, op, vs, ov) } else {
+                vz_lower_int_prim(b1, op, vs, ov)
+            };
+            match sc { #some(b2) -> b2, #none -> vz_lower_agg_prim(b1, zir, op, ins, vs, ov) }
+        }
+    }
+}
