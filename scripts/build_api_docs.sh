@@ -211,6 +211,7 @@ resolve_libzed_src() {
 
 LIBZED_SRC_DIR=""
 USE_SYMLINK_ROOT=0
+RUN_ROOT="$REPO_ROOT"
 MANIFEST="$STAGE_DIR/stdlib_manifest.txt"
 
 if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
@@ -379,17 +380,17 @@ else
 fi
 
 echo "==> Wiring [symbol] links (LSP F12/hover semantics), externalizing CSP-safe api.js, and validating all generated HTML/CSS/anchors (strict=$STRICT_LINKS) ..."
-python3 - "$OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" <<'PY'
+python3 - "$OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" "$RUN_ROOT" <<'PY'
 import html
 import os
 import re
 import sys
-from html.parser import HTMLParser
 
 out_dir = os.path.abspath(sys.argv[1])
 manifest_path = sys.argv[2]
 repo_root = os.path.abspath(sys.argv[3])
 strict_links = sys.argv[4] == "1" if len(sys.argv) > 4 else False
+run_root = os.path.abspath(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else repo_root
 site_parent_fallback = os.path.join(repo_root, "docs", "site")
 
 # Ensure every generated HTML symbol/param anchor carries the canonical `doc-sym-link` class
@@ -397,10 +398,14 @@ site_parent_fallback = os.path.join(repo_root, "docs", "site")
 css_path = os.path.join(out_dir, "style.css")
 if os.path.isfile(css_path):
     css_raw = open(css_path, encoding="utf-8").read()
-    if ".doc-sym-link" not in css_raw:
-        css_upd = css_raw.replace(".doc-sym{", ".doc-sym,.doc-sym-link{").replace(
+    css_upd = css_raw
+    if ".doc-sym-link" not in css_upd:
+        css_upd = css_upd.replace(".doc-sym{", ".doc-sym,.doc-sym-link{").replace(
             ".doc-sym:hover{", ".doc-sym:hover,.doc-sym-link:hover{"
         )
+    if ".doc-local-sym" not in css_upd:
+        css_upd += "\n.doc-local-sym{color:var(--muted);border-bottom:1px dashed var(--border);}\n"
+    if css_upd != css_raw:
         open(css_path, "w", encoding="utf-8").write(css_upd)
 
 BUILTINS = {
@@ -419,7 +424,6 @@ BUILTINS = {
     "MainArgs": "Built-in entrypoint port and argument record.",
 }
 
-id_re = re.compile(r'id="([^"]+)"')
 h1_mod_re = re.compile(r'<header class="topic-header"[^>]*>.*?<h1><code>([^<]+)</code></h1>', re.S)
 art_re = re.compile(r'(<article class="card api-item" id="([^"]+)"[^>]*>)(.*?)(</article>)', re.S)
 sig_re = re.compile(r'<pre class="sig-block"><code>(.*?)</code></pre>', re.S)
@@ -435,12 +439,51 @@ tok_re = re.compile(
 )
 seg_re = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 param_type_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)')
+local_decl_re = re.compile(
+    r'^local\s+(?:(struct|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b|([A-Za-z_][A-Za-z0-9_]*)\s*(\(|[:=]))',
+    re.M,
+)
 
 struct_fields = {}
+struct_field_types = {}
 mod_struct_fields = {}
 global_syms = {}
 mod_syms = {}
 module_pages = {}
+local_syms_by_page = {}
+expected_pages = set()
+
+
+def slug_for_manifest_entry(raw_entry):
+    mod = raw_entry[:-4] if raw_entry.endswith(".zed") else raw_entry
+    mod = mod.lstrip("/\\").replace("/", ".").replace("\\", ".")
+    return re.sub(r"[^A-Za-z0-9_-]", "_", mod) + ".html"
+
+
+if manifest_path and os.path.isfile(manifest_path):
+    with open(manifest_path, encoding="utf-8") as mf:
+        for line in mf:
+            raw_ln = line.strip()
+            if not raw_ln or raw_ln.startswith("#"):
+                continue
+            if "\t" in raw_ln:
+                mod_col, path_col = raw_ln.split("\t", 1)
+                page_fn = slug_for_manifest_entry(mod_col.strip())
+                rel_disk = path_col.strip()
+            else:
+                page_fn = slug_for_manifest_entry(raw_ln)
+                rel_disk = raw_ln
+            expected_pages.add(page_fn)
+            src_path = rel_disk if os.path.isabs(rel_disk) else os.path.join(run_root, rel_disk)
+            if os.path.isfile(src_path):
+                src_txt = open(src_path, encoding="utf-8").read()
+                lmap = local_syms_by_page.setdefault(page_fn, {})
+                for lm in local_decl_re.finditer(src_txt):
+                    if lm.group(1):
+                        lmap[lm.group(2)] = f"local {lm.group(1)} {lm.group(2)}"
+                    else:
+                        kind_lbl = "fn" if lm.group(4) == "(" else "const"
+                        lmap[lm.group(3)] = f"local {kind_lbl} {lm.group(3)}"
 
 
 def module_keys_for(mod_dot):
@@ -453,24 +496,51 @@ def module_keys_for(mod_dot):
 
 def parse_param_types(sig_text):
     out = {}
-    m = re.search(r'\(([^)]*)\)|\{([^}]*)\}', sig_text)
-    if not m:
-        return out
-    body = m.group(1) if m.group(1) is not None else m.group(2)
+    is_struct = sig_text.lstrip().startswith("struct ")
+    open_ch, close_ch = ("{", "}") if is_struct else ("(", ")")
+    start = sig_text.find(open_ch)
+    if start < 0:
+        alt_open, alt_close = ("(", ")") if is_struct else ("{", "}")
+        start = sig_text.find(alt_open)
+        if start < 0:
+            return out
+        open_ch, close_ch = alt_open, alt_close
+    depth = 0
+    end = len(sig_text)
+    for i in range(start, len(sig_text)):
+        ch = sig_text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    body = sig_text[start + 1 : end]
     for pm in param_type_re.finditer(body):
         out[pm.group(1)] = pm.group(2)
     return out
 
 
-for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html") and f != "index.html"):
+def main_slice(txt):
+    idx = txt.find("<main")
+    return (txt[:idx], txt[idx:]) if idx >= 0 else ("", txt)
+
+
+html_files = sorted(f for f in os.listdir(out_dir) if f.endswith(".html"))
+mod_html_files = [f for f in html_files if f != "index.html"]
+
+# Pass 1: Index declarations, struct fields, and field types from <main> only (skips repeated sidebars).
+for fname in mod_html_files:
     txt = open(os.path.join(out_dir, fname), encoding="utf-8").read()
-    hm = h1_mod_re.search(txt)
+    _, body_part = main_slice(txt)
+    hm = h1_mod_re.search(body_part)
     mod_dot = html.unescape(hm.group(1)).strip() if hm else fname[:-5].replace("_", ".")
     mkeys = module_keys_for(mod_dot)
     for mk in mkeys:
         module_pages.setdefault(mk, []).append((fname, f"module {mod_dot}"))
 
-    for am in art_re.finditer(txt):
+    for am in art_re.finditer(body_part):
         item_id = am.group(2)
         inner = am.group(3)
         sm = sig_re.search(inner)
@@ -488,6 +558,8 @@ for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html") and f 
                         ftip = f"field {short_name}.{fld}: {ft}" if ft else f"field {short_name}.{fld}"
                         entry = (fname, f"{item_id}-param-{fld}", ftip)
                         struct_fields.setdefault((short_name, fld), []).append(entry)
+                        if ft:
+                            struct_field_types.setdefault((short_name, fld), []).append((fname, ft))
                         for mk in mkeys:
                             mod_struct_fields.setdefault((mk, short_name, fld), []).append(entry)
                 break
@@ -525,7 +597,27 @@ used_builtins = set()
 unresolved_refs = []
 
 
+def resolve_param_field_chain(fname, parts, param_types):
+    cur_ty = param_types.get(parts[0])
+    if not cur_ty:
+        return None
+    cur_page = fname
+    hit = None
+    for fld in parts[1:]:
+        hit = pick_candidate(struct_fields.get((cur_ty, fld)), cur_page)
+        if not hit:
+            return None
+        cur_page = hit[0]
+        ft_hit = pick_candidate(struct_field_types.get((cur_ty, fld)), cur_page)
+        cur_ty = ft_hit[1] if ft_hit else None
+        if cur_ty is None and fld is not parts[-1]:
+            pass
+    return hit
+
+
 def link_doc_body(fname, item_id, item_params, param_types, body):
+    local_syms = local_syms_by_page.get(fname)
+
     def repl(m):
         full = m.group(1)
         raw_sym = m.group(2)
@@ -556,11 +648,15 @@ def link_doc_body(fname, item_id, item_params, param_types, body):
             if mhit:
                 target_page, mtip = mhit
                 return make_sym_anchor(raw_sym, target_page, mtip)
+            # 5. Same-module `local` declaration (rendered with hover tooltip, zero broken anchor).
+            if local_syms and norm in local_syms:
+                tip = html.escape(local_syms[norm], quote=True)
+                return f'<code class="doc-local-sym" title="{tip}">{html.escape(raw_sym)}</code>'
             unresolved_refs.append((fname, item_id, raw_sym))
             return full
 
         parts = norm.split(".")
-        # Qualified reference (`Struct.field`, `mod.sym`, `mod.Struct.field`, `param.field`, `a.b.mod`).
+        # Qualified reference (`Struct.field`, `param.field[.subfield...]`, `mod.sym`, `mod.Struct.field`, `a.b.mod`).
         if len(parts) == 2:
             lhs, rhs = parts
             fhit = pick_candidate(struct_fields.get((lhs, rhs)), fname)
@@ -568,16 +664,15 @@ def link_doc_body(fname, item_id, item_params, param_types, body):
                 target_page, target_id, ftip = fhit
                 href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
                 return make_sym_anchor(raw_sym, href, ftip)
-            # Receiver/parameter field (`param.field`): resolve via declared type if known, else param anchor.
-            if lhs in item_params:
-                lhs_ty = param_types.get(lhs)
-                if lhs_ty:
-                    tfhit = pick_candidate(struct_fields.get((lhs_ty, rhs)), fname)
-                    if tfhit:
-                        target_page, target_id, ftip = tfhit
-                        href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
-                        return make_sym_anchor(raw_sym, href, ftip)
-                return make_sym_anchor(raw_sym, f"#{item_id}-param-{lhs}", f"param {lhs}", "doc-param")
+
+        if parts[0] in item_params:
+            chain_hit = resolve_param_field_chain(fname, parts, param_types)
+            if chain_hit:
+                target_page, target_id, ftip = chain_hit
+                href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
+                return make_sym_anchor(raw_sym, href, ftip)
+            if len(parts) == 2:
+                return make_sym_anchor(raw_sym, f"#{item_id}-param-{parts[0]}", f"param {parts[0]}", "doc-param")
 
         if len(parts) >= 3:
             mpfx = ".".join(parts[:-2])
@@ -606,8 +701,93 @@ def link_doc_body(fname, item_id, item_params, param_types, body):
     return tok_re.sub(repl, body)
 
 
+comment_re = re.compile(r'<!--[\s\S]*?-->')
+tag_attr_re = re.compile(r'<([a-zA-Z][a-zA-Z0-9:-]*)\s+([^>]+)>')
+quoted_val_re = re.compile(r'"[^"]*"|\'[^\']*\'')
+id_val_re = re.compile(r'\bid\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
+href_val_re = re.compile(r'\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
+src_val_re = re.compile(r'\bsrc\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
+cls_val_re = re.compile(r'\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
+style_attr_re = re.compile(r'(?:^|\s)style\s*=', re.I)
+on_attr_re = re.compile(r'(?:^|\s)on[a-z]+\s*=', re.I)
+stale_path_re = re.compile(
+    r'(?:crates/zed(?:c|-)|target/(?:release|debug)/|cargo\s+(?:build|run|test)|/(?:home|working_dir)/)',
+    re.I,
+)
+inline_script_re = re.compile(r'<script\b(?![^>]*\bsrc=)[^>]*>', re.I)
+inline_style_tag_re = re.compile(r'<style\b', re.I)
+version_chrome_re = re.compile(r'\bv0\.\d+\.\d+\b', re.I)
+
+
+def collect_html_refs(txt):
+    scan = comment_re.sub("", txt) if "<!--" in txt else txt
+    ids = set()
+    dup_ids = []
+    hrefs = []
+    srcs = []
+    sym_links = 0
+    param_links = 0
+    param_chips = 0
+    has_style_attr = False
+    has_on_attr = False
+    for m in tag_attr_re.finditer(scan):
+        tag = m.group(1).lower()
+        attrs = m.group(2)
+        if not has_style_attr and ("style" in attrs or "STYLE" in attrs):
+            if style_attr_re.search(attrs) and style_attr_re.search(quoted_val_re.sub('""', attrs)):
+                has_style_attr = True
+        if not has_on_attr and ("on" in attrs or "ON" in attrs):
+            if on_attr_re.search(attrs) and on_attr_re.search(quoted_val_re.sub('""', attrs)):
+                has_on_attr = True
+        if "id" in attrs or "ID" in attrs or "Id" in attrs:
+            im = id_val_re.search(attrs)
+            if im:
+                ident = html.unescape(im.group(1) if im.group(1) is not None else im.group(2))
+                if ident in ids:
+                    dup_ids.append(ident)
+                ids.add(ident)
+        if tag == "code" and "param-chip" in attrs:
+            cm = cls_val_re.search(attrs)
+            if cm:
+                cls = cm.group(1) if cm.group(1) is not None else cm.group(2)
+                if "param-chip" in cls.split():
+                    param_chips += 1
+        elif tag in ("a", "link") and ("href" in attrs or "HREF" in attrs or "Href" in attrs):
+            hm = href_val_re.search(attrs)
+            if hm:
+                href = html.unescape(hm.group(1) if hm.group(1) is not None else hm.group(2))
+                hrefs.append((tag, href))
+                if tag == "a" and "doc-sym-link" in attrs:
+                    cm = cls_val_re.search(attrs)
+                    if cm:
+                        classes = (cm.group(1) if cm.group(1) is not None else cm.group(2)).split()
+                        if "doc-sym-link" in classes:
+                            if "doc-param" in classes:
+                                param_links += 1
+                            else:
+                                sym_links += 1
+        elif tag in ("script", "img") and ("src" in attrs or "SRC" in attrs or "Src" in attrs):
+            sm = src_val_re.search(attrs)
+            if sm:
+                src = html.unescape(sm.group(1) if sm.group(1) is not None else sm.group(2))
+                srcs.append((tag, src))
+    return ids, dup_ids, hrefs, srcs, sym_links, param_links, param_chips, has_style_attr, has_on_attr
+
+
+errors = []
+parsed = {}
+total_hrefs = 0
+total_sym_links = 0
+total_param_links = 0
+total_param_chips = 0
 api_js_body = None
-for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html")):
+uses_api_js = False
+
+# Pass 2+3 combined: rewrite [symbol] links, externalize api.js, and collect IDs/links in one read per file.
+# Process index.html last so used_builtins is complete before rendering #builtin-types.
+ordered_files = mod_html_files + (["index.html"] if "index.html" in html_files else [])
+
+for fname in ordered_files:
     fpath = os.path.join(out_dir, fname)
     raw = open(fpath, encoding="utf-8").read()
     upd = (
@@ -617,21 +797,22 @@ for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html")):
         .replace('<a class="nav-pill" href="../index.html">Zed Docs</a>',
                  '<a class="nav-pill" href="../index.html">Zed Docs &amp; Playground</a>')
     )
-    sm = script_re.search(upd)
-    if sm and sm.group(1).strip():
-        if api_js_body is None:
-            api_js_body = sm.group(1).strip() + "\n"
-        upd = script_re.sub('<script src="api.js" defer></script>', upd)
+    if "<script>" in upd:
+        sm = script_re.search(upd)
+        if sm and sm.group(1).strip():
+            if api_js_body is None:
+                api_js_body = sm.group(1).strip() + "\n"
+            upd = script_re.sub('<script src="api.js" defer></script>', upd)
 
     if fname != "index.html":
+        prefix, body_part = main_slice(upd)
+
         def fix_hdr(hm):
             inner2 = doc_re.sub(
                 lambda dm: dm.group(1) + link_doc_body(fname, "module", set(), {}, dm.group(2)) + dm.group(3),
                 hm.group(2),
             )
             return hm.group(1) + inner2 + hm.group(3)
-
-        upd = hdr_re.sub(fix_hdr, upd)
 
         def fix_art(am):
             open_t, item_id, inner, close_t = am.group(1), am.group(2), am.group(3), am.group(4)
@@ -644,18 +825,10 @@ for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html")):
             )
             return open_t + inner2 + close_t
 
-        upd = art_re.sub(fix_art, upd)
-
-    if upd != raw:
-        open(fpath, "w", encoding="utf-8").write(upd)
-
-if api_js_body is not None:
-    open(os.path.join(out_dir, "api.js"), "w", encoding="utf-8").write(api_js_body)
-
-if used_builtins:
-    idx_f = os.path.join(out_dir, "index.html")
-    if os.path.isfile(idx_f):
-        idx_raw = open(idx_f, encoding="utf-8").read()
+        body_part = hdr_re.sub(fix_hdr, body_part)
+        body_part = art_re.sub(fix_art, body_part)
+        upd = prefix + body_part
+    elif used_builtins and "</main>" in upd and 'id="builtin-types"' not in upd:
         items_html = "".join(
             f'<div class="sym-row" id="builtin-{b}"><code>{b}</code>'
             f'<span class="sym-sig">{html.escape(BUILTINS[b])}</span></div>'
@@ -665,45 +838,48 @@ if used_builtins:
             '<section class="card" id="builtin-types" aria-label="Built-in Prelude Types">'
             f'<h2>Built-in Prelude Types</h2>{items_html}</section>'
         )
-        if "</main>" in idx_raw and 'id="builtin-types"' not in idx_raw:
-            open(idx_f, "w", encoding="utf-8").write(idx_raw.replace("</main>", sec + "</main>", 1))
+        upd = upd.replace("</main>", sec + "</main>", 1)
 
+    if upd != raw:
+        open(fpath, "w", encoding="utf-8").write(upd)
 
-class DocLinkCollector(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.ids = set()
-        self.dup_ids = []
-        self.hrefs = []
-        self.srcs = []
-        self.sym_links = 0
-        self.param_links = 0
-        self.param_chips = 0
+    if inline_style_tag_re.search(upd):
+        errors.append(f"{fname}: expected externalized style.css link, found inline <style>")
+    if inline_script_re.search(upd):
+        errors.append(f"{fname}: expected externalized api.js script, found inline <script>")
+    sm_stale = stale_path_re.search(upd)
+    if sm_stale:
+        errors.append(f"{fname}: stale Rust or host path detected ({sm_stale.group(0)!r})")
+    if fname == "index.html":
+        hdr_m = re.search(r'<title>.*?</title>|<header\b[^>]*>.*?</header>', upd, re.S)
+        if hdr_m and version_chrome_re.search(hdr_m.group(0)):
+            errors.append(f"{fname}: stale version number leaked in API landing chrome")
+    ids, dup_ids, hrefs, srcs, sl, pl, pc, has_style_attr, has_on_attr = collect_html_refs(upd)
+    if has_style_attr:
+        errors.append(f"{fname}: CSP violation: found inline style= attribute")
+    if has_on_attr:
+        errors.append(f"{fname}: CSP violation: found inline event handler on*= attribute")
+    for dup in dup_ids:
+        errors.append(f"{fname}: duplicate HTML id={dup!r}")
+    if any(src == "api.js" for _, src in srcs):
+        uses_api_js = True
+    parsed[fname] = (ids, hrefs, srcs)
+    total_sym_links += sl
+    total_param_links += pl
+    total_param_chips += pc
 
-    def handle_starttag(self, tag, attrs):
-        amap = dict(attrs)
-        if "id" in amap and amap["id"] is not None:
-            ident = amap["id"]
-            if ident in self.ids:
-                self.dup_ids.append(ident)
-            self.ids.add(ident)
-        if tag == "code" and "param-chip" in (amap.get("class") or "").split():
-            self.param_chips += 1
-        if tag in ("a", "link") and "href" in amap and amap["href"] is not None:
-            href = amap["href"]
-            cls = amap.get("class") or ""
-            self.hrefs.append((tag, href))
-            classes = cls.split()
-            if tag == "a" and "doc-sym-link" in classes:
-                if "doc-param" in classes:
-                    self.param_links += 1
-                else:
-                    self.sym_links += 1
-        if tag in ("script", "img") and "src" in amap and amap["src"] is not None:
-            self.srcs.append((tag, amap["src"]))
+api_js_path = os.path.join(out_dir, "api.js")
+if api_js_body is not None:
+    open(api_js_path, "w", encoding="utf-8").write(api_js_body)
 
-
-errors = []
+if uses_api_js:
+    if not os.path.isfile(api_js_path) or os.path.getsize(api_js_path) == 0:
+        errors.append(f"missing or empty external script: {api_js_path}")
+    else:
+        js_txt = open(api_js_path, encoding="utf-8").read()
+        for bad_tok in ("eval(", "new Function", "innerHTML", "outerHTML", "document.write", "http://", "https://"):
+            if bad_tok in js_txt:
+                errors.append(f"api.js CSP/security violation: forbidden token {bad_tok!r}")
 
 idx_path = os.path.join(out_dir, "index.html")
 if not os.path.isfile(css_path) or os.path.getsize(css_path) == 0:
@@ -719,68 +895,20 @@ else:
 if not os.path.isfile(idx_path) or os.path.getsize(idx_path) == 0:
     errors.append(f"missing or empty index page: {idx_path}")
 
-expected_pages = set()
-if manifest_path and os.path.isfile(manifest_path):
-    with open(manifest_path, encoding="utf-8") as mf:
-        for line in mf:
-            raw_ln = line.strip()
-            if not raw_ln or raw_ln.startswith("#"):
-                continue
-            p = raw_ln.split("\t", 1)[0].strip() if "\t" in raw_ln else raw_ln
-            mod = p[:-4] if p.endswith(".zed") else p
-            mod = mod.lstrip("/\\").replace("/", ".").replace("\\", ".")
-            slug = re.sub(r"[^A-Za-z0-9_-]", "_", mod)
-            expected_pages.add(slug + ".html")
-
-html_files = sorted(f for f in os.listdir(out_dir) if f.endswith(".html"))
 html_set = set(html_files)
 missing_pages = sorted(expected_pages - html_set)
 for mp in missing_pages:
     errors.append(f"missing expected module HTML page: {mp}")
 
-stale_path_re = re.compile(
-    r'(?:crates/zed(?:c|-)|target/(?:release|debug)/|cargo\s+(?:build|run|test)|/(?:home|working_dir)/)',
-    re.I,
-)
-inline_script_re = re.compile(r'<script\b(?![^>]*\bsrc=)[^>]*>', re.I)
-version_chrome_re = re.compile(r'\bv0\.\d+\.\d+\b', re.I)
-
-parsed = {}
-total_hrefs = 0
-total_sym_links = 0
-total_param_links = 0
-total_param_chips = 0
-
-for fname in html_files:
-    fpath = os.path.join(out_dir, fname)
-    txt = open(fpath, encoding="utf-8").read()
-    if "<style>" in txt:
-        errors.append(f"{fname}: expected externalized style.css link, found inline <style>")
-    if inline_script_re.search(txt):
-        errors.append(f"{fname}: expected externalized api.js script, found inline <script>")
-    sm_stale = stale_path_re.search(txt)
-    if sm_stale:
-        errors.append(f"{fname}: stale Rust or host path detected ({sm_stale.group(0)!r})")
-    if fname == "index.html":
-        hdr_m = re.search(r'<title>.*?</title>|<header\b[^>]*>.*?</header>', txt, re.S)
-        if hdr_m and version_chrome_re.search(hdr_m.group(0)):
-            errors.append(f"{fname}: stale version number leaked in API landing chrome")
-    col = DocLinkCollector()
-    col.feed(txt)
-    for dup in col.dup_ids:
-        errors.append(f"{fname}: duplicate HTML id={dup!r}")
-    parsed[fname] = col
-    total_sym_links += col.sym_links
-    total_param_links += col.param_links
-    total_param_chips += col.param_chips
-
 if "index.html" in parsed:
-    idx_hrefs = [h for _, h in parsed["index.html"].hrefs]
+    idx_hrefs = [h for _, h in parsed["index.html"][1]]
     if not any(h == "../index.html" or h.startswith("../index.html#") for h in idx_hrefs):
         errors.append("index.html: missing link back to Docs & Playground (../index.html)")
 
-for fname, col in parsed.items():
-    for tag, ref in col.hrefs + col.srcs:
+ext_ids_cache = {}
+file_exists_cache = {}
+for fname, (col_ids, col_hrefs, col_srcs) in parsed.items():
+    for tag, ref in col_hrefs + col_srcs:
         total_hrefs += 1
         low = ref.strip().lower()
         if not low:
@@ -796,26 +924,36 @@ for fname, col in parsed.items():
         else:
             path_part, frag_part = ref, ""
         if path_part == "":
-            if frag_part and frag_part not in col.ids:
+            if frag_part and frag_part not in col_ids:
                 errors.append(f"{fname}: broken same-page anchor #{frag_part}")
         else:
-            target = os.path.normpath(os.path.join(out_dir, path_part))
-            if not os.path.isfile(target) and path_part.startswith("../"):
-                fb = os.path.normpath(os.path.join(site_parent_fallback, path_part[3:]))
-                if os.path.isfile(fb):
-                    target = fb
-            if not os.path.isfile(target):
-                errors.append(f"{fname}: broken relative link {ref!r} -> missing {target}")
+            if path_part in parsed:
+                if frag_part and frag_part not in parsed[path_part][0]:
+                    errors.append(f"{fname}: broken cross-page anchor {ref!r}")
+                continue
+            target = file_exists_cache.get(path_part)
+            if target is None:
+                cand = os.path.normpath(os.path.join(out_dir, path_part))
+                if not os.path.isfile(cand) and path_part.startswith("../"):
+                    fb = os.path.normpath(os.path.join(site_parent_fallback, path_part[3:]))
+                    if os.path.isfile(fb):
+                        cand = fb
+                target = cand if os.path.isfile(cand) else ""
+                file_exists_cache[path_part] = target
+            if not target:
+                errors.append(f"{fname}: broken relative link {ref!r} -> missing {os.path.normpath(os.path.join(out_dir, path_part))}")
             elif frag_part:
                 tdir = os.path.dirname(target)
                 tbase = os.path.basename(target)
                 if tdir == out_dir and tbase in parsed:
-                    if frag_part not in parsed[tbase].ids:
+                    if frag_part not in parsed[tbase][0]:
                         errors.append(f"{fname}: broken cross-page anchor {ref!r}")
                 else:
-                    tcol = DocLinkCollector()
-                    tcol.feed(open(target, encoding="utf-8").read())
-                    if frag_part not in tcol.ids:
+                    tids = ext_ids_cache.get(target)
+                    if tids is None:
+                        tids = collect_html_refs(open(target, encoding="utf-8").read())[0]
+                        ext_ids_cache[target] = tids
+                    if frag_part not in tids:
                         errors.append(f"{fname}: broken external-page anchor {ref!r}")
 
 if total_sym_links == 0:
