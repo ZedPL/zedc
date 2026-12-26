@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) unified coverage-guided + SMT concolic corpus runner and delta-debugging crash
+//! shrinker (`zed/lib/fuzz_smt/unified_corpus_runner.zed`).
+//!
+//! Consolidates deterministic xorshift mutation scheduling, AFL-style bucketed branch-coverage bitmap
+//! tracking, SMT concolic linear-boundary seed synthesis from observed [BranchGuard] constraints, and Zeller
+//! `ddmin` + scalar-reduction crash minimization into one deterministic, zero-leak pure-Zed driver.
+
+PortCaps = [];
+
+/// Fail-closed validation errors for [run_unified_corpus] and configuration helpers.
+type CorpusError = #invalidBudget
+    | #invalidSeed
+    | #invalidBitmapSize
+    | #invalidMinLen
+    | #invalidMaxLen
+    | #invalidValueRange
+    | #emptyCorpus;
+
+/// Observed concolic branch guard on `input[input_idx] <op> rhs` (`op`: 0=`==`, 1=`!=`, 2=`<`, 3=`<=`, 4=`>`,
+/// 5=`>=`).
+struct BranchGuard { branch_id: int, input_idx: int, op: int, rhs: int, taken: bool }
+
+/// Execution telemetry returned by a pure-Zed fuzz target `[int] -> TargetOutcome`.
+struct TargetOutcome { crashed: bool, crash_code: int, edges: [int], guards: [BranchGuard] }
+
+/// Configuration for [run_unified_corpus].
+struct RunnerConfig {
+    seed: int,
+    budget: int,
+    bitmap_size: int,
+    min_len: int,
+    max_len: int,
+    val_min: int,
+    val_max: int,
+    max_shrink_steps: int,
+    enable_smt: bool,
+}
+
+/// Retained corpus entry with energy-weighted scheduling metadata (`origin`: `0`=seed, `1`=mut, `2`=SMT).
+struct CorpusEntry { input: [int], energy: int, new_edges: int, origin: int }
+
+/// Summary report returned by [run_unified_corpus].
+struct CorpusRunReport {
+    executions: int,
+    corpus_size: int,
+    edges_covered: int,
+    smt_synthesized: int,
+    smt_new_coverage: int,
+    crash_found: bool,
+    crash_code: int,
+    raw_crash_input: [int],
+    minimized_input: [int],
+    shrink_steps: int,
+    bitmap: [int],
+    final_rng_state: int,
+}
+
+local MASK62: int = 4611686018427387903;
+
+/// Constructs a default [RunnerConfig] for [seed] and [budget].
+runner_config_default(seed: int, budget: int) -> RunnerConfig = RunnerConfig(
+    seed:,
+    budget:,
+    bitmap_size: 256,
+    min_len: 1,
+    max_len: 32,
+    val_min: -1024,
+    val_max: 1024,
+    max_shrink_steps: 256,
+    enable_smt: true,
+);
+
+/// Advances deterministic 62-bit xorshift PRNG state [s].
+rng_next(s: int) -> int {
+    b = if s <= 0 { 1 } else { bitAnd(s, MASK62) };
+    s1 = bitAnd(bitXor(b, shl(b, 13)), MASK62);
+    s2 = bitXor(s1, shr(s1, 7));
+    s3 = bitAnd(bitXor(s2, shl(s2, 17)), MASK62);
+    if s3 == 0 { 1 } else { s3 }
+}
+
+local rng_mod(s: int, bound: int) -> (int, int) {
+    ns = rng_next(s);
+    if bound <= 1 { (ns, 0) } else { (ns, ns mod bound) }
+}
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local interesting_val(k: int, lo: int, hi: int) -> int {
+    r = if k == 0 { 0 } else if k == 1 { 1 } else if k == 2 { -1 } else if k == 3 { lo } else if k == 4 {
+        hi
+    } else if k == 5 { 127 } else if k == 6 { 255 } else { 256 };
+    clamp_i(r, lo, hi)
+}
+
+local step_delta(k: int) -> int = if k == 0 { 1 } else if k == 1 { -1 } else if k == 2 { 2 } else if k == 3 {
+    -2
+} else if k == 4 { 8 } else if k == 5 { -8 } else if k == 6 { 16 } else { -16 };
+
+/// Validates [cfg], failing closed with a typed [CorpusError] atom on invalid parameters.
+validate_config(cfg: RunnerConfig) -> #ok | CorpusError = if cfg.seed <= 0 { #invalidSeed } else if cfg.budget
+    <= 0 { #invalidBudget } else if cfg.bitmap_size < 8 || cfg.bitmap_size > 65536 {
+    #invalidBitmapSize
+} else if cfg.min_len < 0 { #invalidMinLen } else if cfg.max_len < cfg.min_len || cfg.max_len <= 0 {
+    #invalidMaxLen
+} else if cfg.val_min > cfg.val_max || cfg.max_shrink_steps < 0 { #invalidValueRange } else { #ok };
+
+/// Validates that [seeds] is non-empty and every seed satisfies [cfg] length and value bounds.
+validate_seeds(seeds: [[int]], cfg: RunnerConfig) -> #ok | CorpusError = if seeds.len == 0 {
+    #emptyCorpus
+} else {
+    ok = loop i {
+        initial .valid = true;
+        while valid && i < seeds.len;
+        s = seeds[i];
+        valid' = if s.len < cfg.min_len || s.len > cfg.max_len { false } else {
+            loop j {
+                initial .vok = true;
+                while vok && j < s.len;
+                vok' = s[j] >= cfg.val_min && s[j] <= cfg.val_max;
+            }.vok
+        };
+    }.valid;
+    if ok { #ok } else { #invalidSeed }
+};
+
+/// Allocates a zero-initialized branch-coverage bitmap of length [size].
+bitmap_new(size: int) -> [int] = loop i {
+    initial .bm: [int] = [];
+    while i < size;
+    bm*.push(0);
+}.bm;
+
+/// Maps a raw edge hit count to an AFL-style logarithmic bucket in `0..=7`.
+bitmap_bucket(hits: int) -> int = if hits <= 0 { 0 } else if hits == 1 { 1 } else if hits == 2 {
+    2
+} else if hits == 3 { 3 } else if hits < 8 { 4 } else if hits < 16 { 5 } else if hits < 32 { 6 } else { 7 };
+
+/// Counts non-zero slots in [bm].
+bitmap_covered_count(bm: [int]) -> int = loop i {
+    initial .cnt = 0;
+    while i < bm.len;
+    cnt' = if bm[i] > 0 { cnt + 1 } else { cnt };
+}.cnt;
+
+/// Merges per-execution [edges] into [global_bm], returning `(updated_bm, newly_improved_slots)`.
+bitmap_merge(global_bm: [int], edges: [int]) -> ([int], int) {
+    sz = global_bm.len;
+    if sz <= 0 || edges.len == 0 { (global_bm, 0) } else {
+        hits = loop i {
+            initial .h = bitmap_new(sz);
+            while i < edges.len;
+            rs = edges[i] mod sz;
+            slot = if rs < 0 { rs + sz } else { rs };
+            h' = h.set(slot, h[slot] + 1);
+        }.h;
+        res = loop i {
+            initial .bm = global_bm;
+            initial .gains = 0;
+            while i < sz;
+            b = bitmap_bucket(hits[i]);
+            bm' = if b > bm[i] { bm.set(i, b) } else { bm };
+            gains' = if b > bm[i] { gains + 1 } else { gains };
+        };
+        (res.bm, res.gains)
+    }
+}
+
+/// Picks a corpus entry index deterministically using energy-weighted scheduling.
+schedule_pick_index(corpus: [CorpusEntry], rng: int) -> (int, int) {
+    if corpus.len <= 1 { (0, rng_next(rng)) } else {
+        tot = loop i {
+            initial .acc = 0;
+            while i < corpus.len;
+            acc' = acc + if corpus[i].energy > 0 { corpus[i].energy } else { 1 };
+        }.acc;
+        (nrng, pick) = rng_mod(rng, tot);
+        idx = loop i {
+            initial .rem = pick;
+            initial .chosen = 0;
+            initial .done = false;
+            while !done && i < corpus.len;
+            w = if corpus[i].energy > 0 { corpus[i].energy } else { 1 };
+            chosen' = if rem < w { i } else { chosen };
+            done' = rem < w;
+            rem' = if rem < w { rem } else { rem - w };
+        }.chosen;
+        (idx, nrng)
+    }
+}
+
+local vec_insert(xs: [int], pos: int, val: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i <= xs.len;
+    if i == pos {
+        out*.push(val);
+    };
+    if i < xs.len {
+        out*.push(xs[i]);
+    };
+}.out;
+
+local vec_remove_range(xs: [int], rm_lo: int, rm_hi: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < xs.len;
+    if i < rm_lo || i >= rm_hi {
+        out*.push(xs[i]);
+    };
+}.out;
+
+/// Applies one deterministic mutation operator to [inp] respecting [cfg] bounds.
+mutate_input(inp: [int], rng: int, cfg: RunnerConfig) -> ([int], int) {
+    (r1, op) = rng_mod(rng, 7);
+    n = inp.len;
+    if n == 0 {
+        if cfg.max_len > 0 {
+            (r2, k) = rng_mod(r1, 8);
+            ([interesting_val(k, cfg.val_min, cfg.val_max)], r2)
+        } else { (inp, r1) }
+    } else if op == 0 {
+        (r2, idx) = rng_mod(r1, n);
+        (r3, dk) = rng_mod(r2, 8);
+        (inp.set(idx, clamp_i(inp[idx] + step_delta(dk), cfg.val_min, cfg.val_max)), r3)
+    } else if op == 1 {
+        (r2, idx) = rng_mod(r1, n);
+        (r3, k) = rng_mod(r2, 8);
+        (inp.set(idx, interesting_val(k, cfg.val_min, cfg.val_max)), r3)
+    } else if op == 2 {
+        (r2, idx) = rng_mod(r1, n);
+        (r3, bit) = rng_mod(r2, 10);
+        (inp.set(idx, clamp_i(bitXor(inp[idx], shl(1, bit)), cfg.val_min, cfg.val_max)), r3)
+    } else if op == 3 && n >= 2 {
+        (r2, i0) = rng_mod(r1, n);
+        (r3, i1) = rng_mod(r2, n);
+        (inp.set(i0, inp[i1]).set(i1, inp[i0]), r3)
+    } else if op == 4 && n < cfg.max_len {
+        (r2, pos) = rng_mod(r1, n + 1);
+        (r3, k) = rng_mod(r2, 8);
+        (vec_insert(inp, pos, interesting_val(k, cfg.val_min, cfg.val_max)), r3)
+    } else if op == 5 && n > cfg.min_len {
+        (r2, pos) = rng_mod(r1, n);
+        (vec_remove_range(inp, pos, pos + 1), r2)
+    } else {
+        (r2, i0) = rng_mod(r1, n);
+        (r3, i1) = rng_mod(r2, n);
+        (r4, k) = rng_mod(r3, 8);
+        v0 = clamp_i(inp[i0] + 1, cfg.val_min, cfg.val_max);
+        (inp.set(i0, v0).set(i1, interesting_val(k, cfg.val_min, cfg.val_max)), r4)
+    }
+}
+
+local smt_flip_value(g: BranchGuard, lo: int, hi: int) -> int {
+    eq = g.op == 0 && !g.taken || g.op == 1 && g.taken;
+    ne = g.op == 0 && g.taken || g.op == 1 && !g.taken;
+    lt = g.op == 2 && !g.taken || g.op == 5 && g.taken;
+    le = g.op == 3 && !g.taken || g.op == 4 && g.taken;
+    gt = g.op == 4 && !g.taken || g.op == 3 && g.taken;
+    raw = if eq || le { g.rhs } else if ne {
+        if g.rhs + 1 <= hi { g.rhs + 1 } else { g.rhs - 1 }
+    } else if lt { g.rhs - 1 } else if gt { g.rhs + 1 } else { g.rhs };
+    clamp_i(raw, lo, hi)
+}
+
+/// Synthesizes concolic boundary seeds by negating each valid [BranchGuard] in [guards] against [base].
+smt_synthesize_seeds(base: [int], guards: [BranchGuard], cfg: RunnerConfig) -> [[int]] = loop i {
+    initial .out: [[int]] = [];
+    while i < guards.len;
+    g = guards[i];
+    if g.input_idx >= 0 && g.input_idx < cfg.max_len && g.op >= 0 && g.op <= 5 {
+        tv = smt_flip_value(g, cfg.val_min, cfg.val_max);
+        if g.input_idx < base.len {
+            if base[g.input_idx] != tv {
+                out*.push(base.set(g.input_idx, tv));
+            };
+        } else {
+            ext = loop {
+                initial .xs = base;
+                while xs.len <= g.input_idx;
+                xs*.push(if xs.len == g.input_idx { tv } else { clamp_i(0, cfg.val_min, cfg.val_max) });
+            }.xs;
+            out*.push(ext);
+        };
+    };
+}.out;
+
+local enqueue_smt(queue: [[int]], cands: [[int]]) -> [[int]] = loop i {
+    initial .q = queue;
+    while i < cands.len && q.len < 256;
+    q*.push(cands[i]);
+}.q;
+
+local ddmin_chunks(
+    target: [int] -> TargetOutcome,
+    init_in: [int],
+    code: int,
+    min_len: int,
+    max_steps: int,
+) -> ([int], int) {
+    res = loop {
+        initial .cur = init_in;
+        initial .gran = 2;
+        initial .steps = 0;
+        initial .done = false;
+        while !done && cur.len > min_len && steps < max_steps;
+        csz = if cur.len div gran > 0 { cur.len div gran } else { 1 };
+        tr = loop c {
+            initial .red = false;
+            initial .ncur = cur;
+            initial .st = steps;
+            while !red && c < gran && st < max_steps;
+            lo = c * csz;
+            hi = if c == gran - 1 { cur.len } else { lo + csz };
+            if lo < cur.len && cur.len - (hi - lo) >= min_len {
+                cand = vec_remove_range(cur, lo, hi);
+                st' = st + 1;
+                o = target(cand);
+                if o.crashed && o.crash_code == code {
+                    ncur' = cand;
+                    red' = true;
+                };
+            };
+        };
+        steps' = tr.st;
+        cur' = if tr.red { tr.ncur } else { cur };
+        done' = !tr.red && gran >= cur.len;
+        gran' = if tr.red { if gran > 2 { gran - 1 } else { 2 } } else if gran * 2 > cur.len {
+            cur.len
+        } else { gran * 2 };
+    };
+    (res.cur, res.steps)
+}
+
+local ddmin_values(
+    target: [int] -> TargetOutcome,
+    init_in: [int],
+    code: int,
+    init_steps: int,
+    max_steps: int,
+) -> ([int], int) {
+    res = loop i {
+        initial .cur = init_in;
+        initial .steps = init_steps;
+        while i < cur.len && steps < max_steps;
+        if cur[i] != 0 {
+            t0 = cur.set(i, 0);
+            o0 = target(t0);
+            st1 = steps + 1;
+            if o0.crashed && o0.crash_code == code {
+                cur' = t0;
+                steps' = st1;
+            } else {
+                br = loop {
+                    initial .c = cur;
+                    initial .lo = 0;
+                    initial .hi = cur[i];
+                    initial .st = st1;
+                    while (hi - lo > 1 || lo - hi > 1) && st < max_steps;
+                    mid = lo + (hi - lo) div 2;
+                    tm = c.set(i, mid);
+                    om = target(tm);
+                    st' = st + 1;
+                    hit = om.crashed && om.crash_code == code;
+                    c' = if hit { tm } else { c };
+                    hi' = if hit { mid } else { hi };
+                    lo' = if hit { lo } else { mid };
+                };
+                cur' = br.c;
+                steps' = br.st;
+            };
+        };
+    };
+    (res.cur, res.steps)
+}
+
+/// Minimizes [failing] via Zeller `ddmin` chunk removal followed by scalar-magnitude shrinking.
+ddmin_shrink(target: [int] -> TargetOutcome, failing: [int], code: int, min_len: int, max_steps: int) -> (
+    [int],
+    int,
+) = if max_steps <= 0 || failing.len == 0 { (failing, 0) } else {
+    (after_chunks, s1) = ddmin_chunks(target, failing, code, min_len, max_steps);
+    ddmin_values(target, after_chunks, code, s1, max_steps)
+};
+
+local seed_phase(target: [int] -> TargetOutcome, seeds: [[int]], cfg: RunnerConfig) -> (
+    [int],
+    [CorpusEntry],
+    [[int]],
+    int,
+    bool,
+    int,
+    [int],
+) {
+    st = loop i {
+        initial .bm = bitmap_new(cfg.bitmap_size);
+        initial .corp: [CorpusEntry] = [];
+        initial .smt_q: [[int]] = [];
+        initial .execs = 0;
+        initial .crashed = false;
+        initial .ccode = 0;
+        initial .cinput: [int] = [];
+        while i < seeds.len && execs < cfg.budget && !crashed;
+        inp = seeds[i];
+        out = target(inp);
+        execs' = execs + 1;
+        (nbm, gains) = bitmap_merge(bm, out.edges);
+        bm' = nbm;
+        if out.crashed {
+            crashed' = true;
+            ccode' = out.crash_code;
+            cinput' = inp;
+        } else {
+            corp*.push(CorpusEntry(input: inp, energy: 1 + gains * 2, new_edges: gains, origin: 0));
+            if cfg.enable_smt {
+                smt_q' = enqueue_smt(smt_q, smt_synthesize_seeds(inp, out.guards, cfg));
+            };
+        };
+    };
+    (st.bm, st.corp, st.smt_q, st.execs, st.crashed, st.ccode, st.cinput)
+}
+
+local fuzz_phase(
+    target: [int] -> TargetOutcome,
+    s0: ([int], [CorpusEntry], [[int]], int, bool, int, [int]),
+    cfg: RunnerConfig,
+) -> CorpusRunReport {
+    (init_bm, init_corp, init_q, init_execs, init_crashed, init_ccode, init_cinput) = s0;
+    st = loop {
+        initial .bm = init_bm;
+        initial .corp = init_corp;
+        initial .smt_q = init_q;
+        initial .head = 0;
+        initial .execs = init_execs;
+        initial .smt_syn = 0;
+        initial .smt_cov = 0;
+        initial .rng = cfg.seed;
+        initial .crashed = init_crashed;
+        initial .ccode = init_ccode;
+        initial .cinput = init_cinput;
+        while execs < cfg.budget && !crashed && corp.len > 0;
+        from_smt = head < smt_q.len;
+        (cand, nrng, nhead) = if from_smt { (smt_q[head], rng, head + 1) } else {
+            (idx, r1) = schedule_pick_index(corp, rng);
+            (mut_in, r2) = mutate_input(corp[idx].input, r1, cfg);
+            (mut_in, r2, head)
+        };
+        rng' = nrng;
+        head' = nhead;
+        out = target(cand);
+        execs' = execs + 1;
+        smt_syn' = if from_smt { smt_syn + 1 } else { smt_syn };
+        (nbm, gains) = bitmap_merge(bm, out.edges);
+        bm' = nbm;
+        if out.crashed {
+            crashed' = true;
+            ccode' = out.crash_code;
+            cinput' = cand;
+            smt_cov' = if from_smt { smt_cov + 1 } else { smt_cov };
+        } else if gains > 0 {
+            orig = if from_smt { 2 } else { 1 };
+            corp*.push(CorpusEntry(input: cand, energy: 2 + gains * 3, new_edges: gains, origin: orig));
+            smt_cov' = if from_smt { smt_cov + 1 } else { smt_cov };
+            if cfg.enable_smt {
+                smt_q' = enqueue_smt(smt_q, smt_synthesize_seeds(cand, out.guards, cfg));
+            };
+        };
+    };
+    (min_in, shrink_st) = if st.crashed && cfg.max_shrink_steps > 0 {
+        ddmin_shrink(target, st.cinput, st.ccode, cfg.min_len, cfg.max_shrink_steps)
+    } else if st.crashed { (st.cinput, 0) } else { ([], 0) };
+    CorpusRunReport(
+        executions: st.execs,
+        corpus_size: st.corp.len,
+        edges_covered: bitmap_covered_count(st.bm),
+        smt_synthesized: st.smt_syn,
+        smt_new_coverage: st.smt_cov,
+        crash_found: st.crashed,
+        crash_code: st.ccode,
+        raw_crash_input: st.cinput,
+        minimized_input: min_in,
+        shrink_steps: shrink_st,
+        bitmap: st.bm,
+        final_rng_state: st.rng,
+    )
+}
+
+/// Runs the unified coverage-guided + SMT concolic fuzzing loop and delta-debugging shrinker.
+run_unified_corpus(target: [int] -> TargetOutcome, seeds: [[int]], cfg: RunnerConfig) -> CorpusRunReport
+    | CorpusError = match validate_config(cfg) {
+    #ok -> match validate_seeds(seeds, cfg) {
+        #ok -> fuzz_phase(target, seed_phase(target, seeds, cfg), cfg),
+        err -> err,
+    },
+    err -> err,
+};
