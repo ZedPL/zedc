@@ -1,0 +1,347 @@
+//! Shared AST, pattern-binding, and type-based failure-atom helpers (`PortCaps = []`) for
+//! `stage1_driver/check_discard_fail.zed` (`S85`) and `stage1_driver/check_mut_state.zed` (`S88`).
+//!
+//! Pure module with zero module-level heap literals.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat};
+import syntax.ast.decl.{StmtInitial};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr.{ExprCall};
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+import syntax.ast.ty_pat.{PatField};
+import stage1_driver.check_env.{EnvAccum};
+import stage1_driver.check_fast_sym_index.{FastSymIndex};
+import stage1_driver.check_ret_infer.{infer_expr_ty_indexed};
+import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_union_members_env, s1_union_merge};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type SSet = Set(Str);
+
+local type LMap = Map(Str, S1Type);
+
+/// Resolves interned symbol [s] to UTF-8 text (or `""`).
+ck_sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Returns `true` iff [nm] is empty or starts with `_`.
+ck_is_wild_name(nm: Str) -> bool = nm == "" || (nm.byte_at(0) else #outOfBounds -> @sentinel 0) == 95;
+
+/// Returns `true` iff [nm] ends with `'` (primed loop state update).
+ck_is_primed(nm: Str) -> bool = nm.byte_len > 1
+    && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> @sentinel 0) == 39;
+
+/// Unwraps outer `#annotated` wrappers from declaration handle [raw_id].
+ck_unwrap_decl(a: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    while arena_decl(a, cur) is #annotated(_);
+    cur' = match arena_decl(a, cur) { #annotated(an) -> an.decl, _ -> cur };
+}.cur;
+
+/// Formats owner label `[unit::]item` for checker diagnostics.
+ck_owner_lbl(un: Str, item: Str) -> Str = if un != "" && item != "" { un ++ "::" ++ item } else if item
+    != "" { item } else if un != "" { un } else { "<module>" };
+
+local push_pids(rest: [PatId], ps: [PatId]) -> [PatId] = loop i {
+    initial .r = rest;
+    while i < ps.len;
+    r' = r.push(gi(ps, i, -1));
+}.r;
+
+local step_pf_set(it: Sym, fs: [PatField], rest: [PatId], st0: SSet) -> ([PatId], SSet) {
+    res = loop i {
+        initial .r = rest;
+        initial .st = st0;
+        while i < fs.len;
+        f = fs[i];
+        (r', st') = match f.pat {
+            #none -> {
+                nm = ck_sym(it, f.name);
+                (r, if ck_is_wild_name(nm) then st else st.remove(nm))
+            },
+            sub -> (r.push(sub), st),
+        };
+    };
+    (res.r, res.st)
+}
+
+/// Removes all non-wildcard names bound by pattern [pid0] from active loop-state set [st0].
+ck_remove_pat_from_set(a: AstArena, it: Sym, pid0: PatId, st0: SSet) -> SSet = if pid0 < 0 || st0.len == 0 {
+    st0
+} else {
+    loop {
+        initial stk: [PatId] = [pid0];
+        initial .st = st0;
+        while stk.len > 0 && st.len > 0;
+        (stk', st') = match stk.pop() {
+            #empty -> (stk, st),
+            (rest, pid) -> if pid < 0 { (rest, st) } else {
+                match arena_pat(a, pid) {
+                    #name(s) -> {
+                        nm = ck_sym(it, s);
+                        (rest, if ck_is_wild_name(nm) then st else st.remove(nm))
+                    },
+                    #tuple(ps) -> (push_pids(rest, ps), st),
+                    #record(fs) -> step_pf_set(it, fs, rest, st),
+                    #ctor(pc) -> step_pf_set(it, pc.fields, rest, st),
+                    #atom(pa) -> step_pf_set(it, pa.fields, push_pids(rest, pa.ordered), st),
+                    #list(pl) -> (
+                        push_pids(rest, pl.items),
+                        match pl.rest {
+                            #none -> st,
+                            rs -> {
+                                nm = ck_sym(it, rs);
+                                if ck_is_wild_name(nm) then st else st.remove(nm)
+                            },
+                        },
+                    ),
+                    #is(pi) -> (
+                        rest,
+                        match pi.binder {
+                            #none -> st,
+                            bs -> {
+                                nm = ck_sym(it, bs);
+                                if ck_is_wild_name(nm) then st else st.remove(nm)
+                            },
+                        },
+                    ),
+                    #or(alts) -> (push_pids(rest, alts), st),
+                    _ -> (rest, st),
+                }
+            },
+        };
+    }.st
+};
+
+local step_pf_loc(it: Sym, fs: [PatField], rest: [PatId], loc0: LMap) -> ([PatId], LMap) {
+    res = loop i {
+        initial .r = rest;
+        initial .m = loc0;
+        while i < fs.len;
+        f = fs[i];
+        (r', m') = match f.pat { #none -> (r, m.remove(ck_sym(it, f.name))), sub -> (r.push(sub), m) };
+    };
+    (res.r, res.m)
+}
+
+/// Removes all names bound by pattern [pid0] from local type map [loc0] so shadowed binders stay sound.
+ck_clear_pat_from_loc(a: AstArena, it: Sym, pid0: PatId, loc0: LMap) -> LMap = if pid0 < 0 || loc0.len == 0 {
+    loc0
+} else {
+    loop {
+        initial stk: [PatId] = [pid0];
+        initial .m = loc0;
+        while stk.len > 0 && m.len > 0;
+        (stk', m') = match stk.pop() {
+            #empty -> (stk, m),
+            (rest, pid) -> if pid < 0 { (rest, m) } else {
+                match arena_pat(a, pid) {
+                    #name(s) -> (rest, m.remove(ck_sym(it, s))),
+                    #tuple(ps) -> (push_pids(rest, ps), m),
+                    #record(fs) -> step_pf_loc(it, fs, rest, m),
+                    #ctor(pc) -> step_pf_loc(it, pc.fields, rest, m),
+                    #atom(pa) -> step_pf_loc(it, pa.fields, push_pids(rest, pa.ordered), m),
+                    #list(pl) -> (
+                        push_pids(rest, pl.items),
+                        match pl.rest { #none -> m, rs -> m.remove(ck_sym(it, rs)) },
+                    ),
+                    #is(pi) -> (rest, match pi.binder { #none -> m, bs -> m.remove(ck_sym(it, bs)) }),
+                    #or(alts) -> (push_pids(rest, alts), m),
+                    _ -> (rest, m),
+                }
+            },
+        };
+    }.m
+};
+
+/// Returns `true` iff any target in [ts] is `#wild`.
+ck_targets_have_wild(ts: [BindTarget]) -> bool = loop i {
+    initial .hit = false;
+    while i < ts.len && !hit;
+    if ts[i] is #wild {
+        hit' = true;
+    };
+}.hit;
+
+/// Collects all top-level atom names (`#atom` / `#atomVal`) in return type [rty] (expanding aliases).
+ck_extract_ret_atoms(aliases: Map(Str, S1Type), rty: S1Type) -> SSet {
+    ms = s1_union_members_env(aliases, rty);
+    loop k {
+        initial .s: SSet = Set();
+        while k < ms.len;
+        s' = match ms[k] { (#atom(a) | #atomVal(a, _)) -> s.insert(a), _ -> s };
+    }.s
+}
+
+/// Decides strictly by type whether discarding a value of type [ty] drops an unhandled failure atom (`S85`).
+ck_check_discard_ty(aliases: Map(Str, S1Type), ret_atoms: SSet, ty: S1Type, owner: Str) -> #ok | CompileErr {
+    ems = s1_union_members_env(aliases, ty);
+    meta = loop k {
+        initial .has_na = false;
+        initial .acnt = 0;
+        initial .unh = "";
+        while k < ems.len;
+        match ems[k] {
+            (#atom(a) | #atomVal(a, _)) -> {
+                acnt' = acnt + 1;
+                if unh == "" && !ret_atoms.contains(a) {
+                    unh' = a;
+                };
+            },
+            _ -> {
+                has_na' = true;
+            },
+        };
+    };
+    if !meta.has_na && meta.acnt >= 2 {
+        err_check("E_UNHANDLED_FAILURE: cannot silently discard multi-atom union in `_ = ...` (use `match`)")
+    } else if meta.has_na && meta.acnt > 0 && meta.unh != "" {
+        err_check(
+            "E_UNHANDLED_FAILURE: unhandled failure atom `#"
+                ++ meta.unh
+                ++ "` in discarded expression in `"
+                ++ owner
+                ++ "`",
+        )
+    } else { #ok }
+}
+
+/// Projects tuple slot [slot] across all matching-[arity] tuple members of [val_ty] (expanding aliases).
+ck_project_tuple_slot(aliases: Map(Str, S1Type), val_ty: S1Type, arity: int, slot: int) -> S1Type {
+    ems = s1_union_members_env(aliases, val_ty);
+    res = loop k {
+        initial .cur: S1Type | #none = #none;
+        while k < ems.len;
+        ex = s1_expand_alias(aliases, ems[k]);
+        match ex {
+            #tuple(ts) -> if ts.len == arity && slot >= 0 && slot < ts.len {
+                cur' = match cur { #none -> ts[slot], p -> s1_union_merge(p, ts[slot]) };
+            },
+            _ -> {},
+        };
+    }.cur;
+    match res { #none -> #any, t -> t }
+}
+
+/// Resolves an optional type annotation [ty_opt] against [acc], returning `#any` when omitted or unknown.
+ck_resolve_opt_ty(a: AstArena, it: Sym, acc: EnvAccum, ty_opt: TypeId | #none) -> S1Type = match ty_opt {
+    #none -> #any,
+    tid -> match resolve_s1_type_with_names(a, it, acc.struct_canon, acc.aliases, acc.alias_canon, tid) {
+        #unknownType(_) -> #any,
+        ty -> ty,
+    },
+};
+
+local is_ambig_overload(a: AstArena, it: Sym, acc: EnvAccum, c: ExprCall) -> bool = match arena_expr(
+    a,
+    c.callee,
+) {
+    #name(sym) -> {
+        nm = ck_sym(it, sym);
+        match acc.fn_overloads.get(nm) {
+            #notFound -> false,
+            ovs -> if ovs.len <= 1 { false } else {
+                loop k {
+                    initial .mcnt = 0;
+                    while k < ovs.len && mcnt < 2;
+                    fi = gi(ovs, k, -1);
+                    if fi >= 0 && fi < acc.fns.len && acc.fns[fi].arity == c.args.len {
+                        mcnt' = mcnt + 1;
+                    };
+                }.mcnt
+                    != 1
+            },
+        }
+    },
+    _ -> false,
+};
+
+/// Infers the type of [val_expr] (honoring explicit [ann_ty] and staying conservative on ambiguous
+/// overloads).
+ck_infer_val_ty(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    loc: LMap,
+    val_expr: ExprId,
+    ann_ty: TypeId | #none,
+) -> S1Type {
+    ann = ck_resolve_opt_ty(a, it, acc, ann_ty);
+    if !(ann is #any) { ann } else if val_expr < 0 { #any } else {
+        ambig = match arena_expr(a, val_expr) { #call(c) -> is_ambig_overload(a, it, acc, c), _ -> false };
+        if ambig then #any else infer_expr_ty_indexed(a, it, acc, idx, loc, val_expr)
+    }
+}
+
+/// Updates lexical type map [loc] for binding targets [ts] bound to [val_expr] (clearing stale entries on
+/// `#any`).
+ck_bind_targets_loc(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    loc: LMap,
+    ts: [BindTarget],
+    val_expr: ExprId,
+    ann_ty: TypeId | #none,
+) -> LMap = if ts.len == 1 {
+    match ts[0] {
+        #wild -> loc,
+        #name(sym) -> {
+            nm = ck_sym(it, sym);
+            ty = ck_infer_val_ty(a, it, acc, idx, loc, val_expr, ann_ty);
+            if ty is #any then loc.remove(nm) else loc.set(nm, ty)
+        },
+    }
+} else if ts.len > 1 {
+    vty = ck_infer_val_ty(a, it, acc, idx, loc, val_expr, ann_ty);
+    loop k {
+        initial .m = loc;
+        while k < ts.len;
+        m' = match ts[k] {
+            #wild -> m,
+            #name(sym) -> {
+                nm = ck_sym(it, sym);
+                st = ck_project_tuple_slot(acc.aliases, vty, ts.len, k);
+                if st is #any then m.remove(nm) else m.set(nm, st)
+            },
+        };
+    }.m
+} else { loc };
+
+/// Updates lexical type map [loc] for a loop `initial` statement [si].
+ck_init_stmt_loc(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    loc: LMap,
+    si: StmtInitial,
+) -> LMap = match si.target {
+    #typed(t) -> {
+        nm = ck_sym(it, t.name);
+        ty = ck_infer_val_ty(a, it, acc, idx, loc, si.value, t.ty);
+        if ty is #any then loc.remove(nm) else loc.set(nm, ty)
+    },
+    #names(ns) -> if ns.len == 1 {
+        nm = ck_sym(it, ns[0]);
+        ty = ck_infer_val_ty(a, it, acc, idx, loc, si.value, #none);
+        if ty is #any then loc.remove(nm) else loc.set(nm, ty)
+    } else {
+        loop i {
+            initial .m = loc;
+            while i < ns.len;
+            m' = m.remove(ck_sym(it, ns[i]));
+        }.m
+    },
+    #indexed(ix) -> loc.remove(ck_sym(it, ix.name)),
+    #frameBoundary(fb) -> loc.remove(ck_sym(it, fb.field)),
+};
