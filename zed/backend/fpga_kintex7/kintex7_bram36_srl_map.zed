@@ -1,0 +1,462 @@
+//! Pure-Zed (`PortCaps = []`) direct ZIR-to-Kintex-7 memory techmapper and cycle-accurate simulator
+//! (`zed/backend/fpga_kintex7/kintex7_bram36_srl_map.zed`). Optimally maps ZIR bounded-arrays and tensors
+//! (exploiting exact integer bit-widths and don't-care states) to `FDRE` FF banks, `SRLC32E` shift registers,
+//! `RAM32X1S`/`RAM64M` distributed LUTRAM, `RAMB18E1`, and `RAMB36E1` true/simple dual-port BRAMs with direct
+//! `prjxray-db` FASM feature emission and exact cycle simulation.
+
+PortCaps = [];
+
+import fpga_kintex7.kintex7_bram36_srl_map_helpers.{
+    K7_BRAM18_BITS,
+    K7_BRAM36_BITS,
+    K7_FF_MAX_BITS,
+    K7_LUTRAM_MAX_BITS,
+    K7_RAM64M_MAX_RPORTS,
+    K7_SIM_MAX_BITS,
+    K7_SIM_MAX_DEPTH,
+    K7_SRL_MAX_DEPTH,
+    K7Collision,
+    K7CycleOut,
+    K7CycleReq,
+    K7MemErr,
+    K7MemPlan,
+    K7MemPrim,
+    K7MemSimState,
+    K7PrimChoice,
+    K7SimStepResult,
+    K7TileCost,
+    K7WriteMode,
+    ZirArraySpec,
+    ZirWidthInfo,
+    k7_ceil_div,
+    k7_cost_bram,
+    k7_cost_ff_bank,
+    k7_cost_ram32x1s,
+    k7_cost_ram64m,
+    k7_cost_srlc32e,
+    k7_hash_mix,
+    k7_int_to_str,
+    k7_mask_bits,
+    k7_min_i,
+    k7_part_bram36_cap,
+    k7_part_slicem_cap,
+    k7_validate_spec,
+};
+
+/// Checks whether a candidate [K7MemPrim] is hardware-legal for `spec` and `geom`.
+local check_prim_legal(prim: K7MemPrim, spec: ZirArraySpec, geom: ZirWidthInfo) -> #ok | K7MemErr {
+    if spec.async_reset && prim != #ffBank { #unsupportedAsyncReset } else {
+        match prim {
+            #ffBank -> #ok,
+            #srlc32e -> {
+                if spec.pattern != #shiftReg || spec.use_byte_we || geom.depth < 2 {
+                    #invalidConfig
+                } else if spec.write_ports != 1 || spec.read_ports > 1 { #invalidPorts } else { #ok }
+            },
+            #ram32x1s -> {
+                if spec.use_byte_we { #invalidConfig } else if spec.port_sched != #singlePort
+                    || spec.write_ports > 1
+                    || spec.read_ports > 1 { #invalidPorts } else { #ok }
+            },
+            #ram64m -> {
+                if spec.use_byte_we { #invalidConfig } else if spec.write_ports > 1
+                    || spec.read_ports > K7_RAM64M_MAX_RPORTS
+                    || spec.port_sched == #trueDualPort
+                    || spec.port_sched == #multiWrite { #invalidPorts } else { #ok }
+            },
+            #ramb18e1 -> {
+                if spec.async_read { #invalidConfig } else if spec.write_ports > 2
+                    || spec.read_ports > 2
+                    || spec.port_sched == #multiRead1W
+                    || spec.port_sched == #multiWrite { #invalidPorts } else { #ok }
+            },
+            #ramb36e1 -> {
+                if spec.async_read { #invalidConfig } else if spec.write_ports > 2
+                    || spec.read_ports > 2
+                    || spec.port_sched == #multiRead1W
+                    || spec.port_sched == #multiWrite { #invalidPorts } else { #ok }
+            },
+        }
+    }
+}
+
+/// Evaluates a single candidate primitive's tiling cost.
+local eval_prim_cost(prim: K7MemPrim, geom: ZirWidthInfo, spec: ZirArraySpec) -> K7TileCost {
+    match prim {
+        #ffBank -> k7_cost_ff_bank(geom, spec),
+        #srlc32e -> k7_cost_srlc32e(geom, spec),
+        #ram32x1s -> k7_cost_ram32x1s(geom, spec),
+        #ram64m -> k7_cost_ram64m(geom, spec),
+        #ramb18e1 -> k7_cost_bram(geom, spec, false),
+        #ramb36e1 -> k7_cost_bram(geom, spec, true),
+    }
+}
+
+/// Chooses the optimal legal distributed/FF candidate when async read or small-sync LUTRAM applies.
+local select_best_dist_or_ff(geom: ZirWidthInfo, spec: ZirArraySpec) -> K7TileCost {
+    c_ff = k7_cost_ff_bank(geom, spec);
+    c1 = if check_prim_legal(#ram32x1s, spec, geom) == #ok && geom.depth <= 64 {
+        c_32 = k7_cost_ram32x1s(geom, spec);
+        if c_32.score <= c_ff.score { c_32 } else { c_ff }
+    } else { c_ff };
+    if check_prim_legal(#ram64m, spec, geom) == #ok && geom.depth <= 256 {
+        c_64 = k7_cost_ram64m(geom, spec);
+        if c_64.score < c1.score { c_64 } else { c1 }
+    } else { c1 }
+}
+
+/// Chooses the optimal Kintex-7 memory primitive automatically from ZIR geometry and port schedule.
+local select_auto_cost(geom: ZirWidthInfo, spec: ZirArraySpec) -> K7TileCost {
+    if spec.async_reset { k7_cost_ff_bank(geom, spec) } else if spec.pattern == #shiftReg
+        && check_prim_legal(#srlc32e, spec, geom) == #ok
+        && geom.depth <= K7_SRL_MAX_DEPTH
+        && (spec.async_read || geom.total_bits <= 4096) {
+        k7_cost_srlc32e(geom, spec)
+    } else if geom.total_bits <= K7_FF_MAX_BITS && spec.pattern != #shiftReg {
+        k7_cost_ff_bank(geom, spec)
+    } else if spec.async_read || check_prim_legal(#ramb18e1, spec, geom) != #ok {
+        select_best_dist_or_ff(geom, spec)
+    } else {
+        c_b18 = k7_cost_bram(geom, spec, false);
+        c_b36 = k7_cost_bram(geom, spec, true);
+        c_bram = if c_b18.bram18_equiv < c_b36.bram18_equiv { c_b18 } else { c_b36 };
+        small_dist = geom.total_bits <= K7_LUTRAM_MAX_BITS
+            && geom.depth <= 128
+            && spec.write_ports <= 1
+            && !spec.use_byte_we
+            && !spec.use_out_reg;
+        if small_dist {
+            c_dist = select_best_dist_or_ff(geom, spec);
+            if c_dist.prim != #ffBank && c_dist.score < c_bram.score { c_dist } else { c_bram }
+        } else { c_bram }
+    }
+}
+
+/// Returns the canonical `prjxray-db` FASM primitive feature tag for a chosen Kintex-7 primitive.
+local fasm_prim_tag_for(prim: K7MemPrim) -> Utf8String = match prim {
+    #ffBank -> "SLICE.AFF.IN_USE",
+    #srlc32e -> "SLICEM.ALUT.SRL",
+    #ram32x1s -> "SLICEM.ALUT.RAM",
+    #ram64m -> "SLICEM.RAM64M.IN_USE",
+    #ramb18e1 -> "RAMB18_Y0.IN_USE",
+    #ramb36e1 -> "RAMB36_Y0.IN_USE",
+};
+
+/// Returns the UG473 `WRITE_MODE` FASM suffix string.
+local fasm_write_mode_str(m: K7WriteMode) -> Utf8String = match m {
+    #writeFirst -> "WRITE_FIRST",
+    #readFirst -> "READ_FIRST",
+    #noChange -> "NO_CHANGE",
+};
+
+/// Computes storage utilization percentage x100 for the mapped primitive tiling.
+local compute_util_pct_x100(geom: ZirWidthInfo, cost: K7TileCost) -> int {
+    cap = match cost.prim {
+        #ffBank -> cost.prim_count,
+        #srlc32e -> cost.prim_count * 32,
+        #ram32x1s -> cost.prim_count * 32,
+        #ram64m -> cost.prim_count * 64,
+        #ramb18e1 -> cost.prim_count * K7_BRAM18_BITS,
+        #ramb36e1 -> cost.prim_count * K7_BRAM36_BITS,
+    };
+    if cap <= 0 { 0 } else { k7_min_i(10000, geom.total_bits * 10000 / cap) }
+}
+
+/// Maps a static ZIR bounded-array/tensor [ZirArraySpec] to an optimal Kintex-7 [K7MemPlan].
+k7_map_zir_memory(spec: ZirArraySpec) -> K7MemPlan | K7MemErr {
+    g_res = k7_validate_spec(spec);
+    match g_res {
+        (e is K7MemErr) -> e,
+        (geom is ZirWidthInfo) -> {
+            cost_res: K7TileCost | K7MemErr = match spec.force_prim {
+                #auto -> select_auto_cost(geom, spec),
+                (p is K7MemPrim) -> {
+                    match check_prim_legal(p, spec, geom) {
+                        (le is K7MemErr) -> le,
+                        #ok -> eval_prim_cost(p, geom, spec),
+                    }
+                },
+            };
+            match cost_res {
+                (ce is K7MemErr) -> ce,
+                (chosen is K7TileCost) -> {
+                    b36_cap = k7_part_bram36_cap(spec.part);
+                    sm_cap = k7_part_slicem_cap(spec.part);
+                    if chosen.bram36_count > b36_cap || chosen.slicem_count > sm_cap { #exceedsDevice } else {
+                        lanes = if spec.use_byte_we { k7_ceil_div(geom.bit_width, spec.byte_width) } else {
+                            1
+                        };
+                        cas64k = chosen.prim == #ramb36e1
+                            && chosen.native_depth == 32768
+                            && chosen.native_width == 1
+                            && chosen.depth_tiles == 2;
+                        tag = fasm_prim_tag_for(chosen.prim);
+                        cfg_s = tag
+                            ++ " D="
+                            ++ k7_int_to_str(geom.depth)
+                            ++ " W="
+                            ++ k7_int_to_str(geom.bit_width)
+                            ++ " T="
+                            ++ k7_int_to_str(chosen.depth_tiles)
+                            ++ "x"
+                            ++ k7_int_to_str(chosen.width_tiles)
+                            ++ " LAT="
+                            ++ k7_int_to_str(chosen.read_latency);
+                        K7MemPlan(
+                            spec:,
+                            geom:,
+                            chosen:,
+                            we_lanes: lanes,
+                            hw_cascade_64kx1: cas64k,
+                            util_pct_x100: compute_util_pct_x100(geom, chosen),
+                            fasm_prim_tag: tag,
+                            fasm_config_summary: cfg_s,
+                        )
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Emits direct `prjxray-db` FASM feature lines for the mapped memory tile (zero Verilog round-trip).
+k7_emit_fasm_lines(plan: K7MemPlan, tile_prefix: Utf8String) -> [Utf8String] {
+    c = plan.chosen;
+    sp = plan.spec;
+    p = tile_prefix ++ ".";
+    if c.prim == #ramb18e1 || c.prim == #ramb36e1 {
+        wm_a = fasm_write_mode_str(sp.write_mode_a);
+        wm_b = fasm_write_mode_str(sp.write_mode_b);
+        base = [
+            p ++ plan.fasm_prim_tag,
+            p ++ "READ_WIDTH_A_" ++ k7_int_to_str(c.native_width),
+            p ++ "WRITE_WIDTH_A_" ++ k7_int_to_str(c.native_width),
+            p ++ "WRITE_MODE_A_" ++ wm_a,
+            p ++ "WRITE_MODE_B_" ++ wm_b,
+        ];
+        with_reg = if sp.use_out_reg { base.push(p ++ "DOA_REG").push(p ++ "DOB_REG") } else { base };
+        if plan.hw_cascade_64kx1 {
+            with_reg.push(p ++ "RAM_EXTENSION_A_LOWER").push(p ++ "RAM_EXTENSION_A_UPPER")
+        } else { with_reg }
+    } else if c.prim == #srlc32e {
+        [p ++ "SLICEM.ALUT.SRL", p ++ "SLICEM.WA7USED", p ++ "SLICEM.WA8USED"]
+    } else if c.prim == #ram32x1s { [p ++ "SLICEM.ALUT.RAM", p ++ "SLICEM.WEMUX.CE"] } else if c.prim
+        == #ram64m {
+        [p ++ "SLICEM.ALUT.RAM", p ++ "SLICEM.BLUT.RAM", p ++ "SLICEM.CLUT.RAM", p ++ "SLICEM.DLUT.RAM"]
+    } else { [p ++ "SLICE.AFF.IN_USE", p ++ "SLICE.SRUSEDMUX"] }
+}
+
+/// Applies masked byte/lane write merge onto `old_word` using `new_word` and `we_mask`.
+local apply_we_merge(
+    old_word: int,
+    new_word: int,
+    we_mask: int,
+    width: int,
+    byte_width: int,
+    we_lanes: int,
+) -> int {
+    wmask = k7_mask_bits(width);
+    o_cl = bitAnd(old_word, wmask);
+    n_cl = bitAnd(new_word, wmask);
+    if we_mask == 0 { o_cl } else if we_lanes <= 1 {
+        if bitAnd(we_mask, 1) != 0 { n_cl } else { o_cl }
+    } else {
+        loop b {
+            initial .acc = o_cl;
+            while b < we_lanes;
+            bit_lo = b * byte_width;
+            lane_w = k7_min_i(byte_width, width - bit_lo);
+            lmask = shl(k7_mask_bits(lane_w), bit_lo);
+            en = bitAnd(shr(we_mask, b), 1) != 0;
+            acc' = if en { bitOr(bitAnd(acc, bitXor(wmask, lmask)), bitAnd(n_cl, lmask)) } else { acc };
+        }.acc
+    }
+}
+
+/// Initializes a zero-filled cycle-accurate [K7MemSimState] from a validated [K7MemPlan].
+k7_sim_init(plan: K7MemPlan) -> K7MemSimState | K7MemErr {
+    g = plan.geom;
+    if g.depth > K7_SIM_MAX_DEPTH || g.bit_width > K7_SIM_MAX_BITS { #simLimitExceeded } else {
+        mem = loop i {
+            initial .arr: [int] = [];
+            while i < g.depth;
+            arr*.push(0);
+        }.arr;
+        K7MemSimState(
+            plan:,
+            mem:,
+            latch_a: 0,
+            latch_b: 0,
+            oreg_a: 0,
+            oreg_b: 0,
+            cycle: 0,
+            read_ops: 0,
+            write_ops: 0,
+            collisions: 0,
+        )
+    }
+}
+
+/// Validates cycle request addresses and write-enable masks against the mapped memory bounds.
+local validate_cycle_req(st: K7MemSimState, req: K7CycleReq) -> #ok | K7MemErr {
+    depth = st.plan.geom.depth;
+    max_we = shl(1, st.plan.we_lanes) - 1;
+    a_bad = req.en_a && (req.addr_a < 0 || req.addr_a >= depth);
+    b_bad = req.en_b && (req.addr_b < 0 || req.addr_b >= depth);
+    we_a_bad = req.en_a && (req.we_a < 0 || req.we_a > max_we);
+    we_b_bad = req.en_b && (req.we_b < 0 || req.we_b > max_we);
+    sdp_wb = st.plan.spec.port_sched == #simpleDualPort && req.en_b && req.we_b != 0;
+    if a_bad || b_bad { #addrOutOfRange } else if we_a_bad || we_b_bad || sdp_wb { #invalidWeMask } else {
+        #ok
+    }
+}
+
+/// Combinational / registered output peek without advancing the clock.
+k7_sim_peek_async(st: K7MemSimState, addr_a: int, addr_b: int) -> K7CycleOut | K7MemErr {
+    depth = st.plan.geom.depth;
+    if addr_a < 0 || addr_a >= depth || addr_b < 0 || addr_b >= depth { #addrOutOfRange } else {
+        prim = st.plan.chosen.prim;
+        if prim == #ramb18e1 || prim == #ramb36e1 {
+            da = if st.plan.spec.use_out_reg { st.oreg_a } else { st.latch_a };
+            db = if st.plan.spec.use_out_reg { st.oreg_b } else { st.latch_b };
+            K7CycleOut(dout_a: da, dout_b: db, q31: 0, collision: #none, cycle: st.cycle)
+        } else if prim == #srlc32e {
+            q31_idx = k7_min_i(31, depth - 1);
+            K7CycleOut(
+                dout_a: st.mem[addr_a],
+                dout_b: st.mem[q31_idx],
+                q31: st.mem[q31_idx],
+                collision: #none,
+                cycle: st.cycle,
+            )
+        } else {
+            K7CycleOut(
+                dout_a: st.mem[addr_a],
+                dout_b: st.mem[addr_b],
+                q31: 0,
+                collision: #none,
+                cycle: st.cycle,
+            )
+        }
+    }
+}
+
+/// Advances an `SRLC32E` shift-register cascade by one rising clock edge.
+local step_srlc32e(st: K7MemSimState, req: K7CycleReq) -> K7SimStepResult {
+    g = st.plan.geom;
+    wmask = k7_mask_bits(g.bit_width);
+    shift_en = req.en_a && req.we_a != 0;
+    next_mem = if shift_en {
+        loop i {
+            initial .arr: [int] = [];
+            while i < g.depth;
+            v = if i == 0 { bitAnd(req.din_a, wmask) } else { st.mem[i - 1] };
+            arr*.push(v);
+        }.arr
+    } else { st.mem };
+    tap_idx = if req.en_a { req.addr_a } else { 0 };
+    q31_idx = k7_min_i(31, g.depth - 1);
+    da = next_mem[tap_idx];
+    q31_v = next_mem[q31_idx];
+    nst = K7MemSimState(
+        plan: st.plan,
+        mem: next_mem,
+        latch_a: da,
+        latch_b: q31_v,
+        oreg_a: da,
+        oreg_b: q31_v,
+        cycle: st.cycle + 1,
+        read_ops: st.read_ops + if req.en_a { 1 } else { 0 },
+        write_ops: st.write_ops + if shift_en { 1 } else { 0 },
+        collisions: st.collisions,
+    );
+    K7SimStepResult(
+        state: nst,
+        out: K7CycleOut(dout_a: da, dout_b: q31_v, q31: q31_v, collision: #none, cycle: nst.cycle),
+    )
+}
+
+/// Computes next BRAM output latch value for one port under UG473 write-mode semantics.
+local bram_port_latch(
+    en: bool,
+    we: bool,
+    mode: K7WriteMode,
+    old_val: int,
+    new_val: int,
+    prev_latch: int,
+) -> int {
+    if !en { prev_latch } else if !we { old_val } else {
+        match mode { #writeFirst -> new_val, #readFirst -> old_val, #noChange -> prev_latch }
+    }
+}
+
+/// Advances FF bank, LUTRAM (`RAM32X1S`/`RAM64M`), or BRAM (`RAMB18E1`/`RAMB36E1`) by one rising clock edge.
+local step_ram_or_ff(st: K7MemSimState, req: K7CycleReq) -> K7SimStepResult {
+    sp = st.plan.spec;
+    g = st.plan.geom;
+    bw = if sp.use_byte_we { sp.byte_width } else { g.bit_width };
+    wa = req.en_a && req.we_a != 0;
+    wb = req.en_b && req.we_b != 0;
+    same_addr = req.en_a && req.en_b && req.addr_a == req.addr_b;
+    coll: K7Collision = if !same_addr { #none } else if wa && wb && bitAnd(req.we_a, req.we_b) != 0 {
+        #writeWrite
+    } else if wa || wb { #readWrite } else { #none };
+    old_a = if req.en_a { st.mem[req.addr_a] } else { 0 };
+    wr_a = if wa { apply_we_merge(old_a, req.din_a, req.we_a, g.bit_width, bw, st.plan.we_lanes) } else {
+        old_a
+    };
+    m1 = if wa { st.mem.set(req.addr_a, wr_a) } else { st.mem };
+    old_b_pre = if req.en_b { st.mem[req.addr_b] } else { 0 };
+    old_b_cur = if req.en_b { m1[req.addr_b] } else { 0 };
+    wr_b = if wb { apply_we_merge(old_b_cur, req.din_b, req.we_b, g.bit_width, bw, st.plan.we_lanes) } else {
+        old_b_cur
+    };
+    m2 = if wb { m1.set(req.addr_b, wr_b) } else { m1 };
+    is_bram = st.plan.chosen.prim == #ramb18e1 || st.plan.chosen.prim == #ramb36e1;
+    la = if is_bram {
+        if req.srst { 0 } else { bram_port_latch(req.en_a, wa, sp.write_mode_a, old_a, wr_a, st.latch_a) }
+    } else if req.en_a { m2[req.addr_a] } else { st.latch_a };
+    lb = if is_bram {
+        if req.srst { 0 } else { bram_port_latch(req.en_b, wb, sp.write_mode_b, old_b_pre, wr_b, st.latch_b) }
+    } else if req.en_b { m2[req.addr_b] } else { st.latch_b };
+    oa = if is_bram && sp.use_out_reg { if req.srst { 0 } else { st.latch_a } } else { la };
+    ob = if is_bram && sp.use_out_reg { if req.srst { 0 } else { st.latch_b } } else { lb };
+    nst = K7MemSimState(
+        plan: st.plan,
+        mem: m2,
+        latch_a: la,
+        latch_b: lb,
+        oreg_a: oa,
+        oreg_b: ob,
+        cycle: st.cycle + 1,
+        read_ops: st.read_ops + if req.en_a && !wa { 1 } else { 0 } + if req.en_b && !wb { 1 } else { 0 },
+        write_ops: st.write_ops + if wa { 1 } else { 0 } + if wb { 1 } else { 0 },
+        collisions: st.collisions + if coll != #none { 1 } else { 0 },
+    );
+    K7SimStepResult(
+        state: nst,
+        out: K7CycleOut(dout_a: oa, dout_b: ob, q31: 0, collision: coll, cycle: nst.cycle),
+    )
+}
+
+/// Advances any mapped Kintex-7 memory simulator state by one exact clock cycle.
+k7_sim_step(st: K7MemSimState, req: K7CycleReq) -> K7SimStepResult | K7MemErr {
+    match validate_cycle_req(st, req) {
+        (e is K7MemErr) -> e,
+        #ok -> {
+            if st.plan.chosen.prim == #srlc32e { step_srlc32e(st, req) } else { step_ram_or_ff(st, req) }
+        },
+    }
+}
+
+/// Computes a deterministic 60-bit FNV-1a digest over storage, output registers, and cycle counters.
+k7_sim_digest(st: K7MemSimState) -> int {
+    h0 = loop i {
+        initial .h = 1469598103934665603;
+        while i < st.mem.len;
+        h' = k7_hash_mix(h, st.mem[i]);
+    }.h;
+    h1 = k7_hash_mix(k7_hash_mix(h0, st.latch_a), st.latch_b);
+    h2 = k7_hash_mix(k7_hash_mix(h1, st.oreg_a), st.oreg_b);
+    k7_hash_mix(k7_hash_mix(k7_hash_mix(h2, st.cycle), st.write_ops), st.collisions)
+}
