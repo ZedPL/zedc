@@ -1,0 +1,495 @@
+//! Unified single-pass verified post-RA x86-64 optimizer (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Composes in ONE bounded, deterministic pipeline over an encoded/decoded `X64Inst` stream: (a) `O(N)`
+//! peephole fusion (`x64_fast_peephole_fusion`) + branchless `cmovcc` & `lea` strength reduction, (b)
+//! tail-call frame reuse (`x64_tailcall_frame_reuse`: self-loop & sibling TCO strictly with zero pending
+//! Perceus drops), (c) compact re-encoding (`encode_stream_relaxed` + `mop_compact_imm_inst`) + mandatory
+//! `verify_machine_code` gate with fail-closed rollback, and (d) strict `@cryptosafe` byte-for-byte bypass.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import decode.{decode_stream};
+import encode.{encode_inst_into, encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, inst_mem, inst_ri, mk_inst};
+import mop_checks.{decode_with_pcs};
+import mop_lower.{mop_compact_imm_inst, mop_inst_liveness};
+import mop_verify.{verify_machine_code};
+import x64_fast_peephole_fusion.{x64_fast_peephole_fuse_ops};
+import x64_sib_peep_core.{SibDecMeta, sib_build_dec_meta};
+import x64_tailcall_frame_reuse.{TcoPlan, tco_emit_self_tailcall, tco_emit_sibling_tailcall};
+import x64_tailcall_frame_reuse.{tco_verify_drop_before_jmp};
+
+local CALLEE_M = 61496;
+
+local MAX_LOOK = 8;
+
+local I32_MIN_V = -2147483648;
+
+/// Configuration for the unified post-RA optimizer (ISA gating, `@cryptosafe`, and TCO drop guards).
+struct SubcPostRaConfig {
+    host_features: int,
+    cryptosafe: bool,
+    secret_gpr: int,
+    secret_xmm: int,
+    pending_post_drops: int,
+    self_call_reloc_off: int,
+}
+
+/// Exact metrics report for one bounded post-RA optimization run.
+struct SubcPostRaMetrics {
+    orig_insts: int,
+    opt_insts: int,
+    orig_bytes: int,
+    opt_bytes: int,
+    peep_rewrites: int,
+    cmov_fused: int,
+    lea_reduced: int,
+    tco_applied: int,
+    short_rel8_emitted: int,
+    cryptosafe_bypassed: bool,
+    rolled_back: bool,
+    verified_ok: bool,
+}
+
+/// Output of the unified single-pass verified post-RA optimizer.
+struct SubcPostRaResult { code: [int], reloc_offs: [int], metrics: SubcPostRaMetrics, changed: bool }
+
+local struct TcoSt { o: [X64Inst], kp: [int], hr: [int], bt: [int], rj: [int], ri: [int], dr: [int], ap: int }
+
+local struct EpM { ok: bool, fb: int, ps: [int], bp: bool, ep: [int], ri: int }
+
+/// Returns a standard non-`@cryptosafe` [SubcPostRaConfig] with zero pending Perceus drops.
+subc_post_ra_cfg_default(hf: int) -> SubcPostRaConfig = SubcPostRaConfig(
+    host_features: hf,
+    cryptosafe: false,
+    secret_gpr: 0,
+    secret_xmm: 0,
+    pending_post_drops: 0,
+    self_call_reloc_off: -1,
+);
+
+/// Builds a [SubcPostRaConfig] from a [TcoPlan], propagating pending Perceus drops and `@cryptosafe`.
+subc_post_ra_cfg_from_tco(p: TcoPlan, hf: int, s_off: int) -> SubcPostRaConfig = subc_post_ra_cfg_default(
+    hf,
+) with {
+    cryptosafe = p.cryptosafe_preserved,
+    pending_post_drops = p.rejected_post_drop + (if p.valid_ir then 0 else 1),
+    self_call_reloc_off = s_off,
+};
+
+local mk_m(
+    sz: (int, int, int, int),
+    ct: (int, int, int, int, int),
+    fl: (bool, bool, bool),
+) -> SubcPostRaMetrics {
+    (oi, ni, ob, nb) = sz;
+    (pr, cm, lr, ta, r8) = ct;
+    (cs, rbk, vok) = fl;
+    SubcPostRaMetrics(
+        orig_insts: oi,
+        opt_insts: ni,
+        orig_bytes: ob,
+        opt_bytes: nb,
+        peep_rewrites: pr,
+        cmov_fused: cm,
+        lea_reduced: lr,
+        tco_applied: ta,
+        short_rel8_emitted: r8,
+        cryptosafe_bypassed: cs,
+        rolled_back: rbk,
+        verified_ok: vok,
+    )
+}
+
+/// Returns a zero-initialized [SubcPostRaMetrics] record.
+subc_post_ra_metrics_zero() -> SubcPostRaMetrics = mk_m((0, 0, 0, 0), (0, 0, 0, 0, 0), (false, false, false));
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local ef(it: [int], hr: [int], j: int, n: int) -> bool = j < n && gi(it, j, 0) == 0 && gi(hr, j, 0) == 0;
+
+local next_live(kp: [int], st: int) -> int = loop {
+    initial .i = st + 1;
+    while i < kp.len && gi(kp, i, 0) == 0;
+    i' = i + 1;
+}.i;
+
+local beq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local live_tgts(ins: [X64Inst], kp: [int], hr: [int], bt: [int]) -> ([int], [int]) {
+    n = ins.len;
+    nk = loop j {
+        initial .a = fill_ints(n + 1, n);
+        initial .c = n;
+        while j < n;
+        c1 = if gi(kp, n - 1 - j, 0) != 0 then n - 1 - j else c;
+        (a', c') = (si(a, n - 1 - j, c1), c1);
+    }.a;
+    r = loop k {
+        initial .nb = bt;
+        initial .it = fill_ints(n + 1, 0);
+        while k < n;
+        t = gi(bt, k, -1);
+        if gi(kp, k, 0) != 0 && gi(hr, k, 0) == 0 && t >= 0 && t < n {
+            t2 = gi(nk, t, n);
+            (nb', it') = (si(nb, k, t2), si(it, t2, 1));
+        };
+    };
+    (r.nb, r.it)
+}
+
+/// Bounded lookahead: `r < 0` checks RFLAGS dead from [st]; `r >= 0` checks non-FP GPR [r] dead from [st].
+local look_dead(ins: [X64Inst], kp: [int], hr: [int], bt: [int], st: int, r: int) -> bool = !(r >= 0
+    && is_fp(r))
+    && loop {
+        initial .s = 0;
+        initial .j = st;
+        initial .dn = false;
+        initial .ok = false;
+        while s < MAX_LOOK && !dn && j < ins.len;
+        if gi(kp, j, 0) == 0 || ins[j].op == OP[#vfmadd213sd] || ins[j].op == OP[#vxorpd] {
+            j' = j + 1;
+        } else {
+            b = if r >= 0 && r <= 15 then shl(1, r) else 0;
+            (ci, rj, op, t) = (ins[j], gi(hr, j, 0) != 0, ins[j].op, gi(bt, j, -1));
+            (rg, wg, _, _, rf, wf, dk) = mop_inst_liveness(ci, rj, false);
+            pt = op >= OP[#shl_cl] && op <= OP[#shr_ri] || op == OP[#imul_rr];
+            kl = op == OP[#ret] || op == OP[#ud2] || op == OP[#call_rel32] || op == OP[#call_reg];
+            stp = is_br(op) || op == OP[#jmp_reg] || op == OP[#setcc] || op == OP[#cmovcc] || dk == 4;
+            hop = r < 0 && op == OP[#jmp_rel32] && !rj && t >= 0 && t < ins.len;
+            cok = (r == REG[#r10] || r == REG[#r11]) && !(op == OP[#call_reg] && ci.src == r);
+            rok = bitAnd(CALLEE_M, b) == 0 && r != REG[#rax] && r != REG[#rdx];
+            bad = is_br(op) || op == OP[#jmp_reg] || dk == 4 || bitAnd(rg, b) != 0;
+            fr = if kl then (true, true) else if stp || rf != 0 then (false, true) else if wf != 0
+                && !pt then (true, true) else (ok, dn);
+            gr = if op == OP[#ud2] then (true, true) else if op == OP[#ret] then (rok, true) else if op
+                == OP[#call_rel32]
+                || op == OP[#call_reg] then (cok, true) else if bad then (false, true) else if bitAnd(wg, b)
+                != 0 then (true, true) else (ok, dn);
+            (ok', dn') = if hop then (ok, false) else if r < 0 then fr else gr;
+            (s', j') = (s + 1, if hop then t else j + 1);
+        };
+    }.ok;
+
+// --- Stage (a2): Single-Pass Branchless CMOV & LEA Strength Reduction ---
+
+local try_lea(ins: [X64Inst], kp: [int], hr: [int], bt: [int], k: int, k1: int) -> (bool, X64Inst, bool) {
+    (c0, c1, nop) = (ins[k], ins[k1], mk_inst(OP[#nop], 0, 0, 0, 0, 0, 0, 0));
+    mc = c0.op == OP[#mov_ri32] || c0.op == OP[#movabs] || c0.op == OP[#mov_eax_imm32];
+    im = mc && c1.op == OP[#imul_rr] && !is_fp(c1.dst) && !is_fp(c1.src);
+    mv = c0.op == OP[#mov_rr] && c0.dst != c0.src && !is_fp(c0.dst) && !is_fp(c0.src);
+    if !im && !mv || !look_dead(ins, kp, hr, bt, k1 + 1, -1) { (false, nop, false) } else if im {
+        rt = if c0.op == OP[#mov_eax_imm32] then REG[#rax] else c0.dst;
+        same = rt == c1.src && rt != c1.dst;
+        okm = !is_fp(rt) && (rt == c1.dst && rt != c1.src || same && look_dead(ins, kp, hr, bt, k1 + 1, rt));
+        (x, v) = (if same then c1.dst else c1.src, c0.imm);
+        sc = if v == 2 then 0 else if v == 3 then 1 else if v == 5 then 2 else if v == 9 then 3 else -1;
+        sh = if !same then 0 else if v == 4 then 2 else if v == 8 then 3 else if v == 16 then 4 else if v
+            == 32 then 5 else if v == 64 then 6 else 0;
+        ls = mk_inst(EXT_OP[#lea_sib], c1.dst, x, x, sc, 0, 0, 0);
+        ni = if sc >= 0 then ls else inst_ri(OP[#shl_ri], c1.dst, sh);
+        if okm && (sc >= 0 || sh > 0) then (true, ni, false) else (false, nop, false)
+    } else {
+        dp = if c1.op == OP[#add_ri] then c1.imm else 0 - c1.imm;
+        ai = (c1.op == OP[#add_ri] || c1.op == OP[#sub_ri] && c1.imm != I32_MIN_V) && c1.dst == c0.dst;
+        ar = c1.op == OP[#add_rr] && c1.dst == c0.dst && c1.src != c0.dst && !is_fp(c1.src);
+        ls2 = mk_inst(EXT_OP[#lea_sib], c0.dst, c0.src, c1.src, 0, 0, 0, 0);
+        ni = if ai then inst_mem(OP[#lea_mem], c0.dst, c0.src, dp) else ls2;
+        if ai && dp != 0 && fits_i32(dp) || ar then (true, ni, true) else (false, nop, false)
+    }
+}
+
+local pass_cmov_lea(ins: [X64Inst], k0: [int], hr: [int], it: [int], bt: [int]) -> (
+    [X64Inst],
+    [int],
+    [int],
+    int,
+    int,
+) {
+    n = ins.len;
+    r = loop {
+        initial k = 0;
+        initial .oo = ins;
+        initial .kp = k0;
+        initial .nb = bt;
+        initial .cm = 0;
+        initial .lr = 0;
+        while k < n;
+        k1 = if gi(kp, k, 0) != 0 && gi(hr, k, 0) == 0 then next_live(kp, k) else n;
+        if !ef(it, hr, k1, n) {
+            k' = k + 1;
+        } else {
+            (c0, c1, k2) = (oo[k], oo[k1], next_live(kp, k1));
+            jok = k2 < n && c0.op == OP[#jcc_rel32] && c0.cc >= 0 && c0.cc <= 15 && gi(nb, k, -1) == k2;
+            mok = c1.op == OP[#mov_rr] && !is_fp(c1.dst) && !is_fp(c1.src) && c1.dst != c1.src;
+            (lok, lni, ak) = if jok && mok then (false, c0, false) else try_lea(oo, kp, hr, nb, k, k1);
+            if jok && mok {
+                cmv = mk_inst(OP[#cmovcc], c1.dst, c1.src, 0, 0, bitXor(c0.cc, 1), 0, 0);
+                (oo', kp', nb', cm', k') = (si_x(oo, k, cmv), si(kp, k1, 0), si(nb, k, -1), cm + 1, k1 + 1);
+            } else if lok {
+                oo1 = if ak then si_x(oo, k, lni) else si_x(oo, k1, lni);
+                (oo', kp', lr', k') = (oo1, si(kp, if ak then k1 else k, 0), lr + 1, k1 + 1);
+            } else {
+                k' = k + 1;
+            };
+        };
+    };
+    (r.oo, r.kp, r.nb, r.cm, r.lr)
+}
+
+// --- Stage (b): Tail-Call Frame Reuse (`x64_tailcall_frame_reuse`) ---
+
+local find_loop_entry(ins: [X64Inst], kp: [int]) -> int {
+    p = loop {
+        initial .i = 0;
+        while i < ins.len
+            && (gi(kp, i, 0) == 0
+                || ins[i].op == OP[#push_r]
+                || ins[i].op == OP[#mov_rr] && ins[i].dst == REG[#rbp] && ins[i].src == REG[#rsp]
+                || ins[i].op == OP[#sub_ri] && ins[i].dst == REG[#rsp]);
+        i' = i + 1;
+    }.i;
+    bad = p >= ins.len || gi(kp, p, 0) == 0 || ins[p].op == OP[#ret] || ins[p].op == OP[#jmp_reg];
+    if bad || ins[p].op == OP[#ud2] then -1 else p
+}
+
+local match_ep(ins: [X64Inst], kp: [int], hr: [int], it: [int], k: int) -> EpM {
+    (n, j0) = (ins.len, next_live(kp, k));
+    a0 = ef(it, hr, j0, n) && ins[j0].op == OP[#add_ri] && ins[j0].dst == REG[#rsp];
+    oka = a0 && ins[j0].imm > 0 && bitAnd(ins[j0].imm, 7) == 0 && fits_i32(ins[j0].imm);
+    pp = loop {
+        initial .j = if oka then next_live(kp, j0) else j0;
+        initial .ps: [int] = [];
+        initial .ep = if oka then [j0] else [];
+        while ef(it, hr, j, n) && ins[j].op == OP[#pop_r] && !is_fp(ins[j].dst);
+        (ps', ep', j') = (ps.push(ins[j].dst), ep.push(j), next_live(kp, j));
+    };
+    j2 = pp.j;
+    okb = ef(it, hr, j2, n) && ins[j2].op == OP[#pop_r] && ins[j2].dst == REG[#rbp];
+    j3 = if okb then next_live(kp, j2) else j2;
+    okr = ef(it, hr, j3, n) && ins[j3].op == OP[#ret];
+    ep2 = if okb then pp.ep.push(j2) else pp.ep;
+    EpM(ok: okr, fb: if oka then ins[j0].imm else 0, ps: pp.ps, bp: okb, ep: ep2, ri: if okr then j3 else -1)
+}
+
+local splice_sib(st: TcoSt, k: int, ci: X64Inst, rx: int, e: EpM, ts: [X64Inst]) -> TcoSt {
+    (slots, isd) = ([k].concat(e.ep), ci.op == OP[#call_rel32]);
+    last = gi(slots, slots.len - 1, k);
+    w = loop i {
+        initial .oo = st.o;
+        initial .hr = st.hr;
+        initial .bt = st.bt;
+        while i + 1 < slots.len;
+        sl = gi(slots, i, k);
+        (oo', hr', bt') = (si_x(oo, sl, ts[i]), si(hr, sl, 0), si(bt, sl, -1));
+    };
+    j0 = ts[ts.len - 1];
+    ji = if isd then j0 with { disp = ci.disp } else j0;
+    st with {
+        o = si_x(w.oo, last, ji),
+        kp = si(st.kp, e.ri, 0),
+        hr = si(w.hr, last, if isd then 1 else 0),
+        bt = si(w.bt, last, -1),
+        rj = if isd then si(st.rj, last, 1) else st.rj,
+        ri = if isd && rx >= 0 then si(st.ri, rx, last) else st.ri,
+        ap = st.ap + 1,
+    }
+}
+
+local try_tco(st: TcoSt, it: [int], rl: [int], pcs: [int], cg: SubcPostRaConfig, le: int, k: int) -> (
+    TcoSt,
+    int,
+) {
+    (ci, live) = (st.o[k], gi(st.kp, k, 0) != 0);
+    isd = live && ci.op == OP[#call_rel32] && gi(st.hr, k, 0) != 0;
+    isi = live && ci.op == OP[#call_reg] && gi(st.hr, k, 0) == 0 && !is_fp(ci.src);
+    if !isd && !isi { (st, k + 1) } else {
+        rx = if !isd then -1 else loop r {
+            initial .h = -1;
+            while r < st.ri.len && h < 0;
+            ok = gi(st.ri, r, -1) == k && gi(rl, r, -1) == gi(pcs, k, -10) + 1;
+            h' = if ok then r else h;
+        }.h;
+        e = match_ep(st.o, st.kp, st.hr, it, k);
+        clob = loop i {
+            initial .h = false;
+            while i < e.ps.len && !h;
+            h' = gi(e.ps, i, -1) == ci.src;
+        }.h;
+        safe = e.ok && (if isd then rx >= 0 else !clob);
+        pd = cg.pending_post_drops;
+        if safe && isd && le >= 0 && le < k && cg.self_call_reloc_off == gi(rl, rx, -2) {
+            tr = tco_emit_self_tailcall([], [], [], 0, pd, false);
+            if !tco_verify_drop_before_jmp(tr) { (st, k + 1) } else {
+                kp1 = loop i {
+                    initial .a = si(st.kp, e.ri, 0);
+                    while i < e.ep.len;
+                    a' = si(a, gi(e.ep, i, 0), 0);
+                }.a;
+                ni = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0);
+                st1 = st with {
+                    o = si_x(st.o, k, ni),
+                    kp = kp1,
+                    hr = si(st.hr, k, 0),
+                    bt = si(st.bt, k, le),
+                    dr = si(st.dr, rx, 1),
+                    ap = st.ap + 1,
+                };
+                (st1, e.ri + 1)
+            }
+        } else if !safe { (st, k + 1) } else {
+            cs = for i in 0..<e.ps.len { gi(e.ps, e.ps.len - 1 - i, 0) };
+            tr = tco_emit_sibling_tailcall([], [], [], e.fb, cs, e.bp, if isi then ci.src else -1, pd, false);
+            ts = if tco_verify_drop_before_jmp(tr) then (decode_stream(tr.code)
+                else #decodeError -> @sentinel []) else [];
+            if ts.len == e.ep.len + 1 then (splice_sib(st, k, ci, rx, e, ts), e.ri + 1) else (st, k + 1)
+        }
+    }
+}
+
+// --- Stage (c): Compact Re-Encoding (`encode_stream_relaxed`) + Mandatory `verify_machine_code` ---
+
+local enc_subc(orig: [int], rels: [int], m: SibDecMeta, t: TcoSt) -> ([int], [int], int, bool) {
+    n = t.o.len;
+    pr = loop k {
+        initial .src = orig;
+        initial .ins = t.o;
+        initial .offs = m.ds.pcs;
+        initial .ends = m.ds.next_pcs;
+        initial .ok = true;
+        while ok && k < n;
+        if gi(t.kp, k, 0) != 0 {
+            ci = ins[k];
+            if gi(t.rj, k, 0) != 0 {
+                pos = src.len;
+                b1 = encode_inst_into(src, ci) else #invalidInst -> @sentinel [];
+                if b1.len == 0 {
+                    ok' = false;
+                } else {
+                    (src', offs', ends') = (b1, si(offs, k, pos), si(ends, k, b1.len));
+                };
+            } else if gi(t.hr, k, 0) == 0 && is_br(ci.op) {
+                ok' = gi(t.bt, k, -1) >= 0 && gi(t.bt, k, -1) < n;
+            } else if gi(t.hr, k, 0) == 0 && !is_fp(ci.dst) {
+                ins' = si_x(ins, k, mop_compact_imm_inst(ci, false));
+            };
+        };
+    };
+    if !pr.ok { ([], [], 0, false) } else {
+        (nb, no, eok) = encode_stream_relaxed(pr.src, pr.ins, t.kp, pr.offs, pr.ends, t.hr, t.bt);
+        if !eok { ([], [], 0, false) } else {
+            r8 = loop k {
+                initial .c = 0;
+                while k < n;
+                sh = gi(t.kp, k, 0) != 0 && gi(t.hr, k, 0) == 0 && is_br(pr.ins[k].op);
+                c' = c + (if sh && gi(no, k + 1, 0) - gi(no, k, 0) == 2 then 1 else 0);
+            }.c;
+            nrel = loop r {
+                initial .out: [int] = [];
+                while r < rels.len;
+                if gi(t.dr, r, 0) == 0 {
+                    fi = gi(t.ri, r, 0);
+                    d0 = gi(rels, r, 0) - gi(m.ds.pcs, fi, 0);
+                    out*.push(if gi(t.rj, fi, 0) != 0 then gi(no, fi, 0) + 1 else gi(no, fi, 0) + d0);
+                };
+            }.out;
+            (nb, nrel, r8, true)
+        }
+    }
+}
+
+local v_stat(c: [int], r: [int], hf: int, cs: bool, sg: int, sx: int) -> (bool, int) {
+    match verify_machine_code(c, r, hf, cs, sg, sx) {
+        (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> (false, 0),
+        rep -> (true, rep.inst_count),
+    }
+}
+
+local mk_unch(c: [int], r: [int], oi: int, fl: (bool, bool, bool)) -> SubcPostRaResult = SubcPostRaResult(
+    code: c,
+    reloc_offs: r,
+    metrics: mk_m((oi, oi, c.len, c.len), (0, 0, 0, 0, 0), fl),
+    changed: false,
+);
+
+local run_pipe(code: [int], rels: [int], m: SibDecMeta, cfg: SubcPostRaConfig) -> SubcPostRaResult {
+    n0 = m.ds.insts.len;
+    pr = x64_fast_peephole_fuse_ops(m.ds.insts, m.hr, m.it, m.bt, m.esc, m.hf, false);
+    (bt1, it1) = live_tgts(pr.ins, pr.keep, m.hr, pr.bt);
+    (i2, k2, bt2, cm_n, lea_n) = pass_cmov_lea(pr.ins, pr.keep, m.hr, it1, bt1);
+    (bt3, it3) = live_tgts(i2, k2, m.hr, bt2);
+    (z0, zr) = (fill_ints(n0, 0), fill_ints(rels.len, 0));
+    t0 = TcoSt(o: i2, kp: k2, hr: m.hr, bt: bt3, rj: z0, ri: m.ri, dr: zr, ap: 0);
+    tco = if cfg.pending_post_drops > 0 { t0 } else {
+        le = find_loop_entry(i2, k2);
+        loop {
+            initial k = 0;
+            initial .st = t0;
+            while k < n0;
+            (st', k') = try_tco(st, it3, rels, m.ds.pcs, cfg, le, k);
+        }.st
+    };
+    (bt4, _) = live_tgts(tco.o, tco.kp, tco.hr, tco.bt);
+    (nb, nr, r8, eok) = enc_subc(code, rels, m, tco with { bt = bt4 });
+    ps = pr.stats;
+    p1 = ps.self_alg_elim + ps.zero_xor_fold + ps.store_reload_elim;
+    pn = p1 + ps.jmp_next_elim + ps.branch_invert_fold + ps.cmp_zero_elided;
+    ch = eok && (!beq(nb, code) || !beq(nr, rels));
+    (v_opt, ic_opt) = if ch then v_stat(nb, nr, cfg.host_features, false, 0, 0) else (false, n0);
+    if ch && v_opt {
+        mt = mk_m((n0, ic_opt, code.len, nb.len), (pn, cm_n, lea_n, tco.ap, r8), (false, false, true));
+        SubcPostRaResult(code: nb, reloc_offs: nr, metrics: mt, changed: true)
+    } else {
+        (vo, _) = v_stat(code, rels, cfg.host_features, false, 0, 0);
+        mk_unch(code, rels, n0, (false, !eok || ch && !v_opt || !vo, vo))
+    }
+}
+
+/// Runs the single-pass verified post-RA optimizer with explicit [cfg] (peephole + cmov/lea + TCO + compact
+/// encode + mandatory `verify_machine_code` rollback gate; strict `@cryptosafe` bypass).
+x64_subc_post_ra_opt_cfg(code: [int], reloc_offs: [int], cfg: SubcPostRaConfig) -> SubcPostRaResult {
+    fail = mk_unch(code, reloc_offs, 0, (false, true, false));
+    if cfg.cryptosafe {
+        (vok, ic) = v_stat(code, reloc_offs, cfg.host_features, true, cfg.secret_gpr, cfg.secret_xmm);
+        mk_unch(code, reloc_offs, ic, (true, !vok, vok))
+    } else if code.len == 0 { fail } else {
+        match decode_with_pcs(code) {
+            #decodeError -> fail,
+            ds -> {
+                m = sib_build_dec_meta(code, reloc_offs, ds);
+                if !m.ok || ds.insts.len == 0 {
+                    mk_unch(code, reloc_offs, ds.insts.len, (false, true, false))
+                } else { run_pipe(code, reloc_offs, m, cfg) }
+            },
+        }
+    }
+}
+
+/// Runs the single-pass verified post-RA optimizer with default TCO settings on `(code, reloc_offs)`.
+x64_subc_post_ra_opt(c: [int], rels: [int], hf: int, cs: bool) -> SubcPostRaResult {
+    x64_subc_post_ra_opt_cfg(c, rels, subc_post_ra_cfg_default(hf) with { cryptosafe = cs })
+}
+
+/// Encodes a decoded `[X64Inst]` stream and runs [x64_subc_post_ra_opt_cfg], failing closed on invalid ops.
+x64_subc_post_ra_opt_insts(ins: [X64Inst], cfg: SubcPostRaConfig) -> SubcPostRaResult {
+    enc = loop k {
+        initial .buf: [int] = [];
+        initial .ok = ins.len > 0;
+        while ok && k < ins.len;
+        b1 = encode_inst_into(buf, ins[k]) else #invalidInst -> @sentinel [];
+        (buf', ok') = if b1.len == 0 then (buf, false) else (b1, ok);
+    };
+    if !enc.ok { mk_unch([], [], 0, (cfg.cryptosafe, true, false)) } else {
+        x64_subc_post_ra_opt_cfg(enc.buf, [], cfg)
+    }
+}
