@@ -1035,6 +1035,8 @@ def run_native_item(item):
         if tty_bridge_o:
             link_cmd.append(tty_bridge_o)
         link_cmd.extend([obj_path, "-o", bin_path])
+        if not is_macos_target and not is_windows_target:
+            link_cmd.extend(["-lpthread", "-ldl", "-lm"])
         p_link = run_with_timeout(link_cmd)
         if p_link.returncode in (124, 137):
             return (idx, "TIMEOUT", f"link exceeded {timeout_secs}s timeout")
@@ -1144,19 +1146,30 @@ for i, c in enumerate(classified):
             category_buckets.setdefault(bkey, []).append(c["rel"])
         else:
             status, _detail = outcomes[i]
-            if status == "PASS":
-                st["executed"] += 1
-                st["passed"] += 1
-            elif status == "EXPECTED_FAIL":
-                st["executed"] += 1
-                st["expected_fail"] += 1
-            elif status == "CHECKED_ONLY":
-                st["executed"] += 1
-            elif status == "SKIPPED_HELPER":
-                pass
+            if action == "check_only":
+                if status == "PASS":
+                    st["passed"] += 1
+                elif status == "EXPECTED_FAIL":
+                    st["expected_fail"] += 1
+                elif status == "SKIPPED_HELPER":
+                    pass
+                else:
+                    st["failed"] += 1
             else:
-                st["executed"] += 1
-                st["failed"] += 1
+                if status == "PASS":
+                    st["executed"] += 1
+                    st["passed"] += 1
+                elif status == "EXPECTED_FAIL":
+                    st["executed"] += 1
+                    st["expected_fail"] += 1
+                elif status == "CHECKED_ONLY":
+                    # Explicitly NOT counted as executed (only compiler-checked).
+                    pass
+                elif status == "SKIPPED_HELPER":
+                    pass
+                else:
+                    st["executed"] += 1
+                    st["failed"] += 1
 
 totals = {
     "packages": len(pkg_stats),
@@ -1250,9 +1263,11 @@ if len(failures) > 50:
 
 status_counts = collections.Counter(st for st, _ in outcomes.values())
 if action == "check_only":
+    checked_total = status_counts["PASS"] + status_counts["EXPECTED_FAIL"]
     print(
         f"CHECK_ONLY_SUMMARY: mode={mode_label} total={len(selected_indices)} "
-        f"discovered={totals['discovered']} pass={status_counts['PASS']} "
+        f"discovered={totals['discovered']} executed=0 checked_only={checked_total} "
+        f"pass={status_counts['PASS']} "
         f"expected_fail={status_counts['EXPECTED_FAIL']} "
         f"skipped={totals['skipped']} deferred={totals['deferred']} "
         f"unexpected_fail={status_counts['UNEXPECTED_FAIL']} "
@@ -1261,7 +1276,7 @@ if action == "check_only":
         f"missing_marker={status_counts['MISSING_REJECT_MARKER']} "
         f"timed_out={status_counts['TIMEOUT']}"
     )
-    if totals["executed"] <= 0:
+    if checked_total <= 0 and not failures:
         print("ERROR: fail-closed (Q2): --check-only verified 0 files", file=sys.stderr)
         sys.exit(1)
     if failures:
@@ -1274,7 +1289,8 @@ else:
     summary_tag = "RUN_RTG_SUMMARY" if action == "run_rtg" else "RUN_TESTS_SUMMARY"
     flag_label = "--run-rtg" if action == "run_rtg" else "--run-tests"
     print(
-        f"{summary_tag}: mode={mode_label} total={len(selected_indices)} "
+        f"{summary_tag}: mode={mode_label} strict_mode={1 if strict_run else 0} "
+        f"total={len(selected_indices)} "
         f"discovered={totals['discovered']} executed={totals['executed']} "
         f"passed={status_counts['PASS']} checked_only={status_counts['CHECKED_ONLY']} "
         f"expected_fail={status_counts['EXPECTED_FAIL']} skipped={totals['skipped']} "
@@ -1282,10 +1298,13 @@ else:
         f"timed_out={status_counts['TIMEOUT']}"
     )
     # Fail-closed Q2 non-zero executed count enforcement.
-    if totals["executed"] <= 0:
-        print(f"ERROR: fail-closed (Q2): {flag_label} executed 0 tests", file=sys.stderr)
+    if totals["executed"] + status_counts["CHECKED_ONLY"] <= 0:
+        print(f"ERROR: fail-closed (Q2): {flag_label} processed 0 tests", file=sys.stderr)
         sys.exit(1)
     queued_runnable = sum(1 for i in selected_indices if classified[i]["kind"] == "runnable_main")
+    if queued_runnable > 0 and totals["executed"] <= 0:
+        print(f"ERROR: fail-closed (Q2): runnable tests queued for {flag_label} but 0 executed", file=sys.stderr)
+        sys.exit(1)
     if queued_runnable > 0 and status_counts["PASS"] <= 0 and not failures:
         print(f"ERROR: fail-closed (Q2): runnable tests queued for {flag_label} but 0 passed", file=sys.stderr)
         sys.exit(1)
@@ -1894,6 +1913,19 @@ elif [ "\$cmd" = "emit-obj" ]; then
 #include <unistd.h>
 int64_t zed_main(int64_t m) { (void)m; sleep(5); return 0; }
 CEOF
+  elif grep -q 'STRICT_LEAK_FAIL' "\$src"; then
+    cat > "\$tmpc" <<'CEOF'
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+int64_t zed_main(int64_t m) {
+  (void)m;
+  const char *v1 = getenv("ZED_S1_VERIFY_LIVE_ZERO");
+  const char *v2 = getenv("ZED_RT_STRICT");
+  if (v1 && v2 && strcmp(v1, "1") == 0 && strcmp(v2, "1") == 0) return 9;
+  return 0;
+}
+CEOF
   else
     rc=0
     if grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
@@ -1925,12 +1957,23 @@ EOF
   "$cc_bin" -O2 -c "$mock_rt_c" -o "$TMP_DIR/mock_rt.o"
   "$cc_bin" -O2 -c "$mock_main_c" -o "$TMP_DIR/mock_main.o"
 
+  local rt_strict_leak="$TMP_DIR/rt_strict_leak.zed"
+  printf 'PortCaps = [];\n// STRICT_LEAK_FAIL\nmain() -> int = 0;\n' > "$rt_strict_leak"
+
   local run_ok_out=""
   run_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
   printf '%s\n' "$run_ok_out" | grep -q "checked only: $rt_nomain" || die "self-test failed: --run-tests did not report checked only for no-main file: $run_ok_out"
-  printf '%s\n' "$run_ok_out" | grep -q "passed=1 checked_only=1" || die "self-test failed: unexpected --run-tests summary: $run_ok_out"
+  printf '%s\n' "$run_ok_out" | grep -q "executed=1 passed=1 checked_only=1" || die "self-test failed: unexpected --run-tests summary (checked_only must not inflate executed): $run_ok_out"
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
     die "self-test failed: --run-tests did not fail closed on nonzero test exit code"
+  fi
+
+  # 7a. --check-only MUST report executed=0 and NEVER claim "Full pure-Zed test suite passed" (B11/T11).
+  local chk_only_out=""
+  chk_only_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --compiler "$mock_cc" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
+  printf '%s\n' "$chk_only_out" | grep -q "CHECK_ONLY_SUMMARY:.*executed=0 checked_only=2" || die "self-test failed: --check-only did not report honest executed=0 checked_only=2: $chk_only_out"
+  if printf '%s\n' "$chk_only_out" | grep -qi "Full pure-Zed test suite passed"; then
+    die "self-test failed: --check-only dishonestly reported Full pure-Zed test suite passed"
   fi
 
   # 7b. --run-rtg compiles current tree's rt_shim.c + main_shim.c, runs in parallel,
@@ -1938,7 +1981,17 @@ EOF
   local rtg_ok_out=""
   rtg_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --jobs 2 --timeout 30 --file "$rt_pass" --file "$rt_pass2" --file "$rt_nomain")"
   printf '%s\n' "$rtg_ok_out" | grep -q "checked only: $rt_nomain" || die "self-test failed: --run-rtg did not report checked only for no-main file: $rtg_ok_out"
-  printf '%s\n' "$rtg_ok_out" | grep -q "RUN_RTG_SUMMARY:.*passed=2 checked_only=1" || die "self-test failed: unexpected --run-rtg summary: $rtg_ok_out"
+  printf '%s\n' "$rtg_ok_out" | grep -q "RUN_RTG_SUMMARY:.*executed=2 passed=2 checked_only=1" || die "self-test failed: unexpected --run-rtg summary: $rtg_ok_out"
+
+  # 7c. --strict enforces ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 and fails closed on strict failure (B11/T11).
+  local strict_ok_out=""
+  strict_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --strict --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass")"
+  printf '%s\n' "$strict_ok_out" | grep -q "strict_mode=1.*executed=1 passed=1" || die "self-test failed: --strict summary missing strict_mode=1: $strict_ok_out"
+  local strict_fail_out=""
+  if strict_fail_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --strict --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_strict_leak" 2>&1)"; then
+    die "self-test failed: --run-tests --strict did not fail closed on strict-mode failure"
+  fi
+  printf '%s\n' "$strict_fail_out" | grep -q "STRICT_RUN_FAIL" || die "self-test failed: --strict failure missing STRICT_RUN_FAIL: $strict_fail_out"
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
     die "self-test failed: --run-rtg did not fail closed on nonzero test exit code"
   fi

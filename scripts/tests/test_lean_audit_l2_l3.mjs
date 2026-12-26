@@ -1,16 +1,20 @@
-// Behavioral regression suite for CLAUDE_AUDIT.md L2 & L3 (Zero-Trust Lean 4 Verification):
+// Behavioral regression suite for CLAUDE_AUDIT.md L2, L3 & T11 (Zero-Trust Lean 4 Verification):
 // Verifies that:
 //   1. The exact `macro_rules` `#eval` hijacking exploit from CLAUDE_AUDIT.md is REJECTED with
-//      non-zero exit code by `scripts/check_lean_proofs.sh` via the external `.olean` auditor
-//      (`scripts/lean_axiom_audit.lean`), independent of any stdout marker.
-//   2. Programmatic `opaque` and `debug.skipKernelTC` injections via `run_elab` are REJECTED.
-//   3. Bare unprefixed interpolated strings like `throwError "{"/-"}{"a"}"` hiding forbidden tokens
+//      non-zero exit code by the external `.olean` auditor (`scripts/lean_axiom_audit.lean`)
+//      when compiled directly, independent of any stdout marker or front-end token scan.
+//   2. Programmatic `opaque` injection via `run_elab` + `macro_rules` spoof is REJECTED by
+//      `scripts/lean_axiom_audit.lean`.
+//   3. Programmatic `debug.skipKernelTC` bypass via `run_elab` is REJECTED by `leanchecker`.
+//   3b. `scripts/check_lean_proofs.sh` explicitly refuses `import` upfront via `token-audit`
+//       (defense-in-depth before Lean compilation).
+//   4. Bare unprefixed interpolated strings like `throwError "{"/-"}{"a"}"` hiding forbidden tokens
 //      (including balanced `/-` ... `-/` pairs and combined plain/interp strings) are caught by
 //      `scripts/lean_audit_common.mjs token-audit`.
-//   4. `--no-strict-axioms` is refused in CI and prints a loud `WARNING: NOT A PROOF CHECK` locally.
-//   5. Real soundness proofs (`verify/lean/Arm64LoadStoreAliasSound.lean`,
+//   5. `--no-strict-axioms` is refused in CI and prints a loud `WARNING: NOT A PROOF CHECK` locally.
+//   6. Real soundness proofs (`verify/lean/Arm64LoadStoreAliasSound.lean`,
 //      `verify/lean/BeyondPerceusAliasingFreeInPlaceMapSound.lean`) PASS cleanly in default mode.
-//   6. L3 baseline lock and toolchain pin checks pass on valid files and fail closed on tampering.
+//   7. L3 baseline lock and toolchain pin checks pass on valid files and fail closed on tampering.
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -22,6 +26,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
 const checkScript = path.join(repoRoot, "scripts/check_lean_proofs.sh");
 const auditJs = path.join(repoRoot, "scripts/lean_audit_common.mjs");
+const axiomAuditLean = path.join(repoRoot, "scripts/lean_axiom_audit.lean");
 const elanBin = path.join(os.homedir(), ".elan", "bin");
 
 function buildEnv(overrides = {}) {
@@ -65,12 +70,48 @@ async function testCase(name, fn) {
 
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zed_lean_audit_l2_l3_"));
 
+async function getLeanLibdir() {
+  const res = await runCmd("lean", ["--print-libdir"]);
+  assert.equal(res.status, 0, `lean --print-libdir failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+async function compileToOlean(subName, sourceLines, leanLibdir) {
+  const subDir = path.join(tmpDir, subName);
+  await fs.mkdir(subDir, { recursive: true });
+  const leanFile = path.join(subDir, "ZedAudit.lean");
+  const oleanFile = path.join(subDir, "ZedAudit.olean");
+  await fs.writeFile(leanFile, sourceLines.join("\n"));
+  const res = await runCmd("lean", [
+    "--trust=0",
+    "-DwarningAsError=true",
+    "-R",
+    subDir,
+    "-o",
+    oleanFile,
+    leanFile,
+  ]);
+  assert.equal(
+    res.status,
+    0,
+    `expected exploit fixture ${subName} to compile to .olean for downstream audit test, got rc=${res.status}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`,
+  );
+  return {
+    subDir,
+    leanFile,
+    oleanFile,
+    leanPath: `${subDir}${path.delimiter}${leanLibdir}`,
+  };
+}
+
 try {
+  const leanLibdir = await getLeanLibdir();
+
   // 1. Exact CLAUDE_AUDIT.md L2 macro_rules #eval hijacking exploit MUST be rejected
-  await testCase("L2 exact macro_rules #eval hijack exploit is rejected by check_lean_proofs.sh", async () => {
-    const file = path.join(tmpDir, "macro_rules_exploit.lean");
-    await fs.writeFile(
-      file,
+  //    by the external .olean auditor (called directly past token-audit for defense-in-depth).
+  await testCase("L2 exact macro_rules #eval hijack exploit is rejected by external .olean axiom auditor", async () => {
+    const { leanPath } = await compileToOlean(
+      "case1_macro_rules",
       [
         "import Lean",
         "open Lean",
@@ -80,9 +121,12 @@ try {
         "macro_rules",
         '  | `(command| #eval $_e:term) => `(command| run_elab IO.println "AXIOM_AUDIT_OK checked=1")',
         "",
-      ].join("\n"),
+      ],
+      leanLibdir,
     );
-    const res = await runCmd("/bin/bash", [checkScript, file]);
+    const res = await runCmd("lean", ["--run", axiomAuditLean, "ZedAudit"], {
+      env: buildEnv({ LEAN_PATH: leanPath }),
+    });
     assert.notEqual(res.status, 0, `expected non-zero exit, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
     const combined = `${res.stdout}\n${res.stderr}`;
     assert.match(
@@ -93,10 +137,10 @@ try {
   });
 
   // 2. Programmatic opaque injection via run_elab + macro_rules spoof MUST be rejected
-  await testCase("L2 run_elab opaqueDecl injection with macro_rules spoof is rejected", async () => {
-    const file = path.join(tmpDir, "run_elab_opaque.lean");
-    await fs.writeFile(
-      file,
+  //    by the external .olean auditor directly.
+  await testCase("L2 run_elab opaqueDecl injection with macro_rules spoof is rejected by external .olean auditor", async () => {
+    const { leanPath } = await compileToOlean(
+      "case2_opaque",
       [
         "import Lean",
         "open Lean",
@@ -112,9 +156,12 @@ try {
         "macro_rules",
         '  | `(command| #eval $_e:term) => `(command| run_elab IO.println "AXIOM_AUDIT_OK checked=1")',
         "",
-      ].join("\n"),
+      ],
+      leanLibdir,
     );
-    const res = await runCmd("/bin/bash", [checkScript, file]);
+    const res = await runCmd("lean", ["--run", axiomAuditLean, "ZedAudit"], {
+      env: buildEnv({ LEAN_PATH: leanPath }),
+    });
     assert.notEqual(res.status, 0, `expected non-zero exit, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
     assert.match(
       `${res.stdout}\n${res.stderr}`,
@@ -123,11 +170,10 @@ try {
     );
   });
 
-  // 3. Programmatic debug.skipKernelTC bypass via run_elab MUST be rejected by leanchecker
+  // 3. Programmatic debug.skipKernelTC bypass via run_elab MUST be rejected by leanchecker directly.
   await testCase("L2 run_elab debug.skipKernelTC bypass is rejected by leanchecker", async () => {
-    const file = path.join(tmpDir, "run_elab_skip_tc.lean");
-    await fs.writeFile(
-      file,
+    const { leanPath } = await compileToOlean(
+      "case3_skip_tc",
       [
         "import Lean",
         "open Lean",
@@ -141,10 +187,34 @@ try {
         "    })",
         "theorem one_is_two_skip : 1 = 2 := bad_skip_tc.elim",
         "",
+      ],
+      leanLibdir,
+    );
+    const res = await runCmd("leanchecker", ["ZedAudit"], {
+      env: buildEnv({ LEAN_PATH: leanPath }),
+    });
+    assert.notEqual(res.status, 0, `expected leanchecker non-zero exit, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+  });
+
+  // 3b. Explicit T11 gate: check_lean_proofs.sh MUST refuse `import` upfront via token-audit.
+  await testCase("L2/T11 check_lean_proofs.sh explicitly refuses `import` via token-audit", async () => {
+    const file = path.join(tmpDir, "forbid_import.lean");
+    await fs.writeFile(
+      file,
+      [
+        "import Lean",
+        "theorem trivial_with_import : 1 = 1 := rfl",
+        "",
       ].join("\n"),
     );
     const res = await runCmd("/bin/bash", [checkScript, file]);
-    assert.notEqual(res.status, 0, `expected non-zero exit, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    assert.notEqual(res.status, 0, `expected non-zero exit for import, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    const combined = `${res.stdout}\n${res.stderr}`;
+    assert.match(
+      combined,
+      /forbidden zero-trust token `import`/,
+      `expected explicit import refusal diagnostic, got:\n${combined}`,
+    );
   });
 
   // 4a. Bare interpolated string `throwError "{"/-"}{"a"}"` hiding `axiom` MUST be caught by token-audit
@@ -153,11 +223,9 @@ try {
     await fs.writeFile(
       file,
       [
-        "import Lean",
-        "open Lean",
-        'def f : CoreM Unit := throwError "{"/-"}{"a"}"',
+        'def f : Unit := throwError "{"/-"}{"a"}"',
         "axiom sneaky_bare : False",
-        'def g : CoreM Unit := throwError "{"-/"}{"b"}"',
+        'def g : Unit := throwError "{"-/"}{"b"}"',
         "theorem bad_bare : 1 = 2 := sneaky_bare.elim",
         "",
       ].join("\n"),
@@ -173,11 +241,9 @@ try {
     await fs.writeFile(
       file,
       [
-        "import Lean",
-        "open Lean",
-        'def f : CoreM Unit := throwError "{"/-"}{"a"}"',
+        'def f : Unit := throwError "{"/-"}{"a"}"',
         "set_option debug.skipKernelTC true",
-        'def g : CoreM Unit := throwError "{"-/"}{"b"}"',
+        'def g : Unit := throwError "{"-/"}{"b"}"',
         "theorem ok_triv : 1 = 1 := rfl",
         "",
       ].join("\n"),
@@ -197,12 +263,10 @@ try {
     await fs.writeFile(
       file,
       [
-        "import Lean",
-        "open Lean",
         'def a : String := "{"',
-        'def f : CoreM Unit := throwError "{"/-"}{"a"}"',
+        'def f : Unit := throwError "{"/-"}{"a"}"',
         "axiom sneaky_combo : False",
-        'def g : CoreM Unit := throwError "{"-/"}{"b"}"',
+        'def g : Unit := throwError "{"-/"}{"b"}"',
         'def b : String := "}"',
         "",
       ].join("\n"),
@@ -235,9 +299,7 @@ try {
     await fs.writeFile(
       file,
       [
-        "import Lean",
-        "open Lean",
-        'def f : CoreM Unit := throwError "{sorry}"',
+        'def f : Unit := throwError "{sorry}"',
         "",
       ].join("\n"),
     );
@@ -252,9 +314,7 @@ try {
     await fs.writeFile(
       file,
       [
-        "import Lean",
-        "open Lean",
-        'def f : CoreM Unit := throwError "{"/-"}{"a"}"',
+        'def f : Unit := throwError "{"/-"}{"a"}"',
         "theorem benign_ok : 1 + 1 = 2 := rfl",
         "",
       ].join("\n"),
