@@ -1,25 +1,27 @@
-//! Whole-program Low-ZIR small/hot non-recursive function inliner (`PortCaps = []`) paired with
-//! pre/post-inline RC cancellation and scalar optimization (`ir_opt_scalar.zed`).
+//! Whole-program Low-ZIR small/hot-loop leaf & closure-unlocking function inliner (`PortCaps = []`) paired
+//! with workspace closure devirtualization (`ir_opt_closure_devirt`) and pre/post-inline RC cancellation +
+//! scalar optimization (`ir_opt_scalar`).
 //!
-//! Pure module (`PortCaps = []`). Enforces `@cryptosafe` preservation, non-recursion, strict caller-size and
-//! block-growth caps, exact SSA single-block, multi-block, and `IR[#tail_call]` splicing, pre-expansion hot
-//! loop / constant-argument prioritization, and fail-closed `ir_validate` gating.
+//! Enforces `@cryptosafe` preservation, non-recursion, strict caller-size & block-growth caps, hot-loop &
+//! SROA/RC-unlocking leaf priority, known-closure higher-order specialization, and fail-closed `ir_validate`.
 
 PortCaps = [];
 
 import bytes_util.{gi};
 import ir.{IR, IrFunc, TY};
 import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_closure_devirt.{optimize_closure_devirt_workspace};
 import stage1_driver.ir_opt_inline_multi.{
     inline_callee_targets_blk0,
     inline_count_const_args,
     inline_detarget_tail_calls,
     inline_loop_block_mask,
-    inline_multi_block_call,
     inline_shift_loop_mask,
+    inline_multi_block_call,
     inline_single_block_call,
     inline_tail_call_site,
 };
+import stage1_driver.ir_opt_closure_devirt_rc.{clo_callee_unlock_flags, clo_site_has_known_closure};
 import stage1_driver.ir_opt_pmu_helpers.{
     callee_cow_counts,
     callee_has_loop,
@@ -30,42 +32,28 @@ import stage1_driver.ir_opt_scalar.{optimize_ir_func};
 import stage1_driver.lower_frames.{ExtPool};
 import stage1_driver.types.{FnSig};
 
-local MAX_CALLEE_OPS = 160;
+local LIM = {
+    #callee_ops -> 160,
+    #callee_blks -> 18,
+    #ho_clo_ops -> 240,
+    #ho_clo_blks -> 28,
+    #hc_ops -> 320,
+    #hc_blks -> 44,
+    #tiny_ops -> 80,
+    #tiny_blks -> 16,
+    #tiny_nl_ops -> 48,
+    #tiny_nl_blks -> 6,
+    #caller_ops -> 6144,
+    #tiny_caller_ops -> 12288,
+    #huge_orig -> 1500,
+    #huge_grow -> 2048,
+    #caller_blks -> 768,
+    #tiny_caller_blks -> 1400,
+    #huge_blks -> 512,
+    #rounds -> 4,
+    #max_inlines -> 256,
+};
 
-local MAX_CALLEE_BLKS = 18;
-
-local MAX_HOT_CONST_OPS = 320;
-
-local MAX_HOT_CONST_BLKS = 44;
-
-local MAX_TINY_OPS = 80;
-
-local MAX_TINY_BLKS = 16;
-
-local MAX_TINY_NONLEAF_OPS = 48;
-
-local MAX_TINY_NONLEAF_BLKS = 6;
-
-local MAX_CALLER_OPS = 6144;
-
-local MAX_TINY_CALLER_OPS = 12288;
-
-local HUGE_CALLER_ORIG_OPS = 1500;
-
-local HUGE_CALLER_MAX_GROW = 2048;
-
-local MAX_CALLER_BLKS = 768;
-
-local MAX_TINY_CALLER_BLKS = 1400;
-
-local HUGE_CALLER_MAX_BLKS = 512;
-
-local MAX_ROUNDS = 4;
-
-local MAX_INLINES_PER_FN = 256;
-
-/// Returns `true` iff [g] contains any direct call (`IR[#call]`/`IR[#call_word]`/`IR[#tail_call]`) to a
-/// workspace function (`sym < fn_cnt`).
 local callee_has_user_call(g: IrFunc, fn_cnt: int) -> bool = loop i {
     initial .hit = false;
     while i < g.ops.len && !hit;
@@ -75,8 +63,6 @@ local callee_has_user_call(g: IrFunc, fn_cnt: int) -> bool = loop i {
     };
 }.hit;
 
-/// Returns `true` iff [g] passes structural inlining safety (non-self-recursive, no `ret_word` or
-/// `tail_call_indirect`, at least one `ret` or non-self `tail_call` exit).
 local inline_body_ok(g: IrFunc, g_idx: int) -> bool {
     n = g.ops.len;
     st = loop i {
@@ -145,34 +131,36 @@ local raw_param_count(g: IrFunc) -> int {
     }.cnt
 }
 
-/// Classifies callee [g] into `(tier, pushes, sets, flags)` where `flags = has_loop + 2*has_user_call`.
+/// Classifies callee [g] into `(tier, pushes, sets, flags)` where `flags`: bit 0 = has_loop, bit 1 =
+/// has_user_call, bit 2 = sroa_or_rc_unlock, bit 3 = has_indirect_call.
 local callee_inline_tier(g: IrFunc, g_idx: int, fn_cnt: int, exts: ExtPool) -> (int, int, int, int) {
     (n, nb) = (g.ops.len, g.num_blocks);
     if g.cryptosafe || n <= 0 || nb <= 0 { (0, 0, 0, 0) } else {
         (pushes, sets) = callee_cow_counts(g, exts, fn_cnt);
         hl = if callee_has_loop(g) then 1 else 0;
         uc = if callee_has_user_call(g, fn_cnt) then 2 else 0;
-        is_tiny = n <= MAX_TINY_NONLEAF_OPS && nb <= MAX_TINY_NONLEAF_BLKS
-            || n <= MAX_TINY_OPS && nb <= MAX_TINY_BLKS && uc == 0;
-        is_norm = n <= MAX_CALLEE_OPS && nb <= MAX_CALLEE_BLKS;
-        is_hc = hl == 0 && uc == 0 && pushes == 0 && n <= MAX_HOT_CONST_OPS && nb <= MAX_HOT_CONST_BLKS;
-        body_ok = (is_tiny || is_norm || is_hc) && (inline_body_ok(g, g_idx) || word_callee_ok(g, g_idx));
+        uf = clo_callee_unlock_flags(g, fn_cnt, exts.names);
+        sr = if bitAnd(uf, 3) != 0 then 4 else 0;
+        hi = if bitAnd(uf, 4) != 0 then 8 else 0;
+        is_tiny = n <= LIM[#tiny_nl_ops] && nb <= LIM[#tiny_nl_blks]
+            || n <= LIM[#tiny_ops] && nb <= LIM[#tiny_blks] && uc == 0;
+        is_norm = n <= LIM[#callee_ops] && nb <= LIM[#callee_blks];
+        is_hc = hl == 0 && uc == 0 && pushes == 0 && n <= LIM[#hc_ops] && nb <= LIM[#hc_blks];
+        is_ho = hi != 0 && uc == 0 && pushes == 0 && n <= LIM[#ho_clo_ops] && nb <= LIM[#ho_clo_blks];
+        body_ok = (is_tiny || is_norm || is_hc || is_ho)
+            && (inline_body_ok(g, g_idx) || word_callee_ok(g, g_idx));
         tr = if !body_ok { 0 } else if is_tiny { 3 } else if is_norm { 2 } else { 1 };
-        (tr, pushes, sets, hl + uc)
+        (tr, pushes, sets, hl + uc + sr + hi)
     }
 }
 
 /// Returns `true` iff callee [g] (symbol index [g_idx]) satisfies whole-program inlining eligibility.
-is_inline_candidate(g: IrFunc, g_idx: int) -> bool {
-    n = g.ops.len;
-    nb = g.num_blocks;
-    !g.cryptosafe
-        && n > 0
-        && nb > 0
-        && n <= MAX_CALLEE_OPS
-        && nb <= MAX_CALLEE_BLKS
-        && (inline_body_ok(g, g_idx) || word_callee_ok(g, g_idx))
-}
+is_inline_candidate(g: IrFunc, g_idx: int) -> bool = !g.cryptosafe
+    && g.ops.len > 0
+    && g.num_blocks > 0
+    && g.ops.len <= LIM[#callee_ops]
+    && g.num_blocks <= LIM[#callee_blks]
+    && (inline_body_ok(g, g_idx) || word_callee_ok(g, g_idx));
 
 local callee_calls_sym(g: IrFunc, sym: int) -> bool = loop i {
     initial .hit = false;
@@ -183,10 +171,11 @@ local callee_calls_sym(g: IrFunc, sym: int) -> bool = loop i {
     };
 }.hit;
 
-local caller_caps(orig_ops: int, tier: int, is_hot: bool) -> (int, int) = if orig_ops
-    >= HUGE_CALLER_ORIG_OPS { (orig_ops + HUGE_CALLER_MAX_GROW, HUGE_CALLER_MAX_BLKS) } else if tier >= 3 {
-    (MAX_TINY_CALLER_OPS, MAX_TINY_CALLER_BLKS)
-} else if is_hot { (MAX_CALLER_OPS, MAX_CALLER_BLKS) } else { (MAX_CALLER_OPS, MAX_CALLER_BLKS) };
+local caller_caps(orig_ops: int, tier: int) -> (int, int) = if orig_ops >= LIM[#huge_orig] {
+    (orig_ops + LIM[#huge_grow], LIM[#huge_blks])
+} else if tier >= 3 { (LIM[#tiny_caller_ops], LIM[#tiny_caller_blks]) } else {
+    (LIM[#caller_ops], LIM[#caller_blks])
+};
 
 local ret_types_match(f: IrFunc, g: IrFunc, ci: int, is_tail: bool) -> bool {
     cf = gi(f.types, ci, 0) == TY[#f64];
@@ -195,25 +184,19 @@ local ret_types_match(f: IrFunc, g: IrFunc, ci: int, is_tail: bool) -> bool {
         while i < g.ops.len && ok;
         op = gi(g.ops, i, -1);
         if op == IR[#ret] {
-            rv = gi(g.a0, i, -1);
-            if (gi(g.types, rv, 0) == TY[#f64]) != cf {
+            if (gi(g.types, gi(g.a0, i, -1), 0) == TY[#f64]) != cf {
                 ok' = false;
             };
-        } else if op == IR[#tail_call] {
-            if (gi(g.types, i, 0) == TY[#f64]) != cf {
-                ok' = false;
-            };
+        } else if op == IR[#tail_call] && (gi(g.types, i, 0) == TY[#f64]) != cf {
+            ok' = false;
         };
     }.ok;
     if !g_ok || !is_tail { g_ok } else {
         loop i {
             initial .ok = true;
             while i < f.ops.len && ok;
-            if gi(f.ops, i, -1) == IR[#ret] {
-                rv = gi(f.a0, i, -1);
-                if (gi(f.types, rv, 0) == TY[#f64]) != cf {
-                    ok' = false;
-                };
+            if gi(f.ops, i, -1) == IR[#ret] && (gi(f.types, gi(f.a0, i, -1), 0) == TY[#f64]) != cf {
+                ok' = false;
             };
         }.ok
     }
@@ -230,13 +213,11 @@ local call_site_ok(
     c_push: int,
     c_set: int,
     g_lp: bool,
-    is_hot: bool,
     hot_set_ok: bool,
 ) -> bool {
     op = gi(f.ops, ci, -1);
-    is_tail = op == IR[#tail_call];
-    is_word = op == IR[#call_word];
-    (max_ops, max_blks) = caller_caps(orig_ops, tier, is_hot);
+    (is_tail, is_word) = (op == IR[#tail_call], op == IR[#call_word]);
+    (max_ops, max_blks) = caller_caps(orig_ops, tier);
     extra_blks = if g.num_blocks == 1 then 0 else g.num_blocks + 1;
     push_bad = c_push >= 2 && !(g.num_blocks == 1 && !g_lp && caller_site_count(f, g_idx) == 1);
     set_bad = c_set >= 2 && (!hot_set_ok || c_push > 0 || g_lp);
@@ -245,15 +226,13 @@ local call_site_ok(
         || g_idx == f_idx
         || push_bad
         || set_bad
-        || orig_ops >= HUGE_CALLER_ORIG_OPS && tier < 3
+        || orig_ops >= LIM[#huge_orig] && tier < 3
         || f.host_features != g.host_features
         || f.ops.len + g.ops.len > max_ops
         || f.num_blocks + extra_blks > max_blks
         || op != IR[#call] && !is_tail && !is_word
         || gi(f.imm, ci, 0) != 0 { false } else {
-        pcnt = raw_param_count(g);
-        astart = gi(f.a1, ci, 0);
-        alen = gi(f.a2, ci, 0);
+        (pcnt, astart, alen) = (raw_param_count(g), gi(f.a1, ci, 0), gi(f.a2, ci, 0));
         if alen != pcnt || astart + alen > f.call_args.len || callee_calls_sym(g, f_idx) { false } else {
             p_ok = loop k {
                 initial .ok = true;
@@ -270,20 +249,27 @@ local call_site_ok(
     }
 }
 
-local find_next_inline_site(
-    f: IrFunc,
-    f_idx: int,
-    orig_ops: int,
+local struct InlineTables {
     snap: [IrFunc],
     elig: [int],
     cpush: [int],
     csets: [int],
-    has_lp: [int],
+    flags: [int],
+    exts: [Utf8String],
+}
+
+local find_next_inline_site(
+    f: IrFunc,
+    f_idx: int,
+    orig_ops: int,
+    tb: InlineTables,
     in_loop: [int],
     min_ci: int,
     min_tier: int,
     allow_hot_t1: bool,
+    prio_only: bool,
 ) -> (int, int, int) {
+    fc = tb.snap.len;
     res = loop b {
         initial .fb = -1;
         initial .fci = -1;
@@ -300,34 +286,38 @@ local find_next_inline_site(
                 op = gi(f.ops, idx, -1);
                 if idx >= min_ci && (op == IR[#call] || op == IR[#tail_call] || op == IR[#call_word]) {
                     s = gi(f.a0, idx, -1);
-                    tier = if s >= 0 && s < snap.len then gi(elig, s, 0) else 0;
-                    fl = gi(has_lp, s, 0);
+                    tier = if s >= 0 && s < fc then gi(tb.elig, s, 0) else 0;
+                    fl = gi(tb.flags, s, 0);
                     (g_lp, g_leaf) = (bitAnd(fl, 1) != 0, bitAnd(fl, 2) == 0);
+                    (g_sr, g_ind) = (bitAnd(fl, 4) != 0, bitAnd(fl, 8) != 0);
                     ca_cnt = inline_count_const_args(f, idx);
-                    is_hot = blk_lp || ca_cnt >= 1;
-                    hot_set_ok = blk_lp
-                        && g_leaf
-                        && (ca_cnt >= 2 && caller_site_count(f, s) <= 8 || snap[s].num_blocks == 1);
-                    hc_ok = tier == 1 && !g_lp && hot_set_ok;
-                    tier_ok = tier >= min_tier
-                        || allow_hot_t1 && tier == 2 && is_hot && !g_lp && g_leaf
-                        || hc_ok;
-                    if tier_ok
-                        && call_site_ok(
-                            f,
-                            f_idx,
-                            orig_ops,
-                            idx,
-                            snap[s],
-                            s,
-                            tier,
-                            gi(cpush, s, 0),
-                            gi(csets, s, 0),
-                            g_lp,
-                            is_hot,
-                            hot_set_ok,
-                        ) {
-                        (ci', sym') = (idx, s);
+                    clo_ho = g_ind && clo_site_has_known_closure(f, idx, fc, tb.exts);
+                    is_prio = !g_lp && g_leaf && (blk_lp || g_sr) || clo_ho;
+                    if !prio_only || is_prio {
+                        is_hot = blk_lp || ca_cnt >= 1 || g_sr;
+                        hot_set_ok = blk_lp
+                            && g_leaf
+                            && (ca_cnt >= 2 && caller_site_count(f, s) <= 8 || tb.snap[s].num_blocks == 1);
+                        hc_ok = tier == 1 && (!g_lp && hot_set_ok || clo_ho);
+                        tier_ok = tier >= min_tier
+                            || allow_hot_t1 && tier == 2 && is_hot && !g_lp && g_leaf
+                            || hc_ok;
+                        if tier_ok
+                            && call_site_ok(
+                                f,
+                                f_idx,
+                                orig_ops,
+                                idx,
+                                tb.snap[s],
+                                s,
+                                tier,
+                                gi(tb.cpush, s, 0),
+                                gi(tb.csets, s, 0),
+                                g_lp,
+                                hot_set_ok,
+                            ) {
+                            (ci', sym') = (idx, s);
+                        };
                     };
                 };
             };
@@ -358,105 +348,141 @@ local splice_callsite(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, i
     }
 }
 
+local inline_phase(
+    f0: IrFunc,
+    f_idx: int,
+    orig_ops: int,
+    tb: InlineTables,
+    in_l0: [int],
+    min_tier: int,
+    allow_hot_t1: bool,
+    prio_only: bool,
+    budget: int,
+) -> (IrFunc, [int], int) {
+    cap = if orig_ops >= LIM[#huge_orig] then orig_ops + LIM[#huge_grow] else LIM[#tiny_caller_ops];
+    r = loop step {
+        initial .cur = f0;
+        initial .in_l = in_l0;
+        initial .scan = 0;
+        initial .did = 0;
+        initial .done = false;
+        while step < budget && !done && cur.ops.len < cap;
+        (cb, ci, sym) = find_next_inline_site(
+            cur,
+            f_idx,
+            orig_ops,
+            tb,
+            in_l,
+            scan,
+            min_tier,
+            allow_hot_t1,
+            prio_only,
+        );
+        if ci < 0 {
+            done' = true;
+        } else {
+            (cand, next_scan, blk_add) = splice_callsite(cur, cb, ci, tb.snap[sym]);
+            if ir_validate(cand) is [int] {
+                (cur', in_l', scan', did') = (
+                    cand,
+                    inline_shift_loop_mask(in_l, cb, blk_add),
+                    next_scan,
+                    did + 1,
+                );
+            } else {
+                scan' = ci + 1;
+            };
+        };
+    };
+    (r.cur, r.in_l, r.did)
+}
+
 local inline_into_func(
     f0: IrFunc,
     f_idx: int,
     orig_ops: int,
-    snap: [IrFunc],
-    elig: [int],
-    cpush: [int],
-    csets: [int],
-    has_lp: [int],
+    tb: InlineTables,
     min_tier: int,
     allow_hot_t1: bool,
-) -> IrFunc {
-    if f0.cryptosafe { f0 } else {
-        in_l0 = inline_loop_block_mask(f0);
-        cap = if orig_ops >= HUGE_CALLER_ORIG_OPS then orig_ops
-            + HUGE_CALLER_MAX_GROW else MAX_TINY_CALLER_OPS;
-        loop step {
-            initial .cur = f0;
-            initial .in_l = in_l0;
-            initial .scan = 0;
-            initial .done = false;
-            while step < MAX_INLINES_PER_FN && !done && cur.ops.len < cap;
-            (cb, ci, sym) = find_next_inline_site(
-                cur,
-                f_idx,
-                orig_ops,
-                snap,
-                elig,
-                cpush,
-                csets,
-                has_lp,
-                in_l,
-                scan,
-                min_tier,
-                allow_hot_t1,
-            );
-            if ci < 0 {
-                done' = true;
-            } else {
-                (cand, next_scan, blk_add) = splice_callsite(cur, cb, ci, snap[sym]);
-                match ir_validate(cand) {
-                    #invalidIr -> {
-                        scan' = ci + 1;
-                    },
-                    #cryptoViolation -> {
-                        scan' = ci + 1;
-                    },
-                    _t -> {
-                        (cur', in_l', scan') = (cand, inline_shift_loop_mask(in_l, cb, blk_add), next_scan);
-                    },
-                };
-            };
-        }.cur
+) -> IrFunc = if f0.cryptosafe { f0 } else {
+    in_l0 = inline_loop_block_mask(f0);
+    mx = LIM[#max_inlines];
+    (f1, in_l1, d1) = inline_phase(f0, f_idx, orig_ops, tb, in_l0, min_tier, allow_hot_t1, true, mx);
+    rem = mx - d1;
+    if rem <= 0 { f1 } else {
+        inline_phase(f1, f_idx, orig_ops, tb, in_l1, min_tier, allow_hot_t1, false, rem)[0]
+    }
+};
+
+local ws_has_clo_or_ind(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> bool {
+    sp = match exts.by_name.get("s1_box_pair") { #notFound -> -1, i -> fn_cnt + i };
+    spr = match exts.by_name.get("s1_box_pair_rc") { #notFound -> -1, i -> fn_cnt + i };
+    scn = match exts.by_name.get("s1_closure_new") { #notFound -> -1, i -> fn_cnt + i };
+    loop u {
+        initial .h = false;
+        while u < irs.len && !h;
+        f = irs[u];
+        h' = !f.cryptosafe
+            && loop i {
+                initial .ih = false;
+                while i < f.ops.len && !ih;
+                (op, u0) = (gi(f.ops, i, -1), gi(f.a0, i, -1));
+                is_p = sp >= 0 && u0 == sp || spr >= 0 && u0 == spr || scn >= 0 && u0 == scn;
+                ih' = op == IR[#call_indirect] || op == IR[#tail_call_indirect] || op == IR[#call] && is_p;
+            }.ih;
+    }.h
+}
+
+local run_clo_devirt_step(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> [IrFunc] {
+    (dv_irs, st) = optimize_closure_devirt_workspace(irs, exts, fn_cnt);
+    tot = st.indirect_calls_devirt
+        + st.env_loads_forwarded
+        + st.closures_inlined
+        + st.env_boxes_eliminated
+        + st.closure_pairs_eliminated;
+    if tot == 0 { irs } else {
+        for i in 0..<dv_irs.len {
+            if dv_irs[i].ops.len != irs[i].ops.len || dv_irs[i].ops != irs[i].ops {
+                optimize_ir_func(dv_irs[i], exts, fn_cnt)
+            } else { dv_irs[i] }
+        }
     }
 }
 
-/// Runs whole-program pre-inline scalar opt, 4-round tiny/hot-first small/medium function inlining (with
-/// `IR[#tail_call]`, `IR[#call_word]`, COW-bloat guards, and pre-expansion loop-free hot-site support), and
-/// post-inline RC cancellation + scalar optimization across all `IrFunc`s in [irs].
+/// Runs whole-program pre-inline scalar opt, workspace closure devirtualization & box elimination, 4-round
+/// hot-loop/SROA/RC-prioritized function inlining (with `IR[#tail_call]`, `IR[#call_word]`, COW-bloat guards,
+/// and known-closure specialization), and post-inline RC cancellation + scalar optimization across [irs].
 optimize_workspace_irs(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
     fn_cnt = fns.len;
-    pre = loop i {
-        initial .out: [IrFunc] = [];
-        while i < irs.len;
-        out*.push(optimize_ir_func(irs[i], exts, fn_cnt));
-    }.out;
+    pre0 = for i in 0..<irs.len { optimize_ir_func(irs[i], exts, fn_cnt) };
+    has_clo = ws_has_clo_or_ind(pre0, exts, fn_cnt);
+    pre = if has_clo then run_clo_devirt_step(pre0, exts, fn_cnt) else pre0;
     orig_sizes = for i in 0..<pre.len { pre[i].ops.len };
     loop rd {
         initial .cur = pre;
-        while rd < MAX_ROUNDS;
+        while rd < LIM[#rounds];
         (min_tier, allow_hot_t1) = (if rd == 0 then 3 else 2, rd == 0);
         cls = loop i {
             initial .e: [int] = [];
             initial .cp: [int] = [];
             initial .cs: [int] = [];
-            initial .hl: [int] = [];
+            initial .fl: [int] = [];
             while i < cur.len;
-            (tr, ps, st, lp) = callee_inline_tier(cur[i], i, fn_cnt, exts);
+            (tr, ps, st, f_bits) = callee_inline_tier(cur[i], i, fn_cnt, exts);
             e*.push(tr);
             cp*.push(ps);
             cs*.push(st);
-            hl*.push(lp);
+            fl*.push(f_bits);
         };
-        cur' = loop i {
-            initial .out: [IrFunc] = [];
-            while i < cur.len;
-            inlined = inline_into_func(
-                cur[i],
-                i,
-                gi(orig_sizes, i, 0),
-                cur,
-                cls.e,
-                cls.cp,
-                cls.cs,
-                cls.hl,
-                min_tier,
-                allow_hot_t1,
-            );
-            out*.push(optimize_ir_func(inlined, exts, fn_cnt));
-        }.out;
+        en = exts.names;
+        tb = InlineTables(snap: cur, elig: cls.e, cpush: cls.cp, csets: cls.cs, flags: cls.fl, exts: en);
+        nxt = for i in 0..<cur.len {
+            optimize_ir_func(
+                inline_into_func(cur[i], i, gi(orig_sizes, i, 0), tb, min_tier, allow_hot_t1),
+                exts,
+                fn_cnt,
+            )
+        };
+        cur' = if has_clo && rd < 3 then run_clo_devirt_step(nxt, exts, fn_cnt) else nxt;
     }.cur
 }

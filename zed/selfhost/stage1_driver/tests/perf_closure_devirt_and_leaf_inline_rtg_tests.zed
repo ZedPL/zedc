@@ -1,0 +1,484 @@
+//! Strict zero-leak RTG tests for zero-capture & 1-capture closure devirtualization (`ir_opt_devirt`,
+//! `ir_opt_closure_devirt*`) and hot-loop/SROA/RC-eliding leaf inlining (`ir_opt_inline*`,
+//! `ir_opt_pgo_inline`) wired LIVE through `ir_opt_pipeline` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
+import stage1_driver.compiler.{compile_source_to_elf64_obj};
+import stage1_driver.compiler_static_gate.{
+    assemble_ordered_irs,
+    lookup_fn_sig_checked,
+    run_workspace_static_checks,
+    validate_pending_closure,
+};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_emit_call_indirect, irb_sym_addr_pc32};
+import stage1_driver.ir_opt_devirt.{optimize_devirt_fn_with_exts};
+import stage1_driver.ir_opt_inline_multi.{inline_loop_block_mask};
+import stage1_driver.ir_opt_pipeline.{
+    optimize_workspace_full,
+    optimize_workspace_full_ungated,
+    optimize_workspace_full_verified,
+};
+import stage1_driver.ir_opt_summary.{ir_func_struct_eq};
+import stage1_driver.lower_closure.{emit_fnref_thunk_ir};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full, lower_fn_to_ir_with_closures};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, ext_pool_intern, ext_pool_new};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+import stage1_driver.types.{FnSig, empty_fn_sig};
+
+local ok_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local mk_sig(idx: int, nm: Utf8String) -> FnSig = empty_fn_sig() with {
+    name = nm,
+    export_name = nm,
+    sym_idx = idx,
+};
+
+local ok_tri(g: IrFunc, u: IrFunc, v: IrFunc) -> bool = ok_ir(g)
+    && ir_func_struct_eq(g, u)
+    && ir_func_struct_eq(g, v);
+
+local ok_clo(f: IrFunc, fc: int, ex: [Utf8String]) -> bool = cnt_ind(f) == 0
+    && cnt_clo_allocs(f, fc, ex) == 0
+    && cnt_loop_user_calls(f, fc) == 0;
+
+local is_dir(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+
+local cnt_ind(f: IrFunc) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    c' = c + (if op == IR[#call_indirect] || op == IR[#tail_call_indirect] then 1 else 0);
+}.c;
+
+local cnt_calls_to(f: IrFunc, sym: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if is_dir(gi(f.ops, i, -1)) && gi(f.a0, i, -1) == sym then 1 else 0);
+}.c;
+
+local cnt_ext_nm(f: IrFunc, fc: int, ex: [Utf8String], want: Utf8String) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    (op, ei) = (gi(f.ops, i, -1), gi(f.a0, i, -1) - fc);
+    c' = c + (if is_dir(op) && ei >= 0 && ei < ex.len && ex[ei] == want then 1 else 0);
+}.c;
+
+local cnt_clo_allocs(f: IrFunc, fc: int, ex: [Utf8String]) -> int = cnt_ext_nm(f, fc, ex, "s1_box_pair")
+    + cnt_ext_nm(f, fc, ex, "s1_box_pair_rc")
+    + cnt_ext_nm(f, fc, ex, "s1_closure_new");
+
+local cnt_box_allocs(f: IrFunc, fc: int, ex: [Utf8String]) -> int = cnt_ext_nm(f, fc, ex, "s1_box_alloc")
+    + cnt_ext_nm(f, fc, ex, "s1_box_alloc_rc")
+    + cnt_ext_nm(f, fc, ex, "zed_s1_alloc");
+
+local cnt_loop_user_calls(f: IrFunc, fc: int) -> int {
+    lm = inline_loop_block_mask(f);
+    loop b {
+        initial .c = 0;
+        while b < f.num_blocks;
+        if gi(lm, b, 0) != 0 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            c' = loop k {
+                initial .cc = c;
+                while k < bl;
+                (op, sym) = (gi(f.ops, bs + k, -1), gi(f.a0, bs + k, -1));
+                cc' = cc + (if is_dir(op) && sym >= 0 && sym < fc then 1 else 0);
+            }.cc;
+        };
+    }.c
+}
+
+local emc(b0: IrBuilder, sym: int, args: [int]) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0)
+}
+
+local build_lam_ir(captured: bool) -> IrFunc {
+    (b0, ep) = irb_param(irb_new(false), 0, 0);
+    (b1, x) = irb_param(b0, 1, 0);
+    if captured {
+        (b2, k) = irb_load_i64(b1, ep, 0);
+        (b3, pr) = irb_emit(b2, IR[#mul], TY[#i64], x, k, 0, 0, 0);
+        irb_finish(irb_close_block(irb_emit(b3, IR[#ret], TY[#i64], pr, 0, 0, 0, 0)[0]))
+    } else {
+        (b2, c1) = irb_const_i64(b1, 1);
+        (b3, sq) = irb_emit(b2, IR[#mul], TY[#i64], x, x, 0, 0, 0);
+        (b4, r) = irb_emit(b3, IR[#add], TY[#i64], sq, c1, 0, 0, 0);
+        irb_finish(irb_close_block(irb_emit(b4, IR[#ret], TY[#i64], r, 0, 0, 0, 0)[0]))
+    }
+}
+
+local build_s1_clo_loop(ss: [int], lam_sym: int, captured: bool) -> IrFunc {
+    (s_cnew, s_box, s_drop) = (ss[0], ss[1], ss[2]);
+    (b0, pn) = irb_param(irb_new(false), 0, 0);
+    (b1, pk) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, c2) = irb_const_i64(b3, 2);
+    (b5, ep) = if captured {
+        (ba, e) = emc(b4, s_box, [c1, c0]);
+        (irb_store_i64(ba, e, pk, 0), e)
+    } else { (b4, c0) };
+    (b6, cp) = irb_sym_addr_pc32(b5, lam_sym);
+    (b7, clo) = if captured then emc(b6, s_cnew, [cp, ep, c2]) else emc(b6, s_cnew, [cp, ep]);
+    (b8, j0) = irb_emit_jmp_placeholder(b7);
+    (b9, hdr) = irb_open_block(b8);
+    (b10, iv) = irb_block_param(b9);
+    (b11, acc) = irb_block_param(b10);
+    (b12, cm) = irb_emit(b11, IR[#cmp], TY[#i64], iv, pn, CC[#l], 0, 0);
+    (b13, br) = irb_emit_br_placeholder(b12, cm, b12.cur_block + 1);
+    (b14, fp) = irb_load_i64(irb_open_block(b13)[0], clo, 0);
+    (b15, ev) = irb_load_i64(b14, clo, 8);
+    (b16, rv) = irb_emit_call_indirect(b15, fp, [ev, iv], TY[#i64]);
+    (b17, an) = irb_emit(b16, IR[#add], TY[#i64], acc, rv, 0, 0, 0);
+    (b18, inx) = irb_emit(b17, IR[#add], TY[#i64], iv, c1, 0, 0, 0);
+    (b19, j1) = irb_emit_jmp_placeholder(b18);
+    (b20, exb) = irb_open_block(b19);
+    (b21, _) = emc(b20, s_drop, [clo]);
+    (b22, _) = irb_emit(b21, IR[#ret], TY[#i64], acc, 0, 0, 0, 0);
+    b23 = irb_patch_jmp_phi(irb_patch_br_else(irb_close_block(b22), br, exb), j0, hdr, [iv, acc], [c0, c0]);
+    irb_finish(irb_patch_jmp_phi(b23, j1, hdr, [iv, acc], [inx, an]))
+}
+
+/// Test 1: Synthetic `s1_closure_new` + `IR_CALL_INDIRECT` (0-cap & 1-cap) through LIVE `ir_opt_pipeline`.
+local test_s1_closure_new_live_pipeline() -> int {
+    fc = 4;
+    (e1, s_cn) = ext_pool_intern(ext_pool_new(), fc, "s1_closure_new");
+    (e2, s_bx) = ext_pool_intern(e1, fc, "s1_box_alloc");
+    (e3, s_dr) = ext_pool_intern(e2, fc, "s1_rc_drop");
+    ss = [s_cn, s_bx, s_dr];
+    irs = [
+        build_s1_clo_loop(ss, 2, false),
+        build_s1_clo_loop(ss, 3, true),
+        build_lam_ir(false),
+        build_lam_ir(true),
+    ];
+    sigs = [mk_sig(0, "z_loop"), mk_sig(1, "c_loop"), mk_sig(2, "l0"), mk_sig(3, "l1")];
+    (d0, st0) = optimize_devirt_fn_with_exts(irs[0], e3, fc);
+    (d1, st1) = optimize_devirt_fn_with_exts(irs[1], e3, fc);
+    if !ok_ir(d0) || !ok_ir(d1) || st0.calls_devirt != 1 || st1.calls_devirt != 1 {
+        return 11;
+    };
+    gated = optimize_workspace_full(sigs, irs, e3);
+    ungated = optimize_workspace_full_ungated(sigs, irs, e3);
+    (ver, gst) = optimize_workspace_full_verified(sigs, irs, e3);
+    if gst.gate_mismatches != 0 || gated.len != fc {
+        return 12;
+    };
+    ok0 = ok_tri(gated[0], ungated[0], ver[0]) && ok_clo(gated[0], fc, e3.names);
+    ok1 = ok_tri(gated[1], ungated[1], ver[1])
+        && ok_clo(gated[1], fc, e3.names)
+        && cnt_box_allocs(gated[1], fc, e3.names) == 0;
+    if ok0 && ok1 then 0 else 13
+}
+
+local drain_clo(ws: WorkspaceEnv, st0: (Map(int, IrFunc), ExtPool, RodataPool), q0: [PendingClosure]) -> (
+    Map(int, IrFunc),
+    ExtPool,
+    RodataPool,
+)
+    | #bad {
+    (ir0, ex0, rd0) = st0;
+    st = loop {
+        initial .ir_m = ir0;
+        initial .q = q0;
+        initial .h = 0;
+        initial .ex = ex0;
+        initial .rd = rd0;
+        initial .ok = true;
+        while h < q.len && ok;
+        pc = q[h];
+        (ir_m', ex', rd', h', q', ok') = match validate_pending_closure(ws, pc) {
+            #err(_) -> (ir_m, ex, rd, h, q, false),
+            (u, _) -> match lower_closure_to_ir_full(u.arena, u.it, u.scope, pc, ex, rd) {
+                #err(_) -> (ir_m, ex, rd, h, q, false),
+                out -> (ir_m.set(pc.sym_idx, out.irf), out.exts, out.rd, h + 1, q ++ out.closures, true),
+            },
+        };
+    };
+    if st.ok then (st.ir_m, st.ex, st.rd) else #bad
+}
+
+local emit_thunks(ws: WorkspaceEnv, fns: [FnRefPlan], st0: (Map(int, IrFunc), ExtPool, RodataPool)) -> (
+    Map(int, IrFunc),
+    ExtPool,
+)
+    | #bad {
+    (ir0, ex0, rd0) = st0;
+    st = loop k {
+        initial .ir_m = ir0;
+        initial .ex = ex0;
+        initial .rd = rd0;
+        initial .ok = true;
+        while k < fns.len && ok;
+        fp = fns[k];
+        (ir_m', ex', rd', ok') = match lookup_fn_sig_checked(ws.fns, fp.orig_fidx, "thunk") {
+            #err(_) -> (ir_m, ex, rd, false),
+            os -> match emit_fnref_thunk_ir(ws.units[os.unit_idx].scope, os, ex, rd) {
+                #err(_) -> (ir_m, ex, rd, false),
+                th -> (ir_m.set(fp.sym_idx, th.irf), th.exts, th.rd, true),
+            },
+        };
+    };
+    if st.ok then (st.ir_m, st.ex) else #bad
+}
+
+local lower_src_full(src: Utf8String) -> ([FnSig], [IrFunc], ExtPool) | #bad = match build_workspace_env(
+    Map().set("__main", src),
+    "__main",
+) {
+    #err(_) -> #bad,
+    ws0 -> match run_workspace_static_checks(ws0) {
+        #err(_) -> #bad,
+        #ok -> {
+            orig_n = ws0.fns.len;
+            plan = plan_workspace_closures(ws0);
+            ws = plan.ws;
+            st = loop i {
+                initial .ir_m: Map(int, IrFunc) = Map();
+                initial .q: [PendingClosure] = [];
+                initial .ex = ext_pool_new();
+                initial .rd = rodata_pool_new();
+                initial .ok = true;
+                while i < orig_n && ok;
+                sig = ws.fns[i];
+                u = ws.units[sig.unit_idx];
+                (ir_m', ex', rd', q', ok') = match lower_fn_to_ir_with_closures(
+                    u.arena,
+                    u.it,
+                    u.scope,
+                    sig,
+                    ex,
+                    rd,
+                ) {
+                    #err(_) -> (ir_m, ex, rd, q, false),
+                    out -> (ir_m.set(sig.sym_idx, out.irf), out.exts, out.rd, q ++ out.closures, true),
+                };
+            };
+            if !st.ok { #bad } else {
+                match drain_clo(ws, (st.ir_m, st.ex, st.rd), st.q) {
+                    #bad -> #bad,
+                    st1 -> match emit_thunks(ws, plan.fnrefs, st1) {
+                        #bad -> #bad,
+                        (ir2, ex2) -> match assemble_ordered_irs(ws.fns, orig_n, ir2) {
+                            #err(_) -> #bad,
+                            ord -> (ws.fns, ord, ex2),
+                        },
+                    },
+                }
+            }
+        },
+    },
+};
+
+local find_fn(fns: [FnSig], nm: Utf8String) -> int = loop i {
+    initial .h = -1;
+    while i < fns.len && h < 0;
+    h' = if fns[i].name == nm then i else h;
+}.h;
+
+local workload_src() -> Utf8String = "struct Vec3 { x: f64, y: f64, z: f64 }\n"
+    ++ "dot_step(acc: f64, x: f64, y: f64) -> f64 { return acc + x * y; }\n"
+    ++ "clamp_f64(v: f64, lo: f64, hi: f64) -> f64 { return if v < lo then lo else if v > hi then hi "
+    ++ "else v; }\n"
+    ++ "hash_mix(h: int, x: int) -> int { return bitXor(h * 31 + x, shr(h, 3)); }\n"
+    ++ "vec3_add(a: Vec3, b: Vec3) -> Vec3 { return Vec3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z); }\n"
+    ++ "cmp_key(a: int, b: int) -> int { return if a < b then -1 else if a > b then 1 else 0; }\n"
+    ++ "tiny_inc(x: int) -> int = x + 1;\n"
+    ++ "apply_n(n: int, f: int -> int) -> int = loop i { initial .a = 0; while i < n; a' = a + f(i); }.a;\n"
+    ++ "map_sum_arr(xs: [int], f: int -> int) -> int = loop i { initial .a = 0; while i < xs.len; "
+    ++ "v = xs[i] else #outOfBounds -> 0; a' = a + f(v); }.a;\n"
+    ++ "make_scaler(k: int) -> (int -> int) = (x: int) -> x * k;\n"
+    ++ "apply_zero_cap_loop(n: int) -> int = apply_n(n, (x: int) -> x * x + 1);\n"
+    ++ "map_lambda_sum(xs: [int]) -> int = map_sum_arr(xs, (x: int) -> x * x + 1);\n"
+    ++ "hot_loop_leaf_helper(a: [f64], b: [f64], xs: [int]) -> f64 {\n"
+    ++ "  d = loop i { initial .acc = 0.0; while i < a.len; "
+    ++ "va = clamp_f64(a[i] else #outOfBounds -> 0.0, -5.0, 5.0); "
+    ++ "vb = clamp_f64(b[i] else #outOfBounds -> 0.0, -5.0, 5.0); acc' = dot_step(acc, va, vb); }.acc;\n"
+    ++ "  h = loop i { initial .acc = 7; while i < xs.len; "
+    ++ "v = xs[i] else #outOfBounds -> 0; acc' = hash_mix(acc, cmp_key(v, 3)); }.acc;\n"
+    ++ "  v3 = loop i { initial .u = Vec3(x: 0.0, y: 0.0, z: 0.0); while i < 4; "
+    ++ "u' = vec3_add(u, Vec3(x: 1.0, y: 2.0, z: 3.0)); }.u;\n"
+    ++ "  d + f64(h) + v3.x + v3.y + v3.z }\n"
+    ++ "captured_scale_inline(n: int, k: int) -> int {\n"
+    ++ "  s1 = apply_n(n, (x: int) -> x * k); sc = make_scaler(k);\n"
+    ++ "  s1 + loop i { initial .a = 0; while i < n; a' = a + sc(i); }.a }\n"
+    ++ "neg_dyn_branch(flag: int, x: int) -> int {\n"
+    ++ "  f = if flag != 0 then ((v: int) -> v * 2 + 1) else ((v: int) -> v * 3 + 7); f(x) }\n"
+    ++ "neg_esc_closure(k: int) -> (int -> int) = (x: int) -> x + k;\n"
+    ++ "neg_rec_fact(n: int) -> int = if n <= 1 then 1 else n * neg_rec_fact(n - 1);\n"
+    ++ "@cryptosafe\ncs_leaf(x: int) -> int = x * 3 + 1;\n"
+    ++ "neg_call_cs(n: int) -> int = loop i { initial .a = 0; while i < n; a' = a + cs_leaf(i); }.a;\n"
+    ++ "@cryptosafe\nneg_cs_caller(x: int) -> int = tiny_inc(x);\n"
+    ++ "main() -> int { c = neg_esc_closure(10); "
+    ++ "r = apply_zero_cap_loop(6) + map_lambda_sum([1, 2, 3]) + captured_scale_inline(5, 3) "
+    ++ "+ neg_dyn_branch(1, 4) + neg_dyn_branch(0, 4) + c(5) + neg_rec_fact(5) + neg_call_cs(4) "
+    ++ "+ neg_cs_caller(7); _ = hot_loop_leaf_helper([1.0, 2.0], [3.0, 4.0], [1, 3, 5]); "
+    ++ "if r > 0 then 0 else 1 }\n";
+
+/// Test 2: Real lowered Zed source workloads + 4 negative controls through LIVE `ir_opt_pipeline` + ELF64.
+local test_real_source_pipeline_and_controls() -> int {
+    src = workload_src();
+    elf_ok = match compile_source_to_elf64_obj(src) {
+        #err(_) -> false,
+        elf -> elf.len > 512 && gi(elf, 0, 0) == 127 && gi(elf, 1, 0) == 69 && gi(elf, 2, 0) == 76,
+    };
+    if !elf_ok {
+        return 21;
+    };
+    match lower_src_full(src) {
+        #bad -> 22,
+        (fns, irs, ex) -> {
+            (fc, en) = (fns.len, ex.names);
+            gated = optimize_workspace_full(fns, irs, ex);
+            ungated = optimize_workspace_full_ungated(fns, irs, ex);
+            (ver, gst) = optimize_workspace_full_verified(fns, irs, ex);
+            par_ok = gst.gate_mismatches == 0
+                && loop i {
+                    initial .ok = gated.len == fc;
+                    while i < fc && ok;
+                    ok' = ok_tri(gated[i], ungated[i], ver[i]);
+                }.ok;
+            if !par_ok {
+                return 23;
+            };
+            (i_z, i_m) = (find_fn(fns, "apply_zero_cap_loop"), find_fn(fns, "map_lambda_sum"));
+            (i_l, i_c) = (find_fn(fns, "hot_loop_leaf_helper"), find_fn(fns, "captured_scale_inline"));
+            (i_db, i_es) = (find_fn(fns, "neg_dyn_branch"), find_fn(fns, "neg_esc_closure"));
+            (i_rc, i_cs) = (find_fn(fns, "neg_rec_fact"), find_fn(fns, "cs_leaf"));
+            (i_cc, i_csc) = (find_fn(fns, "neg_call_cs"), find_fn(fns, "neg_cs_caller"));
+            if [i_z, i_m, i_l, i_c, i_db, i_es, i_rc, i_cs, i_cc, i_csc].any(x -> x < 0) {
+                return 24;
+            };
+            ok_z = ok_clo(gated[i_z], fc, en);
+            ok_m = ok_clo(gated[i_m], fc, en);
+            ok_l = cnt_loop_user_calls(irs[i_l], fc) >= 4
+                && cnt_loop_user_calls(gated[i_l], fc) == 0
+                && cnt_box_allocs(gated[i_l], fc, en) == 0;
+            ok_c = ok_clo(gated[i_c], fc, en) && cnt_box_allocs(gated[i_c], fc, en) == 0;
+            ok_n1 = cnt_ind(gated[i_db]) >= 1;
+            ok_n2 = cnt_clo_allocs(gated[i_es], fc, en) >= 1;
+            ok_n3 = cnt_calls_to(gated[i_rc], i_rc) >= 1 && gated[i_rc].ops.len <= irs[i_rc].ops.len + 16;
+            ok_n4 = ir_func_struct_eq(gated[i_cs], irs[i_cs])
+                && ir_func_struct_eq(gated[i_csc], irs[i_csc])
+                && cnt_calls_to(gated[i_cc], i_cs) >= 1;
+            if !ok_z { 25 } else if !ok_m { 26 } else if !ok_l { 27 } else if !ok_c { 28 } else if !ok_n1 {
+                29
+            } else if !ok_n2 { 30 } else if !ok_n3 { 31 } else if !ok_n4 { 32 } else { 0 }
+        },
+    }
+}
+
+// --- Test 3: Live native bit-exact execution (non-strict + ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1) ---
+
+local struct RtVec3 { x: f64, y: f64, z: f64 }
+
+local rt_dot(acc: f64, x: f64, y: f64) -> f64 = acc + x * y;
+
+local rt_clamp(v: f64, lo: f64, hi: f64) -> f64 = if v < lo then lo else if v > hi then hi else v;
+
+local rt_mix(h: int, x: int) -> int = bitXor(h * 31 + x, shr(h, 3));
+
+local rt_v3a(a: RtVec3, b: RtVec3) -> RtVec3 = RtVec3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z);
+
+local rt_cmp(a: int, b: int) -> int = if a < b then -1 else if a > b then 1 else 0;
+
+local rt_apply_n(n: int, f: int -> int) -> int = loop i {
+    initial .a = 0;
+    while i < n;
+    a' = a + f(i);
+}.a;
+
+local rt_map_sum(xs: [int], f: int -> int) -> int = loop i {
+    initial .a = 0;
+    while i < xs.len;
+    a' = a + f(xs[i] else #outOfBounds -> 0);
+}.a;
+
+local rt_mk_sc(k: int) -> int -> int = (x: int) -> x * k;
+
+local rt_dyn(flag: int, x: int) -> int {
+    f = if flag != 0 then ((v: int) -> v * 2 + 1) else ((v: int) -> v * 3 + 7);
+    f(x)
+}
+
+local rt_esc(k: int) -> int -> int = (x: int) -> x + k;
+
+local rt_fact(n: int) -> int = if n <= 1 then 1 else n * rt_fact(n - 1);
+
+@cryptosafe
+local rt_cs_leaf(x: int) -> int = x * 3 + 1;
+
+@cryptosafe
+local rt_cs_call(x: int) -> int = rt_cmp(x, 0);
+
+local test_runtime_bit_exact() -> int {
+    (a4, b4) = ([-10.0, 2.0, 3.0, 9.0], [2.0, 4.0, -1.0, 2.0]);
+    d = loop i {
+        initial .acc = 0.0;
+        while i < 4;
+        va = rt_clamp(a4[i] else #outOfBounds -> 0.0, -5.0, 5.0);
+        vb = rt_clamp(b4[i] else #outOfBounds -> 0.0, -5.0, 5.0);
+        acc' = rt_dot(acc, va, vb);
+    }.acc;
+    v3 = loop i {
+        initial .u = RtVec3(x: 0.0, y: 0.0, z: 0.0);
+        while i < 4;
+        u' = rt_v3a(u, RtVec3(x: 1.0, y: 2.0, z: 3.0));
+    }.u;
+    sc = rt_mk_sc(7);
+    r_c = rt_apply_n(10, (x: int) -> x * 7)
+        + loop i {
+            initial .a = 0;
+            while i < 10;
+            a' = a + sc(i);
+        }.a;
+    arr_cap = [10, 20, 30, 40];
+    r_rc = rt_apply_n(4, (i: int) -> (arr_cap[i] else #outOfBounds -> 0) + 1);
+    big = shl(1, 40) * shl(1, 40);
+    f_big = (x: int) -> x + big;
+    esc = rt_esc(10);
+    r_cs = loop i {
+        initial .a = 0;
+        while i < 4;
+        a' = a + rt_cs_leaf(i);
+    }.a;
+    hm = rt_mix(rt_mix(7, rt_cmp(1, 3)), rt_cmp(5, 3));
+    ok1 = rt_apply_n(10, (x: int) -> x * x + 1) == 295 && d == 5.0 && hm == 6706;
+    ok2 = rt_map_sum([1, 2, 3, 4, 5], (x: int) -> x * x + 1) == 60 && v3.x + v3.y + v3.z == 24.0;
+    ok3 = r_c == 630 && r_rc == 104 && f_big(5) - big == 5 && rt_dyn(1, 10) == 21 && rt_dyn(0, 10) == 37;
+    ok4 = esc(32) == 42 && esc(5) == 15 && rt_fact(6) == 720 && r_cs == 22 && rt_cs_call(41) == 1;
+    if ok1 && ok2 && ok3 && ok4 then 0 else 40
+}
+
+/// Runs synthetic `s1_closure_new`, real-source LIVE pipeline + negative controls, and runtime tests.
+main() -> int {
+    r1 = test_s1_closure_new_live_pipeline();
+    r2 = if r1 != 0 then r1 else test_real_source_pipeline_and_controls();
+    if r2 != 0 then r2 else test_runtime_bit_exact()
+}

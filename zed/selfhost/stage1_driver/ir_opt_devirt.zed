@@ -2,29 +2,21 @@
 //!
 //! Traces `IR_CALL_INDIRECT` and `IR_TAIL_CALL_INDIRECT` targets back through `IR_SYM_ADDR_PC32` /
 //! `IR_SYM_ADDR_ABS64`, uniform `IR_SELECT` / `IR_BLOCK_PARAM` merges, and closure-box slot-0 stores
-//! (`IR_STORE_I64(box, cp, 0)` or non-escaping `s1_box_pair(cp, ep)` with no intervening clobber), rewriting
-//! proven monomorphic targets into direct `IR_CALL` / `IR_TAIL_CALL` instructions. Skips `@cryptosafe`
-//! functions verbatim and fail-closes through `ir_validate`.
+//! (`IR_STORE_I64(box, cp, 0)` or non-escaping `s1_box_pair*`/`s1_closure_new` with no intervening clobber),
+//! rewriting proven monomorphic targets into direct `IR_CALL` / `IR_TAIL_CALL`. Skips `@cryptosafe` functions
+//! verbatim and fail-closes through `ir_validate`.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
 import ir_validate.{ir_build_block_map, ir_validate};
-import lower_bigint.{IR_RC_DUP_INLINE};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
 import stage1_driver.lower_frames.{ExtPool};
 
 local DV_K = { #none -> -1, #word_bytes -> 8, #max_depth -> 16 };
 
 /// Summary counters returned by the Low-ZIR indirect-call devirtualization pass.
-///
-/// ## Fields
-/// - [calls_devirt]: Total `IR_CALL_INDIRECT` sites rewritten into direct `IR_CALL`.
-/// - [tail_calls_devirt]: Total `IR_TAIL_CALL_INDIRECT` sites rewritten into direct `IR_TAIL_CALL`.
-/// - [via_sym_addr]: Rewrites resolved directly through `IR_SYM_ADDR_*` (or uniform select/phi).
-/// - [via_closure_slot0]: Rewrites resolved through a closure-box slot-0 store or `s1_box_pair`.
-/// - [calls_left_indirect]: Indirect call/tail-call sites left untouched (unknown, ambiguous, or clobbered).
-/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions skipped verbatim.
 struct DevirtStats {
     calls_devirt: int,
     tail_calls_devirt: int,
@@ -66,21 +58,17 @@ local slice_has(arr: [int], s: int, l: int, target: int) -> bool = if s < 0 || l
     loop k {
         initial .found = false;
         while k < l && !found;
-        if gi(arr, s + k, DV_K[#none]) == target {
-            found' = true;
-        };
+        found' = gi(arr, s + k, DV_K[#none]) == target;
     }.found
 };
 
-/// Builds flat predecessor adjacency lists `preds[b]` for every basic block `b` in [fn].
 local build_preds(fn: IrFunc) -> [[int]] {
     nb = fn.num_blocks;
     init_p: [[int]] = for _b in 0..<nb { [] };
     loop b {
         initial .ps = init_p;
         while b < nb;
-        bs = gi(fn.block_start, b, 0);
-        bl = gi(fn.block_len, b, 0);
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
         if bl > 0 {
             t = bs + bl - 1;
             op = gi(fn.ops, t, DV_K[#none]);
@@ -90,8 +78,7 @@ local build_preds(fn: IrFunc) -> [[int]] {
                     ps' = ps.set(dst, ps[dst].push(b));
                 };
             } else if op == IR[#br_if] {
-                d1 = gi(fn.a1, t, DV_K[#none]);
-                d2 = gi(fn.a2, t, DV_K[#none]);
+                (d1, d2) = (gi(fn.a1, t, DV_K[#none]), gi(fn.a2, t, DV_K[#none]));
                 p1 = if d1 >= 0 && d1 < nb then ps.set(d1, ps[d1].push(b)) else ps;
                 ps' = if d2 >= 0 && d2 < nb && d2 != d1 then p1.set(d2, p1[d2].push(b)) else p1;
             };
@@ -99,88 +86,120 @@ local build_preds(fn: IrFunc) -> [[int]] {
     }.ps
 }
 
-/// Returns `true` iff [base] never escapes or aliases outside memory ops and `s1_rc_dup`/`s1_rc_drop`.
-local base_is_non_escaping(fn: IrFunc, base: int, dup_sym: int, drop_sym: int) -> bool = loop i {
-    initial .ok = true;
-    while i < fn.ops.len && ok;
-    op = gi(fn.ops, i, DV_K[#none]);
-    (u0, u1, u2) = (gi(fn.a0, i, DV_K[#none]), gi(fn.a1, i, DV_K[#none]), gi(fn.a2, i, DV_K[#none]));
-    mem_op = op == IR[#load_i64] || op == IR[#load_f64] || op == IR[#store_i64] || op == IR[#store_f64];
-    bad_a0 = ir_uses_a0(op) && u0 == base && !mem_op;
-    bad_a1 = ir_uses_a1(op) && u1 == base;
-    bad_a2 = ir_uses_a2(op) && u2 == base;
-    is_rc_ok = op == IR[#call] && u2 == 1 && (u0 == dup_sym || u0 == drop_sym);
-    bad_ca = ir_uses_call_args(op) && !is_rc_ok && slice_has(fn.call_args, u1, u2, base);
-    bad_phi = op == IR[#jmp] && slice_has(fn.phi_srcs, u1, u2, base);
-    if bad_a0 || bad_a1 || bad_a2 || bad_ca || bad_phi {
-        ok' = false;
-    };
-}.ok;
+local base_is_non_escaping(ctx: DevirtCtx, base: int) -> bool {
+    (fn, ds, rs, bg_s) = (ctx.fn, ctx.dup_sym, ctx.drop_sym, ctx.box_get_sym);
+    loop i {
+        initial .ok = true;
+        while i < fn.ops.len && ok;
+        (op, u0, u1, u2) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+        im = gi(fn.imm, i, 0);
+        mem = op == IR[#load_i64] || op == IR[#load_f64] || op == IR[#store_i64] || op == IR[#store_f64];
+        rc = op == IR[#call]
+            && u2 == 1
+            && (u0 == ds || u0 == rs || im == IR_RC_DUP_INLINE || im == IR_RC_DROP_INLINE);
+        bg = op == IR[#call]
+            && bg_s >= 0
+            && u0 == bg_s
+            && u2 == 2
+            && gi(fn.call_args, u1, -1) == base
+            && gi(fn.call_args, u1 + 1, -1) != base;
+        bad = ir_uses_a0(op) && u0 == base && !mem
+            || ir_uses_a1(op) && u1 == base
+            || ir_uses_a2(op) && u2 == base
+            || ir_uses_call_args(op) && !rc && !bg && slice_has(fn.call_args, u1, u2, base)
+            || op == IR[#jmp] && slice_has(fn.phi_srcs, u1, u2, base);
+        if bad {
+            ok' = false;
+        };
+    }.ok
+}
 
-/// Classifies closure allocation [base]: `2` = non-escaping `s1_box_pair*`, `3` = escaping `s1_box_pair*`,
-/// `1` = non-escaping `s1_box_alloc*`/`zed_s1_alloc`, `0` = escaping/unknown.
-local classify_non_escaping_alloc(ctx: DevirtCtx, base: int) -> int {
+local classify_alloc_call(ctx: DevirtCtx, base: int) -> int {
     fn = ctx.fn;
-    if base < 0 || base >= fn.ops.len || gi(fn.ops, base, DV_K[#none]) != IR[#call] { 0 } else {
-        sym = gi(fn.a0, base, DV_K[#none]);
-        argc = gi(fn.a2, base, 0);
+    if base < 0 || base >= fn.ops.len || gi(fn.ops, base, -1) != IR[#call] { 0 } else {
+        (sym, argc) = (gi(fn.a0, base, -1), gi(fn.a2, base, 0));
         is_pair = ctx.pair_sym >= 0 && sym == ctx.pair_sym && argc == 2
-            || ctx.pair_rc_sym >= 0 && sym == ctx.pair_rc_sym && argc == 3;
+            || ctx.pair_rc_sym >= 0 && sym == ctx.pair_rc_sym && argc == 3
+            || ctx.clo_new_sym >= 0 && sym == ctx.clo_new_sym && (argc == 2 || argc == 3);
         is_box = ctx.box_sym >= 0 && sym == ctx.box_sym && argc == 2
             || ctx.box_rc_sym >= 0 && sym == ctx.box_rc_sym && argc == 3
             || ctx.alloc_sym >= 0 && sym == ctx.alloc_sym && argc == 1;
-        if !is_pair && !is_box { 0 } else if base_is_non_escaping(fn, base, ctx.dup_sym, ctx.drop_sym) {
+        if !is_pair && !is_box { 0 } else if base_is_non_escaping(ctx, base) {
             if is_pair then 2 else 1
         } else if is_pair { 3 } else { 0 }
     }
 }
 
-/// Returns `true` iff instruction [k] could overwrite bytes `[base + 0 .. base + 7]`.
+local classify_non_escaping_alloc(ctx: DevirtCtx, base: int) -> int {
+    k0 = classify_alloc_call(ctx, base);
+    fn = ctx.fn;
+    if k0 != 0 || base < 0 || gi(fn.ops, base, -1) != IR[#block_param] || !base_is_non_escaping(ctx, base) {
+        k0
+    } else {
+        st = loop i {
+            initial .ok = true;
+            initial .edges = 0;
+            while i < fn.ops.len && ok;
+            if gi(fn.ops, i, -1) == IR[#jmp] {
+                (ps, pl) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+                inn = loop k {
+                    initial .e = edges;
+                    initial .g = true;
+                    while k < pl && g;
+                    if gi(fn.phi_dsts, ps + k, -1) == base {
+                        src = gi(fn.phi_srcs, ps + k, -1);
+                        if src != base {
+                            ck = classify_alloc_call(ctx, src);
+                            (e', g') = if ck == 1 || ck == 2 then (e + 1, true) else (e, false);
+                        };
+                    };
+                };
+                (edges', ok') = (inn.e, inn.g);
+            };
+        };
+        if st.ok && st.edges > 0 then 1 else 0
+    }
+}
+
 local is_clobber_for_base(ctx: DevirtCtx, k: int, base: int, non_esc: bool) -> bool {
     fn = ctx.fn;
-    op = gi(fn.ops, k, DV_K[#none]);
+    op = gi(fn.ops, k, -1);
     if op == IR[#store_i64] || op == IR[#store_f64] {
-        st_base = gi(fn.a0, k, DV_K[#none]);
         off = gi(fn.imm, k, 0);
-        if st_base == base then off > 0 - DV_K[#word_bytes] && off < DV_K[#word_bytes] else !non_esc
-    } else if op == IR[#wipe] { gi(fn.a0, k, DV_K[#none]) == base || !non_esc } else if ir_is_call(op) {
+        if gi(fn.a0, k, -1) == base then off > 0 - DV_K[#word_bytes] && off < DV_K[#word_bytes] else !non_esc
+    } else if op == IR[#wipe] { gi(fn.a0, k, -1) == base || !non_esc } else if ir_is_call(op) {
         im = gi(fn.imm, k, 0);
-        is_ro_rc = op == IR[#call]
+        is_ro = op == IR[#call]
             && (im == IR_RC_DUP_INLINE
                 || ctx.dup_sym >= 0 && gi(fn.a0, k, -1) == ctx.dup_sym && gi(fn.a2, k, 0) == 1);
-        !non_esc && !is_ro_rc
+        !non_esc && !is_ro
     } else { false }
 }
 
 local struct ScanRes { kind: int, val: int, site: int }
 
-/// Scans `[lo ..= hi]` backward for a slot-0 definition or clobber of [base].
-///
-/// `kind`: `0` = clean, `1` = stored value `val` at `site`, `2` = reached `block_param` [base], `-1` =
-/// clobber.
 local scan_range_for_slot0(ctx: DevirtCtx, base: int, alloc_kind: int, lo: int, hi: int) -> ScanRes {
     fn = ctx.fn;
     (non_esc, is_pair) = (alloc_kind == 1 || alloc_kind == 2, alloc_kind == 2 || alloc_kind == 3);
     r = loop step {
         initial .kind = 0;
-        initial .val = DV_K[#none];
-        initial .site = DV_K[#none];
+        initial .val = -1;
+        initial .site = -1;
         while hi - step >= lo && kind == 0;
         k = hi - step;
-        op = gi(fn.ops, k, DV_K[#none]);
+        op = gi(fn.ops, k, -1);
         if k == base {
             if is_pair {
-                cs = gi(fn.a1, base, 0);
-                (kind', val', site') = (1, gi(fn.call_args, cs, DV_K[#none]), base);
+                (kind', val', site') = (1, gi(fn.call_args, gi(fn.a1, base, 0), -1), base);
             } else if op == IR[#block_param] {
                 kind' = 2;
             } else {
-                kind' = DV_K[#none];
+                kind' = -1;
             };
-        } else if op == IR[#store_i64] && gi(fn.a0, k, DV_K[#none]) == base && gi(fn.imm, k, 1) == 0 {
-            (kind', val', site') = (1, gi(fn.a1, k, DV_K[#none]), k);
+        } else if op == IR[#store_i64] && gi(fn.a0, k, -1) == base && gi(fn.imm, k, 1) == 0 {
+            (kind', val', site') = (1, gi(fn.a1, k, -1), k);
         } else if is_clobber_for_base(ctx, k, base, non_esc) {
-            kind' = DV_K[#none];
+            kind' = -1;
         };
     };
     ScanRes(kind: r.kind, val: r.val, site: r.site)
@@ -192,6 +211,7 @@ local struct DevirtCtx {
     preds: [[int]],
     pair_sym: int,
     pair_rc_sym: int,
+    clo_new_sym: int,
     box_sym: int,
     box_rc_sym: int,
     alloc_sym: int,
@@ -200,23 +220,22 @@ local struct DevirtCtx {
     drop_sym: int,
 }
 
-/// Resolves slot-0 of a closure-box `IR_BLOCK_PARAM` [bp] across all incoming `IR_JMP` edges.
 local resolve_slot0_phi_base(ctx: DevirtCtx, bp: int, depth: int) -> (int, bool) {
     fn = ctx.fn;
     st = loop i {
-        initial .sym = DV_K[#none];
+        initial .sym = -1;
         initial .edges = 0;
         initial .ok = true;
         while i < fn.ops.len && ok;
-        if gi(fn.ops, i, DV_K[#none]) == IR[#jmp] {
+        if gi(fn.ops, i, -1) == IR[#jmp] {
             (ps, pl) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
             inner = loop k {
                 initial .cs = sym;
                 initial .ce = edges;
                 initial .cok = true;
                 while k < pl && cok;
-                if gi(fn.phi_dsts, ps + k, DV_K[#none]) == bp {
-                    src = gi(fn.phi_srcs, ps + k, DV_K[#none]);
+                if gi(fn.phi_dsts, ps + k, -1) == bp {
+                    src = gi(fn.phi_srcs, ps + k, -1);
                     if src != bp {
                         (s_in, _) = resolve_slot0_load(ctx, i, src, depth + 1);
                         if s_in < 0 || cs >= 0 && cs != s_in {
@@ -230,34 +249,32 @@ local resolve_slot0_phi_base(ctx: DevirtCtx, bp: int, depth: int) -> (int, bool)
             (sym', edges', ok') = (inner.cs, inner.ce, inner.cok);
         };
     };
-    if st.ok && st.edges > 0 && st.sym >= 0 then (st.sym, true) else (DV_K[#none], false)
+    if st.ok && st.edges > 0 && st.sym >= 0 then (st.sym, true) else (-1, false)
 }
 
-/// Resolves a slot-0 load `IR_LOAD_I64(base, 0)` at [ld_idx] across intra- and inter-block CFG paths.
 local resolve_slot0_load(ctx: DevirtCtx, ld_idx: int, base: int, depth: int) -> (int, bool) {
     fn = ctx.fn;
-    ld_blk = gi(ctx.vblk, ld_idx, DV_K[#none]);
-    if depth > DV_K[#max_depth] || ld_blk < 0 || base < 0 || base >= fn.ops.len {
-        (DV_K[#none], false)
-    } else if gi(fn.ops, base, DV_K[#none]) == IR[#select] {
-        (s1, _) = resolve_slot0_load(ctx, ld_idx, gi(fn.a1, base, DV_K[#none]), depth + 1);
-        (s2, _) = resolve_slot0_load(ctx, ld_idx, gi(fn.a2, base, DV_K[#none]), depth + 1);
-        if s1 >= 0 && s1 == s2 then (s1, true) else (DV_K[#none], false)
+    ld_blk = gi(ctx.vblk, ld_idx, -1);
+    if depth > DV_K[#max_depth] || ld_blk < 0 || base < 0 || base >= fn.ops.len { (-1, false) } else if gi(
+        fn.ops,
+        base,
+        -1,
+    )
+        == IR[#select] {
+        (s1, _) = resolve_slot0_load(ctx, ld_idx, gi(fn.a1, base, -1), depth + 1);
+        (s2, _) = resolve_slot0_load(ctx, ld_idx, gi(fn.a2, base, -1), depth + 1);
+        if s1 >= 0 && s1 == s2 then (s1, true) else (-1, false)
     } else {
-        alloc_kind = classify_non_escaping_alloc(ctx, base);
-        bs0 = gi(fn.block_start, ld_blk, 0);
-        loc = scan_range_for_slot0(ctx, base, alloc_kind, bs0, ld_idx - 1);
+        ak = classify_non_escaping_alloc(ctx, base);
+        loc = scan_range_for_slot0(ctx, base, ak, gi(fn.block_start, ld_blk, 0), ld_idx - 1);
         if loc.kind == 1 {
             (sym, _) = resolve_target(ctx, loc.val, loc.site, depth + 1);
-            if sym >= 0 then (sym, true) else (DV_K[#none], false)
+            if sym >= 0 then (sym, true) else (-1, false)
         } else if loc.kind == 2 { resolve_slot0_phi_base(ctx, base, depth) } else if loc.kind < 0
-            || ld_blk == 0 { (DV_K[#none], false) } else {
-            resolve_slot0_preds(ctx, ld_blk, base, alloc_kind, depth)
-        }
+            || ld_blk == 0 { (-1, false) } else { resolve_slot0_preds(ctx, ld_blk, base, ak, depth) }
     }
 }
 
-/// Backward CFG predecessor worklist verifying all paths to [start_blk] agree on one slot-0 target.
 local resolve_slot0_preds(ctx: DevirtCtx, start_blk: int, base: int, alloc_kind: int, depth: int) -> (
     int,
     bool,
@@ -265,32 +282,31 @@ local resolve_slot0_preds(ctx: DevirtCtx, start_blk: int, base: int, alloc_kind:
     fn = ctx.fn;
     nb = fn.num_blocks;
     init_p = ctx.preds[start_blk];
-    if init_p.len == 0 { (DV_K[#none], false) } else {
+    if init_p.len == 0 { (-1, false) } else {
         st = loop head {
             initial .q = init_p;
             initial .vis = fill_ints(nb, 0);
-            initial .sym = DV_K[#none];
+            initial .sym = -1;
             initial .ok = true;
             while head < q.len && ok;
-            pb = gi(q, head, DV_K[#none]);
+            pb = gi(q, head, -1);
             if pb < 0 || pb >= nb {
                 ok' = false;
             } else if gi(vis, pb, 1) == 0 {
                 vis' = si(vis, pb, 1);
-                bs = gi(fn.block_start, pb, 0);
-                bl = gi(fn.block_len, pb, 0);
+                (bs, bl) = (gi(fn.block_start, pb, 0), gi(fn.block_len, pb, 0));
                 sc = scan_range_for_slot0(ctx, base, alloc_kind, bs, bs + bl - 1);
                 if sc.kind == 1 || sc.kind == 2 {
-                    (s_found, _) = if sc.kind == 1 then resolve_target(
+                    (sf, _) = if sc.kind == 1 then resolve_target(
                         ctx,
                         sc.val,
                         sc.site,
                         depth + 1,
                     ) else resolve_slot0_phi_base(ctx, base, depth);
-                    if s_found < 0 || sym >= 0 && sym != s_found {
+                    if sf < 0 || sym >= 0 && sym != sf {
                         ok' = false;
                     } else {
-                        sym' = s_found;
+                        sym' = sf;
                     };
                 } else if sc.kind < 0 || pb == 0 {
                     ok' = false;
@@ -308,20 +324,19 @@ local resolve_slot0_preds(ctx: DevirtCtx, start_blk: int, base: int, alloc_kind:
                 };
             };
         };
-        if st.ok && st.sym >= 0 then (st.sym, true) else (DV_K[#none], false)
+        if st.ok && st.sym >= 0 then (st.sym, true) else (-1, false)
     }
 }
 
-/// Resolves an `IR_BLOCK_PARAM` vreg [bp] when all incoming `IR_JMP` edges carry the same target symbol.
 local resolve_block_param(ctx: DevirtCtx, bp: int, depth: int) -> (int, bool) {
     fn = ctx.fn;
     st = loop i {
-        initial .sym = DV_K[#none];
+        initial .sym = -1;
         initial .via_c = false;
         initial .edges = 0;
         initial .ok = true;
         while i < fn.ops.len && ok;
-        if gi(fn.ops, i, DV_K[#none]) == IR[#jmp] {
+        if gi(fn.ops, i, -1) == IR[#jmp] {
             (ps, pl) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
             inner = loop k {
                 initial .csym = sym;
@@ -329,8 +344,8 @@ local resolve_block_param(ctx: DevirtCtx, bp: int, depth: int) -> (int, bool) {
                 initial .ce = edges;
                 initial .cok = true;
                 while k < pl && cok;
-                if gi(fn.phi_dsts, ps + k, DV_K[#none]) == bp {
-                    src = gi(fn.phi_srcs, ps + k, DV_K[#none]);
+                if gi(fn.phi_dsts, ps + k, -1) == bp {
+                    src = gi(fn.phi_srcs, ps + k, -1);
                     if src != bp {
                         (s_in, vc_in) = resolve_target(ctx, src, i, depth + 1);
                         if s_in < 0 || csym >= 0 && csym != s_in {
@@ -344,42 +359,46 @@ local resolve_block_param(ctx: DevirtCtx, bp: int, depth: int) -> (int, bool) {
             (sym', via_c', edges', ok') = (inner.csym, inner.cvc, inner.ce, inner.cok);
         };
     };
-    if st.ok && st.edges > 0 && st.sym >= 0 then (st.sym, st.via_c) else (DV_K[#none], false)
+    if st.ok && st.edges > 0 && st.sym >= 0 then (st.sym, st.via_c) else (-1, false)
 }
 
-/// Recursively traces function-pointer SSA vreg [v] to a unique global symbol index.
 local resolve_target(ctx: DevirtCtx, v: int, _use_idx: int, depth: int) -> (int, bool) {
     fn = ctx.fn;
-    if depth > DV_K[#max_depth] || v < 0 || v >= fn.ops.len { (DV_K[#none], false) } else {
-        op = gi(fn.ops, v, DV_K[#none]);
+    if depth > DV_K[#max_depth] || v < 0 || v >= fn.ops.len { (-1, false) } else {
+        op = gi(fn.ops, v, -1);
         if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
-            sym = gi(fn.imm, v, DV_K[#none]);
-            if sym >= 0 then (sym, false) else (DV_K[#none], false)
+            sym = gi(fn.imm, v, -1);
+            if sym >= 0 then (sym, false) else (-1, false)
         } else if op == IR[#select] {
-            (s1, c1) = resolve_target(ctx, gi(fn.a1, v, DV_K[#none]), v, depth + 1);
-            (s2, c2) = resolve_target(ctx, gi(fn.a2, v, DV_K[#none]), v, depth + 1);
-            if s1 >= 0 && s1 == s2 then (s1, c1 || c2) else (DV_K[#none], false)
+            (s1, c1) = resolve_target(ctx, gi(fn.a1, v, -1), v, depth + 1);
+            (s2, c2) = resolve_target(ctx, gi(fn.a2, v, -1), v, depth + 1);
+            if s1 >= 0 && s1 == s2 then (s1, c1 || c2) else (-1, false)
         } else if op == IR[#block_param] { resolve_block_param(ctx, v, depth) } else if op == IR[#load_i64]
-            && gi(fn.imm, v, 1) == 0 {
-            resolve_slot0_load(ctx, v, gi(fn.a0, v, DV_K[#none]), depth)
-        } else if op == IR[#call]
+            && gi(fn.imm, v, 1) == 0 { resolve_slot0_load(ctx, v, gi(fn.a0, v, -1), depth) } else if op
+            == IR[#call]
             && ctx.box_get_sym >= 0
-            && gi(fn.a0, v, DV_K[#none]) == ctx.box_get_sym
+            && gi(fn.a0, v, -1) == ctx.box_get_sym
             && gi(fn.a2, v, 0) == 2 {
             cs = gi(fn.a1, v, 0);
             (bx, iv) = (gi(fn.call_args, cs, -1), gi(fn.call_args, cs + 1, -1));
             if iv >= 0 && gi(fn.ops, iv, -1) == IR[#const_i64] && gi(fn.imm, iv, 1) == 0 {
                 resolve_slot0_load(ctx, v, bx, depth)
-            } else { (DV_K[#none], false) }
-        } else { (DV_K[#none], false) }
+            } else { (-1, false) }
+        } else { (-1, false) }
     }
 }
 
-/// Core devirtualization driver shared by standalone and `ExtPool`-aware entry points.
+local has_ind_call(fn: IrFunc) -> bool = loop i {
+    initial .h = false;
+    while i < fn.ops.len && !h;
+    op = gi(fn.ops, i, -1);
+    h' = op == IR[#call_indirect] || op == IR[#tail_call_indirect];
+}.h;
+
 local devirt_run(fn: IrFunc, syms: [int]) -> (IrFunc, DevirtStats) {
-    if fn.cryptosafe { (fn, mk_stats(0, 0, 0, 0, 0, 1)) } else if fn.ops.len == 0 || fn.num_blocks <= 0 {
-        (fn, devirt_stats_zero())
-    } else {
+    if fn.cryptosafe { (fn, mk_stats(0, 0, 0, 0, 0, 1)) } else if fn.ops.len == 0
+        || fn.num_blocks <= 0
+        || !has_ind_call(fn) { (fn, devirt_stats_zero()) } else {
         match ir_build_block_map(fn) {
             #invalidIr -> (fn, devirt_stats_zero()),
             vblk -> {
@@ -389,6 +408,7 @@ local devirt_run(fn: IrFunc, syms: [int]) -> (IrFunc, DevirtStats) {
                     preds: build_preds(fn),
                     pair_sym: gi(syms, 0, -1),
                     pair_rc_sym: gi(syms, 1, -1),
+                    clo_new_sym: gi(syms, 8, -1),
                     box_sym: gi(syms, 2, -1),
                     box_rc_sym: gi(syms, 3, -1),
                     alloc_sym: gi(syms, 4, -1),
@@ -406,16 +426,17 @@ local devirt_run(fn: IrFunc, syms: [int]) -> (IrFunc, DevirtStats) {
                     initial .vc = 0;
                     initial .left = 0;
                     while i < fn.ops.len;
-                    op = gi(fn.ops, i, DV_K[#none]);
+                    op = gi(fn.ops, i, -1);
                     if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
-                        (sym, via_c) = resolve_target(ctx, gi(fn.a0, i, DV_K[#none]), i, 0);
+                        (sym, via_c) = resolve_target(ctx, gi(fn.a0, i, -1), i, 0);
                         if sym >= 0 {
                             new_op = if op == IR[#call_indirect] then IR[#call] else IR[#tail_call];
                             (ops', a0', imm') = (si(ops, i, new_op), si(a0, i, sym), si(imm, i, 0));
-                            cd' = cd + (if op == IR[#call_indirect] then 1 else 0);
-                            td' = td + (if op == IR[#tail_call_indirect] then 1 else 0);
-                            vs' = vs + (if via_c then 0 else 1);
-                            vc' = vc + (if via_c then 1 else 0);
+                            (cd', td') = (
+                                cd + (if op == IR[#call_indirect] then 1 else 0),
+                                td + (if op == IR[#tail_call_indirect] then 1 else 0),
+                            );
+                            (vs', vc') = (vs + (if via_c then 0 else 1), vc + (if via_c then 1 else 0));
                         } else {
                             left' = left + 1;
                         };
@@ -431,49 +452,18 @@ local devirt_run(fn: IrFunc, syms: [int]) -> (IrFunc, DevirtStats) {
     }
 }
 
-local ext_syms(exts: ExtPool, fn_cnt: int) -> [int] = [
-    find_ext_sym(exts, fn_cnt, "s1_box_pair"),
-    find_ext_sym(exts, fn_cnt, "s1_box_pair_rc"),
-    find_ext_sym(exts, fn_cnt, "s1_box_alloc"),
-    find_ext_sym(exts, fn_cnt, "s1_box_alloc_rc"),
-    find_ext_sym(exts, fn_cnt, "zed_s1_alloc"),
-    find_ext_sym(exts, fn_cnt, "s1_box_get"),
-    find_ext_sym(exts, fn_cnt, "s1_rc_dup"),
-    find_ext_sym(exts, fn_cnt, "s1_rc_drop"),
-];
+local ext_syms(e: ExtPool, fc: int) -> [int] {
+    n1 = ["s1_box_pair", "s1_box_pair_rc", "s1_box_alloc", "s1_box_alloc_rc", "zed_s1_alloc"];
+    for nm in n1 ++ ["s1_box_get", "s1_rc_dup", "s1_rc_drop", "s1_closure_new"] { find_ext_sym(e, fc, nm) }
+}
 
-/// Runs the standalone Low-ZIR closure and indirect-call devirtualization pass on [fn], returning both the
-/// transformed `IrFunc` and [DevirtStats].
+/// Runs standalone Low-ZIR closure/indirect-call devirtualization on [fn], returning `(opt, stats)`.
 optimize_devirt_calls_with_stats(fn: IrFunc) -> (IrFunc, DevirtStats) = devirt_run(fn, []);
 
-/// Runs the standalone Low-ZIR closure and indirect-call devirtualization pass on [fn].
-optimize_devirt_calls(fn: IrFunc) -> IrFunc {
-    (opt, _) = optimize_devirt_calls_with_stats(fn);
-    opt
-}
+/// Runs standalone Low-ZIR closure/indirect-call devirtualization on [fn].
+optimize_devirt_calls(fn: IrFunc) -> IrFunc = optimize_devirt_calls_with_stats(fn)[0];
 
-/// Runs [optimize_devirt_calls_with_stats] across every `IrFunc` in [irs], aggregating [DevirtStats].
-optimize_devirt_workspace(irs: [IrFunc]) -> ([IrFunc], DevirtStats) {
-    res = loop i {
-        initial .out: [IrFunc] = [];
-        initial .tot = devirt_stats_zero();
-        while i < irs.len;
-        (opt_fn, st) = optimize_devirt_calls_with_stats(irs[i]);
-        (out', tot') = (out.push(opt_fn), add_stats(tot, st));
-    };
-    (res.out, res.tot)
-}
-
-/// Runs the Low-ZIR devirtualization pass with `ExtPool` awareness, additionally devirtualizing
-/// `s1_box_pair*`/`s1_box_alloc*`/`zed_s1_alloc`/`s1_box_get` closure allocations.
-optimize_devirt_fn_with_exts(fn: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, DevirtStats) = devirt_run(
-    fn,
-    ext_syms(exts, fn_cnt),
-);
-
-/// Runs [optimize_devirt_fn_with_exts] across every `IrFunc` in [irs], aggregating [DevirtStats].
-optimize_devirt_workspace_with_exts(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], DevirtStats) {
-    syms = ext_syms(exts, fn_cnt);
+local devirt_ws(irs: [IrFunc], syms: [int]) -> ([IrFunc], DevirtStats) {
     res = loop i {
         initial .out: [IrFunc] = [];
         initial .tot = devirt_stats_zero();
@@ -483,3 +473,18 @@ optimize_devirt_workspace_with_exts(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -
     };
     (res.out, res.tot)
 }
+
+/// Runs [optimize_devirt_calls_with_stats] across every `IrFunc` in [irs], aggregating [DevirtStats].
+optimize_devirt_workspace(irs: [IrFunc]) -> ([IrFunc], DevirtStats) = devirt_ws(irs, []);
+
+/// Runs `ExtPool`-aware devirtualization on [fn] (`s1_box_pair*`/`s1_closure_new`/`s1_box_alloc*`).
+optimize_devirt_fn_with_exts(fn: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, DevirtStats) = devirt_run(
+    fn,
+    ext_syms(exts, fn_cnt),
+);
+
+/// Runs [optimize_devirt_fn_with_exts] across every `IrFunc` in [irs], aggregating [DevirtStats].
+optimize_devirt_workspace_with_exts(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> (
+    [IrFunc],
+    DevirtStats,
+) = devirt_ws(irs, ext_syms(exts, fn_cnt));
