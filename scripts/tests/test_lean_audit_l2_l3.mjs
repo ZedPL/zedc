@@ -16,6 +16,7 @@
 //      `verify/lean/BeyondPerceusAliasingFreeInPlaceMapSound.lean`) PASS cleanly in default mode.
 //   7. L3 baseline lock and toolchain pin checks pass on valid files and fail closed on tampering.
 import assert from "node:assert/strict";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -34,8 +35,23 @@ function buildEnv(overrides = {}) {
   delete env.CI;
   delete env.GITHUB_ACTIONS;
   const curPath = env.PATH || "";
-  if (!curPath.split(path.delimiter).includes(elanBin)) {
+  if (fsSync.existsSync(elanBin) && !curPath.split(path.delimiter).includes(elanBin)) {
     env.PATH = `${elanBin}${path.delimiter}${curPath}`;
+  }
+  // Mirror scripts/check_lean_proofs.sh: when HOME is an isolated profile without
+  // ~/.elan/toolchains but `lean` is already on PATH, point ELAN_HOME at that install.
+  if (!env.ELAN_HOME && !fsSync.existsSync(path.join(os.homedir(), ".elan", "toolchains"))) {
+    const leanExe = process.platform === "win32" ? "lean.exe" : "lean";
+    for (const dir of (env.PATH || "").split(path.delimiter)) {
+      if (!dir) continue;
+      if (fsSync.existsSync(path.join(dir, leanExe))) {
+        const candidate = path.resolve(dir, "..");
+        if (fsSync.existsSync(path.join(candidate, "toolchains"))) {
+          env.ELAN_HOME = candidate;
+          break;
+        }
+      }
+    }
   }
   return { ...env, ...overrides };
 }
@@ -131,8 +147,8 @@ try {
     const combined = `${res.stdout}\n${res.stderr}`;
     assert.match(
       combined,
-      /AXIOM_AUDIT_FAIL|disallowed axiom/i,
-      `expected external axiom audit diagnostic, got:\n${combined}`,
+      /AXIOM_AUDIT_FAIL[\s\S]*disallowed axiom[\s\S]*`ax`/i,
+      `expected external axiom audit diagnostic naming disallowed axiom ax, got:\n${combined}`,
     );
   });
 
@@ -165,8 +181,8 @@ try {
     assert.notEqual(res.status, 0, `expected non-zero exit, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
     assert.match(
       `${res.stdout}\n${res.stderr}`,
-      /disallowed opaque/i,
-      `expected disallowed opaque diagnostic, got:\n${res.stdout}\n${res.stderr}`,
+      /AXIOM_AUDIT_FAIL[\s\S]*disallowed opaque[\s\S]*`hidden_op`/i,
+      `expected disallowed opaque diagnostic naming hidden_op, got:\n${res.stdout}\n${res.stderr}`,
     );
   });
 
@@ -194,6 +210,12 @@ try {
       env: buildEnv({ LEAN_PATH: leanPath }),
     });
     assert.notEqual(res.status, 0, `expected leanchecker non-zero exit, got 0\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    const combined = `${res.stdout}\n${res.stderr}`;
+    assert.match(
+      combined,
+      /bad_skip_tc[\s\S]*type mismatch|type mismatch[\s\S]*bad_skip_tc/i,
+      `expected leanchecker kernel type mismatch diagnostic for bad_skip_tc, got:\n${combined}`,
+    );
   });
 
   // 3b. Explicit T11 gate: check_lean_proofs.sh MUST refuse `import` upfront via token-audit.
@@ -371,6 +393,11 @@ try {
     await fs.writeFile(badLock, lockRaw.replace(/^theorem_count = .*/m, "theorem_count = 1"));
     const res = await runCmd("/bin/bash", [checkScript, "--check-baseline-lock", "--baseline-lock", badLock]);
     assert.notEqual(res.status, 0, "expected tampered baseline.lock to be rejected");
+    assert.match(
+      `${res.stdout}\n${res.stderr}`,
+      /baseline lock mismatch[\s\S]*theorem_count/i,
+      `expected baseline lock theorem_count mismatch diagnostic, got:\n${res.stdout}\n${res.stderr}`,
+    );
   });
 
   console.log(`==> ALL ${passed} L2/L3 Lean audit regression tests PASSED.`);

@@ -954,6 +954,50 @@ def compiler_prefix():
     return list(runner_parts) + [compiler]
 
 
+def build_emit_cmd(emit_mode, src_path, obj_path):
+    need_target = bool(target_id and not (target_id == "x86_64-linux" and host_target_id == "x86_64-linux"))
+    if emit_mode == "build-emit-obj":
+        cmd = compiler_prefix() + ["build", "--emit-obj"]
+        if need_target:
+            cmd.extend(["--target", target_id])
+        cmd.extend([src_path, "-o", obj_path])
+        return cmd
+    cmd = compiler_prefix() + ["emit-obj"]
+    if need_target:
+        cmd.extend(["--target", target_id])
+    cmd.extend([src_path, obj_path])
+    return cmd
+
+
+def detect_emit_obj_mode():
+    probe_src = os.path.join(work_dir, "_emit_probe.zed")
+    probe_obj = os.path.join(work_dir, "_emit_probe.o")
+    try:
+        with open(probe_src, "w", encoding="utf-8") as pf:
+            pf.write("PortCaps = [];\nmain() -> int = 0;\n")
+        for mode in ("emit-obj", "build-emit-obj"):
+            if os.path.exists(probe_obj):
+                os.unlink(probe_obj)
+            proc = run_with_timeout(build_emit_cmd(mode, probe_src, probe_obj))
+            if proc.returncode == 0 and os.path.isfile(probe_obj) and os.path.getsize(probe_obj) > 0:
+                return mode
+            if proc.returncode in (124, 137):
+                return "emit-obj"
+    finally:
+        for p in (probe_src, probe_obj):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+    return "emit-obj"
+
+
+emit_obj_mode = "emit-obj"
+if is_native_run_action and any(classified[i]["kind"] == "runnable_main" for i in selected_indices):
+    emit_obj_mode = detect_emit_obj_mode()
+
+
 def run_check_item(item):
     idx, c = item
     path = c["path"]
@@ -1015,10 +1059,7 @@ def run_native_item(item):
     obj_path = os.path.join(work_dir, f"t_{idx}.o")
     bin_path = os.path.join(work_dir, f"t_{idx}{'.exe' if is_windows_target else '.bin'}")
     try:
-        emit_cmd = compiler_prefix() + ["emit-obj"]
-        if target_id and not (target_id == "x86_64-linux" and host_target_id == "x86_64-linux"):
-            emit_cmd.extend(["--target", target_id])
-        emit_cmd.extend([path, obj_path])
+        emit_cmd = build_emit_cmd(emit_obj_mode, path, obj_path)
         p_emit = run_with_timeout(emit_cmd)
         if p_emit.returncode in (124, 137):
             return (idx, "TIMEOUT", f"emit-obj exceeded {timeout_secs}s timeout")
@@ -1336,7 +1377,11 @@ extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
 int main(int argc, char **argv) {
     s1_init_argv(argc, argv);
-    return (int)zed_main(0);
+    int64_t rc = zed_main(0);
+    if (rc == 0) {
+        return 0;
+    }
+    return (rc >= 1 && rc <= 123) ? (int)rc : 123;
 }
 EOF
     "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$main_shim_c" -o "$out_dir/main_shim.o"
@@ -1928,7 +1973,7 @@ int64_t zed_main(int64_t m) {
 CEOF
   else
     rc=0
-    if grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
+    if grep -q 'RETURN_256' "\$src"; then rc=256; elif grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
     printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
   fi
   "$cc_bin" -O2 -c "\$tmpc" -o "\$out"
@@ -1959,6 +2004,8 @@ EOF
 
   local rt_strict_leak="$TMP_DIR/rt_strict_leak.zed"
   printf 'PortCaps = [];\n// STRICT_LEAK_FAIL\nmain() -> int = 0;\n' > "$rt_strict_leak"
+  local rt_wrap256="$TMP_DIR/rt_wrap256.zed"
+  printf 'PortCaps = [];\n// RETURN_256\nmain() -> int = 256;\n' > "$rt_wrap256"
 
   local run_ok_out=""
   run_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
@@ -2000,6 +2047,45 @@ EOF
     die "self-test failed: --run-rtg did not time out hanging test binary under --timeout 1"
   fi
   printf '%s\n' "$rtg_hang_out" | grep -q 'TIMEOUT' || die "self-test failed: --run-rtg timeout output missing TIMEOUT marker: $rtg_hang_out"
+
+  # 7d. POSIX mod-256 wraparound guard: zed_main returning 256 MUST fail closed via main_shim.c (never wrap to 0).
+  local wrap256_out=""
+  if wrap256_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --timeout 30 --file "$rt_wrap256" 2>&1)"; then
+    die "self-test failed: zed_main returning 256 wrapped modulo-256 to 0 instead of failing closed"
+  fi
+  printf '%s\n' "$wrap256_out" | grep -q 'RUN_FAIL' || die "self-test failed: 256 exit-code failure missing RUN_FAIL: $wrap256_out"
+
+  # 7e. v0.9.0-style `build --emit-obj <src> -o <obj>` fallback auto-detection (B11).
+  local mock_v090_cc="$TMP_DIR/mock_v090_compiler.sh"
+  cat > "$mock_v090_cc" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\$1"; shift
+if [ "\$cmd" = "check" ]; then
+  exit 0
+elif [ "\$cmd" = "build" ] && [ "\${1:-}" = "--emit-obj" ]; then
+  shift
+  if [ "\${1:-}" = "--target" ]; then shift 2; fi
+  src="\$1"; shift
+  [ "\${1:-}" = "-o" ] || exit 2
+  out="\$2"
+  tmpc="\${out}.c"
+  rc=0
+  if grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
+  printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  "$cc_bin" -O2 -c "\$tmpc" -o "\$out"
+  rm -f "\$tmpc"
+  exit 0
+fi
+exit 2
+EOF
+  chmod +x "$mock_v090_cc"
+  local v090_ok_out=""
+  v090_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_v090_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass")"
+  printf '%s\n' "$v090_ok_out" | grep -q "RUN_TESTS_SUMMARY:.*executed=1 passed=1" || die "self-test failed: v0.9.0 build --emit-obj fallback failed: $v090_ok_out"
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_v090_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
+    die "self-test failed: v0.9.0 build --emit-obj fallback did not fail closed on nonzero exit"
+  fi
 
   # 8. --limit validation and bounded smoke-subset accounting (Q1/Q2).
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --limit 0 --manifest >/dev/null 2>&1; then
