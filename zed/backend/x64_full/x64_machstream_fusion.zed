@@ -1,0 +1,429 @@
+//! Unified single-decode, single-encode structured `[X64Inst]` (`MachStream`) post-lowering pass for
+//! `zed/backend/x64_full/` (`PortCaps = []`).
+//!
+//! Decodes once into [MachStream], runs bounded-window register-def-table scheduling, CFG-aware machine STLF,
+//! and V4 post-schedule cleanup (`const_slot_remat`, `copy_fwd`, `spill_dse`, `dead_reg_dce`,
+//! `drop_fallthrough_jmps` — each ONCE!) on the shared decoded stream, and encodes once at the end.
+//! Preserves `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_ri, inst_rr, inst_zero};
+import lower.{UnitImage};
+import x64_inst_sched.{SchedStats, sched_stats_zero, schedule_decoded_indices};
+import x64_pmu_opt_helpers.{
+    MachCfg,
+    x64_mach_build_cfg,
+    x64_mach_copy_fwd,
+    x64_mach_dead_reg_dce,
+    x64_mach_spill_dse,
+};
+import x64_v4_pmu_opt_ext.{
+    MachStream,
+    x64_mach_build_preds,
+    x64_mach_const_slot_remat,
+    x64_mach_drop_fallthrough_jmps,
+    x64_machstream_decode,
+    x64_machstream_encode,
+};
+
+local MSF_K = { #max_cache -> 24, #zero_tag -> -2, #max_fp_it -> 8 };
+
+/// Telemetry counters for the unified `MachStream` optimization pass.
+struct MachFusionStats {
+    decode_count: int,
+    encode_count: int,
+    sched_stats: SchedStats,
+    stlf_hits: int,
+    remat_hits: int,
+    copy_fwd_hits: int,
+    spill_dse_hits: int,
+    dce_hits: int,
+    jmp_drop_hits: int,
+    skipped_cryptosafe: int,
+}
+
+/// Returns a zero-initialized [MachFusionStats] record.
+mach_fusion_stats_zero() -> MachFusionStats = MachFusionStats(
+    decode_count: 0,
+    encode_count: 0,
+    sched_stats: sched_stats_zero(),
+    stlf_hits: 0,
+    remat_hits: 0,
+    copy_fwd_hits: 0,
+    spill_dse_hits: 0,
+    dce_hits: 0,
+    jmp_drop_hits: 0,
+    skipped_cryptosafe: 0,
+);
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_callee_gpr(r: int) -> bool = r == REG[#rbx] || r >= REG[#r12] && r <= REG[#r15];
+
+local ms_writes(ins: X64Inst) -> (int, int, bool) {
+    (op, db) = (ins.op, rb(ins.dst));
+    if op == OP[#jcc_rel32]
+        || op == OP[#jmp_rel32]
+        || op == OP[#cmp_rr]
+        || op == OP[#test_rr]
+        || op == OP[#cmp_ri]
+        || op == OP[#ucomisd]
+        || op == OP[#nop] { (0, 0, false) } else if op <= OP[#xor_rr]
+        || op >= OP[#mov_rr] && op <= OP[#neg_r]
+        || op >= OP[#shl_cl] && op <= OP[#cmovcc]
+        || op == OP[#lea_mem]
+        || op == OP[#lea_rip]
+        || op == OP[#load_sib]
+        || op == OP[#cvttsd2si]
+        || op == OP[#movq_gpr_xmm]
+        || op >= OP[#popcnt] && op <= OP[#tzcnt]
+        || op >= EXT_OP[#lea_sib] && op <= EXT_OP[#xor32_rr] {
+        (db, 0, ins.dst == REG[#rsp] || ins.dst == REG[#rbp])
+    } else if op == OP[#cqo] { (rb(REG[#rdx]), 0, false) } else if op == OP[#movsd_rr]
+        || op == OP[#movsd_rip]
+        || op == OP[#xorpd]
+        || op >= OP[#addsd] && op <= OP[#sqrtsd]
+        || op == OP[#cvtsi2sd]
+        || op == OP[#movq_xmm_gpr]
+        || op == EXT_OP[#movaps_load]
+        || op == EXT_OP[#movsd_load_sib]
+        || op == EXT_OP[#vmovsd_load_sib]
+        || op == OP[#vfmadd213sd] { (0, db, false) } else { (0, 0, true) }
+}
+
+local struct MsCache { bs: [int], ds: [int], xs: [int], rs: [int] }
+
+local mc_empty() -> MsCache = MsCache(bs: [], ds: [], xs: [], rs: []);
+
+local mc_has(c: MsCache, base: int, disp: int, is_x: int, reg: int) -> bool = loop k {
+    initial .h = false;
+    while k < c.bs.len && !h;
+    h' = gi(c.bs, k, -1) == base
+        && gi(c.ds, k, 0) == disp
+        && gi(c.xs, k, -1) == is_x
+        && gi(c.rs, k, -1) == reg;
+}.h;
+
+local mc_eq(a: MsCache, b: MsCache) -> bool = a.bs.len == b.bs.len
+    && loop k {
+        initial .eq = true;
+        while k < a.bs.len && eq;
+        eq' = mc_has(b, gi(a.bs, k, -1), gi(a.ds, k, 0), gi(a.xs, k, -1), gi(a.rs, k, -1));
+    }.eq;
+
+local mc_keep_mask(c: MsCache, km: int) -> MsCache {
+    all_m = shl(1, c.bs.len) - 1;
+    if c.bs.len == 0 || bitAnd(km, all_m) == all_m { c } else if km == 0 { mc_empty() } else {
+        st = loop k {
+            initial .bs: [int] = [];
+            initial .ds: [int] = [];
+            initial .xs: [int] = [];
+            initial .rs: [int] = [];
+            while k < c.bs.len;
+            if bitAnd(km, shl(1, k)) != 0 {
+                (bs', ds', xs', rs') = (
+                    bs.push(gi(c.bs, k, -1)),
+                    ds.push(gi(c.ds, k, 0)),
+                    xs.push(gi(c.xs, k, 0)),
+                    rs.push(gi(c.rs, k, -1)),
+                );
+            };
+        };
+        MsCache(bs: st.bs, ds: st.ds, xs: st.xs, rs: st.rs)
+    }
+}
+
+local mc_intersect(a: MsCache, b: MsCache) -> MsCache = if a.bs.len == 0 || b.bs.len == 0 {
+    mc_empty()
+} else {
+    mc_keep_mask(
+        a,
+        loop k {
+            initial .m = 0;
+            while k < a.bs.len;
+            ok = mc_has(b, gi(a.bs, k, -1), gi(a.ds, k, 0), gi(a.xs, k, -1), gi(a.rs, k, -1));
+            m' = if ok then bitOr(m, shl(1, k)) else m;
+        }.m,
+    )
+};
+
+local mc_prune_mem(c: MsCache, base: int, disp: int, sz: int, esc: bool) -> MsCache = if c.bs.len == 0 {
+    c
+} else {
+    mc_keep_mask(
+        c,
+        loop k {
+            initial .m = 0;
+            while k < c.bs.len;
+            (eb, ed) = (gi(c.bs, k, -1), gi(c.ds, k, 0));
+            hit = if esc || base == REG[#rsp] || eb == REG[#rsp] { true } else if base == REG[#rbp]
+                && disp < 0 { eb == REG[#rbp] && disp < ed + 8 && ed < disp + sz } else if base == REG[#rbp] {
+                true
+            } else { !(eb == REG[#rbp] && ed < 0) };
+            m' = if hit then m else bitOr(m, shl(1, k));
+        }.m,
+    )
+};
+
+local mc_prune_regs(c: MsCache, wg: int, wx: int) -> MsCache = if c.bs.len == 0 || wg == 0 && wx == 0 {
+    c
+} else {
+    mc_keep_mask(
+        c,
+        loop k {
+            initial .m = 0;
+            while k < c.bs.len;
+            (eb, ex, er) = (gi(c.bs, k, -1), gi(c.xs, k, 0), gi(c.rs, k, -1));
+            dead = bitAnd(wg, rb(eb)) != 0
+                || er >= 0 && (if ex != 0 then bitAnd(wx, rb(er)) != 0 else bitAnd(wg, rb(er)) != 0);
+            m' = if dead then m else bitOr(m, shl(1, k));
+        }.m,
+    )
+};
+
+local mc_keep_call_spills(c: MsCache) -> MsCache = if c.bs.len == 0 { c } else {
+    mc_keep_mask(
+        c,
+        loop k {
+            initial .m = 0;
+            while k < c.bs.len;
+            (eb, ed, ex, er) = (gi(c.bs, k, -1), gi(c.ds, k, 0), gi(c.xs, k, 0), gi(c.rs, k, -1));
+            ok = eb == REG[#rbp] && ed < 0 && ex == 0 && (er == MSF_K[#zero_tag] || is_callee_gpr(er));
+            m' = if ok then bitOr(m, shl(1, k)) else m;
+        }.m,
+    )
+};
+
+local mc_put(c: MsCache, base: int, disp: int, is_x: int, reg: int) -> MsCache = if c.bs.len
+    >= MSF_K[#max_cache]
+    || mc_has(c, base, disp, is_x, reg) then c else MsCache(
+    bs: c.bs.push(base),
+    ds: c.ds.push(disp),
+    xs: c.xs.push(is_x),
+    rs: c.rs.push(reg),
+);
+
+local mc_alias_reg(c: MsCache, is_x: int, src: int, dst: int) -> MsCache = loop k {
+    initial .cur = c;
+    while k < c.bs.len && cur.bs.len < MSF_K[#max_cache];
+    if gi(c.xs, k, -1) == is_x && gi(c.rs, k, -1) == src {
+        cur' = mc_put(cur, gi(c.bs, k, -1), gi(c.ds, k, 0), is_x, dst);
+    };
+}.cur;
+
+local mc_lookup(c: MsCache, base: int, disp: int, is_x: int, pref: int) -> int = loop k {
+    initial .hit = -1;
+    while k < c.bs.len && hit != pref;
+    if gi(c.bs, k, -1) == base && gi(c.ds, k, 0) == disp && gi(c.xs, k, -1) == is_x {
+        r = gi(c.rs, k, -1);
+        if r == pref || hit == -1 {
+            hit' = r;
+        };
+    };
+}.hit;
+
+/// Schedules [ms] in-place on decoded `[X64Inst]` without raw-byte re-encoding.
+machstream_schedule(ms: MachStream) -> (MachStream, SchedStats) {
+    if ms.cryptosafe || !ms.ok || ms.ins.len <= 1 { (ms, sched_stats_zero()) } else {
+        (ord, st) = schedule_decoded_indices(ms.ins, ms.is_t, ms.has_r, ms.esc);
+        if st.insts_reordered == 0 { (ms, st) } else {
+            n = ord.len;
+            (
+                ms with {
+                    ins = for k in 0..<n { ms.ins[gi(ord, k, k)] },
+                    offs = for k in 0..<n { gi(ms.offs, gi(ord, k, k), 0) },
+                    ends = for k in 0..<n { gi(ms.ends, gi(ord, k, k), 0) },
+                },
+                st,
+            )
+        }
+    }
+}
+
+local ms_stlf_step(ms: MachStream, ins: X64Inst, hr: bool, c0: MsCache) -> (MsCache, X64Inst, int, int) {
+    (op, priv) = (ins.op, !ms.esc && ms.has_frame && ins.dst == REG[#rbp] && ins.disp < 0);
+    if !hr && (op == OP[#store_mem] || op == OP[#store_zero_mem]) {
+        rv = if op == OP[#store_zero_mem] then MSF_K[#zero_tag] else ins.src;
+        if priv && mc_lookup(c0, ins.dst, ins.disp, 0, rv) == rv { (c0, inst_zero(OP[#nop]), 0, 1) } else {
+            c1 = mc_prune_mem(c0, ins.dst, ins.disp, 8, ms.esc);
+            (
+                if rv != REG[#rsp] && rv != REG[#rbp] then mc_put(c1, ins.dst, ins.disp, 0, rv) else c1,
+                ins,
+                1,
+                0,
+            )
+        }
+    } else if !hr && (op == OP[#movsd_store] || op == EXT_OP[#movaps_store]) {
+        sz = if op == OP[#movsd_store] then 8 else 16;
+        if sz == 8 && priv && mc_lookup(c0, ins.dst, ins.disp, 1, ins.src) == ins.src {
+            (c0, inst_zero(OP[#nop]), 0, 1)
+        } else {
+            c1 = mc_prune_mem(c0, ins.dst, ins.disp, sz, ms.esc);
+            (if sz == 8 then mc_put(c1, ins.dst, ins.disp, 1, ins.src) else c1, ins, 1, 0)
+        }
+    } else if !hr && op == OP[#load_mem] && ins.dst != REG[#rsp] && ins.dst != REG[#rbp] {
+        hit = mc_lookup(c0, ins.src, ins.disp, 0, ins.dst);
+        if hit == ins.dst { (c0, inst_zero(OP[#nop]), 0, 1) } else {
+            c1 = mc_prune_regs(c0, rb(ins.dst), 0);
+            c2 = if ins.dst != ins.src then mc_put(c1, ins.src, ins.disp, 0, ins.dst) else c1;
+            ni = if hit == MSF_K[#zero_tag] {
+                inst_ri(if ins.dst == REG[#rax] then OP[#mov_eax_imm32] else OP[#mov_ri32], ins.dst, 0)
+            } else if hit >= 0 && hit != REG[#rsp] && hit != REG[#rbp] {
+                inst_rr(OP[#mov_rr], ins.dst, hit)
+            } else { ins };
+            (c2, ni, 1, if ni.op != op then 1 else 0)
+        }
+    } else if !hr && op == OP[#movsd_load] {
+        hit = mc_lookup(c0, ins.src, ins.disp, 1, ins.dst);
+        if hit == ins.dst { (c0, inst_zero(OP[#nop]), 0, 1) } else {
+            c2 = mc_put(mc_prune_regs(c0, 0, rb(ins.dst)), ins.src, ins.disp, 1, ins.dst);
+            (c2, if hit >= 0 then inst_rr(OP[#movsd_rr], ins.dst, hit) else ins, 1, if hit >= 0 then 1 else 0)
+        }
+    } else if !hr
+        && (op == OP[#mov_rr] || op == OP[#movsd_rr])
+        && ins.dst == ins.src
+        && (op == OP[#movsd_rr] || ins.dst != REG[#rsp] && ins.dst != REG[#rbp]) {
+        (c0, inst_zero(OP[#nop]), 0, 1)
+    } else if !hr && op == OP[#mov_rr] && ins.dst != REG[#rsp] && ins.dst != REG[#rbp] {
+        c1 = mc_prune_regs(c0, rb(ins.dst), 0);
+        c2 = if ins.src != REG[#rsp] && ins.src != REG[#rbp] then mc_alias_reg(
+            c1,
+            0,
+            ins.src,
+            ins.dst,
+        ) else c1;
+        (c2, ins, 1, 0)
+    } else if !hr && op == OP[#movsd_rr] {
+        (mc_alias_reg(mc_prune_regs(c0, 0, rb(ins.dst)), 1, ins.src, ins.dst), ins, 1, 0)
+    } else {
+        (wg, wx, bar) = ms_writes(ins);
+        is_c = op == OP[#call_rel32] || op == OP[#call_reg];
+        hr_ro = op == EXT_OP[#load_rip] || op == OP[#lea_rip] || op == OP[#movsd_rip];
+        c2 = if is_c && !ms.esc && ms.has_frame { mc_keep_call_spills(c0) } else if bar || hr && !hr_ro {
+            mc_empty()
+        } else { mc_prune_regs(c0, wg, wx) };
+        (c2, ins, 1, 0)
+    }
+}
+
+local ms_meet_preds(out_c: [MsCache], vis: [int], ps: [int]) -> MsCache = loop k {
+    initial .acc = mc_empty();
+    initial .has = false;
+    while k < ps.len;
+    p = gi(ps, k, -1);
+    if p >= 0 && gi(vis, p, 0) != 0 {
+        (acc', has') = if !has then (out_c[p], true) else (mc_intersect(acc, out_c[p]), true);
+    };
+}.acc;
+
+local ms_stlf_solve(ms: MachStream, cfg: MachCfg) -> [MsCache] {
+    (nb, empties) = (cfg.nb, for _ in 0..<cfg.nb { mc_empty() });
+    has_ind = loop k {
+        initial .h = false;
+        while k < ms.ins.len && !h;
+        h' = ms.ins[k].op == OP[#jmp_reg];
+    }.h;
+    if has_ind || nb <= 1 { empties } else {
+        (reach, preds) = x64_mach_build_preds(cfg);
+        fp = loop it {
+            initial .out_c = empties;
+            initial .vis = fill_ints(nb, 0);
+            initial .chg = true;
+            while chg && it < MSF_K[#max_fp_it];
+            st = loop b {
+                initial .oc = out_c;
+                initial .vs = vis;
+                initial .ch = false;
+                while b < nb;
+                if gi(reach, b, 0) != 0 {
+                    c_in = if b == 0 then mc_empty() else ms_meet_preds(oc, vs, preds[b]);
+                    c_out = loop {
+                        initial k = gi(cfg.b_st, b, 0);
+                        initial .c = c_in;
+                        while k < gi(cfg.b_en, b, 0);
+                        (c', _, _, _) = ms_stlf_step(ms, ms.ins[k], gi(ms.has_r, k, 0) != 0, c);
+                        k' = k + 1;
+                    }.c;
+                    if gi(vs, b, 0) == 0 || !mc_eq(c_out, oc[b]) {
+                        oc' = oc.set(b, c_out) else #outOfBounds -> @sentinel oc;
+                        (vs', ch') = (si(vs, b, 1), true);
+                    };
+                };
+            };
+            (out_c', vis', chg') = (st.oc, st.vs, st.ch);
+        };
+        if fp.chg then empties else for b in 0..<nb {
+            if b == 0 || gi(reach, b, 0) == 0 then mc_empty() else ms_meet_preds(fp.out_c, fp.vis, preds[b])
+        }
+    }
+}
+
+local ms_stlf_rewrite(ms: MachStream, cfg: MachCfg) -> ([X64Inst], [int], int) {
+    (n, in_c) = (ms.ins.len, ms_stlf_solve(ms, cfg));
+    rw = loop b {
+        initial .out: [X64Inst] = [];
+        initial .keep = fill_ints(n, 1);
+        initial .chg = 0;
+        while b < cfg.nb;
+        bk = loop {
+            initial k = gi(cfg.b_st, b, 0);
+            initial .c = in_c[b];
+            initial .oo = out;
+            initial .kp = keep;
+            initial .cc = chg;
+            while k < gi(cfg.b_en, b, 0);
+            (c', ni, kb, dc) = ms_stlf_step(ms, ms.ins[k], gi(ms.has_r, k, 0) != 0, c);
+            (oo', kp', cc', k') = (oo.push(ni), if kb == 0 then si(kp, k, 0) else kp, cc + dc, k + 1);
+        };
+        (out', keep', chg') = (bk.oo, bk.kp, bk.cc);
+    };
+    (rw.out, rw.keep, rw.chg)
+}
+
+/// Runs the unified single-decode, single-encode post-lowering pass (scheduling + STLF + V4 cleanup) on
+/// [unit]. Preserves `@cryptosafe` functions verbatim with zero decode/encode overhead.
+x64_machstream_optimize_unit(unit: UnitImage) -> (UnitImage, MachFusionStats) {
+    z = mach_fusion_stats_zero();
+    if unit.cryptosafe { (unit, z with { skipped_cryptosafe = 1 }) } else if unit.code.len == 0 {
+        (unit, z)
+    } else {
+        ms0 = x64_machstream_decode(unit);
+        if !ms0.ok { (unit, z with { decode_count = 1 }) } else {
+            (ms, sst) = machstream_schedule(ms0);
+            cfg = x64_mach_build_cfg(ms.ins, ms.has_r, ms.is_t, ms.bt);
+            (i0, k0, c_stlf) = ms_stlf_rewrite(ms, cfg);
+            (i1, c_rem) = x64_mach_const_slot_remat(i0, k0, ms.has_r, ms.is_t, ms.esc, ms.has_frame);
+            (i2, k1, c_cp) = x64_mach_copy_fwd(cfg, i1, k0, ms.has_r);
+            (k2, c_dse) = x64_mach_spill_dse(cfg, i2, k1, ms.has_r, ms.esc, ms.has_frame);
+            (k3, c_dce) = x64_mach_dead_reg_dce(cfg, i2, k2, ms.has_r);
+            (k4, c_jmp) = x64_mach_drop_fallthrough_jmps(i2, k3, ms.has_r, ms.bt);
+            tot = sst.insts_reordered + c_stlf + c_rem + c_cp + c_dse + c_dce + c_jmp;
+            st = MachFusionStats(
+                decode_count: 1,
+                encode_count: if tot > 0 then 1 else 0,
+                sched_stats: sst,
+                stlf_hits: c_stlf,
+                remat_hits: c_rem,
+                copy_fwd_hits: c_cp,
+                spill_dse_hits: c_dse,
+                dce_hits: c_dce,
+                jmp_drop_hits: c_jmp,
+                skipped_cryptosafe: 0,
+            );
+            if tot == 0 { (unit, st) } else {
+                match x64_machstream_encode(unit, ms, i2, k4) {
+                    #encodeError -> (unit, st with { encode_count = 0 }),
+                    u2 -> (u2, st),
+                }
+            }
+        }
+    }
+}
+
+/// Convenience wrapper returning only the optimized [UnitImage] from [x64_machstream_optimize_unit].
+x64_machstream_optimize_unit_only(unit: UnitImage) -> UnitImage {
+    (u, _) = x64_machstream_optimize_unit(unit);
+    u
+}
