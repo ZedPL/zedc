@@ -1,0 +1,302 @@
+//! Short-window private `[rbp-disp]` spill-reload bypass, cross-domain `movq` forwarding, and pure producer
+//! retargeting for `x64_sib_peep_opt.zed` (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Strictly gated on non-escaping single-frame functions (`!esc && hf`). Rejects any escaped stack frame,
+//! intervening aliasing store / `movaps` / call / branch / relocation, or live-destination register conflict.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_rr};
+import mop_lower.{mop_inst_liveness, mop_step_live_bwd};
+import x64_pmu_opt_helpers.{MachCfg};
+import x64_sib_peep_core.{SibLiveOut};
+
+local ALL_GPR = 65535;
+
+local SPILL_WIN = 10;
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_fslot(b: int, d: int) -> bool = b == REG[#rbp] && d < 0 && bitAnd(d, 7) == 0;
+
+local set_i(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+local next_k(kp: [int], k0: int, en: int) -> int = loop {
+    initial k = k0 + 1;
+    initial .h = -1;
+    while k < en && h < 0;
+    if gi(kp, k, 0) != 0 {
+        h' = k;
+    };
+    k' = k + 1;
+}.h;
+
+local prev_k(kp: [int], k0: int, bs: int) -> int = loop {
+    initial k = k0 - 1;
+    initial .h = -1;
+    while k >= bs && h < 0;
+    if gi(kp, k, 0) != 0 {
+        h' = k;
+    };
+    k' = k - 1;
+}.h;
+
+local blk_la_gx(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], lo: SibLiveOut, b: int, fok: bool) -> (
+    [int],
+    [int],
+) {
+    (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+    ln = be - bs;
+    r = loop j {
+        initial .lg = gi(lo.og, b, 0);
+        initial .lx = gi(lo.ox, b, 0);
+        initial .lf = gi(lo.of0, b, 0);
+        initial .zx = 0;
+        initial .ag = fill_ints(ln, 0);
+        initial .ax = fill_ints(ln, 0);
+        while j < ln;
+        ix = ln - 1 - j;
+        k = bs + ix;
+        (ag', ax') = (si(ag, ix, lg), si(ax, ix, lx));
+        if gi(kp, k, 0) != 0 {
+            (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, ins[k], gi(hr, k, 0) != 0, fok);
+        };
+    };
+    (r.ag, r.ax)
+}
+
+local count_slot_reads(ins: [X64Inst], kp: [int]) -> Map(int, int) = loop k {
+    initial .mp: Map(int, int) = Map();
+    while k < ins.len;
+    if gi(kp, k, 0) != 0 {
+        (ci, op) = (ins[k], ins[k].op);
+        if (op == OP[#load_mem] || op == OP[#movsd_load]) && is_fslot(ci.src, ci.disp) {
+            mp' = mp.set(ci.disp, (mp[ci.disp] else #notFound -> @sentinel 0) + 1);
+        } else if (op == EXT_OP[#movaps_load] || op == EXT_OP[#movaps_store])
+            && (ci.src == REG[#rbp] || ci.dst == REG[#rbp]) {
+            mp' = mp.set(ci.disp, 2).set(ci.disp + 8, 2);
+        };
+    };
+}.mp;
+
+local is_pure_retarget(op: int, is_x: bool) -> bool = if is_x {
+    op == OP[#movsd_load]
+        || op == EXT_OP[#movsd_load_sib]
+        || op == EXT_OP[#vmovsd_load_sib]
+        || op == OP[#movsd_rr]
+        || op == OP[#sqrtsd]
+        || op == OP[#cvtsi2sd]
+        || op == OP[#movq_xmm_gpr]
+} else {
+    op == OP[#lea_mem]
+        || op == EXT_OP[#lea_sib]
+        || op == OP[#load_mem]
+        || op == OP[#load_sib]
+        || op == OP[#mov_ri32]
+        || op == OP[#movabs]
+        || op == OP[#mov_rr]
+        || op == OP[#cvttsd2si]
+        || op == OP[#movq_gpr_xmm]
+};
+
+local is_slot_write(ci: X64Inst, d: int) -> bool {
+    op = ci.op;
+    is_fslot(ci.dst, ci.disp)
+        && ci.disp == d
+        && (op == OP[#store_mem] || op == OP[#store_zero_mem] || op == OP[#movsd_store])
+}
+
+local find_short_reload(a: [X64Inst], p: [int], hr: [int], k: int, be: int, d: int) -> int = loop {
+    initial cur = next_k(p, k, be);
+    initial .s = 0;
+    initial .hit = -1;
+    initial .stop = false;
+    while cur >= 0 && s < SPILL_WIN && hit < 0 && !stop;
+    (ci, is_r) = (a[cur], gi(hr, cur, 0) != 0);
+    op = ci.op;
+    (_, _, _, _, _, _, dk) = mop_inst_liveness(ci, is_r, false);
+    is_ld = !is_r
+        && (op == OP[#load_mem] || op == OP[#movsd_load])
+        && is_fslot(ci.src, ci.disp)
+        && ci.disp == d;
+    bad_m = op == EXT_OP[#movaps_load]
+        || op == EXT_OP[#movaps_store]
+        || op == EXT_OP[#store_sib]
+        || op == EXT_OP[#movsd_store_sib]
+        || op == EXT_OP[#vmovsd_store_sib]
+        || (op == OP[#store_mem] || op == OP[#store_zero_mem] || op == OP[#movsd_store])
+            && (ci.dst == REG[#rsp] || is_slot_write(ci, d));
+    if is_ld {
+        hit' = cur;
+    } else if is_r || dk == 4 || op == OP[#call_rel32] || op == OP[#call_reg] || bad_m {
+        stop' = true;
+    };
+    (cur', s') = (next_k(p, cur, be), s + 1);
+}.hit;
+
+local slot_dead_after(a: [X64Inst], p: [int], hr: [int], rdc: Map(int, int), j: int, be: int, d: int) -> (
+    bool,
+    int,
+) = if (rdc[d] else #notFound -> @sentinel 2) == 1 { (true, -1) } else {
+    sc = loop {
+        initial cur = next_k(p, j, be);
+        initial .dd = false;
+        initial .ki = -1;
+        initial .stop = false;
+        while cur >= 0 && !stop;
+        (ci, is_r) = (a[cur], gi(hr, cur, 0) != 0);
+        op = ci.op;
+        (_, _, _, _, _, _, dk) = mop_inst_liveness(ci, is_r, false);
+        ld = (op == OP[#load_mem] || op == OP[#movsd_load]) && is_fslot(ci.src, ci.disp) && ci.disp == d;
+        if is_r
+            || dk == 4
+            || op == OP[#call_rel32]
+            || op == OP[#call_reg]
+            || op == EXT_OP[#movaps_load]
+            || op == EXT_OP[#movaps_store]
+            || ld {
+            stop' = true;
+        } else if is_slot_write(ci, d) {
+            (dd', ki', stop') = (true, cur, true);
+        };
+        cur' = next_k(p, cur, be);
+    };
+    (sc.dd, sc.ki)
+};
+
+local reg_free_between(
+    a: [X64Inst],
+    p: [int],
+    hr: [int],
+    k: int,
+    j: int,
+    reg: int,
+    is_x: bool,
+) -> bool = loop {
+    initial cur = next_k(p, k, j);
+    initial .ok = true;
+    while cur >= 0 && cur < j && ok;
+    (rg, wg, rx, wx, _, _, _) = mop_inst_liveness(a[cur], gi(hr, cur, 0) != 0, false);
+    m = if is_x then bitOr(rx, wx) else bitOr(rg, wg);
+    if bitAnd(m, rb(reg)) != 0 {
+        ok' = false;
+    };
+    cur' = next_k(p, cur, j);
+}.ok;
+
+local struct BypBlk { a: [X64Inst], p: [int], pin: [int], dg: int, dx: int, cc: int }
+
+local apply_bypass(
+    st: BypBlk,
+    hr: [int],
+    ag: [int],
+    ax: [int],
+    bs: int,
+    k: int,
+    j: int,
+    ki: int,
+    ix_s: bool,
+    ix_l: bool,
+    rs: int,
+    rd: int,
+) -> BypBlk {
+    pin1 = if ki >= 0 then si(st.pin, ki, 1) else st.pin;
+    same = ix_s == ix_l;
+    dg1 = if !ix_l then bitOr(st.dg, rb(rd)) else st.dg;
+    dx1 = if ix_l then bitOr(st.dx, rb(rd)) else st.dx;
+    if same && rd == rs {
+        st with { p = si(si(st.p, k, 0), j, 0), pin = pin1, dg = dg1, dx = dx1, cc = st.cc + 2 }
+    } else {
+        pk = prev_k(st.p, k, bs);
+        lv_k = if ix_s then gi(ax, k - bs, ALL_GPR) else gi(ag, k - bs, ALL_GPR);
+        can_rt = same
+            && pk >= bs
+            && gi(hr, pk, 0) == 0
+            && gi(pin1, pk, 0) == 0
+            && is_pure_retarget(st.a[pk].op, ix_s)
+            && st.a[pk].dst == rs
+            && bitAnd(lv_k, rb(rs)) == 0;
+        if can_rt {
+            pp = st.a[pk];
+            is_self = (pp.op == OP[#mov_rr] || pp.op == OP[#movsd_rr]) && pp.src == rd;
+            p1 = si(si(st.p, k, 0), j, 0);
+            (a2, p2, dc) = if is_self { (st.a, si(p1, pk, 0), 3) } else {
+                (set_i(st.a, pk, pp with { dst = rd }), p1, 2)
+            };
+            dg2 = if !ix_s then bitOr(dg1, rb(rs)) else dg1;
+            dx2 = if ix_s then bitOr(dx1, rb(rs)) else dx1;
+            BypBlk(a: a2, p: p2, pin: si(pin1, pk, 1), dg: dg2, dx: dx2, cc: st.cc + dc)
+        } else {
+            mop = if same { if ix_s then OP[#movsd_rr] else OP[#mov_rr] } else if ix_l {
+                OP[#movq_xmm_gpr]
+            } else { OP[#movq_gpr_xmm] };
+            a2 = set_i(st.a, k, inst_rr(mop, rd, rs));
+            BypBlk(a: a2, p: si(st.p, j, 0), pin: si(pin1, k, 1), dg: dg1, dx: dx1, cc: st.cc + 1)
+        }
+    }
+}
+
+local try_bypass_at(
+    st: BypBlk,
+    hr: [int],
+    rdc: Map(int, int),
+    ag: [int],
+    ax: [int],
+    bs: int,
+    be: int,
+    k: int,
+) -> BypBlk {
+    (ci, op) = (st.a[k], st.a[k].op);
+    is_st = (op == OP[#store_mem] && !is_fp(ci.src) || op == OP[#movsd_store]) && is_fslot(ci.dst, ci.disp);
+    if !is_st || gi(st.pin, k, 0) != 0 { st } else {
+        (ix_s, rs, d) = (op == OP[#movsd_store], ci.src, ci.disp);
+        j = find_short_reload(st.a, st.p, hr, k, be, d);
+        if j < 0 { st } else {
+            (ix_l, rd) = (st.a[j].op == OP[#movsd_load], st.a[j].dst);
+            (ds_m, dl_m) = (if ix_s then st.dx else st.dg, if ix_l then st.dx else st.dg);
+            ok_r = (ix_l || !is_fp(rd)) && bitAnd(ds_m, rb(rs)) == 0 && bitAnd(dl_m, rb(rd)) == 0;
+            (sdead, ki) = if ok_r then slot_dead_after(st.a, st.p, hr, rdc, j, be, d) else (false, -1);
+            if !sdead || !reg_free_between(st.a, st.p, hr, k, j, rd, ix_l) { st } else {
+                apply_bypass(st, hr, ag, ax, bs, k, j, ki, ix_s, ix_l, rs, rd)
+            }
+        }
+    }
+}
+
+/// Eliminates short-window private `[rbp-disp]` spill-reload pairs (including pure producer retargeting).
+sib_peep_short_spill_bypass(
+    cfg: MachCfg,
+    ins: [X64Inst],
+    keep: [int],
+    hr: [int],
+    lo: SibLiveOut,
+    fok: bool,
+) -> ([X64Inst], [int], int) = if !fok { (ins, keep, 0) } else {
+    rdc = count_slot_reads(ins, keep);
+    res = loop b {
+        initial .ca = ins;
+        initial .kp = keep;
+        initial .pin = fill_ints(ins.len, 0);
+        initial .nc = 0;
+        while b < cfg.nb;
+        (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        (ag, ax) = blk_la_gx(cfg, ca, kp, hr, lo, b, fok);
+        bk = loop {
+            initial k = bs;
+            initial .st = BypBlk(a: ca, p: kp, pin:, dg: 0, dx: 0, cc: nc);
+            while k < be;
+            if gi(st.p, k, 0) != 0 && gi(hr, k, 0) == 0 {
+                st' = try_bypass_at(st, hr, rdc, ag, ax, bs, be, k);
+            };
+            k' = k + 1;
+        }.st;
+        (ca', kp', pin', nc') = (bk.a, bk.p, bk.pin, bk.cc);
+    };
+    (res.ca, res.kp, res.nc)
+};
