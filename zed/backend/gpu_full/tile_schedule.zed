@@ -1,24 +1,30 @@
-//! Multi-block GPU grid/block/shared-memory tile planner, warp-shuffle reducer, legacy `wmma` `16x16x16` and
-//! PTX `mma.sync.aligned` (`m16n8k16`/`m16n8k32`) descriptors, and 256-reg/warp occupancy cost model
+//! Multi-block GPU grid/block/shared-memory tile planner, GF(2) XOR bank-swizzle scheduler, warp-shuffle
+//! reducer, legacy `wmma` `16x16x16` and PTX `mma.sync.aligned` descriptors, and 256-reg/warp occupancy model
 //! (`zed/backend/gpu_full/tile_schedule.zed`, `PortCaps = []`, `design/05-04 §4.3`).
+
+PortCaps = [];
+
+import tensor_tile_swizzle.{tts_plan_verified_gemm_swizzle, tts_swizzle_tile_offset};
+import tile_schedule_helpers.{
+    tsh_arch_limits,
+    tsh_ceil_div,
+    tsh_choose_bank_free_pad,
+    tsh_col_conflicts_raw,
+    tsh_gemm_plan_check,
+    tsh_mma_sync_check,
+    tsh_mma_sync_ptx_op,
+    tsh_occupancy_metrics,
+    tsh_pos3,
+    tsh_swizzle_smem_check,
+    tsh_valid_eb,
+    tsh_wmma_smem,
+};
 
 /// Bijective GPU architecture discriminant table (`1..=5`).
 local TS_ARCH = { #sm86 <-> 1, #sm90 <-> 2, #sm100 <-> 3, #vk <-> 4, #sm80 <-> 5 };
 
-/// Bijective PTX `mma.sync.aligned` element-mode table (`1..=5`).
-local TS_MMA = { #f16 <-> 1, #bf16 <-> 2, #tf32 <-> 3, #i8 <-> 4, #fp8 <-> 5 };
-
-/// Hardware SMEM static/dynamic cap and warp/register allocation constants.
-local TS = {
-    #warp -> 32,
-    #banks -> 32,
-    #smem_vk -> 32768,
-    #smem_s48 -> 49152,
-    #smem_d86 -> 101376,
-    #smem_d80 -> 166912,
-    #smem_d90 -> 232448,
-    #reg_gran -> 256,
-};
+/// Hardware SMEM/warp/register allocation constants.
+local TS = { #warp -> 32, #banks -> 32, #reg_gran -> 256 };
 
 /// GPU architecture discriminant (`1=sm_86, 2=sm_90, 3=sm_100, 4=Vulkan, 5=sm_80`).
 type TsArchId = int[1..=5];
@@ -119,6 +125,18 @@ struct TsOccupancyBound {
     arith_intensity_x100: int,
 }
 
+/// Zero-padding GF(2) XOR bank-swizzled shared-memory tile schedule backed by `tensor_tile_swizzle.zed`.
+struct TsSwizzledTileSchedule {
+    sched: TsGemmSchedule,
+    mask_a: int,
+    shift_a: int,
+    mask_b: int,
+    shift_b: int,
+    unswizzled_conflicts: int,
+    swizzled_conflicts: int,
+    smem_saved_bytes: int,
+}
+
 /// Fail-closed tile planning, shared-memory, and occupancy errors.
 type TsError = #invalidTileShape
     | #smemLimitExceeded
@@ -127,38 +145,21 @@ type TsError = #invalidTileShape
     | #invalidWmmaShape
     | #unsupportedArch;
 
-/// Ceiling integer division `ceil(a / b)` for positive [a] and [b].
-local ts_ceil_div(a: int, b: int[1..]) -> int = (a + b - 1) div b;
-
-/// Returns minimum of [a] and [b].
-local ts_min(a: int, b: int) -> int = if a < b then a else b;
-
-/// Returns `true` when [eb] is a supported element width (`1, 2, 4, 8` bytes).
-local ts_valid_eb(eb: int) -> bool = eb == 1 || eb == 2 || eb == 4 || eb == 8;
-
-/// Returns `true` when all three dimensions are strictly positive.
-local ts_pos3(a: int, b: int, c: int) -> bool = a >= 1 && b >= 1 && c >= 1;
-
 /// Returns hardware per-SM limits for GPU architecture [arch].
 ts_arch_spec(arch: TsArchId) -> TsArchSpec {
-    k = TS_ARCH.inv[arch];
-    is_vk = k == #vk;
-    is_big = k == #sm90 || k == #sm100 || k == #sm80;
-    legacy = match k { #sm90 -> 98304, #sm100 -> 131072, #vk -> TS[#smem_vk], _ -> TS[#smem_s48] };
-    dyn = if k == #sm86 then TS[#smem_d86] else if k
-        == #sm80 then TS[#smem_d80] else if is_vk then TS[#smem_vk] else TS[#smem_d90];
+    (leg, sta, dyn, mthr, mblk, regs, parts) = tsh_arch_limits(arch);
     TsArchSpec(
         arch_id: arch,
-        smem_limit_bytes: legacy,
-        static_smem_limit_bytes: if is_vk then TS[#smem_vk] else TS[#smem_s48],
+        smem_limit_bytes: leg,
+        static_smem_limit_bytes: sta,
         dynamic_smem_limit_bytes: dyn,
-        max_threads_per_sm: if is_vk then 1024 else if is_big then 2048 else 1536,
-        max_blocks_per_sm: if is_big then 32 else 16,
-        regs_per_sm: if is_vk then 32768 else 65536,
+        max_threads_per_sm: mthr,
+        max_blocks_per_sm: mblk,
+        regs_per_sm: regs,
         warp_size: TS[#warp],
         smem_banks: TS[#banks],
         reg_alloc_granularity: TS[#reg_gran],
-        sm_partitions: if is_vk then 1 else 4,
+        sm_partitions: parts,
     )
 }
 
@@ -171,50 +172,24 @@ ts_smem_cap_bytes(arch: TsArchId, use_dynamic_smem: bool) -> int = if use_dynami
 ts_alloc_regs_per_warp(regs_per_thread: int, arch: TsArchId) -> int
     | #invalidTileShape = if !(regs_per_thread is int[1..=255]) { #invalidTileShape } else {
     sp = ts_arch_spec(arch);
-    ts_ceil_div(regs_per_thread * sp.warp_size, sp.reg_alloc_granularity) * sp.reg_alloc_granularity
+    tsh_ceil_div(regs_per_thread * sp.warp_size, sp.reg_alloc_granularity) * sp.reg_alloc_granularity
 };
-
-/// Simulates worst-case 32-bank conflict degree on validated `(rows, cols, pad, elem_bytes)`.
-local ts_col_conflicts_raw(rows: int, cols: int, pad: int, elem_bytes: int) -> int {
-    lanes = ts_min(rows, TS[#warp]);
-    stride_bytes = (cols + pad) * elem_bytes;
-    st = loop r {
-        initial .counts = for _ in 0..<TS[#banks] { 0 };
-        initial .max_c = 1;
-        while r < lanes;
-        bank = r * stride_bytes div 4 mod TS[#banks];
-        nxt = (counts[bank] else #outOfBounds -> @sentinel 0) + 1;
-        counts' = if bank >= 0 && bank < counts.len { counts.set(bank, nxt) } else { counts };
-        if nxt > max_c {
-            max_c' = nxt;
-        };
-    };
-    st.max_c
-}
 
 /// Simulates worst-case 32-bank conflict degree for a warp reading column 0 across [rows] rows.
 ts_smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> int | #invalidTileShape = if rows
     < 1
     || cols < 1
     || pad < 0
-    || !ts_valid_eb(elem_bytes) { #invalidTileShape } else {
-    ts_col_conflicts_raw(rows, cols, pad, elem_bytes)
+    || !tsh_valid_eb(elem_bytes) { #invalidTileShape } else {
+    tsh_col_conflicts_raw(rows, cols, pad, elem_bytes)
 };
 
 /// Computes minimal bank-conflict-free shared-memory row padding (`0..=8` elements) for `(rows, cols)`.
-ts_choose_bank_free_pad(rows: int, cols: int, elem_bytes: int) -> int {
-    st = loop p {
-        initial .best = 0;
-        initial .found = false;
-        while p <= 8 && !found;
-        c = ts_smem_col_conflicts(rows, cols, p, elem_bytes) else #invalidTileShape -> @sentinel TS[#banks];
-        if c <= 1 {
-            best' = p;
-            found' = true;
-        };
-    };
-    if st.found then st.best else 1
-}
+ts_choose_bank_free_pad(rows: int, cols: int, elem_bytes: int) -> int = tsh_choose_bank_free_pad(
+    rows,
+    cols,
+    elem_bytes,
+);
 
 /// Plans a multi-block tiled GEMM with static `.shared` (48 KB cap) or opt-in dynamic `extern __shared__`.
 ts_plan_gemm_schedule_dynamic(
@@ -231,91 +206,85 @@ ts_plan_gemm_schedule_dynamic(
     explicit_pad: int,
     use_dynamic_smem: bool,
 ) -> TsGemmSchedule | TsError {
-    spec = ts_arch_spec(arch);
-    if !ts_pos3(mat_m, mat_n, mat_k)
-        || !ts_pos3(tile_m, tile_n, tile_k)
-        || batch_z < 1
-        || tile_m * tile_n > 1024
-        || tile_m * tile_n mod spec.warp_size != 0
-        || !ts_valid_eb(elem_bytes) { #invalidTileShape } else {
-        pa = if explicit_pad >= 0 then explicit_pad else ts_choose_bank_free_pad(tile_m, tile_k, elem_bytes);
-        pb = if explicit_pad >= 0 then explicit_pad else ts_choose_bank_free_pad(tile_k, tile_n, elem_bytes);
-        ca = ts_col_conflicts_raw(tile_m, tile_k, pa, elem_bytes);
-        cb = ts_col_conflicts_raw(tile_k, tile_n, pb, elem_bytes);
-        stages = if double_buf then 2 else 1;
-        smem_bytes = stages * (tile_m * (tile_k + pa) + tile_k * (tile_n + pb)) * elem_bytes;
-        if smem_bytes > ts_smem_cap_bytes(arch, use_dynamic_smem) { #smemLimitExceeded } else if ca > 1
-            || cb > 1 { #bankConflict } else {
-            TsGemmSchedule(
-                arch_id: arch,
-                grid_x: ts_ceil_div(mat_n, tile_n),
-                grid_y: ts_ceil_div(mat_m, tile_m),
-                grid_z: batch_z,
-                block_x: tile_n,
-                block_y: tile_m,
-                tile_m:,
-                tile_n:,
-                tile_k:,
-                stages:,
-                pad_a: pa,
-                pad_b: pb,
-                smem_bytes:,
-                bank_conflicts_a: ca,
-                bank_conflicts_b: cb,
-                k_tiles: ts_ceil_div(mat_k, tile_k),
-            )
-        }
+    (ec, pa, pb, ca, cb, stages, smem_bytes) = tsh_gemm_plan_check(
+        arch,
+        (mat_m, mat_n, mat_k, batch_z),
+        (tile_m, tile_n, tile_k),
+        elem_bytes,
+        double_buf,
+        explicit_pad,
+        use_dynamic_smem,
+    );
+    if ec == 1 { #invalidTileShape } else if ec == 2 { #smemLimitExceeded } else if ec == 3 {
+        #bankConflict
+    } else {
+        TsGemmSchedule(
+            arch_id: arch,
+            grid_x: tsh_ceil_div(mat_n, tile_n),
+            grid_y: tsh_ceil_div(mat_m, tile_m),
+            grid_z: batch_z,
+            block_x: tile_n,
+            block_y: tile_m,
+            tile_m:,
+            tile_n:,
+            tile_k:,
+            stages:,
+            pad_a: pa,
+            pad_b: pb,
+            smem_bytes:,
+            bank_conflicts_a: ca,
+            bank_conflicts_b: cb,
+            k_tiles: tsh_ceil_div(mat_k, tile_k),
+        )
     }
 }
 
 /// Plans a multi-block tiled GEMM under the default static `.shared` cap (`48 KB` CUDA, `32 KB` Vulkan).
 ts_plan_gemm_schedule(
     arch: TsArchId,
-    mat_m: int,
-    mat_n: int,
-    mat_k: int,
-    batch_z: int,
-    tile_m: int,
-    tile_n: int,
-    tile_k: int,
-    elem_bytes: int,
-    double_buf: bool,
-    explicit_pad: int,
+    m: int,
+    n: int,
+    k: int,
+    bz: int,
+    tm: int,
+    tn: int,
+    tk: int,
+    eb: int,
+    db: bool,
+    pad: int,
 ) -> TsGemmSchedule | TsError = ts_plan_gemm_schedule_dynamic(
     arch,
-    mat_m,
-    mat_n,
-    mat_k,
-    batch_z,
-    tile_m,
-    tile_n,
-    tile_k,
-    elem_bytes,
-    double_buf,
-    explicit_pad,
+    m,
+    n,
+    k,
+    bz,
+    tm,
+    tn,
+    tk,
+    eb,
+    db,
+    pad,
     false,
 );
 
 /// Plans a multi-block 32-lane warp-shuffle (`__shfl_down_sync`) parallel reduction over [n_elems].
 ts_plan_warp_reduce(arch: TsArchId, n_elems: int, block_threads: int, elem_bytes: int) -> TsWarpReducePlan
     | #invalidTileShape
-    | #smemLimitExceeded {
-    if n_elems < 1
-        || !(block_threads is int[32..=1024])
-        || block_threads mod TS[#warp] != 0
-        || !(elem_bytes == 4 || elem_bytes == 8) { #invalidTileShape } else {
-        warps = block_threads div TS[#warp];
-        TsWarpReducePlan(
-            warp_size: TS[#warp],
-            shuffle_steps: 5,
-            block_threads:,
-            warps_per_block: warps,
-            grid_blocks: ts_ceil_div(n_elems, block_threads),
-            shared_scratch_bytes: warps * elem_bytes,
-            sync_barriers: 1,
-        )
-    }
-}
+    | #smemLimitExceeded = if n_elems < 1
+    || !(block_threads is int[32..=1024])
+    || block_threads mod TS[#warp] != 0
+    || !(elem_bytes == 4 || elem_bytes == 8) { #invalidTileShape } else {
+    warps = block_threads div TS[#warp];
+    TsWarpReducePlan(
+        warp_size: TS[#warp],
+        shuffle_steps: 5,
+        block_threads:,
+        warps_per_block: warps,
+        grid_blocks: tsh_ceil_div(n_elems, block_threads),
+        shared_scratch_bytes: warps * elem_bytes,
+        sync_barriers: 1,
+    )
+};
 
 /// Plans a legacy `wmma` `16x16x16` MMA warp-tile descriptor under the static `.shared` cap.
 ts_plan_wmma_16x16x16(
@@ -326,42 +295,26 @@ ts_plan_wmma_16x16x16(
     elem_mode: int[1..=3],
     double_buf: bool,
 ) -> TsWmmaTileDesc | #invalidWmmaShape | #smemLimitExceeded {
-    spec = ts_arch_spec(arch);
-    if tile_m < 16
-        || tile_n < 16
-        || tile_k < 16
-        || tile_m mod 16 != 0
-        || tile_n mod 16 != 0
-        || tile_k mod 16 != 0 { #invalidWmmaShape } else {
-        ab = if elem_mode == 3 then 1 else 2;
-        pad = if elem_mode == 3 then 16 else 8;
-        smem = (if double_buf then 2 else 1) * (tile_m * (tile_k + pad) + tile_k * (tile_n + pad)) * ab;
-        if smem > spec.static_smem_limit_bytes { #smemLimitExceeded } else {
-            TsWmmaTileDesc(
-                mma_m: 16,
-                mma_n: 16,
-                mma_k: 16,
-                elem_mode:,
-                warps_m: tile_m div 16,
-                warps_n: tile_n div 16,
-                k_steps: tile_k div 16,
-                smem_bytes: smem,
-                frag_a_elems: 256,
-                frag_b_elems: 256,
-                frag_c_elems: 256,
-            )
-        }
+    smem = tsh_wmma_smem(tile_m, tile_n, tile_k, elem_mode, double_buf, ts_smem_cap_bytes(arch, false));
+    if smem == -1 { #invalidWmmaShape } else if smem == -2 { #smemLimitExceeded } else {
+        TsWmmaTileDesc(
+            mma_m: 16,
+            mma_n: 16,
+            mma_k: 16,
+            elem_mode:,
+            warps_m: tile_m div 16,
+            warps_n: tile_n div 16,
+            k_steps: tile_k div 16,
+            smem_bytes: smem,
+            frag_a_elems: 256,
+            frag_b_elems: 256,
+            frag_c_elems: 256,
+        )
     }
 }
 
 /// Returns the canonical PTX 8.x `mma.sync.aligned` instruction mnemonic for [mode].
-ts_mma_sync_ptx_op(mode: TsMmaMode) -> Utf8String = match TS_MMA.inv[mode] {
-    #f16 -> "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
-    #bf16 -> "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
-    #tf32 -> "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32",
-    #i8 -> "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32",
-    _ -> "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32",
-};
+ts_mma_sync_ptx_op(mode: TsMmaMode) -> Utf8String = tsh_mma_sync_ptx_op(mode);
 
 /// Plans a PTX `mma.sync.aligned` (`m16n8k16` FP16/BF16/TF32, `m16n8k32` INT8/FP8) warp-tile schedule.
 ts_plan_mma_sync(
@@ -373,85 +326,34 @@ ts_plan_mma_sync(
     stages: int,
     use_dynamic_smem: bool,
 ) -> TsMmaSyncTileDesc | #invalidWmmaShape | #smemLimitExceeded | #unsupportedArch {
-    if arch == TS_ARCH[#vk]
-        || elem_mode == TS_MMA[#fp8] && (arch == TS_ARCH[#sm86] || arch == TS_ARCH[#sm80]) {
-        #unsupportedArch
+    (mk, smem, sub_k, ra, rb) = tsh_mma_sync_check(
+        arch,
+        (tile_m, tile_n, tile_k),
+        elem_mode,
+        stages,
+        use_dynamic_smem,
+    );
+    if mk == -1 { #unsupportedArch } else if mk == -2 { #invalidWmmaShape } else if mk == -3 {
+        #smemLimitExceeded
     } else {
-        mk = if elem_mode >= TS_MMA[#i8] then 32 else 16;
-        if stages < 1
-            || stages > 4
-            || tile_m < 16
-            || tile_n < 8
-            || tile_k < mk
-            || tile_m mod 16 != 0
-            || tile_n mod 8 != 0
-            || tile_k mod mk != 0 { #invalidWmmaShape } else {
-            ab = if elem_mode >= TS_MMA[#i8] then 1 else if elem_mode == TS_MMA[#tf32] then 4 else 2;
-            pad = if ab == 1 then 16 else if ab == 2 then 8 else 4;
-            smem = stages * (tile_m * (tile_k + pad) + tile_k * (tile_n + pad)) * ab;
-            if smem > ts_smem_cap_bytes(arch, use_dynamic_smem) { #smemLimitExceeded } else {
-                tf = elem_mode == TS_MMA[#tf32];
-                TsMmaSyncTileDesc(
-                    arch_id: arch,
-                    mma_m: 16,
-                    mma_n: 8,
-                    mma_k: mk,
-                    elem_mode:,
-                    warps_m: tile_m div 16,
-                    warps_n: tile_n div 8,
-                    k_steps: tile_k div mk,
-                    sub_k_ops: if tf then 2 else 1,
-                    smem_bytes: smem,
-                    use_dynamic_smem:,
-                    regs_a_per_thread: if tf then 8 else 4,
-                    regs_b_per_thread: if tf then 4 else 2,
-                    regs_c_per_thread: 4,
-                    ptx_op: ts_mma_sync_ptx_op(elem_mode),
-                )
-            }
-        }
+        TsMmaSyncTileDesc(
+            arch_id: arch,
+            mma_m: 16,
+            mma_n: 8,
+            mma_k: mk,
+            elem_mode:,
+            warps_m: tile_m div 16,
+            warps_n: tile_n div 8,
+            k_steps: tile_k div mk,
+            sub_k_ops: sub_k,
+            smem_bytes: smem,
+            use_dynamic_smem:,
+            regs_a_per_thread: ra,
+            regs_b_per_thread: rb,
+            regs_c_per_thread: 4,
+            ptx_op: tsh_mma_sync_ptx_op(elem_mode),
+        )
     }
-}
-
-/// Computes max resident blocks/SM by registers using 256-reg/warp granularity and 4 SM partitions.
-local ts_blocks_by_regs(spec: TsArchSpec, threads: int[1..], regs_per_thread: int[1..]) -> int {
-    rpw = ts_ceil_div(regs_per_thread * spec.warp_size, spec.reg_alloc_granularity)
-        * spec.reg_alloc_granularity;
-    spec.regs_per_sm div spec.sm_partitions div rpw * spec.sm_partitions div (threads div spec.warp_size)
-}
-
-/// Computes exact occupancy with 256-reg/warp allocation granularity and static or dynamic SMEM cap.
-local ts_occupancy_raw(
-    spec: TsArchSpec,
-    sched: TsGemmSchedule,
-    threads: int[1..],
-    regs_per_thread: int[1..],
-    elem_bytes: int,
-    use_dynamic_smem: bool,
-) -> TsOccupancyBound {
-    sb = sched.smem_bytes;
-    cap = if use_dynamic_smem then spec.dynamic_smem_limit_bytes else spec.static_smem_limit_bytes;
-    by_reg = ts_blocks_by_regs(spec, threads, regs_per_thread);
-    by_thr = spec.max_threads_per_sm div threads;
-    by_smem = if sb > 0 then cap div sb else spec.max_blocks_per_sm;
-    act = ts_min(spec.max_blocks_per_sm, ts_min(by_thr, ts_min(by_smem, by_reg)));
-    lim = if act == by_smem && by_smem < by_thr && by_smem <= by_reg { 2 } else if act == by_reg
-        && by_reg < by_thr { 3 } else if act == by_thr && by_thr <= spec.max_blocks_per_sm { 1 } else { 4 };
-    max_w = spec.max_threads_per_sm div spec.warp_size;
-    act_w = act * (threads div spec.warp_size);
-    bio = (sched.tile_m * sched.tile_k + sched.tile_k * sched.tile_n) * elem_bytes;
-    ai = if bio > 0 then 2 * sched.tile_m * sched.tile_n * sched.tile_k * 100 div bio else 0;
-    TsOccupancyBound(
-        blocks_by_threads: by_thr,
-        blocks_by_smem: by_smem,
-        blocks_by_regs: by_reg,
-        active_blocks_per_sm: act,
-        active_warps_per_sm: act_w,
-        max_warps_per_sm: max_w,
-        occupancy_pct: act_w * 100 div max_w,
-        limiting_factor: lim,
-        arith_intensity_x100: ai,
-    )
 }
 
 /// Computes exact SM occupancy using 256-reg/warp granularity and static or opt-in dynamic SMEM cap.
@@ -461,12 +363,32 @@ ts_compute_occupancy_mode(
     elem_bytes: int,
     use_dynamic_smem: bool,
 ) -> TsOccupancyBound | #regLimitExceeded | #invalidTileShape {
-    spec = ts_arch_spec(sched.arch_id);
     threads = sched.block_x * sched.block_y;
     if !(regs_per_thread is int[1..=255]) || !(threads is int[1..]) || threads < TS[#warp] || elem_bytes < 1 {
         #invalidTileShape
-    } else if ts_blocks_by_regs(spec, threads, regs_per_thread) < 1 { #regLimitExceeded } else {
-        ts_occupancy_raw(spec, sched, threads, regs_per_thread, elem_bytes, use_dynamic_smem)
+    } else {
+        (bt, bs, br, act, lim, mw, aw, pct, ai) = tsh_occupancy_metrics(
+            sched.arch_id,
+            use_dynamic_smem,
+            sched.smem_bytes,
+            threads,
+            regs_per_thread,
+            (sched.tile_m, sched.tile_n, sched.tile_k),
+            elem_bytes,
+        );
+        if br < 1 { #regLimitExceeded } else {
+            TsOccupancyBound(
+                blocks_by_threads: bt,
+                blocks_by_smem: bs,
+                blocks_by_regs: br,
+                active_blocks_per_sm: act,
+                active_warps_per_sm: aw,
+                max_warps_per_sm: mw,
+                occupancy_pct: pct,
+                limiting_factor: lim,
+                arith_intensity_x100: ai,
+            )
+        }
     }
 }
 
@@ -475,21 +397,94 @@ ts_compute_occupancy(sched: TsGemmSchedule, regs_per_thread: int, elem_bytes: in
     | #regLimitExceeded
     | #invalidTileShape = ts_compute_occupancy_mode(sched, regs_per_thread, elem_bytes, false);
 
-/// Linear `O(n)` multi-block tile + WMMA + occupancy planning batch benchmark for PMU scaling.
-ts_bench_plan_batch_linear(n: int) -> int {
-    spec = ts_arch_spec(TS_ARCH[#sm86]);
-    loop i {
-        initial acc = 0;
-        while i < n;
-        dim = 64 + i mod 4 * 32;
-        acc' = (acc
-            + match ts_plan_gemm_schedule(TS_ARCH[#sm86], dim, dim, dim, 1, 16, 16, 16, 4, true, -1) {
-                (sc is TsGemmSchedule) -> sc.grid_x * sc.grid_y
-                    + sc.smem_bytes
-                    + ts_occupancy_raw(spec, sc, 256, 32, 4, false).occupancy_pct,
-                _ -> 0,
-            })
-            mod 1000000007;
-        acc'
+/// Computes the GF(2) XOR bank-swizzled shared-memory tile load/store address offset (`col ^ (row & 0x7)`
+/// when `mask = 7, shift = 0`, or `col ^ ((row & mask) << shift)` in general) with zero padding overhead.
+ts_swizzle_smem_offset(row: int, col: int, cols: int, mask: int, shift: int) -> int = tts_swizzle_tile_offset(
+    row,
+    col,
+    cols,
+    mask,
+    shift,
+);
+
+/// Plans a zero-padding GF(2) XOR bank-swizzled multi-block GEMM/transpose tile schedule wired to
+/// `tensor_tile_swizzle.zed`, proving 0 bank conflicts across 32 banks and reporting exact SMEM savings.
+ts_plan_swizzled_tile_schedule(
+    arch: TsArchId,
+    mat_m: int,
+    mat_n: int,
+    mat_k: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    elem_bytes: int,
+    vec_elems: int,
+    double_buf: bool,
+) -> TsSwizzledTileSchedule | TsError {
+    if !tsh_pos3(mat_m, mat_n, mat_k) || tile_m * tile_n > 1024 || tile_m * tile_n mod TS[#warp] != 0 {
+        #invalidTileShape
+    } else {
+        match tts_plan_verified_gemm_swizzle(tile_m, tile_n, tile_k, elem_bytes, vec_elems) {
+            (ma, sa, mb, sb, un_cf) -> {
+                (stages, smem, saved) = tsh_swizzle_smem_check(
+                    arch,
+                    (tile_m, tile_n, tile_k),
+                    elem_bytes,
+                    double_buf,
+                );
+                if stages < 0 { #smemLimitExceeded } else {
+                    sc = TsGemmSchedule(
+                        arch_id: arch,
+                        grid_x: tsh_ceil_div(mat_n, tile_n),
+                        grid_y: tsh_ceil_div(mat_m, tile_m),
+                        grid_z: 1,
+                        block_x: tile_n,
+                        block_y: tile_m,
+                        tile_m:,
+                        tile_n:,
+                        tile_k:,
+                        stages:,
+                        pad_a: 0,
+                        pad_b: 0,
+                        smem_bytes: smem,
+                        bank_conflicts_a: 1,
+                        bank_conflicts_b: 1,
+                        k_tiles: tsh_ceil_div(mat_k, tile_k),
+                    );
+                    TsSwizzledTileSchedule(
+                        sched: sc,
+                        mask_a: ma,
+                        shift_a: sa,
+                        mask_b: mb,
+                        shift_b: sb,
+                        unswizzled_conflicts: un_cf,
+                        swizzled_conflicts: 0,
+                        smem_saved_bytes: saved,
+                    )
+                }
+            },
+            #smemLimitExceeded -> #smemLimitExceeded,
+            #invalidSwizzle -> #bankConflict,
+            _ -> #invalidTileShape,
+        }
     }
 }
+
+/// Linear `O(n)` multi-block tile + WMMA + occupancy planning batch benchmark for PMU scaling.
+ts_bench_plan_batch_linear(n: int) -> int = loop i {
+    initial acc = 0;
+    while i < n;
+    dim = 64 + i mod 4 * 32;
+    acc' = (acc
+        + match ts_plan_gemm_schedule(TS_ARCH[#sm86], dim, dim, dim, 1, 16, 16, 16, 4, true, -1) {
+            (sc is TsGemmSchedule) -> sc.grid_x * sc.grid_y
+                + sc.smem_bytes
+                + match ts_compute_occupancy(sc, 32, 4) {
+                    (o is TsOccupancyBound) -> o.occupancy_pct,
+                    _ -> 0,
+                },
+            _ -> 0,
+        })
+        mod 1000000007;
+    acc'
+};

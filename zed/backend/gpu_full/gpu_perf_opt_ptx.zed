@@ -1,0 +1,469 @@
+//! Pure-Zed CUDA PTX 8.0 (`sm_80`) emitters for warp butterfly tree reductions (`shfl.sync.bfly.b32`, full
+//! active mask `0xffffffff`, 0 SMEM inside 32-lane warps), vectorized coalesced `ld.global.v2.f64`/
+//! `st.global.v2.f64`/`ld.global.v4.f32`/`st.global.v4.f32` dot-product & stencil kernels (strict
+//! `-ffp-contract=off` unless `@approx` is active), and bank-conflict-free GF(2) XOR shared-memory transpose
+//! (`zed/backend/gpu_full/gpu_perf_opt_ptx.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import gpu_perf_opt_spec.{
+    GpoTrPlan,
+    GpoVecPlan,
+    GpuBflyReduceSpec,
+    GpuDtype,
+    GpuPerfError,
+    GpuRedOp,
+    GpuSwizzleTransposeSpec,
+    GpuVecKernelSpec,
+    gpo_dtype_bytes,
+    gpo_int_str,
+    gpo_validate_bfly,
+    gpo_validate_transpose,
+    gpo_validate_vec,
+};
+import ptx_cuda_verify.{kv_verify_ptx_text};
+
+/// Returns `(ptx_ty, v_reg, peer_reg, reg_decl)` for element dtype [dt].
+local ptx_dt_regs(dt: GpuDtype) -> (Utf8String, Utf8String, Utf8String, Utf8String) = match dt {
+    #i32 -> (".s32", "%rv", "%rp", "  .reg .s32 %rv, %rp;\n"),
+    #i64 -> (".s64", "%rdv", "%rdp", "  .reg .s64 %rdv, %rdp;\n"),
+    #f32 -> (".f32", "%fv", "%fp", "  .reg .f32 %fv, %fp;\n"),
+    #f64 -> (".f64", "%fdv", "%fdp", "  .reg .f64 %fdv, %fdp;\n"),
+};
+
+/// Returns exact PTX reduction instruction mnemonic for `(op, dt)`.
+local ptx_red_mnem(op: GpuRedOp, dt: GpuDtype) -> Utf8String {
+    base = match op { #sum -> "add", #min -> "min", #max -> "max" };
+    (ty, _, _, _) = ptx_dt_regs(dt);
+    base ++ ty
+}
+
+/// Emits one ascending butterfly XOR shuffle step (`delta` in `{1, 2, 4, 8, 16}`) with mask `0xffffffff`.
+local ptx_bfly_step(dt: GpuDtype, op: GpuRedOp, delta: int) -> Utf8String {
+    (_, v, p, _) = ptx_dt_regs(dt);
+    (mn, ds) = (ptx_red_mnem(op, dt), gpo_int_str(delta));
+    if gpo_dtype_bytes(dt) == 8 {
+        "  mov.b64 {%r_lo, %r_hi}, "
+            ++ v
+            ++ ";\n  shfl.sync.bfly.b32 %r_lo2, %r_lo, "
+            ++ ds
+            ++ ", 31, 0xffffffff;\n  shfl.sync.bfly.b32 %r_hi2, %r_hi, "
+            ++ ds
+            ++ ", 31, 0xffffffff;\n  mov.b64 "
+            ++ p
+            ++ ", {%r_lo2, %r_hi2};\n  "
+            ++ mn
+            ++ " "
+            ++ v
+            ++ ", "
+            ++ v
+            ++ ", "
+            ++ p
+            ++ ";\n"
+    } else {
+        "  shfl.sync.bfly.b32 "
+            ++ p
+            ++ ", "
+            ++ v
+            ++ ", "
+            ++ ds
+            ++ ", 31, 0xffffffff;\n  "
+            ++ mn
+            ++ " "
+            ++ v
+            ++ ", "
+            ++ v
+            ++ ", "
+            ++ p
+            ++ ";\n"
+    }
+}
+
+/// Emits ascending canonical balanced-tree butterfly steps (`1, 2, 4, ..., max_delta`).
+local ptx_bfly_chain(dt: GpuDtype, op: GpuRedOp, n_lanes: int) -> Utf8String = loop {
+    initial d = 1;
+    initial .s = "";
+    while d < n_lanes;
+    s' = s ++ ptx_bfly_step(dt, op, d);
+    d' = d * 2;
+}.s;
+
+/// Emits cross-warp shared-memory butterfly epilogue for multi-warp blocks (`warps > 1`).
+local ptx_cross_warp_bfly(dt: GpuDtype, op: GpuRedOp, warps: int) -> Utf8String {
+    (ty, v, _, _) = ptx_dt_regs(dt);
+    eb_s = gpo_int_str(gpo_dtype_bytes(dt));
+    "  and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;\n"
+        ++ "  setp.eq.u32 %p0, %r_lane, 0;\n"
+        ++ "  mov.u64 %rd_sm, warp_scratch;\n"
+        ++ "  mul.wide.u32 %rd_so, %r_warp, "
+        ++ eb_s
+        ++ "; add.u64 %rd_sa, %rd_sm, %rd_so;\n"
+        ++ "  @%p0 st.shared"
+        ++ ty
+        ++ " [%rd_sa], "
+        ++ v
+        ++ ";\n  bar.sync 0;\n"
+        ++ "  and.b32 %r_cl, %r_lane, "
+        ++ gpo_int_str(warps - 1)
+        ++ ";\n  mul.wide.u32 %rd_so, %r_cl, "
+        ++ eb_s
+        ++ "; add.u64 %rd_sa, %rd_sm, %rd_so;\n"
+        ++ "  ld.shared"
+        ++ ty
+        ++ " "
+        ++ v
+        ++ ", [%rd_sa];\n"
+        ++ ptx_bfly_chain(dt, op, warps)
+}
+
+/// Emits scalar shared-memory canonical balanced-tree reduction baseline (`use_shuffle == false`).
+local ptx_scalar_smem_tree(dt: GpuDtype, op: GpuRedOp, n: int) -> Utf8String {
+    (ty, v, p, _) = ptx_dt_regs(dt);
+    (mn, eb_s, nm1) = (ptx_red_mnem(op, dt), gpo_int_str(gpo_dtype_bytes(dt)), gpo_int_str(n - 1));
+    init_s = "  mov.u64 %rd_sm, sdata;\n"
+        ++ "  mul.wide.u32 %rd_so, %r_tid, "
+        ++ eb_s
+        ++ "; add.u64 %rd_sa, %rd_sm, %rd_so;\n"
+        ++ "  st.shared"
+        ++ ty
+        ++ " [%rd_sa], "
+        ++ v
+        ++ ";\n  bar.sync 0;\n";
+    loop {
+        initial step = 1;
+        initial .s = init_s;
+        while step < n;
+        s' = s
+            ++ "  and.b32 %r_m, %r_tid, "
+            ++ gpo_int_str(step * 2 - 1)
+            ++ "; setp.eq.u32 %p0, %r_m, 0;\n"
+            ++ "  add.u32 %r_pr, %r_tid, "
+            ++ gpo_int_str(step)
+            ++ "; and.b32 %r_pr, %r_pr, "
+            ++ nm1
+            ++ ";\n  mul.wide.u32 %rd_so, %r_pr, "
+            ++ eb_s
+            ++ "; add.u64 %rd_sa2, %rd_sm, %rd_so;\n"
+            ++ "  @%p0 ld.shared"
+            ++ ty
+            ++ " "
+            ++ p
+            ++ ", [%rd_sa2];\n  @%p0 "
+            ++ mn
+            ++ " "
+            ++ v
+            ++ ", "
+            ++ v
+            ++ ", "
+            ++ p
+            ++ ";\n  @%p0 st.shared"
+            ++ ty
+            ++ " [%rd_sa], "
+            ++ v
+            ++ ";\n  bar.sync 0;\n";
+        step' = step * 2;
+    }.s
+}
+
+/// Emits post-emit-verified PTX 8.0 warp/subgroup butterfly tree reduction (or scalar SMEM baseline).
+gpu_emit_bfly_reduce_ptx(spec: GpuBflyReduceSpec) -> Utf8String | GpuPerfError = match gpo_validate_bfly(
+    spec,
+) {
+    #ok -> {
+        (ty, v, _, rdecl) = ptx_dt_regs(spec.dtype);
+        (eb_s, warps) = (gpo_int_str(gpo_dtype_bytes(spec.dtype)), spec.block_threads div 32);
+        smem_decl = if !spec.use_shuffle {
+            "  .shared .align 8 " ++ ty ++ " sdata[" ++ gpo_int_str(spec.block_threads) ++ "];\n"
+        } else if warps > 1 {
+            "  .shared .align 8 " ++ ty ++ " warp_scratch[" ++ gpo_int_str(warps) ++ "];\n"
+        } else { "" };
+        conv_bar = if spec.use_shuffle && spec.insert_converge_barrier then "  bar.sync 0;\n" else "";
+        core = if !spec.use_shuffle { ptx_scalar_smem_tree(spec.dtype, spec.op, spec.block_threads) } else {
+            conv_bar
+                ++ ptx_bfly_chain(spec.dtype, spec.op, 32)
+                ++ (if warps > 1 then ptx_cross_warp_bfly(spec.dtype, spec.op, warps) else "")
+        };
+        ptx = ".version 8.0\n.target sm_80\n.address_size 64\n\n"
+            ++ ".visible .entry zed_bfly_reduce(.param .u64 p_in, .param .u64 p_out) {\n"
+            ++ smem_decl
+            ++ "  .reg .u32 %r_tid, %r_bx, %r_nt, %r_gid, %r_lane, %r_warp, %r_cl, %r_m, %r_pr;\n"
+            ++ "  .reg .b32 %r_lo, %r_hi, %r_lo2, %r_hi2;\n"
+            ++ "  .reg .u64 %rd_in, %rd_out, %rd_off, %rd_ia, %rd_oa, %rd_sm, %rd_so, %rd_sa, %rd_sa2;\n"
+            ++ rdecl
+            ++ "  .reg .pred %p0;\n"
+            ++ "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_out, [p_out];\n"
+            ++ "  mov.u32 %r_tid, %tid.x; mov.u32 %r_bx, %ctaid.x; mov.u32 %r_nt, %ntid.x;\n"
+            ++ "  mad.lo.u32 %r_gid, %r_bx, %r_nt, %r_tid;\n"
+            ++ "  mul.wide.u32 %rd_off, %r_gid, "
+            ++ eb_s
+            ++ "; add.u64 %rd_ia, %rd_in, %rd_off;\n"
+            ++ "  ld.global"
+            ++ ty
+            ++ " "
+            ++ v
+            ++ ", [%rd_ia];\n"
+            ++ core
+            ++ "  setp.eq.u32 %p0, %r_tid, 0;\n"
+            ++ "  mul.wide.u32 %rd_off, %r_bx, "
+            ++ eb_s
+            ++ "; add.u64 %rd_oa, %rd_out, %rd_off;\n"
+            ++ "  @%p0 st.global"
+            ++ ty
+            ++ " [%rd_oa], "
+            ++ v
+            ++ ";\n  ret;\n}\n";
+        match kv_verify_ptx_text(ptx) { (is int) -> ptx, _ -> #postEmitVerifyFailed }
+    },
+    err -> err,
+};
+
+/// Emits coalesced vector (`v2.f64`/`v4.f32`) or fail-closed scalar global loads for `(p_a, p_b)`.
+local ptx_vec_loads(is_f64: bool, use_vec: bool) -> Utf8String = if is_f64 {
+    if use_vec {
+        "  ld.global.v2.f64 {%fd0, %fd1}, [%rd_pa];\n" ++ "  ld.global.v2.f64 {%fd2, %fd3}, [%rd_pb];\n"
+    } else {
+        "  ld.global.f64 %fd0, [%rd_pa]; add.u64 %rd_t, %rd_pa, 8; ld.global.f64 %fd1, [%rd_t];\n"
+            ++ "  ld.global.f64 %fd2, [%rd_pb]; add.u64 %rd_t, %rd_pb, 8; ld.global.f64 %fd3, [%rd_t];\n"
+    }
+} else if use_vec {
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_pa];\n"
+        ++ "  ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%rd_pb];\n"
+} else {
+    "  ld.global.f32 %f0, [%rd_pa]; add.u64 %rd_t, %rd_pa, 4; ld.global.f32 %f1, [%rd_t];\n"
+        ++ "  add.u64 %rd_t, %rd_pa, 8; ld.global.f32 %f2, [%rd_t];\n"
+        ++ "  add.u64 %rd_t, %rd_pa, 12; ld.global.f32 %f3, [%rd_t];\n"
+        ++ "  ld.global.f32 %f4, [%rd_pb]; add.u64 %rd_t, %rd_pb, 4; ld.global.f32 %f5, [%rd_t];\n"
+        ++ "  add.u64 %rd_t, %rd_pb, 8; ld.global.f32 %f6, [%rd_t];\n"
+        ++ "  add.u64 %rd_t, %rd_pb, 12; ld.global.f32 %f7, [%rd_t];\n"
+};
+
+/// Emits stencil compute + vector/scalar store body (`out = a * b + a`; no `fma.rn` unless [approx]).
+local ptx_vec_stencil_body(is_f64: bool, use_vec: bool, approx: bool) -> Utf8String = if is_f64 {
+    alu = if approx { "  fma.rn.f64 %fd4, %fd0, %fd2, %fd0;\n  fma.rn.f64 %fd5, %fd1, %fd3, %fd1;\n" } else {
+        "  mul.f64 %fd4, %fd0, %fd2; add.f64 %fd4, %fd4, %fd0;\n"
+            ++ "  mul.f64 %fd5, %fd1, %fd3; add.f64 %fd5, %fd5, %fd1;\n"
+    };
+    st = if use_vec { "  st.global.v2.f64 [%rd_po], {%fd4, %fd5};\n" } else {
+        "  st.global.f64 [%rd_po], %fd4; add.u64 %rd_t, %rd_po, 8; st.global.f64 [%rd_t], %fd5;\n"
+    };
+    alu ++ st
+} else {
+    alu = if approx {
+        "  fma.rn.f32 %f8, %f0, %f4, %f0; fma.rn.f32 %f9, %f1, %f5, %f1;\n"
+            ++ "  fma.rn.f32 %f10, %f2, %f6, %f2; fma.rn.f32 %f11, %f3, %f7, %f3;\n"
+    } else {
+        "  mul.f32 %f8, %f0, %f4; add.f32 %f8, %f8, %f0;\n"
+            ++ "  mul.f32 %f9, %f1, %f5; add.f32 %f9, %f9, %f1;\n"
+            ++ "  mul.f32 %f10, %f2, %f6; add.f32 %f10, %f10, %f2;\n"
+            ++ "  mul.f32 %f11, %f3, %f7; add.f32 %f11, %f11, %f3;\n"
+    };
+    st = if use_vec { "  st.global.v4.f32 [%rd_po], {%f8, %f9, %f10, %f11};\n" } else {
+        "  st.global.f32 [%rd_po], %f8; add.u64 %rd_t, %rd_po, 4; st.global.f32 [%rd_t], %f9;\n"
+            ++ "  add.u64 %rd_t, %rd_po, 8; st.global.f32 [%rd_t], %f10;\n"
+            ++ "  add.u64 %rd_t, %rd_po, 12; st.global.f32 [%rd_t], %f11;\n"
+    };
+    alu ++ st
+};
+
+/// Emits dot-product partial sum + warp butterfly tree reduction + block output store.
+local ptx_vec_dot_body(spec: GpuVecKernelSpec, is_f64: bool) -> Utf8String {
+    (ty, v, _, _) = ptx_dt_regs(spec.dtype);
+    (eb_s, warps) = (gpo_int_str(gpo_dtype_bytes(spec.dtype)), spec.block_threads div 32);
+    part = if is_f64 {
+        if spec.approx { "  mul.f64 %fd4, %fd0, %fd2; fma.rn.f64 %fdv, %fd1, %fd3, %fd4;\n" } else {
+            "  mul.f64 %fd4, %fd0, %fd2; mul.f64 %fd5, %fd1, %fd3; add.f64 %fdv, %fd4, %fd5;\n"
+        }
+    } else if spec.approx {
+        "  mul.f32 %f8, %f0, %f4; fma.rn.f32 %f8, %f1, %f5, %f8;\n"
+            ++ "  fma.rn.f32 %f8, %f2, %f6, %f8; fma.rn.f32 %fv, %f3, %f7, %f8;\n"
+    } else {
+        "  mul.f32 %f8, %f0, %f4; mul.f32 %f9, %f1, %f5; add.f32 %f8, %f8, %f9;\n"
+            ++ "  mul.f32 %f10, %f2, %f6; mul.f32 %f11, %f3, %f7; add.f32 %f10, %f10, %f11;\n"
+            ++ "  add.f32 %fv, %f8, %f10;\n"
+    };
+    part
+        ++ ptx_bfly_chain(spec.dtype, #sum, 32)
+        ++ (if warps > 1 then ptx_cross_warp_bfly(spec.dtype, #sum, warps) else "")
+        ++ "  setp.eq.u32 %p0, %r_tid, 0;\n"
+        ++ "  mul.wide.u32 %rd_off, %r_bx, "
+        ++ eb_s
+        ++ "; add.u64 %rd_oa, %rd_out, %rd_off;\n"
+        ++ "  @%p0 st.global"
+        ++ ty
+        ++ " [%rd_oa], "
+        ++ v
+        ++ ";\n"
+}
+
+/// Emits post-emit-verified PTX 8.0 vectorized coalesced (`v2.f64`/`v4.f32`) dot-product or stencil kernel,
+/// failing closed to scalar loads/stores on `< 16B` alignment or non-contiguity and preserving
+/// `-ffp-contract=off` unless `spec.approx` (`@approx`) is active.
+gpu_emit_vec_kernel_ptx(spec: GpuVecKernelSpec) -> Utf8String | GpuPerfError = match gpo_validate_vec(spec) {
+    (vp is GpoVecPlan) -> {
+        use_vec = vp.use_vec;
+        is_f64 = spec.dtype == #f64;
+        (ty, _, _, rdecl) = ptx_dt_regs(spec.dtype);
+        warps = spec.block_threads div 32;
+        smem_decl = if spec.kind == #vecDot && warps > 1 {
+            "  .shared .align 8 " ++ ty ++ " warp_scratch[" ++ gpo_int_str(warps) ++ "];\n"
+        } else { "" };
+        fregs = if is_f64 then "  .reg .f64 %fd<6>;\n" else "  .reg .f32 %f<12>;\n";
+        body = if spec.kind == #vecStencil { ptx_vec_stencil_body(is_f64, use_vec, spec.approx) } else {
+            ptx_vec_dot_body(spec, is_f64)
+        };
+        ptx = ".version 8.0\n.target sm_80\n.address_size 64\n\n"
+            ++ ".visible .entry zed_vec_kernel(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out) {\n"
+            ++ smem_decl
+            ++ "  .reg .u32 %r_tid, %r_bx, %r_nt, %r_gid, %r_lane, %r_warp, %r_cl;\n"
+            ++ "  .reg .b32 %r_lo, %r_hi, %r_lo2, %r_hi2;\n"
+            ++ "  .reg .u64 %rd_a, %rd_b, %rd_out, %rd_off, %rd_pa, %rd_pb, %rd_po, %rd_t;\n"
+            ++ "  .reg .u64 %rd_oa, %rd_sm, %rd_so, %rd_sa;\n"
+            ++ fregs
+            ++ rdecl
+            ++ "  .reg .pred %p0;\n"
+            ++ "  ld.param.u64 %rd_a, [p_a]; ld.param.u64 %rd_b, [p_b]; ld.param.u64 %rd_out, [p_out];\n"
+            ++ "  mov.u32 %r_tid, %tid.x; mov.u32 %r_bx, %ctaid.x; mov.u32 %r_nt, %ntid.x;\n"
+            ++ "  mad.lo.u32 %r_gid, %r_bx, %r_nt, %r_tid;\n"
+            ++ "  mul.wide.u32 %rd_off, %r_gid, 16;\n"
+            ++ "  add.u64 %rd_pa, %rd_a, %rd_off; add.u64 %rd_pb, %rd_b, %rd_off;\n"
+            ++ "  add.u64 %rd_po, %rd_out, %rd_off;\n"
+            ++ ptx_vec_loads(is_f64, use_vec)
+            ++ body
+            ++ "  ret;\n}\n";
+        match kv_verify_ptx_text(ptx) { (is int) -> ptx, _ -> #postEmitVerifyFailed }
+    },
+    err -> err,
+};
+
+/// Emits cooperative global->swizzled-SMEM store loop for `gpu_emit_swizzle_transpose_ptx`.
+local ptx_tr_store_loop(
+    ty: Utf8String,
+    eb_lg: Utf8String,
+    zlit: Utf8String,
+    td_s: Utf8String,
+    ly_s: Utf8String,
+    lg_s: Utf8String,
+    sw: Utf8String,
+) -> Utf8String = "  mov.u32 %r_ro, 0;\nL_ST:\n"
+    ++ "  setp.ge.u32 %p_lp, %r_ro, "
+    ++ td_s
+    ++ "; @%p_lp bra L_ST_DONE;\n"
+    ++ "  add.u32 %r_r, %r_ro, %r_ty;\n"
+    ++ "  mad.lo.u32 %r_gr, %r_by, "
+    ++ td_s
+    ++ ", %r_r; mad.lo.u32 %r_gc, %r_bx, "
+    ++ td_s
+    ++ ", %r_tx;\n"
+    ++ "  setp.lt.u32 %p1, %r_gr, %r_m; setp.lt.u32 %p2, %r_gc, %r_n; and.pred %p1, %p1, %p2;\n"
+    ++ "  mov"
+    ++ ty
+    ++ " %fv, "
+    ++ zlit
+    ++ "; mad.lo.u32 %r_idx, %r_gr, %r_n, %r_gc; shl.b32 %r_off, %r_idx, "
+    ++ eb_lg
+    ++ ";\n  cvt.u64.u32 %rd_o, %r_off; add.u64 %rd_a, %rd_in, %rd_o;\n"
+    ++ "  @%p1 ld.global"
+    ++ ty
+    ++ " %fv, [%rd_a];\n"
+    ++ sw
+    ++ "  shl.b32 %r_si, %r_r, "
+    ++ lg_s
+    ++ "; add.u32 %r_si, %r_si, %r_sc; shl.b32 %r_off, %r_si, "
+    ++ eb_lg
+    ++ ";\n  cvt.u64.u32 %rd_o, %r_off; add.u64 %rd_a, %rd_st, %rd_o;\n"
+    ++ "  st.shared"
+    ++ ty
+    ++ " [%rd_a], %fv;\n  add.u32 %r_ro, %r_ro, "
+    ++ ly_s
+    ++ "; bra L_ST;\nL_ST_DONE:\n  bar.sync 0;\n";
+
+/// Emits cooperative transposed swizzled-SMEM->global read loop for `gpu_emit_swizzle_transpose_ptx`.
+local ptx_tr_read_loop(
+    ty: Utf8String,
+    eb_lg: Utf8String,
+    td_s: Utf8String,
+    ly_s: Utf8String,
+    lg_s: Utf8String,
+    sw: Utf8String,
+) -> Utf8String = "  mov.u32 %r_ro, 0;\nL_RD:\n"
+    ++ "  setp.ge.u32 %p_lp, %r_ro, "
+    ++ td_s
+    ++ "; @%p_lp bra L_RD_DONE;\n"
+    ++ "  add.u32 %r_r, %r_ro, %r_ty;\n"
+    ++ sw
+    ++ "  shl.b32 %r_si, %r_tx, "
+    ++ lg_s
+    ++ "; add.u32 %r_si, %r_si, %r_sc; shl.b32 %r_off, %r_si, "
+    ++ eb_lg
+    ++ ";\n  cvt.u64.u32 %rd_o, %r_off; add.u64 %rd_a, %rd_st, %rd_o;\n"
+    ++ "  ld.shared"
+    ++ ty
+    ++ " %fv, [%rd_a];\n"
+    ++ "  mad.lo.u32 %r_gr, %r_bx, "
+    ++ td_s
+    ++ ", %r_r; mad.lo.u32 %r_gc, %r_by, "
+    ++ td_s
+    ++ ", %r_tx;\n"
+    ++ "  setp.lt.u32 %p1, %r_gr, %r_n; setp.lt.u32 %p2, %r_gc, %r_m; and.pred %p1, %p1, %p2;\n"
+    ++ "  mad.lo.u32 %r_idx, %r_gr, %r_m, %r_gc; shl.b32 %r_off, %r_idx, "
+    ++ eb_lg
+    ++ ";\n  cvt.u64.u32 %rd_o, %r_off; add.u64 %rd_a, %rd_out, %rd_o;\n"
+    ++ "  @%p1 st.global"
+    ++ ty
+    ++ " [%rd_a], %fv;\n  add.u32 %r_ro, %r_ro, "
+    ++ ly_s
+    ++ "; bra L_RD;\nL_RD_DONE:\n  ret;\n}\n";
+
+/// Emits post-emit-verified PTX 8.0 zero-padding GF(2) XOR bank-swizzled shared-memory tile transpose.
+gpu_emit_swizzle_transpose_ptx(spec: GpuSwizzleTransposeSpec) -> Utf8String
+    | GpuPerfError = match gpo_validate_transpose(spec) {
+    (tp is GpoTrPlan) -> {
+        (td, ly, lg_d) = (tp.td, tp.ly, tp.lg_d);
+        is_f64 = spec.elem_bytes == 8;
+        (ty, eb_lg, zlit) = if is_f64 then (".f64", "3", "0d0000000000000000") else (
+            ".f32",
+            "2",
+            "0f00000000",
+        );
+        (td_s, ly_s, lg_s) = (gpo_int_str(td), gpo_int_str(ly), gpo_int_str(lg_d));
+        (mk_s, sh_s) = (gpo_int_str(spec.swizzle_mask), gpo_int_str(spec.swizzle_shift));
+        sw1 = if spec.use_swizzle {
+            "  and.b32 %r_sm, %r_r, "
+                ++ mk_s
+                ++ "; shl.b32 %r_sm, %r_sm, "
+                ++ sh_s
+                ++ "; xor.b32 %r_sc, %r_tx, %r_sm;\n"
+        } else { "  mov.u32 %r_sc, %r_tx;\n" };
+        sw2 = if spec.use_swizzle {
+            "  and.b32 %r_sm, %r_tx, "
+                ++ mk_s
+                ++ "; shl.b32 %r_sm, %r_sm, "
+                ++ sh_s
+                ++ "; xor.b32 %r_sc, %r_r, %r_sm;\n"
+        } else { "  mov.u32 %r_sc, %r_r;\n" };
+        hdr = ".version 8.0\n.target sm_80\n.address_size 64\n\n"
+            ++ ".visible .entry zed_swizzle_transpose(.param .u64 p_in, .param .u64 p_out,"
+            ++ " .param .u32 p_m, .param .u32 p_n) {\n"
+            ++ "  .shared .align 16 "
+            ++ ty
+            ++ " stile["
+            ++ gpo_int_str(td * td)
+            ++ "];\n"
+            ++ "  .reg .u32 %r_tx, %r_ty, %r_bx, %r_by, %r_m, %r_n, %r_ro, %r_r, %r_gr, %r_gc;\n"
+            ++ "  .reg .u32 %r_sm, %r_sc, %r_si, %r_idx, %r_off;\n"
+            ++ "  .reg .u64 %rd_in, %rd_out, %rd_st, %rd_a, %rd_o;\n"
+            ++ "  .reg "
+            ++ ty
+            ++ " %fv;\n  .reg .pred %p_lp, %p1, %p2;\n"
+            ++ "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_out, [p_out];\n"
+            ++ "  ld.param.u32 %r_m, [p_m]; ld.param.u32 %r_n, [p_n];\n"
+            ++ "  mov.u64 %rd_st, stile;\n"
+            ++ "  mov.u32 %r_tx, %tid.x; mov.u32 %r_ty, %tid.y;\n"
+            ++ "  mov.u32 %r_bx, %ctaid.x; mov.u32 %r_by, %ctaid.y;\n";
+        ptx = hdr
+            ++ ptx_tr_store_loop(ty, eb_lg, zlit, td_s, ly_s, lg_s, sw1)
+            ++ ptx_tr_read_loop(ty, eb_lg, td_s, ly_s, lg_s, sw2);
+        match kv_verify_ptx_text(ptx) { (is int) -> ptx, _ -> #postEmitVerifyFailed }
+    },
+    err -> err,
+};

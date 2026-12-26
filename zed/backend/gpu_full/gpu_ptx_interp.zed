@@ -4,6 +4,7 @@
 
 PortCaps = [];
 
+import gpu_ptx_interp_ext.{PO_EXT, ptx_decode_f64_bits};
 import gpu_ptx_interp_ops.{
     PO,
     PtxCta,
@@ -18,17 +19,139 @@ import gpu_ptx_interp_ops.{
     ptx_parse_prog,
 };
 
+/// Dynamic execution statistics returned by `ptx_exec_compute_stats`.
+struct PtxExecStats { out: [f64], dyn_insns: int, dyn_smem_ops: int, dyn_vec_ops: int, dyn_shfl_ops: int }
+
+/// Per-CTA read-only launch environment for PTX instruction evaluation.
+local struct PtxEnv { lx: int, ly: int, bx: int, by: int, b0: [f64], b1: [f64], dims: [int], out_tag: int }
+
+/// Bounds-checked `f64` lookup selecting global buffer `(e.b0, e.b1, out_buf)` by [tag].
+local ptx_gbuf_f(tag: int, e: PtxEnv, ob: [f64], idx: int) -> f64 = if tag == 1 {
+    pf_g(e.b0, idx, 0.0)
+} else if tag == 2 { pf_g(e.b1, idx, 0.0) } else { pf_g(ob, idx, 0.0) };
+
+/// Executes vectorized (`v2.f64`/`v4.f32`) and integer global/shared PTX memory ops.
+local ptx_exec_ext_mem(s: PtxCta, op: PtxOp, t: int, base: int, cip: int, e: PtxEnv) -> PtxCta {
+    k = op.kind;
+    if k == PO_EXT[#ld_g_v2] || k == PO_EXT[#ld_g_v4] {
+        addr = pi_g(s.iv, base + (if k == PO_EXT[#ld_g_v2] then op.a1 else op.a3), 0) + op.imm;
+        (tag, boff) = (shr(addr, 32), bitAnd(addr, 4294967295));
+        if tag < 1 || tag > 3 || boff mod 16 != 0 { s with { err = true } } else {
+            idx = boff div op.eb;
+            fv1 = pf_s(
+                pf_s(s.fv, base + op.dst, ptx_gbuf_f(tag, e, s.out_buf, idx)),
+                base + op.a0,
+                ptx_gbuf_f(tag, e, s.out_buf, idx + 1),
+            );
+            fv2 = if k == PO_EXT[#ld_g_v4] {
+                pf_s(
+                    pf_s(fv1, base + op.a1, ptx_gbuf_f(tag, e, s.out_buf, idx + 2)),
+                    base + op.a2,
+                    ptx_gbuf_f(tag, e, s.out_buf, idx + 3),
+                )
+            } else { fv1 };
+            s with { fv = fv2, ip = pi_s(s.ip, t, cip + 1), dyn_vec_ops = s.dyn_vec_ops + 1 }
+        }
+    } else if k == PO_EXT[#st_g_v2] || k == PO_EXT[#st_g_v4] {
+        addr = pi_g(s.iv, base + op.a0, 0) + (if k == PO_EXT[#st_g_v2] then op.imm else 0);
+        (tag, boff) = (shr(addr, 32), bitAnd(addr, 4294967295));
+        if tag != e.out_tag || boff mod 16 != 0 { s with { err = true } } else {
+            idx = boff div op.eb;
+            o1 = pf_s(
+                pf_s(s.out_buf, idx, pf_g(s.fv, base + op.a1, 0.0)),
+                idx + 1,
+                pf_g(s.fv, base + op.a2, 0.0),
+            );
+            o2 = if k == PO_EXT[#st_g_v4] {
+                pf_s(
+                    pf_s(o1, idx + 2, pf_g(s.fv, base + op.a3, 0.0)),
+                    idx + 3,
+                    pf_g(s.fv, base + op.imm, 0.0),
+                )
+            } else { o1 };
+            s with { out_buf = o2, ip = pi_s(s.ip, t, cip + 1), dyn_vec_ops = s.dyn_vec_ops + 1 }
+        }
+    } else if k == PO_EXT[#ld_gi] || k == PO_EXT[#st_gi] {
+        addr = pi_g(s.iv, base + op.a0, 0) + op.imm;
+        (tag, idx) = (shr(addr, 32), bitAnd(addr, 4294967295) div op.eb);
+        if k == PO_EXT[#ld_gi] {
+            if tag < 1 || tag > 3 { s with { err = true } } else {
+                v = trunc(ptx_gbuf_f(tag, e, s.out_buf, idx)) else #notFinite -> @sentinel 0;
+                s with { iv = pi_s(s.iv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
+            }
+        } else if tag != e.out_tag { s with { err = true } } else {
+            s with {
+                out_buf = pf_s(s.out_buf, idx, f64(pi_g(s.iv, base + op.a1, 0))),
+                ip = pi_s(s.ip, t, cip + 1),
+            }
+        }
+    } else {
+        addr = if op.a0 >= 0 then pi_g(s.iv, base + op.a0, 0) else op.imm;
+        idx = bitAnd(addr, 4294967295) div op.eb;
+        if idx < 0 || idx >= s.smem.len { s with { err = true } } else if k == PO_EXT[#ld_si] {
+            iv_s = trunc(pf_g(s.smem, idx, 0.0)) else #notFinite -> @sentinel 0;
+            s with {
+                iv = pi_s(s.iv, base + op.dst, iv_s),
+                ip = pi_s(s.ip, t, cip + 1),
+                dyn_smem_ops = s.dyn_smem_ops + 1,
+            }
+        } else {
+            s with {
+                smem = pf_s(s.smem, idx, f64(pi_g(s.iv, base + op.a1, 0))),
+                ip = pi_s(s.ip, t, cip + 1),
+                dyn_smem_ops = s.dyn_smem_ops + 1,
+            }
+        }
+    }
+}
+
+/// Executes extended PTX split/join, vector/int memory, `min`/`max`, and FP ops.
+local ptx_exec_ext(s: PtxCta, op: PtxOp, t: int, base: int, cip: int, e: PtxEnv) -> PtxCta {
+    k = op.kind;
+    if k == PO_EXT[#mov_b64_split] {
+        (iv0, fv0) = (pi_g(s.iv, base + op.a1, 0), pf_g(s.fv, base + op.a1, 0.0));
+        s with {
+            iv = pi_s(pi_s(s.iv, base + op.dst, iv0), base + op.a0, iv0),
+            fv = pf_s(pf_s(s.fv, base + op.dst, fv0), base + op.a0, fv0),
+            ip = pi_s(s.ip, t, cip + 1),
+        }
+    } else if k == PO_EXT[#mov_b64_join] {
+        (i0, i1, f0, f1) = (
+            pi_g(s.iv, base + op.a0, 0),
+            pi_g(s.iv, base + op.a1, 0),
+            pf_g(s.fv, base + op.a0, 0.0),
+            pf_g(s.fv, base + op.a1, 0.0),
+        );
+        if i0 != i1 || f0 != f1 { s with { err = true } } else {
+            s with {
+                iv = pi_s(s.iv, base + op.dst, i0),
+                fv = pf_s(s.fv, base + op.dst, f0),
+                ip = pi_s(s.ip, t, cip + 1),
+            }
+        }
+    } else if k >= PO_EXT[#ld_g_v2] && k <= PO_EXT[#st_g_v4] || k >= PO_EXT[#ld_gi] && k <= PO_EXT[#st_si] {
+        ptx_exec_ext_mem(s, op, t, base, cip, e)
+    } else if k == PO_EXT[#sub_i] || k == PO_EXT[#min_i] || k == PO_EXT[#max_i] {
+        x = pi_g(s.iv, base + op.a0, 0);
+        y = if op.a1 >= 0 then pi_g(s.iv, base + op.a1, 0) else op.imm;
+        v = if k == PO_EXT[#sub_i] { x - y } else if k == PO_EXT[#min_i] { if x < y then x else y } else if x
+            > y { x } else { y };
+        s with { iv = pi_s(s.iv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
+    } else if k == PO_EXT[#mov_fhex] {
+        s with { fv = pf_s(s.fv, base + op.dst, ptx_decode_f64_bits(op.imm)), ip = pi_s(s.ip, t, cip + 1) }
+    } else {
+        (f0, f1) = (pf_g(s.fv, base + op.a0, 0.0), pf_g(s.fv, base + op.a1, 0.0));
+        v = if k == PO_EXT[#min_f] { if f0 < f1 then f0 else f1 } else if k == PO_EXT[#max_f] {
+            if f0 > f1 then f0 else f1
+        } else if k == PO[#add_f] { f0 + f1 } else if k == PO[#mul_f] { f0 * f1 } else {
+            f0 * f1 + pf_g(s.fv, base + op.a2, 0.0)
+        };
+        s with { fv = pf_s(s.fv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
+    }
+}
+
 /// Executes integer ALU, memory, and FP PTX instructions for thread [t].
-local ptx_exec_alu_mem(
-    s: PtxCta,
-    op: PtxOp,
-    t: int,
-    base: int,
-    cip: int,
-    b0: [f64],
-    b1: [f64],
-    out_tag: int,
-) -> PtxCta {
+local ptx_exec_alu_mem(s: PtxCta, op: PtxOp, t: int, base: int, cip: int, e: PtxEnv) -> PtxCta {
     if op.kind >= PO[#add_i] && op.kind <= PO[#and_p] {
         x = pi_g(s.iv, base + op.a0, 0);
         y = if op.a1 >= 0 then pi_g(s.iv, base + op.a1, 0) else op.imm;
@@ -46,17 +169,17 @@ local ptx_exec_alu_mem(
         };
         s with { iv = pi_s(s.iv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
     } else if op.kind == PO[#ld_g] || op.kind == PO[#st_g] {
-        addr = pi_g(s.iv, base + op.a0, 0);
+        addr = pi_g(s.iv, base + op.a0, 0) + op.imm;
         (tag, idx) = (shr(addr, 32), bitAnd(addr, 4294967295) div op.eb);
         if op.kind == PO[#ld_g] {
-            val = if tag == 1 { pf_g(b0, idx, 0.0) } else if tag == 2 { pf_g(b1, idx, 0.0) } else {
+            val = if tag == 1 { pf_g(e.b0, idx, 0.0) } else if tag == 2 { pf_g(e.b1, idx, 0.0) } else {
                 pf_g(s.out_buf, idx, 0.0)
             };
             if tag < 1 || tag > 3 then s with { err = true } else s with {
                 fv = pf_s(s.fv, base + op.dst, val),
                 ip = pi_s(s.ip, t, cip + 1),
             }
-        } else if tag != out_tag { s with { err = true } } else {
+        } else if tag != e.out_tag { s with { err = true } } else {
             s with {
                 out_buf = pf_s(s.out_buf, idx, pf_g(s.fv, base + op.a1, 0.0)),
                 ip = pi_s(s.ip, t, cip + 1),
@@ -66,49 +189,35 @@ local ptx_exec_alu_mem(
         addr = if op.a0 >= 0 then pi_g(s.iv, base + op.a0, 0) else op.imm;
         idx = bitAnd(addr, 4294967295) div op.eb;
         if idx < 0 || idx >= s.smem.len { s with { err = true } } else if op.kind == PO[#ld_s] {
-            s with { fv = pf_s(s.fv, base + op.dst, pf_g(s.smem, idx, 0.0)), ip = pi_s(s.ip, t, cip + 1) }
+            s with {
+                fv = pf_s(s.fv, base + op.dst, pf_g(s.smem, idx, 0.0)),
+                ip = pi_s(s.ip, t, cip + 1),
+                dyn_smem_ops = s.dyn_smem_ops + 1,
+            }
         } else {
-            s with { smem = pf_s(s.smem, idx, pf_g(s.fv, base + op.a1, 0.0)), ip = pi_s(s.ip, t, cip + 1) }
+            s with {
+                smem = pf_s(s.smem, idx, pf_g(s.fv, base + op.a1, 0.0)),
+                ip = pi_s(s.ip, t, cip + 1),
+                dyn_smem_ops = s.dyn_smem_ops + 1,
+            }
         }
-    } else {
-        (f0, f1) = (pf_g(s.fv, base + op.a0, 0.0), pf_g(s.fv, base + op.a1, 0.0));
-        v = if op.kind == PO[#add_f] { f0 + f1 } else if op.kind == PO[#mul_f] { f0 * f1 } else {
-            f0 * f1 + pf_g(s.fv, base + op.a2, 0.0)
-        };
-        s with { fv = pf_s(s.fv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
-    }
+    } else { ptx_exec_ext(s, op, t, base, cip, e) }
 }
 
 /// Executes one active non-sync PTX instruction [op] for thread [t].
-local ptx_exec_op(
-    s: PtxCta,
-    op: PtxOp,
-    t: int,
-    base: int,
-    cip: int,
-    tx: int,
-    ty: int,
-    bx: int,
-    by: int,
-    lx: int,
-    ly: int,
-    b0: [f64],
-    b1: [f64],
-    dims: [int],
-    out_tag: int,
-) -> PtxCta {
+local ptx_exec_op(s: PtxCta, op: PtxOp, t: int, base: int, cip: int, e: PtxEnv) -> PtxCta {
     if op.kind == PO[#ret] { s with { st = pi_s(s.st, t, 9) } } else if op.kind == PO[#bra] {
         if op.imm < 0 then s with { err = true } else s with { ip = pi_s(s.ip, t, op.imm) }
     } else if op.kind == PO[#ld_param] {
         v = if op.imm == 1 { shl(1, 32) } else if op.imm == 2 { shl(2, 32) } else if op.imm == 3 {
             shl(3, 32)
-        } else if op.imm == 4 { pi_g(dims, 0, 0) } else if op.imm == 5 { pi_g(dims, 1, 0) } else if op.imm
-            == 6 { pi_g(dims, 2, 0) } else if op.imm == 7 { shl(out_tag, 32) } else { 0 };
+        } else if op.imm == 4 { pi_g(e.dims, 0, 0) } else if op.imm == 5 { pi_g(e.dims, 1, 0) } else if op.imm
+            == 6 { pi_g(e.dims, 2, 0) } else if op.imm == 7 { shl(e.out_tag, 32) } else { 0 };
         s with { iv = pi_s(s.iv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
     } else if op.kind == PO[#mov_sreg] {
-        v = if op.imm == 1 { tx } else if op.imm == 2 { ty } else if op.imm == 3 { bx } else if op.imm == 4 {
-            by
-        } else if op.imm == 5 { lx } else { ly };
+        v = if op.imm == 1 { t mod e.lx } else if op.imm == 2 { t div e.lx } else if op.imm == 3 {
+            e.bx
+        } else if op.imm == 4 { e.by } else if op.imm == 5 { e.lx } else { e.ly };
         s with { iv = pi_s(s.iv, base + op.dst, v), ip = pi_s(s.ip, t, cip + 1) }
     } else if op.kind == PO[#mov_imm] {
         s with { iv = pi_s(s.iv, base + op.dst, op.imm), ip = pi_s(s.ip, t, cip + 1) }
@@ -118,24 +227,12 @@ local ptx_exec_op(
         s with { fv = pf_s(s.fv, base + op.dst, 0.0), ip = pi_s(s.ip, t, cip + 1) }
     } else if op.kind == PO[#mov_freg] {
         s with { fv = pf_s(s.fv, base + op.dst, pf_g(s.fv, base + op.a0, 0.0)), ip = pi_s(s.ip, t, cip + 1) }
-    } else { ptx_exec_alu_mem(s, op, t, base, cip, b0, b1, out_tag) }
+    } else { ptx_exec_alu_mem(s, op, t, base, cip, e) }
 }
 
-/// Advances one PTX thread [t] inside CTA `(bx, by)` until `ret`, `bar.sync`, or `shfl.sync`.
-local ptx_run_thread(
-    c: PtxCta,
-    p: PtxProg,
-    t: int,
-    bx: int,
-    by: int,
-    lx: int,
-    ly: int,
-    b0: [f64],
-    b1: [f64],
-    dims: [int],
-    out_tag: int,
-) -> PtxCta {
-    (base, tx, ty) = (t * p.nregs, t mod lx, t div lx);
+/// Advances one PTX thread [t] inside CTA `(e.bx, e.by)` until `ret`, `bar.sync`, or `shfl.sync`.
+local ptx_run_thread(c: PtxCta, p: PtxProg, t: int, e: PtxEnv) -> PtxCta {
+    base = t * p.nregs;
     loop steps {
         initial .s = c;
         while steps < 200000 && !s.err && pi_g(s.st, t, 9) == 0;
@@ -145,55 +242,45 @@ local ptx_run_thread(
         } else {
             op = p.ops[cip];
             if op.kind == PO[#bar] {
-                s' = s with { st = pi_s(s.st, t, 1) };
-            } else if op.kind == PO[#shfl_dn] {
-                s' = s with { st = pi_s(s.st, t, 2) };
+                s' = s with { st = pi_s(s.st, t, 1), dyn_insns = s.dyn_insns + 1 };
+            } else if op.kind == PO[#shfl_dn] || op.kind == PO_EXT[#shfl_bfly] {
+                s' = s with { st = pi_s(s.st, t, 2), dyn_insns = s.dyn_insns + 1 };
             } else {
                 active = if op.pred_r < 0 { true } else {
                     pv = pi_g(s.iv, base + op.pred_r, 0) != 0;
                     if op.pred_neg then !pv else pv
                 };
-                s' = if !active then s with { ip = pi_s(s.ip, t, cip + 1) } else ptx_exec_op(
-                    s,
-                    op,
-                    t,
-                    base,
-                    cip,
-                    tx,
-                    ty,
-                    bx,
-                    by,
-                    lx,
-                    ly,
-                    b0,
-                    b1,
-                    dims,
-                    out_tag,
-                );
+                s' = if !active then s with {
+                    ip = pi_s(s.ip, t, cip + 1),
+                    dyn_insns = s.dyn_insns + 1,
+                } else ptx_exec_op(s with { dyn_insns = s.dyn_insns + 1 }, op, t, base, cip, e);
             };
         };
     }.s
 }
 
-/// Resolves one lockstep `shfl.sync.down.b32` step per 32-lane warp per NVIDIA PTX 9.5 §9.7.10.6.
+/// Resolves one lockstep `shfl.sync.down.b32` or `shfl.sync.bfly.b32` warp step per PTX ISA §9.7.10.6.
 local ptx_resolve_shfl(c: PtxCta, p: PtxProg, nt: int) -> PtxCta = loop w0 {
     initial .s = c;
     while w0 * 32 < nt && !s.err;
     t0 = w0 * 32;
     t_hi = if t0 + 32 < nt then t0 + 32 else nt;
     op = p.ops[pi_g(s.ip, t0, 0)];
-    snap = for k in 0..<t_hi - t0 { pf_g(s.fv, (t0 + k) * p.nregs + op.a0, 0.0) };
+    is_bfly = op.kind == PO_EXT[#shfl_bfly];
+    fsnap = for k in 0..<t_hi - t0 { pf_g(s.fv, (t0 + k) * p.nregs + op.a0, 0.0) };
+    isnap = for k in 0..<t_hi - t0 { pi_g(s.iv, (t0 + k) * p.nregs + op.a0, 0) };
     s' = loop k {
         initial .cur = s;
         while t0 + k < t_hi;
         tk = t0 + k;
-        src_k = if k + op.a1 <= op.a2 && k + op.a1 < t_hi - t0 && bitAnd(shr(op.imm, k), 1) != 0 {
-            k + op.a1
-        } else { k };
+        cand = if is_bfly then bitXor(k, op.a1) else k + op.a1;
+        src_k = if cand <= op.a2 && cand < t_hi - t0 && bitAnd(shr(op.imm, k), 1) != 0 { cand } else { k };
         cur' = cur with {
-            fv = pf_s(cur.fv, tk * p.nregs + op.dst, pf_g(snap, src_k, 0.0)),
+            fv = pf_s(cur.fv, tk * p.nregs + op.dst, pf_g(fsnap, src_k, 0.0)),
+            iv = pi_s(cur.iv, tk * p.nregs + op.dst, pi_g(isnap, src_k, 0)),
             ip = pi_s(cur.ip, tk, pi_g(cur.ip, tk, 0) + 1),
             st = pi_s(cur.st, tk, 0),
+            dyn_shfl_ops = cur.dyn_shfl_ops + 1,
         };
     }.cur;
 }.s;
@@ -213,20 +300,9 @@ local ptx_cta_counts(st: [int], nt: int) -> (int, int, int) {
     (chk.nd, chk.nb, chk.ns)
 }
 
-/// Executes one PTX CTA `(bx, by)` of size `(lx, ly)` with barrier and warp-shuffle synchronization.
-local ptx_exec_cta(
-    p: PtxProg,
-    bx: int,
-    by: int,
-    lx: int,
-    ly: int,
-    b0: [f64],
-    b1: [f64],
-    dims: [int],
-    out_tag: int,
-    out0: [f64],
-) -> [f64] | #ptxExecErr {
-    nt = lx * ly;
+/// Executes one PTX CTA `(e.bx, e.by)` of size `(e.lx, e.ly)` with barrier and warp-shuffle sync.
+local ptx_exec_cta(p: PtxProg, e: PtxEnv, out0: [f64]) -> PtxExecStats | #ptxExecErr {
+    nt = e.lx * e.ly;
     c0 = PtxCta(
         iv: ptx_fill_i(nt * p.nregs, 0),
         fv: ptx_fill_f(nt * p.nregs, 0.0),
@@ -243,19 +319,7 @@ local ptx_exec_cta(
         c1 = loop t {
             initial .cur = c;
             while t < nt && !cur.err;
-            cur' = if pi_g(cur.st, t, 9) == 0 then ptx_run_thread(
-                cur,
-                p,
-                t,
-                bx,
-                by,
-                lx,
-                ly,
-                b0,
-                b1,
-                dims,
-                out_tag,
-            ) else cur;
+            cur' = if pi_g(cur.st, t, 9) == 0 then ptx_run_thread(cur, p, t, e) else cur;
         }.cur;
         if c1.err {
             c' = c1;
@@ -276,8 +340,76 @@ local ptx_exec_cta(
             };
         };
     };
-    if res.c.err || !res.done then #ptxExecErr else res.c.out_buf
+    if res.c.err || !res.done { #ptxExecErr } else {
+        PtxExecStats(
+            out: res.c.out_buf,
+            dyn_insns: res.c.dyn_insns,
+            dyn_smem_ops: res.c.dyn_smem_ops,
+            dyn_vec_ops: res.c.dyn_vec_ops,
+            dyn_shfl_ops: res.c.dyn_shfl_ops,
+        )
+    }
 }
+
+/// Executes PTX text kernel [ptx] across grid `(gx, gy)` of CTAs `(lx, ly)`, returning output + metrics.
+ptx_exec_compute_stats(
+    ptx: Utf8String,
+    gx: int,
+    gy: int,
+    lx: int,
+    ly: int,
+    b0: [f64],
+    b1: [f64],
+    dims: [int],
+    out_tag: int,
+    out_len: int,
+) -> PtxExecStats | #ptxExecErr = match ptx_parse_prog(ptx) {
+    #ptxExecErr -> #ptxExecErr,
+    (p is PtxProg) -> {
+        st = loop by {
+            initial .out = ptx_fill_f(out_len, 0.0);
+            initial .di = 0;
+            initial .ds = 0;
+            initial .dv = 0;
+            initial .df = 0;
+            initial .ok = true;
+            while by < gy && ok;
+            row = loop bx {
+                initial .co = out;
+                initial .ri = di;
+                initial .rs = ds;
+                initial .rv = dv;
+                initial .rf = df;
+                initial .rok = true;
+                while bx < gx && rok;
+                match ptx_exec_cta(p, PtxEnv(lx:, ly:, bx:, by:, b0:, b1:, dims:, out_tag:), co) {
+                    #ptxExecErr -> {
+                        rok' = false;
+                    },
+                    (cs is PtxExecStats) -> {
+                        (co', ri', rs', rv', rf') = (
+                            cs.out,
+                            ri + cs.dyn_insns,
+                            rs + cs.dyn_smem_ops,
+                            rv + cs.dyn_vec_ops,
+                            rf + cs.dyn_shfl_ops,
+                        );
+                    },
+                };
+            };
+            (out', di', ds', dv', df', ok') = (row.co, row.ri, row.rs, row.rv, row.rf, row.rok);
+        };
+        if !st.ok { #ptxExecErr } else {
+            PtxExecStats(
+                out: st.out,
+                dyn_insns: st.di,
+                dyn_smem_ops: st.ds,
+                dyn_vec_ops: st.dv,
+                dyn_shfl_ops: st.df,
+            )
+        }
+    },
+};
 
 /// Executes PTX text kernel [ptx] across grid `(gx, gy)` of CTAs `(lx, ly)` and returns output buffer.
 ptx_exec_compute(
@@ -291,28 +423,7 @@ ptx_exec_compute(
     dims: [int],
     out_tag: int,
     out_len: int,
-) -> [f64] | #ptxExecErr = match ptx_parse_prog(ptx) {
+) -> [f64] | #ptxExecErr = match ptx_exec_compute_stats(ptx, gx, gy, lx, ly, b0, b1, dims, out_tag, out_len) {
     #ptxExecErr -> #ptxExecErr,
-    (p is PtxProg) -> {
-        st = loop by {
-            initial .out = ptx_fill_f(out_len, 0.0);
-            initial .ok = true;
-            while by < gy && ok;
-            row = loop bx {
-                initial .co = out;
-                initial .rok = true;
-                while bx < gx && rok;
-                match ptx_exec_cta(p, bx, by, lx, ly, b0, b1, dims, out_tag, co) {
-                    #ptxExecErr -> {
-                        rok' = false;
-                    },
-                    (no is [f64]) -> {
-                        co' = no;
-                    },
-                };
-            };
-            (out', ok') = (row.co, row.rok);
-        };
-        if st.ok then st.out else #ptxExecErr
-    },
+    (st is PtxExecStats) -> st.out,
 };

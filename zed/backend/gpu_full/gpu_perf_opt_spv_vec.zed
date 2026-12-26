@@ -1,0 +1,335 @@
+//! Pure-Zed Vulkan 1.3 SPIR-V 1.6 binary word emitters for vectorized coalesced `v2f64`/`v4f32` dot-product &
+//! stencil kernels (strict `NoContraction` unless `@approx`, fail-closed scalar fallback on `< 16B` alignment
+//! or non-contiguity) and zero-padding GF(2) XOR bank-swizzled shared-memory transpose
+//! (`zed/backend/gpu_full/gpu_perf_opt_spv_vec.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import gpu_perf_opt_spec.{GpoVecPlan, GpuPerfError, GpuVecKernelSpec, gpo_dtype_bytes, gpo_validate_vec};
+import gpu_perf_opt_spv.{
+    GPO_SPV,
+    GpoSpvBuf,
+    gpo_spv_base_types,
+    gpo_spv_bfly_chain,
+    gpo_spv_bind_dec,
+    gpo_spv_cross_warp_bfly,
+    gpo_spv_emit_head,
+    gpo_spv_main_prologue,
+    gpo_spv_nocontr_decs,
+    gpo_spv_ssbo_decs,
+    gpo_spv_std_consts_smem,
+};
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import kernel_verify_pdom.{SPV_OP};
+import x64_full.bytes_util.{append_ints, si};
+import zir_spv_emit_meta.{op_w, w1, w2, w3, w4, w5, w6};
+
+/// Emits vector (`OpLoad %v2f64`/`%v4f32` + `OpCompositeExtract`) or scalar `vw` loads from SSBO [bvar].
+local spv_vec_load_buf(b: GpoSpvBuf, bvar: int, gid: int, vw: int, use_vec: bool) -> (GpoSpvBuf, [int]) {
+    if use_vec {
+        (p, v) = (b.nxt, b.nxt + 1);
+        w0 = w4(
+            w6(b.w, SPV_OP[#OpAccessChain], GPO_SPV[#pel_v], p, bvar, GPO_SPV[#c_u0], gid),
+            SPV_OP[#OpLoad],
+            GPO_SPV[#vty],
+            v,
+            p,
+        );
+        st = loop k {
+            initial .w = w0;
+            initial .nid = b.nxt + 2;
+            initial .ids: [int] = [];
+            while k < vw;
+            w' = w5(w, SPV_OP[#OpCompositeExtract], GPO_SPV[#el], nid, v, k);
+            (ids', nid') = (ids.push(nid), nid + 1);
+        };
+        (b with { w = st.w, nxt = st.nid }, st.ids)
+    } else {
+        base = b.nxt;
+        vw_c = if vw == 2 then GPO_SPV[#c_u2] else GPO_SPV[#c_u4];
+        w0 = w5(b.w, SPV_OP[#OpIMul], GPO_SPV[#u32], base, gid, vw_c);
+        offs = [GPO_SPV[#c_u0], GPO_SPV[#c_u1], GPO_SPV[#c_u2], GPO_SPV[#c_u3]];
+        st = loop k {
+            initial .w = w0;
+            initial .nid = base + 1;
+            initial .ids: [int] = [];
+            while k < vw;
+            (idx, ptr, val) = (nid, nid + 1, nid + 2);
+            w1_ = if k == 0 { (w, base) } else {
+                (w5(w, SPV_OP[#OpIAdd], GPO_SPV[#u32], idx, base, offs[k]), idx)
+            };
+            w2_ = w4(
+                w6(w1_[0], SPV_OP[#OpAccessChain], GPO_SPV[#pel], ptr, bvar, GPO_SPV[#c_u0], w1_[1]),
+                SPV_OP[#OpLoad],
+                GPO_SPV[#el],
+                val,
+                ptr,
+            );
+            (w', ids', nid') = (w2_, ids.push(val), nid + 3);
+        };
+        (b with { w = st.w, nxt = st.nid }, st.ids)
+    }
+}
+
+/// Emits scalar fallback `vw` element stores into `var_out` at `gid * vw + k`.
+local spv_vec_store_scalar(w: [int], nxt: int, gid: int, rs: [int], vw: int) -> ([int], int) {
+    vw_c = if vw == 2 then GPO_SPV[#c_u2] else GPO_SPV[#c_u4];
+    w0 = w5(w, SPV_OP[#OpIMul], GPO_SPV[#u32], nxt, gid, vw_c);
+    offs = [GPO_SPV[#c_u0], GPO_SPV[#c_u1], GPO_SPV[#c_u2], GPO_SPV[#c_u3]];
+    st = loop k {
+        initial .cw = w0;
+        initial .nid = nxt + 1;
+        while k < vw;
+        (idx, ptr) = (nid, nid + 1);
+        (w1_, elem_i) = if k == 0 { (cw, nxt) } else {
+            (w5(cw, SPV_OP[#OpIAdd], GPO_SPV[#u32], idx, nxt, offs[k]), idx)
+        };
+        w2_ = w3(
+            w6(w1_, SPV_OP[#OpAccessChain], GPO_SPV[#pel], ptr, GPO_SPV[#var_out], GPO_SPV[#c_u0], elem_i),
+            SPV_OP[#OpStore],
+            ptr,
+            rs[k],
+        );
+        (cw', nid') = (w2_, nid + 2);
+    };
+    (st.cw, st.nid)
+}
+
+/// Emits stencil ALU (`a * b + a`, strict `NoContraction` unless [approx]) + vector/scalar store.
+local spv_vec_stencil_emit(
+    b: GpoSpvBuf,
+    gid: int,
+    a_ids: [int],
+    b_ids: [int],
+    vw: int,
+    use_vec: bool,
+    approx: bool,
+) -> GpoSpvBuf {
+    alu = loop k {
+        initial .cur = b;
+        initial .rs: [int] = [];
+        while k < vw;
+        (r, el) = (cur.nxt, GPO_SPV[#el]);
+        if approx {
+            nw = append_ints(
+                cur.w,
+                [
+                    op_w(8, SPV_OP[#OpExtInst]),
+                    el,
+                    r,
+                    GPO_SPV[#glsl],
+                    GPO_SPV[#glsl_fma],
+                    a_ids[k],
+                    b_ids[k],
+                    a_ids[k],
+                ],
+            );
+            (cur', rs') = (cur with { w = nw, nxt = r + 1 }, rs.push(r));
+        } else {
+            w1_ = w5(cur.w, SPV_OP[#OpFMul], el, r, a_ids[k], b_ids[k]);
+            w2_ = w5(w1_, SPV_OP[#OpFAdd], el, r + 1, r, a_ids[k]);
+            nc = cur.nocontr.push(r).push(r + 1);
+            (cur', rs') = (GpoSpvBuf(w: w2_, nxt: r + 2, nocontr: nc), rs.push(r + 1));
+        };
+    };
+    if use_vec {
+        (vout, pout) = (alu.cur.nxt, alu.cur.nxt + 1);
+        vc = [op_w(3 + vw, SPV_OP[#OpCompositeConstruct]), GPO_SPV[#vty], vout].concat(alu.rs);
+        w1_ = w6(
+            append_ints(alu.cur.w, vc),
+            SPV_OP[#OpAccessChain],
+            GPO_SPV[#pel_v],
+            pout,
+            GPO_SPV[#var_out],
+            GPO_SPV[#c_u0],
+            gid,
+        );
+        alu.cur with { w = w3(w1_, SPV_OP[#OpStore], pout, vout), nxt = alu.cur.nxt + 2 }
+    } else {
+        (nw, nn) = spv_vec_store_scalar(alu.cur.w, alu.cur.nxt, gid, alu.rs, vw);
+        alu.cur with { w = nw, nxt = nn }
+    }
+}
+
+/// Emits dot-product per-thread partial sum (strict `NoContraction` balanced tree unless [approx]).
+local spv_vec_dot_part(b: GpoSpvBuf, approx: bool, a_ids: [int], b_ids: [int], vw: int) -> (GpoSpvBuf, int) {
+    el = GPO_SPV[#el];
+    if approx {
+        r0 = b.nxt;
+        w0 = w5(b.w, SPV_OP[#OpFMul], el, r0, a_ids[0], b_ids[0]);
+        st = loop k {
+            initial .w = w0;
+            initial .cur = r0;
+            initial .nid = r0 + 1;
+            while k + 1 < vw;
+            j = k + 1;
+            w' = append_ints(
+                w,
+                [
+                    op_w(8, SPV_OP[#OpExtInst]),
+                    el,
+                    nid,
+                    GPO_SPV[#glsl],
+                    GPO_SPV[#glsl_fma],
+                    a_ids[j],
+                    b_ids[j],
+                    cur,
+                ],
+            );
+            (cur', nid') = (nid, nid + 1);
+        };
+        (b with { w = st.w, nxt = st.nid }, st.cur)
+    } else {
+        prods = loop k {
+            initial .cur = b;
+            initial .ps: [int] = [];
+            while k < vw;
+            r = cur.nxt;
+            (cur', ps') = (
+                GpoSpvBuf(
+                    w: w5(cur.w, SPV_OP[#OpFMul], el, r, a_ids[k], b_ids[k]),
+                    nxt: r + 1,
+                    nocontr: cur.nocontr.push(r),
+                ),
+                ps.push(r),
+            );
+        };
+        n = prods.cur.nxt;
+        if vw == 2 {
+            w1_ = w5(prods.cur.w, SPV_OP[#OpFAdd], el, n, prods.ps[0], prods.ps[1]);
+            (GpoSpvBuf(w: w1_, nxt: n + 1, nocontr: prods.cur.nocontr.push(n)), n)
+        } else {
+            w1_ = w5(prods.cur.w, SPV_OP[#OpFAdd], el, n, prods.ps[0], prods.ps[1]);
+            w2_ = w5(w1_, SPV_OP[#OpFAdd], el, n + 1, prods.ps[2], prods.ps[3]);
+            w3_ = w5(w2_, SPV_OP[#OpFAdd], el, n + 2, n, n + 1);
+            (GpoSpvBuf(w: w3_, nxt: n + 3, nocontr: prods.cur.nocontr.push(n).push(n + 1).push(n + 2)), n + 2)
+        }
+    }
+}
+
+/// Emits dot-product balanced partial sum + warp butterfly `OpGroupNonUniformShuffleXor` + block store.
+local spv_vec_dot_emit(
+    b: GpoSpvBuf,
+    spec: GpuVecKernelSpec,
+    tid: int,
+    bx: int,
+    a_ids: [int],
+    b_ids: [int],
+    vw: int,
+) -> GpoSpvBuf {
+    (b1, acc) = spv_vec_dot_part(b, spec.approx, a_ids, b_ids, vw);
+    warps = spec.block_threads div 32;
+    (b2, va) = gpo_spv_bfly_chain(b1, spec.dtype, #sum, acc, 32);
+    (b3, v_fin) = if warps > 1 then gpo_spv_cross_warp_bfly(b2, spec.dtype, #sum, tid, va, warps) else (
+        b2,
+        va,
+    );
+    (is_t0, l_wr, l_dn, p_out) = (b3.nxt, b3.nxt + 1, b3.nxt + 2, b3.nxt + 3);
+    w0 = w5(b3.w, SPV_OP[#OpIEqual], GPO_SPV[#bool], is_t0, tid, GPO_SPV[#c_u0]);
+    w1_ = w4(w3(w0, SPV_OP[#OpSelectionMerge], l_dn, 0), SPV_OP[#OpBranchConditional], is_t0, l_wr, l_dn);
+    w2_ = w6(
+        w2(w1_, SPV_OP[#OpLabel], l_wr),
+        SPV_OP[#OpAccessChain],
+        GPO_SPV[#pel],
+        p_out,
+        GPO_SPV[#var_out],
+        GPO_SPV[#c_u0],
+        bx,
+    );
+    w3_ = w2(w2(w3(w2_, SPV_OP[#OpStore], p_out, v_fin), SPV_OP[#OpBranch], l_dn), SPV_OP[#OpLabel], l_dn);
+    b3 with { w = w3_, nxt = b3.nxt + 4 }
+}
+
+/// Assembles SPIR-V 1.6 module header, vector/scalar SSBO types, vars, and body for
+/// `gpu_emit_vec_kernel_spv`.
+local spv_vec_assemble(
+    spec: GpuVecKernelSpec,
+    use_vec: bool,
+    vw: int,
+    nocontr: [int],
+    fb_end: [int],
+    bound: int,
+) -> [int] {
+    is_dot = spec.kind == #vecDot;
+    warps = spec.block_threads div 32;
+    need_sm = is_dot && warps > 1;
+    (el, od, ov) = (GPO_SPV[#el], SPV_OP[#OpDecorate], SPV_OP[#OpVariable]);
+    iface = [
+        GPO_SPV[#var_gid],
+        GPO_SPV[#var_lid],
+        GPO_SPV[#var_wg],
+        GPO_SPV[#var_a],
+        GPO_SPV[#var_b],
+        GPO_SPV[#var_out],
+    ].concat(if need_sm then [GPO_SPV[#var_sm]] else []);
+    h0 = gpo_spv_emit_head(spec.dtype, is_dot, spec.block_threads, 1, iface);
+    d0 = w4(
+        w4(w4(h0, od, GPO_SPV[#var_gid], GPO_SPV[#dec_bi], 28), od, GPO_SPV[#var_lid], GPO_SPV[#dec_bi], 27),
+        od,
+        GPO_SPV[#var_wg],
+        GPO_SPV[#dec_bi],
+        26,
+    );
+    d1 = gpo_spv_ssbo_decs(d0, GPO_SPV[#rt], GPO_SPV[#sb], gpo_dtype_bytes(spec.dtype));
+    d2 = if use_vec then gpo_spv_ssbo_decs(d1, GPO_SPV[#rt_v], GPO_SPV[#sb_v], 16) else d1;
+    d3 = gpo_spv_nocontr_decs(d2, nocontr);
+    d4 = gpo_spv_bind_dec(
+        gpo_spv_bind_dec(gpo_spv_bind_dec(d3, GPO_SPV[#var_a], 0, false), GPO_SPV[#var_b], 1, false),
+        GPO_SPV[#var_out],
+        2,
+        true,
+    );
+    t0 = gpo_spv_base_types(d4, spec.dtype);
+    t1 = if use_vec {
+        tv = w4(t0, SPV_OP[#OpTypeVector], GPO_SPV[#vty], el, vw);
+        tr = w3(
+            w3(tv, SPV_OP[#OpTypeRuntimeArray], GPO_SPV[#rt_v], GPO_SPV[#vty]),
+            SPV_OP[#OpTypeStruct],
+            GPO_SPV[#sb_v],
+            GPO_SPV[#rt_v],
+        );
+        w4(
+            w4(tr, SPV_OP[#OpTypePointer], GPO_SPV[#psb_v], 12, GPO_SPV[#sb_v]),
+            SPV_OP[#OpTypePointer],
+            GPO_SPV[#pel_v],
+            12,
+            GPO_SPV[#vty],
+        )
+    } else { t0 };
+    v0 = gpo_spv_std_consts_smem(t1, if warps > 1 then warps else 1, warps, need_sm, []);
+    in_p = if use_vec then GPO_SPV[#psb_v] else GPO_SPV[#psb];
+    out_p = if use_vec && !is_dot then GPO_SPV[#psb_v] else GPO_SPV[#psb];
+    v1 = w4(
+        w4(w4(v0, ov, in_p, GPO_SPV[#var_a], 12), ov, in_p, GPO_SPV[#var_b], 12),
+        ov,
+        out_p,
+        GPO_SPV[#var_out],
+        12,
+    );
+    v2 = if need_sm then w4(v1, ov, GPO_SPV[#pwg_arr], GPO_SPV[#var_sm], 4) else v1;
+    si(append_ints(v2, fb_end), 3, bound)
+}
+
+/// Emits post-emit-verified Vulkan 1.3 SPIR-V 1.6 binary words for vectorized coalesced (`v2f64`/`v4f32`)
+/// dot-product or stencil kernel (failing closed to scalar when `< 16B` or non-contiguous).
+gpu_emit_vec_kernel_spv(spec: GpuVecKernelSpec) -> [int] | GpuPerfError = match gpo_validate_vec(spec) {
+    (vp is GpoVecPlan) -> {
+        (use_vec, vw, n0) = (vp.use_vec, vp.vw, GPO_SPV[#dyn_base]);
+        (gid, tid, bx) = (n0 + 2, n0 + 4, n0 + 6);
+        (b1, a_ids) = spv_vec_load_buf(
+            GpoSpvBuf(w: gpo_spv_main_prologue(n0), nxt: n0 + 7),
+            GPO_SPV[#var_a],
+            gid,
+            vw,
+            use_vec,
+        );
+        (b2, b_ids) = spv_vec_load_buf(b1, GPO_SPV[#var_b], gid, vw, use_vec);
+        b3 = if spec.kind == #vecStencil {
+            spv_vec_stencil_emit(b2, gid, a_ids, b_ids, vw, use_vec, spec.approx)
+        } else { spv_vec_dot_emit(b2, spec, tid, bx, a_ids, b_ids, vw) };
+        fb_end = w1(w1(b3.w, SPV_OP[#OpReturn]), SPV_OP[#OpFunctionEnd]);
+        out = spv_vec_assemble(spec, use_vec, vw, b3.nocontr, fb_end, b3.nxt);
+        match kv_verify_spirv_words(out) { (is KvSpirvAudit) -> out, _ -> #postEmitVerifyFailed }
+    },
+    err -> err,
+};

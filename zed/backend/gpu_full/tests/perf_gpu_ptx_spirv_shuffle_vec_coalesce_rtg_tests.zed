@@ -1,0 +1,443 @@
+//! End-to-end Red-Then-Green (RTG) test suite for PTX 8.0 & Vulkan SPIR-V 1.6 warp/subgroup butterfly
+//! reductions (`shfl.sync.bfly.b32` / `OpGroupNonUniformShuffleXor`), vectorized coalesced loads/stores
+//! (`ld.global.v2.f64` / `v4.f32` / SPIR-V `OpTypeVector`), GF(2) XOR bank-conflict-free shared-memory
+//! swizzle, post-emit verifiers (`ptx_cuda_verify`, `kernel_verify`, `zir_spv_cfg_verify`), differential
+//! `gpu_ptx_interp`/`gpu_spv_interp` parity, and fail-closed negative controls (`PortCaps = []`).
+
+PortCaps = [];
+
+import gpu_perf_opt_ptx.{gpu_emit_bfly_reduce_ptx, gpu_emit_swizzle_transpose_ptx, gpu_emit_vec_kernel_ptx};
+import gpu_perf_opt_spec.{
+    GpuBflyReduceSpec,
+    GpuDtype,
+    GpuRedOp,
+    GpuSwizzleTransposeSpec,
+    GpuVecKernelSpec,
+    GpuVecKind,
+    gpo_ref_balanced_tree,
+};
+import gpu_perf_opt_spv.{gpu_emit_bfly_reduce_spv};
+import gpu_perf_opt_spv_tr.{gpu_emit_swizzle_transpose_spv};
+import gpu_perf_opt_spv_vec.{gpu_emit_vec_kernel_spv};
+import gpu_ptx_interp.{PtxExecStats, ptx_exec_compute, ptx_exec_compute_stats};
+import gpu_spv_interp.{SpvExecStats, spv_exec_compute_stats};
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import kernel_verify_pdom.{SPV_CAP, SPV_OP};
+import ptx_cuda_verify.{kv_verify_cuda_uniformity, kv_verify_ptx_text};
+import tensor_tile_swizzle.{
+    TtsConflictReport,
+    TtsError,
+    TtsSwizzleSpec,
+    TtsTileLayout,
+    tts_emit_ptx_gemm_ieee,
+    tts_make_cute_layout,
+    tts_optimize_swizzle,
+    tts_verify_transpose_tile,
+};
+import tile_schedule.{TsSwizzledTileSchedule, ts_plan_swizzled_tile_schedule, ts_swizzle_smem_offset};
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{TIER_BASELINE_MASK};
+import zir_spv_cfg_verify.{spv_cfg_ok};
+import zir_spv_emit_meta.{w1, w2, w3, w4, w5, w6};
+import zir_to_gpu_helpers.{ZirGpuPlan, ZirSpvCfg, zir_build_spv_cfg, zir_gpu_analyze};
+import zir_to_ptx_lower.{zir_lower_to_ptx};
+import zir_to_spirv_lower.{zir_lower_to_spirv_words};
+
+local has_sub(hay: Utf8String, ndl: Utf8String) -> bool {
+    (hb, nb) = (hay.bytes(), ndl.bytes());
+    nb.len <= hb.len
+        && loop i {
+            initial .f = false;
+            while i <= hb.len - nb.len && !f;
+            f' = loop k {
+                initial .m = true;
+                while k < nb.len && m;
+                m' = hb[i + k] == nb[k];
+            }.m;
+        }.f
+}
+
+/// Scans SPIR-V binary [ws] for opcode [tgt] matching optional operand constraints `(a1, a2, a3, a4)`.
+local spv_has(ws: [int], tgt: int, a1: int, a2: int, a3: int, a4: int) -> bool = loop {
+    initial pos = 5;
+    initial .hit = false;
+    while pos < ws.len && !hit;
+    w0 = gi(ws, pos, 0);
+    wc = shr(w0, 16);
+    if wc < 1 || pos + wc > ws.len {
+        break;
+    };
+    if bitAnd(w0, 65535) == tgt
+        && (a1 < 0 || gi(ws, pos + 1, -1) == a1)
+        && (a2 < 0 || gi(ws, pos + 2, -1) == a2)
+        && (a3 < 0 || gi(ws, pos + 3, -1) == a3)
+        && (a4 < 0 || gi(ws, pos + 4, -1) == a4) {
+        hit' = true;
+    };
+    pos' = pos + wc;
+}.hit;
+
+local vecs_eq(a: [f64], b: [f64]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        d = (a[i] else #outOfBounds -> @sentinel -99.0) - (b[i] else #outOfBounds -> @sentinel 99.0);
+        ok' = d >= -0.000001 && d <= 0.000001;
+    }.ok;
+
+local ptx_ok(s: Utf8String) -> bool = match kv_verify_ptx_text(s) { (n is int) -> n >= 0, _ -> false };
+
+local spv_ok(ws: [int]) -> bool = match kv_verify_spirv_words(ws) { (is KvSpirvAudit) -> true, _ -> false };
+
+local mk_b(op: GpuRedOp, dtype: GpuDtype, bt: int, sh: bool) -> GpuBflyReduceSpec = GpuBflyReduceSpec(
+    op:,
+    dtype:,
+    block_threads: bt,
+    use_shuffle: sh,
+);
+
+local mk_v(k: GpuVecKind, dt: GpuDtype, al: int, cg: bool, ap: bool) -> GpuVecKernelSpec = GpuVecKernelSpec(
+    kind: k,
+    dtype: dt,
+    align_bytes: al,
+    contiguous: cg,
+    approx: ap,
+);
+
+/// Builds a Mode-B Low-ZIR kernel performing paired `f64` load/compute/store at `(gid << 4) + extra_off`.
+local mk_zir_vec2_ir(extra_off: int) -> IrFunc {
+    (ptrs, f64s) = ([0, 1, 7, 8], [9, 10, 11, 12, 13, 14]);
+    t1 = loop k {
+        initial .a = fill_ints(18, TY[#i64]);
+        while k < ptrs.len;
+        a' = si(a, ptrs[k], TY[#word_ptr]);
+    }.a;
+    tys = loop k {
+        initial .a = t1;
+        while k < f64s.len;
+        a' = si(a, f64s[k], TY[#f64]);
+    }.a;
+    (pm, ci, sh, ad) = (IR[#param], IR[#const_i64], IR[#shl], IR[#add]);
+    (ld, fm, fa, st, rt) = (IR[#load_f64], IR[#fmul], IR[#fadd], IR[#store_f64], IR[#ret]);
+    IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [18],
+        ops: [pm, pm, pm, ci, sh, ci, ad, ad, ad, ld, ld, fm, fa, fm, fa, st, st, rt],
+        types: tys,
+        a0: [0, 0, 0, 0, 2, 0, 4, 0, 1, 7, 7, 9, 11, 10, 13, 8, 8, 2],
+        a1: [0, 0, 0, 0, 3, 0, 5, 6, 6, 0, 0, 9, 9, 10, 10, 12, 14, 0],
+        a2: fill_ints(18, 0),
+        imm: [0, 1, 2, 4, 0, extra_off, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 8, 0],
+        secret: fill_ints(18, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    )
+}
+
+/// Checks one butterfly reduction spec across PTX/SPIR-V emit, verify, & differential interp.
+local chk_bfly_case(spec: GpuBflyReduceSpec, gx: int, data: [f64], want: [f64]) -> bool = match (
+    gpu_emit_bfly_reduce_ptx(spec),
+    gpu_emit_bfly_reduce_spv(spec),
+) {
+    ((ptx is Utf8String), (spv is [int])) -> {
+        po = has_sub(ptx, "shfl.sync.bfly.b32") == spec.use_shuffle
+            && (!spec.use_shuffle || has_sub(ptx, "0xffffffff"))
+            && (spec.block_threads != 32 || !spec.use_shuffle || !has_sub(ptx, ".shared"))
+            && ptx_ok(ptx);
+        so = spv_has(spv, SPV_OP[#OpCapability], SPV_CAP[#GroupNonUniformShuffle], -1, -1, -1)
+            == spec.use_shuffle
+            && spv_has(spv, SPV_OP[#OpGroupNonUniformShuffleXor], -1, -1, -1, -1) == spec.use_shuffle
+            && spv_ok(spv);
+        par = match (
+            ptx_exec_compute_stats(ptx, gx, 1, spec.block_threads, 1, data, [], [], 2, gx),
+            spv_exec_compute_stats(spv, gx, 1, 32, data, [], [], 1, gx),
+        ) {
+            ((ps is PtxExecStats), (ss is SpvExecStats)) -> vecs_eq(ps.out, want)
+                && vecs_eq(ss.out, want)
+                && ps.dyn_shfl_ops > 0 == spec.use_shuffle
+                && ss.dyn_shfl_ops > 0 == spec.use_shuffle
+                && (ps.dyn_smem_ops == 0) == (spec.use_shuffle && spec.block_threads == 32)
+                && (ss.dyn_smem_ops == 0) == (spec.use_shuffle && spec.block_threads == 32),
+            _ -> false,
+        };
+        po && so && par
+    },
+    _ -> false,
+};
+
+/// 1. Verifies PTX `shfl.sync.bfly.b32` vs SPIR-V `OpGroupNonUniformShuffleXor`, SMEM baseline, & parity.
+local test_bfly_reduce_parity() -> bool {
+    d64 = for i in 0..<64 { f64((i * 7 + 3) mod 19) * 0.25 - 1.5 };
+    (b0, b1) = (for i in 0..<32 { d64[i] }, for i in 0..<32 { d64[32 + i] });
+    w2 = [gpo_ref_balanced_tree(b0, #sum), gpo_ref_balanced_tree(b1, #sum)];
+    i32_d = for i in 0..<32 { f64((i * 13 + 5) mod 37 - 11) };
+    chk_bfly_case(mk_b(#sum, #f64, 32, true), 2, d64, w2)
+        && chk_bfly_case(mk_b(#sum, #f64, 32, false), 2, d64, w2)
+        && chk_bfly_case(mk_b(#sum, #f64, 64, true), 1, d64, [gpo_ref_balanced_tree(d64, #sum)])
+        && chk_bfly_case(mk_b(#min, #f32, 32, true), 1, b0, [gpo_ref_balanced_tree(b0, #min)])
+        && chk_bfly_case(mk_b(#max, #i32, 32, true), 1, i32_d, [gpo_ref_balanced_tree(i32_d, #max)])
+}
+
+/// Checks one `GpuVecKernelSpec` across PTX/SPIR-V emission, verifier gates, and interp parity.
+local chk_vec_case(
+    spec: GpuVecKernelSpec,
+    a: [f64],
+    b: [f64],
+    want: [f64],
+    want_v: bool,
+    ptx_ld: Utf8String,
+    vcnt: int,
+) -> bool = match (gpu_emit_vec_kernel_ptx(spec), gpu_emit_vec_kernel_spv(spec)) {
+    ((ptx is Utf8String), (spv is [int])) -> {
+        po = has_sub(ptx, ptx_ld) == want_v && ptx_ok(ptx);
+        so = spv_has(spv, SPV_OP[#OpTypeVector], -1, -1, vcnt, -1) == want_v && spv_ok(spv);
+        par = match (
+            ptx_exec_compute_stats(ptx, 1, 1, spec.block_threads, 1, a, b, [], 3, want.len),
+            spv_exec_compute_stats(spv, 1, 1, 32, a, b, [], 2, want.len),
+        ) {
+            ((ps is PtxExecStats), (ss is SpvExecStats)) -> vecs_eq(ps.out, want)
+                && vecs_eq(ss.out, want)
+                && ps.dyn_vec_ops > 0 == want_v
+                && ss.dyn_vec_ops > 0 == want_v,
+            _ -> false,
+        };
+        po && so && par
+    },
+    _ -> false,
+};
+
+/// 2. Verifies PTX `v2.f64`/`v4.f32` & SPIR-V vector loads, Low-ZIR `v2.f64`, `zir_spv_cfg_verify`, & parity.
+local test_vec_coalesce_and_zir_parity() -> bool {
+    (a64, b64) = (for i in 0..<64 { f64(i + 1) * 0.25 }, for i in 0..<64 { f64((i * 3 + 2) mod 11) * 0.5 });
+    w_st64 = for i in 0..<64 { a64[i] * b64[i] + a64[i] };
+    (a128, b128) = (
+        for i in 0..<128 { f64(i mod 17 + 1) * 0.25 },
+        for i in 0..<128 { f64(i mod 9 + 1) * 0.5 },
+    );
+    w_st32 = for i in 0..<128 { a128[i] * b128[i] + a128[i] };
+    p32 = for t in 0..<32 { a64[t * 2] * b64[t * 2] + a64[t * 2 + 1] * b64[t * 2 + 1] };
+    (s64, s32, dt64) = (
+        mk_v(#vecStencil, #f64, 16, true, false),
+        mk_v(#vecStencil, #f32, 16, true, false),
+        mk_v(#vecDot, #f64, 16, true, false),
+    );
+    em_ok = chk_vec_case(s64, a64, b64, w_st64, true, "ld.global.v2.f64", 2)
+        && chk_vec_case(s32, a128, b128, w_st32, true, "ld.global.v4.f32", 4)
+        && chk_vec_case(dt64, a64, b64, [gpo_ref_balanced_tree(p32, #sum)], true, "ld.global.v2.f64", 2);
+    (fn_ok, in32) = (mk_zir_vec2_ir(0), for i in 0..<32 { f64(i + 1) * 0.5 });
+    want32 = for i in 0..<32 { in32[i] * in32[i] + in32[i] };
+    zir_ok = match zir_gpu_analyze(fn_ok) {
+        (pl is ZirGpuPlan) -> pl.vec.in_vec2_f64
+            && pl.vec.out_vec2_f64
+            && pl.vec.vec_load_pairs == 1
+            && pl.vec.vec_store_pairs == 1
+            && match zir_build_spv_cfg(fn_ok, pl.dom) {
+                (c is ZirSpvCfg) -> spv_cfg_ok(fn_ok, c),
+                _ -> false,
+            },
+        _ -> false,
+    }
+        && match (zir_lower_to_ptx(fn_ok), zir_lower_to_spirv_words(fn_ok)) {
+            ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "ld.global.v2.f64")
+                && has_sub(ptx, "st.global.v2.f64")
+                && spv_has(spv, SPV_OP[#OpTypeVector], -1, -1, 2, -1)
+                && match (
+                    ptx_exec_compute_stats(ptx, 1, 1, 64, 1, in32, [], [0, 16, 0], 2, 32),
+                    spv_exec_compute_stats(spv, 1, 1, 32, in32, [], [], 1, 32),
+                ) {
+                    ((ps is PtxExecStats), (ss is SpvExecStats)) -> vecs_eq(ps.out, want32)
+                        && vecs_eq(ss.out, want32)
+                        && ps.dyn_vec_ops > 0
+                        && ss.dyn_vec_ops > 0,
+                    _ -> false,
+                },
+            _ -> false,
+        };
+    em_ok && zir_ok
+}
+
+local is_sw_zero(rep: TtsConflictReport | TtsError, need_unswiz: bool) -> bool = match rep {
+    (r is TtsConflictReport) -> r.bijection_verified
+        && r.involution_verified
+        && r.swizzled_row_conflicts == 0
+        && r.swizzled_col_conflicts == 0
+        && r.swizzled_max_ways == 1
+        && (!need_unswiz || r.unswizzled_col_conflicts > 0),
+    _ -> false,
+};
+
+/// 3. Verifies GF(2) XOR bank-conflict-free swizzle, `tile_schedule` wiring, & transpose PTX/SPIR-V parity.
+local test_gf2_xor_swizzle_and_transpose_parity() -> bool {
+    sw_ok = is_sw_zero(tts_verify_transpose_tile(16, 16, 4, 1), true)
+        && is_sw_zero(tts_verify_transpose_tile(32, 32, 4, 4), false)
+        && is_sw_zero(tts_verify_transpose_tile(16, 16, 8, 2), false)
+        && match ts_plan_swizzled_tile_schedule(1, 128, 128, 128, 16, 16, 16, 4, 1, true) {
+            (ts is TsSwizzledTileSchedule) -> ts.swizzled_conflicts == 0
+                && ts.unswizzled_conflicts > 0
+                && ts.sched.pad_a == 0
+                && ts.sched.pad_b == 0
+                && ts.smem_saved_bytes > 0,
+            _ -> false,
+        }
+        && ts_swizzle_smem_offset(5, 3, 16, 7, 0) == 5 * 16 + bitXor(3, bitAnd(5, 7));
+    sp8 = GpuSwizzleTransposeSpec(
+        tile_dim: 8,
+        elem_bytes: 8,
+        swizzle_mask: 7,
+        swizzle_shift: 0,
+        use_swizzle: true,
+    );
+    (rows, cols) = (13, 11);
+    mat = for i in 0..<rows * cols { f64(i + 1) * 0.5 };
+    want_tr = for idx in 0..<rows * cols { mat[idx mod rows * cols + idx div rows] };
+    tr_ok = match (gpu_emit_swizzle_transpose_ptx(sp8), gpu_emit_swizzle_transpose_spv(sp8)) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "xor.b32")
+            && spv_has(spv, SPV_OP[#OpBitwiseXor], -1, -1, -1, -1)
+            && ptx_ok(ptx)
+            && spv_ok(spv)
+            && match (
+                ptx_exec_compute_stats(ptx, 2, 2, 8, 8, mat, [], [rows, cols], 2, rows * cols),
+                spv_exec_compute_stats(spv, 2, 2, 32, mat, [], [rows, cols], 1, rows * cols),
+            ) {
+                ((ps is PtxExecStats), (ss is SpvExecStats)) -> vecs_eq(ps.out, want_tr)
+                    && vecs_eq(ss.out, want_tr)
+                    && ps.dyn_smem_ops > 0
+                    && ss.dyn_smem_ops > 0,
+                _ -> false,
+            },
+        _ -> false,
+    };
+    sw_ok && tr_ok
+}
+
+/// 4. Negative control: `< 16B` alignment & non-contiguity fail closed to scalar (and `< 8B` rejects).
+local test_neg_misaligned_and_noncontig() -> bool {
+    (a64, b64) = (for i in 0..<64 { f64(i + 1) * 0.25 }, for i in 0..<64 { f64((i * 5 + 1) mod 13) * 0.5 });
+    w_st64 = for i in 0..<64 { a64[i] * b64[i] + a64[i] };
+    (s_al8, s_nc) = (mk_v(#vecStencil, #f64, 8, true, false), mk_v(#vecStencil, #f64, 16, false, false));
+    em_fb_ok = chk_vec_case(s_al8, a64, b64, w_st64, false, "ld.global.v2.f64", 2)
+        && chk_vec_case(s_nc, a64, b64, w_st64, false, "ld.global.v2.f64", 2);
+    fn8 = mk_zir_vec2_ir(8);
+    zir8_ok = match zir_gpu_analyze(fn8) {
+        (pl is ZirGpuPlan) -> !pl.vec.in_vec2_f64 && !pl.vec.out_vec2_f64 && pl.vec.vec_load_pairs == 0,
+        _ -> false,
+    }
+        && match (zir_lower_to_ptx(fn8), zir_lower_to_spirv_words(fn8)) {
+            ((ptx is Utf8String), (spv is [int])) -> !has_sub(ptx, "ld.global.v2.f64")
+                && !spv_has(spv, SPV_OP[#OpTypeVector], -1, -1, 2, -1),
+            _ -> false,
+        };
+    fn4 = mk_zir_vec2_ir(4);
+    zir4_rej = match zir_lower_to_ptx(fn4) { #unalignedAccess -> true, _ -> false }
+        && match zir_lower_to_spirv_words(fn4) { #unalignedAccess -> true, _ -> false };
+    bad_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n"
+        ++ ".visible .entry bad_align(.param .u64 p_in, .param .u64 p_out) {\n"
+        ++ "  .reg .u64 %rd0; .reg .f64 %fd0, %fd1;\n"
+        ++ "  ld.param.u64 %rd0, [p_in]; ld.global.v2.f64 {%fd0, %fd1}, [%rd0 + 8]; ret;\n}\n";
+    rt_trap = match ptx_exec_compute(bad_ptx, 1, 1, 1, 1, a64, [], [], 2, 4) {
+        #ptxExecErr -> true,
+        _ -> false,
+    };
+    em_fb_ok && zir8_ok && zir4_rej && rt_trap
+}
+
+/// Builds a minimal SPIR-V 1.6 shader executing `OpGroupNonUniformShuffleXor` inside a `%tid`-divergent arm.
+local mk_div_shfl_spv(with_cap: bool) -> [int] {
+    (oc, ok) = (SPV_OP[#OpCapability], SPV_OP[#OpConstant]);
+    h0 = w2(w2([119734787, 67072, 0, 24, 0], oc, SPV_CAP[#Shader]), oc, SPV_CAP[#GroupNonUniform]);
+    h1 = if with_cap then w2(h0, oc, SPV_CAP[#GroupNonUniformShuffle]) else h0;
+    h2 = w6(w3(h1, SPV_OP[#OpMemoryModel], 0, 1), SPV_OP[#OpEntryPoint], 5, 2, 1852399981, 0, 10);
+    h3 = w4(w6(h2, SPV_OP[#OpExecutionMode], 2, 17, 32, 1, 1), SPV_OP[#OpDecorate], 10, 11, 27);
+    t0 = w2(w3(w2(h3, SPV_OP[#OpTypeVoid], 3), SPV_OP[#OpTypeFunction], 4, 3), SPV_OP[#OpTypeBool], 5);
+    t1 = w4(w4(t0, SPV_OP[#OpTypeInt], 6, 32, 0), SPV_OP[#OpTypeVector], 7, 6, 3);
+    t2 = w4(w4(t1, SPV_OP[#OpTypePointer], 8, 1, 7), ok, 6, 11, 1);
+    c0 = w4(w4(w4(t2, ok, 6, 12, 3), ok, 6, 13, 16), SPV_OP[#OpVariable], 8, 10, 1);
+    f0 = w4(w2(w5(c0, SPV_OP[#OpFunction], 3, 2, 0, 4), SPV_OP[#OpLabel], 14), SPV_OP[#OpLoad], 7, 15, 10);
+    f1 = w5(w5(f0, SPV_OP[#OpCompositeExtract], 6, 16, 15, 0), SPV_OP[#OpULessThan], 5, 17, 16, 13);
+    f2 = w2(
+        w4(w3(f1, SPV_OP[#OpSelectionMerge], 19, 0), SPV_OP[#OpBranchConditional], 17, 18, 19),
+        SPV_OP[#OpLabel],
+        18,
+    );
+    f3 = w2(w6(f2, SPV_OP[#OpGroupNonUniformShuffleXor], 6, 20, 12, 16, 11), SPV_OP[#OpBranch], 19);
+    w1(w1(w2(f3, SPV_OP[#OpLabel], 19), SPV_OP[#OpReturn]), SPV_OP[#OpFunctionEnd])
+}
+
+/// 5. Negative control: divergent warp/subgroup shuffles rejected fail-closed across emitters & verifiers.
+local test_neg_divergent_shuffle() -> bool {
+    div_spec = mk_b(#sum, #f64, 32, true) with { warp_uniform = false, insert_converge_barrier = false };
+    em_rej = match gpu_emit_bfly_reduce_ptx(div_spec) { #divergentWarpShuffle -> true, _ -> false }
+        && match gpu_emit_bfly_reduce_spv(div_spec) { #divergentWarpShuffle -> true, _ -> false };
+    conv_ok = match gpu_emit_bfly_reduce_ptx(div_spec with { insert_converge_barrier = true }) {
+        (s is Utf8String) -> has_sub(s, "bar.sync 0;"),
+        _ -> false,
+    }
+        && match gpu_emit_bfly_reduce_spv(div_spec with { insert_converge_barrier = true }) {
+            (ws is [int]) -> spv_has(ws, SPV_OP[#OpControlBarrier], -1, -1, -1, -1),
+            _ -> false,
+        };
+    div_ptx = ".version 8.0\n.target sm_80\n.entry k() {\n  mov.u32 %r1, %tid.x;\n"
+        ++ "  setp.lt.u32 %p1, %r1, 16;\n  @%p1 bra L1;\n"
+        ++ "  shfl.sync.bfly.b32 %r2, %r1, 1, 31, 0xffffffff;\nL1:\n  ret;\n}\n";
+    ptx_rej = match kv_verify_ptx_text(div_ptx) { #divergentBarrier -> true, _ -> false };
+    cu_src = "__global__ void k(int* a) {\n  int v = a[threadIdx.x];\n"
+        ++ "  if (threadIdx.x < 16) { v = __shfl_xor_sync(0xffffffff, v, 1); }\n}\n";
+    cu_rej = match kv_verify_cuda_uniformity(cu_src) { #divergentBarrier -> true, _ -> false };
+    spv_div = match kv_verify_spirv_words(mk_div_shfl_spv(true)) { #divergentBarrier -> true, _ -> false };
+    spv_cap = match kv_verify_spirv_words(mk_div_shfl_spv(false)) { #invalidSpirvBody -> true, _ -> false };
+    em_rej && conv_ok && ptx_rej && cu_rej && spv_div && spv_cap
+}
+
+/// Checks FMA contraction presence/absence across PTX and SPIR-V for [spec].
+local chk_fma_gate(spec: GpuVecKernelSpec) -> bool = match (
+    gpu_emit_vec_kernel_ptx(spec),
+    gpu_emit_vec_kernel_spv(spec),
+) {
+    ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "fma.rn") == spec.approx
+        && spv_has(spv, SPV_OP[#OpExtInst], -1, -1, -1, 50) == spec.approx
+        && (spec.approx
+            || spv_has(spv, SPV_OP[#OpDecorate], -1, 42, -1, -1)
+                && spv_has(spv, SPV_OP[#OpCapability], SPV_CAP[#SignedZeroInfNanPreserve], -1, -1, -1)),
+    _ -> false,
+};
+
+/// 6. Negative control: non-`@approx` kernels strictly forbid FMA contraction (`fma.rn` / `GLSL Fma`).
+local test_neg_no_approx_no_fma() -> bool {
+    (st_s, dot_s) = (mk_v(#vecStencil, #f64, 16, true, false), mk_v(#vecDot, #f32, 16, true, false));
+    vec_ok = chk_fma_gate(st_s)
+        && chk_fma_gate(dot_s)
+        && chk_fma_gate(st_s with { approx = true })
+        && chk_fma_gate(dot_s with { approx = true });
+    gemm_ok = match tts_make_cute_layout(16, 16, 4, 16) {
+        (lay is TtsTileLayout) -> match tts_optimize_swizzle(lay, 1) {
+            (sp is TtsSwizzleSpec) -> match (
+                tts_emit_ptx_gemm_ieee(lay, sp, false),
+                tts_emit_ptx_gemm_ieee(lay, sp, true),
+            ) {
+                ((g_no is Utf8String), (g_yes is Utf8String)) -> !has_sub(g_no, "fma.rn")
+                    && has_sub(g_no, "mul.f32")
+                    && has_sub(g_yes, "fma.rn"),
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    vec_ok && gemm_ok
+}
+
+/// CLI entrypoint executing all 6 GPU PTX/SPIR-V shuffle/vector/swizzle/negative-control test groups.
+main() -> int {
+    r1 = if test_bfly_reduce_parity() then 0 else 1;
+    r2 = if test_vec_coalesce_and_zir_parity() then 0 else 2;
+    r3 = if test_gf2_xor_swizzle_and_transpose_parity() then 0 else 4;
+    r4 = if test_neg_misaligned_and_noncontig() then 0 else 8;
+    r5 = if test_neg_divergent_shuffle() then 0 else 16;
+    r6 = if test_neg_no_approx_no_fma() then 0 else 32;
+    r1 + r2 + r3 + r4 + r5 + r6
+}
