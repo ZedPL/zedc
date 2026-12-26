@@ -1,0 +1,479 @@
+//! Pure-Zed (`PortCaps = []`) strict zero-leak POSIX `xargs` argument batcher supporting `-n` max-args, `-s`
+//! max-chars byte-budget, `-0` NUL-delimited input, `-I{}` placeholder replacement (including line-mode
+//! parsing, multi-occurrence substitution, and `-0 -I{}` composition), `-E` logical EOF, `-r`
+//! no-run-if-empty, `-x` exit-on-size, UTF-8 preservation, and fail-closed typed errors.
+
+PortCaps = [];
+
+/// Typed fail-closed error atom returned by `xargs` argument parsing and batching.
+type BatchErr = #unmatchedSingleQuote | #unmatchedDoubleQuote | #budgetExceeded | #invalidConfig;
+
+/// Configuration for POSIX `xargs` input parsing and invocation batching.
+struct BatchConfig {
+    base_cmd: [Utf8String] = [],
+    max_args: int = 0,
+    max_chars: int = 0,
+    null_delim: bool = false,
+    replace_str: Utf8String = "",
+    eof_str: Utf8String = "",
+    no_run_if_empty: bool = false,
+    exit_on_size: bool = false,
+    env_overhead: int = 0,
+}
+
+/// Single partitioned `xargs` invocation batch with exact NUL-counted `argv` byte budget.
+struct ArgBatch { argv: [Utf8String], item_count: int, byte_size: int, replacements: int = 0 }
+
+/// Combined end-to-end parsing and batching plan returned by [batch_plan].
+struct BatchPlan {
+    items: [Utf8String],
+    batches: [ArgBatch],
+    total_bytes: int,
+    total_replacements: int,
+    stopped_at_eof: bool,
+}
+
+/// Internal parse result carrying items, EOF-stop flag, and scalar error code.
+local struct ParseRes { items: [Utf8String] = [], stopped_at_eof: bool = false, err: int = 0 }
+
+/// Internal POSIX/line lexer state.
+local struct LexState {
+    pos: int = 0,
+    items: [Utf8String] = [],
+    cur: Utf8String = "",
+    in_tok: bool = false,
+    stopped: bool = false,
+    err: int = 0,
+}
+
+/// Internal append-mode batch accumulator state.
+local struct AppendAcc {
+    batches: [ArgBatch] = [],
+    cur_argv: [Utf8String] = [],
+    cur_count: int = 0,
+    cur_bytes: int = 0,
+    err: int = 0,
+}
+
+/// Internal placeholder-replacement expansion result for one command template.
+local struct ExpandRes { argv: [Utf8String], replacements: int }
+
+/// Internal status codes mapped to [BatchErr] at public API boundaries.
+local RC_OK = 0;
+
+local RC_UNMATCHED_SQ = 1;
+
+local RC_UNMATCHED_DQ = 2;
+
+local RC_BUDGET_EXCEEDED = 3;
+
+local RC_INVALID_CFG = 4;
+
+/// Named ASCII byte constants for POSIX `xargs` lexing.
+local CH_TAB = 9;
+
+local CH_LF = 10;
+
+local CH_CR = 13;
+
+local CH_SPACE = 32;
+
+local CH_DQUOTE = 34;
+
+local CH_SQUOTE = 39;
+
+local CH_BSLASH = 92;
+
+/// Returns the byte at offset [p] in [s], or `-1` when out of bounds.
+local byte_at_or(s: Utf8String, p: int) -> int = match s.byte_at(p) { #outOfBounds -> -1, b -> b };
+
+/// Returns `true` iff [b] is an ASCII POSIX whitespace separator (` `, `\t`, `\n`, `\v`, `\f`, `\r`).
+local is_posix_space(b: int) -> bool = b == CH_SPACE || b >= CH_TAB && b <= CH_CR;
+
+/// Returns UTF-8 lead-byte width (`1..4`) for byte [b].
+local utf8_width(b: int) -> int = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 };
+
+/// Decodes one UTF-8 codepoint starting at byte offset [p] in [s].
+local decode_cp(s: Utf8String, p: int, w: int) -> int {
+    c0 = byte_at_or(s, p);
+    ac0 = c0 - if w == 1 { 0 } else if w == 2 { 0xC0 } else if w == 3 { 0xE0 } else { 0xF0 };
+    loop j {
+        initial .ac = ac0;
+        while j < w - 1;
+        ac' = ac * 64 + (byte_at_or(s, p + 1 + j) - 0x80);
+    }.ac
+}
+
+/// Extracts the UTF-8 substring of [s] spanning byte offsets `[a, b)`.
+local utf8_byte_slice(s: Utf8String, a: int, b: int) -> Utf8String = if b <= a { "" } else if s.len()
+    == s.byte_len() { s.slice(a, b) } else {
+    loop {
+        initial .p = a;
+        initial .out = "";
+        while p < b;
+        c0 = byte_at_or(s, p);
+        w = utf8_width(c0);
+        cp = decode_cp(s, p, w);
+        out' = out ++ from_codepoint(cp);
+        p' = p + w;
+    }.out
+};
+
+/// Maps an internal non-zero status code to its public [BatchErr] atom.
+local rc_to_err(rc: int) -> BatchErr = if rc == RC_UNMATCHED_SQ { #unmatchedSingleQuote } else if rc
+    == RC_UNMATCHED_DQ { #unmatchedDoubleQuote } else if rc == RC_BUDGET_EXCEEDED { #budgetExceeded } else {
+    #invalidConfig
+};
+
+/// Returns `true` iff [needle] (of byte length [nlen]) occurs at byte offset [pos] in [s].
+local matches_at(s: Utf8String, pos: int, needle: Utf8String, nlen: int) -> bool = if pos + nlen
+    > s.byte_len() { false } else {
+    loop i {
+        initial .ok = true;
+        while i < nlen && ok;
+        ok' = byte_at_or(s, pos + i) == byte_at_or(needle, i);
+    }.ok
+};
+
+/// Appends literal segment [seg] to lexer state [st] and advances cursor to [next_pos].
+local lex_seg(st: LexState, next_pos: int, seg: Utf8String) -> LexState = LexState(
+    pos: next_pos,
+    items: st.items,
+    cur: st.cur ++ seg,
+    in_tok: true,
+);
+
+/// Scans a single- or double-quoted span starting at [start]; returns closing quote offset or `-1`.
+local scan_quoted_end(s: Utf8String, start: int, n: int, quote_byte: int) -> int = loop {
+    initial .p = start;
+    initial .found = -1;
+    while p < n && found < 0;
+    b = byte_at_or(s, p);
+    if b == quote_byte {
+        found' = p;
+        p' = p + 1;
+    } else if b == CH_LF {
+        p' = n;
+        found' = -1;
+    } else {
+        p' = p + utf8_width(b);
+        found' = -1;
+    };
+}.found;
+
+/// Scans a plain unquoted run (stops at LF in line mode or POSIX space otherwise, plus quote/backslash).
+local scan_plain(s: Utf8String, start: int, n: int, line_mode: bool) -> int = loop {
+    initial .p = start;
+    while p < n;
+    b = byte_at_or(s, p);
+    is_sep = if line_mode { b == CH_LF } else { is_posix_space(b) };
+    if is_sep || b == CH_SQUOTE || b == CH_DQUOTE || b == CH_BSLASH {
+        break;
+    };
+    p' = p + utf8_width(b);
+}.p;
+
+/// Skips leading ASCII spaces/tabs from [start] in `-I` line mode.
+local skip_blanks(s: Utf8String, start: int, n: int) -> int = loop {
+    initial .p = start;
+    while p < n && (byte_at_or(s, p) == CH_SPACE || byte_at_or(s, p) == CH_TAB);
+    p' = p + 1;
+}.p;
+
+/// Commits the current token in [st], honoring [eof_str] stop semantics.
+local commit_item(st: LexState, next_pos: int, eof_str: Utf8String) -> LexState = if !st.in_tok {
+    LexState(pos: next_pos, items: st.items)
+} else if eof_str != "" && st.cur == eof_str {
+    LexState(pos: next_pos, items: st.items, stopped: true)
+} else { LexState(pos: next_pos, items: st.items.push(st.cur)) };
+
+/// Advances one quoted or backslash-escaped step shared by POSIX and `-I` line lexing.
+local step_quote_or_esc(s: Utf8String, n: int, st: LexState, b: int) -> LexState = if b == CH_SQUOTE
+    || b == CH_DQUOTE {
+    end_q = scan_quoted_end(s, st.pos + 1, n, b);
+    if end_q < 0 {
+        ec = if b == CH_SQUOTE { RC_UNMATCHED_SQ } else { RC_UNMATCHED_DQ };
+        LexState(pos: n, items: st.items, stopped: true, err: ec)
+    } else { lex_seg(st, end_q + 1, utf8_byte_slice(s, st.pos + 1, end_q)) }
+} else if st.pos + 1 >= n { LexState(pos: n, items: st.items, cur: st.cur, in_tok: st.in_tok) } else {
+    w = utf8_width(byte_at_or(s, st.pos + 1));
+    end_esc = if st.pos + 1 + w <= n { st.pos + 1 + w } else { n };
+    lex_seg(st, end_esc, utf8_byte_slice(s, st.pos + 1, end_esc))
+};
+
+/// Advances one step in POSIX whitespace mode (`line_mode = false`) or `-I` line mode (`line_mode = true`).
+local step_lex(s: Utf8String, n: int, st: LexState, eof_str: Utf8String, line_mode: bool) -> LexState {
+    p0 = if line_mode && !st.in_tok { skip_blanks(s, st.pos, n) } else { st.pos };
+    if p0 >= n { LexState(pos: n, items: st.items, cur: st.cur, in_tok: st.in_tok) } else {
+        b = byte_at_or(s, p0);
+        st_at = LexState(pos: p0, items: st.items, cur: st.cur, in_tok: st.in_tok);
+        is_sep = if line_mode { b == CH_LF } else { is_posix_space(b) };
+        if is_sep { commit_item(st_at, p0 + 1, eof_str) } else if b == CH_SQUOTE
+            || b == CH_DQUOTE
+            || b == CH_BSLASH { step_quote_or_esc(s, n, st_at, b) } else {
+            end_p = scan_plain(s, p0, n, line_mode);
+            lex_seg(st_at, end_p, utf8_byte_slice(s, p0, end_p))
+        }
+    }
+}
+
+/// Parses [input] using POSIX whitespace mode (`line_mode = false`) or `-I` line mode (`line_mode = true`).
+local parse_lexed(input: Utf8String, eof_str: Utf8String, line_mode: bool) -> ParseRes {
+    n = input.byte_len();
+    res = loop {
+        initial .st = LexState();
+        while st.pos < n && !st.stopped && st.err == RC_OK;
+        st' = step_lex(input, n, st, eof_str, line_mode);
+    }.st;
+    if res.err != RC_OK { ParseRes(err: res.err) } else if res.stopped {
+        ParseRes(items: res.items, stopped_at_eof: true)
+    } else {
+        fin = commit_item(res, n, eof_str);
+        ParseRes(items: fin.items, stopped_at_eof: fin.stopped)
+    }
+}
+
+/// Parses [input] strictly on NUL (`0x00`) bytes (`-0` mode), disabling quotes, escapes, and `-E`.
+local parse_nul_delim(input: Utf8String) -> ParseRes {
+    n = input.byte_len();
+    if n == 0 { ParseRes() } else {
+        st = loop {
+            initial .pos = 0;
+            initial .seg_start = 0;
+            initial .items: [Utf8String] = [];
+            while pos < n;
+            b = byte_at_or(input, pos);
+            if b == 0 {
+                items' = items.push(utf8_byte_slice(input, seg_start, pos));
+                seg_start' = pos + 1;
+                pos' = pos + 1;
+            } else {
+                w = utf8_width(b);
+                items' = items;
+                seg_start' = seg_start;
+                pos' = if pos + w <= n { pos + w } else { n };
+            };
+        };
+        final_items = if st.seg_start < n { st.items.push(utf8_byte_slice(input, st.seg_start, n)) } else {
+            st.items
+        };
+        ParseRes(items: final_items)
+    }
+}
+
+/// Internal parse dispatcher validating [cfg] and selecting `-0`, `-I` line mode, or POSIX whitespace mode.
+local parse_internal(input: Utf8String, cfg: BatchConfig) -> ParseRes = if !batch_validate_config(cfg) {
+    ParseRes(err: RC_INVALID_CFG)
+} else if cfg.null_delim { parse_nul_delim(input) } else {
+    parse_lexed(input, cfg.eof_str, cfg.replace_str != "")
+};
+
+/// Returns default POSIX whitespace-mode [BatchConfig] for [base_cmd].
+batch_default_config(base_cmd: [Utf8String]) -> BatchConfig = BatchConfig(base_cmd:);
+
+/// Returns `-0` NUL-delimited [BatchConfig] with `-n` [max_args] and `-s` [max_chars].
+batch_null_config(base_cmd: [Utf8String], max_args: int, max_chars: int) -> BatchConfig = BatchConfig(
+    base_cmd:,
+    max_args:,
+    max_chars:,
+    null_delim: true,
+);
+
+/// Returns `-I` placeholder-replacement [BatchConfig] with [replace_str] and `-s` [max_chars].
+batch_replace_config(
+    base_cmd: [Utf8String],
+    replace_str: Utf8String,
+    max_chars: int,
+) -> BatchConfig = BatchConfig(base_cmd:, max_chars:, replace_str:);
+
+/// Returns `true` iff [cfg] has valid non-negative limits and non-conflicting `-I` / `-n` options.
+batch_validate_config(cfg: BatchConfig) -> bool {
+    limits_ok = cfg.max_args >= 0 && cfg.max_chars >= 0 && cfg.env_overhead >= 0;
+    no_replace_conflict = cfg.replace_str == "" || cfg.max_args <= 1;
+    limits_ok && no_replace_conflict
+}
+
+/// Returns the canonical snake_case diagnostic name for a [BatchErr] atom.
+batch_err_name(e: BatchErr) -> Utf8String = match e {
+    #unmatchedSingleQuote -> "unmatched_single_quote",
+    #unmatchedDoubleQuote -> "unmatched_double_quote",
+    #budgetExceeded -> "budget_exceeded",
+    #invalidConfig -> "invalid_config",
+};
+
+/// Computes the exact POSIX `xargs -s` byte size of [argv] (each argument byte length plus its NUL byte).
+batch_argv_bytes(argv: [Utf8String]) -> int = loop i {
+    initial .tot = 0;
+    while i < argv.len;
+    tot' = tot + argv[i].byte_len() + 1;
+}.tot;
+
+/// Counts non-overlapping left-to-right occurrences of [needle] in [template].
+batch_count_placeholder(template: Utf8String, needle: Utf8String) -> int {
+    nlen = needle.byte_len();
+    tlen = template.byte_len();
+    if nlen == 0 || nlen > tlen { 0 } else {
+        loop {
+            initial .p = 0;
+            initial .cnt = 0;
+            while p < tlen;
+            if matches_at(template, p, needle, nlen) {
+                cnt' = cnt + 1;
+                p' = p + nlen;
+            } else {
+                w = utf8_width(byte_at_or(template, p));
+                cnt' = cnt;
+                p' = if p + w <= tlen { p + w } else { tlen };
+            };
+        }.cnt
+    }
+}
+
+/// Replaces every non-overlapping occurrence of [needle] in [template] with [repl].
+batch_replace_all(template: Utf8String, needle: Utf8String, repl: Utf8String) -> Utf8String {
+    nlen = needle.byte_len();
+    tlen = template.byte_len();
+    if nlen == 0 || nlen > tlen { template } else {
+        st = loop {
+            initial .p = 0;
+            initial .seg = 0;
+            initial .out = "";
+            while p < tlen;
+            if matches_at(template, p, needle, nlen) {
+                out' = out ++ utf8_byte_slice(template, seg, p) ++ repl;
+                seg' = p + nlen;
+                p' = p + nlen;
+            } else {
+                w = utf8_width(byte_at_or(template, p));
+                out' = out;
+                seg' = seg;
+                p' = if p + w <= tlen { p + w } else { tlen };
+            };
+        };
+        if st.seg == 0 { template } else { st.out ++ utf8_byte_slice(template, st.seg, tlen) }
+    }
+}
+
+/// Expands every argument in [base_cmd] by replacing [needle] with [item] and counting replacements.
+local expand_template_argv(
+    base_cmd: [Utf8String],
+    needle: Utf8String,
+    item: Utf8String,
+) -> ExpandRes = loop i {
+    initial .argv: [Utf8String] = [];
+    initial .replacements = 0;
+    while i < base_cmd.len;
+    arg = base_cmd[i];
+    cnt = batch_count_placeholder(arg, needle);
+    expanded = if cnt == 0 { arg } else { batch_replace_all(arg, needle, item) };
+    argv' = argv.push(expanded);
+    replacements' = replacements + cnt;
+};
+
+/// Partitions [items] in `-I` placeholder-replacement mode (one invocation per item, enforcing `-s`).
+local partition_replace_mode(items: [Utf8String], cfg: BatchConfig) -> [ArgBatch] | BatchErr {
+    res = loop i {
+        initial .batches: [ArgBatch] = [];
+        initial .err = RC_OK;
+        while i < items.len && err == RC_OK;
+        exp = expand_template_argv(cfg.base_cmd, cfg.replace_str, items[i]);
+        sz = cfg.env_overhead + batch_argv_bytes(exp.argv);
+        if cfg.max_chars > 0 && sz > cfg.max_chars {
+            batches' = [];
+            err' = RC_BUDGET_EXCEEDED;
+        } else {
+            b = ArgBatch(argv: exp.argv, item_count: 1, byte_size: sz, replacements: exp.replacements);
+            batches' = batches.push(b);
+            err' = RC_OK;
+        };
+    };
+    if res.err != RC_OK { rc_to_err(res.err) } else { res.batches }
+}
+
+/// Appends one item [item] to append-mode accumulator [acc], flushing when `-n` or `-s` limits trigger.
+local step_append(acc: AppendAcc, item: Utf8String, base_bytes: int, cfg: BatchConfig) -> AppendAcc {
+    t_bytes = item.byte_len() + 1;
+    if cfg.max_chars > 0 && base_bytes + t_bytes > cfg.max_chars { AppendAcc(err: RC_BUDGET_EXCEEDED) } else {
+        hit_n = cfg.max_args > 0 && acc.cur_count >= cfg.max_args;
+        hit_s = cfg.max_chars > 0 && acc.cur_count > 0 && acc.cur_bytes + t_bytes > cfg.max_chars;
+        if hit_s && !hit_n && cfg.exit_on_size && cfg.max_args > 0 {
+            AppendAcc(err: RC_BUDGET_EXCEEDED)
+        } else if hit_n || hit_s {
+            done_b = ArgBatch(argv: acc.cur_argv, item_count: acc.cur_count, byte_size: acc.cur_bytes);
+            AppendAcc(
+                batches: acc.batches.push(done_b),
+                cur_argv: cfg.base_cmd.push(item),
+                cur_count: 1,
+                cur_bytes: base_bytes + t_bytes,
+            )
+        } else {
+            AppendAcc(
+                batches: acc.batches,
+                cur_argv: acc.cur_argv.push(item),
+                cur_count: acc.cur_count + 1,
+                cur_bytes: acc.cur_bytes + t_bytes,
+            )
+        }
+    }
+}
+
+/// Partitions [items] in standard append mode honoring `-n`, `-s`, `-r`, `-x`, and `env_overhead`.
+local partition_append_mode(items: [Utf8String], cfg: BatchConfig) -> [ArgBatch] | BatchErr {
+    base_bytes = cfg.env_overhead + batch_argv_bytes(cfg.base_cmd);
+    if cfg.max_chars > 0 && base_bytes > cfg.max_chars { #budgetExceeded } else if items.len == 0 {
+        if cfg.no_run_if_empty { [] } else {
+            [ArgBatch(argv: cfg.base_cmd, item_count: 0, byte_size: base_bytes)]
+        }
+    } else {
+        fin = loop i {
+            initial .acc = AppendAcc(cur_argv: cfg.base_cmd, cur_bytes: base_bytes);
+            while i < items.len && acc.err == RC_OK;
+            acc' = step_append(acc, items[i], base_bytes, cfg);
+        }.acc;
+        if fin.err != RC_OK { rc_to_err(fin.err) } else if fin.cur_count > 0 {
+            last_b = ArgBatch(argv: fin.cur_argv, item_count: fin.cur_count, byte_size: fin.cur_bytes);
+            fin.batches.push(last_b)
+        } else { fin.batches }
+    }
+}
+
+/// Parses raw [input] into argument items according to [cfg] (`-0`, `-I` line mode, or POSIX quoting).
+batch_parse_items(input: Utf8String, cfg: BatchConfig) -> [Utf8String] | BatchErr {
+    r = parse_internal(input, cfg);
+    if r.err != RC_OK { rc_to_err(r.err) } else { r.items }
+}
+
+/// Partitions pre-parsed [items] into [ArgBatch] invocations enforcing `-n`, `-s`, `-I{}`, `-r`, and `-x`.
+batch_partition_items(items: [Utf8String], cfg: BatchConfig) -> [ArgBatch]
+    | BatchErr = if !batch_validate_config(cfg) { #invalidConfig } else if cfg.replace_str != "" {
+    partition_replace_mode(items, cfg)
+} else { partition_append_mode(items, cfg) };
+
+/// End-to-end POSIX `xargs` parser and batcher returning [BatchPlan] or typed [BatchErr].
+batch_plan(input: Utf8String, cfg: BatchConfig) -> BatchPlan | BatchErr {
+    pr = parse_internal(input, cfg);
+    if pr.err != RC_OK { rc_to_err(pr.err) } else {
+        match batch_partition_items(pr.items, cfg) {
+            #unmatchedSingleQuote -> #unmatchedSingleQuote,
+            #unmatchedDoubleQuote -> #unmatchedDoubleQuote,
+            #budgetExceeded -> #budgetExceeded,
+            #invalidConfig -> #invalidConfig,
+            batches -> {
+                totals = loop i {
+                    initial .tb = 0;
+                    initial .tr = 0;
+                    while i < batches.len;
+                    tb' = tb + batches[i].byte_size;
+                    tr' = tr + batches[i].replacements;
+                };
+                BatchPlan(
+                    items: pr.items,
+                    batches:,
+                    total_bytes: totals.tb,
+                    total_replacements: totals.tr,
+                    stopped_at_eof: pr.stopped_at_eof,
+                )
+            },
+        }
+    }
+}
