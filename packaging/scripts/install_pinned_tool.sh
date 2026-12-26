@@ -100,6 +100,7 @@ else
 fi
 
 ZED_TOOL_TMPDIR="$(mktemp -d)"
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'rm -rf "$ZED_TOOL_TMPDIR"' EXIT

@@ -2,7 +2,7 @@
 # ZedPL Universal Installer for Linux and macOS (https://zedpl.org/install.sh)
 # Installs zedc (compiler/LSP/MCP), zedi (interpreter/JIT/REPL), and zedsh (shell)
 # with mandatory SHA-256 verification against SHA256SUMS.txt and pre-switch
-# verification of all three binaries before atomic activation.
+# verification of all three binaries before moving staged binaries into place.
 set -eu
 
 REPO="ZedPL/zedc"

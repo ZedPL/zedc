@@ -7,11 +7,13 @@
 #
 # Usage:
 #   packaging/omarchy/build_arch_packages.sh --tag <tag> --bundle-dir <dir> --out-dir <dir> \
-#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--require-repo-add]
+#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] [--require-repo-add]
 #
 # Environment:
-#   ARCH_IMAGE_REF  Pinned Arch Linux container image reference (tag and/or @sha256 digest;
-#                   floating :latest is rejected fail-closed).
+#   ARCH_IMAGE_REF     Pinned Arch Linux container image reference with a full @sha256:<64-hex>
+#                      digest (floating :latest or tag-only references are rejected fail-closed).
+#   ARCH_ARCHIVE_DATE  Dated Arch Linux Archive snapshot (YYYY/MM/DD) used for reproducible
+#                      pacman package installs inside the container.
 set -euo pipefail
 
 die() {
@@ -27,6 +29,8 @@ MODE="docker"
 REQUIRE_REPO_ADD=0
 # P7: Pinned official library/archlinux base image (2026-12-20 OCI index digest)
 ARCH_IMAGE_REF="${ARCH_IMAGE_REF:-archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334}"
+# P7: Dated Arch Linux Archive snapshot matching the pinned base image date
+ARCH_ARCHIVE_DATE="${ARCH_ARCHIVE_DATE:-2026/12/20}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -36,6 +40,7 @@ while [ $# -gt 0 ]; do
     --license) LICENSE_PATH="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --arch-image) ARCH_IMAGE_REF="$2"; shift 2 ;;
+    --arch-archive-date) ARCH_ARCHIVE_DATE="$2"; shift 2 ;;
     --require-repo-add) REQUIRE_REPO_ADD=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -65,15 +70,16 @@ mkdir -p "${OUT_DIR}/x86_64" "${OUT_DIR}/aarch64"
 
 if [ "$MODE" = "docker" ]; then
   case "$ARCH_IMAGE_REF" in
-    ""|*:latest|*[[:space:]]*)
-      die "ARCH_IMAGE_REF must be a pinned non-latest image reference: ${ARCH_IMAGE_REF}"
-      ;;
-    *@sha256:*|*:*)
-      ;;
-    *)
-      die "ARCH_IMAGE_REF must specify a pinned tag or @sha256 digest: ${ARCH_IMAGE_REF}"
+    ""|*:latest|*:latest@*|*[[:space:]]*)
+      die "ARCH_IMAGE_REF must be a non-latest @sha256-pinned image reference: ${ARCH_IMAGE_REF}"
       ;;
   esac
+  if [[ ! "$ARCH_IMAGE_REF" =~ ^[^[:space:]@]+@sha256:[0-9a-fA-F]{64}$ ]]; then
+    die "ARCH_IMAGE_REF must include a full @sha256:<64-hex> digest: ${ARCH_IMAGE_REF}"
+  fi
+  if [[ ! "$ARCH_ARCHIVE_DATE" =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}$ ]]; then
+    die "ARCH_ARCHIVE_DATE must be formatted as YYYY/MM/DD: ${ARCH_ARCHIVE_DATE}"
+  fi
 
   BUNDLE_ABS="$(cd "$BUNDLE_DIR" && pwd)"
   OUT_ABS="$(cd "$OUT_DIR" && pwd)"
@@ -85,6 +91,7 @@ if [ "$MODE" = "docker" ]; then
     -v "${SCRIPT_ABS}:/work/build_arch_packages.sh:ro" \
     -v "${OUT_ABS}:/work/out" \
     "$ARCH_IMAGE_REF" bash -euo pipefail -c '
+      printf '\''Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n'\'' "$2" > /etc/pacman.d/mirrorlist
       pacman -Syu --noconfirm --needed zstd pacman-contrib
       exec bash /work/build_arch_packages.sh \
         --mode local \
@@ -93,7 +100,7 @@ if [ "$MODE" = "docker" ]; then
         --bundle-dir /work/bundle \
         --license /work/LICENSE \
         --out-dir /work/out
-    ' _ "${TAG_NAME}"
+    ' _ "${TAG_NAME}" "${ARCH_ARCHIVE_DATE}"
   exit 0
 fi
 

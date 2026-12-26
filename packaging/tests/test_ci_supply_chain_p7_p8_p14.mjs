@@ -1052,17 +1052,19 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
 }
 
 // ============================================================================
-// 8. P6 & P7 residual: deploy-docs-firebase.yml release/dispatch triggers,
-//    SHA-256 verified release asset download + repo-staged fallback, and
-//    packaging/omarchy/build_arch_packages.sh pinned ARCH_IMAGE_REF + pacman -Syu
+// 8. P6 & P7 residual: deploy-docs-firebase.yml fail-closed release asset
+//    refresh (dead release trigger removed, zero stale repo-staged fallback),
+//    and packaging/omarchy/build_arch_packages.sh @sha256 digest enforcement +
+//    dated Arch Linux Archive mirror + pacman -Syu
 // ============================================================================
 {
-  // 8a. P6: deploy-docs-firebase.yml triggers on release published & workflow_dispatch(release_tag)
+  // 8a. P6: deploy-docs-firebase.yml removes dead release: [published] trigger & fails closed
   const deployDocsYaml = parsedWorkflows.get("deploy-docs-firebase.yml");
   const deployDocsOn = deployDocsYaml.on || deployDocsYaml.true;
-  assert.ok(
-    Array.isArray(deployDocsOn?.release?.types) && deployDocsOn.release.types.includes("published"),
-    "P6: deploy-docs-firebase.yml must trigger on release: types: [published]",
+  assert.equal(
+    deployDocsOn?.release,
+    undefined,
+    "P6: deploy-docs-firebase.yml must not keep dead release: types: [published] trigger",
   );
   assert.ok(
     deployDocsOn?.workflow_dispatch?.inputs?.release_tag !== undefined,
@@ -1080,8 +1082,8 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
   assert.ok(
     typeof refreshStep.env?.REQUESTED_TAG === "string"
       && refreshStep.env.REQUESTED_TAG.includes("inputs.release_tag")
-      && refreshStep.env.REQUESTED_TAG.includes("github.event.release.tag_name"),
-    "P6: deploy-docs-firebase.yml must pass inputs.release_tag / github.event.release.tag_name via env.REQUESTED_TAG",
+      && !refreshStep.env.REQUESTED_TAG.includes("github.event.release"),
+    "P6: deploy-docs-firebase.yml must pass inputs.release_tag via env.REQUESTED_TAG without dead github.event.release reference",
   );
   const refreshRun = refreshStep.run || "";
   assert.ok(
@@ -1093,8 +1095,12 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     "P6: deploy-docs-firebase.yml must download playground and WASI WASM assets from release",
   );
   assert.ok(
-    refreshRun.includes("repo-staged docs/site"),
-    "P6: deploy-docs-firebase.yml must fall back cleanly to repo-staged docs/site assets when release assets are absent",
+    !refreshRun.includes("falling back to repo-staged"),
+    "P6: deploy-docs-firebase.yml must fail closed instead of silently falling back to stale repo-staged docs/site assets",
+  );
+  assert.ok(
+    refreshRun.includes("refusing to deploy") && refreshRun.includes("exit 1"),
+    "P6: deploy-docs-firebase.yml must fail closed with exit 1 when release tag or assets are missing",
   );
   assert.ok(
     refreshRun.includes("trap 'exit 129' HUP")
@@ -1103,7 +1109,7 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     "P6: deploy-docs-firebase.yml refresh step must install clean HUP/INT/TERM signal traps",
   );
 
-  // 8b. P7 residual: packaging/omarchy/build_arch_packages.sh pinned ARCH_IMAGE_REF + pacman -Syu
+  // 8b. P7 residual: packaging/omarchy/build_arch_packages.sh strict @sha256:<64-hex> + dated Arch archive + pacman -Syu
   const archScriptPath = path.join(repoRoot, "packaging/omarchy/build_arch_packages.sh");
   const archSrc = await fsp.readFile(archScriptPath, "utf8");
   assert.ok(
@@ -1114,6 +1120,10 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     archSrc,
     /ARCH_IMAGE_REF="\$\{ARCH_IMAGE_REF:-archlinux:base-[0-9.]+@sha256:[0-9a-f]{64}\}"/,
     "P7: build_arch_packages.sh must default ARCH_IMAGE_REF to a pinned archlinux tag+sha256 digest",
+  );
+  assert.ok(
+    archSrc.includes("https://archive.archlinux.org/repos/"),
+    "P7: build_arch_packages.sh must pin a dated Arch Linux Archive mirrorlist for reproducible builds",
   );
   assert.ok(
     archSrc.includes("pacman -Syu --noconfirm"),
@@ -1148,8 +1158,9 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
 
     const mockEnv = { ...process.env, PATH: `${mockBin}:${process.env.PATH}` };
     delete mockEnv.ARCH_IMAGE_REF;
+    delete mockEnv.ARCH_ARCHIVE_DATE;
 
-    // Default pinned ARCH_IMAGE_REF succeeds and invokes docker with pinned digest & pacman -Syu
+    // Default pinned ARCH_IMAGE_REF succeeds and invokes docker with pinned digest, dated archive, & pacman -Syu
     const rDefault = await runCmd("bash", [
       archScriptPath,
       "--mode", "docker",
@@ -1166,6 +1177,10 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       `P7: docker run must receive pinned archlinux digest, got:\n${defaultArgs}`,
     );
     assert.ok(
+      defaultArgs.includes("https://archive.archlinux.org/repos/") && defaultArgs.includes("2026/12/20"),
+      `P7: docker run script must configure dated Arch Linux Archive mirrorlist, got:\n${defaultArgs}`,
+    );
+    assert.ok(
       defaultArgs.includes("pacman -Syu --noconfirm"),
       `P7: docker run script must invoke pacman -Syu --noconfirm, got:\n${defaultArgs}`,
     );
@@ -1174,24 +1189,38 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       `P7: docker run script must not invoke partial-upgrade pacman -Sy, got:\n${defaultArgs}`,
     );
 
-    // Configurable ARCH_IMAGE_REF override works for pinned refs
-    const customRef = "ghcr.io/example/archlinux:base-20261220@sha256:" + "a".repeat(64);
-    const rCustom = await runCmd("bash", [
-      archScriptPath,
-      "--mode", "docker",
-      "--tag", "v0.9.1",
-      "--bundle-dir", mockBundle,
-      "--out-dir", mockOut,
-      "--license", path.join(repoRoot, "LICENSE"),
-    ], { env: { ...mockEnv, ARCH_IMAGE_REF: customRef } });
-    assert.equal(rCustom.status, 0, `P7: custom pinned ARCH_IMAGE_REF failed: ${rCustom.stderr}`);
-    assert.ok(
-      (await fsp.readFile(dockerLog, "utf8")).includes(customRef),
-      "P7: custom ARCH_IMAGE_REF override must be forwarded to docker run",
-    );
+    // Configurable ARCH_IMAGE_REF override works for @sha256-pinned refs (including host:port registry)
+    for (const customRef of [
+      "ghcr.io/example/archlinux:base-20261220@sha256:" + "a".repeat(64),
+      "localhost:5000/archlinux@sha256:" + "b".repeat(64),
+    ]) {
+      const rCustom = await runCmd("bash", [
+        archScriptPath,
+        "--mode", "docker",
+        "--tag", "v0.9.1",
+        "--bundle-dir", mockBundle,
+        "--out-dir", mockOut,
+        "--license", path.join(repoRoot, "LICENSE"),
+      ], { env: { ...mockEnv, ARCH_IMAGE_REF: customRef } });
+      assert.equal(rCustom.status, 0, `P7: custom @sha256-pinned ARCH_IMAGE_REF=${customRef} failed: ${rCustom.stderr}`);
+      assert.ok(
+        (await fsp.readFile(dockerLog, "utf8")).includes(customRef),
+        `P7: custom ARCH_IMAGE_REF=${customRef} override must be forwarded to docker run`,
+      );
+    }
 
-    // Floating :latest and unpinned image refs MUST fail closed without invoking docker
-    for (const badRef of ["archlinux:latest", "ghcr.io/org/archlinux:latest", "archlinux", "archlinux:base bad"]) {
+    // Floating :latest, tag-only, host:port without @sha256, truncated digests, & invalid refs MUST fail closed
+    for (const badRef of [
+      "archlinux:latest",
+      "ghcr.io/org/archlinux:latest",
+      "archlinux:latest@sha256:" + "c".repeat(64),
+      "localhost:5000/archlinux",
+      "archlinux:base-20261220",
+      "archlinux@sha256:deadbeef",
+      "@sha256:" + "d".repeat(64),
+      "archlinux",
+      "archlinux:base bad@sha256:" + "e".repeat(64),
+    ]) {
       await fsp.rm(dockerLog, { force: true });
       const rBad = await runCmd("bash", [
         archScriptPath,
@@ -1201,16 +1230,34 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "--out-dir", mockOut,
         "--license", path.join(repoRoot, "LICENSE"),
       ], { env: { ...mockEnv, ARCH_IMAGE_REF: badRef } });
-      assert.notEqual(rBad.status, 0, `P7: floating/unpinned ARCH_IMAGE_REF=${JSON.stringify(badRef)} must fail closed`);
+      assert.notEqual(rBad.status, 0, `P7: unpinned/invalid ARCH_IMAGE_REF=${JSON.stringify(badRef)} must fail closed`);
       await assert.rejects(
         () => fsp.access(dockerLog),
         `P7: rejected ARCH_IMAGE_REF=${JSON.stringify(badRef)} must not invoke docker`,
       );
     }
+
+    // Malformed ARCH_ARCHIVE_DATE MUST fail closed without invoking docker
+    for (const badDate of ["2026-12-20", "latest", "../2026/12/20", "2026/12/20;id"]) {
+      await fsp.rm(dockerLog, { force: true });
+      const rBadDate = await runCmd("bash", [
+        archScriptPath,
+        "--mode", "docker",
+        "--tag", "v0.9.1",
+        "--bundle-dir", mockBundle,
+        "--out-dir", mockOut,
+        "--license", path.join(repoRoot, "LICENSE"),
+      ], { env: { ...mockEnv, ARCH_ARCHIVE_DATE: badDate } });
+      assert.notEqual(rBadDate.status, 0, `P7: invalid ARCH_ARCHIVE_DATE=${JSON.stringify(badDate)} must fail closed`);
+      await assert.rejects(
+        () => fsp.access(dockerLog),
+        `P7: rejected ARCH_ARCHIVE_DATE=${JSON.stringify(badDate)} must not invoke docker`,
+      );
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
-  console.log("PASS: P6 deploy-docs-firebase.yml release/dispatch triggers & P7 build_arch_packages.sh pinned image + pacman -Syu");
+  console.log("PASS: P6 deploy-docs-firebase.yml fail-closed release refresh & P7 build_arch_packages.sh @sha256 digest + dated Arch archive");
 }
 
 console.log("ALL_CI_SUPPLY_CHAIN_P7_P8_P14_TESTS_PASSED");

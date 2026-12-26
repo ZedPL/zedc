@@ -66,6 +66,7 @@ for bin in zedc zedi zedsh; do
 done
 
 SMOKE_DIR="$(mktemp -d)"
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'rm -rf "$SMOKE_DIR"' EXIT
