@@ -1,0 +1,441 @@
+//! Deduplicated `.rodata` `f64` and 16-byte sign/abs-mask constant pool, direct RIP-relative scalar SSE2
+//! emitters, bit-exact `2.0 * x -> addsd`, and partial-XMM `xorps` dependency breakers (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{align_pad, gi, push_u32, push_u64, push_zeros};
+import inst.{CC, OP, REG, inst_mem, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan};
+import isa_tiers.{FEAT, isa_has_features};
+import par_copy.{emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
+import x64_abi_consts.{ABI};
+import x64_cold_stubs.{LowerSt};
+import x64_enc_consts.{MODRM, OPC_SSE, PFX, REGBITS, REX, WIDTH};
+
+/// Pool alignment, relocation, and legacy-sequence byte-cost constants.
+local POOL_K = {
+    #none -> -1,
+    #align8 -> 8,
+    #align16 -> 16,
+    #pc32 -> 2,
+    #sym_rodata -> -1,
+    #legacy_const_b -> 15,
+    #legacy_binop_b -> 19,
+};
+
+/// Canonical IEEE-754 `f64` bit patterns used for bit-exact rewrites and `.rodata` sign/abs masks.
+FP_BITS = {
+    #pos_zero -> 0,
+    #neg_zero -> -9223372036854775808,
+    #sign_mask -> -9223372036854775808,
+    #abs_mask -> 9223372036854775807,
+    #one_f64 -> 4607182418800017408,
+    #two_f64 -> 4611686018427387904,
+    #neg_two_f64 -> -4611686018427387904,
+    #subnormal_min -> 1,
+    #pos_inf -> 9218868437227405312,
+    #neg_inf -> -4503599627370496,
+    #qnan -> 9221120237041090560,
+};
+
+/// Scalar SSE2 and 16-byte mask RIP-relative hardware opcodes (`0F <opc> [rip+disp32]`).
+FP_RIP_OP = {
+    #movsd -> 16,
+    #addsd -> 88,
+    #mulsd -> 89,
+    #subsd -> 92,
+    #divsd -> 94,
+    #ucomisd -> 46,
+    #xorpd -> 87,
+    #andpd -> 84,
+};
+
+/// Deduplicated `.rodata` pool for 8-byte `f64` literals and 16-byte aligned sign/abs masks.
+struct FpConstPool {
+    rodata: [int],
+    base_off: int,
+    f64_bits: [int],
+    f64_offs: [int],
+    m16_lo: [int],
+    m16_hi: [int],
+    m16_offs: [int],
+    f64_hits: int,
+    m16_hits: int,
+    const_loads_pooled: int,
+    mem_ops_folded: int,
+    bytes_saved: int,
+}
+
+/// Returns `(buf, xmm_reg)` using vreg [v]'s resident XMM directly, else loading from spill into [tmp].
+fp_xmm_or_load(buf: [int], ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, POOL_K[#none]);
+    if r >= 0 then (buf, r) else (load_xmm(buf, ra, v, tmp), tmp)
+}
+
+/// Returns `(buf, gpr_reg)` using vreg [v]'s resident GPR directly, else loading from spill into [tmp].
+fp_gpr_or_load(buf: [int], ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, POOL_K[#none]);
+    if r >= 0 then (buf, r) else (load_gpr(buf, ra, v, tmp), tmp)
+}
+
+/// Creates an empty `.rodata` `f64`/mask constant pool starting at section offset [base_off].
+fp_const_pool_new(base_off: int) -> FpConstPool = FpConstPool(
+    rodata: [],
+    base_off:,
+    f64_bits: [],
+    f64_offs: [],
+    m16_lo: [],
+    m16_hi: [],
+    m16_offs: [],
+    f64_hits: 0,
+    m16_hits: 0,
+    const_loads_pooled: 0,
+    mem_ops_folded: 0,
+    bytes_saved: 0,
+);
+
+/// Creates a constant pool that appends deduplicated entries onto existing [rodata] bytes.
+fp_const_pool_from_rodata(rodata: [int]) -> FpConstPool = fp_const_pool_new(0) with { rodata = rodata };
+
+/// Interns one 8-byte `f64` bit pattern into [pool], returning `(updated_pool, rodata_off)`.
+fp_pool_intern_f64(pool: FpConstPool, bits: int) -> (FpConstPool, int) {
+    hit = loop k {
+        initial .found = POOL_K[#none];
+        while k < pool.f64_bits.len && found < 0;
+        if gi(pool.f64_bits, k, 0) == bits {
+            found' = k;
+        };
+    }.found;
+    if hit >= 0 { (pool with { f64_hits = pool.f64_hits + 1 }, gi(pool.f64_offs, hit, 0)) } else {
+        pad = align_pad(pool.rodata.len, POOL_K[#align8]);
+        ro1 = push_zeros(pool.rodata, pad);
+        off = ro1.len;
+        ro2 = push_u64(ro1, bits);
+        np = pool with {
+            rodata = ro2,
+            f64_bits = pool.f64_bits.push(bits),
+            f64_offs = pool.f64_offs.push(off),
+        };
+        (np, off)
+    }
+}
+
+/// Interns one 16-byte aligned `(lo64, hi64)` mask entry into [pool], returning `(updated_pool, rodata_off)`.
+fp_pool_intern_mask16(pool: FpConstPool, lo64: int, hi64: int) -> (FpConstPool, int) {
+    hit = loop k {
+        initial .found = POOL_K[#none];
+        while k < pool.m16_lo.len && found < 0;
+        if gi(pool.m16_lo, k, 0) == lo64 && gi(pool.m16_hi, k, 0) == hi64 {
+            found' = k;
+        };
+    }.found;
+    if hit >= 0 { (pool with { m16_hits = pool.m16_hits + 1 }, gi(pool.m16_offs, hit, 0)) } else {
+        pad = align_pad(pool.rodata.len, POOL_K[#align16]);
+        ro1 = push_zeros(pool.rodata, pad);
+        off = ro1.len;
+        ro2 = push_u64(push_u64(ro1, lo64), hi64);
+        np = pool with {
+            rodata = ro2,
+            m16_lo = pool.m16_lo.push(lo64),
+            m16_hi = pool.m16_hi.push(hi64),
+            m16_offs = pool.m16_offs.push(off),
+        };
+        (np, off)
+    }
+}
+
+/// Interns the canonical 16-byte aligned `f64` sign-bit mask (`0x8000000000000000` x 2) for `xorpd`.
+fp_pool_intern_sign_mask16(pool: FpConstPool) -> (FpConstPool, int) = fp_pool_intern_mask16(
+    pool,
+    FP_BITS[#sign_mask],
+    FP_BITS[#sign_mask],
+);
+
+/// Interns the canonical 16-byte aligned `f64` abs mask (`0x7FFFFFFFFFFFFFFF` x 2) for `andpd`.
+fp_pool_intern_abs_mask16(pool: FpConstPool) -> (FpConstPool, int) = fp_pool_intern_mask16(
+    pool,
+    FP_BITS[#abs_mask],
+    FP_BITS[#abs_mask],
+);
+
+/// Emits one RIP-relative SSE2 instruction `<pfx> [REX.R] 0F <opc> ModRM(xmm, rip) disp32=0` and appends its
+/// `R_X86_64_PC32` `.rodata` relocation to [st].
+fp_emit_rip_sse(buf: [int], st: LowerSt, pfx: int, opc: int, xmm: int, ro_off: int, base_off: int) -> (
+    [int],
+    LowerSt,
+) {
+    lo = bitAnd(xmm, REGBITS[#low3_mask]);
+    modrm = lo * MODRM[#reg_step] + MODRM[#rm_rip];
+    b0 = buf.push(pfx);
+    b1 = if xmm >= REGBITS[#hi_step] then b0.push(REX[#base] + REX[#r_bit]) else b0;
+    b2 = push_u32(b1.push(PFX[#esc_0f]).push(opc).push(modrm), 0);
+    st1 = st.add_reloc(
+        b2.len - WIDTH[#imm32_bytes],
+        POOL_K[#pc32],
+        POOL_K[#sym_rodata],
+        base_off + ro_off + ABI[#reloc_pc32_addend],
+    );
+    (b2, st1)
+}
+
+/// Emits `movsd xmm, [rip+disp32]` backed by deduplicated `.rodata` [pool] (8-9B vs 15B `movabs+movq`).
+fp_emit_movsd_rip_pool(buf: [int], st: LowerSt, pool: FpConstPool, xmm: int, bits: int) -> (
+    [int],
+    LowerSt,
+    FpConstPool,
+) {
+    (p1, off) = fp_pool_intern_f64(pool, bits);
+    (b1, st1) = fp_emit_rip_sse(buf, st, PFX[#pf2], FP_RIP_OP[#movsd], xmm, off, p1.base_off);
+    saved = POOL_K[#legacy_const_b] - (b1.len - buf.len);
+    p2 = p1 with {
+        const_loads_pooled = p1.const_loads_pooled + 1,
+        bytes_saved = p1.bytes_saved + (if saved > 0 then saved else 0),
+    };
+    (b1, st1, p2)
+}
+
+/// Emits RIP-relative `addsd`/`mulsd`/`subsd`/`divsd`/`ucomisd xmm, [rip+disp32]` from [pool].
+fp_emit_binop_rip_pool(buf: [int], st: LowerSt, pool: FpConstPool, rip_op: int, xmm: int, bits: int) -> (
+    [int],
+    LowerSt,
+    FpConstPool,
+) {
+    (p1, off) = fp_pool_intern_f64(pool, bits);
+    pfx = if rip_op == FP_RIP_OP[#ucomisd] then PFX[#p66] else PFX[#pf2];
+    (b1, st1) = fp_emit_rip_sse(buf, st, pfx, rip_op, xmm, off, p1.base_off);
+    saved = POOL_K[#legacy_binop_b] - (b1.len - buf.len);
+    p2 = p1 with {
+        mem_ops_folded = p1.mem_ops_folded + 1,
+        bytes_saved = p1.bytes_saved + (if saved > 0 then saved else 0),
+    };
+    (b1, st1, p2)
+}
+
+/// Emits `xorpd xmm, [rip+disp32]` against the deduplicated 16-byte aligned sign mask in [pool].
+fp_emit_neg_rip_pool(buf: [int], st: LowerSt, pool: FpConstPool, xmm: int) -> ([int], LowerSt, FpConstPool) {
+    (p1, off) = fp_pool_intern_sign_mask16(pool);
+    (b1, st1) = fp_emit_rip_sse(buf, st, PFX[#p66], FP_RIP_OP[#xorpd], xmm, off, p1.base_off);
+    (b1, st1, p1 with { mem_ops_folded = p1.mem_ops_folded + 1 })
+}
+
+/// Emits `andpd xmm, [rip+disp32]` against the deduplicated 16-byte aligned abs mask in [pool].
+fp_emit_abs_rip_pool(buf: [int], st: LowerSt, pool: FpConstPool, xmm: int) -> ([int], LowerSt, FpConstPool) {
+    (p1, off) = fp_pool_intern_abs_mask16(pool);
+    (b1, st1) = fp_emit_rip_sse(buf, st, PFX[#p66], FP_RIP_OP[#andpd], xmm, off, p1.base_off);
+    (b1, st1, p1 with { mem_ops_folded = p1.mem_ops_folded + 1 })
+}
+
+/// Emits canonical 3-byte (`0F 57 /r`) or 4-byte (`45 0F 57 /r`) `xorps xmm, xmm` dependency breaker.
+fp_emit_xorps_zero(buf: [int], xmm: int) -> [int] {
+    lo = bitAnd(xmm, REGBITS[#low3_mask]);
+    modrm = MODRM[#mod_reg] + lo * MODRM[#reg_step] + lo;
+    b0 = if xmm >= REGBITS[#hi_step] { buf.push(REX[#base] + REX[#r_bit] + REX[#b_bit]) } else { buf };
+    b0.push(PFX[#esc_0f]).push(OPC_SSE[#xorpd]).push(modrm)
+}
+
+/// Returns `true` iff partial-XMM dependency breaking is safe and needed before `cvtsi2sd` or `sqrtsd`.
+fp_needs_false_dep_break(dst: int, src: int, is_i2f: bool) -> bool = dst >= 0 && (is_i2f || dst != src);
+
+/// Emits a partial-XMM false-dependency breaker before `cvtsi2sd` or `sqrtsd` (`xorps` in normal code,
+/// `mop_verify`-certified SSE2 `xorpd` under `@cryptosafe`).
+fp_emit_dep_break(
+    buf: [int],
+    dst: int,
+    src: int,
+    is_i2f: bool,
+    cryptosafe: bool,
+) -> [int] = if !fp_needs_false_dep_break(dst, src, is_i2f) { buf } else if cryptosafe {
+    emit1(buf, inst_rr(OP[#xorpd], dst, dst))
+} else { fp_emit_xorps_zero(buf, dst) };
+
+/// Returns `true` iff [bits] is the exact IEEE-754 `+2.0` bit pattern (`0x4000000000000000`).
+///
+/// Strictly rejects `-2.0`, `0.0`, and all other values so `2.0 * x -> addsd x, x` is 100% IEEE-754 bit-exact
+/// for `+0.0`, `-0.0`, subnormals, `±Inf`, and `NaN`.
+fp_is_exact_two_bits(bits: int) -> bool = bits == FP_BITS[#two_f64];
+
+/// Returns `(true, imm_bits)` iff [v] is an `IR[#const_f64]` instruction in [fn].
+fp_const_bits_of(fn: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && gi(fn.ops, v, POOL_K[#none]) == IR[#const_f64] { (true, gi(fn.imm, v, 0)) } else { (false, 0) };
+
+/// Returns the non-`2.0` operand vreg iff `fmul(u0, u1)` is `2.0 * x` or `x * 2.0` (exact `+2.0`), else `-1`.
+fp_match_mul_two(fn: IrFunc, u0: int, u1: int) -> int {
+    (c0, b0) = fp_const_bits_of(fn, u0);
+    (c1, b1) = fp_const_bits_of(fn, u1);
+    if c1 && fp_is_exact_two_bits(b1) { u0 } else if c0 && fp_is_exact_two_bits(b0) { u1 } else {
+        POOL_K[#none]
+    }
+}
+
+/// Emits `IR_CONST_F64` via zero-idiom (`xorpd`/`vxorpd`) for `+0.0` or deduplicated `.rodata`
+/// `movsd xmm, [rip+disp32]` for non-zero constants (preserving SSE2 `xorpd` under `@cryptosafe`).
+fp_emit_const_f64_pooled(
+    buf: [int],
+    st: LowerSt,
+    pool: FpConstPool,
+    ra: RegAllocPlan,
+    host_features: int,
+    cryptosafe: bool,
+    i: int,
+    bits: int,
+) -> ([int], LowerSt, FpConstPool) {
+    rd = gi(ra.vreg_reg, i, POOL_K[#none]);
+    if bits == 0 {
+        b1 = if rd >= 0 {
+            if !cryptosafe && isa_has_features(host_features, FEAT[#avx]) {
+                emit1(buf, mk_inst(OP[#vxorpd], rd, rd, rd, 0, 0, 0, 0))
+            } else { emit1(buf, inst_rr(OP[#xorpd], rd, rd)) }
+        } else {
+            sp = gi(ra.vreg_spill, i, POOL_K[#none]);
+            if sp < 0 then buf else emit1(
+                buf,
+                inst_mem(OP[#store_zero_mem], REG[#rbp], 0, spill_disp(ra, sp)),
+            )
+        };
+        (b1, st, pool)
+    } else if rd >= 0 { fp_emit_movsd_rip_pool(buf, st, pool, rd, bits) } else {
+        sp = gi(ra.vreg_spill, i, POOL_K[#none]);
+        if sp < 0 { (buf, st, pool) } else {
+            (b1, st1, p1) = fp_emit_movsd_rip_pool(buf, st, pool, ABI[#xmm_scratch0], bits);
+            (store_xmm(b1, ra, i, ABI[#xmm_scratch0]), st1, p1)
+        }
+    }
+}
+
+/// Emits NaN-safe `setcc`/`movzx` tail after `ucomisd` for `IR[#fcmp]`.
+fp_emit_fcmp_tail(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> [int] {
+    rd = gi(ra.vreg_reg, i, POOL_K[#none]);
+    dst = if rd >= 0 then rd else REG[#rax];
+    fc = if cc == CC[#l] || cc == CC[#b] || cc == CC[#g] || cc == CC[#a] { CC[#a] } else if cc == CC[#le]
+        || cc == CC[#be]
+        || cc == CC[#ge]
+        || cc == CC[#ae] { CC[#ae] } else if cc == CC[#p] || cc == CC[#np] { cc } else if u0 == u1
+        && (cc == CC[#e] || cc == CC[#ne]) { if cc == CC[#e] then CC[#np] else CC[#p] } else { -1 };
+    b4 = if fc >= 0 {
+        emit1(emit1(buf, mk_inst(OP[#setcc], dst, 0, 0, 0, fc, 0, 0)), inst_rr(OP[#movzx_r64_r8], dst, dst))
+    } else {
+        (c_p, c_z) = if cc == CC[#e] then (CC[#np], CC[#e]) else (CC[#p], CC[#ne]);
+        comb = if cc == CC[#e] then OP[#and_rr] else OP[#or_rr];
+        tmp = if dst == REG[#rcx] then REG[#rax] else REG[#rcx];
+        b3 = emit1(
+            emit1(buf, mk_inst(OP[#setcc], dst, 0, 0, 0, c_p, 0, 0)),
+            mk_inst(OP[#setcc], tmp, 0, 0, 0, c_z, 0, 0),
+        );
+        emit1(emit1(b3, inst_rr(comb, dst, tmp)), inst_rr(OP[#movzx_r64_r8], dst, dst))
+    };
+    if rd >= 0 then b4 else store_gpr(b4, ra, i, REG[#rax])
+}
+
+/// Maps binary scalar FP IR opcode to its RIP-relative SSE2 opcode.
+local fp_ir_to_rip_op(op: int) -> int = if op == IR[#fadd] { FP_RIP_OP[#addsd] } else if op == IR[#fsub] {
+    FP_RIP_OP[#subsd]
+} else if op == IR[#fmul] { FP_RIP_OP[#mulsd] } else { FP_RIP_OP[#divsd] };
+
+/// Lowers `x * 2.0` / `2.0 * x` into bit-exact `addsd dst, dst`.
+local fp_lower_mul_two_addsd(buf: [int], ra: RegAllocPlan, i: int, x: int) -> [int] {
+    (rd, rx) = (gi(ra.vreg_reg, i, POOL_K[#none]), gi(ra.vreg_reg, x, POOL_K[#none]));
+    if rd >= 0 {
+        b0 = if rd == rx then buf else load_xmm(buf, ra, x, rd);
+        emit1(b0, inst_rr(OP[#addsd], rd, rd))
+    } else {
+        b0 = load_xmm(buf, ra, x, ABI[#xmm_scratch0]);
+        store_xmm(
+            emit1(b0, inst_rr(OP[#addsd], ABI[#xmm_scratch0], ABI[#xmm_scratch0])),
+            ra,
+            i,
+            ABI[#xmm_scratch0],
+        )
+    }
+}
+
+/// Lowers `IR[#fcmp]` with a pooled RIP-relative `ucomisd xmm, [rip+disp32]` when the RHS is a non-zero
+/// `IR[#const_f64]` outside `@cryptosafe`, returning `(buf, st, pool, handled)`.
+local fp_try_fcmp_rip(
+    buf: [int],
+    st: LowerSt,
+    pool: FpConstPool,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    i: int,
+    u0: int,
+    u1: int,
+    cc: int,
+) -> ([int], LowerSt, FpConstPool, bool) {
+    swap = cc == CC[#l] || cc == CC[#b] || cc == CC[#le] || cc == CC[#be];
+    (lhs, rhs) = if swap then (u1, u0) else (u0, u1);
+    (ok_c, bits) = fp_const_bits_of(fn, rhs);
+    if fn.cryptosafe || u0 == u1 || !ok_c || bits == 0 { (buf, st, pool, false) } else {
+        (b0, s0) = fp_xmm_or_load(buf, ra, lhs, ABI[#xmm_scratch0]);
+        (b1, st1, p1) = fp_emit_binop_rip_pool(b0, st, pool, FP_RIP_OP[#ucomisd], s0, bits);
+        (fp_emit_fcmp_tail(b1, ra, i, u0, u1, cc), st1, p1, true)
+    }
+}
+
+/// Lowers pooled `const_f64`, dependency-broken `fsqrt`/`i2f`, bit-exact `2.0 * x -> addsd`, and RIP-relative
+/// constant-folded `addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd`, returning `handled = false` when standard
+/// direct reg-reg lowering should run instead.
+fp_lower_f64_pooled_core(
+    buf: [int],
+    st: LowerSt,
+    pool: FpConstPool,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> ([int], LowerSt, FpConstPool, bool) {
+    rd = gi(ra.vreg_reg, i, POOL_K[#none]);
+    if op == IR[#const_f64] {
+        (b1, st1, p1) = fp_emit_const_f64_pooled(
+            buf,
+            st,
+            pool,
+            ra,
+            fn.host_features,
+            fn.cryptosafe,
+            i,
+            gi(fn.imm, i, 0),
+        );
+        (b1, st1, p1, true)
+    } else if op == IR[#fsqrt] {
+        dst = if rd >= 0 then rd else ABI[#xmm_scratch0];
+        (b0, s0) = fp_xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        b1 = emit1(fp_emit_dep_break(b0, dst, s0, false, fn.cryptosafe), inst_rr(OP[#sqrtsd], dst, s0));
+        (if rd >= 0 then b1 else store_xmm(b1, ra, i, ABI[#xmm_scratch0]), st, pool, true)
+    } else if op == IR[#i2f] {
+        dst = if rd >= 0 then rd else ABI[#xmm_scratch0];
+        (b0, s0) = fp_gpr_or_load(buf, ra, u0, REG[#rax]);
+        b1 = emit1(fp_emit_dep_break(b0, dst, s0, true, fn.cryptosafe), inst_rr(OP[#cvtsi2sd], dst, s0));
+        (if rd >= 0 then b1 else store_xmm(b1, ra, i, ABI[#xmm_scratch0]), st, pool, true)
+    } else if op == IR[#fcmp] { fp_try_fcmp_rip(buf, st, pool, fn, ra, i, u0, u1, u2) } else if op
+        == IR[#fmul]
+        && fp_match_mul_two(fn, u0, u1) >= 0 {
+        (fp_lower_mul_two_addsd(buf, ra, i, fp_match_mul_two(fn, u0, u1)), st, pool, true)
+    } else if !fn.cryptosafe && (op == IR[#fadd] || op == IR[#fsub] || op == IR[#fmul] || op == IR[#fdiv]) {
+        comm = op == IR[#fadd] || op == IR[#fmul];
+        (c0, b0v) = fp_const_bits_of(fn, u0);
+        (c1, b1v) = fp_const_bits_of(fn, u1);
+        (lhs, bits, ok) = if c1 && b1v != 0 { (u0, b1v, true) } else if comm && c0 && b0v != 0 {
+            (u1, b0v, true)
+        } else { (POOL_K[#none], 0, false) };
+        if !ok { (buf, st, pool, false) } else {
+            dst = if rd >= 0 then rd else ABI[#xmm_scratch0];
+            rl = gi(ra.vreg_reg, lhs, POOL_K[#none]);
+            b0 = if dst == rl then buf else load_xmm(buf, ra, lhs, dst);
+            (b1, st1, p1) = fp_emit_binop_rip_pool(b0, st, pool, fp_ir_to_rip_op(op), dst, bits);
+            (if rd >= 0 then b1 else store_xmm(b1, ra, i, ABI[#xmm_scratch0]), st1, p1, true)
+        }
+    } else { (buf, st, pool, false) }
+}
+
+/// Emits direct-register NaN-safe scalar `f64` comparison (`ucomisd` + `setcc`/`movzx`).
+fp_lower_fcmp_direct(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> [int] {
+    (b0, s0) = fp_xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+    t1 = if s0 == ABI[#xmm_scratch0] then ABI[#xmm_scratch1] else ABI[#xmm_scratch0];
+    (b1, s1) = if u1 == u0 then (b0, s0) else fp_xmm_or_load(b0, ra, u1, t1);
+    swap = cc == CC[#l] || cc == CC[#b] || cc == CC[#le] || cc == CC[#be];
+    b2 = emit1(b1, inst_rr(OP[#ucomisd], if swap then s1 else s0, if swap then s0 else s1));
+    fp_emit_fcmp_tail(b2, ra, i, u0, u1, cc)
+}
