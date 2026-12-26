@@ -1,0 +1,338 @@
+//! Pure-Zed (`PortCaps = []`) strict zero-leak POSIX `join(1)` relational sorted-stream join engine
+//! supporting inner join, left/right/full unpaired rows (`-a 1`/`-a 2`), only-unpaired anti-joins
+//! (`-v 1`/`-v 2`), custom 1-based join keys (`-1`/`-2`), delimiter (`-t`), empty-field filler (`-e`), output
+//! field format lists (`-o`), optional ASCII case-insensitive matching (`-i`), and optional sort-order
+//! enforcement (`zed/lib/coreutils/join_sorted.zed`).
+
+PortCaps = [];
+
+import coreutils.join_sorted_helpers.{
+    RawOutField,
+    cmp_keys,
+    extract_key,
+    format_paired_row,
+    format_unpaired_row,
+    parse_output_spec_raw,
+    split_lines_text,
+    split_record_fields,
+};
+
+/// Typed fail-closed error atom returned by `coreutils.join_sorted`.
+type JoinErr = #invalidField | #invalidDelimiter | #invalidOutputSpec | #unsortedInput;
+
+/// Single output column selector for POSIX `-o` (`file_num == 0` selects the join field `0`; `file_num == 1`
+/// or `2` selects 1-based `field_idx` from file 1 or file 2).
+struct OutputField { file_num: int = 0, field_idx: int = 0 }
+
+/// Configuration for POSIX `join(1)` sorted-stream execution.
+struct JoinConfig {
+    field1: int = 1,
+    field2: int = 1,
+    delimiter: Utf8String = "",
+    empty_filler: Utf8String = "",
+    output_spec: [OutputField] = [],
+    emit_paired: bool = true,
+    emit_unpaired1: bool = false,
+    emit_unpaired2: bool = false,
+    ignore_case: bool = false,
+    check_order: bool = false,
+}
+
+/// Summary counters produced alongside joined output lines.
+struct JoinStats { matched_pairs: int = 0, unpaired1: int = 0, unpaired2: int = 0, emitted_lines: int = 0 }
+
+/// Output of [join_lines]: emitted formatted lines and pairing statistics.
+struct JoinResult { lines: [Utf8String], stats: JoinStats }
+
+/// Pre-parsed record storing a stream's split fields and extracted join key.
+local struct ParsedRec { key: Utf8String, fields: [Utf8String] }
+
+/// Result of parsing and optionally sort-checking an input stream of lines.
+local struct StreamPrep { ok: bool, recs: [ParsedRec] }
+
+/// Immutable merge parameters bundled for compact helper calls.
+local struct MergeCtx { cfg: JoinConfig, sep: Utf8String, raw_spec: [RawOutField] }
+
+/// Mutable step state carried across iterations of the two-pointer merge loop.
+local struct MergeState {
+    li: int = 0,
+    ri: int = 0,
+    matched: int = 0,
+    unp1: int = 0,
+    unp2: int = 0,
+    out: [Utf8String] = [],
+}
+
+/// Returns the default POSIX `join` configuration (inner join, keys `-1 1 -2 1`, blank delimiter).
+join_config_default() -> JoinConfig = JoinConfig();
+
+/// Returns a POSIX `-a` outer-join configuration emitting paired rows plus unpaired rows from file 1 (`-a 1`)
+/// and/or file 2 (`-a 2`).
+join_config_outer(unpaired1: bool, unpaired2: bool) -> JoinConfig = JoinConfig(
+    emit_paired: true,
+    emit_unpaired1: unpaired1,
+    emit_unpaired2: unpaired2,
+);
+
+/// Returns a POSIX `-v` only-unpaired configuration suppressing paired rows and emitting unpaired rows from
+/// file 1 (`-v 1`) and/or file 2 (`-v 2`).
+join_config_only_unpaired(unpaired1: bool, unpaired2: bool) -> JoinConfig = JoinConfig(
+    emit_paired: false,
+    emit_unpaired1: unpaired1,
+    emit_unpaired2: unpaired2,
+);
+
+/// Converts public [OutputField] entries into helper [RawOutField] entries.
+local to_raw_spec(spec: [OutputField]) -> [RawOutField] = loop i {
+    initial .out: [RawOutField] = [];
+    while i < spec.len;
+    out*.push(RawOutField(file_num: spec[i].file_num, field_idx: spec[i].field_idx));
+}.out;
+
+/// Validates [spec] entries: each must be `(0, 0)` or `(1|2, >= 1)`.
+local is_valid_output_spec(spec: [OutputField]) -> bool = loop i {
+    initial .ok = true;
+    while i < spec.len && ok;
+    f = spec[i];
+    ok' = f.file_num == 0 && f.field_idx == 0 || (f.file_num == 1 || f.file_num == 2) && f.field_idx >= 1;
+}.ok;
+
+/// Validates a [JoinConfig], returning `true` or the specific [JoinErr] failure atom.
+join_validate_config(cfg: JoinConfig) -> bool | JoinErr {
+    if cfg.field1 < 1 || cfg.field2 < 1 { #invalidField } else if cfg.delimiter.len() > 1 {
+        #invalidDelimiter
+    } else if !is_valid_output_spec(cfg.output_spec) { #invalidOutputSpec } else { true }
+}
+
+/// Parses a POSIX `-o` format specification string (e.g. `"0,1.2,2.3"` or `"1.1 2.2 0"`) into an
+/// `[OutputField]` list, or returns `#invalidOutputSpec` on malformed input.
+join_parse_output_spec(spec: Utf8String) -> [OutputField] | JoinErr {
+    parsed = parse_output_spec_raw(spec);
+    if !parsed.ok { #invalidOutputSpec } else {
+        loop i {
+            initial .out: [OutputField] = [];
+            while i < parsed.fields.len;
+            rf = parsed.fields[i];
+            out*.push(OutputField(file_num: rf.file_num, field_idx: rf.field_idx));
+        }.out
+    }
+}
+
+/// Splits a single record [line] using [delimiter] (`""` for POSIX blank splitting, or a single character for
+/// `-t`). Fails closed with `#invalidDelimiter` when [delimiter] has more than one Unicode scalar.
+join_split_line(line: Utf8String, delimiter: Utf8String) -> [Utf8String] | JoinErr {
+    if delimiter.len() > 1 { #invalidDelimiter } else { split_record_fields(line, delimiter) }
+}
+
+/// Splits all lines in a stream, extracts each join key, and optionally verifies sorted order.
+local prepare_stream(
+    lines: [Utf8String],
+    field_idx: int,
+    delim: Utf8String,
+    ignore_case: bool,
+    check_order: bool,
+) -> StreamPrep {
+    st = loop i {
+        initial .ok = true;
+        initial .prev = "";
+        initial .out: [ParsedRec] = [];
+        while i < lines.len && ok;
+        f = split_record_fields(lines[i], delim);
+        k = extract_key(f, field_idx);
+        sorted_ok = !check_order || i == 0 || cmp_keys(prev, k, ignore_case) <= 0;
+        if sorted_ok {
+            out*.push(ParsedRec(key: k, fields: f));
+            prev' = k;
+            ok' = true;
+        } else {
+            prev' = prev;
+            ok' = false;
+        };
+    };
+    StreamPrep(ok: st.ok, recs: st.out)
+}
+
+/// Returns the exclusive end index of the contiguous group of records matching `recs[start].key`.
+local scan_key_group(recs: [ParsedRec], start: int, ignore_case: bool) -> int {
+    base_key = recs[start].key;
+    loop {
+        initial .p = start + 1;
+        while p < recs.len && cmp_keys(recs[p].key, base_key, ignore_case) == 0;
+        p' = p + 1;
+    }.p
+}
+
+/// Emits the Cartesian product of `lrecs[l0..l1)` and `rrecs[r0..r1)` into [out].
+local emit_group_pairs(
+    out: [Utf8String],
+    lrecs: [ParsedRec],
+    l0: int,
+    l1: int,
+    rrecs: [ParsedRec],
+    r0: int,
+    r1: int,
+    ctx: MergeCtx,
+) -> [Utf8String] = loop {
+    initial .li = l0;
+    initial .acc = out;
+    while li < l1;
+    acc' = loop {
+        initial .ri = r0;
+        initial .inner = acc;
+        while ri < r1;
+        row = format_paired_row(
+            lrecs[li].fields,
+            rrecs[ri].fields,
+            ctx.cfg.field1,
+            ctx.cfg.field2,
+            ctx.sep,
+            ctx.cfg.empty_filler,
+            ctx.raw_spec,
+        );
+        inner*.push(row);
+        ri' = ri + 1;
+    }.inner;
+    li' = li + 1;
+}.acc;
+
+/// Emits unpaired rows from `recs[s0..s1)` for [from_file] (`1` or `2`) when enabled in [ctx].
+local emit_unpaired_range(
+    out: [Utf8String],
+    recs: [ParsedRec],
+    s0: int,
+    s1: int,
+    from_file: int,
+    ctx: MergeCtx,
+) -> [Utf8String] {
+    enabled = if from_file == 1 { ctx.cfg.emit_unpaired1 } else { ctx.cfg.emit_unpaired2 };
+    fidx = if from_file == 1 { ctx.cfg.field1 } else { ctx.cfg.field2 };
+    if !enabled { out } else {
+        loop {
+            initial .i = s0;
+            initial .acc = out;
+            while i < s1;
+            row = format_unpaired_row(
+                recs[i].fields,
+                from_file,
+                fidx,
+                ctx.sep,
+                ctx.cfg.empty_filler,
+                ctx.raw_spec,
+            );
+            acc*.push(row);
+            i' = i + 1;
+        }.acc
+    }
+}
+
+/// Advances [st] by one key comparison or remaining-tail flush during sorted-stream merge.
+local merge_step(st: MergeState, lrecs: [ParsedRec], rrecs: [ParsedRec], ctx: MergeCtx) -> MergeState {
+    nl = lrecs.len;
+    nr = rrecs.len;
+    if st.li < nl && st.ri < nr {
+        c = cmp_keys(lrecs[st.li].key, rrecs[st.ri].key, ctx.cfg.ignore_case);
+        if c < 0 {
+            o = emit_unpaired_range(st.out, lrecs, st.li, st.li + 1, 1, ctx);
+            MergeState(
+                li: st.li + 1,
+                ri: st.ri,
+                matched: st.matched,
+                unp1: st.unp1 + 1,
+                unp2: st.unp2,
+                out: o,
+            )
+        } else if c > 0 {
+            o = emit_unpaired_range(st.out, rrecs, st.ri, st.ri + 1, 2, ctx);
+            MergeState(
+                li: st.li,
+                ri: st.ri + 1,
+                matched: st.matched,
+                unp1: st.unp1,
+                unp2: st.unp2 + 1,
+                out: o,
+            )
+        } else {
+            l1 = scan_key_group(lrecs, st.li, ctx.cfg.ignore_case);
+            r1 = scan_key_group(rrecs, st.ri, ctx.cfg.ignore_case);
+            pairs = (l1 - st.li) * (r1 - st.ri);
+            o = if ctx.cfg.emit_paired {
+                emit_group_pairs(st.out, lrecs, st.li, l1, rrecs, st.ri, r1, ctx)
+            } else { st.out };
+            MergeState(li: l1, ri: r1, matched: st.matched + pairs, unp1: st.unp1, unp2: st.unp2, out: o)
+        }
+    } else if st.li < nl {
+        o = emit_unpaired_range(st.out, lrecs, st.li, nl, 1, ctx);
+        MergeState(
+            li: nl,
+            ri: st.ri,
+            matched: st.matched,
+            unp1: st.unp1 + (nl - st.li),
+            unp2: st.unp2,
+            out: o,
+        )
+    } else {
+        o = emit_unpaired_range(st.out, rrecs, st.ri, nr, 2, ctx);
+        MergeState(
+            li: st.li,
+            ri: nr,
+            matched: st.matched,
+            unp1: st.unp1,
+            unp2: st.unp2 + (nr - st.ri),
+            out: o,
+        )
+    }
+}
+
+/// Runs the two-pointer sorted merge join over pre-parsed streams [lrecs] and [rrecs].
+local merge_sorted_streams(lrecs: [ParsedRec], rrecs: [ParsedRec], ctx: MergeCtx) -> JoinResult {
+    nl = lrecs.len;
+    nr = rrecs.len;
+    final = loop {
+        initial .st = MergeState();
+        while st.li < nl || st.ri < nr;
+        st' = merge_step(st, lrecs, rrecs, ctx);
+    }.st;
+    JoinResult(
+        lines: final.out,
+        stats: JoinStats(
+            matched_pairs: final.matched,
+            unpaired1: final.unp1,
+            unpaired2: final.unp2,
+            emitted_lines: final.out.len,
+        ),
+    )
+}
+
+/// Joins two sorted line arrays [left] and [right] according to POSIX `join` configuration [cfg].
+join_lines(left: [Utf8String], right: [Utf8String], cfg: JoinConfig) -> JoinResult | JoinErr {
+    if cfg.field1 < 1 || cfg.field2 < 1 { #invalidField } else if cfg.delimiter.len() > 1 {
+        #invalidDelimiter
+    } else if !is_valid_output_spec(cfg.output_spec) { #invalidOutputSpec } else {
+        lp = prepare_stream(left, cfg.field1, cfg.delimiter, cfg.ignore_case, cfg.check_order);
+        if !lp.ok { #unsortedInput } else {
+            rp = prepare_stream(right, cfg.field2, cfg.delimiter, cfg.ignore_case, cfg.check_order);
+            if !rp.ok { #unsortedInput } else {
+                sep = if cfg.delimiter.byte_len() == 0 { " " } else { cfg.delimiter };
+                ctx = MergeCtx(cfg:, sep:, raw_spec: to_raw_spec(cfg.output_spec));
+                merge_sorted_streams(lp.recs, rp.recs, ctx)
+            }
+        }
+    }
+}
+
+/// Joins two newline-delimited sorted text buffers [left_text] and [right_text] according to [cfg]. Returns
+/// `""` when no lines are emitted, otherwise newline-terminated output text.
+join_text(left_text: Utf8String, right_text: Utf8String, cfg: JoinConfig) -> Utf8String | JoinErr {
+    res = join_lines(split_lines_text(left_text), split_lines_text(right_text), cfg);
+    match res {
+        #invalidField -> #invalidField,
+        #invalidDelimiter -> #invalidDelimiter,
+        #invalidOutputSpec -> #invalidOutputSpec,
+        #unsortedInput -> #unsortedInput,
+        jr -> loop i {
+            initial .acc = "";
+            while i < jr.lines.len;
+            acc' = acc ++ jr.lines[i] ++ "\n";
+        }.acc,
+    }
+}
