@@ -1,0 +1,415 @@
+//! Pure-Zed (`PortCaps = []`) x86-64 W^X-safe `.zed_got` callsite & lazy trampoline encoder/validator.
+//!
+//! Emits and validates RIP-relative indirect callsites (`FF 15 <disp32>`, `call qword ptr [rip+disp32]`)
+//! targeting 8-byte-aligned `.zed_got` slots, paired with Intel CET IBT-safe lazy resolver stubs
+//! (`F3 0F 1E FA` `endbr64` + `68 <imm32>` `push imm32` + `E9 <rel32>` `jmp rel32`, 14 bytes). All runtime
+//! lazy binding mutates ONLY writable non-executable `.zed_got` slots (`RW-`), guaranteeing zero `.text`
+//! (`R-X`) self-modification under strict W^X enforcement.
+
+PortCaps = [];
+
+/// Memory section descriptor used for W^X and bounds verification.
+struct SectionRegion { base: int, size: int, readable: bool, writable: bool, executable: bool }
+
+/// Paired `.text` (`R-X`) and `.zed_got` (`RW-` or RELRO `R--`) layout for W^X callsite resolution.
+struct WxSectionLayout { text: SectionRegion, zed_got: SectionRegion, resolver_addr: int }
+
+/// Encoded 6-byte RIP-relative callsite (`FF 15 <disp32>`).
+struct EncodedCallsite { bytes: [int], callsite_addr: int, got_slot_addr: int, disp32: int }
+
+/// Encoded 14-byte CET-safe lazy resolver trampoline (`endbr64; push imm32; jmp rel32`).
+struct EncodedLazyStub { bytes: [int], stub_addr: int, slot_index: int, resolver_addr: int, rel32: int }
+
+/// Decoded and W^X-validated `.zed_got` callsite.
+struct DecodedCallsite { callsite_addr: int, got_slot_addr: int, slot_index: int, disp32: int }
+
+/// Decoded and W^X/CET-validated lazy resolver trampoline stub.
+struct DecodedLazyStub { stub_addr: int, slot_index: int, resolver_addr: int, rel32: int }
+
+/// Binding state of one 8-byte `.zed_got` entry.
+type GotSlotState = #lazyUnbound | #boundTarget;
+
+/// Single 8-byte `.zed_got` slot entry tracking its address, current target, and bind state.
+struct GotSlotEntry { slot_index: int, slot_addr: int, stub_addr: int, target_addr: int, state: GotSlotState }
+
+/// Complete paired callsite + CET-safe lazy stub + initial `.zed_got` slot plan.
+struct CallsiteThunkPlan { callsite: EncodedCallsite, stub: EncodedLazyStub, got_slot: GotSlotEntry }
+
+/// Fail-closed error returned by x86-64 callsite/thunk encoders and W^X validators.
+type ThunkErr = #wxViolation
+    | #sectionOverlap
+    | #invalidSectionBounds
+    | #textNotRx
+    | #gotNotRwOrRo
+    | #unalignedGotSlot
+    | #unalignedAddress
+    | #disp32OutOfRange
+    | #invalidSlotIndex
+    | #slotOutOfBounds
+    | #addressOutsideText
+    | #targetOutsideText
+    | #selfOverlap
+    | #invalidLength
+    | #invalidByteValue
+    | #invalidOpcode
+    | #missingEndbr64
+    | #textWriteForbidden
+    | #gotReadOnly
+    | #slotMismatch;
+
+local INT32_MIN = -2147483648;
+
+local INT32_MAX = 2147483647;
+
+local U32_SIGN_BIT = 2147483648;
+
+local U32_MOD = 4294967296;
+
+local MAX_GOT_SLOTS = 65536;
+
+local CALLSITE_SIZE = 6;
+
+local LAZY_STUB_SIZE = 14;
+
+local LAZY_STUB_STRIDE = 16;
+
+local GOT_SLOT_SIZE = 8;
+
+local OP_CALL_RM = 0xFF;
+
+local MODRM_RIP_CALL = 0x15;
+
+local ENDBR64_B0 = 0xF3;
+
+local ENDBR64_B1 = 0x0F;
+
+local ENDBR64_B2 = 0x1E;
+
+local ENDBR64_B3 = 0xFA;
+
+local OP_PUSH_IMM32 = 0x68;
+
+local OP_JMP_REL32 = 0xE9;
+
+local OP_INT3 = 0xCC;
+
+/// Returns the fixed byte length (`6`) of an x86-64 RIP-relative `call [rip+disp32]` instruction.
+callsite_byte_len() -> int = CALLSITE_SIZE;
+
+/// Returns the fixed byte length (`14`) of a CET-safe `endbr64; push imm32; jmp rel32` stub.
+lazy_stub_byte_len() -> int = LAZY_STUB_SIZE;
+
+/// Returns the 16-byte aligned stride for padded lazy stub tables (`14` B stub + `2` B `int3` trap).
+lazy_stub_aligned_stride() -> int = LAZY_STUB_STRIDE;
+
+/// Returns the fixed byte size (`8`) of one `.zed_got` entry on x86-64.
+got_slot_byte_size() -> int = GOT_SLOT_SIZE;
+
+local is_i32(v: int) -> bool = v >= INT32_MIN && v <= INT32_MAX;
+
+local is_byte(b: int) -> bool = b >= 0 && b <= 255;
+
+local all_valid_bytes(bs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < bs.len && ok;
+    if !is_byte(bs[i]) {
+        ok' = false;
+    };
+}.ok;
+
+local u32_from_i32(v: int) -> int = if v < 0 { v + U32_MOD } else { v };
+
+local b0(u: int) -> int = bitAnd(u, 0xFF);
+
+local b1(u: int) -> int = bitAnd(shr(u, 8), 0xFF);
+
+local b2(u: int) -> int = bitAnd(shr(u, 16), 0xFF);
+
+local b3(u: int) -> int = bitAnd(shr(u, 24), 0xFF);
+
+local decode_u32_le(bs: [int], off: int) -> int {
+    x0 = bitAnd(bs[off], 0xFF);
+    x1 = shl(bitAnd(bs[off + 1], 0xFF), 8);
+    x2 = shl(bitAnd(bs[off + 2], 0xFF), 16);
+    x3 = shl(bitAnd(bs[off + 3], 0xFF), 24);
+    bitOr(bitOr(x0, x1), bitOr(x2, x3))
+}
+
+local decode_i32_le(bs: [int], off: int) -> int {
+    u = decode_u32_le(bs, off);
+    if u >= U32_SIGN_BIT { u - U32_MOD } else { u }
+}
+
+local range_within(addr: int, len: int, reg: SectionRegion) -> bool = addr >= reg.base
+    && len > 0
+    && addr + len <= reg.base + reg.size;
+
+local ranges_disjoint(a_base: int, a_len: int, b_base: int, b_len: int) -> bool = a_base + a_len <= b_base
+    || b_base + b_len <= a_base;
+
+/// Returns `true` iff [reg] satisfies strict W^X (`!(writable && executable)`).
+is_region_wx_safe(reg: SectionRegion) -> bool = !(reg.writable && reg.executable);
+
+/// Validates that [layout] has disjoint, non-empty, W^X-safe `.text` (`R-X`) and `.zed_got` (`RW-` or RELRO
+/// `R--`), 8-byte-aligned `.zed_got`, and a `.text`-resident `resolver_addr`.
+validate_wx_layout(layout: WxSectionLayout) -> #ok | ThunkErr {
+    t = layout.text;
+    g = layout.zed_got;
+    if t.base < 0 || t.size <= 0 || g.base < 0 || g.size <= 0 {
+        #invalidSectionBounds
+    } else if !is_region_wx_safe(t) || !is_region_wx_safe(g) { #wxViolation } else if !(t.readable
+        && !t.writable
+        && t.executable) { #textNotRx } else if !(g.readable && !g.executable) {
+        #gotNotRwOrRo
+    } else if bitAnd(g.base, 7) != 0 || bitAnd(g.size, 7) != 0 { #unalignedGotSlot } else if !ranges_disjoint(
+        t.base,
+        t.size,
+        g.base,
+        g.size,
+    ) { #sectionOverlap } else if !range_within(layout.resolver_addr, 1, t) { #addressOutsideText } else {
+        #ok
+    }
+}
+
+/// Computes the address of `.zed_got` slot [slot_index] within [got], failing closed if out of bounds.
+got_slot_addr(got: SectionRegion, slot_index: int) -> int | ThunkErr {
+    if got.base < 0 || got.size <= 0 { #invalidSectionBounds } else if !is_region_wx_safe(got) {
+        #wxViolation
+    } else if bitAnd(got.base, 7) != 0 || bitAnd(got.size, 7) != 0 { #unalignedGotSlot } else if slot_index
+        < 0
+        || slot_index >= MAX_GOT_SLOTS { #invalidSlotIndex } else {
+        addr = got.base + slot_index * GOT_SLOT_SIZE;
+        if addr + GOT_SLOT_SIZE > got.base + got.size { #slotOutOfBounds } else { addr }
+    }
+}
+
+/// Encodes an exact 6-byte RIP-relative callsite `FF 15 <disp32>` (`call qword ptr [rip + disp32]`) at
+/// [callsite_addr] targeting 8-byte-aligned [slot_addr].
+encode_got_callsite(callsite_addr: int, slot_addr: int) -> EncodedCallsite | ThunkErr {
+    if callsite_addr < 0 || slot_addr < 0 { #unalignedAddress } else if bitAnd(slot_addr, 7) != 0 {
+        #unalignedGotSlot
+    } else if !ranges_disjoint(callsite_addr, CALLSITE_SIZE, slot_addr, GOT_SLOT_SIZE) { #selfOverlap } else {
+        disp = slot_addr - (callsite_addr + CALLSITE_SIZE);
+        if !is_i32(disp) { #disp32OutOfRange } else {
+            u = u32_from_i32(disp);
+            bytes = [OP_CALL_RM, MODRM_RIP_CALL, b0(u), b1(u), b2(u), b3(u)];
+            EncodedCallsite(bytes:, callsite_addr:, got_slot_addr: slot_addr, disp32: disp)
+        }
+    }
+}
+
+/// Encodes an exact 14-byte CET-safe lazy resolver trampoline at [stub_addr]: `F3 0F 1E FA` (`endbr64`) +
+/// `68 <slot_index:le32>` (`push imm32`) + `E9 <rel32>` (`jmp rel32`).
+encode_lazy_stub(stub_addr: int, slot_index: int, resolver_addr: int) -> EncodedLazyStub | ThunkErr {
+    if stub_addr < 0 || resolver_addr < 0 { #unalignedAddress } else if slot_index < 0
+        || slot_index >= MAX_GOT_SLOTS { #invalidSlotIndex } else if resolver_addr >= stub_addr
+        && resolver_addr < stub_addr + LAZY_STUB_SIZE { #selfOverlap } else {
+        rel = resolver_addr - (stub_addr + LAZY_STUB_SIZE);
+        if !is_i32(rel) { #disp32OutOfRange } else {
+            us = u32_from_i32(slot_index);
+            ur = u32_from_i32(rel);
+            bytes = [
+                ENDBR64_B0,
+                ENDBR64_B1,
+                ENDBR64_B2,
+                ENDBR64_B3,
+                OP_PUSH_IMM32,
+                b0(us),
+                b1(us),
+                b2(us),
+                b3(us),
+                OP_JMP_REL32,
+                b0(ur),
+                b1(ur),
+                b2(ur),
+                b3(ur),
+            ];
+            EncodedLazyStub(bytes:, stub_addr:, slot_index:, resolver_addr:, rel32: rel)
+        }
+    }
+}
+
+/// Encodes a 16-byte aligned CET-safe lazy trampoline (`14` B stub + `2` B `CC CC` `int3` trap sled).
+encode_lazy_stub_padded(stub_addr: int, slot_index: int, resolver_addr: int) -> [int] | ThunkErr {
+    if bitAnd(stub_addr, 15) != 0 { #unalignedAddress } else {
+        match encode_lazy_stub(stub_addr, slot_index, resolver_addr) {
+            (e is ThunkErr) -> e,
+            stub -> stub.bytes ++ [OP_INT3, OP_INT3],
+        }
+    }
+}
+
+/// Validates and decodes a 6-byte RIP-relative `.zed_got` callsite [code] at [callsite_addr] against W^X
+/// [layout].
+validate_callsite(code: [int], callsite_addr: int, layout: WxSectionLayout) -> DecodedCallsite | ThunkErr {
+    match validate_wx_layout(layout) {
+        (e is ThunkErr) -> e,
+        #ok -> if code.len != CALLSITE_SIZE { #invalidLength } else if !all_valid_bytes(code) {
+            #invalidByteValue
+        } else if code[0] != OP_CALL_RM || code[1] != MODRM_RIP_CALL { #invalidOpcode } else if !range_within(
+            callsite_addr,
+            CALLSITE_SIZE,
+            layout.text,
+        ) { #addressOutsideText } else {
+            disp = decode_i32_le(code, 2);
+            target_slot = callsite_addr + CALLSITE_SIZE + disp;
+            if bitAnd(target_slot, 7) != 0 { #unalignedGotSlot } else if !range_within(
+                target_slot,
+                GOT_SLOT_SIZE,
+                layout.zed_got,
+            ) { #slotOutOfBounds } else {
+                slot_idx = (target_slot - layout.zed_got.base) / GOT_SLOT_SIZE;
+                if slot_idx < 0 || slot_idx >= MAX_GOT_SLOTS { #invalidSlotIndex } else {
+                    DecodedCallsite(
+                        callsite_addr:,
+                        got_slot_addr: target_slot,
+                        slot_index: slot_idx,
+                        disp32: disp,
+                    )
+                }
+            }
+        },
+    }
+}
+
+local has_endbr64_prefix(code: [int]) -> bool = code[0] == ENDBR64_B0
+    && code[1] == ENDBR64_B1
+    && code[2] == ENDBR64_B2
+    && code[3] == ENDBR64_B3;
+
+/// Validates and decodes a 14-byte CET-safe lazy trampoline [code] at [stub_addr] against [layout].
+validate_lazy_stub(code: [int], stub_addr: int, layout: WxSectionLayout) -> DecodedLazyStub | ThunkErr {
+    match validate_wx_layout(layout) {
+        (e is ThunkErr) -> e,
+        #ok -> if code.len != LAZY_STUB_SIZE { #invalidLength } else if !all_valid_bytes(code) {
+            #invalidByteValue
+        } else if !has_endbr64_prefix(code) { #missingEndbr64 } else if code[4] != OP_PUSH_IMM32
+            || code[9] != OP_JMP_REL32 { #invalidOpcode } else if !range_within(
+            stub_addr,
+            LAZY_STUB_SIZE,
+            layout.text,
+        ) { #addressOutsideText } else {
+            slot_idx = decode_i32_le(code, 5);
+            rel = decode_i32_le(code, 10);
+            res_addr = stub_addr + LAZY_STUB_SIZE + rel;
+            max_slots = layout.zed_got.size / GOT_SLOT_SIZE;
+            if slot_idx < 0 || slot_idx >= MAX_GOT_SLOTS { #invalidSlotIndex } else if slot_idx >= max_slots {
+                #slotOutOfBounds
+            } else if res_addr >= stub_addr && res_addr < stub_addr + LAZY_STUB_SIZE {
+                #selfOverlap
+            } else if !range_within(res_addr, 1, layout.text) { #targetOutsideText } else {
+                DecodedLazyStub(stub_addr:, slot_index: slot_idx, resolver_addr: res_addr, rel32: rel)
+            }
+        },
+    }
+}
+
+/// Builds a complete paired W^X-safe callsite, CET-safe lazy stub, and initial `#lazyUnbound` `.zed_got` slot
+/// entry for [slot_index] within [layout].
+plan_callsite_thunk(
+    layout: WxSectionLayout,
+    callsite_addr: int,
+    stub_addr: int,
+    slot_index: int,
+) -> CallsiteThunkPlan | ThunkErr {
+    match validate_wx_layout(layout) {
+        (e is ThunkErr) -> e,
+        #ok -> if !range_within(callsite_addr, CALLSITE_SIZE, layout.text)
+            || !range_within(stub_addr, LAZY_STUB_SIZE, layout.text) {
+            #addressOutsideText
+        } else if !ranges_disjoint(callsite_addr, CALLSITE_SIZE, stub_addr, LAZY_STUB_SIZE) {
+            #selfOverlap
+        } else {
+            match got_slot_addr(layout.zed_got, slot_index) {
+                (e is ThunkErr) -> e,
+                s_addr -> match encode_got_callsite(callsite_addr, s_addr) {
+                    (e is ThunkErr) -> e,
+                    cs -> match encode_lazy_stub(stub_addr, slot_index, layout.resolver_addr) {
+                        (e is ThunkErr) -> e,
+                        st -> {
+                            slot = GotSlotEntry(
+                                slot_index:,
+                                slot_addr: s_addr,
+                                stub_addr:,
+                                target_addr: stub_addr,
+                                state: #lazyUnbound,
+                            );
+                            CallsiteThunkPlan(callsite: cs, stub: st, got_slot: slot)
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Resolves a lazy `.zed_got` slot by writing [target_addr] ONLY into the writable `.zed_got` slot. Fails
+/// closed if [slot] targets `.text` (`#textWriteForbidden`), `.zed_got` is read-only RELRO (`#gotReadOnly`),
+/// [target_addr] is outside `.text` (`#targetOutsideText`), or W^X is violated.
+bind_got_slot(layout: WxSectionLayout, slot: GotSlotEntry, target_addr: int) -> GotSlotEntry | ThunkErr {
+    match validate_wx_layout(layout) {
+        (e is ThunkErr) -> e,
+        #ok -> if range_within(slot.slot_addr, 1, layout.text) {
+            #textWriteForbidden
+        } else if !layout.zed_got.writable { #gotReadOnly } else if bitAnd(slot.slot_addr, 7) != 0 {
+            #unalignedGotSlot
+        } else if !range_within(slot.slot_addr, GOT_SLOT_SIZE, layout.zed_got) {
+            #slotOutOfBounds
+        } else if (slot.slot_addr - layout.zed_got.base) / GOT_SLOT_SIZE != slot.slot_index {
+            #slotMismatch
+        } else if !range_within(target_addr, 1, layout.text) { #targetOutsideText } else {
+            GotSlotEntry(
+                slot_index: slot.slot_index,
+                slot_addr: slot.slot_addr,
+                stub_addr: slot.stub_addr,
+                target_addr:,
+                state: #boundTarget,
+            )
+        },
+    }
+}
+
+/// Verifies that a write at [write_addr] of [write_len] bytes during lazy binding touches ONLY writable
+/// `.zed_got` and NEVER modifies `.text` (`R-X`).
+verify_no_text_mutation(layout: WxSectionLayout, write_addr: int, write_len: int) -> #ok | ThunkErr {
+    match validate_wx_layout(layout) {
+        (e is ThunkErr) -> e,
+        #ok -> if write_len <= 0 { #invalidLength } else if !ranges_disjoint(
+            write_addr,
+            write_len,
+            layout.text.base,
+            layout.text.size,
+        ) { #textWriteForbidden } else if !layout.zed_got.writable { #gotReadOnly } else if !range_within(
+            write_addr,
+            write_len,
+            layout.zed_got,
+        ) { #slotOutOfBounds } else { #ok },
+    }
+}
+
+/// End-to-end consistency check linking a callsite's bytes, its lazy stub's bytes, and its `.zed_got` entry
+/// within [layout] (verifying matching slot index, resolver address, and W^X).
+verify_callsite_thunk_pair(
+    layout: WxSectionLayout,
+    cs_bytes: [int],
+    callsite_addr: int,
+    stub_bytes: [int],
+    stub_addr: int,
+    slot: GotSlotEntry,
+) -> #ok | ThunkErr {
+    match validate_callsite(cs_bytes, callsite_addr, layout) {
+        (e is ThunkErr) -> e,
+        dcs -> match validate_lazy_stub(stub_bytes, stub_addr, layout) {
+            (e is ThunkErr) -> e,
+            dst -> if dcs.slot_index != dst.slot_index
+                || dcs.slot_index != slot.slot_index
+                || dcs.got_slot_addr != slot.slot_addr
+                || dst.stub_addr != slot.stub_addr
+                || dst.resolver_addr != layout.resolver_addr { #slotMismatch } else if !range_within(
+                slot.target_addr,
+                1,
+                layout.text,
+            ) { #targetOutsideText } else { #ok },
+        },
+    }
+}
