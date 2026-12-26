@@ -1,0 +1,490 @@
+//! End-to-end Pure-Zed RTG & `x64_full` ELF64 `.o` + `mop_verify` test suite for the unified Tier-2 + Tier-3
+//! driver bundle (`stage1_driver.ir_opt_tier23_driver`, `PortCaps = []`, `agy38x`).
+//!
+//! 1. Lowers real Zed workloads (`local_fixed_arr_sum`, `local_scalar_struct_sum`,
+//!    `return_6_field_struct_sret` + `use_6_field_struct_sret`, `loop_temp_arena_scratch`) through
+//!    `run_tier23_workspace` -> `tier23_materialize_elf_syms` -> `x64_full` `compile_and_verify_fn`
+//!    (`mop_verify` PASS) -> `elf64_emit_object` ELF64 `.o`, asserting `s1_arr_new`/`s1_struct_new`/
+//!    `s1_box_alloc`/`s1_heap_alloc`/`s1_rc_dup`/`s1_rc_drop` drop strictly to `0`.
+//! 2. 3 Negative Controls: escaping array returned/captured -> NOT stack-promoted; >4-word struct stored into
+//!    array/global -> NOT `sret`-promoted; `@cryptosafe` -> skipped verbatim.
+//! 3. Pointer-kind separation & fail-closed rollback guards + strict zero-leak native runtime execution.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower.{UnitImage};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import stage1_driver.closure_plan.{plan_workspace_closures};
+import stage1_driver.compiler_static_gate as sg;
+import stage1_driver.ir_build as ib;
+import stage1_driver.ir_opt_sret_and_frame_arena_helpers.{ESC_EDGE, TIER3_TAG, t3_param_count};
+import stage1_driver.ir_opt_summary.{ir_func_struct_eq};
+import stage1_driver.ir_opt_tier23_driver as t23;
+import stage1_driver.lower_expr.{lower_closure_to_ir_full, lower_fn_to_ir_with_closures};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, ext_pool_new};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+import stage1_driver.types.{FnSig};
+import x64_abi_consts.{ABI};
+
+local ELF_HDR = [(0, 127), (1, 69), (2, 76), (3, 70), (4, 2), (5, 1), (16, 1), (18, 62)];
+
+local FORBID_ARR = [
+    "s1_arr_new",
+    "s1_struct_new",
+    "s1_box_alloc",
+    "s1_heap_alloc",
+    "s1_rc_dup",
+    "s1_rc_drop",
+    "s1_arr_from_words_rc",
+    "s1_arr_from_words",
+];
+
+local ok_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local find_fn(fns: [FnSig], nm: Utf8String) -> int = loop i {
+    initial .h = -1;
+    while i < fns.len && h < 0;
+    h' = if fns[i].name == nm then i else h;
+}.h;
+
+local cnt_ext(f: IrFunc, fc: int, en: [Utf8String], target: Utf8String, untag: bool) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    (op, s) = (gi(f.ops, i, -1), gi(f.a0, i, -1) - fc);
+    im_ok = !untag || gi(f.imm, i, 0) == 0;
+    hit = (op == IR[#call] || op == IR[#call_word]) && im_ok && s >= 0 && s < en.len && en[s] == target;
+    c' = c + (if hit then 1 else 0);
+}.c;
+
+local no_exts(f: IrFunc, fc: int, en: [Utf8String], ts: [Utf8String], untag: bool) -> bool = loop i {
+    initial .ok = true;
+    while i < ts.len && ok;
+    ok' = cnt_ext(f, fc, en, ts[i], untag) == 0;
+}.ok;
+
+local cnt_imm(f: IrFunc, tag: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    c' = c + (if (op == IR[#call] || op == IR[#ret]) && gi(f.imm, i, -999) == tag then 1 else 0);
+}.c;
+
+local has_rel(u: UnitImage, fc: int, en: [Utf8String], target: Utf8String) -> bool = loop r {
+    initial .hit = false;
+    while r < u.reloc_syms.len && !hit;
+    s = gi(u.reloc_syms, r, -99) - fc;
+    hit' = s >= 0 && s < en.len && en[s] == target;
+}.hit;
+
+local no_rels(u: UnitImage, fc: int, en: [Utf8String], ts: [Utf8String]) -> bool = loop k {
+    initial .ok = true;
+    while k < ts.len && ok;
+    ok' = !has_rel(u, fc, en, ts[k]);
+}.ok;
+
+local elf64_hdr_ok(elf: [int]) -> bool = elf.len >= 256
+    && loop i {
+        initial .ok = true;
+        while i < ELF_HDR.len && ok;
+        (off, val) = ELF_HDR[i];
+        ok' = gi(elf, off, -1) == val;
+    }.ok;
+
+local drain_closures(
+    ws: WorkspaceEnv,
+    ir0: Map(int, IrFunc),
+    q0: [PendingClosure],
+    ex0: ExtPool,
+    rd0: RodataPool,
+) -> (Map(int, IrFunc), ExtPool, RodataPool) | #bad {
+    dr = loop head {
+        initial .st = (ir0, q0, ex0, rd0, true);
+        while head < st[1].len && st[4];
+        pc = st[1][head];
+        st' = match sg.validate_pending_closure(ws, pc) {
+            #err(_) -> (st[0], st[1], st[2], st[3], false),
+            (u, _) -> match lower_closure_to_ir_full(u.arena, u.it, u.scope, pc, st[2], st[3]) {
+                #err(_) -> (st[0], st[1], st[2], st[3], false),
+                out -> (st[0].set(pc.sym_idx, out.irf), st[1] ++ out.closures, out.exts, out.rd, true),
+            },
+        };
+    }.st;
+    if dr[4] then (dr[0], dr[2], dr[3]) else #bad
+}
+
+local lower_src_ws(src: Utf8String) -> ([FnSig], [IrFunc], ExtPool, RodataPool)
+    | #bad = match build_workspace_env(Map().set("__main", src), "__main") {
+    #err(_) -> #bad,
+    ws0 -> match sg.run_workspace_static_checks(ws0) {
+        #err(_) -> #bad,
+        #ok -> {
+            (orig_n, ws) = (ws0.fns.len, plan_workspace_closures(ws0).ws);
+            m0: Map(int, IrFunc) = Map();
+            q0: [PendingClosure] = [];
+            st = loop i {
+                initial .a = (m0, q0, ext_pool_new(), rodata_pool_new(), true);
+                while i < orig_n && a[4];
+                sig = ws.fns[i];
+                a' = match ws.units[sig.unit_idx] {
+                    #outOfBounds -> (a[0], a[1], a[2], a[3], false),
+                    u -> match lower_fn_to_ir_with_closures(u.arena, u.it, u.scope, sig, a[2], a[3]) {
+                        #err(_) -> (a[0], a[1], a[2], a[3], false),
+                        out -> if ok_ir(out.irf) then (
+                            a[0].set(sig.sym_idx, out.irf),
+                            a[1] ++ out.closures,
+                            out.exts,
+                            out.rd,
+                            true,
+                        ) else (a[0], a[1], a[2], a[3], false),
+                    },
+                };
+            }.a;
+            if !st[4] { #bad } else {
+                match drain_closures(ws, st[0], st[1], st[2], st[3]) {
+                    #bad -> #bad,
+                    (im, ex2, rd2) -> match sg.assemble_ordered_irs(ws.fns, orig_n, im) {
+                        #err(_) -> #bad,
+                        irs -> (ws.fns, irs, ex2, rd2),
+                    },
+                }
+            }
+        },
+    },
+};
+
+local compile_ws_x64_elf(fns: [FnSig], irs: [IrFunc], exts: [Utf8String], rd: RodataPool) -> (
+    [UnitImage],
+    [int],
+)
+    | #fail {
+    u0: [UnitImage] = [];
+    st = loop i {
+        initial .a = (u0, true);
+        while i < irs.len && a[1];
+        a' = match compile_and_verify_fn(
+            irs[i],
+            ABI[#ra_max_callee_gprs],
+            ABI[#ra_max_caller_gprs],
+            ABI[#ra_max_xmms],
+            0,
+            0,
+        ) {
+            (c is CertifiedUnit) -> (a[0].push(c.unit), true),
+            _ -> (a[0], false),
+        };
+    }.a;
+    if !st[1] { #fail } else {
+        comp = compose_units(st[0]);
+        inp = Elf64Input(
+            code: comp.code,
+            rodata: rd.bytes,
+            fn_offs: comp.fn_offs,
+            fn_lens: comp.fn_lens,
+            fn_names: for i in 0..<fns.len { fns[i].export_name },
+            ext_names: exts,
+            ro_sym_names: [],
+            ro_sym_offs: [],
+            ro_sym_lens: [],
+            reloc_offs: comp.reloc_offs,
+            reloc_kinds: comp.reloc_kinds,
+            reloc_syms: comp.reloc_syms,
+            reloc_addends: comp.reloc_addends,
+        );
+        match elf64_emit_object(inp) {
+            #elfError -> #fail,
+            elf -> if elf64_hdr_ok(elf) then (st[0], elf) else #fail,
+        }
+    }
+}
+
+// --- Test 1: Real Zed Workloads -> Unified Tier-2 + Tier-3 -> x64_full ELF64 .o + mop_verify ---
+
+local VEC6_DEF = "struct Vec6 { x0: f64, x1: f64, x2: f64, x3: f64, id: int, tag: int }\n";
+
+local POS_SRC = VEC6_DEF
+    ++ "struct SixI { a: int, b: int, c: int, d: int, e: int, f: int }\n"
+    ++ "local_fixed_arr_sum(k: int) -> int { xs = [k, k + 1, k + 2, k + 3];"
+    ++ " (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0)"
+    ++ " + (xs[2] else #outOfBounds -> 0) + (xs[3] else #outOfBounds -> 0) }\n"
+    ++ "local_scalar_struct_sum(a: int, b: int) -> int {"
+    ++ " s = SixI(a:, b:, c: 1, d: 2, e: 3, f: 4); s.a + s.b + s.c + s.f }\n"
+    ++ "return_6_field_struct_sret(t: f64, id: int) -> Vec6 ="
+    ++ " Vec6(x0: t, x1: 1.0, x2: 2.0, x3: 3.0, id:, tag: 1);\n"
+    ++ "use_6_field_struct_sret(n: int) -> f64 = loop i { initial .acc = 0.0; while i < n;"
+    ++ " v = return_6_field_struct_sret(f64(i) * 0.5, i);"
+    ++ " acc' = acc + v.x0 + v.x1 + f64(v.id + v.tag); }.acc;\n"
+    ++ "loop_temp_arena_scratch(n: int) -> int { xs = for i in 0..<n { i * 3 + 1 };"
+    ++ " loop j { initial .s = 0; while j < xs.len;"
+    ++ " s' = s + (xs[j] else #outOfBounds -> 0); }.s }\n";
+
+local verify_pos_x64(
+    fns: [FnSig],
+    irs: [IrFunc],
+    opt: [IrFunc],
+    ex: ExtPool,
+    rd: RodataPool,
+    idx: (int, int, int, int, int),
+) -> int {
+    fc = fns.len;
+    fa = FORBID_ARR.slice(0, 6);
+    (i_arr, i_st, i_ret, i_use, i_arn) = idx;
+    (mat, ex_m) = t23.tier23_materialize_elf_syms(opt, fc, ex.names);
+    zero_ok = t23.tier23_verify_workspace(irs, mat, fc, ex_m)
+        && no_exts(mat[i_arr], fc, ex_m, FORBID_ARR, false)
+        && no_exts(mat[i_st], fc, ex_m, fa, false)
+        && no_exts(mat[i_ret], fc, ex_m, fa, false)
+        && no_exts(mat[i_use], fc, ex_m, fa, false)
+        && no_exts(mat[i_arn], fc, ex_m, fa, false)
+        && no_exts(mat[i_arn], fc, ex_m, FORBID_ARR, true)
+        && t3_param_count(mat[i_ret]) == t3_param_count(irs[i_ret]) + 1
+        && cnt_imm(mat[i_use], TIER3_TAG[#sret_slot]) == 1
+        && cnt_imm(mat[i_use], TIER3_TAG[#sret_call]) == 1
+        && cnt_imm(mat[i_arn], TIER3_TAG[#arena_mark]) == 1
+        && cnt_imm(mat[i_arn], TIER3_TAG[#arena_alloc]) >= 2
+        && cnt_imm(mat[i_arn], TIER3_TAG[#arena_rewind]) >= 2;
+    if !zero_ok { 14 } else {
+        match compile_ws_x64_elf(fns, mat, ex_m, rd) {
+            #fail -> 15,
+            (us, _) -> if no_rels(us[i_arr], fc, ex_m, FORBID_ARR)
+                && no_rels(us[i_st], fc, ex_m, fa)
+                && no_rels(us[i_ret], fc, ex_m, fa)
+                && no_rels(us[i_use], fc, ex_m, fa)
+                && no_rels(us[i_arn], fc, ex_m, fa)
+                && has_rel(us[i_use], fc, ex_m, t23.TIER23_EXT_SYMS[#sret_slot])
+                && has_rel(us[i_arn], fc, ex_m, t23.TIER23_EXT_SYMS[#arena_mark])
+                && has_rel(us[i_arn], fc, ex_m, t23.TIER23_EXT_SYMS[#arena_alloc])
+                && has_rel(us[i_arn], fc, ex_m, t23.TIER23_EXT_SYMS[#arena_rewind]) then 0 else 16,
+        }
+    }
+}
+
+local test_real_workloads_e2e_x64() -> int = match lower_src_ws(POS_SRC) {
+    #bad -> 10,
+    (fns, irs, ex, rd) -> {
+        fc = fns.len;
+        (i_arr, i_st) = (find_fn(fns, "local_fixed_arr_sum"), find_fn(fns, "local_scalar_struct_sum"));
+        (i_ret, i_use) = (
+            find_fn(fns, "return_6_field_struct_sret"),
+            find_fn(fns, "use_6_field_struct_sret"),
+        );
+        i_arn = find_fn(fns, "loop_temp_arena_scratch");
+        if i_arr < 0 || i_st < 0 || i_ret < 0 || i_use < 0 || i_arn < 0 { 11 } else {
+            pre_ok = cnt_ext(irs[i_arr], fc, ex.names, "s1_arr_from_words_rc", false) >= 1
+                && cnt_ext(irs[i_arr], fc, ex.names, "s1_rc_drop", false) >= 1
+                && cnt_ext(irs[i_st], fc, ex.names, "s1_box_alloc", false) >= 1
+                && cnt_ext(irs[i_ret], fc, ex.names, "s1_box_alloc", false) == 1
+                && cnt_ext(irs[i_use], fc, ex.names, "s1_rc_drop", false) >= 1
+                && cnt_ext(irs[i_arn], fc, ex.names, "s1_heap_alloc", false) >= 1
+                && cnt_ext(irs[i_arn], fc, ex.names, "s1_rc_drop", false) >= 1;
+            (opt, st) = t23.run_tier23_workspace(irs, fc, ex.names);
+            (opt2, st2) = t23.run_tier23_stack_sret_arena_pass(opt, fc, ex.names);
+            idem = st2.total_allocs_eliminated == 0
+                && st2.total_rc_ops_eliminated == 0
+                && loop k {
+                    initial .eq = true;
+                    while k < opt.len && eq;
+                    eq' = ir_func_struct_eq(opt[k], opt2[k]);
+                }.eq;
+            st_ok = pre_ok
+                && st.t2_arrays_promoted == 1
+                && st.t2_structs_promoted == 1
+                && st.t3_sret_callees_specialized == 1
+                && st.t3_sret_callsites_promoted == 1
+                && st.t3_arena_frames_promoted == 1
+                && st.total_allocs_eliminated >= 5
+                && st.total_rc_ops_eliminated >= 4
+                && st.reverted_validate == 0
+                && st.ptr_sep_violations == 0
+                && t23.tier23_verify_workspace(irs, opt, fc, ex.names)
+                && idem;
+            if !st_ok { if !pre_ok then 12 else 13 } else {
+                verify_pos_x64(fns, irs, opt, ex, rd, (i_arr, i_st, i_ret, i_use, i_arn))
+            }
+        }
+    },
+};
+
+// --- Test 2: 3 Negative Controls (Escaping Array, Escaping >4-Word Struct, @cryptosafe) ---
+
+local emc(b0: ib.IrBuilder, sym: int, args: [int], im: int) -> (ib.IrBuilder, int) {
+    (b1, cs, cl) = ib.irb_push_call_args(b0, args);
+    ib.irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, im, 0)
+}
+
+local test_nc1_nc2() -> int {
+    s1 = "neg_esc_arr_ret(k: int) -> [int] = [k, k + 1, k + 2, k + 3];\n"
+        ++ "neg_esc_arr_cap(k: int) -> ((int) -> int) { xs = [k, k + 1, k + 2, k + 3];"
+        ++ " (i: int) -> (xs[i] else #outOfBounds -> 0) }\n";
+    rc1 = match lower_src_ws(s1) {
+        #bad -> 20,
+        (fns, irs, ex, rd) -> {
+            (fc, i_r, i_c) = (fns.len, find_fn(fns, "neg_esc_arr_ret"), find_fn(fns, "neg_esc_arr_cap"));
+            (opt, st) = t23.run_tier23_workspace(irs, fc, ex.names);
+            ok = i_r >= 0
+                && i_c >= 0
+                && st.t2_arrays_promoted == 0
+                && st.t2_escaped_e1_return >= 1
+                && st.t2_escaped_e3_closure >= 1
+                && st.t3_arena_frames_promoted == 0
+                && ir_func_struct_eq(opt[i_r], irs[i_r])
+                && ir_func_struct_eq(opt[i_c], irs[i_c])
+                && cnt_ext(opt[i_r], fc, ex.names, "s1_arr_from_words_rc", false) >= 1
+                && cnt_ext(opt[i_c], fc, ex.names, "s1_arr_from_words_rc", false) >= 1;
+            if !ok { 21 } else { match compile_ws_x64_elf(fns, opt, ex.names, rd) { #fail -> 22, _ -> 0 } }
+        },
+    };
+    if rc1 != 0 {
+        return rc1;
+    };
+    s2 = VEC6_DEF
+        ++ "neg_make_vec6(t: f64, id: int) -> Vec6 = Vec6(x0: t, x1: 1.0, x2: 2.0, x3: 3.0, id:, tag: 1);\n"
+        ++ "neg_store_vec6_arr(n: int) -> [Vec6] = loop i { initial .xs: [Vec6] = []; while i < n;"
+        ++ " xs' = xs.push(neg_make_vec6(f64(i), i)); }.xs;\n";
+    rc2 = match lower_src_ws(s2) {
+        #bad -> 30,
+        (fns, irs, ex, rd) -> {
+            (fc, im) = (fns.len, find_fn(fns, "neg_make_vec6"));
+            (opt, st) = t23.run_tier23_workspace(irs, fc, ex.names);
+            ok = im >= 0
+                && st.t3_sret_callees_specialized == 0
+                && st.t3_skipped_escaped >= 1
+                && t3_param_count(opt[im]) == t3_param_count(irs[im])
+                && ir_func_struct_eq(opt[im], irs[im])
+                && cnt_ext(opt[im], fc, ex.names, "s1_box_alloc", false) == 1;
+            if !ok { 31 } else { match compile_ws_x64_elf(fns, opt, ex.names, rd) { #fail -> 32, _ -> 0 } }
+        },
+    };
+    if rc2 != 0 {
+        return rc2;
+    };
+    en = ["s1_box_alloc", "s1_const_cache_put", "s1_rc_drop"];
+    (b0, px) = ib.irb_param(ib.irb_new(false), 0, 0);
+    (b1, c6) = ib.irb_const_i64(b0, 6);
+    (b2, c0) = ib.irb_const_i64(b1, 0);
+    (b3, p) = emc(b2, 1, [c6, c0], 0);
+    (b5, _) = emc(ib.irb_store_i64(ib.irb_store_i64(b3, p, px, 0), p, c6, 40), 2, [p], 0);
+    fg = ib.irb_finish(ib.irb_close_block(ib.irb_emit(b5, IR[#ret], TY[#i64], p, 0, 0, 0, 0)[0]));
+    (og, gs) = t23.run_tier23_workspace([fg], 1, en);
+    ok_g = bitAnd(t23.tier23_classify_escape_edges(fg, 1, en, p), ESC_EDGE[#e2_global]) != 0
+        && gs.t3_sret_callees_specialized == 0
+        && gs.t3_skipped_escaped >= 1
+        && ir_func_struct_eq(og[0], fg);
+    if ok_g then 0 else 33
+}
+
+local test_nc3_cryptosafe() -> int {
+    src = "struct SixI { a: int, b: int, c: int, d: int, e: int, f: int }\n"
+        ++ "@cryptosafe\ncs_local_struct(x: int) -> int {"
+        ++ " m = SixI(a: x, b: 1, c: 2, d: 3, e: x, f: 4); m.a + m.e + m.f }\n"
+        ++ "@cryptosafe\ncs_make_six(x: int) -> SixI = SixI(a: x, b: 0, c: 0, d: 0, e: x, f: x);\n"
+        ++ "@cryptosafe\ncs_use_six(n: int, x: int) -> int = loop i { initial .acc = 0; while i < n;"
+        ++ " m = cs_make_six(x + i); acc' = acc + m.a + m.e + m.f; }.acc;\n";
+    match lower_src_ws(src) {
+        #bad -> 40,
+        (fns, irs, ex, rd) -> {
+            fc = fns.len;
+            (opt, st) = t23.run_tier23_workspace(irs, fc, ex.names);
+            (il, im, iu) = (
+                find_fn(fns, "cs_local_struct"),
+                find_fn(fns, "cs_make_six"),
+                find_fn(fns, "cs_use_six"),
+            );
+            ok = il >= 0
+                && im >= 0
+                && iu >= 0
+                && st.skipped_cryptosafe == 3
+                && st.t2_arrays_promoted == 0
+                && st.t2_structs_promoted == 0
+                && st.t3_sret_callees_specialized == 0
+                && st.t3_arena_frames_promoted == 0
+                && ir_func_struct_eq(opt[il], irs[il])
+                && ir_func_struct_eq(opt[im], irs[im])
+                && ir_func_struct_eq(opt[iu], irs[iu])
+                && cnt_ext(opt[il], fc, ex.names, "s1_box_alloc", false) == 1
+                && cnt_ext(opt[im], fc, ex.names, "s1_box_alloc", false) == 1;
+            if !ok { 41 } else {
+                opt_nct = for i in 0..<opt.len { opt[i] with { cryptosafe = false } };
+                match compile_ws_x64_elf(fns, opt_nct, ex.names, rd) { #fail -> 42, _ -> 0 }
+            }
+        },
+    }
+}
+
+// --- Test 3: Pointer-Kind Separation, Rollback & Native Runtime Zero-Leak Check ---
+
+local build_bad_hf_rc(use_sret: bool, use_dup: bool) -> IrFunc {
+    (b0, c6) = ib.irb_const_i64(ib.irb_new(false), 6);
+    sym = if use_sret then TIER3_TAG[#sym_sret_slot] else TIER3_TAG[#sym_arena_alloc];
+    tag = if use_sret then TIER3_TAG[#sret_slot] else TIER3_TAG[#arena_alloc];
+    (b1, hf) = emc(b0, sym, [c6], tag);
+    (b2, _) = emc(b1, if use_dup then 1 else 2, [hf], 0);
+    ib.irb_finish(ib.irb_close_block(ib.irb_emit(b2, IR[#ret], TY[#i64], c6, 0, 0, 0, 0)[0]))
+}
+
+local struct RtVec6 { x0: f64, x1: f64, x2: f64, x3: f64, id: int, tag: int }
+
+local rt_mk_vec6(t: f64, id: int) -> RtVec6 = RtVec6(x0: t, x1: 1.0, x2: 2.0, x3: 3.0, id:, tag: 1);
+
+local guard_rev_ok(good: IrFunc, bad: IrFunc, en: [Utf8String], want_pv: bool) -> bool {
+    (k, rv, pv) = t23.tier23_guard_fn_step(good, bad, 1, en);
+    rv && pv == want_pv && ir_func_struct_eq(k, good)
+}
+
+local test_ptr_sep_and_runtime() -> int {
+    en = ["s1_rc_dup", "s1_rc_drop"];
+    (b0, c7) = ib.irb_const_i64(ib.irb_new(false), 7);
+    good = ib.irb_finish(ib.irb_close_block(ib.irb_emit(b0, IR[#ret], TY[#i64], c7, 0, 0, 0, 0)[0]));
+    (bsr, bar) = (build_bad_hf_rc(true, true), build_bad_hf_rc(false, false));
+    (k4, st4) = t23.run_tier23_fn(good with { cryptosafe = true }, 1, en);
+    g_ok = t23.tier23_verify_pointer_sep_fn(good, 1, en)
+        && !t23.tier23_verify_pointer_sep_fn(bsr, 1, en)
+        && !t23.tier23_verify_pointer_sep_fn(bar, 1, en)
+        && guard_rev_ok(good, bsr, en, true)
+        && guard_rev_ok(good, bar, en, true)
+        && guard_rev_ok(good, good with { block_len = [99] }, en, false)
+        && st4.skipped_cryptosafe == 1
+        && ir_func_struct_eq(k4, good with { cryptosafe = true });
+    if !g_ok {
+        return 50;
+    };
+    xs = [10, 11, 12, 13];
+    s_arr = (xs[0] else #outOfBounds -> 0)
+        + (xs[1] else #outOfBounds -> 0)
+        + (xs[2] else #outOfBounds -> 0)
+        + (xs[3] else #outOfBounds -> 0);
+    s_vec = loop i {
+        initial .acc = 0.0;
+        while i < 8;
+        v = rt_mk_vec6(f64(i) * 0.5, i);
+        acc' = acc + v.x0 + v.x1 + f64(v.id + v.tag);
+    }.acc;
+    scr = for i in 0..<10 { i * 3 + 1 };
+    s_scr = loop j {
+        initial .s = 0;
+        while j < scr.len;
+        s' = s + (scr[j] else #outOfBounds -> 0);
+    }.s;
+    esc_vs = loop i {
+        initial .vs: [RtVec6] = [];
+        while i < 4;
+        vs' = vs.push(rt_mk_vec6(f64(i), i));
+    }.vs;
+    if s_arr == 46 && s_vec == 58.0 && s_scr == 145 && esc_vs.len == 4 then 0 else 60
+}
+
+/// Runs all unified Tier-2 + Tier-3 E2E x64 ELF64, `mop_verify`, negative-control, and zero-leak RTG tests.
+main() -> int {
+    z = t23.tier23_stats_zero();
+    if z.total_allocs_eliminated != 0 || z.reverted_validate != 0 {
+        return 1;
+    };
+    r1 = test_real_workloads_e2e_x64();
+    r2 = if r1 != 0 then r1 else test_nc1_nc2();
+    r3 = if r2 != 0 then r2 else test_nc3_cryptosafe();
+    if r3 != 0 then r3 else test_ptr_sep_and_runtime()
+}

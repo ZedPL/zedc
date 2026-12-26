@@ -1,0 +1,412 @@
+//! Unified Tier-2 (frame-local header-free stack fixed-array & scalar-struct promotion) + Tier-3
+//! (caller-owned `sret` for `5..=16`-word E1-only returns & frame-scoped bump-arena rewind) workspace
+//! optimization driver (`PortCaps = []`, `agy38x`).
+//!
+//! Runs `ir_opt_stack_local_arr` followed by `ir_opt_sret_and_frame_arena`, enforcing strict `@cryptosafe`
+//! verbatim skip, exact `E1..E6` escape edges, strict pointer-kind separation (never `s1_rc_dup`/
+//! `s1_rc_drop` on header-free stack/sret/arena pointers), fail-closed per-function `ir_validate` rollback,
+//! and ELF64 intrinsic symbol materialization for `zed/backend/x64_full/`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_sret_and_frame_arena.{
+    classify_escape_edges,
+    optimize_frame_arena_fn,
+    optimize_sret_and_frame_arena_workspace,
+    verify_no_header_free_to_rc,
+    verify_no_header_free_to_rc_ws,
+};
+import stage1_driver.ir_opt_sret_and_frame_arena_helpers.{
+    TIER3_K,
+    TIER3_TAG,
+    Tier3SretArenaStats,
+    t3_inst5,
+    t3_param_count,
+    t3_stats_add,
+    t3_verify_no_header_free_to_rc_sp,
+    tier3_sret_arena_stats_zero,
+};
+import stage1_driver.ir_opt_stack_local_arr.{optimize_stack_local_arr_fn};
+import stage1_driver.ir_opt_stack_local_arr_helpers.{
+    StackLocalArrStats,
+    sla_add_stats,
+    stack_local_arr_stats_zero,
+};
+import stage1_driver.ir_opt_summary.{ir_func_struct_eq};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// External symbol names assigned when materializing Tier-3 negative intrinsic symbols (`-20..-23`) for
+/// `x64_full` ELF64 `.o` emission.
+TIER23_EXT_SYMS = {
+    #sret_slot -> "s1_tier3_sret_slot",
+    #arena_mark -> "s1_tier3_arena_mark",
+    #arena_alloc -> "s1_tier3_arena_alloc",
+    #arena_rewind -> "s1_tier3_arena_rewind",
+};
+
+/// Combined Tier-2 + Tier-3 telemetry and fail-closed verification counters.
+struct Tier23Stats {
+    t2_arrays_promoted: int,
+    t2_structs_promoted: int,
+    t2_heap_allocs_elided: int,
+    t2_rc_dups_elided: int,
+    t2_rc_drops_elided: int,
+    t2_escaped_e1_return: int,
+    t2_escaped_e2_store: int,
+    t2_escaped_e3_closure: int,
+    t2_escaped_e4_call: int,
+    t2_escaped_e5_port: int,
+    t2_escaped_e6_loop: int,
+    t3_sret_callees_specialized: int,
+    t3_sret_callsites_promoted: int,
+    t3_arena_frames_promoted: int,
+    t3_allocs_eliminated: int,
+    t3_rc_ops_eliminated: int,
+    t3_skipped_escaped: int,
+    total_allocs_eliminated: int,
+    total_rc_ops_eliminated: int,
+    skipped_cryptosafe: int,
+    reverted_validate: int,
+    ptr_sep_violations: int,
+}
+
+local combine_stats(
+    s2: StackLocalArrStats,
+    s3: Tier3SretArenaStats,
+    cs_cnt: int,
+    rev_extra: int,
+    psep_cnt: int,
+) -> Tier23Stats = Tier23Stats(
+    t2_arrays_promoted: s2.arrays_promoted,
+    t2_structs_promoted: s2.structs_promoted,
+    t2_heap_allocs_elided: s2.heap_allocs_elided,
+    t2_rc_dups_elided: s2.rc_dups_elided,
+    t2_rc_drops_elided: s2.rc_drops_elided,
+    t2_escaped_e1_return: s2.escaped_e1_return,
+    t2_escaped_e2_store: s2.escaped_e2_store,
+    t2_escaped_e3_closure: s2.escaped_e3_closure,
+    t2_escaped_e4_call: s2.escaped_e4_call,
+    t2_escaped_e5_port: s2.escaped_e5_port,
+    t2_escaped_e6_loop: s2.escaped_e6_loop,
+    t3_sret_callees_specialized: s3.sret_callees_specialized,
+    t3_sret_callsites_promoted: s3.sret_callsites_promoted,
+    t3_arena_frames_promoted: s3.arena_frames_promoted,
+    t3_allocs_eliminated: s3.allocs_eliminated,
+    t3_rc_ops_eliminated: s3.rc_ops_eliminated,
+    t3_skipped_escaped: s3.skipped_escaped,
+    total_allocs_eliminated: s2.heap_allocs_elided + s3.allocs_eliminated,
+    total_rc_ops_eliminated: s2.rc_dups_elided + s2.rc_drops_elided + s3.rc_ops_eliminated,
+    skipped_cryptosafe: cs_cnt,
+    reverted_validate: s2.reverted_validate + s3.reverted_validate + rev_extra,
+    ptr_sep_violations: psep_cnt,
+);
+
+/// Returns a zeroed [Tier23Stats] record.
+tier23_stats_zero() -> Tier23Stats = combine_stats(
+    stack_local_arr_stats_zero(),
+    tier3_sret_arena_stats_zero(),
+    0,
+    0,
+    0,
+);
+
+/// Classifies the Six Escape Edges (`E1..E6`) for SSA vreg [seed_v] in [f], returning an `ESC_EDGE` bitmask.
+tier23_classify_escape_edges(
+    f: IrFunc,
+    fc: int,
+    exts: [Utf8String],
+    seed_v: int,
+) -> int = classify_escape_edges(f, fc, exts, seed_v);
+
+/// Verifies `ir_validate` and strict Pointer-Kind Separation on [f] (asserting zero header-free stack/sret/
+/// arena pointers flow into `s1_rc_dup`, `s1_rc_drop`, `#any`/FFI, heap stores, or unknown callees).
+tier23_verify_pointer_sep_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> bool = ir_validate(f) is [int]
+    && verify_no_header_free_to_rc(f, fc, exts);
+
+/// Fail-closed per-function guard comparing [cand] against [orig] (`@cryptosafe` immutability, arity
+/// preservation, `ir_validate`, and strict pointer-kind separation). Returns `(kept_fn, reverted, ptr_viol)`.
+tier23_guard_fn_step(orig: IrFunc, cand: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, bool, bool) {
+    if orig.cryptosafe {
+        return if ir_func_struct_eq(orig, cand) then (orig, false, false) else (orig, true, false);
+    };
+    if ir_func_struct_eq(orig, cand) {
+        return (orig, false, false);
+    };
+    v_ok = ir_validate(cand) is [int] && !cand.cryptosafe && t3_param_count(cand) == t3_param_count(orig);
+    p_ok = v_ok && verify_no_header_free_to_rc(cand, fc, exts);
+    if p_ok then (cand, false, false) else (orig, true, v_ok && !p_ok)
+}
+
+local sret_arity_consistent(prev: [IrFunc], cur: [IrFunc], fc: int) -> (bool, [int]) {
+    n = cur.len;
+    if prev.len != n {
+        return (false, []);
+    };
+    sc = loop g {
+        initial .ok = true;
+        initial .sp = fill_ints(n, 0);
+        while g < n && ok;
+        (p0, p1) = (t3_param_count(prev[g]), t3_param_count(cur[g]));
+        if p1 != p0 {
+            ok' = !prev[g].cryptosafe && !cur[g].cryptosafe && p1 == p0 + 1 && ir_validate(cur[g]) is [int];
+            sp' = si(sp, g, 1);
+        };
+    };
+    if !sc.ok {
+        return (false, sc.sp);
+    };
+    c_ok = loop u {
+        initial .ok = true;
+        while u < n && ok;
+        f = cur[u];
+        ok' = loop i {
+            initial .g_ok = true;
+            while i < f.ops.len && g_ok;
+            (op, sym, _, u2, _) = t3_inst5(f, i);
+            if sym >= 0 && sym < n && sym < fc && gi(sc.sp, sym, 0) != 0 {
+                g_ok' = if op == IR[#call] { u2 == t3_param_count(cur[sym]) } else if op == IR[#tail_call]
+                    || op == IR[#call_word] { false } else { true };
+            };
+        }.g_ok;
+    }.ok;
+    (c_ok, sc.sp)
+}
+
+local calls_any_spec(f: IrFunc, spec: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    (op, sym, _, _, _) = t3_inst5(f, i);
+    hit' = (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+        && sym >= 0
+        && sym < spec.len
+        && gi(spec, sym, 0) != 0;
+}.hit;
+
+/// Verifies all Tier-2/Tier-3 workspace invariants across [orig] -> [opt]: per-function `ir_validate`,
+/// verbatim `@cryptosafe` immutability, `sret` callee/caller arity consistency, and workspace-wide strict
+/// pointer-kind separation.
+tier23_verify_workspace(orig: [IrFunc], opt: [IrFunc], fc: int, exts: [Utf8String]) -> bool {
+    if orig.len != opt.len {
+        return false;
+    };
+    (ar_ok, _) = sret_arity_consistent(orig, opt, fc);
+    if !ar_ok || !verify_no_header_free_to_rc_ws(opt, fc, exts) {
+        return false;
+    };
+    loop i {
+        initial .ok = true;
+        while i < opt.len && ok;
+        cs_ok = !orig[i].cryptosafe || ir_func_struct_eq(orig[i], opt[i]);
+        ok' = cs_ok && ir_validate(opt[i]) is [int];
+    }.ok
+}
+
+local run_tier2_checked(fns: [IrFunc], fc: int, exts: [Utf8String]) -> (
+    [IrFunc],
+    StackLocalArrStats,
+    int,
+    int,
+    int,
+) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = stack_local_arr_stats_zero();
+        initial .cs = 0;
+        initial .rev = 0;
+        initial .pv = 0;
+        while i < fns.len;
+        f0 = fns[i];
+        if f0.cryptosafe {
+            (out', cs') = (out.push(f0), cs + 1);
+            st' = st with { skipped_cryptosafe = st.skipped_cryptosafe + 1 };
+        } else {
+            (cand, ds) = optimize_stack_local_arr_fn(f0, fc, exts);
+            (kept, rv, psep) = tier23_guard_fn_step(f0, cand, fc, exts);
+            out' = out.push(kept);
+            st' = if rv then st with { reverted_validate = st.reverted_validate + 1 } else sla_add_stats(
+                st,
+                ds,
+            );
+            rev' = rev + (if rv then 1 else 0);
+            pv' = pv + (if psep then 1 else 0);
+        };
+    };
+    (res.out, res.st, res.cs, res.rev, res.pv)
+}
+
+local run_tier3_arena_only_checked(orig: [IrFunc], base: [IrFunc], fc: int, exts: [Utf8String]) -> (
+    [IrFunc],
+    Tier3SretArenaStats,
+    int,
+    int,
+) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = tier3_sret_arena_stats_zero();
+        initial .rev = 0;
+        initial .pv = 0;
+        while i < base.len;
+        f0 = base[i];
+        if orig[i].cryptosafe || f0.cryptosafe {
+            out' = out.push(orig[i]);
+            st' = st with { skipped_cryptosafe = st.skipped_cryptosafe + 1 };
+        } else {
+            (cand, ds) = optimize_frame_arena_fn(f0, fc, exts);
+            (kept, rv, psep) = tier23_guard_fn_step(f0, cand, fc, exts);
+            out' = out.push(kept);
+            st' = if rv then st with { reverted_validate = st.reverted_validate + 1 } else t3_stats_add(
+                st,
+                ds,
+            );
+            rev' = rev + (if rv then 1 else 0);
+            pv' = pv + (if psep then 1 else 0);
+        };
+    };
+    (res.out, res.st, res.rev, res.pv)
+}
+
+local validate_tier3_ws(
+    orig: [IrFunc],
+    t2: [IrFunc],
+    cand: [IrFunc],
+    st3: Tier3SretArenaStats,
+    fc: int,
+    exts: [Utf8String],
+) -> ([IrFunc], Tier3SretArenaStats, int, int) {
+    (ar_ok, spec) = sret_arity_consistent(t2, cand, fc);
+    if !ar_ok {
+        (fb, sf, rf, pf) = run_tier3_arena_only_checked(orig, t2, fc, exts);
+        return (fb, sf, rf + 1, pf);
+    };
+    chk = loop i {
+        initial .out: [IrFunc] = [];
+        initial .coupled_bad = false;
+        initial .rev = 0;
+        initial .pv = 0;
+        while i < cand.len && !coupled_bad;
+        (f0, f2, f3) = (orig[i], t2[i], cand[i]);
+        coupled = gi(spec, i, 0) != 0 || calls_any_spec(f3, spec);
+        if f0.cryptosafe {
+            if ir_func_struct_eq(f0, f3) {
+                out' = out.push(f0);
+            } else if coupled {
+                coupled_bad' = true;
+            } else {
+                (out', rev') = (out.push(f0), rev + 1);
+            };
+        } else if ir_func_struct_eq(f2, f3) {
+            out' = out.push(f2);
+        } else {
+            pc3 = t3_param_count(f3);
+            sp = if gi(spec, i, 0) != 0 && pc3 > 0 then pc3 - 1 else TIER3_K[#none];
+            v_ok = ir_validate(f3) is [int] && !f3.cryptosafe;
+            p_ok = v_ok && t3_verify_no_header_free_to_rc_sp(f3, fc, exts, sp);
+            if p_ok {
+                out' = out.push(f3);
+            } else if coupled {
+                coupled_bad' = true;
+                pv' = pv + (if v_ok && !p_ok then 1 else 0);
+            } else {
+                (out', rev', pv') = (out.push(f2), rev + 1, pv + (if v_ok && !p_ok then 1 else 0));
+            };
+        };
+    };
+    if chk.coupled_bad || !verify_no_header_free_to_rc_ws(chk.out, fc, exts) {
+        (fb, sf, rf, pf) = run_tier3_arena_only_checked(orig, t2, fc, exts);
+        (fb, sf, rf + chk.rev + 1, pf + chk.pv + (if chk.coupled_bad then 0 else 1))
+    } else { (chk.out, st3, chk.rev, chk.pv) }
+}
+
+/// Runs Tier-2 stack fixed-array/struct promotion followed by Tier-3B frame bump-arena rewind on a single
+/// function [f], skipping `@cryptosafe` verbatim and gating each stage fail-closed via `ir_validate` and
+/// strict pointer-kind separation.
+run_tier23_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, Tier23Stats) {
+    if f.cryptosafe {
+        return (f, tier23_stats_zero() with { skipped_cryptosafe = 1 });
+    };
+    (c2, s2) = optimize_stack_local_arr_fn(f, fc, exts);
+    (k2, r2, p2) = tier23_guard_fn_step(f, c2, fc, exts);
+    s2f = if r2 then stack_local_arr_stats_zero() with { reverted_validate = 1 } else s2;
+    (c3, s3) = optimize_frame_arena_fn(k2, fc, exts);
+    (k3, r3, p3) = tier23_guard_fn_step(k2, c3, fc, exts);
+    s3f = if r3 then tier3_sret_arena_stats_zero() with { reverted_validate = 1 } else s3;
+    (k3, combine_stats(s2f, s3f, 0, 0, (if p2 then 1 else 0) + (if p3 then 1 else 0)))
+}
+
+/// Runs the unified Tier-2 (frame-local header-free stack fixed-array & struct promotion) + Tier-3
+/// (caller-owned `sret` for `5..=16`-word E1-only returns & frame-scoped bump-arena rewind) bundle across
+/// workspace [fns], enforcing verbatim `@cryptosafe` skip, strict pointer-kind separation, exact `E1..E6`
+/// escape edges, and fail-closed per-function `ir_validate` rollback.
+run_tier23_workspace(fns: [IrFunc], fc: int, exts: [Utf8String]) -> ([IrFunc], Tier23Stats) {
+    if fns.len == 0 {
+        return (fns, tier23_stats_zero());
+    };
+    (t2_irs, st2, cs_cnt, rev2, pv2) = run_tier2_checked(fns, fc, exts);
+    (t3_raw, st3_raw) = optimize_sret_and_frame_arena_workspace(t2_irs, fc, exts);
+    (t3_irs, st3, rev3, pv3) = validate_tier3_ws(fns, t2_irs, t3_raw, st3_raw, fc, exts);
+    (t3_irs, combine_stats(st2, st3, cs_cnt, rev2 + rev3, pv2 + pv3))
+}
+
+/// Pipeline hook alias for [run_tier23_workspace] ready for 2-line wiring into `ir_opt_pipeline*.zed`.
+run_tier23_stack_sret_arena_pass(fns: [IrFunc], fc: int, exts: [Utf8String]) -> (
+    [IrFunc],
+    Tier23Stats,
+) = run_tier23_workspace(fns, fc, exts);
+
+/// `ExtPool` convenience wrapper for [run_tier23_workspace].
+run_tier23_workspace_exts(fns: [IrFunc], exts: ExtPool) -> ([IrFunc], Tier23Stats) = run_tier23_workspace(
+    fns,
+    fns.len,
+    exts.names,
+);
+
+// --- ELF64 Materialization of Tier-3 Negative Intrinsic Symbols (`-20..-23`) ---
+
+local tier3_sym_name(sym: int) -> Utf8String = if sym == TIER3_TAG[#sym_sret_slot] {
+    TIER23_EXT_SYMS[#sret_slot]
+} else if sym == TIER3_TAG[#sym_arena_mark] { TIER23_EXT_SYMS[#arena_mark] } else if sym
+    == TIER3_TAG[#sym_arena_alloc] { TIER23_EXT_SYMS[#arena_alloc] } else if sym
+    == TIER3_TAG[#sym_arena_rewind] { TIER23_EXT_SYMS[#arena_rewind] } else { "" };
+
+local intern_ext_name(exts: [Utf8String], fc: int, nm: Utf8String) -> ([Utf8String], int) {
+    idx = loop k {
+        initial .hit = -1;
+        while k < exts.len && hit < 0;
+        hit' = if exts[k] == nm then k else hit;
+    }.hit;
+    if idx >= 0 then (exts, fc + idx) else (exts.push(nm), fc + exts.len)
+}
+
+/// Materializes Tier-3 negative intrinsic symbol IDs (`-20..-23`) in [fns] into explicit external symbols
+/// appended to [exts] so `zed/backend/x64_full/` `compose_units` + `elf64_emit_object` emit valid relocatable
+/// ELF64 `.o` objects while preserving all `TIER3_TAG` `imm` metadata and strict pointer-kind separation.
+tier23_materialize_elf_syms(fns: [IrFunc], fc: int, exts: [Utf8String]) -> ([IrFunc], [Utf8String]) {
+    res = loop u {
+        initial .out: [IrFunc] = [];
+        initial .en = exts;
+        while u < fns.len;
+        f = fns[u];
+        if f.cryptosafe {
+            out' = out.push(f);
+        } else {
+            rw = loop i {
+                initial .a0 = f.a0;
+                initial .cur_en = en;
+                initial .chg = false;
+                while i < f.ops.len;
+                if gi(f.ops, i, -1) == IR[#call] {
+                    nm = tier3_sym_name(gi(a0, i, 0));
+                    if nm != "" {
+                        (next_en, gsym) = intern_ext_name(cur_en, fc, nm);
+                        (a0', cur_en', chg') = (si(a0, i, gsym), next_en, true);
+                    };
+                };
+            };
+            (out', en') = (out.push(if rw.chg then f with { a0 = rw.a0 } else f), rw.cur_en);
+        };
+    };
+    (res.out, res.en)
+}
