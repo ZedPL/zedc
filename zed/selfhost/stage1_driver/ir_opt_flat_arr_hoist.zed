@@ -1,0 +1,415 @@
+//! Beyond-Perceus flat-array data-pointer/length LICM hoisting, proven-in-bounds raw `[base + idx*8]`
+//! indexing, multi-block affine BCE loop versioning, and unboxed `i64` static interval narrowing
+//! (`PortCaps = []`).
+//!
+//! Exploits Zed's zero-aliasing guarantee (`BeyondPerceusFlatArrBoundsHoistSound.lean`) and signed `i62`
+//! interval exactness (`BeyondPerceusUnboxedI64RangeNarrowSound.lean`) against exact `rt_shim.c` `S1Arr`
+//! offsets (`meta:-8`, `len:+0`, `data:+16`, `(meta & 16392) == 16384`). Skips `@cryptosafe` verbatim and
+//! fails closed on mutation/aliasing, `elem_rc != 0`, non-provably-in-bounds indices, or `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_propagate_secret, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_fn};
+import stage1_driver.ir_opt_flat_arr_hoist_helpers.{flat_arr_hoist_strip_and_guarded_checked};
+import stage1_driver.ir_opt_flat_arr_raw_ptr.{optimize_flat_arr_raw_ptr_fn};
+import stage1_driver.ir_opt_int_licm_analysis.{int_licm_is_inv0};
+import stage1_driver.ir_opt_int_range.{optimize_int_checks_fn_at};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    ir_compact,
+    licm_apply_hoist,
+    licm_build_bmap,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+};
+import stage1_driver.ir_opt_phi_simplify.{optimize_phi_simplify_fn};
+import stage1_driver.ir_opt_raw_farr_hoist.{optimize_raw_farr_hoist_fn_abi};
+import stage1_driver.ir_opt_raw_farr_hoist_helpers.{raw_farr_abi_s1_arr};
+import stage1_driver.ir_opt_sccp.{optimize_sccp_fn};
+import stage1_driver.ir_opt_v12_i64_range_narrow.{run_ir_opt_v12_i64_range_narrow_with_stats};
+import stage1_driver.lower_frames.{ExtPool};
+
+local RO_GETS = ["s1_arr_get", "s1_farr_get", "s1_arr_get_unchecked", "s1_farr_get_unchecked"];
+
+local RO_AUX = ["s1_arr_get_checked", "s1_arr_len", "s1_rc_dup", "s1_int_dup", "s1_f64_from_bits"];
+
+local RC_PFX = ["s1_str_", "s1_arr_", "s1_map_", "s1_set_", "s1_box_", "s1_bytes_", "s1_any_"];
+
+local INT_RD_PFX = ["s1_int_add", "s1_int_sub", "s1_int_mul", "s1_int_cmp", "s1_int_div", "s1_int_mod"];
+
+/// Summary counters returned by [optimize_flat_arr_hoist_fn] and [optimize_flat_arr_hoist_workspace].
+struct FlatArrHoistStats {
+    loops_hoisted: int,
+    gets_replaced: int,
+    raw_ptr_loops: int,
+    i64_ops_narrowed: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(lh: int, gr: int, rp: int, nw: int, sk: int) -> FlatArrHoistStats = FlatArrHoistStats(
+    loops_hoisted: lh,
+    gets_replaced: gr,
+    raw_ptr_loops: rp,
+    i64_ops_narrowed: nw,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [FlatArrHoistStats] record.
+flat_arr_hoist_stats_zero() -> FlatArrHoistStats = mk_st(0, 0, 0, 0, 0);
+
+local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local a0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local a1(f: IrFunc, i: int) -> int = gi(f.a1, i, 0);
+
+local a2(f: IrFunc, i: int) -> int = gi(f.a2, i, 0);
+
+local im(f: IrFunc, i: int) -> int = gi(f.imm, i, 0);
+
+local ext_nm(ex: [Utf8String], fc: int, s: int) -> Utf8String = if s >= fc && s - fc < ex.len {
+    ex[s - fc]
+} else { "" };
+
+// --- Pre-pass 0 & Stage 1: Header `arr.len` LICM + fail-closed `S1Arr` direct `s1_arr_get*` hoist ---
+
+local arr_ro_lp(
+    f: IrFunc,
+    d: DomTree,
+    m: ([int], [int], [int]),
+    pa: (int, int),
+    fc: int,
+    ex: [Utf8String],
+) -> bool {
+    (vb, tnt, lp) = m;
+    (pre, arr) = pa;
+    int_licm_is_inv0(d, vb, pre, lp, arr)
+        && gi(f.secret, arr, 0) == 0
+        && gi(tnt, arr, 0) == 0
+        && loop i {
+            initial .ok = true;
+            while i < f.ops.len && ok;
+            if gi(lp, gi(vb, i, -1), 0) != 0 {
+                (o, u0, u1, u2) = (op(f, i), a0(f, i), a1(f, i), a2(f, i));
+                if o == IR[#store_i64] || o == IR[#store_f64] || o == IR[#call_indirect] || o == IR[#wipe] {
+                    ok' = false;
+                } else if ir_uses_call_args(o) {
+                    nm = if o == IR[#call] || o == IR[#call_word] then ext_nm(ex, fc, u0) else "";
+                    w = im(f, i);
+                    ro = o == IR[#call] && (w == IR_INT_RC_GUARD || w == IR_RC_DUP_INLINE)
+                        || RO_GETS.contains(nm)
+                        || RO_AUX.contains(nm)
+                        || nm == "s1_f64_to_bits";
+                    ok' = ro
+                        || loop a {
+                            initial .ca = true;
+                            while a < u2 && ca;
+                            ca' = gi(f.call_args, u1 + a, -1) != arr;
+                        }.ca;
+                };
+            };
+        }.ok
+}
+
+local hoist_hdr_arr_lens(f0: IrFunc, fc: int, ex: [Utf8String]) -> IrFunc = if f0.num_blocks < 3 { f0 } else {
+    match ir_build_dom_tree(f0) {
+        #invalidIr -> f0,
+        dom -> {
+            (vb, e, tnt) = (licm_build_bmap(f0), licm_build_edges(f0), ir_propagate_secret(f0));
+            loop h {
+                initial .cur = f0;
+                initial .hit = false;
+                while h < f0.num_blocks && !hit;
+                (inl, hb) = if h > 0 && gi(dom.tin, h, 0) > 0 then licm_collect_nat_loop(
+                    f0.num_blocks,
+                    dom,
+                    e,
+                    h,
+                ) else ([], false);
+                pre = if hb then licm_find_preheader(f0, dom, e, h, inl, true) else -1;
+                if pre >= 0 {
+                    (hs, hl) = (gi(f0.block_start, h, 0), gi(f0.block_len, h, 0));
+                    mk = loop k {
+                        initial .m = fill_ints(f0.ops.len, 0);
+                        initial .cnt = 0;
+                        while k < hl;
+                        (idx, o) = (hs + k, op(f0, hs + k));
+                        arr = if o == IR[#load_i64] && gi(f0.imm, idx, -1) == 0 { a0(f0, idx) } else if o
+                            == IR[#call]
+                            && a2(f0, idx) == 1
+                            && ext_nm(ex, fc, a0(f0, idx)) == "s1_arr_len" {
+                            gi(f0.call_args, a1(f0, idx), -1)
+                        } else { -1 };
+                        if arr >= 0
+                            && gi(f0.secret, idx, 0) == 0
+                            && gi(tnt, idx, 0) == 0
+                            && arr_ro_lp(f0, dom, (vb, tnt, inl), (pre, arr), fc, ex) {
+                            (m', cnt') = (si(m, idx, 1), cnt + 1);
+                        };
+                    };
+                    cand = if mk.cnt > 0 then licm_apply_hoist(f0, pre, mk.m) else f0;
+                    if mk.cnt > 0 && ir_validate(cand) is [int] {
+                        (cur', hit') = (cand, true);
+                    };
+                };
+            }.cur
+        },
+    }
+};
+
+local is_int_drop_of(f: IrFunc, i: int, fc: int, ex: [Utf8String], vv: int) -> bool = op(f, i) == IR[#call]
+    && a2(f, i) == 1
+    && (im(f, i) == IR_INT_RC_GUARD || im(f, i) == 0)
+    && gi(f.call_args, a1(f, i), -1) == vv
+    && ext_nm(ex, fc, a0(f, i)) == "s1_int_drop";
+
+local uses_v(f: IrFunc, i: int, vv: int) -> bool {
+    (o, u0, u1, u2) = (op(f, i), a0(f, i), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    ir_uses_a0(o) && u0 == vv
+        || ir_uses_a1(o) && u1 == vv
+        || ir_uses_a2(o) && u2 == vv
+        || (ir_uses_call_args(o) || o == IR[#jmp])
+            && loop k {
+                initial .h = false;
+                while k < u2 && !h;
+                h' = gi(if o == IR[#jmp] then f.phi_srcs else f.call_args, u1 + k, -1) == vv;
+            }.h
+}
+
+/// Returns `true` iff [vv] is strictly read by same-block pure non-owning int ops before at most one matching
+/// same-block `s1_int_drop(vv)` (making borrowed `load_i64` + drop elision BigInt RC-safe).
+local borrowed_int_get_ok(f: IrFunc, vb: [int], fc: int, ex: [Utf8String], vv: int) -> bool {
+    b = if vv >= 0 then gi(vb, vv, -1) else -1;
+    b >= 0
+        && {
+            st = loop u {
+                initial .s = (true, 0, -1, -1);
+                while u < f.ops.len && s[0];
+                if uses_v(f, u, vv) {
+                    (ok, dc, di, mu) = s;
+                    if gi(vb, u, -1) != b || u <= vv {
+                        s' = (false, dc, di, mu);
+                    } else if is_int_drop_of(f, u, fc, ex, vv) {
+                        s' = (dc == 0, dc + 1, u, mu);
+                    } else {
+                        o = op(f, u);
+                        nm = if o == IR[#call] then ext_nm(ex, fc, a0(f, u)) else "";
+                        rd = o >= IR[#add] && o <= IR[#cmp]
+                            || o == IR[#i2f]
+                            || o == IR[#f64_from_bits]
+                            || o >= IR[#popcnt] && o <= IR[#tzcnt]
+                            || o == IR[#call] && INT_RD_PFX.any(p -> nm.starts_with(p));
+                        s' = if rd then (ok, dc, di, max(mu, u)) else (false, dc, di, mu);
+                    };
+                };
+            }.s;
+            st[0] && (st[1] == 0 || st[1] == 1 && st[3] < st[2])
+        }
+}
+
+local is_fast_arr_load(f: IrFunc, vb: [int], v: int) -> bool = v >= 0
+    && op(f, v) == IR[#load_i64]
+    && gi(f.imm, v, -1) == 0
+    && {
+        (b, ea) = (gi(vb, v, -1), a0(f, v));
+        sh = if ea >= 0 && op(f, ea) == IR[#add] && gi(vb, ea, -1) == b then gi(f.a1, ea, -1) else -1;
+        c3 = if sh >= 0 && op(f, sh) == IR[#shl] && gi(vb, sh, -1) == b then gi(f.a1, sh, -1) else -1;
+        c3 >= 0 && op(f, c3) == IR[#const_i64] && gi(f.imm, c3, -1) == 3
+    };
+
+/// Removes orphaned same-block `s1_int_drop(lv)` calls in newly hoisted fast loops where `s1_arr_get*` became
+/// a borrowed raw `load_i64`; fails closed if any unmatched raw-load drop cannot be elided cleanly.
+local elide_fast_load_int_drops(f: IrFunc, fc: int, ex: [Utf8String]) -> (IrFunc, bool) {
+    n = f.ops.len;
+    dups = loop i {
+        initial .m = fill_ints(n, 0);
+        initial .hd = false;
+        while i < n;
+        if op(f, i) == IR[#call] && a2(f, i) == 1 {
+            (nm, v) = (ext_nm(ex, fc, a0(f, i)), gi(f.call_args, a1(f, i), -1));
+            (m', hd') = (if nm == "s1_int_dup" && v >= 0 then si(m, v, 1) else m, hd || nm == "s1_int_drop");
+        };
+    };
+    if !dups.hd { (f, true) } else {
+        vb = licm_build_bmap(f);
+        mk = loop i {
+            initial .dd = fill_ints(n, 0);
+            initial .cnt = 0;
+            initial .ok = true;
+            while i < n && ok;
+            v = if op(f, i) == IR[#call] && a2(f, i) == 1 then gi(f.call_args, a1(f, i), -1) else -1;
+            if v >= 0
+                && is_int_drop_of(f, i, fc, ex, v)
+                && is_fast_arr_load(f, vb, v)
+                && gi(dups.m, v, 0) == 0 {
+                if gi(vb, i, -1) == gi(vb, v, -1) && i > v && borrowed_int_get_ok(f, vb, fc, ex, v) {
+                    (dd', cnt') = (si(dd, i, 1), cnt + 1);
+                } else {
+                    ok' = false;
+                };
+            };
+        };
+        if !mk.ok { (f, false) } else if mk.cnt == 0 { (f, true) } else {
+            cand = ir_compact(f, mk.dd, fill_ints(n, -1));
+            if ir_validate(cand) is [int] then (cand, true) else (f, false)
+        }
+    }
+}
+
+local scan_rc_marks(f: IrFunc, fc: int, ex: [Utf8String]) -> (bool, [int], [int], [int]) {
+    n = f.ops.len;
+    sc = loop i {
+        initial .bi = false;
+        initial .rc = fill_ints(n, 0);
+        initial .fb = fill_ints(n, -1);
+        initial .wh = fill_ints(n, -1);
+        while i < n;
+        (o, u0, u1, u2, w) = (op(f, i), a0(f, i), a1(f, i), a2(f, i), im(f, i));
+        nm = if o == IR[#call] || o == IR[#call_word] || o == IR[#tail_call] then ext_nm(ex, fc, u0) else "";
+        bi' = bi
+            || w == IR_INT_CHECKED && (o >= IR[#add] && o <= IR[#shr] || o == IR[#cmp])
+            || nm.starts_with("s1_int_");
+        fb' = if o == IR[#f64_from_bits] && u0 >= 0 then si(fb, u0, i) else fb;
+        wh' = if o == IR[#word_hi] && u0 >= 0 then si(wh, u0, i) else wh;
+        arc = o == IR[#call]
+            && (w == IR_RC_DUP_INLINE || w == IR_RC_DROP_INLINE || nm == "s1_rc_dup" || nm == "s1_rc_drop");
+        if arc && u2 > 0 {
+            rc' = loop a {
+                initial .m = rc;
+                while a < u2;
+                v = gi(f.call_args, u1 + a, -1);
+                m' = if v >= 0 then si(m, v, 1) else m;
+            }.m;
+        } else if (o == IR[#call] || o == IR[#call_word]) && u2 > 0 && RC_PFX.any(p -> nm.starts_with(p)) {
+            v0 = gi(f.call_args, u1, -1);
+            rc' = if v0 >= 0 then si(rc, v0, 1) else rc;
+        };
+    };
+    rcp = loop _p {
+        initial .m = sc.rc;
+        while _p < 3;
+        m' = loop k {
+            initial .mm = m;
+            while k < f.phi_dsts.len;
+            (pd, ps) = (gi(f.phi_dsts, k, -1), gi(f.phi_srcs, k, -1));
+            mm' = if pd >= 0 && ps >= 0 && gi(mm, pd, 0) != 0 then si(mm, ps, 1) else mm;
+        }.mm;
+    }.m;
+    (sc.bi, rcp, sc.fb, sc.wh)
+}
+
+local direct_gets_safe(f: IrFunc, fc: int, ex: [Utf8String]) -> bool {
+    vb = licm_build_bmap(f);
+    (bi, rcp, fb, wh) = scan_rc_marks(f, fc, ex);
+    ck = loop i {
+        initial .hg = false;
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        (o, u0, u1, u2) = (op(f, i), a0(f, i), a1(f, i), a2(f, i));
+        nm = if o == IR[#call] || o == IR[#call_word] then ext_nm(ex, fc, u0) else "";
+        if o == IR[#call] && RO_GETS.contains(nm) && u2 == 2
+            || o == IR[#call_word] && nm == "s1_arr_get_checked" && u2 == 3 {
+            hg' = true;
+            (av, vv) = (gi(f.call_args, u1, -1), if o == IR[#call_word] then gi(wh, i, -1) else i);
+            f64 = o == IR[#call] && gi(f.types, i, 0) == TY[#f64] || vv >= 0 && gi(fb, vv, -1) >= 0;
+            anm = if av >= 0 && op(f, av) == IR[#call] && a2(f, av) >= 3 then ext_nm(
+                ex,
+                fc,
+                a0(f, av),
+            ) else "";
+            ev = if anm == "s1_arr_from_words_rc" || anm == "s1_arr_repeat_rc" then gi(
+                f.call_args,
+                a1(f, av) + 2,
+                -1,
+            ) else -2;
+            rc_al = ev != -2 && !(ev >= 0 && op(f, ev) == IR[#const_i64] && gi(f.imm, ev, -1) == 0);
+            ok' = av >= 0
+                && op(f, av) != IR[#rodata_addr]
+                && !rc_al
+                && !(vv >= 0 && gi(rcp, vv, 0) != 0)
+                && (!bi || f64 || borrowed_int_get_ok(f, vb, fc, ex, vv));
+        };
+    };
+    ck.hg && ck.ok
+}
+
+// --- Stage 3: Unboxed `i64` interval narrowing (`s1_int_*` + `IR[#and]`-flattened `IR_INT_CHECKED`) ---
+
+local narrow_s1_int_calls(f0: IrFunc, exts: ExtPool, fc: int) -> (IrFunc, int) {
+    ex = exts.names;
+    has_ic = loop i {
+        initial .h = false;
+        while i < f0.ops.len && !h;
+        if op(f0, i) == IR[#call] {
+            nm = ext_nm(ex, fc, a0(f0, i));
+            h' = INT_RD_PFX.slice(0, 4).any(p -> nm.starts_with(p));
+        };
+    }.h;
+    if !has_ic { (f0, 0) } else {
+        pex = if fc == 0 then ex else for _ in 0..<fc { "" } ++ ex;
+        (f1, vs) = run_ir_opt_v12_i64_range_narrow_with_stats(f0, pex);
+        n1 = vs.rewritten_add + vs.rewritten_sub + vs.rewritten_mul + vs.rewritten_cmp;
+        if n1 == 0 then (f0, 0) else (optimize_int_checks_fn_at(f1, exts, fc)[0], n1)
+    }
+}
+
+/// Runs Beyond-Perceus flat-array pointer/length hoisting, affine BCE versioning, and unboxed `i64` interval
+/// range-narrowing on [f0].
+optimize_flat_arr_hoist_fn(f0: IrFunc, exts: ExtPool, fc: int) -> (
+    IrFunc,
+    FlatArrHoistStats,
+) = if f0.cryptosafe { (f0, mk_st(0, 0, 0, 0, 1)) } else if f0.ops.len == 0 {
+    (f0, flat_arr_hoist_stats_zero())
+} else {
+    (fn0, nw0) = narrow_s1_int_calls(f0, exts, fc);
+    (f1, lh, gr) = if direct_gets_safe(fn0, fc, exts.names) {
+        abi = raw_farr_abi_s1_arr() with { flat_len_thresh = 0 };
+        (fo, dst) = optimize_raw_farr_hoist_fn_abi(
+            hoist_hdr_arr_lens(fn0, fc, exts.names),
+            fc,
+            exts.names,
+            abi,
+        );
+        if dst.loops_hoisted > 0 {
+            (fc1, ok_el) = elide_fast_load_int_drops(fo, fc, exts.names);
+            if ok_el then (fc1, dst.loops_hoisted, dst.gets_replaced_i64 + dst.gets_replaced_f64) else (
+                fn0,
+                0,
+                0,
+            )
+        } else { (fo, 0, 0) }
+    } else { (fn0, 0, 0) };
+    (f2, rst) = optimize_flat_arr_raw_ptr_fn(f1);
+    (f3, nw1) = if lh > 0 || rst.loops_versioned > 0 {
+        c3 = optimize_cfg_simplify_fn(optimize_sccp_fn(optimize_phi_simplify_fn(f2)[0])[0])[0];
+        fb = if ir_validate(c3) is [int] then c3 else f2;
+        (fa, na) = flat_arr_hoist_strip_and_guarded_checked(fb);
+        (fc2, ist) = optimize_int_checks_fn_at(fa, exts, fc);
+        (fc2, na + ist.checks_stripped)
+    } else { (f2, 0) };
+    (f3, mk_st(lh, gr, rst.loops_versioned, nw0 + nw1, 0))
+};
+
+/// Runs [optimize_flat_arr_hoist_fn] across every function in [irs], accumulating [FlatArrHoistStats].
+optimize_flat_arr_hoist_workspace(irs: [IrFunc], exts: ExtPool, fc: int) -> ([IrFunc], FlatArrHoistStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .s = flat_arr_hoist_stats_zero();
+        while i < irs.len;
+        (fo, d) = optimize_flat_arr_hoist_fn(irs[i], exts, fc);
+        out' = out.push(fo);
+        s' = mk_st(
+            s.loops_hoisted + d.loops_hoisted,
+            s.gets_replaced + d.gets_replaced,
+            s.raw_ptr_loops + d.raw_ptr_loops,
+            s.i64_ops_narrowed + d.i64_ops_narrowed,
+            s.fns_skipped_cryptosafe + d.fns_skipped_cryptosafe,
+        );
+    };
+    (r.out, r.s)
+}
