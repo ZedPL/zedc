@@ -1,0 +1,487 @@
+//! Live dynamic-library backend loader, `ZedRtContextV1` handshake, orthogonal `(be, os)` session management,
+//! and live `--list-backends` inventory for `zedc-cross` (`zed/selfhost/zedc_full/cross_live_loader.zed`).
+//!
+//! Combines `zedc_full.cross_dynlib_dispatch` and `zedc_full.os_dynlib`:
+//! - Resolves active backend search dirs from `os_dynlib_self_exe_path()` + `--backend-dir` +
+//!   `$ZED_BACKEND_DIR` (`../lib64/zed/backends`, `../lib/zed/backends`, `./backends` — NEVER `bin/lib`),
+//! - Probes and `dlopen`s orthogonal `(libzed_be_<isa>.so, libzed_os_<os>.so | #none)` pairs on disk,
+//!   verifies `__zed_zabi_v1_manifest` and invokes `__zed_zabi_v1_init(os_rt_context_ptr())`, and cleanly
+//!   `dlclose`s handles with zero Perceus RC leaks,
+//! - Produces live `[loaded]` vs `[builtin]` (or `[failed]`) inventory for `zedc-cross --list-backends`.
+
+import zedc_full.cross_dynlib_dispatch.{
+    all_backend_lib_stems,
+    all_os_lib_stems,
+    format_dynlib_filename,
+    host_dynlib_ext,
+    resolve_dynlib_filenames,
+    resolve_target_dynlib_pair,
+    target_be_lib,
+    target_os_lib,
+};
+import zedc_full.host_only_dispatch.{HostProfile, host_expand_eq_tokens, host_profile_slug, host_slice};
+import zedc_full.os_dynlib.{
+    LoadedZabiDylib,
+    collect_backend_search_dirs,
+    join_backend_path,
+    os_backend_dir_env,
+    os_dynlib_self_exe_path,
+    os_load_zabi_v1_dylib,
+    os_path_exists,
+    os_unload_zabi_v1_dylib,
+    os_zabi_call_backend_v1_str,
+};
+import zedc_full.target_types.{
+    FullTarget,
+    all_full_targets,
+    format_target_dispatch_error,
+    parse_full_target,
+    target_descriptor,
+    target_slug,
+};
+
+/// Live load status of a single `libzed_{be,os}_*` backend or OS library.
+type LiveBackendStatus = #liveLoaded | #liveBuiltin | #liveFailed;
+
+/// Result of probing and verifying a single `libzed_{be,os}_*` shared library.
+struct LiveDylibProbe {
+    stem: Utf8String,
+    filename: Utf8String,
+    is_os: bool,
+    status: LiveBackendStatus,
+    resolved_path: Utf8String,
+    manifest: Utf8String,
+    error_msg: Utf8String,
+}
+
+/// Complete live inventory of all 8 ISA backend libraries and 4 OS libraries.
+struct LiveBackendInventory {
+    host: HostProfile,
+    search_dirs: [Utf8String],
+    be_probes: [LiveDylibProbe],
+    os_probes: [LiveDylibProbe],
+}
+
+/// Live opened ZABI v1 orthogonal `(be, os)` dynlib handles for one compilation invocation.
+struct LiveTargetSession {
+    target: FullTarget,
+    slug: Utf8String,
+    be_probe: LiveDylibProbe,
+    os_probe: LiveDylibProbe | #none,
+    be_lib: LoadedZabiDylib | #none,
+    os_lib: LoadedZabiDylib | #none,
+}
+
+/// Result of probing, initializing, verifying, and cleanly closing a target's orthogonal dynlib pair.
+struct LiveTargetPairReport {
+    target: FullTarget,
+    slug: Utf8String,
+    search_dirs: [Utf8String],
+    be_probe: LiveDylibProbe,
+    os_probe: LiveDylibProbe | #none,
+}
+
+/// Parsed `--target` extraction result for `zedc-cross check --target <slug> ...`.
+struct CheckTargetExtract { target: FullTarget, stripped_argv: [Utf8String] }
+
+local mk_probe(
+    stem: Utf8String,
+    filename: Utf8String,
+    is_os: bool,
+    status: LiveBackendStatus,
+    resolved_path: Utf8String,
+    manifest: Utf8String,
+    error_msg: Utf8String,
+) -> LiveDylibProbe = LiveDylibProbe(
+    stem:,
+    filename:,
+    is_os:,
+    status:,
+    resolved_path:,
+    manifest:,
+    error_msg:,
+);
+
+/// Resolves the running executable path via `os_dynlib_self_exe_path()`, falling back to [argv0].
+resolve_live_exe_path(argv0: Utf8String) -> Utf8String {
+    self_p = os_dynlib_self_exe_path();
+    if self_p != "" then self_p else argv0
+}
+
+/// Computes canonical deduplicated backend search directories from explicit `--backend-dir` [cli_dir],
+/// `$ZED_BACKEND_DIR` [env_dir], and executable path [exe_path] (`../lib64/zed/backends`,
+/// `../lib/zed/backends`, `./backends`, NEVER `bin/lib`).
+resolve_live_search_dirs(
+    cli_dir: Utf8String,
+    env_dir: Utf8String,
+    exe_path: Utf8String,
+) -> [Utf8String] = collect_backend_search_dirs(cli_dir, env_dir, exe_path);
+
+/// Computes active live backend search directories using `os_dynlib_self_exe_path()` and
+/// `os_backend_dir_env()`.
+resolve_active_search_dirs(cli_dir: Utf8String, argv0: Utf8String) -> [Utf8String] = resolve_live_search_dirs(
+    cli_dir,
+    os_backend_dir_env(),
+    resolve_live_exe_path(argv0),
+);
+
+/// Pure testable candidate lookup returning the first existing path for [filename] across [search_dirs], or
+/// `""` when absent on disk.
+find_existing_dylib_in_dirs(
+    search_dirs: [Utf8String],
+    filename: Utf8String,
+    exists_fn: Utf8String -> bool,
+) -> Utf8String = if filename == "" { "" } else {
+    loop i {
+        initial .found = "";
+        while i < search_dirs.len && found == "";
+        cand = join_backend_path(search_dirs[i], filename);
+        if exists_fn(cand) {
+            found' = cand;
+        };
+    }.found
+};
+
+local unload_opt_dylib(lib_opt: LoadedZabiDylib | #none) -> #ok | #err(Utf8String) = match lib_opt {
+    #none -> #ok,
+    lib -> os_unload_zabi_v1_dylib(lib),
+};
+
+local close_opt_dylib_quiet(lib_opt: LoadedZabiDylib | #none) -> () = match unload_opt_dylib(lib_opt) {
+    #ok -> (),
+    #err(_) -> (),
+};
+
+/// Opens and verifies a single ZABI v1 dynlib on disk if present in [search_dirs], verifying
+/// `__zed_zabi_v1_manifest` and invoking `__zed_zabi_v1_init(os_rt_context_ptr())`.
+open_and_verify_single_dylib(
+    stem: Utf8String,
+    filename: Utf8String,
+    is_os: bool,
+    search_dirs: [Utf8String],
+) -> (LiveDylibProbe, LoadedZabiDylib | #none) {
+    hit = find_existing_dylib_in_dirs(search_dirs, filename, os_path_exists);
+    if hit == "" { (mk_probe(stem, filename, is_os, #liveBuiltin, "", "", ""), #none) } else {
+        match os_load_zabi_v1_dylib(hit) {
+            #err(e) -> (mk_probe(stem, filename, is_os, #liveFailed, hit, "", e), #none),
+            #ok(lib) -> {
+                man = os_zabi_call_backend_v1_str(lib.manifest_fn, "query");
+                if man == "" {
+                    _ = close_opt_dylib_quiet(lib);
+                    err = "__zed_zabi_v1_manifest returned empty manifest";
+                    (mk_probe(stem, filename, is_os, #liveFailed, hit, "", err), #none)
+                } else { (mk_probe(stem, filename, is_os, #liveLoaded, hit, man, ""), lib) }
+            },
+        }
+    }
+}
+
+/// Probes, `dlopen`s, initializes (`__zed_zabi_v1_init(os_rt_context_ptr())`), verifies
+/// `__zed_zabi_v1_manifest`, and cleanly `dlclose`s a single `libzed_{be,os}_*` dynlib if present on disk.
+probe_and_verify_zabi_dylib(
+    stem: Utf8String,
+    filename: Utf8String,
+    is_os: bool,
+    search_dirs: [Utf8String],
+) -> LiveDylibProbe {
+    (probe, lib_opt) = open_and_verify_single_dylib(stem, filename, is_os, search_dirs);
+    match unload_opt_dylib(lib_opt) {
+        #ok -> probe,
+        #err(ce) -> probe with { status = #liveFailed, error_msg = ce },
+    }
+}
+
+/// Opens and initializes the orthogonal `(libzed_be_<isa>.so, libzed_os_<os>.so | #none)` pair for [target]
+/// when present on disk, failing closed (and closing any opened handle) on any verification or init error.
+open_live_target_session(
+    target: FullTarget,
+    host: HostProfile,
+    exe_path: Utf8String,
+    cli_dir: Utf8String,
+    env_dir: Utf8String,
+) -> #ok(LiveTargetSession) | #err(Utf8String) {
+    dirs = resolve_live_search_dirs(cli_dir, env_dir, exe_path);
+    slug = target_slug(target);
+    files = resolve_dynlib_filenames(target, host);
+    (be_probe, be_lib) = open_and_verify_single_dylib(target_be_lib(target), files.be_file, false, dirs);
+    if be_probe.status is #liveFailed {
+        #err("failed loading ZABI v1 backend `" ++ be_probe.resolved_path ++ "`: " ++ be_probe.error_msg)
+    } else {
+        match target_os_lib(target) {
+            #none -> #ok(
+                LiveTargetSession(target:, slug:, be_probe:, os_probe: #none, be_lib:, os_lib: #none),
+            ),
+            os_stem -> match files.os_file {
+                #none -> #ok(
+                    LiveTargetSession(target:, slug:, be_probe:, os_probe: #none, be_lib:, os_lib: #none),
+                ),
+                os_file -> {
+                    (os_probe, os_lib) = open_and_verify_single_dylib(os_stem, os_file, true, dirs);
+                    if os_probe.status is #liveFailed {
+                        _ = close_opt_dylib_quiet(be_lib);
+                        #err(
+                            "failed loading ZABI v1 OS library `"
+                                ++ os_probe.resolved_path
+                                ++ "`: "
+                                ++ os_probe.error_msg,
+                        )
+                    } else { #ok(LiveTargetSession(target:, slug:, be_probe:, os_probe:, be_lib:, os_lib:)) }
+                },
+            },
+        }
+    }
+}
+
+/// Cleanly `dlclose`s all loaded ZABI v1 handles owned by [sess] (always attempting both handles).
+close_live_target_session(sess: LiveTargetSession) -> #ok | #err(Utf8String) {
+    r_os = unload_opt_dylib(sess.os_lib);
+    r_be = unload_opt_dylib(sess.be_lib);
+    match r_os { #err(e) -> #err(e), #ok -> r_be }
+}
+
+/// Probes, loads, verifies, and cleanly closes the orthogonal `(be, os)` dynlib pair for [target].
+probe_target_dynlib_pair_live(
+    target: FullTarget,
+    host: HostProfile,
+    exe_path: Utf8String,
+    cli_dir: Utf8String,
+    env_dir: Utf8String,
+) -> #ok(LiveTargetPairReport) | #err(Utf8String) {
+    dirs = resolve_live_search_dirs(cli_dir, env_dir, exe_path);
+    match open_live_target_session(target, host, exe_path, cli_dir, env_dir) {
+        #err(e) -> #err(e),
+        #ok(sess) -> {
+            rep = LiveTargetPairReport(
+                target: sess.target,
+                slug: sess.slug,
+                search_dirs: dirs,
+                be_probe: sess.be_probe,
+                os_probe: sess.os_probe,
+            );
+            match close_live_target_session(sess) { #err(ce) -> #err(ce), #ok -> #ok(rep) }
+        },
+    }
+}
+
+local probe_stem_list(
+    stems: [Utf8String],
+    host: HostProfile,
+    is_os: bool,
+    search_dirs: [Utf8String],
+) -> [LiveDylibProbe] = loop i {
+    initial .out: [LiveDylibProbe] = [];
+    while i < stems.len;
+    stem = stems[i];
+    out' = out.push(
+        probe_and_verify_zabi_dylib(stem, format_dynlib_filename(stem, host), is_os, search_dirs),
+    );
+}.out;
+
+/// Builds the complete live [LiveBackendInventory] across all 8 `libzed_be_*` and 4 `libzed_os_*` libraries.
+probe_all_live_backends(
+    host: HostProfile,
+    search_dirs: [Utf8String],
+) -> LiveBackendInventory = LiveBackendInventory(
+    host:,
+    search_dirs:,
+    be_probes: probe_stem_list(all_backend_lib_stems(), host, false, search_dirs),
+    os_probes: probe_stem_list(all_os_lib_stems(), host, true, search_dirs),
+);
+
+/// Returns the human-readable status tag (`[loaded]`, `[builtin]`, or `[failed]`).
+live_status_tag(st: LiveBackendStatus) -> Utf8String = match st {
+    #liveLoaded -> "[loaded]",
+    #liveBuiltin -> "[builtin]",
+    #liveFailed -> "[failed]",
+};
+
+/// Returns the canonical JSON status string (`loaded`, `builtin`, or `failed`).
+live_status_json_name(st: LiveBackendStatus) -> Utf8String = match st {
+    #liveLoaded -> "loaded",
+    #liveBuiltin -> "builtin",
+    #liveFailed -> "failed",
+};
+
+/// Finds a probed library entry by canonical [stem], or `#none` when absent.
+find_probe_by_stem(probes: [LiveDylibProbe], stem: Utf8String) -> LiveDylibProbe | #none = loop i {
+    initial .hit: LiveDylibProbe | #none = #none;
+    while i < probes.len && hit is #none;
+    if probes[i].stem == stem {
+        hit' = probes[i];
+    };
+}.hit;
+
+/// Counts how many entries in [probes] achieved `#liveLoaded` status.
+count_loaded_probes(probes: [LiveDylibProbe]) -> int = loop i {
+    initial .n = 0;
+    while i < probes.len;
+    if probes[i].status is #liveLoaded {
+        n' = n + 1;
+    };
+}.n;
+
+local cll_json_q(s: Utf8String) -> Utf8String {
+    body = loop i {
+        initial .out = "";
+        while i < s.byte_len;
+        b = s.byte_at(i);
+        ch = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
+            "\\r"
+        } else if b == 9 { "\\t" } else { host_slice(s, i, i + 1) };
+        out' = out ++ ch;
+    }.out;
+    "\"" ++ body ++ "\""
+}
+
+local cll_json_opt(s: Utf8String) -> Utf8String = if s == "" then "null" else cll_json_q(s);
+
+local cll_json_str_arr(xs: [Utf8String]) -> Utf8String = "["
+    ++ loop i {
+        initial .acc = "";
+        while i < xs.len;
+        q = cll_json_q(xs[i]);
+        acc' = if i == 0 then q else acc ++ "," ++ q;
+    }.acc
+    ++ "]";
+
+local format_dir_bullets(xs: [Utf8String]) -> Utf8String = if xs.len == 0 { "  (none)\n" } else {
+    loop i {
+        initial .acc = "";
+        while i < xs.len;
+        acc' = acc ++ "  - " ++ xs[i] ++ "\n";
+    }.acc
+};
+
+local format_probe_text_line(p: LiveDylibProbe) -> Utf8String {
+    head = "  - " ++ p.filename ++ "\t" ++ live_status_tag(p.status) ++ "\t";
+    match p.status {
+        #liveLoaded -> head ++ p.resolved_path ++ "\t(" ++ p.manifest ++ ")\n",
+        #liveBuiltin -> head ++ "builtin\n",
+        #liveFailed -> head ++ p.resolved_path ++ "\t(" ++ p.error_msg ++ ")\n",
+    }
+}
+
+local format_probe_json_obj(p: LiveDylibProbe) -> Utf8String {
+    p1 = "{\"stem\":" ++ cll_json_q(p.stem) ++ ",\"file\":" ++ cll_json_q(p.filename);
+    p2 = ",\"status\":" ++ cll_json_q(live_status_json_name(p.status));
+    p3 = ",\"path\":" ++ cll_json_opt(p.resolved_path) ++ ",\"manifest\":" ++ cll_json_opt(p.manifest);
+    p1 ++ p2 ++ p3 ++ ",\"error\":" ++ cll_json_opt(p.error_msg) ++ "}"
+}
+
+local render_probe_list(probes: [LiveDylibProbe], json_mode: bool) -> Utf8String = loop i {
+    initial .acc = "";
+    while i < probes.len;
+    row = if json_mode then format_probe_json_obj(probes[i]) else format_probe_text_line(probes[i]);
+    acc' = if json_mode && i > 0 then acc ++ "," ++ row else acc ++ row;
+}.acc;
+
+local render_live_target_row(inv: LiveBackendInventory, t: FullTarget, json_mode: bool) -> Utf8String {
+    d = target_descriptor(t);
+    pair = resolve_target_dynlib_pair(t);
+    files = resolve_dynlib_filenames(t, inv.host);
+    be_p = find_probe_by_stem(inv.be_probes, pair.be_lib);
+    be_st: LiveBackendStatus = match be_p { #none -> #liveBuiltin, p -> p.status };
+    be_path = match be_p { #none -> "", p -> p.resolved_path };
+    be_st_s = live_status_json_name(be_st);
+    os_p: LiveDylibProbe | #none = match pair.os_lib {
+        #none -> #none,
+        s -> find_probe_by_stem(inv.os_probes, s),
+    };
+    if !json_mode {
+        os_txt = match files.os_file {
+            #none -> "none",
+            of -> of ++ live_status_tag(match os_p { #none -> #liveBuiltin, p -> p.status }),
+        };
+        be_col = files.be_file ++ live_status_tag(be_st);
+        av = if d.available then "available" else "unavailable";
+        d.slug ++ "\t" ++ be_col ++ "\t" ++ os_txt ++ "\t" ++ d.container ++ "\t" ++ av ++ "\n"
+    } else {
+        os_lib_js = match pair.os_lib { #none -> "null", s -> cll_json_q(s) };
+        os_file_js = match files.os_file { #none -> "null", f -> cll_json_q(f) };
+        os_st_js = match pair.os_lib {
+            #none -> "null",
+            _ -> cll_json_q(live_status_json_name(match os_p { #none -> #liveBuiltin, p -> p.status })),
+        };
+        os_path_js = match os_p { #none -> "null", p -> cll_json_opt(p.resolved_path) };
+        av_js = if d.available then "true" else "false";
+        r1 = "{\"slug\":" ++ cll_json_q(d.slug) ++ ",\"be_lib\":" ++ cll_json_q(pair.be_lib);
+        r2 = ",\"os_lib\":" ++ os_lib_js ++ ",\"be_file\":" ++ cll_json_q(files.be_file);
+        r3 = ",\"os_file\":" ++ os_file_js ++ ",\"be_status\":" ++ cll_json_q(be_st_s);
+        r4 = ",\"os_status\":" ++ os_st_js ++ ",\"be_path\":" ++ cll_json_opt(be_path);
+        r5 = ",\"os_path\":" ++ os_path_js ++ ",\"container\":" ++ cll_json_q(d.container);
+        r1 ++ r2 ++ r3 ++ r4 ++ r5 ++ ",\"available\":" ++ av_js ++ "}"
+    }
+}
+
+local render_live_target_rows(inv: LiveBackendInventory, json_mode: bool) -> Utf8String {
+    ts = all_full_targets();
+    loop i {
+        initial .acc = "";
+        while i < ts.len;
+        row = render_live_target_row(inv, ts[i], json_mode);
+        acc' = if json_mode && i > 0 then acc ++ "," ++ row else acc ++ row;
+    }.acc
+}
+
+/// Renders live `zedc-cross --list-backends [--json]` output showing each library's resolved path and
+/// `[loaded]` vs `[builtin]` (or `[failed]`) status.
+render_live_backends_inventory(inv: LiveBackendInventory, json_mode: bool) -> Utf8String {
+    be_rows = render_probe_list(inv.be_probes, json_mode);
+    os_rows = render_probe_list(inv.os_probes, json_mode);
+    t_rows = render_live_target_rows(inv, json_mode);
+    if json_mode {
+        h1 = "{\"schema\":\"zedc_cross.backends.v1\",\"mode\":\"cross-dynlib\",\"host\":";
+        h2 = cll_json_q(host_profile_slug(inv.host)) ++ ",\"dynlib_ext\":";
+        h3 = cll_json_q(host_dynlib_ext(inv.host)) ++ ",\"search_dirs\":";
+        h4 = cll_json_str_arr(inv.search_dirs) ++ ",\"be_libs\":[" ++ be_rows ++ "]";
+        h1 ++ h2 ++ h3 ++ h4 ++ ",\"os_libs\":[" ++ os_rows ++ "],\"targets\":[" ++ t_rows ++ "]}\n"
+    } else {
+        h = "zedc-cross backends (mode=cross-dynlib, host=" ++ host_profile_slug(inv.host);
+        s1 = h ++ ", ext=" ++ host_dynlib_ext(inv.host) ++ ")\nsearch_dirs:\n";
+        s2 = format_dir_bullets(inv.search_dirs) ++ "be_libs:\n" ++ be_rows ++ "os_libs:\n" ++ os_rows;
+        s1 ++ s2 ++ "targets:\n" ++ t_rows
+    }
+}
+
+/// Extracts optional `--target <slug>` from `zedc-cross check [...]`, returning `#none` when absent,
+/// `#ok(CheckTargetExtract)` with `--target` stripped when valid, or `#err(msg)` on invalid syntax/target.
+extract_check_target_flag(raw_argv: [Utf8String]) -> #none | #ok(CheckTargetExtract) | #err(Utf8String) {
+    args = host_expand_eq_tokens(raw_argv);
+    if args.len <= 1 || args[1] != "check" { #none } else {
+        st = loop {
+            initial .i: int[0..] = 0;
+            initial .seen = false;
+            initial .tgt: FullTarget = #x64LinuxElf;
+            initial .kept: [Utf8String] = [];
+            initial .in_tail = false;
+            initial .err = "";
+            while i < args.len && err == "";
+            tok = args[i];
+            if i < 2 || in_tail || tok != "--target" {
+                if i >= 2 && !in_tail && tok == "--" {
+                    in_tail' = true;
+                };
+                kept' = kept.push(tok);
+                i' = i + 1;
+            } else if i + 1 >= args.len {
+                err' = "error: missing target value after `--target`";
+            } else {
+                match parse_full_target(args[i + 1]) {
+                    #err(te) -> {
+                        err' = "error: " ++ format_target_dispatch_error(te);
+                    },
+                    #ok(t) -> if seen && t != tgt {
+                        err' = "error: conflicting duplicate `--target` flags";
+                    } else {
+                        seen' = true;
+                        tgt' = t;
+                        i' = i + 2;
+                    },
+                };
+            };
+        };
+        if st.err != "" { #err(st.err) } else if !st.seen { #none } else {
+            #ok(CheckTargetExtract(target: st.tgt, stripped_argv: st.kept))
+        }
+    }
+}
