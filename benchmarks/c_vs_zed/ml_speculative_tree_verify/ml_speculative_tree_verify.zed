@@ -1,0 +1,860 @@
+//! Speculative Decoding Draft Tree Verifier with Rejection Sampling & KV-Prefix Rewind (Pure Zed).
+//!
+//! Implements Medusa/Eagle-style multi-branch draft tree verification:
+//! - 16-node speculative draft tree (depth <= 4, branching 2-3) with ancestor attention mask
+//! - Target transformer layer (RMSNorm, Q/K/V/O, tree-masked multi-head attention over committed KV prefix +
+//!   tree ancestors, SwiGLU FFN, LM head softmax) in non-contracting IEEE-754 f64
+//! - Leviathan/SpecInfer tree rejection sampling with residual distribution recovery & bonus token
+//! - KV-cache prefix gather-compact & rejected-branch slot rewind
+//! - Deterministic 31-bit LCG PRNG, bit-exact custom exp(), and 64-bit FNV-1a checksums (`PortCaps = []`)
+
+PortCaps = [];
+
+local D_MODEL: int = 32;
+
+local N_HEADS: int = 4;
+
+local HEAD_DIM: int = 8;
+
+local FFN_DIM: int = 48;
+
+local VOCAB_SIZE: int = 64;
+
+local TREE_NODES: int = 16;
+
+local MAX_SEQ: int = 192;
+
+local INIT_PREFIX: int = 24;
+
+local STEPS_PER_SCALE: int = 40;
+
+local U32_MASK: int = 4294967295;
+
+local LCG_MASK: int = 2147483647;
+
+/// Split 64-bit unsigned FNV-1a hash state (two 32-bit halves).
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Aggregated speculative tree verification statistics and checksums.
+struct Stats {
+    steps: int = 0,
+    draft_nodes: int = 0,
+    accepted_tokens: int = 0,
+    rejected_branches: int = 0,
+    bonus_tokens: int = 0,
+    kv_rewound_slots: int = 0,
+    prefix_resets: int = 0,
+    max_accept_depth: int = 0,
+    kv_energy: f64 = 0.0,
+    h_tok: Hash64 = Hash64(),
+    h_kv: Hash64 = Hash64(),
+}
+
+/// Immutable target and draft model weights plus fixed draft-tree topology.
+struct Model {
+    emb: [f64] = [],
+    wq: [f64] = [],
+    wk: [f64] = [],
+    wv: [f64] = [],
+    wo: [f64] = [],
+    wg: [f64] = [],
+    wu: [f64] = [],
+    wd: [f64] = [],
+    lm_head: [f64] = [],
+    draft_head: [f64] = [],
+    parent: [int] = [],
+    depth: [int] = [],
+    anc_mask: [int] = [],
+}
+
+/// Mutable per-step KV cache, draft proposals, and scratch verification buffers.
+struct VerifierBuf {
+    kv_k: [f64] = [],
+    kv_v: [f64] = [],
+    draft_tok: [int] = [],
+    draft_prob: [f64] = [],
+    draft_dist: [f64] = [],
+    x_in: [f64] = [],
+    x_norm: [f64] = [],
+    q_mat: [f64] = [],
+    k_tree: [f64] = [],
+    v_tree: [f64] = [],
+    attn_out: [f64] = [],
+    h_mid: [f64] = [],
+    h_ffn: [f64] = [],
+    p_target: [f64] = [],
+    scores: [f64] = [],
+    tmp_probs: [f64] = [],
+    res_probs: [f64] = [],
+    accept_nodes: [int] = [],
+    accept_toks: [int] = [],
+    prefix_len: int = 0,
+    last_tok: int = 0,
+    rng: int = 0,
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local lcg_u01(s: int) -> f64 = f64(bitAnd(s, LCG_MASK)) / 2147483648.0;
+
+local lcg_signed(s: int, scale: f64) -> f64 = (lcg_u01(s) * 2.0 - 1.0) * scale;
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        (e', base') = (ne, if ne > 0 { base * base } else { base });
+    }.acc;
+    p * sc
+};
+
+local fast_silu(x: f64) -> f64 = x / (1.0 + fast_exp(0.0 - x));
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local init_weights_arr(n: int, rng0: int, scale: f64) -> ([f64], int) {
+    a0 = for _i in 0..<n { 0.0 };
+    r = loop i {
+        initial .a = a0;
+        initial .s = rng0;
+        while i < n;
+        ns = lcg_next(s);
+        (a', s') = (sf(a, i, lcg_signed(ns, scale)), ns);
+    };
+    (r.a, r.s)
+}
+
+local tree_parent_val(u: int) -> int = if u == 0 { -1 } else if u <= 3 { 0 } else if u <= 5 { 1 } else if u
+    <= 7 { 2 } else if u == 8 { 3 } else if u <= 10 { 4 } else if u == 11 { 5 } else if u == 12 {
+    6
+} else if u == 13 { 7 } else if u == 14 { 9 } else { 11 };
+
+local tree_depth_val(u: int) -> int = if u == 0 { 0 } else if u <= 3 { 1 } else if u <= 8 { 2 } else if u
+    <= 13 { 3 } else { 4 };
+
+local build_anc_mask(parent: [int]) -> [int] {
+    m0 = for _i in 0..<TREE_NODES * TREE_NODES { 0 };
+    loop u {
+        initial .m = m0;
+        while u < TREE_NODES;
+        m' = loop {
+            initial .mm = m;
+            initial .cur = u;
+            while cur >= 0;
+            (mm', cur') = (si(mm, u * TREE_NODES + cur, 1), gi(parent, cur));
+        }.mm;
+    }.m
+}
+
+local init_model() -> (Model, int) {
+    (emb, s1) = init_weights_arr(VOCAB_SIZE * D_MODEL, 135792468, 0.45);
+    (wq, s2) = init_weights_arr(D_MODEL * D_MODEL, s1, 0.22);
+    (wk, s3) = init_weights_arr(D_MODEL * D_MODEL, s2, 0.22);
+    (wv, s4) = init_weights_arr(D_MODEL * D_MODEL, s3, 0.22);
+    (wo, s5) = init_weights_arr(D_MODEL * D_MODEL, s4, 0.22);
+    (wg, s6) = init_weights_arr(D_MODEL * FFN_DIM, s5, 0.20);
+    (wu, s7) = init_weights_arr(D_MODEL * FFN_DIM, s6, 0.20);
+    (wd, s8) = init_weights_arr(FFN_DIM * D_MODEL, s7, 0.20);
+    (lm_head, s9) = init_weights_arr(D_MODEL * VOCAB_SIZE, s8, 0.28);
+    dh0 = for _i in 0..<D_MODEL * VOCAB_SIZE { 0.0 };
+    dh_res = loop i {
+        initial .dh = dh0;
+        initial .s = s9;
+        while i < D_MODEL * VOCAB_SIZE;
+        ns = lcg_next(s);
+        v = gf(lm_head, i) * 0.85 + lcg_signed(ns, 0.14);
+        (dh', s') = (sf(dh, i, v), ns);
+    };
+    parent = for u in 0..<TREE_NODES { tree_parent_val(u) };
+    depth = for u in 0..<TREE_NODES { tree_depth_val(u) };
+    anc_mask = build_anc_mask(parent);
+    m = Model(
+        emb:,
+        wq:,
+        wk:,
+        wv:,
+        wo:,
+        wg:,
+        wu:,
+        wd:,
+        lm_head:,
+        draft_head: dh_res.dh,
+        parent:,
+        depth:,
+        anc_mask:,
+    );
+    (m, dh_res.s)
+}
+
+local init_prefix_kv(b: VerifierBuf, seed_offset: int) -> VerifierBuf {
+    s0 = lcg_next(bitXor(b.rng, bitAnd(seed_offset * 2654435761, LCG_MASK)));
+    z = loop i {
+        initial .kk = b.kv_k;
+        initial .kv = b.kv_v;
+        while i < MAX_SEQ * D_MODEL;
+        (kk', kv') = (sf(kk, i, 0.0), sf(kv, i, 0.0));
+    };
+    fill = loop t {
+        initial .kk = z.kk;
+        initial .kv = z.kv;
+        initial .s = s0;
+        while t < INIT_PREFIX;
+        row = loop d {
+            initial .rk = kk;
+            initial .rv = kv;
+            initial .rs = s;
+            while d < D_MODEL;
+            s1 = lcg_next(rs);
+            s2 = lcg_next(s1);
+            idx = t * D_MODEL + d;
+            (rk', rv', rs') = (sf(rk, idx, lcg_signed(s1, 0.35)), sf(rv, idx, lcg_signed(s2, 0.35)), s2);
+        };
+        (kk', kv', s') = (row.rk, row.rv, row.rs);
+    };
+    s_last = lcg_next(fill.s);
+    b with {
+        kv_k = fill.kk,
+        kv_v = fill.kv,
+        last_tok = bitAnd(s_last, VOCAB_SIZE - 1),
+        prefix_len = INIT_PREFIX,
+        rng = s_last,
+    }
+}
+
+local rmsnorm_row(src: [f64], src_off: int, dst: [f64], dst_off: int) -> [f64] {
+    sq = loop d {
+        initial .acc = 0.0;
+        while d < D_MODEL;
+        v = gf(src, src_off + d);
+        acc' = acc + v * v;
+    }.acc;
+    inv = 1.0 / sqrt(sq / f64(D_MODEL) + 1.0e-6);
+    loop d {
+        initial .a = dst;
+        while d < D_MODEL;
+        a' = sf(a, dst_off + d, gf(src, src_off + d) * inv);
+    }.a
+}
+
+local softmax_vocab_into(logits: [f64], dst: [f64], dst_off: int) -> [f64] {
+    mx = loop v {
+        initial .m = gf(logits, 0);
+        while v < VOCAB_SIZE;
+        val = gf(logits, v);
+        m' = if val > m { val } else { m };
+    }.m;
+    ex = loop v {
+        initial .a = dst;
+        initial .sum = 0.0;
+        while v < VOCAB_SIZE;
+        e = fast_exp(gf(logits, v) - mx);
+        (a', sum') = (sf(a, dst_off + v, e), sum + e);
+    };
+    inv = 1.0 / ex.sum;
+    loop v {
+        initial .a = ex.a;
+        while v < VOCAB_SIZE;
+        a' = sf(a, dst_off + v, gf(a, dst_off + v) * inv);
+    }.a
+}
+
+local pick_ranked_tok(dist: [f64], p_off: int, rk: int, tmp0: [f64]) -> (int, [f64]) {
+    t1 = loop v {
+        initial .t = tmp0;
+        while v < VOCAB_SIZE;
+        t' = sf(t, v, gf(dist, p_off + v));
+    }.t;
+    res = loop r {
+        initial .t = t1;
+        initial .best_tok = 0;
+        while r <= rk;
+        am = loop v {
+            initial .arg = 0;
+            initial .bp = -1.0;
+            while v < VOCAB_SIZE;
+            pv = gf(t, v);
+            (arg', bp') = if pv > bp { (v, pv) } else { (arg, bp) };
+        };
+        t' = if r < rk { sf(t, am.arg, -2.0) } else { t };
+        best_tok' = am.arg;
+    };
+    (res.best_tok, res.t)
+}
+
+local build_draft_tree(m: Model, b: VerifierBuf) -> VerifierBuf {
+    dt0 = si(b.draft_tok, 0, b.last_tok);
+    dp0 = sf(b.draft_prob, 0, 1.0);
+    cr0 = for _u in 0..<TREE_NODES { 0 };
+    res = loop u {
+        initial .dt = dt0;
+        initial .dp = dp0;
+        initial .dd = b.draft_dist;
+        initial .tp = b.tmp_probs;
+        initial .cr = cr0;
+        while u < TREE_NODES;
+        (dt1, dp1, tp1, cr1) = if u > 0 {
+            p = gi(m.parent, u);
+            rk = gi(cr, p);
+            cr_n = si(cr, p, rk + 1);
+            (bt, tp_n) = pick_ranked_tok(dd, p * VOCAB_SIZE, rk, tp);
+            (si(dt, u, bt), sf(dp, u, gf(dd, p * VOCAB_SIZE + bt)), tp_n, cr_n)
+        } else { (dt, dp, tp, cr) };
+        tok = gi(dt1, u);
+        pos = b.prefix_len + gi(m.depth, u);
+        tp2 = loop v {
+            initial .t = tp1;
+            while v < VOCAB_SIZE;
+            acc = loop d {
+                initial .s = 0.0;
+                while d < D_MODEL;
+                pd = pos + d;
+                pe = f64(pd - pd / 13 * 13 - 6) * 0.03;
+                x = gf(m.emb, tok * D_MODEL + d) + pe;
+                s' = s + x * gf(m.draft_head, d * VOCAB_SIZE + v);
+            }.s;
+            t' = sf(t, v, acc * 2.2);
+        }.t;
+        dd1 = softmax_vocab_into(tp2, dd, u * VOCAB_SIZE);
+        (dt', dp', dd', tp', cr') = (dt1, dp1, dd1, tp2, cr1);
+    };
+    b with { draft_tok = res.dt, draft_prob = res.dp, draft_dist = res.dd, tmp_probs = res.tp }
+}
+
+local embed_and_qkv(m: Model, b: VerifierBuf) -> VerifierBuf {
+    emb_res = loop u {
+        initial .xi = b.x_in;
+        initial .xn = b.x_norm;
+        while u < TREE_NODES;
+        tok = gi(b.draft_tok, u);
+        pos = b.prefix_len + gi(m.depth, u);
+        uoff = u * D_MODEL;
+        xi1 = loop d {
+            initial .a = xi;
+            while d < D_MODEL;
+            pd = pos + d;
+            pe = f64(pd - pd / 13 * 13 - 6) * 0.03;
+            a' = sf(a, uoff + d, gf(m.emb, tok * D_MODEL + d) + pe);
+        }.a;
+        xn1 = rmsnorm_row(xi1, uoff, xn, uoff);
+        (xi', xn') = (xi1, xn1);
+    };
+    plen = b.prefix_len;
+    qkv = loop u {
+        initial .qm = b.q_mat;
+        initial .kt = b.k_tree;
+        initial .vt = b.v_tree;
+        initial .kk = b.kv_k;
+        initial .kv = b.kv_v;
+        while u < TREE_NODES;
+        uoff = u * D_MODEL;
+        kbase = (plen + u) * D_MODEL;
+        row = loop c {
+            initial .rq = qm;
+            initial .rk = kt;
+            initial .rv = vt;
+            initial .rkk = kk;
+            initial .rkv = kv;
+            while c < D_MODEL;
+            dots = loop d {
+                initial .sq = 0.0;
+                initial .sk = 0.0;
+                initial .sv = 0.0;
+                while d < D_MODEL;
+                x = gf(emb_res.xn, uoff + d);
+                widx = d * D_MODEL + c;
+                (sq', sk', sv') = (sq + x * gf(m.wq, widx), sk + x * gf(m.wk, widx), sv + x * gf(m.wv, widx));
+            };
+            (rq', rk', rv', rkk', rkv') = (
+                sf(rq, uoff + c, dots.sq),
+                sf(rk, uoff + c, dots.sk),
+                sf(rv, uoff + c, dots.sv),
+                sf(rkk, kbase + c, dots.sk),
+                sf(rkv, kbase + c, dots.sv),
+            );
+        };
+        (qm', kt', vt', kk', kv') = (row.rq, row.rk, row.rv, row.rkk, row.rkv);
+    };
+    b with {
+        x_in = emb_res.xi,
+        x_norm = emb_res.xn,
+        q_mat = qkv.qm,
+        k_tree = qkv.kt,
+        v_tree = qkv.vt,
+        kv_k = qkv.kk,
+        kv_v = qkv.kv,
+    }
+}
+
+local attn_head(
+    m: Model,
+    q_mat: [f64],
+    kv_k: [f64],
+    kv_v: [f64],
+    scores0: [f64],
+    attn0: [f64],
+    u: int,
+    h: int,
+    plen: int,
+    inv_hd: f64,
+) -> ([f64], [f64]) {
+    hoff = h * HEAD_DIM;
+    qbase = u * D_MODEL + hoff;
+    p_sc = loop t {
+        initial .sc = scores0;
+        initial .mx = -1.0e30;
+        while t < plen;
+        kbase = t * D_MODEL + hoff;
+        dot = loop i {
+            initial .acc = 0.0;
+            while i < HEAD_DIM;
+            acc' = acc + gf(q_mat, qbase + i) * gf(kv_k, kbase + i);
+        }.acc;
+        val = dot * inv_hd;
+        (sc', mx') = (sf(sc, t, val), if val > mx { val } else { mx });
+    };
+    t_sc = loop v {
+        initial .sc = p_sc.sc;
+        initial .mx = p_sc.mx;
+        while v < TREE_NODES;
+        if gi(m.anc_mask, u * TREE_NODES + v) != 0 {
+            kbase = (plen + v) * D_MODEL + hoff;
+            dot = loop i {
+                initial .acc = 0.0;
+                while i < HEAD_DIM;
+                acc' = acc + gf(q_mat, qbase + i) * gf(kv_k, kbase + i);
+            }.acc;
+            val = dot * inv_hd;
+            (sc', mx') = (sf(sc, plen + v, val), if val > mx { val } else { mx });
+        } else {
+            (sc', mx') = (sf(sc, plen + v, -1.0e30), mx);
+        }
+    };
+    mx = t_sc.mx;
+    p_ex = loop t {
+        initial .sc = t_sc.sc;
+        initial .sum = 0.0;
+        while t < plen;
+        e = fast_exp(gf(sc, t) - mx);
+        (sc', sum') = (sf(sc, t, e), sum + e);
+    };
+    t_ex = loop v {
+        initial .sc = p_ex.sc;
+        initial .sum = p_ex.sum;
+        while v < TREE_NODES;
+        if gi(m.anc_mask, u * TREE_NODES + v) != 0 {
+            e = fast_exp(gf(sc, plen + v) - mx);
+            (sc', sum') = (sf(sc, plen + v, e), sum + e);
+        } else {
+            (sc', sum') = (sf(sc, plen + v, 0.0), sum);
+        }
+    };
+    inv_sum = 1.0 / t_ex.sum;
+    sc_fin = t_ex.sc;
+    ao = loop i {
+        initial .a = attn0;
+        while i < HEAD_DIM;
+        acc1 = loop t {
+            initial .s = 0.0;
+            while t < plen;
+            s' = s + gf(sc_fin, t) * inv_sum * gf(kv_v, t * D_MODEL + hoff + i);
+        }.s;
+        acc2 = loop v {
+            initial .s = acc1;
+            while v < TREE_NODES;
+            s' = if gi(m.anc_mask, u * TREE_NODES + v) != 0 {
+                s + gf(sc_fin, plen + v) * inv_sum * gf(kv_v, (plen + v) * D_MODEL + hoff + i)
+            } else { s };
+        }.s;
+        a' = sf(a, qbase + i, acc2);
+    }.a;
+    (sc_fin, ao)
+}
+
+local target_tree_attn(m: Model, b: VerifierBuf) -> VerifierBuf {
+    inv_hd = 1.0 / sqrt(f64(HEAD_DIM));
+    plen = b.prefix_len;
+    res = loop u {
+        initial .sc = b.scores;
+        initial .ao = b.attn_out;
+        while u < TREE_NODES;
+        hr = loop h {
+            initial .hsc = sc;
+            initial .hao = ao;
+            while h < N_HEADS;
+            (hsc', hao') = attn_head(m, b.q_mat, b.kv_k, b.kv_v, hsc, hao, u, h, plen, inv_hd);
+        };
+        (sc', ao') = (hr.hsc, hr.hao);
+    };
+    b with { scores = res.sc, attn_out = res.ao }
+}
+
+local target_ffn_lm(m: Model, b: VerifierBuf) -> VerifierBuf {
+    ffn0 = for _j in 0..<FFN_DIM { 0.0 };
+    res = loop u {
+        initial .hm = b.h_mid;
+        initial .xn = b.x_norm;
+        initial .hf = b.h_ffn;
+        initial .pt = b.p_target;
+        initial .tp = b.tmp_probs;
+        initial .fh = ffn0;
+        while u < TREE_NODES;
+        uoff = u * D_MODEL;
+        hm1 = loop c {
+            initial .a = hm;
+            while c < D_MODEL;
+            acc = loop d {
+                initial .s = 0.0;
+                while d < D_MODEL;
+                s' = s + gf(b.attn_out, uoff + d) * gf(m.wo, d * D_MODEL + c);
+            }.s;
+            a' = sf(a, uoff + c, gf(b.x_in, uoff + c) + acc);
+        }.a;
+        xn1 = rmsnorm_row(hm1, uoff, xn, uoff);
+        fh1 = loop j {
+            initial .a = fh;
+            while j < FFN_DIM;
+            gu = loop d {
+                initial .sg = 0.0;
+                initial .su = 0.0;
+                while d < D_MODEL;
+                x = gf(xn1, uoff + d);
+                (sg', su') = (sg + x * gf(m.wg, d * FFN_DIM + j), su + x * gf(m.wu, d * FFN_DIM + j));
+            };
+            a' = sf(a, j, fast_silu(gu.sg) * gu.su);
+        }.a;
+        hf1 = loop c {
+            initial .a = hf;
+            while c < D_MODEL;
+            acc = loop j {
+                initial .s = 0.0;
+                while j < FFN_DIM;
+                s' = s + gf(fh1, j) * gf(m.wd, j * D_MODEL + c);
+            }.s;
+            a' = sf(a, uoff + c, gf(hm1, uoff + c) + acc);
+        }.a;
+        xn2 = rmsnorm_row(hf1, uoff, xn1, uoff);
+        tp1 = loop v {
+            initial .a = tp;
+            while v < VOCAB_SIZE;
+            acc = loop d {
+                initial .s = 0.0;
+                while d < D_MODEL;
+                s' = s + gf(xn2, uoff + d) * gf(m.lm_head, d * VOCAB_SIZE + v);
+            }.s;
+            a' = sf(a, v, acc * 2.2);
+        }.a;
+        pt1 = softmax_vocab_into(tp1, pt, u * VOCAB_SIZE);
+        (hm', xn', hf', pt', tp', fh') = (hm1, xn2, hf1, pt1, tp1, fh1);
+    };
+    b with { h_mid = res.hm, x_norm = res.xn, h_ffn = res.hf, p_target = res.pt, tmp_probs = res.tp }
+}
+
+local sample_cdf(probs: [f64], u: f64) -> int {
+    r = loop v {
+        initial .cdf = 0.0;
+        initial .picked = VOCAB_SIZE - 1;
+        initial .done = false;
+        while v < VOCAB_SIZE && !done;
+        ncdf = cdf + gf(probs, v);
+        (cdf', picked', done') = if u < ncdf { (ncdf, v, true) } else { (ncdf, picked, false) };
+    };
+    r.picked
+}
+
+local sample_recovery_tok(
+    p_target: [f64],
+    draft_dist: [f64],
+    res0: [f64],
+    cur: int,
+    had_child: bool,
+    rng0: int,
+) -> (int, [f64], int) {
+    off = cur * VOCAB_SIZE;
+    raw = loop v {
+        initial .rp = res0;
+        initial .sum = 0.0;
+        while v < VOCAB_SIZE;
+        pv = gf(p_target, off + v);
+        qv = if had_child { gf(draft_dist, off + v) } else { 0.0 };
+        diff = pv - qv;
+        rv = if diff > 0.0 { diff } else { 0.0 };
+        (rp', sum') = (sf(rp, v, rv), sum + rv);
+    };
+    norm = if raw.sum > 1.0e-12 {
+        inv = 1.0 / raw.sum;
+        loop v {
+            initial .rp = raw.rp;
+            while v < VOCAB_SIZE;
+            rp' = sf(rp, v, gf(rp, v) * inv);
+        }.rp
+    } else {
+        loop v {
+            initial .rp = raw.rp;
+            while v < VOCAB_SIZE;
+            rp' = sf(rp, v, gf(p_target, off + v));
+        }.rp
+    };
+    rng1 = lcg_next(rng0);
+    (sample_cdf(norm, lcg_u01(rng1)), norm, rng1)
+}
+
+local verify_and_rewind(m: Model, b: VerifierBuf, st: Stats) -> (VerifierBuf, Stats) {
+    an0 = si(b.accept_nodes, 0, 0);
+    at0 = si(b.accept_toks, 0, gi(b.draft_tok, 0));
+    walk = loop {
+        initial .cur = 0;
+        initial .n_acc = 1;
+        initial .an = an0;
+        initial .at = at0;
+        initial .depth = 0;
+        initial .rej = st.rejected_branches;
+        initial .rng = b.rng;
+        initial .rp = b.res_probs;
+        initial .bonus_tok = b.last_tok;
+        initial .done = false;
+        while !done;
+        ch = loop c {
+            initial .matched = -1;
+            initial .had = false;
+            initial .crng = rng;
+            initial .crej = rej;
+            while c < TREE_NODES && matched < 0;
+            if gi(m.parent, c) == cur {
+                tok = gi(b.draft_tok, c);
+                p = gf(b.p_target, cur * VOCAB_SIZE + tok);
+                q = gf(b.draft_prob, c);
+                denom = if q > 1.0e-12 { q } else { 1.0e-12 };
+                ratio = p / denom;
+                alpha = if ratio < 1.0 { ratio } else { 1.0 };
+                nr = lcg_next(crng);
+                if lcg_u01(nr) < alpha {
+                    (matched', had', crng', crej') = (c, true, nr, crej);
+                } else {
+                    (matched', had', crng', crej') = (-1, true, nr, crej + 1);
+                }
+            } else {
+                (matched', had', crng', crej') = (matched, had, crng, crej);
+            }
+        };
+        if ch.matched >= 0 {
+            mc = ch.matched;
+            (cur', n_acc', an', at', depth', rej', rng', rp', bonus_tok', done') = (
+                mc,
+                n_acc + 1,
+                si(an, n_acc, mc),
+                si(at, n_acc, gi(b.draft_tok, mc)),
+                depth + 1,
+                ch.crej,
+                ch.crng,
+                rp,
+                bonus_tok,
+                false,
+            );
+        } else {
+            (btok, rp1, rng1) = sample_recovery_tok(b.p_target, b.draft_dist, rp, cur, ch.had, ch.crng);
+            (cur', n_acc', an', at', depth', rej', rng', rp', bonus_tok', done') = (
+                cur,
+                n_acc,
+                an,
+                at,
+                depth,
+                ch.crej,
+                rng1,
+                rp1,
+                btok,
+                true,
+            );
+        }
+    };
+
+    h_tok1 = fnv64_step(st.h_tok, walk.bonus_tok);
+    max_d = if walk.depth > st.max_accept_depth { walk.depth } else { st.max_accept_depth };
+    plen = b.prefix_len;
+    n_acc = walk.n_acc;
+
+    comp = loop j {
+        initial .kk = b.kv_k;
+        initial .kv = b.kv_v;
+        initial .en = st.kv_energy;
+        initial .ht = h_tok1;
+        while j < n_acc;
+        src_off = gi(walk.an, j) * D_MODEL;
+        dst_off = (plen + j) * D_MODEL;
+        row = loop d {
+            initial .rk = kk;
+            initial .rv = kv;
+            initial .re = en;
+            while d < D_MODEL;
+            kv_val = gf(b.k_tree, src_off + d);
+            vv_val = gf(b.v_tree, src_off + d);
+            (rk', rv', re') = (
+                sf(rk, dst_off + d, kv_val),
+                sf(rv, dst_off + d, vv_val),
+                re + kv_val * kv_val + vv_val * vv_val,
+            );
+        };
+        (kk', kv', en', ht') = (row.rk, row.rv, row.re, fnv64_step(ht, gi(walk.at, j)));
+    };
+
+    rew = loop j {
+        initial .kk = comp.kk;
+        initial .kv = comp.kv;
+        while j < TREE_NODES;
+        if j >= n_acc {
+            off = (plen + j) * D_MODEL;
+            zr = loop d {
+                initial .rk = kk;
+                initial .rv = kv;
+                while d < D_MODEL;
+                (rk', rv') = (sf(rk, off + d, 0.0), sf(rv, off + d, 0.0));
+            };
+            (kk', kv') = (zr.rk, zr.rv);
+        } else {
+            (kk', kv') = (kk, kv);
+        }
+    };
+
+    new_plen = plen + n_acc;
+    last_slot = (new_plen - 1) * D_MODEL;
+    h_kv1 = loop d {
+        initial .h = st.h_kv;
+        while d < D_MODEL;
+        h1 = fnv64_step(h, round_i64(gf(rew.kk, last_slot + d) * 1.0e6));
+        h' = fnv64_step(h1, round_i64(gf(rew.kv, last_slot + d) * 1.0e6));
+    }.h;
+
+    steps1 = st.steps + 1;
+    b1 = b with {
+        kv_k = rew.kk,
+        kv_v = rew.kv,
+        accept_nodes = walk.an,
+        accept_toks = walk.at,
+        res_probs = walk.rp,
+        prefix_len = new_plen,
+        last_tok = walk.bonus_tok,
+        rng = walk.rng,
+    };
+    (b2, resets1) = if new_plen + TREE_NODES + 2 >= MAX_SEQ {
+        (init_prefix_kv(b1, steps1), st.prefix_resets + 1)
+    } else { (b1, st.prefix_resets) };
+
+    st1 = Stats(
+        steps: steps1,
+        draft_nodes: st.draft_nodes + TREE_NODES,
+        accepted_tokens: st.accepted_tokens + n_acc,
+        rejected_branches: walk.rej,
+        bonus_tokens: st.bonus_tokens + 1,
+        kv_rewound_slots: st.kv_rewound_slots + (TREE_NODES - n_acc),
+        prefix_resets: resets1,
+        max_accept_depth: max_d,
+        kv_energy: comp.en,
+        h_tok: comp.ht,
+        h_kv: h_kv1,
+    );
+    (b2, st1)
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+/// CLI entrypoint for the speculative decoding draft tree verifier benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    total_steps = scale * STEPS_PER_SCALE;
+    (model, rng0) = init_model();
+    b0 = VerifierBuf(
+        kv_k: for _i in 0..<MAX_SEQ * D_MODEL { 0.0 },
+        kv_v: for _i in 0..<MAX_SEQ * D_MODEL { 0.0 },
+        draft_tok: for _i in 0..<TREE_NODES { 0 },
+        draft_prob: for _i in 0..<TREE_NODES { 0.0 },
+        draft_dist: for _i in 0..<TREE_NODES * VOCAB_SIZE { 0.0 },
+        x_in: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        x_norm: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        q_mat: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        k_tree: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        v_tree: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        attn_out: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        h_mid: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        h_ffn: for _i in 0..<TREE_NODES * D_MODEL { 0.0 },
+        p_target: for _i in 0..<TREE_NODES * VOCAB_SIZE { 0.0 },
+        scores: for _i in 0..<MAX_SEQ { 0.0 },
+        tmp_probs: for _i in 0..<VOCAB_SIZE { 0.0 },
+        res_probs: for _i in 0..<VOCAB_SIZE { 0.0 },
+        accept_nodes: for _i in 0..<TREE_NODES { 0 },
+        accept_toks: for _i in 0..<TREE_NODES { 0 },
+        prefix_len: 0,
+        last_tok: 0,
+        rng: rng0,
+    );
+    b_init = init_prefix_kv(b0, 0);
+    fin = loop step {
+        initial .buf = b_init;
+        initial .st = Stats();
+        while step < total_steps;
+        b1 = build_draft_tree(model, buf);
+        b2 = embed_and_qkv(model, b1);
+        b3 = target_tree_attn(model, b2);
+        b4 = target_ffn_lm(model, b3);
+        (buf', st') = verify_and_rewind(model, b4, st);
+    }.st;
+    mean_acc_e4 = round_i64(f64(fin.accepted_tokens) * 10000.0 / f64(fin.steps));
+    kv_en_e4 = round_i64(fin.kv_energy * 10000.0);
+    m.stdout <- "ml_speculative_tree_verify scale=${scale} steps=${fin.steps}"
+        ++ " tree_nodes=${TREE_NODES} d_model=${D_MODEL} heads=${N_HEADS}"
+        ++ " vocab=${VOCAB_SIZE} max_seq=${MAX_SEQ}\n"
+        ++ "stats draft_nodes=${fin.draft_nodes} accepted=${fin.accepted_tokens}"
+        ++ " rejected_branches=${fin.rejected_branches} bonus=${fin.bonus_tokens}"
+        ++ " kv_rewound=${fin.kv_rewound_slots} prefix_resets=${fin.prefix_resets}"
+        ++ " max_depth=${fin.max_accept_depth}\n"
+        ++ "result mean_accept_e4=${mean_acc_e4} kv_energy_e4=${kv_en_e4}"
+        ++ " tok_fnv64=${fnv_hex(fin.h_tok)} kv_fnv64=${fnv_hex(fin.h_kv)}\n";
+    0
+}
