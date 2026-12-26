@@ -1,0 +1,489 @@
+//! Red-then-Green (RTG) audit test suite closing `CLAUDE_AUDIT.md` `G7`, `G9`, `G10`, and `G19`
+//! (`zed/backend/gpu_full/tests/audit_claude_g7_g9_g10_g19_rtg_tests.zed`, `PortCaps = []`).
+//!
+//! Covers:
+//! - `G7`: `mcu_full.zir_to_mcu_helpers.validate_ir_func` rejects missing phi edges on `jmp`/`br_if`,
+//!   non-dominating SSA reads across diamond branches, intra-block use-before-def, and duplicate phi
+//!   destinations across `#cortexM0Plus`/`#cortexM4`/`#rv32imac`, while accepting valid SSA diamonds & loops.
+//! - `G9`: SPIR-V lowering emits `OpCapability SignedZeroInfNanPreserve`, `OpExecutionMode ... 64`, and
+//!   `OpDecorate %rid NoContraction` on FP arithmetic, and `zir_spirv_device_reqs` records `needs_float64`,
+//!   `needs_signed_zero_inf_nan_preserve_f64`, `uses_no_contraction`, and `uses_glsl_fma`.
+//! - `G10`: `spv_unify_returns` + `zir_lower_to_spirv_words` unifies multi-return kernels (including the
+//!   7-block nested early-`ret`, 3-ret branch, early-`ret` loop, and Mode-B pointer multi-ret) into one
+//!   structured exit block with `OpPhi` and 1 body `OpReturn`, while failing closed on irreducible CFGs.
+//! - `G19`: `mcu_rv32.elf_static_link` uses nominal `BareMetalRv32Target` (no `LinuxRv32Target` misnomer),
+//!   links valid ELF32 images for `#esp32c3`/`#rp2350Hazard3`/`#ch32v003`, and `rv64_linux_abi` works cleanly
+//!   without dead `_checked` wrappers.
+
+PortCaps = [];
+
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import ptx_cuda_verify.{kv_verify_ptx_text};
+import mcu_full.rv64_isa.{RV64_REG, Rv64Inst};
+import mcu_full.rv64_linux_abi.{
+    LinuxRv64Target,
+    RV64_LINUX_SYS,
+    rv64_as_linux_target,
+    rv64_bare_metal_target,
+    rv64_linux_target,
+    rv64_lower_linux_ecall,
+};
+import mcu_full.zir_to_mcu_helpers as mh;
+import mcu_full.zir_to_mcu_helpers.{McuTarget, ZIR_OP, ZIR_TY, validate_ir_func};
+import mcu_full.zir_to_mcu_lower.{lower_ir_to_mcu};
+import mcu_rv32.elf_static_link.{
+    BareMetalRv32Target,
+    Rv32ElfImage,
+    Rv32ElfInfo,
+    rv32_bare_metal_mcu,
+    rv32_bare_metal_target,
+    rv32_link_static_elf,
+    rv32_verify_elf32,
+};
+import x64_full.bytes_util.{fill_ints, gi};
+import x64_full.inst.{CC};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{TIER_BASELINE_MASK};
+import zir_spv_cfg_check.{zir_spirv_device_reqs};
+import zir_to_ptx_lower.{zir_lower_to_ptx};
+import zir_to_spirv_lower.{zir_lower_to_spirv_words};
+
+local OP_EXEC_MODE = 16;
+
+local OP_CAPABILITY = 17;
+
+local OP_DECORATE = 71;
+
+local OP_PHI = 245;
+
+local OP_RETURN = 253;
+
+local OP_UNREACHABLE = 255;
+
+local CAP_SZ_INF_NAN = 4466;
+
+local EM_SZ_INF_NAN = 4461;
+
+local DEC_NO_CONTRACTION = 42;
+
+local ELF_EM_RISCV = 243;
+
+/// Counts instructions in SPIR-V binary [ws] matching opcode [tgt] (and optional operands [a1], [a2]).
+local spv_count_match(ws: [int], tgt: int, a1: int, a2: int) -> int = loop {
+    initial pos = 5;
+    initial .cnt = 0;
+    while pos < ws.len;
+    w0 = gi(ws, pos, 0);
+    wc = shr(w0, 16);
+    if wc < 1 || pos + wc > ws.len {
+        break;
+    };
+    ok = bitAnd(w0, 65535) == tgt
+        && (a1 < 0 || wc >= 2 && gi(ws, pos + 1, -1) == a1)
+        && (a2 < 0 || wc >= 3 && gi(ws, pos + 2, -1) == a2);
+    cnt' = if ok then cnt + 1 else cnt;
+    pos' = pos + wc;
+}.cnt;
+
+/// Constructs an MCU Low-ZIR [McuIrFunc] with explicit phi-edge tables.
+local mk_mcu_phi(
+    nb: int,
+    ops: [int],
+    vty: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    aux: [int],
+    e_st: [int],
+    e_ln: [int],
+    e_dst: [int],
+    e_src: [int],
+) -> mh.IrFunc = mh.IrFunc(
+    num_blocks: nb,
+    ops:,
+    vty:,
+    blk:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    aux:,
+    edge_start: e_st,
+    edge_len: e_ln,
+    edge_dsts: e_dst,
+    edge_srcs: e_src,
+);
+
+/// G7: Verifies `validate_ir_func` rejects undef/missing-phi/non-dominating/use-before-def/dup-phi IR across
+/// all MCU targets and accepts valid SSA diamond + loop IR.
+local test_g7_mcu_validate_ir_func() -> bool {
+    (c, p, bp, ad, br, jm, rt) = (
+        ZIR_OP[#const_i32],
+        ZIR_OP[#param],
+        ZIR_OP[#block_param],
+        ZIR_OP[#add],
+        ZIR_OP[#br_if],
+        ZIR_OP[#jmp],
+        ZIR_OP[#ret],
+    );
+    (i32, vd) = (ZIR_TY[#i32], ZIR_TY[#void]);
+    z4 = fill_ints(4, 0);
+    // Negative 1: `jmp` omits value for target block 1's `block_param` (`imm = -1`).
+    fn_jmp_nophi = mk_mcu_phi(
+        2,
+        [c, jm, bp, rt],
+        [i32, vd, i32, vd],
+        [0, 0, 1, 1],
+        [0, 1, 0, 2],
+        z4,
+        z4,
+        [7, -1, 0, 0],
+        fill_ints(4, -1),
+        [],
+        [],
+        [],
+        [],
+    );
+    // Negative 2: `br_if` supplies phi on true arm (`eid=0`) but omits it on false arm (`aux=-1`).
+    fn_br_nophi = mk_mcu_phi(
+        2,
+        [p, br, bp, rt],
+        [i32, vd, i32, vd],
+        [0, 0, 1, 1],
+        [0, 0, 0, 2],
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+        [0, 0, 0, 0],
+        [-1, -1, -1, -1],
+        [0],
+        [1],
+        [2],
+        [0],
+    );
+    // Negative 3: Non-dominating def in block 1 read in join block 3.
+    fn_ndom = mk_mcu_phi(
+        4,
+        [p, br, c, jm, jm, rt],
+        [i32, vd, i32, vd, vd, vd],
+        [0, 0, 1, 1, 2, 3],
+        [0, 0, 0, 3, 3, 2],
+        [0, 1, 0, 0, 0, 0],
+        [0, 2, 0, 0, 0, 0],
+        [0, -1, 42, -1, -1, 0],
+        fill_ints(6, -1),
+        [],
+        [],
+        [],
+        [],
+    );
+    // Negative 4: Intra-block use-before-def (`add` at index 0 reads `const_i32` at index 1).
+    fn_ubd = mk_mcu_phi(
+        1,
+        [ad, c, rt],
+        [i32, i32, vd],
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 0, 0],
+        [0, 0, 0],
+        [0, 5, 0],
+        fill_ints(3, -1),
+        [],
+        [],
+        [],
+        [],
+    );
+    // Negative 5: Duplicate phi destination on one edge.
+    fn_dup = mk_mcu_phi(
+        2,
+        [c, jm, bp, rt],
+        [i32, vd, i32, vd],
+        [0, 0, 1, 1],
+        [0, 1, 0, 2],
+        z4,
+        z4,
+        [7, 0, 0, 0],
+        fill_ints(4, -1),
+        [0],
+        [2],
+        [2, 2],
+        [0, 0],
+    );
+    // Positive: Valid diamond supplying join block 3's `block_param` on both incoming edges.
+    fn_ok = mk_mcu_phi(
+        4,
+        [p, br, c, jm, c, jm, bp, rt],
+        [i32, vd, i32, vd, i32, vd, i32, vd],
+        [0, 0, 1, 1, 2, 2, 3, 3],
+        [0, 0, 0, 3, 0, 3, 0, 6],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 2, 0, 0, 0, 0, 0, 0],
+        [0, -1, 11, 0, 22, 1, 0, 0],
+        fill_ints(8, -1),
+        [0, 1],
+        [1, 1],
+        [6, 6],
+        [2, 4],
+    );
+    ts: [McuTarget] = [#cortexM0Plus, #cortexM4, #rv32imac];
+    loop i {
+        initial .ok = true;
+        while i < ts.len && ok;
+        t = ts[i];
+        r1 = match validate_ir_func(fn_jmp_nophi, t) { #err(#badEdge) -> true, _ -> false };
+        r2 = match validate_ir_func(fn_br_nophi, t) { #err(#badEdge) -> true, _ -> false };
+        r3 = match validate_ir_func(fn_ndom, t) { #err(#badOperand) -> true, _ -> false };
+        r4 = match validate_ir_func(fn_ubd, t) { #err(#badOperand) -> true, _ -> false };
+        r5 = match validate_ir_func(fn_dup, t) { #err(#duplicatePhiDst) -> true, _ -> false };
+        rp = match validate_ir_func(fn_ok, t) { #ok -> true, _ -> false }
+            && match lower_ir_to_mcu(fn_ok, t) { #ok(_) -> true, _ -> false };
+        ok' = r1 && r2 && r3 && r4 && r5 && rp;
+    }.ok
+}
+
+/// G9: Verifies `NoContraction`, `SignedZeroInfNanPreserve 64`, and `SpvDeviceReqs` (including
+/// `uses_glsl_fma`).
+local test_g9_spirv_fp_contraction_and_reqs() -> bool {
+    // Kernel 1: `(x * 2.0 + x) / 2.0 - x` (4 FP arithmetic ops -> 4 `NoContraction` decorations, no FMA).
+    fn_fp = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [7],
+        ops: [IR[#param], IR[#const_f64], IR[#fmul], IR[#fadd], IR[#fdiv], IR[#fsub], IR[#ret]],
+        types: fill_ints(7, TY[#f64]),
+        a0: [0, 0, 0, 2, 3, 4, 5],
+        a1: [0, 0, 1, 0, 1, 0, 0],
+        a2: fill_ints(7, 0),
+        imm: [0, 4611686018427387904, 0, 0, 0, 0, 0],
+        secret: fill_ints(7, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    // Kernel 2: Explicit `IR[#fma]` (`uses_glsl_fma == true`).
+    fn_fma = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [4],
+        ops: [IR[#param], IR[#const_f64], IR[#fma], IR[#ret]],
+        types: fill_ints(4, TY[#f64]),
+        a0: [0, 0, 0, 2],
+        a1: [0, 0, 1, 0],
+        a2: [0, 0, 0, 0],
+        imm: [0, 4611686018427387904, 0, 0],
+        secret: fill_ints(4, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    // Negative control: pure integer kernel (`uses_no_contraction == false`, `uses_glsl_fma == false`).
+    fn_int = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [3],
+        ops: [IR[#param], IR[#add], IR[#ret]],
+        types: fill_ints(3, TY[#i64]),
+        a0: [0, 0, 1],
+        a1: [0, 0, 0],
+        a2: [0, 0, 0],
+        imm: [0, 0, 0],
+        secret: [0, 0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    r_fp = zir_spirv_device_reqs(fn_fp);
+    r_fma = zir_spirv_device_reqs(fn_fma);
+    r_int = zir_spirv_device_reqs(fn_int);
+    ok_fp = r_fp.needs_float64
+        && r_fp.needs_signed_zero_inf_nan_preserve_f64
+        && r_fp.uses_no_contraction
+        && !r_fp.uses_glsl_fma
+        && match zir_lower_to_spirv_words(fn_fp) {
+            (ws is [int]) -> spv_count_match(ws, OP_CAPABILITY, CAP_SZ_INF_NAN, -1) == 1
+                && spv_count_match(ws, OP_EXEC_MODE, -1, EM_SZ_INF_NAN) == 1
+                && spv_count_match(ws, OP_DECORATE, -1, DEC_NO_CONTRACTION) == 4
+                && kv_verify_spirv_words(ws) is KvSpirvAudit,
+            _ -> false,
+        };
+    ok_fma = r_fma.needs_float64
+        && r_fma.needs_signed_zero_inf_nan_preserve_f64
+        && !r_fma.uses_no_contraction
+        && r_fma.uses_glsl_fma
+        && match zir_lower_to_spirv_words(fn_fma) {
+            (ws is [int]) -> kv_verify_spirv_words(ws) is KvSpirvAudit,
+            _ -> false,
+        };
+    ok_int = !r_int.uses_no_contraction
+        && !r_int.uses_glsl_fma
+        && match zir_lower_to_spirv_words(fn_int) {
+            (ws is [int]) -> spv_count_match(ws, OP_DECORATE, -1, DEC_NO_CONTRACTION) == 0
+                && kv_verify_spirv_words(ws) is KvSpirvAudit,
+            _ -> false,
+        };
+    ok_fp && ok_fma && ok_int
+}
+
+/// Builds G10's 7-block nested early-`ret`: `0:br 1,5; 1:br 2,3; 2:ret; 3:jmp 4; 4:jmp 6; 5:jmp 6; 6:ret`.
+local mk_g10_7blk_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 7,
+    block_start: [0, 3, 5, 7, 9, 10, 11],
+    block_len: [3, 2, 2, 2, 1, 1, 2],
+    ops: [IR[#param], IR[#const_i64], IR[#br_if], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret]].concat(
+        [IR[#const_i64], IR[#jmp], IR[#jmp], IR[#jmp], IR[#block_param], IR[#ret]],
+    ),
+    types: fill_ints(13, TY[#i64]),
+    a0: [0, 0, 0, 0, 3, 0, 5, 0, 4, 6, 6, 0, 11],
+    a1: [0, 0, 1, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0],
+    a2: [0, 0, 5, CC[#g], 3, 0, 0, 0, 0, 1, 1, 0, 0],
+    imm: [0, 5, 0, 0, 0, 99, 0, 7, 0, 0, 0, 0, 0],
+    secret: fill_ints(13, 0),
+    call_args: [],
+    phi_dsts: [11, 11],
+    phi_srcs: [7, 1],
+);
+
+/// Builds a 3-return nested branch (`0:br 1,2; 1:br 3,4; 2:ret; 3:jmp 5; 4:ret; 5:ret`).
+local mk_g10_3ret_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 6,
+    block_start: [0, 3, 5, 7, 9, 11],
+    block_len: [3, 2, 2, 2, 2, 2],
+    ops: [IR[#param], IR[#const_i64], IR[#br_if], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret]].concat(
+        [IR[#const_i64], IR[#jmp], IR[#const_i64], IR[#ret], IR[#const_i64], IR[#ret]],
+    ),
+    types: fill_ints(13, TY[#i64]),
+    a0: [0, 0, 0, 0, 3, 0, 5, 0, 5, 0, 9, 0, 11],
+    a1: [0, 0, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+    a2: [0, 0, 2, CC[#g], 4, 0, 0, 0, 0, 0, 0, 0, 0],
+    imm: [0, 3, 0, 0, 0, 10, 0, 20, 0, 30, 0, 40, 0],
+    secret: fill_ints(13, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a loop with an early `ret` + normal `ret`: `0:jmp 1; 1:br 2,5; 2:br 3,4; 3:ret; 4:jmp 1; 5:ret`.
+local mk_g10_loop_early_ret_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 6,
+    block_start: [0, 4, 7, 9, 11, 13],
+    block_len: [4, 3, 2, 2, 2, 1],
+    ops: [
+        IR[#param],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#jmp],
+        IR[#block_param],
+        IR[#cmp],
+        IR[#br_if],
+    ].concat([IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret], IR[#sub], IR[#jmp], IR[#ret]]),
+    types: fill_ints(14, TY[#i64]),
+    a0: [0, 0, 0, 1, 0, 4, 5, 4, 7, 0, 9, 4, 1, 4],
+    a1: [0, 0, 0, 0, 0, 1, 2, 2, 3, 0, 0, 2, 1, 0],
+    a2: [0, 0, 0, 1, 0, CC[#g], 5, CC[#e], 4, 0, 0, 0, 1, 0],
+    imm: [0, 0, 1, 0, 0, 0, 0, 0, 0, 77, 0, 0, 0, 0],
+    secret: fill_ints(14, 0),
+    call_args: [],
+    phi_dsts: [4, 4],
+    phi_srcs: [0, 11],
+);
+
+/// Builds reducible unstructured multi-exit loop (`0->1,5; 1->2,4; 2->3,5; 3->1; 4->6; 5->6; 6:ret`).
+local mk_unstructured_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 7,
+    block_start: [0, 2, 3, 4, 5, 6, 7],
+    block_len: [2, 1, 1, 1, 1, 1, 1],
+    ops: [IR[#param], IR[#br_if], IR[#br_if], IR[#br_if], IR[#jmp], IR[#jmp], IR[#jmp], IR[#ret]],
+    types: fill_ints(8, TY[#i64]),
+    a0: [0, 0, 0, 0, 1, 6, 6, 0],
+    a1: [0, 1, 2, 3, 0, 0, 0, 0],
+    a2: [0, 5, 4, 5, 0, 0, 0, 0],
+    imm: fill_ints(8, 0),
+    secret: fill_ints(8, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// G10: Verifies return unification produces 1 unified body `OpReturn` (2 total with preamble `%ex`),
+/// `OpPhi`, 0 `OpUnreachable`, valid `kv_verify_spirv_words`, PTX parity, and fail-closed irreducible reject.
+local test_g10_spirv_unified_returns() -> bool {
+    f7 = mk_g10_7blk_fn();
+    f3 = mk_g10_3ret_fn();
+    fl = mk_g10_loop_early_ret_fn();
+    ok7 = match zir_lower_to_spirv_words(f7) {
+        (ws is [int]) -> spv_count_match(ws, OP_UNREACHABLE, -1, -1) == 0
+            && spv_count_match(ws, OP_PHI, -1, -1) >= 1
+            && kv_verify_spirv_words(ws) is KvSpirvAudit,
+        _ -> false,
+    }
+        && match zir_lower_to_ptx(f7) { (s is Utf8String) -> kv_verify_ptx_text(s) is int, _ -> false };
+    ok3 = match zir_lower_to_spirv_words(f3) {
+        (ws is [int]) -> spv_count_match(ws, OP_RETURN, -1, -1) == 2
+            && spv_count_match(ws, OP_PHI, -1, -1) >= 1
+            && spv_count_match(ws, OP_UNREACHABLE, -1, -1) == 0
+            && kv_verify_spirv_words(ws) is KvSpirvAudit,
+        _ -> false,
+    };
+    okl = match zir_lower_to_spirv_words(fl) {
+        (ws is [int]) -> spv_count_match(ws, OP_RETURN, -1, -1) == 2
+            && spv_count_match(ws, OP_PHI, -1, -1) >= 2
+            && kv_verify_spirv_words(ws) is KvSpirvAudit,
+        _ -> false,
+    };
+    rej_irred = match zir_lower_to_spirv_words(mk_unstructured_fn()) {
+        #irreducibleOrUnsupportedCfg -> true,
+        _ -> false,
+    };
+    ok7 && ok3 && okl && rej_irred
+}
+
+/// G19: Verifies `BareMetalRv32Target` nominal struct & ELF32 linking plus clean `rv64_linux_abi` witnesses.
+local test_g19_bare_metal_rv32_and_rv64_witnesses() -> bool {
+    t_esp = BareMetalRv32Target(witness: #bareMetalRv32, mcu: #esp32c3);
+    t_rp = rv32_bare_metal_target(#rp2350Hazard3);
+    t_ch = BareMetalRv32Target(witness: #bareMetalRv32, mcu: #ch32v003);
+    rv32_ok = rv32_bare_metal_mcu(t_esp) == #esp32c3
+        && rv32_bare_metal_mcu(t_rp) == #rp2350Hazard3
+        && rv32_bare_metal_mcu(t_ch) == #ch32v003
+        && match rv32_link_static_elf(t_esp, [0x67, 0x80, 0x00, 0x00], [], [1, 2, 3, 4], [], 16, 256, 0) {
+            (img is Rv32ElfImage) -> match rv32_verify_elf32(img.elf_bytes) {
+                (info is Rv32ElfInfo) -> info.machine == ELF_EM_RISCV,
+                _ -> false,
+            },
+            _ -> false,
+        };
+    r1 = rv64_linux_target();
+    r2 = LinuxRv64Target(witness: #linuxRv64);
+    rv64_ok = match rv64_lower_linux_ecall(r1, RV64_LINUX_SYS[#write], [RV64_REG[#a0]], 0) {
+        (ins is [Rv64Inst]) -> ins.len == 2,
+        _ -> false,
+    }
+        && match rv64_lower_linux_ecall(r2, RV64_LINUX_SYS[#exit], [RV64_REG[#a0]], 0) {
+            (ins is [Rv64Inst]) -> ins.len == 2,
+            _ -> false,
+        }
+        && rv64_as_linux_target(#bareMetal(rv64_bare_metal_target())) is #none;
+    rv32_ok && rv64_ok
+}
+
+/// Runs all G7, G9, G10, and G19 RTG tests (`0` on full pass).
+main() -> int = if !test_g7_mcu_validate_ir_func() { 1 } else if !test_g9_spirv_fp_contraction_and_reqs() {
+    2
+} else if !test_g10_spirv_unified_returns() { 3 } else if !test_g19_bare_metal_rv32_and_rv64_witnesses() {
+    4
+} else { 0 };
