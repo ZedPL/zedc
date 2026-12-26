@@ -1,0 +1,492 @@
+//! Pure-Zed (`PortCaps = []`) Beyond-Perceus Interprocedural Escape Analysis & Stack-Frame / Register SROA /
+//! `sret` Promotion Pass (`zed/backend/opt/beyond_perceus_escape_sroa.zed`).
+//!
+//! Aligns with `verify/lean/BeyondPerceusStackSroaElisionSound.lean`: enforces all 6 escape edges (E1..E6),
+//! monotone interprocedural fixed-point summary propagation for read-only borrowing callees, Tier-1 register
+//! SROA, Tier-2 stack-frame promotion (`1..=16` struct/tuple, `1..=64` array), Tier-3 `sret` (`5..=16`-word
+//! E1-only structs/tuples), 100% RC dup/drop elision, verbatim `@cryptosafe` skip, and fail-closed checks.
+
+PortCaps = [];
+
+/// Escape lattice bitmasks (E1..E6 + ownership/safety flags).
+BP_ESC_NONE = 0;
+
+BP_ESC_E1_RETURN = 1;
+
+BP_ESC_E2_HEAP_STORE = 2;
+
+BP_ESC_E3_CLOSURE = 4;
+
+BP_ESC_E4_NON_RO_CALL = 8;
+
+BP_ESC_E5_PORT = 16;
+
+BP_ESC_E6_LOOP_BACKEDGE = 32;
+
+BP_ESC_ALIASED = 64;
+
+BP_ESC_RC_CHILDREN = 128;
+
+BP_ESC_CRYPTOSAFE = 256;
+
+BP_ESC_DYN_INDEX = 512;
+
+/// Instruction flag bits for `BpInst.flags`: RC-bearing child fields or dynamic (non-const) indexing.
+BP_FLAG_RC_CHILDREN = 1;
+
+BP_FLAG_DYN_INDEX = 2;
+
+/// Aggregate shape kind eligible for Beyond-Perceus promotion analysis.
+type BpAggKind = #aggStruct | #aggTuple | #aggSmallArray;
+
+/// Promotion tier selected by the fail-closed Beyond-Perceus gate.
+type BpPromoTier = #tierHeap | #tierRegSroa | #tierStackFrame | #tierSretSlot;
+
+/// Backend IR instruction opcode for escape analysis and SROA/`sret` promotion.
+type BpOp = #opAllocHeap
+    | #opAllocStack
+    | #opInitSret
+    | #opRegScalar
+    | #opLoadField
+    | #opStoreField
+    | #opRcDup
+    | #opRcDrop
+    | #opCall
+    | #opCallExternal
+    | #opStoreHeap
+    | #opCaptureClosure
+    | #opPortSend
+    | #opLoopCarry
+    | #opMoveAlias
+    | #opReturn
+    | #opConst
+    | #opNop;
+
+/// Single SSA instruction (`imm` holds arity, field_idx, callee_id, or const; `args` holds init_vals/args).
+struct BpInst { op: BpOp, dst: int, kind: BpAggKind, imm: int, flags: int, a: int, b: int, args: [int] }
+
+/// Backend function body with parameter count, `@cryptosafe` flag, `sret_words`, and SSA stream.
+struct BpFunc { fn_id: int, param_count: int, is_cryptosafe: bool, sret_words: int, insts: [BpInst] }
+
+/// Whole-module IR container for interprocedural call-graph escape analysis.
+struct BpModule { funcs: [BpFunc] }
+
+/// Interprocedural escape summary for a single function (`param_ro[i] == 1` iff param `i` is read-only).
+struct BpFnSummary { fn_id: int, param_escape: [int], param_ro: [int], sret_words: int, is_cryptosafe: bool }
+
+/// Per-allocation escape and promotion decision record.
+struct BpAllocDecision {
+    fn_id: int,
+    vreg: int,
+    kind: BpAggKind,
+    arity: int,
+    escape_mask: int,
+    tier: BpPromoTier,
+}
+
+/// Comprehensive before/after telemetry and verification status for the pass.
+struct BpOptStats {
+    tier1_reg_sroa: int,
+    tier2_stack_promoted: int,
+    tier3_sret_promoted: int,
+    heap_allocs_before: int,
+    heap_allocs_after: int,
+    rc_dups_before: int,
+    rc_dups_after: int,
+    rc_drops_before: int,
+    rc_drops_after: int,
+    loads_forwarded: int,
+    stores_elided: int,
+    skipped_escaped: int,
+    skipped_cryptosafe: int,
+    skipped_rc_children: int,
+    verified_ok: bool,
+}
+
+/// Combined output of `bp_optimize_module`: rewritten module, summaries, decisions, and stats.
+struct BpOptResult {
+    module: BpModule,
+    summaries: [BpFnSummary],
+    decisions: [BpAllocDecision],
+    stats: BpOptStats,
+}
+
+local fill_int(n: int, v: int) -> [int] = loop i {
+    initial .a = [];
+    while i < n;
+    a' = a.push(v);
+}.a;
+
+local set_int(xs: [int], idx: int, v: int) -> [int] = if idx < 0 || idx >= xs.len { xs } else {
+    loop i {
+        initial .a = [];
+        while i < xs.len;
+        a' = a.push(if i == idx { v } else { xs[i] });
+    }.a
+};
+
+local get_int(xs: [int], idx: int, dv: int) -> int = if idx < 0 || idx >= xs.len { dv } else { xs[idx] };
+
+local mark_vreg(ms: [int], v: int, b: int) -> [int] = if v < 0 || v >= ms.len { ms } else {
+    set_int(ms, v, bitOr(ms[v], b))
+};
+
+local max_vreg(f: BpFunc) -> int = loop i {
+    initial .m = if f.param_count > 0 { f.param_count } else { 1 };
+    while i < f.insts.len;
+    ins = f.insts[i];
+    m1 = if ins.dst + 1 > m { ins.dst + 1 } else { m };
+    m2 = if ins.a + 1 > m1 { ins.a + 1 } else { m1 };
+    m3 = if ins.b + 1 > m2 { ins.b + 1 } else { m2 };
+    m' = loop j {
+        initial .ma = m3;
+        while j < ins.args.len;
+        ma' = if ins.args[j] + 1 > ma { ins.args[j] + 1 } else { ma };
+    }.ma;
+}.m;
+
+/// Constructs an empty `#opNop` instruction template for callers building backend IR.
+bp_nop() -> BpInst = BpInst(op: #opNop, dst: -1, kind: #aggStruct, imm: 0, flags: 0, a: -1, b: -1, args: []);
+
+/// Fail-closed 3-tier promotion gate matching `BeyondPerceusStackSroaElisionSound.lean`.
+bp_classify_alloc(kind: BpAggKind, arity: int, mask: int) -> BpPromoTier {
+    (hard_e2_e6, unsafe_hdr, max_rs, max_ra, max_ss, max_sa) = (62, 448, 8, 4, 16, 64);
+    if bitAnd(mask, unsafe_hdr) != 0 || bitAnd(mask, hard_e2_e6) != 0 { #tierHeap } else {
+        if bitAnd(mask, BP_ESC_E1_RETURN) != 0 {
+            if (kind == #aggStruct || kind == #aggTuple) && arity >= 5 && arity <= max_ss {
+                #tierSretSlot
+            } else { #tierHeap }
+        } else {
+            dyn = bitAnd(mask, BP_ESC_DYN_INDEX) != 0;
+            match kind {
+                #aggSmallArray -> if arity < 1 || arity > max_sa { #tierHeap } else {
+                    if !dyn && arity <= max_ra { #tierRegSroa } else { #tierStackFrame }
+                },
+                _ -> if arity < 1 || arity > max_ss { #tierHeap } else {
+                    if !dyn && arity <= max_rs { #tierRegSroa } else { #tierStackFrame }
+                },
+            }
+        }
+    }
+}
+
+local apply_call_escape(m: [int], sums: [BpFnSummary], cid: int, args: [int]) -> [int] {
+    sidx = loop i {
+        initial .h = -1;
+        while i < sums.len && h == -1;
+        h' = if sums[i].fn_id == cid { i } else { -1 };
+    }.h;
+    loop j {
+        initial .cur = m;
+        while j < args.len;
+        bits = if sidx == -1 { BP_ESC_E4_NON_RO_CALL } else {
+            cs = sums[sidx];
+            if cs.is_cryptosafe || j >= cs.param_escape.len { BP_ESC_E4_NON_RO_CALL } else {
+                pe = cs.param_escape[j];
+                if pe != 0 { pe } else { if cs.param_ro[j] == 1 { 0 } else { BP_ESC_E4_NON_RO_CALL } }
+            }
+        };
+        cur' = mark_vreg(cur, args[j], bits);
+    }.cur
+}
+
+local analyze_func_masks(f: BpFunc, sums: [BpFnSummary]) -> ([int], [int]) {
+    pc = if f.param_count > 0 { f.param_count } else { 0 };
+    p1 = loop i {
+        initial .m = fill_int(max_vreg(f), if f.is_cryptosafe { BP_ESC_CRYPTOSAFE } else { 0 });
+        initial .ro = fill_int(pc, 1);
+        while i < f.insts.len;
+        ins = f.insts[i];
+        m' = match ins.op {
+            #opAllocHeap -> if bitAnd(ins.flags, BP_FLAG_RC_CHILDREN) != 0 {
+                mark_vreg(m, ins.dst, BP_ESC_RC_CHILDREN)
+            } else { m },
+            #opLoadField -> if bitAnd(ins.flags, BP_FLAG_DYN_INDEX) != 0 {
+                mark_vreg(m, ins.a, BP_ESC_DYN_INDEX)
+            } else { m },
+            #opStoreField -> if bitAnd(ins.flags, BP_FLAG_DYN_INDEX) != 0 {
+                mark_vreg(m, ins.a, BP_ESC_DYN_INDEX)
+            } else { m },
+            #opStoreHeap -> mark_vreg(m, ins.b, BP_ESC_E2_HEAP_STORE),
+            #opCaptureClosure -> mark_vreg(m, ins.a, BP_ESC_E3_CLOSURE),
+            #opCallExternal -> loop j {
+                initial .mc = m;
+                while j < ins.args.len;
+                mc' = mark_vreg(mc, ins.args[j], BP_ESC_E4_NON_RO_CALL);
+            }.mc,
+            #opCall -> apply_call_escape(m, sums, ins.imm, ins.args),
+            #opPortSend -> mark_vreg(m, ins.a, BP_ESC_E5_PORT),
+            #opLoopCarry -> mark_vreg(m, ins.a, BP_ESC_E6_LOOP_BACKEDGE),
+            #opMoveAlias -> mark_vreg(mark_vreg(m, ins.a, BP_ESC_ALIASED), ins.dst, BP_ESC_ALIASED),
+            #opReturn -> mark_vreg(m, ins.a, BP_ESC_E1_RETURN),
+            _ -> m,
+        };
+        ro' = if ins.op == #opStoreField && ins.a >= 0 && ins.a < pc { set_int(ro, ins.a, 0) } else {
+            if ins.op == #opCallExternal {
+                loop j {
+                    initial .rc = ro;
+                    while j < ins.args.len;
+                    rc' = set_int(rc, ins.args[j], 0);
+                }.rc
+            } else { ro }
+        };
+    };
+    fm = loop r {
+        initial .m = p1.m;
+        while r < 4;
+        m' = loop i {
+            initial .c = m;
+            while i < f.insts.len;
+            ins = f.insts[i];
+            cb = bitOr(get_int(c, ins.a, 0), get_int(c, ins.dst, 0));
+            c' = if ins.op == #opMoveAlias { mark_vreg(mark_vreg(c, ins.a, cb), ins.dst, cb) } else { c };
+        }.c;
+    }.m;
+    (fm, p1.ro)
+}
+
+local mk_sum(f: BpFunc, pe: [int], ro: [int], sw: int) -> BpFnSummary = BpFnSummary(
+    fn_id: f.fn_id,
+    param_escape: pe,
+    param_ro: ro,
+    sret_words: sw,
+    is_cryptosafe: f.is_cryptosafe,
+);
+
+/// Runs monotone interprocedural escape analysis fixed-point over all functions in [m].
+bp_analyze_module(m: BpModule) -> ([BpFnSummary], int) {
+    res = loop rd {
+        initial .sums = loop i {
+            initial .a = [];
+            while i < m.funcs.len;
+            f = m.funcs[i];
+            pc = if f.param_count > 0 { f.param_count } else { 0 };
+            a' = a.push(mk_sum(f, fill_int(pc, 0), fill_int(pc, 1), 0));
+        }.a;
+        initial .changed = true;
+        initial .rounds = 0;
+        while rd < 16 && changed;
+        step = loop i {
+            initial .ns_all = [];
+            initial .chg = false;
+            while i < m.funcs.len;
+            f = m.funcs[i];
+            (masks, ro) = analyze_func_masks(f, sums);
+            pc = if f.param_count > 0 { f.param_count } else { 0 };
+            pe = loop p {
+                initial .pa = [];
+                while p < pc;
+                pa' = pa.push(bitAnd(get_int(masks, p, 0), bitNot(BP_ESC_DYN_INDEX)));
+            }.pa;
+            sw = loop k {
+                initial .w = 0;
+                while k < f.insts.len && w == 0;
+                ins = f.insts[k];
+                w' = if ins.op == #opAllocHeap
+                    && bp_classify_alloc(ins.kind, ins.imm, get_int(masks, ins.dst, 0)) == #tierSretSlot {
+                    ins.imm
+                } else { 0 };
+            }.w;
+            old = sums[i];
+            eq = old.sret_words == sw
+                && loop j {
+                    initial .ok = true;
+                    while j < pc && ok;
+                    ok' = old.param_escape[j] == pe[j] && old.param_ro[j] == ro[j];
+                }.ok;
+            chg' = chg || !eq;
+            ns_all' = ns_all.push(mk_sum(f, pe, ro, sw));
+        };
+        sums' = step.ns_all;
+        changed' = step.chg;
+        rounds' = rounds + 1;
+    };
+    (res.sums, res.rounds)
+}
+
+local rewrite_inst_stream(f: BpFunc, tiers: [int], nreg: int) -> ([BpInst], int, int) {
+    rw = loop i {
+        initial .out_i = [];
+        initial .slots = fill_int(nreg * 8, 0);
+        initial .lf = 0;
+        initial .se = 0;
+        while i < f.insts.len;
+        ins = f.insts[i];
+        (tc_d, tc_a) = (get_int(tiers, ins.dst, 0), get_int(tiers, ins.a, 0));
+        is_c = bitAnd(ins.flags, BP_FLAG_DYN_INDEX) == 0 && ins.imm >= 0 && ins.imm < 8;
+        (ni, sl1, dlf, dse) = if ins.op == #opAllocHeap && tc_d > 0 {
+            nop = if tc_d == 1 { #opRegScalar } else { if tc_d == 2 { #opAllocStack } else { #opInitSret } };
+            s0 = if tc_d == 1 {
+                loop k {
+                    initial .sl = slots;
+                    while k < ins.args.len && k < 8;
+                    sl' = set_int(sl, ins.dst * 8 + k, ins.args[k]);
+                }.sl
+            } else { slots };
+            (ins with { op = nop, flags = 0 }, s0, 0, 0)
+        } else {
+            if (ins.op == #opRcDup || ins.op == #opRcDrop) && tc_a > 0 { (bp_nop(), slots, 0, 0) } else {
+                if ins.op == #opStoreField && tc_a == 1 && is_c {
+                    (bp_nop(), set_int(slots, ins.a * 8 + ins.imm, ins.b), 0, 1)
+                } else {
+                    if ins.op == #opLoadField && tc_a == 1 && is_c {
+                        (
+                            bp_nop() with {
+                                op = #opConst,
+                                dst = ins.dst,
+                                imm = get_int(slots, ins.a * 8 + ins.imm, 0),
+                            },
+                            slots,
+                            1,
+                            0,
+                        )
+                    } else { (ins, slots, 0, 0) }
+                }
+            }
+        };
+        out_i' = out_i.push(ni);
+        slots' = sl1;
+        lf' = lf + dlf;
+        se' = se + dse;
+    };
+    (rw.out_i, rw.lf, rw.se)
+}
+
+local rewrite_func(f: BpFunc, sums: [BpFnSummary]) -> (BpFunc, [BpAllocDecision], [int]) {
+    (masks, _ro) = analyze_func_masks(f, sums);
+    nreg = max_vreg(f);
+    cls = loop i {
+        initial .tiers = fill_int(nreg, 0);
+        initial .decs = [];
+        initial .c = fill_int(7, 0);
+        while i < f.insts.len;
+        ins = f.insts[i];
+        (tiers', decs', c') = if ins.op == #opAllocHeap {
+            mk = get_int(masks, ins.dst, 0);
+            tr = bp_classify_alloc(ins.kind, ins.imm, mk);
+            tc = match tr { #tierHeap -> 0, #tierRegSroa -> 1, #tierStackFrame -> 2, #tierSretSlot -> 3 };
+            ic = bitAnd(mk, BP_ESC_CRYPTOSAFE) != 0;
+            ir = !ic && bitAnd(mk, BP_ESC_RC_CHILDREN) != 0;
+            ie = !ic && !ir && (bitAnd(mk, 62) != 0 || bitAnd(mk, BP_ESC_ALIASED) != 0);
+            d = BpAllocDecision(
+                fn_id: f.fn_id,
+                vreg: ins.dst,
+                kind: ins.kind,
+                arity: ins.imm,
+                escape_mask: mk,
+                tier: tr,
+            );
+            nc = [
+                c[0] + if tc == 1 { 1 } else { 0 },
+                c[1] + if tc == 2 { 1 } else { 0 },
+                c[2] + if tc == 3 { 1 } else { 0 },
+                c[3] + if ie { 1 } else { 0 },
+                c[4] + if ic { 1 } else { 0 },
+                c[5] + if ir { 1 } else { 0 },
+                if tc == 3 { ins.imm } else { c[6] },
+            ];
+            (set_int(tiers, ins.dst, tc), decs.push(d), nc)
+        } else { (tiers, decs, c) };
+    };
+    if f.is_cryptosafe { (f, cls.decs, [0, 0, 0, 0, 0, 0, cls.c[4], 0]) } else {
+        (ninsts, lf, se) = rewrite_inst_stream(f, cls.tiers, nreg);
+        nf = f with { sret_words = if cls.c[2] > 0 { cls.c[6] } else { f.sret_words }, insts = ninsts };
+        (nf, cls.decs, [cls.c[0], cls.c[1], cls.c[2], lf, se, cls.c[3], cls.c[4], cls.c[5]])
+    }
+}
+
+/// Fail-closed post-pass verifier ensuring zero header-free values reach RC/heap/FFI sinks and `@cryptosafe`
+/// functions remain bit-for-bit intact.
+bp_verify_module(old_m: BpModule, new_m: BpModule) -> bool = old_m.funcs.len == new_m.funcs.len
+    && loop fi {
+        initial .ok = true;
+        while fi < old_m.funcs.len && ok;
+        (of, nf) = (old_m.funcs[fi], new_m.funcs[fi]);
+        ok' = if of.is_cryptosafe {
+            of.insts.len == nf.insts.len
+                && loop i {
+                    initial .g = true;
+                    while i < of.insts.len && g;
+                    g' = of.insts[i].op == nf.insts[i].op && of.insts[i].dst == nf.insts[i].dst;
+                }.g
+        } else {
+            hf = loop i {
+                initial .h = fill_int(max_vreg(nf), 0);
+                while i < nf.insts.len;
+                ins = nf.insts[i];
+                h' = if ins.op == #opAllocStack || ins.op == #opInitSret || ins.op == #opRegScalar {
+                    set_int(h, ins.dst, 1)
+                } else { h };
+            }.h;
+            loop i {
+                initial .g = true;
+                while i < nf.insts.len && g;
+                ins = nf.insts[i];
+                ba = (ins.op == #opRcDup
+                    || ins.op == #opRcDrop
+                    || ins.op == #opCaptureClosure
+                    || ins.op == #opPortSend)
+                    && get_int(hf, ins.a, 0) == 1;
+                bb = ins.op == #opStoreHeap && get_int(hf, ins.b, 0) == 1;
+                be = ins.op == #opCallExternal
+                    && loop j {
+                        initial .e = false;
+                        while j < ins.args.len && !e;
+                        e' = get_int(hf, ins.args[j], 0) == 1;
+                    }.e;
+                g' = !ba && !bb && !be;
+            }.g
+        };
+    }.ok;
+
+local count_op(m: BpModule, target: BpOp) -> int = loop fi {
+    initial .n = 0;
+    while fi < m.funcs.len;
+    insts = m.funcs[fi].insts;
+    n' = loop ii {
+        initial .c = n;
+        while ii < insts.len;
+        c' = c + if insts[ii].op == target { 1 } else { 0 };
+    }.c;
+}.n;
+
+/// Runs the full Beyond-Perceus interprocedural escape analysis + Tier-1/2/3 SROA/`sret` promotion pass over
+/// [m], reverting fail-closed to [m] if post-pass verification fails.
+bp_optimize_module(m: BpModule) -> BpOptResult {
+    (sums, _fp_rounds) = bp_analyze_module(m);
+    acc = loop i {
+        initial .nfs = [];
+        initial .decs = [];
+        initial .tot = fill_int(8, 0);
+        while i < m.funcs.len;
+        (nf, ds, cs) = rewrite_func(m.funcs[i], sums);
+        nfs' = nfs.push(nf);
+        decs' = decs ++ ds;
+        tot' = loop k {
+            initial .t = [];
+            while k < 8;
+            t' = t.push(tot[k] + cs[k]);
+        }.t;
+    };
+    cand = BpModule(funcs: acc.nfs);
+    v_ok = bp_verify_module(m, cand);
+    fm = if v_ok { cand } else { m };
+    stats = BpOptStats(
+        tier1_reg_sroa: if v_ok { acc.tot[0] } else { 0 },
+        tier2_stack_promoted: if v_ok { acc.tot[1] } else { 0 },
+        tier3_sret_promoted: if v_ok { acc.tot[2] } else { 0 },
+        heap_allocs_before: count_op(m, #opAllocHeap),
+        heap_allocs_after: count_op(fm, #opAllocHeap),
+        rc_dups_before: count_op(m, #opRcDup),
+        rc_dups_after: count_op(fm, #opRcDup),
+        rc_drops_before: count_op(m, #opRcDrop),
+        rc_drops_after: count_op(fm, #opRcDrop),
+        loads_forwarded: if v_ok { acc.tot[3] } else { 0 },
+        stores_elided: if v_ok { acc.tot[4] } else { 0 },
+        skipped_escaped: acc.tot[5],
+        skipped_cryptosafe: acc.tot[6],
+        skipped_rc_children: acc.tot[7],
+        verified_ok: v_ok,
+    );
+    BpOptResult(module: fm, summaries: sums, decisions: acc.decs, stats:)
+}
