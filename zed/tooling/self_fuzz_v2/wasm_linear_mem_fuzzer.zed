@@ -1,0 +1,492 @@
+//! Deterministic pure-Zed property fuzzer for standalone Wasm32 linear-memory `(ptr, len) -> i64` ABI
+//! (`zed/tooling/self_fuzz_v2/wasm_linear_mem_fuzzer.zed`).
+//!
+//! Exercises 0-length, 64 KiB page-crossing, OOB/double-free rejection, RFC 3629 multi-byte UTF-8, first-fit
+//! free-list reuse, and `((ptr as u64) << 32) | (len as u64)` ABI packing invariants.
+
+PortCaps = [];
+
+/// Property category targeted by one Wasm32 linear-memory fuzz case.
+type WasmMemFuzzCategory = #zeroLen
+    | #pageCrossing
+    | #oobReject
+    | #utf8Multibyte
+    | #freelistReuse
+    | #packUnpackAbi;
+
+/// Fail-closed validation errors for linear-memory fuzzer configuration.
+type WasmMemFuzzError = #invalidSeed | #invalidIterations | #invalidPages | #invalidCategoryHint;
+
+/// Configuration for deterministic Wasm32 linear-memory property fuzzing.
+struct WasmMemFuzzConfig { seed: int, iterations: int, min_pages: int, max_pages: int, category_hint: int }
+
+/// One allocated or freed block inside the standalone Wasm32 linear-memory reference model.
+struct LinMemBlock { ptr: int, cap: int, magic: int, live: bool, data: [int] }
+
+/// Standalone Wasm32 linear-memory reference model matching `wasm_linear_mem_abi.zed`.
+struct WasmLinMem { heap_ptr: int, cur_pages: int, max_pages: int, blocks: [LinMemBlock], page_grows: int }
+
+/// Outcome of executing a single deterministic property-fuzz case.
+struct WasmMemFuzzCaseResult {
+    seed: int,
+    category: WasmMemFuzzCategory,
+    passed: bool,
+    expected_reject: bool,
+    observed_reject: bool,
+    packed_ret: int,
+    pages_after: int,
+    live_blocks: int,
+    page_grows: int,
+    next_seed: int,
+}
+
+/// Aggregated summary across a multi-iteration linear-memory property-fuzz suite.
+struct WasmMemFuzzSummary {
+    total: int,
+    passed: int,
+    failed: int,
+    rejected_ok: int,
+    page_grows: int,
+    max_pages_seen: int,
+    all_zero_leak: bool,
+    final_seed: int,
+}
+
+local MASK62: int = 4611686018427387903;
+
+local MASK32: int = 4294967295;
+
+local PAGE_BYTES: int = 65536;
+
+local LIVE_MAGIC: int = 1514488881;
+
+/// Constructs a default [WasmMemFuzzConfig] for [seed] spanning all 6 boundary categories.
+wasm_mem_fuzz_default_config(seed: int) -> WasmMemFuzzConfig = WasmMemFuzzConfig(
+    seed:,
+    iterations: 24,
+    min_pages: 2,
+    max_pages: 16,
+    category_hint: -1,
+);
+
+/// Validates [cfg], failing closed with a typed [WasmMemFuzzError] on out-of-range inputs.
+validate_wasm_mem_fuzz_config(cfg: WasmMemFuzzConfig) -> #ok | WasmMemFuzzError = if cfg.seed <= 0 {
+    #invalidSeed
+} else if cfg.iterations <= 0 || cfg.iterations > 512 { #invalidIterations } else if cfg.min_pages < 2
+    || cfg.max_pages < cfg.min_pages
+    || cfg.max_pages > 256 { #invalidPages } else if cfg.category_hint < -1 || cfg.category_hint >= 6 {
+    #invalidCategoryHint
+} else { #ok };
+
+/// Advances deterministic 62-bit xorshift PRNG state [state] without signed overflow.
+wasm_mem_fuzz_rng_next(state: int) -> int {
+    base = if state <= 0 then 1 else bitAnd(state, MASK62);
+    s1 = bitAnd(bitXor(base, shl(base, 13)), MASK62);
+    s2 = bitXor(s1, shr(s1, 7));
+    s3 = bitAnd(bitXor(s2, shl(s2, 17)), MASK62);
+    if s3 == 0 then 1 else s3
+}
+
+local rng_range(state: int, lo: int, hi: int) -> (int, int) {
+    ns = wasm_mem_fuzz_rng_next(state);
+    span = hi - lo + 1;
+    if span <= 1 then (ns, lo) else (ns, lo + ns mod span)
+}
+
+/// Maps a category index `0..5` to its [WasmMemFuzzCategory] atom.
+fuzz_category_from_index(idx: int) -> WasmMemFuzzCategory {
+    k = if idx < 0 then 0 else idx mod 6;
+    if k == 0 { #zeroLen } else if k == 1 { #pageCrossing } else if k == 2 { #oobReject } else if k == 3 {
+        #utf8Multibyte
+    } else if k == 4 { #freelistReuse } else { #packUnpackAbi }
+}
+
+/// Returns the stable ASCII slug for [cat].
+fuzz_category_tag(cat: WasmMemFuzzCategory) -> Utf8String = match cat {
+    #zeroLen -> "zero_len",
+    #pageCrossing -> "page_crossing",
+    #oobReject -> "oob_reject",
+    #utf8Multibyte -> "utf8_multibyte",
+    #freelistReuse -> "freelist_reuse",
+    #packUnpackAbi -> "pack_unpack_abi",
+};
+
+/// Packs `(ptr, len)` into `((ptr & u32) << 32) | (len & u32)`, returning `0` on out-of-range inputs.
+pack_ptr_len_i64(ptr: int, len: int) -> int = if ptr < 0 || len < 0 || ptr > MASK32 || len > MASK32 {
+    0
+} else { bitOr(shl(bitAnd(ptr, MASK32), 32), bitAnd(len, MASK32)) };
+
+/// Extracts the 32-bit unsigned `ptr` half from a packed `(ptr, len) -> i64` return value.
+unpack_ptr_i64(packed: int) -> int = bitAnd(shr(packed, 32), MASK32);
+
+/// Extracts the 32-bit unsigned `len` half from a packed `(ptr, len) -> i64` return value.
+unpack_len_i64(packed: int) -> int = bitAnd(packed, MASK32);
+
+local is_cont(b: int) -> bool = bitAnd(b, 192) == 128;
+
+/// Validates [bs] against RFC 3629 UTF-8 rules (rejects overlongs, UTF-16 surrogates, > U+10FFFF,
+/// truncation).
+validate_utf8_bytes(bs: [int]) -> bool {
+    n = bs.len;
+    loop {
+        initial .i = 0;
+        initial .ok = true;
+        while i < n && ok;
+        b0 = bs[i];
+        step = if b0 < 0 || b0 > 255 { 0 } else if b0 < 128 { 1 } else if b0 >= 194
+            && b0 <= 223
+            && i + 1 < n
+            && is_cont(bs[i + 1]) { 2 } else if b0 >= 224
+            && b0 <= 239
+            && i + 2 < n
+            && is_cont(bs[i + 1])
+            && is_cont(bs[i + 2])
+            && !(b0 == 224 && bs[i + 1] < 160)
+            && !(b0 == 237 && bs[i + 1] >= 160) { 3 } else if b0 >= 240
+            && b0 <= 244
+            && i + 3 < n
+            && is_cont(bs[i + 1])
+            && is_cont(bs[i + 2])
+            && is_cont(bs[i + 3])
+            && !(b0 == 240 && bs[i + 1] < 144)
+            && !(b0 == 244 && bs[i + 1] >= 144) { 4 } else { 0 };
+        if step == 0 {
+            ok' = false;
+        } else {
+            i' = i + step;
+        }
+    }.ok
+}
+
+local lin_mem_new(c: WasmMemFuzzConfig) -> WasmLinMem = WasmLinMem(
+    heap_ptr: PAGE_BYTES,
+    cur_pages: c.min_pages,
+    max_pages: c.max_pages,
+    blocks: [],
+    page_grows: 0,
+);
+
+local replace_blk(bs: [LinMemBlock], idx: int, blk: LinMemBlock) -> [LinMemBlock] = loop i {
+    initial .out: [LinMemBlock] = [];
+    while i < bs.len;
+    out' = out.push(if i == idx then blk else bs[i]);
+}.out;
+
+local count_live(m: WasmLinMem) -> int = loop i {
+    initial .n = 0;
+    while i < m.blocks.len;
+    n' = if m.blocks[i].live then n + 1 else n;
+}.n;
+
+local find_blk(bs: [LinMemBlock], ptr: int, cap: int) -> int = loop i {
+    initial .f = -1;
+    while i < bs.len && f < 0;
+    hit = if ptr >= 0 then bs[i].ptr == ptr else !bs[i].live && bs[i].cap >= cap;
+    f' = if hit then i else f;
+}.f;
+
+local lin_mem_alloc(m: WasmLinMem, len: int) -> (WasmLinMem, int) {
+    lim = m.max_pages * PAGE_BYTES;
+    if len < 0 || len > lim { (m, 0) } else {
+        cap = if len < 8 then 8 else (len + 7) / 8 * 8;
+        fit = find_blk(m.blocks, -1, cap);
+        if fit >= 0 {
+            ob = m.blocks[fit];
+            nb = LinMemBlock(ptr: ob.ptr, cap: ob.cap, magic: LIVE_MAGIC, live: true, data: []);
+            (m with { blocks = replace_blk(m.blocks, fit, nb) }, ob.ptr)
+        } else {
+            (ptr, new_hp) = (m.heap_ptr + 8, m.heap_ptr + 8 + cap);
+            cur_b = m.cur_pages * PAGE_BYTES;
+            req_p = if new_hp > cur_b then (new_hp + PAGE_BYTES - 1) / PAGE_BYTES else m.cur_pages;
+            if new_hp <= m.heap_ptr || new_hp > lim || req_p > m.max_pages { (m, 0) } else {
+                nb = LinMemBlock(ptr:, cap:, magic: LIVE_MAGIC, live: true, data: []);
+                grew = if req_p > m.cur_pages then 1 else 0;
+                (
+                    m with {
+                        heap_ptr = new_hp,
+                        cur_pages = req_p,
+                        blocks = m.blocks.push(nb),
+                        page_grows = m.page_grows + grew,
+                    },
+                    ptr,
+                )
+            }
+        }
+    }
+}
+
+local lin_mem_dealloc(m: WasmLinMem, ptr: int, len: int) -> (WasmLinMem, bool) {
+    ok0 = ptr >= PAGE_BYTES + 8
+        && ptr < m.heap_ptr
+        && ptr mod 8 == 0
+        && len >= 0
+        && len <= m.max_pages * PAGE_BYTES;
+    idx = if ok0 then find_blk(m.blocks, ptr, 0) else -1;
+    if idx < 0 { (m, false) } else {
+        b = m.blocks[idx];
+        if !b.live || b.magic != LIVE_MAGIC || len > b.cap { (m, false) } else {
+            freed = LinMemBlock(ptr: b.ptr, cap: b.cap, magic: 0, live: false, data: []);
+            (m with { blocks = replace_blk(m.blocks, idx, freed) }, true)
+        }
+    }
+}
+
+local lin_mem_write(m: WasmLinMem, ptr: int, bs: [int]) -> (WasmLinMem, bool) {
+    cur_b = m.cur_pages * PAGE_BYTES;
+    idx = if ptr >= PAGE_BYTES && ptr + bs.len <= cur_b && ptr + bs.len >= ptr {
+        find_blk(m.blocks, ptr, 0)
+    } else { -1 };
+    if idx < 0 { (m, false) } else {
+        b = m.blocks[idx];
+        if !b.live || b.magic != LIVE_MAGIC || bs.len > b.cap { (m, false) } else {
+            (m with { blocks = replace_blk(m.blocks, idx, b with { data = bs }) }, true)
+        }
+    }
+}
+
+local lin_mem_read_utf8(m: WasmLinMem, ptr: int, len: int) -> ([int], bool) {
+    cur_b = m.cur_pages * PAGE_BYTES;
+    if ptr < PAGE_BYTES || len < 0 || ptr + len > cur_b || ptr + len < ptr { ([], false) } else if len == 0 {
+        ([], true)
+    } else {
+        idx = find_blk(m.blocks, ptr, 0);
+        if idx < 0 { ([], false) } else {
+            b = m.blocks[idx];
+            if !b.live || b.magic != LIVE_MAGIC || len > b.cap || len > b.data.len { ([], false) } else {
+                sl = loop i {
+                    initial .out: [int] = [];
+                    while i < len;
+                    out' = out.push(b.data[i]);
+                }.out;
+                if validate_utf8_bytes(sl) then (sl, true) else ([], false)
+            }
+        }
+    }
+}
+
+local lin_mem_abi_call(m: WasmLinMem, ptr: int, len: int) -> (WasmLinMem, int) {
+    (bs, r_ok) = lin_mem_read_utf8(m, ptr, len);
+    if !r_ok { (m, 0) } else {
+        (m1, out_p) = lin_mem_alloc(m, len);
+        if out_p == 0 { (m1, 0) } else {
+            (m2, w_ok) = if len == 0 then (m1, true) else lin_mem_write(m1, out_p, bs);
+            if !w_ok then (m2, 0) else (m2, pack_ptr_len_i64(out_p, len))
+        }
+    }
+}
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = a[i] == b[i];
+    }.eq;
+
+local mk_res(
+    seed: int,
+    cat: WasmMemFuzzCategory,
+    passed: bool,
+    exp_rej: bool,
+    ret: int,
+    m: WasmLinMem,
+    next_seed: int,
+) -> WasmMemFuzzCaseResult = WasmMemFuzzCaseResult(
+    seed:,
+    category: cat,
+    passed:,
+    expected_reject: exp_rej,
+    observed_reject: ret == 0,
+    packed_ret: ret,
+    pages_after: m.cur_pages,
+    live_blocks: count_live(m),
+    page_grows: m.page_grows,
+    next_seed:,
+);
+
+local build_valid_utf8(seed: int) -> ([int], int) {
+    (s1, rep) = rng_range(seed, 1, 3);
+    pat = [90, 195, 169, 226, 130, 172, 240, 159, 154, 128];
+    (if rep == 1 then pat else if rep == 2 then pat ++ pat else pat ++ pat ++ pat, s1)
+}
+
+local build_invalid_utf8(k: int) -> [int] = if k == 0 { [192, 128] } else if k == 1 {
+    [237, 160, 128]
+} else if k == 2 { [244, 144, 128, 128] } else if k == 3 { [224, 128, 175] } else if k == 4 {
+    [240, 159, 154]
+} else { [128] };
+
+local run_zero_len_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult {
+    (s1, mode) = rng_range(cfg.seed, 0, 2);
+    m0 = lin_mem_new(cfg);
+    if mode == 2 {
+        (m1, ret) = lin_mem_abi_call(m0, 0, 0);
+        mk_res(cfg.seed, #zeroLen, ret == 0 && count_live(m1) == 0, true, ret, m1, s1)
+    } else {
+        (m1, in_p) = lin_mem_alloc(m0, 0);
+        (m2, ret) = lin_mem_abi_call(m1, in_p, 0);
+        (out_p, out_l) = (unpack_ptr_i64(ret), unpack_len_i64(ret));
+        (m3, d1) = lin_mem_dealloc(m2, in_p, 0);
+        (m4, d2) = lin_mem_dealloc(m3, out_p, 0);
+        ok = in_p >= PAGE_BYTES + 8
+            && out_p >= PAGE_BYTES + 8
+            && out_p != in_p
+            && out_l == 0
+            && d1
+            && d2
+            && count_live(m4) == 0;
+        mk_res(cfg.seed, #zeroLen, ok, false, ret, m4, s1)
+    }
+}
+
+local run_page_crossing_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult {
+    (s1, pad) = rng_range(cfg.seed, 16, 128);
+    (pl, s2) = build_valid_utf8(s1);
+    fill_len = PAGE_BYTES - pad;
+    (m1, p_fill) = lin_mem_alloc(lin_mem_new(cfg), fill_len);
+    (m2, p_cr) = lin_mem_alloc(m1, pl.len + 256);
+    (m3, w_ok) = lin_mem_write(m2, p_cr, pl);
+    (m4, ret) = lin_mem_abi_call(m3, p_cr, pl.len);
+    (out_p, out_l) = (unpack_ptr_i64(ret), unpack_len_i64(ret));
+    (rb, rb_ok) = lin_mem_read_utf8(m4, out_p, out_l);
+    (m5, d1) = lin_mem_dealloc(m4, p_fill, fill_len);
+    (m6, d2) = lin_mem_dealloc(m5, p_cr, pl.len + 256);
+    (m7, d3) = lin_mem_dealloc(m6, out_p, out_l);
+    can_grow = cfg.max_pages > cfg.min_pages;
+    grow_ok = p_fill > 0
+        && p_cr > 0
+        && w_ok
+        && ret != 0
+        && rb_ok
+        && bytes_eq(rb, pl)
+        && m7.cur_pages > cfg.min_pages
+        && m7.page_grows >= 1
+        && d1
+        && d2
+        && d3
+        && count_live(m7) == 0;
+    ok = if can_grow then grow_ok else p_cr == 0 && d1 && count_live(m5) == 0;
+    mk_res(cfg.seed, #pageCrossing, ok, !can_grow, ret, m7, s2)
+}
+
+local run_oob_reject_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult {
+    (s1, kind) = rng_range(cfg.seed, 0, 4);
+    (m1, ptr) = lin_mem_alloc(lin_mem_new(cfg), 32);
+    (m2, rej) = if kind <= 1 {
+        (mx, p_bad) = lin_mem_alloc(m1, if kind == 0 then -16 else m1.max_pages * PAGE_BYTES + 64);
+        (mx, p_bad == 0)
+    } else if kind == 2 {
+        (mx, r_bad) = lin_mem_abi_call(m1, m1.cur_pages * PAGE_BYTES - 4, 16);
+        (mx, r_bad == 0)
+    } else if kind == 3 {
+        (mx, p_sm) = lin_mem_alloc(m1, 4);
+        (my, w_bad) = lin_mem_write(mx, p_sm, [65, 65, 65, 65, 65, 65, 65, 65, 65, 65]);
+        (mz, _) = lin_mem_dealloc(my, p_sm, 4);
+        (mz, !w_bad)
+    } else {
+        (mx, d_u) = lin_mem_dealloc(m1, ptr + 3, 8);
+        (my, d_1) = lin_mem_dealloc(mx, ptr, 32);
+        (mz, d_2) = lin_mem_dealloc(my, ptr, 32);
+        (mz, !d_u && d_1 && !d_2)
+    };
+    (m3, _) = if kind == 4 then (m2, true) else lin_mem_dealloc(m2, ptr, 32);
+    mk_res(cfg.seed, #oobReject, rej && count_live(m3) == 0, true, if rej then 0 else 1, m3, s1)
+}
+
+local run_utf8_multibyte_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult {
+    (s1, is_neg) = rng_range(cfg.seed, 0, 1);
+    (s2, bad_k) = rng_range(s1, 0, 5);
+    (bs, s3) = if is_neg == 1 then (build_invalid_utf8(bad_k), s2) else build_valid_utf8(s2);
+    (m1, ptr) = lin_mem_alloc(lin_mem_new(cfg), bs.len);
+    (m2, w_ok) = lin_mem_write(m1, ptr, bs);
+    (m3, ret) = lin_mem_abi_call(m2, ptr, bs.len);
+    (out_p, out_l) = (unpack_ptr_i64(ret), unpack_len_i64(ret));
+    (rb, rb_ok) = if is_neg == 1 then ([], false) else lin_mem_read_utf8(m3, out_p, out_l);
+    (m4, d1) = lin_mem_dealloc(m3, ptr, bs.len);
+    (m5, d2) = if is_neg == 1 then (m4, true) else lin_mem_dealloc(m4, out_p, out_l);
+    ok = if is_neg == 1 { w_ok && ret == 0 && d1 && count_live(m5) == 0 } else {
+        w_ok && ret != 0 && out_l == bs.len && rb_ok && bytes_eq(rb, bs) && d1 && d2 && count_live(m5) == 0
+    };
+    mk_res(cfg.seed, #utf8Multibyte, ok, is_neg == 1, ret, m5, s3)
+}
+
+local run_freelist_reuse_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult {
+    (s1, sz) = rng_range(cfg.seed, 16, 128);
+    (m1, p1) = lin_mem_alloc(lin_mem_new(cfg), sz);
+    (m2, d1) = lin_mem_dealloc(m1, p1, sz);
+    (m3, p2) = lin_mem_alloc(m2, sz);
+    (m4, d2) = lin_mem_dealloc(m3, p2, sz);
+    (m5, p3) = lin_mem_alloc(m4, sz + 64);
+    (m6, d3) = lin_mem_dealloc(m5, p3, sz + 64);
+    ok = p1 > 0 && d1 && p2 == p1 && d2 && p3 > p1 && d3 && count_live(m6) == 0;
+    mk_res(cfg.seed, #freelistReuse, ok, false, pack_ptr_len_i64(p2, sz), m6, s1)
+}
+
+local run_pack_unpack_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult {
+    (s1, p_off) = rng_range(cfg.seed, 8, 131072);
+    (s2, l_val) = rng_range(s1, 0, 65536);
+    ptr = PAGE_BYTES + p_off;
+    packed = pack_ptr_len_i64(ptr, l_val);
+    ok = unpack_ptr_i64(packed) == ptr
+        && unpack_len_i64(packed) == l_val
+        && pack_ptr_len_i64(-1, l_val) == 0
+        && pack_ptr_len_i64(ptr, MASK32 + 1) == 0;
+    mk_res(cfg.seed, #packUnpackAbi, ok, false, packed, lin_mem_new(cfg), s2)
+}
+
+/// Runs a single deterministic Wasm32 linear-memory property-fuzz case for [cfg].
+run_wasm_mem_fuzz_case(cfg: WasmMemFuzzConfig) -> WasmMemFuzzCaseResult
+    | WasmMemFuzzError = match validate_wasm_mem_fuzz_config(cfg) {
+    (er is WasmMemFuzzError) -> er,
+    #ok -> match fuzz_category_from_index(if cfg.category_hint >= 0 then cfg.category_hint else cfg.seed) {
+        #zeroLen -> run_zero_len_case(cfg),
+        #pageCrossing -> run_page_crossing_case(cfg),
+        #oobReject -> run_oob_reject_case(cfg),
+        #utf8Multibyte -> run_utf8_multibyte_case(cfg),
+        #freelistReuse -> run_freelist_reuse_case(cfg),
+        #packUnpackAbi -> run_pack_unpack_case(cfg),
+    },
+};
+
+/// Executes [cfg.iterations] deterministic property-fuzz cases across categories and returns a summary.
+run_wasm_mem_fuzz_suite(cfg: WasmMemFuzzConfig) -> WasmMemFuzzSummary
+    | WasmMemFuzzError = match validate_wasm_mem_fuzz_config(cfg) {
+    (er is WasmMemFuzzError) -> er,
+    #ok -> {
+        st = loop i {
+            initial .cur_seed = cfg.seed;
+            initial .passed = 0;
+            initial .failed = 0;
+            initial .rej_ok = 0;
+            initial .grows = 0;
+            initial .max_pg = cfg.min_pages;
+            initial .zero_leak = true;
+            while i < cfg.iterations;
+            hint = if cfg.category_hint >= 0 then cfg.category_hint else i mod 6;
+            match run_wasm_mem_fuzz_case(cfg with { seed = cur_seed, category_hint = hint }) {
+                (res is WasmMemFuzzCaseResult) -> {
+                    cur_seed' = res.next_seed;
+                    passed' = passed + (if res.passed then 1 else 0);
+                    failed' = failed + (if res.passed then 0 else 1);
+                    rej_ok' = rej_ok + (if res.expected_reject && res.observed_reject then 1 else 0);
+                    grows' = grows + res.page_grows;
+                    max_pg' = if res.pages_after > max_pg then res.pages_after else max_pg;
+                    zero_leak' = zero_leak && res.live_blocks == 0;
+                },
+                _ -> {
+                    failed' = failed + 1;
+                    zero_leak' = false;
+                },
+            };
+        };
+        WasmMemFuzzSummary(
+            total: cfg.iterations,
+            passed: st.passed,
+            failed: st.failed,
+            rejected_ok: st.rej_ok,
+            page_grows: st.grows,
+            max_pages_seen: st.max_pg,
+            all_zero_leak: st.zero_leak,
+            final_seed: st.cur_seed,
+        )
+    },
+};
