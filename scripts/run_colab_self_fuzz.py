@@ -2,8 +2,10 @@
 """Multi-Account Google Colab High-Mem Bootstrapped Self-Fuzzing Orchestrator.
 
 Shards deterministic seed ranges of ``scripts/run_bootstrapped_self_fuzz.sh``
-(driving ``/home/luke/Work/libzed/src/fuzz_smt/`` against the bootstrapped ``$ZEDC``
-compiler) across idle Colab High-Mem VMs via ``fleet_resources.py colab exec``.
+(driving ``zed/tooling/self_fuzz/``, ``zed/tooling/self_fuzz_v2/`` if landed,
+domain v0.9.1 pure-Zed harnesses, and ``/home/luke/Work/libzed/src/fuzz_smt/``
+against the bootstrapped ``$ZEDC`` compiler) across idle Colab High-Mem VMs via
+``fleet_resources.py colab exec``.
 
 Strict operational invariants:
   1. ZERO-STANDBY BILLING:
@@ -55,6 +57,8 @@ class ShardSpec:
     jobs_per_shard: int
     budget_secs: int
     wasm_target: str
+    run_harnesses: bool = True
+    run_live_generators: bool = True
 
 
 def scrub_colab_output(text: str) -> str:
@@ -90,6 +94,9 @@ def compute_shards(
     jobs_per_shard: int,
     budget_secs: int,
     wasm_target: str,
+    all_shards_harnesses: bool = False,
+    skip_harnesses: bool = False,
+    skip_live_generators: bool = False,
 ) -> list[ShardSpec]:
     """Deterministically partition [seed, seed + total_iters - 1] across `shards`."""
     if shards < 1:
@@ -121,6 +128,8 @@ def compute_shards(
                 jobs_per_shard=min(jobs_per_shard, cnt),
                 budget_secs=budget_secs,
                 wasm_target=wasm_target,
+                run_harnesses=(not skip_harnesses) and (all_shards_harnesses or idx == 0),
+                run_live_generators=not skip_live_generators,
             )
         )
         offset += cnt
@@ -205,13 +214,63 @@ def select_idle_profiles(status_data: dict[str, Any], max_hm_per_acct: int) -> l
     return ready
 
 
+def _add_tree_files(
+    tf: tarfile.TarFile,
+    base_dir: Path,
+    sub_dir: Path,
+    arc_prefix: str,
+    *,
+    include_tests: bool = True,
+) -> int:
+    """Add all `.zed` and `zed.manifest` files under `sub_dir` into `tf` deterministically."""
+    if not sub_dir.is_dir():
+        return 0
+    added = 0
+    for root, dirs, files in os.walk(sub_dir):
+        dirs[:] = sorted(
+            d for d in dirs if not d.startswith(".") and (include_tests or d != "tests")
+        )
+        for fname in sorted(files):
+            if fname.endswith(".zed") or fname == "zed.manifest":
+                full = Path(root) / fname
+                rel = full.relative_to(base_dir)
+                tf.add(str(full), arcname=f"{arc_prefix}/{rel.as_posix()}")
+                added += 1
+    return added
+
+
+def discover_payload_inventory(repo_root: Path, libzed_dir: Path) -> dict[str, int]:
+    """Summarize wired `self_fuzz`, `self_fuzz_v2`, domain harness, and `libzed/src/fuzz_smt` counts."""
+    def count_zed(p: Path) -> int:
+        if not p.is_dir():
+            return 0
+        return sum(1 for item in p.rglob("*.zed") if item.is_file())
+
+    sf_dir = repo_root / "zed" / "tooling" / "self_fuzz"
+    sf2_dir = repo_root / "zed" / "tooling" / "self_fuzz_v2"
+    domain_tests = [
+        repo_root / "zed" / "lib" / "dynlib" / "tests" / "zabi_header_v1_tests.zed",
+        repo_root / "zed" / "lib" / "dynlib" / "tests" / "zabi_dynlib_e2e_rtg_tests.zed",
+        repo_root / "zed" / "backend" / "wasm_full" / "tests" / "wasm_playground_linear_mem_abi_rtg_tests.zed",
+        repo_root / "zed" / "backend" / "fpga_kintex7" / "tests" / "k7_bram36_ecc_rtg_tests.zed",
+        repo_root / "zed" / "lib" / "fpga" / "tests" / "fpga_hamming_secded_rtg_tests.zed",
+        repo_root / "zed" / "lib" / "fuzz_smt" / "tests" / "unified_corpus_runner_rtg_tests.zed",
+    ]
+    return {
+        "self_fuzz_zed_files": count_zed(sf_dir),
+        "self_fuzz_v2_zed_files": count_zed(sf2_dir),
+        "domain_harnesses": sum(1 for item in domain_tests if item.is_file()),
+        "libzed_fuzz_smt_zed_files": count_zed(libzed_dir / "src" / "fuzz_smt"),
+    }
+
+
 def build_payload_tar_xz(
     *,
     repo_root: Path,
     zedc_path: Path,
     libzed_dir: Path,
 ) -> bytes:
-    """Create a minimal compressed tar.xz payload with zedc, runner, rt_shim.c, and libzed/src/fuzz_smt."""
+    """Create a compressed tar.xz payload with zedc, runner, rt_shim.c, self_fuzz/v2, domain harnesses, and libzed/src/fuzz_smt."""
     runner = repo_root / "scripts" / "run_bootstrapped_self_fuzz.sh"
     rt_shim = repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
     fuzz_smt_dir = libzed_dir / "src" / "fuzz_smt"
@@ -224,13 +283,37 @@ def build_payload_tar_xz(
         tf.add(str(zedc_path), arcname="payload/bin/zedc")
         tf.add(str(runner), arcname="payload/repo/scripts/run_bootstrapped_self_fuzz.sh")
         tf.add(str(rt_shim), arcname="payload/repo/zed/selfhost/stage1_driver/rt_shim.c")
-        for root, dirs, files in os.walk(fuzz_smt_dir):
-            dirs[:] = sorted(d for d in dirs if d != "tests" and not d.startswith("."))
-            for fname in sorted(files):
-                if fname.endswith(".zed") or fname == "zed.manifest":
-                    full = Path(root) / fname
-                    rel = full.relative_to(libzed_dir)
-                    tf.add(str(full), arcname=f"payload/libzed/{rel.as_posix()}")
+
+        # Pack libzed manifest + src/fuzz_smt (including RTG tests).
+        libzed_manifest = libzed_dir / "zed.manifest"
+        if libzed_manifest.is_file():
+            tf.add(str(libzed_manifest), arcname="payload/libzed/zed.manifest")
+        _add_tree_files(tf, libzed_dir, fuzz_smt_dir, "payload/libzed", include_tests=True)
+
+        # Pack `zed/tooling/zed.manifest`, `zed/tooling/self_fuzz/`, and `zed/tooling/self_fuzz_v2/` (if present).
+        for rel_file in (
+            "zed/tooling/zed.manifest",
+            "zed/lib/zed.manifest",
+            "zed/lib/crypto/blake3.zed",
+            "zed/lib/fpga/fpga_hamming_secded.zed",
+            "zed/lib/fpga/tests/fpga_hamming_secded_rtg_tests.zed",
+            "zed/backend/zed.manifest",
+            "zed/backend/fpga_kintex7/k7_bram36_ecc.zed",
+            "zed/backend/fpga_kintex7/tests/k7_bram36_ecc_rtg_tests.zed",
+        ):
+            full = repo_root / rel_file
+            if full.is_file():
+                tf.add(str(full), arcname=f"payload/repo/{rel_file}")
+
+        for rel_dir in (
+            "zed/tooling/self_fuzz",
+            "zed/tooling/self_fuzz_v2",
+            "zed/lib/dynlib",
+            "zed/lib/fuzz_smt",
+            "zed/backend/wasm_full",
+        ):
+            _add_tree_files(tf, repo_root, repo_root / rel_dir, "payload/repo", include_tests=True)
+
     return buf.getvalue()
 
 
@@ -238,6 +321,13 @@ def build_remote_shard_script(spec: ShardSpec, payload_b64: str) -> str:
     """Render the self-contained bash script executed on one Colab High-Mem VM via ``colab exec``."""
     # Per-shard command timeout leaves 20s headroom for reproducer archive emission & cleanup.
     cmd_budget = max(20, spec.budget_secs - 20)
+    extra_flags: list[str] = []
+    if not spec.run_harnesses:
+        extra_flags.append("--skip-harnesses")
+    if not spec.run_live_generators:
+        extra_flags.append("--skip-live-generators")
+    extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
+
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 
@@ -270,12 +360,14 @@ timeout --kill-after=10 {cmd_budget} bash "$WORK/payload/repo/scripts/run_bootst
   --jobs {spec.jobs_per_shard} \\
   --iters {spec.iters} \\
   --seed {spec.seed_start} \\
-  --wasm-target {spec.wasm_target} \\
+  --wasm-target {spec.wasm_target}{extra_str} \\
   --out-dir "$WORK/out" || FUZZ_RC=$?
 
 if [ -d "$WORK/out/reproducers" ] && [ -n "$(ls -A "$WORK/out/reproducers" 2>/dev/null)" ]; then
   echo "{REPRO_B64_START}"
-  tar -czf - -C "$WORK/out" summary.txt reproducers | base64 -w 76
+  TAR_ITEMS=(summary.txt reproducers)
+  [ -f "$WORK/out/triage.txt" ] && TAR_ITEMS+=(triage.txt)
+  tar -czf - -C "$WORK/out" "${{TAR_ITEMS[@]}}" | base64 -w 76
   echo "{REPRO_B64_END}"
 fi
 
@@ -443,7 +535,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dry-run", action="store_true", help="Validate config & emit shard plan without provisioning VMs")
     ap.add_argument("--shards", type=int, default=2, help="Number of parallel Colab High-Mem shards (default: 2)")
     ap.add_argument("--budget-secs", type=int, default=600, help="Per-shard wall-clock budget in seconds (default: 600)")
-    ap.add_argument("--zedc", required=True, help="Path to bootstrapped zedc compiler binary")
+    default_zedc = os.environ.get("ZEDC_BIN") or os.environ.get("ZEDC")
+    if not default_zedc and os.access("/tmp/stage2_latest", os.X_OK):
+        default_zedc = "/tmp/stage2_latest"
+    ap.add_argument(
+        "--zedc",
+        default=default_zedc,
+        required=default_zedc is None,
+        help="Path to bootstrapped zedc compiler binary (defaults to $ZEDC_BIN or /tmp/stage2_latest)",
+    )
     ap.add_argument(
         "--libzed-dir",
         default=os.environ.get("LIBZED_DIR", "/home/luke/Work/libzed"),
@@ -480,6 +580,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default=str(repo_root / "target" / "colab_self_fuzz"),
         help="Local directory for shard logs, reproducers, and JSON report",
+    )
+    ap.add_argument(
+        "--skip-harnesses",
+        action="store_true",
+        help="Skip deterministic pure-Zed harnesses on all Colab shards",
+    )
+    ap.add_argument(
+        "--all-shards-harnesses",
+        action="store_true",
+        help="Run deterministic pure-Zed harnesses on every shard (default: shard 0 only)",
+    )
+    ap.add_argument(
+        "--skip-live-generators",
+        action="store_true",
+        help="Skip 15-generator self_fuzz live corpus emitter on Colab shards",
     )
     ap.add_argument("--fleet-dir", default=None, help="Path to gemini-fleet directory or fleet_resources.py")
     ap.add_argument("--json", action="store_true", help="Print structured JSON output")
@@ -537,10 +652,15 @@ def main(argv: list[str] | None = None) -> int:
             jobs_per_shard=args.jobs_per_shard,
             budget_secs=args.budget_secs,
             wasm_target=args.wasm_target,
+            all_shards_harnesses=args.all_shards_harnesses,
+            skip_harnesses=args.skip_harnesses,
+            skip_live_generators=args.skip_live_generators,
         )
     except ValueError as exc:
         print(f"run_colab_self_fuzz: ERROR: {exc}", file=sys.stderr)
         return 2
+
+    payload_inventory = discover_payload_inventory(repo_root, libzed_dir)
 
     fleet_script = locate_fleet_script(args.fleet_dir)
     if fleet_script is None and not args.dry_run:
@@ -608,6 +728,7 @@ def main(argv: list[str] | None = None) -> int:
             "max_estimated_cu": max_est_cu,
             "zero_standby_enforced": True,
             "pmu_disabled_enforced": True,
+            "payload_inventory": payload_inventory,
             "discovered_profiles": idle_profiles,
             "status_warning": status_warning,
             "reaper_cmd": [
@@ -644,6 +765,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  shards: {plan['shards']} (total_iters={total_iters}, seed={args.seed}, budget_secs={args.budget_secs})")
             print(f"  max_estimated_cu: {max_est_cu} CU (High-Mem {HIGH_MEM_CU_PER_HR} CU/hr, ZERO standby)")
             print("  guards: zero_standby=1 (auto-stop, no --keep, 15s reaper) pmu_forbidden=1")
+            print(
+                f"  payload_inventory: self_fuzz={payload_inventory['self_fuzz_zed_files']} "
+                f"self_fuzz_v2={payload_inventory['self_fuzz_v2_zed_files']} "
+                f"domain_harnesses={payload_inventory['domain_harnesses']} "
+                f"libzed_fuzz_smt={payload_inventory['libzed_fuzz_smt_zed_files']}"
+            )
             if status_warning:
                 print(f"  status_note: {status_warning}")
             print(f"  discovered_profiles: {len(idle_profiles)}")
@@ -753,6 +880,9 @@ def main(argv: list[str] | None = None) -> int:
                 jobs_per_shard=args.jobs_per_shard,
                 budget_secs=args.budget_secs,
                 wasm_target=args.wasm_target,
+                all_shards_harnesses=args.all_shards_harnesses,
+                skip_harnesses=args.skip_harnesses,
+                skip_live_generators=args.skip_live_generators,
             )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(shard_specs)) as pool:
