@@ -1,0 +1,475 @@
+//! Pure-Zed (`PortCaps = []`) PCIe Gen2 Transaction Layer Packet (TLP) 3DW/4DW header parser and encoder,
+//! split-completion tag tracker with timeout accounting, and 3-channel (P/NP/CPL) modular credit flow
+//! controller (`zed/lib/fpga/pcie_gen2_tlp_codec.zed`).
+
+PortCaps = [];
+
+import fpga.pcie_gen2_tlp_codec_helpers.{
+    CplStatus,
+    PCIE_MAX_CPL_BYTES,
+    PCIE_MAX_TAGS,
+    PCIE_MAX_TLP_DW,
+    PcieTlpErr,
+    TLP_FMT_3DW_DATA,
+    TLP_FMT_4DW_DATA,
+    TLP_FMT_4DW_NO_DATA,
+    TagAllocResult,
+    TagEntry,
+    TagStatus,
+    TagTracker,
+    TagTrackerSummary,
+    TlpHeader,
+    TlpKind,
+    TlpPacket,
+    pcie_classify_fmt_type,
+    pcie_crosses_4kb,
+    pcie_decode_cpl_status,
+    pcie_encode_cpl_status,
+    pcie_first_be_offset,
+    pcie_is_u32,
+    pcie_is_valid_mps,
+    pcie_validate_byte_enables,
+};
+
+local is_cpl_kind(k: TlpKind) -> bool = match k { #cpl -> true, #cpld -> true, _ -> false };
+
+local is_msg_kind(k: TlpKind) -> bool = match k { #msg -> true, #msgd -> true, _ -> false };
+
+local is_mem_kind(k: TlpKind) -> bool = match k {
+    #mrd32 -> true,
+    #mrd64 -> true,
+    #mwr32 -> true,
+    #mwr64 -> true,
+    _ -> false,
+};
+
+local free_tag_entry(tag: int) -> TagEntry = TagEntry(
+    tag:,
+    status: #free,
+    req_id: 0,
+    expected_bytes: 0,
+    received_bytes: 0,
+    next_lower_addr: 0,
+    issue_cycle: 0,
+    cpl_count: 0,
+    last_status: #sc,
+);
+
+local upd_tag(e: TagEntry, st: TagStatus, rcvd: int, la: int, last_st: CplStatus) -> TagEntry = TagEntry(
+    tag: e.tag,
+    status: st,
+    req_id: e.req_id,
+    expected_bytes: e.expected_bytes,
+    received_bytes: rcvd,
+    next_lower_addr: la,
+    issue_cycle: e.issue_cycle,
+    cpl_count: e.cpl_count + 1,
+    last_status: last_st,
+);
+
+local set_tag(tr: TagTracker, tag: int, e: TagEntry, da: int, dc: int, de: int) -> TagTracker = TagTracker(
+    max_tags: tr.max_tags,
+    timeout_cycles: tr.timeout_cycles,
+    cur_cycle: tr.cur_cycle,
+    next_alloc: tr.next_alloc,
+    entries: tr.entries.set(tag, e),
+    active_count: tr.active_count + da,
+    completed_count: tr.completed_count + dc,
+    timeout_count: tr.timeout_count,
+    error_count: tr.error_count + de,
+);
+
+local dw0_length(dw0: int) -> int {
+    r = bitAnd(dw0, 1023);
+    if r == 0 { PCIE_MAX_TLP_DW } else { r }
+}
+
+local parse_cpl_hdr(kind: TlpKind, fmt: int, tlp_type: int, dw0: int, dw1: int, dw2: int) -> TlpHeader
+    | PcieTlpErr {
+    raw_bc = bitAnd(dw1, 4095);
+    match pcie_decode_cpl_status(bitAnd(shr(dw1, 13), 7)) {
+        (e is PcieTlpErr) -> e,
+        (st is CplStatus) -> TlpHeader(
+            kind:,
+            fmt:,
+            tlp_type:,
+            is_4dw: false,
+            has_data: fmt == TLP_FMT_3DW_DATA,
+            tc: bitAnd(shr(dw0, 20), 7),
+            td: bitAnd(shr(dw0, 15), 1) != 0,
+            ep: bitAnd(shr(dw0, 14), 1) != 0,
+            attr: bitAnd(shr(dw0, 12), 3),
+            length_dw: dw0_length(dw0),
+            req_id: bitAnd(shr(dw2, 16), 65535),
+            tag: bitAnd(shr(dw2, 8), 255),
+            first_be: 0,
+            last_be: 0,
+            addr_hi: 0,
+            addr_lo: 0,
+            cpl_id: bitAnd(shr(dw1, 16), 65535),
+            cpl_status: st,
+            bcm: bitAnd(shr(dw1, 12), 1) != 0,
+            byte_count: if raw_bc == 0 { PCIE_MAX_CPL_BYTES } else { raw_bc },
+            lower_addr: bitAnd(dw2, 127),
+        ),
+    }
+}
+
+local check_req_rules(
+    kind: TlpKind,
+    is_4dw: bool,
+    length_dw: int,
+    first_be: int,
+    last_be: int,
+    addr_hi: int,
+    addr_lo: int,
+) -> bool | PcieTlpErr {
+    if is_msg_kind(kind) { true } else if !is_mem_kind(kind) && length_dw != 1 {
+        #invalidLength
+    } else if bitAnd(addr_lo, 3) != 0 { #unalignedAddress } else if is_4dw && addr_hi == 0 {
+        #unalignedAddress
+    } else {
+        match pcie_validate_byte_enables(length_dw, first_be, last_be) {
+            (e is PcieTlpErr) -> e,
+            _ -> if is_mem_kind(kind) && pcie_crosses_4kb(addr_lo, length_dw) { #crosses4kbBoundary } else {
+                true
+            },
+        }
+    }
+}
+
+local parse_req_hdr(kind: TlpKind, fmt: int, tt: int, dw0: int, dw1: int, dw2: int, dw3: int) -> TlpHeader
+    | PcieTlpErr {
+    is_4dw = fmt == TLP_FMT_4DW_NO_DATA || fmt == TLP_FMT_4DW_DATA;
+    length_dw = dw0_length(dw0);
+    last_be = bitAnd(shr(dw1, 4), 15);
+    first_be = bitAnd(dw1, 15);
+    addr_hi = if is_4dw { dw2 } else { 0 };
+    addr_lo = if is_4dw { dw3 } else { dw2 };
+    match check_req_rules(kind, is_4dw, length_dw, first_be, last_be, addr_hi, addr_lo) {
+        (e is PcieTlpErr) -> e,
+        _ -> TlpHeader(
+            kind:,
+            fmt:,
+            tlp_type: tt,
+            is_4dw:,
+            has_data: fmt == TLP_FMT_3DW_DATA || fmt == TLP_FMT_4DW_DATA,
+            tc: bitAnd(shr(dw0, 20), 7),
+            td: bitAnd(shr(dw0, 15), 1) != 0,
+            ep: bitAnd(shr(dw0, 14), 1) != 0,
+            attr: bitAnd(shr(dw0, 12), 3),
+            length_dw:,
+            req_id: bitAnd(shr(dw1, 16), 65535),
+            tag: bitAnd(shr(dw1, 8), 255),
+            first_be:,
+            last_be:,
+            addr_hi:,
+            addr_lo:,
+            cpl_id: 0,
+            cpl_status: #sc,
+            bcm: false,
+            byte_count: 0,
+            lower_addr: 0,
+        ),
+    }
+}
+
+/// Parses a PCIe Gen2 3DW or 4DW TLP header from raw 32-bit wire doublewords [words].
+pcie_parse_tlp_header(words: [int]) -> TlpHeader | PcieTlpErr {
+    if words.len < 3 { #truncatedHeader } else if !pcie_is_u32(words[0])
+        || !pcie_is_u32(words[1])
+        || !pcie_is_u32(words[2]) { #invalidWord32 } else {
+        dw0 = words[0];
+        fmt = bitAnd(shr(dw0, 29), 7);
+        tt = bitAnd(shr(dw0, 24), 31);
+        match pcie_classify_fmt_type(fmt, tt) {
+            (e is PcieTlpErr) -> e,
+            (kind is TlpKind) -> {
+                is_4dw = fmt == TLP_FMT_4DW_NO_DATA || fmt == TLP_FMT_4DW_DATA;
+                if is_4dw && words.len < 4 { #truncatedHeader } else if is_4dw && !pcie_is_u32(words[3]) {
+                    #invalidWord32
+                } else if is_cpl_kind(kind) { parse_cpl_hdr(kind, fmt, tt, dw0, words[1], words[2]) } else {
+                    dw3 = if is_4dw { words[3] } else { 0 };
+                    parse_req_hdr(kind, fmt, tt, dw0, words[1], words[2], dw3)
+                }
+            },
+        }
+    }
+}
+
+local validate_header_fields(hdr: TlpHeader) -> bool | PcieTlpErr {
+    if hdr.tc < 0
+        || hdr.tc > 7
+        || hdr.attr < 0
+        || hdr.attr > 3
+        || hdr.req_id < 0
+        || hdr.req_id > 65535
+        || hdr.tag < 0
+        || hdr.tag > 255 { #invalidFieldRange } else if hdr.length_dw < 1 || hdr.length_dw > PCIE_MAX_TLP_DW {
+        #invalidLength
+    } else {
+        match pcie_classify_fmt_type(hdr.fmt, hdr.tlp_type) {
+            (e is PcieTlpErr) -> e,
+            (k is TlpKind) -> {
+                exp_4dw = hdr.fmt == TLP_FMT_4DW_NO_DATA || hdr.fmt == TLP_FMT_4DW_DATA;
+                exp_data = hdr.fmt == TLP_FMT_3DW_DATA || hdr.fmt == TLP_FMT_4DW_DATA;
+                if k != hdr.kind || hdr.is_4dw != exp_4dw || hdr.has_data != exp_data {
+                    #invalidFmtType
+                } else if is_cpl_kind(hdr.kind) {
+                    if hdr.cpl_id < 0
+                        || hdr.cpl_id > 65535
+                        || hdr.byte_count < 1
+                        || hdr.byte_count > PCIE_MAX_CPL_BYTES
+                        || hdr.lower_addr < 0
+                        || hdr.lower_addr > 127 { #invalidFieldRange } else { true }
+                } else if is_msg_kind(hdr.kind) {
+                    if !pcie_is_u32(hdr.addr_hi)
+                        || !pcie_is_u32(hdr.addr_lo)
+                        || hdr.first_be < 0
+                        || hdr.first_be > 15
+                        || hdr.last_be < 0
+                        || hdr.last_be > 15 { #invalidFieldRange } else { true }
+                } else if !pcie_is_u32(hdr.addr_lo) || !pcie_is_u32(hdr.addr_hi) {
+                    #invalidWord32
+                } else if !hdr.is_4dw && hdr.addr_hi != 0 { #unalignedAddress } else {
+                    check_req_rules(
+                        hdr.kind,
+                        hdr.is_4dw,
+                        hdr.length_dw,
+                        hdr.first_be,
+                        hdr.last_be,
+                        hdr.addr_hi,
+                        hdr.addr_lo,
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Encodes a validated [TlpHeader] into canonical 3DW or 4DW 32-bit wire doublewords.
+pcie_encode_tlp_header(hdr: TlpHeader) -> [int] | PcieTlpErr {
+    match validate_header_fields(hdr) {
+        (e is PcieTlpErr) -> e,
+        _ -> {
+            len_f = if hdr.length_dw == PCIE_MAX_TLP_DW { 0 } else { hdr.length_dw };
+            td_b = if hdr.td { shl(1, 15) } else { 0 };
+            ep_b = if hdr.ep { shl(1, 14) } else { 0 };
+            dw0 = bitOr(
+                bitOr(shl(hdr.fmt, 29), shl(hdr.tlp_type, 24)),
+                bitOr(bitOr(shl(hdr.tc, 20), bitOr(td_b, ep_b)), bitOr(shl(hdr.attr, 12), len_f)),
+            );
+            if is_cpl_kind(hdr.kind) {
+                bc_f = if hdr.byte_count == PCIE_MAX_CPL_BYTES { 0 } else { hdr.byte_count };
+                bcm_b = if hdr.bcm { shl(1, 12) } else { 0 };
+                st_b = shl(pcie_encode_cpl_status(hdr.cpl_status), 13);
+                dw1 = bitOr(shl(hdr.cpl_id, 16), bitOr(st_b, bitOr(bcm_b, bc_f)));
+                dw2 = bitOr(shl(hdr.req_id, 16), bitOr(shl(hdr.tag, 8), hdr.lower_addr));
+                [dw0, dw1, dw2]
+            } else {
+                dw1 = bitOr(
+                    shl(hdr.req_id, 16),
+                    bitOr(shl(hdr.tag, 8), bitOr(shl(hdr.last_be, 4), hdr.first_be)),
+                );
+                if hdr.is_4dw { [dw0, dw1, hdr.addr_hi, hdr.addr_lo] } else { [dw0, dw1, hdr.addr_lo] }
+            }
+        },
+    }
+}
+
+/// Parses a complete TLP packet (header, payload, and optional ECRC digest) enforcing [mps_bytes].
+pcie_parse_tlp_packet(words: [int], mps_bytes: int) -> TlpPacket | PcieTlpErr {
+    if !pcie_is_valid_mps(mps_bytes) { #invalidFcConfig } else {
+        match pcie_parse_tlp_header(words) {
+            (e is PcieTlpErr) -> e,
+            (hdr is TlpHeader) -> {
+                hdr_dws = if hdr.is_4dw { 4 } else { 3 };
+                pay_dws = if hdr.has_data { hdr.length_dw } else { 0 };
+                ecrc_dws = if hdr.td { 1 } else { 0 };
+                if hdr.has_data && hdr.length_dw * 4 > mps_bytes { #invalidLength } else if words.len
+                    != hdr_dws + pay_dws + ecrc_dws { #payloadLengthMismatch } else {
+                    scan = loop i {
+                        initial .out: [int] = [];
+                        initial .bad = false;
+                        while !bad && i < pay_dws;
+                        w = words[hdr_dws + i];
+                        bad' = !pcie_is_u32(w);
+                        out' = if bad' { out } else { out.push(w) };
+                    };
+                    ecrc_w = if hdr.td { words[hdr_dws + pay_dws] } else { 0 };
+                    if scan.bad || hdr.td && !pcie_is_u32(ecrc_w) { #invalidWord32 } else {
+                        TlpPacket(header: hdr, payload: scan.out, ecrc_word: ecrc_w, has_ecrc: hdr.td)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Initializes a PCIe Gen2 completion tag tracker with [max_tags] (`1..=256`) and [timeout_cycles] (`> 0`).
+pcie_tag_tracker_init(max_tags: int, timeout_cycles: int) -> TagTracker | PcieTlpErr {
+    if max_tags < 1 || max_tags > PCIE_MAX_TAGS || timeout_cycles <= 0 { #invalidTagConfig } else {
+        entries = loop i {
+            initial .acc: [TagEntry] = [];
+            while i < max_tags;
+            acc' = acc.push(free_tag_entry(i));
+        }.acc;
+        TagTracker(
+            max_tags:,
+            timeout_cycles:,
+            cur_cycle: 0,
+            next_alloc: 0,
+            entries:,
+            active_count: 0,
+            completed_count: 0,
+            timeout_count: 0,
+            error_count: 0,
+        )
+    }
+}
+
+/// Allocates the next free tag in round-robin order for a non-posted request from [req_id].
+pcie_tag_alloc(tr: TagTracker, req_id: int, exp_b: int, fbe: int, addr_lo: int) -> TagAllocResult
+    | PcieTlpErr {
+    if req_id < 0 || req_id > 65535 || fbe < 0 || fbe > 15 || !pcie_is_u32(addr_lo) {
+        #invalidFieldRange
+    } else if exp_b < 1 || exp_b > PCIE_MAX_CPL_BYTES { #invalidLength } else {
+        found = loop k {
+            initial .idx = -1;
+            while idx < 0 && k < tr.max_tags;
+            cand = (tr.next_alloc + k) mod tr.max_tags;
+            idx' = if tr.entries[cand].status == #free { cand } else { -1 };
+        }.idx;
+        if found < 0 { #noFreeTag } else {
+            ent = TagEntry(
+                tag: found,
+                status: #inFlight,
+                req_id:,
+                expected_bytes: exp_b,
+                received_bytes: 0,
+                next_lower_addr: bitOr(bitAnd(addr_lo, 124), pcie_first_be_offset(fbe)),
+                issue_cycle: tr.cur_cycle,
+                cpl_count: 0,
+                last_status: #sc,
+            );
+            nxt = TagTracker(
+                max_tags: tr.max_tags,
+                timeout_cycles: tr.timeout_cycles,
+                cur_cycle: tr.cur_cycle,
+                next_alloc: (found + 1) mod tr.max_tags,
+                entries: tr.entries.set(found, ent),
+                active_count: tr.active_count + 1,
+                completed_count: tr.completed_count,
+                timeout_count: tr.timeout_count,
+                error_count: tr.error_count,
+            );
+            TagAllocResult(tracker: nxt, tag: found)
+        }
+    }
+}
+
+/// Records an incoming `#cpl` or `#cpld` header against its in-flight tag, supporting split completions.
+pcie_tag_record_cpl(tr: TagTracker, hdr: TlpHeader) -> TagTracker | PcieTlpErr {
+    if !is_cpl_kind(hdr.kind) { #unexpectedCompletion } else if hdr.tag < 0 || hdr.tag >= tr.max_tags {
+        #invalidTag
+    } else {
+        ent = tr.entries[hdr.tag];
+        if ent.status != #inFlight || ent.req_id != hdr.req_id {
+            #unexpectedCompletion
+        } else if hdr.cpl_status != #sc {
+            err_e = upd_tag(ent, #error, ent.received_bytes, ent.next_lower_addr, hdr.cpl_status);
+            set_tag(tr, hdr.tag, err_e, -1, 0, 1)
+        } else {
+            rem_before = ent.expected_bytes - ent.received_bytes;
+            if hdr.byte_count != rem_before || hdr.lower_addr != ent.next_lower_addr {
+                #unexpectedCompletion
+            } else {
+                raw_d = if hdr.has_data { hdr.length_dw * 4 - bitAnd(hdr.lower_addr, 3) } else { rem_before };
+                deliv = if raw_d > rem_before { rem_before } else { raw_d };
+                if deliv <= 0 { #unexpectedCompletion } else {
+                    new_rcvd = ent.received_bytes + deliv;
+                    done = new_rcvd >= ent.expected_bytes;
+                    upd = upd_tag(
+                        ent,
+                        if done { #completed } else { #inFlight },
+                        new_rcvd,
+                        (hdr.lower_addr + deliv) mod 128,
+                        #sc,
+                    );
+                    set_tag(tr, hdr.tag, upd, if done { -1 } else { 0 }, if done { 1 } else { 0 }, 0)
+                }
+            }
+        }
+    }
+}
+
+/// Releases a `#completed`, `#error`, or `#timedOut` tag slot back to `#free`.
+pcie_tag_release(tr: TagTracker, tag: int) -> TagTracker | PcieTlpErr {
+    if tag < 0 || tag >= tr.max_tags { #invalidTag } else {
+        st = tr.entries[tag].status;
+        if st == #inFlight || st == #free { #invalidTag } else {
+            set_tag(tr, tag, free_tag_entry(tag), 0, 0, 0)
+        }
+    }
+}
+
+/// Advances tracker time by [cycles] (`>= 0`) and expires any in-flight tags past `timeout_cycles`.
+pcie_tag_tick(tr: TagTracker, cycles: int) -> TagTracker | PcieTlpErr {
+    if cycles < 0 { #invalidFieldRange } else {
+        now = tr.cur_cycle + cycles;
+        sweep = loop i {
+            initial .ents = tr.entries;
+            initial .act = tr.active_count;
+            initial .tout = tr.timeout_count;
+            while i < tr.max_tags;
+            e = ents[i];
+            expired = e.status == #inFlight && now - e.issue_cycle >= tr.timeout_cycles;
+            ents' = if expired {
+                ents.set(
+                    i,
+                    TagEntry(
+                        tag: e.tag,
+                        status: #timedOut,
+                        req_id: e.req_id,
+                        expected_bytes: e.expected_bytes,
+                        received_bytes: e.received_bytes,
+                        next_lower_addr: e.next_lower_addr,
+                        issue_cycle: e.issue_cycle,
+                        cpl_count: e.cpl_count,
+                        last_status: e.last_status,
+                    ),
+                )
+            } else { ents };
+            act' = if expired { act - 1 } else { act };
+            tout' = if expired { tout + 1 } else { tout };
+        };
+        TagTracker(
+            max_tags: tr.max_tags,
+            timeout_cycles: tr.timeout_cycles,
+            cur_cycle: now,
+            next_alloc: tr.next_alloc,
+            entries: sweep.ents,
+            active_count: sweep.act,
+            completed_count: tr.completed_count,
+            timeout_count: sweep.tout,
+            error_count: tr.error_count,
+        )
+    }
+}
+
+/// Returns a high-level occupancy and completion summary for [tr].
+pcie_tag_summary(tr: TagTracker) -> TagTrackerSummary {
+    free_c = loop i {
+        initial .cnt = 0;
+        while i < tr.max_tags;
+        cnt' = if tr.entries[i].status == #free { cnt + 1 } else { cnt };
+    }.cnt;
+    TagTrackerSummary(
+        max_tags: tr.max_tags,
+        active_count: tr.active_count,
+        free_count: free_c,
+        completed_count: tr.completed_count,
+        timeout_count: tr.timeout_count,
+        error_count: tr.error_count,
+    )
+}
