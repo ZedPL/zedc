@@ -1,0 +1,447 @@
+//! x86-64 LEA addressing-mode folding & integer multiply strength reduction (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Folds:
+//! 1. `imul r, {3,5,9}` -> `lea r, [r + r*{2,4,8}]` (plus dead constant-load elimination).
+//! 2. `add+shl+add` / `shl+add+add_imm` / `lea+add_imm` array stride chains -> single 3-operand
+//!    `lea [base + idx*scale + disp]` (`scale in {1,2,4,8}`).
+//! 3. `mov dst, src; add/sub dst, imm` -> single non-destructive `lea dst, [src + imm]`.
+//!
+//! Preserves `@cryptosafe` streams verbatim, leaves RFLAGS-live / overflowing BigInt paths and invalid SIB
+//! scales (`{3,6,7}`) untouched, and verifies canonical encoding/decoding via `verify_machine_code`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import encode.{encode_stream_relaxed};
+import inst.{CC, OP, REG, X64Inst, inst_mem, mk_inst};
+import mop_checks.{decode_with_pcs};
+import mop_lower.{mop_inst_liveness};
+import mop_verify.{VerifyReport, verify_machine_code};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg};
+import x64_sib_peep_core.{SibLiveOut, sib_blk_la, sib_build_dec_meta, sib_solve_live};
+
+local MAX_PASSES = 3;
+
+local ALL_GPR_MASK = 65535;
+
+local REG_MAX = 15;
+
+local SCAN_WIN = 4;
+
+local MODE_IMUL = 0;
+
+local MODE_STRIDE = 1;
+
+local MODE_COPY = 2;
+
+/// Per-category rewrite counts produced by `x64_lea_strength_reduce_stream`.
+struct LeaStrengthStats {
+    imul_folded: int,
+    stride_folded: int,
+    add_imm_folded: int,
+    dead_eliminated: int,
+    insts_before: int,
+    insts_after: int,
+}
+
+/// Output of `x64_lea_strength_reduce_stream` with optimized machine bytes, remapped relocs, and stats.
+struct LeaStrengthResult {
+    code: [int],
+    reloc_offs: [int],
+    stats: LeaStrengthStats,
+    changed: bool,
+    verified: bool,
+}
+
+local struct BlkCtx { hr: [int], ag: [int], af: [int], bs: int, be: int }
+
+local reg_ok(r: int) -> bool = r >= 0 && r <= REG_MAX;
+
+local rb(r: int) -> int = if reg_ok(r) then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local set_i(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+local empty_stats(n: int) -> LeaStrengthStats = LeaStrengthStats(
+    imul_folded: 0,
+    stride_folded: 0,
+    add_imm_folded: 0,
+    dead_eliminated: 0,
+    insts_before: n,
+    insts_after: n,
+);
+
+local no_chg(
+    code: [int],
+    reloc_offs: [int],
+    n0: int,
+    verified: bool,
+) -> LeaStrengthResult = LeaStrengthResult(
+    code:,
+    reloc_offs:,
+    stats: empty_stats(n0),
+    changed: false,
+    verified:,
+);
+
+/// Maps a valid x86-64 SIB scale factor (`{1, 2, 4, 8}`) to its 2-bit shift (`0..=3`), or `-1` for invalid
+/// scales (such as `{3, 6, 7}`).
+x64_scale_factor_to_shift(scale_factor: int) -> int = if scale_factor == 1 { 0 } else if scale_factor == 2 {
+    1
+} else if scale_factor == 4 { 2 } else if scale_factor == 8 { 3 } else { -1 };
+
+/// Maps a single-LEA multiply constant (`{3, 5, 9}`) to its SIB scale shift (`1..=3` for `r + r*{2,4,8}`), or
+/// `-1` for unsupported factors (such as `{6, 7, 10}`).
+x64_imul_const_to_lea_scale(factor: int) -> int = if factor == 3 { 1 } else if factor == 5 {
+    2
+} else if factor == 9 { 3 } else { -1 };
+
+/// Constructs `lea dst, [src + src*{2,4,8}]` for `factor in {3, 5, 9}`, or `#cannotFold` if invalid.
+x64_fold_imul_const_to_lea(dst: int, src: int, factor: int) -> X64Inst | #cannotFold {
+    sc = x64_imul_const_to_lea_scale(factor);
+    if sc < 0 || !reg_ok(dst) || !reg_ok(src) || is_fp(dst) || is_fp(src) { #cannotFold } else {
+        mk_inst(EXT_OP[#lea_sib], dst, src, src, sc, 0, 0, 0)
+    }
+}
+
+/// Constructs 3-operand `lea dst, [base + idx*scale_factor + disp]` for valid SIB scales `{1, 2, 4, 8}`,
+/// returning `#cannotFold` for invalid scales (`{3, 6, 7}`), `rsp`/`rbp` operands, or out-of-range `disp`.
+x64_fold_stride_lea(dst: int, base: int, idx: int, scale_factor: int, disp: int) -> X64Inst | #cannotFold {
+    sc = x64_scale_factor_to_shift(scale_factor);
+    if sc < 0
+        || !reg_ok(dst)
+        || !reg_ok(base)
+        || !reg_ok(idx)
+        || is_fp(dst)
+        || is_fp(base)
+        || is_fp(idx)
+        || !fits_i32(disp) { #cannotFold } else { mk_inst(EXT_OP[#lea_sib], dst, base, idx, sc, 0, disp, 0) }
+}
+
+/// Constructs non-destructive `lea dst, [src + imm]` for `add r, imm` folding, or `#cannotFold` if invalid.
+x64_fold_add_imm_to_lea(dst: int, src: int, imm: int) -> X64Inst | #cannotFold = if !reg_ok(dst)
+    || !reg_ok(src)
+    || is_fp(dst)
+    || is_fp(src)
+    || !fits_i32(imm) { #cannotFold } else { inst_mem(OP[#lea_mem], dst, src, imm) };
+
+local const_load_info(ci: X64Inst) -> (bool, int, int) {
+    op = ci.op;
+    if op == OP[#mov_ri32] || op == OP[#movabs] { (true, ci.dst, ci.imm) } else if op == OP[#mov_eax_imm32] {
+        (true, REG[#rax], ci.imm)
+    } else { (false, -1, 0) }
+}
+
+local add_sub_imm_delta(ci: X64Inst) -> (bool, int) = if ci.op == OP[#add_ri] && fits_i32(ci.imm) {
+    (true, ci.imm)
+} else if ci.op == OP[#sub_ri] && fits_i32(-ci.imm) { (true, -ci.imm) } else { (false, 0) };
+
+local next_kept(kp: [int], k0: int, be: int) -> int = loop {
+    initial k = k0 + 1;
+    initial .h = -1;
+    while k < be && h < 0;
+    if gi(kp, k, 0) != 0 {
+        h' = k;
+    };
+    k' = k + 1;
+}.h;
+
+local flags_safe(ins: [X64Inst], kp: [int], cx: BlkCtx, k: int) -> bool {
+    nk = next_kept(kp, k, cx.be);
+    ov = nk >= 0 && ins[nk].op == OP[#jcc_rel32] && (ins[nk].cc == CC[#o] || ins[nk].cc == CC[#no]);
+    gi(cx.af, k - cx.bs, 1) == 0 && !ov
+}
+
+local find_const_imul(ins: [X64Inst], kp: [int], cx: BlkCtx, k0: int, kreg: int) -> int = loop {
+    initial k = k0 + 1;
+    initial .s = 0;
+    initial .h = -1;
+    initial .stop = false;
+    while k < cx.be && s < SCAN_WIN && h < 0 && !stop;
+    if gi(kp, k, 0) != 0 {
+        s' = s + 1;
+        (ci, is_r) = (ins[k], gi(cx.hr, k, 0) != 0);
+        (rg, wg, _, _, _, _, dk) = mop_inst_liveness(ci, is_r, false);
+        hit = !is_r
+            && ci.op == OP[#imul_rr]
+            && ci.dst != ci.src
+            && (ci.src == kreg || ci.dst == kreg)
+            && !is_fp(ci.dst)
+            && !is_fp(ci.src)
+            && flags_safe(ins, kp, cx, k);
+        if hit {
+            h' = k;
+        } else if dk == 4 || bitAnd(bitOr(rg, wg), rb(kreg)) != 0 {
+            stop' = true;
+        };
+    };
+    k' = k + 1;
+}.h;
+
+local step_imul(ca: [X64Inst], cp: [int], cx: BlkCtx, k: int) -> ([X64Inst], [int], int, int) {
+    (is_k, kreg, kval) = const_load_info(ca[k]);
+    sc = if is_k then x64_imul_const_to_lea_scale(kval) else -1;
+    if sc < 0 || is_fp(kreg) { (ca, cp, 0, 0) } else {
+        mk = find_const_imul(ca, cp, cx, k, kreg);
+        if mk < 0 { (ca, cp, 0, 0) } else {
+            im = ca[mk];
+            xreg = if im.src == kreg then im.dst else im.src;
+            ni = mk_inst(EXT_OP[#lea_sib], im.dst, xreg, xreg, sc, 0, 0, 0);
+            k_dead = im.dst == kreg || bitAnd(gi(cx.ag, mk - cx.bs, ALL_GPR_MASK), rb(kreg)) == 0;
+            if k_dead { (set_i(ca, mk, ni), si(cp, k, 0), 1, 1) } else { (set_i(ca, mk, ni), cp, 1, 0) }
+        }
+    }
+}
+
+local try_add_shl_add(ca: [X64Inst], cp: [int], cx: BlkCtx, k0: int) -> ([X64Inst], [int], int, int) {
+    c0 = ca[k0];
+    (ok_d, d0) = add_sub_imm_delta(c0);
+    r = c0.dst;
+    k1 = next_kept(cp, k0, cx.be);
+    k2 = if k1 >= 0 then next_kept(cp, k1, cx.be) else -1;
+    if !ok_d || is_fp(r) || k1 < 0 || k2 < 0 || gi(cx.hr, k1, 0) != 0 || gi(cx.hr, k2, 0) != 0 {
+        (ca, cp, 0, 0)
+    } else {
+        (c1, c2) = (ca[k1], ca[k2]);
+        sh_ok = c1.op == OP[#shl_ri]
+            && c1.dst == r
+            && c1.imm >= 1
+            && c1.imm <= 3
+            && flags_safe(ca, cp, cx, k0)
+            && flags_safe(ca, cp, cx, k1)
+            && flags_safe(ca, cp, cx, k2);
+        disp = if sh_ok then shl(d0, c1.imm) else 0;
+        r_dead = c2.dst == r || bitAnd(gi(cx.ag, k2 - cx.bs, ALL_GPR_MASK), rb(r)) == 0;
+        add_ok = c2.op == OP[#add_rr] && c2.dst != c2.src && (c2.dst == r || c2.src == r) && r_dead;
+        base = if c2.dst == r then c2.src else c2.dst;
+        if sh_ok && add_ok && !is_fp(c2.dst) && !is_fp(base) && fits_i32(disp) {
+            ni = mk_inst(EXT_OP[#lea_sib], c2.dst, base, r, c1.imm, 0, disp, 0);
+            (set_i(ca, k2, ni), si(si(cp, k0, 0), k1, 0), 1, 2)
+        } else { (ca, cp, 0, 0) }
+    }
+}
+
+local try_shl_add(ca: [X64Inst], cp: [int], cx: BlkCtx, k0: int) -> ([X64Inst], [int], int, int) {
+    c0 = ca[k0];
+    r = c0.dst;
+    k1 = next_kept(cp, k0, cx.be);
+    if c0.op != OP[#shl_ri]
+        || c0.imm < 1
+        || c0.imm > 3
+        || is_fp(r)
+        || k1 < 0
+        || gi(cx.hr, k1, 0) != 0
+        || !flags_safe(ca, cp, cx, k0)
+        || !flags_safe(ca, cp, cx, k1) { (ca, cp, 0, 0) } else {
+        c1 = ca[k1];
+        r_dead = c1.dst == r || bitAnd(gi(cx.ag, k1 - cx.bs, ALL_GPR_MASK), rb(r)) == 0;
+        add_ok = c1.op == OP[#add_rr] && c1.dst != c1.src && (c1.dst == r || c1.src == r) && r_dead;
+        base = if c1.dst == r then c1.src else c1.dst;
+        if !add_ok || is_fp(c1.dst) || is_fp(base) { (ca, cp, 0, 0) } else {
+            k2 = next_kept(cp, k1, cx.be);
+            (ok2, d2) = if k2 >= 0
+                && gi(cx.hr, k2, 0) == 0
+                && ca[k2].dst == c1.dst
+                && flags_safe(ca, cp, cx, k2) { add_sub_imm_delta(ca[k2]) } else { (false, 0) };
+            if ok2 {
+                ni = mk_inst(EXT_OP[#lea_sib], c1.dst, base, r, c0.imm, 0, d2, 0);
+                (set_i(ca, k2, ni), si(si(cp, k0, 0), k1, 0), 1, 2)
+            } else {
+                ni = mk_inst(EXT_OP[#lea_sib], c1.dst, base, r, c0.imm, 0, 0, 0);
+                (set_i(ca, k1, ni), si(cp, k0, 0), 1, 1)
+            }
+        }
+    }
+}
+
+local try_lea_disp(ca: [X64Inst], cp: [int], cx: BlkCtx, k0: int) -> ([X64Inst], [int], int, int) {
+    c0 = ca[k0];
+    k1 = next_kept(cp, k0, cx.be);
+    if is_fp(c0.dst)
+        || k1 < 0
+        || gi(cx.hr, k1, 0) != 0
+        || ca[k1].dst != c0.dst
+        || !flags_safe(ca, cp, cx, k1) { (ca, cp, 0, 0) } else {
+        (ok1, d1) = add_sub_imm_delta(ca[k1]);
+        sd = c0.disp + d1;
+        if ok1 && fits_i32(sd) { (set_i(ca, k0, c0 with { disp = sd }), si(cp, k1, 0), 1, 1) } else {
+            (ca, cp, 0, 0)
+        }
+    }
+}
+
+local step_stride(ca: [X64Inst], cp: [int], cx: BlkCtx, k: int) -> ([X64Inst], [int], int, int) {
+    op = ca[k].op;
+    if op == OP[#add_ri] || op == OP[#sub_ri] { try_add_shl_add(ca, cp, cx, k) } else if op == OP[#shl_ri] {
+        try_shl_add(ca, cp, cx, k)
+    } else if op == EXT_OP[#lea_sib] || op == OP[#lea_mem] { try_lea_disp(ca, cp, cx, k) } else {
+        (ca, cp, 0, 0)
+    }
+}
+
+local step_copy_lea(ca: [X64Inst], cp: [int], cx: BlkCtx, k0: int) -> ([X64Inst], [int], int, int) {
+    c0 = ca[k0];
+    k1 = next_kept(cp, k0, cx.be);
+    if c0.op != OP[#mov_rr]
+        || c0.dst == c0.src
+        || is_fp(c0.dst)
+        || is_fp(c0.src)
+        || k1 < 0
+        || gi(cx.hr, k1, 0) != 0 { (ca, cp, 0, 0) } else {
+        (c1, dst, src) = (ca[k1], c0.dst, c0.src);
+        (ok_imm, imm) = add_sub_imm_delta(c1);
+        if ok_imm && c1.dst == dst && flags_safe(ca, cp, cx, k1) {
+            (set_i(ca, k1, inst_mem(OP[#lea_mem], dst, src, imm)), si(cp, k0, 0), 1, 1)
+        } else if c1.op == OP[#add_rr]
+            && c1.dst == dst
+            && c1.src != dst
+            && !is_fp(c1.src)
+            && flags_safe(ca, cp, cx, k1) {
+            (set_i(ca, k1, mk_inst(EXT_OP[#lea_sib], dst, src, c1.src, 0, 0, 0, 0)), si(cp, k0, 0), 1, 1)
+        } else if c1.op == EXT_OP[#lea_sib] && c1.dst == dst && (c1.src == dst || c1.src2 == dst) {
+            nb = if c1.src == dst then src else c1.src;
+            nx = if c1.src2 == dst then src else c1.src2;
+            (set_i(ca, k1, c1 with { src = nb, src2 = nx }), si(cp, k0, 0), 1, 1)
+        } else if c1.op == OP[#lea_mem] && c1.dst == dst && c1.src == dst {
+            (set_i(ca, k1, c1 with { src = src }), si(cp, k0, 0), 1, 1)
+        } else { (ca, cp, 0, 0) }
+    }
+}
+
+local run_blk_pass(
+    cfg: MachCfg,
+    ins: [X64Inst],
+    kp: [int],
+    hr: [int],
+    lo: SibLiveOut,
+    fok: bool,
+    mode: int,
+) -> ([X64Inst], [int], int, int) {
+    res = loop b {
+        initial .a = ins;
+        initial .p = kp;
+        initial .nf = 0;
+        initial .nd = 0;
+        while b < cfg.nb;
+        (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        (ag, af) = sib_blk_la(cfg, a, p, hr, lo, b, fok);
+        cx = BlkCtx(hr:, ag:, af:, bs:, be:);
+        bk = loop {
+            initial k = bs;
+            initial .ca = a;
+            initial .cp = p;
+            initial .cf = nf;
+            initial .cd = nd;
+            while k < be;
+            if gi(cp, k, 0) != 0 && gi(hr, k, 0) == 0 {
+                (a1, p1, df, dd) = if mode == MODE_IMUL { step_imul(ca, cp, cx, k) } else if mode
+                    == MODE_STRIDE { step_stride(ca, cp, cx, k) } else { step_copy_lea(ca, cp, cx, k) };
+                (ca', cp', cf', cd') = (a1, p1, cf + df, cd + dd);
+            };
+            k' = k + 1;
+        };
+        (a', p', nf', nd') = (bk.ca, bk.cp, bk.cf, bk.cd);
+    };
+    (res.a, res.p, res.nf, res.nd)
+}
+
+local run_lea_fixpoint(cfg: MachCfg, ins0: [X64Inst], hr: [int], fok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+    int,
+    int,
+    int,
+) {
+    st = loop pass {
+        initial .ins = ins0;
+        initial .kp = fill_ints(ins0.len, 1);
+        initial .ni = 0;
+        initial .ns = 0;
+        initial .na = 0;
+        initial .nd = 0;
+        initial .go = true;
+        while go && pass < MAX_PASSES;
+        (lo0, ok0) = sib_solve_live(cfg, ins, kp, hr, fok);
+        if !ok0 {
+            go' = false;
+        } else {
+            (i1, k1, ci1, cd1) = run_blk_pass(cfg, ins, kp, hr, lo0, fok, MODE_IMUL);
+            (lo1, ok1) = if ci1 > 0 then sib_solve_live(cfg, i1, k1, hr, fok) else (lo0, true);
+            (i2, k2, cs2, cd2) = if ok1 { run_blk_pass(cfg, i1, k1, hr, lo1, fok, MODE_STRIDE) } else {
+                (i1, k1, 0, 0)
+            };
+            (lo2, ok2) = if ok1 && cs2 > 0 then sib_solve_live(cfg, i2, k2, hr, fok) else (lo1, ok1);
+            (i3, k3, ca3, cd3) = if ok2 { run_blk_pass(cfg, i2, k2, hr, lo2, fok, MODE_COPY) } else {
+                (i2, k2, 0, 0)
+            };
+            (ins', kp') = (i3, k3);
+            (ni', ns', na', nd') = (ni + ci1, ns + cs2, na + ca3, nd + cd1 + cd2 + cd3);
+            go' = ci1 + cs2 + ca3 > 0;
+        };
+    };
+    (st.ins, st.kp, st.ni, st.ns, st.na, st.nd)
+}
+
+local count_kept(kp: [int]) -> int = loop k {
+    initial .c = 0;
+    while k < kp.len;
+    if gi(kp, k, 0) != 0 {
+        c' = c + 1;
+    };
+}.c;
+
+/// Runs x86-64 LEA addressing-mode folding & integer multiply strength reduction on machine-code stream
+/// [code]. Preserves `@cryptosafe` streams verbatim, leaves RFLAGS-live / overflowing BigInt paths and
+/// invalid SIB scales (`{3,6,7}`) untouched, and verifies output via `verify_machine_code`.
+x64_lea_strength_reduce_stream(
+    code: [int],
+    reloc_offs: [int],
+    host_features: int,
+    cryptosafe: bool,
+) -> LeaStrengthResult = if cryptosafe || code.len == 0 { no_chg(code, reloc_offs, 0, true) } else {
+    match decode_with_pcs(code) {
+        #decodeError -> no_chg(code, reloc_offs, 0, false),
+        ds -> {
+            m = sib_build_dec_meta(code, reloc_offs, ds);
+            n0 = ds.insts.len;
+            if !m.ok || n0 == 0 { no_chg(code, reloc_offs, n0, false) } else {
+                cfg = x64_mach_build_cfg(ds.insts, m.hr, m.it, m.bt);
+                (ins, kp, ni, ns, na, nd) = run_lea_fixpoint(cfg, ds.insts, m.hr, !m.esc && m.hf);
+                if ni + ns + na == 0 {
+                    ok_v = verify_machine_code(code, reloc_offs, host_features, false, 0, 0) is VerifyReport;
+                    no_chg(code, reloc_offs, n0, ok_v)
+                } else {
+                    (buf, no, ok) = encode_stream_relaxed(code, ins, kp, ds.pcs, ds.next_pcs, m.hr, m.bt);
+                    if !ok { no_chg(code, reloc_offs, n0, false) } else {
+                        nrel = for r in 0..<reloc_offs.len {
+                            fi = gi(m.ri, r, 0);
+                            gi(no, fi, 0) + (gi(reloc_offs, r, 0) - gi(ds.pcs, fi, 0))
+                        };
+                        ok_v = verify_machine_code(buf, nrel, host_features, false, 0, 0) is VerifyReport;
+                        if !ok_v { no_chg(code, reloc_offs, n0, false) } else {
+                            LeaStrengthResult(
+                                code: buf,
+                                reloc_offs: nrel,
+                                stats: LeaStrengthStats(
+                                    imul_folded: ni,
+                                    stride_folded: ns,
+                                    add_imm_folded: na,
+                                    dead_eliminated: nd,
+                                    insts_before: n0,
+                                    insts_after: count_kept(kp),
+                                ),
+                                changed: true,
+                                verified: true,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    }
+};
