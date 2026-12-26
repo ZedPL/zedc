@@ -1,417 +1,500 @@
-//! Named/punned call-argument slot planning, default-parameter lowering, and overload resolution
-//! (`CLAUDE_AUDIT.md` `S27`/`S41`, `PortCaps = []`) for `zed/selfhost/stage1_driver/lower_call.zed`.
+//! Named/punned call-arg slot planning, full default-arg lowering, and overload resolution (`S27`/`S41`).
 
 PortCaps = [];
 
 import bytes_util.{gi};
+import inst.{CC_E};
 import intern.interner.{interner_resolve_or_empty};
-import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.{arena_expr, arena_pat};
+import syntax.ast.expr.{ExprIf};
 import syntax.ast.expr_ops.{CallArg, Param};
-import stage1_driver.call_arg_reorder.{
-    ArgMapPlan,
-    arg_to_param_index,
-    plan_call_arg_slots,
-    plan_method_call_arg_slots,
-};
-import stage1_driver.lower_box.{
-    coerce_and_box_word,
-    coerce_val_to_type,
-    lookup_struct_layout,
-    s1_struct_is_scalarized,
-    unbox_word_to_val,
-    val_type_of,
-};
-import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
-import stage1_driver.lower_call_defaults.{lower_default_expr};
-import stage1_driver.lower_call_typecheck.{
-    check_call_arg_sound,
-    s1_types_coerce_compat,
-    s1_types_sound_compat,
-};
+import syntax.ast.ids.{ExprId, PatId};
+import stage1_driver.call_arg_reorder.{plan_call_arg_slots, plan_method_call_arg_slots};
+import stage1_driver.ir_build.{irb_emit_br_placeholder, irb_open_block, irb_patch_br_else};
+import stage1_driver.lower_agg.{emit_atom_ctor, finish_array_lit, finish_field_or_prop, finish_index_access};
+import stage1_driver.lower_agg.{finish_struct_ctor, finish_tuple_lit_em};
+import stage1_driver.lower_box.{emit_rt_call};
+import stage1_driver.lower_builtins_ext.{emit_pure_bitwise, try_lower_ext_builtin_call};
+import stage1_driver.lower_call_defaults.{def_apply_unary, def_coerce_arm_jmp, def_else_fall};
+import stage1_driver.lower_call_defaults.{def_emit_fmt_str, def_emit_fn_call, def_emit_int_lit};
+import stage1_driver.lower_call_defaults.{def_emit_pat_test, def_emit_phi_join, def_emit_str_bytes};
+import stage1_driver.lower_call_defaults.{def_find_struct_fdefs, def_lower_bin_op, def_lower_leaf};
+import stage1_driver.lower_call_defaults.{def_lower_name, def_marshal_one_arg};
+import stage1_driver.lower_call_defaults.{def_reorder_lambda_call_args, def_resolve_fn_overload};
+import stage1_driver.lower_compat.{def_check_param_range, def_cmp_z, def_default_flags, def_sig_param_names};
+import stage1_driver.lower_compat.{def_check_failure_handled, def_decl_params_in_arena, def_extract_labels};
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, PendingClosure};
-import stage1_driver.lower_util.{flatten_lower_val};
+import stage1_driver.lower_is.{emit_type_test};
+import stage1_driver.lower_pat.{bind_pat_vars_deep};
+import stage1_driver.lower_rt.{try_lower_builtin_call, try_lower_builtin_method};
+import stage1_driver.lower_util.{expect_bool_vreg, is_pure_bitwise_builtin};
 import stage1_driver.mod_graph.{ParsedUnit};
-import stage1_driver.s1_types.{S1Type, s1_type_describe, s1_type_is_tagged};
-import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower};
+import stage1_driver.rodata.{decode_str_lit};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_check, err_lower};
 
-/// Marshaled flat IR call-argument registers paired with updated [Emit].
+local type Str = Utf8String;
+
+local type LR = LowerRo;
+
+local type LV = LowerVal;
+
+local type CA = CallArg;
+
+local type PU = ParsedUnit;
+
+local type PC = PendingClosure;
+
+local type DRes = (Emit, LV) | CompileErr;
+
+local type FRet = (Emit, [LV]) | CompileErr;
+
+local struct DCtx { ro: LR, pe: Map(Str, LV), d: int }
+
+local struct FillIn { ro: LR, us: [PU], sig: FnSig, a: [CA], v: [LV], m: bool }
+
 struct MarshalRes { em: Emit, flat: [int] }
 
-/// Overload resolution score awarded for an exact parameter-type match.
-local OVL_EXACT_SCORE = 2;
+extract_call_arg_labels(ro: LR, args: [CA]) -> [Str] = def_extract_labels(ro, args);
 
-/// Overload resolution score awarded for a sound or coercible parameter-type match.
-local OVL_ASSIGN_SCORE = 1;
-
-/// Extracts written call-site argument labels (`""` for positional, parameter name for named/punned).
-extract_call_arg_labels(ro: LowerRo, args: [CallArg]) -> [Utf8String] = loop k {
-    initial .out: [Utf8String] = [];
-    while k < args.len;
-    lbl = match args[k].label { #none -> "", lsym -> interner_resolve_or_empty(ro.it, lsym) };
-    out' = out.push(lbl);
-}.out;
-
-/// Returns parameter names aligned to `sig.arity`, padding with `""` if shorter than `sig.arity`.
-local sig_param_names(sig: FnSig) -> [Utf8String] = if sig.param_names.len == sig.arity {
-    sig.param_names
-} else {
-    loop k {
-        initial .out: [Utf8String] = [];
-        while k < sig.arity;
-        nm = if k < sig.param_names.len then sig.param_names[k] else "";
-        out' = out.push(nm);
-    }.out
-};
-
-/// Extracts `(decl_params, slot_offset)` for [sig] from its owning [arena].
-local decl_params_in_arena(arena: AstArena, sig: FnSig) -> ([Param], int) = if sig.decl_id < 0 {
-    ([], 0)
-} else {
-    match arena_decl(arena, sig.decl_id) {
-        #function(f) -> (f.params, 0),
-        #method(md) -> (md.params, 1),
-        _ -> ([], 0),
-    }
-};
-
-/// Returns `(decl_params, slot_offset)` when [sig] belongs to the active compilation unit [ro.unit_idx].
-local sig_decl_params(ro: LowerRo, sig: FnSig) -> ([Param], int) = if sig.unit_idx != ro.unit_idx {
-    ([], 0)
-} else { decl_params_in_arena(ro.arena, sig) };
-
-/// Returns `(decl_params, slot_offset)` by resolving [sig] in its owning compilation unit within [units]
-/// (supporting both local and imported module callees).
-sig_decl_params_in_units(units: [ParsedUnit], sig: FnSig) -> ([Param], int) = match units[sig.unit_idx] {
+sig_decl_params_in_units(us: [PU], sig: FnSig) -> ([Param], int) = match us[sig.unit_idx] {
     #outOfBounds -> ([], 0),
-    u -> decl_params_in_arena(u.arena, sig),
+    u -> def_decl_params_in_arena(u.arena, sig),
 };
 
-/// Computes per-slot default availability flags of length `sig.arity` from `(params, off)`.
-local default_flags_from_params(arity: int, params: [Param], off: int) -> [bool] = loop p {
-    initial .out: [bool] = [];
-    while p < arity;
-    has = p >= off && p - off < params.len && !(params[p - off].default is #none);
-    out' = out.push(has);
-}.out;
-
-/// Returns per-slot default availability flags of length `sig.arity` for [sig] in active unit [ro].
-sig_has_default_flags(ro: LowerRo, sig: FnSig) -> [bool] {
-    (params, off) = sig_decl_params(ro, sig);
-    default_flags_from_params(sig.arity, params, off)
+sig_has_default_flags(ro: LR, sig: FnSig) -> [bool] {
+    (ps, o) = if sig.unit_idx != ro.unit_idx then ([], 0) else def_decl_params_in_arena(ro.arena, sig);
+    def_default_flags(sig.arity, ps, o)
 }
 
-/// Returns per-slot default availability flags of length `sig.arity` for [sig] across workspace [units].
-sig_has_default_flags_in_units(units: [ParsedUnit], sig: FnSig) -> [bool] {
-    (params, off) = sig_decl_params_in_units(units, sig);
-    default_flags_from_params(sig.arity, params, off)
+sig_has_default_flags_in_units(us: [PU], sig: FnSig) -> [bool] {
+    (ps, o) = sig_decl_params_in_units(us, sig);
+    def_default_flags(sig.arity, ps, o)
 }
 
-/// Evaluates the default expression for formal parameter slot [slot] of [sig] in callee context [owner_ro]
-/// with earlier parameter values bound in [penv]. Never falls back to `0`; fails closed with [CompileErr].
-local eval_sig_default_slot(
-    owner_ro: LowerRo,
-    em: Emit,
-    penv: Map(Utf8String, LowerVal),
-    sig: FnSig,
-    params: [Param],
-    off: int,
-    slot: int,
-) -> (Emit, LowerVal) | CompileErr {
-    pty = if slot >= 0 && slot < sig.param_types.len then sig.param_types[slot] else #any;
-    if slot >= off && slot - off < params.len {
-        match params[slot - off].default {
-            #none -> err_check("E_CALL_MISSING_ARG: missing default expression for `" ++ sig.name ++ "`"),
-            deid -> lower_default_expr(owner_ro, em, penv, deid, pty),
-        }
-    } else { err_lower("missing parameter declaration for default slot in `" ++ sig.name ++ "`") }
-}
-
-/// Executes validated [plan] by permuting [avs] into formal parameter order and lowering omitted default
-/// slots in callee context [owner_ro] with earlier formal parameter values bound in scope.
-local fill_planned_call_args(
-    owner_ro: LowerRo,
-    em: Emit,
-    sig: FnSig,
-    pnames: [Utf8String],
-    params: [Param],
-    off: int,
-    plan: ArgMapPlan,
-    avs: [LowerVal],
-) -> (Emit, [LowerVal]) | CompileErr = if !plan.needs_reorder
-    && plan.default_count == 0
-    && avs.len == plan.slot_from_arg.len { (em, avs) } else {
-    res = loop p {
-        initial .cur = em;
-        initial .out: [LowerVal] = [];
-        initial .penv: Map(Utf8String, LowerVal) = Map();
-        initial .err: CompileErr | #none = #none;
-        while p < plan.slot_from_arg.len && err is #none;
-        src = plan.slot_from_arg[p];
-        pnm = if p < pnames.len then pnames[p] else "";
-        if src >= 0 && src < avs.len {
-            v = avs[src];
-            out' = out.push(v);
-            penv' = if pnm != "" then penv.set(pnm, v) else penv;
-        } else {
-            match eval_sig_default_slot(owner_ro, cur, penv, sig, params, off, p) {
-                #err(e) -> {
-                    err' = #err(e);
-                },
-                (em1, dv) -> {
-                    cur' = em1;
-                    out' = out.push(dv);
-                    penv' = if pnm != "" then penv.set(pnm, dv) else penv;
-                },
-            };
-        };
-    };
-    match res.err { #none -> (res.cur, res.out), e -> e }
-};
-
-/// Validates call-site [args] via [plan_call_arg_slots] / [plan_method_call_arg_slots], permutes already
-/// evaluated written-order [avs] into formal parameter order (`0..sig.arity-1`), and lowers omitted default
-/// parameter slots after explicit written arguments.
-reorder_and_fill_call_args(
-    ro: LowerRo,
-    em: Emit,
-    sig: FnSig,
-    args: [CallArg],
-    avs: [LowerVal],
-    is_method: bool,
-) -> (Emit, [LowerVal]) | CompileErr {
-    pnames = sig_param_names(sig);
-    (params, off) = sig_decl_params(ro, sig);
-    hdefs = default_flags_from_params(sig.arity, params, off);
-    labels = extract_call_arg_labels(ro, args);
-    plan_res = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
-        plan_call_arg_slots(pnames, hdefs, labels)
-    };
-    match plan_res {
-        #err(msg) -> err_check(msg),
-        plan -> fill_planned_call_args(ro, em, sig, pnames, params, off, plan, avs),
-    }
-}
-
-/// Workspace-aware variant of [reorder_and_fill_call_args] that resolves [sig] in its owning compilation unit
-/// inside [units], enabling default parameter lookup and lowering for imported module functions.
-reorder_and_fill_call_args_in_units(
-    ro: LowerRo,
-    units: [ParsedUnit],
-    em: Emit,
-    sig: FnSig,
-    args: [CallArg],
-    avs: [LowerVal],
-    is_method: bool,
-) -> (Emit, [LowerVal]) | CompileErr {
-    pnames = sig_param_names(sig);
-    (owner_ro, params, off) = match units[sig.unit_idx] {
-        #outOfBounds -> {
-            (ps, o) = sig_decl_params(ro, sig);
-            (ro, ps, o)
-        },
-        u -> {
-            oro = ro with { arena = u.arena, it = u.it, mod_env = u.scope, unit_idx = sig.unit_idx };
-            (ps, o) = decl_params_in_arena(u.arena, sig);
-            (oro, ps, o)
-        },
-    };
-    hdefs = default_flags_from_params(sig.arity, params, off);
-    labels = extract_call_arg_labels(ro, args);
-    plan_res = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
-        plan_call_arg_slots(pnames, hdefs, labels)
-    };
-    match plan_res {
-        #err(msg) -> err_check(msg),
-        plan -> fill_planned_call_args(owner_ro, em, sig, pnames, params, off, plan, avs),
-    }
-}
-
-/// Scores candidate overload [fs] against written-order [avs] mapped through validated [plan].
-local score_overload_plan(me: ModuleEnv, fs: FnSig, avs: [LowerVal], plan: ArgMapPlan) -> int {
-    st = loop i {
-        initial .sc = 0;
-        while i < avs.len && sc >= 0;
-        slot = arg_to_param_index(plan, i);
-        if slot < 0 {
-            sc' = -1;
-        } else {
-            got = val_type_of(avs[i]);
-            want = if slot < fs.param_types.len then fs.param_types[slot] else #any;
-            if s1_types_sound_compat(me, got, want) {
-                exact = s1_type_describe(got) == s1_type_describe(want);
-                sc' = sc + (if exact then OVL_EXACT_SCORE else OVL_ASSIGN_SCORE);
-            } else if s1_types_coerce_compat(me, got, want) {
-                sc' = sc + OVL_ASSIGN_SCORE;
-            } else {
-                sc' = -1;
-            };
-        };
-    };
-    if st.sc < 0 then -1 else st.sc * 2 + (if plan.default_count == 0 then 1 else 0)
-}
-
-/// Resolves the best-matching overload of [cname] in [ro.mod_env] taking named/punned labels and defaults
-/// into account via [plan_call_arg_slots] / [plan_method_call_arg_slots].
-resolve_fn_overload_args(
-    ro: LowerRo,
-    cname: Utf8String,
-    args: [CallArg],
-    avs: [LowerVal],
-    is_method: bool,
-) -> int | #notFound {
-    me = ro.mod_env;
-    match me.fn_overloads.get(cname) {
-        #notFound -> match me.fn_by_name.get(cname) { #notFound -> #notFound, fidx -> fidx },
-        ovs -> if ovs.len == 0 { #notFound } else if ovs.len == 1 { gi(ovs, 0, 0) } else {
-            labels = extract_call_arg_labels(ro, args);
-            st = loop i {
-                initial .best = -1;
-                initial .best_sc = -1;
-                while i < ovs.len;
-                fidx = gi(ovs, i, -1);
-                if fidx >= 0 && fidx < me.fns.len {
-                    fs = me.fns[fidx];
-                    pnames = sig_param_names(fs);
-                    hdefs = sig_has_default_flags(ro, fs);
-                    pr = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
-                        plan_call_arg_slots(pnames, hdefs, labels)
-                    };
-                    sc = match pr { #err(_) -> -1, plan -> score_overload_plan(me, fs, avs, plan) };
-                    if sc > best_sc {
-                        (best', best_sc') = (fidx, sc);
-                    };
-                };
-            };
-            if st.best >= 0 then st.best else gi(ovs, 0, 0)
-        },
-    }
-}
-
-/// Marshals one checked call argument [raw_lv] of expected [wt] into flat IR registers.
-local marshal_one_arg(me: ModuleEnv, em: Emit, callee: Utf8String, k: int, raw_lv: LowerVal, wt: S1Type) -> (
-    Emit,
-    [int],
-)
-    | CompileErr = match check_call_arg_sound(me, callee, k, val_type_of(raw_lv), wt) {
+local eval_arm(c: DCtx, em: Emit, eid: ExprId, pty: S1Type) -> (Emit, int, LV)
+    | CompileErr = match lower_def_rec(c with { d = c.d - 1 }, em, eid, pty) {
     #err(e) -> #err(e),
-    #ok -> {
-        (em0, lv) = match raw_lv {
-            #tagged(_, pv, #union(_)) -> if !s1_type_is_tagged(wt) then unbox_word_to_val(
-                me,
-                em,
-                pv,
-                wt,
-            ) else (em, raw_lv),
-            _ -> (em, raw_lv),
-        };
-        if s1_type_is_tagged(wt) {
-            match coerce_val_to_type(me, em0, lv, wt) {
-                #err(e) -> #err(e),
-                (e1, #tagged(tv, pv, _)) -> (e1, [tv, pv]),
-                _ -> err_lower("internal tagged arg coercion error"),
-            }
-        } else if match wt {
-            #struct(sn) -> s1_struct_is_scalarized(lookup_struct_layout(me, sn)),
-            _ -> false,
-        } {
-            match coerce_val_to_type(me, em0, lv, wt) {
-                #err(e) -> #err(e),
-                (e1, cv) -> (e1, flatten_lower_val(cv)),
-            }
-        } else if wt is #f64 {
-            match coerce_f64_vreg(me.fns.len, em0, lv, "call argument") {
-                #err(e) -> #err(e),
-                (e1, fv) -> (e1, [fv]),
-            }
-        } else { match coerce_and_box_word(me, em0, lv, wt) { #err(e) -> #err(e), (e1, w) -> (e1, [w]) } }
+    (e1, v0) -> def_coerce_arm_jmp(c.ro, e1, v0, pty),
+};
+
+local lower_def_if(c: DCtx, em: Emit, ief: ExprIf, pty: S1Type) -> DRes = match ief.else_branch {
+    #none -> err_check("default `if` requires `else`"),
+    eb -> match lower_def_rec(c with { d = c.d - 1 }, em, ief.cond, #bool) {
+        #err(e) -> #err(e),
+        (e0, clv) -> match expect_bool_vreg(clv, "if") {
+            #err(e) -> #err(e),
+            cv -> {
+                (b1, bi) = irb_emit_br_placeholder(e0.b, cv, e0.b.block_start.len);
+                match eval_arm(c, Emit(b: irb_open_block(b1)[0], exts: e0.exts), ief.then_branch, pty) {
+                    #err(e) -> #err(e),
+                    (e1, jt, tv) -> {
+                        (b4, eb2) = irb_open_block(e1.b);
+                        match eval_arm(c, Emit(b: irb_patch_br_else(b4, bi, eb2), exts: e1.exts), eb, pty) {
+                            #err(e) -> #err(e),
+                            (e2, je, ev) -> def_emit_phi_join(e2, [jt, je], [tv, ev]),
+                        }
+                    },
+                }
+            },
+        },
     },
 };
 
-/// Marshals checked call arguments into flat IR virtual registers.
-marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> MarshalRes
-    | CompileErr = if avs.len != sig.arity { err_check("wrong arity calling `" ++ sig.name ++ "`") } else {
+local lower_def_arms(c: DCtx, em: Emit, sc: LV, ab: ([PatId], [ExprId]), t: S1Type, el: bool) -> DRes {
+    (ps, bs) = ab;
+    st = loop k {
+        initial .cur = em;
+        initial .js: [int] = [];
+        initial .vs: [LV] = [];
+        initial .cov: Set(Str) = Set();
+        initial .done = false;
+        initial .err: CompileErr | #none = #none;
+        while k < ps.len && k < bs.len && !done && err is #none;
+        (ap, bd) = (gi(ps, k, -1), gi(bs, k, -1));
+        (cur', js', vs', cov', done', err') = match def_emit_pat_test(c.ro, cur, sc, ap) {
+            #err(e) -> (cur, js, vs, cov, done, #err(e)),
+            (e1, pr, alw) -> {
+                (e2, bi) = if alw { (e1, -1) } else {
+                    (ba, b0) = irb_emit_br_placeholder(e1.b, pr, e1.b.block_start.len);
+                    (Emit(b: irb_open_block(ba)[0], exts: e1.exts), b0)
+                };
+                match bind_pat_vars_deep(c.ro, e2, c.pe, sc, ap, cov) {
+                    #err(e) -> (cur, js, vs, cov, done, #err(e)),
+                    br -> match eval_arm(c with { pe = br.env }, br.em, bd, t) {
+                        #err(e) -> (cur, js, vs, cov, done, #err(e)),
+                        (e3, ja, av) -> {
+                            nc = match arena_pat(c.ro.arena, ap) {
+                                #atom(pa) -> cov.insert(interner_resolve_or_empty(c.ro.it, pa.name)),
+                                _ -> cov,
+                            };
+                            if alw { (e3, js.push(ja), vs.push(av), nc, true, err) } else {
+                                (b5, nb) = irb_open_block(e3.b);
+                                e4 = Emit(b: irb_patch_br_else(b5, bi, nb), exts: e3.exts);
+                                (e4, js.push(ja), vs.push(av), nc, false, err)
+                            }
+                        },
+                    },
+                }
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> if st.done { def_emit_phi_join(st.cur, st.js, st.vs) } else if el {
+            match def_else_fall(c.ro, st.cur, sc, st.cov, t) {
+                #err(e) -> #err(e),
+                (e2, jf, f2) -> def_emit_phi_join(e2, st.js.push(jf), st.vs.push(f2)),
+            }
+        } else { err_check("non-exhaustive `match`") },
+    }
+}
+
+local lower_def_struct(c: DCtx, em: Emit, sl: StructLayout, args: [CA], avs: [LV]) -> DRes {
+    fds = def_find_struct_fdefs(c.ro, sl);
+    init = loop k {
+        initial .fe = c.pe;
+        initial .pr: Set(Str) = Set();
+        while k < args.len && k < avs.len;
+        fnm = match args[k].label {
+            #none -> if k < sl.fields.len then sl.fields[k] else "",
+            ls -> interner_resolve_or_empty(c.ro.it, ls),
+        };
+        (fe', pr') = if fnm != "" then (fe.set(fnm, avs[k]), pr.insert(fnm)) else (fe, pr);
+    };
+    st = loop k {
+        initial .cur = em;
+        initial .fe = init.fe;
+        initial .dvs: Map(Str, LV) = Map();
+        initial .err: CompileErr | #none = #none;
+        while k < sl.fields.len && err is #none;
+        fnm = sl.fields[k];
+        if !init.pr.contains(fnm) {
+            wft = if k < sl.field_types.len then sl.field_types[k] else #any;
+            dfn = if k < sl.default_fns.len then sl.default_fns[k] else -1;
+            r: DRes | #none = if fds.contains(fnm) {
+                de = fds.get(fnm) else #notFound -> -1;
+                match lower_def_rec(c with { pe = fe, d = c.d - 1 }, cur, de, wft) {
+                    #err(e) -> #err(e),
+                    (e1, lv) -> match def_check_failure_handled(c.ro, lv, wft) {
+                        #err(e) -> #err(e),
+                        #ok -> (e1, lv),
+                    },
+                }
+            } else if dfn >= 0 && dfn < c.ro.mod_env.fns.len {
+                def_emit_fn_call(c.ro, cur, c.ro.mod_env.fns[dfn], [])
+            } else { #none };
+            (cur', fe', dvs', err') = match r {
+                #none -> (cur, fe, dvs, err),
+                #err(e) -> (cur, fe, dvs, #err(e)),
+                (e1, lv) -> (e1, fe.set(fnm, lv), dvs.set(fnm, lv), err),
+            };
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> finish_struct_ctor(c.ro, st.cur, sl, args, avs, st.dvs) }
+}
+
+local eval_args(c: DCtx, em: Emit, args: [CA]) -> FRet {
+    ar = loop k {
+        initial .cur = em;
+        initial .avs: [LV] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < args.len && err is #none;
+        lb = match args[k].label { #none -> "", s -> interner_resolve_or_empty(c.ro.it, s) };
+        r = match args[k].value {
+            #none -> def_lower_name(c.ro, cur, c.pe, lb),
+            v -> lower_def_rec(c with { d = c.d - 1 }, cur, v, #any),
+        };
+        (cur', avs', err') = match r { #err(e) -> (cur, avs, #err(e)), (e1, lv) -> (e1, avs.push(lv), err) };
+    };
+    match ar.err { #err(e) -> #err(e), #none -> (ar.cur, ar.avs) }
+}
+
+local lower_def_call(c: DCtx, em: Emit, cal: ExprId, args: [CA]) -> DRes = match eval_args(c, em, args) {
+    #err(e) -> #err(e),
+    (e0, avs) -> match arena_expr(c.ro.arena, cal) {
+        #atom(s) -> emit_atom_ctor(c.ro, e0, interner_resolve_or_empty(c.ro.it, s), args, avs),
+        #lambda(lam) -> {
+            ne = loop k {
+                initial .e = c.pe;
+                while k < lam.params.len && k < avs.len;
+                e' = e.set(interner_resolve_or_empty(c.ro.it, lam.params[k].name), avs[k]);
+            }.e;
+            lower_def_rec(c with { pe = ne, d = c.d - 1 }, e0, lam.body, #any)
+        },
+        #name(s) -> {
+            (cn, me) = (interner_resolve_or_empty(c.ro.it, s), c.ro.mod_env);
+            if is_pure_bitwise_builtin(cn) { emit_pure_bitwise(c.ro, e0, cn, avs) } else {
+                si = me.struct_by_name.get(me.struct_canon.get(cn) else #notFound -> cn) else #notFound -> -1;
+                if si >= 0 { lower_def_struct(c, e0, me.structs[si], args, avs) } else {
+                    match def_resolve_fn_overload(c.ro, cn, args, avs, false) {
+                        #notFound -> match try_lower_builtin_call(me.fns.len, e0, cn, avs) {
+                            #notBuiltin -> match try_lower_ext_builtin_call(me.fns.len, e0, cn, avs) {
+                                #notExtBuiltin -> err_check("unknown `" ++ cn ++ "`"),
+                                r -> r,
+                            },
+                            r -> r,
+                        },
+                        fi -> {
+                            f_in = FillIn(ro: c.ro, us: [], sig: me.fns[fi], a: args, v: avs, m: false);
+                            match fill_call_args_d(f_in, e0, c.d - 1) {
+                                #err(e) -> #err(e),
+                                (e1, a1) -> match marshal_checked_args(me, e1, me.fns[fi], a1) {
+                                    #err(e) -> #err(e),
+                                    mr -> def_emit_fn_call(c.ro, mr.em, me.fns[fi], mr.flat),
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        _ -> err_lower("unsupported callee"),
+    },
+};
+
+local eval_list(c: DCtx, em: Emit, es: [ExprId]) -> FRet {
+    st = loop k {
+        initial .cur = em;
+        initial .vs: [LV] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < es.len && err is #none;
+        r = lower_def_rec(c with { d = c.d - 1 }, cur, gi(es, k, -1), #any);
+        (cur', vs', err') = match r { #err(e) -> (cur, vs, #err(e)), (e1, lv) -> (e1, vs.push(lv), err) };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.cur, st.vs) }
+}
+
+local lower_def_ctrl(c: DCtx, em: Emit, eid: ExprId, pty: S1Type) -> DRes {
+    fc = c.ro.mod_env.fns.len;
+    match arena_expr(c.ro.arena, eid) {
+        #if(ief) -> lower_def_if(c, em, ief, pty),
+        #match(mm) -> match lower_def_rec(c with { d = c.d - 1 }, em, mm.scrutinee, #any) {
+            #err(e) -> #err(e),
+            (e1, sv) -> {
+                ps = for k in 0..<mm.arms.len { mm.arms[k].pat };
+                bs = for k in 0..<mm.arms.len { mm.arms[k].body };
+                lower_def_arms(c, e1, sv, (ps, bs), pty, false)
+            },
+        },
+        #else(ee) -> match lower_def_rec(c with { d = c.d - 1 }, em, ee.expr, #any) {
+            #err(e) -> #err(e),
+            (e1, sv) -> if sv is #tagged(_, _, _) {
+                ps = for k in 0..<ee.arms.len { ee.arms[k].pat };
+                bs = for k in 0..<ee.arms.len { ee.arms[k].body };
+                lower_def_arms(c, e1, sv, (ps, bs), pty, true)
+            } else { (e1, sv) },
+        },
+        #is(ei) -> match lower_def_rec(c with { d = c.d - 1 }, em, ei.expr, #any) {
+            #err(e) -> #err(e),
+            (e1, lv) -> match emit_type_test(c.ro, e1, lv, ei.ty) {
+                #err(e) -> #err(e),
+                (e2, tv) -> if !ei.negated then (e2, #val(tv, #bool)) else def_cmp_z(e2, tv, CC_E),
+            },
+        },
+        #stringInterp(si) -> {
+            (e0, a0) = def_emit_str_bytes(fc, em, "");
+            st = loop k {
+                initial .cur = e0;
+                initial .acc = a0;
+                initial .err: CompileErr | #none = #none;
+                while k < si.parts.len && err is #none;
+                r = match si.parts[k] {
+                    #literal(s) -> {
+                        t = decode_str_lit(interner_resolve_or_empty(c.ro.it, s));
+                        def_emit_str_bytes(fc, cur, t)
+                    },
+                    #hole(he) -> match lower_def_rec(c with { d = c.d - 1 }, cur, he, #any) {
+                        #err(e) -> #err(e),
+                        (e1, lv) -> def_emit_fmt_str(c.ro, e1, lv),
+                    },
+                };
+                (cur', acc', err') = match r {
+                    #err(e) -> (cur, acc, #err(e)),
+                    (e1, sv) -> {
+                        (e2, jv) = emit_rt_call(fc, e1, "s1_str_concat", [acc, sv]);
+                        (e2, jv, err)
+                    },
+                };
+            };
+            match st.err { #err(e) -> #err(e), #none -> (st.cur, #val(st.acc, #str)) }
+        },
+        #block(blk) -> if blk.stmts.len != 0 { err_lower("unsupported block") } else {
+            match blk.tail {
+                #none -> err_lower("empty block"),
+                te -> lower_def_rec(c with { d = c.d - 1 }, em, te, pty),
+            }
+        },
+        _ -> err_lower("unsupported default expression"),
+    }
+}
+
+local lower_def_compound(c: DCtx, em: Emit, eid: ExprId, pty: S1Type) -> DRes {
+    match arena_expr(c.ro.arena, eid) {
+        #array(es) -> if es.len == 0 {
+            (e1, p) = emit_rt_call(c.ro.mod_env.fns.len, em, "s1_arr_empty", []);
+            (e1, #arr(p, match pty { #array(e) -> e, _ -> #any }, 0))
+        } else {
+            match eval_list(c, em, es) { #err(e) -> #err(e), (e1, vs) -> finish_array_lit(c.ro, e1, vs) }
+        },
+        #tuple(es) -> match eval_list(c, em, es) {
+            #err(e) -> #err(e),
+            (e1, vs) -> finish_tuple_lit_em(c.ro, e1, vs),
+        },
+        #call(ec) -> lower_def_call(c, em, ec.callee, ec.args),
+        #methodCall(mc) -> match lower_def_rec(c with { d = c.d - 1 }, em, mc.receiver, #any) {
+            #err(e) -> #err(e),
+            (e0, rlv) -> match eval_args(c, e0, mc.args) {
+                #err(e) -> #err(e),
+                (e1, avs) -> {
+                    (me, mn) = (c.ro.mod_env, interner_resolve_or_empty(c.ro.it, mc.method));
+                    match try_lower_builtin_method(me, me.fns.len, e1, rlv, mn, false, avs) {
+                        #notBuiltinMethod -> err_check("unsupported method"),
+                        r -> r,
+                    }
+                },
+            },
+        },
+        #field(ef) -> match lower_def_rec(c with { d = c.d - 1 }, em, ef.receiver, #any) {
+            #err(e) -> #err(e),
+            (e1, lv) -> match finish_field_or_prop(c.ro, e1, lv, ef.field) {
+                #err(e) -> #err(e),
+                #tryPropMethod(_, _) -> err_lower("prop"),
+                p -> p,
+            },
+        },
+        #index(ix) -> match lower_def_rec(c with { d = c.d - 1 }, em, ix.receiver, #any) {
+            #err(e) -> #err(e),
+            (e1, rlv) -> match lower_def_rec(c with { d = c.d - 1 }, e1, ix.index, #any) {
+                #err(e) -> #err(e),
+                (e2, ilv) -> finish_index_access(c.ro, e2, Map(), rlv, ilv, ix.index, false),
+            },
+        },
+        _ -> lower_def_ctrl(c, em, eid, pty),
+    }
+}
+
+local lower_def_rec(c: DCtx, em: Emit, eid: ExprId, pty: S1Type) -> DRes = if c.d <= 0 {
+    err_lower("default nesting depth exceeded")
+} else {
+    match def_lower_leaf(c.ro, em, c.pe, eid) {
+        #notLeaf -> match arena_expr(c.ro.arena, eid) {
+            #unary(u) -> match (u.op, arena_expr(c.ro.arena, u.operand)) {
+                (#neg, #int(s)) -> {
+                    t = interner_resolve_or_empty(c.ro.it, s);
+                    def_emit_int_lit(c.ro.mod_env.fns.len, em, t, true)
+                },
+                _ -> match lower_def_rec(c with { d = c.d - 1 }, em, u.operand, #any) {
+                    #err(e) -> #err(e),
+                    (e1, lv) -> def_apply_unary(c.ro, e1, u.op, lv),
+                },
+            },
+            #binary(b) -> match lower_def_rec(c with { d = c.d - 1 }, em, b.lhs, #any) {
+                #err(e) -> #err(e),
+                (e1, lv) -> match lower_def_rec(c with { d = c.d - 1 }, e1, b.rhs, #any) {
+                    #err(e) -> #err(e),
+                    (e2, rv) -> {
+                        rl = match arena_expr(c.ro.arena, b.rhs) {
+                            #int(_) -> true,
+                            #unary(u) -> u.op is #neg && arena_expr(c.ro.arena, u.operand) is #int(_),
+                            _ -> false,
+                        };
+                        def_lower_bin_op(c.ro, e2, b.op, lv, rv, rl)
+                    },
+                },
+            },
+            #annotated(an) -> lower_def_rec(c with { d = c.d - 1 }, em, an.expr, pty),
+            _ -> lower_def_compound(c, em, eid, pty),
+        },
+        res -> res,
+    }
+};
+
+local fill_call_args_d(fi: FillIn, em: Emit, d: int) -> FRet {
+    (ro, sig, v, pns) = (fi.ro, fi.sig, fi.v, def_sig_param_names(fi.sig));
+    (oro, ps, off) = match fi.us[sig.unit_idx] {
+        #outOfBounds -> {
+            (p0, o0) = if sig.unit_idx != ro.unit_idx { ([], 0) } else {
+                def_decl_params_in_arena(ro.arena, sig)
+            };
+            (ro, p0, o0)
+        },
+        u -> {
+            (p0, o0) = def_decl_params_in_arena(u.arena, sig);
+            (ro with { arena = u.arena, it = u.it, mod_env = u.scope, unit_idx = sig.unit_idx }, p0, o0)
+        },
+    };
+    (hds, lbs) = (def_default_flags(sig.arity, ps, off), def_extract_labels(ro, fi.a));
+    match if fi.m then plan_method_call_arg_slots(pns, hds, lbs) else plan_call_arg_slots(pns, hds, lbs) {
+        #err(msg) -> err_check(msg),
+        plan -> if !plan.needs_reorder && plan.default_count == 0 && v.len == plan.slot_from_arg.len {
+            (em, v)
+        } else {
+            res = loop p {
+                initial .cur = em;
+                initial .out: [LV] = [];
+                initial .pe: Map(Str, LV) = Map();
+                initial .err: CompileErr | #none = #none;
+                while p < plan.slot_from_arg.len && err is #none;
+                (src, pnm) = (plan.slot_from_arg[p], if p < pns.len then pns[p] else "");
+                if src >= 0 && src < v.len {
+                    (out', pe') = (out.push(v[src]), if pnm != "" then pe.set(pnm, v[src]) else pe);
+                } else if p >= off && p - off < ps.len {
+                    pty = if p < sig.param_types.len then sig.param_types[p] else #any;
+                    r: DRes = match ps[p - off].default {
+                        #none -> err_check("E_CALL_MISSING_ARG: missing default for `" ++ sig.name ++ "`"),
+                        de -> match def_check_param_range(oro, ps, p - off, de) {
+                            #err(e) -> #err(e),
+                            #ok -> match lower_def_rec(DCtx(ro: oro, pe:, d:), cur, de, pty) {
+                                #err(e) -> #err(e),
+                                (e1, dv) -> match def_check_failure_handled(oro, dv, pty) {
+                                    #err(e) -> #err(e),
+                                    #ok -> (e1, dv),
+                                },
+                            },
+                        },
+                    };
+                    (cur', out', pe', err') = match r {
+                        #err(e) -> (cur, out, pe, #err(e)),
+                        (e1, dv) -> (e1, out.push(dv), if pnm != "" then pe.set(pnm, dv) else pe, err),
+                    };
+                } else {
+                    err' = err_lower("missing param decl");
+                };
+            };
+            match res.err { #none -> (res.cur, res.out), e -> e }
+        },
+    }
+}
+
+reorder_and_fill_call_args(r: LR, e: Emit, s: FnSig, a: [CA], v: [LV], m: bool) -> FRet {
+    fill_call_args_d(FillIn(ro: r, us: [], sig: s, a:, v:, m:), e, 32)
+}
+
+reorder_and_fill_call_args_in_units(r: LR, u: [PU], e: Emit, s: FnSig, a: [CA], v: [LV], m: bool) -> FRet {
+    fill_call_args_d(FillIn(ro: r, us: u, sig: s, a:, v:, m:), e, 32)
+}
+
+resolve_fn_overload_args(ro: LR, cn: Str, args: [CA], avs: [LV], is_m: bool) -> int
+    | #notFound = def_resolve_fn_overload(ro, cn, args, avs, is_m);
+
+marshal_checked_args(me: ModuleEnv, em: Emit, sig: FnSig, avs: [LV]) -> MarshalRes | CompileErr = if avs.len
+    != sig.arity { err_check("wrong arity calling `" ++ sig.name ++ "`") } else {
     res = loop k {
         initial .cur = em;
         initial .flat: [int] = [];
         initial .err: CompileErr | #none = #none;
         while k < avs.len && err is #none;
         wt = if k < sig.param_types.len then sig.param_types[k] else #any;
-        (cur', flat', err') = match marshal_one_arg(mod_env, cur, sig.name, k, avs[k], wt) {
+        (cur', flat', err') = match def_marshal_one_arg(me, cur, sig.name, k, avs[k], wt) {
             #err(e) -> (cur, flat, #err(e)),
-            (em1, vs) -> (em1, flat ++ vs, err),
+            (e1, vs) -> (e1, flat ++ vs, err),
         };
     };
     match res.err { #none -> MarshalRes(em: res.cur, flat: res.flat), e -> e }
 };
 
-local str_has_prefix(s: Utf8String, pre: Utf8String) -> bool = s.byte_len >= pre.byte_len
-    && loop k {
-        initial .ok = true;
-        while k < pre.byte_len && ok;
-        ok' = (s.byte_at(k) else #outOfBounds -> @sentinel -1) == pre.byte_at(k);
-    }.ok;
-
-local lambda_callee_param_names(
-    me: ModuleEnv,
-    pcs: [PendingClosure],
-    ksym: int,
-    orig: int,
-    ptys_len: int,
-) -> [Utf8String] {
-    from_pc = if ksym < 0 { [] } else {
-        loop k {
-            initial .pns: [Utf8String] = [];
-            while k < pcs.len && pns.len == 0;
-            if pcs[k].sym_idx == ksym {
-                pns' = pcs[k].param_names;
-            };
-        }.pns
-    };
-    if from_pc.len > 0 { from_pc } else if orig >= 0 && orig < me.fns.len { me.fns[orig].param_names } else {
-        for _ in 0..<ptys_len { "" }
-    }
-}
-
-/// Reorders named arguments for lambda/closure value calls against declared parameter names via
-/// `call_arg_reorder.plan_call_arg_slots`, rejecting unknown/duplicate labels (`S27`).
-reorder_lambda_call_args_impl(
-    ro: LowerRo,
-    pcs: [PendingClosure],
-    ksym: int,
-    orig: int,
-    ptys_len: int,
-    args: [CallArg],
-    avs: [LowerVal],
-) -> [LowerVal] | CompileErr {
-    labels = extract_call_arg_labels(ro, args);
-    has_named = loop k {
-        initial .h = false;
-        while k < labels.len && !h;
-        h' = labels[k] != "";
-    }.h;
-    if !has_named { avs } else {
-        pnames = lambda_callee_param_names(ro.mod_env, pcs, ksym, orig, ptys_len);
-        hdefs = for _ in 0..<pnames.len { false };
-        match plan_call_arg_slots(pnames, hdefs, labels) {
-            #err(msg) -> if str_has_prefix(msg, "E_UNKNOWN_ARG:") {
-                err_check("E_UNKNOWN_NAMED_ARG: " ++ msg)
-            } else if str_has_prefix(msg, "E_DUPLICATE_ARG:") {
-                err_check("E_DUPLICATE_NAMED_ARG: " ++ msg)
-            } else { err_check(msg) },
-            plan -> {
-                res = loop p {
-                    initial .out: [LowerVal] = [];
-                    initial .err: CompileErr | #none = #none;
-                    while p < plan.slot_from_arg.len && err is #none;
-                    src = plan.slot_from_arg[p];
-                    if src >= 0 && src < avs.len {
-                        out' = out.push(avs[src]);
-                    } else {
-                        err' = err_lower("E_CALL_ARG_OOB: lambda argument index out of bounds");
-                    };
-                };
-                match res.err { #none -> res.out, e -> e }
-            },
-        }
-    }
+reorder_lambda_call_args_impl(r: LR, p: [PendingClosure], k: int, o: int, n: int, a: [CA], v: [LV]) -> [LV]
+    | CompileErr {
+    def_reorder_lambda_call_args(r, p, (k, o, n), a, v)
 }
