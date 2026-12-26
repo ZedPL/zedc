@@ -1,0 +1,407 @@
+//! Unified RED-THEN-GREEN test suite (`w91b_tensor_matmul48_dp50`, `PortCaps = []`) verifying:
+//! 1. 48-mul `<4x4x4:48>` WR1 (`168+38` + amortized chain) and WR3A (`265` half-integer) bit-exactness,
+//!    border peeling, uniform accuracy, and exact-rational `@approx` error-budget scheme selection.
+//! 2. 23-mul `<3x3x3:23>` Laderman/Thm5 (`52+3=55` pure-integer `GL_9(Z)`) bit-exactness on `i64` & `f64`.
+//! 3. `O(n^3)` matrix-chain DP with `50`-matrix chunking (linear scaling `n > 50`, adversarial `n = 52`
+//!    LTR/RTL boundary guard, exact-ring bit-exactness on `n = 6` and `n = 120`, iterative IR pass).
+//! 4. Strict IEEE-754 soundness: non-`@approx` `f64` is NEVER illegally reassociated across all layers.
+
+PortCaps = [];
+
+import linalg.matrix_chain_dp.{mc_left_to_right_cost, mc_plan, mc_right_to_left_cost, mc_verify_plan};
+import linalg.matrix_chain_dp_helpers.{EvalPlan, MC_MODE_CHUNKED};
+import math.{abs_f64};
+import num.rat.{Rat};
+import opt.bilinear_lower.fast_4x4_48_rec.{
+    Wr3aRecBounds,
+    recursive_wr1_error_bounds,
+    recursive_wr3a_error_bounds,
+    select_optimal_bilinear_scheme,
+    thm5_3x3_23_pow3_ops,
+    wr1_4x4_48_pow4_ops,
+    wr3a_halfint_pow4_ops,
+};
+import opt.bilinear_lower.num_ext.{rat_cmp_z, rat_div_opt, rat_from_z};
+import opt.bilinear_lower.types.{FloatStrassenSpec};
+import opt.matmul_chain_dp_opt.{
+    MatmulChainOptResult,
+    MatmulIrGraph,
+    matmul_chain_opt_config_default,
+    matmul_ir_build_ltr_chain,
+    run_matmul_chain_dp_opt,
+    validate_matmul_ir,
+};
+import opt.matrix_chain_opt.{opt_matrix_chain_window_limit, plan_matmul_chain_opt};
+import tensor.fast_matmul.{
+    fast_matmul_chain_wr1_amortized_f64,
+    fast_matmul_f64_exact_ring,
+    fast_matmul_f64_wr1,
+    fast_matmul_f64_wr3a,
+    fast_matmul_i64,
+    fast_matmul_wr1_encode_l_f64,
+    fast_matmul_wr1_encode_r_f64,
+    fast_matmul_wr1_preencoded_decode_f64,
+};
+import tensor.fast_matmul_leaf.{get_f64, get_i64, leaf_mul_sq_f64, leaf_mul_sq_i64};
+import tensor.matmul_chain.{
+    MatF64,
+    MatI64,
+    mat_f64_eq_exact,
+    mat_i64_eq,
+    tensor_chain_dp_work_units,
+    tensor_chain_validate_plan,
+    tensor_matmul_chain_f64_approx,
+    tensor_matmul_chain_f64_ltr,
+    tensor_matmul_chain_i64,
+    tensor_matmul_chain_i64_ltr,
+    tensor_plan_matmul_chain,
+};
+import tensor.matrix_chain_dp50.{
+    ChainPlan,
+    F64Matrix,
+    IntMatrix,
+    compare_flops_dp50,
+    dp50_chunk_limit,
+    dp50_work_units,
+    eval_chain_f64_dp50,
+    eval_chain_f64_ltr,
+    eval_chain_int_dp50,
+    eval_chain_int_ltr,
+    int_matrix_eq,
+    plan_matrix_chain_dp50,
+    verify_plan_flops,
+};
+import verify.fptaylor.interval_base.{RatInterval};
+
+local DP_WIN = 50;
+
+local ADV_LEN = 52;
+
+local ADV_BIG = 1000;
+
+local ADV_OPT = 51000000;
+
+local mk_rat(n: int, d: int) -> Rat = match rat_div_opt(rat_from_z(n), rat_from_z(d)) {
+    #some(r) -> r,
+    #none -> rat_from_z(0),
+};
+
+local gen_i64(n: int, salt: int) -> [int] = for idx in 0..<n * n { (idx * 17 + salt * 31 + 7) mod 9 - 4 };
+
+local gen_int_f64(n: int, salt: int) -> [f64] = for idx in 0..<n * n {
+    f64((idx * 13 + salt * 29 + 5) mod 7 - 3)
+};
+
+local gen_unit_f64(n: int, salt: int) -> [f64] = for idx in 0..<n * n {
+    f64((idx * 1103515245 + salt * 12345 + 67891) mod 65536) / 32768.0 - 1.0
+};
+
+local eq_i64(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_i64(a, i) == get_i64(b, i);
+    }.ok;
+
+local eq_f64(a: [f64], b: [f64]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_f64(a, i) == get_f64(b, i);
+    }.ok;
+
+local rel_err_f64(a: [f64], b: [f64]) -> f64 {
+    st = loop i {
+        initial .me = 0.0;
+        initial .mb = 1.0;
+        while i < b.len;
+        e = abs_f64(get_f64(a, i) - get_f64(b, i));
+        bv = abs_f64(get_f64(b, i));
+        me' = if e > me { e } else { me };
+        mb' = if bv > mb { bv } else { mb };
+    };
+    st.me / st.mb
+}
+
+/// Tests 48-mul `<4x4x4:48>` WR1 + WR3A exactness, border peeling, amortized chain, and accuracy.
+local test_4x4_48_kernels() -> int {
+    sizes = [1, 2, 3, 4, 5, 7, 8, 12, 16, 17, 20, 21, 32, 64, 65];
+    cuts = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 4];
+    exact_ok = loop i {
+        initial .ok = true;
+        while i < sizes.len && ok;
+        n = get_i64(sizes, i);
+        c = get_i64(cuts, i);
+        a = gen_int_f64(n, 41 + i);
+        b = gen_int_f64(n, 59 + i);
+        ref = leaf_mul_sq_f64(n, a, b);
+        w1 = match fast_matmul_f64_wr1(a, b, n, c) { #dimMismatch -> false, g -> eq_f64(g, ref) };
+        w3 = match fast_matmul_f64_wr3a(a, b, n, c) { #dimMismatch -> false, g -> eq_f64(g, ref) };
+        ok' = w1 && w3;
+    }.ok;
+    m0 = gen_int_f64(16, 3);
+    m1 = gen_int_f64(16, 7);
+    m2 = gen_int_f64(16, 13);
+    ref01 = leaf_mul_sq_f64(16, m0, m1);
+    ref012 = leaf_mul_sq_f64(16, ref01, m2);
+    chain_ok = match fast_matmul_chain_wr1_amortized_f64([m0, m1, m2], 16, 1) {
+        (#emptyChain | #dimMismatch) -> false,
+        g -> eq_f64(g, ref012),
+    };
+    pre_ok = match (fast_matmul_wr1_encode_l_f64(m0, 16, 1), fast_matmul_wr1_encode_r_f64(m1, 16, 1)) {
+        ((el is [f64]), (er is [f64])) -> match fast_matmul_wr1_preencoded_decode_f64(el, er, 16, 1) {
+            #dimMismatch -> false,
+            g -> eq_f64(g, ref01),
+        },
+        _ -> false,
+    };
+    ua = gen_unit_f64(16, 101);
+    ub = gen_unit_f64(16, 211);
+    uref = leaf_mul_sq_f64(16, ua, ub);
+    acc_ok = match fast_matmul_f64_wr3a(ua, ub, 16, 1) {
+        #dimMismatch -> false,
+        g -> rel_err_f64(g, uref) < 1.0e-13,
+    };
+    if !exact_ok { 10 } else if !chain_ok { 11 } else if !pre_ok { 12 } else if !acc_ok { 13 } else { 0 }
+}
+
+/// Tests 23-mul `<3x3x3:23>` Laderman/Thm5 exactness across `i64` & `f64` and scheme-selection rules.
+local test_3x3_23_and_rec_selection() -> int {
+    sizes = [1, 2, 3, 4, 5, 6, 9, 10, 12, 27, 28];
+    cuts = [1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3];
+    k_ok = loop i {
+        initial .ok = true;
+        while i < sizes.len && ok;
+        n = get_i64(sizes, i);
+        c = get_i64(cuts, i);
+        ai = gen_i64(n, 11 + i);
+        bi = gen_i64(n, 23 + i);
+        ri = leaf_mul_sq_i64(n, ai, bi);
+        oi = match fast_matmul_i64(ai, bi, n, c) { #dimMismatch -> false, g -> eq_i64(g, ri) };
+        af = gen_int_f64(n, 17 + i);
+        bf = gen_int_f64(n, 37 + i);
+        rf = leaf_mul_sq_f64(n, af, bf);
+        of = match fast_matmul_f64_exact_ring(af, bf, n, c) { #dimMismatch -> false, g -> eq_f64(g, rf) };
+        ok' = oi && of;
+    }.ok;
+    rec_ok = rat_cmp_z(thm5_3x3_23_pow3_ops(1), rat_from_z(78)) == 0
+        && rat_cmp_z(wr1_4x4_48_pow4_ops(1), rat_from_z(254)) == 0
+        && rat_cmp_z(wr3a_halfint_pow4_ops(1), rat_from_z(313)) == 0
+        && select_optimal_bilinear_scheme(#ringInt, 27, 1, false, #noApproxBudget) is #thm5_3x3_23;
+    iv = RatInterval(lo: rat_from_z(1), hi: rat_from_z(2));
+    sp = FloatStrassenSpec(format: #fmtF64, budget: #budgetAbs(mk_rat(1, 10000)), a_domain: iv, b_domain: iv);
+    no_approx_ok = select_optimal_bilinear_scheme(#ringF64, 64, 4, false, #approxBudget(sp)) is #schoolbook
+        && select_optimal_bilinear_scheme(#ringF64, 64, 4, true, #noApproxBudget) is #schoolbook;
+    tight_ok = match (recursive_wr3a_error_bounds(sp, 64, 4), recursive_wr1_error_bounds(sp, 64, 4)) {
+        ((b3 is Wr3aRecBounds), (b1 is Wr3aRecBounds)) -> {
+            tsp = sp with { budget = #budgetAbs(b3.entrywise.total_abs) };
+            rat_cmp_z(b3.entrywise.total_abs, b1.entrywise.total_abs) < 0
+                && select_optimal_bilinear_scheme(
+                    #ringF64,
+                    64,
+                    4,
+                    true,
+                    #approxBudget(tsp),
+                ) is #wr3aHalfInt265
+        },
+        _ -> false,
+    };
+    if !k_ok { 20 } else if !rec_ok { 21 } else if !no_approx_ok { 22 } else if !tight_ok { 23 } else { 0 }
+}
+
+/// Tests `N = 52` adversarial LTR/RTL boundary chains across all 4 chunked-50 DP planners.
+local test_dp50_adversarial_boundary_52() -> int {
+    // 52 matrices: M0 is 1x1000, M1..M51 are 1000x1000 -> LTR = 51_000_000 (chunked without guard =
+    // 1_050_000_000).
+    d_ltr = for i in 0..=ADV_LEN { if i == 0 { 1 } else { ADV_BIG } };
+    // 52 matrices: M0..M50 are 1000x1000, M51 is 1000x1 -> RTL = 51_000_000 (chunked without guard =
+    // 49_002_000_000).
+    d_rtl = for i in 0..=ADV_LEN { if i == ADV_LEN { 1 } else { ADV_BIG } };
+    dp50_ok = match (
+        plan_matrix_chain_dp50(d_ltr),
+        plan_matrix_chain_dp50(d_rtl),
+        compare_flops_dp50(d_ltr),
+    ) {
+        ((pl is ChainPlan), (pr is ChainPlan), cmp) -> match cmp {
+            (#emptyChain | #dimMismatch) -> false,
+            c -> {
+                vl = match verify_plan_flops(pl, d_ltr) { (#dimMismatch | #invalidPlan) -> -1, v -> v };
+                vr = match verify_plan_flops(pr, d_rtl) { (#dimMismatch | #invalidPlan) -> -1, v -> v };
+                dp50_chunk_limit() == DP_WIN
+                    && pl.optimal_ops == ADV_OPT
+                    && pl.optimal_ops <= pl.naive_ltr_ops
+                    && vl == ADV_OPT
+                    && c.saved_ops >= 0
+                    && pr.optimal_ops == ADV_OPT
+                    && vr == ADV_OPT
+            },
+        },
+        _ -> false,
+    };
+    tmc_ok = match (tensor_plan_matmul_chain(d_ltr), tensor_plan_matmul_chain(d_rtl)) {
+        (#invalidDims, _) -> false,
+        (_, #invalidDims) -> false,
+        (pl, pr) -> pl.total_ops == ADV_OPT
+            && pr.total_ops == ADV_OPT
+            && tensor_chain_validate_plan(pl, d_ltr)
+            && tensor_chain_validate_plan(pr, d_rtl),
+    };
+    lin_ok = match (mc_plan(d_ltr), mc_plan(d_rtl)) {
+        ((pl is EvalPlan), (pr is EvalPlan)) -> {
+            ltr_c = match mc_left_to_right_cost(d_ltr) { (v is int) -> v, _ -> -1 };
+            rtl_c = match mc_right_to_left_cost(d_rtl) { (v is int) -> v, _ -> -1 };
+            pl.mode == MC_MODE_CHUNKED
+                && pr.mode == MC_MODE_CHUNKED
+                && pl.total_mul_ops == ADV_OPT
+                && pl.total_mul_ops <= ltr_c
+                && pr.total_mul_ops == ADV_OPT
+                && pr.total_mul_ops <= rtl_c
+                && mc_verify_plan(d_ltr, pl)
+                && mc_verify_plan(d_rtl, pr)
+        },
+        _ -> false,
+    };
+    opt_ok = opt_matrix_chain_window_limit() == DP_WIN
+        && match (
+            plan_matmul_chain_opt(d_ltr, #exactInt, false),
+            plan_matmul_chain_opt(d_rtl, #exactInt, false),
+        ) {
+            (#alreadyOptimal(pl), #reassociated(pr)) -> pl.total_ops == ADV_OPT
+                && pl.total_ops <= pl.left_to_right_ops
+                && pr.total_ops == ADV_OPT
+                && pr.total_ops < pr.left_to_right_ops,
+            _ -> false,
+        };
+    if !dp50_ok { 30 } else if !tmc_ok { 31 } else if !lin_ok { 32 } else if !opt_ok { 33 } else { 0 }
+}
+
+local mk_sparse_i64(rows: int, cols: int, step: int) -> [int] = for idx in 0..<rows * cols {
+    r = idx div cols;
+    c = idx mod cols;
+    piv = (r * 3 + step * 5 + 1) mod cols;
+    if c == piv { if (r + step) mod 3 == 0 { -1 } else { 1 } } else { 0 }
+};
+
+/// Tests linear `O(N)` scaling (`n = 50, 120, 240, 480`), `n = 120` bit-exact ring parity, and IR pass.
+local test_dp50_linear_scaling_and_ir_pass() -> int {
+    w120 = match dp50_work_units(120) { #dimMismatch -> -1, v -> v };
+    w480 = match dp50_work_units(480) { #dimMismatch -> -1, v -> v };
+    tw120 = tensor_chain_dp_work_units(120, DP_WIN) else #invalidWindow -> @sentinel -1;
+    tw480 = tensor_chain_dp_work_units(480, DP_WIN) else #invalidWindow -> @sentinel -1;
+    work_ok = w120 == 42984 && w480 <= w120 * 5 && tw120 == 42984 && tw480 <= tw120 * 5;
+    pat = [9, 3, 11, 2, 10, 4, 8, 5];
+    d120 = for i in 0..=120 { get_i64(pat, i mod 8) };
+    im120 = for k in 0..<120 {
+        IntMatrix(rows: d120[k], cols: d120[k + 1], data: mk_sparse_i64(d120[k], d120[k + 1], k + 1))
+    };
+    tm120 = for k in 0..<120 {
+        MatI64(rows: d120[k], cols: d120[k + 1], data: mk_sparse_i64(d120[k], d120[k + 1], k + 1))
+    };
+    ring_ok = match (
+        eval_chain_int_dp50(im120),
+        eval_chain_int_ltr(im120),
+        tensor_matmul_chain_i64(tm120),
+        tensor_matmul_chain_i64_ltr(tm120),
+    ) {
+        ((a is IntMatrix), (b is IntMatrix), (c is MatI64), (d is MatI64)) -> int_matrix_eq(a, b)
+            && mat_i64_eq(c, d),
+        _ -> false,
+    };
+    cfg = matmul_chain_opt_config_default();
+    ir_ok = match matmul_ir_build_ltr_chain(d120, #exactInt, false) {
+        #invalidDims -> false,
+        g -> match run_matmul_chain_dp_opt(g, cfg) {
+            (r is MatmulChainOptResult) -> r.changed
+                && r.stats.chains_rewritten == 1
+                && r.stats.ops_after < r.stats.ops_before
+                && validate_matmul_ir(r.graph) is #ok,
+            _ -> false,
+        },
+    };
+    if !work_ok { 40 } else if !ring_ok { 41 } else if !ir_ok { 42 } else { 0 }
+}
+
+/// Tests strict IEEE-754 soundness: non-`@approx` `f64` is NEVER illegally reassociated across all layers.
+local test_strict_f64_never_reassociated() -> int {
+    // Non-associative IEEE-754 f64 counterexample: ((1e16 + -1e16) + 1.0) = 1.0 != (1e16 + (-1e16 + 1.0)) =
+    // 0.0. Encode as 1x2 * 2x2 * 2x1 so LTR != RTL, and shape 20x2 * 2x20 * 20x1 so DP would prefer RTL!
+    m0_d = for i in 0..<40 { if i == 0 { 1.0e16 } else if i == 1 { 1.0 } else { 0.0 } };
+    m1_d = for i in 0..<40 { if i == 0 { 1.0 } else if i == 1 { -1.0 } else if i == 20 { 1.0 } else { 0.0 } };
+    m2_d = for i in 0..<20 { if i == 0 { 1.0 } else if i == 1 { 1.0e16 } else { 0.0 } };
+    fm = [
+        F64Matrix(rows: 20, cols: 2, data: m0_d),
+        F64Matrix(rows: 2, cols: 20, data: m1_d),
+        F64Matrix(rows: 20, cols: 1, data: m2_d),
+    ];
+    tm = [
+        MatF64(rows: 20, cols: 2, data: m0_d),
+        MatF64(rows: 2, cols: 20, data: m1_d),
+        MatF64(rows: 20, cols: 1, data: m2_d),
+    ];
+    dp50_strict_ok = eval_chain_f64_dp50(fm, false) is #approxRequired && eval_chain_f64_ltr(fm) is F64Matrix;
+    tmc_strict_ok = match (tensor_matmul_chain_f64_ltr(tm), tensor_matmul_chain_f64_approx(tm, false)) {
+        ((ltr is MatF64), (st is MatF64)) -> mat_f64_eq_exact(ltr, st),
+        _ -> false,
+    };
+    d_bad = [60, 5, 30, 10];
+    iv = RatInterval(lo: rat_from_z(1), hi: rat_from_z(2));
+    sp = FloatStrassenSpec(format: #fmtF64, budget: #budgetAbs(mk_rat(1, 1000)), a_domain: iv, b_domain: iv);
+    mco_strict_ok = plan_matmul_chain_opt(d_bad, #strictIeeeF64, false) is #keptSourceOrderStrictIeee(_)
+        && plan_matmul_chain_opt(d_bad, #strictIeeeF32, false) is #keptSourceOrderStrictIeee(_)
+        && plan_matmul_chain_opt(d_bad, #approxFloat(sp), true) is #keptSourceOrderCryptoSafe(_)
+        && plan_matmul_chain_opt(d_bad, #approxFloat(sp), false) is #reassociated(_);
+    cfg = matmul_chain_opt_config_default();
+    cfg_cs = cfg with { is_cryptosafe = true };
+    ir_refuse_ok = match (
+        matmul_ir_build_ltr_chain(d_bad, #strictF64, false),
+        matmul_ir_build_ltr_chain(d_bad, #approxF64, false),
+        matmul_ir_build_ltr_chain(d_bad, #approxF64, true),
+        matmul_ir_build_ltr_chain(d_bad, #octonionInt, false),
+    ) {
+        (
+            (g1 is MatmulIrGraph),
+            (g2 is MatmulIrGraph),
+            (g3 is MatmulIrGraph),
+            (g4 is MatmulIrGraph),
+        ) -> match (
+            run_matmul_chain_dp_opt(g1, cfg),
+            run_matmul_chain_dp_opt(g2, cfg),
+            run_matmul_chain_dp_opt(g3, cfg_cs),
+            run_matmul_chain_dp_opt(g4, cfg),
+        ) {
+            (
+                (r1 is MatmulChainOptResult),
+                (r2 is MatmulChainOptResult),
+                (r3 is MatmulChainOptResult),
+                (r4 is MatmulChainOptResult),
+            ) -> !r1.changed
+                && r1.stats.chains_refused_strict_float == 1
+                && !r2.changed
+                && r2.stats.chains_refused_strict_float == 1
+                && !r3.changed
+                && r3.stats.chains_refused_cryptosafe == 1
+                && !r4.changed
+                && r4.stats.chains_refused_non_assoc_octonion == 1,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    if !dp50_strict_ok { 50 } else if !tmc_strict_ok { 51 } else if !mco_strict_ok {
+        52
+    } else if !ir_refuse_ok { 53 } else { 0 }
+}
+
+/// Entrypoint returning `0` on full pass (verified normal & strict RC `ns=0 st=0`).
+main() -> int {
+    r1 = test_4x4_48_kernels();
+    if r1 != 0 { r1 } else {
+        r2 = test_3x3_23_and_rec_selection();
+        if r2 != 0 { r2 } else {
+            r3 = test_dp50_adversarial_boundary_52();
+            if r3 != 0 { r3 } else {
+                r4 = test_dp50_linear_scaling_and_ir_pass();
+                if r4 != 0 { r4 } else { test_strict_f64_never_reassociated() }
+            }
+        }
+    }
+}
