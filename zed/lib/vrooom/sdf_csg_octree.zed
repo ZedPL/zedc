@@ -1,0 +1,470 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM Sparse Signed Distance Field (SDF) Octree with Smooth Polynomial CSG
+//! (`zed/lib/vrooom/sdf_csg_octree.zed`).
+//!
+//! Implements exact primitive SDFs (sphere, box, capsule, torus, plane), C1 quadratic & C2 cubic smooth
+//! polynomial CSG union/subtract/intersect ([smooth_union], [smooth_subtract], [smooth_intersect]), DAG CSG
+//! scene evaluation ([eval_csg_scene]), Lipschitz narrow-band sparse octree construction
+//! ([build_sdf_octree]), trilinear value & analytical spatial gradient sampling ([octree_sample],
+//! [octree_normal]), and AABB-clipped sphere-tracing raymarching ([octree_raymarch]).
+
+PortCaps = [];
+
+import vrooom.sdf_csg_octree_helpers.{
+    Corners8,
+    OctreeNode,
+    child_bounds_raw,
+    decide_cell_split,
+    csg_intersect_raw,
+    csg_subtract_raw,
+    csg_union_raw,
+    eval_box_raw,
+    eval_capsule_raw,
+    eval_plane_raw,
+    eval_sphere_raw,
+    eval_torus_raw,
+    fin3,
+    is_fin,
+    raymarch_octree_raw,
+    sample_octree_raw,
+    smin_cubic_raw,
+    sqrt_f64,
+};
+
+/// Default maximum octree subdivision depth.
+DEFAULT_MAX_DEPTH = 5;
+
+/// Default minimum forced subdivision depth before Lipschitz far-field pruning.
+DEFAULT_MIN_DEPTH = 1;
+
+/// Default narrow-band Lipschitz pruning factor (`>= 1.0`).
+DEFAULT_BAND_MARGIN = 1.05;
+
+/// Default adaptive trilinear interpolation error tolerance.
+DEFAULT_ERROR_TOL = 1e-3;
+
+/// Default maximum octree node allocation budget.
+DEFAULT_MAX_NODES = 16384;
+
+local MAX_ALLOWED_DEPTH = 10;
+
+local EPS_NORM_SQ = 1e-24;
+
+/// Fail-closed error atoms returned by SDF primitives, CSG evaluators, octree builder, and queries.
+type SdfErr = #nonFinite
+    | #invalidBounds
+    | #invalidConfig
+    | #invalidPrimitive
+    | #invalidCsgOp
+    | #invalidRadius
+    | #emptyTree
+    | #nodeLimitExceeded
+    | #outOfBounds
+    | #zeroGradient;
+
+/// Primitive SDF geometry kind.
+type SdfPrimKind = #sphere | #box | #capsule | #torus | #plane;
+
+/// CSG DAG node operation kind.
+type CsgOp = #prim | #union | #subtract | #intersect;
+
+/// 3D point or vector.
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+/// Axis-aligned bounding box `[min, max]`.
+struct Aabb { min: Vec3, max: Vec3 }
+
+/// Parametric SDF primitive descriptor.
+struct SdfPrim { kind: SdfPrimKind, a: Vec3, b: Vec3, r0: f64, r1: f64 }
+
+/// Post-order CSG DAG node (`left < idx && right < idx` for binary ops).
+struct CsgNode { op: CsgOp, prim_idx: int, left: int, right: int, k: f64 }
+
+/// Flat, cycle-free CSG scene combining primitives with smooth polynomial boolean operations.
+struct CsgScene { prims: [SdfPrim], nodes: [CsgNode], root: int }
+
+/// Sparse SDF octree construction configuration.
+struct OctreeConfig { max_depth: int, min_depth: int, band_margin: f64, error_tol: f64, max_nodes: int }
+
+/// Build-time sparsity and depth telemetry for a constructed [SdfOctree].
+struct OctreeStats {
+    total_nodes: int,
+    internal_nodes: int,
+    leaf_nodes: int,
+    pruned_leaves: int,
+    surface_leaves: int,
+    max_reached_depth: int,
+}
+
+/// Constructed sparse SDF octree ready for trilinear queries and sphere-tracing.
+struct SdfOctree { bounds: Aabb, config: OctreeConfig, nodes: [OctreeNode], stats: OctreeStats }
+
+/// Result of sampling an [SdfOctree] at a 3D point: trilinear distance, analytical gradient, and leaf info.
+struct SdfSample { dist: f64, grad: Vec3, leaf_idx: int, depth: int }
+
+/// Result of sphere-tracing a ray through an [SdfOctree].
+struct RayHit { hit: bool, t: f64, pos: Vec3, normal: Vec3, steps: int }
+
+local struct BuildWork { node_idx: int, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, depth: int }
+
+/// Constructs a 3D vector [Vec3].
+vec3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+/// Constructs an axis-aligned bounding box [Aabb].
+aabb(min: Vec3, max: Vec3) -> Aabb = Aabb(min:, max:);
+
+/// Returns the default sparse SDF [OctreeConfig].
+default_octree_config() -> OctreeConfig = OctreeConfig(
+    max_depth: DEFAULT_MAX_DEPTH,
+    min_depth: DEFAULT_MIN_DEPTH,
+    band_margin: DEFAULT_BAND_MARGIN,
+    error_tol: DEFAULT_ERROR_TOL,
+    max_nodes: DEFAULT_MAX_NODES,
+);
+
+local z3() -> Vec3 = Vec3(x: 0.0, y: 0.0, z: 0.0);
+
+/// Constructs a sphere primitive centered at `c` with positive radius `r`.
+prim_sphere(c: Vec3, r: f64) -> SdfPrim = SdfPrim(kind: #sphere, a: c, b: z3(), r0: r, r1: 0.0);
+
+/// Constructs an axis-aligned box primitive centered at `c` with positive half-extents `h`.
+prim_box(c: Vec3, h: Vec3) -> SdfPrim = SdfPrim(kind: #box, a: c, b: h, r0: 0.0, r1: 0.0);
+
+/// Constructs a capsule primitive from `p0` to `p1` with positive radius `r`.
+prim_capsule(p0: Vec3, p1: Vec3, r: f64) -> SdfPrim = SdfPrim(kind: #capsule, a: p0, b: p1, r0: r, r1: 0.0);
+
+/// Constructs an XZ-plane torus primitive centered at `c` with radii `mr` (major) and `nr` (minor).
+prim_torus(c: Vec3, mr: f64, nr: f64) -> SdfPrim = SdfPrim(kind: #torus, a: c, b: z3(), r0: mr, r1: nr);
+
+/// Constructs a half-space plane primitive `dot(p, unit(n)) + d`.
+prim_plane(n: Vec3, d: f64) -> SdfPrim = SdfPrim(kind: #plane, a: n, b: z3(), r0: d, r1: 0.0);
+
+/// Constructs a leaf CSG node referencing `scene.prims[idx]`.
+csg_prim(idx: int) -> CsgNode = CsgNode(op: #prim, prim_idx: idx, left: -1, right: -1, k: 0.0);
+
+/// Constructs a smooth polynomial CSG union node (`l U r`) with blend radius `k >= 0`.
+csg_union(l: int, r: int, k: f64) -> CsgNode = CsgNode(op: #union, prim_idx: -1, left: l, right: r, k:);
+
+/// Constructs a smooth polynomial CSG subtraction node (`l \ r`) with blend radius `k >= 0`.
+csg_subtract(l: int, r: int, k: f64) -> CsgNode = CsgNode(op: #subtract, prim_idx: -1, left: l, right: r, k:);
+
+/// Constructs a smooth polynomial CSG intersection node (`l ∩ r`) with blend radius `k >= 0`.
+csg_intersect(l: int, r: int, k: f64) -> CsgNode = CsgNode(
+    op: #intersect,
+    prim_idx: -1,
+    left: l,
+    right: r,
+    k:,
+);
+
+/// Constructs a [CsgScene] with explicit `root` node index.
+csg_scene(prims: [SdfPrim], nodes: [CsgNode], root: int) -> CsgScene = CsgScene(prims:, nodes:, root:);
+
+local v3_fin(v: Vec3) -> bool = fin3(v.x, v.y, v.z);
+
+local check_prim_valid(p: SdfPrim) -> #ok | SdfErr = if !v3_fin(p.a)
+    || !v3_fin(p.b)
+    || !is_fin(p.r0)
+    || !is_fin(p.r1) { #nonFinite } else {
+    match p.kind {
+        #sphere -> if p.r0 > 0.0 { #ok } else { #invalidPrimitive },
+        #box -> if p.b.x > 0.0 && p.b.y > 0.0 && p.b.z > 0.0 { #ok } else { #invalidPrimitive },
+        #capsule -> if p.r0 > 0.0 { #ok } else { #invalidPrimitive },
+        #torus -> if p.r0 > 0.0 && p.r1 > 0.0 { #ok } else { #invalidPrimitive },
+        #plane -> if p.a.x * p.a.x + p.a.y * p.a.y + p.a.z * p.a.z > EPS_NORM_SQ { #ok } else {
+            #invalidPrimitive
+        },
+    }
+};
+
+local eval_prim_unchecked(p: SdfPrim, x: f64, y: f64, z: f64) -> f64 = match p.kind {
+    #sphere -> eval_sphere_raw(x, y, z, p.a.x, p.a.y, p.a.z, p.r0),
+    #box -> eval_box_raw(x, y, z, p.a.x, p.a.y, p.a.z, p.b.x, p.b.y, p.b.z),
+    #capsule -> eval_capsule_raw(x, y, z, p.a.x, p.a.y, p.a.z, p.b.x, p.b.y, p.b.z, p.r0),
+    #torus -> eval_torus_raw(x, y, z, p.a.x, p.a.y, p.a.z, p.r0, p.r1),
+    #plane -> eval_plane_raw(x, y, z, p.a.x, p.a.y, p.a.z, p.r0),
+};
+
+/// Evaluates C1 quadratic polynomial smooth CSG union (`a U b`) with blend radius `k >= 0`.
+smooth_union(a: f64, b: f64, k: f64) -> f64 | SdfErr = if !fin3(a, b, k) { #nonFinite } else if k < 0.0 {
+    #invalidRadius
+} else { csg_union_raw(a, b, k) };
+
+/// Evaluates C1 quadratic polynomial smooth CSG subtraction (`a \ b`) with blend radius `k >= 0`.
+smooth_subtract(a: f64, b: f64, k: f64) -> f64 | SdfErr = if !fin3(a, b, k) { #nonFinite } else if k < 0.0 {
+    #invalidRadius
+} else { csg_subtract_raw(a, b, k) };
+
+/// Evaluates C1 quadratic polynomial smooth CSG intersection (`a ∩ b`) with blend radius `k >= 0`.
+smooth_intersect(a: f64, b: f64, k: f64) -> f64 | SdfErr = if !fin3(a, b, k) { #nonFinite } else if k < 0.0 {
+    #invalidRadius
+} else { csg_intersect_raw(a, b, k) };
+
+/// Evaluates C2 cubic polynomial smooth CSG union (`a U b`) with blend radius `k >= 0`.
+smooth_union_cubic(a: f64, b: f64, k: f64) -> f64 | SdfErr = if !fin3(a, b, k) { #nonFinite } else if k
+    < 0.0 { #invalidRadius } else { smin_cubic_raw(a, b, k) };
+
+/// Evaluates a single validated SDF primitive at 3D point `p`.
+eval_prim(prim: SdfPrim, p: Vec3) -> f64 | SdfErr = if !v3_fin(p) { #nonFinite } else {
+    match check_prim_valid(prim) { #ok -> eval_prim_unchecked(prim, p.x, p.y, p.z), e -> e }
+};
+
+/// Validates all primitives, node indices, acyclic DAG ordering, and blend radii of `scene`.
+validate_csg_scene(scene: CsgScene) -> #ok | SdfErr {
+    if scene.nodes.len == 0 || scene.root < 0 || scene.root >= scene.nodes.len { #invalidCsgOp } else {
+        p_res = loop i {
+            initial .st: #ok | SdfErr = #ok;
+            while i < scene.prims.len && st == #ok;
+            st' = check_prim_valid(scene.prims[i]);
+        }.st;
+        match p_res {
+            #ok -> loop j {
+                initial .st: #ok | SdfErr = #ok;
+                while j < scene.nodes.len && st == #ok;
+                nd = scene.nodes[j];
+                st' = if !is_fin(nd.k) { #nonFinite } else if nd.k < 0.0 { #invalidRadius } else {
+                    match nd.op {
+                        #prim -> if nd.prim_idx >= 0 && nd.prim_idx < scene.prims.len { #ok } else {
+                            #invalidCsgOp
+                        },
+                        _ -> if nd.left >= 0 && nd.left < j && nd.right >= 0 && nd.right < j { #ok } else {
+                            #invalidCsgOp
+                        },
+                    }
+                };
+            }.st,
+            e -> e,
+        }
+    }
+}
+
+local eval_scene_unchecked(scene: CsgScene, x: f64, y: f64, z: f64) -> f64 {
+    vals = loop i {
+        initial .acc: [f64] = [];
+        while i <= scene.root;
+        nd = scene.nodes[i];
+        v = match nd.op {
+            #prim -> eval_prim_unchecked(scene.prims[nd.prim_idx], x, y, z),
+            #union -> csg_union_raw(acc[nd.left], acc[nd.right], nd.k),
+            #subtract -> csg_subtract_raw(acc[nd.left], acc[nd.right], nd.k),
+            #intersect -> csg_intersect_raw(acc[nd.left], acc[nd.right], nd.k),
+        };
+        acc' = acc.push(v);
+    }.acc;
+    vals[scene.root]
+}
+
+/// Evaluates a validated [CsgScene] at 3D point `p`.
+eval_csg_scene(scene: CsgScene, p: Vec3) -> f64 | SdfErr = if !v3_fin(p) { #nonFinite } else {
+    match validate_csg_scene(scene) { #ok -> eval_scene_unchecked(scene, p.x, p.y, p.z), e -> e }
+};
+
+local check_bounds(b: Aabb) -> #ok | SdfErr = if !v3_fin(b.min) || !v3_fin(b.max) {
+    #nonFinite
+} else if b.min.x < b.max.x && b.min.y < b.max.y && b.min.z < b.max.z { #ok } else { #invalidBounds };
+
+local check_cfg(c: OctreeConfig) -> #ok | SdfErr = if !is_fin(c.band_margin) || !is_fin(c.error_tol) {
+    #nonFinite
+} else if c.max_depth < 0
+    || c.max_depth > MAX_ALLOWED_DEPTH
+    || c.min_depth < 0
+    || c.min_depth > c.max_depth
+    || c.band_margin < 1.0
+    || c.error_tol < 0.0
+    || c.max_nodes < 1 { #invalidConfig } else { #ok };
+
+local sample_cell_node(
+    scene: CsgScene,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    depth: int,
+) -> OctreeNode {
+    cs = Corners8(
+        c000: eval_scene_unchecked(scene, x0, y0, z0),
+        c100: eval_scene_unchecked(scene, x1, y0, z0),
+        c010: eval_scene_unchecked(scene, x0, y1, z0),
+        c110: eval_scene_unchecked(scene, x1, y1, z0),
+        c001: eval_scene_unchecked(scene, x0, y0, z1),
+        c101: eval_scene_unchecked(scene, x1, y0, z1),
+        c011: eval_scene_unchecked(scene, x0, y1, z1),
+        c111: eval_scene_unchecked(scene, x1, y1, z1),
+    );
+    cd = eval_scene_unchecked(scene, 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
+    OctreeNode(depth:, is_leaf: true, child_base: -1, center_d: cd, corners: cs)
+}
+
+local push_children(scene: CsgScene, w: BuildWork, nodes_in: [OctreeNode], work_in: [BuildWork]) -> (
+    [OctreeNode],
+    [BuildWork],
+) {
+    (mx, my, mz) = (0.5 * (w.x0 + w.x1), 0.5 * (w.y0 + w.y1), 0.5 * (w.z0 + w.z1));
+    nd_depth = w.depth + 1;
+    st = loop oct {
+        initial .ns = nodes_in;
+        initial .wk = work_in;
+        while oct < 8;
+        iz = oct / 4;
+        rem4 = oct - iz * 4;
+        iy = rem4 / 2;
+        ix = rem4 - iy * 2;
+        (cx0, cx1) = if ix == 0 { (w.x0, mx) } else { (mx, w.x1) };
+        (cy0, cy1) = if iy == 0 { (w.y0, my) } else { (my, w.y1) };
+        (cz0, cz1) = if iz == 0 { (w.z0, mz) } else { (mz, w.z1) };
+        child_idx = ns.len;
+        ns' = ns.push(sample_cell_node(scene, cx0, cy0, cz0, cx1, cy1, cz1, nd_depth));
+        wk' = wk.push(
+            BuildWork(
+                node_idx: child_idx,
+                x0: cx0,
+                y0: cy0,
+                z0: cz0,
+                x1: cx1,
+                y1: cy1,
+                z1: cz1,
+                depth: nd_depth,
+            ),
+        );
+    };
+    (st.ns, st.wk)
+}
+
+local build_octree_bfs(scene: CsgScene, bounds: Aabb, cfg: OctreeConfig) -> SdfOctree | SdfErr {
+    (b0, b1) = (bounds.min, bounds.max);
+    root_nd = sample_cell_node(scene, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z, 0);
+    root_wk = BuildWork(node_idx: 0, x0: b0.x, y0: b0.y, z0: b0.z, x1: b1.x, y1: b1.y, z1: b1.z, depth: 0);
+    st = loop _step {
+        initial .head = 0;
+        initial .ns = [root_nd];
+        initial .wk = [root_wk];
+        initial .n_int = 0;
+        initial .n_leaf = 0;
+        initial .n_pruned = 0;
+        initial .n_surf = 0;
+        initial .max_d = 0;
+        initial .exceeded = false;
+        while head < wk.len && !exceeded;
+        w = wk[head];
+        nd = ns[w.node_idx];
+        max_d' = if w.depth > max_d { w.depth } else { max_d };
+        dec = decide_cell_split(
+            nd,
+            w.x1 - w.x0,
+            w.y1 - w.y0,
+            w.z1 - w.z0,
+            w.depth,
+            cfg.min_depth,
+            cfg.max_depth,
+            cfg.band_margin,
+            cfg.error_tol,
+        );
+        if !dec.split {
+            n_leaf' = n_leaf + 1;
+            n_pruned' = n_pruned + if dec.far { 1 } else { 0 };
+            n_surf' = n_surf + if dec.far { 0 } else { 1 };
+        } else if ns.len + 8 > cfg.max_nodes {
+            exceeded' = true;
+        } else {
+            upd = OctreeNode(
+                depth: nd.depth,
+                is_leaf: false,
+                child_base: ns.len,
+                center_d: nd.center_d,
+                corners: nd.corners,
+            );
+            (ns2, wk2) = push_children(scene, w, ns.set(w.node_idx, upd), wk);
+            ns' = ns2;
+            wk' = wk2;
+            n_int' = n_int + 1;
+        };
+        head' = head + 1;
+    };
+    if st.exceeded { #nodeLimitExceeded } else {
+        stats = OctreeStats(
+            total_nodes: st.ns.len,
+            internal_nodes: st.n_int,
+            leaf_nodes: st.n_leaf,
+            pruned_leaves: st.n_pruned,
+            surface_leaves: st.n_surf,
+            max_reached_depth: st.max_d,
+        );
+        SdfOctree(bounds:, config: cfg, nodes: st.ns, stats:)
+    }
+}
+
+/// Builds a sparse Lipschitz narrow-band SDF octree over `bounds` for `scene`.
+build_sdf_octree(scene: CsgScene, bounds: Aabb, cfg: OctreeConfig) -> SdfOctree | SdfErr = match check_bounds(
+    bounds,
+) {
+    #ok -> match check_cfg(cfg) {
+        #ok -> match validate_csg_scene(scene) { #ok -> build_octree_bfs(scene, bounds, cfg), e -> e },
+        e -> e,
+    },
+    e -> e,
+};
+
+/// Samples trilinear distance and analytical spatial gradient at `p` inside `tree.bounds`.
+octree_sample(tree: SdfOctree, p: Vec3) -> SdfSample | SdfErr = if tree.nodes.len == 0 {
+    #emptyTree
+} else if !v3_fin(p) { #nonFinite } else if p.x < tree.bounds.min.x
+    || p.x > tree.bounds.max.x
+    || p.y < tree.bounds.min.y
+    || p.y > tree.bounds.max.y
+    || p.z < tree.bounds.min.z
+    || p.z > tree.bounds.max.z { #outOfBounds } else {
+    b = tree.bounds;
+    r = sample_octree_raw(tree.nodes, b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, p.x, p.y, p.z);
+    SdfSample(dist: r.dist, grad: vec3(r.gx, r.gy, r.gz), leaf_idx: r.leaf_idx, depth: r.depth)
+};
+
+/// Returns the unit surface normal derived from the analytical trilinear gradient at `p`.
+octree_normal(tree: SdfOctree, p: Vec3) -> Vec3 | SdfErr {
+    res = octree_sample(tree, p);
+    match res {
+        SdfSample() -> {
+            g = res.grad;
+            n2 = g.x * g.x + g.y * g.y + g.z * g.z;
+            if n2 <= EPS_NORM_SQ { #zeroGradient } else {
+                inv = 1.0 / sqrt_f64(n2);
+                vec3(g.x * inv, g.y * inv, g.z * inv)
+            }
+        },
+        e -> e,
+    }
+}
+
+/// Sphere-traces a ray `origin + t * unit(dir)` against `tree` up to `max_dist` and `max_steps`.
+octree_raymarch(
+    tree: SdfOctree,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f64,
+    max_steps: int,
+    hit_eps: f64,
+) -> RayHit | SdfErr = if tree.nodes.len == 0 { #emptyTree } else if !v3_fin(origin)
+    || !v3_fin(dir)
+    || !is_fin(max_dist)
+    || !is_fin(hit_eps) { #nonFinite } else if max_dist <= 0.0 || max_steps < 1 || hit_eps <= 0.0 {
+    #invalidConfig
+} else {
+    d2 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z;
+    if d2 <= EPS_NORM_SQ { #invalidConfig } else {
+        inv_d = 1.0 / sqrt_f64(d2);
+        (dx, dy, dz) = (dir.x * inv_d, dir.y * inv_d, dir.z * inv_d);
+        b = tree.bounds;
+        rm = raymarch_octree_raw(
+            tree.nodes,
+            (b.min.x, b.min.y, b.min.z),
+            (b.max.x, b.max.y, b.max.z),
+            (origin.x, origin.y, origin.z),
+            (dx, dy, dz),
+            max_dist,
+            max_steps,
+            hit_eps,
+        );
+        p_hit = vec3(origin.x + dx * rm.t, origin.y + dy * rm.t, origin.z + dz * rm.t);
+        RayHit(hit: rm.hit, t: rm.t, pos: p_hit, normal: vec3(rm.nx, rm.ny, rm.nz), steps: rm.steps)
+    }
+};
