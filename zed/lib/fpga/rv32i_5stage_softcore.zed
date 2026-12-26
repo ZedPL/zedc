@@ -1,0 +1,492 @@
+//! Pure-Zed (`PortCaps = []`) synthesizable 5-stage pipelined RV32I soft-CPU core (`IF/ID/EX/MEM/WB`) with
+//! EX/MEM and MEM/WB data forwarding, load-use hazard stall insertion, branch/jump pipeline flush, golden
+//! sequential equivalence checker, and deterministic Kintex-7 Verilog-2001 RTL emission
+//! (`zed/lib/fpga/rv32i_5stage_softcore.zed`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{Kintex7Part, rtl_part_spec, rtl_valid_ident};
+import fpga.rv32i_5stage_softcore_helpers.{
+    DecodedInsn,
+    FwdSel,
+    MemWidth,
+    RV32_NOP,
+    Rv32Err,
+    rv32_alu_eval,
+    rv32_branch_taken,
+    rv32_decode,
+    rv32_dmem_load,
+    rv32_dmem_store,
+    rv32_fwd_select,
+    rv32_load_use_hazard,
+    rv32_nop_decoded,
+    rv32_u32,
+    rv32_emit_verilog_body,
+};
+
+/// Number of architectural integer registers in RV32I (`x0..x31`, with `x0` hardwired to zero).
+RV32_NUM_REGS = 32;
+
+/// Number of pipeline stages in the soft-CPU core (`IF`, `ID`, `EX`, `MEM`, `WB`).
+RV32_PIPE_STAGES = 5;
+
+/// Static configuration for an RV32I 5-stage soft-CPU instance.
+struct Rv32Config { imem_words: int, dmem_words: int, reset_pc: int, enable_forwarding: bool }
+
+/// IF/ID pipeline register latching the fetched instruction word and its PC.
+struct IfIdReg { valid: bool, pc: int, insn: int }
+
+/// ID/EX pipeline register latching decoded control signals and source register operands.
+struct IdExReg { valid: bool, pc: int, rs1_val: int, rs2_val: int, dec: DecodedInsn }
+
+/// EX/MEM pipeline register latching ALU/link results, store data, and memory control signals.
+struct ExMemReg {
+    valid: bool,
+    pc: int,
+    alu_res: int,
+    store_val: int,
+    rd: int,
+    reg_write: bool,
+    mem_read: bool,
+    mem_write: bool,
+    mem_width: MemWidth,
+    mem_unsigned: bool,
+    is_halt: bool,
+    illegal: bool,
+}
+
+/// MEM/WB pipeline register latching final writeback data and destination register index.
+struct MemWbReg { valid: bool, pc: int, wb_data: int, rd: int, reg_write: bool, is_halt: bool, illegal: bool }
+
+/// Cycle-accurate hardware performance counters tracked across pipeline execution.
+struct Rv32PerfCounters {
+    cycles: int,
+    retired: int,
+    load_use_stalls: int,
+    branch_flushes: int,
+    fwd_ex_mem: int,
+    fwd_mem_wb: int,
+    branches_taken: int,
+    branches_not_taken: int,
+}
+
+/// Complete architectural and microarchitectural state of the 5-stage RV32I soft-CPU core.
+struct Rv32CoreState {
+    pc: int,
+    regs: [int],
+    dmem: [int],
+    if_id: IfIdReg,
+    id_ex: IdExReg,
+    ex_mem: ExMemReg,
+    mem_wb: MemWbReg,
+    halted: bool,
+    fault: bool,
+    last_err: Rv32Err | #ok,
+    perf: Rv32PerfCounters,
+    enable_forwarding: bool,
+}
+
+/// Per-cycle observability trace emitted by [rv32_step].
+struct Rv32StepTrace {
+    cycle: int,
+    pc_before: int,
+    stalled: bool,
+    flushed: bool,
+    fwd_a: FwdSel,
+    fwd_b: FwdSel,
+    wb_valid: bool,
+    wb_rd: int,
+    wb_val: int,
+}
+
+/// Combined next-state and cycle trace returned by [rv32_step].
+struct Rv32StepOut { state: Rv32CoreState, trace: Rv32StepTrace }
+
+local struct MemStepRes { dmem: [int], next_wb: MemWbReg, err: Rv32Err | #ok }
+
+local struct ExStepRes {
+    next_xm: ExMemReg,
+    fwd_a: FwdSel,
+    fwd_b: FwdSel,
+    redirect: bool,
+    target: int,
+    br_taken: bool,
+    br_nt: bool,
+}
+
+local empty_if_id() -> IfIdReg = IfIdReg(valid: false, pc: 0, insn: RV32_NOP);
+
+local empty_id_ex() -> IdExReg = IdExReg(
+    valid: false,
+    pc: 0,
+    rs1_val: 0,
+    rs2_val: 0,
+    dec: rv32_nop_decoded(),
+);
+
+local mk_wb(v: bool, pc: int, d: int, rd: int, rw: bool, h: bool, ill: bool) -> MemWbReg = MemWbReg(
+    valid: v,
+    pc:,
+    wb_data: d,
+    rd:,
+    reg_write: rw,
+    is_halt: h,
+    illegal: ill,
+);
+
+local empty_mem_wb() -> MemWbReg = mk_wb(false, 0, 0, 0, false, false, false);
+
+local mk_trace(
+    cy: int,
+    pc: int,
+    st: bool,
+    fl: bool,
+    fa: FwdSel,
+    fb: FwdSel,
+    wb: MemWbReg,
+) -> Rv32StepTrace = Rv32StepTrace(
+    cycle: cy,
+    pc_before: pc,
+    stalled: st,
+    flushed: fl,
+    fwd_a: fa,
+    fwd_b: fb,
+    wb_valid: wb.valid,
+    wb_rd: wb.rd,
+    wb_val: wb.wb_data,
+);
+
+local copy_dmem(n: int, init: [int]) -> [int] = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(if i < init.len { rv32_u32(init[i]) } else { 0 });
+}.a;
+
+/// Validates an [Rv32Config] (`imem_words > 0`, `dmem_words > 0`, 4-byte aligned `reset_pc`).
+rv32_validate_config(cfg: Rv32Config) -> bool | Rv32Err {
+    if cfg.imem_words <= 0 || cfg.dmem_words <= 0 { #invalidConfig } else if cfg.reset_pc < 0 {
+        #invalidPc
+    } else if bitAnd(cfg.reset_pc, 3) != 0 { #misalignedPc } else { true }
+}
+
+/// Initializes a clean reset [Rv32CoreState] from [cfg] and optional initial data memory [dmem_init].
+rv32_init(cfg: Rv32Config, dmem_init: [int]) -> Rv32CoreState | Rv32Err = match rv32_validate_config(cfg) {
+    (e is Rv32Err) -> e,
+    _ -> {
+        xm0 = ExMemReg(
+            valid: false,
+            pc: 0,
+            alu_res: 0,
+            store_val: 0,
+            rd: 0,
+            reg_write: false,
+            mem_read: false,
+            mem_write: false,
+            mem_width: #none,
+            mem_unsigned: false,
+            is_halt: false,
+            illegal: false,
+        );
+        p0 = Rv32PerfCounters(
+            cycles: 0,
+            retired: 0,
+            load_use_stalls: 0,
+            branch_flushes: 0,
+            fwd_ex_mem: 0,
+            fwd_mem_wb: 0,
+            branches_taken: 0,
+            branches_not_taken: 0,
+        );
+        Rv32CoreState(
+            pc: cfg.reset_pc,
+            regs: copy_dmem(RV32_NUM_REGS, []),
+            dmem: copy_dmem(cfg.dmem_words, dmem_init),
+            if_id: empty_if_id(),
+            id_ex: empty_id_ex(),
+            ex_mem: xm0,
+            mem_wb: empty_mem_wb(),
+            halted: false,
+            fault: false,
+            last_err: #ok,
+            perf: p0,
+            enable_forwarding: cfg.enable_forwarding,
+        )
+    },
+};
+
+local raw_match(wr: bool, rd: int, d: DecodedInsn) -> bool = wr
+    && rd != 0
+    && (d.uses_rs1 && d.rs1 == rd || d.uses_rs2 && d.rs2 == rd);
+
+local pick_fwd(sel: FwdSel, rv: int, xv: int, wv: int) -> int = match sel {
+    #fromReg -> rv,
+    #fromExMem -> xv,
+    #fromMemWb -> wv,
+};
+
+local fwd_cnt(sel: FwdSel, want: FwdSel) -> int = if sel == want { 1 } else { 0 };
+
+local fail_step(st: Rv32CoreState, err: Rv32Err, regs1: [int], ret1: int) -> Rv32StepOut {
+    p1 = st.perf with { cycles = st.perf.cycles + 1, retired = ret1 };
+    ns = st with { regs = regs1, fault = true, last_err = err, perf = p1 };
+    Rv32StepOut(state: ns, trace: mk_trace(p1.cycles, st.pc, false, false, #fromReg, #fromReg, st.mem_wb))
+}
+
+local mem_ok(dmem: [int], wb: MemWbReg) -> MemStepRes = MemStepRes(dmem:, next_wb: wb, err: #ok);
+
+local exec_mem_stage(dmem: [int], xm: ExMemReg) -> MemStepRes = if !xm.valid || xm.illegal || xm.is_halt {
+    mem_ok(dmem, mk_wb(xm.valid, xm.pc, xm.alu_res, xm.rd, false, xm.is_halt, xm.illegal))
+} else if xm.mem_read {
+    match rv32_dmem_load(dmem, xm.alu_res, xm.mem_width, xm.mem_unsigned) {
+        (e is Rv32Err) -> MemStepRes(dmem:, next_wb: empty_mem_wb(), err: e),
+        (v is int) -> mem_ok(dmem, mk_wb(true, xm.pc, v, xm.rd, xm.reg_write, false, false)),
+    }
+} else if xm.mem_write {
+    match rv32_dmem_store(dmem, xm.alu_res, xm.store_val, xm.mem_width) {
+        (e is Rv32Err) -> MemStepRes(dmem:, next_wb: empty_mem_wb(), err: e),
+        (nd is [int]) -> mem_ok(nd, mk_wb(true, xm.pc, 0, 0, false, false, false)),
+    }
+} else { mem_ok(dmem, mk_wb(true, xm.pc, xm.alu_res, xm.rd, xm.reg_write, false, false)) };
+
+local exec_ex_stage(st: Rv32CoreState) -> ExStepRes {
+    ix = st.id_ex;
+    d = ix.dec;
+    xm_f = st.ex_mem.valid && st.ex_mem.reg_write && !st.ex_mem.mem_read;
+    wb_f = st.mem_wb.valid && st.mem_wb.reg_write;
+    fa = if ix.valid && d.uses_rs1 && st.enable_forwarding {
+        rv32_fwd_select(d.rs1, xm_f, st.ex_mem.rd, wb_f, st.mem_wb.rd)
+    } else { #fromReg };
+    fb = if ix.valid && d.uses_rs2 && st.enable_forwarding {
+        rv32_fwd_select(d.rs2, xm_f, st.ex_mem.rd, wb_f, st.mem_wb.rd)
+    } else { #fromReg };
+    va = pick_fwd(fa, ix.rs1_val, st.ex_mem.alu_res, st.mem_wb.wb_data);
+    vb = pick_fwd(fb, ix.rs2_val, st.ex_mem.alu_res, st.mem_wb.wb_data);
+    raw = rv32_alu_eval(
+        d.alu_op,
+        if d.alu_a_pc { ix.pc } else { va },
+        if d.alu_src_imm { d.imm } else { vb },
+    );
+    res = if d.is_jal || d.is_jalr { rv32_u32(ix.pc + 4) } else { raw };
+    is_br = ix.valid && !d.illegal && d.branch_op != #none;
+    bt = is_br && rv32_branch_taken(d.branch_op, va, vb);
+    redir = ix.valid && !d.illegal && (d.is_jal || d.is_jalr || bt);
+    tgt = if d.is_jalr { bitAnd(raw, 4294967294) } else { raw };
+    ok = ix.valid && !d.illegal && !d.is_halt;
+    nxm = ExMemReg(
+        valid: ix.valid,
+        pc: ix.pc,
+        alu_res: res,
+        store_val: vb,
+        rd: d.rd,
+        reg_write: ok && d.reg_write,
+        mem_read: ok && d.mem_read,
+        mem_write: ok && d.mem_write,
+        mem_width: d.mem_width,
+        mem_unsigned: d.mem_unsigned,
+        is_halt: ix.valid && d.is_halt,
+        illegal: ix.valid && d.illegal,
+    );
+    ExStepRes(
+        next_xm: nxm,
+        fwd_a: fa,
+        fwd_b: fb,
+        redirect: redir,
+        target: tgt,
+        br_taken: bt,
+        br_nt: is_br && !bt,
+    )
+}
+
+local advance_front(
+    st: Rv32CoreState,
+    imem: [int],
+    regs1: [int],
+    dmem1: [int],
+    nwb: MemWbReg,
+    ex: ExStepRes,
+    ret1: int,
+) -> Rv32StepOut {
+    d = if st.if_id.valid { rv32_decode(st.if_id.insn) } else { rv32_nop_decoded() };
+    lu = st.if_id.valid
+        && st.id_ex.valid
+        && rv32_load_use_hazard(st.id_ex.dec.mem_read, st.id_ex.dec.rd, d.uses_rs1, d.rs1, d.uses_rs2, d.rs2);
+    nf = !st.enable_forwarding
+        && st.if_id.valid
+        && (raw_match(st.id_ex.valid && st.id_ex.dec.reg_write, st.id_ex.dec.rd, d)
+            || raw_match(st.ex_mem.valid && st.ex_mem.reg_write, st.ex_mem.rd, d));
+    stall = !ex.redirect && (lu || nf);
+    nid_ex = if ex.redirect || stall || !st.if_id.valid { empty_id_ex() } else {
+        IdExReg(valid: true, pc: st.if_id.pc, rs1_val: regs1[d.rs1], rs2_val: regs1[d.rs2], dec: d)
+    };
+    if !ex.redirect && !stall && bitAnd(st.pc, 3) != 0 { fail_step(st, #misalignedPc, regs1, ret1) } else {
+        iidx = shr(st.pc, 2);
+        in_im = iidx >= 0 && iidx < imem.len;
+        nif = if ex.redirect { empty_if_id() } else if stall { st.if_id } else if in_im {
+            IfIdReg(valid: true, pc: st.pc, insn: rv32_u32(imem[iidx]))
+        } else { empty_if_id() };
+        npc = if ex.redirect { ex.target } else if stall { st.pc } else if in_im {
+            rv32_u32(st.pc + 4)
+        } else { st.pc };
+        p = st.perf;
+        p1 = Rv32PerfCounters(
+            cycles: p.cycles + 1,
+            retired: ret1,
+            load_use_stalls: p.load_use_stalls + if stall { 1 } else { 0 },
+            branch_flushes: p.branch_flushes + if ex.redirect { 1 } else { 0 },
+            fwd_ex_mem: p.fwd_ex_mem + fwd_cnt(ex.fwd_a, #fromExMem) + fwd_cnt(ex.fwd_b, #fromExMem),
+            fwd_mem_wb: p.fwd_mem_wb + fwd_cnt(ex.fwd_a, #fromMemWb) + fwd_cnt(ex.fwd_b, #fromMemWb),
+            branches_taken: p.branches_taken + if ex.br_taken { 1 } else { 0 },
+            branches_not_taken: p.branches_not_taken + if ex.br_nt { 1 } else { 0 },
+        );
+        ns = st with {
+            pc = npc,
+            regs = regs1,
+            dmem = dmem1,
+            if_id = nif,
+            id_ex = nid_ex,
+            ex_mem = ex.next_xm,
+            mem_wb = nwb,
+            perf = p1,
+        };
+        Rv32StepOut(
+            state: ns,
+            trace: mk_trace(p1.cycles, st.pc, stall, ex.redirect, ex.fwd_a, ex.fwd_b, st.mem_wb),
+        )
+    }
+}
+
+/// Advances the 5-stage RV32I soft-CPU core by one rising clock edge.
+rv32_step(st: Rv32CoreState, imem: [int]) -> Rv32StepOut {
+    if st.halted || st.fault {
+        Rv32StepOut(
+            state: st,
+            trace: mk_trace(st.perf.cycles, st.pc, false, false, #fromReg, #fromReg, empty_mem_wb()),
+        )
+    } else {
+        wb = st.mem_wb;
+        ret1 = st.perf.retired + if wb.valid && !wb.illegal { 1 } else { 0 };
+        if wb.valid && wb.illegal { fail_step(st, #illegalInsn, st.regs, st.perf.retired) } else if wb.valid
+            && wb.is_halt {
+            p1 = st.perf with { cycles = st.perf.cycles + 1, retired = ret1 };
+            Rv32StepOut(
+                state: st with { halted = true, perf = p1 },
+                trace: mk_trace(p1.cycles, st.pc, false, false, #fromReg, #fromReg, wb),
+            )
+        } else {
+            regs1 = if wb.valid && wb.reg_write && wb.rd != 0 {
+                st.regs.set(wb.rd, rv32_u32(wb.wb_data))
+            } else { st.regs };
+            mres = exec_mem_stage(st.dmem, st.ex_mem);
+            match mres.err {
+                (e is Rv32Err) -> fail_step(st, e, regs1, ret1),
+                _ -> {
+                    ex = exec_ex_stage(st);
+                    if ex.redirect && bitAnd(ex.target, 3) != 0 {
+                        fail_step(st, #misalignedPc, regs1, ret1)
+                    } else { advance_front(st, imem, regs1, mres.dmem, mres.next_wb, ex, ret1) }
+                },
+            }
+        }
+    }
+}
+
+local finish_run(fin: Rv32CoreState) -> Rv32CoreState | Rv32Err = if fin.fault {
+    match fin.last_err { (e is Rv32Err) -> e, _ -> #illegalInsn }
+} else if !fin.halted { #maxCyclesExceeded } else { fin };
+
+/// Runs the 5-stage RV32I soft-CPU core until halt, fault, or [max_cycles] is exceeded.
+rv32_run(st: Rv32CoreState, imem: [int], max_cycles: int) -> Rv32CoreState | Rv32Err = if max_cycles <= 0 {
+    #invalidConfig
+} else {
+    finish_run(
+        loop i {
+            initial .cur = st;
+            while i < max_cycles && !cur.halted && !cur.fault;
+            cur' = rv32_step(cur, imem).state;
+        }.cur,
+    )
+};
+
+local wr_reg(regs: [int], wr: bool, rd: int, v: int) -> [int] = if wr && rd != 0 {
+    regs.set(rd, rv32_u32(v))
+} else { regs };
+
+local seq_step_once(st: Rv32CoreState, imem: [int]) -> Rv32CoreState {
+    iidx = shr(st.pc, 2);
+    if bitAnd(st.pc, 3) != 0 { st with { fault = true, last_err = #misalignedPc } } else if iidx < 0
+        || iidx >= imem.len { st with { fault = true, last_err = #imemOutOfBounds } } else {
+        d = rv32_decode(imem[iidx]);
+        if d.illegal { st with { fault = true, last_err = #illegalInsn } } else if d.is_halt {
+            st with { halted = true, perf = st.perf with { retired = st.perf.retired + 1 } }
+        } else {
+            va = st.regs[d.rs1];
+            vb = st.regs[d.rs2];
+            raw = rv32_alu_eval(
+                d.alu_op,
+                if d.alu_a_pc { st.pc } else { va },
+                if d.alu_src_imm { d.imm } else { vb },
+            );
+            res = if d.is_jal || d.is_jalr { rv32_u32(st.pc + 4) } else { raw };
+            bt = d.branch_op != #none && rv32_branch_taken(d.branch_op, va, vb);
+            npc = if d.is_jal || d.is_jalr || bt {
+                if d.is_jalr { bitAnd(raw, 4294967294) } else { raw }
+            } else { rv32_u32(st.pc + 4) };
+            p1 = st.perf with { cycles = st.perf.cycles + 1, retired = st.perf.retired + 1 };
+            if d.mem_read {
+                match rv32_dmem_load(st.dmem, raw, d.mem_width, d.mem_unsigned) {
+                    (e is Rv32Err) -> st with { fault = true, last_err = e },
+                    (v is int) -> st with {
+                        pc = npc,
+                        regs = wr_reg(st.regs, d.reg_write, d.rd, v),
+                        perf = p1,
+                    },
+                }
+            } else if d.mem_write {
+                match rv32_dmem_store(st.dmem, raw, vb, d.mem_width) {
+                    (e is Rv32Err) -> st with { fault = true, last_err = e },
+                    (nd is [int]) -> st with { pc = npc, dmem = nd, perf = p1 },
+                }
+            } else { st with { pc = npc, regs = wr_reg(st.regs, d.reg_write, d.rd, res), perf = p1 } }
+        }
+    }
+}
+
+/// Golden single-cycle sequential RV32I reference interpreter for pipeline equivalence verification.
+rv32_run_golden_seq(
+    imem: [int],
+    dmem_init: [int],
+    reset_pc: int,
+    dmem_words: int,
+    max_insns: int,
+) -> Rv32CoreState | Rv32Err = if max_insns <= 0 { #invalidConfig } else {
+    match rv32_init(
+        Rv32Config(imem_words: imem.len, dmem_words:, reset_pc:, enable_forwarding: false),
+        dmem_init,
+    ) {
+        (e is Rv32Err) -> e,
+        (s0 is Rv32CoreState) -> finish_run(
+            loop i {
+                initial .cur = s0;
+                while i < max_insns && !cur.halted && !cur.fault;
+                cur' = seq_step_once(cur, imem);
+            }.cur,
+        ),
+    }
+};
+
+/// Emits a deterministic, synthesizable Verilog-2001 5-stage RV32I soft-CPU core targeting [part].
+rv32_emit_verilog(module_name: Utf8String, part: Kintex7Part, cfg: Rv32Config) -> Utf8String | Rv32Err {
+    if !rtl_valid_ident(module_name) { #invalidName } else {
+        match rv32_validate_config(cfg) {
+            (e is Rv32Err) -> e,
+            _ -> rv32_emit_verilog_body(
+                module_name,
+                rtl_part_spec(part).name,
+                cfg.imem_words,
+                cfg.dmem_words,
+                cfg.reset_pc,
+                cfg.enable_forwarding,
+            ),
+        }
+    }
+}
