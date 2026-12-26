@@ -1,0 +1,480 @@
+//! Exact IEEE-754 `f32`, `f16`, and `bf16` arithmetic, comparisons, conversions, `sqrt`, `abs`, `min`/`max`,
+//! and zero-double-rounding round-to-odd `fma` lowering (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Non-`f64` float widths (`#floatW(w)`) are carried as canonical binary64 bit patterns in `TY_I64` SSA
+//! registers so calling conventions, boxing, arrays, structs, and Perceus RC require zero special-casing
+//! while preserving strict float-width type isolation and exact IEEE-754 semantics.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC_E, CC_G, CC_GE, CC_L};
+import ir.{
+    IR_ADD,
+    IR_AND,
+    IR_CMP,
+    IR_CONST_F64,
+    IR_F64_FROM_BITS,
+    IR_F64_TO_BITS,
+    IR_FADD,
+    IR_FCMP,
+    IR_FDIV,
+    IR_FMUL,
+    IR_FSUB,
+    IR_SELECT,
+    IR_XOR,
+    TY_F64,
+    TY_I64,
+};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.expr_ops.{BinOp};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64, val_type_of};
+import stage1_driver.lower_float_ieee_lit.{
+    extract_float_suffix,
+    float_suffix_to_s1_type,
+    float_width_arith_uop,
+    float_width_uop,
+    parse_ieee_width_lit_bits,
+};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal, Machine};
+import stage1_driver.lower_num_fast.{
+    emit_const_folded_f2i,
+    emit_f64_max_fast,
+    emit_f64_min_fast,
+    emit_f64_sqrt_fast,
+};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.s1_types.{S1Type, s1_type_describe};
+import stage1_driver.types.{CompileErr, err_check};
+
+local IEEE_K = { #i64Max -> 9223372036854775807, #f64InfBits -> 9218868437227405312 };
+
+/// Returns `true` iff any argument in [avs] carries a non-`f64` `#floatW(_)` static type.
+has_any_float_width(avs: [LowerVal]) -> bool = loop k {
+    initial .hit = false;
+    while k < avs.len && !hit;
+    if val_type_of(avs[k]) is #floatW(_) {
+        hit' = true;
+    };
+}.hit;
+
+/// Converts a 64-bit IEEE binary64 bit-pattern `TY_I64` vreg [bits_v] to `TY_F64`.
+emit_bits_to_f64(fc: int, em: Emit, bits_v: int) -> (Emit, int) = if !em.b.cryptosafe {
+    (b1, fv) = irb_emit(em.b, IR_F64_FROM_BITS, TY_F64, bits_v, 0, 0, 0, 0);
+    (Emit(b: b1, exts: em.exts), fv)
+} else { emit_rt_call_f64(fc, em, "s1_f64_from_bits", [bits_v]) };
+
+/// Converts a `TY_F64` vreg [f_v] into its 64-bit IEEE binary64 bit-pattern `TY_I64` vreg.
+emit_f64_to_bits(fc: int, em: Emit, f_v: int) -> (Emit, int) = if !em.b.cryptosafe {
+    (b1, bv) = irb_emit(em.b, IR_F64_TO_BITS, TY_I64, f_v, 0, 0, 0, 0);
+    (Emit(b: b1, exts: em.exts), bv)
+} else { emit_rt_call(fc, em, "s1_f64_to_bits", [f_v]) };
+
+/// Rounds `TY_I64` binary64 bit-pattern [bits_v] via `s1_f64_bits_unary(uop, bits_v)`.
+local emit_round_bits_uop(fc: int, em: Emit, bits_v: int, uop: int) -> (Emit, int) {
+    (b1, op_v) = irb_const_i64(em.b, uop);
+    emit_rt_call(fc, Emit(b: b1, exts: em.exts), "s1_f64_bits_unary", [op_v, bits_v])
+}
+
+local err_float_mix(lt: S1Type, rt: S1Type, ctx: Utf8String) -> CompileErr = err_check(
+    "E_TYPE_MISMATCH: cannot mix `"
+        ++ s1_type_describe(lt)
+        ++ "` and `"
+        ++ s1_type_describe(rt)
+        ++ "` in "
+        ++ ctx
+        ++ " without explicit conversion",
+);
+
+local err_unsup_float(w: Utf8String, ctx: Utf8String) -> CompileErr = err_check(
+    "E_UNSUPPORTED_FLOAT_ARITH: `"
+        ++ ctx
+        ++ "` is not supported for small float type `"
+        ++ w
+        ++ "`; convert explicitly via `f32(...)` or `f64(...)`",
+);
+
+/// Aligns a binary pair `(l0, r0)` where at least one side is `#floatW(_)`, coercing ONLY unsuffixed float
+/// literals to the peer width and rejecting all mixed float widths with `E_TYPE_MISMATCH`.
+local align_float_width_pair(
+    it: StringInterner,
+    b0: IrBuilder,
+    l0: LowerVal,
+    r0: LowerVal,
+    ctx: Utf8String,
+) -> (IrBuilder, Utf8String, int, int) | CompileErr {
+    (lt, rt) = (val_type_of(l0), val_type_of(r0));
+    aligned: (IrBuilder, LowerVal, LowerVal) | CompileErr = match (lt, rt) {
+        (#floatW(lw), #f64) -> match try_coerce_unsuffixed_lit_to_width(it, b0, r0, lw) {
+            #notLit -> err_float_mix(lt, rt, ctx),
+            #badFloat -> err_check("malformed float literal in " ++ ctx),
+            (b1, r1) -> (b1, l0, r1),
+        },
+        (#f64, #floatW(rw)) -> match try_coerce_unsuffixed_lit_to_width(it, b0, l0, rw) {
+            #notLit -> err_float_mix(lt, rt, ctx),
+            #badFloat -> err_check("malformed float literal in " ++ ctx),
+            (b1, l1) -> (b1, l1, r0),
+        },
+        _ -> (b0, l0, r0),
+    };
+    match aligned {
+        #err(e) -> #err(e),
+        (b1, l1, r1) -> match (l1, r1) {
+            (#val(lv, #floatW(lw)), #val(rv, #floatW(rw))) -> if lw == rw { (b1, lw, lv, rv) } else {
+                err_float_mix(#floatW(lw), #floatW(rw), ctx)
+            },
+            (#val(lv, #floatW(w)), #val(rv, #any)) -> (b1, w, lv, rv),
+            (#val(lv, #any), #val(rv, #floatW(w))) -> (b1, w, lv, rv),
+            _ -> err_float_mix(val_type_of(l1), val_type_of(r1), ctx),
+        },
+    }
+}
+
+/// Lowers exact IEEE-754 binary arithmetic (`+`, `-`, `*`, `/`) on `#floatW(w)` operands.
+emit_float_width_bin_arith(ro: LowerRo, em0: Emit, op: BinOp, l0: LowerVal, r0: LowerVal) -> (Emit, LowerVal)
+    | CompileErr {
+    fop = match op { #add -> IR_FADD, #sub -> IR_FSUB, #mul -> IR_FMUL, #div -> IR_FDIV, _ -> -1 };
+    if fop < 0 { err_check("unsupported float operator") } else {
+        match align_float_width_pair(ro.it, em0.b, l0, r0, "float arithmetic") {
+            #err(e) -> #err(e),
+            (b1, w, lv, rv) -> {
+                uop = float_width_arith_uop(w);
+                if uop < 0 { err_unsup_float(w, "binary arithmetic") } else {
+                    fc = ro.mod_env.fns.len;
+                    (e1, fl) = emit_bits_to_f64(fc, Emit(b: b1, exts: em0.exts), lv);
+                    (e2, fr) = emit_bits_to_f64(fc, e1, rv);
+                    (b2, rf) = irb_emit(e2.b, fop, TY_F64, fl, fr, 0, 0, 0);
+                    (e3, rb) = emit_f64_to_bits(fc, Emit(b: b2, exts: e2.exts), rf);
+                    (e4, ob) = emit_round_bits_uop(fc, e3, rb, uop);
+                    (e4, #val(ob, #floatW(w)))
+                }
+            },
+        }
+    }
+}
+
+/// Lowers strict same-width IEEE-754 comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) on `#floatW(w)`.
+emit_float_width_cmp(ro: LowerRo, em0: Emit, cc: int, l0: LowerVal, r0: LowerVal) -> (Emit, LowerVal)
+    | CompileErr = match align_float_width_pair(ro.it, em0.b, l0, r0, "float comparison") {
+    #err(e) -> #err(e),
+    (b1, _w, lv, rv) -> {
+        fc = ro.mod_env.fns.len;
+        (e1, fl) = emit_bits_to_f64(fc, Emit(b: b1, exts: em0.exts), lv);
+        (e2, fr) = emit_bits_to_f64(fc, e1, rv);
+        (b2, out) = irb_emit(e2.b, IR_FCMP, TY_I64, fl, fr, cc, 0, 0);
+        (Emit(b: b2, exts: e2.exts), #val(out, #bool))
+    },
+};
+
+/// Lowers exact IEEE-754 unary negation on `#floatW(w)` via sign-bit XOR.
+emit_float_width_neg(em0: Emit, lv: LowerVal) -> (Emit, LowerVal) | CompileErr = match lv {
+    #val(v, #floatW(w)) -> if float_width_arith_uop(w) < 0 { err_unsup_float(w, "unary `-`") } else {
+        (b1, sm) = irb_const_i64(em0.b, 0 - IEEE_K[#i64Max] - 1);
+        (b2, out) = irb_emit(b1, IR_XOR, TY_I64, v, sm, 0, 0, 0);
+        (Emit(b: b2, exts: em0.exts), #val(out, #floatW(w)))
+    },
+    _ -> err_check("type mismatch in unary `-` on float"),
+};
+
+/// Lowers exact IEEE-754 `sqrt(x)` on `#floatW(w)` (`f32`/`f16`/`bf16`).
+emit_float_width_sqrt(fc: int, em0: Emit, lv: LowerVal) -> (Emit, LowerVal) | CompileErr = match lv {
+    #val(v, #floatW(w)) -> {
+        uop = float_width_arith_uop(w);
+        if uop < 0 { err_unsup_float(w, "sqrt") } else {
+            (e1, fv) = emit_bits_to_f64(fc, em0, v);
+            match emit_f64_sqrt_fast(e1.b, fv) {
+                #err(e) -> #err(e),
+                (b1, sv) -> {
+                    (e2, sb) = emit_f64_to_bits(fc, Emit(b: b1, exts: e1.exts), sv);
+                    (e3, ob) = emit_round_bits_uop(fc, e2, sb, uop);
+                    (e3, #val(ob, #floatW(w)))
+                },
+            }
+        }
+    },
+    _ -> err_check("type mismatch in `sqrt`"),
+};
+
+/// Lowers exact IEEE-754 `abs(x)` / `fabs(x)` on `#floatW(w)` via sign-bit clear.
+emit_float_width_abs(em0: Emit, lv: LowerVal) -> (Emit, LowerVal) | CompileErr = match lv {
+    #val(v, #floatW(w)) -> if float_width_arith_uop(w) < 0 { err_unsup_float(w, "abs") } else {
+        (b1, msk) = irb_const_i64(em0.b, IEEE_K[#i64Max]);
+        (b2, out) = irb_emit(b1, IR_AND, TY_I64, v, msk, 0, 0, 0);
+        (Emit(b: b2, exts: em0.exts), #val(out, #floatW(w)))
+    },
+    _ -> err_check("type mismatch in `abs`"),
+};
+
+/// Lowers strict same-width `min(a, b)` / `max(a, b)` on `#floatW(w)`.
+emit_float_width_minmax(fc: int, em0: Emit, is_min: bool, l0: LowerVal, r0: LowerVal) -> (Emit, LowerVal)
+    | CompileErr {
+    ctx = if is_min then "min" else "max";
+    match (l0, r0) {
+        (#val(lv, #floatW(lw)), #val(rv, #floatW(rw))) -> if lw != rw {
+            err_float_mix(#floatW(lw), #floatW(rw), ctx)
+        } else if float_width_arith_uop(lw) < 0 { err_unsup_float(lw, ctx) } else {
+            (e1, fl) = emit_bits_to_f64(fc, em0, lv);
+            (e2, fr) = emit_bits_to_f64(fc, e1, rv);
+            res: (Emit, int) | CompileErr = if e2.b.cryptosafe {
+                emit_rt_call_f64(fc, e2, if is_min then "s1_f64_min" else "s1_f64_max", [fl, fr])
+            } else {
+                match if is_min then emit_f64_min_fast(e2.b, fl, fr) else emit_f64_max_fast(e2.b, fl, fr) {
+                    #err(e) -> #err(e),
+                    (b1, ov) -> (Emit(b: b1, exts: e2.exts), ov),
+                }
+            };
+            match res {
+                #err(e) -> #err(e),
+                (e3, ov) -> {
+                    (e4, ob) = emit_f64_to_bits(fc, e3, ov);
+                    (e4, #val(ob, #floatW(lw)))
+                },
+            }
+        },
+        _ -> err_float_mix(val_type_of(l0), val_type_of(r0), ctx),
+    }
+}
+
+/// Applies Boldo-Melquiond round-to-odd adjustment on exact `f64` TwoSum `(sb, eb)` so narrowing to
+/// `f32`/`f16`/`bf16` is mathematically free of double rounding.
+local emit_rto_adjust(b0: IrBuilder, sb: int, eb: int) -> (IrBuilder, int) {
+    (b1, msk) = irb_const_i64(b0, IEEE_K[#i64Max]);
+    (b2, inf_c) = irb_const_i64(b1, IEEE_K[#f64InfBits]);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, c1) = irb_const_i64(b3, 1);
+    (b5, cm1) = irb_const_i64(b4, -1);
+    (b6, abs_s) = irb_emit(b5, IR_AND, TY_I64, sb, msk, 0, 0, 0);
+    (b7, abs_e) = irb_emit(b6, IR_AND, TY_I64, eb, msk, 0, 0, 0);
+    (b8, s_gt0) = irb_emit(b7, IR_CMP, TY_I64, abs_s, z0, CC_G, 0, 0);
+    (b9, s_fin) = irb_emit(b8, IR_CMP, TY_I64, abs_s, inf_c, CC_L, 0, 0);
+    (b10, e_gt0) = irb_emit(b9, IR_CMP, TY_I64, abs_e, z0, CC_G, 0, 0);
+    (b11, e_fin) = irb_emit(b10, IR_CMP, TY_I64, abs_e, inf_c, CC_L, 0, 0);
+    (b12, lsb) = irb_emit(b11, IR_AND, TY_I64, sb, c1, 0, 0, 0);
+    (b13, s_ev) = irb_emit(b12, IR_CMP, TY_I64, lsb, z0, CC_E, 0, 0);
+    (b14, ok1) = irb_emit(b13, IR_AND, TY_I64, s_gt0, s_fin, 0, 0, 0);
+    (b15, ok2) = irb_emit(b14, IR_AND, TY_I64, e_gt0, e_fin, 0, 0, 0);
+    (b16, ok3) = irb_emit(b15, IR_AND, TY_I64, ok1, ok2, 0, 0, 0);
+    (b17, need) = irb_emit(b16, IR_AND, TY_I64, ok3, s_ev, 0, 0, 0);
+    (b18, sx) = irb_emit(b17, IR_XOR, TY_I64, sb, eb, 0, 0, 0);
+    (b19, same_s) = irb_emit(b18, IR_CMP, TY_I64, sx, z0, CC_GE, 0, 0);
+    (b20, step) = irb_emit(b19, IR_SELECT, TY_I64, same_s, c1, cm1, 0, 0);
+    (b21, adj) = irb_emit(b20, IR_ADD, TY_I64, sb, step, 0, 0, 0);
+    irb_emit(b21, IR_SELECT, TY_I64, need, adj, sb, 0, 0)
+}
+
+/// Lowers exact single-rounded IEEE-754 `fma(a, b, c)` on `#floatW(w)` (`f32`/`f16`/`bf16`).
+emit_float_width_fma(fc: int, em0: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = if avs.len != 3 {
+    err_check("`fma` expects 3 arguments")
+} else {
+    match (avs[0], avs[1], avs[2]) {
+        (#val(va, #floatW(wa)), #val(vb, #floatW(wb)), #val(vc, #floatW(wc))) -> if wa != wb {
+            err_float_mix(#floatW(wa), #floatW(wb), "fma")
+        } else if wa != wc { err_float_mix(#floatW(wa), #floatW(wc), "fma") } else {
+            uop = float_width_arith_uop(wa);
+            if uop < 0 { err_unsup_float(wa, "fma") } else {
+                (e1, fa) = emit_bits_to_f64(fc, em0, va);
+                (e2, fb) = emit_bits_to_f64(fc, e1, vb);
+                (e3, fv_c) = emit_bits_to_f64(fc, e2, vc);
+                (b1, p) = irb_emit(e3.b, IR_FMUL, TY_F64, fa, fb, 0, 0, 0);
+                (b2, s) = irb_emit(b1, IR_FADD, TY_F64, p, fv_c, 0, 0, 0);
+                (b3, z) = irb_emit(b2, IR_FSUB, TY_F64, s, p, 0, 0, 0);
+                (b4, t1) = irb_emit(b3, IR_FSUB, TY_F64, s, z, 0, 0, 0);
+                (b5, er1) = irb_emit(b4, IR_FSUB, TY_F64, p, t1, 0, 0, 0);
+                (b6, er2) = irb_emit(b5, IR_FSUB, TY_F64, fv_c, z, 0, 0, 0);
+                (b7, err_f) = irb_emit(b6, IR_FADD, TY_F64, er1, er2, 0, 0, 0);
+                (e4, sb) = emit_f64_to_bits(fc, Emit(b: b7, exts: e3.exts), s);
+                (e5, eb) = emit_f64_to_bits(fc, e4, err_f);
+                (b8, sb_odd) = emit_rto_adjust(e5.b, sb, eb);
+                (e6, ob) = emit_round_bits_uop(fc, Emit(b: b8, exts: e5.exts), sb_odd, uop);
+                (e6, #val(ob, #floatW(wa)))
+            }
+        },
+        _ -> err_float_mix(val_type_of(avs[0]), val_type_of(avs[1]), "fma"),
+    }
+};
+
+/// Lowers explicit float width conversion `f32(x)`, `f16(x)`, `bf16(x)`, `tf32(x)`, `f128(x)`.
+emit_float_width_conv(fc: int, em0: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | CompileErr = if avs.len != 1 { err_check("`" ++ cname ++ "` expects 1 argument") } else {
+    uop = float_width_uop(cname);
+    tgt = #floatW(cname);
+    av = avs[0];
+    if uop < 0 { err_check("unsupported float conversion `" ++ cname ++ "`") } else if av is #tagged(
+        _,
+        _,
+        _,
+    ) {
+        err_check(
+            "E_UNHANDLED_FAILURE: unhandled failure atom `"
+                ++ s1_type_describe(val_type_of(av))
+                ++ "` in `"
+                ++ cname
+                ++ "`",
+        )
+    } else {
+        match av {
+            #val(v, #floatW(w)) -> if w == cname { (em0, av) } else {
+                (e1, ob) = emit_round_bits_uop(fc, em0, v, uop);
+                (e1, #val(ob, tgt))
+            },
+            #val(v, #f64) -> {
+                (e1, bits) = emit_f64_to_bits(fc, em0, v);
+                (e2, ob) = emit_round_bits_uop(fc, e1, bits, uop);
+                (e2, #val(ob, tgt))
+            },
+            #val(v, #int) -> {
+                (b1, op_v) = irb_const_i64(em0.b, uop);
+                (e1, fv) = emit_rt_call_f64(fc, Emit(b: b1, exts: em0.exts), "s1_int_to_lowfloat", [v, op_v]);
+                (e2, ob) = emit_f64_to_bits(fc, e1, fv);
+                (e2, #val(ob, tgt))
+            },
+            #val(v, #rat) -> {
+                (b1, op_v) = irb_const_i64(em0.b, uop);
+                (e1, fv) = emit_rt_call_f64(fc, Emit(b: b1, exts: em0.exts), "s1_rat_to_lowfloat", [v, op_v]);
+                (e2, ob) = emit_f64_to_bits(fc, e1, fv);
+                (e2, #val(ob, tgt))
+            },
+            #val(v, #any) -> {
+                (e1, ob) = emit_round_bits_uop(fc, em0, v, uop);
+                (e1, #val(ob, tgt))
+            },
+            _ -> err_check(
+                "type mismatch in `" ++ cname ++ "`: got `" ++ s1_type_describe(val_type_of(av)) ++ "`",
+            ),
+        }
+    }
+};
+
+/// Lowers `f64(x)`, `sqrt(x)`, or `int(x)` when operand [av] has static type `#floatW(_)`.
+emit_float_width_builtin_conv(fc: int, em0: Emit, cname: Utf8String, av: LowerVal) -> (Emit, LowerVal)
+    | CompileErr = match av {
+    #val(v, #floatW(_)) -> if cname == "f64" {
+        (e1, fv) = emit_bits_to_f64(fc, em0, v);
+        (e1, #val(fv, #f64))
+    } else if cname == "sqrt" { emit_float_width_sqrt(fc, em0, av) } else {
+        (e1, fv) = emit_bits_to_f64(fc, em0, v);
+        match emit_const_folded_f2i(e1.b, fv) {
+            #err(e) -> #err(e),
+            (b1, tv, pv) -> (Emit(b: b1, exts: e1.exts), #tagged(tv, pv, #union([#int, #atom("notFinite")]))),
+        }
+    },
+    _ -> err_check("type mismatch in `" ++ cname ++ "`"),
+};
+
+/// Clears the unsuffixed-literal marker on [lv] once bound to a concrete `f64` variable.
+clear_unsuffixed_f64_lit(b: IrBuilder, lv: LowerVal) -> IrBuilder = match lv {
+    #val(v, #f64) -> if v >= 0
+        && v < b.ops.len
+        && gi(b.ops, v, -1) == IR_CONST_F64
+        && gi(b.vreg_rc_aux, v, 0) != 0 { b with { vreg_rc_aux = si(b.vreg_rc_aux, v, 0) } } else { b },
+    _ -> b,
+};
+
+/// Re-parses an unsuffixed float literal [lv] directly from decimal text into exact `#floatW(target_w)`.
+try_coerce_unsuffixed_lit_to_width(it: StringInterner, b: IrBuilder, lv: LowerVal, target_w: Utf8String) -> (
+    IrBuilder,
+    LowerVal,
+)
+    | #notLit
+    | #badFloat = match lv {
+    #val(v, #f64) -> if v >= 0
+        && v < b.ops.len
+        && gi(b.ops, v, -1) == IR_CONST_F64
+        && gi(b.vreg_rc, v, 0) == 0
+        && gi(b.vreg_rc_aux, v, 0) != 0 {
+        aux = gi(b.vreg_rc_aux, v, 0);
+        is_neg = aux < 0;
+        sym_raw = (if is_neg then 0 - aux else aux) - 1;
+        raw = (if is_neg then "-" else "") ++ interner_resolve_or_empty(it, SymId(raw: sym_raw));
+        match parse_ieee_width_lit_bits(raw, target_w) {
+            #badFloat -> #badFloat,
+            bits -> match irb_const_i64(b, bits) { (b1, wv) -> (b1, #val(wv, #floatW(target_w))) },
+        }
+    } else { #notLit },
+    _ -> #notLit,
+};
+
+local emit_lit_bits_for_width(b: IrBuilder, body: Utf8String, w: Utf8String) -> (IrBuilder, LowerVal)
+    | #badFloat = match parse_ieee_width_lit_bits(body, w) {
+    #badFloat -> #badFloat,
+    bits -> match irb_const_i64(b, bits) { (b1, wv) -> (b1, #val(wv, #floatW(w))) },
+};
+
+/// Lowers float literal symbol [sym] (optionally negated) into `#f64` or exact IEEE `#floatW(w)`.
+emit_float_lit_val(it: StringInterner, b: IrBuilder, sym: SymId, is_neg: bool, exp_ty: S1Type) -> (
+    IrBuilder,
+    LowerVal,
+)
+    | #badFloat {
+    raw = (if is_neg then "-" else "") ++ interner_resolve_or_empty(it, sym);
+    (body, sfx) = extract_float_suffix(raw);
+    if sfx == "" {
+        match exp_ty {
+            #floatW(w) -> emit_lit_bits_for_width(b, body, w),
+            _ -> match parse_f64_lit_bits(body) {
+                #badFloat -> #badFloat,
+                bits -> {
+                    (b1, v) = irb_const_f64(b, bits);
+                    aux = if is_neg then 0 - (sym.raw + 1) else sym.raw + 1;
+                    b2 = if v >= 0 && v < b1.vreg_rc_aux.len then b1 with {
+                        vreg_rc_aux = si(b1.vreg_rc_aux, v, aux),
+                    } else b1;
+                    (b2, #val(v, #f64))
+                },
+            },
+        }
+    } else if sfx == "f64" {
+        match parse_f64_lit_bits(body) {
+            #badFloat -> #badFloat,
+            bits -> match irb_const_f64(b, bits) { (b1, v) -> (b1, #val(v, #f64)) },
+        }
+    } else {
+        match float_suffix_to_s1_type(sfx) {
+            #floatW(w) -> emit_lit_bits_for_width(b, body, w),
+            _ -> #badFloat,
+        }
+    }
+}
+
+/// Coerces an unsuffixed float literal [val] when binding against explicit `#floatW(w)` target [want_ty].
+coerce_bind_float_lit(ro: LowerRo, st: LowerSt, want_ty: S1Type, val: LowerVal) -> (
+    LowerSt,
+    LowerVal,
+) = match want_ty {
+    #floatW(w) -> match try_coerce_unsuffixed_lit_to_width(ro.it, st.b, val, w) {
+        (#notLit | #badFloat) -> (st, val),
+        (b1, cv) -> (st with { b = b1 }, cv),
+    },
+    _ -> (st, val),
+};
+
+/// Lowers float literal symbol [sym] onto iterative lowering [Machine] [m].
+emit_float_lit_mach(ro: LowerRo, m: Machine, sym: SymId, is_neg: bool, in_tail: bool) -> Machine
+    | CompileErr = match emit_float_lit_val(
+    ro.it,
+    m.st.b,
+    sym,
+    is_neg,
+    if in_tail then ro.ret_type else #any,
+) {
+    #badFloat -> err_check("malformed float literal"),
+    (b1, lv) -> m with { st = m.st with { b = b1 }, vals = m.vals.push(lv) },
+};
+
+/// Lowers a module-level float constant text [ftxt] preserving explicit suffix width (`f32`/`f16`/`bf16`).
+emit_float_const_txt_val(b: IrBuilder, ftxt: Utf8String) -> (IrBuilder, LowerVal) | #badFloat {
+    (body, sfx) = extract_float_suffix(ftxt);
+    if sfx == "" || sfx == "f64" {
+        match parse_f64_lit_bits(body) {
+            #badFloat -> #badFloat,
+            bits -> match irb_const_f64(b, bits) { (b1, v) -> (b1, #val(v, #f64)) },
+        }
+    } else {
+        match float_suffix_to_s1_type(sfx) {
+            #floatW(w) -> emit_lit_bits_for_width(b, body, w),
+            _ -> #badFloat,
+        }
+    }
+}
