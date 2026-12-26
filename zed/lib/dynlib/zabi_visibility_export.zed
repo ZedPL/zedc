@@ -1,0 +1,478 @@
+//! Pure-Zed (`PortCaps = []`) default-hidden OS symbol visibility planner for Zed dylibs.
+//!
+//! Enforces strict default-hidden dynamic symbol visibility across ELF64, Mach-O, and PE/COFF shared
+//! libraries: ONLY functions explicitly annotated `@export("c", ...)` are placed in the OS dynamic C export
+//! table (`DEFAULT` visibility, `dlsym`-visible). All Zed-native public exports remain hidden from C `dlsym`
+//! (`STV_HIDDEN`) and are indexed solely in the `.zed_abi` section with full 128-bit typed signature hashes.
+//! Internal and compiler/runtime helpers (`zed_rt_*`) are localized (`STB_LOCAL`) and fail closed if
+//! misannotated as `@export("c", ...)`.
+
+PortCaps = [];
+
+/// Export annotation classification for a function in a Zed dylib compilation unit.
+type ExportKind = #internal | #zedNative | #exportC | #exportOther;
+
+/// OS dynamic-linker symbol visibility / binding assigned by [plan_dylib_visibility].
+type OsVisibility = #hidden | #defaultVis | #localBind;
+
+/// Target shared-library binary format for OS export list and `.zed_abi` emission.
+type DylibTarget = #elf64 | #machO | #peCoff;
+
+/// Fail-closed validation or budget error returned by [plan_dylib_visibility].
+type VisPlanErr = #emptyZedName
+    | #emptyTypeSig
+    | #invalidCSymName
+    | #reservedCSymName
+    | #duplicateCSymName
+    | #duplicateZedNative
+    | #genericCExport
+    | #nonCAbiType
+    | #unexpectedCSymName
+    | #symbolBudgetExceeded;
+
+/// Deterministic 128-bit (four unsigned 32-bit lanes) full typed signature digest for `.zed_abi`.
+struct SigHash { w0: int, w1: int, w2: int, w3: int }
+
+/// Input descriptor for one symbol in a Zed dylib compilation unit.
+struct DylibSymbolSpec {
+    zed_name: Utf8String,
+    export_kind: ExportKind,
+    c_export_name: Utf8String,
+    type_sig: Utf8String,
+    abi_tag: Utf8String,
+    is_generic: bool,
+    is_c_abi_safe: bool,
+    is_runtime_sym: bool,
+}
+
+/// Planned OS dynamic C export table entry (`DEFAULT` visibility, `dlsym`-visible).
+struct OsCExportEntry {
+    c_symbol: Utf8String,
+    os_link_name: Utf8String,
+    zed_name: Utf8String,
+    sig_hash: SigHash,
+    visibility: OsVisibility,
+    elf_st_other: int,
+}
+
+/// Planned `.zed_abi` index entry for a Zed-native export (always hidden from C `dlsym`).
+struct ZedAbiEntry {
+    zed_name: Utf8String,
+    type_sig: Utf8String,
+    abi_tag: Utf8String,
+    sig_hash: SigHash,
+    os_visibility: OsVisibility,
+    elf_st_other: int,
+    dlsym_visible: bool,
+}
+
+/// Visibility and binding record for a symbol excluded from the OS dynamic C export table.
+struct HiddenSymEntry {
+    zed_name: Utf8String,
+    visibility: OsVisibility,
+    elf_st_other: int,
+    elf_st_bind: int,
+    in_zed_abi: bool,
+}
+
+/// Complete default-hidden OS visibility and `.zed_abi` export plan produced by [plan_dylib_visibility].
+struct VisibilityPlan {
+    target: DylibTarget,
+    default_hidden: bool,
+    c_exports: [OsCExportEntry],
+    zed_abi_entries: [ZedAbiEntry],
+    hidden_symbols: [HiddenSymEntry],
+    total_input_count: int,
+}
+
+local struct PlanAcc {
+    c_exports: [OsCExportEntry],
+    zed_abi: [ZedAbiEntry],
+    hidden: [HiddenSymEntry],
+    err: #ok | VisPlanErr,
+}
+
+local MAX_SYMBOLS = 4096;
+
+local U32_MASK = 0xFFFF_FFFF;
+
+local ELF_STV_DEFAULT = 0;
+
+local ELF_STV_HIDDEN = 2;
+
+local to_u8(v: int) -> int[0..=255] = if v < 0 { 0 } else if v > 255 { 255 } else { v };
+
+local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+local is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+local bytes_eq_prefix(bs: Bytes, pfx: Bytes) -> bool = if bs.len < pfx.len { false } else {
+    loop i {
+        initial .eq = true;
+        while i < pfx.len && eq;
+        if bs[i] != pfx[i] {
+            eq' = false;
+        };
+    }.eq
+};
+
+local str_cmp(a: Utf8String, b: Utf8String) -> int {
+    ab = a.bytes();
+    bb = b.bytes();
+    n = if ab.len < bb.len { ab.len } else { bb.len };
+    d = loop i {
+        initial .cmp = 0;
+        while i < n && cmp == 0;
+        if ab[i] < bb[i] {
+            cmp' = -1;
+        } else if ab[i] > bb[i] {
+            cmp' = 1;
+        };
+    }.cmp;
+    if d != 0 { d } else if ab.len < bb.len { -1 } else if ab.len > bb.len { 1 } else { 0 }
+}
+
+/// Returns `true` iff [name] is a valid non-empty C identifier (`[A-Za-z_][A-Za-z0-9_]*`, `<= 255` B).
+is_valid_c_symbol_name(name: Utf8String) -> bool {
+    bs = name.bytes();
+    if bs.len == 0 || bs.len > 255 { false } else if !(is_ascii_alpha(bs[0]) || bs[0] == 95) { false } else {
+        loop i {
+            initial .ok = true;
+            while i < bs.len && ok;
+            b = bs[i];
+            if !(is_ascii_alpha(b) || is_ascii_digit(b) || b == 95) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff [name] uses a runtime-reserved prefix (`zed_rt_`, `__zed_`, `_ZED_`, `s1_rt_`).
+is_reserved_c_symbol(name: Utf8String) -> bool {
+    bs = name.bytes();
+    bytes_eq_prefix(bs, "zed_rt_".bytes())
+        || bytes_eq_prefix(bs, "__zed_".bytes())
+        || bytes_eq_prefix(bs, "_ZED_".bytes())
+        || bytes_eq_prefix(bs, "s1_rt_".bytes())
+}
+
+/// Formats [c_sym] as the OS dynamic-linker export symbol name for [target] (leading `_` on Mach-O).
+os_link_name_for_target(target: DylibTarget, c_sym: Utf8String) -> Utf8String = match target {
+    #machO -> "_" ++ c_sym,
+    _ -> c_sym,
+};
+
+local mix_u32(h: int, b: int) -> int = bitAnd(bitXor(h, bitAnd(b, 0xFF)) * 16777619, U32_MASK);
+
+local av_u32(h: int) -> int {
+    x1 = bitAnd(bitXor(h, shr(h, 16)) * 0x7feb352d, U32_MASK);
+    x2 = bitAnd(bitXor(x1, shr(x1, 15)) * 0x846ca68b, U32_MASK);
+    bitAnd(bitXor(x2, shr(x2, 16)), U32_MASK)
+}
+
+local fold_lane(seed: int, bs: Bytes, tag: int) -> int {
+    h0 = mix_u32(seed, tag);
+    h1 = mix_u32(mix_u32(h0, bitAnd(bs.len, 0xFF)), bitAnd(shr(bs.len, 8), 0xFF));
+    loop i {
+        initial .h = h1;
+        while i < bs.len;
+        h' = mix_u32(h, bs[i]);
+    }.h
+}
+
+/// Computes a deterministic 128-bit domain-separated typed signature hash over [zed_name], [type_sig], and
+/// [abi_tag].
+compute_sig_hash(zed_name: Utf8String, type_sig: Utf8String, abi_tag: Utf8String) -> SigHash {
+    nb = zed_name.bytes();
+    sb = type_sig.bytes();
+    ab = abi_tag.bytes();
+    w0 = av_u32(fold_lane(fold_lane(fold_lane(0x811c9dc5, nb, 0x11), sb, 0x22), ab, 0x33));
+    w1 = av_u32(fold_lane(fold_lane(fold_lane(0x9e3779b9, sb, 0x44), ab, 0x55), nb, 0x66));
+    w2 = av_u32(fold_lane(fold_lane(fold_lane(0x85ebca6b, ab, 0x77), nb, 0x88), sb, 0x99));
+    w3 = av_u32(fold_lane(fold_lane(fold_lane(0xc2b2ae35, nb, 0xaa), ab, 0xbb), sb, 0xcc));
+    SigHash(w0:, w1:, w2:, w3:)
+}
+
+/// Returns `true` iff 128-bit signature hashes [a] and [b] are identical across all four 32-bit lanes.
+sig_hash_eq(a: SigHash, b: SigHash) -> bool = a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3;
+
+local hex_nibble(n: int) -> Utf8String {
+    v = bitAnd(n, 0xF);
+    ch = if v < 10 { 48 + v } else { 97 + (v - 10) };
+    str_from_bytes(Bytes(to_u8(ch))) else #badEncoding -> @sentinel "0"
+}
+
+local hex_u32(w: int) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 8;
+    out' = out ++ hex_nibble(shr(w, (7 - i) * 4));
+}.out;
+
+/// Formats a 128-bit [SigHash] as a canonical 32-character lowercase hexadecimal string.
+sig_hash_hex(h: SigHash) -> Utf8String = hex_u32(h.w0) ++ hex_u32(h.w1) ++ hex_u32(h.w2) ++ hex_u32(h.w3);
+
+local validate_spec(s: DylibSymbolSpec) -> #ok | VisPlanErr = if s.zed_name.bytes().len == 0 {
+    #emptyZedName
+} else {
+    match s.export_kind {
+        #exportC -> if s.is_runtime_sym || is_reserved_c_symbol(s.zed_name) {
+            #reservedCSymName
+        } else if s.is_generic { #genericCExport } else if !s.is_c_abi_safe {
+            #nonCAbiType
+        } else if s.type_sig.bytes().len == 0 { #emptyTypeSig } else if !is_valid_c_symbol_name(
+            s.c_export_name,
+        ) { #invalidCSymName } else if is_reserved_c_symbol(s.c_export_name) { #reservedCSymName } else {
+            #ok
+        },
+        #zedNative -> if s.is_runtime_sym || is_reserved_c_symbol(s.zed_name) {
+            #reservedCSymName
+        } else if s.c_export_name.bytes().len != 0 { #unexpectedCSymName } else if s.type_sig.bytes().len
+            == 0 { #emptyTypeSig } else { #ok },
+        _ -> if s.c_export_name.bytes().len != 0 { #unexpectedCSymName } else { #ok },
+    }
+};
+
+local insert_c_sorted(xs: [OsCExportEntry], item: OsCExportEntry) -> [OsCExportEntry] | VisPlanErr {
+    pos = loop i {
+        initial .idx = xs.len;
+        initial .dup = false;
+        while i < xs.len && idx == xs.len && !dup;
+        c = str_cmp(item.c_symbol, xs[i].c_symbol);
+        if c == 0 {
+            dup' = true;
+        } else if c < 0 {
+            idx' = i;
+        };
+    };
+    if pos.dup { #duplicateCSymName } else {
+        loop i {
+            initial .out: [OsCExportEntry] = [];
+            while i <= xs.len;
+            out*.push(if i < pos.idx { xs[i] } else if i == pos.idx { item } else { xs[i - 1] });
+        }.out
+    }
+}
+
+local insert_abi_sorted(xs: [ZedAbiEntry], item: ZedAbiEntry) -> [ZedAbiEntry] | VisPlanErr {
+    pos = loop i {
+        initial .idx = xs.len;
+        initial .dup = false;
+        while i < xs.len && idx == xs.len && !dup;
+        c = str_cmp(item.zed_name, xs[i].zed_name);
+        if c == 0 {
+            dup' = true;
+        } else if c < 0 {
+            idx' = i;
+        };
+    };
+    if pos.dup { #duplicateZedNative } else {
+        loop i {
+            initial .out: [ZedAbiEntry] = [];
+            while i <= xs.len;
+            out*.push(if i < pos.idx { xs[i] } else if i == pos.idx { item } else { xs[i - 1] });
+        }.out
+    }
+}
+
+local mk_hid(z: Utf8String, v: OsVisibility, o: int, b: int, abi: bool) -> HiddenSymEntry = HiddenSymEntry(
+    zed_name: z,
+    visibility: v,
+    elf_st_other: o,
+    elf_st_bind: b,
+    in_zed_abi: abi,
+);
+
+local step_plan(target: DylibTarget, acc: PlanAcc, s: DylibSymbolSpec) -> PlanAcc = match validate_spec(s) {
+    (e is VisPlanErr) -> acc with { err = e },
+    #ok -> match s.export_kind {
+        #exportC -> {
+            sh = compute_sig_hash(s.zed_name, s.type_sig, s.abi_tag);
+            entry = OsCExportEntry(
+                c_symbol: s.c_export_name,
+                os_link_name: os_link_name_for_target(target, s.c_export_name),
+                zed_name: s.zed_name,
+                sig_hash: sh,
+                visibility: #defaultVis,
+                elf_st_other: ELF_STV_DEFAULT,
+            );
+            match insert_c_sorted(acc.c_exports, entry) {
+                (e is VisPlanErr) -> acc with { err = e },
+                (next_c is [OsCExportEntry]) -> acc with { c_exports = next_c },
+            }
+        },
+        #zedNative -> {
+            sh = compute_sig_hash(s.zed_name, s.type_sig, s.abi_tag);
+            abi_e = ZedAbiEntry(
+                zed_name: s.zed_name,
+                type_sig: s.type_sig,
+                abi_tag: s.abi_tag,
+                sig_hash: sh,
+                os_visibility: #hidden,
+                elf_st_other: ELF_STV_HIDDEN,
+                dlsym_visible: false,
+            );
+            hid_e = mk_hid(s.zed_name, #hidden, ELF_STV_HIDDEN, 1, true);
+            match insert_abi_sorted(acc.zed_abi, abi_e) {
+                (e is VisPlanErr) -> acc with { err = e },
+                (next_a is [ZedAbiEntry]) -> acc with { zed_abi = next_a, hidden = acc.hidden.push(hid_e) },
+            }
+        },
+        #exportOther -> acc with {
+            hidden = acc.hidden.push(mk_hid(s.zed_name, #hidden, ELF_STV_HIDDEN, 1, false)),
+        },
+        #internal -> acc with {
+            hidden = acc.hidden.push(mk_hid(s.zed_name, #localBind, ELF_STV_DEFAULT, 0, false)),
+        },
+    },
+};
+
+/// Plans default-hidden OS dynamic symbol visibility and the `.zed_abi` index for [specs] on [target].
+///
+/// Fails closed with a [VisPlanErr] on invalid C export names, reserved runtime symbols, generic or non-C-ABI
+/// `@export("c", ...)` functions, duplicate exports, or symbol-budget overflow.
+plan_dylib_visibility(target: DylibTarget, specs: [DylibSymbolSpec]) -> VisibilityPlan | VisPlanErr {
+    if specs.len > MAX_SYMBOLS { #symbolBudgetExceeded } else {
+        fin = loop i {
+            initial .acc = PlanAcc(c_exports: [], zed_abi: [], hidden: [], err: #ok);
+            while i < specs.len && acc.err == #ok;
+            acc' = step_plan(target, acc, specs[i]);
+        }.acc;
+        match fin.err {
+            (e is VisPlanErr) -> e,
+            #ok -> VisibilityPlan(
+                target:,
+                default_hidden: true,
+                c_exports: fin.c_exports,
+                zed_abi_entries: fin.zed_abi,
+                hidden_symbols: fin.hidden,
+                total_input_count: specs.len,
+            ),
+        }
+    }
+}
+
+/// Returns `true` iff [sym_name] is exposed to OS C `dlsym` in [plan] (exact match in `c_exports`).
+is_dlsym_visible(plan: VisibilityPlan, sym_name: Utf8String) -> bool {
+    xs = plan.c_exports;
+    loop _k {
+        initial .lo = 0;
+        initial .hi = xs.len;
+        initial .found = false;
+        while lo < hi && !found;
+        mid = lo + (hi - lo) / 2;
+        c = str_cmp(sym_name, xs[mid].c_symbol);
+        if c == 0 {
+            found' = true;
+        } else if c < 0 {
+            hi' = mid;
+        } else {
+            lo' = mid + 1;
+        };
+    }.found
+}
+
+/// Looks up Zed-native export [zed_name] in [plan]'s `.zed_abi` index and verifies [expected_hash].
+///
+/// Returns the entry index (`>= 0`) on exact name + 128-bit signature hash match, `-1` if absent, or `-2` if
+/// [zed_name] exists with a different signature hash (fail-closed ABI mismatch).
+lookup_zed_abi(plan: VisibilityPlan, zed_name: Utf8String, expected_hash: SigHash) -> int {
+    xs = plan.zed_abi_entries;
+    loop _k {
+        initial .lo = 0;
+        initial .hi = xs.len;
+        initial .res = -1;
+        while lo < hi && res == -1;
+        mid = lo + (hi - lo) / 2;
+        c = str_cmp(zed_name, xs[mid].zed_name);
+        if c == 0 {
+            res' = if sig_hash_eq(xs[mid].sig_hash, expected_hash) { mid } else { -2 };
+        } else if c < 0 {
+            hi' = mid;
+        } else {
+            lo' = mid + 1;
+        };
+    }.res
+}
+
+/// Emits a deterministic OS dynamic-linker export control script for [plan] enforcing default-hidden
+/// visibility and exposing ONLY `@export("c", ...)` symbols.
+emit_os_export_script(plan: VisibilityPlan) -> Utf8String = match plan.target {
+    #elf64 -> {
+        body = loop i {
+            initial .out = "";
+            while i < plan.c_exports.len;
+            out' = out ++ "    " ++ plan.c_exports[i].os_link_name ++ ";\n";
+        }.out;
+        if plan.c_exports.len == 0 { "{\n  local:\n    *;\n};\n" } else {
+            "{\n  global:\n" ++ body ++ "  local:\n    *;\n};\n"
+        }
+    },
+    #machO -> loop i {
+        initial .out = "";
+        while i < plan.c_exports.len;
+        out' = out ++ plan.c_exports[i].os_link_name ++ "\n";
+    }.out,
+    #peCoff -> loop i {
+        initial .out = "EXPORTS\n";
+        while i < plan.c_exports.len;
+        out' = out ++ "  " ++ plan.c_exports[i].os_link_name ++ "\n";
+    }.out,
+};
+
+local push_u16_le(buf: Bytes, v: int) -> Bytes = buf
+    ++ Bytes(to_u8(bitAnd(v, 0xFF)))
+    ++ Bytes(to_u8(bitAnd(shr(v, 8), 0xFF)));
+
+local push_u32_le(buf: Bytes, v: int) -> Bytes = push_u16_le(buf, v)
+    ++ Bytes(to_u8(bitAnd(shr(v, 16), 0xFF)))
+    ++ Bytes(to_u8(bitAnd(shr(v, 24), 0xFF)));
+
+local push_len_str(buf: Bytes, s: Utf8String) -> Bytes {
+    bs = s.bytes();
+    push_u16_le(buf, bs.len) ++ bs
+}
+
+/// Serializes [plan]'s `.zed_abi` index into deterministic binary section bytes (`"ZABI"` header, version
+/// `1`, default-hidden flag, entry count, and sorted 128-bit signature-hashed entries).
+emit_zed_abi_section_bytes(plan: VisibilityPlan) -> Bytes {
+    h0 = push_u32_le("ZABI".bytes(), 1);
+    h1 = push_u32_le(push_u32_le(h0, 1), plan.zed_abi_entries.len);
+    loop i {
+        initial .buf = h1;
+        while i < plan.zed_abi_entries.len;
+        e = plan.zed_abi_entries[i];
+        b0 = push_u32_le(push_u32_le(buf, e.sig_hash.w0), e.sig_hash.w1);
+        b1 = push_u32_le(push_u32_le(b0, e.sig_hash.w2), e.sig_hash.w3);
+        buf' = push_len_str(push_len_str(push_len_str(b1, e.zed_name), e.type_sig), e.abi_tag);
+    }.buf
+}
+
+/// Audits all default-hidden OS visibility and `.zed_abi` invariants on [plan].
+verify_plan_invariants(plan: VisibilityPlan) -> bool {
+    c_ok = loop i {
+        initial .ok = true;
+        while i < plan.c_exports.len && ok;
+        e = plan.c_exports[i];
+        ord_ok = if i == 0 { true } else { str_cmp(plan.c_exports[i - 1].c_symbol, e.c_symbol) < 0 };
+        if e.visibility != #defaultVis
+            || e.elf_st_other != ELF_STV_DEFAULT
+            || !is_valid_c_symbol_name(e.c_symbol)
+            || is_reserved_c_symbol(e.c_symbol)
+            || !ord_ok {
+            ok' = false;
+        };
+    }.ok;
+    abi_ok = loop i {
+        initial .ok = true;
+        while i < plan.zed_abi_entries.len && ok;
+        e = plan.zed_abi_entries[i];
+        ord_ok = if i == 0 { true } else { str_cmp(plan.zed_abi_entries[i - 1].zed_name, e.zed_name) < 0 };
+        if e.os_visibility != #hidden || e.elf_st_other != ELF_STV_HIDDEN || e.dlsym_visible || !ord_ok {
+            ok' = false;
+        };
+    }.ok;
+    plan.default_hidden
+        && c_ok
+        && abi_ok
+        && plan.c_exports.len + plan.hidden_symbols.len == plan.total_input_count
+}
