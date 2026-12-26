@@ -1,0 +1,470 @@
+//! Strict zero-leak RTG regression tests for `zed/backend/c_abi/c11_header_emit.zed` and
+//! `zed/backend/c_abi/ffi_isolation_contract.zed` (`PortCaps = []`).
+//!
+//! Tests: (1) ISO C11/C++11 header & worker-shim generation, `_Static_assert` layout checks, opaque handles,
+//! tagged failure-atom return structs, deterministic BLAKE3 ABI hash, and completeness audit; (2)
+//! cross-target ABI struct layout parity (`LP64`/`Win64` vs `ILP32`); (3) child-worker `SIGSEGV`/
+//! `SIGBUS`/`SIGABRT` & `SIGKILL` OOM containment mapping to `#ffiWorkerFault(signal)`/`#ffiWorkerOom`; (4) 3
+//! Negative Controls: `@cryptosafe` secret crossing rejected, oversized/corrupt IPC frame rejected, and
+//! missing/invalid ABI hash rejected.
+
+PortCaps = [];
+
+import c_abi.c11_header_emit.{
+    AbiFnExport,
+    AbiStructSpec,
+    AbiTargetProfile,
+    abi_field_scalar,
+    audit_c11_header_completeness,
+    ipc_frame_hdr_struct_spec,
+    is_valid_abi_hash_hex,
+    shm_ring_hdr_struct_spec,
+    solve_c_struct_layout,
+    str_contains,
+    target_ptr_bytes,
+};
+import c_abi.ffi_isolation_contract.{
+    FfiModuleContract,
+    IpcFrameHeader,
+    ShmRingDescriptor,
+    compute_contract_abi_hash,
+    compute_ipc_frame_digest,
+    contain_worker_termination,
+    emit_c11_isolation_header,
+    emit_c11_worker_shim_stub,
+    ipc_frame_magic,
+    ipc_wire_header_bytes,
+    is_fatal_crash_signal,
+    shm_ring_magic,
+    validate_ffi_contract,
+    validate_shm_ring_and_frame,
+    worker_state_init,
+};
+
+// --- Plain Scalar Constants (Zero Module-Level Heap Allocations) ---
+
+local SIG_ILL = 4;
+
+local SIG_ABRT = 6;
+
+local SIG_BUS = 7;
+
+local SIG_FPE = 8;
+
+local SIG_KILL = 9;
+
+local SIG_SEGV = 11;
+
+local SIG_SYS = 31;
+
+local EXIT_OOM = 137;
+
+local RING_CAP_64K = 65536;
+
+local MAX_FRAME_4K = 4096;
+
+local MEM_LIMIT_64M = 67108864;
+
+local PARENT_PID = 4100;
+
+local CHILD_PID = 4101;
+
+local BAD_MAGIC = 0xDEADBEEF;
+
+local FLAG_SECRET_BIT = 1;
+
+local FLAG_RESERVED_BIT = 4;
+
+/// Builds a canonical valid [FfiModuleContract] for [target] with its deterministic BLAKE3 ABI hash.
+local mk_valid_contract(target: AbiTargetProfile) -> FfiModuleContract {
+    ptr_sz = target_ptr_bytes(target);
+    pkt = AbiStructSpec(
+        name: "CodecPacket",
+        fields: [
+            abi_field_scalar("tag", "uint8_t", 1, 1),
+            abi_field_scalar("payload_len", "uint64_t", 8, 8),
+            abi_field_scalar("flags", "uint16_t", 2, 2),
+        ],
+        min_align: 1,
+    );
+    span = AbiStructSpec(
+        name: "CodecSpan",
+        fields: [
+            abi_field_scalar("ptr", "const uint8_t *", ptr_sz, ptr_sz),
+            abi_field_scalar("len", "size_t", ptr_sz, ptr_sz),
+            abi_field_scalar("kind", "uint8_t", 1, 1),
+        ],
+        min_align: 1,
+    );
+    f_dec = AbiFnExport(
+        c_symbol: "zed_codec_decode",
+        params: [
+            abi_field_scalar("worker", "zed_codec_worker *", ptr_sz, ptr_sz),
+            abi_field_scalar("input", "struct CodecSpan", 24, 8),
+        ],
+        ret_c_type: "struct CodecPacket",
+        failure_atoms: ["corruptInput", "unsupportedVersion"],
+        touches_secret: false,
+    );
+    f_rst = AbiFnExport(
+        c_symbol: "zed_codec_reset",
+        params: [],
+        ret_c_type: "void",
+        failure_atoms: [],
+        touches_secret: false,
+    );
+    c0 = FfiModuleContract(
+        prefix: "zed_codec",
+        version: "1.2.0",
+        target:,
+        abi_hash: "",
+        opaque_handles: ["zed_codec_worker", "zed_codec_ctx"],
+        structs: [pkt, span],
+        functions: [f_dec, f_rst],
+        ring_capacity_bytes: RING_CAP_64K,
+        max_frame_payload_bytes: MAX_FRAME_4K,
+        memory_limit_bytes: MEM_LIMIT_64M,
+        cpu_limit_secs: 30,
+        call_timeout_ms: 5000,
+        in_cryptosafe_scope: false,
+    );
+    c0 with { abi_hash = compute_contract_abi_hash(c0) }
+}
+
+/// Builds a valid [ShmRingDescriptor] anchored to [abi_hash].
+local mk_valid_ring(abi_hash: Utf8String) -> ShmRingDescriptor = ShmRingDescriptor(
+    magic: shm_ring_magic(),
+    version: 1,
+    capacity_bytes: RING_CAP_64K,
+    head: 64,
+    tail: 128,
+    max_frame_bytes: MAX_FRAME_4K,
+    abi_hash:,
+);
+
+/// Builds a valid BLAKE3-signed [IpcFrameHeader] for [payload].
+local mk_valid_frame(seq: int, opcode: int, payload: [int]) -> IpcFrameHeader = IpcFrameHeader(
+    magic: ipc_frame_magic(),
+    version: 1,
+    seq:,
+    opcode:,
+    flags: 0,
+    payload_len: payload.len,
+    digest_hex: compute_ipc_frame_digest(seq, opcode, 0, payload),
+);
+
+/// Returns `true` iff validating `(ring, exp_hash, frm, payload, sec)` fails with `#ffiFrameRejected`.
+local is_frame_rej(
+    ring: ShmRingDescriptor,
+    exp_hash: Utf8String,
+    frm: IpcFrameHeader,
+    payload: [int],
+) -> bool = match validate_shm_ring_and_frame(ring, exp_hash, frm, payload, false) {
+    #ffiFrameRejected(_) -> true,
+    _ -> false,
+};
+
+/// T1: C11 header & worker-shim generation, completeness audit, opaque handles, failure atoms, ABI hash.
+local test_c11_header_and_worker_shim_generation() -> int {
+    c64 = mk_valid_contract(#sysvAmd64);
+    c32 = mk_valid_contract(#wasm32);
+    hash_ok = is_valid_abi_hash_hex(c64.abi_hash)
+        && c64.abi_hash == compute_contract_abi_hash(c64)
+        && c64.abi_hash != c32.abi_hash;
+    hdr_ok = match emit_c11_isolation_header(c64) {
+        #err(_) -> false,
+        #ok(hdr) -> {
+            rep = audit_c11_header_completeness(hdr, "zed_codec");
+            rep.complete
+                && rep.has_stdint
+                && rep.has_stddef
+                && rep.has_stdbool
+                && rep.has_extern_c
+                && rep.has_static_assert
+                && rep.has_alignof_assert
+                && rep.has_offsetof_assert
+                && rep.has_opaque_handle
+                && rep.has_tagged_result
+                && rep.has_abi_hash_define
+                && rep.abi_hash_valid_hex
+                && str_contains(hdr, "typedef struct zed_codec_worker zed_codec_worker;")
+                && str_contains(hdr, "zed_codec_decode_result_corruptInput = 1")
+                && str_contains(hdr, "zed_codec_decode_result_unsupportedVersion = 2")
+                && str_contains(hdr, "_Static_assert(sizeof(struct zed_codec_shm_ring_hdr) == 64")
+                && str_contains(hdr, "_Static_assert(sizeof(struct zed_codec_ipc_frame_hdr) == 64")
+                && str_contains(hdr, "_Static_assert(sizeof(struct CodecPacket) == 24")
+                && str_contains(hdr, "_Static_assert(offsetof(struct CodecPacket, payload_len) == 8")
+                && str_contains(hdr, "uint8_t _pad0[7];")
+                && str_contains(hdr, "uint8_t _pad_tail[6];")
+                && str_contains(hdr, "zed_codec_reset(void);")
+        },
+    };
+    shim_ok = match emit_c11_worker_shim_stub(c64) {
+        #err(_) -> false,
+        #ok(stub) -> str_contains(stub, "#include \"zed_codec.h\"")
+            && str_contains(stub, "_Static_assert(sizeof(struct zed_codec_shm_ring_hdr) == 64")
+            && str_contains(stub, "_Static_assert(sizeof(struct zed_codec_ipc_frame_hdr) == 64")
+            && str_contains(stub, "WIFSIGNALED(wstatus)")
+            && str_contains(stub, "s == SIGKILL")
+            && str_contains(stub, "zed_codec_status_worker_oom")
+            && str_contains(stub, "s == SIGSEGV || s == SIGBUS || s == SIGABRT")
+            && str_contains(stub, "zed_codec_status_worker_fault")
+            && str_contains(stub, "zed_codec_validate_ring_frame")
+            && str_contains(stub, "zed_codec_status_secret_forbidden")
+            && str_contains(stub, "zed_codec_abi_hash(void)"),
+    };
+    if hash_ok && hdr_ok && shim_ok then 0 else 1
+}
+
+/// T2: Cross-target C11 ABI struct layout parity across 64-bit (`LP64`/`Win64`) and 32-bit (`ILP32`).
+local test_cross_target_abi_struct_layout_parity() -> int {
+    ring_ok = match solve_c_struct_layout(shm_ring_hdr_struct_spec("zed_codec")) {
+        #ok(l) -> l.size == ipc_wire_header_bytes()
+            && l.align == 8
+            && l.fields.len == 7
+            && l.fields[4].offset == 16
+            && l.fields[6].offset == 32,
+        _ -> false,
+    };
+    frm_ok = match solve_c_struct_layout(ipc_frame_hdr_struct_spec("zed_codec")) {
+        #ok(l) -> l.size == ipc_wire_header_bytes()
+            && l.align == 8
+            && l.fields.len == 8
+            && l.fields[4].offset == 16
+            && l.fields[7].offset == 32,
+        _ -> false,
+    };
+    ptrs_ok = target_ptr_bytes(#sysvAmd64) == 8
+        && target_ptr_bytes(#aarch64Aapcs64) == 8
+        && target_ptr_bytes(#riscv64Lp64d) == 8
+        && target_ptr_bytes(#win64) == 8
+        && target_ptr_bytes(#wasm32) == 4
+        && target_ptr_bytes(#rv32Im) == 4
+        && target_ptr_bytes(#cortexM) == 4;
+    s64 = AbiStructSpec(
+        name: "Span64",
+        fields: [
+            abi_field_scalar("ptr", "const void *", 8, 8),
+            abi_field_scalar("len", "size_t", 8, 8),
+            abi_field_scalar("tag", "uint8_t", 1, 1),
+        ],
+        min_align: 1,
+    );
+    s32 = AbiStructSpec(
+        name: "Span32",
+        fields: [
+            abi_field_scalar("ptr", "const void *", 4, 4),
+            abi_field_scalar("len", "size_t", 4, 4),
+            abi_field_scalar("tag", "uint8_t", 1, 1),
+        ],
+        min_align: 1,
+    );
+    over = AbiStructSpec(
+        name: "AlignedPair",
+        fields: [abi_field_scalar("x", "uint32_t", 4, 4), abi_field_scalar("y", "uint32_t", 4, 4)],
+        min_align: 16,
+    );
+    bad_al = AbiStructSpec(name: "BadAl", fields: [abi_field_scalar("x", "uint32_t", 4, 3)], min_align: 1);
+    ok64 = match solve_c_struct_layout(s64) {
+        #ok(l) -> l.size == 24 && l.align == 8 && l.fields[1].offset == 8 && l.fields[2].offset == 16,
+        _ -> false,
+    };
+    ok32 = match solve_c_struct_layout(s32) {
+        #ok(l) -> l.size == 12 && l.align == 4 && l.fields[1].offset == 4 && l.fields[2].offset == 8,
+        _ -> false,
+    };
+    ok_ov = match solve_c_struct_layout(over) {
+        #ok(l) -> l.size == 16 && l.align == 16 && l.fields[1].offset == 4,
+        _ -> false,
+    };
+    ok_bad = match solve_c_struct_layout(bad_al) { #err(#invalidLayout(_)) -> true, _ -> false };
+    if ring_ok && frm_ok && ptrs_ok && ok64 && ok32 && ok_ov && ok_bad then 0 else 2
+}
+
+/// T3: Child worker `SIGSEGV`/`SIGBUS`/`SIGABRT` & `SIGKILL` OOM containment + valid ring IPC dispatch.
+local test_worker_fault_and_oom_containment() -> int {
+    c = mk_valid_contract(#sysvAmd64);
+    st0 = worker_state_init(PARENT_PID, CHILD_PID, 5, c.abi_hash);
+    sigs = [SIG_SEGV, SIG_BUS, SIG_ABRT, SIG_ILL, SIG_FPE, SIG_SYS];
+    faults_ok = loop i {
+        initial .ok = true;
+        while i < sigs.len && ok;
+        sig = sigs[i];
+        (st1, out1) = contain_worker_termination(st0, #signaled(sig));
+        got_sig = match out1 { #ffiWorkerFault(s) -> s, _ -> -1 };
+        ok' = is_fatal_crash_signal(sig)
+            && got_sig == sig
+            && st1.parent_alive
+            && !st1.child_alive
+            && st1.live_handles == 0
+            && st1.lost_handles == 5
+            && st1.fault_count == 1
+            && st1.oom_count == 0;
+    }.ok;
+    (st_oom1, out_oom1) = contain_worker_termination(st0, #signaled(SIG_KILL));
+    (st_oom2, out_oom2) = contain_worker_termination(st0, #signaledOom(SIG_KILL));
+    (st_oom3, out_oom3) = contain_worker_termination(st0, #exitedNonZero(EXIT_OOM));
+    oom_ok = match out_oom1 { #ffiWorkerOom -> true, _ -> false }
+        && match out_oom2 { #ffiWorkerOom -> true, _ -> false }
+        && match out_oom3 { #ffiWorkerOom -> true, _ -> false }
+        && st_oom1.parent_alive
+        && !st_oom1.child_alive
+        && st_oom1.live_handles == 0
+        && st_oom1.lost_handles == 5
+        && st_oom1.oom_count == 1
+        && st_oom1.fault_count == 0
+        && st_oom2.parent_alive
+        && st_oom3.parent_alive;
+    (st_to, out_to) = contain_worker_termination(st0, #timedOut(5000));
+    (st_ex, out_ex) = contain_worker_termination(st0, #exitedNonZero(2));
+    (st_cl, out_cl) = contain_worker_termination(st0, #exitedClean);
+    (_s2, out_same) = contain_worker_termination(
+        worker_state_init(PARENT_PID, PARENT_PID, 1, c.abi_hash),
+        #signaled(SIG_SEGV),
+    );
+    misc_ok = match out_to { #ffiWorkerTimeout(5000) -> st_to.parent_alive, _ -> false }
+        && match out_ex { #ffiWorkerExit(2) -> st_ex.parent_alive, _ -> false }
+        && match out_cl { #ok(_) -> st_cl.parent_alive && !st_cl.child_alive, _ -> false }
+        && match out_same { #ffiFrameRejected(_) -> true, _ -> false };
+    payload = [10, 20, 30, 40, 50, 60];
+    ipc_ok = match validate_shm_ring_and_frame(
+        mk_valid_ring(c.abi_hash),
+        c.abi_hash,
+        mk_valid_frame(1, 7, payload),
+        payload,
+        false,
+    ) {
+        #ok(bs) -> bs.len == 6 && bs[0] == 10 && bs[5] == 60,
+        _ -> false,
+    };
+    if faults_ok && oom_ok && misc_ok && ipc_ok then 0 else 3
+}
+
+/// T4 (Negative Control #1): `@cryptosafe` secret crossing FFI rejected in contract & runtime IPC.
+local test_neg1_cryptosafe_secret_crossing_rejected() -> int {
+    c = mk_valid_contract(#sysvAmd64);
+    c_scope = c with { in_cryptosafe_scope = true };
+    r_val = match validate_ffi_contract(c_scope) { #err(#cryptosafeSecretCrossing) -> true, _ -> false };
+    r_hdr = match emit_c11_isolation_header(c_scope) { #err(#cryptosafeSecretCrossing) -> true, _ -> false };
+    r_shim = match emit_c11_worker_shim_stub(c_scope) { #err(#cryptosafeSecretCrossing) -> true, _ -> false };
+    f_sec = AbiFnExport(
+        c_symbol: "zed_codec_sign_key",
+        params: [abi_field_scalar("key", "uint64_t", 8, 8)],
+        ret_c_type: "uint64_t",
+        failure_atoms: [],
+        touches_secret: true,
+    );
+    r_fn = match validate_ffi_contract(c with { functions = [f_sec] }) {
+        #err(#cryptosafeSecretCrossing) -> true,
+        _ -> false,
+    };
+    payload = [1, 2, 3, 4];
+    ring = mk_valid_ring(c.abi_hash);
+    frm = mk_valid_frame(2, 9, payload);
+    r_arg = match validate_shm_ring_and_frame(ring, c.abi_hash, frm, payload, true) {
+        #ffiSecretForbidden -> true,
+        _ -> false,
+    };
+    frm_flag = IpcFrameHeader(
+        magic: ipc_frame_magic(),
+        version: 1,
+        seq: 2,
+        opcode: 9,
+        flags: FLAG_SECRET_BIT,
+        payload_len: payload.len,
+        digest_hex: compute_ipc_frame_digest(2, 9, FLAG_SECRET_BIT, payload),
+    );
+    r_flag = match validate_shm_ring_and_frame(ring, c.abi_hash, frm_flag, payload, false) {
+        #ffiSecretForbidden -> true,
+        _ -> false,
+    };
+    if r_val && r_hdr && r_shim && r_fn && r_arg && r_flag then 0 else 4
+}
+
+/// T5 (Negative Control #2): Oversized, corrupt, unaligned, and forged shared-memory IPC frames rejected.
+local test_neg2_oversized_and_corrupt_ipc_frame_rejected() -> int {
+    c = mk_valid_contract(#sysvAmd64);
+    h = c.abi_hash;
+    ring = mk_valid_ring(h);
+    payload = [11, 22, 33, 44];
+    frm = mk_valid_frame(3, 5, payload);
+    ok1 = is_frame_rej(ring, h, frm with { payload_len = MAX_FRAME_4K + 1 }, payload)
+        && is_frame_rej(ring, h, frm with { payload_len = 8 }, payload)
+        && is_frame_rej(ring, h, frm, [11, 22, 33, 45])
+        && is_frame_rej(ring, h, frm with { digest_hex = h }, payload)
+        && is_frame_rej(ring with { magic = BAD_MAGIC }, h, frm, payload);
+    ok2 = is_frame_rej(ring with { capacity_bytes = 5000 }, h, frm, payload)
+        && is_frame_rej(ring with { head = 3 }, h, frm, payload)
+        && is_frame_rej(ring with { tail = RING_CAP_64K }, h, frm, payload)
+        && is_frame_rej(ring, h, frm with { magic = BAD_MAGIC }, payload)
+        && is_frame_rej(ring, h, frm with { flags = FLAG_RESERVED_BIT }, payload);
+    if ok1 && ok2 then 0 else 5
+}
+
+/// T6 (Negative Control #3): Missing, truncated, non-hex, and mismatched ABI hash rejected everywhere.
+local test_neg3_missing_or_invalid_abi_hash_rejected() -> int {
+    c = mk_valid_contract(#sysvAmd64);
+    c_empty = c with { abi_hash = "" };
+    c_short = c with { abi_hash = "deadbeef" };
+    c_upper = c with { abi_hash = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789" };
+    r_empty = match validate_ffi_contract(c_empty) { #err(#missingAbiHash) -> true, _ -> false }
+        && match emit_c11_isolation_header(c_empty) { #err(#missingAbiHash) -> true, _ -> false }
+        && match emit_c11_worker_shim_stub(c_empty) { #err(#missingAbiHash) -> true, _ -> false };
+    r_bad = match validate_ffi_contract(c_short) { #err(#missingAbiHash) -> true, _ -> false }
+        && match validate_ffi_contract(c_upper) { #err(#missingAbiHash) -> true, _ -> false };
+    payload = [7, 8, 9];
+    ring = mk_valid_ring(c.abi_hash);
+    frm = mk_valid_frame(4, 1, payload);
+    r_ipc = match validate_shm_ring_and_frame(ring, "", frm, payload, false) {
+        #ffiAbiHashMissing -> true,
+        _ -> false,
+    }
+        && match validate_shm_ring_and_frame(ring with { abi_hash = "" }, c.abi_hash, frm, payload, false) {
+            #ffiAbiHashMissing -> true,
+            _ -> false,
+        }
+        && is_frame_rej(
+            ring with { abi_hash = mk_valid_contract(#wasm32).abi_hash },
+            c.abi_hash,
+            frm,
+            payload,
+        );
+    bad_hdr = "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
+        ++ "#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+        ++ "typedef struct zed_codec_worker zed_codec_worker;\n"
+        ++ "enum zed_codec_ffi_status { zed_codec_status_ok = 0 };\n"
+        ++ "struct zed_codec_decode_result { uint32_t tag; };\n"
+        ++ "_Static_assert(sizeof(struct zed_codec_decode_result) == 4, \"s\");\n"
+        ++ "_Static_assert(_Alignof(struct zed_codec_decode_result) == 4, \"a\");\n"
+        ++ "_Static_assert(offsetof(struct zed_codec_decode_result, tag) == 0, \"o\");\n";
+    rep_miss = audit_c11_header_completeness(bad_hdr, "zed_codec");
+    rep_trunc = audit_c11_header_completeness(
+        bad_hdr ++ "#define ZED_CODEC_ABI_HASH \"deadbeef\"\n",
+        "zed_codec",
+    );
+    aud_ok = !rep_miss.complete
+        && !rep_miss.has_abi_hash_define
+        && !rep_miss.abi_hash_valid_hex
+        && !rep_trunc.complete
+        && rep_trunc.has_abi_hash_define
+        && !rep_trunc.abi_hash_valid_hex;
+    if r_empty && r_bad && r_ipc && aud_ok then 0 else 6
+}
+
+/// Entry point returning `0` iff all C11 header, layout parity, isolation, and 3 negative controls pass.
+main() -> int {
+    r1 = test_c11_header_and_worker_shim_generation();
+    if r1 != 0 { r1 } else {
+        r2 = test_cross_target_abi_struct_layout_parity();
+        if r2 != 0 { r2 } else {
+            r3 = test_worker_fault_and_oom_containment();
+            if r3 != 0 { r3 } else {
+                r4 = test_neg1_cryptosafe_secret_crossing_rejected();
+                if r4 != 0 { r4 } else {
+                    r5 = test_neg2_oversized_and_corrupt_ipc_frame_rejected();
+                    if r5 != 0 { r5 } else { test_neg3_missing_or_invalid_abi_hash_rejected() }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,481 @@
+//! Process-isolated C FFI worker contract, fault/OOM containment, bounded shared-memory ring/IPC frame
+//! validation, and C11 worker-shim + header stub generator (`PortCaps = []`).
+//!
+//! Guarantees: (1) fatal child signals (`SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL`/`SIGFPE`/`SIGSYS`) and OOM
+//! kills (`SIGKILL`/exit `137`) terminate ONLY the isolated child worker while the parent Zed process
+//! survives with `#ffiWorkerFault(signal)` or `#ffiWorkerOom` and marks worker handles lost; (2)
+//! shared-memory ring buffers and BLAKE3-framed IPC headers are bounded and validated BEFORE deserialization;
+//! (3) `@cryptosafe` secrets NEVER cross into an untrusted FFI worker; and (4) emitted ISO C11 headers and
+//! worker shims carry `_Static_assert(sizeof(...))` layout checks.
+
+PortCaps = [];
+
+import c_abi.c11_header_emit.{
+    AbiFnExport,
+    AbiStructSpec,
+    AbiTargetProfile,
+    FfiContractErr,
+    compute_c11_abi_hash,
+    emit_c11_functions_section,
+    emit_struct_c11_with_asserts,
+    fmt_dec,
+    ipc_frame_hdr_struct_spec,
+    is_pow2,
+    is_valid_abi_hash_hex,
+    is_valid_c_ident,
+    shm_ring_hdr_struct_spec,
+    solve_c_struct_layout,
+    to_upper_ascii,
+};
+import hash.hasher.{hasher_with_domain};
+
+// --- Plain Scalar Constants (Zero Module-Level Heap Allocations) ---
+
+local SIG_ILL = 4;
+
+local SIG_ABRT = 6;
+
+local SIG_BUS = 7;
+
+local SIG_FPE = 8;
+
+local SIG_KILL = 9;
+
+local SIG_SEGV = 11;
+
+local SIG_SYS = 31;
+
+local EXIT_SIGKILL_OOM = 137;
+
+local SHM_RING_MAGIC = 0x5A465231;
+
+local IPC_FRAME_MAGIC = 0x5A494631;
+
+local IPC_PROTO_VERSION = 1;
+
+local SHM_RING_HDR_BYTES = 64;
+
+local IPC_FRAME_HDR_BYTES = 64;
+
+local MIN_RING_CAPACITY = 4096;
+
+local MAX_RING_CAPACITY = 67108864;
+
+local MIN_FRAME_PAYLOAD = 64;
+
+local MIN_MEMORY_LIMIT = 16777216;
+
+local FLAG_SECRET_TAINT = 1;
+
+// --- Public Types & Records ---
+
+/// Observed isolated child worker exit/signal status from OS `waitpid`.
+type ChildExitStatus = #exitedClean
+    | #exitedNonZero(int)
+    | #signaled(int)
+    | #signaledOom(int)
+    | #timedOut(int);
+
+/// Typed outcome surfaced to the surviving parent Zed process at the isolated FFI worker boundary.
+type FfiIsolationOutcome = #ok([int])
+    | #ffiWorkerFault(int)
+    | #ffiWorkerOom
+    | #ffiWorkerTimeout(int)
+    | #ffiWorkerExit(int)
+    | #ffiFrameRejected(Utf8String)
+    | #ffiSecretForbidden
+    | #ffiAbiHashMissing;
+
+/// Complete C11 FFI isolation module contract driving header generation, worker shims, and auditing.
+struct FfiModuleContract {
+    prefix: Utf8String,
+    version: Utf8String,
+    target: AbiTargetProfile,
+    abi_hash: Utf8String,
+    opaque_handles: [Utf8String],
+    structs: [AbiStructSpec],
+    functions: [AbiFnExport],
+    ring_capacity_bytes: int,
+    max_frame_payload_bytes: int,
+    memory_limit_bytes: int,
+    cpu_limit_secs: int,
+    call_timeout_ms: int,
+    in_cryptosafe_scope: bool,
+}
+
+/// Bounded shared-memory SPSC ring buffer header validated before deserializing any IPC frame.
+struct ShmRingDescriptor {
+    magic: int,
+    version: int,
+    capacity_bytes: int,
+    head: int,
+    tail: int,
+    max_frame_bytes: int,
+    abi_hash: Utf8String,
+}
+
+/// Fixed 64-byte IPC frame header with BLAKE3 integrity digest validated prior to deserialization.
+struct IpcFrameHeader {
+    magic: int,
+    version: int,
+    seq: int,
+    opcode: int,
+    flags: int,
+    payload_len: int,
+    digest_hex: Utf8String,
+}
+
+/// Parent-side process isolation controller tracking worker liveness, faults, OOMs, and lost handles.
+struct WorkerIsolationState {
+    parent_pid: int,
+    child_pid: int,
+    parent_alive: bool,
+    child_alive: bool,
+    live_handles: int,
+    lost_handles: int,
+    fault_count: int,
+    oom_count: int,
+    expected_abi_hash: Utf8String,
+}
+
+// --- Wire Constants & Deterministic BLAKE3 Digests ---
+
+/// Returns the canonical shared-memory ring magic (`0x5A465231`, `"ZFR1"`).
+shm_ring_magic() -> int = SHM_RING_MAGIC;
+
+/// Returns the canonical IPC frame magic (`0x5A494631`, `"ZIF1"`).
+ipc_frame_magic() -> int = IPC_FRAME_MAGIC;
+
+/// Returns the fixed byte width of both wire headers (`64`).
+ipc_wire_header_bytes() -> int = IPC_FRAME_HDR_BYTES;
+
+/// Computes the deterministic 64-hex BLAKE3 ABI hash for [c].
+compute_contract_abi_hash(c: FfiModuleContract) -> Utf8String = compute_c11_abi_hash(
+    c.target,
+    c.prefix,
+    c.version,
+    c.ring_capacity_bytes,
+    c.max_frame_payload_bytes,
+    c.opaque_handles,
+    c.structs,
+    c.functions,
+);
+
+/// Computes the framed 64-hex BLAKE3 integrity digest over `(seq, opcode, flags, payload)`.
+compute_ipc_frame_digest(seq: int, opcode: int, flags: int, payload: [int]) -> Utf8String {
+    h = hasher_with_domain("zed.backend.c_abi.shm_frame.v1")
+        .write_u64(seq)
+        .write_u64(opcode)
+        .write_u64(flags)
+        .write_bytes(payload);
+    h.finish.to_hex
+}
+
+// --- Contract Validation, Fault/OOM Containment & Bounded IPC Validation ---
+
+/// Validates all exported function identifiers, parameter names, and failure atom names in [fns].
+local validate_exported_fns(fns: [AbiFnExport]) -> #ok | #err(FfiContractErr) {
+    bad = loop i {
+        initial .nm = "";
+        while i < fns.len && nm == "";
+        f = fns[i];
+        if !is_valid_c_ident(f.c_symbol) || f.ret_c_type == "" {
+            nm' = f.c_symbol;
+        } else {
+            pbad = loop j {
+                initial .p = "";
+                while j < f.params.len && p == "";
+                if !is_valid_c_ident(f.params[j].name) || f.params[j].c_type == "" {
+                    p' = f.params[j].name;
+                };
+            }.p;
+            abad = loop k {
+                initial .a = "";
+                while k < f.failure_atoms.len && a == "";
+                if !is_valid_c_ident(f.failure_atoms[k]) {
+                    a' = f.failure_atoms[k];
+                };
+            }.a;
+            if pbad != "" {
+                nm' = pbad;
+            } else if abad != "" {
+                nm' = abad;
+            };
+        };
+    }.nm;
+    if bad == "" then #ok else #err(#invalidIdentifier(bad))
+}
+
+/// Validates [c] fail-closed, rejecting `@cryptosafe` secret crossings, missing ABI hash, and bad limits.
+validate_ffi_contract(c: FfiModuleContract) -> #ok | #err(FfiContractErr) {
+    has_secret_fn = loop i {
+        initial .hit = false;
+        while i < c.functions.len && !hit;
+        hit' = c.functions[i].touches_secret;
+    }.hit;
+    ring_bad = !is_pow2(c.ring_capacity_bytes)
+        || c.ring_capacity_bytes < MIN_RING_CAPACITY
+        || c.ring_capacity_bytes > MAX_RING_CAPACITY;
+    frame_bad = c.max_frame_payload_bytes < MIN_FRAME_PAYLOAD
+        || c.max_frame_payload_bytes > c.ring_capacity_bytes - IPC_FRAME_HDR_BYTES;
+    lim_bad = c.memory_limit_bytes < MIN_MEMORY_LIMIT || c.cpu_limit_secs <= 0 || c.call_timeout_ms <= 0;
+    if c.in_cryptosafe_scope || has_secret_fn {
+        #err(#cryptosafeSecretCrossing)
+    } else if !is_valid_abi_hash_hex(c.abi_hash) { #err(#missingAbiHash) } else if !is_valid_c_ident(
+        c.prefix,
+    ) { #err(#invalidIdentifier(c.prefix)) } else if c.version == "" {
+        #err(#invalidIdentifier("empty version"))
+    } else if ring_bad {
+        #err(#invalidRingConfig("ring_capacity_bytes must be pow2 in 4 KiB..=64 MiB"))
+    } else if frame_bad {
+        #err(#invalidRingConfig("max_frame_payload_bytes exceeds bounded ring capacity"))
+    } else if lim_bad { #err(#invalidLimits("worker rlimit/timeout bounds violated")) } else {
+        bad_h = loop i {
+            initial .bad = "";
+            while i < c.opaque_handles.len && bad == "";
+            if !is_valid_c_ident(c.opaque_handles[i]) {
+                bad' = c.opaque_handles[i];
+            };
+        }.bad;
+        if bad_h != "" { #err(#invalidIdentifier(bad_h)) } else {
+            st_err = loop i {
+                initial .e: FfiContractErr | #none = #none;
+                while i < c.structs.len && match e { #none -> true, _ -> false };
+                match solve_c_struct_layout(c.structs[i]) {
+                    #err(ce) -> {
+                        e' = ce;
+                    },
+                    #ok(_) -> {},
+                };
+            }.e;
+            match st_err { #none -> validate_exported_fns(c.functions), e -> #err(e) }
+        }
+    }
+}
+
+/// Initializes a parent-side [WorkerIsolationState] for an isolated child process
+/// (`child_pid != parent_pid`).
+worker_state_init(
+    parent_pid: int,
+    child_pid: int,
+    live_handles: int,
+    abi_hash: Utf8String,
+) -> WorkerIsolationState = WorkerIsolationState(
+    parent_pid:,
+    child_pid:,
+    parent_alive: true,
+    child_alive: parent_pid > 0 && child_pid > 0 && child_pid != parent_pid,
+    live_handles: if live_handles >= 0 then live_handles else 0,
+    lost_handles: 0,
+    fault_count: 0,
+    oom_count: 0,
+    expected_abi_hash: abi_hash,
+);
+
+/// Returns `true` iff OS signal [sig] is a fatal C library crash signal (`SIGSEGV`/`SIGBUS`/`SIGABRT`/etc.).
+is_fatal_crash_signal(sig: int) -> bool = sig == SIG_SEGV
+    || sig == SIG_BUS
+    || sig == SIG_ABRT
+    || sig == SIG_ILL
+    || sig == SIG_FPE
+    || sig == SIG_SYS;
+
+/// Applies isolated child termination [status] to [st]: ONLY child terminates, parent stays alive, worker
+/// handles transition to lost, and `SIGSEGV`/`SIGBUS`/`SIGABRT` vs `SIGKILL` OOM map to typed failure atoms.
+contain_worker_termination(st: WorkerIsolationState, status: ChildExitStatus) -> (
+    WorkerIsolationState,
+    FfiIsolationOutcome,
+) {
+    if st.parent_pid <= 0 || st.child_pid <= 0 || st.parent_pid == st.child_pid {
+        (st with { child_alive = false }, #ffiFrameRejected("non-isolated child pid boundary"))
+    } else {
+        base = st with {
+            parent_alive = true,
+            child_alive = false,
+            live_handles = 0,
+            lost_handles = st.lost_handles + st.live_handles,
+        };
+        match status {
+            #exitedClean -> (base, #ok([])),
+            #signaledOom(_) -> (base with { oom_count = base.oom_count + 1 }, #ffiWorkerOom),
+            #signaled(sig) -> if sig == SIG_KILL {
+                (base with { oom_count = base.oom_count + 1 }, #ffiWorkerOom)
+            } else { (base with { fault_count = base.fault_count + 1 }, #ffiWorkerFault(sig)) },
+            #exitedNonZero(code) -> if code == EXIT_SIGKILL_OOM {
+                (base with { oom_count = base.oom_count + 1 }, #ffiWorkerOom)
+            } else { (base, #ffiWorkerExit(code)) },
+            #timedOut(ms) -> (base, #ffiWorkerTimeout(ms)),
+        }
+    }
+}
+
+/// Validates shared-memory ring bounds, `@cryptosafe` isolation, ABI hash, and BLAKE3 frame integrity
+/// strictly BEFORE deserializing [payload].
+validate_shm_ring_and_frame(
+    ring: ShmRingDescriptor,
+    expected_abi_hash: Utf8String,
+    hdr: IpcFrameHeader,
+    payload: [int],
+    contains_cryptosafe_secret: bool,
+) -> FfiIsolationOutcome {
+    cap_bad = !is_pow2(ring.capacity_bytes)
+        || ring.capacity_bytes < MIN_RING_CAPACITY
+        || ring.capacity_bytes > MAX_RING_CAPACITY;
+    cur_bad = ring.head < 0
+        || ring.head >= ring.capacity_bytes
+        || bitAnd(ring.head, 7) != 0
+        || ring.tail < 0
+        || ring.tail >= ring.capacity_bytes
+        || bitAnd(ring.tail, 7) != 0;
+    ceil_bad = ring.max_frame_bytes < MIN_FRAME_PAYLOAD
+        || ring.max_frame_bytes > ring.capacity_bytes - IPC_FRAME_HDR_BYTES;
+    hdr_bad = hdr.magic != IPC_FRAME_MAGIC
+        || hdr.version != IPC_PROTO_VERSION
+        || hdr.seq < 0
+        || hdr.opcode < 0;
+    over_bad = hdr.payload_len < 0
+        || hdr.payload_len > ring.max_frame_bytes
+        || hdr.payload_len + IPC_FRAME_HDR_BYTES > ring.capacity_bytes;
+    if contains_cryptosafe_secret || bitAnd(hdr.flags, FLAG_SECRET_TAINT) != 0 {
+        #ffiSecretForbidden
+    } else if !is_valid_abi_hash_hex(expected_abi_hash) || !is_valid_abi_hash_hex(ring.abi_hash) {
+        #ffiAbiHashMissing
+    } else if ring.abi_hash != expected_abi_hash {
+        #ffiFrameRejected("ring ABI hash mismatch")
+    } else if ring.magic != SHM_RING_MAGIC || ring.version != IPC_PROTO_VERSION {
+        #ffiFrameRejected("corrupt shared-memory ring header")
+    } else if cap_bad { #ffiFrameRejected("out-of-bounds ring capacity") } else if cur_bad {
+        #ffiFrameRejected("unaligned or out-of-range ring cursors")
+    } else if ceil_bad { #ffiFrameRejected("invalid ring max_frame_bytes ceiling") } else if hdr_bad {
+        #ffiFrameRejected("corrupt IPC frame header")
+    } else if hdr.flags != 0 { #ffiFrameRejected("non-zero reserved IPC frame flags") } else if over_bad {
+        #ffiFrameRejected("oversized IPC frame payload")
+    } else if hdr.payload_len != payload.len {
+        #ffiFrameRejected("IPC frame payload length mismatch")
+    } else if hdr.digest_hex != compute_ipc_frame_digest(hdr.seq, hdr.opcode, hdr.flags, payload) {
+        #ffiFrameRejected("IPC frame BLAKE3 digest mismatch")
+    } else { #ok(payload) }
+}
+
+// --- C11 Header & Process-Isolated Worker-Shim Stub Generation ---
+
+/// Emits a complete, self-contained ISO C11/C++11 header with `_Static_assert` checks and `ABI_HASH`.
+emit_c11_isolation_header(c: FfiModuleContract) -> #ok(Utf8String)
+    | #err(FfiContractErr) = match validate_ffi_contract(c) {
+    #err(e) -> #err(e),
+    #ok -> {
+        pfx = c.prefix;
+        up = to_upper_ascii(pfx);
+        pro = "#ifndef "
+            ++ up
+            ++ "_H\n#define "
+            ++ up
+            ++ "_H\n#if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L)\n"
+            ++ "#error \"ISO C11 or C++11 required\"\n#endif\n"
+            ++ "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n"
+            ++ "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+            ++ "#define "
+            ++ up
+            ++ "_VERSION \""
+            ++ c.version
+            ++ "\"\n#define "
+            ++ up
+            ++ "_ABI_HASH \""
+            ++ c.abi_hash
+            ++ "\"\nconst char *"
+            ++ pfx
+            ++ "_abi_hash(void);\n\n";
+        opqs = loop i {
+            initial .ps: [Utf8String] = [];
+            while i < c.opaque_handles.len;
+            nm = c.opaque_handles[i];
+            ps' = ps.push("typedef struct " ++ nm ++ " " ++ nm ++ ";\n");
+        }.ps.concat("");
+        wire_specs = [shm_ring_hdr_struct_spec(pfx), ipc_frame_hdr_struct_spec(pfx)];
+        all_specs = loop i {
+            initial .xs = wire_specs;
+            while i < c.structs.len;
+            xs' = xs.push(c.structs[i]);
+        }.xs;
+        st_txt = loop i {
+            initial .ps: [Utf8String] = [];
+            while i < all_specs.len;
+            ps' = match solve_c_struct_layout(all_specs[i]) {
+                #err(_) -> ps,
+                #ok(lay) -> ps.push(emit_struct_c11_with_asserts(lay)),
+            };
+        }.ps.concat("");
+        fns_txt = emit_c11_functions_section(pfx, c.functions);
+        #ok(
+            pro
+                ++ opqs
+                ++ "\n"
+                ++ st_txt
+                ++ fns_txt
+                ++ "#ifdef __cplusplus\n}\n#endif\n#endif /* "
+                ++ up
+                ++ "_H */\n",
+        )
+    },
+};
+
+/// Emits the C11 process-isolated worker-shim stub with `_Static_assert`s and `waitpid` fault mapping.
+emit_c11_worker_shim_stub(c: FfiModuleContract) -> #ok(Utf8String)
+    | #err(FfiContractErr) = match validate_ffi_contract(c) {
+    #err(e) -> #err(e),
+    #ok -> {
+        pfx = c.prefix;
+        up = to_upper_ascii(pfx);
+        stub = "#include \""
+            ++ pfx
+            ++ ".h\"\n#include <signal.h>\n#include <sys/wait.h>\n\n"
+            ++ "_Static_assert(sizeof(struct "
+            ++ pfx
+            ++ "_shm_ring_hdr) == "
+            ++ fmt_dec(SHM_RING_HDR_BYTES)
+            ++ ", \"shm_ring_hdr size\");\n_Static_assert(sizeof(struct "
+            ++ pfx
+            ++ "_ipc_frame_hdr) == "
+            ++ fmt_dec(IPC_FRAME_HDR_BYTES)
+            ++ ", \"ipc_frame_hdr size\");\n\n"
+            ++ "const char *"
+            ++ pfx
+            ++ "_abi_hash(void) { return "
+            ++ up
+            ++ "_ABI_HASH; }\n\n"
+            ++ "uint32_t "
+            ++ pfx
+            ++ "_classify_wait_status(int wstatus, int32_t *out_sig) {\n"
+            ++ "    if (WIFSIGNALED(wstatus)) {\n"
+            ++ "        int s = WTERMSIG(wstatus);\n"
+            ++ "        if (out_sig != NULL) { *out_sig = (int32_t)s; }\n"
+            ++ "        if (s == SIGKILL) { return "
+            ++ pfx
+            ++ "_status_worker_oom; }\n"
+            ++ "        if (s == SIGSEGV || s == SIGBUS || s == SIGABRT) { return "
+            ++ pfx
+            ++ "_status_worker_fault; }\n"
+            ++ "        return "
+            ++ pfx
+            ++ "_status_worker_fault;\n    }\n    return "
+            ++ pfx
+            ++ "_status_ok;\n}\n\n"
+            ++ "uint32_t "
+            ++ pfx
+            ++ "_validate_ring_frame(const struct "
+            ++ pfx
+            ++ "_shm_ring_hdr *r, const struct "
+            ++ pfx
+            ++ "_ipc_frame_hdr *f) {\n"
+            ++ "    if (r == NULL || f == NULL || (f->flags & 1U) != 0U) { return "
+            ++ pfx
+            ++ "_status_secret_forbidden; }\n"
+            ++ "    if (f->payload_len > r->max_frame_bytes) { return "
+            ++ pfx
+            ++ "_status_invalid_frame; }\n"
+            ++ "    return "
+            ++ pfx
+            ++ "_status_ok;\n}\n";
+        #ok(stub)
+    },
+};
