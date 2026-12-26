@@ -1,27 +1,37 @@
 #!/usr/bin/env bash
-# Clean-machine release tarball & bundle smoke verification (GitHub Issue #18).
+# Clean-machine release tarball & bundle smoke verification (GitHub Issue #18 + Two-Binary Release).
 #
-# Copies ONLY the release bundle (`bin/zedc`, `lib/zed/rt_shim.o`, `share/zed/rt_shim.c`) into a
-# fresh empty `/tmp` sandbox with ZERO repository checkout and ZERO `ZED_*` environment variables
-# (`env -i PATH=... HOME=... TMPDIR=...`), then verifies:
-#   1. Self-contained release layout (zero `libzed_aot_rt.a`, zero repo checkout).
+# Copies ONLY the release bundle (`bin/{zedc,zedc-cross,zedi,zedsh}`, `lib/zed/rt_shim.o`,
+# `share/zed/rt_shim.c`, and optional `lib/zed/backends/` or `lib64/zed/backends/`) into a
+# fresh empty `/tmp` sandbox with ZERO repository checkout, ZERO `ZED_*` environment variables,
+# and ZERO `LD_LIBRARY_PATH` (`env -i PATH=... HOME=... TMPDIR=...`), then verifies:
+#   1. Self-contained release layout (zero `libzed_aot_rt.a`, zero repo checkout, zero `bin/lib`).
 #   2. `zedc build one.zed -o one.bin` (`main(m: MainArgs) { m.stdout <- "hello"; }`) produces a
 #      real native executable (NOT relocatable `ET_REL` / `MH_OBJECT`) that prints `hello`.
 #   3. Fallback linking via `share/zed/rt_shim.c` when `lib/zed/rt_shim.o` is absent.
-#   4. Zero-SDK cross-target builds (`aarch64-linux`, `aarch64-macos`, `x86_64-windows`,
+#   4. When `bin/zedc-cross` + `lib{,64}/zed/backends/` are present (or `--require-two-binary`):
+#      verifies BOTH host-only static `zedc` (zero `libzed_{be,os}_*` dynamic deps, works even
+#      with backends dir removed) AND bare-PATH `zedc-cross` across BOTH `lib/zed/backends/` and
+#      non-`bin/lib` `lib64/zed/backends/` layouts with ZERO `LD_LIBRARY_PATH`!
+#   5. Zero-SDK cross-target builds (`aarch64-linux`, `aarch64-macos`, `x86_64-windows`,
 #      `wasm32-wasi`, `riscv64-linux`) emit non-empty, header-valid target artifacts without any
 #      external source tree, cross-GCC, or Xcode.
 #
 # Usage:
 #   scripts/test_clean_tarball_smoke.sh --tarball <zedpl-*.tar.xz|.tar.gz|.zip> [options]
 #   scripts/test_clean_tarball_smoke.sh --bundle <unpacked-dir> [options]
-#   scripts/test_clean_tarball_smoke.sh --zedc <path> --rt-shim-obj <path> [--rt-shim-c <path>] [options]
+#   scripts/test_clean_tarball_smoke.sh --zedc <path> --rt-shim-obj <path> [--rt-shim-c <path>] [--zedc-cross <path>] [--backends-dir <path>] [options]
 #   scripts/test_clean_tarball_smoke.sh <tarball-or-bundle-path> [options]
 #   scripts/test_clean_tarball_smoke.sh --self-test
 #
 # Options:
 #   --require-bare-path   Fail closed if bare `zedc` via PATH cannot locate `../lib/zed/rt_shim.o`
 #   --require-rt-shim-c   Fail closed if `share/zed/rt_shim.c` is absent from bundle
+#   --require-two-binary  Fail closed unless BOTH `bin/zedc` (host-only static) AND `bin/zedc-cross`
+#                         plus all 12 canonical `libzed_{be,os}_*` dylibs under `lib/zed/backends/`
+#                         or `lib64/zed/backends/` (never `bin/lib/`) pass bare-PATH smoke checks
+#   --zedc-cross <path>   Explicit `zedc-cross` binary path (used with `--zedc`)
+#   --backends-dir <path> Explicit backend dylibs directory path (used with `--zedc`)
 #   --skip-cross          Skip cross-target artifact checks (default: enabled)
 #   --timeout <secs>      Per-command timeout in seconds (default: 120)
 #   --help, -h            Show this help message
@@ -29,6 +39,23 @@ set -euo pipefail
 
 SMOKE_ROOT=""
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-120}"
+CANONICAL_BACKEND_DYLIB_STEMS=(
+  libzed_be_x64
+  libzed_be_arm64
+  libzed_be_riscv64
+  libzed_be_wasm
+  libzed_be_kintex7
+  libzed_be_ptx
+  libzed_be_spirv
+  libzed_be_mcu
+)
+CANONICAL_OS_DYLIB_STEMS=(
+  libzed_os_linux
+  libzed_os_macos
+  libzed_os_windows
+  libzed_os_wasi
+)
+
 cleanup() {
   if [ -n "${SMOKE_ROOT:-}" ] && [ "$SMOKE_ROOT" != "/" ] && [ -d "$SMOKE_ROOT" ]; then
     rm -rf -- "$SMOKE_ROOT"
@@ -49,7 +76,15 @@ info() {
 }
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
+}
+
+host_dylib_ext() {
+  case "$(uname -s)" in
+    Darwin) printf '.dylib\n' ;;
+    MINGW*|MSYS*|CYGWIN*|Windows_NT) printf '.dll\n' ;;
+    *) printf '.so\n' ;;
+  esac
 }
 
 verify_artifact_header() {
@@ -136,6 +171,36 @@ elif kind == "x86_64-windows":
         print(f"verified x86_64-windows COFF object (machine=0x8664, {len(data)} bytes)")
     if not (is_pe or is_coff):
         sys.exit(f"{kind}: expected PE32+ (MZ/PE AMD64) or COFF AMD64 object, got magic={data[:8].hex()}")
+elif kind == "native-dylib":
+    if sys.platform.startswith("linux"):
+        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+            sys.exit(f"{kind}: expected ELF64 little-endian shared library, got magic={data[:8].hex()}")
+        e_type, e_machine = struct.unpack_from("<HH", data, 16)
+        if e_type != 3:
+            sys.exit(f"{kind}: expected ELF64 ET_DYN (e_type=3), got e_type={e_type}: {path}")
+        host_m = os.uname().machine
+        want_em = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183, "riscv64": 243}.get(host_m)
+        if want_em is not None and e_machine != want_em:
+            sys.exit(f"{kind}: host machine mismatch (expected e_machine={want_em}, got {e_machine}): {path}")
+        print(f"verified ELF64 shared library (ET_DYN, e_machine={e_machine}, {len(data)} bytes)")
+    elif sys.platform == "darwin":
+        if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
+            sys.exit(f"{kind}: expected Mach-O 64 dylib, got magic={data[:4].hex()}")
+        filetype = struct.unpack_from("<I", data, 12)[0]
+        if filetype != 6:
+            sys.exit(f"{kind}: expected Mach-O MH_DYLIB (filetype=6), got filetype={filetype}: {path}")
+        print(f"verified Mach-O 64 dylib (MH_DYLIB, {len(data)} bytes)")
+    else:
+        ok_dll = False
+        if len(data) >= 64 and data[:2] == b"MZ":
+            lfanew = struct.unpack_from("<I", data, 60)[0]
+            if lfanew + 24 <= len(data) and data[lfanew:lfanew + 4] == b"PE\x00\x00":
+                chars = struct.unpack_from("<H", data, lfanew + 22)[0]
+                if (chars & 0x2000) != 0:
+                    ok_dll = True
+        if not ok_dll:
+            sys.exit(f"{kind}: expected PE32+ DLL (IMAGE_FILE_DLL), got magic={data[:8].hex()}: {path}")
+        print(f"verified PE32+ DLL ({len(data)} bytes)")
 elif kind == "wasm32-wasi":
     if data[:8] != b"\x00asm\x01\x00\x00\x00":
         sys.exit(f"{kind}: expected WebAssembly v1 magic 0061736d01000000, got {data[:8].hex()}")
@@ -143,6 +208,162 @@ elif kind == "wasm32-wasi":
 else:
     sys.exit(f"unknown verification kind: {kind}")
 PY
+}
+
+verify_host_zedc_no_backend_dylib_deps() {
+  local bin_path="$1"
+  [ -s "$bin_path" ] || die "host zedc binary missing or empty: ${bin_path}"
+  python3 - "$bin_path" <<'PY'
+import struct, sys
+
+path = sys.argv[1]
+data = open(path, "rb").read()
+
+def check_bad_dep(name: str) -> None:
+    base = name.rsplit("/", 1)[-1]
+    if base.startswith("libzed_be_") or base.startswith("libzed_os_"):
+        sys.exit(f"host-only static zedc MUST NOT dynamically link compiler backend dylib '{name}': {path}")
+
+if len(data) >= 64 and data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1:
+    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", data, 54)
+    loads = []
+    dyn_segs = []
+    if e_phoff and e_phentsize >= 56:
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            if off + 56 > len(data):
+                break
+            p_type, p_flags, p_offset, p_vaddr, _, p_filesz, _, _ = struct.unpack_from("<IIQQQQQQ", data, off)
+            if p_type == 1:
+                loads.append((p_vaddr, p_offset, p_filesz))
+            elif p_type == 2:
+                dyn_segs.append((p_offset, p_filesz))
+
+    def vaddr_to_off(vaddr: int):
+        for pv, po, pf in loads:
+            if pv <= vaddr < pv + pf:
+                return po + (vaddr - pv)
+        if 0 <= vaddr < len(data):
+            return vaddr
+        return None
+
+    for doff, dsz in dyn_segs:
+        dt_strtab = None
+        dt_strsz = None
+        needed_offs = []
+        pos = doff
+        end = min(doff + dsz, len(data))
+        while pos + 16 <= end:
+            tag, val = struct.unpack_from("<qQ", data, pos)
+            pos += 16
+            if tag == 0:
+                break
+            elif tag == 1:
+                needed_offs.append(val)
+            elif tag == 5:
+                dt_strtab = val
+            elif tag == 10:
+                dt_strsz = val
+        if dt_strtab is not None and needed_offs:
+            str_off = vaddr_to_off(dt_strtab)
+            if str_off is not None:
+                str_end = min(len(data), str_off + dt_strsz) if dt_strsz else len(data)
+                for noff in needed_offs:
+                    s = str_off + noff
+                    if s < str_end:
+                        z = data.find(b"\x00", s, str_end)
+                        if z == -1:
+                            z = str_end
+                        check_bad_dep(data[s:z].decode("utf-8", errors="replace"))
+
+    if e_shoff and e_shentsize >= 64:
+        shdrs = []
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            if off + 64 > len(data):
+                break
+            shdrs.append(struct.unpack_from("<IIQQQQIIQQ", data, off))
+        for sh in shdrs:
+            if sh[1] == 6:  # SHT_DYNAMIC
+                link_idx = sh[6]
+                if 0 <= link_idx < len(shdrs):
+                    str_sh = shdrs[link_idx]
+                    str_off, str_sz = str_sh[4], str_sh[5]
+                    pos, end = sh[4], min(sh[4] + sh[5], len(data))
+                    while pos + 16 <= end:
+                        tag, val = struct.unpack_from("<qQ", data, pos)
+                        pos += 16
+                        if tag == 0:
+                            break
+                        if tag == 1:
+                            s = str_off + val
+                            if s < min(len(data), str_off + str_sz):
+                                z = data.find(b"\x00", s, min(len(data), str_off + str_sz))
+                                if z == -1:
+                                    z = min(len(data), str_off + str_sz)
+                                check_bad_dep(data[s:z].decode("utf-8", errors="replace"))
+elif len(data) >= 32 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    pos = 32
+    for _ in range(ncmds):
+        if pos + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > len(data):
+            break
+        if cmd in (0x0C, 0x80000018, 0x8000001F, 0x80000023):
+            if cmdsize >= 24:
+                name_off = struct.unpack_from("<I", data, pos + 8)[0]
+                if name_off < cmdsize:
+                    s = pos + name_off
+                    z = data.find(b"\x00", s, pos + cmdsize)
+                    if z == -1:
+                        z = pos + cmdsize
+                    check_bad_dep(data[s:z].decode("utf-8", errors="replace"))
+        pos += cmdsize
+PY
+}
+
+find_backends_dir_in_root() {
+  local root_dir="$1"
+  if [ -d "$root_dir/bin/lib" ]; then
+    if find "$root_dir/bin/lib" -maxdepth 2 \( -name 'libzed_*' -o -name 'backends' \) | grep -q .; then
+      die "forbidden bin/lib backend layout found in ${root_dir}/bin/lib (must use lib/zed/backends/ or lib64/zed/backends/)"
+    fi
+  fi
+  if [ -d "$root_dir/lib/zed/backends" ]; then
+    printf 'lib/zed/backends\n'
+  elif [ -d "$root_dir/lib64/zed/backends" ]; then
+    printf 'lib64/zed/backends\n'
+  else
+    printf '\n'
+  fi
+}
+
+verify_two_binary_layout() {
+  local bundle_root="$1"
+  local dylib_ext backends_rel backends_abs stem lib_file count=0
+  [ -x "$bundle_root/bin/zedc" ] || die "two-binary check: missing executable bin/zedc in ${bundle_root}"
+  [ -x "$bundle_root/bin/zedc-cross" ] || die "two-binary check: missing executable bin/zedc-cross in ${bundle_root}"
+  [ ! -d "$bundle_root/bin/lib" ] || die "two-binary check: forbidden bin/lib directory present in ${bundle_root}"
+  verify_artifact_header "native-exec" "$bundle_root/bin/zedc" >/dev/null
+  verify_host_zedc_no_backend_dylib_deps "$bundle_root/bin/zedc"
+  verify_artifact_header "native-exec" "$bundle_root/bin/zedc-cross" >/dev/null
+
+  backends_rel="$(find_backends_dir_in_root "$bundle_root")"
+  [ -n "$backends_rel" ] || die "two-binary check: missing non-bin/lib backend directory (expected lib/zed/backends/ or lib64/zed/backends/) in ${bundle_root}"
+  backends_abs="${bundle_root}/${backends_rel}"
+  dylib_ext="$(host_dylib_ext)"
+
+  for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+    lib_file="${backends_abs}/${stem}${dylib_ext}"
+    [ -s "$lib_file" ] || die "two-binary check: missing canonical backend/OS dylib: ${backends_rel}/${stem}${dylib_ext}"
+    verify_artifact_header "native-dylib" "$lib_file" >/dev/null
+    count=$((count + 1))
+  done
+  [ "$count" -eq 12 ] || die "two-binary check: expected 12 canonical backend/OS dylibs in ${backends_rel}, found ${count}"
+  printf '%s\n' "$backends_rel"
 }
 
 build_clean_path() {
@@ -171,7 +392,7 @@ build_clean_path() {
 stage_bundle_from_dir() {
   local src_dir="$1"
   local dst_bundle="$2"
-  local zedc_src="" rt_o_src="" rt_c_src=""
+  local zedc_src="" zedc_cross_src="" rt_o_src="" rt_c_src="" backends_rel=""
 
   if [ -f "$src_dir/bin/zedc" ]; then
     zedc_src="$src_dir/bin/zedc"
@@ -181,8 +402,17 @@ stage_bundle_from_dir() {
     die "bundle directory does not contain bin/zedc or zedc: ${src_dir}"
   fi
 
+  if [ -f "$src_dir/bin/zedc-cross" ]; then
+    zedc_cross_src="$src_dir/bin/zedc-cross"
+  elif [ -f "$src_dir/zedc-cross" ]; then
+    zedc_cross_src="$src_dir/zedc-cross"
+  fi
+
+  backends_rel="$(find_backends_dir_in_root "$src_dir")"
+
   for cand in \
     "$src_dir/lib/zed/rt_shim.o" \
+    "$src_dir/lib64/zed/rt_shim.o" \
     "$src_dir/lib/rt_shim.o" \
     "$src_dir/rt_shim.o"; do
     if [ -s "$cand" ]; then
@@ -190,7 +420,7 @@ stage_bundle_from_dir() {
       break
     fi
   done
-  [ -n "$rt_o_src" ] || die "bundle is missing precompiled lib/zed/rt_shim.o (or lib/rt_shim.o / rt_shim.o): ${src_dir}"
+  [ -n "$rt_o_src" ] || die "bundle is missing precompiled lib/zed/rt_shim.o (or lib64/zed/rt_shim.o / lib/rt_shim.o / rt_shim.o): ${src_dir}"
 
   for cand in \
     "$src_dir/share/zed/rt_shim.c" \
@@ -204,6 +434,10 @@ stage_bundle_from_dir() {
   mkdir -p "$dst_bundle/bin" "$dst_bundle/lib/zed" "$dst_bundle/share/zed"
   cp "$zedc_src" "$dst_bundle/bin/zedc"
   chmod 0755 "$dst_bundle/bin/zedc"
+  if [ -n "$zedc_cross_src" ]; then
+    cp "$zedc_cross_src" "$dst_bundle/bin/zedc-cross"
+    chmod 0755 "$dst_bundle/bin/zedc-cross"
+  fi
   for alias_bin in zedi zedsh; do
     if [ -L "$src_dir/bin/$alias_bin" ]; then
       ln -sf zedc "$dst_bundle/bin/$alias_bin"
@@ -215,6 +449,11 @@ stage_bundle_from_dir() {
       chmod 0755 "$dst_bundle/bin/$alias_bin"
     fi
   done
+
+  if [ -n "$backends_rel" ]; then
+    mkdir -p "$(dirname "$dst_bundle/$backends_rel")"
+    cp -R "$src_dir/$backends_rel" "$dst_bundle/$backends_rel"
+  fi
 
   cp "$rt_o_src" "$dst_bundle/lib/zed/rt_shim.o"
   chmod 0644 "$dst_bundle/lib/zed/rt_shim.o"
@@ -419,23 +658,119 @@ PY
   fi
   verify_artifact_header "x86_64-windows" "$good_pe" >/dev/null
 
+  # 4. Two-binary layout, native-dylib validation, DT_NEEDED isolation, and non-bin/lib checks
+  local dyn_lib="$SMOKE_ROOT/good_dyn.so"
+  local bad_dep_bin="$SMOKE_ROOT/bad_dep_zedc"
+  python3 - "$dyn_lib" "$bad_dep_bin" <<'PY'
+import os, struct, sys
+
+host_m = os.uname().machine if hasattr(os, "uname") else "x86_64"
+em = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183, "riscv64": 243}.get(host_m, 62)
+
+# Valid host ELF64 ET_DYN shared library header
+dyn = bytearray(64)
+dyn[0:4] = b"\x7fELF"
+dyn[4] = 2
+dyn[5] = 1
+struct.pack_into("<HH", dyn, 16, 3, em)
+open(sys.argv[1], "wb").write(dyn)
+
+# Synthetic ELF64 ET_EXEC with PT_DYNAMIC -> DT_NEEDED "libzed_be_x64.so"
+buf = bytearray(256)
+buf[0:4] = b"\x7fELF"
+buf[4] = 2
+buf[5] = 1
+struct.pack_into("<HH", buf, 16, 2, em)
+struct.pack_into("<Q", buf, 32, 64)   # e_phoff = 64
+struct.pack_into("<HH", buf, 54, 56, 1)  # e_phentsize=56, e_phnum=1
+# PT_DYNAMIC at file off 128, size 64
+struct.pack_into("<IIQQQQQQ", buf, 64, 2, 6, 128, 128, 128, 64, 64, 8)
+# Dynamic entries at 128: DT_STRTAB=192, DT_STRSZ=32, DT_NEEDED=1, DT_NULL=0
+struct.pack_into("<qQ", buf, 128, 5, 192)
+struct.pack_into("<qQ", buf, 144, 10, 32)
+struct.pack_into("<qQ", buf, 160, 1, 1)
+struct.pack_into("<qQ", buf, 176, 0, 0)
+strtab = b"\x00libzed_be_x64.so\x00"
+buf[192:192 + len(strtab)] = strtab
+open(sys.argv[2], "wb").write(buf)
+os.chmod(sys.argv[2], 0o755)
+PY
+
+  if [ "$(uname -s)" = "Linux" ]; then
+    if ( verify_artifact_header "native-dylib" "$rel_obj" ) >/dev/null 2>&1; then
+      die "self-test FAILED: verify_artifact_header native-dylib accepted ET_REL!"
+    fi
+    if ( verify_artifact_header "native-dylib" "$exec_bin" ) >/dev/null 2>&1; then
+      die "self-test FAILED: verify_artifact_header native-dylib accepted ET_EXEC!"
+    fi
+    verify_artifact_header "native-dylib" "$dyn_lib" >/dev/null
+    verify_host_zedc_no_backend_dylib_deps "$exec_bin"
+    if ( verify_host_zedc_no_backend_dylib_deps "$bad_dep_bin" ) >/dev/null 2>&1; then
+      die "self-test FAILED: verify_host_zedc_no_backend_dylib_deps accepted binary needing libzed_be_x64.so!"
+    fi
+
+    # Valid lib/zed/backends/ and lib64/zed/backends/ layouts MUST pass; bin/lib and partial layouts MUST fail.
+    local tb_ok="$SMOKE_ROOT/tb_ok"
+    mkdir -p "$tb_ok/bin" "$tb_ok/lib/zed/backends"
+    cp "$exec_bin" "$tb_ok/bin/zedc"
+    cp "$exec_bin" "$tb_ok/bin/zedc-cross"
+    chmod 0755 "$tb_ok/bin/zedc" "$tb_ok/bin/zedc-cross"
+    local st
+    for st in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+      cp "$dyn_lib" "$tb_ok/lib/zed/backends/${st}.so"
+    done
+    [ "$(verify_two_binary_layout "$tb_ok")" = "lib/zed/backends" ] \
+      || die "self-test FAILED: valid lib/zed/backends layout rejected!"
+
+    local tb_lib64="$SMOKE_ROOT/tb_lib64"
+    cp -R "$tb_ok" "$tb_lib64"
+    mkdir -p "$tb_lib64/lib64/zed"
+    mv "$tb_lib64/lib/zed/backends" "$tb_lib64/lib64/zed/backends"
+    [ "$(verify_two_binary_layout "$tb_lib64")" = "lib64/zed/backends" ] \
+      || die "self-test FAILED: valid lib64/zed/backends layout rejected!"
+
+    local tb_binlib="$SMOKE_ROOT/tb_binlib"
+    cp -R "$tb_ok" "$tb_binlib"
+    mkdir -p "$tb_binlib/bin/lib"
+    if ( verify_two_binary_layout "$tb_binlib" ) >/dev/null 2>&1; then
+      die "self-test FAILED: forbidden bin/lib layout was accepted!"
+    fi
+
+    local tb_missing="$SMOKE_ROOT/tb_missing"
+    cp -R "$tb_ok" "$tb_missing"
+    rm -f "$tb_missing/lib/zed/backends/libzed_os_wasi.so"
+    if ( verify_two_binary_layout "$tb_missing" ) >/dev/null 2>&1; then
+      die "self-test FAILED: incomplete backend dylib set was accepted!"
+    fi
+
+    local tb_nocross="$SMOKE_ROOT/tb_nocross"
+    cp -R "$tb_ok" "$tb_nocross"
+    rm -f "$tb_nocross/bin/zedc-cross"
+    if ( verify_two_binary_layout "$tb_nocross" ) >/dev/null 2>&1; then
+      die "self-test FAILED: missing bin/zedc-cross was accepted!"
+    fi
+  fi
+
   info "PASS: clean-tarball smoke self-test verified all fail-closed checks."
 }
 
 main() {
-  local tarball_path="" bundle_dir="" zedc_arg="" rt_obj_arg="" rt_c_arg=""
-  local skip_cross=0 require_bare_path=0 require_rt_shim_c=0 self_test=0
+  local tarball_path="" bundle_dir="" zedc_arg="" zedc_cross_arg="" backends_dir_arg="" rt_obj_arg="" rt_c_arg=""
+  local skip_cross=0 require_bare_path=0 require_rt_shim_c=0 require_two_binary=0 self_test=0
 
   while [ $# -gt 0 ]; do
     case "$1" in
       --tarball) tarball_path="$2"; shift 2 ;;
       --bundle) bundle_dir="$2"; shift 2 ;;
       --zedc) zedc_arg="$2"; shift 2 ;;
+      --zedc-cross) zedc_cross_arg="$2"; shift 2 ;;
+      --backends-dir) backends_dir_arg="$2"; shift 2 ;;
       --rt-shim-obj) rt_obj_arg="$2"; shift 2 ;;
       --rt-shim-c) rt_c_arg="$2"; shift 2 ;;
       --skip-cross) skip_cross=1; shift 1 ;;
       --require-bare-path) require_bare_path=1; shift 1 ;;
       --require-rt-shim-c) require_rt_shim_c=1; shift 1 ;;
+      --require-two-binary) require_two_binary=1; shift 1 ;;
       --timeout) SMOKE_TIMEOUT="$2"; shift 2 ;;
       --self-test) self_test=1; shift 1 ;;
       --help|-h) usage; exit 0 ;;
@@ -490,6 +825,15 @@ main() {
     mkdir -p "$clean_bundle/bin" "$clean_bundle/lib/zed" "$clean_bundle/share/zed"
     cp "$zedc_arg" "$clean_bundle/bin/zedc"
     chmod 0755 "$clean_bundle/bin/zedc"
+    if [ -n "$zedc_cross_arg" ]; then
+      [ -f "$zedc_cross_arg" ] || die "zedc-cross binary not found: ${zedc_cross_arg}"
+      cp "$zedc_cross_arg" "$clean_bundle/bin/zedc-cross"
+      chmod 0755 "$clean_bundle/bin/zedc-cross"
+    fi
+    if [ -n "$backends_dir_arg" ]; then
+      [ -d "$backends_dir_arg" ] || die "backends directory not found: ${backends_dir_arg}"
+      cp -R "$backends_dir_arg" "$clean_bundle/lib/zed/backends"
+    fi
     cp "$rt_obj_arg" "$clean_bundle/lib/zed/rt_shim.o"
     chmod 0644 "$clean_bundle/lib/zed/rt_shim.o"
     if [ -n "$rt_c_arg" ]; then
@@ -506,11 +850,24 @@ main() {
   [ ! -e "$clean_work/.git" ] && [ ! -e "$clean_work/zed" ] || die "sandbox work dir is not clean"
   verify_artifact_header "rt-shim-obj" "$clean_bundle/lib/zed/rt_shim.o"
 
+  local has_zedc_cross=0 backends_rel="" two_binary_active=0
+  [ -x "$clean_bundle/bin/zedc-cross" ] && has_zedc_cross=1
+  backends_rel="$(find_backends_dir_in_root "$clean_bundle")"
+  if [ "$require_two_binary" -eq 1 ]; then
+    two_binary_active=1
+  elif [ "$has_zedc_cross" -eq 1 ] && [ -n "$backends_rel" ]; then
+    two_binary_active=1
+  fi
+  if [ "$two_binary_active" -eq 1 ]; then
+    backends_rel="$(verify_two_binary_layout "$clean_bundle")"
+    info "PASS: two-binary layout verified (bin/zedc host-only static + bin/zedc-cross + 12 canonical dylibs in ${backends_rel}/, zero bin/lib)"
+  fi
+
   local clean_path
   clean_path="$(build_clean_path "$clean_bundle/bin")"
   local zedc_bin="$clean_bundle/bin/zedc"
 
-  info "Sandbox ready at ${SMOKE_ROOT} (zero repo checkout, zero ZED_* env)"
+  info "Sandbox ready at ${SMOKE_ROOT} (zero repo checkout, zero ZED_* env, zero LD_LIBRARY_PATH)"
   local ver_out
   ver_out="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedc --version | tr -d '\r\n')"
   [ -n "$ver_out" ] || die "zedc --version produced empty output"
@@ -545,7 +902,7 @@ ZED
     info "PASS: clean-sandbox zedsh -c '6 * 7' == 42"
   fi
 
-  # Native clean-machine build via bundle bin/zedc (zero ZED_* env, zero repo)
+  # Native clean-machine build via bundle bin/zedc (zero ZED_* env, zero LD_LIBRARY_PATH, zero repo)
   info "Testing native build: zedc build one.zed -o one.bin (using bundled lib/zed/rt_shim.o)..."
   run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
     "$zedc_bin" build one.zed -o one.bin
@@ -573,11 +930,30 @@ ZED
       die "one_bare.bin (via PATH) printed '${bare_out}', expected 'hello'"
     fi
     info "PASS: bare PATH invocation 'zedc build one.zed -o one_bare.bin' linked and printed 'hello'"
-  elif [ "$require_bare_path" -eq 1 ]; then
+  elif [ "$require_bare_path" -eq 1 ] || [ "$two_binary_active" -eq 1 ]; then
     cat "$bare_log" >&2 || true
-    die "bare PATH invocation 'zedc build one.zed -o one_bare.bin' failed (--require-bare-path)"
+    die "bare PATH invocation 'zedc build one.zed -o one_bare.bin' failed (--require-bare-path / two-binary mode)"
   else
     info "NOTE: bare PATH invocation deferred until binary wires /proc/self/exe + PATH resolver ($(head -n 1 "$bare_log"))"
+  fi
+
+  # In two-binary mode, prove `zedc` is host-only static by stripping zedc-cross + backends dir
+  if [ "$two_binary_active" -eq 1 ]; then
+    info "Testing host-only static zedc independence (removing zedc-cross and ${backends_rel}/, bare PATH, zero LD_LIBRARY_PATH)..."
+    local host_only_bundle="$SMOKE_ROOT/bundle_host_only"
+    cp -R "$clean_bundle" "$host_only_bundle"
+    rm -rf "$host_only_bundle/bin/zedc-cross" "$host_only_bundle/lib/zed/backends" "$host_only_bundle/lib64/zed/backends"
+    local host_only_path
+    host_only_path="$(build_clean_path "$host_only_bundle/bin")"
+    run_clean_env "$clean_work" "$host_only_path" "$clean_home" "$clean_tmp" \
+      zedc build one.zed -o one_host_only.bin
+    verify_artifact_header "native-exec" "$clean_work/one_host_only.bin"
+    local ho_out
+    ho_out="$(run_clean_env "$clean_work" "$host_only_path" "$clean_home" "$clean_tmp" ./one_host_only.bin | tr -d '\r\n')"
+    if [ "$ho_out" != "hello" ]; then
+      die "one_host_only.bin (host-only static zedc) printed '${ho_out}', expected 'hello'"
+    fi
+    info "PASS: host-only static zedc compiled and ran one_host_only.bin with zero backend dylibs and zero LD_LIBRARY_PATH"
   fi
 
   # Verify share/zed/rt_shim.c fallback when lib/zed/rt_shim.o is removed
@@ -602,23 +978,69 @@ ZED
     info "PASS: share/zed/rt_shim.c fallback linked real executable and printed 'hello'"
   fi
 
-  # Cross-target zero-SDK smoke builds (no external source tree, no cross-GCC, no Xcode)
+  # Two-binary `zedc-cross` bare-PATH verification (ZERO LD_LIBRARY_PATH, non-bin/lib layout)
+  if [ "$two_binary_active" -eq 1 ]; then
+    info "Testing bare PATH zedc-cross with ${backends_rel}/ (zero LD_LIBRARY_PATH, zero ZED_* env)..."
+    local cross_ver
+    cross_ver="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedc-cross --version | tr -d '\r\n')"
+    [ -n "$cross_ver" ] || die "bare PATH zedc-cross --version produced empty output"
+    info "zedc-cross --version: ${cross_ver}"
+    run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedc-cross check one.zed >/dev/null
+    run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
+      zedc-cross build one.zed -o one_cross_host.bin
+    verify_artifact_header "native-exec" "$clean_work/one_cross_host.bin"
+    local cross_host_out cross_host_strict
+    cross_host_out="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" ./one_cross_host.bin | tr -d '\r\n')"
+    [ "$cross_host_out" = "hello" ] || die "one_cross_host.bin printed '${cross_host_out}', expected 'hello'"
+    cross_host_strict="$(run_clean_env_strict "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" ./one_cross_host.bin | tr -d '\r\n')"
+    [ "$cross_host_strict" = "hello" ] || die "one_cross_host.bin (strict) printed '${cross_host_strict}', expected 'hello'"
+    info "PASS: bare PATH zedc-cross (${backends_rel}/, zero LD_LIBRARY_PATH) verified --version, check, and native build"
+  fi
+
+  # Cross-target zero-SDK smoke builds (uses bare `zedc-cross` in two-binary mode, else `$zedc_bin`)
   if [ "$skip_cross" -eq 0 ]; then
     cat > "$clean_work/cross_pure.zed" <<'ZED'
 main() -> int = 42;
 ZED
-    info "Testing zero-SDK cross-target builds (aarch64-linux, aarch64-macos, x86_64-windows, wasm32-wasi, riscv64-linux)..."
+    local cross_driver="$zedc_bin"
+    if [ "$two_binary_active" -eq 1 ]; then
+      cross_driver="zedc-cross"
+    fi
+    info "Testing zero-SDK cross-target builds via ${cross_driver} (aarch64-linux, aarch64-macos, x86_64-windows, wasm32-wasi, riscv64-linux)..."
     run_cross_target_check "aarch64-linux" "cross_aarch64_linux.o" "one.zed" "cross_pure.zed" \
-      "$zedc_bin" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
+      "$cross_driver" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
     run_cross_target_check "aarch64-macos" "cross_aarch64_macos" "one.zed" "cross_pure.zed" \
-      "$zedc_bin" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
+      "$cross_driver" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
     run_cross_target_check "x86_64-windows" "cross_x86_64_windows.exe" "one.zed" "cross_pure.zed" \
-      "$zedc_bin" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
+      "$cross_driver" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
     run_cross_target_check "wasm32-wasi" "cross_wasm32_wasi.wasm" "one.zed" "cross_pure.zed" \
-      "$zedc_bin" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
+      "$cross_driver" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
     run_cross_target_check "riscv64-linux" "cross_riscv64_linux.o" "one.zed" "cross_pure.zed" \
-      "$zedc_bin" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
-    info "PASS: all 5 cross-target builds emitted valid non-empty target artifacts"
+      "$cross_driver" "$clean_work" "$clean_path" "$clean_home" "$clean_tmp"
+    info "PASS: all 5 cross-target builds emitted valid non-empty target artifacts via ${cross_driver}"
+  fi
+
+  # Also verify relocated non-bin/lib `lib64/zed/backends/` layout with bare PATH `zedc-cross` & zero LD_LIBRARY_PATH
+  if [ "$two_binary_active" -eq 1 ] && [ "$backends_rel" = "lib/zed/backends" ]; then
+    info "Testing relocated non-bin/lib lib64/zed/backends/ layout with bare PATH zedc-cross (zero LD_LIBRARY_PATH)..."
+    local lib64_bundle="$SMOKE_ROOT/bundle_lib64"
+    cp -R "$clean_bundle" "$lib64_bundle"
+    mkdir -p "$lib64_bundle/lib64/zed"
+    mv "$lib64_bundle/lib/zed/backends" "$lib64_bundle/lib64/zed/backends"
+    [ "$(verify_two_binary_layout "$lib64_bundle")" = "lib64/zed/backends" ] \
+      || die "relocated lib64/zed/backends layout verification failed"
+    local lib64_path
+    lib64_path="$(build_clean_path "$lib64_bundle/bin")"
+    local lib64_ver
+    lib64_ver="$(run_clean_env "$clean_work" "$lib64_path" "$clean_home" "$clean_tmp" zedc-cross --version | tr -d '\r\n')"
+    [ -n "$lib64_ver" ] || die "bare PATH zedc-cross --version failed under lib64/zed/backends/ layout"
+    if [ "$skip_cross" -eq 0 ]; then
+      run_cross_target_check "aarch64-linux" "cross_lib64_aarch64_linux.o" "one.zed" "cross_pure.zed" \
+        "zedc-cross" "$clean_work" "$lib64_path" "$clean_home" "$clean_tmp"
+    else
+      run_clean_env "$clean_work" "$lib64_path" "$clean_home" "$clean_tmp" zedc-cross check one.zed >/dev/null
+    fi
+    info "PASS: bare PATH zedc-cross verified under relocated lib64/zed/backends/ layout with zero LD_LIBRARY_PATH"
   fi
 
   info "CLEAN_TARBALL_SMOKE_OK"

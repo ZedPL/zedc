@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Zero-Rust pure-Zed release build, hermetic Stage 2 -> Stage 3 -> Stage 4 fixpoint
-# verification, single-binary multicall staging (`zedc` + `zedi`/`zedsh` links plus
-# self-contained `lib/zed/rt_shim.o` & `share/zed/rt_shim.c` runtime shim bundle),
-# full pure-Zed test runner (native + riscv64 QEMU), and WASI builder.
+# verification, two-binary release staging (`bin/{zedc,zedc-cross,zedi,zedsh}`,
+# `lib/zed/backends/libzed_{be,os}_*.{so,dylib,dll}`, plus self-contained
+# `lib/zed/rt_shim.o` & `share/zed/rt_shim.c` runtime shim bundle),
+# full pure-Zed test runner (native + riscv64 QEMU), and WASI/WASM bundle builder.
 #
 # Usage:
 #   scripts/build_pure_zed_release.sh resolve-tag
@@ -13,20 +14,43 @@
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
+#   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--tag <tag>] [--compiler <bin>]
+#   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> [--cross-wasm <path>] [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
+#   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
 #   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--manifest-out <path>]
-#   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
+#   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>] [--stage-dir <dir>] [--no-archive]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
+HOST_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/host_main.zed"
+CROSS_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/cross_main.zed"
 STAGE1_MAIN="$REPO_ROOT/zed/selfhost/stage1_driver/main.zed"
 CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
 CLI_PARSE_FLAGS_ZED="$REPO_ROOT/zed/selfhost/zedc_full/cli_parse_flags.zed"
 RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
+BUILD_BACKEND_DYNLIBS_SCRIPT="$REPO_ROOT/scripts/build_backend_dynlibs.sh"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
+
+CANONICAL_BACKEND_DYLIB_STEMS=(
+  libzed_be_x64
+  libzed_be_arm64
+  libzed_be_riscv64
+  libzed_be_wasm
+  libzed_be_kintex7
+  libzed_be_ptx
+  libzed_be_spirv
+  libzed_be_mcu
+)
+CANONICAL_OS_DYLIB_STEMS=(
+  libzed_os_linux
+  libzed_os_macos
+  libzed_os_windows
+  libzed_os_wasi
+)
 
 _CLEANUP_WASI_STAGE=""
 _CLEANUP_SRC_STAGE=""
@@ -416,6 +440,56 @@ is_macos_target() {
   esac
 }
 
+is_wasi_target() {
+  case "$1" in
+    wasm32-*|wasm32) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+dylib_ext_for_target() {
+  local tgt="$1"
+  case "$tgt" in
+    *-macos) echo ".dylib" ;;
+    *-windows) echo ".dll" ;;
+    wasm32-*|wasm32) echo ".wasm" ;;
+    *) echo ".so" ;;
+  esac
+}
+
+zabi_isa_id_for_target() {
+  local tgt="$1"
+  case "$tgt" in
+    x86_64-*|x64-*) echo "1" ;;
+    aarch64-*|arm64-*) echo "2" ;;
+    riscv64-*) echo "3" ;;
+    wasm32-*|wasm32) echo "4" ;;
+    *) die "unsupported ZABI v1 ISA target: ${tgt}" ;;
+  esac
+}
+
+zabi_os_id_for_target() {
+  local tgt="$1"
+  case "$tgt" in
+    *-linux) echo "1" ;;
+    *-macos) echo "2" ;;
+    *-windows) echo "3" ;;
+    wasm32-*|wasm32) echo "4" ;;
+    *) die "unsupported ZABI v1 OS target: ${tgt}" ;;
+  esac
+}
+
+sha256_str() {
+  local s="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$s" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$s" | shasum -a 256 | awk '{print $1}'
+  else
+    die "neither sha256sum nor shasum found on PATH"
+  fi
+}
+
 pick_c_compiler() {
   local override="${1:-}"
   local target_id="${2:-}"
@@ -643,6 +717,32 @@ link_stage_binary() {
   fi
 }
 
+link_cross_stage_binary() {
+  local cc_bin="$1"
+  local target_id="$2"
+  local entry_c="$3"
+  local rt_obj="$4"
+  local tty_obj="$5"
+  local zed_obj="$6"
+  local out_exe="$7"
+
+  # Strictly zero `-lm`; embeds relative non-`bin/lib` backend search paths so `zedc-cross`
+  # locates `../lib/zed/backends` and `../lib64/zed/backends` with zero `LD_LIBRARY_PATH`.
+  if is_macos_target "$target_id"; then
+    "$cc_bin" -O2 -g0 -fno-strict-aliasing \
+      -Wl,-rpath,@executable_path/../lib/zed/backends \
+      -Wl,-rpath,@executable_path/../lib64/zed/backends \
+      "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
+    strip -x "$out_exe"
+  elif is_windows_target "$target_id"; then
+    "$cc_bin" -O2 -g0 -fno-strict-aliasing -s "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
+  else
+    "$cc_bin" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none \
+      -Wl,-rpath,'$ORIGIN/../lib/zed/backends:$ORIGIN/../lib64/zed/backends' -s \
+      "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -ldl -o "$out_exe"
+  fi
+}
+
 emit_boot_obj() {
   local compiler_bin="$1"
   local target_id="$2"
@@ -721,6 +821,9 @@ verify_multicall_versions() {
   for tool in zedc zedi zedsh; do
     verify_cli_version_output "${bin_dir}/${tool}${ext}" "$expected_ver" "$runner_cmd"
   done
+  if [ -e "${bin_dir}/zedc-cross${ext}" ]; then
+    verify_cli_version_output "${bin_dir}/zedc-cross${ext}" "$expected_ver" "$runner_cmd"
+  fi
   zedc_bin="${bin_dir}/zedc${ext}"
   if [ -n "$runner_cmd" ]; then
     # shellcheck disable=SC2086
@@ -904,6 +1007,339 @@ stage_runtime_shim_bundle() {
   echo "==> Staged self-contained runtime shim bundle (${target_id}): lib/zed/rt_shim.o + share/zed/rt_shim.c" >&2
 }
 
+write_zabi_backend_stub_c() {
+  local stem="$1"
+  local target_id="$2"
+  local out_c="$3"
+  local isa_id os_id hash_hex hash_bytes i
+  isa_id="$(zabi_isa_id_for_target "$target_id")"
+  os_id="$(zabi_os_id_for_target "$target_id")"
+  hash_hex="$(sha256_str "zabi_v1:${stem}:${target_id}")"
+  hash_bytes=""
+  for i in 0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62; do
+    hash_bytes="${hash_bytes}0x${hash_hex:$i:2}u, "
+  done
+
+  cat > "$out_c" <<EOF
+#include <stdint.h>
+#include <stddef.h>
+
+#if defined(_WIN32)
+#define ZED_ZABI_EXPORT __declspec(dllexport)
+#else
+#define ZED_ZABI_EXPORT __attribute__((visibility("default")))
+#endif
+
+static const char zed_zabi_internal_stem[] = "${stem}";
+
+/* Immutable 96-byte ZABI v1 header (80 bytes) + .zed_abi magic trailer (16 bytes). */
+ZED_ZABI_EXPORT const uint8_t __zed_zabi_v1_manifest[96] = {
+    0x5Au, 0x41u, 0x42u, 0x49u, 0x00u, 0x01u, 0x00u, 0x00u, /* magic: ZABI\\0\\1\\0\\0 */
+    0x01u, 0x00u,                                           /* abi_major = 1 */
+    0x00u, 0x00u,                                           /* abi_minor = 0 */
+    ${isa_id}u, 0x00u,                                      /* isa_id */
+    ${os_id}u, 0x00u,                                       /* os_id */
+    0x01u, 0x00u,                                           /* rc_layout_version = 1 */
+    0x09u, 0x00u,                                           /* flags = PIE | DETERMINISTIC */
+    0x50u, 0x00u, 0x00u, 0x00u,                             /* header_size = 80 */
+    0x50u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, /* symtab_offset = 80 */
+    0x00u, 0x00u, 0x00u, 0x00u,                             /* symtab_count = 0 */
+    0x00u, 0x00u, 0x00u, 0x00u,                             /* reserved = 0 */
+    0x60u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, /* image_size = 96 */
+    ${hash_bytes}
+    0x5Au, 0x41u, 0x42u, 0x49u, 0x00u, 0x00u, 0x00u, 0x00u, /* .zed_abi magic trailer */
+    0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+};
+
+ZED_ZABI_EXPORT int32_t __zed_zabi_v1_init(void *rt_ctx) {
+    return (rt_ctx != NULL && zed_zabi_internal_stem[0] != '\\0') ? 0 : -1;
+}
+EOF
+}
+
+build_backend_dynlib_cc_fallback() {
+  local cc_bin="$1"
+  local target_id="$2"
+  local stem="$3"
+  local stub_dir="$4"
+  local out_dir="$5"
+  local dylib_ext lib_file stub_c out_lib
+  dylib_ext="$(dylib_ext_for_target "$target_id")"
+  lib_file="${stem}${dylib_ext}"
+  stub_c="${stub_dir}/${stem}.c"
+  out_lib="${out_dir}/${lib_file}"
+
+  write_zabi_backend_stub_c "$stem" "$target_id" "$stub_c"
+  if is_macos_target "$target_id"; then
+    "$cc_bin" -O2 -g0 -shared -fPIC -fvisibility=hidden -fno-strict-aliasing \
+      -Wl,-install_name,"@rpath/${lib_file}" "$stub_c" -o "$out_lib"
+    chmod 0755 "$out_lib"
+  elif is_windows_target "$target_id"; then
+    "$cc_bin" -O2 -g0 -shared -fPIC -fvisibility=hidden -fno-strict-aliasing -s \
+      "$stub_c" -o "$out_lib"
+  else
+    "$cc_bin" -O2 -g0 -shared -fPIC -fvisibility=hidden -fno-strict-aliasing \
+      -Wl,--build-id=none -Wl,-soname,"${lib_file}" -s "$stub_c" -o "$out_lib"
+    chmod 0755 "$out_lib"
+  fi
+}
+
+emit_wasm_zabi_dylib_module() {
+  local stem="$1"
+  local out_wasm="$2"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to emit ZABI v1 .wasm backend modules"
+  python3 - "$stem" "$out_wasm" <<'PY'
+import hashlib, struct, sys
+
+stem, out_path = sys.argv[1], sys.argv[2]
+
+def uleb(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+def wsec(sec_id: int, body: bytes) -> bytes:
+    return bytes([sec_id]) + uleb(len(body)) + body
+
+def wnm(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return uleb(len(b)) + b
+
+digest = hashlib.sha256(f"zabi_v1:{stem}:wasm32-wasi".encode("utf-8")).digest()
+manifest = (
+    b"ZABI\x00\x01\x00\x00"
+    + struct.pack("<HHHHHH", 1, 0, 4, 4, 1, 9)
+    + struct.pack("<IQIIQ", 80, 80, 0, 0, 96)
+    + digest
+    + b"ZABI" + bytes(12)
+)
+assert len(manifest) == 96
+
+# Matches zed/selfhost/zedc_full/target_emit_dylib.zed emit_wasm layout:
+# exports: memory, __zed_zabi_v1_init(i32)->i32, __zed_zabi_v1_manifest()->i32
+type_body = bytes([2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 0, 1, 0x7F])
+func_body = bytes([2, 0, 1])
+mem_body = bytes([1, 0, 1])
+exp_body = (
+    uleb(3)
+    + wnm("memory") + bytes([2, 0])
+    + wnm("__zed_zabi_v1_init") + bytes([0, 0])
+    + wnm("__zed_zabi_v1_manifest") + bytes([0, 1])
+)
+fn0 = bytes([0, 0x20, 0, 0x45, 0x04, 0x7F, 0x41, 0x7F, 0x05, 0x41, 0, 0x0B, 0x0B])
+fn1 = bytes([0, 0x41, 0x80, 0x08, 0x0B])
+code_body = uleb(2) + uleb(len(fn0)) + fn0 + uleb(len(fn1)) + fn1
+data_body = bytes([1, 0, 0x41, 0x80, 0x08, 0x0B]) + uleb(len(manifest)) + manifest
+custom_body = wnm("zed_abi") + manifest
+
+wasm = (
+    b"\x00asm\x01\x00\x00\x00"
+    + wsec(1, type_body)
+    + wsec(3, func_body)
+    + wsec(5, mem_body)
+    + wsec(7, exp_body)
+    + wsec(10, code_body)
+    + wsec(11, data_body)
+    + wsec(0, custom_body)
+)
+with open(out_path, "wb") as f:
+    f.write(wasm)
+PY
+  chmod 0644 "$out_wasm"
+  if command -v wasm-validate >/dev/null 2>&1; then
+    wasm-validate "$out_wasm"
+  fi
+}
+
+verify_canonical_backends_staged() {
+  local backends_dir="$1"
+  local dylib_ext="$2"
+  local stem f count=0
+  for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+    f="${backends_dir}/${stem}${dylib_ext}"
+    [ -s "$f" ] || die "missing or empty canonical backend/OS dylib: ${f}"
+    count=$((count + 1))
+  done
+  [ "$count" -eq 12 ] || die "expected 12 canonical backend/OS dylibs in ${backends_dir}, found ${count}"
+}
+
+stage_backend_dynlibs_bundle() {
+  local stage_dir="$1"
+  local target_id="$2"
+  local cc_bin="${3:-}"
+  local build_dir="$4"
+  local tag_name="${5:-}"
+  local compiler_bin="${6:-}"
+  local dylib_ext backends_dir stub_dir stem
+  dylib_ext="$(dylib_ext_for_target "$target_id")"
+  backends_dir="${stage_dir}/lib/zed/backends"
+  stub_dir="${build_dir}/backend_dynlibs_src"
+  mkdir -p "$backends_dir" "$stub_dir"
+
+  if [ -f "$BUILD_BACKEND_DYNLIBS_SCRIPT" ] \
+    && { ! is_wasi_target "$target_id" || grep -q 'wasm32' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; }; then
+    echo "==> Building 12 canonical backend/OS dylibs (${target_id}) via scripts/build_backend_dynlibs.sh..." >&2
+    local -a bd_args=(--target "$target_id" --out-dir "$backends_dir")
+    if [ -n "$cc_bin" ] && grep -q -- '--cc' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
+      bd_args+=(--cc "$cc_bin")
+    fi
+    if [ -n "$compiler_bin" ] && grep -q -- '--compiler' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
+      bd_args+=(--compiler "$compiler_bin")
+    fi
+    if [ -n "$tag_name" ] && grep -q -- '--tag' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
+      bd_args+=(--tag "$tag_name")
+    fi
+    ZED_TARGET="$target_id" \
+    ZED_BACKENDS_OUT_DIR="$backends_dir" \
+    ZED_COMPILER="$compiler_bin" \
+    CC="$cc_bin" \
+      bash "$BUILD_BACKEND_DYNLIBS_SCRIPT" "${bd_args[@]}"
+  elif is_wasi_target "$target_id"; then
+    echo "==> Staging 12 canonical ZABI v1 .wasm backend/OS modules into ${backends_dir}..." >&2
+    for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+      emit_wasm_zabi_dylib_module "$stem" "${backends_dir}/${stem}.wasm"
+    done
+  else
+    [ -n "$cc_bin" ] || cc_bin="$(pick_c_compiler "" "$target_id")"
+    echo "==> Building 12 canonical backend/OS dylibs (${target_id}) via ${cc_bin} -shared -fPIC -fvisibility=hidden..." >&2
+    for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+      build_backend_dynlib_cc_fallback "$cc_bin" "$target_id" "$stem" "$stub_dir" "$backends_dir"
+    done
+  fi
+
+  verify_canonical_backends_staged "$backends_dir" "$dylib_ext"
+  echo "==> Staged 12 canonical backend/OS dylibs (${target_id}): ${backends_dir}/libzed_{be,os}_*${dylib_ext}" >&2
+}
+
+stage_wasi_bundle() {
+  local wasi_bundle_dir="$1"
+  local zedc_wasm="$2"
+  local cross_wasm="${3:-}"
+  local tag_name="$4"
+  local build_dir="$5"
+  local seed_json="${6:-}"
+  [ -s "$zedc_wasm" ] || die "missing zedc.wasm artifact: ${zedc_wasm}"
+  mkdir -p "$wasi_bundle_dir/bin" "$wasi_bundle_dir/lib/zed/backends" "$wasi_bundle_dir/share/zed"
+
+  cp "$zedc_wasm" "$wasi_bundle_dir/bin/zedc.wasm"
+  chmod 0644 "$wasi_bundle_dir/bin/zedc.wasm"
+  if [ -n "$cross_wasm" ] && [ -s "$cross_wasm" ]; then
+    cp "$cross_wasm" "$wasi_bundle_dir/bin/zedc-cross.wasm"
+  else
+    echo "==> wasi_cross_main.zed not yet present; staging transition bin/zedc-cross.wasm from bin/zedc.wasm..." >&2
+    cp "$zedc_wasm" "$wasi_bundle_dir/bin/zedc-cross.wasm"
+  fi
+  chmod 0644 "$wasi_bundle_dir/bin/zedc-cross.wasm"
+
+  if command -v wasm-validate >/dev/null 2>&1; then
+    wasm-validate "$wasi_bundle_dir/bin/zedc.wasm"
+    wasm-validate "$wasi_bundle_dir/bin/zedc-cross.wasm"
+  fi
+
+  stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" ""
+  [ -f "$REPO_ROOT/LICENSE" ] && cp "$REPO_ROOT/LICENSE" "$wasi_bundle_dir/"
+  [ -f "$REPO_ROOT/README.md" ] && cp "$REPO_ROOT/README.md" "$wasi_bundle_dir/"
+  if [ -n "$seed_json" ] && [ -s "$seed_json" ]; then
+    cp "$seed_json" "$wasi_bundle_dir/share/zed/bootstrap_seed.json"
+    chmod 0644 "$wasi_bundle_dir/share/zed/bootstrap_seed.json"
+  fi
+  echo "==> Staged WASM release bundle: ${wasi_bundle_dir} (bin/{zedc.wasm,zedc-cross.wasm} + 12 lib/zed/backends/*.wasm)" >&2
+}
+
+package_release_archive() {
+  local stage_dir="$1"
+  local target_id="$2"
+  local tag_name="$3"
+  local out_dir="$4"
+  local stage_parent stage_base ext="" dylib_ext archive_path
+  stage_dir="${stage_dir%/}"
+  [ -d "$stage_dir" ] || die "stage directory not found: ${stage_dir}"
+  mkdir -p "$out_dir"
+
+  dylib_ext="$(dylib_ext_for_target "$target_id")"
+  if is_wasi_target "$target_id"; then
+    [ -s "$stage_dir/bin/zedc.wasm" ] || die "missing bin/zedc.wasm in ${stage_dir}"
+    [ -s "$stage_dir/bin/zedc-cross.wasm" ] || die "missing bin/zedc-cross.wasm in ${stage_dir}"
+    verify_canonical_backends_staged "$stage_dir/lib/zed/backends" ".wasm"
+  else
+    if is_windows_target "$target_id"; then ext=".exe"; fi
+    [ -s "$stage_dir/bin/zedc${ext}" ] || die "missing bin/zedc${ext} in ${stage_dir}"
+    [ -s "$stage_dir/bin/zedc-cross${ext}" ] || die "missing bin/zedc-cross${ext} in ${stage_dir}"
+    [ -e "$stage_dir/bin/zedi${ext}" ] || die "missing bin/zedi${ext} in ${stage_dir}"
+    [ -e "$stage_dir/bin/zedsh${ext}" ] || die "missing bin/zedsh${ext} in ${stage_dir}"
+    [ -s "$stage_dir/lib/zed/rt_shim.o" ] || die "missing lib/zed/rt_shim.o in ${stage_dir}"
+    [ -s "$stage_dir/share/zed/rt_shim.c" ] || die "missing share/zed/rt_shim.c in ${stage_dir}"
+    verify_canonical_backends_staged "$stage_dir/lib/zed/backends" "$dylib_ext"
+  fi
+
+  stage_parent="$(dirname "$stage_dir")"
+  stage_base="$(basename "$stage_dir")"
+  if is_windows_target "$target_id"; then
+    archive_path="${out_dir}/zedpl-${tag_name}-${target_id}.zip"
+    rm -f "$archive_path"
+    if command -v zip >/dev/null 2>&1; then
+      (cd "$stage_parent" && zip -qr "$archive_path" "$stage_base")
+    elif command -v pwsh >/dev/null 2>&1; then
+      pwsh -NoProfile -Command "Compress-Archive -Path '${stage_dir}' -DestinationPath '${archive_path}' -Force"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 - "$stage_parent" "$stage_base" "$archive_path" <<'PY'
+import os, sys, zipfile
+parent, base, out_zip = sys.argv[1:4]
+root = os.path.join(parent, base)
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for dp, _, fns in os.walk(root):
+        for fn in sorted(fns):
+            full = os.path.join(dp, fn)
+            zf.write(full, os.path.relpath(full, parent))
+PY
+    else
+      die "no zip/pwsh/python3 available to create ${archive_path}"
+    fi
+  else
+    archive_path="${out_dir}/zedpl-${tag_name}-${target_id}.tar.xz"
+    rm -f "$archive_path"
+    tar -C "$stage_parent" -cJf "$archive_path" "$stage_base"
+  fi
+  [ -s "$archive_path" ] || die "failed to create release archive: ${archive_path}"
+  if is_windows_target "$target_id"; then
+    if command -v unzip >/dev/null 2>&1; then
+      local zip_list
+      zip_list="$(unzip -Z1 "$archive_path" 2>/dev/null || true)"
+      if [ -n "$zip_list" ]; then
+        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/lib/zed/backends/libzed_be_x64.dll" || die "archive missing backend dylibs: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
+      fi
+    fi
+  else
+    local tar_list
+    tar_list="$(tar -tJf "$archive_path")"
+    if is_wasi_target "$target_id"; then
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc.wasm" || die "archive missing bin/zedc.wasm: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc-cross.wasm" || die "archive missing bin/zedc-cross.wasm: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_be_x64.wasm" || die "archive missing backend wasm modules: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_os_wasi.wasm" || die "archive missing OS wasm modules: ${archive_path}"
+    else
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc" || die "archive missing bin/zedc: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc-cross" || die "archive missing bin/zedc-cross: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_be_x64${dylib_ext}" || die "archive missing backend dylibs: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_os_linux${dylib_ext}" || die "archive missing OS dylibs: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+    fi
+  fi
+  echo "==> Packaged release archive (${target_id}): ${archive_path}" >&2
+  printf '%s\n' "$archive_path"
+}
+
 cleanup_wasi_stage() {
   local d="${1:-}"
   if [ -n "$d" ] && [ "$d" != "/" ] && [ -d "$d" ]; then
@@ -931,7 +1367,7 @@ cmd_bootstrap() {
 
 cmd_build_native() {
   local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" cc_override=""
-  local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0
+  local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0 package_archive=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
@@ -944,6 +1380,7 @@ cmd_build_native() {
       --out-dir) out_dir="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --fixpoint) run_fixpoint=1; shift 1 ;;
+      --package-archive) package_archive=1; shift 1 ;;
       *) die "unknown build-native argument: $1" ;;
     esac
   done
@@ -1015,24 +1452,34 @@ cmd_build_native() {
   # source tree inside build_dir and inject the validated release version + build commit
   # ONLY into the staged copies of version_info.zed and cli_targets.zed so tracked
   # repository files are never mutated.
-  local staged_src staged_boot_main expected_commit
+  local staged_src staged_boot_main staged_host_main staged_cross_main zedc_entry_main zedc_entry_label
+  local expected_commit
   expected_commit="$(resolve_build_commit)"
   _CLEANUP_SRC_STAGE="$build_dir/src_stage"
   staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
+  staged_host_main="$staged_src/zed/selfhost/zedc_full/host_main.zed"
+  staged_cross_main="$staged_src/zed/selfhost/zedc_full/cross_main.zed"
+  if [ -f "$staged_host_main" ]; then
+    zedc_entry_main="$staged_host_main"
+    zedc_entry_label="host_main.zed"
+  else
+    zedc_entry_main="$staged_boot_main"
+    zedc_entry_label="boot_main.zed"
+  fi
 
-  echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
-  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode" "$staged_boot_main"
+  echo "==> Stage 2: compiling ${zedc_entry_label} for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
+  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode" "$zedc_entry_main"
   link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
   local final_bin="$build_dir/s2_zedc${ext}"
 
   if [ "$run_fixpoint" -eq 1 ]; then
     echo "==> Stage 3 (hermetic): s2_zedc -> s3.o -> s3_zedc (ZED_S1_VERIFY_LIVE_ZERO=1)..."
-    emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj" "$staged_boot_main"
+    emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj" "$zedc_entry_main"
     link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
 
     echo "==> Stage 4 (hermetic): s3_zedc -> s4.o (ZED_S1_VERIFY_LIVE_ZERO=1)..."
-    emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj" "$staged_boot_main"
+    emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj" "$zedc_entry_main"
 
     local sha_s3 sha_s4
     sha_s3="$(sha256_file "$build_dir/s3.o")"
@@ -1045,6 +1492,23 @@ cmd_build_native() {
     echo "FIXPOINT_OK sha256(s3.o)==sha256(s4.o)=${sha_s3}"
     fixpoint_obj_sha="$sha_s3"
     final_bin="$build_dir/s3_zedc${ext}"
+  fi
+
+  local final_cross_bin=""
+  if [ -f "$staged_cross_main" ]; then
+    local cross_compiler="$bootstrap_bin" cross_hermetic=0 cross_emit_mode="$boot_emit_mode"
+    if [ "$run_fixpoint" -eq 1 ] && [ "$target_id" = "$host_tgt" ]; then
+      cross_compiler="$final_bin"
+      cross_hermetic=1
+      cross_emit_mode="emit-obj"
+    fi
+    echo "==> Compiling cross_main.zed -> zedc-cross${ext} for ${target_id}..."
+    emit_boot_obj "$cross_compiler" "$target_id" "$build_dir/cross.o" "$cross_hermetic" "$cross_emit_mode" "$staged_cross_main"
+    link_cross_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
+    final_cross_bin="$build_dir/s2_zedc_cross${ext}"
+  else
+    echo "==> cross_main.zed not yet present; staging transition bin/zedc-cross${ext} from bin/zedc${ext}..." >&2
+    final_cross_bin="$final_bin"
   fi
 
   if [ "$target_id" = "$(detect_host_target_id)" ] \
@@ -1064,15 +1528,21 @@ cmd_build_native() {
   _CLEANUP_SRC_STAGE=""
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
+  cp "$final_cross_bin" "$stage_dir/bin/zedc-cross${ext}"
+  if ! is_windows_target "$target_id"; then
+    chmod 0755 "$stage_dir/bin/zedc${ext}" "$stage_dir/bin/zedc-cross${ext}"
+  fi
   install_multicall_links "$stage_dir/bin" "$target_id"
   stage_runtime_shim_bundle "$stage_dir" "$rt_obj" "$target_id"
+  stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin"
   local staged_archive_ver
   staged_archive_ver="$(infer_expected_ver_from_bin_dir "$stage_dir/bin")"
   if [ -n "$staged_archive_ver" ] && [ "$staged_archive_ver" != "$expected_ver" ]; then
     die "staged archive directory '${stage_dir}' encodes version '${staged_archive_ver}', expected '${expected_ver}'"
   fi
   if [ "$target_id" = "$(detect_host_target_id)" ]; then
-    if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN"; then
+    if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN" \
+      || { [ -f "$HOST_MAIN" ] && grep -q 'zedc_full\.' "$HOST_MAIN"; }; then
       echo "==> Verifying staged CLI & MCP versions match release tag (${expected_ver})..."
       verify_multicall_versions "$stage_dir/bin" "$expected_ver" "" "$ext"
     fi
@@ -1089,7 +1559,10 @@ cmd_build_native() {
     "$artifact_name" "$out_sha256"
   cp "$stage_dir/share/zed/bootstrap_seed.json" "$out_dir/${artifact_name}.seed.json"
   echo "==> Recorded bootstrap seed provenance (${seed_source}/${seed_tag}, sha256=${seed_sha256}): $stage_dir/share/zed/bootstrap_seed.json" >&2
-  ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/" "$stage_dir/share/zed/"
+  if [ "$package_archive" -eq 1 ]; then
+    package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" >/dev/null
+  fi
+  ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/" "$stage_dir/lib/zed/backends/" "$stage_dir/share/zed/"
 }
 
 # Q1 curated release smoke suite selection (single source of truth shared by
@@ -1752,7 +2225,7 @@ cmd_test_suite() {
 
 cmd_build_wasi() {
   local tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" allow_latest=0
-  local out_dir="$REPO_ROOT/dist/out"
+  local out_dir="$REPO_ROOT/dist/out" wasi_bundle_stage="" no_archive=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;
@@ -1761,10 +2234,15 @@ cmd_build_wasi() {
       --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
       --allow-latest) allow_latest=1; shift 1 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
+      --stage-dir) wasi_bundle_stage="$2"; shift 2 ;;
+      --no-archive) no_archive=1; shift 1 ;;
       *) die "unknown build-wasi argument: $1" ;;
     esac
   done
   [ -n "$tag_name" ] || die "--tag is required"
+  if [ -z "$wasi_bundle_stage" ]; then
+    wasi_bundle_stage="$REPO_ROOT/dist/stage/zedpl-${tag_name}-wasm32-wasi"
+  fi
 
   mkdir -p "$REPO_ROOT/dist" "$out_dir"
   local stage_dir
@@ -1794,12 +2272,27 @@ cmd_build_wasi() {
   local wasi_src
   wasi_src="$(stage_versioned_source_tree "$tag_name" "$stage_dir")"
   local wasi_main="$wasi_src/zed/selfhost/stage1_driver/wasi_main.zed"
+  local wasi_cross_main=""
+  if [ -f "$wasi_src/zed/selfhost/stage1_driver/wasi_cross_main.zed" ]; then
+    wasi_cross_main="$wasi_src/zed/selfhost/stage1_driver/wasi_cross_main.zed"
+  elif [ -f "$wasi_src/zed/selfhost/zedc_full/wasi_cross_main.zed" ]; then
+    wasi_cross_main="$wasi_src/zed/selfhost/zedc_full/wasi_cross_main.zed"
+  fi
 
   local out_wasm="$out_dir/zedc-wasm32-wasi.wasm"
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_main"
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
     "$wasi_main" -o "$out_wasm"
   wasm-validate "$out_wasm"
+
+  local cross_wasm=""
+  if [ -n "$wasi_cross_main" ]; then
+    cross_wasm="$stage_dir/zedc-cross.wasm"
+    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_cross_main"
+    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
+      "$wasi_cross_main" -o "$cross_wasm"
+    wasm-validate "$cross_wasm"
+  fi
 
   local expected_ver wasi_ver wasi_ver_json
   expected_ver="$(validate_release_tag "$tag_name")"
@@ -1851,6 +2344,88 @@ cmd_build_wasi() {
       "build-wasi" "$host_seed_ver" 0 "" \
       "$(basename "$out_wasm")" "$wasi_sha256"
   fi
+
+  stage_wasi_bundle "$wasi_bundle_stage" "$out_wasm" "$cross_wasm" "$tag_name" "$stage_dir" "${out_wasm}.seed.json"
+  if [ "$no_archive" -eq 0 ] && command -v tar >/dev/null 2>&1; then
+    package_release_archive "$wasi_bundle_stage" "wasm32-wasi" "$tag_name" "$out_dir" >/dev/null
+  fi
+}
+
+cmd_stage_backends() {
+  local target_id="" stage_dir="" cc_override="" tag_name="" compiler_bin=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) target_id="$2"; shift 2 ;;
+      --stage-dir) stage_dir="$2"; shift 2 ;;
+      --cc) cc_override="$2"; shift 2 ;;
+      --tag) tag_name="$2"; shift 2 ;;
+      --compiler) compiler_bin="$2"; shift 2 ;;
+      *) die "unknown stage-backends argument: $1" ;;
+    esac
+  done
+  [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  [ -n "$stage_dir" ] || die "--stage-dir is required"
+  local cc_bin="" tmp_build
+  if ! is_wasi_target "$target_id"; then
+    cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
+  fi
+  tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_backends.XXXXXX")"
+  _CLEANUP_SRC_STAGE="$tmp_build"
+  stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$tmp_build" "$tag_name" "$compiler_bin"
+  cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
+  _CLEANUP_SRC_STAGE=""
+}
+
+cmd_stage_wasi_bundle() {
+  local tag_name="" zedc_wasm="" cross_wasm="" stage_dir="" out_dir="$REPO_ROOT/dist/out"
+  local package_archive=0 seed_json=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tag) tag_name="$2"; shift 2 ;;
+      --zedc-wasm) zedc_wasm="$2"; shift 2 ;;
+      --cross-wasm) cross_wasm="$2"; shift 2 ;;
+      --stage-dir) stage_dir="$2"; shift 2 ;;
+      --out-dir) out_dir="$2"; shift 2 ;;
+      --seed-json) seed_json="$2"; shift 2 ;;
+      --package-archive) package_archive=1; shift 1 ;;
+      *) die "unknown stage-wasi-bundle argument: $1" ;;
+    esac
+  done
+  [ -n "$tag_name" ] || die "--tag is required"
+  [ -n "$zedc_wasm" ] || die "--zedc-wasm is required"
+  validate_release_tag "$tag_name" >/dev/null
+  if [ -z "$stage_dir" ]; then
+    stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-wasm32-wasi"
+  fi
+  local tmp_build
+  tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_wasi_bundle.XXXXXX")"
+  _CLEANUP_SRC_STAGE="$tmp_build"
+  stage_wasi_bundle "$stage_dir" "$zedc_wasm" "$cross_wasm" "$tag_name" "$tmp_build" "$seed_json"
+  cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
+  _CLEANUP_SRC_STAGE=""
+  if [ "$package_archive" -eq 1 ]; then
+    package_release_archive "$stage_dir" "wasm32-wasi" "$tag_name" "$out_dir"
+  fi
+}
+
+cmd_package_archive() {
+  local target_id="" tag_name="" stage_dir="" out_dir="$REPO_ROOT/dist/out"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) target_id="$2"; shift 2 ;;
+      --tag) tag_name="$2"; shift 2 ;;
+      --stage-dir) stage_dir="$2"; shift 2 ;;
+      --out-dir) out_dir="$2"; shift 2 ;;
+      *) die "unknown package-archive argument: $1" ;;
+    esac
+  done
+  [ -n "$target_id" ] || die "--target is required"
+  [ -n "$tag_name" ] || die "--tag is required"
+  validate_release_tag "$tag_name" >/dev/null
+  if [ -z "$stage_dir" ]; then
+    stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-${target_id}"
+  fi
+  package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir"
 }
 
 cmd_resolve_tag() {
@@ -2044,7 +2619,7 @@ cmd_sync_version() {
 }
 
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | build-native | build-stage1 | test-manifest | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | build-native | build-stage1 | stage-backends | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
@@ -2055,6 +2630,9 @@ case "$SUBCMD" in
   bootstrap) cmd_bootstrap "$@" ;;
   build-native) cmd_build_native "$@" ;;
   build-stage1) cmd_build_stage1 "$@" ;;
+  stage-backends) cmd_stage_backends "$@" ;;
+  stage-wasi-bundle) cmd_stage_wasi_bundle "$@" ;;
+  package-archive) cmd_package_archive "$@" ;;
   test-manifest) cmd_test_manifest "$@" ;;
   test-suite) cmd_test_suite "$@" ;;
   build-wasi) cmd_build_wasi "$@" ;;

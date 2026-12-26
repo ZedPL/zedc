@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) fail-closed `--emit=dylib` (`ZABI v1`) shared-library emitter for Linux (`.so`,
+//! `ELF64 ET_DYN`), macOS (`.dylib`, `Mach-O MH_DYLIB`), Windows (`.dll`, `PE32+ DLL`), and Wasm32 (`.wasm`).
+//! Composes `zed/lib/dynlib/zabi_*.zed` for `@export("c")` visibility gating, `__zed_zabi_v1_manifest` +
+//! `__zed_zabi_v1_init(ZedRtContext*)`, W^X RELRO `.zed_got`, and canonical `libzed_{be,os}_*` verification.
+
+PortCaps = [];
+
+import crypto.dynlib.zabi_be_os_split_matrix as mat;
+import crypto.dynlib.zabi_elf_so_emitter_helpers as elf;
+import crypto.dynlib.zabi_elf_so_emitter_helpers.{emit_rw_and_shstrtab, emit_sym64, mk_sec, mk_seg};
+import crypto.dynlib.zabi_header_v1_helpers as hdr;
+import crypto.dynlib.zabi_macho_dylib_emitter_helpers as mac;
+import crypto.dynlib.zabi_macho_dylib_emitter_helpers.{push_dylib_hdr_and_segs};
+import crypto.dynlib.zabi_pe_dll_emitter_helpers as pe;
+import crypto.dynlib.zabi_pe_dll_emitter_helpers.{pe_encode_opt_header, pe_encode_section_header};
+import crypto.dynlib.zabi_type_hash_canon_helpers as typ;
+import crypto.dynlib.zabi_visibility_export as vis;
+import crypto.dynlib.zabi_wx_got_slots as got;
+import sections.{ModuleValidation, validate_core_module};
+import zedc_full.target_emit_wasi_buf.{wasi_encode_uleb_core};
+
+/// Shared-library container format supported by `--emit=dylib`.
+type DylibFormat = #linuxSo | #macosDylib | #windowsDll | #wasmDylib;
+
+/// Target CPU/VM architecture supported by `--emit=dylib`.
+type DylibArch = #x86_64 | #aarch64 | #riscv64 | #wasm32;
+
+/// Fail-closed error union returned by `--emit=dylib` planning, gating, emission, and verification.
+type DylibEmitErr = #unsupportedTarget(Utf8String)
+    | #incompatibleArchFormat
+    | #invalidSpec(Utf8String)
+    | #visibilityRejected(vis.VisPlanErr)
+    | #gotRelroFailed(got.GotErr)
+    | #headerBuildFailed
+    | #leakedNonCExport(Utf8String)
+    | #containerVerifyFailed(Utf8String);
+
+/// Input specification for `--emit=dylib`.
+struct DylibEmitSpec {
+    lib_stem: Utf8String,
+    arch: DylibArch,
+    format: DylibFormat,
+    abi_version: int = 1,
+    symbols: [vis.DylibSymbolSpec],
+    code_bytes: [int] = [],
+    data_bytes: [int] = [],
+}
+
+/// Verified immutable `__zed_zabi_v1_manifest` summary.
+struct ZabiManifestSummary {
+    abi_major: int,
+    isa_id: int,
+    os_id: int,
+    rc_layout_version: int,
+    symtab_count: int,
+    typesig_hash: [int],
+    sha256_hex: Utf8String,
+}
+
+/// Emitted and independently verified `ZABI v1` shared-library artifact.
+struct DylibArtifact {
+    lib_stem: Utf8String,
+    filename: Utf8String,
+    bytes: [int],
+    manifest_bytes: [int],
+    manifest: ZabiManifestSummary,
+    c_export_names: [Utf8String],
+    zed_native_names: [Utf8String],
+    got_slot_count: int,
+}
+
+local type EmitRes = #ok(DylibArtifact) | #err(DylibEmitErr);
+
+local r16(b: [int], o: int) -> int = elf.read_u16_le(b, o);
+
+local r32(b: [int], o: int) -> int = elf.read_u32_le(b, o);
+
+local r64(b: [int], o: int) -> int = elf.read_u64_le(b, o);
+
+local ul(n: int) -> [int] = wasi_encode_uleb_core(n);
+
+local ts(n: Utf8String, s: Utf8String, f: int) -> hdr.ZabiTypeSigEntry = hdr.ZabiTypeSigEntry(
+    sym_name: n,
+    sig_canonical: s,
+    type_flags: f,
+);
+
+/// Returns the immutable ZABI v1 manifest export symbol name (`"__zed_zabi_v1_manifest"`).
+zabi_manifest_symbol() -> Utf8String = "__zed_zabi_v1_manifest";
+
+/// Returns the immutable ZABI v1 runtime-context initializer symbol name (`"__zed_zabi_v1_init"`).
+zabi_init_symbol() -> Utf8String = "__zed_zabi_v1_init";
+
+/// Returns the canonical shared-library file extension for [f].
+dylib_file_ext(f: DylibFormat) -> Utf8String = if f == #linuxSo then ".so" else if f
+    == #macosDylib then ".dylib" else if f == #windowsDll then ".dll" else ".wasm";
+
+/// Returns the canonical artifact filename `<stem>.<ext>`.
+dylib_artifact_filename(stem: Utf8String, fmt: DylibFormat) -> Utf8String = stem ++ dylib_file_ext(fmt);
+
+/// Returns all 8 canonical backend compiler dylib stems (`libzed_be_*`).
+canonical_backend_stems() -> [Utf8String] = for i in 0..<8 { mat.backend_dylib_stem(mat.all_isas()[i]) };
+
+/// Returns all 4 canonical OS-intrinsic compiler dylib stems (`libzed_os_{linux,macos,windows,wasi}`).
+canonical_os_stems() -> [Utf8String] = for i in 0..<4 { mat.os_dylib_stem(mat.all_oses()[i]) };
+
+/// Returns all 12 canonical backend + OS compiler dylib stems.
+all_canonical_dylib_stems() -> [Utf8String] = canonical_backend_stems().concat(canonical_os_stems());
+
+/// Returns `true` iff [s] is one of the 12 canonical `libzed_be_*` or `libzed_os_*` stems.
+is_canonical_compiler_dylib_stem(s: Utf8String) -> bool = mat.parse_backend_dylib_stem(s) is mat.TargetIsa
+    || match mat.parse_os_dylib_stem(s) { (o is mat.TargetOs) -> o != #none, _ -> false };
+
+/// Parses a target slug into `(DylibArch, DylibFormat)`, failing closed on unknown targets.
+parse_dylib_target_slug(raw: Utf8String) -> #ok((DylibArch, DylibFormat)) | #err(DylibEmitErr) = match raw {
+    ("x86_64-linux" | "x86_64-unknown-linux-gnu") -> #ok((#x86_64, #linuxSo)),
+    ("aarch64-linux" | "aarch64-unknown-linux-gnu") -> #ok((#aarch64, #linuxSo)),
+    ("riscv64-linux" | "riscv64-unknown-linux-gnu") -> #ok((#riscv64, #linuxSo)),
+    ("x86_64-macos" | "x86_64-apple-darwin") -> #ok((#x86_64, #macosDylib)),
+    ("aarch64-macos" | "aarch64-apple-darwin") -> #ok((#aarch64, #macosDylib)),
+    ("x86_64-windows" | "x86_64-pc-windows-msvc") -> #ok((#x86_64, #windowsDll)),
+    ("aarch64-windows" | "aarch64-pc-windows-msvc") -> #ok((#aarch64, #windowsDll)),
+    ("wasm32-wasi" | "wasm32-wasip1" | "wasm32-unknown-unknown" | "wasm32") -> #ok((#wasm32, #wasmDylib)),
+    _ -> #err(#unsupportedTarget(raw)),
+};
+
+/// Returns minimal valid return-0 machine code for [a] when `code_bytes` is omitted.
+default_stub_code(a: DylibArch) -> [int] = match a {
+    #x86_64 -> [0x31, 0xC0, 0xC3, 0x90],
+    #aarch64 -> [0, 0, 0x80, 0xD2, 0xC0, 3, 0x5F, 0xD6],
+    #riscv64 -> [0x13, 5, 0, 0, 0x67, 0x80, 0, 0],
+    #wasm32 -> [0x41, 0, 0x0B],
+};
+
+/// Fail-closed C-export isolation audit: allows ONLY `__zed_zabi_v1_init`, `__zed_zabi_v1_manifest`, and
+/// validated `@export("c")` symbols from [plan]. Rejects any leaked Zed-native or internal symbol.
+audit_c_export_isolation(plan: vis.VisibilityPlan, names: [Utf8String]) -> #ok | #err(DylibEmitErr) {
+    bad = loop i {
+        initial .b = "";
+        while i < names.len && b == "";
+        n = names[i];
+        if n != zabi_init_symbol() && n != zabi_manifest_symbol() && !vis.is_dlsym_visible(plan, n) {
+            b' = n;
+        };
+    }.b;
+    if bad != "" then #err(#leakedNonCExport(bad)) else #ok
+}
+
+local build_manifest(isa: hdr.ZabiIsa, os: hdr.ZabiOs, pl: vis.VisibilityPlan) -> #ok(
+    ([int], ZabiManifestSummary),
+)
+    | #err(DylibEmitErr) {
+    (cs, zs) = (pl.c_exports, pl.zed_abi_entries);
+    (i_s, m_s) = (zabi_init_symbol(), zabi_manifest_symbol());
+    e0 = [ts(i_s, "(ZedRtContext*) -> i32", 1), ts(m_s, "ZabiManifestV1", 2)];
+    e1 = for i in 0..<cs.len { ts("c:" ++ cs[i].c_symbol, vis.sig_hash_hex(cs[i].sig_hash), 4) };
+    e2 = for i in 0..<zs.len {
+        ts("z:" ++ zs[i].zed_name, zs[i].type_sig ++ "|" ++ vis.sig_hash_hex(zs[i].sig_hash), 8)
+    };
+    dig = hdr.zabi_typesig_hash_entries(e0.concat(e1).concat(e2));
+    if !(dig is [int]) { #err(#headerBuildFailed) } else {
+        bs = vis.emit_zed_abi_section_bytes(pl);
+        raw = for i in 0..<bs.len { bs[i] };
+        ab = mac.pad_to_len(raw, elf.align_up(if raw.len > zs.len * 24 then raw.len else zs.len * 24, 8));
+        h0 = elf.push_u16_le(elf.push_u16_le(hdr.zabi_magic_bytes(), 1), 0);
+        h1 = elf.push_u16_le(elf.push_u16_le(h0, hdr.zabi_isa_to_id(isa)), hdr.zabi_os_to_id(os));
+        h2 = elf.push_u32_le(elf.push_u16_le(elf.push_u16_le(h1, 1), 9), 80);
+        h3 = elf.push_u32_le(elf.push_u64_le(h2, 80), zs.len);
+        mb = elf.push_u64_le(elf.push_u32_le(h3, 0), 80 + ab.len).concat(dig).concat(ab);
+        match verify_zabi_v1_manifest_bytes(mb, isa, os) { #err(e) -> #err(e), #ok(ms) -> #ok((mb, ms)) }
+    }
+}
+
+/// Independently verifies raw immutable `__zed_zabi_v1_manifest` bytes for `(exp_isa, exp_os)`.
+verify_zabi_v1_manifest_bytes(bs: [int], exp_isa: hdr.ZabiIsa, exp_os: hdr.ZabiOs) -> #ok(ZabiManifestSummary)
+    | #err(DylibEmitErr) {
+    (iid, oid) = (r16(bs, 12), r16(bs, 14));
+    (wi, wo) = (hdr.zabi_isa_to_id(exp_isa), hdr.zabi_os_to_id(exp_os));
+    a = [r16(bs, 8), r16(bs, 10), iid, oid, r16(bs, 16), r16(bs, 18)] == [1, 0, wi, wo, 1, 9];
+    b = [r32(bs, 20), r64(bs, 24), r32(bs, 36), r64(bs, 40), r32(bs, 80)] == [80, 80, 0, bs.len, 0x4942415A];
+    if bs.len < 96 || !hdr.zabi_has_magic(bs) || !a || !b { #err(#headerBuildFailed) } else {
+        sh = typ.bytes_to_hex(typ.sha256_bytes(typ.zabi_domain_prefix(1, 1).concat(bs)));
+        th = for i in 0..<32 { elf.gb(bs, 48 + i) };
+        ms = ZabiManifestSummary(
+            abi_major: 1,
+            isa_id: iid,
+            os_id: oid,
+            rc_layout_version: 1,
+            symtab_count: r32(bs, 32),
+            typesig_hash: th,
+            sha256_hex: sh,
+        );
+        #ok(ms)
+    }
+}
+
+local seal_wx_got(a: DylibArch, f: DylibFormat, zs: [vis.ZedAbiEntry], cl: int) -> #ok([int])
+    | #err(DylibEmitErr) {
+    pg = if a == #aarch64 && f == #macosDylib then 16384 else if a == #aarch64 then 65536 else 4096;
+    n = if zs.len > 0 then zs.len else 1;
+    t0 = got.got_table_new(pg * 2, pg, n, pg, if cl > 0 then cl else 4, 0x5A414249);
+    t1 = if t0 is got.GotTable then got.got_begin_relro_init(t0) else t0;
+    lp = loop i {
+        initial .c: got.GotTable | got.GotErr = t1;
+        initial .vs: [int] = [];
+        while i < zs.len && c is got.GotTable;
+        ah = if zs[i].sig_hash.w0 != 0 then zs[i].sig_hash.w0 else 1;
+        va = pg + i * 4;
+        vs*.push(va);
+        r = if c is got.GotTable then got.got_reserve_symbol(c, zs[i].zed_name, ah) else c;
+        c' = if r is got.GotTable then got.got_bind_slot(r, zs[i].zed_name, va, ah) else r;
+    };
+    lk = if lp.c is got.GotTable then got.got_lock_relro(lp.c) else lp.c;
+    if lk is got.GotErr { #err(#gotRelroFailed(lk)) } else if got.got_check_wx_invariants(lk) is got.GotErr {
+        #err(#gotRelroFailed(#wxViolation))
+    } else { #ok(if lp.vs.len > 0 then lp.vs else [pg]) }
+}
+
+local emit_so(sp: DylibEmitSpec, cn: [Utf8String], code: [int], man: [int], gs: [int]) -> #ok([int])
+    | #err(DylibEmitErr) {
+    m = if sp.arch == #x86_64 then 62 else if sp.arch == #aarch64 then 183 else 243;
+    pg = if m == 183 then 65536 else 4096;
+    st = loop i {
+        initial .sb = elf.push_cstr([0], sp.lib_stem ++ ".so");
+        initial .no: [int] = [];
+        while i < cn.len;
+        no*.push(sb.len);
+        sb' = elf.push_cstr(sb, cn[i]);
+    };
+    (df, sl, cl, ml) = (288 + (cn.len + 1) * 24, st.sb.len, code.len, man.len);
+    za = elf.align_up(df + sl, 16);
+    tx = elf.align_up(za + ml, 16);
+    rw = elf.align_up(tx + cl, pg);
+    gt = elf.align_up(rw + 128, 8);
+    re = elf.align_up(gt + gs.len * 8, pg);
+    (so, sz, dl) = (re + sp.data_bytes.len, elf.build_shstrtab().len, sp.data_bytes.len);
+    segs = [
+        mk_seg(1, 5, 0, 0, tx + cl, tx + cl, pg),
+        mk_seg(1, 6, rw, rw, so - rw, so - rw, pg),
+        mk_seg(2, 6, rw, rw, 128, 128, 8),
+        mk_seg(1685382482, 4, rw, rw, re - rw, re - rw, 1),
+    ];
+    secs = [
+        mk_sec(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        mk_sec(1, 1, 11, 2, 288, 288, df - 288, 2, 1, 8, 24),
+        mk_sec(2, 9, 3, 2, df, df, sl, 0, 0, 1, 0),
+        mk_sec(3, 17, 1, 2, za, za, ml, 0, 0, 16, 0),
+        mk_sec(4, 26, 1, 6, tx, tx, cl, 0, 0, 16, 0),
+        mk_sec(5, 32, 6, 3, rw, rw, 128, 2, 0, 8, 16),
+        mk_sec(6, 41, 1, 3, gt, gt, gs.len * 8, 0, 0, 8, 8),
+        mk_sec(7, 50, 1, 3, re, re, dl, 0, 0, 16, 0),
+        mk_sec(8, 56, 8, 3, elf.align_up(so, 16), so, 0, 0, 0, 16, 0),
+        mk_sec(9, 61, 3, 0, 0, so, sz, 0, 0, 1, 0),
+    ];
+    if elf.check_layout_containment_raw(segs, secs) != 0 {
+        #err(#containerVerifyFailed("ELF64 layout"))
+    } else {
+        e0 = elf.emit_ehdr([], m, 64, elf.align_up(so + sz, 8), 4, 10, 9);
+        eh = elf.pad_to(elf.emit_phdrs(e0, segs), 8);
+        ms = zabi_manifest_symbol();
+        b1 = loop i {
+            initial .o = emit_sym64(eh, 0, 0, 0, 0, 0);
+            while i < cn.len;
+            (no, im) = (st.no[i], cn[i] == ms);
+            o' = if im then emit_sym64(o, no, 17, 3, za, ml) else emit_sym64(o, no, 18, 4, tx, cl);
+        }.o;
+        rx = elf.pad_to(elf.pad_to(b1.concat(st.sb), 16).concat(man), 16).concat(code);
+        #ok(elf.emit_shdrs(emit_rw_and_shstrtab(rx, pg, df, 288, sl, 1, gs, sp.data_bytes), secs))
+    }
+}
+
+local emit_macho(sp: DylibEmitSpec, cn: [Utf8String], code: [int], man: [int], gs: [int]) -> #ok([int])
+    | #err(DylibEmitErr) {
+    inm = "@rpath/" ++ sp.lib_stem ++ ".dylib";
+    if !mac.valid_dylib_name(inm) { #err(#invalidSpec(sp.lib_stem)) } else {
+        (pg, c, s) = if sp.arch == #aarch64 then (16384, 0x0100000C, 0) else (4096, 0x01000007, 3);
+        gbs = pe.pe_push_zeros([], gs.len * 8);
+        lbs = loop i {
+            initial .o: [int] = [];
+            while i < cn.len;
+            o' = elf.push_cstr(o, "_" ++ cn[i]);
+        }.o;
+        sc = 456 + mac.dylib_cmd_size(inm);
+        (to, cl, gl, ml, ll) = (elf.align_up(32 + sc, 16), code.len, gbs.len, man.len, lbs.len);
+        tv = elf.align_up(to + cl, pg);
+        ao = elf.align_up(tv + gl, 8);
+        dv = elf.align_up(ao - tv + ml, pg);
+        (lf, lv) = (tv + dv, elf.align_up(if ll > 0 then ll else 1, pg));
+        h0 = push_dylib_hdr_and_segs(c, s, 4, sc, 0, tv, to, cl, tv, dv, tv, tv, gl, ao, ml, lf, lv, lf, ll);
+        v = mac.pack_ver_u32(0, 9, 1);
+        b1 = mac.pad_to_len(mac.push_dylib_cmd(h0, 0x0D, 1, inm, v, v), to).concat(code);
+        b2 = mac.pad_to_len(mac.pad_to_len(b1, tv).concat(gbs), ao).concat(man);
+        #ok(mac.pad_to_len(b2, lf).concat(lbs))
+    }
+}
+
+local emit_dll(sp: DylibEmitSpec, cn: [Utf8String], code: [int], man: [int], gs: [int]) -> #ok([int])
+    | #err(DylibEmitErr) {
+    (dn, m) = (sp.lib_stem ++ ".dll", if sp.arch == #aarch64 then 0xAA64 else 0x8664);
+    (ms, ini) = (zabi_manifest_symbol(), zabi_init_symbol());
+    k = loop i {
+        initial .p = 2;
+        while i < cn.len;
+        if i >= 2 && hdr.zabi_str_cmp_lex(cn[i], ini) < 0 {
+            p' = i + 1;
+        };
+    }.p;
+    srt = for i in 2..<k { cn[i] }.concat([ini, ms]).concat(for i in k..<cn.len { cn[i] });
+    (txr, rr) = (pe.pe_pad_to(code, 512), pe.pe_align_up(4096 + code.len, 4096));
+    sbl = loop i {
+        initial .s = dn.byte_len + 1;
+        while i < srt.len;
+        s' = s + srt[i].byte_len + 1;
+    }.s;
+    rdv = pe.pe_align_up(40 + srt.len * 10, 2) + sbl;
+    abr = pe.pe_align_up(rr + rdv, 4096);
+    offs = for i in 0..<srt.len { if srt[i] == ms then abr - 4096 else 0 };
+    eb = pe.pe_encode_export_table(dn, 4096, rr, srt, offs);
+    (rdraw, abraw, gtv) = (pe.pe_pad_to(eb.bytes, 512), pe.pe_pad_to(man, 512), gs.len * 8);
+    (gtr, gtraw) = (pe.pe_align_up(abr + man.len, 4096), pe.pe_pad_to(pe.pe_push_zeros([], gtv), 512));
+    h0 = pe.pe_encode_coff_header(pe.pe_encode_dos_header(), m, 4, 0x2022);
+    (iz, tl) = (rdraw.len + abraw.len + gtraw.len, txr.len);
+    (si, el) = (pe.pe_align_up(gtr + gtv, 4096), eb.bytes.len);
+    h1 = pe_encode_opt_header(h0, m, tl, iz, 4096, 4096, 6442450944, 4096, 512, si, 1024, rr, el, 0, 0, 0, 0);
+    (ro, ao, go) = (1024 + tl, 1024 + tl + rdraw.len, 1024 + tl + rdraw.len + abraw.len);
+    h2 = pe_encode_section_header(h1, ".text", code.len, 4096, tl, 1024, 0x60000020);
+    h3 = pe_encode_section_header(h2, ".rdata", rdv, rr, rdraw.len, ro, 0x40000040);
+    h4 = pe_encode_section_header(h3, ".zedabi", man.len, abr, abraw.len, ao, 0x40000040);
+    h5 = pe_encode_section_header(h4, ".zedgot", gtv, gtr, gtraw.len, go, 0xC0000040);
+    img0 = pe.pe_pad_len(h5, 1024).concat(txr).concat(rdraw).concat(abraw).concat(gtraw);
+    #ok(pe.pe_patch_u32(img0, 216, pe.pe_compute_checksum(img0)))
+}
+
+local wsec(b: [int], id: int, bd: [int]) -> [int] = b.push(id).concat(ul(bd.len)).concat(bd);
+
+local wnm(b: [int], s: Utf8String) -> [int] = b
+    .concat(ul(s.byte_len))
+    .concat(for i in 0..<s.byte_len { s.byte_at(i) });
+
+local emit_wasm(cn: [Utf8String], man: [int]) -> #ok([int]) | #err(DylibEmitErr) {
+    fns = ul(cn.len).concat(for i in 0..<cn.len { if i == 0 then 0 else 1 });
+    exps = loop i {
+        initial .o = wnm(ul(cn.len + 1), "memory").push(2).push(0);
+        while i < cn.len;
+        o' = wnm(o, cn[i]).push(0).concat(ul(i));
+    }.o;
+    ib = [0, 0x20, 0, 0x45, 4, 0x7F, 0x41, 0x7F, 5, 0x41, 0, 0x0B, 0x0B];
+    code = loop i {
+        initial .o = ul(cn.len);
+        while i < cn.len;
+        b = if i == 0 then ib else if i == 1 then [0, 0x41, 0x80, 8, 0x0B] else [0, 0x41, 0, 0x0B];
+        o' = o.concat(ul(b.len)).concat(b);
+    }.o;
+    data = [1, 0, 0x41, 0x80, 8, 0x0B].concat(ul(man.len)).concat(man);
+    b0 = wsec([0, 0x61, 0x73, 0x6D, 1, 0, 0, 0], 1, [2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 0, 1, 0x7F]);
+    b2 = wsec(wsec(wsec(wsec(wsec(b0, 3, fns), 5, [1, 0, 1]), 7, exps), 10, code), 11, data);
+    #ok(wsec(b2, 0, wnm([], "zed_abi").concat(man)))
+}
+
+local chk_mac(bs: [int], o: int, k: int, pg: int) -> bool {
+    (va, vs, fo) = (r64(bs, o + 24), r64(bs, o + 32), r64(bs, o + 40));
+    (fs, ns) = (r64(bs, o + 48), r32(bs, o + 64));
+    nm = if k == 0 then "__TEXT" else if k == 1 then "__DATA_CONST" else "__LINKEDIT";
+    rc = match k {
+        0 -> mac.check_text_seg_cmd(bs, o, pg, va, vs, fo, fs, ns),
+        1 -> mac.check_dc_seg_cmd(bs, o, pg, va, vs, fo, fs, ns),
+        _ -> mac.check_le_seg_cmd(bs, o, pg, va, vs, fo, fs, ns),
+    };
+    mac.match_fixed_name16(bs, o + 8, nm) && rc == 0
+}
+
+/// Independently verifies emitted shared-library container bytes for `(arch, fmt)`.
+verify_dylib_container_bytes(arch: DylibArch, fmt: DylibFormat, bs: [int], stem: Utf8String) -> #ok
+    | #err(DylibEmitErr) = match fmt {
+    #linuxSo -> {
+        em = if arch == #x86_64 then 62 else if arch == #aarch64 then 183 else 243;
+        if elf.verify_elf64_so_raw(bs) == 0 && r16(bs, 18) == em { #ok } else {
+            #err(#containerVerifyFailed("ELF"))
+        }
+    },
+    #macosDylib -> {
+        (cpu, pg) = if arch == #aarch64 then (0x0100000C, 16384) else (0x01000007, 4096);
+        hv = [r32(bs, 0), r32(bs, 4), r32(bs, 12), r32(bs, 16)] == [0xFEEDFACF, cpu, 6, 4];
+        if bs.len < 32 || !hv || 32 + r32(bs, 20) > bs.len { #err(#containerVerifyFailed("Mach-O")) } else {
+            o1 = 32 + r32(bs, 36);
+            o2 = o1 + r32(bs, o1 + 4);
+            o3 = o2 + r32(bs, o2 + 4);
+            sc = chk_mac(bs, 32, 0, pg) && chk_mac(bs, o1, 1, pg) && chk_mac(bs, o2, 2, pg);
+            id_ok = r32(bs, o3) == 0x0D && mac.match_cstr_at(bs, o3 + 24, "@rpath/" ++ stem ++ ".dylib");
+            if sc && id_ok then #ok else #err(#containerVerifyFailed("Mach-O"))
+        }
+    },
+    #windowsDll -> {
+        m = if arch == #aarch64 then 0xAA64 else 0x8664;
+        p1 = [r16(bs, 0), r32(bs, 60), r32(bs, 0x80), r16(bs, 0x84), r16(bs, 0x98)]
+            == [0x5A4D, 0x80, 0x4550, m, 0x020B];
+        p2 = [bitAnd(r16(bs, 0x96), 0x2000), bitAnd(r32(bs, 508), 0xC0000000), r32(bs, 184), r32(bs, 188)]
+            == [0x2000, 0x40000000, 4096, 512];
+        p3 = r32(bs, 216) == pe.pe_compute_checksum(bs)
+            && pe.pe_match_section_name(bs, 472, ".zedabi")
+            && pe.pe_match_section_name(bs, 512, ".zedgot");
+        if bs.len >= 512 && p1 && p2 && p3 then #ok else #err(#containerVerifyFailed("PE32+"))
+    },
+    #wasmDylib -> if validate_core_module(bs) is ModuleValidation { #ok } else {
+        #err(#containerVerifyFailed("Wasm"))
+    },
+};
+
+local emit_img(sp: DylibEmitSpec, pl: vis.VisibilityPlan, isa: hdr.ZabiIsa, os: hdr.ZabiOs) -> EmitRes {
+    cs = pl.c_exports;
+    cn = [zabi_init_symbol(), zabi_manifest_symbol()].concat(for i in 0..<cs.len { cs[i].c_symbol });
+    code = if sp.code_bytes.len > 0 then sp.code_bytes else default_stub_code(sp.arch);
+    bm = match audit_c_export_isolation(pl, cn) { #err(e) -> #err(e), #ok -> build_manifest(isa, os, pl) };
+    gr = match bm {
+        #err(e) -> #err(e),
+        #ok(_) -> seal_wx_got(sp.arch, sp.format, pl.zed_abi_entries, code.len),
+    };
+    match (bm, gr) {
+        (#ok((man, ms)), #ok(gs)) -> {
+            ir = match sp.format {
+                #linuxSo -> emit_so(sp, cn, code, man, gs),
+                #macosDylib -> emit_macho(sp, cn, code, man, gs),
+                #windowsDll -> emit_dll(sp, cn, code, man, gs),
+                #wasmDylib -> emit_wasm(cn, man),
+            };
+            match ir {
+                #err(e) -> #err(e),
+                #ok(img) -> match verify_dylib_container_bytes(sp.arch, sp.format, img, sp.lib_stem) {
+                    #err(e) -> #err(e),
+                    #ok -> {
+                        fnm = dylib_artifact_filename(sp.lib_stem, sp.format);
+                        zns = for i in 0..<pl.zed_abi_entries.len { pl.zed_abi_entries[i].zed_name };
+                        #ok(
+                            DylibArtifact(
+                                lib_stem: sp.lib_stem,
+                                filename: fnm,
+                                bytes: img,
+                                manifest_bytes: man,
+                                manifest: ms,
+                                c_export_names: cn,
+                                zed_native_names: zns,
+                                got_slot_count: gs.len,
+                            ),
+                        )
+                    },
+                },
+            }
+        },
+        (#err(e), _) -> #err(e),
+        (_, #err(e)) -> #err(e),
+    }
+}
+
+/// Fail-closed `--emit=dylib` (`ZABI v1`) shared-library emitter across `.so`, `.dylib`, `.dll`, `.wasm`.
+emit_dylib(sp: DylibEmitSpec) -> EmitRes {
+    (a, f) = (sp.arch, sp.format);
+    isa = if a == #x86_64 then #isaX86_64 else if a == #aarch64 then #isaAarch64 else if a
+        == #riscv64 then #isaRiscv64 else #isaWasm32;
+    os = if f == #linuxSo then #osLinux else if f == #macosDylib then #osMacos else if f
+        == #windowsDll then #osWindows else #osWasi;
+    if sp.lib_stem.byte_len == 0 || sp.abi_version != 1 {
+        #err(#invalidSpec("bad stem/abi"))
+    } else if !hdr.zabi_target_pair_valid(isa, os) { #err(#incompatibleArchFormat) } else {
+        vt = if f == #macosDylib then #machO else if f == #windowsDll then #peCoff else #elf64;
+        match vis.plan_dylib_visibility(vt, sp.symbols) {
+            (ve is vis.VisPlanErr) -> #err(#visibilityRejected(ve)),
+            (pl is vis.VisibilityPlan) -> if !vis.verify_plan_invariants(pl) then #err(
+                #visibilityRejected(#invalidCSymName),
+            ) else emit_img(sp, pl, isa, os),
+        }
+    }
+}
+
+/// Emits a verified canonical `libzed_be_*` / `libzed_os_*` shared-library artifact.
+emit_canonical_compiler_dylib(
+    stem: Utf8String,
+    arch: DylibArch,
+    fmt: DylibFormat,
+    xs: [vis.DylibSymbolSpec],
+) -> EmitRes = if !is_canonical_compiler_dylib_stem(stem) {
+    #err(#invalidSpec("non-canonical stem: " ++ stem))
+} else {
+    nat = vis.DylibSymbolSpec(
+        zed_name: stem ++ "::dispatch",
+        export_kind: #zedNative,
+        c_export_name: "",
+        type_sig: "(ZirModule) -> [int]",
+        abi_tag: "zabi_v1",
+        is_generic: false,
+        is_c_abi_safe: false,
+        is_runtime_sym: false,
+    );
+    emit_dylib(DylibEmitSpec(lib_stem: stem, arch:, format: fmt, symbols: [nat].concat(xs)))
+};
