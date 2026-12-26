@@ -3,39 +3,218 @@
 
 PortCaps = [];
 
+import diag.text_util.{diag_int_dec};
+import intern.interner.{interner_new};
+import lsp.doc_links_parse.{DocLinkOccurrence, find_doc_link_at_pos, is_doc_comment_line, scan_doc_links};
 import lsp.doc_links_resolve.{
     DocLinkHover,
     DocLinkItem,
     DocLinkLocation,
-    collect_doc_links_in_source,
+    resolve_doc_link_symbol,
     resolve_lsp_symbol_at_pos,
 };
+import lsp.doc_links_scope.{build_doc_module_scope};
+import lsp.doc_links_types.{
+    DocDeclScope,
+    DocModuleScope,
+    DocSymbolEntry,
+    doc_make_source_file,
+    doc_span_start_lc,
+    doc_unwrap_annotated_id,
+    format_symbol_hover_md,
+};
+import span.types.{file_id_new};
+import syntax.ast.{arena_decl, arena_decl_span};
 import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.format.text_util.{str_starts_with};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_contains};
 import zedc.lsp_rp_watcher.ast_sig_extract.{lsp_rp_same_opt_root, lsp_rp_unit_uri_in_root};
 import zedc.lsp_rp_watcher.ast_splicer.{LspModel};
 import zedc.lsp_rp_watcher.input_partition.{PartitionDelta, input_partition_effective};
 
 /// Incremental effective-document URI index over [LspModel] avoiding full document-map rebuilds per lookup.
+type S = Utf8String;
+
 struct LspDocLinksIndex {
-    workspace_root: Utf8String | #none,
+    workspace_root: S | #none,
     wave_epoch: int,
-    docs: Map(Utf8String, Utf8String),
-    unit_uris: Map(Utf8String, Utf8String),
-    unit_revs: Map(Utf8String, int),
+    docs: Map(S, S),
+    unit_uris: Map(S, S),
+    unit_revs: Map(S, int),
 }
 
-/// Normalizes an incremental workspace [unit_id] into a percent-encoded `file://` URI anchored at optional
-/// [workspace_root] (never fabricating a fake `file:///ws/` root).
-lsp_model_unit_uri_in_root(
-    workspace_root: Utf8String | #none,
-    unit_id: Utf8String,
-) -> Utf8String = lsp_rp_unit_uri_in_root(workspace_root, unit_id);
+/// Collects 0-based start lines of `#bind`/`#signature`/`#indexedDef` decls lacking a `DocDeclScope`.
+local collect_non_scope_decl_lines(uri: S, src: S, mode: SyntaxMode) -> [int] {
+    sf = doc_make_source_file(uri, src);
+    (_, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    loop i {
+        initial .out: [int] = [];
+        while i < parsed.top_decls.len;
+        raw = parsed.top_decls[i];
+        match arena_decl_span(parsed.arena, raw) {
+            #none -> {},
+            sp -> match arena_decl(parsed.arena, doc_unwrap_annotated_id(parsed.arena, raw)) {
+                (#bind(_) | #signature(_) | #indexedDef(_)) -> {
+                    (ln, _) = doc_span_start_lc(sf, sp);
+                    out*.push(ln);
+                },
+                _ -> {},
+            },
+        };
+    }.out
+}
+
+local find_decl_pred(decls: [DocDeclScope], lo: int, hi: int, by_enclosing: bool) -> DocDeclScope
+    | #none = loop i {
+    initial .hit: DocDeclScope | #none = #none;
+    while i < decls.len && hit is #none;
+    d = decls[i];
+    ok = if by_enclosing then lo >= d.decl_start_line && lo <= d.decl_end_line else d.decl_start_line >= lo
+        && d.decl_start_line <= hi;
+    hit' = if ok then d else hit;
+}.hit;
+
+local resolve_doc_occ_precise(
+    scope: DocModuleScope,
+    link: DocLinkOccurrence,
+    docs: Map(S, S),
+    mode: SyntaxMode,
+    ns_lines: [int],
+) -> DocSymbolEntry | #none = match link.kind {
+    #moduleDoc -> resolve_doc_link_symbol(scope, link, docs, mode),
+    #itemDoc -> {
+        enc = find_decl_pred(scope.decls, link.line, link.line, true);
+        is_enc = !(enc is #none);
+        owner = match enc {
+            #none -> if link.doc_block_end_line < 0 then #none else find_decl_pred(
+                scope.decls,
+                link.doc_block_end_line + 1,
+                link.doc_block_end_line + 6,
+                false,
+            ),
+            d -> d,
+        };
+        attached_ns = if is_enc || link.doc_block_end_line < 0 { false } else {
+            (lo, hi) = (link.doc_block_end_line + 1, link.doc_block_end_line + 6);
+            lim = match owner { #none -> hi + 1, d -> d.decl_start_line };
+            ns_lines.any(ln -> ln >= lo && ln <= hi && ln < lim)
+        };
+        if attached_ns {
+            resolve_doc_link_symbol(
+                scope,
+                link with { kind = #moduleDoc, doc_block_end_line = -1 },
+                docs,
+                mode,
+            )
+        } else {
+            unq = !str_starts_with(link.target, "#")
+                && !str_contains(link.target, ".")
+                && !str_contains(link.target, "::");
+            self_hit: DocSymbolEntry | #none = match owner {
+                #none -> #none,
+                d -> if unq && link.target == d.name {
+                    loop i {
+                        initial .h: DocSymbolEntry | #none = #none;
+                        while i < scope.top_symbols.len && h is #none;
+                        e = scope.top_symbols[i];
+                        if e.name == d.name && e.line == d.decl_start_line {
+                            h' = e;
+                        };
+                    }.h
+                } else { #none },
+            };
+            match self_hit { #none -> resolve_doc_link_symbol(scope, link, docs, mode), sym -> sym }
+        }
+    },
+};
+
+/// Resolves hover + definition at 0-based `(line, col)` with exact declaration/overload disambiguation.
+doc_resolve_lsp_symbol_precise(
+    uri: S,
+    src: S,
+    docs: Map(S, S),
+    line: int,
+    col: int,
+    mode: SyntaxMode,
+    fn_versions: Map(S, int),
+) -> (DocLinkHover, DocLinkLocation) | #none = if !is_doc_comment_line(src, line) {
+    resolve_lsp_symbol_at_pos(uri, src, docs, line, col, mode, fn_versions)
+} else {
+    match find_doc_link_at_pos(src, line, col) {
+        #none -> #none,
+        lk -> {
+            scope = build_doc_module_scope(uri, src, mode);
+            ns_lines = collect_non_scope_decl_lines(uri, src, mode);
+            match resolve_doc_occ_precise(scope, lk, docs, mode, ns_lines) {
+                #none -> #none,
+                sym -> {
+                    fkey = sym.uri ++ "::" ++ sym.name;
+                    lv: int | #none = if fn_versions.contains(fkey) then fn_versions[fkey] else #none;
+                    (
+                        DocLinkHover(
+                            name: sym.name,
+                            kind: sym.kind,
+                            inferred_type: sym.inferred_type,
+                            live_version: lv,
+                            markdown: format_symbol_hover_md(sym.signature_line, sym.doc_summary),
+                        ),
+                        DocLinkLocation(
+                            uri: sym.uri,
+                            line: sym.line,
+                            col: sym.col,
+                            start_byte: sym.start_byte,
+                            end_byte: sym.end_byte,
+                        ),
+                    )
+                },
+            }
+        },
+    }
+};
+
+/// Collects resolved `textDocument/documentLink` entries in [src] with exact overload disambiguation.
+doc_collect_links_precise(uri: S, src: S, docs: Map(S, S), mode: SyntaxMode) -> [DocLinkItem] {
+    links = scan_doc_links(src);
+    if links.len == 0 { [] } else {
+        scope = build_doc_module_scope(uri, src, mode);
+        ns_lines = collect_non_scope_decl_lines(uri, src, mode);
+        loop i {
+            initial .out: [DocLinkItem] = [];
+            while i < links.len;
+            lk = links[i];
+            out' = match resolve_doc_occ_precise(scope, lk, docs, mode, ns_lines) {
+                #none -> out,
+                sym -> {
+                    frag = "#L" ++ diag_int_dec(sym.line + 1) ++ "," ++ diag_int_dec(sym.col + 1);
+                    out.push(
+                        DocLinkItem(
+                            line: lk.line,
+                            start_col: lk.start_col,
+                            end_col: lk.end_col,
+                            target_uri: sym.uri ++ frag,
+                            target_line: sym.line,
+                            target_col: sym.col,
+                            tooltip: sym.signature_line,
+                        ),
+                    )
+                },
+            };
+        }.out
+    }
+}
+
+/// Normalizes [unit_id] into a percent-encoded `file://` URI anchored at [workspace_root].
+lsp_model_unit_uri_in_root(workspace_root: S | #none, unit_id: S) -> S = lsp_rp_unit_uri_in_root(
+    workspace_root,
+    unit_id,
+);
 
 /// Normalizes an incremental workspace [unit_id] into a canonical percent-encoded `file://` URI.
-lsp_model_unit_uri(unit_id: Utf8String) -> Utf8String = lsp_model_unit_uri_in_root(#none, unit_id);
+lsp_model_unit_uri(unit_id: S) -> S = lsp_model_unit_uri_in_root(#none, unit_id);
 
 /// Creates an empty incremental [LspDocLinksIndex] anchored at [workspace_root].
-lsp_doc_links_index_new(workspace_root: Utf8String | #none) -> LspDocLinksIndex = LspDocLinksIndex(
+lsp_doc_links_index_new(workspace_root: S | #none) -> LspDocLinksIndex = LspDocLinksIndex(
     workspace_root:,
     wave_epoch: -1,
     docs: Map(),
@@ -44,11 +223,7 @@ lsp_doc_links_index_new(workspace_root: Utf8String | #none) -> LspDocLinksIndex 
 );
 
 /// Updates or inserts a single [unit_id] in [idx] in `O(1)` without rebuilding other workspace units.
-lsp_doc_links_index_upsert_unit(
-    idx: LspDocLinksIndex,
-    unit_id: Utf8String,
-    text: Utf8String,
-) -> LspDocLinksIndex {
+lsp_doc_links_index_upsert_unit(idx: LspDocLinksIndex, unit_id: S, text: S) -> LspDocLinksIndex {
     uri = match idx.unit_uris.get(unit_id) {
         #notFound -> lsp_model_unit_uri_in_root(idx.workspace_root, unit_id),
         cached -> cached,
@@ -57,7 +232,7 @@ lsp_doc_links_index_upsert_unit(
 }
 
 /// Removes a single [unit_id] from [idx] in `O(1)` without rebuilding remaining workspace units.
-lsp_doc_links_index_remove_unit(idx: LspDocLinksIndex, unit_id: Utf8String) -> LspDocLinksIndex {
+lsp_doc_links_index_remove_unit(idx: LspDocLinksIndex, unit_id: S) -> LspDocLinksIndex {
     docs1 = match idx.unit_uris.get(unit_id) { #notFound -> idx.docs, uri -> idx.docs.remove(uri) };
     idx with {
         docs = docs1,
@@ -67,12 +242,12 @@ lsp_doc_links_index_remove_unit(idx: LspDocLinksIndex, unit_id: Utf8String) -> L
 }
 
 /// Builds an initial incremental [LspDocLinksIndex] from all live units in [model] under [workspace_root].
-lsp_doc_links_index_from_model(model: LspModel, workspace_root: Utf8String | #none) -> LspDocLinksIndex {
+lsp_doc_links_index_from_model(model: LspModel, workspace_root: S | #none) -> LspDocLinksIndex {
     order = model.partition.dynamic_in.unit_order;
     st = loop i {
-        initial .docs: Map(Utf8String, Utf8String) = Map();
-        initial .uris: Map(Utf8String, Utf8String) = Map();
-        initial .revs: Map(Utf8String, int) = Map();
+        initial .docs: Map(S, S) = Map();
+        initial .uris: Map(S, S) = Map();
+        initial .revs: Map(S, int) = Map();
         while i < order.len;
         u = order[i];
         (docs', uris', revs') = match input_partition_effective(model.partition, u) {
@@ -123,7 +298,7 @@ lsp_doc_links_index_sync_model(idx: LspDocLinksIndex, model: LspModel) -> LspDoc
     if idx.wave_epoch == ep { idx } else {
         order = model.partition.dynamic_in.unit_order;
         live = loop i {
-            initial .s: Set(Utf8String) = Set();
+            initial .s: Set(S) = Set();
             while i < order.len;
             s' = s.insert(order[i]);
         }.s;
@@ -155,8 +330,7 @@ lsp_doc_links_index_sync_model(idx: LspDocLinksIndex, model: LspModel) -> LspDoc
 }
 
 /// Resolves [unit_id] (raw unit id, relative path, or `file://` URI) to its indexed URI in [idx].
-local lookup_unit_uri(idx: LspDocLinksIndex, unit_id: Utf8String) -> Utf8String
-    | #none = match idx.unit_uris.get(unit_id) {
+local lookup_unit_uri(idx: LspDocLinksIndex, unit_id: S) -> S | #none = match idx.unit_uris.get(unit_id) {
     #notFound -> if idx.docs.contains(unit_id) { unit_id } else {
         cand = lsp_model_unit_uri_in_root(idx.workspace_root, unit_id);
         if idx.docs.contains(cand) then cand else #none
@@ -164,26 +338,23 @@ local lookup_unit_uri(idx: LspDocLinksIndex, unit_id: Utf8String) -> Utf8String
     uri -> uri,
 };
 
-/// Resolves hover + definition at 0-based `(line, col)` in [unit_id] using incremental [idx] (zero map
-/// rebuild).
-lsp_doc_links_index_symbol_at(
-    idx: LspDocLinksIndex,
-    unit_id: Utf8String,
-    line: int,
-    col: int,
-    mode: SyntaxMode,
-) -> (DocLinkHover, DocLinkLocation) | #none = match lookup_unit_uri(idx, unit_id) {
+/// Resolves hover + definition at 0-based `(line, col)` in [unit_id] using incremental [idx].
+lsp_doc_links_index_symbol_at(idx: LspDocLinksIndex, unit_id: S, line: int, col: int, mode: SyntaxMode) -> (
+    DocLinkHover,
+    DocLinkLocation,
+)
+    | #none = match lookup_unit_uri(idx, unit_id) {
     #none -> #none,
     uri -> match idx.docs.get(uri) {
         #notFound -> #none,
-        src -> resolve_lsp_symbol_at_pos(uri, src, idx.docs, line, col, mode, Map()),
+        src -> doc_resolve_lsp_symbol_precise(uri, src, idx.docs, line, col, mode, Map()),
     },
 };
 
 /// Resolves F12 `textDocument/definition` at 0-based `(line, col)` in [unit_id] using incremental [idx].
 lsp_doc_links_index_definition_at(
     idx: LspDocLinksIndex,
-    unit_id: Utf8String,
+    unit_id: S,
     line: int,
     col: int,
     mode: SyntaxMode,
@@ -195,7 +366,7 @@ lsp_doc_links_index_definition_at(
 /// Resolves `textDocument/hover` at 0-based `(line, col)` in [unit_id] using incremental [idx].
 lsp_doc_links_index_hover_at(
     idx: LspDocLinksIndex,
-    unit_id: Utf8String,
+    unit_id: S,
     line: int,
     col: int,
     mode: SyntaxMode,
@@ -207,28 +378,25 @@ lsp_doc_links_index_hover_at(
 /// Collects resolved `textDocument/documentLink` entries in [unit_id] using incremental [idx].
 lsp_doc_links_index_document_links(
     idx: LspDocLinksIndex,
-    unit_id: Utf8String,
+    unit_id: S,
     mode: SyntaxMode,
 ) -> [DocLinkItem] = match lookup_unit_uri(idx, unit_id) {
     #none -> [],
     uri -> match idx.docs.get(uri) {
         #notFound -> [],
-        src -> collect_doc_links_in_source(uri, src, idx.docs, mode),
+        src -> doc_collect_links_precise(uri, src, idx.docs, mode),
     },
 };
 
-/// Returns `true` iff [model] already maintains an up-to-date incremental URI->text map for [workspace_root]
-/// so `doc_links_query` lookups execute in `O(1)` without rebuilding the open-documents map.
-lsp_model_has_cached_doc_index(model: LspModel, workspace_root: Utf8String | #none) -> bool = model.doc_epoch
+/// Returns `true` iff [model] caches an up-to-date URI->text map for [workspace_root].
+lsp_model_has_cached_doc_index(model: LspModel, workspace_root: S | #none) -> bool = model.doc_epoch
     == model.partition.dynamic_in.wave_epoch
     && lsp_rp_same_opt_root(model.doc_root, workspace_root);
 
-/// Returns an [LspDocLinksIndex] for [model] under [workspace_root], reusing [model]'s incrementally
-/// maintained `doc_texts`/`doc_uris` maps in `O(1)` when the root and wave epoch match (zero full-map rebuild
-/// per query).
+/// Returns an [LspDocLinksIndex] for [model] under [workspace_root], reusing cached maps when valid.
 lsp_model_doc_links_index(
     model: LspModel,
-    workspace_root: Utf8String | #none,
+    workspace_root: S | #none,
 ) -> LspDocLinksIndex = if lsp_model_has_cached_doc_index(model, workspace_root) {
     LspDocLinksIndex(
         workspace_root:,
@@ -239,28 +407,21 @@ lsp_model_doc_links_index(
     )
 } else { lsp_doc_links_index_from_model(model, workspace_root) };
 
-/// Returns a URI-keyed source map over all live units in [model] under [workspace_root] (reusing [model]'s
-/// cached map in `O(1)` whenever the root and wave epoch match).
-lsp_model_effective_docs_in_root(model: LspModel, workspace_root: Utf8String | #none) -> Map(
-    Utf8String,
-    Utf8String,
+/// Returns a URI-keyed source map over live units in [model] under [workspace_root].
+lsp_model_effective_docs_in_root(model: LspModel, workspace_root: S | #none) -> Map(
+    S,
+    S,
 ) = lsp_model_doc_links_index(model, workspace_root).docs;
 
 /// Builds a URI-keyed source map over all live units in [model] (honoring overlay-over-disk precedence).
-lsp_model_effective_docs(model: LspModel) -> Map(Utf8String, Utf8String) = lsp_model_effective_docs_in_root(
-    model,
-    #none,
-);
+lsp_model_effective_docs(model: LspModel) -> Map(S, S) = lsp_model_effective_docs_in_root(model, #none);
 
-/// Resolves both hover metadata and definition span at 0-based `(line, col)` in [unit_id] across [model]
-/// rooted at [workspace_root] without rebuilding the open-documents map when cached.
-lsp_model_symbol_at_in_root(
-    model: LspModel,
-    workspace_root: Utf8String | #none,
-    unit_id: Utf8String,
-    line: int,
-    col: int,
-) -> (DocLinkHover, DocLinkLocation) | #none = lsp_doc_links_index_symbol_at(
+/// Resolves hover + definition at 0-based `(line, col)` in [unit_id] across [model] under [workspace_root].
+lsp_model_symbol_at_in_root(model: LspModel, workspace_root: S | #none, unit_id: S, line: int, col: int) -> (
+    DocLinkHover,
+    DocLinkLocation,
+)
+    | #none = lsp_doc_links_index_symbol_at(
     lsp_model_doc_links_index(model, workspace_root),
     unit_id,
     line,
@@ -269,17 +430,14 @@ lsp_model_symbol_at_in_root(
 );
 
 /// Resolves both hover metadata and definition span at 0-based `(line, col)` in [unit_id] across [model].
-lsp_model_symbol_at(model: LspModel, unit_id: Utf8String, line: int, col: int) -> (
-    DocLinkHover,
-    DocLinkLocation,
-)
+lsp_model_symbol_at(model: LspModel, unit_id: S, line: int, col: int) -> (DocLinkHover, DocLinkLocation)
     | #none = lsp_model_symbol_at_in_root(model, #none, unit_id, line, col);
 
 /// Resolves F12 `textDocument/definition` at 0-based `(line, col)` in [unit_id] under [workspace_root].
 lsp_model_definition_at_in_root(
     model: LspModel,
-    workspace_root: Utf8String | #none,
-    unit_id: Utf8String,
+    workspace_root: S | #none,
+    unit_id: S,
     line: int,
     col: int,
 ) -> DocLinkLocation | #none = match lsp_model_symbol_at_in_root(model, workspace_root, unit_id, line, col) {
@@ -288,14 +446,14 @@ lsp_model_definition_at_in_root(
 };
 
 /// Resolves F12 `textDocument/definition` at 0-based `(line, col)` in [unit_id] across [model].
-lsp_model_definition_at(model: LspModel, unit_id: Utf8String, line: int, col: int) -> DocLinkLocation
+lsp_model_definition_at(model: LspModel, unit_id: S, line: int, col: int) -> DocLinkLocation
     | #none = lsp_model_definition_at_in_root(model, #none, unit_id, line, col);
 
 /// Resolves `textDocument/hover` at 0-based `(line, col)` in [unit_id] under [workspace_root].
 lsp_model_hover_at_in_root(
     model: LspModel,
-    workspace_root: Utf8String | #none,
-    unit_id: Utf8String,
+    workspace_root: S | #none,
+    unit_id: S,
     line: int,
     col: int,
 ) -> DocLinkHover | #none = match lsp_model_symbol_at_in_root(model, workspace_root, unit_id, line, col) {
@@ -304,14 +462,14 @@ lsp_model_hover_at_in_root(
 };
 
 /// Resolves `textDocument/hover` at 0-based `(line, col)` in [unit_id] across [model].
-lsp_model_hover_at(model: LspModel, unit_id: Utf8String, line: int, col: int) -> DocLinkHover
+lsp_model_hover_at(model: LspModel, unit_id: S, line: int, col: int) -> DocLinkHover
     | #none = lsp_model_hover_at_in_root(model, #none, unit_id, line, col);
 
 /// Collects all resolved `textDocument/documentLink` entries in [unit_id] under [workspace_root].
 lsp_model_document_links_in_root(
     model: LspModel,
-    workspace_root: Utf8String | #none,
-    unit_id: Utf8String,
+    workspace_root: S | #none,
+    unit_id: S,
 ) -> [DocLinkItem] = lsp_doc_links_index_document_links(
     lsp_model_doc_links_index(model, workspace_root),
     unit_id,
@@ -319,7 +477,8 @@ lsp_model_document_links_in_root(
 );
 
 /// Collects all resolved `textDocument/documentLink` entries in [unit_id] across [model].
-lsp_model_document_links(
-    model: LspModel,
-    unit_id: Utf8String,
-) -> [DocLinkItem] = lsp_model_document_links_in_root(model, #none, unit_id);
+lsp_model_document_links(model: LspModel, unit_id: S) -> [DocLinkItem] = lsp_model_document_links_in_root(
+    model,
+    #none,
+    unit_id,
+);
