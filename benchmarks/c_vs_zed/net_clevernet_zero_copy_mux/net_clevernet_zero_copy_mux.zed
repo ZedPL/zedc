@@ -1,0 +1,755 @@
+//! CleverNet Zero-Copy Stream Multiplexer, DRR Ring-Buffer Packet Scheduler, Credit-Based Flow Control, and
+//! Castagnoli CRC32C Verification Benchmark (Pure Zed).
+//!
+//! Implements a zero-copy fixed-slot slab pool (256 x 512B slots = 128 KiB), 16 concurrent prioritized
+//! streams with per-stream FIFO descriptor rings, Deficit Round-Robin (DRR) scheduling under per-stream and
+//! connection-level credit flow control, an egress wire ring, and zero-copy Castagnoli CRC32C (0x82F63B78)
+//! verification with periodic 1-bit tamper detection.
+//!
+//! Bit-exact parity with C99 (`net_clevernet_zero_copy_mux.c`) and zero leaks under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local EPOCHS_PER_SCALE: int[> 0] = 8;
+
+local TICKS_PER_EPOCH: int[> 0] = 1024;
+
+local NUM_STREAMS: int[> 0] = 16;
+
+local STREAM_MASK: int = 15;
+
+local STREAM_Q_CAP: int[> 0] = 32;
+
+local STREAM_Q_MASK: int = 31;
+
+local NUM_SLOTS: int[> 0] = 256;
+
+local SLOT_MASK: int = 255;
+
+local SLOT_STRIDE: int[> 0] = 512;
+
+local SLAB_BYTES: int[> 0] = 131072;
+
+local WIRE_CAP: int[> 0] = 256;
+
+local WIRE_MASK: int = 255;
+
+local MIN_FRAME_BYTES: int = 32;
+
+local QUANTUM_BYTES: int = 256;
+
+local MAX_DEFICIT: int = 2048;
+
+local INIT_STREAM_CREDIT: int = 1024;
+
+local STREAM_CREDIT_THRESH: int = 512;
+
+local INIT_CONN_CREDIT: int = 4096;
+
+local CONN_CREDIT_THRESH: int = 2048;
+
+local TICK_TX_BUDGET: int = 1536;
+
+local CRC32C_POLY: int = 2197175160;
+
+local U32_MASK: int = 4294967295;
+
+local LCG_MASK: int = 2147483647;
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Zero-copy fixed-slot slab pool and O(1) free-slot ring.
+struct SlabPool {
+    slab: [int],
+    free_ring: [int],
+    free_head: int = 0,
+    free_tail: int = 0,
+    free_count: int = 256,
+}
+
+/// Parallel descriptor metadata indexed by slab slot id.
+struct DescTable { stream: [int], seq: [int], len: [int], flags: [int], crc: [int] }
+
+/// Per-stream FIFO descriptor rings, sequence numbers, DRR deficits, and flow-control credits.
+struct StreamTable {
+    q: [int],
+    head: [int],
+    tail: [int],
+    count: [int],
+    tx_seq: [int],
+    rx_seq: [int],
+    deficit: [int],
+    send_credit: [int],
+    recv_pending: [int],
+}
+
+/// Egress wire descriptor ring holding zero-copy slot ids ready for demux verification.
+struct WireRing { q: [int], head: int = 0, tail: int = 0, count: int = 0 }
+
+/// Complete per-epoch multiplexer state.
+struct MuxState {
+    pool: SlabPool,
+    descs: DescTable,
+    streams: StreamTable,
+    wire: WireRing,
+    conn_credit: int = 4096,
+    conn_pending: int = 0,
+    rr_cursor: int = 0,
+    rng: int = 135792468,
+}
+
+/// Aggregate verification and throughput counters across epochs.
+struct MuxStats {
+    frames_in: int = 0,
+    frames_tx: int = 0,
+    frames_rx: int = 0,
+    bytes_tx: int = 0,
+    bytes_rx: int = 0,
+    crc_ok: int = 0,
+    tamper_caught: int = 0,
+    credit_stalls: int = 0,
+    credit_grants: int = 0,
+    drops: int = 0,
+    err_count: int = 0,
+    h: Hash64 = Hash64(),
+}
+
+/// Paired state and telemetry returned from each simulation stage.
+struct StepRes { m: MuxState, st: MuxStats }
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local fnv_step(h: Hash64, v: int) -> Hash64 {
+    xlo = bitXor(h.lo, bitAnd(v, U32_MASK));
+    xhi = bitXor(h.hi, bitAnd(shr(v, 32), U32_MASK));
+    plo = xlo * 435;
+    nhi = bitAnd(xhi * 435 + xlo * 256 + shr(plo, 32), U32_MASK);
+    nlo = bitAnd(plo, U32_MASK);
+    Hash64(hi: nhi, lo: nlo)
+}
+
+local hex_nibble(n: int) -> Utf8String = match bitAnd(n, 15) {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    _ -> "f",
+};
+
+local u32_hex(x: int) -> Utf8String = hex_nibble(shr(x, 28))
+    ++ hex_nibble(shr(x, 24))
+    ++ hex_nibble(shr(x, 20))
+    ++ hex_nibble(shr(x, 16))
+    ++ hex_nibble(shr(x, 12))
+    ++ hex_nibble(shr(x, 8))
+    ++ hex_nibble(shr(x, 4))
+    ++ hex_nibble(x);
+
+local stream_weight(sid: int) -> int = if sid < 4 { 4 } else if sid < 10 { 2 } else { 1 };
+
+local crc32c_entry(i: int) -> int {
+    loop k {
+        initial .c = i;
+        while k < 8;
+        c' = if bitAnd(c, 1) != 0 { bitAnd(bitXor(shr(c, 1), CRC32C_POLY), U32_MASK) } else {
+            bitAnd(shr(c, 1), U32_MASK)
+        };
+    }.c
+}
+
+local build_crc32c_table() -> [int] = for i in 0..<256 { crc32c_entry(i) };
+
+local crc32c_u8(tbl: [int], crc: int, b: int) -> int {
+    idx = bitAnd(bitXor(crc, bitAnd(b, 255)), 255);
+    bitAnd(bitXor(shr(crc, 8), gi(tbl, idx)), U32_MASK)
+}
+
+local crc32c_u32(tbl: [int], crc: int, w: int) -> int {
+    c1 = crc32c_u8(tbl, crc, bitAnd(w, 255));
+    c2 = crc32c_u8(tbl, c1, bitAnd(shr(w, 8), 255));
+    c3 = crc32c_u8(tbl, c2, bitAnd(shr(w, 16), 255));
+    crc32c_u8(tbl, c3, bitAnd(shr(w, 24), 255))
+}
+
+local crc32c_frame(
+    tbl: [int],
+    slab: [int],
+    base: int,
+    sid: int,
+    seq: int,
+    flen: int,
+    flags: int,
+    flip0: int,
+) -> int {
+    c0 = crc32c_u32(tbl, U32_MASK, sid);
+    c1 = crc32c_u32(tbl, c0, seq);
+    c2 = crc32c_u32(tbl, c1, flen);
+    c3 = crc32c_u32(tbl, c2, flags);
+    cf = loop k {
+        initial .c = c3;
+        while k < flen;
+        b0 = bitAnd(gi(slab, base + k), 255);
+        b = if k == 0 && flip0 != 0 { bitAnd(bitXor(b0, 1), 255) } else { b0 };
+        c' = crc32c_u8(tbl, c, b);
+    }.c;
+    bitAnd(bitXor(cf, U32_MASK), U32_MASK)
+}
+
+local init_epoch(ep: int) -> MuxState {
+    free_ring = for i in 0..<NUM_SLOTS { i };
+    send_credit = for _s in 0..<NUM_STREAMS { INIT_STREAM_CREDIT };
+    pool = SlabPool(slab: zeros(SLAB_BYTES), free_ring:, free_head: 0, free_tail: 0, free_count: NUM_SLOTS);
+    descs = DescTable(
+        stream: zeros(NUM_SLOTS),
+        seq: zeros(NUM_SLOTS),
+        len: zeros(NUM_SLOTS),
+        flags: zeros(NUM_SLOTS),
+        crc: zeros(NUM_SLOTS),
+    );
+    streams = StreamTable(
+        q: zeros(NUM_STREAMS * STREAM_Q_CAP),
+        head: zeros(NUM_STREAMS),
+        tail: zeros(NUM_STREAMS),
+        count: zeros(NUM_STREAMS),
+        tx_seq: zeros(NUM_STREAMS),
+        rx_seq: zeros(NUM_STREAMS),
+        deficit: zeros(NUM_STREAMS),
+        send_credit:,
+        recv_pending: zeros(NUM_STREAMS),
+    );
+    wire = WireRing(q: zeros(WIRE_CAP), head: 0, tail: 0, count: 0);
+    MuxState(
+        pool:,
+        descs:,
+        streams:,
+        wire:,
+        conn_credit: INIT_CONN_CREDIT,
+        conn_pending: 0,
+        rr_cursor: bitAnd(ep, STREAM_MASK),
+        rng: lcg_next(135792468 + ep * 104729 + 17),
+    )
+}
+
+local fill_slab_payload(slab: [int], base: int, flen: int, seed: int, sid: int, seq: int) -> [int] {
+    loop k {
+        initial .s = slab;
+        while k < flen;
+        val = bitAnd(bitXor(seed + k * 73 + sid * 19 + seq * 7, shr(k, 2)), 255);
+        s' = si(s, base + k, val);
+    }.s
+}
+
+local ingress_enqueue(
+    m: MuxState,
+    tbl: [int],
+    st: MuxStats,
+    sid: int,
+    sq_cnt: int,
+    flen: int,
+    flags: int,
+    seed: int,
+    rng: int,
+) -> StepRes {
+    slot_id = gi(m.pool.free_ring, bitAnd(m.pool.free_head, SLOT_MASK));
+    seq = gi(m.streams.tx_seq, sid);
+    base = slot_id * SLOT_STRIDE;
+    slab2 = fill_slab_payload(m.pool.slab, base, flen, seed, sid, seq);
+    crc = crc32c_frame(tbl, slab2, base, sid, seq, flen, flags, 0);
+    pool2 = SlabPool(
+        slab: slab2,
+        free_ring: m.pool.free_ring,
+        free_head: m.pool.free_head + 1,
+        free_tail: m.pool.free_tail,
+        free_count: m.pool.free_count - 1,
+    );
+    descs2 = DescTable(
+        stream: si(m.descs.stream, slot_id, sid),
+        seq: si(m.descs.seq, slot_id, seq),
+        len: si(m.descs.len, slot_id, flen),
+        flags: si(m.descs.flags, slot_id, flags),
+        crc: si(m.descs.crc, slot_id, crc),
+    );
+    tail_val = gi(m.streams.tail, sid);
+    qpos = sid * STREAM_Q_CAP + bitAnd(tail_val, STREAM_Q_MASK);
+    streams2 = StreamTable(
+        q: si(m.streams.q, qpos, slot_id),
+        head: m.streams.head,
+        tail: si(m.streams.tail, sid, tail_val + 1),
+        count: si(m.streams.count, sid, sq_cnt + 1),
+        tx_seq: si(m.streams.tx_seq, sid, seq + 1),
+        rx_seq: m.streams.rx_seq,
+        deficit: m.streams.deficit,
+        send_credit: m.streams.send_credit,
+        recv_pending: m.streams.recv_pending,
+    );
+    m2 = MuxState(
+        pool: pool2,
+        descs: descs2,
+        streams: streams2,
+        wire: m.wire,
+        conn_credit: m.conn_credit,
+        conn_pending: m.conn_pending,
+        rr_cursor: m.rr_cursor,
+        rng:,
+    );
+    st2 = MuxStats(
+        frames_in: st.frames_in + 1,
+        frames_tx: st.frames_tx,
+        frames_rx: st.frames_rx,
+        bytes_tx: st.bytes_tx,
+        bytes_rx: st.bytes_rx,
+        crc_ok: st.crc_ok,
+        tamper_caught: st.tamper_caught,
+        credit_stalls: st.credit_stalls,
+        credit_grants: st.credit_grants,
+        drops: st.drops,
+        err_count: st.err_count,
+        h: st.h,
+    );
+    StepRes(m: m2, st: st2)
+}
+
+local ingress_drop(m: MuxState, st: MuxStats, rng: int) -> StepRes {
+    m2 = MuxState(
+        pool: m.pool,
+        descs: m.descs,
+        streams: m.streams,
+        wire: m.wire,
+        conn_credit: m.conn_credit,
+        conn_pending: m.conn_pending,
+        rr_cursor: m.rr_cursor,
+        rng:,
+    );
+    st2 = MuxStats(
+        frames_in: st.frames_in,
+        frames_tx: st.frames_tx,
+        frames_rx: st.frames_rx,
+        bytes_tx: st.bytes_tx,
+        bytes_rx: st.bytes_rx,
+        crc_ok: st.crc_ok,
+        tamper_caught: st.tamper_caught,
+        credit_stalls: st.credit_stalls,
+        credit_grants: st.credit_grants,
+        drops: st.drops + 1,
+        err_count: st.err_count,
+        h: st.h,
+    );
+    StepRes(m: m2, st: st2)
+}
+
+local ingress_one(
+    m: MuxState,
+    tbl: [int],
+    st: MuxStats,
+    sid: int,
+    flen: int,
+    flags: int,
+    seed: int,
+    rng: int,
+) -> StepRes {
+    sq_cnt = gi(m.streams.count, sid);
+    if m.pool.free_count > 0 && sq_cnt < STREAM_Q_CAP {
+        ingress_enqueue(m, tbl, st, sid, sq_cnt, flen, flags, seed, rng)
+    } else { ingress_drop(m, st, rng) }
+}
+
+local ingress_tick(m: MuxState, tbl: [int], st: MuxStats) -> StepRes {
+    r0 = lcg_next(m.rng);
+    burst = 1 + bitAnd(shr(r0, 12), 3);
+    m0 = MuxState(
+        pool: m.pool,
+        descs: m.descs,
+        streams: m.streams,
+        wire: m.wire,
+        conn_credit: m.conn_credit,
+        conn_pending: m.conn_pending,
+        rr_cursor: m.rr_cursor,
+        rng: r0,
+    );
+    loop b {
+        initial .res = StepRes(m: m0, st:);
+        while b < burst;
+        r1 = lcg_next(res.m.rng);
+        sid = bitAnd(shr(r1, 8), STREAM_MASK);
+        r2 = lcg_next(r1);
+        flen = MIN_FRAME_BYTES + bitAnd(shr(r2, 7), 255) + bitAnd(shr(r2, 15), 63);
+        flags = bitAnd(shr(r2, 21), 7);
+        seed = bitAnd(shr(r2, 4), 65535);
+        res' = ingress_one(res.m, tbl, res.st, sid, flen, flags, seed, r2);
+    }.res
+}
+
+/// Result of scheduling one stream inside a DRR round.
+struct SchedStreamRes { m: MuxState, st: MuxStats, budget: int }
+
+local schedule_stream(m: MuxState, st: MuxStats, sid: int, budget0: int) -> SchedStreamRes {
+    cnt0 = gi(m.streams.count, sid);
+    if cnt0 <= 0 || budget0 <= 0 { SchedStreamRes(m:, st:, budget: budget0) } else {
+        d_raw = gi(m.streams.deficit, sid) + stream_weight(sid) * QUANTUM_BYTES;
+        d0 = if d_raw > MAX_DEFICIT { MAX_DEFICIT } else { d_raw };
+        res = loop {
+            initial .sq_h = gi(m.streams.head, sid);
+            initial .sq_c = cnt0;
+            initial .def = d0;
+            initial .scred = gi(m.streams.send_credit, sid);
+            initial .ccred = m.conn_credit;
+            initial .bud = budget0;
+            initial .wire = m.wire;
+            initial .ftx = st.frames_tx;
+            initial .btx = st.bytes_tx;
+            initial .stalls = st.credit_stalls;
+            initial .done = false;
+            while sq_c > 0 && bud > 0 && wire.count < WIRE_CAP && !done;
+            qpos = sid * STREAM_Q_CAP + bitAnd(sq_h, STREAM_Q_MASK);
+            slot_id = gi(m.streams.q, qpos);
+            flen = gi(m.descs.len, slot_id);
+            if def < flen || bud < flen {
+                done' = true;
+            } else if scred < flen || ccred < flen {
+                stalls' = stalls + 1;
+                done' = true;
+            } else {
+                wq2 = si(wire.q, bitAnd(wire.tail, WIRE_MASK), slot_id);
+                wire' = WireRing(q: wq2, head: wire.head, tail: wire.tail + 1, count: wire.count + 1);
+                sq_h' = sq_h + 1;
+                sq_c' = sq_c - 1;
+                def' = def - flen;
+                scred' = scred - flen;
+                ccred' = ccred - flen;
+                bud' = bud - flen;
+                ftx' = ftx + 1;
+                btx' = btx + flen;
+            };
+        };
+        final_def = if res.sq_c == 0 { 0 } else { res.def };
+        streams2 = StreamTable(
+            q: m.streams.q,
+            head: si(m.streams.head, sid, res.sq_h),
+            tail: m.streams.tail,
+            count: si(m.streams.count, sid, res.sq_c),
+            tx_seq: m.streams.tx_seq,
+            rx_seq: m.streams.rx_seq,
+            deficit: si(m.streams.deficit, sid, final_def),
+            send_credit: si(m.streams.send_credit, sid, res.scred),
+            recv_pending: m.streams.recv_pending,
+        );
+        m2 = MuxState(
+            pool: m.pool,
+            descs: m.descs,
+            streams: streams2,
+            wire: res.wire,
+            conn_credit: res.ccred,
+            conn_pending: m.conn_pending,
+            rr_cursor: m.rr_cursor,
+            rng: m.rng,
+        );
+        st2 = MuxStats(
+            frames_in: st.frames_in,
+            frames_tx: res.ftx,
+            frames_rx: st.frames_rx,
+            bytes_tx: res.btx,
+            bytes_rx: st.bytes_rx,
+            crc_ok: st.crc_ok,
+            tamper_caught: st.tamper_caught,
+            credit_stalls: res.stalls,
+            credit_grants: st.credit_grants,
+            drops: st.drops,
+            err_count: st.err_count,
+            h: st.h,
+        );
+        SchedStreamRes(m: m2, st: st2, budget: res.bud)
+    }
+}
+
+local schedule_drr_tick(m: MuxState, st: MuxStats) -> StepRes {
+    cur = m.rr_cursor;
+    fin = loop k {
+        initial .acc = SchedStreamRes(m:, st:, budget: TICK_TX_BUDGET);
+        while k < NUM_STREAMS;
+        sid = bitAnd(cur + k, STREAM_MASK);
+        acc' = schedule_stream(acc.m, acc.st, sid, acc.budget);
+    }.acc;
+    m2 = MuxState(
+        pool: fin.m.pool,
+        descs: fin.m.descs,
+        streams: fin.m.streams,
+        wire: fin.m.wire,
+        conn_credit: fin.m.conn_credit,
+        conn_pending: fin.m.conn_pending,
+        rr_cursor: bitAnd(cur + 1, STREAM_MASK),
+        rng: fin.m.rng,
+    );
+    StepRes(m: m2, st: fin.st)
+}
+
+local egress_one(m: MuxState, tbl: [int], st: MuxStats) -> StepRes {
+    slot_id = gi(m.wire.q, bitAnd(m.wire.head, WIRE_MASK));
+    wire2 = WireRing(q: m.wire.q, head: m.wire.head + 1, tail: m.wire.tail, count: m.wire.count - 1);
+    sid = gi(m.descs.stream, slot_id);
+    seq = gi(m.descs.seq, slot_id);
+    flen = gi(m.descs.len, slot_id);
+    flags = gi(m.descs.flags, slot_id);
+    exp_crc = gi(m.descs.crc, slot_id);
+    base = slot_id * SLOT_STRIDE;
+    got_crc = crc32c_frame(tbl, m.pool.slab, base, sid, seq, flen, flags, 0);
+    rseq = gi(m.streams.rx_seq, sid);
+    good = got_crc == exp_crc && seq == rseq;
+    crc_ok2 = if good { st.crc_ok + 1 } else { st.crc_ok };
+    err1 = if good { st.err_count } else { st.err_count + 1 };
+    check_tamper = bitAnd(st.frames_rx, 31) == 0;
+    bad_crc = if check_tamper { crc32c_frame(tbl, m.pool.slab, base, sid, seq, flen, flags, 1) } else { 0 };
+    tamper2 = if check_tamper && bad_crc != exp_crc { st.tamper_caught + 1 } else { st.tamper_caught };
+    err2 = if check_tamper && bad_crc == exp_crc { err1 + 1 } else { err1 };
+    rp_prev = gi(m.streams.recv_pending, sid);
+    streams2 = StreamTable(
+        q: m.streams.q,
+        head: m.streams.head,
+        tail: m.streams.tail,
+        count: m.streams.count,
+        tx_seq: m.streams.tx_seq,
+        rx_seq: si(m.streams.rx_seq, sid, rseq + 1),
+        deficit: m.streams.deficit,
+        send_credit: m.streams.send_credit,
+        recv_pending: si(m.streams.recv_pending, sid, rp_prev + flen),
+    );
+    fr2 = si(m.pool.free_ring, bitAnd(m.pool.free_tail, SLOT_MASK), slot_id);
+    pool2 = SlabPool(
+        slab: m.pool.slab,
+        free_ring: fr2,
+        free_head: m.pool.free_head,
+        free_tail: m.pool.free_tail + 1,
+        free_count: m.pool.free_count + 1,
+    );
+    h1 = fnv_step(st.h, bitOr(shl(sid, 16), flen));
+    h2 = fnv_step(fnv_step(h1, seq), got_crc);
+    m2 = MuxState(
+        pool: pool2,
+        descs: m.descs,
+        streams: streams2,
+        wire: wire2,
+        conn_credit: m.conn_credit,
+        conn_pending: m.conn_pending + flen,
+        rr_cursor: m.rr_cursor,
+        rng: m.rng,
+    );
+    st2 = MuxStats(
+        frames_in: st.frames_in,
+        frames_tx: st.frames_tx,
+        frames_rx: st.frames_rx + 1,
+        bytes_tx: st.bytes_tx,
+        bytes_rx: st.bytes_rx + flen,
+        crc_ok: crc_ok2,
+        tamper_caught: tamper2,
+        credit_stalls: st.credit_stalls,
+        credit_grants: st.credit_grants,
+        drops: st.drops,
+        err_count: err2,
+        h: h2,
+    );
+    StepRes(m: m2, st: st2)
+}
+
+local egress_verify_tick(m: MuxState, tbl: [int], st: MuxStats) -> StepRes {
+    loop {
+        initial .res = StepRes(m:, st:);
+        while res.m.wire.count > 0;
+        res' = egress_one(res.m, tbl, res.st);
+    }.res
+}
+
+local replenish_credits(m: MuxState, st: MuxStats, force_all: bool) -> StepRes {
+    s_thresh = if force_all { 1 } else { STREAM_CREDIT_THRESH };
+    c_thresh = if force_all { 1 } else { CONN_CREDIT_THRESH };
+    sres = loop s {
+        initial .sc = m.streams.send_credit;
+        initial .rp = m.streams.recv_pending;
+        initial .grants = st.credit_grants;
+        while s < NUM_STREAMS;
+        pend = gi(rp, s);
+        if pend >= s_thresh {
+            sc' = si(sc, s, gi(sc, s) + pend);
+            rp' = si(rp, s, 0);
+            grants' = grants + 1;
+        } else {
+            sc' = sc;
+            rp' = rp;
+            grants' = grants;
+        };
+    };
+    do_conn = m.conn_pending >= c_thresh;
+    cc2 = if do_conn { m.conn_credit + m.conn_pending } else { m.conn_credit };
+    cp2 = if do_conn { 0 } else { m.conn_pending };
+    grants2 = if do_conn { sres.grants + 1 } else { sres.grants };
+    streams2 = StreamTable(
+        q: m.streams.q,
+        head: m.streams.head,
+        tail: m.streams.tail,
+        count: m.streams.count,
+        tx_seq: m.streams.tx_seq,
+        rx_seq: m.streams.rx_seq,
+        deficit: m.streams.deficit,
+        send_credit: sres.sc,
+        recv_pending: sres.rp,
+    );
+    m2 = MuxState(
+        pool: m.pool,
+        descs: m.descs,
+        streams: streams2,
+        wire: m.wire,
+        conn_credit: cc2,
+        conn_pending: cp2,
+        rr_cursor: m.rr_cursor,
+        rng: m.rng,
+    );
+    st2 = MuxStats(
+        frames_in: st.frames_in,
+        frames_tx: st.frames_tx,
+        frames_rx: st.frames_rx,
+        bytes_tx: st.bytes_tx,
+        bytes_rx: st.bytes_rx,
+        crc_ok: st.crc_ok,
+        tamper_caught: st.tamper_caught,
+        credit_stalls: st.credit_stalls,
+        credit_grants: grants2,
+        drops: st.drops,
+        err_count: st.err_count,
+        h: st.h,
+    );
+    StepRes(m: m2, st: st2)
+}
+
+local run_epoch(tbl: [int], ep: int, st0: MuxStats) -> MuxStats {
+    m0 = init_epoch(ep);
+    after_ticks = loop t {
+        initial .res = StepRes(m: m0, st: st0);
+        while t < TICKS_PER_EPOCH;
+        r1 = ingress_tick(res.m, tbl, res.st);
+        r2 = schedule_drr_tick(r1.m, r1.st);
+        r3 = egress_verify_tick(r2.m, tbl, r2.st);
+        res' = if bitAnd(t, 1) == 1 { replenish_credits(r3.m, r3.st, false) } else { r3 };
+    }.res;
+    after_drain = loop d {
+        initial .res = after_ticks;
+        while d < 128 && res.m.pool.free_count < NUM_SLOTS;
+        r1 = replenish_credits(res.m, res.st, true);
+        r2 = schedule_drr_tick(r1.m, r1.st);
+        res' = egress_verify_tick(r2.m, tbl, r2.st);
+    }.res;
+    clean = after_drain.m.pool.free_count == NUM_SLOTS && after_drain.m.wire.count == 0;
+    err_f = if clean { after_drain.st.err_count } else { after_drain.st.err_count + 1 };
+    hf = fnv_step(fnv_step(after_drain.st.h, after_drain.m.pool.free_count), after_drain.m.conn_credit);
+    MuxStats(
+        frames_in: after_drain.st.frames_in,
+        frames_tx: after_drain.st.frames_tx,
+        frames_rx: after_drain.st.frames_rx,
+        bytes_tx: after_drain.st.bytes_tx,
+        bytes_rx: after_drain.st.bytes_rx,
+        crc_ok: after_drain.st.crc_ok,
+        tamper_caught: after_drain.st.tamper_caught,
+        credit_stalls: after_drain.st.credit_stalls,
+        credit_grants: after_drain.st.credit_grants,
+        drops: after_drain.st.drops,
+        err_count: err_f,
+        h: hf,
+    )
+}
+
+local parse_pos_int(s: Utf8String, def_val: int[> 0]) -> int[> 0] {
+    bs = s.bytes();
+    if bs.len == 0 { def_val } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < bs.len && ok;
+            b = bitAnd(bs[i], 255);
+            nxt = acc * 10 + (b - 48);
+            if b >= 48 && b <= 57 && nxt <= 1000000 {
+                acc' = nxt;
+                ok' = true;
+            } else {
+                acc' = acc;
+                ok' = false;
+            };
+        };
+        if st.ok && st.acc > 0 { st.acc } else { def_val }
+    }
+}
+
+local parse_cli_scale(args: [Utf8String]) -> int[> 0] {
+    loop {
+        initial .i = 1;
+        initial .found = false;
+        initial .val: int[> 0] = 1;
+        while i < args.len && !found;
+        a = args[i];
+        if a == "--scale" && i + 1 < args.len {
+            val' = parse_pos_int(args[i + 1], 1);
+            found' = true;
+            i' = i + 2;
+        } else {
+            bs = a.bytes();
+            first_b = if bs.len > 0 { bitAnd(bs[0], 255) } else { 45 };
+            if first_b != 45 {
+                val' = parse_pos_int(a, 1);
+                found' = true;
+                i' = i + 1;
+            } else {
+                i' = i + 1;
+            };
+        };
+    }.val
+}
+
+local run_bench(scale: int[> 0]) -> (Utf8String, bool) {
+    n_epochs = scale * EPOCHS_PER_SCALE;
+    tbl = build_crc32c_table();
+    st = loop ep {
+        initial .acc = MuxStats();
+        while ep < n_epochs;
+        acc' = run_epoch(tbl, ep, acc);
+    }.acc;
+    h0 = fnv_step(fnv_step(fnv_step(st.h, st.frames_tx), st.frames_rx), st.bytes_tx);
+    h1 = fnv_step(fnv_step(fnv_step(h0, st.crc_ok), st.tamper_caught), st.credit_stalls);
+    hf = fnv_step(fnv_step(h1, st.credit_grants), st.drops);
+    ok = st.err_count == 0
+        && st.frames_tx == st.frames_rx
+        && st.frames_tx == st.frames_in
+        && st.bytes_tx == st.bytes_rx
+        && st.crc_ok == st.frames_rx
+        && st.frames_rx > 0;
+    ok_i = if ok { 1 } else { 0 };
+    out = "net_clevernet_zero_copy_mux scale=${scale} epochs=${n_epochs}"
+        ++ " streams=${NUM_STREAMS} frames_tx=${st.frames_tx} frames_rx=${st.frames_rx}"
+        ++ " bytes_tx=${st.bytes_tx} crc_ok=${st.crc_ok} tamper_caught=${st.tamper_caught}"
+        ++ " credit_stalls=${st.credit_stalls} credit_grants=${st.credit_grants}"
+        ++ " drops=${st.drops} ok=${ok_i}"
+        ++ " checksum=${u32_hex(hf.hi) ++ u32_hex(hf.lo)}\n";
+    (out, ok)
+}
+
+/// CLI entrypoint for the CleverNet zero-copy stream multiplexer benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_cli_scale(m.args);
+    (out, ok) = run_bench(scale);
+    m.stdout <- out;
+    if ok { 0 } else { 1 }
+}
