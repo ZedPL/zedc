@@ -1,0 +1,349 @@
+//! Tier-3 Caller-Owned `sret` (`5..=16`-word E1-only scalar struct returns) & Frame-Scoped Bump-Arena Rewind
+//! Pass (`PortCaps = []`, `agy37j`).
+//!
+//! 1. Tier 3A: specializes `5..=16`-word E1-only scalar struct callees to take a trailing caller-owned
+//!    `sret_dst` param and rewrites non-escaping callers to pass header-free `TIER3_TAG[#sret_slot]` (zero
+//!    heap allocs, zero `s1_rc_dup`/`s1_rc_drop`).
+//! 2. Tier 3B: routes single-frame non-escaping dynamic-length scalar buffers/strings (zero `E1..E6` escapes,
+//!    zero RC children, zero `#any`/FFI) through frame bump mark/rewind (zero per-object `free`/`s1_rc_*`).
+//! 3. Skips `@cryptosafe` verbatim and gates every rewrite via `ir_validate` + `verify_no_header_free_to_rc`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_dom.{ir_dom_dominates};
+import ir_validate.{IrValidInfo, ir_validate, ir_validate_with_dom};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_rc_coalesce.{rc_push_inst};
+import stage1_driver.ir_opt_sret_and_frame_arena_bump.{t3_optimize_frame_arena_fn};
+import stage1_driver.ir_opt_sret_and_frame_arena_callee.{
+    t3_analyze_sret_callee,
+    t3_match_sret_alloc,
+    t3_rewrite_sret_callee,
+};
+import stage1_driver.ir_opt_sret_and_frame_arena_helpers.{
+    ESC_EDGE,
+    SretCalleePlan,
+    TIER3_K,
+    TIER3_TAG,
+    Tier3SretArenaStats,
+    t3_classify_escape_edges,
+    t3_const_i64,
+    t3_emit_call1,
+    t3_has_secret,
+    t3_inst5,
+    t3_push_blk,
+    t3_stats_add,
+    t3_verify_no_header_free_to_rc_sp,
+    t3_verify_no_header_free_to_rc_ws,
+    tier3_sret_arena_stats_zero,
+};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    bp_count_uses,
+    bp_ext_name,
+    bp_inst_uses,
+    bp_unary_ext_arg,
+    bp_verify_rc_balance,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+local struct SretCallerPlan { ok: bool, direct: [int], rebox: [int], dead: [int], cnts: (int, int, int) }
+
+/// Classifies the Six Escape Edges (`E1..E6`) for SSA vreg [seed_v] in [f], returning an `ESC_EDGE` bitmask.
+classify_escape_edges(f: IrFunc, fc: int, exts: [Utf8String], seed_v: int) -> int = t3_classify_escape_edges(
+    f,
+    fc,
+    exts,
+    seed_v,
+);
+
+/// Verifies strict Pointer-Kind Separation on [f]: asserts ZERO header-free `sret` or bump-arena pointers
+/// flow into `s1_rc_dup`, `s1_rc_drop`, `#any`/FFI, heap container stores, escaping returns, or unknown
+/// callees.
+verify_no_header_free_to_rc(
+    f: IrFunc,
+    fc: int,
+    exts: [Utf8String],
+) -> bool = t3_verify_no_header_free_to_rc_sp(f, fc, exts, TIER3_K[#none]);
+
+/// Verifies strict Pointer-Kind Separation across every function in workspace [irs].
+verify_no_header_free_to_rc_ws(
+    irs: [IrFunc],
+    fc: int,
+    exts: [Utf8String],
+) -> bool = t3_verify_no_header_free_to_rc_ws(irs, fc, exts);
+
+// --- Tier 3A: Caller-Owned `sret` (`5..=16`-word E1-only Scalar Struct Returns) ---
+
+local scan_caller_site(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vi: IrValidInfo,
+    us: [int],
+    ci: int,
+    nw: int,
+) -> (bool, [int]) {
+    cb = gi(vi.vblk, ci, -1);
+    if cb < 0 || t3_classify_escape_edges(f, fc, en, ci) != ESC_EDGE[#none] { (false, []) } else {
+        e: [int] = [];
+        sc = loop j {
+            initial .a = (true, e, fill_ints(f.ops.len, 0), 0);
+            while j < f.ops.len && a[0];
+            if bp_inst_uses(f, j, ci) {
+                (op, u0, u1, u2, im) = t3_inst5(f, j);
+                (jb, sl) = (gi(vi.vblk, j, -1), im div TIER3_K[#wb]);
+                sl_ok = im >= 0 && sl * TIER3_K[#wb] == im && sl < nw;
+                dom_ok = jb >= 0 && (jb == cb || ir_dom_dominates(vi.dom, cb, jb));
+                is_du = gi(us, j, 1) == 0 && bp_unary_ext_arg(f, fc, en, j, "s1_rc_dup") == ci;
+                is_dr = gi(us, j, 1) == 0 && bp_unary_ext_arg(f, fc, en, j, "s1_rc_drop") == ci;
+                bad_u = j <= ci || gi(f.secret, j, 0) != 0 || !dom_ok;
+                is_ld = (op == IR[#load_i64] || op == IR[#load_f64]) && u0 == ci && sl_ok;
+                a' = if bad_u { (false, a[1], a[2], a[3]) } else if is_ld { a } else if is_du || is_dr {
+                    dlt = if is_du then 1 else -1;
+                    nd = a[3] + (if is_dr then 1 else 0);
+                    (true, a[1].push(j), si(a[2], j, dlt), nd)
+                } else if op == IR[#call] && u2 == 2 && bp_ext_name(en, fc, u0) == "s1_box_get" {
+                    (ki, ks) = t3_const_i64(f, gi(f.call_args, u1 + 1, -1));
+                    (gi(f.call_args, u1, -1) == ci && ki && ks >= 0 && ks < nw, a[1], a[2], a[3])
+                } else { (false, a[1], a[2], a[3]) };
+            };
+        }.a;
+        if sc[0] && sc[3] > 0 && bp_verify_rc_balance(f, vi.dom, ci, cb, ci + 1, sc[2]) then (
+            true,
+            sc[1],
+        ) else (false, [])
+    }
+}
+
+local analyze_sret_caller(
+    f: IrFunc,
+    g_idx: int,
+    plan: SretCalleePlan,
+    fc: int,
+    en: [Utf8String],
+) -> SretCallerPlan {
+    (nw, _, _, pc, _) = plan.meta;
+    n = f.ops.len;
+    z: [int] = [];
+    bad = SretCallerPlan(ok: false, direct: z, rebox: z, dead: z, cnts: (0, 0, 0));
+    match ir_validate_with_dom(f) {
+        (vi is IrValidInfo) -> {
+            us = bp_count_uses(f);
+            st = loop ci {
+                initial .a = (true, fill_ints(n, 0), fill_ints(n, 0), fill_ints(n, 0), 0, 0, 0);
+                while ci < n && a[0];
+                if gi(f.ops, ci, -1) == IR[#call] && gi(f.a0, ci, -1) == g_idx {
+                    if gi(f.imm, ci, 0) != 0 || gi(f.a2, ci, -1) != pc || gi(f.secret, ci, 0) != 0 {
+                        a' = (false, a[1], a[2], a[3], a[4], a[5], a[6]);
+                    } else {
+                        (sok, rcs) = scan_caller_site(f, fc, en, vi, us, ci, nw);
+                        a' = if sok {
+                            d2 = loop k {
+                                initial .m = a[3];
+                                while k < rcs.len;
+                                m' = si(m, gi(rcs, k, 0), 1);
+                            }.m;
+                            (true, si(a[1], ci, 1), a[2], d2, a[4] + 1, a[5], a[6] + rcs.len)
+                        } else { (true, a[1], si(a[2], ci, 1), a[3], a[4], a[5] + 1, a[6]) };
+                    };
+                };
+            }.a;
+            if !st[0] then bad else SretCallerPlan(
+                ok: true,
+                direct: st[1],
+                rebox: st[2],
+                dead: st[3],
+                cnts: (st[4], st[5], st[6]),
+            )
+        },
+        _ -> bad,
+    }
+}
+
+local emit_sret_call(f: IrFunc, vm: [int], a: IrFunc, idx: int, dst_v: int, im: int) -> IrFunc {
+    (_, u0, u1, u2, _) = t3_inst5(f, idx);
+    cs = a.call_args.len;
+    ca1 = loop k {
+        initial .ca = a.call_args;
+        while k < u2;
+        ca' = ca.push(gi(vm, gi(f.call_args, u1 + k, -1), -1));
+    }.ca.push(dst_v);
+    fs_emit_raw(a with { call_args = ca1 }, IR[#call], u0, cs, u2 + 1, im)[0]
+}
+
+local emit_rebox_alloc(a: IrFunc, plan: SretCalleePlan) -> (IrFunc, int) {
+    (nw, ak, sym, _, _) = plan.meta;
+    nz = if ak == TIER3_K[#ak_box] then 1 else if ak == TIER3_K[#ak_brc] then 2 else 0;
+    sz = if ak == TIER3_K[#ak_hp] then nw * TIER3_K[#wb] else nw;
+    (a0, v0) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, sz);
+    lz = loop k {
+        initial .p = (a0, [v0]);
+        while k < nz;
+        (ca1, z0) = fs_emit_raw(p[0], IR[#const_i64], 0, 0, 0, 0);
+        p' = (ca1, p[1].push(z0));
+    }.p;
+    (ca, args) = lz;
+    ca2 = loop k {
+        initial .x = ca.call_args;
+        while k < args.len;
+        x' = x.push(gi(args, k, 0));
+    }.x;
+    fs_emit_raw(ca with { call_args = ca2 }, IR[#call], sym, ca.call_args.len, args.len, 0)
+}
+
+local rewrite_sret_caller(f: IrFunc, plan: SretCalleePlan, cp: SretCallerPlan) -> IrFunc {
+    (nw, ak, _, _, _) = plan.meta;
+    rlen = if ak == TIER3_K[#ak_box] then 4 else if ak == TIER3_K[#ak_brc] then 5 else 3;
+    vm = loop i {
+        initial .p = (fill_ints(f.ops.len, -1), 0);
+        while i < f.ops.len;
+        p' = if gi(cp.direct, i, 0) != 0 { (si(p[0], i, p[1] + 2), p[1] + 3) } else if gi(cp.rebox, i, 0)
+            != 0 { (si(p[0], i, p[1] + rlen - 1), p[1] + rlen) } else if gi(cp.dead, i, 0) == 0 {
+            (si(p[0], i, p[1]), p[1] + 1)
+        } else { p };
+    }.p[0];
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            a' = if gi(cp.direct, idx, 0) != 0 {
+                (a1, cn) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, nw);
+                (a2i, sl) = t3_emit_call1(a1, TIER3_TAG[#sym_sret_slot], cn, TIER3_TAG[#sret_slot]);
+                emit_sret_call(f, vm, a2i, idx, sl, TIER3_TAG[#sret_call])
+            } else if gi(cp.rebox, idx, 0) != 0 {
+                (a1, bx) = emit_rebox_alloc(a, plan);
+                emit_sret_call(f, vm, a1, idx, bx, 0)
+            } else if gi(cp.dead, idx, 0) == 0 { rc_push_inst(f, vm, a, idx) } else { a };
+        }.a;
+        acc' = t3_push_blk(a2, ns);
+    }.acc
+}
+
+local scan_ineligible_sret(irs: [IrFunc]) -> [int] {
+    n = irs.len;
+    init_b = for i in 0..<n { if irs[i].cryptosafe || t3_has_secret(irs[i]) then 1 else 0 };
+    loop fi {
+        initial .b = init_b;
+        while fi < n;
+        f = irs[fi];
+        b' = loop j {
+            initial .cur = b;
+            while j < f.ops.len;
+            (op, u0, _, _, im) = t3_inst5(f, j);
+            cur' = if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+                c1 = if u0 >= 0 && u0 < n then si(cur, u0, 1) else cur;
+                if im >= 0 && im < n then si(c1, im, 1) else c1
+            } else if (op == IR[#tail_call]
+                || op == IR[#call_word]
+                || op == IR[#call] && (im != 0 || fi == u0 || f.cryptosafe))
+                && u0 >= 0
+                && u0 < n { si(cur, u0, 1) } else { cur };
+        }.cur;
+    }.b
+}
+
+local try_sret_callee(cur: [IrFunc], g_idx: int, fc: int, en: [Utf8String]) -> (
+    [IrFunc],
+    Tier3SretArenaStats,
+) {
+    z = tier3_sret_arena_stats_zero();
+    plan = t3_analyze_sret_callee(cur[g_idx], fc, en);
+    if !plan.ok {
+        hb = loop i {
+            initial .h = false;
+            while i < cur[g_idx].ops.len && !h;
+            h' = t3_match_sret_alloc(cur[g_idx], fc, en, i)[0] > 0;
+        }.h;
+        (cur, if hb then z with { skipped_escaped = 1 } else z)
+    } else {
+        (_, _, _, pc, acnt) = plan.meta;
+        g_new = t3_rewrite_sret_callee(cur[g_idx], plan);
+        if !(ir_validate(g_new) is [int]) || !t3_verify_no_header_free_to_rc_sp(g_new, fc, en, pc) {
+            (cur, z with { reverted_validate = 1 })
+        } else {
+            cl = loop fi {
+                initial .a = (true, cur, 0, 0, 0, 0);
+                while fi < cur.len && a[0];
+                if fi != g_idx {
+                    cp = analyze_sret_caller(a[1][fi], g_idx, plan, fc, en);
+                    (d1, r1, rd1) = cp.cnts;
+                    a' = if !cp.ok { (false, a[1], a[2], a[3], a[4], a[5]) } else if d1 + r1 > 0 {
+                        fnw = rewrite_sret_caller(a[1][fi], plan, cp);
+                        if ir_validate(fnw) is [int] && verify_no_header_free_to_rc(fnw, fc, en) {
+                            (
+                                true,
+                                a[1].set(fi, fnw) else #outOfBounds -> @sentinel a[1],
+                                a[2] + d1,
+                                a[3] + r1,
+                                a[4] + rd1,
+                                a[5],
+                            )
+                        } else { (false, a[1], a[2], a[3], a[4], a[5] + 1) }
+                    } else { a };
+                };
+            }.a;
+            if !cl[0] { (cur, z with { reverted_validate = cl[5] }) } else if cl[2] == 0 {
+                (cur, z with { skipped_escaped = cl[3] })
+            } else {
+                (
+                    cl[1].set(g_idx, g_new) else #outOfBounds -> @sentinel cl[1],
+                    z with {
+                        sret_callees_specialized = 1,
+                        sret_callsites_promoted = cl[2],
+                        allocs_eliminated = acnt,
+                        rc_ops_eliminated = cl[4],
+                        skipped_escaped = cl[3],
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Runs Tier-3B frame-scoped bump-arena rewind on [f], skipping `@cryptosafe` verbatim and gating via
+/// `ir_validate` + `verify_no_header_free_to_rc`.
+optimize_frame_arena_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> (
+    IrFunc,
+    Tier3SretArenaStats,
+) = t3_optimize_frame_arena_fn(f, fc, exts);
+
+/// Runs Tier-3A caller-owned `sret` (`5..=16`-word E1-only scalar struct returns) followed by Tier-3B
+/// frame-scoped bump-arena rewind across workspace [irs], skipping `@cryptosafe` verbatim and gating every
+/// rewritten function fail-closed via `ir_validate` and `verify_no_header_free_to_rc`.
+optimize_sret_and_frame_arena_workspace(irs: [IrFunc], fc: int, exts: [Utf8String]) -> (
+    [IrFunc],
+    Tier3SretArenaStats,
+) {
+    bad = scan_ineligible_sret(irs);
+    s1 = loop g_idx {
+        initial .a = (irs, tier3_sret_arena_stats_zero());
+        while g_idx < a[0].len;
+        if gi(bad, g_idx, 1) == 0 {
+            (nxt, ds) = try_sret_callee(a[0], g_idx, fc, exts);
+            a' = (nxt, t3_stats_add(a[1], ds));
+        };
+    }.a;
+    s2 = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = s1[1];
+        while i < s1[0].len;
+        (f1, ds) = optimize_frame_arena_fn(s1[0][i], fc, exts);
+        (out', st') = (out.push(f1), t3_stats_add(st, ds));
+    };
+    if verify_no_header_free_to_rc_ws(s2.out, fc, exts) { (s2.out, s2.st) } else {
+        (irs, tier3_sret_arena_stats_zero() with { reverted_validate = 1 })
+    }
+}
+
+/// `ExtPool` convenience wrapper for [optimize_sret_and_frame_arena_workspace].
+optimize_sret_and_frame_arena_workspace_exts(irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    Tier3SretArenaStats,
+) = optimize_sret_and_frame_arena_workspace(irs, irs.len, exts.names);

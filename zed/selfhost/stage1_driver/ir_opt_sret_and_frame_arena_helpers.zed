@@ -1,0 +1,374 @@
+//! Six-Escape-Edge (`E1..E6`) classifier, Pointer-Kind Separation verifier (`verify_no_header_free_to_rc`),
+//! and shared IR/telemetry helpers for Tier-3 `sret` & frame bump-arena rewind (`PortCaps = []`, `agy37j`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    bp_ext_name,
+    bp_is_c64,
+    bp_is_rc_alloc_name,
+    bp_slice_cnt,
+};
+
+/// Six-Escape-Edge (`E1..E6`) bitmask flags for Tier-3 zero-alias escape analysis.
+ESC_EDGE = {
+    #none -> 0,
+    #e1_ret -> 1,
+    #e2_global -> 2,
+    #e3_closure -> 4,
+    #e4_heap_store -> 8,
+    #e5_any_ffi -> 16,
+    #e6_unknown_call -> 32,
+};
+
+/// Pointer-kind separation lattice separating RC-headed heap pointers from header-free Tier-3 pointers.
+PTR_KIND = { #scalar -> 0, #rc_heap -> 1, #sret_header_free -> 2, #arena_header_free -> 3 };
+
+/// Tier-3 `imm` tags (`6..8` bump-arena; `10..11` `sret`) and negative intrinsic symbols (`-20..-23`).
+TIER3_TAG = {
+    #arena_alloc -> 6,
+    #arena_mark -> 7,
+    #arena_rewind -> 8,
+    #sret_slot -> 10,
+    #sret_call -> 11,
+    #sym_sret_slot -> -20,
+    #sym_arena_mark -> -21,
+    #sym_arena_alloc -> -22,
+    #sym_arena_rewind -> -23,
+};
+
+/// Symbolic pass limits and allocation kind codes (no bare magic numbers).
+TIER3_K = {
+    #none -> -1,
+    #min_w -> 5,
+    #max_w -> 16,
+    #wb -> 8,
+    #ak_box -> 0,
+    #ak_brc -> 1,
+    #ak_zed -> 2,
+    #ak_hp -> 3,
+};
+
+local RC_NAMES = "|s1_rc_dup|s1_rc_drop|s1_rc_dup_tagged|s1_rc_drop_tagged|s1_rc_dup_taglist|"
+    ++ "s1_rc_drop_taglist|s1_int_dup|s1_int_drop|";
+
+local RO_ARENA = "|s1_arr_len|s1_arr_get|s1_arr_get_checked|s1_arr_get_unchecked|s1_farr_get|s1_str_len|"
+    ++ "s1_str_byte_len|s1_str_char_len|s1_str_byte_at|s1_str_byte_at_unchecked|s1_str_char_at|"
+    ++ "s1_str_char_at_unchecked|s1_str_eq|s1_str_cmp|s1_str_contains|s1_str_starts_with|"
+    ++ "s1_str_ends_with|s1_bytes_len|s1_bytes_get|s1_box_get|";
+
+local ARENA_INT = "|s1_arr_from_words_rc|s1_arr_from_words|s1_bytes_from_words|s1_arr_push_rc|"
+    ++ "s1_arr_set_checked_rc|s1_str_concat|s1_str_slice|s1_bytes_slice|s1_str_trim|s1_str_lower|"
+    ++ "s1_str_upper|";
+
+local HEAP_STORES = "|s1_arr_push|s1_arr_push_rc|zed_s1_arr_push|s1_arr_set|s1_arr_set_rc|"
+    ++ "s1_arr_set_checked|s1_arr_set_checked_rc|s1_arr_from_words|s1_arr_from_words_rc|s1_arr_repeat|"
+    ++ "s1_arr_repeat_rc|s1_map_set|s1_map_set_rc|s1_box_set|s1_box_set_rc|s1_set_union|s1_zset_insert|"
+    ++ "s1_zset_insert_triple|s1_zset_from_arr|";
+
+local ANY_FFI_PFX = ["s1_any_", "s1_serialize_", "s1_port_", "s1_fs_", "s1_io_", "s1_print"];
+
+/// Telemetry counters returned by `optimize_sret_and_frame_arena_workspace` and `optimize_frame_arena_fn`.
+struct Tier3SretArenaStats {
+    sret_callees_specialized: int,
+    sret_callsites_promoted: int,
+    arena_frames_promoted: int,
+    allocs_eliminated: int,
+    rc_ops_eliminated: int,
+    skipped_escaped: int,
+    skipped_cryptosafe: int,
+    reverted_validate: int,
+}
+
+/// Verified Tier-3A callee `sret` specialization plan (`meta = (nw, alloc_kind, alloc_sym, pc, allocs_cnt)`).
+struct SretCalleePlan { ok: bool, meta: (int, int, int, int, int), alloc_dead: [int], bp_dead: [int] }
+
+local mk_st(a: (int, int, int, int), b: (int, int, int, int)) -> Tier3SretArenaStats = Tier3SretArenaStats(
+    sret_callees_specialized: a[0],
+    sret_callsites_promoted: a[1],
+    arena_frames_promoted: a[2],
+    allocs_eliminated: a[3],
+    rc_ops_eliminated: b[0],
+    skipped_escaped: b[1],
+    skipped_cryptosafe: b[2],
+    reverted_validate: b[3],
+);
+
+/// Returns a zeroed [Tier3SretArenaStats] record.
+tier3_sret_arena_stats_zero() -> Tier3SretArenaStats = mk_st((0, 0, 0, 0), (0, 0, 0, 0));
+
+/// Component-wise sum of two [Tier3SretArenaStats] records.
+t3_stats_add(a: Tier3SretArenaStats, b: Tier3SretArenaStats) -> Tier3SretArenaStats = mk_st(
+    (
+        a.sret_callees_specialized + b.sret_callees_specialized,
+        a.sret_callsites_promoted + b.sret_callsites_promoted,
+        a.arena_frames_promoted + b.arena_frames_promoted,
+        a.allocs_eliminated + b.allocs_eliminated,
+    ),
+    (
+        a.rc_ops_eliminated + b.rc_ops_eliminated,
+        a.skipped_escaped + b.skipped_escaped,
+        a.skipped_cryptosafe + b.skipped_cryptosafe,
+        a.reverted_validate + b.reverted_validate,
+    ),
+);
+
+local in_set(tbl: Utf8String, nm: Utf8String) -> bool = nm.len > 0 && tbl.contains("|" ++ nm ++ "|");
+
+t3_push_blk(a: IrFunc, ns: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(ns),
+    block_len = a.block_len.push(a.ops.len - ns),
+};
+
+t3_emit_call1(a: IrFunc, sym: int, arg: int, im: int) -> (IrFunc, int) = fs_emit_raw(
+    a with { call_args = a.call_args.push(arg) },
+    IR[#call],
+    sym,
+    a.call_args.len,
+    1,
+    im,
+);
+
+t3_inst5(f: IrFunc, i: int) -> (int, int, int, int, int) = (
+    gi(f.ops, i, -1),
+    gi(f.a0, i, -1),
+    gi(f.a1, i, -1),
+    gi(f.a2, i, -1),
+    gi(f.imm, i, 0),
+);
+
+t3_const_i64(f: IrFunc, v: int) -> (bool, int) = if bp_is_c64(f, v) && gi(f.secret, v, 0) == 0 then (
+    true,
+    gi(f.imm, v, 0),
+) else (false, 0);
+
+t3_has_secret(f: IrFunc) -> bool = loop i {
+    initial .h = false;
+    while i < f.secret.len && !h;
+    h' = gi(f.secret, i, 0) != 0;
+}.h;
+
+t3_param_count(f: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(f.block_len, 0, 0) && gi(f.ops, k, -1) == IR[#param];
+    c' = c + 1;
+}.c;
+
+local is_any_ffi(nm: Utf8String) -> bool = nm == "s1_unbox_any_tagged"
+    || nm == "s1_str_from_any"
+    || nm == "s1_log"
+    || ANY_FFI_PFX.any(p -> nm.starts_with(p));
+
+local is_closure(nm: Utf8String) -> bool = nm.starts_with("s1_box_pair")
+    || nm == "s1_compile_partial"
+    || nm == "s1_op_closure";
+
+t3_is_ro_arena(nm: Utf8String) -> bool = in_set(RO_ARENA, nm);
+
+t3_slice_any(arr: [int], u1: int, u2: int, m: [int]) -> bool = loop k {
+    initial .h = false;
+    while u1 >= 0 && k < u2 && u1 + k < arr.len && !h;
+    h' = gi(m, gi(arr, u1 + k, -1), 0) != 0;
+}.h;
+
+/// Propagates non-zero taint tags from [seed] across `select`, `jmp` phis, bitcasts, ptr ALU, and `word_hi`.
+t3_prop_taint(f: IrFunc, seed: [int], prop_wh: bool) -> [int] {
+    n = f.ops.len;
+    loop rd {
+        initial .st = (seed, true);
+        while rd < n + 2 && st[1];
+        st' = loop i {
+            initial .a = (st[0], false);
+            while i < n;
+            (tt, _) = a;
+            (op, u0, u1, u2, _) = t3_inst5(f, i);
+            a' = if op == IR[#jmp] {
+                loop k {
+                    initial .p = a;
+                    while k < u2;
+                    (pd, ps) = (gi(f.phi_dsts, u1 + k, -1), gi(f.phi_srcs, u1 + k, -1));
+                    ks = gi(p[0], ps, 0);
+                    p' = if pd >= 0 && ks != 0 && gi(p[0], pd, 0) == 0 then (si(p[0], pd, ks), true) else p;
+                }.p
+            } else if gi(tt, i, 0) == 0 {
+                ar = op >= IR[#add] && op <= IR[#xor]
+                    || op == IR[#f64_to_bits]
+                    || op == IR[#f64_from_bits]
+                    || prop_wh && op == IR[#word_hi];
+                nk = if op == IR[#select] {
+                    if gi(tt, u1, 0) != 0 then gi(tt, u1, 0) else gi(tt, u2, 0)
+                } else if ar && ir_uses_a0(op) && gi(tt, u0, 0) != 0 { gi(tt, u0, 0) } else if ar
+                    && ir_uses_a1(op)
+                    && gi(tt, u1, 0) != 0 { gi(tt, u1, 0) } else { 0 };
+                if nk != 0 then (si(tt, i, nk), true) else a
+            } else { a };
+        }.a;
+    }.st[0]
+}
+
+/// Builds a per-vreg RC-pointer taint mask (`1` iff vreg may hold a Perceus RC heap pointer).
+t3_build_rc_ptr_taint(f: IrFunc, fc: int, en: [Utf8String]) -> [int] {
+    n = f.ops.len;
+    seed = loop i {
+        initial .t = fill_ints(n, 0);
+        while i < n;
+        (op, u0, u1, u2, _) = t3_inst5(f, i);
+        nm = if op == IR[#call] || op == IR[#call_word] then bp_ext_name(en, fc, u0) else "";
+        t1 = if bp_is_rc_alloc_name(nm) || nm.starts_with("s1_set_") || nm.starts_with("s1_zset_") {
+            si(t, i, 1)
+        } else { t };
+        av = if (nm == "s1_rc_dup" || nm == "s1_rc_drop") && u2 >= 1 then gi(f.call_args, u1, -1) else -1;
+        t' = if av >= 0 && av < n then si(t1, av, 1) else t1;
+    }.t;
+    t3_prop_taint(f, seed, false)
+}
+
+/// Classifies the Six Escape Edges (`E1..E6`) for SSA vreg [seed_v] in [f], returning an `ESC_EDGE` bitmask.
+t3_classify_escape_edges(f: IrFunc, fc: int, exts: [Utf8String], seed_v: int) -> int = if seed_v < 0
+    || seed_v >= f.ops.len { ESC_EDGE[#none] } else {
+    n = f.ops.len;
+    t = t3_prop_taint(f, si(fill_ints(n, 0), seed_v, 1), true);
+    sym_t = for i in 0..<n {
+        op = gi(f.ops, i, -1);
+        if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] then 1 else 0
+    };
+    loop i {
+        initial .em = ESC_EDGE[#none];
+        while i < n;
+        (op, u0, u1, u2, _) = t3_inst5(f, i);
+        (t0, t1, hca) = (
+            ir_uses_a0(op) && gi(t, u0, 0) != 0,
+            ir_uses_a1(op) && gi(t, u1, 0) != 0,
+            ir_uses_call_args(op) && t3_slice_any(f.call_args, u1, u2, t),
+        );
+        e = if op == IR[#ret] && t0
+            || op == IR[#ret_word] && (t0 || t1)
+            || (op == IR[#tail_call] || op == IR[#tail_call_indirect]) && (t0 || hca) {
+            ESC_EDGE[#e1_ret]
+        } else if (op == IR[#store_i64] || op == IR[#store_f64]) && t1 {
+            if gi(sym_t, u0, 0) != 0 then ESC_EDGE[#e2_global] else ESC_EDGE[#e4_heap_store]
+        } else if op == IR[#call_indirect] && (t0 || hca) { ESC_EDGE[#e3_closure] } else if (op == IR[#call]
+            || op == IR[#call_word])
+            && hca {
+            nm = bp_ext_name(exts, fc, u0);
+            if nm == "s1_const_cache_put" { ESC_EDGE[#e2_global] } else if is_closure(nm) {
+                ESC_EDGE[#e3_closure]
+            } else if is_any_ffi(nm) { ESC_EDGE[#e5_any_ffi] } else if in_set(HEAP_STORES, nm) {
+                ESC_EDGE[#e4_heap_store]
+            } else if in_set(RO_ARENA, nm) || nm == "s1_rc_dup" || nm == "s1_rc_drop" {
+                ESC_EDGE[#none]
+            } else { ESC_EDGE[#e6_unknown_call] }
+        } else { ESC_EDGE[#none] };
+        em' = bitOr(em, e);
+    }.em
+};
+
+local hf_arg_ok(f: IrFunc, fc: int, exts: [Utf8String], hf: [int], i: int, k: int, av: int) -> bool {
+    (op, u0, u1, u2, im) = t3_inst5(f, i);
+    (nm, pk) = (bp_ext_name(exts, fc, u0), gi(hf, av, 0));
+    ban = in_set(RC_NAMES, nm)
+        || im == IR_RC_DUP_INLINE
+        || im == IR_RC_DROP_INLINE
+        || im == IR_INT_RC_GUARD
+        || is_any_ffi(nm)
+        || is_closure(nm)
+        || nm == "s1_const_cache_put";
+    sret_c = op == IR[#call] && im == TIER3_TAG[#sret_call] && u0 >= 0 && u0 < fc;
+    sret_r = op == IR[#call] && nm == "s1_box_get" && k == 0;
+    !ban
+        && if sret_c {
+            pk == PTR_KIND[#sret_header_free] && k == u2 - 1 && bp_slice_cnt(f.call_args, u1, u2, av) == 1
+        } else if pk == PTR_KIND[#sret_header_free] { sret_r } else if pk == PTR_KIND[#arena_header_free] {
+            if im == TIER3_TAG[#arena_alloc] && in_set(ARENA_INT, nm) {
+                !(nm == "s1_arr_push_rc" || nm == "s1_arr_set_checked_rc") || k == 0
+            } else { in_set(RO_ARENA, nm) }
+        } else { false }
+}
+
+/// Verifies Pointer-Kind Separation on [f] with optional `sret` param [sp]: asserts ZERO header-free pointers
+/// flow into `s1_rc_dup`/`s1_rc_drop`, `#any`/FFI, negative RC headers, heap stores, or unknown callees.
+t3_verify_no_header_free_to_rc_sp(f: IrFunc, fc: int, exts: [Utf8String], sp: int) -> bool = f.ops.len > 0
+    && ir_validate(f) is [int]
+    && {
+        n = f.ops.len;
+        sd = loop i {
+            initial .a = (fill_ints(n, 0), false);
+            while i < n;
+            (op, u0, _, _, im) = t3_inst5(f, i);
+            is_sr = op == IR[#call]
+                && (u0 == TIER3_TAG[#sym_sret_slot]
+                    || im == TIER3_TAG[#sret_slot]
+                    || im == TIER3_TAG[#sret_call]);
+            is_ar = op == IR[#call] && (u0 == TIER3_TAG[#sym_arena_alloc] || im == TIER3_TAG[#arena_alloc]);
+            pk = if sp >= 0 && i == sp || is_sr { PTR_KIND[#sret_header_free] } else if is_ar {
+                PTR_KIND[#arena_header_free]
+            } else { 0 };
+            a' = if pk != 0 then (si(a[0], i, pk), true) else a;
+        }.a;
+        !sd[1]
+            || !f.cryptosafe
+                && {
+                    hf = t3_prop_taint(f, sd[0], true);
+                    loop i {
+                        initial .ok = true;
+                        while i < n && ok;
+                        (op, u0, u1, u2, im) = t3_inst5(f, i);
+                        (h0, h1) = (
+                            ir_uses_a0(op) && gi(hf, u0, 0) != 0,
+                            ir_uses_a1(op) && gi(hf, u1, 0) != 0,
+                        );
+                        is_ic = op == IR[#call_indirect]
+                            || op == IR[#tail_call]
+                            || op == IR[#tail_call_indirect];
+                        ok' = if op == IR[#load_i64] || op == IR[#load_f64] { !h0 || im >= 0 } else if op
+                            == IR[#store_i64]
+                            || op == IR[#store_f64] { !h1 && (!h0 || im >= 0) } else if op == IR[#ret] {
+                            !h0 || sp >= 0 && u0 == sp
+                        } else if op == IR[#ret_word] { !h0 && !h1 } else if is_ic {
+                            !h0 && !t3_slice_any(f.call_args, u1, u2, hf)
+                        } else if op == IR[#call] || op == IR[#call_word] {
+                            loop k {
+                                initial .g = true;
+                                while k < u2 && g;
+                                av = gi(f.call_args, u1 + k, -1);
+                                g' = gi(hf, av, 0) == 0 || hf_arg_ok(f, fc, exts, hf, i, k, av);
+                            }.g
+                        } else { true };
+                    }.ok
+                }
+    };
+
+/// Verifies Pointer-Kind Separation across every function in workspace [irs].
+t3_verify_no_header_free_to_rc_ws(irs: [IrFunc], fc: int, exts: [Utf8String]) -> bool {
+    sc = loop u {
+        initial .m = fill_ints(irs.len, 0);
+        while u < irs.len;
+        m' = loop i {
+            initial .a = m;
+            while i < irs[u].ops.len;
+            (op, sym, _, _, im) = t3_inst5(irs[u], i);
+            a' = if op == IR[#call] && im == TIER3_TAG[#sret_call] && sym >= 0 && sym < irs.len then si(
+                a,
+                sym,
+                1,
+            ) else a;
+        }.a;
+    }.m;
+    loop u {
+        initial .ok = true;
+        while u < irs.len && ok;
+        pc = t3_param_count(irs[u]);
+        ok' = t3_verify_no_header_free_to_rc_sp(
+            irs[u],
+            fc,
+            exts,
+            if gi(sc, u, 0) != 0 && pc > 0 then pc - 1 else TIER3_K[#none],
+        );
+    }.ok
+}
