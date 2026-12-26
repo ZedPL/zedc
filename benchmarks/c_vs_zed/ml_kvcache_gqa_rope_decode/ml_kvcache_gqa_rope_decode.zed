@@ -1,0 +1,468 @@
+//! Grouped-Query Attention (8 Q-heads, 2 KV-heads, d=64) with RoPE and Incremental KV-Cache Autoregressive
+//! Decode Benchmark (Pure Zed).
+//!
+//! Deterministic workload (fixed LCG seeds, zero external inputs):
+//!   - D_MODEL = 512 (8 Q-heads x head_dim 64), KV_DIM = 128 (2 KV-heads x 64)
+//!   - Precomputed RoPE cos/sin tables (theta = 10000) across 256 decode steps
+//!   - 256 autoregressive steps: token+residual blend -> RMSNorm -> Q/K/V projections -> RoPE rotation on Q
+//!     and K -> incremental KV-cache append -> grouped-query causal attention (4 Q-heads per KV-head) with
+//!     numerically stable softmax -> output projection + residual -> vocab argmax decode
+//!   - Strict non-contracting IEEE-754 f64 arithmetic
+//!   - Exact IEEE-754 bit-cast uint64 FNV-1a checksum and bit-cast sum output
+//!
+//! Bit-exact parity with C99 (`ml_kvcache_gqa_rope_decode.c`).
+
+PortCaps = [];
+
+local N_Q_HEADS: int[1..] = 8;
+
+local N_KV_HEADS: int[1..] = 2;
+
+local GQA_GROUP: int[1..] = 4;
+
+local HEAD_DIM: int[1..] = 64;
+
+local HALF_HD: int[1..] = 32;
+
+local D_MODEL: int[1..] = 512;
+
+local KV_DIM: int[1..] = 128;
+
+local DECODE_STEPS: int[1..] = 256;
+
+local VOCAB_SIZE: int[1..] = 64;
+
+local ROPE_TBL_LEN: int[1..] = 8192;
+
+local KV_CACHE_LEN: int[1..] = 32768;
+
+local RMS_EPS: f64 = 1.0e-6;
+
+local INV_D_MODEL: f64 = 1.0 / 512.0;
+
+local INV_SQRT_D: f64 = 0.125;
+
+local ROPE_LN_BASE: f64 = 9.21034037197618273607;
+
+local PIO2_HI: f64 = 1.57079632673412561417;
+
+local PIO2_LO: f64 = 6.07710050650619224932e-11;
+
+local INV_PIO2: f64 = 0.63661977236758134308;
+
+local FNV_HI: int[1..] = 3421674724;
+
+local FNV_LO: int[1..] = 2216829733;
+
+local U32_MASK: int[1..] = 4294967295;
+
+local LCG_MASK: int[1..] = 2147483647;
+
+local LCG_MUL: int[1..] = 1103515245;
+
+local LCG_INC: int[1..] = 12345;
+
+local INIT_SEED: int[1..] = 42197;
+
+local INIT_TOK: int[1..] = 7;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Deterministic transformer weights and precomputed RoPE tables.
+struct Model {
+    rms_w: [f64],
+    wq: [f64],
+    wk: [f64],
+    wv: [f64],
+    wo: [f64],
+    emb: [f64],
+    lm_head: [f64],
+    rope_cos: [f64],
+    rope_sin: [f64],
+}
+
+/// Mutable autoregressive decode state and running checksums.
+struct DecodeState {
+    k_cache: [f64],
+    v_cache: [f64],
+    x: [f64],
+    xn: [f64],
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    attn_out: [f64],
+    proj_o: [f64],
+    logits: [f64],
+    scores: [f64],
+    probs: [f64],
+    cur_tok: int = 7,
+    tok_sum: int = 0,
+    top_logit_sum: f64 = 0.0,
+    hh: Hash64 = Hash64(),
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * LCG_MUL + LCG_INC, LCG_MASK);
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gs(a: [Utf8String], i: int) -> Utf8String = a[i] else #outOfBounds -> @sentinel "0";
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_sincos(theta: f64) -> (f64, f64) {
+    k = round_i64(theta * INV_PIO2);
+    r = theta - f64(k) * PIO2_HI - f64(k) * PIO2_LO;
+    r2 = r * r;
+    sr_hi = 1.0 / 362880.0 + r2 * (-1.0 / 39916800.0 + r2 * (1.0 / 6227020800.0));
+    sr = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * sr_hi))));
+    cr_hi = 1.0 / 40320.0 + r2 * (-1.0 / 3628800.0 + r2 * (1.0 / 479001600.0));
+    cr = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * cr_hi)));
+    q = bitAnd(k, 3);
+    if q == 0 { (cr, sr) } else if q == 1 { (0.0 - sr, cr) } else if q == 2 { (0.0 - cr, 0.0 - sr) } else {
+        (sr, 0.0 - cr)
+    }
+}
+
+local f64_bits_hl(x: f64) -> (int, int) = if x == 0.0 { (0, 0) } else {
+    ax = fabs_d(x);
+    small = ax < 0.0009765625 && ax > 0.0;
+    dn = loop {
+        initial .m = if small { ax * 1024.0 } else { ax };
+        initial .e = if small { 1013 } else { 1023 };
+        while m >= 2.0 && e < 2046;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m > 0.0 && m < 1.0 && e > 0;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+    mhi = bitAnd(f64_to_int(t), 1048575);
+    whi = if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi;
+    wlo = bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), U32_MASK);
+    (whi, wlo)
+};
+
+local fnv64_mix(h: Hash64, whi: int, wlo: int) -> Hash64 {
+    xlo = bitXor(h.lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(h.hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_f64(h: Hash64, x: f64) -> Hash64 {
+    (whi, wlo) = f64_bits_hl(x);
+    fnv64_mix(h, whi, wlo)
+}
+
+local fnv64_slice(h: Hash64, a: [f64], n: int) -> Hash64 = loop i {
+    initial .acc = h;
+    while i < n;
+    acc' = fnv64_f64(acc, gf(a, i));
+}.acc;
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    s' = s ++ gs(HEX_CH, bitAnd(shr(v, (7 - k) * 4), 15));
+}.s;
+
+local fill_weights(n: int, seed: int, scale: f64) -> ([f64], int) {
+    res = loop i {
+        initial .a = for _j in 0..<n { 0.0 };
+        initial .s = seed;
+        while i < n;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 65535)) * (1.0 / 32768.0) - 1.0;
+        a' = sf(a, i, u * scale);
+        s' = ns;
+    };
+    (res.a, res.s)
+}
+
+local init_model() -> Model {
+    r0 = loop i {
+        initial .a = for _j in 0..<D_MODEL { 0.0 };
+        initial .s = INIT_SEED;
+        while i < D_MODEL;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 4095)) * (1.0 / 4096.0);
+        a' = sf(a, i, 0.85 + u * 0.30);
+        s' = ns;
+    };
+    (wq, s1) = fill_weights(D_MODEL * D_MODEL, r0.s, 0.03125);
+    (wk, s2) = fill_weights(KV_DIM * D_MODEL, s1, 0.03125);
+    (wv, s3) = fill_weights(KV_DIM * D_MODEL, s2, 0.03125);
+    (wo, s4) = fill_weights(D_MODEL * D_MODEL, s3, 0.03125);
+    (emb, s5) = fill_weights(VOCAB_SIZE * D_MODEL, s4, 0.125);
+    (lm_head, _s6) = fill_weights(VOCAB_SIZE * D_MODEL, s5, 0.0625);
+
+    inv_freq = loop j {
+        initial .f = for _k in 0..<HALF_HD { 0.0 };
+        while j < HALF_HD;
+        ex = 0.0 - ROPE_LN_BASE * f64(2 * j) / f64(HEAD_DIM);
+        f' = sf(f, j, fast_exp(ex));
+    }.f;
+
+    rope = loop pos {
+        initial .rc = for _k in 0..<ROPE_TBL_LEN { 0.0 };
+        initial .rs = for _k in 0..<ROPE_TBL_LEN { 0.0 };
+        while pos < DECODE_STEPS;
+        inner = loop j {
+            initial .ic = rc;
+            initial .is_ = rs;
+            while j < HALF_HD;
+            (cv, sv) = fast_sincos(f64(pos) * gf(inv_freq, j));
+            idx = pos * HALF_HD + j;
+            ic' = sf(ic, idx, cv);
+            is_' = sf(is_, idx, sv);
+        };
+        rc' = inner.ic;
+        rs' = inner.is_;
+    };
+
+    Model(rms_w: r0.a, wq:, wk:, wv:, wo:, emb:, lm_head:, rope_cos: rope.rc, rope_sin: rope.rs)
+}
+
+local matvec(w: [f64], x: [f64], y: [f64], rows: int, cols: int) -> [f64] = loop r {
+    initial .out = y;
+    while r < rows;
+    base = r * cols;
+    acc = loop c {
+        initial .sum = 0.0;
+        while c < cols;
+        sum' = sum + gf(w, base + c) * gf(x, c);
+    }.sum;
+    out' = sf(out, r, acc);
+}.out;
+
+local apply_rope(vec: [f64], rc: [f64], rs: [f64], n_heads: int, pos: int) -> [f64] {
+    toff = pos * HALF_HD;
+    loop h {
+        initial .v = vec;
+        while h < n_heads;
+        base = h * HEAD_DIM;
+        v' = loop j {
+            initial .iv = v;
+            while j < HALF_HD;
+            c = gf(rc, toff + j);
+            s = gf(rs, toff + j);
+            i0 = base + 2 * j;
+            i1 = i0 + 1;
+            a = gf(iv, i0);
+            b = gf(iv, i1);
+            iv1 = sf(iv, i0, a * c - b * s);
+            iv' = sf(iv1, i1, a * s + b * c);
+        }.iv;
+    }.v
+}
+
+local gqa_attention_step(
+    q: [f64],
+    k_cache: [f64],
+    v_cache: [f64],
+    attn_out: [f64],
+    scores: [f64],
+    probs: [f64],
+    pos: int,
+) -> ([f64], [f64], [f64]) {
+    seq_len = pos + 1;
+    res = loop qh {
+        initial .ao = attn_out;
+        initial .sc = scores;
+        initial .pr = probs;
+        while qh < N_Q_HEADS;
+        kvh = qh / GQA_GROUP;
+        q_base = qh * HEAD_DIM;
+        kv_head_off = kvh * HEAD_DIM;
+
+        sres = loop t {
+            initial .sarr = sc;
+            initial .ms = -1.0e30;
+            while t < seq_len;
+            k_base = t * KV_DIM + kv_head_off;
+            dot = loop d {
+                initial .acc = 0.0;
+                while d < HEAD_DIM;
+                acc' = acc + gf(q, q_base + d) * gf(k_cache, k_base + d);
+            }.acc;
+            val = dot * INV_SQRT_D;
+            sarr' = sf(sarr, t, val);
+            ms' = if val > ms { val } else { ms };
+        };
+
+        pres = loop t {
+            initial .parr = pr;
+            initial .sp = 0.0;
+            while t < seq_len;
+            p = fast_exp(gf(sres.sarr, t) - sres.ms);
+            parr' = sf(parr, t, p);
+            sp' = sp + p;
+        };
+
+        inv_p = 1.0 / pres.sp;
+        ao' = loop d {
+            initial .oarr = ao;
+            while d < HEAD_DIM;
+            acc = loop t {
+                initial .sum = 0.0;
+                while t < seq_len;
+                w = gf(pres.parr, t) * inv_p;
+                sum' = sum + w * gf(v_cache, t * KV_DIM + kv_head_off + d);
+            }.sum;
+            oarr' = sf(oarr, q_base + d, acc);
+        }.oarr;
+        sc' = sres.sarr;
+        pr' = pres.parr;
+    };
+    (res.ao, res.sc, res.pr)
+}
+
+local decode_step(m: Model, st: DecodeState, pos: int) -> DecodeState {
+    ebase = st.cur_tok * D_MODEL;
+    x1 = loop i {
+        initial .xa = st.x;
+        while i < D_MODEL;
+        ev = gf(m.emb, ebase + i);
+        nv = if pos == 0 { ev } else { 0.5 * gf(xa, i) + 0.5 * ev };
+        xa' = sf(xa, i, nv);
+    }.xa;
+
+    ss = loop i {
+        initial .acc = 0.0;
+        while i < D_MODEL;
+        xi = gf(x1, i);
+        acc' = acc + xi * xi;
+    }.acc;
+    inv_rms = 1.0 / sqrt(ss * INV_D_MODEL + RMS_EPS);
+    xn1 = loop i {
+        initial .na = st.xn;
+        while i < D_MODEL;
+        na' = sf(na, i, gf(x1, i) * inv_rms * gf(m.rms_w, i));
+    }.na;
+
+    q1 = apply_rope(matvec(m.wq, xn1, st.q, D_MODEL, D_MODEL), m.rope_cos, m.rope_sin, N_Q_HEADS, pos);
+    k1 = apply_rope(matvec(m.wk, xn1, st.k, KV_DIM, D_MODEL), m.rope_cos, m.rope_sin, N_KV_HEADS, pos);
+    v1 = matvec(m.wv, xn1, st.v, KV_DIM, D_MODEL);
+
+    kv_off = pos * KV_DIM;
+    kv = loop i {
+        initial .kc = st.k_cache;
+        initial .vc = st.v_cache;
+        while i < KV_DIM;
+        kc' = sf(kc, kv_off + i, gf(k1, i));
+        vc' = sf(vc, kv_off + i, gf(v1, i));
+    };
+
+    (ao1, sc1, pr1) = gqa_attention_step(q1, kv.kc, kv.vc, st.attn_out, st.scores, st.probs, pos);
+    po1 = matvec(m.wo, ao1, st.proj_o, D_MODEL, D_MODEL);
+    x2 = loop i {
+        initial .xa = x1;
+        while i < D_MODEL;
+        xa' = sf(xa, i, gf(xa, i) + gf(po1, i));
+    }.xa;
+
+    lg1 = matvec(m.lm_head, x2, st.logits, VOCAB_SIZE, D_MODEL);
+    arg = loop t {
+        initial .best_tok = 0;
+        initial .best_val = gf(lg1, 0);
+        while t < VOCAB_SIZE;
+        lv = gf(lg1, t);
+        better = t > 0 && lv > best_val;
+        best_tok' = if better { t } else { best_tok };
+        best_val' = if better { lv } else { best_val };
+    };
+
+    h1 = fnv64_mix(st.hh, 0, arg.best_tok);
+    h2 = fnv64_f64(h1, arg.best_val);
+    DecodeState(
+        k_cache: kv.kc,
+        v_cache: kv.vc,
+        x: x2,
+        xn: xn1,
+        q: q1,
+        k: k1,
+        v: v1,
+        attn_out: ao1,
+        proj_o: po1,
+        logits: lg1,
+        scores: sc1,
+        probs: pr1,
+        cur_tok: arg.best_tok,
+        tok_sum: st.tok_sum + arg.best_tok,
+        top_logit_sum: st.top_logit_sum + arg.best_val,
+        hh: h2,
+    )
+}
+
+/// CLI entrypoint for the GQA + RoPE incremental KV-cache decode benchmark.
+main(m: MainArgs) -> int {
+    model = init_model();
+    st0 = DecodeState(
+        k_cache: for _i in 0..<KV_CACHE_LEN { 0.0 },
+        v_cache: for _i in 0..<KV_CACHE_LEN { 0.0 },
+        x: for _i in 0..<D_MODEL { 0.0 },
+        xn: for _i in 0..<D_MODEL { 0.0 },
+        q: for _i in 0..<D_MODEL { 0.0 },
+        k: for _i in 0..<KV_DIM { 0.0 },
+        v: for _i in 0..<KV_DIM { 0.0 },
+        attn_out: for _i in 0..<D_MODEL { 0.0 },
+        proj_o: for _i in 0..<D_MODEL { 0.0 },
+        logits: for _i in 0..<VOCAB_SIZE { 0.0 },
+        scores: for _i in 0..<DECODE_STEPS { 0.0 },
+        probs: for _i in 0..<DECODE_STEPS { 0.0 },
+        cur_tok: INIT_TOK,
+        tok_sum: 0,
+        top_logit_sum: 0.0,
+        hh: Hash64(hi: FNV_HI, lo: FNV_LO),
+    );
+    st = loop pos {
+        initial .cur = st0;
+        while pos < DECODE_STEPS;
+        cur' = decode_step(model, cur, pos);
+    }.cur;
+
+    h1 = fnv64_slice(st.hh, st.x, D_MODEL);
+    h2 = fnv64_slice(h1, st.k_cache, KV_CACHE_LEN);
+    hf = fnv64_slice(h2, st.v_cache, KV_CACHE_LEN);
+    (lb_hi, lb_lo) = f64_bits_hl(st.top_logit_sum);
+    logit_hex = u32_hex(lb_hi) ++ u32_hex(lb_lo);
+    chk_hex = u32_hex(hf.hi) ++ u32_hex(hf.lo);
+
+    m.stdout <- "ml_kvcache_gqa_rope_decode qh=${N_Q_HEADS} kvh=${N_KV_HEADS} d=${HEAD_DIM} "
+        ++ "steps=${DECODE_STEPS} tok_sum=${st.tok_sum} last_tok=${st.cur_tok} "
+        ++ "top_logit_bits=${logit_hex} checksum=${chk_hex}\n";
+    0
+}
