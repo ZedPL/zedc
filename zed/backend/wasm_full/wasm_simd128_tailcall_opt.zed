@@ -1,0 +1,486 @@
+//! Wasm32 SIMD128 (`f64x2.add`, `f64x2.mul`, `i64x2.add`, `v128.load`, `v128.store`) vectorization, constant
+//! pointer offset folding into `memarg.offset`, and `return_call` (`0x12`) TCO (`PortCaps = []`).
+
+PortCaps = [];
+
+import leb128.{
+    decode_sleb32,
+    decode_sleb64,
+    decode_uleb32,
+    get_byte,
+    push_sleb_unchecked,
+    push_uleb_unchecked,
+};
+import opcodes_ext.{SIMD_OP, wasm_is_block_valtype};
+import wasm_full.consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+
+/// Fail-closed error atoms for Wasm SIMD128 + offset-folding + tail-call optimization.
+type WasmOptErr = #wasmDecodeError | #invalidOptConfig | #cryptosafeViolation;
+
+/// Configuration flags for `wasm_simd128_tailcall_opt_body`.
+struct WasmSimdTailcallCfg {
+    simd128_enabled: bool,
+    tail_call_enabled: bool,
+    offset_fold_enabled: bool,
+    i64_small_range_proven: bool,
+    cryptosafe: bool,
+    fn_result_types: [int],
+    self_result_type: int,
+}
+
+/// Audit counters and safety flags returned by `wasm_simd128_tailcall_opt_body`.
+struct WasmSimdTailcallStats {
+    f64x2_add_emitted: int,
+    f64x2_mul_emitted: int,
+    i64x2_add_emitted: int,
+    v128_loads_emitted: int,
+    v128_stores_emitted: int,
+    offsets_folded: int,
+    return_calls_emitted: int,
+    skipped_bigint_unverified: int,
+    skipped_tailcall_disabled: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Output of `wasm_simd128_tailcall_opt_body`.
+struct WasmSimdTailcallResult { code: [int], stats: WasmSimdTailcallStats }
+
+local struct WInst { op: int, sub: int, i0: int, i1: int, s: int, e: int }
+
+/// Returns zero-initialized [WasmSimdTailcallStats] with [untouched_cs] recorded.
+wasm_opt_stats_zero(untouched_cs: bool) -> WasmSimdTailcallStats = WasmSimdTailcallStats(
+    f64x2_add_emitted: 0,
+    f64x2_mul_emitted: 0,
+    i64x2_add_emitted: 0,
+    v128_loads_emitted: 0,
+    v128_stores_emitted: 0,
+    offsets_folded: 0,
+    return_calls_emitted: 0,
+    skipped_bigint_unverified: 0,
+    skipped_tailcall_disabled: 0,
+    untouched_cryptosafe: untouched_cs,
+);
+
+/// Appends `0xFD <uleb32(sub)>` onto [buf].
+emit_wasm_simd_op(buf: [int], sub: int[0..]) -> [int] = push_uleb_unchecked(
+    buf.push(WASM_OP[#prefixSimd]),
+    sub,
+);
+
+/// Appends `v128.load align=[al] offset=[off]` (`0xFD 0x00 <al> <off>`) onto [buf].
+emit_wasm_v128_load(buf: [int], al: int[0..=4], off: int[0..]) -> [int] = push_uleb_unchecked(
+    push_uleb_unchecked(emit_wasm_simd_op(buf, SIMD_OP[#v128Load]), al),
+    off,
+);
+
+/// Appends `v128.store align=[al] offset=[off]` (`0xFD 0x0b <al> <off>`) onto [buf].
+emit_wasm_v128_store(buf: [int], al: int[0..=4], off: int[0..]) -> [int] = push_uleb_unchecked(
+    push_uleb_unchecked(emit_wasm_simd_op(buf, SIMD_OP[#v128Store]), al),
+    off,
+);
+
+/// Appends `return_call <fn_idx>` (`0x12`) when [tail_call_enabled] is `true`, or `call <fn_idx>` (`0x10`)
+/// when disabled; rejects `@cryptosafe` fail-closed.
+emit_wasm_return_call(buf: [int], fn_idx: int[0..], tail_call_enabled: bool, cryptosafe: bool) -> [int]
+    | #cryptosafeViolation = if cryptosafe { #cryptosafeViolation } else {
+    push_uleb_unchecked(buf.push(if tail_call_enabled then WASM_OP[#returnCall] else WASM_OP[#call]), fn_idx)
+};
+
+local clamp_u(v: int) -> int[0..] = if v >= 0 then v else 0;
+
+local clamp_al(v: int) -> int[0..=4] = if v >= 0 && v <= 4 then v else WASM_ALIGN[#a8];
+
+local copy_sl(src: [int], s: int, e: int, dst: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while s + i < e;
+    out' = out.push(get_byte(src, s + i, 0));
+}.out;
+
+local is_load(x: WInst) -> bool = x.op is int[0x28..=0x2d]
+    || x.op == WASM_OP[#prefixSimd] && x.sub == SIMD_OP[#v128Load];
+
+local is_store(x: WInst) -> bool = x.op is int[0x36..=0x3e]
+    || x.op == WASM_OP[#prefixSimd] && x.sub == SIMD_OP[#v128Store];
+
+local dec_pair(code: [int], op: int, sub: int, s: int, p: int) -> WInst
+    | #wasmDecodeError = match decode_uleb32(code, p) {
+    #lebDecodeError -> #wasmDecodeError,
+    a -> match decode_uleb32(code, a.next_pos) {
+        #lebDecodeError -> #wasmDecodeError,
+        b -> WInst(op:, sub:, i0: a.value, i1: b.value, s:, e: b.next_pos),
+    },
+};
+
+local decode_simd(code: [int], pos: int) -> WInst | #wasmDecodeError = match decode_uleb32(code, pos + 1) {
+    #lebDecodeError -> #wasmDecodeError,
+    sd -> {
+        sub = sd.value;
+        p = sd.next_pos;
+        op = WASM_OP[#prefixSimd];
+        if sub == SIMD_OP[#v128Load] || sub == SIMD_OP[#v128Store] { dec_pair(code, op, sub, pos, p) } else {
+            ex = if sub is int[0x0c..=0x0d] then 16 else if sub is int[0x1b..=0x22] then 1 else 0;
+            if p + ex <= code.len then WInst(op:, sub:, i0: 0, i1: 0, s: pos, e: p + ex) else #wasmDecodeError
+        }
+    },
+};
+
+local decode_one(code: [int], pos: int) -> WInst | #wasmDecodeError {
+    op = get_byte(code, pos, -1);
+    if op < 0 { #wasmDecodeError } else if op == WASM_OP[#prefixSimd] {
+        decode_simd(code, pos)
+    } else if op is int[0x02..=0x04] {
+        bt = get_byte(code, pos + 1, -1);
+        if pos + 2 <= code.len && wasm_is_block_valtype(bt) then WInst(
+            op:,
+            sub: 0,
+            i0: bt,
+            i1: 0,
+            s: pos,
+            e: pos + 2,
+        ) else #wasmDecodeError
+    } else if op is int[0x0c..=0x0d, 0x10, 0x12, 0x20..=0x24] {
+        match decode_uleb32(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> WInst(op:, sub: 0, i0: d.value, i1: 0, s: pos, e: d.next_pos),
+        }
+    } else if op == WASM_OP[#callIndirect] || op is int[0x28..=0x3e] {
+        dec_pair(code, op, 0, pos, pos + 1)
+    } else if op is int[0x3f..=0x40] {
+        if pos + 2 <= code.len then WInst(
+            op:,
+            sub: 0,
+            i0: get_byte(code, pos + 1, 0),
+            i1: 0,
+            s: pos,
+            e: pos + 2,
+        ) else #wasmDecodeError
+    } else if op == WASM_OP[#i32Const] {
+        match decode_sleb32(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> WInst(op:, sub: 0, i0: d.value, i1: 0, s: pos, e: d.next_pos),
+        }
+    } else if op == WASM_OP[#i64Const] {
+        match decode_sleb64(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> WInst(op:, sub: 0, i0: d.value, i1: 0, s: pos, e: d.next_pos),
+        }
+    } else if op is int[0x43..=0x44] {
+        sz = if op == WASM_OP[#f32Const] then 4 else 8;
+        if pos + 1 + sz <= code.len then WInst(
+            op:,
+            sub: 0,
+            i0: 0,
+            i1: 0,
+            s: pos,
+            e: pos + 1 + sz,
+        ) else #wasmDecodeError
+    } else { WInst(op:, sub: 0, i0: 0, i1: 0, s: pos, e: pos + 1) }
+}
+
+local decode_stream(code: [int]) -> [WInst] | #wasmDecodeError {
+    st = loop {
+        initial .pos = 0;
+        initial .depth = 0;
+        initial .out: [WInst] = [];
+        initial .ok = true;
+        while pos < code.len && ok;
+        match decode_one(code, pos) {
+            #wasmDecodeError -> {
+                ok' = false;
+            },
+            ins -> {
+                nd = if ins.op is int[0x02..=0x04] then depth + 1 else if ins.op == 0x0b then depth
+                    - 1 else depth;
+                if nd < -1 {
+                    ok' = false;
+                } else {
+                    out' = out.push(ins);
+                    pos' = ins.e;
+                    depth' = nd;
+                };
+            },
+        };
+    };
+    if st.ok && st.depth == -1 then st.out else #wasmDecodeError
+}
+
+local emit_inst(buf: [int], code: [int], x: WInst) -> [int] = if x.s >= 0 && x.e > x.s {
+    copy_sl(code, x.s, x.e, buf)
+} else if x.op == WASM_OP[#prefixSimd] && x.sub == SIMD_OP[#v128Load] {
+    emit_wasm_v128_load(buf, clamp_al(x.i0), clamp_u(x.i1))
+} else if x.op == WASM_OP[#prefixSimd] && x.sub == SIMD_OP[#v128Store] {
+    emit_wasm_v128_store(buf, clamp_al(x.i0), clamp_u(x.i1))
+} else if x.op is int[0x28..=0x3e] {
+    push_uleb_unchecked(push_uleb_unchecked(buf.push(x.op), clamp_u(x.i0)), clamp_u(x.i1))
+} else { buf };
+
+local stack_delta(x: WInst) -> int = if x.op is int[0x20, 0x23, 0x3f, 0x41..=0x44]
+    || x.op == WASM_OP[#prefixSimd] && x.sub == SIMD_OP[#v128Const] {
+    1
+} else if x.op is int[0x1a, 0x21, 0x24] {
+    -1
+} else if x.op is int[0x01, 0x22, 0x45, 0x50, 0x99..=0x9f, 0xa7..=0xc4] || is_load(x) { 0 } else if is_store(
+    x,
+)
+    || x.op == WASM_OP[#select] { -2 } else if x.op is int[0x46..=0x4f, 0x51..=0x66, 0x6a..=0x8a, 0xa0..=0xa5]
+    || x.op == WASM_OP[#prefixSimd] && x.sub is int[0xce, 0xf0, 0xf2] { -1 } else { -99 };
+
+local find_consumer(xs: [WInst], start: int) -> int {
+    lim = if start + 48 < xs.len then start + 48 else xs.len;
+    loop {
+        initial .j = start;
+        initial .rel = 0;
+        initial .hit = -1;
+        initial .done = false;
+        while j < lim && !done;
+        x = xs[j];
+        if rel == 0 && is_load(x) || rel == 1 && is_store(x) {
+            hit' = j;
+            done' = true;
+        } else {
+            d = stack_delta(x);
+            if d == -99 || rel + d < 0 {
+                done' = true;
+            } else {
+                rel' = rel + d;
+                j' = j + 1;
+            };
+        };
+    }.hit
+}
+
+local fold_once(xs: [WInst]) -> ([WInst], int) {
+    st = loop {
+        initial .i = 0;
+        initial .out: [WInst] = [];
+        initial .folds = 0;
+        initial .pat = -1;
+        initial .pk = 0;
+        while i < xs.len;
+        c = xs[i];
+        if i == pat {
+            out' = out.push(WInst(op: c.op, sub: c.sub, i0: c.i0, i1: c.i1 + pk, s: -1, e: -1));
+            pat' = -1;
+            pk' = 0;
+            i' = i + 1;
+        } else {
+            cand = pat < 0 && i + 1 < xs.len && c.op == WASM_OP[#i32Const] && c.i0 >= 0;
+            std = cand && xs[i + 1].op == WASM_OP[#i32Add];
+            comm = cand
+                && i + 2 < xs.len
+                && xs[i + 1].op == WASM_OP[#localGet]
+                && xs[i + 2].op == WASM_OP[#i32Add];
+            hit = if std then find_consumer(xs, i + 2) else if comm then find_consumer(xs, i + 3) else -1;
+            if hit >= 0 && xs[hit].i1 >= 0 && xs[hit].i1 + c.i0 <= 4294967295 {
+                out' = if comm then out.push(xs[i + 1]) else out;
+                pat' = hit;
+                pk' = c.i0;
+                folds' = folds + 1;
+                i' = i + (if comm then 3 else 2);
+            } else {
+                out' = out.push(c);
+                i' = i + 1;
+            };
+        };
+    };
+    (st.out, st.folds)
+}
+
+local run_offset_fold(code: [int]) -> ([int], int) | #wasmDecodeError = match decode_stream(code) {
+    #wasmDecodeError -> #wasmDecodeError,
+    init_xs -> {
+        st = loop it {
+            initial .xs = init_xs;
+            initial .tot = 0;
+            initial .chg = true;
+            while it < 6 && chg;
+            (nxt, f) = fold_once(xs);
+            xs' = nxt;
+            tot' = tot + f;
+            chg' = f > 0;
+        };
+        if st.tot == 0 { (code, 0) } else {
+            (
+                loop k {
+                    initial .b: [int] = [];
+                    while k < st.xs.len;
+                    b' = emit_inst(b, code, st.xs[k]);
+                }.b,
+                st.tot,
+            )
+        }
+    },
+};
+
+local op_i0(xs: [WInst], i: int, op: int, v: int) -> bool = i < xs.len && xs[i].op == op && xs[i].i0 == v;
+
+local is_addr(xs: [WInst], i: int, off_l: int) -> bool = xs[i].op == WASM_OP[#localGet]
+    && op_i0(xs, i + 1, WASM_OP[#localGet], off_l)
+    && xs[i + 2].op == WASM_OP[#i32Add];
+
+local emit_loc(b: [int], op: int, l: int) -> [int] = push_uleb_unchecked(b.push(op), clamp_u(l));
+
+local emit_addr(b: [int], base: int, off: int) -> [int] = emit_loc(
+    emit_loc(b, WASM_OP[#localGet], base),
+    WASM_OP[#localGet],
+    off,
+).push(WASM_OP[#i32Add]);
+
+local match_simd_sub(xs: [WInst], p: int) -> int {
+    if p + 29 >= xs.len { 0 } else {
+        idx_l = xs[p + 2].i0;
+        off_l = xs[p + 9].i0;
+        la = xs[p + 16].op;
+        lb = xs[p + 20].op;
+        ar = xs[p + 21].op;
+        st = xs[p + 22].op;
+        sub = if la == WASM_OP[#f64Load] && lb == WASM_OP[#f64Load] && st == WASM_OP[#f64Store] {
+            if ar == WASM_OP[#f64Add] then SIMD_OP[#f64x2Add] else if ar
+                == WASM_OP[#f64Mul] then SIMD_OP[#f64x2Mul] else 0
+        } else if la == WASM_OP[#i64Load]
+            && lb == WASM_OP[#i64Load]
+            && st == WASM_OP[#i64Store]
+            && ar == WASM_OP[#i64Add] { SIMD_OP[#i64x2Add] } else { 0 };
+        ok = sub > 0
+            && op_i0(xs, p, WASM_OP[#block], WASM_VAL[#blockVoid])
+            && op_i0(xs, p + 1, WASM_OP[#loop], WASM_VAL[#blockVoid])
+            && xs[p + 2].op == WASM_OP[#localGet]
+            && xs[p + 3].op == WASM_OP[#localGet]
+            && xs[p + 4].op == WASM_OP[#i32GeS]
+            && op_i0(xs, p + 5, WASM_OP[#brIf], 1)
+            && op_i0(xs, p + 6, WASM_OP[#localGet], idx_l)
+            && op_i0(xs, p + 7, WASM_OP[#i32Const], 3)
+            && xs[p + 8].op == WASM_OP[#i32Shl]
+            && xs[p + 9].op == WASM_OP[#localSet]
+            && is_addr(xs, p + 10, off_l)
+            && is_addr(xs, p + 13, off_l)
+            && is_addr(xs, p + 17, off_l)
+            && op_i0(xs, p + 23, WASM_OP[#localGet], idx_l)
+            && op_i0(xs, p + 24, WASM_OP[#i32Const], 1)
+            && xs[p + 25].op == WASM_OP[#i32Add]
+            && op_i0(xs, p + 26, WASM_OP[#localSet], idx_l)
+            && op_i0(xs, p + 27, WASM_OP[#br], 0)
+            && xs[p + 28].op == WASM_OP[#end]
+            && xs[p + 29].op == WASM_OP[#end];
+        if ok then sub else 0
+    }
+}
+
+local emit_idx_op(b: [int], idx_l: int, k: int, op: int) -> [int] = push_sleb_unchecked(
+    emit_loc(b, WASM_OP[#localGet], idx_l).push(WASM_OP[#i32Const]),
+    k,
+).push(op);
+
+local emit_vec_loop(buf: [int], xs: [WInst], p: int, sub: int[0..]) -> [int] {
+    idx_l = xs[p + 2].i0;
+    off_l = xs[p + 9].i0;
+    b0 = buf.push(WASM_OP[#block]).push(WASM_VAL[#blockVoid]).push(WASM_OP[#loop]).push(WASM_VAL[#blockVoid]);
+    b1 = emit_loc(emit_idx_op(b0, idx_l, 2, WASM_OP[#i32Add]), WASM_OP[#localGet], xs[p + 3].i0);
+    b2 = push_uleb_unchecked(b1.push(WASM_OP[#i32GtS]).push(WASM_OP[#brIf]), 1);
+    b3 = emit_loc(emit_idx_op(b2, idx_l, 3, WASM_OP[#i32Shl]), WASM_OP[#localSet], off_l);
+    b4 = emit_wasm_v128_load(
+        emit_addr(emit_addr(b3, xs[p + 10].i0, off_l), xs[p + 13].i0, off_l),
+        WASM_ALIGN[#a8],
+        clamp_u(xs[p + 16].i1),
+    );
+    b5 = emit_wasm_v128_load(emit_addr(b4, xs[p + 17].i0, off_l), WASM_ALIGN[#a8], clamp_u(xs[p + 20].i1));
+    b6 = emit_wasm_v128_store(emit_wasm_simd_op(b5, sub), WASM_ALIGN[#a8], clamp_u(xs[p + 22].i1));
+    b7 = emit_loc(emit_idx_op(b6, idx_l, 2, WASM_OP[#i32Add]), WASM_OP[#localSet], idx_l);
+    push_uleb_unchecked(b7.push(WASM_OP[#br]), 0).push(WASM_OP[#end]).push(WASM_OP[#end])
+}
+
+local is_tail_call(xs: [WInst], i: int, cfg: WasmSimdTailcallCfg) -> (bool, bool) {
+    c = xs[i];
+    sig_ok = c.i0 >= 0
+        && c.i0 < cfg.fn_result_types.len
+        && get_byte(cfg.fn_result_types, c.i0, -1) == cfg.self_result_type;
+    if !sig_ok { (false, false) } else if i + 1 < xs.len && xs[i + 1].op == WASM_OP[#return] {
+        (true, true)
+    } else {
+        (
+            loop {
+                initial .j = i + 1;
+                initial .ok = true;
+                while j < xs.len && ok;
+                if xs[j].op != WASM_OP[#end] {
+                    ok' = false;
+                };
+                j' = j + 1;
+            }.ok,
+            false,
+        )
+    }
+}
+
+local run_vec_and_tco(code: [int], cfg: WasmSimdTailcallCfg, st0: WasmSimdTailcallStats) -> (
+    [int],
+    WasmSimdTailcallStats,
+)
+    | #wasmDecodeError = match decode_stream(code) {
+    #wasmDecodeError -> #wasmDecodeError,
+    xs -> {
+        st = loop {
+            initial .i = 0;
+            initial .out: [int] = [];
+            initial .s = st0;
+            while i < xs.len;
+            sub = if cfg.simd128_enabled then match_simd_sub(xs, i) else 0;
+            if sub > 0 {
+                if sub == SIMD_OP[#i64x2Add] && !cfg.i64_small_range_proven {
+                    out' = copy_sl(code, xs[i].s, xs[i + 29].e, out);
+                    s' = s with { skipped_bigint_unverified = s.skipped_bigint_unverified + 1 };
+                } else {
+                    out' = copy_sl(code, xs[i].s, xs[i + 29].e, emit_vec_loop(out, xs, i, clamp_u(sub)));
+                    s' = s with {
+                        f64x2_add_emitted = s.f64x2_add_emitted
+                            + (if sub == SIMD_OP[#f64x2Add] then 1 else 0),
+                        f64x2_mul_emitted = s.f64x2_mul_emitted
+                            + (if sub == SIMD_OP[#f64x2Mul] then 1 else 0),
+                        i64x2_add_emitted = s.i64x2_add_emitted
+                            + (if sub == SIMD_OP[#i64x2Add] then 1 else 0),
+                        v128_loads_emitted = s.v128_loads_emitted + 2,
+                        v128_stores_emitted = s.v128_stores_emitted + 1,
+                    };
+                };
+                i' = i + 30;
+            } else if xs[i].op == WASM_OP[#call] {
+                (in_tail, has_ret) = is_tail_call(xs, i, cfg);
+                if in_tail && cfg.tail_call_enabled {
+                    out' = push_uleb_unchecked(out.push(WASM_OP[#returnCall]), clamp_u(xs[i].i0));
+                    s' = s with { return_calls_emitted = s.return_calls_emitted + 1 };
+                    i' = if has_ret then i + 2 else i + 1;
+                } else {
+                    out' = emit_inst(out, code, xs[i]);
+                    s' = if in_tail {
+                        s with { skipped_tailcall_disabled = s.skipped_tailcall_disabled + 1 }
+                    } else { s };
+                    i' = i + 1;
+                };
+            } else {
+                out' = emit_inst(out, code, xs[i]);
+                i' = i + 1;
+            };
+        };
+        (st.out, st.s)
+    },
+};
+
+/// Runs constant pointer offset folding, SIMD128 2-wide loop vectorization (`f64x2.add`, `f64x2.mul`,
+/// `i64x2.add`, `v128.load`, `v128.store`), and `return_call` (`0x12`) tail-call optimization on [code].
+wasm_simd128_tailcall_opt_body(code: [int], cfg: WasmSimdTailcallCfg) -> WasmSimdTailcallResult | WasmOptErr {
+    if !wasm_is_block_valtype(cfg.self_result_type) { #invalidOptConfig } else if cfg.cryptosafe {
+        WasmSimdTailcallResult(code:, stats: wasm_opt_stats_zero(true))
+    } else {
+        match if cfg.offset_fold_enabled then run_offset_fold(code) else (code, 0) {
+            #wasmDecodeError -> #wasmDecodeError,
+            (c1, f1) -> match run_vec_and_tco(
+                c1,
+                cfg,
+                wasm_opt_stats_zero(false) with { offsets_folded = f1 },
+            ) {
+                #wasmDecodeError -> #wasmDecodeError,
+                (c2, s2) -> WasmSimdTailcallResult(code: c2, stats: s2),
+            },
+        }
+    }
+}
