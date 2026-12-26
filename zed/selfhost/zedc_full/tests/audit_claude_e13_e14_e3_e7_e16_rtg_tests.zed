@@ -1,0 +1,422 @@
+//! Strict Red-Then-Green regression suite closing `CLAUDE_AUDIT` findings `E13`, `E14`, `E3`, `E7`, and `E16`
+//! (`PortCaps = []`, plain scalar constants only, normal + `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`):
+//! - E13: ARM64 9th+ caller-stack params in `lower_arm64_native_code` (9th/10th, interleaved, 4096-op
+//!   shifted-add) and `encode_arm64_ir_checked` / `emit_target_artifact` (swapped reg/stack) + negatives.
+//! - E14: ARM64 frames at `512`, `602`, `4096` ops split `sub/add sp` with zero canary overwrites; `4097`
+//!   fails closed.
+//! - E3: Unencodable 21-value functions fail with `#lowerFailed`; empty links fail with `#linkFailed`; Wasm
+//!   checked encoder rejects invalid opcodes.
+//! - E7: macOS `MH_OBJECT` & Windows COFF `.obj` (short + long symbols), rejecting executables as objects.
+//! - E16: Unknown ops, missing operands/const immediates, `opRet` refs, missing return, bad/OOB relocs,
+//!   `.zdebug_*`, macOS/Windows `strip`, and ARM64 error wording.
+
+PortCaps = [];
+
+import codegen.pure_zed_bridge.{Arm64BridgeIrFunc, WasmBridgeFunc, WasmBridgeModule};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{span_synthetic};
+import unit_image.{UI_RELOC, UI_SEC};
+import zedc.core.text.{str_contains};
+import zir.builder as zb;
+import zir.ir.{ZirModule};
+import zir.rc_insert.{plan_module_rc};
+import zedc_full.target_container_audit as tca;
+import zedc_full.target_dispatch as td;
+import zedc_full.target_dispatch_link as tdl;
+import zedc_full.target_emit.{encode_arm64_ir_checked, encode_x64_ir_checked};
+import zedc_full.target_emit_obj.{emit_macho64_obj};
+import zedc_full.target_emit_pe.{emit_coff_obj, emit_pe32p_image};
+import zedc_full.target_emit_wasi.{emit_wasm32_binary_checked};
+import zedc_full.tests.audit_e1_e19_helpers as ah;
+
+local SP_INIT = 65536;
+
+local CANARY_A = 51966;
+
+local CANARY_B = 57005;
+
+local CANARY_C = 48879;
+
+/// Executes one AArch64 instruction word [w] on `(regs, sp, mem)`, returning `(ok, done, regs', sp', mem')`.
+local step_a64(w: int, regs: [int], sp: int, mem: Map(int, int)) -> (bool, bool, [int], int, Map(int, int)) {
+    bad = (false, false, regs, sp, mem);
+    if w == 0xD65F03C0 { (true, true, regs, sp, mem) } else if bitAnd(w, 0xFF8003FF) == 0xD10003FF {
+        imm = bitAnd(shr(w, 10), 0xFFF);
+        (true, false, regs, sp - (if bitAnd(shr(w, 22), 1) == 1 then shl(imm, 12) else imm), mem)
+    } else if bitAnd(w, 0xFF8003FF) == 0x910003FF {
+        imm = bitAnd(shr(w, 10), 0xFFF);
+        (true, false, regs, sp + (if bitAnd(shr(w, 22), 1) == 1 then shl(imm, 12) else imm), mem)
+    } else if bitAnd(w, 0xFF8003E0) == 0x910003E0 {
+        rd = bitAnd(w, 31);
+        imm = bitAnd(shr(w, 10), 0xFFF);
+        d = if bitAnd(shr(w, 22), 1) == 1 then shl(imm, 12) else imm;
+        if rd < regs.len then (true, false, ah.set_at(regs, rd, sp + d), sp, mem) else bad
+    } else if bitAnd(w, 0xFFC003E0) == 0xF90003E0 {
+        rt = bitAnd(w, 31);
+        if rt < regs.len {
+            (true, false, regs, sp, mem.set(sp + bitAnd(shr(w, 10), 0xFFF) * 8, regs[rt]))
+        } else { bad }
+    } else if bitAnd(w, 0xFFC00000) == 0xF9400000 {
+        rt = bitAnd(w, 31);
+        rn = bitAnd(shr(w, 5), 31);
+        base = if rn == 31 then sp else if rn < regs.len then regs[rn] else -1;
+        if rt < regs.len && base >= 0 {
+            v = mem.get(base + bitAnd(shr(w, 10), 0xFFF) * 8) else #notFound -> @sentinel 0;
+            (true, false, ah.set_at(regs, rt, v), sp, mem)
+        } else { bad }
+    } else if bitAnd(w, 0xFFE0FFE0) == 0xAA0003E0 {
+        rd = bitAnd(w, 31);
+        rm = bitAnd(shr(w, 16), 31);
+        if rd < regs.len && rm < regs.len then (true, false, ah.set_at(regs, rd, regs[rm]), sp, mem) else bad
+    } else if bitAnd(w, 0xFF800000) == 0xD2800000 {
+        rd = bitAnd(w, 31);
+        hw = bitAnd(shr(w, 21), 3);
+        if rd < regs.len {
+            (true, false, ah.set_at(regs, rd, shl(bitAnd(shr(w, 5), 0xFFFF), hw * 16)), sp, mem)
+        } else { bad }
+    } else if bitAnd(w, 0xFFE0FC00) == 0x8B000000 {
+        rd = bitAnd(w, 31);
+        rn = bitAnd(shr(w, 5), 31);
+        rm = bitAnd(shr(w, 16), 31);
+        if rd < regs.len && rn < regs.len && rm < regs.len {
+            (true, false, ah.set_at(regs, rd, regs[rn] + regs[rm]), sp, mem)
+        } else { bad }
+    } else { bad }
+}
+
+/// Executes AArch64 machine code [code] with `x0..x7 = 1..8`, `sp = 65536`, and caller stack [mem0].
+local exec_a64(code: [int], mem0: Map(int, int)) -> (bool, int, int, Map(int, int)) {
+    regs0 = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    st = loop step {
+        initial .pc = 0;
+        initial .regs = regs0;
+        initial .sp = SP_INIT;
+        initial .mem = mem0;
+        initial .ok = true;
+        initial .done = false;
+        while pc + 4 <= code.len && ok && !done && step < 32768;
+        (ok1, done1, r1, sp1, m1) = step_a64(ah.u32(code, pc), regs, sp, mem);
+        ok' = ok1;
+        done' = done1;
+        regs' = r1;
+        sp' = sp1;
+        mem' = m1;
+        pc' = if done1 then pc else pc + 4;
+    };
+    (st.ok && st.done, st.regs[0], st.sp, st.mem)
+}
+
+local mk_zir_9param() -> (ZirModule, StringInterner) {
+    sp = span_synthetic();
+    (it, sm) = interner_intern(interner_new(), "main");
+    ps = for _i in 0..<9 { zb.param_spec_typed(#none, #int) };
+    (b1, fid, body, pvs) = match zb.builder_begin_function(zb.builder_new(), { raw: sm.raw }, ps, true, sp) {
+        #err(_) -> @sentinel ((zb.builder_new(), 0, 0, [])),
+        ok -> ok,
+    };
+    bf = match zb.builder_set_region_results(b1, body, [pvs[8]]) { #err(_) -> @sentinel b1, bn -> bn };
+    (zb.builder_finish(zb.builder_set_entry(bf, fid)), it)
+}
+
+local mk_chain_a64(n: int) -> Arm64BridgeIrFunc {
+    ops = loop i {
+        initial .a: [int] = [];
+        while i < n - 1;
+        a*.push(if i < 2 then 0 else 5);
+    }.a.push(50);
+    imm = ah.set_at(ah.set_at(ah.fill_i(n, 0), 0, 1), 1, 1);
+    a0 = loop i {
+        initial .a: [int] = [];
+        while i < n;
+        a*.push(if i == n - 1 then n - 2 else if i >= 2 then i - 1 else 0);
+    }.a;
+    a1 = loop i {
+        initial .a: [int] = [];
+        while i < n;
+        a*.push(if i >= 2 && i < n - 1 then 1 else 0);
+    }.a;
+    ah.mk_a64(ops, a0, a1, imm)
+}
+
+local seed_caller_stack() -> Map(int, int) = Map()
+    .set(SP_INIT, 99)
+    .set(SP_INIT + 8, 100)
+    .set(SP_INIT + 16, CANARY_A)
+    .set(SP_INIT + 4096, CANARY_B)
+    .set(SP_INIT + 4816, CANARY_C);
+
+local canaries_intact(m: Map(int, int)) -> bool = (m.get(SP_INIT) else #notFound -> @sentinel 0) == 99
+    && (m.get(SP_INIT + 8) else #notFound -> @sentinel 0) == 100
+    && (m.get(SP_INIT + 16) else #notFound -> @sentinel 0) == CANARY_A
+    && (m.get(SP_INIT + 4096) else #notFound -> @sentinel 0) == CANARY_B
+    && (m.get(SP_INIT + 4816) else #notFound -> @sentinel 0) == CANARY_C;
+
+local run_ok(code: [int], m0: Map(int, int), want: int) -> bool {
+    (ok, rv, sp, me) = exec_a64(code, m0);
+    ok && rv == want && sp == SP_INIT && canaries_intact(me)
+}
+
+/// E13 part 1: `lower_arm64_native_code` 9th/10th caller-stack params, interleaved `opConst` + `opParam`, and
+/// 4096-op shifted-add `add x9, sp, #8, lsl #12` caller-stack load.
+local test_e13_lower_stack_params() -> int {
+    m0 = seed_caller_stack();
+    p9 = ah.mk_a64(ah.fill_i(9, 2).push(50), ah.fill_i(9, 0).push(8), [], ah.iota_i(9).push(0));
+    p10_sum = ah.mk_a64(
+        ah.fill_i(10, 2).push(5).push(50),
+        ah.fill_i(10, 0).push(8).push(10),
+        ah.fill_i(10, 0).push(9).push(0),
+        ah.iota_i(10).push(0).push(0),
+    );
+    interleaved = ah.mk_a64([0, 2, 2, 5, 50], [0, 0, 0, 1, 3], [0, 0, 0, 2, 0], [42, 0, 8, 0, 0]);
+    big_p9 = ah.mk_a64(
+        [2].concat(ah.fill_i(4094, 0)).push(50),
+        ah.fill_i(4095, 0).push(0),
+        [],
+        [8].concat(ah.fill_i(4095, 0)),
+    );
+    match (
+        tdl.lower_arm64_native_code(p9),
+        tdl.lower_arm64_native_code(p10_sum),
+        tdl.lower_arm64_native_code(interleaved),
+        tdl.lower_arm64_native_code(big_p9),
+    ) {
+        (#ok((c9, _)), #ok((c10, _)), #ok((ci, _)), #ok((cb, _))) -> if run_ok(c9, m0, 99)
+            && run_ok(c10, m0, 199)
+            && run_ok(ci, m0, 100)
+            && run_ok(cb, m0, 99) { 0 } else { 10 },
+        _ -> 11,
+    }
+}
+
+/// E13 part 2: `encode_arm64_ir_checked` & `emit_target_artifact` 9th+ caller-stack params + negatives.
+local test_e13_reg_and_neg_params() -> int {
+    m0 = seed_caller_stack();
+    p9 = ah.mk_a64(ah.fill_i(9, 2).push(50), ah.fill_i(9, 0).push(8), [], ah.iota_i(9).push(0));
+    swap_stk = ah.mk_a64([2, 2, 5, 50], [0, 0, 0, 2], [0, 0, 1, 0], [8, 0, 0, 0]);
+    reg_ok = match (encode_arm64_ir_checked(p9), encode_arm64_ir_checked(swap_stk)) {
+        (#ok(b9), #ok(bsw)) -> run_ok(b9, m0, 99) && run_ok(bsw, m0, 100),
+        _ -> false,
+    };
+    (z9, it9) = mk_zir_9param();
+    e2e_ok = match plan_module_rc(z9) {
+        #ok(rc9) -> td.emit_target_artifact(
+            z9,
+            rc9,
+            it9,
+            #arm64LinuxElf,
+            #objectBytes,
+            td.target_emit_options_default("main"),
+        ) is #ok(_),
+        #err(_) -> false,
+    };
+    neg_ok = tdl.lower_arm64_native_code(ah.mk_a64([2, 50], [0, 0], [], [-1, 0])) is #err(_)
+        && tdl.lower_arm64_native_code(ah.mk_a64([2, 50], [0, 0], [], [10000000, 0])) is #err(_)
+        && encode_arm64_ir_checked(ah.mk_a64([2, 50], [0, 0], [], [-1, 0])) is #err(_)
+        && encode_arm64_ir_checked(ah.mk_a64([2, 50], [0, 0], [], [10000000, 0])) is #err(_);
+    if !reg_ok { 12 } else if !e2e_ok { 13 } else if !neg_ok { 14 } else { 0 }
+}
+
+/// E14: ARM64 frames at `512`, `602`, and `4096` ops split `SP` cleanly with zero caller-stack corruption,
+/// while `4097` ops fails closed.
+local test_e14_arm64_large_frames() -> int {
+    m0 = seed_caller_stack();
+    sizes = [512, 602, 4096];
+    want_w0 = [0xD14007FF, 0xD14007FF, 0xD14023FF];
+    ok_all = loop si {
+        initial .ok = true;
+        while si < sizes.len && ok;
+        n = sizes[si];
+        ok' = match tdl.lower_arm64_native_code(mk_chain_a64(n)) {
+            #err(_) -> false,
+            #ok((bs, _)) -> {
+                w1_ok = if n == 602 then ah.u32(bs, 4) == 0xD10B43FF else true;
+                run_ok(bs, m0, n - 2) && ah.u32(bs, 0) == want_w0[si] && w1_ok
+            },
+        };
+    }.ok;
+    if !ok_all { 20 } else if tdl.lower_arm64_native_code(
+        ah.mk_a64(ah.fill_i(4096, 0).push(50), [], [], []),
+    ) is #err(_) { 0 } else { 21 }
+}
+
+/// E3: Unencodable 21-value functions fail closed with `#lowerFailed`, empty link payloads fail with
+/// `#linkFailed`, and Wasm checked encoder rejects bad opcodes.
+local test_e3_unencodable_fail_closed() -> int {
+    opts = td.target_emit_options_default("main");
+    (z21, it21) = ah.mk_const_chain_zir(20);
+    (z2, it2) = ah.mk_binop_zir(10, 3, #add);
+    match (plan_module_rc(z21), plan_module_rc(z2)) {
+        (#ok(rc21), #ok(rc2)) -> {
+            x64_err = match td.emit_target_artifact(z21, rc21, it21, #x64LinuxElf, #objectBytes, opts) {
+                #err(#lowerFailed(m)) -> str_contains(m, "vreg 14 exceeds available GPRs"),
+                _ -> false,
+            };
+            a64_err = match td.emit_target_artifact(z21, rc21, it21, #arm64LinuxElf, #objectBytes, opts) {
+                #err(#lowerFailed(m)) -> str_contains(m, "exceeds available GPRs"),
+                _ -> false,
+            };
+            emp = tdl.NativeLinkImage(code: [], rodata: [], data: [], relocs: [], entry_name: "main");
+            link_errs = td.emit_target_artifact(
+                z21,
+                rc21,
+                it21,
+                #x64LinuxElf,
+                #linkedExecutable,
+                opts,
+            ) is #err(#lowerFailed(_))
+                && td.emit_target_artifact(z21, rc21, it21, #arm64LinuxElf, #linkedExecutable, opts) is #err(
+                    #lowerFailed(_),
+                )
+                && td.link_target_artifact(#x64LinuxElf, [], 0, true) is #err(#linkFailed(_))
+                && td.link_target_artifact(#arm64LinuxElf, [], 42, true) is #err(#linkFailed(_))
+                && td.link_target_artifact(#x64MacosMacho, [], 0, true) is #err(#linkFailed(_))
+                && td.link_target_artifact(#x64WindowsPe, [], 0, true) is #err(#linkFailed(_))
+                && tdl.link_native_image(#x64LinuxElf, emp, true) is #err(#linkFailed(_));
+            bad_fn = WasmBridgeFunc(
+                export_name: "main",
+                param_types: [],
+                ret_type: 126,
+                local_types: [],
+                ops: [99],
+                arg0: [0],
+                arg1: [0],
+            );
+            bad_wm = WasmBridgeModule(
+                funcs: [bad_fn],
+                use_gc: false,
+                mem_pages: 0,
+                data_bytes: [],
+                br_tables: [],
+                is_cryptosafe: false,
+            );
+            pos_ok = td.emit_target_artifact(z2, rc2, it2, #x64LinuxElf, #objectBytes, opts) is #ok(_)
+                && td.emit_target_artifact(z2, rc2, it2, #arm64LinuxElf, #objectBytes, opts) is #ok(_);
+            if x64_err && a64_err && link_errs && emit_wasm32_binary_checked(bad_wm) is #err(_) && pos_ok {
+                0
+            } else { 30 }
+        },
+        _ -> 31,
+    }
+}
+
+/// E7: Genuine Mach-O `MH_OBJECT` & Windows COFF `.obj` (short + long symbols), rejecting executables as
+/// objects.
+local test_e7_macos_windows_object_format() -> int {
+    opts = td.target_emit_options_default("main");
+    (za, ita) = ah.mk_binop_zir(10, 3, #add);
+    match plan_module_rc(za) {
+        #err(_) -> 40,
+        #ok(rca) -> match (
+            td.emit_target_artifact(za, rca, ita, #x64MacosMacho, #objectBytes, opts),
+            td.emit_target_artifact(za, rca, ita, #arm64MacosMacho, #objectBytes, opts),
+            td.emit_target_artifact(za, rca, ita, #x64WindowsPe, #objectBytes, opts),
+            td.emit_target_artifact(za, rca, ita, #arm64WindowsPe, #objectBytes, opts),
+            td.emit_target_artifact(za, rca, ita, #x64MacosMacho, #linkedExecutable, opts),
+            td.emit_target_artifact(za, rca, ita, #x64WindowsPe, #linkedExecutable, opts),
+        ) {
+            (#ok(mx), #ok(ma), #ok(wx), #ok(wa), #ok(ex_m), #ok(ex_w)) -> {
+                macho_ok = ah.u32(mx.bytes, 0) == 0xFEEDFACF
+                    && ah.u32(mx.bytes, 12) == 1
+                    && ah.u32(mx.bytes, 16) == 2
+                    && ah.u32(ma.bytes, 0) == 0xFEEDFACF
+                    && ah.u32(ma.bytes, 12) == 1
+                    && tca.audit_macho64_obj(mx.bytes, 16777223) is #ok
+                    && tca.audit_macho64_obj(ma.bytes, 16777228) is #ok
+                    && tca.audit_macho64_obj(ex_m.bytes, 16777223) is #err(_);
+                long_coff = emit_coff_obj(34404, [195], "zed_long_export_symbol");
+                coff_ok = ah.u16(wx.bytes, 0) == 34404
+                    && ah.u16(wx.bytes, 16) == 0
+                    && ah.u16(wa.bytes, 0) == 43620
+                    && ah.u16(wa.bytes, 16) == 0
+                    && tca.audit_coff_obj(wx.bytes, 34404) is #ok
+                    && tca.audit_coff_obj(wa.bytes, 43620) is #ok
+                    && tca.audit_coff_obj(long_coff, 34404) is #ok
+                    && tca.audit_coff_obj(emit_pe32p_image(34404, [195]), 34404) is #err(_)
+                    && tca.audit_coff_obj(ex_w.bytes, 34404) is #err(_);
+                pair_ok = td.verify_container_bytes(#x64MacosMacho, mx.bytes, ex_m.bytes, true) is #ok
+                    && td.verify_container_bytes(#x64MacosMacho, ex_m.bytes, ex_m.bytes, true) is #err(
+                        #verifyFailed(_),
+                    )
+                    && td.verify_container_bytes(#x64WindowsPe, wx.bytes, ex_w.bytes, true) is #ok
+                    && td.verify_container_bytes(#x64WindowsPe, ex_w.bytes, ex_w.bytes, true) is #err(
+                        #verifyFailed(_),
+                    );
+                if macho_ok && coff_ok && pair_ok then 0 else 41
+            },
+            _ -> 42,
+        },
+    }
+}
+
+local mk_rel_img(rodata: [int], off: int, target_sec: int) -> tdl.NativeLinkImage = tdl.NativeLinkImage(
+    code: [195],
+    rodata:,
+    data: [],
+    relocs: [tdl.NativeSectionReloc(off:, kind: UI_RELOC[#x64Pc32], target_sec:, addend: 0)],
+    entry_name: "main",
+);
+
+/// E16: Unknown ops, missing operands/const immediates, `opRet` refs, missing return, bad/OOB relocs,
+/// `.zdebug_*`, macOS/Windows `strip`, and ARM64 error wording.
+local test_e16_dispatch_link_hygiene() -> int {
+    low_neg = tdl.lower_arm64_native_code(ah.mk_a64([], [], [], [])) is #err(_)
+        && tdl.lower_arm64_native_code(ah.mk_a64([99, 50], [0, 0], [], [0, 0])) is #err(_)
+        && tdl.lower_arm64_native_code(ah.mk_a64([0, 50], [0, 0], [], [])) is #err(_)
+        && tdl.lower_arm64_native_code(ah.mk_a64([2, 50], [0, 0], [], [])) is #err(_)
+        && tdl.lower_arm64_native_code(ah.mk_a64([0, 0, 5, 50], [0, 0], [0, 0], [1, 2, 0, 0])) is #err(_)
+        && tdl.lower_arm64_native_code(
+            ah.mk_a64([0, 50, 5, 50], [0, 0, 1, 2], [0, 0, 0, 0], [1, 0, 0, 0]),
+        ) is #err(_)
+        && tdl.lower_arm64_native_code(ah.mk_a64([0], [], [], [7])) is #err(_)
+        && encode_x64_ir_checked(ah.mk_x64([0, 44], [0, 0], [], [])) is #err(_)
+        && encode_arm64_ir_checked(ah.mk_a64([0, 50], [0, 0], [], [])) is #err(_)
+        && encode_x64_ir_checked(ah.mk_x64([99, 44], [0, 0], [], [0, 0])) is #err(_)
+        && encode_arm64_ir_checked(ah.mk_a64([99, 50], [0, 0], [], [0, 0])) is #err(_);
+    rel_ok = tdl.build_native_unit_with_sections(#x64LinuxElf, mk_rel_img([], 0, 99)) is #err(_)
+        && tdl.build_native_unit_with_sections(#x64LinuxElf, mk_rel_img([], 0, UI_SEC[#rodata])) is #err(_)
+        && tdl.build_native_unit_with_sections(#x64LinuxElf, mk_rel_img([1], 1, UI_SEC[#rodata])) is #err(_);
+    zdbg = ah.mk_zdbg_elf();
+    pe_un = ah.set_at(emit_pe32p_image(34404, [195]), 64 + 4 + 12, 1);
+    strip_ok = tca.audit_elf64_sections_and_dwarf(zdbg, 62, true) is #err(_)
+        && tca.audit_elf64_sections_and_dwarf(zdbg, 62, false) is #ok
+        && tca.verify_linked_bytes(#x64LinuxElf, zdbg, true) is #err(#linkFailed(_))
+        && tca.verify_linked_bytes(#x64MacosMacho, emit_macho64_obj(16777223, [195], "main"), true) is #err(
+            #linkFailed(_),
+        )
+        && tca.verify_linked_bytes(#x64WindowsPe, pe_un, true) is #err(#linkFailed(_))
+        && tca.verify_linked_bytes(#x64WindowsPe, pe_un, false) is #ok;
+    (zeq, iteq) = ah.mk_binop_zir(1, 2, #eq);
+    arm_ok = match plan_module_rc(zeq) {
+        #ok(rceq) -> match td.emit_target_artifact(
+            zeq,
+            rceq,
+            iteq,
+            #arm64LinuxElf,
+            #objectBytes,
+            td.target_emit_options_default("main"),
+        ) {
+            #err(#lowerFailed(m)) -> str_contains(m, "arm64 bridge") && !str_contains(m, "x64 bridge"),
+            _ -> false,
+        },
+        #err(_) -> false,
+    };
+    if !low_neg { 50 } else if !rel_ok { 51 } else if !strip_ok { 52 } else if !arm_ok { 53 } else { 0 }
+}
+
+/// Runs all E13, E14, E3, E7, and E16 RTG tests (`0` on full pass).
+main() -> int {
+    r1 = test_e13_lower_stack_params();
+    if r1 != 0 { r1 } else {
+        r2 = test_e13_reg_and_neg_params();
+        if r2 != 0 { r2 } else {
+            r3 = test_e14_arm64_large_frames();
+            if r3 != 0 { r3 } else {
+                r4 = test_e3_unencodable_fail_closed();
+                if r4 != 0 { r4 } else {
+                    r5 = test_e7_macos_windows_object_format();
+                    if r5 != 0 { r5 } else { test_e16_dispatch_link_hygiene() }
+                }
+            }
+        }
+    }
+}
