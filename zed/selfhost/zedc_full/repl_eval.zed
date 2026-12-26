@@ -1,0 +1,409 @@
+//! Unified compiler-shared `zedi` / `zedsh` REPL frontend and evaluation pipeline (`PortCaps = []`).
+//!
+//! Routes chunk classification, AST-driven trailing-semicolon promotion, transactional declaration commits,
+//! `:type` inspection, and expression evaluation through one single path backed by `syntax.parser` (the exact
+//! `#dotAssign` parser facade shared with `stage1_driver.parse_decl`) and `ws_eval_run` — with zero ad-hoc
+//! string-rewriting divergence and plain scalar `local` constants (zero module-level heap Map literals).
+
+PortCaps = [];
+
+import diag.text_util.{json_quote_str, str_trim};
+import intern.interner.{interner_new, interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import span.types.{file_id_new};
+import syntax.ast.{
+    AstArena,
+    arena_decl,
+    arena_decl_span,
+    arena_expr,
+    arena_expr_span,
+    arena_stmt,
+    arena_stmt_span,
+};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.format.text_util.{str_starts_with, str_strip_prefix};
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
+import zedc.core.text.{str_contains, str_join};
+import zedc_full.multicall_core.{
+    desugar_shell_pipeline_core,
+    is_module_with_main_core,
+    render_eval_result_core,
+};
+import zedc_full.ws_eval_ops.{render_ws_val};
+import zedc_full.ws_eval_run.{WsEvalReport, eval_sources_main_with_args, ws_eval_engine_name};
+import zedc_full.ws_eval_val.{WsVal};
+
+/// Plain scalar byte constants (zero module-level heap Map allocations).
+local REPL_SEMI_BYTE = 59;
+
+local REPL_BLOCK_WRAP_OFF = 2;
+
+/// Classification of one balanced REPL input chunk (`#chunkBind`, `#chunkDecls`, or `#chunkExpr`).
+type ReplChunkKind = #chunkBind(Utf8String, Utf8String, Utf8String)
+    | #chunkDecls([(Utf8String, Utf8String)])
+    | #chunkExpr;
+
+/// Pure REPL session bindings and execution mode carried across submissions.
+struct ReplLiveState { defs_map: Map(Utf8String, Utf8String), def_order: [Utf8String], interp: bool }
+
+/// Creates a fresh empty [ReplLiveState].
+repl_live_state_new(init_interp: bool) -> ReplLiveState = ReplLiveState(
+    defs_map: Map(),
+    def_order: [],
+    interp: init_interp,
+);
+
+/// Slices UTF-8 byte range `[lo..hi)` of [s], falling back to `""` on invalid bounds.
+local repl_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+/// Unwraps `#annotated` wrappers around top-level declaration [raw_id].
+local unwrap_decl_id(a: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    initial .done = false;
+    while !done;
+    match arena_decl(a, cur) {
+        #annotated(da) -> {
+            cur' = da.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Renders all committed declarations of [lst] in deterministic insertion order.
+render_live_defs(lst: ReplLiveState) -> Utf8String {
+    parts = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < lst.def_order.len;
+        v = lst.defs_map.get(lst.def_order[i]) else #notFound -> @sentinel "";
+        if v != "" {
+            acc*.push(v);
+        };
+    }.acc;
+    str_join(parts, "\n")
+}
+
+/// Upserts declaration [decl_src] under [name] in [lst], preserving insertion order on updates.
+upsert_live_def(lst: ReplLiveState, name: Utf8String, decl_src: Utf8String) -> ReplLiveState {
+    ord = if lst.defs_map.contains(name) then lst.def_order else lst.def_order.push(name);
+    lst with { defs_map = lst.defs_map.set(name, decl_src), def_order = ord }
+}
+
+/// Formats leaf type label for `:type` display.
+local ws_val_leaf_ty(v: WsVal) -> Utf8String = match v {
+    #vInt(_) -> "int",
+    #vF64(_) -> "f64",
+    #vRat(_) -> "rat",
+    #vBool(_) -> "bool",
+    #vStr(_) -> "Utf8String",
+    (#vAtom(a) | #vFail(a)) -> "#" ++ a,
+    #vUnit -> "()",
+    #vArray(_) -> "[any]",
+    #vTuple(_) -> "tuple",
+    #vRecord(_) -> "record",
+    #vMap(_) -> "Map",
+    #vSet(_) -> "Set",
+    (#vFn(_, _) | #vClosure(_, _, _, _)) -> "fn",
+    #vUnavailableStream(_) -> "stream",
+};
+
+/// Formats runtime type summary for `:type <expr>`.
+ws_val_ty(v: WsVal) -> Utf8String = match v {
+    #vArray(xs) -> if xs.len == 0 then "[any]" else "[" ++ ws_val_leaf_ty(xs[0]) ++ "]",
+    #vTuple(xs) -> "(" ++ str_join(xs.map(ws_val_leaf_ty), ", ") ++ ")",
+    #vMap(es) -> if es.len == 0 { "Map(any, any)" } else {
+        (k0, v0) = es[0];
+        "Map(" ++ ws_val_leaf_ty(k0) ++ ", " ++ ws_val_leaf_ty(v0) ++ ")"
+    },
+    #vSet(es) -> if es.len == 0 then "Set(any)" else "Set(" ++ ws_val_leaf_ty(es[0]) ++ ")",
+    other -> ws_val_leaf_ty(other),
+};
+
+/// Promotes a trailing-semicolon top-level REPL expression statement (`expr;`, `expr; // note`,
+/// `a = 1; expr;`) into a tail expression using the shared compiler parser (`syntax.parser`), preserving
+/// explicit blocks (`{ a = 1; b = 2; }`), unit `()`, `return e;`, and fail-closing stray `;;`.
+unwrap_repl_expr_source(raw: Utf8String) -> Utf8String {
+    t = str_trim(raw);
+    if t == "" { "" } else {
+        wrapped = "{\n" ++ t ++ "\n}";
+        (_, a, root_eid, errs) = parse_expr_with_mode(file_id_new(0), wrapped, interner_new(), #dotAssign);
+        if errs.len > 0 { t } else {
+            match arena_expr(a, root_eid) {
+                #block(blk) -> if !(blk.tail is #none) || blk.stmts.len == 0 { t } else {
+                    last_sid = blk.stmts[blk.stmts.len - 1];
+                    match arena_stmt(a, last_sid) {
+                        #expr(_) -> match arena_stmt_span(a, last_sid) {
+                            #none -> t,
+                            sp -> if sp.end.raw > REPL_BLOCK_WRAP_OFF
+                                && sp.end.raw <= wrapped.byte_len
+                                && wrapped.byte_at(sp.end.raw - 1) == REPL_SEMI_BYTE {
+                                str_trim(repl_slice(wrapped, REPL_BLOCK_WRAP_OFF, sp.end.raw - 1))
+                            } else { t },
+                        },
+                        _ -> t,
+                    }
+                },
+                _ -> t,
+            }
+        }
+    }
+}
+
+/// Classifies trimmed balanced REPL chunk [ln] into `#chunkBind`, `#chunkDecls`, or `#chunkExpr` using the
+/// shared `#dotAssign` compiler parser (`syntax.parser.parse_module_with_mode`).
+classify_repl_chunk(ln: Utf8String) -> ReplChunkKind {
+    src0 = ln ++ "\n";
+    (it0, p0) = parse_module_with_mode(file_id_new(0), src0, interner_new(), #dotAssign);
+    last_b = if ln.byte_len > 0 then ln.byte_at(ln.byte_len - 1) else 0;
+    (src, it, parsed) = if p0.errors.len == 0 && p0.top_decls.len > 0 { (src0, it0, p0) } else if last_b
+        != REPL_SEMI_BYTE {
+        (_, _, _, e_errs) = parse_expr_with_mode(file_id_new(0), ln, interner_new(), #dotAssign);
+        if e_errs.len == 0 { (src0, it0, p0) } else {
+            s1 = ln ++ ";\n";
+            (it1, p1) = parse_module_with_mode(file_id_new(0), s1, interner_new(), #dotAssign);
+            if p1.errors.len == 0 && p1.top_decls.len > 0 { (s1, it1, p1) } else {
+                s2 = ln ++ "\n;\n";
+                (it2, p2) = parse_module_with_mode(file_id_new(0), s2, interner_new(), #dotAssign);
+                (s2, it2, p2)
+            }
+        }
+    } else { (src0, it0, p0) };
+    if parsed.errors.len > 0 || parsed.top_decls.len == 0 { #chunkExpr } else {
+        st = loop i {
+            initial .items: [(Utf8String, Utf8String)] = [];
+            initial .bind_init = "";
+            initial .ok = true;
+            while i < parsed.top_decls.len && ok;
+            rid = parsed.top_decls[i];
+            inn = unwrap_decl_id(parsed.arena, rid);
+            (nm, bi) = match arena_decl(parsed.arena, inn) {
+                #function(f) -> (interner_resolve_or_empty(it, f.name), ""),
+                #struct(s) -> (interner_resolve_or_empty(it, s.name), ""),
+                #typeAlias(t) -> (interner_resolve_or_empty(it, t.name), ""),
+                #bind(b) -> if b.targets.len == 1 {
+                    match b.targets[0] {
+                        #name(sym) -> (
+                            interner_resolve_or_empty(it, sym),
+                            match arena_expr_span(parsed.arena, b.value) {
+                                #none -> "",
+                                esp -> repl_slice(src, esp.start.raw, esp.end.raw),
+                            },
+                        ),
+                        _ -> ("", ""),
+                    }
+                } else { ("", "") },
+                _ -> ("", ""),
+            };
+            match arena_decl_span(parsed.arena, rid) {
+                #none -> {
+                    ok' = false;
+                },
+                sp -> if nm == "" {
+                    ok' = false;
+                } else {
+                    items*.push((nm, str_trim(repl_slice(src, sp.start.raw, sp.end.raw))));
+                    if parsed.top_decls.len == 1 {
+                        bind_init' = bi;
+                    };
+                },
+            };
+        };
+        if !st.ok || st.items.len == 0 { #chunkExpr } else if st.items.len == 1 && st.bind_init != "" {
+            (bn, bd) = st.items[0];
+            #chunkBind(bn, bd, st.bind_init)
+        } else { #chunkDecls(st.items) }
+    }
+}
+
+/// Evaluates one REPL snippet through the single unified compiler-shared AST path (`syntax.parser` +
+/// `ws_eval_run`), promoting trailing `;` expressions identically to bare expressions.
+eval_repl_unified(raw_code: Utf8String, defs_src: Utf8String, allow_pipes: bool) -> #ok(WsEvalReport)
+    | #err(Utf8String) {
+    trimmed = str_trim(raw_code);
+    if trimmed == "" {
+        #ok(WsEvalReport(value: #vUnit, engine: ws_eval_engine_name(), script_args: []))
+    } else {
+        match if allow_pipes then desugar_shell_pipeline_core(trimmed) else #ok(trimmed) {
+            #err(e) -> #err(e),
+            #ok(code) -> {
+                src = if defs_src == "" && is_module_with_main_core(code) { code } else {
+                    defs_src ++ "\nmain() {\n" ++ unwrap_repl_expr_source(code) ++ "\n}\n"
+                };
+                eval_sources_main_with_args("eval", ["eval"], Map().set("eval", src), [])
+            },
+        }
+    }
+}
+
+/// Returns `true` iff AST [root] in [a] is a pure non-empty literal safe to splice on variable rebinding.
+local is_safe_literal_ast(a: AstArena, root: ExprId) -> bool = loop {
+    initial .stk: [ExprId] = [root];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, cur) = match stk.pop() { (r, e) -> (r, e) };
+    (stk', ok') = match arena_expr(a, cur) {
+        (#int(_) | #float(_) | #rat(_) | #bool(_) | #string(_) | #atom(_)) -> (rest, true),
+        #unary(u) -> if u.op is #neg {
+            match arena_expr(a, u.operand) {
+                (#int(_) | #float(_) | #rat(_)) -> (rest, true),
+                _ -> (rest, false),
+            }
+        } else { (rest, false) },
+        (#array(xs) | #tuple(xs)) -> if xs.len == 0 { (rest, false) } else {
+            s2 = loop i {
+                initial .acc = rest;
+                while i < xs.len;
+                acc*.push(xs[i]);
+            }.acc;
+            (s2, true)
+        },
+        _ -> (rest, false),
+    };
+}.ok;
+
+/// Formats [val] as a literal source expression when safely rebindable (preserving `[...]` vs `(...)`), or
+/// `""` when the original declaration source must be kept verbatim.
+local safe_rebind_literal(val: WsVal) -> Utf8String = match val {
+    #vStr(txt) -> json_quote_str(txt),
+    _ -> {
+        rt = str_trim(render_ws_val(val));
+        if rt == "" || rt == "[]" || rt == "()" { "" } else {
+            (_, ra, re, rerrs) = parse_expr_with_mode(file_id_new(0), rt, interner_new(), #dotAssign);
+            if rerrs.len == 0 && is_safe_literal_ast(ra, re) then rt else ""
+        }
+    },
+};
+
+/// Evaluates and transactionally commits a single `#chunkBind` (`nm = init_expr;`) onto [lst].
+local step_repl_bind(
+    tool: Utf8String,
+    is_zedsh: bool,
+    json: bool,
+    lst: ReplLiveState,
+    nm: Utf8String,
+    decl_src: Utf8String,
+    init_expr: Utf8String,
+) -> (ReplLiveState, Utf8String, Utf8String, bool) {
+    defs_src = render_live_defs(lst);
+    eff_decl = if is_zedsh && str_contains(init_expr, "|>") {
+        match desugar_shell_pipeline_core(init_expr) {
+            #err(_) -> decl_src,
+            #ok(d) -> nm ++ " = " ++ d ++ ";",
+        }
+    } else { decl_src };
+    if !lst.defs_map.contains(nm) {
+        cand = upsert_live_def(lst, nm, eff_decl);
+        match eval_repl_unified(nm, render_live_defs(cand), false) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok(rep) -> (
+                cand,
+                render_eval_result_core(tool, render_ws_val(rep.value), rep.engine, json),
+                "",
+                false,
+            ),
+        }
+    } else {
+        match eval_repl_unified(init_expr, defs_src, is_zedsh) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok(rep) -> {
+                lit = safe_rebind_literal(rep.value);
+                store_decl = if lit != "" then nm ++ " = " ++ lit ++ ";" else eff_decl;
+                cand = upsert_live_def(lst, nm, store_decl);
+                match eval_repl_unified(nm, render_live_defs(cand), false) {
+                    #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+                    #ok(rep2) -> (
+                        cand,
+                        render_eval_result_core(tool, render_ws_val(rep2.value), rep2.engine, json),
+                        "",
+                        false,
+                    ),
+                }
+            },
+        }
+    }
+}
+
+/// Transactionally validates and commits one or more named declarations (`fn`, `struct`, `type`, or
+/// multi-binding chunks) onto [lst].
+local step_repl_decls(lst: ReplLiveState, items: [(Utf8String, Utf8String)]) -> (
+    ReplLiveState,
+    Utf8String,
+    Utf8String,
+    bool,
+) {
+    cand = loop i {
+        initial .cur = lst;
+        while i < items.len;
+        (nm, dsrc) = items[i];
+        cur' = upsert_live_def(cur, nm, dsrc);
+    }.cur;
+    match eval_repl_unified("0", render_live_defs(cand), false) {
+        #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+        #ok(_) -> (cand, "", "", false),
+    }
+}
+
+/// Evaluates one balanced REPL chunk against [lst] via the single compiler-shared pipeline, preserving list
+/// syntax, echoing binding values, transactionally validating declarations, and supporting `:help`, `:type`,
+/// `:defs`, `:vars`, `:mode`, `:reset`, `:quit`.
+step_repl_live_chunk(
+    tool: Utf8String,
+    is_zedsh: bool,
+    json: bool,
+    lst: ReplLiveState,
+    raw_chunk: Utf8String,
+) -> (ReplLiveState, Utf8String, Utf8String, bool) {
+    ln = str_trim(raw_chunk);
+    if ln == "" { (lst, "", "", false) } else if ln == ":quit" || ln == ":q" {
+        (lst, "", "", true)
+    } else if ln == ":help" {
+        (lst, "commands: :help :type <expr> :defs :vars :mode <auto|interp|jit> :reset :quit\n", "", false)
+    } else if ln == ":reset" { (repl_live_state_new(lst.interp), "reset ok\n", "", false) } else if ln
+        == ":mode" { (lst, if lst.interp then "mode=interp\n" else "mode=auto\n", "", false) } else if ln
+        == ":mode interp" { (lst with { interp = true }, "mode=interp\n", "", false) } else if ln
+        == ":mode jit"
+        || ln == ":mode auto" {
+        (lst with { interp = false }, if ln == ":mode jit" then "mode=jit\n" else "mode=auto\n", "", false)
+    } else if ln == ":defs" || ln == ":vars" {
+        joined = render_live_defs(lst);
+        (lst, if joined == "" then "" else joined ++ "\n", "", false)
+    } else if str_starts_with(ln, ":type ") {
+        rest = str_strip_prefix(ln, ":type ") else #none -> @sentinel "";
+        match eval_repl_unified(rest, render_live_defs(lst), is_zedsh) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok(rep) -> (
+                lst,
+                render_eval_result_core(tool, ws_val_ty(rep.value), rep.engine, json),
+                "",
+                false,
+            ),
+        }
+    } else if str_starts_with(ln, ":") {
+        (lst, "", "Error: unknown REPL command " ++ ln ++ "\n", false)
+    } else {
+        match classify_repl_chunk(ln) {
+            #chunkBind(nm, decl_src, init_expr) -> step_repl_bind(
+                tool,
+                is_zedsh,
+                json,
+                lst,
+                nm,
+                decl_src,
+                init_expr,
+            ),
+            #chunkDecls(items) -> step_repl_decls(lst, items),
+            #chunkExpr -> match eval_repl_unified(ln, render_live_defs(lst), is_zedsh) {
+                #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+                #ok(rep) -> (
+                    lst,
+                    render_eval_result_core(tool, render_ws_val(rep.value), rep.engine, json),
+                    "",
+                    false,
+                ),
+            },
+        }
+    }
+}
