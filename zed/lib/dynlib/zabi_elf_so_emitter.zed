@@ -1,0 +1,410 @@
+//! Pure-Zed (`PortCaps = []`) ELF64 `ET_DYN` shared-object layout builder and binary emitter.
+//!
+//! Constructs ELF64 header, `PT_LOAD` (`RX` + `RW`), `PT_DYNAMIC`, and `PT_GNU_RELRO` segments,
+//! C-exports-only `.dynsym` + `.dynstr`, read-only `.zed_abi`, RELRO-protected `.zed_got`, `.text`, `.data`,
+//! `.bss`, and section headers with alignment, W^X, containment, and overlap checks.
+
+PortCaps = [];
+
+import dynlib.zabi_elf_so_emitter_helpers.{
+    SectionDesc,
+    SegmentDesc,
+    align_up,
+    append_bytes,
+    build_shstrtab,
+    build_zed_abi_section,
+    bytes_valid_u8,
+    check_layout_containment_raw,
+    check_seg_align_raw,
+    emit_ehdr,
+    emit_phdrs,
+    emit_rw_and_shstrtab,
+    emit_shdrs,
+    emit_sym64,
+    is_valid_machine,
+    is_valid_page,
+    mk_sec,
+    mk_seg,
+    pad_to,
+    push_cstr,
+    ranges_overlap,
+    str_has_nul,
+    verify_elf64_so_raw,
+};
+
+/// Fail-closed error returned by ELF64 `ET_DYN` planning, validation, emission, and verification.
+type ElfSoErr = #invalidMachine
+    | #invalidPageSize
+    | #invalidAbiVersion
+    | #emptyText
+    | #emptySymbolName
+    | #invalidSymbolName
+    | #duplicateSymbol
+    | #symbolOutOfBounds
+    | #invalidByteValue
+    | #invalidGotSlots
+    | #invalidBssSize
+    | #segmentMisaligned
+    | #segmentOverlap
+    | #wxViolation
+    | #relroNotContained
+    | #relroNotPageAligned
+    | #dynamicNotContained
+    | #sectionOverlap
+    | #sectionNotContained
+    | #invalidElfHeader;
+
+/// ABI visibility of an exported symbol: only `#cExport` enters `.dynsym`.
+type ExportAbi = #cExport | #zedInternal;
+
+/// Symbol kind for an exported entry in `.text` (`#func`) or `.data` (`#data`).
+type ExportKind = #func | #data;
+
+/// Single symbol export descriptor supplied to the shared-object builder.
+struct SoExport { name: Utf8String, abi: ExportAbi, kind: ExportKind, section_offset: int, size: int }
+
+/// Complete input specification for building an ELF64 `ET_DYN` shared object.
+struct ElfSoSpec {
+    machine: int,
+    page_size: int,
+    soname: Utf8String,
+    abi_version: int,
+    text_bytes: [int],
+    data_bytes: [int],
+    bss_size: int,
+    zed_abi_payload: [int],
+    got_slots: [int],
+    exports: [SoExport],
+}
+
+/// Resolved `.dynsym` C-export symbol table entry.
+struct DynSymEntry {
+    name: Utf8String,
+    name_off: int,
+    st_info: int,
+    st_shndx: int,
+    st_value: int,
+    st_size: int,
+}
+
+/// Fully planned and validated ELF64 `ET_DYN` shared-object layout.
+struct ElfSoLayout {
+    machine: int,
+    page_size: int,
+    phoff: int,
+    shoff: int,
+    phnum: int,
+    shnum: int,
+    shstrndx: int,
+    segments: [SegmentDesc],
+    sections: [SectionDesc],
+    dynsyms: [DynSymEntry],
+    dynstr_bytes: [int],
+    zed_abi_bytes: [int],
+    soname_off: int,
+    c_export_count: int,
+    zed_internal_count: int,
+    got_slot_count: int,
+    relro_end: int,
+}
+
+/// Emitted ELF64 `ET_DYN` shared-object binary along with its validated layout.
+struct ElfSoImage { layout: ElfSoLayout, bytes: [int] }
+
+local struct DynPreBuild {
+    dynsyms: [DynSymEntry],
+    dynstr: [int],
+    soname_off: int,
+    c_count: int,
+    zed_count: int,
+}
+
+local PT_LOAD = 1;
+
+local SHF_ALLOC = 2;
+
+/// Constructs a baseline `ElfSoSpec` with canonical page size (`64 KiB` on AArch64, `4 KiB` else).
+elf_so_default_spec(machine: int, soname: Utf8String, text_bytes: [int]) -> ElfSoSpec = ElfSoSpec(
+    machine:,
+    page_size: if machine == 183 then 65536 else 4096,
+    soname:,
+    abi_version: 1,
+    text_bytes:,
+    data_bytes: [],
+    bss_size: 0,
+    zed_abi_payload: [],
+    got_slots: [],
+    exports: [],
+);
+
+local validate_exports(exps: [SoExport], text_len: int, data_len: int) -> bool | ElfSoErr = loop i {
+    initial .err: bool | ElfSoErr = true;
+    while i < exps.len && err is bool;
+    e = exps[i];
+    lim = match e.kind { #func -> text_len, #data -> data_len };
+    dup = loop j {
+        initial .found = false;
+        while j < i && !found;
+        found' = exps[j].name == e.name;
+    }.found;
+    err' = if e.name.byte_len == 0 { #emptySymbolName } else if str_has_nul(e.name) {
+        #invalidSymbolName
+    } else if e.section_offset < 0 || e.size < 0 || e.section_offset + e.size > lim {
+        #symbolOutOfBounds
+    } else if dup { #duplicateSymbol } else { true };
+}.err;
+
+local validate_spec(spec: ElfSoSpec) -> bool | ElfSoErr = if !is_valid_machine(spec.machine) {
+    #invalidMachine
+} else if !is_valid_page(spec.page_size) { #invalidPageSize } else if spec.abi_version <= 0 {
+    #invalidAbiVersion
+} else if spec.text_bytes.len == 0 { #emptyText } else if str_has_nul(spec.soname) {
+    #invalidSymbolName
+} else if !bytes_valid_u8(spec.text_bytes)
+    || !bytes_valid_u8(spec.data_bytes)
+    || !bytes_valid_u8(spec.zed_abi_payload) { #invalidByteValue } else if spec.got_slots.len > 65536 {
+    #invalidGotSlots
+} else if spec.bss_size < 0 { #invalidBssSize } else {
+    validate_exports(spec.exports, spec.text_bytes.len, spec.data_bytes.len)
+};
+
+local prebuild_dyn_tables(exports: [SoExport], soname: Utf8String) -> DynPreBuild {
+    d0: [int] = [0];
+    soname_off = if soname.byte_len > 0 then 1 else 0;
+    d1 = if soname.byte_len > 0 then push_cstr(d0, soname) else d0;
+    st = loop i {
+        initial .syms: [DynSymEntry] = [];
+        initial .strtab = d1;
+        initial .cc = 0;
+        initial .zc = 0;
+        while i < exports.len;
+        e = exports[i];
+        (syms', strtab', cc', zc') = match e.abi {
+            #cExport -> {
+                ent = DynSymEntry(
+                    name: e.name,
+                    name_off: strtab.len,
+                    st_info: match e.kind { #func -> 18, #data -> 17 },
+                    st_shndx: match e.kind { #func -> 4, #data -> 7 },
+                    st_value: e.section_offset,
+                    st_size: e.size,
+                );
+                (syms.push(ent), push_cstr(strtab, e.name), cc + 1, zc)
+            },
+            #zedInternal -> (syms, strtab, cc, zc + 1),
+        };
+    };
+    DynPreBuild(dynsyms: st.syms, dynstr: st.strtab, soname_off:, c_count: st.cc, zed_count: st.zc)
+}
+
+local resolve_dynsym_vaddrs(syms: [DynSymEntry], text_va: int, data_va: int) -> [DynSymEntry] = loop i {
+    initial .out: [DynSymEntry] = [];
+    while i < syms.len;
+    s = syms[i];
+    out*.push(s with { st_value = (if s.st_shndx == 4 then text_va else data_va) + s.st_value });
+}.out;
+
+/// Validates a single program header's alignment, size, and W^X constraints.
+check_segment_alignment(seg: SegmentDesc, page_size: int) -> bool | ElfSoErr = match check_seg_align_raw(
+    seg,
+    page_size,
+) {
+    0 -> true,
+    1 -> #invalidPageSize,
+    3 -> #wxViolation,
+    4 -> #relroNotPageAligned,
+    _ -> #segmentMisaligned,
+};
+
+/// Verifies that no two `PT_LOAD` segments overlap in either file offsets or virtual addresses.
+check_load_segments_no_overlap(segs: [SegmentDesc]) -> bool | ElfSoErr = loop i {
+    initial .res: bool | ElfSoErr = true;
+    while i < segs.len && res is bool;
+    a = segs[i];
+    res' = if a.p_type != PT_LOAD { true } else {
+        loop j {
+            initial .ok: bool | ElfSoErr = true;
+            while j < i && ok is bool;
+            b = segs[j];
+            ov = b.p_type == PT_LOAD
+                && (ranges_overlap(a.p_offset, a.p_filesz, b.p_offset, b.p_filesz)
+                    || ranges_overlap(a.p_vaddr, a.p_memsz, b.p_vaddr, b.p_memsz));
+            ok' = if ov then #segmentOverlap else true;
+        }.ok
+    };
+}.res;
+
+/// Verifies that no two `SHF_ALLOC` sections overlap in file offsets (non-`NOBITS`) or vaddrs.
+check_sections_no_overlap(secs: [SectionDesc]) -> bool | ElfSoErr = loop i {
+    initial .res: bool | ElfSoErr = true;
+    while i < secs.len && res is bool;
+    a = secs[i];
+    res' = if bitAnd(a.sh_flags, SHF_ALLOC) == 0 { true } else {
+        loop j {
+            initial .ok: bool | ElfSoErr = true;
+            while j < i && ok is bool;
+            b = secs[j];
+            ov = bitAnd(b.sh_flags, SHF_ALLOC) != 0
+                && (ranges_overlap(a.sh_addr, a.sh_size, b.sh_addr, b.sh_size)
+                    || a.sh_type != 8
+                        && b.sh_type != 8
+                        && ranges_overlap(a.sh_offset, a.sh_size, b.sh_offset, b.sh_size));
+            ok' = if ov then #sectionOverlap else true;
+        }.ok
+    };
+}.res;
+
+/// Validates complete ELF64 `ET_DYN` invariants: alignment, W^X, non-overlap, RELRO & containment.
+validate_so_layout(layout: ElfSoLayout) -> bool | ElfSoErr = if !is_valid_machine(layout.machine) {
+    #invalidMachine
+} else if !is_valid_page(layout.page_size) { #invalidPageSize } else if layout.segments.len != 4
+    || layout.sections.len != 10 { #invalidElfHeader } else {
+    al_ok = loop i {
+        initial .r: bool | ElfSoErr = true;
+        while i < layout.segments.len && r is bool;
+        r' = check_segment_alignment(layout.segments[i], layout.page_size);
+    }.r;
+    match al_ok {
+        (e is ElfSoErr) -> e,
+        _ -> match check_load_segments_no_overlap(layout.segments) {
+            (e is ElfSoErr) -> e,
+            _ -> match check_sections_no_overlap(layout.sections) {
+                (e is ElfSoErr) -> e,
+                _ -> match check_layout_containment_raw(layout.segments, layout.sections) {
+                    0 -> true,
+                    1 -> #relroNotContained,
+                    2 -> #dynamicNotContained,
+                    3 -> #wxViolation,
+                    4 -> #sectionNotContained,
+                    _ -> #sectionOverlap,
+                },
+            },
+        },
+    }
+};
+
+/// Plans and validates the complete ELF64 `ET_DYN` shared-object layout from `spec`.
+plan_elf64_so_layout(spec: ElfSoSpec) -> ElfSoLayout | ElfSoErr = match validate_spec(spec) {
+    (e is ElfSoErr) -> e,
+    _ -> {
+        pg = spec.page_size;
+        pre = prebuild_dyn_tables(spec.exports, spec.soname);
+        zabi = build_zed_abi_section(
+            spec.abi_version,
+            pre.c_count,
+            pre.zed_count,
+            spec.got_slots.len,
+            spec.zed_abi_payload,
+        );
+        dynsym_off = align_up(64 + 4 * 56, 8);
+        dynsym_sz = (pre.c_count + 1) * 24;
+        dynstr_off = dynsym_off + dynsym_sz;
+        zabi_off = align_up(dynstr_off + pre.dynstr.len, 16);
+        text_off = align_up(zabi_off + zabi.len, 16);
+        rx_end = text_off + spec.text_bytes.len;
+        rw_off = align_up(rx_end, pg);
+        dyn_sz = (if pre.soname_off > 0 then 8 else 7) * 16;
+        got_off = align_up(rw_off + dyn_sz, 8);
+        got_sz = spec.got_slots.len * 8;
+        relro_end = align_up(got_off + got_sz, pg);
+        data_off = relro_end;
+        data_sz = spec.data_bytes.len;
+        bss_va = align_up(data_off + data_sz, 16);
+        shstr_off = data_off + data_sz;
+        shstr_sz = build_shstrtab().len;
+        segs = [
+            mk_seg(PT_LOAD, 5, 0, 0, rx_end, rx_end, pg),
+            mk_seg(PT_LOAD, 6, rw_off, rw_off, shstr_off - rw_off, bss_va + spec.bss_size - rw_off, pg),
+            mk_seg(2, 6, rw_off, rw_off, dyn_sz, dyn_sz, 8),
+            mk_seg(1685382482, 4, rw_off, rw_off, relro_end - rw_off, relro_end - rw_off, 1),
+        ];
+        secs = [
+            mk_sec(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            mk_sec(1, 1, 11, SHF_ALLOC, dynsym_off, dynsym_off, dynsym_sz, 2, 1, 8, 24),
+            mk_sec(2, 9, 3, SHF_ALLOC, dynstr_off, dynstr_off, pre.dynstr.len, 0, 0, 1, 0),
+            mk_sec(3, 17, 1, SHF_ALLOC, zabi_off, zabi_off, zabi.len, 0, 0, 16, 0),
+            mk_sec(4, 26, 1, 6, text_off, text_off, spec.text_bytes.len, 0, 0, 16, 0),
+            mk_sec(5, 32, 6, 3, rw_off, rw_off, dyn_sz, 2, 0, 8, 16),
+            mk_sec(6, 41, 1, 3, got_off, got_off, got_sz, 0, 0, 8, 8),
+            mk_sec(7, 50, 1, 3, data_off, data_off, data_sz, 0, 0, 16, 0),
+            mk_sec(8, 56, 8, 3, bss_va, shstr_off, spec.bss_size, 0, 0, 16, 0),
+            mk_sec(9, 61, 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0),
+        ];
+        layout = ElfSoLayout(
+            machine: spec.machine,
+            page_size: pg,
+            phoff: 64,
+            shoff: align_up(shstr_off + shstr_sz, 8),
+            phnum: 4,
+            shnum: 10,
+            shstrndx: 9,
+            segments: segs,
+            sections: secs,
+            dynsyms: resolve_dynsym_vaddrs(pre.dynsyms, text_off, data_off),
+            dynstr_bytes: pre.dynstr,
+            zed_abi_bytes: zabi,
+            soname_off: pre.soname_off,
+            c_export_count: pre.c_count,
+            zed_internal_count: pre.zed_count,
+            got_slot_count: spec.got_slots.len,
+            relro_end:,
+        );
+        match validate_so_layout(layout) { (e is ElfSoErr) -> e, _ -> layout }
+    },
+};
+
+local serialize_so_bytes(layout: ElfSoLayout, spec: ElfSoSpec) -> [int] {
+    b0 = emit_ehdr(
+        [],
+        layout.machine,
+        layout.phoff,
+        layout.shoff,
+        layout.phnum,
+        layout.shnum,
+        layout.shstrndx,
+    );
+    b1 = emit_sym64(pad_to(emit_phdrs(b0, layout.segments), 8), 0, 0, 0, 0, 0);
+    b2 = loop i {
+        initial .out = b1;
+        while i < layout.dynsyms.len;
+        e = layout.dynsyms[i];
+        out' = emit_sym64(out, e.name_off, e.st_info, e.st_shndx, e.st_value, e.st_size);
+    }.out;
+    b3 = append_bytes(pad_to(append_bytes(b2, layout.dynstr_bytes), 16), layout.zed_abi_bytes);
+    b4 = append_bytes(pad_to(b3, 16), spec.text_bytes);
+    ds = layout.sections[2];
+    sy = layout.sections[1];
+    b5 = emit_rw_and_shstrtab(
+        b4,
+        layout.page_size,
+        ds.sh_addr,
+        sy.sh_addr,
+        ds.sh_size,
+        layout.soname_off,
+        spec.got_slots,
+        spec.data_bytes,
+    );
+    emit_shdrs(b5, layout.sections)
+}
+
+/// Plans, validates, and emits a complete ELF64 `ET_DYN` shared-object binary image.
+emit_elf64_so(spec: ElfSoSpec) -> ElfSoImage | ElfSoErr = match plan_elf64_so_layout(spec) {
+    (e is ElfSoErr) -> e,
+    (layout is ElfSoLayout) -> {
+        bytes = serialize_so_bytes(layout, spec);
+        if bytes.len != layout.shoff + layout.shnum * 64 then #invalidElfHeader else ElfSoImage(
+            layout:,
+            bytes:,
+        )
+    },
+};
+
+/// Independently parses and verifies raw ELF64 `ET_DYN` shared-object bytes.
+verify_elf64_so_bytes(bytes: [int]) -> bool | ElfSoErr = match verify_elf64_so_raw(bytes) {
+    0 -> true,
+    2 -> #segmentMisaligned,
+    3 -> #segmentOverlap,
+    4 -> #relroNotPageAligned,
+    5 -> #relroNotContained,
+    _ -> #invalidElfHeader,
+};
