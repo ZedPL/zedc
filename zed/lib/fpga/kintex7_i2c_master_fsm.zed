@@ -1,0 +1,490 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 Kintex-7 cycle-accurate I2C master & multi-master controller FSM with
+//! open-drain `IOBUF` wired-AND arbitration, clock synchronization & stretching, START/repeated-START/
+//! STOP/ACK/NACK framing, and NXP UM10204 wire-level bus timing verification
+//! (`zed/lib/fpga/kintex7_i2c_master_fsm.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_i2c_master_fsm_helpers.{
+    K7_I2C_MSB_IDX,
+    K7_I2C_PHASE_Q0,
+    K7_I2C_PHASE_Q1,
+    K7_I2C_PHASE_Q2,
+    K7_I2C_PHASE_Q3,
+    K7I2cConfig,
+    K7I2cErr,
+    K7I2cFsmState,
+    K7I2cOp,
+    K7I2cSlaveState,
+    K7I2cSpeedMode,
+    K7I2cStatus,
+    K7I2cTimingVerifier,
+    k7_i2c_bit_at,
+    k7_i2c_cycles_meet_ns,
+    k7_i2c_encode_addr,
+    k7_i2c_slave_step,
+    k7_i2c_timing_spec,
+    k7_i2c_validate_config,
+    k7_i2c_validate_ops,
+    k7_i2c_verifier_init,
+    k7_i2c_verifier_step,
+    k7_i2c_wired_and,
+};
+
+local K7_I2C_BUS_FREE_PHASES = 1;
+
+local K7_I2C_REP_START_LAST_PHASE = 2;
+
+/// Verification summary comparing measured waveform timings against NXP UM10204 requirements.
+struct K7I2cTimingReport {
+    mode: K7I2cSpeedMode,
+    sys_clk_khz: int,
+    prescale: int,
+    nominal_scl_khz: int,
+    t_low_ok: bool,
+    t_high_ok: bool,
+    t_hd_sta_ok: bool,
+    t_su_sta_ok: bool,
+    t_su_sto_ok: bool,
+    t_buf_ok: bool,
+    all_ok: bool,
+}
+
+/// Open-drain Kintex-7 `IOBUF` tri-state drive (`1` = high-Z/released, `0` = pull low).
+struct K7IobufDrive { scl_t: int, sda_t: int }
+
+/// Cycle-accurate Kintex-7 I2C master FSM state.
+struct K7I2cMasterState {
+    cfg: K7I2cConfig,
+    ops: [K7I2cOp],
+    op_idx: int,
+    fsm: K7I2cFsmState,
+    phase: int,
+    tick: int,
+    bit_idx: int,
+    shift_reg: int,
+    tx_idx: int,
+    rx_count: int,
+    rx_bytes: [int],
+    ack_sampled: int,
+    scl_t: int,
+    sda_t: int,
+    stretch_count: int,
+    total_stretch_cycles: int,
+    arb_lost_cycle: int,
+    pending_err: K7I2cStatus,
+    status: K7I2cStatus,
+}
+
+/// Winning master identity in a multi-master wired-AND arbitration run.
+type K7I2cWinner = #masterA | #masterB | #none;
+
+/// Complete result of a single-master Kintex-7 I2C bus simulation with timing verification.
+struct K7I2cSingleSimResult {
+    master: K7I2cMasterState,
+    slaves: [K7I2cSlaveState],
+    verifier: K7I2cTimingVerifier,
+    timing: K7I2cTimingReport,
+    rx_bytes: [int],
+    status: K7I2cStatus,
+    cycles: int,
+    stretch_cycles: int,
+    bus_idle_at_end: bool,
+}
+
+/// Complete result of a dual-master Kintex-7 I2C multi-master arbitration simulation.
+struct K7I2cMultiMasterResult {
+    master_a: K7I2cMasterState,
+    master_b: K7I2cMasterState,
+    winner: K7I2cWinner,
+    slaves: [K7I2cSlaveState],
+    verifier: K7I2cTimingVerifier,
+    timing: K7I2cTimingReport,
+    cycles: int,
+    bus_idle_at_end: bool,
+}
+
+local master_iobuf_drive(
+    fsm: K7I2cFsmState,
+    phase: int,
+    shift_reg: int,
+    bit_idx: int,
+    send_nack: bool,
+) -> K7IobufDrive = match fsm {
+    #start -> if phase == K7_I2C_PHASE_Q0 { K7IobufDrive(scl_t: 1, sda_t: 1) } else if phase
+        == K7_I2C_PHASE_Q3 { K7IobufDrive(scl_t: 0, sda_t: 0) } else { K7IobufDrive(scl_t: 1, sda_t: 0) },
+    #repStart -> if phase == K7_I2C_PHASE_Q0 { K7IobufDrive(scl_t: 0, sda_t: 1) } else {
+        K7IobufDrive(scl_t: 1, sda_t: 1)
+    },
+    #addr -> K7IobufDrive(
+        scl_t: if phase == K7_I2C_PHASE_Q1 || phase == K7_I2C_PHASE_Q2 { 1 } else { 0 },
+        sda_t: k7_i2c_bit_at(shift_reg, bit_idx),
+    ),
+    #txByte -> K7IobufDrive(
+        scl_t: if phase == K7_I2C_PHASE_Q1 || phase == K7_I2C_PHASE_Q2 { 1 } else { 0 },
+        sda_t: k7_i2c_bit_at(shift_reg, bit_idx),
+    ),
+    #rxByte -> K7IobufDrive(
+        scl_t: if phase == K7_I2C_PHASE_Q1 || phase == K7_I2C_PHASE_Q2 { 1 } else { 0 },
+        sda_t: 1,
+    ),
+    #addrAck -> K7IobufDrive(
+        scl_t: if phase == K7_I2C_PHASE_Q1 || phase == K7_I2C_PHASE_Q2 { 1 } else { 0 },
+        sda_t: 1,
+    ),
+    #txAck -> K7IobufDrive(
+        scl_t: if phase == K7_I2C_PHASE_Q1 || phase == K7_I2C_PHASE_Q2 { 1 } else { 0 },
+        sda_t: 1,
+    ),
+    #rxAck -> K7IobufDrive(
+        scl_t: if phase == K7_I2C_PHASE_Q1 || phase == K7_I2C_PHASE_Q2 { 1 } else { 0 },
+        sda_t: if send_nack { 1 } else { 0 },
+    ),
+    #stop -> if phase == K7_I2C_PHASE_Q0 { K7IobufDrive(scl_t: 0, sda_t: 0) } else if phase
+        == K7_I2C_PHASE_Q3 { K7IobufDrive(scl_t: 1, sda_t: 1) } else { K7IobufDrive(scl_t: 1, sda_t: 0) },
+    _ -> K7IobufDrive(scl_t: 1, sda_t: 1),
+};
+
+local master_send_nack(st: K7I2cMasterState) -> bool = if st.op_idx < st.ops.len {
+    st.rx_count >= st.ops[st.op_idx].rx_len
+} else { true };
+
+local apply_phase_drive(st: K7I2cMasterState, next_phase: int) -> K7I2cMasterState {
+    drv = master_iobuf_drive(st.fsm, next_phase, st.shift_reg, st.bit_idx, master_send_nack(st));
+    st with { phase = next_phase, tick = 0, stretch_count = 0, scl_t = drv.scl_t, sda_t = drv.sda_t }
+}
+
+local master_last_phase(fsm: K7I2cFsmState) -> int = match fsm {
+    #repStart -> K7_I2C_REP_START_LAST_PHASE,
+    #busFree -> K7_I2C_BUS_FREE_PHASES,
+    _ -> K7_I2C_PHASE_Q3,
+};
+
+local master_advance_ack(st: K7I2cMasterState) -> K7I2cMasterState {
+    op = st.ops[st.op_idx];
+    has_next = st.op_idx + 1 < st.ops.len;
+    if st.fsm == #addrAck {
+        if st.ack_sampled != 0 { st with { fsm = #stop, pending_err = #addrNack } } else if op.is_read
+            && op.rx_len > 0 {
+            st with { fsm = #rxByte, bit_idx = K7_I2C_MSB_IDX, shift_reg = 0, rx_count = 0 }
+        } else if !op.is_read && op.tx_data.len > 0 {
+            st with { fsm = #txByte, bit_idx = K7_I2C_MSB_IDX, shift_reg = op.tx_data[0], tx_idx = 0 }
+        } else if has_next { st with { fsm = #repStart, op_idx = st.op_idx + 1 } } else {
+            st with { fsm = #stop }
+        }
+    } else if st.fsm == #txAck {
+        if st.ack_sampled != 0 { st with { fsm = #stop, pending_err = #dataNack } } else if st.tx_idx + 1
+            < op.tx_data.len {
+            ntx = st.tx_idx + 1;
+            st with { fsm = #txByte, bit_idx = K7_I2C_MSB_IDX, shift_reg = op.tx_data[ntx], tx_idx = ntx }
+        } else if has_next { st with { fsm = #repStart, op_idx = st.op_idx + 1 } } else {
+            st with { fsm = #stop }
+        }
+    } else if st.rx_count < op.rx_len {
+        st with { fsm = #rxByte, bit_idx = K7_I2C_MSB_IDX, shift_reg = 0 }
+    } else if has_next { st with { fsm = #repStart, op_idx = st.op_idx + 1 } } else {
+        st with { fsm = #stop }
+    }
+}
+
+local master_advance_state(st: K7I2cMasterState) -> K7I2cMasterState {
+    if st.fsm == #repStart { apply_phase_drive(st with { fsm = #start }, K7_I2C_PHASE_Q1) } else {
+        next_st = match st.fsm {
+            #start -> {
+                op = st.ops[st.op_idx];
+                st with {
+                    fsm = #addr,
+                    bit_idx = K7_I2C_MSB_IDX,
+                    shift_reg = k7_i2c_encode_addr(op.addr7, op.is_read),
+                    tx_idx = 0,
+                    rx_count = 0,
+                }
+            },
+            #addr -> if st.bit_idx > 0 { st with { bit_idx = st.bit_idx - 1 } } else {
+                st with { fsm = #addrAck, ack_sampled = 1 }
+            },
+            #txByte -> if st.bit_idx > 0 { st with { bit_idx = st.bit_idx - 1 } } else {
+                st with { fsm = #txAck, ack_sampled = 1 }
+            },
+            #rxByte -> if st.bit_idx > 0 { st with { bit_idx = st.bit_idx - 1 } } else {
+                st with { fsm = #rxAck, rx_count = st.rx_count + 1, rx_bytes = st.rx_bytes ++ [st.shift_reg] }
+            },
+            #addrAck -> master_advance_ack(st),
+            #txAck -> master_advance_ack(st),
+            #rxAck -> master_advance_ack(st),
+            #stop -> st with { fsm = #busFree },
+            #busFree -> if st.pending_err == #ok { st with { fsm = #done, status = #ok } } else {
+                st with { fsm = #fault, status = st.pending_err }
+            },
+            _ -> st,
+        };
+        apply_phase_drive(next_st, K7_I2C_PHASE_Q0)
+    }
+}
+
+local is_master_terminal(fsm: K7I2cFsmState) -> bool = fsm == #done
+    || fsm == #fault
+    || fsm == #arbLost
+    || fsm == #idle;
+
+local is_arb_loss(st: K7I2cMasterState, bus_scl: int, bus_sda: int) -> bool {
+    in_tx = st.fsm == #addr || st.fsm == #txByte;
+    in_start_rel = st.fsm == #start && st.phase == K7_I2C_PHASE_Q0
+        || st.fsm == #repStart && st.phase >= K7_I2C_PHASE_Q1;
+    bus_scl == 1 && st.sda_t == 1 && bus_sda == 0 && (in_tx || in_start_rel)
+}
+
+/// Initializes a validated [K7I2cMasterState] ready to drive START for a sequence of [K7I2cOp]s.
+k7_i2c_master_init(cfg: K7I2cConfig, ops: [K7I2cOp]) -> K7I2cMasterState
+    | K7I2cErr = match k7_i2c_validate_config(cfg) {
+    (e is K7I2cErr) -> e,
+    _ -> match k7_i2c_validate_ops(ops) {
+        (e is K7I2cErr) -> e,
+        _ -> K7I2cMasterState(
+            cfg:,
+            ops:,
+            op_idx: 0,
+            fsm: #start,
+            phase: K7_I2C_PHASE_Q0,
+            tick: 0,
+            bit_idx: K7_I2C_MSB_IDX,
+            shift_reg: 0,
+            tx_idx: 0,
+            rx_count: 0,
+            rx_bytes: [],
+            ack_sampled: 1,
+            scl_t: 1,
+            sda_t: 1,
+            stretch_count: 0,
+            total_stretch_cycles: 0,
+            arb_lost_cycle: -1,
+            pending_err: #ok,
+            status: #busy,
+        ),
+    },
+};
+
+/// Advances [K7I2cMasterState] by one Kintex-7 `BUFG` clock cycle given physical `(bus_scl, bus_sda)`.
+k7_i2c_master_step(st: K7I2cMasterState, bus_scl: int, bus_sda: int, cycle: int) -> K7I2cMasterState {
+    if is_master_terminal(st.fsm) { st } else if st.scl_t == 1 && bus_scl == 0 {
+        nc = st.stretch_count + 1;
+        nt = st.total_stretch_cycles + 1;
+        if nc > st.cfg.stretch_limit {
+            st with {
+                fsm = #fault,
+                status = #stretchTimeout,
+                scl_t = 1,
+                sda_t = 1,
+                stretch_count = nc,
+                total_stretch_cycles = nt,
+            }
+        } else { st with { stretch_count = nc, total_stretch_cycles = nt } }
+    } else if is_arb_loss(st, bus_scl, bus_sda) {
+        st with { fsm = #arbLost, status = #arbLost, scl_t = 1, sda_t = 1, arb_lost_cycle = cycle }
+    } else {
+        sampled = if st.phase == K7_I2C_PHASE_Q1 && st.tick == 0 {
+            if st.fsm == #rxByte {
+                st with { shift_reg = bitOr(shl(st.shift_reg, 1), bus_sda) }
+            } else if st.fsm == #addrAck || st.fsm == #txAck { st with { ack_sampled = bus_sda } } else { st }
+        } else { st };
+        if sampled.tick + 1 < sampled.cfg.prescale {
+            sampled with { tick = sampled.tick + 1, stretch_count = 0 }
+        } else if sampled.phase < master_last_phase(sampled.fsm) {
+            apply_phase_drive(sampled, sampled.phase + 1)
+        } else { master_advance_state(sampled) }
+    }
+}
+
+local eval_timing_report(
+    cfg: K7I2cConfig,
+    c_low: int,
+    c_high: int,
+    c_hd_sta: int,
+    c_su_sta: int,
+    c_su_sto: int,
+    c_buf: int,
+) -> K7I2cTimingReport {
+    spec = k7_i2c_timing_spec(cfg.mode);
+    nom_khz = cfg.sys_clk_khz div (4 * cfg.prescale);
+    t_low_ok = k7_i2c_cycles_meet_ns(c_low, spec.t_low_ns, cfg.sys_clk_khz);
+    t_high_ok = k7_i2c_cycles_meet_ns(c_high, spec.t_high_ns, cfg.sys_clk_khz);
+    t_hd_sta_ok = k7_i2c_cycles_meet_ns(c_hd_sta, spec.t_hd_sta_ns, cfg.sys_clk_khz);
+    t_su_sta_ok = k7_i2c_cycles_meet_ns(c_su_sta, spec.t_su_sta_ns, cfg.sys_clk_khz);
+    t_su_sto_ok = k7_i2c_cycles_meet_ns(c_su_sto, spec.t_su_sto_ns, cfg.sys_clk_khz);
+    t_buf_ok = k7_i2c_cycles_meet_ns(c_buf, spec.t_buf_ns, cfg.sys_clk_khz);
+    all_ok = nom_khz <= spec.max_scl_khz
+        && t_low_ok
+        && t_high_ok
+        && t_hd_sta_ok
+        && t_su_sta_ok
+        && t_su_sto_ok
+        && t_buf_ok;
+    K7I2cTimingReport(
+        mode: cfg.mode,
+        sys_clk_khz: cfg.sys_clk_khz,
+        prescale: cfg.prescale,
+        nominal_scl_khz: nom_khz,
+        t_low_ok:,
+        t_high_ok:,
+        t_hd_sta_ok:,
+        t_su_sta_ok:,
+        t_su_sto_ok:,
+        t_buf_ok:,
+        all_ok:,
+    )
+}
+
+/// Evaluates observed waveform minimums in [v] against the NXP UM10204 spec for [cfg].
+k7_i2c_verify_bus_timing(cfg: K7I2cConfig, v: K7I2cTimingVerifier) -> K7I2cTimingReport = eval_timing_report(
+    cfg,
+    v.min_scl_low_cycles,
+    v.min_scl_high_cycles,
+    v.min_hd_sta_cycles,
+    v.min_su_sta_cycles,
+    v.min_su_sto_cycles,
+    v.min_buf_cycles,
+);
+
+/// Statically verifies that [cfg] satisfies all NXP UM10204 timing parameters for its speed mode.
+k7_i2c_verify_static_timing(cfg: K7I2cConfig) -> K7I2cTimingReport | K7I2cErr = match k7_i2c_validate_config(
+    cfg,
+) {
+    (e is K7I2cErr) -> e,
+    _ -> {
+        h = 2 * cfg.prescale;
+        eval_timing_report(cfg, h, h, h, h, h, h)
+    },
+};
+
+local has_dup_slave_addr(slaves: [K7I2cSlaveState]) -> bool = loop i {
+    initial .dup = false;
+    while !dup && i < slaves.len;
+    a_i = slaves[i].addr7;
+    dup' = loop j {
+        initial .f = false;
+        while !f && j < slaves.len;
+        f' = j > i && slaves[j].addr7 == a_i;
+    }.f;
+}.dup;
+
+local step_all_slaves(slaves: [K7I2cSlaveState], bus_scl: int, bus_sda: int) -> [K7I2cSlaveState] = loop i {
+    initial .out: [K7I2cSlaveState] = [];
+    while i < slaves.len;
+    out*.push(k7_i2c_slave_step(slaves[i], bus_scl, bus_sda));
+}.out;
+
+local collect_slave_scl(slaves: [K7I2cSlaveState], base: [int]) -> [int] = loop i {
+    initial .out = base;
+    while i < slaves.len;
+    out*.push(slaves[i].scl_t);
+}.out;
+
+local collect_slave_sda(slaves: [K7I2cSlaveState], base: [int]) -> [int] = loop i {
+    initial .out = base;
+    while i < slaves.len;
+    out*.push(slaves[i].sda_t);
+}.out;
+
+/// Runs a cycle-accurate single-master Kintex-7 I2C bus simulation with wire-level timing verification.
+k7_i2c_run_single_master(cfg: K7I2cConfig, ops: [K7I2cOp], slaves: [K7I2cSlaveState]) -> K7I2cSingleSimResult
+    | K7I2cErr {
+    if has_dup_slave_addr(slaves) { #duplicateSlaveAddr } else {
+        match k7_i2c_master_init(cfg, ops) {
+            (e is K7I2cErr) -> e,
+            (m0 is K7I2cMasterState) -> {
+                sim = loop cyc {
+                    initial .m = m0;
+                    initial .sls = slaves;
+                    initial .ver = k7_i2c_verifier_init();
+                    initial .ran = 0;
+                    while !is_master_terminal(m.fsm) && cyc < cfg.max_cycles;
+                    bscl = k7_i2c_wired_and(collect_slave_scl(sls, [m.scl_t]));
+                    bsda = k7_i2c_wired_and(collect_slave_sda(sls, [m.sda_t]));
+                    m' = k7_i2c_master_step(m, bscl, bsda, cyc);
+                    sls' = step_all_slaves(sls, bscl, bsda);
+                    ver' = k7_i2c_verifier_step(ver, bscl, bsda, m.scl_t == 1);
+                    ran' = cyc + 1;
+                };
+                end_scl = k7_i2c_wired_and(collect_slave_scl(sim.sls, [sim.m.scl_t]));
+                end_sda = k7_i2c_wired_and(collect_slave_sda(sim.sls, [sim.m.sda_t]));
+                K7I2cSingleSimResult(
+                    master: sim.m,
+                    slaves: sim.sls,
+                    verifier: sim.ver,
+                    timing: k7_i2c_verify_bus_timing(cfg, sim.ver),
+                    rx_bytes: sim.m.rx_bytes,
+                    status: if !is_master_terminal(sim.m.fsm) { #busTimeout } else { sim.m.status },
+                    cycles: sim.ran,
+                    stretch_cycles: sim.m.total_stretch_cycles,
+                    bus_idle_at_end: end_scl == 1 && end_sda == 1,
+                )
+            },
+        }
+    }
+}
+
+/// Runs a true dual-master Kintex-7 I2C multi-master arbitration & clock-sync simulation on one shared bus.
+k7_i2c_run_multi_master(
+    cfg_a: K7I2cConfig,
+    ops_a: [K7I2cOp],
+    cfg_b: K7I2cConfig,
+    ops_b: [K7I2cOp],
+    slaves: [K7I2cSlaveState],
+) -> K7I2cMultiMasterResult | K7I2cErr {
+    if has_dup_slave_addr(slaves) { #duplicateSlaveAddr } else {
+        match k7_i2c_master_init(cfg_a, ops_a) {
+            (e is K7I2cErr) -> e,
+            (ma0 is K7I2cMasterState) -> match k7_i2c_master_init(cfg_b, ops_b) {
+                (e2 is K7I2cErr) -> e2,
+                (mb0 is K7I2cMasterState) -> {
+                    lim = if cfg_a.max_cycles >= cfg_b.max_cycles { cfg_a.max_cycles } else {
+                        cfg_b.max_cycles
+                    };
+                    sim = loop cyc {
+                        initial .ma = ma0;
+                        initial .mb = mb0;
+                        initial .sls = slaves;
+                        initial .ver = k7_i2c_verifier_init();
+                        initial .ran = 0;
+                        while (!is_master_terminal(ma.fsm) || !is_master_terminal(mb.fsm)) && cyc < lim;
+                        bscl = k7_i2c_wired_and(collect_slave_scl(sls, [ma.scl_t, mb.scl_t]));
+                        bsda = k7_i2c_wired_and(collect_slave_sda(sls, [ma.sda_t, mb.sda_t]));
+                        rel = !is_master_terminal(ma.fsm) && ma.scl_t == 1
+                            || !is_master_terminal(mb.fsm) && mb.scl_t == 1;
+                        ma' = k7_i2c_master_step(ma, bscl, bsda, cyc);
+                        mb' = k7_i2c_master_step(mb, bscl, bsda, cyc);
+                        sls' = step_all_slaves(sls, bscl, bsda);
+                        ver' = k7_i2c_verifier_step(ver, bscl, bsda, rel);
+                        ran' = cyc + 1;
+                    };
+                    end_scl = k7_i2c_wired_and(collect_slave_scl(sim.sls, [sim.ma.scl_t, sim.mb.scl_t]));
+                    end_sda = k7_i2c_wired_and(collect_slave_sda(sim.sls, [sim.ma.sda_t, sim.mb.sda_t]));
+                    win: K7I2cWinner = if sim.ma.status == #ok && sim.mb.status == #arbLost {
+                        #masterA
+                    } else if sim.mb.status == #ok && sim.ma.status == #arbLost { #masterB } else { #none };
+                    K7I2cMultiMasterResult(
+                        master_a: sim.ma,
+                        master_b: sim.mb,
+                        winner: win,
+                        slaves: sim.sls,
+                        verifier: sim.ver,
+                        timing: k7_i2c_verify_bus_timing(
+                            if win == #masterB { cfg_b } else { cfg_a },
+                            sim.ver,
+                        ),
+                        cycles: sim.ran,
+                        bus_idle_at_end: end_scl == 1 && end_sda == 1,
+                    )
+                },
+            },
+        }
+    }
+}
+
+/// Checks that a single-master transaction completed cleanly with expected START/repSTART/STOP & timing.
+k7_i2c_verify_transaction(res: K7I2cSingleSimResult, expected_ops: int) -> bool = res.status == #ok
+    && res.bus_idle_at_end
+    && res.timing.all_ok
+    && res.verifier.start_count == 1
+    && res.verifier.rep_start_count == expected_ops - 1
+    && res.verifier.stop_count == 1;
