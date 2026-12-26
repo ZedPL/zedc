@@ -1,0 +1,375 @@
+//! Pure-Zed (`PortCaps = []`) POSIX `xargs` argument tokenizer and batch splitter supporting NUL (`-0`),
+//! custom single-byte (`-d`), POSIX quotes/escapes, max-args (`-n`), max-lines (`-L` with trailing-blank
+//! continuation), byte-cap (`-s`) with `-x` exit-on-size, placeholder replacement (`-I`), logical EOF (`-E`),
+//! no-run-if-empty (`-r`), UTF-8 preservation, and fail-closed typed errors.
+
+PortCaps = [];
+
+import coreutils.xargs_batch_split_helpers.{
+    BsExpandRes,
+    BsLexOut,
+    bs_cmd_byte_size,
+    bs_effective_base_cmd,
+    bs_expand_template,
+    bs_lex_delim,
+    bs_lex_text,
+};
+
+/// Typed fail-closed error atom returned by `xargs` tokenization and batch splitting.
+type SplitErr = #unmatchedSingleQuote
+    | #unmatchedDoubleQuote
+    | #newlineInQuote
+    | #argTooLong
+    | #invalidConfig
+    | #conflictingModes;
+
+/// Configuration for POSIX `xargs` tokenization (`-0`, `-d`, `-E`, quotes/escapes) and batching (`-n`, `-L`,
+/// `-s`, `-I`, `-r`, `-x`).
+struct SplitConfig {
+    base_cmd: [Utf8String] = [],
+    null_mode: bool = false,
+    delim_byte: int = -1,
+    max_args: int = 0,
+    max_lines: int = 0,
+    max_chars: int = 0,
+    replace_str: Utf8String = "",
+    eof_str: Utf8String = "",
+    no_run_if_empty: bool = false,
+    exit_on_size: bool = false,
+    env_overhead: int = 0,
+}
+
+/// Single parsed input token tagged with its 0-based logical line index and quote/escape provenance.
+struct SplitToken { value: Utf8String, line_id: int, was_quoted: bool = false }
+
+/// Single partitioned `xargs` invocation batch with exact NUL-counted `argv` byte budget.
+struct CommandBatch {
+    argv: [Utf8String],
+    arg_count: int,
+    line_count: int,
+    byte_size: int,
+    replacements: int = 0,
+}
+
+/// Combined end-to-end tokenization and batch-splitting plan returned by [xargs_split_plan].
+struct SplitPlan {
+    tokens: [SplitToken],
+    batches: [CommandBatch],
+    total_bytes: int,
+    total_replacements: int,
+    stopped_at_eof: bool,
+}
+
+/// Internal batch accumulator for `-n` / `-L` / `-s` / `-x` append mode.
+local struct BatchAcc {
+    batches: [CommandBatch],
+    cur_argv: [Utf8String],
+    cur_args: int,
+    cur_lines: int,
+    last_line_id: int,
+    cur_bytes: int,
+    err: int,
+}
+
+/// Internal result for batch partitioning.
+local struct PartRes { batches: [CommandBatch], err: int }
+
+/// Scalar status codes mapped to [SplitErr] at public API boundaries.
+local RC_OK = 0;
+
+local RC_UNMATCHED_SQ = 1;
+
+local RC_UNMATCHED_DQ = 2;
+
+local RC_NEWLINE_IN_QUOTE = 3;
+
+local RC_ARG_TOO_LONG = 4;
+
+local RC_INVALID_CFG = 5;
+
+local RC_CONFLICTING_MODES = 6;
+
+local CH_NUL = 0;
+
+local MAX_BYTE_VAL = 255;
+
+/// Converts an internal scalar status code into a typed [SplitErr] atom.
+local err_from_rc(rc: int) -> SplitErr = if rc == RC_UNMATCHED_SQ { #unmatchedSingleQuote } else if rc
+    == RC_UNMATCHED_DQ { #unmatchedDoubleQuote } else if rc == RC_NEWLINE_IN_QUOTE {
+    #newlineInQuote
+} else if rc == RC_ARG_TOO_LONG { #argTooLong } else if rc == RC_CONFLICTING_MODES {
+    #conflictingModes
+} else { #invalidConfig };
+
+/// Returns a canonical snake_case diagnostic name for [err].
+xargs_err_name(err: SplitErr) -> Utf8String = match err {
+    #unmatchedSingleQuote -> "unmatched_single_quote",
+    #unmatchedDoubleQuote -> "unmatched_double_quote",
+    #newlineInQuote -> "newline_in_quote",
+    #argTooLong -> "arg_too_long",
+    #invalidConfig -> "invalid_config",
+    #conflictingModes -> "conflicting_modes",
+};
+
+/// Returns the default POSIX `xargs` configuration (`echo` base command, no limits).
+xargs_default_config() -> SplitConfig = SplitConfig();
+
+/// Returns a NUL-delimited (`-0`) configuration with optional [max_args] and [max_chars].
+xargs_null_config(max_args: int, max_chars: int) -> SplitConfig = SplitConfig(
+    null_mode: true,
+    max_args:,
+    max_chars:,
+);
+
+/// Returns a custom single-byte delimiter (`-d`) configuration.
+xargs_delim_config(delim_byte: int, max_args: int) -> SplitConfig = SplitConfig(delim_byte:, max_args:);
+
+/// Returns a `-I` placeholder-replacement configuration for [base_cmd] and [replace_str].
+xargs_replace_config(base_cmd: [Utf8String], replace_str: Utf8String) -> SplitConfig = SplitConfig(
+    base_cmd:,
+    replace_str:,
+);
+
+/// Computes exact POSIX `argv` byte footprint (`sum(arg.byte_len() + 1) + env_overhead`).
+xargs_cmd_byte_size(argv: [Utf8String], env_overhead: int) -> int = bs_cmd_byte_size(argv, env_overhead);
+
+/// Validates [cfg] and returns a scalar status code (`RC_OK`, `RC_INVALID_CFG`, `RC_CONFLICTING_MODES`).
+local validate_cfg_rc(cfg: SplitConfig) -> int {
+    bad_nums = cfg.max_args < 0
+        || cfg.max_lines < 0
+        || cfg.max_chars < 0
+        || cfg.env_overhead < 0
+        || cfg.delim_byte < -1
+        || cfg.delim_byte > MAX_BYTE_VAL;
+    has_rep = cfg.replace_str.byte_len() > 0;
+    conflict = cfg.null_mode && cfg.delim_byte >= 0
+        || cfg.max_args > 0 && cfg.max_lines > 0
+        || has_rep && (cfg.max_args > 0 || cfg.max_lines > 0);
+    if bad_nums { RC_INVALID_CFG } else if conflict { RC_CONFLICTING_MODES } else { RC_OK }
+}
+
+/// Returns `true` iff [cfg] passes all scalar range and mode-exclusivity validation checks.
+xargs_validate_config(cfg: SplitConfig) -> bool = validate_cfg_rc(cfg) == RC_OK;
+
+/// Converts parallel arrays in [lex] into a `[SplitToken]` list.
+local tokens_from_lex(lex: BsLexOut) -> [SplitToken] = loop i {
+    initial .out: [SplitToken] = [];
+    while i < lex.values.len;
+    tok = SplitToken(value: lex.values[i], line_id: lex.line_ids[i], was_quoted: lex.quoted[i]);
+    out' = out.push(tok);
+}.out;
+
+/// Dispatches [input] to the appropriate lexer (`-0`, `-d`, `-I` line mode, or POSIX whitespace).
+local lex_for_config(input: Utf8String, cfg: SplitConfig) -> BsLexOut {
+    if cfg.null_mode { bs_lex_delim(input, CH_NUL, cfg.eof_str) } else if cfg.delim_byte >= 0 {
+        bs_lex_delim(input, cfg.delim_byte, cfg.eof_str)
+    } else if cfg.replace_str.byte_len() > 0 { bs_lex_text(input, cfg.eof_str, true) } else {
+        bs_lex_text(input, cfg.eof_str, false)
+    }
+}
+
+/// Tokenizes [input] according to [cfg], returning tokens or a fail-closed [SplitErr].
+xargs_split_tokenize(input: Utf8String, cfg: SplitConfig) -> [SplitToken] | SplitErr {
+    vrc = validate_cfg_rc(cfg);
+    if vrc != RC_OK { err_from_rc(vrc) } else {
+        lex = lex_for_config(input, cfg);
+        if lex.err != RC_OK { err_from_rc(lex.err) } else { tokens_from_lex(lex) }
+    }
+}
+
+/// Partitions [tokens] in `-I` placeholder-replacement mode, checking `-s` byte cap on each command.
+local partition_replace(tokens: [SplitToken], base_cmd: [Utf8String], cfg: SplitConfig) -> PartRes {
+    res = loop i {
+        initial .batches: [CommandBatch] = [];
+        initial .err = RC_OK;
+        while i < tokens.len && err == RC_OK;
+        exp = bs_expand_template(base_cmd, cfg.replace_str, tokens[i].value);
+        bsize = bs_cmd_byte_size(exp.argv, cfg.env_overhead);
+        over = cfg.max_chars > 0 && bsize > cfg.max_chars;
+        batch = CommandBatch(
+            argv: exp.argv,
+            arg_count: 1,
+            line_count: 1,
+            byte_size: bsize,
+            replacements: exp.replacements,
+        );
+        batches' = if over { batches } else { batches.push(batch) };
+        err' = if over { RC_ARG_TOO_LONG } else { RC_OK };
+    };
+    PartRes(batches: res.batches, err: res.err)
+}
+
+/// Appends one [tok] into append-mode accumulator [acc], flushing when `-n`, `-L`, or `-s` triggers.
+local step_append_batch(
+    acc: BatchAcc,
+    tok: SplitToken,
+    base_cmd: [Utf8String],
+    base_bytes: int,
+    cfg: SplitConfig,
+) -> BatchAcc {
+    arg_bytes = tok.value.byte_len() + 1;
+    single_over = cfg.max_chars > 0 && base_bytes + arg_bytes > cfg.max_chars;
+    if single_over {
+        BatchAcc(
+            batches: acc.batches,
+            cur_argv: acc.cur_argv,
+            cur_args: acc.cur_args,
+            cur_lines: acc.cur_lines,
+            last_line_id: acc.last_line_id,
+            cur_bytes: acc.cur_bytes,
+            err: RC_ARG_TOO_LONG,
+        )
+    } else {
+        is_new_line = acc.cur_args == 0 || tok.line_id != acc.last_line_id;
+        next_lines = if is_new_line { acc.cur_lines + 1 } else { acc.cur_lines };
+        hit_n = cfg.max_args > 0 && acc.cur_args >= cfg.max_args;
+        hit_l = cfg.max_lines > 0 && next_lines > cfg.max_lines;
+        hit_s = cfg.max_chars > 0 && acc.cur_args > 0 && acc.cur_bytes + arg_bytes > cfg.max_chars;
+        x_fail_n = hit_s && cfg.exit_on_size && cfg.max_args > 0 && acc.cur_args < cfg.max_args;
+        x_fail_l = hit_s
+            && cfg.exit_on_size
+            && cfg.max_lines > 0
+            && (acc.cur_lines < cfg.max_lines || !is_new_line);
+        if x_fail_n || x_fail_l {
+            BatchAcc(
+                batches: acc.batches,
+                cur_argv: acc.cur_argv,
+                cur_args: acc.cur_args,
+                cur_lines: acc.cur_lines,
+                last_line_id: acc.last_line_id,
+                cur_bytes: acc.cur_bytes,
+                err: RC_ARG_TOO_LONG,
+            )
+        } else if acc.cur_args > 0 && (hit_n || hit_l || hit_s) {
+            flushed = CommandBatch(
+                argv: acc.cur_argv,
+                arg_count: acc.cur_args,
+                line_count: acc.cur_lines,
+                byte_size: acc.cur_bytes,
+                replacements: 0,
+            );
+            BatchAcc(
+                batches: acc.batches.push(flushed),
+                cur_argv: base_cmd.push(tok.value),
+                cur_args: 1,
+                cur_lines: 1,
+                last_line_id: tok.line_id,
+                cur_bytes: base_bytes + arg_bytes,
+                err: RC_OK,
+            )
+        } else {
+            BatchAcc(
+                batches: acc.batches,
+                cur_argv: acc.cur_argv.push(tok.value),
+                cur_args: acc.cur_args + 1,
+                cur_lines: next_lines,
+                last_line_id: tok.line_id,
+                cur_bytes: acc.cur_bytes + arg_bytes,
+                err: RC_OK,
+            )
+        }
+    }
+}
+
+/// Partitions [tokens] in append mode (`-n`, `-L`, `-s`, `-x`, `-r`).
+local partition_append(
+    tokens: [SplitToken],
+    base_cmd: [Utf8String],
+    base_bytes: int,
+    cfg: SplitConfig,
+) -> PartRes {
+    if cfg.max_chars > 0 && base_bytes > cfg.max_chars {
+        PartRes(batches: [], err: RC_ARG_TOO_LONG)
+    } else if tokens.len == 0 {
+        if cfg.no_run_if_empty { PartRes(batches: [], err: RC_OK) } else {
+            empty_b = CommandBatch(
+                argv: base_cmd,
+                arg_count: 0,
+                line_count: 0,
+                byte_size: base_bytes,
+                replacements: 0,
+            );
+            PartRes(batches: [empty_b], err: RC_OK)
+        }
+    } else {
+        init = BatchAcc(
+            batches: [],
+            cur_argv: base_cmd,
+            cur_args: 0,
+            cur_lines: 0,
+            last_line_id: -1,
+            cur_bytes: base_bytes,
+            err: RC_OK,
+        );
+        st = loop i {
+            initial .acc = init;
+            while i < tokens.len && acc.err == RC_OK;
+            acc' = step_append_batch(acc, tokens[i], base_cmd, base_bytes, cfg);
+        }.acc;
+        if st.err != RC_OK { PartRes(batches: [], err: st.err) } else if st.cur_args > 0 {
+            last_b = CommandBatch(
+                argv: st.cur_argv,
+                arg_count: st.cur_args,
+                line_count: st.cur_lines,
+                byte_size: st.cur_bytes,
+                replacements: 0,
+            );
+            PartRes(batches: st.batches.push(last_b), err: RC_OK)
+        } else { PartRes(batches: st.batches, err: RC_OK) }
+    }
+}
+
+/// Partitions pre-tokenized [tokens] into command batches according to [cfg].
+xargs_split_partition(tokens: [SplitToken], cfg: SplitConfig) -> [CommandBatch] | SplitErr {
+    vrc = validate_cfg_rc(cfg);
+    if vrc != RC_OK { err_from_rc(vrc) } else {
+        base_cmd = bs_effective_base_cmd(cfg.base_cmd);
+        base_bytes = bs_cmd_byte_size(base_cmd, cfg.env_overhead);
+        res = if cfg.replace_str.byte_len() > 0 { partition_replace(tokens, base_cmd, cfg) } else {
+            partition_append(tokens, base_cmd, base_bytes, cfg)
+        };
+        if res.err != RC_OK { err_from_rc(res.err) } else { res.batches }
+    }
+}
+
+/// Runs full end-to-end POSIX `xargs` tokenization and batch splitting on [input] under [cfg].
+xargs_split_plan(input: Utf8String, cfg: SplitConfig) -> SplitPlan | SplitErr {
+    vrc = validate_cfg_rc(cfg);
+    if vrc != RC_OK { err_from_rc(vrc) } else {
+        lex = lex_for_config(input, cfg);
+        if lex.err != RC_OK { err_from_rc(lex.err) } else {
+            tokens = tokens_from_lex(lex);
+            base_cmd = bs_effective_base_cmd(cfg.base_cmd);
+            base_bytes = bs_cmd_byte_size(base_cmd, cfg.env_overhead);
+            pres = if cfg.replace_str.byte_len() > 0 { partition_replace(tokens, base_cmd, cfg) } else {
+                partition_append(tokens, base_cmd, base_bytes, cfg)
+            };
+            if pres.err != RC_OK { err_from_rc(pres.err) } else {
+                totals = loop i {
+                    initial .tb = 0;
+                    initial .tr = 0;
+                    while i < pres.batches.len;
+                    tb' = tb + pres.batches[i].byte_size;
+                    tr' = tr + pres.batches[i].replacements;
+                };
+                SplitPlan(
+                    tokens:,
+                    batches: pres.batches,
+                    total_bytes: totals.tb,
+                    total_replacements: totals.tr,
+                    stopped_at_eof: lex.stopped_at_eof,
+                )
+            }
+        }
+    }
+}
+
+/// Extracts only the `argv` arrays from every batch in [plan].
+xargs_batch_to_argv_list(plan: SplitPlan) -> [[Utf8String]] = loop i {
+    initial .out: [[Utf8String]] = [];
+    while i < plan.batches.len;
+    out' = out.push(plan.batches[i].argv);
+}.out;
+
+/// Renders [batch] as a space-separated command preview line.
+xargs_format_batch_line(batch: CommandBatch) -> Utf8String = batch.argv.concat(" ");
