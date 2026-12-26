@@ -9,7 +9,7 @@
 #   scripts/build_pure_zed_release.sh resolve-commit
 #   scripts/build_pure_zed_release.sh check-version-sync [--flake <path>] [--version-file <path>]
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
-#   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>]
+#   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>] [--cli-parse-flags-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
@@ -22,6 +22,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
 STAGE1_MAIN="$REPO_ROOT/zed/selfhost/stage1_driver/main.zed"
 CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
+CLI_PARSE_FLAGS_ZED="$REPO_ROOT/zed/selfhost/zedc_full/cli_parse_flags.zed"
 RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
@@ -151,6 +152,32 @@ sync_build_commit() {
   fi
   mv -f "$tmp_file" "$target_file"
   echo "==> Stamped B16 ZED_BUILD_COMMIT=\"${commit}\" in ${target_file}" >&2
+}
+
+sync_zedc_full_build_commit() {
+  local raw_commit="$1"
+  local target_file="${2:-$CLI_PARSE_FLAGS_ZED}"
+  local commit matches tmp_file
+  commit="$(validate_build_commit "$raw_commit")"
+  [ -f "$target_file" ] || die "cli_parse_flags source file not found: ${target_file}"
+  matches="$(grep -Ec '^ZEDC_FULL_BUILD_COMMIT:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"[^"]*";[[:space:]]*$' "$target_file" || true)"
+  if [ "$matches" -ne 1 ]; then
+    die "expected exactly 1 ZEDC_FULL_BUILD_COMMIT declaration in ${target_file}, found ${matches}"
+  fi
+  tmp_file="$(mktemp "$(dirname "$target_file")/.cli_parse_flags.XXXXXX")"
+  awk -v commit="$commit" '
+    /^ZEDC_FULL_BUILD_COMMIT:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"[^"]*";[[:space:]]*$/ {
+      print "ZEDC_FULL_BUILD_COMMIT: Utf8String = \"" commit "\";"
+      next
+    }
+    { print }
+  ' "$target_file" > "$tmp_file"
+  if ! grep -Fxq "ZEDC_FULL_BUILD_COMMIT: Utf8String = \"${commit}\";" "$tmp_file"; then
+    rm -f "$tmp_file"
+    die "failed to verify injected ZEDC_FULL_BUILD_COMMIT=\"${commit}\" in ${target_file}"
+  fi
+  mv -f "$tmp_file" "$target_file"
+  echo "==> Stamped ZED-004 ZEDC_FULL_BUILD_COMMIT=\"${commit}\" in ${target_file}" >&2
 }
 
 cleanup_on_exit() {
@@ -815,6 +842,7 @@ stage_versioned_source_tree() {
   done
   for entry in "$REPO_ROOT/zed/selfhost/zedc_full"/*; do
     base="$(basename "$entry")"
+    [ "$base" = "cli_parse_flags.zed" ] && continue
     link_or_copy_entry "$entry" "$stage_zedc_full/$base"
   done
   for entry in "$REPO_ROOT/zed/selfhost/stage1_driver"/*; do
@@ -834,6 +862,10 @@ stage_versioned_source_tree() {
   if [ -f "$CLI_TARGETS_ZED" ]; then
     cp "$CLI_TARGETS_ZED" "$stage_s1/cli_targets.zed"
     sync_build_commit "$commit_stamp" "$stage_s1/cli_targets.zed"
+  fi
+  if [ -f "$CLI_PARSE_FLAGS_ZED" ]; then
+    cp "$CLI_PARSE_FLAGS_ZED" "$stage_zedc_full/cli_parse_flags.zed"
+    sync_zedc_full_build_commit "$commit_stamp" "$stage_zedc_full/cli_parse_flags.zed"
   fi
   printf '%s\n' "$stage_root"
 }
@@ -1832,16 +1864,25 @@ cmd_resolve_commit() {
 }
 
 cmd_sync_commit() {
-  local commit_val="" cli_targets_file="$CLI_TARGETS_ZED"
+  local commit_val="" cli_targets_file="" cli_parse_flags_file=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --commit) commit_val="$2"; shift 2 ;;
       --cli-targets-file) cli_targets_file="$2"; shift 2 ;;
+      --cli-parse-flags-file) cli_parse_flags_file="$2"; shift 2 ;;
       *) die "unknown sync-commit argument: $1" ;;
     esac
   done
   [ -n "$commit_val" ] || commit_val="$(resolve_build_commit)"
-  sync_build_commit "$commit_val" "$cli_targets_file"
+  if [ -z "$cli_targets_file" ] && [ -z "$cli_parse_flags_file" ]; then
+    sync_build_commit "$commit_val" "$CLI_TARGETS_ZED"
+    if [ -f "$CLI_PARSE_FLAGS_ZED" ]; then
+      sync_zedc_full_build_commit "$commit_val" "$CLI_PARSE_FLAGS_ZED"
+    fi
+  else
+    [ -n "$cli_targets_file" ] && sync_build_commit "$commit_val" "$cli_targets_file"
+    [ -n "$cli_parse_flags_file" ] && sync_zedc_full_build_commit "$commit_val" "$cli_parse_flags_file"
+  fi
 }
 
 cmd_build_stage1() {
