@@ -1,0 +1,447 @@
+//! Pure-Zed (`PortCaps = []`) streaming POSIX/GNU `cat(1)` engine supporting `-n` (`--number`), `-b`
+//! (`--number-nonblank`), `-s` (`--squeeze-blank`), `-E` (`--show-ends`), `-T` (`--show-tabs`), `-v`
+//! (`--show-nonprinting`), combined flags (`-A`, `-e`, `-t`, `-u`), CRLF `^M$` handling, arbitrary raw byte
+//! streams, multi-chunk streaming state, and fail-closed option/limit validation.
+
+PortCaps = [];
+
+/// Default GNU `cat(1)` line-number field width (`%6d\t`).
+CAT_SQUEEZE_DEFAULT_WIDTH = 6;
+
+/// Maximum permitted line-number field width before failing closed with `#invalidWidth`.
+CAT_SQUEEZE_MAX_WIDTH = 65536;
+
+/// Typed failure atom returned by `coreutils.cat_squeeze` parsers, validators, and streaming engines.
+type CatSqueezeErr = #invalidFlag
+    | #invalidStartLine
+    | #invalidWidth
+    | #invalidLimit
+    | #inputTooLarge
+    | #invalidState
+    | #invalidUtf8;
+
+/// Configuration record for POSIX/GNU `cat(1)`.
+struct CatSqueezeOpts {
+    number_all: bool = false,
+    number_nonblank: bool = false,
+    squeeze_blank: bool = false,
+    show_ends: bool = false,
+    show_tabs: bool = false,
+    show_nonprinting: bool = false,
+    start_line: int = 1,
+    number_width: int = 6,
+    max_input_bytes: int = 0,
+}
+
+/// Persistent streaming state carried across chunks in [cat_squeeze_feed_bytes] and
+/// [cat_squeeze_finish_bytes]. `newlines` tracks line position: `0` at start of line, `1` after emitting a
+/// blank line, `-1` mid-line.
+struct CatSqueezeState {
+    line_no: int = 1,
+    newlines: int = 0,
+    pending_cr: bool = false,
+    bytes_in: int = 0,
+    lines_emitted: int = 0,
+    blanks_squeezed: int = 0,
+}
+
+/// Output of a streaming chunk or finish step.
+struct CatSqueezeOut { bytes: Bytes = Bytes(), state: CatSqueezeState = CatSqueezeState() }
+
+local b_at(bs: Bytes, i: int) -> int = bs.get(i) else #outOfBounds -> @sentinel -1;
+
+local byte_u8(v: int) -> int[0..=255] = if v >= 0 && v <= 255 { v } else { 0 };
+
+local err_from_code(c: int) -> CatSqueezeErr = if c == 1 { #invalidFlag } else if c == 2 {
+    #invalidStartLine
+} else if c == 3 { #invalidWidth } else if c == 4 { #invalidLimit } else if c == 5 {
+    #inputTooLarge
+} else if c == 6 { #invalidState } else { #invalidUtf8 };
+
+local check_opts(opts: CatSqueezeOpts) -> int = if opts.start_line < 1 { 2 } else if opts.number_width < 1
+    || opts.number_width > CAT_SQUEEZE_MAX_WIDTH { 3 } else if opts.max_input_bytes < 0 { 4 } else { 0 };
+
+local check_state(st: CatSqueezeState) -> int = if st.line_no < 1
+    || st.newlines < -1
+    || st.newlines > 1
+    || st.bytes_in < 0
+    || st.lines_emitted < 0
+    || st.blanks_squeezed < 0
+    || st.pending_cr && st.newlines >= 0 { 6 } else { 0 };
+
+local repeat_byte(b: int[0..=255], count: int) -> Bytes = if count <= 0 { Bytes() } else {
+    loop {
+        initial .rem = count;
+        initial .chunk = Bytes(b);
+        initial .acc = Bytes();
+        while rem > 0;
+        acc' = if rem mod 2 == 1 { acc ++ chunk } else { acc };
+        rem' = rem / 2;
+        chunk' = if rem / 2 > 0 { chunk ++ chunk } else { chunk };
+    }.acc
+};
+
+local pos_ascii(n: int) -> Bytes = if n <= 0 { "0".bytes() } else {
+    loop {
+        initial .v = n;
+        initial .out = Bytes();
+        while v > 0;
+        d = v mod 10;
+        out' = Bytes(byte_u8(48 + d)) ++ out;
+        v' = v / 10;
+    }.out
+};
+
+local format_line_num(n: int, width: int) -> Bytes {
+    raw = pos_ascii(n);
+    pad = width - raw.len;
+    if pad <= 0 { raw ++ Bytes(9) } else { repeat_byte(32, pad) ++ raw ++ Bytes(9) }
+}
+
+local is_plain_byte(b: int, opts: CatSqueezeOpts, track_cr: bool) -> bool {
+    if b == 10 { false } else if track_cr && b == 13 { false } else if opts.show_tabs && b == 9 {
+        false
+    } else if opts.show_nonprinting && (b < 32 && b != 9 || b >= 127) { false } else { true }
+}
+
+local render_special_byte(b: int, opts: CatSqueezeOpts) -> Bytes {
+    if b == 9 && opts.show_tabs { "^I".bytes() } else if !opts.show_nonprinting {
+        Bytes(byte_u8(b))
+    } else if b >= 0 && b < 32 && b != 9 && b != 10 { Bytes(94) ++ Bytes(byte_u8(b + 64)) } else if b == 127 {
+        "^?".bytes()
+    } else if b >= 128 && b < 160 { "M-^".bytes() ++ Bytes(byte_u8(b - 64)) } else if b >= 160 && b < 255 {
+        "M-".bytes() ++ Bytes(byte_u8(b - 128))
+    } else if b == 255 { "M-^?".bytes() } else { Bytes(byte_u8(b)) }
+}
+
+local scan_plain_end(bs: Bytes, start: int, opts: CatSqueezeOpts, track_cr: bool) -> int {
+    loop {
+        initial .j = start;
+        while j < bs.len && is_plain_byte(b_at(bs, j), opts, track_cr);
+        j' = j + 1;
+    }.j
+}
+
+local is_passthrough(opts: CatSqueezeOpts) -> bool = !opts.number_all
+    && !opts.number_nonblank
+    && !opts.squeeze_blank
+    && !opts.show_ends
+    && !opts.show_tabs
+    && !opts.show_nonprinting;
+
+local step_newline(
+    i: int,
+    line_no: int,
+    newlines: int,
+    pending_cr: bool,
+    lines_emitted: int,
+    blanks_squeezed: int,
+    opts: CatSqueezeOpts,
+    eff_num_all: bool,
+    track_cr: bool,
+) -> (int, int, int, bool, int, int, Bytes) {
+    if newlines == -1 {
+        end_seg = if track_cr && pending_cr { "^M$\n".bytes() } else if opts.show_ends {
+            "$\n".bytes()
+        } else { Bytes(10) };
+        (i + 1, line_no, 0, false, lines_emitted + 1, blanks_squeezed, end_seg)
+    } else if opts.squeeze_blank && newlines >= 1 {
+        (i + 1, line_no, 1, false, lines_emitted, blanks_squeezed + 1, Bytes())
+    } else {
+        pfx = if eff_num_all { format_line_num(line_no, opts.number_width) } else { Bytes() };
+        end_seg = if opts.show_ends { "$\n".bytes() } else { Bytes(10) };
+        (
+            i + 1,
+            if eff_num_all { line_no + 1 } else { line_no },
+            1,
+            false,
+            lines_emitted + 1,
+            blanks_squeezed,
+            pfx ++ end_seg,
+        )
+    }
+}
+
+local feed_core(st: CatSqueezeState, chunk: Bytes, opts: CatSqueezeOpts) -> CatSqueezeOut {
+    eff_num_all = opts.number_all && !opts.number_nonblank;
+    eff_num_any = opts.number_all || opts.number_nonblank;
+    track_cr = opts.show_ends && !opts.show_nonprinting;
+    res = loop {
+        initial .i = 0;
+        initial .line_no = st.line_no;
+        initial .newlines = st.newlines;
+        initial .pending_cr = st.pending_cr;
+        initial .lines_emitted = st.lines_emitted;
+        initial .blanks_squeezed = st.blanks_squeezed;
+        initial .out = Bytes();
+        while i < chunk.len;
+        b = b_at(chunk, i);
+        (ni, nln, nnl, ncr, nle, nsq, seg) = if b == 10 {
+            step_newline(
+                i,
+                line_no,
+                newlines,
+                pending_cr,
+                lines_emitted,
+                blanks_squeezed,
+                opts,
+                eff_num_all,
+                track_cr,
+            )
+        } else if b == 13 && track_cr {
+            if newlines >= 0 {
+                pfx = if eff_num_any { format_line_num(line_no, opts.number_width) } else { Bytes() };
+                (
+                    i + 1,
+                    if eff_num_any { line_no + 1 } else { line_no },
+                    -1,
+                    true,
+                    lines_emitted,
+                    blanks_squeezed,
+                    pfx,
+                )
+            } else {
+                flush = if pending_cr { Bytes(13) } else { Bytes() };
+                (i + 1, line_no, -1, true, lines_emitted, blanks_squeezed, flush)
+            }
+        } else {
+            (pfx, ln1) = if newlines >= 0 {
+                (
+                    if eff_num_any { format_line_num(line_no, opts.number_width) } else { Bytes() },
+                    if eff_num_any { line_no + 1 } else { line_no },
+                )
+            } else { (if track_cr && pending_cr { Bytes(13) } else { Bytes() }, line_no) };
+            if is_plain_byte(b, opts, track_cr) {
+                end_j = scan_plain_end(chunk, i + 1, opts, track_cr);
+                (end_j, ln1, -1, false, lines_emitted, blanks_squeezed, pfx ++ chunk.slice(i, end_j))
+            } else {
+                (i + 1, ln1, -1, false, lines_emitted, blanks_squeezed, pfx ++ render_special_byte(b, opts))
+            }
+        };
+        i' = ni;
+        line_no' = nln;
+        newlines' = nnl;
+        pending_cr' = ncr;
+        lines_emitted' = nle;
+        blanks_squeezed' = nsq;
+        out' = if seg.len == 0 { out } else { out ++ seg };
+    };
+    CatSqueezeOut(
+        bytes: res.out,
+        state: CatSqueezeState(
+            line_no: res.line_no,
+            newlines: res.newlines,
+            pending_cr: res.pending_cr,
+            bytes_in: st.bytes_in + chunk.len,
+            lines_emitted: res.lines_emitted,
+            blanks_squeezed: res.blanks_squeezed,
+        ),
+    )
+}
+
+/// Returns default GNU `cat(1)` options (all formatting flags disabled, `start_line = 1`,
+/// `number_width = 6`).
+cat_squeeze_default_opts() -> CatSqueezeOpts = CatSqueezeOpts();
+
+/// Validates [opts], returning `true` or an explicit fail-closed [CatSqueezeErr].
+cat_squeeze_validate_opts(opts: CatSqueezeOpts) -> bool | CatSqueezeErr {
+    rc = check_opts(opts);
+    if rc == 0 { true } else { err_from_code(rc) }
+}
+
+/// Initializes streaming state for [opts], failing closed if [opts] is invalid.
+cat_squeeze_init(opts: CatSqueezeOpts) -> CatSqueezeState | CatSqueezeErr {
+    rc = check_opts(opts);
+    if rc == 0 { CatSqueezeState(line_no: opts.start_line) } else { err_from_code(rc) }
+}
+
+/// Feeds a raw byte [chunk] into streaming [state] under [opts], returning emitted bytes and next state.
+cat_squeeze_feed_bytes(state: CatSqueezeState, chunk: Bytes, opts: CatSqueezeOpts) -> CatSqueezeOut
+    | CatSqueezeErr {
+    orc = check_opts(opts);
+    src = if orc != 0 { orc } else { check_state(state) };
+    if src != 0 { err_from_code(src) } else if opts.max_input_bytes > 0
+        && state.bytes_in + chunk.len > opts.max_input_bytes { #inputTooLarge } else if chunk.len == 0 {
+        CatSqueezeOut(bytes: Bytes(), state:)
+    } else if is_passthrough(opts) {
+        CatSqueezeOut(
+            bytes: chunk,
+            state: CatSqueezeState(
+                line_no: state.line_no,
+                newlines: state.newlines,
+                pending_cr: false,
+                bytes_in: state.bytes_in + chunk.len,
+                lines_emitted: state.lines_emitted,
+                blanks_squeezed: state.blanks_squeezed,
+            ),
+        )
+    } else { feed_core(state, chunk, opts) }
+}
+
+/// Flushes any deferred trailing `\r` held across chunk boundaries under `-E` (without `-v`).
+cat_squeeze_finish_bytes(state: CatSqueezeState, opts: CatSqueezeOpts) -> CatSqueezeOut | CatSqueezeErr {
+    orc = check_opts(opts);
+    src = if orc != 0 { orc } else { check_state(state) };
+    if src != 0 { err_from_code(src) } else if state.pending_cr {
+        CatSqueezeOut(
+            bytes: Bytes(13),
+            state: CatSqueezeState(
+                line_no: state.line_no,
+                newlines: state.newlines,
+                pending_cr: false,
+                bytes_in: state.bytes_in,
+                lines_emitted: state.lines_emitted,
+                blanks_squeezed: state.blanks_squeezed,
+            ),
+        )
+    } else { CatSqueezeOut(bytes: Bytes(), state:) }
+}
+
+/// Processes a single raw byte buffer [input] with [opts] and flushes EOF state.
+cat_squeeze_run_bytes(input: Bytes, opts: CatSqueezeOpts) -> Bytes | CatSqueezeErr {
+    orc = check_opts(opts);
+    if orc != 0 { err_from_code(orc) } else if opts.max_input_bytes > 0 && input.len > opts.max_input_bytes {
+        #inputTooLarge
+    } else if input.len == 0 { Bytes() } else if is_passthrough(opts) { input } else {
+        st0 = CatSqueezeState(line_no: opts.start_line);
+        r1 = feed_core(st0, input, opts);
+        if r1.state.pending_cr { r1.bytes ++ Bytes(13) } else { r1.bytes }
+    }
+}
+
+/// Concatenates and transforms multiple byte [chunks] (matching GNU `cat` multi-file streaming state).
+cat_squeeze_run_chunks(chunks: [Bytes], opts: CatSqueezeOpts) -> Bytes | CatSqueezeErr {
+    orc = check_opts(opts);
+    if orc != 0 { err_from_code(orc) } else {
+        st0 = CatSqueezeState(line_no: opts.start_line);
+        res = loop i {
+            initial .st = st0;
+            initial .acc = Bytes();
+            initial .err = 0;
+            while i < chunks.len && err == 0;
+            ch = chunks[i] else #outOfBounds -> @sentinel Bytes();
+            if opts.max_input_bytes > 0 && st.bytes_in + ch.len > opts.max_input_bytes {
+                st' = st;
+                acc' = acc;
+                err' = 5;
+            } else if ch.len == 0 {
+                st' = st;
+                acc' = acc;
+                err' = 0;
+            } else if is_passthrough(opts) {
+                st' = CatSqueezeState(
+                    line_no: st.line_no,
+                    newlines: st.newlines,
+                    pending_cr: false,
+                    bytes_in: st.bytes_in + ch.len,
+                    lines_emitted: st.lines_emitted,
+                    blanks_squeezed: st.blanks_squeezed,
+                );
+                acc' = acc ++ ch;
+                err' = 0;
+            } else {
+                step = feed_core(st, ch, opts);
+                st' = step.state;
+                acc' = if step.bytes.len == 0 { acc } else { acc ++ step.bytes };
+                err' = 0;
+            }
+        };
+        if res.err != 0 { err_from_code(res.err) } else if res.st.pending_cr { res.acc ++ Bytes(13) } else {
+            res.acc
+        }
+    }
+}
+
+/// Processes UTF-8 [input] with [opts], returning a `Utf8String` or an explicit [CatSqueezeErr].
+cat_squeeze_run(input: Utf8String, opts: CatSqueezeOpts) -> Utf8String | CatSqueezeErr {
+    match cat_squeeze_run_bytes(input.bytes(), opts) {
+        #invalidFlag -> #invalidFlag,
+        #invalidStartLine -> #invalidStartLine,
+        #invalidWidth -> #invalidWidth,
+        #invalidLimit -> #invalidLimit,
+        #inputTooLarge -> #inputTooLarge,
+        #invalidState -> #invalidState,
+        #invalidUtf8 -> #invalidUtf8,
+        bs -> str_from_bytes(bs) else #badEncoding -> #invalidUtf8,
+    }
+}
+
+local set_flags(
+    o: CatSqueezeOpts,
+    na: bool,
+    nb: bool,
+    sb: bool,
+    se: bool,
+    st: bool,
+    sv: bool,
+) -> CatSqueezeOpts = CatSqueezeOpts(
+    number_all: o.number_all || na,
+    number_nonblank: o.number_nonblank || nb,
+    squeeze_blank: o.squeeze_blank || sb,
+    show_ends: o.show_ends || se,
+    show_tabs: o.show_tabs || st,
+    show_nonprinting: o.show_nonprinting || sv,
+    start_line: o.start_line,
+    number_width: o.number_width,
+    max_input_bytes: o.max_input_bytes,
+);
+
+local apply_short_flag(o: CatSqueezeOpts, ch: int) -> (CatSqueezeOpts, bool) {
+    if ch == 110 { (set_flags(o, true, false, false, false, false, false), true) } else if ch == 98 {
+        (set_flags(o, false, true, false, false, false, false), true)
+    } else if ch == 115 { (set_flags(o, false, false, true, false, false, false), true) } else if ch == 69 {
+        (set_flags(o, false, false, false, true, false, false), true)
+    } else if ch == 84 { (set_flags(o, false, false, false, false, true, false), true) } else if ch == 118 {
+        (set_flags(o, false, false, false, false, false, true), true)
+    } else if ch == 65 { (set_flags(o, false, false, false, true, true, true), true) } else if ch == 101 {
+        (set_flags(o, false, false, false, true, false, true), true)
+    } else if ch == 116 { (set_flags(o, false, false, false, false, true, true), true) } else if ch == 117 {
+        (o, true)
+    } else { (o, false) }
+}
+
+local apply_long_flag(o: CatSqueezeOpts, arg: Utf8String) -> (CatSqueezeOpts, bool) {
+    if arg == "--number" { (set_flags(o, true, false, false, false, false, false), true) } else if arg
+        == "--number-nonblank" { (set_flags(o, false, true, false, false, false, false), true) } else if arg
+        == "--squeeze-blank" { (set_flags(o, false, false, true, false, false, false), true) } else if arg
+        == "--show-ends" { (set_flags(o, false, false, false, true, false, false), true) } else if arg
+        == "--show-tabs" { (set_flags(o, false, false, false, false, true, false), true) } else if arg
+        == "--show-nonprinting" { (set_flags(o, false, false, false, false, false, true), true) } else if arg
+        == "--show-all" { (set_flags(o, false, false, false, true, true, true), true) } else { (o, false) }
+}
+
+/// Parses POSIX/GNU `cat(1)` short, bundled, and long flags (`-n`, `-b`, `-s`, `-E`, `-T`, `-v`, `-A`, `-e`,
+/// `-t`, `-u`, `--number`, `--number-nonblank`, `--squeeze-blank`, `--show-ends`, `--show-tabs`,
+/// `--show-nonprinting`, `--show-all`, `--`), failing closed with `#invalidFlag` on unknown arguments.
+cat_squeeze_parse_args(args: [Utf8String]) -> CatSqueezeOpts | CatSqueezeErr {
+    st = loop i {
+        initial .opts = CatSqueezeOpts();
+        initial .ok = true;
+        initial .done = false;
+        while i < args.len && ok && !done;
+        a = args[i] else #outOfBounds -> @sentinel "";
+        bs = a.bytes();
+        (o1, ok1, d1) = if a == "--" { (opts, true, true) } else if bs.len >= 3
+            && b_at(bs, 0) == 45
+            && b_at(bs, 1) == 45 {
+            (o2, ok2) = apply_long_flag(opts, a);
+            (o2, ok2, !ok2)
+        } else if bs.len >= 2 && b_at(bs, 0) == 45 && b_at(bs, 1) != 45 {
+            sh = loop {
+                initial .j = 1;
+                initial .cur = opts;
+                initial .sok = true;
+                while j < bs.len && sok;
+                (c2, k2) = apply_short_flag(cur, b_at(bs, j));
+                j' = j + 1;
+                cur' = c2;
+                sok' = k2;
+            };
+            (sh.cur, sh.sok, !sh.sok)
+        } else { (opts, false, true) };
+        opts' = o1;
+        ok' = ok1;
+        done' = d1;
+    };
+    if st.ok { st.opts } else { #invalidFlag }
+}
