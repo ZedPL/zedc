@@ -1,556 +1,490 @@
-/* Deterministic Multi-Level LSM-Tree Storage Engine Benchmark (C99).
+/*
+ * Deterministic LSM-Tree Storage Engine Benchmark (C99 Reference).
  *
- * Skiplist memtable + partitioned 4x256-bit Bloom filters + 3-level (L0/L1/L2)
- * k-way leveled SSTable merge compaction + point/range lookup oracle verification.
+ * Workload per round:
+ *   - 4 sorted SSTable runs x 16,384 keys (65,536 total entries) with 64-key data blocks
+ *     and 256-entry min/max fence-key block indexes per run.
+ *   - Split-Block Bloom Filter (SBBF): 1,024 cache-line blocks x 256 bits (8 x 32-bit lanes)
+ *     per run (16 bits/key).
+ *   - 65,536 deterministic point-lookup probes across L0..L3 (SBBF filter -> block index
+ *     binary search -> 64-key block binary search) with newest-run shadowing & tombstones.
+ *   - 4-way tournament-tree merge compaction with shadow deduplication, bottom-level
+ *     tombstone dropping, strict-order verification, and compacted-table oracle check.
+ *   - Split-32 unsigned 64-bit FNV-1a digest over all metrics and compacted entries.
  */
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum {
-    ENTRY_W = 4,
-    SL_MAX_LVL = 6,
-    MEM_CAP = 64,
-    L0_CAP = 4,
-    L1_RUN_CAP = 96,
-    L1_TRIGGER = 4,
-    L1_CAP = 6,
-    L2_RUN_CAP = 192,
-    L2_CAP = 10,
-    BF_PARTS = 4,
-    BF_PART_WORDS = 8,
-    BF_WORDS = 32,
-    KEY_SPACE = 1536,
-    QUERY_SPACE = 2048,
-    OPS_PER_ROUND = 4800
+#define N_RUNS 4
+#define KEYS_PER_RUN 16384
+#define TOTAL_KEYS (N_RUNS * KEYS_PER_RUN)
+#define BLOCK_SIZE 64
+#define BLOCKS_PER_RUN (KEYS_PER_RUN / BLOCK_SIZE)
+#define BF_BLOCKS_PER_RUN 1024
+#define BF_WORDS_PER_BLOCK 8
+#define BF_WORDS_PER_RUN (BF_BLOCKS_PER_RUN * BF_WORDS_PER_BLOCK)
+#define BF_TOTAL_WORDS (N_RUNS * BF_WORDS_PER_RUN)
+#define N_PROBES 65536
+#define INF_KEY ((int64_t)999999999999LL)
+#define LCG_MASK ((int64_t)2147483647LL)
+#define U32_MASK ((int64_t)4294967295LL)
+
+typedef struct {
+    int64_t hi;
+    int64_t lo;
+} Hash64;
+
+typedef struct {
+    int64_t found;
+    int64_t tomb_hits;
+    int64_t misses;
+    int64_t bf_rej;
+    int64_t bf_fp;
+    int64_t comp_out;
+    int64_t dedup;
+    int64_t tomb_drop;
+    int64_t oracle_err;
+    Hash64 h;
+} BenchTotals;
+
+static const int64_t BF_SALTS[8] = {
+    12031213LL, 14981237LL, 11239841LL, 15912379LL,
+    13198247LL, 10928371LL, 16123987LL, 12893417LL
 };
 
-static const uint64_t FNV_INIT = 14695981039346656037ULL;
-static const uint64_t FNV_PRIME = 1099511628211ULL;
-
-static uint64_t fnv_u32(uint64_t h, uint32_t v) {
-    for (int k = 0; k < 4; k++) {
-        h ^= (uint64_t)((v >> (k * 8)) & 255U);
-        h *= FNV_PRIME;
-    }
+static Hash64 hash_init(void) {
+    Hash64 h;
+    h.hi = 3421674724LL;
+    h.lo = 2216829733LL;
     return h;
 }
 
-static uint64_t fnv_i64(uint64_t h, int64_t v) {
-    uint64_t u = (uint64_t)v;
-    h = fnv_u32(h, (uint32_t)(u & 0xffffffffULL));
-    return fnv_u32(h, (uint32_t)((u >> 32) & 0xffffffffULL));
+static Hash64 fnv_u32(Hash64 h, int64_t v) {
+    int64_t hi = h.hi;
+    int64_t lo = h.lo;
+    for (int k = 0; k < 4; k++) {
+        int64_t b = (v >> (k * 8)) & 255LL;
+        int64_t x = lo ^ b;
+        int64_t p = x * 435LL;
+        hi = (hi * 435LL + (p >> 32) + ((x & 16777215LL) * 256LL)) & U32_MASK;
+        lo = p & U32_MASK;
+    }
+    h.hi = hi;
+    h.lo = lo;
+    return h;
+}
+
+static Hash64 fnv_i64(Hash64 h, int64_t v) {
+    h = fnv_u32(h, v & U32_MASK);
+    return fnv_u32(h, (v >> 32) & U32_MASK);
+}
+
+static void u32_to_hex(int64_t v, char out[9]) {
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        int shift = (7 - i) * 4;
+        out[i] = HEX[(v >> shift) & 15LL];
+    }
+    out[8] = '\0';
 }
 
 static int64_t lcg_next(int64_t s) {
-    return ((s * 1103515245LL) + 12345LL) & 2147483647LL;
+    return (s * 1103515245LL + 12345LL) & LCG_MASK;
 }
 
-static void bf_hashes(int64_t key, uint32_t *h1, uint32_t *h2) {
-    uint64_t h = fnv_i64(FNV_INIT, key);
-    h = fnv_u32(h, (uint32_t)((uint64_t)key ^ 1597334677ULL));
-    *h1 = (uint32_t)(h & 0xffffffffULL);
-    *h2 = (uint32_t)((h >> 32) & 0xffffffffULL) | 1U;
+static int64_t hash_key32(int64_t key) {
+    int64_t u = key & U32_MASK;
+    u = u ^ (u >> 16);
+    u = (u * 16777619LL) & U32_MASK;
+    u = u ^ (u >> 13);
+    u = (u * 16777259LL) & U32_MASK;
+    u = u ^ (u >> 16);
+    return u;
 }
 
-static void bf_insert(uint32_t *bf, int64_t key) {
-    uint32_t h1 = 0, h2 = 0;
-    bf_hashes(key, &h1, &h2);
-    for (uint32_t p = 0; p < BF_PARTS; p++) {
-        uint32_t bit = (h1 + p * h2 + p * p * 17U) & 255U;
-        bf[p * BF_PART_WORDS + (bit >> 5)] |= (1U << (bit & 31U));
+static void sbbf_insert(int64_t *bf, int run, int64_t key) {
+    int64_t h = hash_key32(key);
+    int64_t blk = h & (BF_BLOCKS_PER_RUN - 1);
+    int64_t base = (int64_t)run * BF_WORDS_PER_RUN + blk * BF_WORDS_PER_BLOCK;
+    for (int w = 0; w < BF_WORDS_PER_BLOCK; w++) {
+        int64_t bit_pos = (((h * BF_SALTS[w]) & U32_MASK) >> 27) & 31LL;
+        bf[base + w] |= ((int64_t)1 << bit_pos);
     }
 }
 
-static int bf_may_contain(const uint32_t *bf, int64_t key) {
-    uint32_t h1 = 0, h2 = 0;
-    bf_hashes(key, &h1, &h2);
-    for (uint32_t p = 0; p < BF_PARTS; p++) {
-        uint32_t bit = (h1 + p * h2 + p * p * 17U) & 255U;
-        if ((bf[p * BF_PART_WORDS + (bit >> 5)] & (1U << (bit & 31U))) == 0U) {
+static int sbbf_may_contain(const int64_t *bf, int run, int64_t key) {
+    int64_t h = hash_key32(key);
+    int64_t blk = h & (BF_BLOCKS_PER_RUN - 1);
+    int64_t base = (int64_t)run * BF_WORDS_PER_RUN + blk * BF_WORDS_PER_BLOCK;
+    for (int w = 0; w < BF_WORDS_PER_BLOCK; w++) {
+        int64_t bit_pos = (((h * BF_SALTS[w]) & U32_MASK) >> 27) & 31LL;
+        if ((bf[base + w] & ((int64_t)1 << bit_pos)) == 0) {
             return 0;
         }
     }
     return 1;
 }
 
-typedef struct {
-    int64_t key[MEM_CAP + 1];
-    int64_t val[MEM_CAP + 1];
-    int64_t seq[MEM_CAP + 1];
-    int64_t del[MEM_CAP + 1];
-    int nxt[(MEM_CAP + 1) * SL_MAX_LVL];
-    int cnt;
-    int lvl;
-    int64_t rng;
-} SkipList;
-
-typedef struct {
-    int64_t *data;
-    int off[16];
-    int len[16];
-    int64_t kmin[16];
-    int64_t kmax[16];
-    uint32_t bf[16 * BF_WORDS];
-    int cnt;
-    int total_entries;
-} SstLevel;
-
-typedef struct {
-    int64_t puts, dels, gets, hits, scans, scan_rows;
-    int64_t flushes, comp_l0_l1, comp_l1_l2, tomb_gc;
-    int64_t bf_skips, bf_fp, bf_tp, mismatches;
-} Stats;
-
-typedef struct {
-    SkipList sl;
-    SstLevel l0, l1, l2;
-    int64_t seq;
-    Stats st;
-    int64_t l0_buf[L0_CAP * MEM_CAP * ENTRY_W];
-    int64_t l1_buf[L1_CAP * L1_RUN_CAP * ENTRY_W];
-    int64_t l2_buf[L2_CAP * L2_RUN_CAP * ENTRY_W];
-    int64_t merge_buf[2048 * ENTRY_W];
-    int64_t scan_buf[2048 * ENTRY_W];
-} LsmDb;
-
-static void sl_reset(SkipList *sl, int64_t rng0) {
-    memset(sl->key, 0, sizeof(sl->key));
-    memset(sl->val, 0, sizeof(sl->val));
-    memset(sl->seq, 0, sizeof(sl->seq));
-    memset(sl->del, 0, sizeof(sl->del));
-    for (int i = 0; i < (MEM_CAP + 1) * SL_MAX_LVL; i++) sl->nxt[i] = -1;
-    sl->cnt = 0;
-    sl->lvl = 1;
-    sl->rng = rng0;
-}
-
-static void db_init(LsmDb *db, int64_t rng0) {
-    memset(db, 0, sizeof(*db));
-    sl_reset(&db->sl, rng0);
-    db->l0.data = db->l0_buf;
-    db->l1.data = db->l1_buf;
-    db->l2.data = db->l2_buf;
-}
-
-static int sl_get(const SkipList *sl, int64_t k, int64_t *out_val) {
-    int cur = 0;
-    for (int l = sl->lvl - 1; l >= 0; l--) {
-        int nx = sl->nxt[cur * SL_MAX_LVL + l];
-        while (nx >= 0 && sl->key[nx] < k) {
-            cur = nx;
-            nx = sl->nxt[cur * SL_MAX_LVL + l];
+static void build_runs_and_filters(
+    int round,
+    int64_t *run_keys,
+    int64_t *run_vals,
+    int64_t *idx_min,
+    int64_t *idx_max,
+    int64_t *bf
+) {
+    memset(bf, 0, (size_t)BF_TOTAL_WORDS * sizeof(int64_t));
+    for (int r = 0; r < N_RUNS; r++) {
+        int64_t rng = ((int64_t)(round + 1) * 97531LL + (int64_t)(r + 1) * 19381LL) & LCG_MASK;
+        int64_t k = 1LL + (int64_t)r * 7LL + (int64_t)round * 13LL;
+        int64_t run_base = (int64_t)r * KEYS_PER_RUN;
+        int64_t idx_base = (int64_t)r * BLOCKS_PER_RUN;
+        for (int i = 0; i < KEYS_PER_RUN; i++) {
+            rng = lcg_next(rng);
+            int64_t step = 1LL + ((rng >> 16) & 3LL);
+            k += step;
+            rng = lcg_next(rng);
+            int64_t is_tomb = (((rng >> 20) & 15LL) == 0LL) ? 1LL : 0LL;
+            int64_t val = is_tomb ? -1LL : (((k * 2654435761LL) ^ rng) & LCG_MASK);
+            run_keys[run_base + i] = k;
+            run_vals[run_base + i] = val;
+            sbbf_insert(bf, r, k);
+            if ((i & (BLOCK_SIZE - 1)) == 0) {
+                idx_min[idx_base + (i >> 6)] = k;
+            }
+            if ((i & (BLOCK_SIZE - 1)) == (BLOCK_SIZE - 1)) {
+                idx_max[idx_base + (i >> 6)] = k;
+            }
         }
     }
-    int cand = sl->nxt[cur * SL_MAX_LVL];
-    if (cand >= 0 && sl->key[cand] == k) {
-        if (sl->del[cand] == 1) {
-            *out_val = 0;
-            return 2;
-        }
-        *out_val = sl->val[cand];
-        return 1;
-    }
-    *out_val = 0;
-    return 0;
 }
 
-static void sl_put(SkipList *sl, int64_t k, int64_t v, int64_t seq_id, int64_t is_del) {
-    int upd[SL_MAX_LVL];
-    int cur = 0;
-    for (int l = SL_MAX_LVL - 1; l >= 0; l--) {
-        int nx = sl->nxt[cur * SL_MAX_LVL + l];
-        while (nx >= 0 && sl->key[nx] < k) {
-            cur = nx;
-            nx = sl->nxt[cur * SL_MAX_LVL + l];
-        }
-        upd[l] = cur;
+static int64_t sstable_search_run(
+    const int64_t *run_keys,
+    const int64_t *run_vals,
+    const int64_t *idx_min,
+    const int64_t *idx_max,
+    int run,
+    int64_t key,
+    int *found_flag
+) {
+    int64_t idx_base = (int64_t)run * BLOCKS_PER_RUN;
+    if (key < idx_min[idx_base] || key > idx_max[idx_base + BLOCKS_PER_RUN - 1]) {
+        *found_flag = 0;
+        return 0;
     }
-    int cand = sl->nxt[upd[0] * SL_MAX_LVL];
-    if (cand >= 0 && sl->key[cand] == k) {
-        sl->val[cand] = v;
-        sl->seq[cand] = seq_id;
-        sl->del[cand] = is_del;
-        return;
-    }
-    int nid = sl->cnt + 1;
-    int h = 1;
-    int64_t r = lcg_next(sl->rng);
-    while (h < SL_MAX_LVL && ((r >> 16) & 1) == 1) {
-        h++;
-        r = lcg_next(r);
-    }
-    sl->key[nid] = k;
-    sl->val[nid] = v;
-    sl->seq[nid] = seq_id;
-    sl->del[nid] = is_del;
-    for (int l = 0; l < h; l++) {
-        int p = upd[l];
-        sl->nxt[nid * SL_MAX_LVL + l] = sl->nxt[p * SL_MAX_LVL + l];
-        sl->nxt[p * SL_MAX_LVL + l] = nid;
-    }
-    sl->cnt = nid;
-    if (h > sl->lvl) sl->lvl = h;
-    sl->rng = r;
-}
-
-static int sl_extract(const SkipList *sl, int64_t lo, int64_t hi, int64_t *out) {
-    int n = 0;
-    int cur = sl->nxt[0];
-    while (cur >= 0) {
-        int64_t k = sl->key[cur];
-        if (k > hi) break;
-        if (k >= lo) {
-            out[n * ENTRY_W + 0] = k;
-            out[n * ENTRY_W + 1] = sl->val[cur];
-            out[n * ENTRY_W + 2] = sl->seq[cur];
-            out[n * ENTRY_W + 3] = sl->del[cur];
-            n++;
-        }
-        cur = sl->nxt[cur * SL_MAX_LVL];
-    }
-    return n;
-}
-
-static int sst_binsearch(const int64_t *data, int off_e, int n, int64_t k) {
-    int lo = 0, hi = n - 1;
+    int lo = 0;
+    int hi = BLOCKS_PER_RUN - 1;
+    int blk = 0;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
-        int64_t mk = data[(off_e + mid) * ENTRY_W];
-        if (mk == k) return off_e + mid;
-        if (mk < k) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return -1;
-}
-
-static int level_get(const SstLevel *lv, int64_t k, int rev, int64_t *out_val, Stats *st) {
-    for (int i = 0; i < lv->cnt; i++) {
-        int r = rev ? (lv->cnt - 1 - i) : i;
-        if (k < lv->kmin[r]) {
-            if (!rev) break;
-            continue;
-        }
-        if (k > lv->kmax[r]) continue;
-        if (!bf_may_contain(&lv->bf[r * BF_WORDS], k)) {
-            st->bf_skips++;
-            continue;
-        }
-        int idx = sst_binsearch(lv->data, lv->off[r], lv->len[r], k);
-        if (idx >= 0) {
-            st->bf_tp++;
-            if (lv->data[idx * ENTRY_W + 3] == 1) {
-                *out_val = 0;
-                return 2;
-            }
-            *out_val = lv->data[idx * ENTRY_W + 1];
-            return 1;
-        }
-        st->bf_fp++;
-    }
-    *out_val = 0;
-    return 0;
-}
-
-static void level_load_runs(SstLevel *lv, const int64_t *src, int n_entries, int run_cap) {
-    lv->cnt = 0;
-    lv->total_entries = n_entries;
-    if (n_entries > 0) {
-        memcpy(lv->data, src, (size_t)n_entries * ENTRY_W * sizeof(int64_t));
-    }
-    int pos = 0;
-    while (pos < n_entries) {
-        int r = lv->cnt;
-        int take = n_entries - pos;
-        if (take > run_cap) take = run_cap;
-        lv->off[r] = pos;
-        lv->len[r] = take;
-        lv->kmin[r] = src[pos * ENTRY_W];
-        lv->kmax[r] = src[(pos + take - 1) * ENTRY_W];
-        memset(&lv->bf[r * BF_WORDS], 0, BF_WORDS * sizeof(uint32_t));
-        for (int j = 0; j < take; j++) {
-            bf_insert(&lv->bf[r * BF_WORDS], src[(pos + j) * ENTRY_W]);
-        }
-        lv->cnt++;
-        pos += take;
-    }
-}
-
-static int kway_merge_sources(
-    const int64_t *const *srcs, const int *offs, const int *lens, int n_src,
-    int64_t lo, int64_t hi, int drop_del, int64_t *out, int64_t *gc_cnt) {
-    int pos[32];
-    for (int i = 0; i < n_src; i++) {
-        int p = 0;
-        while (p < lens[i] && srcs[i][(offs[i] + p) * ENTRY_W] < lo) p++;
-        pos[i] = p;
-    }
-    int out_n = 0;
-    for (;;) {
-        int64_t best_k = 0;
-        int found = 0;
-        for (int i = 0; i < n_src; i++) {
-            if (pos[i] < lens[i]) {
-                int64_t k = srcs[i][(offs[i] + pos[i]) * ENTRY_W];
-                if (k <= hi && (!found || k < best_k)) {
-                    best_k = k;
-                    found = 1;
-                }
-            }
-        }
-        if (!found) break;
-        int64_t best_v = 0, best_seq = -1, best_del = 0;
-        for (int i = 0; i < n_src; i++) {
-            if (pos[i] < lens[i]) {
-                int idx = (offs[i] + pos[i]) * ENTRY_W;
-                if (srcs[i][idx] == best_k) {
-                    if (srcs[i][idx + 2] > best_seq) {
-                        best_v = srcs[i][idx + 1];
-                        best_seq = srcs[i][idx + 2];
-                        best_del = srcs[i][idx + 3];
-                    }
-                    pos[i]++;
-                }
-            }
-        }
-        if (drop_del && best_del == 1) {
-            if (gc_cnt) (*gc_cnt)++;
+        if (idx_min[idx_base + mid] <= key) {
+            blk = mid;
+            lo = mid + 1;
         } else {
-            out[out_n * ENTRY_W + 0] = best_k;
-            out[out_n * ENTRY_W + 1] = best_v;
-            out[out_n * ENTRY_W + 2] = best_seq;
-            out[out_n * ENTRY_W + 3] = best_del;
-            out_n++;
+            hi = mid - 1;
         }
     }
-    return out_n;
-}
-
-static void compact_l1_to_l2(LsmDb *db) {
-    const int64_t *srcs[32];
-    int offs[32], lens[32], ns = 0;
-    for (int i = 0; i < db->l1.cnt; i++) {
-        srcs[ns] = db->l1.data; offs[ns] = db->l1.off[i]; lens[ns] = db->l1.len[i]; ns++;
+    if (key > idx_max[idx_base + blk]) {
+        *found_flag = 0;
+        return 0;
     }
-    for (int i = 0; i < db->l2.cnt; i++) {
-        srcs[ns] = db->l2.data; offs[ns] = db->l2.off[i]; lens[ns] = db->l2.len[i]; ns++;
+    int64_t d_lo = (int64_t)run * KEYS_PER_RUN + (int64_t)blk * BLOCK_SIZE;
+    int64_t d_hi = d_lo + BLOCK_SIZE - 1;
+    while (d_lo <= d_hi) {
+        int64_t mid = (d_lo + d_hi) >> 1;
+        int64_t mk = run_keys[mid];
+        if (mk == key) {
+            *found_flag = 1;
+            return run_vals[mid];
+        } else if (mk < key) {
+            d_lo = mid + 1;
+        } else {
+            d_hi = mid - 1;
+        }
     }
-    int64_t gc = 0;
-    int merged = kway_merge_sources(srcs, offs, lens, ns, 0, QUERY_SPACE, 1, db->merge_buf, &gc);
-    level_load_runs(&db->l2, db->merge_buf, merged, L2_RUN_CAP);
-    db->l1.cnt = 0;
-    db->l1.total_entries = 0;
-    db->st.comp_l1_l2++;
-    db->st.tomb_gc += gc;
-}
-
-static void compact_l0_to_l1(LsmDb *db) {
-    const int64_t *srcs[32];
-    int offs[32], lens[32], ns = 0;
-    for (int i = 0; i < db->l0.cnt; i++) {
-        srcs[ns] = db->l0.data; offs[ns] = db->l0.off[i]; lens[ns] = db->l0.len[i]; ns++;
-    }
-    for (int i = 0; i < db->l1.cnt; i++) {
-        srcs[ns] = db->l1.data; offs[ns] = db->l1.off[i]; lens[ns] = db->l1.len[i]; ns++;
-    }
-    int merged = kway_merge_sources(srcs, offs, lens, ns, 0, QUERY_SPACE, 0, db->merge_buf, NULL);
-    level_load_runs(&db->l1, db->merge_buf, merged, L1_RUN_CAP);
-    db->l0.cnt = 0;
-    db->l0.total_entries = 0;
-    db->st.comp_l0_l1++;
-    if (db->l1.cnt >= L1_TRIGGER) compact_l1_to_l2(db);
-}
-
-static void flush_memtable(LsmDb *db) {
-    int r = db->l0.cnt;
-    int off = db->l0.total_entries;
-    int n = sl_extract(&db->sl, 0, QUERY_SPACE, &db->l0.data[off * ENTRY_W]);
-    if (n == 0) return;
-    db->l0.off[r] = off;
-    db->l0.len[r] = n;
-    db->l0.kmin[r] = db->l0.data[off * ENTRY_W];
-    db->l0.kmax[r] = db->l0.data[(off + n - 1) * ENTRY_W];
-    memset(&db->l0.bf[r * BF_WORDS], 0, BF_WORDS * sizeof(uint32_t));
-    for (int j = 0; j < n; j++) {
-        bf_insert(&db->l0.bf[r * BF_WORDS], db->l0.data[(off + j) * ENTRY_W]);
-    }
-    db->l0.cnt++;
-    db->l0.total_entries += n;
-    db->st.flushes++;
-    sl_reset(&db->sl, db->sl.rng);
-    if (db->l0.cnt >= L0_CAP) compact_l0_to_l1(db);
-}
-
-static void db_write(LsmDb *db, int64_t k, int64_t v, int64_t is_del) {
-    db->seq++;
-    sl_put(&db->sl, k, v, db->seq, is_del);
-    if (is_del) db->st.dels++; else db->st.puts++;
-    if (db->sl.cnt >= MEM_CAP) flush_memtable(db);
-}
-
-static int db_get(LsmDb *db, int64_t k, int64_t *out_val) {
-    db->st.gets++;
-    int r = sl_get(&db->sl, k, out_val);
-    if (r == 0) r = level_get(&db->l0, k, 1, out_val, &db->st);
-    if (r == 0) r = level_get(&db->l1, k, 0, out_val, &db->st);
-    if (r == 0) r = level_get(&db->l2, k, 0, out_val, &db->st);
-    if (r == 1) {
-        db->st.hits++;
-        return 1;
-    }
-    *out_val = 0;
+    *found_flag = 0;
     return 0;
 }
 
-static int db_range_scan(LsmDb *db, int64_t lo, int64_t hi, int64_t *out) {
-    int64_t mem_tmp[MEM_CAP * ENTRY_W];
-    const int64_t *srcs[32];
-    int offs[32], lens[32], ns = 0;
-    int mn = sl_extract(&db->sl, lo, hi, mem_tmp);
-    if (mn > 0) { srcs[ns] = mem_tmp; offs[ns] = 0; lens[ns] = mn; ns++; }
-    for (int i = 0; i < db->l0.cnt; i++) {
-        if (db->l0.kmax[i] >= lo && db->l0.kmin[i] <= hi) {
-            srcs[ns] = db->l0.data; offs[ns] = db->l0.off[i]; lens[ns] = db->l0.len[i]; ns++;
+static int64_t comp_binary_search(
+    const int64_t *comp_keys,
+    const int64_t *comp_vals,
+    int64_t comp_len,
+    int64_t key,
+    int *found_flag
+) {
+    int64_t lo = 0;
+    int64_t hi = comp_len - 1;
+    while (lo <= hi) {
+        int64_t mid = (lo + hi) >> 1;
+        int64_t mk = comp_keys[mid];
+        if (mk == key) {
+            *found_flag = 1;
+            return comp_vals[mid];
+        } else if (mk < key) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
     }
-    for (int i = 0; i < db->l1.cnt; i++) {
-        if (db->l1.kmax[i] >= lo && db->l1.kmin[i] <= hi) {
-            srcs[ns] = db->l1.data; offs[ns] = db->l1.off[i]; lens[ns] = db->l1.len[i]; ns++;
-        }
-    }
-    for (int i = 0; i < db->l2.cnt; i++) {
-        if (db->l2.kmax[i] >= lo && db->l2.kmin[i] <= hi) {
-            srcs[ns] = db->l2.data; offs[ns] = db->l2.off[i]; lens[ns] = db->l2.len[i]; ns++;
-        }
-    }
-    int n = kway_merge_sources(srcs, offs, lens, ns, lo, hi, 1, out, NULL);
-    db->st.scans++;
-    db->st.scan_rows += n;
-    return n;
+    *found_flag = 0;
+    return 0;
 }
 
-static uint64_t verify_get(LsmDb *db, const int64_t *ref_v, const int *ref_live,
-                           int64_t k, uint64_t h) {
-    int64_t v = 0;
-    int live = db_get(db, k, &v);
-    int exp_live = (k >= 1 && k <= KEY_SPACE) ? ref_live[k] : 0;
-    int64_t exp_v = exp_live ? ref_v[k] : 0;
-    if (live != exp_live || v != exp_v) db->st.mismatches++;
-    h = fnv_i64(h, k);
-    h = fnv_i64(h, live ? v : -1);
-    return h;
+static int tourney_better(const int64_t *cur_keys, int a, int b) {
+    int64_t ka = cur_keys[a];
+    int64_t kb = cur_keys[b];
+    if (ka < kb) return a;
+    if (kb < ka) return b;
+    return (a < b) ? a : b;
 }
 
-static uint64_t verify_scan(LsmDb *db, const int64_t *ref_v, const int *ref_live,
-                            int64_t lo, int64_t hi, uint64_t h) {
-    int n = db_range_scan(db, lo, hi, db->scan_buf);
-    int idx = 0;
-    for (int64_t k = lo; k <= hi; k++) {
-        if (k >= 1 && k <= KEY_SPACE && ref_live[k]) {
-            if (idx >= n || db->scan_buf[idx * ENTRY_W] != k ||
-                db->scan_buf[idx * ENTRY_W + 1] != ref_v[k]) {
-                db->st.mismatches++;
+static int64_t run_compaction(
+    const int64_t *run_keys,
+    const int64_t *run_vals,
+    int64_t *comp_keys,
+    int64_t *comp_vals,
+    int64_t *out_dedup,
+    int64_t *out_tomb_drop,
+    Hash64 *h_io
+) {
+    int64_t pos[N_RUNS];
+    int64_t cur_keys[N_RUNS];
+    int tree[8];
+    for (int r = 0; r < N_RUNS; r++) {
+        pos[r] = 0;
+        cur_keys[r] = run_keys[(int64_t)r * KEYS_PER_RUN];
+        tree[4 + r] = r;
+    }
+    tree[2] = tourney_better(cur_keys, tree[4], tree[5]);
+    tree[3] = tourney_better(cur_keys, tree[6], tree[7]);
+    tree[1] = tourney_better(cur_keys, tree[2], tree[3]);
+
+    int64_t out_len = 0;
+    int64_t dedup = 0;
+    int64_t tomb_drop = 0;
+    int64_t last_key = -1;
+    Hash64 h = *h_io;
+
+    for (int64_t step = 0; step < TOTAL_KEYS; step++) {
+        int w = tree[1];
+        int64_t k = cur_keys[w];
+        if (k >= INF_KEY) break;
+        int64_t idx = (int64_t)w * KEYS_PER_RUN + pos[w];
+        int64_t v = run_vals[idx];
+        pos[w]++;
+        if (pos[w] < KEYS_PER_RUN) {
+            cur_keys[w] = run_keys[(int64_t)w * KEYS_PER_RUN + pos[w]];
+        } else {
+            cur_keys[w] = INF_KEY;
+        }
+        int parent = (4 + w) >> 1;
+        tree[parent] = tourney_better(cur_keys, tree[parent * 2], tree[parent * 2 + 1]);
+        tree[1] = tourney_better(cur_keys, tree[2], tree[3]);
+
+        if (k == last_key) {
+            dedup++;
+        } else {
+            last_key = k;
+            if (v == -1LL) {
+                tomb_drop++;
             } else {
+                comp_keys[out_len] = k;
+                comp_vals[out_len] = v;
+                out_len++;
                 h = fnv_i64(h, k);
-                h = fnv_i64(h, db->scan_buf[idx * ENTRY_W + 1]);
+                h = fnv_i64(h, v);
             }
-            idx++;
         }
     }
-    if (idx != n) db->st.mismatches++;
-    return fnv_i64(h, n);
+
+    *out_dedup = dedup;
+    *out_tomb_drop = tomb_drop;
+    *h_io = h;
+    return out_len;
 }
 
-static int parse_pos_int(const char *s, int def_val) {
-    if (!s || !*s) return def_val;
-    int64_t acc = 0;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9' || acc > 1000000) return def_val;
-        acc = acc * 10 + (*p - '0');
+static void run_round(
+    int round,
+    int64_t *run_keys,
+    int64_t *run_vals,
+    int64_t *idx_min,
+    int64_t *idx_max,
+    int64_t *bf,
+    int64_t *comp_keys,
+    int64_t *comp_vals,
+    int64_t *probe_keys,
+    int64_t *probe_res,
+    BenchTotals *tot
+) {
+    build_runs_and_filters(round, run_keys, run_vals, idx_min, idx_max, bf);
+
+    int64_t prng = ((int64_t)(round + 1) * 314159LL + 271828LL) & LCG_MASK;
+    int64_t max_key = run_keys[KEYS_PER_RUN - 1];
+    for (int r = 1; r < N_RUNS; r++) {
+        int64_t rk = run_keys[(int64_t)r * KEYS_PER_RUN + KEYS_PER_RUN - 1];
+        if (rk > max_key) max_key = rk;
     }
-    return (acc > 0 && acc <= 1000000) ? (int)acc : def_val;
+    int64_t key_span = max_key + 4096LL;
+
+    for (int p = 0; p < N_PROBES; p++) {
+        prng = lcg_next(prng);
+        int64_t qk;
+        if ((p & 1) == 0) {
+            int pick_run = (int)((prng >> 20) & 3LL);
+            int pick_idx = (int)((prng >> 4) & (KEYS_PER_RUN - 1));
+            qk = run_keys[(int64_t)pick_run * KEYS_PER_RUN + pick_idx];
+        } else {
+            qk = 1LL + (prng % key_span);
+        }
+        probe_keys[p] = qk;
+
+        int hit = 0;
+        int64_t hit_val = -2LL;
+        for (int r = 0; r < N_RUNS; r++) {
+            if (!sbbf_may_contain(bf, r, qk)) {
+                tot->bf_rej++;
+                continue;
+            }
+            int found = 0;
+            int64_t v = sstable_search_run(run_keys, run_vals, idx_min, idx_max, r, qk, &found);
+            if (found) {
+                hit = 1;
+                hit_val = v;
+                break;
+            } else {
+                tot->bf_fp++;
+            }
+        }
+        if (hit) {
+            if (hit_val == -1LL) {
+                tot->tomb_hits++;
+                probe_res[p] = -1LL;
+            } else {
+                tot->found++;
+                probe_res[p] = hit_val;
+                tot->h = fnv_i64(tot->h, hit_val);
+            }
+        } else {
+            tot->misses++;
+            probe_res[p] = -2LL;
+        }
+    }
+
+    int64_t dedup = 0;
+    int64_t tomb_drop = 0;
+    int64_t comp_len = run_compaction(
+        run_keys, run_vals, comp_keys, comp_vals, &dedup, &tomb_drop, &tot->h
+    );
+    tot->comp_out += comp_len;
+    tot->dedup += dedup;
+    tot->tomb_drop += tomb_drop;
+
+    if (comp_len + dedup + tomb_drop != TOTAL_KEYS) {
+        tot->oracle_err++;
+    }
+    for (int64_t i = 1; i < comp_len; i++) {
+        if (comp_keys[i - 1] >= comp_keys[i]) {
+            tot->oracle_err++;
+        }
+    }
+    for (int p = 0; p < N_PROBES; p += 16) {
+        int found = 0;
+        int64_t cv = comp_binary_search(comp_keys, comp_vals, comp_len, probe_keys[p], &found);
+        int64_t pr = probe_res[p];
+        if (pr >= 0) {
+            if (!found || cv != pr) tot->oracle_err++;
+        } else {
+            if (found) tot->oracle_err++;
+        }
+    }
+}
+
+static int parse_scale(int argc, char **argv) {
+    int scale = 1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            scale = atoi(argv[i + 1]);
+            i++;
+        } else if (argv[i][0] != '-') {
+            scale = atoi(argv[i]);
+        }
+    }
+    if (scale < 1) scale = 1;
+    if (scale > 16) scale = 16;
+    return scale;
 }
 
 int main(int argc, char **argv) {
-    int scale = (argc > 1) ? parse_pos_int(argv[1], 1) : 1;
-    LsmDb *db = (LsmDb *)malloc(sizeof(LsmDb));
-    int64_t ref_v[KEY_SPACE + 1];
-    int ref_live[KEY_SPACE + 1];
-    Stats tot;
-    memset(&tot, 0, sizeof(tot));
-    uint64_t h = FNV_INIT;
+    int scale = parse_scale(argc, argv);
 
-    for (int r = 0; r < scale; r++) {
-        int64_t seed = (135792468LL + (int64_t)r * 2654435761LL) & 2147483647LL;
-        db_init(db, (seed ^ 0x5a5a5a5aLL) & 2147483647LL);
-        memset(ref_v, 0, sizeof(ref_v));
-        memset(ref_live, 0, sizeof(ref_live));
+    int64_t *run_keys = (int64_t *)malloc((size_t)TOTAL_KEYS * sizeof(int64_t));
+    int64_t *run_vals = (int64_t *)malloc((size_t)TOTAL_KEYS * sizeof(int64_t));
+    int64_t *idx_min = (int64_t *)malloc((size_t)(N_RUNS * BLOCKS_PER_RUN) * sizeof(int64_t));
+    int64_t *idx_max = (int64_t *)malloc((size_t)(N_RUNS * BLOCKS_PER_RUN) * sizeof(int64_t));
+    int64_t *bf = (int64_t *)malloc((size_t)BF_TOTAL_WORDS * sizeof(int64_t));
+    int64_t *comp_keys = (int64_t *)malloc((size_t)TOTAL_KEYS * sizeof(int64_t));
+    int64_t *comp_vals = (int64_t *)malloc((size_t)TOTAL_KEYS * sizeof(int64_t));
+    int64_t *probe_keys = (int64_t *)malloc((size_t)N_PROBES * sizeof(int64_t));
+    int64_t *probe_res = (int64_t *)malloc((size_t)N_PROBES * sizeof(int64_t));
 
-        for (int op = 0; op < OPS_PER_ROUND; op++) {
-            int64_t s1 = lcg_next(seed);
-            int64_t s2 = lcg_next(s1);
-            seed = s2;
-            int64_t r1 = (s1 >> 4);
-            int64_t r2 = (s2 >> 4);
-            int act = (int)(r1 & 19);
-            if ((op % 20) < 11) {
-                int64_t k = ((r2 & 3) == 0) ? ((r1 % 192) + 1) : ((r1 % KEY_SPACE) + 1);
-                int64_t v = ((r2 * 31 + op * 17 + r * 997) & 2147483647LL);
-                db_write(db, k, v, 0);
-                ref_v[k] = v;
-                ref_live[k] = 1;
-            } else if ((op % 20) < 14) {
-                int64_t k = (r1 % KEY_SPACE) + 1;
-                db_write(db, k, 0, 1);
-                ref_v[k] = 0;
-                ref_live[k] = 0;
-            } else if ((op % 20) < 19) {
-                int64_t k = (r1 % QUERY_SPACE) + 1;
-                h = verify_get(db, ref_v, ref_live, k, h);
-            } else {
-                int64_t w = 24 + (act * 2);
-                int64_t lo = (r1 % (KEY_SPACE - w)) + 1;
-                h = verify_scan(db, ref_v, ref_live, lo, lo + w, h);
-            }
-        }
-        for (int q = 0; q < 64; q++) {
-            seed = lcg_next(seed);
-            int64_t k = ((seed >> 4) % QUERY_SPACE) + 1;
-            h = verify_get(db, ref_v, ref_live, k, h);
-        }
-        for (int s = 0; s < 4; s++) {
-            int64_t lo = 1 + (int64_t)s * 350;
-            h = verify_scan(db, ref_v, ref_live, lo, lo + 127, h);
-        }
-        tot.puts += db->st.puts; tot.dels += db->st.dels;
-        tot.gets += db->st.gets; tot.hits += db->st.hits;
-        tot.scans += db->st.scans; tot.scan_rows += db->st.scan_rows;
-        tot.flushes += db->st.flushes; tot.comp_l0_l1 += db->st.comp_l0_l1;
-        tot.comp_l1_l2 += db->st.comp_l1_l2; tot.tomb_gc += db->st.tomb_gc;
-        tot.bf_skips += db->st.bf_skips; tot.bf_fp += db->st.bf_fp;
-        tot.bf_tp += db->st.bf_tp; tot.mismatches += db->st.mismatches;
-        h = fnv_i64(h, db->st.flushes);
-        h = fnv_i64(h, db->st.comp_l0_l1);
-        h = fnv_i64(h, db->st.comp_l1_l2);
-        h = fnv_i64(h, db->st.tomb_gc);
-        h = fnv_i64(h, db->st.bf_skips);
-        h = fnv_i64(h, db->st.bf_fp);
-        h = fnv_i64(h, db->st.bf_tp);
+    if (!run_keys || !run_vals || !idx_min || !idx_max || !bf ||
+        !comp_keys || !comp_vals || !probe_keys || !probe_res) {
+        free(run_keys); free(run_vals); free(idx_min); free(idx_max); free(bf);
+        free(comp_keys); free(comp_vals); free(probe_keys); free(probe_res);
+        return 1;
     }
-    free(db);
 
-    printf("db_lsm_bloom_compaction scale=%d rounds=%d ops=%d mem_cap=%d bf_parts=%d bf_bits=%d\n",
-           scale, scale, scale * OPS_PER_ROUND, MEM_CAP, BF_PARTS, BF_WORDS * 32);
-    printf("ops puts=%lld dels=%lld gets=%lld hits=%lld scans=%lld scan_rows=%lld\n",
-           (long long)tot.puts, (long long)tot.dels, (long long)tot.gets,
-           (long long)tot.hits, (long long)tot.scans, (long long)tot.scan_rows);
-    printf("lsm flushes=%lld comp_l0_l1=%lld comp_l1_l2=%lld tomb_gc=%lld "
-           "bf_skips=%lld bf_fp=%lld bf_tp=%lld\n",
-           (long long)tot.flushes, (long long)tot.comp_l0_l1, (long long)tot.comp_l1_l2,
-           (long long)tot.tomb_gc, (long long)tot.bf_skips, (long long)tot.bf_fp,
-           (long long)tot.bf_tp);
-    printf("verify mismatches=%lld fnv64=%016llx\n",
-           (long long)tot.mismatches, (unsigned long long)h);
+    BenchTotals tot;
+    memset(&tot, 0, sizeof(tot));
+    tot.h = hash_init();
+    tot.h = fnv_i64(tot.h, (int64_t)scale);
+
+    for (int round = 0; round < scale; round++) {
+        run_round(
+            round, run_keys, run_vals, idx_min, idx_max, bf,
+            comp_keys, comp_vals, probe_keys, probe_res, &tot
+        );
+    }
+
+    tot.h = fnv_i64(tot.h, tot.found);
+    tot.h = fnv_i64(tot.h, tot.tomb_hits);
+    tot.h = fnv_i64(tot.h, tot.misses);
+    tot.h = fnv_i64(tot.h, tot.bf_rej);
+    tot.h = fnv_i64(tot.h, tot.bf_fp);
+    tot.h = fnv_i64(tot.h, tot.comp_out);
+    tot.h = fnv_i64(tot.h, tot.dedup);
+    tot.h = fnv_i64(tot.h, tot.tomb_drop);
+    tot.h = fnv_i64(tot.h, tot.oracle_err);
+
+    char hi_hex[9];
+    char lo_hex[9];
+    u32_to_hex(tot.h.hi, hi_hex);
+    u32_to_hex(tot.h.lo, lo_hex);
+
+    printf(
+        "db_lsm_bloom_compaction scale=%d runs=%d keys_per_run=%d probes=%d "
+        "found=%lld tomb_hits=%lld misses=%lld bf_rej=%lld bf_fp=%lld "
+        "comp_out=%lld dedup=%lld tomb_drop=%lld oracle_err=%lld fnv64=%s%s\n",
+        scale, N_RUNS, KEYS_PER_RUN, N_PROBES,
+        (long long)tot.found, (long long)tot.tomb_hits, (long long)tot.misses,
+        (long long)tot.bf_rej, (long long)tot.bf_fp, (long long)tot.comp_out,
+        (long long)tot.dedup, (long long)tot.tomb_drop, (long long)tot.oracle_err,
+        hi_hex, lo_hex
+    );
+
+    free(run_keys);
+    free(run_vals);
+    free(idx_min);
+    free(idx_max);
+    free(bf);
+    free(comp_keys);
+    free(comp_vals);
+    free(probe_keys);
+    free(probe_res);
     return 0;
 }
