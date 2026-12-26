@@ -1,0 +1,280 @@
+//! Standalone V13 Loop-Invariant Pure Computation & Field-Load Hoisting (LICM) pass (`PortCaps = []`).
+//!
+//! Detects single-entry, single-`IR_JMP`-preheader natural loops in `IrFunc` SSA form, computes the fixpoint
+//! of loop-invariant pure operations (`IR_CONST_*`, `.rodata`/symbol table bases, non-trapping unchecked
+//! integer/bitwise/select/FP computations, and aliasing-safe, trap-safe field loads), and hoists them into
+//! the loop preheader. Preserves `ir_validate` and `rc_balance` (never hoisting calls, stores, wipes, or
+//! checked-BigInt ops) and skips `@cryptosafe` functions and `#secret`-tainted instructions.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{IrValidInfo, ir_propagate_secret, ir_validate, ir_validate_with_dom};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    LicmEdges,
+    licm_apply_hoist,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+    licm_is_readonly,
+    licm_prederef_max_off,
+};
+
+local KIND = { #none -> 0, #const -> 1, #base -> 2, #pure -> 3, #load -> 4 };
+
+local LIMIT = { #max_pass -> 32 };
+
+/// Diagnostic telemetry counters returned by [run_ir_opt_v13_loop_licm_pure_with_stats].
+///
+/// ## Fields
+/// - [loops_analyzed]: Distinct single-preheader natural loops analyzed.
+/// - [loops_hoisted]: Distinct loops where at least one instruction was hoisted.
+/// - [consts_hoisted]: Number of `IR_CONST_I64` / `IR_CONST_F64` instructions hoisted.
+/// - [table_bases_hoisted]: Number of `.rodata` / symbol table-base & header LUT instructions hoisted.
+/// - [pure_ops_hoisted]: Number of pure non-trapping arithmetic/bitwise/select/FP ops hoisted.
+/// - [field_loads_hoisted]: Number of aliasing-safe, trap-safe `IR_LOAD_I64` / `IR_LOAD_F64` ops hoisted.
+/// - [total_hoisted]: Sum of all hoisted instructions across all passes.
+/// - [fns_skipped_cryptosafe]: `1` if the function was skipped due to `@cryptosafe`, else `0`.
+struct V13LoopLicmPureStats {
+    loops_analyzed: int,
+    loops_hoisted: int,
+    consts_hoisted: int,
+    table_bases_hoisted: int,
+    pure_ops_hoisted: int,
+    field_loads_hoisted: int,
+    total_hoisted: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [V13LoopLicmPureStats] record.
+v13_loop_licm_pure_stats_zero() -> V13LoopLicmPureStats = V13LoopLicmPureStats(
+    loops_analyzed: 0,
+    loops_hoisted: 0,
+    consts_hoisted: 0,
+    table_bases_hoisted: 0,
+    pure_ops_hoisted: 0,
+    field_loads_hoisted: 0,
+    total_hoisted: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local is_pure_int_op(op: int) -> bool = op >= IR[#add] && op <= IR[#mul]
+    || op >= IR[#and] && op <= IR[#select]
+    || op >= IR[#popcnt] && op <= IR[#tzcnt];
+
+local is_pure_fp_op(op: int) -> bool = op >= IR[#fadd] && op <= IR[#fmul]
+    || op == IR[#fcmp]
+    || op == IR[#i2f]
+    || op == IR[#fma]
+    || op == IR[#f64_to_bits]
+    || op == IR[#f64_from_bits];
+
+local is_table_base_op(op: int) -> bool = op == IR[#rodata_addr]
+    || op == IR[#rodata_f64]
+    || op == IR[#sym_addr_abs64]
+    || op == IR[#sym_addr_pc32];
+
+/// Classifies instruction [i] into a hoistable category (`KIND[#none..#load]`).
+local classify_hoist_kind(f: IrFunc, i: int, blk: int, hdr: int, ro: bool, prederef: [int]) -> int {
+    (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+    if op == IR[#const_i64] || op == IR[#const_f64] { KIND[#const] } else if is_table_base_op(op)
+        || op == IR[#rodata_lut_load] && blk == hdr { KIND[#base] } else if is_pure_int_op(op) && im == 0
+        || is_pure_fp_op(op) { KIND[#pure] } else if ro
+        && (op == IR[#load_i64] || op == IR[#load_f64])
+        && im >= 0 {
+        base = gi(f.a0, i, -1);
+        if blk == hdr || im <= gi(prederef, base, -1) then KIND[#load] else KIND[#none]
+    } else { KIND[#none] }
+}
+
+/// Returns `true` iff every block in [in_lp] is dominated by [hdr] with no external side-entry edges.
+local is_reducible_nat_loop(nb: int, dom: DomTree, e: LicmEdges, hdr: int, in_lp: [int]) -> bool = loop b {
+    initial .ok = true;
+    while b < nb && ok;
+    if gi(in_lp, b, 0) != 0 {
+        dom_ok = b >= hdr && ir_dom_dominates(dom, hdr, b);
+        entry_ok = b == hdr
+            || loop p {
+                initial .g = true;
+                while p < nb && g;
+                ext_edge = gi(in_lp, p, 0) == 0
+                    && gi(dom.tin, p, 0) > 0
+                    && (gi(e.s0, p, -1) == b || gi(e.s1, p, -1) == b);
+                g' = !ext_edge;
+            }.g;
+        ok' = dom_ok && entry_ok;
+    };
+}.ok;
+
+/// Returns `true` iff vreg [v] is invariant for the loop with preheader [pre] and hoisted mask [hoist].
+local vreg_is_inv(
+    v: int,
+    n: int,
+    pre: int,
+    in_lp: [int],
+    vblk: [int],
+    dom: DomTree,
+    hoist: [int],
+) -> bool = if v < 0 || v >= n { false } else if gi(hoist, v, 0) != 0 { true } else {
+    vb = gi(vblk, v, -1);
+    vb >= 0 && vb <= pre && gi(in_lp, vb, 0) == 0 && ir_dom_dominates(dom, vb, pre)
+};
+
+/// Computes the fixpoint hoist mask and per-kind counts `[0, consts, bases, pure, loads]` for one loop.
+local mark_loop_hoistable(
+    f: IrFunc,
+    hdr: int,
+    pre: int,
+    in_lp: [int],
+    vblk: [int],
+    dom: DomTree,
+    taint: [int],
+) -> ([int], [int]) {
+    n = f.ops.len;
+    ro = licm_is_readonly(f, vblk, in_lp);
+    prederef = if ro then licm_prederef_max_off(f, dom, vblk, pre, in_lp) else [];
+    res = loop pass {
+        initial .hoist = fill_ints(n, 0);
+        initial .cnt = [0, 0, 0, 0, 0];
+        initial .go = true;
+        while pass < n + 1 && go;
+        st = loop i {
+            initial .h = hoist;
+            initial .cc = cnt;
+            initial .chg = false;
+            while i < n;
+            blk = gi(vblk, i, -1);
+            sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+            if gi(h, i, 0) == 0 && gi(in_lp, blk, 0) != 0 && !sec {
+                k = classify_hoist_kind(f, i, blk, hdr, ro, prederef);
+                if k != KIND[#none] {
+                    op = gi(f.ops, i, -1);
+                    ok0 = !ir_uses_a0(op) || vreg_is_inv(gi(f.a0, i, -1), n, pre, in_lp, vblk, dom, h);
+                    ok1 = !ok0
+                        || !ir_uses_a1(op)
+                        || vreg_is_inv(gi(f.a1, i, -1), n, pre, in_lp, vblk, dom, h);
+                    ok2 = !ok0
+                        || !ok1
+                        || !ir_uses_a2(op)
+                        || vreg_is_inv(gi(f.a2, i, -1), n, pre, in_lp, vblk, dom, h);
+                    if ok0 && ok1 && ok2 {
+                        (h', cc', chg') = (si(h, i, k), si(cc, k, gi(cc, k, 0) + 1), true);
+                    };
+                };
+            };
+        };
+        (hoist', cnt', go') = (st.h, st.cc, st.chg);
+    };
+    (res.hoist, res.cnt)
+}
+
+local struct StepResult { found: bool, nf: IrFunc, fhdr: int, cnt: [int], seen: Set(int) }
+
+/// Scans loops innermost-first (`nb - 1` down to `1`) and applies the first valid hoist.
+local hoist_one_loop(cur: IrFunc, vi: IrValidInfo, seen0: Set(int)) -> StepResult {
+    (nb, e, taint) = (cur.num_blocks, licm_build_edges(cur), ir_propagate_secret(cur));
+    r = loop k {
+        initial .found = false;
+        initial .nf = cur;
+        initial .fhdr = -1;
+        initial .cnt = [0, 0, 0, 0, 0];
+        initial .seen = seen0;
+        while k < nb - 1 && !found;
+        hdr = nb - 1 - k;
+        (in_lp, has_be) = licm_collect_nat_loop(nb, vi.dom, e, hdr);
+        if has_be && is_reducible_nat_loop(nb, vi.dom, e, hdr, in_lp) {
+            pre = licm_find_preheader(cur, vi.dom, e, hdr, in_lp, true);
+            if pre >= 0 {
+                seen' = seen.insert(hdr);
+                (hoist, cc) = mark_loop_hoistable(cur, hdr, pre, in_lp, vi.vblk, vi.dom, taint);
+                tot = gi(cc, 1, 0) + gi(cc, 2, 0) + gi(cc, 3, 0) + gi(cc, 4, 0);
+                if tot > 0 {
+                    cand = licm_apply_hoist(cur, pre, hoist);
+                    if ir_validate(cand) is [int] {
+                        (found', nf', fhdr', cnt') = (true, cand, hdr, cc);
+                    };
+                };
+            };
+        };
+    };
+    StepResult(found: r.found, nf: r.nf, fhdr: r.fhdr, cnt: r.cnt, seen: r.seen)
+}
+
+/// Runs V13 loop-invariant pure computation and field-load hoisting on [f], returning the transformed
+/// [IrFunc] and [V13LoopLicmPureStats]. Skips `@cryptosafe` verbatim and gates every rewrite fail-closed via
+/// `ir_validate`.
+///
+/// ## Params
+/// - [f]: Input SSA `IrFunc`.
+///
+/// ## Returns
+/// Tuple `(optimized_func, stats)`.
+run_ir_opt_v13_loop_licm_pure_with_stats(f: IrFunc) -> (IrFunc, V13LoopLicmPureStats) {
+    if f.cryptosafe {
+        return (f, v13_loop_licm_pure_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if f.num_blocks < 2 || f.ops.len == 0 || !(ir_validate(f) is [int]) {
+        return (f, v13_loop_licm_pure_stats_zero());
+    };
+    fp = loop step {
+        initial .cur = f;
+        initial .c_const = 0;
+        initial .c_base = 0;
+        initial .c_pure = 0;
+        initial .c_load = 0;
+        initial .seen: Set(int) = Set();
+        initial .hit: Set(int) = Set();
+        initial .go = true;
+        while step < LIMIT[#max_pass] && go;
+        match ir_validate_with_dom(cur) {
+            (vi is IrValidInfo) -> {
+                sr = hoist_one_loop(cur, vi, seen);
+                if sr.found {
+                    (cur', c_const', c_base', c_pure', c_load', seen', hit') = (
+                        sr.nf,
+                        c_const + gi(sr.cnt, 1, 0),
+                        c_base + gi(sr.cnt, 2, 0),
+                        c_pure + gi(sr.cnt, 3, 0),
+                        c_load + gi(sr.cnt, 4, 0),
+                        sr.seen,
+                        hit.insert(sr.fhdr),
+                    );
+                } else {
+                    (seen', go') = (sr.seen, false);
+                };
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    tot = fp.c_const + fp.c_base + fp.c_pure + fp.c_load;
+    (
+        fp.cur,
+        V13LoopLicmPureStats(
+            loops_analyzed: fp.seen.len(),
+            loops_hoisted: fp.hit.len(),
+            consts_hoisted: fp.c_const,
+            table_bases_hoisted: fp.c_base,
+            pure_ops_hoisted: fp.c_pure,
+            field_loads_hoisted: fp.c_load,
+            total_hoisted: tot,
+            fns_skipped_cryptosafe: 0,
+        ),
+    )
+}
+
+/// Runs V13 loop-invariant pure computation and field-load hoisting on [f], returning the transformed
+/// [IrFunc]. Preserves `ir_validate` and `rc_balance`, and skips `@cryptosafe` functions verbatim.
+///
+/// ## Params
+/// - [f]: Input SSA `IrFunc`.
+///
+/// ## Returns
+/// Optimized [IrFunc] (or [f] unchanged when skipped or no invariant ops can be hoisted).
+run_ir_opt_v13_loop_licm_pure(f: IrFunc) -> IrFunc {
+    (out, _) = run_ir_opt_v13_loop_licm_pure_with_stats(f);
+    out
+}

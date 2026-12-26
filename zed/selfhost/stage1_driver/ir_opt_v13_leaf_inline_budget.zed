@@ -1,0 +1,454 @@
+//! Standalone V13 Pure Leaf-Function Inlining & Post-Inline Constant Propagation pass (`PortCaps = []`).
+//!
+//! Identifies small pure acyclic non-recursive leaf functions (`<= 24` IR ops, zero `@cryptosafe`, zero
+//! `#secret` taint, zero memory/call/trap side effects), inlines single-use, hot-loop, constant-argument, and
+//! tiny call sites within a strict callee-size and caller-growth budget with clean vreg/block renaming, and
+//! folds newly-constant integer expressions. Preserves `ir_validate` fail-closed and RC balance.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_op_valid, ir_produces_val};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_inline_multi.{
+    inline_count_const_args,
+    inline_loop_block_mask,
+    inline_multi_block_call,
+    inline_raw_param_count,
+    inline_single_block_call,
+};
+import stage1_driver.ir_opt_sccp_eval.{SCCP_K, sccp_eval_absorb, sccp_eval_i64, sccp_is_fold_i64};
+
+local CFG = {
+    #max_leaf_ops -> 24,
+    #max_leaf_blks -> 6,
+    #tiny_leaf_ops -> 8,
+    #max_caller_growth -> 96,
+    #max_caller_ops -> 256,
+    #max_inlines -> 16,
+    #max_cf_rounds -> 4,
+};
+
+/// Diagnostic telemetry counters returned by V13 leaf-inline & post-inline constprop helpers.
+struct V13LeafInlineStats {
+    calls_analyzed: int,
+    calls_inlined: int,
+    ops_folded: int,
+    fns_skipped_cryptosafe: int,
+    sites_skipped_budget: int,
+    sites_skipped_impure: int,
+}
+
+/// Returns a zero-initialized [V13LeafInlineStats] record.
+v13_leaf_inline_budget_stats_zero() -> V13LeafInlineStats = V13LeafInlineStats(
+    calls_analyzed: 0,
+    calls_inlined: 0,
+    ops_folded: 0,
+    fns_skipped_cryptosafe: 0,
+    sites_skipped_budget: 0,
+    sites_skipped_impure: 0,
+);
+
+/// Sums two [V13LeafInlineStats] telemetry records field-by-field.
+v13_leaf_inline_budget_stats_add(
+    a: V13LeafInlineStats,
+    b: V13LeafInlineStats,
+) -> V13LeafInlineStats = V13LeafInlineStats(
+    calls_analyzed: a.calls_analyzed + b.calls_analyzed,
+    calls_inlined: a.calls_inlined + b.calls_inlined,
+    ops_folded: a.ops_folded + b.ops_folded,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    sites_skipped_budget: a.sites_skipped_budget + b.sites_skipped_budget,
+    sites_skipped_impure: a.sites_skipped_impure + b.sites_skipped_impure,
+);
+
+local is_pure_leaf_op(op: int, im: int) -> bool = ir_op_valid(op)
+    && (op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#param]
+        || op == IR[#block_param]
+        || (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#select]) && im == 0
+        || op >= IR[#fadd] && op <= IR[#fma]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits]
+        || op == IR[#jmp]
+        || op == IR[#br_if]
+        || op == IR[#ret]);
+
+/// Returns `true` iff [g] is a validated, small (`<= 24` ops), acyclic, pure, non-`@cryptosafe` leaf.
+v13_is_pure_leaf(g: IrFunc) -> bool {
+    (n, nb) = (g.ops.len, g.num_blocks);
+    if g.cryptosafe || n < 2 || n > CFG[#max_leaf_ops] || nb < 1 || nb > CFG[#max_leaf_blks] {
+        return false;
+    };
+    match ir_build_block_map(g) {
+        (vblk is [int]) -> if !(ir_validate(g) is [int]) { false } else {
+            st = loop i {
+                initial .ok = true;
+                initial .seen_body = false;
+                initial .pc = 0;
+                initial .exits = 0;
+                initial .rty = -1;
+                while i < n && ok;
+                (op, im, b) = (gi(g.ops, i, -1), gi(g.imm, i, 0), gi(vblk, i, -1));
+                if gi(g.secret, i, 0) != 0 || !is_pure_leaf_op(op, im) {
+                    ok' = false;
+                } else if op == IR[#param] {
+                    if seen_body || b != 0 || im != pc {
+                        ok' = false;
+                    } else {
+                        pc' = pc + 1;
+                    };
+                } else if op == IR[#jmp] {
+                    (seen_body', ok') = (true, gi(g.a0, i, -1) > b);
+                } else if op == IR[#br_if] {
+                    (seen_body', ok') = (true, gi(g.a1, i, -1) > b && gi(g.a2, i, -1) > b);
+                } else if op == IR[#ret] {
+                    rv = gi(g.a0, i, -1);
+                    ct = if rv >= 0 && rv < n && ir_produces_val(gi(g.ops, rv, -1)) {
+                        if gi(g.types, rv, 0) == TY[#f64] then 1 else 0
+                    } else { -1 };
+                    if ct < 0 || rty >= 0 && rty != ct {
+                        ok' = false;
+                    } else {
+                        (seen_body', exits', rty') = (true, exits + 1, ct);
+                    };
+                } else {
+                    seen_body' = true;
+                };
+            };
+            st.ok && st.exits > 0
+        },
+        _ -> false,
+    }
+}
+
+local leaf_ret_is_f64(g: IrFunc) -> bool = loop i {
+    initial .rf = false;
+    initial .done = false;
+    while i < g.ops.len && !done;
+    if gi(g.ops, i, -1) == IR[#ret] {
+        rv = gi(g.a0, i, -1);
+        (rf', done') = (gi(g.types, rv, 0) == TY[#f64], true);
+    };
+}.rf;
+
+local site_sig_ok(f: IrFunc, g: IrFunc, ci: int) -> bool {
+    (astart, alen, pc) = (gi(f.a1, ci, 0), gi(f.a2, ci, 0), inline_raw_param_count(g));
+    feat_ok = bitAnd(f.host_features, g.host_features) == g.host_features;
+    ret_ok = (gi(f.types, ci, 0) == TY[#f64]) == leaf_ret_is_f64(g);
+    if gi(f.secret, ci, 0) != 0
+        || !feat_ok
+        || !ret_ok
+        || alen != pc
+        || astart < 0
+        || astart + alen > f.call_args.len { false } else {
+        loop k {
+            initial .ok = true;
+            while k < pc && ok;
+            av = gi(f.call_args, astart + k, -1);
+            if av < 0
+                || av >= ci
+                || gi(f.secret, av, 0) != 0
+                || (gi(f.types, av, 0) == TY[#f64]) != (gi(g.types, k, 0) == TY[#f64]) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+local callee_site_cost(g: IrFunc) -> int {
+    body = g.ops.len - inline_raw_param_count(g);
+    extra = if g.num_blocks > 1 then 1 else 0;
+    raw = body + extra - 1;
+    if raw > 0 then raw else 0
+}
+
+local count_callee_sites(f: IrFunc, f_idx: int, n_callees: int) -> [int] = loop i {
+    initial .cnt = fill_ints(n_callees, 0);
+    while i < f.ops.len;
+    if gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == 0 {
+        sym = gi(f.a0, i, -1);
+        if sym >= 0 && sym < n_callees && sym != f_idx {
+            cnt' = si(cnt, sym, gi(cnt, sym, 0) + 1);
+        };
+    };
+}.cnt;
+
+local pick_inline_site(
+    f: IrFunc,
+    f_idx: int,
+    callees: [IrFunc],
+    elig: [int],
+    site_cnt: [int],
+    vblk: [int],
+    in_lp: [int],
+    used_growth: int,
+) -> (int, int, int, int, int, int) {
+    r = loop i {
+        initial .best_ci = -1;
+        initial .best_cb = -1;
+        initial .best_pri = -1;
+        initial .best_cost = 0;
+        initial .an = 0;
+        initial .sk_bud = 0;
+        initial .sk_imp = 0;
+        while i < f.ops.len;
+        if gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == 0 {
+            sym = gi(f.a0, i, -1);
+            if sym >= 0 && sym < callees.len {
+                an' = an + 1;
+                if sym == f_idx || gi(elig, sym, 0) == 0 || !site_sig_ok(f, callees[sym], i) {
+                    sk_imp' = sk_imp + 1;
+                } else {
+                    g = callees[sym];
+                    cb = gi(vblk, i, -1);
+                    cost = callee_site_cost(g);
+                    is_lp = gi(in_lp, cb, 0) != 0;
+                    ca = inline_count_const_args(f, i);
+                    is_single = gi(site_cnt, sym, 0) == 1;
+                    hot_or_tiny = is_lp || ca > 0 || is_single || g.ops.len <= CFG[#tiny_leaf_ops];
+                    fits = used_growth + cost <= CFG[#max_caller_growth]
+                        && f.ops.len + cost <= CFG[#max_caller_ops];
+                    if !hot_or_tiny || !fits {
+                        sk_bud' = sk_bud + 1;
+                    } else {
+                        pri = if is_lp { 3 } else if ca > 0 { 2 } else if is_single { 1 } else { 0 };
+                        if pri > best_pri {
+                            (best_ci', best_cb', best_pri', best_cost') = (i, cb, pri, cost);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    (r.best_ci, r.best_cb, r.best_cost, r.an, r.sk_bud, r.sk_imp)
+}
+
+local propagate_const_phis(f: IrFunc, st0: [int], cv0: [int]) -> ([int], [int]) {
+    n = f.ops.len;
+    m = loop i {
+        initial .pst = fill_ints(n, 0);
+        initial .pcv = fill_ints(n, 0);
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#jmp] {
+            (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+            inner = loop k {
+                initial .s = pst;
+                initial .v = pcv;
+                while k < pl;
+                (dv, sv) = (gi(f.phi_dsts, ps + k, -1), gi(f.phi_srcs, ps + k, -1));
+                if dv >= 0 && dv < n && gi(f.types, dv, 0) == TY[#i64] && gi(f.secret, dv, 0) == 0 {
+                    cur_s = gi(s, dv, 0);
+                    src_s = if sv >= 0 && sv < n then gi(st0, sv, 0) else 0;
+                    src_v = if src_s == 1 then gi(cv0, sv, 0) else 0;
+                    if src_s != 1 {
+                        s' = si(s, dv, 2);
+                    } else if cur_s == 0 {
+                        (s', v') = (si(s, dv, 1), si(v, dv, src_v));
+                    } else if cur_s == 1 && gi(v, dv, 0) != src_v {
+                        s' = si(s, dv, 2);
+                    };
+                };
+            };
+            (pst', pcv') = (inner.s, inner.v);
+        };
+    };
+    res = loop i {
+        initial .st = st0;
+        initial .cv = cv0;
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#block_param] && gi(m.pst, i, 0) == 1 {
+            (st', cv') = (si(st, i, 1), si(cv, i, gi(m.pcv, i, 0)));
+        };
+    };
+    (res.st, res.cv)
+}
+
+local eval_const_inst(f: IrFunc, st: [int], cv: [int], i: int) -> (bool, int) {
+    (op, ty, im) = (gi(f.ops, i, -1), gi(f.types, i, -1), gi(f.imm, i, 0));
+    if gi(f.secret, i, 0) != 0 || !sccp_is_fold_i64(op, ty, im) { (false, 0) } else {
+        (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        (s0, v0) = (gi(st, u0, 0), gi(cv, u0, 0));
+        (s1, v1) = (gi(st, u1, 0), gi(cv, u1, 0));
+        if op == IR[#select] {
+            if s0 == 1 {
+                ch = if v0 != 0 then u1 else u2;
+                if gi(st, ch, 0) == 1 then (true, gi(cv, ch, 0)) else (false, 0)
+            } else { (false, 0) }
+        } else if op == IR[#neg] || op >= IR[#popcnt] && op <= IR[#tzcnt] {
+            if s0 == 1 then sccp_eval_i64(op, v0, 0, 0) else (false, 0)
+        } else if s0 == 1 && s1 == 1 { sccp_eval_i64(op, v0, v1, u2) } else {
+            sccp_eval_absorb(op, u0, u1, u2, s0, v0, s1, v1)
+        }
+    }
+}
+
+local constprop_sweep(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    seed = loop i {
+        initial .st = fill_ints(n, 0);
+        initial .cv = fill_ints(n, 0);
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#const_i64]
+            && gi(f.secret, i, 0) == 0
+            && shr(gi(f.imm, i, 0), 24) != SCCP_K[#biHi] {
+            (st', cv') = (si(st, i, 1), si(cv, i, gi(f.imm, i, 0)));
+        };
+    };
+    (st_a, cv_a) = propagate_const_phis(f, seed.st, seed.cv);
+    (st1, cv1) = propagate_const_phis(f, st_a, cv_a);
+    r = loop i {
+        initial .ops = f.ops;
+        initial .a0 = f.a0;
+        initial .a1 = f.a1;
+        initial .a2 = f.a2;
+        initial .imm = f.imm;
+        initial .st = st1;
+        initial .cv = cv1;
+        initial .folded = 0;
+        while i < n;
+        (ok, rv) = eval_const_inst(f, st, cv, i);
+        if ok && shr(rv, 24) != SCCP_K[#biHi] {
+            ops' = si(ops, i, IR[#const_i64]);
+            a0' = si(a0, i, 0);
+            a1' = si(a1, i, 0);
+            a2' = si(a2, i, 0);
+            imm' = si(imm, i, rv);
+            st' = si(st, i, 1);
+            cv' = si(cv, i, rv);
+            folded' = folded + 1;
+        };
+    };
+    if r.folded == 0 { (f, 0) } else {
+        cand = f with { ops = r.ops, a0 = r.a0, a1 = r.a1, a2 = r.a2, imm = r.imm };
+        if ir_validate(cand) is [int] then (cand, r.folded) else (f, 0)
+    }
+}
+
+local post_inline_constprop(f: IrFunc) -> (IrFunc, int) {
+    r = loop step {
+        initial .cur = f;
+        initial .tot = 0;
+        initial .go = true;
+        while step < CFG[#max_cf_rounds] && go;
+        (nf, cnt) = constprop_sweep(cur);
+        if cnt > 0 {
+            (cur', tot') = (nf, tot + cnt);
+        } else {
+            go' = false;
+        };
+    };
+    (r.cur, r.tot)
+}
+
+local run_inline_loop(fn: IrFunc, f_idx: int, callees: [IrFunc], elig: [int]) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+    int,
+) {
+    r = loop step {
+        initial .cur = fn;
+        initial .used = 0;
+        initial .inl = 0;
+        initial .an = 0;
+        initial .sk_bud = 0;
+        initial .sk_imp = 0;
+        initial .go = true;
+        while step < CFG[#max_inlines] && go;
+        match ir_build_block_map(cur) {
+            (vblk is [int]) -> {
+                in_lp = inline_loop_block_mask(cur);
+                sc = count_callee_sites(cur, f_idx, callees.len);
+                (ci, cb, cost, ca, sb, si_c) = pick_inline_site(
+                    cur,
+                    f_idx,
+                    callees,
+                    elig,
+                    sc,
+                    vblk,
+                    in_lp,
+                    used,
+                );
+                if step == 0 {
+                    (an', sk_bud', sk_imp') = (ca, sb, si_c);
+                };
+                if ci < 0 {
+                    go' = false;
+                } else {
+                    g = callees[gi(cur.a0, ci, 0)];
+                    cand = if g.num_blocks == 1 { inline_single_block_call(cur, cb, ci, g) } else {
+                        inline_multi_block_call(cur, cb, ci, g)
+                    };
+                    if ir_validate(cand) is [int] {
+                        (cur', used', inl') = (cand, used + cost, inl + 1);
+                    } else {
+                        go' = false;
+                    };
+                };
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    (r.cur, r.an, r.inl, r.sk_bud, r.sk_imp)
+}
+
+/// Runs V13 pure leaf-function inlining and post-inline constant propagation on [fn] at workspace index
+/// [f_idx] against callee table [callees], returning the transformed [IrFunc] and [V13LeafInlineStats].
+run_ir_opt_v13_leaf_inline_budget_at(fn: IrFunc, f_idx: int, callees: [IrFunc]) -> (
+    IrFunc,
+    V13LeafInlineStats,
+) {
+    if fn.cryptosafe {
+        return (fn, v13_leaf_inline_budget_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if fn.ops.len == 0 || fn.num_blocks <= 0 || !(ir_validate(fn) is [int]) {
+        return (fn, v13_leaf_inline_budget_stats_zero());
+    };
+    elig = for k in 0..<callees.len { if v13_is_pure_leaf(callees[k]) then 1 else 0 };
+    (inlined_fn, an, inl, sk_bud, sk_imp) = if callees.len > 0 {
+        run_inline_loop(fn, f_idx, callees, elig)
+    } else { (fn, 0, 0, 0, 0) };
+    (folded_fn, folded) = post_inline_constprop(inlined_fn);
+    (
+        folded_fn,
+        V13LeafInlineStats(
+            calls_analyzed: an,
+            calls_inlined: inl,
+            ops_folded: folded,
+            fns_skipped_cryptosafe: 0,
+            sites_skipped_budget: sk_bud,
+            sites_skipped_impure: sk_imp,
+        ),
+    )
+}
+
+/// Runs V13 pure leaf-function inlining and post-inline constant propagation across all functions in [irs].
+run_ir_opt_v13_leaf_inline_budget_ws(irs: [IrFunc]) -> ([IrFunc], V13LeafInlineStats) {
+    r = loop u {
+        initial .out: [IrFunc] = [];
+        initial .tot = v13_leaf_inline_budget_stats_zero();
+        while u < irs.len;
+        (nf, st) = run_ir_opt_v13_leaf_inline_budget_at(irs[u], u, irs);
+        out*.push(nf);
+        tot' = v13_leaf_inline_budget_stats_add(tot, st);
+    };
+    (r.out, r.tot)
+}
+
+/// Runs standalone V13 leaf-inline & post-inline constant propagation on single function [f] with telemetry.
+run_ir_opt_v13_leaf_inline_budget_with_stats(f: IrFunc) -> (
+    IrFunc,
+    V13LeafInlineStats,
+) = run_ir_opt_v13_leaf_inline_budget_at(f, 0, []);
+
+/// Runs standalone V13 pure leaf-function inlining & post-inline constant propagation on [f].
+run_ir_opt_v13_leaf_inline_budget(f: IrFunc) -> IrFunc {
+    (out, _) = run_ir_opt_v13_leaf_inline_budget_at(f, 0, []);
+    out
+}
