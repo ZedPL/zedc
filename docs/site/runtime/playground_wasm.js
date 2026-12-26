@@ -122,11 +122,11 @@ async function compileWasmFromUrl(wasmUrl, { timeoutMs = WASM_DOWNLOAD_TIMEOUT_M
           throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${retry.status})`);
         }
         const bytes = await raceWithAbort(retry.arrayBuffer(), controller.signal, makeAbortErr);
-        return WebAssembly.compile(bytes);
+        return await raceWithAbort(WebAssembly.compile(bytes), controller.signal, makeAbortErr);
       }
     }
     const bytes = await raceWithAbort(resp.arrayBuffer(), controller.signal, makeAbortErr);
-    return WebAssembly.compile(bytes);
+    return await raceWithAbort(WebAssembly.compile(bytes), controller.signal, makeAbortErr);
   } catch (err) {
     if (timedOut) {
       throw createDownloadTimeoutError(timeoutMs);

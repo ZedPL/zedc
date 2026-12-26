@@ -465,4 +465,276 @@ const siteRoot = path.resolve(here, '..');
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. W1 residual: Navigating away from a lesson with a running evaluation in
+//    renderTopic/runEval passes terminateOnAbort: true so the hung worker is
+//    cancelled immediately (not after 2s) and the next lesson runs cleanly.
+// ---------------------------------------------------------------------------
+{
+  const makeNavEl = (id = '', docRef = null) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    const queryCache = new Map();
+    const el = {
+      id,
+      hidden: false,
+      disabled: false,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      style: {},
+      scrollHeight: 100,
+      scrollTop: 0,
+      scrollLeft: 0,
+      children: [],
+      isConnected: true,
+      get ownerDocument() {
+        return docRef || globalThis.document;
+      },
+      focus() {},
+      remove() {
+        this.isConnected = false;
+      },
+      contains(other) {
+        return other === this || this.children.includes(other);
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 };
+      },
+      closest() {
+        return null;
+      },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) {
+              classes.delete(c);
+              return false;
+            }
+            classes.add(c);
+            return true;
+          }
+          if (force) classes.add(c);
+          else classes.delete(c);
+          return Boolean(force);
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch(ev, payload = {}) {
+        for (const fn of listeners.get(ev) || []) fn(payload);
+      },
+      querySelector(sel) {
+        if (!queryCache.has(sel)) {
+          const child = makeNavEl(sel, docRef);
+          queryCache.set(sel, child);
+          this.children.push(child);
+        }
+        return queryCache.get(sel);
+      },
+      querySelectorAll: () => [],
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      },
+    };
+    return el;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+
+  let navModuleLoads = 0;
+  let navWorkerSpawns = 0;
+  let navWorkerTerminates = 0;
+  const navPosted = [];
+
+  const navRunner = createWorkerPlaygroundRunner({
+    timeoutMs: PLAYGROUND_TIMEOUT_MS,
+    moduleLoader: async () => {
+      navModuleLoads += 1;
+      return { __cachedNavMod: true };
+    },
+    workerFactory() {
+      navWorkerSpawns += 1;
+      const listeners = new Map();
+      return {
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        postMessage(msg) {
+          if (msg?.type === 'init') {
+            setTimeout(() => {
+              for (const fn of listeners.get('message') || []) {
+                fn({ data: { type: 'ready', ok: true } });
+              }
+            }, 1);
+            return;
+          }
+          navPosted.push(msg.source);
+          if (msg.source.includes('hang_lesson_one')) {
+            // Never replies — simulates runaway evaluation on Lesson 1.
+            return;
+          }
+          setTimeout(() => {
+            for (const fn of listeners.get('message') || []) {
+              fn({
+                data: {
+                  id: msg.id,
+                  ok: true,
+                  result: { ok: true, value: '42', fields: {}, symbols: [], lines: [], inlays: [] },
+                },
+              });
+            }
+          }, 5);
+        },
+        terminate() {
+          navWorkerTerminates += 1;
+        },
+      };
+    },
+  });
+
+  try {
+    const byId = new Map();
+    const docRoot = makeNavEl('html');
+    const bodyEl = makeNavEl('body');
+    const layoutEl = makeNavEl('layout');
+    docRoot.setAttribute('data-theme', 'dark');
+
+    const mockDoc = {
+      documentElement: docRoot,
+      body: bodyEl,
+      defaultView: { innerWidth: 1024, innerHeight: 768 },
+      getElementById: (id) => byId.get(id) || null,
+      querySelector: (sel) => (sel === '.layout' ? layoutEl : null),
+      querySelectorAll: () => [],
+      createElement: (tag) => makeNavEl(tag, mockDoc),
+    };
+    for (const id of [
+      'runner-badge',
+      'topic-view',
+      'toc-tree',
+      'toc-filter',
+      'expand-all',
+      'collapse-all',
+      'prev-topic',
+      'next-topic',
+      'bfs-progress',
+      'sidebar-toggle',
+      'theme-toggle',
+      'landing-view',
+      'docs-layout',
+      'nav-home',
+      'nav-docs',
+    ]) {
+      byId.set(id, makeNavEl(id, mockDoc));
+    }
+
+    globalThis.document = mockDoc;
+    globalThis.window = {
+      ZedPlayground: navRunner,
+      location: { hash: '#hang-lesson' },
+      history: {
+        replaceState: (_s, _t, url) => {
+          globalThis.window.location.hash = url;
+        },
+      },
+      addEventListener() {},
+    };
+    globalThis.fetch = async (url) => {
+      if (url === 'toc.json') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tiers: [
+              {
+                id: 't0',
+                title: 'Tier 0',
+                badge: 'T0',
+                anchor: '#t0',
+                expandedByDefault: true,
+                topics: [
+                  { id: 'hang-lesson', title: 'Hung Eval', summary: 'Slow', anchor: '#hang-lesson' },
+                  { id: 'fast-lesson', title: 'Fast Eval', summary: 'Fast', anchor: '#fast-lesson' },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (url === 'pages/hang-lesson.json') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            highlights: [],
+            sections: [],
+            examples: [{ title: 'Slow', description: 'Hangs', code: 'hang_lesson_one();\n' }],
+          }),
+        };
+      }
+      if (url === 'pages/fast-lesson.json') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            highlights: [],
+            sections: [],
+            examples: [{ title: 'Fast', description: 'Quick', code: '.ans = 42;\n' }],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    await initApp({ forceRebind: true });
+    // Wait briefly so Lesson 1's hung eval is in-flight inside the worker.
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(navWorkerSpawns, 1, 'W1: Lesson 1 must spawn worker 1');
+    assert.equal(navWorkerTerminates, 0, 'W1: worker 1 still running before navigation');
+    assert.ok(navPosted.some((s) => s.includes('hang_lesson_one')));
+
+    // Navigate away to Lesson 2: must immediately terminate hung worker (NOT wait 2000ms).
+    const tNav0 = Date.now();
+    byId.get('next-topic').dispatch('click', {});
+    await new Promise((r) => setTimeout(r, 40));
+    const navElapsed = Date.now() - tNav0;
+
+    assert.equal(
+      navWorkerTerminates,
+      1,
+      'W1: navigating away from lesson must pass terminateOnAbort: true and terminate hung worker immediately',
+    );
+    assert.ok(
+      navElapsed < 500,
+      `W1: lesson navigation must cancel in-flight worker immediately (<500ms, not 2000ms), took ${navElapsed}ms`,
+    );
+    assert.equal(navModuleLoads, 1, 'W1: respawned worker must reuse cached WASM module');
+    assert.equal(navWorkerSpawns, 2, 'W1: Lesson 2 must run on fresh respawned worker');
+    assert.ok(navPosted.some((s) => s.includes('.ans = 42;')));
+    const outPanel = byId.get('topic-view').querySelector('[data-output-panel]');
+    assert.ok(
+      outPanel.innerHTML.includes('42'),
+      `W1: Lesson 2 output panel must render result 42, got: ${outPanel.innerHTML}`,
+    );
+  } finally {
+    navRunner.terminate();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+  }
+}
+
 console.log('W57_W1_W9_POLISH_TESTS_OK');

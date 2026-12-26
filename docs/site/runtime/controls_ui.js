@@ -173,6 +173,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
 const POSITIVE_ATOMS = new Set(['#ok', '#pass', '#valid', '#ready', '#done', '#true', '#accepted', '#allowed']);
 const OPTIONAL_ATOMS = new Set([
   '#none',
+  '#empty',
   '#nil',
   '#null',
   '#nothing',
@@ -591,7 +592,7 @@ export function renderSingleOutputWidget(spec, entry, stdout) {
   `;
 }
 
-export function renderOutputPanel(container, result, outputSpecs) {
+export function renderOutputPanel(container, result, outputSpecs, { onRetry } = {}) {
   if (!result) {
     container.innerHTML = '<div class="out-empty">Run the example to see live output.</div>';
     return;
@@ -599,16 +600,22 @@ export function renderOutputPanel(container, result, outputSpecs) {
 
   if (!result.ok) {
     const diags = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+    const retryable =
+      result.retryable === true || result.downloadTimedOut === true || result.loadFailed === true;
+    const retryBtnHtml = retryable
+      ? '<button class="mini-btn" type="button" data-retry-playground>Retry</button>'
+      : '';
     if (diags.length > 0) {
       container.innerHTML = `
         <div class="diag-list">
           ${diags
             .map(
-              (d) => `
+              (d, idx) => `
             <div class="diag-card diag-${escapeHtml(d.severity || 'error')}">
               <div class="diag-head">
                 <span class="diag-code">${escapeHtml(d.code || 'ERROR')}</span>
                 <span class="diag-loc">Line ${Number(d.line) || 1}, Col ${Number(d.col) || 1}</span>
+                ${idx === 0 ? retryBtnHtml : ''}
               </div>
               <p class="diag-msg">${escapeHtml(d.message || '')}</p>
             </div>`,
@@ -617,7 +624,12 @@ export function renderOutputPanel(container, result, outputSpecs) {
         </div>
       `;
     } else {
-      container.innerHTML = `<div class="diag-card diag-error"><p class="diag-msg">${escapeHtml(result.error || 'Evaluation failed')}</p></div>`;
+      container.innerHTML = `<div class="diag-card diag-error">${retryBtnHtml ? `<div class="diag-head"><span class="diag-code">ERROR</span>${retryBtnHtml}</div>` : ''}<p class="diag-msg">${escapeHtml(result.error || 'Evaluation failed')}</p></div>`;
+    }
+    if (retryable && typeof onRetry === 'function') {
+      container.querySelector?.('[data-retry-playground]')?.addEventListener('click', () => {
+        onRetry();
+      });
     }
     return;
   }

@@ -14,7 +14,7 @@ import {
   PLAYGROUND_TIMEOUT_MS,
   createWorkerPlaygroundRunner,
 } from '../app.js';
-import { isFailureUnionAtom, renderOutputPanel } from '../runtime/controls_ui.js';
+import { isFailureAtom, isFailureUnionAtom, renderOutputPanel } from '../runtime/controls_ui.js';
 import * as playgroundWasm from '../runtime/playground_wasm.js';
 import * as playgroundWorker from '../playground_worker.js';
 
@@ -355,6 +355,67 @@ const repoRoot = path.resolve(here, '../../..');
     assert.equal(runnerSignal.aborted, true, 'W10: app.js must abort AbortController on download stall');
     assert.ok(stallStatuses.some((s) => s.state === 'error' && /timed out/i.test(s.message || '')));
 
+    // Output panel must render a recoverable error with a working Retry button for stalled downloads.
+    let retryClicks = 0;
+    const retryBtnListeners = new Map();
+    const retryBtn = {
+      addEventListener(ev, fn) {
+        if (!retryBtnListeners.has(ev)) retryBtnListeners.set(ev, []);
+        retryBtnListeners.get(ev).push(fn);
+      },
+      click() {
+        for (const fn of retryBtnListeners.get('click') || []) fn();
+      },
+    };
+    const stallHost = {
+      innerHTML: '',
+      querySelector(sel) {
+        return sel === '[data-retry-playground]' ? retryBtn : null;
+      },
+    };
+    renderOutputPanel(stallHost, stallRes, [], {
+      onRetry() {
+        retryClicks += 1;
+      },
+    });
+    assert.ok(
+      stallHost.innerHTML.includes('data-retry-playground') && stallHost.innerHTML.includes('Retry'),
+      `W10: stalled download error must render Retry button, got: ${stallHost.innerHTML}`,
+    );
+    retryBtn.click();
+    assert.equal(retryClicks, 1, 'W10: clicking Retry button must trigger onRetry callback');
+
+    // Stalled WebAssembly.compileStreaming (after fetch resolves) must also hit download/compile timeout.
+    {
+      const prevFetch = globalThis.fetch;
+      const prevCompileStreaming = WebAssembly.compileStreaming;
+      try {
+        globalThis.fetch = async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/wasm' : null) },
+          arrayBuffer: async () => new ArrayBuffer(0),
+        });
+        WebAssembly.compileStreaming = () => new Promise(() => {});
+        await assert.rejects(
+          () =>
+            playgroundWasm.compilePlaygroundWasmModule(
+              new URL('https://example.test/stalled-compile.wasm'),
+              { timeoutMs: 60 },
+            ),
+          (err) => {
+            assert.equal(err?.downloadTimedOut, true, 'W10: stalled compileStreaming must mark downloadTimedOut');
+            assert.equal(err?.retryable, true, 'W10: stalled compileStreaming timeout must be retryable');
+            assert.match(err?.message || '', /timed out.*retry/i);
+            return true;
+          },
+        );
+      } finally {
+        globalThis.fetch = prevFetch;
+        WebAssembly.compileStreaming = prevCompileStreaming;
+      }
+    }
+
     const stallRetry = await stalledRunner.evaluate('.x = 77;\n');
     assert.equal(stallRetry.ok, true, `W10: retry after download stall failed: ${JSON.stringify(stallRetry)}`);
     assert.equal(stallRetry.fields?.x?.surface, '77');
@@ -575,11 +636,17 @@ const repoRoot = path.resolve(here, '../../..');
   assert.equal(isFailureUnionAtom('#none', 'int | #none | #outOfBounds'), false);
   assert.equal(isFailureUnionAtom(' #none ', '(int | #none)'), false);
   assert.equal(isFailureUnionAtom('#none', '(#none) | int'), false);
+  assert.equal(isFailureUnionAtom('#empty', 'int | #empty'), false);
+  assert.equal(isFailureUnionAtom('#empty', 'int | #empty | #outOfBounds'), false);
+  assert.equal(isFailureAtom('#empty'), false);
+  assert.equal(isFailureUnionAtom('#ok', 'int | #ok'), false);
+  assert.equal(isFailureUnionAtom('#ok', 'int | #ok | #rejected'), false);
 
   assert.equal(isFailureUnionAtom('#outOfBounds', 'int | #outOfBounds'), true);
   assert.equal(isFailureUnionAtom('#divByZero', 'int | #divByZero'), true);
   assert.equal(isFailureUnionAtom('#rejected', 'int | #rejected'), true);
   assert.equal(isFailureUnionAtom('#rejected', 'int | #none | #rejected'), true);
+  assert.equal(isFailureUnionAtom('#emptySlot', 'int | #emptySlot | #noSuchSlot'), true);
   assert.equal(isFailureUnionAtom('#invalidArg', 'int | #invalidArg'), true);
   assert.equal(isFailureUnionAtom('#invalidArg', '(#invalidArg) | int'), true);
 
@@ -613,7 +680,35 @@ const repoRoot = path.resolve(here, '../../..');
     badgeHost.innerHTML.includes('tone-warn'),
     `W6: #rejected in int | #none | #rejected must render tone-warn, got: ${badgeHost.innerHTML}`,
   );
-  console.log('PASS: W6 isFailureUnionAtom keeps #none neutral (tone-info) and marks genuine failure atoms (tone-warn)');
+  renderOutputPanel(
+    badgeHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#empty', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #empty | #outOfBounds', value: '#empty' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    badgeHost.innerHTML.includes('tone-info') && !badgeHost.innerHTML.includes('tone-warn'),
+    `W6: #empty in int | #empty | #outOfBounds must render tone-info, got: ${badgeHost.innerHTML}`,
+  );
+  renderOutputPanel(
+    badgeHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#ok', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #ok | #rejected', value: '#ok' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    badgeHost.innerHTML.includes('tone-ok') && !badgeHost.innerHTML.includes('tone-warn'),
+    `W6: #ok in int | #ok | #rejected must render tone-ok, got: ${badgeHost.innerHTML}`,
+  );
+  console.log('PASS: W6 isFailureUnionAtom keeps #none/#empty neutral (tone-info), #ok positive (tone-ok), and marks genuine failure atoms (tone-warn)');
 }
 
 console.log('W10_W11_REGRESSIONS_OK');

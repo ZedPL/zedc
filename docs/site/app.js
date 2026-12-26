@@ -988,17 +988,18 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
       if (st && (st.state === 'idle' || st.state === 'loading')) {
         outputPanel.innerHTML = `<div class="out-empty" data-compiler-loading>${escapeHtml(PLAYGROUND_LOADING_STATUS)}</div>`;
       }
-      const res = await playground.evaluate(sourceCode, { signal });
+      const res = await playground.evaluate(sourceCode, { signal, terminateOnAbort: true });
       if (ticket !== requestSeq || res?.canceled) return;
-      renderOutputPanel(outputPanel, res, activeSpec.outputs);
+      const retryEval = () => evalScheduler.schedule(editor.getValue(), { immediate: true });
+      renderOutputPanel(outputPanel, res, activeSpec.outputs, { onRetry: retryEval });
       if (res.ok) {
         editor.setInspection(res.symbols || [], res.lines || []);
       } else if (
         (!Array.isArray(res.diagnostics) || res.diagnostics.length === 0) &&
         typeof playground.check === 'function'
       ) {
-        const chk = await playground.check(sourceCode);
-        if (ticket !== requestSeq) return;
+        const chk = await playground.check(sourceCode, { signal, terminateOnAbort: true });
+        if (ticket !== requestSeq || chk?.canceled) return;
         editor.setInspection(chk.ok ? chk.symbols || [] : [], chk.ok ? chk.lines || [] : []);
       } else {
         editor.setInspection([], []);
@@ -1014,7 +1015,17 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     } catch (err) {
       if (ticket !== requestSeq) return;
       editor.setInspection([], []);
-      renderOutputPanel(outputPanel, { ok: false, error: String(err?.message || err) }, []);
+      renderOutputPanel(
+        outputPanel,
+        {
+          ok: false,
+          error: String(err?.message || err),
+          retryable: err?.retryable === true || err?.downloadTimedOut === true,
+          downloadTimedOut: err?.downloadTimedOut === true,
+        },
+        [],
+        { onRetry: () => evalScheduler.schedule(editor.getValue(), { immediate: true }) },
+      );
       typesWrap.hidden = true;
     }
   }
