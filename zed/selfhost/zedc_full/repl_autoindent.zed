@@ -1,0 +1,436 @@
+//! Smart incremental 4-space auto-indent, electric dedent (`}`, `]`, `)`), indent-aware `Tab` / `Shift-Tab` /
+//! `Backspace`, and bracketed-paste verbatim insertion for the `zedi` / `zedsh` multi-line line editor
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import span.source_file.{utf8_byte_slice};
+import syntax.format.text_util.{str_starts_with};
+import zedc_full.repl_editor_ops.{
+    ReplEditor,
+    ed_op_backspace,
+    ed_push_undo,
+    replace_line,
+    utf8_cp_len,
+    utf8_cp_offsets,
+    utf8_cp_slice,
+};
+
+/// Active string/backtick/interpolation context tracked while scanning delimiters up to cursor.
+type AiCtx = #aiSingleStr | #aiTripleStr | #aiBacktick | #aiInterp(int);
+
+/// Open delimiter recorded on the lexical indentation stack.
+struct AiOpen { kind: int, line_idx: int, line_indent: int, byte_pos: int }
+
+/// Result of lexically scanning lines `0..row` up to `(row, col)`.
+struct AiScanRes { stack: [AiOpen], in_block_or_str: bool, in_line_comment: bool }
+
+/// Internal line scanner state for [ai_scan_delims_to_cursor].
+struct AiLineScan { i: int, stop: bool, cd: int, ctx: [AiCtx], stack: [AiOpen], line_comment: bool }
+
+/// Byte and indentation constants (canonical 4-space tab stop, max auto-indent 64).
+local IK = {
+    #tabStop -> 4,
+    #maxIndent -> 64,
+    #space -> 32,
+    #quote -> 34,
+    #dollar -> 36,
+    #lparen -> 40,
+    #rparen -> 41,
+    #star -> 42,
+    #slash -> 47,
+    #lbrack -> 91,
+    #bslash -> 92,
+    #rbrack -> 93,
+    #btick -> 96,
+    #lbrace -> 123,
+    #rbrace -> 125,
+    #kParen -> 1,
+    #kBrack -> 2,
+    #kBrace -> 3,
+};
+
+local safe_sub(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+local m2(s: Utf8String, i: int, a: int, b: int) -> bool = i + 1 < s.byte_len
+    && s.byte_at(i) == a
+    && s.byte_at(i + 1) == b;
+
+local m3q(s: Utf8String, i: int) -> bool = i + 2 < s.byte_len
+    && s.byte_at(i) == IK[#quote]
+    && s.byte_at(i + 1) == IK[#quote]
+    && s.byte_at(i + 2) == IK[#quote];
+
+local pop_ctx(xs: [AiCtx]) -> [AiCtx] = if xs.len == 0 { [] } else {
+    loop i {
+        initial .out: [AiCtx] = [];
+        while i + 1 < xs.len;
+        out*.push(xs[i]);
+    }.out
+};
+
+local pop_open(xs: [AiOpen]) -> [AiOpen] = if xs.len == 0 { [] } else {
+    loop i {
+        initial .out: [AiOpen] = [];
+        while i + 1 < xs.len;
+        out*.push(xs[i]);
+    }.out
+};
+
+local close_eol_ctx(xs: [AiCtx]) -> [AiCtx] {
+    cut = loop i {
+        initial .pos = xs.len;
+        while i < xs.len && pos == xs.len;
+        if xs[i] is #aiSingleStr || xs[i] is #aiBacktick {
+            pos' = i;
+        };
+    }.pos;
+    if cut == xs.len { xs } else {
+        loop i {
+            initial .out: [AiCtx] = [];
+            while i < cut;
+            out*.push(xs[i]);
+        }.out
+    }
+}
+
+/// Counts leading ASCII space (`' '`) characters in [line].
+ai_leading_spaces(line: Utf8String) -> int = loop {
+    initial .i = 0;
+    while i < line.byte_len && line.byte_at(i) == IK[#space];
+    i' = i + 1;
+}.i;
+
+/// Returns `true` when every character in `line[0..cp_col)` is an ASCII space (`' '`).
+ai_only_spaces_before(line: Utf8String, cp_col: int) -> bool {
+    offs = utf8_cp_offsets(line);
+    c = min(max(0, cp_col), offs.len - 1);
+    b_end = offs[c];
+    loop i {
+        initial .ok = true;
+        while i < b_end && ok;
+        if line.byte_at(i) != IK[#space] {
+            ok' = false;
+        };
+    }.ok
+}
+
+/// Returns a string of [n] ASCII space characters (clamped to `[0, 64]`).
+ai_make_spaces(n: int) -> Utf8String {
+    lim = min(max(0, n), IK[#maxIndent]);
+    loop k {
+        initial .s = "";
+        while k < lim;
+        s' = s ++ " ";
+    }.s
+}
+
+/// Strips leading ASCII space characters from [s].
+local strip_lead_spaces(s: Utf8String) -> Utf8String {
+    lead = ai_leading_spaces(s);
+    safe_sub(s, lead, s.byte_len)
+}
+
+local step_ai_str(st: AiLineScan, s: Utf8String, mode: AiCtx) -> AiLineScan {
+    lo = st.i;
+    b = s.byte_at(lo);
+    if b == IK[#bslash] { st with { i = min(lo + 2, s.byte_len) } } else if m2(
+        s,
+        lo,
+        IK[#dollar],
+        IK[#lbrace],
+    ) { st with { ctx = st.ctx.push(#aiInterp(1)), i = lo + 2 } } else if mode is #aiTripleStr && m3q(s, lo) {
+        st with { ctx = pop_ctx(st.ctx), i = lo + 3 }
+    } else if mode is #aiSingleStr && b == IK[#quote] {
+        st with { ctx = pop_ctx(st.ctx), i = lo + 1 }
+    } else if mode is #aiBacktick && b == IK[#btick] { st with { ctx = pop_ctx(st.ctx), i = lo + 1 } } else {
+        st with { i = lo + 1 }
+    }
+}
+
+local pop_if_kind(stk: [AiOpen], k: int) -> [AiOpen] = if stk.len > 0 && stk[stk.len - 1].kind == k {
+    pop_open(stk)
+} else { stk };
+
+local step_ai_code(st: AiLineScan, s: Utf8String, row_idx: int, row_lead: int) -> AiLineScan {
+    lo = st.i;
+    b = s.byte_at(lo);
+    in_interp = st.ctx.len > 0 && st.ctx[st.ctx.len - 1] is #aiInterp(_);
+    if m2(s, lo, IK[#slash], IK[#slash]) { st with { stop = true, line_comment = true } } else if m2(
+        s,
+        lo,
+        IK[#slash],
+        IK[#star],
+    ) { st with { cd = st.cd + 1, i = lo + 2 } } else if m3q(s, lo) {
+        st with { ctx = st.ctx.push(#aiTripleStr), i = lo + 3 }
+    } else if b == IK[#quote] { st with { ctx = st.ctx.push(#aiSingleStr), i = lo + 1 } } else if b
+        == IK[#btick] { st with { ctx = st.ctx.push(#aiBacktick), i = lo + 1 } } else if b == IK[#lparen] {
+        st with {
+            stack = st.stack.push(
+                AiOpen(kind: IK[#kParen], line_idx: row_idx, line_indent: row_lead, byte_pos: lo),
+            ),
+            i = lo + 1,
+        }
+    } else if b == IK[#lbrack] {
+        st with {
+            stack = st.stack.push(
+                AiOpen(kind: IK[#kBrack], line_idx: row_idx, line_indent: row_lead, byte_pos: lo),
+            ),
+            i = lo + 1,
+        }
+    } else if b == IK[#lbrace] {
+        ctx2 = if in_interp {
+            match st.ctx[st.ctx.len - 1] {
+                #aiInterp(hd) -> pop_ctx(st.ctx).push(#aiInterp(hd + 1)),
+                _ -> st.ctx,
+            }
+        } else { st.ctx };
+        st with {
+            ctx = ctx2,
+            stack = st.stack.push(
+                AiOpen(kind: IK[#kBrace], line_idx: row_idx, line_indent: row_lead, byte_pos: lo),
+            ),
+            i = lo + 1,
+        }
+    } else if b == IK[#rparen] {
+        st with { stack = pop_if_kind(st.stack, IK[#kParen]), i = lo + 1 }
+    } else if b == IK[#rbrack] {
+        st with { stack = pop_if_kind(st.stack, IK[#kBrack]), i = lo + 1 }
+    } else if b == IK[#rbrace] {
+        if in_interp {
+            match st.ctx[st.ctx.len - 1] {
+                #aiInterp(hd) -> if hd <= 1 { st with { ctx = pop_ctx(st.ctx), i = lo + 1 } } else {
+                    st with {
+                        ctx = pop_ctx(st.ctx).push(#aiInterp(hd - 1)),
+                        stack = pop_if_kind(st.stack, IK[#kBrace]),
+                        i = lo + 1,
+                    }
+                },
+                _ -> st with { stack = pop_if_kind(st.stack, IK[#kBrace]), i = lo + 1 },
+            }
+        } else { st with { stack = pop_if_kind(st.stack, IK[#kBrace]), i = lo + 1 } }
+    } else { st with { i = lo + 1 } }
+}
+
+/// Scans lexical delimiter state across `lines[0..=row]` up to codepoint [cp_col] on [row].
+ai_scan_delims_to_cursor(lines: [Utf8String], row: int, cp_col: int) -> AiScanRes {
+    st = loop r {
+        initial .cd = 0;
+        initial .ctx: [AiCtx] = [];
+        initial .stack: [AiOpen] = [];
+        initial .lcom = false;
+        while r <= row && r < lines.len;
+        raw_ln = lines[r];
+        ln = if r == row then utf8_cp_slice(raw_ln, 0, cp_col) else raw_ln;
+        r_lead = ai_leading_spaces(raw_ln);
+        ls = loop {
+            initial .cur = AiLineScan(i: 0, stop: false, cd:, ctx:, stack:, line_comment: false);
+            while cur.i < ln.byte_len && !cur.stop;
+            cur' = if cur.cd > 0 {
+                if m2(ln, cur.i, IK[#slash], IK[#star]) {
+                    cur with { cd = cur.cd + 1, i = cur.i + 2 }
+                } else if m2(ln, cur.i, IK[#star], IK[#slash]) {
+                    cur with { cd = max(cur.cd - 1, 0), i = cur.i + 2 }
+                } else { cur with { i = cur.i + 1 } }
+            } else if cur.ctx.len > 0 {
+                top = cur.ctx[cur.ctx.len - 1];
+                match top { #aiInterp(_) -> step_ai_code(cur, ln, r, r_lead), _ -> step_ai_str(cur, ln, top) }
+            } else { step_ai_code(cur, ln, r, r_lead) };
+        }.cur;
+        cd' = ls.cd;
+        ctx' = if r < row then close_eol_ctx(ls.ctx) else ls.ctx;
+        stack' = ls.stack;
+        lcom' = if r == row then ls.line_comment else false;
+    };
+    in_str = st.ctx.len > 0 && !(st.ctx[st.ctx.len - 1] is #aiInterp(_));
+    AiScanRes(stack: st.stack, in_block_or_str: st.cd > 0 || in_str, in_line_comment: st.lcom)
+}
+
+/// Returns `true` when [left] ends with top opener [op] (ignoring trailing spaces) and [right] starts with
+/// the matching closer (`}` / `]` / `)`) after optional leading spaces.
+local is_split_delim_pair(left: Utf8String, right: Utf8String, op: AiOpen) -> bool {
+    l_end = loop {
+        initial .p = left.byte_len;
+        while p > 0 && left.byte_at(p - 1) == IK[#space];
+        p' = p - 1;
+    }.p;
+    r_trim = strip_lead_spaces(right);
+    if l_end <= 0 || l_end - 1 != op.byte_pos || r_trim.byte_len == 0 { false } else {
+        rb = r_trim.byte_at(0);
+        op.kind == IK[#kParen] && rb == IK[#rparen]
+            || op.kind == IK[#kBrack] && rb == IK[#rbrack]
+            || op.kind == IK[#kBrace] && rb == IK[#rbrace]
+    }
+}
+
+/// Splits line `ed.row` at `ed.col` with verbatim zero auto-indent (used during bracketed paste).
+ed_op_raw_newline(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    left = utf8_cp_slice(line, 0, ed.col);
+    right = utf8_cp_slice(line, ed.col, n);
+    ls = loop i {
+        initial .out: [Utf8String] = [];
+        while i < ed.lines.len;
+        if i == ed.row {
+            out' = out.push(left).push(right);
+        } else {
+            out*.push(ed.lines[i]);
+        };
+    }.out;
+    ed with { lines = ls, row = ed.row + 1, col = 0, preferred_col = -1 }
+}
+
+/// Splits line `ed.row` at `ed.col` with canonical 4-space lexical auto-indent and clean `{|}` / `[|]` /
+/// `(|)` pair expansion.
+ed_op_smart_newline(ed: ReplEditor) -> ReplEditor {
+    ed1 = ed_push_undo(ed);
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    left = utf8_cp_slice(line, 0, ed.col);
+    right = utf8_cp_slice(line, ed.col, n);
+    cur_lead = ai_leading_spaces(left);
+    scan = ai_scan_delims_to_cursor(ed.lines, ed.row, ed.col);
+    has_row_open = !scan.in_block_or_str
+        && !scan.in_line_comment
+        && scan.stack.len > 0
+        && scan.stack[scan.stack.len - 1].line_idx == ed.row;
+    if has_row_open && is_split_delim_pair(left, right, scan.stack[scan.stack.len - 1]) {
+        base_ind = scan.stack[scan.stack.len - 1].line_indent;
+        inner_ind = ai_make_spaces(base_ind + IK[#tabStop]);
+        close_ln = ai_make_spaces(base_ind) ++ strip_lead_spaces(right);
+        ls = loop i {
+            initial .out: [Utf8String] = [];
+            while i < ed.lines.len;
+            if i == ed.row {
+                out' = out.push(left).push(inner_ind).push(close_ln);
+            } else {
+                out*.push(ed.lines[i]);
+            };
+        }.out;
+        ed1 with { lines = ls, row = ed.row + 1, col = utf8_cp_len(inner_ind), preferred_col = -1 }
+    } else {
+        target = if !scan.in_block_or_str
+            && scan.stack.len > 0
+            && scan.stack[scan.stack.len - 1].line_idx == ed.row {
+            scan.stack[scan.stack.len - 1].line_indent + IK[#tabStop]
+        } else { cur_lead };
+        ind = ai_make_spaces(target);
+        ls = loop i {
+            initial .out: [Utf8String] = [];
+            while i < ed.lines.len;
+            if i == ed.row {
+                out' = out.push(left).push(ind ++ right);
+            } else {
+                out*.push(ed.lines[i]);
+            };
+        }.out;
+        ed1 with { lines = ls, row = ed.row + 1, col = utf8_cp_len(ind), preferred_col = -1 }
+    }
+}
+
+local close_delim_kind(ch: Utf8String) -> int = if ch == ")" { IK[#kParen] } else if ch == "]" {
+    IK[#kBrack]
+} else if ch == "}" { IK[#kBrace] } else { 0 };
+
+/// Inserts UTF-8 scalar [ch], performing atomic electric dedent for `}`, `]`, `)` in leading whitespace when
+/// not inside bracketed paste, comments, or strings.
+ed_op_insert_char_smart(ed: ReplEditor, ch: Utf8String) -> ReplEditor {
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    if ed.in_paste {
+        nl = utf8_cp_slice(line, 0, ed.col) ++ ch ++ utf8_cp_slice(line, ed.col, n);
+        ed with { lines = replace_line(ed.lines, ed.row, nl), col = ed.col + 1, preferred_col = -1 }
+    } else {
+        dk = close_delim_kind(ch);
+        if dk > 0 && ed.col > 0 && ai_only_spaces_before(line, ed.col) {
+            scan = ai_scan_delims_to_cursor(ed.lines, ed.row, ed.col);
+            if !scan.in_block_or_str && !scan.in_line_comment {
+                target = if scan.stack.len > 0 && scan.stack[scan.stack.len - 1].kind == dk {
+                    op_ind = scan.stack[scan.stack.len - 1].line_indent;
+                    if op_ind <= ed.col then op_ind else ed.col
+                } else if ed.col >= IK[#tabStop] { ed.col - IK[#tabStop] } else { ed.col };
+                ed1 = ed_push_undo(ed);
+                nl = ai_make_spaces(target) ++ ch ++ utf8_cp_slice(line, ed.col, n);
+                ed1 with { lines = replace_line(ed.lines, ed.row, nl), col = target + 1, preferred_col = -1 }
+            } else {
+                ed1 = ed_push_undo(ed);
+                nl = utf8_cp_slice(line, 0, ed.col) ++ ch ++ utf8_cp_slice(line, ed.col, n);
+                ed1 with { lines = replace_line(ed.lines, ed.row, nl), col = ed.col + 1, preferred_col = -1 }
+            }
+        } else {
+            ed1 = ed_push_undo(ed);
+            nl = utf8_cp_slice(line, 0, ed.col) ++ ch ++ utf8_cp_slice(line, ed.col, n);
+            ed1 with { lines = replace_line(ed.lines, ed.row, nl), col = ed.col + 1, preferred_col = -1 }
+        }
+    }
+}
+
+/// Handles `Tab`: completes unique `:` meta-commands on row 0; otherwise advances to the next 4-space tab
+/// stop (or inserts 4 spaces verbatim during bracketed paste).
+ed_op_tab_smart(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    if ed.in_paste {
+        sp = ai_make_spaces(IK[#tabStop]);
+        nl = utf8_cp_slice(line, 0, ed.col) ++ sp ++ utf8_cp_slice(line, ed.col, n);
+        ed with {
+            lines = replace_line(ed.lines, ed.row, nl),
+            col = ed.col + IK[#tabStop],
+            preferred_col = -1,
+        }
+    } else if ed.row == 0 && ed.col == n && str_starts_with(line, ":") {
+        cmds = [":help", ":type", ":defs", ":vars", ":mode", ":reset", ":quit"];
+        hits = loop i {
+            initial .acc: [Utf8String] = [];
+            while i < cmds.len;
+            if str_starts_with(cmds[i], line) {
+                acc*.push(cmds[i]);
+            };
+        }.acc;
+        if hits.len == 1 && hits[0] != line {
+            ed1 = ed_push_undo(ed);
+            ed1 with {
+                lines = replace_line(ed.lines, 0, hits[0]),
+                col = utf8_cp_len(hits[0]),
+                preferred_col = -1,
+            }
+        } else { ed }
+    } else {
+        ed1 = ed_push_undo(ed);
+        add = IK[#tabStop] - ed.col mod IK[#tabStop];
+        nl = utf8_cp_slice(line, 0, ed.col) ++ ai_make_spaces(add) ++ utf8_cp_slice(line, ed.col, n);
+        ed1 with { lines = replace_line(ed.lines, ed.row, nl), col = ed.col + add, preferred_col = -1 }
+    }
+}
+
+/// Handles `Shift-Tab` (`\x1b[Z`): removes up to 4 leading spaces from current line and shifts cursor left.
+ed_op_backtab(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    lead = ai_leading_spaces(line);
+    if lead == 0 { ed } else {
+        ed1 = ed_push_undo(ed);
+        rem = min(IK[#tabStop], lead);
+        nl = utf8_cp_slice(line, rem, utf8_cp_len(line));
+        ed1 with {
+            lines = replace_line(ed.lines, ed.row, nl),
+            col = max(0, ed.col - rem),
+            preferred_col = -1,
+        }
+    }
+}
+
+/// Handles indent-aware `Backspace`: in leading whitespace (`col > 0`), deletes back to the previous 4-space
+/// tab stop; otherwise deletes 1 UTF-8 scalar (or joins previous line at col 0).
+ed_op_backspace_smart(ed: ReplEditor) -> ReplEditor = if ed.col > 0
+    && ai_only_spaces_before(ed.lines[ed.row], ed.col) {
+    ed1 = ed_push_undo(ed);
+    line = ed.lines[ed.row];
+    rem = ed.col mod IK[#tabStop];
+    del_cnt = if rem == 0 then IK[#tabStop] else rem;
+    nc = ed.col - del_cnt;
+    nl = utf8_cp_slice(line, 0, nc) ++ utf8_cp_slice(line, ed.col, utf8_cp_len(line));
+    ed1 with { lines = replace_line(ed.lines, ed.row, nl), col = nc, preferred_col = -1 }
+} else { ed_op_backspace(ed) };

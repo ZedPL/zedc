@@ -7,6 +7,11 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+static int g_zed_bpaste_active = 0;
+
+int64_t s1_tty_set_bracketed_paste(int64_t enable);
 
 #if defined(_WIN32)
 #include <io.h>
@@ -23,6 +28,9 @@ static int g_zed_atexit_registered = 0;
 int64_t s1_tty_leave_raw(void);
 
 static void zed_tty_atexit_restore(void) {
+    if (g_zed_bpaste_active) {
+        (void)s1_tty_set_bracketed_paste(0);
+    }
     (void)s1_tty_leave_raw();
 }
 
@@ -177,6 +185,9 @@ static int g_zed_atexit_registered = 0;
 int64_t s1_tty_leave_raw(void);
 
 static void zed_tty_atexit_restore(void) {
+    if (g_zed_bpaste_active) {
+        (void)s1_tty_set_bracketed_paste(0);
+    }
     (void)s1_tty_leave_raw();
 }
 
@@ -339,3 +350,36 @@ int64_t s1_tty_write_stderr(const char *buf, int64_t len) {
 }
 
 #endif
+
+int64_t s1_tty_no_color(void) {
+    const char *nc = getenv("NO_COLOR");
+    if (nc != NULL && nc[0] != '\0') {
+        return 1;
+    }
+    const char *term = getenv("TERM");
+    if (term != NULL && strcmp(term, "dumb") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int64_t s1_tty_set_bracketed_paste(int64_t enable) {
+    if (!s1_tty_is_tty()) {
+        g_zed_bpaste_active = 0;
+        return 0;
+    }
+    if (enable != 0) {
+        if (g_zed_bpaste_active) {
+            return 0;
+        }
+        static const char k_on[] = "\x1b[?2004h";
+        g_zed_bpaste_active = 1;
+        return s1_tty_write_stdout(k_on, 8) == 8 ? 0 : -1;
+    }
+    if (!g_zed_bpaste_active) {
+        return 0;
+    }
+    static const char k_off[] = "\x1b[?2004l";
+    g_zed_bpaste_active = 0;
+    return s1_tty_write_stdout(k_off, 8) == 8 ? 0 : -1;
+}
