@@ -1,0 +1,335 @@
+//! Strict Red-Then-Green native verification suite for Claude audit findings D24 (HIGH), D22 (MEDIUM), and
+//! D23 (LOW) (`PortCaps = []`):
+//! - D24 HIGH: Per-file disk BLAKE3 hash tracking in `cli_stdio_rpc` / `cli_stdio_frame`; reloads externally
+//!   edited files before `dev`, `patch_apply`, and `lsp_*`, validates `expect_hash` against current disk
+//!   content, and never overwrites external edits with stale cached session buffers.
+//! - D22 MEDIUM: Valid YAML (quotes only at value/key start, lists indented at same level as parent key,
+//!   block scalars with indent/comments) and valid TOML (sections/comments/inline tables/4-quote multiline)
+//!   are accepted and edited without clobbering siblings while corrupt configs still fail closed.
+//! - D23 LOW: `preload_imported_siblings_for` skips `ping` and unchanged files; `handle_mcp_patch_apply`
+//!   feeds real parsed diagnostics with closed compiler repairs into `repair_index`.
+
+PortCaps = [];
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+import zedc.core.text.{str_contains};
+import zedc.lsp_json_lex.{json_as_arr, json_as_str, json_get};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.mcp_patch_rpc.{handle_mcp_patch_apply, mcp_hash_source_hex, mcp_patch_session_with_root};
+import zedc.protocol_commands.{mcp_server_session_new};
+import zedc_full.cli_stdio_rpc.{step_mcp_session_line_synced};
+import zedc_full.mcp_install_ops.{upsert_for_fmt};
+import zedc_full.mcp_install_types.{McpFsBridge, str_to_bytes};
+import zedc_full.mcp_install_validate.{validate_toml_config, validate_yaml_config};
+import zedc_full.mcp_install_yaml_toml.{
+    codex_toml_has_zed,
+    remove_codex_toml,
+    upsert_codex_toml,
+    upsert_vibe_toml,
+    vibe_toml_has_zed,
+};
+
+/// Extracts `result.content[0].text` from a JSON-RPC 2.0 MCP `tools/call` response.
+local extract_tool_text(resp_json: Utf8String) -> Utf8String = match parse_json(resp_json) {
+    #err(_) -> "",
+    #ok(doc) -> match json_get(doc, doc.root, "result") {
+        #none -> "",
+        rid -> match json_get(doc, rid, "content") {
+            #none -> "",
+            cid -> match json_as_arr(doc, cid) {
+                #none -> "",
+                items -> if items.len == 0 { "" } else {
+                    match json_get(doc, items[0], "text") {
+                        #none -> "",
+                        tid -> json_as_str(doc, tid) else #none -> @sentinel "",
+                    }
+                },
+            },
+        },
+    },
+};
+
+/// Builds a JSON-RPC `tools/call` request with integer [id], [tool], and raw JSON [args_obj].
+local mk_tool_req(
+    id: int,
+    tool: Utf8String,
+    args_obj: Utf8String,
+) -> Utf8String = "{\"jsonrpc\":\"2.0\",\"id\":"
+    ++ diag_int_dec(id)
+    ++ ",\"method\":\"tools/call\",\"params\":{\"name\":"
+    ++ json_quote_str(tool)
+    ++ ",\"arguments\":"
+    ++ args_obj
+    ++ "}}";
+
+/// Checks byte-for-byte equality of two `[int]` byte buffers.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = a[i] == b[i];
+    }.ok;
+
+/// Constructs a verifying (non-stub, `stateless_stub: false`) `McpFsBridge` over [files] with [writer].
+local mk_verifying_fs(
+    files: Map(Utf8String, Utf8String),
+    writer: (Utf8String, [int]) -> #ok | #err(Utf8String),
+) -> McpFsBridge = McpFsBridge(
+    read_utf8: p -> match files.get(p) { #notFound -> #err("file not found: " ++ p), s -> #ok(s) },
+    exists: p -> files.contains(p),
+    write_bin: writer,
+    stateless_stub: false,
+);
+
+/// D24 HIGH: Exact 5-step external-edit scenario:
+/// 1. Open `app.zed` with 26-byte `f`, call `dev` (sees `f`, not `g`).
+/// 2. Externally append `g` on disk.
+/// 3. Call `dev` (reloads disk, sees both `f` and `g`).
+/// 4. Call `patch_apply` with `expect_hash` of disk content (matches, edits `f`, preserves `g`!).
+/// 5. Direct race without intervening `dev`: stale hash fails closed with zero writes; fresh disk hash
+///    succeeds and `lsp_document_symbols` sees `g`.
+local test_d24_external_edit_sync_and_preserve() -> int {
+    src_f = "f(x: int) -> int = x + 1;\n";
+    src_fg = src_f ++ "g(y: int) -> int = y * 2;\n";
+    src_f2g = "f(x: int) -> int = x + 2;\n\ng(y: int) -> int = y * 2;\n";
+    if src_f.byte_len != 26 {
+        return 1;
+    };
+    h_f = mcp_hash_source_hex(src_f);
+    h_fg = mcp_hash_source_hex(src_fg);
+    dev_req = mk_tool_req(1, "dev", "{\"file\":\"app.zed\"}");
+    sym_req = mk_tool_req(2, "lsp_document_symbols", "{\"file\":\"app.zed\"}");
+    patch_fresh_req = mk_tool_req(
+        3,
+        "patch_apply",
+        "{\"file\":\"app.zed\",\"expect_hash\":"
+            ++ json_quote_str(h_fg)
+            ++ ",\"edits\":[{\"start\":23,\"end\":24,\"replacement\":\"2\"}]}",
+    );
+    patch_stale_req = mk_tool_req(
+        4,
+        "patch_apply",
+        "{\"file\":\"app.zed\",\"expect_hash\":"
+            ++ json_quote_str(h_f)
+            ++ ",\"edits\":[{\"start\":23,\"end\":24,\"replacement\":\"9\"}]}",
+    );
+
+    // Step 1: Open app.zed with f only.
+    fs_v1 = mk_verifying_fs(Map().set("/ws/app.zed", src_f), (_p, _bs) -> #err("NO_WRITE_EXPECTED"));
+    s0 = mcp_server_session_new("/ws", Map());
+    (s1, dh1, r1) = step_mcp_session_line_synced(dev_req, "/ws", fs_v1, s0, Map());
+    t1 = extract_tool_text(r1);
+    if !str_contains(t1, "\"name\":\"f\"") || str_contains(t1, "\"name\":\"g\"") {
+        return 2;
+    };
+
+    // Step 2 & 3: Externally append g on disk; `dev` reloads fresh disk content and sees g!
+    fs_v2_ro = mk_verifying_fs(Map().set("/ws/app.zed", src_fg), (_p, _bs) -> #err("FORBIDDEN_WRITE"));
+    (s2, dh2, r2) = step_mcp_session_line_synced(dev_req, "/ws", fs_v2_ro, s1, dh1);
+    t2 = extract_tool_text(r2);
+    if !str_contains(t2, "\"name\":\"f\"") || !str_contains(t2, "\"name\":\"g\"") {
+        return 3;
+    };
+
+    // Step 4: `patch_apply` with `expect_hash` of disk content matches and writes f' + g (preserving g!).
+    exp_bytes = str_to_bytes(src_f2g);
+    fs_v2_wr = mk_verifying_fs(
+        Map().set("/ws/app.zed", src_fg),
+        (p, bs) -> if p == "/ws/app.zed" && bytes_eq(bs, exp_bytes) { #ok } else {
+            #err("MISMATCH_WRITE:" ++ p)
+        },
+    );
+    (s3, _dh3, r3) = step_mcp_session_line_synced(patch_fresh_req, "/ws", fs_v2_wr, s2, dh2);
+    t3 = extract_tool_text(r3);
+    saved = s3.files.get("/ws/app.zed") else #notFound -> @sentinel "";
+    if !str_contains(t3, "\"applied\":true")
+        || !str_contains(t3, "\"written\":true")
+        || !str_contains(saved, "x + 2")
+        || !str_contains(saved, "g(y: int)") {
+        return 4;
+    };
+
+    // Step 5a: Direct race (no intervening `dev`): stale hash of 26-byte `f` rejected with ZERO writes!
+    (_, _, r_stale) = step_mcp_session_line_synced(patch_stale_req, "/ws", fs_v2_ro, s1, dh1);
+    if !str_contains(r_stale, "\"isError\":true")
+        || !str_contains(r_stale, "stale buffer hash")
+        || str_contains(r_stale, "FORBIDDEN_WRITE") {
+        return 5;
+    };
+
+    // Step 5b: Direct race with fresh disk `expect_hash` succeeds and preserves `g`, and `lsp_*` sees `g`!
+    (_, _, r_sym) = step_mcp_session_line_synced(sym_req, "/ws", fs_v2_ro, s1, dh1);
+    t_sym = extract_tool_text(r_sym);
+    (_, _, r_direct) = step_mcp_session_line_synced(patch_fresh_req, "/ws", fs_v2_wr, s1, dh1);
+    t_dir = extract_tool_text(r_direct);
+    if !str_contains(t_sym, "\"name\":\"g\"") || !str_contains(t_dir, "\"applied\":true") {
+        return 6;
+    };
+    0
+}
+
+/// D22 MEDIUM: Valid YAML configs (apostrophes/quotes in plain scalars, lists indented at same level as
+/// parent key, trailing comments on section headers, block scalars with indent/comment) MUST be accepted,
+/// while genuinely corrupt YAML still fails closed.
+local test_d22_valid_yaml_configs() -> int {
+    valid_yaml = "# Goose config (don't reject apostrophes!)\n"
+        ++ "description: user's \"favorite\" config\n"
+        ++ "models:\n"
+        ++ "- gpt-4\n"
+        ++ "- claude-3 # user's pick\n"
+        ++ "tags: [\"a\", 'b', don't]\n"
+        ++ "prompt: |-2 # block scalar with indent and comment\n"
+        ++ "  don't parse 'unclosed quotes inside block scalar\n"
+        ++ "extensions: # active extensions\n"
+        ++ "  other:\n"
+        ++ "    note: it's enabled\n"
+        ++ "    args:\n"
+        ++ "    - serve\n";
+    if !(validate_yaml_config(valid_yaml, false) is #ok) {
+        return 1;
+    };
+    match upsert_for_fmt(valid_yaml, true, #yamlGoose, "zedc", "/ws") {
+        #err(_) -> {
+            return 2;
+        },
+        #ok((out_g, chg_g)) -> {
+            if !chg_g
+                || !str_contains(out_g, "description: user's \"favorite\" config")
+                || !str_contains(out_g, "- gpt-4")
+                || !str_contains(out_g, "other:")
+                || !str_contains(out_g, "  zed:") {
+                return 3;
+            };
+        },
+    };
+    // Negative controls: real unterminated quoted value, tab indent, orphan top-level garbage/list.
+    if !(validate_yaml_config("name: \"unterminated\n", false) is #err(_))
+        || !(validate_yaml_config("name: 'unterminated\n", false) is #err(_))
+        || !(validate_yaml_config("\tbad: 1\n", false) is #err(_))
+        || !(validate_yaml_config("garbage_without_colon\n", false) is #err(_))
+        || !(validate_yaml_config("- orphan_without_key\n", false) is #err(_)) {
+        return 4;
+    };
+    0
+}
+
+/// D22 MEDIUM: Valid TOML configs (section headers with trailing comments, inline tables, 4-quote multiline
+/// string closings, comments with apostrophes) MUST be accepted and edited without clobbering siblings, while
+/// genuinely corrupt TOML still fails closed.
+local test_d22_valid_toml_configs() -> int {
+    codex_toml = "# don't break on comment apostrophe\n"
+        ++ "defaults = { timeout = 30, label = \"user's\" } # inline table\n"
+        ++ "doc = \"\"\"hello \"world\"\"\"\"\n"
+        ++ "[mcp_servers.zed] # existing zed section\n"
+        ++ "command = \"old_zedc\"\n"
+        ++ "args = [\"mcp\"]\n"
+        ++ "[model] # keep this section!\n"
+        ++ "name = \"gpt-5\"\n";
+    if !(validate_toml_config(codex_toml) is #ok) || !codex_toml_has_zed(codex_toml) {
+        return 1;
+    };
+    (up_c, chg_c) = upsert_codex_toml(codex_toml, true, "zedc", "/ws");
+    (rm_c, chg_rm) = remove_codex_toml(codex_toml);
+    if !chg_c
+        || !str_contains(up_c, "[model] # keep this section!")
+        || !str_contains(up_c, "name = \"gpt-5\"")
+        || !str_contains(up_c, "command = \"zedc\"")
+        || !chg_rm
+        || codex_toml_has_zed(rm_c)
+        || !str_contains(rm_c, "[model] # keep this section!") {
+        return 2;
+    };
+    vibe_toml = "[[mcp_servers]] # zed entry\n"
+        ++ "name = \"zed\" # comment\n"
+        ++ "transport = \"stdio\"\n"
+        ++ "command = \"old\"\n"
+        ++ "args = [\"mcp\"]\n"
+        ++ "[[mcp_servers]] # sibling\n"
+        ++ "name = \"other\"\n"
+        ++ "command = \"other_bin\"\n";
+    if !(validate_toml_config(vibe_toml) is #ok) || !vibe_toml_has_zed(vibe_toml) {
+        return 3;
+    };
+    (up_v, chg_v) = upsert_vibe_toml(vibe_toml, true, "zedc", "");
+    if !chg_v || !str_contains(up_v, "name = \"other\"") || !str_contains(up_v, "command = \"zedc\"") {
+        return 4;
+    };
+    // Negative controls: unclosed header, empty indented header, unterminated string, unclosed inline table.
+    if !(validate_toml_config("[broken\n") is #err(_))
+        || !(validate_toml_config("  []\n") is #err(_))
+        || !(validate_toml_config("x = \"unterminated\n") is #err(_))
+        || !(validate_toml_config("x = { a = 1\n") is #err(_)) {
+        return 5;
+    };
+    0
+}
+
+/// D23 LOW: `ping` does NOT run `preload_imported_siblings` or probe disk; `handle_mcp_patch_apply` feeds
+/// real parsed diagnostics into `repair_index` so closed compiler repairs apply directly over MCP.
+local test_d23_ping_no_preload_and_repair_index() -> int {
+    // 1. `ping` MUST NOT trigger sibling preloading or any disk read!
+    main_src = "import missing_sib.{foo};\nf() -> int = 1;\n";
+    s0 = mcp_server_session_new("/ws", Map().set("/ws/main.zed", main_src));
+    h0 = Map().set("/ws/main.zed", mcp_hash_source_hex(main_src));
+    ping_req = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"params\":{}}";
+    no_read_fs = McpFsBridge(
+        read_utf8: p -> #err("FORBIDDEN_READ:" ++ p),
+        exists: _p -> false,
+        write_bin: (_p, _bs) -> #err("FORBIDDEN_WRITE"),
+        stateless_stub: false,
+    );
+    (_, _, r_ping) = step_mcp_session_line_synced(ping_req, "/ws", no_read_fs, s0, h0);
+    if !str_contains(r_ping, "\"result\":{}") || str_contains(r_ping, "FORBIDDEN_READ") {
+        return 1;
+    };
+
+    // 2. `handle_mcp_patch_apply` feeds real parsed diagnostics into `repair_index: 0` (closed repair
+    //    replaces `%` with `mod` without needing explicit `edits`).
+    bad_src = "f(a: int, b: int) -> int = a % b;\n";
+    bh = mcp_hash_source_hex(bad_src);
+    rep_req = mk_tool_req(
+        10,
+        "patch_apply",
+        "{\"file\":\"fix.zed\",\"expect_hash\":"
+            ++ json_quote_str(bh)
+            ++ ",\"repair_index\":0,\"max_safety\":\"behavior_preserving\",\"edits\":[]}",
+    );
+    ps0 = mcp_patch_session_with_root("/ws");
+    files0 = Map().set("/ws/fix.zed", bad_src);
+    match handle_mcp_patch_apply(rep_req, ps0, files0) {
+        #err(_) -> {
+            return 2;
+        },
+        #ok((_, payload, files1)) -> {
+            fixed = files1.get("/ws/fix.zed") else #notFound -> @sentinel "";
+            if !str_contains(payload, "\"applied\":true")
+                || !str_contains(payload, "\"after_errors\":0")
+                || str_contains(fixed, "%")
+                || !str_contains(fixed, "a mod b") {
+                return 3;
+            };
+        },
+    };
+    0
+}
+
+/// Native test runner returning `0` on full pass under both normal and strict zero-leak runtime modes.
+main() -> int {
+    r1 = test_d24_external_edit_sync_and_preserve();
+    if r1 != 0 {
+        return 10 + r1;
+    };
+    r2 = test_d22_valid_yaml_configs();
+    if r2 != 0 {
+        return 20 + r2;
+    };
+    r3 = test_d22_valid_toml_configs();
+    if r3 != 0 {
+        return 30 + r3;
+    };
+    r4 = test_d23_ping_no_preload_and_repair_index();
+    if r4 != 0 {
+        return 40 + r4;
+    };
+    0
+}

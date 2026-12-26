@@ -1,11 +1,13 @@
 //! Pure streaming byte-level line & `Content-Length` LSP frame readers and lazy workspace document preloaders
 //! (`PortCaps = []`, zero `driver.workspace_loader` / `zir.rc_verify` dependencies).
 
+PortCaps = [];
+
 import diag.text_util.{diag_int_dec, str_trim};
 import syntax.format.text_util.{str_starts_with};
 import syntax.lexer.scanner.{bytes_text};
 import zedc.core.json_writer.{jw_begin_field_obj, jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
-import zedc.core.text.{eq_ascii_ci, parse_uint_dec, str_split_once, str_trim_end_crlf};
+import zedc.core.text.{eq_ascii_ci, parse_uint_dec, path_parent, str_split_once, str_trim_end_crlf};
 import zedc.lsp_commands.{LspServer, lsp_handle_message};
 import zedc.lsp_framing.{
     MAX_LSP_FRAME_BYTES,
@@ -13,10 +15,10 @@ import zedc.lsp_framing.{
     MAX_LSP_HEADER_LINES,
     is_valid_utf8_bytes,
 };
-import zedc.lsp_json_lex.{json_as_arr, json_as_str, json_get};
+import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
 import zedc.lsp_json_parse.{parse_json};
-import zedc.lsp_workspace.{file_uri_to_path};
-import zedc.mcp_patch_rpc.{confine_mcp_virtual_path};
+import zedc.lsp_workspace.{extract_import_module_paths, file_uri_to_path};
+import zedc.mcp_patch_rpc.{confine_mcp_virtual_path, mcp_hash_source_hex};
 import zedc.protocol_commands.{McpServerSession, mcp_server_session_put_file};
 import zedc_full.mcp_install_types.{McpFsBridge, mcp_fs_read};
 
@@ -24,7 +26,7 @@ import zedc_full.mcp_install_types.{McpFsBridge, mcp_fs_read};
 struct StdioStream { read_byte: () -> int, write_stdout: Utf8String -> (), flush_stdout: () -> () }
 
 /// ASCII newline and balanced-chunk constants.
-local FR_K = { #lf -> 10, #chunkSize -> 128 };
+local FR_K = { #lf -> 10, #chunkSize -> 128, #maxPreloadFiles -> 32 };
 
 /// Joins byte chunks in balanced `O(N log N)` order.
 local join_chunks_bal(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
@@ -194,91 +196,241 @@ read_stream_lsp_frame(read_byte: () -> int) -> #eof | #ok(Utf8String) | #err(Utf
     }
 }
 
-/// Loads confined virtual path [raw_path] into [sess] via [fs] only when absent from `sess.files`.
-local preload_one_mcp_file(
+/// Re-reads loaded session files on verifying filesystems (`!fs.stateless_stub`) and reloads any file whose
+/// disk BLAKE3 hash changed externally since the last read or write.
+local sync_existing_session_files(
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) = if fs.stateless_stub {
+    (sess, hashes, [])
+} else {
+    ks = sess.files.keys();
+    st = loop i {
+        initial .s = sess;
+        initial .h = hashes;
+        initial .dirty: [Utf8String] = [];
+        while i < ks.len;
+        p = ks[i];
+        match mcp_fs_read(fs, p) {
+            #err(_) -> {},
+            #ok(disk_src) -> {
+                dh = mcp_hash_source_hex(disk_src);
+                prev_h = h.get(p);
+                changed = match prev_h {
+                    #notFound -> (s.files.get(p) else #notFound -> @sentinel "") != disk_src,
+                    lh -> lh != dh,
+                };
+                if changed {
+                    s' = mcp_server_session_put_file(s, p, disk_src);
+                    h' = h.set(p, dh);
+                    dirty*.push(p);
+                } else if prev_h is #notFound {
+                    h' = h.set(p, dh);
+                };
+            },
+        };
+    };
+    (st.s, st.h, st.dirty)
+};
+
+/// Loads confined virtual path [raw_path] into [sess] via [fs] when absent, recording its disk hash.
+local sync_one_mcp_file(
     raw_path: Utf8String,
     root_opt: Utf8String | #none,
     fs: McpFsBridge,
     sess: McpServerSession,
-) -> McpServerSession {
+    hashes: Map(Utf8String, Utf8String),
+    dirty: [Utf8String],
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) {
     clean_p = if str_starts_with(raw_path, "file://") {
         file_uri_to_path(raw_path) else #none -> @sentinel raw_path
     } else { raw_path };
     match confine_mcp_virtual_path(root_opt, clean_p) {
-        #err(_) -> sess,
-        #ok(cf) -> if sess.files.contains(cf) { sess } else {
-            match mcp_fs_read(fs, cf) {
-                #ok(src) -> mcp_server_session_put_file(sess, cf, src),
-                #err(_) -> if root_opt is #none && raw_path != cf {
-                    match mcp_fs_read(fs, raw_path) {
-                        #ok(src) -> mcp_server_session_put_file(sess, cf, src),
-                        #err(_) -> sess,
-                    }
-                } else { sess },
+        #err(_) -> (sess, hashes, dirty),
+        #ok(cf) -> if sess.files.contains(cf) { (sess, hashes, dirty) } else {
+            rd = match mcp_fs_read(fs, cf) {
+                #ok(src) -> #ok(src),
+                #err(_) -> if root_opt is #none && raw_path != cf { mcp_fs_read(fs, raw_path) } else {
+                    #err("")
+                },
+            };
+            match rd {
+                #err(_) -> (sess, hashes, dirty),
+                #ok(src) -> (
+                    mcp_server_session_put_file(sess, cf, src),
+                    hashes.set(cf, mcp_hash_source_hex(src)),
+                    dirty.push(cf),
+                ),
             }
         },
     }
 }
 
-/// Lazily loads workspace `.zed` files referenced by MCP `tools/call` [req] from [fs] into [sess] without
-/// overwriting any in-session edits or overlays.
-preload_mcp_request_files(
+/// Loads `file` (when no transient `content` override) and `files` entries from `arguments` [aid].
+local sync_mcp_args_files(
+    doc: JsonDoc,
+    aid: int,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    s0: McpServerSession,
+    h0: Map(Utf8String, Utf8String),
+    d0: [Utf8String],
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) {
+    has_ov = match json_get(doc, aid, "content") {
+        #none -> false,
+        cid -> json_as_str(doc, cid) is not #none,
+    };
+    (sa, ha, da) = if !has_ov {
+        match json_get(doc, aid, "file") {
+            #none -> (s0, h0, d0),
+            fid -> match json_as_str(doc, fid) {
+                #none -> (s0, h0, d0),
+                f -> sync_one_mcp_file(f, root_opt, fs, s0, h0, d0),
+            },
+        }
+    } else { (s0, h0, d0) };
+    match json_get(doc, aid, "files") {
+        #none -> (sa, ha, da),
+        flid -> match json_as_arr(doc, flid) {
+            #none -> (sa, ha, da),
+            items -> {
+                st = loop i {
+                    initial .cur = sa;
+                    initial .ch = ha;
+                    initial .cd = da;
+                    while i < items.len;
+                    match json_as_str(doc, items[i]) {
+                        #none -> {},
+                        fp -> {
+                            (ns, nh, nd) = sync_one_mcp_file(fp, root_opt, fs, cur, ch, cd);
+                            cur' = ns;
+                            ch' = nh;
+                            cd' = nd;
+                        },
+                    };
+                };
+                (st.cur, st.ch, st.cd)
+            },
+        },
+    }
+}
+
+/// Synchronizes already-loaded session files with disk and lazily loads any new files referenced by an MCP
+/// `tools/call` [req], returning `(next_sess, next_hashes, newly_added_or_reloaded_paths)`.
+sync_mcp_request_files(
     req: Utf8String,
     root_opt: Utf8String | #none,
     fs: McpFsBridge,
     sess: McpServerSession,
-) -> McpServerSession = match parse_json(req) {
-    #err(_) -> sess,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String), [Utf8String]) = match parse_json(req) {
+    #err(_) -> (sess, hashes, []),
     #ok(doc) -> match json_get(doc, doc.root, "method") {
-        #none -> sess,
-        mid -> if (json_as_str(doc, mid) else #none -> @sentinel "") != "tools/call" { sess } else {
+        #none -> (sess, hashes, []),
+        mid -> if (json_as_str(doc, mid) else #none -> @sentinel "") != "tools/call" {
+            (sess, hashes, [])
+        } else {
+            (s0, h0, d0) = sync_existing_session_files(fs, sess, hashes);
             match json_get(doc, doc.root, "params") {
-                #none -> sess,
+                #none -> (s0, h0, d0),
                 pid -> {
                     tool = match json_get(doc, pid, "name") {
                         #none -> "",
                         nid -> json_as_str(doc, nid) else #none -> @sentinel "",
                     };
-                    s1 = match json_get(doc, pid, "arguments") {
-                        #none -> sess,
-                        aid -> {
-                            has_ov = match json_get(doc, aid, "content") {
-                                #none -> false,
-                                cid -> json_as_str(doc, cid) is not #none,
-                            };
-                            sa = if !has_ov {
-                                match json_get(doc, aid, "file") {
-                                    #none -> sess,
-                                    fid -> match json_as_str(doc, fid) {
-                                        #none -> sess,
-                                        f -> preload_one_mcp_file(f, root_opt, fs, sess),
-                                    },
-                                }
-                            } else { sess };
-                            match json_get(doc, aid, "files") {
-                                #none -> sa,
-                                flid -> match json_as_arr(doc, flid) {
-                                    #none -> sa,
-                                    items -> loop i {
-                                        initial .cur = sa;
-                                        while i < items.len;
-                                        cur' = match json_as_str(doc, items[i]) {
-                                            #none -> cur,
-                                            fp -> preload_one_mcp_file(fp, root_opt, fs, cur),
-                                        };
-                                    }.cur,
-                                },
-                            }
-                        },
+                    (s1, h1, d1) = match json_get(doc, pid, "arguments") {
+                        #none -> (s0, h0, d0),
+                        aid -> sync_mcp_args_files(doc, aid, root_opt, fs, s0, h0, d0),
                     };
                     if tool == "lsp_workspace_symbols" && s1.files.keys().len == 0 {
-                        preload_one_mcp_file("main.zed", root_opt, fs, s1)
-                    } else { s1 }
+                        sync_one_mcp_file("main.zed", root_opt, fs, s1, h1, d1)
+                    } else { (s1, h1, d1) }
                 },
             }
         },
     },
 };
+
+/// Loads the first readable confined sibling path from [cands] into [sess] and records its disk hash.
+local preload_sibling_candidates(
+    cands: [Utf8String],
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String)) {
+    st = loop j {
+        initial .cur = sess;
+        initial .ch = hashes;
+        initial .done = false;
+        while j < cands.len && !done;
+        match confine_mcp_virtual_path(root_opt, cands[j]) {
+            #err(_) -> {},
+            #ok(cf) -> if cur.files.contains(cf) {
+                done' = true;
+            } else {
+                match mcp_fs_read(fs, cf) {
+                    #ok(sib_src) -> {
+                        cur' = mcp_server_session_put_file(cur, cf, sib_src);
+                        ch' = ch.set(cf, mcp_hash_source_hex(sib_src));
+                        done' = true;
+                    },
+                    #err(_) -> {},
+                };
+            },
+        };
+    };
+    (st.cur, st.ch)
+}
+
+/// Lazily preloads confined direct imported `.zed` / `/lib.zed` siblings ONLY for newly added or reloaded
+/// files in [dirty] (never scanning unchanged files or `ping` requests).
+preload_imported_siblings_for(
+    dirty: [Utf8String],
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+    hashes: Map(Utf8String, Utf8String),
+) -> (McpServerSession, Map(Utf8String, Utf8String)) = if dirty.len == 0 { (sess, hashes) } else {
+    lim = min(dirty.len, FR_K[#maxPreloadFiles]);
+    st = loop i {
+        initial .cur = sess;
+        initial .ch = hashes;
+        while i < lim;
+        p = dirty[i];
+        src = cur.files.get(p) else #notFound -> @sentinel "";
+        rels = extract_import_module_paths(src);
+        par = path_parent(p);
+        sub = loop k {
+            initial .s = cur;
+            initial .h = ch;
+            while k < rels.len;
+            rel = rels[k];
+            c0: [Utf8String] = if par.byte_len > 0 {
+                [par ++ "/" ++ rel ++ ".zed", par ++ "/" ++ rel ++ "/lib.zed"]
+            } else { [] };
+            c1: [Utf8String] = match root_opt {
+                #none -> if par.byte_len == 0 { c0.push(rel ++ ".zed").push(rel ++ "/lib.zed") } else { c0 },
+                rt -> c0.push(rt ++ "/" ++ rel ++ ".zed").push(rt ++ "/" ++ rel ++ "/lib.zed"),
+            };
+            (ns, nh) = preload_sibling_candidates(c1, root_opt, fs, s, h);
+            s' = ns;
+            h' = nh;
+        };
+        cur' = sub.s;
+        ch' = sub.h;
+    };
+    (st.cur, st.ch)
+};
+
+/// Lazily loads workspace `.zed` files referenced by MCP `tools/call` [req] from [fs] into [sess].
+preload_mcp_request_files(
+    req: Utf8String,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+) -> McpServerSession = sync_mcp_request_files(req, root_opt, fs, sess, Map())[0];
 
 /// Lazily loads an unopened `file://` document referenced by LSP [body] via [fs] into [srv] without
 /// overwriting any open document buffer or unsaved `didChange` overlay.
