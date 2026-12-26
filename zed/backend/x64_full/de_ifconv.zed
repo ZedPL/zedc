@@ -1,0 +1,477 @@
+//! FTLC A1 `RareChains` guard and de-if-conversion (`branch_loaded_steps`, `branch_recurrent_selects`) for
+//! `zed/backend/x64_full/` (`PortCaps = []`).
+//!
+//! Guards CFG if-conversion against pointer-chasing load chains and loop-carried recurrences, and rewrites
+//! qualifying `IR_SELECT` instructions back into predicted branches while strictly preserving branchless
+//! `CMOV` under `@cryptosafe` / `#secret` (fail-closed).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import x64_v3_simd_ifconv_ext3.{v3_ifconv_count_val_uses};
+
+/// Thresholds, classification tags, and sentinels for x86-64 `RareChains` and de-if-conversion.
+X64_DE_IF_K = { #none -> -1, #max_splits -> 16, #max_phi_bits -> 58, #k_none -> 0, #k_ld -> 1, #k_rec -> 2 };
+
+/// Summary counts returned by `x64_de_ifconv_with_stats`.
+struct X64DeIfConvStats { loaded_steps: int, recurrent_selects: int, total: int, cryptosafe_skipped: bool }
+
+/// Precomputed `O(B + N)` loop, pointer-chasing load, and recurrence analysis for `RareChains` / de-ifconv.
+struct X64RareInfo {
+    in_loop: [int],
+    is_loop_phi: [int],
+    fwd_phi: [int],
+    bwd_phi: [int],
+    feeds_load: [int],
+    load_dep: [int],
+}
+
+local struct LoopSeed { in_lp: [int], is_lp: [int], pbit: [int], fwd: [int], bwd: [int], np: int }
+
+local struct IrB { ops: [int], tys: [int], a0: [int], a1: [int], a2: [int], imm: [int], sec: [int] }
+
+local ir_empty() -> IrB {
+    e: [int] = [];
+    IrB(ops: e, tys: e, a0: e, a1: e, a2: e, imm: e, sec: e)
+}
+
+local ir_p(a: IrB, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrB, int) = (
+    IrB(
+        ops: a.ops.push(op),
+        tys: a.tys.push(ty),
+        a0: a.a0.push(u0),
+        a1: a.a1.push(u1),
+        a2: a.a2.push(u2),
+        imm: a.imm.push(im),
+        sec: a.sec.push(sc),
+    ),
+    a.ops.len,
+);
+
+/// Returns `true` iff [fn] is `@cryptosafe` or carries any `#secret`-tainted SSA value (fail-closed).
+x64_is_secret_fn(fn: IrFunc) -> bool = fn.cryptosafe
+    || loop i {
+        initial .hit = false;
+        while i < fn.secret.len && !hit;
+        hit' = gi(fn.secret, i, 0) != 0;
+    }.hit;
+
+local is_load_op(op: int) -> bool = op == IR[#load_i64] || op == IR[#load_f64] || op == IR[#rodata_lut_load];
+
+local is_store_op(op: int) -> bool = op == IR[#store_i64] || op == IR[#store_f64];
+
+local is_pure_alu_op(op: int) -> bool = op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#shr];
+
+local or_mask(arr: [int], idx: int, m: int) -> [int] = if idx >= 0 && idx < arr.len && m != 0 {
+    si(arr, idx, bitOr(gi(arr, idx, 0), m))
+} else { arr };
+
+local prop_phi(dsts: [int], srcs: [int], arr: [int], ps: int, pl: int) -> [int] = loop k {
+    initial .m = arr;
+    while k < pl;
+    m' = or_mask(m, gi(dsts, ps + k, -1), gi(m, gi(srcs, ps + k, -1), 0));
+}.m;
+
+local blk_term_targets(fn: IrFunc, b: int) -> (int, int) {
+    ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+    op = gi(fn.ops, ti, -1);
+    if op == IR[#jmp] { (gi(fn.a0, ti, -1), -1) } else if op == IR[#br_if] {
+        (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1))
+    } else { (-1, -1) }
+}
+
+local mark_nat_loop(fn: IrFunc, in_lp: [int], hdr: int, latch: int) -> [int] {
+    mk = loop pass {
+        initial .m = si(fill_ints(fn.num_blocks, 0), latch, 1);
+        while pass < 2;
+        m' = loop {
+            initial k = latch - 1;
+            initial .cur = m;
+            while k >= hdr;
+            (s0, s1) = blk_term_targets(fn, k);
+            hit = s0 >= hdr && s0 <= latch && gi(cur, s0, 0) != 0
+                || s1 >= hdr && s1 <= latch && gi(cur, s1, 0) != 0;
+            (cur', k') = (if hit then si(cur, k, 1) else cur, k - 1);
+        }.cur;
+    }.m;
+    loop {
+        initial k = hdr;
+        initial .out = in_lp;
+        while k <= latch;
+        (out', k') = (if gi(mk, k, 0) != 0 then si(out, k, 1) else out, k + 1);
+    }.out
+}
+
+local apply_backedge(fn: IrFunc, ls: LoopSeed, b: int, tgt: int, ps: int, pl: int) -> LoopSeed {
+    if tgt < 0 || tgt > b { ls } else {
+        in_lp1 = mark_nat_loop(fn, ls.in_lp, tgt, b);
+        (st, ln) = (gi(fn.block_start, tgt, 0), gi(fn.block_len, tgt, 0));
+        ph = loop k {
+            initial .lp = ls.is_lp;
+            initial .pb = ls.pbit;
+            initial .fw = ls.fwd;
+            initial .np = ls.np;
+            initial .go = true;
+            while k < ln && go;
+            v = st + k;
+            if gi(fn.ops, v, -1) != IR[#block_param] {
+                go' = false;
+            } else {
+                lp' = si(lp, v, 1);
+                if gi(pb, v, -1) < 0 && np < X64_DE_IF_K[#max_phi_bits] {
+                    (pb', fw', np') = (si(pb, v, np), si(fw, v, shl(1, np)), np + 1);
+                };
+            };
+        };
+        bwd1 = loop k {
+            initial .bw = ls.bwd;
+            while k < pl;
+            bit = gi(ph.pb, gi(fn.phi_dsts, ps + k, -1), -1);
+            bw' = if bit >= 0 then or_mask(bw, gi(fn.phi_srcs, ps + k, -1), shl(1, bit)) else bw;
+        }.bw;
+        LoopSeed(in_lp: in_lp1, is_lp: ph.lp, pbit: ph.pb, fwd: ph.fw, bwd: bwd1, np: ph.np)
+    }
+}
+
+local seed_loops(fn: IrFunc) -> LoopSeed {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    z = fill_ints(n, 0);
+    ls0 = LoopSeed(in_lp: fill_ints(nb, 0), is_lp: z, pbit: fill_ints(n, -1), fwd: z, bwd: z, np: 0);
+    loop b {
+        initial .ls = ls0;
+        while b < nb;
+        ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+        op = gi(fn.ops, ti, -1);
+        if op == IR[#jmp] {
+            ls' = apply_backedge(fn, ls, b, gi(fn.a0, ti, -1), gi(fn.a1, ti, 0), gi(fn.a2, ti, 0));
+        } else if op == IR[#br_if] {
+            ls1 = apply_backedge(fn, ls, b, gi(fn.a1, ti, -1), 0, 0);
+            ls' = apply_backedge(fn, ls1, b, gi(fn.a2, ti, -1), 0, 0);
+        };
+    }.ls
+}
+
+/// Combined 2-pass forward propagation for `(fwd_phi, load_dep)`.
+local prop_fwd_all(fn: IrFunc, vblk: [int], f0: [int]) -> ([int], [int]) {
+    n = fn.ops.len;
+    res = loop pass {
+        initial .fp = f0;
+        initial .ld = fill_ints(n, 0);
+        while pass < 2;
+        st = loop i {
+            initial .f = fp;
+            initial .l = ld;
+            while i < n;
+            op = gi(fn.ops, i, -1);
+            (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+            if op == IR[#jmp] {
+                f' = if u0 > gi(vblk, i, 0) then prop_phi(fn.phi_dsts, fn.phi_srcs, f, u1, u2) else f;
+                l' = prop_phi(fn.phi_dsts, fn.phi_srcs, l, u1, u2);
+            } else if is_load_op(op) {
+                l' = si(l, i, 1);
+            } else if op == IR[#select] || is_pure_alu_op(op) || op == IR[#cmp] {
+                if op == IR[#select] {
+                    f' = or_mask(f, i, bitOr(gi(f, u1, 0), gi(f, u2, 0)));
+                } else if is_pure_alu_op(op) {
+                    m0 = if ir_uses_a0(op) then gi(f, u0, 0) else 0;
+                    m1 = if ir_uses_a1(op) then gi(f, u1, 0) else 0;
+                    f' = or_mask(f, i, bitOr(m0, m1));
+                };
+                lh = ir_uses_a0(op) && gi(l, u0, 0) != 0
+                    || ir_uses_a1(op) && gi(l, u1, 0) != 0
+                    || ir_uses_a2(op) && gi(l, u2, 0) != 0;
+                l' = if lh then si(l, i, 1) else l;
+            };
+        };
+        (fp', ld') = (st.f, st.l);
+    };
+    (res.fp, res.ld)
+}
+
+/// Combined 2-pass backward propagation for `(bwd_phi, feeds_load)`.
+local prop_bwd_all(fn: IrFunc, vblk: [int], is_lp: [int], bwd0: [int]) -> ([int], [int]) {
+    n = fn.ops.len;
+    fl0 = loop i {
+        initial .fl = fill_ints(n, 0);
+        while i < n;
+        op = gi(fn.ops, i, -1);
+        fl' = if op == IR[#load_i64] || op == IR[#load_f64] then or_mask(fl, gi(fn.a0, i, -1), 1) else fl;
+    }.fl;
+    res = loop pass {
+        initial .bp = bwd0;
+        initial .fl = fl0;
+        while pass < 2;
+        st = loop {
+            initial i = n - 1;
+            initial .b = bp;
+            initial .f = fl;
+            while i >= 0;
+            op = gi(fn.ops, i, -1);
+            (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+            if op == IR[#jmp] {
+                b' = if u0 > gi(vblk, i, 0) then prop_phi(fn.phi_srcs, fn.phi_dsts, b, u1, u2) else b;
+                f' = prop_phi(fn.phi_srcs, fn.phi_dsts, f, u1, u2);
+            } else {
+                mi = if gi(is_lp, i, 0) == 0 then gi(b, i, 0) else 0;
+                if mi != 0 {
+                    if op == IR[#select] {
+                        b' = or_mask(or_mask(b, u1, mi), u2, mi);
+                    } else if is_pure_alu_op(op) {
+                        b1 = if ir_uses_a0(op) then or_mask(b, u0, mi) else b;
+                        b' = if ir_uses_a1(op) then or_mask(b1, u1, mi) else b1;
+                    };
+                };
+                if gi(f, i, 0) != 0 {
+                    if op == IR[#select] {
+                        f' = or_mask(or_mask(f, u1, 1), u2, 1);
+                    } else if (op == IR[#add] || op == IR[#sub]) && gi(fn.ops, u1, -1) == IR[#const_i64] {
+                        f' = or_mask(f, u0, 1);
+                    } else if op == IR[#add] && gi(fn.ops, u0, -1) == IR[#const_i64] {
+                        f' = or_mask(f, u1, 1);
+                    };
+                };
+            };
+            i' = i - 1;
+        };
+        (bp', fl') = (st.b, st.f);
+    };
+    (res.bp, res.fl)
+}
+
+/// Computes `O(B + N)` loop, pointer-chasing load, and recurrence metadata for [fn].
+x64_analyze_rare_chains(fn: IrFunc, vblk: [int]) -> X64RareInfo {
+    ls = seed_loops(fn);
+    (fwd_phi, load_dep) = prop_fwd_all(fn, vblk, ls.fwd);
+    (bwd_phi, feeds_load) = prop_bwd_all(fn, vblk, ls.is_lp, ls.bwd);
+    X64RareInfo(in_loop: ls.in_lp, is_loop_phi: ls.is_lp, fwd_phi:, bwd_phi:, feeds_load:, load_dep:)
+}
+
+local cmp_phi_mask(fn: IrFunc, fwd: [int], c: int) -> int = if gi(fn.ops, c, -1) == IR[#cmp] {
+    bitOr(gi(fwd, gi(fn.a0, c, -1), 0), gi(fwd, gi(fn.a1, c, -1), 0))
+} else { gi(fwd, c, 0) };
+
+local classify_core(fn: IrFunc, ri: X64RareInfo, b: int, c: int, dst: int, tv: int, fv: int) -> int {
+    in_lp = gi(ri.in_loop, b, 0) != 0;
+    (tl, el) = (is_load_op(gi(fn.ops, tv, -1)), is_load_op(gi(fn.ops, fv, -1)));
+    loaded = tl && el
+        || gi(ri.feeds_load, dst, 0) != 0
+        || in_lp && gi(ri.load_dep, c, 0) != 0 && (tl || el || gi(ri.bwd_phi, dst, 0) != 0);
+    if loaded { X64_DE_IF_K[#k_ld] } else {
+        in_m = bitOr(gi(ri.fwd_phi, tv, 0), bitOr(gi(ri.fwd_phi, fv, 0), cmp_phi_mask(fn, ri.fwd_phi, c)));
+        if in_lp && bitAnd(in_m, gi(ri.bwd_phi, dst, 0)) != 0 { X64_DE_IF_K[#k_rec] } else {
+            X64_DE_IF_K[#k_none]
+        }
+    }
+}
+
+/// FTLC A1 `RareChains` guard for x86-64 `if_convert`: returns `true` to reject `CMOV` on pointer-chasing or
+/// loop-carried recurrent diamonds. ALWAYS returns `false` on `@cryptosafe` / `#secret` functions.
+x64_rare_chains_reject(
+    fn: IrFunc,
+    vblk: [int],
+    b: int,
+    cmp_v: int,
+    nt: int,
+    tx: (int, int, int),
+    ty: (int, int, int),
+) -> bool = if x64_is_secret_fn(fn) { false } else {
+    ri = x64_analyze_rare_chains(fn, vblk);
+    classify_core(fn, ri, b, cmp_v, tx[0], tx[1], tx[2]) != X64_DE_IF_K[#k_none]
+        || nt >= 2 && classify_core(fn, ri, b, cmp_v, ty[0], ty[1], ty[2]) != X64_DE_IF_K[#k_none]
+};
+
+/// Classifies `IR_SELECT` at [sel_i] as `#k_ld`, `#k_rec`, or `#k_none`.
+x64_classify_select(fn: IrFunc, ri: X64RareInfo, b: int, sel_i: int) -> int = classify_core(
+    fn,
+    ri,
+    b,
+    gi(fn.a0, sel_i, -1),
+    sel_i,
+    gi(fn.a1, sel_i, -1),
+    gi(fn.a2, sel_i, -1),
+);
+
+local can_sink_to_arm(fn: IrFunc, uses: [int], bs: int, sel_i: int, u: int, cond: int) -> bool {
+    if u < bs || u >= sel_i || u == cond || gi(uses, u, 0) != 1 { false } else {
+        op = gi(fn.ops, u, -1);
+        chk = is_checked_int_op(op) && gi(fn.imm, u, 0) == BI_RELOC[#ir_int_checked];
+        if !chk && (op == IR[#const_i64] || is_pure_alu_op(op)) { true } else if op == IR[#load_i64]
+            || op == IR[#load_f64] {
+            loop {
+                initial k = u + 1;
+                initial .ok = true;
+                while k < sel_i && ok;
+                kop = gi(fn.ops, k, -1);
+                (ok', k') = (ok && !(is_store_op(kop) || ir_is_call(kop) || kop == IR[#wipe]), k + 1);
+            }.ok
+        } else { false }
+    }
+}
+
+local copy_one_inst(fn: IrFunc, o0: IrB, m0: [int], k: int, tb: int) -> (IrB, int) {
+    rb = (b: int) -> if b > tb then b + 3 else b;
+    op = gi(fn.ops, k, 0);
+    (u0, u1, u2) = (gi(fn.a0, k, 0), gi(fn.a1, k, 0), gi(fn.a2, k, 0));
+    r0 = if op == IR[#jmp] then rb(u0) else if ir_uses_a0(op) then gi(m0, u0, u0) else u0;
+    r1 = if op == IR[#br_if] then rb(u1) else if ir_uses_a1(op) then gi(m0, u1, u1) else u1;
+    r2 = if op == IR[#br_if] then rb(u2) else if ir_uses_a2(op) then gi(m0, u2, u2) else u2;
+    ir_p(o0, op, gi(fn.types, k, 0), r0, r1, r2, gi(fn.imm, k, 0), gi(fn.secret, k, 0))
+}
+
+local copy_slice_skip(fn: IrFunc, o0: IrB, m0: [int], lo: int, hi: int, tb: int, sk1: int, sk2: int) -> (
+    IrB,
+    [int],
+) {
+    st = loop {
+        initial k = lo;
+        initial .co = o0;
+        initial .cm = m0;
+        while k < hi;
+        if k != sk1 && k != sk2 {
+            (co', id) = copy_one_inst(fn, co, cm, k, tb);
+            cm' = si(cm, k, id);
+        };
+        k' = k + 1;
+    };
+    (st.co, st.cm)
+}
+
+local blk_starts(bl: [int]) -> [int] = loop b {
+    initial .out: [int] = [];
+    initial .c = 0;
+    while b < bl.len;
+    out*.push(c);
+    c' = c + gi(bl, b, 0);
+}.out;
+
+local split_select_diamond(fn: IrFunc, uses: [int], tb: int, sel_i: int) -> IrFunc {
+    (n, nb, orig_pd) = (fn.ops.len, fn.num_blocks, fn.phi_dsts.len);
+    (bs_tb, cond, tv, fv) = (
+        gi(fn.block_start, tb, 0),
+        gi(fn.a0, sel_i, 0),
+        gi(fn.a1, sel_i, 0),
+        gi(fn.a2, sel_i, 0),
+    );
+    sk_t = if can_sink_to_arm(fn, uses, bs_tb, sel_i, tv, cond) then tv else -1;
+    sk_f = if can_sink_to_arm(fn, uses, bs_tb, sel_i, fv, cond) then fv else -1;
+    st = loop b {
+        initial .o = ir_empty();
+        initial .nbl: [int] = [];
+        initial .o2n = fill_ints(n, -1);
+        initial .bp_id = -1;
+        initial .ntv = -1;
+        initial .nfv = -1;
+        while b < nb;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        if b != tb {
+            st0 = o.ops.len;
+            (o1, m1) = copy_slice_skip(fn, o, o2n, bs, bs + bl, tb, -1, -1);
+            (o', o2n') = (o1, m1);
+            nbl*.push(o1.ops.len - st0);
+        } else {
+            pre_st = o.ops.len;
+            (p0, pm) = copy_slice_skip(fn, o, o2n, bs, sel_i, tb, sk_t, sk_f);
+            (p1, _) = ir_p(p0, IR[#br_if], TY[#i64], gi(pm, cond, cond), tb + 1, tb + 2, 0, 0);
+            t_st = p1.ops.len;
+            (t1, tv_n) = if sk_t >= 0 then copy_one_inst(fn, p1, pm, sk_t, tb) else (p1, gi(pm, tv, tv));
+            (t2, _) = ir_p(t1, IR[#jmp], TY[#i64], tb + 3, orig_pd, 1, 0, 0);
+            e_st = t2.ops.len;
+            (e1, fv_n) = if sk_f >= 0 then copy_one_inst(fn, t2, pm, sk_f, tb) else (t2, gi(pm, fv, fv));
+            (e2, _) = ir_p(e1, IR[#jmp], TY[#i64], tb + 3, orig_pd + 1, 1, 0, 0);
+            j_st = e2.ops.len;
+            (j0, bp) = ir_p(e2, IR[#block_param], gi(fn.types, sel_i, TY[#i64]), 0, 0, 0, 0, 0);
+            (j1, jm) = copy_slice_skip(fn, j0, si(pm, sel_i, bp), sel_i + 1, bs + bl, tb, -1, -1);
+            (o', o2n', bp_id', ntv', nfv') = (j1, jm, bp, tv_n, fv_n);
+            nbl' = nbl.push(t_st - pre_st).push(e_st - t_st).push(j_st - e_st).push(j1.ops.len - j_st);
+        };
+    };
+    fn with {
+        num_blocks = st.nbl.len,
+        block_start = blk_starts(st.nbl),
+        block_len = st.nbl,
+        ops = st.o.ops,
+        types = st.o.tys,
+        a0 = st.o.a0,
+        a1 = st.o.a1,
+        a2 = st.o.a2,
+        imm = st.o.imm,
+        secret = st.o.sec,
+        call_args = for v in fn.call_args { gi(st.o2n, v, -1) },
+        phi_dsts = for v in fn.phi_dsts { gi(st.o2n, v, -1) }.push(st.bp_id).push(st.bp_id),
+        phi_srcs = for v in fn.phi_srcs { gi(st.o2n, v, -1) }.push(st.ntv).push(st.nfv),
+    }
+}
+
+local de_ifconv_run(fn: IrFunc, allow_ld: bool, allow_rc: bool) -> (IrFunc, X64DeIfConvStats) {
+    if x64_is_secret_fn(fn) {
+        (fn, X64DeIfConvStats(loaded_steps: 0, recurrent_selects: 0, total: 0, cryptosafe_skipped: true))
+    } else {
+        st = loop {
+            initial .cur = fn;
+            initial .n_ld = 0;
+            initial .n_rc = 0;
+            initial .go = true;
+            while go && n_ld + n_rc < X64_DE_IF_K[#max_splits];
+            match ir_build_block_map(cur) {
+                #invalidIr -> {
+                    go' = false;
+                },
+                vblk -> {
+                    ri = x64_analyze_rare_chains(cur, vblk);
+                    hit = loop i {
+                        initial .idx = -1;
+                        initial .knd = X64_DE_IF_K[#k_none];
+                        while i < cur.ops.len && idx < 0;
+                        if gi(cur.ops, i, -1) == IR[#select] && gi(cur.a1, i, -1) != gi(cur.a2, i, -2) {
+                            k = x64_classify_select(cur, ri, gi(vblk, i, 0), i);
+                            if k == X64_DE_IF_K[#k_ld] && allow_ld || k == X64_DE_IF_K[#k_rec] && allow_rc {
+                                (idx', knd') = (i, k);
+                            };
+                        };
+                    };
+                    if hit.idx < 0 {
+                        go' = false;
+                    } else {
+                        cand = split_select_diamond(
+                            cur,
+                            v3_ifconv_count_val_uses(cur),
+                            gi(vblk, hit.idx, 0),
+                            hit.idx,
+                        );
+                        if ir_validate(cand) is [int] {
+                            is_ld = hit.knd == X64_DE_IF_K[#k_ld];
+                            (cur', n_ld', n_rc') = (
+                                cand,
+                                n_ld + (if is_ld then 1 else 0),
+                                n_rc + (if is_ld then 0 else 1),
+                            );
+                        } else {
+                            go' = false;
+                        };
+                    };
+                },
+            };
+        };
+        (
+            st.cur,
+            X64DeIfConvStats(
+                loaded_steps: st.n_ld,
+                recurrent_selects: st.n_rc,
+                total: st.n_ld + st.n_rc,
+                cryptosafe_skipped: false,
+            ),
+        )
+    }
+}
+
+/// Runs `branch_loaded_steps`, `branch_recurrent_selects`, or both (fail-closed under `@cryptosafe`).
+x64_branch_loaded_steps(fn: IrFunc) -> IrFunc = de_ifconv_run(fn, true, false)[0];
+
+x64_branch_recurrent_selects(fn: IrFunc) -> IrFunc = de_ifconv_run(fn, false, true)[0];
+
+x64_de_ifconv_with_stats(fn: IrFunc) -> (IrFunc, X64DeIfConvStats) = de_ifconv_run(fn, true, true);
+
+de_ifconv_x64(fn: IrFunc) -> IrFunc = de_ifconv_run(fn, true, true)[0];
