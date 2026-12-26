@@ -1,0 +1,276 @@
+//! Static-argument predicates, type coercion, scalar constant evaluation, and direct call emission
+//! (`PortCaps = []`) for `stage1_driver.lower_mix_const` and `stage1_driver.lower_mix`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner};
+import ir.{IR_CALL, IR_RODATA_ADDR, TY_F64, TY_I64};
+import syntax.ast.{AstArena};
+import syntax.ast.ids.{DeclId, ExprId};
+import stage1_driver.const_eval.{eval_const_expr, eval_str_const_expr, is_str_const_expr};
+import stage1_driver.const_map.{eval_f64_const_expr, is_f64_const_expr};
+import stage1_driver.ir_build as ib;
+import stage1_driver.ir_build_ext.{irb_sym_addr_pc32};
+import stage1_driver.lower_box as lb;
+import stage1_driver.lower_call_typecheck as lct;
+import stage1_driver.lower_expr_fast_ext.{sig_uses_tuple2_ret_word};
+import stage1_driver.lower_float_ieee.{emit_float_const_txt_val};
+import stage1_driver.lower_frames as lf;
+import stage1_driver.lower_mix_static_pred as msp;
+import stage1_driver.lower_ret.{emit_mark_pair_fields};
+import stage1_driver.lower_union.{s1_struct_same_order};
+import stage1_driver.rc_lower.{emit_mark_word_ty};
+import stage1_driver.rodata.{RodataPool, rodata_intern_str};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_check, err_lower};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type LV = lf.LowerVal;
+
+local type EvRes = (MixEv, LV) | CompileErr;
+
+/// Threaded SSA emission, integer constant map, and rodata pool state during `mix` static evaluation.
+struct MixEv { em: lf.Emit, cs: Map(int, int), rd: RodataPool }
+
+/// Unwraps `#annotated` declaration wrappers around [did].
+mix_unwrap_did(a: AstArena, did: DeclId) -> DeclId = msp.mix_unwrap_did(a, did);
+
+/// Returns `true` iff every expression in [es] is a static `mix` argument within recursion budget [d].
+mix_is_static_eids(
+    a: AstArena,
+    it: Sym,
+    me: ModuleEnv,
+    pe: Set(Str),
+    es: [ExprId],
+    d: int,
+) -> bool = msp.mix_is_static_eids(a, it, me, pe, es, d);
+
+/// Returns `true` iff [eid] is a compile-time static argument evaluable by `lower_mix_const`.
+mix_is_static_arg(
+    a: AstArena,
+    it: Sym,
+    me: ModuleEnv,
+    pe: Set(Str),
+    eid: ExprId,
+    d: int,
+) -> bool = msp.mix_is_static_arg(a, it, me, pe, eid, d);
+
+/// Coerces [lv] to [wt] while keeping scalarized `#agg` representation for same-order `#struct` values.
+mix_coerce_val(me: ModuleEnv, em: lf.Emit, lv: LV, wt: S1Type) -> (lf.Emit, LV) | CompileErr = if wt is #any {
+    (em, lv)
+} else {
+    match (lv, wt) {
+        (#agg(ag), #struct(wsn)) -> match ag.ty {
+            #struct(gsn) -> if s1_struct_same_order(me, gsn, wsn) { (em, #agg(ag with { ty = wt })) } else {
+                lb.coerce_val_to_type(me, em, lv, wt)
+            },
+            _ -> lb.coerce_val_to_type(me, em, lv, wt),
+        },
+        _ -> lb.coerce_val_to_type(me, em, lv, wt),
+    }
+};
+
+local marshal_mix_args(me: ModuleEnv, em0: lf.Emit, sig: FnSig, avs: [LV]) -> (lf.Emit, [int]) | CompileErr {
+    m = loop k {
+        initial .cur = em0;
+        initial .flat: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < avs.len && err is #none;
+        pty = if k < sig.param_types.len then sig.param_types[k] else #any;
+        sl = match pty {
+            #struct(sn) -> lb.lookup_struct_layout(me, sn),
+            _ -> lb.lookup_struct_layout(me, ""),
+        };
+        (cur', flat', err') = if s1_type_is_tagged(pty) {
+            match lb.coerce_val_to_type(me, cur, avs[k], pty) {
+                #err(e) -> (cur, flat, #err(e)),
+                (e1, #tagged(tv, pv, _)) -> (e1, flat.push(tv).push(pv), err),
+                _ -> (cur, flat, err_lower("mix call tagged arg coercion error")),
+            }
+        } else if sl.name != "" && lb.s1_struct_is_scalarized(sl) {
+            match lb.coerce_val_to_type(me, cur, avs[k], pty) {
+                #err(e) -> (cur, flat, #err(e)),
+                (e1, #agg(ag)) -> (e1, flat ++ ag.slots, err),
+                _ -> (cur, flat, err_lower("mix call scalar struct coercion error")),
+            }
+        } else {
+            match lb.coerce_and_box_word(me, cur, avs[k], pty) {
+                #err(e) -> (cur, flat, #err(e)),
+                (e1, wv) -> (e1, flat.push(wv), err),
+            }
+        };
+    };
+    match m.err { #err(e) -> #err(e), #none -> (m.cur, m.flat) }
+}
+
+local emit_mix_struct_call(
+    me: ModuleEnv,
+    em0: lf.Emit,
+    sig: FnSig,
+    flat: [int],
+    im: int,
+    sn: Str,
+    rt: S1Type,
+) -> (lf.Emit, LV) {
+    sl = lb.lookup_struct_layout(me, sn);
+    if lb.s1_struct_is_scalarized(sl) && sl.fields.len == 2 {
+        (b1, lo, hi) = ib.irb_emit_call_word_imm(em0.b, sig.sym_idx, flat, im);
+        em1 = lf.Emit(b: emit_mark_pair_fields(me, b1, sl, lo, hi), exts: em0.exts);
+        (em1, #agg(lb.make_scalar_struct_agg(sl, [lo, hi])))
+    } else {
+        (b1, cs, cl) = ib.irb_push_call_args(em0.b, flat);
+        (b2, cid) = ib.irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, cs, cl, im, 0);
+        em1 = lf.Emit(b: b2, exts: em0.exts);
+        if !lb.s1_struct_is_scalarized(sl) { (em1, #boxed(cid, rt)) } else if sl.fields.len >= 3 {
+            lb.unbox_word_to_val(me, em1, cid, rt)
+        } else { (em1, #agg(lb.make_scalar_struct_agg(sl, if sl.fields.len == 0 then [] else [cid]))) }
+    }
+}
+
+/// Emits a direct low-ZIR call to non-inlineable pure function or constant getter [sig] with [avs].
+emit_mix_direct_call(ro: lf.LowerRo, ev: MixEv, sig: FnSig, avs: [LV]) -> EvRes {
+    me = ro.mod_env;
+    match marshal_mix_args(me, ev.em, sig, avs) {
+        #err(e) -> #err(e),
+        (em0, flat) -> {
+            (rt, im) = (sig.ret_type, lct.cs_call_imm_for_sig(me, ro.is_cryptosafe, sig));
+            if s1_type_is_tagged(rt) {
+                (b1, lo, hi) = ib.irb_emit_call_word_imm(em0.b, sig.sym_idx, flat, im);
+                (ev with { em = lf.Emit(b: b1, exts: em0.exts) }, #tagged(lo, hi, rt))
+            } else {
+                match rt {
+                    #struct(sn) -> {
+                        (em1, rv) = emit_mix_struct_call(me, em0, sig, flat, im, sn, rt);
+                        (ev with { em = em1 }, rv)
+                    },
+                    #tuple(ts) -> if ts.len == 2
+                        && sig.unit_idx == ro.unit_idx
+                        && sig_uses_tuple2_ret_word(ro.arena, ro.it, me, sig) {
+                        (b1, lo, hi) = ib.irb_emit_call_word_imm(em0.b, sig.sym_idx, flat, im);
+                        b2 = emit_mark_word_ty(me, emit_mark_word_ty(me, b1, lo, ts[0]), hi, ts[1]);
+                        ag = lf.AggVal(
+                            fields: Map(),
+                            field_types: Map(),
+                            slot_names: ["", ""],
+                            slots: [lo, hi],
+                            slot_types: ts,
+                            ty: rt,
+                        );
+                        (ev with { em = lf.Emit(b: b2, exts: em0.exts) }, #agg(ag))
+                    } else {
+                        (b1, cs, cl) = ib.irb_push_call_args(em0.b, flat);
+                        (b2, cid) = ib.irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, cs, cl, im, 0);
+                        lv = if ts.len == 0 then #val(cid, #unit) else #boxed(cid, rt);
+                        (ev with { em = lf.Emit(b: b2, exts: em0.exts) }, lv)
+                    },
+                    _ -> {
+                        (b1, cs, cl) = ib.irb_push_call_args(em0.b, flat);
+                        (b2, cid) = ib.irb_emit(
+                            b1,
+                            IR_CALL,
+                            if rt is #f64 then TY_F64 else TY_I64,
+                            sig.sym_idx,
+                            cs,
+                            cl,
+                            im,
+                            0,
+                        );
+                        lv = match rt {
+                            #record(_, _) -> #boxed(cid, rt),
+                            #array(et) -> #arr(cid, et, -1),
+                            _ -> #val(cid, rt),
+                        };
+                        (ev with { em = lf.Emit(b: b2, exts: em0.exts) }, lv)
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Evaluates scalar `f64`, `Utf8String`, or `int` compile-time expression [eid] into SSA constants.
+eval_mix_scalar(ro: lf.LowerRo, ev: MixEv, eid: ExprId) -> EvRes {
+    me = ro.mod_env;
+    if is_f64_const_expr(ro.arena, ro.it, me.f64_consts, eid) {
+        match eval_f64_const_expr(ro.arena, ro.it, me.f64_consts, eid) {
+            #err(e) -> #err(e),
+            ftxt -> match emit_float_const_txt_val(ev.em.b, ftxt) {
+                #badFloat -> err_check("E_MIX_STATIC: malformed float static argument to `mix`"),
+                (b1, lv) -> (ev with { em = ev.em with { b = b1 } }, lv),
+            },
+        }
+    } else if is_str_const_expr(ro.arena, ro.it, me.str_consts, eid) {
+        match eval_str_const_expr(ro.arena, ro.it, me.str_consts, eid) {
+            #err(e) -> #err(e),
+            sv -> {
+                (rd1, roff) = rodata_intern_str(ev.rd, sv);
+                (b1, v) = ib.irb_emit(ev.em.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
+                (ev with { em = ev.em with { b = b1 }, rd = rd1 }, #val(v, #str))
+            },
+        }
+    } else {
+        match eval_const_expr(ro.arena, ro.it, me.consts, eid) {
+            #err(e) -> #err(e),
+            iv -> {
+                (b1, v) = ib.irb_const_i64(ev.em.b, iv);
+                (ev with { em = ev.em with { b = b1 }, cs = ev.cs.set(v, iv) }, #val(v, #int))
+            },
+        }
+    }
+}
+
+/// Evaluates scalar module constant [nm] (`int`, `Utf8String`, or `f64`) into SSA constants.
+eval_mix_const_name(me: ModuleEnv, ev: MixEv, nm: Str) -> EvRes = if me.consts.contains(nm) {
+    iv = me.consts.get(nm);
+    (b1, v) = ib.irb_const_i64(ev.em.b, iv);
+    (ev with { em = ev.em with { b = b1 }, cs = ev.cs.set(v, iv) }, #val(v, #int))
+} else if me.str_consts.contains(nm) {
+    (rd1, roff) = rodata_intern_str(ev.rd, me.str_consts.get(nm));
+    (b1, v) = ib.irb_emit(ev.em.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
+    (ev with { em = ev.em with { b = b1 }, rd = rd1 }, #val(v, #str))
+} else {
+    match emit_float_const_txt_val(ev.em.b, me.f64_consts.get(nm)) {
+        #badFloat -> err_check("E_MIX_STATIC: malformed float constant `" ++ nm ++ "`"),
+        (b1, lv) -> (ev with { em = ev.em with { b = b1 } }, lv),
+    }
+};
+
+/// Evaluates top-level function value [nm] into a zero-capture closure pair, or fails closed.
+eval_mix_fnref_name(me: ModuleEnv, ev: MixEv, nm: Str) -> EvRes = if me.fn_by_name.contains(nm) {
+    fi = me.fn_by_name.get(nm);
+    si = me.fnref_syms.get(fi) else #notFound -> @sentinel -1;
+    if fi < 0 || fi >= me.fns.len || si < 0 {
+        err_check("E_MIX_STATIC: unresolved function value `" ++ nm ++ "`")
+    } else {
+        fsig = me.fns[fi];
+        (b1, cp) = irb_sym_addr_pc32(ev.em.b, si);
+        (b2, z0) = ib.irb_const_i64(b1, 0);
+        (e1, clo) = lb.emit_rt_call(me.fns.len, lf.Emit(b: b2, exts: ev.em.exts), "s1_box_pair", [cp, z0]);
+        (ev with { em = e1 }, #val(clo, #fn(fsig.param_types, fsig.ret_type)))
+    }
+} else { err_check("E_MIX_STATIC: unresolved static `mix` identifier `" ++ nm ++ "`") };
+
+/// Finds the default initializer `ExprId` for field [fnm] on `#struct` declaration [did], or `-1`.
+mix_find_struct_default_expr(
+    a: AstArena,
+    it: Sym,
+    did: DeclId,
+    fnm: Str,
+) -> ExprId = msp.mix_find_struct_default_expr(a, it, did, fnm);
+
+/// Emits a struct field's fallback default atom pair or zero word when no default function is present.
+mix_emit_fallback_default_word(me: ModuleEnv, ev: MixEv, sl: StructLayout, k: int) -> (MixEv, int) {
+    da = if k < sl.default_atoms.len then sl.default_atoms[k] else "";
+    if da != "" {
+        (b1, tv) = ib.irb_const_i64(ev.em.b, atom_tag_id(da));
+        (b2, zv) = ib.irb_const_i64(b1, 0);
+        (ep, pw) = lb.emit_rt_call(me.fns.len, lf.Emit(b: b2, exts: ev.em.exts), "s1_box_pair", [tv, zv]);
+        (ev with { em = ep }, pw)
+    } else {
+        (bz, zv) = ib.irb_const_i64(ev.em.b, 0);
+        (ev with { em = ev.em with { b = bz }, cs = ev.cs.set(zv, 0) }, zv)
+    }
+}

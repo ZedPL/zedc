@@ -1,0 +1,437 @@
+//! Compile-time static argument evaluator (`PortCaps = []`) for `stage1_driver.lower_mix`, specializing
+//! constant structs, `const_fns`, pure function calls, tuples, arrays, records, tagged atoms, and fnrefs.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.expr_ops.{CallArg, RecordField};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.call_arg_reorder.{plan_call_arg_slots};
+import stage1_driver.ir_build as ib;
+import stage1_driver.lower_agg.{emit_atom_ctor, finish_array_lit, finish_tuple_lit_em};
+import stage1_driver.lower_box as lb;
+import stage1_driver.lower_call_typecheck as lct;
+import stage1_driver.lower_frames as lf;
+import stage1_driver.lower_guard.{lookup_ctor_struct_idx};
+import stage1_driver.lower_mix_const_aux as mca;
+import stage1_driver.lower_mix_sig as ms;
+import stage1_driver.record_canon.{canon_record_slots};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_check};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type LV = lf.LowerVal;
+
+local type EvRes = (mca.MixEv, LV) | CompileErr;
+
+local MIX_EVAL_DEPTH = 16;
+
+local struct MixFnArgs { ev: mca.MixEv, out: [LV], pe: Map(Str, LV), pset: Set(Str) }
+
+local rs(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Returns `true` iff every static argument in [es] is evaluable at compile time within the default budget.
+mix_are_static_args(a: AstArena, it: Sym, me: ModuleEnv, es: [ExprId]) -> bool = mca.mix_is_static_eids(
+    a,
+    it,
+    me,
+    Set(),
+    es,
+    MIX_EVAL_DEPTH,
+);
+
+/// Resolves static identifier [nm] against [pe], scalar consts, `const_fns`, and top-level `fn_by_name`.
+local eval_mix_name(ro: lf.LowerRo, ev: mca.MixEv, pe: Map(Str, LV), nm: Str, d: int) -> EvRes {
+    me = ro.mod_env;
+    match pe.get(nm) {
+        #notFound -> if me.consts.contains(nm) || me.str_consts.contains(nm) || me.f64_consts.contains(nm) {
+            mca.eval_mix_const_name(me, ev, nm)
+        } else if me.const_fns.contains(nm) {
+            cf = me.const_fns.get(nm);
+            if cf < 0 || cf >= me.fns.len { err_check("E_MIX_STATIC: unresolved `" ++ nm ++ "`") } else {
+                csig = me.fns[cf];
+                beid = if csig.unit_idx == ro.unit_idx {
+                    match arena_decl(ro.arena, mca.mix_unwrap_did(ro.arena, csig.decl_id)) {
+                        #bind(db) -> db.value,
+                        _ -> -1,
+                    }
+                } else { -1 };
+                if beid >= 0 && d > 1 && mca.mix_is_static_arg(ro.arena, ro.it, me, Set(), beid, d - 1) {
+                    eval_mix_expr(ro, ev, Map(), beid, d - 1)
+                } else { mca.emit_mix_direct_call(ro, ev, csig, []) }
+            }
+        } else { mca.eval_mix_fnref_name(me, ev, nm) },
+        lv -> (ev, lv),
+    }
+}
+
+local eval_mix_cargs(ro: lf.LowerRo, ev0: mca.MixEv, pe: Map(Str, LV), args: [CallArg], d: int) -> (
+    mca.MixEv,
+    [LV],
+)
+    | CompileErr {
+    st = loop k {
+        initial .ev = ev0;
+        initial .vs: [LV] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < args.len && err is #none;
+        step: EvRes = match args[k].value {
+            #none -> match args[k].label {
+                #none -> err_check("E_MIX_STATIC: unsupported rest arg"),
+                ls -> eval_mix_name(ro, ev, pe, rs(ro.it, ls), d),
+            },
+            ve -> eval_mix_expr(ro, ev, pe, ve, d),
+        };
+        (ev', vs', err') = match step { #err(e) -> (ev, vs, #err(e)), (e1, lv) -> (e1, vs.push(lv), err) };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.ev, st.vs) }
+}
+
+local eval_struct_def_word(ro: lf.LowerRo, ev: mca.MixEv, sl: StructLayout, k: int, d: int) -> (
+    mca.MixEv,
+    int,
+)
+    | CompileErr {
+    (me, fnm) = (ro.mod_env, sl.fields[k]);
+    (dfn, wft) = (
+        if k < sl.default_fns.len then sl.default_fns[k] else -1,
+        if k < sl.field_types.len then sl.field_types[k] else #any,
+    );
+    if dfn >= 0 && dfn < me.fns.len {
+        dsig = me.fns[dfn];
+        de = if dsig.unit_idx == ro.unit_idx {
+            mca.mix_find_struct_default_expr(ro.arena, ro.it, dsig.decl_id, fnm)
+        } else { -1 };
+        dres = if de >= 0 && d > 1 && mca.mix_is_static_arg(ro.arena, ro.it, me, Set(), de, d - 1) {
+            eval_mix_expr(ro, ev, Map(), de, d - 1)
+        } else { mca.emit_mix_direct_call(ro, ev, dsig, []) };
+        match dres {
+            #err(e) -> #err(e),
+            (ev2, dlv) -> match lb.coerce_and_box_word(me, ev2.em, dlv, wft) {
+                #err(e) -> #err(e),
+                (e3, wv) -> (ev2 with { em = e3 }, wv),
+            },
+        }
+    } else { mca.mix_emit_fallback_default_word(me, ev, sl, k) }
+}
+
+/// Evaluates a constant struct constructor `S(args...)` directly into an SSA `#agg` for compile-time folding.
+local eval_mix_struct_ctor(
+    ro: lf.LowerRo,
+    ev0: mca.MixEv,
+    pe: Map(Str, LV),
+    sl: StructLayout,
+    args: [CallArg],
+    d: int,
+) -> EvRes = match eval_mix_cargs(ro, ev0, pe, args, d - 1) {
+    #err(e) -> #err(e),
+    (ev1, avs) -> {
+        lbls = for k in 0..<args.len { match args[k].label { #none -> "", ls -> rs(ro.it, ls) } };
+        match plan_call_arg_slots(sl.fields, sl.has_defaults, lbls) {
+            #err(msg) -> err_check(msg),
+            plan -> {
+                me = ro.mod_env;
+                fin = loop k {
+                    initial .ev = ev1;
+                    initial .ord: [int] = [];
+                    initial .err: CompileErr | #none = #none;
+                    while k < sl.fields.len && err is #none;
+                    ai = gi(plan.slot_from_arg, k, -1);
+                    (ev', ord', err') = if ai >= 0 && ai < avs.len {
+                        wft = if k < sl.field_types.len then sl.field_types[k] else #any;
+                        match lct.check_struct_field_sound(
+                            me,
+                            sl.name,
+                            sl.fields[k],
+                            lb.val_type_of(avs[ai]),
+                            wft,
+                        ) {
+                            #err(e) -> (ev, ord, #err(e)),
+                            #ok -> match lb.coerce_and_box_word(me, ev.em, avs[ai], wft) {
+                                #err(e) -> (ev, ord, #err(e)),
+                                (e2, wv) -> (ev with { em = e2 }, ord.push(wv), err),
+                            },
+                        }
+                    } else {
+                        match eval_struct_def_word(ro, ev, sl, k, d) {
+                            #err(e) -> (ev, ord, #err(e)),
+                            (ev2, wv) -> (ev2, ord.push(wv), err),
+                        }
+                    };
+                };
+                match fin.err {
+                    #err(e) -> #err(e),
+                    #none -> (fin.ev, #agg(lb.make_scalar_struct_agg(sl, fin.ord))),
+                }
+            },
+        }
+    },
+};
+
+local eval_mix_fn_args(
+    ro: lf.LowerRo,
+    ev1: mca.MixEv,
+    fsig: FnSig,
+    avs: [LV],
+    args: [CallArg],
+    d: int,
+) -> MixFnArgs | CompileErr {
+    me = ro.mod_env;
+    fps = if fsig.unit_idx == ro.unit_idx then ms.mix_base_fn_params(ro.arena, fsig.decl_id) else [];
+    hdefs = for p in 0..<fsig.arity { p < fps.len && !(fps[p].default is #none) };
+    lbls = for k in 0..<args.len { match args[k].label { #none -> "", ls -> rs(ro.it, ls) } };
+    match plan_call_arg_slots(fsig.param_names, hdefs, lbls) {
+        #err(msg) -> err_check(msg),
+        plan -> {
+            ord = loop p {
+                initial .ev = ev1;
+                initial .out: [LV] = [];
+                initial .pe2: Map(Str, LV) = Map();
+                initial .p2s: Set(Str) = Set();
+                initial .err: CompileErr | #none = #none;
+                while p < fsig.arity && err is #none;
+                (pnm, pty, ai) = (
+                    if p < fsig.param_names.len then fsig.param_names[p] else "",
+                    if p < fsig.param_types.len then fsig.param_types[p] else #any,
+                    gi(plan.slot_from_arg, p, -1),
+                );
+                lvr: EvRes = if ai >= 0 && ai < avs.len { (ev, avs[ai]) } else {
+                    match fps[p].default {
+                        #none -> err_check("E_MIX_STATIC: missing arg `" ++ pnm ++ "`"),
+                        de -> eval_mix_expr(ro, ev, Map(), de, d - 1),
+                    }
+                };
+                (ev', out', pe2', p2s', err') = match lvr {
+                    #err(e) -> (ev, out, pe2, p2s, #err(e)),
+                    (ev2, lv0) -> match lct.check_call_arg_sound(
+                        me,
+                        fsig.name,
+                        p + 1,
+                        lb.val_type_of(lv0),
+                        pty,
+                    ) {
+                        #err(e) -> (ev2, out, pe2, p2s, #err(e)),
+                        #ok -> match mca.mix_coerce_val(me, ev2.em, lv0, pty) {
+                            #err(e) -> (ev2, out, pe2, p2s, #err(e)),
+                            (e3, lv1) -> (
+                                ev2 with { em = e3 },
+                                out.push(lv1),
+                                pe2.set(pnm, lv1),
+                                p2s.insert(pnm),
+                                err,
+                            ),
+                        },
+                    },
+                };
+            };
+            match ord.err {
+                #err(e) -> #err(e),
+                #none -> MixFnArgs(ev: ord.ev, out: ord.out, pe: ord.pe2, pset: ord.p2s),
+            }
+        },
+    }
+}
+
+/// Evaluates a pure 0-arg or N-arg static function call `fsig(args...)`, inlining constant bodies cleanly.
+local eval_mix_fn_call(
+    ro: lf.LowerRo,
+    ev0: mca.MixEv,
+    pe: Map(Str, LV),
+    fsig: FnSig,
+    args: [CallArg],
+    d: int,
+) -> EvRes = match eval_mix_cargs(ro, ev0, pe, args, d - 1) {
+    #err(e) -> #err(e),
+    (ev1, avs) -> match eval_mix_fn_args(ro, ev1, fsig, avs, args, d) {
+        #err(e) -> #err(e),
+        ord -> {
+            me = ro.mod_env;
+            b_opt = if fsig.unit_idx == ro.unit_idx && fsig.sym_idx != ro.cur_fn_idx {
+                match arena_decl(ro.arena, mca.mix_unwrap_did(ro.arena, fsig.decl_id)) {
+                    #function(f) -> f.body,
+                    _ -> -1,
+                }
+            } else { -1 };
+            if b_opt >= 0 && d > 1 && mca.mix_is_static_arg(ro.arena, ro.it, me, ord.pset, b_opt, d - 1) {
+                match eval_mix_expr(ro, ord.ev, ord.pe, b_opt, d - 1) {
+                    #err(e) -> #err(e),
+                    (ev3, rv) -> match lct.check_call_arg_sound(
+                        me,
+                        fsig.name,
+                        0,
+                        lb.val_type_of(rv),
+                        fsig.ret_type,
+                    ) {
+                        #err(e) -> #err(e),
+                        #ok -> match mca.mix_coerce_val(me, ev3.em, rv, fsig.ret_type) {
+                            #err(e) -> #err(e),
+                            (e4, rv1) -> (ev3 with { em = e4 }, rv1),
+                        },
+                    },
+                }
+            } else { mca.emit_mix_direct_call(ro, ord.ev, fsig, ord.out) }
+        },
+    },
+};
+
+local eval_mix_record(ro: lf.LowerRo, ev0: mca.MixEv, pe: Map(Str, LV), rfs: [RecordField], d: int) -> EvRes {
+    st = loop k {
+        initial .ev = ev0;
+        initial .fm: Map(Str, int) = Map();
+        initial .ft: Map(Str, S1Type) = Map();
+        initial .sn: [Str] = [];
+        initial .sl: [int] = [];
+        initial .stys: [S1Type] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < rfs.len && err is #none;
+        fnm = rs(ro.it, rfs[k].name);
+        step: EvRes = match rfs[k].value {
+            #none -> eval_mix_name(ro, ev, pe, fnm, d),
+            ve -> eval_mix_expr(ro, ev, pe, ve, d),
+        };
+        (ev', fm', ft', sn', sl', stys', err') = match step {
+            #err(e) -> (ev, fm, ft, sn, sl, stys, #err(e)),
+            (ev1, lv) -> match lb.box_val_to_word_env(ro.mod_env, ev1.em, lv) {
+                #err(e) -> (ev1, fm, ft, sn, sl, stys, #err(e)),
+                (e2, wv) -> {
+                    ty = lb.val_type_of(lv);
+                    (
+                        ev1 with { em = e2 },
+                        fm.set(fnm, wv),
+                        ft.set(fnm, ty),
+                        sn.push(fnm),
+                        sl.push(wv),
+                        stys.push(ty),
+                        err,
+                    )
+                },
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            (csn, csl, cst) = canon_record_slots(st.sn, st.sl, st.stys);
+            (
+                st.ev,
+                #agg(
+                    lf.AggVal(
+                        fields: st.fm,
+                        field_types: st.ft,
+                        slot_names: csn,
+                        slots: csl,
+                        slot_types: cst,
+                        ty: #record(csn, cst),
+                    ),
+                ),
+            )
+        },
+    }
+}
+
+local eval_mix_seq(
+    ro: lf.LowerRo,
+    ev0: mca.MixEv,
+    pe: Map(Str, LV),
+    es: [ExprId],
+    is_arr: bool,
+    d: int,
+) -> EvRes {
+    st = loop k {
+        initial .ev = ev0;
+        initial .vs: [LV] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < es.len && err is #none;
+        (ev', vs', err') = match eval_mix_expr(ro, ev, pe, es[k], d) {
+            #err(e) -> (ev, vs, #err(e)),
+            (e1, lv) -> (e1, vs.push(lv), err),
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> match if is_arr then finish_array_lit(ro, st.ev.em, st.vs) else finish_tuple_lit_em(
+            ro,
+            st.ev.em,
+            st.vs,
+        ) {
+            #err(e) -> #err(e),
+            (e2, lv) -> (st.ev with { em = e2 }, lv),
+        },
+    }
+}
+
+/// Evaluates one compile-time static argument [eid] (scalar, struct, tuple, array, atom, const-fn, or fnref).
+local eval_mix_expr(ro: lf.LowerRo, ev: mca.MixEv, pe: Map(Str, LV), eid: ExprId, d: int) -> EvRes = if d
+    <= 0 { err_check("E_MIX_STATIC: static `mix` argument exceeded evaluation depth") } else {
+    match arena_expr(ro.arena, eid) {
+        #annotated(an) -> eval_mix_expr(ro, ev, pe, an.expr, d - 1),
+        #bool(flag) -> {
+            iv = if flag then 1 else 0;
+            (b1, v) = ib.irb_const_i64(ev.em.b, iv);
+            (ev with { em = ev.em with { b = b1 }, cs = ev.cs.set(v, iv) }, #val(v, #bool))
+        },
+        #atom(sym) -> {
+            anm = rs(ro.it, sym);
+            tag = atom_tag_id(anm);
+            (b1, tv) = ib.irb_const_i64(ev.em.b, tag);
+            (b2, zv) = ib.irb_const_i64(b1, 0);
+            (
+                ev with { em = ev.em with { b = b2 }, cs = ev.cs.set(tv, tag).set(zv, 0) },
+                #tagged(tv, zv, #atom(anm)),
+            )
+        },
+        #name(sym) -> eval_mix_name(ro, ev, pe, rs(ro.it, sym), d),
+        #unary(u) -> match u.op {
+            #not -> match eval_mix_expr(ro, ev, pe, u.operand, d - 1) {
+                #err(e) -> #err(e),
+                (ev1, #val(bv, #bool)) -> if ev1.cs.contains(bv) {
+                    iv = if ev1.cs.get(bv) != 0 then 0 else 1;
+                    (b1, v) = ib.irb_const_i64(ev1.em.b, iv);
+                    (ev1 with { em = ev1.em with { b = b1 }, cs = ev1.cs.set(v, iv) }, #val(v, #bool))
+                } else { err_check("E_MIX_STATIC: non-constant boolean argument to `mix`") },
+                _ -> err_check("E_MIX_STATIC: non-constant boolean argument to `mix`"),
+            },
+            #neg -> mca.eval_mix_scalar(ro, ev, eid),
+        },
+        #tuple(es) -> eval_mix_seq(ro, ev, pe, es, false, d - 1),
+        #array(es) -> eval_mix_seq(ro, ev, pe, es, true, d - 1),
+        #record(rfs) -> eval_mix_record(ro, ev, pe, rfs, d - 1),
+        #call(c) -> match arena_expr(ro.arena, c.callee) {
+            #atom(sym) -> match eval_mix_cargs(ro, ev, pe, c.args, d - 1) {
+                #err(e) -> #err(e),
+                (ev1, avs) -> match emit_atom_ctor(ro, ev1.em, rs(ro.it, sym), c.args, avs) {
+                    #err(e) -> #err(e),
+                    (e2, lv) -> (ev1 with { em = e2 }, lv),
+                },
+            },
+            #name(sym) -> {
+                (cnm, me) = (rs(ro.it, sym), ro.mod_env);
+                match me.fn_by_name.get(cnm) {
+                    #notFound -> match lookup_ctor_struct_idx(me, cnm) {
+                        #notFound -> err_check("E_MIX_STATIC: unresolved callee `" ++ cnm ++ "` in `mix`"),
+                        si -> eval_mix_struct_ctor(ro, ev, pe, me.structs[si], c.args, d),
+                    },
+                    fi -> if fi < 0 || fi >= me.fns.len || me.fns[fi].is_foreign || me.fns[fi].is_method {
+                        err_check("E_MIX_STATIC: non-pure function `" ++ cnm ++ "` in `mix`")
+                    } else { eval_mix_fn_call(ro, ev, pe, me.fns[fi], c.args, d) },
+                }
+            },
+            _ -> err_check("E_MIX_STATIC: unsupported call expression in `mix`"),
+        },
+        _ -> mca.eval_mix_scalar(ro, ev, eid),
+    }
+};
+
+/// Evaluates static `mix` argument expression [eid] at compile time using the default depth budget.
+mix_eval_static_arg(ro: lf.LowerRo, ev: mca.MixEv, eid: ExprId) -> EvRes = eval_mix_expr(
+    ro,
+    ev,
+    Map(),
+    eid,
+    MIX_EVAL_DEPTH,
+);
