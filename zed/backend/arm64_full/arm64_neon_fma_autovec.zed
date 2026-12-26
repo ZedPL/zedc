@@ -1,0 +1,491 @@
+//! ARM64 (AArch64) NEON 128-bit `fmul.2d`/`fadd.2d`/`fmla.2d`/`ldp q`/`stp q` inner-loop SLP auto-vectorizer
+//! with strict IEEE-754 `-ffp-contract=off` vs explicit `@approx` FMA gating and exact 32-bit A64
+//! machine-word encodings & round-trip decoder (`PortCaps = []`).
+
+PortCaps = [];
+
+local FEAT_NEON_F64 = 3;
+
+local OP_RET_X30 = 0xD65F03C0;
+
+// --- 1. Public Types ---
+
+/// Fail-closed error reasons for NEON 128-bit encoding and SLP inner-loop auto-vectorization.
+type NeonAutoVecErr = #invalidReg
+    | #duplicateLoadTarget
+    | #offsetOutOfRange
+    | #unalignedOffset
+    | #strictFpContractForbidden
+    | #cryptosafeSkipped
+    | #unsupportedFeature
+    | #aliasingHazard
+    | #noSlpBundle;
+
+/// Addressing mode for 128-bit `LDP Q` / `STP Q` pair loads and stores.
+type QPairAddrMode = #signedOff | #postIndex | #preIndex;
+
+/// Scalar `f64` operation tags inside an inner-loop SLP candidate.
+type SlpOp = #loadF64 | #storeF64 | #fmulF64 | #faddF64 | #fsubF64 | #fmaddF64 | #barrier | #call;
+
+/// Decoded AArch64 NEON / Q-pair / loop-control instruction kind.
+type NeonDecKind = #invalid
+    | #fmul2d
+    | #fadd2d
+    | #fsub2d
+    | #fmla2d
+    | #ldpQ
+    | #stpQ
+    | #ldrQ
+    | #strQ
+    | #faddpD
+    | #dup2d
+    | #ctrl;
+
+/// Auto-vectorized inner-loop kernel classification.
+type SlpKernel = #fmaAcc | #fmulMap | #faddMap | #fsubMap | #axpy | #dot;
+
+/// Decoded 32-bit AArch64 NEON / Q-pair / loop-control instruction word.
+struct NeonDecoded { kind: NeonDecKind, rt1: int, rt2: int, rn: int, rm: int, imm: int, am: QPairAddrMode }
+
+/// Scalar `f64` operation inside an unrolled inner loop candidate for SLP packing.
+struct SlpScalarOp { op: SlpOp, base: int, off: int, approx: bool, secret: bool }
+
+/// Inner-loop specification fed to the SLP auto-vectorizer.
+struct SlpLoopSpec {
+    ops: [SlpScalarOp],
+    base_a: int,
+    base_b: int,
+    base_out: int,
+    cnt_reg: int,
+    allow_approx: bool,
+    is_cryptosafe: bool,
+    alias_free: bool,
+    isa_features: int,
+}
+
+/// Verified SLP vectorization plan for a 2-wide or 4-wide (`ldp q`/`stp q`) inner loop.
+struct SlpPackPlan {
+    kernel: SlpKernel,
+    lanes: int,
+    use_fmla: bool,
+    fmul_n: int,
+    fadd_n: int,
+    fmla_n: int,
+    ldp_q_n: int,
+    stp_q_n: int,
+    scalar_tail: int,
+}
+
+/// Emitted AArch64 32-bit word stream, little-endian bytes, plan, and strict-IEEE verification status.
+struct SlpEmitResult { words: [int], bytes: [int], plan: SlpPackPlan, strict_ieee_ok: bool }
+
+/// Required ARM64 ISA feature mask (`FP | NEON == 3`).
+neon_feat_mask() -> int = FEAT_NEON_F64;
+
+// --- 2. Bitfield Helpers & Exact 32-Bit AArch64 Encoders ---
+
+local ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+local bf(v: int, lo: int, w: int) -> int = shl(bitAnd(v, shl(1, w) - 1), lo);
+
+local ub(word: int, lo: int, w: int) -> int = bitAnd(shr(word, lo), shl(1, w) - 1);
+
+local sext7(v: int) -> int = if v >= 64 { v - 128 } else { v };
+
+local enc_v3(base: int, vd: int, vn: int, vm: int) -> int | NeonAutoVecErr = if !ok_r(vd)
+    || !ok_r(vn)
+    || !ok_r(vm) { #invalidReg } else {
+    bitOr(base, bitOr(bf(vm, 16, 5), bitOr(bf(vn, 5, 5), bf(vd, 0, 5))))
+};
+
+local enc_v2(base: int, vd: int, vn: int) -> int | NeonAutoVecErr = if !ok_r(vd) || !ok_r(vn) {
+    #invalidReg
+} else { bitOr(base, bitOr(bf(vn, 5, 5), bf(vd, 0, 5))) };
+
+/// Encodes `FMUL Vd.2D, Vn.2D, Vm.2D` (`0x6E60DC00 | Rm<<16 | Rn<<5 | Rd`).
+enc_fmul_2d(vd: int, vn: int, vm: int) -> int | NeonAutoVecErr = enc_v3(0x6E60DC00, vd, vn, vm);
+
+/// Encodes `FADD Vd.2D, Vn.2D, Vm.2D` (`0x4E60D400 | Rm<<16 | Rn<<5 | Rd`).
+enc_fadd_2d(vd: int, vn: int, vm: int) -> int | NeonAutoVecErr = enc_v3(0x4E60D400, vd, vn, vm);
+
+/// Encodes `FSUB Vd.2D, Vn.2D, Vm.2D` (`0x4EE0D400 | Rm<<16 | Rn<<5 | Rd`).
+enc_fsub_2d(vd: int, vn: int, vm: int) -> int | NeonAutoVecErr = enc_v3(0x4EE0D400, vd, vn, vm);
+
+/// Encodes `FMLA Vd.2D, Vn.2D, Vm.2D` (`0x4E60CC00`), failing closed unless [allow_approx] is true.
+enc_fmla_2d(vd: int, vn: int, vm: int, allow_approx: bool) -> int | NeonAutoVecErr = if !allow_approx {
+    #strictFpContractForbidden
+} else { enc_v3(0x4E60CC00, vd, vn, vm) };
+
+/// Encodes `FADDP Dd, Vn.2D` (`0x7E70D800 | Rn<<5 | Rd`).
+enc_faddp_d(vd: int, vn: int) -> int | NeonAutoVecErr = enc_v2(0x7E70D800, vd, vn);
+
+/// Encodes `DUP Vd.2D, Vn.D[0]` (`0x4E080400 | Rn<<5 | Rd`).
+enc_dup_2d(vd: int, vn: int) -> int | NeonAutoVecErr = enc_v2(0x4E080400, vd, vn);
+
+local enc_pair_q(is_ld: bool, qt1: int, qt2: int, rn: int, imm: int, am: QPairAddrMode) -> int
+    | NeonAutoVecErr {
+    if !ok_r(qt1) || !ok_r(qt2) || !ok_r(rn) { #invalidReg } else if is_ld && qt1 == qt2 {
+        #duplicateLoadTarget
+    } else if imm < -1024 || imm > 1008 { #offsetOutOfRange } else if imm mod 16 != 0 {
+        #unalignedOffset
+    } else {
+        base_st = match am { #signedOff -> 0xAD000000, #postIndex -> 0xAC800000, #preIndex -> 0xAD800000 };
+        base = if is_ld { bitOr(base_st, 0x00400000) } else { base_st };
+        imm7 = bitAnd(imm div 16, 0x7F);
+        bitOr(base, bitOr(bf(imm7, 15, 7), bitOr(bf(qt2, 10, 5), bitOr(bf(rn, 5, 5), bf(qt1, 0, 5)))))
+    }
+}
+
+/// Encodes 128-bit `LDP Qt1, Qt2, [Xn|SP, #imm]` (`0xAD400000`/`0xACC00000`/`0xADC00000`, `-1024..=1008`).
+enc_ldp_q(qt1: int, qt2: int, rn: int, imm: int, am: QPairAddrMode) -> int | NeonAutoVecErr = enc_pair_q(
+    true,
+    qt1,
+    qt2,
+    rn,
+    imm,
+    am,
+);
+
+/// Encodes 128-bit `STP Qt1, Qt2, [Xn|SP, #imm]` (`0xAD000000`/`0xAC800000`/`0xAD800000`, `-1024..=1008`).
+enc_stp_q(qt1: int, qt2: int, rn: int, imm: int, am: QPairAddrMode) -> int | NeonAutoVecErr = enc_pair_q(
+    false,
+    qt1,
+    qt2,
+    rn,
+    imm,
+    am,
+);
+
+local enc_uoff_q(base: int, qt: int, rn: int, uimm: int) -> int | NeonAutoVecErr {
+    if !ok_r(qt) || !ok_r(rn) { #invalidReg } else if uimm < 0 || uimm > 65520 {
+        #offsetOutOfRange
+    } else if uimm mod 16 != 0 { #unalignedOffset } else {
+        bitOr(base, bitOr(bf(uimm div 16, 10, 12), bitOr(bf(rn, 5, 5), bf(qt, 0, 5))))
+    }
+}
+
+/// Encodes 128-bit unsigned-offset `LDR Qt, [Xn|SP, #uimm]` (`0x3DC00000`, `0..=65520`, step 16).
+enc_ldr_q(qt: int, rn: int, uimm: int) -> int | NeonAutoVecErr = enc_uoff_q(0x3DC00000, qt, rn, uimm);
+
+/// Encodes 128-bit unsigned-offset `STR Qt, [Xn|SP, #uimm]` (`0x3D800000`, `0..=65520`, step 16).
+enc_str_q(qt: int, rn: int, uimm: int) -> int | NeonAutoVecErr = enc_uoff_q(0x3D800000, qt, rn, uimm);
+
+local enc_imm_x(base: int, rd: int, rn: int, imm12: int) -> int = bitOr(
+    base,
+    bitOr(bf(imm12, 10, 12), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))),
+);
+
+local enc_b_ge(rel: int) -> int = bitOr(0x5400000A, bf(bitAnd(rel, 0x7FFFF), 5, 19));
+
+local enc_cb_x(base: int, rt: int, rel: int) -> int = bitOr(
+    base,
+    bitOr(bf(bitAnd(rel, 0x7FFFF), 5, 19), bf(rt, 0, 5)),
+);
+
+/// Serializes 32-bit AArch64 instruction words to little-endian bytes (`4 * words.len` bytes).
+words_to_le32_bytes(words: [int]) -> [int] = loop i {
+    initial .out = [];
+    while i < words.len;
+    w = words[i];
+    .out' = out
+        .push(bitAnd(w, 0xFF))
+        .push(bitAnd(shr(w, 8), 0xFF))
+        .push(bitAnd(shr(w, 16), 0xFF))
+        .push(bitAnd(shr(w, 24), 0xFF));
+}.out;
+
+/// Reads one little-endian 32-bit instruction word from [bytes] at byte offset [off].
+read_u32_le_bytes(bytes: [int], off: int) -> int = if off < 0 || off + 3 >= bytes.len { -1 } else {
+    bitOr(bytes[off], bitOr(shl(bytes[off + 1], 8), bitOr(shl(bytes[off + 2], 16), shl(bytes[off + 3], 24))))
+};
+
+// --- 3. Exact 32-Bit AArch64 NEON / Q-Pair Decoder & Strict-IEEE Verifier ---
+
+local dec_s(kind: NeonDecKind, rt1: int, rn: int, rm: int, imm: int) -> NeonDecoded {
+    NeonDecoded(kind:, rt1:, rt2: 0, rn:, rm:, imm:, am: #signedOff)
+}
+
+/// Decodes a 32-bit AArch64 NEON 2D / Q-pair / loop-control word into structured fields.
+dec_neon_autovec_word(w: int) -> NeonDecoded {
+    if w < 0 || w > 0xFFFFFFFF { dec_s(#invalid, 0, 0, 0, 0) } else {
+        (hi10, hi11, lo6) = (ub(w, 22, 10), ub(w, 21, 11), ub(w, 10, 6));
+        (rd, rn, rm, rt2) = (ub(w, 0, 5), ub(w, 5, 5), ub(w, 16, 5), ub(w, 10, 5));
+        (imm7, uimm12) = (sext7(ub(w, 15, 7)) * 16, ub(w, 10, 12) * 16);
+        if hi11 == 0x373 && lo6 == 0x37 { dec_s(#fmul2d, rd, rn, rm, 0) } else if hi11 == 0x273
+            && lo6 == 0x35 { dec_s(#fadd2d, rd, rn, rm, 0) } else if hi11 == 0x277 && lo6 == 0x35 {
+            dec_s(#fsub2d, rd, rn, rm, 0)
+        } else if hi11 == 0x273 && lo6 == 0x33 { dec_s(#fmla2d, rd, rn, rm, 0) } else if hi10 == 0x2B5
+            || hi10 == 0x2B3
+            || hi10 == 0x2B7 {
+            am = if hi10 == 0x2B5 { #signedOff } else if hi10 == 0x2B3 { #postIndex } else { #preIndex };
+            NeonDecoded(kind: #ldpQ, rt1: rd, rt2:, rn:, rm: 0, imm: imm7, am:)
+        } else if hi10 == 0x2B4 || hi10 == 0x2B2 || hi10 == 0x2B6 {
+            am = if hi10 == 0x2B4 { #signedOff } else if hi10 == 0x2B2 { #postIndex } else { #preIndex };
+            NeonDecoded(kind: #stpQ, rt1: rd, rt2:, rn:, rm: 0, imm: imm7, am:)
+        } else if hi10 == 0x0F7 { dec_s(#ldrQ, rd, rn, 0, uimm12) } else if hi10 == 0x0F6 {
+            dec_s(#strQ, rd, rn, 0, uimm12)
+        } else if bitAnd(w, 0xFFFFFC00) == 0x7E70D800 { dec_s(#faddpD, rd, rn, 0, 0) } else if bitAnd(
+            w,
+            0xFFFFFC00,
+        )
+            == 0x4E080400 { dec_s(#dup2d, rd, rn, 0, 0) } else if w == OP_RET_X30
+            || ub(w, 24, 8) == 0x91
+            || ub(w, 24, 8) == 0xF1
+            || ub(w, 24, 8) == 0x54
+            || ub(w, 24, 8) == 0xB4
+            || ub(w, 24, 8) == 0xB5 { dec_s(#ctrl, rd, rn, 0, 0) } else { dec_s(#invalid, 0, 0, 0, 0) }
+    }
+}
+
+/// Returns `true` iff [words] contains any `FMLA.2D` contracting instruction.
+stream_has_fmla_2d(words: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < words.len && !hit;
+    .hit' = dec_neon_autovec_word(words[i]).kind == #fmla2d;
+}.hit;
+
+/// Verifies every word decodes cleanly, matches [bytes] in LE32, and has ZERO `FMLA.2D` when `!allow_approx`.
+verify_neon_autovec_stream(words: [int], bytes: [int], allow_approx: bool) -> bool {
+    len_ok = bytes.len == words.len * 4;
+    fma_ok = allow_approx || !stream_has_fmla_2d(words);
+    loop i {
+        initial .ok = len_ok && fma_ok && words.len > 0;
+        while i < words.len && ok;
+        w = words[i];
+        .ok' = dec_neon_autovec_word(w).kind != #invalid && read_u32_le_bytes(bytes, i * 4) == w;
+    }.ok
+}
+
+// --- 4. Inner-Loop SLP Analysis & Auto-Vectorizer ---
+
+local scan_hazards(ops: [SlpScalarOp]) -> (bool, bool) {
+    r = loop i {
+        initial .sec = false;
+        initial .haz = false;
+        while i < ops.len;
+        o = ops[i];
+        .sec' = sec || o.secret;
+        .haz' = haz || o.op == #barrier || o.op == #call;
+    };
+    (r.sec, r.haz)
+}
+
+local count_contig_f64(ops: [SlpScalarOp], want_op: SlpOp, base: int) -> int = loop k {
+    initial .n = 0;
+    while k < 8;
+    want_off = k * 8;
+    found = loop j {
+        initial .hit = false;
+        while j < ops.len && !hit;
+        o = ops[j];
+        .hit' = o.op == want_op && o.base == base && o.off == want_off;
+    }.hit;
+    .n' = if found && n == k { n + 1 } else { n };
+}.n;
+
+/// Analyzes an inner-loop [SlpLoopSpec] and builds a verified 2-wide or 4-wide (`ldp q`/`stp q`) SLP plan.
+analyze_slp_inner_loop(spec: SlpLoopSpec) -> SlpPackPlan | NeonAutoVecErr {
+    (has_sec, has_haz) = scan_hazards(spec.ops);
+    if spec.is_cryptosafe || has_sec { #cryptosafeSkipped } else if bitAnd(spec.isa_features, FEAT_NEON_F64)
+        != FEAT_NEON_F64 { #unsupportedFeature } else if !spec.alias_free || has_haz {
+        #aliasingHazard
+    } else if !ok_r(spec.base_a) || !ok_r(spec.base_b) || !ok_r(spec.base_out) || !ok_r(spec.cnt_reg) {
+        #invalidReg
+    } else {
+        st = loop i {
+            initial .muls = 0;
+            initial .adds = 0;
+            initial .subs = 0;
+            initial .fmas = 0;
+            initial .all_ap = true;
+            while i < spec.ops.len;
+            o = spec.ops[i];
+            is_fp = o.op == #fmulF64 || o.op == #faddF64 || o.op == #fmaddF64;
+            .muls' = muls + if o.op == #fmulF64 { 1 } else { 0 };
+            .adds' = adds + if o.op == #faddF64 { 1 } else { 0 };
+            .subs' = subs + if o.op == #fsubF64 { 1 } else { 0 };
+            .fmas' = fmas + if o.op == #fmaddF64 { 1 } else { 0 };
+            .all_ap' = all_ap && (!is_fp || o.approx);
+        };
+        if st.fmas > 0 && !spec.allow_approx { #strictFpContractForbidden } else {
+            ld_a = count_contig_f64(spec.ops, #loadF64, spec.base_a);
+            st_o = count_contig_f64(spec.ops, #storeF64, spec.base_out);
+            raw = if ld_a < st_o { ld_a } else { st_o };
+            lanes = if raw >= 4 { 4 } else if raw >= 2 { 2 } else { 0 };
+            is_fma = lanes > 0 && (st.fmas >= lanes || st.muls >= lanes && st.adds >= lanes);
+            if lanes == 0 || !is_fma && st.muls < lanes && st.adds < lanes && st.subs < lanes {
+                #noSlpBundle
+            } else {
+                kern = if is_fma { #fmaAcc } else if st.muls >= lanes { #fmulMap } else if st.adds >= lanes {
+                    #faddMap
+                } else { #fsubMap };
+                (vecs, pair, use_fma) = (lanes div 2, lanes == 4, is_fma && spec.allow_approx && st.all_ap);
+                SlpPackPlan(
+                    kernel: kern,
+                    lanes:,
+                    use_fmla: use_fma,
+                    fmul_n: if kern == #fmulMap || is_fma && !use_fma { vecs } else { 0 },
+                    fadd_n: if kern == #faddMap || is_fma && !use_fma { vecs } else { 0 },
+                    fmla_n: if use_fma { vecs } else { 0 },
+                    ldp_q_n: if pair { if is_fma { 3 } else { 2 } } else { 0 },
+                    stp_q_n: if pair { 1 } else { 0 },
+                    scalar_tail: raw mod lanes,
+                )
+            }
+        }
+    }
+}
+
+local uw(r: int | NeonAutoVecErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local finish_emit(words: [int], plan: SlpPackPlan, allow_approx: bool) -> SlpEmitResult {
+    bytes = words_to_le32_bytes(words);
+    SlpEmitResult(
+        words:,
+        bytes:,
+        plan:,
+        strict_ieee_ok: verify_neon_autovec_stream(words, bytes, allow_approx),
+    )
+}
+
+local push_fma_pair(
+    ws: [int],
+    acc0: int,
+    acc1: int,
+    a0: int,
+    a1: int,
+    b0: int,
+    b1: int,
+    use_fma: bool,
+) -> [int] = if use_fma {
+    ws.push(uw(enc_fmla_2d(acc0, a0, b0, true))).push(uw(enc_fmla_2d(acc1, a1, b1, true)))
+} else {
+    ws
+        .push(uw(enc_fmul_2d(6, a0, b0)))
+        .push(uw(enc_fmul_2d(7, a1, b1)))
+        .push(uw(enc_fadd_2d(acc0, acc0, 6)))
+        .push(uw(enc_fadd_2d(acc1, acc1, 7)))
+};
+
+local emit_4x_body(spec: SlpLoopSpec, plan: SlpPackPlan) -> [int] {
+    w0 = [uw(enc_ldp_q(0, 1, spec.base_a, 32, #postIndex)), uw(enc_ldp_q(2, 3, spec.base_b, 32, #postIndex))];
+    w1 = if plan.kernel == #fmaAcc {
+        push_fma_pair(
+            w0.push(uw(enc_ldp_q(4, 5, spec.base_out, 0, #signedOff))),
+            4,
+            5,
+            0,
+            1,
+            2,
+            3,
+            plan.use_fmla,
+        ).push(uw(enc_stp_q(4, 5, spec.base_out, 32, #postIndex)))
+    } else {
+        (op0, op1) = if plan.kernel == #fmulMap {
+            (uw(enc_fmul_2d(6, 0, 2)), uw(enc_fmul_2d(7, 1, 3)))
+        } else if plan.kernel == #faddMap { (uw(enc_fadd_2d(6, 0, 2)), uw(enc_fadd_2d(7, 1, 3))) } else {
+            (uw(enc_fsub_2d(6, 0, 2)), uw(enc_fsub_2d(7, 1, 3)))
+        };
+        w0.push(op0).push(op1).push(uw(enc_stp_q(6, 7, spec.base_out, 32, #postIndex)))
+    };
+    w1
+        .push(enc_imm_x(0xF1000000, spec.cnt_reg, spec.cnt_reg, 4))
+        .push(enc_b_ge(0 - (w1.len + 1)))
+        .push(OP_RET_X30)
+}
+
+local emit_2x_body(spec: SlpLoopSpec, plan: SlpPackPlan) -> [int] {
+    w0 = [uw(enc_ldr_q(0, spec.base_a, 0)), uw(enc_ldr_q(1, spec.base_b, 0))];
+    w1 = if plan.kernel == #fmaAcc && plan.use_fmla {
+        w0
+            .push(uw(enc_ldr_q(2, spec.base_out, 0)))
+            .push(uw(enc_fmla_2d(2, 0, 1, true)))
+            .push(uw(enc_str_q(2, spec.base_out, 0)))
+    } else if plan.kernel == #fmaAcc {
+        w0
+            .push(uw(enc_fmul_2d(3, 0, 1)))
+            .push(uw(enc_ldr_q(2, spec.base_out, 0)))
+            .push(uw(enc_fadd_2d(2, 2, 3)))
+            .push(uw(enc_str_q(2, spec.base_out, 0)))
+    } else {
+        op = if plan.kernel == #fmulMap { uw(enc_fmul_2d(2, 0, 1)) } else if plan.kernel == #faddMap {
+            uw(enc_fadd_2d(2, 0, 1))
+        } else { uw(enc_fsub_2d(2, 0, 1)) };
+        w0.push(op).push(uw(enc_str_q(2, spec.base_out, 0)))
+    };
+    w2 = w1
+        .push(enc_imm_x(0x91000000, spec.base_a, spec.base_a, 16))
+        .push(enc_imm_x(0x91000000, spec.base_b, spec.base_b, 16))
+        .push(enc_imm_x(0x91000000, spec.base_out, spec.base_out, 16))
+        .push(enc_imm_x(0xF1000000, spec.cnt_reg, spec.cnt_reg, 2));
+    w2.push(enc_b_ge(0 - w2.len)).push(OP_RET_X30)
+}
+
+/// Auto-vectorizes an inner loop into exact 32-bit AArch64 NEON 128-bit `fmul.2d`/`fadd.2d`/`fmla.2d`/
+/// `ldp q`/`stp q` machine code, verifying strict IEEE-754 non-contraction when `!spec.allow_approx`.
+autovec_slp_inner_loop(spec: SlpLoopSpec) -> SlpEmitResult | NeonAutoVecErr {
+    match analyze_slp_inner_loop(spec) {
+        (err is NeonAutoVecErr) -> err,
+        (plan is SlpPackPlan) -> {
+            words = if plan.ldp_q_n > 0 { emit_4x_body(spec, plan) } else { emit_2x_body(spec, plan) };
+            finish_emit(words, plan, spec.allow_approx)
+        },
+    }
+}
+
+/// Emits a 4-wide (`ldp q`/`stp q`) `f64` AXPY (`y[i] = alpha * x[i] + y[i]`) or dot-product inner loop
+/// respecting strict IEEE-754 (`fmul.2d` + `fadd.2d`) vs `@approx` (`fmla.2d`).
+autovec_f64_kernel_4x(
+    is_dot: bool,
+    base_a: int,
+    base_b: int,
+    aux_v: int,
+    cnt_reg: int,
+    allow_approx: bool,
+    is_cryptosafe: bool,
+    isa_features: int,
+) -> SlpEmitResult | NeonAutoVecErr {
+    if is_cryptosafe { #cryptosafeSkipped } else if bitAnd(isa_features, FEAT_NEON_F64) != FEAT_NEON_F64 {
+        #unsupportedFeature
+    } else if !ok_r(base_a) || !ok_r(base_b) || !ok_r(aux_v) || !ok_r(cnt_reg) { #invalidReg } else {
+        words = if is_dot {
+            w0 = [
+                enc_cb_x(0xB4000000, cnt_reg, if allow_approx { 7 } else { 9 }),
+                uw(enc_ldp_q(0, 1, base_a, 32, #postIndex)),
+                uw(enc_ldp_q(2, 3, base_b, 32, #postIndex)),
+            ];
+            w1 = push_fma_pair(w0, 4, 5, 0, 1, 2, 3, allow_approx);
+            w1
+                .push(enc_imm_x(0xF1000000, cnt_reg, cnt_reg, 4))
+                .push(enc_cb_x(0xB5000000, cnt_reg, 0 - w1.len))
+                .push(uw(enc_fadd_2d(4, 4, 5)))
+                .push(uw(enc_faddp_d(0, 4)))
+                .push(OP_RET_X30)
+        } else {
+            w0 = [
+                uw(enc_dup_2d(8, aux_v)),
+                uw(enc_ldp_q(0, 1, base_a, 32, #postIndex)),
+                uw(enc_ldp_q(2, 3, base_b, 0, #signedOff)),
+            ];
+            w2 = push_fma_pair(w0, 2, 3, 0, 1, 8, 8, allow_approx).push(
+                uw(enc_stp_q(2, 3, base_b, 32, #postIndex)),
+            );
+            w2
+                .push(enc_imm_x(0xF1000000, cnt_reg, cnt_reg, 4))
+                .push(enc_cb_x(0xB5000000, cnt_reg, 0 - w2.len))
+                .push(OP_RET_X30)
+        };
+        plan = SlpPackPlan(
+            kernel: if is_dot { #dot } else { #axpy },
+            lanes: 4,
+            use_fmla: allow_approx,
+            fmul_n: if allow_approx { 0 } else { 2 },
+            fadd_n: if allow_approx { 0 } else { 2 } + if is_dot { 1 } else { 0 },
+            fmla_n: if allow_approx { 2 } else { 0 },
+            ldp_q_n: 2,
+            stp_q_n: if is_dot { 0 } else { 1 },
+            scalar_tail: 0,
+        );
+        finish_emit(words, plan, allow_approx)
+    }
+}
