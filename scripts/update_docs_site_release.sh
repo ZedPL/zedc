@@ -32,8 +32,10 @@ API_OLD=""
 WASI_WASM_STAGE=""
 WASI_WASM_OLD=""
 PG_WASM_STAGE=""
+PG_WASM_STAGE_DIR=""
 PG_WASM_OLD=""
 DOC_ERR_LOG=""
+COMMIT_COMPLETE=0
 
 cleanup() {
   if [ -n "$DOC_ERR_LOG" ] && [ -e "$DOC_ERR_LOG" ]; then
@@ -45,17 +47,32 @@ cleanup() {
   if [ -n "$PG_WASM_STAGE" ] && [ -e "$PG_WASM_STAGE" ]; then
     rm -f "$PG_WASM_STAGE"
   fi
+  if [ -n "$PG_WASM_STAGE_DIR" ] && [ -d "$PG_WASM_STAGE_DIR" ]; then
+    rm -rf "$PG_WASM_STAGE_DIR"
+  fi
   if [ -n "$API_STAGE" ] && [ -d "$API_STAGE" ]; then
     rm -rf "$API_STAGE"
   fi
-  if [ -n "$API_OLD" ] && [ -d "$API_OLD" ] && [ ! -d "$API_DIR" ]; then
-    mv "$API_OLD" "$API_DIR" 2>/dev/null || true
-  fi
-  if [ -n "$WASI_WASM_OLD" ] && [ -f "$WASI_WASM_OLD" ] && [ ! -f "$WASM_DIR/zedc-wasm32-wasi.wasm" ]; then
-    mv "$WASI_WASM_OLD" "$WASM_DIR/zedc-wasm32-wasi.wasm" 2>/dev/null || true
-  fi
-  if [ -n "$PG_WASM_OLD" ] && [ -f "$PG_WASM_OLD" ] && [ ! -f "$WASM_DIR/zed_playground.wasm" ]; then
-    mv "$PG_WASM_OLD" "$WASM_DIR/zed_playground.wasm" 2>/dev/null || true
+  if [ "$COMMIT_COMPLETE" -eq 0 ]; then
+    if [ -n "$PG_WASM_OLD" ] && [ -f "$PG_WASM_OLD" ]; then
+      mv -f "$PG_WASM_OLD" "$WASM_DIR/zed_playground.wasm" 2>/dev/null || true
+    fi
+    if [ -n "$WASI_WASM_OLD" ] && [ -f "$WASI_WASM_OLD" ]; then
+      mv -f "$WASI_WASM_OLD" "$WASM_DIR/zedc-wasm32-wasi.wasm" 2>/dev/null || true
+    fi
+    if [ -n "$API_OLD" ] && [ -d "$API_OLD" ]; then
+      local api_failed=""
+      if [ -d "$API_DIR" ]; then
+        api_failed="$SITE_DIR/.api-failed.$$.${RANDOM:-0}"
+        mv "$API_DIR" "$api_failed" 2>/dev/null || true
+      fi
+      if [ ! -d "$API_DIR" ]; then
+        mv "$API_OLD" "$API_DIR" 2>/dev/null || true
+      fi
+      if [ -n "$api_failed" ] && [ -d "$api_failed" ]; then
+        rm -rf "$api_failed" 2>/dev/null || true
+      fi
+    fi
   fi
 }
 trap 'exit 129' HUP
@@ -148,6 +165,9 @@ validate_staged_api_docs() {
       }
     };
     if (fs.existsSync(stageDir)) walk(stageDir);
+    if (htmlFiles.length === 0) {
+      errors.push("staged API directory contains 0 HTML files");
+    }
 
     const idsByFile = new Map();
     const refsByFile = new Map();
@@ -279,23 +299,40 @@ elif [ -n "$WASI_WASM" ] && check_playground_abi "$WASI_WASM" 2>/dev/null; then
   echo "==> Validated & staged playground WASM candidate from unified pure-Zed WASM (awaiting atomic commit)"
 elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main.zed" ]; then
   echo "==> Building pure-Zed playground WASM via $ZEDC_BIN into temporary staging file..."
-  PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
+  PG_WASM_STAGE_DIR="$(mktemp -d "$WASM_DIR/.zed_playground.stage.XXXXXX")"
+  PG_WASM_STAGE="$PG_WASM_STAGE_DIR/zed_playground.wasm"
   if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
     "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
+    && [ -s "$PG_WASM_STAGE" ] \
     && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via --target wasm32-standalone (awaiting atomic commit)"
-  else
-    echo "==> Retrying playground WASM build via compatible --target wasm32-wasi..."
-    rm -f "$PG_WASM_STAGE"
-    PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasi --dot-assign \
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasi --dot-assign \
       "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
-      || die "failed to build playground WASM with wasm32-standalone or wasm32-wasi; existing site untouched"
+    && [ -s "$PG_WASM_STAGE" ] \
+    && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-wasi (awaiting atomic commit)"
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasip1 --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-wasip1 (awaiting atomic commit)"
+  else
+    echo "==> Retrying playground WASM build via compatible --target wasm..."
+    rm -f "$PG_WASM_STAGE"
+    ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
+      || die "failed to build playground WASM with wasm32-standalone, wasm32-wasi, wasm32-wasip1, or wasm; existing site untouched"
+    [ -s "$PG_WASM_STAGE" ] \
+      || die "built zed_playground.wasm is empty; existing site untouched"
     check_playground_abi "$PG_WASM_STAGE" \
       || die "built zed_playground.wasm failed playground ABI/round-trip validation; existing site untouched"
     chmod 0644 "$PG_WASM_STAGE"
-    echo "==> Built & verified playground WASM via --target wasm32-wasi (awaiting atomic commit)"
+    echo "==> Built & verified playground WASM via --target wasm (awaiting atomic commit)"
   fi
 else
   [ -f "$WASM_DIR/zed_playground.wasm" ] || die "missing $WASM_DIR/zed_playground.wasm"
@@ -455,10 +492,15 @@ if [ -n "$PG_WASM_STAGE" ]; then
     die "failed to commit staged playground WASM into $WASM_DIR/zed_playground.wasm"
   fi
   PG_WASM_STAGE=""
+  if [ -n "$PG_WASM_STAGE_DIR" ] && [ -d "$PG_WASM_STAGE_DIR" ]; then
+    rm -rf "$PG_WASM_STAGE_DIR"
+    PG_WASM_STAGE_DIR=""
+  fi
   echo "==> Committed validated playground WASM at $WASM_DIR/zed_playground.wasm"
 fi
 
-# Commit succeeded: remove rollback backups.
+# Commit succeeded: mark transaction complete and remove rollback backups.
+COMMIT_COMPLETE=1
 if [ -n "$API_OLD" ] && [ -d "$API_OLD" ]; then
   rm -rf "$API_OLD"
   API_OLD=""
@@ -472,7 +514,9 @@ if [ -n "$PG_WASM_OLD" ] && [ -f "$PG_WASM_OLD" ]; then
   PG_WASM_OLD=""
 fi
 
-[ -d "$API_DIR" ] && ls -la "$API_DIR" | head -n 20
+if [ -d "$API_DIR" ]; then
+  ls -la "$API_DIR" | awk 'NR <= 20'
+fi
 
 # 5. Run full docs site test suite.
 if [ "$SKIP_NPM_TEST" -eq 0 ]; then

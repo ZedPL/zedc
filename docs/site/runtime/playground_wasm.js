@@ -178,6 +178,13 @@ export function validatePlaygroundWasmModule(mod) {
   if (!(mod instanceof WebAssembly.Module)) {
     throw new Error('Invalid zed_playground.wasm ABI exports: expected WebAssembly.Module');
   }
+  const imports = WebAssembly.Module.imports(mod);
+  if (imports.length > 0) {
+    const desc = imports.slice(0, 4).map((im) => `${im.module}.${im.name}`).join(', ');
+    throw new Error(
+      `Invalid zed_playground.wasm ABI exports: unexpected WASM import(s): ${desc}`,
+    );
+  }
   const exportsMap = new Map(
     WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]),
   );
@@ -302,16 +309,38 @@ export async function loadPlaygroundCompiler(customUrl) {
 }
 
 /**
- * Shared D1 artifact validator: verifies all 6 required ABI exports (`memory` +
- * `alloc`, `dealloc`, `eval_zed`, `check_zed`, `format_zed`) with exact export
- * kinds, instantiates the module, and runs a format + check + evaluate smoke
- * round-trip before promoting any candidate `.wasm`.
+ * Shared D1 artifact validator: verifies zero unexpected imports and all 6 required
+ * ABI exports (`memory` + `alloc`, `dealloc`, `eval_zed`, `check_zed`, `format_zed`)
+ * with exact export kinds, instantiates the module, and runs a format + check +
+ * evaluate smoke round-trip (rejecting WASM traps on both positive and negative
+ * checks) before promoting any candidate `.wasm`.
  */
 export async function validatePlaygroundWasmArtifact(customUrl) {
-  const compiler = await loadPlaygroundCompiler(customUrl);
+  let compiler;
+  if (customUrl instanceof WebAssembly.Module) {
+    compiler = await instantiatePlaygroundCompiler(customUrl);
+  } else {
+    let targetUrl = customUrl;
+    if (typeof targetUrl === 'string') {
+      if (/^(?:https?|file):\/\//i.test(targetUrl)) {
+        targetUrl = new URL(targetUrl);
+      } else if (typeof process !== 'undefined' && process.versions?.node) {
+        const [{ default: path }, { pathToFileURL }] = await Promise.all([
+          import('node:path'),
+          import('node:url'),
+        ]);
+        targetUrl = pathToFileURL(path.resolve(targetUrl));
+      } else {
+        targetUrl = new URL(targetUrl, import.meta.url);
+      }
+    }
+    compiler = await loadPlaygroundCompiler(targetUrl);
+  }
+
   const formatted = compiler.format('main()->int=1+2;');
   if (
     !formatted ||
+    formatted.trapped === true ||
     formatted.ok !== true ||
     typeof formatted.formatted !== 'string' ||
     !formatted.formatted.includes('main() -> int = 1 + 2;')
@@ -320,17 +349,30 @@ export async function validatePlaygroundWasmArtifact(customUrl) {
   }
 
   const checked = compiler.check(formatted.formatted);
-  if (!checked || checked.ok !== true || !Array.isArray(checked.diagnostics) || checked.diagnostics.length !== 0) {
+  if (
+    !checked ||
+    checked.trapped === true ||
+    checked.ok !== true ||
+    !Array.isArray(checked.diagnostics) ||
+    checked.diagnostics.length !== 0
+  ) {
     throw new Error(`Playground WASM check_zed round-trip failed: ${JSON.stringify(checked)}`);
   }
 
   const evaluated = compiler.evaluate(formatted.formatted);
-  if (!evaluated || evaluated.ok !== true || evaluated.value !== '3') {
+  if (!evaluated || evaluated.trapped === true || evaluated.ok !== true || evaluated.value !== '3') {
     throw new Error(`Playground WASM eval_zed round-trip failed: ${JSON.stringify(evaluated)}`);
   }
 
   const badChecked = compiler.check('x = 1 + "oops";');
-  if (!badChecked || badChecked.ok !== false || !Array.isArray(badChecked.diagnostics) || badChecked.diagnostics.length === 0) {
+  if (
+    !badChecked ||
+    badChecked.trapped === true ||
+    badChecked.ok !== false ||
+    !Array.isArray(badChecked.diagnostics) ||
+    badChecked.diagnostics.length === 0 ||
+    badChecked.diagnostics.some((d) => d?.code === 'E_WASM_TRAP')
+  ) {
     throw new Error(`Playground WASM check_zed negative check failed: ${JSON.stringify(badChecked)}`);
   }
 

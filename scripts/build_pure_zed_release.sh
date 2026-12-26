@@ -13,7 +13,7 @@
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
-#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--manifest-out <path>]
+#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
 set -euo pipefail
 
@@ -965,28 +965,85 @@ collect_curated_smoke_tested_files() {
 }
 
 # Emits the deterministic sorted list of discovered RTG & stdlib regression tests executed
-# via `scripts/check_all_test_suites.sh --run-rtg` (B11: compile+link+run every main() -> int
-# test; print "checked only" for any file without main).
+# via `scripts/check_all_test_suites.sh --run-rtg` (B11/Q1: aligned 1:1 with
+# check_all_test_suites.sh discovery patterns so manifest and execution never drift).
 collect_discovered_rtg_files() {
   local f cnt
   (
     cd "$REPO_ROOT"
     for spec in \
-      "zed/selfhost:*/tests/*_rtg_tests.zed" \
-      "zed/backend:*/tests/*_rtg_tests.zed" \
-      "zed/lib:*/tests/*_tests.zed"; do
+      "zed/selfhost:name:*_rtg_tests.zed" \
+      "zed/backend:name:*_rtg_tests.zed" \
+      "zed/lib:path:*/tests/*_tests.zed"; do
       local root="${spec%%:*}"
-      local pat="${spec#*:}"
+      local rest="${spec#*:}"
+      local mode="${rest%%:*}"
+      local pat="${rest#*:}"
       [ -d "$root" ] || die "Q1: required discovery root missing: $root"
       cnt=0
-      while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        printf '%s\n' "$f"
-        cnt=$((cnt + 1))
-      done < <(find "$root" -path "$pat" -type f | LC_ALL=C sort)
+      if [ "$mode" = "name" ]; then
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          printf '%s\n' "$f"
+          cnt=$((cnt + 1))
+        done < <(find "$root" -type f -name "$pat" | LC_ALL=C sort)
+      else
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          printf '%s\n' "$f"
+          cnt=$((cnt + 1))
+        done < <(find "$root" -type f -path "$pat" | LC_ALL=C sort)
+      fi
       [ "$cnt" -gt 0 ] || die "Q2: discovery pattern ${root} (${pat}) matched 0 files"
     done
   ) | LC_ALL=C sort -u
+}
+
+# Q1: Ensure the canonical full-repo test discovery harness is present and aligned.
+require_check_all_test_suites() {
+  local harness="$REPO_ROOT/scripts/check_all_test_suites.sh"
+  [ -f "$harness" ] || die "Q1 fail-closed: missing full test discovery harness: $harness"
+}
+
+# Q1: Verify every tests/ directory under zed/selfhost, zed/backend, zed/lib and every leaf
+# directory under zed/tests contains >= 1 .zed file; prints four space-separated counts:
+#   <tests_leaf_dirs> <selfhost_test_dirs> <backend_test_dirs> <lib_test_dirs>
+audit_nonempty_test_directories() {
+  local d n direct_zed sub_dirs
+  local tests_leaf_dirs=0 selfhost_test_dirs=0 backend_test_dirs=0 lib_test_dirs=0
+  (
+    cd "$REPO_ROOT"
+    [ -d "zed/tests" ] || die "Q1: missing test root zed/tests"
+    while IFS= read -r d; do
+      [ -n "$d" ] || continue
+      direct_zed="$(find "$d" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
+      sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
+      if [ "$direct_zed" -eq 0 ] && [ "$sub_dirs" -gt 0 ]; then
+        continue
+      fi
+      [ "$direct_zed" -gt 0 ] || die "Q1/Q2 fail-closed: leaf test directory contains 0 .zed files: $d"
+      tests_leaf_dirs=$((tests_leaf_dirs + 1))
+    done < <(find zed/tests -type d | LC_ALL=C sort)
+    [ "$tests_leaf_dirs" -gt 0 ] || die "Q1/Q2 fail-closed: discovered 0 leaf test directories under zed/tests/"
+
+    for root in zed/selfhost zed/backend zed/lib; do
+      [ -d "$root" ] || die "Q1: missing test root $root"
+      local dir_cnt=0
+      while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        n="$(find "$d" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
+        [ "$n" -gt 0 ] || die "Q1/Q2 fail-closed: discovered empty tests/ directory (0 .zed files): $d"
+        dir_cnt=$((dir_cnt + 1))
+      done < <(find "$root" -type d -name tests | LC_ALL=C sort)
+      [ "$dir_cnt" -gt 0 ] || die "Q1/Q2 fail-closed: discovered 0 tests/ directories under ${root}/"
+      case "$root" in
+        zed/selfhost) selfhost_test_dirs="$dir_cnt" ;;
+        zed/backend) backend_test_dirs="$dir_cnt" ;;
+        zed/lib) lib_test_dirs="$dir_cnt" ;;
+      esac
+    done
+    printf '%d %d %d %d\n' "$tests_leaf_dirs" "$selfhost_test_dirs" "$backend_test_dirs" "$lib_test_dirs"
+  )
 }
 
 # Emits the deterministic sorted list of discovered check-only files verified during release smoke runs
@@ -1017,12 +1074,28 @@ collect_discovered_check_only_files() {
 }
 
 # Q1 deterministic discovered-vs-executed release test manifest generator.
-# Fails closed if any expected suite root is empty or required direct targets are missing.
+# Fails closed if any expected suite root or tests/ directory is empty, if any
+# discovered file is unaccounted for, if check_all_test_suites.sh is missing or
+# disagrees on suite totals, or if required direct targets are missing.
 generate_release_test_manifest() {
   local out_path="${1:-}"
   local json_mode="${2:-0}"
+  require_check_all_test_suites
   local tmp_dir
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_test_manifest.XXXXXX")"
+
+  local dir_counts_line tests_leaf_dirs selfhost_test_dirs backend_test_dirs lib_test_dirs
+  if ! dir_counts_line="$(audit_nonempty_test_directories)"; then
+    rm -rf "$tmp_dir"
+    exit 1
+  fi
+  read -r tests_leaf_dirs selfhost_test_dirs backend_test_dirs lib_test_dirs <<< "$dir_counts_line"
+
+  local harness_counts="$tmp_dir/harness_counts.txt"
+  if ! bash "$REPO_ROOT/scripts/check_all_test_suites.sh" --list-counts > "$harness_counts"; then
+    rm -rf "$tmp_dir"
+    die "Q1 fail-closed: scripts/check_all_test_suites.sh --list-counts failed"
+  fi
 
   local smoke_list="$tmp_dir/smoke_tested.txt"
   local rtg_all="$tmp_dir/rtg_all.txt"
@@ -1072,7 +1145,7 @@ generate_release_test_manifest() {
   ) > "$compile_fail"
 
   local pkg root cand_file pkg_smoke pkg_rtg pkg_chk pkg_cf pkg_def
-  local tot_disc=0 tot_smoke=0 tot_rtg=0 tot_chk=0 tot_cf=0 tot_def=0
+  local tot_disc=0 tot_smoke=0 tot_rtg=0 tot_chk=0 tot_cf=0 tot_def=0 tot_unacc=0
   local rows_txt="" rows_json=""
 
   for pkg in tests selfhost backend lib corpus; do
@@ -1097,9 +1170,17 @@ generate_release_test_manifest() {
       esac
     ) > "$cand_file"
 
-    local n_disc n_smoke n_rtg n_chk n_cf n_def
+    local n_disc n_smoke n_rtg n_chk n_cf n_def n_unacc harness_n
     n_disc="$(wc -l < "$cand_file" | tr -d ' ')"
     [ "$n_disc" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: discovered 0 candidate test files under $root"; }
+
+    if [ "$pkg" != "corpus" ]; then
+      harness_n="$(awk -v lbl="${root}/:" '$1 == "SUBTOTAL" && $2 == lbl { print $3; exit }' "$harness_counts")"
+      if [ -z "$harness_n" ] || [ "$harness_n" != "$n_disc" ]; then
+        rm -rf "$tmp_dir"
+        die "Q1 fail-closed: discovery drift for ${root}: manifest=${n_disc} vs check_all_test_suites.sh=${harness_n:-missing}"
+      fi
+    fi
 
     pkg_smoke="$tmp_dir/smoke_${pkg}.txt"
     pkg_rtg="$tmp_dir/rtg_${pkg}.txt"
@@ -1118,6 +1199,11 @@ generate_release_test_manifest() {
     n_chk="$(wc -l < "$pkg_chk" | tr -d ' ')"
     n_cf="$(wc -l < "$pkg_cf" | tr -d ' ')"
     n_def="$(wc -l < "$pkg_def" | tr -d ' ')"
+    n_unacc=$((n_disc - (n_smoke + n_rtg + n_chk + n_cf + n_def)))
+    if [ "$n_unacc" -ne 0 ]; then
+      rm -rf "$tmp_dir"
+      die "Q1 fail-closed: accounting mismatch for ${root} (discovered=${n_disc}, unaccounted=${n_unacc})"
+    fi
 
     tot_disc=$((tot_disc + n_disc))
     tot_smoke=$((tot_smoke + n_smoke))
@@ -1125,16 +1211,18 @@ generate_release_test_manifest() {
     tot_chk=$((tot_chk + n_chk))
     tot_cf=$((tot_cf + n_cf))
     tot_def=$((tot_def + n_def))
+    tot_unacc=$((tot_unacc + n_unacc))
 
-    rows_txt="${rows_txt}$(printf '  %-10s discovered=%-4d smoke_executed=%-4d rtg_executed=%-4d checked_only=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$root" "$n_disc" "$n_smoke" "$n_rtg" "$n_chk" "$n_cf" "$n_def")"$'\n'
+    rows_txt="${rows_txt}$(printf '  %-10s discovered=%-4d smoke_executed=%-4d rtg_executed=%-4d checked_only=%-4d compile_fail=%-3d deferred_full_harness=%-4d unaccounted=%d\n' "$root" "$n_disc" "$n_smoke" "$n_rtg" "$n_chk" "$n_cf" "$n_def" "$n_unacc")"$'\n'
     local jrow
-    jrow="$(printf '{"package":"%s","discovered":%d,"smoke_executed":%d,"rtg_executed":%d,"discovered_checked":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d}' "$root" "$n_disc" "$n_smoke" "$n_rtg" "$n_chk" "$n_cf" "$n_def")"
+    jrow="$(printf '{"package":"%s","discovered":%d,"smoke_executed":%d,"rtg_executed":%d,"discovered_checked":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d,"unaccounted":%d}' "$root" "$n_disc" "$n_smoke" "$n_rtg" "$n_chk" "$n_cf" "$n_def" "$n_unacc")"
     if [ -n "$rows_json" ]; then rows_json="${rows_json},${jrow}"; else rows_json="$jrow"; fi
   done
 
   [ "$tot_smoke" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: curated release smoke manifest has 0 executed files"; }
   [ "$tot_rtg" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: release manifest has 0 runnable RTG/stdlib test files"; }
   [ "$tot_chk" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: release manifest has 0 discovered check-only files"; }
+  [ "$tot_unacc" -eq 0 ] || { rm -rf "$tmp_dir"; die "Q1 fail-closed: total unaccounted files=${tot_unacc}"; }
 
   local smoke_total_all rtg_total_all check_only_total_all
   smoke_total_all="$(wc -l < "$smoke_list" | tr -d ' ')"
@@ -1145,13 +1233,14 @@ generate_release_test_manifest() {
   if [ "$json_mode" -eq 1 ]; then
     local smoke_json_arr
     smoke_json_arr="$(awk 'BEGIN{printf "["} NR>1{printf ","} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "\"%s\"", $0} END{printf "]"}' "$smoke_list")"
-    rendered="$(printf '{"schema":"zed.release_test_manifest.v1","suite_kind":"curated-release-smoke+rtg-exec","full_harness_owner":"scripts/check_all_test_suites.sh","exclusions":[{"category":"compile_fail_fixtures","owner":"diagnostics-suite","reason":"expected-diagnostic compile-fail fixtures under zed/tests/reject and zed/tests/diagnostics"},{"category":"deferred_full_harness","owner":"scripts/check_all_test_suites.sh","reason":"outside curated release smoke + RTG subset; executed by full discovery harness"}],"totals":{"discovered_candidates":%d,"smoke_executed":%d,"smoke_executed_unique":%d,"rtg_executed":%d,"rtg_executed_unique":%d,"discovered_checked":%d,"discovered_checked_unique":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d},"packages":[%s],"smoke_executed_files":%s}\n' \
-      "$tot_disc" "$tot_smoke" "$smoke_total_all" "$tot_rtg" "$rtg_total_all" "$tot_chk" "$check_only_total_all" "$tot_cf" "$tot_def" "$rows_json" "$smoke_json_arr")"
+    rendered="$(printf '{"schema":"zed.release_test_manifest.v1","suite_kind":"curated-release-smoke+rtg-exec","full_harness_owner":"scripts/check_all_test_suites.sh","exclusions":[{"category":"compile_fail_fixtures","owner":"diagnostics-suite","reason":"expected-diagnostic compile-fail fixtures under zed/tests/reject and zed/tests/diagnostics"},{"category":"deferred_full_harness","owner":"scripts/check_all_test_suites.sh","reason":"outside curated release smoke + RTG subset; executed by full discovery harness"}],"test_directories":{"tests_leaf_dirs":%d,"selfhost_test_dirs":%d,"backend_test_dirs":%d,"lib_test_dirs":%d},"totals":{"discovered_candidates":%d,"smoke_executed":%d,"smoke_executed_unique":%d,"rtg_executed":%d,"rtg_executed_unique":%d,"discovered_checked":%d,"discovered_checked_unique":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d,"unaccounted":%d},"packages":[%s],"smoke_executed_files":%s}\n' \
+      "$tests_leaf_dirs" "$selfhost_test_dirs" "$backend_test_dirs" "$lib_test_dirs" \
+      "$tot_disc" "$tot_smoke" "$smoke_total_all" "$tot_rtg" "$rtg_total_all" "$tot_chk" "$check_only_total_all" "$tot_cf" "$tot_def" "$tot_unacc" "$rows_json" "$smoke_json_arr")"
   else
-    rendered="==> Release Smoke & RTG Test Manifest (Q1/B11 discovered-vs-executed accounting)"$'\n'
+    rendered="==> Release Smoke & RTG Test Manifest (Q1/B11 discovered-vs-executed accounting; dirs: tests=${tests_leaf_dirs}, selfhost=${selfhost_test_dirs}, backend=${backend_test_dirs}, lib=${lib_test_dirs})"$'\n'
     rendered="${rendered}${rows_txt}"
-    rendered="${rendered}$(printf '  TOTAL      discovered=%-4d smoke_executed=%-4d rtg_executed=%-4d checked_only=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$tot_disc" "$tot_smoke" "$tot_rtg" "$tot_chk" "$tot_cf" "$tot_def")"$'\n'
-    rendered="${rendered}  NOTE: rtg_executed runs via scripts/check_all_test_suites.sh --run-rtg (compile+link+run); checked_only covers corpus/no-main files; deferred_full_harness owner: scripts/check_all_test_suites.sh."
+    rendered="${rendered}$(printf '  TOTAL      discovered=%-4d smoke_executed=%-4d rtg_executed=%-4d checked_only=%-4d compile_fail=%-3d deferred_full_harness=%-4d unaccounted=%d\n' "$tot_disc" "$tot_smoke" "$tot_rtg" "$tot_chk" "$tot_cf" "$tot_def" "$tot_unacc")"$'\n'
+    rendered="${rendered}  NOTE: rtg_executed runs via scripts/check_all_test_suites.sh --run-rtg (compile+link+run); checked_only covers corpus/no-main files; deferred_full_harness owner: scripts/check_all_test_suites.sh (pass --full-suites to run all suites)."
   fi
 
   rm -rf "$tmp_dir"
@@ -1177,7 +1266,7 @@ cmd_test_manifest() {
 
 cmd_test_suite() {
   local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
-  local suite_target="" suite_cc="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1
+  local suite_target="" suite_cc="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1 full_suites=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --bin-dir) bin_dir="$2"; shift 2 ;;
@@ -1189,6 +1278,7 @@ cmd_test_suite() {
       --timeout) suite_timeout="$2"; shift 2 ;;
       --jobs) suite_jobs="$2"; shift 2 ;;
       --skip-rtg) run_rtg=0; shift 1 ;;
+      --full-suites) full_suites=1; shift 1 ;;
       --manifest-out) manifest_out="$2"; shift 2 ;;
       *) die "unknown test-suite argument: $1" ;;
     esac
@@ -1363,7 +1453,28 @@ cmd_test_suite() {
   done
   [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
 
-  if [ "$run_rtg" -eq 1 ]; then
+  if [ "$full_suites" -eq 1 ]; then
+    echo "==> Executing FULL discovered repository test suites via scripts/check_all_test_suites.sh --run-tests --suite all (Q1)..."
+    local suite_cc_bin
+    suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
+    local -a full_args=(
+      --run-tests
+      --suite all
+      --manifest
+      --compiler "$bin"
+      --target "$suite_target"
+      --cc "$suite_cc_bin"
+      --timeout "$suite_timeout"
+      --jobs "$suite_jobs"
+    )
+    if [ -n "$runner" ]; then
+      full_args+=(--runner "$runner")
+    fi
+    if [ -n "$ext" ]; then
+      full_args+=(--ext "$ext")
+    fi
+    bash "$REPO_ROOT/scripts/check_all_test_suites.sh" "${full_args[@]}"
+  elif [ "$run_rtg" -eq 1 ]; then
     echo "==> Executing discovered RTG & stdlib regression suites via scripts/check_all_test_suites.sh --run-rtg (B11)..."
     local suite_cc_bin
     suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"

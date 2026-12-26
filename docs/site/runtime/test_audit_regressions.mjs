@@ -1233,99 +1233,37 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   );
   assert.ok(
     bootMd.includes('scripts/build_pure_zed_release.sh') &&
-      bootMd.includes('not separate git tags') &&
+      bootMd.includes('logical lineage labels') &&
+      bootMd.includes('zed/bootstrap/manifest.zed') &&
       bootMd.includes('--backend pure-zed'),
-    'M1/M2: BOOTSTRAP.md must clearly document pure-Zed release flow, v0.9.0 tag vs schema labels, and B7 v0.9.0 caveat',
+    'M1/M2: BOOTSTRAP.md must clearly document pure-Zed release flow, logical lineage labels in manifest.zed, and --backend pure-zed caveat',
   );
 }
 
-// 18. D3 (separated after all JS/WASM/widget/ARIA checks so runtime regressions always run
-//     independently): verify package.json wiring, design-doc <=500L hygiene with normalized
-//     relative paths (via fileURLToPath), and live diagnostic catalog count parity.
+// 18. D3: Keep JS/WASM/widget runtime regressions decoupled from design-doc LOC checks
+//     (which run standalone in runtime/test_design_hygiene.mjs via `npm run test:docs`),
+//     and verify docs/site/package.json wires both suites separately under `npm test`.
 {
   const pkgJson = JSON.parse(await fs.readFile(path.join(siteRoot, 'package.json'), 'utf8'));
   const scripts = pkgJson.scripts || {};
   const testScript = String(scripts.test || '');
   const auditScript = String(scripts['test:audit'] || '');
+  const docsScript = String(scripts['test:docs'] || '');
   assert.ok(
     testScript.includes('test_audit_regressions.mjs') ||
       (testScript.includes('test:audit') && auditScript.includes('test_audit_regressions.mjs')),
     'D3: docs/site/package.json test script must run runtime/test_audit_regressions.mjs',
   );
-
-  // Count live diagnostic rules directly from zed/selfhost/diag/diag_catalog_part*.zed.
-  const diagDir = path.join(repoRoot, 'zed/selfhost/diag');
-  const partFiles = (await fs.readdir(diagDir))
-    .filter((f) => /^diag_catalog_part.*\.zed$/.test(f))
-    .sort();
-  const liveRules = new Set();
-  for (const part of partFiles) {
-    const raw = await fs.readFile(path.join(diagDir, part), 'utf8');
-    const txt = raw.replace(/"\s*\n\s*\+\+\s*"/g, '');
-    for (const m of txt.matchAll(/rule_explain_new\(\s*"([EWR]_[A-Z0-9_]+)"/g)) {
-      liveRules.add(m[1]);
-    }
-    for (const m of txt.matchAll(/(?:^|"|\\n)([EWR]_[A-Z0-9_]+)\\t/gm)) {
-      liveRules.add(m[1]);
-    }
-  }
-  const liveCatalogCount = liveRules.size;
-  assert.ok(liveCatalogCount >= 400, `D3: expected >= 400 live catalog rules, got ${liveCatalogCount}`);
-
-  const docFailures = [];
-  const catalogSrc = await fs.readFile(path.join(diagDir, 'diag_catalog.zed'), 'utf8');
-  for (const m of catalogSrc.matchAll(/\b(?:all\s+|sorted\s+|ASCII-sorted\s+)(\d{3,4})(?:-(?:rule|element)|\s+rules)\b/gi)) {
-    const declared = Number(m[1]);
-    if (declared !== liveCatalogCount) {
-      docFailures.push(
-        `zed/selfhost/diag/diag_catalog.zed declares ${declared} rules, but live shards contain ${liveCatalogCount}`,
-      );
-    }
-  }
-
-  const designRoot = path.join(repoRoot, 'design');
-  const designFiles = [];
-  const walkDesign = async (dir) => {
-    for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) await walkDesign(full);
-      else if (ent.name.endsWith('.md')) designFiles.push(full);
-    }
-  };
-  await walkDesign(designRoot);
-  designFiles.sort();
-
-  const declaredDiagRe =
-    /(?:\ball\s+\*\*`?(\d{3,4})`?\*\*\s+(?:permanent\s+|cataloged\s+)?(?:`E_\*`\/`W_\*`\/`R_\*`\s+)?diagnostic|\*\*`?(\d{3,4})`?-code\*\*|\[(\d{3,4})-code\s+catalog\]|\b(\d{3,4})\s+(?:offline\s+)?(?:diagnostic|cataloged)\s+(?:rules?|codes?)\b)/gi;
-
-  let declaredDiagChecks = 0;
-  for (const filePath of designFiles) {
-    const rel = path.relative(repoRoot, filePath).split(path.sep).join('/');
-    const txt = await fs.readFile(filePath, 'utf8');
-    const lines = txt.split('\n').length - (txt.endsWith('\n') ? 1 : 0);
-    if (rel !== 'design/ZED_AUTHORING_PROMPT.md' && lines > 500) {
-      docFailures.push(`${rel} exceeds 500L limit (${lines} lines)`);
-    }
-    for (const m of txt.matchAll(declaredDiagRe)) {
-      declaredDiagChecks += 1;
-      const declared = Number(m[1] || m[2] || m[3] || m[4]);
-      if (declared < 400 || declared > liveCatalogCount) {
-        docFailures.push(
-          `${rel} declares out-of-range diagnostic count ${declared} (live catalog has ${liveCatalogCount} rules)`,
-        );
-      }
-    }
-  }
   assert.ok(
-    declaredDiagChecks >= 3,
-    `D3: expected >= 3 declared diagnostic catalog counts across design/, got ${declaredDiagChecks}`,
+    testScript.includes('test_design_hygiene.mjs') ||
+      (testScript.includes('test:docs') && docsScript.includes('test_design_hygiene.mjs')),
+    'D3: docs/site/package.json test script must run standalone runtime/test_design_hygiene.mjs',
   );
-
-  const portsDocRel = 'design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md';
-  const portsLines =
-    (await fs.readFile(path.join(repoRoot, portsDocRel), 'utf8')).trimEnd().split('\n').length;
-  assert.ok(portsLines <= 500, `D3: ${portsDocRel} must be <= 500L (got ${portsLines})`);
-  assert.equal(docFailures.length, 0, `D3 doc/catalog failures:\n${docFailures.join('\n')}`);
+  const hygieneSrc = await fs.readFile(path.join(here, 'test_design_hygiene.mjs'), 'utf8');
+  assert.ok(
+    hygieneSrc.includes('fileURLToPath') && hygieneSrc.includes('path.relative(repoRoot'),
+    'D3: standalone runtime/test_design_hygiene.mjs must use fileURLToPath and normalized relative paths',
+  );
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');
