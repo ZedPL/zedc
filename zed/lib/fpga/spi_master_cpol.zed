@@ -1,0 +1,489 @@
+//! Pure-Zed (`PortCaps = []`) configurable SPI Mode 0..3 (`CPOL`/`CPHA`) master shift-register controller
+//! with programmable CS setup/hold/inter-frame timing, cycle-accurate SPI slave model, bit-exact loopback
+//! verification, and deterministic Verilog-2001 emission (`zed/lib/fpga/spi_master_cpol.zed`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{rtl_int_to_str, rtl_valid_ident};
+
+/// Minimum and maximum SPI word bit-widths supported by the shift register.
+SPI_MIN_WORD_BITS = 1;
+
+SPI_MAX_WORD_BITS = 32;
+
+/// Minimum and maximum half-period clock divider (`f_sclk = f_sys / (2 * clk_div)`).
+SPI_MIN_CLK_DIV = 1;
+
+SPI_MAX_CLK_DIV = 65535;
+
+/// Maximum programmable chip-select setup, hold, or inter-frame delay in system clock cycles.
+SPI_MAX_CS_DELAY = 255;
+
+/// Maximum number of slave-select lines supported by one SPI master instance.
+SPI_MAX_SLAVES = 16;
+
+/// Fail-closed error atoms returned by SPI configuration, transfer, verification, and emission APIs.
+type SpiErr = #invalidMode
+    | #invalidWordBits
+    | #invalidClkDiv
+    | #invalidCsTiming
+    | #invalidSlave
+    | #invalidWord
+    | #busy
+    | #invalidBit
+    | #invalidName;
+
+/// Standard Motorola SPI clock polarity (`CPOL`) and clock phase (`CPHA`) modes 0..3.
+type SpiMode = #mode0 | #mode1 | #mode2 | #mode3;
+
+/// Serial shift bit order on MOSI/MISO.
+type SpiBitOrder = #msbFirst | #lsbFirst;
+
+/// Finite-state-machine phase of the SPI master controller.
+type SpiPhaseState = #idle | #csSetup | #shiftLead | #shiftTrail | #csHold | #csInterFrame;
+
+/// Static configuration of an SPI Mode 0..3 master controller.
+struct SpiConfig {
+    mode: SpiMode,
+    word_bits: int,
+    clk_div: int,
+    bit_order: SpiBitOrder,
+    cs_setup_cycles: int,
+    cs_hold_cycles: int,
+    cs_inter_frame_cycles: int,
+    cs_active_low: bool,
+    num_slaves: int,
+}
+
+/// Instantaneous external pin levels driven by the SPI master.
+struct SpiPins { sclk: int, mosi: int, cs_asserted: bool, cs_line: int, slave_idx: int }
+
+/// Cycle-accurate internal register state of the SPI master controller.
+struct SpiMasterState {
+    cfg: SpiConfig,
+    phase: SpiPhaseState,
+    slave_idx: int,
+    tx_shift: int,
+    rx_shift: int,
+    rx_word: int,
+    rx_valid: bool,
+    bit_index: int,
+    tick_cnt: int,
+    sclk: int,
+    mosi: int,
+    cs_asserted: bool,
+    sclk_edges: int,
+    sample_edges: int,
+    total_cycles: int,
+}
+
+/// Result of advancing [SpiMasterState] by one system clock cycle.
+struct SpiStepOut { state: SpiMasterState, pins: SpiPins, sampled_bit: int, frame_done: bool, rx_word: int }
+
+/// Cycle-accurate independent SPI slave shift register for full-duplex verification.
+struct SpiSlaveState {
+    cpol: int,
+    cpha: int,
+    word_bits: int,
+    bit_order: SpiBitOrder,
+    tx_word: int,
+    rx_shift: int,
+    bit_pos: int,
+    prev_sclk: int,
+    prev_cs: bool,
+    miso: int,
+    rx_word: int,
+    frame_done: bool,
+}
+
+/// Verification summary for a multi-frame SPI loopback exchange.
+struct SpiLoopbackReport {
+    mode: SpiMode,
+    cpol: int,
+    cpha: int,
+    word_bits: int,
+    frames_tested: int,
+    cycles_elapsed: int,
+    expected_cycles_per_frame: int,
+    sclk_edges_per_frame: int,
+    sample_edges_per_frame: int,
+    all_matched: bool,
+    mismatches: int,
+    rx_words: [int],
+}
+
+struct SpiFrameOutcome { st: SpiMasterState, got_done: bool, done_cyc: int, got_rx: int }
+
+/// Returns clock polarity `CPOL` (`0` = idle low, `1` = idle high) for [mode].
+spi_mode_cpol(mode: SpiMode) -> int = match mode { #mode0 -> 0, #mode1 -> 0, #mode2 -> 1, #mode3 -> 1 };
+
+/// Returns clock phase `CPHA` (`0` = sample leading edge, `1` = sample trailing edge) for [mode].
+spi_mode_cpha(mode: SpiMode) -> int = match mode { #mode0 -> 0, #mode1 -> 1, #mode2 -> 0, #mode3 -> 1 };
+
+/// Converts integer `(cpol, cpha)` pair (`0|1`, `0|1`) into a [SpiMode] (fail-closed).
+spi_mode_from_bits(cpol: int, cpha: int) -> SpiMode | SpiErr = if cpol == 0 && cpha == 0 {
+    #mode0
+} else if cpol == 0 && cpha == 1 { #mode1 } else if cpol == 1 && cpha == 0 { #mode2 } else if cpol == 1
+    && cpha == 1 { #mode3 } else { #invalidMode };
+
+/// Returns the bitmask `(1 << word_bits) - 1` for a valid SPI word width (`1..32`).
+spi_word_mask(word_bits: int) -> int = shl(1, word_bits) - 1;
+
+local bit_pos_for_index(idx: int, word_bits: int, order: SpiBitOrder) -> int = match order {
+    #msbFirst -> word_bits - 1 - idx,
+    #lsbFirst -> idx,
+};
+
+local extract_tx_bit(word: int, idx: int, word_bits: int, order: SpiBitOrder) -> int = bitAnd(
+    shr(word, bit_pos_for_index(idx, word_bits, order)),
+    1,
+);
+
+local insert_rx_bit(acc: int, bit_val: int, idx: int, word_bits: int, order: SpiBitOrder) -> int = if bit_val
+    == 0 { acc } else { bitOr(acc, shl(1, bit_pos_for_index(idx, word_bits, order))) };
+
+/// Exact sys_clk cycles from transfer start to CS deassertion (`frame_done`).
+spi_expected_frame_cycles(cfg: SpiConfig) -> int = cfg.cs_setup_cycles
+    + (2 * cfg.word_bits - 1) * cfg.clk_div
+    + cfg.cs_hold_cycles;
+
+/// Exact sys_clk cycles from transfer start until controller returns to `#idle`.
+spi_expected_total_cycles(cfg: SpiConfig) -> int = spi_expected_frame_cycles(cfg) + cfg.cs_inter_frame_cycles;
+
+/// Validates an [SpiConfig] against all timing, divider, width, and slave-count bounds.
+spi_validate_config(cfg: SpiConfig) -> bool | SpiErr = if cfg.word_bits < SPI_MIN_WORD_BITS
+    || cfg.word_bits > SPI_MAX_WORD_BITS { #invalidWordBits } else if cfg.clk_div < SPI_MIN_CLK_DIV
+    || cfg.clk_div > SPI_MAX_CLK_DIV { #invalidClkDiv } else if cfg.cs_setup_cycles < 1
+    || cfg.cs_setup_cycles > SPI_MAX_CS_DELAY
+    || cfg.cs_hold_cycles < 1
+    || cfg.cs_hold_cycles > SPI_MAX_CS_DELAY
+    || cfg.cs_inter_frame_cycles < 0
+    || cfg.cs_inter_frame_cycles > SPI_MAX_CS_DELAY { #invalidCsTiming } else if cfg.num_slaves < 1
+    || cfg.num_slaves > SPI_MAX_SLAVES { #invalidSlave } else { true };
+
+/// Returns the current external [SpiPins] view of [st].
+spi_master_pins(st: SpiMasterState) -> SpiPins = SpiPins(
+    sclk: st.sclk,
+    mosi: st.mosi,
+    cs_asserted: st.cs_asserted,
+    cs_line: if st.cs_asserted == st.cfg.cs_active_low { 0 } else { 1 },
+    slave_idx: st.slave_idx,
+);
+
+local mk_step_out(st: SpiMasterState, sampled_bit: int, frame_done: bool) -> SpiStepOut = SpiStepOut(
+    state: st,
+    pins: spi_master_pins(st),
+    sampled_bit:,
+    frame_done:,
+    rx_word: st.rx_word,
+);
+
+local hold_tick(st: SpiMasterState) -> SpiStepOut = mk_step_out(
+    st with { tick_cnt = st.tick_cnt - 1, rx_valid = false, total_cycles = st.total_cycles + 1 },
+    -1,
+    false,
+);
+
+/// Initializes a validated SPI master controller in `#idle` with SCLK at `CPOL` and CS deasserted.
+spi_master_init(cfg: SpiConfig) -> SpiMasterState | SpiErr = match spi_validate_config(cfg) {
+    (e is SpiErr) -> e,
+    _ -> SpiMasterState(
+        cfg:,
+        phase: #idle,
+        slave_idx: 0,
+        tx_shift: 0,
+        rx_shift: 0,
+        rx_word: 0,
+        rx_valid: false,
+        bit_index: 0,
+        tick_cnt: 0,
+        sclk: spi_mode_cpol(cfg.mode),
+        mosi: 0,
+        cs_asserted: false,
+        sclk_edges: 0,
+        sample_edges: 0,
+        total_cycles: 0,
+    ),
+};
+
+/// Starts a new SPI frame on [slave_idx] transmitting [tx_word] (requires `#idle` state).
+spi_start_transfer(st: SpiMasterState, slave_idx: int, tx_word: int) -> SpiMasterState | SpiErr {
+    mask = spi_word_mask(st.cfg.word_bits);
+    if st.phase != #idle { #busy } else if slave_idx < 0 || slave_idx >= st.cfg.num_slaves {
+        #invalidSlave
+    } else if tx_word < 0 || tx_word > mask { #invalidWord } else {
+        cpol = spi_mode_cpol(st.cfg.mode);
+        cpha = spi_mode_cpha(st.cfg.mode);
+        init_mosi = if cpha == 0 { extract_tx_bit(tx_word, 0, st.cfg.word_bits, st.cfg.bit_order) } else {
+            0
+        };
+        st with {
+            phase = #csSetup,
+            slave_idx = slave_idx,
+            tx_shift = tx_word,
+            rx_shift = 0,
+            rx_valid = false,
+            bit_index = 0,
+            tick_cnt = st.cfg.cs_setup_cycles,
+            sclk = cpol,
+            mosi = init_mosi,
+            cs_asserted = true,
+            sclk_edges = 0,
+            sample_edges = 0,
+        }
+    }
+}
+
+local step_leading_edge(st: SpiMasterState, miso_in: int) -> SpiStepOut {
+    cpol = spi_mode_cpol(st.cfg.mode);
+    cpha = spi_mode_cpha(st.cfg.mode);
+    rx_nxt = if cpha == 0 {
+        insert_rx_bit(st.rx_shift, miso_in, st.bit_index, st.cfg.word_bits, st.cfg.bit_order)
+    } else { st.rx_shift };
+    mosi_nxt = if cpha == 1 {
+        extract_tx_bit(st.tx_shift, st.bit_index, st.cfg.word_bits, st.cfg.bit_order)
+    } else { st.mosi };
+    nxt = st with {
+        phase = #shiftLead,
+        tick_cnt = st.cfg.clk_div,
+        sclk = 1 - cpol,
+        mosi = mosi_nxt,
+        rx_shift = rx_nxt,
+        rx_valid = false,
+        sclk_edges = st.sclk_edges + 1,
+        sample_edges = st.sample_edges + if cpha == 0 { 1 } else { 0 },
+        total_cycles = st.total_cycles + 1,
+    };
+    mk_step_out(nxt, if cpha == 0 { miso_in } else { -1 }, false)
+}
+
+local step_trailing_edge(st: SpiMasterState, miso_in: int) -> SpiStepOut {
+    cpol = spi_mode_cpol(st.cfg.mode);
+    cpha = spi_mode_cpha(st.cfg.mode);
+    rx_nxt = if cpha == 1 {
+        insert_rx_bit(st.rx_shift, miso_in, st.bit_index, st.cfg.word_bits, st.cfg.bit_order)
+    } else { st.rx_shift };
+    last_bit = st.bit_index + 1 >= st.cfg.word_bits;
+    nxt_idx = if last_bit { st.bit_index } else { st.bit_index + 1 };
+    mosi_nxt = if !last_bit && cpha == 0 {
+        extract_tx_bit(st.tx_shift, nxt_idx, st.cfg.word_bits, st.cfg.bit_order)
+    } else { st.mosi };
+    nxt = st with {
+        phase = if last_bit { #csHold } else { #shiftTrail },
+        tick_cnt = if last_bit { st.cfg.cs_hold_cycles } else { st.cfg.clk_div },
+        sclk = cpol,
+        mosi = mosi_nxt,
+        rx_shift = rx_nxt,
+        rx_word = if last_bit { rx_nxt } else { st.rx_word },
+        rx_valid = false,
+        bit_index = nxt_idx,
+        sclk_edges = st.sclk_edges + 1,
+        sample_edges = st.sample_edges + if cpha == 1 { 1 } else { 0 },
+        total_cycles = st.total_cycles + 1,
+    };
+    mk_step_out(nxt, if cpha == 1 { miso_in } else { -1 }, false)
+}
+
+/// Advances the SPI master controller by one system clock tick with input [miso_in] (`0|1`).
+spi_step(st: SpiMasterState, miso_in: int) -> SpiStepOut | SpiErr = if miso_in != 0 && miso_in != 1 {
+    #invalidBit
+} else {
+    match st.phase {
+        #idle -> mk_step_out(st with { rx_valid = false, total_cycles = st.total_cycles + 1 }, -1, false),
+        #csSetup -> if st.tick_cnt > 1 { hold_tick(st) } else { step_leading_edge(st, miso_in) },
+        #shiftLead -> if st.tick_cnt > 1 { hold_tick(st) } else { step_trailing_edge(st, miso_in) },
+        #shiftTrail -> if st.tick_cnt > 1 { hold_tick(st) } else { step_leading_edge(st, miso_in) },
+        #csHold -> if st.tick_cnt > 1 { hold_tick(st) } else {
+            nxt_phase = if st.cfg.cs_inter_frame_cycles > 0 { #csInterFrame } else { #idle };
+            mk_step_out(
+                st with {
+                    phase = nxt_phase,
+                    tick_cnt = st.cfg.cs_inter_frame_cycles,
+                    cs_asserted = false,
+                    rx_valid = true,
+                    total_cycles = st.total_cycles + 1,
+                },
+                -1,
+                true,
+            )
+        },
+        #csInterFrame -> {
+            done_gap = st.tick_cnt <= 1;
+            mk_step_out(
+                st with {
+                    phase = if done_gap { #idle } else { #csInterFrame },
+                    tick_cnt = if done_gap { 0 } else { st.tick_cnt - 1 },
+                    rx_valid = false,
+                    total_cycles = st.total_cycles + 1,
+                },
+                -1,
+                false,
+            )
+        },
+    }
+};
+
+/// Initializes an independent SPI slave shift register matching [cfg] with [tx_word].
+spi_slave_init(cfg: SpiConfig, tx_word: int) -> SpiSlaveState | SpiErr = match spi_validate_config(cfg) {
+    (e is SpiErr) -> e,
+    _ -> if tx_word < 0 || tx_word > spi_word_mask(cfg.word_bits) { #invalidWord } else {
+        cpol = spi_mode_cpol(cfg.mode);
+        cpha = spi_mode_cpha(cfg.mode);
+        m0 = if cpha == 0 { extract_tx_bit(tx_word, 0, cfg.word_bits, cfg.bit_order) } else { 0 };
+        SpiSlaveState(
+            cpol:,
+            cpha:,
+            word_bits: cfg.word_bits,
+            bit_order: cfg.bit_order,
+            tx_word:,
+            rx_shift: 0,
+            bit_pos: 0,
+            prev_sclk: cpol,
+            prev_cs: false,
+            miso: m0,
+            rx_word: 0,
+            frame_done: false,
+        )
+    },
+};
+
+/// Advances [SpiSlaveState] by observing external `(sclk, mosi, cs_asserted)` lines.
+spi_slave_step(slv: SpiSlaveState, sclk: int, mosi: int, cs_asserted: bool) -> SpiSlaveState {
+    if !cs_asserted {
+        done = slv.prev_cs && slv.bit_pos >= slv.word_bits;
+        rx_w = if done { slv.rx_shift } else { slv.rx_word };
+        slv with { prev_sclk = sclk, prev_cs = false, rx_word = rx_w, frame_done = done }
+    } else {
+        lead = slv.prev_sclk == slv.cpol && sclk == 1 - slv.cpol;
+        trail = slv.prev_sclk == 1 - slv.cpol && sclk == slv.cpol;
+        active = slv.bit_pos < slv.word_bits;
+        if lead && active {
+            if slv.cpha == 0 {
+                rx1 = insert_rx_bit(slv.rx_shift, mosi, slv.bit_pos, slv.word_bits, slv.bit_order);
+                slv with { rx_shift = rx1, prev_sclk = sclk, prev_cs = true, frame_done = false }
+            } else {
+                m1 = extract_tx_bit(slv.tx_word, slv.bit_pos, slv.word_bits, slv.bit_order);
+                slv with { miso = m1, prev_sclk = sclk, prev_cs = true, frame_done = false }
+            }
+        } else if trail && active {
+            bp1 = slv.bit_pos + 1;
+            if slv.cpha == 0 {
+                m1 = if bp1 < slv.word_bits {
+                    extract_tx_bit(slv.tx_word, bp1, slv.word_bits, slv.bit_order)
+                } else { slv.miso };
+                slv with { bit_pos = bp1, miso = m1, prev_sclk = sclk, prev_cs = true, frame_done = false }
+            } else {
+                rx1 = insert_rx_bit(slv.rx_shift, mosi, slv.bit_pos, slv.word_bits, slv.bit_order);
+                slv with {
+                    rx_shift = rx1,
+                    bit_pos = bp1,
+                    prev_sclk = sclk,
+                    prev_cs = true,
+                    frame_done = false,
+                }
+            }
+        } else { slv with { prev_sclk = sclk, prev_cs = true, frame_done = false } }
+    }
+}
+
+local run_loopback_frame(s_go: SpiMasterState, exp_total: int) -> SpiFrameOutcome {
+    fr = loop cyc {
+        initial .cur = s_go;
+        initial .got_done = false;
+        initial .done_cyc = -1;
+        initial .got_rx = -1;
+        while cyc < exp_total;
+        match spi_step(cur, cur.mosi) {
+            (o is SpiStepOut) -> {
+                cur' = o.state;
+                if o.frame_done {
+                    got_done' = true;
+                    done_cyc' = cyc + 1;
+                    got_rx' = o.rx_word;
+                };
+            },
+            _ -> {},
+        };
+    };
+    SpiFrameOutcome(st: fr.cur, got_done: fr.got_done, done_cyc: fr.done_cyc, got_rx: fr.got_rx)
+}
+
+/// Runs bit-exact wire loopback (`MISO = MOSI`) over all [tx_words] and verifies timing & edges.
+spi_verify_loopback(cfg: SpiConfig, slave_idx: int, tx_words: [int]) -> SpiLoopbackReport | SpiErr {
+    match spi_master_init(cfg) {
+        (e is SpiErr) -> e,
+        (st0 is SpiMasterState) -> {
+            exp_frame = spi_expected_frame_cycles(cfg);
+            exp_total = spi_expected_total_cycles(cfg);
+            res = loop i {
+                initial .st = st0;
+                initial .rx: [int] = [];
+                initial .mismatches = 0;
+                initial .err_code = 0;
+                initial .last_sclk = 0;
+                initial .last_samp = 0;
+                while err_code == 0 && i < tx_words.len;
+                w = tx_words[i];
+                match spi_start_transfer(st, slave_idx, w) {
+                    (e is SpiErr) -> {
+                        err_code' = if e == #invalidSlave { 1 } else { 2 };
+                    },
+                    (s_go is SpiMasterState) -> {
+                        fr = run_loopback_frame(s_go, exp_total);
+                        bad = !fr.got_done
+                            || fr.done_cyc != exp_frame
+                            || fr.got_rx != w
+                            || fr.st.phase != #idle
+                            || fr.st.sclk_edges != 2 * cfg.word_bits
+                            || fr.st.sample_edges != cfg.word_bits;
+                        st' = fr.st;
+                        rx*.push(fr.got_rx);
+                        mismatches' = mismatches + if bad { 1 } else { 0 };
+                        last_sclk' = fr.st.sclk_edges;
+                        last_samp' = fr.st.sample_edges;
+                    },
+                };
+            };
+            if res.err_code == 1 { #invalidSlave } else if res.err_code == 2 { #invalidWord } else {
+                SpiLoopbackReport(
+                    mode: cfg.mode,
+                    cpol: spi_mode_cpol(cfg.mode),
+                    cpha: spi_mode_cpha(cfg.mode),
+                    word_bits: cfg.word_bits,
+                    frames_tested: tx_words.len,
+                    cycles_elapsed: res.st.total_cycles,
+                    expected_cycles_per_frame: exp_frame,
+                    sclk_edges_per_frame: res.last_sclk,
+                    sample_edges_per_frame: res.last_samp,
+                    all_matched: res.mismatches == 0,
+                    mismatches: res.mismatches,
+                    rx_words: res.rx,
+                )
+            }
+        },
+    }
+}
+
+/// Emits deterministic Verilog-2001 RTL module header and parameter block for [cfg].
+spi_emit_verilog(cfg: SpiConfig, mod_name: Utf8String) -> Utf8String | SpiErr = match spi_validate_config(
+    cfg,
+) {
+    (e is SpiErr) -> e,
+    _ -> if !rtl_valid_ident(mod_name) { #invalidName } else {
+        i2s = rtl_int_to_str;
+        wh = i2s(cfg.word_bits - 1);
+        ch = i2s(cfg.num_slaves - 1);
+        msb = if cfg.bit_order == #msbFirst { "1" } else { "0" };
+        act = if cfg.cs_active_low { "1" } else { "0" };
+        h0 = "module " ++ mod_name ++ " #(parameter integer CPOL=" ++ i2s(spi_mode_cpol(cfg.mode));
+        h1 = ", CPHA=" ++ i2s(spi_mode_cpha(cfg.mode)) ++ ", WORD_BITS=" ++ i2s(cfg.word_bits);
+        h2 = ", CLK_DIV=" ++ i2s(cfg.clk_div) ++ ", CS_SETUP=" ++ i2s(cfg.cs_setup_cycles);
+        h3 = ", CS_HOLD=" ++ i2s(cfg.cs_hold_cycles) ++ ", CS_INTER=" ++ i2s(cfg.cs_inter_frame_cycles);
+        h4 = ", MSB_FIRST=" ++ msb ++ ", CS_ACTIVE_LOW=" ++ act ++ ") (\n";
+        p0 = "  input wire clk, rst_n, start, input wire [" ++ wh ++ ":0] tx_data,\n";
+        p1 = "  output reg [" ++ wh ++ ":0] rx_data, output reg rx_valid, output wire busy,\n";
+        p2 = "  output reg sclk, mosi, input wire miso, output reg [" ++ ch ++ ":0] cs_n\n);\n";
+        ft = "  // frame_cycles=" ++ i2s(spi_expected_frame_cycles(cfg)) ++ "\nendmodule\n";
+        h0 ++ h1 ++ h2 ++ h3 ++ h4 ++ p0 ++ p1 ++ p2 ++ ft
+    },
+};
