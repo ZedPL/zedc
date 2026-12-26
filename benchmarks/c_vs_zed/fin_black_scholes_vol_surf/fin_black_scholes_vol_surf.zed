@@ -1,0 +1,1099 @@
+//! Implied Volatility Surface Newton/Brent Solver + Crank-Nicolson American Option PDE Pricer
+//! (`PortCaps = []`).
+//!
+//! Performs a deterministic two-stage quantitative finance workload:
+//!   1. Calibrates a multi-maturity, multi-strike Black-Scholes-Merton implied volatility surface across
+//!      PRNG-perturbed SVI market snapshots using a safeguarded Hybrid Newton-Raphson + Brent's method root
+//!      finder, then evaluates analytical Greeks (Delta, Gamma, Vega, Theta).
+//!   2. Interpolates implied volatilities from the calibrated surface and prices a portfolio of American and
+//!      European Calls/Puts on a log-spot finite-difference grid using Rannacher implicit startup +
+//!      Crank-Nicolson time stepping, an O(M) tridiagonal Thomas solver, and Projected SOR (PSOR)
+//!      early-exercise complementarity sweeps.
+//!
+//! Uses deterministic split-32 xorshift64 PRNG, range-reduced ln, Cody-Waite exp, Hart/West full-precision
+//! normal CDF (zero libm drift), in-place `.set(...)` buffer reuse, and split-32 64-bit FNV-1a checksums.
+
+local BASE_SNAPS = 48;
+
+local N_MAT = 10;
+
+local N_STRIKE = 21;
+
+local SURF_SIZE = 210;
+
+local PDE_M = 160;
+
+local PDE_NODES = 161;
+
+local PDE_N = 120;
+
+local PDE_STRIKES = 8;
+
+local PDE_MATS = 10;
+
+local S0 = 100.0;
+
+local RATE = 0.045;
+
+local DIV_Q = 0.015;
+
+local INV_SQRT_2PI = 0.3989422804014327;
+
+local INV_2P32 = 1.0 / 4294967296.0;
+
+local U32_MASK = 4294967295;
+
+local U24_MASK = 16777215;
+
+local HASH_BIAS = 2147483648;
+
+local FNV64_OFF_HI = 3421674724;
+
+local FNV64_OFF_LO = 2216829733;
+
+local MATS: [f64] = [0.08, 0.16, 0.25, 0.40, 0.55, 0.75, 1.00, 1.35, 1.75, 2.25];
+
+local PDE_K: [f64] = [75.0, 85.0, 92.0, 96.0, 100.0, 105.0, 112.0, 125.0];
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split-32 unsigned 64-bit integer (overflow-free in signed 64-bit int).
+struct U64Split { hi: int = 0, lo: int = 0 }
+
+/// Analytical Black-Scholes-Merton price and Greeks.
+struct BsOut { price: f64 = 0.0, delta: f64 = 0.0, gamma: f64 = 0.0, vega: f64 = 0.0, theta: f64 = 0.0 }
+
+/// Result of Hybrid Newton-Raphson + Brent implied volatility solve.
+struct IvOut {
+    vol: f64 = 0.0,
+    err: f64 = 0.0,
+    newton_steps: int = 0,
+    brent_steps: int = 0,
+    bisect_steps: int = 0,
+    converged: int = 0,
+}
+
+/// Output of a single Crank-Nicolson PDE option valuation.
+struct PdeOut { price: f64 = 0.0, delta: f64 = 0.0, gamma: f64 = 0.0, theta: f64 = 0.0, ex_bound: f64 = 0.0 }
+
+/// Reusable finite-difference grid buffers for zero-allocation Thomas + PSOR steps.
+struct PdeBufs {
+    v: [f64] = [],
+    v_prev: [f64] = [],
+    payoff: [f64] = [],
+    rhs: [f64] = [],
+    c_prime: [f64] = [],
+    d_prime: [f64] = [],
+}
+
+/// Paired PDE valuation output and uniquely owned reusable grid buffers.
+struct PdeRunOut { out: PdeOut = PdeOut(), bufs: PdeBufs = PdeBufs() }
+
+/// Result of Stage 1 volatility surface calibration across market snapshots.
+struct SurfStageOut {
+    surf: [f64] = [],
+    surf_h: U64Split = U64Split(),
+    sum_atm_vol: f64 = 0.0,
+    sum_skew: f64 = 0.0,
+    max_iv_err: f64 = 0.0,
+    total_newton: int = 0,
+    total_brent: int = 0,
+    total_bisect: int = 0,
+    iv_solves: int = 0,
+}
+
+/// Aggregated benchmark metrics and FNV-1a checksums.
+struct BenchSummary {
+    atm_vol_e6: int = 0,
+    skew_e6: int = 0,
+    max_iv_err_e9: int = 0,
+    am_put_e6: int = 0,
+    eu_put_e6: int = 0,
+    am_call_e6: int = 0,
+    eu_call_e6: int = 0,
+    ee_prem_e6: int = 0,
+    pde_delta_e6: int = 0,
+    pde_gamma_e6: int = 0,
+    pde_theta_e6: int = 0,
+    ex_bound_e6: int = 0,
+    newton_steps: int = 0,
+    brent_steps: int = 0,
+    bisect_steps: int = 0,
+    iv_solves: int = 0,
+    pde_solves: int = 0,
+    surf_h: U64Split = U64Split(),
+    pde_h: U64Split = U64Split(),
+}
+
+/// Computes the next low 32-bit word of a split-32 64-bit FNV-1a byte fold.
+local fnv_next_lo(lo: int, b: int) -> int {
+    xlo = bitXor(lo, bitAnd(b, 255));
+    bitAnd(xlo * 435, U32_MASK)
+}
+
+/// Computes the next high 32-bit word of a split-32 64-bit FNV-1a byte fold.
+local fnv_next_hi(hi: int, lo: int, b: int) -> int {
+    xlo = bitXor(lo, bitAnd(b, 255));
+    carry = shr(xlo * 435, 32);
+    sh_hi = bitAnd(xlo, U24_MASK) * 256;
+    bitAnd(hi * 435 + carry + sh_hi, U32_MASK)
+}
+
+/// Folds a 32-bit little-endian integer into split-32 64-bit FNV-1a state.
+local fnv_u32(h: U64Split, v: int) -> U64Split {
+    b0 = bitAnd(v, 255);
+    h1 = fnv_next_hi(h.hi, h.lo, b0);
+    l1 = fnv_next_lo(h.lo, b0);
+    b1 = bitAnd(shr(v, 8), 255);
+    h2 = fnv_next_hi(h1, l1, b1);
+    l2 = fnv_next_lo(l1, b1);
+    b2 = bitAnd(shr(v, 16), 255);
+    h3 = fnv_next_hi(h2, l2, b2);
+    l3 = fnv_next_lo(l2, b2);
+    b3 = bitAnd(shr(v, 24), 255);
+    U64Split(hi: fnv_next_hi(h3, l3, b3), lo: fnv_next_lo(l3, b3))
+}
+
+/// Exact overflow-free split-32 Marsaglia xorshift64 (13, 7, 17).
+local xorshift64_next(s: U64Split) -> U64Split {
+    lo1 = bitXor(s.lo, bitAnd(shl(s.lo, 13), U32_MASK));
+    hi1 = bitXor(s.hi, bitAnd(bitOr(shl(s.hi, 13), shr(s.lo, 19)), U32_MASK));
+    lo2 = bitXor(lo1, bitAnd(bitOr(shr(lo1, 7), shl(hi1, 25)), U32_MASK));
+    hi2 = bitXor(hi1, shr(hi1, 7));
+    lo3 = bitXor(lo2, bitAnd(shl(lo2, 17), U32_MASK));
+    hi3 = bitXor(hi2, bitAnd(bitOr(shl(hi2, 17), shr(lo2, 15)), U32_MASK));
+    U64Split(hi: hi3, lo: lo3)
+}
+
+/// Bounds-checked in-place `[f64]` write helper.
+local set_f64(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+/// Bounds-checked `[f64]` read helper.
+local get_f64(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+/// Deterministic absolute value.
+local det_abs(x: f64) -> f64 = if x < 0.0 { -x } else { x };
+
+/// Deterministic maximum of two f64 values.
+local det_max(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+/// Deterministic minimum of two f64 values.
+local det_min(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+/// Deterministic range-reduced natural logarithm with zero libm drift.
+local det_ln(x: f64) -> f64 {
+    r1 = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m >= 1.4142135623730951;
+        m' = m * 0.5;
+        k' = k + 1;
+    };
+    r2 = loop {
+        initial .m = r1.m;
+        initial .k = r1.k;
+        while m < 0.7071067811865476;
+        m' = m * 2.0;
+        k' = k - 1;
+    };
+    s = (r2.m - 1.0) / (r2.m + 1.0);
+    s2 = s * s;
+    p0 = 1.0 / 15.0;
+    p1 = 1.0 / 13.0 + s2 * p0;
+    p2 = 1.0 / 11.0 + s2 * p1;
+    p3 = 1.0 / 9.0 + s2 * p2;
+    p4 = 1.0 / 7.0 + s2 * p3;
+    p5 = 1.0 / 5.0 + s2 * p4;
+    p6 = 1.0 / 3.0 + s2 * p5;
+    p7 = 1.0 + s2 * p6;
+    2.0 * s * p7 + f64(r2.k) * 0.6931471805599453
+}
+
+/// Deterministic Cody-Waite range-reduced exponential with zero libm drift.
+local det_exp(x: f64) -> f64 {
+    if x < -700.0 { 0.0 } else if x > 700.0 { 1.0e304 } else {
+        inv_ln2 = 1.4426950408889634;
+        ln2_hi = 0.6931471805599453;
+        ln2_lo = 2.3190468138462996e-17;
+        shift = if x >= 0.0 { 0.5 } else { -0.5 };
+        k = int(x * inv_ln2 + shift);
+        dk = f64(k);
+        r = x - dk * ln2_hi - dk * ln2_lo;
+        p0 = 1.0 / 39916800.0;
+        p1 = 1.0 / 3628800.0 + r * p0;
+        p2 = 1.0 / 362880.0 + r * p1;
+        p3 = 1.0 / 40320.0 + r * p2;
+        p4 = 1.0 / 5040.0 + r * p3;
+        p5 = 1.0 / 720.0 + r * p4;
+        p6 = 1.0 / 120.0 + r * p5;
+        p7 = 1.0 / 24.0 + r * p6;
+        p8 = 1.0 / 6.0 + r * p7;
+        p9 = 0.5 + r * p8;
+        p10 = 1.0 + r * p9;
+        p11 = 1.0 + r * p10;
+        s1 = loop {
+            initial .p = p11;
+            initial .rem = k;
+            while rem > 0;
+            p' = p * 2.0;
+            rem' = rem - 1;
+        };
+        s2 = loop {
+            initial .p = s1.p;
+            initial .rem = s1.rem;
+            while rem < 0;
+            p' = p * 0.5;
+            rem' = rem + 1;
+        };
+        s2.p
+    }
+}
+
+/// Deterministic standard normal PDF.
+local det_norm_pdf(x: f64) -> f64 = INV_SQRT_2PI * det_exp(-0.5 * x * x);
+
+/// Full-precision Hart (1968) / West (2009) standard normal CDF with zero libm drift.
+local det_norm_cdf(x: f64) -> f64 {
+    z = det_abs(x);
+    c = if z > 37.0 { 0.0 } else {
+        ev = det_exp(-0.5 * z * z);
+        if z < 7.071067811865475 {
+            b1 = 3.526249659989109e-02 * z + 0.7003830644436881;
+            b2 = b1 * z + 6.37396220353165;
+            b3 = b2 * z + 33.912866078383;
+            b4 = b3 * z + 112.0792914978709;
+            b5 = b4 * z + 221.2135961699311;
+            b6 = b5 * z + 220.2068679123761;
+            num = ev * b6;
+            d1 = 8.838834764831844e-02 * z + 1.755667163182642;
+            d2 = d1 * z + 16.06417757920695;
+            d3 = d2 * z + 86.78073220294608;
+            d4 = d3 * z + 296.5642487796737;
+            d5 = d4 * z + 637.3336333788311;
+            d6 = d5 * z + 793.8265125199484;
+            d7 = d6 * z + 440.4137358247522;
+            num / d7
+        } else {
+            r1 = z + 0.65;
+            r2 = z + 4.0 / r1;
+            r3 = z + 3.0 / r2;
+            r4 = z + 2.0 / r3;
+            r5 = z + 1.0 / r4;
+            ev / (r5 * 2.506628274631001)
+        }
+    };
+    if x > 0.0 { 1.0 - c } else { c }
+}
+
+/// Evaluates analytical Black-Scholes-Merton price and Greeks.
+local bs_eval(spot: f64, strike: f64, rate: f64, div_q: f64, ttm: f64, vol: f64, is_call: int) -> BsOut {
+    sqrt_t = sqrt(ttm);
+    vs = vol * sqrt_t;
+    d1 = (det_ln(spot / strike) + (rate - div_q + 0.5 * vol * vol) * ttm) / vs;
+    d2 = d1 - vs;
+    df_r = det_exp(-rate * ttm);
+    df_q = det_exp(-div_q * ttm);
+    nd1 = det_norm_cdf(d1);
+    nd2 = det_norm_cdf(d2);
+    pdf1 = det_norm_pdf(d1);
+    vega = spot * df_q * pdf1 * sqrt_t;
+    gamma = df_q * pdf1 / (spot * vs);
+    common_th = -(spot * df_q * pdf1 * vol) / (2.0 * sqrt_t);
+    if is_call != 0 {
+        BsOut(
+            price: spot * df_q * nd1 - strike * df_r * nd2,
+            delta: df_q * nd1,
+            gamma:,
+            vega:,
+            theta: common_th + div_q * spot * df_q * nd1 - rate * strike * df_r * nd2,
+        )
+    } else {
+        nmd1 = det_norm_cdf(-d1);
+        nmd2 = det_norm_cdf(-d2);
+        BsOut(
+            price: strike * df_r * nmd2 - spot * df_q * nmd1,
+            delta: df_q * (nd1 - 1.0),
+            gamma:,
+            vega:,
+            theta: common_th - div_q * spot * df_q * nmd1 + rate * strike * df_r * nmd2,
+        )
+    }
+}
+
+/// Evaluates synthetic SVI-parameterized true implied volatility.
+local svi_true_vol(log_m: f64, ttm: f64, shift_a: f64, shift_rho: f64) -> f64 {
+    a = 0.018 + 0.014 * ttm + shift_a;
+    b = 0.14 / (1.0 + 0.35 * ttm);
+    rho = -0.58 + shift_rho;
+    m = -0.02 + 0.015 * ttm;
+    sig = 0.18 + 0.04 * sqrt(ttm);
+    dm = log_m - m;
+    total_var = a + b * (rho * dm + sqrt(dm * dm + sig * sig));
+    sqrt(det_max(total_var, 0.0025))
+}
+
+/// Computes a single safeguarded Newton/Brent/Bisection trial step.
+struct StepChoice { s: f64 = 0.0, kind: int = 2 }
+
+local choose_iv_step(
+    a: f64,
+    fa: f64,
+    b: f64,
+    fb: f64,
+    c: f64,
+    fc: f64,
+    e: f64,
+    xm: f64,
+    vega: f64,
+    tol: f64,
+) -> StepChoice {
+    br_lo = det_min(a, b);
+    br_hi = det_max(a, b);
+    if vega > 1.0e-5 {
+        s_nr = b - fb / vega;
+        if s_nr > br_lo && s_nr < br_hi { StepChoice(s: s_nr, kind: 0) } else {
+            choose_brent_step(a, fa, b, fb, c, fc, e, xm, tol)
+        }
+    } else { choose_brent_step(a, fa, b, fb, c, fc, e, xm, tol) }
+}
+
+/// Computes Brent's IQI/secant step with bisection safeguard.
+local choose_brent_step(
+    a: f64,
+    fa: f64,
+    b: f64,
+    fb: f64,
+    c: f64,
+    fc: f64,
+    e: f64,
+    xm: f64,
+    tol: f64,
+) -> StepChoice {
+    if det_abs(e) >= tol && det_abs(fc) > det_abs(fb) {
+        s_b = if a == c {
+            r_sec = fb / fc;
+            q_sec = 1.0 - r_sec;
+            if det_abs(q_sec) > 1.0e-15 { b - fb * (b - c) / (fb - fc) } else { b + xm }
+        } else {
+            q_i = fc / fa;
+            r_i = fb / fa;
+            s_i = fb / fc;
+            p_i = s_i * (2.0 * xm * q_i * (q_i - r_i) - (b - c) * (r_i - 1.0));
+            denom_i = (q_i - 1.0) * (r_i - 1.0) * (s_i - 1.0);
+            if det_abs(denom_i) > 1.0e-15 { b + p_i / denom_i } else { b + xm }
+        };
+        bound1 = (3.0 * a + b) * 0.25;
+        lo_b = det_min(bound1, b);
+        hi_b = det_max(bound1, b);
+        step_b = det_abs(s_b - b);
+        if s_b > lo_b && s_b < hi_b && step_b < 0.5 * det_abs(e) { StepChoice(s: s_b, kind: 1) } else {
+            StepChoice(s: b + xm, kind: 2)
+        }
+    } else { StepChoice(s: b + xm, kind: 2) }
+}
+
+/// Solves for implied volatility via safeguarded Hybrid Newton-Raphson + Brent's method.
+local solve_iv_newton_brent(
+    spot: f64,
+    strike: f64,
+    rate: f64,
+    div_q: f64,
+    ttm: f64,
+    mkt_price: f64,
+    is_call: int,
+) -> IvOut {
+    lo = 0.005;
+    hi = 4.0;
+    flo = bs_eval(spot, strike, rate, div_q, ttm, lo, is_call).price - mkt_price;
+    fhi = bs_eval(spot, strike, rate, div_q, ttm, hi, is_call).price - mkt_price;
+    fwd = spot * det_exp((rate - div_q) * ttm);
+    lk = det_abs(det_ln(fwd / strike));
+    g0 = sqrt(2.0 * lk / ttm);
+    g1 = if g0 < 0.12 { 0.24 } else { g0 };
+    guess = if g1 > 1.8 { 1.8 } else { g1 };
+    fg = bs_eval(spot, strike, rate, div_q, ttm, guess, is_call).price - mkt_price;
+    a0 = if fg * flo <= 0.0 { lo } else { hi };
+    fa0 = if fg * flo <= 0.0 { flo } else { fhi };
+    swap0 = det_abs(fa0) < det_abs(fg);
+    ia = if swap0 { guess } else { a0 };
+    ifa = if swap0 { fg } else { fa0 };
+    ib = if swap0 { a0 } else { guess };
+    ifb = if swap0 { fa0 } else { fg };
+    fin = loop it {
+        initial .a = ia;
+        initial .fa = ifa;
+        initial .b = ib;
+        initial .fb = ifb;
+        initial .c = ia;
+        initial .fc = ifa;
+        initial .d = ib - ia;
+        initial .e = ib - ia;
+        initial .n_st = 0;
+        initial .b_st = 0;
+        initial .bi_st = 0;
+        initial .done = 0;
+        while it < 64 && done == 0;
+        xm = 0.5 * (a - b);
+        tol = 1.0e-11;
+        conv = det_abs(fb) <= 1.0e-12 || det_abs(xm) <= tol;
+        cur = if conv { BsOut() } else { bs_eval(spot, strike, rate, div_q, ttm, b, is_call) };
+        ch = if conv { StepChoice(s: b, kind: 0) } else {
+            choose_iv_step(a, fa, b, fb, c, fc, e, xm, cur.vega, tol)
+        };
+        nxt = if conv { BsOut() } else { bs_eval(spot, strike, rate, div_q, ttm, ch.s, is_call) };
+        fs = nxt.price - mkt_price;
+        na1 = if conv { a } else if fa * fs <= 0.0 { a } else { ch.s };
+        nfa1 = if conv { fa } else if fa * fs <= 0.0 { fa } else { fs };
+        nb1 = if conv { b } else if fa * fs <= 0.0 { ch.s } else { b };
+        nfb1 = if conv { fb } else if fa * fs <= 0.0 { fs } else { fb };
+        sw = !conv && det_abs(nfa1) < det_abs(nfb1);
+        a' = if sw { nb1 } else { na1 };
+        fa' = if sw { nfb1 } else { nfa1 };
+        b' = if sw { na1 } else { nb1 };
+        fb' = if sw { nfa1 } else { nfb1 };
+        c' = if conv { c } else { b };
+        fc' = if conv { fc } else { fb };
+        e' = if conv { e } else { d };
+        d' = if conv { d } else { ch.s - b };
+        n_st' = if !conv && ch.kind == 0 { n_st + 1 } else { n_st };
+        b_st' = if !conv && ch.kind == 1 { b_st + 1 } else { b_st };
+        bi_st' = if !conv && ch.kind == 2 { bi_st + 1 } else { bi_st };
+        done' = if conv { 1 } else { 0 };
+    };
+    IvOut(
+        vol: fin.b,
+        err: det_abs(fin.fb),
+        newton_steps: fin.n_st,
+        brent_steps: fin.b_st,
+        bisect_steps: fin.bi_st,
+        converged: fin.done,
+    )
+}
+
+/// Bilinear interpolation on the calibrated (maturity, strike) implied volatility grid.
+local interp_vol_surface(surf: [f64], ttm: f64, strike: f64) -> f64 {
+    tr = loop {
+        initial .ti = 0;
+        while ti < N_MAT - 2 && get_f64(MATS, ti + 1) < ttm;
+        ti' = ti + 1;
+    };
+    ti = tr.ti;
+    t0 = get_f64(MATS, ti);
+    t1 = get_f64(MATS, ti + 1);
+    wt0 = (ttm - t0) / (t1 - t0);
+    wt = det_min(1.0, det_max(0.0, wt0));
+    kf = (strike - 60.0) * 0.25;
+    ki0 = int(kf);
+    ki1 = if ki0 < 0 { 0 } else { ki0 };
+    ki = if ki1 > N_STRIKE - 2 { N_STRIKE - 2 } else { ki1 };
+    wk0 = kf - f64(ki);
+    wk = det_min(1.0, det_max(0.0, wk0));
+    v00 = get_f64(surf, ti * N_STRIKE + ki);
+    v01 = get_f64(surf, ti * N_STRIKE + ki + 1);
+    v10 = get_f64(surf, (ti + 1) * N_STRIKE + ki);
+    v11 = get_f64(surf, (ti + 1) * N_STRIKE + ki + 1);
+    v0 = v00 + wk * (v01 - v00);
+    v1 = v10 + wk * (v11 - v10);
+    v0 + wt * (v1 - v0)
+}
+
+/// O(M) tridiagonal Thomas solver with in-place buffer reuse.
+local thomas_solve(bufs: PdeBufs, a_sub: f64, a_diag: f64, a_sup: f64, bc_lo: f64, bc_hi: f64) -> PdeBufs {
+    v0 = set_f64(set_f64(bufs.v, 0, bc_lo), PDE_M, bc_hi);
+    inv_b1 = 1.0 / a_diag;
+    cp1 = set_f64(bufs.c_prime, 1, a_sup * inv_b1);
+    dp1 = set_f64(bufs.d_prime, 1, get_f64(bufs.rhs, 1) * inv_b1);
+    fwd = loop j {
+        initial .cp = cp1;
+        initial .dp = dp1;
+        while j < PDE_M - 2;
+        idx = j + 2;
+        denom = a_diag - a_sub * get_f64(cp, idx - 1);
+        inv_d = 1.0 / denom;
+        cp' = set_f64(cp, idx, a_sup * inv_d);
+        dp' = set_f64(dp, idx, (get_f64(bufs.rhs, idx) - a_sub * get_f64(dp, idx - 1)) * inv_d);
+    };
+    v1 = set_f64(v0, PDE_M - 1, get_f64(fwd.dp, PDE_M - 1));
+    bwd = loop k {
+        initial .v = v1;
+        while k < PDE_M - 2;
+        idx = PDE_M - 2 - k;
+        val = get_f64(fwd.dp, idx) - get_f64(fwd.cp, idx) * get_f64(v, idx + 1);
+        v' = set_f64(v, idx, val);
+    };
+    PdeBufs(
+        v: bwd.v,
+        v_prev: bufs.v_prev,
+        payoff: bufs.payoff,
+        rhs: bufs.rhs,
+        c_prime: fwd.cp,
+        d_prime: fwd.dp,
+    )
+}
+
+/// Applies early-exercise projection and 3 Projected SOR (PSOR) complementarity sweeps.
+local apply_american_psor(
+    v_in: [f64],
+    payoff: [f64],
+    rhs: [f64],
+    a_sub: f64,
+    a_diag: f64,
+    a_sup: f64,
+) -> [f64] {
+    proj = loop k {
+        initial .v = v_in;
+        while k < PDE_M - 1;
+        j = k + 1;
+        vj = get_f64(v, j);
+        pj = get_f64(payoff, j);
+        v' = if vj < pj { set_f64(v, j, pj) } else { v };
+    };
+    omega = 1.15;
+    inv_diag = 1.0 / a_diag;
+    sw_res = loop sw {
+        initial .v = proj.v;
+        while sw < 3;
+        inner = loop k {
+            initial .vi = v;
+            while k < PDE_M - 1;
+            j = k + 1;
+            gs = (get_f64(rhs, j) - a_sub * get_f64(vi, j - 1) - a_sup * get_f64(vi, j + 1)) * inv_diag;
+            vj = get_f64(vi, j);
+            cand = vj + omega * (gs - vj);
+            vi' = set_f64(vi, j, det_max(get_f64(payoff, j), cand));
+        };
+        v' = inner.vi;
+    };
+    sw_res.v
+}
+
+/// Advances the PDE grid by one implicit/Crank-Nicolson time step.
+local pde_step(
+    bufs: PdeBufs,
+    alpha: f64,
+    beta: f64,
+    gamma_c: f64,
+    dt_step: f64,
+    theta_s: f64,
+    bc_lo: f64,
+    bc_hi: f64,
+    is_american: int,
+) -> PdeBufs {
+    a_sub = -theta_s * dt_step * alpha;
+    a_diag = 1.0 - theta_s * dt_step * beta;
+    a_sup = -theta_s * dt_step * gamma_c;
+    r_sub = (1.0 - theta_s) * dt_step * alpha;
+    r_diag = 1.0 + (1.0 - theta_s) * dt_step * beta;
+    r_sup = (1.0 - theta_s) * dt_step * gamma_c;
+    cp_prev = loop j {
+        initial .vp = bufs.v_prev;
+        while j < PDE_NODES;
+        vp' = set_f64(vp, j, get_f64(bufs.v, j));
+    };
+    vp = cp_prev.vp;
+    rhs_res = loop k {
+        initial .rhs = bufs.rhs;
+        while k < PDE_M - 1;
+        j = k + 1;
+        val0 = r_sub * get_f64(vp, j - 1) + r_diag * get_f64(vp, j) + r_sup * get_f64(vp, j + 1);
+        val1 = if j == 1 { val0 - a_sub * bc_lo } else { val0 };
+        val2 = if j == PDE_M - 1 { val1 - a_sup * bc_hi } else { val1 };
+        rhs' = set_f64(rhs, j, val2);
+    };
+    b1 = PdeBufs(
+        v: bufs.v,
+        v_prev: vp,
+        payoff: bufs.payoff,
+        rhs: rhs_res.rhs,
+        c_prime: bufs.c_prime,
+        d_prime: bufs.d_prime,
+    );
+    b2 = thomas_solve(b1, a_sub, a_diag, a_sup, bc_lo, bc_hi);
+    if is_american != 0 {
+        v_am = apply_american_psor(b2.v, b2.payoff, b2.rhs, a_sub, a_diag, a_sup);
+        PdeBufs(
+            v: v_am,
+            v_prev: b2.v_prev,
+            payoff: b2.payoff,
+            rhs: b2.rhs,
+            c_prime: b2.c_prime,
+            d_prime: b2.d_prime,
+        )
+    } else { b2 }
+}
+
+/// Computes Dirichlet boundary values for a call or put at time-to-maturity `tau`.
+struct BcPair { lo: f64 = 0.0, hi: f64 = 0.0 }
+
+local pde_bcs(
+    strike: f64,
+    s_min: f64,
+    s_max: f64,
+    rate: f64,
+    div_q: f64,
+    tau: f64,
+    is_call: int,
+    is_american: int,
+) -> BcPair {
+    df_r = det_exp(-rate * tau);
+    df_q = det_exp(-div_q * tau);
+    if is_call != 0 {
+        hi = if is_american != 0 { det_max(s_max - strike, 0.0) } else {
+            det_max(s_max * df_q - strike * df_r, 0.0)
+        };
+        BcPair(lo: 0.0, hi:)
+    } else {
+        lo = if is_american != 0 { det_max(strike - s_min, 0.0) } else {
+            det_max(strike * df_r - s_min * df_q, 0.0)
+        };
+        BcPair(lo:, hi: 0.0)
+    }
+}
+
+/// Extracts early-exercise free-boundary spot price from the solved PDE slice.
+local find_ex_bound(
+    v: [f64],
+    payoff: [f64],
+    strike: f64,
+    x_min: f64,
+    dx: f64,
+    is_call: int,
+    is_american: int,
+) -> f64 {
+    if is_american == 0 { 0.0 } else if is_call == 0 {
+        res = loop k {
+            initial .ej = 0;
+            while k < PDE_M - 1;
+            j = k + 1;
+            pj = get_f64(payoff, j);
+            hit = pj > 0.0 && get_f64(v, j) <= pj + 1.0e-7;
+            ej' = if hit { j } else { ej };
+        };
+        if res.ej > 0 { strike * det_exp(x_min + f64(res.ej) * dx) } else { 0.0 }
+    } else {
+        res = loop k {
+            initial .ej = PDE_M;
+            while k < PDE_M - 1;
+            j = PDE_M - 1 - k;
+            pj = get_f64(payoff, j);
+            hit = pj > 0.0 && get_f64(v, j) <= pj + 1.0e-7;
+            ej' = if hit { j } else { ej };
+        };
+        if res.ej < PDE_M { strike * det_exp(x_min + f64(res.ej) * dx) } else { 0.0 }
+    }
+}
+
+/// Prices an American or European option using Rannacher + Crank-Nicolson PDE solver.
+local price_pde_cn(
+    bufs: PdeBufs,
+    spot: f64,
+    strike: f64,
+    rate: f64,
+    div_q: f64,
+    ttm: f64,
+    vol: f64,
+    is_call: int,
+    is_american: int,
+) -> PdeRunOut {
+    sqrt_t = sqrt(ttm);
+    x0 = det_ln(spot / strike);
+    span_x = det_max(4.5 * vol * sqrt_t, det_abs(x0) + 1.5 * vol * sqrt_t + 0.35);
+    x_min = -span_x;
+    dx = 2.0 * span_x / f64(PDE_M);
+    init_g = loop j {
+        initial .pay = bufs.payoff;
+        initial .v = bufs.v;
+        initial .vp = bufs.v_prev;
+        while j < PDE_NODES;
+        xj = x_min + f64(j) * dx;
+        sj = strike * det_exp(xj);
+        p = if is_call != 0 { det_max(sj - strike, 0.0) } else { det_max(strike - sj, 0.0) };
+        pay' = set_f64(pay, j, p);
+        v' = set_f64(v, j, p);
+        vp' = set_f64(vp, j, p);
+    };
+    b0 = PdeBufs(
+        v: init_g.v,
+        v_prev: init_g.vp,
+        payoff: init_g.pay,
+        rhs: bufs.rhs,
+        c_prime: bufs.c_prime,
+        d_prime: bufs.d_prime,
+    );
+    sig2 = vol * vol;
+    mu = rate - div_q - 0.5 * sig2;
+    inv_dx = 1.0 / dx;
+    inv_dx2 = inv_dx * inv_dx;
+    alpha = 0.5 * sig2 * inv_dx2 - 0.5 * mu * inv_dx;
+    beta = -sig2 * inv_dx2 - rate;
+    gamma_c = 0.5 * sig2 * inv_dx2 + 0.5 * mu * inv_dx;
+    dt = ttm / f64(PDE_N);
+    s_min = strike * det_exp(x_min);
+    s_max = strike * det_exp(span_x);
+    rann = loop rstep {
+        initial .b = b0;
+        initial .tau = 0.0;
+        while rstep < 4;
+        hdt = 0.5 * dt;
+        ntau = tau + hdt;
+        bc = pde_bcs(strike, s_min, s_max, rate, div_q, ntau, is_call, is_american);
+        b' = pde_step(b, alpha, beta, gamma_c, hdt, 1.0, bc.lo, bc.hi, is_american);
+        tau' = ntau;
+    };
+    cn = loop st {
+        initial .b = rann.b;
+        initial .tau = rann.tau;
+        while st < PDE_N - 2;
+        ntau = tau + dt;
+        bc = pde_bcs(strike, s_min, s_max, rate, div_q, ntau, is_call, is_american);
+        b' = pde_step(b, alpha, beta, gamma_c, dt, 0.5, bc.lo, bc.hi, is_american);
+        tau' = ntau;
+    };
+    idx_f = (x0 - x_min) * inv_dx;
+    ic0 = int(idx_f + 0.5);
+    ic1 = if ic0 < 2 { 2 } else { ic0 };
+    ic = if ic1 > PDE_M - 2 { PDE_M - 2 } else { ic1 };
+    u = idx_f - f64(ic);
+    vm = get_f64(cn.b.v, ic - 1);
+    v0 = get_f64(cn.b.v, ic);
+    vp = get_f64(cn.b.v, ic + 1);
+    price = 0.5 * u * (u - 1.0) * vm + (1.0 - u * u) * v0 + 0.5 * u * (u + 1.0) * vp;
+    dv_dx = ((u - 0.5) * vm - 2.0 * u * v0 + (u + 0.5) * vp) * inv_dx;
+    d2v_dx2 = (vm - 2.0 * v0 + vp) * inv_dx2;
+    pm = get_f64(cn.b.v_prev, ic - 1);
+    p0 = get_f64(cn.b.v_prev, ic);
+    pp = get_f64(cn.b.v_prev, ic + 1);
+    price_prev = 0.5 * u * (u - 1.0) * pm + (1.0 - u * u) * p0 + 0.5 * u * (u + 1.0) * pp;
+    ex_b = find_ex_bound(cn.b.v, cn.b.payoff, strike, x_min, dx, is_call, is_american);
+    out = PdeOut(
+        price:,
+        delta: dv_dx / spot,
+        gamma: (d2v_dx2 - dv_dx) / (spot * spot),
+        theta: -(price - price_prev) / dt,
+        ex_bound: ex_b,
+    );
+    PdeRunOut(out:, bufs: cn.b)
+}
+
+/// Rounds a floating-point value to nearest signed integer scaled by 1e6.
+local round_signed_e6(x: f64) -> int {
+    s = x * 1000000.0;
+    if s >= 0.0 { int(s + 0.5) } else { int(s - 0.5) }
+}
+
+/// Rounds a floating-point value to nearest signed integer scaled by 1e9.
+local round_signed_e9(x: f64) -> int {
+    s = x * 1000000000.0;
+    if s >= 0.0 { int(s + 0.5) } else { int(s - 0.5) }
+}
+
+/// Quantizes a float at 1e-4 resolution into a biased unsigned 32-bit hash word.
+local quant_hash_e4(x: f64) -> int {
+    s = x * 10000.0;
+    q = if s >= 0.0 { int(s + 0.5) } else { int(s - 0.5) };
+    bitAnd(q + HASH_BIAS, U32_MASK)
+}
+
+/// Runs Stage 1 implied volatility surface calibration across `n_snaps` snapshots.
+local run_vol_surface_stage(n_snaps: int) -> SurfStageOut {
+    init_surf = for _ in 0..<SURF_SIZE { 0.25 };
+    fin = loop snap {
+        initial .rng = U64Split(hi: 2654435769, lo: 2246822507);
+        initial .surf = init_surf;
+        initial .surf_h = U64Split(hi: FNV64_OFF_HI, lo: FNV64_OFF_LO);
+        initial .sum_atm = 0.0;
+        initial .sum_sk = 0.0;
+        initial .max_err = 0.0;
+        initial .tot_nr = 0;
+        initial .tot_br = 0;
+        initial .tot_bi = 0;
+        initial .solves = 0;
+        while snap < n_snaps;
+        rng1 = xorshift64_next(rng);
+        shift_a = (f64(rng1.lo) * INV_2P32 - 0.5) * 0.012;
+        shift_rho = (f64(rng1.hi) * INV_2P32 - 0.5) * 0.14;
+        mat_res = loop ti {
+            initial .mrng = rng1;
+            initial .msurf = surf;
+            initial .mh = surf_h;
+            initial .matm = sum_atm;
+            initial .msk = sum_sk;
+            initial .merr = max_err;
+            initial .mnr = tot_nr;
+            initial .mbr = tot_br;
+            initial .mbi = tot_bi;
+            initial .msolv = solves;
+            while ti < N_MAT;
+            ttm = get_f64(MATS, ti);
+            fwd = S0 * det_exp((RATE - DIV_Q) * ttm);
+            k_res = loop ki {
+                initial .krng = mrng;
+                initial .ksurf = msurf;
+                initial .kh = mh;
+                initial .kerr = merr;
+                initial .knr = mnr;
+                initial .kbr = mbr;
+                initial .kbi = mbi;
+                initial .ksolv = msolv;
+                while ki < N_STRIKE;
+                strike = 60.0 + 4.0 * f64(ki);
+                log_m = det_ln(strike / fwd);
+                krng1 = xorshift64_next(krng);
+                micro = (f64(krng1.lo) * INV_2P32 - 0.5) * 0.004;
+                tv0 = svi_true_vol(log_m, ttm, shift_a, shift_rho) + micro;
+                true_v = if tv0 < 0.05 { 0.05 } else { tv0 };
+                is_call = if strike >= fwd { 1 } else { 0 };
+                mkt = bs_eval(S0, strike, RATE, DIV_Q, ttm, true_v, is_call);
+                iv = solve_iv_newton_brent(S0, strike, RATE, DIV_Q, ttm, mkt.price, is_call);
+                rec = bs_eval(S0, strike, RATE, DIV_Q, ttm, iv.vol, is_call);
+                kh1 = fnv_u32(kh, quant_hash_e4(iv.vol));
+                kh2 = fnv_u32(kh1, quant_hash_e4(rec.delta));
+                krng' = krng1;
+                ksurf' = set_f64(ksurf, ti * N_STRIKE + ki, iv.vol);
+                kh' = fnv_u32(kh2, quant_hash_e4(rec.vega));
+                kerr' = if iv.err > kerr { iv.err } else { kerr };
+                knr' = knr + iv.newton_steps;
+                kbr' = kbr + iv.brent_steps;
+                kbi' = kbi + iv.bisect_steps;
+                ksolv' = ksolv + 1;
+            };
+            v_atm = get_f64(k_res.ksurf, ti * N_STRIKE + 10);
+            v_dn = get_f64(k_res.ksurf, ti * N_STRIKE + 5);
+            v_up = get_f64(k_res.ksurf, ti * N_STRIKE + 15);
+            mrng' = k_res.krng;
+            msurf' = k_res.ksurf;
+            mh' = k_res.kh;
+            matm' = matm + v_atm;
+            msk' = msk + (v_dn - v_up);
+            merr' = k_res.kerr;
+            mnr' = k_res.knr;
+            mbr' = k_res.kbr;
+            mbi' = k_res.kbi;
+            msolv' = k_res.ksolv;
+        };
+        rng' = mat_res.mrng;
+        surf' = mat_res.msurf;
+        surf_h' = mat_res.mh;
+        sum_atm' = mat_res.matm;
+        sum_sk' = mat_res.msk;
+        max_err' = mat_res.merr;
+        tot_nr' = mat_res.mnr;
+        tot_br' = mat_res.mbr;
+        tot_bi' = mat_res.mbi;
+        solves' = mat_res.msolv;
+    };
+    SurfStageOut(
+        surf: fin.surf,
+        surf_h: fin.surf_h,
+        sum_atm_vol: fin.sum_atm,
+        sum_skew: fin.sum_sk,
+        max_iv_err: fin.max_err,
+        total_newton: fin.tot_nr,
+        total_brent: fin.tot_br,
+        total_bisect: fin.tot_bi,
+        iv_solves: fin.solves,
+    )
+}
+
+/// Allocates zero-initialized reusable PDE grid buffers.
+local make_pde_bufs() -> PdeBufs = PdeBufs(
+    v: for _ in 0..<PDE_NODES { 0.0 },
+    v_prev: for _ in 0..<PDE_NODES { 0.0 },
+    payoff: for _ in 0..<PDE_NODES { 0.0 },
+    rhs: for _ in 0..<PDE_NODES { 0.0 },
+    c_prime: for _ in 0..<PDE_NODES { 0.0 },
+    d_prime: for _ in 0..<PDE_NODES { 0.0 },
+);
+
+/// Executes both benchmark stages and aggregates deterministic summary metrics.
+local run_bench(scale: int) -> BenchSummary {
+    n_snaps = scale * BASE_SNAPS;
+    st1 = run_vol_surface_stage(n_snaps);
+    pde_fin = loop rep {
+        initial .bufs = make_pde_bufs();
+        initial .pde_h = U64Split(hi: FNV64_OFF_HI, lo: FNV64_OFF_LO);
+        initial .s_ap = 0.0;
+        initial .s_ep = 0.0;
+        initial .s_ac = 0.0;
+        initial .s_ec = 0.0;
+        initial .s_ee = 0.0;
+        initial .s_dl = 0.0;
+        initial .s_gm = 0.0;
+        initial .s_th = 0.0;
+        initial .s_ex = 0.0;
+        initial .psolv = 0;
+        while rep < scale;
+        rep_bump = f64(rep) * 0.002;
+        m_res = loop mi {
+            initial .mb = bufs;
+            initial .mh = pde_h;
+            initial .map = s_ap;
+            initial .mep = s_ep;
+            initial .mac = s_ac;
+            initial .mec = s_ec;
+            initial .mee = s_ee;
+            initial .mdl = s_dl;
+            initial .mgm = s_gm;
+            initial .mth = s_th;
+            initial .mex = s_ex;
+            initial .ms = psolv;
+            while mi < PDE_MATS;
+            ttm = get_f64(MATS, mi);
+            k_res = loop ki {
+                initial .kb = mb;
+                initial .kh = mh;
+                initial .kap = map;
+                initial .kep = mep;
+                initial .kac = mac;
+                initial .kec = mec;
+                initial .kee = mee;
+                initial .kdl = mdl;
+                initial .kgm = mgm;
+                initial .kth = mth;
+                initial .kex = mex;
+                initial .ks = ms;
+                while ki < PDE_STRIKES;
+                strike = get_f64(PDE_K, ki);
+                vol = interp_vol_surface(st1.surf, ttm, strike) + rep_bump;
+                r1 = price_pde_cn(kb, S0, strike, RATE, DIV_Q, ttm, vol, 0, 1);
+                r2 = price_pde_cn(r1.bufs, S0, strike, RATE, DIV_Q, ttm, vol, 0, 0);
+                r3 = price_pde_cn(r2.bufs, S0, strike, RATE, DIV_Q + 0.025, ttm, vol, 1, 1);
+                r4 = price_pde_cn(r3.bufs, S0, strike, RATE, DIV_Q + 0.025, ttm, vol, 1, 0);
+                h1 = fnv_u32(kh, quant_hash_e4(r1.out.price));
+                h2 = fnv_u32(h1, quant_hash_e4(r2.out.price));
+                h3 = fnv_u32(h2, quant_hash_e4(r3.out.price));
+                h4 = fnv_u32(h3, quant_hash_e4(r4.out.price));
+                kb' = r4.bufs;
+                kh' = fnv_u32(h4, quant_hash_e4(r1.out.ex_bound));
+                kap' = kap + r1.out.price;
+                kep' = kep + r2.out.price;
+                kac' = kac + r3.out.price;
+                kec' = kec + r4.out.price;
+                kee' = kee + (r1.out.price - r2.out.price) + (r3.out.price - r4.out.price);
+                kdl' = kdl + r1.out.delta + r3.out.delta;
+                kgm' = kgm + r1.out.gamma + r3.out.gamma;
+                kth' = kth + r1.out.theta + r3.out.theta;
+                kex' = kex + r1.out.ex_bound;
+                ks' = ks + 4;
+            };
+            mb' = k_res.kb;
+            mh' = k_res.kh;
+            map' = k_res.kap;
+            mep' = k_res.kep;
+            mac' = k_res.kac;
+            mec' = k_res.kec;
+            mee' = k_res.kee;
+            mdl' = k_res.kdl;
+            mgm' = k_res.kgm;
+            mth' = k_res.kth;
+            mex' = k_res.kex;
+            ms' = k_res.ks;
+        };
+        bufs' = m_res.mb;
+        pde_h' = m_res.mh;
+        s_ap' = m_res.map;
+        s_ep' = m_res.mep;
+        s_ac' = m_res.mac;
+        s_ec' = m_res.mec;
+        s_ee' = m_res.mee;
+        s_dl' = m_res.mdl;
+        s_gm' = m_res.mgm;
+        s_th' = m_res.mth;
+        s_ex' = m_res.mex;
+        psolv' = m_res.ms;
+    };
+    n_mat_tot = f64(n_snaps * N_MAT);
+    n_pairs = f64(scale * PDE_MATS * PDE_STRIKES);
+    BenchSummary(
+        atm_vol_e6: round_signed_e6(st1.sum_atm_vol / n_mat_tot),
+        skew_e6: round_signed_e6(st1.sum_skew / n_mat_tot),
+        max_iv_err_e9: round_signed_e9(st1.max_iv_err),
+        am_put_e6: round_signed_e6(pde_fin.s_ap / n_pairs),
+        eu_put_e6: round_signed_e6(pde_fin.s_ep / n_pairs),
+        am_call_e6: round_signed_e6(pde_fin.s_ac / n_pairs),
+        eu_call_e6: round_signed_e6(pde_fin.s_ec / n_pairs),
+        ee_prem_e6: round_signed_e6(pde_fin.s_ee / n_pairs),
+        pde_delta_e6: round_signed_e6(pde_fin.s_dl / (2.0 * n_pairs)),
+        pde_gamma_e6: round_signed_e6(pde_fin.s_gm / (2.0 * n_pairs)),
+        pde_theta_e6: round_signed_e6(pde_fin.s_th / (2.0 * n_pairs)),
+        ex_bound_e6: round_signed_e6(pde_fin.s_ex / n_pairs),
+        newton_steps: st1.total_newton,
+        brent_steps: st1.total_brent,
+        bisect_steps: st1.total_bisect,
+        iv_solves: st1.iv_solves,
+        pde_solves: pde_fin.psolv,
+        surf_h: st1.surf_h,
+        pde_h: pde_fin.pde_h,
+    )
+}
+
+/// Formats a 4-bit nibble as a lowercase hexadecimal character.
+local hex_digit(n: int) -> Utf8String = if n >= 0 && n < HEX_CH.len { HEX_CH[n] } else { "0" };
+
+/// Formats an unsigned 32-bit integer as 8 lowercase hexadecimal characters.
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { hex_digit(bitAnd(shr(v, (7 - k) * 4), 15)) };
+    parts.concat("")
+}
+
+/// Formats a signed integer scaled by 1e6 as `[-]whole.dddddd`.
+local format_signed_fixed6(val_e6: int) -> Utf8String {
+    neg = val_e6 < 0;
+    av = if neg { -val_e6 } else { val_e6 };
+    whole = av div 1000000;
+    frac = av mod 1000000;
+    d0 = hex_digit(frac div 100000);
+    d1 = hex_digit(frac div 10000 mod 10);
+    d2 = hex_digit(frac div 1000 mod 10);
+    d3 = hex_digit(frac div 100 mod 10);
+    d4 = hex_digit(frac div 10 mod 10);
+    d5 = hex_digit(frac mod 10);
+    sgn = if neg { "-" } else { "" };
+    "${sgn}${whole}.${d0}${d1}${d2}${d3}${d4}${d5}"
+}
+
+/// Parses a positive base-10 integer CLI argument with fallback default.
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+/// CLI entry point for the Black-Scholes IV surface + Crank-Nicolson American PDE benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    snaps = scale * BASE_SNAPS;
+    st = run_bench(scale);
+    sh = u32_hex(st.surf_h.hi) ++ u32_hex(st.surf_h.lo);
+    ph = u32_hex(st.pde_h.hi) ++ u32_hex(st.pde_h.lo);
+    atm = format_signed_fixed6(st.atm_vol_e6);
+    sk = format_signed_fixed6(st.skew_e6);
+    ap = format_signed_fixed6(st.am_put_e6);
+    ep = format_signed_fixed6(st.eu_put_e6);
+    ac = format_signed_fixed6(st.am_call_e6);
+    ec = format_signed_fixed6(st.eu_call_e6);
+    ee = format_signed_fixed6(st.ee_prem_e6);
+    dl = format_signed_fixed6(st.pde_delta_e6);
+    gm = format_signed_fixed6(st.pde_gamma_e6);
+    th = format_signed_fixed6(st.pde_theta_e6);
+    ex = format_signed_fixed6(st.ex_bound_e6);
+    l0 = "bench=fin_black_scholes_vol_surf scale=${scale} snaps=${snaps} "
+        ++ "grid=${N_MAT}x${N_STRIKE} pde=${PDE_M}x${PDE_N}\n";
+    l1 = "vol_surf solves=${st.iv_solves} atm_vol=${atm} skew=${sk} "
+        ++ "max_err_e9=${st.max_iv_err_e9} newton=${st.newton_steps} "
+        ++ "brent=${st.brent_steps} bisect=${st.bisect_steps}\n";
+    l2 = "pde_cn solves=${st.pde_solves} am_put=${ap} eu_put=${ep} "
+        ++ "am_call=${ac} eu_call=${ec} ee_prem=${ee}\n";
+    l3 = "pde_greeks delta=${dl} gamma=${gm} theta=${th} ex_bound=${ex}\n";
+    l4 = "checksum surf_fnv64=${sh} pde_fnv64=${ph}\n";
+    m.stdout <- l0 ++ l1 ++ l2 ++ l3 ++ l4;
+    0
+}
