@@ -1,0 +1,442 @@
+//! `O(k)` symbolic parallel-copy and edge-transfer verifier for `zed/backend/x64_full/par_copy.zed`.
+//!
+//! Pure module (`PortCaps = []`). Models every x86-64 machine location (`Gpr(0..=15)`, `Xmm(0..=15)`,
+//! `SpillSlot(rbp_off)`, `Imm(v)`, `Flags`) holding an exact symbolic value ID before edge transfer. Decodes
+//! and symbolically executes emitted x86-64 machine instructions (`mov`, `xchg`, `movsd`, `movq`, `mov imm`,
+//! `xor`, `xorpd`, `lea`, `store_zero_mem`, `nop`), failing closed on any destination mismatch, live-through
+//! or `Flags` clobber, non-scratch clobber, uninitialized scratch read, or malformed instruction byte.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, gi};
+import decode.{decode_inst};
+import decode_mem.{DecodeResult, byte_at};
+import inst.{OP, REG, X64Inst, inst_rr};
+import ir.{RegAllocPlan};
+import par_copy.{spill_disp};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{MODRM, REGBITS, REX};
+
+/// Fail-closed diagnostic payload returned by x86-64 symbolic parallel-copy verification.
+struct VerifyErr { msg: Utf8String }
+
+/// Machine location kind tags (`Gpr`, `Xmm`, `SpillSlot`, `Imm`, `Flags`).
+X64_LOC = { #gpr <-> 0, #xmm <-> 1, #spill <-> 2, #imm <-> 3, #flags <-> 4 };
+
+/// Machine location descriptor (`Gpr(r)`, `Xmm(r)`, `SpillSlot(rbp_off)`, `Imm(v)`, `Flags`).
+struct X64Loc { kind: int, val: int }
+
+/// Symbolic value kinds stored in the `O(1)` location map during verification.
+local SYM_K = { #init -> 0, #imm -> 1, #uninit -> 2, #clobbered -> 3 };
+
+/// Disjoint canonical integer key namespaces for GPR (`0..15`), XMM (`16..31`), `Flags` (`32`), spills.
+local KEY_K = { #xmm_base -> 16, #flags -> 32, #spill_base -> 64, #bad -> -1 };
+
+/// Synthetic opcode tag for decoded canonical `xchg r64, r64` instructions (`0x87` / `0x90..0x97`).
+local XCHG_K = {
+    #op -> 200,
+    #opc_rm -> 135,
+    #opc_rax_lo -> 144,
+    #opc_rax_hi -> 151,
+    #len_rm -> 3,
+    #len_rax -> 2,
+};
+
+/// Mutable symbolic interpreter state tracked across one machine-op sequence.
+local struct SymState { vk: Map(int, int), vv: Map(int, int), touched: [int], err: Utf8String }
+
+/// Constructs a GPR machine location (`0..=15`).
+loc_gpr(r: int) -> X64Loc = X64Loc(kind: X64_LOC[#gpr], val: r);
+
+/// Constructs an XMM machine location (`0..=15`).
+loc_xmm(r: int) -> X64Loc = X64Loc(kind: X64_LOC[#xmm], val: r);
+
+/// Constructs an `rbp`-relative stack spill or incoming-arg slot location (`[rbp + off]`).
+loc_spill(off: int) -> X64Loc = X64Loc(kind: X64_LOC[#spill], val: off);
+
+/// Constructs a constant immediate source value (`Imm(v)`).
+loc_imm(v: int) -> X64Loc = X64Loc(kind: X64_LOC[#imm], val: v);
+
+/// Constructs the architectural `RFLAGS` machine location (folded branch condition state).
+loc_flags() -> X64Loc = X64Loc(kind: X64_LOC[#flags], val: 0);
+
+/// Converts a `par_copy.zed` dense location ID (`0..15` reg, `16+` spill/incoming slot) into an [X64Loc].
+x64_loc_from_id(ra: RegAllocPlan, loc_id: int, is_xmm: bool) -> X64Loc = if loc_id < 0 {
+    X64Loc(kind: KEY_K[#bad], val: loc_id)
+} else if loc_id < ABI[#reg_count] { if is_xmm then loc_xmm(loc_id) else loc_gpr(loc_id) } else {
+    idx = loc_id - ABI[#reg_count];
+    off = if idx < ra.spill_slots then spill_disp(ra, idx) else ABI[#frame_incoming_arg_off]
+        + (idx - ra.spill_slots) * ABI[#stack_slot_bytes];
+    loc_spill(off)
+};
+
+/// Looks up integer key [k] in [m], returning [def] when absent.
+local mget(m: Map(int, int), k: int, def: int) -> int = m.get(k) else #notFound -> @sentinel def;
+
+/// Encodes any signed integer bijectively onto non-negative integers via ZigZag mapping.
+local zigzag(x: int) -> int = if x >= 0 then x * 2 else -x * 2 - 1;
+
+/// Maps a storage [X64Loc] injectively onto a canonical non-negative integer key, or `-1` if invalid/imm.
+local loc_key(loc: X64Loc) -> int = if loc.kind == X64_LOC[#gpr] {
+    if loc.val >= 0 && loc.val < ABI[#reg_count] then loc.val else KEY_K[#bad]
+} else if loc.kind == X64_LOC[#xmm] {
+    if loc.val >= 0 && loc.val < ABI[#reg_count] then KEY_K[#xmm_base] + loc.val else KEY_K[#bad]
+} else if loc.kind == X64_LOC[#flags] { KEY_K[#flags] } else if loc.kind == X64_LOC[#spill] {
+    KEY_K[#spill_base] + zigzag(loc.val)
+} else { KEY_K[#bad] };
+
+/// Returns `true` iff [loc] is a valid writable destination (`Gpr` excluding `rsp`/`rbp`, `Xmm`,
+/// `SpillSlot`).
+local is_valid_dst(loc: X64Loc) -> bool = if loc.kind == X64_LOC[#gpr] {
+    loc.val >= 0 && loc.val < ABI[#reg_count] && loc.val != REG[#rsp] && loc.val != REG[#rbp]
+} else if loc.kind == X64_LOC[#xmm] { loc.val >= 0 && loc.val < ABI[#reg_count] } else {
+    loc.kind == X64_LOC[#spill]
+};
+
+/// Returns `true` iff [loc] is a valid source operand (`Gpr`, `Xmm`, `SpillSlot`, or `Imm`, excluding
+/// `Flags`).
+local is_valid_src(loc: X64Loc) -> bool = loc.kind != X64_LOC[#flags]
+    && (loc.kind == X64_LOC[#imm] || loc_key(loc) >= 0);
+
+/// Returns `true` iff canonical key [k] is one of the 4 dedicated `par_copy` scratch registers.
+local is_scratch_key(k: int) -> bool = k == REG[#r10]
+    || k == REG[#r11]
+    || k == KEY_K[#xmm_base] + ABI[#xmm_scratch0]
+    || k == KEY_K[#xmm_base] + ABI[#xmm_scratch1];
+
+/// Reads a validated byte from [buf] at [off], returning `-1` on `#decodeError`.
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel KEY_K[#bad];
+
+/// Decodes canonical 64-bit `xchg r64, r64` (`REX.W 0x87 ModRM` or `REX.W 0x90..0x97`) when present at [off].
+local try_decode_xchg(buf: [int], off: int) -> DecodeResult | #noMatch {
+    b0 = b_at(buf, off);
+    if b0 < REX[#base] || b0 > REX[#max] { #noMatch } else {
+        rw = bitAnd(b0 div REX[#w_bit], 1);
+        rr = bitAnd(b0 div REX[#r_bit], 1);
+        rx = bitAnd(b0 div REX[#x_bit], 1);
+        rb = bitAnd(b0, 1);
+        opc = b_at(buf, off + 1);
+        if rw == 1 && rx == 0 && opc == XCHG_K[#opc_rm] {
+            m = b_at(buf, off + 2);
+            if m >= 0 && m div MODRM[#mod_disp8] == MODRM[#mod_reg_val] {
+                r_reg = bitAnd(m div REGBITS[#hi_step], REGBITS[#low3_mask]) + rr * REGBITS[#hi_step];
+                rm_reg = bitAnd(m, REGBITS[#low3_mask]) + rb * REGBITS[#hi_step];
+                DecodeResult(inst: inst_rr(XCHG_K[#op], rm_reg, r_reg), next_off: off + XCHG_K[#len_rm])
+            } else { #noMatch }
+        } else if rw == 1 && rr == 0 && rx == 0 && opc >= XCHG_K[#opc_rax_lo] && opc <= XCHG_K[#opc_rax_hi] {
+            other = opc - XCHG_K[#opc_rax_lo] + rb * REGBITS[#hi_step];
+            if other == REG[#rax] { #noMatch } else {
+                DecodeResult(inst: inst_rr(XCHG_K[#op], REG[#rax], other), next_off: off + XCHG_K[#len_rax])
+            }
+        } else { #noMatch }
+    }
+}
+
+/// Decodes a complete x86-64 edge-transfer byte buffer (canonical `decode_inst` plus `xchg r64, r64`).
+local decode_edge_stream(buf: [int]) -> [X64Inst] | #decodeError {
+    st = loop {
+        initial off = 0;
+        initial .out: [X64Inst] = [];
+        initial .ok = true;
+        while off < buf.len && ok;
+        match try_decode_xchg(buf, off) {
+            #noMatch -> match decode_inst(buf, off) {
+                #decodeError -> {
+                    ok' = false;
+                },
+                dr -> {
+                    out*.push(dr.inst);
+                    off' = dr.next_off;
+                },
+            },
+            dr -> {
+                out*.push(dr.inst);
+                off' = dr.next_off;
+            },
+        };
+    };
+    if st.ok then st.out else #decodeError
+}
+
+/// Reads symbolic `(kind, val)` at canonical key [k], returning `ok = false` if `#uninit` or `#clobbered`.
+local sym_read(st: SymState, k: int) -> (int, int, bool) {
+    kd = mget(st.vk, k, SYM_K[#init]);
+    vl = mget(st.vv, k, k);
+    (kd, vl, kd != SYM_K[#uninit] && kd != SYM_K[#clobbered])
+}
+
+/// Writes symbolic `(kd, vl)` into canonical key [k] and records [k] in `touched`, rejecting `rsp`/`rbp`.
+local sym_write(st: SymState, k: int, kd: int, vl: int) -> SymState = if k == REG[#rsp] || k == REG[#rbp] {
+    st with { err = "x64 edge transfer illegally writes rsp or rbp" }
+} else {
+    vk1 = st.vk.set(k, kd);
+    vv1 = st.vv.set(k, vl);
+    SymState(vk: vk1, vv: vv1, touched: st.touched.push(k), err: st.err)
+};
+
+/// Marks `RFLAGS` as `#clobbered` after an instruction that mutates condition flags (e.g. `xor`).
+local clobber_flags(st: SymState) -> SymState = sym_write(
+    st,
+    KEY_K[#flags],
+    SYM_K[#clobbered],
+    KEY_K[#flags],
+);
+
+/// Returns `true` iff [base] is `rbp` and `rbp` still holds its exact initial symbolic value.
+local rbp_intact(st: SymState, base: int) -> bool {
+    (kd, vl, ok) = sym_read(st, REG[#rbp]);
+    base == REG[#rbp] && ok && kd == SYM_K[#init] && vl == REG[#rbp]
+}
+
+/// Transfers symbolic value from storage key [sk] to [dk], failing closed on uninitialized/clobbered reads.
+local step_copy(st: SymState, dk: int, sk: int) -> SymState {
+    (kd, vl, ok) = sym_read(st, sk);
+    if !ok { st with { err = "x64 edge move reads uninitialized or clobbered location" } } else {
+        sym_write(st, dk, kd, vl)
+    }
+}
+
+/// Symbolically executes one `xor`/`xor32`/`xorpd`/`lea` edge-transfer instruction.
+local step_aux_inst(st: SymState, ins: X64Inst) -> SymState {
+    op = ins.op;
+    if op == OP[#xor_rr] || op == EXT_OP[#xor32_rr] {
+        if ins.dst == ins.src { clobber_flags(sym_write(st, ins.dst, SYM_K[#imm], 0)) } else {
+            (_, _, ok1) = sym_read(st, ins.dst);
+            (_, _, ok2) = sym_read(st, ins.src);
+            if !ok1 || !ok2 { st with { err = "x64 xor reads uninitialized or clobbered register" } } else {
+                clobber_flags(sym_write(st, ins.dst, SYM_K[#clobbered], ins.dst))
+            }
+        }
+    } else if op == OP[#xorpd] {
+        dk = KEY_K[#xmm_base] + ins.dst;
+        sk = KEY_K[#xmm_base] + ins.src;
+        if ins.dst == ins.src { sym_write(st, dk, SYM_K[#imm], 0) } else {
+            (_, _, ok1) = sym_read(st, dk);
+            (_, _, ok2) = sym_read(st, sk);
+            if !ok1 || !ok2 { st with { err = "x64 xorpd reads uninitialized or clobbered xmm" } } else {
+                sym_write(st, dk, SYM_K[#clobbered], dk)
+            }
+        }
+    } else if op == OP[#lea_mem] {
+        (kd, vl, ok) = sym_read(st, ins.src);
+        if !ok { st with { err = "x64 lea reads uninitialized or clobbered base register" } } else if ins.disp
+            == 0 { sym_write(st, ins.dst, kd, vl) } else {
+            sym_write(st, ins.dst, SYM_K[#clobbered], ins.dst)
+        }
+    } else if op == OP[#nop] { st } else {
+        st with { err = "x64 unsupported or clobbering machine instruction in edge transfer" }
+    }
+}
+
+/// Symbolically executes one decoded x86-64 machine instruction against [st].
+local step_x64_inst(st: SymState, ins: X64Inst) -> SymState {
+    op = ins.op;
+    if op == OP[#mov_rr] { step_copy(st, ins.dst, ins.src) } else if op == XCHG_K[#op] {
+        (kd1, vl1, ok1) = sym_read(st, ins.dst);
+        (kd2, vl2, ok2) = sym_read(st, ins.src);
+        if !ok1 || !ok2 { st with { err = "x64 xchg reads uninitialized or clobbered register" } } else {
+            sym_write(sym_write(st, ins.dst, kd2, vl2), ins.src, kd1, vl1)
+        }
+    } else if op == OP[#load_mem] {
+        if !rbp_intact(st, ins.src) { st with { err = "x64 load_mem uses non-rbp or clobbered base" } } else {
+            step_copy(st, ins.dst, KEY_K[#spill_base] + zigzag(ins.disp))
+        }
+    } else if op == OP[#store_mem] {
+        if !rbp_intact(st, ins.dst) {
+            st with { err = "x64 store_mem uses non-rbp or clobbered base" }
+        } else { step_copy(st, KEY_K[#spill_base] + zigzag(ins.disp), ins.src) }
+    } else if op == OP[#store_zero_mem] {
+        if !rbp_intact(st, ins.dst) {
+            st with { err = "x64 store_zero_mem uses non-rbp or clobbered base" }
+        } else { sym_write(st, KEY_K[#spill_base] + zigzag(ins.disp), SYM_K[#imm], 0) }
+    } else if op == OP[#movsd_rr] {
+        step_copy(st, KEY_K[#xmm_base] + ins.dst, KEY_K[#xmm_base] + ins.src)
+    } else if op == OP[#movsd_load] {
+        if !rbp_intact(st, ins.src) {
+            st with { err = "x64 movsd_load uses non-rbp or clobbered base" }
+        } else { step_copy(st, KEY_K[#xmm_base] + ins.dst, KEY_K[#spill_base] + zigzag(ins.disp)) }
+    } else if op == OP[#movsd_store] {
+        if !rbp_intact(st, ins.dst) {
+            st with { err = "x64 movsd_store uses non-rbp or clobbered base" }
+        } else { step_copy(st, KEY_K[#spill_base] + zigzag(ins.disp), KEY_K[#xmm_base] + ins.src) }
+    } else if op == OP[#movq_xmm_gpr] { step_copy(st, KEY_K[#xmm_base] + ins.dst, ins.src) } else if op
+        == OP[#movq_gpr_xmm] { step_copy(st, ins.dst, KEY_K[#xmm_base] + ins.src) } else if op
+        == OP[#mov_ri32]
+        || op == OP[#movabs]
+        || op == OP[#mov_eax_imm32] { sym_write(st, ins.dst, SYM_K[#imm], ins.imm) } else {
+        step_aux_inst(st, ins)
+    }
+}
+
+/// Validates [dsts]/[srcs]/[live_through] and builds destination and pre-initialized scratch maps.
+local init_edge_spec(dsts: [X64Loc], srcs: [X64Loc], live_through: [X64Loc]) -> {
+    dst_set: Map(int, int),
+    st: SymState,
+} {
+    if dsts.len != srcs.len {
+        {
+            .dst_set = Map();
+            .st = SymState(vk: Map(), vv: Map(), touched: [], err: "x64 dsts/srcs length mismatch");
+        }
+    } else {
+        sp = loop j {
+            initial .ds: Map(int, int) = Map();
+            initial .used: Map(int, int) = Map();
+            initial .err = "";
+            while j < dsts.len && err.byte_len == 0;
+            d = dsts[j];
+            s = srcs[j];
+            dk = loc_key(d);
+            if !is_valid_dst(d) || dk < 0 {
+                err' = "x64 invalid or reserved destination location";
+            } else if ds.contains(dk) {
+                err' = "x64 duplicate destination in parallel-copy spec";
+            } else if !is_valid_src(s) {
+                err' = "x64 invalid source location in parallel-copy spec";
+            } else {
+                ds*.set(dk, 1);
+                sk = loc_key(s);
+                if sk >= 0 {
+                    used*.set(sk, 1);
+                };
+            };
+        };
+        lt = loop j {
+            initial .used = sp.used;
+            initial .err = sp.err;
+            while j < live_through.len && err.byte_len == 0;
+            lk = loc_key(live_through[j]);
+            if lk < 0 {
+                err' = "x64 invalid live-through location";
+            } else {
+                used*.set(lk, 1);
+            };
+        };
+        sc_keys = [
+            REG[#r10],
+            REG[#r11],
+            KEY_K[#xmm_base] + ABI[#xmm_scratch0],
+            KEY_K[#xmm_base] + ABI[#xmm_scratch1],
+        ];
+        sc = loop j {
+            initial .vk: Map(int, int) = Map();
+            initial .vv: Map(int, int) = Map();
+            while j < sc_keys.len;
+            sk = gi(sc_keys, j, -1);
+            if sk >= 0 && !lt.used.contains(sk) {
+                vk*.set(sk, SYM_K[#uninit]);
+                vv*.set(sk, sk);
+            };
+        };
+        {
+            .dst_set = sp.ds;
+            .st = SymState(vk: sc.vk, vv: sc.vv, touched: [], err: lt.err);
+        }
+    }
+}
+
+/// Verifies destination exactness, live-through/Flags preservation, and zero stray non-scratch clobbers.
+local check_postconditions(
+    dsts: [X64Loc],
+    srcs: [X64Loc],
+    live_through: [X64Loc],
+    dst_set: Map(int, int),
+    st: SymState,
+) -> #ok | VerifyErr {
+    d_err = loop j {
+        initial .e = "";
+        while j < dsts.len && e.byte_len == 0;
+        dk = loc_key(dsts[j]);
+        s = srcs[j];
+        gk = mget(st.vk, dk, SYM_K[#init]);
+        gv = mget(st.vv, dk, dk);
+        ek = if s.kind == X64_LOC[#imm] then SYM_K[#imm] else SYM_K[#init];
+        ev = if s.kind == X64_LOC[#imm] then s.val else loc_key(s);
+        if gk != ek || gv != ev {
+            e' = "x64 destination does not hold exact initial symbolic source value";
+        };
+    }.e;
+    if d_err.byte_len > 0 { VerifyErr(msg: d_err) } else {
+        l_err = loop j {
+            initial .e = "";
+            while j < live_through.len && e.byte_len == 0;
+            lk = loc_key(live_through[j]);
+            if !dst_set.contains(lk) {
+                gk = mget(st.vk, lk, SYM_K[#init]);
+                gv = mget(st.vv, lk, lk);
+                if gk != SYM_K[#init] || gv != lk {
+                    e' = if lk == KEY_K[#flags] { "x64 live-through Flags clobbered by edge transfer" } else {
+                        "x64 live-through location clobbered by edge transfer"
+                    };
+                };
+            };
+        }.e;
+        if l_err.byte_len > 0 { VerifyErr(msg: l_err) } else {
+            t_err = loop j {
+                initial .e = "";
+                while j < st.touched.len && e.byte_len == 0;
+                tk = gi(st.touched, j, -1);
+                if tk >= 0 && !dst_set.contains(tk) && !is_scratch_key(tk) && tk != KEY_K[#flags] {
+                    gk = mget(st.vk, tk, SYM_K[#init]);
+                    gv = mget(st.vv, tk, tk);
+                    if gk != SYM_K[#init] || gv != tk {
+                        e' = "x64 non-destination non-scratch location clobbered";
+                    };
+                };
+            }.e;
+            if t_err.byte_len > 0 then VerifyErr(msg: t_err) else #ok
+        }
+    }
+}
+
+/// Symbolically verifies an encoded x86-64 edge-transfer machine byte sequence [code] against parallel
+/// assignments `(dsts[j] <- srcs[j])` and preserved [live_through] locations (including `Flags`) in `O(k)`.
+verify_x64_edge_moves(dsts: [X64Loc], srcs: [X64Loc], live_through: [X64Loc], code: [int]) -> #ok
+    | VerifyErr {
+    init = init_edge_spec(dsts, srcs, live_through);
+    if init.st.err.byte_len > 0 { VerifyErr(msg: init.st.err) } else {
+        match decode_edge_stream(code) {
+            #decodeError -> VerifyErr(msg: "x64 decode error in parallel-copy byte stream"),
+            ops -> {
+                fin = loop i {
+                    initial .st = init.st;
+                    while i < ops.len && st.err.byte_len == 0;
+                    st' = step_x64_inst(st, ops[i]);
+                }.st;
+                if fin.err.byte_len > 0 { VerifyErr(msg: fin.err) } else {
+                    check_postconditions(dsts, srcs, live_through, init.dst_set, fin)
+                }
+            },
+        }
+    }
+}
+
+/// Symbolically verifies a combined GPR `(gd <- gs)` and XMM `(xd <- xs)` parallel-copy byte sequence
+/// produced by `par_copy.emit_par_copy` / `emit_par_copy_pair` under [ra] and [live_through] in `O(k)`.
+verify_x64_par_copy_plan(
+    ra: RegAllocPlan,
+    gd: [int],
+    gs: [int],
+    xd: [int],
+    xs: [int],
+    live_through: [X64Loc],
+    code: [int],
+) -> #ok | VerifyErr = if gd.len != gs.len || xd.len != xs.len {
+    VerifyErr(msg: "x64 parallel-copy plan length mismatch")
+} else {
+    g_locs = loop j {
+        initial .ds: [X64Loc] = [];
+        initial .ss: [X64Loc] = [];
+        while j < gd.len;
+        ds*.push(x64_loc_from_id(ra, gi(gd, j, -1), false));
+        ss*.push(x64_loc_from_id(ra, gi(gs, j, -1), false));
+    };
+    all_locs = loop j {
+        initial .ds = g_locs.ds;
+        initial .ss = g_locs.ss;
+        while j < xd.len;
+        ds*.push(x64_loc_from_id(ra, gi(xd, j, -1), true));
+        ss*.push(x64_loc_from_id(ra, gi(xs, j, -1), true));
+    };
+    verify_x64_edge_moves(all_locs.ds, all_locs.ss, live_through, code)
+};
