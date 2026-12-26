@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) Single-path Delay Feedback (SDF) pipelined radix-2 Decimation-In-Time (DIT) FFT
+//! butterfly, Kintex-7 `DSP48E1` complex multiplier (`3-DSP` pre-adder & `4-DSP` schoolbook), ping-pong
+//! bit-reversal address generator, resource planner, cycle-accurate pipeline simulator, and Verilog-2001 RTL
+//! emitter (`zed/lib/fpga/fpga_fft_sdf_radix2.zed`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{Kintex7Part, rtl_int_to_str, rtl_valid_ident};
+
+/// Minimum supported `log2(N)` FFT size (`N = 4`).
+FFT_MIN_LOG2 = 2;
+
+/// Maximum supported `log2(N)` FFT size (`N = 4096`).
+FFT_MAX_LOG2 = 12;
+
+/// Minimum signed sample bit width (`8` bits).
+FFT_MIN_DATA_BITS = 8;
+
+/// Maximum signed sample bit width fitting a Kintex-7 `DSP48E1` `A`/`D` port (`25` bits).
+FFT_DSP48_A_MAX = 25;
+
+/// Maximum signed sample bit width for 3-DSP48E1 pre-adder (`D +/- A`) headroom (`24` bits).
+FFT_GAUSS3_DATA_MAX = 24;
+
+/// Minimum signed twiddle factor bit width (`8` bits, Q2.6).
+FFT_MIN_TWIDDLE_BITS = 8;
+
+/// Maximum signed twiddle factor bit width fitting a Kintex-7 `DSP48E1` `B` port (`18` bits, Q2.16).
+FFT_DSP48_B_MAX = 18;
+
+/// Maximum SDF stage delay depth mapped to Kintex-7 SLICEM `SRLC32E` shift registers (`32` samples).
+FFT_SRLC32E_MAX = 32;
+
+local Q30_ONE = 1073741824;
+
+local Q30_PI_OVER_4 = 843314857;
+
+local Q30_SQRT2_HALF = 759250125;
+
+local DSP48_BALANCED_LAT = 3;
+
+/// Per-stage butterfly output scaling policy.
+type FftScaleMode = #noScale | #shiftHalf | #convergentHalf;
+
+/// Kintex-7 `DSP48E1` complex multiplier architecture.
+type FftDspArch = #gauss3Dsp | #schoolbook4Dsp;
+
+/// Delay-feedback FIFO backing primitive selected for an SDF stage on Kintex-7.
+type FftDelayPrim = #srlc32e | #ramb18e1;
+
+/// Fail-closed error atoms returned by SDF FFT configuration, addressing, and simulation routines.
+type FftSdfErr = #invalidName
+    | #invalidFftSize
+    | #invalidDataBits
+    | #invalidTwiddleBits
+    | #gaussPreAdderOverflow
+    | #dspBudgetExceeded
+    | #invalidIndex
+    | #invalidCycle
+    | #frameLenMismatch;
+
+/// Signed fixed-point complex sample `(re + j * im)`.
+struct ComplexFix { re: int, im: int }
+
+/// Top-level configuration for a Kintex-7 `DSP48E1` SDF pipelined radix-2 DIT FFT.
+struct FftSdfConfig {
+    inst_name: Utf8String,
+    part: Kintex7Part,
+    n_points: int,
+    data_bits: int,
+    twiddle_bits: int,
+    scale_mode: FftScaleMode,
+    dsp_arch: FftDspArch,
+}
+
+/// Validated SDF FFT plan with derived `log2(N)`, twiddle fractional bits, and Kintex-7 resources.
+struct FftResourcePlan {
+    cfg: FftSdfConfig,
+    log2_n: int,
+    twiddle_frac: int,
+    dsp48e1_count: int,
+    srlc32e_count: int,
+    bram18_count: int,
+    delay_latency: int,
+    dsp_latency: int,
+    total_latency: int,
+    est_fmax_mhz: int,
+}
+
+/// Output pair of a radix-2 DIT butterfly (`upper = a + b*w`, `lower = a - b*w`).
+struct ButterflyOut { upper: ComplexFix, lower: ComplexFix }
+
+/// Streaming ping-pong bit-reversal address generator output for a single clock cycle.
+struct BitRevAddrStep {
+    frame_idx: int,
+    slot: int,
+    write_bank: int,
+    read_bank: int,
+    write_addr: int,
+    read_addr: int,
+    read_valid: bool,
+}
+
+/// Cycle-accurate state of one SDF radix-2 DIT stage (`delay = 2^stage_idx`).
+struct SdfStageState { stage_idx: int, delay_len: int, counter: int, fifo: [ComplexFix] }
+
+/// Result of advancing a single SDF radix-2 DIT stage by one clock cycle.
+struct SdfStageStep { state: SdfStageState, out_sample: ComplexFix, in_butterfly: bool, twiddle_idx: int }
+
+/// Cycle-accurate state of the full `M`-stage SDF radix-2 DIT pipeline.
+struct SdfPipelineState { stages: [SdfStageState], cycle: int }
+
+/// Result of advancing the full SDF radix-2 DIT pipeline by one clock cycle.
+struct SdfPipelineStep { state: SdfPipelineState, out_sample: ComplexFix, valid: bool }
+
+/// Returns `log2(n)` when [n] is a power of two in `4..=4096`, else `#invalidFftSize`.
+fft_log2_checked(n: int) -> int | FftSdfErr {
+    if n < 4 || n > 4096 { #invalidFftSize } else {
+        res = loop k {
+            initial .v = n;
+            initial .m = 0;
+            while v > 1 && v mod 2 == 0;
+            v' = v div 2;
+            m' = m + 1;
+        };
+        if res.v == 1 && res.m >= FFT_MIN_LOG2 && res.m <= FFT_MAX_LOG2 { res.m } else { #invalidFftSize }
+    }
+}
+
+/// Returns the available `DSP48E1` slice budget for a Kintex-7 [part].
+fft_kintex7_dsp_budget(part: Kintex7Part) -> int = match part {
+    #xc7k70t -> 240,
+    #xc7k160t -> 600,
+    #xc7k325t -> 840,
+    #xc7k410t -> 1540,
+};
+
+/// Selects the Kintex-7 delay-feedback primitive (`#srlc32e` vs `#ramb18e1`) for [delay_len].
+fft_stage_delay_prim(delay_len: int) -> FftDelayPrim = if delay_len <= FFT_SRLC32E_MAX { #srlc32e } else {
+    #ramb18e1
+};
+
+local bitrev_raw(idx: int, log2_n: int) -> int = loop i {
+    initial .x = idx;
+    initial .acc = 0;
+    while i < log2_n;
+    acc' = bitOr(shl(acc, 1), bitAnd(x, 1));
+    x' = shr(x, 1);
+}.acc;
+
+/// Reverses the lowest [log2_n] bits of [idx] (`0 <= idx < 2^log2_n`).
+fft_bit_reverse(idx: int, log2_n: int) -> int | FftSdfErr {
+    if log2_n < FFT_MIN_LOG2 || log2_n > FFT_MAX_LOG2 { #invalidFftSize } else if idx < 0
+        || idx >= shl(1, log2_n) { #invalidIndex } else { bitrev_raw(idx, log2_n) }
+}
+
+/// Builds the complete bit-reversal permutation table of length `2^log2_n`.
+fft_bit_reverse_table(log2_n: int) -> [int] | FftSdfErr {
+    if log2_n < FFT_MIN_LOG2 || log2_n > FFT_MAX_LOG2 { #invalidFftSize } else {
+        n = shl(1, log2_n);
+        loop i {
+            initial .tbl: [int] = [];
+            while i < n;
+            tbl' = tbl.push(bitrev_raw(i, log2_n));
+        }.tbl
+    }
+}
+
+/// Computes the dual-bank ping-pong bit-reversal address generator outputs at streaming [cycle].
+fft_bitrev_gen_step(cycle: int, log2_n: int) -> BitRevAddrStep | FftSdfErr {
+    if log2_n < FFT_MIN_LOG2 || log2_n > FFT_MAX_LOG2 { #invalidFftSize } else if cycle < 0 {
+        #invalidCycle
+    } else {
+        n = shl(1, log2_n);
+        frame_idx = cycle div n;
+        slot = cycle mod n;
+        wb = frame_idx mod 2;
+        BitRevAddrStep(
+            frame_idx:,
+            slot:,
+            write_bank: wb,
+            read_bank: 1 - wb,
+            write_addr: slot,
+            read_addr: bitrev_raw(slot, log2_n),
+            read_valid: frame_idx >= 1,
+        )
+    }
+}
+
+/// Reorders an `N`-sample complex frame in bit-reversed order (`N = 2^log2_n`).
+fft_bitrev_reorder(samples: [ComplexFix], log2_n: int) -> [ComplexFix] | FftSdfErr {
+    if log2_n < FFT_MIN_LOG2 || log2_n > FFT_MAX_LOG2 { #invalidFftSize } else if samples.len
+        != shl(1, log2_n) { #frameLenMismatch } else {
+        n = shl(1, log2_n);
+        loop i {
+            initial .out: [ComplexFix] = [];
+            while i < n;
+            out' = out.push(samples[bitrev_raw(i, log2_n)]);
+        }.out
+    }
+}
+
+local q30_mul(a: int, b: int) -> int = a * b div Q30_ONE;
+
+local cos_sin_oct0(x: int) -> ComplexFix {
+    x2 = q30_mul(x, x);
+    x3 = q30_mul(x2, x);
+    x4 = q30_mul(x2, x2);
+    x5 = q30_mul(x4, x);
+    x6 = q30_mul(x4, x2);
+    x7 = q30_mul(x6, x);
+    x8 = q30_mul(x4, x4);
+    x9 = q30_mul(x8, x);
+    ComplexFix(
+        re: Q30_ONE - x2 div 2 + x4 div 24 - x6 div 720 + x8 div 40320,
+        im: x - x3 div 6 + x5 div 120 - x7 div 5040 + x9 div 362880,
+    )
+}
+
+local q30_to_twiddle(v: int, frac: int) -> int {
+    s = shl(1, frac);
+    h = Q30_ONE div 2;
+    if v >= 0 { (v * s + h) div Q30_ONE } else { -((-v * s + h) div Q30_ONE) }
+}
+
+local twiddle_raw(n: int, k: int, frac: int) -> ComplexFix {
+    km = k mod n;
+    kn = if km < 0 { km + n } else { km };
+    q = n div 4;
+    rem = kn mod q;
+    cs = if rem == 0 { ComplexFix(re: Q30_ONE, im: 0) } else if rem * 2 == q {
+        ComplexFix(re: Q30_SQRT2_HALF, im: Q30_SQRT2_HALF)
+    } else if rem * 2 < q { cos_sin_oct0(rem * 2 * Q30_PI_OVER_4 div q) } else {
+        t = cos_sin_oct0((q - rem) * 2 * Q30_PI_OVER_4 div q);
+        ComplexFix(re: t.im, im: t.re)
+    };
+    w = match kn div q {
+        0 -> ComplexFix(re: cs.re, im: -cs.im),
+        1 -> ComplexFix(re: -cs.im, im: -cs.re),
+        2 -> ComplexFix(re: -cs.re, im: cs.im),
+        _ -> ComplexFix(re: cs.im, im: cs.re),
+    };
+    ComplexFix(re: q30_to_twiddle(w.re, frac), im: q30_to_twiddle(w.im, frac))
+}
+
+/// Computes the deterministic Q2.(B-2) twiddle factor `W_N^k = cos(2*pi*k/N) - j*sin(2*pi*k/N)`.
+fft_twiddle_factor(n: int, k: int, twiddle_bits: int) -> ComplexFix | FftSdfErr {
+    if twiddle_bits < FFT_MIN_TWIDDLE_BITS || twiddle_bits > FFT_DSP48_B_MAX { #invalidTwiddleBits } else {
+        match fft_log2_checked(n) { (e is FftSdfErr) -> e, _ -> twiddle_raw(n, k, twiddle_bits - 2) }
+    }
+}
+
+/// Generates the `N/2`-entry twiddle ROM table (`k = 0..N/2-1`) in Q2.(B-2) fixed-point.
+fft_twiddle_table(n: int, twiddle_bits: int) -> [ComplexFix] | FftSdfErr {
+    if twiddle_bits < FFT_MIN_TWIDDLE_BITS || twiddle_bits > FFT_DSP48_B_MAX { #invalidTwiddleBits } else {
+        match fft_log2_checked(n) {
+            (e is FftSdfErr) -> e,
+            _ -> {
+                half_n = n div 2;
+                frac = twiddle_bits - 2;
+                loop k {
+                    initial .tbl: [ComplexFix] = [];
+                    while k < half_n;
+                    tbl' = tbl.push(twiddle_raw(n, k, frac));
+                }.tbl
+            },
+        }
+    }
+}
+
+local round_shift_signed(val: int, shift: int) -> int = if shift <= 0 { val } else {
+    h = shl(1, shift - 1);
+    d = shl(1, shift);
+    if val >= 0 { (val + h) div d } else { -((-val + h) div d) }
+};
+
+local scale_half_scalar(val: int, mode: FftScaleMode) -> int = match mode {
+    #noScale -> val,
+    #shiftHalf -> if val >= 0 { val div 2 } else { -((-val + 1) div 2) },
+    #convergentHalf -> {
+        a = if val < 0 { -val } else { val };
+        q = a div 2;
+        r = if a mod 2 == 0 || q mod 2 == 0 { q } else { q + 1 };
+        if val < 0 { -r } else { r }
+    },
+};
+
+/// Multiplies complex sample [x] by Q2.(B-2) twiddle [w] using Kintex-7 `DSP48E1` 3-DSP or 4-DSP math.
+fft_cmul_dsp48e1(x: ComplexFix, w: ComplexFix, cfg: FftSdfConfig) -> ComplexFix {
+    frac = cfg.twiddle_bits - 2;
+    raw = match cfg.dsp_arch {
+        #gauss3Dsp -> {
+            t0 = (x.re - x.im) * w.im;
+            t1 = x.re * (w.re - w.im);
+            t2 = x.im * (w.re + w.im);
+            ComplexFix(re: t1 + t0, im: t2 + t0)
+        },
+        #schoolbook4Dsp -> ComplexFix(re: x.re * w.re - x.im * w.im, im: x.re * w.im + x.im * w.re),
+    };
+    ComplexFix(re: round_shift_signed(raw.re, frac), im: round_shift_signed(raw.im, frac))
+}
+
+/// Computes a radix-2 DIT butterfly (`upper = scale(a + b*w)`, `lower = scale(a - b*w)`).
+fft_butterfly_dit(a: ComplexFix, b: ComplexFix, w: ComplexFix, cfg: FftSdfConfig) -> ButterflyOut {
+    t = fft_cmul_dsp48e1(b, w, cfg);
+    m = cfg.scale_mode;
+    ButterflyOut(
+        upper: ComplexFix(re: scale_half_scalar(a.re + t.re, m), im: scale_half_scalar(a.im + t.im, m)),
+        lower: ComplexFix(re: scale_half_scalar(a.re - t.re, m), im: scale_half_scalar(a.im - t.im, m)),
+    )
+}
+
+/// Validates [cfg] and computes Kintex-7 `DSP48E1`, `SRLC32E`, `RAMB18E1`, latency, and Fmax estimates.
+fft_sdf_plan(cfg: FftSdfConfig) -> FftResourcePlan | FftSdfErr {
+    if !rtl_valid_ident(cfg.inst_name) { #invalidName } else if cfg.data_bits < FFT_MIN_DATA_BITS
+        || cfg.data_bits > FFT_DSP48_A_MAX { #invalidDataBits } else if cfg.twiddle_bits
+        < FFT_MIN_TWIDDLE_BITS
+        || cfg.twiddle_bits > FFT_DSP48_B_MAX { #invalidTwiddleBits } else if cfg.dsp_arch == #gauss3Dsp
+        && cfg.data_bits > FFT_GAUSS3_DATA_MAX { #gaussPreAdderOverflow } else {
+        match fft_log2_checked(cfg.n_points) {
+            (e is FftSdfErr) -> e,
+            (m is int) -> {
+                dsp_stages = if m > 2 { m - 2 } else { 0 };
+                dsp48 = dsp_stages * match cfg.dsp_arch { #gauss3Dsp -> 3, #schoolbook4Dsp -> 4 };
+                if dsp48 > fft_kintex7_dsp_budget(cfg.part) { #dspBudgetExceeded } else {
+                    mem = loop s {
+                        initial .srl = 0;
+                        initial .bram = 0;
+                        while s < m;
+                        dl = shl(1, s);
+                        srl' = if dl <= FFT_SRLC32E_MAX { srl + 2 * cfg.data_bits } else { srl };
+                        bram' = if dl > FFT_SRLC32E_MAX { bram + (2 * cfg.data_bits + 17) div 18 } else {
+                            bram
+                        };
+                    };
+                    dlat = cfg.n_points - 1;
+                    dsplat = dsp_stages * DSP48_BALANCED_LAT;
+                    base = match cfg.part {
+                        #xc7k70t -> 320,
+                        #xc7k160t -> 360,
+                        #xc7k325t -> 390,
+                        #xc7k410t -> 390,
+                    };
+                    pen = if mem.bram > 0 { 25 } else { 0 } + if cfg.dsp_arch == #gauss3Dsp { 10 } else { 0 };
+                    FftResourcePlan(
+                        cfg:,
+                        log2_n: m,
+                        twiddle_frac: cfg.twiddle_bits - 2,
+                        dsp48e1_count: dsp48,
+                        srlc32e_count: mem.srl,
+                        bram18_count: mem.bram,
+                        delay_latency: dlat,
+                        dsp_latency: dsplat,
+                        total_latency: dlat + dsplat,
+                        est_fmax_mhz: base - pen,
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Initializes a single SDF radix-2 DIT stage (`stage_idx >= 0`, `delay_len = 2^stage_idx`).
+fft_sdf_stage_reset(stage_idx: int) -> SdfStageState {
+    d = shl(1, stage_idx);
+    SdfStageState(
+        stage_idx:,
+        delay_len: d,
+        counter: 0,
+        fifo: loop i {
+            initial .a: [ComplexFix] = [];
+            while i < d;
+            a' = a.push(ComplexFix(re: 0, im: 0));
+        }.a,
+    )
+}
+
+/// Advances one SDF radix-2 DIT stage by one clock cycle using precomputed [tw].
+fft_sdf_stage_step(
+    st: SdfStageState,
+    x: ComplexFix,
+    cfg: FftSdfConfig,
+    m: int,
+    tw: [ComplexFix],
+) -> SdfStageStep {
+    d = st.delay_len;
+    slot = st.counter mod d;
+    nc = (st.counter + 1) mod (d * 2);
+    if st.counter < d {
+        ns = SdfStageState(stage_idx: st.stage_idx, delay_len: d, counter: nc, fifo: st.fifo.set(slot, x));
+        SdfStageStep(state: ns, out_sample: st.fifo[slot], in_butterfly: false, twiddle_idx: 0)
+    } else {
+        w_idx = slot * shl(1, m - 1 - st.stage_idx);
+        bf = fft_butterfly_dit(st.fifo[slot], x, tw[w_idx], cfg);
+        ns = SdfStageState(
+            stage_idx: st.stage_idx,
+            delay_len: d,
+            counter: nc,
+            fifo: st.fifo.set(slot, bf.lower),
+        );
+        SdfStageStep(state: ns, out_sample: bf.upper, in_butterfly: true, twiddle_idx: w_idx)
+    }
+}
+
+/// Initializes a full `M`-stage SDF radix-2 DIT pipeline from a validated [plan].
+fft_sdf_pipeline_reset(plan: FftResourcePlan) -> SdfPipelineState = SdfPipelineState(
+    stages: loop s {
+        initial .arr: [SdfStageState] = [];
+        while s < plan.log2_n;
+        arr' = arr.push(fft_sdf_stage_reset(s));
+    }.arr,
+    cycle: 0,
+);
+
+/// Advances the full `M`-stage SDF radix-2 DIT pipeline by one cycle using [tw].
+fft_sdf_pipeline_step(
+    pipe: SdfPipelineState,
+    x: ComplexFix,
+    plan: FftResourcePlan,
+    tw: [ComplexFix],
+) -> SdfPipelineStep {
+    m = plan.log2_n;
+    z = ComplexFix(re: 0, im: 0);
+    res = loop s {
+        initial .cur = x;
+        initial .nst: [SdfStageState] = [];
+        while s < m;
+        st_s = pipe.stages[s];
+        stepped = if pipe.cycle >= shl(1, s) - 1 { fft_sdf_stage_step(st_s, cur, plan.cfg, m, tw) } else {
+            SdfStageStep(state: st_s, out_sample: z, in_butterfly: false, twiddle_idx: 0)
+        };
+        cur' = stepped.out_sample;
+        nst' = nst.push(stepped.state);
+    };
+    SdfPipelineStep(
+        state: SdfPipelineState(stages: res.nst, cycle: pipe.cycle + 1),
+        out_sample: res.cur,
+        valid: pipe.cycle >= plan.delay_latency,
+    )
+}
+
+/// Streams a natural-order `N`-point frame through bit-reversal and SDF pipeline, returning natural-order
+/// DFT.
+fft_sdf_run_frame(cfg: FftSdfConfig, natural_in: [ComplexFix]) -> [ComplexFix] | FftSdfErr {
+    match fft_sdf_plan(cfg) {
+        (e is FftSdfErr) -> e,
+        (plan is FftResourcePlan) -> if natural_in.len != cfg.n_points { #frameLenMismatch } else {
+            n = cfg.n_points;
+            tw = loop k {
+                initial .t: [ComplexFix] = [];
+                while k < n div 2;
+                t' = t.push(twiddle_raw(n, k, plan.twiddle_frac));
+            }.t;
+            total = n + plan.delay_latency;
+            zero = ComplexFix(re: 0, im: 0);
+            loop c {
+                initial .st = fft_sdf_pipeline_reset(plan);
+                initial .out: [ComplexFix] = [];
+                while c < total;
+                inp = if c < n { natural_in[bitrev_raw(c, plan.log2_n)] } else { zero };
+                step = fft_sdf_pipeline_step(st, inp, plan, tw);
+                st' = step.state;
+                out' = if step.valid { out.push(step.out_sample) } else { out };
+            }.out
+        },
+    }
+}
+
+local i2s(v: int) -> Utf8String = rtl_int_to_str(v);
+
+/// Emits a deterministic Xilinx Kintex-7 Verilog-2001 SDF radix-2 DIT FFT module wrapper for [plan].
+fft_sdf_emit_verilog(plan: FftResourcePlan) -> Utf8String {
+    c = plan.cfg;
+    arch_s = if c.dsp_arch == #gauss3Dsp { "\"GAUSS_3DSP48E1\"" } else { "\"SCHOOLBOOK_4DSP48E1\"" };
+    scale_s = match c.scale_mode {
+        #noScale -> "\"NONE\"",
+        #shiftHalf -> "\"SHIFT_HALF\"",
+        #convergentHalf -> "\"CONVERGENT_HALF\"",
+    };
+    [
+        "module " ++ c.inst_name ++ " #(",
+        "  parameter integer N_POINTS=" ++ i2s(c.n_points) ++ ", LOG2_N=" ++ i2s(plan.log2_n) ++ ",",
+        "  parameter integer DATA_W=" ++ i2s(c.data_bits) ++ ", TWIDDLE_W=" ++ i2s(c.twiddle_bits) ++ ",",
+        "  parameter integer DSP48=" ++ i2s(plan.dsp48e1_count) ++ ", SRL=" ++ i2s(plan.srlc32e_count) ++ ",",
+        "  parameter integer BRAM=" ++ i2s(plan.bram18_count) ++ ", LAT=" ++ i2s(plan.total_latency) ++ ",",
+        "  parameter DSP_ARCH=" ++ arch_s ++ ", SCALE_MODE=" ++ scale_s,
+        ") (",
+        "  input wire clk, rst, in_valid, input wire signed [DATA_W-1:0] in_re, in_im,",
+        "  output wire out_valid, output wire [LOG2_N-1:0] bitrev_rd_addr,",
+        "  output wire signed [DATA_W-1:0] out_re, out_im",
+        ");",
+        "endmodule",
+    ].concat("\n")
+}
