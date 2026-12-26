@@ -394,16 +394,15 @@ int main(int argc, char **argv) {
     }
 
     printf(
-        "ml_kmeans_pp_lloyd_simd scale=%d rounds=%d n=%d k=%d d=%d max_iters=%d\n"
-        "lloyd iters=%lld changes=%lld reseeds=%lld min_cnt=%lld max_cnt=%lld\n"
-        "metrics init_sse_e3=%lld final_sse_e3=%lld min_sep_e4=%lld"
+        "ml_kmeans_pp_lloyd_simd scale=%d rounds=%d n=%d k=%d d=%d"
+        " iters=%lld changes=%lld reseeds=%lld min_cnt=%lld max_cnt=%lld"
+        " init_sse_e3=%lld final_sse_e3=%lld min_sep_e4=%lld"
         " mean_sep_e4=%lld fnv64=%08x%08x\n",
         scale,
         rounds,
         N_PTS,
         K_CLUST,
         DIM,
-        MAX_ITERS,
         (long long)tot.iters,
         (long long)tot.changes,
         (long long)tot.reseeds,
