@@ -1,0 +1,469 @@
+//! Static array-length refinement checker (`CLAUDE_AUDIT` `S72` HIGH, `PortCaps = []`): enforces declared
+//! fixed-length array types `[T; N]` and bracket length facets `[T][len ...]` across bindings, function
+//! arguments, returns, struct constructors, `if xs.len` guards, `++`/`.push`, and proved-length slices.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl.{StmtBind};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr.{ExprBlock, ExprCall, ExprIndex, ExprMethodCall};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
+import stage1_driver.static_facets.{I64_MAX};
+import stage1_driver.static_facets_annot.{collect_local_type_aliases, sf_unwrap_decl_id};
+import stage1_driver.static_facets_arr_len.{
+    LenBnd,
+    callee_name_len,
+    concat_len_bnd,
+    eval_const_call_arg,
+    exact_len_bnd,
+    extract_ty_len_bnd,
+    join_len_bnd,
+    len_add_sat,
+    len_bnd_fits,
+    len_max2,
+    mk_len_bnd,
+    no_len_bnd,
+    refine_len_env_raw,
+    unwrap_e_len,
+};
+import stage1_driver.static_range_const.{eval_const_int_with_consts};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type CMap = Map(Str, int);
+
+local type LenEnv = Map(Str, LenBnd);
+
+local sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+local struct ArrCtx {
+    a: AstArena,
+    it: Sym,
+    cm: CMap,
+    al: Map(Str, TypeId),
+    imp_al: Map(Str, LenBnd),
+    fn_params: Map(Str, [LenBnd]),
+    fn_rets: Map(Str, LenBnd),
+    struct_fields: Map(Str, LenBnd),
+}
+
+local ty_len(cx: ArrCtx, tid: TypeId) -> LenBnd | CompileErr = extract_ty_len_bnd(
+    cx.a,
+    cx.it,
+    cx.cm,
+    cx.al,
+    cx.imp_al,
+    tid,
+    8,
+);
+
+local check_method_len(cx: ArrCtx, env: LenEnv, mc: ExprMethodCall) -> LenBnd
+    | CompileErr = match check_expr_len(cx, env, mc.receiver) {
+    #err(e) -> #err(e),
+    rl -> {
+        st = loop i {
+            initial .err: CompileErr | #none = #none;
+            while i < mc.args.len && err is #none;
+            err' = match mc.args[i].value {
+                #none -> err,
+                ev -> match check_expr_len(cx, env, ev) { #err(e) -> #err(e), _ -> err },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> match sym(cx.it, mc.method) {
+                "push" -> if rl.has then mk_len_bnd(
+                    true,
+                    len_add_sat(rl.lo, 1),
+                    if rl.hi_open then I64_MAX else len_add_sat(rl.hi, 1),
+                    rl.hi_open,
+                ) else mk_len_bnd(true, 1, I64_MAX, true),
+                ("set" | "reverse" | "sort" | "map") -> rl,
+                "slice" -> {
+                    (o0, s) = eval_const_call_arg(cx.a, cx.it, cx.cm, mc.args, 0);
+                    (o1, e) = eval_const_call_arg(cx.a, cx.it, cx.cm, mc.args, 1);
+                    if o0 && o1 && s >= 0 && e >= s then if rl.has && rl.lo >= e then exact_len_bnd(
+                        e - s,
+                    ) else mk_len_bnd(true, 0, e - s, false) else no_len_bnd()
+                },
+                "take" -> {
+                    (o0, k) = eval_const_call_arg(cx.a, cx.it, cx.cm, mc.args, 0);
+                    if o0 && k >= 0 then if rl.has && rl.lo >= k then exact_len_bnd(k) else mk_len_bnd(
+                        true,
+                        0,
+                        k,
+                        false,
+                    ) else no_len_bnd()
+                },
+                "drop" -> {
+                    (o0, k) = eval_const_call_arg(cx.a, cx.it, cx.cm, mc.args, 0);
+                    if o0 && k >= 0 && rl.has then mk_len_bnd(
+                        true,
+                        len_max2(0, rl.lo - k),
+                        if rl.hi_open then I64_MAX else len_max2(0, rl.hi - k),
+                        rl.hi_open,
+                    ) else no_len_bnd()
+                },
+                _ -> no_len_bnd(),
+            },
+        }
+    },
+};
+
+local check_call_len(cx: ArrCtx, env: LenEnv, c: ExprCall) -> LenBnd | CompileErr = match check_expr_len(
+    cx,
+    env,
+    c.callee,
+) {
+    #err(e) -> #err(e),
+    _ -> {
+        st = loop i {
+            initial .alens: [LenBnd] = [];
+            initial .err: CompileErr | #none = #none;
+            while i < c.args.len && err is #none;
+            res = match c.args[i].value { #none -> no_len_bnd(), ev -> check_expr_len(cx, env, ev) };
+            (err', alens') = match res { #err(e) -> (#err(e), alens), lb -> (err, alens.push(lb)) };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                cn = callee_name_len(cx.a, cx.it, c.callee);
+                p_err = match cx.fn_params.get(cn) {
+                    #notFound -> #none,
+                    pms -> loop j {
+                        initial .e2: CompileErr | #none = #none;
+                        while j < st.alens.len && j < pms.len && e2 is #none;
+                        e2' = if pms[j].has && !len_bnd_fits(st.alens[j], pms[j]) then err_check(
+                            "E_TYPE_MISMATCH: argument array length does not satisfy declared bound",
+                        ) else e2;
+                    }.e2,
+                };
+                match p_err {
+                    #err(e) -> #err(e),
+                    #none -> {
+                        f_err = loop k {
+                            initial .e3: CompileErr | #none = #none;
+                            while k < c.args.len && e3 is #none;
+                            e3' = match c.args[k].label {
+                                #none -> e3,
+                                fnm -> match cx.struct_fields.get(cn ++ "." ++ sym(cx.it, fnm)) {
+                                    #notFound -> e3,
+                                    fb -> if fb.has && !len_bnd_fits(st.alens[k], fb) then err_check(
+                                        "E_TYPE_MISMATCH: field array length does not satisfy declared bound",
+                                    ) else e3,
+                                },
+                            };
+                        }.e3;
+                        match f_err {
+                            #err(e) -> #err(e),
+                            #none -> cx.fn_rets.get(cn) else #notFound -> @sentinel no_len_bnd(),
+                        }
+                    },
+                }
+            },
+        }
+    },
+};
+
+local check_bind_stmt_len(cx: ArrCtx, env: LenEnv, sb: StmtBind) -> LenEnv
+    | CompileErr = match check_expr_len(cx, env, sb.value) {
+    #err(e) -> #err(e),
+    vl -> match sb.ty {
+        #none -> if sb.targets.len == 1 then match sb.targets[0] {
+            #name(s) -> env.set(sym(cx.it, s), vl),
+            #wild -> env,
+        } else env,
+        tid -> match ty_len(cx, tid) {
+            #err(e) -> #err(e),
+            exp -> if exp.has && !len_bnd_fits(vl, exp) {
+                err_check("E_TYPE_MISMATCH: binding array length does not satisfy declared bound")
+            } else {
+                bnd = if exp.has then exp else vl;
+                if sb.targets.len == 1 then match sb.targets[0] {
+                    #name(s) -> env.set(sym(cx.it, s), bnd),
+                    #wild -> env,
+                } else env
+            },
+        },
+    },
+};
+
+local check_index_len(cx: ArrCtx, env: LenEnv, ix: ExprIndex) -> LenBnd | CompileErr = match check_expr_len(
+    cx,
+    env,
+    ix.receiver,
+) {
+    #err(e) -> #err(e),
+    rl -> match check_expr_len(cx, env, ix.index) {
+        #err(e) -> #err(e),
+        _ -> match arena_expr(cx.a, unwrap_e_len(cx.a, ix.index)) {
+            #range(er) -> {
+                (o0, s) = match er.start {
+                    #none -> (true, 0),
+                    se -> eval_const_int_with_consts(cx.a, cx.it, cx.cm, se, 16),
+                };
+                (o1, e) = match er.end {
+                    #none -> (false, 0),
+                    ee -> eval_const_int_with_consts(cx.a, cx.it, cx.cm, ee, 16),
+                };
+                ex = if o1 && er.kind is #toIncl then e + 1 else e;
+                if o0 && o1 && s >= 0 && ex >= s then if rl.has && rl.lo >= ex then exact_len_bnd(
+                    ex - s,
+                ) else mk_len_bnd(true, 0, ex - s, false) else no_len_bnd()
+            },
+            _ -> no_len_bnd(),
+        },
+    },
+};
+
+local check_block_len(cx: ArrCtx, env: LenEnv, eb: ExprBlock) -> LenBnd | CompileErr {
+    st = loop i {
+        initial .e = env;
+        initial .err: CompileErr | #none = #none;
+        while i < eb.stmts.len && err is #none;
+        (e', err') = match arena_stmt(cx.a, gi(eb.stmts, i, -1)) {
+            #bind(sb) -> match check_bind_stmt_len(cx, e, sb) { #err(er) -> (e, #err(er)), e2 -> (e2, err) },
+            #initial(si) -> match check_expr_len(cx, e, si.value) {
+                #err(er) -> (e, #err(er)),
+                vl -> match si.target {
+                    #typed(itd) -> match ty_len(cx, itd.ty) {
+                        #err(er) -> (e, #err(er)),
+                        exp -> if exp.has && !len_bnd_fits(vl, exp) then (
+                            e,
+                            err_check("E_TYPE_MISMATCH: loop initial array length violates declared bound"),
+                        ) else (e.set(sym(cx.it, itd.name), if exp.has then exp else vl), err),
+                    },
+                    #names(ss) -> (if ss.len == 1 then e.set(sym(cx.it, ss[0]), vl) else e, err),
+                    _ -> (e, err),
+                },
+            },
+            (#expr(se) | #while(se)) -> match check_expr_len(cx, e, se) {
+                #err(er) -> (e, #err(er)),
+                _ -> (e, err),
+            },
+            _ -> (e, err),
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> match eb.tail { #none -> no_len_bnd(), te -> check_expr_len(cx, st.e, te) },
+    }
+}
+
+local check_expr_list_len(cx: ArrCtx, env: LenEnv, es: [ExprId]) -> #ok | CompileErr = loop i {
+    initial .err: CompileErr | #none = #none;
+    while i < es.len && err is #none;
+    err' = match check_expr_len(cx, env, gi(es, i, -1)) { #err(e) -> #err(e), _ -> err };
+}.err
+    else #none -> #ok;
+
+local check_expr_len(cx: ArrCtx, env: LenEnv, eid: ExprId) -> LenBnd | CompileErr = match arena_expr(
+    cx.a,
+    eid,
+) {
+    #array(es) -> match check_expr_list_len(cx, env, es) { #err(e) -> #err(e), #ok -> exact_len_bnd(es.len) },
+    #name(s) -> env.get(sym(cx.it, s)) else #notFound -> @sentinel no_len_bnd(),
+    #binary(b) -> match check_expr_len(cx, env, b.lhs) {
+        #err(e) -> #err(e),
+        ll -> match check_expr_len(cx, env, b.rhs) {
+            #err(e) -> #err(e),
+            rl -> if b.op is #concat then concat_len_bnd(ll, rl) else no_len_bnd(),
+        },
+    },
+    #methodCall(mc) -> check_method_len(cx, env, mc),
+    #call(c) -> check_call_len(cx, env, c),
+    #index(ix) -> check_index_len(cx, env, ix),
+    #if(ei) -> match check_expr_len(cx, env, ei.cond) {
+        #err(e) -> #err(e),
+        _ -> match check_expr_len(
+            cx,
+            refine_len_env_raw(cx.a, cx.it, cx.cm, env, ei.cond, true),
+            ei.then_branch,
+        ) {
+            #err(e) -> #err(e),
+            tl -> match ei.else_branch {
+                #none -> no_len_bnd(),
+                eb -> match check_expr_len(
+                    cx,
+                    refine_len_env_raw(cx.a, cx.it, cx.cm, env, ei.cond, false),
+                    eb,
+                ) {
+                    #err(e) -> #err(e),
+                    el -> join_len_bnd(tl, el),
+                },
+            },
+        },
+    },
+    #block(eb) -> check_block_len(cx, env, eb),
+    #match(em) -> match check_expr_len(cx, env, em.scrutinee) {
+        #err(e) -> #err(e),
+        _ -> {
+            st = loop i {
+                initial .acc = no_len_bnd();
+                initial .saw = false;
+                initial .err: CompileErr | #none = #none;
+                while i < em.arms.len && err is #none;
+                (err', acc', saw') = match check_expr_len(cx, env, em.arms[i].body) {
+                    #err(e) -> (#err(e), acc, saw),
+                    al -> (err, if saw then join_len_bnd(acc, al) else al, true),
+                };
+            };
+            match st.err { #err(e) -> #err(e), #none -> st.acc }
+        },
+    },
+    #else(ee) -> match check_expr_len(cx, env, ee.expr) {
+        #err(e) -> #err(e),
+        ml -> {
+            st = loop i {
+                initial .acc = ml;
+                initial .err: CompileErr | #none = #none;
+                while i < ee.arms.len && err is #none;
+                (err', acc') = match check_expr_len(cx, env, ee.arms[i].body) {
+                    #err(e) -> (#err(e), acc),
+                    al -> (err, join_len_bnd(acc, al)),
+                };
+            };
+            match st.err { #err(e) -> #err(e), #none -> st.acc }
+        },
+    },
+    #loop(el) -> match check_expr_len(cx, env, el.body) { #err(e) -> #err(e), _ -> no_len_bnd() },
+    #tuple(es) -> match check_expr_list_len(cx, env, es) { #err(e) -> #err(e), #ok -> no_len_bnd() },
+    #unary(u) -> match check_expr_len(cx, env, u.operand) { #err(e) -> #err(e), _ -> no_len_bnd() },
+    #lambda(lm) -> match check_expr_len(cx, env, lm.body) { #err(e) -> #err(e), _ -> no_len_bnd() },
+    #annotated(an) -> check_expr_len(cx, env, an.expr),
+    #withFacet(wf) -> check_expr_len(cx, env, wf.base),
+    #without(wo) -> check_expr_len(cx, env, wo.base),
+    _ -> no_len_bnd(),
+};
+
+local check_fn_len(cx: ArrCtx, f: DeclFunction) -> #ok | CompileErr {
+    pst = loop i {
+        initial .env: LenEnv = Map();
+        initial .err: CompileErr | #none = #none;
+        while i < f.params.len && err is #none;
+        (err', env') = match f.params[i].ty {
+            #none -> (err, env),
+            tid -> match ty_len(cx, tid) {
+                #err(e) -> (#err(e), env),
+                pb -> (err, if pb.has then env.set(sym(cx.it, f.params[i].name), pb) else env),
+            },
+        };
+    };
+    match pst.err {
+        #err(e) -> #err(e),
+        #none -> match match f.ret_ty { #none -> no_len_bnd(), rtid -> ty_len(cx, rtid) } {
+            #err(e) -> #err(e),
+            rb -> match check_expr_len(cx, pst.env, f.body) {
+                #err(e) -> #err(e),
+                bl -> if rb.has && !len_bnd_fits(bl, rb) then err_check(
+                    "E_TYPE_MISMATCH: return array length does not satisfy declared bound",
+                ) else #ok,
+            },
+        },
+    }
+}
+
+local collect_unit_ctx(u: ParsedUnit) -> ArrCtx | CompileErr {
+    (a, it) = (u.arena, u.it);
+    cx0 = ArrCtx(
+        a:,
+        it:,
+        cm: Map(),
+        al: collect_local_type_aliases(a, it),
+        imp_al: Map(),
+        fn_params: Map(),
+        fn_rets: Map(),
+        struct_fields: Map(),
+    );
+    st = loop d {
+        initial .fp: Map(Str, [LenBnd]) = Map();
+        initial .fr: Map(Str, LenBnd) = Map();
+        initial .sf: Map(Str, LenBnd) = Map();
+        initial .err: CompileErr | #none = #none;
+        while d < a.decls.len && err is #none;
+        (fp', fr', sf', err') = match arena_decl(a, sf_unwrap_decl_id(a, d)) {
+            #typeAlias(ta) -> match ty_len(cx0, ta.ty) {
+                #err(e) -> (fp, fr, sf, #err(e)),
+                _ -> (fp, fr, sf, err),
+            },
+            #struct(ds) -> {
+                sn = sym(it, ds.name);
+                sst = loop i {
+                    initial .s2 = sf;
+                    initial .e2: CompileErr | #none = #none;
+                    while i < ds.fields.len && e2 is #none;
+                    (e2', s2') = match ds.fields[i] {
+                        #typed(f2) -> match ty_len(cx0, f2.ty) {
+                            #err(e) -> (#err(e), s2),
+                            fb -> (e2, if fb.has then s2.set(sn ++ "." ++ sym(it, f2.name), fb) else s2),
+                        },
+                        _ -> (e2, s2),
+                    };
+                };
+                (fp, fr, sst.s2, sst.e2)
+            },
+            #function(f) -> {
+                fnm = sym(it, f.name);
+                pst = loop i {
+                    initial .ps: [LenBnd] = [];
+                    initial .e2: CompileErr | #none = #none;
+                    while i < f.params.len && e2 is #none;
+                    (e2', ps') = match f.params[i].ty {
+                        #none -> (e2, ps.push(no_len_bnd())),
+                        tid -> match ty_len(cx0, tid) { #err(e) -> (#err(e), ps), pb -> (e2, ps.push(pb)) },
+                    };
+                };
+                match pst.e2 {
+                    #err(e) -> (fp, fr, sf, #err(e)),
+                    #none -> match match f.ret_ty { #none -> no_len_bnd(), rt -> ty_len(cx0, rt) } {
+                        #err(e) -> (fp, fr, sf, #err(e)),
+                        rb -> (fp.set(fnm, pst.ps), if rb.has then fr.set(fnm, rb) else fr, sf, err),
+                    },
+                }
+            },
+            _ -> (fp, fr, sf, err),
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> cx0 with { fn_params = st.fp, fn_rets = st.fr, struct_fields = st.sf },
+    }
+}
+
+/// Checks declared array length refinements `[T; N]` and `[T][len ...]` across all units in [ws].
+check_workspace_arr_lens(ws: WorkspaceEnv) -> #ok | CompileErr = loop u_idx {
+    initial .err: CompileErr | #none = #none;
+    while u_idx < ws.units.len && err is #none;
+    u = ws.units[u_idx];
+    err' = match collect_unit_ctx(u) {
+        #err(e) -> #err(e),
+        cx -> loop d {
+            initial .e2: CompileErr | #none = #none;
+            while d < u.arena.decls.len && e2 is #none;
+            e2' = match arena_decl(u.arena, sf_unwrap_decl_id(u.arena, d)) {
+                #function(f) -> match check_fn_len(cx, f) { #err(e) -> #err(e), #ok -> e2 },
+                #bind(db) -> match db.ty {
+                    #none -> match check_expr_len(cx, Map(), db.value) { #err(e) -> #err(e), _ -> e2 },
+                    tid -> match ty_len(cx, tid) {
+                        #err(e) -> #err(e),
+                        exp -> match check_expr_len(cx, Map(), db.value) {
+                            #err(e) -> #err(e),
+                            vl -> if exp.has && !len_bnd_fits(vl, exp) then err_check(
+                                "E_TYPE_MISMATCH: top-level binding array length violates bound",
+                            ) else e2,
+                        },
+                    },
+                },
+                _ -> e2,
+            };
+        }.e2,
+    };
+}.err
+    else #none -> #ok;
