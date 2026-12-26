@@ -4,302 +4,438 @@
 PortCaps = [];
 
 import driver.global_cache.cache_verify.{StoredArtifact, VerifyExpectation, ZEDI_SCHEMA_VERSION};
-import driver.global_cache.lru_index.{LruIndex, lru_index_new, lru_parse_index};
+import driver.global_cache.lru_index.{LruIndex, lru_index_new};
+import verify.proof_audit.evidence_records as er;
 import verify.proof_audit.trust_closure as tc;
-import zedc.cli_tools_wire.subcmd_types.{
-    CachePayload,
-    KernelGatePayload,
-    ProofAuditPayload,
-    ToolExitReport,
-    ToolFlags,
-};
+import zedc.cli_tools_wire.subcmd_types as st;
 import zedc.cli_tools_wire.trust_and_cache_dispatch as td;
 import zedc.core.text.{str_slice_bytes_safe};
 import zedc_full.cli_parse.{FullCliOutcome, cli_fail, parse_uint_arg};
-import zedc_full.cli_tools_trust_ast.{
-    build_trust_graph_from_sources,
-    parse_manifest_grants,
-    persist_cache_gc_ops,
-    read_optional_file_ops,
-};
+import zedc_full.cli_tools_trust_ast as ta;
 import zedc_full.target_emit_wasi.{buf_str_bytes};
 import zedc_full.workspace_loader.{FsBridge, full_package_config_default, load_full_workspace};
-import zedc_full.workspace_types.{
-    format_workspace_load_error,
-    fs_exists,
-    fs_read,
-    fs_remove,
-    fs_rename,
-    fs_write,
-};
+import zedc_full.workspace_types as wt;
 
-/// Reads optional file [path] via [fs], distinguishing absence (`#ok(#none)`) from read errors (`#err`).
-local read_optional_file(fs: FsBridge, path: Utf8String) -> #ok(#none | #some(Utf8String))
-    | #err(Utf8String) = read_optional_file_ops(p -> fs_exists(fs, p), p -> fs_read(fs, p), path);
+local type Str = Utf8String;
 
-/// Returns `true` iff relative cache artifact path [rel] is safe beneath `.zed-cache/`.
-local is_safe_cache_rel_path(rel: Utf8String) -> bool = rel.byte_len > 0
+/// Fail-closed error union returned by [run_cache_gc_with_fs].
+type CacheGcRunError = #corruptCacheIndex(Str) | #persistErr(Str);
+
+local read_optional_file(fs: FsBridge, path: Str) -> #ok(#none | #some(Str))
+    | #err(Str) = ta.read_optional_file_ops(p -> wt.fs_exists(fs, p), p -> wt.fs_read(fs, p), path);
+
+local is_safe_cache_rel_path(rel: Str) -> bool = rel.byte_len > 0
     && rel.byte_at(0) != 47
     && rel.byte_at(0) != 92
     && !rel.contains("..");
 
-/// Parses a serialized `"ZEDI|<schema>|<compiler>|<sig>|<hash>|<payload>"` artifact envelope.
-local parse_zedi_envelope(raw: Utf8String) -> StoredArtifact {
-    pipe_offsets = loop i {
+local parse_zedi_envelope(raw: Str) -> StoredArtifact {
+    ps = loop i {
         initial .positions: [int] = [];
         while i < raw.byte_len && positions.len < 5;
         if raw.byte_at(i) == 124 {
             positions*.push(i);
         };
     }.positions;
-    if pipe_offsets.len < 5 {
+    if ps.len < 5 {
+        bs = buf_str_bytes(raw);
         StoredArtifact(
-            magic: buf_str_bytes(raw),
+            magic: bs,
             schema_version: -1,
             compiler_version: "",
             export_sig_hash: "",
-            payload_bytes: buf_str_bytes(raw),
+            payload_bytes: bs,
             stored_payload_hash: "",
         )
     } else {
-        magic_txt = str_slice_bytes_safe(raw, 0, pipe_offsets[0]);
-        schema_txt = str_slice_bytes_safe(raw, pipe_offsets[0] + 1, pipe_offsets[1]);
-        compiler_txt = str_slice_bytes_safe(raw, pipe_offsets[1] + 1, pipe_offsets[2]);
-        sig_txt = str_slice_bytes_safe(raw, pipe_offsets[2] + 1, pipe_offsets[3]);
-        hash_txt = str_slice_bytes_safe(raw, pipe_offsets[3] + 1, pipe_offsets[4]);
-        payload_txt = str_slice_bytes_safe(raw, pipe_offsets[4] + 1, raw.byte_len);
-        schema_ver = match parse_uint_arg(schema_txt) { #none -> -1, n -> n };
+        mg = buf_str_bytes(str_slice_bytes_safe(raw, 0, ps[0]));
+        sv = match parse_uint_arg(str_slice_bytes_safe(raw, ps[0] + 1, ps[1])) { #none -> -1, n -> n };
+        cv = str_slice_bytes_safe(raw, ps[1] + 1, ps[2]);
+        sg = str_slice_bytes_safe(raw, ps[2] + 1, ps[3]);
+        hs = str_slice_bytes_safe(raw, ps[3] + 1, ps[4]);
+        pl = buf_str_bytes(str_slice_bytes_safe(raw, ps[4] + 1, raw.byte_len));
         StoredArtifact(
-            magic: buf_str_bytes(magic_txt),
-            schema_version: schema_ver,
-            compiler_version: compiler_txt,
-            export_sig_hash: sig_txt,
-            payload_bytes: buf_str_bytes(payload_txt),
-            stored_payload_hash: hash_txt,
+            magic: mg,
+            schema_version: sv,
+            compiler_version: cv,
+            export_sig_hash: sg,
+            payload_bytes: pl,
+            stored_payload_hash: hs,
         )
     }
 }
 
-/// Builds a [CachePayload] loading the real stored `.zedi` artifact from [fs] when [lookup_key] is set.
-local build_cache_status_payload(fs: FsBridge, index: LruIndex, lookup_key: Utf8String) -> CachePayload {
-    empty_artifacts: Map(Utf8String, StoredArtifact) = Map();
-    if lookup_key == "" { CachePayload(index:, artifacts: empty_artifacts) } else {
+local read_artifact_opt(fs: FsBridge, rel: Str) -> StoredArtifact | #none = if !is_safe_cache_rel_path(rel) {
+    #none
+} else {
+    match wt.fs_read(fs, ".zed-cache/" ++ rel) { #ok(raw) -> parse_zedi_envelope(raw), #err(_) -> #none }
+};
+
+/// Loads `.zed-cache/index.txt` strictly, returning `#corruptCacheIndex` on corrupt or unreadable indexes.
+load_cache_index_strict(fs: FsBridge) -> #ok(LruIndex) | #err(td.CacheIndexError) {
+    match read_optional_file(fs, ".zed-cache/index.txt") {
+        #err(e) -> #err(#corruptCacheIndex("unreadable cache index: " ++ e)),
+        #ok(#none) -> #ok(lru_index_new(67108864)),
+        #ok(#some(txt)) -> td.parse_cache_index_strict(txt),
+    }
+}
+
+/// Loads every safe on-disk `.zedi` artifact tracked by [index] from [fs] into a real artifact map.
+load_cache_artifacts_map(fs: FsBridge, index: LruIndex) -> Map(Str, StoredArtifact) {
+    vals = index.entries.orderedValues;
+    loop i {
+        initial .arts: Map(Str, StoredArtifact) = Map();
+        while i < vals.len;
+        ent = vals[i];
+        match read_artifact_opt(fs, ent.artifact_rel_path) {
+            #none -> {},
+            art -> {
+                arts' = arts.set(ent.key, art);
+            },
+        };
+    }.arts
+}
+
+local build_cache_status_payload(fs: FsBridge, index: LruIndex, lookup_key: Str) -> st.CachePayload {
+    empty_arts: Map(Str, StoredArtifact) = Map();
+    if lookup_key == "" { st.CachePayload(index:, artifacts: empty_arts) } else {
         match index.entries.get(lookup_key) {
-            #notFound -> CachePayload(
-                index:,
-                artifacts: empty_artifacts,
-                verify_expect: VerifyExpectation(
+            #notFound -> {
+                ve = VerifyExpectation(
                     expected_schema_version: ZEDI_SCHEMA_VERSION,
                     expected_compiler_version: "",
                     expected_export_sig_hash: "",
-                ),
-            ),
+                );
+                st.CachePayload(index:, artifacts: empty_arts, verify_expect: ve)
+            },
             entry -> {
-                expectation = VerifyExpectation(
+                exp = VerifyExpectation(
                     expected_schema_version: ZEDI_SCHEMA_VERSION,
                     expected_compiler_version: entry.compiler_version,
                     expected_export_sig_hash: entry.export_sig_hash,
                 );
-                artifacts = if is_safe_cache_rel_path(entry.artifact_rel_path) {
-                    match fs_read(fs, ".zed-cache/" ++ entry.artifact_rel_path) {
-                        #ok(raw) -> empty_artifacts.set(lookup_key, parse_zedi_envelope(raw)),
-                        #err(_) -> empty_artifacts,
-                    }
-                } else { empty_artifacts };
-                CachePayload(index:, artifacts:, verify_expect: expectation)
+                arts = match read_artifact_opt(fs, entry.artifact_rel_path) {
+                    #none -> empty_arts,
+                    art -> empty_arts.set(lookup_key, art),
+                };
+                st.CachePayload(index:, artifacts: arts, verify_expect: exp)
             },
         }
     }
 }
 
-/// Formats a `ToolExitReport` as JSON (`as_json = true`) or plain summary line into a `FullCliOutcome`.
-local format_report_outcome(report: ToolExitReport, as_json: bool) -> FullCliOutcome {
+local format_report_outcome(report: st.ToolExitReport, as_json: bool) -> FullCliOutcome {
     body = if as_json then report.json_payload else report.summary_line;
     FullCliOutcome(exit_code: report.exit_code, stdout: body ++ "\n", stderr: "", artifact_bytes: [])
 }
 
-/// Loads the workspace rooted at [file_path], reads `zed.manifest` grants fail-closed when present, and
-/// builds a complete `tc.TrustGraph` via exhaustive AST traversal.
-local build_proof_trust_graph(file_path: Utf8String, fs: FsBridge) -> #ok(tc.TrustGraph) | #err(Utf8String) {
-    entry = if file_path != "" then file_path else if fs_exists(fs, "main.zed") then "main.zed" else "";
+local fail_cli_or_json(subcmd: Str, msg: Str, as_json: bool) -> FullCliOutcome = if !as_json {
+    cli_fail(1, msg ++ "\n")
+} else {
+    rep = st.make_error_report(subcmd, #auditFail, msg);
+    FullCliOutcome(exit_code: 1, stdout: rep.json_payload ++ "\n", stderr: msg ++ "\n", artifact_bytes: [])
+};
+
+/// Loads workspace + `zed.manifest` grants fail-closed and constructs source-derived `tc.TrustGraph`.
+local build_proof_trust_graph(file_path: Str, fs: FsBridge) -> #ok(tc.TrustGraph) | #err(Str) {
+    entry = if file_path != "" then file_path else if wt.fs_exists(fs, "main.zed") then "main.zed" else "";
     if entry == "" {
         return #err("missing entry file for `proof --audit`");
     };
-    workspace = match load_full_workspace(entry, fs, full_package_config_default()) {
+    ws = match load_full_workspace(entry, fs, full_package_config_default()) {
         #err(e) -> {
-            return #err(format_workspace_load_error(e));
+            return #err(wt.format_workspace_load_error(e));
         },
         #ok(w) -> w,
     };
-    manifest_path = if workspace.package_root != ""
-        && workspace.package_root != "." then workspace.package_root ++ "/zed.manifest" else "zed.manifest";
-    grants_res: #ok([Utf8String]) | #err(Utf8String) = match read_optional_file(fs, manifest_path) {
-        #err(e) -> #err("failed to read manifest `" ++ manifest_path ++ "`: " ++ e),
-        #ok(#none) -> #ok([]),
-        #ok(#some(txt)) -> #ok(parse_manifest_grants(txt)),
+    if ws.compile_order.len == 0 {
+        return #err("empty workspace compile order");
     };
-    match grants_res {
-        #err(e) -> #err(e),
-        #ok(grants) -> build_trust_graph_from_sources(
-            workspace.compile_order,
-            workspace.sources_by_mod,
-            grants,
-        ),
+    mp = if ws.package_root != "" && ws.package_root != "." { ws.package_root ++ "/zed.manifest" } else {
+        "zed.manifest"
+    };
+    match read_optional_file(fs, mp) {
+        #err(e) -> #err("failed to read manifest `" ++ mp ++ "`: " ++ e),
+        #ok(m_opt) -> {
+            grants = match m_opt { #none -> [], #some(txt) -> ta.parse_manifest_grants(txt) };
+            ta.build_trust_graph_from_sources(ws.compile_order, ws.sources_by_mod, grants)
+        },
     }
 }
 
-/// Loads Lean candidate, baseline, and `#print axioms` inputs from [fs] for `proof --kernel-gate <file>`.
+local reconcile_one_node(sn: tc.SymbolNode, rec_map: Map(Str, er.CheckedVerificationRecord)) -> #ok(
+    er.CheckedVerificationRecord,
+)
+    | #err(Str) = match er.parse_qualified_func_key(sn.symbol) {
+    #err(e) -> #err(e),
+    #ok(qk) -> {
+        refs: [er.CalleeRef] = for c in sn.callees {
+            if tc.is_unverified_callee_edge(c) { #unverifiedCallee(c) } else {
+                match er.parse_qualified_func_key(c) {
+                    #ok(ck) -> #verifiedCallee(ck),
+                    #err(_) -> #unverifiedCallee(c),
+                }
+            }
+        };
+        rec_out = match rec_map.get(sn.symbol) {
+            #notFound -> er.make_unchecked_record(qk.module_name, qk.func_name, refs),
+            rec -> if !rec.checked || !er.verify_record_evidence_digest(rec) { rec } else {
+                unk = for r in refs where r is #unverifiedCallee(_) { r };
+                s_txt = tc.render_pre_spec_prop(sn.pre_spec_prop);
+                drift = !(sn.pre_spec_prop is #propTrue)
+                    && s_txt != tc.render_pre_spec_prop(rec.pre_spec_prop);
+                if unk.len == 0 && !drift { rec } else {
+                    ob_d = er.ProofObligationRecord(
+                        obligation_id: "spec_binding",
+                        prop: sn.pre_spec_prop,
+                        discharge: #missingObligation("proposition_changed"),
+                    );
+                    obs2 = if drift then rec.obligations.push(ob_d) else rec.obligations;
+                    er.seal_checked_record(rec with { callees = rec.callees.concat(unk), obligations = obs2 })
+                }
+            },
+        };
+        #ok(rec_out)
+    },
+};
+
+/// Audits [target] in workspace [file_path] strictly against checked [records] (`CODEX_AUDIT C3`).
+audit_workspace_with_checked_records(
+    file_path: Str,
+    target: Str,
+    fs: FsBridge,
+    records: [er.CheckedVerificationRecord],
+    strict_trust: bool,
+) -> #ok(er.CheckedAuditSummary) | #err(Str) {
+    src_graph = match build_proof_trust_graph(file_path, fs) {
+        #err(e) -> {
+            return #err(e);
+        },
+        #ok(g) -> g,
+    };
+    idx_st = loop i {
+        initial .m: Map(Str, er.CheckedVerificationRecord) = Map();
+        initial .err = "";
+        while i < records.len && err == "";
+        match er.qualify_func_key(records[i].key) {
+            #err(e) -> {
+                err' = e;
+            },
+            #ok(q) -> if m.contains(q) {
+                err' = "duplicate verification record " ++ q;
+            } else {
+                m' = m.set(q, records[i]);
+            },
+        };
+    };
+    if idx_st.err != "" {
+        return #err(idx_st.err);
+    };
+    st = loop i {
+        initial .out: [er.CheckedVerificationRecord] = [];
+        initial .err = "";
+        while i < src_graph.nodes.len && err == "";
+        match reconcile_one_node(src_graph.nodes[i], idx_st.m) {
+            #err(e) -> {
+                err' = e;
+            },
+            #ok(r) -> {
+                out*.push(r);
+            },
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        match er.audit_checked_records(st.out, src_graph.manifest_grants, target, strict_trust) {
+            #err(ce) -> #err(er.format_checked_audit_error(ce)),
+            #ok(sum) -> #ok(sum),
+        }
+    }
+}
+
+local read_kg_input(fs: FsBridge, path: Str, fallback: Str, lbl: Str) -> #ok(Str) | #err(Str) = if path
+    == "" { #ok(fallback) } else {
+    match wt.fs_read(fs, path) {
+        #err(e) -> #err("kernel-gate failed reading " ++ lbl ++ "`" ++ path ++ "`: " ++ e),
+        #ok(txt) -> #ok(txt),
+    }
+};
+
 local run_kernel_gate_from_fs(
-    file_path: Utf8String,
-    baseline_path: Utf8String,
-    axioms_path: Utf8String,
+    file_path: Str,
+    base_p: Str,
+    ax_p: Str,
     as_json: bool,
     self_test: bool,
     fs: FsBridge,
 ) -> FullCliOutcome {
-    gate_flags = ToolFlags(json_output: as_json, self_test:);
+    gf = st.ToolFlags(json_output: as_json, self_test:);
     if self_test || file_path == "" {
-        format_report_outcome(td.dispatch_kernel_gate(gate_flags, #none), as_json)
-    } else {
-        candidate = match fs_read(fs, file_path) {
-            #err(e) -> {
-                return cli_fail(1, "kernel-gate failed reading `" ++ file_path ++ "`: " ++ e ++ "\n");
-            },
-            #ok(txt) -> txt,
-        };
-        baseline = if baseline_path == "" { candidate } else {
-            match fs_read(fs, baseline_path) {
-                #err(e) -> {
-                    return cli_fail(
-                        1,
-                        "kernel-gate failed reading baseline `" ++ baseline_path ++ "`: " ++ e ++ "\n",
-                    );
-                },
-                #ok(txt) -> txt,
-            }
-        };
-        axioms_txt = if axioms_path == "" { "" } else {
-            match fs_read(fs, axioms_path) {
-                #err(e) -> {
-                    return cli_fail(
-                        1,
-                        "kernel-gate failed reading axioms `" ++ axioms_path ++ "`: " ++ e ++ "\n",
-                    );
-                },
-                #ok(txt) -> txt,
-            }
-        };
-        payload = KernelGatePayload(
-            file: file_path,
-            baseline_source: baseline,
-            candidate_source: candidate,
-            axioms_output: axioms_txt,
-        );
-        format_report_outcome(td.dispatch_kernel_gate(gate_flags, payload), as_json)
-    }
+        return format_report_outcome(td.dispatch_kernel_gate(gf, #none), as_json);
+    };
+    cand = match read_kg_input(fs, file_path, "", "") {
+        #err(e) -> {
+            return cli_fail(1, e ++ "\n");
+        },
+        #ok(t) -> t,
+    };
+    base = match read_kg_input(fs, base_p, cand, "baseline ") {
+        #err(e) -> {
+            return cli_fail(1, e ++ "\n");
+        },
+        #ok(t) -> t,
+    };
+    ax = match read_kg_input(fs, ax_p, "", "axioms ") {
+        #err(e) -> {
+            return cli_fail(1, e ++ "\n");
+        },
+        #ok(t) -> t,
+    };
+    p = st.KernelGatePayload(
+        file: file_path,
+        baseline_source: base,
+        candidate_source: cand,
+        axioms_output: ax,
+    );
+    format_report_outcome(td.dispatch_kernel_gate(gf, p), as_json)
 }
 
-/// Dispatches `zedc_full proof (--audit <fn> | --kernel-gate)` CLI arguments against [fs].
-run_proof_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome {
-    parsed = loop {
-        initial .idx: int[0..] = 2;
-        initial .mode = "";
-        initial .symbol = "";
-        initial .file_path = "";
-        initial .baseline_path = "";
-        initial .axioms_path = "";
-        initial .as_json = false;
-        initial .strict = false;
-        initial .run_mutations = false;
-        initial .self_test = false;
-        initial .err = "";
-        while idx < args.len && err == "";
-        tok = args[idx];
-        if (tok == "--audit" || tok == "audit") && idx + 1 < args.len {
-            mode' = "audit";
-            symbol' = args[idx + 1];
-            idx' = idx + 2;
-        } else if tok == "--file" && idx + 1 < args.len {
-            file_path' = args[idx + 1];
-            idx' = idx + 2;
-        } else if tok == "--baseline" && idx + 1 < args.len {
-            baseline_path' = args[idx + 1];
-            idx' = idx + 2;
-        } else if tok == "--axioms" && idx + 1 < args.len {
-            axioms_path' = args[idx + 1];
-            idx' = idx + 2;
-        } else if tok == "--kernel-gate" || tok == "kernel-gate" {
-            mode' = "kernel-gate";
-            idx' = idx + 1;
-        } else if tok == "--no-cache"
-            || tok == "--json"
-            || tok == "--strict"
-            || tok == "--strict-pure"
-            || tok == "--mutate"
-            || tok == "--self-test" {
-            as_json' = as_json || tok == "--json";
-            strict' = strict || tok == "--strict" || tok == "--strict-pure";
-            run_mutations' = run_mutations || tok == "--mutate";
-            self_test' = self_test || tok == "--self-test";
-            idx' = idx + 1;
-        } else if tok.byte_len > 0 && tok.byte_at(0) != 45 && file_path == "" {
-            file_path' = tok;
-            idx' = idx + 1;
-        } else {
-            err' = "invalid `proof` flag `" ++ tok ++ "`";
-        };
-    };
-    if parsed.err != "" { cli_fail(2, parsed.err ++ "\n") } else if parsed.mode == "kernel-gate" {
-        run_kernel_gate_from_fs(
-            parsed.file_path,
-            parsed.baseline_path,
-            parsed.axioms_path,
-            parsed.as_json,
-            parsed.self_test,
-            fs,
-        )
-    } else if parsed.mode != "audit" {
-        cli_fail(2, "usage: zedc_full proof (--audit <fn> | --kernel-gate) [--json]\n")
+local parse_proof_cli_args(args: [Str]) = loop {
+    initial .idx: int[0..] = 2;
+    initial .mode = "";
+    initial .symbol = "";
+    initial .file_path = "";
+    initial .baseline_path = "";
+    initial .axioms_path = "";
+    initial .as_json = false;
+    initial .strict = false;
+    initial .run_mutations = false;
+    initial .self_test = false;
+    initial .require_evidence = false;
+    initial .err = "";
+    while idx < args.len && err == "";
+    tok = args[idx];
+    if (tok == "--audit" || tok == "audit") && idx + 1 < args.len {
+        mode' = "audit";
+        symbol' = args[idx + 1];
+        idx' = idx + 2;
+    } else if tok == "--file" && idx + 1 < args.len {
+        file_path' = args[idx + 1];
+        idx' = idx + 2;
+    } else if tok == "--baseline" && idx + 1 < args.len {
+        baseline_path' = args[idx + 1];
+        idx' = idx + 2;
+    } else if tok == "--axioms" && idx + 1 < args.len {
+        axioms_path' = args[idx + 1];
+        idx' = idx + 2;
+    } else if tok == "--kernel-gate" || tok == "kernel-gate" {
+        mode' = "kernel-gate";
+        idx' = idx + 1;
+    } else if tok == "--no-cache"
+        || tok == "--json"
+        || tok == "--strict"
+        || tok == "--strict-pure"
+        || tok == "--mutate"
+        || tok == "--self-test"
+        || tok == "--require-evidence" {
+        as_json' = as_json || tok == "--json";
+        strict' = strict || tok == "--strict" || tok == "--strict-pure";
+        run_mutations' = run_mutations || tok == "--mutate";
+        self_test' = self_test || tok == "--self-test";
+        require_evidence' = require_evidence || tok == "--require-evidence";
+        idx' = idx + 1;
+    } else if tok.byte_len > 0 && tok.byte_at(0) != 45 && file_path == "" {
+        file_path' = tok;
+        idx' = idx + 1;
     } else {
-        match build_proof_trust_graph(parsed.file_path, fs) {
-            #err(e) -> cli_fail(1, "proof audit failed: " ++ e ++ "\n"),
-            #ok(graph) -> {
-                flags = ToolFlags(
-                    target: parsed.symbol,
-                    json_output: parsed.as_json,
-                    strict: parsed.strict,
-                    no_cache: true,
-                    run_mutations: parsed.run_mutations,
-                );
-                format_report_outcome(
-                    td.dispatch_proof_audit(flags, ProofAuditPayload(graph:)),
-                    parsed.as_json,
-                )
+        err' = "invalid `proof` flag `" ++ tok ++ "`";
+    };
+};
+
+/// Dispatches `zedc_full proof --audit` strictly against checked verification [records] (`CODEX_AUDIT C3`).
+run_proof_cli_with_records(
+    args: [Str],
+    fs: FsBridge,
+    recs: [er.CheckedVerificationRecord],
+) -> FullCliOutcome {
+    p = parse_proof_cli_args(args);
+    if p.err != "" { cli_fail(2, p.err ++ "\n") } else if p.mode != "audit" {
+        cli_fail(2, "usage: zedc_full proof --audit <fn> [--file <path>] [--json]\n")
+    } else {
+        match audit_workspace_with_checked_records(p.file_path, p.symbol, fs, recs, true) {
+            #err(e) -> fail_cli_or_json("proof-audit", "proof audit failed: " ++ e, p.as_json),
+            #ok(sum) -> {
+                rs = sum.closure.root_symbol;
+                f = st.ToolFlags(target: rs, json_output: p.as_json, strict: true, no_cache: true);
+                format_report_outcome(td.format_checked_audit_report(f, sum), p.as_json)
             },
         }
     }
 }
 
-/// Atomically persists the updated cache index via `.tmp` write + rename and deletes evicted artifacts.
-local persist_cache_gc(fs: FsBridge, next_idx: LruIndex, evicted: [Utf8String]) -> #ok
-    | #err(Utf8String) = persist_cache_gc_ops(
-    p -> fs_exists(fs, p),
-    (p, bs) -> fs_write(fs, p, bs),
-    (src, dst) -> fs_rename(fs, src, dst),
-    p -> fs_remove(fs, p),
+/// Dispatches `zedc_full proof (--audit <fn> | --kernel-gate)` CLI arguments against [fs].
+run_proof_cli(args: [Str], fs: FsBridge) -> FullCliOutcome {
+    p = parse_proof_cli_args(args);
+    if p.err != "" { cli_fail(2, p.err ++ "\n") } else if p.mode == "kernel-gate" {
+        run_kernel_gate_from_fs(p.file_path, p.baseline_path, p.axioms_path, p.as_json, p.self_test, fs)
+    } else if p.mode != "audit" {
+        cli_fail(2, "usage: zedc_full proof (--audit <fn> | --kernel-gate) [--json]\n")
+    } else if p.require_evidence {
+        fail_cli_or_json("proof-audit", "proof audit failed: missing checked verification records", p.as_json)
+    } else {
+        match build_proof_trust_graph(p.file_path, fs) {
+            #err(e) -> fail_cli_or_json("proof-audit", "proof audit failed: " ++ e, p.as_json),
+            #ok(graph) -> {
+                f = st.ToolFlags(
+                    target: p.symbol,
+                    json_output: p.as_json,
+                    strict: p.strict,
+                    no_cache: true,
+                    run_mutations: p.run_mutations,
+                );
+                format_report_outcome(td.dispatch_proof_audit(f, st.ProofAuditPayload(graph:)), p.as_json)
+            },
+        }
+    }
+}
+
+local persist_cache_gc(fs: FsBridge, next_idx: LruIndex, evicted: [Str]) -> #ok
+    | #err(Str) = ta.persist_cache_gc_ops(
+    p -> wt.fs_exists(fs, p),
+    (p, bs) -> wt.fs_write(fs, p, bs),
+    (src, dst) -> wt.fs_rename(fs, src, dst),
+    p -> wt.fs_remove(fs, p),
     next_idx,
     evicted,
 );
 
+/// Runs persistent cache GC against [fs]: fails closed with `#corruptCacheIndex`, loads the real artifact
+/// map, retains/persists the post-eviction index, and deletes evicted files (`CODEX_AUDIT C4`).
+run_cache_gc_with_fs(flags: st.ToolFlags, fs: FsBridge) -> #ok(td.CacheGcOutcome) | #err(CacheGcRunError) {
+    match load_cache_index_strict(fs) {
+        #err(#corruptCacheIndex(msg)) -> #err(#corruptCacheIndex(msg)),
+        #ok(index) -> {
+            loaded_arts = load_cache_artifacts_map(fs, index);
+            out = td.dispatch_cache_gc_persistent(flags, st.CachePayload(index:, artifacts: loaded_arts));
+            if out.report.exit_code != 0 { #ok(out) } else {
+                ev_paths = for d in out.deletions where d.artifact_rel_path != "" { d.artifact_rel_path };
+                match persist_cache_gc(fs, out.next_index, ev_paths) {
+                    #err(e) -> #err(#persistErr(e)),
+                    #ok -> #ok(out),
+                }
+            }
+        },
+    }
+}
+
 /// Dispatches `zedc_full cache [status | gc]` CLI arguments against [fs].
-run_cache_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome {
+run_cache_cli(args: [Str], fs: FsBridge) -> FullCliOutcome {
     action = if args.len > 2 then args[2] else "status";
     is_gc = action == "gc";
     start_idx: int[0..] = if action == "status" || action == "gc" then 3 else 2;
     if start_idx == 2 && action.byte_len > 0 && action.byte_at(0) != 45 {
         return cli_fail(2, "unknown `cache` action `" ++ action ++ "`\n");
     };
-    parsed = loop {
+    p = loop {
         initial .idx: int[0..] = start_idx;
         initial .as_json = false;
         initial .strict = false;
@@ -329,37 +465,26 @@ run_cache_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome {
             err' = "invalid `cache` flag `" ++ tok ++ "`";
         };
     };
-    if parsed.err != "" {
-        return cli_fail(2, parsed.err ++ "\n");
+    if p.err != "" {
+        return cli_fail(2, p.err ++ "\n");
     };
-    raw_idx: #ok(LruIndex) | #err(Utf8String) = match read_optional_file(fs, ".zed-cache/index.txt") {
-        #err(e) -> #err("cache read failed: " ++ e),
-        #ok(#none) -> #ok(lru_index_new(67108864)),
-        #ok(#some(txt)) -> match lru_parse_index(txt) { #err(_) -> #err("corrupt cache index"), x -> #ok(x) },
-    };
-    match raw_idx {
-        #err(e) -> cli_fail(1, e ++ "\n"),
-        #ok(index) -> {
-            flags = ToolFlags(
-                target: parsed.lookup_key,
-                json_output: parsed.as_json,
-                strict: parsed.strict,
-                max_bytes: parsed.max_bytes,
-            );
-            if !is_gc {
-                payload = build_cache_status_payload(fs, index, parsed.lookup_key);
+    lk = p.lookup_key;
+    aj = p.as_json;
+    flags = st.ToolFlags(target: lk, json_output: aj, strict: p.strict, max_bytes: p.max_bytes);
+    if !is_gc {
+        match load_cache_index_strict(fs) {
+            #err(#corruptCacheIndex(m)) -> fail_cli_or_json("cache-status", "corruptCacheIndex: " ++ m, aj),
+            #ok(index) -> {
+                payload = build_cache_status_payload(fs, index, lk);
                 (_, report) = td.dispatch_cache_status_stateful(flags, payload);
-                format_report_outcome(report, parsed.as_json)
-            } else {
-                payload = CachePayload(index:, artifacts: Map());
-                (next_idx, evicted, report) = td.dispatch_cache_gc_evictions(flags, payload);
-                if report.exit_code != 0 { format_report_outcome(report, parsed.as_json) } else {
-                    match persist_cache_gc(fs, next_idx, evicted) {
-                        #err(e) -> cli_fail(1, "cache gc persistence failed: " ++ e ++ "\n"),
-                        #ok -> format_report_outcome(report, parsed.as_json),
-                    }
-                }
-            }
-        },
+                format_report_outcome(report, aj)
+            },
+        }
+    } else {
+        match run_cache_gc_with_fs(flags, fs) {
+            #err(#corruptCacheIndex(m)) -> fail_cli_or_json("cache-gc", "corruptCacheIndex: " ++ m, aj),
+            #err(#persistErr(e)) -> fail_cli_or_json("cache-gc", "cache gc persistence failed: " ++ e, aj),
+            #ok(gc_out) -> format_report_outcome(gc_out.report, aj),
+        }
     }
 }

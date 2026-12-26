@@ -1,0 +1,491 @@
+//! Checked verification-record derivation and fail-closed open-obligation auditing (`CODEX_AUDIT C3`).
+//!
+//! Keys functions by qualified `(module_name, func_name)`, preserves unknown callees as `#unverifiedCallee`,
+//! and derives proof-audit evidence strictly from sealed verification records—failing closed on unchecked
+//! functions, corrupt digests, missing obligations, unverified callees, or trust-only discharges
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+import hash.hasher.{Hasher, hasher_new};
+import verify.proof_audit.audit_report.{format_audit_error};
+import verify.proof_audit.trust_closure as tc;
+
+local type Str = Utf8String;
+
+local CHECKED_REC_TAG = "zed.verify.proof_audit.checked_record.v1";
+
+/// Qualified `(module_name, func_name)` key preventing bare-name deduplication across modules.
+struct QualifiedFuncKey { module_name: Str, func_name: Str }
+
+/// Explicit callee edge distinguishing resolved qualified callees from unverified/unknown callees.
+type CalleeRef = #verifiedCallee(QualifiedFuncKey) | #unverifiedCallee(Str);
+
+/// How a single proof obligation was discharged by the checker/verifier.
+type ObligationDischarge = #mechanicallyProved(Digest)
+    | #dischargedByAssume(Str)
+    | #dischargedByForeign(Str, Str, bool)
+    | #dischargedByWaiver(Str, Str)
+    | #missingObligation(Str)
+    | #unverifiedCallee(Str);
+
+/// Single checked proof obligation attached to a qualified function record.
+struct ProofObligationRecord { obligation_id: Str, prop: tc.PreSpecProp, discharge: ObligationDischarge }
+
+/// Checked verification record emitted for one qualified `(module_name, func_name)` function.
+struct CheckedVerificationRecord {
+    key: QualifiedFuncKey,
+    checked: bool,
+    pre_spec_prop: tc.PreSpecProp,
+    callees: [CalleeRef],
+    obligations: [ProofObligationRecord],
+    capabilities: [tc.CapabilityGrant],
+    dirty_cone_cached: bool = false,
+    evidence_digest: Digest = digest_zero(),
+}
+
+/// Fail-closed open-obligation category preventing silent proof-audit success.
+type OpenObligationKind = #unverifiedCallee(Str)
+    | #missingProofObligation(Str)
+    | #uncheckedFunction
+    | #trustOnlyDischarge(Str)
+    | #corruptedEvidenceDigest;
+
+/// Concrete open obligation attributed to qualified symbol [symbol].
+struct OpenObligation { symbol: Str, kind: OpenObligationKind }
+
+/// Derived `TrustGraph` paired with per-symbol open obligations and discharge counters.
+struct BuiltRecordGraph {
+    graph: tc.TrustGraph,
+    open_by_symbol: Map(Str, [OpenObligation]),
+    proved_by_symbol: Map(Str, int),
+    trust_by_symbol: Map(Str, int),
+}
+
+/// Verified audit outcome produced by [audit_checked_records].
+struct CheckedAuditSummary {
+    closure: tc.AuditClosure,
+    open_obligations: [OpenObligation],
+    mechanically_proved_count: int,
+    trust_discharged_count: int,
+}
+
+/// Fail-closed error returned by [audit_checked_records].
+type CheckedAuditError = #auditErr(tc.AuditError) | #resolveErr(Str) | #openObligations([OpenObligation]);
+
+local struct LoweredRecord { node: tc.SymbolNode, open: [OpenObligation], proved: int, trust: int }
+
+local mk_open(sym: Str, kind: OpenObligationKind) -> OpenObligation = OpenObligation(symbol: sym, kind:);
+
+local mk_waiv(sym: Str, wid: Str, why: Str) -> tc.UnverifiedWaiver = tc.UnverifiedWaiver(
+    symbol: sym,
+    waiver_id: wid,
+    reason: why,
+);
+
+/// Validates [key] and formats its canonical qualified symbol `<module>::<name>`.
+qualify_func_key(key: QualifiedFuncKey) -> #ok(Str) | #err(Str) = if key.module_name == ""
+    || key.func_name == "" {
+    #err("empty module or function name in QualifiedFuncKey")
+} else if key.module_name.contains("::") || key.func_name.contains("::") {
+    #err("invalid `::` separator inside QualifiedFuncKey component")
+} else {
+    q = tc.qualify_symbol(key.module_name, key.func_name);
+    if tc.is_unverified_callee_edge(q) then #err("reserved unverified callee prefix in " ++ q) else #ok(q)
+};
+
+/// Splits canonical `<module>::<name>` into a [QualifiedFuncKey], failing closed on bare or malformed keys.
+parse_qualified_func_key(sym: Str) -> #ok(QualifiedFuncKey) | #err(Str) {
+    parts = sym.split("::");
+    if parts.len != 2 || parts[0] == "" || parts[1] == "" {
+        #err("unqualified or malformed symbol key `" ++ sym ++ "`")
+    } else { #ok(QualifiedFuncKey(module_name: parts[0], func_name: parts[1])) }
+}
+
+local hash_discharge(h: Hasher, d: ObligationDischarge) -> Hasher = match d {
+    #mechanicallyProved(dg) -> h.write_u64(1).write_digest(dg),
+    #dischargedByAssume(ax) -> h.write_u64(2).write_str(ax),
+    #dischargedByForeign(lib, csym, comm) -> h.write_u64(3).write_str(lib).write_str(csym).write_bool(comm),
+    #dischargedByWaiver(wid, why) -> h.write_u64(4).write_str(wid).write_str(why),
+    #missingObligation(why) -> h.write_u64(5).write_str(why),
+    #unverifiedCallee(callee) -> h.write_u64(6).write_str(callee),
+};
+
+/// Computes the canonical framed BLAKE3-256 evidence digest over [rec].
+compute_record_evidence_digest(rec: CheckedVerificationRecord) -> Digest {
+    h0 = hasher_new(#cert).write_str(CHECKED_REC_TAG).write_str(rec.key.module_name);
+    h1 = h0.write_str(rec.key.func_name).write_bool(rec.checked);
+    h2 = h1.write_str(tc.render_pre_spec_prop(rec.pre_spec_prop));
+    h3 = loop i {
+        initial cur = h2.write_u64(rec.callees.len);
+        while i < rec.callees.len;
+        cur' = match rec.callees[i] {
+            #verifiedCallee(ck) -> cur.write_u64(1).write_str(ck.module_name).write_str(ck.func_name),
+            #unverifiedCallee(raw) -> cur.write_u64(2).write_str(raw),
+        };
+        cur'
+    };
+    h4 = loop i {
+        initial cur = h3.write_u64(rec.obligations.len);
+        while i < rec.obligations.len;
+        ob = rec.obligations[i];
+        c0 = cur.write_str(ob.obligation_id).write_str(tc.render_pre_spec_prop(ob.prop));
+        cur' = hash_discharge(c0, ob.discharge);
+        cur'
+    };
+    loop i {
+        initial cur = h4.write_u64(rec.capabilities.len);
+        while i < rec.capabilities.len;
+        cp = rec.capabilities[i];
+        cur' = cur.write_str(cp.symbol).write_str(cp.manifest_cap).write_str(cp.scope);
+        cur'
+    }.finish
+}
+
+/// Seals [rec] with its canonical BLAKE3-256 `evidence_digest`.
+seal_checked_record(rec: CheckedVerificationRecord) -> CheckedVerificationRecord = rec with {
+    evidence_digest = compute_record_evidence_digest(rec),
+};
+
+/// Returns `true` iff [rec] carries a non-zero canonical `evidence_digest` matching its contents.
+verify_record_evidence_digest(rec: CheckedVerificationRecord) -> bool = !digest_eq(
+    rec.evidence_digest,
+    digest_zero(),
+)
+    && digest_eq(rec.evidence_digest, compute_record_evidence_digest(rec));
+
+/// Constructs a sealed, mechanically proved [CheckedVerificationRecord] keyed by `(mod_name, fn_name)`.
+make_proved_record(
+    mod_name: Str,
+    fn_name: Str,
+    prop: tc.PreSpecProp,
+    callees: [CalleeRef],
+    proof_digest: Digest,
+    capabilities: [tc.CapabilityGrant],
+) -> CheckedVerificationRecord {
+    ob = ProofObligationRecord(
+        obligation_id: "spec_main",
+        prop:,
+        discharge: #mechanicallyProved(proof_digest),
+    );
+    k = QualifiedFuncKey(module_name: mod_name, func_name: fn_name);
+    seal_checked_record(
+        CheckedVerificationRecord(
+            key: k,
+            checked: true,
+            pre_spec_prop: prop,
+            callees:,
+            obligations: [ob],
+            capabilities:,
+        ),
+    )
+}
+
+/// Constructs an explicitly unchecked [CheckedVerificationRecord] (NEVER stamps `#propTrue` + empty obs).
+make_unchecked_record(mod_name: Str, fn_name: Str, callees: [CalleeRef]) -> CheckedVerificationRecord {
+    prop = #propCall("unchecked", tc.qualify_symbol(mod_name, fn_name));
+    ob = ProofObligationRecord(obligation_id: "unchecked", prop:, discharge: #missingObligation("unchecked"));
+    k = QualifiedFuncKey(module_name: mod_name, func_name: fn_name);
+    CheckedVerificationRecord(
+        key: k,
+        checked: false,
+        pre_spec_prop: prop,
+        callees:,
+        obligations: [ob],
+        capabilities: [],
+    )
+}
+
+local lower_record_callees(qsym: Str, callees: [CalleeRef]) -> #ok(
+    ([Str], [OpenObligation], [tc.UnverifiedWaiver]),
+)
+    | #err(Str) {
+    st = loop i {
+        initial .edges: [Str] = [];
+        initial .open: [OpenObligation] = [];
+        initial .waivers: [tc.UnverifiedWaiver] = [];
+        initial .err = "";
+        while i < callees.len && err == "";
+        match callees[i] {
+            #verifiedCallee(ck) -> match qualify_func_key(ck) {
+                #err(e) -> {
+                    err' = e;
+                },
+                #ok(cq) -> {
+                    edges*.push(cq);
+                },
+            },
+            #unverifiedCallee(raw) -> {
+                cn = if raw == "" then "<empty>" else raw;
+                open*.push(mk_open(qsym, #unverifiedCallee(cn)));
+                waivers*.push(mk_waiv(qsym, "unverified_callee", cn));
+                edges*.push("unverified_callee:" ++ cn);
+            },
+        };
+    };
+    if st.err != "" then #err(st.err) else #ok((st.edges, st.open, st.waivers))
+}
+
+local check_record_header(
+    qsym: Str,
+    rec: CheckedVerificationRecord,
+    open0: [OpenObligation],
+    waivers0: [tc.UnverifiedWaiver],
+) -> ([OpenObligation], [tc.UnverifiedWaiver]) {
+    (o1, w1) = if !rec.checked {
+        (
+            open0.push(mk_open(qsym, #uncheckedFunction)),
+            waivers0.push(mk_waiv(qsym, "unchecked", "unchecked")),
+        )
+    } else if !verify_record_evidence_digest(rec) {
+        (
+            open0.push(mk_open(qsym, #corruptedEvidenceDigest)),
+            waivers0.push(mk_waiv(qsym, "corrupt_evidence", "bad")),
+        )
+    } else { (open0, waivers0) };
+    if rec.obligations.len > 0 { (o1, w1) } else {
+        ob_m = mk_open(qsym, #missingProofObligation("no_checked_obligations"));
+        (o1.push(ob_m), w1.push(mk_waiv(qsym, "missing_obligation", "empty")))
+    }
+}
+
+local lower_record_obligations(
+    qsym: Str,
+    obs: [ProofObligationRecord],
+    open0: [OpenObligation],
+    waivers0: [tc.UnverifiedWaiver],
+) = loop i {
+    initial .assumes: [tc.AssumeAxiom] = [];
+    initial .foreigns: [tc.ForeignBoundary] = [];
+    initial .waivers = waivers0;
+    initial .open = open0;
+    initial .proved = 0;
+    initial .trust = 0;
+    while i < obs.len;
+    ob = obs[i];
+    match ob.discharge {
+        #mechanicallyProved(pd) -> if digest_eq(pd, digest_zero()) {
+            open*.push(mk_open(qsym, #missingProofObligation("zero_proof_digest:" ++ ob.obligation_id)));
+            waivers*.push(mk_waiv(qsym, "zero_proof_digest", ob.obligation_id));
+        } else {
+            proved' = proved + 1;
+        },
+        #dischargedByAssume(ax) -> {
+            assumes*.push(tc.AssumeAxiom(symbol: qsym, axiom_id: ax, prop: ob.prop));
+            open*.push(mk_open(qsym, #trustOnlyDischarge("assume:" ++ ax)));
+            trust' = trust + 1;
+        },
+        #dischargedByForeign(lib, csym, comm) -> {
+            foreigns*.push(
+                tc.ForeignBoundary(symbol: qsym, lib_name: lib, c_symbol: csym, commutes_all: comm),
+            );
+            open*.push(mk_open(qsym, #trustOnlyDischarge("foreign:" ++ lib ++ ":" ++ csym)));
+            trust' = trust + 1;
+        },
+        #dischargedByWaiver(wid, why) -> {
+            waivers*.push(mk_waiv(qsym, wid, why));
+            open*.push(mk_open(qsym, #trustOnlyDischarge("waiver:" ++ wid)));
+            trust' = trust + 1;
+        },
+        #missingObligation(why) -> {
+            open*.push(mk_open(qsym, #missingProofObligation(ob.obligation_id ++ ":" ++ why)));
+            waivers*.push(mk_waiv(qsym, "missing_obligation", why));
+        },
+        #unverifiedCallee(callee) -> {
+            open*.push(mk_open(qsym, #unverifiedCallee(callee)));
+            waivers*.push(mk_waiv(qsym, "unverified_callee", callee));
+        },
+    };
+};
+
+local lower_one_checked_record(qsym: Str, rec: CheckedVerificationRecord) -> #ok(LoweredRecord)
+    | #err(Str) = match lower_record_callees(qsym, rec.callees) {
+    #err(e) -> #err(e),
+    #ok((edges, open0, waivers0)) -> {
+        (open1, waivers1) = check_record_header(qsym, rec, open0, waivers0);
+        st = lower_record_obligations(qsym, rec.obligations, open1, waivers1);
+        dc = rec.dirty_cone_cached;
+        node = tc.make_verified_node(
+            qsym,
+            rec.pre_spec_prop,
+            edges,
+            st.assumes,
+            st.foreigns,
+            rec.capabilities,
+            st.waivers,
+            dc,
+        );
+        #ok(LoweredRecord(node:, open: st.open, proved: st.proved, trust: st.trust))
+    },
+};
+
+/// Derives a [BuiltRecordGraph] from checked [records] keyed strictly by qualified `(module, name)`.
+build_trust_graph_from_checked_records(records: [CheckedVerificationRecord], manifest_grants: [Str]) -> #ok(
+    BuiltRecordGraph,
+)
+    | #err(Str) {
+    st = loop i {
+        initial .seen: Map(Str, bool) = Map();
+        initial .nodes: [tc.SymbolNode] = [];
+        initial .om: Map(Str, [OpenObligation]) = Map();
+        initial .pm: Map(Str, int) = Map();
+        initial .tm: Map(Str, int) = Map();
+        initial .err = "";
+        while i < records.len && err == "";
+        rec = records[i];
+        match qualify_func_key(rec.key) {
+            #err(e) -> {
+                err' = e;
+            },
+            #ok(qsym) -> if seen.contains(qsym) {
+                err' = "duplicate qualified symbol definition " ++ qsym;
+            } else {
+                seen' = seen.set(qsym, true);
+                match lower_one_checked_record(qsym, rec) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    #ok(lr) -> {
+                        nodes*.push(lr.node);
+                        om' = om.set(qsym, lr.open);
+                        pm' = pm.set(qsym, lr.proved);
+                        tm' = tm.set(qsym, lr.trust);
+                    },
+                };
+            },
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        g = tc.TrustGraph(nodes: st.nodes, manifest_grants:);
+        #ok(
+            BuiltRecordGraph(
+                graph: g,
+                open_by_symbol: st.om,
+                proved_by_symbol: st.pm,
+                trust_by_symbol: st.tm,
+            ),
+        )
+    }
+}
+
+local is_blocking_open_obligation(ob: OpenObligation, fail_on_trust_only: bool) -> bool = match ob.kind {
+    (#unverifiedCallee(_)
+    | #missingProofObligation(_)
+    | #uncheckedFunction
+    | #corruptedEvidenceDigest) -> true,
+    #trustOnlyDischarge(tag) -> fail_on_trust_only || tag.starts_with("waiver:"),
+};
+
+local collect_reachable_open_obligations(built: BuiltRecordGraph, root: Str) -> [OpenObligation] {
+    node_map = loop i {
+        initial .m: Map(Str, tc.SymbolNode) = Map();
+        while i < built.graph.nodes.len;
+        m' = m.set(built.graph.nodes[i].symbol, built.graph.nodes[i]);
+    }.m;
+    loop {
+        initial .queue: [Str] = [root];
+        initial .head = 0;
+        initial .vis: Map(Str, bool) = Map().set(root, true);
+        initial .out: [OpenObligation] = [];
+        while head < queue.len;
+        sym = queue[head];
+        head' = head + 1;
+        out_sym = match built.open_by_symbol.get(sym) { #notFound -> out, obs -> out.concat(obs) };
+        match node_map.get(sym) {
+            #notFound -> {
+                out' = out_sym.push(mk_open(sym, #unverifiedCallee(sym)));
+            },
+            nd -> {
+                step = loop k {
+                    initial .q = queue;
+                    initial .v = vis;
+                    initial .o = out_sym;
+                    while k < nd.callees.len;
+                    c = nd.callees[k];
+                    if !tc.is_unverified_callee_edge(c) {
+                        if !node_map.contains(c) {
+                            o*.push(mk_open(sym, #unverifiedCallee(c)));
+                        } else if !v.contains(c) {
+                            v' = v.set(c, true);
+                            q*.push(c);
+                        };
+                    };
+                };
+                queue' = step.q;
+                vis' = step.v;
+                out' = step.o;
+            },
+        };
+    }.out
+}
+
+local finish_checked_audit(built: BuiltRecordGraph, root: Str, all_open: [OpenObligation]) -> #ok(
+    CheckedAuditSummary,
+)
+    | #err(CheckedAuditError) = match tc.audit_symbol_no_cache(built.graph, root) {
+    #err(ae) -> #err(#auditErr(ae)),
+    #ok(cl) -> {
+        cts = loop i {
+            initial .p = 0;
+            initial .t = 0;
+            while i < cl.visited_symbols.len;
+            vs = cl.visited_symbols[i];
+            p' = p + (built.proved_by_symbol.get(vs) else #notFound -> 0);
+            t' = t + (built.trust_by_symbol.get(vs) else #notFound -> 0);
+        };
+        if cts.p == 0 {
+            #err(#openObligations([mk_open(root, #missingProofObligation("zero_proved_obligations"))]))
+        } else {
+            #ok(
+                CheckedAuditSummary(
+                    closure: cl,
+                    open_obligations: all_open,
+                    mechanically_proved_count: cts.p,
+                    trust_discharged_count: cts.t,
+                ),
+            )
+        }
+    },
+};
+
+/// Audits [target] strictly from checked [recs] and [grants], failing closed on open or trust-only
+/// obligations (`CODEX_AUDIT C3`).
+audit_checked_records(
+    recs: [CheckedVerificationRecord],
+    grants: [Str],
+    target: Str,
+    fail_on_trust_only: bool,
+) -> #ok(CheckedAuditSummary) | #err(CheckedAuditError) {
+    match build_trust_graph_from_checked_records(recs, grants) {
+        #err(e) -> #err(#resolveErr(e)),
+        #ok(built) -> match tc.resolve_audit_symbol(built.graph, target) {
+            #err(e) -> #err(#resolveErr(e)),
+            #ok(root) -> {
+                all_open = collect_reachable_open_obligations(built, root);
+                blk = for ob in all_open where is_blocking_open_obligation(ob, fail_on_trust_only) { ob };
+                if blk.len > 0 { #err(#openObligations(blk)) } else {
+                    finish_checked_audit(built, root, all_open)
+                }
+            },
+        },
+    }
+}
+
+/// Formats one [OpenObligation] into a deterministic single-line diagnostic string.
+format_open_obligation(ob: OpenObligation) -> Str = match ob.kind {
+    #unverifiedCallee(c) -> ob.symbol ++ ": unverifiedCallee(" ++ c ++ ")",
+    #missingProofObligation(d) -> ob.symbol ++ ": missingProofObligation(" ++ d ++ ")",
+    #uncheckedFunction -> ob.symbol ++ ": uncheckedFunction",
+    #trustOnlyDischarge(d) -> ob.symbol ++ ": trustOnlyDischarge(" ++ d ++ ")",
+    #corruptedEvidenceDigest -> ob.symbol ++ ": corruptedEvidenceDigest",
+};
+
+/// Formats a fail-closed [CheckedAuditError] into a concise human-readable diagnostic string.
+format_checked_audit_error(err: CheckedAuditError) -> Str = match err {
+    #resolveErr(msg) -> "audit error: " ++ msg,
+    #auditErr(ae) -> format_audit_error(ae),
+    #openObligations(obs) -> if obs.len == 0 { "audit error: open proof obligations" } else {
+        "audit error: open obligation: " ++ format_open_obligation(obs[0])
+    },
+};
