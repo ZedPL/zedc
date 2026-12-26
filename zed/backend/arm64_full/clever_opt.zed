@@ -1,24 +1,48 @@
-//! Pure-Zed `clever-wasm` shrink-wrapping & CFG if-conversion upgrades for `zed/backend/arm64_full/`.
-//!
-//! Implements:
-//! 1. Early-return shrink-wrapping before prologue (`if arg cmp C { return base }`), and
-//! 2. General 1-arm and 2-target (`x == y` and `x != y`) CFG if-conversion to branchless `CSEL`.
+//! Pure-Zed `clever-wasm` if-conversion & FTLC A2 Late-IR codegen prep (`pair_divisions`,
+//! `disjoint_ors_as_adds`, `xors_of_ands_as_andn`) for `zed/backend/arm64_full/` (`PortCaps = []`).
 
-import arm64_full.consts.{A64_REG, A64_COND, A64_OP};
+PortCaps = [];
+
+import arm64_full.consts.{A64_COND, A64_OP, A64_REG};
 import encode.{mk_inst};
-import ir.{IrFunc};
-import ir_consts.{IR_OP};
-import isa_tiers.{gi};
+import if_convert.{arm64_count_val_uses};
+import ir.{IrFunc, validate_ir_func};
+import ir_cfg_dom.{build_cfg_dom, dom_blk};
+import ir_consts.{IR_OP, VTY, ir_op_is_any_call, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
 import lower_ops.{emit_int_alu, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
+import phi_moves.{ir_op_uses_mask};
 import regalloc.{RegAllocResult};
 
 /// If-conversion arm instruction budget (`max_arm_insns=4`).
 A64_IF_CONV = { #max_arm_insns -> 4 };
 
-/// If-conversion condition inversion bitmask.
 local IF_CONV_BIT = { #cond_inv -> 1 };
 
-// --- 2. General 1- & 2-Target CFG If-Conversion to `CSEL` ---
+local M32 = 4294967295;
+
+local SIGN32 = 2147483648;
+
+local PKA = { #cp -> 0, #or -> 1, #ms -> 2, #mh -> 3, #an -> 4, #al -> 5, #mu -> 6 };
+
+/// Telemetry counters produced by `arm64_late_ir_prep_ex`.
+struct Arm64LatePrepStats { disjoint_ors: int, paired_divmods: int, andn_rewrites: int, changed: bool }
+
+local struct A64Kb { zl: [int], zh: [int], ol: [int], oh: [int] }
+
+local struct A64Out {
+    ops: [int],
+    vty: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    aux: [int],
+    sec: [int],
+}
+
+// --- 1. General 1- & 2-Target CFG If-Conversion to `CSEL` ---
 
 /// Returns `true` iff [op] is a pure, trap-free integer ALU/const opcode safe for speculative execution.
 arm64_op_is_pure_trap_free(op: int) -> bool = op == IR_OP[#const_i64]
@@ -33,9 +57,7 @@ arm64_arm_is_pure_trap_free(fn: IrFunc, start: int, len: int) -> bool = if len <
     loop k {
         initial .ok = true;
         while k < len && ok;
-        if !arm64_op_is_pure_trap_free(gi(fn.ops, start + k, -1)) {
-            ok' = false;
-        };
+        ok' = arm64_op_is_pure_trap_free(gi(fn.ops, start + k, -1));
     }.ok
 };
 
@@ -55,28 +77,22 @@ struct Arm64IfConvSpec {
     dst_y: int,
 }
 
-/// Lowers pure arm instructions `[start .. start + len)` onto [ws] before `CMP` so NZCV never spills.
 local lower_pure_arm_a64(ws: [int], fn: IrFunc, ra: RegAllocResult, start: int, len: int) -> [int] = loop k {
     initial .out = ws;
     while k < len;
-    idx = start + k;
-    op = gi(fn.ops, idx, -1);
+    (idx, op) = (start + k, gi(fn.ops, start + k, -1));
     out' = if op == IR_OP[#const_i64] {
         emit_store_vreg(emit_mov_imm64(out, A64_REG[#x16], gi(fn.imm, idx, 0)), ra, idx, A64_REG[#x16])
     } else { emit_int_alu(out, ra, idx, op, gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0)) };
 }.out;
 
-/// Emits `CSEL` selecting between vregs [t_val] and [f_val] under [cond] and stores the result into [dst].
-local emit_csel_store(ws: [int], ra: RegAllocResult, t_val: int, f_val: int, cond: int, dst: int) -> [int] {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, t_val, A64_REG[#x16]), ra, f_val, A64_REG[#x17]);
+local emit_csel_store(ws: [int], ra: RegAllocResult, tv: int, fv: int, cond: int, dst: int) -> [int] {
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, tv, A64_REG[#x16]), ra, fv, A64_REG[#x17]);
     w1 = emit_w(w0, mk_inst(A64_OP[#csel], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, cond, 0));
     emit_store_vreg(w1, ra, dst, A64_REG[#x16])
 }
 
 /// Lowers a validated 1-arm or 2-target (`x == y` or `x != y`) if-conversion into branchless `CSEL`.
-///
-/// Evaluates pure arms before `CMP` so NZCV flags never spill and booleans never materialize. Fails closed
-/// returning `#notConvertible` on invalid condition codes or any impure/trapping op.
 arm64_lower_if_conv(ws: [int], fn: IrFunc, ra: RegAllocResult, spec: Arm64IfConvSpec) -> [int]
     | #notConvertible {
     if spec.cond < 0
@@ -99,9 +115,328 @@ arm64_lower_if_conv(ws: [int], fn: IrFunc, ra: RegAllocResult, spec: Arm64IfConv
         } else if spec.dst_x == spec.dst_y {
             emit_csel_store(w3, ra, spec.then_val, spec.else_val, spec.cond, spec.dst_x)
         } else {
-            inv_c = bitXor(spec.cond, IF_CONV_BIT[#cond_inv]);
             w4 = emit_csel_store(w3, ra, spec.then_val, spec.dst_x, spec.cond, spec.dst_x);
-            emit_csel_store(w4, ra, spec.else_val, spec.dst_y, inv_c, spec.dst_y)
+            emit_csel_store(
+                w4,
+                ra,
+                spec.else_val,
+                spec.dst_y,
+                bitXor(spec.cond, IF_CONV_BIT[#cond_inv]),
+                spec.dst_y,
+            )
         }
     }
 }
+
+// --- 2. 64-Bit Known-Zero / Known-One Analysis (Unboxed `(lo32, hi32)`) ---
+
+local n32(x: int) -> int = bitXor(bitAnd(x, M32), M32);
+
+local disj_h(azl: int, azh: int, bzl: int, bzh: int) -> bool = bitAnd(n32(azl), n32(bzl)) == 0
+    && bitAnd(n32(azh), n32(bzh)) == 0;
+
+local kb_disj(kb: A64Kb, a: int, b: int) -> bool = a >= 0
+    && b >= 0
+    && a < kb.zl.len
+    && b < kb.zl.len
+    && disj_h(gi(kb.zl, a, 0), gi(kb.zh, a, 0), gi(kb.zl, b, 0), gi(kb.zh, b, 0));
+
+local kb_at(kb: A64Kb, v: int) -> (int, int, int, int) = (
+    gi(kb.zl, v, 0),
+    gi(kb.zh, v, 0),
+    gi(kb.ol, v, 0),
+    gi(kb.oh, v, 0),
+);
+
+local sh64(lo: int, hi: int, k: int, is_l: bool) -> (int, int) = if k <= 0 { (lo, hi) } else if k >= 64 {
+    (0, 0)
+} else if is_l {
+    if k == 32 then (0, lo) else if k < 32 then (
+        bitAnd(shl(lo, k), M32),
+        bitAnd(bitOr(shl(hi, k), shr(lo, 32 - k)), M32),
+    ) else (0, bitAnd(shl(lo, k - 32), M32))
+} else if k == 32 { (hi, 0) } else if k < 32 {
+    (bitAnd(bitOr(shr(lo, k), shl(hi, 32 - k)), M32), shr(hi, k))
+} else { (shr(hi, k - 32), 0) };
+
+local sh_msk(k: int, is_hi: bool) -> (int, int) = if k == 0 { (0, 0) } else if !is_hi {
+    if k < 32 then (shl(1, k) - 1, 0) else if k == 32 then (M32, 0) else (M32, shl(1, k - 32) - 1)
+} else if k < 32 { (0, bitAnd(shl(M32, 32 - k), M32)) } else if k == 32 { (0, M32) } else {
+    (bitAnd(shl(M32, 64 - k), M32), M32)
+};
+
+local a64_kb_step(fn: IrFunc, kb: A64Kb, i: int) -> (int, int, int, int) {
+    (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+    (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+    if op == IR_OP[#const_i64] {
+        (lo, hi) = (bitAnd(im, M32), bitAnd(shr(im, 32), M32));
+        (n32(lo), n32(hi), lo, hi)
+    } else if op >= IR_OP[#cmp_eq] && op <= IR_OP[#cmp_gt] || op == IR_OP[#fcmp_lt] || op == IR_OP[#fcmp_eq] {
+        (M32 - 1, M32, 0, 0)
+    } else if op == IR_OP[#intrin] && im >= 0 && im <= 2 { (M32 - 127, M32, 0, 0) } else if !fn.cryptosafe
+        && ir_op_is_checked_int(op, im) { (0, 0, 0, 0) } else {
+        (azl, azh, aol, aoh) = kb_at(kb, u0);
+        (bzl, bzh, bol, boh) = kb_at(kb, u1);
+        if op == IR_OP[#and] {
+            (bitOr(azl, bzl), bitOr(azh, bzh), bitAnd(aol, bol), bitAnd(aoh, boh))
+        } else if op == IR_OP[#or] {
+            (bitAnd(azl, bzl), bitAnd(azh, bzh), bitOr(aol, bol), bitOr(aoh, boh))
+        } else if op == IR_OP[#xor] {
+            if u0 == u1 then (M32, M32, 0, 0) else (
+                bitOr(bitAnd(azl, bzl), bitAnd(aol, bol)),
+                bitOr(bitAnd(azh, bzh), bitAnd(aoh, boh)),
+                bitOr(bitAnd(azl, bol), bitAnd(aol, bzl)),
+                bitOr(bitAnd(azh, boh), bitAnd(aoh, bzh)),
+            )
+        } else if op >= IR_OP[#shl] && op <= IR_OP[#sar] {
+            k = gi(fn.imm, u1, -1);
+            if u1 < 0 || u1 >= i || gi(fn.ops, u1, -1) != IR_OP[#const_i64] || k < 0 || k >= 64 {
+                (0, 0, 0, 0)
+            } else {
+                is_l = op == IR_OP[#shl];
+                (zl, zh) = sh64(azl, azh, k, is_l);
+                (ol, oh) = sh64(aol, aoh, k, is_l);
+                (ml, mh) = sh_msk(k, !is_l);
+                if is_l || op == IR_OP[#shr] || bitAnd(azh, SIGN32) != 0 {
+                    (bitOr(zl, ml), bitOr(zh, mh), ol, oh)
+                } else if bitAnd(aoh, SIGN32) != 0 { (zl, zh, bitOr(ol, ml), bitOr(oh, mh)) } else {
+                    (zl, zh, ol, oh)
+                }
+            }
+        } else if op == IR_OP[#select] {
+            (czl, czh, col, coh) = kb_at(kb, u2);
+            (bitAnd(bzl, czl), bitAnd(bzh, czh), bitAnd(bol, col), bitAnd(boh, coh))
+        } else if op == IR_OP[#add] && disj_h(azl, azh, bzl, bzh) {
+            (bitAnd(azl, bzl), bitAnd(azh, bzh), bitOr(aol, bol), bitOr(aoh, boh))
+        } else { (0, 0, 0, 0) }
+    }
+}
+
+local analyze_a64_kb(fn: IrFunc) -> A64Kb {
+    n = fn.ops.len;
+    z = fill_i(n, 0);
+    loop i {
+        initial .kb = A64Kb(zl: z, zh: z, ol: z, oh: z);
+        while i < n;
+        (zl, zh, ol, oh) = a64_kb_step(fn, kb, i);
+        if zl != 0 || zh != 0 || ol != 0 || oh != 0 {
+            kb' = A64Kb(
+                zl: set_i(kb.zl, i, zl),
+                zh: set_i(kb.zh, i, zh),
+                ol: set_i(kb.ol, i, ol),
+                oh: set_i(kb.oh, i, oh),
+            );
+        };
+    }.kb
+}
+
+// --- 3. FTLC A2 Late-IR Codegen Prep (`disjoint_ors`, `pair_divisions`, `xors_of_ands`) ---
+
+local a64_is_bar(fn: IrFunc, j: int) -> bool {
+    (op, im) = (gi(fn.ops, j, -1), gi(fn.imm, j, 0));
+    op == IR_OP[#store_off]
+        || op == IR_OP[#sdiv]
+        || op == IR_OP[#rc_op]
+        || op == IR_OP[#wipe]
+        || ir_op_is_any_call(op)
+        || op >= IR_OP[#jmp]
+        || !fn.cryptosafe && ir_op_is_checked_int(op, im)
+}
+
+local a64_xor_and(fn: IrFunc, i: int) -> (int, int, int) {
+    (u0, u1) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+    is_a = (v: int) -> v >= 0 && gi(fn.ops, v, -1) == IR_OP[#and] && gi(fn.imm, v, 0) == 0;
+    if gi(fn.ops, i, -1) != IR_OP[#xor] || gi(fn.imm, i, 0) != 0 { (-1, -1, -1) } else if is_a(u0) {
+        (a, b) = (gi(fn.a0, u0, -1), gi(fn.a1, u0, -1));
+        if a == u1 then (u1, b, u0) else if b == u1 then (u1, a, u0) else (-1, -1, -1)
+    } else if is_a(u1) {
+        (a, b) = (gi(fn.a0, u1, -1), gi(fn.a1, u1, -1));
+        if a == u0 then (u0, b, u1) else if b == u0 then (u0, a, u1) else (-1, -1, -1)
+    } else { (-1, -1, -1) }
+}
+
+local a64_find_div(fn: IrFunc, tin: [int], tout: [int], i: int, nv: int, dv: int, after: bool) -> int {
+    bi = gi(fn.blk, i, -1);
+    ok_d = (j: int) -> gi(fn.ops, j, -1) == IR_OP[#sdiv]
+        && gi(fn.imm, j, 0) == 0
+        && gi(fn.aux, j, 0) == 0
+        && gi(fn.is_secret, j, 0) == 0
+        && gi(fn.a0, j, -1) == nv
+        && gi(fn.a1, j, -1) == dv;
+    if !after {
+        loop k {
+            initial .hit = -1;
+            while k < i && hit < 0;
+            j = i - 1 - k;
+            bj = gi(fn.blk, j, -1);
+            if ok_d(j) && (bj == bi || dom_blk(tin, tout, bj, bi)) {
+                hit' = j;
+            };
+        }.hit
+    } else {
+        loop {
+            initial j = i + 1;
+            initial .hit = -1;
+            while j < fn.ops.len && gi(fn.blk, j, -2) == bi && hit < 0;
+            if ok_d(j) {
+                hit' = j;
+            } else {
+                j' = if a64_is_bar(fn, j) then fn.ops.len else j + 1;
+            };
+        }.hit
+    }
+}
+
+local a64_p(o: A64Out, op: int, ty: int, b: int, u0: int, u1: int, u2: int, im: int, ax: int, sc: int) -> (
+    A64Out,
+    int,
+) = (
+    A64Out(
+        ops: o.ops.push(op),
+        vty: o.vty.push(ty),
+        blk: o.blk.push(b),
+        a0: o.a0.push(u0),
+        a1: o.a1.push(u1),
+        a2: o.a2.push(u2),
+        imm: o.imm.push(im),
+        aux: o.aux.push(ax),
+        sec: o.sec.push(sc),
+    ),
+    o.ops.len,
+);
+
+local a64_emit_rem(o: A64Out, qn: int, nv: int, dv: int, b: int, sc: int) -> (A64Out, int) {
+    (o1, pid) = a64_p(o, IR_OP[#mul], VTY[#i64], b, qn, dv, 0, 0, 0, 0);
+    a64_p(o1, IR_OP[#sub], VTY[#i64], b, nv, pid, 0, 0, 0, sc)
+}
+
+local a64_apply_prep(fn: IrFunc, knd: [int], p0: [int], p1: [int], p2: [int], dead: [int]) -> IrFunc {
+    n = fn.ops.len;
+    e: [int] = [];
+    rb = loop i {
+        initial .o = A64Out(ops: e, vty: e, blk: e, a0: e, a1: e, a2: e, imm: e, aux: e, sec: e);
+        initial .o2n = fill_i(n, -1);
+        initial .qm = fill_i(n, -1);
+        while i < n;
+        (op, ty, b, k) = (gi(fn.ops, i, 0), gi(fn.vty, i, 0), gi(fn.blk, i, 0), gi(knd, i, 0));
+        (im, ax, sc) = (gi(fn.imm, i, 0), gi(fn.aux, i, 0), gi(fn.is_secret, i, 0));
+        (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+        (n0, n1, n2) = ir_op_uses_mask(op, im);
+        r0 = if n0 && u0 >= 0 then gi(o2n, u0, u0) else u0;
+        r1 = if n1 && u1 >= 0 then gi(o2n, u1, u1) else u1;
+        r2 = if n2 && u2 >= 0 then gi(o2n, u2, u2) else u2;
+        if gi(dead, i, 0) != 0 {} else if k == PKA[#al] {
+            o2n' = set_i(o2n, i, gi(qm, gi(p0, i, -1), -1));
+        } else if k == PKA[#or] {
+            (o1, nid) = a64_p(o, IR_OP[#add], ty, b, r0, r1, 0, 0, 0, sc);
+            (o', o2n') = (o1, set_i(o2n, i, nid));
+        } else if k == PKA[#ms] {
+            (o2, rid) = a64_emit_rem(o, gi(o2n, gi(p0, i, -1), -1), r0, r1, b, sc);
+            (o', o2n') = (o2, set_i(o2n, i, rid));
+        } else if k == PKA[#mh] || k == PKA[#mu] {
+            (o1, qid) = a64_p(o, IR_OP[#sdiv], VTY[#i64], b, r0, r1, 0, 0, 0, 0);
+            (o3, rid) = a64_emit_rem(o1, qid, r0, r1, b, sc);
+            (o', o2n', qm') = (o3, set_i(o2n, i, rid), set_i(qm, i, qid));
+        } else if k == PKA[#an] {
+            (kx, iy) = (gi(o2n, gi(p0, i, -1), -1), gi(o2n, gi(p1, i, -1), -1));
+            (o1, kid) = a64_p(o, IR_OP[#const_i64], VTY[#i64], b, 0, 0, 0, -1, 0, 0);
+            s_y = gi(fn.is_secret, gi(p1, i, -1), 0);
+            (o2, ny) = a64_p(o1, IR_OP[#xor], VTY[#i64], b, iy, kid, 0, 0, 0, s_y);
+            s_o = bitOr(sc, gi(fn.is_secret, gi(p2, i, -1), 0));
+            (o3, rid) = a64_p(o2, IR_OP[#and], VTY[#i64], b, kx, ny, 0, 0, 0, s_o);
+            o4 = if fn.cryptosafe && s_y != 0 {
+                a64_p(o3, IR_OP[#wipe], VTY[#i64], b, ny, 0, 0, 0, 0, 0)[0]
+            } else { o3 };
+            (o', o2n') = (o4, set_i(o2n, i, rid));
+        } else {
+            (o1, nid) = a64_p(o, op, ty, b, r0, r1, r2, im, ax, sc);
+            (o', o2n') = (o1, set_i(o2n, i, nid));
+        };
+    };
+    fn with {
+        ops = rb.o.ops,
+        vty = rb.o.vty,
+        blk = rb.o.blk,
+        a0 = rb.o.a0,
+        a1 = rb.o.a1,
+        a2 = rb.o.a2,
+        imm = rb.o.imm,
+        aux = rb.o.aux,
+        is_secret = rb.o.sec,
+        call_args = for v in fn.call_args { gi(rb.o2n, v, -1) },
+        edge_dsts = for v in fn.edge_dsts { gi(rb.o2n, v, -1) },
+        edge_srcs = for v in fn.edge_srcs { gi(rb.o2n, v, -1) },
+    }
+}
+
+/// Runs FTLC A2 Late-IR codegen prep on ARM64 `IrFunc`, returning `(prepared_fn, stats)` fail-closed.
+arm64_late_ir_prep_ex(fn: IrFunc) -> (IrFunc, Arm64LatePrepStats) {
+    z = Arm64LatePrepStats(disjoint_ors: 0, paired_divmods: 0, andn_rewrites: 0, changed: false);
+    n = fn.ops.len;
+    dom = build_cfg_dom(fn.num_blocks, fn.ops, fn.blk, fn.a0, fn.a1, fn.a2, fn.imm, fn.switch_targets);
+    if n == 0 || !dom.ok { (fn, z) } else {
+        (kb, uses, neg) = (analyze_a64_kb(fn), arm64_count_val_uses(fn), fill_i(n, -1));
+        pl = loop i {
+            initial .knd = fill_i(n, PKA[#cp]);
+            initial .p0 = neg;
+            initial .p1 = neg;
+            initial .p2 = neg;
+            initial .dead = fill_i(n, 0);
+            initial .c_or = 0;
+            initial .c_dm = 0;
+            initial .c_an = 0;
+            initial .chg = false;
+            while i < n;
+            (op, im, ax) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0), gi(fn.aux, i, 0));
+            (u0, u1) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+            if gi(knd, i, 0) != PKA[#cp] {} else if op == IR_OP[#or] && im == 0 && kb_disj(kb, u0, u1) {
+                (knd', c_or', chg') = (set_i(knd, i, PKA[#or]), c_or + 1, true);
+            } else if !fn.cryptosafe
+                && gi(fn.is_secret, i, 0) == 0
+                && op == IR_OP[#sdiv]
+                && im == 0
+                && ax == 1 {
+                q = a64_find_div(fn, dom.tin, dom.tout, i, u0, u1, false);
+                if q >= 0 {
+                    (knd', p0', c_dm', chg') = (set_i(knd, i, PKA[#ms]), set_i(p0, i, q), c_dm + 1, true);
+                } else {
+                    q2 = a64_find_div(fn, dom.tin, dom.tout, i, u0, u1, true);
+                    if q2 >= 0 && gi(knd, q2, 0) == PKA[#cp] {
+                        knd' = set_i(set_i(knd, i, PKA[#mh]), q2, PKA[#al]);
+                        (p0', c_dm', chg') = (set_i(set_i(p0, i, q2), q2, i), c_dm + 1, true);
+                    } else {
+                        (knd', chg') = (set_i(knd, i, PKA[#mu]), true);
+                    };
+                };
+            } else if op == IR_OP[#xor] && im == 0 {
+                (kx, iy, av) = a64_xor_and(fn, i);
+                if kx >= 0 {
+                    (knd', p0', p1', p2') = (
+                        set_i(knd, i, PKA[#an]),
+                        set_i(p0, i, kx),
+                        set_i(p1, i, iy),
+                        set_i(p2, i, av),
+                    );
+                    (dead', c_an', chg') = (
+                        if gi(uses, av, 0) == 1 then set_i(dead, av, 1) else dead,
+                        c_an + 1,
+                        true,
+                    );
+                };
+            };
+        };
+        st = Arm64LatePrepStats(
+            disjoint_ors: pl.c_or,
+            paired_divmods: pl.c_dm,
+            andn_rewrites: pl.c_an,
+            changed: pl.chg,
+        );
+        if !pl.chg { (fn, st) } else {
+            opt = a64_apply_prep(fn, pl.knd, pl.p0, pl.p1, pl.p2, pl.dead);
+            if validate_ir_func(opt) == 0 then (opt, st) else (fn, z)
+        }
+    }
+}
+
+/// Runs FTLC A2 Late-IR codegen prep on ARM64 `IrFunc` (fail-closed via `validate_ir_func`).
+arm64_late_ir_prep(fn: IrFunc) -> IrFunc = arm64_late_ir_prep_ex(fn)[0];

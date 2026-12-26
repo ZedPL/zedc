@@ -1,0 +1,492 @@
+//! FTLC A2 Late-IR codegen preparation pass (`PortCaps = []`):
+//! 1. Forward 64-bit Known-Zero / Known-One bitmask analysis (`i62`-unboxed `(lo32, hi32)`),
+//! 2. `disjoint_ors_as_adds`: `IR_OR(a, b) -> IR_ADD(a, b)` when known-zero bits prove `(a & b) == 0`,
+//! 3. `pair_divisions`: same-block/dominating `IR_DIV(n, d)` + `IR_MOD(n, d)` -> `IR_SUB(n, IR_MUL(q, d))`
+//!    (plus single-`IDIV` `RDX`-reuse matcher for `x64_full/lower.zed`), and
+//! 4. `xors_of_ands_as_andn`: `(x & y) ^ x` -> canonical `x & ~y` (`BMI1 ANDN` / ARM64 `BIC`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{REG};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_validate, ir_validate_with_dom};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_bigint.{BI_RELOC};
+
+local M32 = 4294967295;
+
+local SIGN32 = 2147483648;
+
+/// Normalized ISA-agnostic opcode tags (`0..=11`) shared by `x64_full` and `arm64_full` known-bits analysis.
+LATE_OP = {
+    #o -> 0,
+    #k -> 1,
+    #and -> 2,
+    #or -> 3,
+    #xor -> 4,
+    #shl -> 5,
+    #sar -> 6,
+    #shr -> 7,
+    #sel -> 8,
+    #cmp -> 9,
+    #add -> 10,
+    #bc -> 11,
+};
+
+local PK = { #cp -> 0, #or -> 1, #ms -> 2, #mh -> 3, #an -> 4, #al -> 5 };
+
+/// 64-bit known-zero / known-one bitmasks per vreg stored as unboxed `u32` halves `[0..=0xFFFFFFFF]`.
+struct KnownBits { kz_lo: [int], kz_hi: [int], ko_lo: [int], ko_hi: [int] }
+
+/// Telemetry counters produced by `late_ir_prep_x64_ex`.
+struct LatePrepStats {
+    disjoint_ors: int,
+    paired_divmods: int,
+    andn_rewrites: int,
+    andn_canonical: int,
+    changed: bool,
+}
+
+local struct PrepPlan { k: [int], p0: [int], p1: [int], p2: [int], pr: [int], dl: [int], st: LatePrepStats }
+
+local struct IrOut { ops: [int], tys: [int], a0: [int], a1: [int], a2: [int], imm: [int], sec: [int] }
+
+// --- 1. 64-Bit Known-Zero / Known-One Bitmask Algebra (Unboxed `(lo32, hi32)`) ---
+
+local not32(x: int) -> int = bitXor(bitAnd(x, M32), M32);
+
+/// Known-bits `(kz_lo, kz_hi, ko_lo, ko_hi)` for constant `IR_CONST_I64(c)`.
+kb_const(c: int) -> (int, int, int, int) {
+    (lo, hi) = (bitAnd(c, M32), bitAnd(shr(c, 32), M32));
+    (not32(lo), not32(hi), lo, hi)
+}
+
+/// Returns `true` iff `(a & b) == 0` is statically proven by `bitAnd(~kz[a], ~kz[b]) == 0` on all 64 bits.
+kb_halves_disjoint(az_l: int, az_h: int, bz_l: int, bz_h: int) -> bool = bitAnd(not32(az_l), not32(bz_l)) == 0
+    && bitAnd(not32(az_h), not32(bz_h)) == 0;
+
+/// Returns `true` iff vregs [a] and [b] in [kb] have provably disjoint 1-bits (`(a & b) == 0`).
+kb_disjoint(kb: KnownBits, a: int, b: int) -> bool = a >= 0
+    && b >= 0
+    && a < kb.kz_lo.len
+    && b < kb.kz_lo.len
+    && kb_halves_disjoint(gi(kb.kz_lo, a, 0), gi(kb.kz_hi, a, 0), gi(kb.kz_lo, b, 0), gi(kb.kz_hi, b, 0));
+
+local kb_bit_set(lo: [int], hi: [int], v: int, b: int) -> bool = v >= 0
+    && v < lo.len
+    && b >= 0
+    && b < 64
+    && bitAnd(shr(if b < 32 then gi(lo, v, 0) else gi(hi, v, 0), bitAnd(b, 31)), 1) != 0;
+
+/// Returns `true` iff bit [bit_idx] (`0..=63`) of vreg [v] is proven `0` in [kb].
+kb_is_zero_bit(kb: KnownBits, v: int, bit_idx: int) -> bool = kb_bit_set(kb.kz_lo, kb.kz_hi, v, bit_idx);
+
+/// Returns `true` iff bit [bit_idx] (`0..=63`) of vreg [v] is proven `1` in [kb].
+kb_is_one_bit(kb: KnownBits, v: int, bit_idx: int) -> bool = kb_bit_set(kb.ko_lo, kb.ko_hi, v, bit_idx);
+
+local sh_u64(lo: int, hi: int, k: int, is_l: bool) -> (int, int) = if k <= 0 { (lo, hi) } else if k >= 64 {
+    (0, 0)
+} else if is_l {
+    if k == 32 then (0, lo) else if k < 32 then (
+        bitAnd(shl(lo, k), M32),
+        bitAnd(bitOr(shl(hi, k), shr(lo, 32 - k)), M32),
+    ) else (0, bitAnd(shl(lo, k - 32), M32))
+} else if k == 32 { (hi, 0) } else if k < 32 {
+    (bitAnd(bitOr(shr(lo, k), shl(hi, 32 - k)), M32), shr(hi, k))
+} else { (shr(hi, k - 32), 0) };
+
+local kb_at(kb: KnownBits, v: int) -> (int, int, int, int) = (
+    gi(kb.kz_lo, v, 0),
+    gi(kb.kz_hi, v, 0),
+    gi(kb.ko_lo, v, 0),
+    gi(kb.ko_hi, v, 0),
+);
+
+local kb_sh_mask(k: int, is_hi: bool) -> (int, int) = if k == 0 { (0, 0) } else if !is_hi {
+    if k < 32 then (shl(1, k) - 1, 0) else if k == 32 then (M32, 0) else (M32, shl(1, k - 32) - 1)
+} else if k < 32 { (0, bitAnd(shl(M32, 32 - k), M32)) } else if k == 32 { (0, M32) } else {
+    (bitAnd(shl(M32, 64 - k), M32), M32)
+};
+
+local kb_shift_step(nop: int, azl: int, azh: int, aol: int, aoh: int, k: int) -> (int, int, int, int) {
+    is_l = nop == LATE_OP[#shl];
+    if k < 0 || k >= 64 { (0, 0, 0, 0) } else {
+        (zl, zh) = sh_u64(azl, azh, k, is_l);
+        (ol, oh) = sh_u64(aol, aoh, k, is_l);
+        (ml, mh) = kb_sh_mask(k, !is_l);
+        if is_l || nop == LATE_OP[#shr] || bitAnd(azh, SIGN32) != 0 {
+            (bitOr(zl, ml), bitOr(zh, mh), ol, oh)
+        } else if bitAnd(aoh, SIGN32) != 0 { (zl, zh, bitOr(ol, ml), bitOr(oh, mh)) } else {
+            (zl, zh, ol, oh)
+        }
+    }
+}
+
+/// Single-instruction known-bits transfer for normalized opcode [nop] (`LATE_OP`) over [kb].
+kb_step(kb: KnownBits, nop: int, u0: int, u1: int, u2: int, im: int, chk: bool, kok: bool, kv: int) -> (
+    int,
+    int,
+    int,
+    int,
+) = if nop == LATE_OP[#k] { kb_const(im) } else if nop == LATE_OP[#cmp] { (M32 - 1, M32, 0, 0) } else if nop
+    == LATE_OP[#bc] { (M32 - 127, M32, 0, 0) } else if chk { (0, 0, 0, 0) } else {
+    (azl, azh, aol, aoh) = kb_at(kb, u0);
+    (bzl, bzh, bol, boh) = kb_at(kb, u1);
+    if nop == LATE_OP[#and] {
+        (bitOr(azl, bzl), bitOr(azh, bzh), bitAnd(aol, bol), bitAnd(aoh, boh))
+    } else if nop == LATE_OP[#or] {
+        (bitAnd(azl, bzl), bitAnd(azh, bzh), bitOr(aol, bol), bitOr(aoh, boh))
+    } else if nop == LATE_OP[#xor] {
+        if u0 == u1 then (M32, M32, 0, 0) else (
+            bitOr(bitAnd(azl, bzl), bitAnd(aol, bol)),
+            bitOr(bitAnd(azh, bzh), bitAnd(aoh, boh)),
+            bitOr(bitAnd(azl, bol), bitAnd(aol, bzl)),
+            bitOr(bitAnd(azh, boh), bitAnd(aoh, bzh)),
+        )
+    } else if nop >= LATE_OP[#shl] && nop <= LATE_OP[#shr] {
+        if kok then kb_shift_step(nop, azl, azh, aol, aoh, kv) else (0, 0, 0, 0)
+    } else if nop == LATE_OP[#sel] {
+        (czl, czh, col, coh) = kb_at(kb, u2);
+        (bitAnd(bzl, czl), bitAnd(bzh, czh), bitAnd(bol, col), bitAnd(boh, coh))
+    } else if nop == LATE_OP[#add] && kb_halves_disjoint(azl, azh, bzl, bzh) {
+        (bitAnd(azl, bzl), bitAnd(azh, bzh), bitOr(aol, bol), bitOr(aoh, boh))
+    } else { (0, 0, 0, 0) }
+};
+
+/// Single-pass forward 64-bit known-bits analysis over normalized ISA-agnostic instruction arrays.
+kb_analyze_arrays(nops: [int], a0: [int], a1: [int], a2: [int], imm: [int], is_chk: [int]) -> KnownBits {
+    n = nops.len;
+    z = fill_ints(n, 0);
+    loop i {
+        initial .kb = KnownBits(kz_lo: z, kz_hi: z, ko_lo: z, ko_hi: z);
+        while i < n;
+        nop = gi(nops, i, 0);
+        if nop != 0 {
+            (u0, u1, u2, im) = (gi(a0, i, -1), gi(a1, i, -1), gi(a2, i, -1), gi(imm, i, 0));
+            kok = u1 >= 0 && u1 < i && gi(nops, u1, 0) == LATE_OP[#k];
+            kv = if kok then gi(imm, u1, 0) else 0;
+            (zl, zh, ol, oh) = kb_step(kb, nop, u0, u1, u2, im, gi(is_chk, i, 0) != 0, kok, kv);
+            kb' = KnownBits(
+                kz_lo: si(kb.kz_lo, i, zl),
+                kz_hi: si(kb.kz_hi, i, zh),
+                ko_lo: si(kb.ko_lo, i, ol),
+                ko_hi: si(kb.ko_hi, i, oh),
+            );
+        };
+    }.kb
+}
+
+local x64_norm(op: int) -> int = if op == 0 { 1 } else if op == 4 { 10 } else if op >= 9 && op <= 11 {
+    op - 7
+} else if op >= 13 && op <= 15 { op - 8 } else if op == 16 || op == 23 { 9 } else if op == 17 { 8 } else if op
+    >= 27
+    && op <= 29 { 11 } else { 0 };
+
+/// Single-pass forward linear/RPO 64-bit known-bits analysis over `x64_full.ir.IrFunc`.
+analyze_known_bits_x64(fn: IrFunc) -> KnownBits = kb_analyze_arrays(
+    for i in 0..<fn.ops.len { x64_norm(gi(fn.ops, i, -1)) },
+    fn.a0,
+    fn.a1,
+    fn.a2,
+    fn.imm,
+    for i in 0..<fn.ops.len { if !fn.cryptosafe && gi(fn.imm, i, 0) != 0 then 1 else 0 },
+);
+
+// --- 2. Late-IR Prep Planners (`pair_divisions`, `disjoint_ors_as_adds`, `xors_of_ands_as_andn`) ---
+
+local count_uses_x64(fn: IrFunc) -> [int] {
+    inc = (u: [int], v: int) -> if v >= 0 && v < u.len then si(u, v, gi(u, v, 0) + 1) else u;
+    u0 = loop i {
+        initial .u = fill_ints(fn.ops.len, 0);
+        while i < fn.ops.len;
+        op = gi(fn.ops, i, -1);
+        u1 = if ir_uses_a0(op) then inc(u, gi(fn.a0, i, -1)) else u;
+        u2 = if ir_uses_a1(op) then inc(u1, gi(fn.a1, i, -1)) else u1;
+        u' = if ir_uses_a2(op) then inc(u2, gi(fn.a2, i, -1)) else u2;
+    }.u;
+    loop k {
+        initial .u = u0;
+        while k < fn.call_args.len + fn.phi_srcs.len;
+        v = if k < fn.call_args.len then gi(fn.call_args, k, -1) else gi(
+            fn.phi_srcs,
+            k - fn.call_args.len,
+            -1,
+        );
+        u' = inc(u, v);
+    }.u
+}
+
+local is_bar_x64(fn: IrFunc, idx: int) -> bool {
+    (op, im) = (gi(fn.ops, idx, -1), gi(fn.imm, idx, 0));
+    op == IR[#store_i64]
+        || op == IR[#store_f64]
+        || op >= IR[#call] && op <= IR[#call_word]
+        || op == IR[#wipe]
+        || op == IR[#div]
+        || op == IR[#mod]
+        || !fn.cryptosafe && im == BI_RELOC[#ir_int_checked]
+        || op == IR[#load_i64] && gi(fn.a2, idx, 0) != 0
+}
+
+local no_bar_x64(fn: IrFunc, vblk: [int], lo: int, hi: int) -> bool = gi(vblk, lo, -1) == gi(vblk, hi, -2)
+    && loop k {
+        initial .ok = true;
+        while lo + 1 + k < hi && ok;
+        ok' = !is_bar_x64(fn, lo + 1 + k);
+    }.ok;
+
+local match_xor_of_and(fn: IrFunc, i: int) -> (int, int, int) {
+    (u0, u1) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+    is_a = (v: int) -> v >= 0 && gi(fn.ops, v, -1) == IR[#and] && gi(fn.imm, v, 0) == 0;
+    if gi(fn.ops, i, -1) != IR[#xor] || gi(fn.imm, i, 0) != 0 { (-1, -1, -1) } else if is_a(u0) {
+        (a, b) = (gi(fn.a0, u0, -1), gi(fn.a1, u0, -1));
+        if a == u1 then (u1, b, u0) else if b == u1 then (u1, a, u0) else (-1, -1, -1)
+    } else if is_a(u1) {
+        (a, b) = (gi(fn.a0, u1, -1), gi(fn.a1, u1, -1));
+        if a == u0 then (u0, b, u1) else if b == u0 then (u0, a, u1) else (-1, -1, -1)
+    } else { (-1, -1, -1) }
+}
+
+local is_not_x64(fn: IrFunc, v: int) -> bool = v >= 0
+    && gi(fn.ops, v, -1) == IR[#xor]
+    && gi(fn.imm, v, 0) == 0
+    && (gi(fn.ops, gi(fn.a1, v, -1), -1) == IR[#const_i64] && gi(fn.imm, gi(fn.a1, v, -1), 0) == -1
+        || gi(fn.ops, gi(fn.a0, v, -1), -1) == IR[#const_i64] && gi(fn.imm, gi(fn.a0, v, -1), 0) == -1);
+
+local is_unchk_div(fn: IrFunc, j: int, nv: int, dv: int) -> bool = gi(fn.ops, j, -1) == IR[#div]
+    && gi(fn.imm, j, 0) == 0
+    && gi(fn.secret, j, 0) == 0
+    && gi(fn.a0, j, -1) == nv
+    && gi(fn.a1, j, -1) == dv;
+
+local find_pair_div(fn: IrFunc, vblk: [int], dom: DomTree, i: int, nv: int, dv: int, after: bool) -> int {
+    bi = gi(vblk, i, -1);
+    if !after {
+        loop k {
+            initial .hit = -1;
+            while k < i && hit < 0;
+            j = i - 1 - k;
+            bj = gi(vblk, j, -1);
+            if is_unchk_div(fn, j, nv, dv) && (bj == bi || ir_dom_dominates(dom, bj, bi)) {
+                hit' = j;
+            };
+        }.hit
+    } else {
+        loop {
+            initial j = i + 1;
+            initial .hit = -1;
+            while j < fn.ops.len && gi(vblk, j, -2) == bi && hit < 0;
+            if is_unchk_div(fn, j, nv, dv) {
+                hit' = j;
+            } else {
+                j' = if is_bar_x64(fn, j) then fn.ops.len else j + 1;
+            };
+        }.hit
+    }
+}
+
+local plan_late_prep_x64(fn: IrFunc, vblk: [int], dom: DomTree, kb: KnownBits) -> PrepPlan {
+    (n, uses, bmi1) = (fn.ops.len, count_uses_x64(fn), isa_has_features(fn.host_features, FEAT[#bmi1]));
+    neg = fill_ints(n, -1);
+    st = loop i {
+        initial .knd = fill_ints(n, PK[#cp]);
+        initial .p0 = neg;
+        initial .p1 = neg;
+        initial .p2 = neg;
+        initial .pull = neg;
+        initial .dead = fill_ints(n, 0);
+        initial .c_or = 0;
+        initial .c_dm = 0;
+        initial .c_an = 0;
+        initial .c_ac = 0;
+        while i < n;
+        (op, im, sc) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0), gi(fn.secret, i, 0));
+        (u0, u1) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+        if gi(knd, i, 0) != PK[#cp] {} else if op == IR[#or] && im == 0 && kb_disjoint(kb, u0, u1) {
+            (knd', c_or') = (si(knd, i, PK[#or]), c_or + 1);
+        } else if !fn.cryptosafe && sc == 0 && im == 0 && op == IR[#mod] {
+            q = find_pair_div(fn, vblk, dom, i, u0, u1, false);
+            if q >= 0 {
+                if gi(pull, q, -1) < 0 && no_bar_x64(fn, vblk, q, i) {
+                    (knd', p0', pull', c_dm') = (si(knd, i, PK[#al]), si(p0, i, q), si(pull, q, i), c_dm + 1);
+                } else {
+                    (knd', p0', c_dm') = (si(knd, i, PK[#ms]), si(p0, i, q), c_dm + 1);
+                };
+            } else {
+                q2 = find_pair_div(fn, vblk, dom, i, u0, u1, true);
+                if q2 >= 0 && gi(knd, q2, 0) == PK[#cp] {
+                    knd' = si(si(knd, i, PK[#mh]), q2, PK[#al]);
+                    (p0', c_dm') = (si(si(p0, i, q2), q2, i), c_dm + 1);
+                };
+            };
+        } else if op == IR[#xor] && im == 0 {
+            (kx, iy, av) = match_xor_of_and(fn, i);
+            if kx >= 0 && (bmi1 || gi(uses, av, 0) == 1) {
+                (knd', p0', p1', p2') = (si(knd, i, PK[#an]), si(p0, i, kx), si(p1, i, iy), si(p2, i, av));
+                (dead', c_an') = (if gi(uses, av, 0) == 1 then si(dead, av, 1) else dead, c_an + 1);
+            };
+        } else if op == IR[#and] && im == 0 && (is_not_x64(fn, u0) || is_not_x64(fn, u1)) {
+            c_ac' = c_ac + 1;
+        };
+    };
+    ls = LatePrepStats(
+        disjoint_ors: st.c_or,
+        paired_divmods: st.c_dm,
+        andn_rewrites: st.c_an,
+        andn_canonical: st.c_ac,
+        changed: st.c_or > 0 || st.c_dm > 0 || st.c_an > 0,
+    );
+    PrepPlan(k: st.knd, p0: st.p0, p1: st.p1, p2: st.p2, pr: st.pull, dl: st.dead, st: ls)
+}
+
+local out_p(o: IrOut, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrOut, int) = (
+    IrOut(
+        ops: o.ops.push(op),
+        tys: o.tys.push(ty),
+        a0: o.a0.push(u0),
+        a1: o.a1.push(u1),
+        a2: o.a2.push(u2),
+        imm: o.imm.push(im),
+        sec: o.sec.push(sc),
+    ),
+    o.ops.len,
+);
+
+local emit_sub_mul(o: IrOut, qn: int, nv: int, dv: int, sc: int) -> (IrOut, int) {
+    (o1, pid) = out_p(o, IR[#mul], TY[#i64], qn, dv, 0, 0, 0);
+    out_p(o1, IR[#sub], TY[#i64], nv, pid, 0, 0, sc)
+}
+
+local finish_ir_out(fn: IrFunc, o: IrOut, bl: [int], o2n: [int]) -> IrFunc = IrFunc(
+    cryptosafe: fn.cryptosafe,
+    host_features: fn.host_features,
+    num_blocks: fn.num_blocks,
+    block_start: loop b {
+        initial .out: [int] = [];
+        initial .c = 0;
+        while b < fn.num_blocks;
+        (out', c') = (out.push(c), c + gi(bl, b, 0));
+    }.out,
+    block_len: bl,
+    ops: o.ops,
+    types: o.tys,
+    a0: o.a0,
+    a1: o.a1,
+    a2: o.a2,
+    imm: o.imm,
+    secret: o.sec,
+    call_args: for v in fn.call_args { gi(o2n, v, -1) },
+    phi_dsts: for v in fn.phi_dsts { gi(o2n, v, -1) },
+    phi_srcs: for v in fn.phi_srcs { gi(o2n, v, -1) },
+);
+
+local apply_late_prep_x64(fn: IrFunc, vblk: [int], pl: PrepPlan) -> IrFunc {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    rb = loop i {
+        initial .o = IrOut(ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: []);
+        initial .bl = fill_ints(nb, 0);
+        initial .o2n = fill_ints(n, -1);
+        initial .qm = fill_ints(n, -1);
+        while i < n;
+        (b, op, k) = (gi(vblk, i, 0), gi(fn.ops, i, 0), gi(pl.k, i, 0));
+        (ty, im, sc) = (gi(fn.types, i, 0), gi(fn.imm, i, 0), gi(fn.secret, i, 0));
+        (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+        r0 = if ir_uses_a0(op) then gi(o2n, u0, u0) else u0;
+        r1 = if ir_uses_a1(op) then gi(o2n, u1, u1) else u1;
+        r2 = if ir_uses_a2(op) then gi(o2n, u2, u2) else u2;
+        if gi(pl.dl, i, 0) != 0 {} else if k == PK[#al] {
+            o2n' = si(o2n, i, if op == IR[#mod] then gi(o2n, i, -1) else gi(qm, gi(pl.p0, i, -1), -1));
+        } else if k == PK[#or] {
+            (o1, nid) = out_p(o, IR[#add], ty, r0, r1, 0, 0, sc);
+            (o', o2n', bl') = (o1, si(o2n, i, nid), si(bl, b, gi(bl, b, 0) + 1));
+        } else if k == PK[#ms] {
+            (o2, rid) = emit_sub_mul(o, gi(o2n, gi(pl.p0, i, -1), -1), r0, r1, sc);
+            (o', o2n', bl') = (o2, si(o2n, i, rid), si(bl, b, gi(bl, b, 0) + 2));
+        } else if k == PK[#mh] {
+            (o1, qid) = out_p(o, IR[#div], TY[#i64], r0, r1, 0, 0, 0);
+            (o3, rid) = emit_sub_mul(o1, qid, r0, r1, sc);
+            (o', o2n', qm', bl') = (o3, si(o2n, i, rid), si(qm, i, qid), si(bl, b, gi(bl, b, 0) + 3));
+        } else if k == PK[#an] {
+            (kx, iy) = (gi(o2n, gi(pl.p0, i, -1), -1), gi(o2n, gi(pl.p1, i, -1), -1));
+            (o1, kid) = out_p(o, IR[#const_i64], TY[#i64], 0, 0, 0, -1, 0);
+            (o2, ny) = out_p(o1, IR[#xor], TY[#i64], iy, kid, 0, 0, 0);
+            s_o = bitOr(sc, gi(fn.secret, gi(pl.p2, i, -1), 0));
+            (o3, rid) = out_p(o2, IR[#and], TY[#i64], kx, ny, 0, 0, s_o);
+            (o', o2n', bl') = (o3, si(o2n, i, rid), si(bl, b, gi(bl, b, 0) + 3));
+        } else {
+            (o1, nid) = out_p(o, op, ty, r0, r1, r2, im, sc);
+            pr = gi(pl.pr, i, -1);
+            if pr >= 0 {
+                (o3, rid) = emit_sub_mul(o1, nid, r0, r1, gi(fn.secret, pr, 0));
+                (o', o2n', bl') = (o3, si(si(o2n, i, nid), pr, rid), si(bl, b, gi(bl, b, 0) + 3));
+            } else {
+                (o', o2n', bl') = (o1, si(o2n, i, nid), si(bl, b, gi(bl, b, 0) + 1));
+            };
+        };
+    };
+    finish_ir_out(fn, rb.o, rb.bl, rb.o2n)
+}
+
+/// Runs FTLC A2 Late-IR codegen prep on [fn], returning `(prepared_fn, stats)` fail-closed via `ir_validate`.
+late_ir_prep_x64_ex(fn: IrFunc) -> (IrFunc, LatePrepStats) {
+    z = LatePrepStats(
+        disjoint_ors: 0,
+        paired_divmods: 0,
+        andn_rewrites: 0,
+        andn_canonical: 0,
+        changed: false,
+    );
+    if fn.ops.len == 0 { (fn, z) } else {
+        match ir_validate_with_dom(fn) {
+            (#invalidIr | #cryptoViolation) -> (fn, z),
+            info -> {
+                pl = plan_late_prep_x64(fn, info.vblk, info.dom, analyze_known_bits_x64(fn));
+                if !pl.st.changed { (fn, pl.st) } else {
+                    opt = apply_late_prep_x64(fn, info.vblk, pl);
+                    if ir_validate(opt) is [int] then (opt, pl.st) else (fn, z)
+                }
+            },
+        }
+    }
+}
+
+/// Runs FTLC A2 Late-IR codegen prep on [fn] (fail-closed, preserving `ir_validate` and `@cryptosafe`).
+late_ir_prep_x64(fn: IrFunc) -> IrFunc = late_ir_prep_x64_ex(fn)[0];
+
+local all3(xs: [int], i: int, d: int, w: int) -> bool = gi(xs, i, d) == w
+    && gi(xs, i + 1, d) == w
+    && gi(xs, i + 2, d) == w;
+
+/// Returns `true` iff `i = IR_DIV(n, d)` is immediately followed by single-use `IR_MUL(i, d)` +
+/// `IR_SUB(n, p)` in the same block with dynamic divisor, enabling direct single-`IDIV` `RDX` reuse!
+x64_is_paired_divmod_at(
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    vb: [int],
+    us: [int],
+    ck: [int],
+    i: int,
+) -> bool = !fn.cryptosafe
+    && i >= 0
+    && i + 2 < fn.ops.len
+    && gi(fn.ops, i, -1) == IR[#div]
+    && all3(fn.imm, i, 0, 0)
+    && gi(fn.ops, i + 1, -1) == IR[#mul]
+    && gi(fn.ops, i + 2, -1) == IR[#sub]
+    && all3(vb, i, -1, gi(vb, i, -1))
+    && gi(us, i + 1, 0) == 1
+    && (gi(fn.a0, i + 1, -1) == i && gi(fn.a1, i + 1, -1) == gi(fn.a1, i, -1)
+        || gi(fn.a0, i + 1, -1) == gi(fn.a1, i, -1) && gi(fn.a1, i + 1, -1) == i)
+    && gi(fn.a0, i + 2, -1) == gi(fn.a0, i, -1)
+    && gi(fn.a1, i + 2, -1) == i + 1
+    && gi(ck, gi(fn.a1, i, -1), 0) == 0
+    && gi(ra.vreg_reg, i, -1) != REG[#rdx];
+
+/// Returns `true` iff `[i..i+2]` have no skip, idiom, or BigInt-segment overrides blocking `RDX` reuse.
+x64_divmod_rdx_unblocked(sk: [int], hs: [int], ii: [int], sf: [int], i: int) -> bool = all3(sk, i, 0, 0)
+    && all3(hs, i, 0, 0)
+    && all3(ii, i, -1, -1)
+    && gi(sf, i + 1, -1) < 0
+    && gi(sf, i + 2, -1) < 0;
