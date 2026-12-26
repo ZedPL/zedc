@@ -1,0 +1,411 @@
+//! Pure-Zed (`PortCaps = []`) AXI4 / Xilinx AXI DMA (PG021) Scatter-Gather engine: descriptor ring walker
+//! with cycle & SOF/EOF framing checks, AXI4 4KB burst-boundary splitter with DRE unaligned beat accounting,
+//! legality verifier, and out-of-order transfer completion tracker (`zed/lib/fpga/dma_scatter_gather.zed`).
+
+PortCaps = [];
+
+import fpga.dma_scatter_gather_helpers.{
+    AXI_BOUNDARY_4KB,
+    AXI_FIXED_MAX_BEATS,
+    AXI_MAX_BURST_BEATS,
+    AxiBurst,
+    AxiBurstType,
+    AxiResp,
+    CompletionTracker,
+    DMA_DESC_ALIGN_BYTES,
+    DMA_MAX_DESC_BYTES,
+    DMA_MAX_RING_DEPTH,
+    DMA_NO_INDEX,
+    DescCompletion,
+    DescStatus,
+    DmaDir,
+    DmaSgErr,
+    SG_CTRL_TXEOF,
+    SG_CTRL_TXSOF,
+    SG_STAT_CMPLT,
+    SG_STAT_DECERR,
+    SG_STAT_INTERR,
+    SG_STAT_SLVERR,
+    SgConfig,
+    SgDescriptor,
+    SplitPlan,
+    TrackerSummary,
+    WalkResult,
+    dma_axsize_for_bus,
+    dma_beats_for_burst,
+    dma_build_status_word,
+    dma_decode_status_flags,
+    dma_encode_ctrl_word,
+    dma_max_beats_for_type,
+    dma_min2,
+    dma_mk_bool_vec,
+    dma_mk_resp_vec,
+    dma_resp_code,
+    dma_resp_is_error,
+    dma_validate_config,
+    dma_validate_descriptor,
+};
+
+local struct WalkState {
+    cur: int,
+    visited: [bool],
+    order: [int],
+    in_frame: bool,
+    pkts: int,
+    bytes: int,
+    wrapped: bool,
+    done: bool,
+    err: DmaSgErr | #ok,
+}
+
+local struct SplitAccum { addr: int, rem: int, bid: int, out: [AxiBurst], b4k: int, bmax: int }
+
+local walk_fail(st: WalkState, e: DmaSgErr) -> WalkState = WalkState(
+    cur: st.cur,
+    visited: st.visited,
+    order: st.order,
+    in_frame: st.in_frame,
+    pkts: st.pkts,
+    bytes: st.bytes,
+    wrapped: st.wrapped,
+    done: true,
+    err: e,
+);
+
+local step_walk(ring: [SgDescriptor], st: WalkState, tail_idx: int, cfg: SgConfig) -> WalkState {
+    if st.cur < 0 || st.cur >= ring.len { walk_fail(st, #ringOutOfBounds) } else if st.visited[st.cur] {
+        walk_fail(st, #cycleDetected)
+    } else {
+        bd = ring[st.cur];
+        match dma_validate_descriptor(bd, cfg) {
+            (e is DmaSgErr) -> walk_fail(st, e),
+            _ -> {
+                ferr: DmaSgErr | #ok = if !st.in_frame && !bd.sof { #missingSof } else if st.in_frame
+                    && bd.sof { #nestedSof } else if st.cur == tail_idx && !bd.eof { #missingEof } else {
+                    #ok
+                };
+                match ferr {
+                    (fe is DmaSgErr) -> walk_fail(st, fe),
+                    _ -> {
+                        at_tail = st.cur == tail_idx;
+                        nxt = bd.next_desc_idx;
+                        WalkState(
+                            cur: nxt,
+                            visited: st.visited.set(st.cur, true),
+                            order: st.order.push(st.cur),
+                            in_frame: !bd.eof,
+                            pkts: if bd.eof { st.pkts + 1 } else { st.pkts },
+                            bytes: st.bytes + bd.buf_len,
+                            wrapped: st.wrapped || !at_tail && nxt >= 0 && nxt < st.cur,
+                            done: at_tail,
+                            err: #ok,
+                        )
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Walks a scatter-gather descriptor ring from [head_idx] to [tail_idx] inclusive, enforcing bounds,
+/// acyclicity, per-descriptor alignment, and strict SOF/EOF packet framing.
+dma_walk_ring(ring: [SgDescriptor], head_idx: int, tail_idx: int, cfg: SgConfig) -> WalkResult | DmaSgErr {
+    match dma_validate_config(cfg) {
+        (e is DmaSgErr) -> e,
+        _ -> if ring.len == 0 { #emptyRing } else if ring.len > DMA_MAX_RING_DEPTH {
+            #ringTooLarge
+        } else if head_idx < 0 || head_idx >= ring.len || tail_idx < 0 || tail_idx >= ring.len {
+            #ringOutOfBounds
+        } else {
+            init = WalkState(
+                cur: head_idx,
+                visited: dma_mk_bool_vec(ring.len, false),
+                order: [],
+                in_frame: false,
+                pkts: 0,
+                bytes: 0,
+                wrapped: false,
+                done: false,
+                err: #ok,
+            );
+            fin = loop step {
+                initial .st = init;
+                while !st.done && step <= ring.len;
+                st' = step_walk(ring, st, tail_idx, cfg);
+            }.st;
+            match fin.err {
+                (e is DmaSgErr) -> e,
+                _ -> if !fin.done { #cycleDetected } else {
+                    WalkResult(
+                        desc_order: fin.order,
+                        packet_count: fin.pkts,
+                        total_bytes: fin.bytes,
+                        wrapped: fin.wrapped,
+                    )
+                },
+            }
+        },
+    }
+}
+
+local split_one_accum(
+    bd: SgDescriptor,
+    desc_idx: int,
+    start_bid: int,
+    axsize: int,
+    cfg: SgConfig,
+) -> SplitAccum {
+    max_b = dma_max_beats_for_type(bd.burst_type, cfg);
+    w = cfg.bus_bytes;
+    is_fixed = match bd.burst_type { #fixed -> true, _ -> false };
+    loop iter {
+        initial .acc = SplitAccum(
+            addr: bd.buf_addr,
+            rem: bd.buf_len,
+            bid: start_bid,
+            out: [],
+            b4k: 0,
+            bmax: 0,
+        );
+        while acc.rem > 0 && iter <= bd.buf_len;
+        to_4kb = if is_fixed { acc.rem } else { AXI_BOUNDARY_4KB - acc.addr mod AXI_BOUNDARY_4KB };
+        max_bytes = if is_fixed { max_b * w } else { max_b * w - acc.addr mod w };
+        chunk = dma_min2(acc.rem, dma_min2(to_4kb, max_bytes));
+        beats = dma_beats_for_burst(acc.addr, chunk, w, bd.burst_type);
+        is_last = chunk == acc.rem;
+        hit_4kb = !is_last && !is_fixed && to_4kb <= max_bytes;
+        hit_max = !is_last && !hit_4kb;
+        burst = AxiBurst(
+            burst_id: acc.bid,
+            desc_idx:,
+            addr: acc.addr,
+            len_bytes: chunk,
+            axsize:,
+            axlen: beats - 1,
+            beats:,
+            burst_type: bd.burst_type,
+            is_first_of_desc: iter == 0,
+            is_last_of_desc: is_last,
+        );
+        acc' = SplitAccum(
+            addr: if is_fixed { acc.addr } else { acc.addr + chunk },
+            rem: acc.rem - chunk,
+            bid: acc.bid + 1,
+            out: acc.out.push(burst),
+            b4k: if hit_4kb { acc.b4k + 1 } else { acc.b4k },
+            bmax: if hit_max { acc.bmax + 1 } else { acc.bmax },
+        );
+    }.acc
+}
+
+/// Splits a single validated [bd] into legal AXI4 bursts that never cross a 4KB boundary and never exceed the
+/// configured maximum beat length.
+dma_split_descriptor_bursts(bd: SgDescriptor, desc_idx: int, start_burst_id: int, cfg: SgConfig) -> [AxiBurst]
+    | DmaSgErr = match dma_validate_descriptor(bd, cfg) {
+    (e is DmaSgErr) -> e,
+    _ -> match dma_axsize_for_bus(cfg.bus_bytes) {
+        (e is DmaSgErr) -> e,
+        (axsize is int) -> split_one_accum(bd, desc_idx, start_burst_id, axsize, cfg).out,
+    },
+};
+
+/// Walks the descriptor ring from [head_idx] to [tail_idx] and builds the complete 4KB-safe AXI4 [SplitPlan]
+/// across all descriptors in traversal order.
+dma_plan_sg_transfer(ring: [SgDescriptor], head_idx: int, tail_idx: int, cfg: SgConfig) -> SplitPlan
+    | DmaSgErr = match dma_walk_ring(ring, head_idx, tail_idx, cfg) {
+    (e is DmaSgErr) -> e,
+    (walk is WalkResult) -> match dma_axsize_for_bus(cfg.bus_bytes) {
+        (e is DmaSgErr) -> e,
+        (axsize is int) -> {
+            res = loop i {
+                initial .bursts: [AxiBurst] = [];
+                initial .bid = 0;
+                initial .tbeats = 0;
+                initial .b4k = 0;
+                initial .bmax = 0;
+                while i < walk.desc_order.len;
+                didx = walk.desc_order[i];
+                part = split_one_accum(ring[didx], didx, bid, axsize, cfg);
+                merged = loop j {
+                    initial .bs = bursts;
+                    initial .tb = tbeats;
+                    while j < part.out.len;
+                    b = part.out[j];
+                    bs' = bs.push(b);
+                    tb' = tb + b.beats;
+                };
+                bursts' = merged.bs;
+                bid' = part.bid;
+                tbeats' = merged.tb;
+                b4k' = b4k + part.b4k;
+                bmax' = bmax + part.bmax;
+            };
+            SplitPlan(
+                desc_order: walk.desc_order,
+                bursts: res.bursts,
+                total_bytes: walk.total_bytes,
+                total_beats: res.tbeats,
+                boundary_splits: res.b4k,
+                max_burst_splits: res.bmax,
+            )
+        },
+    },
+};
+
+/// Independently verifies that every [AxiBurst] in [bursts] satisfies AXI4 4KB boundary, `AxSIZE`, `AxLEN`,
+/// and beat-count legality rules under [cfg].
+dma_verify_burst_legality(bursts: [AxiBurst], cfg: SgConfig) -> bool | DmaSgErr {
+    match dma_validate_config(cfg) {
+        (e is DmaSgErr) -> e,
+        _ -> match dma_axsize_for_bus(cfg.bus_bytes) {
+            (e is DmaSgErr) -> e,
+            (exp_axsize is int) -> {
+                chk = loop i {
+                    initial .err: DmaSgErr | #ok = #ok;
+                    while i < bursts.len && match err { #ok -> true, _ -> false };
+                    b = bursts[i];
+                    max_b = dma_max_beats_for_type(b.burst_type, cfg);
+                    is_fixed = match b.burst_type { #fixed -> true, _ -> false };
+                    exp_beats = dma_beats_for_burst(b.addr, b.len_bytes, cfg.bus_bytes, b.burst_type);
+                    crosses = !is_fixed
+                        && b.len_bytes > 0
+                        && b.addr div AXI_BOUNDARY_4KB != (b.addr + b.len_bytes - 1) div AXI_BOUNDARY_4KB;
+                    err' = if b.addr < 0 { #invalidAddr } else if b.len_bytes <= 0 {
+                        #invalidLength
+                    } else if crosses { #burstExceeds4kb } else if b.beats < 1 || b.beats > max_b {
+                        #burstBeatOverflow
+                    } else if b.axsize != exp_axsize || b.axlen != b.beats - 1 || b.beats != exp_beats {
+                        #burstSpecMismatch
+                    } else { #ok };
+                }.err;
+                match chk { (e is DmaSgErr) -> e, _ -> true }
+            },
+        },
+    }
+}
+
+local count_desc_bursts(bursts: [AxiBurst], desc_idx: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < bursts.len;
+    cnt' = if bursts[i].desc_idx == desc_idx { cnt + 1 } else { cnt };
+}.cnt;
+
+/// Initializes a [CompletionTracker] from a walked [ring] and its generated [plan].
+dma_tracker_init(ring: [SgDescriptor], plan: SplitPlan) -> CompletionTracker | DmaSgErr {
+    if plan.desc_order.len == 0 { #emptyRing } else {
+        built = loop i {
+            initial .states: [DescCompletion] = [];
+            initial .bad = false;
+            while i < plan.desc_order.len && !bad;
+            didx = plan.desc_order[i];
+            if didx < 0 || didx >= ring.len {
+                bad' = true;
+                states' = states;
+            } else {
+                dc = DescCompletion(
+                    desc_idx: didx,
+                    status: #pending,
+                    expected_bytes: ring[didx].buf_len,
+                    completed_bytes: 0,
+                    expected_bursts: count_desc_bursts(plan.bursts, didx),
+                    completed_bursts: 0,
+                    status_word: 0,
+                    last_resp: #okay,
+                );
+                bad' = false;
+                states' = states.push(dc);
+            }
+        };
+        if built.bad { #ringOutOfBounds } else {
+            CompletionTracker(
+                desc_order: plan.desc_order,
+                bursts: plan.bursts,
+                burst_done: dma_mk_bool_vec(plan.bursts.len, false),
+                burst_resp: dma_mk_resp_vec(plan.bursts.len),
+                desc_states: built.states,
+                completed_bursts: 0,
+                completed_descs: 0,
+                error_count: 0,
+                total_bytes_done: 0,
+                halted: false,
+            )
+        }
+    }
+}
+
+local find_desc_slot(states: [DescCompletion], desc_idx: int) -> int = loop i {
+    initial .found = DMA_NO_INDEX;
+    while i < states.len && found == DMA_NO_INDEX;
+    found' = if states[i].desc_idx == desc_idx { i } else { DMA_NO_INDEX };
+}.found;
+
+/// Records an AXI4 burst completion (in-order or out-of-order) for [burst_id] with [resp], updating
+/// descriptor status, PG021 status word, and channel halt state.
+dma_tracker_record_burst(tr: CompletionTracker, burst_id: int, resp: AxiResp) -> CompletionTracker
+    | DmaSgErr {
+    if burst_id < 0 || burst_id >= tr.bursts.len { #invalidBurstId } else if tr.burst_done[burst_id] {
+        #duplicateCompletion
+    } else {
+        b = tr.bursts[burst_id];
+        slot = find_desc_slot(tr.desc_states, b.desc_idx);
+        if slot < 0 || slot >= tr.desc_states.len { #ringOutOfBounds } else {
+            cur = tr.desc_states[slot];
+            is_err = dma_resp_is_error(resp);
+            was_err = match cur.status { #error -> true, _ -> false };
+            new_cb = cur.completed_bursts + 1;
+            new_bytes = if is_err { cur.completed_bytes } else { cur.completed_bytes + b.len_bytes };
+            now_done = !is_err && !was_err && new_cb == cur.expected_bursts;
+            new_status: DescStatus = if is_err || was_err { #error } else if now_done { #completed } else {
+                #inFlight
+            };
+            eff_resp = if is_err { resp } else { cur.last_resp };
+            dc2 = DescCompletion(
+                desc_idx: cur.desc_idx,
+                status: new_status,
+                expected_bytes: cur.expected_bytes,
+                completed_bytes: new_bytes,
+                expected_bursts: cur.expected_bursts,
+                completed_bursts: new_cb,
+                status_word: dma_build_status_word(new_bytes, now_done, eff_resp),
+                last_resp: eff_resp,
+            );
+            CompletionTracker(
+                desc_order: tr.desc_order,
+                bursts: tr.bursts,
+                burst_done: tr.burst_done.set(burst_id, true),
+                burst_resp: tr.burst_resp.set(burst_id, resp),
+                desc_states: tr.desc_states.set(slot, dc2),
+                completed_bursts: tr.completed_bursts + 1,
+                completed_descs: if now_done { tr.completed_descs + 1 } else { tr.completed_descs },
+                error_count: if is_err { tr.error_count + 1 } else { tr.error_count },
+                total_bytes_done: if is_err { tr.total_bytes_done } else {
+                    tr.total_bytes_done + b.len_bytes
+                },
+                halted: tr.halted || is_err,
+            )
+        }
+    }
+}
+
+/// Computes an aggregate [TrackerSummary] snapshot across all tracked descriptors and bursts.
+dma_tracker_summary(tr: CompletionTracker) -> TrackerSummary {
+    agg = loop i {
+        initial .exp_bytes = 0;
+        initial .err_descs = 0;
+        while i < tr.desc_states.len;
+        dc = tr.desc_states[i];
+        exp_bytes' = exp_bytes + dc.expected_bytes;
+        err_descs' = match dc.status { #error -> err_descs + 1, _ -> err_descs };
+    };
+    TrackerSummary(
+        total_descs: tr.desc_states.len,
+        completed_descs: tr.completed_descs,
+        error_descs: agg.err_descs,
+        total_bursts: tr.bursts.len,
+        completed_bursts: tr.completed_bursts,
+        total_bytes_expected: agg.exp_bytes,
+        total_bytes_done: tr.total_bytes_done,
+        all_done: tr.completed_descs == tr.desc_states.len && agg.err_descs == 0 && !tr.halted,
+        halted: tr.halted,
+    )
+}
