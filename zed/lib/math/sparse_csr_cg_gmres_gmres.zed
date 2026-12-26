@@ -1,0 +1,434 @@
+//! Pure-Zed (`PortCaps = []`) restarted GMRES(m) solver with Modified Gram-Schmidt + DGKS
+//! re-orthogonalization, Givens-rotated upper Hessenberg least-squares, happy-breakdown handling, and
+//! optional left Jacobi preconditioning (`zed/lib/math/sparse_csr_cg_gmres.zed`).
+
+PortCaps = [];
+
+import math.{abs_f64};
+import math.sparse_csr_cg_gmres_helpers.{
+    CsrMatrix,
+    DIAG_EPS,
+    SolveResult,
+    SparseErr,
+    all_finite_f,
+    clone_f,
+    csr_jacobi_inv_diag,
+    csr_spmv_raw,
+    csr_validate,
+    hypot_safe,
+    is_finite_f,
+    vec_mul_elem,
+    vec_norm2,
+    vec_sub,
+    zeros_f,
+};
+
+/// Internal status for an Arnoldi/GMRES restart cycle.
+local type CycleStatus = #ok | #singular | #nonFinite;
+
+/// Result of orthogonalizing one Arnoldi vector against basis rows `0..=j`.
+local struct OrthoOut { w: [f64], h_mat: [f64], h_sub: f64, breakdown: bool }
+
+/// State threaded through the inner Arnoldi loop of one GMRES(m) cycle.
+local struct ArnoldiState {
+    v_mat: [f64],
+    h_mat: [f64],
+    cs: [f64],
+    sn: [f64],
+    g: [f64],
+    steps: int,
+    done: bool,
+    non_finite: bool,
+}
+
+/// Output of one GMRES(m) restart cycle.
+local struct CycleOut { x: [f64], iters: int, status: CycleStatus }
+
+/// State threaded through the outer GMRES restart loop.
+local struct OuterState { x: [f64], total_iters: int, restarts: int, converged: bool, status: CycleStatus }
+
+/// Applies optional left Jacobi inverse diagonal `M^{-1} * v`.
+local apply_left_jacobi(v: [f64], inv_diag: [f64], use_jacobi: bool) -> [f64] = if use_jacobi {
+    match vec_mul_elem(inv_diag, v) { #dimMismatch -> v, out -> out }
+} else { clone_f(v) };
+
+/// Computes `a - b` for equal-length internal solver vectors.
+local sub_unchecked(a: [f64], b: [f64]) -> [f64] = match vec_sub(a, b) { #dimMismatch -> a, v -> v };
+
+/// Extracts row [row] of length [n] from flat row-major matrix [mat].
+local mat_get_row(mat: [f64], row: int, n: int) -> [f64] {
+    base = row * n;
+    for i in 0..<n { mat[base + i] }
+}
+
+/// Writes scaled vector `vec * scale` into row [row] of flat row-major matrix [mat].
+local mat_set_row_scaled(mat: [f64], row: int, n: int, vec: [f64], scale: f64) -> [f64] {
+    base = row * n;
+    loop i {
+        initial .m = mat;
+        while i < n;
+        m' = m.set(base + i, vec[i] * scale);
+    }.m
+}
+
+/// Computes dot product of row [row] of [v_mat] with vector [w].
+local row_dot(v_mat: [f64], row: int, n: int, w: [f64]) -> f64 {
+    base = row * n;
+    loop i {
+        initial .acc = 0.0;
+        while i < n;
+        acc' = acc + v_mat[base + i] * w[i];
+    }.acc
+}
+
+/// Computes `w - coeff * row(v_mat, row)` in-place via `.set`.
+local row_axpy_neg(w: [f64], coeff: f64, v_mat: [f64], row: int, n: int) -> [f64] {
+    base = row * n;
+    loop i {
+        initial .out = w;
+        while i < n;
+        out' = out.set(i, out[i] - coeff * v_mat[base + i]);
+    }.out
+}
+
+/// Runs one pass of Modified Gram-Schmidt against `v_0..v_j`, adding projections into column [j] of [h_mat].
+local mgs_pass(v_mat: [f64], h_mat: [f64], w_in: [f64], j: int, m_eff: int, n: int) -> OrthoOut {
+    st = loop i {
+        initial .w = w_in;
+        initial .hm = h_mat;
+        while i <= j;
+        hij = row_dot(v_mat, i, n, w);
+        nw = row_axpy_neg(w, hij, v_mat, i, n);
+        idx = i * m_eff + j;
+        nhm = hm.set(idx, hm[idx] + hij);
+        (w', hm') = (nw, nhm);
+    };
+    OrthoOut(w: st.w, h_mat: st.hm, h_sub: 0.0, breakdown: false)
+}
+
+/// Orthogonalizes [w_in] against `v_0..v_j` using MGS with DGKS re-orthogonalization.
+local arnoldi_orthogonalize(v_mat: [f64], h_mat: [f64], w_in: [f64], j: int, m_eff: int, n: int) -> OrthoOut {
+    norm0 = vec_norm2(w_in);
+    p1 = mgs_pass(v_mat, h_mat, w_in, j, m_eff, n);
+    norm1 = vec_norm2(p1.w);
+    p2 = if norm1 < 0.7071067811865475 * norm0 { mgs_pass(v_mat, p1.h_mat, p1.w, j, m_eff, n) } else { p1 };
+    h_sub = vec_norm2(p2.w);
+    ref_scale = if norm0 > 1.0 { norm0 } else { 1.0 };
+    brk = h_sub <= 1.0e-15 * ref_scale;
+    hm_fin = p2.h_mat.set((j + 1) * m_eff + j, if brk { 0.0 } else { h_sub });
+    OrthoOut(w: p2.w, h_mat: hm_fin, h_sub:, breakdown: brk)
+}
+
+/// Applies previous Givens rotations `0..j-1` and a new Givens rotation at row [j] to column [j] of [h_mat].
+local apply_givens_col(
+    st: ArnoldiState,
+    hm_in: [f64],
+    j: int,
+    m_eff: int,
+    tol_p: f64,
+    brk: bool,
+    v_next: [f64],
+) -> ArnoldiState {
+    rot = loop i {
+        initial .hm = hm_in;
+        while i < j;
+        i0 = i * m_eff + j;
+        i1 = (i + 1) * m_eff + j;
+        h0 = hm[i0];
+        h1 = hm[i1];
+        c = st.cs[i];
+        s = st.sn[i];
+        hm2 = hm.set(i0, c * h0 + s * h1);
+        hm' = hm2.set(i1, (0.0 - s) * h0 + c * h1);
+    }.hm;
+    idx0 = j * m_eff + j;
+    idx1 = (j + 1) * m_eff + j;
+    h0 = rot[idx0];
+    h1 = rot[idx1];
+    denom = hypot_safe(h0, h1);
+    if !is_finite_f(denom) {
+        return ArnoldiState(
+            v_mat: v_next,
+            h_mat: rot,
+            cs: st.cs,
+            sn: st.sn,
+            g: st.g,
+            steps: j + 1,
+            done: true,
+            non_finite: true,
+        );
+    };
+    c_new = if denom == 0.0 { 1.0 } else { h0 / denom };
+    s_new = if denom == 0.0 { 0.0 } else { h1 / denom };
+    hm_a = rot.set(idx0, c_new * h0 + s_new * h1);
+    hm_b = hm_a.set(idx1, 0.0);
+    gj = st.g[j];
+    g_a = st.g.set(j, c_new * gj);
+    g_b = g_a.set(j + 1, (0.0 - s_new) * gj);
+    cs2 = st.cs.set(j, c_new);
+    sn2 = st.sn.set(j, s_new);
+    conv = brk || abs_f64(g_b[j + 1]) <= tol_p;
+    ArnoldiState(
+        v_mat: v_next,
+        h_mat: hm_b,
+        cs: cs2,
+        sn: sn2,
+        g: g_b,
+        steps: j + 1,
+        done: conv,
+        non_finite: false,
+    )
+}
+
+/// Solves `k x k` upper-triangular Hessenberg system `R y = g[0..k)` by backward substitution.
+local back_substitute(h_mat: [f64], g: [f64], k: int, m_eff: int) -> [f64] | #singular | #nonFinite {
+    eps = DIAG_EPS();
+    st = loop _step {
+        initial .i = k - 1;
+        initial .y = zeros_f(k);
+        initial .err = 0;
+        while err == 0 && i >= 0;
+        rhs = loop _l {
+            initial .l = i + 1;
+            initial .acc = g[i];
+            while l < k;
+            acc' = acc - h_mat[i * m_eff + l] * y[l];
+            l' = l + 1;
+        }.acc;
+        diag = h_mat[i * m_eff + i];
+        if !is_finite_f(diag) || !is_finite_f(rhs) {
+            (i', y', err') = (i - 1, y, 2);
+        } else if abs_f64(diag) <= eps {
+            (i', y', err') = (i - 1, y, 1);
+        } else {
+            (i', y', err') = (i - 1, y.set(i, rhs / diag), 0);
+        }
+    };
+    if st.err == 1 { #singular } else if st.err == 2 { #nonFinite } else { st.y }
+}
+
+/// Updates `x_new = x + sum_{j=0}^{k-1} y[j] * v_j`.
+local update_solution(x: [f64], v_mat: [f64], y: [f64], k: int, n: int) -> [f64] = loop j {
+    initial .cur = clone_f(x);
+    while j < k;
+    yj = y[j];
+    base = j * n;
+    cur' = loop i {
+        initial .acc = cur;
+        while i < n;
+        acc' = acc.set(i, acc[i] + yj * v_mat[base + i]);
+    }.acc;
+}.cur;
+
+/// Executes one GMRES(m_eff) restart cycle starting from iterate [x] and preconditioned residual [r_p].
+local gmres_cycle(
+    a: CsrMatrix,
+    x: [f64],
+    r_p: [f64],
+    inv_diag: [f64],
+    use_jacobi: bool,
+    m_eff: int,
+    tol_p: f64,
+) -> CycleOut {
+    n = a.nrows;
+    beta = vec_norm2(r_p);
+    if !is_finite_f(beta) {
+        return CycleOut(x:, iters: 0, status: #nonFinite);
+    };
+    if beta == 0.0 {
+        return CycleOut(x:, iters: 0, status: #ok);
+    };
+    v0 = mat_set_row_scaled(zeros_f((m_eff + 1) * n), 0, n, r_p, 1.0 / beta);
+    g0 = zeros_f(m_eff + 1).set(0, beta);
+    fin = loop _step {
+        initial .st = ArnoldiState(
+            v_mat: v0,
+            h_mat: zeros_f((m_eff + 1) * m_eff),
+            cs: zeros_f(m_eff),
+            sn: zeros_f(m_eff),
+            g: g0,
+            steps: 0,
+            done: false,
+            non_finite: false,
+        );
+        while !st.done && st.steps < m_eff;
+        j = st.steps;
+        vj = mat_get_row(st.v_mat, j, n);
+        av = csr_spmv_raw(a, vj);
+        w0 = apply_left_jacobi(av, inv_diag, use_jacobi);
+        ortho = arnoldi_orthogonalize(st.v_mat, st.h_mat, w0, j, m_eff, n);
+        v_nxt = if ortho.breakdown || ortho.h_sub == 0.0 { st.v_mat } else {
+            mat_set_row_scaled(st.v_mat, j + 1, n, ortho.w, 1.0 / ortho.h_sub)
+        };
+        st' = apply_givens_col(st, ortho.h_mat, j, m_eff, tol_p, ortho.breakdown, v_nxt);
+    }.st;
+    if fin.non_finite {
+        return CycleOut(x:, iters: fin.steps, status: #nonFinite);
+    };
+    match back_substitute(fin.h_mat, fin.g, fin.steps, m_eff) {
+        #singular -> CycleOut(x:, iters: fin.steps, status: #singular),
+        #nonFinite -> CycleOut(x:, iters: fin.steps, status: #nonFinite),
+        y -> {
+            nx = update_solution(x, fin.v_mat, y, fin.steps, n);
+            if !all_finite_f(nx) { CycleOut(x: nx, iters: fin.steps, status: #nonFinite) } else {
+                CycleOut(x: nx, iters: fin.steps, status: #ok)
+            }
+        },
+    }
+}
+
+/// Executes one outer restart cycle and checks the true unpreconditioned residual.
+local gmres_outer_step(
+    a: CsrMatrix,
+    b: [f64],
+    inv_diag: [f64],
+    use_jacobi: bool,
+    m_cap: int,
+    max_iters: int,
+    tol_abs: f64,
+    tol_p: f64,
+    os: OuterState,
+) -> OuterState {
+    rem = max_iters - os.total_iters;
+    m_eff = if m_cap < rem { m_cap } else { rem };
+    r_cur = sub_unchecked(b, csr_spmv_raw(a, os.x));
+    r_p = apply_left_jacobi(r_cur, inv_diag, use_jacobi);
+    cyc = gmres_cycle(a, os.x, r_p, inv_diag, use_jacobi, m_eff, tol_p);
+    ntot = os.total_iters + cyc.iters;
+    if cyc.status != #ok {
+        OuterState(x: cyc.x, total_iters: ntot, restarts: os.restarts, converged: false, status: cyc.status)
+    } else {
+        r_true = sub_unchecked(b, csr_spmv_raw(a, cyc.x));
+        rn = vec_norm2(r_true);
+        conv = is_finite_f(rn) && rn <= tol_abs;
+        nrest = if conv || ntot >= max_iters { os.restarts } else { os.restarts + 1 };
+        OuterState(
+            x: cyc.x,
+            total_iters: ntot,
+            restarts: nrest,
+            converged: conv,
+            status: if is_finite_f(rn) { #ok } else { #nonFinite },
+        )
+    }
+}
+
+/// Runs outer restarted GMRES(m) loop with true unpreconditioned residual verification.
+local gmres_iterate(
+    a: CsrMatrix,
+    b: [f64],
+    x0: [f64],
+    inv_diag: [f64],
+    use_jacobi: bool,
+    b_norm: f64,
+    tol: f64,
+    max_iters: int,
+    restart: int,
+) -> SolveResult | SparseErr {
+    n = a.nrows;
+    tol_abs = tol * b_norm;
+    r0 = sub_unchecked(b, csr_spmv_raw(a, x0));
+    r0_norm = vec_norm2(r0);
+    if !is_finite_f(r0_norm) {
+        return #nonFinite;
+    };
+    if r0_norm <= tol_abs {
+        return SolveResult(
+            x: clone_f(x0),
+            iterations: 0,
+            restarts: 0,
+            residual_norm: r0_norm,
+            rel_residual: r0_norm / b_norm,
+            converged: true,
+        );
+    };
+    b_p_norm = if use_jacobi { vec_norm2(apply_left_jacobi(b, inv_diag, true)) } else { b_norm };
+    tol_p = tol * if b_p_norm > 0.0 { b_p_norm } else { b_norm };
+    m_cap = if restart > n { n } else { restart };
+    fin = loop _cyc {
+        initial .os = OuterState(x: clone_f(x0), total_iters: 0, restarts: 0, converged: false, status: #ok);
+        while os.status == #ok && !os.converged && os.total_iters < max_iters;
+        os' = gmres_outer_step(a, b, inv_diag, use_jacobi, m_cap, max_iters, tol_abs, tol_p, os);
+    }.os;
+    match fin.status {
+        #singular -> #singular,
+        #nonFinite -> #nonFinite,
+        #ok -> {
+            r_true = sub_unchecked(b, csr_spmv_raw(a, fin.x));
+            rn = vec_norm2(r_true);
+            if !is_finite_f(rn) { #nonFinite } else {
+                SolveResult(
+                    x: fin.x,
+                    iterations: fin.total_iters,
+                    restarts: fin.restarts,
+                    residual_norm: rn,
+                    rel_residual: rn / b_norm,
+                    converged: rn <= tol_abs,
+                )
+            }
+        },
+    }
+}
+
+/// Solves general non-symmetric linear system `A x = b` via restarted GMRES(m).
+gmres_solve_core(
+    a: CsrMatrix,
+    b: [f64],
+    x0: [f64],
+    tol: f64,
+    max_iters: int,
+    restart: int,
+    use_jacobi: bool,
+) -> SolveResult | SparseErr {
+    if !csr_validate(a) {
+        return #invalidFormat;
+    };
+    if a.nrows != a.ncols {
+        return #invalidDim;
+    };
+    n = a.nrows;
+    if b.len != n || x0.len != n {
+        return #dimMismatch;
+    };
+    if !is_finite_f(tol) || tol <= 0.0 || max_iters <= 0 || restart <= 0 {
+        return #invalidParam;
+    };
+    if !all_finite_f(b) || !all_finite_f(x0) {
+        return #nonFinite;
+    };
+    if n == 0 {
+        return SolveResult(
+            x: [],
+            iterations: 0,
+            restarts: 0,
+            residual_norm: 0.0,
+            rel_residual: 0.0,
+            converged: true,
+        );
+    };
+    inv_diag = if use_jacobi {
+        match csr_jacobi_inv_diag(a, false) {
+            #zeroDiagonal -> {
+                return #zeroDiagonal;
+            },
+            #notSpd -> {
+                return #zeroDiagonal;
+            },
+            #nonFinite -> {
+                return #nonFinite;
+            },
+            d -> d,
+        }
+    } else { [] };
+    b_norm = vec_norm2(b);
+    if b_norm == 0.0 {
+        return SolveResult(
+            x: zeros_f(n),
+            iterations: 0,
+            restarts: 0,
+            residual_norm: 0.0,
+            rel_residual: 0.0,
+            converged: true,
+        );
+    };
+    gmres_iterate(a, b, x0, inv_diag, use_jacobi, b_norm, tol, max_iters, restart)
+}

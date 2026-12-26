@@ -1,0 +1,480 @@
+//! Pure-Zed (`PortCaps = []`) sparse LU factorization with partial pivoting (`P * A = L * U`) and
+//! forward/backward triangular solves on Compressed Sparse Row (CSR) matrices
+//! (`zed/lib/math/sparse_lu_csr.zed`).
+//!
+//! - Uses sparse row-wise Gaussian elimination with partial pivoting directly on sorted CSR rows, skipping
+//!   rows with zero column-`k` entries and merging active rows via `O(nnz(r_i) + nnz(r_k))` two-pointer
+//!   sparse linear combination without allocating a dense `n x n` matrix.
+//! - Produces canonical [CsrMat] factors: unit lower-triangular `L` (explicit `1.0` diagonal,
+//!   `|L[i, j]| <= 1.0`) and upper-triangular `U` (non-zero pivot `U[i, i]` first per row), plus row
+//!   permutation [perm] and sign [parity].
+//! - Supports `O(nnz)` forward/backward triangular solves, direct and transpose solves, multi-RHS solves,
+//!   exact determinant, and fill-in ratio inspection. All errors fail closed via [SparseLuErr].
+
+PortCaps = [];
+
+import math.{abs_f64};
+import math.sparse_csr.{CsrMat, csr_valid};
+import math.sparse_csr_helpers.{all_finite_f, is_finite_f, vec_max_abs, zeros_f, zeros_i};
+
+/// Fail-closed error tags returned by sparse CSR LU factorization and triangular solve routines.
+type SparseLuErr = #invalidDim | #invalidFormat | #dimMismatch | #singular | #nonFinite | #invalidTol;
+
+/// Sparse LU factorization `P * A = L * U` of an `n x n` CSR matrix with partial pivoting: unit-lower [l]
+/// (explicit `1.0` diagonal, `|L[i, j]| <= 1.0`), upper [u] (pivots `U[i, i]` first), row permutation [perm],
+/// sign [parity] (`+1`/`-1`), and original non-zero count [nnz_a].
+struct SparseLuFactor { n: int, l: CsrMat, u: CsrMat, perm: [int], parity: int, nnz_a: int }
+
+local struct SparseRow { cols: [int], vals: [f64] }
+
+local struct PivotPick { row: int, val: f64, mag: f64 }
+
+local struct ElimState { u_rows: [SparseRow], l_rows: [SparseRow], perm: [int], parity: int }
+
+local SPARSE_LU_ABS_EPS = 1e-15;
+
+local SPARSE_LU_REL_EPS = 1e-12;
+
+/// Computes the scale-aware diagonal pivot tolerance for factorization and triangular solves.
+local diag_tol_for(vals: [f64]) -> f64 {
+    t = SPARSE_LU_REL_EPS * vec_max_abs(vals);
+    if is_finite_f(t) && t > SPARSE_LU_ABS_EPS { t } else { SPARSE_LU_ABS_EPS }
+}
+
+/// Returns `true` iff [perm] is a valid permutation of `0..<n`.
+local perm_valid(perm: [int], n: int) -> bool = if n <= 0 || perm.len != n { false } else {
+    loop i {
+        initial .seen = zeros_i(n);
+        initial .ok = true;
+        while ok && i < n;
+        p = perm[i];
+        v = p >= 0 && p < n && seen[p] == 0;
+        (ok', seen') = (v, if v { seen.set(p, 1) } else { seen });
+    }.ok
+};
+
+/// Unpacks a validated `n x n` [CsrMat] into `n` independent [SparseRow] values.
+local csr_to_rows(a: CsrMat) -> [SparseRow] = loop r {
+    initial .out: [SparseRow] = [];
+    while r < a.rows;
+    lo = a.row_ptr[r];
+    hi = a.row_ptr[r + 1];
+    row_st = loop k {
+        initial .cs: [int] = [];
+        initial .vs: [f64] = [];
+        while lo + k < hi;
+        idx = lo + k;
+        (cs', vs') = (cs.push(a.col_idx[idx]), vs.push(a.values[idx]));
+    };
+    out' = out.push(SparseRow(cols: row_st.cs, vals: row_st.vs));
+}.out;
+
+/// Packs `n` [SparseRow] values into a canonical `n x n` [CsrMat], optionally appending unit diagonal.
+local rows_to_csr(rows: [SparseRow], n: int, add_unit_diag: bool) -> CsrMat {
+    built = loop r {
+        initial .rp = zeros_i(n + 1);
+        initial .ci: [int] = [];
+        initial .vv: [f64] = [];
+        while r < n;
+        row = rows[r];
+        st = loop k {
+            initial .c2 = ci;
+            initial .v2 = vv;
+            while k < row.cols.len;
+            (c2', v2') = (c2.push(row.cols[k]), v2.push(row.vals[k]));
+        };
+        c3 = if add_unit_diag { st.c2.push(r) } else { st.c2 };
+        v3 = if add_unit_diag { st.v2.push(1.0) } else { st.v2 };
+        (rp', ci', vv') = (rp.set(r + 1, c3.len), c3, v3);
+    };
+    CsrMat(rows: n, cols: n, row_ptr: built.rp, col_idx: built.ci, values: built.vv)
+}
+
+/// Sorted two-pointer sparse row update `row_i[1..] - mult * piv_row[1..]`, dropping exact `0.0`s.
+local merge_elim_row(row_i: SparseRow, piv_row: SparseRow, mult: f64) -> SparseRow | #nonFinite {
+    ni = row_i.cols.len;
+    np = piv_row.cols.len;
+    st = loop _step {
+        initial .a = 1;
+        initial .b = 1;
+        initial .oc: [int] = [];
+        initial .ov: [f64] = [];
+        initial .ok = true;
+        while ok && (a < ni || b < np);
+        take_a = a < ni && (b >= np || row_i.cols[a] < piv_row.cols[b]);
+        take_b = b < np && (a >= ni || piv_row.cols[b] < row_i.cols[a]);
+        col = if take_a { row_i.cols[a] } else { piv_row.cols[b] };
+        nv = if take_a { row_i.vals[a] } else if take_b { 0.0 - mult * piv_row.vals[b] } else {
+            row_i.vals[a] - mult * piv_row.vals[b]
+        };
+        fin = is_finite_f(nv);
+        keep = fin && (take_a || nv != 0.0);
+        (ok', oc', ov', a', b') = (
+            fin,
+            if keep { oc.push(col) } else { oc },
+            if keep { ov.push(nv) } else { ov },
+            if take_b { a } else { a + 1 },
+            if take_a { b } else { b + 1 },
+        );
+    };
+    if !st.ok { #nonFinite } else { SparseRow(cols: st.oc, vals: st.ov) }
+}
+
+/// Scans active rows `k..<n` in `O(n - k)` time to select the partial-pivoting row for column [k].
+local find_pivot_row(u_rows: [SparseRow], k: int, n: int) -> PivotPick {
+    st = loop step {
+        initial .best_r = k;
+        initial .best_v = 0.0;
+        initial .best_m = -1.0;
+        while k + step < n;
+        i = k + step;
+        row = u_rows[i];
+        has_k = row.cols.len > 0 && row.cols[0] == k;
+        v = if has_k { row.vals[0] } else { 0.0 };
+        m = if has_k { abs_f64(v) } else { -1.0 };
+        better = has_k && m > best_m;
+        (best_r', best_v', best_m') = if better { (i, v, m) } else { (best_r, best_v, best_m) };
+    };
+    PivotPick(row: st.best_r, val: st.best_v, mag: st.best_m)
+}
+
+/// Swaps rows [k] and [p] in `u_rows`, `l_rows`, and `perm`, flipping [parity] when `p != k`.
+local swap_elim_rows(st: ElimState, k: int, p: int) -> ElimState = if p == k { st } else {
+    ElimState(
+        u_rows: st.u_rows.set(k, st.u_rows[p]).set(p, st.u_rows[k]),
+        l_rows: st.l_rows.set(k, st.l_rows[p]).set(p, st.l_rows[k]),
+        perm: st.perm.set(k, st.perm[p]).set(p, st.perm[k]),
+        parity: 0 - st.parity,
+    )
+};
+
+/// Eliminates column [k] from all active rows `i > k` that have a non-zero entry at column [k].
+local elim_col_sparse(st: ElimState, k: int, n: int, piv_row: SparseRow, piv_val: f64) -> ElimState
+    | #nonFinite {
+    res = loop step {
+        initial .ur = st.u_rows;
+        initial .lr = st.l_rows;
+        initial .ok = true;
+        while ok && k + 1 + step < n;
+        i = k + 1 + step;
+        ri = ur[i];
+        if ri.cols.len > 0 && ri.cols[0] == k {
+            mult = ri.vals[0] / piv_val;
+            if !is_finite_f(mult) {
+                ok' = false;
+            } else {
+                match merge_elim_row(ri, piv_row, mult) {
+                    #nonFinite -> {
+                        ok' = false;
+                    },
+                    nri -> {
+                        li = lr[i];
+                        (ur', lr') = (
+                            ur.set(i, nri),
+                            lr.set(i, SparseRow(cols: li.cols.push(k), vals: li.vals.push(mult))),
+                        );
+                    },
+                };
+            };
+        };
+    };
+    if !res.ok { #nonFinite } else {
+        ElimState(u_rows: res.ur, l_rows: res.lr, perm: st.perm, parity: st.parity)
+    }
+}
+
+/// Verifies that [m] is a lower-triangular (`is_lower`) or upper-triangular `n x n` [CsrMat].
+local check_tri_structure(m: CsrMat, is_lower: bool, require_unit_diag: bool) -> bool = if !csr_valid(m)
+    || m.rows <= 0
+    || m.rows != m.cols
+    || !all_finite_f(m.values) { false } else {
+    loop r {
+        initial .ok = true;
+        while ok && r < m.rows;
+        lo = m.row_ptr[r];
+        hi = m.row_ptr[r + 1];
+        row_ok = loop step {
+            initial .rok = true;
+            initial .saw_diag = false;
+            while rok && lo + step < hi;
+            idx = lo + step;
+            c = m.col_idx[idx];
+            v = m.values[idx];
+            in_tri = if is_lower { c <= r } else { c >= r };
+            diag_ok = if c == r && require_unit_diag { abs_f64(v - 1.0) <= 1e-12 } else { true };
+            (rok', saw_diag') = (in_tri && diag_ok, saw_diag || c == r);
+        };
+        ok' = row_ok.rok && (!require_unit_diag || row_ok.saw_diag);
+    }.ok
+};
+
+/// Internal `O(nnz)` forward (`is_lower`) or backward CSR triangular substitution on validated [m].
+local tri_solve_raw(m: CsrMat, rhs: [f64], is_lower: bool, unit_diag: bool) -> [f64]
+    | #invalidFormat
+    | #singular
+    | #nonFinite {
+    n = m.rows;
+    tol = if unit_diag { 0.0 } else { diag_tol_for(m.values) };
+    loop step {
+        initial .xv = zeros_f(n);
+        while step < n;
+        r = if is_lower { step } else { n - 1 - step };
+        lo = m.row_ptr[r];
+        hi = m.row_ptr[r + 1];
+        ra = loop k {
+            initial .sum = 0.0;
+            initial .diag = 0.0;
+            initial .has_diag = false;
+            while lo + k < hi;
+            idx = lo + k;
+            c = m.col_idx[idx];
+            v = m.values[idx];
+            bad_side = if is_lower { c > r } else { c < r };
+            if bad_side {
+                return #invalidFormat;
+            };
+            if c == r {
+                (diag', has_diag') = (v, true);
+            } else {
+                sum' = sum + v * xv[c];
+            };
+        };
+        xr = if unit_diag { rhs[r] - ra.sum } else if !ra.has_diag || abs_f64(ra.diag) <= tol {
+            return #singular;
+        } else { (rhs[r] - ra.sum) / ra.diag };
+        if !is_finite_f(xr) {
+            return #nonFinite;
+        };
+        xv' = xv.set(r, xr);
+    }.xv
+}
+
+/// Internal solve `A * x = b` assuming [f] is valid and [b] has length `f.n` with finite entries.
+local solve_factor_raw(f: SparseLuFactor, b: [f64]) -> [f64] | #invalidFormat | #singular | #nonFinite {
+    pb = for i in 0..<f.n { b[f.perm[i]] };
+    match tri_solve_raw(f.l, pb, true, true) {
+        #invalidFormat -> #invalidFormat,
+        #singular -> #singular,
+        #nonFinite -> #nonFinite,
+        y -> tri_solve_raw(f.u, y, false, false),
+    }
+}
+
+/// Solves `U^T * y = b` directly on upper-triangular CSR [u] in `O(nnz(U))` time without transposing.
+local solve_u_transpose(u: CsrMat, b: [f64]) -> [f64] | #singular | #nonFinite {
+    n = u.rows;
+    tol = diag_tol_for(u.values);
+    st = loop r {
+        initial .yv = b;
+        initial .fin = true;
+        while fin && r < n;
+        lo = u.row_ptr[r];
+        hi = u.row_ptr[r + 1];
+        if lo >= hi || u.col_idx[lo] != r || abs_f64(u.values[lo]) <= tol {
+            return #singular;
+        };
+        yr = yv[r] / u.values[lo];
+        inner = loop k {
+            initial .y2 = yv.set(r, yr);
+            initial .ok = is_finite_f(yr);
+            while ok && lo + 1 + k < hi;
+            idx = lo + 1 + k;
+            c = u.col_idx[idx];
+            ny = y2[c] - u.values[idx] * yr;
+            (ok', y2') = (is_finite_f(ny), y2.set(c, ny));
+        };
+        (yv', fin') = (inner.y2, inner.ok);
+    };
+    if !st.fin { #nonFinite } else { st.yv }
+}
+
+/// Solves `L^T * z = y` directly on unit lower-triangular CSR [l] in `O(nnz(L))` time without transposing.
+local solve_l_transpose(l: CsrMat, y: [f64]) -> [f64] | #nonFinite {
+    n = l.rows;
+    st = loop step {
+        initial .zv = y;
+        initial .fin = true;
+        while fin && step < n;
+        r = n - 1 - step;
+        lo = l.row_ptr[r];
+        hi = l.row_ptr[r + 1];
+        zr = zv[r];
+        inner = loop k {
+            initial .z2 = zv;
+            initial .ok = true;
+            while ok && lo + k < hi;
+            idx = lo + k;
+            c = l.col_idx[idx];
+            if c < r {
+                nz = z2[c] - l.values[idx] * zr;
+                (ok', z2') = (is_finite_f(nz), z2.set(c, nz));
+            };
+        };
+        (zv', fin') = (inner.z2, inner.ok);
+    };
+    if !st.fin { #nonFinite } else { st.zv }
+}
+
+/// Validates structural invariants of a [SparseLuFactor] (`P * A = L * U`).
+sparse_lu_valid(f: SparseLuFactor) -> bool = f.n >= 1
+    && f.l.rows == f.n
+    && f.u.rows == f.n
+    && (f.parity == 1 || f.parity == -1)
+    && f.nnz_a >= 0
+    && perm_valid(f.perm, f.n)
+    && check_tri_structure(f.l, true, true)
+    && check_tri_structure(f.u, false, false);
+
+/// Factors square CSR matrix [a] into `P * A = L * U` with partial pivoting and explicit [pivot_tol].
+sparse_lu_factor_with_tol(a: CsrMat, pivot_tol: f64) -> SparseLuFactor | SparseLuErr = if !is_finite_f(
+    pivot_tol,
+)
+    || pivot_tol < 0.0 { #invalidTol } else if !csr_valid(a) { #invalidFormat } else if a.rows != a.cols {
+    #dimMismatch
+} else if a.rows <= 0 { #invalidDim } else if !all_finite_f(a.values) { #nonFinite } else {
+    n = a.rows;
+    done = loop k {
+        initial .st = ElimState(
+            u_rows: csr_to_rows(a),
+            l_rows: for _i in 0..<n { SparseRow(cols: [], vals: []) },
+            perm: for i in 0..<n { i },
+            parity: 1,
+        );
+        while k < n;
+        pick = find_pivot_row(st.u_rows, k, n);
+        if pick.mag <= pivot_tol || !is_finite_f(pick.val) {
+            return #singular;
+        };
+        swapped = swap_elim_rows(st, k, pick.row);
+        st' = match elim_col_sparse(swapped, k, n, swapped.u_rows[k], pick.val) {
+            #nonFinite -> {
+                return #nonFinite;
+            },
+            x -> x,
+        };
+    }.st;
+    SparseLuFactor(
+        n:,
+        l: rows_to_csr(done.l_rows, n, true),
+        u: rows_to_csr(done.u_rows, n, false),
+        perm: done.perm,
+        parity: done.parity,
+        nnz_a: a.values.len,
+    )
+};
+
+/// Factors square CSR matrix [a] into `P * A = L * U` using default tolerance `max(1e-15, 1e-12 * max|A|)`.
+sparse_lu_factor(a: CsrMat) -> SparseLuFactor | SparseLuErr = sparse_lu_factor_with_tol(
+    a,
+    diag_tol_for(a.values),
+);
+
+/// Computes `P * v` (`out[i] = v[perm[i]]`), validating that [perm] is a permutation of `0..<v.len`.
+sparse_lu_permute_vec(perm: [int], v: [f64]) -> [f64] | SparseLuErr = if v.len <= 0 {
+    #invalidDim
+} else if perm.len != v.len { #dimMismatch } else if !perm_valid(perm, v.len) {
+    #invalidFormat
+} else if !all_finite_f(v) { #nonFinite } else { for i in 0..<v.len { v[perm[i]] } };
+
+/// Solves lower-triangular CSR system `L * y = b` in `O(nnz(L))` time via forward substitution (`unit_diag`
+/// treats the diagonal as `1.0`; otherwise every row requires a non-zero `L[i, i]`).
+sparse_lu_forward_solve(l: CsrMat, b: [f64], unit_diag: bool) -> [f64] | SparseLuErr = if !csr_valid(l) {
+    #invalidFormat
+} else if l.rows <= 0 { #invalidDim } else if l.rows != l.cols || b.len != l.rows {
+    #dimMismatch
+} else if !all_finite_f(l.values) || !all_finite_f(b) { #nonFinite } else {
+    tri_solve_raw(l, b, true, unit_diag)
+};
+
+/// Solves upper-triangular CSR system `U * x = y` in `O(nnz(U))` time via backward substitution.
+sparse_lu_backward_solve(u: CsrMat, y: [f64]) -> [f64] | SparseLuErr = if !csr_valid(u) {
+    #invalidFormat
+} else if u.rows <= 0 { #invalidDim } else if u.rows != u.cols || y.len != u.rows {
+    #dimMismatch
+} else if !all_finite_f(u.values) || !all_finite_f(y) { #nonFinite } else {
+    tri_solve_raw(u, y, false, false)
+};
+
+/// Solves `A * x = b` using a precomputed [SparseLuFactor] in `O(nnz(L) + nnz(U))` time.
+sparse_lu_solve_factor(f: SparseLuFactor, b: [f64]) -> [f64] | SparseLuErr = if !sparse_lu_valid(f) {
+    #invalidFormat
+} else if b.len != f.n { #dimMismatch } else if !all_finite_f(b) { #nonFinite } else {
+    solve_factor_raw(f, b)
+};
+
+/// Solves `A^T * x = b` directly on CSR factors (`U^T * y = b`, `L^T * z = y`, `x = P^T * z`) in `O(nnz)`.
+sparse_lu_solve_transpose_factor(f: SparseLuFactor, b: [f64]) -> [f64] | SparseLuErr = if !sparse_lu_valid(
+    f,
+) { #invalidFormat } else if b.len != f.n { #dimMismatch } else if !all_finite_f(b) { #nonFinite } else {
+    match solve_u_transpose(f.u, b) {
+        #singular -> #singular,
+        #nonFinite -> #nonFinite,
+        y -> match solve_l_transpose(f.l, y) {
+            #nonFinite -> #nonFinite,
+            z -> loop i {
+                initial .xv = zeros_f(f.n);
+                while i < f.n;
+                xv' = xv.set(f.perm[i], z[i]);
+            }.xv,
+        },
+    }
+};
+
+/// One-shot sparse linear solver factoring [a] and solving `A * x = b`.
+sparse_lu_solve(a: CsrMat, b: [f64]) -> [f64] | SparseLuErr = match sparse_lu_factor(a) {
+    #invalidDim -> #invalidDim,
+    #invalidFormat -> #invalidFormat,
+    #dimMismatch -> #dimMismatch,
+    #singular -> #singular,
+    #nonFinite -> #nonFinite,
+    #invalidTol -> #invalidTol,
+    f -> sparse_lu_solve_factor(f, b),
+};
+
+/// Solves `A * X = B` for multiple right-hand-side columns [rhs_cols] reusing factorization [f].
+sparse_lu_solve_multi(f: SparseLuFactor, rhs_cols: [[f64]]) -> [[f64]] | SparseLuErr = if !sparse_lu_valid(
+    f,
+) { #invalidFormat } else {
+    for j in 0..<rhs_cols.len {
+        bj = rhs_cols[j];
+        if bj.len != f.n {
+            return #dimMismatch;
+        } else if !all_finite_f(bj) {
+            return #nonFinite;
+        } else {
+            match solve_factor_raw(f, bj) {
+                #invalidFormat -> {
+                    return #invalidFormat;
+                },
+                #singular -> {
+                    return #singular;
+                },
+                #nonFinite -> {
+                    return #nonFinite;
+                },
+                v -> v,
+            }
+        }
+    }
+};
+
+/// Computes `det(A) = parity * prod_i U[i, i]` from precomputed [SparseLuFactor] [f].
+sparse_lu_det_factor(f: SparseLuFactor) -> f64 | SparseLuErr = if !sparse_lu_valid(f) {
+    #invalidFormat
+} else {
+    st = loop r {
+        initial .acc = f64(f.parity);
+        initial .status = 0;
+        while status == 0 && r < f.n;
+        lo = f.u.row_ptr[r];
+        hi = f.u.row_ptr[r + 1];
+        bad_d = lo >= hi || f.u.col_idx[lo] != r;
+        na = if bad_d { 0.0 } else { acc * f.u.values[lo] };
+        (acc', status') = (na, if bad_d { 1 } else if !is_finite_f(na) { 2 } else { 0 });
+    };
+    if st.status == 1 { #singular } else if st.status == 2 { #nonFinite } else { st.acc }
+};
+
+/// Returns the sparse fill-in ratio `(nnz(L) + nnz(U) - n) / max(1, nnz_a)` of factorization [f].
+sparse_lu_fill_ratio(f: SparseLuFactor) -> f64 = f64(f.l.values.len + f.u.values.len - f.n)
+    / f64(if f.nnz_a > 0 { f.nnz_a } else { 1 });

@@ -1,0 +1,383 @@
+//! Pure-Zed (`PortCaps = []`) RFC 8446 TLS 1.3 key schedule state machine, transcript hash chaining, Finished
+//! MAC derivation/verification, key update, resumption PSK, exporter keying material, and AEAD per-record
+//! nonce XOR construction (`zed/lib/net/tls13_key_schedule.zed`).
+
+PortCaps = [];
+
+import net.tls13_key_schedule_helpers.{
+    CipherSuiteParams,
+    KS_STAGE_EARLY,
+    KS_STAGE_HANDSHAKE,
+    KS_STAGE_INIT,
+    KS_STAGE_MASTER,
+    KeyScheduleErr,
+    TrafficKeys,
+    TranscriptHash,
+    ks_ct_eq,
+    ks_hash_len,
+    ks_hash_oneshot,
+    ks_hmac,
+    ks_valid_octets,
+    ks_zeros,
+    tls13_cipher_suite_params,
+    tls13_derive_secret,
+    tls13_derive_traffic_keys,
+    tls13_hkdf_expand_label,
+    tls13_hkdf_extract,
+    transcript_current_hash,
+    transcript_new,
+    transcript_replace_for_hrr,
+    transcript_update,
+};
+
+/// RFC 8446 §7.1 TLS 1.3 key schedule state machine binding cipher suite, current secret, stage, and running
+/// handshake [TranscriptHash].
+struct KeyScheduleState {
+    suite: CipherSuiteParams = CipherSuiteParams(),
+    stage: int = 0,
+    secret: [int] = [],
+    transcript: TranscriptHash = TranscriptHash(),
+}
+
+/// Early-stage secrets derived from `Early Secret` (RFC 8446 §7.1).
+struct EarlySecrets {
+    early_secret: [int] = [],
+    binder_key: [int] = [],
+    client_early_traffic: [int] = [],
+    early_exporter_master: [int] = [],
+    client_early_keys: TrafficKeys = TrafficKeys(),
+}
+
+/// Handshake-stage secrets and AEAD traffic keys derived from `Handshake Secret` (RFC 8446 §7.1 / §7.3).
+struct HandshakeSecrets {
+    handshake_secret: [int] = [],
+    client_hs_traffic: [int] = [],
+    server_hs_traffic: [int] = [],
+    client_hs_keys: TrafficKeys = TrafficKeys(),
+    server_hs_keys: TrafficKeys = TrafficKeys(),
+}
+
+/// Application-stage secrets and AEAD traffic keys derived from `Master Secret` (RFC 8446 §7.1 / §7.3).
+struct AppSecrets {
+    master_secret: [int] = [],
+    client_app_traffic: [int] = [],
+    server_app_traffic: [int] = [],
+    exporter_master: [int] = [],
+    client_app_keys: TrafficKeys = TrafficKeys(),
+    server_app_keys: TrafficKeys = TrafficKeys(),
+}
+
+/// Validates that [st] has a known cipher suite and a secret matching `Hash.length` (when past init).
+local ks_check_state(st: KeyScheduleState, want_stage: int) -> int | KeyScheduleErr {
+    hlen = ks_hash_len(st.suite.hash_alg);
+    if !(hlen is int) { hlen } else if st.stage != want_stage { #invalidStage } else if want_stage
+        != KS_STAGE_INIT
+        && st.secret.len != hlen { #invalidState } else { hlen }
+}
+
+/// Computes `Hash("")` for [hash_alg].
+local empty_transcript_hash(hash_alg: int) -> [int] | KeyScheduleErr = ks_hash_oneshot(hash_alg, []);
+
+/// Creates a new [KeyScheduleState] for RFC 8446 §B.4 [suite_id] at [KS_STAGE_INIT].
+ks_new(suite_id: int) -> KeyScheduleState | KeyScheduleErr {
+    p = tls13_cipher_suite_params(suite_id);
+    if !(p is CipherSuiteParams) { p } else {
+        tr = transcript_new(p.hash_alg);
+        if tr is TranscriptHash {
+            KeyScheduleState(suite: p, stage: KS_STAGE_INIT, secret: [], transcript: tr)
+        } else { tr }
+    }
+}
+
+/// Absorbs a handshake message byte slice [msg] into [st]'s running transcript hash.
+ks_absorb_message(st: KeyScheduleState, msg: [int]) -> KeyScheduleState | KeyScheduleErr {
+    tr = transcript_update(st.transcript, msg);
+    if tr is TranscriptHash {
+        KeyScheduleState(suite: st.suite, stage: st.stage, secret: st.secret, transcript: tr)
+    } else { tr }
+}
+
+/// Returns the non-destructive current transcript hash digest of [st].
+ks_transcript_hash(st: KeyScheduleState) -> [int] | KeyScheduleErr = transcript_current_hash(st.transcript);
+
+/// Applies RFC 8446 §4.4.1 HelloRetryRequest synthetic `message_hash` replacement to [st]'s transcript.
+ks_apply_hrr(st: KeyScheduleState, hrr_msg: [int]) -> KeyScheduleState | KeyScheduleErr {
+    tr = transcript_replace_for_hrr(st.transcript, hrr_msg);
+    if tr is TranscriptHash {
+        KeyScheduleState(suite: st.suite, stage: st.stage, secret: st.secret, transcript: tr)
+    } else { tr }
+}
+
+/// RFC 8446 §7.1 `Early Secret = HKDF-Extract(0, PSK)` (if [psk] is empty, uses `Hash.length` zero bytes).
+tls13_early_secret(hash_alg: int, psk: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if !ks_valid_octets(psk) { #invalidByte } else {
+        z = ks_zeros(hlen);
+        ikm = if psk.len == 0 { z } else { psk };
+        tls13_hkdf_extract(hash_alg, z, ikm)
+    }
+}
+
+/// Advances [st] from [KS_STAGE_INIT] to [KS_STAGE_EARLY] using optional [psk] (empty = no PSK).
+ks_extract_early(st: KeyScheduleState, psk: [int]) -> KeyScheduleState | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_INIT);
+    if !(hlen is int) { hlen } else {
+        early = tls13_early_secret(st.suite.hash_alg, psk);
+        if early is [int] {
+            KeyScheduleState(suite: st.suite, stage: KS_STAGE_EARLY, secret: early, transcript: st.transcript)
+        } else { early }
+    }
+}
+
+/// Derives `binder_key` (`"res binder"` if [is_resumption], else `"ext binder"`) from [early_secret].
+tls13_binder_key(hash_alg: int, early_secret: [int], is_resumption: bool) -> [int] | KeyScheduleErr {
+    eh = empty_transcript_hash(hash_alg);
+    if eh is [int] {
+        lbl = if is_resumption { "res binder" } else { "ext binder" };
+        tls13_derive_secret(hash_alg, early_secret, lbl, eh)
+    } else { eh }
+}
+
+/// Derives [EarlySecrets] from [st] (must be at [KS_STAGE_EARLY]) using [ch_hash] (`Transcript-Hash(CH)`).
+ks_derive_early_secrets_with_hash(st: KeyScheduleState, ch_hash: [int], is_resumption: bool) -> EarlySecrets
+    | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_EARLY);
+    if !(hlen is int) { hlen } else {
+        alg = st.suite.hash_alg;
+        bk = tls13_binder_key(alg, st.secret, is_resumption);
+        if !(bk is [int]) { bk } else {
+            cet = tls13_derive_secret(alg, st.secret, "c e traffic", ch_hash);
+            if !(cet is [int]) { cet } else {
+                eem = tls13_derive_secret(alg, st.secret, "e exp master", ch_hash);
+                if !(eem is [int]) { eem } else {
+                    keys = tls13_derive_traffic_keys(alg, cet, st.suite.key_len, st.suite.iv_len);
+                    if keys is TrafficKeys {
+                        EarlySecrets(
+                            early_secret: st.secret,
+                            binder_key: bk,
+                            client_early_traffic: cet,
+                            early_exporter_master: eem,
+                            client_early_keys: keys,
+                        )
+                    } else { keys }
+                }
+            }
+        }
+    }
+}
+
+/// Derives [EarlySecrets] from [st] (at [KS_STAGE_EARLY]) using [st]'s current transcript hash.
+ks_derive_early_secrets(st: KeyScheduleState, is_resumption: bool) -> EarlySecrets | KeyScheduleErr {
+    ch_hash = ks_transcript_hash(st);
+    if ch_hash is [int] { ks_derive_early_secrets_with_hash(st, ch_hash, is_resumption) } else { ch_hash }
+}
+
+/// RFC 8446 §7.1 `Handshake Secret = HKDF-Extract(Derive-Secret(early, "derived", ""), DHE)` (empty [dhe]
+/// uses `Hash.length` zero bytes).
+tls13_handshake_secret(hash_alg: int, early_secret: [int], dhe_shared: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if !ks_valid_octets(dhe_shared) { #invalidByte } else {
+        eh = empty_transcript_hash(hash_alg);
+        if !(eh is [int]) { eh } else {
+            derived = tls13_derive_secret(hash_alg, early_secret, "derived", eh);
+            if derived is [int] {
+                ikm = if dhe_shared.len == 0 { ks_zeros(hlen) } else { dhe_shared };
+                tls13_hkdf_extract(hash_alg, derived, ikm)
+            } else { derived }
+        }
+    }
+}
+
+/// Advances [st] from [KS_STAGE_EARLY] to [KS_STAGE_HANDSHAKE] with Diffie-Hellman shared secret [dhe].
+ks_advance_handshake(st: KeyScheduleState, dhe: [int]) -> KeyScheduleState | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_EARLY);
+    if !(hlen is int) { hlen } else {
+        hs = tls13_handshake_secret(st.suite.hash_alg, st.secret, dhe);
+        if hs is [int] {
+            KeyScheduleState(
+                suite: st.suite,
+                stage: KS_STAGE_HANDSHAKE,
+                secret: hs,
+                transcript: st.transcript,
+            )
+        } else { hs }
+    }
+}
+
+/// Derives [HandshakeSecrets] from [st] (at [KS_STAGE_HANDSHAKE]) using explicit [ch_sh_hash].
+ks_derive_handshake_secrets_with_hash(st: KeyScheduleState, ch_sh_hash: [int]) -> HandshakeSecrets
+    | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_HANDSHAKE);
+    if !(hlen is int) { hlen } else {
+        alg = st.suite.hash_alg;
+        c_hs = tls13_derive_secret(alg, st.secret, "c hs traffic", ch_sh_hash);
+        if !(c_hs is [int]) { c_hs } else {
+            s_hs = tls13_derive_secret(alg, st.secret, "s hs traffic", ch_sh_hash);
+            if !(s_hs is [int]) { s_hs } else {
+                ck = tls13_derive_traffic_keys(alg, c_hs, st.suite.key_len, st.suite.iv_len);
+                if !(ck is TrafficKeys) { ck } else {
+                    sk = tls13_derive_traffic_keys(alg, s_hs, st.suite.key_len, st.suite.iv_len);
+                    if sk is TrafficKeys {
+                        HandshakeSecrets(
+                            handshake_secret: st.secret,
+                            client_hs_traffic: c_hs,
+                            server_hs_traffic: s_hs,
+                            client_hs_keys: ck,
+                            server_hs_keys: sk,
+                        )
+                    } else { sk }
+                }
+            }
+        }
+    }
+}
+
+/// Derives [HandshakeSecrets] from [st] (at [KS_STAGE_HANDSHAKE]) using [st]'s current transcript hash.
+ks_derive_handshake_secrets(st: KeyScheduleState) -> HandshakeSecrets | KeyScheduleErr {
+    tr_h = ks_transcript_hash(st);
+    if tr_h is [int] { ks_derive_handshake_secrets_with_hash(st, tr_h) } else { tr_h }
+}
+
+/// RFC 8446 §4.4.4 `finished_key = HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)`.
+tls13_finished_key(hash_alg: int, base_key: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if base_key.len != hlen { #invalidLength } else {
+        tls13_hkdf_expand_label(hash_alg, base_key, "finished", [], hlen)
+    }
+}
+
+/// RFC 8446 §4.4.4 `verify_data = HMAC(finished_key, Transcript-Hash)`.
+tls13_finished_verify_data(hash_alg: int, base_key: [int], transcript_hash: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if transcript_hash.len != hlen { #invalidLength } else {
+        fk = tls13_finished_key(hash_alg, base_key);
+        if fk is [int] { ks_hmac(hash_alg, fk, transcript_hash) } else { fk }
+    }
+}
+
+/// Constant-time RFC 8446 §4.4.4 `Finished` MAC verification returning `true` or `#badFinishedMac`.
+tls13_verify_finished(hash_alg: int, base_key: [int], transcript_hash: [int], verify_data: [int]) -> bool
+    | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if !ks_valid_octets(verify_data) { #invalidByte } else if verify_data.len
+        != hlen { #badFinishedMac } else {
+        want = tls13_finished_verify_data(hash_alg, base_key, transcript_hash);
+        if want is [int] { if ks_ct_eq(want, verify_data) { true } else { #badFinishedMac } } else { want }
+    }
+}
+
+/// RFC 8446 §7.1 `Master Secret = HKDF-Extract(Derive-Secret(hs, "derived", ""), 0)`.
+tls13_master_secret(hash_alg: int, handshake_secret: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else {
+        eh = empty_transcript_hash(hash_alg);
+        if !(eh is [int]) { eh } else {
+            derived = tls13_derive_secret(hash_alg, handshake_secret, "derived", eh);
+            if derived is [int] { tls13_hkdf_extract(hash_alg, derived, ks_zeros(hlen)) } else { derived }
+        }
+    }
+}
+
+/// Advances [st] from [KS_STAGE_HANDSHAKE] to [KS_STAGE_MASTER].
+ks_advance_master(st: KeyScheduleState) -> KeyScheduleState | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_HANDSHAKE);
+    if !(hlen is int) { hlen } else {
+        ms = tls13_master_secret(st.suite.hash_alg, st.secret);
+        if ms is [int] {
+            KeyScheduleState(suite: st.suite, stage: KS_STAGE_MASTER, secret: ms, transcript: st.transcript)
+        } else { ms }
+    }
+}
+
+/// Derives [AppSecrets] from [st] (at [KS_STAGE_MASTER]) using explicit [ch_sf_hash].
+ks_derive_app_secrets_with_hash(st: KeyScheduleState, ch_sf_hash: [int]) -> AppSecrets | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_MASTER);
+    if !(hlen is int) { hlen } else {
+        alg = st.suite.hash_alg;
+        c_ap = tls13_derive_secret(alg, st.secret, "c ap traffic", ch_sf_hash);
+        if !(c_ap is [int]) { c_ap } else {
+            s_ap = tls13_derive_secret(alg, st.secret, "s ap traffic", ch_sf_hash);
+            if !(s_ap is [int]) { s_ap } else {
+                exp_m = tls13_derive_secret(alg, st.secret, "exp master", ch_sf_hash);
+                if !(exp_m is [int]) { exp_m } else {
+                    ck = tls13_derive_traffic_keys(alg, c_ap, st.suite.key_len, st.suite.iv_len);
+                    if !(ck is TrafficKeys) { ck } else {
+                        sk = tls13_derive_traffic_keys(alg, s_ap, st.suite.key_len, st.suite.iv_len);
+                        if sk is TrafficKeys {
+                            AppSecrets(
+                                master_secret: st.secret,
+                                client_app_traffic: c_ap,
+                                server_app_traffic: s_ap,
+                                exporter_master: exp_m,
+                                client_app_keys: ck,
+                                server_app_keys: sk,
+                            )
+                        } else { sk }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Derives [AppSecrets] from [st] (at [KS_STAGE_MASTER]) using [st]'s current transcript hash.
+ks_derive_app_secrets(st: KeyScheduleState) -> AppSecrets | KeyScheduleErr {
+    tr_h = ks_transcript_hash(st);
+    if tr_h is [int] { ks_derive_app_secrets_with_hash(st, tr_h) } else { tr_h }
+}
+
+/// Derives `resumption_master_secret` from [st] (at [KS_STAGE_MASTER]) using explicit [ch_cf_hash].
+ks_derive_resumption_master_with_hash(st: KeyScheduleState, ch_cf_hash: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_check_state(st, KS_STAGE_MASTER);
+    if !(hlen is int) { hlen } else {
+        tls13_derive_secret(st.suite.hash_alg, st.secret, "res master", ch_cf_hash)
+    }
+}
+
+/// Derives `resumption_master_secret` from [st] (at [KS_STAGE_MASTER]) using [st]'s current transcript hash.
+ks_derive_resumption_master(st: KeyScheduleState) -> [int] | KeyScheduleErr {
+    tr_h = ks_transcript_hash(st);
+    if tr_h is [int] { ks_derive_resumption_master_with_hash(st, tr_h) } else { tr_h }
+}
+
+/// RFC 8446 §7.2 application traffic secret update
+/// (`HKDF-Expand-Label(secret, "traffic upd", "", Hash.len)`).
+tls13_update_traffic_secret(hash_alg: int, traffic_secret: [int]) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if traffic_secret.len != hlen { #invalidLength } else {
+        tls13_hkdf_expand_label(hash_alg, traffic_secret, "traffic upd", [], hlen)
+    }
+}
+
+/// RFC 8446 §4.6.1 resumption PSK
+/// (`HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, H.len)`).
+tls13_derive_resumption_psk(hash_alg: int, resumption_master_secret: [int], ticket_nonce: [int]) -> [int]
+    | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if resumption_master_secret.len != hlen { #invalidLength } else {
+        tls13_hkdf_expand_label(hash_alg, resumption_master_secret, "resumption", ticket_nonce, hlen)
+    }
+}
+
+/// RFC 8446 §7.5 `TLS-Exporter(label, context_value, key_length)` from [exporter_master_secret].
+tls13_export_keying_material(
+    hash_alg: int,
+    exporter_master_secret: [int],
+    label: Utf8String,
+    context_value: [int],
+    out_len: int,
+) -> [int] | KeyScheduleErr {
+    hlen = ks_hash_len(hash_alg);
+    if !(hlen is int) { hlen } else if exporter_master_secret.len != hlen { #invalidLength } else {
+        eh = empty_transcript_hash(hash_alg);
+        if !(eh is [int]) { eh } else {
+            derived = tls13_derive_secret(hash_alg, exporter_master_secret, label, eh);
+            if !(derived is [int]) { derived } else {
+                ctx_h = ks_hash_oneshot(hash_alg, context_value);
+                if ctx_h is [int] {
+                    tls13_hkdf_expand_label(hash_alg, derived, "exporter", ctx_h, out_len)
+                } else { ctx_h }
+            }
+        }
+    }
+}

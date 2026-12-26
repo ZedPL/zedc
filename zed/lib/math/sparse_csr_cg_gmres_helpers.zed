@@ -1,0 +1,339 @@
+//! Pure-Zed (`PortCaps = []`) CSR matrix types, bounds-safe dense vector algebra, CSR validation, COO-to-CSR
+//! assembly, SpMV, and Jacobi diagonal helpers for `zed/lib/math/sparse_csr_cg_gmres.zed`.
+
+PortCaps = [];
+
+import math.{abs_f64};
+
+/// Typed fail-closed error union for sparse CSR and iterative solver operations.
+type SparseErr = #invalidDim
+    | #dimMismatch
+    | #invalidFormat
+    | #nonFinite
+    | #zeroDiagonal
+    | #notSpd
+    | #singular
+    | #noConvergence
+    | #invalidParam;
+
+/// Compressed Sparse Row (CSR) matrix storing strictly sorted unique column indices per row.
+struct CsrMatrix { nrows: int, ncols: int, row_ptr: [int], col_idx: [int], values: [f64] }
+
+/// Configuration for iterative linear solvers (`tol > 0`, `max_iters > 0`, `restart > 0` for GMRES).
+struct SolverConfig { tol: f64, max_iters: int, restart: int }
+
+/// Verified iterative solver result including final iterate, iteration counts, and true residual norms.
+struct SolveResult {
+    x: [f64],
+    iterations: int,
+    restarts: int,
+    residual_norm: f64,
+    rel_residual: f64,
+    converged: bool,
+}
+
+/// Independent residual verification report for a candidate solution [x] to `A x = b`.
+struct ResidualReport { abs_residual: f64, rel_residual: f64, rhs_norm: f64, sol_norm: f64, passed: bool }
+
+/// Internal pair returned by row-level column deduplication and sorting.
+local struct RowSortOut { cols: [int], vals: [f64], len: int }
+
+/// Internal pair returned by CSR scatter stage during COO assembly.
+local struct ScatterOut { cols: [int], vals: [f64] }
+
+/// Named numeric tolerances used across sparse kernels.
+DIAG_EPS() -> f64 = 1.0e-15;
+
+/// Returns `true` iff [x] is finite (not `NaN` and not `+-Inf`).
+is_finite_f(x: f64) -> bool = x == x && x - x == 0.0;
+
+/// Returns `true` iff every element in [xs] is finite.
+all_finite_f(xs: [f64]) -> bool = loop i {
+    initial .ok = true;
+    while ok && i < xs.len;
+    ok' = is_finite_f(xs[i]);
+}.ok;
+
+/// Allocates a zero-filled `[f64]` vector of length `max(0, n)`.
+zeros_f(n: int) -> [f64] = for _i in 0..<if n < 0 { 0 } else { n } { 0.0 };
+
+/// Allocates a zero-filled `[int]` vector of length `max(0, n)`.
+zeros_i(n: int) -> [int] = for _i in 0..<if n < 0 { 0 } else { n } { 0 };
+
+/// Returns an independent copy of [xs].
+clone_f(xs: [f64]) -> [f64] = for i in 0..<xs.len { xs[i] };
+
+/// Returns `max_i |xs[i]|`, or `0.0` when [xs] is empty.
+vec_max_abs(xs: [f64]) -> f64 = loop i {
+    initial .mx = 0.0;
+    while i < xs.len;
+    v = abs_f64(xs[i]);
+    mx' = if v > mx { v } else { mx };
+}.mx;
+
+/// Computes overflow/underflow-safe Euclidean norm `sqrt(a^2 + b^2)`.
+hypot_safe(a: f64, b: f64) -> f64 {
+    aa = abs_f64(a);
+    bb = abs_f64(b);
+    if aa != aa || bb != bb { 0.0 / 0.0 } else if aa == 0.0 { bb } else if bb == 0.0 {
+        aa
+    } else if !is_finite_f(aa) || !is_finite_f(bb) { 1.0 / 0.0 } else if aa >= bb {
+        r = bb / aa;
+        aa * sqrt(1.0 + r * r)
+    } else {
+        r = aa / bb;
+        bb * sqrt(1.0 + r * r)
+    }
+}
+
+/// Computes the scale-safe Euclidean 2-norm `||xs||_2`.
+vec_norm2(xs: [f64]) -> f64 {
+    st = loop i {
+        initial .mx = 0.0;
+        initial .has_nan = false;
+        while i < xs.len;
+        v = abs_f64(xs[i]);
+        (has_nan', mx') = (has_nan || v != v, if v > mx { v } else { mx });
+    };
+    if st.has_nan { 0.0 / 0.0 } else if st.mx == 0.0 || !is_finite_f(st.mx) { st.mx } else {
+        inv = 1.0 / st.mx;
+        s2 = loop i {
+            initial .acc = 0.0;
+            while i < xs.len;
+            t = xs[i] * inv;
+            acc' = acc + t * t;
+        }.acc;
+        st.mx * sqrt(s2)
+    }
+}
+
+/// Computes the Euclidean dot product `sum_i a[i] * b[i]`.
+vec_dot(a: [f64], b: [f64]) -> f64 | #dimMismatch = if a.len != b.len { #dimMismatch } else {
+    loop i {
+        initial .acc = 0.0;
+        while i < a.len;
+        acc' = acc + a[i] * b[i];
+    }.acc
+};
+
+/// Computes `y + alpha * x` for vectors of equal length.
+vec_axpy(y: [f64], alpha: f64, x: [f64]) -> [f64] | #dimMismatch = if y.len != x.len { #dimMismatch } else {
+    for i in 0..<y.len { y[i] + alpha * x[i] }
+};
+
+/// Computes `a - b` for vectors of equal length.
+vec_sub(a: [f64], b: [f64]) -> [f64] | #dimMismatch = if a.len != b.len { #dimMismatch } else {
+    for i in 0..<a.len { a[i] - b[i] }
+};
+
+/// Computes `scale * x`.
+vec_scale(x: [f64], scale: f64) -> [f64] = for i in 0..<x.len { x[i] * scale };
+
+/// Computes elementwise product `a[i] * b[i]`.
+vec_mul_elem(a: [f64], b: [f64]) -> [f64] | #dimMismatch = if a.len != b.len { #dimMismatch } else {
+    for i in 0..<a.len { a[i] * b[i] }
+};
+
+/// Validates a single CSR row's strictly increasing column indices and finite values.
+local csr_validate_row(a: CsrMatrix, lo: int, hi: int) -> bool = loop _k {
+    initial .k = lo;
+    initial .prev = -1;
+    initial .ok = true;
+    while ok && k < hi;
+    c = a.col_idx[k];
+    v = a.values[k];
+    ok' = c > prev && c < a.ncols && is_finite_f(v);
+    prev' = c;
+    k' = k + 1;
+}.ok;
+
+/// Validates all structural and numerical invariants of a [CsrMatrix].
+csr_validate(a: CsrMatrix) -> bool {
+    if a.nrows < 0 || a.ncols < 0 { false } else if a.row_ptr.len != a.nrows + 1
+        || a.col_idx.len != a.values.len { false } else if a.row_ptr[0] != 0
+        || a.row_ptr[a.nrows] != a.col_idx.len { false } else {
+        loop r {
+            initial .ok = true;
+            while ok && r < a.nrows;
+            lo = a.row_ptr[r];
+            hi = a.row_ptr[r + 1];
+            ok' = lo >= 0 && hi >= lo && hi <= a.col_idx.len && csr_validate_row(a, lo, hi);
+        }.ok
+    }
+}
+
+/// Computes `y = A * x` assuming [a] is valid and `x.len == a.ncols`.
+csr_spmv_raw(a: CsrMatrix, x: [f64]) -> [f64] = for r in 0..<a.nrows {
+    lo = a.row_ptr[r];
+    hi = a.row_ptr[r + 1];
+    loop _k {
+        initial .k = lo;
+        initial .acc = 0.0;
+        while k < hi;
+        acc' = acc + a.values[k] * x[a.col_idx[k]];
+        k' = k + 1;
+    }.acc
+};
+
+/// Finds value at `(r, c)` inside a validated CSR matrix using binary search on row [r].
+csr_get_raw(a: CsrMatrix, r: int, c: int) -> f64 {
+    lo0 = a.row_ptr[r];
+    hi0 = a.row_ptr[r + 1];
+    loop _step {
+        initial .lo = lo0;
+        initial .hi = hi0;
+        initial .found = false;
+        initial .val = 0.0;
+        while !found && lo < hi;
+        mid = lo + (hi - lo) / 2;
+        mc = a.col_idx[mid];
+        (lo', hi', found', val') = if mc == c { (lo, hi, true, a.values[mid]) } else if mc < c {
+            (mid + 1, hi, false, 0.0)
+        } else { (lo, mid, false, 0.0) };
+    }.val
+}
+
+/// Extracts the main diagonal of a validated square CSR matrix.
+csr_extract_diag_raw(a: CsrMatrix) -> [f64] = for r in 0..<a.nrows { csr_get_raw(a, r, r) };
+
+/// Builds inverse Jacobi diagonal `1.0 / a_{ii}`, optionally enforcing strict positivity for SPD CG.
+csr_jacobi_inv_diag(a: CsrMatrix, require_positive: bool) -> [f64] | #zeroDiagonal | #notSpd | #nonFinite {
+    eps = DIAG_EPS();
+    diag = csr_extract_diag_raw(a);
+    st = loop i {
+        initial .inv = zeros_f(a.nrows);
+        initial .err = 0;
+        while err == 0 && i < a.nrows;
+        d = diag[i];
+        if !is_finite_f(d) {
+            (inv', err') = (inv, 3);
+        } else if require_positive && d <= eps {
+            (inv', err') = (inv, if d < 0.0 - eps { 2 } else { 1 });
+        } else if !require_positive && abs_f64(d) <= eps {
+            (inv', err') = (inv, 1);
+        } else {
+            (inv', err') = (inv.set(i, 1.0 / d), 0);
+        }
+    };
+    if st.err == 1 { #zeroDiagonal } else if st.err == 2 { #notSpd } else if st.err == 3 { #nonFinite } else {
+        st.inv
+    }
+}
+
+/// Computes exclusive prefix sum of [counts], returning array of length `counts.len + 1`.
+prefix_sum_counts(counts: [int]) -> [int] = loop i {
+    initial .out = zeros_i(counts.len + 1);
+    initial .acc = 0;
+    while i < counts.len;
+    nxt = acc + counts[i];
+    (out', acc') = (out.set(i + 1, nxt), nxt);
+}.out;
+
+/// Insertion-sorts `(cols, vals)` slice `[0, n)` by ascending column index and sums duplicate columns.
+local sort_dedup_row(cols_in: [int], vals_in: [f64]) -> RowSortOut {
+    n = cols_in.len;
+    sorted = loop _i {
+        initial .i = 1;
+        initial .cs = cols_in;
+        initial .vs = vals_in;
+        while i < n;
+        kc = cs[i];
+        kv = vs[i];
+        ins = loop _j {
+            initial .j = i;
+            initial .cs2 = cs;
+            initial .vs2 = vs;
+            while j > 0 && cs2[j - 1] > kc;
+            cs3 = cs2.set(j, cs2[j - 1]);
+            vs3 = vs2.set(j, vs2[j - 1]);
+            (j', cs2', vs2') = (j - 1, cs3, vs3);
+        };
+        (i', cs', vs') = (i + 1, ins.cs2.set(ins.j, kc), ins.vs2.set(ins.j, kv));
+    };
+    if n == 0 { RowSortOut(cols: [], vals: [], len: 0) } else {
+        ded = loop _i {
+            initial .i = 1;
+            initial .w = 0;
+            initial .cs = sorted.cs;
+            initial .vs = sorted.vs;
+            while i < n;
+            if cs[i] == cs[w] {
+                (i', w', cs', vs') = (i + 1, w, cs, vs.set(w, vs[w] + vs[i]));
+            } else {
+                nw = w + 1;
+                (i', w', cs', vs') = (i + 1, nw, cs.set(nw, cs[i]), vs.set(nw, vs[i]));
+            }
+        };
+        RowSortOut(cols: ded.cs, vals: ded.vs, len: ded.w + 1)
+    }
+}
+
+/// Scatters COO triplets into row buckets according to [row_ptr].
+local coo_scatter(rows: [int], cols: [int], vals: [f64], row_ptr: [int]) -> ScatterOut {
+    st = loop i {
+        initial .pos = for j in 0..<row_ptr.len { row_ptr[j] };
+        initial .sc = zeros_i(rows.len);
+        initial .sv = zeros_f(rows.len);
+        while i < rows.len;
+        r = rows[i];
+        slot = pos[r];
+        (pos', sc', sv') = (pos.set(r, slot + 1), sc.set(slot, cols[i]), sv.set(slot, vals[i]));
+    };
+    ScatterOut(cols: st.sc, vals: st.sv)
+}
+
+/// Builds a canonical CSR matrix from COO triplets, sorting columns and summing duplicates per row.
+csr_from_coo_raw(nrows: int, ncols: int, rows: [int], cols: [int], vals: [f64]) -> CsrMatrix | SparseErr {
+    if nrows < 0 || ncols < 0 {
+        return #invalidDim;
+    };
+    if rows.len != cols.len || rows.len != vals.len {
+        return #dimMismatch;
+    };
+    chk = loop i {
+        initial .counts = zeros_i(nrows);
+        initial .err = 0;
+        while err == 0 && i < rows.len;
+        r = rows[i];
+        c = cols[i];
+        v = vals[i];
+        if r < 0 || r >= nrows || c < 0 || c >= ncols {
+            (counts', err') = (counts, 1);
+        } else if !is_finite_f(v) {
+            (counts', err') = (counts, 2);
+        } else {
+            (counts', err') = (counts.set(r, counts[r] + 1), 0);
+        }
+    };
+    if chk.err == 1 {
+        return #invalidFormat;
+    };
+    if chk.err == 2 {
+        return #nonFinite;
+    };
+    raw_ptr = prefix_sum_counts(chk.counts);
+    scat = coo_scatter(rows, cols, vals, raw_ptr);
+    built = loop r {
+        initial .rp = zeros_i(nrows + 1);
+        initial .ci = zeros_i(rows.len);
+        initial .vv = zeros_f(rows.len);
+        initial .out_n = 0;
+        while r < nrows;
+        lo = raw_ptr[r];
+        hi = raw_ptr[r + 1];
+        rc = for k in lo..<hi { scat.cols[k] };
+        rv = for k in lo..<hi { scat.vals[k] };
+        sd = sort_dedup_row(rc, rv);
+        cp = loop j {
+            initial .ci2 = ci;
+            initial .vv2 = vv;
+            while j < sd.len;
+            (ci2', vv2') = (ci2.set(out_n + j, sd.cols[j]), vv2.set(out_n + j, sd.vals[j]));
+        };
+        nxt = out_n + sd.len;
+        (rp', ci', vv', out_n') = (rp.set(r + 1, nxt), cp.ci2, cp.vv2, nxt);
+    };
+    final_ci = for k in 0..<built.out_n { built.ci[k] };
+    final_vv = for k in 0..<built.out_n { built.vv[k] };
+    CsrMatrix(nrows:, ncols:, row_ptr: built.rp, col_idx: final_ci, values: final_vv)
+}

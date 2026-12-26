@@ -1,0 +1,415 @@
+//! Pure-Zed (`PortCaps = []`) RFC 8032 Ed25519 signature verification over Curve25519 twisted Edwards
+//! coordinates (`zed/lib/crypto/ed25519_verify.zed`).
+//!
+//! - Implements extended twisted Edwards coordinates `(X : Y : Z : T)` over `GF(2^255 - 19)` (`a = -1`,
+//!   `d = -121665 / 121666`), including complete unified addition, dedicated doubling, negation, cofactor-8
+//!   clearing, curve membership, and small-order torsion subgroup `E[8]` detection.
+//! - Implements canonical RFC 8032 §5.1.2/§5.1.3 point compression and decompression, explicitly rejecting
+//!   non-canonical `y >= 2^255 - 19` (`#nonCanonicalPoint`), off-curve `y`, and `x == 0` with sign bit `1`
+//!   (`#invalidPoint`).
+//! - Implements Straus/Shamir simultaneous double-scalar multiplication `[s1]P1 + [s2]P2` and basepoint
+//!   verification multiplication `[s]B - [k]A`.
+//! - Provides RFC 8032 §5.1.7 verification modes: [ed25519_verify] (standard), [ed25519_verify_cofactored]
+//!   (cofactored `[8]([S]B - [k]A) == [8]R`), [ed25519_verify_strict] (rejects small-order `A` or `R`,
+//!   non-canonical points, and non-canonical scalars), [ed25519_verify_ctx] (Ed25519ctx), [ed25519_verify_ph]
+//!   (Ed25519ph), and [ed25519_verify_batch] (strict multi-signature batch verification).
+
+PortCaps = [];
+
+import crypto.ct_bytes.{byte_at, ct_eq_bytes, valid_octets};
+import crypto.ed25519_base_table.{
+    ED25519_FE_2D,
+    ed25519_pow_22523,
+    ed25519_sc_is_canonical_raw,
+    ed25519_sc_reduce_raw,
+};
+import crypto.sha512_blake3.{sha512};
+import crypto.x25519_dh.{
+    Fe51,
+    fe51_add,
+    fe51_from_bytes,
+    fe51_inv,
+    fe51_mul,
+    fe51_sq,
+    fe51_sub,
+    fe51_to_bytes,
+};
+
+/// Signed 64-bit machine integer range.
+local type I64 = int[-9223372036854775808..=9223372036854775807];
+
+/// Byte length of a compressed Ed25519 public key or curve point (`32`).
+ED25519_PK_LEN = 32;
+
+/// Byte length of an Ed25519 signature `R || S` (`64`).
+ED25519_SIG_LEN = 64;
+
+/// Byte length of an Ed25519 scalar (`32`).
+ED25519_SCALAR_LEN = 32;
+
+/// Maximum RFC 8032 §5.1.7 Ed25519ctx / Ed25519ph context length in octets (`255`).
+ED25519_MAX_CTX_LEN = 255;
+
+/// Fail-closed typed error atoms for Ed25519 decompression, scalar arithmetic, and signature verification.
+type Ed25519VerifyErr = #invalidKey
+    | #invalidSignature
+    | #invalidPoint
+    | #nonCanonicalPoint
+    | #nonCanonicalScalar
+    | #smallOrderKey
+    | #smallOrderPoint
+    | #invalidContext
+    | #invalidByte;
+
+/// Extended twisted Edwards point `(X : Y : Z : T)` over `GF(2^255 - 19)` satisfying `x = X/Z`, `y = Y/Z`,
+/// and `x * y = T/Z`.
+struct ExtPoint { x: Fe51, y: Fe51, z: Fe51, t: Fe51 }
+
+/// Single `(public_key, msg, sig)` verification entry for [ed25519_verify_batch].
+struct BatchItem { public_key: [int], msg: [int], sig: [int] }
+
+/// Constructs a 5x51-bit [Fe51] field element from limbs `(l0..l4)`.
+local fe5(l0: I64, l1: I64, l2: I64, l3: I64, l4: I64) -> Fe51 = Fe51(l0:, l1:, l2:, l3:, l4:);
+
+/// Returns curve parameter `d = -121665 / 121666 mod (2^255 - 19)`.
+local fe_d() -> Fe51 = fe5(
+    0x34DCA135978A3,
+    0x1A8283B156EBD,
+    0x5E7A26001C029,
+    0x739C663A03CBB,
+    0x52036CEE2B6FF,
+);
+
+/// Returns `sqrt(-1) = 2^((p - 1) / 4) mod (2^255 - 19)`.
+local fe_sqrt_m1() -> Fe51 = fe5(
+    0x61B274A0EA0B0,
+    0xD5A5FC8F189D,
+    0x7EF5E9CBD0C60,
+    0x78595A6804C9E,
+    0x2B8324804FC1D,
+);
+
+/// Returns additive identity `0` in `GF(2^255 - 19)`.
+local fe_zero() -> Fe51 = fe5(0, 0, 0, 0, 0);
+
+/// Returns multiplicative identity `1` in `GF(2^255 - 19)`.
+local fe_one() -> Fe51 = fe5(1, 0, 0, 0, 0);
+
+/// Returns additive inverse `-a mod (2^255 - 19)`.
+local fe_neg(a: Fe51) -> Fe51 = fe51_sub(fe_zero(), a);
+
+/// Returns `true` iff canonical byte encodings of [a] and [b] are identical in `GF(2^255 - 19)`.
+local fe_eq(a: Fe51, b: Fe51) -> bool = ct_eq_bytes(fe51_to_bytes(a), fe51_to_bytes(b)) == 1;
+
+/// Returns `true` iff [a] reduces to `0 mod (2^255 - 19)`.
+local fe_is_zero(a: Fe51) -> bool {
+    bs = fe51_to_bytes(a);
+    loop i {
+        initial .acc = 0;
+        while i < 32;
+        acc' = bitOr(acc, byte_at(bs, i, 0));
+    }.acc
+        == 0
+}
+
+/// Extracts a contiguous slice of [n] octets from [src] starting at [start].
+local slice_bytes(src: [int], start: int, n: int) -> [int] = for i in 0..<n { byte_at(src, start + i, 0) };
+
+/// Returns the neutral element `O = (0 : 1 : 1 : 0)` of Curve25519 twisted Edwards coordinates.
+ed25519_identity() -> ExtPoint = ExtPoint(x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero());
+
+/// Returns the official RFC 8032 §5.1 Ed25519 basepoint `B` in extended twisted Edwards coordinates.
+ed25519_basepoint() -> ExtPoint {
+    bx = fe5(0x62D608F25D51A, 0x412A4B4F6592A, 0x75B7171A4B31D, 0x1FF60527118FE, 0x216936D3CD6E5);
+    by = fe5(0x6666666666658, 0x4CCCCCCCCCCCC, 0x1999999999999, 0x3333333333333, 0x6666666666666);
+    ExtPoint(x: bx, y: by, z: fe_one(), t: fe51_mul(bx, by))
+}
+
+/// Returns the additive inverse `-p = (-X : Y : Z : -T)` on Edwards25519.
+ed25519_point_neg(p: ExtPoint) -> ExtPoint = ExtPoint(x: fe_neg(p.x), y: p.y, z: p.z, t: fe_neg(p.t));
+
+/// Complete RFC 8032 §5.1.4 unified extended twisted Edwards point addition `p + q` for `a = -1`.
+ed25519_point_add(p: ExtPoint, q: ExtPoint) -> ExtPoint {
+    a = fe51_mul(fe51_sub(p.y, p.x), fe51_sub(q.y, q.x));
+    b = fe51_mul(fe51_add(p.y, p.x), fe51_add(q.y, q.x));
+    c = fe51_mul(fe51_mul(p.t, ED25519_FE_2D), q.t);
+    d_v = fe51_mul(fe51_add(p.z, p.z), q.z);
+    (e, f, g, h) = (fe51_sub(b, a), fe51_sub(d_v, c), fe51_add(d_v, c), fe51_add(b, a));
+    ExtPoint(x: fe51_mul(e, f), y: fe51_mul(g, h), z: fe51_mul(f, g), t: fe51_mul(e, h))
+}
+
+/// RFC 8032 §5.1.4 dedicated extended twisted Edwards point doubling `2 * p`.
+ed25519_point_double(p: ExtPoint) -> ExtPoint {
+    (a, b, z2) = (fe51_sq(p.x), fe51_sq(p.y), fe51_sq(p.z));
+    (c, h) = (fe51_add(z2, z2), fe51_add(a, b));
+    (e, g) = (fe51_sub(h, fe51_sq(fe51_add(p.x, p.y))), fe51_sub(a, b));
+    f = fe51_add(c, g);
+    ExtPoint(x: fe51_mul(e, f), y: fe51_mul(g, h), z: fe51_mul(f, g), t: fe51_mul(e, h))
+}
+
+/// Multiplies [p] by the Curve25519 cofactor `8` via three consecutive doublings.
+ed25519_point_mul8(p: ExtPoint) -> ExtPoint = ed25519_point_double(
+    ed25519_point_double(ed25519_point_double(p)),
+);
+
+/// Returns `true` iff [p] and [q] represent the same affine point on Edwards25519.
+ed25519_point_eq(p: ExtPoint, q: ExtPoint) -> bool = fe_eq(fe51_mul(p.x, q.z), fe51_mul(q.x, p.z))
+    && fe_eq(fe51_mul(p.y, q.z), fe51_mul(q.y, p.z));
+
+/// Returns `true` iff [p] equals the neutral element `O = (0 : 1 : 1 : 0)`.
+ed25519_point_is_identity(p: ExtPoint) -> bool = !fe_is_zero(p.z) && fe_is_zero(p.x) && fe_eq(p.y, p.z);
+
+/// Returns `true` iff [p] belongs to the 8-element torsion subgroup `E[8]` (`[8]p == O`).
+ed25519_point_is_small_order(p: ExtPoint) -> bool = ed25519_point_is_identity(ed25519_point_mul8(p));
+
+/// Returns `true` iff [p] has non-zero `Z`, satisfies `-X^2*Z^2 + Y^2*Z^2 == Z^4 + d*X^2*Y^2`, and
+/// `X*Y == Z*T`.
+ed25519_point_is_on_curve(p: ExtPoint) -> bool {
+    (x2, y2, z2) = (fe51_sq(p.x), fe51_sq(p.y), fe51_sq(p.z));
+    lhs = fe51_mul(fe51_sub(y2, x2), z2);
+    rhs = fe51_add(fe51_sq(z2), fe51_mul(fe_d(), fe51_mul(x2, y2)));
+    !fe_is_zero(p.z) && fe_eq(lhs, rhs) && fe_eq(fe51_mul(p.x, p.y), fe51_mul(p.z, p.t))
+}
+
+/// Returns `true` iff the 255-bit little-endian `y`-coordinate in 32-byte [enc] is strictly less than
+/// `2^255 - 19`.
+ed25519_y_is_canonical(enc: [int]) -> bool {
+    if enc.len != 32 || !valid_octets(enc) { false } else {
+        top_all_ones = loop i {
+            initial .all1 = bitAnd(byte_at(enc, 31, 0), 0x7F) == 0x7F;
+            while i < 30;
+            all1' = all1 && byte_at(enc, i + 1, 0) == 0xFF;
+        }.all1;
+        !(top_all_ones && byte_at(enc, 0, 0) >= 0xED)
+    }
+}
+
+/// Encodes an [ExtPoint] into its canonical 32-byte little-endian RFC 8032 §5.1.2 representation.
+ed25519_compress_point(p: ExtPoint) -> [int] {
+    zi = fe51_inv(p.z);
+    xb = fe51_to_bytes(fe51_mul(p.x, zi));
+    yb = fe51_to_bytes(fe51_mul(p.y, zi));
+    if yb.len > 31 {
+        yb.set(31, bitOr(bitAnd(byte_at(yb, 31, 0), 0x7F), shl(bitAnd(byte_at(xb, 0, 0), 1), 7)))
+    } else { yb }
+}
+
+/// Decompresses a canonical 32-byte RFC 8032 §5.1.3 point encoding into an [ExtPoint].
+///
+/// Rejects malformed length (`#invalidPoint`), non-octet bytes (`#invalidByte`), non-canonical `y >= p`
+/// (`#nonCanonicalPoint`), non-square `u/v`, and `x == 0` with sign bit `1` (`#invalidPoint`).
+ed25519_decompress_point(enc: [int]) -> ExtPoint | Ed25519VerifyErr {
+    if enc.len != 32 { #invalidPoint } else if !valid_octets(enc) {
+        #invalidByte
+    } else if !ed25519_y_is_canonical(enc) { #nonCanonicalPoint } else {
+        sign = bitAnd(shr(byte_at(enc, 31, 0), 7), 1);
+        y = fe51_from_bytes(enc);
+        y2 = fe51_sq(y);
+        u = fe51_sub(y2, fe_one());
+        v = fe51_add(fe51_mul(fe_d(), y2), fe_one());
+        v3 = fe51_mul(fe51_sq(v), v);
+        uv3 = fe51_mul(u, v3);
+        uv7 = fe51_mul(uv3, fe51_sq(fe51_sq(v)));
+        x0 = fe51_mul(uv3, ed25519_pow_22523(uv7));
+        vx2 = fe51_mul(v, fe51_sq(x0));
+        x1 = if fe_eq(vx2, u) { x0 } else if fe_eq(vx2, fe_neg(u)) { fe51_mul(x0, fe_sqrt_m1()) } else {
+            fe_zero()
+        };
+        valid_root = fe_eq(vx2, u) || fe_eq(vx2, fe_neg(u));
+        if !valid_root { #invalidPoint } else if fe_is_zero(x1) && sign == 1 { #invalidPoint } else {
+            x1_lsb = bitAnd(byte_at(fe51_to_bytes(x1), 0, 0), 1);
+            x = if x1_lsb != sign { fe_neg(x1) } else { x1 };
+            ExtPoint(x:, y:, z: fe_one(), t: fe51_mul(x, y))
+        }
+    }
+}
+
+/// Returns `true` iff 32-byte little-endian scalar [s] is strictly less than the group order `L`.
+ed25519_scalar_is_canonical(s: [int]) -> bool = s.len == 32
+    && valid_octets(s)
+    && ed25519_sc_is_canonical_raw(s);
+
+/// Reduces a 64-byte little-endian hash [wide64] modulo the Ed25519 group order `L`.
+ed25519_scalar_reduce(wide64: [int]) -> [int] | Ed25519VerifyErr = if wide64.len != 64 {
+    #nonCanonicalScalar
+} else if !valid_octets(wide64) { #invalidByte } else { ed25519_sc_reduce_raw(wide64) };
+
+/// Internal Straus/Shamir simultaneous double-scalar multiplication `[s1]p1 + [s2]p2`.
+local double_mul_raw(s1: [int], p1: ExtPoint, s2: [int], p2: ExtPoint) -> ExtPoint {
+    p12 = ed25519_point_add(p1, p2);
+    loop step {
+        initial .acc = ed25519_identity();
+        while step < 256;
+        d = ed25519_point_double(acc);
+        bit_idx = 255 - step;
+        (bi, sh) = (shr(bit_idx, 3), bitAnd(bit_idx, 7));
+        (b1, b2) = (bitAnd(shr(byte_at(s1, bi, 0), sh), 1), bitAnd(shr(byte_at(s2, bi, 0), sh), 1));
+        acc' = if b1 == 1 && b2 == 1 { ed25519_point_add(d, p12) } else if b1 == 1 {
+            ed25519_point_add(d, p1)
+        } else if b2 == 1 { ed25519_point_add(d, p2) } else { d };
+    }.acc
+}
+
+/// Computes simultaneous double-scalar multiplication `[s1]p1 + [s2]p2` via Straus/Shamir's method.
+ed25519_double_scalarmult(s1: [int], p1: ExtPoint, s2: [int], p2: ExtPoint) -> ExtPoint
+    | Ed25519VerifyErr = if s1.len != 32 || s2.len != 32 { #nonCanonicalScalar } else if !valid_octets(s1)
+    || !valid_octets(s2) { #invalidByte } else { double_mul_raw(s1, p1, s2, p2) };
+
+/// Computes `[s]B - [k]a = [s]B + [k](-a)` via Straus/Shamir simultaneous double-scalar multiplication.
+ed25519_double_scalarmult_base(s: [int], k: [int], a: ExtPoint) -> ExtPoint
+    | Ed25519VerifyErr = ed25519_double_scalarmult(s, ed25519_basepoint(), k, ed25519_point_neg(a));
+
+/// Builds the RFC 8032 §5.1.7 `dom2(phflag, context)` domain-separation prefix.
+local build_dom2(phflag: int, context: [int]) -> [int] {
+    tag = "SigEd25519 no Ed25519 collisions";
+    prefix = for i in 0..<tag.byte_len { tag.byte_at(i) };
+    prefix.push(phflag).push(context.len).concat(context)
+}
+
+/// Computes SHA-512 over [data], mapping any hash error to `#invalidByte`.
+local sha512_octets(data: [int]) -> [int] | #invalidByte = match sha512(data) {
+    #invalidByte -> #invalidByte,
+    #invalidKeyLength -> #invalidByte,
+    #invalidOutputLength -> #invalidByte,
+    #invalidState -> #invalidByte,
+    #invalidTagLength -> #invalidByte,
+    digest -> digest,
+};
+
+/// Evaluates the verification equation `[S]B - [k]A == R` (or cofactor-8 multiplied when [cofactored]).
+local verify_equation(
+    a_pt: ExtPoint,
+    r_pt: ExtPoint,
+    r_bytes: [int],
+    s_bytes: [int],
+    pk: [int],
+    payload: [int],
+    dom: [int],
+    cofactored: bool,
+) -> bool | Ed25519VerifyErr {
+    h_in = dom.concat(r_bytes).concat(pk).concat(payload);
+    match sha512_octets(h_in) {
+        #invalidByte -> #invalidByte,
+        kh -> {
+            k = ed25519_sc_reduce_raw(kh);
+            lhs = double_mul_raw(s_bytes, ed25519_basepoint(), k, ed25519_point_neg(a_pt));
+            if cofactored { ed25519_point_eq(ed25519_point_mul8(lhs), ed25519_point_mul8(r_pt)) } else {
+                ed25519_point_eq(lhs, r_pt)
+            }
+        },
+    }
+}
+
+/// Shared verification driver supporting standard, cofactored, strict, Ed25519ctx, and Ed25519ph modes.
+local verify_driver(pk: [int], payload: [int], sig: [int], dom: [int], cofactored: bool, strict: bool) -> bool
+    | Ed25519VerifyErr {
+    if pk.len != 32 { #invalidKey } else if sig.len != 64 { #invalidSignature } else if !valid_octets(pk)
+        || !valid_octets(payload)
+        || !valid_octets(sig) { #invalidByte } else {
+        match ed25519_decompress_point(pk) {
+            ExtPoint(x: ax, y: ay, z: az, t: at) -> {
+                a_pt = ExtPoint(x: ax, y: ay, z: az, t: at);
+                if strict && ed25519_point_is_small_order(a_pt) { #smallOrderKey } else {
+                    r_bytes = slice_bytes(sig, 0, 32);
+                    s_bytes = slice_bytes(sig, 32, 32);
+                    if !ed25519_scalar_is_canonical(s_bytes) {
+                        if strict { #nonCanonicalScalar } else { false }
+                    } else {
+                        match ed25519_decompress_point(r_bytes) {
+                            ExtPoint(x: rx, y: ry, z: rz, t: rt) -> {
+                                r_pt = ExtPoint(x: rx, y: ry, z: rz, t: rt);
+                                if strict && ed25519_point_is_small_order(r_pt) { #smallOrderPoint } else {
+                                    verify_equation(
+                                        a_pt,
+                                        r_pt,
+                                        r_bytes,
+                                        s_bytes,
+                                        pk,
+                                        payload,
+                                        dom,
+                                        cofactored,
+                                    )
+                                }
+                            },
+                            #nonCanonicalPoint -> if strict { #nonCanonicalPoint } else { false },
+                            _ -> false,
+                        }
+                    }
+                }
+            },
+            #nonCanonicalPoint -> #nonCanonicalPoint,
+            #invalidByte -> #invalidByte,
+            _ -> #invalidPoint,
+        }
+    }
+}
+
+/// Verifies a 64-byte RFC 8032 §5.1.7 Ed25519 [sig] over [msg] under 32-byte [public_key]
+/// (`[S]B == R + [k]A`).
+///
+/// Fails closed with [Ed25519VerifyErr] on malformed lengths, non-octet inputs, or invalid/non-canonical
+/// [public_key]; returns `false` on non-canonical `S >= L`, invalid `R`, or verification equation mismatch.
+ed25519_verify(public_key: [int], msg: [int], sig: [int]) -> bool | Ed25519VerifyErr = verify_driver(
+    public_key,
+    msg,
+    sig,
+    [],
+    false,
+    false,
+);
+
+/// Verifies a 64-byte RFC 8032 §5.1.7 Ed25519 [sig] using the cofactored equation
+/// `[8][S]B == [8](R + [k]A)`.
+ed25519_verify_cofactored(public_key: [int], msg: [int], sig: [int]) -> bool
+    | Ed25519VerifyErr = verify_driver(public_key, msg, sig, [], true, false);
+
+/// Consensus-safe strict Ed25519 verification rejecting small-order `A` (`#smallOrderKey`), small-order `R`
+/// (`#smallOrderPoint`), non-canonical `A`/`R` (`#nonCanonicalPoint`), and non-canonical `S >= L`
+/// (`#nonCanonicalScalar`) in addition to checking `[S]B == R + [k]A`.
+ed25519_verify_strict(public_key: [int], msg: [int], sig: [int]) -> bool | Ed25519VerifyErr = verify_driver(
+    public_key,
+    msg,
+    sig,
+    [],
+    false,
+    true,
+);
+
+/// Verifies an RFC 8032 §5.1.7 Ed25519ctx signature with domain separation `dom2(0, context)`.
+///
+/// Rejects `context.len > 255` with `#invalidContext` and non-octet context bytes with `#invalidByte`.
+ed25519_verify_ctx(public_key: [int], msg: [int], sig: [int], context: [int]) -> bool
+    | Ed25519VerifyErr = if context.len > ED25519_MAX_CTX_LEN { #invalidContext } else if !valid_octets(
+    context,
+) { #invalidByte } else { verify_driver(public_key, msg, sig, build_dom2(0, context), false, false) };
+
+/// Verifies an RFC 8032 §5.1.7 Ed25519ph (pre-hashed `SHA-512(msg)`) signature with `dom2(1, context)`.
+///
+/// Rejects `context.len > 255` with `#invalidContext` and non-octet bytes with `#invalidByte`.
+ed25519_verify_ph(public_key: [int], msg: [int], sig: [int], context: [int]) -> bool
+    | Ed25519VerifyErr = if context.len > ED25519_MAX_CTX_LEN { #invalidContext } else if !valid_octets(
+    context,
+)
+    || !valid_octets(msg) { #invalidByte } else {
+    match sha512_octets(msg) {
+        #invalidByte -> #invalidByte,
+        ph -> verify_driver(public_key, ph, sig, build_dom2(1, context), false, false),
+    }
+};
+
+/// Recursively verifies [items] from index [idx] onward under strict Ed25519 rules.
+local verify_batch_from(items: [BatchItem], idx: int) -> bool | Ed25519VerifyErr = if idx >= items.len {
+    true
+} else {
+    match items[idx] {
+        #none -> #invalidSignature,
+        BatchItem(public_key:, msg:, sig:) -> match ed25519_verify_strict(public_key, msg, sig) {
+            true -> verify_batch_from(items, idx + 1),
+            other -> other,
+        },
+    }
+};
+
+/// Strictly verifies every [BatchItem] in [items], returning `true` iff all items pass
+/// [ed25519_verify_strict], `false` on equation mismatch, or the first [Ed25519VerifyErr].
+ed25519_verify_batch(items: [BatchItem]) -> bool | Ed25519VerifyErr = verify_batch_from(items, 0);

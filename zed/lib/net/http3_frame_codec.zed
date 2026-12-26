@@ -1,0 +1,424 @@
+//! Pure-Zed (`PortCaps = []`) RFC 9114 HTTP/3 variable-length integer and frame codec
+//! (`zed/lib/net/http3_frame_codec.zed`).
+//!
+//! Implements RFC 9000 §16 / RFC 9114 §1.2.1 variable-length integers ([h3_varint_len], [h3_encode_varint],
+//! [h3_encode_varint_width], [h3_decode_varint], [h3_decode_varint_canonical]) and RFC 9114 §7.2 HTTP/3
+//! frames (`DATA` `0x00`, `HEADERS` `0x01`, `SETTINGS` `0x04`, `GOAWAY` `0x07`, `MAX_PUSH_ID` `0x0D`) with
+//! fail-closed validation (reserved HTTP/2 frame types and settings, duplicate settings, truncated or
+//! trailing payload bytes, varint overflow) and lossless multi-frame round-trips.
+
+PortCaps = [];
+
+/// Maximum value representable in a 1-byte (6-bit) RFC 9000/9114 varint (`2^6 - 1`).
+H3_VARINT_MAX_1 = 63;
+
+/// Maximum value representable in a 2-byte (14-bit) RFC 9000/9114 varint (`2^14 - 1`).
+H3_VARINT_MAX_2 = 16_383;
+
+/// Maximum value representable in a 4-byte (30-bit) RFC 9000/9114 varint (`2^30 - 1`).
+H3_VARINT_MAX_4 = 1_073_741_823;
+
+/// Maximum value representable in an 8-byte (62-bit) RFC 9000/9114 varint (`2^62 - 1`).
+H3_VARINT_MAX = 4_611_686_018_427_387_903;
+
+/// RFC 9114 §7.2 HTTP/3 frame type identifiers supported by this codec.
+H3_FRAME_TYPE = { #data -> 0x00, #headers -> 0x01, #settings -> 0x04, #goaway -> 0x07, #maxPushId -> 0x0D };
+
+/// Well-known RFC 9114 §7.2.4.1 / RFC 9204 HTTP/3 `SETTINGS` parameter identifiers.
+H3_SETTING_ID = {
+    #qpackMaxTableCapacity -> 0x01,
+    #maxFieldSectionSize -> 0x06,
+    #qpackBlockedStreams -> 0x07,
+};
+
+/// Fail-closed error atoms returned by HTTP/3 varint and frame codecs.
+type H3CodecErr = #truncated
+    | #invalidOffset
+    | #varintOverflow
+    | #invalidWidth
+    | #nonCanonicalVarint
+    | #reservedFrameType
+    | #unknownFrameType
+    | #reservedSetting
+    | #duplicateSetting
+    | #invalidPayload
+    | #trailingBytes;
+
+/// Decoded RFC 9000/9114 variable-length integer with wire [width], [next_off], and [is_canonical] flag.
+struct DecodedH3Varint { value: int = 0, width: int = 1, next_off: int = 0, is_canonical: bool = true }
+
+/// RFC 9114 §7.2.1 `DATA` (`0x00`) frame carrying arbitrary request or response body bytes.
+struct H3DataFrame { payload: Bytes = Bytes() }
+
+/// RFC 9114 §7.2.2 `HEADERS` (`0x01`) frame carrying a QPACK-encoded field section.
+struct H3HeadersFrame { field_section: Bytes = Bytes() }
+
+/// Single `(id, value)` parameter entry inside an RFC 9114 §7.2.4 `SETTINGS` frame.
+struct H3Setting { id: int = 0, value: int = 0 }
+
+/// RFC 9114 §7.2.4 `SETTINGS` (`0x04`) frame carrying unique, non-reserved setting pairs.
+struct H3SettingsFrame { settings: [H3Setting] = [] }
+
+/// RFC 9114 §7.2.6 `GOAWAY` (`0x07`) frame carrying a stream or push identifier.
+struct H3GoawayFrame { id: int = 0 }
+
+/// RFC 9114 §7.2.7 `MAX_PUSH_ID` (`0x0D`) frame carrying the maximum allowed push identifier.
+struct H3MaxPushIdFrame { push_id: int = 0 }
+
+/// Supported RFC 9114 HTTP/3 frame variants.
+type H3Frame = #data(H3DataFrame)
+    | #headers(H3HeadersFrame)
+    | #settings(H3SettingsFrame)
+    | #goaway(H3GoawayFrame)
+    | #maxPushId(H3MaxPushIdFrame);
+
+/// Decoded RFC 9114 §7.1 frame header with payload bounds `[payload_off, next_off)`.
+struct H3FrameHeader { frame_type: int = 0, payload_len: int = 0, payload_off: int = 0, next_off: int = 0 }
+
+/// Decoded [H3Frame] paired with the next unread wire offset [next_off].
+struct DecodedH3Frame { frame: H3Frame = #data(H3DataFrame()), next_off: int = 0 }
+
+local B = { #u8 -> 0xFF, #v6 -> 0x3F, #p2 -> 0x40, #p4 -> 0x80, #p8 -> 0xC0, #s8 -> 8 };
+
+local join_bytes(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    fin = loop _s {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = loop i {
+            initial .nxt: [Bytes] = [];
+            while i * 2 < cur.len;
+            j = i * 2;
+            nxt*.push(if j + 1 < cur.len { cur[j] ++ cur[j + 1] } else { cur[j] });
+        }.nxt;
+    }.cur;
+    if fin.len > 0 { fin[0] } else { Bytes() }
+};
+
+local bytes_of(xs: [int]) -> Bytes = if xs.len == 0 { Bytes() } else {
+    join_bytes(for i in 0..<xs.len { Bytes(bitAnd(xs[i], B[#u8])) })
+};
+
+local is_valid_vi(val: int) -> bool = val >= 0 && val <= H3_VARINT_MAX;
+
+local vi_width(val: int) -> int = if val <= H3_VARINT_MAX_1 { 1 } else if val <= H3_VARINT_MAX_2 {
+    2
+} else if val <= H3_VARINT_MAX_4 { 4 } else { 8 };
+
+local enc_vi_w(val: int, w: int) -> Bytes {
+    pfx = if w == 1 { 0 } else if w == 2 { B[#p2] } else if w == 4 { B[#p4] } else { B[#p8] };
+    xs = for i in 0..<w {
+        b = bitAnd(shr(val, (w - 1 - i) * B[#s8]), B[#u8]);
+        if i == 0 { bitOr(pfx, bitAnd(b, B[#v6])) } else { b }
+    };
+    bytes_of(xs)
+}
+
+local enc_vi(val: int) -> Bytes = enc_vi_w(val, vi_width(val));
+
+local read_be(buf: Bytes, off: int, count: int) -> int = loop i {
+    initial .acc = 0;
+    while i < count;
+    acc' = shl(acc, B[#s8]) + buf[off + i];
+}.acc;
+
+local dec_vi_bounded(buf: Bytes, off: int, limit: int) -> (int, int, int, int) {
+    if off < 0 || off > limit || limit > buf.len { (2, 0, 0, off) } else if off == limit {
+        (1, 0, 0, off)
+    } else {
+        b0 = buf[off];
+        v0 = bitAnd(b0, B[#v6]);
+        w = if b0 < B[#p2] { 1 } else if b0 < B[#p4] { 2 } else if b0 < B[#p8] { 4 } else { 8 };
+        if limit - off < w { (1, 0, 0, off) } else {
+            val = if w == 1 { v0 } else { shl(v0, (w - 1) * B[#s8]) + read_be(buf, off + 1, w - 1) };
+            (0, val, w, off + w)
+        }
+    }
+}
+
+local has_seen_id(seen: [int], target: int) -> bool = loop i {
+    initial .found = false;
+    while !found && i < seen.len;
+    found' = seen[i] == target;
+}.found;
+
+/// Returns the minimum RFC 9000/9114 wire width (`1`, `2`, `4`, or `8` bytes) required for [val].
+h3_varint_len(val: int) -> int | H3CodecErr = if !is_valid_vi(val) { #varintOverflow } else { vi_width(val) };
+
+/// Encodes [val] (`0..=2^62 - 1`) in canonical minimal-width RFC 9000/9114 varint format.
+h3_encode_varint(val: int) -> Bytes | H3CodecErr = if !is_valid_vi(val) { #varintOverflow } else {
+    enc_vi(val)
+};
+
+/// Encodes [val] using an explicit RFC 9000/9114 wire [width] (`1`, `2`, `4`, or `8` bytes).
+h3_encode_varint_width(val: int, width: int) -> Bytes | H3CodecErr {
+    if width != 1 && width != 2 && width != 4 && width != 8 { #invalidWidth } else if val < 0 {
+        #varintOverflow
+    } else {
+        cap = if width == 1 { H3_VARINT_MAX_1 } else if width == 2 { H3_VARINT_MAX_2 } else if width == 4 {
+            H3_VARINT_MAX_4
+        } else { H3_VARINT_MAX };
+        if val > cap { #varintOverflow } else { enc_vi_w(val, width) }
+    }
+}
+
+/// Decodes one RFC 9000/9114 variable-length integer at byte offset [off] in [buf].
+h3_decode_varint(buf: Bytes, off: int) -> DecodedH3Varint | H3CodecErr {
+    (ec, val, w, nxt) = dec_vi_bounded(buf, off, buf.len);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else {
+        DecodedH3Varint(value: val, width: w, next_off: nxt, is_canonical: w == vi_width(val))
+    }
+}
+
+/// Decodes a varint at [off] in [buf], failing closed with `#nonCanonicalVarint` if overlong.
+h3_decode_varint_canonical(buf: Bytes, off: int) -> DecodedH3Varint | H3CodecErr = match h3_decode_varint(
+    buf,
+    off,
+) {
+    (err is H3CodecErr) -> err,
+    d -> if d.is_canonical { d } else { #nonCanonicalVarint },
+};
+
+/// Returns `true` iff [frame_type] is an HTTP/2 frame type reserved by RFC 9114 §7.2.8 (`0x02`, `0x06`,
+/// `0x08`, `0x09`).
+h3_is_reserved_frame_type(frame_type: int) -> bool = frame_type == 0x02
+    || frame_type == 0x06
+    || frame_type == 0x08
+    || frame_type == 0x09;
+
+/// Returns `true` iff [setting_id] is an HTTP/2 setting identifier reserved by RFC 9114 §7.2.4.1 (`0x02`,
+/// `0x03`, `0x04`, `0x05`).
+h3_is_reserved_setting(setting_id: int) -> bool = setting_id >= 0x02 && setting_id <= 0x05;
+
+/// Returns `true` iff [id] matches the RFC 9114 §7.2.8 / §7.2.4.1 GREASE pattern `0x1F * N + 0x21`.
+h3_is_grease_id(id: int) -> bool = id >= 0x21 && id <= H3_VARINT_MAX && (id - 0x21) mod 0x1F == 0;
+
+/// Constructs an [H3Setting] pair `(id, value)`.
+h3_setting(id: int, value: int) -> H3Setting = H3Setting(id:, value:);
+
+/// Constructs a `DATA` [H3Frame] carrying [payload].
+h3_data_frame(payload: Bytes) -> H3Frame = #data(H3DataFrame(payload:));
+
+/// Constructs a `HEADERS` [H3Frame] carrying QPACK [field_section].
+h3_headers_frame(field_section: Bytes) -> H3Frame = #headers(H3HeadersFrame(field_section:));
+
+/// Constructs a `SETTINGS` [H3Frame] carrying [settings].
+h3_settings_frame(settings: [H3Setting]) -> H3Frame = #settings(H3SettingsFrame(settings:));
+
+/// Constructs a `GOAWAY` [H3Frame] carrying stream or push [id].
+h3_goaway_frame(id: int) -> H3Frame = #goaway(H3GoawayFrame(id:));
+
+/// Constructs a `MAX_PUSH_ID` [H3Frame] carrying [push_id].
+h3_max_push_id_frame(push_id: int) -> H3Frame = #maxPushId(H3MaxPushIdFrame(push_id:));
+
+/// Returns the RFC 9114 wire frame type identifier for [frame].
+h3_frame_type_id(frame: H3Frame) -> int = match frame {
+    #data(_) -> H3_FRAME_TYPE[#data],
+    #headers(_) -> H3_FRAME_TYPE[#headers],
+    #settings(_) -> H3_FRAME_TYPE[#settings],
+    #goaway(_) -> H3_FRAME_TYPE[#goaway],
+    #maxPushId(_) -> H3_FRAME_TYPE[#maxPushId],
+};
+
+/// Validates RFC 9114 §7.2.4 `SETTINGS` entries (varint bounds, no reserved H2 IDs, no duplicates).
+h3_validate_settings(settings: [H3Setting]) -> bool | H3CodecErr {
+    st = loop i {
+        initial .seen: [int] = [];
+        initial .ec = 0;
+        while ec == 0 && i < settings.len;
+        s = settings[i];
+        if !is_valid_vi(s.id) || !is_valid_vi(s.value) {
+            ec' = 1;
+        } else if h3_is_reserved_setting(s.id) {
+            ec' = 2;
+        } else if has_seen_id(seen, s.id) {
+            ec' = 3;
+        } else {
+            seen*.push(s.id);
+        }
+    };
+    if st.ec == 1 { #varintOverflow } else if st.ec == 2 { #reservedSetting } else if st.ec == 3 {
+        #duplicateSetting
+    } else { true }
+}
+
+/// Validates any [H3Frame] against RFC 9114 §7.2 varint bounds and setting constraints.
+h3_validate_frame(frame: H3Frame) -> bool | H3CodecErr = match frame {
+    #data(d) -> if is_valid_vi(d.payload.len) { true } else { #varintOverflow },
+    #headers(h) -> if is_valid_vi(h.field_section.len) { true } else { #varintOverflow },
+    #settings(s) -> h3_validate_settings(s.settings),
+    #goaway(g) -> if is_valid_vi(g.id) { true } else { #varintOverflow },
+    #maxPushId(m) -> if is_valid_vi(m.push_id) { true } else { #varintOverflow },
+};
+
+local wrap_frame(ft: int, payload: Bytes) -> Bytes | H3CodecErr {
+    plen = payload.len;
+    if !is_valid_vi(ft) || !is_valid_vi(plen) { #varintOverflow } else {
+        hdr = join_bytes([enc_vi(ft), enc_vi(plen)]);
+        if plen == 0 { hdr } else { hdr ++ payload }
+    }
+}
+
+local encode_settings_payload(settings: [H3Setting]) -> Bytes | H3CodecErr = match h3_validate_settings(
+    settings,
+) {
+    (err is H3CodecErr) -> err,
+    _ok -> {
+        chunks = loop i {
+            initial .acc: [Bytes] = [];
+            while i < settings.len;
+            s = settings[i];
+            acc*.push(enc_vi(s.id));
+            acc*.push(enc_vi(s.value));
+        }.acc;
+        join_bytes(chunks)
+    },
+};
+
+/// Encodes one RFC 9114 HTTP/3 [frame] (`Type` varint + `Length` varint + payload) with fail-closed
+/// validation.
+h3_encode_frame(frame: H3Frame) -> Bytes | H3CodecErr = match frame {
+    #data(d) -> wrap_frame(H3_FRAME_TYPE[#data], d.payload),
+    #headers(h) -> wrap_frame(H3_FRAME_TYPE[#headers], h.field_section),
+    #settings(s) -> match encode_settings_payload(s.settings) {
+        (err is H3CodecErr) -> err,
+        payload -> wrap_frame(H3_FRAME_TYPE[#settings], payload),
+    },
+    #goaway(g) -> if !is_valid_vi(g.id) { #varintOverflow } else {
+        wrap_frame(H3_FRAME_TYPE[#goaway], enc_vi(g.id))
+    },
+    #maxPushId(m) -> if !is_valid_vi(m.push_id) { #varintOverflow } else {
+        wrap_frame(H3_FRAME_TYPE[#maxPushId], enc_vi(m.push_id))
+    },
+};
+
+/// Decodes an RFC 9114 §7.1 frame header (`Type`, `Length`) at byte offset [off] in [buf], verifying that
+/// all [payload_len] payload bytes are present within [buf].
+h3_decode_frame_header(buf: Bytes, off: int) -> H3FrameHeader | H3CodecErr {
+    (e1, ft, _w1, o1) = dec_vi_bounded(buf, off, buf.len);
+    if e1 == 2 { #invalidOffset } else if e1 == 1 { #truncated } else {
+        (e2, flen, _w2, o2) = dec_vi_bounded(buf, o1, buf.len);
+        if e2 != 0 { #truncated } else if flen > buf.len - o2 { #truncated } else {
+            H3FrameHeader(frame_type: ft, payload_len: flen, payload_off: o2, next_off: o2 + flen)
+        }
+    }
+}
+
+local decode_settings_body(buf: Bytes, start: int, end: int) -> H3Frame | H3CodecErr {
+    st = loop _s {
+        initial .cur = start;
+        initial .out: [H3Setting] = [];
+        initial .seen: [int] = [];
+        initial .ec = 0;
+        while ec == 0 && cur < end;
+        (e1, sid, _w1, o1) = dec_vi_bounded(buf, cur, end);
+        if e1 != 0 {
+            ec' = 1;
+        } else {
+            (e2, sval, _w2, o2) = dec_vi_bounded(buf, o1, end);
+            if e2 != 0 {
+                ec' = 1;
+            } else if h3_is_reserved_setting(sid) {
+                ec' = 2;
+            } else if has_seen_id(seen, sid) {
+                ec' = 3;
+            } else {
+                seen*.push(sid);
+                out*.push(H3Setting(id: sid, value: sval));
+                cur' = o2;
+            }
+        }
+    };
+    if st.ec == 1 { #truncated } else if st.ec == 2 { #reservedSetting } else if st.ec == 3 {
+        #duplicateSetting
+    } else { #settings(H3SettingsFrame(settings: st.out)) }
+}
+
+local decode_single_varint_body(buf: Bytes, start: int, end: int) -> int | H3CodecErr {
+    (ec, val, _w, nxt) = dec_vi_bounded(buf, start, end);
+    if ec != 0 { #truncated } else if nxt != end { #invalidPayload } else { val }
+}
+
+/// Decodes one RFC 9114 HTTP/3 frame starting at byte offset [off] in [buf], failing closed on reserved
+/// HTTP/2 frame types, unknown frame types, reserved/duplicate settings, and malformed payloads.
+h3_decode_frame_at(buf: Bytes, off: int) -> DecodedH3Frame | H3CodecErr = match h3_decode_frame_header(
+    buf,
+    off,
+) {
+    (err is H3CodecErr) -> err,
+    hdr -> {
+        ft = hdr.frame_type;
+        p0 = hdr.payload_off;
+        p1 = hdr.next_off;
+        if ft == H3_FRAME_TYPE[#data] {
+            pl = if hdr.payload_len == 0 { Bytes() } else { buf.slice(p0, p1) };
+            DecodedH3Frame(frame: #data(H3DataFrame(payload: pl)), next_off: p1)
+        } else if ft == H3_FRAME_TYPE[#headers] {
+            fs = if hdr.payload_len == 0 { Bytes() } else { buf.slice(p0, p1) };
+            DecodedH3Frame(frame: #headers(H3HeadersFrame(field_section: fs)), next_off: p1)
+        } else if ft == H3_FRAME_TYPE[#settings] {
+            match decode_settings_body(buf, p0, p1) {
+                (err is H3CodecErr) -> err,
+                fr -> DecodedH3Frame(frame: fr, next_off: p1),
+            }
+        } else if ft == H3_FRAME_TYPE[#goaway] {
+            match decode_single_varint_body(buf, p0, p1) {
+                (err is H3CodecErr) -> err,
+                gid -> DecodedH3Frame(frame: #goaway(H3GoawayFrame(id: gid)), next_off: p1),
+            }
+        } else if ft == H3_FRAME_TYPE[#maxPushId] {
+            match decode_single_varint_body(buf, p0, p1) {
+                (err is H3CodecErr) -> err,
+                pid -> DecodedH3Frame(frame: #maxPushId(H3MaxPushIdFrame(push_id: pid)), next_off: p1),
+            }
+        } else if h3_is_reserved_frame_type(ft) { #reservedFrameType } else { #unknownFrameType }
+    },
+};
+
+/// Decodes exactly one RFC 9114 HTTP/3 frame from [buf], failing closed with `#trailingBytes` if unread bytes
+/// remain.
+h3_decode_frame_exact(buf: Bytes) -> H3Frame | H3CodecErr = match h3_decode_frame_at(buf, 0) {
+    (err is H3CodecErr) -> err,
+    dec -> if dec.next_off != buf.len { #trailingBytes } else { dec.frame },
+};
+
+/// Encodes a sequence of RFC 9114 HTTP/3 [frames] into one contiguous wire byte buffer.
+h3_encode_frames(frames: [H3Frame]) -> Bytes | H3CodecErr {
+    st = loop i {
+        initial .chunks: [Bytes] = [];
+        initial .has_err = false;
+        initial .err: H3CodecErr = #invalidPayload;
+        while !has_err && i < frames.len;
+        match h3_encode_frame(frames[i]) {
+            (e is H3CodecErr) -> {
+                has_err' = true;
+                err' = e;
+            },
+            b -> {
+                chunks*.push(b);
+            },
+        }
+    };
+    if st.has_err { st.err } else { join_bytes(st.chunks) }
+}
+
+/// Decodes a complete stream of concatenated RFC 9114 HTTP/3 frames from [buf].
+h3_decode_frames(buf: Bytes) -> [H3Frame] | H3CodecErr {
+    st = loop _s {
+        initial .off = 0;
+        initial .out: [H3Frame] = [];
+        initial .has_err = false;
+        initial .err: H3CodecErr = #truncated;
+        while !has_err && off < buf.len;
+        match h3_decode_frame_at(buf, off) {
+            (e is H3CodecErr) -> {
+                has_err' = true;
+                err' = e;
+            },
+            dec -> {
+                out*.push(dec.frame);
+                off' = dec.next_off;
+            },
+        }
+    };
+    if st.has_err { st.err } else { st.out }
+}
