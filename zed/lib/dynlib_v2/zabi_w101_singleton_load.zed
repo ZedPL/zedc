@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) idempotent singleton `dlopen` state machine (`w101_08`): once-init, concurrent
+//! load dedup, split refcounting, fail-closed rollback, and reverse-dependency unload.
+
+PortCaps = [];
+
+/// Lifecycle state of a singleton dynamic library slot.
+type SingletonState = #unloaded | #initializing | #loaded | #unloading | #failed;
+
+/// Action returned by [sl_begin_load] and [sl_dlopen].
+type LoadAction = #ownerMustInit | #coalescedWaiter | #hitLoaded;
+
+/// Fail-closed error atoms for singleton `dlopen`, `dlclose`, and invariant checks.
+type SingletonErr = #errBadArg
+    | #errBadAbi
+    | #errDuplicateSpec
+    | #errLimitExceeded
+    | #errUnknownLib
+    | #errMissingDep
+    | #errCyclicDep
+    | #errUnknownHandle
+    | #errInvalidState
+    | #errWrongInitOwner
+    | #errReentrantInit
+    | #errDuplicateWaiter
+    | #errInitPoisoned
+    | #errInitInProgress
+    | #errRefUnderflow
+    | #errInvariantViolation;
+
+/// Catalog descriptor for a singleton loadable library and its direct dependencies.
+struct SingletonLibSpec {
+    lib_id: Utf8String,
+    abi_maj: int,
+    abi_min: int,
+    deps: [Utf8String],
+    fail_init: bool,
+    pinned: bool,
+}
+
+/// Live or historical singleton slot tracked by [SingletonLoadMgr].
+struct SingletonEntry {
+    handle_id: int,
+    lib_id: Utf8String,
+    state: SingletonState,
+    ext_refs: int,
+    dep_refs: int,
+    init_count: int,
+    fini_count: int,
+    owner_tid: int,
+    init_seq: int,
+    waiters: [int],
+    deps: [int],
+    pinned: bool,
+}
+
+/// Pure immutable manager for idempotent singleton `dlopen` and reverse-dependency unload.
+struct SingletonLoadMgr {
+    abi_maj: int,
+    abi_min: int,
+    catalog: [SingletonLibSpec],
+    entries: [SingletonEntry],
+    next_hid: int,
+    next_seq: int,
+    loaded_hits: int,
+    inflight_hits: int,
+    unload_log: [Utf8String],
+}
+
+/// Outcome of [sl_begin_load], [sl_complete_init], or [sl_dlopen].
+struct LoadOut { mgr: SingletonLoadMgr, hid: int, act: LoadAction, state: SingletonState, woken: int }
+
+/// Outcome of [sl_dlclose] or [sl_shutdown_all].
+struct DlcloseOut { mgr: SingletonLoadMgr, unloaded: [Utf8String], rem_refs: int }
+
+local struct RetainOut { ents: [SingletonEntry], handles: [int] }
+
+local struct DfsFrame { id: Utf8String, ph: int }
+
+local MAX_CATALOG = 128;
+
+local MAX_DEPS = 32;
+
+local MAX_WAITERS = 64;
+
+/// Returns `true` iff transitioning from `from` to `to` is legal in the singleton lifecycle.
+sl_can_transition(from: SingletonState, to: SingletonState) -> bool = match from {
+    #unloaded -> to == #initializing,
+    #initializing -> to == #loaded || to == #failed,
+    #loaded -> to == #unloading,
+    #unloading -> to == #unloaded,
+    #failed -> false,
+};
+
+local find_spec(c: [SingletonLibSpec], id: Utf8String) -> int = loop i {
+    initial .k = -1;
+    while i < c.len && k == -1;
+    k' = if c[i].lib_id == id { i } else { k };
+}.k;
+
+local find_id(es: [SingletonEntry], id: Utf8String) -> int = loop i {
+    initial .k = -1;
+    while i < es.len && k == -1;
+    k' = if es[i].lib_id == id { i } else { k };
+}.k;
+
+local find_hid(es: [SingletonEntry], h: int) -> int = loop i {
+    initial .k = -1;
+    while i < es.len && k == -1;
+    k' = if es[i].handle_id == h { i } else { k };
+}.k;
+
+local has_str(xs: [Utf8String], t: Utf8String) -> bool = loop i {
+    initial .f = false;
+    while i < xs.len && !f;
+    f' = xs[i] == t;
+}.f;
+
+local has_int(xs: [int], t: int) -> bool = loop i {
+    initial .f = false;
+    while i < xs.len && !f;
+    f' = xs[i] == t;
+}.f;
+
+local lo(m: SingletonLoadMgr, h: int, a: LoadAction, s: SingletonState, w: int) -> #ok(LoadOut)
+    | #err(SingletonErr) = #ok(LoadOut(mgr: m, hid: h, act: a, state: s, woken: w));
+
+local mk_ent(
+    h: int,
+    id: Utf8String,
+    st: SingletonState,
+    dh: [int],
+    pin: bool,
+) -> SingletonEntry = SingletonEntry(
+    handle_id: h,
+    lib_id: id,
+    state: st,
+    ext_refs: 0,
+    dep_refs: 0,
+    init_count: 0,
+    fini_count: 0,
+    owner_tid: 0,
+    init_seq: 0,
+    waiters: [],
+    deps: dh,
+    pinned: pin,
+);
+
+/// Creates an empty [SingletonLoadMgr] enforcing `(abi_maj, 0..=abi_min)`.
+sl_mgr_new(abi_maj: int, abi_min: int) -> #ok(SingletonLoadMgr) | #err(SingletonErr) = if abi_maj <= 0
+    || abi_min < 0 { #err(#errBadAbi) } else {
+    #ok(
+        SingletonLoadMgr(
+            abi_maj:,
+            abi_min:,
+            catalog: [],
+            entries: [],
+            next_hid: 1,
+            next_seq: 1,
+            loaded_hits: 0,
+            inflight_hits: 0,
+            unload_log: [],
+        ),
+    )
+};
+
+/// Registers a library specification in `mgr.catalog` with fail-closed ABI and dependency checks.
+sl_register_spec(mgr: SingletonLoadMgr, spec: SingletonLibSpec) -> #ok(SingletonLoadMgr)
+    | #err(SingletonErr) {
+    if spec.lib_id.byte_len == 0 { #err(#errBadArg) } else if spec.abi_maj != mgr.abi_maj
+        || spec.abi_min < 0
+        || spec.abi_min > mgr.abi_min { #err(#errBadAbi) } else if mgr.catalog.len >= MAX_CATALOG
+        || spec.deps.len > MAX_DEPS { #err(#errLimitExceeded) } else if find_spec(mgr.catalog, spec.lib_id)
+        != -1 { #err(#errDuplicateSpec) } else {
+        ok = loop i {
+            initial .seen: [Utf8String] = [];
+            initial .g = true;
+            while i < spec.deps.len && g;
+            d = spec.deps[i];
+            g' = d.byte_len > 0 && d != spec.lib_id && !has_str(seen, d);
+            seen' = seen.push(d);
+        }.g;
+        if !ok { #err(#errBadArg) } else { #ok(mgr with { catalog = mgr.catalog.push(spec) }) }
+    }
+}
+
+/// Looks up a singleton slot by `lib_id`.
+sl_find_entry_by_id(mgr: SingletonLoadMgr, lib_id: Utf8String) -> #some(SingletonEntry) | #none {
+    k = find_id(mgr.entries, lib_id);
+    if k == -1 { #none } else { #some(mgr.entries[k]) }
+}
+
+/// Looks up a singleton slot by `handle_id`.
+sl_find_entry_by_handle(mgr: SingletonLoadMgr, handle_id: int) -> #some(SingletonEntry) | #none {
+    k = find_hid(mgr.entries, handle_id);
+    if k == -1 { #none } else { #some(mgr.entries[k]) }
+}
+
+local collect_deps_topo(cat: [SingletonLibSpec], root: Utf8String) -> #ok([Utf8String]) | #err(SingletonErr) {
+    lp = loop step {
+        initial .st: [DfsFrame] = [DfsFrame(id: root, ph: 0)];
+        initial .vis: [Utf8String] = [];
+        initial .done: [Utf8String] = [];
+        initial .ord: [Utf8String] = [];
+        initial .res: #ok(bool) | #err(SingletonErr) = #ok(true);
+        while st.len > 0 && res == #ok(true);
+        top = st.len - 1;
+        fr = st[top];
+        rem = for k in 0..<top { st[k] };
+        if fr.ph == 1 {
+            st' = rem;
+            vis' = for q in 0..<vis.len - 1 { vis[q] };
+            done' = if has_str(done, fr.id) { done } else { done.push(fr.id) };
+            ord' = if fr.id == root || has_str(ord, fr.id) { ord } else { ord.push(fr.id) };
+        } else if has_str(done, fr.id) {
+            st' = rem;
+        } else if has_str(vis, fr.id) {
+            res' = #err(#errCyclicDep);
+        } else {
+            si = find_spec(cat, fr.id);
+            if si == -1 {
+                res' = #err(#errMissingDep);
+            } else {
+                ds = cat[si].deps;
+                st' = loop j {
+                    initial .a = rem.push(DfsFrame(id: fr.id, ph: 1));
+                    while j < ds.len;
+                    a' = a.push(DfsFrame(id: ds[ds.len - 1 - j], ph: 0));
+                }.a;
+                vis' = vis.push(fr.id);
+            }
+        }
+    };
+    match lp.res { #ok(_) -> #ok(lp.ord), #err(e) -> #err(e) }
+}
+
+local retain_deps(es: [SingletonEntry], ds: [Utf8String]) -> RetainOut {
+    lp = loop i {
+        initial .cur = es;
+        initial .hs: [int] = [];
+        while i < ds.len;
+        k = find_id(cur, ds[i]);
+        cur' = cur.set(k, cur[k] with { dep_refs = cur[k].dep_refs + 1 });
+        hs' = hs.push(cur[k].handle_id);
+    };
+    RetainOut(ents: lp.cur, handles: lp.hs)
+}
+
+local release_deps(es: [SingletonEntry], hs: [int]) -> [SingletonEntry] = loop i {
+    initial .cur = es;
+    while i < hs.len;
+    k = find_hid(cur, hs[i]);
+    if k != -1 {
+        d = if cur[k].dep_refs > 0 { cur[k].dep_refs - 1 } else { 0 };
+        cur' = cur.set(k, cur[k] with { dep_refs = d });
+    }
+}.cur;
+
+local cascade_unload(m: SingletonLoadMgr) -> DlcloseOut {
+    lp = loop step {
+        initial .cur = m;
+        initial .done: [Utf8String] = [];
+        initial .keep = true;
+        while keep;
+        pk = loop i {
+            initial .bi = -1;
+            initial .bs = -1;
+            while i < cur.entries.len;
+            e = cur.entries[i];
+            if e.state == #loaded && e.ext_refs == 0 && e.dep_refs == 0 && !e.pinned && e.init_seq > bs {
+                bi' = i;
+                bs' = e.init_seq;
+            }
+        }.bi;
+        if pk == -1 {
+            keep' = false;
+        } else {
+            e = cur.entries[pk];
+            ue = e with { state = #unloaded, fini_count = e.fini_count + 1, deps = [], init_seq = 0 };
+            es2 = release_deps(cur.entries.set(pk, ue), e.deps);
+            cur' = cur with { entries = es2, unload_log = cur.unload_log.push(e.lib_id) };
+            done' = done.push(e.lib_id);
+        }
+    };
+    DlcloseOut(mgr: lp.cur, unloaded: lp.done, rem_refs: 0)
+}
+
+local begin_fresh(m: SingletonLoadMgr, sp: SingletonLibSpec, tid: int) -> #ok(LoadOut)
+    | #err(SingletonErr) = match collect_deps_topo(m.catalog, sp.lib_id) {
+    #err(e) -> #err(e),
+    #ok(ord) -> {
+        chk = loop i {
+            initial .r: #ok(bool) | #err(SingletonErr) = #ok(true);
+            while i < ord.len && r == #ok(true);
+            ei = find_id(m.entries, ord[i]);
+            si = find_spec(m.catalog, ord[i]);
+            wf = si != -1 && m.catalog[si].fail_init;
+            st = if ei != -1 { m.entries[ei].state } else { #unloaded };
+            r' = if st == #initializing || st == #unloading { #err(#errInitInProgress) } else if st == #failed
+                || st == #unloaded && wf { #err(#errInitPoisoned) } else { r };
+        }.r;
+        match chk {
+            #err(e) -> #err(e),
+            #ok(_) -> {
+                m1 = loop i {
+                    initial .cur = m;
+                    while i < ord.len;
+                    ei = find_id(cur.entries, ord[i]);
+                    if !(ei != -1 && cur.entries[ei].state == #loaded) {
+                        dsp = cur.catalog[find_spec(cur.catalog, ord[i])];
+                        ret = retain_deps(cur.entries, dsp.deps);
+                        h = cur.next_hid;
+                        s = cur.next_seq;
+                        ent = mk_ent(h, dsp.lib_id, #loaded, ret.handles, dsp.pinned) with {
+                            init_count = 1,
+                            init_seq = s,
+                        };
+                        es = if ei == -1 { ret.ents.push(ent) } else { ret.ents.set(ei, ent) };
+                        cur' = cur with { entries = es, next_hid = h + 1, next_seq = s + 1 };
+                    }
+                }.cur;
+                ret = retain_deps(m1.entries, sp.deps);
+                h = m1.next_hid;
+                e0 = mk_ent(h, sp.lib_id, #initializing, ret.handles, sp.pinned);
+                ent = e0 with { ext_refs = 1, owner_tid = tid };
+                ri = find_id(ret.ents, sp.lib_id);
+                es2 = if ri == -1 { ret.ents.push(ent) } else { ret.ents.set(ri, ent) };
+                m2 = m1 with { entries = es2, next_hid = h + 1 };
+                lo(m2, h, #ownerMustInit, #initializing, 0)
+            },
+        }
+    },
+};
+
+/// Starts or deduplicates a singleton `dlopen` for `lib_id` on thread `caller_tid`.
+sl_begin_load(mgr: SingletonLoadMgr, lib_id: Utf8String, caller_tid: int) -> #ok(LoadOut)
+    | #err(SingletonErr) {
+    if lib_id.byte_len == 0 || caller_tid <= 0 { #err(#errBadArg) } else {
+        si = find_spec(mgr.catalog, lib_id);
+        if si == -1 { #err(#errUnknownLib) } else {
+            sp = mgr.catalog[si];
+            ei = find_id(mgr.entries, lib_id);
+            if ei == -1 { begin_fresh(mgr, sp, caller_tid) } else {
+                e = mgr.entries[ei];
+                h = e.handle_id;
+                match e.state {
+                    #loaded -> {
+                        es = mgr.entries.set(ei, e with { ext_refs = e.ext_refs + 1 });
+                        m1 = mgr with { entries = es, loaded_hits = mgr.loaded_hits + 1 };
+                        lo(m1, h, #hitLoaded, #loaded, 0)
+                    },
+                    #initializing -> if e.owner_tid == caller_tid { #err(#errReentrantInit) } else if has_int(
+                        e.waiters,
+                        caller_tid,
+                    ) { #err(#errDuplicateWaiter) } else if e.waiters.len >= MAX_WAITERS {
+                        #err(#errLimitExceeded)
+                    } else {
+                        es = mgr.entries.set(ei, e with { waiters = e.waiters.push(caller_tid) });
+                        m1 = mgr with { entries = es, inflight_hits = mgr.inflight_hits + 1 };
+                        lo(m1, h, #coalescedWaiter, #initializing, 0)
+                    },
+                    #unloaded -> begin_fresh(mgr, sp, caller_tid),
+                    #unloading -> #err(#errInitInProgress),
+                    #failed -> #err(#errInitPoisoned),
+                }
+            }
+        }
+    }
+}
+
+/// Finalizes an in-flight `#initializing` singleton load, waking coalesced waiters or rolling back.
+sl_complete_init(mgr: SingletonLoadMgr, handle_id: int, caller_tid: int, init_ok: bool) -> #ok(LoadOut)
+    | #err(SingletonErr) {
+    k = find_hid(mgr.entries, handle_id);
+    if caller_tid <= 0 { #err(#errBadArg) } else if k == -1 { #err(#errUnknownHandle) } else {
+        e = mgr.entries[k];
+        if e.state != #initializing { #err(#errInvalidState) } else if e.owner_tid != caller_tid {
+            #err(#errWrongInitOwner)
+        } else {
+            w = e.waiters.len;
+            if init_ok {
+                s = mgr.next_seq;
+                e0 = mk_ent(e.handle_id, e.lib_id, #loaded, e.deps, e.pinned);
+                e1 = e0 with { ext_refs = e.ext_refs + w, init_count = 1, init_seq = s };
+                m1 = mgr with { entries = mgr.entries.set(k, e1), next_seq = s + 1 };
+                lo(m1, handle_id, #ownerMustInit, #loaded, w)
+            } else {
+                e1 = mk_ent(e.handle_id, e.lib_id, #failed, [], e.pinned);
+                m1 = cascade_unload(mgr with { entries = release_deps(mgr.entries.set(k, e1), e.deps) }).mgr;
+                lo(m1, handle_id, #ownerMustInit, #failed, w)
+            }
+        }
+    }
+}
+
+/// Synchronous idempotent `dlopen` convenience wrapper over [sl_begin_load] and [sl_complete_init].
+sl_dlopen(mgr: SingletonLoadMgr, lib_id: Utf8String, caller_tid: int) -> #ok(LoadOut)
+    | #err(SingletonErr) = match sl_begin_load(mgr, lib_id, caller_tid) {
+    #err(e) -> #err(e),
+    #ok(bo) -> match bo.act {
+        #hitLoaded -> #ok(bo),
+        #coalescedWaiter -> #err(#errInitInProgress),
+        #ownerMustInit -> {
+            sp = bo.mgr.catalog[find_spec(bo.mgr.catalog, lib_id)];
+            match sl_complete_init(bo.mgr, bo.hid, caller_tid, !sp.fail_init) {
+                #err(e) -> #err(e),
+                #ok(co) -> if co.state == #failed { #err(#errInitPoisoned) } else { #ok(co) },
+            }
+        },
+    },
+};
+
+/// Decrements external refcount for `handle_id` and deterministically cascades reverse-dep unload at 0.
+sl_dlclose(mgr: SingletonLoadMgr, handle_id: int) -> #ok(DlcloseOut) | #err(SingletonErr) {
+    k = find_hid(mgr.entries, handle_id);
+    if k == -1 { #err(#errUnknownHandle) } else {
+        e = mgr.entries[k];
+        if e.state != #loaded { #err(#errInvalidState) } else if e.ext_refs <= 0 {
+            #err(#errRefUnderflow)
+        } else {
+            ne = e.ext_refs - 1;
+            rem = ne + e.dep_refs;
+            m1 = mgr with { entries = mgr.entries.set(k, e with { ext_refs = ne }) };
+            #ok(
+                if rem == 0 && !e.pinned { cascade_unload(m1) } else {
+                    DlcloseOut(mgr: m1, unloaded: [], rem_refs: rem)
+                },
+            )
+        }
+    }
+}
+
+/// Drops all external refs and executes deterministic reverse-dependency unload across all loaded slots.
+sl_shutdown_all(mgr: SingletonLoadMgr, force_unpin: bool) -> #ok(DlcloseOut) | #err(SingletonErr) {
+    busy = loop i {
+        initial .b = false;
+        while i < mgr.entries.len && !b;
+        b' = mgr.entries[i].state == #initializing || mgr.entries[i].state == #unloading;
+    }.b;
+    if busy { #err(#errInitInProgress) } else {
+        cl = for i in 0..<mgr.entries.len {
+            e = mgr.entries[i];
+            if e.state == #loaded { e with { ext_refs = 0, pinned = !force_unpin && e.pinned } } else { e }
+        };
+        cas = cascade_unload(mgr with { entries = cl });
+        rem = loop i {
+            initial .c = 0;
+            while i < cas.mgr.entries.len;
+            c' = if cas.mgr.entries[i].state == #loaded { c + 1 } else { c };
+        }.c;
+        #ok(cas with { rem_refs = rem })
+    }
+}
+
+/// Audits all singleton uniqueness, once-init, dep-ordering, and refcount-conservation invariants.
+sl_audit_invariants(mgr: SingletonLoadMgr) -> #ok(bool) | #err(SingletonErr) {
+    es = mgr.entries;
+    ok = loop i {
+        initial .ok = true;
+        initial .sids: [Utf8String] = [];
+        initial .shids: [int] = [];
+        while i < es.len && ok;
+        e = es[i];
+        dup = has_str(sids, e.lib_id) || has_int(shids, e.handle_id);
+        act = loop j {
+            initial .c = 0;
+            while j < es.len;
+            lv = es[j].state == #loaded || es[j].state == #initializing;
+            c' = if lv && has_int(es[j].deps, e.handle_id) { c + 1 } else { c };
+        }.c;
+        dord = loop j {
+            initial .g = true;
+            while j < e.deps.len && g;
+            di = find_hid(es, e.deps[j]);
+            g' = di != -1 && es[di].state == #loaded && es[di].init_seq > 0 && es[di].init_seq < e.init_seq;
+        }.g;
+        z = e.ext_refs == 0 && e.dep_refs == 0 && e.waiters.len == 0 && e.deps.len == 0;
+        st_ok = match e.state {
+            #loaded -> e.init_count == 1
+                && e.fini_count == 0
+                && e.waiters.len == 0
+                && e.init_seq > 0
+                && (e.ext_refs + e.dep_refs > 0 || e.pinned)
+                && dord,
+            #initializing -> e.init_count == 0 && e.owner_tid > 0 && e.ext_refs == 1,
+            #unloaded -> z,
+            #failed -> z && e.init_count == 0,
+            #unloading -> false,
+        };
+        ok' = !dup && e.dep_refs == act && st_ok;
+        sids' = sids.push(e.lib_id);
+        shids' = shids.push(e.handle_id);
+    }.ok;
+    if ok { #ok(true) } else { #err(#errInvariantViolation) }
+}
