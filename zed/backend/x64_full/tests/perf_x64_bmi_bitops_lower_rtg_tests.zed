@@ -1,0 +1,427 @@
+//! Red-Then-Green strict zero-leak tests for `x64_bmi_bitops_lower` (`zed/backend/x64_full/tests/`).
+//!
+//! Pure module (`PortCaps = []`). Verifies:
+//! 1. Exact x86-64 machine-code bytes for 64-bit `rol r64, imm8/cl` (`48 C1 C0+r imm` / `48 D3 C0+r`),
+//!    `ror r64, imm8/cl` (`48 C1 C8+r imm` / `48 D3 C8+r`), `popcnt` (`F3 48 0F B8`), `tzcnt`/`bsf`
+//!    (`F3 48 0F BC` / `48 0F BC`), `lzcnt`/`bsr` (`F3 48 0F BD` / `48 0F BD`), and `blsr` (`x & (x - 1)` ->
+//!    `C4 E2 F8 F3 C8+r`), including extended `r8..r15` REX/VEX encoding and round-trip decode parity.
+//! 2. Low-ZIR SSA pattern matching and end-to-end lowering for bitboard, SHA-512, and bitset idioms.
+//! 3. Constant-time `@cryptosafe` policy: zero data-dependent branches, SHA-512 `rol`/`ror` imm allowed,
+//!    non-DOIT `popcnt`/`tzcnt`/`lzcnt`/`blsr` and secret-count `cl` rotates fail closed.
+//! 4. Five negative controls: baseline ISA rejection, arithmetic `sar` rotate rejection, mismatched shift
+//!    complement / operand rejection, invalid register / immediate rejection, and `@cryptosafe` rejection.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import ir.{IR, IrFunc, TY};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import x64_bmi_bitops_lower.{
+    BITOP_BLSR,
+    BITOP_BSF,
+    BITOP_BSR,
+    BITOP_LZCNT,
+    BITOP_NONE,
+    BITOP_POPCNT,
+    BITOP_ROL_CL,
+    BITOP_ROL_IMM,
+    BITOP_ROR_CL,
+    BITOP_ROR_IMM,
+    BITOP_TZCNT,
+    x64_bitop_is_cryptosafe,
+    x64_code_is_branchless,
+    x64_decode_bitop_at,
+    x64_emit_blsr64,
+    x64_emit_bsf64,
+    x64_emit_bsr64,
+    x64_emit_lzcnt64,
+    x64_emit_popcnt64,
+    x64_emit_rol64_cl,
+    x64_emit_rol64_imm,
+    x64_emit_ror64_cl,
+    x64_emit_ror64_imm,
+    x64_emit_tzcnt64,
+    x64_lower_bitop_match,
+    x64_match_bitop_at,
+    x64_scan_and_lower_bitops,
+};
+
+local REG_RAX = 0;
+
+local REG_RCX = 1;
+
+local REG_RDX = 2;
+
+local REG_RBX = 3;
+
+local REG_RSI = 6;
+
+local REG_RDI = 7;
+
+local REG_R8 = 8;
+
+local REG_R9 = 9;
+
+local REG_R10 = 10;
+
+local REG_R15 = 15;
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local res_eq(r: [int] | #invalidInst, want: [int]) -> bool = match r {
+    #invalidInst -> false,
+    bs -> bytes_eq(bs, want),
+};
+
+local is_invalid(r: [int] | #invalidInst) -> bool = match r { #invalidInst -> true, _ -> false };
+
+local is_not_lowered(r: [int] | #notLowered) -> bool = match r { #notLowered -> true, _ -> false };
+
+local mk_ir(
+    cs: bool,
+    hf: int,
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    secret: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: hf,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types: fill_ints(ops.len, TY[#i64]),
+    a0:,
+    a1:,
+    a2: fill_ints(ops.len, 0),
+    imm:,
+    secret:,
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds `(x << k1) | (x >>> k2)` (or `sar` when [use_sar] is `true`, or `ror` order when [ror_order]).
+local mk_rot_imm_fn(
+    k1: int,
+    k2: int,
+    ror_order: bool,
+    use_sar: bool,
+    mismatch_src: bool,
+    cs: bool,
+    hf: int,
+) -> IrFunc {
+    rshift_op = if use_sar then IR[#sar] else IR[#shr];
+    op_a = if ror_order then rshift_op else IR[#shl];
+    op_b = if ror_order then IR[#shl] else rshift_op;
+    src_b = if mismatch_src then 1 else 0;
+    mk_ir(
+        cs,
+        hf,
+        [IR[#param], IR[#param], IR[#const_i64], op_a, IR[#const_i64], op_b, IR[#or], IR[#ret]],
+        [0, 1, 0, 0, 0, src_b, 3, 6],
+        [0, 0, 0, 2, 0, 4, 5, 0],
+        [0, 0, k1, 0, k2, 0, 0, 0],
+        fill_ints(8, 0),
+    )
+}
+
+/// Builds `(x << n) | (x >>> (64 - n))` (or `ror` order when [ror_order]) with optional secret count.
+local mk_rot_var_fn(ror_order: bool, cnt_secret: bool, cs: bool, hf: int) -> IrFunc {
+    op_a = if ror_order then IR[#shr] else IR[#shl];
+    op_b = if ror_order then IR[#shl] else IR[#shr];
+    sec = [0, if cnt_secret then 1 else 0, 0, 0, 0, 0, 0, 0];
+    mk_ir(
+        cs,
+        hf,
+        [IR[#param], IR[#param], IR[#const_i64], IR[#sub], op_a, op_b, IR[#or], IR[#ret]],
+        [0, 1, 0, 2, 0, 0, 4, 6],
+        [0, 0, 0, 1, 1, 3, 5, 0],
+        [0, 0, 64, 0, 0, 0, 0, 0],
+        sec,
+    )
+}
+
+/// Builds `x & (x - 1)` (or `x & (x + -1)` when [use_add_neg1] is `true`).
+local mk_blsr_fn(use_add_neg1: bool, cs: bool, hf: int) -> IrFunc {
+    dec_op = if use_add_neg1 then IR[#add] else IR[#sub];
+    dec_imm = if use_add_neg1 then -1 else 1;
+    mk_ir(
+        cs,
+        hf,
+        [IR[#param], IR[#const_i64], dec_op, IR[#and], IR[#ret]],
+        [0, 0, 0, 0, 3],
+        [0, 0, 1, 2, 0],
+        [0, dec_imm, 0, 0, 0],
+        fill_ints(5, 0),
+    )
+}
+
+/// Builds single-instruction `IR[#popcnt]`, `IR[#tzcnt]`, or `IR[#lzcnt]`.
+local mk_unary_bitop_fn(op: int, cs: bool, hf: int) -> IrFunc = mk_ir(
+    cs,
+    hf,
+    [IR[#param], op, IR[#ret]],
+    [0, 0, 1],
+    [0, 0, 0],
+    [0, 0, 0],
+    fill_ints(3, 0),
+);
+
+/// Test 1: Exact x86-64 machine-code bytes for `rol`/`ror` (imm8 & cl), `popcnt`, `tzcnt`/`bsf`,
+/// `lzcnt`/`bsr`, and `blsr`, including low (`rax..rdi`) and extended (`r8..r15`) registers + decode parity.
+local test_exact_machine_bytes() -> bool {
+    ok_rol_i = res_eq(x64_emit_rol64_imm([], REG_RAX, 7), [72, 193, 192, 7])
+        && res_eq(x64_emit_rol64_imm([], REG_RDI, 19), [72, 193, 199, 19])
+        && res_eq(x64_emit_rol64_imm([], REG_R8, 13), [73, 193, 192, 13])
+        && res_eq(x64_emit_rol64_imm([], REG_R15, 63), [73, 193, 199, 63]);
+
+    ok_rol_c = res_eq(x64_emit_rol64_cl([], REG_RAX), [72, 211, 192])
+        && res_eq(x64_emit_rol64_cl([], REG_RBX), [72, 211, 195])
+        && res_eq(x64_emit_rol64_cl([], REG_R10), [73, 211, 194]);
+
+    ok_ror_i = res_eq(x64_emit_ror64_imm([], REG_RAX, 28), [72, 193, 200, 28])
+        && res_eq(x64_emit_ror64_imm([], REG_RSI, 34), [72, 193, 206, 34])
+        && res_eq(x64_emit_ror64_imm([], REG_R9, 39), [73, 193, 201, 39]);
+
+    ok_ror_c = res_eq(x64_emit_ror64_cl([], REG_RAX), [72, 211, 200])
+        && res_eq(x64_emit_ror64_cl([], REG_RDI), [72, 211, 207])
+        && res_eq(x64_emit_ror64_cl([], REG_R15), [73, 211, 207]);
+
+    ok_pop = res_eq(x64_emit_popcnt64([], REG_RAX, REG_RDI), [243, 72, 15, 184, 199])
+        && res_eq(x64_emit_popcnt64([], REG_R8, REG_RDI), [243, 76, 15, 184, 199])
+        && res_eq(x64_emit_popcnt64([], REG_RAX, REG_R9), [243, 73, 15, 184, 193])
+        && res_eq(x64_emit_popcnt64([], REG_R10, REG_R15), [243, 77, 15, 184, 215]);
+
+    ok_tz = res_eq(x64_emit_tzcnt64([], REG_RAX, REG_RDI), [243, 72, 15, 188, 199])
+        && res_eq(x64_emit_tzcnt64([], REG_R9, REG_R10), [243, 77, 15, 188, 202])
+        && res_eq(x64_emit_bsf64([], REG_RAX, REG_RDI), [72, 15, 188, 199]);
+
+    ok_lz = res_eq(x64_emit_lzcnt64([], REG_RAX, REG_RDI), [243, 72, 15, 189, 199])
+        && res_eq(x64_emit_lzcnt64([], REG_R15, REG_R8), [243, 77, 15, 189, 248])
+        && res_eq(x64_emit_bsr64([], REG_RAX, REG_RDI), [72, 15, 189, 199]);
+
+    ok_blsr = res_eq(x64_emit_blsr64([], REG_RAX, REG_RAX), [196, 226, 248, 243, 200])
+        && res_eq(x64_emit_blsr64([], REG_RAX, REG_RDI), [196, 226, 248, 243, 207])
+        && res_eq(x64_emit_blsr64([], REG_RDI, REG_RDI), [196, 226, 192, 243, 207])
+        && res_eq(x64_emit_blsr64([], REG_R8, REG_R9), [196, 194, 184, 243, 201]);
+
+    (k1, d1, _, im1, n1) = x64_decode_bitop_at([72, 193, 192, 7], 0);
+    (k2, d2, _, _, n2) = x64_decode_bitop_at([72, 211, 207], 0);
+    (k3, d3, s3, _, n3) = x64_decode_bitop_at([243, 77, 15, 184, 215], 0);
+    (k4, d4, s4, _, n4) = x64_decode_bitop_at([196, 226, 248, 243, 207], 0);
+    (k5, d5, s5, _, n5) = x64_decode_bitop_at([72, 15, 188, 199], 0);
+    (k6, d6, s6, _, n6) = x64_decode_bitop_at([72, 15, 189, 199], 0);
+    ok_dec = k1 == BITOP_ROL_IMM
+        && d1 == REG_RAX
+        && im1 == 7
+        && n1 == 4
+        && k2 == BITOP_ROR_CL
+        && d2 == REG_RDI
+        && n2 == 3
+        && k3 == BITOP_POPCNT
+        && d3 == REG_R10
+        && s3 == REG_R15
+        && n3 == 5
+        && k4 == BITOP_BLSR
+        && d4 == REG_RAX
+        && s4 == REG_RDI
+        && n4 == 5
+        && k5 == BITOP_BSF
+        && d5 == REG_RAX
+        && s5 == REG_RDI
+        && n5 == 4
+        && k6 == BITOP_BSR
+        && d6 == REG_RAX
+        && s6 == REG_RDI
+        && n6 == 4;
+
+    ok_rol_i && ok_rol_c && ok_ror_i && ok_ror_c && ok_pop && ok_tz && ok_lz && ok_blsr && ok_dec
+}
+
+/// Test 2: Low-ZIR SSA pattern matching and end-to-end lowering (bitboards, SHA-512, bitsets).
+local test_ir_pattern_match_and_lower() -> bool {
+    f_rol = mk_rot_imm_fn(17, 47, false, false, false, false, TIER_V3_PLUS_MASK);
+    m_rol = x64_match_bitop_at(f_rol, 6);
+    (b_rol, c_rol) = x64_scan_and_lower_bitops(f_rol, REG_RAX, REG_RAX);
+
+    f_ror = mk_rot_imm_fn(28, 36, true, false, false, false, TIER_V3_PLUS_MASK);
+    m_ror = x64_match_bitop_at(f_ror, 6);
+    (b_ror, c_ror) = x64_scan_and_lower_bitops(f_ror, REG_RAX, REG_RDI);
+
+    f_rol_cl = mk_rot_var_fn(false, false, false, TIER_V3_PLUS_MASK);
+    m_rol_cl = x64_match_bitop_at(f_rol_cl, 6);
+    (b_rol_cl, c_rol_cl) = x64_scan_and_lower_bitops(f_rol_cl, REG_RAX, REG_RAX);
+
+    f_ror_cl = mk_rot_var_fn(true, false, false, TIER_V3_PLUS_MASK);
+    m_ror_cl = x64_match_bitop_at(f_ror_cl, 6);
+    (b_ror_cl, c_ror_cl) = x64_scan_and_lower_bitops(f_ror_cl, REG_RAX, REG_RAX);
+
+    f_pop = mk_unary_bitop_fn(IR[#popcnt], false, TIER_V3_PLUS_MASK);
+    (b_pop, c_pop) = x64_scan_and_lower_bitops(f_pop, REG_RAX, REG_RDI);
+
+    f_tz = mk_unary_bitop_fn(IR[#tzcnt], false, TIER_V3_PLUS_MASK);
+    (b_tz, c_tz) = x64_scan_and_lower_bitops(f_tz, REG_RAX, REG_RDI);
+
+    f_lz = mk_unary_bitop_fn(IR[#lzcnt], false, TIER_V3_PLUS_MASK);
+    (b_lz, c_lz) = x64_scan_and_lower_bitops(f_lz, REG_RAX, REG_RDI);
+
+    f_blsr1 = mk_blsr_fn(false, false, TIER_V3_PLUS_MASK);
+    f_blsr2 = mk_blsr_fn(true, false, TIER_V3_PLUS_MASK);
+    (b_blsr1, c_blsr1) = x64_scan_and_lower_bitops(f_blsr1, REG_RAX, REG_RDI);
+    (b_blsr2, c_blsr2) = x64_scan_and_lower_bitops(f_blsr2, REG_RAX, REG_RDI);
+
+    ok_rot = m_rol.kind == BITOP_ROL_IMM
+        && m_rol.imm == 17
+        && c_rol == 1
+        && bytes_eq(b_rol, [72, 193, 192, 17])
+        && m_ror.kind == BITOP_ROR_IMM
+        && m_ror.imm == 28
+        && c_ror == 1
+        && bytes_eq(b_ror, [72, 137, 248, 72, 193, 200, 28])
+        && m_rol_cl.kind == BITOP_ROL_CL
+        && c_rol_cl == 1
+        && bytes_eq(b_rol_cl, [72, 211, 192])
+        && m_ror_cl.kind == BITOP_ROR_CL
+        && c_ror_cl == 1
+        && bytes_eq(b_ror_cl, [72, 211, 200]);
+
+    ok_bmi = c_pop == 1
+        && bytes_eq(b_pop, [243, 72, 15, 184, 199])
+        && c_tz == 1
+        && bytes_eq(b_tz, [243, 72, 15, 188, 199])
+        && c_lz == 1
+        && bytes_eq(b_lz, [243, 72, 15, 189, 199])
+        && c_blsr1 == 1
+        && bytes_eq(b_blsr1, [196, 226, 248, 243, 207])
+        && c_blsr2 == 1
+        && bytes_eq(b_blsr2, [196, 226, 248, 243, 207]);
+
+    ok_branchless = x64_code_is_branchless(b_rol)
+        && x64_code_is_branchless(b_ror)
+        && x64_code_is_branchless(b_rol_cl)
+        && x64_code_is_branchless(b_pop)
+        && x64_code_is_branchless(b_tz)
+        && x64_code_is_branchless(b_lz)
+        && x64_code_is_branchless(b_blsr1);
+
+    ok_rot && ok_bmi && ok_branchless
+}
+
+/// Test 3: Constant-time `@cryptosafe` safety (no data-dependent branches, SHA-512 immediate rotates allowed,
+/// non-DOIT `popcnt`/`tzcnt`/`lzcnt`/`blsr` and secret-count `cl` rotates fail closed).
+local test_cryptosafe_and_branchless() -> bool {
+    ok_policy = x64_bitop_is_cryptosafe(BITOP_ROL_IMM, false)
+        && x64_bitop_is_cryptosafe(BITOP_ROR_IMM, false)
+        && x64_bitop_is_cryptosafe(BITOP_ROL_CL, false)
+        && !x64_bitop_is_cryptosafe(BITOP_ROL_CL, true)
+        && !x64_bitop_is_cryptosafe(BITOP_ROR_CL, true)
+        && !x64_bitop_is_cryptosafe(BITOP_POPCNT, false)
+        && !x64_bitop_is_cryptosafe(BITOP_TZCNT, false)
+        && !x64_bitop_is_cryptosafe(BITOP_LZCNT, false)
+        && !x64_bitop_is_cryptosafe(BITOP_BLSR, false);
+
+    f_sha = mk_rot_imm_fn(28, 36, true, false, false, true, TIER_V3_PLUS_MASK);
+    (b_sha, c_sha) = x64_scan_and_lower_bitops(f_sha, REG_RAX, REG_RAX);
+    ok_sha = c_sha == 1 && bytes_eq(b_sha, [72, 193, 200, 28]) && x64_code_is_branchless(b_sha);
+
+    (_, c_cs_pop) = x64_scan_and_lower_bitops(
+        mk_unary_bitop_fn(IR[#popcnt], true, TIER_V3_PLUS_MASK),
+        REG_RAX,
+        REG_RDI,
+    );
+    (_, c_cs_tz) = x64_scan_and_lower_bitops(
+        mk_unary_bitop_fn(IR[#tzcnt], true, TIER_V3_PLUS_MASK),
+        REG_RAX,
+        REG_RDI,
+    );
+    (_, c_cs_lz) = x64_scan_and_lower_bitops(
+        mk_unary_bitop_fn(IR[#lzcnt], true, TIER_V3_PLUS_MASK),
+        REG_RAX,
+        REG_RDI,
+    );
+    (_, c_cs_blsr) = x64_scan_and_lower_bitops(mk_blsr_fn(false, true, TIER_V3_PLUS_MASK), REG_RAX, REG_RDI);
+    (_, c_cs_sec_cl) = x64_scan_and_lower_bitops(
+        mk_rot_var_fn(false, true, true, TIER_V3_PLUS_MASK),
+        REG_RAX,
+        REG_RAX,
+    );
+
+    ok_jcc_rej = !x64_code_is_branchless([116, 4])
+        && !x64_code_is_branchless([15, 132, 0, 0, 0, 0])
+        && !x64_code_is_branchless([235, 2]);
+
+    ok_policy
+        && ok_sha
+        && c_cs_pop == 0
+        && c_cs_tz == 0
+        && c_cs_lz == 0
+        && c_cs_blsr == 0
+        && c_cs_sec_cl == 0
+        && ok_jcc_rej
+}
+
+/// Test 4: Five strict negative controls (baseline ISA, arithmetic `sar` rotate, mismatched complement/src,
+/// invalid register/immediate bounds, and `rcx` destination collision on `cl` rotates).
+local test_negative_controls() -> bool {
+    (_, n_pop) = x64_scan_and_lower_bitops(
+        mk_unary_bitop_fn(IR[#popcnt], false, TIER_BASELINE_MASK),
+        REG_RAX,
+        REG_RDI,
+    );
+    (_, n_tz) = x64_scan_and_lower_bitops(
+        mk_unary_bitop_fn(IR[#tzcnt], false, TIER_BASELINE_MASK),
+        REG_RAX,
+        REG_RDI,
+    );
+    (_, n_lz) = x64_scan_and_lower_bitops(
+        mk_unary_bitop_fn(IR[#lzcnt], false, TIER_BASELINE_MASK),
+        REG_RAX,
+        REG_RDI,
+    );
+    (_, n_blsr) = x64_scan_and_lower_bitops(mk_blsr_fn(false, false, TIER_BASELINE_MASK), REG_RAX, REG_RDI);
+    (_, y_rol) = x64_scan_and_lower_bitops(
+        mk_rot_imm_fn(7, 57, false, false, false, false, TIER_BASELINE_MASK),
+        REG_RAX,
+        REG_RAX,
+    );
+    ok_neg1 = n_pop == 0 && n_tz == 0 && n_lz == 0 && n_blsr == 0 && y_rol == 1;
+
+    f_sar = mk_rot_imm_fn(7, 57, false, true, false, false, TIER_V3_PLUS_MASK);
+    ok_neg2 = x64_match_bitop_at(f_sar, 6).kind == BITOP_NONE;
+
+    f_bad_k = mk_rot_imm_fn(7, 56, false, false, false, false, TIER_V3_PLUS_MASK);
+    f_bad_src = mk_rot_imm_fn(7, 57, false, false, true, false, TIER_V3_PLUS_MASK);
+    ok_neg3 = x64_match_bitop_at(f_bad_k, 6).kind == BITOP_NONE
+        && x64_match_bitop_at(f_bad_src, 6).kind == BITOP_NONE;
+
+    ok_neg4 = is_invalid(x64_emit_rol64_imm([], -1, 7))
+        && is_invalid(x64_emit_rol64_imm([], 16, 7))
+        && is_invalid(x64_emit_rol64_imm([], REG_RAX, -1))
+        && is_invalid(x64_emit_rol64_imm([], REG_RAX, 64))
+        && is_invalid(x64_emit_ror64_imm([], REG_RAX, 64))
+        && is_invalid(x64_emit_popcnt64([], 16, REG_RDI))
+        && is_invalid(x64_emit_blsr64([], REG_RAX, 16));
+
+    m_cl = x64_match_bitop_at(mk_rot_var_fn(false, false, false, TIER_V3_PLUS_MASK), 6);
+    ok_neg5 = is_not_lowered(x64_lower_bitop_match([], m_cl, REG_RCX, REG_RDX, TIER_V3_PLUS_MASK, false));
+
+    ok_neg1 && ok_neg2 && ok_neg3 && ok_neg4 && ok_neg5
+}
+
+/// Entrypoint returning `0` iff all exact-byte, pattern-match, `@cryptosafe`, and negative-control checks
+/// pass.
+main() -> int {
+    r1 = if test_exact_machine_bytes() then 0 else 1;
+    r2 = if test_ir_pattern_match_and_lower() then 0 else 2;
+    r3 = if test_cryptosafe_and_branchless() then 0 else 4;
+    r4 = if test_negative_controls() then 0 else 8;
+    r1 + r2 + r3 + r4
+}
