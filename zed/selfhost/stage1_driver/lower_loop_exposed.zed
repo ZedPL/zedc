@@ -1,0 +1,462 @@
+//! Hidden execution-status flags and tagged failure-atom construction (`#outOfBounds` / `#skippedByBreak`)
+//! for dot-exposed loop body step bindings (`.k = <expr>`) (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_CMP, IR_SELECT, TY_I64};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_box.{promote_to_tagged_box_for, val_type_of};
+import stage1_driver.lower_box_ext.{lbe_const_of};
+import stage1_driver.lower_box_pred.{widen_loop_shape_val};
+import stage1_driver.lower_box_tuple.{coerce_tuple_before_tag};
+import stage1_driver.lower_frames.{Emit, LoopInitFrame, LowerRo, LowerSt, LowerVal};
+import stage1_driver.lower_loop_ext.{infer_loop_body_local_tys, mk_body_local_placeholder};
+import stage1_driver.lower_util.{const_fits_safe_i30, flatten_lower_val};
+import stage1_driver.rc_lower.{emit_mark_tagged_ty};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_union_merge};
+import stage1_driver.types.{CompileErr, parse_int_lit};
+
+/// Reserved internal prefixes for hidden loop-exposed step status flags (contain `:`, never user IDs).
+local S79_PFX_Z = "__s79_z:";
+
+local S79_PFX_B = "__s79_b:";
+
+local S79_PFX_ZB = "__s79_zb:";
+
+/// Maximum recursion depth for iter-0 constant evaluation of a loop `while` condition.
+local ITER0_MAX_DEPTH = 8;
+
+/// Builds the reserved hidden status-flag loop variable name for dot-exposed step binding [nm].
+mk_exposed_flag_name(nm: Utf8String, may_zero: bool, may_brk: bool) -> Utf8String = if may_zero && may_brk {
+    S79_PFX_ZB ++ nm
+} else if may_zero { S79_PFX_Z ++ nm } else if may_brk { S79_PFX_B ++ nm } else { "" };
+
+/// Parses a reserved hidden status-flag name [fnm] into `(target_name, may_zero, may_brk)` or `#none`.
+parse_exposed_flag_name(fnm: Utf8String) -> (Utf8String, bool, bool) | #none = if fnm.starts_with(
+    S79_PFX_ZB,
+) { (fnm.slice(S79_PFX_ZB.byte_len, fnm.byte_len), true, true) } else if fnm.starts_with(S79_PFX_Z) {
+    (fnm.slice(S79_PFX_Z.byte_len, fnm.byte_len), true, false)
+} else if fnm.starts_with(S79_PFX_B) { (fnm.slice(S79_PFX_B.byte_len, fnm.byte_len), false, true) } else {
+    #none
+};
+
+/// Returns `true` iff [fnm] is a reserved hidden exposed-step status flag loop variable.
+is_exposed_flag_name(fnm: Utf8String) -> bool = !(parse_exposed_flag_name(fnm) is #none);
+
+/// Returns `true` iff any entry in [names] is a hidden exposed-step status flag.
+any_exposed_flag_name(names: [Utf8String]) -> bool = loop k {
+    initial .hit = false;
+    while k < names.len && !hit;
+    hit' = is_exposed_flag_name(names[k]);
+}.hit;
+
+/// Returns `true` iff any entry in [names] tracks `#skippedByBreak` (`__s79_b:` or `__s79_zb:`).
+has_break_exposed_flags(names: [Utf8String]) -> bool = loop k {
+    initial .hit = false;
+    while k < names.len && !hit;
+    hit' = match parse_exposed_flag_name(names[k]) { (_, _, mb) -> mb, #none -> false };
+}.hit;
+
+local push_arg_exprs(stk: [ExprId], args: [CallArg]) -> [ExprId] = loop k {
+    initial .s = stk;
+    while k < args.len;
+    s' = match args[k].value { #none -> s, e -> s.push(e) };
+}.s;
+
+local push_opt_expr(stk: [ExprId], eo: ExprId | #none) -> [ExprId] = match eo {
+    #none -> stk,
+    e -> stk.push(e),
+};
+
+local expand_expr_for_break(arena: AstArena, e: ExprId, es: [ExprId], ss: [StmtId]) -> (
+    [ExprId],
+    [StmtId],
+) = match arena_expr(arena, e) {
+    (#loop(_) | #for(_) | #lambda(_)) -> (es, ss),
+    #block(blk) -> (push_opt_expr(es, blk.tail), ss ++ blk.stmts),
+    #if(ief) -> (push_opt_expr(es.push(ief.cond).push(ief.then_branch), ief.else_branch), ss),
+    #match(em) -> (
+        loop k {
+            initial .o = es.push(em.scrutinee);
+            while k < em.arms.len;
+            o' = push_opt_expr(o.push(em.arms[k].body), em.arms[k].guard);
+        }.o,
+        ss,
+    ),
+    #else(ee) -> (
+        loop k {
+            initial .o = es.push(ee.expr);
+            while k < ee.arms.len;
+            o' = o.push(ee.arms[k].body);
+        }.o,
+        ss,
+    ),
+    #annotated(an) -> (es.push(an.expr), ss),
+    #binary(b) -> (es.push(b.lhs).push(b.rhs), ss),
+    #unary(u) -> (es.push(u.operand), ss),
+    #call(c) -> (push_arg_exprs(es.push(c.callee), c.args), ss),
+    #methodCall(mc) -> (push_arg_exprs(es.push(mc.receiver), mc.args), ss),
+    #mutMethodCall(mc) -> (push_arg_exprs(es.push(mc.receiver), mc.args), ss),
+    #infixCall(ic) -> (es.push(ic.lhs).push(ic.rhs), ss),
+    (#tuple(xs) | #array(xs)) -> (es ++ xs, ss),
+    #record(rfs) -> (
+        loop k {
+            initial .o = es;
+            while k < rfs.len;
+            o' = push_opt_expr(o, rfs[k].value);
+        }.o,
+        ss,
+    ),
+    #with(ew) -> (
+        loop k {
+            initial .o = es.push(ew.base);
+            while k < ew.updates.len;
+            o' = o.push(ew.updates[k].value);
+        }.o,
+        ss,
+    ),
+    #field(ef) -> (es.push(ef.receiver), ss),
+    #index(ix) -> (es.push(ix.receiver).push(ix.index), ss),
+    _ -> (es, ss),
+};
+
+/// Strictly iterative check returning `true` iff [body_stmts]/[body_tail] contains any `#break` targeting the
+/// enclosing loop (never descending into nested `#loop`, `#for`, or `#lambda`).
+loop_body_has_break(arena: AstArena, body_stmts: [StmtId], body_tail: ExprId | #none) -> bool = loop {
+    initial .ss: [StmtId] = body_stmts;
+    initial .es: [ExprId] = push_opt_expr([], body_tail);
+    initial .hit = false;
+    while !hit && (ss.len > 0 || es.len > 0);
+    if ss.len > 0 {
+        (rest, sid) = match ss.pop() { p -> p };
+        (ss', es', hit') = match arena_stmt(arena, sid) {
+            #break -> (rest, es, true),
+            #bind(sb) -> (rest, es.push(sb.value), false),
+            #expr(e) -> (rest, es.push(e), false),
+            #push(sp) -> (rest, es.push(sp.value), false),
+            #return(rs) -> (rest, es ++ rs, false),
+            #decl(did) -> match arena_decl(arena, did) {
+                #bind(db) -> (rest, es.push(db.value), false),
+                _ -> (rest, es, false),
+            },
+            _ -> (rest, es, false),
+        };
+    } else {
+        (rest, e) = match es.pop() { p -> p };
+        (es2, ss2) = expand_expr_for_break(arena, e, rest, ss);
+        (ss', es') = (ss2, es2);
+    };
+}.hit;
+
+/// Evaluates an AST expression [eid] to a compile-time `int` at loop iteration `0`, or `#unknown`.
+local eval_const_int_iter0(
+    ro: LowerRo,
+    b: IrBuilder,
+    env: Map(Utf8String, LowerVal),
+    consts: Map(int, int),
+    ic0: Map(Utf8String, int),
+    lv_set: Set(Utf8String),
+    eid: ExprId,
+    d: int,
+) -> int | #unknown = if d <= 0 { #unknown } else {
+    match arena_expr(ro.arena, eid) {
+        #int(sym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, sym)) {
+            #badInt -> #unknown,
+            iv -> iv,
+        },
+        #annotated(an) -> eval_const_int_iter0(ro, b, env, consts, ic0, lv_set, an.expr, d - 1),
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(ro.it, sym);
+            match ic0.get(nm) {
+                #notFound -> if lv_set.contains(nm) { #unknown } else {
+                    match env.get(nm) {
+                        #val(v, #int) -> {
+                            (ok, cv) = lbe_const_of(b, consts, v);
+                            if ok then cv else #unknown
+                        },
+                        _ -> #unknown,
+                    }
+                },
+                cv -> cv,
+            }
+        },
+        #unary(u) -> if u.op is #neg {
+            match eval_const_int_iter0(ro, b, env, consts, ic0, lv_set, u.operand, d - 1) {
+                #unknown -> #unknown,
+                cv -> if const_fits_safe_i30(cv) then 0 - cv else #unknown,
+            }
+        } else { #unknown },
+        #binary(bin) -> if bin.op is #add || bin.op is #sub || bin.op is #mul {
+            match (
+                eval_const_int_iter0(ro, b, env, consts, ic0, lv_set, bin.lhs, d - 1),
+                eval_const_int_iter0(ro, b, env, consts, ic0, lv_set, bin.rhs, d - 1),
+            ) {
+                (#unknown, _) -> #unknown,
+                (_, #unknown) -> #unknown,
+                (cl, cr) -> if !const_fits_safe_i30(cl) || !const_fits_safe_i30(cr) { #unknown } else {
+                    match bin.op { #add -> cl + cr, #sub -> cl - cr, _ -> cl * cr }
+                },
+            }
+        } else { #unknown },
+        #field(ef) -> if interner_resolve_or_empty(ro.it, ef.field) != "len" { #unknown } else {
+            match arena_expr(ro.arena, ef.receiver) {
+                #name(asym) -> {
+                    anm = interner_resolve_or_empty(ro.it, asym);
+                    if lv_set.contains(anm) { #unknown } else {
+                        match env.get(anm) {
+                            #arr(_, _, slen) -> if slen >= 0 then slen else #unknown,
+                            _ -> #unknown,
+                        }
+                    }
+                },
+                _ -> #unknown,
+            }
+        },
+        _ -> #unknown,
+    }
+};
+
+/// Returns `true` iff `while` condition [eid] is statically proven `true` on iteration `0` (fail-closed).
+local eval_while_proved_true(
+    ro: LowerRo,
+    b: IrBuilder,
+    env: Map(Utf8String, LowerVal),
+    consts: Map(int, int),
+    ic0: Map(Utf8String, int),
+    lv_set: Set(Utf8String),
+    eid: ExprId,
+    d: int,
+) -> bool = if d <= 0 { false } else {
+    match arena_expr(ro.arena, eid) {
+        #bool(flag) -> flag,
+        #annotated(an) -> eval_while_proved_true(ro, b, env, consts, ic0, lv_set, an.expr, d - 1),
+        #unary(u) -> u.op is #not && match arena_expr(ro.arena, u.operand) { #bool(f) -> !f, _ -> false },
+        #binary(bin) -> match bin.op {
+            #and -> eval_while_proved_true(ro, b, env, consts, ic0, lv_set, bin.lhs, d - 1)
+                && eval_while_proved_true(ro, b, env, consts, ic0, lv_set, bin.rhs, d - 1),
+            #or -> eval_while_proved_true(ro, b, env, consts, ic0, lv_set, bin.lhs, d - 1)
+                || eval_while_proved_true(ro, b, env, consts, ic0, lv_set, bin.rhs, d - 1),
+            (#lt | #le | #gt | #ge | #eq | #ne) -> match (
+                eval_const_int_iter0(ro, b, env, consts, ic0, lv_set, bin.lhs, d - 1),
+                eval_const_int_iter0(ro, b, env, consts, ic0, lv_set, bin.rhs, d - 1),
+            ) {
+                (#unknown, _) -> false,
+                (_, #unknown) -> false,
+                (cl, cr) -> match bin.op {
+                    #lt -> cl < cr,
+                    #le -> cl <= cr,
+                    #gt -> cl > cr,
+                    #ge -> cl >= cr,
+                    #eq -> cl == cr,
+                    _ -> cl != cr,
+                },
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+};
+
+/// Returns `true` iff loop `while` condition [wc_opt] is absent or statically proven `true` on iteration `0`.
+while_first_iter_proved_true(
+    ro: LowerRo,
+    st: LowerSt,
+    lif: LoopInitFrame,
+) -> bool = match lif.parts.while_cond {
+    #none -> true,
+    wc -> {
+        seed = loop k {
+            initial .ic: Map(Utf8String, int) = if lif.has_step && lif.step_name != "" {
+                Map().set(lif.step_name, 0)
+            } else { Map() };
+            initial .lvs: Set(Utf8String) = Set();
+            while k < lif.names.len;
+            nm = lif.names[k];
+            lvs' = lvs.insert(nm);
+            if !(k == 0 && lif.has_step) && k < lif.init_vals.len {
+                match lif.init_vals[k] {
+                    #val(v, #int) -> {
+                        (ok, cv) = lbe_const_of(st.b, st.consts, v);
+                        if ok {
+                            ic' = ic.set(nm, cv);
+                        };
+                    },
+                    _ -> {},
+                };
+            };
+        };
+        eval_while_proved_true(ro, st.b, st.env, st.consts, seed.ic, seed.lvs, wc, ITER0_MAX_DEPTH)
+    },
+};
+
+/// Appends body-exposed local placeholders and hidden execution-status flags (`#bool` `0`/`1`/`2`) to [lif].
+append_body_exposed_loop_vars(
+    ro: LowerRo,
+    st: LowerSt,
+    lif: LoopInitFrame,
+    body_tail: ExprId | #none,
+    ex_locs: [(Utf8String, bool)],
+) -> (IrBuilder, LoopInitFrame) {
+    ltys = infer_loop_body_local_tys(ro, st.env, lif.names, lif.init_vals, lif.parts.body_stmts);
+    may_zero = !while_first_iter_proved_true(ro, st, lif);
+    may_brk = loop_body_has_break(ro.arena, lif.parts.body_stmts, body_tail);
+    app = loop k {
+        initial .cb = st.b;
+        initial .ns = lif.names;
+        initial .vs = lif.init_vals;
+        initial .efs = lif.exposed_flags;
+        while k < ex_locs.len;
+        (nm, is_dot) = ex_locs[k];
+        ty = match ltys.get(nm) { #notFound -> #any, t -> t };
+        (b1, ph) = mk_body_local_placeholder(ro, cb, ty);
+        (ns1, vs1, efs1) = (ns.push(nm), vs.push(ph), efs.push(is_dot));
+        if is_dot && (may_zero || may_brk) {
+            fnm = mk_exposed_flag_name(nm, may_zero, may_brk);
+            (b2, zf) = irb_const_i64(b1, 0);
+            (cb', ns', vs', efs') = (b2, ns1.push(fnm), vs1.push(#val(zf, #bool)), efs1.push(false));
+        } else {
+            (cb', ns', vs', efs') = (b1, ns1, vs1, efs1);
+        };
+    };
+    (app.cb, lif with { names = app.ns, init_vals = app.vs, exposed_flags = app.efs })
+}
+
+/// Refines a body-exposed placeholder shape [sh] against its actual lowered body [ev] when slot arity and IR
+/// word types match identically.
+refine_body_exposed_shape(ro: LowerRo, b: IrBuilder, sh: LowerVal, ev: LowerVal) -> LowerVal {
+    (fs, fe) = (flatten_lower_val(sh), flatten_lower_val(ev));
+    same_ir = fs.len == fe.len
+        && loop j {
+            initial .ok = true;
+            while j < fs.len && ok;
+            ok' = gi(b.types, gi(fs, j, 0), TY_I64) == gi(b.types, gi(fe, j, 0), TY_I64);
+        }.ok;
+    if !same_ir { sh } else if val_type_of(sh) is #any && !(val_type_of(ev) is #any) { ev } else {
+        widen_loop_shape_val(ro.mod_env.aliases, sh, ev)
+    }
+}
+
+/// Replaces break-tracked hidden flag slots in [hdr_vs] with [two_v] (`2` = `#skippedByBreak`).
+replace_break_flag_vregs(
+    names: [Utf8String],
+    shapes: [LowerVal],
+    hdr_vs: [int],
+    two_v: int,
+) -> [int] = loop k {
+    initial .out: [int] = [];
+    initial off = 0;
+    while k < names.len;
+    sh = if k < shapes.len then shapes[k] else #void;
+    cnt = flatten_lower_val(sh).len;
+    is_brk_f = match parse_exposed_flag_name(names[k]) { (_, _, mb) -> mb, #none -> false };
+    out' = if is_brk_f && cnt == 1 { out.push(two_v) } else {
+        loop j {
+            initial .o = out;
+            while j < cnt;
+            o' = o.push(gi(hdr_vs, off + j, 0));
+        }.o
+    };
+    off' = off + cnt;
+}.out;
+
+/// Opens a shared break-trampoline block routing all [break_jmps] through `two_v = 2` for `#skippedByBreak`.
+open_break_flag_trampoline(
+    b_in: IrBuilder,
+    names: [Utf8String],
+    shapes: [LowerVal],
+    hdr_vs: [int],
+    break_jmps: [int],
+) -> (IrBuilder, int, [int]) {
+    (b0, tr_blk) = irb_open_block(b_in);
+    b1 = loop k {
+        initial .b = b0;
+        while k < break_jmps.len;
+        b' = irb_patch_jmp_phi(b, gi(break_jmps, k, -1), tr_blk, [], []);
+    }.b;
+    (b2, two_v) = irb_const_i64(b1, 2);
+    (b3, tr_jmp) = irb_emit_jmp_placeholder(b2);
+    (b3, tr_jmp, replace_break_flag_vregs(names, shapes, hdr_vs, two_v))
+}
+
+/// Maps each guarded dot-exposed step-binding name to `(flag_vreg, may_zero, may_brk)` from [final_vs].
+collect_exposed_flag_map(names: [Utf8String], shapes: [LowerVal], final_vs: [int]) -> Map(
+    Utf8String,
+    (int, bool, bool),
+) = loop k {
+    initial .m: Map(Utf8String, (int, bool, bool)) = Map();
+    initial off = 0;
+    while k < names.len;
+    sh = if k < shapes.len then shapes[k] else #void;
+    cnt = flatten_lower_val(sh).len;
+    m' = match parse_exposed_flag_name(names[k]) {
+        #none -> m,
+        (tnm, mz, mb) -> m.set(tnm, (gi(final_vs, off, 0), mz, mb)),
+    };
+    off' = off + cnt;
+}.m;
+
+/// Wraps an exposed loop step-binding value [lv] in `#tagged(p_tv, p_pv, out_ty)` guarded by hidden status
+/// vreg [flag_v] (`1` -> promote [lv], `0` -> `#outOfBounds`, `2` -> `#skippedByBreak`), never reading a
+/// placeholder `0`/NULL pointer when `flag_v != 1`.
+wrap_exposed_step_val(
+    ro: LowerRo,
+    em0: Emit,
+    lv: LowerVal,
+    base_ty: S1Type,
+    flag_v: int,
+    may_zero: bool,
+    may_brk: bool,
+) -> (Emit, LowerVal, S1Type) | CompileErr {
+    t1 = if may_zero then s1_union_merge(base_ty, #atom("outOfBounds")) else base_ty;
+    out_ty = if may_brk then s1_union_merge(t1, #atom("skippedByBreak")) else t1;
+    (b0, one_v) = irb_const_i64(em0.b, 1);
+    (b1, is_set) = irb_emit(b0, IR_CMP, TY_I64, flag_v, one_v, CC_E, 0, 0);
+    (b2, br_ok) = irb_emit_br_placeholder(b1, is_set, b1.block_start.len);
+    (b3, _ob) = irb_open_block(b2);
+    em_ok0 = Emit(b: b3, exts: em0.exts);
+    match coerce_tuple_before_tag(ro.mod_env, em_ok0, lv, base_ty, out_ty) {
+        #err(e) -> #err(e),
+        (em_ok1, lv_ok1) -> match promote_to_tagged_box_for(ro.mod_env, em_ok1, lv_ok1, out_ty) {
+            #err(e) -> #err(e),
+            (em_ok2, ok_tv, ok_pv, _) -> {
+                (b_ok_end, j_ok) = irb_emit_jmp_placeholder(em_ok2.b);
+                b_e0 = irb_patch_br_else(b_ok_end, br_ok, b_ok_end.block_start.len);
+                (b_e1, _eb) = irb_open_block(b_e0);
+                (b_e6, err_tv) = if may_zero && may_brk {
+                    (be2, two_v) = irb_const_i64(b_e1, 2);
+                    (be3, is_brk) = irb_emit(be2, IR_CMP, TY_I64, flag_v, two_v, CC_E, 0, 0);
+                    (be4, t_brk) = irb_const_i64(be3, atom_tag_id("skippedByBreak"));
+                    (be5, t_oob) = irb_const_i64(be4, atom_tag_id("outOfBounds"));
+                    irb_emit(be5, IR_SELECT, TY_I64, is_brk, t_brk, t_oob, 0, 0)
+                } else if may_zero { irb_const_i64(b_e1, atom_tag_id("outOfBounds")) } else {
+                    irb_const_i64(b_e1, atom_tag_id("skippedByBreak"))
+                };
+                (b_e7, err_pv) = irb_const_i64(b_e6, 0);
+                (b_e8, j_err) = irb_emit_jmp_placeholder(b_e7);
+                (b_j0, jblk) = irb_open_block(b_e8);
+                (b_j1, p_tv) = irb_block_param(b_j0);
+                (b_j2, p_pv) = irb_block_param(b_j1);
+                b_j3 = emit_mark_tagged_ty(ro.mod_env, b_j2, p_tv, p_pv, out_ty);
+                b_j4 = irb_patch_jmp_phi(b_j3, j_ok, jblk, [p_tv, p_pv], [ok_tv, ok_pv]);
+                b_j5 = irb_patch_jmp_phi(b_j4, j_err, jblk, [p_tv, p_pv], [err_tv, err_pv]);
+                (Emit(b: b_j5, exts: em_ok2.exts), #tagged(p_tv, p_pv, out_ty), out_ty)
+            },
+        },
+    }
+}
