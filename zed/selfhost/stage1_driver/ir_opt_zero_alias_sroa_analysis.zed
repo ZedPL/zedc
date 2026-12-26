@@ -7,10 +7,15 @@ import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, TY};
 import ir_dom.{ir_dom_block_term_targets, ir_dom_dominates};
 import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE};
-import stage1_driver.ir_opt_escape_sroa_helpers.{sroa_match_alloc};
+import stage1_driver.ir_opt_escape_sroa_helpers.{sroa_is_non_bi_ex, sroa_match_alloc};
 import stage1_driver.ir_opt_field_steal_helpers.{fs_is_rc_on};
-import stage1_driver.ir_opt_rc_coalesce.{rc_ext_name, rc_find_ext_sym, rc_inst_uses_vreg};
-import stage1_driver.ir_opt_sroa_rc.{sroa_is_non_bi};
+import stage1_driver.ir_opt_fip_reuse.{sroa_can_reach_exit_avoid};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_bfs_succs_avoiding,
+    rc_ext_name,
+    rc_find_ext_sym,
+    rc_inst_uses_vreg,
+};
 import stage1_driver.ir_opt_zero_alias_sroa_helpers.{
     ZasBoxPlan,
     ZasCtx,
@@ -70,7 +75,8 @@ local step_rc_edge(
     } else { (gi(rin, sb, -1) == co, rin, rout, fm, wl) }
 }
 
-local verify_rc_bal(cx: ZasCtx, v: int, db: int, dus: [int], drs: [int], xfs: [int]) -> (bool, [int]) {
+/// Verifies exact path-wise Perceus RC balance for [v] defined in [db], returning `(ok, final_drops)`.
+zas_verify_rc_bal(cx: ZasCtx, v: int, db: int, dus: [int], drs: [int], xfs: [int]) -> (bool, [int]) {
     (n, nb) = (cx.f.ops.len, cx.f.num_blocks);
     kd = zas_mark(zas_mark(zas_mark(fill_ints(n, 0), dus, 1), drs, 2), xfs, 3);
     (ok0, c0, fm0) = sim_rc(cx.f, db, v + 1, v, 1, kd, fill_ints(n, 0));
@@ -102,7 +108,17 @@ local verify_rc_bal(cx: ZasCtx, v: int, db: int, dus: [int], drs: [int], xfs: [i
     }
 }
 
-local match_sroa_alloc(cx: ZasCtx, i: int) -> (int, int, int, bool, [int], [int]) {
+/// Returns `true` iff block [ab] executes 1-to-1 with block [pb] (equal, or [ab] dominates [pb], every path
+/// from [ab] reaches [pb] without exiting, and [pb] cannot loop back to [pb] avoiding [ab]).
+zas_dom_1to1(cx: ZasCtx, ab: int, pb: int) -> bool = ab >= 0
+    && pb >= 0
+    && (ab == pb
+        || ir_dom_dominates(cx.dom, ab, pb)
+            && gi(rc_bfs_succs_avoiding(cx.f, pb, ab), pb, 0) == 0
+            && !sroa_can_reach_exit_avoid(cx.f, ab, si(fill_ints(cx.f.num_blocks, 0), pb, 1)));
+
+/// Matches box/record/tuple/pair/small-array allocation at [i], returning `(nw, pm, im, is_ba, sv, st)`.
+zas_match_sroa_alloc(cx: ZasCtx, i: int) -> (int, int, int, bool, [int], [int]) {
     (nw, pm, im, is_ba, sv, st, _) = sroa_match_alloc(cx.f, cx.en, cx.fc, i);
     if nw > 0 && gi(cx.f.secret, i, 0) == 0 { (nw, pm, im, is_ba, sv, st) } else if gop(cx.f, i) == IR[#call]
         && gi(cx.f.secret, i, 0) == 0
@@ -118,18 +134,36 @@ local match_sroa_alloc(cx: ZasCtx, i: int) -> (int, int, int, bool, [int], [int]
     } else { (0, 0, 0, false, [], []) }
 }
 
-local match_slot_mem(f: IrFunc, j: int, base: int, nw: int) -> (int, int, int) {
-    (op, u0, u1, d) = (gop(f, j), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.imm, j, -1));
-    sl = d div ZK_SROA[#wb];
-    if gi(f.secret, j, 0) != 0 || u0 != base || d < 0 || sl * ZK_SROA[#wb] != d || sl >= nw {
-        (0, -1, -1)
-    } else if op == IR[#store_i64] || op == IR[#store_f64] {
-        ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
-        if u1 >= 0 && u1 != base && gi(f.types, u1, -1) == ty then (1, sl, ty) else (0, -1, -1)
-    } else if op == IR[#load_i64] || op == IR[#load_f64] {
-        ty = if op == IR[#load_f64] then TY[#f64] else TY[#i64];
-        if gi(f.types, j, -1) == ty then (2, sl, ty) else (0, -1, -1)
-    } else { (0, -1, -1) }
+/// Matches word-aligned typed load/store or constant-index `s1_box_get` on [base] at [j]. Returns
+/// `(kind, slot, ty)` where `kind`: `1` = store, `2` = load, `0` = none.
+zas_match_slot_mem(cx: ZasCtx, j: int, base: int, nw: int) -> (int, int, int) {
+    f = cx.f;
+    (op, u0, u1, u2, d) = (gop(f, j), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1), gi(f.imm, j, -1));
+    if gi(f.secret, j, 0) != 0 { (0, -1, -1) } else if op == IR[#call]
+        && u2 == 2
+        && u1 >= 0
+        && u1 + 2 <= f.call_args.len
+        && rc_ext_name(cx.en, cx.fc, u0) == "s1_box_get"
+        && gi(f.call_args, u1, -1) == base {
+        iv = gi(f.call_args, u1 + 1, -1);
+        sl = gi(f.imm, iv, -1);
+        if zas_is_c64(f, iv) && sl >= 0 && sl < nw && gi(f.types, j, -1) == TY[#i64] then (
+            2,
+            sl,
+            TY[#i64],
+        ) else (0, -1, -1)
+    } else {
+        sl = d div ZK_SROA[#wb];
+        if u0 != base || d < 0 || sl * ZK_SROA[#wb] != d || sl >= nw { (0, -1, -1) } else if op
+            == IR[#store_i64]
+            || op == IR[#store_f64] {
+            ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+            if u1 >= 0 && u1 != base && gi(f.types, u1, -1) == ty then (1, sl, ty) else (0, -1, -1)
+        } else if op == IR[#load_i64] || op == IR[#load_f64] {
+            ty = if op == IR[#load_f64] then TY[#f64] else TY[#i64];
+            if gi(f.types, j, -1) == ty then (2, sl, ty) else (0, -1, -1)
+        } else { (0, -1, -1) }
+    }
 }
 
 local scan_box_uses(cx: ZasCtx, tgt: int, nw: int, is_phi: bool, ovw: bool, sv0: [int], st0: [int]) -> (
@@ -163,7 +197,7 @@ local scan_box_uses(cx: ZasCtx, tgt: int, nw: int, is_phi: bool, ovw: bool, sv0:
         initial .sx = false;
         while j < f.ops.len && ok;
         if rc_inst_uses_vreg(f, j, tgt) {
-            (mk, sl, ty) = if is_phi || j > tgt then match_slot_mem(f, j, tgt, nw) else (0, -1, -1);
+            (mk, sl, ty) = if is_phi || j > tgt then zas_match_slot_mem(cx, j, tgt, nw) else (0, -1, -1);
             if !is_phi && mk == 1 && gi(cx.vb, j, -1) == tb && !sx && (gi(sv, sl, -1) < 0 || ovw) {
                 (sv', st', sts') = (si(sv, sl, gi(f.a1, j, -1)), si(st, sl, ty), sts.push(j));
             } else if mk == 2
@@ -204,7 +238,7 @@ local scan_box_uses(cx: ZasCtx, tgt: int, nw: int, is_phi: bool, ovw: bool, sv0:
 zas_analyze_single_box(cx: ZasCtx, av: int) -> ZasBoxPlan {
     (e, ab) = (fill_ints(0, 0), gi(cx.vb, av, -1));
     bad = ZasBoxPlan(ok: false, alloc_i: -1, mem: (e, e, e), rcs: (e, e, e), fds: (e, e, e));
-    (nw, pm, im, is_ba, sv0, st0) = match_sroa_alloc(cx, av);
+    (nw, pm, im, is_ba, sv0, st0) = zas_match_sroa_alloc(cx, av);
     (s_drp, s_id) = (
         rc_find_ext_sym(cx.en, cx.fc, "s1_rc_drop"),
         rc_find_ext_sym(cx.en, cx.fc, "s1_int_drop"),
@@ -219,7 +253,7 @@ zas_analyze_single_box(cx: ZasCtx, av: int) -> ZasBoxPlan {
             sv0,
             st0,
         );
-        (bok, fins) = if ok && drs.len > 0 then verify_rc_bal(cx, av, ab, dus, drs, e) else (false, e);
+        (bok, fins) = if ok && drs.len > 0 then zas_verify_rc_bal(cx, av, ab, dus, drs, e) else (false, e);
         fd = loop sl {
             initial .fok = bok;
             initial .fs = e;
@@ -233,7 +267,7 @@ zas_analyze_single_box(cx: ZasCtx, av: int) -> ZasBoxPlan {
                         && s_id >= 0
                         && v >= 0
                         && gi(st, sl, -1) == TY[#i64]
-                        && !sroa_is_non_bi(cx.f, v));
+                        && !sroa_is_non_bi_ex(cx.f, cx.en, cx.fc, v));
             if is_rc || is_bi {
                 ok_s = v >= 0 && gi(st, sl, -1) == TY[#i64] && (!is_bi || s_id >= 0);
                 fok' = ok_s;
@@ -258,7 +292,7 @@ local match_phi_loc(cx: ZasCtx, pb: int, ji: int, src: int) -> (bool, int, ZasPh
     (f, e) = (cx.f, fill_ints(0, 0));
     bad = (false, 0, ZasPhiEdge(kind: 0, jmp_i: ji, src:, sv: e, st: e, stores: e));
     (ab, s_id) = (if src >= 0 then gi(cx.vb, src, -1) else -1, rc_find_ext_sym(cx.en, cx.fc, "s1_int_drop"));
-    (nw, pm, im, is_ba, sv0, st0) = if ab >= 0 && ir_dom_dominates(cx.dom, ab, pb) then match_sroa_alloc(
+    (nw, pm, im, is_ba, sv0, st0) = if ab >= 0 && zas_dom_1to1(cx, ab, pb) then zas_match_sroa_alloc(
         cx,
         src,
     ) else (0, 0, 0, false, e, e);
@@ -270,12 +304,12 @@ local match_phi_loc(cx: ZasCtx, pb: int, ji: int, src: int) -> (bool, int, ZasPh
             initial .sts = e;
             while j < f.ops.len && ok;
             if j != ji && rc_inst_uses_vreg(f, j, src) {
-                (mk, sl, ty) = if j > src then match_slot_mem(f, j, src, nw) else (0, -1, -1);
+                (mk, sl, ty) = if j > src then zas_match_slot_mem(cx, j, src, nw) else (0, -1, -1);
                 u1 = gi(f.a1, j, -1);
                 g = mk == 1
                     && gi(cx.vb, j, -1) == ab
                     && gi(sv, sl, -1) < 0
-                    && !(is_ba && s_id >= 0 && ty == TY[#i64] && !sroa_is_non_bi(f, u1));
+                    && !(is_ba && s_id >= 0 && ty == TY[#i64] && !sroa_is_non_bi_ex(f, cx.en, cx.fc, u1));
                 (ok', sv', st', sts') = if g then (ok, si(sv, sl, u1), si(st, sl, ty), sts.push(j)) else (
                     false,
                     sv,
@@ -351,7 +385,10 @@ zas_analyze_phi_box(cx: ZasCtx, bp: int) -> ZasPhiBoxPlan {
                 fill_ints(nw, -1),
                 fill_ints(nw, -1),
             );
-            (bok, _) = if uok then verify_rc_bal(cx, bp, hb, dus, drs, xfs) else (false, e);
+            (bok, _) = if uok && drs.len > 0 then zas_verify_rc_bal(cx, bp, hb, dus, drs, xfs) else (
+                false,
+                e,
+            );
             or = loop sl {
                 initial .ok = bok;
                 initial .ord = e;
