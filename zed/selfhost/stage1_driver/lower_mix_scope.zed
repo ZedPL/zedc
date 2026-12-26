@@ -1,0 +1,489 @@
+//! Scoped lexical shadowing, dead-branch pruning, call-site/use scanning, and unit rescaling helpers
+//! (`PortCaps = []`) for `stage1_driver.lower_mix` and `stage1_driver.lower_mix_scope_aux`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.dot_assign.{dot_bind_meta_any_exposed};
+import syntax.ast.dot_assign_arena.{arena_stmt_dot_meta};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.side.{arena_decl_param_pat, arena_expr_param_pat};
+import stage1_driver.closure_fv.{FreeTask, fv_add_bind_targets, fv_add_pat_binders, fv_step_children};
+import stage1_driver.ir_build.{IrBuilder};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerRo, LowerSt, LowerVal};
+import stage1_driver.lower_guard_facts_ext.{guard_name_sig};
+import stage1_driver.lower_guard_facts_types.{GuardFactTable, gft_record_hi, gft_record_lo};
+import stage1_driver.lower_is_ranges.{extract_int_range_union};
+import stage1_driver.lower_mix_sig.{
+    mix_base_fn_params,
+    mix_extract_target_name,
+    mix_is_call_expr,
+    mix_resolve_chain_in,
+};
+import stage1_driver.static_units_algebra.{alg_emit_unit_call_arg_rescale, alg_unit_equiv_key};
+import stage1_driver.static_units_infer.{build_caller_unit_table_for_expr, infer_expr_unit_in_tbl};
+import stage1_driver.static_units_table_shape.{UnitModTbl, u_shape_of_ty, u_unwrap_decl, us_scalar};
+import stage1_driver.types.{CompileErr};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local U_DEP = 12;
+
+/// Located immediate call site or enclosing block binding for a local `mix(...)` expression.
+struct MixLoc { ic: ExprId, be: ExprId, bi: int, bn: Str, bx: bool }
+
+local rs(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+local add_pb(a: AstArena, it: Sym, b0: Set(Str), ps: [Param], oe: ExprId, od: DeclId) -> Set(Str) = loop k {
+    initial .b = b0;
+    while k < ps.len;
+    b1 = b.insert(rs(it, ps[k].name));
+    pp = if oe >= 0 then arena_expr_param_pat(a, oe, k) else if od >= 0 then arena_decl_param_pat(
+        a,
+        od,
+        k,
+    ) else #none;
+    b' = match pp { #none -> b1, pid -> fv_add_pat_binders(a, it, b1, pid) };
+}.b;
+
+/// Unwraps `#annotated` and single-element `#tuple` wrappers around [e].
+mix_unwrap_expr(a: AstArena, e: ExprId) -> ExprId = loop {
+    initial .c = e;
+    while c >= 0 && match arena_expr(a, c) { #annotated(_) -> true, #tuple(es) -> es.len == 1, _ -> false };
+    c' = match arena_expr(a, c) { #annotated(an) -> an.expr, #tuple(es) -> gi(es, 0, -1), _ -> -1 };
+}.c;
+
+/// Steps children of [t] in [a], binding lambda parameter patterns and optionally pruning dead `#if` arms.
+mix_step_scope(
+    a: AstArena,
+    it: Sym,
+    r: [FreeTask],
+    t: FreeTask,
+    prune: bool,
+) -> [FreeTask] = match arena_expr(a, t.eid) {
+    #if(ei) -> if prune { fv_step_children(a, it, r, t.bound, t.eid) } else {
+        s1 = r
+            .push(FreeTask(eid: ei.cond, bound: t.bound))
+            .push(FreeTask(eid: ei.then_branch, bound: t.bound));
+        match ei.else_branch { #none -> s1, eb -> s1.push(FreeTask(eid: eb, bound: t.bound)) }
+    },
+    #lambda(lm) -> r.push(FreeTask(eid: lm.body, bound: add_pb(a, it, t.bound, lm.params, t.eid, -1))),
+    _ -> fv_step_children(a, it, r, t.bound, t.eid),
+};
+
+local ins_u(b: Set(Str), o: Set(Str), nm: Str) -> Set(Str) = if nm == ""
+    || b.contains(nm) then o else o.insert(nm);
+
+local pun_set(it: Sym, args: [CallArg], b: Set(Str), o0: Set(Str)) -> Set(Str) = loop k {
+    initial .o = o0;
+    while k < args.len;
+    o' = match (args[k].value, args[k].label) { (#none, (s is SymId)) -> ins_u(b, o, rs(it, s)), _ -> o };
+}.o;
+
+local used_nms(a: AstArena, it: Sym, args: [CallArg]) -> [Str] {
+    stk0 = loop k {
+        initial .s: [FreeTask] = [];
+        while k < args.len;
+        s' = match args[k].value { #none -> s, ve -> s.push(FreeTask(eid: ve, bound: Set())) };
+    }.s;
+    loop {
+        initial stk = stk0;
+        initial .ou = pun_set(it, args, Set(), Set().insert("mix"));
+        while stk.len > 0;
+        (r, t) = match stk.pop() { p -> p };
+        (ou', stk') = match arena_expr(a, t.eid) {
+            #name(s) -> (ins_u(t.bound, ou, rs(it, s)), r),
+            #this -> (ins_u(t.bound, ou, "this"), r),
+            #call(c) -> (pun_set(it, c.args, t.bound, ou), mix_step_scope(a, it, r, t, false)),
+            (#methodCall(mc) | #mutMethodCall(mc)) -> (
+                pun_set(it, mc.args, t.bound, ou),
+                mix_step_scope(a, it, r, t, false),
+            ),
+            #record(rfs) -> (
+                loop k {
+                    initial .o = ou;
+                    while k < rfs.len;
+                    o' = if rfs[k].value is #none then ins_u(t.bound, o, rs(it, rfs[k].name)) else o;
+                }.o,
+                mix_step_scope(a, it, r, t, false),
+            ),
+            _ -> (ou, mix_step_scope(a, it, r, t, false)),
+        };
+    }.ou.keys()
+}
+
+/// Returns `true` iff any name referenced by `mix(...)` [args] (or `"mix"`) is bound in live [env].
+mix_scope_env_shadows(a: AstArena, it: Sym, env: Map(Str, LowerVal), args: [CallArg]) -> bool {
+    nms = used_nms(a, it, args);
+    loop k {
+        initial .h = false;
+        while k < nms.len && !h;
+        h' = env.contains(nms[k]);
+    }.h
+}
+
+/// Collects all statement-nested local declaration IDs in [a].
+mix_local_decl_ids(a: AstArena) -> Set(int) = loop sid {
+    initial .s: Set(int) = Set();
+    while sid < a.stmts.len;
+    s' = match arena_stmt(a, sid) {
+        #decl(did) -> loop {
+            initial .c = did;
+            initial .ac = s;
+            while c >= 0 && !ac.contains(c);
+            (c', ac') = match arena_decl(a, c) {
+                #annotated(da) -> (da.decl, ac.insert(c)),
+                _ -> (-1, ac.insert(c)),
+            };
+        }.ac,
+        _ -> s,
+    };
+}.s;
+
+/// Returns `(root_expr, bound_params)` for declaration [d], or `(-1, Set())` if [d] has no expression body.
+mix_decl_root_bound(a: AstArena, it: Sym, d: DeclId) -> (ExprId, Set(Str)) = match arena_decl(a, d) {
+    #function(f) -> (f.body, add_pb(a, it, Set(), f.params, -1, d)),
+    #method(m) -> (m.body, add_pb(a, it, Set().insert("this"), m.params, -1, d)),
+    #bind(db) -> (db.value, Set()),
+    _ -> (-1, Set()),
+};
+
+/// Returns `true` iff `mix(...)` [eid]/[args] is shadowed in lexical scope (or dead when [prune]).
+mix_scope_shadowed(a: AstArena, it: Sym, eid: ExprId, args: [CallArg], prune: bool) -> bool {
+    ld = mix_local_decl_ids(a);
+    roots = loop d {
+        initial .s: [FreeTask] = [];
+        while d < a.decls.len;
+        (r0, b0) = if ld.contains(d) then (-1, Set()) else mix_decl_root_bound(a, it, d);
+        s' = if r0 >= 0 then s.push(FreeTask(eid: r0, bound: b0)) else s;
+    }.s;
+    fnd = loop {
+        initial .stk = roots;
+        initial .res: Set(Str) | #notFound = #notFound;
+        while stk.len > 0 && res is #notFound;
+        (r, t) = match stk.pop() { p -> p };
+        (stk', res') = if t.eid == eid then (r, t.bound) else (mix_step_scope(a, it, r, t, prune), res);
+    }.res;
+    match fnd {
+        #notFound -> true,
+        b -> {
+            nms = used_nms(a, it, args);
+            loop k {
+                initial .h = false;
+                while k < nms.len && !h;
+                h' = b.contains(nms[k]);
+            }.h
+        },
+    }
+}
+
+local arg_matches(x: CallArg, y: CallArg) -> bool {
+    vx = match x.value { #none -> @sentinel -1, e -> e };
+    vy = match y.value { #none -> @sentinel -1, e -> e };
+    vx == vy && x.span.start.raw == y.span.start.raw && x.span.end.raw == y.span.end.raw
+}
+
+/// Finds the unique `mix(...)` call expression ID in [a] matching argument list [args], or `-1`.
+mix_find_call_eid(a: AstArena, it: Sym, args: [CallArg]) -> ExprId = if args.len == 0 { -1 } else {
+    loop e {
+        initial .h = -1;
+        while e < a.exprs.len && h < 0;
+        if mix_is_call_expr(a, it, e) {
+            h' = match arena_expr(a, e) {
+                #call(c) -> if c.args.len == args.len
+                    && arg_matches(c.args[0], args[0])
+                    && (args.len < 2 || arg_matches(c.args[1], args[1])) then e else h,
+                _ -> h,
+            };
+        };
+    }.h
+};
+
+/// Finds the top-level declaration ID in [a] whose body contains expression [target_eid], or `-1`.
+mix_find_enclosing_decl(a: AstArena, it: Sym, target_eid: ExprId) -> DeclId {
+    ld = mix_local_decl_ids(a);
+    loop d {
+        initial .found = -1;
+        while d < a.decls.len && found < 0;
+        (r0, b0) = if ld.contains(d) then (-1, Set()) else mix_decl_root_bound(a, it, d);
+        if r0 >= 0 {
+            hit = loop {
+                initial .stk: [FreeTask] = [FreeTask(eid: r0, bound: b0)];
+                initial .ok = false;
+                while stk.len > 0 && !ok;
+                (r, t) = match stk.pop() { p -> p };
+                (stk', ok') = if t.eid == target_eid then (r, true) else (
+                    mix_step_scope(a, it, r, t, false),
+                    false,
+                );
+            }.ok;
+            if hit {
+                found' = d;
+            };
+        };
+    }.found
+}
+
+/// Extracts scalar physical unit on [p], or `""`.
+mix_param_unit(a: AstArena, it: Sym, mt: UnitModTbl, p: Param) -> Str = match p.ty {
+    #none -> "",
+    tid -> us_scalar(u_shape_of_ty(a, it, mt.aliases, mt.struct_names, tid, U_DEP)),
+};
+
+/// Extracts scalar return physical unit on `#function` or `#method` declaration [did], or `""`.
+mix_fn_ret_unit(a: AstArena, it: Sym, mt: UnitModTbl, did: DeclId) -> Str {
+    rt = match arena_decl(a, u_unwrap_decl(a, did)) {
+        #function(f) -> f.ret_ty,
+        #method(m) -> m.ret_ty,
+        _ -> #none,
+    };
+    match rt { #none -> "", tid -> us_scalar(u_shape_of_ty(a, it, mt.aliases, mt.struct_names, tid, U_DEP)) }
+}
+
+/// Resolves remaining declared parameters and underlying function decl ID for top-level target [fnm],
+/// unwrapping chained top-level `mix` aliases when present.
+mix_resolve_target_params(ro: LowerRo, fnm: Str) -> ([Param], DeclId) {
+    fidx = ro.mod_env.fn_by_name.get(fnm) else #notFound -> @sentinel -1;
+    if fidx < 0 || fidx >= ro.mod_env.fns.len || ro.mod_env.fns[fidx].unit_idx != ro.unit_idx {
+        ([], -1)
+    } else {
+        did = u_unwrap_decl(ro.arena, ro.mod_env.fns[fidx].decl_id);
+        match arena_decl(ro.arena, did) {
+            #function(f) -> (f.params, did),
+            #bind(db) -> if !mix_is_call_expr(ro.arena, ro.it, db.value) { ([], -1) } else {
+                match mix_resolve_chain_in(
+                    ro.arena,
+                    ro.it,
+                    ro.mod_env.fns,
+                    ro.mod_env.fn_by_name,
+                    ro.unit_idx,
+                    db.value,
+                ) {
+                    #none -> ([], -1),
+                    ch -> {
+                        bps = mix_base_fn_params(ro.arena, ch.base_sig.decl_id);
+                        ns = ch.static_eids.len;
+                        rem = if ns <= bps.len then bps.slice(ns, bps.len) else [];
+                        (rem, ch.base_sig.decl_id)
+                    },
+                }
+            },
+            _ -> ([], -1),
+        }
+    }
+}
+
+/// Locates an immediate call site or enclosing block binding for local `mix(...)` [meid].
+mix_find_loc(a: AstArena, it: Sym, meid: ExprId) -> MixLoc = loop e {
+    initial .o = MixLoc(ic: -1, be: -1, bi: -1, bn: "", bx: false);
+    while e < a.exprs.len && o.ic < 0 && o.be < 0;
+    o' = match arena_expr(a, e) {
+        #call(c) -> if mix_unwrap_expr(a, c.callee) == meid then o with { ic = e } else o,
+        #block(blk) -> {
+            ix = loop k {
+                initial .h = -1;
+                while k < blk.stmts.len && h < 0;
+                h' = match arena_stmt(a, gi(blk.stmts, k, -1)) {
+                    #bind(sb) -> if mix_unwrap_expr(a, sb.value) == meid then k else h,
+                    _ -> h,
+                };
+            }.h;
+            if ix < 0 { o } else {
+                sid = gi(blk.stmts, ix, -1);
+                ex = match arena_stmt_dot_meta(a, sid) { #none -> false, m -> dot_bind_meta_any_exposed(m) };
+                nm = match arena_stmt(a, sid) {
+                    #bind(sb) -> if sb.targets.len == 1 {
+                        match sb.targets[0] { #name(s) -> rs(it, s), _ -> "" }
+                    } else { "" },
+                    _ -> "",
+                };
+                MixLoc(ic: -1, be: e, bi: ix, bn: nm, bx: ex)
+            }
+        },
+        _ -> o,
+    };
+}.o;
+
+/// Collects scoped worklist tasks for statements and tail after index [bi] in block [be].
+mix_blk_after(a: AstArena, it: Sym, be: ExprId, bi: int) -> [FreeTask] = match arena_expr(a, be) {
+    #block(blk) -> {
+        ss = blk.stmts.slice(bi + 1, blk.stmts.len);
+        st = loop k {
+            initial .s: [FreeTask] = [];
+            initial .b: Set(Str) = Set();
+            while k < ss.len;
+            (s', b') = match arena_stmt(a, gi(ss, k, -1)) {
+                #bind(sb) -> (
+                    s.push(FreeTask(eid: sb.value, bound: b)),
+                    fv_add_bind_targets(it, b, sb.targets),
+                ),
+                (#while(e) | #until(e) | #expr(e)) -> (s.push(FreeTask(eid: e, bound: b)), b),
+                #push(sp) -> (s.push(FreeTask(eid: sp.value, bound: b)), b),
+                #return(es) -> (s ++ for j in 0..<es.len { FreeTask(eid: gi(es, j, -1), bound: b) }, b),
+                _ -> (s, b),
+            };
+        };
+        match blk.tail { #none -> st.s, te -> st.s.push(FreeTask(eid: te, bound: st.b)) }
+    },
+    _ -> [],
+};
+
+/// Scans [t0] for direct call sites of [gnm] and reports whether [gnm] escapes as a first-class value.
+mix_scan_uses(a: AstArena, it: Sym, t0: [FreeTask], gnm: Str, m0_ok: bool) -> ([ExprId], bool) {
+    st = loop {
+        initial .stk = t0;
+        initial .cs: [ExprId] = [];
+        initial .esc = false;
+        while stk.len > 0;
+        (r, t) = match stk.pop() { p -> p };
+        (stk', cs', esc') = if t.bound.contains(gnm) { (r, cs, esc) } else {
+            match arena_expr(a, t.eid) {
+                #name(s) -> (r, cs, esc || rs(it, s) == gnm),
+                #call(c) -> {
+                    dir = match arena_expr(a, mix_unwrap_expr(a, c.callee)) {
+                        #name(s) -> rs(it, s) == gnm,
+                        _ -> false,
+                    };
+                    m0 = m0_ok
+                        && !t.bound.contains("mix")
+                        && mix_is_call_expr(a, it, t.eid)
+                        && mix_extract_target_name(a, it, c.args) == gnm;
+                    s0 = if dir || m0 then r else r.push(FreeTask(eid: c.callee, bound: t.bound));
+                    ap = loop k {
+                        initial .p = false;
+                        initial .s = s0;
+                        while k < c.args.len;
+                        (p', s') = if m0 && k == 0 then (p, s) else match (c.args[k].value, c.args[k].label) {
+                            (#none, (sy is SymId)) -> (p || rs(it, sy) == gnm, s),
+                            ((ve is int), _) -> (p, s.push(FreeTask(eid: ve, bound: t.bound))),
+                            _ -> (p, s),
+                        };
+                    };
+                    (ap.s, if dir then cs.push(t.eid) else cs, esc || ap.p)
+                },
+                #record(rfs) -> (
+                    mix_step_scope(a, it, r, t, false),
+                    cs,
+                    esc
+                        || loop k {
+                            initial .h = false;
+                            while k < rfs.len && !h;
+                            h' = rfs[k].value is #none && rs(it, rfs[k].name) == gnm;
+                        }.h,
+                ),
+                _ -> (mix_step_scope(a, it, r, t, false), cs, esc),
+            }
+        };
+    };
+    (st.cs, st.esc)
+}
+
+/// Checks and rescales a static `mix` argument [lv] (from [seid]) against parameter `ps[k]`'s physical unit.
+mix_rescale_static_val(
+    ro: LowerRo,
+    mt: UnitModTbl,
+    ps: [Param],
+    k: int,
+    seid: ExprId,
+    em: Emit,
+    lv: LowerVal,
+) -> (Emit, LowerVal) | CompileErr = if ro.unit_scan_skip || k < 0 || k >= ps.len { (em, lv) } else {
+    pu = mix_param_unit(ro.arena, ro.it, mt, ps[k]);
+    if pu == "" { (em, lv) } else {
+        tbl = build_caller_unit_table_for_expr(ro, seid);
+        au = infer_expr_unit_in_tbl(ro, tbl, seid);
+        if au == "" || alg_unit_equiv_key(au) == alg_unit_equiv_key(pu) { (em, lv) } else {
+            alg_emit_unit_call_arg_rescale(em, lv, au, pu)
+        }
+    }
+};
+
+/// Rescales uniform-unit dynamic parameters of a local static `mix` closure according to call-site map [um].
+mix_rescale_rem_params(
+    ro: LowerRo,
+    mt: UnitModTbl,
+    rem_ps: [Param],
+    um: Map(int, Str),
+    st0: LowerSt,
+    b0: IrBuilder,
+    ex0: ExtPool,
+    env0: Map(Str, LowerVal),
+) -> (IrBuilder, ExtPool, Map(Str, LowerVal)) | CompileErr = if ro.unit_scan_skip || um.len == 0 {
+    (b0, ex0, env0)
+} else {
+    st = loop j {
+        initial .b = b0;
+        initial .ex = ex0;
+        initial .env = env0;
+        initial .err: CompileErr | #none = #none;
+        while j < rem_ps.len && err is #none;
+        au = um.get(j) else #notFound -> "";
+        pu = if au != "" then mix_param_unit(ro.arena, ro.it, mt, rem_ps[j]) else "";
+        if au != "" && pu != "" && alg_unit_equiv_key(au) != alg_unit_equiv_key(pu) {
+            pnm = rs(ro.it, rem_ps[j].name);
+            match st0.env.get(pnm) {
+                #notFound -> {},
+                lv -> match alg_emit_unit_call_arg_rescale(Emit(b:, exts: ex), lv, au, pu) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (em1, lv1) -> {
+                        (b', ex', env') = (em1.b, em1.exts, env.set(pnm, lv1));
+                    },
+                },
+            };
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.b, st.ex, st.env) }
+};
+
+/// Seeds [gf0] with proven `[lo, hi]` parameter range bounds for remaining dynamic parameters of a `mix`
+/// body.
+mix_seed_param_guards(
+    ro: LowerRo,
+    env: Map(Str, LowerVal),
+    gf0: GuardFactTable,
+    base_decl_id: DeclId,
+    n_static: int,
+) -> GuardFactTable {
+    ps = mix_base_fn_params(ro.arena, base_decl_id);
+    me = ro.mod_env;
+    loop k {
+        initial .gf = gf0;
+        while k < ps.len;
+        if k >= n_static {
+            tid = match ps[k].ty { #none -> @sentinel -1, t -> t };
+            psig = if tid < 0 then "" else guard_name_sig(ro, env, rs(ro.it, ps[k].name));
+            rngs = if psig == "" then [] else extract_int_range_union(
+                ro.arena,
+                ro.it,
+                me.consts,
+                me.alias_canon,
+                me.alias_int_ranges,
+                tid,
+            );
+            if rngs.len >= 2 {
+                sp = loop r {
+                    initial .has = false;
+                    initial .lo = 0;
+                    initial .hi = 0;
+                    while r * 2 + 1 < rngs.len;
+                    (a, b) = (gi(rngs, r * 2, 1), gi(rngs, r * 2 + 1, 0));
+                    if a <= b {
+                        (has', lo', hi') = if !has { (true, a, b) } else {
+                            (true, if a < lo then a else lo, if b > hi then b else hi)
+                        };
+                    };
+                };
+                if sp.has {
+                    gf' = gft_record_hi(gft_record_lo(gf, psig, sp.lo), psig, sp.hi);
+                };
+            };
+        };
+    }.gf
+}
