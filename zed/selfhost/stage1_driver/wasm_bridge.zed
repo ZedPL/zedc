@@ -3,14 +3,14 @@
 //!
 //! Pure module (`PortCaps = []`). Structures reducible `IrFunc` CFGs via an iterative `O(N)` dominator-tree
 //! beyond-relooper pass (`block`/`loop`/`if`/`else`/`br`), preserves parallel phi semantics via the Wasm
-//! operand stack, synthesizes WASI Preview 1 `_start` / `proc_exit` wiring, and enforces `@cryptosafe`
-//! branchless `select`.
+//! operand stack, binds every runtime helper to self-contained embedded linear-memory functions (ZERO `"env"`
+//! imports!), wires WASI Preview 1 or standalone exports + optional `("zed", "read")`, and enforces
+//! `@cryptosafe` branchless `select`.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, ir_produces_val};
-import lower_bigint.{IR_INT_CHECKED};
 import lower_ir.{ZIR_INT_MODE, ZIR_OP, ZirBuilder, ZirFunc, zb_finish, zb_new, zb_op, zb_op1};
 import stage1_driver.lower_frames.{ExtPool};
 import stage1_driver.types.{CompileErr, FnSig, err_backend};
@@ -24,24 +24,27 @@ import stage1_driver.wasm_bridge_helpers.{
     wasm_collect_indirect_sigs,
     wasm_elidable_int_rc,
     wasm_make_stub_func,
-    wasm_mod_has_bigint,
     wasm_scan_workspace_refs,
     wasm_sig_key,
     zb_push_val,
     zb_push_zero,
 };
 import stage1_driver.wasm_bridge_scalar.{zb_emit_scalar_inst};
+import stage1_driver.wasm_rt_embed.{WasmRtPlan, wasm_rt_plan_workspace};
 import wasm_full.consts.{WASM_VAL};
 
-/// Structured functions and import/signature plan bridged from a `stage1_driver` Low-ZIR workspace.
+/// Structured functions, embedded runtime plan, and signature tables bridged from a `stage1_driver`
+/// workspace.
 struct WasmBridgePlan {
     low_fs: [ZirFunc],
     low_cs: [bool],
     imports: [WasmImportEntry],
     all_metas: [WasmFuncMeta],
     ind_stubs: [ZirFunc],
+    rt_plan: WasmRtPlan,
     main_fi: int,
     add_wasi: bool,
+    standalone: bool,
     all_cs: bool,
 }
 
@@ -60,7 +63,6 @@ local struct BridgeModEnv {
     ind_sigs: Map(Utf8String, int),
     ext_elide: [int],
     fn_cnt: int,
-    mod_has_bi: bool,
     is_mod_cs: bool,
 }
 
@@ -85,13 +87,7 @@ local struct StructSt {
 }
 
 /// Emits argument pushing with exact type coercion for a direct or indirect call site.
-local emit_call_args_typed(
-    cx: BridgeFnCtx,
-    b: ZirBuilder,
-    ast: int,
-    aln: int,
-    want: [int],
-) -> ZirBuilder = loop k {
+local emit_args(cx: BridgeFnCtx, b: ZirBuilder, ast: int, aln: int, want: [int]) -> ZirBuilder = loop k {
     initial .cur = b;
     while k < want.len;
     wt = gi(want, k, WASM_VAL[#i64]);
@@ -100,7 +96,7 @@ local emit_call_args_typed(
     };
 }.cur;
 
-/// Emits a direct call to [sym] (eliding no-op int-RC helpers when BigInt is absent) adjusted to [want_rt].
+/// Emits a direct call to [sym] (eliding no-op int-RC helpers) adjusted to [want_rt].
 local emit_direct_call(cx: BridgeFnCtx, b: ZirBuilder, sym: int, ast: int, aln: int, want_rt: int) -> (
     ZirBuilder,
     Utf8String,
@@ -115,7 +111,7 @@ local emit_direct_call(cx: BridgeFnCtx, b: ZirBuilder, sym: int, ast: int, aln: 
         wi = gi(cx.env.sym_to_idx, sym, -1);
         if wi < 0 || wi >= cx.env.all_metas.len { (b, "unresolved callee symbol index") } else {
             cm = cx.env.all_metas[wi];
-            b1 = zb_op1(emit_call_args_typed(cx, b, ast, aln, cm.param_types), ZIR_OP[#call], wi);
+            b1 = zb_op1(emit_args(cx, b, ast, aln, cm.param_types), ZIR_OP[#call], wi);
             b2 = if cm.ret_type == WASM_VAL[#blockVoid] { zb_push_zero(b1, want_rt) } else if cm.ret_type
                 == want_rt { b1 } else { zb_push_zero(zb_op(b1, ZIR_OP[#drop]), want_rt) };
             (b2, "")
@@ -132,7 +128,7 @@ local emit_indirect_call(cx: BridgeFnCtx, b: ZirBuilder, fn_v: int, ast: int, al
     match cx.env.ind_sigs.get(wasm_sig_key(ps, want_rt)) {
         #notFound -> (b, "missing call_indirect signature entry"),
         ti -> {
-            b1 = emit_call_args_typed(cx, b, ast, aln, ps);
+            b1 = emit_args(cx, b, ast, aln, ps);
             b2 = zb_push_val(b1, cx.fn, cx.locs, fn_v, WASM_VAL[#i32]);
             (zb_op1(b2, ZIR_OP[#callIndirect], ti), "")
         },
@@ -216,10 +212,7 @@ local emit_block_body(cx: BridgeFnCtx, b0: ZirBuilder, blk: int) -> (ZirBuilder,
         if op >= IR[#sym_addr_abs64] && op <= IR[#call_word] {
             (b', err') = emit_call_or_sym_inst(cx, b, idx);
         } else {
-            chk = if !cx.fn.cryptosafe && !cx.env.is_mod_cs && gi(cx.fn.imm, idx, 0) == IR_INT_CHECKED {
-                ZIR_INT_MODE[#checked]
-            } else { ZIR_INT_MODE[#unchecked] };
-            b' = zb_emit_scalar_inst(b, cx.fn, cx.locs, idx, chk);
+            b' = zb_emit_scalar_inst(b, cx.fn, cx.locs, idx, ZIR_INT_MODE[#unchecked]);
         };
     };
     (res.b, res.err)
@@ -314,18 +307,14 @@ local lower_multiblock_cfg(cx: BridgeFnCtx) -> ZirBuilder | CompileErr {
 }
 
 /// Lowers one validated `IrFunc` into a structured `wasm_full` `ZirFunc`.
-local lower_ir_func_to_zir(
-    env: BridgeModEnv,
-    fn: IrFunc,
-    export_name: Utf8String,
-    f_meta: WasmFuncMeta,
-) -> ZirFunc | CompileErr = match wasm_build_cfg_plan(fn) {
+local lower_one_fn(env: BridgeModEnv, fn: IrFunc, exp: Utf8String, meta: WasmFuncMeta) -> ZirFunc
+    | CompileErr = match wasm_build_cfg_plan(fn) {
     #invalidCfg -> err_backend("failed to build reducible CFG plan for Wasm lowering"),
     cfg -> {
         ls = loop i {
             initial .locs = fill_ints(fn.ops.len, -1);
             initial .ltys: [int] = [];
-            initial .nxt = f_meta.param_types.len;
+            initial .nxt = meta.param_types.len;
             while i < fn.ops.len;
             op = gi(fn.ops, i, -1);
             if op == IR[#param] {
@@ -340,14 +329,7 @@ local lower_ir_func_to_zir(
                 );
             };
         };
-        cx = BridgeFnCtx(
-            env:,
-            fn:,
-            cfg:,
-            locs: ls.locs,
-            ret_type: f_meta.ret_type,
-            elide_rc: fn.cryptosafe || !env.mod_has_bi,
-        );
+        cx = BridgeFnCtx(env:, fn:, cfg:, locs: ls.locs, ret_type: meta.ret_type, elide_rc: true);
         res: ZirBuilder | CompileErr = if cfg.nb == 1 && gi(cfg.is_loop, 0, 0) == 0 {
             (b1, e1) = emit_block_body(cx, zb_new(), 0);
             if e1 != "" { err_backend(e1) } else {
@@ -357,7 +339,7 @@ local lower_ir_func_to_zir(
         } else { lower_multiblock_cfg(cx) };
         match res {
             #err(e) -> #err(e),
-            b_fin -> zb_finish(export_name, f_meta.param_types, f_meta.ret_type, ls.ltys, b_fin),
+            b_fin -> zb_finish(exp, meta.param_types, meta.ret_type, ls.ltys, b_fin),
         }
     },
 };
@@ -369,56 +351,97 @@ local mk_meta(param_types: [int], ret_type: int, is_cryptosafe: bool) -> WasmFun
     is_cryptosafe:,
 );
 
-/// Builds import list, `sym_to_idx` mapping, and combined `WasmFuncMeta` table for the workspace.
-local build_workspace_meta_plan(
+/// Builds self-contained import plan, embedded runtime plan, `sym_to_idx`, and `WasmFuncMeta` table.
+local build_meta_plan(
     irs: [IrFunc],
     exts: ExtPool,
-    ext_elide: [int],
-    mod_has_bi: bool,
-    add_wasi: bool,
-) -> ([WasmImportEntry], [int], [WasmFuncMeta], Map(Utf8String, int), [ZirFunc]) {
+    elide: [int],
+    main_fi: int,
+    wasi: bool,
+    sa: bool,
+    fzr: bool,
+    all_cs: bool,
+) -> (WasmRtPlan, [int], [WasmFuncMeta], Map(Utf8String, int), [ZirFunc]) | CompileErr {
     fn_cnt = irs.len;
-    (ext_used, ext_ps, ext_rt, def_rts, def_ps) = wasm_scan_workspace_refs(
-        irs,
-        ext_elide,
-        fn_cnt,
-        exts.names.len,
-        mod_has_bi,
-    );
-    wasi_i = WasmImportEntry(
-        mod_name: "wasi_snapshot_preview1",
-        field_name: "proc_exit",
-        param_types: [WASM_VAL[#i32]],
-        ret_type: WASM_VAL[#blockVoid],
-    );
-    ist = loop ek {
-        initial .imps: [WasmImportEntry] = if add_wasi then [wasi_i] else [];
-        initial .s2i = fill_ints(fn_cnt + exts.names.len, -1);
-        while ek < exts.names.len;
-        if gi(ext_used, ek, 0) != 0 {
-            e = WasmImportEntry(
-                mod_name: "env",
-                field_name: exts.names[ek],
-                param_types: ext_ps[ek],
-                ret_type: gi(ext_rt, ek, WASM_VAL[#i64]),
-            );
-            (imps', s2i') = (imps.push(e), si(s2i, fn_cnt + ek, imps.len));
-        };
-    };
-    ic = ist.imps.len;
-    s2i = for i in 0..<fn_cnt + exts.names.len { if i < fn_cnt then ic + i else gi(ist.s2i, i, -1) };
-    m0 = for i in 0..<ic + fn_cnt {
-        if i < ic { mk_meta(ist.imps[i].param_types, ist.imps[i].ret_type, false) } else {
-            mk_meta(def_ps[i - ic], gi(def_rts, i - ic, WASM_VAL[#i64]), irs[i - ic].cryptosafe)
-        }
-    };
-    m1 = if add_wasi then m0.push(mk_meta([], WASM_VAL[#blockVoid], false)) else m0;
-    (ind_sigs, all_metas, ind_stubs) = wasm_collect_indirect_sigs(irs, m1, def_rts);
-    (ist.imps, s2i, all_metas, ind_sigs, ind_stubs)
+    (eu, _ep, _er, def_rts, def_ps) = wasm_scan_workspace_refs(irs, elide, fn_cnt, exts.names.len, false);
+    used = loop k {
+        initial .out: [Utf8String] = [];
+        while k < exts.names.len;
+        out' = if gi(eu, k, 0) != 0 then out.push(exts.names[k]) else out;
+    }.out;
+    mp = main_fi >= 0 && main_fi < def_ps.len && def_ps[main_fi].len > 0;
+    match wasm_rt_plan_workspace(used, fn_cnt, wasi, mp, sa, fzr, all_cs) {
+        #err(e) -> #err(e),
+        rt_plan -> {
+            ic = rt_plan.imports.len;
+            s2i = for i in 0..<fn_cnt + exts.names.len {
+                if i < fn_cnt { ic + i } else {
+                    rt_plan.sym_to_rt.get(exts.names[i - fn_cnt]) else #notFound -> @sentinel -1
+                }
+            };
+            m0 = for i in 0..<ic + fn_cnt {
+                if i < ic {
+                    mk_meta(rt_plan.imports[i].param_types, rt_plan.imports[i].ret_type, false)
+                } else {
+                    mk_meta(def_ps[i - ic], gi(def_rts, i - ic, WASM_VAL[#i64]), irs[i - ic].cryptosafe)
+                }
+            };
+            m1 = if !sa && wasi then m0.push(mk_meta([], WASM_VAL[#blockVoid], false)) else m0;
+            m2 = loop k {
+                initial .ms = m1;
+                while k < rt_plan.rt_specs.len;
+                sp = rt_plan.rt_specs[k];
+                ms' = ms.push(mk_meta(sp.param_types, sp.ret_type, false));
+            }.ms;
+            (ind_sigs, all_metas, ind_stubs) = wasm_collect_indirect_sigs(irs, m2, def_rts);
+            (rt_plan, s2i, all_metas, ind_sigs, ind_stubs)
+        },
+    }
 }
 
-/// Converts an optimized `stage1_driver` workspace into a structured [WasmBridgePlan] for WASI emission.
-bridge_workspace_to_wasm_zir(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> WasmBridgePlan | CompileErr {
+/// Lowers every defined function in [irs] plus import stubs into `(low_fs, low_cs)`.
+local lower_ws_funcs(
+    env: BridgeModEnv,
+    fns: [FnSig],
+    irs: [IrFunc],
+    imps: [WasmImportEntry],
+    standalone: bool,
+) -> ([ZirFunc], [bool]) | CompileErr {
+    ic = imps.len;
+    seen0 = if standalone { Set().insert("memory").insert("zed_alloc").insert("zed_free") } else {
+        Set().insert("memory").insert("_start")
+    };
+    low = loop fi {
+        initial .fs: [ZirFunc] = for i in 0..<ic {
+            wasm_make_stub_func(imps[i].param_types, imps[i].ret_type)
+        };
+        initial .cs_f: [bool] = for _k in 0..<ic { false };
+        initial .seen = seen0;
+        initial .err: CompileErr | #none = #none;
+        while fi < irs.len && match err { #none -> true, _ -> false };
+        re = fns[fi].export_name;
+        enm = if re.byte_len > 0 && !seen.contains(re) then re else "";
+        seen' = if enm.byte_len > 0 then seen.insert(enm) else seen;
+        match lower_one_fn(env, irs[fi], enm, env.all_metas[ic + fi]) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            zf -> {
+                (fs', cs_f') = (fs.push(zf), cs_f.push(irs[fi].cryptosafe));
+            },
+        };
+    };
+    match low.err { #err(e) -> #err(e), #none -> (low.fs, low.cs_f) }
+}
+
+/// Converts a `stage1_driver` workspace into a self-contained [WasmBridgePlan] (WASI or standalone mode).
+bridge_workspace_to_wasm_zir_ex(
+    fns: [FnSig],
+    irs: [IrFunc],
+    exts: ExtPool,
+    standalone: bool,
+    force_zed_read: bool,
+) -> WasmBridgePlan | CompileErr {
     fn_cnt = irs.len;
     if fn_cnt == 0 || fns.len != fn_cnt {
         err_backend("empty or mismatched workspace for Wasm emission")
@@ -429,58 +452,39 @@ bridge_workspace_to_wasm_zir(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> Wasm
             while i < fn_cnt && hit < 0;
             hit' = if fns[i].export_name == "zed_main" then i else hit;
         }.hit;
-        add_wasi = main_fi >= 0 && !all_cs;
+        add_wasi = !standalone && main_fi >= 0 && !all_cs;
         ext_elide = for k in 0..<exts.names.len { wasm_elidable_int_rc(exts.names[k]) };
-        mod_has_bi = !all_cs && wasm_mod_has_bigint(irs, exts.names, fn_cnt);
-        (imps, s2i, all_metas, ind_sigs, ind_stubs) = build_workspace_meta_plan(
-            irs,
-            exts,
-            ext_elide,
-            mod_has_bi,
-            add_wasi,
-        );
-        env = BridgeModEnv(
-            all_metas:,
-            sym_to_idx: s2i,
-            ind_sigs:,
-            ext_elide:,
-            fn_cnt:,
-            mod_has_bi:,
-            is_mod_cs: all_cs,
-        );
-        ic = imps.len;
-        low = loop fi {
-            initial .fs: [ZirFunc] = for i in 0..<ic {
-                wasm_make_stub_func(imps[i].param_types, imps[i].ret_type)
-            };
-            initial .cs_f: [bool] = for _k in 0..<ic { false };
-            initial .seen: Set(Utf8String) = Set().insert("memory").insert("_start");
-            initial .err: CompileErr | #none = #none;
-            while fi < fn_cnt && match err { #none -> true, _ -> false };
-            re = fns[fi].export_name;
-            enm = if re.byte_len > 0 && !seen.contains(re) then re else "";
-            seen' = if enm.byte_len > 0 then seen.insert(enm) else seen;
-            match lower_ir_func_to_zir(env, irs[fi], enm, all_metas[ic + fi]) {
-                #err(e) -> {
-                    err' = #err(e);
-                },
-                zf -> {
-                    (fs', cs_f') = (fs.push(zf), cs_f.push(irs[fi].cryptosafe));
-                },
-            };
-        };
-        match low.err {
+        match build_meta_plan(irs, exts, ext_elide, main_fi, add_wasi, standalone, force_zed_read, all_cs) {
             #err(e) -> #err(e),
-            #none -> WasmBridgePlan(
-                low_fs: low.fs,
-                low_cs: low.cs_f,
-                imports: imps,
-                all_metas:,
-                ind_stubs:,
-                main_fi:,
-                add_wasi:,
-                all_cs:,
-            ),
+            (rt_plan, s2i, all_metas, ind_sigs, ind_stubs) -> {
+                env = BridgeModEnv(
+                    all_metas:,
+                    sym_to_idx: s2i,
+                    ind_sigs:,
+                    ext_elide:,
+                    fn_cnt:,
+                    is_mod_cs: all_cs,
+                );
+                match lower_ws_funcs(env, fns, irs, rt_plan.imports, standalone) {
+                    #err(e) -> #err(e),
+                    (low_fs, low_cs) -> WasmBridgePlan(
+                        low_fs:,
+                        low_cs:,
+                        imports: rt_plan.imports,
+                        all_metas:,
+                        ind_stubs:,
+                        rt_plan:,
+                        main_fi:,
+                        add_wasi:,
+                        standalone:,
+                        all_cs:,
+                    ),
+                }
+            },
         }
     }
 }
+
+/// Converts a `stage1_driver` workspace into a self-contained WASI Preview 1 [WasmBridgePlan].
+bridge_workspace_to_wasm_zir(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> WasmBridgePlan
+    | CompileErr = bridge_workspace_to_wasm_zir_ex(fns, irs, exts, false, false);

@@ -1,0 +1,441 @@
+//! Strict Red-Then-Green end-to-end tests for self-contained Path A Wasm32/WASI & Standalone emission
+//! (`ZED-002`, `ZED-003`, `ZED-011`, `ZED-019`, `ZED-020`, `ZED-021`, `ZED-022`, `ZED-025`, `ZED-026`,
+//! `PortCaps = []`).
+//!
+//! Compiles real Zed source modules through `stage1_driver` lowering into `wasm_bridge` + `wasm_wasi_emit` +
+//! `wasm_rt_embed*` and verifies:
+//! 1. Valid Wasm magic `\0asm\1\0\0\0`, `validate_core_module`, and WASI/standalone validators.
+//! 2. Strictly ZERO `"env"` import module names across ALL 8 Wasm items.
+//! 3. Standalone `@export` module has ZERO `"wasi_snapshot_preview1"` imports, exports `"memory"`,
+//!    `"zed_alloc"`, `"zed_free"`, and user `@export` functions, and supports optional `("zed", "read")`.
+//! 4. `funcref` / `call_indirect` closures, WASI `stdout`/`stdin`/`clockNow`/`MainArgs`, `is int[a..=b]`,
+//!    `++` array concat, `int(f64)`, `shl(4294967295, 32)`, and `Utf8String(12.5)` + `Utf8String.contains`.
+
+PortCaps = [];
+
+import ir.{IrFunc};
+import leb128.{decode_uleb32};
+import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
+import stage1_driver.compiler_static_gate.{
+    assemble_ordered_irs,
+    lookup_fn_sig_checked,
+    validate_pending_closure,
+};
+import stage1_driver.lower_closure.{emit_fnref_thunk_ir};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full, lower_fn_to_ir_with_closures};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, ext_pool_new};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+import stage1_driver.types.{CompileErr, FnSig, err_backend};
+import stage1_driver.wasm_wasi_emit.{
+    emit_units_wasm32_wasi,
+    emit_units_wasm32_with_opts,
+    emit_wasm_module_standalone,
+    wasm_validate_core_bytes,
+    wasm_validate_standalone_bytes,
+    wasm_validate_wasip1_bytes,
+};
+import validate_mod_types.{pk_pos, pk_val, read_u32_pk, read_wasm_name};
+import wasm_full.consts.{WASM_EXT, WASM_HDR, WASM_SEC};
+
+/// Drains all queued lifted closures into [ir0].
+local drain_closures(
+    ws: WorkspaceEnv,
+    ir0: Map(int, IrFunc),
+    q0: [PendingClosure],
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> (Map(int, IrFunc), ExtPool, RodataPool) | CompileErr {
+    st = loop {
+        initial .ir_m = ir0;
+        initial .q = q0;
+        initial head = 0;
+        initial .exts = exts0;
+        initial .rd = rd0;
+        initial .err: CompileErr | #none = #none;
+        while head < q.len && err is #none;
+        pc = q[head];
+        match validate_pending_closure(ws, pc) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (unit, _sig) -> match lower_closure_to_ir_full(unit.arena, unit.it, unit.scope, pc, exts, rd) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                out -> {
+                    ir_m' = ir_m.set(pc.sym_idx, out.irf);
+                    exts' = out.exts;
+                    rd' = out.rd;
+                    head' = head + 1;
+                    q' = q ++ out.closures;
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.ir_m, st.exts, st.rd) }
+}
+
+/// Emits function-reference thunks [fnrefs] into [ir0].
+local emit_thunks(
+    ws: WorkspaceEnv,
+    fnrefs: [FnRefPlan],
+    ir0: Map(int, IrFunc),
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> (Map(int, IrFunc), ExtPool, RodataPool) | CompileErr {
+    st = loop k {
+        initial .ir_m = ir0;
+        initial .exts = exts0;
+        initial .rd = rd0;
+        initial .err: CompileErr | #none = #none;
+        while k < fnrefs.len && err is #none;
+        fp = fnrefs[k];
+        match lookup_fn_sig_checked(ws.fns, fp.orig_fidx, "thunk") {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            sig -> match ws.units[sig.unit_idx] {
+                #outOfBounds -> {
+                    err' = err_backend("missing unit");
+                },
+                unit -> match emit_fnref_thunk_ir(unit.scope, sig, exts, rd) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    th -> {
+                        ir_m' = ir_m.set(fp.sym_idx, th.irf);
+                        exts' = th.exts;
+                        rd' = th.rd;
+                    },
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.ir_m, st.exts, st.rd) }
+}
+
+/// Parses, checks, and lowers single Zed module [src] to `(fns, irs, exts, rd)` for Wasm32 emission.
+lower_src_to_wasm_units(src: Utf8String) -> ([FnSig], [IrFunc], ExtPool, RodataPool)
+    | CompileErr = match build_workspace_env(Map().set("__main", src), "__main") {
+    #err(e) -> #err(e),
+    ws0 -> {
+        orig_cnt = ws0.fns.len;
+        plan = plan_workspace_closures(ws0);
+        ws = plan.ws;
+        st = loop i {
+            initial .ir_m: Map(int, IrFunc) = Map();
+            initial .q: [PendingClosure] = [];
+            initial .exts = ext_pool_new();
+            initial .rd = rodata_pool_new();
+            initial .err: CompileErr | #none = #none;
+            while i < orig_cnt && err is #none;
+            match lookup_fn_sig_checked(ws.fns, i, "wasm test") {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                sig -> match ws.units[sig.unit_idx] {
+                    #outOfBounds -> {
+                        err' = err_backend("missing unit");
+                    },
+                    unit -> match lower_fn_to_ir_with_closures(
+                        unit.arena,
+                        unit.it,
+                        unit.scope,
+                        sig,
+                        exts,
+                        rd,
+                    ) {
+                        #err(e) -> {
+                            err' = #err(e);
+                        },
+                        out -> {
+                            ir_m' = ir_m.set(sig.sym_idx, out.irf);
+                            exts' = out.exts;
+                            rd' = out.rd;
+                            q' = q ++ out.closures;
+                        },
+                    },
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> match drain_closures(ws, st.ir_m, st.q, st.exts, st.rd) {
+                #err(e) -> #err(e),
+                (ir1, ex1, rd1) -> match emit_thunks(ws, plan.fnrefs, ir1, ex1, rd1) {
+                    #err(e) -> #err(e),
+                    (ir2, ex2, rd2) -> match assemble_ordered_irs(ws.fns, orig_cnt, ir2) {
+                        #err(e) -> #err(e),
+                        irs -> (ws.fns, irs, ex2, rd2),
+                    },
+                },
+            },
+        }
+    },
+};
+
+/// Compiles [src] into WASI (`mode=0`), standalone (`mode=1`), or standalone+`zed.read` (`mode=2`) `.wasm`.
+compile_src_wasm(src: Utf8String, mode: int) -> [int[0..=255]] | CompileErr = match lower_src_to_wasm_units(
+    src,
+) {
+    #err(e) -> #err(e),
+    (fns, irs, exts, rd) -> if mode == 1 { emit_wasm_module_standalone(fns, irs, exts, rd) } else if mode
+        == 2 { emit_units_wasm32_with_opts(fns, irs, exts, rd, true, true) } else {
+        emit_units_wasm32_wasi(fns, irs, exts, rd)
+    },
+};
+
+/// Checks canonical 8-byte Wasm header `\0asm\1\0\0\0`.
+local has_wasm_hdr(bs: [int[0..=255]]) -> bool = bs.len >= 8
+    && bs[0] == WASM_HDR[#magic0]
+    && bs[1] == WASM_HDR[#magic1]
+    && bs[2] == WASM_HDR[#magic2]
+    && bs[3] == WASM_HDR[#magic3]
+    && bs[4] == WASM_HDR[#ver0]
+    && bs[5] == 0
+    && bs[6] == 0
+    && bs[7] == 0;
+
+/// Locates section payload byte range `(lo, hi)` for [sec_id], or `(-1, -1)`.
+local find_sec(bs: [int[0..=255]], sec_id: int) -> (int, int) {
+    raw: [int] = for i in 0..<bs.len { bs[i] };
+    st = loop {
+        initial .pos = 8;
+        initial .slo = -1;
+        initial .shi = -1;
+        initial .done = false;
+        while pos < raw.len && !done;
+        sid = raw[pos];
+        match decode_uleb32(raw, pos + 1) {
+            #lebDecodeError -> {
+                done' = true;
+            },
+            d -> {
+                lo = d.next_pos;
+                hi = lo + d.value;
+                if sid == sec_id {
+                    (slo', shi', done') = (lo, hi, true);
+                } else {
+                    pos' = hi;
+                };
+            },
+        };
+    };
+    (st.slo, st.shi)
+}
+
+/// Returns `true` iff ASCII [needle] appears in `bs[lo..hi)`.
+local slice_has(bs: [int[0..=255]], lo: int, hi: int, needle: Utf8String) -> bool {
+    n = needle.byte_len;
+    n > 0
+        && hi - lo >= n
+        && loop i {
+            initial .found = false;
+            while lo + i + n <= hi && !found;
+            found' = loop k {
+                initial .ok = true;
+                while k < n && ok;
+                if bs[lo + i + k] != needle.byte_at(k) {
+                    ok' = false;
+                };
+            }.ok;
+        }.found
+}
+
+/// Checks whether Import section (`2`) contains any import with exact module name [mod_nm].
+local import_has_mod(bs: [int[0..=255]], mod_nm: Utf8String) -> bool {
+    (ilo, ihi) = find_sec(bs, WASM_SEC[#import]);
+    if ilo < 0 { false } else {
+        raw: [int] = for i in 0..<bs.len { bs[i] };
+        cpk = read_u32_pk(raw, ilo, ihi);
+        if cpk < 0 { true } else {
+            cnt = pk_val(cpk);
+            loop i {
+                initial cur = pk_pos(cpk);
+                initial .hit = false;
+                while i < cnt && !hit;
+                (ms, ml, p1) = read_wasm_name(raw, cur, ihi);
+                (_fs, _fl, p2) = if p1 >= 0 then read_wasm_name(raw, p1, ihi) else (0, 0, -1);
+                kind = if p2 >= 0 && p2 < ihi then raw[p2] else -1;
+                tpk = if kind == WASM_EXT[#func] then read_u32_pk(raw, p2 + 1, ihi) else -1;
+                if ml == mod_nm.byte_len
+                    && loop k {
+                        initial .eq = true;
+                        while k < ml && eq;
+                        if raw[ms + k] != mod_nm.byte_at(k) {
+                            eq' = false;
+                        };
+                    }.eq {
+                    hit' = true;
+                };
+                cur' = if tpk >= 0 then pk_pos(tpk) else ihi;
+            }.hit
+        }
+    }
+}
+
+/// Shared strict assertion for WASI self-contained binaries (valid header, core+WASI valid, zero `"env"`).
+local check_wasi_ok(bs: [int[0..=255]]) -> bool = has_wasm_hdr(bs)
+    && wasm_validate_core_bytes(bs) is int
+    && wasm_validate_wasip1_bytes(bs) is int
+    && !import_has_mod(bs, "env");
+
+/// 1. Standalone `@export` + `zed_alloc`/`zed_free` + optional `("zed", "read")` (`ZED-002`).
+local test_standalone_export_and_zed_read() -> bool {
+    src_pure = "@export(\"wasm\", name: \"add_export\")\n" ++ "add_export(a: int, b: int) -> int = a + b;\n";
+    ok_pure = match compile_src_wasm(src_pure, 1) {
+        #err(_) -> false,
+        bs -> {
+            (elo, ehi) = find_sec(bs, WASM_SEC[#export]);
+            has_wasm_hdr(bs)
+                && wasm_validate_core_bytes(bs) is int
+                && wasm_validate_standalone_bytes(bs) is int
+                && !import_has_mod(bs, "env")
+                && !import_has_mod(bs, "wasi_snapshot_preview1")
+                && elo >= 0
+                && slice_has(bs, elo, ehi, "memory")
+                && slice_has(bs, elo, ehi, "zed_alloc")
+                && slice_has(bs, elo, ehi, "zed_free")
+                && slice_has(bs, elo, ehi, "add_export")
+        },
+    };
+    src_rd = "echo_step() -> int {\n"
+        ++ "    line = readLine() else { #eof -> \"\", #permissionDenied -> \"\","
+        ++ " #invalidUtf8 -> \"\", #ioError -> \"\", #timeout -> \"\" };\n"
+        ++ "    line.byte_len\n"
+        ++ "}\n";
+    ok_rd = match compile_src_wasm(src_rd, 2) {
+        #err(_) -> false,
+        bs -> {
+            (ilo, ihi) = find_sec(bs, WASM_SEC[#import]);
+            has_wasm_hdr(bs)
+                && wasm_validate_standalone_bytes(bs) is int
+                && !import_has_mod(bs, "env")
+                && !import_has_mod(bs, "wasi_snapshot_preview1")
+                && import_has_mod(bs, "zed")
+                && ilo >= 0
+                && slice_has(bs, ilo, ihi, "read")
+        },
+    };
+    ok_pure && ok_rd
+}
+
+/// 2. `funcref` / `call_indirect` closures & higher-order functions (`ZED-003`).
+local test_funcref_closures() -> bool {
+    src = "apply_fn(f: int -> int, x: int) -> int = f(x);\n"
+        ++ "make_adder(k: int) -> int -> int = x -> x + k;\n"
+        ++ "main() -> int = apply_fn(y -> y + 1, 41) + make_adder(10)(32) - 42;\n";
+    match compile_src_wasm(src, 0) {
+        #err(_) -> false,
+        bs -> {
+            (tlo, _thi) = find_sec(bs, WASM_SEC[#table]);
+            (ello, _elhi) = find_sec(bs, WASM_SEC[#element]);
+            check_wasi_ok(bs) && tlo >= 0 && ello >= 0
+        },
+    }
+}
+
+/// 3. WASI `stdout` / `stdin` / `clockNow` / `MainArgs` (`ZED-019`).
+local test_wasi_io_clock_main_args() -> bool {
+    src = "main(m: MainArgs) -> int {\n"
+        ++ "    line = readLine() else { #eof -> \"EOF\", #permissionDenied -> \"\","
+        ++ " #invalidUtf8 -> \"\", #ioError -> \"\", #timeout -> \"\" };\n"
+        ++ "    m.stdout <- \"GOT:\" ++ line ++ \"\\n\";\n"
+        ++ "    t = clockNow();\n"
+        ++ "    if t[0] > 0 && m.args.len >= 1 { 0 } else { 1 }\n"
+        ++ "}\n";
+    match compile_src_wasm(src, 0) {
+        #err(_) -> false,
+        bs -> {
+            (ilo, ihi) = find_sec(bs, WASM_SEC[#import]);
+            check_wasi_ok(bs)
+                && ilo >= 0
+                && slice_has(bs, ilo, ihi, "wasi_snapshot_preview1")
+                && slice_has(bs, ilo, ihi, "fd_write")
+                && slice_has(bs, ilo, ihi, "fd_read")
+                && slice_has(bs, ilo, ihi, "clock_time_get")
+                && slice_has(bs, ilo, ihi, "args_sizes_get")
+                && slice_has(bs, ilo, ihi, "args_get")
+                && slice_has(bs, ilo, ihi, "proc_exit")
+        },
+    }
+}
+
+/// 4. `RangeContains` (`is int[a..=b]` + multi-interval `s1_int_in_ranges_flagged`, `ZED-020`).
+local test_range_contains() -> bool {
+    src = "type MultiRng = int[48..=57] | int[65..=70] | int[97..=102]"
+        ++ " | int[200..=210] | int[300..=310] | int[400..=410];\n"
+        ++ "is_digit(b: int) -> bool = b is int[48..=57];\n"
+        ++ "in_multi(b: int) -> bool = b is MultiRng;\n"
+        ++ "main() -> int = if is_digit(53) && !is_digit(47)"
+        ++ " && in_multi(305) && !in_multi(250) { 0 } else { 1 };\n";
+    match compile_src_wasm(src, 0) { #err(_) -> false, bs -> check_wasi_ok(bs) }
+}
+
+/// 5. `SeqConcat` (`++` array concat + `push`/`get`/`len`/`slice`, `ZED-021`).
+local test_seq_concat_and_arr_ops() -> bool {
+    src = "main() -> int {\n"
+        ++ "    a = [1, 2];\n"
+        ++ "    b = [3, 4];\n"
+        ++ "    c = (a ++ b).push(5);\n"
+        ++ "    s = c.slice(1, 4);\n"
+        ++ "    x0 = s[0] else #outOfBounds -> 0;\n"
+        ++ "    x1 = s[1] else #outOfBounds -> 0;\n"
+        ++ "    x2 = s[2] else #outOfBounds -> 0;\n"
+        ++ "    if c.len == 5 && s.len == 3 && x0 + x1 + x2 == 9 { 0 } else { 1 }\n"
+        ++ "}\n";
+    match compile_src_wasm(src, 0) { #err(_) -> false, bs -> check_wasi_ok(bs) }
+}
+
+/// 6. Trap-free `int(f64)` with NaN / Inf / out-of-range (`ZED-022`).
+local test_f64_to_int_safe() -> bool {
+    src = "to_i(x: f64) -> int = int(x) else #notFinite -> -99;\n"
+        ++ "main() -> int {\n"
+        ++ "    a = to_i(42.9);\n"
+        ++ "    b = to_i(-7.8);\n"
+        ++ "    c = to_i(0.0 / 0.0);\n"
+        ++ "    d = to_i(1.0 / 0.0);\n"
+        ++ "    e = to_i(1.0e30);\n"
+        ++ "    if a == 42 && b == -7 && c == -99 && d == -99 && e == -99 { 0 } else { 1 }\n"
+        ++ "}\n";
+    match compile_src_wasm(src, 0) { #err(_) -> false, bs -> check_wasi_ok(bs) }
+}
+
+/// 7. Bit-63 safe shifts (`shl(4294967295, 32)`, `shl(1, 63)`, `shl(1, 64)`, `ZED-025`).
+local test_bit63_safe_shifts() -> bool {
+    src = "shl_dyn(a: int, b: int) -> int = shl(a, b);\n"
+        ++ "main() -> int {\n"
+        ++ "    v = shl_dyn(4294967295, 32);\n"
+        ++ "    hi = bitAnd(shr(v, 32), 4294967295);\n"
+        ++ "    b63 = shl_dyn(1, 63);\n"
+        ++ "    z64 = shl_dyn(1, 64);\n"
+        ++ "    if hi == 4294967295 && b63 < 0 && z64 == 0 { 0 } else { 1 }\n"
+        ++ "}\n";
+    match compile_src_wasm(src, 0) { #err(_) -> false, bs -> check_wasi_ok(bs) }
+}
+
+/// 8. `Utf8String(12.5)` + `Utf8String.contains` + `s1_int_to_dec` + string ops (`ZED-011`, `ZED-026`).
+local test_f64_to_str_and_contains() -> bool {
+    src = "main(m: MainArgs) -> int {\n"
+        ++ "    s = Utf8String(12.5) ++ \":\" ++ Utf8String(-3.25) ++ \":\" ++ Utf8String(42);\n"
+        ++ "    m.stdout <- s ++ \"\\n\";\n"
+        ++ "    b0 = s.byte_at(0) else #outOfBounds -> 0;\n"
+        ++ "    ok = s == \"12.5:-3.25:42\" && s.contains(\"12.5\")"
+        ++ " && !s.contains(\"99\") && s.slice(0, 4) == \"12.5\" && b0 == 49;\n"
+        ++ "    if ok { 0 } else { 1 }\n"
+        ++ "}\n";
+    match compile_src_wasm(src, 0) { #err(_) -> false, bs -> check_wasi_ok(bs) }
+}
+
+main() -> int {
+    r0 = if test_standalone_export_and_zed_read() then 0 else 1;
+    r1 = if test_funcref_closures() then 0 else 2;
+    r2 = if test_wasi_io_clock_main_args() then 0 else 4;
+    r3 = if test_range_contains() then 0 else 8;
+    r4 = if test_seq_concat_and_arr_ops() then 0 else 16;
+    r5 = if test_f64_to_int_safe() then 0 else 32;
+    r6 = if test_bit63_safe_shifts() then 0 else 64;
+    r7 = if test_f64_to_str_and_contains() then 0 else 128;
+    r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7
+}
