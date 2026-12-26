@@ -110,8 +110,8 @@ The package adheres to GitHub Linguist's grammar guidelines:
 | AST structural search slots | `${tag:atom}`, `${opt:with_opt}`, `$lhs:expr`, `$...xs` | `variable.other.ast-slot.zed`, `variable.other.metavariable.zed`, `support.type.ast-slot-kind.zed` |
 | Reserved keywords (36) | `if`, `else`, `match`, `loop`, `initial`, `while`, `test`, `is`, `struct`, `local`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
 | Position-sensitive words & `with prop: val` | `if c then a else b`, `where`, `with carryForward`, `with cwd: "/tmp"`, `>< (+) tree`, `grammar { bytes(0x5A) a sep "," }` | Context-scoped keywords, `variable.parameter.property.zed`, and binary grammar `bytes(...)` without clobbering `outer.then(inner)` or `xs.where(p)` |
-| Dot-exposed bindings | `.x = e;`, `.x: T = e;`, `.(a, b) = e;`, `.{ a } = e;`, `initial .x = 0;` | `punctuation.accessor.expose.zed`, `variable.other.exposed.zed` |
-| Primed state variables | `x'`, `pos'.x` | `variable.other.primed.zed`, `punctuation.accessor.prime.zed` |
+| Dot-exposed bindings & loop fields | `.x = e;`, `.x: T = e;`, `.(a, b) = e;`, `.{ a } = e;`, `initial .acc = 0;`, `while .acc < n;`, `.acc' = .acc + 1;`, `.out*.push(v);` | `punctuation.accessor.expose.zed`, `variable.other.exposed.zed`, `punctuation.accessor.prime.zed` |
+| Primed state variables | `x'`, `.acc'`, `pos'.x` | `variable.other.primed.zed`, `variable.other.exposed.zed`, `punctuation.accessor.prime.zed` |
 | Infix calls & meta-reads | `a ~plus~ b`, `xs::len`, `main::files` | `entity.name.function.infix.zed`, `support.variable.property.meta.zed` |
 | Operators | `<->`, `<-`, `><`, `\|>`, `*.`, `?.`, `&&&`, `\|\|\|`, `..<`, `..=`, `..`, `->`, `->?`, `\`, `?`, `_` | `keyword.operator.*.zed`, `constant.language.{hole,wildcard}.zed` |
 | Types & type variables | `int`, `f64`, `Utf8String`, `Point`, `T`, `T1` | `support.type.{primitive,builtin}.zed`, `entity.name.type.zed`, `entity.name.type.parameter.zed` |

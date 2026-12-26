@@ -270,7 +270,7 @@ function verifyCoreConstructs() {
     "positional = 42;",
     "res = if cond then (e1) else e2;",
     "filt = for x in xs where x > 0 { .y = x; };",
-    "loop { initial .acc: int = 0 with carryForward; .acc' = acc + 1; .val = pos'.x; .(a, b) = p; .{ k, v } = r; }",
+    "loop { initial .acc: int = 0 with carryForward; .acc' = .acc + 1; .val = pos'.x; .(a, b) = p; .{ k, v } = r; }",
     "red = (xs >< (+) tree, ys >< (+) compensated, zs >< (+) unordered);",
     "struct Packet grammar { tag: u8 with { type T = u8 } sep \",\" with bits(8) }",
     "type Id = int; interface Eq(T) { law refl(x: T) = x == x; }",
@@ -396,7 +396,7 @@ function verifyMemberAndRangeAccess() {
     ["f(a, ...rest)", "rest", "variable.other.zed"],
     ["if Foo.bar == 1 { 0 }", "bar", "variable.other.member.zed"],
     ["this.count' = this.count + 1;", "count", "variable.other.primed.zed"],
-    [".x' = x + 1;", ".", "punctuation.accessor.expose.zed"],
+    [".x' = .x + 1;", ".", "punctuation.accessor.expose.zed"],
     ["xs\n  .map(x -> x + 1);", "map", "entity.name.function.method.zed"],
   ];
   for (const [code, tok, scope] of cases) {
@@ -697,7 +697,7 @@ function verifyPostStage0SyncConstructs() {
     "s4(xs: [int], i: int) -> int | #invalidIndex = xs[i] else #outOfBounds -> #invalidIndex;",
     "chk(v: int | #ok(int)) -> bool = v is #ok(n);",
     "sh = `grep`[\"-n\", \"foo\"] with cwd: \"/tmp\", stderr: #drop | `wc`[\"-l\"] |> trim;",
-    "lp(n: int) -> int = loop i { initial .acc = 0; while i < n; .acc' = acc + 1; acc' };",
+    "lp(n: int) -> int = loop i { initial .acc = 0; while i < n; .acc' = .acc + 1; }.acc;",
     "inc(x: int) -> int = x + 1 test { 1 -> 2, 41 -> 42, };",
     "pat1 = ${tag:atom} -> @sentinel $val:expr;",
     "pat2 = with ${opt:with_opt}: $val;",
@@ -708,8 +708,9 @@ function verifyPostStage0SyncConstructs() {
     "wm2 = for x in xs where match x { #ok(v) -> v, #_ -> 0 };",
     "proof lemma(x: int) { x == x }",
     "law id_law(x: int) = x == x proof { x == x }",
-    "loop outer { initial outer::frames[0].acc = 0; initial .count = 0; .x = 1; .(a, b) = p; .{ k, v } = r; x*.push(1); .count' = count + 1; }",
+    "loop outer { initial outer::frames[0].acc = 0; initial .count = 0; .x = 1; .(a, b) = p; .{ k, v } = r; .count' = .count + 1; }",
     "annots = (" + allAnnots.map((a) => `@${a}`).join(", ") + ");",
+    "mut_loop = loop i { initial .out: [int] = []; while i < 3; .out*.push(i); };",
   ].join("\n");
 
   const { tokens, finalStackDepth } = tokenize(src);
@@ -757,6 +758,32 @@ function verifyPostStage0SyncConstructs() {
   for (const a of allAnnots) {
     assertScope(tokens, a, "entity.name.tag.annotation.zed", `annot-${a}`);
   }
+  // Verify RHS `.acc`, `.acc'`, `!.done`, and `.out*.push(1)` highlight as dot-exposed without clobbering `obj.acc` or multiline `.map(...)`
+  const dotRhsToks = tokenize("loop i { initial .acc = 0; initial .done = false; while !.done && .acc < n; .acc' = .acc + 1; v = .acc'; .out*.push(.acc); }").tokens;
+  assertAllNonWsScoped(dotRhsToks, "dot-rhs-reads");
+  const exposedAcc = dotRhsToks.filter((t) => t.text === "acc" && hasScope(t.scopeNode, "variable.other.exposed.zed"));
+  if (exposedAcc.length !== 6) {
+    throw new Error(`expected 6 exposed .acc tokens (decl, while, lhs, rhs, primed rhs, arg), got ${exposedAcc.length}`);
+  }
+  const exposedDone = dotRhsToks.filter((t) => t.text === "done" && hasScope(t.scopeNode, "variable.other.exposed.zed"));
+  if (exposedDone.length !== 2) {
+    throw new Error(`expected 2 exposed .done tokens (decl and !.done), got ${exposedDone.length}`);
+  }
+  const exposedOut = dotRhsToks.filter((t) => t.text === "out" && hasScope(t.scopeNode, "variable.other.exposed.zed"));
+  if (exposedOut.length !== 1) {
+    throw new Error(`expected 1 exposed .out token in .out*.push(.acc), got ${exposedOut.length}`);
+  }
+  const primedTicks = dotRhsToks.filter((t) => t.text === "'" && hasScope(t.scopeNode, "punctuation.accessor.prime.zed"));
+  if (primedTicks.length !== 2) {
+    throw new Error(`expected 2 primed ticks on .acc' (lhs and rhs), got ${primedTicks.length}`);
+  }
+  const memberToks = tokenize("a = obj.acc; b = obj.acc'; c = obj?.acc; d = xs\n  .map(x -> x + 1);").tokens;
+  assertAllNonWsScoped(memberToks, "member-not-exposed");
+  assertNotScope(memberToks, "acc", "variable.other.exposed.zed", "obj-acc-not-exposed");
+  assertNotScope(memberToks, "map", "variable.other.exposed.zed", "multiline-map-not-exposed");
+  assertScope(memberToks, "acc", "variable.other.member.zed", "obj-acc-is-member");
+  assertScope(memberToks, "map", "entity.name.function.method.zed", "multiline-map-is-method");
+
   // Ensure `bytes(...)` outside grammar blocks is NOT scoped as grammar-bytes
   const outsideBytes = tokenize("b = bytes(4);").tokens;
   assertAllNonWsScoped(outsideBytes, "outside-bytes");

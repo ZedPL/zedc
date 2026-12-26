@@ -122,17 +122,17 @@ step_sum(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
     acc' + bonus
 };
 
-<i>// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one</i>
-<i>// branch only:</i>
+<i>// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `.total'` on one</i>
+<i>// branch only (mandatory `.total`/`.total'` dot-prefix on `initial .total`!):</i>
 run_trace(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, last_tag: <b>int</b> } = <b>loop</b> i {
     <b>initial</b> .total = 0;
     <b>while</b> i &lt; xs.len();
     v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
     step = <b>if</b> v &gt;= 0 {
-        total' = total + v;  <i>// outer-scope `total'` is NOT an exposed field of `step`</i>
+        .total' = .total + v;  <i>// outer-scope `.total'` is NOT an exposed field of `step`</i>
         .tag = 1;
     } <b>else</b> {
-        .tag = -1;  <i>// `total` carries forward automatically; only `.tag` must match!</i>
+        .tag = -1;  <i>// `.total` carries forward automatically; only `.tag` must match!</i>
     };
     .last_tag = step.tag;
 };
@@ -249,11 +249,11 @@ callable). Evaluating `transfer` in forward dataflow order while accumulating
 `conflicts` separately from `fallthrough` guarantees all three path-sensitive
 properties simultaneously:
 - Duplicate writes *before* an unconditional `break;` or `return` are STILL
-  reported (`if bad { x' = 1; x' = 2; break; };` → rejected).
+  reported (`if bad { x' = 1; x' = 2; break; }` → rejected).
 - A write *before* an unconditionally exiting conditional that writes `x'`
-  again before `break;` is ALSO caught (`x' = 1; if c { x' = 2; break; } else { return 0; };` → rejected, because `sigma_in = { x |-> WrittenOnce }` flows into both exiting arms!).
+  again before `break;` is ALSO caught (`x' = 1; if c { x' = 2; break; } else { return 0; }` → rejected, because `sigma_in = { x |-> WrittenOnce }` flows into both exiting arms!).
 - A single write *before* an unconditional `break;` does NOT falsely collide
-  with a post-`if` write (`if bad { x' = 1; break; }; x' = 2;` → valid, because
+  with a post-`if` write (`if bad { x' = 1; break; } x' = 2;` → valid, because
   the breaking arm yields `fallthrough = None`, leaving only the unwritten
   implicit-`else` path to reach `x' = 2;`).
 
@@ -383,24 +383,24 @@ owner loop) and finalized `DeadBranchTable` `D`:
 | # | Pattern Inside `loop` (for `initial x = 0;`) | Lattice Result on `x` | Static Outcome |
 |---|---|---|---|
 | 1 | `x' = f(x); x' = g(x);` | `WrittenOnce ⊕ WrittenOnce = Conflict(Sequential)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
-| 2 | `if c { x' = a; }; x' = b;` (`c` runtime `bool`) | `(WrittenOnce ⊔ Unwritten) ⊕ WrittenOnce = Conflict(BranchThenAfter)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
-| 3 | `if c { x' = a; } else { x' = b; }; x' = d;` | `(WrittenOnce ⊔ WrittenOnce) ⊕ WrittenOnce = Conflict(BranchThenAfter)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
-| 4 | `if c { x' = a; } else { x' = b; };` | `WrittenOnce ⊔ WrittenOnce = WrittenOnce` | **Accept** |
+| 2 | `if c { x' = a; } x' = b;` (`c` runtime `bool`) | `(WrittenOnce ⊔ Unwritten) ⊕ WrittenOnce = Conflict(BranchThenAfter)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
+| 3 | `if c { x' = a; } else { x' = b; } x' = d;` | `(WrittenOnce ⊔ WrittenOnce) ⊕ WrittenOnce = Conflict(BranchThenAfter)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
+| 4 | `if c { x' = a; } else { x' = b; }` | `WrittenOnce ⊔ WrittenOnce = WrittenOnce` | **Accept** |
 | 5 | `match k { 0 -> { x' = a; }, 1 -> { x' = b; }, _ -> { x' = c; } };` | `WrittenOnce ⊔ WrittenOnce ⊔ WrittenOnce = WrittenOnce` | **Accept** |
-| 6 | `if false { x' = a; }; x' = b;` (`IfConditionPruned` in `D`) | `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (dead branch excluded via `DeadBranchTable`) |
-| 7 | `if bad { x' = a; break; }; x' = b;` | `fallthrough(then) = None`; `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (disjoint paths) |
-| 8 | `if bad { x' = a; x' = b; break; }; x' = c;` | `then` records `Conflict(Sequential)` before `break;` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
-| 9 | `x' = a; if bad { x' = b; break; } else { return 0; };` | `sigma_in = { x \|-> WrittenOnce }` flows into `then` → `Conflict(Sequential)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
+| 6 | `if false { x' = a; } x' = b;` (`IfConditionPruned` in `D`) | `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (dead branch excluded via `DeadBranchTable`) |
+| 7 | `if bad { x' = a; break; } x' = b;` | `fallthrough(then) = None`; `Unwritten ⊕ WrittenOnce = WrittenOnce` | **Accept** (disjoint paths) |
+| 8 | `if bad { x' = a; x' = b; break; } x' = c;` | `then` records `Conflict(Sequential)` before `break;` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
+| 9 | `x' = a; if bad { x' = b; break; } else { return 0; }` | `sigma_in = { x \|-> WrittenOnce }` flows into `then` → `Conflict(Sequential)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
 | 10 | `v = if c { x' = a; 1 } else { 0 }; x' = b;` | `WrittenOnce ⊕ WrittenOnce = Conflict(BranchThenAfter)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
 | 11 | `x' = { x' = 1; 2 };` | `WrittenOnce ⊕ WrittenOnce = Conflict(NestedExprAndStmt)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
 | 12 | `loop j { initial y = 0; while j < n; y' = y + 1; }; x' = x + 1;` | `y` belongs to inner loop; `x` has `WrittenOnce` | **Accept** |
 | 13 | `loop j { while j < n; x' = x + 1; };` (`n` dynamic or `> 1`) | `Conflict(InnerLoopMultiTrip)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
-| 14 | `for j in 0..<n { grid[j]*.relax(); };` (injective key `j`) | Single wave `WrittenOnce` on `grid` | **Accept** |
-| 15 | `for j in 0..<n { grid[j]*.relax(); }; grid' = reset;` | `WrittenOnce ⊕ WrittenOnce = Conflict` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
-| 16 | `if c { x' = a; };` (no trailing `x' = ...`) | `WrittenOnce ⊔ Unwritten = WrittenOnce` (implicit `x' = x` on `else`) | **Accept** (automatic carry-forward, zero warning) |
+| 14 | `for j in 0..<n { grid[j]*.relax(); }` (injective key `j`) | Single wave `WrittenOnce` on `grid` | **Accept** |
+| 15 | `for j in 0..<n { grid[j]*.relax(); } grid' = reset;` | `WrittenOnce ⊕ WrittenOnce = Conflict` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` |
+| 16 | `if c { x' = a; }` (no trailing `x' = ...`) | `WrittenOnce ⊔ Unwritten = WrittenOnce` (implicit `x' = x` on `else`) | **Accept** (automatic carry-forward, zero warning) |
 | 17 | `match k { #a -> { err' = 1; i' = i + 1; }, #b -> { p' = p + 1; i' = i + 1; } };` | `err`: `1`/`0`, `p`: `0`/`1`, `i`: `1`/`1` (disjoint subsets per arm) | **Accept** (unwritten vars carry forward automatically) |
-| 18 | `if c { x' = a; } else { x' = x; };` | `x' = x;` resolves to loop-carried `x` | **Accept with Warning** `W_REDUNDANT_SELF_NEXT_ASSIGN` (repair: delete `x' = x;`) |
-| 19 | `if c { x = compute(); x' = x; };` | Inner local `x` shadows outer loop `x` | **Accept** (NOT a no-op — RHS is local `x`, zero warning) |
+| 18 | `if c { x' = a; } else { x' = x; }` | `x' = x;` resolves to loop-carried `x` | **Accept with Warning** `W_REDUNDANT_SELF_NEXT_ASSIGN` (repair: delete `x' = x;`) |
+| 19 | `if c { x = compute(); x' = x; }` | Inner local `x` shadows outer loop `x` | **Accept** (NOT a no-op — RHS is local `x`, zero warning) |
 | 20 | `x' = x; x' = a;` | `WrittenOnce ⊕ WrittenOnce = Conflict(Sequential)` | **Reject** `E_DUPLICATE_NEXT_STATE_ASSIGN` (+ `W_REDUNDANT_SELF_NEXT_ASSIGN`) |
 
 ### 3.4 Complexity and Structured `DiagDoc` Contract
@@ -424,7 +424,7 @@ owner loop) and finalized `DeadBranchTable` `D`:
        local helper `x_step = f(x);` (`RepairSafety::LocalControlOrFallback`)
        so the single generation commit is `x' = g(x_step);`, or remove the
        overwritten assignment.
-    2. *Branch-then-after (`if c { x' = a; }; x' = b;`):* Wrap the trailing
+    2. *Branch-then-after (`if c { x' = a; } x' = b;`):* Wrap the trailing
        assignment in `else { x' = b; }` (`RepairSafety::LocalControlOrFallback`)
        making the two writes mutually exclusive, or compute a local intermediate
        `next_x = if c { a } else { x };` followed by a single `x' = ...;`.

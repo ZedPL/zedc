@@ -142,10 +142,17 @@ braced function, method, or lambda bodies:
    - Whole-group shorthand containing only wildcards (`.(_, _) = expr;` or
      `.{ a: _ } = expr;`) **MUST** be rejected (`E_EMPTY_DOT_EXPOSURE`) with
      repair stripping the leading `.`.
-   - Reading `.x` in expression position (`y = .x + 1;`) **MUST** be rejected
-     (`E_LEADING_DOT_EXPR`) with verified repair `x`: `.x` is strictly an
-     LHS exposure marker; reads inside the same block use the un-dotted name
-     `x`.
+   - Reading `.x` in expression position outside a `loop` declaring `initial .x`
+     (`y = .x + 1;` in an ordinary block) **MUST** be rejected
+     (`E_LEADING_DOT_EXPR`) with verified repair `x`: in non-loop Form 2 blocks,
+     `.x` is strictly an LHS exposure marker and reads use the un-dotted name `x`.
+     **By contrast, inside any `loop` declaring `initial .acc = e0;`**, ALL reads
+     (`.acc`, `.acc'`, `while .acc < n;`), writes (`.acc' = ...;` at loop
+     top-level AND inside nested `if`/`match` branches), and mutating method
+     calls (`.acc*.push(v);`) of that exposed loop field **MUST** carry the
+     explicit leading `.` prefix; any undotted read or write (`acc`, `acc'`,
+     `acc*.push(v)`) fails closed with **`E_SYN_UNDOTTED_FIELD_REF`** and a
+     verified `FormatOnly` repair inserting `.`!
    - **Unbound / non-bindable block context (`E_DOT_EXPOSED_UNBOUND_BLOCK`):**
      A dot-exposed binding (`.x = expr;`, `.x: T = expr;`, `(.a, .b) = expr;`,
      `.(a, b) = expr;`, `.{ a, b } = expr;`, `{ .a, b } = expr;`,
@@ -160,10 +167,10 @@ braced function, method, or lambda bodies:
      - unit top-level (`.CONST = 1;`) → `E_TOP_LEVEL_DOT_BINDING`,
      - expression / brace-less `if ... then` / non-binding positions → `E_LEADING_DOT_EXPR`,
      - statement-position (discarded) blocks, `if..else`, `match`, `for`, or
-       `loop` (`{ .x = 1; };`, `if c { .x = 1; } else { .x = 2; };`,
+       `loop` (`{ .x = 1; };`, `if c { .x = 1; } else { .x = 2; }`,
        `match k { 0 -> { .x = 1; }, _ -> { .x = 2; } };`,
-       `for i in 0..<n { .x = i; };`,
-       `loop i { initial .x = 0; while i < n; x' = x + 1; };` when the
+       `for i in 0..<n { .x = i; }`,
+       `loop i { initial .x = 0; while i < n; .x' = .x + 1; };` when the
        construct itself is an unbound statement inside an enclosing block) →
        **`E_DOT_EXPOSED_UNBOUND_BLOCK`**,
      - unconditionally `return`-diverging blocks or non-loop `break`-diverging
@@ -194,13 +201,18 @@ braced function, method, or lambda bodies:
      exposure bit of `p`'s primary `initial` declaration (writing `.` on a
      `::frames[-k]` boundary target is redundant and rejected with repair
      moving `.` to `initial .p = ...;`).
-   - A top-level next-state update `.x' = f(x);` in a Form 2 loop exposes the
-     final post-update field `r.x'` alongside any `initial .x = e0;` final
-     committed field `r.x` (while a Form 3 bare tail `x` returns the penultimate
-     value `s_{N-1}`, and sentinel-free `until` loops with no `initial x`
-     expose `.x'`). Putting `.` on a next-state update `.x' = expr;` inside
-     nested `if`/`match`/sub-blocks is unconditionally rejected
-     (`E_DOT_ON_STATE_UPDATE`) with repair stripping `.`.
+   - **Mandatory explicit `.acc` / `.acc'` dot-prefix (`E_SYN_UNDOTTED_FIELD_REF`):**
+     For every `initial .acc = e0;` exposed loop field, **ALL** reads (`.acc`,
+     `.acc'`, `while .acc < n;`), next-state writes (`.acc' = .acc + 1;` both at
+     loop top-level AND inside nested `if`/`match` branches), and mutating
+     method calls (`.acc*.push(v);`) **MUST** carry the explicit leading `.`
+     prefix; writing undotted `acc`, `acc'`, or `acc*.push(v)` fails closed with
+     **`E_SYN_UNDOTTED_FIELD_REF`** and a `FormatOnly` repair inserting `.`.
+     Private non-dotted `initial tmp = e0;` loop variables continue to use bare
+     `tmp` / `tmp'` / `tmp*.m(...)` (putting `.` on a non-dotted `initial tmp`
+     update inside nested `if`/`match` or outside a loop remains
+     `E_DOT_ON_STATE_UPDATE`, while a top-level `.tmp' = next;` in a Form 2 loop
+     still exposes the final post-update field `r.tmp'`).
 
 5. **Lexical visibility, same-block reading, and shadowing:**
    - Executing `.x = expr;` binds the un-dotted symbol `x` in the enclosing
@@ -220,13 +232,14 @@ braced function, method, or lambda bodies:
      `W_UNUSED_VALUE`), while continuing to report unused bare local
      bindings `y = expr;`.
 
-6. **Trailing anonymous record literal advisory warning (`W_BLOCK_TRAIL_REC_LIT`):**
+6. **Trailing anonymous record literal advisory warning (`W_REDUNDANT_BLOCK_RETURN`):**
    - Returning a trailing anonymous record literal `{ f1: e1, f2: e2 }` from a
-     block, `for` comprehension body, or `loop` body (Form 1/3) instead of
-     exposing those fields directly via Form 2 dot-field statements
+     multi-statement block, `for` comprehension body, or `loop` body (Form 1/3)
+     instead of exposing those fields directly via Form 2 dot-field statements
      (`.f1 = e1; .f2 = e2;`) emits the advisory warning
-     **`W_BLOCK_TRAIL_REC_LIT`** with a verified `BehaviorPreserving` repair
-     rewriting `{ f1: e1, f2: e2 }` → `.f1 = e1; .f2 = e2;`.
+     **`W_REDUNDANT_BLOCK_RETURN`** (legacy alias `W_BLOCK_TRAIL_REC_LIT`) with
+     a verified `BehaviorPreserving` repair rewriting `{ f1: e1, f2: e2 }` →
+     `.f1 = e1; .f2 = e2;`.
    - **Six-condition soundness gate (`canRewriteBlockRecordToDot`):** Both the
      warning and its automated rewrite are gated strictly on six decidable
      conditions: (1) the block ends in a trailing anonymous record literal,
@@ -258,7 +271,7 @@ and braced function/method/lambda bodies).
 | Block indexed family | `local a[i] = e;` / `a[i] = e;` | `a[i] = e;` (local) / `.a[i] = e;` (exposed) | **Retired** (`E_RETIRED_LOCAL_BINDING`) |
 | Nested fn/struct/type inside block | `local f(x) = e;` | `f(x) = e;` (always block-local) | **Retired** (`E_RETIRED_LOCAL_BINDING`) |
 | Loop state variable (private) | `initial x = e; local x' = f(x);` | `initial x = e; x' = f(x);` | **Retired** (`E_RETIRED_LOCAL_BINDING`) |
-| Loop state variable (exposed) | `initial x = e; x' = f(x);` | `initial .x = e; x' = f(x);` | **Retired** (`E_RETIRED_LOCAL_BINDING`) |
+| Loop state variable (exposed) | `initial x = e; x' = f(x);` | `initial .x = e; .x' = f(.x);` | **Retired** (`E_RETIRED_LOCAL_BINDING`) |
 | Unit top-level private item | `local f(x) = e;` / `local struct S { ... }` | `local f(x) = e;` / `local struct S { ... }` | **Retained exclusively** for unit-level export privacy (`design/03-06 §6.11`) |
 | Struct private ADT field | `struct S { local k: Bytes }` | `struct S { local k: Bytes }` | **Retained exclusively** for ADT field privacy (`design/03-06 §6.11`) |
 | Unit top-level dot binding | *(none)* | **Forbidden** (`E_TOP_LEVEL_DOT_BINDING`) | Top-level items are exported by default (`main()`, `sin(x)`) |
@@ -356,10 +369,13 @@ Decl          = ~RetiredLocal                                                   
               | ~Push                                                               L1
               | ~Binding                                                            L1
               | ~Signature                                                          L7
-              | ~IfStmt                                                             L1  # optional trailing ';' (';'?); double ';;' -> E_EMPTY_STMT
-              | ~ForStmt                                                            L3  # optional trailing ';' (';'?); double ';;' -> E_EMPTY_STMT
-              | ~ExprStmt                                                           L1  # mandatory trailing ';'; stray ';' -> E_EMPTY_STMT
+              | ~IfStmt                                                             L1  # NO trailing ';'; trailing ';' -> E_SYN_EMPTY_STMT
+              | ~ForStmt                                                            L3  # NO trailing ';'; trailing ';' -> E_SYN_EMPTY_STMT
+              | ~ExprStmt                                                           L1  # mandatory trailing ';'; stray ';' -> E_SYN_EMPTY_STMT
 RetiredLocal  = 'local' Decl                                                        L2  # always emits E_RETIRED_LOCAL_BINDING
+IfStmt        = 'if' head(Expr12) Block ('else' 'if' head(Expr12) Block)* ('else' Block)?   L1
+ForStmt       = For                                                                 L3
+DotFieldRef   = '.' Name                                                            L6  # mandatory in loop reads of `initial .acc` (Primary)
 
 # --- 3. Loop `initial` with opt-in `.` exposure ---
 Initial       = 'initial' InitTarget '=' Expr Carry? ';'                            L6
@@ -474,7 +490,7 @@ Normative rules:
 3. **Mandatory `else` (`E_IF_THEN_MISSING_ELSE`):** Expression-form `if` always
    produces a value and **MUST** have an `else` branch. Writing `if c then e1;`
    without `else` fails closed with `E_IF_THEN_MISSING_ELSE` (offering either
-   adding `else <expr>` or switching to one-armed block form `if c { ... };`).
+   adding `else <expr>` or switching to one-armed block form `if c { ... }`).
 4. **`Or`-level branch precedence:** Each `IfExprArm` parses at `Or` (below
    `ElseTail`), so `if c then a + b else c + d`, nested
    `if c1 then if c2 then a else b else c`, and outer fallback

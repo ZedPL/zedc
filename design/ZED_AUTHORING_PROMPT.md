@@ -45,12 +45,13 @@ Inside any block (`{ ... }`, braced function/lambda, `if`/`else`, `match` arm, `
 - **Form 2 (`ExposedRecord`):** `>= 1` `.x = e;`, `0` bare tail → structural record `{ x: T, ... }`. **MUST** sit in a bindable value-consuming context (`r = { .x = 1; };`, return/arg/field/`.x`).
 - **Form 3 (`MaskedBareExpr`):** `>= 1` locals or `x' = e;` + `1` bare tail expression → evaluates to that tail.
 
-Inside blocks, every local must be bound above its use (top-down order), and same-block reads always use un-dotted `x` (never `.x`). Suppress intentional discards — including any ADT or union value (`_ = adt;`, `ZED-027`) — with `_ = expr;` or `_name = expr;`.
+Inside non-loop blocks, every local must be bound above its use (top-down order), and same-block reads use un-dotted `x` (never `.x`). Inside any `loop` declaring `initial .acc`, ALL reads (`.acc`, `.acc'`, `while .acc < n;`), writes (`.acc' = ...;` at top-level AND inside nested `if`/`match`), and `*.` calls (`.acc*.push(v);`) **MUST** use explicit leading `.` (`E_SYN_UNDOTTED_FIELD_REF`). Suppress intentional discards — including any ADT or union value (`_ = adt;`, `ZED-027`) — with `_ = expr;` or `_name = expr;`.
 
-**Grammar Phase 2 — Semicolon hygiene & `W_REDUNDANT_BLOCK_RETURN` ([`02-02 §2.3, §3.1`](./02-lexical-and-syntax/02-grammar-and-surface.md#23-statement-terminators--vs-separators-)):**
-- **Optional `;` on non-bound `if`/`for` statements:** Non-bound `if cond { ... }` and `for x in xs { ... }` statements do **not** require a trailing `;` (except when the next line starts with `(`, `[`, or `-`, where `;` remains mandatory to prevent `W_AMBIGUOUS_NEWLINE_CONTINUATION`). Bound/expression forms (`x = if c { 1 } else { 2 };`, `xs = for i in 0..<n { i };`, `if c then a else b;`, `s = loop { ... };`) **do** require a trailing `;`. Inline `test { ... }` and `proof { ... }` trailers accept an optional trailing `;` (`ZED-001`).
-- **No stray empty `;` (`E_SYN_EMPTY_STMT`):** Standalone empty `;`, double `;;`, or a trailing `;` after a braced declaration (`struct S { x: int };`, `f() { 1 };`) is a hard compile error **`E_SYN_EMPTY_STMT`**.
-- **Dot-set fields directly (`W_REDUNDANT_BLOCK_RETURN`):** Returning a trailing anonymous record literal `{ a: v1, b: v2 }` from a multi-statement block, `for`, or `loop` body triggers warning **`W_REDUNDANT_BLOCK_RETURN`** — prefer Form 2 dot-setting directly (`.a = v1; .b = v2;`).
+**Pre-`v0.9.1` Grammar Rules — Semicolon hygiene, `W_REDUNDANT_BLOCK_RETURN`, & mandatory `.acc`/`.acc'` ([`02-02 §2.3, §3.1`](./02-lexical-and-syntax/02-grammar-and-surface.md#23-statement-terminators--vs-separators-)):**
+- **FORBIDDEN `;` after non-bound `if`/`for` statements (`E_SYN_EMPTY_STMT` — NOT optional!):** Non-bound braced `if cond { ... }` and `for x in xs { ... }` statements MUST NOT have a trailing `;` — any trailing `;` after a non-bound `if`/`for` statement is hard parse error **`E_SYN_EMPTY_STMT`**! Only bound/expression forms (`x = if c { 1 } else { 2 };`, `xs = for i in 0..<n { i };`, `if c then a else b;`, `s = loop { ... };`) end with `;`. Inline `test { ... }` and `proof { ... }` trailers accept an optional trailing `;` (`ZED-001`).
+- **Hard error `E_SYN_EMPTY_STMT` on ALL stray empty `;` statements:** Standalone empty `;`, double `;;`, trailing `;` after non-bound `if`/`for` (`if c { g(); };`, `for x in xs { g(x); };`), or trailing `;` after a braced declaration (`struct S { x: int };`, `f() { 1 };`) is a hard compile error **`E_SYN_EMPTY_STMT`**.
+- **Dot-set fields directly (`W_REDUNDANT_BLOCK_RETURN`):** Returning a trailing anonymous record literal `{ a: v1, b: v2 }` from a multi-statement block, `for`, or `loop` body triggers warning **`W_REDUNDANT_BLOCK_RETURN`** — use Form 2 dot-setting directly (`.a = v1; .b = v2;`).
+- **Mandatory explicit `.acc` / `.acc'` dot-prefix (`E_SYN_UNDOTTED_FIELD_REF`):** On EVERY read, write, and `*.` mutating call of an `initial .acc` loop field (at loop top-level AND inside nested `if`/`match` branches!), the leading `.` is **mandatory** (`.acc`, `.acc' = .acc + 1;`, `while .acc < n;`, `.acc*.push(v);`); undotted `acc` / `acc'` / `acc*.push(v)` fails with **`E_SYN_UNDOTTED_FIELD_REF`**. Private non-dotted `initial tmp = 0;` loop locals still use bare `tmp` / `tmp'`.
 
 <pre><code><i>// Top-level `local` marks a private helper; inside blocks bare `x = e;` is already local.</i>
 <b>local</b> scale_factor() -&gt; <b>int</b> = 2;
@@ -89,12 +90,12 @@ main() -&gt; <b>int</b> {
 main() -&gt; <b>int</b> { <b>local</b> x = 1; x }                  <i>// ✗ E_RETIRED_LOCAL_BINDING</i>
 .C = 1; main() -&gt; <b>int</b> = 0;                        <i>// ✗ E_TOP_LEVEL_DOT_BINDING</i>
 main() -&gt; <b>int</b> { { .x = 1; }; 0 }                  <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
-f(c: <b>bool</b>) -&gt; <b>int</b> { <b>if</b> c { .x = 1; } <b>else</b> { .x = 2; }; 0 } <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> { <b>if</b> c { .x = 1; } <b>else</b> { .x = 2; } 0 } <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
 <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
 f(c: <b>bool</b>) -&gt; <b>int</b> { v = <b>if</b> c { .x = 1; <b>return</b> 0; } <b>else</b> { 5 }; v }
-main() -&gt; <b>int</b> { <b>for</b> i <b>in</b> 0..&lt;3 { .x = i; }; 0 }   <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+main() -&gt; <b>int</b> { <b>for</b> i <b>in</b> 0..&lt;3 { .x = i; } 0 }   <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
 <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
-main() -&gt; <b>int</b> { <b>loop</b> i { <b>initial</b> .x = 0; <b>while</b> i &lt; 3; x' = x + 1; }; 0 }
+main() -&gt; <b>int</b> { <b>loop</b> i { <b>initial</b> .x = 0; <b>while</b> i &lt; 3; .x' = .x + 1; }; 0 }
 main() -&gt; <b>int</b> { .x = 1; x }                       <i>// ✗ E_BLOCK_BARE_WITH_EXPOSED</i>
 main() -&gt; <b>int</b> { x = 1; y = .x; y }                <i>// ✗ E_LEADING_DOT_EXPR</i>
 main() -&gt; <b>int</b> { ._ = 1; 0 }                       <i>// ✗ E_DOT_WILDCARD</i>
@@ -104,13 +105,15 @@ main() -&gt; <b>int</b> = { x = 1 };                        <i>// ✗ E_DEAD_EFF
 f(m) { r = { m.stdout &lt;- "a"; }; _ = r; }         <i>// ✗ E_EMPTY_BLOCK_VALUE</i>
 main() -&gt; <b>int</b> { 1; 2 }                            <i>// ✗ E_MULTIPLE_BARE_EXPRESSIONS</i>
 main() -&gt; <b>int</b> { ; 0 }                             <i>// ✗ E_SYN_EMPTY_STMT (stray empty `;`)</i>
+f(c: <b>bool</b>) { <b>if</b> c { g(); }; }                     <i>// ✗ E_SYN_EMPTY_STMT (forbidden `;` on non-bound `if`/`for`)</i>
+f() { st = <b>loop</b> i { <b>initial</b> .acc = 0; <b>while</b> i &lt; 3; acc' = acc + i; }; st.acc } <i>// ✗ E_SYN_UNDOTTED_FIELD_REF</i>
 f(n: <b>int</b>) { k = n + 1; { a: k, b: k + 1 } }      <i>// ✗ W_REDUNDANT_BLOCK_RETURN (use `.a = k; .b = k + 1;`)</i>
 main() -&gt; <b>int</b> { dead = 1 + 2; 0 }                 <i>// ✗ W_UNUSED_VALUE</i></code></pre>
 
 ## 2. Brace-Less `if..then..else`, Block `if`, & Branch Trichotomy ([`03-05b §4`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md#4-nested-ifelse-tree-trichotomy-x-lifting-and-union-of-return-types-typing))
 
 - **Expression form:** `if cond then expr1 else expr2` (chains via `else if cond2 then expr2 else expr3`). Mandatory `else` (`E_IF_THEN_MISSING_ELSE`); both arms must be single non-block `Or` expressions (`{ a: 1 }` is a record literal, not a block). Parenthesize an error tail inside a branch: `if c then (f() else #e -> @sentinel 0) else 1` (unparenthesized `else #e -> @sentinel 0` attaches outside the whole `if`).
-- **Block form:** `if cond { ... } else { ... }` (chains via `else if cond2 { ... } else { ... }`). One-armed `if cond { ... }` (trailing `;` optional) is valid **only** for **Form 0** effects (`m.stdout <- ...;` or `x' = ...;`).
+- **Block form:** `if cond { ... } else { ... }` (chains via `else if cond2 { ... } else { ... }`). One-armed `if cond { ... }` (NO trailing `;` — trailing `;` is `E_SYN_EMPTY_STMT`) is valid **only** for **Form 0** effects (`m.stdout <- ...;` or `x' = ...;` / `.x' = ...;`).
 - **Strict branch-form symmetry:** Mixing `then expr` with `else { ... }` fails with `E_MIXED_IF_BRANCH_FORM`.
 - **Three-form trichotomy (`if` and `match`):** Every reachable arm in a nested `if..else` or `match` must agree on one shape: all **Form 0** (effect-only), all **Form 2** with identical lifted `.x` field sets (`E_BRANCH_EXPOSED_MISMATCH`), or all **Form 1 / Form 3** yielding union `T1 | T2 | ...` (`E_BRANCH_SHAPE_MISMATCH`). Statically dead arms are excluded.
 
@@ -156,7 +159,7 @@ main() -&gt; <b>int</b> {
 <pre><code><i>// ✗ Rejected (exact diagnostics):</i>
 main() -&gt; <b>int</b> = <b>if</b> <b>true</b> <b>then</b> 1;                          <i>// ✗ E_IF_THEN_MISSING_ELSE</i>
 main() -&gt; <b>int</b> = <b>if</b> <b>true</b> <b>then</b> 1 <b>else</b> { x = 1; x };        <i>// ✗ E_MIXED_IF_BRANCH_FORM</i>
-f(c: <b>bool</b>) -&gt; <b>int</b> { <b>if</b> c { 42 }; 0 }                     <i>// ✗ E_BRANCH_SHAPE_MISMATCH</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> { <b>if</b> c { 42 } 0 }                      <i>// ✗ E_BRANCH_SHAPE_MISMATCH</i>
 f(c: <b>bool</b>) = <b>if</b> c { .a = 1; .b = 2; } <b>else</b> { .a = 3; };  <i>// ✗ E_BRANCH_EXPOSED_MISMATCH</i>
 f(c: <b>bool</b>) = <b>if</b> c { .a = 1; } <b>else</b> { 0 };                <i>// ✗ E_BRANCH_SHAPE_MISMATCH</i></code></pre>
 
@@ -295,15 +298,15 @@ bad_hole(x: <b>int</b>) -&gt; <b>int</b> = ?;                                   
 
 ## 5. Loops, Generations, Mutating Methods (`*.`), & `::frames` Lookback ([`03-04 §4.1–§4.6`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#41-mutable-state-as-gen---t), [`03-05b §3`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md#3-path-sensitive-single-mutation-per-loop-iteration-enforcement))
 
-- **Standard mutation notation (with vs. without leading `.`) & the two ways to read results out:** Inside `loop [t] { ... }`, bare `x` always reads step `t - 1` (pre-update) and `x'` defines step `t` (`x' = next;`, `x' <- e;`, or `x*.m(...)`). Any statement/expression in the loop except pre-step `while` guards (`E_GEN_PRIMED_READ`) may read `x'`, DAG-scheduled after `x'` computes (cycles fail with `E_GEN_BREAK_CHECKPOINT_CYCLE`). Never mix Form 2 dot-exposure and Form 3 bare tail (`E_BLOCK_BARE_WITH_EXPOSED`):
+- **Standard mutation notation (private `initial acc` vs. dot-exposed `initial .acc`) & the two ways to read results out:** Inside `loop [t] { ... }`, `x` (or `.x`) reads step `t - 1` (pre-update) and `x'` (or `.x'`) defines step `t` (`x' = next;`, `x' <- e;`, or `x*.m(...)`). Any statement/expression in the loop except pre-step `while` guards (`E_GEN_PRIMED_READ`) may read `x'` / `.x'`, DAG-scheduled after the update computes (cycles fail with `E_GEN_BREAK_CHECKPOINT_CYCLE`). Never mix Form 2 dot-exposure and Form 3 bare tail (`E_BLOCK_BARE_WITH_EXPOSED`):
   1. **Form 3 — Bare trailing expression (no leading `.`):** Declare private `initial acc = 0;`, update `acc' = next;`, and end with a single bare tail **`acc'`** to return the **final** post-step value `s_N` (or `s_0` on `0` steps). **Trap:** ending with bare `acc` returns the **penultimate** value `s_{N-1}`!
-  2. **Form 2 — Dot-exposed final-frame record (leading `.`):** Omit any bare tail and dot-expose state either on `initial .x = e0;` (read as `r.x` — works even when `x'` is updated inside `if`/`match` branches) or on a top-level update `.x' = next;` (read as `r.x'`; nested `.x' = ...;` inside `if`/`match` fails with `E_DOT_ON_STATE_UPDATE`), commonly extracted inline via `loop i { initial .out: [int] = []; ... out' = out.push(i); }.out` or `loop i { initial acc = 0; ... .acc' = acc + v; }.acc'`.
-- **Mutating method calls (`inst*.method(...)`) — pure methods, zero `mut`:** Inside `method()` itself there is **no in-place mutation and no `mut` keyword** — write an ordinary pure method reading `this` and returning the updated value (`this with { ... }` or `S(...)`):
-  - **State-only (`-> S`):** `c*.bump(d);` desugars to `c' = c.bump(d);`.
-  - **State + return value (`-> (S, R)`):** `old = c*.take(d);` desugars to `(c', old) = c.take(d);` (commits `result.0` as `c'`, yields `result.1`).
+  2. **Form 2 — Dot-exposed final-frame record (mandatory `.acc` / `.acc'` everywhere!):** Omit any bare tail and dot-expose state via `initial .acc = e0;` (read as `r.acc`). **Mandatory dot-prefix rule (`E_SYN_UNDOTTED_FIELD_REF`):** ALL reads (`.acc`, `.acc'`, `while .acc < n;`), writes (`.acc' = .acc + 1;` at loop top-level AND inside nested `if`/`match` branches!), and mutating method calls (`.acc*.push(i);`) of an `initial .acc` field **MUST** carry the leading `.` prefix — undotted `acc` / `acc'` / `acc*.push(i)` fails with **`E_SYN_UNDOTTED_FIELD_REF`**. Commonly extracted inline via `loop i { initial .out: [int] = []; ... .out' = .out.push(i); }.out`.
+- **Mutating method calls (`inst*.method(...)` / `.inst*.method(...)`) — pure methods, zero `mut`:** Inside `method()` itself there is **no in-place mutation and no `mut` keyword** — write an ordinary pure method reading `this` and returning the updated value (`this with { ... }` or `S(...)`):
+  - **State-only (`-> S`):** `c*.bump(d);` (or `.c*.bump(d);` for `initial .c`) desugars to `c' = c.bump(d);` (`.c' = .c.bump(d);`).
+  - **State + return value (`-> (S, R)`):** `old = c*.take(d);` (or `old = .c*.take(d);` for `initial .c`) desugars to `(c', old) = c.take(d);` (commits `result.0` as `c'`, yields `result.1`).
   - **Nested paths & zero-alloc execution:** `outer.sub.c*.m(a)` / `g[j]*.m(a)` peels fields/indices, calls `m` once on the leaf, and rebuilds back to `outer'` / `g'`. Loop `Theta` SROA + hot inlining keeps fields in CPU registers (`0 B` heap), and heap-resident structs reuse dead `RC == 1` slots in place via Perceus.
-- **Carry-forward, single-write, & loop pitfalls:** Unwritten state carries forward automatically — **never** write `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean) and never write empty Form 0 `{}` arms (`E_DEAD_EFFECTLESS_BLOCK` — use value-returning `match` or one-armed `if c { x' = v; }`). Writing `x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), as does nested/non-loop `.x' = ...;` (`E_DOT_ON_STATE_UPDATE`). **Never combine `x' = v;` with `break;` on the same path** (use an explicit `done` flag when the final update must commit). Annotate tuple accumulators (`initial .acc: (int, int) = (0, 0);`) and flatten nested LHS tuple destructuring (`(rest, (a, b)) = ...` is rejected). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
-- **Lookback, retention, & injective `for` waves:** Inside a named loop `w = loop t { ... }`, read earlier steps with proved lag `k >= 1` via `w::frames[t - k].x` and seed negative sentinels via `initial w::frames[-2].p = -1;`. Outside the loop, bound retained history with `w::frames with bound(k)` (`O(k)` ring; zero history allocated unless `::frames` is demanded in runtime code). `break;` checkpoints tag skipped step fields with `#skippedByBreak`. Disjoint batch mutation uses `xs*.push(v)` / `g[j]*.relax(d)` with static injectivity proofs.
+- **Carry-forward, single-write, & loop pitfalls:** Unwritten state carries forward automatically — **never** write `x' = x;` / `.x' = .x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean) and never write empty Form 0 `{}` arms (`E_DEAD_EFFECTLESS_BLOCK` — use value-returning `match` or one-armed `if c { .x' = v; }`). Writing `x'` / `.x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), undotted references to `initial .acc` fail (`E_SYN_UNDOTTED_FIELD_REF`), and nested `.x' = ...;` on a **non-dotted** `initial x` fails (`E_DOT_ON_STATE_UPDATE`). **Never combine `x' = v;` with `break;` on the same path** (use an explicit `done` flag when the final update must commit). Annotate tuple accumulators (`initial .acc: (int, int) = (0, 0);`) and flatten nested LHS tuple destructuring (`(rest, (a, b)) = ...` is rejected). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
+- **Lookback, retention, & injective `for` waves:** Inside a named loop `w = loop t { ... }`, read earlier steps with proved lag `k >= 1` via `w::frames[t - k].x` and seed negative sentinels via `initial w::frames[-2].p = -1;`. Outside the loop, bound retained history with `w::frames with bound(k)` (`O(k)` ring; zero history allocated unless `::frames` is demanded in runtime code). `break;` checkpoints tag skipped step fields with `#skippedByBreak`. Disjoint batch mutation uses `xs*.push(v)` / `.xs*.push(v)` / `g[j]*.relax(d)` with static injectivity proofs.
 
 <pre><code><i>// Transition helper returning `(prev_doubled, next_cur)` for multi-target loop update.</i>
 step(x: <b>int</b>) -&gt; (<b>int</b>, <b>int</b>) = (x * 2, x + 3);
@@ -318,7 +321,7 @@ sum_evens(n: <b>int</b>) -&gt; <b>int</b> = <b>loop</b> i {
     acc'
 };
 
-<i>// Form 2 loop exposing `.total` while keeping `cur` private; `break` exits at `i == 3`.</i>
+<i>// Form 2 loop exposing `.total` (mandatory `.total`/`.total'` dot-prefix!) while keeping `cur` private.</i>
 sum_record(n: <b>int</b>) = <b>loop</b> i {
     <b>initial</b> .total = 0;
     <b>initial</b> cur = 1;
@@ -326,7 +329,7 @@ sum_record(n: <b>int</b>) = <b>loop</b> i {
     <b>if</b> i == 3 {
         <b>break</b>;
     }
-    total' = total + cur;
+    .total' = .total + cur;
     _, cur' = step(cur);  <i>// discard doubled value, advance only `cur'`</i>
 };
 
@@ -353,16 +356,16 @@ count_tail(k: <b>int</b>) -&gt; <b>int</b> {
     final_c.n
 }
 
-<i>// Readout 2 (Form 2): dot-exposed final frame (`initial .c` -&gt; `r.c`, `.seen'`).</i>
+<i>// Readout 2 (Form 2): dot-exposed final frame (`initial .c`, `initial .seen` -&gt; `.c`, `.seen'`).</i>
 count_frame(k: <b>int</b>) -&gt; <b>int</b> {
     r = <b>loop</b> i {
         <b>initial</b> .c = Counter(n: 0, step: 2);
-        <b>initial</b> seen = 0;
+        <b>initial</b> .seen = 0;
         <b>while</b> i &lt; k;
-        old = c*.take(c.step);
-        .seen' = seen + old;
+        old = .c*.take(.c.step);
+        .seen' = .seen + old;
     };
-    r.c.n + r.seen'
+    r.c.n + r.seen
 }
 
 main() -&gt; <b>int</b> = count_tail(4) + count_frame(4);</code></pre>
@@ -371,9 +374,9 @@ main() -&gt; <b>int</b> = count_tail(4) + count_frame(4);</code></pre>
 <i>// ✗ E_DUPLICATE_NEXT_STATE_ASSIGN</i>
 f() -&gt; <b>int</b> = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 3; x' = x + 1; x' = x + 2; x' };
 <i>// ✗ W_REDUNDANT_SELF_NEXT_ASSIGN</i>
-f(c: <b>bool</b>) = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 2; <b>if</b> c { x' = 1; } <b>else</b> { x' = x; }; x' };
-<i>// ✗ E_DOT_ON_STATE_UPDATE</i>
-f(c: <b>bool</b>) -&gt; <b>int</b> = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 3; <b>if</b> c { .x' = x + 1; }; x' };</code></pre>
+f(c: <b>bool</b>) = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 2; <b>if</b> c { x' = 1; } <b>else</b> { x' = x; } x' };
+<i>// ✗ E_SYN_UNDOTTED_FIELD_REF (`initial .acc` requires `.acc` / `.acc'` everywhere)</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> = <b>loop</b> i { <b>initial</b> .acc = 0; <b>while</b> i &lt; 3; <b>if</b> c { acc' = acc + 1; } }.acc;</code></pre>
 
 ## 6. Collections, `as`/`into` Remaps, `><` Reductions, `.patch`/`.splice`, & `Stream`/DBSP ([`03-03 §3.1–§3.5`](./03-core-calculus-and-semantics/03-collections-and-remapping.md#31-the-remap-conservation-law), [`03-04 §4.5`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#45-batch-mutation-patch-and-positional-edits-splice), [`03-05 §5.1–§5.3`](./03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md#51-unbounded-streams-and-hierarchical-wave-stamps))
 
@@ -464,7 +467,7 @@ main() -&gt; <b>int</b> {
     arr = <b>loop</b> i {
         <b>initial</b> .out: [<b>int</b>] = [];
         <b>while</b> i &lt; 4;
-        out' = out.push(i);
+        .out' = .out.push(i);
     }.out;
     updated = set_int(arr, 2, 99);
     <b>if</b> updated.len &gt; 2 <b>then</b> updated[2] <b>else</b> 0
@@ -534,7 +537,7 @@ main(m: <b>MainArgs</b>) {
 ### Pre-Emit Authoring Checklist
 
 1. **Drill down on specifics:** Consult `zed://docs/style-guide` (`docs/ZED_STYLE_GUIDE.md`), `zed://grammar/full` (`zed/grammar/{lexical,syntax}.peg`), `zed://docs/cli-reference` (`docs/CLI_REFERENCE.md`), `06-01 §1.2` docstrings, and `design/` chapters whenever any syntax, switch, or idiom is uncertain.
-2. **Block polarity, Grammar Phase 2, & branches:** Zero block `local`; omit `;` on non-bound `if`/`for` (keep `;` on bound `x = if ...;` / `xs = for ...;`), zero stray `;` (`E_SYN_EMPTY_STMT`), dot-set `.field = val;` instead of trailing `{ ... }` in multi-statement/`for`/`loop` blocks (`W_REDUNDANT_BLOCK_RETURN`); `if c then a else b` or `if c { ... } else { ... }` (never mixed); matching `.x` sets across Form 2 arms; no redundant `x' = x;` or unused locals (`_ = adt;`).
+2. **Block polarity, pre-`v0.9.1` grammar rules, & branches:** Zero block `local`; **NO trailing `;` after non-bound `if`/`for`** (`E_SYN_EMPTY_STMT` — keep `;` on bound `x = if ...;` / `xs = for ...;` / `if c then a else b;`), zero stray `;` (`E_SYN_EMPTY_STMT`), dot-set `.field = val;` instead of trailing `{ ... }` in multi-statement/`for`/`loop` blocks (`W_REDUNDANT_BLOCK_RETURN`), mandatory `.acc`/`.acc'`/`.acc*.m(...)` on all `initial .acc` loop fields (`E_SYN_UNDOTTED_FIELD_REF`); `if c then a else b` or `if c { ... } else { ... }` (never mixed); matching `.x` sets across Form 2 arms; no redundant `x' = x;` or unused locals (`_ = adt;`).
 3. **Boundedness, maps, & errors:** Narrow integer domains (`int[0..=15]`, `int[0..<xs.len]`), bare `#atom` discriminants, total maps / `K <-> V` bijective maps, explicit `else #atom -> #domainErr` or `@sentinel` (zero silent swallowers), zero `.filter(` (use `.where`/`.whereMap`), and zero magic numbers.
 4. **Zero-copy & formatting:** Bounds-check before `.set` so `xs.set(idx, val)` is statically total (`RC == 1`, never alias `xs` in a fallback); iterative flat-arena `<= O(n log n)` loops; auto-format with `zedc fmt <file.zed>` and verify `zedc fmt --check` + `zedc check --deny-warnings --dot-assign`.
 5. **Durability gates:** Enforce 3-level DAG layering, `<= 500` LOC/file, DRY pushdown, `>= 95.0%` coverage, `1x -> 8x` `<= 9.0x` PMU benchmarks, and `zedc doc --test --strict-links` (`zed://docs/style-guide` §9).
