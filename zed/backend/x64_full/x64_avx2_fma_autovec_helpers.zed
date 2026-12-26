@@ -1,0 +1,366 @@
+//! Low-level VEX2/VEX3 AVX2/FMA3 encoder, kernel emitter, and canonical byte-stream scanner helpers for
+//! `x64_avx2_fma_autovec.zed` (`zed/backend/x64_full/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fits_i32, gi, patch_i32, push_u32, si};
+import decode.{decode_inst};
+import encode.{encode_inst_into};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, mk_inst};
+import ir.{IR};
+
+local VEX2 = 197;
+
+local VEX3 = 196;
+
+local RET_B = 195;
+
+local NOP_B = 144;
+
+/// Canonical AVX2/FMA3 opcodes (`sd = true` encodes 128-bit scalar `F2`/`sd` form for epilogues).
+type AvOpH = #vmovupdLd
+    | #vmovupdSt
+    | #vmovdquLd
+    | #vmovdquSt
+    | #vbcastRr
+    | #vbcastMem
+    | #vaddpd
+    | #vsubpd
+    | #vmulpd
+    | #vdivpd
+    | #vsqrtpd
+    | #vxorpd
+    | #vfmadd231pd
+    | #vpaddq
+    | #vpsubq
+    | #vpxor
+    | #vpand
+    | #vpor
+    | #vzeroupper;
+
+type AvKindH = #matmul4x4F64 | #dotF64 | #axpyF64 | #rmsnormF64 | #slp4F64 | #slp4I64;
+
+type AvErrH = #cryptosafeBlocked
+    | #unsupportedFeature
+    | #fmaContractForbidden
+    | #rejectedStride
+    | #rejectedLoopDep
+    | #noSlpMatch
+    | #invalidInst;
+
+local struct AvOpRec { op: AvOpH, d: int, s1: int, s2: int, dp: int, sd: bool }
+
+local mk_rrr(op: AvOpH, d: int, s1: int, s2: int) -> AvOpRec = AvOpRec(op:, d:, s1:, s2:, dp: 0, sd: false);
+
+local mk_rr(op: AvOpH, d: int, s1: int) -> AvOpRec = AvOpRec(op:, d:, s1:, s2: 0, dp: 0, sd: false);
+
+local mk_mem(op: AvOpH, d: int, s1: int, dp: int) -> AvOpRec = AvOpRec(op:, d:, s1:, s2: 0, dp:, sd: false);
+
+local mk_vz() -> AvOpRec = AvOpRec(op: #vzeroupper, d: 0, s1: 0, s2: 0, dp: 0, sd: false);
+
+// --- 1. Shortest Canonical VEX2 (`0xC5`) & VEX3 (`0xC4`) Encoder ---
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix.
+avh_emit_vex(b: [int], r: int, v: int, x: int, rm: int, mp: int, w: int, l: int, pp: int) -> [int] {
+    (ri, xi, bi, vi) = (1 - r div 8, 1 - x div 8, 1 - rm div 8, 15 - bitAnd(v, 15));
+    if mp == 1 && w == 0 && xi == 1 && bi == 1 { b.push(VEX2).push(ri * 128 + vi * 8 + l * 4 + pp) } else {
+        b.push(VEX3).push(ri * 128 + xi * 64 + bi * 32 + mp).push(w * 128 + vi * 8 + l * 4 + pp)
+    }
+}
+
+local avh_meta(op: AvOpH, sd: bool) -> (int, int, int, int, int, int) {
+    (l, pf) = if sd then (0, 3) else (1, 1);
+    match op {
+        #vzeroupper -> (0, 1, 0, 0, 0, 119),
+        #vmovupdLd -> (1, 1, 0, l, pf, 16),
+        #vmovupdSt -> (1, 1, 0, l, pf, 17),
+        #vmovdquLd -> (1, 1, 0, 1, 2, 111),
+        #vmovdquSt -> (1, 1, 0, 1, 2, 127),
+        #vbcastMem -> (1, 2, 0, 1, 1, 25),
+        #vbcastRr -> (2, 2, 0, 1, 1, 25),
+        #vsqrtpd -> (2, 1, 0, l, pf, 81),
+        #vaddpd -> (3, 1, 0, l, pf, 88),
+        #vsubpd -> (3, 1, 0, l, pf, 92),
+        #vmulpd -> (3, 1, 0, l, pf, 89),
+        #vdivpd -> (3, 1, 0, l, pf, 94),
+        #vxorpd -> (3, 1, 0, 1, 1, 87),
+        #vfmadd231pd -> (3, 2, 1, l, 1, if sd then 185 else 184),
+        #vpaddq -> (3, 1, 0, 1, 1, 212),
+        #vpsubq -> (3, 1, 0, 1, 1, 251),
+        #vpxor -> (3, 1, 0, 1, 1, 239),
+        #vpand -> (3, 1, 0, 1, 1, 219),
+        #vpor -> (3, 1, 0, 1, 1, 235),
+    }
+}
+
+/// Encodes one canonical VEX2/VEX3 AVX2/FMA3 instruction from raw fields into [buf].
+avh_encode_raw(buf: [int], op: AvOpH, d: int, s1: int, s2: int, dp: int, sd: bool) -> [int] | #invalidInst {
+    (kd, mp, w, l, pp, opc) = avh_meta(op, sd);
+    if kd == 0 { buf.push(VEX2).push(248).push(119) } else if !reg_ok(d) || !reg_ok(s1) {
+        #invalidInst
+    } else if kd == 1 {
+        if !fits_i32(dp) { #invalidInst } else {
+            emit_modrm_mem(avh_emit_vex(buf, d, 0, 0, s1, mp, w, l, pp).push(opc), d, s1, dp)
+        }
+    } else if kd == 2 {
+        avh_emit_vex(buf, d, 0, 0, s1, mp, w, l, pp).push(opc).push(calc_modrm_rr(d, s1))
+    } else if !reg_ok(s2) { #invalidInst } else {
+        avh_emit_vex(buf, d, s1, 0, s2, mp, w, l, pp).push(opc).push(calc_modrm_rr(d, s2))
+    }
+}
+
+// --- 2. Direct AVX2/FMA3 Kernel Emitters + Scalar Epilogue ---
+
+local gprs(b0: [int], xs: [X64Inst]) -> [int] = loop k {
+    initial .b = b0;
+    while k < xs.len;
+    b' = encode_inst_into(b, xs[k]) else #invalidInst -> @sentinel b;
+}.b;
+
+local enc_av(b0: [int], xs: [AvOpRec]) -> [int] = loop k {
+    initial .b = b0;
+    while k < xs.len;
+    x = xs[k];
+    b' = avh_encode_raw(b, x.op, x.d, x.s1, x.s2, x.dp, x.sd) else #invalidInst -> @sentinel [];
+}.b;
+
+local jcc(b: [int], cc: int) -> ([int], int) {
+    b1 = push_u32(b.push(15).push(128 + cc), 0);
+    (b1, b1.len)
+}
+
+local p32(b: [int], je: int, t: int) -> [int] = patch_i32(b, je - 4, t - je);
+
+local emit_dot_hsum(b0: [int]) -> [int] {
+    b1 = avh_emit_vex(b0, 0, 0, 0, 1, 3, 0, 1, 1).push(25).push(calc_modrm_rr(0, 1)).push(1);
+    b2 = avh_emit_vex(b1, 0, 0, 0, 1, 1, 0, 0, 1).push(88).push(calc_modrm_rr(0, 1));
+    b3 = avh_emit_vex(b2, 1, 0, 0, 0, 1, 0, 0, 1).push(21).push(calc_modrm_rr(1, 0));
+    avh_emit_vex(b3, 0, 0, 0, 1, 1, 0, 0, 3).push(88).push(calc_modrm_rr(0, 1))
+}
+
+local emit_vec4_loop(
+    pre: [int],
+    vb: [AvOpRec],
+    ta: [AvOpRec],
+    tg: [X64Inst],
+    ptrs: [int],
+    nr: int,
+    cr: int,
+    al: bool,
+    dot: bool,
+) -> [int] {
+    (b1, j_le) = jcc(gprs(pre, [inst_rr(OP[#test_rr], nr, nr)]), CC[#le]);
+    (b3, j_lt4) = jcc(gprs(b1, [inst_ri(OP[#cmp_ri], nr, 4)]), CC[#l]);
+    (b4, j_al) = if al {
+        ag = [
+            inst_rr(OP[#mov_rr], 10, 7),
+            inst_rr(OP[#sub_rr], 10, 6),
+            inst_ri(OP[#sub_ri], 10, 1),
+            inst_ri(OP[#cmp_ri], 10, 31),
+        ];
+        jcc(gprs(b3, ag), CC[#b])
+    } else { (b3, -1) };
+    b4a = gprs(b4, [inst_rr(OP[#mov_rr], cr, nr), inst_ri(OP[#shr_ri], cr, 2)]);
+    rem = b4a.len mod 32;
+    b5 = if rem == 0 { b4a } else {
+        loop k {
+            initial .b = b4a;
+            while k < 32 - rem;
+            b*.push(NOP_B);
+        }.b
+    };
+    vstep = for p in ptrs { inst_ri(OP[#add_ri], p, 32) }.push(inst_ri(OP[#sub_ri], cr, 1));
+    (b7, j_vlp) = jcc(gprs(enc_av(b5, vb), vstep), CC[#ne]);
+    b7p = p32(b7, j_vlp, b5.len);
+    b8 = if dot then emit_dot_hsum(b7p) else b7p;
+    (b9, j_tz) = jcc(gprs(b8, [inst_ri(OP[#and_ri], nr, 3)]), CC[#e]);
+    tlp = b9.len;
+    b9p = p32(if j_al >= 0 then p32(b9, j_al, tlp) else b9, j_lt4, tlp);
+    b10 = gprs(enc_av(b9p, ta), tg);
+    tstep = for p in ptrs { inst_ri(OP[#add_ri], p, 8) }.push(inst_ri(OP[#sub_ri], nr, 1));
+    (b11, j_tlp) = jcc(gprs(b10, tstep), CC[#ne]);
+    done = b11.len;
+    enc_av(p32(p32(p32(b11, j_tlp, tlp), j_tz, done), j_le, done), [mk_vz()]).push(RET_B)
+}
+
+local f64_ops(kd: AvKindH, fma: bool, sd: bool) -> [AvOpRec] {
+    ar = if sd then 0 else 2;
+    xs = if kd is #dotF64 {
+        if fma {
+            [mk_mem(#vmovupdLd, 1, 7, 0), mk_mem(#vmovupdLd, 2, 6, 0), mk_rrr(#vfmadd231pd, 0, 1, 2)]
+        } else {
+            [
+                mk_mem(#vmovupdLd, 1, 7, 0),
+                mk_mem(#vmovupdLd, 2, 6, 0),
+                mk_rrr(#vmulpd, 1, 1, 2),
+                mk_rrr(#vaddpd, 0, 0, 1),
+            ]
+        }
+    } else if kd is #axpyF64 {
+        if fma {
+            [
+                mk_mem(#vmovupdLd, 1, 7, 0),
+                mk_mem(#vmovupdLd, 3, 6, 0),
+                mk_rrr(#vfmadd231pd, 1, ar, 3),
+                mk_mem(#vmovupdSt, 1, 7, 0),
+            ]
+        } else {
+            [
+                mk_mem(#vmovupdLd, 1, 6, 0),
+                mk_rrr(#vmulpd, 1, 1, ar),
+                mk_mem(#vmovupdLd, 3, 7, 0),
+                mk_rrr(#vaddpd, 1, 1, 3),
+                mk_mem(#vmovupdSt, 1, 7, 0),
+            ]
+        }
+    } else { [mk_mem(#vmovupdLd, 1, 6, 0), mk_rrr(#vmulpd, 1, 1, ar), mk_mem(#vmovupdSt, 1, 7, 0)] };
+    for x in xs { x with { sd = sd } }
+}
+
+local emit_matmul4x4(fma: bool) -> [int] {
+    body = loop r {
+        initial .xs = for k in 0..<4 { mk_mem(#vmovupdLd, 4 + k, 2, k * 32) };
+        while r < 4;
+        row = loop k {
+            initial .ys = xs.push(mk_mem(#vmovupdLd, r, 7, r * 32));
+            while k < 4;
+            bc = ys.push(mk_mem(#vbcastMem, 8, 6, r * 32 + k * 8));
+            ys' = if fma { bc.push(mk_rrr(#vfmadd231pd, r, 8, 4 + k)) } else {
+                bc.push(mk_rrr(#vmulpd, 9, 8, 4 + k)).push(mk_rrr(#vaddpd, r, r, 9))
+            };
+        }.ys;
+        xs' = row.push(mk_mem(#vmovupdSt, r, 7, r * 32));
+    }.xs.push(mk_vz());
+    enc_av([], body).push(RET_B)
+}
+
+local emit_slp4_f64(fma: bool) -> [int] {
+    b0 = [mk_mem(#vmovupdLd, 1, 6, 0), mk_mem(#vmovupdLd, 2, 2, 0)];
+    core = if fma { [mk_mem(#vmovupdLd, 0, 1, 0)].concat(b0).push(mk_rrr(#vfmadd231pd, 0, 1, 2)) } else {
+        b0.push(mk_rrr(#vmulpd, 0, 1, 2)).push(mk_mem(#vmovupdLd, 3, 1, 0)).push(mk_rrr(#vaddpd, 0, 0, 3))
+    };
+    enc_av([], core.push(mk_mem(#vmovupdSt, 0, 7, 0)).push(mk_vz())).push(RET_B)
+}
+
+/// Emits canonical 4-wide AVX2/FMA3 machine bytes + scalar epilogue for [kind].
+avh_emit_kernel(kind: AvKindH, i64_op: int, fma: bool) -> [int] = if kind is #matmul4x4F64 {
+    emit_matmul4x4(fma)
+} else if kind is #slp4F64 { emit_slp4_f64(fma) } else if kind is #slp4I64 {
+    (vop, sop) = if i64_op == IR[#sub] { (#vpsubq, OP[#sub_rr]) } else if i64_op == IR[#xor] {
+        (#vpxor, OP[#xor_rr])
+    } else if i64_op == IR[#and] { (#vpand, OP[#and_rr]) } else if i64_op == IR[#or] {
+        (#vpor, OP[#or_rr])
+    } else { (#vpaddq, OP[#add_rr]) };
+    vb = [
+        mk_mem(#vmovdquLd, 1, 6, 0),
+        mk_mem(#vmovdquLd, 2, 2, 0),
+        mk_rrr(vop, 0, 1, 2),
+        mk_mem(#vmovdquSt, 0, 7, 0),
+    ];
+    tg = [
+        mk_inst(OP[#load_mem], 9, 6, 0, 0, 0, 0, 0),
+        mk_inst(OP[#load_mem], 10, 2, 0, 0, 0, 0, 0),
+        inst_rr(sop, 9, 10),
+        mk_inst(OP[#store_mem], 7, 9, 0, 0, 0, 0, 0),
+    ];
+    emit_vec4_loop([], vb, [], tg, [7, 6, 2], REG[#rcx], REG[#r8], false, false)
+} else {
+    pre_op = if kind is #dotF64 then mk_rrr(#vxorpd, 0, 0, 0) else mk_rr(#vbcastRr, 2, 0);
+    emit_vec4_loop(
+        enc_av([], [pre_op]),
+        f64_ops(kind, fma, false),
+        f64_ops(kind, fma, true),
+        [],
+        [7, 6],
+        REG[#rdx],
+        REG[#rcx],
+        !(kind is #dotF64),
+        kind is #dotF64,
+    )
+};
+
+// --- 3. Canonical Byte-Level VEX2/VEX3 Stream Scanner ---
+
+local skip_ea(code: [int], o: int) -> int = if o >= code.len { -1 } else {
+    (md, rm) = (gi(code, o, 0) div 64, bitAnd(gi(code, o, 0), 7));
+    if md == 3 { o + 1 } else if rm == 4 && o + 1 >= code.len { -1 } else {
+        sb = if rm == 4 then bitAnd(gi(code, o + 1, 0), 7) else 0;
+        bo = o + (if rm == 4 then 2 else 1);
+        dl = if md == 1 { 1 } else if md == 2 || md == 0 && (rm == 5 || rm == 4 && sb == 5) { 4 } else { 0 };
+        if bo + dl <= code.len then bo + dl else -1
+    }
+};
+
+local bump(a: [int], i: int) -> [int] = si(a, i, gi(a, i, 0) + 1);
+
+local step_vex(code: [int], off: int, fma: bool, ct: [int]) -> (int, [int], int) {
+    b0 = gi(code, off, -1);
+    (nx, v3, mp, lb, pp, opc) = if b0 == VEX2 && off + 2 < code.len {
+        (p1, op) = (gi(code, off + 1, 0), gi(code, off + 2, 0));
+        if p1 == 248 && op == 119 { (off + 3, 0, 0, -1, 0, op) } else {
+            (skip_ea(code, off + 3), 0, 1, bitAnd(p1 div 4, 1), bitAnd(p1, 3), op)
+        }
+    } else if b0 == VEX3 && off + 3 < code.len {
+        (p1, p2, op) = (gi(code, off + 1, 0), gi(code, off + 2, 0), gi(code, off + 3, 0));
+        (m, l, p) = (bitAnd(p1, 31), bitAnd(p2 div 4, 1), bitAnd(p2, 3));
+        n0 = skip_ea(code, off + 4);
+        n1 = if n0 >= 0 && m == 3 { if n0 < code.len then n0 + 1 else -1 } else { n0 };
+        (if m < 1 || m > 3 then -1 else n1, 1, m, l, p, op)
+    } else { (-1, 0, 0, 0, 0, 0) };
+    fm = opc >= 150 && opc <= 159 || opc >= 166 && opc <= 175 || opc >= 182 && opc <= 191;
+    if nx < 0 { (-1, ct, 0) } else if mp == 0 { (nx, bump(bump(ct, 0), 9), -1) } else if mp == 2
+        && fm
+        && !fma { (-2, ct, 0) } else {
+        c1 = if lb == 1 then bump(bump(ct, v3), 2) else bump(ct, v3);
+        c2 = if mp == 2 && fm then bump(c1, 10) else c1;
+        m0 = mp == 1 && lb == 1;
+        is_i64v = opc == 212 || opc == 251 || opc == 239 || opc == 219 || opc == 235;
+        idx = if m0 && pp == 1 && (opc == 16 || opc == 17) { 3 } else if m0
+            && pp == 2
+            && (opc == 111 || opc == 127) { 4 } else if m0 && pp == 1 && opc == 89 { 5 } else if m0
+            && pp == 1
+            && opc == 88 { 6 } else if mp == 2 && lb == 1 && opc == 184 { 7 } else if m0
+            && pp == 1
+            && is_i64v { 8 } else { -1 };
+        (nx, if idx >= 0 then bump(c2, idx) else c2, lb)
+    }
+}
+
+/// Scans every byte of [code], returning 11-slot VEX counters or an [AvErrH] error atom.
+avh_scan_vex_stream(code: [int], allow_fma: bool) -> [int] | AvErrH = if code.len == 0 { #invalidInst } else {
+    st = loop {
+        initial .off = 0;
+        initial .ct = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        initial .dirty = false;
+        initial .err: #ok | AvErrH = #ok;
+        while off < code.len && err is #ok;
+        b0 = gi(code, off, -1);
+        if b0 == VEX2 || b0 == VEX3 {
+            (nx, c1, dy) = step_vex(code, off, allow_fma, ct);
+            if nx == -2 {
+                err' = #fmaContractForbidden;
+            } else if nx < 0 {
+                err' = #invalidInst;
+            } else {
+                (off', ct', dirty') = (nx, c1, if dy < 0 then false else if dy > 0 then true else dirty);
+            };
+        } else if b0 == RET_B {
+            if dirty {
+                err' = #invalidInst;
+            } else {
+                off' = off + 1;
+            };
+        } else {
+            match decode_inst(code, off) {
+                #decodeError -> {
+                    err' = #invalidInst;
+                },
+                dr -> {
+                    off' = dr.next_off;
+                },
+            };
+        };
+    };
+    match st.err { #ok -> st.ct, (e is AvErrH) -> e }
+};

@@ -1,0 +1,482 @@
+//! Strict zero-leak RTG suite for `x64_avx2_fma_autovec.zed` and `x64_regalloc_spill_coalesce.zed`
+//! (`zed/backend/x64_full/tests/`, `PortCaps = []`, `<= 495L <= 110C`, zero module-level Map literals).
+//!
+//! Proves: (1) AVX2/FMA3 dot/axpy/matmul/SLP kernels emit genuine VEX2 (`0xC5`) & VEX3 (`0xC4`) machine bytes
+//! (`vfmadd231pd`/`vmulpd`/`vaddpd` + `vzeroupper`) with strict `-ffp-contract=off` gating and live
+//! `pipeline.zed` dispatch; (2) negative controls reject loop-carried dependencies (spec, memory-RAW, and
+//! value-carried IR), non-unit stride, `@cryptosafe`, and missing AVX2; (3) Stage A + Stage B register spill
+//! coalescing measurably reduces spill/reload counts on high-pressure intervals while preserving exact
+//! liveness and concrete x86-64 semantic equivalence.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import inst.{CC, OP, REG};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import lower.{UnitImage, lower_plan_unopt};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline.{compile_ir_func_opt, compile_ir_func_policy};
+import regalloc.{regalloc_fn};
+import subc_x64_pipeline_live_opt_rtg_helpers.{
+    h_beq,
+    h_cnt_rbp_mem,
+    h_eval_x64,
+    h_jc,
+    h_mk_fr,
+    h_mk_ir,
+    h_mm,
+    h_pbr,
+    h_ri,
+    h_rr,
+};
+import x64_avx2_fma_autovec.{
+    Avx2AutoOut,
+    Avx2AutoSpec,
+    Avx2SlpMatch,
+    Avx2StreamReport,
+    av_encode_checked,
+    av_rrr,
+    detect_avx2_slp_ir,
+    lower_avx2_autovec_ir,
+    lower_avx2_autovec_spec,
+    verify_avx2_vex_stream,
+};
+import x64_regalloc_spill_coalesce.{x64_ir_split_and_remat, x64_mach_spill_coalesce};
+
+local VEX2_B = 197;
+
+local VEX3_B = 196;
+
+local OPC_VFMADD231PD = 184;
+
+local OPC_VMULPD = 89;
+
+local OPC_VADDPD = 88;
+
+local RET_B = 195;
+
+local has_byte(bs: [int], want: int) -> bool = loop i {
+    initial .h = false;
+    while i < bs.len && !h;
+    h' = gi(bs, i, -1) == want;
+}.h;
+
+local has_vex_opc(bs: [int], pfx: int, off_opc: int, opc: int) -> bool = loop i {
+    initial .h = false;
+    while i + off_opc < bs.len && !h;
+    h' = gi(bs, i, -1) == pfx && gi(bs, i + off_opc, -1) == opc;
+}.h;
+
+local mk_spec(
+    kd: #matmul4x4F64 | #dotF64 | #axpyF64 | #rmsnormF64 | #slp4F64 | #slp4I64,
+    fma: bool,
+) -> Avx2AutoSpec = Avx2AutoSpec(
+    kind: kd,
+    trip_count: 67,
+    stride_elems: 1,
+    has_loop_dep: false,
+    i64_op: IR[#add],
+    allow_fma: fma,
+    host_features: TIER_V3_PLUS_MASK,
+    cryptosafe: false,
+);
+
+/// Builds a 4-wide contiguous `f64` SLP FMA block: `out[k] = a[k] * b[k] + c[k]` for `k = 0..3`.
+local mk_slp4_f64_ir(cs: bool, use_explicit_fma: bool) -> IrFunc {
+    (p, ld, fm, fa, st, r) = (IR[#param], IR[#load_f64], IR[#fmul], IR[#fadd], IR[#store_f64], IR[#ret]);
+    st0 = loop k {
+        initial .ops = [p, p, p, p];
+        initial .tys = [TY[#i64], TY[#i64], TY[#i64], TY[#i64]];
+        initial .a0 = [0, 0, 0, 0];
+        initial .a1 = [0, 0, 0, 0];
+        initial .a2 = [0, 0, 0, 0];
+        initial .imm = [0, 1, 2, 3];
+        while k < 4;
+        d = k * 8;
+        ia = ops.len;
+        ib = ia + 1;
+        ic = ia + 2;
+        if use_explicit_fma {
+            ops' = ops.push(ld).push(ld).push(ld).push(IR[#fma]).push(st);
+            tys' = tys.concat(fill_ints(5, TY[#f64]));
+            a0' = a0.push(1).push(2).push(3).push(ia).push(0);
+            a1' = a1.push(0).push(0).push(0).push(ib).push(ia + 3);
+            a2' = a2.push(0).push(0).push(0).push(ic).push(0);
+            imm' = imm.push(d).push(d).push(d).push(0).push(d);
+        } else {
+            ops' = ops.push(ld).push(ld).push(ld).push(fm).push(fa).push(st);
+            tys' = tys.concat(fill_ints(6, TY[#f64]));
+            a0' = a0.push(1).push(2).push(3).push(ia).push(ia + 3).push(0);
+            a1' = a1.push(0).push(0).push(0).push(ib).push(ic).push(ia + 4);
+            a2' = a2.push(0).push(0).push(0).push(0).push(0).push(0);
+            imm' = imm.push(d).push(d).push(d).push(0).push(0).push(d);
+        };
+    };
+    ops_f = st0.ops.push(r);
+    h_mk_ir(
+        cs,
+        [ops_f.len],
+        (ops_f, st0.tys.push(TY[#i64]), st0.a0.push(0), st0.a1.push(0), st0.a2.push(0), st0.imm.push(0)),
+        [],
+        [],
+    )
+}
+
+/// Builds a 4-wide `f64` IR block with a loop-carried dependency (`mem_dep`: `a[k+1] = a[k] + b[k+1]`;
+/// `!mem_dep`: value-carried chain `v_k = v_{k-1} + b[k]`).
+local mk_dep_f64_ir(mem_dep: bool) -> IrFunc {
+    (p, ld, fa, st, r) = (IR[#param], IR[#load_f64], IR[#fadd], IR[#store_f64], IR[#ret]);
+    st0 = loop k {
+        initial .ops = [p, p];
+        initial .tys = [TY[#i64], TY[#i64]];
+        initial .a0 = [0, 0];
+        initial .a1 = [0, 0];
+        initial .a2 = [0, 0];
+        initial .imm = [0, 1];
+        initial .prev = -1;
+        while k < 4;
+        if mem_dep || k == 0 {
+            d_st = (k + 1) * 8;
+            d_ld = k * 8;
+            ia = ops.len;
+            ops' = ops.push(ld).push(ld).push(fa).push(st);
+            tys' = tys.push(TY[#f64]).push(TY[#f64]).push(TY[#f64]).push(TY[#f64]);
+            a0' = a0.push(0).push(1).push(ia).push(0);
+            a1' = a1.push(0).push(0).push(ia + 1).push(ia + 2);
+            a2' = a2.push(0).push(0).push(0).push(0);
+            imm' = imm.push(d_ld).push(d_st).push(0).push(d_st);
+            prev' = ia + 2;
+        } else {
+            d_st = (k + 1) * 8;
+            ib = ops.len;
+            ops' = ops.push(ld).push(fa).push(st);
+            tys' = tys.push(TY[#f64]).push(TY[#f64]).push(TY[#f64]);
+            a0' = a0.push(1).push(prev).push(0);
+            a1' = a1.push(0).push(ib).push(ib + 1);
+            a2' = a2.push(0).push(0).push(0);
+            imm' = imm.push(d_st).push(0).push(d_st);
+            prev' = ib + 1;
+        };
+    };
+    ops_f = st0.ops.push(r);
+    h_mk_ir(
+        false,
+        [ops_f.len],
+        (ops_f, st0.tys.push(TY[#i64]), st0.a0.push(0), st0.a1.push(0), st0.a2.push(0), st0.imm.push(0)),
+        [],
+        [],
+    )
+}
+
+/// Builds a high-pressure Low-ZIR function with 8 long-range `IR[#mul]` constants live across arithmetic so
+/// tight register allocation (`mc=1, mr=2`) spills multiple slots before Stage A splitting/remat.
+local mk_high_pressure_ir(cs: bool) -> IrFunc {
+    (p, k, ad, sb) = (IR[#param], IR[#const_i64], IR[#add], IR[#sub]);
+    (xr, ml, r) = (IR[#xor], IR[#mul], IR[#ret]);
+    xs = [0, 1, 2, 11, 12, 13, 14, 15];
+    ops0 = [p, p, p].concat(fill_ints(8, k)).concat([ad, sb, xr, ad, sb]);
+    a00 = fill_ints(11, 0).concat([0, 1, 2, 0, 0]);
+    a10 = fill_ints(11, 0).concat([1, 2, 0, 2, 1]);
+    imm0 = [0, 1, 2, 7, 11, 13, 17, 19, 23, 29, 31, 0, 0, 0, 0, 0];
+    st = loop i {
+        initial .ops = ops0;
+        initial .a0 = a00;
+        initial .a1 = a10;
+        initial .acc = -1;
+        while i < 8;
+        mi = ops.len;
+        (o1, x0, x1) = (ops.push(ml), a0.push(gi(xs, i, 0)), a1.push(3 + i));
+        (ops', a0', a1', acc') = if acc < 0 { (o1, x0, x1, mi) } else {
+            (o1.push(ad), x0.push(acc), x1.push(mi), mi + 1)
+        };
+    };
+    ops_f = st.ops.push(r);
+    n = ops_f.len;
+    imm_f = imm0.concat(fill_ints(n - imm0.len, 0));
+    h_mk_ir(
+        cs,
+        [n],
+        (ops_f, fill_ints(n, TY[#i64]), st.a0.push(st.acc), st.a1.push(0), fill_ints(n, 0), imm_f),
+        [],
+        [],
+    )
+}
+
+local check_avx2_mm_i64_and_enc() -> bool {
+    (fi, mi, v3) = (av_rrr(#vfmadd231pd, 0, 1, 2), av_rrr(#vmulpd, 0, 1, 2), TIER_V3_PLUS_MASK);
+    ok_mm = match lower_avx2_autovec_spec(mk_spec(#matmul4x4F64, true)) {
+        (o is Avx2AutoOut) -> o.report.vfmadd231pd_cnt == 16 && o.report.vzeroupper_cnt == 1,
+        _ -> false,
+    };
+    ok_i64 = match lower_avx2_autovec_spec(mk_spec(#slp4I64, true)) {
+        (o is Avx2AutoOut) -> !o.uses_fma
+            && o.report.vmovdqu_cnt == 3
+            && o.report.i64_vec_cnt == 1
+            && o.report.vzeroupper_cnt == 1,
+        _ -> false,
+    };
+    enc_ok = match av_encode_checked([], fi, v3, false, true) {
+        (bs is [int]) -> bs.len == 5 && gi(bs, 0, 0) == VEX3_B && gi(bs, 3, 0) == OPC_VFMADD231PD,
+        _ -> false,
+    };
+    enc_blk = av_encode_checked([], fi, v3, false, false) is #fmaContractForbidden
+        && av_encode_checked([], mi, v3, true, false) is #cryptosafeBlocked
+        && av_encode_checked([], mi, TIER_BASELINE_MASK, false, false) is #unsupportedFeature;
+    ok_mm && ok_i64 && enc_ok && enc_blk
+}
+
+/// Test 1: Vectorizable FMA3 / AVX2 dot, axpy, matmul, and i64 loops emit genuine `0xC4`/`0xC5` VEX bytes
+/// (`vfmadd231pd`/`vmulpd`/`vaddpd` + `vzeroupper`) with strict `-ffp-contract=off` enforcement.
+local test_avx2_fma_dot_axpy_vex_bytes() -> int {
+    ok_df = match lower_avx2_autovec_spec(mk_spec(#dotF64, true)) {
+        (o is Avx2AutoOut) -> o.uses_fma
+            && !o.strict_ieee
+            && o.vec_width == 4
+            && o.vec_iters == 16
+            && o.scalar_tail == 3
+            && has_byte(o.code, VEX3_B)
+            && has_byte(o.code, VEX2_B)
+            && has_vex_opc(o.code, VEX3_B, 3, OPC_VFMADD231PD)
+            && o.report.vfmadd231pd_cnt == 1
+            && o.report.vmovupd_cnt == 2
+            && o.report.vzeroupper_cnt == 1
+            && !o.report.strict_noncontract
+            && verify_avx2_vex_stream(o.code, false) is #fmaContractForbidden,
+        _ -> false,
+    };
+    ok_dn = match lower_avx2_autovec_spec(mk_spec(#dotF64, false)) {
+        (o is Avx2AutoOut) -> !o.uses_fma
+            && o.strict_ieee
+            && has_byte(o.code, VEX2_B)
+            && has_byte(o.code, VEX3_B)
+            && has_vex_opc(o.code, VEX2_B, 2, OPC_VMULPD)
+            && has_vex_opc(o.code, VEX2_B, 2, OPC_VADDPD)
+            && o.report.vfmadd231pd_cnt == 0
+            && o.report.vmulpd_cnt == 1
+            && o.report.vaddpd_cnt == 1
+            && o.report.vzeroupper_cnt == 1
+            && o.report.strict_noncontract,
+        _ -> false,
+    };
+    ok_af = match lower_avx2_autovec_spec(mk_spec(#axpyF64, true)) {
+        (o is Avx2AutoOut) -> o.uses_fma
+            && has_vex_opc(o.code, VEX3_B, 3, OPC_VFMADD231PD)
+            && o.report.vfmadd231pd_cnt == 1
+            && o.report.vmovupd_cnt == 3
+            && o.report.vzeroupper_cnt == 1,
+        _ -> false,
+    };
+    ok_an = match lower_avx2_autovec_spec(mk_spec(#axpyF64, false)) {
+        (o is Avx2AutoOut) -> !o.uses_fma
+            && o.report.strict_noncontract
+            && o.report.vfmadd231pd_cnt == 0
+            && o.report.vmulpd_cnt == 1
+            && o.report.vaddpd_cnt == 1
+            && o.report.vzeroupper_cnt == 1,
+        _ -> false,
+    };
+    if !ok_df || !ok_dn { 10 } else if !ok_af || !ok_an { 11 } else if !check_avx2_mm_i64_and_enc() {
+        12
+    } else { 0 }
+}
+
+/// Test 2: SLP IR detector + live `pipeline.zed` fast-dispatch emits genuine AVX2/FMA3 VEX bytes.
+local test_avx2_slp_ir_and_live_pipeline() -> int {
+    fn_ma = mk_slp4_f64_ir(false, false);
+    fn_ex = mk_slp4_f64_ir(false, true);
+    m_ok = match detect_avx2_slp_ir(fn_ma, true) {
+        (m is Avx2SlpMatch) -> m.kind is #slp4F64 && m.lanes == 4 && m.rows == 1 && m.has_mul_add,
+        _ -> false,
+    };
+    ir_fma = match lower_avx2_autovec_ir(fn_ex, true) {
+        (o is Avx2AutoOut) -> o.uses_fma
+            && o.report.vfmadd231pd_cnt == 1
+            && o.report.vmovupd_cnt == 4
+            && o.report.vzeroupper_cnt == 1,
+        _ -> false,
+    };
+    ir_blk = detect_avx2_slp_ir(fn_ex, false) is #fmaContractForbidden;
+    p_fma = match compile_ir_func_policy(fn_ma, 4, 6, 8, false, true) {
+        (u is UnitImage) -> match verify_avx2_vex_stream(u.code, true) {
+            (r is Avx2StreamReport) -> u.spill_slots == 0
+                && r.vfmadd231pd_cnt == 1
+                && r.vmovupd_cnt == 4
+                && r.vzeroupper_cnt == 1
+                && has_vex_opc(u.code, VEX3_B, 3, OPC_VFMADD231PD),
+            _ -> false,
+        },
+        _ -> false,
+    };
+    p_nc = match compile_ir_func_opt(fn_ma, 4, 6, 8, false) {
+        (u is UnitImage) -> match verify_avx2_vex_stream(u.code, false) {
+            (r is Avx2StreamReport) -> u.spill_slots == 0
+                && r.strict_noncontract
+                && r.vfmadd231pd_cnt == 0
+                && r.vmulpd_cnt == 1
+                && r.vaddpd_cnt == 1
+                && r.vzeroupper_cnt == 1,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    if !m_ok || !ir_fma || !ir_blk { 20 } else if !p_fma || !p_nc { 21 } else { 0 }
+}
+
+/// Test 3 (Negative Controls): Loop-carried dependencies (spec, IR memory-RAW, IR value-chain), non-unit
+/// stride, `@cryptosafe`, missing AVX2, and dirty YMM exit without `vzeroupper` are NEVER vectorized.
+local test_avx2_negative_controls_loop_dep() -> int {
+    dep_dot = lower_avx2_autovec_spec(
+        mk_spec(#dotF64, true) with { has_loop_dep = true },
+    ) is #rejectedLoopDep;
+    dep_axp = lower_avx2_autovec_spec(
+        mk_spec(#axpyF64, true) with { has_loop_dep = true },
+    ) is #rejectedLoopDep;
+    dep_mem_ir = lower_avx2_autovec_ir(mk_dep_f64_ir(true), true) is #rejectedLoopDep;
+    dep_val_ir = lower_avx2_autovec_ir(mk_dep_f64_ir(false), true) is #rejectedLoopDep;
+    bad_stride = lower_avx2_autovec_spec(
+        mk_spec(#axpyF64, true) with { stride_elems = 2 },
+    ) is #rejectedStride;
+    bad_cs = lower_avx2_autovec_spec(mk_spec(#dotF64, true) with { cryptosafe = true }) is #cryptosafeBlocked
+        && detect_avx2_slp_ir(mk_slp4_f64_ir(true, false), true) is #cryptosafeBlocked;
+    bad_isa = lower_avx2_autovec_spec(
+        mk_spec(#dotF64, false) with { host_features = TIER_BASELINE_MASK },
+    ) is #unsupportedFeature;
+    dirty_ym = match av_encode_checked([], av_rrr(#vmulpd, 0, 1, 2), TIER_V3_PLUS_MASK, false, false) {
+        (bs is [int]) -> verify_avx2_vex_stream(bs.push(RET_B), false) is #invalidInst,
+        _ -> false,
+    };
+    if !dep_dot || !dep_axp { 30 } else if !dep_mem_ir || !dep_val_ir { 31 } else if !bad_stride
+        || !bad_cs
+        || !bad_isa
+        || !dirty_ym { 32 } else { 0 }
+}
+
+/// Test 4: Stage A IR live-interval splitting & remat measurably cuts spill slots on high-pressure intervals
+/// while preserving exact x86-64 semantics through live `pipeline.zed` and skipping `@cryptosafe`.
+local test_ir_spill_coalesce_high_pressure() -> int {
+    fn = mk_high_pressure_ir(false);
+    (opt_fn, rep) = x64_ir_split_and_remat(fn, 1, 2, 2);
+    ok_a = rep.verified_ok
+        && !rep.skipped_cryptosafe
+        && rep.spills_before >= 4
+        && rep.spills_after < rep.spills_before
+        && rep.consts_remat >= 1
+        && rep.intervals_split >= 1
+        && ir_validate(opt_fn) is [int];
+    u_base = match ir_build_block_map(fn) {
+        #invalidIr -> [],
+        vb -> match lower_plan_unopt(fn, vb, regalloc_fn(fn, vb, 1, 2, 2)) { #invalidIr -> [], u -> u.code },
+    };
+    u_live = match compile_ir_func_opt(fn, 1, 2, 2, false) { (u is UnitImage) -> u.code, _ -> [] };
+    v_ok = u_base.len > 0
+        && u_live.len > 0
+        && h_cnt_rbp_mem(u_live) < h_cnt_rbp_mem(u_base)
+        && verify_machine_code(u_live, [], TIER_V3_PLUS_MASK, false, 0, 0) is VerifyReport;
+    sem_ok = loop k {
+        initial .ok = v_ok;
+        while k < 4 && ok;
+        (av, bv, cv) = (k * 7 - 5, k * 3 + 2, k * 11 - 9);
+        (o0, r0) = h_eval_x64(u_base, av, bv, cv);
+        (o1, r1) = h_eval_x64(u_live, av, bv, cv);
+        want = av * 7
+            + bv * 11
+            + cv * 13
+            + (av + bv) * 17
+            + (bv - cv) * 19
+            + bitXor(cv, av) * 23
+            + (av + cv) * 29
+            + (av - bv) * 31;
+        ok' = o0 && o1 && r0 == r1 && r1 == want;
+    }.ok;
+    fn_cs = mk_high_pressure_ir(true);
+    (cs_out, cs_rep) = x64_ir_split_and_remat(fn_cs, 1, 2, 2);
+    cs_ok = cs_rep.skipped_cryptosafe && cs_out.ops.len == fn_cs.ops.len;
+    if !ok_a { 40 } else if !v_ok || !sem_ok { 41 } else if !cs_ok { 42 } else { 0 }
+}
+
+/// Test 5: Stage B machine-level spill coalescing (remat + store-load fwd + loop promote + dead-spill elim)
+/// slashes `[rbp - off]` accesses while preserving exact liveness, concrete x86-64 semantics, &
+/// `@cryptosafe`.
+local test_mach_spill_coalesce_and_equivalence() -> int {
+    body = [
+        h_ri(OP[#mov_ri32], REG[#r8], 42),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#r8], -8),
+        h_ri(OP[#mov_ri32], REG[#r8], 0),
+        h_mm(OP[#load_mem], REG[#r9], REG[#rbp], -8),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rdi], -16),
+        h_mm(OP[#load_mem], REG[#rcx], REG[#rbp], -16),
+        h_mm(OP[#load_mem], REG[#rcx], REG[#rbp], -16),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rdx], -40),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#r9], -24),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rcx], -32),
+        // Loop header (idx 13): acc = acc + inv + rdx; rsi--; if rsi > 0 goto hdr
+        h_mm(OP[#load_mem], REG[#rax], REG[#rbp], -32),
+        h_mm(OP[#load_mem], REG[#r8], REG[#rbp], -24),
+        h_rr(OP[#add_rr], REG[#rax], REG[#r8]),
+        h_rr(OP[#add_rr], REG[#rax], REG[#rdx]),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rax], -32),
+        h_ri(OP[#sub_ri], REG[#rsi], 1),
+        h_ri(OP[#cmp_ri], REG[#rsi], 0),
+        h_jc(CC[#g]),
+        // Exit block (idx 21): return acc
+        h_mm(OP[#load_mem], REG[#rax], REG[#rbp], -32),
+    ];
+    (c0, pcs) = h_mk_fr(body, 48);
+    c1 = h_pbr(c0, pcs, 20, 13, true);
+    out = x64_mach_spill_coalesce(c1, [], TIER_V3_PLUS_MASK, false);
+    st = out.stats;
+    ok_m = out.changed
+        && st.verified_ok
+        && !st.rolled_back
+        && st.rbp_spills_before >= 11
+        && st.rbp_spills_after < st.rbp_spills_before
+        && st.reduction_pct >= 50
+        && st.remat_rewrites >= 1
+        && st.store_load_fwd >= 2
+        && st.loop_inv_hoisted + st.loop_temps_promoted >= 2
+        && st.dead_spills_elim >= 1
+        && verify_machine_code(out.code, out.reloc_offs, TIER_V3_PLUS_MASK, false, 0, 0) is VerifyReport;
+    sem_ok = loop t {
+        initial .ok = ok_m;
+        while t < 5 && ok;
+        (av, nv, cv) = (t * 9 - 10, t + 1, t * 5 - 3);
+        (oa, ra) = h_eval_x64(c1, av, nv, cv);
+        (ob, rb) = h_eval_x64(out.code, av, nv, cv);
+        ok' = oa && ob && ra == rb && ra == av + nv * (42 + cv);
+    }.ok;
+    // Negative controls: (A) @cryptosafe preserved byte-for-byte; (B) preheader live-reg not clobbered.
+    out_cs = x64_mach_spill_coalesce(c1, [], TIER_V3_PLUS_MASK, true);
+    ok_cs = !out_cs.changed && out_cs.stats.skipped_cryptosafe && h_beq(out_cs.code, c1);
+    live_body = [
+        h_rr(OP[#mov_rr], REG[#r10], REG[#rdx]),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+        h_rr(OP[#add_rr], REG[#rdi], REG[#r10]),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rdi], -16),
+        // Loop header (idx 7): acc += slot8; rsi--; jg hdr
+        h_mm(OP[#load_mem], REG[#rax], REG[#rbp], -16),
+        h_mm(OP[#load_mem], REG[#r8], REG[#rbp], -8),
+        h_rr(OP[#add_rr], REG[#rax], REG[#r8]),
+        h_mm(OP[#store_mem], REG[#rbp], REG[#rax], -16),
+        h_ri(OP[#sub_ri], REG[#rsi], 1),
+        h_ri(OP[#cmp_ri], REG[#rsi], 0),
+        h_jc(CC[#g]),
+        h_mm(OP[#load_mem], REG[#rax], REG[#rbp], -16),
+    ];
+    (lc0, lpcs) = h_mk_fr(live_body, 32);
+    lc1 = h_pbr(lc0, lpcs, 13, 7, true);
+    lout = x64_mach_spill_coalesce(lc1, [], TIER_V3_PLUS_MASK, false);
+    (lo0, lr0) = h_eval_x64(lc1, 13, 4, 100);
+    (lo1, lr1) = h_eval_x64(lout.code, 13, 4, 100);
+    ok_live = lout.stats.verified_ok && lo0 && lo1 && lr0 == lr1 && lr1 == 13 + 100 + 4 * 13;
+    if !ok_m { 50 } else if !sem_ok { 51 } else if !ok_cs || !ok_live { 52 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_avx2_fma_dot_axpy_vex_bytes();
+    r2 = if r1 != 0 then r1 else test_avx2_slp_ir_and_live_pipeline();
+    r3 = if r2 != 0 then r2 else test_avx2_negative_controls_loop_dep();
+    r4 = if r3 != 0 then r3 else test_ir_spill_coalesce_high_pressure();
+    if r4 != 0 then r4 else test_mach_spill_coalesce_and_equivalence()
+}

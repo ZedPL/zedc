@@ -1,0 +1,435 @@
+//! Pure-Zed x86-64 AVX2/FMA3 inner-loop & 4-wide SLP auto-vectorizer (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Detects 4-wide contiguous `f64` & `i64` SLP/unrolled blocks and inner loops
+//! (4x4 matmul micro-tiles, dot products, SAXPY/DAXPY, softmax/RMSNorm), lowering to shortest canonical VEX2
+//! (`0xC5`) / VEX3 (`0xC4`) AVX2 machine code with scalar epilogue handling and `vzeroupper`. Strict IEEE-754
+//! `-ffp-contract=off` by default; enables `vfmadd231pd` ONLY when `allow_fma` & `FEAT[#fma]` hold.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY};
+import isa_tiers.{FEAT, isa_has_features};
+import lower.{UnitImage};
+import x64_avx2_fma_autovec_helpers.{
+    AvErrH,
+    AvKindH,
+    AvOpH,
+    avh_emit_kernel,
+    avh_emit_vex,
+    avh_encode_raw,
+    avh_scan_vex_stream,
+};
+
+/// Canonical AVX2/FMA3 opcodes (`sd = true` encodes 128-bit scalar `F2`/`sd` form for epilogues).
+type AvOp = AvOpH;
+
+type Avx2AutoKind = AvKindH;
+
+type Avx2AutoErr = AvErrH;
+
+struct AvInst { op: AvOp, d: int, s1: int, s2: int, dp: int, sd: bool }
+
+struct Avx2AutoSpec {
+    kind: Avx2AutoKind,
+    trip_count: int,
+    stride_elems: int,
+    has_loop_dep: bool,
+    i64_op: int,
+    allow_fma: bool,
+    host_features: int,
+    cryptosafe: bool,
+}
+
+struct Avx2SlpMatch {
+    kind: Avx2AutoKind,
+    elem_ty: int,
+    lanes: int,
+    rows: int,
+    primary_op: int,
+    has_mul_add: bool,
+    has_explicit_fma: bool,
+}
+
+struct Avx2StreamReport {
+    total_bytes: int,
+    vex2_cnt: int,
+    vex3_cnt: int,
+    ymm_ops: int,
+    vmovupd_cnt: int,
+    vmovdqu_cnt: int,
+    vmulpd_cnt: int,
+    vaddpd_cnt: int,
+    vfmadd231pd_cnt: int,
+    i64_vec_cnt: int,
+    vzeroupper_cnt: int,
+    strict_noncontract: bool,
+}
+
+struct Avx2AutoOut {
+    kind: Avx2AutoKind,
+    vec_width: int,
+    vec_iters: int,
+    scalar_tail: int,
+    uses_fma: bool,
+    strict_ieee: bool,
+    code: [int],
+    report: Avx2StreamReport,
+}
+
+local struct LaneInfo {
+    op: int,
+    b0: int,
+    d0: int,
+    b1: int,
+    d1: int,
+    b2: int,
+    d2: int,
+    i0: int,
+    i1: int,
+    id0: int,
+    is_ma: bool,
+    is_fma: bool,
+    v0: int,
+    v1: int,
+    v2: int,
+}
+
+av_rrr(op: AvOp, d: int, s1: int, s2: int) -> AvInst = AvInst(op:, d:, s1:, s2:, dp: 0, sd: false);
+
+av_rr(op: AvOp, d: int, s1: int) -> AvInst = AvInst(op:, d:, s1:, s2: 0, dp: 0, sd: false);
+
+av_mem(op: AvOp, d: int, s1: int, dp: int) -> AvInst = AvInst(op:, d:, s1:, s2: 0, dp:, sd: false);
+
+av_vzeroupper() -> AvInst = AvInst(op: #vzeroupper, d: 0, s1: 0, s2: 0, dp: 0, sd: false);
+
+// --- 1. Shortest Canonical VEX2 (`0xC5`) & VEX3 (`0xC4`) Encoder ---
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix.
+av_emit_vex(
+    b: [int],
+    r: int,
+    v: int,
+    x: int,
+    rm: int,
+    mp: int,
+    w: int,
+    l: int,
+    pp: int,
+) -> [int] = avh_emit_vex(b, r, v, x, rm, mp, w, l, pp);
+
+/// Encodes one canonical VEX2/VEX3 AVX2/FMA3 instruction into [buf].
+av_encode_inst(buf: [int], i: AvInst) -> [int] | #invalidInst = avh_encode_raw(
+    buf,
+    i.op,
+    i.d,
+    i.s1,
+    i.s2,
+    i.dp,
+    i.sd,
+);
+
+/// Fail-closed checked VEX2/VEX3 encoder enforcing `@cryptosafe`, ISA masks, and `-ffp-contract=off`.
+av_encode_checked(buf: [int], i: AvInst, hf: int, cs: bool, fma: bool) -> [int] | Avx2AutoErr {
+    req = if i.op is #vfmadd231pd then bitOr(FEAT[#avx2], FEAT[#fma]) else FEAT[#avx2];
+    if cs { #cryptosafeBlocked } else if i.op is #vfmadd231pd && !fma {
+        #fmaContractForbidden
+    } else if !isa_has_features(hf, req) { #unsupportedFeature } else {
+        match av_encode_inst(buf, i) { #invalidInst -> #invalidInst, nb -> nb }
+    }
+}
+
+/// Encodes a sequence of [AvInst] ops with fail-closed `@cryptosafe`, ISA, and FMA contract checks.
+av_encode_seq(buf: [int], xs: [AvInst], hf: int, cs: bool, fma: bool) -> [int] | Avx2AutoErr {
+    st = loop k {
+        initial .out = buf;
+        initial .err: #ok | Avx2AutoErr = #ok;
+        while k < xs.len && err is #ok;
+        match av_encode_checked(out, xs[k], hf, cs, fma) {
+            (e is Avx2AutoErr) -> {
+                err' = e;
+            },
+            nb -> {
+                out' = nb;
+            },
+        };
+    };
+    match st.err { #ok -> st.out, (e is Avx2AutoErr) -> e }
+}
+
+// --- 2. 4-Wide Contiguous `f64` & `i64` SLP / Unrolled Block Detector ---
+
+local pdisp(fn: IrFunc, v: int) -> (int, int) = if v >= 0
+    && gi(fn.ops, v, -1) == IR[#add]
+    && gi(fn.imm, v, 0) == 0 {
+    (x, y) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    if x >= 0 && gi(fn.ops, y, -1) == IR[#const_i64] { (x, gi(fn.imm, y, 0)) } else if y >= 0
+        && gi(fn.ops, x, -1) == IR[#const_i64] { (y, gi(fn.imm, x, 0)) } else { (v, 0) }
+} else { (v, 0) };
+
+local ld_addr(fn: IrFunc, v: int, lo: int) -> (int, int) = if v >= 0 && gi(fn.ops, v, -1) == lo {
+    (b, d) = pdisp(fn, gi(fn.a0, v, -1));
+    (b, d + gi(fn.imm, v, 0))
+} else { (-1, 0) };
+
+local lane_src(fn: IrFunc, val: int, is_f: bool) -> LaneInfo {
+    lo = if is_f then IR[#load_f64] else IR[#load_i64];
+    (op, u0, u1, u2) = (gi(fn.ops, val, -1), gi(fn.a0, val, -1), gi(fn.a1, val, -1), gi(fn.a2, val, -1));
+    is_ma = is_f && (op == IR[#fma] || op == IR[#fadd] && u0 >= 0 && gi(fn.ops, u0, -1) == IR[#fmul]);
+    (v0, v1, v2) = if !is_ma { (u0, u1, -1) } else if op == IR[#fma] { (u0, u1, u2) } else {
+        (gi(fn.a0, u0, -1), gi(fn.a1, u0, -1), u1)
+    };
+    (b0, d0) = ld_addr(fn, v0, lo);
+    (b1, d1) = ld_addr(fn, v1, lo);
+    (b2, d2) = ld_addr(fn, v2, lo);
+    i0 = if b0 >= 0 then b0 else b1;
+    i1 = if is_ma && b2 >= 0 then b2 else b1;
+    id0 = if b0 >= 0 then d0 else if b1 >= 0 then d1 else d2;
+    LaneInfo(
+        op:,
+        b0:,
+        d0:,
+        b1:,
+        d1:,
+        b2:,
+        d2:,
+        i0:,
+        i1:,
+        id0:,
+        is_ma:,
+        is_fma: is_f && op == IR[#fma],
+        v0:,
+        v1:,
+        v2:,
+    )
+}
+
+local has_mem_dep(ob: int, st_off: int, lb: int, ld_off: int) -> bool = lb >= 0
+    && lb == ob
+    && ld_off != st_off
+    && ld_off > st_off - 32
+    && ld_off < st_off + 32;
+
+local lane_has_dep(ln: LaneInfo, ob: int, st_off: int, pv: int) -> bool {
+    vdep = pv >= 0 && (ln.v0 == pv || ln.v1 == pv || ln.v2 == pv);
+    mdep = has_mem_dep(ob, st_off, ln.b0, ln.d0)
+        || has_mem_dep(ob, st_off, ln.b1, ln.d1)
+        || has_mem_dep(ob, st_off, ln.b2, ln.d2);
+    vdep || mdep
+}
+
+local check_4lanes(fn: IrFunc, sts: [int], is_f: bool, ob0: int, od0: int, l0: LaneInfo) -> #ok
+    | Avx2AutoErr {
+    st = loop k {
+        initial .err: #ok | Avx2AutoErr = if lane_has_dep(l0, ob0, od0, -1) { #rejectedLoopDep } else if l0.i0
+            < 0 { #noSlpMatch } else { #ok };
+        initial .pv = -1;
+        while k < 4 && err is #ok;
+        sk = gi(sts, k, -1);
+        sv = gi(fn.a1, sk, -1);
+        (ob, od) = pdisp(fn, gi(fn.a0, sk, -1));
+        od_f = od + gi(fn.imm, sk, 0);
+        lk = lane_src(fn, sv, is_f);
+        if lane_has_dep(lk, ob0, od_f, pv) {
+            err' = #rejectedLoopDep;
+        } else if ob == ob0 && od_f != od0 + k * 8 && k > 0 && od_f > od0 {
+            err' = #rejectedStride;
+        } else if ob != ob0
+            || od_f != od0 + k * 8
+            || lk.op != l0.op
+            || lk.is_ma != l0.is_ma
+            || lk.i0 != l0.i0
+            || lk.i1 != l0.i1
+            || lk.id0 != l0.id0 + k * 8 {
+            err' = #noSlpMatch;
+        };
+        pv' = sv;
+    };
+    st.err
+}
+
+/// Detects 4-wide contiguous `f64` or `i64` SLP/unrolled straight-line blocks in Low-ZIR [fn].
+detect_avx2_slp_ir(fn: IrFunc, allow_fma: bool) -> Avx2SlpMatch | Avx2AutoErr {
+    sec = loop i {
+        initial .s = false;
+        while i < fn.secret.len && !s;
+        s' = gi(fn.secret, i, 0) != 0;
+    }.s;
+    if fn.cryptosafe || sec { #cryptosafeBlocked } else if !isa_has_features(fn.host_features, FEAT[#avx2]) {
+        #unsupportedFeature
+    } else {
+        sc = loop i {
+            initial .sf: [int] = [];
+            initial .si0: [int] = [];
+            initial .hf = false;
+            while i < fn.ops.len;
+            o = gi(fn.ops, i, -1);
+            if o == IR[#store_f64] {
+                sf*.push(i);
+            } else if o == IR[#store_i64] {
+                si0*.push(i);
+            } else if o == IR[#fma] {
+                hf' = true;
+            };
+        };
+        (is_f, sts) = (sc.sf.len >= 4, if sc.sf.len >= 4 then sc.sf else sc.si0);
+        if sc.hf && !allow_fma { #fmaContractForbidden } else if sts.len < 4 { #noSlpMatch } else {
+            s0 = gi(sts, 0, -1);
+            (ob0, od0) = pdisp(fn, gi(fn.a0, s0, -1));
+            od0_f = od0 + gi(fn.imm, s0, 0);
+            l0 = lane_src(fn, gi(fn.a1, s0, -1), is_f);
+            match check_4lanes(fn, sts, is_f, ob0, od0_f, l0) {
+                (e is Avx2AutoErr) -> e,
+                #ok -> {
+                    rows = sts.len div 4;
+                    kd: Avx2AutoKind = if !is_f { #slp4I64 } else if rows >= 4 && l0.is_ma {
+                        #matmul4x4F64
+                    } else if l0.is_ma && l0.i1 == ob0 { #axpyF64 } else { #slp4F64 };
+                    Avx2SlpMatch(
+                        kind: kd,
+                        elem_ty: if is_f then TY[#f64] else TY[#i64],
+                        lanes: 4,
+                        rows:,
+                        primary_op: l0.op,
+                        has_mul_add: l0.is_ma,
+                        has_explicit_fma: sc.hf || l0.is_fma,
+                    )
+                },
+            }
+        }
+    }
+}
+
+// --- 3. Canonical Byte-Level VEX2/VEX3 Stream Verifier & Public Entry Points ---
+
+/// Verifies every byte of [code], enforcing `-ffp-contract=off` and clean `vzeroupper` before `ret`.
+verify_avx2_vex_stream(code: [int], allow_fma: bool) -> Avx2StreamReport
+    | Avx2AutoErr = match avh_scan_vex_stream(code, allow_fma) {
+    (e is Avx2AutoErr) -> e,
+    c -> Avx2StreamReport(
+        total_bytes: code.len,
+        vex2_cnt: gi(c, 0, 0),
+        vex3_cnt: gi(c, 1, 0),
+        ymm_ops: gi(c, 2, 0),
+        vmovupd_cnt: gi(c, 3, 0),
+        vmovdqu_cnt: gi(c, 4, 0),
+        vmulpd_cnt: gi(c, 5, 0),
+        vaddpd_cnt: gi(c, 6, 0),
+        vfmadd231pd_cnt: gi(c, 7, 0),
+        i64_vec_cnt: gi(c, 8, 0),
+        vzeroupper_cnt: gi(c, 9, 0),
+        strict_noncontract: gi(c, 10, 0) == 0,
+    ),
+};
+
+/// Lowers and byte-verifies an [Avx2AutoSpec] into 4-wide AVX2/FMA3 machine code + scalar epilogue.
+lower_avx2_autovec_spec(spec: Avx2AutoSpec) -> Avx2AutoOut | Avx2AutoErr = if spec.cryptosafe {
+    #cryptosafeBlocked
+} else if !isa_has_features(spec.host_features, FEAT[#avx2]) {
+    #unsupportedFeature
+} else if spec.has_loop_dep { #rejectedLoopDep } else if spec.stride_elems != 1 { #rejectedStride } else {
+    fma = spec.allow_fma
+        && isa_has_features(spec.host_features, FEAT[#fma])
+        && !(spec.kind is #slp4I64)
+        && !(spec.kind is #rmsnormF64);
+    code = avh_emit_kernel(spec.kind, spec.i64_op, fma);
+    match verify_avx2_vex_stream(code, fma) {
+        (ve is Avx2AutoErr) -> ve,
+        report -> {
+            n = if spec.trip_count > 0 then spec.trip_count else 0;
+            Avx2AutoOut(
+                kind: spec.kind,
+                vec_width: 4,
+                vec_iters: n div 4,
+                scalar_tail: n mod 4,
+                uses_fma: fma,
+                strict_ieee: !fma,
+                code:,
+                report:,
+            )
+        },
+    }
+};
+
+/// Detects 4-wide contiguous `f64`/`i64` SLP/unrolled blocks in [fn] and lowers directly to verified AVX2.
+lower_avx2_autovec_ir(fn: IrFunc, allow_fma: bool) -> Avx2AutoOut | Avx2AutoErr = match detect_avx2_slp_ir(
+    fn,
+    allow_fma,
+) {
+    (e is Avx2AutoErr) -> e,
+    m -> lower_avx2_autovec_spec(
+        Avx2AutoSpec(
+            kind: m.kind,
+            trip_count: m.lanes * m.rows,
+            stride_elems: 1,
+            has_loop_dep: false,
+            i64_op: m.primary_op,
+            allow_fma:,
+            host_features: fn.host_features,
+            cryptosafe: fn.cryptosafe,
+        ),
+    ),
+};
+
+/// Live `pipeline.zed` fast-dispatch hook for exact 4-param 4-wide `f64` SLP FMA blocks
+/// `(out=rdi, a=rsi, b=rdx, c=rcx): out[0..4] = a[0..4] * b[0..4] + c[0..4]`. Skips `@cryptosafe`.
+x64_try_avx2_autovec_unit(fn: IrFunc, allow_fma: bool) -> UnitImage | #none {
+    n = fn.ops.len;
+    ok0 = !fn.cryptosafe && fn.num_blocks == 1 && n >= 20 && gi(fn.ops, n - 1, -1) == IR[#ret];
+    p_ok = ok0
+        && loop k {
+            initial .ok = true;
+            while k < 4 && ok;
+            ok' = gi(fn.ops, k, -1) == IR[#param]
+                && gi(fn.imm, k, -1) == k
+                && gi(fn.types, k, -1) == TY[#i64];
+        }.ok;
+    if !p_ok { #none } else {
+        sc = loop i {
+            initial .ok = true;
+            initial .st_n = 0;
+            while i < n - 1 && ok;
+            o = gi(fn.ops, i, -1);
+            if o == IR[#store_f64] {
+                (ob, od) = pdisp(fn, gi(fn.a0, i, -1));
+                li = lane_src(fn, gi(fn.a1, i, -1), true);
+                disp = od + gi(fn.imm, i, 0);
+                ok' = ob == 0
+                    && disp == st_n * 8
+                    && li.is_ma
+                    && li.b0 == 1
+                    && li.d0 == disp
+                    && li.b1 == 2
+                    && li.d1 == disp
+                    && li.b2 == 3
+                    && li.d2 == disp;
+                st_n' = st_n + 1;
+            } else {
+                ok' = o == IR[#param]
+                    || o == IR[#const_i64]
+                    || o == IR[#add] && gi(fn.imm, i, 0) == 0
+                    || o == IR[#load_f64]
+                    || o == IR[#fmul]
+                    || o == IR[#fadd]
+                    || o == IR[#fma];
+            };
+        };
+        if !sc.ok || sc.st_n != 4 { #none } else {
+            match lower_avx2_autovec_ir(fn, allow_fma) {
+                (o is Avx2AutoOut) -> UnitImage(
+                    code: o.code,
+                    reloc_offs: [],
+                    reloc_kinds: [],
+                    reloc_syms: [],
+                    reloc_addends: [],
+                    callee_count: 0,
+                    spill_slots: 0,
+                    sub_rsp: 0,
+                    cryptosafe: false,
+                    host_features: fn.host_features,
+                ),
+                _ -> #none,
+            }
+        }
+    }
+}
