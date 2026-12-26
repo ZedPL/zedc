@@ -1,0 +1,460 @@
+//! Pure-Zed ELF64/Mach-O/PE/Wasm object-to-executable packaging plan, `--strip`/`--no-dwarf` policy,
+//! fail-closed unknown flag rejection, and zero-`stage1_driver` multi-target driver seam (`PortCaps = []`).
+//!
+//! Maps `emit-obj` (writes relocatable `.o`/`.obj`/`.wasm`) vs `build` (links real standalone executables
+//! through `zed/backend/link/dispatch.zed`), enforcing strict DWARF/strip hygiene via
+//! `zedc_full.target_container_audit` and rejecting any unknown option fail-closed.
+
+PortCaps = [];
+
+import abi_spec.{IsaKind, TargetTriple};
+import dispatch as ld;
+import driver.pure_zed_cross.{hash_artifact_blake3};
+import elf64_rv64_reloc.{
+    RV64_RELOC,
+    RV64_SEC,
+    Rv64Image,
+    rv64_add_atom,
+    rv64_add_reloc,
+    rv64_image_new,
+    rv64_set_entry,
+};
+import ir.{IrFunc};
+import link_bytes.{push_u64};
+import link_demos.{words_le};
+import unit_image.{
+    UI_LIB,
+    UI_RELOC,
+    UI_SEC,
+    UI_TGT,
+    UnitImage,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_reloc,
+    ui_add_root,
+    ui_add_unwind,
+    ui_set_entry,
+    unit_image_new,
+};
+import zedc_full.cli_parse_flags.{expand_eq_tokens_core};
+import zedc_full.target_container_audit.{audit_elf64_sections_and_dwarf, verify_linked_bytes};
+import zedc_full.target_types.{
+    FullTarget,
+    format_target_dispatch_error,
+    parse_full_target,
+    target_container_format,
+    target_slug,
+};
+import zedc_full.verified_multi_target_emit.{
+    VerifiedTargetArtifact,
+    emit_verified_target_artifact,
+    is_verified_production_target,
+};
+
+/// Subcommand mode routed through the zero-`stage1_driver` verified multi-target driver.
+type VerifiedDriverCmd = #cmdEmitObj | #cmdBuild;
+
+/// Output artifact mode selected by [plan_verified_packaging].
+type VerifiedLinkMode = #modeObject | #modeExecutable;
+
+/// Parsed CLI options for verified `emit-obj` and `build` packaging.
+struct VerifiedLinkOptions {
+    cmd: VerifiedDriverCmd,
+    target: FullTarget,
+    opt_level: int,
+    strip: bool,
+    no_dwarf: bool,
+    in_path: Utf8String,
+    out_path: Utf8String,
+}
+
+/// Pure packaging plan derived from [VerifiedLinkOptions].
+struct VerifiedPackagingPlan {
+    cmd: VerifiedDriverCmd,
+    mode: VerifiedLinkMode,
+    target: FullTarget,
+    triple: Utf8String,
+    container_format: Utf8String,
+    strip: bool,
+    no_dwarf: bool,
+    forbid_dwarf_sections: bool,
+    opt_level: int,
+    out_path: Utf8String,
+}
+
+/// Final packaged object or linked executable artifact produced by [package_verified_artifact].
+struct VerifiedLinkedOutput {
+    plan: VerifiedPackagingPlan,
+    bytes: [int],
+    blake3_hex: Utf8String,
+    is_executable: bool,
+    dwarf_stripped: bool,
+    mop_verified: bool,
+    checked_int_mode: bool,
+}
+
+/// Fail-closed error taxonomy for verified multi-target option parsing, emission, and linking.
+type VerifiedLinkErr = #invalidOption(Utf8String)
+    | #unsupportedTarget(Utf8String)
+    | #backendErr(Utf8String)
+    | #linkErr(Utf8String);
+
+/// ASCII dash byte and ELF machine constants.
+local VL_K = { #dash -> 45, #emX64 -> 62, #emArm64 -> 183, #emRv64 -> 243 };
+
+/// Formats a [VerifiedLinkErr] into a human-readable diagnostic message.
+format_verified_link_err(err: VerifiedLinkErr) -> Utf8String = match err {
+    #invalidOption(m) -> "invalid option: " ++ m,
+    #unsupportedTarget(m) -> "unsupported target: " ++ m,
+    #backendErr(m) -> "backend error: " ++ m,
+    #linkErr(m) -> "link error: " ++ m,
+};
+
+/// Parses `--opt` / `--opt-level` value [raw] into `0..=3`, failing closed on unknown values.
+local parse_opt_num(raw: Utf8String) -> int | #err(Utf8String) = if raw == "0" || raw == "off" {
+    0
+} else if raw == "1" || raw == "debug" || raw == "fast" { 1 } else if raw == "2"
+    || raw == "release"
+    || raw == "speed" { 2 } else if raw == "3" { 3 } else {
+    #err("unknown optimization level `" ++ raw ++ "` (expected 0|1|2|3|off|debug|fast|release|speed)")
+};
+
+/// Mutable flag-parsing accumulator for [parse_verified_link_options].
+local struct ParseAcc {
+    i: int,
+    tgt: FullTarget,
+    opt: int,
+    strip: bool,
+    no_dwarf: bool,
+    out_p: Utf8String,
+    pos: [Utf8String],
+    in_tail: bool,
+    err: #none | #invalidOption(Utf8String) | #unsupportedTarget(Utf8String),
+}
+
+/// Applies one CLI token at `acc.i` in [args], failing closed on any unknown `-...` flag.
+local step_link_arg(acc: ParseAcc, args: [Utf8String]) -> ParseAcc {
+    tok = args[acc.i] else #outOfBounds -> @sentinel "";
+    if acc.in_tail { acc with { i = acc.i + 1, pos = acc.pos.push(tok) } } else if tok == "--" {
+        acc with { i = acc.i + 1, in_tail = true }
+    } else if tok == "--strip" { acc with { i = acc.i + 1, strip = true } } else if tok == "--no-strip" {
+        acc with { i = acc.i + 1, strip = false }
+    } else if tok == "--no-dwarf" { acc with { i = acc.i + 1, no_dwarf = true } } else if tok
+        == "--verified-only"
+        || tok == "--pipeline-report"
+        || tok == "--proof-report"
+        || tok == "--json" { acc with { i = acc.i + 1 } } else if tok == "-o" || tok == "--output" {
+        if acc.i + 1 >= args.len {
+            acc with { err = #invalidOption("missing path after `" ++ tok ++ "`") }
+        } else {
+            v = args[acc.i + 1] else #outOfBounds -> @sentinel "";
+            acc with { i = acc.i + 2, out_p = v }
+        }
+    } else if tok == "--target" {
+        if acc.i + 1 >= args.len {
+            acc with { err = #invalidOption("missing value after `--target`") }
+        } else {
+            raw = args[acc.i + 1] else #outOfBounds -> @sentinel "";
+            match parse_full_target(raw) {
+                #err(te) -> acc with { err = #unsupportedTarget(format_target_dispatch_error(te)) },
+                #ok(t) -> acc with { i = acc.i + 2, tgt = t },
+            }
+        }
+    } else if tok == "--opt" || tok == "--opt-level" {
+        if acc.i + 1 >= args.len {
+            acc with { err = #invalidOption("missing value after `" ++ tok ++ "`") }
+        } else {
+            raw = args[acc.i + 1] else #outOfBounds -> @sentinel "";
+            match parse_opt_num(raw) {
+                #err(m) -> acc with { err = #invalidOption(m) },
+                lvl -> acc with { i = acc.i + 2, opt = lvl },
+            }
+        }
+    } else if tok.byte_len > 0 && tok.byte_at(0) == VL_K[#dash] {
+        acc with { err = #invalidOption("unknown option `" ++ tok ++ "`") }
+    } else { acc with { i = acc.i + 1, pos = acc.pos.push(tok) } }
+}
+
+/// Parses verified `emit-obj` or `build` arguments fail-closed, rejecting unknown flags and unsupported
+/// targets before any compilation or output write occurs.
+parse_verified_link_options(cmd: VerifiedDriverCmd, raw_argv: [Utf8String]) -> VerifiedLinkOptions
+    | #invalidOption(Utf8String)
+    | #unsupportedTarget(Utf8String) {
+    args = expand_eq_tokens_core(raw_argv);
+    start_idx = if args.len >= 2 && (args[1] == "emit-obj" || args[1] == "build") then 2 else 0;
+    def_strip = cmd is #cmdBuild;
+    st = loop {
+        initial .a = ParseAcc(
+            i: start_idx,
+            tgt: #x64LinuxElf,
+            opt: 2,
+            strip: def_strip,
+            no_dwarf: false,
+            out_p: "",
+            pos: [],
+            in_tail: false,
+            err: #none,
+        );
+        while a.i < args.len && a.err is #none;
+        a' = step_link_arg(a, args);
+    }.a;
+    match st.err {
+        #invalidOption(m) -> #invalidOption(m),
+        #unsupportedTarget(m) -> #unsupportedTarget(m),
+        #none -> if !is_verified_production_target(st.tgt) {
+            #unsupportedTarget("unsupported verified target `" ++ target_slug(st.tgt) ++ "`")
+        } else {
+            match cmd {
+                #cmdEmitObj -> if st.pos.len == 2 && st.out_p == "" {
+                    VerifiedLinkOptions(
+                        cmd:,
+                        target: st.tgt,
+                        opt_level: st.opt,
+                        strip: st.strip,
+                        no_dwarf: st.no_dwarf,
+                        in_path: st.pos[0],
+                        out_path: st.pos[1],
+                    )
+                } else if st.pos.len == 1 && st.out_p != "" {
+                    VerifiedLinkOptions(
+                        cmd:,
+                        target: st.tgt,
+                        opt_level: st.opt,
+                        strip: st.strip,
+                        no_dwarf: st.no_dwarf,
+                        in_path: st.pos[0],
+                        out_path: st.out_p,
+                    )
+                } else {
+                    #invalidOption(
+                        "usage: zedc emit-obj [--target <t>] [--strip|--no-dwarf] <in.zed> <out.o>",
+                    )
+                },
+                #cmdBuild -> if st.pos.len != 1 {
+                    #invalidOption(
+                        "usage: zedc build [--target <t>] [--strip|--no-dwarf] <in.zed> [-o <out>]",
+                    )
+                } else {
+                    VerifiedLinkOptions(
+                        cmd:,
+                        target: st.tgt,
+                        opt_level: st.opt,
+                        strip: st.strip,
+                        no_dwarf: st.no_dwarf,
+                        in_path: st.pos[0],
+                        out_path: if st.out_p != "" then st.out_p else "a.out",
+                    )
+                },
+            }
+        },
+    }
+}
+
+/// Builds a pure object-to-executable packaging plan from [opts] fail-closed.
+plan_verified_packaging(opts: VerifiedLinkOptions) -> VerifiedPackagingPlan
+    | #unsupportedTarget(Utf8String)
+    | #linkErr(Utf8String) = if !is_verified_production_target(opts.target) {
+    #unsupportedTarget("unsupported verified target `" ++ target_slug(opts.target) ++ "`")
+} else if opts.cmd is #cmdBuild && opts.target is #wasm32Standalone {
+    #linkErr(
+        "target `wasm32-standalone` emits a core library module; use `emit-obj` or `--target wasm32-wasi`",
+    )
+} else {
+    is_exec = opts.cmd is #cmdBuild;
+    mode: VerifiedLinkMode = if is_exec then #modeExecutable else #modeObject;
+    cfmt = if !is_exec {
+        if opts.target is #x64WindowsPe then "coff64" else target_container_format(opts.target)
+    } else {
+        match opts.target {
+            (#x64LinuxElf | #arm64LinuxElf | #riscv64LinuxElf) -> "elf64-exec",
+            (#x64MacosMacho | #arm64MacosMacho) -> "macho64-exec",
+            #x64WindowsPe -> "pe32+",
+            _ -> "wasm32-wasi",
+        }
+    };
+    VerifiedPackagingPlan(
+        cmd: opts.cmd,
+        mode:,
+        target: opts.target,
+        triple: target_slug(opts.target),
+        container_format: cfmt,
+        strip: opts.strip,
+        no_dwarf: opts.no_dwarf,
+        forbid_dwarf_sections: opts.strip || opts.no_dwarf,
+        opt_level: opts.opt_level,
+        out_path: opts.out_path,
+    )
+};
+
+/// Builds a hosted macOS/Windows `UnitImage` calling `zed_entry` then OS `exit`/`ExitProcess`.
+local mk_hosted_unit(
+    isa: IsaKind,
+    stub: [int],
+    code: [int],
+    c_off: int,
+    i_off: int,
+    is_win: bool,
+    unw_f: int,
+) -> UnitImage {
+    is_x64 = isa == #x86_64;
+    call_k = if is_x64 then UI_RELOC[#x64Plt32] else UI_RELOC[#a64Call26];
+    abs_k = if is_x64 then UI_RELOC[#x64Abs64] else UI_RELOC[#a64Abs64];
+    rel_add = if is_x64 then -4 else 0;
+    lib = if is_win then UI_LIB[#kernel32] else UI_LIB[#libsystem];
+    sym = if is_win then "ExitProcess" else "exit";
+    base = unit_image_new(isa)
+        .ui_add_atom("main", UI_SEC[#text], stub, 16, 0)
+        .ui_add_atom("zed_entry", UI_SEC[#text], code, 16, 0)
+        .ui_add_atom("ptr_table", UI_SEC[#data], push_u64([], 0), 8, 0)
+        .ui_add_import(lib, sym, 0)
+        .ui_add_reloc(0, c_off, call_k, 1, UI_TGT[#atom], rel_add)
+        .ui_add_reloc(0, i_off, call_k, 0, UI_TGT[#import], rel_add)
+        .ui_add_reloc(2, 0, abs_k, 1, UI_TGT[#atom], 0)
+        .ui_add_root(2)
+        .ui_set_entry(0);
+    if is_win then ui_add_unwind(base, 0, 8, unw_f, 1) else base
+}
+
+/// Wraps compiled native machine code [code] into a `UnitImage` for `zed/backend/link/dispatch.zed`.
+local build_link_unit(target: FullTarget, code: [int]) -> UnitImage {
+    a64_host = words_le([2847898621, 2432697341, 2483027968, 2483027968, 2831252477, 3596551104]);
+    match target {
+        #x64LinuxElf -> unit_image_new(#x86_64)
+            .ui_add_atom(
+                "_start",
+                UI_SEC[#text],
+                [232, 0, 0, 0, 0, 137, 199, 184, 231, 0, 0, 0, 15, 5],
+                16,
+                0,
+            )
+            .ui_add_atom("main", UI_SEC[#text], code, 16, 0)
+            .ui_add_reloc(0, 1, UI_RELOC[#x64Plt32], 1, UI_TGT[#atom], -4)
+            .ui_set_entry(0),
+        #arm64LinuxElf -> unit_image_new(#aarch64)
+            .ui_add_atom("_start", UI_SEC[#text], words_le([2483027968, 3531606984, 3556769793]), 16, 0)
+            .ui_add_atom("main", UI_SEC[#text], code, 16, 0)
+            .ui_add_reloc(0, 0, UI_RELOC[#a64Call26], 1, UI_TGT[#atom], 0)
+            .ui_set_entry(0),
+        #x64MacosMacho -> mk_hosted_unit(
+            #x86_64,
+            [85, 72, 137, 229, 232, 0, 0, 0, 0, 137, 199, 232, 0, 0, 0, 0, 93, 195],
+            code,
+            5,
+            12,
+            false,
+            0,
+        ),
+        #arm64MacosMacho -> mk_hosted_unit(#aarch64, a64_host, code, 8, 12, false, 0),
+        _ -> mk_hosted_unit(
+            #x86_64,
+            [85, 72, 137, 229, 72, 131, 236, 32, 232, 0, 0, 0, 0, 137, 193, 232, 0, 0, 0, 0, 204],
+            code,
+            9,
+            16,
+            true,
+            32,
+        ),
+    }
+}
+
+/// Builds a static `riscv64-linux` [Rv64Image] wrapping [code] with a 16-byte `_start` trampoline.
+local build_rv64_exec(code: [int]) -> Rv64Image {
+    tramp = words_le([0x00000097, 0x000080E7, 0x05E00893, 0x00000073]);
+    rv64_image_new()
+        .rv64_add_atom("_start", RV64_SEC[#text], tramp, 16)
+        .rv64_add_atom("main", RV64_SEC[#text], code, 16)
+        .rv64_add_reloc(0, 0, RV64_RELOC[#callPlt], 1, 0)
+        .rv64_set_entry(0)
+}
+
+/// Maps linkable native targets to `zed/backend/link/abi_spec.TargetTriple`.
+local link_triple_for(target: FullTarget) -> TargetTriple | #none = match target {
+    #x64LinuxElf -> #x86_64Linux,
+    #x64MacosMacho -> #x86_64Macos,
+    #x64WindowsPe -> #x86_64Windows,
+    #arm64LinuxElf -> #aarch64Linux,
+    #arm64MacosMacho -> #aarch64Macos,
+    #wasm32Wasi -> #wasm32Wasi,
+    _ -> #none,
+};
+
+/// Returns ELF `e_machine` for ELF64 targets, or `0` for non-ELF targets.
+local elf_machine_for(target: FullTarget) -> int = match target {
+    #x64LinuxElf -> VL_K[#emX64],
+    #arm64LinuxElf -> VL_K[#emArm64],
+    #riscv64LinuxElf -> VL_K[#emRv64],
+    _ -> 0,
+};
+
+/// Packages a verified [VerifiedTargetArtifact] according to [plan]:
+/// - `#modeObject` (`emit-obj`): returns verified `.o`/`.obj`/`.wasm` enforcing `--strip`/`--no-dwarf`.
+/// - `#modeExecutable` (`build`): links real standalone executable via `zed/backend/link/dispatch.zed` and
+///   audits container + strip/DWARF hygiene fail-closed.
+package_verified_artifact(plan: VerifiedPackagingPlan, art: VerifiedTargetArtifact) -> VerifiedLinkedOutput
+    | #linkErr(Utf8String) = if plan.target != art.target {
+    #linkErr("packaging plan target `" ++ plan.triple ++ "` mismatches artifact `" ++ art.triple ++ "`")
+} else if plan.mode is #modeObject {
+    em = elf_machine_for(plan.target);
+    elf_ok: #ok | #err(Utf8String) = if em > 0 && plan.forbid_dwarf_sections {
+        audit_elf64_sections_and_dwarf(art.bytes, em, true)
+    } else { #ok };
+    match elf_ok {
+        #err(m) -> #linkErr("object strip/DWARF hygiene failed: " ++ m),
+        #ok -> VerifiedLinkedOutput(
+            plan:,
+            bytes: art.bytes,
+            blake3_hex: art.blake3_hex,
+            is_executable: false,
+            dwarf_stripped: plan.forbid_dwarf_sections,
+            mop_verified: art.mop_verified,
+            checked_int_mode: art.checked_int_mode,
+        ),
+    }
+} else if art.code_bytes.len == 0 {
+    #linkErr("cannot link empty machine code payload for `" ++ plan.triple ++ "`")
+} else {
+    linked_res: [int] | #linkError = if plan.target is #riscv64LinuxElf {
+        ld.link_riscv64_linux(build_rv64_exec(art.code_bytes))
+    } else if plan.target is #wasm32Wasi { art.bytes } else {
+        match link_triple_for(plan.target) {
+            #none -> #linkError,
+            lt -> ld.link_for_target(lt, build_link_unit(plan.target, art.code_bytes), "org.zedpl.zedc"),
+        }
+    };
+    match linked_res {
+        #linkError -> #linkErr("zero-SDK linker failed for `" ++ plan.triple ++ "`"),
+        linked -> match verify_linked_bytes(plan.target, linked, plan.forbid_dwarf_sections) {
+            #err(_) -> #linkErr(
+                "linked executable failed container/strip hygiene audit for `" ++ plan.triple ++ "`",
+            ),
+            #ok -> VerifiedLinkedOutput(
+                plan:,
+                bytes: linked,
+                blake3_hex: hash_artifact_blake3(linked),
+                is_executable: true,
+                dwarf_stripped: plan.forbid_dwarf_sections,
+                mop_verified: art.mop_verified,
+                checked_int_mode: art.checked_int_mode,
+            ),
+        },
+    }
+};
+
+/// End-to-end pure driver seam: plans packaging from [opts], emits verified [ir_fns] via
+/// [emit_verified_target_artifact], and packages either `.o`/`.wasm` (`emit-obj`) or a real linked executable
+/// (`build`) with zero `stage1_driver` imports.
+compile_and_package_verified(opts: VerifiedLinkOptions, ir_fns: [IrFunc]) -> VerifiedLinkedOutput
+    | VerifiedLinkErr = match plan_verified_packaging(opts) {
+    #unsupportedTarget(m) -> #unsupportedTarget(m),
+    #linkErr(m) -> #linkErr(m),
+    plan -> match emit_verified_target_artifact(
+        opts.target,
+        ir_fns,
+        opts.opt_level,
+        plan.forbid_dwarf_sections,
+    ) {
+        #unsupportedTarget(m) -> #unsupportedTarget(m),
+        #backendErr(m) -> #backendErr(m),
+        art -> match package_verified_artifact(plan, art) { #linkErr(m) -> #linkErr(m), out -> out },
+    },
+};
