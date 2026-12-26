@@ -1,0 +1,386 @@
+//! `@cryptosafe` propagation and secret-wipe planning for lifted closures in `zed/selfhost/stage1_driver/`
+//! (`PortCaps = []`).
+//!
+//! Resolves whether a `PendingClosure` originates inside a `@cryptosafe` function (including nested lambdas
+//! and local functions), extracts `#secret` parameter and capture taint flags, marks secret closure vregs,
+//! and collects secret parameter/capture vregs for epilogue wiping.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR_LOAD_I64, IR_PARAM};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+import stage1_driver.closure_fv.{FreeTask, fv_add_bind_targets, fv_step_children};
+import stage1_driver.const_eval.{type_has_secret_facet};
+import stage1_driver.ir_build.{IrBuilder, irb_mark_secret_arr, irb_new, irb_param};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_box.{unbox_word_to_val};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerRo, LowerVal, PendingClosure};
+import stage1_driver.rc_lower.{emit_load_typed_word, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{ModuleEnv};
+
+/// `@cryptosafe` lowering plan for one lifted [PendingClosure].
+struct ClosureCsPlan {
+    is_cryptosafe: bool,
+    param_secret: [int],
+    cap_secret: [int],
+    param_secret_arr: [int],
+    cap_secret_arr: [int],
+}
+
+local empty_cs_plan() -> ClosureCsPlan = ClosureCsPlan(
+    is_cryptosafe: false,
+    param_secret: [],
+    cap_secret: [],
+    param_secret_arr: [],
+    cap_secret_arr: [],
+);
+
+/// Returns `true` iff array type [tid] carries `taint(#secret)` on itself or any nested element type.
+local ty_is_secret_arr(a: AstArena, it: StringInterner, tid: TypeId) -> bool = match arena_ty(a, tid) {
+    #array(_) -> loop {
+        initial .cur = tid;
+        initial .sec = false;
+        initial .done = false;
+        while !done && !sec;
+        if type_has_secret_facet(a, it, cur) {
+            sec' = true;
+        } else {
+            match arena_ty(a, cur) {
+                #array(etid) -> {
+                    cur' = etid;
+                },
+                _ -> {
+                    done' = true;
+                },
+            };
+        };
+    }.sec,
+    _ -> false,
+};
+
+/// Extracts parallel `(param_secret, param_secret_arr)` flag arrays from AST [ps].
+local param_secret_bits(a: AstArena, it: StringInterner, ps: [Param], n: int) -> ([int], [int]) {
+    st = loop k {
+        initial .sec: [int] = [];
+        initial .sarr: [int] = [];
+        while k < n;
+        (sf, af) = if k < ps.len {
+            match ps[k].ty {
+                #none -> (0, 0),
+                tid -> (
+                    if type_has_secret_facet(a, it, tid) then 1 else 0,
+                    if ty_is_secret_arr(a, it, tid) then 1 else 0,
+                ),
+            }
+        } else { (0, 0) };
+        (sec', sarr') = (sec.push(sf), sarr.push(af));
+    };
+    (st.sec, st.sarr)
+}
+
+/// Returns `true` iff expression [root] references any identifier in [names].
+local expr_refs_any(
+    a: AstArena,
+    it: StringInterner,
+    root: ExprId,
+    names: Set(Utf8String),
+) -> bool = if names.len == 0 || root < 0 { false } else {
+    loop {
+        initial .stk = [FreeTask(eid: root, bound: Set())];
+        initial .hit = false;
+        while stk.len > 0 && !hit;
+        (rest, task) = match stk.pop() { p -> p };
+        eid = task.eid;
+        match arena_expr(a, eid) {
+            #name(sym) -> {
+                stk' = rest;
+                if names.contains(interner_resolve_or_empty(it, sym)) {
+                    hit' = true;
+                };
+            },
+            _ -> {
+                stk' = fv_step_children(a, it, rest, Set(), eid);
+            },
+        };
+    }.hit
+};
+
+/// Unwraps `#annotated` layers on [did] iteratively to return a nested `DeclFunction` or `#none`.
+local unwrap_local_fn_decl(a: AstArena, did: DeclId) -> DeclFunction | #none = loop {
+    initial .cur = did;
+    initial .res: DeclFunction | #none = #none;
+    initial .done = false;
+    while !done;
+    match arena_decl(a, cur) {
+        #function(f) -> {
+            (res', done') = (f, true);
+        },
+        #annotated(an) -> {
+            cur' = an.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.res;
+
+/// Inserts secret and secret-array parameter names from [ps] into `(sec0, sarr0)`.
+local add_param_sec_names(
+    a: AstArena,
+    it: StringInterner,
+    ps: [Param],
+    sec0: Set(Utf8String),
+    sarr0: Set(Utf8String),
+) -> (Set(Utf8String), Set(Utf8String)) {
+    st = loop k {
+        initial .sec = sec0;
+        initial .sarr = sarr0;
+        while k < ps.len;
+        p = ps[k];
+        nm = interner_resolve_or_empty(it, p.name);
+        (sec', sarr') = match p.ty {
+            #none -> (sec, sarr),
+            tid -> (
+                if type_has_secret_facet(a, it, tid) then sec.insert(nm) else sec,
+                if ty_is_secret_arr(a, it, tid) then sarr.insert(nm) else sarr,
+            ),
+        };
+    };
+    (st.sec, st.sarr)
+}
+
+/// Propagates secret local bindings and captures local-function parameter lists while scanning [stmts].
+local scan_block_sec_stmts(
+    a: AstArena,
+    it: StringInterner,
+    stmts: [StmtId],
+    sec0: Set(Utf8String),
+    sarr0: Set(Utf8String),
+    target_body: ExprId,
+    found_ps0: [Param],
+) -> (Set(Utf8String), Set(Utf8String), [Param]) {
+    st = loop k {
+        initial .sec = sec0;
+        initial .sarr = sarr0;
+        initial .fps = found_ps0;
+        while k < stmts.len;
+        sid = gi(stmts, k, -1);
+        (sec', sarr', fps') = match arena_stmt(a, sid) {
+            #bind(sb) -> {
+                ty_sec = match sb.ty { #none -> false, tid -> type_has_secret_facet(a, it, tid) };
+                ty_arr = match sb.ty { #none -> false, tid -> ty_is_secret_arr(a, it, tid) };
+                s1 = if ty_sec || expr_refs_any(a, it, sb.value, sec) {
+                    fv_add_bind_targets(it, sec, sb.targets)
+                } else { sec };
+                a1 = if ty_arr || expr_refs_any(a, it, sb.value, sarr) {
+                    fv_add_bind_targets(it, sarr, sb.targets)
+                } else { sarr };
+                (s1, a1, fps)
+            },
+            #decl(did) -> match unwrap_local_fn_decl(a, did) {
+                #none -> (sec, sarr, fps),
+                lf -> if lf.body == target_body { (sec, sarr, lf.params) } else {
+                    (s2, a2) = add_param_sec_names(a, it, lf.params, sec, sarr);
+                    (s2, a2, fps)
+                },
+            },
+            _ -> (sec, sarr, fps),
+        };
+    };
+    (st.sec, st.sarr, st.fps)
+}
+
+/// Walks `@cryptosafe` function body [root_eid] iteratively to see whether it encloses [pc].
+local scan_cs_body_for_closure(
+    a: AstArena,
+    it: StringInterner,
+    root_eid: ExprId,
+    init_sec: Set(Utf8String),
+    init_sarr: Set(Utf8String),
+    pc: PendingClosure,
+) -> (bool, Set(Utf8String), Set(Utf8String), [Param]) {
+    st = loop {
+        initial .stk = [FreeTask(eid: root_eid, bound: Set())];
+        initial .sec = init_sec;
+        initial .sarr = init_sarr;
+        initial .fps: [Param] = [];
+        initial .hit = false;
+        while stk.len > 0 && !hit;
+        (rest, task) = match stk.pop() { p -> p };
+        eid = task.eid;
+        is_target = eid == pc.body || pc.eid >= 0 && eid == pc.eid;
+        (sec1, sarr1, fps1) = match arena_expr(a, eid) {
+            #block(blk) -> scan_block_sec_stmts(a, it, blk.stmts, sec, sarr, pc.body, fps),
+            #lambda(lam) -> if is_target || lam.body == pc.body { (sec, sarr, lam.params) } else {
+                (s2, a2) = add_param_sec_names(a, it, lam.params, sec, sarr);
+                (s2, a2, fps)
+            },
+            _ -> (sec, sarr, fps),
+        };
+        (sec', sarr', fps') = (sec1, sarr1, fps1);
+        if is_target {
+            (hit', stk') = (true, rest);
+        } else {
+            stk' = fv_step_children(a, it, rest, Set(), eid);
+        };
+    };
+    (st.hit, st.sec, st.sarr, st.fps)
+}
+
+/// Builds a [ClosureCsPlan] from discovered enclosing `@cryptosafe` secret sets and closure params [fps].
+local build_cs_plan(
+    a: AstArena,
+    it: StringInterner,
+    pc: PendingClosure,
+    sec: Set(Utf8String),
+    sarr: Set(Utf8String),
+    fps: [Param],
+) -> ClosureCsPlan {
+    (psec, psarr) = param_secret_bits(a, it, fps, pc.param_names.len);
+    caps = loop k {
+        initial .cs: [int] = [];
+        initial .ca: [int] = [];
+        while k < pc.cap_names.len;
+        nm = pc.cap_names[k];
+        (cs', ca') = (
+            cs.push(if sec.contains(nm) then 1 else 0),
+            ca.push(if sarr.contains(nm) then 1 else 0),
+        );
+    };
+    ClosureCsPlan(
+        is_cryptosafe: true,
+        param_secret: psec,
+        cap_secret: caps.cs,
+        param_secret_arr: psarr,
+        cap_secret_arr: caps.ca,
+    )
+}
+
+/// Determines whether [pc] is enclosed in a `@cryptosafe` function and computes its secret taint plan.
+plan_closure_cryptosafe(ro: LowerRo, pc: PendingClosure) -> ClosureCsPlan {
+    (a, it, fns) = (ro.arena, ro.it, ro.mod_env.fns);
+    res = loop i {
+        initial .found = empty_cs_plan();
+        while i < fns.len && !found.is_cryptosafe;
+        sig = fns[i];
+        if sig.unit_idx == pc.unit_idx && sig.is_cryptosafe {
+            unw_did = loop {
+                initial .cur = sig.decl_id;
+                initial .done = false;
+                while !done;
+                match arena_decl(a, cur) {
+                    #annotated(an) -> {
+                        cur' = an.decl;
+                    },
+                    _ -> {
+                        done' = true;
+                    },
+                };
+            }.cur;
+            (root_eid, sig_ps): (ExprId, [Param]) = match arena_decl(a, unw_did) {
+                #function(f) -> (f.body, f.params),
+                #method(m) -> (m.body, m.params),
+                _ -> (-1, []),
+            };
+            if root_eid >= 0 {
+                seed_sec = loop k {
+                    initial .s: Set(Utf8String) = Set();
+                    while k < sig.param_names.len;
+                    s' = if gi(sig.param_secret, k, 0) != 0 then s.insert(sig.param_names[k]) else s;
+                }.s;
+                (s0, a0) = add_param_sec_names(a, it, sig_ps, seed_sec, Set());
+                (hit, sec_n, sarr_n, fps) = scan_cs_body_for_closure(a, it, root_eid, s0, a0, pc);
+                if hit {
+                    found' = build_cs_plan(a, it, pc, sec_n, sarr_n, fps);
+                };
+            };
+        };
+    }.found;
+    if res.is_cryptosafe || !ro.is_cryptosafe { res } else {
+        fps = if pc.eid >= 0 { match arena_expr(a, pc.eid) { #lambda(lam) -> lam.params, _ -> [] } } else {
+            []
+        };
+        build_cs_plan(a, it, pc, Set(), Set(), fps)
+    }
+}
+
+/// Marks closure parameter or capture vreg [v] as `#secret` and/or secret-element array when required.
+mark_closure_vreg_secret(b: IrBuilder, v: int, is_sec: bool, is_sarr: bool) -> IrBuilder {
+    b1 = if is_sec && v >= 0 && v < b.secret.len then b with { secret = si(b.secret, v, 1) } else b;
+    if is_sarr && v >= 0 then irb_mark_secret_arr(b1, v) else b1
+}
+
+/// Allocates boxed closure `(env_ptr, args...)` `IR_PARAM` vregs with optional `@cryptosafe` taint flags.
+emit_closure_box_params(me: ModuleEnv, n: int, ptys: [S1Type], is_cs: bool, psec: [int], psarr: [int]) -> (
+    IrBuilder,
+    int,
+    [int],
+) {
+    (b0a, ep) = irb_param(irb_new(is_cs), 0, 0);
+    ps = loop k {
+        initial .b = irb_mark_rc(b0a, ep, RC_KIND[#ptr]);
+        initial .pws: [int] = [];
+        while k < n;
+        sec = if is_cs then gi(psec, k, 0) else 0;
+        (bp, pw) = irb_param(b, k + 1, sec);
+        bm = emit_mark_word_ty(me, bp, pw, if k < ptys.len then ptys[k] else #any);
+        (b', pws') = (mark_closure_vreg_secret(bm, pw, false, is_cs && gi(psarr, k, 0) != 0), pws.push(pw));
+    };
+    (ps.b, ep, ps.pws)
+}
+
+/// Emits boxed closure parameters and loads all captured environment slots with `@cryptosafe` taint flags.
+emit_closure_entry_box(ro: LowerRo, pc: PendingClosure, exts: ExtPool) -> (
+    Emit,
+    Map(Utf8String, LowerVal),
+    [int],
+) {
+    me = ro.mod_env;
+    csp = plan_closure_cryptosafe(ro, pc);
+    (b0, ep, pws) = emit_closure_box_params(
+        me,
+        pc.param_names.len,
+        pc.param_tys,
+        csp.is_cryptosafe,
+        csp.param_secret,
+        csp.param_secret_arr,
+    );
+    caps = loop k {
+        initial .cur = Emit(b: b0, exts:);
+        initial .env: Map(Utf8String, LowerVal) = Map();
+        while k < pc.cap_names.len;
+        cty = if k < pc.cap_tys.len then pc.cap_tys[k] else #any;
+        (b1, cw) = emit_load_typed_word(me, cur.b, ep, k * RC_LAYOUT[#wordBytes], cty);
+        b1s = mark_closure_vreg_secret(
+            b1,
+            cw,
+            csp.is_cryptosafe && gi(csp.cap_secret, k, 0) != 0,
+            csp.is_cryptosafe && gi(csp.cap_secret_arr, k, 0) != 0,
+        );
+        (cur', lv) = unbox_word_to_val(me, Emit(b: b1s, exts: cur.exts), cw, cty);
+        env' = env.set(pc.cap_names[k], lv);
+    };
+    (caps.cur, caps.env, pws)
+}
+
+/// Collects secret parameter and captured-env load vregs in block `0` of `@cryptosafe` closure [b] for
+/// wiping.
+collect_closure_wipe_vregs(b: IrBuilder) -> [int] = if !b.cryptosafe { [] } else {
+    end0 = if b.block_start.len > 1 then gi(b.block_start, 1, b.ops.len) else b.ops.len;
+    loop v {
+        initial .out: [int] = [];
+        while v < end0;
+        op = gi(b.ops, v, -1);
+        is_cap = op == IR_LOAD_I64 && gi(b.a0, v, -1) == 0;
+        if gi(b.secret, v, 0) != 0 && (op == IR_PARAM || is_cap) {
+            out' = out.push(v);
+        };
+    }.out
+};
