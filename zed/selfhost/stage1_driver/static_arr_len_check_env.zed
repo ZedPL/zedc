@@ -1,0 +1,307 @@
+//! Flow-sensitive [LenEnv] narrowing (`if xs.len`, `match xs.len`, `is`, `in`), context lookup, and
+//! string-length decoding helpers (`CLAUDE_AUDIT` `S72` HIGH, `PortCaps = []`).
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+import stage1_driver.rodata.{decode_str_lit};
+import stage1_driver.static_arr_len_check_ty.{
+    LTY_MAX_DEPTH,
+    LenFnSig,
+    LenIv,
+    LenTy,
+    LenUnitTables,
+    exact_len_iv,
+    intersect_len_iv,
+    join_len_iv,
+    len_iv_max2,
+    lty_pure_atoms,
+    lty_strip_atoms,
+    mk_len_iv,
+    no_len_iv,
+};
+import stage1_driver.static_arr_len_check_ty_ast.{ast_ty_to_lty};
+import stage1_driver.static_facets.{I64_MAX};
+import stage1_driver.static_range_const.{eval_const_int_with_consts, parse_const_int_str};
+import stage1_driver.static_range_eval_ext.{path_key, unwrap_e};
+import stage1_driver.types.{CompileErr};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type CMap = Map(Str, int);
+
+/// Flow-sensitive length-type environment mapping variable and narrowed field paths to [LenTy].
+type LenEnv = Map(Str, LenTy);
+
+/// Immutable unit context for S72 array and `Utf8String` length checking.
+struct LenCtx { a: AstArena, it: Sym, cm: CMap, local_al: Map(Str, TypeId), tbl: LenUnitTables }
+
+local sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Decodes a Zed string literal token and returns its exact UTF-8 character count (`s.len`).
+decode_str_len(raw: Str) -> int = decode_str_lit(raw).len;
+
+/// Lowers AST [tid] into [LenTy] under [cx], reporting `E_INVALID_RANGE` on invalid bounds.
+len_ctx_ty(cx: LenCtx, tid: int) -> LenTy | CompileErr = ast_ty_to_lty(
+    cx.a,
+    cx.it,
+    cx.cm,
+    cx.local_al,
+    cx.tbl.aliases,
+    cx.tbl.structs,
+    cx.tbl.st_canon,
+    tid,
+    LTY_MAX_DEPTH,
+);
+
+/// Lowers AST [tid] into [LenTy], returning `#any` on error.
+len_ctx_ty_ok(cx: LenCtx, tid: int) -> LenTy = len_ctx_ty(cx, tid) else #err(_) -> #any;
+
+/// Looks up a function signature by canonical name [cn] and arity [argc] in [tbl].
+lookup_len_fn_sig(tbl: LenUnitTables, cn: Str, argc: int) -> LenFnSig | #none = match tbl.fns.get(
+    cn ++ "#" ++ span_int_to_dec(argc),
+) {
+    #notFound -> match tbl.fns.get(cn) { #notFound -> #none, s -> s },
+    s -> s,
+};
+
+/// Evaluates call argument [idx] as a compile-time integer constant.
+eval_const_call_arg_len(cx: LenCtx, args: [CallArg], idx: int) -> (bool, int) = match args[idx] {
+    #outOfBounds -> (false, 0),
+    ca -> match ca.value {
+        #none -> (false, 0),
+        ev -> eval_const_int_with_consts(cx.a, cx.it, cx.cm, ev, 16),
+    },
+};
+
+/// Strips trailing `'` from a primed loop-update identifier [nm], or returns `""`.
+len_prime_base(nm: Str) -> Str = if nm.byte_len > 1
+    && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> @sentinel 0) == 39 then nm.slice(
+    0,
+    nm.byte_len - 1,
+) else "";
+
+/// Removes [nm] and any narrowed dotted sub-paths `nm.*` from [env0] on rebinding.
+clear_len_var(env0: LenEnv, nm: Str) -> LenEnv = if nm == "" { env0 } else {
+    (ks, nl) = (env0.keys(), nm.byte_len);
+    loop i {
+        initial .out = env0;
+        while i < ks.len;
+        k = ks[i];
+        kl = k.byte_len;
+        hit = kl >= nl
+            && (kl == nl || (k.byte_at(nl) else #outOfBounds -> @sentinel 0) == 46)
+            && k.slice(0, nl) == nm;
+        out' = if hit then out.remove(k) else out;
+    }.out
+};
+
+/// Binds variable [nm] to [ty] in [env0], clearing stale dotted narrowings `nm.*`.
+bind_len_var(env0: LenEnv, nm: Str, ty: LenTy) -> LenEnv = if nm == "" then env0 else clear_len_var(
+    env0,
+    nm,
+).set(nm, ty);
+
+/// Extracts the path key (`"xs"`, `"p.a"`, `"this.a"`) of `xs.len`, `xs.len()`, or `len(xs)`.
+len_target_key(a: AstArena, it: Sym, eid: ExprId) -> Str = match arena_expr(a, unwrap_e(a, eid)) {
+    #field(ef) -> if sym(it, ef.field) == "len" then path_key(a, it, ef.receiver) else "",
+    #methodCall(mc) -> if sym(it, mc.method) == "len" && mc.args.len == 0 then path_key(
+        a,
+        it,
+        mc.receiver,
+    ) else "",
+    #call(c) -> {
+        is_len = c.args.len == 1
+            && match arena_expr(a, unwrap_e(a, c.callee)) { #name(s) -> sym(it, s) == "len", _ -> false };
+        if !is_len { "" } else { match c.args[0].value { #none -> "", av -> path_key(a, it, av) } }
+    },
+    _ -> "",
+};
+
+/// Narrows variable or dotted path [pk] in [env] with length interval [bnd].
+narrow_path_len_iv(env: LenEnv, pk: Str, bnd: LenIv) -> LenEnv = if pk == "" || !bnd.has { env } else {
+    cur = env.get(pk) else #notFound -> @sentinel #any;
+    nxt: LenTy = match cur {
+        #arr(iv, el) -> match intersect_len_iv(iv, bnd with { kind = 1 }) {
+            #err(_) -> cur,
+            iv2 -> #arr(iv2, el),
+        },
+        #str(iv) -> match intersect_len_iv(iv, bnd with { kind = 2 }) { #err(_) -> cur, iv2 -> #str(iv2) },
+        #any -> if bnd.kind == 2 then #str(bnd) else #arr(bnd, #any),
+        other -> other,
+    };
+    env.set(pk, nxt)
+};
+
+local len_iv_for_cmp(op_k: int, v: int) -> LenIv = match op_k {
+    0 -> if v <= 0 then no_len_iv(0) else mk_len_iv(0, 0, v - 1, false),
+    1 -> if v < 0 then no_len_iv(0) else mk_len_iv(0, 0, v, false),
+    2 -> mk_len_iv(0, len_iv_max2(0, if v < I64_MAX then v + 1 else I64_MAX), I64_MAX, true),
+    3 -> mk_len_iv(0, len_iv_max2(0, v), I64_MAX, true),
+    4 -> if v < 0 then no_len_iv(0) else exact_len_iv(0, v),
+    5 -> if v == 0 then mk_len_iv(0, 1, I64_MAX, true) else no_len_iv(0),
+    _ -> no_len_iv(0),
+};
+
+local cmp_op_code(op: BinOp, pos: bool) -> int = match op {
+    #lt -> if pos then 0 else 3,
+    #le -> if pos then 1 else 2,
+    #gt -> if pos then 2 else 1,
+    #ge -> if pos then 3 else 0,
+    #eq -> if pos then 4 else 5,
+    #ne -> if pos then 5 else 4,
+    _ -> -1,
+};
+
+local swap_cmp_code(c: int) -> int = match c { 0 -> 2, 1 -> 3, 2 -> 0, 3 -> 1, _ -> c };
+
+local match_len_side(cx: LenCtx, eid: ExprId, alias_nm: Str, alias_pk: Str) -> Str {
+    lk = len_target_key(cx.a, cx.it, eid);
+    if lk != "" { lk } else if alias_nm != "" && alias_pk != "" && path_key(cx.a, cx.it, eid) == alias_nm {
+        alias_pk
+    } else { "" }
+}
+
+local refine_len_in_range(cx: LenCtx, env: LenEnv, lk: Str, rhs: ExprId) -> LenEnv = match arena_expr(
+    cx.a,
+    unwrap_e(cx.a, rhs),
+) {
+    #range(rg) -> {
+        (lok, lv) = eval_const_int_with_consts(cx.a, cx.it, cx.cm, rg.start, 16);
+        (hok, hv, ho) = match rg.end {
+            #none -> (true, I64_MAX, true),
+            ee -> {
+                (ok, v) = eval_const_int_with_consts(cx.a, cx.it, cx.cm, ee, 16);
+                (ok, if ok && rg.kind is #below then v - 1 else v, false)
+            },
+        };
+        if lok && hok && (ho || hv >= 0 && lv <= hv) then narrow_path_len_iv(
+            env,
+            lk,
+            mk_len_iv(0, len_iv_max2(0, lv), hv, ho),
+        ) else env
+    },
+    _ -> env,
+};
+
+/// Refines [env] from boolean condition [cond] == [pos] (handling `xs.len`, `len(xs)`, `in`, `is`, `!`, `&&`,
+/// `||`, and optional `match xs.len { n where ... }` alias [alias_nm] -> [alias_pk]).
+refine_len_cond_al(
+    cx: LenCtx,
+    env: LenEnv,
+    cond: ExprId,
+    pos: bool,
+    alias_nm: Str,
+    alias_pk: Str,
+) -> LenEnv = match arena_expr(cx.a, unwrap_e(cx.a, cond)) {
+    #unary(u) -> if u.op is #not { refine_len_cond_al(cx, env, u.operand, !pos, alias_nm, alias_pk) } else {
+        env
+    },
+    #binary(b) -> if pos && b.op is #and || !pos && b.op is #or {
+        e1 = refine_len_cond_al(cx, env, b.lhs, pos, alias_nm, alias_pk);
+        refine_len_cond_al(cx, e1, b.rhs, pos, alias_nm, alias_pk)
+    } else if (b.op is #in || b.op is #notIn) && b.op is #in == pos {
+        lk = match_len_side(cx, b.lhs, alias_nm, alias_pk);
+        if lk == "" then env else refine_len_in_range(cx, env, lk, b.rhs)
+    } else {
+        ok_c = cmp_op_code(b.op, pos);
+        if ok_c < 0 { env } else {
+            lv = match_len_side(cx, b.lhs, alias_nm, alias_pk);
+            rv = match_len_side(cx, b.rhs, alias_nm, alias_pk);
+            (ok_r, cv_r) = if lv != "" then eval_const_int_with_consts(cx.a, cx.it, cx.cm, b.rhs, 16) else (
+                false,
+                0,
+            );
+            (ok_l, cv_l) = if !ok_r && rv != "" then eval_const_int_with_consts(
+                cx.a,
+                cx.it,
+                cx.cm,
+                b.lhs,
+                16,
+            ) else (false, 0);
+            if ok_r { narrow_path_len_iv(env, lv, len_iv_for_cmp(ok_c, cv_r)) } else if ok_l {
+                narrow_path_len_iv(env, rv, len_iv_for_cmp(swap_cmp_code(ok_c), cv_l))
+            } else { env }
+        }
+    },
+    #is(ei) -> {
+        pk = path_key(cx.a, cx.it, ei.expr);
+        if pk == "" { env } else if pos == !ei.negated { env.set(pk, len_ctx_ty_ok(cx, ei.ty)) } else {
+            ex = lty_pure_atoms(len_ctx_ty_ok(cx, ei.ty));
+            if ex.len == 0 { env } else {
+                cur = env.get(pk) else #notFound -> @sentinel #any;
+                env.set(pk, lty_strip_atoms(cur, ex, false))
+            }
+        }
+    },
+    _ -> env,
+};
+
+/// Refines [env] from boolean condition [cond] == [pos].
+refine_len_cond(cx: LenCtx, env: LenEnv, cond: ExprId, pos: bool) -> LenEnv = refine_len_cond_al(
+    cx,
+    env,
+    cond,
+    pos,
+    "",
+    "",
+);
+
+local eval_pat_int(it: Sym, pid: PatId, a: AstArena) -> (bool, int) = match arena_pat(a, pid) {
+    #int(pi) -> parse_const_int_str((if pi.neg then "-" else "") ++ sym(it, pi.text)),
+    _ -> (false, 0),
+};
+
+local eval_match_len_pat_iv(a: AstArena, it: Sym, pid: PatId) -> LenIv = match arena_pat(a, pid) {
+    #int(pi) -> {
+        (ok, v) = parse_const_int_str((if pi.neg then "-" else "") ++ sym(it, pi.text));
+        if ok && v >= 0 then exact_len_iv(0, v) else no_len_iv(0)
+    },
+    #range(pr) -> {
+        (lok, lv) = eval_pat_int(it, pr.low, a);
+        (hok, hv, ho) = match pr.high {
+            #none -> (true, I64_MAX, true),
+            hp -> {
+                (ok, v) = eval_pat_int(it, hp, a);
+                (ok, if ok && pr.kind is #below then v - 1 else v, false)
+            },
+        };
+        if lok && hok && (ho || hv >= 0 && lv <= hv) then mk_len_iv(
+            0,
+            len_iv_max2(0, lv),
+            hv,
+            ho,
+        ) else no_len_iv(0)
+    },
+    #or(ps) -> loop k {
+        initial .acc = no_len_iv(0);
+        initial .saw = false;
+        while k < ps.len;
+        iv = eval_match_len_pat_iv(a, it, ps[k]);
+        (acc', saw') = if !saw then (iv, true) else (join_len_iv(acc, iv), true);
+    }.acc,
+    _ -> no_len_iv(0),
+};
+
+/// Narrows `env` for a `match xs.len { pat [where guard] -> ... }` arm and returns `(arm_env, next_rem_lo)`.
+narrow_match_len_arm(cx: LenCtx, env: LenEnv, tk: Str, pat: PatId, guard: ExprId | #none, rem_lo: int) -> (
+    LenEnv,
+    int,
+) = if tk == "" { (match guard { #none -> env, g -> refine_len_cond(cx, env, g, true) }, rem_lo) } else {
+    piv = eval_match_len_pat_iv(cx.a, cx.it, pat);
+    e1 = if piv.has { narrow_path_len_iv(env, tk, piv) } else if rem_lo > 0 {
+        narrow_path_len_iv(env, tk, mk_len_iv(0, rem_lo, I64_MAX, true))
+    } else { env };
+    anm = match arena_pat(cx.a, pat) { #name(s) -> sym(cx.it, s), _ -> "" };
+    e2 = match guard { #none -> e1, g -> refine_len_cond_al(cx, e1, g, true, anm, tk) };
+    next_lo = if guard is #none && piv.has && !piv.hi_open && piv.lo <= rem_lo && piv.hi >= rem_lo {
+        if piv.hi < I64_MAX then piv.hi + 1 else I64_MAX
+    } else { rem_lo };
+    (e2, next_lo)
+};
