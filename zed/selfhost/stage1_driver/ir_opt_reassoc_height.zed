@@ -1,0 +1,495 @@
+//! FTLC Study Item A6: Height-minimizing associative `i64` arithmetic reassociation (`PortCaps = []`).
+//!
+//! Flattens intra-block chains of pure associative, commutative unchecked `i64` ops (`IR_ADD`, `IR_MUL`,
+//! `IR_AND`, `IR_OR`, `IR_XOR` with `imm == 0` — NEVER float, NEVER `IR_INT_CHECKED`) into balanced
+//! minimum-critical-path trees, folding safe constants, grouping loop-invariant terms, and pushing
+//! loop-carried `IR_BLOCK_PARAM`s to the tree root. Skips `@cryptosafe` verbatim; fails closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_block_term_targets, ir_dom_dominates};
+import ir_validate.{ir_validate, ir_validate_with_dom};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.ir_cfg_preds.{CfgPreds, build_cfg_preds};
+import stage1_driver.ir_opt_loop_unroll_helpers.{lu_ir_close, lu_ir_push};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+
+local RK = { #max_l -> 64, #phi_w -> 10000, #ctok -> -1000000, #smul -> 1073741823 };
+
+local SADD = 1152921504606846975;
+
+/// Summary counters returned by [optimize_reassoc_height_fn] and [optimize_reassoc_height_workspace].
+struct ReassocHeightStats {
+    chains_reassociated: int,
+    loop_chains_shortened: int,
+    consts_folded: int,
+    height_reduced_total: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local struct UseInfo { cnt: [int], uniq: [int] }
+
+local struct RaCtx { f: IrFunc, vb: [int], dom: DomTree, u: UseInfo, lhs: [int], ld: [int] }
+
+local struct TreeBuild { m: [int], sa: [int], sb: [int] }
+
+local struct ReassocPlan { skip: [int], rp: [int], meta: [int], sa: [int], sb: [int], st: ReassocHeightStats }
+
+/// Returns a zeroed [ReassocHeightStats] record.
+reassoc_height_stats_zero() -> ReassocHeightStats = ReassocHeightStats(
+    chains_reassociated: 0,
+    loop_chains_shortened: 0,
+    consts_folded: 0,
+    height_reduced_total: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Returns `true` iff instruction [i] is a pure unchecked associative `i64` op (never float / checked).
+ir_is_reassoc_i64_op(f: IrFunc, i: int) -> bool {
+    op = if i >= 0 && i < f.ops.len then gi(f.ops, i, -1) else -1;
+    im = gi(f.imm, i, 0);
+    (op == IR[#add] || op == IR[#mul] || op == IR[#and] || op == IR[#or] || op == IR[#xor])
+        && gi(f.types, i, -1) == TY[#i64]
+        && im == 0
+        && im != IR_INT_CHECKED
+}
+
+local imax(a: int, b: int) -> int = if a >= b then a else b;
+
+local combine_w(op: int, w0: int, w1: int) -> int = if w0 == 1 && w1 == 1 { 1 } else {
+    imax(w0, w1) + (if op == IR[#mul] then 3 else 1)
+};
+
+local add_u(u: UseInfo, v: int, usr: int) -> UseInfo = if v < 0 || v >= u.cnt.len { u } else {
+    c = gi(u.cnt, v, 0) + 1;
+    UseInfo(cnt: si(u.cnt, v, c), uniq: si(u.uniq, v, if c == 1 then usr else -2))
+};
+
+local build_use_info(f: IrFunc) -> UseInfo = loop i {
+    initial .u = UseInfo(cnt: fill_ints(f.ops.len, 0), uniq: fill_ints(f.ops.len, -1));
+    while i < f.ops.len;
+    (op, x0, x1, x2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    u1 = if ir_uses_a0(op) then add_u(u, x0, i) else u;
+    u2 = if ir_uses_a1(op) then add_u(u1, x1, i) else u1;
+    u3 = if ir_uses_a2(op) then add_u(u2, x2, i) else u2;
+    (is_c, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
+    u' = if !(is_c || is_j) { u3 } else {
+        loop k {
+            initial .uu = u3;
+            while k < x2;
+            uu' = add_u(uu, gi(if is_c then f.call_args else f.phi_srcs, x1 + k, -1), i);
+        }.uu
+    };
+}.u;
+
+local mark_loop(cp: CfgPreds, in_lh: [int], nb: int, hdr: int, lat: int) -> [int] {
+    m0 = si(in_lh, hdr, imax(hdr, gi(in_lh, hdr, -1)));
+    if lat == hdr { m0 } else {
+        loop {
+            initial .vis = si(si(fill_ints(nb, 0), hdr, 1), lat, 1);
+            initial .lh = si(m0, lat, imax(hdr, gi(m0, lat, -1)));
+            initial .wl = [lat];
+            while wl.len > 0;
+            (cur, w0) = (gi(wl, wl.len - 1, 0), wl.slice(0, wl.len - 1));
+            (st, en) = (gi(cp.off, cur, 0), gi(cp.off, cur + 1, 0));
+            sc = loop k {
+                initial .v = vis;
+                initial .m = lh;
+                initial .q = w0;
+                while st + k < en;
+                p = gi(cp.preds, st + k, -1);
+                if p >= 0 && gi(v, p, 1) == 0 {
+                    (v', m', q') = (si(v, p, 1), si(m, p, imax(hdr, gi(m, p, -1))), q.push(p));
+                };
+            };
+            (vis', lh', wl') = (sc.v, sc.m, sc.q);
+        }.lh
+    }
+}
+
+local compute_loop_hdrs(f: IrFunc, dom: DomTree) -> [int] {
+    (nb, cp) = (f.num_blocks, build_cfg_preds(f));
+    loop b {
+        initial .lh = fill_ints(nb, -1);
+        while b < nb;
+        (_, t0, t1) = ir_dom_block_term_targets(f, b);
+        l1 = if t0 >= 0 && t0 <= b && ir_dom_dominates(dom, t0, b) then mark_loop(cp, lh, nb, t0, b) else lh;
+        lh' = if t1 >= 0 && t1 <= b && ir_dom_dominates(dom, t1, b) then mark_loop(cp, l1, nb, t1, b) else l1;
+    }.lh
+}
+
+local compute_local_depths(f: IrFunc, vb: [int]) -> [int] = loop i {
+    initial .ld = fill_ints(f.ops.len, 0);
+    while i < f.ops.len;
+    (op, b) = (gi(f.ops, i, -1), gi(vb, i, -1));
+    d = if op == IR[#load_i64] || op == IR[#load_f64] { 4 } else if op <= IR[#block_param] { 0 } else {
+        d0 = if ir_uses_a0(op) && gi(vb, gi(f.a0, i, -1), -2) == b then gi(ld, gi(f.a0, i, 0), 0) else 0;
+        d1 = if ir_uses_a1(op) && gi(vb, gi(f.a1, i, -1), -2) == b then gi(ld, gi(f.a1, i, 0), 0) else 0;
+        d2 = if ir_uses_a2(op) && gi(vb, gi(f.a2, i, -1), -2) == b then gi(ld, gi(f.a2, i, 0), 0) else 0;
+        imax(d0, imax(d1, d2)) + (if op == IR[#mul] then 3 else 1)
+    };
+    ld' = si(ld, i, d);
+}.ld;
+
+local leaf_w(cx: RaCtx, lh: int, v: int) -> int {
+    (vb, op) = (gi(cx.vb, v, -1), gi(cx.f.ops, v, -1));
+    if op == IR[#const_i64] && gi(cx.f.secret, v, 0) == 0 { 0 } else if lh >= 0
+        && op == IR[#block_param]
+        && vb == lh { RK[#phi_w] } else if lh >= 0 && vb >= 0 && vb < lh && ir_dom_dominates(cx.dom, vb, lh) {
+        1
+    } else { 16 + gi(cx.ld, v, 0) }
+}
+
+local fold_pair(op: int, a: int, b: int) -> (bool, int) {
+    lim = if op == IR[#mul] then RK[#smul] else SADD;
+    if a < 0 - lim || a > lim || b < 0 - lim || b > lim { (false, 0) } else if op == IR[#add] {
+        (true, a + b)
+    } else if op == IR[#mul] { (true, a * b) } else if op == IR[#and] { (true, bitAnd(a, b)) } else if op
+        == IR[#or] { (true, bitOr(a, b)) } else if op == IR[#xor] { (true, bitXor(a, b)) } else { (false, 0) }
+}
+
+local can_abs(cx: RaCtx, b: int, op: int, v: int) -> bool = v >= 0
+    && gi(cx.vb, v, -1) == b
+    && ir_is_reassoc_i64_op(cx.f, v)
+    && gi(cx.f.ops, v, -1) == op
+    && gi(cx.u.cnt, v, 0) == 1;
+
+local flatten_chain(cx: RaCtx, b: int, root: int) -> ([int], [int]) {
+    op = gi(cx.f.ops, root, -1);
+    res = loop {
+        initial .stk = [root];
+        initial .lvs: [int] = [];
+        initial .ints: [int] = [];
+        while stk.len > 0 && lvs.len <= RK[#max_l];
+        (cur, s0) = (gi(stk, stk.len - 1, -1), stk.slice(0, stk.len - 1));
+        if cur == root || can_abs(cx, b, op, cur) {
+            ints' = if cur != root then ints.push(cur) else ints;
+            stk' = s0.push(gi(cx.f.a1, cur, -1)).push(gi(cx.f.a0, cur, -1));
+        } else {
+            (stk', lvs') = (s0, lvs.push(cur));
+        };
+    };
+    if res.lvs.len > RK[#max_l] then ([], []) else (res.lvs, res.ints)
+}
+
+local pick_two_min(ws: [int], hs: [int], act: [int]) -> (int, int) {
+    st = loop i {
+        initial .i0 = -1;
+        initial .i1 = -1;
+        while i < ws.len;
+        if gi(act, i, 0) != 0 {
+            (wi, hi) = (gi(ws, i, 0), gi(hs, i, 0));
+            if i0 < 0 || wi < gi(ws, i0, 0) || wi == gi(ws, i0, 0) && hi < gi(hs, i0, 0) {
+                (i1', i0') = (i0, i);
+            } else if i1 < 0 || wi < gi(ws, i1, 0) || wi == gi(ws, i1, 0) && hi < gi(hs, i1, 0) {
+                i1' = i;
+            };
+        };
+    };
+    (st.i0, st.i1)
+}
+
+local merge_tree(op: int, t0: [int], w0: [int], h0: [int], a0: [int]) -> ([int], [int], int, int) {
+    mg = loop step {
+        initial .ts = t0;
+        initial .ws = w0;
+        initial .hs = h0;
+        initial .ac = a0;
+        initial .sa: [int] = [];
+        initial .sb: [int] = [];
+        initial .lh_v = 0;
+        initial .lw_v = 0;
+        while step + 1 < t0.len;
+        (p0, p1) = pick_two_min(ws, hs, ac);
+        (nh, nw) = (imax(gi(hs, p0, 0), gi(hs, p1, 0)) + 1, combine_w(op, gi(ws, p0, 0), gi(ws, p1, 0)));
+        (sa', sb') = (sa.push(gi(ts, p0, 0)), sb.push(gi(ts, p1, 0)));
+        (ac', ts', ws', hs') = (
+            si(si(ac, p0, 0), p1, 0).push(1),
+            ts.push(-1 - step),
+            ws.push(nw),
+            hs.push(nh),
+        );
+        (lh_v', lw_v') = (nh, nw);
+    };
+    (mg.sa, mg.sb, mg.lh_v, mg.lw_v)
+}
+
+/// TreeBuild `m` layout: `[has_c, cval, alias, new_h, new_w, cf, hphi]`.
+local build_tree(cx: RaCtx, lh: int, op: int, lvs: [int]) -> TreeBuild {
+    lim = if op == IR[#mul] then RK[#smul] else SADD;
+    cf = loop k {
+        initial .hc = false;
+        initial .cv = 0;
+        initial .cf = 0;
+        initial .kp: [int] = [];
+        while k < lvs.len;
+        v = gi(lvs, k, -1);
+        ok_c = v >= 0 && gi(cx.f.ops, v, -1) == IR[#const_i64] && gi(cx.f.secret, v, 0) == 0;
+        c = if ok_c then gi(cx.f.imm, v, 0) else 0;
+        if !(ok_c && c >= 0 - lim && c <= lim) {
+            kp' = kp.push(v);
+        } else if !hc {
+            (hc', cv') = (true, c);
+        } else {
+            (okf, nv) = fold_pair(op, cv, c);
+            if okf {
+                (cv', cf') = (nv, cf + 1);
+            } else {
+                kp' = kp.push(v);
+            };
+        };
+    };
+    is_abs = (op == IR[#mul] || op == IR[#and]) && cf.cv == 0;
+    if cf.hc && (cf.kp.len == 0 || is_abs) {
+        return TreeBuild(
+            m: [1, cf.cv, -2, 0, 0, cf.cf + (if is_abs then cf.kp.len else 0), 0],
+            sa: [],
+            sb: [],
+        );
+    };
+    is_id = (op == IR[#add] || op == IR[#or] || op == IR[#xor]) && cf.cv == 0
+        || op == IR[#mul] && cf.cv == 1
+        || op == IR[#and] && cf.cv == -1;
+    drop_id = cf.hc && is_id && cf.kp.len >= 1;
+    (use_c, c_f) = (cf.hc && !drop_id, cf.cf + (if drop_id then 1 else 0));
+    if cf.kp.len == 1 && !use_c {
+        v0 = gi(cf.kp, 0, -1);
+        w0 = leaf_w(cx, lh, v0);
+        return TreeBuild(m: [0, 0, v0, 0, w0, c_f, if w0 == RK[#phi_w] then 1 else 0], sa: [], sb: []);
+    };
+    ini = loop k {
+        initial .ts: [int] = [];
+        initial .ws: [int] = [];
+        initial .hs: [int] = [];
+        initial .ac: [int] = [];
+        initial .hp = 0;
+        while k < cf.kp.len;
+        v = gi(cf.kp, k, -1);
+        w = leaf_w(cx, lh, v);
+        (ts', ws', hs', ac', hp') = (
+            ts.push(v),
+            ws.push(w),
+            hs.push(0),
+            ac.push(1),
+            if w == RK[#phi_w] then 1 else hp,
+        );
+    };
+    (t0, w0) = if use_c then (ini.ts.push(RK[#ctok]), ini.ws.push(0)) else (ini.ts, ini.ws);
+    (h0, a0) = if use_c then (ini.hs.push(0), ini.ac.push(1)) else (ini.hs, ini.ac);
+    (sa, sb, nh, nw) = merge_tree(op, t0, w0, h0, a0);
+    TreeBuild(m: [if use_c then 1 else 0, cf.cv, -1, nh, nw, c_f, ini.hp], sa:, sb:)
+}
+
+local orig_metrics(cx: RaCtx) -> ([int], [int]) {
+    res = loop i {
+        initial .oh = fill_ints(cx.f.ops.len, 0);
+        initial .ow = fill_ints(cx.f.ops.len, 0);
+        while i < cx.f.ops.len;
+        (b, lh) = (gi(cx.vb, i, -1), gi(cx.lhs, gi(cx.vb, i, 0), -1));
+        if ir_is_reassoc_i64_op(cx.f, i) {
+            (op, x0, x1) = (gi(cx.f.ops, i, -1), gi(cx.f.a0, i, -1), gi(cx.f.a1, i, -1));
+            (c0, c1) = (can_abs(cx, b, op, x0), can_abs(cx, b, op, x1));
+            (h0, h1) = (if c0 then gi(oh, x0, 0) else 0, if c1 then gi(oh, x1, 0) else 0);
+            w0 = if c0 then gi(ow, x0, 0) else leaf_w(cx, lh, x0);
+            w1 = if c1 then gi(ow, x1, 0) else leaf_w(cx, lh, x1);
+            (oh', ow') = (si(oh, i, imax(h0, h1) + 1), si(ow, i, combine_w(op, w0, w1)));
+        };
+    };
+    (res.oh, res.ow)
+}
+
+/// Plans profitable reassociations; `meta` packs 6 ints/plan: `[op, hc, cv, al, off, ln]`.
+local plan_reassoc(cx: RaCtx) -> ReassocPlan {
+    (oh, ow) = orig_metrics(cx);
+    (f, n) = (cx.f, cx.f.ops.len);
+    z: [int] = [];
+    p0 = ReassocPlan(
+        skip: fill_ints(n, 0),
+        rp: fill_ints(n, -1),
+        meta: z,
+        sa: z,
+        sb: z,
+        st: reassoc_height_stats_zero(),
+    );
+    loop i {
+        initial .pl = p0;
+        while i < n;
+        (b, op, uq) = (gi(cx.vb, i, -1), gi(f.ops, i, -1), gi(cx.u.uniq, i, -1));
+        in_parent = gi(cx.u.cnt, i, 0) == 1
+            && uq >= 0
+            && gi(cx.vb, uq, -1) == b
+            && ir_is_reassoc_i64_op(f, uq)
+            && gi(f.ops, uq, -1) == op;
+        if ir_is_reassoc_i64_op(f, i) && !in_parent {
+            (lvs, ints) = flatten_chain(cx, b, i);
+            if ints.len >= 1 && lvs.len >= 2 {
+                tb = build_tree(cx, gi(cx.lhs, b, -1), op, lvs);
+                (nh, nw, cf_c, hp) = (gi(tb.m, 3, 0), gi(tb.m, 4, 0), gi(tb.m, 5, 0), gi(tb.m, 6, 0));
+                (old_h, old_w) = (gi(oh, i, 0), gi(ow, i, 0));
+                if cf_c > 0 || nh < old_h || nw < old_w {
+                    sk = loop k {
+                        initial .s = pl.skip;
+                        while k < ints.len;
+                        s' = si(s, gi(ints, k, 0), 1);
+                    }.s;
+                    rec = [op, gi(tb.m, 0, 0), gi(tb.m, 1, 0), gi(tb.m, 2, -1), pl.sa.len, tb.sa.len];
+                    pl' = ReassocPlan(
+                        skip: sk,
+                        rp: si(pl.rp, i, pl.meta.len),
+                        meta: append_ints(pl.meta, rec),
+                        sa: append_ints(pl.sa, tb.sa),
+                        sb: append_ints(pl.sb, tb.sb),
+                        st: ReassocHeightStats(
+                            chains_reassociated: pl.st.chains_reassociated + 1,
+                            loop_chains_shortened: pl.st.loop_chains_shortened
+                                + (if hp != 0 && nw < old_w then 1 else 0),
+                            consts_folded: pl.st.consts_folded + cf_c,
+                            height_reduced_total: pl.st.height_reduced_total
+                                + (if old_h > nh then old_h - nh else 0),
+                            fns_skipped_cryptosafe: 0,
+                        ),
+                    );
+                };
+            };
+        };
+    }.pl
+}
+
+local rtok(tok: int, vm: [int], ts: [int], cv: int) -> int = if tok == RK[#ctok] then cv else if tok
+    < 0 then gi(ts, -1 - tok, 0) else gi(vm, tok, tok);
+
+local emit_chain(acc0: IrFunc, vm0: [int], pl: ReassocPlan, idx: int, mo: int) -> (IrFunc, [int]) {
+    (op, hc, cval) = (gi(pl.meta, mo, 0), gi(pl.meta, mo + 1, 0), gi(pl.meta, mo + 2, 0));
+    (al, off, ln) = (gi(pl.meta, mo + 3, -1), gi(pl.meta, mo + 4, 0), gi(pl.meta, mo + 5, 0));
+    if al >= 0 { (acc0, si(vm0, idx, gi(vm0, al, al))) } else if al == -2 {
+        (lu_ir_push(acc0, IR[#const_i64], TY[#i64], 0, 0, 0, cval, 0), si(vm0, idx, acc0.ops.len))
+    } else {
+        (a1, cv) = if hc != 0 then (
+            lu_ir_push(acc0, IR[#const_i64], TY[#i64], 0, 0, 0, cval, 0),
+            acc0.ops.len,
+        ) else (acc0, -1);
+        r = loop k {
+            initial .a = a1;
+            initial .ts: [int] = [];
+            while k < ln;
+            (ra, rb) = (rtok(gi(pl.sa, off + k, 0), vm0, ts, cv), rtok(gi(pl.sb, off + k, 0), vm0, ts, cv));
+            sc = bitOr(gi(a.secret, ra, 0), gi(a.secret, rb, 0));
+            (a', ts') = (lu_ir_push(a, op, TY[#i64], ra, rb, 0, 0, sc), ts.push(a.ops.len));
+        };
+        (r.a, si(vm0, idx, gi(r.ts, ln - 1, 0)))
+    }
+}
+
+local apply_plan(f: IrFunc, pl: ReassocPlan) -> IrFunc {
+    res = loop b {
+        initial .acc = ir_empty_like(f);
+        initial .vm = fill_ints(f.ops.len, -1);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        st = loop k {
+            initial .a = acc;
+            initial .m = vm;
+            while k < bl;
+            idx = bs + k;
+            if gi(pl.skip, idx, 0) == 0 {
+                mo = gi(pl.rp, idx, -1);
+                if mo >= 0 {
+                    (a', m') = emit_chain(a, m, pl, idx, mo);
+                } else if gi(f.ops, idx, -1) == IR[#jmp] {
+                    (tgt, ps, pln) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                    a1 = lu_ir_push(a, IR[#jmp], TY[#i64], tgt, a.phi_dsts.len, pln, 0, 0);
+                    a' = a1 with {
+                        phi_dsts = append_ints(a.phi_dsts, for c in 0..<pln { gi(f.phi_dsts, ps + c, 0) }),
+                        phi_srcs = append_ints(
+                            a.phi_srcs,
+                            for c in 0..<pln { gi(m, gi(f.phi_srcs, ps + c, 0), 0) },
+                        ),
+                    };
+                    m' = si(m, idx, a.ops.len);
+                } else {
+                    (a', m') = (ir_remap_inst(f, idx, m, 0, f.num_blocks, false, a), si(m, idx, a.ops.len));
+                };
+            };
+        };
+        (acc', vm') = (lu_ir_close(st.a, ns), st.m);
+    };
+    res.acc with {
+        phi_dsts = for k in 0..<res.acc.phi_dsts.len { gi(res.vm, gi(res.acc.phi_dsts, k, 0), 0) },
+    }
+}
+
+/// Computes the exact intra-block critical-path depth of the unchecked associative `i64` tree rooted at [v].
+ir_reassoc_chain_depth(f: IrFunc, v: int) -> int {
+    if !ir_is_reassoc_i64_op(f, v) {
+        return 0;
+    };
+    match ir_validate_with_dom(f) {
+        (#invalidIr | #cryptoViolation) -> 0,
+        info -> {
+            (vb, op) = (gi(info.vblk, v, -1), gi(f.ops, v, -1));
+            ds = loop i {
+                initial .d = fill_ints(f.ops.len, 0);
+                while i <= v;
+                if gi(info.vblk, i, -1) == vb && ir_is_reassoc_i64_op(f, i) && gi(f.ops, i, -1) == op {
+                    (x0, x1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+                    d0 = if gi(info.vblk, x0, -1) == vb && gi(f.ops, x0, -1) == op then gi(d, x0, 0) else 0;
+                    d1 = if gi(info.vblk, x1, -1) == vb && gi(f.ops, x1, -1) == op then gi(d, x1, 0) else 0;
+                    d' = si(d, i, imax(d0, d1) + 1);
+                };
+            }.d;
+            gi(ds, v, 0)
+        },
+    }
+}
+
+/// Runs FTLC A6 height-minimizing associative `i64` reassociation on [f], failing closed via `ir_validate`.
+optimize_reassoc_height_fn(f: IrFunc) -> (IrFunc, ReassocHeightStats) {
+    z = reassoc_height_stats_zero();
+    if f.cryptosafe {
+        return (f, z with { fns_skipped_cryptosafe = 1 });
+    };
+    ok = f.ops.len >= 5
+        && f.num_blocks > 0
+        && loop i {
+            initial .c = 0;
+            while i < f.ops.len && c < 2;
+            c' = c + (if ir_is_reassoc_i64_op(f, i) then 1 else 0);
+        }.c
+            >= 2;
+    if !ok { (f, z) } else {
+        match ir_validate_with_dom(f) {
+            (#invalidIr | #cryptoViolation) -> (f, z),
+            info -> {
+                (u, lhs) = (build_use_info(f), compute_loop_hdrs(f, info.dom));
+                ld = compute_local_depths(f, info.vblk);
+                pl = plan_reassoc(RaCtx(f:, vb: info.vblk, dom: info.dom, u:, lhs:, ld:));
+                if pl.st.chains_reassociated == 0 { (f, z) } else {
+                    cand = apply_plan(f, pl);
+                    if ir_validate(cand) is [int] then (cand, pl.st) else (f, z)
+                }
+            },
+        }
+    }
+}
+
+/// Runs FTLC A6 height-minimizing associative `i64` reassociation across every function in [irs].
+optimize_reassoc_height_workspace(irs: [IrFunc]) -> ([IrFunc], ReassocHeightStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = reassoc_height_stats_zero();
+        while i < irs.len;
+        (f1, s1) = optimize_reassoc_height_fn(irs[i]);
+        out' = out.push(f1);
+        st' = ReassocHeightStats(
+            chains_reassociated: st.chains_reassociated + s1.chains_reassociated,
+            loop_chains_shortened: st.loop_chains_shortened + s1.loop_chains_shortened,
+            consts_folded: st.consts_folded + s1.consts_folded,
+            height_reduced_total: st.height_reduced_total + s1.height_reduced_total,
+            fns_skipped_cryptosafe: st.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe,
+        );
+    };
+    (r.out, r.st)
+}

@@ -1,0 +1,479 @@
+//! FTLC A5: Loop-carried sliding-window load reuse / stencil register promotion (`PortCaps = []`).
+//!
+//! Promotes consecutive strided loads (`arr[i..i+k]`) in single-latch unit-step counted loops with zero
+//! stores/mutating calls into entry-guarded `IR_BLOCK_PARAM`s. Skips `@cryptosafe`; fails closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, fits_i32, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_validate, ir_validate_with_dom};
+import stage1_driver.ir_cfg_preds.{CfgPreds, build_cfg_preds, cfg_pred_count};
+import stage1_driver.ir_opt_loop_unroll_helpers.{lu_ir_close, lu_ir_push};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, ext_sym, find_strict_loop, sym_in};
+import stage1_driver.ir_opt_v3_ivsr_slp_ext2.{ivsr_phi_src};
+
+local SW = { #min_o -> -4, #max_o -> 4, #span -> 9, #max_c -> 4, #max_r -> 8 };
+
+local PURE_RO = "|s1_f64_to_bits|s1_f64_from_bits|s1_arr_len|s1_str_len|s1_str_byte_len|s1_bytes_len|";
+
+/// Summary counters returned by [optimize_sliding_window_fn] and [optimize_sliding_window_workspace].
+struct SlidingWindowStats {
+    loops_analyzed: int,
+    loops_transformed: int,
+    loads_eliminated: int,
+    phis_added: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local struct SwCtx { f: IrFunc, vb: [int], dom: DomTree, cp: CfgPreds }
+
+local struct LoadMatch { ld: int, kind: int, base: int, ty: int, off: int }
+
+/// Window plan: `cfg = [pre, hdr, lat, iv_init, bound, gcc, kind, bi, ty, lo, hi, rep_hi, pg, ec]`.
+local struct WinPlan { cfg: [int], rphi: [int], rhi: [int] }
+
+local mk_st(a: int, b: int, c: int, d: int, e: int) -> SlidingWindowStats = SlidingWindowStats(
+    loops_analyzed: a,
+    loops_transformed: b,
+    loads_eliminated: c,
+    phis_added: d,
+    fns_skipped_cryptosafe: e,
+);
+
+/// Returns a zeroed [SlidingWindowStats] record.
+sliding_window_stats_zero() -> SlidingWindowStats = mk_st(0, 0, 0, 0, 0);
+
+local bt(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+
+local dom_pre(c: SwCtx, pre: int, v: int) -> bool {
+    vb = gi(c.vb, v, -1);
+    v >= 0 && vb >= 0 && vb <= pre && gi(c.f.secret, v, 0) == 0 && ir_dom_dominates(c.dom, vb, pre)
+}
+
+local c64(f: IrFunc, v: int) -> (bool, int) {
+    ok = v >= 0 && v < f.ops.len && gi(f.ops, v, -1) == IR[#const_i64] && gi(f.secret, v, 0) == 0;
+    if ok then (true, gi(f.imm, v, 0)) else (false, 0)
+}
+
+local is_step(f: IrFunc, bp: int, n: int, stp: int) -> bool {
+    ok = n >= 0 && gi(f.ops, n, -1) == IR[#add] && gi(f.types, n, -1) == TY[#i64] && gi(f.imm, n, 0) == 0;
+    if !ok || gi(f.secret, n, 0) != 0 { false } else {
+        (x0, x1) = (gi(f.a0, n, -1), gi(f.a1, n, -1));
+        (k0, v0) = c64(f, x0);
+        (k1, v1) = c64(f, x1);
+        x0 == bp && k1 && v1 == stp || x1 == bp && k0 && v0 == stp
+    }
+}
+
+local match_cmp(f: IrFunc, ci: int, iv: int, inv: bool) -> (bool, int, int) {
+    if ci < 0 || gi(f.ops, ci, -1) != IR[#cmp] || gi(f.imm, ci, 0) != 0 || gi(f.secret, ci, 0) != 0 {
+        (false, -1, -1)
+    } else {
+        (c0, c1, cc) = (gi(f.a0, ci, -1), gi(f.a1, ci, -1), gi(f.a2, ci, -1));
+        ef = if !inv { cc } else if cc == CC[#ge] { CC[#l] } else if cc == CC[#le] { CC[#g] } else if cc
+            == CC[#g] { CC[#le] } else if cc == CC[#l] { CC[#ge] } else { -1 };
+        if c0 == iv && (ef == CC[#l] || ef == CC[#le]) { (true, c1, ef) } else if c1 == iv && ef == CC[#g] {
+            (true, c0, CC[#l])
+        } else if c1 == iv && ef == CC[#ge] { (true, c0, CC[#le]) } else { (false, -1, -1) }
+    }
+}
+
+/// Returns `[body, iv_bp, iv_init, bound, gcc, iv_ptr]` + `(ptr_bps, ptr_inits)`, or `[]` if ineligible.
+local analyze_loop(c: SwCtx, lp: NatLoop) -> ([int], [int], [int]) {
+    f = c.f;
+    (hs, hl) = (gi(f.block_start, lp.header, 0), gi(f.block_len, lp.header, 0));
+    ti = hs + hl - 1;
+    if hl < 2 || gi(f.ops, ti, -1) != IR[#br_if] || gi(f.secret, ti, 0) != 0 {
+        return ([], [], []);
+    };
+    (cv, tb, fb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    t_in = tb > lp.header && gi(lp.in_loop, tb, 0) != 0 && gi(lp.in_loop, fb, 0) == 0;
+    f_in = fb > lp.header && gi(lp.in_loop, fb, 0) != 0 && gi(lp.in_loop, tb, 0) == 0;
+    body = if t_in then tb else fb;
+    if t_in == f_in || cfg_pred_count(c.cp, body) != 1 || !ir_dom_dominates(c.dom, body, lp.latch) {
+        return ([], [], []);
+    };
+    (pj, lj) = (bt(f, lp.preheader), bt(f, lp.latch));
+    st = loop k {
+        initial .g: [int] = [];
+        initial .pb: [int] = [];
+        initial .pi: [int] = [];
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        bp = hs + k;
+        (ini, nxt) = (ivsr_phi_src(f, pj, bp), ivsr_phi_src(f, lj, bp));
+        ok = gi(f.types, bp, -1) == TY[#i64] && gi(f.secret, bp, 0) == 0 && dom_pre(c, lp.preheader, ini);
+        if ok {
+            (s1, s8) = (is_step(f, bp, nxt, 1), is_step(f, bp, nxt, 8));
+            if s8 {
+                (pb', pi') = (pb.push(bp), pi.push(ini));
+            };
+            if g.len == 0 && (s1 || s8) {
+                (ok_g, bnd, gcc) = match_cmp(f, cv, bp, f_in);
+                if ok_g && dom_pre(c, lp.preheader, bnd) {
+                    g' = [body, bp, ini, bnd, gcc, if s1 then 0 else 1];
+                };
+            };
+        };
+    };
+    (st.g, st.pb, st.pi)
+}
+
+local loop_mem_clean(f: IrFunc, lp: NatLoop, fc: int, exts: [Utf8String]) -> bool = loop b {
+    initial .ok = true;
+    while b < f.num_blocks && ok;
+    if gi(lp.in_loop, b, 0) != 0 {
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        ok' = loop k {
+            initial .bok = true;
+            while k < bl && bok;
+            (op, sym) = (gi(f.ops, bs + k, -1), gi(f.a0, bs + k, -1));
+            bok' = op != IR[#store_i64]
+                && op != IR[#store_f64]
+                && op != IR[#wipe]
+                && (!ir_uses_call_args(op) || op == IR[#call] && sym_in(PURE_RO, ext_sym(exts, fc, sym)));
+        }.bok;
+    };
+}.ok;
+
+local idx_of(xs: [int], tgt: int) -> int = loop k {
+    initial .r = -1;
+    while k < xs.len && r < 0;
+    r' = if gi(xs, k, -1) == tgt then k else r;
+}.r;
+
+local match_sc(f: IrFunc, v: int, iv: int) -> (bool, int) {
+    if v < 0 || gi(f.imm, v, 0) != 0 || gi(f.secret, v, 0) != 0 {
+        return (false, 0);
+    };
+    (op, x0, x1) = (gi(f.ops, v, -1), gi(f.a0, v, -1), gi(f.a1, v, -1));
+    (k0, v0) = c64(f, x0);
+    (k1, v1) = c64(f, x1);
+    idx = if op == IR[#shl] && k1 && v1 == 3 || op == IR[#mul] && k1 && v1 == 8 { x0 } else if op == IR[#mul]
+        && k0
+        && v0 == 8 { x1 } else { -1 };
+    if idx == iv { (true, 0) } else if idx < 0 || gi(f.imm, idx, 0) != 0 || gi(f.secret, idx, 0) != 0 {
+        (false, 0)
+    } else {
+        (io, a0, a1) = (gi(f.ops, idx, -1), gi(f.a0, idx, -1), gi(f.a1, idx, -1));
+        (ck0, cv0) = c64(f, a0);
+        (ck1, cv1) = c64(f, a1);
+        if io == IR[#add] && a0 == iv && ck1 { (true, cv1) } else if io == IR[#add] && a1 == iv && ck0 {
+            (true, cv0)
+        } else if io == IR[#sub] && a0 == iv && ck1 { (true, 0 - cv1) } else { (false, 0) }
+    }
+}
+
+local match_scaled(f: IrFunc, v: int, iv: int) -> (bool, int) {
+    (ok0, o0) = match_sc(f, v, iv);
+    if ok0 { (true, o0) } else if v < 0
+        || gi(f.ops, v, -1) != IR[#add]
+        || gi(f.imm, v, 0) != 0
+        || gi(f.secret, v, 0) != 0 { (false, 0) } else {
+        (x0, x1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+        (k0, v0) = c64(f, x0);
+        (k1, v1) = c64(f, x1);
+        (s0, r0) = if k1 && v1 mod 8 == 0 then match_sc(f, x0, iv) else (false, 0);
+        (s1, r1) = if !s0 && k0 && v0 mod 8 == 0 then match_sc(f, x1, iv) else (false, 0);
+        if s0 then (true, r0 + v1 div 8) else if s1 then (true, r1 + v0 div 8) else (false, 0)
+    }
+}
+
+local match_load(c: SwCtx, pre: int, gm: [int], pbps: [int], ld: int) -> LoadMatch | #none {
+    f = c.f;
+    (op, disp, addr, ty) = (gi(f.ops, ld, -1), gi(f.imm, ld, 0), gi(f.a0, ld, -1), gi(f.types, ld, TY[#i64]));
+    bad = op != IR[#load_i64] && op != IR[#load_f64] || disp mod 8 != 0 || addr < 0;
+    if bad || gi(f.secret, ld, 0) != 0 || gi(f.secret, addr, 0) != 0 {
+        return #none;
+    };
+    (de, aop) = (disp div 8, gi(f.ops, addr, -1));
+    (kd, bs, of) = if idx_of(pbps, addr) >= 0 { (1, addr, de) } else if (aop == IR[#add] || aop == IR[#sub])
+        && gi(f.imm, addr, 0) == 0 {
+        (x0, x1) = (gi(f.a0, addr, -1), gi(f.a1, addr, -1));
+        (k0, v0) = c64(f, x0);
+        (k1, v1) = c64(f, x1);
+        if idx_of(pbps, x0) >= 0 && k1 && v1 mod 8 == 0 {
+            (1, x0, de + (if aop == IR[#add] then v1 div 8 else 0 - v1 div 8))
+        } else if aop == IR[#add] && idx_of(pbps, x1) >= 0 && k0 && v0 mod 8 == 0 {
+            (1, x1, de + v0 div 8)
+        } else if aop == IR[#add] && gi(gm, 5, 1) == 0 {
+            iv = gi(gm, 1, -1);
+            (o1, d1) = if dom_pre(c, pre, x0) then match_scaled(f, x1, iv) else (false, 0);
+            (o2, d2) = if !o1 && dom_pre(c, pre, x1) then match_scaled(f, x0, iv) else (false, 0);
+            if o1 then (0, x0, de + d1) else if o2 then (0, x1, de + d2) else (-1, -1, 0)
+        } else { (-1, -1, 0) }
+    } else { (-1, -1, 0) };
+    if kd >= 0 && of >= SW[#min_o] && of <= SW[#max_o] {
+        LoadMatch(ld:, kind: kd, base: bs, ty:, off: of)
+    } else { #none }
+}
+
+local pre_guarded(c: SwCtx, pre: int, iv0: int, bnd: int, gcc: int) -> bool {
+    (k0, v0) = c64(c.f, iv0);
+    (k1, v1) = c64(c.f, bnd);
+    k0 && k1 && (gcc == CC[#l] && v0 < v1 || gcc == CC[#le] && v0 <= v1)
+        || loop gb {
+            initial .ok = false;
+            while gb < pre && !ok;
+            ti = bt(c.f, gb);
+            if ir_dom_dominates(c.dom, gb, pre)
+                && gi(c.f.block_len, gb, 0) > 0
+                && gi(c.f.ops, ti, -1) == IR[#br_if] {
+                (cv, tb, fb) = (gi(c.f.a0, ti, -1), gi(c.f.a1, ti, -1), gi(c.f.a2, ti, -1));
+                dt = cfg_pred_count(c.cp, tb) == 1 && ir_dom_dominates(c.dom, tb, pre);
+                df = cfg_pred_count(c.cp, fb) == 1 && ir_dom_dominates(c.dom, fb, pre);
+                if dt || df {
+                    (m, b, cc) = match_cmp(c.f, cv, iv0, !dt);
+                    ok' = m && b == bnd && (cc == gcc || cc == CC[#l] && gcc == CC[#le]);
+                };
+            };
+        }.ok
+}
+
+local build_win_plan(c: SwCtx, lp: NatLoop, gm: [int], pbps: [int], pinis: [int], ms: [LoadMatch]) -> WinPlan
+    | #none = loop gi_i {
+    initial .best: WinPlan | #none = #none;
+    while gi_i < ms.len && best is #none;
+    m0 = ms[gi_i];
+    pres = loop k {
+        initial .p = fill_ints(SW[#span], -1);
+        while k < ms.len;
+        mk = ms[k];
+        sl = mk.off - SW[#min_o];
+        if mk.kind == m0.kind && mk.base == m0.base && mk.ty == m0.ty && gi(p, sl, -1) < 0 {
+            p' = si(p, sl, mk.ld);
+        };
+    }.p;
+    run = loop s {
+        initial .blo = 0;
+        initial .bhi = -1;
+        while s < SW[#span];
+        e = if gi(pres, s, -1) < 0 { s - 1 } else {
+            loop t {
+                initial .x = s;
+                while s + t + 1 < SW[#span] && t < SW[#max_c] && gi(pres, s + t + 1, -1) >= 0;
+                x' = s + t + 1;
+            }.x
+        };
+        if e - s > bhi - blo {
+            (blo', bhi') = (s, e);
+        };
+    };
+    (lo, hi) = (run.blo + SW[#min_o], run.bhi + SW[#min_o]);
+    if hi > lo {
+        rep_hi = gi(pres, hi - SW[#min_o], -1);
+        bi = if m0.kind == 1 then gi(pinis, idx_of(pbps, m0.base), -1) else m0.base;
+        rp = loop k {
+            initial .rphi = fill_ints(c.f.ops.len, -1);
+            initial .rhi = fill_ints(c.f.ops.len, 0);
+            initial .ec = 0;
+            while k < ms.len;
+            mk = ms[k];
+            if mk.kind == m0.kind && mk.base == m0.base && mk.ty == m0.ty {
+                if mk.off >= lo && mk.off < hi {
+                    (rphi', ec') = (si(rphi, mk.ld, mk.off - lo), ec + 1);
+                } else if mk.off == hi && mk.ld != rep_hi {
+                    (rhi', ec') = (si(rhi, mk.ld, 1), ec + 1);
+                };
+            };
+        };
+        if rep_hi >= 0 && bi >= 0 && rp.ec >= 1 && fits_i32(lo * 8) && fits_i32(hi * 8) {
+            (iv0, bnd, gcc) = (gi(gm, 2, -1), gi(gm, 3, -1), gi(gm, 4, -1));
+            pg = if pre_guarded(c, lp.preheader, iv0, bnd, gcc) then 1 else 0;
+            cfg = [lp.preheader, lp.header, lp.latch, iv0, bnd, gcc, m0.kind]
+                ++ [bi, m0.ty, lo, hi, rep_hi, pg, rp.ec];
+            best' = WinPlan(cfg:, rphi: rp.rphi, rhi: rp.rhi);
+        };
+    };
+}.best;
+
+local push_jmp(f: IrFunc, ji: int, vm: [int], p_sh: (int, int), ed: [int], es: [int], a: IrFunc) -> IrFunc {
+    (pre, sh) = p_sh;
+    (tgt, ps, pl) = (gi(f.a0, ji, 0), gi(f.a1, ji, 0), gi(f.a2, ji, 0));
+    nt = if tgt > pre then tgt + sh else tgt;
+    a1 = lu_ir_push(a, IR[#jmp], TY[#i64], nt, a.phi_dsts.len, pl + ed.len, 0, 0);
+    d0 = append_ints(a.phi_dsts, for k in 0..<pl { gi(f.phi_dsts, ps + k, 0) });
+    s0 = append_ints(a.phi_srcs, for k in 0..<pl { gi(vm, gi(f.phi_srcs, ps + k, 0), 0) });
+    a1 with { phi_dsts = append_ints(d0, ed), phi_srcs = append_ints(s0, es) }
+}
+
+local emit_pre_blk(f: IrFunc, a0: IrFunc, vm: [int], c: [int], pti: int, ns: int) -> IrFunc {
+    (pre, iv0, bnd, gcc) = (gi(c, 0, 0), gi(c, 3, 0), gi(c, 4, 0), gi(c, 5, 0));
+    (kind, bi, ty) = (gi(c, 6, 0), gi(c, 7, 0), gi(c, 8, 0));
+    (lo, hi, pg) = (gi(c, 9, 0), gi(c, 10, 0), gi(c, 12, 0));
+    (w, sh, ex_d) = (hi - lo, if pg != 0 then 0 else 2, for k in 0..<hi - lo { -1 - k });
+    a_ld0 = if pg != 0 { a0 } else {
+        a1 = lu_ir_push(a0, IR[#cmp], TY[#i64], gi(vm, iv0, 0), gi(vm, bnd, 0), gcc, 0, 0);
+        lu_ir_close(lu_ir_push(a1, IR[#br_if], TY[#i64], a0.ops.len, pre + 1, pre + 2, 0, 0), ns)
+    };
+    ns_ld = if pg != 0 then ns else a_ld0.ops.len;
+    (a1, base_a) = if kind == 1 { (a_ld0, gi(vm, bi, 0)) } else {
+        (ab0, c3) = (lu_ir_push(a_ld0, IR[#const_i64], TY[#i64], 0, 0, 0, 3, 0), a_ld0.ops.len);
+        (ab1, shv) = (lu_ir_push(ab0, IR[#shl], TY[#i64], gi(vm, iv0, 0), c3, 0, 0, 0), ab0.ops.len);
+        (lu_ir_push(ab1, IR[#add], TY[#i64], gi(vm, bi, 0), shv, 0, 0, 0), ab1.ops.len)
+    };
+    ld_op = if ty == TY[#f64] then IR[#load_f64] else IR[#load_i64];
+    r = loop k {
+        initial .a = a1;
+        initial .vs: [int] = [];
+        while k < w;
+        (a', vs') = (lu_ir_push(a, ld_op, ty, base_a, 0, 0, (lo + k) * 8, 0), vs.push(a.ops.len));
+    };
+    a5 = lu_ir_close(push_jmp(f, pti, vm, (pre, sh), ex_d, r.vs, r.a), ns_ld);
+    if pg != 0 { a5 } else {
+        a6 = lu_ir_push(a5, if ty == TY[#f64] then IR[#const_f64] else IR[#const_i64], ty, 0, 0, 0, 0, 0);
+        lu_ir_close(push_jmp(f, pti, vm, (pre, 2), ex_d, for _ in 0..<w { a5.ops.len }, a6), a5.ops.len)
+    }
+}
+
+local apply_win_plan(f: IrFunc, wp: WinPlan) -> IrFunc {
+    c = wp.cfg;
+    (pre, hdr, lat, ty, w) = (gi(c, 0, 0), gi(c, 1, 0), gi(c, 2, 0), gi(c, 8, 0), gi(c, 10, 0) - gi(c, 9, 0));
+    (rep_hi, sh, ex_d) = (gi(c, 11, 0), if gi(c, 12, 0) != 0 then 0 else 2, for k in 0..<w { -1 - k });
+    res = loop b {
+        initial .acc = ir_empty_like(f);
+        initial .vm = fill_ints(f.ops.len, -1);
+        initial .nphis: [int] = [];
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        (a_in, np_in) = if b != hdr { (acc, nphis) } else {
+            s1 = loop k {
+                initial .a = acc;
+                initial .np: [int] = [];
+                while k < w;
+                (a', np') = (lu_ir_push(a, IR[#block_param], ty, 0, 0, 0, 0, 0), np.push(a.ops.len));
+            };
+            (s1.a, s1.np)
+        };
+        br = loop k {
+            initial .a = a_in;
+            initial .m = vm;
+            while k < (if b == pre then bl - 1 else bl);
+            (idx, psl) = (bs + k, gi(wp.rphi, bs + k, -1));
+            if psl >= 0 {
+                m' = si(m, idx, gi(np_in, psl, 0));
+            } else if gi(wp.rhi, idx, 0) != 0 {
+                m' = si(m, idx, gi(m, rep_hi, 0));
+            } else if b == lat && idx == bs + bl - 1 {
+                es = for j in 0..<w { if j + 1 < w then gi(np_in, j + 1, 0) else gi(m, rep_hi, 0) };
+                (a', m') = (push_jmp(f, idx, m, (pre, sh), ex_d, es, a), si(m, idx, a.ops.len));
+            } else if gi(f.ops, idx, -1) == IR[#jmp] {
+                (a', m') = (push_jmp(f, idx, m, (pre, sh), [], [], a), si(m, idx, a.ops.len));
+            } else {
+                (a', m') = (ir_remap_inst(f, idx, m, sh, pre, false, a), si(m, idx, a.ops.len));
+            };
+        };
+        acc' = if b == pre then emit_pre_blk(f, br.a, br.m, c, bs + bl - 1, ns) else lu_ir_close(br.a, ns);
+        (vm', nphis') = (br.m, np_in);
+    };
+    res.acc with {
+        phi_dsts = for k in 0..<res.acc.phi_dsts.len {
+            d = gi(res.acc.phi_dsts, k, 0);
+            if d < 0 then gi(res.nphis, -1 - d, 0) else gi(res.vm, d, 0)
+        },
+    }
+}
+
+local find_plan(c: SwCtx, fc: int, exts: [Utf8String]) -> (WinPlan | #none, int) {
+    f = c.f;
+    sc = loop h {
+        initial .la = 0;
+        initial .plan: WinPlan | #none = #none;
+        while h < f.num_blocks && plan is #none;
+        lp = find_strict_loop(f, c.dom, h);
+        if lp.header >= 0 {
+            la' = la + 1;
+            (gm, pbps, pinis) = if loop_mem_clean(f, lp, fc, exts) then analyze_loop(c, lp) else ([], [], []);
+            if gm.len > 0 {
+                (bs, bl) = (gi(f.block_start, gi(gm, 0, 0), 0), gi(f.block_len, gi(gm, 0, 0), 0));
+                ms = loop k {
+                    initial .xs: [LoadMatch] = [];
+                    initial .sf = true;
+                    while k < bl && sf;
+                    (i, op) = (bs + k, gi(f.ops, bs + k, -1));
+                    trp = op == IR[#div]
+                        || op == IR[#mod]
+                        || op >= IR[#add] && op <= IR[#cmp] && gi(f.imm, i, 0) != 0;
+                    if trp {
+                        sf' = false;
+                    } else {
+                        xs' = match match_load(c, lp.preheader, gm, pbps, i) { #none -> xs, m -> xs.push(m) };
+                    };
+                }.xs;
+                plan' = if ms.len >= 2 then build_win_plan(c, lp, gm, pbps, pinis, ms) else plan;
+            };
+        };
+    };
+    (sc.plan, sc.la)
+}
+
+local step_once(cur: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, bool, int, int, int) {
+    match ir_validate_with_dom(cur) {
+        (#invalidIr | #cryptoViolation) -> (cur, false, 0, 0, 0),
+        info -> {
+            cx = SwCtx(f: cur, vb: info.vblk, dom: info.dom, cp: build_cfg_preds(cur));
+            (pl, la) = find_plan(cx, fc, exts);
+            match pl {
+                #none -> (cur, false, la, 0, 0),
+                wp -> {
+                    cand = apply_win_plan(cur, wp);
+                    ok = ir_validate(cand) is [int];
+                    if ok { (cand, true, la, gi(wp.cfg, 13, 0), gi(wp.cfg, 10, 0) - gi(wp.cfg, 9, 0)) } else {
+                        (cur, false, la, 0, 0)
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Runs FTLC A5 loop-carried sliding-window load reuse on [f], failing closed via `ir_validate`.
+optimize_sliding_window_fn(f: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, SlidingWindowStats) {
+    if f.cryptosafe {
+        return (f, mk_st(0, 0, 0, 0, 1));
+    };
+    lds = if f.num_blocks < 4 || f.ops.len < 8 { 0 } else {
+        loop i {
+            initial .c = 0;
+            while i < f.ops.len && c < 2;
+            op = gi(f.ops, i, -1);
+            c' = c + (if op == IR[#load_i64] || op == IR[#load_f64] then 1 else 0);
+        }.c
+    };
+    if lds < 2 { (f, mk_st(0, 0, 0, 0, 0)) } else {
+        r = loop rd {
+            initial .cur = f;
+            initial .st = mk_st(0, 0, 0, 0, 0);
+            initial .go = true;
+            while rd < SW[#max_r] && go;
+            (nf, chg, la, el, ph) = step_once(cur, fn_cnt, ext_names);
+            (la2, lt2) = (st.loops_analyzed + la, st.loops_transformed + (if chg then 1 else 0));
+            (cur', st', go') = (nf, mk_st(la2, lt2, st.loads_eliminated + el, st.phis_added + ph, 0), chg);
+        };
+        (r.cur, r.st)
+    }
+}
+
+/// Runs FTLC A5 loop-carried sliding-window load reuse across every function in [irs].
+optimize_sliding_window_workspace(irs: [IrFunc], fn_cnt: int, exts: [Utf8String]) -> (
+    [IrFunc],
+    SlidingWindowStats,
+) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = sliding_window_stats_zero();
+        while i < irs.len;
+        (f1, s1) = optimize_sliding_window_fn(irs[i], fn_cnt, exts);
+        (la, lt) = (st.loops_analyzed + s1.loops_analyzed, st.loops_transformed + s1.loops_transformed);
+        (el, ph) = (st.loads_eliminated + s1.loads_eliminated, st.phis_added + s1.phis_added);
+        (out', st') = (
+            out.push(f1),
+            mk_st(la, lt, el, ph, st.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe),
+        );
+    };
+    (r.out, r.st)
+}
