@@ -1,0 +1,475 @@
+//! Pure-Zed (`PortCaps = []`) Perceus Size-Class Slab Allocator Model over Page-Aligned `mmap`/`munmap`
+//! Regions (`zed/lib/rt/slab_mmap_model.zed`).
+//!
+//! Provides exact-size 16-class slab allocation (`16..4096` bytes) over 64 KiB `mmap` slabs, direct
+//! page-aligned `mmap`/`munmap` for large objects (`> 4096` bytes), `O(1)` LIFO freelist reuse with
+//! fail-closed `0xDD` poison-on-free verification, immediate `munmap` reclamation of empty slabs (zero
+//! external fragmentation), Perceus `rc_dup`/`rc_drop`/`rc_is_unique` and `rc_try_reuse` (RC=1 in-place
+//! reuse), and exact live-object accounting.
+
+PortCaps = [];
+
+import rt.slab_mmap_types.{
+    AllocRoute,
+    LARGE_POISON_WINDOW,
+    LIVE_FILL_BYTE,
+    LargeObj,
+    MAGIC_FREED,
+    MAGIC_LIVE,
+    MAX_RC,
+    ObjHandle,
+    ObjKind,
+    POISON_BYTE,
+    SLAB_BYTES,
+    SlabErr,
+    SlabMmapAllocator,
+    SlabPage,
+    SlotMeta,
+    VmaRegion,
+    VmaSpace,
+    all_bytes_eq,
+    class_slot_size,
+    fill_bytes,
+    route_size_class,
+    slab_slot_count,
+    slot_byte_addr,
+    vma_mmap,
+    vma_munmap,
+};
+
+/// Returns the payload byte window length tracked for a large object of [req_bytes].
+local large_window_len(req_bytes: int) -> int = if req_bytes < LARGE_POISON_WINDOW { req_bytes } else {
+    LARGE_POISON_WINDOW
+};
+
+/// Finds an active slab of class [cls] with an available freelist slot or uncarved capacity.
+local find_avail_slab(slabs: [SlabPage], cls: int) -> int {
+    free_hit = loop i {
+        initial .best = -1;
+        while best < 0 && i < slabs.len;
+        s = slabs[i];
+        best' = if s.active && s.cls == cls && s.freelist.len > 0 { i } else { -1 };
+    }.best;
+    if free_hit >= 0 { free_hit } else {
+        loop i {
+            initial .best = -1;
+            while best < 0 && i < slabs.len;
+            s = slabs[i];
+            best' = if s.active && s.cls == cls && s.carved < s.max_slots { i } else { -1 };
+        }.best
+    }
+}
+
+/// Pops the last element from an `int` array, returning `(remaining, popped)`.
+local pop_int(xs: [int]) -> ([int], int) {
+    last = xs.len - 1;
+    (xs.slice(0, last), xs[last])
+}
+
+/// Reuses a LIFO freelist slot from slab [slab_id] after verifying intact `0xDD` poison bytes.
+local reuse_freelist_slot(a: SlabMmapAllocator, slab_id: int, req_bytes: int, kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle),
+)
+    | #err(SlabErr) {
+    s = a.slabs[slab_id];
+    (fl_next, slot_idx) = pop_int(s.freelist);
+    old = s.slots[slot_idx];
+    if old.live || old.magic != MAGIC_FREED || !old.poisoned || !all_bytes_eq(old.payload, POISON_BYTE) {
+        #err(#poisonCorrupted)
+    } else {
+        fresh = old with {
+            magic = MAGIC_LIVE,
+            kind = kind,
+            rc = 1,
+            req_bytes = req_bytes,
+            live = true,
+            poisoned = false,
+            payload = fill_bytes(s.slot_size, LIVE_FILL_BYTE),
+        };
+        s_next = s with {
+            live_count = s.live_count + 1,
+            slots = s.slots.set(slot_idx, fresh),
+            freelist = fl_next,
+        };
+        a_next = a with {
+            slabs = a.slabs.set(slab_id, s_next),
+            live_objects = a.live_objects + 1,
+            live_slab_objects = a.live_slab_objects + 1,
+            total_allocs = a.total_allocs + 1,
+            total_reuses = a.total_reuses + 1,
+        };
+        h = ObjHandle(
+            is_large: false,
+            slab_id:,
+            slot_idx:,
+            large_id: -1,
+            addr: fresh.addr,
+            cls: s.cls,
+            slot_size: s.slot_size,
+        );
+        #ok((a_next, h))
+    }
+}
+
+/// Carves a fresh unallocated slot from slab [slab_id] at its bump watermark.
+local carve_fresh_slot(a: SlabMmapAllocator, slab_id: int, req_bytes: int, kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle),
+)
+    | #err(SlabErr) {
+    s = a.slabs[slab_id];
+    slot_idx = s.carved;
+    addr = slot_byte_addr(s.base, s.cls, slot_idx);
+    meta = SlotMeta(
+        slot_idx:,
+        addr:,
+        magic: MAGIC_LIVE,
+        kind:,
+        rc: 1,
+        req_bytes:,
+        live: true,
+        poisoned: false,
+        payload: fill_bytes(s.slot_size, LIVE_FILL_BYTE),
+    );
+    s_next = s with { carved = s.carved + 1, live_count = s.live_count + 1, slots = s.slots.push(meta) };
+    a_next = a with {
+        slabs = a.slabs.set(slab_id, s_next),
+        live_objects = a.live_objects + 1,
+        live_slab_objects = a.live_slab_objects + 1,
+        total_allocs = a.total_allocs + 1,
+    };
+    h = ObjHandle(
+        is_large: false,
+        slab_id:,
+        slot_idx:,
+        large_id: -1,
+        addr:,
+        cls: s.cls,
+        slot_size: s.slot_size,
+    );
+    #ok((a_next, h))
+}
+
+/// Allocates a slot from an existing active slab [slab_id], preferring verified freelist reuse.
+local alloc_in_slab(a: SlabMmapAllocator, slab_id: int, req_bytes: int, kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle),
+)
+    | #err(SlabErr) {
+    if a.slabs[slab_id].freelist.len > 0 { reuse_freelist_slot(a, slab_id, req_bytes, kind) } else {
+        carve_fresh_slot(a, slab_id, req_bytes, kind)
+    }
+}
+
+/// Allocates an object in slab class [cls], mapping a new 64 KiB slab when needed.
+local alloc_slab_class(a: SlabMmapAllocator, cls: int, req_bytes: int, kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle),
+)
+    | #err(SlabErr) {
+    avail = find_avail_slab(a.slabs, cls);
+    if avail >= 0 { alloc_in_slab(a, avail, req_bytes, kind) } else {
+        match vma_mmap(a.vma, SLAB_BYTES) {
+            #err(e) -> #err(e),
+            #ok((vma_next, reg)) -> {
+                slab_id = a.slabs.len;
+                page = SlabPage(
+                    id: slab_id,
+                    cls:,
+                    slot_size: class_slot_size(cls),
+                    max_slots: slab_slot_count(cls),
+                    vma_id: reg.id,
+                    base: reg.base,
+                    carved: 0,
+                    live_count: 0,
+                    active: true,
+                    slots: [],
+                    freelist: [],
+                );
+                a1 = a with { vma = vma_next, slabs = a.slabs.push(page) };
+                alloc_in_slab(a1, slab_id, req_bytes, kind)
+            },
+        }
+    }
+}
+
+/// Allocates a large object directly via page-aligned `mmap`.
+local alloc_large(a: SlabMmapAllocator, mapped_len: int, req_bytes: int, kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle),
+)
+    | #err(SlabErr) {
+    match vma_mmap(a.vma, mapped_len) {
+        #err(e) -> #err(e),
+        #ok((vma_next, reg)) -> {
+            large_id = a.large_objs.len;
+            obj = LargeObj(
+                id: large_id,
+                vma_id: reg.id,
+                base: reg.base,
+                mapped_len:,
+                req_bytes:,
+                magic: MAGIC_LIVE,
+                kind:,
+                rc: 1,
+                live: true,
+                poisoned: false,
+                payload: fill_bytes(large_window_len(req_bytes), LIVE_FILL_BYTE),
+            );
+            a_next = a with {
+                vma = vma_next,
+                large_objs = a.large_objs.push(obj),
+                live_objects = a.live_objects + 1,
+                live_large_objects = a.live_large_objects + 1,
+                total_allocs = a.total_allocs + 1,
+            };
+            h = ObjHandle(
+                is_large: true,
+                slab_id: -1,
+                slot_idx: -1,
+                large_id:,
+                addr: reg.base,
+                cls: -1,
+                slot_size: mapped_len,
+            );
+            #ok((a_next, h))
+        },
+    }
+}
+
+/// Allocates a Perceus object of [req_bytes] and [kind] via exact-size slab or direct `mmap`.
+alloc_obj(a: SlabMmapAllocator, req_bytes: int, kind: ObjKind) -> #ok((SlabMmapAllocator, ObjHandle))
+    | #err(SlabErr) {
+    match route_size_class(req_bytes) {
+        #err(e) -> #err(e),
+        #ok(#slabClass(cls)) -> alloc_slab_class(a, cls, req_bytes, kind),
+        #ok(#directMmap(mapped_len)) -> alloc_large(a, mapped_len, req_bytes, kind),
+    }
+}
+
+/// Reads payload byte at offset [off] from a live object [h], failing closed on UAF.
+read_payload_byte(a: SlabMmapAllocator, h: ObjHandle, off: int) -> #ok(int) | #err(SlabErr) {
+    if h.is_large {
+        if h.large_id < 0 || h.large_id >= a.large_objs.len { #err(#invalidHandle) } else {
+            obj = a.large_objs[h.large_id];
+            if !obj.live || obj.magic != MAGIC_LIVE { #err(#useAfterFree) } else if off < 0
+                || off >= obj.payload.len { #err(#invalidOffset) } else { #ok(obj.payload[off]) }
+        }
+    } else if h.slab_id < 0 || h.slab_id >= a.slabs.len { #err(#invalidHandle) } else {
+        s = a.slabs[h.slab_id];
+        if h.slot_idx < 0 || h.slot_idx >= s.slots.len { #err(#invalidHandle) } else {
+            slot = s.slots[h.slot_idx];
+            if !s.active || !slot.live || slot.magic != MAGIC_LIVE { #err(#useAfterFree) } else if off < 0
+                || off >= slot.payload.len { #err(#invalidOffset) } else { #ok(slot.payload[off]) }
+        }
+    }
+}
+
+/// Writes byte [byte_val] (`0..255`) at offset [off] of a live object [h], failing closed on UAF.
+write_payload_byte(a: SlabMmapAllocator, h: ObjHandle, off: int, byte_val: int) -> #ok(SlabMmapAllocator)
+    | #err(SlabErr) {
+    b = bitAnd(byte_val, 255);
+    if h.is_large {
+        if h.large_id < 0 || h.large_id >= a.large_objs.len { #err(#invalidHandle) } else {
+            obj = a.large_objs[h.large_id];
+            if !obj.live || obj.magic != MAGIC_LIVE { #err(#useAfterFree) } else if off < 0
+                || off >= obj.payload.len { #err(#invalidOffset) } else {
+                obj1 = obj with { payload = obj.payload.set(off, b) };
+                #ok(a with { large_objs = a.large_objs.set(h.large_id, obj1) })
+            }
+        }
+    } else if h.slab_id < 0 || h.slab_id >= a.slabs.len { #err(#invalidHandle) } else {
+        s = a.slabs[h.slab_id];
+        if h.slot_idx < 0 || h.slot_idx >= s.slots.len { #err(#invalidHandle) } else {
+            slot = s.slots[h.slot_idx];
+            if !s.active || !slot.live || slot.magic != MAGIC_LIVE { #err(#useAfterFree) } else if off < 0
+                || off >= slot.payload.len { #err(#invalidOffset) } else {
+                slot1 = slot with { payload = slot.payload.set(off, b) };
+                s1 = s with { slots = s.slots.set(h.slot_idx, slot1) };
+                #ok(a with { slabs = a.slabs.set(h.slab_id, s1) })
+            }
+        }
+    }
+}
+
+/// Increments the Perceus reference count of live handle [h], rejecting overflow and UAF.
+rc_dup(a: SlabMmapAllocator, h: ObjHandle) -> #ok(SlabMmapAllocator) | #err(SlabErr) {
+    if h.is_large {
+        if h.large_id < 0 || h.large_id >= a.large_objs.len { #err(#invalidHandle) } else {
+            obj = a.large_objs[h.large_id];
+            if !obj.live || obj.magic != MAGIC_LIVE { #err(#useAfterFree) } else if obj.rc >= MAX_RC {
+                #err(#rcOverflow)
+            } else { #ok(a with { large_objs = a.large_objs.set(h.large_id, obj with { rc = obj.rc + 1 }) }) }
+        }
+    } else if h.slab_id < 0 || h.slab_id >= a.slabs.len { #err(#invalidHandle) } else {
+        s = a.slabs[h.slab_id];
+        if h.slot_idx < 0 || h.slot_idx >= s.slots.len { #err(#invalidHandle) } else {
+            slot = s.slots[h.slot_idx];
+            if !s.active || !slot.live || slot.magic != MAGIC_LIVE { #err(#useAfterFree) } else if slot.rc
+                >= MAX_RC { #err(#rcOverflow) } else {
+                s1 = s with { slots = s.slots.set(h.slot_idx, slot with { rc = slot.rc + 1 }) };
+                #ok(a with { slabs = a.slabs.set(h.slab_id, s1) })
+            }
+        }
+    }
+}
+
+/// Returns `true` iff live handle [h] has unique Perceus ownership (`rc == 1`).
+rc_is_unique(a: SlabMmapAllocator, h: ObjHandle) -> #ok(bool) | #err(SlabErr) {
+    if h.is_large {
+        if h.large_id < 0 || h.large_id >= a.large_objs.len { #err(#invalidHandle) } else {
+            obj = a.large_objs[h.large_id];
+            if !obj.live || obj.magic != MAGIC_LIVE { #err(#useAfterFree) } else { #ok(obj.rc == 1) }
+        }
+    } else if h.slab_id < 0 || h.slab_id >= a.slabs.len { #err(#invalidHandle) } else {
+        s = a.slabs[h.slab_id];
+        if h.slot_idx < 0 || h.slot_idx >= s.slots.len { #err(#invalidHandle) } else {
+            slot = s.slots[h.slot_idx];
+            if !s.active || !slot.live || slot.magic != MAGIC_LIVE { #err(#useAfterFree) } else {
+                #ok(slot.rc == 1)
+            }
+        }
+    }
+}
+
+/// Drops one reference on a large direct-`mmap` object, poisoning with `0xDD` and `munmap`-ing at 0.
+local rc_drop_large(a: SlabMmapAllocator, large_id: int) -> #ok((SlabMmapAllocator, bool)) | #err(SlabErr) {
+    if large_id < 0 || large_id >= a.large_objs.len { #err(#invalidHandle) } else {
+        obj = a.large_objs[large_id];
+        if !obj.live || obj.magic != MAGIC_LIVE { #err(#doubleFree) } else if obj.rc > 1 {
+            #ok((a with { large_objs = a.large_objs.set(large_id, obj with { rc = obj.rc - 1 }) }, false))
+        } else {
+            match vma_munmap(a.vma, obj.vma_id) {
+                #err(e) -> #err(e),
+                #ok(vma_next) -> {
+                    freed = obj with {
+                        magic = MAGIC_FREED,
+                        rc = 0,
+                        live = false,
+                        poisoned = true,
+                        payload = fill_bytes(obj.payload.len, POISON_BYTE),
+                    };
+                    a1 = a with {
+                        vma = vma_next,
+                        large_objs = a.large_objs.set(large_id, freed),
+                        live_objects = a.live_objects - 1,
+                        live_large_objects = a.live_large_objects - 1,
+                        total_frees = a.total_frees + 1,
+                    };
+                    #ok((a1, true))
+                },
+            }
+        }
+    }
+}
+
+/// Drops one reference on a slab slot, poisoning with `0xDD` and `munmap`-ing the slab if empty.
+local rc_drop_slab(a: SlabMmapAllocator, slab_id: int, slot_idx: int) -> #ok((SlabMmapAllocator, bool))
+    | #err(SlabErr) {
+    if slab_id < 0 || slab_id >= a.slabs.len { #err(#invalidHandle) } else {
+        s = a.slabs[slab_id];
+        if slot_idx < 0 || slot_idx >= s.slots.len { #err(#invalidHandle) } else {
+            slot = s.slots[slot_idx];
+            if !s.active || !slot.live || slot.magic != MAGIC_LIVE { #err(#doubleFree) } else if slot.rc > 1 {
+                s1 = s with { slots = s.slots.set(slot_idx, slot with { rc = slot.rc - 1 }) };
+                #ok((a with { slabs = a.slabs.set(slab_id, s1) }, false))
+            } else {
+                freed = slot with {
+                    magic = MAGIC_FREED,
+                    rc = 0,
+                    live = false,
+                    poisoned = true,
+                    payload = fill_bytes(slot.payload.len, POISON_BYTE),
+                };
+                new_live = s.live_count - 1;
+                s1 = s with {
+                    live_count = new_live,
+                    slots = s.slots.set(slot_idx, freed),
+                    freelist = s.freelist.push(slot_idx),
+                };
+                if new_live == 0 {
+                    match vma_munmap(a.vma, s.vma_id) {
+                        #err(e) -> #err(e),
+                        #ok(vma_next) -> {
+                            a1 = a with {
+                                vma = vma_next,
+                                slabs = a.slabs.set(slab_id, s1 with { active = false }),
+                                live_objects = a.live_objects - 1,
+                                live_slab_objects = a.live_slab_objects - 1,
+                                total_frees = a.total_frees + 1,
+                            };
+                            #ok((a1, true))
+                        },
+                    }
+                } else {
+                    a1 = a with {
+                        slabs = a.slabs.set(slab_id, s1),
+                        live_objects = a.live_objects - 1,
+                        live_slab_objects = a.live_slab_objects - 1,
+                        total_frees = a.total_frees + 1,
+                    };
+                    #ok((a1, true))
+                }
+            }
+        }
+    }
+}
+
+/// Decrements Perceus RC of [h]; on `rc == 1`, frees with `0xDD` poison and reclaims empty slabs. Returns
+/// `#ok((updated_allocator, was_freed))` or `#err(SlabErr)`.
+rc_drop(a: SlabMmapAllocator, h: ObjHandle) -> #ok((SlabMmapAllocator, bool)) | #err(SlabErr) {
+    if h.is_large { rc_drop_large(a, h.large_id) } else { rc_drop_slab(a, h.slab_id, h.slot_idx) }
+}
+
+/// Drops [h] and allocates a fresh object of [new_req_bytes] and [new_kind].
+local drop_and_alloc(a: SlabMmapAllocator, h: ObjHandle, new_req_bytes: int, new_kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle, bool),
+)
+    | #err(SlabErr) {
+    match rc_drop(a, h) {
+        #err(e) -> #err(e),
+        #ok((a1, _)) -> match alloc_obj(a1, new_req_bytes, new_kind) {
+            #err(e) -> #err(e),
+            #ok((a2, h2)) -> #ok((a2, h2, false)),
+        },
+    }
+}
+
+/// Perceus FIP (`rc == 1`) in-place reuse: reuses [h] in-place if uniquely owned and routed to the same size
+/// class (or same large `mmap` span), otherwise drops [h] and allocates a fresh object. Returns
+/// `#ok((updated_allocator, result_handle, reused_in_place))` or `#err(SlabErr)`.
+rc_try_reuse(a: SlabMmapAllocator, h: ObjHandle, new_req_bytes: int, new_kind: ObjKind) -> #ok(
+    (SlabMmapAllocator, ObjHandle, bool),
+)
+    | #err(SlabErr) {
+    match route_size_class(new_req_bytes) {
+        #err(e) -> #err(e),
+        #ok(#slabClass(new_cls)) -> match rc_is_unique(a, h) {
+            #err(e) -> #err(e),
+            #ok(true) -> if !h.is_large && h.cls == new_cls {
+                s = a.slabs[h.slab_id];
+                reused = s.slots[h.slot_idx] with {
+                    kind = new_kind,
+                    req_bytes = new_req_bytes,
+                    payload = fill_bytes(s.slot_size, LIVE_FILL_BYTE),
+                };
+                s1 = s with { slots = s.slots.set(h.slot_idx, reused) };
+                a1 = a with { slabs = a.slabs.set(h.slab_id, s1), total_fip_reuses = a.total_fip_reuses + 1 };
+                #ok((a1, h, true))
+            } else { drop_and_alloc(a, h, new_req_bytes, new_kind) },
+            #ok(false) -> drop_and_alloc(a, h, new_req_bytes, new_kind),
+        },
+        #ok(#directMmap(new_len)) -> match rc_is_unique(a, h) {
+            #err(e) -> #err(e),
+            #ok(true) -> if h.is_large && h.slot_size == new_len {
+                reused = a.large_objs[h.large_id] with {
+                    kind = new_kind,
+                    req_bytes = new_req_bytes,
+                    payload = fill_bytes(large_window_len(new_req_bytes), LIVE_FILL_BYTE),
+                };
+                a1 = a with {
+                    large_objs = a.large_objs.set(h.large_id, reused),
+                    total_fip_reuses = a.total_fip_reuses + 1,
+                };
+                #ok((a1, h, true))
+            } else { drop_and_alloc(a, h, new_req_bytes, new_kind) },
+            #ok(false) -> drop_and_alloc(a, h, new_req_bytes, new_kind),
+        },
+    }
+}
