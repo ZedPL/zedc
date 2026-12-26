@@ -1,0 +1,317 @@
+//! Loop body-local type hinting and zero-initialized placeholder construction for dot-exposed and
+//! post-loop-referenced loop body locals (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed};
+import syntax.ast.gen.{primed_base_of};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_box.{
+    lookup_struct_layout,
+    make_scalar_struct_agg,
+    s1_struct_is_scalarized,
+    val_type_of,
+};
+import stage1_driver.lower_expr_fast_ext.{is_clean_tuple_slot};
+import stage1_driver.lower_frames.{AggVal, LowerRo, LowerVal};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_is_tagged};
+
+/// Maximum recursion depth for loop body-local static type hint inference.
+local BODY_TY_HINT_MAX_DEPTH = 6;
+
+local stmt_has_loop_act(
+    arena: AstArena,
+    it: StringInterner,
+    sid: StmtId,
+    lvs: Set(Utf8String),
+) -> bool = match arena_stmt(arena, sid) {
+    #break -> true,
+    #bind(sb) -> loop j {
+        initial .hit = false;
+        while j < sb.targets.len && !hit;
+        hit' = match sb.targets[j] {
+            #name(sym) -> match primed_base_of(interner_resolve_or_empty(it, sym)) {
+                #none -> false,
+                base -> lvs.contains(base),
+            },
+            _ -> false,
+        };
+    }.hit,
+    _ -> false,
+};
+
+/// Returns `true` iff trailing loop expression [root] is a statement-like body tail (effect-only `#void`
+/// control flow, `#break`, or primed update to [loop_vars]) rather than a post-loop value expression.
+is_loop_body_stmt_tail(arena: AstArena, it: StringInterner, root: ExprId, loop_vars: [Utf8String]) -> bool {
+    lv_set = loop k {
+        initial .s: Set(Utf8String) = Set();
+        while k < loop_vars.len;
+        s' = s.insert(loop_vars[k]);
+    }.s;
+    st = loop {
+        initial .stk: [ExprId] = [root];
+        initial .all_void = true;
+        initial .has_act = false;
+        while stk.len > 0 && !has_act;
+        (rest, cur) = match stk.pop() { pair -> pair };
+        (stk', all_void', has_act') = match arena_expr(arena, cur) {
+            #annotated(an) -> (rest.push(an.expr), all_void, has_act),
+            #if(ief) -> match ief.else_branch {
+                #none -> (rest, all_void, true),
+                eb -> (rest.push(ief.then_branch).push(eb), all_void, has_act),
+            },
+            #match(em) -> if em.arms.len == 0 { (rest, false, has_act) } else {
+                (
+                    loop k {
+                        initial .s = rest;
+                        while k < em.arms.len;
+                        s' = s.push(em.arms[k].body);
+                    }.s,
+                    all_void,
+                    has_act,
+                )
+            },
+            #block(blk) -> {
+                sc = loop i {
+                    initial .exp = false;
+                    initial .act = has_act;
+                    while i < blk.stmts.len;
+                    sid = gi(blk.stmts, i, -1);
+                    (exp', act') = (
+                        exp || arena_is_stmt_exposed(arena, sid),
+                        act || stmt_has_loop_act(arena, it, sid, lv_set),
+                    );
+                };
+                match blk.tail {
+                    #none -> (rest, all_void && !sc.exp, sc.act),
+                    te -> (rest.push(te), all_void, sc.act),
+                }
+            },
+            _ -> (rest, false, has_act),
+        };
+    };
+    st.all_void || st.has_act
+}
+
+local lookup_field_ty_hint(ro: LowerRo, rty: S1Type, fnm: Utf8String) -> S1Type {
+    me = ro.mod_env;
+    match s1_expand_alias(me.aliases, rty) {
+        #struct(sn) -> match me.struct_by_name.get(sn) {
+            #notFound -> #any,
+            si -> if si >= 0 && si < me.structs.len {
+                sl = me.structs[si];
+                match sl.field_index.get(fnm) {
+                    #notFound -> #any,
+                    fp -> if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #any,
+                }
+            } else { #any },
+        },
+        #record(fns, fts) -> loop j {
+            initial .rt: S1Type = #any;
+            while j < fns.len && rt is #any;
+            if fns[j] == fnm && j < fts.len {
+                rt' = fts[j];
+            };
+        }.rt,
+        _ -> #any,
+    }
+}
+
+local infer_expr_ty_hint(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    ltys: Map(Utf8String, S1Type),
+    eid: ExprId,
+    d: int,
+) -> S1Type = if d <= 0 { #any } else {
+    me = ro.mod_env;
+    match arena_expr(ro.arena, eid) {
+        #int(_) -> #int,
+        #float(_) -> #f64,
+        #bool(_) -> #bool,
+        (#string(_) | #stringInterp(_)) -> #str,
+        #annotated(an) -> infer_expr_ty_hint(ro, env, ltys, an.expr, d - 1),
+        #with(ew) -> infer_expr_ty_hint(ro, env, ltys, ew.base, d - 1),
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(ro.it, sym);
+            match ltys.get(nm) {
+                #notFound -> match env.get(nm) { #notFound -> #any, lv -> val_type_of(lv) },
+                t -> t,
+            }
+        },
+        #call(ec) -> match arena_expr(ro.arena, ec.callee) {
+            #name(csym) -> {
+                cnm = interner_resolve_or_empty(ro.it, csym);
+                match me.struct_canon.get(cnm) {
+                    #notFound -> match me.fn_by_name.get(cnm) {
+                        #notFound -> #any,
+                        fi -> if fi >= 0 && fi < me.fns.len && me.fns[fi].arity == ec.args.len {
+                            me.fns[fi].ret_type
+                        } else { #any },
+                    },
+                    sn -> #struct(sn),
+                }
+            },
+            _ -> #any,
+        },
+        #tuple(es) -> #tuple(for k in 0..<es.len { infer_expr_ty_hint(ro, env, ltys, gi(es, k, -1), d - 1) }),
+        #array(es) -> #array(
+            if es.len > 0 then infer_expr_ty_hint(ro, env, ltys, gi(es, 0, -1), d - 1) else #any,
+        ),
+        #field(ef) -> lookup_field_ty_hint(
+            ro,
+            infer_expr_ty_hint(ro, env, ltys, ef.receiver, d - 1),
+            interner_resolve_or_empty(ro.it, ef.field),
+        ),
+        #binary(b) -> match b.op {
+            (#eq | #ne | #lt | #le | #gt | #ge | #and | #or) -> #bool,
+            (#add | #sub | #mul) -> {
+                lt = infer_expr_ty_hint(ro, env, ltys, b.lhs, d - 1);
+                if lt is #int || lt is #f64 then lt else #any
+            },
+            _ -> #any,
+        },
+        _ -> #any,
+    }
+};
+
+/// Infers static `S1Type` hints for loop body `#bind` locals to size dot-exposed body-local placeholders.
+infer_loop_body_local_tys(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    names: [Utf8String],
+    init_vals: [LowerVal],
+    stmts: [StmtId],
+) -> Map(Utf8String, S1Type) {
+    lt0 = loop k {
+        initial .m: Map(Utf8String, S1Type) = Map();
+        while k < names.len && k < init_vals.len;
+        m' = m.set(names[k], val_type_of(init_vals[k]));
+    }.m;
+    loop i {
+        initial .lt = lt0;
+        while i < stmts.len;
+        lt' = match arena_stmt(ro.arena, gi(stmts, i, -1)) {
+            #bind(sb) -> {
+                rty = match sb.ty {
+                    #none -> infer_expr_ty_hint(ro, env, lt, sb.value, BODY_TY_HINT_MAX_DEPTH),
+                    tid -> match resolve_s1_type(
+                        ro.arena,
+                        ro.it,
+                        ro.mod_env.struct_canon,
+                        ro.mod_env.aliases,
+                        ro.mod_env.alias_canon,
+                        tid,
+                    ) {
+                        #unknownType(_) -> infer_expr_ty_hint(ro, env, lt, sb.value, BODY_TY_HINT_MAX_DEPTH),
+                        t -> t,
+                    },
+                };
+                if sb.targets.len == 1 {
+                    match sb.targets[0] {
+                        #name(sym) -> {
+                            nm = interner_resolve_or_empty(ro.it, sym);
+                            if primed_base_of(nm) is #none then lt.set(nm, rty) else lt
+                        },
+                        _ -> lt,
+                    }
+                } else {
+                    ts: [S1Type] = match s1_expand_alias(ro.mod_env.aliases, rty) {
+                        #tuple(xs) -> xs,
+                        _ -> [],
+                    };
+                    loop j {
+                        initial .m = lt;
+                        while j < sb.targets.len;
+                        et = if j < ts.len then ts[j] else #any;
+                        m' = match sb.targets[j] {
+                            #name(sym) -> {
+                                nm = interner_resolve_or_empty(ro.it, sym);
+                                if primed_base_of(nm) is #none then m.set(nm, et) else m
+                            },
+                            _ -> m,
+                        };
+                    }.m
+                }
+            },
+            _ -> lt,
+        };
+    }.lt
+}
+
+/// Allocates a zero-initialized loop-state placeholder matching the slot arity and representation of [ty].
+mk_body_local_placeholder(ro: LowerRo, cb: IrBuilder, ty: S1Type) -> (IrBuilder, LowerVal) {
+    (me, te) = (ro.mod_env, s1_expand_alias(ro.mod_env.aliases, ty));
+    if s1_type_is_tagged(ty) {
+        (b1, z0) = irb_const_i64(cb, 0);
+        (b2, z1) = irb_const_i64(b1, 0);
+        (b2, #tagged(z0, z1, ty))
+    } else {
+        match te {
+            #f64 -> {
+                (b1, zv) = irb_const_f64(cb, 0);
+                (b1, #val(zv, #f64))
+            },
+            (#int | #bool | #str | #bytes | #rat | #map(_, _) | #set(_) | #iset | #zset) -> {
+                (b1, zv) = irb_const_i64(cb, 0);
+                (b1, #val(zv, te))
+            },
+            #array(et) -> {
+                (b1, zv) = irb_const_i64(cb, 0);
+                (b1, #arr(zv, et, -1))
+            },
+            #struct(sn) -> {
+                sl = lookup_struct_layout(me, sn);
+                if sl.fields.len > 0 && s1_struct_is_scalarized(sl) {
+                    zs = loop j {
+                        initial .b = cb;
+                        initial .slts: [int] = [];
+                        while j < sl.fields.len;
+                        (bn, z) = irb_const_i64(b, 0);
+                        (b', slts') = (bn, slts.push(z));
+                    };
+                    (zs.b, #agg(make_scalar_struct_agg(sl, zs.slts)))
+                } else {
+                    (b1, zv) = irb_const_i64(cb, 0);
+                    (b1, if sl.fields.len > 0 then #boxed(zv, #struct(sn)) else #val(zv, #any))
+                }
+            },
+            #tuple(ts) -> {
+                can_sc = ts.len == 1 && (ts[0] is #int || ts[0] is #bool)
+                    || ts.len == 2 && is_clean_tuple_slot(me, ts[0]) && is_clean_tuple_slot(me, ts[1]);
+                if can_sc {
+                    zs = loop j {
+                        initial .b = cb;
+                        initial .slts: [int] = [];
+                        initial .sns: [Utf8String] = [];
+                        while j < ts.len;
+                        (bn, z) = irb_const_i64(b, 0);
+                        (b', slts', sns') = (bn, slts.push(z), sns.push(""));
+                    };
+                    ag = AggVal(
+                        fields: Map(),
+                        field_types: Map(),
+                        slot_names: zs.sns,
+                        slots: zs.slts,
+                        slot_types: ts,
+                        ty: #tuple(ts),
+                    );
+                    (zs.b, #agg(ag))
+                } else {
+                    (b1, zv) = irb_const_i64(cb, 0);
+                    (b1, if ts.len > 0 then #boxed(zv, #tuple(ts)) else #val(zv, #unit))
+                }
+            },
+            _ -> {
+                (b1, zv) = irb_const_i64(cb, 0);
+                (b1, #val(zv, #any))
+            },
+        }
+    }
+}
