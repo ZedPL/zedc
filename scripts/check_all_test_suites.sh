@@ -7,11 +7,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-COMPILER=""
+COMPILER="${ZEDC:-}"
 RT_SHIM_OBJ=""
 MAIN_SHIM_OBJ=""
 TIMEOUT_SECS="60"
 LIMIT_COUNT="0"
+SHARD_SPEC=""
+SHARD_INDEX="0"
+SHARD_TOTAL="0"
 MODE_LIST_COUNTS=0
 MODE_MANIFEST=0
 MODE_CHECK_ONLY=0
@@ -60,17 +63,20 @@ Usage: scripts/check_all_test_suites.sh [OPTIONS]
 Fail-closed full test-suite discovery, Q1 manifest accounting, check, and native
 compile+link+run runner (CLAUDE_AUDIT.md B2, B6, B11, B12, B13, Z3; CODEX_AUDIT.md Q1, Q2).
 
-Discovers EVERY test file via pattern matching under:
+Discovers 100% of pure-Zed test files via pattern matching across ALL of zed/:
   - zed/tests/ (all subdirectories, including *_test*.zed, port_rust_suites/, reject/)
   - zed/selfhost/**/tests/ (+ package-level *_test.zed / *_tests.zed / tests.zed)
   - zed/backend/**/tests/ (+ package-level *_test.zed / *_tests.zed / tests.zed)
   - zed/lib/**/tests/ (+ package-level *_test.zed / *_tests.zed / tests.zed)
   - zed/corpus/examples/ (or zed/corpus/ when examples live directly under zed/corpus/)
+  - extended: ALL remaining */tests/*.zed, *_test*.zed, and tests.zed across zed/
+    (zed/apps, zed/bootstrap, zed/examples, zed/prelude, zed/tooling, and extra *_test_*.zed)
 
 Fails closed if ANY expected suite root or discovered test directory is missing
-or contains 0 .zed files, if any /reject/ fixture lacks an expected diagnostic
-marker, if any skip-manifest entry omits an explicit owner or reason, or if a
-test run executes 0 tests.
+or contains 0 .zed files, if ANY *_test*.zed / */tests/*.zed file under zed/ is
+undiscovered, if any /reject/ fixture lacks an expected diagnostic marker, if any
+skip-manifest entry omits an explicit owner or reason, or if a test run or shard
+executes 0 tests.
 
 Options:
   --list-counts                    Print exact .zed file counts per suite directory
@@ -94,13 +100,19 @@ Options:
   --suite <list>                   Comma-separated filter for --manifest/--check-only/
                                    --run-tests/--run-rtg:
                                    all (default), tests, selfhost, backend, lib, corpus,
-                                   selfhost-rtg, backend-rtg, lib-tests, lib-rtg, rtg
+                                   extended, apps, bootstrap, examples, prelude, tooling,
+                                   selfhost-rtg, backend-rtg, lib-tests, lib-rtg,
+                                   extended-rtg, rtg
+  --shard <K/N>                    Run deterministic contiguous shard K of N (1 <= K <= N)
+                                   over canonically sorted discovered files (fails closed if
+                                   invalid or if shard selects 0 files)
   --limit <N>                      Cap queued files to N for a bounded smoke subset (explicitly
                                    labeled smoke-subset; remaining files accounted as deferred)
   --file <path>                    Explicit test file(s) for --manifest/--check-only/
                                    --run-tests/--run-rtg (repeatable)
-  --compiler <path>                Explicit compiler binary path (REQUIRED for --check-only /
-                                   --run-tests / --run-rtg; never defaults to /tmp/stage2_latest)
+  --compiler <path>                Explicit compiler binary path (or set ZEDC=<path>; REQUIRED
+                                   for --check-only / --run-tests / --run-rtg; never defaults
+                                   to /tmp/stage2_latest)
   --target <id>                    Target triple for emit-obj and link flags (e.g. x86_64-linux,
                                    aarch64-linux, riscv64-linux, x86_64-macos, x86_64-windows)
   --runner <cmd>                   Optional runner command (e.g. "qemu-riscv64 -L ...") used to
@@ -163,7 +175,7 @@ require_timeout_tool() {
 
 require_explicit_compiler() {
   local mode="$1"
-  [ -n "$COMPILER" ] || die "--compiler <path> is required for ${mode} (refusing to default to /tmp/stage2_latest)"
+  [ -n "$COMPILER" ] || die "--compiler <path> (or ZEDC=<path>) is required for ${mode} (refusing to default to /tmp/stage2_latest)"
   if [ -e "$CALLER_PWD/$COMPILER" ] && [[ "$COMPILER" != /* ]]; then
     COMPILER="$CALLER_PWD/$COMPILER"
   elif [ -e "$REPO_ROOT/$COMPILER" ] && [[ "$COMPILER" != /* ]]; then
@@ -180,6 +192,21 @@ validate_positive_int() {
   if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
     die "${flag} must be a positive integer, got: ${val}"
   fi
+}
+
+validate_shard_spec() {
+  local spec="$1"
+  if ! [[ "$spec" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+    die "--shard must be K/N with positive integers 1 <= K <= N, got: ${spec}"
+  fi
+  local k="${BASH_REMATCH[1]}"
+  local n="${BASH_REMATCH[2]}"
+  if [ "$k" -lt 1 ] || [ "$k" -gt "$n" ]; then
+    die "--shard index K must satisfy 1 <= K <= N, got: ${spec}"
+  fi
+  SHARD_SPEC="${k}/${n}"
+  SHARD_INDEX="$k"
+  SHARD_TOTAL="$n"
 }
 
 # B6: Exact whole-line output assertion using `grep -Fx` instead of substring `grep -q`.
@@ -256,6 +283,44 @@ discover_suite_files() {
         [ -d "$corpus_root" ] || die "expected corpus root missing: $corpus_root"
         find "$corpus_root" -type f -name '*.zed' | LC_ALL=C sort
         ;;
+      apps|bootstrap|examples|prelude|tooling|verify)
+        [ -d "zed/${suite}" ] || die "expected suite root missing: zed/${suite}"
+        find "zed/${suite}" -type f \
+          \( -path '*/tests/*.zed' -o -name '*_test*.zed' -o -name 'tests.zed' \) \
+          | LC_ALL=C sort -u
+        ;;
+      extended)
+        [ -d "zed" ] || die "expected root missing: zed"
+        python3 - "$corpus_root" <<'PYEXT'
+import os, re, sys
+corpus_root = sys.argv[1].rstrip("/")
+core_seen = set()
+ext_files = []
+test_name_re = re.compile(r'(?:_test[^/]*\.zed$|^tests\.zed$)')
+for dp, _dn, fn in os.walk("zed"):
+    for f in fn:
+        if not f.endswith(".zed"):
+            continue
+        p = os.path.join(dp, f).replace(os.sep, "/")
+        parts = p.split("/")
+        if len(parts) < 2:
+            continue
+        top = parts[1]
+        in_core = False
+        if top == "tests" or p.startswith(corpus_root + "/"):
+            in_core = True
+        elif top in ("selfhost", "backend", "lib"):
+            if (len(parts) >= 4 and parts[-2] == "tests") or f.endswith("_test.zed") or f.endswith("_tests.zed") or f == "tests.zed":
+                in_core = True
+        if in_core:
+            core_seen.add(p)
+            continue
+        if "/tests/" in p or test_name_re.search(f):
+            ext_files.append(p)
+for p in sorted(set(ext_files) - core_seen):
+    print(p)
+PYEXT
+        ;;
       selfhost-rtg)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
         find zed/selfhost -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
@@ -272,12 +337,18 @@ discover_suite_files() {
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
         find zed/lib -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
+      extended-rtg)
+        [ -d "zed" ] || die "expected suite root missing: zed"
+        find zed -type f -name '*_rtg_tests.zed' \
+          ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*' \
+          | LC_ALL=C sort -u
+        ;;
       rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
         find zed -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       *)
-        die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus, selfhost-rtg, backend-rtg, lib-tests, lib-rtg, rtg)"
+        die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus, extended, apps, bootstrap, examples, prelude, tooling, verify, selfhost-rtg, backend-rtg, lib-tests, lib-rtg, extended-rtg, rtg)"
         ;;
     esac
   )
@@ -299,11 +370,14 @@ collect_target_files() {
   fi
 
   local -a suites=()
+  local -a optional_suites=()
   if [ "$SUITE_FILTER" = "all" ]; then
     if [ "$action" = "run_rtg" ]; then
       suites=(selfhost-rtg backend-rtg lib-tests)
+      optional_suites=(extended-rtg)
     else
       suites=(tests selfhost backend lib corpus)
+      optional_suites=(extended)
     fi
   else
     local -a raw_suites=()
@@ -316,6 +390,7 @@ collect_target_files() {
           selfhost) suites+=(selfhost-rtg) ;;
           backend) suites+=(backend-rtg) ;;
           lib) suites+=(lib-tests) ;;
+          extended) suites+=(extended-rtg) ;;
           *) suites+=("$rs") ;;
         esac
       else
@@ -333,6 +408,15 @@ collect_target_files() {
     [ "$count" -gt 0 ] || die "fail-closed: suite '${s}' discovered 0 files"
     printf '[discover] suite=%s files=%d\n' "$s" "$count"
     awk -v suite="$s" '{ printf "%s\t%s\n", suite, $0 }' "$sub_list" >> "$out_list"
+  done
+  for s in "${optional_suites[@]}"; do
+    local sub_list="$TMP_DIR/suite_${s}.txt"
+    discover_suite_files "$s" > "$sub_list"
+    count="$(wc -l < "$sub_list" | tr -d '[:space:]')"
+    if [ "$count" -gt 0 ]; then
+      printf '[discover] suite=%s files=%d\n' "$s" "$count"
+      awk -v suite="$s" '{ printf "%s\t%s\n", suite, $0 }' "$sub_list" >> "$out_list"
+    fi
   done
 }
 
@@ -432,7 +516,7 @@ run_list_counts() {
     "$suite_total" "$dir_count" "$pkg_tests"
   grand_total=$((grand_total + suite_total))
 
-  echo "=== [5/5] ${corpus_root}/ ==="
+  echo "=== [5/6] ${corpus_root}/ ==="
   suite_total=0
   dir_count=0
   while IFS= read -r d; do
@@ -446,6 +530,65 @@ run_list_counts() {
   printf '  SUBTOTAL %s/: %d files across %d directories\n' "$corpus_root" "$suite_total" "$dir_count"
   grand_total=$((grand_total + suite_total))
 
+  echo "=== [6/6] extended test suites across remaining zed/ roots & *_test*.zed patterns ==="
+  suite_total=0
+  dir_count=0
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    case "$d" in
+      zed/tests|zed/tests/*|zed/selfhost/*|zed/backend/*|zed/lib/*|"$corpus_root"|"$corpus_root"/*)
+        continue
+        ;;
+    esac
+    n="$(require_nonempty_zed_dir "$d" "zed/extended/**/tests")"
+    printf '  %4d  %s\n' "$n" "$d"
+    dir_count=$((dir_count + 1))
+  done < <(find zed -type d -name tests | LC_ALL=C sort)
+  local ext_total
+  ext_total="$(discover_suite_files extended | wc -l | tr -d '[:space:]')"
+  printf '  SUBTOTAL zed/extended/: %d files (%d extra tests/ dirs + extra *_test*.zed / tests.zed)\n' \
+    "$ext_total" "$dir_count"
+  grand_total=$((grand_total + ext_total))
+
+  # Fail-closed 100% test-file discovery completeness check across ALL of zed/.
+  local cov_check
+  cov_check="$(python3 - "$corpus_root" <<'PYCOV'
+import os, re, sys
+corpus_root = sys.argv[1].rstrip("/")
+test_name_re = re.compile(r'(?:_test[^/]*\.zed$|^tests\.zed$)')
+all_pattern = set()
+discovered = set()
+for dp, _dn, fn in os.walk("zed"):
+    for f in fn:
+        if not f.endswith(".zed"):
+            continue
+        p = os.path.join(dp, f).replace(os.sep, "/")
+        parts = p.split("/")
+        top = parts[1] if len(parts) >= 2 else ""
+        is_test_pat = (top == "tests") or ("/tests/" in p) or bool(test_name_re.search(f))
+        if is_test_pat:
+            all_pattern.add(p)
+        in_core = (
+            top == "tests"
+            or p.startswith(corpus_root + "/")
+            or (top in ("selfhost", "backend", "lib") and (
+                (len(parts) >= 4 and parts[-2] == "tests")
+                or f.endswith("_test.zed")
+                or f.endswith("_tests.zed")
+                or f == "tests.zed"
+            ))
+        )
+        in_ext = (not in_core) and ("/tests/" in p or bool(test_name_re.search(f)))
+        if in_core or in_ext:
+            discovered.add(p)
+missed = sorted(all_pattern - discovered)
+if missed:
+    print(f"ERROR: missed {len(missed)} test files: {missed[:10]}", file=sys.stderr)
+    sys.exit(1)
+print(f"DISCOVERY_COVERAGE_CHECK: all_zed_test_pattern_files={len(all_pattern)} discovered_test_files={len(all_pattern - set(missed))} coverage=100%")
+PYCOV
+)"
+  echo "$cov_check"
   echo "================================================================"
   printf 'TOTAL_DISCOVERED_TEST_AND_CORPUS_FILES=%d\n' "$grand_total"
 }
@@ -497,7 +640,9 @@ run_suite_driver() {
     "$MANIFEST_JSON_OUT" \
     "$TARGET_ID" \
     "$RUNNER_CMD" \
-    "$BIN_EXT" <<'PY'
+    "$BIN_EXT" \
+    "$SHARD_INDEX" \
+    "$SHARD_TOTAL" <<'PY'
 import collections
 import concurrent.futures
 import json
@@ -530,12 +675,18 @@ import sys
     target_id,
     runner_cmd_str,
     bin_ext,
-) = sys.argv[1:21]
+    shard_index_str,
+    shard_total_str,
+) = sys.argv[1:23]
 
 jobs = max(1, int(jobs_str))
 timeout_secs = max(1, int(timeout_str))
 strict_run = strict_str == "1"
 limit_count = max(0, int(limit_str))
+shard_index = int(shard_index_str)
+shard_total = int(shard_total_str)
+is_sharded = shard_total > 0
+shard_label = f"{shard_index}/{shard_total}" if is_sharded else ""
 emit_manifest = emit_manifest_str == "1" or bool(manifest_json_out)
 is_native_run_action = action in ("run_tests", "run_rtg")
 runner_parts = shlex.split(runner_cmd_str) if runner_cmd_str.strip() else []
@@ -641,17 +792,26 @@ xfail_manifest = load_xfail_manifest(xfail_manifest_path)
 skip_manifest = load_skip_manifest(skip_manifest_path)
 
 entries = []
+seen_entry_rels = set()
 with open(file_list_path, encoding="utf-8") as fl:
     for raw in fl:
         ln = raw.rstrip("\r\n")
         if not ln:
             continue
         suite_name, path = ln.split("\t", 1)
+        rel_key = norm_rel(path)
+        if rel_key in seen_entry_rels:
+            continue
+        seen_entry_rels.add(rel_key)
         entries.append((suite_name, path))
 
 if not entries:
     print(f"ERROR: fail-closed: 0 files discovered for {action}", file=sys.stderr)
     sys.exit(1)
+
+# Canonical deterministic ordering by repo-relative path so --shard K/N forms an
+# exact, order-independent, disjoint partition across all N shards.
+entries.sort(key=lambda item: norm_rel(item[1]))
 
 marker_re = re.compile(r'^\s*//[! ]?\s*expect-(?:check-error|reject)\s*:\s*(.*)$')
 main_int_re = re.compile(r'(?m)^main\s*\([^)]*\)\s*->\s*int\b')
@@ -668,7 +828,7 @@ def package_for(suite_name, path):
         root = parts[1]
         if root == "corpus":
             return "corpus"
-        if root in ("lib", "backend", "selfhost"):
+        if root in ("lib", "backend", "selfhost", "tooling", "apps", "bootstrap", "prelude", "examples", "verify"):
             if parts[2] == "tests" or parts[2].endswith(".zed"):
                 return root
             return f"{root}/{parts[2]}"
@@ -901,13 +1061,41 @@ if action == "manifest" and (missing_markers or io_errors):
         print(f"FAIL [{c['kind'].upper()}] {c['rel']}: {c['reason']}", file=sys.stderr)
     sys.exit(1)
 
-# Determine execution selection (with optional --limit N smoke subset).
+# Determine execution selection (with optional --shard K/N and --limit N smoke subset).
 is_smoke = limit_count > 0 and action in ("check_only", "run_tests", "run_rtg")
 selected_indices = set()
+shard_indices_set = set()
 if action == "manifest":
+    if is_sharded:
+        eligible_idx = [i for i, c in enumerate(classified) if c["kind"] != "explicit_skip"]
+        m_elig = len(eligible_idx)
+        s_start = ((shard_index - 1) * m_elig) // shard_total
+        s_end = (shard_index * m_elig) // shard_total
+        shard_slice = eligible_idx[s_start:s_end]
+        if not shard_slice:
+            print(
+                f"ERROR: fail-closed (Q2): --shard {shard_label} selected 0 files out of {m_elig} eligible",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        shard_indices_set = set(shard_slice)
+        print(f"[shard] shard={shard_label} selected={len(shard_slice)} eligible={m_elig} discovered={len(classified)}")
     selected_indices = set()
 else:
     eligible_idx = [i for i, c in enumerate(classified) if c["kind"] != "explicit_skip"]
+    if is_sharded:
+        m_elig = len(eligible_idx)
+        s_start = ((shard_index - 1) * m_elig) // shard_total
+        s_end = (shard_index * m_elig) // shard_total
+        eligible_idx = eligible_idx[s_start:s_end]
+        if not eligible_idx:
+            print(
+                f"ERROR: fail-closed (Q2): --shard {shard_label} selected 0 files out of {m_elig} eligible",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        shard_indices_set = set(eligible_idx)
+        print(f"[shard] shard={shard_label} selected={len(eligible_idx)} eligible={m_elig} discovered={len(classified)}")
     if limit_count > 0 and limit_count < len(eligible_idx):
         if is_native_run_action:
             # Prioritize runnable `main() -> int` tests first so bounded smoke runs
@@ -1174,16 +1362,32 @@ for i, c in enumerate(classified):
         bkey = (kind, c["owner"], c["reason"])
         category_buckets.setdefault(bkey, []).append(c["rel"])
 
-    if action in ("check_only", "run_tests", "run_rtg"):
-        if kind == "explicit_skip":
+    if action == "manifest":
+        if is_sharded and kind not in ("explicit_skip", "reject_helper_module") and i not in shard_indices_set:
+            st["deferred"] += 1
+            bkey = (
+                "shard_deferred",
+                "sharded-runner",
+                f"assigned to another shard (active --shard {shard_label})",
+            )
+            category_buckets.setdefault(bkey, []).append(c["rel"])
+    elif action in ("check_only", "run_tests", "run_rtg"):
+        if kind in ("explicit_skip", "reject_helper_module"):
             pass
         elif i not in selected_indices:
             st["deferred"] += 1
-            bkey = (
-                "smoke_limit_deferred",
-                "full-suite-runner",
-                f"omitted by --limit {limit_count} smoke subset; run without --limit for full execution",
-            )
+            if is_sharded and i not in shard_indices_set:
+                bkey = (
+                    "shard_deferred",
+                    "sharded-runner",
+                    f"assigned to another shard (active --shard {shard_label})",
+                )
+            else:
+                bkey = (
+                    "smoke_limit_deferred",
+                    "full-suite-runner",
+                    f"omitted by --limit {limit_count} smoke subset; run without --limit for full execution",
+                )
             category_buckets.setdefault(bkey, []).append(c["rel"])
         else:
             status, _detail = outcomes[i]
@@ -1230,11 +1434,12 @@ totals = {
 mode_label = (
     "manifest-only"
     if action == "manifest"
-    else ("smoke-subset" if is_smoke else "full-run")
+    else ("smoke-subset" if is_smoke else ("sharded" if is_sharded else "full-run"))
 )
+shard_suffix = f" shard={shard_label}" if is_sharded else ""
 
 if emit_manifest:
-    print(f"=== TEST SUITE MANIFEST ({mode_label}; Q1 discovered-vs-executed per package) ===")
+    print(f"=== TEST SUITE MANIFEST ({mode_label}{shard_suffix}; Q1 discovered-vs-executed per package) ===")
     print(
         f"  {'PACKAGE':<34s} {'SUITE':<10s} {'DISC':>5s} {'RUNN':>5s} "
         f"{'XFAIL':>5s} {'CHKO':>5s} {'SKIP':>5s} {'DEFR':>5s} {'EXEC':>5s} {'DECLS':>6s}"
@@ -1262,7 +1467,7 @@ if emit_manifest:
         f"discovered={totals['discovered']} runnable_main={totals['runnable_main']} "
         f"compile_fail={totals['compile_fail']} checked_only={totals['checked_only']} "
         f"skipped={totals['skipped']} deferred={totals['deferred']} "
-        f"executed={totals['executed']} test_decls={totals['test_decls']}"
+        f"executed={totals['executed']} test_decls={totals['test_decls']}{shard_suffix}"
     )
 
 if manifest_json_out:
@@ -1270,6 +1475,7 @@ if manifest_json_out:
         "schema": "zed.test_suite_manifest.v1",
         "mode": mode_label,
         "action": action,
+        "shard": {"index": shard_index, "total": shard_total, "selected_files": [classified[i]["rel"] for i in sorted(shard_indices_set)]} if is_sharded else None,
         "totals": totals,
         "packages": list(pkg_stats.values()),
         "explicit_skips": skipped_records,
@@ -1315,7 +1521,7 @@ if action == "check_only":
         f"unexpected_pass={status_counts['UNEXPECTED_PASS']} "
         f"wrong_error={status_counts['WRONG_ERROR']} "
         f"missing_marker={status_counts['MISSING_REJECT_MARKER']} "
-        f"timed_out={status_counts['TIMEOUT']}"
+        f"timed_out={status_counts['TIMEOUT']}{shard_suffix}"
     )
     if checked_total <= 0 and not failures:
         print("ERROR: fail-closed (Q2): --check-only verified 0 files", file=sys.stderr)
@@ -1336,7 +1542,7 @@ else:
         f"passed={status_counts['PASS']} checked_only={status_counts['CHECKED_ONLY']} "
         f"expected_fail={status_counts['EXPECTED_FAIL']} skipped={totals['skipped']} "
         f"deferred={totals['deferred']} failed={failed_non_timeout} "
-        f"timed_out={status_counts['TIMEOUT']}"
+        f"timed_out={status_counts['TIMEOUT']}{shard_suffix}"
     )
     # Fail-closed Q2 non-zero executed count enforcement.
     if totals["executed"] + status_counts["CHECKED_ONLY"] <= 0:
@@ -1832,15 +2038,15 @@ run_self_test() {
     die "self-test failed: missing directory did not fail closed"
   fi
 
-  # 3. Missing --compiler must fail closed (B12: never default to /tmp/stage2_latest).
-  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
-    die "self-test failed: --check-only without --compiler did not fail closed"
+  # 3. Missing --compiler and ZEDC must fail closed (B12: never default to /tmp/stage2_latest).
+  if env -u ZEDC bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
+    die "self-test failed: --check-only without --compiler/ZEDC did not fail closed"
   fi
-  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
-    die "self-test failed: --run-tests without --compiler did not fail closed"
+  if env -u ZEDC bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
+    die "self-test failed: --run-tests without --compiler/ZEDC did not fail closed"
   fi
-  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
-    die "self-test failed: --run-rtg without --compiler did not fail closed"
+  if env -u ZEDC bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
+    die "self-test failed: --run-rtg without --compiler/ZEDC did not fail closed"
   fi
 
   # 4. --timeout validation and real per-file timeout enforcement (B12).
@@ -2122,7 +2328,41 @@ EOF
     die "self-test failed: flags without an action mode did not fail closed"
   fi
 
-  # 11. Live repo --manifest + --manifest-json check (Q1) + RTG suite discovery check (B11).
+  # 11. Live repo --manifest + --manifest-json check (Q1) + RTG suite discovery check (B11)
+  #     + --shard K/N fail-closed & partition completeness checks + ZEDC env support.
+  for bad_shard in "0/4" "5/4" "1/0" "abc" "-1/2"; do
+    if bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --shard "$bad_shard" --file "$rt_pass" >/dev/null 2>&1; then
+      die "self-test failed: invalid --shard ${bad_shard} did not fail closed"
+    fi
+  done
+  if ZEDC="$mock_cc" bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --shard 2/3 --file "$rt_pass" >/dev/null 2>&1; then
+    die "self-test failed: empty --shard 2/3 over 1 file did not fail closed"
+  fi
+  local sh_a="$TMP_DIR/sh_a.zed" sh_b="$TMP_DIR/sh_b.zed" sh_c="$TMP_DIR/sh_c.zed" sh_d="$TMP_DIR/sh_d.zed" sh_e="$TMP_DIR/sh_e.zed"
+  for sf in "$sh_a" "$sh_b" "$sh_c" "$sh_d" "$sh_e"; do
+    printf 'PortCaps = [];\nmain() -> int = 0;\n' > "$sf"
+  done
+  local sh1_json="$TMP_DIR/sh1.json" sh2_json="$TMP_DIR/sh2.json" sh3_json="$TMP_DIR/sh3.json"
+  local sh1_out=""
+  sh1_out="$(ZEDC="$mock_cc" bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --shard 1/3 --manifest-json "$sh1_json" --file "$sh_e" --file "$sh_a" --file "$sh_c" --file "$sh_b" --file "$sh_d")"
+  printf '%s\n' "$sh1_out" | grep -q "CHECK_ONLY_SUMMARY: mode=sharded.*shard=1/3" || die "self-test failed: --shard 1/3 with ZEDC env missing expected summary: $sh1_out"
+  ZEDC="$mock_cc" bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --shard 2/3 --manifest-json "$sh2_json" --file "$sh_e" --file "$sh_a" --file "$sh_c" --file "$sh_b" --file "$sh_d" >/dev/null
+  ZEDC="$mock_cc" bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --shard 3/3 --manifest-json "$sh3_json" --file "$sh_e" --file "$sh_a" --file "$sh_c" --file "$sh_b" --file "$sh_d" >/dev/null
+  python3 - "$sh1_json" "$sh2_json" "$sh3_json" <<'PYSH'
+import json, sys
+s1 = json.load(open(sys.argv[1]))["shard"]["selected_files"]
+s2 = json.load(open(sys.argv[2]))["shard"]["selected_files"]
+s3 = json.load(open(sys.argv[3]))["shard"]["selected_files"]
+all_sel = s1 + s2 + s3
+assert len(all_sel) == 5, f"expected 5 total sharded files, got {len(all_sel)}"
+assert len(set(all_sel)) == 5, f"shards overlapped: {s1}, {s2}, {s3}"
+assert all_sel == sorted(all_sel), f"shards not canonically ordered: {all_sel}"
+PYSH
+
+  local lc_out=""
+  lc_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --list-counts)"
+  printf '%s\n' "$lc_out" | grep -q "DISCOVERY_COVERAGE_CHECK:.*coverage=100%" || die "self-test failed: --list-counts missing 100% coverage check"
+
   local m_json="$TMP_DIR/manifest.json"
   local m_out=""
   m_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite lib --manifest-json "$m_json")"
@@ -2134,7 +2374,7 @@ EOF
   bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite selfhost-rtg,backend-rtg,lib-tests --manifest-json "$rtg_json" >/dev/null
   python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['totals']['discovered']>500 and d['totals']['runnable_main']>500 and d['totals']['checked_only']>=1" "$rtg_json"
 
-  echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler + --timeout + fail-closed exit-codes/reachability + --run-tests + --run-rtg + --manifest/--skip-manifest/--limit/--rt-shim verified)"
+  echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler/ZEDC + --shard K/N + 100% discovery + --timeout + fail-closed exit-codes/reachability + --run-tests + --run-rtg + --manifest/--skip-manifest/--limit/--rt-shim verified)"
 }
 
 if [ $# -eq 0 ]; then
@@ -2163,6 +2403,15 @@ while [ $# -gt 0 ]; do
     --suite=*)
       SUITE_FILTER="${1#--suite=}"
       [ -n "$SUITE_FILTER" ] || die "--suite requires an argument"
+      shift
+      ;;
+    --shard)
+      [ $# -ge 2 ] || die "--shard requires an argument (K/N)"
+      validate_shard_spec "$2"
+      shift 2
+      ;;
+    --shard=*)
+      validate_shard_spec "${1#--shard=}"
       shift
       ;;
     --limit)

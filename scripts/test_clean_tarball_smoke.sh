@@ -21,11 +21,14 @@
 #
 # Options:
 #   --require-bare-path   Fail closed if bare `zedc` via PATH cannot locate `../lib/zed/rt_shim.o`
+#   --require-rt-shim-c   Fail closed if `share/zed/rt_shim.c` is absent from bundle
 #   --skip-cross          Skip cross-target artifact checks (default: enabled)
+#   --timeout <secs>      Per-command timeout in seconds (default: 120)
 #   --help, -h            Show this help message
 set -euo pipefail
 
 SMOKE_ROOT=""
+SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-120}"
 cleanup() {
   if [ -n "${SMOKE_ROOT:-}" ] && [ "$SMOKE_ROOT" != "/" ] && [ -d "$SMOKE_ROOT" ]; then
     rm -rf -- "$SMOKE_ROOT"
@@ -259,12 +262,51 @@ run_clean_env() {
   shift 4
   (
     cd "$work_dir"
-    env -i \
-      PATH="$clean_path" \
-      HOME="$clean_home" \
-      TMPDIR="$clean_tmp" \
-      TERM="dumb" \
-      "$@"
+    if command -v timeout >/dev/null 2>&1; then
+      env -i \
+        PATH="$clean_path" \
+        HOME="$clean_home" \
+        TMPDIR="$clean_tmp" \
+        TERM="dumb" \
+        timeout --kill-after=5 "$SMOKE_TIMEOUT" "$@"
+    else
+      env -i \
+        PATH="$clean_path" \
+        HOME="$clean_home" \
+        TMPDIR="$clean_tmp" \
+        TERM="dumb" \
+        "$@"
+    fi
+  )
+}
+
+run_clean_env_strict() {
+  local work_dir="$1"
+  local clean_path="$2"
+  local clean_home="$3"
+  local clean_tmp="$4"
+  shift 4
+  (
+    cd "$work_dir"
+    if command -v timeout >/dev/null 2>&1; then
+      env -i \
+        PATH="$clean_path" \
+        HOME="$clean_home" \
+        TMPDIR="$clean_tmp" \
+        TERM="dumb" \
+        ZED_S1_VERIFY_LIVE_ZERO="1" \
+        ZED_RT_STRICT="1" \
+        timeout --kill-after=5 "$SMOKE_TIMEOUT" "$@"
+    else
+      env -i \
+        PATH="$clean_path" \
+        HOME="$clean_home" \
+        TMPDIR="$clean_tmp" \
+        TERM="dumb" \
+        ZED_S1_VERIFY_LIVE_ZERO="1" \
+        ZED_RT_STRICT="1" \
+        "$@"
+    fi
   )
 }
 
@@ -306,20 +348,35 @@ run_self_test() {
   SMOKE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zed_clean_tarball_selftest.XXXXXX")"
   info "Running fail-closed self-test in ${SMOKE_ROOT}..."
 
-  # 1. ET_REL relocatable object MUST be rejected by verify_artifact_header native-exec
+  # 1. ET_REL relocatable object MUST be rejected by verify_artifact_header native-exec;
+  #    ET_EXEC with +x MUST be accepted; ET_EXEC without +x MUST be rejected.
   local rel_obj="$SMOKE_ROOT/reloc.o"
-  python3 - "$rel_obj" <<'PY'
+  local exec_bin="$SMOKE_ROOT/exec.bin"
+  local noexec_bin="$SMOKE_ROOT/noexec.bin"
+  python3 - "$rel_obj" "$exec_bin" "$noexec_bin" <<'PY'
 import os, struct, sys
-buf = bytearray(64)
-buf[0:4] = b"\x7fELF"
-buf[4] = 2  # ELFCLASS64
-buf[5] = 1  # ELFDATA2LSB
-struct.pack_into("<HH", buf, 16, 1, 62)  # ET_REL, EM_X86_64
-open(sys.argv[1], "wb").write(buf)
+def mk_elf(e_type, e_machine):
+    buf = bytearray(64)
+    buf[0:4] = b"\x7fELF"
+    buf[4] = 2  # ELFCLASS64
+    buf[5] = 1  # ELFDATA2LSB
+    struct.pack_into("<HH", buf, 16, e_type, e_machine)
+    return buf
+open(sys.argv[1], "wb").write(mk_elf(1, 62))   # ET_REL, EM_X86_64
 os.chmod(sys.argv[1], 0o755)
+open(sys.argv[2], "wb").write(mk_elf(2, 62))   # ET_EXEC, EM_X86_64
+os.chmod(sys.argv[2], 0o755)
+open(sys.argv[3], "wb").write(mk_elf(2, 62))   # ET_EXEC, non-executable
+os.chmod(sys.argv[3], 0o644)
 PY
   if ( verify_artifact_header "native-exec" "$rel_obj" ) >/dev/null 2>&1; then
     die "self-test FAILED: verify_artifact_header accepted an ET_REL relocatable object!"
+  fi
+  if ( verify_artifact_header "native-exec" "$noexec_bin" ) >/dev/null 2>&1; then
+    die "self-test FAILED: verify_artifact_header accepted a non-executable binary!"
+  fi
+  if [ "$(uname -s)" = "Linux" ]; then
+    verify_artifact_header "native-exec" "$exec_bin" >/dev/null
   fi
   verify_artifact_header "rt-shim-obj" "$rel_obj" >/dev/null
 
@@ -332,19 +389,42 @@ PY
     die "self-test FAILED: bundle missing lib/zed/rt_shim.o was accepted!"
   fi
 
-  # 3. Cross-target header validators reject mismatched architectures
+  # 3. Cross-target header validators reject mismatched architectures and accept valid PE32+
   local bad_wasm="$SMOKE_ROOT/bad.wasm"
+  local good_pe="$SMOKE_ROOT/good_pe.exe"
   printf 'not-wasm-at-all' > "$bad_wasm"
+  python3 - "$good_pe" <<'PY'
+import struct, sys
+buf = bytearray(128)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 60, 64)
+buf[64:68] = b"PE\x00\x00"
+struct.pack_into("<H", buf, 68, 0x8664)
+open(sys.argv[1], "wb").write(buf)
+PY
   if ( verify_artifact_header "wasm32-wasi" "$bad_wasm" ) >/dev/null 2>&1; then
     die "self-test FAILED: invalid wasm header was accepted!"
   fi
+  if ( verify_artifact_header "aarch64-linux" "$rel_obj" ) >/dev/null 2>&1; then
+    die "self-test FAILED: x86_64 ELF accepted as aarch64-linux!"
+  fi
+  if ( verify_artifact_header "riscv64-linux" "$rel_obj" ) >/dev/null 2>&1; then
+    die "self-test FAILED: x86_64 ELF accepted as riscv64-linux!"
+  fi
+  if ( verify_artifact_header "aarch64-macos" "$rel_obj" ) >/dev/null 2>&1; then
+    die "self-test FAILED: ELF accepted as aarch64-macos!"
+  fi
+  if ( verify_artifact_header "x86_64-windows" "$bad_wasm" ) >/dev/null 2>&1; then
+    die "self-test FAILED: invalid bytes accepted as x86_64-windows!"
+  fi
+  verify_artifact_header "x86_64-windows" "$good_pe" >/dev/null
 
   info "PASS: clean-tarball smoke self-test verified all fail-closed checks."
 }
 
 main() {
   local tarball_path="" bundle_dir="" zedc_arg="" rt_obj_arg="" rt_c_arg=""
-  local skip_cross=0 require_bare_path=0 self_test=0
+  local skip_cross=0 require_bare_path=0 require_rt_shim_c=0 self_test=0
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -355,6 +435,8 @@ main() {
       --rt-shim-c) rt_c_arg="$2"; shift 2 ;;
       --skip-cross) skip_cross=1; shift 1 ;;
       --require-bare-path) require_bare_path=1; shift 1 ;;
+      --require-rt-shim-c) require_rt_shim_c=1; shift 1 ;;
+      --timeout) SMOKE_TIMEOUT="$2"; shift 2 ;;
       --self-test) self_test=1; shift 1 ;;
       --help|-h) usage; exit 0 ;;
       -*) die "unknown argument: $1" ;;
@@ -394,6 +476,7 @@ main() {
 
   if [ -n "$tarball_path" ]; then
     info "Unpacking release archive: ${tarball_path}"
+    require_rt_shim_c=1
     local unpacked_root
     unpacked_root="$(unpack_tarball_to_dir "$tarball_path" "$SMOKE_ROOT/unpack")"
     stage_bundle_from_dir "$unpacked_root" "$clean_bundle"
@@ -446,6 +529,22 @@ main() {
 main(m: MainArgs) { m.stdout <- "hello"; }
 ZED
 
+  # Verify clean-machine `zedc check one.zed` and optional multicall `zedi`/`zedsh` personas
+  run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
+    "$zedc_bin" check one.zed >/dev/null
+  if [ -x "$clean_bundle/bin/zedi" ]; then
+    local zedi_out
+    zedi_out="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedi -e '20 + 22' | tr -d '\r\n')"
+    [ "$zedi_out" = "42" ] || die "clean-sandbox zedi -e '20 + 22' printed '${zedi_out}', expected '42'"
+    info "PASS: clean-sandbox zedi -e '20 + 22' == 42"
+  fi
+  if [ -x "$clean_bundle/bin/zedsh" ]; then
+    local zedsh_out
+    zedsh_out="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedsh -c '6 * 7' | tr -d '\r\n')"
+    [ "$zedsh_out" = "42" ] || die "clean-sandbox zedsh -c '6 * 7' printed '${zedsh_out}', expected '42'"
+    info "PASS: clean-sandbox zedsh -c '6 * 7' == 42"
+  fi
+
   # Native clean-machine build via bundle bin/zedc (zero ZED_* env, zero repo)
   info "Testing native build: zedc build one.zed -o one.bin (using bundled lib/zed/rt_shim.o)..."
   run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
@@ -456,7 +555,12 @@ ZED
   if [ "$run_out" != "hello" ]; then
     die "one.bin printed '${run_out}', expected 'hello'"
   fi
-  info "PASS: one.bin is a real executable (NOT ET_REL) and printed 'hello'"
+  local strict_out
+  strict_out="$(run_clean_env_strict "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" ./one.bin | tr -d '\r\n')"
+  if [ "$strict_out" != "hello" ]; then
+    die "one.bin (strict ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1) printed '${strict_out}', expected 'hello'"
+  fi
+  info "PASS: one.bin is a real executable (NOT ET_REL), printed 'hello' in clean env & strict zero-leak"
 
   # Also test bare `zedc` invocation resolved through PATH
   local bare_log="$SMOKE_ROOT/bare_path_build.log"
@@ -477,6 +581,9 @@ ZED
   fi
 
   # Verify share/zed/rt_shim.c fallback when lib/zed/rt_shim.o is removed
+  if [ "$require_rt_shim_c" -eq 1 ] && [ ! -s "$clean_bundle/share/zed/rt_shim.c" ]; then
+    die "release bundle is missing required share/zed/rt_shim.c fallback source"
+  fi
   if [ -s "$clean_bundle/share/zed/rt_shim.c" ]; then
     info "Testing share/zed/rt_shim.c fallback (lib/zed/rt_shim.o removed)..."
     local fb_bundle="$SMOKE_ROOT/bundle_c_fallback"

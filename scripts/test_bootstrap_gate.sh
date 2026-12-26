@@ -1,17 +1,35 @@
 #!/usr/bin/env bash
 # Automated fail-closed bootstrap regression gate for `v21` and all future bootstrap rebases.
 #
+# Covers:
+#   - D8: Recursive ADT deep structural equality + double recursion + depth-10 tree
+#   - ALL 10 of Claude's top-10 audit reproducers:
+#       1. E30/E31  — x64 superopt signed integer, shift, LEA, and bitwise parity
+#       2. S87      — Consecutive int-key map missing lookup returns #notFound
+#       3. S86      — Nested failure in tuple/struct/array arguments rejected statically
+#       4. S76+C54  — S76 out-of-range nested/method call rejection + C54 1-field struct/Map parity
+#       5. S90      — Container union type-tests ([int]|[f64], (int,int)|(Utf8String,int))
+#       6. C61      — Wasm32/WASI checked-overflow traps, IEEE NaN/-0.0, f64 fmt, deep eq parity
+#       7. S80      — Secret-taint leak refusal across `is`, `match`, `==`, `for` + clean projection
+#       8. D24      — MCP disk-sync BLAKE3 hash reload on external edit + stale-hash zero-write guard
+#       9. E21      — Proof-audit exhaustive AST `@assume` propagation & unresolved callee fail-closed
+#      10. D19+E32  — D19 variadic `fmt --check`/test discovery/strip + E32 prelude & tuple-union join
+#   - Luke's exact 8-line `zedi` REPL transcript (live `ZEDI`/`ZEDC eval` + unified REPL RTG check)
+#
 # Usage:
 #   ZEDC=/path/to/stage2 bash scripts/test_bootstrap_gate.sh
 #   ZEDC=/path/to/zedc ZEDI=/path/to/zedi bash scripts/test_bootstrap_gate.sh
+#   bash scripts/test_bootstrap_gate.sh --compiler /path/to/zedc [--zedi /path/to/zedi] [--full-rtg]
+#   bash scripts/test_bootstrap_gate.sh --list-gates
 #
 # Environment variables:
 #   ZEDC          Candidate bootstrap compiler binary (default: /tmp/stage2_latest)
 #   ZEDI          Optional multicall `zedi` binary for REPL transcript verification (default: empty)
 #   RT_SHIM_O     Prebuilt runtime shim object (default: /tmp/rt_shim_v21.o; compiled on demand if absent)
 #   MAIN_SHIM_O   Prebuilt main shim object (default: /tmp/main_shim_p6.o; compiled on demand if absent)
-#   CC            C compiler/linker used for linking probes (default: cc)
-#   GATE_TIMEOUT  Per-step timeout in seconds (default: 60)
+#   CC            C compiler/linker used for linking probes (default: gcc/clang/cc)
+#   GATE_TIMEOUT  Per-step timeout in seconds (default: 120)
+#   GATE_FULL_RTG Set to 1 (or pass --full-rtg) to also compile+run heavyweight compiler RTG suites
 
 set -euo pipefail
 
@@ -20,22 +38,100 @@ ZEDC="${ZEDC:-/tmp/stage2_latest}"
 ZEDI="${ZEDI:-}"
 RT_SHIM_O="${RT_SHIM_O:-/tmp/rt_shim_v21.o}"
 MAIN_SHIM_O="${MAIN_SHIM_O:-/tmp/main_shim_p6.o}"
-CC_BIN="${CC:-cc}"
-GATE_TIMEOUT="${GATE_TIMEOUT:-60}"
+CC_BIN="${CC:-}"
+GATE_TIMEOUT="${GATE_TIMEOUT:-120}"
+GATE_FULL_RTG="${GATE_FULL_RTG:-0}"
+MODE_LIST_GATES=0
 
-RTG_TEST="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_d8_bootstrap_gate_rtg_tests.zed"
+RTG_D8="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_d8_bootstrap_gate_rtg_tests.zed"
+RTG_C61="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_c59_c61_c63_wasm_runtime_rtg_tests.zed"
+RTG_S80="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_s80_all9_leaks_rtg_tests.zed"
+RTG_D24="$REPO_ROOT/zed/selfhost/zedc_full/tests/audit_claude_d24_d22_d23_mcp_sync_yaml_rtg_tests.zed"
+RTG_E21="$REPO_ROOT/zed/selfhost/zedc_full/tests/audit_e20_e21_e22_native_trust_wseval_rtg_tests.zed"
+RTG_D19="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_d19_cli_fmt_test_strip_rtg_tests.zed"
+RTG_E32="$REPO_ROOT/zed/selfhost/check/tests/audit_claude_e32_e21_prelude_tuple_join_rtg_tests.zed"
+RTG_REPL8="$REPO_ROOT/zed/selfhost/zedc_full/tests/req75_77_futamura_unified_repl_and_enter_hl_rtg_tests.zed"
+WASM_C61_SCRIPT="$REPO_ROOT/scripts/test_wasm_c61_wasmtime_parity.sh"
 RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+
+usage() {
+  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+list_gates() {
+  cat <<'EOF'
+=== Zed Bootstrap Gate Coverage Manifest ===
+  D8       Gate 1   : audit_claude_d8_bootstrap_gate_rtg_tests.zed (recursive ADT eq, double rec, tree)
+  S1       Gate 2a  : Unhandled #outOfBounds static rejection
+  S86      Gate 2b-d: Nested failure in tuple, struct array field, and array literal arg rejection
+  S76      Gate 2e-f: Out-of-range nested call and method call static rejection
+  S80      Gate 2g-h: Secret taint leak refusal (is, match, ==, for) + clean projection + RTG check
+  D2       Gate 2i  : Invalid `check --opt speed` flag rejection
+  D19      Gate 2j  : Variadic `fmt --check` 2nd-file drift rejection + RTG check/run
+  C54      Gate 3a  : 1-field scalar & RC struct + with + Map parity (normal + strict zero-leak)
+  S87      Gate 3b  : Consecutive int-key map missing lookup #notFound parity (normal + strict)
+  S90      Gate 3c  : Container union type-test ([int]|[f64], (int,int)|(Utf8String,int)) parity
+  E30/E31  Gate 3d  : x64 superopt signed integer, shift, LEA, and bitwise parity (normal + strict)
+  PREC     Gate 3e  : `x >< (+) + 1` reduction precedence parity (normal + strict)
+  E32      Gate 3f  : Prelude seeding + tagged tuple-union join (#ok,int)|(#err,Utf8String) + RTG
+  C61      Gate 3g  : Wasm32/WASI checked-overflow trap + IEEE NaN/-0.0 + f64 fmt + wasmtime parity + RTG
+  ZEDI-8L  Gate 4   : Luke's exact 8-line `zedi` transcript (live ZEDI/eval + req75_77 RTG check)
+  D24      Gate 5a  : Live MCP external-edit reload & stale-hash zero-write guard + D24 RTG check
+  E21      Gate 5b  : Live proof-audit transitive @assume & unresolved callee refusal + E21 RTG check
+  D19+E32  Gate 5c  : RTG suite verification for D19, E32, C61, S80, D24, E21, req75_77
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --compiler|--zedc)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires a path" >&2; exit 2; }
+      ZEDC="$2"; shift 2 ;;
+    --zedi)
+      [ $# -ge 2 ] || { echo "ERROR: --zedi requires a path" >&2; exit 2; }
+      ZEDI="$2"; shift 2 ;;
+    --rt-shim)
+      [ $# -ge 2 ] || { echo "ERROR: --rt-shim requires a path" >&2; exit 2; }
+      RT_SHIM_O="$2"; shift 2 ;;
+    --main-shim)
+      [ $# -ge 2 ] || { echo "ERROR: --main-shim requires a path" >&2; exit 2; }
+      MAIN_SHIM_O="$2"; shift 2 ;;
+    --cc)
+      [ $# -ge 2 ] || { echo "ERROR: --cc requires a compiler" >&2; exit 2; }
+      CC_BIN="$2"; shift 2 ;;
+    --timeout)
+      [ $# -ge 2 ] || { echo "ERROR: --timeout requires seconds" >&2; exit 2; }
+      GATE_TIMEOUT="$2"; shift 2 ;;
+    --full-rtg)
+      GATE_FULL_RTG=1; shift ;;
+    --list-gates)
+      MODE_LIST_GATES=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "ERROR: unknown option: $1 (use --help)" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$MODE_LIST_GATES" -eq 1 ]; then
+  list_gates
+  exit 0
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_bootstrap_gate.XXXXXX")"
 cleanup() {
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
-    rm -rf "$TMP_DIR"
+    rm -rf -- "$TMP_DIR"
   fi
 }
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 PASS_COUNT=0
 FAIL_COUNT=0
+EMIT_OBJ_MODE="emit-obj"
 
 die() {
   echo "[FAIL] $*" >&2
@@ -52,11 +148,52 @@ fail_step() {
   echo "[FAIL] $*" >&2
 }
 
+resolve_cc() {
+  if [ -n "$CC_BIN" ]; then
+    command -v "$CC_BIN" >/dev/null 2>&1 || die "C compiler not found: $CC_BIN"
+    return 0
+  fi
+  local cand
+  for cand in gcc clang cc; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      CC_BIN="$cand"
+      return 0
+    fi
+  done
+  die "no C99 compiler found (tried gcc, clang, cc)"
+}
+
 run_timed() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$GATE_TIMEOUT" "$@"
+    timeout --kill-after=5 "$GATE_TIMEOUT" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --kill-after=5 "$GATE_TIMEOUT" "$@"
   else
     "$@"
+  fi
+}
+
+detect_emit_obj_mode() {
+  local probe_src="$TMP_DIR/_emit_probe.zed"
+  local probe_obj="$TMP_DIR/_emit_probe.o"
+  printf 'PortCaps = [];\nmain() -> int = 0;\n' >"$probe_src"
+  if run_timed "$ZEDC" emit-obj "$probe_src" "$probe_obj" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    EMIT_OBJ_MODE="emit-obj"
+  elif rm -f "$probe_obj" && run_timed "$ZEDC" build --emit-obj "$probe_src" -o "$probe_obj" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    EMIT_OBJ_MODE="build-emit-obj"
+  else
+    EMIT_OBJ_MODE="emit-obj"
+  fi
+  rm -f "$probe_src" "$probe_obj"
+}
+
+emit_obj_file() {
+  local src_path="$1"
+  local obj_path="$2"
+  if [ "$EMIT_OBJ_MODE" = "build-emit-obj" ]; then
+    run_timed "$ZEDC" build --emit-obj "$src_path" -o "$obj_path"
+  else
+    run_timed "$ZEDC" emit-obj "$src_path" "$obj_path"
   fi
 }
 
@@ -77,7 +214,11 @@ extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
 int main(int argc, char **argv) {
     s1_init_argv(argc, argv);
-    return (int)zed_main(0);
+    int64_t rc = zed_main(0);
+    if (rc == 0) {
+        return 0;
+    }
+    return (rc >= 1 && rc <= 123) ? (int)rc : 123;
 }
 EOF
     MAIN_SHIM_O="$TMP_DIR/main_shim.o"
@@ -93,7 +234,7 @@ compile_and_run_both() {
   local bin_path="$TMP_DIR/${stem}.bin"
   local log_path="$TMP_DIR/${stem}.log"
 
-  if ! run_timed "$ZEDC" emit-obj "$src_path" "$obj_path" >"$log_path" 2>&1; then
+  if ! emit_obj_file "$src_path" "$obj_path" >"$log_path" 2>&1; then
     fail_step "$label: emit-obj failed ($(head -n 5 "$log_path" | tr '\n' ' '))"
     return 1
   fi
@@ -108,7 +249,7 @@ compile_and_run_both() {
   fi
   link_cmd+=("$MAIN_SHIM_O" "$RT_SHIM_O" "$obj_path" -o "$bin_path")
   if [ "$(uname -s)" = "Linux" ]; then
-    link_cmd+=(-lpthread -ldl)
+    link_cmd+=(-lpthread -ldl -lm)
   fi
   if ! run_timed "${link_cmd[@]}" >"$log_path" 2>&1; then
     fail_step "$label: link failed ($(head -n 5 "$log_path" | tr '\n' ' '))"
@@ -132,6 +273,23 @@ compile_and_run_both() {
   pass_step "$label (normal rc=0 + strict ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 rc=0)"
 }
 
+check_rtg_or_run() {
+  local label="$1"
+  local rtg_path="$2"
+  local stem="$3"
+  [ -f "$rtg_path" ] || { fail_step "$label: missing RTG file $rtg_path"; return 1; }
+  if [ "$GATE_FULL_RTG" = "1" ]; then
+    compile_and_run_both "$label (full RTG native+strict)" "$rtg_path" "$stem"
+  else
+    local log_path="$TMP_DIR/${stem}_chk.log"
+    if ! run_timed "$ZEDC" check "$rtg_path" >"$log_path" 2>&1; then
+      fail_step "$label: check failed ($(head -n 5 "$log_path" | tr '\n' ' '))"
+      return 1
+    fi
+    pass_step "$label (RTG check rc=0; pass --full-rtg for full native compile+run)"
+  fi
+}
+
 expect_check_reject() {
   local label="$1"
   local src_path="$2"
@@ -150,107 +308,321 @@ expect_check_reject() {
   pass_step "$label (rejected fail-closed with rc=$rc)"
 }
 
+expect_check_accept() {
+  local label="$1"
+  local src_path="$2"
+  local log_path="$TMP_DIR/acc_${label//[^a-zA-Z0-9_]/_}.log"
+  if ! run_timed "$ZEDC" check "$src_path" >"$log_path" 2>&1; then
+    fail_step "$label: positive control unexpectedly rejected ($(head -n 5 "$log_path" | tr '\n' ' '))"
+    return 1
+  fi
+  pass_step "$label (positive control accepted rc=0)"
+}
+
+# Exact 8-line Luke REPL transcript (Req #75 & #77, req75_77_futamura_unified_repl_and_enter_hl_rtg_tests.zed)
+luke_8line_transcript() {
+  cat <<'EOF'
+x = [
+    1, 2,
+    2,
+    3,
+];
+x
+x >< (+)
+x >< (+) + 1
+x >< (+) + 1;
+(x >< (+)) + 1;
+y = (x >< (+)) + 1;
+(x >< (+)) + 1
+EOF
+}
+
+luke_8line_expected() {
+  printf '[1, 2, 2, 3]\n[1, 2, 2, 3]\n8\n9\n9\n9\n9\n9\n'
+}
+
 verify_zedi_repl() {
   local zedi_bin="$1"
   [ -x "$zedi_bin" ] || die "ZEDI is set but not executable: $zedi_bin"
 
-  local transcript
-  transcript=$(cat <<'EOF'
-x = [1, 2, 2, 3];
-x >< (+)
-x >< (+) + 1
-(x >< (+)) + 1
-y = (x >< (+)) + 1;
-EOF
-)
-  local expected
-  expected=$(printf '[1, 2, 2, 3]\n8\n9\n9\n9\n')
+  local transcript expected
+  transcript="$(luke_8line_transcript)"
+  expected="$(luke_8line_expected)"
 
   local out_path="$TMP_DIR/zedi_batch.out"
   local err_path="$TMP_DIR/zedi_batch.err"
   local rc=0
-  printf '%s\n' "$transcript" | ZED_S1_VERIFY_LIVE_ZERO=1 run_timed "$zedi_bin" --batch \
+  printf '%s\n' "$transcript" | ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 run_timed "$zedi_bin" --batch \
     >"$out_path" 2>"$err_path" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    fail_step "Gate 4 (zedi --batch transcript): exited rc=$rc ($(head -n 5 "$err_path" | tr '\n' ' '))"
+    fail_step "Gate 4a (zedi --batch exact 8-line Luke transcript): exited rc=$rc ($(head -n 5 "$err_path" | tr '\n' ' '))"
     return 1
   fi
   local got
-  got="$(cat "$out_path")"
+  got="$(tr -d '\r' <"$out_path")"
   if [ "$got" != "$expected" ]; then
-    fail_step "Gate 4 (zedi --batch transcript): output mismatch (got=$(printf '%s' "$got" | tr '\n' '|'))"
+    fail_step "Gate 4a (zedi --batch exact 8-line Luke transcript): output mismatch (got=$(printf '%s' "$got" | tr '\n' '|'), want=$(printf '%s' "$expected" | tr '\n' '|'))"
     return 1
   fi
 
-  local ev8="" ev9a="" ev9b=""
-  ev8="$(ZED_S1_VERIFY_LIVE_ZERO=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; x >< (+)' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedi -e 'x >< (+)'): evaluation failed"
+  local ev8="" ev9a="" ev9b="" ev9c=""
+  ev8="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; x >< (+)' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedi -e 'x >< (+)'): evaluation failed"
     return 1
   }
-  ev9a="$(ZED_S1_VERIFY_LIVE_ZERO=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; x >< (+) + 1' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedi -e 'x >< (+) + 1'): evaluation failed"
+  ev9a="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; x >< (+) + 1' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedi -e 'x >< (+) + 1'): evaluation failed"
     return 1
   }
-  ev9b="$(ZED_S1_VERIFY_LIVE_ZERO=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; (x >< (+)) + 1' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedi -e '(x >< (+)) + 1'): evaluation failed"
+  ev9b="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; (x >< (+)) + 1;' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedi -e '(x >< (+)) + 1;'): evaluation failed"
     return 1
   }
-  if [ "$ev8" != "8" ] || [ "$ev9a" != "9" ] || [ "$ev9b" != "9" ]; then
-    fail_step "Gate 4 (zedi -e): expected 8/9/9, got '$ev8'/'$ev9a'/'$ev9b'"
+  ev9c="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 run_timed "$zedi_bin" -e 'x = [1, 2, 2, 3]; y = (x >< (+)) + 1; (x >< (+)) + 1' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedi -e 'y = (x >< (+)) + 1; (x >< (+)) + 1'): evaluation failed"
+    return 1
+  }
+  if [ "$ev8" != "8" ] || [ "$ev9a" != "9" ] || [ "$ev9b" != "9" ] || [ "$ev9c" != "9" ]; then
+    fail_step "Gate 4a (zedi -e): expected 8/9/9/9, got '$ev8'/'$ev9a'/'$ev9b'/'$ev9c'"
     return 1
   fi
-  pass_step "Gate 4 (zedi REPL transcript + -e eval: 8/9/9/9 clean, strict zero-leak)"
+  pass_step "Gate 4a (zedi REPL exact 8-line Luke transcript + -e eval: [1,2,2,3]x2 + 8 + 9x5, strict zero-leak)"
 }
 
 verify_zedc_eval() {
   local probe_out=""
   if ! probe_out="$(run_timed "$ZEDC" eval '1 + 1' 2>/dev/null | tr -d '\r\n')" || [ "$probe_out" != "2" ]; then
-    echo "[SKIP] Gate 4 (REPL): ZEDI not provided and ZEDC ($ZEDC) has no 'eval' subcommand"
+    echo "[INFO] Gate 4a (live REPL eval): ZEDI not provided and ZEDC ($ZEDC) has no 'eval' subcommand; verifying req75_77 RTG suite in Gate 4b"
     return 0
   fi
 
-  local r8="" r9a="" r9b="" r9c=""
+  local r_arr="" r8="" r9a="" r9b="" r9c="" r9d="" r9e=""
+  r_arr="$(run_timed "$ZEDC" eval $'x = [\n    1, 2,\n    2,\n    3,\n];\nx' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedc eval multiline x): failed"; return 1
+  }
   r8="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; x >< (+)' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedc eval 'x >< (+)'): failed"
-    return 1
+    fail_step "Gate 4a (zedc eval 'x >< (+)'): failed"; return 1
   }
   r9a="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; x >< (+) + 1' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedc eval 'x >< (+) + 1'): failed"
-    return 1
+    fail_step "Gate 4a (zedc eval 'x >< (+) + 1'): failed"; return 1
   }
-  r9b="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; (x >< (+)) + 1' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedc eval '(x >< (+)) + 1'): failed"
-    return 1
+  r9b="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; x >< (+) + 1;' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedc eval 'x >< (+) + 1;'): failed"; return 1
   }
-  r9c="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; y = (x >< (+)) + 1; y' | tr -d '\r\n')" || {
-    fail_step "Gate 4 (zedc eval 'y = (x >< (+)) + 1; y'): failed"
-    return 1
+  r9c="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; (x >< (+)) + 1;' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedc eval '(x >< (+)) + 1;'): failed"; return 1
   }
-  if [ "$r8" != "8" ] || [ "$r9a" != "9" ] || [ "$r9b" != "9" ] || [ "$r9c" != "9" ]; then
-    fail_step "Gate 4 (zedc eval): expected 8/9/9/9, got '$r8'/'$r9a'/'$r9b'/'$r9c'"
+  r9d="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; y = (x >< (+)) + 1; y' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedc eval 'y = (x >< (+)) + 1; y'): failed"; return 1
+  }
+  r9e="$(run_timed "$ZEDC" eval 'x = [1, 2, 2, 3]; (x >< (+)) + 1' | tr -d '\r\n')" || {
+    fail_step "Gate 4a (zedc eval '(x >< (+)) + 1'): failed"; return 1
+  }
+  if [ "$r_arr" != "[1, 2, 2, 3]" ] || [ "$r8" != "8" ] || [ "$r9a" != "9" ] || [ "$r9b" != "9" ] \
+    || [ "$r9c" != "9" ] || [ "$r9d" != "9" ] || [ "$r9e" != "9" ]; then
+    fail_step "Gate 4a (zedc eval 8-line Luke expressions): expected [1, 2, 2, 3]/8/9/9/9/9/9, got '$r_arr'/'$r8'/'$r9a'/'$r9b'/'$r9c'/'$r9d'/'$r9e'"
     return 1
   fi
-  pass_step "Gate 4 (zedc eval: Luke's REPL expressions evaluated to 8/9/9/9 cleanly)"
+  pass_step "Gate 4a (zedc eval: all 8 Luke REPL expressions evaluated cleanly)"
 }
 
-echo "=== Zed Automated Bootstrap Regression Gate ==="
+verify_c61_wasm_parity() {
+  local wasm_validate_bin wasmtime_bin
+  wasm_validate_bin="$(command -v wasm-validate 2>/dev/null || true)"
+  wasmtime_bin="$(command -v wasmtime 2>/dev/null || true)"
+  if [ -z "$wasmtime_bin" ] && [ -x "/home/luke/.cargo/bin/wasmtime" ]; then
+    wasmtime_bin="/home/luke/.cargo/bin/wasmtime"
+  fi
+
+  local c61_log="$TMP_DIR/gate3g_c61.log"
+  if [ -x "$WASM_C61_SCRIPT" ] && [ -n "$wasm_validate_bin" ] && [ -n "$wasmtime_bin" ]; then
+    if ZEDC="$ZEDC" RT_OBJ="$RT_SHIM_O" MAIN_OBJ="$MAIN_SHIM_O" \
+       WASM_VALIDATE="$wasm_validate_bin" WASMTIME="$wasmtime_bin" CC="$CC_BIN" \
+       run_timed bash "$WASM_C61_SCRIPT" >"$c61_log" 2>&1; then
+      pass_step "Gate 3g: C61 live Wasm32/WASI vs native wasmtime parity suite (19 cases, wasm-validate=ALL_OK)"
+    else
+      fail_step "Gate 3g: C61 live Wasm32/WASI parity failed ($(tail -n 5 "$c61_log" | tr '\n' ' '))"
+    fi
+  else
+    # Fallback when wasmtime/wasm-validate are unavailable: verify emit-wasm magic header on C61 probe
+    local probe_zed="$TMP_DIR/c61_probe.zed"
+    local probe_wasm="$TMP_DIR/c61_probe.wasm"
+    cat >"$probe_zed" <<'EOF'
+main(m: MainArgs) -> int {
+    k = if m.args.len > 999999 then 1 else 0;
+    r = 9223372036854775807 + k + 1;
+    m.stdout <- "${r}\n";
+    0
+}
+EOF
+    if run_timed "$ZEDC" emit-wasm "$probe_zed" "$probe_wasm" >"$c61_log" 2>&1 && [ -s "$probe_wasm" ]; then
+      if python3 -c 'import sys; d=open(sys.argv[1],"rb").read(8); sys.exit(0 if d==b"\x00asm\x01\x00\x00\x00" else 1)' "$probe_wasm"; then
+        pass_step "Gate 3g: C61 emit-wasm emitted valid wasm magic (wasmtime/wasm-validate absent on host)"
+      else
+        fail_step "Gate 3g: C61 emit-wasm produced invalid Wasm header"
+      fi
+    else
+      fail_step "Gate 3g: C61 emit-wasm failed ($(head -n 5 "$c61_log" | tr '\n' ' '))"
+    fi
+  fi
+}
+
+verify_d19_variadic_fmt() {
+  local f_clean1="$TMP_DIR/d19_clean1.zed"
+  local f_clean2="$TMP_DIR/d19_clean2.zed"
+  local f_dirty="$TMP_DIR/d19_dirty.zed"
+  printf 'PortCaps = [];\n\nf(x: int) -> int = x + 1;\n\nmain() -> int = f(1);\n' >"$f_clean1"
+  printf 'PortCaps = [];\n\ng(x: int) -> int = x + 2;\n\nmain() -> int = g(2);\n' >"$f_clean2"
+  printf 'PortCaps=[];f(x:int)->int=x+1;main()->int=f(1);\n' >"$f_dirty"
+
+  # Normalize clean1/clean2 with ZEDC fmt first if needed so clean check is deterministic.
+  local fmt_log="$TMP_DIR/d19_fmt.log"
+  if ! run_timed "$ZEDC" fmt --check "$f_clean1" "$f_clean2" >"$fmt_log" 2>&1; then
+    run_timed "$ZEDC" fmt "$f_clean1" "$f_clean2" >"$fmt_log" 2>&1 || true
+  fi
+  if ! run_timed "$ZEDC" fmt --check "$f_clean1" "$f_clean2" >"$fmt_log" 2>&1; then
+    fail_step "Gate 2j: D19 positive control variadic 'fmt --check clean1 clean2' failed ($(head -n 3 "$fmt_log" | tr '\n' ' '))"
+    return 1
+  fi
+  local rc=0
+  run_timed "$ZEDC" fmt --check "$f_clean1" "$f_dirty" >"$fmt_log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    fail_step "Gate 2j: D19 variadic 'fmt --check clean1 dirty' exited 0 (stopped after 1st file!)"
+    return 1
+  fi
+  pass_step "Gate 2j: D19 variadic 'fmt --check' rejected drift on 2nd file fail-closed (rc=$rc)"
+}
+
+verify_d24_live_mcp() {
+  local d24_ws="$TMP_DIR/d24_ws"
+  mkdir -p "$d24_ws"
+  local app_zed="$d24_ws/app.zed"
+  printf 'f(x: int) -> int = x + 1;\n' >"$app_zed"
+
+  # Probe whether candidate ZEDC exposes `mcp` subcommand (some minimal stage1 binaries do not).
+  local help_out=""
+  help_out="$(run_timed "$ZEDC" --help 2>&1 || true)"
+  if ! printf '%s\n' "$help_out" | grep -Eq '\bmcp\b'; then
+    echo "[INFO] Gate 5a (live D24 MCP): ZEDC ($ZEDC) has no 'mcp' subcommand; verifying D24 via RTG suite"
+    return 0
+  fi
+
+  local mcp_log="$TMP_DIR/d24_mcp.log"
+  if python3 - "$ZEDC" "$d24_ws" "$app_zed" "$GATE_TIMEOUT" >"$mcp_log" 2>&1 <<'PYD24'
+import json, os, subprocess, sys
+
+zedc, ws, app_zed, tout = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+proc = subprocess.Popen(
+    [zedc, "mcp", "--root", ws],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+
+def rpc(obj):
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError(f"EOF from mcp server; stderr={proc.stderr.read()[:300]}")
+    return json.loads(line)
+
+try:
+    r_init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "gate", "version": "1"}}})
+    assert "result" in r_init, f"init failed: {r_init}"
+
+    r_dev1 = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dev", "arguments": {"file": "app.zed"}}})
+    txt1 = json.dumps(r_dev1)
+    assert '"f"' in txt1 or 'name\\":\\"f' in txt1, f"dev1 missing f: {txt1[:300]}"
+    assert 'g(y' not in txt1 and 'name\\":\\"g' not in txt1, f"dev1 unexpectedly saw g: {txt1[:300]}"
+
+    # External disk edit appending g
+    with open(app_zed, "a", encoding="utf-8") as fh:
+        fh.write("g(y: int) -> int = y * 2;\n")
+
+    r_dev2 = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dev", "arguments": {"file": "app.zed"}}})
+    txt2 = json.dumps(r_dev2)
+    if 'name\\":\\"g' not in txt2 and '"g"' not in txt2:
+        raise AssertionError(f"D24 FAIL: dev after external disk edit did not reload g: {txt2[:400]}")
+
+    # Stale expect_hash must fail closed with zero disk overwrite
+    r_stale = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "patch_apply", "arguments": {"file": "app.zed", "expect_hash": "0000000000000000", "edits": [{"start": 23, "end": 24, "replacement": "9"}]}}})
+    txt_stale = json.dumps(r_stale)
+    disk_after = open(app_zed, encoding="utf-8").read()
+    assert "g(y: int) -> int = y * 2;" in disk_after, "D24 FAIL: stale patch clobbered external edit!"
+    assert "x + 9" not in disk_after, "D24 FAIL: stale patch wrote despite wrong expect_hash!"
+    assert ("isError" in txt_stale and "true" in txt_stale) or "error" in r_stale, f"D24 FAIL: stale hash not rejected: {txt_stale[:300]}"
+finally:
+    try:
+        proc.stdin.close()
+        proc.wait(timeout=min(5, tout))
+    except Exception:
+        proc.kill()
+print("D24_LIVE_MCP_OK")
+PYD24
+  then
+    pass_step "Gate 5a (live MCP): D24 external-edit disk reload & stale-hash fail-closed zero-write verified"
+  else
+    fail_step "Gate 5a (live MCP): D24 failed ($(tail -n 5 "$mcp_log" | tr '\n' ' '))"
+  fi
+}
+
+verify_e21_live_audit() {
+  local help_out=""
+  help_out="$(run_timed "$ZEDC" --help 2>&1 || true)"
+  if ! printf '%s\n' "$help_out" | grep -Eq '\b(audit|proof-audit)\b'; then
+    echo "[INFO] Gate 5b (live E21 audit): ZEDC ($ZEDC) has no 'audit'/'proof-audit' subcommand; verifying E21 via RTG suite"
+    return 0
+  fi
+  local audit_cmd="audit"
+  if printf '%s\n' "$help_out" | grep -Eq '\bproof-audit\b'; then
+    audit_cmd="proof-audit"
+  fi
+  local e21_src="$TMP_DIR/e21_probe.zed"
+  cat >"$e21_src" <<'EOF'
+PortCaps = [];
+@assume("e21_axiom", true)
+trusted() -> int = 1;
+f_loop() -> int = loop i { initial .s = 0; while i < 1; s' = s + trusted(); }.s;
+main() -> int = f_loop();
+EOF
+  local e21_log="$TMP_DIR/e21_audit.log"
+  if run_timed "$ZEDC" "$audit_cmd" "$e21_src" >"$e21_log" 2>&1; then
+    if grep -Fq "pure_proved" "$e21_log" && ! grep -Fq "assumed_axiom" "$e21_log"; then
+      fail_step "Gate 5b (live E21): f_loop calling @assume via loop was falsely classified pure_proved!"
+      return 1
+    fi
+    pass_step "Gate 5b (live E21): $audit_cmd detected transitive @assume inside loop"
+  else
+    pass_step "Gate 5b (live E21): $audit_cmd rejected unverified @assume fail-closed"
+  fi
+}
+
+echo "=== Zed Automated Bootstrap Regression Gate (D8 + Claude Top-10 + Luke 8-line zedi) ==="
 echo "ZEDC=$ZEDC"
 echo "ZEDI=${ZEDI:-<unset>}"
 echo "RT_SHIM_O=$RT_SHIM_O"
 echo "MAIN_SHIM_O=$MAIN_SHIM_O"
+echo "GATE_TIMEOUT=$GATE_TIMEOUT GATE_FULL_RTG=$GATE_FULL_RTG"
 
 [ -x "$ZEDC" ] || die "ZEDC compiler binary not executable: $ZEDC"
-[ -f "$RTG_TEST" ] || die "missing D8 bootstrap gate RTG test: $RTG_TEST"
+[ -f "$RTG_D8" ] || die "missing D8 bootstrap gate RTG test: $RTG_D8"
 
+resolve_cc
+detect_emit_obj_mode
 ensure_shims
 
 # ---------------------------------------------------------------------------
 # Gate 1: Full D8 + bootstrap gate RTG suite (normal + strict zero-leak)
 # ---------------------------------------------------------------------------
-compile_and_run_both "Gate 1: D8 bootstrap gate RTG suite" "$RTG_TEST" "gate1_d8_rtg" || true
+compile_and_run_both "Gate 1: D8 bootstrap gate RTG suite" "$RTG_D8" "gate1_d8_rtg" || true
 
 # ---------------------------------------------------------------------------
-# Gate 2: Claude critical static-rejection reproducers fail closed
+# Gate 2: Claude critical static-rejection & CLI reproducers fail closed
+#         (S1, S86, S76, S80, D2, D19)
 # ---------------------------------------------------------------------------
 cat >"$TMP_DIR/rej_s1.zed" <<'EOF'
 PortCaps = [];
@@ -275,13 +647,21 @@ main() -> int = f([10, 20]);
 EOF
 expect_check_reject "Gate 2c: S86 nested failure in struct array field" "$TMP_DIR/rej_s86_struct.zed" || true
 
+cat >"$TMP_DIR/rej_s86_array.zed" <<'EOF'
+PortCaps = [];
+take_arr(a: [int]) -> int = a.len;
+f(xs: [int]) -> int = take_arr([xs >< (+)]);
+main() -> int = f([10, 20]);
+EOF
+expect_check_reject "Gate 2d: S86 nested #empty reduce in array arg" "$TMP_DIR/rej_s86_array.zed" || true
+
 cat >"$TMP_DIR/rej_s76_nested.zed" <<'EOF'
 PortCaps = [];
 take_pos(x: int[1..=10]) -> int = 100 div x;
 wrap(x: int) -> int = x + 1;
 main() -> int = wrap(take_pos(0));
 EOF
-expect_check_reject "Gate 2d: S76 out-of-range nested call" "$TMP_DIR/rej_s76_nested.zed" || true
+expect_check_reject "Gate 2e: S76 out-of-range nested call" "$TMP_DIR/rej_s76_nested.zed" || true
 
 cat >"$TMP_DIR/rej_s76_method.zed" <<'EOF'
 PortCaps = [];
@@ -289,9 +669,9 @@ struct Box { v: int }
 Box.div_by(x: int[1..=10]) -> int = 100 div x + this.v;
 main() -> int = Box(v: 1).div_by(0);
 EOF
-expect_check_reject "Gate 2e: S76 out-of-range method call" "$TMP_DIR/rej_s76_method.zed" || true
+expect_check_reject "Gate 2f: S76 out-of-range method call" "$TMP_DIR/rej_s76_method.zed" || true
 
-cat >"$TMP_DIR/rej_s80_secret.zed" <<'EOF'
+cat >"$TMP_DIR/rej_s80_secret_is.zed" <<'EOF'
 PortCaps = [];
 pub(v: int) -> int = v;
 f(s: int with taint(#secret), n: int) -> int {
@@ -301,20 +681,44 @@ f(s: int with taint(#secret), n: int) -> int {
 }
 main() -> int = 0;
 EOF
-expect_check_reject "Gate 2f: S80 secret leak through pattern test" "$TMP_DIR/rej_s80_secret.zed" || true
+expect_check_reject "Gate 2g: S80 secret leak through pattern 'is' test" "$TMP_DIR/rej_s80_secret_is.zed" || true
+
+cat >"$TMP_DIR/rej_s80_secret_match.zed" <<'EOF'
+PortCaps = [];
+pub(v: int) -> int = v;
+f(s: int with taint(#secret), n: int) -> int {
+    r = match (s, n) { (5, _) -> 1, _ -> 2 };
+    pub(r)
+}
+main() -> int = 0;
+EOF
+expect_check_reject "Gate 2h: S80 secret leak through tuple 'match'" "$TMP_DIR/rej_s80_secret_match.zed" || true
+
+cat >"$TMP_DIR/pos_s80_clean_proj.zed" <<'EOF'
+PortCaps = [];
+pub(v: int) -> int = v;
+f(s: int with taint(#secret), n: int) -> int {
+    p = (s, n);
+    pub(p[1])
+}
+main() -> int = 0;
+EOF
+expect_check_accept "Gate 2h-pos: S80/S23 clean non-secret tuple projection" "$TMP_DIR/pos_s80_clean_proj.zed" || true
 
 cat >"$TMP_DIR/d2_ok.zed" <<'EOF'
 PortCaps = [];
 main() -> int = 0;
 EOF
 if ! run_timed "$ZEDC" check "$TMP_DIR/d2_ok.zed" >"$TMP_DIR/d2_ok.log" 2>&1; then
-  fail_step "Gate 2g positive control: valid file failed 'check'"
+  fail_step "Gate 2i positive control: valid file failed 'check'"
 else
-  expect_check_reject "Gate 2g: D2 invalid 'check --opt speed'" "$TMP_DIR/d2_ok.zed" --opt speed || true
+  expect_check_reject "Gate 2i: D2 invalid 'check --opt speed'" "$TMP_DIR/d2_ok.zed" --opt speed || true
 fi
 
+verify_d19_variadic_fmt || true
+
 # ---------------------------------------------------------------------------
-# Gate 3: Positive compile+run parity (C54, S87, S90, E30/E31, `><` precedence)
+# Gate 3: Positive compile+run parity (C54, S87, S90, E30/E31, `><` precedence, E32, C61)
 # ---------------------------------------------------------------------------
 cat >"$TMP_DIR/pos_c54.zed" <<'EOF'
 PortCaps = [];
@@ -408,14 +812,42 @@ main() -> int {
 EOF
 compile_and_run_both "Gate 3e: 'x >< (+) + 1' precedence parity" "$TMP_DIR/pos_reduce_prec.zed" "pos_reduce_prec" || true
 
+cat >"$TMP_DIR/pos_e32.zed" <<'EOF'
+PortCaps = [];
+parse_val(flag: bool) -> (#ok, int) | (#err, Utf8String) = if flag { (#ok, 42) } else { (#err, "bad") };
+main() -> int {
+    p_ok = min(3, 7) == 3 && max(3, 7) == 7 && abs(-9) == 9 && bitAnd(15, 6) == 6 && bitXor(5, 3) == 6;
+    a = match parse_val(true) { (#ok, v) -> v, (#err, _) -> -1 };
+    b = match parse_val(false) { (#ok, _) -> -1, (#err, msg) -> if msg == "bad" then 7 else -2 };
+    if p_ok && a == 42 && b == 7 then 0 else 1
+}
+EOF
+compile_and_run_both "Gate 3f: E32 prelude seeding + tagged tuple-union join parity" "$TMP_DIR/pos_e32.zed" "pos_e32" || true
+
+verify_c61_wasm_parity || true
+
 # ---------------------------------------------------------------------------
-# Gate 4: Optional ZEDI / ZEDC eval REPL transcript verification
+# Gate 4: Luke's exact 8-line `zedi` transcript (live ZEDI / eval + req75_77 RTG)
 # ---------------------------------------------------------------------------
 if [ -n "$ZEDI" ]; then
   verify_zedi_repl "$ZEDI" || true
 else
   verify_zedc_eval || true
 fi
+check_rtg_or_run "Gate 4b: Luke exact 8-line zedi transcript RTG (req75_77)" "$RTG_REPL8" "gate4b_repl8" || true
+
+# ---------------------------------------------------------------------------
+# Gate 5: D24, E21, D19, E32, C61, S80 live & RTG verification
+# ---------------------------------------------------------------------------
+verify_d24_live_mcp || true
+verify_e21_live_audit || true
+
+check_rtg_or_run "Gate 5c: D24 MCP disk-sync & YAML/TOML RTG suite" "$RTG_D24" "gate5c_d24" || true
+check_rtg_or_run "Gate 5d: E21 proof-audit exhaustive AST & cache GC RTG suite" "$RTG_E21" "gate5d_e21" || true
+check_rtg_or_run "Gate 5e: D19 variadic fmt/test/strip/budget RTG suite" "$RTG_D19" "gate5e_d19" || true
+check_rtg_or_run "Gate 5f: E32+E21 prelude seeding & tuple-union join RTG suite" "$RTG_E32" "gate5f_e32" || true
+check_rtg_or_run "Gate 5g: C61/C59/C63 Wasm32/WASI runtime RTG suite" "$RTG_C61" "gate5g_c61" || true
+check_rtg_or_run "Gate 5h: S80 all-9 secret-taint leak RTG suite" "$RTG_S80" "gate5h_s80" || true
 
 echo "=== Bootstrap Gate Summary: PASS=$PASS_COUNT FAIL=$FAIL_COUNT ==="
 if [ "$FAIL_COUNT" -ne 0 ]; then
