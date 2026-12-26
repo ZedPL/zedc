@@ -1,0 +1,492 @@
+//! Pure-Zed (`PortCaps = []`) POSIX `diff -u` / `-c` hunk grouping, context window merging (`-U N` / `-C N`),
+//! and zero-copy line-span emitter (`zed/lib/coreutils/diff_unified_format.zed`).
+
+PortCaps = [];
+
+/// Edit-script operation kinds (`OP_KEEP`, `OP_DELETE`, `OP_INSERT`), format modes, and span sources.
+OP_KEEP = 0;
+
+OP_DELETE = 1;
+
+OP_INSERT = 2;
+
+FMT_UNIFIED = 0;
+
+FMT_CONTEXT = 1;
+
+SRC_OLD = 0;
+
+SRC_NEW = 1;
+
+SRC_META = 2;
+
+DEFAULT_CONTEXT = 3;
+
+local MAX_CONTEXT_LINES = 1000000;
+
+/// Fail-closed error atoms for indexing, validation, hunk grouping, and CLI option parsing.
+type DiffFmtErr = #invalidContext
+    | #invalidMode
+    | #invalidOpKind
+    | #indexOutOfBounds
+    | #nonMonotonicOp
+    | #invalidFlag
+    | #intOverflow;
+
+/// Zero-copy byte range `[start, end)` of a single line (excluding `\n`) within its source buffer.
+struct LineSpan { start: int = 0, end: int = 0, has_nl: bool = true }
+
+/// Zero-copy line-span index over a raw `Bytes` buffer.
+struct LineIndex { spans: [LineSpan] = [], trailing_nl: bool = true }
+
+/// Index-only edit operation referencing `old_idx` and/or `new_idx` without copying line bytes.
+struct DiffOp { kind: int = 0, old_idx: int = -1, new_idx: int = -1 }
+
+/// Coalesced POSIX hunk window over an edit script with 1-based old/new range coordinates.
+struct HunkWindow {
+    op_start: int = 0,
+    op_end: int = 0,
+    old_start: int = 0,
+    old_count: int = 0,
+    new_start: int = 0,
+    new_count: int = 0,
+    has_del: bool = false,
+    has_ins: bool = false,
+}
+
+/// Formatting options for POSIX `-u` / `-U N` and `-c` / `-C N` emission.
+struct DiffFmtOpts {
+    mode: int = 0,
+    context: int = 3,
+    old_label: Utf8String = "a",
+    new_label: Utf8String = "b",
+    include_headers: bool = true,
+}
+
+/// Zero-copy output span referencing `[start, end)` in `SRC_OLD`, `SRC_NEW`, or `SRC_META`.
+struct EmitSpan { src: int = 2, start: int = 0, end: int = 0 }
+
+/// Zero-copy emission plan with coalesced hunks, byte spans, and exact byte length.
+struct EmitPlan {
+    hunks: [HunkWindow] = [],
+    spans: [EmitSpan] = [],
+    meta_buf: Bytes = Bytes(),
+    total_bytes: int = 0,
+}
+
+/// Materialized diff output along with coalesced hunk metadata and zero-copy span count.
+struct DiffFmtResult {
+    output: Bytes = Bytes(),
+    hunks: [HunkWindow] = [],
+    span_count: int = 0,
+    differ: bool = false,
+}
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+/// Indexes [buf] into zero-copy `LineSpan` byte offsets split on `\n` (`0x0A`).
+index_line_spans(buf: Bytes) -> LineIndex = if buf.len == 0 { LineIndex(spans: [], trailing_nl: true) } else {
+    st = loop i {
+        initial .sp: [LineSpan] = [];
+        initial .s = 0;
+        while i < buf.len;
+        if b_at(buf, i) == 10 {
+            sp*.push(LineSpan(start: s, end: i, has_nl: true));
+            s' = i + 1;
+        } else {
+            s' = s;
+        }
+    };
+    if st.s < buf.len {
+        out = st.sp;
+        out*.push(LineSpan(start: st.s, end: buf.len, has_nl: false));
+        LineIndex(spans: out, trailing_nl: false)
+    } else { LineIndex(spans: st.sp, trailing_nl: true) }
+};
+
+/// Slices the raw bytes of [span] from [buf] (empty if out of bounds).
+line_span_slice(buf: Bytes, span: LineSpan) -> Bytes = if span.start < 0
+    || span.end < span.start
+    || span.end > buf.len { Bytes() } else { buf.slice(span.start, span.end) };
+
+/// Compares two `LineSpan` entries byte-for-byte directly in [old_buf] and [new_buf] with zero copies.
+line_span_eq(old_buf: Bytes, a: LineSpan, new_buf: Bytes, b: LineSpan) -> bool {
+    la = a.end - a.start;
+    lb = b.end - b.start;
+    if la != lb || a.start < 0 || b.start < 0 || a.end > old_buf.len || b.end > new_buf.len { false } else {
+        loop i {
+            initial .eq = true;
+            while i < la && eq;
+            eq' = b_at(old_buf, a.start + i) == b_at(new_buf, b.start + i);
+        }.eq
+    }
+}
+
+/// Validates that [ops] has valid kinds, in-bounds indices for `(old_len, new_len)`, and monotonic order.
+validate_ops(ops: [DiffOp], old_len: int, new_len: int) -> int
+    | #invalidOpKind
+    | #indexOutOfBounds
+    | #nonMonotonicOp {
+    if old_len < 0 || new_len < 0 { #indexOutOfBounds } else {
+        st = loop i {
+            initial .eo = 0;
+            initial .en = 0;
+            initial .err = 0;
+            while i < ops.len && err == 0;
+            op = ops[i];
+            (eo', en', err') = if op.kind == OP_KEEP {
+                if op.old_idx < 0 || op.old_idx >= old_len || op.new_idx < 0 || op.new_idx >= new_len {
+                    (eo, en, 2)
+                } else if op.old_idx != eo || op.new_idx != en { (eo, en, 3) } else { (eo + 1, en + 1, 0) }
+            } else if op.kind == OP_DELETE {
+                if op.old_idx < 0 || op.old_idx >= old_len { (eo, en, 2) } else if op.old_idx != eo {
+                    (eo, en, 3)
+                } else { (eo + 1, en, 0) }
+            } else if op.kind == OP_INSERT {
+                if op.new_idx < 0 || op.new_idx >= new_len { (eo, en, 2) } else if op.new_idx != en {
+                    (eo, en, 3)
+                } else { (eo, en + 1, 0) }
+            } else { (eo, en, 1) };
+        };
+        if st.err == 1 { #invalidOpKind } else if st.err == 2 { #indexOutOfBounds } else if st.err == 3 {
+            #nonMonotonicOp
+        } else { ops.len }
+    }
+}
+
+local make_hunk_window(ops: [DiffOp], op_s: int, op_e: int) -> HunkWindow {
+    pre = loop i {
+        initial .po = 0;
+        initial .pn = 0;
+        while i < op_s;
+        k = ops[i].kind;
+        (po', pn') = (po + if k != OP_INSERT { 1 } else { 0 }, pn + if k != OP_DELETE { 1 } else { 0 });
+    };
+    st = loop {
+        initial .i = op_s;
+        initial .oc = 0;
+        initial .nc = 0;
+        initial .fo = -1;
+        initial .fn_i = -1;
+        initial .hd = false;
+        initial .hi = false;
+        while i < op_e;
+        op = ops[i];
+        k = op.kind;
+        (i', oc', nc', fo', fn_i', hd', hi') = (
+            i + 1,
+            oc + if k != OP_INSERT { 1 } else { 0 },
+            nc + if k != OP_DELETE { 1 } else { 0 },
+            if fo < 0 && k != OP_INSERT { op.old_idx } else { fo },
+            if fn_i < 0 && k != OP_DELETE { op.new_idx } else { fn_i },
+            hd || k == OP_DELETE,
+            hi || k == OP_INSERT,
+        );
+    };
+    HunkWindow(
+        op_start: op_s,
+        op_end: op_e,
+        old_start: if st.oc == 0 { pre.po } else { st.fo + 1 },
+        old_count: st.oc,
+        new_start: if st.nc == 0 { pre.pn } else { st.fn_i + 1 },
+        new_count: st.nc,
+        has_del: st.hd,
+        has_ins: st.hi,
+    )
+}
+
+/// Groups non-equal ops into POSIX hunk windows with [context] lines, merging touching/overlapping windows.
+group_hunks(ops: [DiffOp], old_len: int, new_len: int, context: int) -> [HunkWindow]
+    | #invalidContext
+    | #invalidOpKind
+    | #indexOutOfBounds
+    | #nonMonotonicOp {
+    if context < 0 || context > MAX_CONTEXT_LINES { #invalidContext } else {
+        match validate_ops(ops, old_len, new_len) {
+            #invalidOpKind -> #invalidOpKind,
+            #indexOutOfBounds -> #indexOutOfBounds,
+            #nonMonotonicOp -> #nonMonotonicOp,
+            _ -> {
+                st = loop {
+                    initial .i = 0;
+                    initial .has_cur = false;
+                    initial .cur_s = 0;
+                    initial .cur_e = 0;
+                    initial .out: [HunkWindow] = [];
+                    while i < ops.len;
+                    if ops[i].kind == OP_KEEP {
+                        i' = i + 1;
+                    } else {
+                        run_e = loop {
+                            initial .j = i;
+                            while j < ops.len && ops[j].kind != OP_KEEP;
+                            j' = j + 1;
+                        }.j;
+                        ws = if i > context { i - context } else { 0 };
+                        we = if run_e + context < ops.len { run_e + context } else { ops.len };
+                        if !has_cur {
+                            (has_cur', cur_s', cur_e', i') = (true, ws, we, run_e);
+                        } else if ws <= cur_e {
+                            (cur_e', i') = (if cur_e > we { cur_e } else { we }, run_e);
+                        } else {
+                            out*.push(make_hunk_window(ops, cur_s, cur_e));
+                            (cur_s', cur_e', i') = (ws, we, run_e);
+                        }
+                    }
+                };
+                if st.has_cur {
+                    fin = st.out;
+                    fin*.push(make_hunk_window(ops, st.cur_s, st.cur_e));
+                    fin
+                } else { st.out }
+            },
+        }
+    }
+}
+
+local fmt_unified_range(start: int, count: int) -> Bytes = if count == 1 { Utf8String(start).bytes() } else {
+    (Utf8String(start) ++ "," ++ Utf8String(count)).bytes()
+};
+
+local fmt_context_range(start: int, count: int) -> Bytes = if count <= 1 { Utf8String(start).bytes() } else {
+    (Utf8String(start) ++ "," ++ Utf8String(start + count - 1)).bytes()
+};
+
+local push_meta(spans: [EmitSpan], meta: Bytes, total: int, chunk: Bytes) -> ([EmitSpan], Bytes, int) {
+    if chunk.len == 0 { (spans, meta, total) } else {
+        ms = meta.len;
+        meta2 = meta ++ chunk;
+        sp = spans;
+        sp*.push(EmitSpan(src: SRC_META, start: ms, end: meta2.len));
+        (sp, meta2, total + chunk.len)
+    }
+}
+
+local push_src_line(spans: [EmitSpan], meta: Bytes, total: int, prefix: Bytes, src: int, ls: LineSpan) -> (
+    [EmitSpan],
+    Bytes,
+    int,
+) {
+    (sp1, m1, t1) = push_meta(spans, meta, total, prefix);
+    (sp2, t2) = if ls.end > ls.start {
+        (sp1 ++ [EmitSpan(src:, start: ls.start, end: ls.end)], t1 + (ls.end - ls.start))
+    } else { (sp1, t1) };
+    if ls.has_nl { push_meta(sp2, m1, t2, "\n".bytes()) } else {
+        push_meta(sp2, m1, t2, "\n\\ No newline at end of file\n".bytes())
+    }
+}
+
+/// Builds a zero-copy `EmitPlan` in POSIX unified format (`diff -u` / `-U N`).
+build_unified_plan(old_idx: LineIndex, new_idx: LineIndex, ops: [DiffOp], opts: DiffFmtOpts) -> EmitPlan
+    | #invalidContext
+    | #invalidOpKind
+    | #indexOutOfBounds
+    | #nonMonotonicOp = match group_hunks(ops, old_idx.spans.len, new_idx.spans.len, opts.context) {
+    #invalidContext -> #invalidContext,
+    #invalidOpKind -> #invalidOpKind,
+    #indexOutOfBounds -> #indexOutOfBounds,
+    #nonMonotonicOp -> #nonMonotonicOp,
+    hunks -> if hunks.len == 0 { EmitPlan() } else {
+        hdr = if opts.include_headers {
+            ("--- " ++ opts.old_label ++ "\n+++ " ++ opts.new_label ++ "\n").bytes()
+        } else { Bytes() };
+        (sp0, m0, t0) = push_meta([], Bytes(), 0, hdr);
+        st = loop hi {
+            initial .sp = sp0;
+            initial .mb = m0;
+            initial .tb = t0;
+            while hi < hunks.len;
+            h = hunks[hi];
+            hh = "@@ -".bytes()
+                ++ fmt_unified_range(h.old_start, h.old_count)
+                ++ " +".bytes()
+                ++ fmt_unified_range(h.new_start, h.new_count)
+                ++ " @@\n".bytes();
+            (sp1, m1, t1) = push_meta(sp, mb, tb, hh);
+            inn = loop {
+                initial .j = h.op_start;
+                initial .isp = sp1;
+                initial .imb = m1;
+                initial .itb = t1;
+                while j < h.op_end;
+                op = ops[j];
+                (isp', imb', itb') = if op.kind == OP_KEEP {
+                    push_src_line(isp, imb, itb, " ".bytes(), SRC_OLD, old_idx.spans[op.old_idx])
+                } else if op.kind == OP_DELETE {
+                    push_src_line(isp, imb, itb, "-".bytes(), SRC_OLD, old_idx.spans[op.old_idx])
+                } else { push_src_line(isp, imb, itb, "+".bytes(), SRC_NEW, new_idx.spans[op.new_idx]) };
+                j' = j + 1;
+            };
+            (sp', mb', tb') = (inn.isp, inn.imb, inn.itb);
+        };
+        EmitPlan(hunks:, spans: st.sp, meta_buf: st.mb, total_bytes: st.tb)
+    },
+};
+
+local run_is_change(ops: [DiffOp], lo: int, hi: int, pos: int) -> bool {
+    rs = loop {
+        initial .k = pos;
+        while k > lo && ops[k - 1].kind != OP_KEEP;
+        k' = k - 1;
+    }.k;
+    st = loop {
+        initial .k = rs;
+        initial .hd = false;
+        initial .hi_f = false;
+        while k < hi && ops[k].kind != OP_KEEP;
+        (k', hd', hi_f') = (k + 1, hd || ops[k].kind == OP_DELETE, hi_f || ops[k].kind == OP_INSERT);
+    };
+    st.hd && st.hi_f
+}
+
+local emit_context_section(
+    sp: [EmitSpan],
+    mb: Bytes,
+    tb: int,
+    ops: [DiffOp],
+    h: HunkWindow,
+    idx: LineIndex,
+    side: int,
+) -> ([EmitSpan], Bytes, int) {
+    hdr = if side == 0 {
+        "*** ".bytes() ++ fmt_context_range(h.old_start, h.old_count) ++ " ****\n".bytes()
+    } else { "--- ".bytes() ++ fmt_context_range(h.new_start, h.new_count) ++ " ----\n".bytes() };
+    (sp1, m1, t1) = push_meta(sp, mb, tb, hdr);
+    if !if side == 0 { h.has_del } else { h.has_ins } { (sp1, m1, t1) } else {
+        st = loop {
+            initial .j = h.op_start;
+            initial .isp = sp1;
+            initial .imb = m1;
+            initial .itb = t1;
+            while j < h.op_end;
+            op = ops[j];
+            k = op.kind;
+            (isp', imb', itb') = if k == OP_KEEP {
+                ls = idx.spans[if side == 0 { op.old_idx } else { op.new_idx }];
+                push_src_line(isp, imb, itb, "  ".bytes(), if side == 0 { SRC_OLD } else { SRC_NEW }, ls)
+            } else if side == 0 && k == OP_DELETE {
+                pf = if run_is_change(ops, h.op_start, h.op_end, j) { "! ".bytes() } else { "- ".bytes() };
+                push_src_line(isp, imb, itb, pf, SRC_OLD, idx.spans[op.old_idx])
+            } else if side == 1 && k == OP_INSERT {
+                pf = if run_is_change(ops, h.op_start, h.op_end, j) { "! ".bytes() } else { "+ ".bytes() };
+                push_src_line(isp, imb, itb, pf, SRC_NEW, idx.spans[op.new_idx])
+            } else { (isp, imb, itb) };
+            j' = j + 1;
+        };
+        (st.isp, st.imb, st.itb)
+    }
+}
+
+/// Builds a zero-copy `EmitPlan` in POSIX context format (`diff -c` / `-C N`).
+build_context_plan(old_idx: LineIndex, new_idx: LineIndex, ops: [DiffOp], opts: DiffFmtOpts) -> EmitPlan
+    | #invalidContext
+    | #invalidOpKind
+    | #indexOutOfBounds
+    | #nonMonotonicOp = match group_hunks(ops, old_idx.spans.len, new_idx.spans.len, opts.context) {
+    #invalidContext -> #invalidContext,
+    #invalidOpKind -> #invalidOpKind,
+    #indexOutOfBounds -> #indexOutOfBounds,
+    #nonMonotonicOp -> #nonMonotonicOp,
+    hunks -> if hunks.len == 0 { EmitPlan() } else {
+        hdr = if opts.include_headers {
+            ("*** " ++ opts.old_label ++ "\n--- " ++ opts.new_label ++ "\n").bytes()
+        } else { Bytes() };
+        (sp0, m0, t0) = push_meta([], Bytes(), 0, hdr);
+        st = loop hi {
+            initial .sp = sp0;
+            initial .mb = m0;
+            initial .tb = t0;
+            while hi < hunks.len;
+            h = hunks[hi];
+            (sp1, m1, t1) = push_meta(sp, mb, tb, "***************\n".bytes());
+            (sp2, m2, t2) = emit_context_section(sp1, m1, t1, ops, h, old_idx, 0);
+            (sp', mb', tb') = emit_context_section(sp2, m2, t2, ops, h, new_idx, 1);
+        };
+        EmitPlan(hunks:, spans: st.sp, meta_buf: st.mb, total_bytes: st.tb)
+    },
+};
+
+/// Materializes a zero-copy `EmitPlan` into `Bytes` by slicing source buffers on demand.
+materialize_plan(plan: EmitPlan, old_buf: Bytes, new_buf: Bytes) -> Bytes = loop i {
+    initial .out = Bytes();
+    while i < plan.spans.len;
+    sp = plan.spans[i];
+    seg = if sp.src == SRC_OLD { old_buf.slice(sp.start, sp.end) } else if sp.src == SRC_NEW {
+        new_buf.slice(sp.start, sp.end)
+    } else { plan.meta_buf.slice(sp.start, sp.end) };
+    out' = out ++ seg;
+}.out;
+
+local plan_to_result(
+    res: EmitPlan | #invalidContext | #invalidOpKind | #indexOutOfBounds | #nonMonotonicOp,
+    old_buf: Bytes,
+    new_buf: Bytes,
+) -> DiffFmtResult | DiffFmtErr = match res {
+    #invalidContext -> #invalidContext,
+    #invalidOpKind -> #invalidOpKind,
+    #indexOutOfBounds -> #indexOutOfBounds,
+    #nonMonotonicOp -> #nonMonotonicOp,
+    plan -> DiffFmtResult(
+        output: materialize_plan(plan, old_buf, new_buf),
+        hunks: plan.hunks,
+        span_count: plan.spans.len,
+        differ: plan.hunks.len > 0,
+    ),
+};
+
+/// Formats [old_buf] and [new_buf] under [ops] as POSIX unified diff (`-u` / `-U N`).
+format_unified(old_buf: Bytes, new_buf: Bytes, ops: [DiffOp], opts: DiffFmtOpts) -> DiffFmtResult
+    | DiffFmtErr = plan_to_result(
+    build_unified_plan(index_line_spans(old_buf), index_line_spans(new_buf), ops, opts),
+    old_buf,
+    new_buf,
+);
+
+/// Formats [old_buf] and [new_buf] under [ops] as POSIX context diff (`-c` / `-C N`).
+format_context(old_buf: Bytes, new_buf: Bytes, ops: [DiffOp], opts: DiffFmtOpts) -> DiffFmtResult
+    | DiffFmtErr = plan_to_result(
+    build_context_plan(index_line_spans(old_buf), index_line_spans(new_buf), ops, opts),
+    old_buf,
+    new_buf,
+);
+
+/// Dispatches POSIX diff formatting based on `opts.mode` (`FMT_UNIFIED` or `FMT_CONTEXT`).
+format_diff(old_buf: Bytes, new_buf: Bytes, ops: [DiffOp], opts: DiffFmtOpts) -> DiffFmtResult
+    | DiffFmtErr = if opts.mode == FMT_UNIFIED {
+    format_unified(old_buf, new_buf, ops, opts)
+} else if opts.mode == FMT_CONTEXT { format_context(old_buf, new_buf, ops, opts) } else { #invalidMode };
+
+local parse_ctx_num(bs: Bytes, lo: int) -> int | #invalidFlag | #intOverflow = if lo >= bs.len {
+    #invalidFlag
+} else {
+    st = loop {
+        initial .i = lo;
+        initial .acc = 0;
+        initial .err = 0;
+        while i < bs.len && err == 0;
+        d = b_at(bs, i) - 48;
+        (i', acc', err') = if d < 0 || d > 9 { (i, acc, 1) } else if acc > (MAX_CONTEXT_LINES - d) / 10 {
+            (i, acc, 2)
+        } else { (i + 1, acc * 10 + d, 0) };
+    };
+    if st.err == 1 { #invalidFlag } else if st.err == 2 { #intOverflow } else { st.acc }
+};
+
+/// Parses a POSIX diff context flag (`-u`, `-c`, `-UN`, `-CN`, `-U N`, `-C N`) into `(mode, context)`.
+parse_context_flag(flag: Utf8String) -> (int, int) | #invalidFlag | #intOverflow {
+    bs = flag.bytes();
+    if bs.len < 2 || b_at(bs, 0) != 45 { #invalidFlag } else {
+        c = b_at(bs, 1);
+        if bs.len == 2 && c == 117 { (FMT_UNIFIED, DEFAULT_CONTEXT) } else if bs.len == 2 && c == 99 {
+            (FMT_CONTEXT, DEFAULT_CONTEXT)
+        } else if c == 85 || c == 67 {
+            mode = if c == 85 { FMT_UNIFIED } else { FMT_CONTEXT };
+            lo = if bs.len > 2 && b_at(bs, 2) == 32 { 3 } else { 2 };
+            match parse_ctx_num(bs, lo) {
+                #invalidFlag -> #invalidFlag,
+                #intOverflow -> #intOverflow,
+                n -> (mode, n),
+            }
+        } else { #invalidFlag }
+    }
+}
