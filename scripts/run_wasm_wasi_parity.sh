@@ -3,14 +3,14 @@
 # Compiles `zed/tests/cross_target_parity/wasm_wasi_e2e_parity_rtg_tests.zed` with the pure-Zed
 # compiler, runs the test suite both non-strict and strict (`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`),
 # extracts all emitted multi-function WASM32-WASI binaries, validates every `.wasm` with
-# `/usr/bin/wasm-validate`, executes them with `/home/luke/.cargo/bin/wasmtime`, and verifies exact
+# `wasm-validate`, executes them with `wasmtime`, and verifies exact
 # observable exit-code and byte-for-byte stdout parity against native x86-64 execution.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMPILER="${ZEDC_BIN:-}"
-WASMTIME_BIN="${WASMTIME_BIN:-/home/luke/.cargo/bin/wasmtime}"
-WASM_VALIDATE_BIN="${WASM_VALIDATE_BIN:-/usr/bin/wasm-validate}"
+WASMTIME_BIN="${WASMTIME_BIN:-$(command -v wasmtime 2>/dev/null || true)}"
+WASM_VALIDATE_BIN="${WASM_VALIDATE_BIN:-$(command -v wasm-validate 2>/dev/null || true)}"
 TEST_ZED="$REPO_ROOT/zed/tests/cross_target_parity/wasm_wasi_e2e_parity_rtg_tests.zed"
 RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 
@@ -58,7 +58,17 @@ done
 
 [ -n "$COMPILER" ] || die "compiler required: pass --compiler <path> or set ZEDC_BIN=<path>"
 [ -x "$COMPILER" ] || die "compiler not found or not executable: $COMPILER"
+if [ -n "$WASMTIME_BIN" ] && [ ! -x "$WASMTIME_BIN" ]; then
+  _wt_resolved="$(command -v "$WASMTIME_BIN" 2>/dev/null || true)"
+  [ -n "$_wt_resolved" ] && WASMTIME_BIN="$_wt_resolved"
+fi
+if [ -n "$WASM_VALIDATE_BIN" ] && [ ! -x "$WASM_VALIDATE_BIN" ]; then
+  _wv_resolved="$(command -v "$WASM_VALIDATE_BIN" 2>/dev/null || true)"
+  [ -n "$_wv_resolved" ] && WASM_VALIDATE_BIN="$_wv_resolved"
+fi
+[ -n "$WASMTIME_BIN" ] || die "wasmtime not found on PATH: install wasmtime or pass --wasmtime <path> / set WASMTIME_BIN=<path>"
 [ -x "$WASMTIME_BIN" ] || die "wasmtime not found or not executable: $WASMTIME_BIN"
+[ -n "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found on PATH: install wabt (wasm-validate) or pass --wasm-validate <path> / set WASM_VALIDATE_BIN=<path>"
 [ -x "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found or not executable: $WASM_VALIDATE_BIN"
 [ -f "$TEST_ZED" ] || die "parity suite not found: $TEST_ZED"
 [ -f "$RT_SHIM_C" ] || die "runtime shim not found: $RT_SHIM_C"

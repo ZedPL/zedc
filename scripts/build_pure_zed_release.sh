@@ -5,10 +5,13 @@
 #
 # Usage:
 #   scripts/build_pure_zed_release.sh resolve-tag
+#   scripts/build_pure_zed_release.sh resolve-commit
 #   scripts/build_pure_zed_release.sh check-version-sync [--flake <path>] [--version-file <path>]
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
+#   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
+#   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
 #   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
@@ -16,6 +19,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
+STAGE1_MAIN="$REPO_ROOT/zed/selfhost/stage1_driver/main.zed"
+CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
 RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
@@ -93,6 +98,58 @@ sync_tool_version() {
   fi
   mv -f "$tmp_file" "$target_file"
   echo "==> Synced R5 ZED_TOOL_VERSION/ZED_RELEASE_VERSION=\"${ver}\" in ${target_file}" >&2
+}
+
+validate_build_commit() {
+  local raw_commit="${1:-}"
+  if [ "$raw_commit" = "unknown" ]; then
+    printf 'unknown\n'
+    return 0
+  fi
+  if ! printf '%s' "$raw_commit" | grep -Eq '^[0-9a-f]{7,40}(-dirty)?$'; then
+    die "invalid build commit '${raw_commit}' (expected 7-40 lowercase hex chars with optional -dirty, or 'unknown')"
+  fi
+  printf '%s\n' "$raw_commit"
+}
+
+resolve_build_commit() {
+  local rev dirty
+  if ! rev="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null)" || [ -z "$rev" ]; then
+    printf 'unknown\n'
+    return 0
+  fi
+  dirty="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null || true)"
+  if [ -n "$dirty" ]; then
+    printf '%s-dirty\n' "$rev"
+  else
+    printf '%s\n' "$rev"
+  fi
+}
+
+sync_build_commit() {
+  local raw_commit="$1"
+  local target_file="${2:-$CLI_TARGETS_ZED}"
+  local commit matches tmp_file
+  commit="$(validate_build_commit "$raw_commit")"
+  [ -f "$target_file" ] || die "cli_targets source file not found: ${target_file}"
+  matches="$(grep -Ec '^ZED_BUILD_COMMIT:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"[^"]*";[[:space:]]*$' "$target_file" || true)"
+  if [ "$matches" -ne 1 ]; then
+    die "expected exactly 1 ZED_BUILD_COMMIT declaration in ${target_file}, found ${matches}"
+  fi
+  tmp_file="$(mktemp "$(dirname "$target_file")/.cli_targets.XXXXXX")"
+  awk -v commit="$commit" '
+    /^ZED_BUILD_COMMIT:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"[^"]*";[[:space:]]*$/ {
+      print "ZED_BUILD_COMMIT: Utf8String = \"" commit "\";"
+      next
+    }
+    { print }
+  ' "$target_file" > "$tmp_file"
+  if ! grep -Fxq "ZED_BUILD_COMMIT: Utf8String = \"${commit}\";" "$tmp_file"; then
+    rm -f "$tmp_file"
+    die "failed to verify injected ZED_BUILD_COMMIT=\"${commit}\" in ${target_file}"
+  fi
+  mv -f "$tmp_file" "$target_file"
+  echo "==> Stamped B16 ZED_BUILD_COMMIT=\"${commit}\" in ${target_file}" >&2
 }
 
 cleanup_on_exit() {
@@ -521,6 +578,29 @@ verify_multicall_versions() {
   echo "  [version] zedc version --json & mcp initialize: ${expected_ver}"
 }
 
+verify_stage1_commit_output() {
+  local tool_bin="$1"
+  local expected_commit="$2"
+  local runner_cmd="${3:-}"
+  local ver_out ver_json
+  if [ -n "$runner_cmd" ]; then
+    # shellcheck disable=SC2086
+    ver_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$tool_bin" version | tr -d '\r\n')"
+    # shellcheck disable=SC2086
+    ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$tool_bin" version --json | tr -d '\r\n')"
+  else
+    ver_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$tool_bin" version | tr -d '\r\n')"
+    ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$tool_bin" version --json | tr -d '\r\n')"
+  fi
+  echo "  [commit] $(basename "$tool_bin") version: ${ver_out}"
+  if ! printf '%s\n' "$ver_out" | grep -Fq "commit ${expected_commit}"; then
+    die "$(basename "$tool_bin") version printed '${ver_out}', which does not contain expected build commit '${expected_commit}'"
+  fi
+  if ! printf '%s\n' "$ver_json" | grep -Fq "\"commit\":\"${expected_commit}\""; then
+    die "$(basename "$tool_bin") version --json printed '${ver_json}', which does not contain expected build commit '${expected_commit}'"
+  fi
+}
+
 infer_expected_ver_from_bin_dir() {
   local bin_dir="$1"
   local parent_name tag_cand
@@ -539,6 +619,7 @@ infer_expected_ver_from_bin_dir() {
 stage_versioned_source_tree() {
   local tag_name="$1"
   local parent_dir="$2"
+  local commit_stamp="${3:-$(resolve_build_commit)}"
   local stage_root="$parent_dir/src_stage"
   local stage_zed="$stage_root/zed"
   local stage_selfhost="$stage_zed/selfhost"
@@ -569,6 +650,7 @@ stage_versioned_source_tree() {
   done
   for entry in "$REPO_ROOT/zed/selfhost/stage1_driver"/*; do
     base="$(basename "$entry")"
+    [ "$base" = "cli_targets.zed" ] && continue
     link_or_copy_entry "$entry" "$stage_s1/$base"
   done
   for entry in "$REPO_ROOT/zed/selfhost/zedc"/*; do
@@ -580,6 +662,10 @@ stage_versioned_source_tree() {
 
   cp "$VERSION_INFO_ZED" "$stage_zedc/version_info.zed"
   sync_tool_version "$tag_name" "$stage_zedc/version_info.zed"
+  if [ -f "$CLI_TARGETS_ZED" ]; then
+    cp "$CLI_TARGETS_ZED" "$stage_s1/cli_targets.zed"
+    sync_build_commit "$commit_stamp" "$stage_s1/cli_targets.zed"
+  fi
   printf '%s\n' "$stage_root"
 }
 
@@ -675,12 +761,14 @@ cmd_build_native() {
   compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
   compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
 
-  # R5/P16: Register cleanup path BEFORE staging starts, then build a symlink-overlay
-  # source tree inside build_dir and inject the validated release version ONLY into
-  # the staged copy of version_info.zed so tracked repository files are never mutated.
-  local staged_src staged_boot_main
+  # R5/P16/B16: Register cleanup path BEFORE staging starts, then build a symlink-overlay
+  # source tree inside build_dir and inject the validated release version + build commit
+  # ONLY into the staged copies of version_info.zed and cli_targets.zed so tracked
+  # repository files are never mutated.
+  local staged_src staged_boot_main expected_commit
+  expected_commit="$(resolve_build_commit)"
   _CLEANUP_SRC_STAGE="$build_dir/src_stage"
-  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir")"
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
 
   echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
@@ -706,6 +794,19 @@ cmd_build_native() {
     fi
     echo "FIXPOINT_OK sha256(s3.o)==sha256(s4.o)=${sha_s3}"
     final_bin="$build_dir/s3_zedc${ext}"
+  fi
+
+  if [ "$target_id" = "$(detect_host_target_id)" ] \
+    && [ -f "$staged_src/zed/selfhost/stage1_driver/main.zed" ] \
+    && [ -f "$staged_src/zed/selfhost/stage1_driver/cli_targets.zed" ]; then
+    if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN"; then
+      echo "==> Verifying B16 stage1 build commit (${expected_commit}) in version output..."
+      emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s1_commit_verify.o" 0 "$boot_emit_mode" \
+        "$staged_src/zed/selfhost/stage1_driver/main.zed"
+      link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" \
+        "$build_dir/s1_commit_verify.o" "$build_dir/s1_commit_verify${ext}"
+      verify_stage1_commit_output "$build_dir/s1_commit_verify${ext}" "$expected_commit"
+    fi
   fi
 
   cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
@@ -1288,6 +1389,92 @@ cmd_resolve_tag() {
   resolve_source_tag
 }
 
+cmd_resolve_commit() {
+  [ $# -eq 0 ] || die "resolve-commit accepts no arguments"
+  resolve_build_commit
+}
+
+cmd_sync_commit() {
+  local commit_val="" cli_targets_file="$CLI_TARGETS_ZED"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --commit) commit_val="$2"; shift 2 ;;
+      --cli-targets-file) cli_targets_file="$2"; shift 2 ;;
+      *) die "unknown sync-commit argument: $1" ;;
+    esac
+  done
+  [ -n "$commit_val" ] || commit_val="$(resolve_build_commit)"
+  sync_build_commit "$commit_val" "$cli_targets_file"
+}
+
+cmd_build_stage1() {
+  local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" cc_override=""
+  local out_bin="" allow_latest=0 commit_override=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) target_id="$2"; shift 2 ;;
+      --tag) tag_name="$2"; shift 2 ;;
+      --commit) commit_override="$2"; shift 2 ;;
+      --bootstrap-bin) bootstrap_bin="$2"; shift 2 ;;
+      --bootstrap-tag) bootstrap_tag="$2"; shift 2 ;;
+      --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
+      --allow-latest) allow_latest=1; shift 1 ;;
+      --cc) cc_override="$2"; shift 2 ;;
+      --out) out_bin="$2"; shift 2 ;;
+      *) die "unknown build-stage1 argument: $1" ;;
+    esac
+  done
+  [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  [ -n "$tag_name" ] || tag_name="$(resolve_source_tag)"
+  local expected_ver expected_commit ext=""
+  expected_ver="$(validate_release_tag "$tag_name")"
+  if [ -n "$commit_override" ]; then
+    expected_commit="$(validate_build_commit "$commit_override")"
+  else
+    expected_commit="$(resolve_build_commit)"
+  fi
+  if is_windows_target "$target_id"; then ext=".exe"; fi
+  if [ -z "$out_bin" ]; then
+    out_bin="$REPO_ROOT/dist/out/zed-stage1-${target_id}${ext}"
+  fi
+  [ -f "$STAGE1_MAIN" ] || die "stage1 main source not found: ${STAGE1_MAIN}"
+
+  local cc_bin build_dir boot_emit_mode
+  cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
+  build_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage1_build.XXXXXX")"
+  mkdir -p "$(dirname "$out_bin")"
+
+  if [ -z "$bootstrap_bin" ]; then
+    bootstrap_bin="$(download_bootstrap_binary "$bootstrap_tag" "" "$allow_latest" "$bootstrap_sha256")"
+  fi
+  boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin")"
+
+  local entry_c="$build_dir/s1_cli_entry.c"
+  local rt_obj="$build_dir/rt_shim.o"
+  local tty_obj="$build_dir/mcp_tty_bridge.o"
+  write_cli_entry_c "$entry_c"
+  compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
+  compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
+
+  local staged_src staged_s1_main
+  _CLEANUP_SRC_STAGE="$build_dir"
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
+  staged_s1_main="$staged_src/zed/selfhost/stage1_driver/main.zed"
+
+  echo "==> Building stage1 (${expected_ver}, commit ${expected_commit}) for ${target_id}..."
+  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/stage1.o" 0 "$boot_emit_mode" "$staged_s1_main"
+  link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/stage1.o" "$out_bin"
+
+  cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
+  _CLEANUP_SRC_STAGE=""
+
+  if [ "$target_id" = "$(detect_host_target_id)" ]; then
+    verify_cli_version_output "$out_bin" "$expected_ver"
+    verify_stage1_commit_output "$out_bin" "$expected_commit"
+  fi
+  echo "==> Built verified stage1 binary: ${out_bin} (version=${expected_ver}, commit=${expected_commit})"
+}
+
 cmd_check_version_sync() {
   local flake_file="$REPO_ROOT/flake.nix"
   local version_file="$VERSION_INFO_ZED"
@@ -1327,14 +1514,17 @@ cmd_sync_version() {
 }
 
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | check-version-sync | sync-version | bootstrap | build-native | test-manifest | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | build-native | build-stage1 | test-manifest | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
+  resolve-commit) cmd_resolve_commit "$@" ;;
   check-version-sync) cmd_check_version_sync "$@" ;;
   sync-version) cmd_sync_version "$@" ;;
+  sync-commit) cmd_sync_commit "$@" ;;
   bootstrap) cmd_bootstrap "$@" ;;
   build-native) cmd_build_native "$@" ;;
+  build-stage1) cmd_build_stage1 "$@" ;;
   test-manifest) cmd_test_manifest "$@" ;;
   test-suite) cmd_test_suite "$@" ;;
   build-wasi) cmd_build_wasi "$@" ;;
