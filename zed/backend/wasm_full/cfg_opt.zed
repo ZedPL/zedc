@@ -1,0 +1,491 @@
+//! Structured WebAssembly 2.0 CFG optimization pass (`early_jump` + `drop_fallthroughs`, `PortCaps = []`).
+//!
+//! Implements FTLC Lowering Study item A12 over validated WebAssembly instruction byte streams:
+//! 1. `drop_fallthroughs`: eliminates unreachable dead tails after unconditional transfers, removes redundant
+//!    `br 0` before non-loop `end`/`else` (guarded by exact frame-relative stack height), and replaces
+//!    redundant `br_if 0` before non-loop `end`/`else` with `drop` (`0x1A`). Preserves `loop` `br 0` /
+//!    `br_if 0` backedges verbatim.
+//! 2. `early_jump`: threads `br d`/`br_if d`/`br_table` over empty `end`/`else`/`br d2` exit boundaries with
+//!    exact depth adjustment and label-type/arity invariance (never targeting a `loop` header into a
+//!    backedge), and collapses unreferenced `block ... end` wrappers with branch-depth remapping.
+//! 3. `@cryptosafe`: returns bytecode verbatim untouched when `cryptosafe == true`.
+
+PortCaps = [];
+
+import leb128.{decode_uleb32, get_byte, push_uleb_unchecked, set_byte};
+import opcodes_ext.{SIMD_OP};
+import wasm_full.consts.{WASM_FRAME, WASM_OP, WASM_VAL};
+import wasm_opt_br_table_helpers.{BrInst, copy_byte_slice, decode_wasm_stream, is_valid_block_ty};
+
+/// Fail-closed decode/structure error returned by `cfg_opt` entrypoints.
+type WasmCfgOptErr = #wasmCfgDecodeError;
+
+/// Per-rule rewrite counters and byte-size audit metrics for `cfg_opt.zed`.
+struct WasmCfgOptStats {
+    dead_insts_removed: int,
+    fallthrough_brs_dropped: int,
+    fallthrough_br_ifs_dropped: int,
+    early_jumps_threaded: int,
+    empty_blocks_collapsed: int,
+    passes: int,
+    bytes_before: int,
+    bytes_after: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Output of `wasm_cfg_opt`, `wasm_drop_fallthroughs`, and `wasm_early_jump`.
+struct WasmCfgOptResult { code: [int], stats: WasmCfgOptStats }
+
+local struct FrameInfo { kind: int, oi: int, eli: int, ei: int, par: int, dep: int, bt: int }
+
+local struct DropSt {
+    out: [int],
+    dead: int,
+    sp: int,
+    spk: bool,
+    psp: [int],
+    fd: int,
+    nd: int,
+    nb: int,
+    nbi: int,
+}
+
+local CFG_MODE = { #dropOnly -> 0, #earlyOnly -> 1, #full -> 2, #maxPasses -> 6 };
+
+/// Returns zero-initialized [WasmCfgOptStats] for an input body of [bytes_len] bytes.
+wasm_cfg_opt_stats_zero(bytes_len: int, untouched_cs: bool) -> WasmCfgOptStats = WasmCfgOptStats(
+    dead_insts_removed: 0,
+    fallthrough_brs_dropped: 0,
+    fallthrough_br_ifs_dropped: 0,
+    early_jumps_threaded: 0,
+    empty_blocks_collapsed: 0,
+    passes: 0,
+    bytes_before: bytes_len,
+    bytes_after: bytes_len,
+    untouched_cryptosafe: untouched_cs,
+);
+
+local gi_bi(xs: [BrInst], i: int) -> BrInst = xs[i]
+    else #outOfBounds -> @sentinel BrInst(op: -1, sub: 0, imm0: 0, imm1: 0, s: 0, e: 0);
+
+local gi_fr(fs: [FrameInfo], i: int) -> FrameInfo = fs[i]
+    else #outOfBounds -> @sentinel FrameInfo(kind: 0, oi: -1, eli: -1, ei: -1, par: -1, dep: 0, bt: -1);
+
+local bt_ar(bt: int) -> int = if bt == WASM_VAL[#blockVoid] then 0 else 1;
+
+local br_table_targets(code: [int], ins: BrInst) -> [int] = match decode_uleb32(code, ins.s + 1) {
+    #lebDecodeError -> [],
+    cd -> loop k {
+        initial .p = cd.next_pos;
+        initial .ts: [int] = [];
+        while k <= cd.value;
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> {
+                break;
+            },
+            td -> {
+                ts*.push(td.value);
+                p' = td.next_pos;
+            },
+        };
+    }.ts,
+};
+
+// --- 1. Structured Frame Tree Construction & Branch Reference Counting ---
+
+local build_frame_tree(insts: [BrInst], fn_ret_bt: int) -> ([FrameInfo], [int]) | #wasmCfgDecodeError {
+    n = insts.len;
+    if n == 0 || gi_bi(insts, n - 1).op != WASM_OP[#end] { #wasmCfgDecodeError } else {
+        st = loop i {
+            initial .fs: [FrameInfo] = [
+                FrameInfo(kind: 0, oi: -1, eli: -1, ei: n - 1, par: -1, dep: 0, bt: fn_ret_bt),
+            ];
+            initial .ifrm: [int] = [];
+            initial .stk: [int] = [0];
+            initial .fd = 0;
+            initial .ok = true;
+            while i < n && ok;
+            ins = gi_bi(insts, i);
+            cur = get_byte(stk, fd, 0);
+            if ins.op is int[0x02..=0x04] {
+                fk = if ins.op == 0x02 then 1 else if ins.op == 0x03 then 2 else 3;
+                nid = fs.len;
+                fs*.push(FrameInfo(kind: fk, oi: i, eli: -1, ei: -1, par: cur, dep: fd + 1, bt: ins.imm0));
+                ifrm*.push(nid);
+                stk' = if fd + 1 < stk.len then set_byte(stk, fd + 1, nid) else stk.push(nid);
+                fd' = fd + 1;
+            } else if ins.op == WASM_OP[#else] {
+                cf = gi_fr(fs, cur);
+                ok' = fd > 0 && cf.kind == WASM_FRAME[#if] && cf.eli < 0;
+                fs' = if ok' then fs.set(cur, cf with { eli = i }) else fs;
+                ifrm*.push(cur);
+            } else if ins.op == WASM_OP[#end] {
+                cf = gi_fr(fs, cur);
+                bad_if = cf.kind == WASM_FRAME[#if] && cf.eli < 0 && cf.bt != WASM_VAL[#blockVoid];
+                ok' = !(fd == 0 && i != n - 1 || bad_if);
+                fs' = if ok' then fs.set(cur, cf with { ei = i }) else fs;
+                ifrm*.push(cur);
+                fd' = fd - 1;
+            } else {
+                ifrm*.push(cur);
+            };
+        };
+        if !st.ok || st.fd != -1 then #wasmCfgDecodeError else (st.fs, st.ifrm)
+    }
+}
+
+local decode_and_tree(code: [int], fn_ret_bt: int) -> ([BrInst], [FrameInfo], [int])
+    | #wasmCfgDecodeError = match decode_wasm_stream(code) {
+    #wasmDecodeError -> #wasmCfgDecodeError,
+    insts -> match build_frame_tree(insts, fn_ret_bt) {
+        #wasmCfgDecodeError -> #wasmCfgDecodeError,
+        (fs, ifrm) -> (insts, fs, ifrm),
+    },
+};
+
+local frame_anc(fs: [FrameInfo], fid: int, d: int) -> int = loop k {
+    initial .cur = fid;
+    while k < d && cur > 0;
+    cur' = gi_fr(fs, cur).par;
+}.cur;
+
+local count_frame_refs(code: [int], insts: [BrInst], fs: [FrameInfo], ifrm: [int]) -> [int] {
+    init = loop k {
+        initial .r: [int] = [];
+        while k < fs.len;
+        r*.push(0);
+    }.r;
+    loop i {
+        initial .refs = init;
+        while i < insts.len;
+        ins = gi_bi(insts, i);
+        cur = get_byte(ifrm, i, 0);
+        if ins.op == WASM_OP[#br] || ins.op == WASM_OP[#brIf] {
+            t = frame_anc(fs, cur, ins.imm0);
+            refs' = set_byte(refs, t, get_byte(refs, t, 0) + 1);
+        } else if ins.op == WASM_OP[#brTable] {
+            ts = br_table_targets(code, ins);
+            refs' = loop k {
+                initial .rf = refs;
+                while k < ts.len;
+                t = frame_anc(fs, cur, get_byte(ts, k, 0));
+                rf' = set_byte(rf, t, get_byte(rf, t, 0) + 1);
+            }.rf;
+        };
+    }.refs
+}
+
+// --- 2. Pass 1: Dead Unreachable Tail Elimination & `drop_fallthroughs` ---
+
+local inst_stack_delta(ins: BrInst) -> (bool, int) {
+    op = ins.op;
+    if op is int[0x01, 0x22, 0x40, 0xd1, 0x28..=0x35, 0x45, 0x50, 0x67..=0x69, 0x79..=0x7b]
+        || op is int[0x8b..=0x91, 0x99..=0x9f, 0xa7..=0xc4] {
+        (true, 0)
+    } else if op is int[0x20, 0x23, 0x3f, 0x41..=0x44, 0xd0, 0xd2] {
+        (true, 1)
+    } else if op is int[0x0d, 0x1a, 0x21, 0x24, 0x46..=0x4f, 0x51..=0x66, 0x6a..=0x78, 0x7c..=0x8a]
+        || op is int[0x92..=0x98, 0xa0..=0xa6] { (true, -1) } else if op == WASM_OP[#select]
+        || op is int[0x36..=0x3e] { (true, -2) } else if op == WASM_OP[#prefixSimd] {
+        s = ins.sub;
+        if s == SIMD_OP[#v128Const] { (true, 1) } else if s == SIMD_OP[#v128Load]
+            || s is int[0x0f..=0x15, 0x17, 0x19, 0x1b, 0x1d, 0x1f, 0x21, 0x87..=0x88, 0xef] {
+            (true, 0)
+        } else if s == SIMD_OP[#v128Store] {
+            (true, -2)
+        } else if s is int[0x0d..=0x0e, 0x16, 0x18, 0x1a, 0x1c, 0x1e, 0x20, 0x22, 0x4e, 0x6d, 0xae, 0xba]
+            || s is int[0xce, 0xd1, 0xf0..=0xf3] { (true, -1) } else { (false, 0) }
+    } else { (false, 0) }
+}
+
+local close_frame_st(st: DropSt, code: [int], ins: BrInst, cf: FrameInfo) -> DropSt {
+    pv = get_byte(st.psp, st.fd, -1);
+    ar = if cf.bt >= 0 then bt_ar(cf.bt) else 0;
+    st with {
+        dead = 0,
+        out = copy_byte_slice(st.out, code, ins.s, ins.e),
+        sp = if pv >= 0 then pv + ar else 0,
+        spk = pv >= 0,
+        fd = st.fd - 1,
+    }
+}
+
+local step_drop_inst(st: DropSt, code: [int], ins: BrInst, nxt_op: int, cf: FrameInfo) -> DropSt {
+    op = ins.op;
+    if st.dead > 0 {
+        if op is int[0x02..=0x04] { st with { dead = st.dead + 1, nd = st.nd + 1 } } else if op
+            == WASM_OP[#end] {
+            if st.dead == 1 then close_frame_st(st, code, ins, cf) else st with {
+                dead = st.dead - 1,
+                nd = st.nd + 1,
+            }
+        } else if op == WASM_OP[#else] && st.dead == 1 {
+            st with { dead = 0, out = copy_byte_slice(st.out, code, ins.s, ins.e), sp = 0, spk = true }
+        } else { st with { nd = st.nd + 1 } }
+    } else if op is int[0x02..=0x04] {
+        ps0 = if !st.spk then -1 else if op == WASM_OP[#if] then st.sp - 1 else st.sp;
+        nd = st.fd + 1;
+        ps = if nd < st.psp.len then set_byte(st.psp, nd, ps0) else st.psp.push(ps0);
+        st with { out = copy_byte_slice(st.out, code, ins.s, ins.e), psp = ps, sp = 0, spk = true, fd = nd }
+    } else if op == WASM_OP[#else] {
+        st with { out = copy_byte_slice(st.out, code, ins.s, ins.e), sp = 0, spk = true }
+    } else if op == WASM_OP[#end] { close_frame_st(st, code, ins, cf) } else {
+        at_ex = (nxt_op == WASM_OP[#end] || nxt_op == WASM_OP[#else]) && cf.kind != WASM_FRAME[#loop];
+        if op == WASM_OP[#br] && ins.imm0 == 0 && at_ex && st.spk && cf.bt >= 0 && st.sp == bt_ar(cf.bt) {
+            st with { nb = st.nb + 1 }
+        } else if op == WASM_OP[#brIf] && ins.imm0 == 0 && at_ex {
+            st with { out = st.out.push(WASM_OP[#drop]), sp = st.sp - 1, nbi = st.nbi + 1 }
+        } else {
+            o1 = copy_byte_slice(st.out, code, ins.s, ins.e);
+            if op is int[0x00, 0x0c, 0x0e, 0x0f, 0x12, 0x13] { st with { out = o1, dead = 1 } } else {
+                (kn, dlt) = inst_stack_delta(ins);
+                if kn then st with { out = o1, sp = st.sp + dlt } else st with { out = o1, spk = false }
+            }
+        }
+    }
+}
+
+local run_drop_pass(code: [int], insts: [BrInst], fs: [FrameInfo], ifrm: [int]) -> ([int], int, int, int) {
+    fin = loop i {
+        initial .st = DropSt(out: [], dead: 0, sp: 0, spk: true, psp: [0], fd: 0, nd: 0, nb: 0, nbi: 0);
+        while i < insts.len;
+        st' = step_drop_inst(
+            st,
+            code,
+            gi_bi(insts, i),
+            gi_bi(insts, i + 1).op,
+            gi_fr(fs, get_byte(ifrm, i, 0)),
+        );
+    }.st;
+    (fin.out, fin.nd, fin.nb, fin.nbi)
+}
+
+// --- 3. Pass 2: `early_jump` Jump Threading & Unreferenced `block` Collapse ---
+
+/// Threads branch depth [d] from frame [cur_f] across empty `end`/`else`/`br d2` exit boundaries while
+/// strictly preserving exact label `btype`/arity and never targeting a `loop` header into a backedge.
+local resolve_early_jump(insts: [BrInst], fs: [FrameInfo], cur_f: int, d: int) -> int {
+    tf = gi_fr(fs, frame_anc(fs, cur_f, d));
+    if tf.kind == WASM_FRAME[#loop] || tf.kind == WASM_FRAME[#func] || tf.bt < 0 { d } else {
+        want_bt = tf.bt;
+        cur_d = gi_fr(fs, cur_f).dep;
+        loop {
+            initial .lf_id = tf.par;
+            initial .li_idx = tf.ei + 1;
+            initial .best = d;
+            initial .done = false;
+            while !done && lf_id >= 0 && li_idx < insts.len;
+            li = gi_bi(insts, li_idx);
+            if li.op == WASM_OP[#nop] {
+                li_idx' = li_idx + 1;
+            } else if li.op == WASM_OP[#br] {
+                nf = gi_fr(fs, frame_anc(fs, lf_id, li.imm0));
+                if nf.kind == WASM_FRAME[#loop] || nf.bt != want_bt {
+                    done' = true;
+                } else {
+                    best' = cur_d - nf.dep;
+                    done' = nf.kind == WASM_FRAME[#func];
+                    lf_id' = nf.par;
+                    li_idx' = nf.ei + 1;
+                };
+            } else {
+                lf = gi_fr(fs, lf_id);
+                is_ex = li.op == WASM_OP[#end] || li.op == WASM_OP[#else] && lf.kind == WASM_FRAME[#if];
+                if !is_ex || lf.bt != want_bt || lf.kind == WASM_FRAME[#loop] && li.op != WASM_OP[#end] {
+                    done' = true;
+                } else {
+                    if lf.kind != WASM_FRAME[#loop] {
+                        best' = cur_d - lf.dep;
+                    };
+                    done' = lf.kind == WASM_FRAME[#func];
+                    lf_id' = lf.par;
+                    li_idx' = lf.ei + 1;
+                };
+            };
+        }.best
+    }
+}
+
+local remap_depth(fs: [FrameInfo], rm: [int], cur_f: int, d: int) -> int = d
+    - loop k {
+        initial .c = cur_f;
+        initial .dr = 0;
+        while k < d && c > 0;
+        dr' = dr + get_byte(rm, c, 0);
+        c' = gi_fr(fs, c).par;
+    }.dr;
+
+/// Rewrites [code] either threading branches (`is_early = true`) or collapsing marked frames
+/// (`rm[fid] != 0`).
+local emit_rewritten(
+    code: [int],
+    insts: [BrInst],
+    fs: [FrameInfo],
+    ifrm: [int],
+    rm: [int],
+    is_early: bool,
+) -> ([int], int) {
+    st = loop i {
+        initial .buf: [int] = [];
+        initial .chg = 0;
+        while i < insts.len;
+        ins = gi_bi(insts, i);
+        fid = get_byte(ifrm, i, 0);
+        skip = !is_early
+            && (ins.op == WASM_OP[#block] || ins.op == WASM_OP[#end])
+            && get_byte(rm, fid, 0) != 0;
+        if !skip {
+            if ins.op == WASM_OP[#br] || ins.op == WASM_OP[#brIf] {
+                nd = if is_early then resolve_early_jump(insts, fs, fid, ins.imm0) else remap_depth(
+                    fs,
+                    rm,
+                    fid,
+                    ins.imm0,
+                );
+                buf' = if nd != ins.imm0 then push_uleb_unchecked(buf.push(ins.op), nd) else copy_byte_slice(
+                    buf,
+                    code,
+                    ins.s,
+                    ins.e,
+                );
+                chg' = chg + (if nd != ins.imm0 then 1 else 0);
+            } else if ins.op == WASM_OP[#brTable] {
+                ts = br_table_targets(code, ins);
+                if ts.len == 0 {
+                    buf' = copy_byte_slice(buf, code, ins.s, ins.e);
+                } else {
+                    tb = loop k {
+                        initial .b = push_uleb_unchecked(buf.push(WASM_OP[#brTable]), ts.len - 1);
+                        initial .dc = 0;
+                        while k < ts.len;
+                        od = get_byte(ts, k, 0);
+                        nd = if is_early then resolve_early_jump(insts, fs, fid, od) else remap_depth(
+                            fs,
+                            rm,
+                            fid,
+                            od,
+                        );
+                        b' = push_uleb_unchecked(b, nd);
+                        dc' = dc + (if nd != od then 1 else 0);
+                    };
+                    buf' = tb.b;
+                    chg' = chg + tb.dc;
+                };
+            } else {
+                buf' = copy_byte_slice(buf, code, ins.s, ins.e);
+            };
+        };
+    };
+    (st.buf, st.chg)
+}
+
+local run_collapse_pass(code: [int], insts: [BrInst], fs: [FrameInfo], ifrm: [int], emp: bool) -> (
+    [int],
+    int,
+) {
+    refs = count_frame_refs(code, insts, fs, ifrm);
+    mk = loop f {
+        initial .rm: [int] = [];
+        initial .cnt = 0;
+        while f < fs.len;
+        fi = gi_fr(fs, f);
+        ok = fi.kind == WASM_FRAME[#block] && get_byte(refs, f, 0) == 0 && (!emp || fi.oi + 1 == fi.ei);
+        rm*.push(if ok then 1 else 0);
+        cnt' = cnt + (if ok then 1 else 0);
+    };
+    if mk.cnt == 0 then (code, 0) else (emit_rewritten(code, insts, fs, ifrm, mk.rm, false)[0], mk.cnt)
+}
+
+// --- 4. Public Entrypoints (`wasm_drop_fallthroughs`, `wasm_early_jump`, `wasm_cfg_opt`) ---
+
+local run_cfg_step(code: [int], rt: int, mode: int) -> ([int], int, int, int, int, int)
+    | #wasmCfgDecodeError = match decode_and_tree(code, rt) {
+    #wasmCfgDecodeError -> #wasmCfgDecodeError,
+    (i0, f0, m0) -> {
+        (c1, nd, nb, nbi) = if mode != CFG_MODE[#earlyOnly] then run_drop_pass(code, i0, f0, m0) else (
+            code,
+            0,
+            0,
+            0,
+        );
+        if mode == CFG_MODE[#dropOnly] { (c1, nd, nb, nbi, 0, 0) } else {
+            match decode_and_tree(c1, rt) {
+                #wasmCfgDecodeError -> #wasmCfgDecodeError,
+                (i1, f1, m1) -> {
+                    (c2, ej) = emit_rewritten(c1, i1, f1, m1, [], true);
+                    match decode_and_tree(c2, rt) {
+                        #wasmCfgDecodeError -> #wasmCfgDecodeError,
+                        (i2, f2, m2) -> {
+                            (c3, eb) = run_collapse_pass(c2, i2, f2, m2, mode == CFG_MODE[#earlyOnly]);
+                            (c3, nd, nb, nbi, ej, eb)
+                        },
+                    }
+                },
+            }
+        }
+    },
+};
+
+local run_cfg_driver(code: [int], rt: int, mode: int, cs: bool) -> WasmCfgOptResult | WasmCfgOptErr = if cs {
+    WasmCfgOptResult(code:, stats: wasm_cfg_opt_stats_zero(code.len, true))
+} else {
+    lim = if mode == CFG_MODE[#full] then CFG_MODE[#maxPasses] else 1;
+    fp = loop it {
+        initial .cur = code;
+        initial .s = wasm_cfg_opt_stats_zero(code.len, false);
+        initial .ok = true;
+        initial .cont = true;
+        while it < lim && ok && cont;
+        match run_cfg_step(cur, rt, mode) {
+            #wasmCfgDecodeError -> {
+                ok' = false;
+            },
+            (nxt, nd, nb, nbi, ej, eb) -> {
+                cur' = nxt;
+                s' = s with {
+                    dead_insts_removed = s.dead_insts_removed + nd,
+                    fallthrough_brs_dropped = s.fallthrough_brs_dropped + nb,
+                    fallthrough_br_ifs_dropped = s.fallthrough_br_ifs_dropped + nbi,
+                    early_jumps_threaded = s.early_jumps_threaded + ej,
+                    empty_blocks_collapsed = s.empty_blocks_collapsed + eb,
+                    passes = it + 1,
+                    bytes_after = nxt.len,
+                };
+                cont' = nd + nb + nbi + ej + eb > 0;
+            },
+        };
+    };
+    if !fp.ok then #wasmCfgDecodeError else WasmCfgOptResult(code: fp.cur, stats: fp.s)
+};
+
+/// Runs dead unreachable tail elimination and `drop_fallthroughs` over [code], skipping `@cryptosafe`.
+wasm_drop_fallthroughs(code: [int], cryptosafe: bool) -> WasmCfgOptResult | WasmCfgOptErr = run_cfg_driver(
+    code,
+    -1,
+    CFG_MODE[#dropOnly],
+    cryptosafe,
+);
+
+/// Runs `early_jump` exit threading and empty `block ... end` collapse over [code], skipping `@cryptosafe`.
+wasm_early_jump(code: [int], cryptosafe: bool) -> WasmCfgOptResult | WasmCfgOptErr = run_cfg_driver(
+    code,
+    -1,
+    CFG_MODE[#earlyOnly],
+    cryptosafe,
+);
+
+/// Runs full bounded-fixpoint structured CFG optimization with optional return blocktype [fn_ret_btype].
+wasm_cfg_opt_with_ret(code: [int], fn_ret_btype: int, cryptosafe: bool) -> WasmCfgOptResult
+    | WasmCfgOptErr = run_cfg_driver(
+    code,
+    if is_valid_block_ty(fn_ret_btype) then fn_ret_btype else -1,
+    CFG_MODE[#full],
+    cryptosafe,
+);
+
+/// Runs full bounded-fixpoint structured CFG optimization over [code], skipping `@cryptosafe` verbatim.
+wasm_cfg_opt(code: [int], cryptosafe: bool) -> WasmCfgOptResult | WasmCfgOptErr = wasm_cfg_opt_with_ret(
+    code,
+    -1,
+    cryptosafe,
+);
