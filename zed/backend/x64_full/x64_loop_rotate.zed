@@ -1,0 +1,362 @@
+//! Loop-header bottom-test rotation for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). For simple pure natural loop headers (`<= 8` ops, non-`@cryptosafe`), keeps
+//! one entry guard before the body and duplicates the pure condition test onto the latch back-edge with an
+//! inverted conditional branch (`jcc_inv body`), eliminating the unconditional back-edge `jmp` from every hot
+//! loop iteration.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import decode.{decode_inst};
+import encode.{encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, mk_inst};
+import lower.{UnitImage};
+
+/// Constants for loop-header size cap, condition-code inversion, and sentinels.
+LR_K = { #none -> -1, #max_hdr_ops -> 8, #cc_inv_bit -> 1, #cc_max -> 15 };
+
+/// Loop-rotation pass counters returned alongside rewritten machine code.
+struct X64LoopRotateStats {
+    loops_scanned: int,
+    loops_rotated: int,
+    back_edge_jmps_removed: int,
+    header_ops_duplicated: int,
+}
+
+/// Output of `x64_loop_rotate_stream` with remapped relocation offsets and pass statistics.
+struct X64LoopRotateOut { code: [int], reloc_offs: [int], stats: X64LoopRotateStats }
+
+/// Decoded machine stream metadata used by `x64_loop_rotate_stream`.
+local struct RotDec {
+    ok: bool,
+    ins: [X64Inst],
+    offs: [int],
+    ends: [int],
+    has_r: [int],
+    r_idx: [int],
+    bt: [int],
+    is_tgt: [int],
+}
+
+/// Verified natural-loop rotation candidate (`H = [h_s..=h_e]`, `B = [h_e+1..<latch]`, `jmp H` at `latch`).
+local struct RotCand { h_s: int, h_e: int, latch: int, exit_i: int }
+
+/// Returns zero-initialized loop-rotation statistics.
+x64_loop_rotate_stats_zero() -> X64LoopRotateStats = X64LoopRotateStats(
+    loops_scanned: 0,
+    loops_rotated: 0,
+    back_edge_jmps_removed: 0,
+    header_ops_duplicated: 0,
+);
+
+/// Returns `true` iff [inst] is a pure flag-setting compare/test instruction safe to duplicate in a header.
+local is_pure_flag_op(op: int) -> bool = op == OP[#cmp_rr]
+    || op == OP[#cmp_ri]
+    || op == OP[#test_rr]
+    || op == OP[#ucomisd];
+
+/// Returns `true` iff [inst] is a pure, side-effect-free, non-relocated header op safe to duplicate onto the
+/// loop latch back-edge (never mutating `rsp`/`rbp`, memory, or calling out).
+is_pure_header_op(inst: X64Inst, has_rel: int) -> bool {
+    op = inst.op;
+    if has_rel != 0 { false } else if is_pure_flag_op(op) { true } else if inst.dst == REG[#rsp]
+        || inst.dst == REG[#rbp] { false } else {
+        op >= OP[#add_rr] && op <= OP[#xor_rr]
+            || op >= OP[#mov_rr] && op <= OP[#sub_ri]
+            || op >= OP[#and_ri] && op <= OP[#neg_r]
+            || op >= OP[#shl_ri] && op <= OP[#cmovcc]
+            || op == OP[#load_mem]
+            || op == OP[#lea_mem]
+            || op == OP[#load_sib]
+            || op == OP[#movsd_rr]
+            || op == OP[#movsd_load]
+            || op >= OP[#popcnt] && op <= OP[#tzcnt]
+            || op == OP[#nop]
+            || op == EXT_OP[#lea_sib]
+            || op == EXT_OP[#xor32_rr]
+    }
+}
+
+/// Decodes [code] and resolves per-instruction bounds, relocation ownership, and branch targets.
+local decode_rot_stream(code: [int], reloc_offs: [int]) -> RotDec {
+    dec = loop {
+        initial .off = 0;
+        initial .ins: [X64Inst] = [];
+        initial .offs: [int] = [];
+        initial .ends: [int] = [];
+        initial .ok = true;
+        while ok && off < code.len;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            dr -> {
+                ok' = dr.inst.op != OP[#jmp_reg];
+                (ins', offs', ends', off') = (
+                    ins.push(dr.inst),
+                    offs.push(off),
+                    ends.push(dr.next_off),
+                    dr.next_off,
+                );
+            },
+        };
+    };
+    n = dec.ins.len;
+    if !dec.ok || n == 0 {
+        RotDec(ok: false, ins: [], offs: [], ends: [], has_r: [], r_idx: [], bt: [], is_tgt: [])
+    } else {
+        pc2i = loop k {
+            initial .m = fill_ints(code.len + 1, LR_K[#none]);
+            while k < n;
+            m' = si(m, gi(dec.offs, k, 0), k);
+        }.m;
+        rm = loop r {
+            initial .hr = fill_ints(n, 0);
+            initial .ri = fill_ints(reloc_offs.len, LR_K[#none]);
+            initial .ok = true;
+            while ok && r < reloc_offs.len;
+            ro = gi(reloc_offs, r, LR_K[#none]);
+            f = loop k {
+                initial .hit = LR_K[#none];
+                while k < n && hit < 0;
+                if ro >= gi(dec.offs, k, 0) && ro < gi(dec.ends, k, 0) {
+                    hit' = k;
+                };
+            }.hit;
+            if f < 0 {
+                ok' = false;
+            } else {
+                (hr', ri') = (si(hr, f, 1), si(ri, r, f));
+            };
+        };
+        bm = loop k {
+            initial .bt = fill_ints(n, LR_K[#none]);
+            initial .tg = fill_ints(n, 0);
+            initial .ok = rm.ok;
+            while ok && k < n;
+            op = dec.ins[k].op;
+            if (op == OP[#jmp_rel32] || op == OP[#jcc_rel32]) && gi(rm.hr, k, 0) == 0 {
+                tpc = gi(dec.ends, k, 0) + dec.ins[k].disp;
+                ti = if tpc >= 0 && tpc < code.len then gi(pc2i, tpc, LR_K[#none]) else LR_K[#none];
+                if ti < 0 {
+                    ok' = false;
+                } else {
+                    (bt', tg') = (si(bt, k, ti), si(tg, ti, 1));
+                };
+            };
+        };
+        RotDec(
+            ok: bm.ok,
+            ins: dec.ins,
+            offs: dec.offs,
+            ends: dec.ends,
+            has_r: rm.hr,
+            r_idx: rm.ri,
+            bt: bm.bt,
+            is_tgt: bm.tg,
+        )
+    }
+}
+
+/// Verifies single-entry dominance and single-latch structure for candidate `(h_s, h_e, latch)`.
+local verify_natural_loop(d: RotDec, h_s: int, h_e: int, latch: int) -> bool {
+    n = d.ins.len;
+    loop k {
+        initial .ok = true;
+        while ok && k < n;
+        t = gi(d.bt, k, LR_K[#none]);
+        if t >= 0 {
+            in_loop = k >= h_s && k <= latch;
+            bad_ext = !in_loop && t > h_s && t <= latch;
+            bad_latch = k >= h_s && k < latch && t == h_s;
+            bad_hdr = t > h_s && t <= h_e;
+            if bad_ext || bad_latch || bad_hdr {
+                ok' = false;
+            };
+        };
+    }.ok
+}
+
+/// Scans header `[h_s ..]` for a pure `<= 8`-op condition ending in `jcc exit_i`, returning `h_e` or `-1`.
+local scan_pure_header(d: RotDec, h_s: int, latch: int) -> int {
+    lim = if h_s + LR_K[#max_hdr_ops] < latch then h_s + LR_K[#max_hdr_ops] else latch;
+    st = loop k {
+        initial .idx = h_s;
+        initial .hit = LR_K[#none];
+        initial .ok = true;
+        while ok && hit < 0 && idx < lim;
+        inst = d.ins[idx];
+        if idx > h_s && gi(d.is_tgt, idx, 0) != 0 {
+            ok' = false;
+        } else if inst.op == OP[#jcc_rel32] && gi(d.has_r, idx, 0) == 0 {
+            hit' = idx;
+        } else if is_pure_header_op(inst, gi(d.has_r, idx, 0)) {
+            idx' = idx + 1;
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok then st.hit else LR_K[#none]
+}
+
+/// Finds non-overlapping rotatable natural loops in [d], returning `(candidates, total_loops_scanned)`.
+local find_rot_cands(d: RotDec) -> ([RotCand], int) {
+    n = d.ins.len;
+    res = loop k {
+        initial .cs: [RotCand] = [];
+        initial .scanned = 0;
+        initial .last_latch = LR_K[#none];
+        while k < n;
+        if d.ins[k].op == OP[#jmp_rel32] && gi(d.has_r, k, 0) == 0 {
+            h_s = gi(d.bt, k, LR_K[#none]);
+            if h_s >= 0 && h_s < k {
+                scanned' = scanned + 1;
+                if h_s > last_latch {
+                    h_e = scan_pure_header(d, h_s, k);
+                    if h_e >= h_s && h_e + 1 < k {
+                        cc = d.ins[h_e].cc;
+                        ex = gi(d.bt, h_e, LR_K[#none]);
+                        ex_out = ex >= 0 && (ex > k || ex < h_s);
+                        if cc >= 0 && cc <= LR_K[#cc_max] && ex_out && verify_natural_loop(d, h_s, h_e, k) {
+                            cs' = cs.push(RotCand(h_s:, h_e:, latch: k, exit_i: ex));
+                            last_latch' = k;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    (res.cs, res.scanned)
+}
+
+/// Expanded instruction stream with old->new index map and duplicated-op count.
+local struct RotBuild { ni: [X64Inst], no: [int], ne: [int], nh: [int], nb: [int], o2n: [int], dup_ops: int }
+
+/// Expands each candidate latch `jmp H` into duplicated pure header ops plus `jcc_inv body_start`.
+local build_rotated_stream(d: RotDec, cands: [RotCand]) -> RotBuild {
+    n = d.ins.len;
+    lmap = loop c {
+        initial .m = fill_ints(n, LR_K[#none]);
+        while c < cands.len;
+        m' = si(m, cands[c].latch, c);
+    }.m;
+    bd = loop i {
+        initial .ni: [X64Inst] = [];
+        initial .no: [int] = [];
+        initial .ne: [int] = [];
+        initial .nh: [int] = [];
+        initial .nb: [int] = [];
+        initial .o2n = fill_ints(n, 0);
+        initial .dup_ops = 0;
+        while i < n;
+        ci = gi(lmap, i, LR_K[#none]);
+        o2n' = si(o2n, i, ni.len);
+        if ci < 0 {
+            ni' = ni.push(d.ins[i]);
+            no*.push(gi(d.offs, i, 0));
+            ne*.push(gi(d.ends, i, 0));
+            nh*.push(gi(d.has_r, i, 0));
+            nb*.push(gi(d.bt, i, LR_K[#none]));
+        } else {
+            cand = cands[ci];
+            du = loop k {
+                initial .xi = ni;
+                initial .xo = no;
+                initial .xe = ne;
+                initial .xh = nh;
+                initial .xb = nb;
+                while cand.h_s + k < cand.h_e;
+                xi' = xi.push(d.ins[cand.h_s + k]);
+                xo*.push(0);
+                xe*.push(0);
+                xh*.push(0);
+                xb*.push(LR_K[#none]);
+            };
+            inv_cc = bitXor(d.ins[cand.h_e].cc, LR_K[#cc_inv_bit]);
+            ji = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, inv_cc, 0, 0);
+            xi1 = du.xi.push(ji);
+            xo1 = du.xo.push(0);
+            xe1 = du.xe.push(0);
+            xh1 = du.xh.push(0);
+            xb1 = du.xb.push(cand.h_e + 1);
+            if cand.exit_i == cand.latch + 1 {
+                (ni', no', ne', nh', nb') = (xi1, xo1, xe1, xh1, xb1);
+            } else {
+                ej = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0);
+                ni' = xi1.push(ej);
+                no' = xo1.push(0);
+                ne' = xe1.push(0);
+                nh' = xh1.push(0);
+                nb' = xb1.push(cand.exit_i);
+            };
+            dup_ops' = dup_ops + (cand.h_e - cand.h_s + 1);
+        };
+    };
+    RotBuild(ni: bd.ni, no: bd.no, ne: bd.ne, nh: bd.nh, nb: bd.nb, o2n: bd.o2n, dup_ops: bd.dup_ops)
+}
+
+/// Rebuilds the instruction stream with rotated bottom-tested loops and re-encodes with short branches.
+local apply_rotations(code: [int], reloc_offs: [int], d: RotDec, cands: [RotCand], scanned: int) -> (
+    X64LoopRotateOut,
+    bool,
+) {
+    bd = build_rotated_stream(d, cands);
+    m = bd.ni.len;
+    bt_new = loop k {
+        initial .b = fill_ints(m, LR_K[#none]);
+        while k < m;
+        ot = gi(bd.nb, k, LR_K[#none]);
+        if ot >= 0 {
+            b' = si(b, k, gi(bd.o2n, ot, LR_K[#none]));
+        };
+    }.b;
+    (nc, no_out, ok) = encode_stream_relaxed(code, bd.ni, fill_ints(m, 1), bd.no, bd.ne, bd.nh, bt_new);
+    if !ok { (X64LoopRotateOut(code:, reloc_offs:, stats: x64_loop_rotate_stats_zero()), false) } else {
+        nrels = loop r {
+            initial .out: [int] = [];
+            while r < reloc_offs.len;
+            ri = gi(d.r_idx, r, 0);
+            delta = gi(reloc_offs, r, 0) - gi(d.offs, ri, 0);
+            out*.push(gi(no_out, gi(bd.o2n, ri, 0), 0) + delta);
+        }.out;
+        st = X64LoopRotateStats(
+            loops_scanned: scanned,
+            loops_rotated: cands.len,
+            back_edge_jmps_removed: cands.len,
+            header_ops_duplicated: bd.dup_ops,
+        );
+        (X64LoopRotateOut(code: nc, reloc_offs: nrels, stats: st), true)
+    }
+}
+
+/// Rotates eligible simple pure loop headers (`<= 8` ops, non-`@cryptosafe`) in machine stream [code] into
+/// guarded bottom-tested loops with zero unconditional back-edge `jmp` per iteration. Fails closed on
+/// `@cryptosafe` or any decode/encode anomaly.
+x64_loop_rotate_stream(code: [int], reloc_offs: [int], cryptosafe: bool) -> X64LoopRotateOut {
+    unch = X64LoopRotateOut(code:, reloc_offs:, stats: x64_loop_rotate_stats_zero());
+    if cryptosafe || code.len == 0 { unch } else {
+        d = decode_rot_stream(code, reloc_offs);
+        if !d.ok || d.ins.len == 0 { unch } else {
+            (cands, scanned) = find_rot_cands(d);
+            if cands.len == 0 {
+                X64LoopRotateOut(
+                    code:,
+                    reloc_offs:,
+                    stats: x64_loop_rotate_stats_zero() with { loops_scanned = scanned },
+                )
+            } else {
+                (out, ok) = apply_rotations(code, reloc_offs, d, cands, scanned);
+                if ok then out else unch
+            }
+        }
+    }
+}
+
+/// Applies bottom-test loop rotation to [unit], skipping `@cryptosafe` or jump-table units fail-closed.
+x64_loop_rotate_unit(unit: UnitImage) -> (UnitImage, X64LoopRotateStats) {
+    if unit.cryptosafe { (unit, x64_loop_rotate_stats_zero()) } else {
+        res = x64_loop_rotate_stream(unit.code, unit.reloc_offs, unit.cryptosafe);
+        (unit with { code = res.code, reloc_offs = res.reloc_offs }, res.stats)
+    }
+}

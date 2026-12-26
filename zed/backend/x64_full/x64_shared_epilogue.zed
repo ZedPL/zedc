@@ -1,0 +1,409 @@
+//! Shared single epilogue folding (`jmp rel8` deduplication) and upfront SysV AMD64 `frameless` / `omit_rbp`
+//! frame-ABI planning for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Folds repeated callee-saved (`rbx`/`r12..r15`) function epilogues into a
+//! single canonical epilogue targeted by 2-byte `jmp rel8` (`0xEB rel8`), and computes 16-byte-aligned
+//! upfront frame decisions preserving `rbp` for `@cryptosafe` and dynamic-frame (`alloca`) functions.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i8, gi, si};
+import decode.{decode_inst};
+import encode.{encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import par_copy.{emit1};
+import x64_abi_consts.{ABI};
+
+/// Frame-preservation reason tags explaining why `rbp` is retained instead of omitted.
+FRAME_REASON = {
+    #none -> 0,
+    #opt_disabled -> 1,
+    #cryptosafe -> 2,
+    #dynamic_frame -> 3,
+    #spills_or_stack_args -> 4,
+    #large_stack_probe -> 5,
+};
+
+/// Local constants for epilogue matching, alignment, and 4 KiB stack-probe thresholds.
+local EPI_K = {
+    #none -> -1,
+    #ret_addr_bytes -> 8,
+    #rbp_push_bytes -> 8,
+    #short_jmp_bytes -> 2,
+    #probe_page -> 4096,
+};
+
+/// Upfront SysV AMD64 frame-layout decision computed before prologue/epilogue emission.
+struct FrameAbiPlan { frameless: bool, omit_rbp: bool, sub_rsp: int, align_ok: bool, keep_rbp_reason: int }
+
+/// Shared-epilogue folding metrics returned alongside rewritten machine code.
+struct X64SharedEpiStats {
+    ret_sites: int,
+    folded_sites: int,
+    bytes_saved: int,
+    rel8_jumps: int,
+    rel32_jumps: int,
+}
+
+/// Output of `x64_shared_epilogue_stream` with remapped relocation offsets and statistics.
+struct X64SharedEpiOut { code: [int], reloc_offs: [int], stats: X64SharedEpiStats }
+
+/// Decoded machine stream metadata used by `x64_shared_epilogue_stream`.
+local struct EpiDec {
+    ok: bool,
+    ins: [X64Inst],
+    offs: [int],
+    ends: [int],
+    has_r: [int],
+    r_idx: [int],
+    bt: [int],
+    is_tgt: [int],
+}
+
+/// Returns zero-initialized shared-epilogue folding statistics.
+x64_shared_epi_stats_zero() -> X64SharedEpiStats = X64SharedEpiStats(
+    ret_sites: 0,
+    folded_sites: 0,
+    bytes_saved: 0,
+    rel8_jumps: 0,
+    rel32_jumps: 0,
+);
+
+/// Returns `true` iff `rsp` is 16-byte aligned before any `call` under SysV AMD64 entry (`rsp % 16 == 8`).
+x64_verify_call_alignment(omit_rbp: bool, callee_count: int, sub_rsp: int) -> bool {
+    rbp_b = if omit_rbp then 0 else EPI_K[#rbp_push_bytes];
+    tot = EPI_K[#ret_addr_bytes] + rbp_b + callee_count * ABI[#stack_slot_bytes] + sub_rsp;
+    sub_rsp >= 0 && callee_count >= 0 && tot mod ABI[#stack_align_bytes] == 0
+}
+
+/// Aligns stack allocation [raw_sub] upward to satisfy 16-byte SysV AMD64 call alignment.
+local align_sub_rsp(omit_rbp: bool, callee_count: int, raw_sub: int) -> int {
+    slot = ABI[#stack_slot_bytes];
+    base = if raw_sub <= 0 then 0 else (raw_sub + slot - 1) div slot * slot;
+    if x64_verify_call_alignment(omit_rbp, callee_count, base) then base else base + slot
+}
+
+/// Counts incoming stack-passed parameters (`> 6` GPR or `> 8` XMM) in block 0 of [fn].
+local count_incoming_stack_params(fn: IrFunc) -> int {
+    b0_len = gi(fn.block_len, 0, 0);
+    st = loop k {
+        initial .g = 0;
+        initial .x = 0;
+        while k < b0_len;
+        if gi(fn.ops, k, EPI_K[#none]) == IR[#param] {
+            is_f = gi(fn.types, k, 0) == TY[#f64];
+            (x', g') = (x + (if is_f then 1 else 0), g + (if is_f then 0 else 1));
+        };
+    };
+    g_stk = if st.g > ABI[#sysv_gpr_arg_max] then st.g - ABI[#sysv_gpr_arg_max] else 0;
+    x_stk = if st.x > ABI[#sysv_xmm_arg_max] then st.x - ABI[#sysv_xmm_arg_max] else 0;
+    g_stk + x_stk
+}
+
+/// Returns `true` iff [fn] contains any non-inlined call, software FMA, or checked BigInt op.
+local fn_has_real_call(fn: IrFunc) -> bool {
+    has_fma = isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+    loop i {
+        initial .found = false;
+        while i < fn.ops.len && !found;
+        (op, im) = (gi(fn.ops, i, EPI_K[#none]), gi(fn.imm, i, 0));
+        inl_dup = op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline];
+        bi_c = im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+        if ir_is_call(op) && !inl_dup || op == IR[#fma] && !has_fma || bi_c {
+            found' = true;
+        };
+    }.found
+}
+
+/// Decides upfront whether [fn] under [ra] is `frameless`, `omit_rbp`, or full-framed, preserving exact
+/// 16-byte SysV AMD64 stack alignment before every `call` and retaining `rbp` for `@cryptosafe` or `alloca`.
+compute_frame_abi(fn: IrFunc, ra: RegAllocPlan, has_alloca: bool, enable_opt: bool) -> FrameAbiPlan {
+    has_call = fn_has_real_call(fn);
+    in_stk = count_incoming_stack_params(fn);
+    raw_out = ra.max_out_stack * ABI[#stack_slot_bytes];
+    raw_need = if ra.sub_rsp > raw_out then ra.sub_rsp else raw_out;
+    reason = if !enable_opt { FRAME_REASON[#opt_disabled] } else if fn.cryptosafe {
+        FRAME_REASON[#cryptosafe]
+    } else if has_alloca { FRAME_REASON[#dynamic_frame] } else if ra.spill_slots > 0 || in_stk > 0 {
+        FRAME_REASON[#spills_or_stack_args]
+    } else if raw_need > EPI_K[#probe_page] { FRAME_REASON[#large_stack_probe] } else { FRAME_REASON[#none] };
+    omit = reason == FRAME_REASON[#none];
+    is_fl = omit && !has_call && ra.callee_count == 0 && raw_need == 0;
+    sub = if is_fl { 0 } else if omit {
+        if has_call || raw_out > 0 then align_sub_rsp(true, ra.callee_count, raw_out) else 0
+    } else { align_sub_rsp(false, ra.callee_count, raw_need) };
+    a_ok = is_fl || !has_call && sub == 0 || x64_verify_call_alignment(omit, ra.callee_count, sub);
+    FrameAbiPlan(frameless: is_fl, omit_rbp: omit, sub_rsp: sub, align_ok: a_ok, keep_rbp_reason: reason)
+}
+
+/// Emits `sub rsp, bytes`, probing each `4 KiB` guard page via a scratch `r11` load when `bytes > 4096`.
+emit_stack_alloc_probed_impl(buf: [int], bytes: int) -> [int] = if bytes <= 0 { buf } else if bytes
+    <= EPI_K[#probe_page] { emit1(buf, inst_ri(OP[#sub_ri], REG[#rsp], bytes)) } else {
+    st = loop {
+        initial .b = buf;
+        initial .rem = bytes;
+        while rem > EPI_K[#probe_page];
+        b1 = emit1(b, inst_ri(OP[#sub_ri], REG[#rsp], EPI_K[#probe_page]));
+        b' = emit1(b1, inst_mem(OP[#load_mem], REG[#r11], REG[#rsp], 0));
+        rem' = rem - EPI_K[#probe_page];
+    };
+    if st.rem > 0 then emit1(st.b, inst_ri(OP[#sub_ri], REG[#rsp], st.rem)) else st.b
+};
+
+/// Emits optional `push rbp; mov rbp, rsp` (skipped when [omit_rbp] is `true`) plus callee-saved pushes.
+emit_frame_pushes(ra: RegAllocPlan, omit_rbp: bool) -> [int] {
+    p0 = if omit_rbp { [] } else {
+        emit1(
+            emit1([], mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0)),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        )
+    };
+    loop r {
+        initial .b = p0;
+        while r < ra.callee_count;
+        b' = emit1(b, mk_inst(OP[#push_r], 0, gi(ra.callee_regs, r, 0), 0, 0, 0, 0, 0));
+    }.b
+}
+
+/// Returns `true` iff [r] is a SysV AMD64 callee-saved GPR (`rbx`, `r12`, `r13`, `r14`, or `r15`).
+local is_callee_saved_gpr(r: int) -> bool = r == REG[#rbx]
+    || r == REG[#r12]
+    || r == REG[#r13]
+    || r == REG[#r14]
+    || r == REG[#r15];
+
+/// Decodes [code] and computes per-instruction byte bounds, relocation ownership, and branch targets.
+local decode_epi_stream(code: [int], reloc_offs: [int]) -> EpiDec {
+    dec = loop {
+        initial .off = 0;
+        initial .ins: [X64Inst] = [];
+        initial .offs: [int] = [];
+        initial .ends: [int] = [];
+        initial .ok = true;
+        while ok && off < code.len;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            dr -> {
+                ok' = dr.inst.op != OP[#jmp_reg];
+                (ins', offs', ends', off') = (
+                    ins.push(dr.inst),
+                    offs.push(off),
+                    ends.push(dr.next_off),
+                    dr.next_off,
+                );
+            },
+        };
+    };
+    n = dec.ins.len;
+    if !dec.ok || n == 0 {
+        EpiDec(ok: false, ins: [], offs: [], ends: [], has_r: [], r_idx: [], bt: [], is_tgt: [])
+    } else {
+        pc2i = loop k {
+            initial .m = fill_ints(code.len + 1, EPI_K[#none]);
+            while k < n;
+            m' = si(m, gi(dec.offs, k, 0), k);
+        }.m;
+        rm = loop r {
+            initial .hr = fill_ints(n, 0);
+            initial .ri = fill_ints(reloc_offs.len, EPI_K[#none]);
+            initial .ok = true;
+            while ok && r < reloc_offs.len;
+            ro = gi(reloc_offs, r, EPI_K[#none]);
+            f = loop k {
+                initial .hit = EPI_K[#none];
+                while k < n && hit < 0;
+                if ro >= gi(dec.offs, k, 0) && ro < gi(dec.ends, k, 0) {
+                    hit' = k;
+                };
+            }.hit;
+            if f < 0 {
+                ok' = false;
+            } else {
+                (hr', ri') = (si(hr, f, 1), si(ri, r, f));
+            };
+        };
+        bm = loop k {
+            initial .bt = fill_ints(n, EPI_K[#none]);
+            initial .tg = fill_ints(n, 0);
+            initial .ok = rm.ok;
+            while ok && k < n;
+            op = dec.ins[k].op;
+            if (op == OP[#jmp_rel32] || op == OP[#jcc_rel32]) && gi(rm.hr, k, 0) == 0 {
+                tpc = gi(dec.ends, k, 0) + dec.ins[k].disp;
+                ti = if tpc >= 0 && tpc < code.len then gi(pc2i, tpc, EPI_K[#none]) else EPI_K[#none];
+                if ti < 0 {
+                    ok' = false;
+                } else {
+                    (bt', tg') = (si(bt, k, ti), si(tg, ti, 1));
+                };
+            };
+        };
+        EpiDec(
+            ok: bm.ok,
+            ins: dec.ins,
+            offs: dec.offs,
+            ends: dec.ends,
+            has_r: rm.hr,
+            r_idx: rm.ri,
+            bt: bm.bt,
+            is_tgt: bm.tg,
+        )
+    }
+}
+
+/// Matches a canonical callee-saved epilogue ending at `ret` index [ri], returning
+/// `(start_idx, callee_pops)`.
+local match_epilogue_at(d: EpiDec, ri: int) -> (int, int) {
+    if gi(d.has_r, ri, 0) != 0 || d.ins[ri].op != OP[#ret] { (EPI_K[#none], 0) } else {
+        // Optional `pop rbp` right before `ret`.
+        p0 = if ri > 0
+            && gi(d.is_tgt, ri, 0) == 0
+            && gi(d.has_r, ri - 1, 0) == 0
+            && d.ins[ri - 1].op == OP[#pop_r]
+            && d.ins[ri - 1].dst == REG[#rbp] then ri - 1 else ri;
+        // One or more callee-saved `pop rbx/r12..r15` instructions.
+        cp = loop {
+            initial .cur = p0;
+            initial .cnt = 0;
+            while cur > 0
+                && gi(d.is_tgt, cur, 0) == 0
+                && gi(d.has_r, cur - 1, 0) == 0
+                && d.ins[cur - 1].op == OP[#pop_r]
+                && is_callee_saved_gpr(d.ins[cur - 1].dst);
+            (cur', cnt') = (cur - 1, cnt + 1);
+        };
+        if cp.cnt == 0 { (EPI_K[#none], 0) } else {
+            // Optional `add rsp, sub_rsp` right before callee-saved pops.
+            s0 = if cp.cur > 0
+                && gi(d.is_tgt, cp.cur, 0) == 0
+                && gi(d.has_r, cp.cur - 1, 0) == 0
+                && d.ins[cp.cur - 1].op == OP[#add_ri]
+                && d.ins[cp.cur - 1].dst == REG[#rsp] then cp.cur - 1 else cp.cur;
+            (s0, cp.cnt)
+        }
+    }
+}
+
+/// Returns `true` iff epilogue `[s0 .. e0]` matches canonical epilogue `[s1 .. e1]`
+/// instruction-for-instruction.
+local epi_seq_eq(ins: [X64Inst], s0: int, e0: int, s1: int, e1: int) -> bool {
+    len0 = e0 - s0 + 1;
+    len0 == e1 - s1 + 1
+        && loop k {
+            initial .eq = true;
+            while eq && k < len0;
+            (a, b) = (ins[s0 + k], ins[s1 + k]);
+            eq' = a.op == b.op && a.dst == b.dst && a.src == b.src && a.imm == b.imm;
+        }.eq
+}
+
+/// Remaps [reloc_offs] through [d] and [new_offs] after stream rewriting.
+local remap_relocs(reloc_offs: [int], d: EpiDec, new_offs: [int]) -> [int] = loop r {
+    initial .out: [int] = [];
+    while r < reloc_offs.len;
+    ri = gi(d.r_idx, r, 0);
+    delta = gi(reloc_offs, r, 0) - gi(d.offs, ri, 0);
+    out*.push(gi(new_offs, ri, 0) + delta);
+}.out;
+
+/// Rewrites earlier matching epilogues in [d] to jump to canonical epilogue `(cs, ce)` and re-encodes.
+local fold_epilogues(code: [int], reloc_offs: [int], d: EpiDec, es: [int], ee: [int]) -> X64SharedEpiOut {
+    n = d.ins.len;
+    m = es.len;
+    (cs, ce) = (gi(es, m - 1, 0), gi(ee, m - 1, 0));
+    unch = X64SharedEpiOut(code:, reloc_offs:, stats: x64_shared_epi_stats_zero() with { ret_sites = m });
+    rw = loop idx {
+        initial .ins = d.ins;
+        initial .kp = fill_ints(n, 1);
+        initial .bt = d.bt;
+        initial .folded = 0;
+        initial .fmap = fill_ints(n, EPI_K[#none]);
+        while idx < m - 1;
+        (s0, e0) = (gi(es, idx, 0), gi(ee, idx, 0));
+        ep_bytes = gi(d.ends, e0, 0) - gi(d.offs, s0, 0);
+        if ep_bytes > EPI_K[#short_jmp_bytes] && epi_seq_eq(d.ins, s0, e0, cs, ce) {
+            ins' = ins.set(s0, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+            bt' = si(bt, s0, cs);
+            fmap' = si(fmap, s0, cs);
+            kp' = loop j {
+                initial .k1 = kp;
+                while s0 + 1 + j <= e0;
+                k1' = si(k1, s0 + 1 + j, 0);
+            }.k1;
+            folded' = folded + 1;
+        };
+    };
+    if rw.folded == 0 { unch } else {
+        bt2 = loop k {
+            initial .b = rw.bt;
+            while k < n;
+            t = gi(b, k, EPI_K[#none]);
+            if t >= 0 && gi(rw.fmap, t, EPI_K[#none]) >= 0 && k != t {
+                b' = si(b, k, gi(rw.fmap, t, t));
+            };
+        }.b;
+        (nc, no, ok) = encode_stream_relaxed(code, rw.ins, rw.kp, d.offs, d.ends, d.has_r, bt2);
+        if !ok || nc.len >= code.len { unch } else {
+            jc = loop k {
+                initial .r8 = 0;
+                initial .r32 = 0;
+                while k < n;
+                if gi(rw.fmap, k, EPI_K[#none]) >= 0 {
+                    dist = gi(no, cs, 0) - (gi(no, k, 0) + EPI_K[#short_jmp_bytes]);
+                    if fits_i8(dist) {
+                        r8' = r8 + 1;
+                    } else {
+                        r32' = r32 + 1;
+                    };
+                };
+            };
+            X64SharedEpiOut(
+                code: nc,
+                reloc_offs: remap_relocs(reloc_offs, d, no),
+                stats: X64SharedEpiStats(
+                    ret_sites: m,
+                    folded_sites: rw.folded,
+                    bytes_saved: code.len - nc.len,
+                    rel8_jumps: jc.r8,
+                    rel32_jumps: jc.r32,
+                ),
+            )
+        }
+    }
+}
+
+/// Folds repeated callee-saved (`rbx`/`r12..r15`) return epilogues in [code] into one canonical shared
+/// epilogue targeted via shortest 2-byte `jmp rel8` (or `jmp rel32` when out of `rel8` range). Skips
+/// `@cryptosafe` units verbatim and fails closed on any decode/encode anomaly.
+x64_shared_epilogue_stream(code: [int], reloc_offs: [int], cryptosafe: bool) -> X64SharedEpiOut {
+    unch = X64SharedEpiOut(code:, reloc_offs:, stats: x64_shared_epi_stats_zero());
+    if cryptosafe || code.len == 0 { unch } else {
+        d = decode_epi_stream(code, reloc_offs);
+        if !d.ok || d.ins.len == 0 { unch } else {
+            found = loop k {
+                initial .es: [int] = [];
+                initial .ee: [int] = [];
+                while k < d.ins.len;
+                if d.ins[k].op == OP[#ret] {
+                    (s0, cnt) = match_epilogue_at(d, k);
+                    if s0 >= 0 && cnt >= 1 {
+                        es*.push(s0);
+                        ee*.push(k);
+                    };
+                };
+            };
+            if found.es.len < 2 {
+                X64SharedEpiOut(
+                    code:,
+                    reloc_offs:,
+                    stats: x64_shared_epi_stats_zero() with { ret_sites = found.es.len },
+                )
+            } else { fold_epilogues(code, reloc_offs, d, found.es, found.ee) }
+        }
+    }
+}
