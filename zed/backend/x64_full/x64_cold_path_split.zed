@@ -1,0 +1,494 @@
+//! x86-64 hot/cold basic-block splitting pass for L1 I-cache density (`zed/backend/x64_full/`). Pure
+//! (`PortCaps = []`). Relocates cold trap / BigInt-slow / failure-atom blocks to function tail with single
+//! forward not-taken `jcc`, pruning unreachable blocks and preserving `@cryptosafe` verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import decode.{decode_inst};
+import encode.{encode_stream_relaxed};
+import inst.{OP, X64Inst, mk_inst};
+import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+
+/// Result of IR-level hot/cold partitioning, unreachable-block pruning, and tail relocation.
+struct ColdSplitIrOut {
+    fn: IrFunc,
+    order: [int],
+    cold_split_idx: int,
+    cold_blocks: int,
+    unreachable_removed: int,
+    cryptosafe_skipped: bool,
+    changed: bool,
+}
+
+/// Result of machine-code-level hot/cold block splitting and tail relocation.
+struct ColdSplitMachOut {
+    code: [int],
+    reloc_offs: [int],
+    hot_bytes_before: int,
+    hot_bytes_after: int,
+    cold_blocks_moved: int,
+    jcc_inverted: int,
+    unreachable_removed: int,
+    cryptosafe_skipped: bool,
+    changed: bool,
+    cfg_valid: bool,
+}
+
+local struct MDec { xs: [X64Inst], o: [int], e: [int], h: [int], r: [int], c: [int], b: [int], g: [int] }
+
+local struct MCfg { nb: int, bs: [int], be: [int], s0: [int], s1: [int], sc: [int], ib: [int] }
+
+local struct MEmit { xs: [X64Inst], o: [int], e: [int], h: [int], b: [int], m: [int], f: [int], l: [int] }
+
+local str_at(s: Utf8String, pat: Utf8String, off: int) -> bool = off >= 0
+    && off + pat.byte_len <= s.byte_len
+    && loop i {
+        initial .ok = true;
+        while i < pat.byte_len && ok;
+        ok' = s.byte_at(off + i) == pat.byte_at(i);
+    }.ok;
+
+local cnt_mv(ord: [int]) -> int = loop i {
+    initial .m = 0;
+    while i < ord.len;
+    m' = if gi(ord, i, 0) != i then m + 1 else m;
+}.m;
+
+local inv_map(nb: int, ord: [int]) -> [int] = loop i {
+    initial .m = fill_ints(nb, -1);
+    while i < ord.len;
+    m' = si(m, gi(ord, i, 0), i);
+}.m;
+
+/// Returns `true` iff symbol [name] denotes a cold trap, BigInt-slow, or checked-failure helper.
+x64_is_cold_symbol(name: Utf8String) -> bool {
+    a = str_at(name, "s1_int_", 0) && str_at(name, "_slow", name.byte_len - 5) || str_at(name, "s1_trap", 0);
+    b = str_at(name, "s1_panic", 0) || str_at(name, "s1_oob", 0) || str_at(name, "s1_div_by_zero", 0);
+    c = str_at(name, "s1_arr_", 0) || name == "#outOfBounds" || name == "#divByZero";
+    name.byte_len > 0 && (a || b || c)
+}
+
+/// Computes L1 I-cache line count for [byte_len] bytes (`ceil(byte_len / 64)`).
+x64_icache_lines(byte_len: int) -> int = if byte_len <= 0 then 0 else (byte_len + 63) div 64;
+
+/// Returns `true` iff basic block [b] directly contains a cold call, BigInt-slow call, or failure atom.
+x64_is_cold_ir_block(fn: IrFunc, b: int, fn_cnt: int, exts: [Utf8String], fail_tags: [int]) -> bool {
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    loop k {
+        initial .hit = false;
+        while k < bl && !hit;
+        (op, im, sym) = (gi(fn.ops, bs + k, -1), gi(fn.imm, bs + k, 0), gi(fn.a0, bs + k, -1));
+        ic = ir_is_call(op) || op == IR[#tail_call];
+        ec = ic && sym >= fn_cnt && sym - fn_cnt < exts.len && x64_is_cold_symbol(exts[sym - fn_cnt]);
+        ac = (op == IR[#ret] || op == IR[#ret_word])
+            && gi(fn.ops, sym, -1) == IR[#const_i64]
+            && loop t {
+                initial .h = false;
+                while t < fail_tags.len && !h;
+                h' = gi(fail_tags, t, -999999999) == gi(fn.imm, sym, 0);
+            }.h;
+        hit' = ic && sym >= -15 && sym <= -4 || ec || ir_is_call(op) && im == 5 || ac;
+    }.hit
+}
+
+local ir_succs(fn: IrFunc) -> ([int], [int]) {
+    (nb, n) = (fn.num_blocks, fn.ops.len);
+    r = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        while b < nb;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        ti = if bl > 0 && bs >= 0 && bs + bl <= n then bs + bl - 1 else -1;
+        op = if ti >= 0 then gi(fn.ops, ti, -1) else -1;
+        t0 = if op == IR[#jmp] then gi(fn.a0, ti, -1) else if op == IR[#br_if] then gi(fn.a1, ti, -1) else -1;
+        t1 = if op == IR[#br_if] then gi(fn.a2, ti, -1) else -1;
+        (s0', s1') = (
+            if t0 >= 0 && t0 < nb then si(s0, b, t0) else s0,
+            if t1 >= 0 && t1 < nb && t1 != t0 then si(s1, b, t1) else s1,
+        );
+    };
+    (r.s0, r.s1)
+}
+
+local cfg_reach(nb: int, s0: [int], s1: [int]) -> [int] = if nb <= 0 then [] else loop {
+    initial .v = si(fill_ints(nb, 0), 0, 1);
+    initial .q = [0];
+    initial .h = 0;
+    while h < q.len;
+    (u, h') = (gi(q, h, 0), h + 1);
+    (a, b) = (gi(s0, u, -1), gi(s1, u, -1));
+    (v1, q1) = if a >= 0 && a < nb && gi(v, a, 1) == 0 then (si(v, a, 1), q.push(a)) else (v, q);
+    (v', q') = if b >= 0 && b < nb && gi(v1, b, 1) == 0 then (si(v1, b, 1), q1.push(b)) else (v1, q1);
+}.v;
+
+local prop_cold(nb: int, reach: [int], hdr: [int], s0: [int], s1: [int], seed: [int]) -> [int] = loop rd {
+    initial .c = seed;
+    initial .chg = true;
+    while rd < 4 && chg;
+    hp = loop u {
+        initial .m = fill_ints(nb, 0);
+        while u < nb;
+        hu = gi(reach, u, 0) != 0 && gi(c, u, 0) == 0;
+        (t0, t1) = (gi(s0, u, -1), gi(s1, u, -1));
+        m1 = if hu && t0 >= 0 then si(m, t0, 1) else m;
+        m' = if hu && t1 >= 0 then si(m1, t1, 1) else m1;
+    }.m;
+    st = loop b {
+        initial .cc = c;
+        initial .did = false;
+        while b < nb;
+        (t0, t1) = (gi(s0, b, -1), gi(s1, b, -1));
+        ac = t0 >= 0 && gi(cc, t0, 0) != 0 && (t1 < 0 || gi(cc, t1, 0) != 0);
+        mk = b > 0
+            && gi(reach, b, 0) != 0
+            && gi(hdr, b, 0) == 0
+            && gi(cc, b, 0) == 0
+            && (gi(hp, b, 0) == 0 || ac);
+        (cc', did') = if mk then (si(cc, b, 1), true) else (cc, did);
+    };
+    (c', chg') = (st.cc, st.did);
+}.c;
+
+local part_blks(nb: int, reach: [int], cold: [int]) -> ([int], int, int, int) {
+    p = loop b {
+        initial .h: [int] = [];
+        initial .c: [int] = [];
+        while b < nb;
+        r = gi(reach, b, 0) != 0;
+        (h', c') = if !r then (h, c) else if gi(cold, b, 0) != 0 then (h, c.push(b)) else (h.push(b), c);
+    };
+    (p.h.concat(p.c), p.h.len, p.c.len, nb - p.h.len - p.c.len)
+}
+
+local rebuild_ir(fn: IrFunc, ord: [int]) -> IrFunc {
+    (k, bm) = (ord.len, inv_map(fn.num_blocks, ord));
+    ly = loop i {
+        initial .bs: [int] = [];
+        initial .vm = fill_ints(fn.ops.len, 0);
+        initial .os: [int] = [];
+        while i < k;
+        (s, l) = (gi(fn.block_start, gi(ord, i, 0), 0), gi(fn.block_len, gi(ord, i, 0), 0));
+        st = loop j {
+            initial .v = vm;
+            initial .o = os;
+            while j < l;
+            (v', o') = (si(v, s + j, o.len), o.push(s + j));
+        };
+        (bs', vm', os') = (bs.push(os.len), st.v, st.o);
+    };
+    fn with {
+        num_blocks = k,
+        block_start = ly.bs,
+        block_len = for b in ord { gi(fn.block_len, b, 0) },
+        ops = for o in ly.os { gi(fn.ops, o, 0) },
+        types = for o in ly.os { gi(fn.types, o, 0) },
+        a0 = for o in ly.os {
+            (op, u0) = (gi(fn.ops, o, 0), gi(fn.a0, o, 0));
+            if op == IR[#jmp] then gi(bm, u0, 0) else if ir_uses_a0(op) then gi(ly.vm, u0, u0) else u0
+        },
+        a1 = for o in ly.os {
+            (op, u1) = (gi(fn.ops, o, 0), gi(fn.a1, o, 0));
+            if op == IR[#br_if] then gi(bm, u1, 0) else if ir_uses_a1(op) then gi(ly.vm, u1, u1) else u1
+        },
+        a2 = for o in ly.os {
+            (op, u2) = (gi(fn.ops, o, 0), gi(fn.a2, o, 0));
+            if op == IR[#br_if] then gi(bm, u2, 0) else if ir_uses_a2(op) then gi(ly.vm, u2, u2) else u2
+        },
+        imm = for o in ly.os { gi(fn.imm, o, 0) },
+        secret = for o in ly.os { gi(fn.secret, o, 0) },
+        call_args = for v in fn.call_args { gi(ly.vm, v, v) },
+        phi_dsts = for v in fn.phi_dsts { gi(ly.vm, v, v) },
+        phi_srcs = for v in fn.phi_srcs { gi(ly.vm, v, v) },
+    }
+}
+
+/// Partitions Low-ZIR blocks into hot prefix and relocated cold tail, pruning unreachable dead blocks.
+x64_split_cold_ir(fn: IrFunc, fn_cnt: int, exts: [Utf8String], fail_tags: [int]) -> ColdSplitIrOut {
+    (nb, id) = (fn.num_blocks, for b in 0..<fn.num_blocks { b });
+    (ofn, oord, hc, cc, unr, ch) = if fn.cryptosafe || nb <= 1 { (fn, id, nb, 0, 0, false) } else {
+        (s0, s1) = ir_succs(fn);
+        (reach, dom) = (cfg_reach(nb, s0, s1), ir_build_dom_tree(fn));
+        hdr = loop u {
+            initial .h = fill_ints(nb, 0);
+            while u < nb;
+            (ru, t0, t1) = (gi(reach, u, 0) != 0, gi(s0, u, -1), gi(s1, u, -1));
+            h1 = if ru && t0 >= 0 && ir_dom_dominates(dom, t0, u) then si(h, t0, 1) else h;
+            h' = if ru && t1 >= 0 && ir_dom_dominates(dom, t1, u) then si(h1, t1, 1) else h1;
+        }.h;
+        seed = for b in 0..<nb {
+            if b > 0
+                && gi(reach, b, 0) != 0
+                && gi(hdr, b, 0) == 0
+                && x64_is_cold_ir_block(fn, b, fn_cnt, exts, fail_tags) then 1 else 0
+        };
+        (ord, h0, c0, u0) = part_blks(nb, reach, prop_cold(nb, reach, hdr, s0, s1, seed));
+        mv = cnt_mv(ord);
+        rb = if mv == 0 && u0 == 0 then fn else rebuild_ir(fn, ord);
+        ok = mv == 0 && u0 == 0
+            || match ir_validate(rb) { #invalidIr -> false, #cryptoViolation -> false, _ -> true };
+        c1 = (mv > 0 || u0 > 0) && ok;
+        (
+            if c1 then rb else fn,
+            if c1 then ord else id,
+            if ok then h0 else nb,
+            if ok then c0 else 0,
+            if c1 then u0 else 0,
+            c1,
+        )
+    };
+    ColdSplitIrOut(
+        fn: ofn,
+        order: oord,
+        cold_split_idx: hc,
+        cold_blocks: cc,
+        unreachable_removed: unr,
+        cryptosafe_skipped: fn.cryptosafe,
+        changed: ch,
+    )
+}
+
+/// Verifies exact reachable CFG edge isomorphism between [orig] and [split] under bijection [order].
+x64_verify_ir_cfg_equiv(orig: IrFunc, split: IrFunc, order: [int]) -> bool {
+    (os0, os1) = ir_succs(orig);
+    (ns0, ns1) = ir_succs(split);
+    (reach, bm) = (cfg_reach(orig.num_blocks, os0, os1), inv_map(orig.num_blocks, order));
+    split.num_blocks == order.len
+        && loop i {
+            initial .ok = true;
+            while i < order.len && ok;
+            ob = gi(order, i, -1);
+            (t0, t1) = (gi(os0, ob, -1), gi(os1, ob, -1));
+            e0 = gi(ns0, i, -1) == (if t0 >= 0 then gi(bm, t0, -1) else -1);
+            e1 = gi(ns1, i, -1) == (if t1 >= 0 then gi(bm, t1, -1) else -1);
+            ok' = ob >= 0 && ob < orig.num_blocks && gi(reach, ob, 0) != 0 && e0 && e1;
+        }.ok
+}
+
+local dec_mach(code: [int], rels: [int], rcold: [int]) -> MDec {
+    dec = loop {
+        initial .p = 0;
+        initial .xs: [X64Inst] = [];
+        initial .o: [int] = [];
+        initial .e: [int] = [];
+        initial .p2i = fill_ints(code.len + 1, -1);
+        initial .ok = true;
+        while ok && p < code.len;
+        match decode_inst(code, p) {
+            #decodeError -> {
+                ok' = false;
+            },
+            dr -> {
+                (ok', p2i', p') = (dr.inst.op != OP[#jmp_reg], si(p2i, p, xs.len), dr.next_off);
+                (xs', o', e') = (xs.push(dr.inst), o.push(p), e.push(dr.next_off));
+            },
+        };
+    };
+    n = dec.xs.len;
+    rm = loop r {
+        initial .h = fill_ints(n, 0);
+        initial .ri = fill_ints(rels.len, -1);
+        initial .c = fill_ints(n, 0);
+        initial .ok = dec.ok && n > 0;
+        while ok && r < rels.len;
+        rv = gi(rels, r, -1);
+        f = loop k {
+            initial .ix = -1;
+            while k < n && ix < 0;
+            ix' = if rv >= gi(dec.o, k, 0) && rv < gi(dec.e, k, 0) then k else -1;
+        }.ix;
+        ok' = f >= 0;
+        if f >= 0 {
+            (h', ri', c') = (si(h, f, 1), si(ri, r, f), if gi(rcold, r, 0) != 0 then si(c, f, 1) else c);
+        };
+    };
+    bm = loop k {
+        initial .b = fill_ints(n, -1);
+        initial .g = fill_ints(n, 0);
+        initial .ok = rm.ok;
+        while ok && k < n;
+        op = dec.xs[k].op;
+        if (op == OP[#jmp_rel32] || op == OP[#jcc_rel32]) && gi(rm.h, k, 0) == 0 {
+            tpc = gi(dec.e, k, 0) + dec.xs[k].disp;
+            ti = if tpc >= 0 && tpc <= code.len then gi(dec.p2i, tpc, -1) else -1;
+            (ok', b', g') = if ti < 0 || ti >= n then (false, b, g) else (true, si(b, k, ti), si(g, ti, 1));
+        };
+    };
+    MDec(xs: if bm.ok then dec.xs else [], o: dec.o, e: dec.e, h: rm.h, r: rm.ri, c: rm.c, b: bm.b, g: bm.g)
+}
+
+local build_mcfg(d: MDec) -> MCfg {
+    n = d.xs.len;
+    bi = loop k {
+        initial .bs: [int] = [];
+        initial .ib: [int] = [];
+        initial .sc: [int] = [];
+        while k < n;
+        pt = k > 0
+            && {
+                p = d.xs[k - 1].op;
+                p == OP[#jmp_rel32] || p == OP[#jcc_rel32] || p == OP[#ret]
+            };
+        nw = k == 0 || gi(d.g, k, 0) != 0 || pt;
+        (bs1, sc1) = if nw then (bs.push(k), sc.push(0)) else (bs, sc);
+        bid = bs1.len - 1;
+        (bs', ib', sc') = (bs1, ib.push(bid), if gi(d.c, k, 0) != 0 then si(sc1, bid, 1) else sc1);
+    };
+    nb = bi.bs.len;
+    be = for b in 0..<nb { if b + 1 < nb then gi(bi.bs, b + 1, n) else n };
+    r = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        while b < nb;
+        e = gi(be, b, n);
+        (last, lop, ibr) = (e - 1, d.xs[e - 1].op, gi(d.h, e - 1, 0) == 0);
+        tb = if gi(d.b, last, -1) >= 0 then gi(bi.ib, gi(d.b, last, 0), -1) else -1;
+        fb = if b + 1 < nb then b + 1 else -1;
+        (s0', s1') = if lop == OP[#jmp_rel32] && ibr then (
+            if tb >= 0 then si(s0, b, tb) else s0,
+            s1,
+        ) else if lop == OP[#jcc_rel32] && ibr then (
+            si(s0, b, fb),
+            if tb != fb then si(s1, b, tb) else s1,
+        ) else if lop != OP[#ret] && fb >= 0 then (si(s0, b, fb), s1) else (s0, s1);
+    };
+    MCfg(nb:, bs: bi.bs, be:, s0: r.s0, s1: r.s1, sc: bi.sc, ib: bi.ib)
+}
+
+/// Verifies that every branch in encoded machine code [code] lands on a valid decoded instruction PC.
+x64_verify_mach_cfg(code: [int]) -> bool = dec_mach(code, [], []).xs.len > 0;
+
+local pme(x: MEmit, i: X64Inst, o: int, e: int, h: int, b: int) -> MEmit {
+    x with { xs = x.xs.push(i), o = x.o.push(o), e = x.e.push(e), h = x.h.push(h), b = x.b.push(b) }
+}
+
+local emit_mach(d: MDec, cfg: MCfg, ord: [int]) -> (MEmit, int) {
+    (nb, j0) = (cfg.nb, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    e0 = MEmit(
+        xs: [],
+        o: [],
+        e: [],
+        h: [],
+        b: [],
+        m: fill_ints(d.xs.len, -1),
+        f: fill_ints(nb, -1),
+        l: fill_ints(nb, -1),
+    );
+    st = loop p {
+        initial .e = e0;
+        initial .inv = 0;
+        while p < ord.len;
+        (b, nxt) = (gi(ord, p, 0), if p + 1 < ord.len then gi(ord, p + 1, -1) else -1);
+        (s, ei) = (gi(cfg.bs, b, 0), gi(cfg.be, b, 0));
+        (last, lop) = (ei - 1, d.xs[ei - 1].op);
+        ibr = (lop == OP[#jmp_rel32] || lop == OP[#jcc_rel32]) && gi(d.h, last, 0) == 0;
+        e1 = loop k {
+            initial .x = e with { f = si(e.f, b, e.xs.len) };
+            while s + k < (if ibr then last else ei);
+            oi = s + k;
+            x1 = x with { m = si(x.m, oi, x.xs.len) };
+            x' = pme(x1, d.xs[oi], gi(d.o, oi, 0), gi(d.e, oi, 0), gi(d.h, oi, 0), -1);
+        }.x;
+        (tb, fb, ji) = (gi(cfg.ib, gi(d.b, last, 0), -1), if b + 1 < nb then b + 1 else -1, d.xs[last]);
+        (e2, inv') = if ibr && lop == OP[#jcc_rel32] then if fb == nxt then (
+            pme(e1, ji, 0, 0, 0, tb),
+            inv,
+        ) else if tb == nxt && fb >= 0 then (
+            pme(e1, ji with { cc = bitXor(ji.cc, 1) }, 0, 0, 0, fb),
+            inv + 1,
+        ) else (pme(pme(e1, ji, 0, 0, 0, tb), j0, 0, 0, 0, fb), inv) else if ibr
+            && lop == OP[#jmp_rel32] then (
+            if tb == nxt then e1 else pme(e1, ji, 0, 0, 0, tb),
+            inv,
+        ) else if lop != OP[#ret] && fb >= 0 && fb != nxt then (pme(e1, j0, 0, 0, 0, fb), inv) else (e1, inv);
+        e' = e2 with { l = si(e2.l, b, e2.xs.len) };
+    };
+    bt = for k in 0..<st.e.xs.len {
+        tb = gi(st.e.b, k, -1);
+        if tb >= 0 then gi(st.e.f, tb, -1) else -1
+    };
+    (st.e with { b = bt }, st.inv)
+}
+
+local mach_loops(nb: int, reach: [int], s0: [int], s1: [int]) -> ([int], [int]) {
+    r = loop u {
+        initial .hdr = fill_ints(nb, 0);
+        initial .inl = fill_ints(nb, 0);
+        while u < nb;
+        (t0, t1) = (gi(s0, u, -1), gi(s1, u, -1));
+        bt = if gi(reach, u, 0) == 0 then -1 else if t0 >= 0 && t0 <= u then t0 else if t1 >= 0
+            && t1 <= u then t1 else -1;
+        hdr' = if bt >= 0 then si(hdr, bt, 1) else hdr;
+        inl' = loop k {
+            initial .m = inl;
+            while bt >= 0 && bt + k <= u;
+            m' = if gi(reach, bt + k, 0) != 0 then si(m, bt + k, 1) else m;
+        }.m;
+    };
+    (r.hdr, r.inl)
+}
+
+local span_of(ord: [int], inl: [int], cold: [int], offs: [int], bs: [int], be: [int]) -> int {
+    r = loop i {
+        initial .lo = -1;
+        initial .hi = 0;
+        while i < ord.len;
+        b = gi(ord, i, 0);
+        (sp, ep) = (gi(offs, gi(bs, b, 0), 0), gi(offs, gi(be, b, 0), 0));
+        ok = gi(inl, b, 0) != 0 && gi(cold, b, 0) == 0;
+        lo' = if ok && (lo < 0 || sp < lo) then sp else lo;
+        hi' = if ok && ep > hi then ep else hi;
+    };
+    if r.lo < 0 then 0 else r.hi - r.lo
+}
+
+/// Splits hot loop bodies from cold trap/slow-path blocks in an x86-64 machine-code stream.
+x64_split_cold_mach(code: [int], reloc_offs: [int], reloc_cold: [int], cryptosafe: bool) -> ColdSplitMachOut {
+    (oc, or_, hb, ha, cc, iv, un, ch, ok) = if cryptosafe || code.len == 0 {
+        (code, reloc_offs, code.len, code.len, 0, 0, 0, false, code.len == 0 || x64_verify_mach_cfg(code))
+    } else {
+        d = dec_mach(code, reloc_offs, reloc_cold);
+        if d.xs.len == 0 { (code, reloc_offs, code.len, code.len, 0, 0, 0, false, false) } else {
+            cfg = build_mcfg(d);
+            reach = cfg_reach(cfg.nb, cfg.s0, cfg.s1);
+            (hdr, inl) = mach_loops(cfg.nb, reach, cfg.s0, cfg.s1);
+            seed = for b in 0..<cfg.nb {
+                if b > 0 && gi(reach, b, 0) != 0 && gi(hdr, b, 0) == 0 && gi(cfg.sc, b, 0) != 0 then 1 else 0
+            };
+            cold = prop_cold(cfg.nb, reach, hdr, cfg.s0, cfg.s1, seed);
+            (ord, _hc, cc0, unr) = part_blks(cfg.nb, reach, cold);
+            hb0 = span_of(for b in 0..<cfg.nb { b }, inl, [], d.o.push(code.len), cfg.bs, cfg.be);
+            if cnt_mv(ord) == 0 && unr == 0 { (code, reloc_offs, hb0, hb0, 0, 0, 0, false, true) } else {
+                (em, inv) = emit_mach(d, cfg, ord);
+                keep = fill_ints(em.xs.len, 1);
+                (out_c, no, eok) = encode_stream_relaxed(code, em.xs, keep, em.o, em.e, em.h, em.b);
+                out_r = loop r {
+                    initial .rs: [int] = [];
+                    while r < reloc_offs.len;
+                    (oi, ni) = (gi(d.r, r, -1), gi(em.m, gi(d.r, r, -1), -1));
+                    rs' = if ni >= 0 then rs.push(
+                        gi(no, ni, 0) + gi(reloc_offs, r, 0) - gi(d.o, oi, 0),
+                    ) else rs;
+                }.rs;
+                hb1 = span_of(ord, inl, cold, no.push(out_c.len), em.f, em.l);
+                if !(eok && x64_verify_mach_cfg(out_c)) {
+                    (code, reloc_offs, hb0, hb0, 0, 0, 0, false, false)
+                } else { (out_c, out_r, hb0, hb1, cc0, inv, unr, true, true) }
+            }
+        }
+    };
+    ColdSplitMachOut(
+        code: oc,
+        reloc_offs: or_,
+        hot_bytes_before: hb,
+        hot_bytes_after: ha,
+        cold_blocks_moved: cc,
+        jcc_inverted: iv,
+        unreachable_removed: un,
+        cryptosafe_skipped: cryptosafe,
+        changed: ch,
+        cfg_valid: ok,
+    )
+}

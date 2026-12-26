@@ -1,0 +1,314 @@
+//! RTG verification suite for x86-64 hot/cold basic-block splitting (`x64_cold_path_split.zed`). Covers
+//! Low-ZIR & x86-64 machine-code tail relocation, L1 I-cache density reduction, exact CFG equivalence, zero
+//! dangling jump offsets, and 3 negative controls (`@cryptosafe`, non-cold loop, unreachable dead-block
+//! cleanup).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import encode.{encode_stream_relaxed};
+import inst.{CC, OP, X64Inst, mk_inst};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import x64_cold_path_split.{
+    x64_icache_lines,
+    x64_is_cold_symbol,
+    x64_split_cold_ir,
+    x64_split_cold_mach,
+    x64_verify_ir_cfg_equiv,
+    x64_verify_mach_cfg,
+};
+
+local eq_ints(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local ir_valid_ok(fn: IrFunc) -> bool = match ir_validate(fn) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    _ -> true,
+};
+
+/// Builds a 7-block Low-ZIR loop with 2 inline cold blocks (B2 BigInt-slow, B4 `#outOfBounds` atom),
+/// optionally marking `@cryptosafe` or appending an unreachable dead block B7.
+local mk_ir_loop(cryptosafe: bool, with_cold: bool, with_unreach: bool) -> IrFunc {
+    (t, op5, op6) = (
+        TY[#i64],
+        if with_cold then IR[#call] else IR[#add],
+        if with_cold then IR[#ret] else IR[#jmp],
+    );
+    (op10, op11) = (if with_cold then IR[#const_i64] else IR[#add], if with_cold then IR[#ret] else IR[#jmp]);
+    (u5, u6, u11) = (if with_cold then -4 else 0, if with_cold then 5 else 3, if with_cold then 10 else 5);
+    (v5, i5, i10) = (if with_cold then 0 else 1, if with_cold then 5 else 0, if with_cold then 9001 else 0);
+    ops0 = [
+        IR[#param],
+        IR[#const_i64],
+        IR[#jmp],
+        IR[#cmp],
+        IR[#br_if],
+        op5,
+        op6,
+        IR[#add],
+        IR[#cmp],
+        IR[#br_if],
+        op10,
+        op11,
+        IR[#add],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#ret],
+    ];
+    a0_0 = [0, 0, 1, 0, 3, u5, u6, 0, 7, 8, 0, u11, 7, 12, 13, 12];
+    a1_0 = [0, 0, 0, 1, 2, v5, 0, 1, 0, 4, v5, 0, 1, 0, 1, 0];
+    a2_0 = [0, 0, 0, 0, 3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 6, 0];
+    imm0 = [0, 0, 0, 0, 0, i5, 0, 0, 0, 0, i10, 0, 0, 0, 0, 0];
+    ops = if with_unreach then ops0.push(IR[#const_i64]).push(IR[#ret]) else ops0;
+    a0 = if with_unreach then a0_0.push(0).push(16) else a0_0;
+    a1 = if with_unreach then a1_0.push(0).push(0) else a1_0;
+    a2 = if with_unreach then a2_0.push(0).push(0) else a2_0;
+    imm = if with_unreach then imm0.push(77).push(0) else imm0;
+    bs = if with_unreach then [0, 3, 5, 7, 10, 12, 15, 16] else [0, 3, 5, 7, 10, 12, 15];
+    bl = if with_unreach then [3, 2, 2, 3, 2, 3, 1, 2] else [3, 2, 2, 3, 2, 3, 1];
+    IrFunc(
+        cryptosafe:,
+        host_features: 0,
+        num_blocks: bs.len,
+        block_start: bs,
+        block_len: bl,
+        ops:,
+        types: fill_ints(ops.len, t),
+        a0:,
+        a1:,
+        a2:,
+        imm:,
+        secret: fill_ints(ops.len, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    )
+}
+
+local enc_stream(ins: [X64Inst], bt: [int]) -> ([int], [int], bool) {
+    n = ins.len;
+    z = fill_ints(n, 0);
+    encode_stream_relaxed([], ins, fill_ints(n, 1), z, z, z, bt)
+}
+
+local pad_cold(ins: [X64Inst], bt: [int], reps: int) -> ([X64Inst], [int]) {
+    st = loop k {
+        initial .a = ins;
+        initial .b = bt;
+        while k < reps;
+        a' = a.push(mk_inst(OP[#add_ri], 1, 0, 0, 0, 0, 0, 1));
+        b' = b.push(-1);
+    };
+    (st.a, st.b)
+}
+
+/// Builds an authentic x86-64 machine-code hot loop with 2 large inline cold blocks (~140B each) containing
+/// relocated `call_rel32` instructions, plus an optional unreachable dead block at the end.
+local mk_mach_loop(with_unreach: bool) -> ([int], [int], [int]) {
+    // 24x add_ri (~96B) + call_rel32 (cold reloc 0) + jmp -> B3 B3: add r0,r1; cmp r0,r1; jcc(l) -> B5 (falls
+    // through to B4 cold) B4: 24x add_ri (~96B) + call_rel32 (cold reloc 1) + ret B5: add_ri r0,1; cmp r0,r1;
+    // jcc(l) -> B1 (back-edge) B6: ret Optional B7 (unreachable): add_ri r0,7; ret
+    i0 = [
+        mk_inst(OP[#mov_ri32], 0, 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#mov_ri32], 1, 0, 0, 0, 0, 0, 100),
+        mk_inst(OP[#cmp_rr], 0, 1, 0, 0, 0, 0, 0),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+    ];
+    b0 = [-1, -1, -1, 0];
+    (i1, b1) = pad_cold(i0, b0, 24);
+    c0_idx = i1.len;
+    i2 = i1
+        .push(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0))
+        .push(mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b3_idx = i2.len;
+    b2 = b1.push(-1).push(b3_idx);
+    i3 = i2
+        .push(mk_inst(OP[#add_rr], 0, 1, 0, 0, 0, 0, 0))
+        .push(mk_inst(OP[#cmp_rr], 0, 1, 0, 0, 0, 0, 0))
+        .push(mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    j1_idx = i3.len - 1;
+    b3 = b2.push(-1).push(-1).push(0);
+    (i4, b4) = pad_cold(i3, b3, 24);
+    c1_idx = i4.len;
+    i5 = i4.push(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0)).push(mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0));
+    b5_idx = i5.len;
+    b5 = b4.push(-1).push(-1);
+    i6 = i5
+        .push(mk_inst(OP[#add_ri], 0, 0, 0, 0, 0, 0, 1))
+        .push(mk_inst(OP[#cmp_rr], 0, 1, 0, 0, 0, 0, 0))
+        .push(mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0))
+        .push(mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0));
+    b6 = b5.push(-1).push(-1).push(2).push(-1);
+    (ins, bt0) = if with_unreach then (
+        i6.push(mk_inst(OP[#add_ri], 0, 0, 0, 0, 0, 0, 7)).push(mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0)),
+        b6.push(-1).push(-1),
+    ) else (i6, b6);
+    bt = loop k {
+        initial .m = bt0;
+        while k < m.len;
+        m' = if k == 3 then m.set(k, b3_idx) else if k == j1_idx then m.set(k, b5_idx) else m;
+    }.m;
+    (code, offs, _ok) = enc_stream(ins, bt);
+    // Relocation byte offset is disp32 at call_rel32_start + 1
+    rels = [gi(offs, c0_idx, 0) + 1, gi(offs, c1_idx, 0) + 1];
+    (code, rels, [1, 1])
+}
+
+/// Builds a hot-only x86-64 loop with a non-cold diamond and a hot `call_rel32` (`reloc_cold = [0]`).
+local mk_mach_hot_only() -> ([int], [int], [int]) {
+    ins = [
+        mk_inst(OP[#mov_ri32], 0, 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#cmp_rr], 0, 1, 0, 0, 0, 0, 0),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0),
+        mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#add_ri], 0, 0, 0, 0, 0, 0, 2),
+        mk_inst(OP[#add_ri], 0, 0, 0, 0, 0, 0, 1),
+        mk_inst(OP[#cmp_rr], 0, 1, 0, 0, 0, 0, 0),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0),
+        mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0),
+    ];
+    bt = [-1, -1, 5, -1, 6, -1, -1, -1, 1, -1];
+    (code, offs, _ok) = enc_stream(ins, bt);
+    (code, [gi(offs, 3, 0) + 1], [0])
+}
+
+local t_symbols_and_icache() -> bool {
+    c1 = x64_is_cold_symbol("s1_int_add_slow")
+        && x64_is_cold_symbol("s1_int_mul_slow")
+        && x64_is_cold_symbol("#outOfBounds")
+        && x64_is_cold_symbol("#divByZero")
+        && x64_is_cold_symbol("s1_trap_oob")
+        && x64_is_cold_symbol("s1_arr_get_checked");
+    c2 = !x64_is_cold_symbol("hot_loop_kernel")
+        && !x64_is_cold_symbol("s1_int_fast")
+        && !x64_is_cold_symbol("");
+    c3 = x64_icache_lines(0) == 0
+        && x64_icache_lines(64) == 1
+        && x64_icache_lines(65) == 2
+        && x64_icache_lines(128) == 2;
+    c1 && c2 && c3
+}
+
+local t_ir_hot_cold_split() -> bool {
+    orig = mk_ir_loop(false, true, false);
+    res = x64_split_cold_ir(orig, 1, ["s1_int_add_slow"], [9001]);
+    ir_valid_ok(orig)
+        && res.changed
+        && !res.cryptosafe_skipped
+        && res.cold_blocks == 2
+        && res.cold_split_idx == 5
+        && res.unreachable_removed == 0
+        && eq_ints(res.order, [0, 1, 3, 5, 6, 2, 4])
+        && ir_valid_ok(res.fn)
+        && x64_verify_ir_cfg_equiv(orig, res.fn, res.order)
+}
+
+local t_mach_hot_cold_split() -> bool {
+    (code, rels, rcold) = mk_mach_loop(false);
+    res = x64_split_cold_mach(code, rels, rcold, false);
+    r0 = gi(res.reloc_offs, 0, -1);
+    r1 = gi(res.reloc_offs, 1, -1);
+    relocs_ok = res.reloc_offs.len == 2
+        && r0 > 0
+        && gi(res.code, r0 - 1, 0) == 232
+        && r1 > 0
+        && gi(res.code, r1 - 1, 0) == 232
+        && r0 >= res.hot_bytes_after
+        && r1 >= res.hot_bytes_after;
+    x64_verify_mach_cfg(code)
+        && res.changed
+        && res.cfg_valid
+        && !res.cryptosafe_skipped
+        && res.cold_blocks_moved == 2
+        && res.jcc_inverted == 2
+        && res.unreachable_removed == 0
+        && res.hot_bytes_before > 200
+        && res.hot_bytes_after > 0
+        && res.hot_bytes_after <= 64
+        && x64_icache_lines(res.hot_bytes_after) <= 2
+        && x64_icache_lines(res.hot_bytes_after) < x64_icache_lines(res.hot_bytes_before)
+        && relocs_ok
+        && x64_verify_mach_cfg(res.code)
+}
+
+/// Negative control 1: `@cryptosafe` functions MUST be preserved verbatim (IR & Mach).
+local t_neg1_cryptosafe_verbatim() -> bool {
+    ir_cs = mk_ir_loop(true, true, true);
+    ir_out = x64_split_cold_ir(ir_cs, 1, ["s1_int_add_slow"], [9001]);
+    ir_ok = ir_out.cryptosafe_skipped
+        && !ir_out.changed
+        && ir_out.cold_blocks == 0
+        && ir_out.unreachable_removed == 0
+        && eq_ints(ir_out.fn.ops, ir_cs.ops)
+        && eq_ints(ir_out.fn.block_start, ir_cs.block_start);
+    (code, rels, rcold) = mk_mach_loop(true);
+    m_out = x64_split_cold_mach(code, rels, rcold, true);
+    m_ok = m_out.cryptosafe_skipped
+        && !m_out.changed
+        && m_out.cold_blocks_moved == 0
+        && m_out.jcc_inverted == 0
+        && m_out.unreachable_removed == 0
+        && eq_ints(m_out.code, code)
+        && eq_ints(m_out.reloc_offs, rels);
+    ir_ok && m_ok
+}
+
+/// Negative control 2: non-cold loop edges and hot diamonds are never split.
+local t_neg2_non_cold_loop_never_split() -> bool {
+    ir_hot = mk_ir_loop(false, false, false);
+    ir_out = x64_split_cold_ir(ir_hot, 1, ["s1_int_add_slow"], [9001]);
+    ir_ok = ir_valid_ok(ir_hot)
+        && !ir_out.changed
+        && ir_out.cold_blocks == 0
+        && ir_out.unreachable_removed == 0
+        && eq_ints(ir_out.fn.ops, ir_hot.ops)
+        && x64_verify_ir_cfg_equiv(ir_hot, ir_out.fn, ir_out.order);
+    (code, rels, rcold) = mk_mach_hot_only();
+    m_out = x64_split_cold_mach(code, rels, rcold, false);
+    m_ok = !m_out.changed
+        && m_out.cfg_valid
+        && m_out.cold_blocks_moved == 0
+        && m_out.jcc_inverted == 0
+        && m_out.unreachable_removed == 0
+        && eq_ints(m_out.code, code)
+        && eq_ints(m_out.reloc_offs, rels);
+    ir_ok && m_ok
+}
+
+/// Negative control 3: unreachable dead-block cleanup preserves reachable CFG semantics.
+local t_neg3_unreachable_cleanup() -> bool {
+    ir_u = mk_ir_loop(false, false, true);
+    ir_out = x64_split_cold_ir(ir_u, 1, ["s1_int_add_slow"], [9001]);
+    ir_ok = ir_out.changed
+        && ir_out.cold_blocks == 0
+        && ir_out.unreachable_removed == 1
+        && ir_out.fn.num_blocks == ir_u.num_blocks - 1
+        && ir_valid_ok(ir_out.fn)
+        && x64_verify_ir_cfg_equiv(ir_u, ir_out.fn, ir_out.order);
+    (code, rels, rcold) = mk_mach_loop(true);
+    m_out = x64_split_cold_mach(code, rels, rcold, false);
+    m_ok = m_out.changed
+        && m_out.cfg_valid
+        && m_out.unreachable_removed == 1
+        && m_out.cold_blocks_moved == 2
+        && m_out.code.len < code.len
+        && x64_verify_mach_cfg(m_out.code);
+    ir_ok && m_ok
+}
+
+main() -> int {
+    e0 = if t_symbols_and_icache() then 0 else 1;
+    e1 = if t_ir_hot_cold_split() then 0 else 2;
+    e2 = if t_mach_hot_cold_split() then 0 else 4;
+    e3 = if t_neg1_cryptosafe_verbatim() then 0 else 8;
+    e4 = if t_neg2_non_cold_loop_never_split() then 0 else 16;
+    e5 = if t_neg3_unreachable_cleanup() then 0 else 32;
+    e0 + e1 + e2 + e3 + e4 + e5
+}
