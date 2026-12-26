@@ -35,7 +35,7 @@ Installing `zedpl` gives you three standalone binaries (see [Command-Line Option
 
 | Binary | What It Is | Typical Usage |
 | --- | --- | --- |
-| **`zedc`** | **Compiler, Verifier, Formatter, Test/Benchmark Runner, LSP & MCP Server.** Fast pure-Zed native compiler producing standalone executables (`< 1 MB` stripped) across all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) + WebAssembly (WASI Preview 1) + CUDA/SPIR-V GPUs with **zero LLVM, zero Xcode, and zero Windows SDK**; runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware performance-counter (PMU) scaling tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server Protocol (`zedc lsp`) and the 20-tool AI agent Model Context Protocol server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
+| **`zedc`** | **Compiler, Verifier, Formatter, Test/Benchmark Runner, LSP & MCP Server.** Fast pure-Zed native compiler with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK** (delivering tiny build times and standalone `< 1 MB` stripped executables) across all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) + `riscv64-linux` + WebAssembly (`wasm32-wasip1` & standalone) + CUDA/SPIR-V GPUs + **native pure-Zed Xilinx Kintex-7 FPGA direct `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`)**; runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware performance-counter (PMU) scaling tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server Protocol (`zedc lsp`) and the 20-tool AI agent Model Context Protocol server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
 | **`zedi`** (*"Jedi"*) | **Standalone Interpreter, JIT Script Runner & Interactive REPL.** Evaluates Zed expressions, scripts, stdin pipelines, and multi-line interactive REPL sessions directly with no explicit build step (JIT-compiled by default, or `--interp` for the reference kernel interpreter). | `zedi` *(interactive REPL)*<br>`zedi -e '1 + 2 * 3'`<br>`zedi script.zed arg1 arg2`<br>`zedi --interp script.zed` · `zedi -` *(stdin)* |
 | **`zedsh`** | **Zed-Syntax Interactive & Scripting Shell.** A `/etc/shells`-compatible interactive and scripting shell powered by Zed syntax (`#!/usr/bin/env zedsh`), featuring backtick external commands (`` `git status` ``), structured `with prop: val` options, single-stream `\|` pipelines, and failure-as-data error handling instead of silent exit-code swallowing. | `zedsh` *(interactive shell)*<br>`zedsh -c '<code...>'`<br>`zedsh deploy.zed arg1` |
 
@@ -60,7 +60,7 @@ Verify your installation:
 zedc --version && zedi --version && zedsh --version
 ```
 
-For all **16 automated distribution channels** — **one-line installers, Homebrew, Fedora/RHEL COPR, Debian/Ubuntu `.deb`, Arch Linux & Omarchy `.pkg.tar.zst`, Nix Flakes, Scoop, WinGet, Chocolatey, npm (`@zedpl/cli`), PyPI (`uv`/`pip`), Docker/GHCR, GitHub Actions (`ZedPL/setup-zed`), portable WASI (`wasmtime`), VS Code / Open VSX extensions, direct release archives, and `zedpl.org`** — see **[INSTALL.md](INSTALL.md)** (and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)).
+For all **16 automated distribution channels** — **GitHub Releases + SLSA provenance (direct archives, Debian/Ubuntu `.deb`, Fedora/RHEL `.rpm`, Arch/Omarchy `.pkg.tar.zst`, portable WASI `wasm32-wasip1`), Docker/GHCR OCI, Homebrew, Scoop, `zedpl.org` one-line installers (`install.sh`/`install.ps1`), GitHub Actions (`ZedPL/setup-zed`), `mise`/`asdf`, WinGet, Arch Linux & Omarchy `pacman` repo, Fedora/RHEL COPR, npm (`@zedpl/cli`), PyPI (`zedpl` via `uv`/`pip`), Chocolatey, VS Code Marketplace, Open VSX Registry, and `zedpl.org` live playground & `libzed` API docs** (plus Nix Flakes, all bundling self-contained `rt_shim` for zero-config native compilation) — see **[INSTALL.md](INSTALL.md)** (and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)).
 
 ---
 
@@ -112,11 +112,13 @@ New to Zed? Here is a complete walkthrough from a blank file to a standalone nat
    zedc build --strip --no-dwarf hello.zed -o hello && ./hello
    ```
 
-4. **Cross-compile out of the box across every OS/ISA pair — zero LLVM, zero Xcode, zero Windows SDK:**
+4. **Cross-compile out of the box across every OS/ISA pair & FPGA target — zero LLVM, zero Cargo, zero C++, zero Xcode, zero Windows SDK:**
    ```bash
    zedc build --target aarch64-macos --strip --no-dwarf hello.zed -o hello-macos
    zedc build --target x86_64-windows --strip --no-dwarf hello.zed -o hello.exe
+   zedc build --target riscv64-linux --strip --no-dwarf hello.zed -o hello-rv64
    zedc build --target wasm32-wasip1 --wasi hello.zed -o hello.wasm
+   zedc build --target=kintex7 --part=xc7k70t design.zed -o design.bit
    ```
 
 5. **Explore interactively in your browser:** Try the 8-lesson visual showcase and live playground (no install required) at **[zedpl.org](https://zedpl.org/)**, or read the [Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide) on the Wiki.
@@ -190,7 +192,7 @@ compute_rate(divisors: [<b>int</b>], slot: <b>int</b>) -&gt; <b>int</b> | <b>#ou
 <i>// Single `else` handles multiple failure atoms; `_` catches any remaining failure atom.</i>
 rate_or_code(divisors: [<b>int</b>], slot: <b>int</b>, stale: <b>bool</b>) -&gt; <b>int</b> {
     raw = <b>if</b> stale { <b>#staleSlot</b> } <b>else</b> { compute_rate(divisors, slot) };
-    raw <b>else</b> <b>#outOfBounds</b> -&gt; -1, <b>#divByZero</b> -&gt; 0, _ -&gt; -2
+    raw <b>else</b> <b>#outOfBounds</b> -&gt; <b><i>@sentinel</i></b> -1, <b>#divByZero</b> -&gt; <b><i>@sentinel</i></b> 0, _ -&gt; <b><i>@sentinel</i></b> -2
 }
 
 <i>// Zero-cost affine &amp; SI physical units (`degC - degC -&gt; K`, erased at compile time).</i>
@@ -211,17 +213,15 @@ ct_eq_byte(
     bitXor(bitAnd(d3, 1), 1)
 }
 
-<i>// Algebraic morphisms (`&gt;&lt;` parallel tree reduction, `.scan`) + primed-update loop.</i>
+<i>// Algebraic morphisms (`&gt;&lt;` parallel tree reduction, `.scan`) + dot-exposed `initial .acc` loop.</i>
 summarize(xs: [<b>int</b>]) {
-    par_sum = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0;
+    par_sum = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; <b><i>@sentinel</i></b> 0;
     prefixes = xs.scan(0, (a, b) -&gt; a + b);
     loop_sum = <b>loop</b> i {
-        <b>initial</b> acc = 0;
+        <b>initial</b> .acc = 0;
         <b>while</b> i &lt; xs.len;
-        v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
-        acc' = acc + v;
-        acc'
-    };
+        .acc' = .acc + xs[i];
+    }.acc;
     .count = prefixes.len;
     .sum = par_sum + loop_sum;
 }
@@ -272,9 +272,10 @@ parse_and_spin(
     (n, s.norm_total)
 }</code></pre>
 
-### Systems, Interop &amp; Numerical Highlights
+### Systems, Hardware, Interop &amp; Numerical Highlights
 
-- **Zero-LLVM Fast Builds &amp; Zero-Xcode Cross-Compilation:** Pure-Zed native backends (`x86_64`, `aarch64`, `riscv64`, `wasm32`) and built-in linkers (`zed/backend/link/`: ELF64, Mach-O 64 with built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with Windows unwind and import tables, and Wasm32 WASI) deliver fast native builds and out-of-the-box cross-compilation across all 6 native OS × CPU-architecture pairs plus `wasm32-wasip1` from any host — with zero LLVM, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`).
+- **Zero-LLVM / Zero-Cargo / Zero-C++ Tiny Build Times &amp; Zero-SDK Cross-Compilation:** Pure-Zed native backends (`x86_64`, `aarch64`, `riscv64`, `wasm32`) and built-in linkers (`zed/backend/link/`: ELF64, Mach-O 64 with built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with Windows unwind and import tables, and Wasm32 WASI) deliver tiny compile times and out-of-the-box cross-compilation across all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) plus `riscv64-linux` and `wasm32-wasip1` / standalone Wasm from any host — with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**, plus self-contained `rt_shim` bundling across all 16 distribution channels for zero-config native compilation.
+- **Native Pure-Zed Kintex-7 Direct Bitstream Backend (`--target=kintex7 --part=xc7k70t`):** Direct pure-Zed ZIR-to-silicon `.bit` compilation (`zed/backend/fpga_kintex7/`) supporting arbitrary bit-exact integer widths (`int[lo..=hi]`, `CARRY4`, `DSP48E1`, `BRAM36`/`SRL`), external don't-care (EXDC) LUT6 truth-table minimization, bounded-conflict incremental CDCL SAT sweeping, CLB packing, and miter formal equivalence checking, silicon-exact `prjxray-db` `xc7k70t` FAR geometry with `.bit` TLV headers, word-50 Hamming ECC, and UG470 startup sequences, a pure-Zed cycle-accurate `.bit` emulator/verifier (`prjxray`/`fasm2bels`/`verilator` harness support), and optional `--emit=fasm` and `--emit=sv` inspection emitters.
 - **FFI Child-Crash Containment (`@foreign` `isolate: true`):** Sandboxed foreign C/C++ library calls execute in a dedicated child worker process (`--zed-isolate-worker`) guarded by Landlock/OS sandbox policies, framed inter-process communication (IPC), and resource-handle loss tracking (`zed/selfhost/rt/ffi_isolate_handle/`). If a foreign library crashes, segfaults, or aborts, the failure is contained to the child process and returned as a deterministic `#lost` failure atom without crashing the host process or leaking handles.
 - **Chunked-50 Matrix-Chain Dynamic Programming (`zed/lib/linalg/matrix_chain_dp.zed`):** Computes exact $O(n^3)$ optimal matrix-chain parenthesization up to 50 matrices and automatically scales to $O(n)$ chunked-50 hierarchical dynamic programming (DP) for longer chains, with independent plan verification and zero-leak execution.
 
@@ -314,7 +315,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified reference-count specialization, inter-procedural scalar replacement of aggregates (SROA), scoped bump arenas (`RegionArena`), and allocation-eliding fusion.
 8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, three-tier acyclic data-dependency graphs (DDGs), deterministic Perceus resource management, set-theoretic refinement types, effect-oriented programming (EOP) without monads, and static vulnerability-class (CWE/CVE) elimination.
 9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Developer tooling, canonical formatter, checked docs, whole-codebase AST search, incremental reverse-propagation dependency-graph (RP-DAG) LSP, and the 20-tool LSP-backed MCP server (`zedc mcp`).
-10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — `667` top-level Lean 4 (`--trust=0`) modules (`804` `.lean` files total) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, and runtime invariants (not full compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function, `zed-verify` certificate replay, 4-way differential parity, and adversarial satisfiability-modulo-theories (SMT) fuzzing.
+10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — `940+` top-level Lean 4 (`--trust=0`) modules (`1,120+` `.lean` files total) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, and runtime invariants (not full compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function, `zed-verify` certificate replay, 4-way differential parity, and adversarial satisfiability-modulo-theories (SMT) fuzzing.
 11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), zero-SDK cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
 12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic fault-injection simulation (VOPR via `zedc sim`), and pure-Zed concolic SMT testing.
 
@@ -331,7 +332,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 
 ## Repository Layout
 
-- [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler packages, native/Wasm/GPU emitters, and zero-external-SDK linkers (`zed/backend/link/`)
+- [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler packages, native/Wasm/GPU emitters, direct Kintex-7 FPGA `.bit` bitstream backend (`zed/backend/fpga_kintex7/`), and zero-external-SDK linkers (`zed/backend/link/`)
 - [`zed/prelude/`](zed/prelude/) — standard Zed prelude (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
 - [`zed/grammar/`](zed/grammar/) — normative PEG lexical, surface syntax, and notation grammars
 - [`zed/lib/`](zed/lib/) — pure-Zed protocol, OS/ISA (`zed/lib/arch/`), networking (`zed/lib/net/`), and ML reference libraries (`zed/lib/ml/{llama,torch,jax}/`)
@@ -340,7 +341,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
 - [`docs/`](docs/README.md) — CLI reference ([`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md)), style guide ([`docs/ZED_STYLE_GUIDE.md`](docs/ZED_STYLE_GUIDE.md)), release notes, bootstrapping guide, and the live playground site ([`docs/site/`](docs/site/))
 - [`editors/textmate/`](editors/textmate/README.md) & [`zed/tooling/vscode_ext/`](zed/tooling/vscode_ext/) — official VS Code / Open VSX extension (`zedpl.zed-language-server`) and standalone GitHub-Linguist-compliant TextMate grammar
-- [`verify/lean/`](verify/lean/) — `667` top-level Lean 4 (`--trust=0`) modules (`804` `.lean` files total; `2,241` axiom-guarded core theorems in [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, certificate replay rules, and runtime invariants (not compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function and 4-way differential parity
+- [`verify/lean/`](verify/lean/) — `940+` top-level Lean 4 (`--trust=0`) modules (`1,120+` `.lean` files total; `2,240+` axiom-guarded core theorems in [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, certificate replay rules, and runtime invariants (not compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function and 4-way differential parity
 
 ---
 

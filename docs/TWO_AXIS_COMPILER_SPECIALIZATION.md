@@ -10,7 +10,7 @@
 
 ## 1. Executive Architectural Invariant
 
-A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom `zedc` binary—from a full cross-compiling workstation toolchain to a sub-megabyte single-target compiler or a browser-embedded `wasm32-wasi` compiler—with **zero C preprocessor `#ifdef` directives, zero Cargo feature-flag combinatorial explosion, and zero runtime dispatch overhead for excluded targets**.
+A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom `zedc` binary—from a full cross-compiling workstation toolchain (including native pure-Zed Xilinx Kintex-7 direct `.bit` bitstreams via `--target=kintex7 --part=xc7k70t`) to a sub-megabyte single-target compiler or a browser-embedded `wasm32-wasi` compiler—with **zero C preprocessor `#ifdef` directives, zero LLVM, zero Cargo/Rust, zero C++ toolchain bloat (delivering tiny pure-Zed build times), and zero runtime dispatch overhead for excluded targets**.
 
 Instead, `zedc` is parameterized by two orthogonal compile-time (stage 0, `S0`) records:
 
@@ -42,15 +42,15 @@ The repository already defines a per-target *hardware capability* struct named `
 Target module: `zed/lib/arch/host_spec.zed` (pure `SyntaxMode::DotAssign`, `PortCaps = []`).
 
 <pre><code><b>import</b> lib.arch.target.{
-  AbiKind,
-  ArchTarget,
-  IsaKind,
-  JitWxMode,
-  OsKind,
-  PeSubsystemMask,
-  PmuMode,
-  RuntimeProfile,
-  TargetInfo,
+    AbiKind,
+    ArchTarget,
+    IsaKind,
+    JitWxMode,
+    OsKind,
+    PeSubsystemMask,
+    PmuMode,
+    RuntimeProfile,
+    TargetInfo,
 };
 
 <i>/// Host parallel execution budget (mirrors `strategy::target_spec::CoreBudget`).</i>
@@ -67,11 +67,11 @@ Target module: `zed/lib/arch/host_spec.zed` (pure `SyntaxMode::DotAssign`, `Port
 
 <i>/// Axis 1: Compile-time specification of the platform on which `zedc` executes.</i>
 <b>struct</b> HostSpec {
-  arch: ArchTarget,
-  runtime: RuntimeProfile,
-  core_budget: HostCoreBudget,
-  simd_tier: HostSimdTier,
-  numeric_policy: HostNumericPolicy,
+    arch: ArchTarget,
+    runtime: RuntimeProfile,
+    core_budget: HostCoreBudget,
+    simd_tier: HostSimdTier,
+    numeric_policy: HostNumericPolicy,
 }</code></pre>
 
 ### 2.2 Derived `S0` Host Invariants & Folding Rules
@@ -81,19 +81,18 @@ Every `HostSpec` resolves at `S0` time to a deterministic set of boolean/enum co
 1. **Scheduler Collapse (`SerialCooperative` vs. `HeartbeatWorkStealing`):**
    Consistent with `zed/selfhost/codegen/strategy/target_spec.zed` (`TargetSpec::single_core`, `ThreadSupport::Forbidden`, `HostEnv::Freestanding`), the host scheduler collapses to `SerialInline` whenever:
 
-   <pre><code>host_is_serial(h: HostSpec) -&gt; <b>bool</b> =
-     h.runtime.single_core
-     || !h.runtime.threads_allowed
-     || h.runtime.kernel_mode
-     || h.core_budget == <b>#singleCore</b>
-     || h.arch == <b>#wasm32Wasip1</b>;</code></pre>
+   <pre><code>host_is_serial(h: HostSpec) -&gt; <b>bool</b> = h.runtime.single_core
+       || !h.runtime.threads_allowed
+       || h.runtime.kernel_mode
+       || h.core_budget == <b>#singleCore</b>
+       || h.arch == <b>#wasm32Wasip1</b>;</code></pre>
    When `host_is_serial(h) == true`:
    - `PeSubsystemMask.include_threads = false` and `PeSubsystemMask.include_scheduler = false`.
    - Every `ParFork`, `ParBool`, `DagSchedule`, and `ParFold` inside the compiler itself (e.g., parallel module checking or parallel function codegen) lowers inline with **zero** thread-pool, work-stealing deque, or mutex runtime calls.
 2. **Non-Atomic RC Collapse (`HostRcMode`):**
 
    <pre><code>host_rc_mode(h: HostSpec) -&gt; HostRcMode =
-     <b>if</b> host_is_serial(h) <b>then</b> <b>#nonAtomicRc</b> <b>else</b> <b>#atomicRc</b>;</code></pre>
+       <b>if</b> host_is_serial(h) <b>then</b> <b>#nonAtomicRc</b> <b>else</b> <b>#atomicRc</b>;</code></pre>
    On single-core or `wasm32-wasi` compiler builds, every compiler-internal heap object (`UnitImage`, `ZirModule`, AST arenas, interner tables) uses plain non-atomic `inc`/`dec` instead of `lock xadd` (x86-64) or `ldaddal` (AArch64), eliminating atomic bus traffic and cutting code size in hot compiler loops.
 3. **OS Substrate Selection (`zed/lib/arch/{linux,macos,windows,wasi}.zed`):**
    Matching `h.arch` selects exactly one OS substrate module; the other three OS modules become dead code and are pruned to 0 bytes:
@@ -120,26 +119,28 @@ Every `HostSpec` resolves at `S0` time to a deterministic set of boolean/enum co
 
 ### 3.1 Measured `zed/backend/**` Subsystem Inventory
 
-A direct audit of `zed/backend/**` (at base commit `origin/main`) yields **18 backend subdirectories totaling ~66,300+ LOC** of pure-Zed lowering, encoding, ABI, linking, and verification code. Every subdirectory maps cleanly to a boolean predicate on `CompilerTargetProfile`:
+A direct audit of `zed/backend/**` on `main` covers pure-Zed lowering, encoding, ABI, linking, FPGA bitstream synthesis, and verification packages across native CPUs, WebAssembly, GPUs, MCUs, HDL, and Xilinx Kintex-7 silicon. Every subdirectory maps cleanly to a boolean predicate on `CompilerTargetProfile`:
 
-| `zed/backend/` Subdirectory | Files | Measured LOC | Retained When (`CompilerTargetProfile` Predicate) |
+| `zed/backend/` Subdirectory | Core Files | Measured LOC | Retained When (`CompilerTargetProfile` Predicate) |
 | :--- | ---: | ---: | :--- |
-| `x64_full/` (+ `x64/`, `native_x64.zed`) | 50+ | 14,606+ | `targets.x86_64_linux \|\| targets.x86_64_macos \|\| targets.x86_64_windows` |
-| `arm64_full/` (+ `arm64/`, `native_arm64.zed`) | 47+ | 15,322+ | `targets.aarch64_linux \|\| targets.aarch64_macos \|\| targets.aarch64_windows` |
-| `wasm_full/` (+ `wasm/`, `wasm_simd/`, `wasm*.zed`) | 42+ | 11,787+ | `targets.wasm32_wasi` |
-| `link/` (`elf64`, `macho64`, `pe_coff`, `wasm32_wasi`, `icf`, `unit_image`) | 25 | 8,403 | Always retains `unit_image` + `icf`; per-format linkers gated by target OS (`elf64` / `macho64` / `pe_coff` / `wasm32_wasi`) |
-| `abi/` (`inst_x64`, `inst_arm64`, `seh_arm64`, `seh_cfi`, `regalloc*`, `sched*`) | 24 | 8,004 | Core `regalloc`/`sched` retained for any native ISA; `inst_x64` gated on x64, `inst_arm64` + `seh_arm64` gated on arm64 |
-| `gpu_full/` (`cuda_emit`, `spirv_emit`, `ozaki_*`, `quant_*`, `tile_schedule`) | 11 | 4,633 | `targets.gpu_cuda \|\| targets.gpu_spirv \|\| targets.gpu_metal` |
-| `gpu_verify/` (+ `gpu_verify.zed`) | 5 | 1,427+ | `subsystems.gpu_verify && any_gpu_target(targets)` |
-| `mop_verify/` | 10 | 2,684 | `subsystems.mop_verify` |
-| `hdl/` (+ `hdl.zed`) | 8 | 2,375+ | `targets.hdl_verilog` |
-| `mlir_llvm/` (+ `mlir_llvm.zed`) | 7 | 2,130+ | `targets.mlir_llvm` |
-| `mcu/` (`cordic`, `emit`, `fixed`, `layout`, `targets`) | 6 | 1,845+ | `targets.mcu_cortex_m0 \|\| targets.mcu_cortex_m4 \|\| targets.mcu_rv32im \|\| targets.mcu_avr \|\| targets.mcu_xtensa` |
-| `dist_exec/` (+ `dist_exec.zed`) | 6 | 1,626+ | `subsystems.dist_exec` |
-| `approx_quant/` (+ `approx_quant.zed`) | 5 | 1,449+ | `subsystems.numeric_emulation \|\| any_gpu_target(targets) \|\| any_mcu_target(targets)` |
-| `edge_tests/` (+ `edge_tests.zed`) | 4 | 567+ | Test-only root (`zedc_entry_smoke`), **0 B in all release profiles** |
+| `x64_full/` (+ `x64/`) | 198 | 83,247 | `targets.x86_64_linux \|\| targets.x86_64_macos \|\| targets.x86_64_windows` |
+| `arm64_full/` (+ `arm64/`) | 119 | 44,574 | `targets.aarch64_linux \|\| targets.aarch64_macos \|\| targets.aarch64_windows` |
+| `wasm_full/` (+ `wasm/`, `wasm_simd/`) | 93 | 33,265 | `targets.wasm32_wasi` |
+| `fpga_kintex7/` (`--target=kintex7 --part=xc7k70t`) | 46 | 21,548 | `targets.fpga_kintex7` |
+| `gpu_full/` (`cuda_emit`, `spirv_emit`, `ozaki_*`, `quant_*`, `tile_schedule`) | 48 | 18,229 | `targets.gpu_cuda \|\| targets.gpu_spirv \|\| targets.gpu_metal` |
+| `riscv64_full/` (`rv64gcv`, vector/bitmanip passes) | 35 | 14,878 | `targets.riscv64_linux` |
+| `link/` (`elf64`, `macho64`, `pe_coff`, `wasm32_wasi`, `icf`, `unit_image`) | 31 | 11,385 | Always retains `unit_image` + `icf`; per-format linkers gated by target OS (`elf64` / `macho64` / `pe_coff` / `wasm32_wasi`) |
+| `abi/` (`inst_x64`, `inst_arm64`, `seh_arm64`, `seh_cfi`, `regalloc*`, `sched*`) | 27 | 8,753 | Core `regalloc`/`sched` retained for any native ISA; `inst_x64` gated on x64, `inst_arm64` + `seh_arm64` gated on arm64 |
+| `mcu/` + `mcu_{full,cortex_m,rv32,avr8}/` (`cordic`, `emit`, `fixed`, `layout`, `targets`) | 43 | 16,182 | `targets.mcu_cortex_m0 \|\| targets.mcu_cortex_m4 \|\| targets.mcu_rv32im \|\| targets.mcu_avr \|\| targets.mcu_xtensa` |
+| `hdl/` + `hdl_full/` | 19 | 7,156 | `targets.hdl_verilog` |
+| `mop_verify/` | 15 | 4,956 | `subsystems.mop_verify` |
+| `mlir_llvm/` | 7 | 2,697 | `targets.mlir_llvm` |
+| `dist_exec/` | 7 | 2,238 | `subsystems.dist_exec` |
+| `approx_quant/` | 4 | 1,566 | `subsystems.numeric_emulation \|\| any_gpu_target(targets) \|\| any_mcu_target(targets)` |
+| `gpu_verify/` | 4 | 1,484 | `subsystems.gpu_verify && any_gpu_target(targets)` |
+| `edge_tests/` | 4 | 643 | Test-only root (`zedc_entry_smoke`), **0 B in all release profiles** |
 
-**Key quantitative takeaway:** A `x86_64-linux-self` build needs only `x64_full` + `x64` + `link/{unit_image,icf,elf64_*}` + `abi/{core,inst_x64}`. It strips **~45,000+ LOC** of unreachable backend code (`arm64_full`, `wasm_full`, `gpu_full`, `gpu_verify`, `hdl`, `mlir_llvm`, `mcu`, `dist_exec`, `approx_quant`, `macho64_link`, `pe_coff_link`, `wasm32_wasi_link`, `inst_arm64`, `seh_arm64`, and `edge_tests`)—**over 68% of `zed/backend/**` source volume**—plus optional CLI subsystems (LSP, MCP, REPL, live debug, proof/ABI tools) when configured for ultra-compact mode.
+**Key quantitative takeaway:** A `x86_64-linux-self` build needs only `x64_full` + `x64` + `link/{unit_image,icf,elf64_*}` + `abi/{core,inst_x64}`. It strips **~180,000+ LOC** of unreachable backend code (`arm64_full`, `riscv64_full`, `wasm_full`, `fpga_kintex7`, `gpu_full`, `gpu_verify`, `hdl`/`hdl_full`, `mlir_llvm`, `mcu*`, `dist_exec`, `approx_quant`, `macho64_link`, `pe_coff_link`, `wasm32_wasi_link`, `inst_arm64`, `seh_arm64`, and `edge_tests`)—**over 65% of `zed/backend/**` source volume**—plus optional CLI subsystems (LSP, MCP, REPL, live debug, proof/ABI tools) when configured for ultra-compact mode.
 
 ### 3.2 Pure-Zed `CompilerTargetProfile` Type Definition
 
@@ -150,58 +151,60 @@ Target module: `zed/selfhost/zedc/zedc_profiles.zed` (pure `SyntaxMode::DotAssig
 <i>/// Exact closed bitset-as-struct of output targets compiled into `zedc`.</i>
 <i>/// Every field is an S0 constant when constructed by a profile preset.</i>
 <b>struct</b> TargetEnableSet {
-  <i>// Canonical 7 release targets (`pure_zed_cmd.zed::ReleaseTargetTriple`)</i>
-  x86_64_linux: <b>bool</b>,
-  aarch64_linux: <b>bool</b>,
-  x86_64_macos: <b>bool</b>,
-  aarch64_macos: <b>bool</b>,
-  x86_64_windows: <b>bool</b>,
-  aarch64_windows: <b>bool</b>,
-  wasm32_wasi: <b>bool</b>,
-  <i>// Accelerators, HDL, and IR bridges (`zed/backend/{gpu_full,hdl,mlir_llvm}`)</i>
-  gpu_cuda: <b>bool</b>,
-  gpu_spirv: <b>bool</b>,
-  gpu_metal: <b>bool</b>,
-  hdl_verilog: <b>bool</b>,
-  mlir_llvm: <b>bool</b>,
-  <i>// Embedded MCU targets (`zed/backend/mcu/targets.zed` + extensibility)</i>
-  mcu_cortex_m0: <b>bool</b>,
-  mcu_cortex_m4: <b>bool</b>,
-  mcu_rv32im: <b>bool</b>,
-  mcu_avr: <b>bool</b>,
-  mcu_xtensa: <b>bool</b>,
+    <i>// Canonical 7 release targets + RISC-V 64 (`pure_zed_cmd.zed::ReleaseTargetTriple`)</i>
+    x86_64_linux: <b>bool</b>,
+    aarch64_linux: <b>bool</b>,
+    x86_64_macos: <b>bool</b>,
+    aarch64_macos: <b>bool</b>,
+    x86_64_windows: <b>bool</b>,
+    aarch64_windows: <b>bool</b>,
+    riscv64_linux: <b>bool</b>,
+    wasm32_wasi: <b>bool</b>,
+    <i>// Accelerators, FPGA silicon bitstream, HDL, and IR bridges (`zed/backend/{gpu_full,fpga_kintex7,hdl,mlir_llvm}`)</i>
+    gpu_cuda: <b>bool</b>,
+    gpu_spirv: <b>bool</b>,
+    gpu_metal: <b>bool</b>,
+    fpga_kintex7: <b>bool</b>,
+    hdl_verilog: <b>bool</b>,
+    mlir_llvm: <b>bool</b>,
+    <i>// Embedded MCU targets (`zed/backend/mcu/targets.zed` + extensibility)</i>
+    mcu_cortex_m0: <b>bool</b>,
+    mcu_cortex_m4: <b>bool</b>,
+    mcu_rv32im: <b>bool</b>,
+    mcu_avr: <b>bool</b>,
+    mcu_xtensa: <b>bool</b>,
 }
 
 <i>/// Optional compiler &amp; CLI subsystems compiled into `zedc`.</i>
 <i>/// Maps 1-to-1 onto `zed/selfhost/zedc/zedc_lib_types.zed::SubcommandKind`.</i>
 <b>struct</b> CompilerSubsystemMask {
-  jit: <b>bool</b>,
-  lsp: <b>bool</b>,
-  mcp: <b>bool</b>,
-  repl: <b>bool</b>,
-  dwarf: <b>bool</b>,
-  gpu_verify: <b>bool</b>,
-  mop_verify: <b>bool</b>,
-  numeric_emulation: <b>bool</b>,
-  dist_exec: <b>bool</b>,
-  live_debug: <b>bool</b>,
-  bench_pmu: <b>bool</b>,
-  doc_and_diff: <b>bool</b>,
-  proof_and_abi: <b>bool</b>,
+    jit: <b>bool</b>,
+    lsp: <b>bool</b>,
+    mcp: <b>bool</b>,
+    repl: <b>bool</b>,
+    dwarf: <b>bool</b>,
+    gpu_verify: <b>bool</b>,
+    mop_verify: <b>bool</b>,
+    numeric_emulation: <b>bool</b>,
+    dist_exec: <b>bool</b>,
+    live_debug: <b>bool</b>,
+    bench_pmu: <b>bool</b>,
+    doc_and_diff: <b>bool</b>,
+    proof_and_abi: <b>bool</b>,
 }
 
 <i>/// Axis 2: Complete compiler-build target and subsystem profile.</i>
 <b>struct</b> CompilerTargetProfile {
-  profile_id: <b>Utf8String</b>,
-  targets: TargetEnableSet,
-  subsystems: CompilerSubsystemMask,
+    profile_id: <b>Utf8String</b>,
+    targets: TargetEnableSet,
+    subsystems: CompilerSubsystemMask,
 }</code></pre>
 
 ### 3.3 Standard Profile Presets
 
 | Preset Constant | `profile_id` | Enabled Targets | Enabled Subsystems | Primary Use Case |
 | :--- | :--- | :--- | :--- | :--- |
-| `PROFILE_ALL` | `"full"` | All 7 hosted/WASI + GPU (CUDA/SPIR-V/Metal) + HDL + MLIR + all MCUs | All (`jit` disabled automatically on `wasm32-wasi` host) | General-purpose developer & CI release (`zedc-<host>-full`) |
+| `PROFILE_ALL` | `"full"` | All 7 hosted/WASI + `riscv64-linux` + GPU (CUDA/SPIR-V/Metal) + Kintex-7 FPGA (`--target=kintex7 --part=xc7k70t`) + HDL + MLIR + all MCUs | All (`jit` disabled automatically on `wasm32-wasi` host) | General-purpose developer & CI release (`zedc-<host>-full`) |
 | `PROFILE_SELF(host)` | `"self"` | **Only** the single `ReleaseTargetTriple` matching `host.arch` | Core build/check/test/fmt/targets/info/size/explain + host `jit` (if native) + `dwarf`; **strips** LSP, MCP, REPL, GPU, HDL, MLIR, MCU, `dist_exec`, `live_debug` | Ultra-compact native compiler (`zedc-<host>-self`), CI runners, containers, self-hosting fixpoint |
 | `PROFILE_CPU_ONLY` | `"cpu-only"` | All 6 native CPU triples + `wasm32-wasi` | Core + `jit` + `dwarf` + `lsp` + `mcp` + `repl` + `doc_and_diff` + `proof_and_abi`; **strips** `gpu_full`, `gpu_verify`, `hdl`, `mlir_llvm`, `mcu`, `dist_exec`, `approx_quant` | Cross-compiling workstation CLI without GPU/HDL/MCU weight |
 | `PROFILE_WASM_ONLY` | `"wasm-only"` | `wasm32-wasi` only | Core build/check/fmt/targets/info/explain; **strips** all native ISAs, all native linkers, `jit`, `lsp`, `mcp`, `repl`, GPU, MCU | Browser playground, edge workers, WASI sandboxes (`zedc-wasm32-wasi-wasm-only.wasm`) |
@@ -217,16 +220,16 @@ When a specialized `zedc` binary is asked to compile for an excluded target (e.g
 
 <pre><code><i>/// Fail-closed specialization error returned before any compilation stage runs.</i>
 <b>type</b> ProfileGateError = <b>#targetNotCompiledIn</b>(
-    requested: <b>Utf8String</b>,
-    profile_id: <b>Utf8String</b>,
-    enabled_targets: [<b>Utf8String</b>],
-    suggested_profile: <b>Utf8String</b>,
-  )
-  | <b>#subsystemNotCompiledIn</b>(
-    subsystem: <b>Utf8String</b>,
-    profile_id: <b>Utf8String</b>,
-    suggested_profile: <b>Utf8String</b>,
-  );</code></pre>
+        requested: <b>Utf8String</b>,
+        profile_id: <b>Utf8String</b>,
+        enabled_targets: [<b>Utf8String</b>],
+        suggested_profile: <b>Utf8String</b>,
+    )
+    | <b>#subsystemNotCompiledIn</b>(
+        subsystem: <b>Utf8String</b>,
+        profile_id: <b>Utf8String</b>,
+        suggested_profile: <b>Utf8String</b>,
+    );</code></pre>
 
 - **Exit Code:** `2` (usage/capability mismatch, distinct from `1` compile error and `0` success).
 - **Plain-Text Diagnostic Format:**
@@ -283,22 +286,22 @@ Under §10.0, **every production entry point passes constant `(HostSpec, Compile
 <i>/// Core parameterized CLI driver. All target &amp; subsystem branches depend ONLY on</i>
 <i>/// S0-known `host` and `profile` fields so `pipeline_pe.zed` folds them statically.</i>
 run_cli_with_profile(
-  host: HostSpec,
-  profile: CompilerTargetProfile,
-  argv: [<b>Utf8String</b>],
+    host: HostSpec,
+    profile: CompilerTargetProfile,
+    argv: [<b>Utf8String</b>],
 ) -&gt; CliRunOutcome {
-  <i>// 1. Parse argv (lightweight, shared across all profiles)</i>
-  <i>// 2. Gate subcommand against `profile.subsystems` -&gt; #subsystemNotCompiledIn</i>
-  <i>// 3. Gate requested target against `profile.targets` -&gt; #targetNotCompiledIn</i>
-  <i>// 4. Dispatch ONLY to statically-enabled backend / linker / subsystem arms</i>
-  ...
+    <i>// 1. Parse argv (lightweight, shared across all profiles)</i>
+    <i>// 2. Gate subcommand against `profile.subsystems` -&gt; #subsystemNotCompiledIn</i>
+    <i>// 3. Gate requested target against `profile.targets` -&gt; #targetNotCompiledIn</i>
+    <i>// 4. Dispatch ONLY to statically-enabled backend / linker / subsystem arms</i>
+    ...
 }
 
 <i>/// Core parameterized compilation entry point (used by CLI, library API, and self-hosting).</i>
 compile_with_profile(
-  host: HostSpec,
-  profile: CompilerTargetProfile,
-  req: CompileRequest,
+    host: HostSpec,
+    profile: CompilerTargetProfile,
+    req: CompileRequest,
 ) -&gt; CompileOutcome | ProfileGateError { ... }
 
 <i>/// Zero-arg entry points selectable via `zedc build --entry &lt;name&gt; --target &lt;host&gt;`.</i>
@@ -306,51 +309,51 @@ compile_with_profile(
 main() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_ALL);
 main_full() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_ALL);
 main_self() -&gt; <b>int</b> =
-  run_entry_exit(HOST_FROM_BUILD_ENV, profile_self_for(HOST_FROM_BUILD_ENV));
+    run_entry_exit(HOST_FROM_BUILD_ENV, profile_self_for(HOST_FROM_BUILD_ENV));
 main_cpu_only() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_CPU_ONLY);
 main_wasm_only() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_WASM_ONLY);
 main_linux_x64_only() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_LINUX_X64_ONLY);
 main_darwin_arm64_only() -&gt; <b>int</b> =
-  run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_DARWIN_ARM64_ONLY);
+    run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_DARWIN_ARM64_ONLY);
 main_mcu_cortex_m() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_CORTEX_M);
 main_mcu_rv32im() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_RV32IM);
 main_mcu_avr() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_AVR);
 
 <i>/// Generic custom host x profile factory for programmatic / CI matrix builds.</i>
 main_target_spec(host: HostSpec, profile: CompilerTargetProfile) -&gt; <b>int</b> =
-  run_entry_exit(host, profile);</code></pre>
+    run_entry_exit(host, profile);</code></pre>
 
 ### 4.2 Profile-Guarded Linker & Backend Dispatch (`zed/backend/link/dispatch.zed`)
 
 In `zed/backend/link/dispatch.zed`, `link_for_target` and `build_program_image` currently match all 7 `TargetTriple` variants unconditionally. Adding a profile-specialized wrapper `link_for_target_profiled` ensures that when `profile.targets.<triple> == false`, `S0` partial evaluation replaces the arm with `#targetNotCompiledIn` and **severs the static call edge** to `elf64_link`, `macho64_link`, `pe_coff_link`, or `wasm32_wasi_link`:
 
 <pre><code>link_for_target_profiled(
-  profile: CompilerTargetProfile,
-  target: TargetTriple,
-  img: UnitImage,
-  ident: <b>Utf8String</b>,
+    profile: CompilerTargetProfile,
+    target: TargetTriple,
+    img: UnitImage,
+    ident: <b>Utf8String</b>,
 ) -&gt; [<b>int</b>] | <b>#linkError</b> | ProfileGateError = <b>match</b> target {
-  <b>#x86_64Linux</b> -&gt;
-    <b>if</b> profile.targets.x86_64_linux <b>then</b> elf64_link(target, img, ident)
-    <b>else</b> target_not_compiled_in("x86_64-linux", profile),
-  <b>#aarch64Linux</b> -&gt;
-    <b>if</b> profile.targets.aarch64_linux <b>then</b> elf64_link(target, img, ident)
-    <b>else</b> target_not_compiled_in("aarch64-linux", profile),
-  <b>#x86_64Macos</b> -&gt;
-    <b>if</b> profile.targets.x86_64_macos <b>then</b> macho64_link(target, img, ident)
-    <b>else</b> target_not_compiled_in("x86_64-macos", profile),
-  <b>#aarch64Macos</b> -&gt;
-    <b>if</b> profile.targets.aarch64_macos <b>then</b> macho64_link(target, img, ident)
-    <b>else</b> target_not_compiled_in("aarch64-macos", profile),
-  <b>#x86_64Windows</b> -&gt;
-    <b>if</b> profile.targets.x86_64_windows <b>then</b> pe_coff_link(target, img, ident)
-    <b>else</b> target_not_compiled_in("x86_64-windows", profile),
-  <b>#aarch64Windows</b> -&gt;
-    <b>if</b> profile.targets.aarch64_windows <b>then</b> pe_coff_link(target, img, ident)
-    <b>else</b> target_not_compiled_in("aarch64-windows", profile),
-  <b>#wasm32Wasi</b> -&gt;
-    <b>if</b> profile.targets.wasm32_wasi <b>then</b> wasm32_wasi_link(img, ident)
-    <b>else</b> target_not_compiled_in("wasm32-wasi", profile),
+    <b>#x86_64Linux</b> -&gt;
+        <b>if</b> profile.targets.x86_64_linux <b>then</b> elf64_link(target, img, ident)
+        <b>else</b> target_not_compiled_in("x86_64-linux", profile),
+    <b>#aarch64Linux</b> -&gt;
+        <b>if</b> profile.targets.aarch64_linux <b>then</b> elf64_link(target, img, ident)
+        <b>else</b> target_not_compiled_in("aarch64-linux", profile),
+    <b>#x86_64Macos</b> -&gt;
+        <b>if</b> profile.targets.x86_64_macos <b>then</b> macho64_link(target, img, ident)
+        <b>else</b> target_not_compiled_in("x86_64-macos", profile),
+    <b>#aarch64Macos</b> -&gt;
+        <b>if</b> profile.targets.aarch64_macos <b>then</b> macho64_link(target, img, ident)
+        <b>else</b> target_not_compiled_in("aarch64-macos", profile),
+    <b>#x86_64Windows</b> -&gt;
+        <b>if</b> profile.targets.x86_64_windows <b>then</b> pe_coff_link(target, img, ident)
+        <b>else</b> target_not_compiled_in("x86_64-windows", profile),
+    <b>#aarch64Windows</b> -&gt;
+        <b>if</b> profile.targets.aarch64_windows <b>then</b> pe_coff_link(target, img, ident)
+        <b>else</b> target_not_compiled_in("aarch64-windows", profile),
+    <b>#wasm32Wasi</b> -&gt;
+        <b>if</b> profile.targets.wasm32_wasi <b>then</b> wasm32_wasi_link(img, ident)
+        <b>else</b> target_not_compiled_in("wasm32-wasi", profile),
 };</code></pre>
 
 The identical pattern applies to ISA lowering (`x64_full`, `arm64_full`, `wasm_full`, `gpu_full`, `hdl`, `mlir_llvm`, `mcu`) and to CLI subcommand dispatch in `zed/selfhost/zedc/zedc_lib.zed` (`#toolLsp` gated by `profile.subsystems.lsp`, `#toolMcp` by `profile.subsystems.mcp`, `#toolProof`/`#toolAbi` by `profile.subsystems.proof_and_abi`, etc.).
@@ -389,7 +392,7 @@ For `S0` PE + tree-shaking to achieve 0-byte retention of excluded backends, **n
 
 ### 5.1 Official Release Artifacts (17 Canonical Builds)
 
-Binary size budgets are grounded in `zed/selfhost/driver/pure_zed_be/audit.zed` (`MAX_STANDALONE_AOT_BYTES` for minimal user binaries, stripped ELF64/Mach-O 64/PE32+/Wasm32-WASI container audits) and the measured 66.3 kLOC `zed/backend/**` distribution in §3.1.
+Binary size budgets are grounded in `zed/selfhost/driver/pure_zed_be/audit.zed` (`MAX_STANDALONE_AOT_BYTES` for minimal user binaries, stripped ELF64/Mach-O 64/PE32+/Wasm32-WASI container audits) and the measured `zed/backend/**` distribution in §3.1.
 
 | Artifact Name | Axis 1 (`HostSpec`) | Axis 2 (`CompilerTargetProfile`) | Entry Point | Stripped Target Budget | Expected Reduction vs. `full` |
 | :--- | :--- | :--- | :--- | ---: | ---: |
@@ -457,11 +460,11 @@ Extending `COMPILER_SYMBOL_DENYLIST` and `check_standalone_elf` in `zed/selfhost
 
 | Profile | Mandatory Forbidden Symbol / Substring Denylist (0 Matches Required) |
 | :--- | :--- |
-| `x86_64-linux-self` | `arm64_full`, `inst_arm64`, `seh_arm64`, `wasm_full`, `wasm32_wasi_link`, `macho64_link`, `pe_coff_link`, `gpu_full`, `cuda_emit`, `spirv_emit`, `ozaki_`, `hdl_`, `mlir_llvm`, `mcu_`, `lsp_session`, `mcp_patch`, `repl_multiline`, `dist_exec` |
-| `aarch64-macos-self` | `x64_full`, `inst_x64`, `elf64_link`, `pe_coff_link`, `wasm_full`, `wasm32_wasi_link`, `gpu_full`, `hdl_`, `mlir_llvm`, `mcu_`, `lsp_session`, `mcp_patch`, `repl_multiline` |
-| `wasm32-wasi-wasm-only` | `x64_full`, `arm64_full`, `elf64_link`, `macho64_link`, `pe_coff_link`, `gpu_full`, `hdl_`, `mlir_llvm`, `mcu_`, `jit_wx`, `heartbeat_steal`, `pthread_` |
-| `*-cpu-only` | `gpu_full`, `cuda_emit`, `spirv_emit`, `ozaki_`, `gpu_verify`, `hdl_`, `mlir_llvm`, `mcu_`, `cordic_`, `dist_exec` |
-| `*-mcu-cortex-m` | `x64_full`, `arm64_full`, `wasm_full`, `elf64_link`, `macho64_link`, `pe_coff_link`, `gpu_full`, `hdl_`, `mlir_llvm`, `mcu_rv32im`, `lsp_session`, `mcp_patch` |
+| `x86_64-linux-self` | `arm64_full`, `inst_arm64`, `seh_arm64`, `riscv64_full`, `wasm_full`, `wasm32_wasi_link`, `macho64_link`, `pe_coff_link`, `fpga_kintex7`, `kintex7_`, `gpu_full`, `cuda_emit`, `spirv_emit`, `ozaki_`, `hdl_`, `mlir_llvm`, `mcu_`, `lsp_session`, `mcp_patch`, `repl_multiline`, `dist_exec` |
+| `aarch64-macos-self` | `x64_full`, `inst_x64`, `riscv64_full`, `elf64_link`, `pe_coff_link`, `wasm_full`, `wasm32_wasi_link`, `fpga_kintex7`, `kintex7_`, `gpu_full`, `hdl_`, `mlir_llvm`, `mcu_`, `lsp_session`, `mcp_patch`, `repl_multiline` |
+| `wasm32-wasi-wasm-only` | `x64_full`, `arm64_full`, `riscv64_full`, `elf64_link`, `macho64_link`, `pe_coff_link`, `fpga_kintex7`, `kintex7_`, `gpu_full`, `hdl_`, `mlir_llvm`, `mcu_`, `jit_wx`, `heartbeat_steal`, `pthread_` |
+| `*-cpu-only` | `fpga_kintex7`, `kintex7_`, `gpu_full`, `cuda_emit`, `spirv_emit`, `ozaki_`, `gpu_verify`, `hdl_`, `mlir_llvm`, `mcu_`, `cordic_`, `dist_exec` |
+| `*-mcu-cortex-m` | `x64_full`, `arm64_full`, `riscv64_full`, `wasm_full`, `elf64_link`, `macho64_link`, `pe_coff_link`, `fpga_kintex7`, `kintex7_`, `gpu_full`, `hdl_`, `mlir_llvm`, `mcu_rv32im`, `lsp_session`, `mcp_patch` |
 | Any `--single-core` host | `heartbeat_work_steal`, `zed_rt_par_fork`, `zed_rt_thread_spawn` |
 
 ### 6.3 Invariant 3 — Fail-Closed `#targetNotCompiledIn` Negative Matrix

@@ -4,20 +4,42 @@ This document enumerates every external account, repository, signing certificate
 
 ---
 
-## 0. Pure-Zed Zero-Rust Bootstrap & Multicall Architecture
+## 0. Pure-Zed Zero-LLVM / Zero-Cargo / Zero-C++ Bootstrap & 16-Channel Multicall Architecture
 
-`.github/workflows/release.yml` requires **zero Rust toolchain** (`dtolnay/rust-toolchain` and `cargo` are retired):
+`.github/workflows/release.yml` requires **zero Rust/Cargo, zero LLVM, and zero C++ compiler toolchain** (`dtolnay/rust-toolchain` and `cargo` are retired), keeping CI and local self-builds tiny and deterministic:
 
-1. **Zero-Rust Bootstrap ([`scripts/build_pure_zed_release.sh`](../scripts/build_pure_zed_release.sh)):**
-   - Downloads the pinned prior pure-Zed GitHub Release `zedc` binary for the host OS/arch (or an explicit `bootstrap_tag` workflow dispatch input).
+1. **Zero-Rust / Zero-LLVM Bootstrap ([`scripts/build_pure_zed_release.sh`](../scripts/build_pure_zed_release.sh)):**
+   - Downloads and SHA-256-verifies (before execution) the pinned prior pure-Zed GitHub Release `zedc` binary for the host OS/arch (or an explicit `bootstrap_tag` workflow dispatch input).
    - Compiles `zed/selfhost/stage1_driver/rt_shim.c` with strict `-O2 -Wall -Wextra -Werror` and **zero `-lm`**.
    - Compiles `zed/selfhost/zedc_full/boot_main.zed` → `s2.o` → `s2_zedc` (Stage 2), then runs hermetic Stage 3 (`s2_zedc` → `s3.o` → `s3_zedc`) and Stage 4 (`s3_zedc` → `s4.o`) with `ZED_S1_VERIFY_LIVE_ZERO=1` and asserts `sha256(s3.o) == sha256(s4.o)`.
-2. **Single-Binary Multicall Shrink:**
+2. **Single-Binary Multicall Shrink & Self-Contained `rt_shim` Packaging:**
    - Ships ONE compiled `zedc` multicall binary and creates relative symlinks on Linux/macOS (`zedi -> zedc`, `zedsh -> zedc`) and NTFS hardlinks on Windows (`zedi.exe`, `zedsh.exe`), dispatching on `argv[0]` basename and shrinking release archives and packages by ~3x.
-3. **Full Pure-Zed Test Suite Across All Targets:**
-   - Every native target (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`), emulated `riscv64-linux` under `qemu-riscv64`, and `wasm32-wasi` under `wasmtime` executes the full pure-Zed `zedc test` suite + cross-OS/ISA syscall tests with `ZED_S1_VERIFY_LIVE_ZERO=1`.
+   - Bundles precompiled `lib/zed/rt_shim.o` alongside fallback `share/zed/rt_shim.c` across all 16 channels, with live self-executable (`/proc/self/exe`, `_NSGetExecutablePath`, `GetModuleFileNameW`) and `PATH` resolution gated in CI via `scripts/test_clean_tarball_smoke.sh --require-bare-path`.
+3. **Full Pure-Zed Test Suite Across All Cross-Compilation Targets:**
+   - Every native target (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`), emulated `riscv64-linux` under `qemu-riscv64`, and `wasm32-wasi` under `wasmtime` executes the fail-closed pure-Zed `zedc test` suite + cross-OS/ISA syscall tests with `ZED_S1_VERIFY_LIVE_ZERO=1` (alongside native pure-Zed Kintex-7 `.bit` backend verification via `scripts/test_kintex7_bitstream_sim.sh`).
 4. **Channel 16 — Automated Docs Site & API Docs ([`scripts/update_docs_site_release.sh`](../scripts/update_docs_site_release.sh)):**
-   - Stages the freshly built pure-Zed WASM compiler, updates `docs/site/wasm/zed_playground.wasm`, compiles HTML API documentation into `docs/site/api/` via `zedc doc --out docs/site/api/` for `libzed` and the Zed prelude/stdlib, verifies `docs/site/install.{sh,ps1}` remain byte-identical to `packaging/`, runs `docs/site` `npm test`, and deploys to Firebase Hosting (`zed-live-docs`).
+   - Stages the freshly built pure-Zed compiler-backed playground WASM (`docs/site/wasm/zed_playground.wasm`), compiles HTML API documentation into `docs/site/api/` via `zedc doc --out docs/site/api/ --strict-links` for `libzed` and the Zed prelude/stdlib, verifies `docs/site/install.{sh,ps1}` remain byte-identical to `packaging/`, runs `docs/site` `npm test`, and atomically deploys to Firebase Hosting (`zed-live-docs`).
+
+### Complete 16-Channel Distribution Matrix
+
+| # | Distribution Channel | Targets / Artifact | Secret Required |
+| --- | --- | --- | --- |
+| 1 | **GitHub Releases + SLSA Provenance** *(+ Nix Flakes `flake.nix`)* | All 7 targets (`.tar.xz`/`.zip`, `.deb`, `.rpm`, `.pkg.tar.zst`, `.wasm`, `SHA256SUMS.txt`) | `GITHUB_TOKEN` (automatic) |
+| 2 | **Docker / GHCR Multi-Arch OCI** (`ghcr.io/zedpl/zedpl`) | `linux/amd64`, `linux/arm64` | `GITHUB_TOKEN` (automatic) |
+| 3 | **Homebrew Tap** (`ZedPL/homebrew-tap`) | macOS & Linux (`x86_64`, `aarch64`) | `CHANNEL_BOT_PAT` |
+| 4 | **Scoop Bucket** (`ZedPL/scoop-bucket`) | Windows (`x86_64`, `aarch64`) | `CHANNEL_BOT_PAT` |
+| 5 | **`zedpl.org` Universal Installers** (`install.sh` / `install.ps1`) | All 6 native OS × ISA targets | `CHANNEL_BOT_PAT` |
+| 6 | **GitHub Actions** (`ZedPL/setup-zed`) | Linux, macOS, Windows runners | `CHANNEL_BOT_PAT` |
+| 7 | **`mise` / `asdf` Plugin** (`packaging/mise-asdf/`) | All 6 native OS × ISA targets | `CHANNEL_BOT_PAT` (optional repo) |
+| 8 | **WinGet** (`ZedPL.Zed`) | Windows (`x86_64`, `aarch64`) | `WINGET_TOKEN` |
+| 9 | **Omarchy & Arch Linux** (`zedpl-bin` `.pkg.tar.zst` + `pacman` repo + `omarchy-pkgs`) | Linux (`x86_64`, `aarch64`) *(Channel 9b AUR deferred)* | `CHANNEL_BOT_PAT` |
+| 10 | **Fedora / RHEL / EPEL COPR** (`zedpl/zedpl`) | Fedora & EPEL (`x86_64`, `aarch64`) | `COPR_CONFIG` |
+| 11 | **npm** (`@zedpl/cli` + 6 platform packages) | All 6 native OS × ISA targets | `NPM_TOKEN` / OIDC |
+| 12 | **PyPI** (`zedpl` native wheels for `uv`/`pipx`/`pip`) | All 6 native OS × ISA targets (`manylinux_2_34` on Linux) | `PYPI_ENABLED` (OIDC) / `PYPI_API_TOKEN` |
+| 13 | **Chocolatey** (`zedpl`) | Windows (`x86_64`, `aarch64`) | `CHOCO_API_KEY` |
+| 14 | **VS Code Marketplace** (`zedpl.zed-language-server`) | Lockstep VS Code extension + TextMate grammar | `VSCE_PAT` / OIDC |
+| 15 | **Open VSX Registry** (`zedpl/zed-language-server`) | VSCodium / Positron / Theia lockstep extension | `OVSX_PAT` |
+| 16 | **`zedpl.org` Playground WASM & `libzed` API Docs** | Compiler-backed WASM playground + `zedpl.org/api/` | `FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS` |
 
 ---
 

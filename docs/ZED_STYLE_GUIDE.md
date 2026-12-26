@@ -62,40 +62,52 @@ main() -&gt; <b>int</b> {
 1. **Default-local blocks & `.field = val;` dot-setting:** Inside `{ ... }`, bare `x = e;` is
    private; prefer leading `.field = val;` dot-setting in Form 2 blocks (`{ t = n * 2; .a = t;
    .b = t + 1; }`), `for` comprehensions (`for i in 0..<n { .idx = i; .sq = i * i; }`), and
-   `loop` frames (`initial .c = ...;` / `.seen' = ...;`) over manual record/tuple plumbing.
+   `loop` frames (`initial .c = ...;` / `.c' = ...;`) over manual record/tuple plumbing. Never
+   return a trailing anonymous record literal `{ a: v1, b: v2 }` from a multi-statement block,
+   `for`, or `loop` body (`W_REDUNDANT_BLOCK_RETURN`) — dot-set fields directly instead.
    Never write `local x = e;` inside blocks (top-level only).
-2. **Pure methods + `x*.method()`:** Never look for a `mut` keyword. Write pure methods
-   returning `S` (`c*.bump(d);` desugars to `c' = c.bump(d);`) or `(S, R)` (`old = c*.take(d);`
-   desugars to `(c', old) = c.take(d);`). Loop-state scalar replacement of aggregates (`Theta` SROA) keeps fields in registers (`0 B`).
+2. **Pure methods + `x*.method()` / `.x*.method()`:** Never look for a `mut` keyword. Write
+   pure methods returning `S` (`c*.bump(d);` desugars to `c' = c.bump(d);`, and `.c*.bump(d);`
+   desugars to `.c' = .c.bump(d);`) or `(S, R)` (`old = .c*.take(.c.step);` desugars to
+   `(.c', old) = .c.take(.c.step);`). Loop-state scalar replacement of aggregates (`Theta`
+   SROA) keeps fields in registers (`0 B`).
 3. **Two canonical loop read-out styles (never mix them):**
    - **Form 3 (last-expression, no leading `.`):** Declare private `initial c = ...;`, update
      via `c*.bump(d);` or `c' = ...;`, and end with bare trailing **`c'`** (final post-step
      state; bare `c` returns the penultimate state!).
-   - **Form 2 (`.` last-frame record, leading `.`):** Omit any bare tail and dot-expose state
-     via `initial .c = ...;` (read `.c`) or top-level `.seen' = ...;` (read `.seen'`).
+   - **Form 2 (`.` last-frame record, mandatory `.acc` / `.acc'` everywhere):** Omit any bare
+     tail and dot-expose state via `initial .c = ...;` / `initial .seen = ...;` (accessed as
+     `r.c` / `r.seen` outside the loop). **Mandatory dot-prefix rule (`E_SYN_UNDOTTED_FIELD_REF`):**
+     EVERY read (`.c`, `.seen`, `while .c.n < k;`), next-state write (`.c' = ...;`, `.seen' = ...;`
+     at loop top level and inside nested `if`/`match` branches), and mutating method call
+     (`.c*.take(.c.step);`) of an `initial .acc` loop field **MUST** carry the leading `.`
+     prefix. Conversely, never place a leading `.` on a next-state update of a non-dotted
+     `initial x` (`E_DOT_ON_STATE_UPDATE`).
 4. **Automatic carry-forward, zero dead Form 0 `{}` arms, & canonical punning:** Omit
-   `x' = x;` on unchanged branches (`W_REDUNDANT_SELF_NEXT_ASSIGN`), write `x'` at most once
-   per path, and pun matching names (`Counter(n:, step:)`, never `Counter(n: n, step: step)`).
-   Never write empty `#none -> {}` / `_ -> {}` arms (`E_DEAD_EFFECTLESS_BLOCK`) — use a
-   value-returning `match` (`acc' = match opt { #none -> acc, v -> f(acc, v) };`) or
-   one-armed `if cond { acc' = v; }`. Never combine primed updates (`x' = v;`) with `break;`
-   on the same path (use an explicit `done` flag when the final step must commit). Annotate
-   tuple loop accumulators (`initial .acc: (int, int) = (0, 0);`) and avoid nested LHS tuple
-   destructuring (`(rest, (a, b)) = ...`) — flatten or use a named struct.
-5. **Functional struct update (`s with { ... }`), branch symmetry, & clean semicolons:** Prefer
-   `s with { x = v }` over manual 6+ field reconstructors. Never mix `if c then a` with
+   `x' = x;` / `.x' = .x;` on unchanged branches (`W_REDUNDANT_SELF_NEXT_ASSIGN`), write `x'`
+   / `.x'` at most once per path, and pun matching names (`Counter(n:, step:)`, never
+   `Counter(n: n, step: step)`). Never write empty `#none -> {}` / `_ -> {}` arms
+   (`E_DEAD_EFFECTLESS_BLOCK`) — use a value-returning `match` (`acc' = match opt { #none ->
+   acc, v -> f(acc, v) };`) or one-armed `if cond { acc' = v; }`. Never combine primed updates
+   (`x' = v;`) with `break;` on the same path (use an explicit `done` flag when the final step
+   must commit). Annotate tuple loop accumulators (`initial .acc: (int, int) = (0, 0);`) and
+   avoid nested LHS tuple destructuring (`(rest, (a, b)) = ...`) — flatten or use a named struct.
+5. **Functional struct update (`s with { ... }`), branch symmetry, & strict semicolon hygiene:**
+   Prefer `s with { x = v }` over manual 6+ field reconstructors. Never mix `if c then a` with
    `else { b }` (`{ b }` parses as a `Set(T)` literal or `E_MIXED_IF_BRANCH_FORM`); inside
    indented `match` arms or long lines, prefer braced `if c { a } else { b }` to avoid deep
-   `CanonFmt` wrapping. Omit unnecessary trailing `;` after non-bound `if` and `for` statements
-   (`if cond { acc' = v; }`, `for x in xs { ... }`; keep `;` on bound `v = if ...;` / `xs = for
-   ...;` bindings), and never write empty `;` statements.
+   `CanonFmt` wrapping. **Trailing `;` after non-bound `if { ... }` and `for ... { ... }`
+   statements is forbidden (`E_SYN_EMPTY_STMT`)** — write `if cond { acc' = v; }` and
+   `for x in xs { ... }` with NO trailing `;`, keeping `;` ONLY on bound expressions (`v = if
+   ...;`, `xs = for ...;`, `if c then a else b;`, `r = loop { ... };`). Never write stray empty
+   `;` statements (`;;`, `;`, or `;` after braced declarations).
 
-Before (avoid — redundant `x' = x;`, trailing `;` on non-bound `if`, manual tuple plumbing):
+Before (avoid — redundant `x' = x;`, forbidden trailing `;` on non-bound `if`, manual field rebuild):
 
 <pre><code>c_next = Counter(n: c.n + d, step: c.step);
-<b>if</b> keep { c' = c_next; } <b>else</b> { c' = c; };</code></pre>
+<b>if</b> keep { c' = c_next; } <b>else</b> { c' = c; };  <i>// ✗ E_SYN_EMPTY_STMT + W_REDUNDANT_SELF_NEXT_ASSIGN</i></code></pre>
 
-After (idiomatic — pure methods, `c*.method()`, `.field = val;` in blocks/`for`/`loop`, no `;` after non-bound `if`):
+After (idiomatic — pure methods, `.c*.method()`, `.field = val;` in blocks/`for`/`loop`, explicit `.c`/`.seen`, no `;` after non-bound `if`):
 
 <pre><code><b>struct</b> Counter { n: <b>int</b>, step: <b>int</b> }
 
@@ -105,12 +117,11 @@ Counter.take(d: <b>int</b>) -&gt; (Counter, <b>int</b>) = (<b>this</b> <b>with</
 
 <i>/// Form 2 dot-setting in a block and `for` comprehension.</i>
 mk_grid(n: <b>int</b>[0..=16]) {
-    rows = <b>for</b> i <b>in</b> 0..&lt;n {
+    .rows = <b>for</b> i <b>in</b> 0..&lt;n {
         .idx = i;
         .sq = i * i;
     };
     .count = rows.len;
-    .rows = rows;
 }
 
 <i>/// Form 3: private `initial c`, `c*.bump(...)`, trailing `c'` returns final state.</i>
@@ -126,16 +137,16 @@ run_tail(k: <b>int</b>[0..=100]) -&gt; <b>int</b> {
     end_c.n
 }
 
-<i>/// Form 2: dot-exposed final frame (`initial .c` + top-level `.seen'`).</i>
+<i>/// Form 2: dot-exposed final frame (`initial .c` + `initial .seen` -&gt; `.c`, `.seen'`).</i>
 run_frame(k: <b>int</b>[0..=100]) -&gt; <b>int</b> {
     r = <b>loop</b> i {
         <b>initial</b> .c = Counter(n: 0, step: 3);
-        <b>initial</b> seen = 0;
+        <b>initial</b> .seen = 0;
         <b>while</b> i &lt; k;
-        old = c*.take(c.step);
-        .seen' = seen + old;
+        old = .c*.take(.c.step);
+        .seen' = .seen + old;
     };
-    r.c.n + r.seen'
+    r.c.n + r.seen
 }
 
 main() -&gt; <b>int</b> = run_tail(5) + run_frame(4) + mk_grid(3).count;</code></pre>
@@ -174,7 +185,7 @@ sum_even_squares(n: <b>int</b>[0..=100]) -&gt; <b>int</b> {
 }
 
 main() -&gt; <b>int</b> {
-    total = [1, 2, 3, 4] &gt;&lt; (+);
+    total = [1, 2, 3, 4] &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; <b><i>@sentinel</i></b> 0;
     sum_even_squares(6) + total
 }</code></pre>
 
@@ -200,8 +211,8 @@ decode_sum(raw: <b>Bytes</b>) -&gt; <b>int</b> | <b>#badFrame</b> {
 }
 
 main() -&gt; <b>int</b> | <b>#badFrame</b> {
-    raw = FrameHdr(kind: 7, seq: 512).serializeBytes;
-    decode_sum(raw)
+    wire = <b>Bytes</b>(0x5A, 0x45, 7, 2, 0);
+    decode_sum(wire)
 }</code></pre>
 
 ## 5. Algebraic Error Atoms, `@sentinel`, & Explicit `else #err -> ...`
@@ -394,7 +405,7 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 | **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded region/function/line coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover --workspace --min-pct 95.0` |
 | **`<= O(n log n)` PMU** | `1x -> 8x` hardware performance-counter (PMU) scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
 | **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]`); backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
-| **Pure-Zed Cross-Builds** | Zero-LLVM, zero-Xcode, zero-Windows-SDK native cross-compilation across all 7 targets (`x86_64`/`aarch64` Linux, macOS, Windows + `wasm32-wasi`) via built-in pure-Zed emitters/linkers (`zed/backend/link/`), plus fast pure-Zed compilation (`--backend pure-zed`, `ZED_COMPILE_JOBS=<N>`). | `zedc build --target <triple> --strip`, `zedc check-exe` |
+| **Pure-Zed Cross-Builds & FPGA** | Zero-LLVM, zero-Cargo, zero-C++, zero-Xcode, zero-Windows-SDK tiny-build-time native cross-compilation across all 6 native OS × ISA pairs (`{linux, macos, windows} × {x86_64, aarch64}`), `riscv64-linux`, `wasm32-wasi`/`wasm32-standalone`, plus native pure-Zed Kintex-7 direct `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`) via built-in pure-Zed backends/linkers (`zed/backend/`), shipped across all 16 automated distribution channels. | `zedc build --target <triple> --strip`, `zedc check-exe` |
 | **Capabilities, Paths & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, Unix-structured paths (`/c/work/app.zed`, `//server/share/a.zed`, never raw `\`), nanosecond monotonic clock (`monotonic_ns_fast()` / `Timer`, never wall clock for elapsed timing), pure value-threaded `Random.from_seed(seed)` vs. `Random.system()` / `CryptoRandom` (ChaCha20 DRBG + continuous NIST SP 800-90B RCT/APT `EntropyMonitor`), `with taint(...)` + `@sanitizer`, and `@cryptosafe(#secret)`. | `zedc ports`, `zedc diff` |
 | **Structural AST & Trust Audits** | Run whole-package typed AST & signature audits via `zedc query --ast-match` / MCP `lsp_ast_match`, plus `zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, `zedc opt-audit`, and `zedc build --opt-notes [--json]` (`OptFallback` ledger); CLI/LSP apply phased root-cause diagnostic cascade suppression (`diag_cascade.zed`). | `zedc query --ast-match`, `zedc proof --audit`, `zedc opt-audit`, `--opt-notes` |
 
@@ -429,4 +440,4 @@ workspace for legacy anti-patterns in seconds. Patterns use conflict-free braced
 | Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
 | Shell pipe `with prop: val` | ``'`${cmd}`[${args}] with ${prop:with_opt}: ${val}'`` *(braced `${...}` eliminates `:` conflict)* |
 
-> **Fast Zero-LLVM Pure-Zed Compilation, Incremental LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for fast zero-LLVM/zero-Xcode native compilation across all 7 targets, and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an incremental reverse-propagation dependency-graph (RP-DAG) file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 46 AI coding agent harnesses on Linux, macOS, and Windows.
+> **Fast Zero-LLVM / Zero-Cargo / Zero-C++ Pure-Zed Compilation, Incremental LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for tiny-build-time zero-LLVM/zero-Cargo/zero-C++/zero-Xcode native cross-compilation across all 6 native OS×ISA targets + `riscv64-linux` + Wasm32 + direct Kintex-7 `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`), and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an incremental reverse-propagation dependency-graph (RP-DAG) file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 46 AI coding agent harnesses on Linux, macOS, and Windows.

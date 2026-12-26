@@ -1,6 +1,6 @@
 # Bootstrapping Zed (`zedc`) from Source
 
-This guide documents how to independently reproduce the fast, pure-Zed self-hosted compiler (`zedc`) with **zero Rust/Cargo toolchain**, verify the hermetic bit-identical multi-stage fixpoint (`stage3.o == stage4.o`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Xcode / zero-Windows-SDK** native cross-compilation across all 7 distribution targets, and verify zero external SDK dependencies.
+This guide documents how to independently reproduce the fast, pure-Zed self-hosted compiler (`zedc`) with **zero LLVM, zero Rust/Cargo, and zero C++ toolchain** (delivering tiny build times), verify the hermetic bit-identical multi-stage fixpoint (`stage3.o == stage4.o`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode / zero-Windows-SDK** native cross-compilation across all 7 signed distribution targets plus `riscv64-linux` and direct Kintex-7 FPGA `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`), and verify zero external SDK dependencies.
 
 - **Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -136,9 +136,9 @@ For the permanent **Trusting-Trust genesis migration plan**, stepping-stone inva
 
 ---
 
-## 5. Verify All 7 Zero-LLVM / Zero-Xcode Cross-Compilation Targets
+## 5. Verify All 7 Zero-LLVM / Zero-Cargo / Zero-C++ Cross-Compilation Targets (+ `riscv64-linux` & Kintex-7 FPGA)
 
-Zed ships **7 distribution artifacts** spanning 6 native OS × CPU-architecture platforms plus portable `wasm32-wasi` — compiled and linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/link/`) with **zero LLVM, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
+Zed ships **7 signed distribution artifacts** across all **16 automated distribution channels** (each bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` for zero-config native compilation) spanning 6 native OS × CPU-architecture platforms plus portable `wasm32-wasi` — compiled and linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/riscv64_full/`, `zed/backend/wasm_full/`, `zed/backend/fpga_kintex7/`, `zed/backend/link/`) with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
 
 | # | Target ID | Distribution Artifact | ABI Profile | Binary Format | Native CI Runner |
 | --- | --- | --- | --- | --- | --- |
@@ -201,9 +201,9 @@ wasmtime run zedc-wasm32-wasi.wasm --version
 sha256sum -c SHA256SUMS.txt
 ```
 
-### Cross-Host Bit-Identity Attestation
+### Cross-Host Bit-Identity & FPGA Bitstream Attestation
 
-Selecting `--target <target_id>` constructs a pure compile-time (stage 0, `S0`) `TargetSpec` containing zero host-environment paths, timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for any target triple on Linux, macOS, Windows, or `zedc-wasm32-wasi.wasm` produces identical SHA-256 and BLAKE3 digests across every host.
+Selecting `--target <target_id>` constructs a pure compile-time (stage 0, `S0`) `TargetSpec` containing zero host-environment paths, timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for any target triple — including `riscv64-linux` (verified under `qemu-riscv64`), `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, or the native pure-Zed Xilinx Kintex-7 direct bitstream backend (`--target=kintex7 --part=xc7k70t`, verified by `zed/backend/fpga_kintex7/k7_bitstream_verifier.zed` and `scripts/test_kintex7_bitstream_sim.sh`) — produces identical SHA-256 and BLAKE3 digests across every host.
 
 ---
 

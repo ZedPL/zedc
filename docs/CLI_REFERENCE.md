@@ -26,11 +26,14 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | --- | --- | --- | --- |
 | `-h`, `--help` | — | All commands | Print usage help for `zedc` or a subcommand. |
 | `-V`, `--version` | — | Top-level | Print the `zedc` compiler version. |
-| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`, or 7-target release triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class or zero-LLVM / zero-Xcode / zero-Windows-SDK native cross-compilation triple (built-in pure-Zed ELF64, Mach-O 64 + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ + Windows unwind/import tables (SEH/IAT), and Wasm32 WASI emitters/linkers in `zed/backend/link/`). |
-| `--backend <BACKEND>` | `cranelift`, `pure-zed`, `mlir-llvm`, `wami` | `build`, `run` | Select the codegen backend — `pure-zed` runs the fast self-hosted pure-Zed native compiler with zero LLVM/Xcode/C-toolchain dependencies (no silent fallback; unsupported pairs fail closed with `TargetBlocker`). |
+| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `kintex7`, `c-library`, `mcu`, or cross-compilation triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `riscv64-linux`, `wasm32-wasi`, `wasm32-standalone`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class, native pure-Zed Xilinx Series-7 / Kintex-7 FPGA direct `.bit` bitstream target (`--target=kintex7 --part=xc7k70t`), or zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode / zero-Windows-SDK native cross-compilation triple (built-in pure-Zed ELF64, Mach-O 64 + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ + Windows unwind/import tables (SEH/IAT), Wasm32 WASI/standalone, and Kintex-7 `.bit` emitters/linkers in `zed/backend/`). |
+| `--part <PART>` | Xilinx Series-7 part (e.g. `xc7k70t`, `xc7k160t`, `xc7k325t`, `xc7k410t`, `xc7a100t`, `xc7a200t`) | `build` (with `--target=kintex7`) | Select target Xilinx Series-7 / Kintex-7 FPGA silicon geometry (`prjxray-db` FAR layout, DS180 LUT6/FF/CARRY4/DSP48E1/BRAM36/SRL budgets, word-50 Hamming ECC, UG470 startup). |
+| `--emit <FMT>` | `fasm`, `sv` | `build` (with `--target=kintex7`) | Optional inspection output alongside direct `.bit` bitstream synthesis (`--emit=fasm` FPGA Assembly, `--emit=sv` SystemVerilog). |
+| `--backend <BACKEND>` | `pure-zed` (default), `cranelift`, `mlir-llvm`, `wami` | `build`, `run` | Select the codegen backend — `pure-zed` runs the fast self-hosted pure-Zed native compiler with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK** for tiny build times (no silent fallback; unsupported pairs fail closed with `TargetBlocker`). |
 | `--gpu-backend <DEVICE>` | `cuda`, `spirv` | `build`, `run` (with `--target gpu`) | Select CUDA executable or validated Vulkan SPIR-V shader format. |
 | `--wasi` | flag (default for `--target wasm`, conflicts with `--standalone`) | `build`, `run` | Build/run a WASI Preview 1 command module. |
 | `--standalone` | flag (conflicts with `--wasi`) | `build` (`--target wasm`) | Build a core Wasm module for a browser or custom embedding host. |
+| `--emit-wat` | flag | `build` (`--target wasm`) | Emit WebAssembly text format (`.wat`) for Wasm targets. |
 | `--debug-nan-origin` | flag | `run`, `build` | Record the first numerical node producing an IEEE-754 NaN (not supported with `--backend pure-zed` or cross-target release triples). |
 | `--emit-obj` | flag | `build` (`--backend pure-zed`) | Emit a relocatable native `.o` object file without linking (`x86_64-linux`, `aarch64-linux`, `aarch64-macos`). |
 | `--pgo-generate[=<DIR>]` | optional path (conflicts with `--pgo-use`) | `build` (`--backend mlir-llvm`) | Emit LLVM PGO instrumentation (`-fprofile-generate[=<dir>]`). |
@@ -55,7 +58,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 
 ### 3.1 `zedc run`
 
-Compile and execute a `.zed` file or multi-unit package natively (Cranelift JIT by default, or selected `--target` / `--backend`).
+Compile and execute a `.zed` file or multi-unit package natively via the fast pure-Zed JIT/compiler by default (or selected `--target` / `--backend`, with automatic self-contained `rt_shim` resolution via executable path and `PATH`).
 
 ```text
 zedc run <FILE> [OPTIONS] [-- <ARGS>...]
@@ -88,7 +91,7 @@ zedc run <FILE> [OPTIONS] [-- <ARGS>...]
 
 ### 3.2 `zedc build`
 
-Compile a `.zed` file or multi-unit package into a standalone native executable, cross-target release binary, Wasm module, GPU kernel, object file, or C-ABI library.
+Compile a `.zed` file or multi-unit package into a standalone native executable (`< 1 MB` stripped), cross-target release binary, `riscv64-linux` ELF, Wasm module (WASI Preview 1 or standalone), GPU kernel, direct Xilinx Kintex-7 FPGA `.bit` bitstream (`--target=kintex7 --part=xc7k70t`), object file, or C-ABI library — with zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK for tiny build times, plus automatic self-contained `rt_shim` discovery via executable path and `PATH`.
 
 ```text
 zedc build <FILE> [OPTIONS]
@@ -117,7 +120,7 @@ zedc build <FILE> [OPTIONS]
 | `--json` | flag | Emit deterministic JSON build summary. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
-*(Also accepts global `--target`, `--backend`, `--gpu-backend`, `--wasi`, `--standalone`, `--emit-obj`, `--debug-nan-origin`, `--pgo-generate`, `--pgo-use`.)*
+*(Also accepts global `--target`, `--part`, `--emit`, `--backend`, `--gpu-backend`, `--wasi`, `--standalone`, `--emit-wat`, `--emit-obj`, `--debug-nan-origin`, `--pgo-generate`, `--pgo-use`.)*
 
 ### 3.3 `zedc check`
 
@@ -360,7 +363,7 @@ zedc size <TARGET> [--json]
 
 ### 5.3 `zedc inspect`
 
-Inspect per-function lowered Cranelift IR (`clif`), native target machine code (`vcode`), multi-tier codegen, or active algebraic/refinement laws.
+Inspect per-function lowered IR (`clif`), native target machine code (`vcode`), multi-tier codegen, or active algebraic/refinement laws.
 
 ```text
 zedc inspect <FILE> [OPTIONS]
@@ -824,10 +827,16 @@ zedc check app.zed --deny-warnings --dot-assign --json
 zedc build app.zed -o app --backend pure-zed --strip --opt release --deny-warnings --dot-assign
 zedc check-exe ./app app.zed --dot-assign --json
 
-# Zero-LLVM / zero-Xcode native cross-compilation from any OS to macOS, Windows, Linux, or WASI
+# Zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode native cross-compilation from any OS
 zedc build --target aarch64-macos --strip --no-dwarf app.zed -o app-macos
 zedc build --target x86_64-windows --strip --no-dwarf app.zed -o app.exe
+zedc build --target riscv64-linux --strip --no-dwarf app.zed -o app-rv64
 zedc build --target wasm32-wasi --wasi app.zed -o app.wasm
+
+# Direct pure-Zed ZIR -> Xilinx Kintex-7 FPGA .bit bitstream (+ optional FASM / SystemVerilog inspection)
+zedc build --target=kintex7 --part=xc7k70t design.zed -o design.bit
+zedc build --target=kintex7 --part=xc7k70t --emit=fasm design.zed -o design.fasm
+zedc build --target=kintex7 --part=xc7k70t --emit=sv design.zed -o design.sv
 
 # Run inline tests, mutation testing, and Core-0 hardware-PMU 1x -> 8x benchmarks
 zedc test app.zed --mutate --max-mutants 64 --dot-assign --json
@@ -851,9 +860,23 @@ zedc opt-audit --max-fallbacks 0 --strict --json
 
 ---
 
-## 10. Package Distribution Channels (Omarchy & Arch Linux Channel 9)
+## 10. All 16 Package Distribution Channels & Cross-Compilation Platforms
 
-The 3-binary **`zedpl`** suite (`zedc`, `zedi`, `zedsh`) ships across 7 release targets and automated multi-channel publishers (see [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
+The 3-binary multicall **`zedpl`** suite (`zedc`, `zedi`, `zedsh` — all bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` for zero-config bare-`PATH` native compilation) ships signed binaries across **7 distribution targets** (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) — plus out-of-the-box pure-Zed cross-compilation to `riscv64-linux`, `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, and Xilinx Kintex-7 FPGAs (`--target=kintex7 --part=xc7k70t`) — across all **16 automated distribution channels** (see [`INSTALL.md`](../INSTALL.md) and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
 
-- **Channel 9 — Omarchy & Arch Linux (`zedpl-bin`):** CI publishes prebuilt `.pkg.tar.zst` packages (`x86_64` and `aarch64`) to GitHub Releases (install a downloaded package with `sudo pacman -U`) plus an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe (providing `zedpl`, `zedc`, `zedi`, and `zedsh`).
-- **Channel 9b — Arch Linux AUR (`zedpl-bin`, deferred):** AUR publication is **deferred** while AUR new-account sign-ups remain closed (the release job auto-skips until `AUR_SSH_PRIVATE_KEY` is configured). Omarchy and Arch Linux users install directly from the Channel 9 `zedpl` `pacman` repository or the release `PKGBUILD` in the meantime.
+1. **GitHub Releases & SLSA Build Provenance** (`.tar.xz`/`.zip`, `.deb`, `.rpm`, `.pkg.tar.zst`, `zedc-wasm32-wasi.wasm`, `SHA256SUMS.txt`), plus **Nix Flakes** (`github:ZedPL/zedc`)
+2. **Docker / GHCR Multi-Arch OCI Image** (`ghcr.io/zedpl/zedpl`)
+3. **Homebrew** (`brew install zedpl/tap/zedpl`)
+4. **Scoop** (`ZedPL/scoop-bucket`)
+5. **Universal One-Line Installers on `zedpl.org`** (`install.sh` / `install.ps1`)
+6. **GitHub Actions** (`ZedPL/setup-zed`)
+7. **`mise` / `asdf`** (`packaging/mise-asdf/`)
+8. **WinGet** (`ZedPL.Zed`)
+9. **Omarchy & Arch Linux (`zedpl-bin`):** CI publishes prebuilt `.pkg.tar.zst` packages (`x86_64` and `aarch64`) to GitHub Releases (install with `sudo pacman -U`), updates the `pacman` repo on `ZedPL/zedpl.github.io`, and emits an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe (providing `zedpl`, `zedc`, `zedi`, and `zedsh`). *(Channel 9b — Arch Linux AUR `zedpl-bin` is deferred while AUR new-account sign-ups remain closed; the release job auto-skips until `AUR_SSH_PRIVATE_KEY` is configured.)*
+10. **Fedora / RHEL / EPEL COPR** (`zedpl/zedpl`) + Debian/Ubuntu `.deb` / `.rpm`
+11. **npm** (`@zedpl/cli` + 6 platform packages)
+12. **PyPI** (`zedpl` native wheels for `uv` / `pipx` / `pip`, Linux `manylinux_2_34`)
+13. **Chocolatey** (`zedpl`)
+14. **VS Code Marketplace** (`zedpl.zed-language-server`)
+15. **Open VSX Registry** (`zedpl/zed-language-server`)
+16. **`zedpl.org` Live Compiler-Backed Browser Playground WASM & `libzed` HTML API Docs** (`zedpl.org/api/`)
