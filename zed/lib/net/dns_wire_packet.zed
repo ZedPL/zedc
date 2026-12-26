@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) RFC 1035 DNS wire-format query/response encoder and loop-safe name-compression
+//! decoder (`zed/lib/net/dns_wire_packet.zed`).
+//!
+//! Provides 12-byte header codecs ([encode_header], [decode_header]), RFC 1035 domain-name encoding and
+//! decompression with case-insensitive suffix compression and exact visited-pointer cycle detection
+//! ([encode_name], [decode_name], [validate_name]), full query/response packet codecs and zero-string-alloc
+//! packet validation ([encode_packet], [decode_packet], [validate_packet], [build_query], [build_response]),
+//! and typed RDATA codecs ([encode_rdata], [decode_rdata]).
+
+PortCaps = [];
+
+import net.dns_wire_packet_helpers.{
+    DWP_ERR,
+    DWP_LIM,
+    DwpEncState,
+    DwpNameWalk,
+    DwpSoaOut,
+    dwp_dec_exact_name,
+    dwp_dec_soa,
+    dwp_dec_txt,
+    dwp_decode_name_walk,
+    dwp_enc_hdr,
+    dwp_enc_mx,
+    dwp_enc_soa,
+    dwp_enc_srv,
+    dwp_enc_txt,
+    dwp_encode_name_state,
+    dwp_in_range,
+    dwp_pack_bytes,
+    dwp_push16,
+    dwp_push32,
+    dwp_push_bytes,
+    dwp_rd16,
+    dwp_rd32,
+    dwp_skip_questions,
+    dwp_skip_rrs,
+};
+
+/// Fixed RFC 1035 DNS wire header length in bytes (`12`).
+DNS_HDR_LEN = 12;
+
+/// Maximum RFC 1035 single domain label length in octets (`63`).
+DNS_MAX_LABEL_LEN = 63;
+
+/// Maximum RFC 1035 expanded wire domain-name length in octets (`255`).
+DNS_MAX_NAME_LEN = 255;
+
+/// Maximum compression pointer hops allowed while decoding a single name (`128`).
+DNS_MAX_PTR_HOPS = 128;
+
+/// Standard RFC 1035 / 3596 / 2782 / 6891 DNS type codes keyed by symbolic atom.
+DNS_TYPE = {
+    #a -> 1,
+    #ns -> 2,
+    #cname -> 5,
+    #soa -> 6,
+    #ptr -> 12,
+    #mx -> 15,
+    #txt -> 16,
+    #aaaa -> 28,
+    #srv -> 33,
+    #opt -> 41,
+    #any -> 255,
+};
+
+/// Standard RFC 1035 DNS class codes keyed by symbolic atom.
+DNS_CLASS = { #in -> 1, #cs -> 2, #ch -> 3, #hs -> 4, #any -> 255 };
+
+/// Standard RFC 1035 DNS header OPCODE values keyed by symbolic atom.
+DNS_OPCODE = { #query -> 0, #iquery -> 1, #status -> 2, #notify -> 4, #update -> 5 };
+
+/// Standard RFC 1035 DNS header RCODE values keyed by symbolic atom.
+DNS_RCODE = { #noError -> 0, #formErr -> 1, #servFail -> 2, #nxDomain -> 3, #notImp -> 4, #refused -> 5 };
+
+/// Fail-closed error atoms returned by DNS wire-packet encoding, decoding, and validation functions.
+type DnsPacketErr = #truncated
+    | #pointerLoop
+    | #pointerOutOfBounds
+    | #invalidLabel
+    | #nameTooLong
+    | #invalidHeader
+    | #invalidRdata
+    | #trailingBytes;
+
+/// Decoded or constructible 12-byte RFC 1035 DNS header with unpacked bit flags.
+struct DnsPacketHeader {
+    id: int = 0,
+    qr: bool = false,
+    opcode: int = 0,
+    aa: bool = false,
+    tc: bool = false,
+    rd: bool = false,
+    ra: bool = false,
+    z: int = 0,
+    rcode: int = 0,
+    qdcount: int = 0,
+    ancount: int = 0,
+    nscount: int = 0,
+    arcount: int = 0,
+}
+
+/// RFC 1035 DNS question entry (`QNAME`, `QTYPE`, `QCLASS`).
+struct DnsPacketQuestion { qname: Utf8String = "", qtype: int = 1, qclass: int = 1 }
+
+/// RFC 1035 DNS resource record carrying raw [rdata] and its wire [rdata_offset] in the source packet.
+struct DnsPacketRr {
+    name: Utf8String = "",
+    rtype: int = 1,
+    rclass: int = 1,
+    ttl: int = 0,
+    rdata: Bytes = Bytes(),
+    rdata_offset: int = 0,
+}
+
+/// Complete RFC 1035 DNS message across header, question, answer, authority, and additional sections.
+struct DnsPacket {
+    header: DnsPacketHeader = DnsPacketHeader(),
+    questions: [DnsPacketQuestion] = [],
+    answers: [DnsPacketRr] = [],
+    authorities: [DnsPacketRr] = [],
+    additionals: [DnsPacketRr] = [],
+}
+
+/// Decoded domain name paired with the next wire offset and compression pointer hops traversed.
+struct DnsNameResult { name: Utf8String = "", next_offset: int = 0, pointer_hops: int = 0 }
+
+/// Decoded question entry paired with the next wire offset immediately following it.
+struct DnsQuestionResult { question: DnsPacketQuestion = DnsPacketQuestion(), next_offset: int = 0 }
+
+/// Decoded resource record paired with the next wire offset immediately following it.
+struct DnsRrResult { rr: DnsPacketRr = DnsPacketRr(), next_offset: int = 0 }
+
+/// Typed RDATA payload variants produced by [decode_rdata] and accepted by [encode_rdata].
+type DnsRdataValue = #rdataA(Bytes)
+    | #rdataAaaa(Bytes)
+    | #rdataNs(Utf8String)
+    | #rdataCname(Utf8String)
+    | #rdataPtr(Utf8String)
+    | #rdataMx(int, Utf8String)
+    | #rdataSoa(Utf8String, Utf8String, int, int, int, int, int)
+    | #rdataTxt([Bytes])
+    | #rdataSrv(int, int, int, Utf8String)
+    | #rdataRaw(Bytes);
+
+local err_atom(code: int) -> DnsPacketErr = if code == DWP_ERR[#truncated] { #truncated } else if code
+    == DWP_ERR[#pointerLoop] { #pointerLoop } else if code == DWP_ERR[#pointerOutOfBounds] {
+    #pointerOutOfBounds
+} else if code == DWP_ERR[#invalidLabel] { #invalidLabel } else if code == DWP_ERR[#nameTooLong] {
+    #nameTooLong
+} else if code == DWP_ERR[#invalidHeader] { #invalidHeader } else if code == DWP_ERR[#trailingBytes] {
+    #trailingBytes
+} else { #invalidRdata };
+
+local header_valid(h: DnsPacketHeader) -> bool = dwp_in_range(h.id, DWP_LIM[#u16Max])
+    && dwp_in_range(h.opcode, 15)
+    && dwp_in_range(h.z, 7)
+    && dwp_in_range(h.rcode, 15)
+    && dwp_in_range(h.qdcount, DWP_LIM[#u16Max])
+    && dwp_in_range(h.ancount, DWP_LIM[#u16Max])
+    && dwp_in_range(h.nscount, DWP_LIM[#u16Max])
+    && dwp_in_range(h.arcount, DWP_LIM[#u16Max]);
+
+local hdr_ints(h: DnsPacketHeader) -> [int] = dwp_enc_hdr(
+    h.id,
+    h.qr,
+    h.opcode,
+    h.aa,
+    h.tc,
+    h.rd,
+    h.ra,
+    h.z,
+    h.rcode,
+    h.qdcount,
+    h.ancount,
+    h.nscount,
+    h.arcount,
+);
+
+local parse_hdr(wire: Bytes) -> DnsPacketHeader {
+    fl = dwp_rd16(wire, 2);
+    DnsPacketHeader(
+        id: dwp_rd16(wire, 0),
+        qr: bitAnd(shr(fl, 15), 1) == 1,
+        opcode: bitAnd(shr(fl, 11), 0x0F),
+        aa: bitAnd(shr(fl, 10), 1) == 1,
+        tc: bitAnd(shr(fl, 9), 1) == 1,
+        rd: bitAnd(shr(fl, 8), 1) == 1,
+        ra: bitAnd(shr(fl, 7), 1) == 1,
+        z: bitAnd(shr(fl, 4), 7),
+        rcode: bitAnd(fl, 0x0F),
+        qdcount: dwp_rd16(wire, 4),
+        ancount: dwp_rd16(wire, 6),
+        nscount: dwp_rd16(wire, 8),
+        arcount: dwp_rd16(wire, 10),
+    )
+}
+
+/// Encodes a 12-byte RFC 1035 DNS header, failing closed with `#invalidHeader` on out-of-range fields.
+encode_header(hdr: DnsPacketHeader) -> Bytes | DnsPacketErr = if !header_valid(hdr) { #invalidHeader } else {
+    dwp_pack_bytes(hdr_ints(hdr))
+};
+
+/// Decodes a 12-byte RFC 1035 DNS header from [wire], failing closed with `#truncated` if under 12 bytes.
+decode_header(wire: Bytes) -> DnsPacketHeader | DnsPacketErr = if wire.len < DNS_HDR_LEN { #truncated } else {
+    parse_hdr(wire)
+};
+
+/// Encodes an uncompressed RFC 1035 domain name into length-prefixed labels terminated by `0x00`.
+encode_name(name: Utf8String) -> Bytes | DnsPacketErr {
+    st = dwp_encode_name_state(DwpEncState(), name, false);
+    if st.err != 0 { err_atom(st.err) } else { dwp_pack_bytes(st.buf) }
+}
+
+/// Decodes a domain name at [offset] in [wire], resolving compression pointers with fail-closed cycle guard.
+decode_name(wire: Bytes, offset: int) -> DnsNameResult | DnsPacketErr {
+    w = dwp_decode_name_walk(wire, offset, true);
+    if w.err != 0 { err_atom(w.err) } else {
+        DnsNameResult(name: w.name, next_offset: w.next_offset, pointer_hops: w.pointer_hops)
+    }
+}
+
+/// Validates a wire domain name at [offset] in [wire] without allocating a string, returning `next_offset`.
+validate_name(wire: Bytes, offset: int) -> int | DnsPacketErr {
+    w = dwp_decode_name_walk(wire, offset, false);
+    if w.err != 0 { err_atom(w.err) } else { w.next_offset }
+}
+
+/// Decodes a single RFC 1035 question entry at [offset] in [wire].
+decode_question(wire: Bytes, offset: int) -> DnsQuestionResult | DnsPacketErr {
+    w = dwp_decode_name_walk(wire, offset, true);
+    if w.err != 0 { err_atom(w.err) } else if w.next_offset + 4 > wire.len { #truncated } else {
+        q = DnsPacketQuestion(
+            qname: w.name,
+            qtype: dwp_rd16(wire, w.next_offset),
+            qclass: dwp_rd16(wire, w.next_offset + 2),
+        );
+        DnsQuestionResult(question: q, next_offset: w.next_offset + 4)
+    }
+}
+
+/// Decodes a single RFC 1035 resource record at [offset] in [wire].
+decode_rr(wire: Bytes, offset: int) -> DnsRrResult | DnsPacketErr {
+    w = dwp_decode_name_walk(wire, offset, true);
+    if w.err != 0 { err_atom(w.err) } else if w.next_offset + 10 > wire.len { #truncated } else {
+        o = w.next_offset;
+        rdlen = dwp_rd16(wire, o + 8);
+        rd_off = o + 10;
+        if rd_off + rdlen > wire.len { #truncated } else {
+            rr = DnsPacketRr(
+                name: w.name,
+                rtype: dwp_rd16(wire, o),
+                rclass: dwp_rd16(wire, o + 2),
+                ttl: dwp_rd32(wire, o + 4),
+                rdata: wire.slice(rd_off, rd_off + rdlen),
+                rdata_offset: rd_off,
+            );
+            DnsRrResult(rr:, next_offset: rd_off + rdlen)
+        }
+    }
+}
+
+local enc_questions(st: DwpEncState, qs: [DnsPacketQuestion], compress: bool) -> DwpEncState = loop i {
+    initial .cur = st;
+    while i < qs.len && cur.err == 0;
+    q = qs[i];
+    if !dwp_in_range(q.qtype, DWP_LIM[#u16Max]) || !dwp_in_range(q.qclass, DWP_LIM[#u16Max]) {
+        cur' = cur with { err = DWP_ERR[#invalidHeader] };
+    } else {
+        n = dwp_encode_name_state(cur, q.qname, compress);
+        cur' = if n.err != 0 { n } else { n with { buf = dwp_push16(dwp_push16(n.buf, q.qtype), q.qclass) } };
+    };
+}.cur;
+
+local enc_rrs(st: DwpEncState, rrs: [DnsPacketRr], compress: bool) -> DwpEncState = loop i {
+    initial .cur = st;
+    while i < rrs.len && cur.err == 0;
+    rr = rrs[i];
+    if !dwp_in_range(rr.rtype, DWP_LIM[#u16Max])
+        || !dwp_in_range(rr.rclass, DWP_LIM[#u16Max])
+        || !dwp_in_range(rr.ttl, DWP_LIM[#u32Max])
+        || rr.rdata.len > DWP_LIM[#u16Max] {
+        cur' = cur with { err = DWP_ERR[#invalidRdata] };
+    } else {
+        n = dwp_encode_name_state(cur, rr.name, compress);
+        if n.err != 0 {
+            cur' = n;
+        } else {
+            b0 = dwp_push16(dwp_push16(n.buf, rr.rtype), rr.rclass);
+            b1 = dwp_push16(dwp_push32(b0, rr.ttl), rr.rdata.len);
+            cur' = n with { buf = dwp_push_bytes(b1, rr.rdata) };
+        };
+    };
+}.cur;
+
+/// Encodes a complete RFC 1035 DNS packet, syncing header section counts and optionally compressing names.
+encode_packet(pkt: DnsPacket, compress: bool) -> Bytes | DnsPacketErr {
+    hdr = pkt.header with {
+        qdcount = pkt.questions.len,
+        ancount = pkt.answers.len,
+        nscount = pkt.authorities.len,
+        arcount = pkt.additionals.len,
+    };
+    if !header_valid(hdr) { #invalidHeader } else {
+        s0 = DwpEncState(buf: hdr_ints(hdr), dict: [], err: 0);
+        s1 = enc_questions(s0, pkt.questions, compress);
+        s2 = enc_rrs(s1, pkt.answers, compress);
+        s3 = enc_rrs(s2, pkt.authorities, compress);
+        s4 = enc_rrs(s3, pkt.additionals, compress);
+        if s4.err != 0 { err_atom(s4.err) } else { dwp_pack_bytes(s4.buf) }
+    }
+}
+
+local dec_questions(wire: Bytes, off: int, count: int) -> ([DnsPacketQuestion], int, int) {
+    st = loop i {
+        initial .qs: [DnsPacketQuestion] = [];
+        initial .cur = off;
+        initial .err = 0;
+        while i < count && err == 0;
+        w = dwp_decode_name_walk(wire, cur, true);
+        if w.err != 0 {
+            err' = w.err;
+        } else if w.next_offset + 4 > wire.len {
+            err' = DWP_ERR[#truncated];
+        } else {
+            o = w.next_offset;
+            qs*.push(
+                DnsPacketQuestion(qname: w.name, qtype: dwp_rd16(wire, o), qclass: dwp_rd16(wire, o + 2)),
+            );
+            cur' = o + 4;
+        };
+    };
+    (st.qs, st.cur, st.err)
+}
+
+local dec_rrs(wire: Bytes, off: int, count: int) -> ([DnsPacketRr], int, int) {
+    st = loop i {
+        initial .rrs: [DnsPacketRr] = [];
+        initial .cur = off;
+        initial .err = 0;
+        while i < count && err == 0;
+        w = dwp_decode_name_walk(wire, cur, true);
+        if w.err != 0 {
+            err' = w.err;
+        } else if w.next_offset + 10 > wire.len {
+            err' = DWP_ERR[#truncated];
+        } else {
+            o = w.next_offset;
+            rdlen = dwp_rd16(wire, o + 8);
+            rd_off = o + 10;
+            if rd_off + rdlen > wire.len {
+                err' = DWP_ERR[#truncated];
+            } else {
+                rrs*.push(
+                    DnsPacketRr(
+                        name: w.name,
+                        rtype: dwp_rd16(wire, o),
+                        rclass: dwp_rd16(wire, o + 2),
+                        ttl: dwp_rd32(wire, o + 4),
+                        rdata: wire.slice(rd_off, rd_off + rdlen),
+                        rdata_offset: rd_off,
+                    ),
+                );
+                cur' = rd_off + rdlen;
+            };
+        };
+    };
+    (st.rrs, st.cur, st.err)
+}
+
+/// Decodes a complete RFC 1035 DNS wire packet, failing closed on pointer cycles, truncation, or trailing
+/// bytes.
+decode_packet(wire: Bytes) -> DnsPacket | DnsPacketErr = if wire.len < DNS_HDR_LEN { #truncated } else {
+    hdr = parse_hdr(wire);
+    (qs, o1, e1) = dec_questions(wire, DNS_HDR_LEN, hdr.qdcount);
+    if e1 != 0 { err_atom(e1) } else {
+        (ans, o2, e2) = dec_rrs(wire, o1, hdr.ancount);
+        if e2 != 0 { err_atom(e2) } else {
+            (ns, o3, e3) = dec_rrs(wire, o2, hdr.nscount);
+            if e3 != 0 { err_atom(e3) } else {
+                (ar, o4, e4) = dec_rrs(wire, o3, hdr.arcount);
+                if e4 != 0 { err_atom(e4) } else if o4 != wire.len { #trailingBytes } else {
+                    DnsPacket(header: hdr, questions: qs, answers: ans, authorities: ns, additionals: ar)
+                }
+            }
+        }
+    }
+};
+
+/// Validates a full RFC 1035 wire packet without allocating decoded strings, failing closed on any error.
+validate_packet(wire: Bytes) -> bool | DnsPacketErr = if wire.len < DNS_HDR_LEN { #truncated } else {
+    qdc = dwp_rd16(wire, 4);
+    tot_rr = dwp_rd16(wire, 6) + dwp_rd16(wire, 8) + dwp_rd16(wire, 10);
+    (o1, e1) = dwp_skip_questions(wire, DNS_HDR_LEN, qdc);
+    if e1 != 0 { err_atom(e1) } else {
+        (o2, e2) = dwp_skip_rrs(wire, o1, tot_rr);
+        if e2 != 0 { err_atom(e2) } else if o2 != wire.len { #trailingBytes } else { true }
+    }
+};
+
+/// Builds a standard single-question RFC 1035 DNS query packet.
+build_query(id: int, qname: Utf8String, qtype: int, qclass: int, rd: bool) -> Bytes
+    | DnsPacketErr = encode_packet(
+    DnsPacket(
+        header: DnsPacketHeader(id:, qr: false, opcode: 0, rd:, qdcount: 1),
+        questions: [DnsPacketQuestion(qname:, qtype:, qclass:)],
+    ),
+    false,
+);
+
+/// Builds an RFC 1035 DNS response packet echoing [query]'s ID, opcode, RD flag, and question section.
+build_response(
+    query: DnsPacket,
+    answers: [DnsPacketRr],
+    authorities: [DnsPacketRr],
+    additionals: [DnsPacketRr],
+    rcode: int,
+    aa: bool,
+    ra: bool,
+    compress: bool,
+) -> Bytes | DnsPacketErr = encode_packet(
+    DnsPacket(
+        header: DnsPacketHeader(
+            id: query.header.id,
+            qr: true,
+            opcode: query.header.opcode,
+            aa:,
+            tc: false,
+            rd: query.header.rd,
+            ra:,
+            z: 0,
+            rcode:,
+        ),
+        questions: query.questions,
+        answers:,
+        authorities:,
+        additionals:,
+    ),
+    compress,
+);
+
+local rdata_out(res: (Bytes, int)) -> Bytes | DnsPacketErr {
+    (b, e) = res;
+    if e != 0 { err_atom(e) } else { b }
+}
+
+/// Encodes a typed [DnsRdataValue] into uncompressed wire RDATA bytes.
+encode_rdata(val: DnsRdataValue) -> Bytes | DnsPacketErr = match val {
+    #rdataA(b) -> if b.len == 4 { b } else { #invalidRdata },
+    #rdataAaaa(b) -> if b.len == 16 { b } else { #invalidRdata },
+    #rdataNs(n) -> encode_name(n),
+    #rdataCname(n) -> encode_name(n),
+    #rdataPtr(n) -> encode_name(n),
+    #rdataMx(pref, exch) -> rdata_out(dwp_enc_mx(pref, exch)),
+    #rdataSoa(mn, rn, ser, ref, ret, exp, min_ttl) -> rdata_out(
+        dwp_enc_soa(mn, rn, ser, ref, ret, exp, min_ttl),
+    ),
+    #rdataTxt(chunks) -> rdata_out(dwp_enc_txt(chunks)),
+    #rdataSrv(prio, wt, port, tgt) -> rdata_out(dwp_enc_srv(prio, wt, port, tgt)),
+    #rdataRaw(b) -> if b.len <= DWP_LIM[#u16Max] { b } else { #invalidRdata },
+};
+
+/// Decodes typed RDATA for [rr] using full [wire] context so compressed RDATA names resolve safely.
+decode_rdata(wire: Bytes, rr: DnsPacketRr) -> DnsRdataValue | DnsPacketErr {
+    off = rr.rdata_offset;
+    end_off = off + rr.rdata.len;
+    if off < 0 || end_off > wire.len { #truncated } else if rr.rtype == DNS_TYPE[#a] {
+        if rr.rdata.len == 4 { #rdataA(rr.rdata) } else { #invalidRdata }
+    } else if rr.rtype == DNS_TYPE[#aaaa] {
+        if rr.rdata.len == 16 { #rdataAaaa(rr.rdata) } else { #invalidRdata }
+    } else if rr.rtype == DNS_TYPE[#ns] || rr.rtype == DNS_TYPE[#cname] || rr.rtype == DNS_TYPE[#ptr] {
+        (nm, e) = dwp_dec_exact_name(wire, off, end_off);
+        if e != 0 { err_atom(e) } else if rr.rtype == DNS_TYPE[#ns] { #rdataNs(nm) } else if rr.rtype
+            == DNS_TYPE[#cname] { #rdataCname(nm) } else { #rdataPtr(nm) }
+    } else if rr.rtype == DNS_TYPE[#mx] {
+        if rr.rdata.len < 3 { #invalidRdata } else {
+            (nm, e) = dwp_dec_exact_name(wire, off + 2, end_off);
+            if e != 0 { err_atom(e) } else { #rdataMx(dwp_rd16(wire, off), nm) }
+        }
+    } else if rr.rtype == DNS_TYPE[#soa] {
+        s = dwp_dec_soa(wire, off, end_off);
+        if s.err != 0 { err_atom(s.err) } else {
+            #rdataSoa(s.mname, s.rname, s.serial, s.refresh, s.retry, s.expire, s.minimum)
+        }
+    } else if rr.rtype == DNS_TYPE[#txt] {
+        (cs, e) = dwp_dec_txt(wire, off, end_off);
+        if e != 0 { err_atom(e) } else { #rdataTxt(cs) }
+    } else if rr.rtype == DNS_TYPE[#srv] {
+        if rr.rdata.len < 7 { #invalidRdata } else {
+            (nm, e) = dwp_dec_exact_name(wire, off + 6, end_off);
+            if e != 0 { err_atom(e) } else {
+                #rdataSrv(dwp_rd16(wire, off), dwp_rd16(wire, off + 2), dwp_rd16(wire, off + 4), nm)
+            }
+        }
+    } else { #rdataRaw(rr.rdata) }
+}

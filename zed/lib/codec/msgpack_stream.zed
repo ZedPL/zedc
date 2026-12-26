@@ -1,0 +1,396 @@
+//! Pure-Zed (`PortCaps = []`) MessagePack binary streaming encoder & fail-closed pull streaming decoder
+//! (`zed/lib/codec/msgpack_stream.zed`).
+//!
+//! Supports incremental chunked input (`msg_stream_feed` / `msg_stream_next` / `msg_stream_finish`),
+//! streaming value skipping (`msg_stream_skip_value`), and stateful container-checked encoding across all
+//! MessagePack wire types (`nil`, `bool`, `fixint`/`int8..64`/`uint8..64`, `float32`/`float64` exact bits,
+//! strictly validated UTF-8 `fixstr`/`str8..32`, `bin8..32`, `fixarray`/`array16..32`, `fixmap`/`map16..32`,
+//! and `fixext`/`ext8..32`), failing closed on reserved `0xC1`, invalid UTF-8, truncation,
+//! unclosed/mismatched containers, depth overflow, and oversized payloads.
+
+PortCaps = [];
+
+import codec.msgpack_stream_decode.{
+    ms_dec_emit_container,
+    ms_dec_emit_scalar,
+    ms_dec_str_body,
+    ms_dec_tagged_hi,
+};
+import codec.msgpack_stream_helpers.{
+    MS,
+    MSG_STREAM_DEFAULT_MAX_DEPTH,
+    MSG_STREAM_DEFAULT_MAX_PAYLOAD,
+    MSG_STREAM_U64_MAX,
+    MsgFrame,
+    MsgSkipStep,
+    MsgStep,
+    MsgStreamDecoder,
+    MsgStreamEncoder,
+    MsgStreamErr,
+    MsgStreamEvent,
+    ms_be_encode_u,
+    ms_byte_at,
+    ms_bytes_eq,
+    ms_encode_arr_head,
+    ms_encode_bin_head,
+    ms_encode_ext,
+    ms_encode_int,
+    ms_encode_map_head,
+    ms_encode_str_head,
+    ms_event_eq,
+    ms_events_eq,
+    ms_frames_dec_top,
+    ms_frames_pop,
+    ms_to_u8,
+};
+
+/// Constructs a `#evNil` event.
+ev_nil() -> MsgStreamEvent = #evNil;
+
+/// Constructs a `#evBool` event.
+ev_bool(b: bool) -> MsgStreamEvent = #evBool(b);
+
+/// Constructs a `#evInt` event (`-2^63..=2^64-1`).
+ev_int(n: int) -> MsgStreamEvent = #evInt(n);
+
+/// Constructs a `#evF32` event from an exact 32-bit IEEE-754 big-endian bit pattern.
+ev_f32(bits: int) -> MsgStreamEvent = #evF32(bits);
+
+/// Constructs a `#evF64` event from an exact 64-bit IEEE-754 big-endian bit pattern.
+ev_f64(bits: int) -> MsgStreamEvent = #evF64(bits);
+
+/// Constructs a `#evStr` event.
+ev_str(s: Utf8String) -> MsgStreamEvent = #evStr(s);
+
+/// Constructs a `#evBin` event.
+ev_bin(bs: Bytes) -> MsgStreamEvent = #evBin(bs);
+
+/// Constructs an array-start event for `len` elements.
+ev_arr_start(len: int) -> MsgStreamEvent = #evArrStart(len);
+
+/// Constructs an array-end event.
+ev_arr_end() -> MsgStreamEvent = #evArrEnd;
+
+/// Constructs a map-start event for `len` key-value pairs.
+ev_map_start(len: int) -> MsgStreamEvent = #evMapStart(len);
+
+/// Constructs a map-end event.
+ev_map_end() -> MsgStreamEvent = #evMapEnd;
+
+/// Constructs an extension event with signed type `ext_type` (`-128..=127`) and raw payload `payload`.
+ev_ext(ext_type: int, payload: Bytes) -> MsgStreamEvent = #evExt(ext_type, payload);
+
+/// Returns `true` iff two [MsgStreamEvent] values are structurally equal.
+msg_stream_event_eq(a: MsgStreamEvent, b: MsgStreamEvent) -> bool = ms_event_eq(a, b);
+
+/// Returns `true` iff two [MsgStreamEvent] sequences are element-wise structurally equal.
+msg_stream_events_eq(xs: [MsgStreamEvent], ys: [MsgStreamEvent]) -> bool = ms_events_eq(xs, ys);
+
+/// Returns `true` iff two [Bytes] buffers have identical contents.
+msg_stream_bytes_eq(a: Bytes, b: Bytes) -> bool = ms_bytes_eq(a, b);
+
+/// Creates a fresh streaming MessagePack encoder with default max nesting depth.
+msg_stream_encoder_new() -> MsgStreamEncoder = MsgStreamEncoder(
+    out: Bytes(),
+    frames: [],
+    max_depth: MSG_STREAM_DEFAULT_MAX_DEPTH,
+);
+
+/// Creates a fresh streaming MessagePack encoder with an explicit `max_depth` limit.
+msg_stream_encoder_with_max_depth(max_depth: int) -> MsgStreamEncoder = MsgStreamEncoder(
+    out: Bytes(),
+    frames: [],
+    max_depth: if max_depth < 0 { 0 } else { max_depth },
+);
+
+/// Checks whether the encoder can accept a value slot and returns the updated frame stack.
+local enc_consume_slot(frames: [MsgFrame]) -> [MsgFrame] | #containerOverflow = if frames.len == 0 {
+    frames
+} else {
+    top = frames[frames.len - 1];
+    if top.rem <= 0 { #containerOverflow } else { ms_frames_dec_top(frames) }
+};
+
+/// Encodes a scalar [MsgStreamEvent] into canonical minimal-width MessagePack wire bytes.
+local enc_scalar_bytes(ev: MsgStreamEvent) -> Bytes | #unsupportedValue = match ev {
+    #evNil -> Bytes(ms_to_u8(MS[#tagNil])),
+    #evBool(b) -> Bytes(ms_to_u8(if b { MS[#tagTrue] } else { MS[#tagFalse] })),
+    #evInt(n) -> ms_encode_int(n),
+    #evF32(bits) -> if bits < 0 || bits > MS[#u32Max] { #unsupportedValue } else {
+        Bytes(ms_to_u8(MS[#tagF32])) ++ ms_be_encode_u(bits, 4)
+    },
+    #evF64(bits) -> if bits < 0 || bits > MSG_STREAM_U64_MAX { #unsupportedValue } else {
+        Bytes(ms_to_u8(MS[#tagF64])) ++ ms_be_encode_u(bits, 8)
+    },
+    #evStr(s) -> {
+        sb = s.bytes();
+        match ms_encode_str_head(sb.len) { #unsupportedValue -> #unsupportedValue, hdr -> hdr ++ sb }
+    },
+    #evBin(bs) -> match ms_encode_bin_head(bs.len) {
+        #unsupportedValue -> #unsupportedValue,
+        hdr -> hdr ++ bs,
+    },
+    #evExt(t, bs) -> ms_encode_ext(t, bs),
+    _ -> #unsupportedValue,
+};
+
+/// Writes one [MsgStreamEvent] to [enc], validating container arity, nesting depth, and wire limits.
+msg_stream_write(enc: MsgStreamEncoder, ev: MsgStreamEvent) -> MsgStreamEncoder | MsgStreamErr = match ev {
+    #evArrEnd -> if enc.frames.len == 0 { #unmatchedEnd } else {
+        top = enc.frames[enc.frames.len - 1];
+        if top.is_map || top.rem != 0 { #unmatchedEnd } else {
+            enc with { frames = ms_frames_pop(enc.frames) }
+        }
+    },
+    #evMapEnd -> if enc.frames.len == 0 { #unmatchedEnd } else {
+        top = enc.frames[enc.frames.len - 1];
+        if !top.is_map || top.rem != 0 { #unmatchedEnd } else {
+            enc with { frames = ms_frames_pop(enc.frames) }
+        }
+    },
+    #evArrStart(n) -> match enc_consume_slot(enc.frames) {
+        #containerOverflow -> #containerOverflow,
+        fs -> if fs.len >= enc.max_depth { #maxDepthExceeded } else {
+            match ms_encode_arr_head(n) {
+                #unsupportedValue -> #unsupportedValue,
+                hdr -> enc with { out = enc.out ++ hdr, frames = fs.push(MsgFrame(is_map: false, rem: n)) },
+            }
+        },
+    },
+    #evMapStart(n) -> match enc_consume_slot(enc.frames) {
+        #containerOverflow -> #containerOverflow,
+        fs -> if fs.len >= enc.max_depth { #maxDepthExceeded } else {
+            match ms_encode_map_head(n) {
+                #unsupportedValue -> #unsupportedValue,
+                hdr -> enc with {
+                    out = enc.out ++ hdr,
+                    frames = fs.push(MsgFrame(is_map: true, rem: n * 2)),
+                },
+            }
+        },
+    },
+    _ -> match enc_consume_slot(enc.frames) {
+        #containerOverflow -> #containerOverflow,
+        fs -> match enc_scalar_bytes(ev) {
+            #unsupportedValue -> #unsupportedValue,
+            bs -> enc with { out = enc.out ++ bs, frames = fs },
+        },
+    },
+};
+
+/// Finalizes [enc], returning encoded [Bytes] iff all open containers are closed.
+msg_stream_encoder_finish(enc: MsgStreamEncoder) -> Bytes | MsgStreamErr = if enc.frames.len != 0 {
+    #unclosedContainer(enc.frames.len)
+} else { enc.out };
+
+/// Encodes an event sequence with explicit `max_depth`, failing closed on structural or range errors.
+msg_stream_encode_events_with_max_depth(events: [MsgStreamEvent], max_depth: int) -> Bytes | MsgStreamErr {
+    st = loop i {
+        initial .enc = msg_stream_encoder_with_max_depth(max_depth);
+        initial .err: #ok | MsgStreamErr = #ok;
+        while err == #ok && i < events.len;
+        step = msg_stream_write(enc, events[i]);
+        if step is MsgStreamEncoder {
+            enc' = step;
+            err' = #ok;
+        } else {
+            enc' = enc;
+            err' = step;
+        };
+    };
+    match st.err { #ok -> msg_stream_encoder_finish(st.enc), e -> e }
+}
+
+/// Encodes an event sequence with default max nesting depth.
+msg_stream_encode_events(events: [MsgStreamEvent]) -> Bytes
+    | MsgStreamErr = msg_stream_encode_events_with_max_depth(events, MSG_STREAM_DEFAULT_MAX_DEPTH);
+
+/// Creates a fresh streaming MessagePack pull decoder with default depth and payload limits.
+msg_stream_decoder_new() -> MsgStreamDecoder = MsgStreamDecoder(
+    buf: Bytes(),
+    pos: 0,
+    frames: [],
+    max_depth: MSG_STREAM_DEFAULT_MAX_DEPTH,
+    max_payload: MSG_STREAM_DEFAULT_MAX_PAYLOAD,
+    consumed: 0,
+);
+
+/// Creates a fresh streaming MessagePack pull decoder with explicit `max_depth` and `max_payload` limits.
+msg_stream_decoder_with_limits(max_depth: int, max_payload: int) -> MsgStreamDecoder = MsgStreamDecoder(
+    buf: Bytes(),
+    pos: 0,
+    frames: [],
+    max_depth: if max_depth < 0 { 0 } else { max_depth },
+    max_payload: if max_payload < 0 { 0 } else { max_payload },
+    consumed: 0,
+);
+
+/// Appends an incoming byte chunk to [dec], compacting already-consumed prefix bytes.
+msg_stream_feed(dec: MsgStreamDecoder, chunk: Bytes) -> MsgStreamDecoder = if chunk.len == 0 {
+    dec
+} else if dec.pos == 0 { dec with { buf = dec.buf ++ chunk } } else if dec.pos >= dec.buf.len {
+    dec with { buf = chunk, pos = 0 }
+} else { dec with { buf = dec.buf.slice(dec.pos, dec.buf.len) ++ chunk, pos = 0 } };
+
+/// Pulls the next streaming event from [dec], synthesizing `#evArrEnd`/`#evMapEnd` as containers finish.
+msg_stream_next(dec: MsgStreamDecoder) -> MsgStep {
+    if dec.frames.len > 0 && dec.frames[dec.frames.len - 1].rem == 0 {
+        top = dec.frames[dec.frames.len - 1];
+        ev = if top.is_map { #evMapEnd } else { #evArrEnd };
+        #stepEvent(ev, dec with { frames = ms_frames_pop(dec.frames) })
+    } else if dec.pos >= dec.buf.len {
+        if dec.frames.len == 0 { #stepEof(dec) } else { #stepNeedMore(dec) }
+    } else {
+        avail = dec.buf.len - dec.pos;
+        tag = ms_byte_at(dec.buf, dec.pos);
+        if tag <= MS[#posFixMax] { ms_dec_emit_scalar(dec, #evInt(tag), 1) } else if tag
+            >= MS[#negFixMinByte] { ms_dec_emit_scalar(dec, #evInt(tag - MS[#byteBase]), 1) } else if tag
+            >= MS[#fixMapMin]
+            && tag <= MS[#fixMapMax] {
+            n = bitAnd(tag, MS[#low4Mask]);
+            ms_dec_emit_container(dec, #evMapStart(n), 1, true, n * 2)
+        } else if tag >= MS[#fixArrMin] && tag <= MS[#fixArrMax] {
+            n = bitAnd(tag, MS[#low4Mask]);
+            ms_dec_emit_container(dec, #evArrStart(n), 1, false, n)
+        } else if tag >= MS[#fixStrMin] && tag <= MS[#fixStrMax] {
+            ms_dec_str_body(dec, 1, bitAnd(tag, MS[#low5Mask]))
+        } else if tag == MS[#tagNil] { ms_dec_emit_scalar(dec, #evNil, 1) } else if tag == MS[#tagNeverUsed] {
+            #stepErr(#reservedTag(dec.consumed))
+        } else if tag == MS[#tagFalse] { ms_dec_emit_scalar(dec, #evBool(false), 1) } else if tag
+            == MS[#tagTrue] { ms_dec_emit_scalar(dec, #evBool(true), 1) } else {
+            ms_dec_tagged_hi(dec, tag, avail)
+        }
+    }
+}
+
+/// Verifies that [dec] reached a clean stream boundary with no unclosed containers or partial tail bytes.
+msg_stream_finish(dec: MsgStreamDecoder) -> #ok | MsgStreamErr = if dec.frames.len > 0
+    || dec.pos < dec.buf.len { #unexpectedEof(dec.consumed) } else { #ok };
+
+/// Skips one complete MessagePack value (scalar or arbitrarily nested container) in [dec].
+msg_stream_skip_value(dec: MsgStreamDecoder) -> MsgSkipStep {
+    base_depth = dec.frames.len;
+    match msg_stream_next(dec) {
+        #stepEof(d2) -> #skipEof(d2),
+        #stepNeedMore(d2) -> #skipNeedMore(d2),
+        #stepErr(e) -> #skipErr(e),
+        #stepEvent(ev, d2) -> match ev {
+            #evArrStart(_) -> skip_until_depth(d2, base_depth),
+            #evMapStart(_) -> skip_until_depth(d2, base_depth),
+            _ -> #skipDone(d2),
+        },
+    }
+}
+
+/// Drains nested events until `dec.frames.len` returns to `target_depth`.
+local skip_until_depth(dec: MsgStreamDecoder, target_depth: int) -> MsgSkipStep {
+    st = loop {
+        initial .d = dec;
+        initial .status = 0;
+        initial .err: MsgStreamErr = #maxDepthExceeded;
+        while status == 0 && d.frames.len > target_depth;
+        match msg_stream_next(d) {
+            #stepEvent(_, d2) -> {
+                d' = d2;
+                status' = 0;
+                err' = err;
+            },
+            #stepNeedMore(d2) -> {
+                d' = d2;
+                status' = 1;
+                err' = err;
+            },
+            #stepEof(d2) -> {
+                d' = d2;
+                status' = 2;
+                err' = #unexpectedEof(d2.consumed);
+            },
+            #stepErr(e) -> {
+                d' = d;
+                status' = 2;
+                err' = e;
+            },
+        };
+    };
+    if st.status == 0 { #skipDone(st.d) } else if st.status == 1 { #skipNeedMore(st.d) } else {
+        #skipErr(st.err)
+    }
+}
+
+/// Drains all available complete events from [dec] into `out`, returning updated decoder or error.
+local drain_events(dec: MsgStreamDecoder, out: [MsgStreamEvent]) -> (MsgStreamDecoder, [MsgStreamEvent])
+    | MsgStreamErr {
+    st = loop {
+        initial .d = dec;
+        initial .acc = out;
+        initial .done = false;
+        initial .err: #ok | MsgStreamErr = #ok;
+        while !done && err == #ok;
+        match msg_stream_next(d) {
+            #stepEvent(ev, d2) -> {
+                d' = d2;
+                acc' = acc.push(ev);
+                done' = false;
+                err' = #ok;
+            },
+            #stepNeedMore(d2) -> {
+                d' = d2;
+                acc' = acc;
+                done' = true;
+                err' = #ok;
+            },
+            #stepEof(d2) -> {
+                d' = d2;
+                acc' = acc;
+                done' = true;
+                err' = #ok;
+            },
+            #stepErr(e) -> {
+                d' = d;
+                acc' = acc;
+                done' = true;
+                err' = e;
+            },
+        };
+    };
+    match st.err { #ok -> (st.d, st.acc), e -> e }
+}
+
+/// Decodes a sequence of arbitrary-sized byte chunks with explicit limits, failing closed on any error.
+msg_stream_decode_chunks_with_limits(chunks: [Bytes], max_depth: int, max_payload: int) -> [MsgStreamEvent]
+    | MsgStreamErr {
+    st = loop i {
+        initial .d = msg_stream_decoder_with_limits(max_depth, max_payload);
+        initial .acc: [MsgStreamEvent] = [];
+        initial .err: #ok | MsgStreamErr = #ok;
+        while err == #ok && i < chunks.len;
+        d_fed = msg_stream_feed(d, chunks[i]);
+        res = drain_events(d_fed, acc);
+        if res is MsgStreamErr {
+            d' = d_fed;
+            acc' = acc;
+            err' = res;
+        } else {
+            (d2, acc2) = res;
+            d' = d2;
+            acc' = acc2;
+            err' = #ok;
+        };
+    };
+    match st.err { #ok -> match msg_stream_finish(st.d) { #ok -> st.acc, e -> e }, e -> e }
+}
+
+/// Decodes a sequence of arbitrary-sized byte chunks with default limits.
+msg_stream_decode_chunks(chunks: [Bytes]) -> [MsgStreamEvent]
+    | MsgStreamErr = msg_stream_decode_chunks_with_limits(
+    chunks,
+    MSG_STREAM_DEFAULT_MAX_DEPTH,
+    MSG_STREAM_DEFAULT_MAX_PAYLOAD,
+);
+
+/// Decodes a complete [Bytes] buffer into a flat event stream with explicit limits.
+msg_stream_decode_all_with_limits(bs: Bytes, max_depth: int, max_payload: int) -> [MsgStreamEvent]
+    | MsgStreamErr = msg_stream_decode_chunks_with_limits([bs], max_depth, max_payload);
+
+/// Decodes a complete [Bytes] buffer into a flat event stream with default limits.
+msg_stream_decode_all(bs: Bytes) -> [MsgStreamEvent] | MsgStreamErr = msg_stream_decode_chunks([bs]);
