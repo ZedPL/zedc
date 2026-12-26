@@ -4,13 +4,15 @@
 PortCaps = [];
 
 import check.check_lib as check_post;
-import check.elab.{ElaboratedUnit};
+import check.elab.{ElabError, ElaboratedUnit};
+import check.elab.lower_expr_decl.{lower_registered_decls_filtered, register_top_decls_filtered};
+import check.elab.lower_expr_step.{zir_lowerer_new};
+import check.elab.reach.{compute_live_top_decls};
 import check.elab.verify.{elaborate_unit_checked};
 import check.infer_decl.{check_unit_with_config};
 import check.s4_core.typed_unit as s4_tu;
 import check.s5a_core.types_ops.{check_config_dot_assign};
 import codegen.s1_core.str_util.{fmt_int};
-import diag.model.{DiagDoc};
 import driver.diag_bridge.{syntax_errors_to_docs};
 import driver.driver_lib.{optimize_verify_and_run_i64};
 import driver.middle_end.guard.{MiddleEndLevel};
@@ -43,6 +45,10 @@ local type Str = Utf8String;
 
 local type Sym = StringInterner;
 
+local type FeUnit = (AstArena, [DeclId], ResolvedUnit, s4_tu.TypedUnit, Set((int, int, int)));
+
+local type ElabCtx = (Str, Str, LinkedWorkspace | #none);
+
 /// Pipeline configuration selecting target backend, artifact format, middle-end level, and emit options.
 struct PipelineConfig {
     target: td.FullTarget,
@@ -67,9 +73,9 @@ struct FullCheckReport {
     token_count: int,
     decl_count: int,
     def_count: int,
-    elab_funcs: int,
-    elab_nodes: int,
-    kernel_funcs: int,
+    elab_funcs: int = 0,
+    elab_nodes: int = 0,
+    kernel_funcs: int = 0,
     elab_warning: Utf8String = "",
     warnings: [Utf8String] = [],
     elab_complete: bool = true,
@@ -92,11 +98,15 @@ struct PipelineTelemetry {
 /// Complete output of [compile_full_source] and [compile_full_workspace].
 struct FullCompileOutput { artifact: td.TargetArtifact, telemetry: PipelineTelemetry }
 
+/// Distinguishes honest interpreted workspace execution from ZIR driver-verified graph runs.
+type EvalMode = #interpreted | #zirVerified;
+
 /// Evaluation summary produced by workspace and ZIR graph evaluation entrypoints.
 struct EvalSummary {
     result: int,
     address_hex: Utf8String,
     engine: Utf8String = "interp",
+    mode: EvalMode = #interpreted,
     live_objects: int = 0,
     heap_allocs: int = 0,
     heap_frees: int = 0,
@@ -123,51 +133,81 @@ local map_link_err(err: WorkspaceLinkErr) -> PipelineError = match err {
     #wlResolve(n, msg) -> #resolveErr(n, msg),
 };
 
-/// Collects headline strings from `#warning` diagnostics in [diags].
-local collect_diag_warnings(diags: [DiagDoc]) -> [Str] = for d in diags where d.severity is #warning {
-    d.headline
-};
+/// Formats an elaboration failure [e] with original mapped spans.
+local fmt_elab_err(ctx: ElabCtx, e: ElabError, it: Sym) -> PipelineError {
+    (fnm, src, lw) = ctx;
+    (d, s, en) = pb.format_elab_error_detail(e, it);
+    #elabErr(wls.wl_format_stage_err("ZIR elaboration failed", fnm, src, lw, s, en, d))
+}
+
+/// Elaborates each live function independently when full-unit lowering hit a generation `#loop`/`#for`,
+/// surfacing any non-gen `#unsupportedExpr` fail-closed and returning `(ok_funcs, ok_nodes, gen_skipped)`.
+local probe_non_gen_funcs(fe: FeUnit, it4: Sym) -> #ok((int, int, int)) | #err(ElabError) {
+    (arena, top_decls, resolved, s4_typed, gs) = fe;
+    reach = compute_live_top_decls(arena, top_decls, resolved, s4_typed, it4, #entryAndExported);
+    c1 = register_top_decls_filtered(zir_lowerer_new(arena, resolved, s4_typed, it4), top_decls, reach);
+    match c1.err {
+        #none -> {
+            bn = c1.builder.module.nodes.len;
+            st = loop i {
+                initial .ok_f = 0;
+                initial .ok_n = 0;
+                initial .skip = 0;
+                initial .he: ElabError | #none = #none;
+                while i < c1.func_order.len && he is #none;
+                r = lower_registered_decls_filtered(c1 with { func_order = [c1.func_order[i]] });
+                is_g = match r {
+                    #err(#unsupportedExpr(k, s)) -> pb.is_gen_unsupported_expr(gs, k, s),
+                    _ -> false,
+                };
+                (ok_f', ok_n', skip', he') = match r {
+                    #ok(cd) -> (ok_f + 1, ok_n + max(0, cd.builder.module.nodes.len - bn), skip, he),
+                    #err(ef) -> if is_g then (ok_f, ok_n, skip + 1, he) else (ok_f, ok_n, skip, ef),
+                };
+            };
+            match st.he { #none -> #ok((st.ok_f, st.ok_n, st.skip)), e -> #err(e) }
+        },
+        e -> #err(e),
+    }
+}
 
 /// Elaborates a checked unit into ZIR, mapping diagnostic spans through optional [lw_opt].
-local finish_checked_elab(
-    ctx: (Str, Str, LinkedWorkspace | #none),
-    arena: AstArena,
-    top_decls: [DeclId],
-    resolved: ResolvedUnit,
-    s4_typed: s4_tu.TypedUnit,
-    gen_spans: Set((int, int, int)),
-    base_rep: FullCheckReport,
-    it4: Sym,
-) -> #ok((FullCheckReport, ElaboratedUnit | #none, Sym)) | #err(PipelineError) = match elaborate_unit_checked(
-    arena,
-    top_decls,
-    resolved,
-    s4_typed,
-    it4,
-) {
-    #err(e) -> {
-        (fnm, src, lw_opt) = ctx;
-        (detail, es, ee) = pb.format_elab_error_detail(e, it4);
-        emsg = wls.wl_format_stage_err("ZIR elaboration failed", fnm, src, lw_opt, es, ee, detail);
-        match e {
-            #unsupportedExpr(kind, sp) -> if pb.is_gen_unsupported_expr(gen_spans, kind, sp) {
-                inc = "incomplete ZIR elaboration: " ++ detail;
-                r = base_rep with { elab_warning = inc, warnings = base_rep.warnings.push(inc) };
-                #ok((r, #none, it4))
-            } else { #err(#elabErr(emsg)) },
-            _ -> #err(#elabErr(emsg)),
-        }
-    },
-    #ok(eu) -> {
-        r = base_rep with {
-            elab_funcs = eu.module.funcs.len,
-            elab_nodes = eu.module.nodes.len,
-            kernel_funcs = eu.kernel.functions.len,
-            elab_complete = true,
-        };
-        #ok((r, eu, it4))
-    },
-};
+local finish_checked_elab(ctx: ElabCtx, fe: FeUnit, base_rep: FullCheckReport, it4: Sym) -> #ok(
+    (FullCheckReport, ElaboratedUnit | #none, Sym),
+)
+    | #err(PipelineError) {
+    (arena, top_decls, resolved, s4_typed, gs) = fe;
+    match elaborate_unit_checked(arena, top_decls, resolved, s4_typed, it4) {
+        #ok(eu) -> {
+            r = base_rep with {
+                elab_funcs = eu.module.funcs.len,
+                elab_nodes = eu.module.nodes.len,
+                kernel_funcs = eu.kernel.functions.len,
+                elab_complete = true,
+            };
+            #ok((r, eu, it4))
+        },
+        #err(e) -> {
+            is_g = match e { #unsupportedExpr(k, s) -> pb.is_gen_unsupported_expr(gs, k, s), _ -> false };
+            if !is_g { #err(fmt_elab_err(ctx, e, it4)) } else {
+                match probe_non_gen_funcs(fe, it4) {
+                    #err(he) -> #err(fmt_elab_err(ctx, he, it4)),
+                    #ok((ok_f, ok_n, skip)) -> if skip == 0 { #err(fmt_elab_err(ctx, e, it4)) } else {
+                        (d0, _, _) = pb.format_elab_error_detail(e, it4);
+                        inc = "incomplete ZIR elaboration: " ++ d0;
+                        r = base_rep with {
+                            elab_funcs = ok_f,
+                            elab_nodes = ok_n,
+                            elab_warning = inc,
+                            warnings = base_rep.warnings.push(inc),
+                        };
+                        #ok((r, #none, it4))
+                    },
+                }
+            }
+        },
+    }
+}
 
 /// Runs `syntax` -> `resolve` -> `types` -> `check` -> `elab`, mapping spans through optional [lw_opt].
 local frontend_check_and_elab(fnm: Str, src: Str, lw_opt: LinkedWorkspace | #none) -> #ok(
@@ -182,62 +222,38 @@ local frontend_check_and_elab(fnm: Str, src: Str, lw_opt: LinkedWorkspace | #non
             _ = syntax_errors_to_docs(parsed.errors);
             #err(#parseErr(syntax_error_display(parsed.errors[0])))
         } else {
-            (resolved, view, res_errs) = pb.syntax_resolve_unit(parsed.arena, parsed.top_decls, it2, src);
+            a = parsed.arena;
+            ds = parsed.top_decls;
+            (resolved, view, res_errs) = pb.syntax_resolve_unit(a, ds, it2, src);
             if res_errs > 0 {
-                (rs, re) = wls.wl_first_resolve_err_span(parsed.arena, resolved);
-                #err(
-                    #resolveErr(
-                        res_errs,
-                        wls.wl_format_stage_err("name resolution failed", fnm, src, lw_opt, rs, re, ""),
-                    ),
-                )
+                (rs, re) = wls.wl_first_resolve_err_span(a, resolved);
+                m = wls.wl_format_stage_err("name resolution failed", fnm, src, lw_opt, rs, re, "");
+                #err(#resolveErr(res_errs, m))
             } else {
-                (checked, it3) = check_unit_with_config(
-                    parsed.arena,
-                    parsed.top_decls,
-                    view,
-                    it2,
-                    src,
-                    check_config_dot_assign(),
-                );
-                (post_chk, it4) = check_post.check_unit(parsed.arena, parsed.top_decls, resolved, it3);
-                (_, lf_spans) = pb.collect_loop_field_spans(parsed.arena);
-                gen_spans = pb.collect_gen_expr_spans(parsed.arena);
+                (checked, it3) = check_unit_with_config(a, ds, view, it2, src, check_config_dot_assign());
+                (post_chk, it4) = check_post.check_unit(a, ds, resolved, it3);
+                (_, lf_spans) = pb.collect_loop_field_spans(a);
+                gen_spans = pb.collect_gen_expr_spans(a);
                 all_diags = pb.merge_checker_diags(checked.diags.items, post_chk.diags.items);
                 chk_errs = pb.count_checked_errors(all_diags, lf_spans);
                 if chk_errs > 0 {
                     (cs, ce, ch) = wls.wl_first_check_err_info(all_diags, lf_spans);
-                    #err(
-                        #checkErr(
-                            chk_errs,
-                            wls.wl_format_stage_err("type checking failed", fnm, src, lw_opt, cs, ce, ch),
-                        ),
-                    )
+                    m = wls.wl_format_stage_err("type checking failed", fnm, src, lw_opt, cs, ce, ch);
+                    #err(#checkErr(chk_errs, m))
                 } else {
-                    w0 = collect_diag_warnings(all_diags);
-                    warns = w0.concat(collect_unused_local_warnings(parsed.arena, parsed.top_decls, it2));
+                    w0 = for d in all_diags where d.severity is #warning { d.headline };
+                    warns = w0.concat(collect_unused_local_warnings(a, ds, it2));
                     s4_typed = pb.checked_to_elab_typed(checked) with { error_count = 0 };
                     base_rep = FullCheckReport(
                         file_name: fnm,
                         token_count: max(0, lexed.tokens.len - 1),
-                        decl_count: parsed.top_decls.len,
+                        decl_count: ds.len,
                         def_count: resolved.defs.len,
-                        elab_funcs: 0,
-                        elab_nodes: 0,
-                        kernel_funcs: 0,
                         warnings: warns,
                         elab_complete: false,
                     );
-                    finish_checked_elab(
-                        (fnm, src, lw_opt),
-                        parsed.arena,
-                        parsed.top_decls,
-                        resolved,
-                        s4_typed,
-                        gen_spans,
-                        base_rep,
-                        it4,
-                    )
+                    fe = (a, ds, resolved, s4_typed, gen_spans);
+                    finish_checked_elab((fnm, src, lw_opt), fe, base_rep, it4)
                 }
             }
         }
@@ -260,31 +276,27 @@ compile_elaborated_zir(
     cfg: PipelineConfig,
 ) -> #ok(FullCompileOutput) | #err(PipelineError) = match run_stage_opt_verify(elab_mod, it, cfg.middle_end) {
     #err(msg) -> #err(#stageOptVerifyErr(msg)),
-    #ok((opt_mod, rc_fin, it2, ov_tel)) -> match td.emit_target_artifact(
-        opt_mod,
-        rc_fin,
-        it2,
-        cfg.target,
-        cfg.artifact_kind,
-        cfg.emit_opts,
-    ) {
-        #err(te) -> #err(#backendErr(td.format_target_dispatch_error(te))),
-        #ok(art) -> {
-            tinfo = td.target_descriptor(cfg.target);
-            tel = PipelineTelemetry(
-                file_name: rep.file_name,
-                unit_count:,
-                token_count: rep.token_count,
-                decl_count: rep.decl_count,
-                elab_funcs: rep.elab_funcs,
-                elab_nodes: rep.elab_nodes,
-                opt_verify: ov_tel,
-                target_slug: tinfo.slug,
-                backend_pkg: tinfo.backend_name,
-                artifact_bytes: art.bytes.len,
-            );
-            #ok(FullCompileOutput(artifact: art, telemetry: tel))
-        },
+    #ok((opt_mod, rc_fin, it2, ov_tel)) -> {
+        em = td.emit_target_artifact(opt_mod, rc_fin, it2, cfg.target, cfg.artifact_kind, cfg.emit_opts);
+        match em {
+            #err(te) -> #err(#backendErr(td.format_target_dispatch_error(te))),
+            #ok(art) -> {
+                tinfo = td.target_descriptor(cfg.target);
+                tel = PipelineTelemetry(
+                    file_name: rep.file_name,
+                    unit_count:,
+                    token_count: rep.token_count,
+                    decl_count: rep.decl_count,
+                    elab_funcs: rep.elab_funcs,
+                    elab_nodes: rep.elab_nodes,
+                    opt_verify: ov_tel,
+                    target_slug: tinfo.slug,
+                    backend_pkg: tinfo.backend_name,
+                    artifact_bytes: art.bytes.len,
+                );
+                #ok(FullCompileOutput(artifact: art, telemetry: tel))
+            },
+        }
     },
 };
 
@@ -298,14 +310,10 @@ local compile_full_source_mapped(
 ) -> #ok(FullCompileOutput) | #err(PipelineError) = match frontend_check_and_elab(fnm, src, lw_opt) {
     #err(e) -> #err(e),
     #ok((rep, eu_opt, it)) -> match eu_opt {
-        #none -> #err(
-            #elabErr(
-                "ZIR elaboration failed in `"
-                    ++ fnm
-                    ++ "`"
-                    ++ (if rep.elab_warning != "" then ": " ++ rep.elab_warning else ""),
-            ),
-        ),
+        #none -> {
+            sfx = if rep.elab_warning != "" then ": " ++ rep.elab_warning else "";
+            #err(#elabErr("ZIR elaboration failed in `" ++ fnm ++ "`" ++ sfx))
+        },
         eu -> compile_elaborated_zir(rep, eu.module, it, unit_count, cfg),
     },
 };
@@ -340,36 +348,37 @@ check_full_workspace(ws: Ws) -> #ok(FullCheckReport)
 };
 
 /// Allocates and drops an owned `(val, args...)` frame on real Perceus [h0], verifying zero live leaks.
-local finish_eval_on_heap(h0: RtHeap, val: int, argc: int, hex: Str, eng: Str) -> #ok(EvalSummary)
-    | #err(PipelineError) = match verify_eval_on_heap(h0, val, argc) {
-    #err(msg) -> #err(#stageOptVerifyErr(msg)),
-    #ok(st) -> if check_zero_leaks(st.live_objects) is #ok(_) {
-        #ok(
-            EvalSummary(
-                result: val,
-                address_hex: hex,
-                engine: eng,
-                live_objects: st.live_objects,
-                heap_allocs: st.heap_allocs,
-                heap_frees: st.heap_frees,
-            ),
-        )
-    } else {
-        #err(#stageOptVerifyErr("Perceus heap leak detected (" ++ fmt_int(st.live_objects) ++ " live)"))
-    },
-};
+local finish_eval_on_heap(h0: RtHeap, res: (int, int, Str, Str, EvalMode)) -> #ok(EvalSummary)
+    | #err(PipelineError) {
+    (val, argc, hex, eng, mode) = res;
+    match verify_eval_on_heap(h0, val, argc) {
+        #err(msg) -> #err(#stageOptVerifyErr(msg)),
+        #ok(st) -> if check_zero_leaks(st.live_objects) is #ok(_) {
+            #ok(
+                EvalSummary(
+                    result: val,
+                    address_hex: hex,
+                    engine: eng,
+                    mode:,
+                    live_objects: st.live_objects,
+                    heap_allocs: st.heap_allocs,
+                    heap_frees: st.heap_frees,
+                ),
+            )
+        } else {
+            #err(#stageOptVerifyErr("Perceus heap leak detected (" ++ fmt_int(st.live_objects) ++ " live)"))
+        },
+    }
+}
 
 /// Evaluates [g] via `optimize_verify_and_run_i64` on real [h0], verifying zero live objects on teardown.
 eval_verified_graph_on_heap(g: ZirGraph, h0: RtHeap) -> #ok(EvalSummary)
     | #err(PipelineError) = match optimize_verify_and_run_i64(g, #speed) {
     #err(_) -> #err(#stageOptVerifyErr("driver.optimize_verify_and_run_i64 failed")),
-    #ok(rs) -> finish_eval_on_heap(
-        h0,
-        rs.result,
-        0,
-        pb.hash_eval_graph_trace(zir_graph_content_address(g).to_hex, rs.address.to_hex, rs.result),
-        "zir_driver",
-    ),
+    #ok(rs) -> {
+        hx = pb.hash_eval_graph_trace(zir_graph_content_address(g).to_hex, rs.address.to_hex, rs.result);
+        finish_eval_on_heap(h0, (rs.result, 0, hx, "zir_driver", #zirVerified))
+    },
 };
 
 /// Evaluates [g] via `optimize_verify_and_run_i64`, injecting [live_after] real `RtHeap` objects when `> 0`.
@@ -402,7 +411,7 @@ evaluate_full_workspace_on_heap(ws: Ws, script_args: [Str], h0: RtHeap) -> #ok(E
                         ev.engine,
                         n,
                     );
-                    finish_eval_on_heap(h0, n, script_args.len, h, ev.engine)
+                    finish_eval_on_heap(h0, (n, script_args.len, h, ev.engine, #interpreted))
                 },
             }
         },
@@ -419,8 +428,8 @@ evaluate_full_workspace_i64(ws: Ws) -> #ok(EvalSummary)
 
 /// Evaluates a verified single-file integer source [src] via `ws_eval`.
 evaluate_full_source_i64(fnm: Str, src: Str) -> #ok(EvalSummary) | #err(PipelineError) {
-    cfg = wl.full_package_config_default();
-    match wl.load_full_workspace(fnm, wl.fs_bridge_from_map(Map().set(fnm, src)), cfg) {
+    fs = wl.fs_bridge_from_map(Map().set(fnm, src));
+    match wl.load_full_workspace(fnm, fs, wl.full_package_config_default()) {
         #err(_) -> #err(#workspaceErr("failed to load single-unit workspace for evaluation")),
         #ok(ws) -> evaluate_full_workspace_i64(ws),
     }
