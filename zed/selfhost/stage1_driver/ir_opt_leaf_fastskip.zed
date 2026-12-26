@@ -1,0 +1,390 @@
+//! Trivial-leaf fast-skip & zero-overhead `O(1)` bitmask summary gating (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/ir_opt_pipeline.zed`.
+//!
+//! Uses ONLY plain scalar constants (zero module-level heap Map literals) and proves exact pass-fixed-point
+//! irreducibility on trivial straight-line leaves so inapplicable passes skip in `O(1)` with zero table
+//! construction, zero array copying on unchanged steps, and 100% `ir_func_struct_eq` parity under
+//! `verify_gates`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1};
+import stage1_driver.ir_opt_summary.{
+    GateState,
+    HAS_CRYPTOSAFE,
+    HAS_EXT_CALL,
+    HAS_FLOAT,
+    HAS_LOAD_STORE,
+    HAS_SELECT_CMP,
+    IrFuncSummary,
+    gate_should_run,
+    gate_state_new,
+    gate_sync_ws,
+    ir_func_digest,
+    ir_func_struct_eq,
+    ir_summarize_func_fast,
+    pass_gate_req,
+    summary_has,
+    ws_gate_should_run,
+};
+
+// Plain scalar bitmask constants (zero module-level heap Map literals — strict zero-leak safe). Mirror of
+// `ir_opt_summary.IR_SUM` bits `0..=21`.
+
+/// Flags forbidden in a trivial straight-line leaf: all `IR_SUM` bits `0..=21` except `float`, `div_mod`,
+/// `select_cmp` (forbids multi_blk, backedge, call, ext/rc/arr/map_set, load_store, block_param, cryptosafe,
+/// indirect/str_bytes/box/store/tail/ge3_blk/f64_ext/slice/rc_pair).
+local LEAF_FORBID_MASK = 4193267;
+
+/// Flags forbidden in a loop-free, no-alloc function:
+/// `backedge | rc_call | arr_call | map_set_call | cryptosafe | box_call | slice_call | rc_pair_call`.
+local LOOP_FREE_NO_ALLOC_FORBID = 3183042;
+
+/// Bitmask (`1 << pid`) of per-function passes `1..=35` unconditionally no-op on any trivial leaf.
+local LEAF_SKIP_PASS_MASK = 68079583202;
+
+/// Bitmask (`1 << pid`) of loop-only / LICM / unroll / SROA-box / FIP passes `1..=35` unconditionally no-op
+/// on any loop-free, no-alloc function.
+local LOOP_ALLOC_PASS_MASK = 49673871296;
+
+/// Any-flag requirement for Pass 14 (`arr_licm`): `arr_call | load_store | ext_call | float`.
+local ARR_LICM_ANY_MASK = 676;
+
+/// Required bitmask for Pass 28 (`sliding_window`): `backedge | load_store | block_param | ge3_blk`.
+local SW_REQ_MASK = 264706;
+
+/// Maximum ops for zero-allocation scalar bitmask fixed-point proof (`shl(1, i)` fits in `i62`).
+local LEAF_MAX_FIXED_OPS = 28;
+
+/// Packed-counter high-half unit (`1 << 28`) for zero-allocation scalar counter pairs in `ir_opt_pipeline`.
+CNT_HI = 268435456;
+
+/// 28-bit packing shift/mask for zero-allocation scalar counter pairs `(lo + shl(hi, 28))`.
+local CNT_SHIFT = 28;
+
+local CNT_MASK = 268435455;
+
+/// Summary flag bit (`1 << 23`) marking a proven canonical irreducible trivial leaf (`1..=35`, `-9` no-op).
+HAS_IRRED_LEAF = 8388608;
+
+/// Summary flag bit (`1 << 24`) marking that fixed-point leaf classification was cached on this summary.
+HAS_LEAF_CHECKED = 16777216;
+
+/// Returns `true` iff [f] (with summary [s]) is a single-block straight-line leaf with zero backedges, zero
+/// internal or external calls, zero array/map/RC/box calls, zero `load`/`store`, and `!f.cryptosafe`.
+is_trivial_straightline_leaf(s: IrFuncSummary, f: IrFunc) -> bool = !f.cryptosafe
+    && f.num_blocks == 1
+    && f.block_start.len == 1
+    && f.block_len.len == 1
+    && s.num_blocks == 1
+    && s.num_ops > 0
+    && f.ops.len == s.num_ops
+    && bitAnd(s.flags, LEAF_FORBID_MASK) == 0;
+
+/// Returns `true` iff [s] describes a non-empty, non-`@cryptosafe`, loop-free, allocation/RC-free function so
+/// all loop-only, LICM, unroll, SROA-box, and FIP passes skip in `O(1)`.
+is_loop_free_no_alloc_fn(s: IrFuncSummary) -> bool = s.num_ops > 0
+    && bitAnd(s.flags, LOOP_FREE_NO_ALLOC_FORBID) == 0;
+
+local is_allowed_leaf_op(op: int, ty: int) -> bool = if op == IR[#param] { ty != TY[#f64] } else if ty
+    != TY[#i64] { false } else {
+    op == IR[#const_i64]
+        || op >= IR[#add] && op <= IR[#shr]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt]
+        || op == IR[#rodata_addr]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#sym_addr_pc32]
+};
+
+local is_imm_key_leaf_op(op: int) -> bool = op == IR[#const_i64]
+    || op == IR[#rodata_addr]
+    || op == IR[#sym_addr_abs64]
+    || op == IR[#sym_addr_pc32];
+
+local is_pow2_i64(v: int) -> bool = v >= 2 && bitAnd(v, v - 1) == 0;
+
+/// Validates single-block terminator and checks every non-param op is live via a scalar `used` bitmask.
+local leaf_used_mask_ok(f: IrFunc, n: int) -> bool {
+    ti = n - 1;
+    top = gi(f.ops, ti, -1);
+    (r0, r1) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1));
+    u_init = if top == IR[#ret] && r0 >= 0 && r0 < ti { shl(1, r0) } else if top == IR[#ret_word]
+        && r0 >= 0
+        && r0 < ti
+        && r1 >= 0
+        && r1 < ti { bitOr(shl(1, r0), shl(1, r1)) } else { 0 };
+    if u_init == 0 { false } else {
+        loop step {
+            initial .used = u_init;
+            initial .ok = true;
+            while step < ti && ok;
+            i = ti - 1 - step;
+            (op, ty) = (gi(f.ops, i, -1), gi(f.types, i, -1));
+            if !is_allowed_leaf_op(op, ty) || op != IR[#param] && bitAnd(used, shl(1, i)) == 0 {
+                ok' = false;
+            } else {
+                (x0, x1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+                b0 = ir_uses_a0(op);
+                b1 = ir_uses_a1(op);
+                if b0 && (x0 < 0 || x0 >= i) || b1 && (x1 < 0 || x1 >= i) {
+                    ok' = false;
+                } else {
+                    u1 = if b0 then bitOr(used, shl(1, x0)) else used;
+                    used' = if b1 then bitOr(u1, shl(1, x1)) else u1;
+                };
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff any earlier op `j < i` duplicates pure op [i] (so GVN/CSE could eliminate [i]).
+local leaf_has_dup_op(f: IrFunc, i: int, op: int, ty: int, u0: int, u1: int, im: int) -> bool {
+    is_ik = is_imm_key_leaf_op(op);
+    loop j {
+        initial .dup = false;
+        while j < i && !dup;
+        if gi(f.ops, j, -1) == op && gi(f.types, j, -1) == ty && gi(f.imm, j, 0) == im {
+            dup' = is_ik || gi(f.a0, j, 0) == u0 && gi(f.a1, j, 0) == u1;
+        };
+    }.dup
+}
+
+/// Checks that unchecked ALU op [i] cannot be folded, strength-reduced, swapped, or reassociated.
+local leaf_alu_irred_ok(f: IrFunc, cmask: int, op: int, u0: int, u1: int) -> bool {
+    is_un = op == IR[#neg] || op >= IR[#popcnt] && op <= IR[#tzcnt];
+    k0 = bitAnd(cmask, shl(1, u0)) != 0;
+    k1 = !is_un && bitAnd(cmask, shl(1, u1)) != 0;
+    if is_un { !k0 && !(op == IR[#neg] && gi(f.ops, u0, -1) == IR[#neg] && gi(f.imm, u0, 0) == 0) } else if k0
+        && k1
+        || u0 == u1 { false } else {
+        is_comm = op == IR[#add] || op == IR[#mul] || op == IR[#and] || op == IR[#or] || op == IR[#xor];
+        c_ord = !is_comm || u0 < u1;
+        no_ch = !is_comm
+            || !(gi(f.ops, u0, -1) == op && gi(f.imm, u0, 0) == 0)
+                && !(gi(f.ops, u1, -1) == op && gi(f.imm, u1, 0) == 0);
+        no_and_c = op != IR[#and] || !(k0 || k1);
+        no_sh_ch = !(op == IR[#shl] || op == IR[#shr] || op == IR[#sar])
+            || !(gi(f.ops, u0, -1) == op && gi(f.imm, u0, 0) == 0);
+        (cv0, cv1) = (if k0 then gi(f.imm, u0, 0) else 2, if k1 then gi(f.imm, u1, 0) else 2);
+        is_md = op == IR[#mul] || op == IR[#div] || op == IR[#mod];
+        k0_ok = !k0 || cv0 != 0 && cv0 != -1 && (!is_md || cv0 != 1) && !(op == IR[#mul] && is_pow2_i64(cv0));
+        k1_ok = !k1 || cv1 != 0 && cv1 != -1 && (!is_md || cv1 != 1 && !is_pow2_i64(cv1));
+        c_ord && no_ch && no_and_c && no_sh_ch && k0_ok && k1_ok
+    }
+}
+
+/// Proves [f] is a zero-allocation fixed point under ALL per-function passes `1..=35` and GVN (`-9`).
+leaf_is_pass_fixed_point(f: IrFunc) -> bool {
+    n = f.ops.len;
+    hdr_ok = !f.cryptosafe
+        && n >= 2
+        && n <= LEAF_MAX_FIXED_OPS
+        && f.num_blocks == 1
+        && f.block_start.len == 1
+        && f.block_len.len == 1
+        && gi(f.block_start, 0, -1) == 0
+        && gi(f.block_len, 0, -1) == n
+        && f.call_args.len == 0
+        && f.phi_dsts.len == 0
+        && f.phi_srcs.len == 0;
+    if !hdr_ok || !leaf_used_mask_ok(f, n) { false } else {
+        loop i {
+            initial .cmask = 0;
+            initial .ok = true;
+            while i < n - 1 && ok;
+            (op, ty, u0, u1, im) = (
+                gi(f.ops, i, -1),
+                gi(f.types, i, -1),
+                gi(f.a0, i, 0),
+                gi(f.a1, i, 0),
+                gi(f.imm, i, 0),
+            );
+            if op == IR[#const_i64] {
+                ok' = !leaf_has_dup_op(f, i, op, ty, 0, 0, im);
+                cmask' = bitOr(cmask, shl(1, i));
+            } else if op != IR[#param] {
+                is_alu = op >= IR[#add] && op <= IR[#shr] || op >= IR[#popcnt] && op <= IR[#tzcnt];
+                alu_ok = !is_alu || im != 0 || leaf_alu_irred_ok(f, cmask, op, u0, u1);
+                ok' = alu_ok && !leaf_has_dup_op(f, i, op, ty, u0, u1, im);
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff [s]/[f] is a proven canonical irreducible leaf (`O(1)` when cached on [s.flags]).
+is_canonical_irreducible_leaf(s: IrFuncSummary, f: IrFunc) -> bool = if bitAnd(s.flags, HAS_IRRED_LEAF) != 0 {
+    true
+} else if bitAnd(s.flags, HAS_LEAF_CHECKED) != 0 { false } else {
+    is_trivial_straightline_leaf(s, f) && leaf_is_pass_fixed_point(f)
+};
+
+/// Caches `HAS_LEAF_CHECKED` / `HAS_IRRED_LEAF` on [s] for trivial leaves (`O(1)` no-op on non-leaves).
+leaf_tag_summary(s: IrFuncSummary, f: IrFunc) -> IrFuncSummary = if !is_trivial_straightline_leaf(s, f) {
+    s
+} else {
+    fl1 = bitOr(s.flags, HAS_LEAF_CHECKED);
+    s with { flags = if leaf_is_pass_fixed_point(f) then bitOr(fl1, HAS_IRRED_LEAF) else fl1 }
+};
+
+/// Initializes [GateState] with cached leaf fixed-point bits when `use_gates` is enabled.
+leaf_init_gate_state(
+    irs: [IrFunc],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    use_gates: bool,
+    verify_gates: bool,
+) -> GateState {
+    st = gate_state_new(irs, fn_cnt, ext_names, use_gates, verify_gates);
+    if !use_gates { st } else {
+        st with { sums = for i in 0..<irs.len { leaf_tag_summary(st.sums[i], irs[i]) } }
+    }
+}
+
+/// Returns `(req_all, req_any)` for per-function pass [pid] including Pass 28 (`sliding_window`).
+leaf_pass_gate_req(pid: int) -> (int, int) = if pid == 28 then (SW_REQ_MASK, 0) else pass_gate_req(pid);
+
+/// Returns `true` iff pass [pid] is unconditionally inapplicable to any trivial straight-line leaf [s].
+leaf_non_applicable_pass(pid: int, s: IrFuncSummary) -> bool = pid >= 1
+    && pid <= 35
+    && bitAnd(LEAF_SKIP_PASS_MASK, shl(1, pid)) != 0
+    || pid == 18 && !summary_has(s, HAS_FLOAT)
+    || (pid == 4 || pid == 25) && !summary_has(s, HAS_SELECT_CMP)
+    || pid == 29 && s.num_ops < 5;
+
+/// Returns `true` iff loop-free, no-alloc summary [s] skips pass [pid] in `O(1)` bitmask check.
+loop_free_no_alloc_skips_pass(pid: int, s: IrFuncSummary) -> bool = is_loop_free_no_alloc_fn(s)
+    && (pid >= 1 && pid <= 35 && bitAnd(LOOP_ALLOC_PASS_MASK, shl(1, pid)) != 0
+        || (pid == 13 || pid == 34) && !summary_has(s, HAS_LOAD_STORE)
+        || pid == 14 && bitAnd(s.flags, ARR_LICM_ANY_MASK) == 0
+        || pid == 30 && !summary_has(s, HAS_EXT_CALL));
+
+/// Evaluates gated execution for pass [pid] on [s]/[f] with zero heap allocation: returns `0` = skip
+/// (regular/loop-free/cryptosafe gate), `1` = run pass, `2` = trivial-leaf fast-skip.
+leaf_gate_code(pid: int, s: IrFuncSummary, f: IrFunc, ra: int, ry: int) -> int = if summary_has(
+    s,
+    HAS_CRYPTOSAFE,
+)
+    || s.num_ops <= 0 { 0 } else if is_canonical_irreducible_leaf(s, f) {
+    2
+} else if is_trivial_straightline_leaf(s, f) {
+    if leaf_non_applicable_pass(pid, s) then 2 else 1
+} else if loop_free_no_alloc_skips_pass(pid, s) { 0 } else if gate_should_run(s, ra, ry)
+    && (pid != 29 || s.num_ops >= 5) { 1 } else { 0 };
+
+/// Evaluates commit/self-verify delta for one per-fn execution, tagging newly mutated summaries. Returns
+/// `(changed, new_sum, d_rs, d_lm, d_uc)` with 28-bit packed counter deltas.
+leaf_eval_commit(
+    old_f: IrFunc,
+    old_s: IrFuncSummary,
+    cand_f: IrFunc,
+    gc: int,
+    fn_cnt: int,
+    ext_flags: [int],
+) -> (bool, IrFuncSummary, int, int, int) = if gc == 1 {
+    if ir_func_digest(cand_f) == old_s.digest { (false, old_s, 1, 0, 1) } else {
+        ns = leaf_tag_summary(ir_summarize_func_fast(cand_f, fn_cnt, ext_flags), cand_f);
+        (true, ns, 1, 0, CNT_HI)
+    }
+} else {
+    ok = ir_func_digest(cand_f) == old_s.digest && ir_func_struct_eq(cand_f, old_f);
+    dl = if gc == 2 then 1 else 0;
+    dm = if ok then 0 else CNT_HI;
+    (false, old_s, CNT_HI, dl + dm, 1)
+};
+
+/// Applies sparse mutated function deltas and 28-bit packed counters onto [st] (zero alloc if `ci.len == 0`).
+leaf_apply_deltas(
+    st: GateState,
+    ci: [int],
+    cf: [IrFunc],
+    cs: [IrFuncSummary],
+    c_rs: int,
+    c_lm: int,
+    c_uc: int,
+) -> GateState {
+    gs = st.stats with {
+        passes_run = st.stats.passes_run + bitAnd(c_rs, CNT_MASK),
+        passes_skipped = st.stats.passes_skipped + shr(c_rs, CNT_SHIFT),
+        gate_mismatches = st.stats.gate_mismatches + shr(c_lm, CNT_SHIFT),
+        summary_recomputes = st.stats.summary_recomputes + shr(c_uc, CNT_SHIFT),
+        summary_reuses = st.stats.summary_reuses + bitAnd(c_uc, CNT_MASK),
+        leaf_fast_skips = st.stats.leaf_fast_skips + bitAnd(c_lm, CNT_MASK),
+    };
+    if ci.len == 0 { st with { stats = gs } } else {
+        res = loop k {
+            initial .oi = st.irs;
+            initial .os = st.sums;
+            while k < ci.len;
+            idx = gi(ci, k, -1);
+            if idx >= 0 && idx < oi.len {
+                oi' = oi.set(idx, cf[k]) else #outOfBounds -> @sentinel oi;
+                os' = os.set(idx, cs[k]) else #outOfBounds -> @sentinel os;
+            };
+        };
+        st with { irs = res.oi, sums = res.os, stats = gs }
+    }
+}
+
+local count_ws_trivial_leaves(irs: [IrFunc], sums: [IrFuncSummary]) -> int = loop i {
+    initial .c = 0;
+    while i < irs.len && i < sums.len;
+    c' = c + (if is_trivial_straightline_leaf(sums[i], irs[i]) then 1 else 0);
+}.c;
+
+local ws_all_irred_or_cs(irs: [IrFunc], sums: [IrFuncSummary]) -> bool = loop i {
+    initial .ok = true;
+    while i < irs.len && i < sums.len && ok;
+    s = sums[i];
+    ok' = summary_has(s, HAS_CRYPTOSAFE) || s.num_ops == 0 || is_canonical_irreducible_leaf(s, irs[i]);
+}.ok;
+
+/// Evaluates workspace pass [wid] with zero heap allocation (`0` = skip, `1` = run, `2` = leaf fast-skip).
+leaf_ws_gate_code(wid: int, irs: [IrFunc], sums: [IrFuncSummary]) -> int = if !ws_gate_should_run(wid, sums) {
+    0
+} else if wid == -9 && ws_all_irred_or_cs(irs, sums) { 2 } else { 1 };
+
+/// Synchronizes [st] after a workspace pass, preserving `O(1)` skip fast-path and leaf fixed-point tags.
+leaf_sync_ws(st: GateState, cand: [IrFunc], gc: int) -> GateState = if gc != 1 {
+    st1 = gate_sync_ws(st, cand, false);
+    if gc != 2 { st1 } else {
+        nl = count_ws_trivial_leaves(st.irs, st.sums);
+        st1 with { stats = st1.stats with { leaf_fast_skips = st1.stats.leaf_fast_skips + nl } }
+    }
+} else {
+    res = loop i {
+        initial .ci: [int] = [];
+        initial .cs: [IrFuncSummary] = [];
+        initial .n_ru = 0;
+        initial .n_rc = 0;
+        while i < cand.len;
+        nf = cand[i];
+        same = i < st.sums.len && ir_func_digest(nf) == st.sums[i].digest;
+        if same {
+            n_ru' = n_ru + 1;
+        } else {
+            ns = leaf_tag_summary(ir_summarize_func_fast(nf, st.fn_cnt, st.ext_flags), nf);
+            (ci', cs', n_rc') = (ci.push(i), cs.push(ns), n_rc + 1);
+        };
+    };
+    gs = st.stats with {
+        passes_run = st.stats.passes_run + cand.len,
+        summary_reuses = st.stats.summary_reuses + res.n_ru,
+        summary_recomputes = st.stats.summary_recomputes + res.n_rc,
+    };
+    if res.ci.len == 0 && cand.len == st.sums.len { st with { irs = cand, stats = gs } } else if cand.len
+        == st.sums.len {
+        nsums = loop k {
+            initial .os = st.sums;
+            while k < res.ci.len;
+            idx = gi(res.ci, k, -1);
+            if idx >= 0 && idx < os.len {
+                os' = os.set(idx, res.cs[k]) else #outOfBounds -> @sentinel os;
+            };
+        }.os;
+        st with { irs = cand, sums = nsums, stats = gs }
+    } else {
+        st1 = gate_sync_ws(st, cand, true);
+        st1 with { sums = for i in 0..<cand.len { leaf_tag_summary(st1.sums[i], cand[i]) } }
+    }
+};
