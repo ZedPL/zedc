@@ -1,0 +1,401 @@
+//! Deep static expression type hinting (`PortCaps = []`) for loop body-local placeholder sizing in
+//! `zed/selfhost/stage1_driver/lower_loop_ext.zed`.
+//!
+//! Handles `#if`, `#else`, `#match`, `#block`, `#index`, `#call` (structs, functions, overloads, math
+//! builtins), `#methodCall`, `#field` (struct/record + collection/string properties), `#binary` (including
+//! `#int`/`#f64`/`#rat` promotion and `#str`/`#bytes`/`#array` `++` concat), `#unary`, `#stringInterp`,
+//! `#tuple`, `#array`, `#for`, `#display`, and `#with`/`#annotated` wrappers without merging enclosing-fn
+//! `#return` types into loop-local bindings.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl.{StmtBind};
+import syntax.ast.expr.{ExprBlock, ExprCall, ExprElse, ExprIf, ExprIndex, ExprMatch, ExprMethodCall};
+import syntax.ast.expr_ops.{CallArg, DisplayExpr};
+import syntax.ast.gen.{primed_base_of};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.lam_ret_guards.{
+    LamEnv,
+    lam_env_bind,
+    lam_env_empty,
+    lam_lookup_ident_ty,
+    lam_pass_expr_inner,
+    lam_resolve_opt_s1,
+    lam_unwrap_decl_id,
+};
+import stage1_driver.lam_ret_methods.{lam_resolve_field_ty_env, lam_resolve_method_ty_env};
+import stage1_driver.lam_ret_ops.{
+    lam_attach_atoms,
+    lam_binary_res_ty,
+    lam_finish_index_ty,
+    lam_merge_opt,
+    lam_merge_ty,
+    lam_resolve_fn_call_ty,
+    lam_split_failures,
+};
+import stage1_driver.lam_ret_pat.{lam_add_covered_pat, lam_bind_pat, lam_else_arm_step};
+import stage1_driver.lower_box.{val_type_of};
+import stage1_driver.lower_frames.{LowerRo, LowerVal};
+import stage1_driver.lower_pat.{narrow_union_after_atoms};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias};
+
+/// Maximum recursion depth for loop body-local static type hint inference.
+local LOOP_TY_HINT_MAX_DEPTH = 16;
+
+local rn(ro: LowerRo, sym: SymId) -> Utf8String = interner_resolve_or_empty(ro.it, sym);
+
+local lookup_name_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    nm: Utf8String,
+) -> S1Type = match le.loc.get(nm) {
+    #notFound -> match env.get(nm) { #notFound -> lam_lookup_ident_ty(ro, le, nm), lv -> val_type_of(lv) },
+    t -> t,
+};
+
+local infer_call_args_tys(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    args: [CallArg],
+    d: int,
+) -> [S1Type] = loop k {
+    initial .out: [S1Type] = [];
+    while k < args.len;
+    tk = match args[k].value {
+        #none -> match args[k].label { #none -> #any, ls -> lookup_name_ty(ro, env, le, rn(ro, ls)) },
+        ve -> infer_loop_expr_ty_d(ro, env, le, ve, d - 1),
+    };
+    out' = out.push(tk);
+}.out;
+
+local infer_call_ty(ro: LowerRo, env: Map(Utf8String, LowerVal), le: LamEnv, ec: ExprCall, d: int) -> S1Type {
+    me = ro.mod_env;
+    arg_tys = infer_call_args_tys(ro, env, le, ec.args, d);
+    match arena_expr(ro.arena, ec.callee) {
+        #atom(asym) -> {
+            anm = rn(ro, asym);
+            if ec.args.len == 0 { #atom(anm) } else if ec.args.len == 1 {
+                pt = if arg_tys.len > 0 then arg_tys[0] else #any;
+                #atomVal(anm, pt)
+            } else { #atomVal(anm, #tuple(arg_tys)) }
+        },
+        #name(csym) -> {
+            cnm = rn(ro, csym);
+            mt = lam_resolve_fn_call_ty(me, cnm, arg_tys);
+            if !(mt is #any) { mt } else {
+                match s1_expand_alias(me.aliases, lookup_name_ty(ro, env, le, cnm)) {
+                    #fn(_, rt) -> rt,
+                    _ -> #any,
+                }
+            }
+        },
+        _ -> match s1_expand_alias(me.aliases, infer_loop_expr_ty_d(ro, env, le, ec.callee, d - 1)) {
+            #fn(_, rt) -> rt,
+            _ -> #any,
+        },
+    }
+}
+
+local infer_method_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    mc: ExprMethodCall,
+    d: int,
+) -> S1Type {
+    rty = infer_loop_expr_ty_d(ro, env, le, mc.receiver, d - 1);
+    arg_tys = infer_call_args_tys(ro, env, le, mc.args, d);
+    lam_resolve_method_ty_env(ro, le, rty, rn(ro, mc.method), arg_tys, false)
+}
+
+local infer_if_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    ief: ExprIf,
+    d: int,
+) -> S1Type = match ief.else_branch {
+    #none -> #any,
+    eb -> {
+        tt = infer_loop_expr_ty_d(ro, env, le, ief.then_branch, d - 1);
+        et = infer_loop_expr_ty_d(ro, env, le, eb, d - 1);
+        if tt is #void { et } else if et is #void { tt } else { lam_merge_ty(tt, et) }
+    },
+};
+
+local infer_else_ty(ro: LowerRo, env: Map(Utf8String, LowerVal), le: LamEnv, ee: ExprElse, d: int) -> S1Type {
+    base_ty = infer_loop_expr_ty_d(ro, env, le, ee.expr, d - 1);
+    st = loop k {
+        initial .rem = base_ty;
+        initial .fb: S1Type | #none = #none;
+        initial .arm_any = false;
+        while k < ee.arms.len;
+        (rem2, aenv) = lam_else_arm_step(ro, le, rem, ee.arms[k].pat);
+        at = infer_loop_expr_ty_d(ro, env, aenv, ee.arms[k].body, d - 1);
+        rem' = rem2;
+        if !(at is #void) {
+            if at is #any {
+                arm_any' = true;
+            } else {
+                fb' = lam_merge_opt(fb, at);
+            };
+        };
+    };
+    if st.arm_any { #any } else if st.rem is #any || st.rem is #void {
+        match st.fb { #none -> #any, ft -> ft }
+    } else { match st.fb { #none -> st.rem, ft -> lam_merge_ty(st.rem, ft) } }
+}
+
+local infer_match_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    em: ExprMatch,
+    d: int,
+) -> S1Type {
+    scr_ty = infer_loop_expr_ty_d(ro, env, le, em.scrutinee, d - 1);
+    svar = match arena_expr(ro.arena, em.scrutinee) { #name(s) -> rn(ro, s), _ -> "" };
+    st = loop k {
+        initial .acc: S1Type | #none = #none;
+        initial .cov: Set(Utf8String) = Set();
+        initial .has_any = false;
+        while k < em.arms.len;
+        arm = em.arms[k];
+        e0 = if svar != "" && cov.len > 0 {
+            le with { loc = le.loc.set(svar, narrow_union_after_atoms(ro, scr_ty, cov)) }
+        } else { le };
+        e1 = lam_bind_pat(ro, e0, scr_ty, arm.pat, cov);
+        at = infer_loop_expr_ty_d(ro, env, e1, arm.body, d - 1);
+        if !(at is #void) {
+            if at is #any {
+                has_any' = true;
+            } else {
+                acc' = lam_merge_opt(acc, at);
+            };
+        };
+        if arm.guard is #none {
+            cov' = lam_add_covered_pat(ro, cov, arm.pat);
+        };
+    };
+    if st.has_any { #any } else { match st.acc { #none -> #any, t -> t } }
+}
+
+local bind_stmt_local_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    sb: StmtBind,
+    d: int,
+) -> LamEnv {
+    dty = lam_resolve_opt_s1(ro, sb.ty);
+    rty = if !(dty is #any) then dty else infer_loop_expr_ty_d(ro, env, le, sb.value, d);
+    if sb.targets.len == 1 {
+        match sb.targets[0] {
+            #name(sym) -> {
+                nm = rn(ro, sym);
+                if primed_base_of(nm) is #none then lam_env_bind(le, nm, rty, -1) else le
+            },
+            _ -> le,
+        }
+    } else {
+        ts: [S1Type] = match s1_expand_alias(ro.mod_env.aliases, rty) {
+            #tuple(xs) -> xs,
+            #record(_, xs) -> xs,
+            _ -> [],
+        };
+        loop j {
+            initial .cur = le;
+            while j < sb.targets.len;
+            et = if j < ts.len then ts[j] else #any;
+            cur' = match sb.targets[j] {
+                #name(sym) -> {
+                    nm = rn(ro, sym);
+                    if primed_base_of(nm) is #none then lam_env_bind(cur, nm, et, -1) else cur
+                },
+                _ -> cur,
+            };
+        }.cur
+    }
+}
+
+local infer_block_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le0: LamEnv,
+    blk: ExprBlock,
+    d: int,
+) -> S1Type {
+    st = loop i {
+        initial .le = le0;
+        initial .termed = false;
+        while i < blk.stmts.len;
+        match arena_stmt(ro.arena, gi(blk.stmts, i, -1)) {
+            #bind(sb) -> {
+                le' = bind_stmt_local_ty(ro, env, le, sb, d - 1);
+            },
+            #decl(did) -> match arena_decl(ro.arena, lam_unwrap_decl_id(ro, did)) {
+                #bind(db) -> {
+                    dty = lam_resolve_opt_s1(ro, db.ty);
+                    rty = if !(dty is #any) then dty else infer_loop_expr_ty_d(ro, env, le, db.value, d - 1);
+                    if db.targets.len == 1 {
+                        match db.targets[0] {
+                            #name(sym) -> {
+                                nm = rn(ro, sym);
+                                if primed_base_of(nm) is #none {
+                                    le' = lam_env_bind(le, nm, rty, -1);
+                                };
+                            },
+                            _ -> {},
+                        };
+                    };
+                },
+                _ -> {},
+            },
+            (#return(_) | #break) -> {
+                termed' = true;
+            },
+            _ -> {},
+        };
+    };
+    match blk.tail {
+        #none -> if st.termed then #void else #any,
+        te -> infer_loop_expr_ty_d(ro, env, st.le, te, d - 1),
+    }
+}
+
+local infer_arr_lit_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    es: [ExprId],
+    d: int,
+) -> S1Type = if es.len == 0 { #array(#any) } else {
+    st = loop k {
+        initial .et: S1Type | #none = #none;
+        initial .bad = false;
+        while k < es.len && !bad;
+        tk = infer_loop_expr_ty_d(ro, env, le, gi(es, k, -1), d - 1);
+        if tk is #any {
+            bad' = true;
+        } else {
+            et' = lam_merge_opt(et, tk);
+        };
+    };
+    if st.bad { #array(#any) } else { #array(match st.et { #none -> #any, t -> t }) }
+};
+
+local infer_display_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    de: DisplayExpr,
+    d: int,
+) -> S1Type = match de {
+    #empty -> #any,
+    #set(es) -> #set(if es.len > 0 then infer_loop_expr_ty_d(ro, env, le, gi(es, 0, -1), d - 1) else #any),
+    #map(ps) -> if ps.len == 0 { #map(#any, #any) } else {
+        #map(
+            infer_loop_expr_ty_d(ro, env, le, ps[0][0], d - 1),
+            infer_loop_expr_ty_d(ro, env, le, ps[0][1], d - 1),
+        )
+    },
+};
+
+local infer_index_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    ix: ExprIndex,
+    d: int,
+) -> S1Type {
+    rty = infer_loop_expr_ty_d(ro, env, le, ix.receiver, d - 1);
+    ity = infer_loop_expr_ty_d(ro, env, le, ix.index, d - 1);
+    lam_finish_index_ty(ro, le, ix, rty, ity)
+}
+
+local infer_loop_expr_ty_d(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    le: LamEnv,
+    eid: ExprId,
+    d: int,
+) -> S1Type = if d <= 0 { #any } else {
+    pass = lam_pass_expr_inner(ro, eid);
+    if pass >= 0 { infer_loop_expr_ty_d(ro, env, le, pass, d - 1) } else {
+        match arena_expr(ro.arena, eid) {
+            #int(_) -> #int,
+            #rat(_) -> #rat,
+            #float(_) -> #f64,
+            #bool(_) -> #bool,
+            (#string(_) | #stringInterp(_)) -> #str,
+            #atom(sym) -> #atom(rn(ro, sym)),
+            (#is(_) | #parBool(_)) -> #bool,
+            #name(sym) -> lookup_name_ty(ro, env, le, rn(ro, sym)),
+            #unary(u) -> {
+                ot = infer_loop_expr_ty_d(ro, env, le, u.operand, d - 1);
+                (inn, fs) = lam_split_failures(ro.mod_env.aliases, ot);
+                lam_attach_atoms(if u.op is #not then #bool else inn, fs)
+            },
+            #binary(b) -> {
+                lt = infer_loop_expr_ty_d(ro, env, le, b.lhs, d - 1);
+                rt = infer_loop_expr_ty_d(ro, env, le, b.rhs, d - 1);
+                lam_binary_res_ty(ro, le, b.op, b.rhs, lt, rt)
+            },
+            #call(ec) -> infer_call_ty(ro, env, le, ec, d),
+            #methodCall(mc) -> infer_method_ty(ro, env, le, mc, d),
+            #infixCall(ic) -> {
+                lt = infer_loop_expr_ty_d(ro, env, le, ic.lhs, d - 1);
+                rt = infer_loop_expr_ty_d(ro, env, le, ic.rhs, d - 1);
+                lam_resolve_fn_call_ty(ro.mod_env, rn(ro, ic.op), [lt, rt])
+            },
+            #tuple(es) -> #tuple(
+                for k in 0..<es.len { infer_loop_expr_ty_d(ro, env, le, gi(es, k, -1), d - 1) },
+            ),
+            #array(es) -> infer_arr_lit_ty(ro, env, le, es, d),
+            #display(de) -> infer_display_ty(ro, env, le, de, d),
+            #field(ef) -> lam_resolve_field_ty_env(
+                ro,
+                le,
+                infer_loop_expr_ty_d(ro, env, le, ef.receiver, d - 1),
+                rn(ro, ef.field),
+            ),
+            #index(ix) -> infer_index_ty(ro, env, le, ix, d),
+            #if(ief) -> infer_if_ty(ro, env, le, ief, d),
+            #else(ee) -> infer_else_ty(ro, env, le, ee, d),
+            #match(em) -> infer_match_ty(ro, env, le, em, d),
+            #block(blk) -> infer_block_ty(ro, env, le, blk, d),
+            #for(ef) -> #array(infer_loop_expr_ty_d(ro, env, le, ef.body, d - 1)),
+            _ -> #any,
+        }
+    }
+};
+
+/// Infers static `S1Type` hints for loop body `#bind` locals across [stmts] to size dot-exposed and
+/// post-loop-referenced body-local placeholders accurately.
+infer_loop_body_local_tys_impl(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    names: [Utf8String],
+    init_vals: [LowerVal],
+    stmts: [StmtId],
+) -> Map(Utf8String, S1Type) {
+    le0 = loop k {
+        initial .le = lam_env_empty();
+        while k < names.len && k < init_vals.len;
+        slen = match init_vals[k] { #arr(_, _, n) -> n, _ -> -1 };
+        le' = lam_env_bind(le, names[k], val_type_of(init_vals[k]), slen);
+    }.le;
+    loop i {
+        initial .le = le0;
+        while i < stmts.len;
+        le' = match arena_stmt(ro.arena, gi(stmts, i, -1)) {
+            #bind(sb) -> bind_stmt_local_ty(ro, env, le, sb, LOOP_TY_HINT_MAX_DEPTH),
+            _ -> le,
+        };
+    }.le.loc
+}
