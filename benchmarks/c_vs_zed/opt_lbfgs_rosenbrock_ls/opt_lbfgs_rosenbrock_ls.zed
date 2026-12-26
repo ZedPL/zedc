@@ -1,0 +1,493 @@
+//! Limited-Memory BFGS (L-BFGS, m=8) with Two-Loop Recursion and Armijo Backtracking Line Search
+//! (`PortCaps = [Io]`).
+//!
+//! Minimizes `NUM_PROBS` high-dimensional coupled extended Rosenbrock + SPD tridiagonal quadratic objectives
+//! of dimension `n = BASE_DIM * scale` (scale = 1..8). Matches `opt_lbfgs_rosenbrock_ls.c` bit-for-bit with
+//! zero leaks under `ZED_S1_VERIFY_LIVE_ZERO=1`.
+
+PortCaps = [#Io];
+
+local BASE_DIM = 256;
+
+local NUM_PROBS = 4;
+
+local M_HIST = 8;
+
+local MAX_ITERS = 400;
+
+local MAX_LS = 30;
+
+local LCG_MASK = 2147483647;
+
+local U32_MASK = 4294967295;
+
+local INV_2P31 = 1.0 / 2147483648.0;
+
+local G_TOL = 1.0e-7;
+
+local ARMIJO_C1 = 1.0e-4;
+
+local ARMIJO_TAU = 0.5;
+
+local CURV_REL = 1.0e-12;
+
+local CURV_ABS = 1.0e-20;
+
+local YY_EPS = 1.0e-30;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Generated optimization problem instance (target shifts, SPD quadratic weights, initial x0).
+struct ProbInst { target: [f64], q_diag: [f64], q_coup: [f64], x0: [f64] }
+
+/// Objective value and gradient vector evaluation result.
+struct ObjGrad { f: f64, g: [f64] }
+
+/// Line search output: accepted iterate, objective evaluation count, and backtrack count.
+struct LsRes { x_new: [f64], evals: int, ls_bt: int }
+
+/// Mutable state carried across L-BFGS iterations.
+struct IterState {
+    x: [f64],
+    g: [f64],
+    f: f64,
+    s_hist: [f64],
+    y_hist: [f64],
+    rho_hist: [f64],
+    hist_cnt: int = 0,
+    hist_head: int = 0,
+    evals: int = 1,
+    iters: int = 0,
+    ls_bt: int = 0,
+    skips: int = 0,
+    resets: int = 0,
+    conv: int = 0,
+}
+
+/// Result of solving a single L-BFGS problem instance.
+struct SolveRes {
+    conv: int = 0,
+    iters: int = 0,
+    evals: int = 0,
+    ls_bt: int = 0,
+    skips: int = 0,
+    resets: int = 0,
+    f0: f64 = 0.0,
+    f_fin: f64 = 0.0,
+    g_inf: f64 = 0.0,
+    fnv: Hash64 = Hash64(),
+}
+
+/// Accumulated benchmark totals across all problem instances.
+struct RunTotals {
+    conv: int = 0,
+    iters: int = 0,
+    evals: int = 0,
+    ls_bt: int = 0,
+    skips: int = 0,
+    resets: int = 0,
+    sum_f0: f64 = 0.0,
+    sum_ffin: f64 = 0.0,
+    max_ginf: f64 = 0.0,
+    fnv: Hash64 = Hash64(),
+}
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local lcg_u01(s: int) -> f64 = f64(s) * INV_2P31;
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local at_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
+
+local set_f(xs: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .out = "";
+    while k < 8;
+    nib = bitAnd(shr(v, (7 - k) * 4), 15);
+    ch = HEX_CH[nib] else #outOfBounds -> @sentinel "0";
+    out' = out ++ ch;
+}.out;
+
+local alpha_for_prob(prob_idx: int) -> f64 = if prob_idx == 0 { 10.0 } else if prob_idx == 1 {
+    25.0
+} else if prob_idx == 2 { 50.0 } else { 100.0 };
+
+local gen_problem(prob_idx: int, n: int) -> ProbInst {
+    s0 = lcg_next(bitAnd(987654321 + prob_idx * 104729 + n * 31, LCG_MASK));
+    r1 = loop i {
+        initial .target = for _k in 0..<n { 0.0 };
+        initial .q_diag = for _k in 0..<n { 0.0 };
+        initial .x0 = for _k in 0..<n { 0.0 };
+        initial .s = s0;
+        while i < n;
+        s1 = lcg_next(s);
+        t_v = 1.0 + 0.16 * (lcg_u01(s1) - 0.5);
+        s2 = lcg_next(s1);
+        q_v = 0.6 + 1.8 * lcg_u01(s2);
+        s3 = lcg_next(s2);
+        base = if i mod 2 == 0 { -0.6 } else { 1.1 };
+        x_v = base + 0.24 * (lcg_u01(s3) - 0.5);
+        target' = set_f(target, i, t_v);
+        q_diag' = set_f(q_diag, i, q_v);
+        x0' = set_f(x0, i, x_v);
+        s' = s3;
+    };
+    r2 = loop i {
+        initial .q_coup = for _k in 0..<n - 1 { 0.0 };
+        initial .s = r1.s;
+        while i < n - 1;
+        s1 = lcg_next(s);
+        c_v = 0.36 * (lcg_u01(s1) - 0.5);
+        q_coup' = set_f(q_coup, i, c_v);
+        s' = s1;
+    };
+    ProbInst(target: r1.target, q_diag: r1.q_diag, q_coup: r2.q_coup, x0: r1.x0)
+}
+
+local eval_obj(n: int, alpha_r: f64, prob: ProbInst, x: [f64]) -> f64 {
+    half = n div 2;
+    f1 = loop k {
+        initial .f = 0.0;
+        while k < half;
+        i = k * 2;
+        xi = at_f(x, i);
+        d = at_f(x, i + 1) - xi * xi;
+        r = 1.0 - xi;
+        f' = f + alpha_r * d * d + r * r;
+    }.f;
+    f2 = loop i {
+        initial .f = f1;
+        while i < n;
+        u = at_f(x, i) - at_f(prob.target, i);
+        f' = f + 0.5 * at_f(prob.q_diag, i) * u * u;
+    }.f;
+    loop i {
+        initial .f = f2;
+        while i < n - 1;
+        ui = at_f(x, i) - at_f(prob.target, i);
+        u1 = at_f(x, i + 1) - at_f(prob.target, i + 1);
+        f' = f + at_f(prob.q_coup, i) * ui * u1;
+    }.f
+}
+
+local eval_obj_grad(n: int, alpha_r: f64, prob: ProbInst, x: [f64]) -> ObjGrad {
+    half = n div 2;
+    r1 = loop k {
+        initial .f = 0.0;
+        initial .g = for _j in 0..<n { 0.0 };
+        while k < half;
+        i = k * 2;
+        xi = at_f(x, i);
+        d = at_f(x, i + 1) - xi * xi;
+        r = 1.0 - xi;
+        f' = f + alpha_r * d * d + r * r;
+        gi = at_f(g, i) + (-4.0 * alpha_r * xi * d - 2.0 * r);
+        g1 = set_f(g, i, gi);
+        gip1 = at_f(g1, i + 1) + 2.0 * alpha_r * d;
+        g' = set_f(g1, i + 1, gip1);
+    };
+    r2 = loop i {
+        initial .f = r1.f;
+        initial .g = r1.g;
+        while i < n;
+        u = at_f(x, i) - at_f(prob.target, i);
+        qi = at_f(prob.q_diag, i);
+        f' = f + 0.5 * qi * u * u;
+        g' = set_f(g, i, at_f(g, i) + qi * u);
+    };
+    r3 = loop i {
+        initial .f = r2.f;
+        initial .g = r2.g;
+        while i < n - 1;
+        ui = at_f(x, i) - at_f(prob.target, i);
+        u1 = at_f(x, i + 1) - at_f(prob.target, i + 1);
+        ci = at_f(prob.q_coup, i);
+        f' = f + ci * ui * u1;
+        g1 = set_f(g, i, at_f(g, i) + ci * u1);
+        g' = set_f(g1, i + 1, at_f(g1, i + 1) + ci * ui);
+    };
+    ObjGrad(f: r3.f, g: r3.g)
+}
+
+local vec_dot(n: int, a: [f64], a_off: int, b: [f64], b_off: int) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < n;
+    acc' = acc + at_f(a, a_off + i) * at_f(b, b_off + i);
+}.acc;
+
+local vec_inf_norm(n: int, a: [f64]) -> f64 = loop i {
+    initial .mx = 0.0;
+    while i < n;
+    v = fabs_d(at_f(a, i));
+    mx' = if v > mx { v } else { mx };
+}.mx;
+
+local vec_neg(n: int, a: [f64]) -> [f64] = loop i {
+    initial .out = for _k in 0..<n { 0.0 };
+    while i < n;
+    out' = set_f(out, i, 0.0 - at_f(a, i));
+}.out;
+
+local vec_axpy_off(n: int, y: [f64], alpha: f64, x: [f64], x_off: int) -> [f64] = loop i {
+    initial .out = y;
+    while i < n;
+    out' = set_f(out, i, at_f(out, i) + alpha * at_f(x, x_off + i));
+}.out;
+
+local vec_sub_axpy_off(n: int, y: [f64], alpha: f64, x: [f64], x_off: int) -> [f64] = loop i {
+    initial .out = y;
+    while i < n;
+    out' = set_f(out, i, at_f(out, i) - alpha * at_f(x, x_off + i));
+}.out;
+
+local lbfgs_two_loop(
+    n: int,
+    hist_cnt: int,
+    hist_head: int,
+    g: [f64],
+    s_hist: [f64],
+    y_hist: [f64],
+    rho_hist: [f64],
+) -> [f64] {
+    if hist_cnt == 0 { vec_neg(n, g) } else {
+        q0 = loop i {
+            initial .out = for _k in 0..<n { 0.0 };
+            while i < n;
+            out' = set_f(out, i, at_f(g, i));
+        }.out;
+        bwd = loop k {
+            initial .q = q0;
+            initial .alpha_buf = for _j in 0..<M_HIST { 0.0 };
+            while k < hist_cnt;
+            slot = (hist_head - 1 - k + M_HIST) mod M_HIST;
+            off = slot * n;
+            a_k = at_f(rho_hist, slot) * vec_dot(n, s_hist, off, q, 0);
+            alpha_buf' = set_f(alpha_buf, k, a_k);
+            q' = vec_sub_axpy_off(n, q, a_k, y_hist, off);
+        };
+        last_slot = (hist_head - 1 + M_HIST) mod M_HIST;
+        last_off = last_slot * n;
+        sy = vec_dot(n, s_hist, last_off, y_hist, last_off);
+        yy = vec_dot(n, y_hist, last_off, y_hist, last_off);
+        gamma = if yy > YY_EPS { sy / yy } else { 1.0 };
+        p0 = loop i {
+            initial .out = for _k in 0..<n { 0.0 };
+            while i < n;
+            out' = set_f(out, i, gamma * at_f(bwd.q, i));
+        }.out;
+        fwd = loop j {
+            initial .p = p0;
+            while j < hist_cnt;
+            k = hist_cnt - 1 - j;
+            slot = (hist_head - 1 - k + M_HIST) mod M_HIST;
+            off = slot * n;
+            beta = at_f(rho_hist, slot) * vec_dot(n, y_hist, off, p, 0);
+            diff = at_f(bwd.alpha_buf, k) - beta;
+            p' = vec_axpy_off(n, p, diff, s_hist, off);
+        }.p;
+        vec_neg(n, fwd)
+    }
+}
+
+local armijo_line_search(
+    n: int,
+    alpha_r: f64,
+    prob: ProbInst,
+    x: [f64],
+    p: [f64],
+    f: f64,
+    dg: f64,
+    step0: f64,
+) -> LsRes {
+    r = loop ls {
+        initial .step = step0;
+        initial .done = false;
+        initial .x_new = for _k in 0..<n { 0.0 };
+        initial .evals = 0;
+        initial .ls_bt = 0;
+        while ls < MAX_LS && !done;
+        xn = loop i {
+            initial .out = x_new;
+            while i < n;
+            out' = set_f(out, i, at_f(x, i) + step * at_f(p, i));
+        }.out;
+        f_try = eval_obj(n, alpha_r, prob, xn);
+        acc = f_try <= f + ARMIJO_C1 * step * dg;
+        x_new' = xn;
+        evals' = evals + 1;
+        done' = acc;
+        step' = if acc { step } else { step * ARMIJO_TAU };
+        ls_bt' = if acc { ls_bt } else { ls_bt + 1 };
+    };
+    LsRes(x_new: r.x_new, evals: r.evals, ls_bt: r.ls_bt)
+}
+
+local store_hist_pair(
+    n: int,
+    off: int,
+    s_hist: [f64],
+    y_hist: [f64],
+    x_new: [f64],
+    x: [f64],
+    g_new: [f64],
+    g: [f64],
+) -> ([f64], [f64]) {
+    r = loop i {
+        initial .sh = s_hist;
+        initial .yh = y_hist;
+        while i < n;
+        sh' = set_f(sh, off + i, at_f(x_new, i) - at_f(x, i));
+        yh' = set_f(yh, off + i, at_f(g_new, i) - at_f(g, i));
+    };
+    (r.sh, r.yh)
+}
+
+local lbfgs_step(n: int, alpha_r: f64, prob: ProbInst, s: IterState) -> IterState {
+    g_inf = vec_inf_norm(n, s.g);
+    if g_inf <= G_TOL { s with { conv = 1 } } else {
+        p_raw = lbfgs_two_loop(n, s.hist_cnt, s.hist_head, s.g, s.s_hist, s.y_hist, s.rho_hist);
+        dg_raw = vec_dot(n, s.g, 0, p_raw, 0);
+        (p, dg, hc1, hh1, rst1) = if dg_raw >= 0.0 {
+            p_sd = vec_neg(n, s.g);
+            (p_sd, vec_dot(n, s.g, 0, p_sd, 0), 0, 0, s.resets + 1)
+        } else { (p_raw, dg_raw, s.hist_cnt, s.hist_head, s.resets) };
+        step0 = if hc1 == 0 { 1.0 / (1.0 + g_inf) } else { 1.0 };
+        ls = armijo_line_search(n, alpha_r, prob, s.x, p, s.f, dg, step0);
+        og_new = eval_obj_grad(n, alpha_r, prob, ls.x_new);
+        curv = loop i {
+            initial .sy = 0.0;
+            initial .ss = 0.0;
+            while i < n;
+            si = at_f(ls.x_new, i) - at_f(s.x, i);
+            yi = at_f(og_new.g, i) - at_f(s.g, i);
+            sy' = sy + si * yi;
+            ss' = ss + si * si;
+        };
+        (sh2, yh2, rh2, hc2, hh2, sk2) = if curv.sy > CURV_REL * curv.ss && curv.sy > CURV_ABS {
+            (sh_n, yh_n) = store_hist_pair(n, hh1 * n, s.s_hist, s.y_hist, ls.x_new, s.x, og_new.g, s.g);
+            rh_n = set_f(s.rho_hist, hh1, 1.0 / curv.sy);
+            nhh = (hh1 + 1) mod M_HIST;
+            nhc = if hc1 < M_HIST { hc1 + 1 } else { hc1 };
+            (sh_n, yh_n, rh_n, nhc, nhh, s.skips)
+        } else { (s.s_hist, s.y_hist, s.rho_hist, hc1, hh1, s.skips + 1) };
+        IterState(
+            x: ls.x_new,
+            g: og_new.g,
+            f: og_new.f,
+            s_hist: sh2,
+            y_hist: yh2,
+            rho_hist: rh2,
+            hist_cnt: hc2,
+            hist_head: hh2,
+            evals: s.evals + ls.evals + 1,
+            iters: s.iters + 1,
+            ls_bt: s.ls_bt + ls.ls_bt,
+            skips: sk2,
+            resets: rst1,
+            conv: 0,
+        )
+    }
+}
+
+local solve_instance(prob_idx: int, n: int, h0: Hash64) -> SolveRes {
+    alpha_r = alpha_for_prob(prob_idx);
+    prob = gen_problem(prob_idx, n);
+    og0 = eval_obj_grad(n, alpha_r, prob, prob.x0);
+    f0 = og0.f;
+    st0 = IterState(
+        x: prob.x0,
+        g: og0.g,
+        f: f0,
+        s_hist: for _k in 0..<M_HIST * n { 0.0 },
+        y_hist: for _k in 0..<M_HIST * n { 0.0 },
+        rho_hist: for _k in 0..<M_HIST { 0.0 },
+    );
+    st = loop iter {
+        initial .s = st0;
+        while iter < MAX_ITERS && s.conv == 0;
+        s' = lbfgs_step(n, alpha_r, prob, s);
+    }.s;
+    g_inf_fin = vec_inf_norm(n, st.g);
+    conv_fin = if g_inf_fin <= G_TOL { 1 } else { st.conv };
+    h1 = fnv64_i64(h0, conv_fin);
+    h2 = fnv64_i64(h1, st.iters);
+    h3 = fnv64_i64(h2, st.evals);
+    h4 = fnv64_i64(h3, st.ls_bt);
+    h5 = fnv64_i64(h4, st.skips);
+    h6 = fnv64_i64(h5, st.resets);
+    h7 = fnv64_i64(h6, round_i64(st.f * 1.0e8));
+    h8 = fnv64_i64(h7, round_i64(g_inf_fin * 1.0e9));
+    h_fin = loop i {
+        initial .h = h8;
+        while i < n;
+        h' = fnv64_i64(h, round_i64(at_f(st.x, i) * 1.0e6));
+    }.h;
+    SolveRes(
+        conv: conv_fin,
+        iters: st.iters,
+        evals: st.evals,
+        ls_bt: st.ls_bt,
+        skips: st.skips,
+        resets: st.resets,
+        f0:,
+        f_fin: st.f,
+        g_inf: g_inf_fin,
+        fnv: h_fin,
+    )
+}
+
+local run_bench(scale: int) -> Utf8String {
+    n = BASE_DIM * scale;
+    tot = loop p {
+        initial .t = RunTotals();
+        while p < NUM_PROBS;
+        r = solve_instance(p, n, t.fnv);
+        t' = RunTotals(
+            conv: t.conv + r.conv,
+            iters: t.iters + r.iters,
+            evals: t.evals + r.evals,
+            ls_bt: t.ls_bt + r.ls_bt,
+            skips: t.skips + r.skips,
+            resets: t.resets + r.resets,
+            sum_f0: t.sum_f0 + r.f0,
+            sum_ffin: t.sum_ffin + r.f_fin,
+            max_ginf: if r.g_inf > t.max_ginf { r.g_inf } else { t.max_ginf },
+            fnv: r.fnv,
+        );
+    }.t;
+    "opt_lbfgs_rosenbrock_ls scale=${scale} n=${n} probs=${NUM_PROBS} m=${M_HIST}"
+        ++ " conv=${tot.conv} iters=${tot.iters} evals=${tot.evals} ls_bt=${tot.ls_bt}"
+        ++ " skips=${tot.skips} resets=${tot.resets}"
+        ++ " f0_e4=${round_i64(tot.sum_f0 * 1.0e4)}"
+        ++ " ffin_e8=${round_i64(tot.sum_ffin * 1.0e8)}"
+        ++ " ginf_e9=${round_i64(tot.max_ginf * 1.0e9)}"
+        ++ " fnv64=${u32_hex(tot.fnv.hi) ++ u32_hex(tot.fnv.lo)}"
+}
+
+/// Entrypoint for the L-BFGS (m=8) coupled Rosenbrock + quadratic optimization benchmark.
+main() -> int {
+    _ = writeStdout(run_bench(1) ++ "\n");
+    0
+}
