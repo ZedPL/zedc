@@ -1,376 +1,376 @@
 /*
- * 2D Saint-Venant Shallow-Water Equations Finite-Volume HLL Solver (C99).
+ * 2D Shallow-Water Saint-Venant PDE Lax-Wendroff Finite-Volume Solver (Strict C99).
  *
- * Implements on an NxN coastal grid (N = 64, dx = dy = 1.0 m, g = 9.81 m/s^2):
- *   - Curved coastal bathymetry: offshore shelf, submerged shoal, sloping beach with bay/headland
- *   - Audusse et al. (2004) hydrostatic reconstruction (well-balanced & positivity-preserving)
- *   - HLL approximate Riemann solver with Einfeldt/dry-bed wave speed estimates
- *   - Exact reflective wall hydrostatic pressure BCs for discrete mass conservation & C-property
- *   - Semi-implicit Chezy bottom friction with wet/dry front momentum clamping
- *   - Adaptive CFL time-stepping (CFL = 0.45) and 64-bit FNV-1a field digest.
+ * Domain: 64x64 interior cells (padded with 1-cell reflective wall ghost halo -> 66x66).
+ * Scheme: Two-step Richtmyer / Lax-Wendroff finite-volume conservation solver
+ *         for the 2D inviscid shallow-water equations:
+ *           dU/dt + dF(U)/dx + dG(U)/dy = 0
+ *         where U = (h, hu, hv)^T, with flat bottom and slip-wall boundaries.
+ * Default run: 40 timesteps (--scale N runs 40 * N timesteps).
+ *
+ * Compile:
+ *   gcc -std=c99 -O3 -ffp-contract=off sim_shallow_water_2d.c -o sim_shallow_water_2d_c -lm
+ *
+ * Bit-exact IEEE-754 f64 parity with pure Zed (sim_shallow_water_2d.zed).
  */
 
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#define GRID_N 64
-#define CELLS (GRID_N * GRID_N)
+#define NX 64
+#define NY 64
+#define STRIDE 66
+#define GRID_CELLS (STRIDE * STRIDE)
 #define BASE_STEPS 40
+#define MAX_SCALE 64
 
-static const double GRAV = 9.81;
-static const double HALF_G = 0.5 * 9.81;
-static const double DX = 1.0;
-static const double CFL = 0.45;
-static const double DT_MAX = 0.15;
-static const double H_DRY = 1.0e-4;
-static const double H_ZERO = 1.0e-9;
-static const double CHEZY_CF = 0.008;
-static const double SCALE_E6 = 1.0e6;
-static const double SCALE_E9 = 1.0e9;
+#define GRAVITY 9.81
+#define HALF_G 4.905
+#define DT 0.05
+#define DX 1.0
+#define DY 1.0
+#define LAMBDA_X (0.5 * DT / DX)
+#define LAMBDA_Y (0.5 * DT / DY)
+#define ALPHA_X (DT / DX)
+#define ALPHA_Y (DT / DY)
 
-static const uint64_t FNV64_OFFSET = UINT64_C(0xcbf29ce484222325);
-static const uint64_t FNV64_PRIME = UINT64_C(0x00000100000001b3);
+#define FNV_HI_INIT 3421674724ULL
+#define FNV_LO_INIT 2216829733ULL
+#define U32_MASK 4294967295ULL
 
 typedef struct {
-    double fh;
-    double fhn;
-    double fht;
-    double sl_corr;
-    double sr_corr;
-} HllFlux;
+    uint64_t hi;
+    uint64_t lo;
+} Hash64;
 
-static inline double fmin2(double a, double b) {
-    return a < b ? a : b;
+static int64_t round_i64(double x) {
+    return (int64_t)(x >= 0.0 ? (x + 0.5) : (x - 0.5));
 }
 
-static inline double fmax2(double a, double b) {
-    return a > b ? a : b;
-}
-
-static inline double abs_f64(double x) {
-    return x < 0.0 ? (0.0 - x) : x;
-}
-
-static inline int64_t round_i64(double x) {
-    return (int64_t)(x >= 0.0 ? x + 0.5 : x - 0.5);
-}
-
-static inline uint64_t fnv64_step(uint64_t h, int64_t v) {
-    return (h ^ (uint64_t)v) * FNV64_PRIME;
-}
-
-static double bed_elevation(int i, int j) {
-    double x = (double)i + 0.5;
-    double y = (double)j + 0.5;
-    double dy_bay = (y - 32.0) / 14.0;
-    double headland = 4.0 / (1.0 + dy_bay * dy_bay) - 2.0 / (1.0 + (dy_bay - 1.4) * (dy_bay - 1.4));
-    double beach_x = 34.0 + headland;
-    double base = x < beach_x ? -2.4 : (-2.4 + 0.16 * (x - beach_x));
-    double sx = (x - 22.0) / 5.5;
-    double sy = (y - 30.0) / 7.0;
-    double shoal = 1.35 / (1.0 + sx * sx + sy * sy);
-    return base + shoal;
-}
-
-static void init_fields(double *z, double *h, double *hu, double *hv) {
-    for (int j = 0; j < GRID_N; j++) {
-        for (int i = 0; i < GRID_N; i++) {
-            int idx = j * GRID_N + i;
-            double zb = bed_elevation(i, j);
-            z[idx] = zb;
-            double h0 = zb < 0.0 ? (0.0 - zb) : 0.0;
-            double x = (double)i + 0.5;
-            double y = (double)j + 0.5;
-            double wx = (x - 11.0) / 4.2;
-            double wy = (y - 32.0) / 14.0;
-            double wave = 1.25 / (1.0 + wx * wx + wy * wy);
-            double sx = (x - 15.0) / 5.0;
-            double sy = (y - 18.0) / 6.0;
-            double swell = 0.45 / (1.0 + sx * sx + sy * sy);
-            double eta_w = h0 > H_DRY ? (wave + swell) : 0.0;
-            double hi = h0 + eta_w;
-            h[idx] = hi;
-            if (hi > H_DRY && h0 > H_DRY) {
-                double c0 = sqrt(GRAV * h0);
-                double u0 = (wave / h0) * c0 * 0.85;
-                double v0 = (swell / h0) * c0 * 0.35;
-                hu[idx] = hi * u0;
-                hv[idx] = hi * v0;
-            } else {
-                hu[idx] = 0.0;
-                hv[idx] = 0.0;
-            }
-        }
+static Hash64 fnv64_mix_f64(Hash64 h, double x) {
+    uint64_t bits = 0;
+    if (x != 0.0) {
+        memcpy(&bits, &x, sizeof(bits));
     }
-}
-
-static HllFlux hll_interface(
-    double hl, double qnl, double qtl, double zl,
-    double hr, double qnr, double qtr, double zr
-) {
-    HllFlux out = {0.0, 0.0, 0.0, 0.0, 0.0};
-    double ul = hl > H_DRY ? (qnl / hl) : 0.0;
-    double vl = hl > H_DRY ? (qtl / hl) : 0.0;
-    double ur = hr > H_DRY ? (qnr / hr) : 0.0;
-    double vr = hr > H_DRY ? (qtr / hr) : 0.0;
-
-    double z_face = fmax2(zl, zr);
-    double hls = fmax2(0.0, hl + zl - z_face);
-    double hrs = fmax2(0.0, hr + zr - z_face);
-
-    out.sl_corr = HALF_G * (hls * hls - hl * hl);
-    out.sr_corr = HALF_G * (hrs * hrs - hr * hr);
-
-    if (hls <= H_DRY && hrs <= H_DRY) {
-        return out;
-    }
-
-    double cl = hls > H_DRY ? sqrt(GRAV * hls) : 0.0;
-    double cr = hrs > H_DRY ? sqrt(GRAV * hrs) : 0.0;
-
-    double sl = 0.0;
-    double sr = 0.0;
-    if (hls <= H_DRY) {
-        sl = ur - 2.0 * cr;
-        sr = ur + cr;
-    } else if (hrs <= H_DRY) {
-        sl = ul - cl;
-        sr = ul + 2.0 * cl;
-    } else {
-        double u_star = 0.5 * (ul + ur) + cl - cr;
-        double c_star = 0.5 * (cl + cr) + 0.25 * (ul - ur);
-        sl = fmin2(ul - cl, u_star - c_star);
-        sr = fmax2(ur + cr, u_star + c_star);
-    }
-
-    double qnl_s = hls * ul;
-    double qtl_s = hls * vl;
-    double qnr_s = hrs * ur;
-    double qtr_s = hrs * vr;
-
-    double fl_h = qnl_s;
-    double fl_n = qnl_s * ul + HALF_G * hls * hls;
-    double fl_t = qnl_s * vl;
-
-    double fr_h = qnr_s;
-    double fr_n = qnr_s * ur + HALF_G * hrs * hrs;
-    double fr_t = qnr_s * vr;
-
-    if (sl >= 0.0) {
-        out.fh = fl_h;
-        out.fhn = fl_n;
-        out.fht = fl_t;
-    } else if (sr <= 0.0) {
-        out.fh = fr_h;
-        out.fhn = fr_n;
-        out.fht = fr_t;
-    } else {
-        double inv_ds = 1.0 / (sr - sl);
-        double sl_sr = sl * sr;
-        out.fh = (sr * fl_h - sl * fr_h + sl_sr * (hrs - hls)) * inv_ds;
-        out.fhn = (sr * fl_n - sl * fr_n + sl_sr * (qnr_s - qnl_s)) * inv_ds;
-        out.fht = (sr * fl_t - sl * fr_t + sl_sr * (qtr_s - qtl_s)) * inv_ds;
-    }
+    uint64_t whi = (bits >> 32) & U32_MASK;
+    uint64_t wlo = bits & U32_MASK;
+    uint64_t xlo = h.lo ^ wlo;
+    uint64_t plo = xlo * 435ULL;
+    uint64_t nhi = ((h.hi ^ whi) * 435ULL + (xlo & 16777215ULL) * 256ULL + (plo >> 32)) & U32_MASK;
+    Hash64 out;
+    out.hi = nhi;
+    out.lo = plo & U32_MASK;
     return out;
 }
 
-static double compute_dt(const double *h, const double *hu, const double *hv) {
-    double max_s = 1.0e-6;
-    for (int idx = 0; idx < CELLS; idx++) {
-        double hi = h[idx];
-        if (hi > H_DRY) {
-            double c = sqrt(GRAV * hi);
-            double sx = abs_f64(hu[idx] / hi) + c;
-            double sy = abs_f64(hv[idx] / hi) + c;
-            double s = fmax2(sx, sy);
-            if (s > max_s) max_s = s;
+static int parse_pos_int(const char *s) {
+    if (!s || s[0] == '\0') {
+        return 0;
+    }
+    int val = 0;
+    for (int i = 0; s[i] != '\0'; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        val = val * 10 + (c - '0');
+        if (val > MAX_SCALE) {
+            val = MAX_SCALE;
         }
     }
-    double dt = CFL * DX / max_s;
-    return dt > DT_MAX ? DT_MAX : dt;
+    return val >= 1 ? val : 0;
 }
 
-static void step_swe(
-    const double *z,
-    const double *h, const double *hu, const double *hv,
-    double *hn, double *hun, double *hvn,
-    double dt
-) {
-    double lam = dt / DX;
-    for (int idx = 0; idx < CELLS; idx++) {
-        hn[idx] = h[idx];
-        hun[idx] = hu[idx];
-        hvn[idx] = hv[idx];
-    }
-
-    for (int j = 0; j < GRID_N; j++) {
-        int row = j * GRID_N;
-        double h_left = h[row];
-        double h_right = h[row + GRID_N - 1];
-        hun[row] = hun[row] + lam * (HALF_G * h_left * h_left);
-        hun[row + GRID_N - 1] = hun[row + GRID_N - 1] - lam * (HALF_G * h_right * h_right);
-        for (int i = 0; i < GRID_N - 1; i++) {
-            int il = row + i;
-            int ir = il + 1;
-            HllFlux fx = hll_interface(
-                h[il], hu[il], hv[il], z[il],
-                h[ir], hu[ir], hv[ir], z[ir]
-            );
-            hn[il] = hn[il] - lam * fx.fh;
-            hn[ir] = hn[ir] + lam * fx.fh;
-            hun[il] = hun[il] - lam * (fx.fhn - fx.sl_corr);
-            hun[ir] = hun[ir] + lam * (fx.fhn - fx.sr_corr);
-            hvn[il] = hvn[il] - lam * fx.fht;
-            hvn[ir] = hvn[ir] + lam * fx.fht;
-        }
-    }
-
-    for (int i = 0; i < GRID_N; i++) {
-        int top_idx = (GRID_N - 1) * GRID_N + i;
-        double h_bot = h[i];
-        double h_top = h[top_idx];
-        hvn[i] = hvn[i] + lam * (HALF_G * h_bot * h_bot);
-        hvn[top_idx] = hvn[top_idx] - lam * (HALF_G * h_top * h_top);
-    }
-
-    for (int j = 0; j < GRID_N - 1; j++) {
-        int row = j * GRID_N;
-        for (int i = 0; i < GRID_N; i++) {
-            int ib = row + i;
-            int it = ib + GRID_N;
-            HllFlux fy = hll_interface(
-                h[ib], hv[ib], hu[ib], z[ib],
-                h[it], hv[it], hu[it], z[it]
-            );
-            hn[ib] = hn[ib] - lam * fy.fh;
-            hn[it] = hn[it] + lam * fy.fh;
-            hvn[ib] = hvn[ib] - lam * (fy.fhn - fy.sl_corr);
-            hvn[it] = hvn[it] + lam * (fy.fhn - fy.sr_corr);
-            hun[ib] = hun[ib] - lam * fy.fht;
-            hun[it] = hun[it] + lam * fy.fht;
-        }
-    }
-
-    for (int idx = 0; idx < CELLS; idx++) {
-        double hi = hn[idx];
-        if (hi <= H_ZERO) {
-            hn[idx] = hi < 0.0 ? 0.0 : hi;
-            hun[idx] = 0.0;
-            hvn[idx] = 0.0;
-        } else if (hi <= H_DRY) {
-            hun[idx] = 0.0;
-            hvn[idx] = 0.0;
+static int parse_scale(int argc, char **argv) {
+    int s = 1;
+    int i = 1;
+    while (i < argc) {
+        if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+            int p = parse_pos_int(argv[i + 1]);
+            if (p >= 1) {
+                s = p;
+            }
+            i += 2;
         } else {
-            double u = hun[idx] / hi;
-            double v = hvn[idx] / hi;
-            double spd = sqrt(u * u + v * v);
-            double damp = 1.0 / (1.0 + dt * CHEZY_CF * spd / hi);
-            hun[idx] = hun[idx] * damp;
-            hvn[idx] = hvn[idx] * damp;
+            int p = parse_pos_int(argv[i]);
+            if (p >= 1) {
+                s = p;
+            }
+            i += 1;
+        }
+    }
+    return s;
+}
+
+static void init_grid(double *h, double *hu, double *hv) {
+    for (int idx = 0; idx < GRID_CELLS; idx++) {
+        h[idx] = 1.0;
+        hu[idx] = 0.0;
+        hv[idx] = 0.0;
+    }
+    for (int j = 1; j <= NY; j++) {
+        double y = (double)j;
+        double dy1 = y - 28.5;
+        double dy2 = y - 38.5;
+        int row = j * STRIDE;
+        for (int i = 1; i <= NX; i++) {
+            double x = (double)i;
+            double dx1 = x - 24.5;
+            double dx2 = x - 42.5;
+            double r1_sq = dx1 * dx1 + dy1 * dy1;
+            double r2_sq = dx2 * dx2 + dy2 * dy2;
+            double d1 = 1.0 + r1_sq / 18.0;
+            double d2 = 1.0 + r2_sq / 12.0;
+            double bump1 = 0.5 / (d1 * d1);
+            double bump2 = 0.25 / (d2 * d2);
+            h[row + i] = 1.0 + bump1 + bump2;
+        }
+    }
+}
+
+static void apply_reflective_bc(double *h, double *hu, double *hv) {
+    for (int j = 1; j <= NY; j++) {
+        int row = j * STRIDE;
+        h[row] = h[row + 1];
+        hu[row] = 0.0 - hu[row + 1];
+        hv[row] = hv[row + 1];
+
+        h[row + NX + 1] = h[row + NX];
+        hu[row + NX + 1] = 0.0 - hu[row + NX];
+        hv[row + NX + 1] = hv[row + NX];
+    }
+    int top_in = NY * STRIDE;
+    int top_gh = (NY + 1) * STRIDE;
+    for (int i = 1; i <= NX; i++) {
+        h[i] = h[STRIDE + i];
+        hu[i] = hu[STRIDE + i];
+        hv[i] = 0.0 - hv[STRIDE + i];
+
+        h[top_gh + i] = h[top_in + i];
+        hu[top_gh + i] = hu[top_in + i];
+        hv[top_gh + i] = 0.0 - hv[top_in + i];
+    }
+}
+
+static void lax_wendroff_step(
+    double *h,
+    double *hu,
+    double *hv,
+    double *hx,
+    double *hux,
+    double *hvx,
+    double *hy,
+    double *huy,
+    double *hvy,
+    double *h_next,
+    double *hu_next,
+    double *hv_next
+) {
+    apply_reflective_bc(h, hu, hv);
+
+    /* Predictor step on x-interfaces (i + 1/2, j), i in 0..NX, j in 1..NY */
+    for (int j = 1; j <= NY; j++) {
+        int row = j * STRIDE;
+        for (int i = 0; i <= NX; i++) {
+            int l = row + i;
+            int r = l + 1;
+
+            double hl = h[l];
+            double hul = hu[l];
+            double hvl = hv[l];
+
+            double hr = h[r];
+            double hur = hu[r];
+            double hvr = hv[r];
+
+            double fx_h_l = hul;
+            double fx_hu_l = (hul * hul) / hl + HALF_G * (hl * hl);
+            double fx_hv_l = (hul * hvl) / hl;
+
+            double fx_h_r = hur;
+            double fx_hu_r = (hur * hur) / hr + HALF_G * (hr * hr);
+            double fx_hv_r = (hur * hvr) / hr;
+
+            hx[l] = 0.5 * (hl + hr) - LAMBDA_X * (fx_h_r - fx_h_l);
+            hux[l] = 0.5 * (hul + hur) - LAMBDA_X * (fx_hu_r - fx_hu_l);
+            hvx[l] = 0.5 * (hvl + hvr) - LAMBDA_X * (fx_hv_r - fx_hv_l);
+        }
+    }
+
+    /* Predictor step on y-interfaces (i, j + 1/2), i in 1..NX, j in 0..NY */
+    for (int j = 0; j <= NY; j++) {
+        int row = j * STRIDE;
+        for (int i = 1; i <= NX; i++) {
+            int b = row + i;
+            int t = b + STRIDE;
+
+            double hb = h[b];
+            double hub = hu[b];
+            double hvb = hv[b];
+
+            double ht = h[t];
+            double hut = hu[t];
+            double hvt = hv[t];
+
+            double gy_h_b = hvb;
+            double gy_hu_b = (hub * hvb) / hb;
+            double gy_hv_b = (hvb * hvb) / hb + HALF_G * (hb * hb);
+
+            double gy_h_t = hvt;
+            double gy_hu_t = (hut * hvt) / ht;
+            double gy_hv_t = (hvt * hvt) / ht + HALF_G * (ht * ht);
+
+            hy[b] = 0.5 * (hb + ht) - LAMBDA_Y * (gy_h_t - gy_h_b);
+            huy[b] = 0.5 * (hub + hut) - LAMBDA_Y * (gy_hu_t - gy_hu_b);
+            hvy[b] = 0.5 * (hvb + hvt) - LAMBDA_Y * (gy_hv_t - gy_hv_b);
+        }
+    }
+
+    /* Corrector step on interior cells (i, j), i in 1..NX, j in 1..NY */
+    for (int j = 1; j <= NY; j++) {
+        int row = j * STRIDE;
+        for (int i = 1; i <= NX; i++) {
+            int c = row + i;
+            int xl = c - 1;
+            int xr = c;
+            int yb = c - STRIDE;
+            int yt = c;
+
+            double h_xl = hx[xl];
+            double hu_xl = hux[xl];
+            double hv_xl = hvx[xl];
+
+            double h_xr = hx[xr];
+            double hu_xr = hux[xr];
+            double hv_xr = hvx[xr];
+
+            double h_yb = hy[yb];
+            double hu_yb = huy[yb];
+            double hv_yb = hvy[yb];
+
+            double h_yt = hy[yt];
+            double hu_yt = huy[yt];
+            double hv_yt = hvy[yt];
+
+            double fx_h_l = hu_xl;
+            double fx_hu_l = (hu_xl * hu_xl) / h_xl + HALF_G * (h_xl * h_xl);
+            double fx_hv_l = (hu_xl * hv_xl) / h_xl;
+
+            double fx_h_r = hu_xr;
+            double fx_hu_r = (hu_xr * hu_xr) / h_xr + HALF_G * (h_xr * h_xr);
+            double fx_hv_r = (hu_xr * hv_xr) / h_xr;
+
+            double gy_h_b = hv_yb;
+            double gy_hu_b = (hu_yb * hv_yb) / h_yb;
+            double gy_hv_b = (hv_yb * hv_yb) / h_yb + HALF_G * (h_yb * h_yb);
+
+            double gy_h_t = hv_yt;
+            double gy_hu_t = (hu_yt * hv_yt) / h_yt;
+            double gy_hv_t = (hv_yt * hv_yt) / h_yt + HALF_G * (h_yt * h_yt);
+
+            h_next[c] = h[c] - ALPHA_X * (fx_h_r - fx_h_l) - ALPHA_Y * (gy_h_t - gy_h_b);
+            hu_next[c] = hu[c] - ALPHA_X * (fx_hu_r - fx_hu_l) - ALPHA_Y * (gy_hu_t - gy_hu_b);
+            hv_next[c] = hv[c] - ALPHA_X * (fx_hv_r - fx_hv_l) - ALPHA_Y * (gy_hv_t - gy_hv_b);
         }
     }
 }
 
 int main(int argc, char **argv) {
-    int scale = 1;
-    if (argc > 1) {
-        int v = atoi(argv[1]);
-        if (v > 0) scale = v;
-    }
+    int scale = parse_scale(argc, argv);
+    int total_steps = BASE_STEPS * scale;
 
-    int steps = BASE_STEPS * scale;
-    double *z = (double *)calloc((size_t)CELLS, sizeof(double));
-    double *h = (double *)calloc((size_t)CELLS, sizeof(double));
-    double *hu = (double *)calloc((size_t)CELLS, sizeof(double));
-    double *hv = (double *)calloc((size_t)CELLS, sizeof(double));
-    double *hn = (double *)calloc((size_t)CELLS, sizeof(double));
-    double *hun = (double *)calloc((size_t)CELLS, sizeof(double));
-    double *hvn = (double *)calloc((size_t)CELLS, sizeof(double));
-    if (!z || !h || !hu || !hv || !hn || !hun || !hvn) {
-        free(z);
-        free(h);
-        free(hu);
-        free(hv);
-        free(hn);
-        free(hun);
-        free(hvn);
+    double *h = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hu = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hv = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *h_next = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hu_next = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hv_next = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hx = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hux = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hvx = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hy = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *huy = (double *)calloc(GRID_CELLS, sizeof(double));
+    double *hvy = (double *)calloc(GRID_CELLS, sizeof(double));
+
+    if (!h || !hu || !hv || !h_next || !hu_next || !hv_next || !hx || !hux || !hvx || !hy ||
+        !huy || !hvy) {
         return 1;
     }
 
-    init_fields(z, h, hu, hv);
+    init_grid(h, hu, hv);
 
-    double mass0 = 0.0;
-    for (int idx = 0; idx < CELLS; idx++) {
-        mass0 += h[idx] * DX * DX;
+    for (int step = 0; step < total_steps; step++) {
+        lax_wendroff_step(h, hu, hv, hx, hux, hvx, hy, huy, hvy, h_next, hu_next, hv_next);
+        double *tmp = h;
+        h = h_next;
+        h_next = tmp;
+        tmp = hu;
+        hu = hu_next;
+        hu_next = tmp;
+        tmp = hv;
+        hv = hv_next;
+        hv_next = tmp;
     }
 
-    double sim_time = 0.0;
-    for (int s = 0; s < steps; s++) {
-        double dt = compute_dt(h, hu, hv);
-        step_swe(z, h, hu, hv, hn, hun, hvn, dt);
-        sim_time += dt;
-        double *th = h; h = hn; hn = th;
-        double *thu = hu; hu = hun; hun = thu;
-        double *thv = hv; hv = hvn; hvn = thv;
-    }
+    double total_mass = 0.0;
+    double total_energy = 0.0;
+    double h_min = 1.0e9;
+    double h_max = -1.0e9;
+    double max_ke = 0.0;
+    Hash64 fnv;
+    fnv.hi = FNV_HI_INIT;
+    fnv.lo = FNV_LO_INIT;
 
-    double mass = 0.0;
-    double energy = 0.0;
-    double max_eta = -1.0e9;
-    double max_spd = 0.0;
-    int wet_cells = 0;
-    int dry_cells = 0;
-    int inundated = 0;
-    uint64_t digest = FNV64_OFFSET;
-
-    for (int idx = 0; idx < CELLS; idx++) {
-        double hi = h[idx];
-        double hui = hu[idx];
-        double hvi = hv[idx];
-        double zi = z[idx];
-        mass += hi * DX * DX;
-        if (hi > H_DRY) {
-            wet_cells++;
-            if (zi >= 0.0) inundated++;
-            double u = hui / hi;
-            double v = hvi / hi;
-            double spd = sqrt(u * u + v * v);
-            if (spd > max_spd) max_spd = spd;
-            double eta = hi + zi;
-            if (eta > max_eta) max_eta = eta;
-            energy += (0.5 * hi * (u * u + v * v) + HALF_G * hi * (hi + 2.0 * zi)) * DX * DX;
-        } else {
-            dry_cells++;
+    for (int j = 1; j <= NY; j++) {
+        int row = j * STRIDE;
+        for (int i = 1; i <= NX; i++) {
+            int c = row + i;
+            double hc = h[c];
+            double huc = hu[c];
+            double hvc = hv[c];
+            double ke = 0.5 * (huc * huc + hvc * hvc) / hc;
+            double pe = HALF_G * (hc * hc);
+            total_mass = total_mass + hc;
+            total_energy = total_energy + pe + ke;
+            if (hc < h_min) {
+                h_min = hc;
+            }
+            if (hc > h_max) {
+                h_max = hc;
+            }
+            if (ke > max_ke) {
+                max_ke = ke;
+            }
+            fnv = fnv64_mix_f64(fnv, hc);
         }
-        digest = fnv64_step(digest, round_i64(hi * SCALE_E6));
-        digest = fnv64_step(digest, round_i64(hui * SCALE_E6));
-        digest = fnv64_step(digest, round_i64(hvi * SCALE_E6));
     }
 
-    double mass_err = abs_f64(mass - mass0);
-    printf("bench=sim_shallow_water_2d scale=%d n=%d steps=%d sim_time_e6=%lld\n",
-           scale, GRID_N, steps, (long long)round_i64(sim_time * SCALE_E6));
-    printf("result mass0_e6=%lld mass_e6=%lld mass_err_e9=%lld wet_cells=%d dry_cells=%d "
-           "inundated=%d max_eta_e6=%lld max_speed_e6=%lld energy_e6=%lld fnv64=%016llx\n",
-           (long long)round_i64(mass0 * SCALE_E6),
-           (long long)round_i64(mass * SCALE_E6),
-           (long long)round_i64(mass_err * SCALE_E9),
-           wet_cells,
-           dry_cells,
-           inundated,
-           (long long)round_i64(max_eta * SCALE_E6),
-           (long long)round_i64(max_spd * SCALE_E6),
-           (long long)round_i64(energy * SCALE_E6),
-           (unsigned long long)digest);
+    printf("sim_shallow_water_2d scale=%d nx=%d ny=%d steps=%d\n", scale, NX, NY, total_steps);
+    printf(
+        "result mass_e6=%lld energy_e6=%lld h_min_e6=%lld h_max_e6=%lld max_ke_e6=%lld fnv64=%08llx%08llx\n",
+        (long long)round_i64(total_mass * 1.0e6),
+        (long long)round_i64(total_energy * 1.0e6),
+        (long long)round_i64(h_min * 1.0e6),
+        (long long)round_i64(h_max * 1.0e6),
+        (long long)round_i64(max_ke * 1.0e6),
+        (unsigned long long)fnv.hi,
+        (unsigned long long)fnv.lo
+    );
 
-    free(z);
     free(h);
     free(hu);
     free(hv);
-    free(hn);
-    free(hun);
-    free(hvn);
-    return 0;
+    free(h_next);
+    free(hu_next);
+    free(hv_next);
+    free(hx);
+    free(hux);
+    free(hvx);
+    free(hy);
+    free(huy);
+    free(hvy);
+
+    return (h_min > 0.0 && h_max < 10.0) ? 0 : 1;
 }
