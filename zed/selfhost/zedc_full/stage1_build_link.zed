@@ -1,0 +1,401 @@
+//! Pure testable E29 stage1 build-and-link driver (`PortCaps = []`) for `zed/selfhost/zedc_full/`.
+//!
+//! Compiles full Zed workspaces through `stage1_driver` to a temporary ELF64 `.o` and links a genuine
+//! executable binary (`e_type == ET_EXEC` or `ET_DYN`, `chmod 0755`, never an unlinked `ET_REL` `.o`) with
+//! the Zed runtime shim and C entry trampoline, while preserving `.o` output for `emit-obj` / `-o *.o`,
+//! honoring `--strip`, `--no-dwarf`, `--json`, `--deny-warnings`, and `--max-size-bytes`, and failing closed
+//! on unsupported options.
+
+PortCaps = [];
+
+import span.types.{span_int_to_dec};
+import zedc_full.cli_parse.{
+    BuildCliOpts,
+    FullCliOutcome,
+    cli_fail,
+    cli_ok,
+    detect_cli_persona,
+    expand_eq_tokens,
+    parse_build_cli_args,
+};
+import zedc_full.stage1_build_link_aux as aux;
+import zedc_full.target_types.{FullTarget, target_descriptor};
+import zedc_full.verified_dispatch_guard.{
+    VerifiedDispatchPlan,
+    format_verified_guard_error,
+    resolve_verified_dispatch,
+    should_use_verified_pipeline,
+};
+
+local BL_ERR_CODE: int[0..=255] = 1;
+
+local BL_USAGE_CODE: int[0..=255] = 2;
+
+/// Re-exported runtime shim kind (`#rtObj` or `#rtSourceC`).
+type RtShimKind = aux.RtShimKind;
+
+/// Injectable compilation, filesystem, and linker process boundary backing
+/// [run_stage1_build_and_link_with_ops].
+struct Stage1LinkOps {
+    compile_obj: (FullTarget, Utf8String) -> #ok(([int[0..=255]], [Utf8String])) | #err(Utf8String),
+    file_exists: Utf8String -> bool,
+    write_bin: (Utf8String, [int[0..=255]]) -> #ok | #err(Utf8String),
+    read_bin: Utf8String -> #ok([int[0..=255]]) | #err(Utf8String),
+    remove_file: Utf8String -> (),
+    run_cmd: Utf8String -> int,
+    chmod_exec: Utf8String -> bool,
+    env_cc: Utf8String,
+    env_rt_obj: Utf8String,
+    env_rt_c: Utf8String,
+    env_entry_obj: Utf8String,
+    cwd: Utf8String,
+    argv0: Utf8String,
+}
+
+/// Re-exported suffix, target, ELF64, quoting, shim-resolution, and linker-command helpers.
+path_has_suffix(path: Utf8String, ext: Utf8String) -> bool = aux.path_has_suffix(path, ext);
+
+is_stage1_elf_target(target: FullTarget) -> bool = aux.is_stage1_elf_target(target);
+
+stage1_build_wants_exec(target: FullTarget, out_path: Utf8String) -> bool = aux.stage1_build_wants_exec(
+    target,
+    out_path,
+);
+
+elf64_file_type(bytes: [int[0..=255]]) -> int = aux.elf64_file_type(bytes);
+
+elf64_is_executable(bytes: [int[0..=255]]) -> bool = aux.elf64_is_executable(bytes);
+
+audit_elf64_no_dwarf(bytes: [int[0..=255]]) -> #ok | #err(Utf8String) = aux.audit_elf64_no_dwarf(bytes);
+
+shell_quote_posix(s: Utf8String) -> #ok(Utf8String) | #err(Utf8String) = aux.shell_quote_posix(s);
+
+stage1_entry_c_source() -> Utf8String = aux.stage1_entry_c_source();
+
+resolve_rt_shim_candidates(
+    in_path: Utf8String,
+    cwd: Utf8String,
+    argv0: Utf8String,
+    env_rt_obj: Utf8String,
+    env_rt_c: Utf8String,
+) -> [RtShimKind] = aux.resolve_rt_shim_candidates(in_path, cwd, argv0, env_rt_obj, env_rt_c);
+
+build_stage1_link_cmd(
+    cc: Utf8String,
+    strip: bool,
+    no_dwarf: bool,
+    entry_path: Utf8String,
+    rt_path: Utf8String,
+    obj_path: Utf8String,
+    out_path: Utf8String,
+) -> #ok(Utf8String) | #err(Utf8String) = aux.build_stage1_link_cmd(
+    cc,
+    strip,
+    no_dwarf,
+    entry_path,
+    rt_path,
+    obj_path,
+    out_path,
+);
+
+/// Returns `true` iff option token [flag] appears in [args] strictly before `--`.
+has_explicit_build_flag(args: [Utf8String], flag: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    initial .in_tail = false;
+    while i < args.len && !hit;
+    tok = args[i];
+    if i < 2 || in_tail {
+        hit' = hit;
+    } else if tok == "--" {
+        in_tail' = true;
+    } else if tok == flag {
+        hit' = true;
+    };
+}.hit;
+
+/// Validates `build` CLI options fail-closed for the stage1 compile/link driver, refusing any option that
+/// would otherwise be silently ignored.
+validate_stage1_build_flags(opts: BuildCliOpts, raw_args: [Utf8String], wants_exec: bool) -> #ok
+    | #err(Utf8String) = if !opts.dot_assign {
+    #err("stage1 build does not support `--legacy` syntax mode")
+} else if !(opts.opt_level is #meRelease) {
+    #err("stage1 build only supports `--opt release`/`speed`/`2` (other `--opt` levels are not implemented)")
+} else if has_explicit_build_flag(raw_args, "--output-mode") {
+    #err("stage1 build does not support `--output-mode` (print via `MainArgs` or pass `--verified-only`)")
+} else if opts.jobs != 1 { #err("stage1 build does not support `--jobs` != 1 yet") } else if !wants_exec
+    && aux.is_stage1_elf_target(opts.target)
+    && has_explicit_build_flag(raw_args, "--strip") {
+    #err("`--strip` requires a linked executable output path (not a relocatable `.o` object)")
+} else { #ok };
+
+local render_stage1_build_ok(opts: BuildCliOpts, nbytes: int, is_exec: bool, e_type: int) -> Utf8String {
+    slug = target_descriptor(opts.target).slug;
+    if opts.json {
+        fmt_s = if is_exec { "elf64-exec" } else if opts.target is #wasm32Wasi { "wasm32-wasi" } else {
+            "elf64-obj"
+        };
+        "{\"schema\":\"zedc.stage1_build.v1\",\"ok\":true,\"target\":\""
+            ++ slug
+            ++ "\",\"format\":\""
+            ++ fmt_s
+            ++ "\",\"e_type\":"
+            ++ span_int_to_dec(e_type)
+            ++ ",\"strip\":"
+            ++ (if opts.strip then "true" else "false")
+            ++ ",\"no_dwarf\":"
+            ++ (if opts.no_dwarf then "true" else "false")
+            ++ ",\"bytes\":"
+            ++ span_int_to_dec(nbytes)
+            ++ "}\n"
+    } else if is_exec {
+        "ok: linked " ++ span_int_to_dec(nbytes) ++ " bytes executable to " ++ opts.out_path ++ "\n"
+    } else { "ok: emitted " ++ span_int_to_dec(nbytes) ++ " bytes to " ++ opts.out_path ++ "\n" }
+}
+
+local check_exec_budget_and_chmod(
+    opts: BuildCliOpts,
+    ops: Stage1LinkOps,
+    nbytes: int,
+    et: int,
+) -> FullCliOutcome {
+    rm_fn = ops.remove_file;
+    chmod_fn = ops.chmod_exec;
+    if opts.size_budget > 0 && nbytes > opts.size_budget {
+        _ = rm_fn(opts.out_path);
+        cli_fail(
+            BL_ERR_CODE,
+            "error: emitted binary ("
+                ++ span_int_to_dec(nbytes)
+                ++ " bytes) exceeds --max-size-bytes ("
+                ++ span_int_to_dec(opts.size_budget)
+                ++ " bytes)\n",
+        )
+    } else {
+        _ = chmod_fn(opts.out_path);
+        cli_ok(render_stage1_build_ok(opts, nbytes, true, et))
+    }
+}
+
+/// Audits linked executable bytes at [opts.out_path] for `ET_EXEC`/`ET_DYN`, `--no-dwarf`, and size budget.
+local verify_linked_stage1_exec(opts: BuildCliOpts, ops: Stage1LinkOps) -> FullCliOutcome {
+    read_fn = ops.read_bin;
+    rm_fn = ops.remove_file;
+    match read_fn(opts.out_path) {
+        #err(msg) -> cli_fail(BL_ERR_CODE, "error: failed reading linked executable: " ++ msg ++ "\n"),
+        #ok(exe_bytes) -> {
+            et = aux.elf64_file_type(exe_bytes);
+            if !aux.elf64_is_executable(exe_bytes) {
+                _ = rm_fn(opts.out_path);
+                cli_fail(
+                    BL_ERR_CODE,
+                    "error: linker output is not an ELF64 executable (e_type="
+                        ++ span_int_to_dec(et)
+                        ++ "; refusing relocatable object)\n",
+                )
+            } else if opts.no_dwarf || opts.strip {
+                match aux.audit_elf64_no_dwarf(exe_bytes) {
+                    #err(msg) -> {
+                        _ = rm_fn(opts.out_path);
+                        cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n")
+                    },
+                    #ok -> check_exec_budget_and_chmod(opts, ops, exe_bytes.len, et),
+                }
+            } else { check_exec_budget_and_chmod(opts, ops, exe_bytes.len, et) }
+        },
+    }
+}
+
+local run_link_cmd_and_cleanup(
+    opts: BuildCliOpts,
+    ops: Stage1LinkOps,
+    cc: Utf8String,
+    rt_path: Utf8String,
+    tmp_obj: Utf8String,
+    entry_path: Utf8String,
+    clean_entry: bool,
+) -> FullCliOutcome {
+    rm_fn = ops.remove_file;
+    run_fn = ops.run_cmd;
+    match aux.build_stage1_link_cmd(
+        cc,
+        opts.strip,
+        opts.no_dwarf,
+        entry_path,
+        rt_path,
+        tmp_obj,
+        opts.out_path,
+    ) {
+        #err(msg) -> {
+            _ = rm_fn(tmp_obj);
+            if clean_entry {
+                _ = rm_fn(entry_path);
+            };
+            cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n")
+        },
+        #ok(cmd) -> {
+            rc = run_fn(cmd);
+            _ = rm_fn(tmp_obj);
+            if clean_entry {
+                _ = rm_fn(entry_path);
+            };
+            if rc != 0 {
+                _ = rm_fn(opts.out_path);
+                cli_fail(
+                    BL_ERR_CODE,
+                    "error: native link failed (exit "
+                        ++ span_int_to_dec(rc)
+                        ++ ") via `"
+                        ++ cc
+                        ++ "` for `"
+                        ++ opts.out_path
+                        ++ "`\n",
+                )
+            } else { verify_linked_stage1_exec(opts, ops) }
+        },
+    }
+}
+
+/// Writes temp `.o` and entry shim, links via [ops.run_cmd], cleans temps, and verifies the executable.
+local link_stage1_obj_to_exec(
+    opts: BuildCliOpts,
+    obj_bytes: [int[0..=255]],
+    ops: Stage1LinkOps,
+) -> FullCliOutcome {
+    exists_fn = ops.file_exists;
+    write_fn = ops.write_bin;
+    rm_fn = ops.remove_file;
+    cands = aux.resolve_rt_shim_candidates(opts.in_path, ops.cwd, ops.argv0, ops.env_rt_obj, ops.env_rt_c);
+    match aux.find_rt_shim(cands, exists_fn) {
+        #none -> cli_fail(
+            BL_ERR_CODE,
+            "error: cannot locate Zed runtime shim (`rt_shim.o` or `rt_shim.c`); "
+                ++ "set `ZED_RT_SHIM_OBJ` or `ZED_RT_SHIM_C`\n",
+        ),
+        rt_kind -> match aux.select_cc_for_target(opts.target, ops.env_cc) {
+            #err(msg) -> cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n"),
+            #ok(cc) -> {
+                rt_path = match rt_kind { #rtObj(p) -> p, #rtSourceC(p) -> p };
+                tmp_obj = opts.out_path ++ ".zed-tmp.o";
+                use_pre_entry = ops.env_entry_obj != "" && exists_fn(ops.env_entry_obj);
+                entry_path = if use_pre_entry then ops.env_entry_obj else opts.out_path ++ ".zed-entry.c";
+                match write_fn(tmp_obj, obj_bytes) {
+                    #err(msg) -> cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n"),
+                    #ok -> {
+                        ent_res: #ok | #err(Utf8String) = if use_pre_entry { #ok } else {
+                            write_fn(entry_path, aux.str_to_u8_bytes(aux.stage1_entry_c_source()))
+                        };
+                        match ent_res {
+                            #err(msg) -> {
+                                _ = rm_fn(tmp_obj);
+                                cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n")
+                            },
+                            #ok -> run_link_cmd_and_cleanup(
+                                opts,
+                                ops,
+                                cc,
+                                rt_path,
+                                tmp_obj,
+                                entry_path,
+                                !use_pre_entry,
+                            ),
+                        }
+                    },
+                }
+            },
+        },
+    }
+}
+
+local emit_unlinked_stage1_artifact(
+    opts: BuildCliOpts,
+    obj_bytes: [int[0..=255]],
+    ops: Stage1LinkOps,
+) -> FullCliOutcome = if opts.size_budget > 0 && obj_bytes.len > opts.size_budget {
+    cli_fail(
+        BL_ERR_CODE,
+        "error: emitted binary ("
+            ++ span_int_to_dec(obj_bytes.len)
+            ++ " bytes) exceeds --max-size-bytes ("
+            ++ span_int_to_dec(opts.size_budget)
+            ++ " bytes)\n",
+    )
+} else {
+    dwarf_res: #ok | #err(Utf8String) = if opts.no_dwarf && aux.is_stage1_elf_target(opts.target) {
+        aux.audit_elf64_no_dwarf(obj_bytes)
+    } else { #ok };
+    match dwarf_res {
+        #err(msg) -> cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n"),
+        #ok -> {
+            write_fn = ops.write_bin;
+            match write_fn(opts.out_path, obj_bytes) {
+                #err(msg) -> cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n"),
+                #ok -> cli_ok(
+                    render_stage1_build_ok(
+                        opts,
+                        obj_bytes.len,
+                        false,
+                        if aux.is_stage1_elf_target(opts.target) then aux.elf64_file_type(obj_bytes) else 0,
+                    ),
+                ),
+            }
+        },
+    }
+};
+
+/// Runs stage1 `build`: writes relocatable `.o` / `.wasm` when requested, or compiles to temp `.o` and links
+/// a verified `ET_EXEC`/`ET_DYN` executable binary (`chmod 0755`) when [opts.out_path] is an executable.
+run_stage1_build_and_link_with_ops(
+    opts: BuildCliOpts,
+    raw_args: [Utf8String],
+    ops: Stage1LinkOps,
+) -> FullCliOutcome {
+    wants_exec = aux.stage1_build_wants_exec(opts.target, opts.out_path);
+    match validate_stage1_build_flags(opts, raw_args, wants_exec) {
+        #err(msg) -> cli_fail(BL_USAGE_CODE, "error: " ++ msg ++ "\n"),
+        #ok -> {
+            comp_fn = ops.compile_obj;
+            match comp_fn(opts.target, opts.in_path) {
+                #err(msg) -> cli_fail(BL_ERR_CODE, "error: " ++ msg ++ "\n"),
+                #ok((obj_bytes, warns)) -> if opts.deny_warnings && warns.len > 0 {
+                    cli_fail(BL_ERR_CODE, "error: warnings denied (--deny-warnings): " ++ warns[0] ++ "\n")
+                } else if wants_exec { link_stage1_obj_to_exec(opts, obj_bytes, ops) } else {
+                    emit_unlinked_stage1_artifact(opts, obj_bytes, ops)
+                },
+            }
+        },
+    }
+}
+
+/// Executes an already-resolved `build` [plan] via stage1 compile-and-link when [plan] targets a default
+/// native ELF or WASI binary (non-`--verified-only`, non-`--help`, non-`--emit-wat`); returns `#none`
+/// otherwise (single-pass dispatch, zero flag re-parsing).
+dispatch_resolved_stage1_build_with_ops(
+    plan: VerifiedDispatchPlan,
+    make_ops: () -> Stage1LinkOps,
+) -> FullCliOutcome | #none {
+    is_s1 = aux.is_stage1_elf_target(plan.target)
+        || plan.target is #wasm32Wasi && !(plan.artifact_kind is #wasmWat);
+    if plan.show_help || should_use_verified_pipeline(plan) || !is_s1 { #none } else {
+        match parse_build_cli_args(plan.flags.filtered_args) {
+            #err(msg) -> cli_fail(BL_USAGE_CODE, msg ++ "\n"),
+            #ok(opts) -> run_stage1_build_and_link_with_ops(opts, plan.flags.filtered_args, make_ops()),
+        }
+    }
+}
+
+/// Top-level `zedc build` dispatcher hook for `zedc_full.main.run_std_cli`: intercepts default native ELF /
+/// WASI `build` invocations (non-`--verified-only`, non-`--help`, non-`--emit-wat`) and routes them through
+/// [dispatch_resolved_stage1_build_with_ops]; returns `#none` for all other commands/targets.
+dispatch_os_stage1_build_with_ops(raw_argv: [Utf8String], make_ops: () -> Stage1LinkOps) -> FullCliOutcome
+    | #none = if !(detect_cli_persona(raw_argv) is #personaZedc) { #none } else {
+    args = expand_eq_tokens(raw_argv);
+    if args.len <= 1 || args[1] != "build" { #none } else {
+        match resolve_verified_dispatch(#vcmdBuild, raw_argv) {
+            #err(ge) -> cli_fail(
+                if ge is #unsupportedVerifiedTarget(_, _, _) then BL_ERR_CODE else BL_USAGE_CODE,
+                "error: " ++ format_verified_guard_error(ge) ++ "\n",
+            ),
+            #ok(plan) -> dispatch_resolved_stage1_build_with_ops(plan, make_ops),
+        }
+    }
+};
