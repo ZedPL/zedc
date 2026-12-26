@@ -35,7 +35,7 @@ Installing `zedpl` gives you three standalone binaries (see [Command-Line Option
 
 | Binary | What It Is | Typical Usage |
 | --- | --- | --- |
-| **`zedc`** | **Compiler, Verifier, Formatter, Test/PMU Runner, LSP & MCP Server.** Compiles `.zed` programs into standalone native executables (`< 1 MB` stripped) across 6 OS×ISA targets + WASI Preview 1 + CUDA/SPIR-V GPUs with zero external SDKs; runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware-PMU tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server (`zedc lsp`) and the 20-tool AI agent MCP server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
+| **`zedc`** | **Compiler, Verifier, Formatter, Test/PMU Runner, LSP & MCP Server.** Compiles `.zed` programs into standalone native executables (`< 1 MB` stripped) across all 6 native OS×ISA pairs (`{linux, macos, windows} × {x86_64, aarch64}`) + WASI Preview 1 + CUDA/SPIR-V GPUs with **zero LLVM, zero Xcode, and zero Windows SDK**; runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware-PMU tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server (`zedc lsp`) and the 20-tool AI agent MCP server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
 | **`zedi`** (*"Jedi"*) | **Standalone Interpreter, JIT Script Runner & Interactive REPL.** Evaluates Zed expressions, scripts, stdin pipelines, and multi-line interactive REPL sessions directly with no explicit build step (JIT-compiled by default, or `--interp` for the reference kernel interpreter). | `zedi` *(interactive REPL)*<br>`zedi -e '1 + 2 * 3'`<br>`zedi script.zed arg1 arg2`<br>`zedi --interp script.zed` · `zedi -` *(stdin)* |
 | **`zedsh`** | **Zed-Syntax Interactive & Scripting Shell.** A `/etc/shells`-compatible interactive and scripting shell powered by Zed syntax (`#!/usr/bin/env zedsh`), featuring backtick external commands (`` `git status` ``), structured `with prop: val` options, single-stream `\|` pipelines, and failure-as-data error handling instead of silent exit-code swallowing. | `zedsh` *(interactive shell)*<br>`zedsh -c '<code...>'`<br>`zedsh deploy.zed arg1` |
 
@@ -60,7 +60,7 @@ Verify your installation:
 zedc --version && zedi --version && zedsh --version
 ```
 
-For platform package managers and alternative channels — **Homebrew, Fedora/RHEL COPR, Debian/Ubuntu `.deb`, Arch Linux & Omarchy `.pkg.tar.zst`, Nix Flakes, Scoop, WinGet, Chocolatey, PyPI (`uv`/`pip`), Docker/GHCR, GitHub Actions (`ZedPL/setup-zed`), portable WASI (`wasmtime`), and direct release archives** — see **[INSTALL.md](https://github.com/ZedPL/zedc/blob/main/INSTALL.md)**.
+For all **16 automated distribution channels** — **one-line installers, Homebrew, Fedora/RHEL COPR, Debian/Ubuntu `.deb`, Arch Linux & Omarchy `.pkg.tar.zst`, Nix Flakes, Scoop, WinGet, Chocolatey, npm (`@zedpl/cli`), PyPI (`uv`/`pip`), Docker/GHCR, GitHub Actions (`ZedPL/setup-zed`), portable WASI (`wasmtime`), VS Code / Open VSX extensions, direct release archives, and `zedpl.org`** — see **[INSTALL.md](INSTALL.md)** (and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)).
 
 ---
 
@@ -112,7 +112,7 @@ New to Zed? Here is a complete walkthrough from a blank file to a standalone nat
    zedc build --strip --no-dwarf hello.zed -o hello && ./hello
    ```
 
-4. **Cross-compile from any OS to macOS, Windows, Linux, or WebAssembly — zero external SDKs:**
+4. **Cross-compile out of the box across every OS/ISA pair — zero LLVM, zero Xcode, zero Windows SDK:**
    ```bash
    zedc build --target aarch64-macos --strip --no-dwarf hello.zed -o hello-macos
    zedc build --target x86_64-windows --strip --no-dwarf hello.zed -o hello.exe
@@ -161,7 +161,7 @@ Run one command to automatically detect installed AI coding agent harnesses on L
 zedc mcp install
 ```
 
-`zedc mcp install` prints every agent harness directory it found and configured without touching your other settings (add `--dry-run` to preview first). **Restart your agent harnesses** afterward so they pick up the `zed` MCP server. For manual configuration snippets, see [`INSTALL.md`](https://github.com/ZedPL/zedc/blob/main/INSTALL.md#manual-mcp-server-configuration) or the Wiki's [Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP) guide.
+`zedc mcp install` auto-discovers up to **46 AI coding agent harnesses**, safely adds or updates the `zed` MCP server entry without touching your other settings, and prints every harness directory it configured (pass `--dry-run` to preview or `--uninstall` to remove). **Restart your agent harnesses** afterward so they pick up the `zed` MCP server. For manual configuration snippets, see [`INSTALL.md`](INSTALL.md#manual-mcp-server-configuration) or the Wiki's [Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP) guide.
 
 ### Prompting Your Agent
 
@@ -248,6 +248,26 @@ ad_totals(x: <b>f64</b>) -&gt; <b>f64</b> {
 }
 
 main() -&gt; <b>bool</b> = ad_totals(2.0) == 41.0;</code></pre>
+
+Shaped 2D arrays (`[int; n, m]`), unified hypercomplex algebras (`quat` / `oct`), stdlib numeric parsing (`parse_pos_int`), and block `.field` dot-setting compose cleanly with zero boilerplate:
+
+<pre><code><i>// 2D shaped arrays (`[int; n, m]`), unified `quat`/`oct`, `parse_pos_int`, and `.field` dot-setting.</i>
+<b>import</b> text.parse_num.{parse_pos_int};
+
+<b>type</b> Grid2x3 = [<b>int</b>; 2, 3];
+
+parse_and_spin(raw_n: <b>Utf8String</b>) -&gt; (<b>int</b>, <b>f64</b>) | <b>#invalidNumber</b> | <b>#overflow</b> | <b>#nonPositive</b> {
+    n = parse_pos_int(raw_n);
+    q = quat(1.0, 0.0, 1.0, 0.0);
+    o = oct(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    (n, normSq(q) + normSq(o))
+}</code></pre>
+
+### Systems, Interop &amp; Numerical Highlights
+
+- **Out-of-the-Box Zero-LLVM / Zero-Xcode Cross-Compilation:** Pure-Zed native backends (`x86_64`, `aarch64`, `riscv64`, `wasm32`) and built-in linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with SEH/IAT, and Wasm32 WASI) cross-compile across all 6 native OS×ISA pairs plus `wasm32-wasip1` from any host without LLVM, Xcode/`ld64`/`codesign`, or Windows SDK/`link.exe`.
+- **Process-Isolated FFI Robustness (`@foreign` `isolate: true`):** Sandboxed foreign library calls execute in a dedicated child worker (`--zed-isolate-worker`) guarded by Landlock/OS sandbox policies, framed IPC, and resource-handle loss tracking (`zed/selfhost/rt/ffi_isolate_handle/`), turning foreign crashes or aborts into deterministic `#lost` failure atoms without corrupting the host process or leaking handles.
+- **Chunked-50 Matrix-Chain DP Optimization (`zed/lib/linalg/matrix_chain_dp.zed`):** Computes exact $O(n^3)$ optimal matrix-chain parenthesization up to `MC_EXACT_LIMIT = 50` matrices and automatically scales to $O(n)$ chunked-50 hierarchical DP for chains `> 50` matrices, with independent plan verification and zero-leak execution.
 
 ---
 

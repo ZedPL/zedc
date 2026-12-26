@@ -3,7 +3,7 @@
 > **Status:** Authoritative Executable Architecture Specification
 > **Normative References:**
 > - `design/05-compilation-and-runtime/04-codegen-and-targets-part2.md` (§7.7 Two-Axis `S0` Compiler Specialization)
-> - `docs/TODO.md` (§10.0 Two-Axis Compiler Specialization, §14.1–§14.3 Release Matrix & Zero-SDK Cross-Compilation)
+> - [`docs/BOOTSTRAPPING.md`](./BOOTSTRAPPING.md) (Release Matrix & Zero-SDK Cross-Compilation)
 > **Scope:** Pure-Zed self-hosted `zedc` (`zed/selfhost/zedc/**`, `zed/backend/**`, `zed/selfhost/stage/**`, `zed/lib/arch/**`) and pure-Zed codegen/driver verification modules (`zed/selfhost/codegen/tree_shake_cg.zed`, `zed/selfhost/codegen/obj_emit.zed`, `zed/selfhost/codegen/strategy/target_spec.zed`, `zed/selfhost/driver/pure_zed_be/{cross,audit,fixpoint}.zed`).
 
 ---
@@ -25,7 +25,7 @@ Because both records are concrete `S0` constants at the chosen compiler entry po
 
 The repository already defines a per-target *hardware capability* struct named `TargetProfile` in `zed/selfhost/codegen/strategy/targets.zed` (instantiated across 12 `const` profiles in `zed/selfhost/codegen/strategy/profiles.zed` and specialized by `TargetSpec` in `zed/selfhost/codegen/strategy/target_spec.zed`). To avoid symbol collisions across compiler modules, this specification enforces the following separation:
 
-| Concept | Rust / Pure-Zed Symbol | Owner Module | Responsibility |
+| Concept | Pure-Zed Symbol | Owner Module | Responsibility |
 | :--- | :--- | :--- | :--- |
 | **Per-Target Hardware Capability Profile** | `strategy::targets::TargetProfile` | `zed/selfhost/codegen/strategy/{targets,profiles,target_spec}.zed` | Describes *one* hardware target's SIMD width, FPU, scheduler (`HeartbeatWorkStealing` vs. `SerialCooperative`), `tau_fork_us`, and DIT support during lowering. |
 | **Compiler Host Specification (Axis 1)** | `HostSpec` | `zed/lib/arch/target.zed` (extending `ArchTarget` + `RuntimeProfile`) | Describes the platform and runtime constraints under which the `zedc` executable itself runs. |
@@ -440,7 +440,7 @@ Every emitted binary passes `audit_cross_binary` (`zed/selfhost/driver/pure_zed_
 
 ## 6. Verification, Parity, Fixpoint & PMU Audit Plan
 
-All four verification invariants below are mandatory release gates before §10.0 is marked complete in `docs/TODO.md`:
+All four verification invariants below are mandatory release gates for specialized compiler builds:
 
 ### 6.1 Invariant 1 — Specialization Bit-Identity (`zedc-<host>-self == zedc-<host>-full`)
 
@@ -475,7 +475,7 @@ Automated integration tests invoke every non-`full` binary against every exclude
 ### 6.4 Invariant 4 — Core-0 Hardware PMU Scaling Gate (`ZED_BENCH_REQUIRE_PMU=1`)
 
 Pinned to Core 0 with hardware PMU counters required (`ZED_BENCH_REQUIRE_PMU=1`):
-1. **Linear Specialization Complexity ($`1\times \to 8\times`$):** Scaling the input module graph size from $1\times$ to $8\times$ through `run_unit_specialization` (`pipeline_pe.zed`), `shake_residual_module` (`tree_shake.zed`), and `compute_func_stack_guards_and_leaves` (`tree_shake_cg.rs`) must exhibit linear $O(V + E)$ instruction-count scaling (ratio $`\le 10.5\times`$ at $`8\times`$ input, zero quadratic blowup).
+1. **Linear Specialization Complexity ($`1\times \to 8\times`$):** Scaling the input module graph size from $1\times$ to $8\times$ through `run_unit_specialization` (`pipeline_pe.zed`), `shake_residual_module` (`tree_shake.zed`), and `compute_func_stack_guards_and_leaves` (`tree_shake_cg.zed`) must exhibit linear $O(V + E)$ instruction-count scaling (ratio $`\le 10.5\times`$ at $`8\times`$ input, zero quadratic blowup).
 2. **Startup & Footprint Advantage:** `zedc-x86_64-linux-self --version` / `zedc-x86_64-linux-self check` must retire strictly fewer instructions and map strictly fewer `.text`/`.rodata` pages than `zedc-x86_64-linux-full` on the same workload.
 
 ---

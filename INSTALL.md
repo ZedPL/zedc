@@ -1,6 +1,6 @@
 # Installing Zed (`zedpl`)
 
-All official **`zedpl`** releases publish signed binaries for **`zedc`** (compiler, verifier, formatter, test/PMU runner, LSP & MCP server), **`zedi`** (*"Jedi"* — standalone interpreter, JIT script runner & REPL), and **`zedsh`** (interactive & scripting shell) across **6 native targets** (`{linux, macos, windows} × {x86_64, aarch64}`) plus portable **`wasm32-wasip1`** (`zedc-wasm32-wasi.wasm`), backed by `SHA256SUMS.txt` and SLSA provenance.
+All official **`zedpl`** releases publish signed binaries across **16 automated distribution channels** (see [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)) for **`zedc`** (compiler, verifier, formatter, test/PMU runner, LSP & MCP server), **`zedi`** (*"Jedi"* — standalone interpreter, JIT script runner & REPL), and **`zedsh`** (interactive & scripting shell) targeting **6 native OS×ISA pairs** (`{linux, macos, windows} × {x86_64, aarch64}`) plus portable **`wasm32-wasip1`** (`zedc-wasm32-wasi.wasm`), backed by `SHA256SUMS.txt` and SLSA provenance. Every installed `zedc` binary includes **out-of-the-box zero-LLVM / zero-Xcode / zero-Windows-SDK cross-compilation** across all OS/ISA targets.
 
 ---
 
@@ -162,7 +162,7 @@ The easiest way to configure the Zed MCP server (`zedc mcp`) for all installed A
 zedc mcp install
 ```
 
-`zedc mcp install` scans standard OS-specific config directories, safely adds or updates the `zed` MCP server entry without overwriting existing settings, prints every agent directory it updated, and reminds you to restart your agent harnesses. Pass `--dry-run` to preview changes first.
+`zedc mcp install` scans standard OS-specific config directories for up to **46 AI coding agent harnesses**, safely adds or updates the `zed` MCP server entry without overwriting existing settings, prints every agent directory it updated, and reminds you to restart your agent harnesses. Pass `--dry-run` to preview changes first or `--uninstall` to remove the entry cleanly.
 
 ### Manual MCP Server Configuration
 

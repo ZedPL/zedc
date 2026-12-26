@@ -6,7 +6,7 @@ Authoritative reference for the 3-binary **`zedpl`** suite — **`zedc`** (compi
 - **MCP access:** Served directly by `zedc mcp` at resource URI `zed://docs/cli-reference` and MCP prompt `zed-cli`.
 - **Portable Unix-structured paths on Windows:** All Zed path arguments and runtime port paths use Unix `/` separators (`/c/work/app.zed` ↔ `\\?\C:\work\app.zed`, `//server/share/a.zed` ↔ `\\?\UNC\server\share\a.zed`, relative `a/b` ↔ `a\b`; `zed/selfhost/rt/win_path.zed`). Raw `\`, `..` traversal, forbidden Win32 characters, trailing `.`/space, and DOS device names (`CON`, `NUL`, `COM0..9`, `LPT0..9`) fail closed with `#invalidPath`.
 - **Top-level formatting shorthand:** `zedc --format [--check] <PATH>`, `zedc --format=<PATH>`, `zedc --check --format <PATH>`, and `zedc --check --format=<PATH>` are normalized directly to `zedc fmt [--check] <PATH>`.
-- **Internal FFI isolation worker flag:** `zedc --zed-isolate-worker` (`zed/selfhost/zedc_full/main.zed`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls and is not intended for direct user invocation.
+- **Process-isolated FFI robustness (`--zed-isolate-worker`):** `zedc --zed-isolate-worker` (`zed/selfhost/zedc_full/main.zed`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls (guarded by Landlock/OS sandboxing, framed IPC, and handle-loss tracking in `zed/selfhost/rt/ffi_isolate_handle/` so foreign crashes fail deterministically with `#lost` without corrupting the host process) and is not intended for direct user invocation.
 
 ### The 3-Binary `zedpl` Suite
 
@@ -723,14 +723,15 @@ Run the stdio Model Context Protocol (`2024-11-05`) server exposing **20** compi
 
 ```text
 zedc mcp [--once] [--root <DIR>]
-zedc mcp install [--dry-run] [--root <DIR>] [--binary <PATH>] [--json]
+zedc mcp install [--dry-run] [--uninstall] [--root <DIR>] [--binary <PATH>] [--json]
 ```
 
 | Switch | Values / Default | Description |
 | --- | --- | --- |
 | `--once` | flag | Exit cleanly after processing a single JSON-RPC request. |
 | `--root <DIR>` | directory path | Optional workspace root directory. |
-| `install` | subcommand | Scan standard OS-specific config directories (Linux, macOS, Windows; implemented in `zed/selfhost/zedc_full/mcp_install.zed`) for **12** AI coding agent harnesses (**Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**, **Google Antigravity**, **Cursor**, **Windsurf**, **Claude Desktop**, **VS Code / GitHub Copilot**, **Zed Editor**, **OpenCode**, **Cline**, **Roo Code**), idempotently upsert the `zed` MCP server entry into JSON or Codex TOML configs without clobbering existing settings, print every detected harness directory updated, and prompt you to restart your agent harnesses. |
+| `install` | subcommand | Scan standard OS-specific config directories (Linux, macOS, Windows; implemented in `zed/selfhost/zedc_full/mcp_install.zed`) for up to **46** AI coding agent harnesses (including **Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**, **Google Antigravity**, **Cursor**, **Windsurf**, **Claude Desktop**, **VS Code / GitHub Copilot**, **Zed Editor**, **OpenCode**, **Cline**, **Roo Code**, **Devin**, **Trae**, **LM Studio**, and more), idempotently upsert the `zed` MCP server entry into JSON/JSONC, YAML, or TOML configs without clobbering existing settings, print every detected harness directory updated, and prompt you to restart your agent harnesses. |
+| `install --uninstall` (alias `--remove`) | flag | Cleanly remove the `zed` MCP server entry from detected/selected agent harness configs. |
 | `install --dry-run` | flag | Preview detected agent harness directories and planned config changes without writing files. |
 | `install --binary <PATH>` | command/path | Override the `zedc` binary path written into harness configs (defaults to `zedc` when on `PATH`). |
 | `install --json` | flag | Emit deterministic JSON summary (`zedc.mcp_install.v1`). |

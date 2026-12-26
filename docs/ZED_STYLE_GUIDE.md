@@ -4,7 +4,7 @@
 > across Zed **packages** (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`,
 > `<= 500` LOC/file, `<= 80` LOC/fn). Served as MCP resource `zed://docs/style-guide` and
 > prompt `zed-style-guide` by `zedc mcp` (3-binary `zedpl` suite: `zedc`, `zedi` "Jedi",
-> `zedsh`; auto-configured across 12 AI coding agent harnesses via `zedc mcp install`).
+> `zedsh`; auto-configured across 46 AI coding agent harnesses via `zedc mcp install`).
 > **Companion References:** Normative PEG grammar (`zed://grammar/full`,
 > [`zed/grammar/`](../zed/grammar/)), full CLI switches (`zed://docs/cli-reference`,
 > [`docs/CLI_REFERENCE.md`](./CLI_REFERENCE.md)), tooling sync (`zed://docs/tooling-sync`),
@@ -353,6 +353,11 @@ main() -&gt; <b>int</b> {
 2. **Exact numerics & dimensional units:** Use `div`/`mod` for Euclidean integers, `/` for
    `f64`/`Rat`, `f64[finite]` to ban NaN/Inf at boundaries, and `with units("...")` so unit
    mismatches fail at compile time with zero runtime overhead.
+3. **Shaped 2D arrays, unified `quat`/`oct`, `parse_pos_int`, & chunked-50 matrix-chain DP:**
+   Use shaped multi-dimensional array syntax (`[int; n, m]` / `[f64; 2, 3]`), unified prelude
+   constructors `quat(...)` / `oct(...)` (`zed/prelude/algebras.zed`), stdlib `parse_pos_int`
+   (`zed/lib/text/parse_num.zed`) instead of ad-hoc ASCII loops, and `zed/lib/linalg/matrix_chain_dp.zed`
+   for exact $O(n^3)$ (up to 50 matrices) + $O(n)$ chunked-50 hierarchical matrix-chain DP.
 
 <pre><code>ESCAPE_CP = <b>IntervalSet</b>([0..&lt;32, 34, 92, 127]);
 
@@ -415,4 +420,4 @@ workspace for legacy anti-patterns in seconds. Patterns use conflict-free braced
 | Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
 | Shell pipe `with prop: val` | ``'`${cmd}`[${args}] with ${prop:with_opt}: ${val}'`` *(braced `${...}` eliminates `:` conflict)* |
 
-> **Fast Pure-Zed Compilation, RP-DAG LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for fast zero-LLVM/zero-Xcode native compilation across all 7 targets, and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an RP-DAG incremental file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 12 AI coding agent harnesses on Linux, macOS, and Windows.
+> **Fast Pure-Zed Compilation, RP-DAG LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for fast zero-LLVM/zero-Xcode native compilation across all 7 targets, and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an RP-DAG incremental file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 46 AI coding agent harnesses on Linux, macOS, and Windows.

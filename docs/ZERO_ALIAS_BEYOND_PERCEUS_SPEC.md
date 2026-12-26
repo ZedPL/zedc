@@ -1,7 +1,7 @@
 # Zero-Aliasing & Algebraic Beyond-Perceus Compiler Optimization Specification
 
 **Status:** Normative Compiler-Engineering Specification (`ZedPL/zedc`, pure-Zed self-hosted compiler)
-**Scope:** Catalog of compiler optimizations, static invariants, tiny-TCB verification gates, and zero-trust Lean 4.36.0 soundness theorems unlocked beyond Koka and Lean 4 Perceus by Zed's impossibility of value aliasing and its algebraic/category-theoretic core.
+**Scope:** Catalog of compiler optimizations, static invariants, tiny-TCB verification gates, and zero-trust Lean 4 soundness theorems unlocked beyond Koka and Lean 4 Perceus by Zed's impossibility of value aliasing and its algebraic/category-theoretic core.
 **Normative Cross-References:** [design/05-compilation-and-runtime/01-zir-and-memory.md](../design/05-compilation-and-runtime/01-zir-and-memory.md), [design/05-compilation-and-runtime/03-optimization-and-certs.md](../design/05-compilation-and-runtime/03-optimization-and-certs.md), [design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md](../design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md), [design/05-compilation-and-runtime/10-unified-memory-plan.md](../design/05-compilation-and-runtime/10-unified-memory-plan.md).
 
 ---
@@ -20,7 +20,7 @@ Classical Perceus (Koka, Lean 4 FBIP) solves garbage-free functional memory mana
 2. **Axiom Z2 — Algebraic & Category-Theoretic Core:**
    - ZIR (`zed/selfhost/zir/`) is a Regionalized Value-State Dependence Graph (RVSDG) with explicit structured regions (`Theta`, `Gamma`, `ElseHandle`, `ParFork`) and $\alpha$-invariant BLAKE3 content addressing.
    - Collections, loops, and distributed operators carry verifiable algebraic witnesses: injective key maps, homomorphic reducers, idempotent sets, bounded join-semilattices with finite-height ascending-chain-condition (ACC) ranks, and typed Low-ZIR representations.
-   - Every optimization lowering is **strictly fail-closed** behind an independent tiny-TCB certificate checker (`zed/selfhost/verify/`, `zed/backend/mop_verify/`) and zero-trust Lean 4.36.0 proofs (`lean --trust=0 -DwarningAsError=true`) containing explicit negative-control counterexample theorems.
+   - Every optimization lowering is **strictly fail-closed** behind an independent tiny-TCB certificate checker (`zed/selfhost/verify/`, `zed/backend/mop_verify/`) and zero-trust Lean 4 proofs (`lean --trust=0 -DwarningAsError=true`) containing explicit negative-control counterexample theorems.
 
 ### 1.1 Comparative Taxonomy: Koka vs. Lean 4 Perceus vs. ZedPL Beyond-Perceus
 
@@ -210,11 +210,11 @@ Every compiled unit passes through a strictly fail-closed multi-stage verificati
 2. **`@fuel(n)` Determinism:** State-machine `EarlyStop` fusion (`M4`/`M6`) and speculative parallelization **MUST NOT** alter exact `@fuel` step accounting.
 3. **4-Way Differential & Poisoned-Heap Parity:** Every optimization pass is gated on bit-identical parity across `zed-kernel == Pre-UMP JIT == Post-UMP JIT == stripped AOT ELF (< 1 MB)` with `live_objects() == 0` and `unique_poison_trips() == 0` under `ZED_RT_ASSERT_UNIQUE=1`.
 
-### 7.4 Zero-Trust Lean 4.36.0 Master Verification Matrix
+### 7.4 Zero-Trust Lean 4 Master Verification Matrix
 
 All proofs below check under `lean --trust=0 -DwarningAsError=true` with `Init`-only imports, zero `sorry`/`admit`/custom axioms, and constructive negative-control counterexample theorems (`¬ ...`):
 
-| Optimization Pillar | Live Compiler Pass(es) | Lean 4.36.0 Proof Module (`verify/lean/`) | Key Positive Theorem(s) | Fail-Closed Negative Control(s) |
+| Optimization Pillar | Live Compiler Pass(es) | Lean 4 Proof Module (`verify/lean/`) | Key Positive Theorem(s) | Fail-Closed Negative Control(s) |
 |---|---|---|---|---|
 | **Static `UNIQ=1` & Headerless `Card == 1`** | `opt/rc_specialize/card1_elision.zed`, `codegen/ssa_ump_elide.zed`, `stage1_driver/ir_opt_arr_uniq.zed` | `PerceusNoAliasStaticReuseSound.lean`, `BeyondPerceusSound.lean`, `ArrUniqCowElideSound.lean` | `noMutablePlaceAlias_iff_rc_eq_one`, `elideRcChecks_preserves_semantics`, `card1_header_elision_sound` | `neg_ctrl_staticDirect_after_dup_corrupts_alias`, `neg_ctrl_demote_dynamic_to_unique_unsound`, `neg_card1_escaping_alias_uaf` |
 | **FIP `@inPlace` & Cross-Type Reuse** | `opt/rc_specialize/{inplace_contract,size_class_reuse}.zed`, `stage1_driver/ir_opt_{fip_reuse,field_steal}.zed` | `ZeroAliasPerceusFipReuseSound.lean`, `InPlaceContractFipSound.lean`, `FieldStealFipReuseSound.lean` | `singleOriginDag_acyclic`, `cross_type_size_class_reuse_sound`, `inplace_contract_sound` | `neg_reuse_shared_slot_corrupts_alias`, `neg_reuse_unscrubbed_cryptosafe_leaks_secret` |
