@@ -1,0 +1,486 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 Kintex-7 DDR3 MIG PHY write-leveling (`PHASER_OUT`) and read-DQS
+//! (`IDELAYE2`) delay tap calibration controller state machine, periodic VT-drift recentering, closed-loop
+//! physical channel simulation, and JEDEC/MIG timing verification (`zed/lib/fpga/kintex7_ddr3_mig_cal.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_ddr3_mig_cal_helpers.{
+    MIG_IDELAY_MAX_TAP,
+    MIG_IDELAY_TAPS,
+    MIG_PO_COARSE_MAX,
+    MIG_PO_FINE_MAX,
+    MIG_TMOD_CYCLES,
+    MIG_TWLMRD_CYCLES,
+    MigCalConfig,
+    MigCalErr,
+    MigCalState,
+    MigCalStepOut,
+    MigLaneCal,
+    MigPhyCmd,
+    MigPhyInput,
+    MigPhyPlant,
+    MigTimingReport,
+    mig_default_timing_report,
+    mig_empty_lanes,
+    mig_find_widest_window,
+    mig_idelay_ps,
+    mig_idle_cmd,
+    mig_plant_sample_rd,
+    mig_plant_sample_wl,
+    mig_po_delay_ps,
+    mig_set_lane,
+    mig_validate_config,
+    mig_validate_plant,
+    mig_verify_timing,
+};
+
+/// Constructs a clean reset `MigCalState` for an already-validated configuration.
+local state_zero(cfg: MigCalConfig) -> MigCalState = MigCalState(
+    cfg:,
+    phase: #idle,
+    has_err: false,
+    last_err: #none,
+    cycle: 0,
+    wait_cnt: 0,
+    lock_cnt: 0,
+    lane_idx: 0,
+    po_coarse: 0,
+    po_fine: 0,
+    wl_zero_streak: 0,
+    wl_saw_zero: false,
+    rd_tap: 0,
+    rd_cur_start: 0,
+    rd_cur_len: 0,
+    rd_best_start: 0,
+    rd_best_len: 0,
+    sample_idx: 0,
+    sample_ones: 0,
+    lanes: mig_empty_lanes(cfg.num_lanes),
+    timing: mig_default_timing_report(),
+);
+
+/// Initializes a reset-state `MigCalState` after validating `cfg`.
+mig_cal_init(cfg: MigCalConfig) -> MigCalState | MigCalErr = match mig_validate_config(cfg) {
+    (e is MigCalErr) -> e,
+    _ -> state_zero(cfg),
+};
+
+/// Synchronously resets an existing `MigCalState` while preserving its validated configuration.
+mig_cal_reset(st: MigCalState) -> MigCalState = state_zero(st.cfg);
+
+/// Verifies calibrated multi-lane MIG PHY timing against JEDEC `tDQSS` and read-eye margin budgets.
+mig_cal_verify_timing(
+    cfg: MigCalConfig,
+    lanes: [MigLaneCal],
+    ck_skews_ps: [int],
+) -> MigTimingReport = mig_verify_timing(cfg, lanes, ck_skews_ps);
+
+/// Transitions the FSM into `#fault` with `err`, recording the cycle increment.
+local fail_state(st: MigCalState, err: MigCalErr) -> MigCalStepOut {
+    ns = st with { phase = #fault, has_err = true, last_err = err, cycle = st.cycle + 1 };
+    MigCalStepOut(state: ns, cmd: mig_idle_cmd(st.lane_idx, false, true))
+}
+
+/// Advances `#idle` phase: starts calibration on `inp.start`.
+local step_idle(st: MigCalState, inp: MigPhyInput) -> MigCalStepOut {
+    next_p = if inp.start { #waitLock } else { #idle };
+    ns = st with { phase = next_p, cycle = st.cycle + 1, wait_cnt = 0, lock_cnt = 0 };
+    MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+}
+
+/// Advances `#waitLock` phase: verifies `mmcm_locked && idelayctrl_rdy` stability before `#wlEnter`.
+local step_wait_lock(st: MigCalState, inp: MigPhyInput) -> MigCalStepOut {
+    both_ok = inp.mmcm_locked && inp.idelayctrl_rdy;
+    next_lock = if both_ok { st.lock_cnt + 1 } else { 0 };
+    next_wait = st.wait_cnt + 1;
+    if next_lock >= st.cfg.lock_hold_cycles {
+        ns = st with {
+            phase = #wlEnter,
+            cycle = st.cycle + 1,
+            wait_cnt = 0,
+            lock_cnt = next_lock,
+            lane_idx = 0,
+        };
+        cmd = mig_idle_cmd(0, false, false) with { mr1_wl_en = true };
+        MigCalStepOut(state: ns, cmd:)
+    } else if next_wait >= st.cfg.lock_timeout_cycles { fail_state(st, #lockTimeout) } else {
+        ns = st with { cycle = st.cycle + 1, wait_cnt = next_wait, lock_cnt = next_lock };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+    }
+}
+
+/// Advances `#wlEnter` phase: waits `tWLMRD` cycles after asserting DDR3 MR1[7]=1.
+local step_wl_enter(st: MigCalState) -> MigCalStepOut {
+    nw = st.wait_cnt + 1;
+    if nw >= MIG_TWLMRD_CYCLES {
+        ns = st with {
+            phase = #wlSweep,
+            cycle = st.cycle + 1,
+            wait_cnt = 0,
+            lane_idx = 0,
+            po_coarse = 0,
+            po_fine = 0,
+            wl_zero_streak = 0,
+            wl_saw_zero = false,
+            sample_idx = 0,
+            sample_ones = 0,
+        };
+        cmd = MigPhyCmd(
+            mr1_wl_en: true,
+            mr3_mpr_en: false,
+            dqs_pulse: true,
+            mpr_read_req: false,
+            active_lane: 0,
+            po_coarse_tap: 0,
+            po_fine_tap: 0,
+            rd_idelay_tap: 0,
+            calib_done: false,
+            calib_fault: false,
+        );
+        MigCalStepOut(state: ns, cmd:)
+    } else {
+        ns = st with { cycle = st.cycle + 1, wait_cnt = nw };
+        cmd = mig_idle_cmd(0, false, false) with { mr1_wl_en = true };
+        MigCalStepOut(state: ns, cmd:)
+    }
+}
+
+/// Commits locked write-leveling `(po_coarse, po_fine)` taps for `st.lane_idx` and advances lane/phase.
+local commit_wl_lane(st: MigCalState) -> MigCalStepOut {
+    d_ps = mig_po_delay_ps(st.cfg.t_ck_ps, st.po_coarse, st.po_fine);
+    ln_new = st.lanes[st.lane_idx] with {
+        wl_done = true,
+        wl_coarse_tap = st.po_coarse,
+        wl_fine_tap = st.po_fine,
+        wl_delay_ps = d_ps,
+    };
+    lanes1 = mig_set_lane(st.lanes, st.lane_idx, ln_new);
+    next_l = st.lane_idx + 1;
+    if next_l >= st.cfg.num_lanes {
+        ns = st with {
+            phase = #wlExit,
+            cycle = st.cycle + 1,
+            wait_cnt = 0,
+            lane_idx = 0,
+            sample_idx = 0,
+            sample_ones = 0,
+            lanes = lanes1,
+        };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+    } else {
+        ns = st with {
+            cycle = st.cycle + 1,
+            lane_idx = next_l,
+            po_coarse = 0,
+            po_fine = 0,
+            wl_zero_streak = 0,
+            wl_saw_zero = false,
+            sample_idx = 0,
+            sample_ones = 0,
+            lanes = lanes1,
+        };
+        cmd = mig_idle_cmd(next_l, false, false) with { mr1_wl_en = true, dqs_pulse = true };
+        MigCalStepOut(state: ns, cmd:)
+    }
+}
+
+/// Advances `#wlSweep` phase: sweeps `PHASER_OUT` coarse+fine taps per lane to detect clean `0 -> 1` edge.
+local step_wl_sweep(st: MigCalState, inp: MigPhyInput) -> MigCalStepOut {
+    ones = st.sample_ones + if inp.wl_dq_sample { 1 } else { 0 };
+    sidx = st.sample_idx + 1;
+    if sidx < st.cfg.samples_per_tap {
+        ns = st with { cycle = st.cycle + 1, sample_idx = sidx, sample_ones = ones };
+        cmd = mig_idle_cmd(st.lane_idx, false, false) with {
+            mr1_wl_en = true,
+            dqs_pulse = true,
+            po_coarse_tap = st.po_coarse,
+            po_fine_tap = st.po_fine,
+        };
+        MigCalStepOut(state: ns, cmd:)
+    } else {
+        dq_hi = ones * 2 >= st.cfg.samples_per_tap;
+        if dq_hi && st.wl_saw_zero { commit_wl_lane(st) } else {
+            z_streak = if !dq_hi { st.wl_zero_streak + 1 } else { 0 };
+            saw_z = st.wl_saw_zero || z_streak >= st.cfg.wl_stable_zeros;
+            (nc, nf) = if st.po_fine < MIG_PO_FINE_MAX { (st.po_coarse, st.po_fine + 1) } else {
+                (st.po_coarse + 1, 0)
+            };
+            if nc > MIG_PO_COARSE_MAX { fail_state(st, #wlNoEdge) } else {
+                ns = st with {
+                    cycle = st.cycle + 1,
+                    po_coarse = nc,
+                    po_fine = nf,
+                    wl_zero_streak = z_streak,
+                    wl_saw_zero = saw_z,
+                    sample_idx = 0,
+                    sample_ones = 0,
+                };
+                cmd = mig_idle_cmd(st.lane_idx, false, false) with {
+                    mr1_wl_en = true,
+                    dqs_pulse = true,
+                    po_coarse_tap = nc,
+                    po_fine_tap = nf,
+                };
+                MigCalStepOut(state: ns, cmd:)
+            }
+        }
+    }
+}
+
+/// Advances `#wlExit` phase: waits `tMOD` cycles after clearing MR1[7]=0 before entering MPR read mode.
+local step_wl_exit(st: MigCalState) -> MigCalStepOut {
+    nw = st.wait_cnt + 1;
+    if nw >= MIG_TMOD_CYCLES {
+        ns = st with { phase = #rdMprEnter, cycle = st.cycle + 1, wait_cnt = 0 };
+        cmd = mig_idle_cmd(0, false, false) with { mr3_mpr_en = true };
+        MigCalStepOut(state: ns, cmd:)
+    } else {
+        ns = st with { cycle = st.cycle + 1, wait_cnt = nw };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+    }
+}
+
+/// Advances `#rdMprEnter` phase: waits `tMOD` cycles after setting DDR3 MR3[2]=1 before MPR read sweep.
+local step_rd_mpr_enter(st: MigCalState) -> MigCalStepOut {
+    nw = st.wait_cnt + 1;
+    if nw >= MIG_TMOD_CYCLES {
+        ns = st with {
+            phase = #rdDqsSweep,
+            cycle = st.cycle + 1,
+            wait_cnt = 0,
+            lane_idx = 0,
+            rd_tap = 0,
+            rd_cur_start = 0,
+            rd_cur_len = 0,
+            rd_best_start = 0,
+            rd_best_len = 0,
+            sample_idx = 0,
+            sample_ones = 0,
+        };
+        cmd = mig_idle_cmd(0, false, false) with { mr3_mpr_en = true, mpr_read_req = true };
+        MigCalStepOut(state: ns, cmd:)
+    } else {
+        ns = st with { cycle = st.cycle + 1, wait_cnt = nw };
+        cmd = mig_idle_cmd(0, false, false) with { mr3_mpr_en = true };
+        MigCalStepOut(state: ns, cmd:)
+    }
+}
+
+/// Commits the widest read-DQS `IDELAYE2` passing window for `st.lane_idx` or faults if invalid.
+local finish_rd_lane(st: MigCalState, best_s: int, best_l: int) -> MigCalStepOut {
+    if best_l <= 0 { fail_state(st, #rdNoEye) } else if best_l * st.cfg.idelay_tap_ps < st.cfg.min_rd_eye_ps {
+        fail_state(st, #rdEyeTooNarrow)
+    } else {
+        win_l = best_s;
+        win_r = best_s + best_l - 1;
+        center = (win_l + win_r) div 2;
+        ln_new = st.lanes[st.lane_idx] with {
+            rd_done = true,
+            rd_idelay_tap = center,
+            rd_win_left = win_l,
+            rd_win_right = win_r,
+            rd_win_width = best_l,
+            rd_margin_left = center - win_l,
+            rd_margin_right = win_r - center,
+            rd_delay_ps = mig_idelay_ps(center, st.cfg.idelay_tap_ps),
+        };
+        lanes1 = mig_set_lane(st.lanes, st.lane_idx, ln_new);
+        next_l = st.lane_idx + 1;
+        if next_l >= st.cfg.num_lanes {
+            ns = st with {
+                phase = #rdMprExit,
+                cycle = st.cycle + 1,
+                wait_cnt = 0,
+                lane_idx = 0,
+                sample_idx = 0,
+                sample_ones = 0,
+                lanes = lanes1,
+            };
+            MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+        } else {
+            ns = st with {
+                cycle = st.cycle + 1,
+                lane_idx = next_l,
+                rd_tap = 0,
+                rd_cur_start = 0,
+                rd_cur_len = 0,
+                rd_best_start = 0,
+                rd_best_len = 0,
+                sample_idx = 0,
+                sample_ones = 0,
+                lanes = lanes1,
+            };
+            cmd = mig_idle_cmd(next_l, false, false) with { mr3_mpr_en = true, mpr_read_req = true };
+            MigCalStepOut(state: ns, cmd:)
+        }
+    }
+}
+
+/// Advances `#rdDqsSweep` phase: sweeps `IDELAYE2` taps `0..31` per lane to center the widest MPR eye.
+local step_rd_dqs_sweep(st: MigCalState, inp: MigPhyInput) -> MigCalStepOut {
+    ones = st.sample_ones + if inp.rd_mpr_match { 1 } else { 0 };
+    sidx = st.sample_idx + 1;
+    if sidx < st.cfg.samples_per_tap {
+        ns = st with { cycle = st.cycle + 1, sample_idx = sidx, sample_ones = ones };
+        cmd = mig_idle_cmd(st.lane_idx, false, false) with {
+            mr3_mpr_en = true,
+            mpr_read_req = true,
+            rd_idelay_tap = st.rd_tap,
+        };
+        MigCalStepOut(state: ns, cmd:)
+    } else {
+        pass = ones == st.cfg.samples_per_tap;
+        (cs, cl, bs, bl) = if pass {
+            s0 = if st.rd_cur_len == 0 { st.rd_tap } else { st.rd_cur_start };
+            l0 = st.rd_cur_len + 1;
+            if l0 > st.rd_best_len { (s0, l0, s0, l0) } else { (s0, l0, st.rd_best_start, st.rd_best_len) }
+        } else { (0, 0, st.rd_best_start, st.rd_best_len) };
+        if st.rd_tap >= MIG_IDELAY_MAX_TAP { finish_rd_lane(st, bs, bl) } else {
+            nt = st.rd_tap + 1;
+            ns = st with {
+                cycle = st.cycle + 1,
+                rd_tap = nt,
+                rd_cur_start = cs,
+                rd_cur_len = cl,
+                rd_best_start = bs,
+                rd_best_len = bl,
+                sample_idx = 0,
+                sample_ones = 0,
+            };
+            cmd = mig_idle_cmd(st.lane_idx, false, false) with {
+                mr3_mpr_en = true,
+                mpr_read_req = true,
+                rd_idelay_tap = nt,
+            };
+            MigCalStepOut(state: ns, cmd:)
+        }
+    }
+}
+
+/// Advances `#rdMprExit` phase: waits `tMOD` cycles after clearing MR3[2]=0 before timing verification.
+local step_rd_mpr_exit(st: MigCalState) -> MigCalStepOut {
+    nw = st.wait_cnt + 1;
+    if nw >= MIG_TMOD_CYCLES {
+        ns = st with { phase = #timingVerify, cycle = st.cycle + 1, wait_cnt = 0 };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+    } else {
+        ns = st with { cycle = st.cycle + 1, wait_cnt = nw };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, false, false))
+    }
+}
+
+/// Advances `#timingVerify` phase: verifies tap bounds, read eye setup/hold margins, and fly-by spread.
+local step_timing_verify(st: MigCalState) -> MigCalStepOut {
+    empty_skews: [int] = [];
+    rep = mig_verify_timing(st.cfg, st.lanes, empty_skews);
+    if rep.ok {
+        ns = st with { phase = #done, cycle = st.cycle + 1, timing = rep };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(0, true, false))
+    } else {
+        ns = st with {
+            phase = #fault,
+            has_err = true,
+            last_err = #timingFailed,
+            cycle = st.cycle + 1,
+            timing = rep,
+        };
+        MigCalStepOut(state: ns, cmd: mig_idle_cmd(rep.failing_lane, false, true))
+    }
+}
+
+/// Advances the Kintex-7 DDR3 MIG PHY calibration controller FSM by one clock cycle.
+mig_cal_step(st: MigCalState, inp: MigPhyInput) -> MigCalStepOut = match st.phase {
+    #idle -> step_idle(st, inp),
+    #waitLock -> step_wait_lock(st, inp),
+    #wlEnter -> step_wl_enter(st),
+    #wlSweep -> step_wl_sweep(st, inp),
+    #wlExit -> step_wl_exit(st),
+    #rdMprEnter -> step_rd_mpr_enter(st),
+    #rdDqsSweep -> step_rd_dqs_sweep(st, inp),
+    #rdMprExit -> step_rd_mpr_exit(st),
+    #timingVerify -> step_timing_verify(st),
+    #done -> MigCalStepOut(state: st with { cycle = st.cycle + 1 }, cmd: mig_idle_cmd(0, true, false)),
+    #fault -> MigCalStepOut(
+        state: st with { cycle = st.cycle + 1 },
+        cmd: mig_idle_cmd(st.lane_idx, false, true),
+    ),
+};
+
+/// Runs closed-loop write-leveling + read-DQS calibration against `plant` and attaches full timing verify.
+mig_cal_run_closed_loop(cfg: MigCalConfig, plant: MigPhyPlant, max_cycles: int) -> MigCalState | MigCalErr {
+    if max_cycles < 1 { #stepBudgetExceeded } else {
+        match mig_validate_config(cfg) {
+            (e is MigCalErr) -> e,
+            _ -> match mig_validate_plant(cfg, plant) {
+                (pe is MigCalErr) -> pe,
+                _ -> {
+                    sim = loop i {
+                        initial .st = state_zero(cfg);
+                        while i < max_cycles && st.phase != #done && st.phase != #fault;
+                        locked = plant.lock_delay_cycles >= 0 && st.cycle >= plant.lock_delay_cycles;
+                        wl_bit = if st.phase == #wlSweep {
+                            mig_plant_sample_wl(plant, st.lane_idx, st.po_coarse, st.po_fine, st.sample_idx)
+                        } else { false };
+                        rd_ok = if st.phase == #rdDqsSweep {
+                            mig_plant_sample_rd(
+                                plant,
+                                st.lane_idx,
+                                st.rd_tap,
+                                cfg.idelay_tap_ps,
+                                st.sample_idx,
+                            )
+                        } else { false };
+                        inp = MigPhyInput(
+                            start: true,
+                            mmcm_locked: locked,
+                            idelayctrl_rdy: locked,
+                            wl_dq_sample: wl_bit,
+                            rd_mpr_match: rd_ok,
+                        );
+                        st' = mig_cal_step(st, inp).state;
+                    };
+                    if sim.st.phase == #done {
+                        rep = mig_verify_timing(cfg, sim.st.lanes, plant.ck_to_dqs_skew_ps);
+                        if rep.ok { sim.st with { timing = rep } } else {
+                            sim.st with {
+                                phase = #fault,
+                                has_err = true,
+                                last_err = #timingFailed,
+                                timing = rep,
+                            }
+                        }
+                    } else if sim.st.phase == #fault { sim.st } else { #stepBudgetExceeded }
+                },
+            },
+        }
+    }
+}
+
+/// Performs periodic VT-tracking read-DQS recentering on `lane_idx` from a fresh 32-tap `pass_mask`.
+mig_cal_recenter_lane(st: MigCalState, lane_idx: int, pass_mask: [bool]) -> MigCalState | MigCalErr {
+    if st.phase != #done { #notCalibrated } else if lane_idx < 0
+        || lane_idx >= st.cfg.num_lanes
+        || pass_mask.len != MIG_IDELAY_TAPS { #invalidLaneIdx } else {
+        (best_s, best_l) = mig_find_widest_window(pass_mask);
+        if best_l <= 0 { #rdNoEye } else if best_l * st.cfg.idelay_tap_ps < st.cfg.min_rd_eye_ps {
+            #rdEyeTooNarrow
+        } else {
+            win_l = best_s;
+            win_r = best_s + best_l - 1;
+            center = (win_l + win_r) div 2;
+            ln_new = st.lanes[lane_idx] with {
+                rd_idelay_tap = center,
+                rd_win_left = win_l,
+                rd_win_right = win_r,
+                rd_win_width = best_l,
+                rd_margin_left = center - win_l,
+                rd_margin_right = win_r - center,
+                rd_delay_ps = mig_idelay_ps(center, st.cfg.idelay_tap_ps),
+            };
+            lanes1 = mig_set_lane(st.lanes, lane_idx, ln_new);
+            empty_skews: [int] = [];
+            rep = mig_verify_timing(st.cfg, lanes1, empty_skews);
+            if rep.ok { st with { lanes = lanes1, timing = rep } } else { #timingFailed }
+        }
+    }
+}
