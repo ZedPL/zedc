@@ -13,7 +13,7 @@
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
-#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--manifest-out <path>]
+#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
 set -euo pipefail
 
@@ -602,11 +602,11 @@ verify_stage1_commit_output() {
 }
 
 infer_expected_ver_from_bin_dir() {
-  local bin_dir="$1"
+  local bin_dir="${1%/}"
   local parent_name tag_cand
   parent_name="$(basename "$(dirname "$bin_dir")")"
   case "$parent_name" in
-    zedpl-v*-*-*)
+    zedpl-v*-*-*|zedpl-[0-9]*-*-*)
       tag_cand="${parent_name#zedpl-}"
       tag_cand="${tag_cand%-*-*}"
       if [ -n "$tag_cand" ] && printf '%s' "${tag_cand#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
@@ -614,6 +614,40 @@ infer_expected_ver_from_bin_dir() {
       fi
       ;;
   esac
+}
+
+infer_target_from_bin_dir() {
+  local bin_dir="${1%/}"
+  local runner_cmd="${2:-}"
+  local parent_name
+  if [ -n "$runner_cmd" ]; then
+    case "$runner_cmd" in
+      *qemu-riscv64*) printf 'riscv64-linux\n'; return 0 ;;
+    esac
+  fi
+  parent_name="$(basename "$(dirname "$bin_dir")")"
+  case "$parent_name" in
+    *-x86_64-linux) printf 'x86_64-linux\n' ;;
+    *-aarch64-linux) printf 'aarch64-linux\n' ;;
+    *-riscv64-linux) printf 'riscv64-linux\n' ;;
+    *-x86_64-macos) printf 'x86_64-macos\n' ;;
+    *-aarch64-macos) printf 'aarch64-macos\n' ;;
+    *-x86_64-windows) printf 'x86_64-windows\n' ;;
+    *-aarch64-windows) printf 'aarch64-windows\n' ;;
+    *) detect_host_target_id ;;
+  esac
+}
+
+detect_cpu_jobs() {
+  if [ -n "${ZED_TEST_JOBS:-}" ]; then
+    printf '%s\n' "$ZED_TEST_JOBS"
+  elif command -v nproc >/dev/null 2>&1; then
+    nproc
+  elif command -v sysctl >/dev/null 2>&1 && sysctl -n hw.ncpu >/dev/null 2>&1; then
+    sysctl -n hw.ncpu
+  else
+    printf '4\n'
+  fi
 }
 
 stage_versioned_source_tree() {
@@ -930,16 +964,13 @@ collect_curated_smoke_tested_files() {
   ) | LC_ALL=C sort -u
 }
 
-# Emits the deterministic sorted list of discovered check-only files verified during release smoke runs.
-collect_discovered_check_only_files() {
+# Emits the deterministic sorted list of discovered RTG & stdlib regression tests executed
+# via `scripts/check_all_test_suites.sh --run-rtg` (B11: compile+link+run every main() -> int
+# test; print "checked only" for any file without main).
+collect_discovered_rtg_files() {
   local f cnt
   (
     cd "$REPO_ROOT"
-    [ "${#RELEASE_CORE_CHECK_ONLY[@]}" -gt 0 ] || die "Q2: RELEASE_CORE_CHECK_ONLY is empty"
-    for f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
-      [ -f "$f" ] || die "Q1: required core check-only file missing: $f"
-      printf '%s\n' "$f"
-    done
     for spec in \
       "zed/selfhost:*/tests/*_rtg_tests.zed" \
       "zed/backend:*/tests/*_rtg_tests.zed" \
@@ -954,6 +985,20 @@ collect_discovered_check_only_files() {
         cnt=$((cnt + 1))
       done < <(find "$root" -path "$pat" -type f | LC_ALL=C sort)
       [ "$cnt" -gt 0 ] || die "Q2: discovery pattern ${root} (${pat}) matched 0 files"
+    done
+  ) | LC_ALL=C sort -u
+}
+
+# Emits the deterministic sorted list of discovered check-only files verified during release smoke runs
+# (files without standalone runnable test entrypoints: core modules and stdin/MainArgs corpus programs).
+collect_discovered_check_only_files() {
+  local f cnt
+  (
+    cd "$REPO_ROOT"
+    [ "${#RELEASE_CORE_CHECK_ONLY[@]}" -gt 0 ] || die "Q2: RELEASE_CORE_CHECK_ONLY is empty"
+    for f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
+      [ -f "$f" ] || die "Q1: required core check-only file missing: $f"
+      printf '%s\n' "$f"
     done
     [ -d "zed/corpus" ] || die "Q1: required corpus directory missing: zed/corpus"
     cnt=0
@@ -980,11 +1025,31 @@ generate_release_test_manifest() {
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_test_manifest.XXXXXX")"
 
   local smoke_list="$tmp_dir/smoke_tested.txt"
+  local rtg_all="$tmp_dir/rtg_all.txt"
+  local rtg_runnable="$tmp_dir/rtg_runnable.txt"
+  local rtg_nomain="$tmp_dir/rtg_nomain.txt"
+  local rtg_exec="$tmp_dir/rtg_exec.txt"
   local check_raw="$tmp_dir/check_raw.txt"
   local check_only="$tmp_dir/check_only.txt"
   local compile_fail="$tmp_dir/compile_fail.txt"
   collect_curated_smoke_tested_files > "$smoke_list"
-  collect_discovered_check_only_files > "$check_raw"
+  collect_discovered_rtg_files > "$rtg_all"
+  : > "$rtg_runnable"
+  : > "$rtg_nomain"
+  local rf
+  while IFS= read -r rf; do
+    [ -n "$rf" ] || continue
+    if grep -Eq '^main[[:space:]]*\([^)]*\)[[:space:]]*->[[:space:]]*int\b' "$REPO_ROOT/$rf"; then
+      printf '%s\n' "$rf" >> "$rtg_runnable"
+    else
+      printf '%s\n' "$rf" >> "$rtg_nomain"
+    fi
+  done < "$rtg_all"
+  LC_ALL=C comm -23 "$rtg_runnable" "$smoke_list" > "$rtg_exec"
+  {
+    collect_discovered_check_only_files
+    cat "$rtg_nomain"
+  } | LC_ALL=C sort -u > "$check_raw"
   LC_ALL=C comm -23 "$check_raw" "$smoke_list" > "$check_only"
 
   # Verify Q1 direct inclusions are present in the executed curated smoke manifest.
@@ -1006,8 +1071,8 @@ generate_release_test_manifest() {
     } | LC_ALL=C sort -u
   ) > "$compile_fail"
 
-  local pkg root cand_file pkg_smoke pkg_chk pkg_cf pkg_def
-  local tot_disc=0 tot_smoke=0 tot_chk=0 tot_cf=0 tot_def=0
+  local pkg root cand_file pkg_smoke pkg_rtg pkg_chk pkg_cf pkg_def
+  local tot_disc=0 tot_smoke=0 tot_rtg=0 tot_chk=0 tot_cf=0 tot_def=0
   local rows_txt="" rows_json=""
 
   for pkg in tests selfhost backend lib corpus; do
@@ -1032,55 +1097,61 @@ generate_release_test_manifest() {
       esac
     ) > "$cand_file"
 
-    local n_disc n_smoke n_chk n_cf n_def
+    local n_disc n_smoke n_rtg n_chk n_cf n_def
     n_disc="$(wc -l < "$cand_file" | tr -d ' ')"
     [ "$n_disc" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: discovered 0 candidate test files under $root"; }
 
     pkg_smoke="$tmp_dir/smoke_${pkg}.txt"
+    pkg_rtg="$tmp_dir/rtg_${pkg}.txt"
     pkg_chk="$tmp_dir/chk_${pkg}.txt"
     pkg_cf="$tmp_dir/cf_${pkg}.txt"
     pkg_def="$tmp_dir/def_${pkg}.txt"
     LC_ALL=C comm -12 "$cand_file" "$smoke_list" > "$pkg_smoke"
+    LC_ALL=C comm -12 "$cand_file" "$rtg_exec" > "$pkg_rtg"
     LC_ALL=C comm -12 "$cand_file" "$check_only" > "$pkg_chk"
     LC_ALL=C comm -12 "$cand_file" "$compile_fail" > "$pkg_cf"
-    cat "$pkg_smoke" "$pkg_chk" "$pkg_cf" | LC_ALL=C sort -u > "$tmp_dir/covered_${pkg}.txt"
+    cat "$pkg_smoke" "$pkg_rtg" "$pkg_chk" "$pkg_cf" | LC_ALL=C sort -u > "$tmp_dir/covered_${pkg}.txt"
     LC_ALL=C comm -23 "$cand_file" "$tmp_dir/covered_${pkg}.txt" > "$pkg_def"
 
     n_smoke="$(wc -l < "$pkg_smoke" | tr -d ' ')"
+    n_rtg="$(wc -l < "$pkg_rtg" | tr -d ' ')"
     n_chk="$(wc -l < "$pkg_chk" | tr -d ' ')"
     n_cf="$(wc -l < "$pkg_cf" | tr -d ' ')"
     n_def="$(wc -l < "$pkg_def" | tr -d ' ')"
 
     tot_disc=$((tot_disc + n_disc))
     tot_smoke=$((tot_smoke + n_smoke))
+    tot_rtg=$((tot_rtg + n_rtg))
     tot_chk=$((tot_chk + n_chk))
     tot_cf=$((tot_cf + n_cf))
     tot_def=$((tot_def + n_def))
 
-    rows_txt="${rows_txt}$(printf '  %-10s discovered=%-4d smoke_executed=%-4d discovered_checked=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$root" "$n_disc" "$n_smoke" "$n_chk" "$n_cf" "$n_def")"$'\n'
+    rows_txt="${rows_txt}$(printf '  %-10s discovered=%-4d smoke_executed=%-4d rtg_executed=%-4d checked_only=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$root" "$n_disc" "$n_smoke" "$n_rtg" "$n_chk" "$n_cf" "$n_def")"$'\n'
     local jrow
-    jrow="$(printf '{"package":"%s","discovered":%d,"smoke_executed":%d,"discovered_checked":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d}' "$root" "$n_disc" "$n_smoke" "$n_chk" "$n_cf" "$n_def")"
+    jrow="$(printf '{"package":"%s","discovered":%d,"smoke_executed":%d,"rtg_executed":%d,"discovered_checked":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d}' "$root" "$n_disc" "$n_smoke" "$n_rtg" "$n_chk" "$n_cf" "$n_def")"
     if [ -n "$rows_json" ]; then rows_json="${rows_json},${jrow}"; else rows_json="$jrow"; fi
   done
 
   [ "$tot_smoke" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: curated release smoke manifest has 0 executed files"; }
+  [ "$tot_rtg" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: release manifest has 0 runnable RTG/stdlib test files"; }
   [ "$tot_chk" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: release manifest has 0 discovered check-only files"; }
 
-  local smoke_total_all check_only_total_all
+  local smoke_total_all rtg_total_all check_only_total_all
   smoke_total_all="$(wc -l < "$smoke_list" | tr -d ' ')"
+  rtg_total_all="$(wc -l < "$rtg_exec" | tr -d ' ')"
   check_only_total_all="$(wc -l < "$check_only" | tr -d ' ')"
 
   local rendered=""
   if [ "$json_mode" -eq 1 ]; then
     local smoke_json_arr
     smoke_json_arr="$(awk 'BEGIN{printf "["} NR>1{printf ","} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "\"%s\"", $0} END{printf "]"}' "$smoke_list")"
-    rendered="$(printf '{"schema":"zed.release_test_manifest.v1","suite_kind":"curated-release-smoke","full_harness_owner":"scripts/check_all_test_suites.sh","exclusions":[{"category":"compile_fail_fixtures","owner":"diagnostics-suite","reason":"expected-diagnostic compile-fail fixtures under zed/tests/reject and zed/tests/diagnostics"},{"category":"deferred_full_harness","owner":"scripts/check_all_test_suites.sh","reason":"outside curated release smoke subset; executed by full discovery harness"}],"totals":{"discovered_candidates":%d,"smoke_executed":%d,"smoke_executed_unique":%d,"discovered_checked":%d,"discovered_checked_unique":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d},"packages":[%s],"smoke_executed_files":%s}\n' \
-      "$tot_disc" "$tot_smoke" "$smoke_total_all" "$tot_chk" "$check_only_total_all" "$tot_cf" "$tot_def" "$rows_json" "$smoke_json_arr")"
+    rendered="$(printf '{"schema":"zed.release_test_manifest.v1","suite_kind":"curated-release-smoke+rtg-exec","full_harness_owner":"scripts/check_all_test_suites.sh","exclusions":[{"category":"compile_fail_fixtures","owner":"diagnostics-suite","reason":"expected-diagnostic compile-fail fixtures under zed/tests/reject and zed/tests/diagnostics"},{"category":"deferred_full_harness","owner":"scripts/check_all_test_suites.sh","reason":"outside curated release smoke + RTG subset; executed by full discovery harness"}],"totals":{"discovered_candidates":%d,"smoke_executed":%d,"smoke_executed_unique":%d,"rtg_executed":%d,"rtg_executed_unique":%d,"discovered_checked":%d,"discovered_checked_unique":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d},"packages":[%s],"smoke_executed_files":%s}\n' \
+      "$tot_disc" "$tot_smoke" "$smoke_total_all" "$tot_rtg" "$rtg_total_all" "$tot_chk" "$check_only_total_all" "$tot_cf" "$tot_def" "$rows_json" "$smoke_json_arr")"
   else
-    rendered="==> Curated Release Smoke Test Manifest (Q1 discovered-vs-executed accounting)"$'\n'
+    rendered="==> Release Smoke & RTG Test Manifest (Q1/B11 discovered-vs-executed accounting)"$'\n'
     rendered="${rendered}${rows_txt}"
-    rendered="${rendered}$(printf '  TOTAL      discovered=%-4d smoke_executed=%-4d discovered_checked=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$tot_disc" "$tot_smoke" "$tot_chk" "$tot_cf" "$tot_def")"$'\n'
-    rendered="${rendered}  NOTE: Curated release smoke subset (owner for deferred_full_harness: scripts/check_all_test_suites.sh; compile_fail: diagnostics-suite)."
+    rendered="${rendered}$(printf '  TOTAL      discovered=%-4d smoke_executed=%-4d rtg_executed=%-4d checked_only=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$tot_disc" "$tot_smoke" "$tot_rtg" "$tot_chk" "$tot_cf" "$tot_def")"$'\n'
+    rendered="${rendered}  NOTE: rtg_executed runs via scripts/check_all_test_suites.sh --run-rtg (compile+link+run); checked_only covers corpus/no-main files; deferred_full_harness owner: scripts/check_all_test_suites.sh."
   fi
 
   rm -rf "$tmp_dir"
@@ -1106,17 +1177,39 @@ cmd_test_manifest() {
 
 cmd_test_suite() {
   local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
+  local suite_target="" suite_cc="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1
   while [ $# -gt 0 ]; do
     case "$1" in
       --bin-dir) bin_dir="$2"; shift 2 ;;
+      --target) suite_target="$2"; shift 2 ;;
       --runner) runner="$2"; shift 2 ;;
       --ext) ext="$2"; shift 2 ;;
       --tag|--expected-version) expected_tag="$2"; shift 2 ;;
+      --cc) suite_cc="$2"; shift 2 ;;
+      --timeout) suite_timeout="$2"; shift 2 ;;
+      --jobs) suite_jobs="$2"; shift 2 ;;
+      --skip-rtg) run_rtg=0; shift 1 ;;
       --manifest-out) manifest_out="$2"; shift 2 ;;
       *) die "unknown test-suite argument: $1" ;;
     esac
   done
   [ -n "$bin_dir" ] || die "--bin-dir is required"
+  case "$bin_dir" in
+    /*) ;;
+    *)
+      if [ -d "$bin_dir" ]; then
+        bin_dir="$(cd "$bin_dir" && pwd)"
+      elif [ -d "$REPO_ROOT/$bin_dir" ]; then
+        bin_dir="$(cd "$REPO_ROOT/$bin_dir" && pwd)"
+      fi
+      ;;
+  esac
+  if [ -z "$suite_target" ]; then
+    suite_target="$(infer_target_from_bin_dir "$bin_dir" "$runner")"
+  fi
+  if [ -z "$suite_jobs" ]; then
+    suite_jobs="$(detect_cpu_jobs)"
+  fi
 
   local expected_ver=""
   if [ -n "$expected_tag" ]; then
@@ -1132,6 +1225,13 @@ cmd_test_suite() {
   [ -e "$zedi" ] || die "missing zedi multicall link at $zedi"
   [ -e "$zedsh" ] || die "missing zedsh multicall link at $zedsh"
 
+  local timeout_cmd=""
+  if command -v timeout >/dev/null 2>&1; then
+    timeout_cmd="timeout"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    timeout_cmd="gtimeout"
+  fi
+
   run_tool() {
     local tool="$1"
     shift
@@ -1143,13 +1243,28 @@ cmd_test_suite() {
     fi
   }
 
+  run_tool_timeout() {
+    local tool="$1"
+    shift
+    if [ -n "$timeout_cmd" ]; then
+      if [ -n "$runner" ]; then
+        # shellcheck disable=SC2086
+        ZED_S1_VERIFY_LIVE_ZERO=1 "$timeout_cmd" --kill-after=5 "$suite_timeout" $runner "$tool" "$@"
+      else
+        ZED_S1_VERIFY_LIVE_ZERO=1 "$timeout_cmd" --kill-after=5 "$suite_timeout" "$tool" "$@"
+      fi
+    else
+      run_tool "$tool" "$@"
+    fi
+  }
+
   local total_test_invocations=0
 
   run_nonzero_test_file() {
     local suite="$1"
     local test_out rc
     set +e
-    test_out="$(run_tool "$bin" test --no-cache --dot-assign "$suite" 2>&1)"
+    test_out="$(run_tool_timeout "$bin" test --no-cache --dot-assign "$suite" 2>&1)"
     rc=$?
     set -e
     printf '%s\n' "$test_out"
@@ -1165,7 +1280,7 @@ cmd_test_suite() {
     local expected="$2"
     shift 2
     local actual
-    actual="$(run_tool "$@" | tr -d '\r')"
+    actual="$(run_tool_timeout "$@" | tr -d '\r')"
     if ! printf '%s\n' "$actual" | grep -qx -- "$expected" || [ "$actual" != "$expected" ]; then
       die "${label}: expected exact stdout '${expected}', got '${actual}'"
     fi
@@ -1182,30 +1297,13 @@ cmd_test_suite() {
     local suite
     while IFS= read -r suite; do
       [ -n "$suite" ] || continue
-      run_tool "$bin" check --deny-warnings --dot-assign "$suite"
+      run_tool_timeout "$bin" check --deny-warnings --dot-assign "$suite"
       run_nonzero_test_file "$suite"
       count=$((count + 1))
     done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" | LC_ALL=C sort)
     [ "$count" -gt 0 ] || die "Q2 fail-closed: curated smoke suite directory ran 0 files: ${dir} (${pattern})"
     echo "  [smoke-suite] ${dir} (${pattern}): ${count} files checked+tested"
     total_suite_files=$((total_suite_files + count))
-  }
-
-  run_discovered_check_targets() {
-    local label="$1"
-    local root_dir="$2"
-    shift 2
-    [ -d "$root_dir" ] || die "expected discovery suite root is missing: $root_dir"
-    local count=0
-    local target
-    while IFS= read -r target; do
-      [ -n "$target" ] || continue
-      run_tool "$bin" check --deny-warnings --dot-assign "$target"
-      count=$((count + 1))
-    done < <(find "$root_dir" "$@" -type f | LC_ALL=C sort)
-    [ "$count" -gt 0 ] || die "Q2 fail-closed: discovered check loop '${label}' ran 0 files under ${root_dir}"
-    echo "  [discover-check] ${label}: ${count} files checked"
-    total_discovered_files=$((total_discovered_files + count))
   }
 
   cd "$REPO_ROOT"
@@ -1235,18 +1333,19 @@ cmd_test_suite() {
   local core_f
   for core_f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
     [ -f "$core_f" ] || die "expected core check file missing: $core_f"
-    run_tool "$bin" check --deny-warnings --dot-assign "$core_f"
+    run_tool_timeout "$bin" check --deny-warnings --dot-assign "$core_f"
+    echo "  checked only: ${core_f}"
     core_check_only=$((core_check_only + 1))
   done
   [ "$core_check_only" -gt 0 ] || die "Q2 fail-closed: core check-only loop ran 0 files"
   for core_f in "${RELEASE_CORE_CHECK_AND_TEST[@]}"; do
     [ -f "$core_f" ] || die "expected curated smoke test file missing: $core_f"
-    run_tool "$bin" check --deny-warnings --dot-assign "$core_f"
+    run_tool_timeout "$bin" check --deny-warnings --dot-assign "$core_f"
     run_nonzero_test_file "$core_f"
     core_check_and_test=$((core_check_and_test + 1))
   done
   [ "$core_check_and_test" -gt 0 ] || die "Q2 fail-closed: core check+test loop ran 0 files"
-  echo "  [smoke-core] ${core_check_only} check-only + ${core_check_and_test} checked+tested"
+  echo "  [smoke-core] ${core_check_only} checked only + ${core_check_and_test} checked+tested"
 
   echo "==> Running curated release smoke language and selfhost suites..."
   local suite_dir lang_dirs_run=0
@@ -1264,17 +1363,36 @@ cmd_test_suite() {
   done
   [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
 
-  echo "==> Running discovered RTG, stdlib, and corpus check-only suites..."
-  run_discovered_check_targets "selfhost RTG tests" "zed/selfhost" -path '*/tests/*_rtg_tests.zed'
-  run_discovered_check_targets "backend RTG tests" "zed/backend" -path '*/tests/*_rtg_tests.zed'
-  run_discovered_check_targets "stdlib tests (zed/lib)" "zed/lib" -path '*/tests/*_tests.zed'
+  if [ "$run_rtg" -eq 1 ]; then
+    echo "==> Executing discovered RTG & stdlib regression suites via scripts/check_all_test_suites.sh --run-rtg (B11)..."
+    local suite_cc_bin
+    suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
+    local -a rtg_args=(
+      --run-rtg
+      --compiler "$bin"
+      --target "$suite_target"
+      --cc "$suite_cc_bin"
+      --timeout "$suite_timeout"
+      --jobs "$suite_jobs"
+    )
+    if [ -n "$runner" ]; then
+      rtg_args+=(--runner "$runner")
+    fi
+    if [ -n "$ext" ]; then
+      rtg_args+=(--ext "$ext")
+    fi
+    bash "$REPO_ROOT/scripts/check_all_test_suites.sh" "${rtg_args[@]}"
+  else
+    echo "==> Skipping inline --run-rtg (--skip-rtg specified; caller invokes scripts/check_all_test_suites.sh --run-rtg separately)"
+  fi
 
+  echo "==> Checking discovered corpus entrypoints (checked only: stdin/MainArgs programs)..."
   [ -d "zed/corpus" ] || die "expected corpus directory is missing: zed/corpus"
   local corpus_count=0
   local corpus_file
   while IFS= read -r corpus_file; do
     [ -n "$corpus_file" ] || continue
-    run_tool "$bin" check --deny-warnings --dot-assign "$corpus_file"
+    run_tool_timeout "$bin" check --deny-warnings --dot-assign "$corpus_file"
     corpus_count=$((corpus_count + 1))
   done < <(
     {
@@ -1283,14 +1401,14 @@ cmd_test_suite() {
     } | LC_ALL=C sort
   )
   [ "$corpus_count" -gt 0 ] || die "Q2 fail-closed: discovered check loop 'zed/corpus' ran 0 files"
-  echo "  [discover-check] zed/corpus entrypoints: ${corpus_count} files checked"
+  echo "  [discover-check] zed/corpus entrypoints: ${corpus_count} files checked only"
   total_discovered_files=$((total_discovered_files + corpus_count))
 
   [ "$total_suite_files" -gt 0 ] || die "Q2 fail-closed: total curated smoke suite files executed == 0"
   [ "$total_test_invocations" -gt 0 ] || die "Q2 fail-closed: total test invocations executed == 0"
   [ "$total_discovered_files" -gt 0 ] || die "Q2 fail-closed: total discovered check-only files == 0"
 
-  echo "==> Curated release smoke suite passed! (smoke_tested_files=$((total_suite_files + core_check_and_test)), test_invocations=${total_test_invocations}, discovered_checks=${total_discovered_files}, core_check_only=${core_check_only}; full repo harness: scripts/check_all_test_suites.sh)"
+  echo "==> Release test suite passed! (smoke_tested_files=$((total_suite_files + core_check_and_test)), test_invocations=${total_test_invocations}, rtg_executed=${run_rtg}, corpus_checked_only=${total_discovered_files}, core_checked_only=${core_check_only}; full repo harness: scripts/check_all_test_suites.sh)"
 }
 
 cmd_build_wasi() {
@@ -1478,10 +1596,12 @@ cmd_build_stage1() {
 cmd_check_version_sync() {
   local flake_file="$REPO_ROOT/flake.nix"
   local version_file="$VERSION_INFO_ZED"
+  local homebrew_tmpl="$REPO_ROOT/packaging/homebrew/zedpl.rb.tmpl"
   while [ $# -gt 0 ]; do
     case "$1" in
       --flake) flake_file="$2"; shift 2 ;;
       --version-file) version_file="$2"; shift 2 ;;
+      --homebrew-tmpl) homebrew_tmpl="$2"; shift 2 ;;
       *) die "unknown check-version-sync argument: $1" ;;
     esac
   done
@@ -1496,6 +1616,17 @@ cmd_check_version_sync() {
   validate_release_tag "$zed_ver" >/dev/null
   if [ "$flake_ver" != "$zed_ver" ]; then
     die "version mismatch: ${flake_file} has '${flake_ver}' but ${version_file} has '${zed_ver}'"
+  fi
+  if [ -f "$homebrew_tmpl" ]; then
+    if ! grep -Eq '^[[:space:]]*version[[:space:]]+"__VERSION__"[[:space:]]*$' "$homebrew_tmpl"; then
+      die "R5: ${homebrew_tmpl} must derive version from __VERSION__ template placeholder (not a hardcoded version)"
+    fi
+    if ! grep -Fq 'v__VERSION__/zedpl-v__VERSION__-' "$homebrew_tmpl"; then
+      die "R5: ${homebrew_tmpl} release URLs must derive tag from v__VERSION__"
+    fi
+    if grep -Eq '^[[:space:]]*version[[:space:]]+"[0-9]+\.[0-9]+' "$homebrew_tmpl"; then
+      die "R5: ${homebrew_tmpl} must not hardcode a numeric SemVer version"
+    fi
   fi
   echo "VERSION_SYNC_OK (${flake_ver})"
 }

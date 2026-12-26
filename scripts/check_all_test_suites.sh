@@ -16,6 +16,7 @@ MODE_LIST_COUNTS=0
 MODE_MANIFEST=0
 MODE_CHECK_ONLY=0
 MODE_RUN_TESTS=0
+MODE_RUN_RTG=0
 MODE_STRICT_RUN=0
 MODE_CHECK_REACHABILITY=0
 MODE_STRICT_REACHABILITY=0
@@ -28,8 +29,12 @@ MANIFEST_JSON_OUT=""
 REACHABILITY_ALLOWLIST=""
 REACHABILITY_ROOT=""
 EXIT_CODES_DIR=""
+TARGET_ID=""
+RUNNER_CMD=""
+BIN_EXT=""
 CC_BIN="${CC:-}"
 JOBS="${JOBS:-8}"
+CALLER_PWD="$(pwd)"
 declare -a EXPLICIT_FILES=()
 
 TMP_DIR=""
@@ -38,7 +43,10 @@ cleanup() {
     rm -rf -- "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 die() {
   printf 'ERROR: %s\n' "$*" >&2
@@ -76,19 +84,31 @@ Options:
                                    discovered test with main() -> int, requiring exit 0
                                    (reject fixtures verify expected diagnostics; non-main
                                    files are checked and explicitly reported)
-  --strict                         With --run-tests, also run each test with
+  --run-rtg                        Compile (emit-obj), link with current tree's rt_shim.c +
+                                   main_shim.c, and RUN RTG & stdlib regression suites in
+                                   parallel with per-test timeout and strict exit-code 0
+                                   (prints "checked only" for any test without a main entry;
+                                   default suites: selfhost-rtg,backend-rtg,lib-tests)
+  --strict                         With --run-tests / --run-rtg, also run each test with
                                    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1
-  --suite <list>                   Comma-separated filter for --manifest/--check-only/--run-tests:
-                                   all (default), tests, selfhost, backend, lib, corpus
+  --suite <list>                   Comma-separated filter for --manifest/--check-only/
+                                   --run-tests/--run-rtg:
+                                   all (default), tests, selfhost, backend, lib, corpus,
+                                   selfhost-rtg, backend-rtg, lib-tests, lib-rtg, rtg
   --limit <N>                      Cap queued files to N for a bounded smoke subset (explicitly
                                    labeled smoke-subset; remaining files accounted as deferred)
-  --file <path>                    Explicit test file(s) for --manifest/--check-only/--run-tests
-                                   (repeatable)
+  --file <path>                    Explicit test file(s) for --manifest/--check-only/
+                                   --run-tests/--run-rtg (repeatable)
   --compiler <path>                Explicit compiler binary path (REQUIRED for --check-only /
-                                   --run-tests; never defaults to world-writable /tmp paths)
-  --rt-shim <path>                 Optional prebuilt rt_shim.o object path for --run-tests
-  --main-shim <path>               Optional prebuilt main_shim.o object path for --run-tests
-  --timeout <secs>                 Per-file timeout in seconds for check/emit-obj/run (default: 60)
+                                   --run-tests / --run-rtg; never defaults to /tmp/stage2_latest)
+  --target <id>                    Target triple for emit-obj and link flags (e.g. x86_64-linux,
+                                   aarch64-linux, riscv64-linux, x86_64-macos, x86_64-windows)
+  --runner <cmd>                   Optional runner command (e.g. "qemu-riscv64 -L ...") used to
+                                   execute cross-compiled compiler and test binaries
+  --ext <.exe>                     Optional executable extension for Windows targets
+  --rt-shim <path>                 Optional prebuilt rt_shim.o object path for --run-tests/--run-rtg
+  --main-shim <path>               Optional prebuilt main_shim.o object path for --run-tests/--run-rtg
+  --timeout <secs>                 Per-file timeout in seconds for check/emit-obj/link/run (default: 60)
   --cc <path>                      C99 compiler for linking and shim builds (default: gcc/clang/cc)
   --expected-fail-manifest <f>     Optional manifest of "<relpath> <pattern>" expected-fail entries
   --skip-manifest <f>              Optional manifest of "<relpath>|<owner>|<reason>" skipped
@@ -121,9 +141,36 @@ resolve_cc() {
   die "no C99 compiler found (tried gcc, clang, cc)"
 }
 
+resolve_caller_path() {
+  local p="$1"
+  case "$p" in
+    /*) printf '%s\n' "$p" ;;
+    *)
+      if [ -e "$CALLER_PWD/$p" ]; then
+        printf '%s/%s\n' "$CALLER_PWD" "$p"
+      else
+        printf '%s\n' "$p"
+      fi
+      ;;
+  esac
+}
+
+require_timeout_tool() {
+  if [ "$(uname -s)" = "Linux" ]; then
+    command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
+  fi
+}
+
 require_explicit_compiler() {
   local mode="$1"
   [ -n "$COMPILER" ] || die "--compiler <path> is required for ${mode} (refusing to default to /tmp/stage2_latest)"
+  if [ -e "$CALLER_PWD/$COMPILER" ] && [[ "$COMPILER" != /* ]]; then
+    COMPILER="$CALLER_PWD/$COMPILER"
+  elif [ -e "$REPO_ROOT/$COMPILER" ] && [[ "$COMPILER" != /* ]]; then
+    COMPILER="$REPO_ROOT/$COMPILER"
+  elif [[ "$COMPILER" != */* ]] && command -v "$COMPILER" >/dev/null 2>&1; then
+    COMPILER="$(command -v "$COMPILER")"
+  fi
   [ -x "$COMPILER" ] || die "compiler binary not found or not executable: $COMPILER"
 }
 
@@ -209,8 +256,28 @@ discover_suite_files() {
         [ -d "$corpus_root" ] || die "expected corpus root missing: $corpus_root"
         find "$corpus_root" -type f -name '*.zed' | LC_ALL=C sort
         ;;
+      selfhost-rtg)
+        [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
+        find zed/selfhost -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        ;;
+      backend-rtg)
+        [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
+        find zed/backend -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        ;;
+      lib-tests)
+        [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
+        find zed/lib -type f -path '*/tests/*_tests.zed' | LC_ALL=C sort -u
+        ;;
+      lib-rtg)
+        [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
+        find zed/lib -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        ;;
+      rtg)
+        [ -d "zed" ] || die "expected suite root missing: zed"
+        find zed -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        ;;
       *)
-        die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus)"
+        die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus, selfhost-rtg, backend-rtg, lib-tests, lib-rtg, rtg)"
         ;;
     esac
   )
@@ -218,12 +285,14 @@ discover_suite_files() {
 
 collect_target_files() {
   local out_list="$1"
+  local action="${2:-}"
   : > "$out_list"
   if [ "${#EXPLICIT_FILES[@]}" -gt 0 ]; then
-    local ef
+    local ef resolved_ef
     for ef in "${EXPLICIT_FILES[@]}"; do
-      [ -f "$ef" ] || die "explicit --file not found: $ef"
-      printf 'explicit\t%s\n' "$ef" >> "$out_list"
+      resolved_ef="$(resolve_caller_path "$ef")"
+      [ -f "$resolved_ef" ] || die "explicit --file not found: $ef"
+      printf 'explicit\t%s\n' "$resolved_ef" >> "$out_list"
     done
     printf '[discover] explicit files=%d\n' "${#EXPLICIT_FILES[@]}"
     return 0
@@ -231,9 +300,28 @@ collect_target_files() {
 
   local -a suites=()
   if [ "$SUITE_FILTER" = "all" ]; then
-    suites=(tests selfhost backend lib corpus)
+    if [ "$action" = "run_rtg" ]; then
+      suites=(selfhost-rtg backend-rtg lib-tests)
+    else
+      suites=(tests selfhost backend lib corpus)
+    fi
   else
-    IFS=',' read -r -a suites <<< "$SUITE_FILTER"
+    local -a raw_suites=()
+    IFS=',' read -r -a raw_suites <<< "$SUITE_FILTER"
+    local rs
+    for rs in "${raw_suites[@]}"; do
+      [ -n "$rs" ] || continue
+      if [ "$action" = "run_rtg" ]; then
+        case "$rs" in
+          selfhost) suites+=(selfhost-rtg) ;;
+          backend) suites+=(backend-rtg) ;;
+          lib) suites+=(lib-tests) ;;
+          *) suites+=("$rs") ;;
+        esac
+      else
+        suites+=("$rs")
+      fi
+    done
   fi
   [ "${#suites[@]}" -gt 0 ] || die "no suites selected"
 
@@ -362,7 +450,7 @@ run_list_counts() {
   printf 'TOTAL_DISCOVERED_TEST_AND_CORPUS_FILES=%d\n' "$grand_total"
 }
 
-# Unified Python driver for --manifest, --check-only, and --run-tests.
+# Unified Python driver for --manifest, --check-only, --run-tests, and --run-rtg.
 # Guarantees identical discovery classification, fail-closed non-zero counts (Q2),
 # BOM-safe reject-marker parsing, strict skip-manifest owner/reason validation (Q1),
 # smoke-subset --limit accounting, and per-package discovered-vs-executed reporting.
@@ -375,11 +463,12 @@ run_suite_driver() {
   local emit_manifest_flag="$6"
 
   cd "$REPO_ROOT"
+  cleanup
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/check_all_test_suites_${action}.XXXXXX")"
   local file_list="$TMP_DIR/files.tsv"
-  collect_target_files "$file_list"
+  collect_target_files "$file_list" "$action"
 
-  if [ "$action" = "run_tests" ]; then
+  if [ "$action" = "run_tests" ] || [ "$action" = "run_rtg" ]; then
     build_runtime_shims "$cc_bin" "$TMP_DIR"
     rt_obj="${RT_SHIM_OBJ:-$TMP_DIR/rt_shim.o}"
     main_obj="${MAIN_SHIM_OBJ:-$TMP_DIR/main_shim.o}"
@@ -405,12 +494,18 @@ run_suite_driver() {
     "$MODE_STRICT_RUN" \
     "$LIMIT_COUNT" \
     "$emit_manifest_flag" \
-    "$MANIFEST_JSON_OUT" <<'PY'
+    "$MANIFEST_JSON_OUT" \
+    "$TARGET_ID" \
+    "$RUNNER_CMD" \
+    "$BIN_EXT" <<'PY'
 import collections
 import concurrent.futures
 import json
 import os
+import platform
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -432,13 +527,44 @@ import sys
     limit_str,
     emit_manifest_str,
     manifest_json_out,
-) = sys.argv[1:18]
+    target_id,
+    runner_cmd_str,
+    bin_ext,
+) = sys.argv[1:21]
 
 jobs = max(1, int(jobs_str))
 timeout_secs = max(1, int(timeout_str))
 strict_run = strict_str == "1"
 limit_count = max(0, int(limit_str))
 emit_manifest = emit_manifest_str == "1" or bool(manifest_json_out)
+is_native_run_action = action in ("run_tests", "run_rtg")
+runner_parts = shlex.split(runner_cmd_str) if runner_cmd_str.strip() else []
+timeout_bin = shutil.which("timeout") or shutil.which("gtimeout")
+
+def detect_host_target():
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if mach in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif mach in ("aarch64", "arm64"):
+        arch = "aarch64"
+    else:
+        arch = mach
+    if sys_name == "Linux":
+        return f"{arch}-linux"
+    if sys_name == "Darwin":
+        return f"{arch}-macos"
+    if sys_name == "Windows" or sys_name.startswith(("MINGW", "MSYS", "CYGWIN")):
+        return f"{arch}-windows"
+    return f"{arch}-{sys_name.lower()}"
+
+host_target_id = detect_host_target()
+is_macos_target = target_id.endswith("-macos") or (not target_id and sys.platform == "darwin")
+is_windows_target = (
+    target_id.endswith("-windows")
+    or bin_ext == ".exe"
+    or (not target_id and sys.platform in ("win32", "cygwin", "msys"))
+)
 
 
 def norm_rel(p):
@@ -776,14 +902,14 @@ if action == "manifest" and (missing_markers or io_errors):
     sys.exit(1)
 
 # Determine execution selection (with optional --limit N smoke subset).
-is_smoke = limit_count > 0 and action in ("check_only", "run_tests")
+is_smoke = limit_count > 0 and action in ("check_only", "run_tests", "run_rtg")
 selected_indices = set()
 if action == "manifest":
     selected_indices = set()
 else:
     eligible_idx = [i for i, c in enumerate(classified) if c["kind"] != "explicit_skip"]
     if limit_count > 0 and limit_count < len(eligible_idx):
-        if action == "run_tests":
+        if is_native_run_action:
             # Prioritize runnable `main() -> int` tests first so bounded smoke runs
             # execute real native binaries, then fill with remaining eligible files.
             runnable_idx = [i for i in eligible_idx if classified[i]["kind"] == "runnable_main"]
@@ -803,12 +929,29 @@ else:
 
 
 def run_with_timeout(cmd, env=None):
-    return subprocess.run(
-        ["timeout", "--kill-after=5", str(timeout_secs)] + cmd,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    if timeout_bin:
+        return subprocess.run(
+            [timeout_bin, "--kill-after=5", str(timeout_secs)] + cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout_secs,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", "replace"))
+        err = exc.stderr if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", "replace"))
+        return subprocess.CompletedProcess(cmd, 124, out, err)
+
+
+def compiler_prefix():
+    return list(runner_parts) + [compiler]
 
 
 def run_check_item(item):
@@ -822,7 +965,7 @@ def run_check_item(item):
     if kind == "reject_helper_module":
         # Helper unit inside multi-file reject fixture: checked transitively by sibling reject entrypoint.
         return (idx, "SKIPPED_HELPER", c["reason"])
-    proc = run_with_timeout([compiler, "check", path])
+    proc = run_with_timeout(compiler_prefix() + ["check", path])
     out = (proc.stdout + "\n" + proc.stderr).strip()
     if proc.returncode in (124, 137):
         return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
@@ -849,7 +992,7 @@ def run_native_item(item):
     if kind == "reject_helper_module":
         return (idx, "SKIPPED_HELPER", c["reason"])
     if kind == "compile_fail":
-        proc = run_with_timeout([compiler, "check", path])
+        proc = run_with_timeout(compiler_prefix() + ["check", path])
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
             return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
@@ -861,7 +1004,7 @@ def run_native_item(item):
         return (idx, "EXPECTED_FAIL", pat)
 
     if kind != "runnable_main":
-        proc = run_with_timeout([compiler, "check", path])
+        proc = run_with_timeout(compiler_prefix() + ["check", path])
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
             return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
@@ -870,19 +1013,28 @@ def run_native_item(item):
         return (idx, "CHECKED_ONLY", "")
 
     obj_path = os.path.join(work_dir, f"t_{idx}.o")
-    bin_path = os.path.join(work_dir, f"t_{idx}.bin")
+    bin_path = os.path.join(work_dir, f"t_{idx}{'.exe' if is_windows_target else '.bin'}")
     try:
-        p_emit = run_with_timeout([compiler, "emit-obj", path, obj_path])
+        emit_cmd = compiler_prefix() + ["emit-obj"]
+        if target_id and not (target_id == "x86_64-linux" and host_target_id == "x86_64-linux"):
+            emit_cmd.extend(["--target", target_id])
+        emit_cmd.extend([path, obj_path])
+        p_emit = run_with_timeout(emit_cmd)
         if p_emit.returncode in (124, 137):
             return (idx, "TIMEOUT", f"emit-obj exceeded {timeout_secs}s timeout")
         if p_emit.returncode != 0:
             out = (p_emit.stdout + "\n" + p_emit.stderr).strip()
             return (idx, "EMIT_FAIL", out[:240])
+        if not os.path.isfile(obj_path) or os.path.getsize(obj_path) <= 0:
+            return (idx, "EMIT_FAIL", f"emit-obj exited 0 without producing non-empty object: {obj_path}")
 
-        link_cmd = [cc_bin, "-O2", "-no-pie", "-fno-strict-aliasing", main_shim_o, rt_shim_o]
+        link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
+        if not is_macos_target and not is_windows_target:
+            link_cmd.append("-no-pie")
+        link_cmd.extend([main_shim_o, rt_shim_o])
         if tty_bridge_o:
             link_cmd.append(tty_bridge_o)
-        link_cmd.extend([obj_path, "-lm", "-o", bin_path])
+        link_cmd.extend([obj_path, "-o", bin_path])
         p_link = run_with_timeout(link_cmd)
         if p_link.returncode in (124, 137):
             return (idx, "TIMEOUT", f"link exceeded {timeout_secs}s timeout")
@@ -890,7 +1042,8 @@ def run_native_item(item):
             out = (p_link.stdout + "\n" + p_link.stderr).strip()
             return (idx, "LINK_FAIL", out[:240])
 
-        p_run = run_with_timeout([bin_path])
+        exec_cmd = list(runner_parts) + [bin_path]
+        p_run = run_with_timeout(exec_cmd)
         if p_run.returncode in (124, 137):
             return (idx, "TIMEOUT", f"run exceeded {timeout_secs}s timeout")
         if p_run.returncode != 0:
@@ -899,7 +1052,7 @@ def run_native_item(item):
 
         if strict_run:
             s_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-            p_str = run_with_timeout([bin_path], env=s_env)
+            p_str = run_with_timeout(exec_cmd, env=s_env)
             if p_str.returncode in (124, 137):
                 return (idx, "TIMEOUT", f"strict run exceeded {timeout_secs}s timeout")
             if p_str.returncode != 0:
@@ -918,7 +1071,7 @@ def run_native_item(item):
 
 outcomes = {}
 failures = []
-if action in ("check_only", "run_tests"):
+if action in ("check_only", "run_tests", "run_rtg"):
     work_items = [(i, classified[i]) for i in sorted(selected_indices)]
     worker_fn = run_check_item if action == "check_only" else run_native_item
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -978,7 +1131,7 @@ for i, c in enumerate(classified):
         bkey = (kind, c["owner"], c["reason"])
         category_buckets.setdefault(bkey, []).append(c["rel"])
 
-    if action in ("check_only", "run_tests"):
+    if action in ("check_only", "run_tests", "run_rtg"):
         if kind == "explicit_skip":
             pass
         elif i not in selected_indices:
@@ -1118,8 +1271,10 @@ else:
         1 for st, _ in outcomes.values()
         if st not in ("PASS", "CHECKED_ONLY", "EXPECTED_FAIL", "SKIPPED_HELPER", "TIMEOUT")
     )
+    summary_tag = "RUN_RTG_SUMMARY" if action == "run_rtg" else "RUN_TESTS_SUMMARY"
+    flag_label = "--run-rtg" if action == "run_rtg" else "--run-tests"
     print(
-        f"RUN_TESTS_SUMMARY: mode={mode_label} total={len(selected_indices)} "
+        f"{summary_tag}: mode={mode_label} total={len(selected_indices)} "
         f"discovered={totals['discovered']} executed={totals['executed']} "
         f"passed={status_counts['PASS']} checked_only={status_counts['CHECKED_ONLY']} "
         f"expected_fail={status_counts['EXPECTED_FAIL']} skipped={totals['skipped']} "
@@ -1128,11 +1283,11 @@ else:
     )
     # Fail-closed Q2 non-zero executed count enforcement.
     if totals["executed"] <= 0:
-        print("ERROR: fail-closed (Q2): --run-tests executed 0 tests", file=sys.stderr)
+        print(f"ERROR: fail-closed (Q2): {flag_label} executed 0 tests", file=sys.stderr)
         sys.exit(1)
     queued_runnable = sum(1 for i in selected_indices if classified[i]["kind"] == "runnable_main")
     if queued_runnable > 0 and status_counts["PASS"] <= 0 and not failures:
-        print("ERROR: fail-closed (Q2): runnable tests queued but 0 passed", file=sys.stderr)
+        print(f"ERROR: fail-closed (Q2): runnable tests queued for {flag_label} but 0 passed", file=sys.stderr)
         sys.exit(1)
     if failures:
         sys.exit(1)
@@ -1179,16 +1334,24 @@ run_manifest_only() {
 
 run_check_only() {
   require_explicit_compiler "--check-only"
-  command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
+  require_timeout_tool
   run_suite_driver "check_only" "" "" "" "" "$MODE_MANIFEST"
 }
 
 run_native_tests() {
   require_explicit_compiler "--run-tests"
-  command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
+  require_timeout_tool
   local cc_bin
   cc_bin="$(resolve_cc)"
   run_suite_driver "run_tests" "" "" "" "$cc_bin" "$MODE_MANIFEST"
+}
+
+run_rtg_tests() {
+  require_explicit_compiler "--run-rtg"
+  require_timeout_tool
+  local cc_bin
+  cc_bin="$(resolve_cc)"
+  run_suite_driver "run_rtg" "" "" "" "$cc_bin" "$MODE_MANIFEST"
 }
 
 run_check_reachability() {
@@ -1612,6 +1775,9 @@ run_self_test() {
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
     die "self-test failed: --run-tests without --compiler did not fail closed"
   fi
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --file "$REPO_ROOT/zed/lib/codec/tests/msgpack_tests.zed" >/dev/null 2>&1; then
+    die "self-test failed: --run-rtg without --compiler did not fail closed"
+  fi
 
   # 4. --timeout validation and real per-file timeout enforcement (B12).
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --timeout 0 --list-counts >/dev/null 2>&1; then
@@ -1708,8 +1874,9 @@ EOF
   printf '# accepted exception\n%s\n' "$r_root/stage1_driver/orphan.zed" > "$allow_f"
   bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-reachability --reachability-root "$r_root" --reachability-allowlist "$allow_f" >/dev/null
 
-  # 7. --run-tests real link+run pass, fail detection, checked-only, --limit smoke,
-  #    prebuilt --rt-shim/--main-shim, and --manifest + --skip-manifest fail-closed checks (B11/Q1/Q2).
+  # 7. --run-tests & --run-rtg real link+run pass, fail detection, per-test timeout,
+  #    checked-only, --limit smoke, prebuilt --rt-shim/--main-shim, current-tree rt_shim.c
+  #    build, and --manifest + --skip-manifest fail-closed checks (B11/B12/Q1/Q2).
   local mock_cc="$TMP_DIR/mock_compiler.sh"
   cat > "$mock_cc" <<EOF
 #!/usr/bin/env bash
@@ -1718,11 +1885,20 @@ cmd="\$1"; shift
 if [ "\$cmd" = "check" ]; then
   exit 0
 elif [ "\$cmd" = "emit-obj" ]; then
+  if [ "\${1:-}" = "--target" ]; then shift 2; fi
   src="\$1"; out="\$2"
-  rc=0
-  if grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
   tmpc="\${out}.c"
-  printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  if grep -q 'HANG_TEST' "\$src"; then
+    cat > "\$tmpc" <<'CEOF'
+#include <stdint.h>
+#include <unistd.h>
+int64_t zed_main(int64_t m) { (void)m; sleep(5); return 0; }
+CEOF
+  else
+    rc=0
+    if grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
+    printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  fi
   "$cc_bin" -O2 -c "\$tmpc" -o "\$out"
   rm -f "\$tmpc"
   exit 0
@@ -1733,10 +1909,12 @@ EOF
   local rt_pass="$TMP_DIR/rt_pass.zed"
   local rt_pass2="$TMP_DIR/rt_pass2.zed"
   local rt_fail="$TMP_DIR/rt_fail.zed"
+  local rt_hang="$TMP_DIR/rt_hang.zed"
   local rt_nomain="$TMP_DIR/rt_nomain.zed"
   printf 'PortCaps = [];\nmain() -> int = 0;\n' > "$rt_pass"
   printf 'PortCaps = [];\nmain() -> int = 0;\n' > "$rt_pass2"
   printf 'PortCaps = [];\n// RETURN_FAIL\nmain() -> int = 7;\n' > "$rt_fail"
+  printf 'PortCaps = [];\n// HANG_TEST\nmain() -> int = 0;\n' > "$rt_hang"
   printf 'PortCaps = [];\nhelper() -> int = 42;\n' > "$rt_nomain"
 
   # Build minimal prebuilt shims to test --rt-shim and --main-shim paths cleanly.
@@ -1754,6 +1932,21 @@ EOF
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
     die "self-test failed: --run-tests did not fail closed on nonzero test exit code"
   fi
+
+  # 7b. --run-rtg compiles current tree's rt_shim.c + main_shim.c, runs in parallel,
+  #     reports "checked only" for no-main files, fails on nonzero exit, and enforces --timeout!
+  local rtg_ok_out=""
+  rtg_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --jobs 2 --timeout 30 --file "$rt_pass" --file "$rt_pass2" --file "$rt_nomain")"
+  printf '%s\n' "$rtg_ok_out" | grep -q "checked only: $rt_nomain" || die "self-test failed: --run-rtg did not report checked only for no-main file: $rtg_ok_out"
+  printf '%s\n' "$rtg_ok_out" | grep -q "RUN_RTG_SUMMARY:.*passed=2 checked_only=1" || die "self-test failed: unexpected --run-rtg summary: $rtg_ok_out"
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
+    die "self-test failed: --run-rtg did not fail closed on nonzero test exit code"
+  fi
+  local rtg_hang_out=""
+  if rtg_hang_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 1 --file "$rt_hang" 2>&1)"; then
+    die "self-test failed: --run-rtg did not time out hanging test binary under --timeout 1"
+  fi
+  printf '%s\n' "$rtg_hang_out" | grep -q 'TIMEOUT' || die "self-test failed: --run-rtg timeout output missing TIMEOUT marker: $rtg_hang_out"
 
   # 8. --limit validation and bounded smoke-subset accounting (Q1/Q2).
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --limit 0 --manifest >/dev/null 2>&1; then
@@ -1790,7 +1983,7 @@ EOF
     die "self-test failed: flags without an action mode did not fail closed"
   fi
 
-  # 11. Live repo --manifest + --manifest-json check (Q1).
+  # 11. Live repo --manifest + --manifest-json check (Q1) + RTG suite discovery check (B11).
   local m_json="$TMP_DIR/manifest.json"
   local m_out=""
   m_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite lib --manifest-json "$m_json")"
@@ -1798,7 +1991,11 @@ EOF
   [ -s "$m_json" ] || die "self-test failed: --manifest-json did not write non-empty JSON"
   python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['schema']=='zed.test_suite_manifest.v1' and d['totals']['discovered']>200 and d['totals']['runnable_main']>200" "$m_json"
 
-  echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler + --timeout + fail-closed exit-codes/reachability + --run-tests + --manifest/--skip-manifest/--limit/--rt-shim verified)"
+  local rtg_json="$TMP_DIR/rtg_manifest.json"
+  bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite selfhost-rtg,backend-rtg,lib-tests --manifest-json "$rtg_json" >/dev/null
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['totals']['discovered']>500 and d['totals']['runnable_main']>500 and d['totals']['checked_only']>=1" "$rtg_json"
+
+  echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler + --timeout + fail-closed exit-codes/reachability + --run-tests + --run-rtg + --manifest/--skip-manifest/--limit/--rt-shim verified)"
 }
 
 if [ $# -eq 0 ]; then
@@ -1817,11 +2014,17 @@ while [ $# -gt 0 ]; do
       ;;
     --check-only) MODE_CHECK_ONLY=1; shift ;;
     --run-tests) MODE_RUN_TESTS=1; shift ;;
+    --run-rtg) MODE_RUN_RTG=1; shift ;;
     --strict) MODE_STRICT_RUN=1; shift ;;
     --suite)
       [ $# -ge 2 ] || die "--suite requires an argument"
       SUITE_FILTER="$2"
       shift 2
+      ;;
+    --suite=*)
+      SUITE_FILTER="${1#--suite=}"
+      [ -n "$SUITE_FILTER" ] || die "--suite requires an argument"
+      shift
       ;;
     --limit)
       [ $# -ge 2 ] || die "--limit requires an argument"
@@ -1829,25 +2032,73 @@ while [ $# -gt 0 ]; do
       LIMIT_COUNT="$2"
       shift 2
       ;;
+    --limit=*)
+      LIMIT_COUNT="${1#--limit=}"
+      validate_positive_int "--limit" "$LIMIT_COUNT"
+      shift
+      ;;
     --file)
       [ $# -ge 2 ] || die "--file requires an argument"
       EXPLICIT_FILES+=("$2")
       shift 2
+      ;;
+    --file=*)
+      EXPLICIT_FILES+=("${1#--file=}")
+      shift
       ;;
     --compiler)
       [ $# -ge 2 ] || die "--compiler requires an argument"
       COMPILER="$2"
       shift 2
       ;;
+    --compiler=*)
+      COMPILER="${1#--compiler=}"
+      shift
+      ;;
+    --target)
+      [ $# -ge 2 ] || die "--target requires an argument"
+      TARGET_ID="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET_ID="${1#--target=}"
+      shift
+      ;;
+    --runner)
+      [ $# -ge 2 ] || die "--runner requires an argument"
+      RUNNER_CMD="$2"
+      shift 2
+      ;;
+    --runner=*)
+      RUNNER_CMD="${1#--runner=}"
+      shift
+      ;;
+    --ext)
+      [ $# -ge 2 ] || die "--ext requires an argument"
+      BIN_EXT="$2"
+      shift 2
+      ;;
+    --ext=*)
+      BIN_EXT="${1#--ext=}"
+      shift
+      ;;
     --rt-shim)
       [ $# -ge 2 ] || die "--rt-shim requires an argument"
-      RT_SHIM_OBJ="$2"
+      RT_SHIM_OBJ="$(resolve_caller_path "$2")"
       shift 2
+      ;;
+    --rt-shim=*)
+      RT_SHIM_OBJ="$(resolve_caller_path "${1#--rt-shim=}")"
+      shift
       ;;
     --main-shim)
       [ $# -ge 2 ] || die "--main-shim requires an argument"
-      MAIN_SHIM_OBJ="$2"
+      MAIN_SHIM_OBJ="$(resolve_caller_path "$2")"
       shift 2
+      ;;
+    --main-shim=*)
+      MAIN_SHIM_OBJ="$(resolve_caller_path "${1#--main-shim=}")"
+      shift
       ;;
     --timeout)
       [ $# -ge 2 ] || die "--timeout requires an argument"
@@ -1855,19 +2106,28 @@ while [ $# -gt 0 ]; do
       TIMEOUT_SECS="$2"
       shift 2
       ;;
+    --timeout=*)
+      TIMEOUT_SECS="${1#--timeout=}"
+      validate_positive_int "--timeout" "$TIMEOUT_SECS"
+      shift
+      ;;
     --cc)
       [ $# -ge 2 ] || die "--cc requires an argument"
       CC_BIN="$2"
       shift 2
       ;;
+    --cc=*)
+      CC_BIN="${1#--cc=}"
+      shift
+      ;;
     --expected-fail-manifest)
       [ $# -ge 2 ] || die "--expected-fail-manifest requires an argument"
-      EXPECTED_FAIL_MANIFEST="$2"
+      EXPECTED_FAIL_MANIFEST="$(resolve_caller_path "$2")"
       shift 2
       ;;
     --skip-manifest)
       [ $# -ge 2 ] || die "--skip-manifest requires an argument"
-      SKIP_MANIFEST="$2"
+      SKIP_MANIFEST="$(resolve_caller_path "$2")"
       shift 2
       ;;
     --jobs)
@@ -1875,6 +2135,11 @@ while [ $# -gt 0 ]; do
       validate_positive_int "--jobs" "$2"
       JOBS="$2"
       shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#--jobs=}"
+      validate_positive_int "--jobs" "$JOBS"
+      shift
       ;;
     --check-reachability) MODE_CHECK_REACHABILITY=1; shift ;;
     --reachability-allowlist)
@@ -1909,18 +2174,20 @@ if [ "$MODE_SELF_TEST" -eq 0 ] \
   && [ "$MODE_MANIFEST" -eq 0 ] \
   && [ "$MODE_CHECK_ONLY" -eq 0 ] \
   && [ "$MODE_RUN_TESTS" -eq 0 ] \
+  && [ "$MODE_RUN_RTG" -eq 0 ] \
   && [ "$MODE_CHECK_REACHABILITY" -eq 0 ] \
   && [ "$MODE_CHECK_EXIT_CODES" -eq 0 ]; then
-  die "no action mode selected (pass --list-counts, --manifest, --check-only, --run-tests, --check-reachability, --check-exit-codes, or --self-test)"
+  die "no action mode selected (pass --list-counts, --manifest, --check-only, --run-tests, --run-rtg, --check-reachability, --check-exit-codes, or --self-test)"
 fi
 
 [ "$MODE_SELF_TEST" -eq 1 ] && run_self_test
 [ "$MODE_LIST_COUNTS" -eq 1 ] && run_list_counts
-if [ "$MODE_MANIFEST" -eq 1 ] && [ "$MODE_CHECK_ONLY" -eq 0 ] && [ "$MODE_RUN_TESTS" -eq 0 ]; then
+if [ "$MODE_MANIFEST" -eq 1 ] && [ "$MODE_CHECK_ONLY" -eq 0 ] && [ "$MODE_RUN_TESTS" -eq 0 ] && [ "$MODE_RUN_RTG" -eq 0 ]; then
   run_manifest_only
 fi
 [ "$MODE_CHECK_ONLY" -eq 1 ] && run_check_only
 [ "$MODE_RUN_TESTS" -eq 1 ] && run_native_tests
+[ "$MODE_RUN_RTG" -eq 1 ] && run_rtg_tests
 [ "$MODE_CHECK_REACHABILITY" -eq 1 ] && run_check_reachability
 [ "$MODE_CHECK_EXIT_CODES" -eq 1 ] && run_check_exit_codes
 exit 0
