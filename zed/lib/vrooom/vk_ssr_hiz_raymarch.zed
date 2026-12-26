@@ -1,0 +1,341 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM Vulkan Screen-Space Reflections (SSR) Hierarchical-Z raymarch traversal
+//! with depth-thickness rejection and GGX roughness cone fade (`zed/lib/vrooom/vk_ssr_hiz_raymarch.zed`).
+//!
+//! Executes stackless mip-ascending/descending Hi-Z raymarching over conservative closest-surface depth
+//! pyramids ([ssr_trace_hiz], [ssr_trace_batch]) with exact analytical depth-plane intersection, thin
+//! foreground occluder rejection, smooth screen-edge/camera-facing/roughness fades, and GGX cone footprint
+//! mip estimation.
+
+PortCaps = [];
+
+import vrooom.vk_ssr_hiz_raymarch_helpers.{
+    SsrBatchResult,
+    SsrBatchStats,
+    SsrConfig,
+    SsrDepthConv,
+    SsrErr,
+    SsrHitStatus,
+    SsrHizPyramid,
+    SsrRay,
+    SsrTraceResult,
+    Vec3,
+    ssr_abs_f,
+    ssr_clamp_f,
+    ssr_clamp_i,
+    ssr_is_fin,
+    ssr_log2_ge1,
+    ssr_max_f,
+    ssr_min_f,
+    ssr_min_i,
+    ssr_smoothstep,
+    ssr_sqrt_f,
+    ssr_valid_cfg,
+    ssr_valid_depth,
+    ssr_valid_ray_fin,
+    ssr_verify_hiz,
+};
+
+local DIR_EPS = 1e-12;
+
+local BIG_F64 = 1e30;
+
+local HALF_F = 0.5;
+
+local TWO_F = 2.0;
+
+local BACKFACE_EPS = 1e-6;
+
+local CONE_TAN_CAP = 10.0;
+
+local CONE_ROUGH_FLOOR = 1e-4;
+
+local ROUGH_EPS = 1e-9;
+
+local mk_miss(
+    st: SsrHitStatus,
+    steps: int,
+    max_mip: int,
+    td: f64,
+    rf: f64,
+    cf: f64,
+) -> SsrTraceResult = SsrTraceResult(
+    status: st,
+    steps:,
+    max_mip_reached: max_mip,
+    thickness_delta: td,
+    roughness_fade: rf,
+    camera_fade: cf,
+);
+
+/// Computes normalized reflection vector `R = normalize(I - 2 * dot(I, N) * N)` for finite non-zero inputs.
+ssr_reflect_vec3(incident: Vec3, normal: Vec3) -> Vec3 | SsrErr {
+    ok_f = ssr_is_fin(incident.x)
+        && ssr_is_fin(incident.y)
+        && ssr_is_fin(incident.z)
+        && ssr_is_fin(normal.x)
+        && ssr_is_fin(normal.y)
+        && ssr_is_fin(normal.z);
+    if !ok_f { #nonFinite } else {
+        il2 = incident.x * incident.x + incident.y * incident.y + incident.z * incident.z;
+        nl2 = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
+        if il2 <= DIR_EPS || nl2 <= DIR_EPS { #degenerateRay } else {
+            inv_n = 1.0 / ssr_sqrt_f(nl2);
+            (nx, ny, nz) = (normal.x * inv_n, normal.y * inv_n, normal.z * inv_n);
+            inv_i = 1.0 / ssr_sqrt_f(il2);
+            (ix, iy, iz) = (incident.x * inv_i, incident.y * inv_i, incident.z * inv_i);
+            d = TWO_F * (ix * nx + iy * ny + iz * nz);
+            (rx, ry, rz) = (ix - d * nx, iy - d * ny, iz - d * nz);
+            rl = ssr_sqrt_f(rx * rx + ry * ry + rz * rz);
+            if rl <= DIR_EPS { #degenerateRay } else { Vec3(x: rx / rl, y: ry / rl, z: rz / rl) }
+        }
+    }
+}
+
+/// Smooth Hermite attenuation for GGX roughness: `1.0` at `<= fade_start`, `0.0` at `>= max_roughness`.
+ssr_roughness_fade(roughness: f64, fade_start: f64, max_roughness: f64) -> f64 = if roughness <= fade_start {
+    1.0
+} else if roughness >= max_roughness { 0.0 } else {
+    1.0 - ssr_smoothstep(fade_start, max_roughness, roughness)
+};
+
+/// Smooth screen-border UV fade in `[0, 1]` over `[0, margin]` along both horizontal and vertical edges.
+ssr_edge_fade(u: f64, v: f64, margin: f64) -> f64 {
+    if u <= 0.0 || u >= 1.0 || v <= 0.0 || v >= 1.0 { 0.0 } else {
+        dx = ssr_min_f(u, 1.0 - u);
+        dy = ssr_min_f(v, 1.0 - v);
+        ssr_smoothstep(0.0, margin, dx) * ssr_smoothstep(0.0, margin, dy)
+    }
+}
+
+/// Smooth attenuation for rays reflecting back toward the camera (`view_dot_refl > 0`).
+ssr_camera_fade(view_dot_refl: f64, threshold: f64) -> f64 = if view_dot_refl <= 0.0 { 1.0 } else if threshold
+    <= 0.0 { 0.0 } else { 1.0 - ssr_smoothstep(0.0, threshold, view_dot_refl) };
+
+/// Computes GGX specular cone footprint `(cone_radius_px, cone_mip)` from roughness and hit distance.
+ssr_cone_footprint(roughness: f64, ray_dist_px: f64, aperture_scale: f64) -> (f64, f64) {
+    r = ssr_clamp_f(roughness, 0.0, 1.0);
+    d = ssr_max_f(0.0, ray_dist_px);
+    if r <= CONE_ROUGH_FLOOR || d <= 0.0 { (0.0, 0.0) } else {
+        a = r * r;
+        denom = ssr_max_f(ROUGH_EPS, 1.0 - a);
+        tan_half = ssr_min_f(CONE_TAN_CAP, aperture_scale * a / ssr_sqrt_f(denom));
+        rad = d * tan_half;
+        mip = ssr_log2_ge1(ssr_max_f(1.0, TWO_F * rad));
+        (rad, mip)
+    }
+}
+
+local cell_exit_t(pyr: SsrHizPyramid, mip: int, u: f64, v: f64, ray: SsrRay, t: f64, eps: f64) -> f64 {
+    ml = pyr.levels[mip];
+    stride = shl(1, mip);
+    (wf, hf) = (f64(pyr.width), f64(pyr.height));
+    cx = ssr_clamp_i(shr(ssr_clamp_i(int(u * wf), 0, pyr.width - 1), mip), 0, ml.width - 1);
+    cy = ssr_clamp_i(shr(ssr_clamp_i(int(v * hf), 0, pyr.height - 1), mip), 0, ml.height - 1);
+    tx = if ray.dir_u > DIR_EPS {
+        (f64(ssr_min_i((cx + 1) * stride, pyr.width)) / wf - ray.origin_u) / ray.dir_u
+    } else if ray.dir_u < -DIR_EPS { (f64(cx * stride) / wf - ray.origin_u) / ray.dir_u } else { BIG_F64 };
+    ty = if ray.dir_v > DIR_EPS {
+        (f64(ssr_min_i((cy + 1) * stride, pyr.height)) / hf - ray.origin_v) / ray.dir_v
+    } else if ray.dir_v < -DIR_EPS { (f64(cy * stride) / hf - ray.origin_v) / ray.dir_v } else { BIG_F64 };
+    tb = ssr_min_f(tx, ty);
+    if tb >= BIG_F64 * HALF_F {
+        tz = if ray.dir_z > DIR_EPS { (1.0 - ray.origin_z) / ray.dir_z } else if ray.dir_z < -DIR_EPS {
+            (0.0 - ray.origin_z) / ray.dir_z
+        } else { t };
+        ssr_max_f(tz, t) + eps
+    } else { ssr_max_f(tb, t) + eps }
+}
+
+local plane_hit_t(conv: SsrDepthConv, ray: SsrRay, cell_z: f64) -> f64 = if conv == #standardZ {
+    if ray.dir_z > DIR_EPS { (cell_z - ray.origin_z) / ray.dir_z } else { BIG_F64 }
+} else { if ray.dir_z < -DIR_EPS { (cell_z - ray.origin_z) / ray.dir_z } else { BIG_F64 } };
+
+local build_hit_res(
+    pyr: SsrHizPyramid,
+    ray: SsrRay,
+    cfg: SsrConfig,
+    u: f64,
+    v: f64,
+    z: f64,
+    cz: f64,
+    t: f64,
+    steps: int,
+    max_mip: int,
+    delta: f64,
+    rf: f64,
+    cf: f64,
+) -> SsrTraceResult {
+    (du_px, dv_px) = ((u - ray.origin_u) * f64(pyr.width), (v - ray.origin_v) * f64(pyr.height));
+    dist_px = ssr_sqrt_f(du_px * du_px + dv_px * dv_px);
+    (crad, cmip) = ssr_cone_footprint(ray.roughness, dist_px, cfg.cone_aperture_scale);
+    ef = ssr_edge_fade(u, v, cfg.edge_fade_width);
+    SsrTraceResult(
+        status: #hit,
+        hit_u: u,
+        hit_v: v,
+        hit_z: z,
+        surface_z: cz,
+        t_hit: t,
+        steps:,
+        max_mip_reached: max_mip,
+        thickness_delta: delta,
+        cone_radius_px: crad,
+        cone_mip: cmip,
+        edge_fade: ef,
+        roughness_fade: rf,
+        camera_fade: cf,
+        confidence: ef * rf * cf,
+    )
+}
+
+local march_hiz_core(pyr: SsrHizPyramid, ray: SsrRay, cfg: SsrConfig, rf: f64, cf: f64) -> SsrTraceResult {
+    max_lv = ssr_min_i(cfg.max_mip, pyr.levels.len - 1);
+    start_lv = ssr_clamp_i(cfg.start_mip, 0, max_lv);
+    t0 = if ssr_abs_f(ray.dir_u) <= DIR_EPS && ssr_abs_f(ray.dir_v) <= DIR_EPS { cfg.cell_cross_eps } else {
+        cell_exit_t(pyr, 0, ray.origin_u, ray.origin_v, ray, 0.0, cfg.cell_cross_eps)
+    };
+    st = loop step {
+        initial .t = t0;
+        initial .mip = start_lv;
+        initial .hi_mip = start_lv;
+        initial .done = false;
+        initial .saw_thick = false;
+        initial .last_td = 0.0;
+        initial .res = mk_miss(#missMaxSteps, 0, start_lv, 0.0, rf, cf);
+        while step < cfg.max_steps && !done;
+        (u, v, z) = (
+            ray.origin_u + t * ray.dir_u,
+            ray.origin_v + t * ray.dir_v,
+            ray.origin_z + t * ray.dir_z,
+        );
+        if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 || z < 0.0 || z > 1.0 {
+            ms = if saw_thick { #missThickness } else { #missOffscreen };
+            (done', res') = (true, mk_miss(ms, step + 1, hi_mip, last_td, rf, cf));
+        } else {
+            ml = pyr.levels[mip];
+            cx = ssr_clamp_i(
+                shr(ssr_clamp_i(int(u * f64(pyr.width)), 0, pyr.width - 1), mip),
+                0,
+                ml.width - 1,
+            );
+            cy = ssr_clamp_i(
+                shr(ssr_clamp_i(int(v * f64(pyr.height)), 0, pyr.height - 1), mip),
+                0,
+                ml.height - 1,
+            );
+            cz = pyr.data[ml.offset + cy * ml.width + cx];
+            diff = if pyr.convention == #standardZ { z - cz } else { cz - z };
+            t_ex = cell_exit_t(pyr, mip, u, v, ray, t, cfg.cell_cross_eps);
+            if diff >= -cfg.z_bias {
+                if mip == 0 {
+                    if diff <= cfg.thickness {
+                        (done', res') = (
+                            true,
+                            build_hit_res(pyr, ray, cfg, u, v, z, cz, t, step + 1, hi_mip, diff, rf, cf),
+                        );
+                    } else {
+                        (saw_thick', last_td', t') = (true, diff, t_ex);
+                    };
+                } else {
+                    mip' = mip - 1;
+                };
+            } else {
+                tp = plane_hit_t(pyr.convention, ray, cz);
+                if tp > t && tp < t_ex {
+                    (t', mip') = (tp, if mip > 0 { mip - 1 } else { 0 });
+                } else {
+                    nm = if mip < max_lv { mip + 1 } else { max_lv };
+                    (t', mip', hi_mip') = (t_ex, nm, if nm > hi_mip { nm } else { hi_mip });
+                };
+            };
+        };
+    };
+    if st.done { st.res } else {
+        ms = if st.saw_thick { #missThickness } else { #missMaxSteps };
+        mk_miss(ms, cfg.max_steps, st.hi_mip, st.last_td, rf, cf)
+    }
+}
+
+local check_ray_err(ray: SsrRay) -> SsrErr | #ok = if !ssr_valid_ray_fin(ray) {
+    #nonFinite
+} else if ray.origin_u < 0.0
+    || ray.origin_u >= 1.0
+    || ray.origin_v < 0.0
+    || ray.origin_v >= 1.0
+    || !ssr_valid_depth(ray.origin_z)
+    || ray.roughness < 0.0
+    || ray.roughness > 1.0
+    || ray.view_dot_refl < -1.0
+    || ray.view_dot_refl > 1.0 { #outOfRange } else if ssr_abs_f(ray.dir_u) <= DIR_EPS
+    && ssr_abs_f(ray.dir_v) <= DIR_EPS
+    && ssr_abs_f(ray.dir_z) <= DIR_EPS { #degenerateRay } else { #ok };
+
+local trace_raw(pyr: SsrHizPyramid, ray: SsrRay, cfg: SsrConfig) -> SsrTraceResult {
+    rf = ssr_roughness_fade(ray.roughness, cfg.roughness_fade_start, cfg.max_roughness);
+    cf = ssr_camera_fade(ray.view_dot_refl, cfg.camera_facing_fade);
+    if ray.roughness >= cfg.max_roughness {
+        mk_miss(#missRoughness, 0, 0, 0.0, 0.0, cf)
+    } else if ray.view_dot_refl >= 1.0 - BACKFACE_EPS { mk_miss(#missBackface, 0, 0, 0.0, rf, 0.0) } else {
+        march_hiz_core(pyr, ray, cfg, rf, cf)
+    }
+}
+
+/// Traces a single screen-space reflection ray through [SsrHizPyramid] with thickness rejection and fades.
+ssr_trace_hiz(pyr: SsrHizPyramid, ray: SsrRay, cfg: SsrConfig) -> SsrTraceResult | SsrErr {
+    if !ssr_verify_hiz(pyr) { #corruptPyramid } else if !ssr_valid_cfg(cfg) { #invalidConfig } else {
+        match check_ray_err(ray) { #ok -> trace_raw(pyr, ray, cfg), e -> e }
+    }
+}
+
+/// Traces a batch of screen-space reflection rays against [SsrHizPyramid] and aggregates dispatch statistics.
+ssr_trace_batch(pyr: SsrHizPyramid, rays: [SsrRay], cfg: SsrConfig) -> SsrBatchResult | SsrErr {
+    if !ssr_verify_hiz(pyr) { #corruptPyramid } else if !ssr_valid_cfg(cfg) { #invalidConfig } else {
+        bad = loop i {
+            initial .err: SsrErr | #ok = #ok;
+            while i < rays.len && err == #ok;
+            err' = check_ray_err(rays[i]);
+        }.err;
+        match bad {
+            #ok -> {
+                st = loop i {
+                    initial .out: [SsrTraceResult] = [];
+                    initial .hits = 0;
+                    initial .mo = 0;
+                    initial .ms = 0;
+                    initial .mt = 0;
+                    initial .mr = 0;
+                    initial .mb = 0;
+                    initial .steps = 0;
+                    initial .conf_sum = 0.0;
+                    while i < rays.len;
+                    r = trace_raw(pyr, rays[i], cfg);
+                    out*.push(r);
+                    steps' = steps + r.steps;
+                    conf_sum' = conf_sum + r.confidence;
+                    hits' = hits + if r.status == #hit { 1 } else { 0 };
+                    mo' = mo + if r.status == #missOffscreen { 1 } else { 0 };
+                    ms' = ms + if r.status == #missMaxSteps { 1 } else { 0 };
+                    mt' = mt + if r.status == #missThickness { 1 } else { 0 };
+                    mr' = mr + if r.status == #missRoughness { 1 } else { 0 };
+                    mb' = mb + if r.status == #missBackface { 1 } else { 0 };
+                };
+                avg_c = if st.hits > 0 { st.conf_sum / f64(st.hits) } else { 0.0 };
+                SsrBatchResult(
+                    results: st.out,
+                    stats: SsrBatchStats(
+                        total: rays.len,
+                        hits: st.hits,
+                        miss_offscreen: st.mo,
+                        miss_max_steps: st.ms,
+                        miss_thickness: st.mt,
+                        miss_roughness: st.mr,
+                        miss_backface: st.mb,
+                        total_steps: st.steps,
+                        avg_confidence: avg_c,
+                    ),
+                )
+            },
+            e -> e,
+        }
+    }
+}
