@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) bounded zero-allocation ring-buffer `tail -n`/`-c` streaming and `-f` follow
+//! engine (`zed/lib/coreutils/tail_ring_buf.zed`).
+
+PortCaps = [];
+
+local MAX_COUNT = 4611686018427387903;
+
+local MAX_RING_CAP = 16777216;
+
+local BASE_TEN = 10;
+
+local BYTE_MAX = 255;
+
+local CH_PLUS = 43;
+
+local CH_MINUS = 45;
+
+local CH_ZERO = 48;
+
+local CH_NINE = 57;
+
+local CH_B = 98;
+
+local CH_C = 99;
+
+local CH_N = 110;
+
+local MULT_BLOCK = 512;
+
+local MULT_KB = 1000;
+
+local MULT_KIB = 1024;
+
+local OOB_VAL = -1;
+
+/// Typed failure atoms returned by bounded ring-buffer `tail` operations.
+type TailRingErr = #invalidOption
+    | #invalidCount
+    | #countOverflow
+    | #invalidCapacity
+    | #invalidByte
+    | #invalidDelim
+    | #invalidSlice
+    | #invalidOffset
+    | #indexOutOfRange;
+
+/// Tail selection mode (`-n K`, `-n +K`, `-c K`, `-c +K`).
+type TailMode = #lastLines | #fromLine | #lastBytes | #fromByte;
+
+/// File-follow poll event returned by `tail_stream_follow_poll`.
+type TailFollowEvent = #appended | #truncated | #unchanged | #rotated;
+
+/// Parsed count specification with `+K` from-start flag.
+struct TailCountSpec { count: int = 10, from_start: bool = false }
+
+/// Configuration for the bounded streaming `tail` engine.
+struct TailRingConfig {
+    mode: TailMode = #lastLines,
+    count: int = 10,
+    delim: int = 10,
+    byte_cap: int = 65536,
+    follow: bool = false,
+}
+
+/// Fixed-capacity zero-allocation circular byte buffer for `tail -c K`.
+struct ByteRing {
+    buf: [int] = [],
+    cap: int = 0,
+    write_pos: int = 0,
+    filled: int = 0,
+    total_bytes: int = 0,
+    dropped_bytes: int = 0,
+}
+
+/// Fixed-capacity zero-allocation flat circular line & byte buffer for `tail -n K`.
+struct LineRing {
+    data: [int] = [],
+    byte_cap: int = 0,
+    byte_tail: int = 0,
+    byte_used: int = 0,
+    line_starts: [int] = [],
+    line_lens: [int] = [],
+    line_cap: int = 0,
+    line_head: int = 0,
+    line_count: int = 0,
+    cur_start: int = 0,
+    cur_len: int = 0,
+    delim: int = 10,
+    total_bytes: int = 0,
+    total_lines: int = 0,
+    evicted_lines: int = 0,
+    truncated_bytes: int = 0,
+}
+
+/// Stateful streaming `tail` engine supporting `-n`, `-c`, `+K`, `-z`, and `-f` follow polling.
+struct TailStream {
+    cfg: TailRingConfig = TailRingConfig(),
+    line_ring: LineRing = LineRing(),
+    byte_ring: ByteRing = ByteRing(),
+    skip_rem: int = 0,
+    offset: int = 0,
+    gen_id: int = 0,
+}
+
+local at(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel OOB_VAL;
+
+local sb(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel OOB_VAL;
+
+local zero_buf(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+}.out;
+
+local check_slice(bs: [int], off: int, len: int) -> TailRingErr | #ok = if off < 0
+    || len < 0
+    || off + len > bs.len { #invalidSlice } else {
+    ok = loop i {
+        initial .v = true;
+        while i < len && v;
+        b = at(bs, off + i);
+        v' = b >= 0 && b <= BYTE_MAX;
+    }.v;
+    if ok { #ok } else { #invalidByte }
+};
+
+local copy_span(data: [int], cap: int, start: int, span_len: int, dst: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < span_len;
+    out' = out.push(at(data, (start + i) mod cap));
+}.out;
+
+/// Allocates a fixed-capacity `ByteRing` once; subsequent feeds perform zero allocations.
+byte_ring_new(cap: int) -> ByteRing | TailRingErr = if cap < 0 || cap > MAX_RING_CAP {
+    #invalidCapacity
+} else { ByteRing(buf: zero_buf(cap), cap:) };
+
+local byte_ring_feed_raw(ring: ByteRing, bs: [int], off: int, len: int) -> ByteRing = if ring.cap == 0 {
+    ring with { total_bytes = ring.total_bytes + len, dropped_bytes = ring.dropped_bytes + len }
+} else {
+    loop i {
+        initial .r = ring;
+        while i < len;
+        full = r.filled == r.cap;
+        r' = r with {
+            buf = r.buf.set(r.write_pos, at(bs, off + i)),
+            write_pos = (r.write_pos + 1) mod r.cap,
+            filled = if full { r.cap } else { r.filled + 1 },
+            total_bytes = r.total_bytes + 1,
+            dropped_bytes = if full { r.dropped_bytes + 1 } else { r.dropped_bytes },
+        };
+    }.r
+};
+
+/// Feeds a validated byte slice into [r] strictly in-place without growing `buf`.
+byte_ring_feed_slice(r: ByteRing, bs: [int], off: int, len: int) -> ByteRing
+    | TailRingErr = match check_slice(bs, off, len) { #ok -> byte_ring_feed_raw(r, bs, off, len), e -> e };
+
+/// Feeds an entire byte chunk into [r] strictly in-place.
+byte_ring_feed(r: ByteRing, bs: [int]) -> ByteRing | TailRingErr = byte_ring_feed_slice(r, bs, 0, bs.len);
+
+/// Returns the number of live bytes currently held in [r].
+byte_ring_len(r: ByteRing) -> int = r.filled;
+
+/// Reads logical byte [idx] (0 = oldest) from [r] in O(1) without allocating.
+byte_ring_get(r: ByteRing, idx: int) -> int | TailRingErr = if idx < 0 || idx >= r.filled || r.cap == 0 {
+    #indexOutOfRange
+} else {
+    start = if r.filled < r.cap { 0 } else { r.write_pos };
+    at(r.buf, (start + idx) mod r.cap)
+};
+
+/// Materializes all live bytes in [r] in chronological order without mutating [r].
+byte_ring_snapshot(r: ByteRing) -> [int] = if r.filled == 0 || r.cap == 0 { [] } else {
+    start = if r.filled < r.cap { 0 } else { r.write_pos };
+    copy_span(r.buf, r.cap, start, r.filled, [])
+};
+
+/// Resets [r] cursors and counters in-place while retaining its pre-allocated buffer.
+byte_ring_reset(r: ByteRing) -> ByteRing = ByteRing(buf: r.buf, cap: r.cap);
+
+local line_ring_raw(lcap: int, bcap: int, delim: int) -> LineRing = LineRing(
+    data: zero_buf(bcap),
+    byte_cap: bcap,
+    line_starts: zero_buf(lcap),
+    line_lens: zero_buf(lcap),
+    line_cap: lcap,
+    delim:,
+);
+
+/// Allocates a bounded flat `LineRing` once with [line_cap] line slots and [byte_cap] circular bytes.
+line_ring_new(line_cap: int, byte_cap: int, delim: int) -> LineRing | TailRingErr = if line_cap < 0
+    || line_cap > MAX_RING_CAP
+    || byte_cap < 0
+    || byte_cap > MAX_RING_CAP { #invalidCapacity } else if delim < 0 || delim > BYTE_MAX {
+    #invalidDelim
+} else { line_ring_raw(line_cap, byte_cap, delim) };
+
+local evict_line(r: LineRing) -> LineRing {
+    olen = at(r.line_lens, r.line_head);
+    r with {
+        byte_used = r.byte_used - olen,
+        line_head = (r.line_head + 1) mod r.line_cap,
+        line_count = r.line_count - 1,
+        evicted_lines = r.evicted_lines + 1,
+    }
+}
+
+local push_line_byte(r0: LineRing, b: int) -> LineRing {
+    r1 = if r0.byte_used < r0.byte_cap { r0 } else if r0.line_count > 0 { evict_line(r0) } else {
+        r0 with {
+            cur_start = (r0.cur_start + 1) mod r0.byte_cap,
+            byte_used = r0.byte_used - 1,
+            cur_len = r0.cur_len - 1,
+            truncated_bytes = r0.truncated_bytes + 1,
+        }
+    };
+    r2 = r1 with {
+        data = r1.data.set(r1.byte_tail, b),
+        byte_tail = (r1.byte_tail + 1) mod r1.byte_cap,
+        byte_used = r1.byte_used + 1,
+        cur_start = if r1.cur_len > 0 { r1.cur_start } else { r1.byte_tail },
+        cur_len = r1.cur_len + 1,
+        total_bytes = r1.total_bytes + 1,
+    };
+    if b != r2.delim { r2 } else {
+        r3 = if r2.line_count == r2.line_cap { evict_line(r2) } else { r2 };
+        slot = (r3.line_head + r3.line_count) mod r3.line_cap;
+        r3 with {
+            line_starts = r3.line_starts.set(slot, r3.cur_start),
+            line_lens = r3.line_lens.set(slot, r3.cur_len),
+            line_count = r3.line_count + 1,
+            cur_start = 0,
+            cur_len = 0,
+            total_lines = r3.total_lines + 1,
+        }
+    }
+}
+
+local line_ring_feed_raw(ring: LineRing, bs: [int], off: int, len: int) -> LineRing = if ring.line_cap == 0
+    || ring.byte_cap == 0 {
+    dl = loop i {
+        initial .c = 0;
+        while i < len;
+        c' = if at(bs, off + i) == ring.delim { c + 1 } else { c };
+    }.c;
+    ring with {
+        total_bytes = ring.total_bytes + len,
+        total_lines = ring.total_lines + dl,
+        truncated_bytes = ring.truncated_bytes + len,
+    }
+} else {
+    loop i {
+        initial .r = ring;
+        while i < len;
+        r' = push_line_byte(r, at(bs, off + i));
+    }.r
+};
+
+/// Feeds a validated byte slice into [r] strictly in-place with zero heap growth.
+line_ring_feed_slice(r: LineRing, bs: [int], off: int, len: int) -> LineRing
+    | TailRingErr = match check_slice(bs, off, len) { #ok -> line_ring_feed_raw(r, bs, off, len), e -> e };
+
+/// Feeds an entire byte chunk into [r] strictly in-place.
+line_ring_feed(r: LineRing, bs: [int]) -> LineRing | TailRingErr = line_ring_feed_slice(r, bs, 0, bs.len);
+
+/// Returns the count of visible lines (complete + trailing partial) bounded by `line_cap`.
+line_ring_visible_lines(r: LineRing) -> int {
+    raw = r.line_count + if r.cur_len > 0 { 1 } else { 0 };
+    if raw > r.line_cap { r.line_cap } else { raw }
+}
+
+/// Materializes the last `<= line_cap` lines from [r] chronologically without mutating [r].
+line_ring_snapshot(r: LineRing) -> [int] = if r.line_cap == 0 || r.byte_cap == 0 { [] } else {
+    has_tail = r.cur_len > 0;
+    comp = loop {
+        initial .i = if has_tail && r.line_count == r.line_cap { 1 } else { 0 };
+        initial .out: [int] = [];
+        while i < r.line_count;
+        slot = (r.line_head + i) mod r.line_cap;
+        out' = copy_span(r.data, r.byte_cap, at(r.line_starts, slot), at(r.line_lens, slot), out);
+        i' = i + 1;
+    }.out;
+    if has_tail { copy_span(r.data, r.byte_cap, r.cur_start, r.cur_len, comp) } else { comp }
+};
+
+/// Resets [r] cursors and counters in-place while retaining its pre-allocated buffers.
+line_ring_reset(r: LineRing) -> LineRing = LineRing(
+    data: r.data,
+    byte_cap: r.byte_cap,
+    line_starts: r.line_starts,
+    line_lens: r.line_lens,
+    line_cap: r.line_cap,
+    delim: r.delim,
+);
+
+local check_cfg(c: TailRingConfig) -> TailRingErr | #ok = if c.count < 0 { #invalidCount } else if c.delim < 0
+    || c.delim > BYTE_MAX { #invalidDelim } else if c.byte_cap < 0 || c.byte_cap > MAX_RING_CAP {
+    #invalidCapacity
+} else if (c.mode == #lastLines || c.mode == #lastBytes) && c.count > MAX_RING_CAP { #invalidCapacity } else {
+    #ok
+};
+
+local stream_new_raw(c: TailRingConfig) -> TailStream {
+    skip = if c.count <= 1 { 0 } else { c.count - 1 };
+    match c.mode {
+        #lastLines -> TailStream(cfg: c, line_ring: line_ring_raw(c.count, c.byte_cap, c.delim)),
+        #lastBytes -> TailStream(cfg: c, byte_ring: ByteRing(buf: zero_buf(c.count), cap: c.count)),
+        #fromLine -> TailStream(cfg: c, skip_rem: skip),
+        #fromByte -> TailStream(cfg: c, skip_rem: skip),
+    }
+}
+
+/// Creates a bounded streaming `TailStream` from [cfg], pre-allocating its ring buffer once.
+tail_stream_new(cfg: TailRingConfig) -> TailStream | TailRingErr = match check_cfg(cfg) {
+    #ok -> stream_new_raw(cfg),
+    e -> e,
+};
+
+local feed_from_byte(st: TailStream, bs: [int], off: int, len: int) -> (TailStream, [int]) = if st.skip_rem
+    >= len { (st with { skip_rem = st.skip_rem - len, offset = st.offset + len }, []) } else {
+    out = loop i {
+        initial .acc: [int] = [];
+        while i < len - st.skip_rem;
+        acc' = acc.push(at(bs, off + st.skip_rem + i));
+    }.acc;
+    (st with { skip_rem = 0, offset = st.offset + len }, out)
+};
+
+local feed_from_line(st: TailStream, bs: [int], off: int, len: int) -> (TailStream, [int]) {
+    res = loop i {
+        initial .rem = st.skip_rem;
+        initial .out: [int] = [];
+        while i < len;
+        b = at(bs, off + i);
+        out' = if rem == 0 { out.push(b) } else { out };
+        rem' = if rem > 0 && b == st.cfg.delim { rem - 1 } else { rem };
+    };
+    (st with { skip_rem = res.rem, offset = st.offset + len }, res.out)
+}
+
+local stream_feed_raw(st: TailStream, bs: [int], off: int, len: int) -> (
+    TailStream,
+    [int],
+) = match st.cfg.mode {
+    #lastLines -> (
+        st with { line_ring = line_ring_feed_raw(st.line_ring, bs, off, len), offset = st.offset + len },
+        [],
+    ),
+    #lastBytes -> (
+        st with { byte_ring = byte_ring_feed_raw(st.byte_ring, bs, off, len), offset = st.offset + len },
+        [],
+    ),
+    #fromLine -> feed_from_line(st, bs, off, len),
+    #fromByte -> feed_from_byte(st, bs, off, len),
+};
+
+/// Feeds a byte slice into [st], returning updated stream and any immediately emitted bytes.
+tail_stream_feed_slice(st: TailStream, bs: [int], off: int, len: int) -> (TailStream, [int])
+    | TailRingErr = match check_slice(bs, off, len) { #ok -> stream_feed_raw(st, bs, off, len), e -> e };
+
+/// Feeds an entire byte chunk into [st].
+tail_stream_feed(st: TailStream, bs: [int]) -> (TailStream, [int]) | TailRingErr = tail_stream_feed_slice(
+    st,
+    bs,
+    0,
+    bs.len,
+);
+
+/// Returns a non-destructive chronological snapshot of buffered bytes in [st].
+tail_stream_snapshot(st: TailStream) -> [int] = match st.cfg.mode {
+    #lastLines -> line_ring_snapshot(st.line_ring),
+    #lastBytes -> byte_ring_snapshot(st.byte_ring),
+    _ -> [],
+};
+
+/// Resets [st] in-place for truncation or log-rotation replay without reallocating ring buffers.
+tail_stream_reset(st: TailStream) -> TailStream = st with {
+    line_ring = line_ring_reset(st.line_ring),
+    byte_ring = byte_ring_reset(st.byte_ring),
+    skip_rem = if (st.cfg.mode == #fromLine || st.cfg.mode == #fromByte) && st.cfg.count > 1 {
+        st.cfg.count - 1
+    } else { 0 },
+    offset = 0,
+};
+
+/// Evaluates a follow-mode metadata poll (`new_size`, `new_gen`), resetting in-place on rotation/truncation.
+tail_stream_follow_poll(st: TailStream, new_size: int, new_gen: int) -> (TailStream, TailFollowEvent)
+    | TailRingErr = if new_size < 0 || new_gen < 0 { #invalidOffset } else if new_gen != st.gen_id {
+    (tail_stream_reset(st) with { gen_id = new_gen }, #rotated)
+} else if new_size < st.offset { (tail_stream_reset(st), #truncated) } else if new_size > st.offset {
+    (st, #appended)
+} else { (st, #unchanged) };
+
+/// Runs a complete one-shot `tail` pass over [data] using [cfg].
+tail_ring_run_bytes(data: [int], cfg: TailRingConfig) -> [int] | TailRingErr = match check_cfg(cfg) {
+    #ok -> match check_slice(data, 0, data.len) {
+        #ok -> {
+            (st1, out) = stream_feed_raw(stream_new_raw(cfg), data, 0, data.len);
+            if cfg.mode == #lastLines || cfg.mode == #lastBytes { tail_stream_snapshot(st1) } else { out }
+        },
+        e -> e,
+    },
+    e -> e,
+};
+
+local suffix_mult(sfx: Utf8String) -> int = if sfx == "" { 1 } else if sfx == "b" { MULT_BLOCK } else if sfx
+    == "kB" { MULT_KB } else if sfx == "K" || sfx == "KiB" { MULT_KIB } else if sfx == "MB" {
+    MULT_KB * MULT_KB
+} else if sfx == "M" || sfx == "MiB" { MULT_KIB * MULT_KIB } else if sfx == "GB" {
+    MULT_KB * MULT_KB * MULT_KB
+} else if sfx == "G" || sfx == "GiB" { MULT_KIB * MULT_KIB * MULT_KIB } else { OOB_VAL };
+
+/// Parses a GNU `tail` count string (`10`, `+5`, `2K`, `4MiB`, `3kB`, `1b`) with overflow protection.
+tail_ring_parse_count(raw: Utf8String) -> TailCountSpec | TailRingErr {
+    n = raw.byte_len();
+    if n == 0 { #invalidCount } else {
+        b0 = sb(raw, 0);
+        st = loop {
+            initial .i = if b0 == CH_PLUS || b0 == CH_MINUS { 1 } else { 0 };
+            initial .acc = 0;
+            initial .digits = 0;
+            initial .ovf = false;
+            while i < n && !ovf && sb(raw, i) >= CH_ZERO && sb(raw, i) <= CH_NINE;
+            d = sb(raw, i) - CH_ZERO;
+            lim = (MAX_COUNT - d) / BASE_TEN;
+            ovf' = acc > lim;
+            acc' = if acc > lim { acc } else { acc * BASE_TEN + d };
+            digits' = digits + 1;
+            i' = i + 1;
+        };
+        if st.ovf { #countOverflow } else if st.digits == 0 { #invalidCount } else {
+            mult = suffix_mult(raw.slice(st.i, n));
+            if mult < 0 { #invalidCount } else if st.acc > MAX_COUNT / mult { #countOverflow } else {
+                TailCountSpec(count: st.acc * mult, from_start: b0 == CH_PLUS)
+            }
+        }
+    }
+}
+
+local flag_val(args: [Utf8String], i: int, ch: int, pfx: Utf8String) -> (bool, Utf8String, int) {
+    a = args[i] else #outOfBounds -> @sentinel "";
+    n = a.byte_len();
+    pn = pfx.byte_len();
+    if n >= 2 && sb(a, 0) == CH_MINUS && sb(a, 1) == ch {
+        if n > 2 { (true, a.slice(2, n), i + 1) } else if i + 1 < args.len {
+            (true, args[i + 1] else #outOfBounds -> @sentinel "", i + 2)
+        } else { (true, "", OOB_VAL) }
+    } else if n >= pn && a.slice(0, pn) == pfx { (true, a.slice(pn, n), i + 1) } else { (false, "", i) }
+}
+
+/// Parses GNU-style `tail` flags (`-n`, `-c`, `-z`, `-f`, `-b`/`--buf-bytes=`) into `TailRingConfig`.
+tail_ring_parse_args(args: [Utf8String]) -> TailRingConfig | TailRingErr {
+    st = loop {
+        initial .i = 0;
+        initial .cfg = TailRingConfig();
+        initial .err: TailRingErr | #ok = #ok;
+        while i < args.len && err == #ok;
+        a = args[i] else #outOfBounds -> @sentinel "";
+        (is_n, vn, ni_n) = flag_val(args, i, CH_N, "--lines=");
+        (is_c, vc, ni_c) = flag_val(args, i, CH_C, "--bytes=");
+        (is_b, vb, ni_b) = flag_val(args, i, CH_B, "--buf-bytes=");
+        (nc, ne, ni) = if is_n || is_c {
+            (raw, nxt) = if is_n { (vn, ni_n) } else { (vc, ni_c) };
+            if nxt < 0 { (cfg, #invalidOption, i + 1) } else {
+                match tail_ring_parse_count(raw) {
+                    TailCountSpec(count:, from_start:) -> {
+                        m = if is_n && from_start { #fromLine } else if is_n {
+                            #lastLines
+                        } else if from_start { #fromByte } else { #lastBytes };
+                        (cfg with { mode = m, count = count }, #ok, nxt)
+                    },
+                    e -> (cfg, e, nxt),
+                }
+            }
+        } else if is_b {
+            if ni_b < 0 { (cfg, #invalidOption, i + 1) } else {
+                match tail_ring_parse_count(vb) {
+                    TailCountSpec(count:, from_start:) -> if from_start || count > MAX_RING_CAP {
+                        (cfg, #invalidCapacity, ni_b)
+                    } else { (cfg with { byte_cap = count }, #ok, ni_b) },
+                    e -> (cfg, e, ni_b),
+                }
+            }
+        } else if a == "-z" || a == "--zero-terminated" { (cfg with { delim = 0 }, #ok, i + 1) } else if a
+            == "-f"
+            || a == "--follow" { (cfg with { follow = true }, #ok, i + 1) } else {
+            (cfg, #invalidOption, i + 1)
+        };
+        cfg' = nc;
+        err' = ne;
+        i' = ni;
+    };
+    match st.err { #ok -> st.cfg, e -> e }
+}
