@@ -1,0 +1,493 @@
+//! Nested-loop accumulator refinement, guarded `IR_INT_CHECKED` / `IR_INT_RC_GUARD` stripping, and direct
+//! `s1_int_*`-to-raw-`i64` range narrowing (`PortCaps = []`) for `stage1_driver.ir_opt_bigint_elim`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_cfg_preds.{CfgPreds, build_cfg_preds};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_arr_licm_ext.{rg_guard_dom_blk_fast};
+import stage1_driver.ir_opt_bigint_elim_aux.{
+    AuxGuard,
+    aux_collect_guards,
+    aux_eval_bin_rng,
+    aux_extract_cmp,
+    aux_forward_guarded_pass,
+    aux_op_bin_unpack,
+    aux_query_at,
+    aux_refine_len_loads,
+    aux_s1_int_kind,
+};
+import stage1_driver.ir_opt_bigint_elim_facts.{
+    BI_K,
+    FullRange,
+    RangeState,
+    Rctx,
+    const_of,
+    ext_name,
+    find_phi_src,
+    in_safe_i62,
+    set_fr,
+    ws_seed_empty,
+};
+import stage1_driver.ir_opt_bigint_elim_rewrite.{compact_ir_func, count_vreg_uses, strip_and_mark_dead_ext};
+import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
+import stage1_driver.lower_frames.{ExtPool};
+import x64_enc_consts.{REGBITS};
+
+local struct LoopCtx { f: IrFunc, cx: Rctx, cp: CfgPreds, gs: [AuxGuard], st: FullRange, tr: [int] }
+
+local is_acyclic_merge(cp: CfgPreds, dom: DomTree, mb: int) -> bool {
+    (pst, pen) = (gi(cp.off, mb, 0), gi(cp.off, mb + 1, 0));
+    pen > pst
+        && loop pi {
+            initial .ok = true;
+            while pi < pen - pst && ok;
+            pb = gi(cp.preds, pst + pi, -1);
+            ok' = pb >= 0 && !ir_dom_dominates(dom, mb, pb);
+        }.ok
+}
+
+local match_merge_step(lc: LoopCtx, hb: int, mb: int, q: int, sv: int, dep: int, allow_in: bool) -> (
+    bool,
+    int,
+    int,
+) {
+    (f, cp) = (lc.f, lc.cp);
+    (pst, pen) = (gi(cp.off, mb, 0), gi(cp.off, mb + 1, 0));
+    r = loop pi {
+        initial .ok = true;
+        initial .cnt = 0;
+        initial .sl = 0;
+        initial .sh = 0;
+        while pi < pen - pst && ok;
+        eb = gi(cp.preds, pst + pi, -1);
+        ebl = gi(f.block_len, eb, 0);
+        jt = gi(f.block_start, eb, 0) + ebl - 1;
+        if ebl > 0 && gi(f.ops, jt, -1) == IR[#jmp] && gi(f.a0, jt, -1) == mb {
+            esv = find_phi_src(f, gi(f.a1, jt, 0), gi(f.a2, jt, 0), sv);
+            (eo, el, eh) = match_step_chain(lc, hb, eb, q, esv, dep + 1, allow_in);
+            (ok', cnt', sl', sh') = (eo, cnt + 1, min(sl, el), max(sh, eh));
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.cnt > 0 then (true, r.sl, r.sh) else (false, 0, 0)
+}
+
+local match_step_chain(lc: LoopCtx, hb: int, pb: int, q: int, sv: int, dep: int, allow_in: bool) -> (
+    bool,
+    int,
+    int,
+) = if sv == q { (true, 0, 0) } else if sv < 0 || sv >= lc.f.ops.len || dep > 12 { (false, 0, 0) } else {
+    (f, cx) = (lc.f, lc.cx);
+    op = gi(f.ops, sv, -1);
+    (rop, u0, u1) = aux_op_bin_unpack(f, cx.exts, cx.fc, sv);
+    if rop == IR[#add] || rop == IR[#sub] {
+        (o1, l1, h1) = match_step_chain(lc, hb, pb, q, u0, dep + 1, allow_in);
+        (kb, lb, hhb, hbv, _) = aux_query_at(f, lc.cp, cx.dom, cx.vblk, lc.st, lc.gs, pb, u1);
+        if o1 && kb && hhb && in_safe_i62(lb, hbv) {
+            (dl, dh) = if rop == IR[#sub] then (l1 - hbv, h1 - lb) else (l1 + lb, h1 + hbv);
+            if in_safe_i62(dl, dh) then (true, dl, dh) else (false, 0, 0)
+        } else if rop == IR[#add] {
+            (o2, l2, h2) = match_step_chain(lc, hb, pb, q, u1, dep + 1, allow_in);
+            (ka, la, hha, hav, _) = aux_query_at(f, lc.cp, cx.dom, cx.vblk, lc.st, lc.gs, pb, u0);
+            if o2 && ka && hha && in_safe_i62(la, hav) && in_safe_i62(l2 + la, h2 + hav) {
+                (true, l2 + la, h2 + hav)
+            } else { (false, 0, 0) }
+        } else { (false, 0, 0) }
+    } else if op == IR[#select] {
+        (o1, l1, h1) = match_step_chain(lc, hb, pb, q, gi(f.a1, sv, -1), dep + 1, allow_in);
+        (o2, l2, h2) = if o1 then match_step_chain(lc, hb, pb, q, gi(f.a2, sv, -1), dep + 1, allow_in) else (
+            false,
+            0,
+            0,
+        );
+        if o2 then (true, min(l1, l2), max(h1, h2)) else (false, 0, 0)
+    } else if op == IR[#block_param] && gi(cx.vblk, sv, -1) != hb {
+        mb = gi(cx.vblk, sv, -1);
+        if mb >= 0 && ir_dom_dominates(cx.dom, hb, mb) && is_acyclic_merge(lc.cp, cx.dom, mb) {
+            match_merge_step(lc, hb, mb, q, sv, dep, allow_in)
+        } else if allow_in && mb >= 0 && ir_dom_dominates(cx.dom, hb, mb) && gi(lc.tr, mb, -1) >= 0 {
+            match_inner_loop_acc(lc, hb, mb, q, sv)
+        } else { (false, 0, 0) }
+    } else { (false, 0, 0) }
+};
+
+local match_inner_loop_acc(lc: LoopCtx, hb_out: int, hb_in: int, q_out: int, p_in: int) -> (bool, int, int) {
+    (f, cp, tin) = (lc.f, lc.cp, gi(lc.tr, hb_in, -1));
+    (pst, pen) = (gi(cp.off, hb_in, 0), gi(cp.off, hb_in + 1, 0));
+    sc = loop pi {
+        initial .ok = tin >= 0 && pen > pst;
+        initial .ins = 0;
+        initial .bks = 0;
+        initial .el = 0;
+        initial .eh = 0;
+        initial .sl = 0;
+        initial .sh = 0;
+        while pi < pen - pst && ok;
+        eb = gi(cp.preds, pst + pi, -1);
+        ebl = gi(f.block_len, eb, 0);
+        jt = gi(f.block_start, eb, 0) + ebl - 1;
+        if ebl > 0 && gi(f.ops, jt, -1) == IR[#jmp] && gi(f.a0, jt, -1) == hb_in {
+            esv = find_phi_src(f, gi(f.a1, jt, 0), gi(f.a2, jt, 0), p_in);
+            if ir_dom_dominates(lc.cx.dom, hb_in, eb) {
+                (bo, bl, bh) = match_step_chain(lc, hb_in, eb, p_in, esv, 0, false);
+                (ok', bks', sl', sh') = (bo, bks + 1, min(sl, bl), max(sh, bh));
+            } else {
+                (eo, dl, dh) = match_step_chain(lc, hb_out, eb, q_out, esv, 0, false);
+                (ok', ins', el', eh') = (eo, ins + 1, min(el, dl), max(eh, dh));
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    mx = max(abs(sc.sl), abs(sc.sh));
+    if sc.ok && sc.ins > 0 && sc.bks > 0 && (mx == 0 || tin == 0 || mx <= BI_K[#safe] div tin) {
+        (dlo, dhi) = (sc.el + min(0, sc.sl * tin), sc.eh + max(0, sc.sh * tin));
+        if in_safe_i62(dlo, dhi) then (true, dlo, dhi) else (false, 0, 0)
+    } else { (false, 0, 0) }
+}
+
+local find_up_guard(irf: IrFunc, exts: ExtPool, fc: int, hb: int, phi: int) -> (bool, int, int, int, bool) {
+    bl = gi(irf.block_len, hb, 0);
+    t = gi(irf.block_start, hb, 0) + bl - 1;
+    if bl <= 0 || gi(irf.ops, t, -1) != IR[#br_if] { (false, -1, -1, -1, false) } else {
+        (ok, ca, cb, cc, _) = aux_extract_cmp(irf, exts, fc, gi(irf.a0, t, -1));
+        (tb, fb) = (gi(irf.a1, t, -1), gi(irf.a2, t, -1));
+        if !ok || tb == fb { (false, -1, -1, -1, false) } else if ca == phi
+            && (cc == CC[#l] || cc == CC[#le]) { (true, cb, tb, fb, cc == CC[#l]) } else if cb == phi
+            && (cc == CC[#g] || cc == CC[#ge]) { (true, ca, tb, fb, cc == CC[#g]) } else {
+            (false, -1, -1, -1, false)
+        }
+    }
+}
+
+local scan_up_iv_edges(lc: LoopCtx, hb: int, phi: int, tf: (int, int)) -> (
+    bool,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    (f, cx, cp, tb, fb) = (lc.f, lc.cx, lc.cp, tf[0], tf[1]);
+    (pst, pen) = (gi(cp.off, hb, 0), gi(cp.off, hb + 1, 0));
+    sc = loop pi {
+        initial .ok = pen > pst;
+        initial .ins = 0;
+        initial .bks = 0;
+        initial .lc0 = BI_K[#len];
+        initial .hc = 0 - BI_K[#len];
+        initial .smin = BI_K[#sc];
+        initial .smax = 0;
+        while pi < pen - pst && ok;
+        pb = gi(cp.preds, pst + pi, -1);
+        pbl = gi(f.block_len, pb, 0);
+        jt = gi(f.block_start, pb, 0) + pbl - 1;
+        if pbl > 0 && gi(f.ops, jt, -1) == IR[#jmp] && gi(f.a0, jt, -1) == hb {
+            sv = find_phi_src(f, gi(f.a1, jt, 0), gi(f.a2, jt, 0), phi);
+            if ir_dom_dominates(cx.dom, hb, pb) {
+                (mk, sl, sh) = match_step_chain(lc, hb, pb, phi, sv, 0, false);
+                dg = rg_guard_dom_blk_fast(f, cp, cx.dom, cx.vblk, hb, tb, fb, pb);
+                if mk && sl >= 0 && sh <= BI_K[#sc] && dg {
+                    (bks', smin', smax') = (bks + 1, min(smin, sl), max(smax, sh));
+                } else {
+                    ok' = false;
+                };
+            } else {
+                (el, elo, eh, ehi, _) = aux_query_at(f, cp, cx.dom, cx.vblk, lc.st, lc.gs, pb, sv);
+                if el && eh && elo >= 0 - BI_K[#len] && ehi <= BI_K[#len] {
+                    (ins', lc0', hc') = (ins + 1, min(lc0, elo), max(hc, ehi));
+                } else {
+                    ok' = false;
+                };
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    (sc.ok, sc.ins, sc.bks, sc.lc0, sc.hc, sc.smin, sc.smax)
+}
+
+local refine_up_ivs_aux(irf: IrFunc, cx: Rctx, cp: CfgPreds, gs: [AuxGuard], st0: FullRange) -> (
+    FullRange,
+    [int],
+    int,
+    bool,
+) {
+    p1 = loop phi {
+        initial .st = st0;
+        initial .tr = fill_ints(irf.num_blocks, -1);
+        initial .ivs = 0;
+        initial .chg = false;
+        while phi < irf.ops.len;
+        hb = gi(cx.vblk, phi, -1);
+        if gi(irf.ops, phi, -1) == IR[#block_param] && gi(irf.types, phi, TY[#i64]) == TY[#i64] && hb > 0 {
+            (gok, lv, tb, fb, strict) = find_up_guard(irf, cx.exts, cx.fc, hb, phi);
+            (lhl, llo, lhh, lhi, _) = if gok then aux_query_at(
+                irf,
+                cp,
+                cx.dom,
+                cx.vblk,
+                st,
+                gs,
+                hb,
+                lv,
+            ) else (false, 0, false, 0, 0);
+            if gok && lhh && (!lhl || llo <= lhi) && lhi <= BI_K[#len] {
+                lcx = LoopCtx(f: irf, cx:, cp:, gs:, st:, tr:);
+                (ok, ins, bks, lc, hc, smin, smax) = scan_up_iv_edges(lcx, hb, phi, (tb, fb));
+                if ok && ins > 0 && bks > 0 {
+                    eff = if strict then lhi - 1 else lhi;
+                    hi_iv = max(hc, max(lc, eff) + smax);
+                    was0 = gi(st.known, phi, 0) == 0;
+                    (st1, d1) = if in_safe_i62(lc, hi_iv) then set_fr(st, phi, 1, lc, hi_iv, 0, 0, 1) else (
+                        st,
+                        false,
+                    );
+                    tr1 = if smin >= 1 {
+                        t_c = if eff >= lc then (eff - lc) div smin + 1 else 0;
+                        old = gi(tr, hb, -1);
+                        if old < 0 || t_c < old then si(tr, hb, t_c) else tr
+                    } else { tr };
+                    (st', tr', ivs', chg') = (st1, tr1, ivs + (if d1 && was0 then 1 else 0), chg || d1);
+                };
+            };
+        };
+    };
+    (p1.st, p1.tr, p1.ivs, p1.chg)
+}
+
+local scan_co_iv_edges(lc: LoopCtx, hb: int, q: int) -> (bool, int, int, int, int, int, int) {
+    (f, cx, cp) = (lc.f, lc.cx, lc.cp);
+    (pst, pen) = (gi(cp.off, hb, 0), gi(cp.off, hb + 1, 0));
+    sc = loop pi {
+        initial .ok = pen > pst;
+        initial .ins = 0;
+        initial .bks = 0;
+        initial .ql = BI_K[#safe];
+        initial .qh = 0 - BI_K[#safe];
+        initial .sl = 0;
+        initial .sh = 0;
+        while pi < pen - pst && ok;
+        pb = gi(cp.preds, pst + pi, -1);
+        pbl = gi(f.block_len, pb, 0);
+        jt = gi(f.block_start, pb, 0) + pbl - 1;
+        if pbl > 0 && gi(f.ops, jt, -1) == IR[#jmp] && gi(f.a0, jt, -1) == hb {
+            sv = find_phi_src(f, gi(f.a1, jt, 0), gi(f.a2, jt, 0), q);
+            if ir_dom_dominates(cx.dom, hb, pb) {
+                (mk, dl, dh) = match_step_chain(lc, hb, pb, q, sv, 0, true);
+                if mk {
+                    (bks', sl', sh') = (bks + 1, min(sl, dl), max(sh, dh));
+                } else {
+                    ok' = false;
+                };
+            } else {
+                (el, elo, eh, ehi, _) = aux_query_at(f, cp, cx.dom, cx.vblk, lc.st, lc.gs, pb, sv);
+                if el && eh && in_safe_i62(elo, ehi) {
+                    (ins', ql', qh') = (ins + 1, min(ql, elo), max(qh, ehi));
+                } else {
+                    ok' = false;
+                };
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    (sc.ok, sc.ins, sc.bks, sc.ql, sc.qh, sc.sl, sc.sh)
+}
+
+/// Refines guard-bounded upward loop IVs, exact per-header trip counts, chained additive co-IVs, and nested
+/// loop accumulators (`acc' = inner_loop(acc)`).
+aux_refine_loops_and_nested(irf: IrFunc, cx: Rctx, cp: CfgPreds, gs: [AuxGuard], st0: FullRange) -> (
+    FullRange,
+    int,
+    bool,
+) {
+    (st1, tr, ivs, chg1) = refine_up_ivs_aux(irf, cx, cp, gs, st0);
+    p2 = loop q {
+        initial .st = st1;
+        initial .chg = chg1;
+        while q < irf.ops.len;
+        hb = gi(cx.vblk, q, -1);
+        trips = if hb > 0 then gi(tr, hb, -1) else -1;
+        if trips >= 0
+            && trips <= BI_K[#len] * 2 + 1
+            && gi(irf.ops, q, -1) == IR[#block_param]
+            && gi(irf.types, q, TY[#i64]) == TY[#i64]
+            && gi(st.known, q, 0) == 0 {
+            (ok, ins, bks, ql, qh, sl, sh) = scan_co_iv_edges(
+                LoopCtx(f: irf, cx:, cp:, gs:, st:, tr:),
+                hb,
+                q,
+            );
+            mx = max(abs(sl), abs(sh));
+            mul_ok = mx == 0 || trips == 0 || mx <= BI_K[#safe] div trips;
+            if ok && ins > 0 && bks > 0 && mul_ok {
+                (dlo, dhi) = (min(0, sl * trips), max(0, sh * trips));
+                if ql >= 0 - BI_K[#safe] - dlo && qh <= BI_K[#safe] - dhi {
+                    (s2, did) = set_fr(st, q, 1, ql + dlo, qh + dhi, 0, 0, 1);
+                    (st', chg') = (s2, chg || did);
+                };
+            };
+        };
+    };
+    (p2.st, ivs, p2.chg)
+}
+
+local aux_op_safe_at(
+    op: int,
+    i: int,
+    a: (bool, int, int, int, bool),
+    b: (bool, int, int, int),
+    st: FullRange,
+) -> bool {
+    (ka, la, ha, nba, nna) = a;
+    (kb, lb, hb, nbb) = b;
+    if op == IR[#add] || op == IR[#sub] || op == IR[#mul] || op == IR[#shl] {
+        aux_eval_bin_rng(op, a, b)[0]
+    } else if op == IR[#neg] { ka && in_safe_i62(0 - ha, 0 - la) } else if op == IR[#cmp] {
+        nba == 1 && nbb == 1
+    } else if op == IR[#and] {
+        nba == 1
+            && nbb == 1
+            && (ka && la >= 0 && ha <= BI_K[#safe]
+                || kb && lb >= 0 && hb <= BI_K[#safe]
+                || ka && kb && in_safe_i62(la, ha) && in_safe_i62(lb, hb))
+    } else if op == IR[#or] || op == IR[#xor] {
+        nba == 1 && nbb == 1 && (gi(st.known, i, 0) == 1 || aux_eval_bin_rng(op, a, b)[0])
+    } else if op == IR[#sar] { nba == 1 && kb && lb >= 0 && hb <= 62 } else if op == IR[#div]
+        || op == IR[#mod] {
+        ka && kb
+            || nba == 1
+                && kb
+                && (op == IR[#mod] && lb >= 1 && hb <= BI_K[#safe]
+                    || op == IR[#div] && lb >= 2 && (nna || lb >= 3))
+    } else { false }
+}
+
+local s1_kind_ir_op(kd: int) -> int = if kd == 1 { IR[#add] } else if kd == 2 { IR[#sub] } else if kd == 3 {
+    IR[#mul]
+} else if kd == 4 { IR[#cmp] } else if kd == 5 { IR[#and] } else if kd == 6 { IR[#or] } else { IR[#xor] };
+
+local aux_apply_narrow_fn(
+    irf: IrFunc,
+    exts: ExtPool,
+    fc: int,
+    cp: CfgPreds,
+    dt: DomTree,
+    bm: [int],
+    st: FullRange,
+    gs: [AuxGuard],
+) -> (IrFunc, int, int) {
+    uses = count_vreg_uses(irf);
+    (nimm0, dead0, ds0, dr0) = strip_and_mark_dead_ext(irf, exts, fc, st);
+    rw = loop i {
+        initial .ops = irf.ops;
+        initial .a0 = irf.a0;
+        initial .a1 = irf.a1;
+        initial .a2 = irf.a2;
+        initial .imm = nimm0;
+        initial .dead = dead0;
+        initial .ds = ds0;
+        initial .dr = dr0;
+        while i < irf.ops.len;
+        (op, ua, ub, b) = (gi(ops, i, -1), gi(a0, i, -1), gi(a1, i, -1), gi(bm, i, -1));
+        if op == IR[#call] && ua >= fc && b >= 0 && gi(irf.secret, i, 0) == 0 {
+            nm = ext_name(exts, fc, ua);
+            kd = aux_s1_int_kind(nm);
+            ar = if kd == 4 then 3 else 2;
+            if kd > 0 && gi(a2, i, -1) == ar && ub >= 0 && ub + ar <= irf.call_args.len {
+                (u0, u1, nop) = (gi(irf.call_args, ub, -1), gi(irf.call_args, ub + 1, -1), s1_kind_ir_op(kd));
+                (h0l, l0, h0h, h0, nb0) = aux_query_at(irf, cp, dt, bm, st, gs, b, u0);
+                (h1l, l1, h1h, h1, nb1) = aux_query_at(irf, cp, dt, bm, st, gs, b, u1);
+                (ck, cc) = if kd == 4 then const_of(irf, gi(irf.call_args, ub + 2, -1)) else (true, 0);
+                nna = h0l && l0 >= 0 || gi(st.nn, u0, 0) == 1;
+                ok = ck
+                    && (kd != 4 || cc >= 0 && cc <= REGBITS[#cc_max])
+                    && aux_op_safe_at(nop, i, (h0l && h0h, l0, h0, nb0, nna), (h1l && h1h, l1, h1, nb1), st);
+                if ok {
+                    (ops', a0', a1', a2', imm', ds') = (
+                        si(ops, i, nop),
+                        si(a0, i, u0),
+                        si(a1, i, u1),
+                        si(a2, i, cc),
+                        si(imm, i, 0),
+                        ds + 1,
+                    );
+                };
+            } else if gi(irf.imm, i, 0) == IR_INT_RC_GUARD
+                && gi(dead, i, 0) == 0
+                && gi(a2, i, 0) == 1
+                && gi(uses, i, 0) == 0
+                && (nm == "" || nm == "s1_int_dup" || nm == "s1_int_drop") {
+                av = gi(irf.call_args, ub, -1);
+                if av >= 0 && aux_query_at(irf, cp, dt, bm, st, gs, b, av)[4] == 1 {
+                    (dead', dr') = (si(dead, i, 1), dr + 1);
+                };
+            };
+        } else if gi(imm, i, 0) == IR_INT_CHECKED && b >= 0 {
+            (h0l, l0, h0h, h0, nb0) = aux_query_at(irf, cp, dt, bm, st, gs, b, ua);
+            (h1l, l1, h1h, h1, nb1) = aux_query_at(irf, cp, dt, bm, st, gs, b, ub);
+            nna = h0l && l0 >= 0 || gi(st.nn, ua, 0) == 1;
+            if aux_op_safe_at(op, i, (h0l && h0h, l0, h0, nb0, nna), (h1l && h1h, l1, h1, nb1), st) {
+                (imm', ds') = (si(imm, i, 0), ds + 1);
+            };
+        };
+    };
+    if rw.ds == 0 && rw.dr == 0 { (irf, 0, 0) } else {
+        c0 = irf with { ops = rw.ops, a0 = rw.a0, a1 = rw.a1, a2 = rw.a2, imm = rw.imm };
+        cand = if rw.dr > 0 then compact_ir_func(c0, c0.imm, rw.dead) else c0;
+        if ir_validate(cand) is [int] then (cand, rw.ds, rw.dr) else (irf, 0, 0)
+    }
+}
+
+local has_narrow_work(irf: IrFunc, exts: ExtPool, fc: int) -> bool = loop i {
+    initial .hit = false;
+    while i < irf.ops.len && !hit;
+    (im, op, u0) = (gi(irf.imm, i, 0), gi(irf.ops, i, -1), gi(irf.a0, i, -1));
+    hit' = im == IR_INT_CHECKED
+        || im == IR_INT_RC_GUARD
+        || op == IR[#call] && u0 >= fc && aux_s1_int_kind(ext_name(exts, fc, u0)) > 0;
+}.hit;
+
+/// Runs guarded range + nested-loop accumulator refinement and strips proven-safe BigInt checks / `s1_int_*`
+/// calls on [irf], gated fail-closed by `ir_validate`.
+aux_narrow_bigint_fn(irf: IrFunc, exts: ExtPool, fc: int) -> (IrFunc, int, int) {
+    if irf.cryptosafe || !has_narrow_work(irf, exts, fc) {
+        return (irf, 0, 0);
+    };
+    (bm, dt) = (ir_build_block_map(irf), ir_build_dom_tree(irf));
+    (ok, st0, _) = analyze_int_ranges_ext(
+        irf,
+        exts,
+        fc,
+        RangeState(known: [], lo: [], hi: []),
+        [],
+        ws_seed_empty(),
+    );
+    if !ok || !(bm is [int]) || !(dt is DomTree) {
+        return (irf, 0, 0);
+    };
+    (cp, z) = (build_cfg_preds(irf), fill_ints(irf.ops.len, 0));
+    cx = Rctx(exts:, fc:, vblk: bm, dom: dt, fb: z, f64r: z, iar: z, ws: ws_seed_empty());
+    st1 = aux_refine_len_loads(irf, exts, fc, st0);
+    fix = loop pass {
+        initial .st = st1;
+        initial .go = true;
+        while pass < 6 && go;
+        g1 = aux_collect_guards(irf, cp, dt, bm, exts, fc, st);
+        (s1, c1) = aux_forward_guarded_pass(irf, exts, fc, cp, dt, bm, g1, st);
+        (s2, _, c2) = aux_refine_loops_and_nested(irf, cx, cp, g1, s1);
+        (s3, c3) = if c2 then aux_forward_guarded_pass(irf, exts, fc, cp, dt, bm, g1, s2) else (s2, false);
+        (st', go') = (s3, c1 || c2 || c3);
+    };
+    gs_f = aux_collect_guards(irf, cp, dt, bm, exts, fc, fix.st);
+    aux_apply_narrow_fn(irf, exts, fc, cp, dt, bm, fix.st, gs_f)
+}
