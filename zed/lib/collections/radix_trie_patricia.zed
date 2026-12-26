@@ -1,0 +1,469 @@
+//! Pure-Zed (`PortCaps = []`) persistent flat-arena compressed Radix / Patricia Trie
+//! (`zed/lib/collections/radix_trie_patricia.zed`).
+//!
+//! Stores `Bytes -> int` mappings (with `Utf8String` convenience wrappers) in flat parallel arena arrays
+//! using O(log k) binary-searched sorted byte-edge child tables, slot recycling via a free list, and maximal
+//! path compression on both insert and delete. Under Perceus reference counting, unique (`rc == 1`) updates
+//! mutate arena slots in place while shared snapshots remain value-persistent with zero leaks.
+
+PortCaps = [];
+
+import collections.radix_trie_patricia_helpers.{
+    PatDfsFrame,
+    arr_insert_int,
+    arr_remove_int,
+    bsearch_byte,
+    fbyte,
+    find_prefix_root_raw,
+    gb,
+    gi,
+    gii,
+    lcp_at,
+    lower_bound_byte,
+    push_children_rev_raw,
+    sb,
+    si,
+    sii,
+    walk_exact_raw,
+};
+
+local PC = { #none -> -1, #root -> 0, #no -> 0, #yes -> 1 };
+
+/// Fail-closed error atoms returned by [PatriciaTrie] operations.
+type PatriciaErr = #notFound | #empty | #alreadyExists | #invalidLimit;
+
+/// Key-value pair returned by ordered scans, full enumeration, and min/max queries.
+struct PatriciaEntry { key: Bytes, val: int }
+
+/// Result of a longest-prefix match in a [PatriciaTrie], carrying matched key, value, and byte length.
+struct PatriciaPrefixMatch { key: Bytes, val: int, matched_len: int }
+
+/// Result of a fail-closed deletion from a [PatriciaTrie], carrying the updated trie and removed pair.
+struct PatriciaDeleteResult { trie: PatriciaTrie, key: Bytes, val: int }
+
+/// Persistent flat-arena compressed Radix / Patricia Trie mapping `Bytes -> int`.
+struct PatriciaTrie {
+    size: int,
+    live_nodes: int,
+    edge_label: [Bytes],
+    edge_first: [int],
+    is_terminal: [int],
+    values: [int],
+    child_bytes: [[int]],
+    child_nodes: [[int]],
+    free_slots: [int],
+}
+
+local init_slot(
+    t: PatriciaTrie,
+    id: int,
+    lbl: Bytes,
+    term: int,
+    val: int,
+    cb: [int],
+    cn: [int],
+) -> PatriciaTrie = t with {
+    edge_label = sb(t.edge_label, id, lbl),
+    edge_first = si(t.edge_first, id, fbyte(lbl)),
+    is_terminal = si(t.is_terminal, id, term),
+    values = si(t.values, id, val),
+    child_bytes = sii(t.child_bytes, id, cb),
+    child_nodes = sii(t.child_nodes, id, cn),
+};
+
+local alloc_node(t: PatriciaTrie, lbl: Bytes, term: int, val: int, cb: [int], cn: [int]) -> (
+    PatriciaTrie,
+    int,
+) = match t.free_slots.pop() {
+    #empty -> (
+        t with {
+            live_nodes = t.live_nodes + 1,
+            edge_label = t.edge_label.push(lbl),
+            edge_first = t.edge_first.push(fbyte(lbl)),
+            is_terminal = t.is_terminal.push(term),
+            values = t.values.push(val),
+            child_bytes = t.child_bytes.push(cb),
+            child_nodes = t.child_nodes.push(cn),
+        },
+        t.edge_label.len,
+    ),
+    pair -> (
+        init_slot(
+            t with { live_nodes = t.live_nodes + 1, free_slots = pair[0] },
+            pair[1],
+            lbl,
+            term,
+            val,
+            cb,
+            cn,
+        ),
+        pair[1],
+    ),
+};
+
+local free_node(t: PatriciaTrie, u: int) -> PatriciaTrie = if u <= PC[#root] || u >= t.edge_label.len {
+    t
+} else {
+    init_slot(
+        t with { live_nodes = t.live_nodes - 1, free_slots = t.free_slots.push(u) },
+        u,
+        Bytes(),
+        0,
+        0,
+        [],
+        [],
+    )
+};
+
+local add_child(t: PatriciaTrie, p: int, b: int, c: int) -> PatriciaTrie {
+    cb = gii(t.child_bytes, p);
+    cn = gii(t.child_nodes, p);
+    s = lower_bound_byte(cb, b);
+    t with {
+        child_bytes = sii(t.child_bytes, p, arr_insert_int(cb, s, b)),
+        child_nodes = sii(t.child_nodes, p, arr_insert_int(cn, s, c)),
+    }
+}
+
+local set_child(t: PatriciaTrie, p: int, s: int, c: int) -> PatriciaTrie = t with {
+    child_nodes = sii(t.child_nodes, p, si(gii(t.child_nodes, p), s, c)),
+};
+
+local rm_child(t: PatriciaTrie, p: int, s: int) -> PatriciaTrie = t with {
+    child_bytes = sii(t.child_bytes, p, arr_remove_int(gii(t.child_bytes, p), s)),
+    child_nodes = sii(t.child_nodes, p, arr_remove_int(gii(t.child_nodes, p), s)),
+};
+
+local collapse_one(t: PatriciaTrie, p: int, ps: int, u: int) -> PatriciaTrie {
+    cn = gii(t.child_nodes, u);
+    if p < 0 || cn.len != 1 { t } else {
+        c = cn[0];
+        merged = gb(t.edge_label, u) ++ gb(t.edge_label, c);
+        t1 = t with {
+            edge_label = sb(t.edge_label, c, merged),
+            edge_first = si(t.edge_first, c, fbyte(merged)),
+        };
+        free_node(set_child(t1, p, ps, c), u)
+    }
+}
+
+local split_insert(
+    t: PatriciaTrie,
+    u: int,
+    slot: int,
+    c: int,
+    key: Bytes,
+    pos: int,
+    lcp: int,
+    val: int,
+) -> PatriciaTrie {
+    edge = gb(t.edge_label, c);
+    pfx = edge.slice(0, lcp);
+    rem_c = edge.slice(lcp, edge.len);
+    bc = rem_c[0];
+    if pos + lcp == key.len {
+        (t1, mid) = alloc_node(t, pfx, PC[#yes], val, [bc], [c]);
+        t2 = t1 with {
+            size = t1.size + 1,
+            edge_label = sb(t1.edge_label, c, rem_c),
+            edge_first = si(t1.edge_first, c, bc),
+        };
+        set_child(t2, u, slot, mid)
+    } else {
+        rem_k = key.slice(pos + lcp, key.len);
+        bk = rem_k[0];
+        (t1, leaf) = alloc_node(t, rem_k, PC[#yes], val, [], []);
+        (cb, cn) = if bc < bk { ([bc, bk], [c, leaf]) } else { ([bk, bc], [leaf, c]) };
+        (t2, mid) = alloc_node(t1, pfx, PC[#no], 0, cb, cn);
+        t3 = t2 with {
+            size = t2.size + 1,
+            edge_label = sb(t2.edge_label, c, rem_c),
+            edge_first = si(t2.edge_first, c, bc),
+        };
+        set_child(t3, u, slot, mid)
+    }
+}
+
+/// Creates an empty compressed byte-prefix [PatriciaTrie].
+patricia_new() -> PatriciaTrie = PatriciaTrie(
+    size: 0,
+    live_nodes: 1,
+    edge_label: [Bytes()],
+    edge_first: [PC[#none]],
+    is_terminal: [PC[#no]],
+    values: [0],
+    child_bytes: [[]],
+    child_nodes: [[]],
+    free_slots: [],
+);
+
+/// Returns the number of stored key-value entries in [t].
+patricia_len(t: PatriciaTrie) -> int = t.size;
+
+/// Returns `true` iff [t] contains no stored entries.
+patricia_is_empty(t: PatriciaTrie) -> bool = t.size == 0;
+
+/// Returns the number of currently live compressed nodes in [t] (including the root).
+patricia_node_count(t: PatriciaTrie) -> int = t.live_nodes;
+
+/// Inserts or updates `(key, val)` in [t], splitting compressed edges as needed while preserving maximal
+/// Patricia path compression.
+patricia_insert(t: PatriciaTrie, key: Bytes, val: int) -> PatriciaTrie = loop _step {
+    initial .u = PC[#root];
+    initial .pos = 0;
+    initial .cur_t = t;
+    initial .done = false;
+    while !done;
+    if pos == key.len {
+        cur_t' = if gi(cur_t.is_terminal, u, PC[#no]) == PC[#yes] {
+            cur_t with { values = si(cur_t.values, u, val) }
+        } else {
+            cur_t with {
+                size = cur_t.size + 1,
+                is_terminal = si(cur_t.is_terminal, u, PC[#yes]),
+                values = si(cur_t.values, u, val),
+            }
+        };
+        done' = true;
+    } else {
+        b = key[pos];
+        slot = bsearch_byte(gii(cur_t.child_bytes, u), b);
+        if slot < 0 {
+            rem = key.slice(pos, key.len);
+            (t1, leaf) = alloc_node(cur_t, rem, PC[#yes], val, [], []);
+            cur_t' = add_child(t1, u, b, leaf) with { size = t1.size + 1 };
+            done' = true;
+        } else {
+            c = gi(gii(cur_t.child_nodes, u), slot, PC[#none]);
+            edge = gb(cur_t.edge_label, c);
+            lcp = lcp_at(edge, key, pos);
+            if lcp == edge.len {
+                u' = c;
+                pos' = pos + lcp;
+            } else {
+                cur_t' = split_insert(cur_t, u, slot, c, key, pos, lcp, val);
+                done' = true;
+            };
+        };
+    };
+}.cur_t;
+
+/// Fail-closed insert: inserts `(key, val)` into [t] only if [key] is absent, else returns `#alreadyExists`.
+patricia_insert_if_absent(t: PatriciaTrie, key: Bytes, val: int) -> PatriciaTrie
+    | PatriciaErr = if patricia_contains(t, key) { #alreadyExists } else { patricia_insert(t, key, val) };
+
+/// Convenience wrapper inserting or updating a UTF-8 string key in [t].
+patricia_insert_str(t: PatriciaTrie, key: Utf8String, val: int) -> PatriciaTrie = patricia_insert(
+    t,
+    key.bytes(),
+    val,
+);
+
+/// Looks up exact byte key [key] in [t], returning its stored value or `#notFound`.
+patricia_get(t: PatriciaTrie, key: Bytes) -> int | PatriciaErr {
+    w = walk_exact_raw(t.edge_label, t.child_bytes, t.child_nodes, key);
+    if w.matched && gi(t.is_terminal, w.node, PC[#no]) == PC[#yes] { gi(t.values, w.node, 0) } else {
+        #notFound
+    }
+}
+
+/// Convenience wrapper looking up exact UTF-8 string key [key] in [t], or `#notFound`.
+patricia_get_str(t: PatriciaTrie, key: Utf8String) -> int | PatriciaErr = patricia_get(t, key.bytes());
+
+/// Returns `true` iff exact byte key [key] is stored in [t].
+patricia_contains(t: PatriciaTrie, key: Bytes) -> bool = match patricia_get(t, key) {
+    #notFound -> false,
+    _ -> true,
+};
+
+/// Deletes exact byte key [key] from [t] with maximal path re-compression, returning [PatriciaDeleteResult]
+/// or `#notFound` if [key] is absent.
+patricia_delete(t: PatriciaTrie, key: Bytes) -> PatriciaDeleteResult | PatriciaErr {
+    w = walk_exact_raw(t.edge_label, t.child_bytes, t.child_nodes, key);
+    if !w.matched || gi(t.is_terminal, w.node, PC[#no]) != PC[#yes] { #notFound } else {
+        old_val = gi(t.values, w.node, 0);
+        t1 = t with {
+            size = t.size - 1,
+            is_terminal = si(t.is_terminal, w.node, PC[#no]),
+            values = si(t.values, w.node, 0),
+        };
+        t_out = if w.node == PC[#root] { t1 } else {
+            k_cnt = gii(t1.child_nodes, w.node).len;
+            if k_cnt >= 2 { t1 } else if k_cnt == 1 {
+                collapse_one(t1, w.parent, w.parent_slot, w.node)
+            } else {
+                t2 = free_node(rm_child(t1, w.parent, w.parent_slot), w.node);
+                if w.parent != PC[#root]
+                    && gi(t2.is_terminal, w.parent, PC[#no]) == PC[#no]
+                    && gii(t2.child_nodes, w.parent).len == 1 {
+                    collapse_one(t2, w.grand, w.grand_slot, w.parent)
+                } else { t2 }
+            }
+        };
+        PatriciaDeleteResult(trie: t_out, key:, val: old_val)
+    }
+}
+
+/// Convenience wrapper deleting exact UTF-8 string key [key] from [t], or `#notFound`.
+patricia_delete_str(t: PatriciaTrie, key: Utf8String) -> PatriciaDeleteResult | PatriciaErr = patricia_delete(
+    t,
+    key.bytes(),
+);
+
+/// Finds the longest stored key in [t] that is a byte prefix of [query], or `#notFound` if none matches.
+patricia_longest_prefix(t: PatriciaTrie, query: Bytes) -> PatriciaPrefixMatch | PatriciaErr {
+    st = loop _step {
+        initial .u = PC[#root];
+        initial .pos = 0;
+        initial .found = gi(t.is_terminal, PC[#root], PC[#no]) == PC[#yes];
+        initial .best_len = 0;
+        initial .best_val = gi(t.values, PC[#root], 0);
+        initial .cont = true;
+        while pos < query.len && cont;
+        slot = bsearch_byte(gii(t.child_bytes, u), query[pos]);
+        if slot < 0 {
+            cont' = false;
+        } else {
+            c = gi(gii(t.child_nodes, u), slot, PC[#none]);
+            edge = gb(t.edge_label, c);
+            if lcp_at(edge, query, pos) == edge.len {
+                npos = pos + edge.len;
+                u' = c;
+                pos' = npos;
+                if gi(t.is_terminal, c, PC[#no]) == PC[#yes] {
+                    found' = true;
+                    best_len' = npos;
+                    best_val' = gi(t.values, c, 0);
+                };
+            } else {
+                cont' = false;
+            };
+        };
+    };
+    if st.found {
+        PatriciaPrefixMatch(key: query.slice(0, st.best_len), val: st.best_val, matched_len: st.best_len)
+    } else { #notFound }
+}
+
+/// Convenience wrapper finding the longest stored prefix match for UTF-8 string [query], or `#notFound`.
+patricia_longest_prefix_str(t: PatriciaTrie, query: Utf8String) -> PatriciaPrefixMatch
+    | PatriciaErr = patricia_longest_prefix(t, query.bytes());
+
+/// Scans entries whose keys start with [prefix] in strict unsigned-byte lexicographical order, returning up
+/// to [limit] entries or `#invalidLimit` if `limit < 0`.
+patricia_prefix_scan(t: PatriciaTrie, prefix: Bytes, limit: int) -> [PatriciaEntry] | PatriciaErr {
+    if limit < 0 { #invalidLimit } else if limit == 0 { [] } else {
+        pr = find_prefix_root_raw(t.edge_label, t.child_bytes, t.child_nodes, prefix);
+        if !pr.found { [] } else {
+            loop _step {
+                initial .stk: [PatDfsFrame] = [PatDfsFrame(node: pr.node, key: pr.key)];
+                initial .out: [PatriciaEntry] = [];
+                while stk.len > 0 && out.len < limit;
+                pop = match stk.pop() {
+                    #empty -> (stk, PatDfsFrame(node: PC[#none], key: Bytes())),
+                    pair -> pair,
+                };
+                fr = pop[1];
+                if fr.node < 0 {
+                    stk' = pop[0];
+                } else {
+                    out1 = if gi(t.is_terminal, fr.node, PC[#no]) == PC[#yes] {
+                        out.push(PatriciaEntry(key: fr.key, val: gi(t.values, fr.node, 0)))
+                    } else { out };
+                    out' = out1;
+                    stk' = if out1.len < limit {
+                        push_children_rev_raw(t.edge_label, t.child_nodes, pop[0], fr.node, fr.key)
+                    } else { pop[0] };
+                };
+            }.out
+        }
+    }
+}
+
+/// Returns all entries in [t] whose keys start with [prefix] in strict unsigned-byte lexicographical order.
+patricia_prefix_scan_all(t: PatriciaTrie, prefix: Bytes) -> [PatriciaEntry] = match patricia_prefix_scan(
+    t,
+    prefix,
+    t.size,
+) {
+    #notFound -> [],
+    #empty -> [],
+    #alreadyExists -> [],
+    #invalidLimit -> [],
+    xs -> xs,
+};
+
+/// Convenience wrapper scanning entries matching UTF-8 string [prefix] up to [limit], or `#invalidLimit`.
+patricia_prefix_scan_str(t: PatriciaTrie, prefix: Utf8String, limit: int) -> [PatriciaEntry]
+    | PatriciaErr = patricia_prefix_scan(t, prefix.bytes(), limit);
+
+/// Counts stored entries in [t] whose keys start with [prefix].
+patricia_prefix_count(t: PatriciaTrie, prefix: Bytes) -> int {
+    pr = find_prefix_root_raw(t.edge_label, t.child_bytes, t.child_nodes, prefix);
+    if !pr.found { 0 } else {
+        loop _step {
+            initial .stk: [int] = [pr.node];
+            initial .cnt = 0;
+            while stk.len > 0;
+            pop = match stk.pop() { #empty -> (stk, PC[#none]), pair -> pair };
+            u = pop[1];
+            if u < 0 {
+                stk' = pop[0];
+            } else {
+                cnt' = cnt + gi(t.is_terminal, u, PC[#no]);
+                kids = gii(t.child_nodes, u);
+                stk' = loop j {
+                    initial .acc = pop[0];
+                    while j < kids.len;
+                    acc*.push(kids[j]);
+                }.acc;
+            };
+        }.cnt
+    }
+}
+
+/// Returns all stored entries in [t] in strict unsigned-byte lexicographical order.
+patricia_entries(t: PatriciaTrie) -> [PatriciaEntry] = patricia_prefix_scan_all(t, Bytes());
+
+/// Returns the lexicographically smallest entry in [t], or `#empty` if [t] has no entries.
+patricia_min(t: PatriciaTrie) -> PatriciaEntry | PatriciaErr {
+    if t.size == 0 { #empty } else {
+        st = loop _step {
+            initial .u = PC[#root];
+            initial .acc = Bytes();
+            initial .done = gi(t.is_terminal, PC[#root], PC[#no]) == PC[#yes];
+            while !done;
+            kids = gii(t.child_nodes, u);
+            if kids.len == 0 {
+                done' = true;
+            } else {
+                c = kids[0];
+                u' = c;
+                acc' = acc ++ gb(t.edge_label, c);
+                done' = gi(t.is_terminal, c, PC[#no]) == PC[#yes];
+            };
+        };
+        PatriciaEntry(key: st.acc, val: gi(t.values, st.u, 0))
+    }
+}
+
+/// Returns the lexicographically largest entry in [t], or `#empty` if [t] has no entries.
+patricia_max(t: PatriciaTrie) -> PatriciaEntry | PatriciaErr {
+    if t.size == 0 { #empty } else {
+        st = loop _step {
+            initial .u = PC[#root];
+            initial .acc = Bytes();
+            initial .done = false;
+            while !done;
+            kids = gii(t.child_nodes, u);
+            if kids.len == 0 {
+                done' = true;
+            } else {
+                c = kids[kids.len - 1];
+                u' = c;
+                acc' = acc ++ gb(t.edge_label, c);
+            };
+        };
+        PatriciaEntry(key: st.acc, val: gi(t.values, st.u, 0))
+    }
+}
