@@ -1,0 +1,445 @@
+//! Bounded `i64` bitwise (`bitAnd`/`bitOr`/`bitXor`/`bitShr`/`bitShl`), non-overflowing arithmetic, and dead
+//! `s1_int_drop`/`s1_int_dup` inlining pass (`PortCaps = []`) for `stage1_driver.ir_opt_bigint_elim`.
+//!
+//! Plain scalar `local` constants only (zero module-level heap Map/List literals). Fails closed via
+//! `ir_validate` and preserves `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_cfg_preds.{CfgPreds, build_cfg_preds};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.ir_opt_bigint_elim_aux.{
+    AuxGuard,
+    aux_collect_guards,
+    aux_eval_bin_rng,
+    aux_forward_guarded_pass,
+    aux_query_at,
+    aux_refine_len_loads,
+    aux_s1_int_kind,
+};
+import stage1_driver.ir_opt_bigint_elim_facts.{
+    FullRange,
+    RangeState,
+    Rctx,
+    WsSeed,
+    const_of,
+    ext_name,
+    in_safe_i62,
+    set_fr,
+    ws_seed_empty,
+};
+import stage1_driver.ir_opt_bigint_elim_range.{aux_refine_loops_and_nested};
+import stage1_driver.ir_opt_bigint_elim_rewrite.{compact_ir_func, count_vreg_uses, ext_safe_arr_bi};
+import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
+import stage1_driver.lower_frames.{ExtPool};
+
+BI_SAFE = 4611686018427387903;
+
+BI_I64_MAX = 9223372036854775807;
+
+BI_MP = 16;
+
+/// Telemetry counters produced by bounded-`i64` bitwise, shift, arithmetic, and drop inlining.
+struct BoundedBitopsStats {
+    fns_scanned: int,
+    fns_skipped_cryptosafe: int,
+    bitops_inlined: int,
+    shifts_inlined: int,
+    arith_inlined: int,
+    checks_stripped: int,
+    drops_elided: int,
+}
+
+struct AnaCtx { f: IrFunc, exts: ExtPool, fc: int, cp: CfgPreds, dt: DomTree, bm: [int] }
+
+struct AnaRes { ac: AnaCtx, st: FullRange, gs: [AuxGuard] }
+
+struct SeedIn { ps: RangeState, pnb: [int], ws: WsSeed, bf: [int], ob: int, bad: [int] }
+
+/// Returns a zeroed [BoundedBitopsStats] record.
+bounded_bitops_stats_zero() -> BoundedBitopsStats = BoundedBitopsStats(
+    fns_scanned: 0,
+    fns_skipped_cryptosafe: 0,
+    bitops_inlined: 0,
+    shifts_inlined: 0,
+    arith_inlined: 0,
+    checks_stripped: 0,
+    drops_elided: 0,
+);
+
+/// Classifies `s1_int_*` names (`1=add..4=cmp, 5=and, 6=or, 7=xor, 8=shr, 9=shl, 10=drop, 11=dup`).
+bitop_call_kind(nm: Utf8String) -> int {
+    k = aux_s1_int_kind(nm);
+    if k > 0 { k } else if nm == "s1_int_shr" { 8 } else if nm == "s1_int_shl" { 9 } else if nm
+        == "s1_int_drop" { 10 } else if nm == "s1_int_dup" { 11 } else { 0 }
+}
+
+local pow2_mask_bi(x: int) -> int = if x <= 0 { 0 } else if x >= BI_SAFE { BI_SAFE } else {
+    loop {
+        initial .m = 1;
+        while m < x && m < BI_SAFE;
+        m' = m * 2 + 1;
+    }.m
+};
+
+kind_op(kd: int) -> int = if kd == 1 { IR[#add] } else if kd == 2 { IR[#sub] } else if kd == 3 {
+    IR[#mul]
+} else if kd == 4 { IR[#cmp] } else if kd == 5 { IR[#and] } else if kd == 6 { IR[#or] } else if kd == 7 {
+    IR[#xor]
+} else if kd == 8 { IR[#sar] } else if kd == 9 { IR[#shl] } else { -1 };
+
+unpack_bitop(f: IrFunc, exts: ExtPool, fc: int, i: int) -> (int, int, int) {
+    (op, u0, u1, ca) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), f.call_args);
+    if op >= IR[#and] && op <= IR[#xor] || op >= IR[#shl] && op <= IR[#shr] { (op, u0, u1) } else if op
+        == IR[#call]
+        && gi(f.a2, i, -1) == 2
+        && u0 >= fc
+        && u1 >= 0
+        && u1 + 2 <= ca.len {
+        kd = bitop_call_kind(ext_name(exts, fc, u0));
+        if kd >= 5 && kd <= 9 then (kind_op(kd), gi(ca, u1, -1), gi(ca, u1 + 1, -1)) else (-1, -1, -1)
+    } else { (-1, -1, -1) }
+}
+
+q_op(ac: AnaCtx, st: FullRange, gs: [AuxGuard], b: int, v: int) -> (bool, int, int, int, bool) {
+    a = aux_query_at(ac.f, ac.cp, ac.dt, ac.bm, st, gs, b, v);
+    (a[0] && a[2], a[1], a[3], a[4], a[0] && a[1] >= 0 && a[4] == 1)
+}
+
+local eval_cmp_rng(cc: int, a: (bool, int, int, int, bool), b: (bool, int, int, int)) -> (
+    bool,
+    int,
+    int,
+    int,
+) {
+    if !a[0] || !b[0] { (false, 0, 0, 0) } else {
+        (la, ha, lb, hb) = (a[1], a[2], b[1], b[2]);
+        rv = if cc == CC[#ge] { if la >= hb then 1 else if ha < lb then 0 else -1 } else if cc == CC[#g] {
+            if la > hb then 1 else if ha <= lb then 0 else -1
+        } else if cc == CC[#l] { if ha < lb then 1 else if la >= hb then 0 else -1 } else if cc == CC[#le] {
+            if ha <= lb then 1 else if la > hb then 0 else -1
+        } else if cc == CC[#e] {
+            if la == ha && lb == hb && la == lb then 1 else if ha < lb || la > hb then 0 else -1
+        } else if cc == CC[#ne] {
+            if la == ha && lb == hb && la == lb then 0 else if ha < lb || la > hb then 1 else -1
+        } else if la >= 0 && lb >= 0 {
+            if cc == CC[#b] { if ha < lb then 1 else if la >= hb then 0 else -1 } else if cc == CC[#be] {
+                if ha <= lb then 1 else if la > hb then 0 else -1
+            } else if cc == CC[#a] { if la > hb then 1 else if ha <= lb then 0 else -1 } else if cc
+                == CC[#ae] { if la >= hb then 1 else if ha < lb then 0 else -1 } else { -1 }
+        } else { -1 };
+        if rv >= 0 then (true, rv, rv, 1) else (false, 0, 0, 0)
+    }
+}
+
+local eval_bitop_extra(op: int, a: (bool, int, int, int, bool), b: (bool, int, int, int)) -> (
+    bool,
+    int,
+    int,
+    int,
+) {
+    if op == IR[#or] && a[0] && b[0] && b[1] == 0 && b[2] == 0 {
+        return (true, a[1], a[2], 1);
+    };
+    r0 = aux_eval_bin_rng(op, a, b);
+    if r0[0] { r0 } else if op >= IR[#and] && op <= IR[#xor] && a[0] && b[0] {
+        m = pow2_mask_bi(max(max(abs(a[1]), abs(a[2])), max(abs(b[1]), abs(b[2]))));
+        if m <= BI_SAFE - 1 then (true, 0 - m - 1, m, 1) else (false, 0, 0, 1)
+    } else if (op == IR[#shr] || op == IR[#sar]) && b[0] && b[1] >= 2 && b[2] <= 62 && a[3] == 1 {
+        lim = shr(BI_I64_MAX, b[1]);
+        if op == IR[#shr] then (true, 0, shr(BI_SAFE, b[1] - 2), 1) else (true, 0 - lim - 1, lim, 1)
+    } else { r0 }
+}
+
+local op_inline_safe(op: int, a: (bool, int, int, int, bool), b: (bool, int, int, int)) -> bool {
+    (ka, la, ha, nba, _) = a;
+    (kb, lb, hb, nbb) = b;
+    if op == IR[#add] || op == IR[#sub] || op == IR[#mul] || op == IR[#shl] {
+        aux_eval_bin_rng(op, a, b)[0]
+    } else if op == IR[#neg] { ka && in_safe_i62(0 - ha, 0 - la) } else if op == IR[#cmp] {
+        nba == 1 && nbb == 1
+    } else if op == IR[#and] {
+        nba == 1 && nbb == 1 && (ka && la >= 0 && ha <= BI_SAFE || kb && lb >= 0 && hb <= BI_SAFE || ka && kb)
+    } else if op == IR[#or] || op == IR[#xor] { ka && kb } else if op == IR[#sar] {
+        nba == 1 && kb && lb >= 0 && hb <= 62
+    } else if op == IR[#shr] { ka && la >= 0 && kb && lb >= 0 && hb <= 62 } else { false }
+}
+
+check_safe_at(ac: AnaCtx, st: FullRange, gs: [AuxGuard], q: (int, int, int, int, int)) -> (bool, int) {
+    (b, kd, op0, u0, u1) = q;
+    op = if kd > 0 then kind_op(kd) else op0;
+    sec = u0 < 0 || gi(ac.f.secret, u0, 0) != 0 || op != IR[#neg] && (u1 < 0 || gi(ac.f.secret, u1, 0) != 0);
+    if sec { (false, op) } else {
+        (aa, b0) = (q_op(ac, st, gs, b, u0), q_op(ac, st, gs, b, u1));
+        (op_inline_safe(op, aa, (b0[0], b0[1], b0[2], b0[3])), op)
+    }
+}
+
+expand_guards(f: IrFunc, gs0: [AuxGuard], bad: [int]) -> [AuxGuard] {
+    gs1 = loop k {
+        initial .out = gs0;
+        while k < gs0.len;
+        g = gs0[k];
+        if g.kind == 1 && g.bnd >= 0 && g.bnd <= BI_SAFE && g.v >= 0 && gi(f.imm, g.v, 0) == 0 {
+            (op, u0, u1) = (gi(f.ops, g.v, -1), gi(f.a0, g.v, -1), gi(f.a1, g.v, -1));
+            (ck1, c1) = if op == IR[#sub] || op == IR[#add] then const_of(f, u1) else (false, 0);
+            (ck0, c0) = if op == IR[#add] && !ck1 then const_of(f, u0) else (false, 0);
+            (ok, x, lo) = if op == IR[#sub] && ck1 { (true, u0, c1) } else if op == IR[#add] && ck1 {
+                (true, u0, 0 - c1)
+            } else if op == IR[#add] && ck0 { (true, u1, 0 - c0) } else { (false, -1, 0) };
+            if ok && x >= 0 && in_safe_i62(lo, lo + g.bnd) {
+                out' = out
+                    .push(AuxGuard(v: x, kind: 2, bnd: lo, hb: g.hb, tb: g.tb, fb: g.fb))
+                    .push(AuxGuard(v: x, kind: 3, bnd: lo + g.bnd, hb: g.hb, tb: g.tb, fb: g.fb));
+            };
+        };
+    }.out;
+    loop k {
+        initial .out = gs1;
+        while k < gs1.len;
+        g = gs1[k];
+        if g.v >= 0 && gi(f.ops, g.v, -1) == IR[#load_i64] {
+            (base, off) = (gi(f.a0, g.v, -1), gi(f.imm, g.v, -1));
+            bop = if base >= 0 then gi(f.ops, base, -1) else -1;
+            imm_ok = (bop == IR[#param] || bop == IR[#block_param])
+                && off >= 0
+                && off < 64
+                && off mod 8 == 0
+                && gi(bad, off div 8, 1) == 0;
+            if imm_ok {
+                out' = loop j {
+                    initial .a = out;
+                    while j < f.ops.len;
+                    if j != g.v
+                        && gi(f.ops, j, -1) == IR[#load_i64]
+                        && gi(f.a0, j, -1) == base
+                        && gi(f.imm, j, -1) == off
+                        && gi(f.types, j, 0) == TY[#i64]
+                        && gi(f.secret, j, 0) == 0 {
+                        a' = a.push(g with { v = j });
+                    };
+                }.a;
+            };
+        };
+    }.out
+}
+
+alloc_store_sv(ac: AnaCtx, al: int, off: int) -> (bool, int, int) {
+    (f, u0, b_al) = (ac.f, gi(ac.f.a0, al, -1), gi(ac.bm, al, -1));
+    is_al = al >= 0
+        && b_al >= 0
+        && gi(f.ops, al, -1) == IR[#call]
+        && u0 >= ac.fc
+        && ext_name(ac.exts, ac.fc, u0) == "s1_box_alloc";
+    if !is_al { (false, -1, -1) } else {
+        r = loop j {
+            initial .s = (0, true, -1);
+            while j < f.ops.len && s[1];
+            oj = gi(f.ops, j, -1);
+            if (oj == IR[#store_i64] || oj == IR[#store_f64])
+                && gi(f.a0, j, -1) == al
+                && gi(f.imm, j, -1) == off {
+                s' = if oj == IR[#store_i64] && gi(ac.bm, j, -2) == b_al then (
+                    s[0] + 1,
+                    true,
+                    gi(f.a1, j, -1),
+                ) else (0, false, -1);
+            };
+        }.s;
+        (r[1] && r[0] == 1 && r[2] >= 0, r[2], b_al)
+    }
+}
+
+eval_sv_for_box(ac: AnaCtx, gs: [AuxGuard], st: FullRange, bx: int, off: int, sv: int, b_al: int) -> (
+    bool,
+    int,
+    int,
+    int,
+) {
+    (f, q) = (ac.f, q_op(ac, st, gs, b_al, sv));
+    if q[0] { (true, 1, q[1], q[2]) } else if gi(f.ops, sv, -1) == IR[#load_i64]
+        && gi(f.a0, sv, -1) == bx
+        && gi(f.imm, sv, -1) == off { (true, 0, BI_SAFE, 0 - BI_SAFE) } else if gi(f.ops, sv, -1)
+        == IR[#block_param] {
+        r = loop k {
+            initial .s = (true, 0, BI_SAFE, 0 - BI_SAFE);
+            while k < f.phi_dsts.len && s[0];
+            ps = if gi(f.phi_dsts, k, -1) == sv then gi(f.phi_srcs, k, -1) else sv;
+            if ps != sv
+                && !(gi(f.ops, ps, -1) == IR[#load_i64]
+                    && gi(f.a0, ps, -1) == bx
+                    && gi(f.imm, ps, -1) == off) {
+                s' = if gi(st.known, ps, 0) == 1 {
+                    (true, 1, min(s[2], gi(st.lo, ps, 0)), max(s[3], gi(st.hi, ps, 0)))
+                } else { (false, 0, 0, 0) };
+            };
+        }.s;
+        r
+    } else { (false, 0, 0, 0) }
+}
+
+local eval_box_phi_walk(
+    ac: AnaCtx,
+    gs: [AuxGuard],
+    st: FullRange,
+    root: int,
+    off: int,
+    cur: int,
+    dep: int,
+) -> (bool, int, int, int) {
+    f = ac.f;
+    if cur == root { (true, 0, BI_SAFE, 0 - BI_SAFE) } else if cur < 0 || cur >= f.ops.len || dep > 4 {
+        (false, 0, 0, 0)
+    } else if gi(f.ops, cur, -1) == IR[#block_param] {
+        r = loop k {
+            initial .s = (true, 0, 0, BI_SAFE, 0 - BI_SAFE);
+            while k < f.phi_dsts.len && s[0];
+            ps = if gi(f.phi_dsts, k, -1) == cur then gi(f.phi_srcs, k, -1) else cur;
+            if ps != cur {
+                w = eval_box_phi_walk(ac, gs, st, root, off, ps, dep + 1);
+                s' = if w[0] then (true, s[1] + 1, max(s[2], w[1]), min(s[3], w[2]), max(s[4], w[3])) else (
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            };
+        }.s;
+        (r[0] && r[1] > 0, r[2], r[3], r[4])
+    } else if gi(f.ops, cur, -1) == IR[#select] {
+        (w1, w2) = (
+            eval_box_phi_walk(ac, gs, st, root, off, gi(f.a1, cur, -1), dep + 1),
+            eval_box_phi_walk(ac, gs, st, root, off, gi(f.a2, cur, -1), dep + 1),
+        );
+        if w1[0] && w2[0] then (true, max(w1[1], w2[1]), min(w1[2], w2[2]), max(w1[3], w2[3])) else (
+            false,
+            0,
+            0,
+            0,
+        )
+    } else {
+        (ok_a, sv, b_al) = alloc_store_sv(ac, cur, off);
+        if ok_a then eval_sv_for_box(ac, gs, st, root, off, sv, b_al) else (false, 0, 0, 0)
+    }
+}
+
+local eval_local_box_load(ac: AnaCtx, gs: [AuxGuard], st: FullRange, bad: [int], i: int) -> (
+    bool,
+    int,
+    int,
+    int,
+) {
+    (f, bx, off) = (ac.f, gi(ac.f.a0, i, -1), gi(ac.f.imm, i, -1));
+    ok0 = bx >= 0
+        && off >= 0
+        && off < 64
+        && off mod 8 == 0
+        && gi(bad, off div 8, 1) == 0
+        && gi(f.ops, bx, -1) == IR[#block_param];
+    if !ok0 { (false, 0, 0, 0) } else {
+        r = loop k {
+            initial .s = (true, 0, 0, BI_SAFE, 0 - BI_SAFE);
+            while k < f.phi_dsts.len && s[0];
+            ps = if gi(f.phi_dsts, k, -1) == bx then gi(f.phi_srcs, k, -1) else bx;
+            if ps != bx {
+                w = eval_box_phi_walk(ac, gs, st, bx, off, ps, 0);
+                s' = if w[0] then (true, s[1] + 1, max(s[2], w[1]), min(s[3], w[2]), max(s[4], w[3])) else (
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            };
+        }.s;
+        if r[0] && r[1] > 0 && r[2] == 1 && in_safe_i62(r[3], r[4]) then (true, r[3], r[4], 1) else (
+            false,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+local eval_self_bit_phi(ac: AnaCtx, st: FullRange, phi: int) -> (bool, int, int, int) {
+    f = ac.f;
+    r = loop k {
+        initial .s = (true, 0, false, BI_SAFE, 0 - BI_SAFE);
+        while k < f.phi_dsts.len && s[0];
+        sv0 = if gi(f.phi_dsts, k, -1) == phi then gi(f.phi_srcs, k, -1) else phi;
+        if sv0 != phi {
+            (rop, ua, ub) = unpack_bitop(f, ac.exts, ac.fc, sv0);
+            bo = rop >= IR[#and] && rop <= IR[#xor];
+            sv = if bo && ua == phi then ub else if bo && ub == phi then ua else sv0;
+            b1 = bo && (ua == phi || ub == phi);
+            s' = if gi(st.known, sv, 0) == 1 {
+                (true, s[1] + 1, s[2] || b1, min(s[3], gi(st.lo, sv, 0)), max(s[4], gi(st.hi, sv, 0)))
+            } else { (false, 0, false, 0, 0) };
+        };
+    }.s;
+    m = pow2_mask_bi(max(abs(r[3]), abs(r[4])));
+    if !r[0] || r[1] == 0 || !r[2] { (false, 0, 0, 0) } else if r[3] >= 0 && m <= BI_SAFE {
+        (true, 0, m, 1)
+    } else if m <= BI_SAFE - 1 { (true, 0 - m - 1, m, 1) } else { (false, 0, 0, 1) }
+}
+
+bitops_extra_pass(ac: AnaCtx, gs: [AuxGuard], bad: [int], st0: FullRange) -> (FullRange, bool) {
+    f = ac.f;
+    (st1, c1) = aux_forward_guarded_pass(f, ac.exts, ac.fc, ac.cp, ac.dt, ac.bm, gs, st0);
+    out = loop i {
+        initial .st = st1;
+        initial .chg = c1;
+        while i < f.ops.len;
+        b = gi(ac.bm, i, -1);
+        if b >= 0 && gi(f.types, i, TY[#i64]) == TY[#i64] && gi(f.secret, i, 0) == 0 {
+            op = gi(f.ops, i, -1);
+            (rop, ua, ub) = unpack_bitop(f, ac.exts, ac.fc, i);
+            (ok, lo, hi, nb) = if rop >= 0 {
+                (aa, b0) = (q_op(ac, st, gs, b, ua), q_op(ac, st, gs, b, ub));
+                eval_bitop_extra(rop, aa, (b0[0], b0[1], b0[2], b0[3]))
+            } else if op == IR[#cmp] {
+                (aa, b0) = (q_op(ac, st, gs, b, gi(f.a0, i, -1)), q_op(ac, st, gs, b, gi(f.a1, i, -1)));
+                eval_cmp_rng(gi(f.a2, i, -1), aa, (b0[0], b0[1], b0[2], b0[3]))
+            } else if op == IR[#select] {
+                qc = q_op(ac, st, gs, b, gi(f.a0, i, -1));
+                if qc[0] && (qc[1] > 0 || qc[2] < 0) {
+                    q1 = q_op(ac, st, gs, b, gi(f.a1, i, -1));
+                    (q1[0], q1[1], q1[2], q1[3])
+                } else if qc[0] && qc[1] == 0 && qc[2] == 0 {
+                    q2 = q_op(ac, st, gs, b, gi(f.a2, i, -1));
+                    (q2[0], q2[1], q2[2], q2[3])
+                } else { (false, 0, 0, 0) }
+            } else if op == IR[#load_i64] && gi(st.known, i, 0) == 0 {
+                eval_local_box_load(ac, gs, st, bad, i)
+            } else if op == IR[#block_param] && gi(st.known, i, 0) == 0 {
+                eval_self_bit_phi(ac, st, i)
+            } else { (false, 0, 0, 0) };
+            if ok || nb != 0 {
+                (s2, did) = set_fr(st, i, if ok then 1 else 0, lo, hi, 0, 0, nb);
+                (st', chg') = (s2, chg || did);
+            };
+        };
+    };
+    (out.st, out.chg)
+}
+
+seed_box_loads(f: IrFunc, bf: [int], ob: int, st0: FullRange) -> FullRange = if bf.len < ob + 24 {
+    st0
+} else {
+    loop i {
+        initial .st = st0;
+        while i < f.ops.len;
+        (base, off, op) = (gi(f.a0, i, -1), gi(f.imm, i, -1), gi(f.ops, i, -1));
+        sl = if op == IR[#load_i64] && off >= 0 && off < 64 && off mod 8 == 0 then ob + off div 8 * 3 else -1;
+        p0 = base >= 0 && gi(f.ops, base, -1) == IR[#param] && gi(f.imm, base, -1) == 0;
+        if sl >= 0 && gi(bf, sl, 0) == 1 && gi(f.types, i, 0) == TY[#i64] && gi(f.secret, i, 0) == 0 && p0 {
+            (st', _) = set_fr(st, i, 1, gi(bf, sl + 1, 0), gi(bf, sl + 2, 0), 0, 0, 1);
+        };
+    }.st
+};
