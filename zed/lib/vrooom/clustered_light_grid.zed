@@ -1,0 +1,479 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM 3D frustum clustered deferred light-grid AABB slicing and sphere-AABB
+//! light-to-cluster assignment (`zed/lib/vrooom/clustered_light_grid.zed`).
+//!
+//! Implements right-handed view-space frustum partitioning (`#exponential` / DOOM-style logarithmic and
+//! `#linear` depth slicing), tight 8-corner cluster AABB construction ([cluster_grid_build]),
+//! point-to-cluster lookup ([cluster_locate_point]), Arvo sphere-AABB intersection
+//! ([sphere_intersects_aabb]), world-to-view light transform ([transform_light_view]), and compact GPU-style
+//! flat light-index buffer assignment with per-cluster overflow tracking ([cluster_assign_lights],
+//! [cluster_get_light_ids]).
+
+PortCaps = [];
+
+/// Maximum clusters permitted along any single grid axis (`64`).
+MAX_CLUSTER_DIM = 64;
+
+/// Maximum total clusters (`grid_x * grid_y * grid_z`) permitted in a single grid (`16384`).
+MAX_TOTAL_CLUSTERS = 16384;
+
+/// Hard upper bound on lights recorded per cluster (`256`).
+MAX_LIGHTS_PER_CLUSTER = 256;
+
+/// Default maximum lights recorded per cluster (`128`).
+DEFAULT_MAX_LIGHTS_PER_CLUSTER = 128;
+
+/// Number of scalar entries in a row-major 4x4 transformation matrix (`16`).
+MAT4_LEN = 16;
+
+local LN2 = 0.6931471805599453;
+
+local INV_LN2 = 1.4426950408889634;
+
+local SQRT2 = 1.4142135623730951;
+
+local INV_SQRT2 = 0.7071067811865475;
+
+local LN_TERMS = 10;
+
+local EXP_TERMS = 14;
+
+local MAX_EXP_ABS = 700.0;
+
+/// Depth-slicing distribution across `[near_z, far_z]`: logarithmic `#exponential` or uniform `#linear`.
+type SliceMode = #exponential | #linear;
+
+/// Fail-closed error atoms returned by grid builders, coordinate lookups, transforms, and assignment.
+type ClusterErr = #invalidConfig
+    | #invalidDimensions
+    | #nonFinite
+    | #invalidBounds
+    | #outOfRange
+    | #outOfFrustum
+    | #corruptGrid;
+
+/// 3D vector or point in view or world space.
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+/// Axis-aligned bounding box in right-handed camera view space (`z <= 0` in front of the camera).
+struct ClusterAabb { min: Vec3, max: Vec3 }
+
+/// Configuration for building a 3D frustum cluster grid.
+struct ClusterConfig {
+    grid_x: int,
+    grid_y: int,
+    grid_z: int,
+    fov_y_tan: f64,
+    aspect: f64,
+    near_z: f64,
+    far_z: f64,
+    slice_mode: SliceMode,
+    max_lights_per_cluster: int,
+}
+
+/// Precomputed 3D frustum cluster grid storing slice depth planes, shader slice factors, and AABBs.
+struct ClusterGrid {
+    config: ClusterConfig,
+    slice_depths: [f64],
+    slice_scale: f64,
+    slice_bias: f64,
+    aabbs: [ClusterAabb],
+}
+
+/// 3D tile coordinates and linear index of a cluster inside [ClusterGrid].
+struct ClusterCoord { tx: int, ty: int, tz: int, flat_index: int }
+
+/// Point-light bounding sphere and luminous intensity in view space (or world space before transform).
+struct PointLight { light_id: int, center: Vec3, radius: f64, intensity: f64 }
+
+/// Per-cluster slice descriptor into the compact flat light-index buffer.
+struct ClusterSpan { offset: int, count: int, overflowed: bool }
+
+/// Aggregate assignment telemetry returned by [cluster_assign_lights].
+struct AssignmentStats {
+    total_clusters: int,
+    active_clusters: int,
+    total_lights: int,
+    total_assignments: int,
+    max_cluster_lights: int,
+    overflow_clusters: int,
+    dropped_assignments: int,
+}
+
+/// Compact GPU-style clustered light assignment output.
+struct ClusterAssignment {
+    spans: [ClusterSpan],
+    light_indices: [int],
+    light_ids: [int],
+    stats: AssignmentStats,
+}
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local v3_fin(v: Vec3) -> bool = is_fin(v.x) && is_fin(v.y) && is_fin(v.z);
+
+local min_f(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+local max_f(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local floor_i(x: f64) -> int {
+    t = int(x);
+    if f64(t) > x { t - 1 } else { t }
+}
+
+local ln_f64(x: f64) -> f64 {
+    st = loop _i {
+        initial .m = x;
+        initial .e = 0;
+        while m < INV_SQRT2 || m > SQRT2;
+        (m', e') = if m > SQRT2 { (m * 0.5, e + 1) } else { (m * 2.0, e - 1) };
+    };
+    t = (st.m - 1.0) / (st.m + 1.0);
+    t2 = t * t;
+    sum = loop k {
+        initial .acc = 0.0;
+        initial .term = t;
+        while k < LN_TERMS;
+        acc' = acc + term / f64(2 * k + 1);
+        term' = term * t2;
+    }.acc;
+    2.0 * sum + f64(st.e) * LN2
+}
+
+local exp_f64(x: f64) -> f64 {
+    xc = min_f(max_f(x, -MAX_EXP_ABS), MAX_EXP_ABS);
+    kf = xc * INV_LN2;
+    k = if kf >= 0.0 { int(kf + 0.5) } else { int(kf - 0.5) };
+    r = xc - f64(k) * LN2;
+    er = loop n {
+        initial .acc = 1.0;
+        initial .term = 1.0;
+        while n < EXP_TERMS;
+        nxt = term * r / f64(n + 1);
+        acc' = acc + nxt;
+        term' = nxt;
+    }.acc;
+    abs_k = if k < 0 { 0 - k } else { k };
+    scale = loop _j {
+        initial .rem = abs_k;
+        initial .base = if k < 0 { 0.5 } else { 2.0 };
+        initial .res = 1.0;
+        while rem > 0;
+        res' = if bitAnd(rem, 1) != 0 { res * base } else { res };
+        base' = base * base;
+        rem' = rem div 2;
+    }.res;
+    er * scale
+}
+
+local validate_config(cfg: ClusterConfig) -> #ok | ClusterErr = if cfg.grid_x <= 0
+    || cfg.grid_y <= 0
+    || cfg.grid_z <= 0
+    || cfg.grid_x > MAX_CLUSTER_DIM
+    || cfg.grid_y > MAX_CLUSTER_DIM
+    || cfg.grid_z > MAX_CLUSTER_DIM
+    || cfg.grid_x * cfg.grid_y * cfg.grid_z > MAX_TOTAL_CLUSTERS { #invalidDimensions } else if !is_fin(
+    cfg.fov_y_tan,
+)
+    || !is_fin(cfg.aspect)
+    || !is_fin(cfg.near_z)
+    || !is_fin(cfg.far_z) { #nonFinite } else if cfg.fov_y_tan <= 0.0
+    || cfg.aspect <= 0.0
+    || cfg.near_z <= 0.0
+    || cfg.far_z <= cfg.near_z
+    || cfg.max_lights_per_cluster <= 0
+    || cfg.max_lights_per_cluster > MAX_LIGHTS_PER_CLUSTER { #invalidConfig } else { #ok };
+
+local check_grid(grid: ClusterGrid) -> bool {
+    cfg = grid.config;
+    ok_cfg = match validate_config(cfg) { #ok -> true, _ -> false };
+    if !ok_cfg { false } else {
+        tot = cfg.grid_x * cfg.grid_y * cfg.grid_z;
+        if grid.slice_depths.len != cfg.grid_z + 1
+            || grid.aabbs.len != tot
+            || !is_fin(grid.slice_scale)
+            || !is_fin(grid.slice_bias) { false } else {
+            ok_d = loop k {
+                initial .ok = is_fin(grid.slice_depths[0]) && grid.slice_depths[0] > 0.0;
+                while k + 1 < grid.slice_depths.len && ok;
+                d0 = grid.slice_depths[k];
+                d1 = grid.slice_depths[k + 1];
+                ok' = is_fin(d1) && d1 > d0;
+            }.ok;
+            ok_d
+        }
+    }
+}
+
+local slice_depth_unchecked(cfg: ClusterConfig, k: int) -> f64 = if k <= 0 { cfg.near_z } else if k
+    >= cfg.grid_z { cfg.far_z } else {
+    frac = f64(k) / f64(cfg.grid_z);
+    match cfg.slice_mode {
+        #exponential -> cfg.near_z * exp_f64(frac * ln_f64(cfg.far_z / cfg.near_z)),
+        #linear -> cfg.near_z + (cfg.far_z - cfg.near_z) * frac,
+    }
+};
+
+local build_cluster_aabb(cfg: ClusterConfig, tx: int, ty: int, d_near: f64, d_far: f64) -> ClusterAabb {
+    u0 = -1.0 + 2.0 * f64(tx) / f64(cfg.grid_x);
+    u1 = -1.0 + 2.0 * f64(tx + 1) / f64(cfg.grid_x);
+    v0 = -1.0 + 2.0 * f64(ty) / f64(cfg.grid_y);
+    v1 = -1.0 + 2.0 * f64(ty + 1) / f64(cfg.grid_y);
+    sx = cfg.aspect * cfg.fov_y_tan;
+    sy = cfg.fov_y_tan;
+    mn_x = min_f(u0 * d_near * sx, u0 * d_far * sx);
+    mx_x = max_f(u1 * d_near * sx, u1 * d_far * sx);
+    mn_y = min_f(v0 * d_near * sy, v0 * d_far * sy);
+    mx_y = max_f(v1 * d_near * sy, v1 * d_far * sy);
+    ClusterAabb(min: Vec3(x: mn_x, y: mn_y, z: -d_far), max: Vec3(x: mx_x, y: mx_y, z: -d_near))
+}
+
+local validate_lights(lights: [PointLight]) -> #ok | ClusterErr = loop i {
+    initial .err: #ok | ClusterErr = #ok;
+    while i < lights.len && err == #ok;
+    l = lights[i];
+    if !v3_fin(l.center) || !is_fin(l.radius) || !is_fin(l.intensity) {
+        err' = #nonFinite;
+    } else if l.radius < 0.0 || l.intensity < 0.0 {
+        err' = #invalidBounds;
+    };
+}.err;
+
+/// Constructs a 3D vector [Vec3].
+vec3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+/// Constructs a [PointLight] with identifier, center, bounding radius, and luminous intensity.
+point_light(light_id: int, center: Vec3, radius: f64, intensity: f64) -> PointLight = PointLight(
+    light_id:,
+    center:,
+    radius:,
+    intensity:,
+);
+
+/// Builds a default `#exponential` [ClusterConfig] with `DEFAULT_MAX_LIGHTS_PER_CLUSTER`.
+cluster_default_config(
+    grid_x: int,
+    grid_y: int,
+    grid_z: int,
+    fov_y_tan: f64,
+    aspect: f64,
+    near_z: f64,
+    far_z: f64,
+) -> ClusterConfig = ClusterConfig(
+    grid_x:,
+    grid_y:,
+    grid_z:,
+    fov_y_tan:,
+    aspect:,
+    near_z:,
+    far_z:,
+    slice_mode: #exponential,
+    max_lights_per_cluster: DEFAULT_MAX_LIGHTS_PER_CLUSTER,
+);
+
+/// Computes the linear flat cluster index `(tz * grid_y + ty) * grid_x + tx`.
+cluster_flat_index(grid_x: int, grid_y: int, tx: int, ty: int, tz: int) -> int = (tz * grid_y + ty) * grid_x
+    + tx;
+
+/// Computes positive view-space depth for slice plane `k` in `0..=grid_z`.
+cluster_depth_for_slice(cfg: ClusterConfig, k: int) -> f64 | ClusterErr {
+    v = validate_config(cfg);
+    match v {
+        #ok -> if k < 0 || k > cfg.grid_z { #outOfRange } else { slice_depth_unchecked(cfg, k) },
+        e -> e,
+    }
+}
+
+/// Builds a 3D frustum [ClusterGrid] with precomputed slice planes, shader slice factors, and AABBs.
+cluster_grid_build(cfg: ClusterConfig) -> ClusterGrid | ClusterErr {
+    v = validate_config(cfg);
+    match v {
+        #ok -> {
+            depths = for k in 0..<cfg.grid_z + 1 { slice_depth_unchecked(cfg, k) };
+            (scale, bias) = match cfg.slice_mode {
+                #exponential -> {
+                    ln_ratio = ln_f64(cfg.far_z / cfg.near_z);
+                    s = f64(cfg.grid_z) / ln_ratio;
+                    (s, -s * ln_f64(cfg.near_z))
+                },
+                #linear -> {
+                    s = f64(cfg.grid_z) / (cfg.far_z - cfg.near_z);
+                    (s, -s * cfg.near_z)
+                },
+            };
+            tot = cfg.grid_x * cfg.grid_y * cfg.grid_z;
+            xy = cfg.grid_x * cfg.grid_y;
+            aabbs = for idx in 0..<tot {
+                tz = idx div xy;
+                rem = idx mod xy;
+                ty = rem div cfg.grid_x;
+                tx = rem mod cfg.grid_x;
+                build_cluster_aabb(cfg, tx, ty, depths[tz], depths[tz + 1])
+            };
+            ClusterGrid(config: cfg, slice_depths: depths, slice_scale: scale, slice_bias: bias, aabbs:)
+        },
+        e -> e,
+    }
+}
+
+/// Returns the precomputed view-space [ClusterAabb] for tile `(tx, ty, tz)`.
+cluster_get_aabb(grid: ClusterGrid, tx: int, ty: int, tz: int) -> ClusterAabb | ClusterErr {
+    if !check_grid(grid) { #corruptGrid } else if tx < 0
+        || tx >= grid.config.grid_x
+        || ty < 0
+        || ty >= grid.config.grid_y
+        || tz < 0
+        || tz >= grid.config.grid_z { #outOfRange } else {
+        grid.aabbs[cluster_flat_index(grid.config.grid_x, grid.config.grid_y, tx, ty, tz)]
+    }
+}
+
+/// Maps a right-handed view-space point `(x, y, z)` into its owning [ClusterCoord].
+cluster_locate_point(grid: ClusterGrid, view_pos: Vec3) -> ClusterCoord | ClusterErr {
+    if !check_grid(grid) { #corruptGrid } else if !v3_fin(view_pos) { #nonFinite } else {
+        cfg = grid.config;
+        d = -view_pos.z;
+        if d < cfg.near_z || d > cfg.far_z { #outOfFrustum } else {
+            half_h = d * cfg.fov_y_tan;
+            half_w = half_h * cfg.aspect;
+            u = view_pos.x / half_w;
+            v = view_pos.y / half_h;
+            if u < -1.0 || u > 1.0 || v < -1.0 || v > 1.0 { #outOfFrustum } else {
+                tx = clamp_i(floor_i((u + 1.0) * 0.5 * f64(cfg.grid_x)), 0, cfg.grid_x - 1);
+                ty = clamp_i(floor_i((v + 1.0) * 0.5 * f64(cfg.grid_y)), 0, cfg.grid_y - 1);
+                zf = match cfg.slice_mode {
+                    #exponential -> grid.slice_scale * ln_f64(d) + grid.slice_bias,
+                    #linear -> grid.slice_scale * d + grid.slice_bias,
+                };
+                tz = clamp_i(floor_i(zf), 0, cfg.grid_z - 1);
+                ClusterCoord(
+                    tx:,
+                    ty:,
+                    tz:,
+                    flat_index: cluster_flat_index(cfg.grid_x, cfg.grid_y, tx, ty, tz),
+                )
+            }
+        }
+    }
+}
+
+/// Computes the squared Euclidean distance from point `p` to the closest point on `aabb` (`0.0` inside).
+aabb_point_sq_dist(aabb: ClusterAabb, p: Vec3) -> f64 {
+    dx = if p.x < aabb.min.x { aabb.min.x - p.x } else if p.x > aabb.max.x { p.x - aabb.max.x } else { 0.0 };
+    dy = if p.y < aabb.min.y { aabb.min.y - p.y } else if p.y > aabb.max.y { p.y - aabb.max.y } else { 0.0 };
+    dz = if p.z < aabb.min.z { aabb.min.z - p.z } else if p.z > aabb.max.z { p.z - aabb.max.z } else { 0.0 };
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Tests whether a bounding sphere `(center, radius)` intersects `aabb` using Arvo's exact distance test.
+sphere_intersects_aabb(center: Vec3, radius: f64, aabb: ClusterAabb) -> bool = if !v3_fin(center)
+    || !is_fin(radius)
+    || radius < 0.0 { false } else { aabb_point_sq_dist(aabb, center) <= radius * radius };
+
+/// Transforms a world-space [PointLight] center into camera view space using a row-major 4x4 `view_mat`.
+transform_light_view(view_mat: [f64], light: PointLight) -> PointLight | ClusterErr {
+    if view_mat.len != MAT4_LEN { #invalidConfig } else {
+        mat_fin = loop i {
+            initial .ok = true;
+            while i < MAT4_LEN && ok;
+            ok' = is_fin(view_mat[i]);
+        }.ok;
+        if !mat_fin || !v3_fin(light.center) || !is_fin(light.radius) || !is_fin(light.intensity) {
+            #nonFinite
+        } else if light.radius < 0.0 || light.intensity < 0.0 { #invalidBounds } else {
+            p = light.center;
+            vx = view_mat[0] * p.x + view_mat[1] * p.y + view_mat[2] * p.z + view_mat[3];
+            vy = view_mat[4] * p.x + view_mat[5] * p.y + view_mat[6] * p.z + view_mat[7];
+            vz = view_mat[8] * p.x + view_mat[9] * p.y + view_mat[10] * p.z + view_mat[11];
+            PointLight(
+                light_id: light.light_id,
+                center: Vec3(x: vx, y: vy, z: vz),
+                radius: light.radius,
+                intensity: light.intensity,
+            )
+        }
+    }
+}
+
+/// Assigns view-space `lights` to all intersecting clusters in `grid`, producing compact GPU index buffers.
+cluster_assign_lights(grid: ClusterGrid, lights: [PointLight]) -> ClusterAssignment | ClusterErr {
+    if !check_grid(grid) { #corruptGrid } else {
+        v = validate_lights(lights);
+        match v {
+            #ok -> {
+                cap = grid.config.max_lights_per_cluster;
+                tot_c = grid.aabbs.len;
+                st = loop ci {
+                    initial .spans: [ClusterSpan] = [];
+                    initial .l_idx: [int] = [];
+                    initial .l_ids: [int] = [];
+                    initial .active = 0;
+                    initial .max_cnt = 0;
+                    initial .ovf_c = 0;
+                    initial .dropped = 0;
+                    while ci < tot_c;
+                    box = grid.aabbs[ci];
+                    off = l_idx.len;
+                    inner = loop li {
+                        initial .ai = l_idx;
+                        initial .ad = l_ids;
+                        initial .cnt = 0;
+                        initial .ovf = false;
+                        initial .drp = 0;
+                        while li < lights.len;
+                        l = lights[li];
+                        z_hit = l.center.z + l.radius >= box.min.z && l.center.z - l.radius <= box.max.z;
+                        if z_hit && sphere_intersects_aabb(l.center, l.radius, box) {
+                            if cnt < cap {
+                                ai*.push(li);
+                                ad*.push(l.light_id);
+                                cnt' = cnt + 1;
+                            } else {
+                                ovf' = true;
+                                drp' = drp + 1;
+                            };
+                        };
+                    };
+                    l_idx' = inner.ai;
+                    l_ids' = inner.ad;
+                    spans*.push(ClusterSpan(offset: off, count: inner.cnt, overflowed: inner.ovf));
+                    active' = if inner.cnt > 0 { active + 1 } else { active };
+                    max_cnt' = if inner.cnt > max_cnt { inner.cnt } else { max_cnt };
+                    ovf_c' = if inner.ovf { ovf_c + 1 } else { ovf_c };
+                    dropped' = dropped + inner.drp;
+                };
+                stats = AssignmentStats(
+                    total_clusters: tot_c,
+                    active_clusters: st.active,
+                    total_lights: lights.len,
+                    total_assignments: st.l_idx.len,
+                    max_cluster_lights: st.max_cnt,
+                    overflow_clusters: st.ovf_c,
+                    dropped_assignments: st.dropped,
+                );
+                ClusterAssignment(spans: st.spans, light_indices: st.l_idx, light_ids: st.l_ids, stats:)
+            },
+            e -> e,
+        }
+    }
+}
+
+/// Extracts the ordered `light_id` list assigned to cluster `(tx, ty, tz)`.
+cluster_get_light_ids(grid: ClusterGrid, assign: ClusterAssignment, tx: int, ty: int, tz: int) -> [int]
+    | ClusterErr {
+    if !check_grid(grid)
+        || assign.spans.len != grid.aabbs.len
+        || assign.light_indices.len != assign.light_ids.len { #corruptGrid } else if tx < 0
+        || tx >= grid.config.grid_x
+        || ty < 0
+        || ty >= grid.config.grid_y
+        || tz < 0
+        || tz >= grid.config.grid_z { #outOfRange } else {
+        idx = cluster_flat_index(grid.config.grid_x, grid.config.grid_y, tx, ty, tz);
+        sp = assign.spans[idx];
+        if sp.offset < 0 || sp.count < 0 || sp.offset + sp.count > assign.light_ids.len {
+            #corruptGrid
+        } else { for k in 0..<sp.count { assign.light_ids[sp.offset + k] } }
+    }
+}
