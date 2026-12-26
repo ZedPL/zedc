@@ -708,6 +708,550 @@ class TestCodemodV091Grammar(unittest.TestCase):
         st = self.assertTransform(src, exp)
         self.assertEqual(st.semi_stripped, 2)
 
+    # --- Group 3: Hardened corpus edge cases (agy44w) ---
+
+    def test_33_is_type_then_expression_does_not_swallow_then_branch(self) -> None:
+        src = (
+            "f(x: int | #none, op: int, tag: #a | #b | #c, cand: [int] | #err) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .depth = 0;\n"
+            "    initial .rev = 0;\n"
+            "    initial .lp = 0;\n"
+            "    initial .st = State(k: 0);\n"
+            "    while i < 2;\n"
+            "    acc' = if x is int then acc + 1 else acc;\n"
+            "    depth' = if op is int[0x02..=0x04] then depth + 1 else depth - 1;\n"
+            "    rev' = if tag is #a | #b then rev + 1 else rev;\n"
+            "    (_, lp') = if cand is [int] then (cand, lp + 1) else (cand, lp);\n"
+            "    st' = if x is #none then st with { k = 1 } else st;\n"
+            "    in_rng = if op is int[0..<acc] then acc else 0;\n"
+            "    _ = in_rng;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(x: int | #none, op: int, tag: #a | #b | #c, cand: [int] | #err) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .depth = 0;\n"
+            "    initial .rev = 0;\n"
+            "    initial .lp = 0;\n"
+            "    initial .st = State(k: 0);\n"
+            "    while i < 2;\n"
+            "    .acc' = if x is int then .acc + 1 else .acc;\n"
+            "    .depth' = if op is int[0x02..=0x04] then .depth + 1 else .depth - 1;\n"
+            "    .rev' = if tag is #a | #b then .rev + 1 else .rev;\n"
+            "    (_, .lp') = if cand is [int] then (cand, .lp + 1) else (cand, .lp);\n"
+            "    .st' = if x is #none then .st with { k = 1 } else .st;\n"
+            "    in_rng = if op is int[0..<.acc] then .acc else 0;\n"
+            "    _ = in_rng;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_writes, 5)
+        self.assertEqual(st.dot_reads, 12)
+
+    def test_34_else_tail_inside_tuple_and_array_does_not_eat_next_element(self) -> None:
+        src = (
+            "f(a: [int], b: [int], z: int) -> int = loop _s {\n"
+            "    initial .i = 0;\n"
+            "    initial .j = 1;\n"
+            "    initial .mm = 2;\n"
+            "    while i < 2;\n"
+            "    p = (a[i] else #outOfBounds -> @sentinel z, b[j] else #outOfBounds -> @sentinel z, mm);\n"
+            "    xs = [a[i] else #outOfBounds -> @sentinel 0, mm];\n"
+            "    q = a[i] else #outOfBounds -> i, #other -> j;\n"
+            "    _ = (p, xs, q);\n"
+            "    i' = i + 1;\n"
+            "}.i;\n"
+        )
+        exp = (
+            "f(a: [int], b: [int], z: int) -> int = loop _s {\n"
+            "    initial .i = 0;\n"
+            "    initial .j = 1;\n"
+            "    initial .mm = 2;\n"
+            "    while .i < 2;\n"
+            "    p = (a[.i] else #outOfBounds -> @sentinel z, b[.j] else #outOfBounds -> @sentinel z, .mm);\n"
+            "    xs = [a[.i] else #outOfBounds -> @sentinel 0, .mm];\n"
+            "    q = a[.i] else #outOfBounds -> .i, #other -> .j;\n"
+            "    _ = (p, xs, q);\n"
+            "    .i' = .i + 1;\n"
+            "}.i;\n"
+        )
+        self.assertTransform(src, exp)
+
+    def test_35_if_then_else_with_lambda_else_branch_not_failure_else(self) -> None:
+        src = (
+            "f(c: bool, xs: [int]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    fn1 = if c then (x -> acc + x) else (y -> acc + y);\n"
+            "    fn2 = if c then (x -> acc) else y -> acc + y;\n"
+            "    acc' = fn1(1) + fn2(2);\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(c: bool, xs: [int]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    fn1 = if c then (x -> .acc + x) else (y -> .acc + y);\n"
+            "    fn2 = if c then (x -> .acc) else y -> .acc + y;\n"
+            "    .acc' = fn1(1) + fn2(2);\n"
+            "}.acc;\n"
+        )
+        self.assertTransform(src, exp)
+
+    def test_36_match_with_braced_if_scrutinee(self) -> None:
+        src = (
+            "f(gt: bool, xs: [int]) -> int = loop i {\n"
+            "    initial .u = 1;\n"
+            "    initial .id = 0;\n"
+            "    while i < 2;\n"
+            "    u' = match if gt { big_sub(u, 1) } else { big_sub(1, u) } {\n"
+            "        x -> x,\n"
+            "    };\n"
+            "    v = match if id >= 0 && id < xs.len { xs[id] } else { -1 } {\n"
+            "        n -> n + id,\n"
+            "    };\n"
+            "    _ = v;\n"
+            "}.u;\n"
+        )
+        exp = (
+            "f(gt: bool, xs: [int]) -> int = loop i {\n"
+            "    initial .u = 1;\n"
+            "    initial .id = 0;\n"
+            "    while i < 2;\n"
+            "    .u' = match if gt { big_sub(.u, 1) } else { big_sub(1, .u) } {\n"
+            "        x -> x,\n"
+            "    };\n"
+            "    v = match if .id >= 0 && .id < xs.len { xs[.id] } else { -1 } {\n"
+            "        n -> n + .id,\n"
+            "    };\n"
+            "    _ = v;\n"
+            "}.u;\n"
+        )
+        self.assertTransform(src, exp)
+
+    def test_37_nonbound_if_with_nested_if_then_is_and_nested_braced_if(self) -> None:
+        src = (
+            "f(allow_res: bool, strict: bool, b: int, k: int, key: int) -> int = loop _s {\n"
+            "    initial .i = 0;\n"
+            "    initial .lo = 0;\n"
+            "    initial .hi = 10;\n"
+            "    initial .xs: [int] = [];\n"
+            "    while i < 2;\n"
+            "    if if allow_res then b is UriUR else b is UriUnres {\n"
+            "        xs*.push(b);\n"
+            "        i' = i + 1;\n"
+            "    } else {\n"
+            "        i' = i + 2;\n"
+            "    };\n"
+            "    if if strict { k <= key } else { k < key } {\n"
+            "        lo' = lo + 1;\n"
+            "    } else if !if strict { true } else { false } {\n"
+            "        hi' = hi - 1;\n"
+            "    };\n"
+            "}.i;\n"
+        )
+        exp = (
+            "f(allow_res: bool, strict: bool, b: int, k: int, key: int) -> int = loop _s {\n"
+            "    initial .i = 0;\n"
+            "    initial .lo = 0;\n"
+            "    initial .hi = 10;\n"
+            "    initial .xs: [int] = [];\n"
+            "    while .i < 2;\n"
+            "    if if allow_res then b is UriUR else b is UriUnres {\n"
+            "        .xs*.push(b);\n"
+            "        .i' = .i + 1;\n"
+            "    } else {\n"
+            "        .i' = .i + 2;\n"
+            "    }\n"
+            "    if if strict { k <= key } else { k < key } {\n"
+            "        .lo' = .lo + 1;\n"
+            "    } else if !if strict { true } else { false } {\n"
+            "        .hi' = .hi - 1;\n"
+            "    }\n"
+            "}.i;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 2)
+        self.assertEqual(st.dot_mut_calls, 1)
+
+    def test_38_nonbound_if_with_dot_then_member_in_condition(self) -> None:
+        src = (
+            "f(outer: P, inner: P) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    if outer.then(inner) {\n"
+            "        acc' = acc + 1;\n"
+            "    };\n"
+            "    if outer.then {\n"
+            "        acc' = acc + 2;\n"
+            "    };\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(outer: P, inner: P) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    if outer.then(inner) {\n"
+            "        .acc' = .acc + 1;\n"
+            "    }\n"
+            "    if outer.then {\n"
+            "        .acc' = .acc + 2;\n"
+            "    }\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 2)
+
+    def test_39_for_with_nested_if_open_range_and_where_match_continuation(self) -> None:
+        src = (
+            "f(n: int, xs: [#a | #b]) -> int = loop _s {\n"
+            "    initial .acc = 0;\n"
+            "    while acc < 10;\n"
+            "    for k in 0..<if n < 0 { 0 } else { n } {\n"
+            "        acc' = acc + k;\n"
+            "    };\n"
+            "    for j in 0.. {\n"
+            "        if j >= 2 { break; };\n"
+            "    };\n"
+            "    for x in xs where match x { #a -> true, _ -> false } && acc < 5 {\n"
+            "        acc' = acc + 1;\n"
+            "    };\n"
+            "    ys = for x in 0..<if n < 0 { 0 } else { n } { x + acc };\n"
+            "    zs = for x in xs where match x { #a -> 1, #b -> acc };\n"
+            "    _ = (ys, zs);\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(n: int, xs: [#a | #b]) -> int = loop _s {\n"
+            "    initial .acc = 0;\n"
+            "    while .acc < 10;\n"
+            "    for k in 0..<if n < 0 { 0 } else { n } {\n"
+            "        .acc' = .acc + k;\n"
+            "    }\n"
+            "    for j in 0.. {\n"
+            "        if j >= 2 { break; }\n"
+            "    }\n"
+            "    for x in xs where match x { #a -> true, _ -> false } && .acc < 5 {\n"
+            "        .acc' = .acc + 1;\n"
+            "    }\n"
+            "    ys = for x in 0..<if n < 0 { 0 } else { n } { x + .acc };\n"
+            "    zs = for x in xs where match x { #a -> 1, #b -> .acc };\n"
+            "    _ = (ys, zs);\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 4)
+
+    def test_40_match_for_else_binders_shadow_reads_but_preserve_primed_writes(self) -> None:
+        src = (
+            "f(opt: #some(int) | #none, xs: [int]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    match opt {\n"
+            "        #some(acc) -> { acc' = acc + 1; },\n"
+            "        #none -> {},\n"
+            "    };\n"
+            "    for acc in xs {\n"
+            "        acc' = acc + 2;\n"
+            "    };\n"
+            "    v = opt else #some(acc) -> { acc' = acc + 3; acc };\n"
+            "    _ = v;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(opt: #some(int) | #none, xs: [int]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    match opt {\n"
+            "        #some(acc) -> { .acc' = acc + 1; },\n"
+            "        #none -> {},\n"
+            "    };\n"
+            "    for acc in xs {\n"
+            "        .acc' = acc + 2;\n"
+            "    }\n"
+            "    v = opt else #some(acc) -> { .acc' = acc + 3; acc };\n"
+            "    _ = v;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.dot_writes, 3)
+        self.assertEqual(st.dot_reads, 0)
+
+    def test_41_idempotency_after_if_for_followed_by_tuple_destruct_or_dot_stmt(self) -> None:
+        src = (
+            "f(c: bool, xs: [int]) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .out: [int] = [];\n"
+            "    while i < 3;\n"
+            "    if c { g(); };\n"
+            "    (a, b) = pair();\n"
+            "    x = a + b;\n"
+            "    for k in xs { h(k); };\n"
+            "    .out*.push(x);\n"
+            "    if c { g(); };\n"
+            "    .a = a + 1;\n"
+            "    y = a;\n"
+            "    if c { r1 } else { r2 }.foo;\n"
+            "    _ = y;\n"
+            "}.a;\n"
+        )
+        exp = (
+            "f(c: bool, xs: [int]) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .out: [int] = [];\n"
+            "    while i < 3;\n"
+            "    if c { g(); }\n"
+            "    (a, b) = pair();\n"
+            "    x = a + b;\n"
+            "    for k in xs { h(k); }\n"
+            "    .out*.push(x);\n"
+            "    if c { g(); }\n"
+            "    .a = a + 1;\n"
+            "    y = a;\n"
+            "    if c { r1 } else { r2 }.foo;\n"
+            "    _ = y;\n"
+            "}.a;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 3)
+        self.assertEqual(st.dot_reads, 0)
+
+    def test_42_record_return_type_function_header_and_nested_shadow(self) -> None:
+        src = (
+            "top_rec(c: bool) -> { a: int, b: int } {\n"
+            "    if c { g(); };\n"
+            "    { a: 1, b: 2 }\n"
+            "}\n"
+            "outer() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 3;\n"
+            "    helper(acc: int) -> { v: int } | #none {\n"
+            "        if acc > 0 { g(); };\n"
+            "        { v: acc + 1 }\n"
+            "    }\n"
+            "    acc' = acc + match helper(acc) { #none -> 0, r -> r.v };\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "top_rec(c: bool) -> { a: int, b: int } {\n"
+            "    if c { g(); }\n"
+            "    { a: 1, b: 2 }\n"
+            "}\n"
+            "outer() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 3;\n"
+            "    helper(acc: int) -> { v: int } | #none {\n"
+            "        if acc > 0 { g(); }\n"
+            "        { v: acc + 1 }\n"
+            "    }\n"
+            "    .acc' = .acc + match helper(.acc) { #none -> 0, r -> r.v };\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 2)
+        self.assertEqual(st.dot_reads, 2)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_43_comments_between_rbrace_and_semicolon_preserved(self) -> None:
+        src = (
+            "f(c: bool, xs: [int]) {\n"
+            "    if c {\n"
+            "        g();\n"
+            "    } /* keep comment */ ;\n"
+            "    if c {\n"
+            "        h();\n"
+            "    } // line comment\n"
+            "    ;\n"
+            "    for x in xs { k(x); } /* outer /* nested */ comment */ ;\n"
+            "}\n"
+        )
+        exp = (
+            "f(c: bool, xs: [int]) {\n"
+            "    if c {\n"
+            "        g();\n"
+            "    } /* keep comment */ \n"
+            "    if c {\n"
+            "        h();\n"
+            "    } // line comment\n"
+            "    \n"
+            "    for x in xs { k(x); } /* outer /* nested */ comment */ \n"
+            "}\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 3)
+
+    def test_44_record_destructuring_pun_and_match_arm_punned_record_lit(self) -> None:
+        src = (
+            "f(k: int, r: { acc: int }) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    m = match k {\n"
+            "        0 -> { acc: },\n"
+            "        _ -> { acc: acc + 1 },\n"
+            "    };\n"
+            "    { acc: } = r;\n"
+            "    x = acc + m.acc;\n"
+            "    acc' = x + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(k: int, r: { acc: int }) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    m = match k {\n"
+            "        0 -> { acc: .acc },\n"
+            "        _ -> { acc: .acc + 1 },\n"
+            "    };\n"
+            "    { acc: } = r;\n"
+            "    x = acc + m.acc;\n"
+            "    .acc' = x + 1;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_unpunned, 1)
+        self.assertEqual(st.dot_reads, 1)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_45_remap_as_into_out_pattern_and_with_facet_call(self) -> None:
+        src = (
+            "f(m: Map(int, int), r: R) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .x = 1;\n"
+            "    while i < 2;\n"
+            "    m1 = m as (k -> v) into (acc -> v + acc);\n"
+            "    m2 = m as k -> v into (acc -> v + x);\n"
+            "    m3 = m into (acc -> acc + 1);\n"
+            "    r2 = r with { acc(x) };\n"
+            "    _ = (m1, m2, m3, r2);\n"
+            "    acc' = acc + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(m: Map(int, int), r: R) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .x = 1;\n"
+            "    while i < 2;\n"
+            "    m1 = m as (k -> v) into (.acc -> v + .acc);\n"
+            "    m2 = m as k -> v into (.acc -> v + .x);\n"
+            "    m3 = m into (.acc -> .acc + 1);\n"
+            "    r2 = r with { acc(.x) };\n"
+            "    _ = (m1, m2, m3, r2);\n"
+            "    .acc' = .acc + 1;\n"
+            "}.acc;\n"
+        )
+        self.assertTransform(src, exp)
+
+    def test_46_initial_indexed_key_and_struct_law_defaults(self) -> None:
+        src = (
+            "struct S { x: int = loop i { initial .acc = 0; while i < 2; acc' = acc + 1; }.acc }\n"
+            "law nonneg(n: int) = loop i { initial .acc = 0; while i < n; acc' = acc + i; }.acc >= 0;\n"
+            "f() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    sub = loop j {\n"
+            "        initial .dp[acc] = acc;\n"
+            "        while j < 1;\n"
+            "        dp' = dp;\n"
+            "    }.dp;\n"
+            "    _ = sub;\n"
+            "    acc' = acc + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "struct S { x: int = loop i { initial .acc = 0; while i < 2; .acc' = .acc + 1; }.acc }\n"
+            "law nonneg(n: int) = loop i { initial .acc = 0; while i < n; .acc' = .acc + i; }.acc >= 0;\n"
+            "f() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    sub = loop j {\n"
+            "        initial .dp[.acc] = .acc;\n"
+            "        while j < 1;\n"
+            "        .dp' = .dp;\n"
+            "    }.dp;\n"
+            "    _ = sub;\n"
+            "    .acc' = .acc + 1;\n"
+            "}.acc;\n"
+        )
+        self.assertTransform(src, exp)
+
+    def test_47_unterminated_single_line_string_does_not_swallow_next_line(self) -> None:
+        src = 's = "unterminated\nf(c: bool) { if c { g(); }; }\n'
+        exp = 's = "unterminated\nf(c: bool) { if c { g(); } }\n'
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+
+    def test_48_escaped_backslash_before_interp_and_nested_interp(self) -> None:
+        src = (
+            "f() -> Utf8String = loop i {\n"
+            "    initial .acc = 0;\n"
+            '    initial .s = "";\n'
+            "    while i < 2;\n"
+            '    s\' = s ++ "\\\\${acc} \\${acc} ${"inner=${acc}"}";\n'
+            "    acc' = acc + 1;\n"
+            "}.s;\n"
+        )
+        exp = (
+            "f() -> Utf8String = loop i {\n"
+            "    initial .acc = 0;\n"
+            '    initial .s = "";\n'
+            "    while i < 2;\n"
+            '    .s\' = .s ++ "\\\\${.acc} \\${acc} ${"inner=${.acc}"}";\n'
+            "    .acc' = .acc + 1;\n"
+            "}.s;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_reads, 4)
+        self.assertEqual(st.dot_writes, 2)
+
+    def test_49_nested_loop_initial_rhs_unpuns_outer_dot_field(self) -> None:
+        src = (
+            "f(ast0: Ast) -> Ast = loop idx {\n"
+            "    initial .ast = ast0;\n"
+            "    while idx < 2;\n"
+            "    sub = loop {\n"
+            "        initial .p = Parser(pos: 0, ast:);\n"
+            "        while p.pos < 1;\n"
+            "        p' = step(p);\n"
+            "    };\n"
+            "    ast' = sub.p.ast;\n"
+            "}.ast;\n"
+        )
+        exp = (
+            "f(ast0: Ast) -> Ast = loop idx {\n"
+            "    initial .ast = ast0;\n"
+            "    while idx < 2;\n"
+            "    sub = loop {\n"
+            "        initial .p = Parser(pos: 0, ast: .ast);\n"
+            "        while .p.pos < 1;\n"
+            "        .p' = step(.p);\n"
+            "    };\n"
+            "    .ast' = sub.p.ast;\n"
+            "}.ast;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_unpunned, 1)
+
+    def test_50_test_trailer_arrow_not_mistaken_for_lambda(self) -> None:
+        src = (
+            "f() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    g(x: int) -> int { x } test { acc -> acc }\n"
+            "    acc' = g(acc) + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    g(x: int) -> int { x } test { .acc -> .acc }\n"
+            "    .acc' = g(.acc) + 1;\n"
+            "}.acc;\n"
+        )
+        self.assertTransform(src, exp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

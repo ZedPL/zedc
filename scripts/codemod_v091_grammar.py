@@ -256,7 +256,8 @@ def _scan_string_segment(
 ) -> tuple[int, bool]:
     """Scans string/backtick content from `pos` until closing `delim` or unescaped `${`.
 
-    Returns `(next_pos, hit_interpolation)`.
+    Returns `(next_pos, hit_interpolation)`. Single-line `"` strings stop at unescaped newlines
+    so malformed unterminated-string test fixtures never swallow subsequent lines.
     """
     n = len(src)
     dlen = len(delim)
@@ -265,6 +266,8 @@ def _scan_string_segment(
         if src[i] == "\\":
             i += 2 if i + 1 < n else 1
             continue
+        if delim == '"' and src[i] in "\r\n":
+            return i, False
         if delim != "`" and i + 1 < n and src[i] == "$" and src[i + 1] == "{":
             return i, True
         if src[i : i + dlen] == delim:
@@ -482,6 +485,19 @@ class CodemodWalker:
     def _is_kind(self, idx: int, kind: str) -> bool:
         return 0 <= idx < self.n and self.tokens[idx].kind == kind
 
+    def _ends_head_operand(self, idx: int) -> bool:
+        """Reports whether `tokens[idx]` ends a complete operand inside a control head."""
+        if idx < 0 or idx >= self.n:
+            return False
+        tok = self.tokens[idx]
+        if tok.kind in EXPR_END_KINDS:
+            return True
+        if tok.kind == "KW" and tok.text in EXPR_END_KWS:
+            return True
+        if tok.kind == "OP" and tok.text in ("..", "?"):
+            return True
+        return False
+
     def _is_continuation_tok(self, idx: int) -> bool:
         if idx >= self.n:
             return False
@@ -493,6 +509,28 @@ class CodemodWalker:
         if tok.kind == "KW" and tok.text in CONTINUATION_KWS:
             return True
         return False
+
+    def _looks_like_dot_or_destruct_stmt(self, pos: int, hi: int) -> bool:
+        """Mirrors `looks_like_dot_decl_item` in `syntax/parser/dot_bind.zed` plus `.f*.m(...)`."""
+        if pos >= hi:
+            return False
+        tok = self.tokens[pos]
+        if tok.kind == "DOT":
+            if pos + 1 < hi and self._is_kind(pos + 1, "IDENT"):
+                if self.tokens[pos + 1].primed:
+                    return True
+                if pos + 2 < hi and self._is_op(pos + 2, "*."):
+                    return True
+            end_i, _ = self._find_stmt_end_semi(pos, hi)
+            return self._find_binding_eq(pos, end_i) >= 0
+        if tok.kind in ("LPAREN", "LBRACE"):
+            end_i, _ = self._find_stmt_end_semi(pos, hi)
+            return self._find_binding_eq(pos, end_i) >= 0
+        return False
+
+    def _is_expr_continuation_after_ctrl(self, pos: int, hi: int) -> bool:
+        """True iff `tokens[pos]` continues a preceding braced `if`/`for` as an expression."""
+        return self._is_continuation_tok(pos) and not self._looks_like_dot_or_destruct_stmt(pos, hi)
 
     def _skip_annots(self, pos: int, hi: int) -> int:
         i = pos
@@ -517,29 +555,71 @@ class CodemodWalker:
         return hi
 
     def _find_head_body_brace(self, start: int, hi: int, stop_on_then: bool = False) -> tuple[int, bool]:
-        """Finds the `{` opening an `if` / `match` / `for` body, skipping display/update `{ ... }` inside head.
+        """Finds the `{` opening an `if` / `match` / `for` body, tracking nested `if`/`for`/`match`/`loop`
+        and skipping display / record-type / `with { ... }` braces inside the head.
 
         Returns `(brace_idx_or_hi, saw_then)`.
         """
         i = start
+        nested = 0
         prev_was_operand = False
         while i < hi:
             tok = self.tokens[i]
             k = tok.kind
             if k == "SEMI":
                 return hi, False
-            if stop_on_then and k == "IDENT" and tok.text == "then":
-                return i, True
+            if k == "IDENT" and tok.text == "then" and prev_was_operand:
+                if nested > 0:
+                    nested -= 1
+                    prev_was_operand = False
+                    i += 1
+                    continue
+                if stop_on_then:
+                    return i, True
+                prev_was_operand = True
+                i += 1
+                continue
             if k in ("LPAREN", "LBRACKET", "INTERP_START"):
                 i = self._match(i) + 1
                 prev_was_operand = True
                 continue
             if k == "LBRACE":
-                if prev_was_operand:
-                    return i, False
-                # Display / record type / `with { ... }` inside head
-                i = self._match(i) + 1
-                prev_was_operand = True
+                if not prev_was_operand:
+                    # Display / record type / `with { ... }` / `else { ... }` inside head
+                    i = self._match(i) + 1
+                    prev_was_operand = True
+                    continue
+                if nested > 0:
+                    # Closing branch of a nested braced `if` inside this head
+                    af = self._match(i) + 1
+                    if af < hi and self._is_kw(af, "else"):
+                        if af + 1 < hi and self._is_kw(af + 1, "if"):
+                            i = af + 2
+                            prev_was_operand = False
+                            continue
+                        if af + 1 < hi and self._is_kind(af + 1, "LBRACE"):
+                            i = self._match(af + 1) + 1
+                            nested -= 1
+                            prev_was_operand = True
+                            continue
+                    nested -= 1
+                    i = af
+                    prev_was_operand = True
+                    continue
+                return i, False
+            if k == "KW" and tok.text == "if":
+                nested += 1
+                prev_was_operand = False
+                i += 1
+                continue
+            if k == "KW" and tok.text == "for":
+                end_f = self._skip_for_structure(i, hi)
+                if end_f is not None:
+                    i = end_f
+                    prev_was_operand = True
+                    continue
+                i += 1
+                prev_was_operand = False
                 continue
             if k == "KW" and tok.text == "with":
                 i += 1
@@ -549,26 +629,27 @@ class CodemodWalker:
                     continue
                 prev_was_operand = False
                 continue
-            if k == "KW" and tok.text in ("match", "loop"):
-                i += 1
-                if tok.text == "loop" and i < hi and self._is_kind(i, "IDENT"):
-                    i += 1
-                if tok.text == "match":
-                    lb, _ = self._find_head_body_brace(i, hi, False)
-                    if lb < hi and self._is_kind(lb, "LBRACE"):
-                        i = self._match(lb) + 1
-                        prev_was_operand = True
-                        continue
-                elif i < hi and self._is_kind(i, "LBRACE"):
-                    i = self._match(i) + 1
+            if k == "KW" and tok.text == "match":
+                m_lb, _ = self._find_head_body_brace(i + 1, hi, False)
+                if m_lb < hi and self._is_kind(m_lb, "LBRACE"):
+                    i = self._match(m_lb) + 1
                     prev_was_operand = True
                     continue
+                i += 1
                 prev_was_operand = False
                 continue
-            if k in EXPR_END_KINDS or (k == "KW" and tok.text in EXPR_END_KWS):
-                prev_was_operand = True
-            else:
+            if k == "KW" and tok.text == "loop":
+                j = i + 1
+                if j < hi and self._is_kind(j, "IDENT"):
+                    j += 1
+                if j < hi and self._is_kind(j, "LBRACE"):
+                    i = self._match(j) + 1
+                    prev_was_operand = True
+                    continue
+                i += 1
                 prev_was_operand = False
+                continue
+            prev_was_operand = self._ends_head_operand(i)
             i += 1
         return hi, False
 
@@ -585,7 +666,12 @@ class CodemodWalker:
                 nxt = self.tokens[end_ctrl]
                 if nxt.kind == "SEMI":
                     return True
-                if nxt.kind != "COMMA" and not self._is_op(end_ctrl, "->") and not self._is_op(end_ctrl, "<->") and not self._is_continuation_tok(end_ctrl):
+                if (
+                    nxt.kind != "COMMA"
+                    and not self._is_op(end_ctrl, "->")
+                    and not self._is_op(end_ctrl, "<->")
+                    and not self._is_expr_continuation_after_ctrl(end_ctrl, rb)
+                ):
                     return True
         while i < rb:
             tok = self.tokens[i]
@@ -601,6 +687,18 @@ class CodemodWalker:
                 return True
             i += 1
         return False
+
+    def _looks_like_record_display(self, lb: int, rb: int) -> bool:
+        """True iff `{ ... }` is a record display (`{ a: 1, b: }`) rather than a statement block."""
+        if lb + 2 >= rb:
+            return False
+        if self._looks_like_block_in_expr(lb, rb):
+            return False
+        return (
+            self._is_kind(lb + 1, "IDENT")
+            and not self.tokens[lb + 1].primed
+            and self._is_kind(lb + 2, "COLON")
+        )
 
     def _skip_ctrl_chain_only(self, head: int, hi: int) -> int | None:
         """Fast structural skip over a braced `if` chain or `for` header+body, returning index after `}`."""
@@ -626,53 +724,191 @@ class CodemodWalker:
             return body_end
         return None
 
-    def _skip_for_structure(self, head: int, hi: int) -> int | None:
-        """Finds end index (after closing `}`) of a `for` expression/statement."""
-        i = head + 1
-        prev_was_operand = False
+    def _scan_for_iter_end(self, start: int, hi: int) -> int:
+        """Finds end of a single `for` generator iterable expression (`,` / `where` / body `{` / `;`)."""
+        i = start
+        nested = 0
+        prev_op = False
         while i < hi:
-            tok = self.tokens[i]
-            k = tok.kind
+            tk = self.tokens[i]
+            k = tk.kind
             if k == "SEMI":
-                return None
-            if k == "KW" and tok.text == "match":
-                # `for ... where match [expr] { arms } [ { body } ]`
-                j = i + 1
-                if j < hi and self._is_kind(j, "LBRACE"):
-                    m_rb = self._match(j)
-                else:
-                    m_lb, _ = self._find_head_body_brace(j, hi, False)
-                    if m_lb >= hi or not self._is_kind(m_lb, "LBRACE"):
-                        return None
-                    m_rb = self._match(m_lb)
-                after_m = m_rb + 1
-                if after_m < hi and self._is_kind(after_m, "LBRACE"):
-                    return self._match(after_m) + 1
-                return after_m
+                return i
+            if k == "COMMA" and nested == 0:
+                return i
+            if k == "IDENT" and tk.text == "where" and nested == 0 and prev_op:
+                return i
+            if k == "IDENT" and tk.text == "then" and prev_op and nested > 0:
+                nested -= 1
+                prev_op = False
+                i += 1
+                continue
             if k in ("LPAREN", "LBRACKET", "INTERP_START"):
                 i = self._match(i) + 1
-                prev_was_operand = True
+                prev_op = True
                 continue
             if k == "LBRACE":
-                if prev_was_operand:
-                    return self._match(i) + 1
-                i = self._match(i) + 1
-                prev_was_operand = True
+                if not prev_op:
+                    i = self._match(i) + 1
+                    prev_op = True
+                    continue
+                if nested > 0:
+                    af = self._match(i) + 1
+                    if af < hi and self._is_kw(af, "else"):
+                        if af + 1 < hi and self._is_kw(af + 1, "if"):
+                            i = af + 2
+                            prev_op = False
+                            continue
+                        if af + 1 < hi and self._is_kind(af + 1, "LBRACE"):
+                            i = self._match(af + 1) + 1
+                            nested -= 1
+                            prev_op = True
+                            continue
+                    nested -= 1
+                    i = af
+                    prev_op = True
+                    continue
+                return i
+            if k == "KW" and tk.text == "if":
+                nested += 1
+                prev_op = False
+                i += 1
                 continue
-            if k == "KW" and tok.text == "with":
+            if k == "KW" and tk.text == "match":
+                m_lb, _ = self._find_head_body_brace(i + 1, hi, False)
+                if m_lb < hi and self._is_kind(m_lb, "LBRACE"):
+                    i = self._match(m_lb) + 1
+                    prev_op = True
+                    continue
+                i += 1
+                prev_op = False
+                continue
+            if k == "KW" and tk.text == "loop":
+                j = i + 1
+                if j < hi and self._is_kind(j, "IDENT"):
+                    j += 1
+                if j < hi and self._is_kind(j, "LBRACE"):
+                    i = self._match(j) + 1
+                    prev_op = True
+                    continue
+                i += 1
+                prev_op = False
+                continue
+            if k == "KW" and tk.text == "for":
+                ef = self._skip_for_structure(i, hi)
+                if ef is not None:
+                    i = ef
+                    prev_op = True
+                    continue
+                i += 1
+                prev_op = False
+                continue
+            if k == "KW" and tk.text == "with":
                 i += 1
                 if i < hi and self._is_kind(i, "LBRACE"):
                     i = self._match(i) + 1
-                    prev_was_operand = True
+                    prev_op = True
                     continue
-                prev_was_operand = False
+                prev_op = False
                 continue
-            if k in EXPR_END_KINDS or (k == "KW" and tok.text in EXPR_END_KWS):
-                prev_was_operand = True
-            else:
-                prev_was_operand = False
+            prev_op = self._ends_head_operand(i)
             i += 1
+        return hi
+
+    def _parse_for_parts(
+        self, head: int, hi: int
+    ) -> tuple[list[tuple[int, int, int, int]], str, tuple[int, int, int] | None, int | None, int] | None:
+        """Structurally parses a `for` construct starting at `head`.
+
+        Returns `(generators, where_kind, where_info, body_lb, end_idx)` or `None` if malformed.
+        - `generators`: list of `(pat_lo, pat_hi, iter_lo, iter_hi)`
+        - `where_kind`: `""` | `"expr"` | `"match_bare"` | `"match_scrut"`
+        - `where_info`:
+            - `"expr"`: `(expr_lo, expr_hi, -1)`
+            - `"match_bare"`: `(arms_lb, arms_rb, -1)`
+            - `"match_scrut"`: `(scrut_lo, arms_lb, arms_rb)`
+        - `body_lb`: index of body `{` (or `None` for body-less `for ... where match [scrut] { arms }`)
+        - `end_idx`: token index immediately after the closing `}` of the `for` construct.
+        """
+        i = head + 1
+        generators: list[tuple[int, int, int, int]] = []
+        while i < hi:
+            in_pos = i
+            while in_pos < hi and not self._is_kw(in_pos, "in"):
+                k = self.tokens[in_pos].kind
+                if k == "SEMI":
+                    return None
+                if k in ("LPAREN", "LBRACKET", "LBRACE", "INTERP_START"):
+                    in_pos = self._match(in_pos) + 1
+                else:
+                    in_pos += 1
+            if in_pos >= hi:
+                return None
+            iter_lo = in_pos + 1
+            iter_hi = self._scan_for_iter_end(iter_lo, hi)
+            if iter_hi >= hi or self._is_kind(iter_hi, "SEMI"):
+                return None
+            generators.append((i, in_pos, iter_lo, iter_hi))
+            i = iter_hi
+            if self._is_kind(i, "COMMA"):
+                i += 1
+                continue
+            break
+
+        if not generators:
+            return None
+
+        where_kind = ""
+        where_info: tuple[int, int, int] | None = None
+        if i < hi and self._is_kind(i, "IDENT") and self.tokens[i].text == "where":
+            w_start = i + 1
+            if w_start < hi and self._is_kw(w_start, "match"):
+                j = w_start + 1
+                if j < hi and self._is_kind(j, "LBRACE"):
+                    m_rb = self._match(j)
+                    after_m = m_rb + 1
+                    where_kind = "match_bare"
+                    where_info = (j, m_rb, -1)
+                    if after_m < hi and self._is_kind(after_m, "LBRACE"):
+                        return generators, where_kind, where_info, after_m, self._match(after_m) + 1
+                    return generators, where_kind, where_info, None, after_m
+                m_lb, _ = self._find_head_body_brace(j, hi, False)
+                if m_lb >= hi or not self._is_kind(m_lb, "LBRACE"):
+                    return None
+                m_rb = self._match(m_lb)
+                after_m = m_rb + 1
+                if after_m < hi and self._is_kind(after_m, "LBRACE"):
+                    where_kind = "match_scrut"
+                    where_info = (j, m_lb, m_rb)
+                    return generators, where_kind, where_info, after_m, self._match(after_m) + 1
+                if after_m < hi and self._is_continuation_tok(after_m):
+                    # `match scrut { ... } && rest { body }` — part of a larger `where` expression!
+                    body_lb, _ = self._find_head_body_brace(w_start, hi, False)
+                    if body_lb >= hi or not self._is_kind(body_lb, "LBRACE"):
+                        return None
+                    where_kind = "expr"
+                    where_info = (w_start, body_lb, -1)
+                    return generators, where_kind, where_info, body_lb, self._match(body_lb) + 1
+                where_kind = "match_scrut"
+                where_info = (j, m_lb, m_rb)
+                return generators, where_kind, where_info, None, after_m
+            body_lb, _ = self._find_head_body_brace(w_start, hi, False)
+            if body_lb >= hi or not self._is_kind(body_lb, "LBRACE"):
+                return None
+            where_kind = "expr"
+            where_info = (w_start, body_lb, -1)
+            return generators, where_kind, where_info, body_lb, self._match(body_lb) + 1
+
+        if i < hi and self._is_kind(i, "LBRACE"):
+            return generators, where_kind, where_info, i, self._match(i) + 1
         return None
+
+    def _skip_for_structure(self, head: int, hi: int) -> int | None:
+        """Finds end index (after closing `}`) of a `for` expression/statement."""
+        parsed = self._parse_for_parts(head, hi)
+        if parsed is None:
+            return None
+        return parsed[4]
 
     def _collect_loop_initials(self, lo: int, hi: int) -> tuple[set[str], set[str]]:
         """Scans direct `initial` statements inside a `loop` body `[lo, hi)`.
@@ -975,95 +1211,33 @@ class CodemodWalker:
         is_nonbound_stmt: bool,
     ) -> tuple[bool, int]:
         """Scans `for Generator (, Generator)* [where ...] Block` starting at `head`."""
-        end_idx = self._skip_for_structure(head, hi)
-        if end_idx is None:
+        parsed = self._parse_for_parts(head, hi)
+        if parsed is None:
             return False, head
-        # Parse generators and optional `where` / `match` clause inside `[head + 1, end_idx)`
-        i = head + 1
+        generators, where_kind, where_info, body_lb, end_idx = parsed
         cur_reads = set(dot_reads)
-        cur_writes = set(dot_writes)
-        while i < end_idx:
-            # Generator: `InPattern 'in' head(Expr12)`
-            in_pos = i
-            while in_pos < end_idx and not self._is_kw(in_pos, "in"):
-                if self.tokens[in_pos].kind in ("LPAREN", "LBRACKET", "LBRACE"):
-                    in_pos = self._match(in_pos) + 1
-                else:
-                    in_pos += 1
-            if in_pos >= end_idx:
-                break
-            gen_binders: set[str] = set()
-            for j in range(i, in_pos):
-                if self._is_kind(j, "IDENT"):
-                    gen_binders.add(self.tokens[j].base)
-            # Find end of iterable expression: `,` (MoreGen), `where`, or `{` (body)
-            iter_start = in_pos + 1
-            iter_end = iter_start
-            prev_op = False
-            while iter_end < end_idx:
-                tk = self.tokens[iter_end]
-                if tk.kind == "COMMA":
-                    break
-                if tk.kind == "IDENT" and tk.text == "where" and prev_op:
-                    break
-                if tk.kind in ("LPAREN", "LBRACKET", "INTERP_START"):
-                    iter_end = self._match(iter_end) + 1
-                    prev_op = True
-                    continue
-                if tk.kind == "LBRACE":
-                    if prev_op:
-                        break
-                    iter_end = self._match(iter_end) + 1
-                    prev_op = True
-                    continue
-                if tk.kind == "KW" and tk.text == "with":
-                    iter_end += 1
-                    if iter_end < end_idx and self._is_kind(iter_end, "LBRACE"):
-                        iter_end = self._match(iter_end) + 1
-                        prev_op = True
-                        continue
-                    prev_op = False
-                    continue
-                prev_op = tk.kind in EXPR_END_KINDS or (tk.kind == "KW" and tk.text in EXPR_END_KWS)
-                iter_end += 1
+        # Generator binders shadow reads only; primed writes still target outer loop state.
+        cur_writes = dot_writes
+        for pat_lo, pat_hi, iter_lo, iter_hi in generators:
             # Scan iterable expression BEFORE adding generator binders to shadow set!
-            self._scan_expr_range(iter_start, iter_end, frozenset(cur_reads), frozenset(cur_writes))
-            cur_reads -= gen_binders
-            cur_writes -= gen_binders
-            i = iter_end
-            if i < end_idx and self._is_kind(i, "COMMA"):
-                i += 1
-                continue
-            break
+            self._scan_expr_range(iter_lo, iter_hi, frozenset(cur_reads), cur_writes)
+            for j in range(pat_lo, pat_hi):
+                if self._is_kind(j, "IDENT"):
+                    cur_reads.discard(self.tokens[j].base)
 
         inner_r = frozenset(cur_reads)
-        inner_w = frozenset(cur_writes)
-        # Optional `where` clause
-        if i < end_idx and self._is_kind(i, "IDENT") and self.tokens[i].text == "where":
-            i += 1
-            if i < end_idx and self._is_kw(i, "match"):
-                i += 1
-                if i < end_idx and self._is_kind(i, "LBRACE"):
-                    m_rb = self._match(i)
-                    self._scan_match_arms(i + 1, m_rb, inner_r, inner_w)
-                    i = m_rb + 1
-                else:
-                    m_lb, _ = self._find_head_body_brace(i, end_idx, False)
-                    if m_lb < end_idx and self._is_kind(m_lb, "LBRACE"):
-                        self._scan_expr_range(i, m_lb, inner_r, inner_w)
-                        m_rb = self._match(m_lb)
-                        self._scan_match_arms(m_lb + 1, m_rb, inner_r, inner_w)
-                        i = m_rb + 1
-            else:
-                body_lb, _ = self._find_head_body_brace(i, end_idx, False)
-                self._scan_expr_range(i, body_lb, inner_r, inner_w)
-                i = body_lb
+        inner_w = cur_writes
+        if where_kind == "expr" and where_info is not None:
+            self._scan_expr_range(where_info[0], where_info[1], inner_r, inner_w)
+        elif where_kind == "match_bare" and where_info is not None:
+            self._scan_match_arms(where_info[0] + 1, where_info[1], inner_r, inner_w)
+        elif where_kind == "match_scrut" and where_info is not None:
+            self._scan_expr_range(where_info[0], where_info[1], inner_r, inner_w)
+            self._scan_match_arms(where_info[1] + 1, where_info[2], inner_r, inner_w)
 
-        # Body block `{ ... }` (if not already consumed by `where match { ... }`)
-        if i < end_idx and self._is_kind(i, "LBRACE"):
-            rb = self._match(i)
-            self._scan_block(i + 1, rb, inner_r, inner_w, is_unit=False)
-            i = rb + 1
+        if body_lb is not None:
+            rb = self._match(body_lb)
+            self._scan_block(body_lb + 1, rb, inner_r, inner_w, is_unit=False)
 
         if is_nonbound_stmt and end_idx < hi and self._is_kind(end_idx, "SEMI"):
             self._record_semi_strip(end_idx, hi)
@@ -1083,7 +1257,7 @@ class CodemodWalker:
         loop_dots, loop_nondots = self._collect_loop_initials(i + 1, rb)
         self.stats.initial_dot_fields += len(loop_dots)
         inner_r = (dot_reads - loop_nondots - idx_set) | loop_dots
-        inner_w = (dot_writes - loop_nondots - idx_set) | loop_dots
+        inner_w = (dot_writes - loop_nondots) | loop_dots
         self._scan_block(
             i + 1,
             rb,
@@ -1124,18 +1298,17 @@ class CodemodWalker:
                 break
             pat_end = where_pos if where_pos >= 0 else arrow
             binders = self._extract_pattern_binders(i, pat_end)
+            # Pattern binders shadow reads only; primed writes still target outer loop state.
             arm_r = dot_reads - binders
-            arm_w = dot_writes - binders
+            arm_w = dot_writes
             if where_pos >= 0:
                 self._scan_expr_range(where_pos + 1, arrow, arm_r, arm_w)
             body_start = arrow + 1
             if body_start < hi and self._is_kind(body_start, "LBRACE"):
                 rb = self._match(body_start)
-                if self._looks_like_block_in_expr(body_start, rb) or body_start + 1 == rb:
-                    self._scan_block(body_start + 1, rb, arm_r, arm_w, is_unit=False)
+                if self._looks_like_record_display(body_start, rb):
+                    self._scan_display(body_start, rb, arm_r, arm_w)
                 else:
-                    # Could still be a 1-expr block `{ expr }` in match arm body position!
-                    # In Zed, `{ ... }` directly after match arm `->` is ALWAYS a Block unless Display.
                     self._scan_block(body_start + 1, rb, arm_r, arm_w, is_unit=False)
                 i = rb + 1
                 if i < hi and self._is_kind(i, "COMMA"):
@@ -1164,22 +1337,28 @@ class CodemodWalker:
                             j += 1
                     self._scan_expr_range(eq + 1, item_end, dot_reads, dot_writes)
                 else:
-                    # Punned `with { acc }` or `with { acc: }` or `with { facet(args) }`
+                    # Punned `with { acc }` or `with { acc: }` vs FacetCall `with { bits(8) }`
+                    is_pun_bare = i + 1 == item_end
+                    is_pun_colon = i + 2 == item_end and self._is_kind(i + 1, "COLON")
                     if (
                         self._is_kind(i, "IDENT")
                         and not self.tokens[i].primed
                         and self.tokens[i].base in dot_reads
+                        and (is_pun_bare or is_pun_colon)
                     ):
-                        if i + 1 == item_end:
+                        if is_pun_bare:
                             # `with { acc }` -> `with { acc = .acc }`
                             tok = self.tokens[i]
                             self._add_edit(tok.end, tok.end, f" = .{tok.text}", "dot_unpun")
-                        elif i + 2 == item_end and self._is_kind(i + 1, "COLON"):
+                        else:
                             # `with { acc: }` -> `with { acc = .acc }`
                             ctok = self.tokens[i + 1]
                             self._add_edit(ctok.start, ctok.end, f" = .{self.tokens[i].text}", "dot_unpun")
+                    elif self._is_kind(i, "IDENT") and i + 1 < item_end and self._is_kind(i + 1, "LPAREN"):
+                        # FacetCall `with { bits(8) }` / `with { acc(x) }`: never dot facet name
+                        rp = self._match(i + 1)
+                        self._scan_call_args(i + 1, rp, dot_reads, dot_writes)
                     else:
-                        # FacetCall `with { bits(8) }`
                         self._scan_expr_range(i, item_end, dot_reads, dot_writes)
             i = item_end + 1 if item_end < rb else rb
 
@@ -1246,6 +1425,33 @@ class CodemodWalker:
                     self._scan_expr_range(i, arg_end, dot_reads, dot_writes)
             i = arg_end + 1 if arg_end < rp else rp
 
+    def _looks_like_else_arm_at(self, pos: int, hi: int) -> tuple[bool, int]:
+        """Checks if `tokens[pos:hi]` starts with a valid `ElsePat '->'` (`#a`, `#a(...)`, `#_`, `_`, `(#a|#b)`).
+
+        Returns `(is_else_arm, arrow_idx)`.
+        """
+        if pos >= hi:
+            return False, -1
+        tk = self.tokens[pos]
+        if tk.kind == "ATOM":
+            j = pos + 1
+            if j < hi and self._is_kind(j, "LPAREN"):
+                j = self._match(j) + 1
+            if j < hi and self._is_op(j, "->"):
+                return True, j
+            return False, -1
+        if tk.kind in ("WILD_ATOM", "WILD"):
+            if pos + 1 < hi and self._is_op(pos + 1, "->"):
+                return True, pos + 1
+            return False, -1
+        if tk.kind == "LPAREN":
+            rp = self._match(pos)
+            if rp + 1 < hi and self._is_op(rp + 1, "->") and pos + 1 < rp:
+                inner_k = self.tokens[pos + 1].kind
+                if inner_k in ("ATOM", "WILD_ATOM", "WILD"):
+                    return True, rp + 1
+        return False, -1
+
     def _scan_else_tail(self, else_pos: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]) -> int:
         """Scans `else { P -> body, ... }` or `else P -> body (, P -> body)*` starting at `else_pos`."""
         i = else_pos + 1
@@ -1253,36 +1459,50 @@ class CodemodWalker:
             rb = self._match(i)
             self._scan_match_arms(i + 1, rb, dot_reads, dot_writes)
             return rb + 1
-        # Unbraced `else P1 -> body1, P2 -> body2`
+        # Unbraced `else P1 -> body1 (, P2 -> body2)*` — stop at `,` unless next token is a valid `ElsePat '->'`!
         while i < hi:
-            arrow = i
-            while arrow < hi and not self._is_op(arrow, "->"):
-                k = self.tokens[arrow].kind
-                if k in ("LBRACE", "LPAREN", "LBRACKET", "INTERP_START"):
-                    arrow = self._match(arrow) + 1
-                elif k in ("SEMI", "COMMA"):
-                    return arrow
-                else:
-                    arrow += 1
-            if arrow >= hi:
-                return hi
+            ok_arm, arrow = self._looks_like_else_arm_at(i, hi)
+            if not ok_arm:
+                return i
             binders = self._extract_pattern_binders(i, arrow)
+            # Pattern binders shadow reads only; primed writes still target outer loop state.
             arm_r = dot_reads - binders
-            arm_w = dot_writes - binders
+            arm_w = dot_writes
             bstart = arrow + 1
             if bstart < hi and self._is_kind(bstart, "LBRACE"):
                 rb = self._match(bstart)
-                self._scan_block(bstart + 1, rb, arm_r, arm_w, is_unit=False)
+                if self._looks_like_record_display(bstart, rb):
+                    self._scan_display(bstart, rb, arm_r, arm_w)
+                else:
+                    self._scan_block(bstart + 1, rb, arm_r, arm_w, is_unit=False)
                 i = rb + 1
             else:
                 bend = self._skip_to_comma_or_end(bstart, hi)
                 self._scan_expr_range(bstart, bend, arm_r, arm_w)
                 i = bend
             if i < hi and self._is_kind(i, "COMMA"):
-                i += 1
-                continue
+                nxt_ok, _ = self._looks_like_else_arm_at(i + 1, hi)
+                if nxt_ok:
+                    i += 1
+                    continue
+                return i
             return i
         return hi
+
+    def _scan_out_pattern(
+        self, lo: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]
+    ) -> None:
+        """Scans `OutPattern` (`Level ('->' Level)+`) inside `into (...)`, splitting on shallow `->`."""
+        i = lo
+        while i < hi:
+            sep = i
+            while sep < hi and not self._is_op(sep, "->"):
+                if self.tokens[sep].kind in ("LBRACE", "LPAREN", "LBRACKET", "INTERP_START"):
+                    sep = self._match(sep) + 1
+                else:
+                    sep += 1
+            self._scan_expr_range(i, sep, dot_reads, dot_writes)
+            i = sep + 1 if sep < hi else hi
 
     def _scan_expr_range(self, lo: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]) -> None:
         """Scans expression tokens `[lo, hi)` under active `(dot_reads, dot_writes)`."""
@@ -1307,11 +1527,14 @@ class CodemodWalker:
                 else:
                     lam_params = single_params
                 lam_r = dot_reads - lam_params
-                lam_w = dot_writes - lam_params
+                lam_w = dot_writes
                 bstart = arrow_idx + 1
                 if bstart < hi and self._is_kind(bstart, "LBRACE"):
                     rb = self._match(bstart)
-                    self._scan_block(bstart + 1, rb, lam_r, lam_w, is_unit=False)
+                    if self._looks_like_record_display(bstart, rb):
+                        self._scan_display(bstart, rb, lam_r, lam_w)
+                    else:
+                        self._scan_block(bstart + 1, rb, lam_r, lam_w, is_unit=False)
                     i = rb + 1
                 else:
                     bend = self._find_lambda_body_end(bstart, hi)
@@ -1363,15 +1586,37 @@ class CodemodWalker:
                     i += 1
                     continue
                 if w == "as":
-                    # Keyspace remap `as (k -> v) into (...)`
+                    # Keyspace remap `as (k -> v) into (...)` or `as k -> v into (...)`
+                    as_binders: set[str] = set()
                     if i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
                         rp = self._match(i + 1)
                         as_binders = self._extract_pattern_binders(i + 2, rp)
                         i = rp + 1
-                        if i < hi and self._is_kw(i, "into") and i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
-                            irp = self._match(i + 1)
-                            self._scan_expr_range(i + 2, irp, dot_reads - as_binders, dot_writes - as_binders)
-                            i = irp + 1
+                    else:
+                        j = i + 1
+                        while j < hi and not self._is_kw(j, "into") and not self._is_kind(j, "SEMI"):
+                            if self._is_kind(j, "LPAREN"):
+                                j = self._match(j) + 1
+                            elif self._is_kind(j, "IDENT") or self._is_kind(j, "WILD") or self._is_op(j, "->"):
+                                j += 1
+                            else:
+                                break
+                        if j < hi and self._is_kw(j, "into"):
+                            as_binders = self._extract_pattern_binders(i + 1, j)
+                            i = j
+                        else:
+                            i += 1
+                            continue
+                    if i < hi and self._is_kw(i, "into") and i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
+                        irp = self._match(i + 1)
+                        self._scan_out_pattern(i + 2, irp, dot_reads - as_binders, dot_writes)
+                        i = irp + 1
+                    continue
+                if w == "into":
+                    if i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
+                        irp = self._match(i + 1)
+                        self._scan_out_pattern(i + 2, irp, dot_reads, dot_writes)
+                        i = irp + 1
                         continue
                     i += 1
                     continue
@@ -1436,59 +1681,135 @@ class CodemodWalker:
             return False
         if self._is_kind(j, "LBRACE"):
             rb = self._match(j)
-            # Check for shallow `->` inside braces
-            k = j + 1
-            while k < rb:
-                if self._is_op(k, "->"):
-                    return True
-                if self.tokens[k].kind in ("LBRACE", "LPAREN", "LBRACKET"):
-                    k = self._match(k) + 1
-                else:
-                    k += 1
-            return False
-        # Unbraced: check if `->` appears before `then` / `;` / `,` / `)` / `]` / `}`
-        k = j
-        while k < hi:
-            tk = self.tokens[k]
-            if tk.kind == "OP" and tk.text == "->":
-                return True
-            if tk.kind in ("SEMI", "COMMA", "RPAREN", "RBRACKET", "RBRACE"):
-                return False
-            if tk.kind == "KW" and tk.text in ("if", "for", "loop", "match", "else"):
-                return False
-            if tk.kind in ("LBRACE", "LPAREN", "LBRACKET"):
-                k = self._match(k) + 1
-            else:
-                k += 1
-        return False
+            ok_arm, _ = self._looks_like_else_arm_at(j + 1, rb)
+            return ok_arm
+        ok_arm, _ = self._looks_like_else_arm_at(j, hi)
+        return ok_arm
 
     def _skip_type_in_expr(
         self, start: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]
     ) -> int:
-        """Advances past a `TypeUnion` after `is [not]`, scanning any refinement `[0..<acc]` expressions."""
+        """Advances past one `TypeUnion` after `is [not]`, scanning refinement `[...]` expressions.
+
+        Strictly follows `TypeUnion` in `syntax.peg` so trailing `then <expr>`, `where`, or `{ ... }`
+        bodies are NEVER swallowed!
+        """
         i = start
         while i < hi:
+            while i < hi and self.tokens[i].kind == "OP" and self.tokens[i].text in ("!", "-"):
+                i += 1
+            if i >= hi:
+                break
             tk = self.tokens[i]
             k = tk.kind
-            if k in ("ATOM", "WILD_ATOM", "WILD", "NUM", "STRING", "IDENT", "DOT"):
+            if k == "IDENT":
                 i += 1
-                continue
-            if k == "OP" and tk.text in ("|", "&", "\\", "!", "-", "^", "..", "..=", "..<"):
+                while i + 1 < hi and self._is_kind(i, "DOT") and self._is_kind(i + 1, "IDENT"):
+                    i += 2
+                if i < hi and self._is_kind(i, "LPAREN"):
+                    i = self._match(i) + 1
+            elif k == "ATOM":
                 i += 1
-                continue
-            if k == "LBRACKET":
-                rb = self._match(i)
-                self._scan_expr_range(i + 1, rb, dot_reads, dot_writes)
-                i = rb + 1
-                continue
-            if k in ("LPAREN", "LBRACE"):
-                # Type tuple/apply/record type — skip without dotting type/field names
+                if i < hi and self._is_kind(i, "LPAREN"):
+                    i = self._match(i) + 1
+            elif (
+                k in ("WILD_ATOM", "WILD", "STRING")
+                or (k == "KW" and tk.text in ("true", "false"))
+                or (k == "OP" and tk.text == "?")
+            ):
+                i += 1
+            elif k == "NUM":
+                i += 1
+                while i < hi and self.tokens[i].kind == "OP" and self.tokens[i].text in ("^", "*"):
+                    i += 1
+                    if i < hi and self.tokens[i].kind == "NUM":
+                        i += 1
+                    else:
+                        break
+            elif k in ("LPAREN", "LBRACE"):
                 i = self._match(i) + 1
-                continue
-            if k == "KW" and tk.text in ("true", "false"):
+            elif k == "LBRACKET":
+                rb = self._match(i)
+                # ArrayType `[T; dims]`: scan only shape dims after shallow `;` (if any)
+                semi = self._find_shallow_kind(i + 1, rb, "SEMI")
+                if semi < rb:
+                    self._scan_expr_range(semi + 1, rb, dot_reads, dot_writes)
+                i = rb + 1
+            else:
+                break
+            # Zero or more `TypeSuffix`: `[refinement]` or `matching grammar { ... }`
+            while i < hi:
+                if self._is_kind(i, "LBRACKET"):
+                    rb = self._match(i)
+                    self._scan_expr_range(i + 1, rb, dot_reads, dot_writes)
+                    i = rb + 1
+                elif (
+                    self._is_kw(i, "matching")
+                    and i + 1 < hi
+                    and self._is_kw(i + 1, "grammar")
+                    and i + 2 < hi
+                    and self._is_kind(i + 2, "LBRACE")
+                ):
+                    i = self._match(i + 2) + 1
+                else:
+                    break
+            # Continue ONLY on binary `TypeUnion` combinators: `|`, `&`, `\`
+            if i < hi and self.tokens[i].kind == "OP" and self.tokens[i].text in ("|", "&", "\\"):
                 i += 1
                 continue
             break
+        return i
+
+    def _skip_return_type(
+        self, start: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]
+    ) -> int:
+        """Advances past a complete `Type` after `->` in a function/method signature, stopping at body `{` or `=`."""
+        i = start
+        # Arrow = TypeUnion (('->' | '->?' | '<->' | '..') Arrow)*
+        while i < hi:
+            nxt = self._skip_type_in_expr(i, hi, dot_reads, dot_writes)
+            if nxt == i:
+                break
+            i = nxt
+            if i < hi and self.tokens[i].kind == "OP" and self.tokens[i].text in ("->", "->?", "<->", ".."):
+                i += 1
+                continue
+            break
+        # TypeFacet* = ('with' (FacetCall | '{' ... '}' | 'type' Name '=' Arrow))*
+        while i < hi and self._is_kw(i, "with"):
+            i += 1
+            if i < hi and self._is_kind(i, "LBRACE"):
+                i = self._match(i) + 1
+            elif i < hi and self._is_kw(i, "type"):
+                eq = self._find_shallow_kind(i + 1, hi, "EQ")
+                if eq < hi:
+                    i = self._skip_return_type(eq + 1, hi, dot_reads, dot_writes)
+                else:
+                    break
+            elif i < hi and self._is_kind(i, "IDENT"):
+                i += 1
+                if i < hi and self._is_kind(i, "LPAREN"):
+                    i = self._match(i) + 1
+            else:
+                break
+        # Optional TypeWhere = 'where' Expr12 (up to body `{`, `=`, `;`, or `for`)
+        if i < hi and self._is_kind(i, "IDENT") and self.tokens[i].text == "where":
+            i += 1
+            while i < hi and not self._is_kind(i, "LBRACE") and not self._is_kind(i, "EQ") and not self._is_kind(i, "SEMI") and not self._is_kw(i, "for"):
+                if self.tokens[i].kind in ("LPAREN", "LBRACKET", "LBRACE", "INTERP_START"):
+                    i = self._match(i) + 1
+                else:
+                    i += 1
+        # Optional TypeBounds = 'for' (Name 'in' TypeUnion) % ','
+        if i < hi and self._is_kw(i, "for"):
+            i += 1
+            while i < hi:
+                if self._is_kind(i, "IDENT") and i + 1 < hi and self._is_kw(i + 1, "in"):
+                    i = self._skip_type_in_expr(i + 2, hi, dot_reads, dot_writes)
+                    if i < hi and self._is_kind(i, "COMMA"):
+                        i += 1
+                        continue
+                break
         return i
 
     def _maybe_dot_ident(
@@ -1540,16 +1861,11 @@ class CodemodWalker:
             i = rp + 1
         elif not is_method:
             return False, head
-        # Optional `-> RetType`
+        # Optional `-> RetType` (handles record return types `-> { a: int } { ... }`, unions, facets, etc.)
         has_ret = False
         if i < hi and self._is_op(i, "->"):
             has_ret = True
-            i += 1
-            while i < hi and not self._is_kind(i, "LBRACE") and not self._is_kind(i, "EQ") and not self._is_kind(i, "SEMI"):
-                if self.tokens[i].kind in ("LPAREN", "LBRACKET", "LBRACE"):
-                    i = self._match(i) + 1
-                else:
-                    i += 1
+            i = self._skip_return_type(i + 1, hi, dot_reads, dot_writes)
         if i >= hi:
             return False, head
         if not (self._is_kind(i, "LBRACE") or self._is_kind(i, "EQ")):
@@ -1600,7 +1916,23 @@ class CodemodWalker:
                 break
             rb = self._match(lb)
             if is_test:
-                self._scan_expr_range(lb + 1, rb, dot_reads, dot_writes)
+                # Split comma-separated `input -> expected` test cases on shallow `->`
+                c = lb + 1
+                while c < rb:
+                    cend = self._skip_to_comma_or_end(c, rb)
+                    if c < cend:
+                        sep = c
+                        while sep < cend and not self._is_op(sep, "->"):
+                            if self.tokens[sep].kind in ("LBRACE", "LPAREN", "LBRACKET", "INTERP_START"):
+                                sep = self._match(sep) + 1
+                            else:
+                                sep += 1
+                        if sep < cend:
+                            self._scan_expr_range(c, sep, dot_reads, dot_writes)
+                            self._scan_expr_range(sep + 1, cend, dot_reads, dot_writes)
+                        else:
+                            self._scan_expr_range(c, cend, dot_reads, dot_writes)
+                    c = cend + 1 if cend < rb else rb
             else:
                 self._scan_block(lb + 1, rb, dot_reads, dot_writes, is_unit=False)
             i = rb + 1
@@ -1683,14 +2015,18 @@ class CodemodWalker:
         cur_writes: set[str],
         group_dotted: bool,
     ) -> None:
-        """Walks `{ field: target, .a, b }` record destructuring LHS."""
+        """Walks `{ field: target, field:, .a, b }` record destructuring LHS."""
         i = lo
         while i < hi:
             end = self._skip_to_comma_or_end(i, hi)
             if i < end:
-                # `field: target`
+                # `field: target` vs punned `field:`
                 if self._is_kind(i, "IDENT") and i + 1 < end and self._is_kind(i + 1, "COLON"):
-                    self._walk_lhs_targets(i + 2, end, cur_reads, cur_writes, group_dotted)
+                    if i + 2 == end:
+                        # Punned `{ acc: } = r;` binds `acc`!
+                        self._walk_lhs_targets(i, i + 1, cur_reads, cur_writes, group_dotted)
+                    else:
+                        self._walk_lhs_targets(i + 2, end, cur_reads, cur_writes, group_dotted)
                 else:
                     self._walk_lhs_targets(i, end, cur_reads, cur_writes, group_dotted)
             i = end + 1 if end < hi else hi
@@ -1788,7 +2124,20 @@ class CodemodWalker:
                 continue
             if eff < hi and (self._is_kw(eff, "struct") or self._is_kw(eff, "interface")):
                 lb = self._find_shallow_kind(eff + 1, hi, "LBRACE")
-                pos = self._match(lb) + 1 if lb < hi and self._is_kind(lb, "LBRACE") else hi
+                if lb < hi and self._is_kind(lb, "LBRACE"):
+                    rb = self._match(lb)
+                    # Scan default field `= expr` and inline `law ... = expr` (skipping `grammar { ... }`)
+                    if not (lb > eff and self._is_kw(lb - 1, "grammar")):
+                        fi = lb + 1
+                        while fi < rb:
+                            fend = self._skip_to_comma_or_end(fi, rb)
+                            eq = self._find_shallow_kind(fi, fend, "EQ")
+                            if eq < fend:
+                                self._scan_expr_range(eq + 1, fend, frozenset(), frozenset())
+                            fi = fend + 1 if fend < rb else rb
+                    pos = rb + 1
+                else:
+                    pos = hi
                 continue
             if eff < hi and self._is_kw(eff, "law"):
                 eq = self._find_shallow_kind(eff + 1, hi, "EQ")
@@ -1799,6 +2148,7 @@ class CodemodWalker:
                             j = self._match(j) + 1
                         else:
                             j += 1
+                    self._scan_expr_range(eq + 1, j, frozenset(), frozenset())
                     if j < hi and self._is_kw(j, "proof"):
                         pos = self._scan_trailers(j, hi, frozenset(), frozenset())
                     else:
@@ -1816,14 +2166,29 @@ class CodemodWalker:
                 head, hi, frozenset(cur_reads), frozenset(cur_writes), is_unit
             )
             if is_fn:
+                if not is_unit:
+                    fn_tok = eff
+                    if fn_tok < hi and self._is_kind(fn_tok, "IDENT") and not (
+                        fn_tok + 1 < hi and self._is_kind(fn_tok + 1, "DOT")
+                    ):
+                        cur_reads.discard(self.tokens[fn_tok].base)
                 pos = nxt_fn
                 continue
-            # 4. `initial` statement inside a `loop` (RHS scanned in OUTER scope!)
+            # 4. `initial` statement inside a `loop` (RHS and any `[idx]` keys scanned in OUTER scope!)
             if self._is_kw(head, "initial"):
                 end_i, has_semi = self._find_stmt_end_semi(head, hi)
                 eq = self._find_shallow_kind(head + 1, end_i, "EQ")
                 if eq < end_i:
                     init_r, init_w = outer_for_initial if outer_for_initial is not None else (frozenset(cur_reads), frozenset(cur_writes))
+                    # Scan any `[idx]` expressions in `initial .dp[idx] = ...` or `initial w::frames[idx].p = ...`
+                    kj = head + 1
+                    while kj < eq:
+                        if self._is_kind(kj, "LBRACKET"):
+                            kr = self._match(kj)
+                            self._scan_expr_range(kj + 1, kr, init_r, init_w)
+                            kj = kr + 1
+                        else:
+                            kj += 1
                     # Strip optional trailing `with carryForward`
                     rhs_end = end_i
                     if (
@@ -1839,7 +2204,7 @@ class CodemodWalker:
             # 5. Non-bound braced `if` statement!
             if self._is_kw(head, "if"):
                 end_peek = self._skip_ctrl_chain_only(head, hi)
-                if end_peek is not None and not (end_peek < hi and self._is_continuation_tok(end_peek)):
+                if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
                     was_br, nxt = self._scan_braced_if(
                         head, hi, frozenset(cur_reads), frozenset(cur_writes), is_nonbound_stmt=True
                     )
@@ -1849,7 +2214,7 @@ class CodemodWalker:
             # 6. Non-bound braced `for` statement!
             if self._is_kw(head, "for"):
                 end_peek = self._skip_for_structure(head, hi)
-                if end_peek is not None and not (end_peek < hi and self._is_continuation_tok(end_peek)):
+                if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
                     was_for, nxt = self._scan_for(
                         head, hi, frozenset(cur_reads), frozenset(cur_writes), is_nonbound_stmt=True
                     )
