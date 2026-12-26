@@ -1,0 +1,482 @@
+//! FlashAttention-2 Tiled Online-Softmax Exact f64 Attention Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! Multi-head causal self-attention using FlashAttention-2 (Dao 2023): outer-Q / inner-KV 64x32 block tiling
+//! (`BR = 64`, `BC = 32`), upper-triangle causal tile skipping, exact online max/sum softmax rescaling with
+//! deferred output normalization (`O_tile *= exp(m_old - m_new)`), exact LogSumExp (`L_i = m_i + ln(l_i)`)
+//! epilogue, multi-layer residual feedback, and exact unfused reference probe verification across
+//! `N_HEADS = 6`, `SEQ_LEN = 256`, `HEAD_DIM = 64`, `N_LAYERS = 2`. Strict IEEE-754 bit-exact parity with C99
+//! (`ml_flash_attn2_tiled.c`).
+
+PortCaps = [];
+
+local N_HEADS = 6;
+
+local SEQ_LEN = 256;
+
+local HEAD_DIM = 64;
+
+local BR = 64;
+
+local BC = 32;
+
+local HEAD_ELEMS = 16384;
+
+local TENSOR_ELEMS = 98304;
+
+local LSE_ELEMS = 1536;
+
+local N_LAYERS = 2;
+
+local WS_O = 2048;
+
+local WS_M = 6144;
+
+local WS_L = 6208;
+
+local WS_LEN = 6272;
+
+local LCG_MASK = 2147483647;
+
+local U32_MASK = 4294967295;
+
+local FNV_HI = 3421674724;
+
+local FNV_LO = 2216829733;
+
+local INV_SQRT_D = 0.125;
+
+local INV_LCG_MOD = 4.656612873077392578125e-10;
+
+local NEG_INF = -1.0e30;
+
+local LN2_VAL = 0.69314718055994530942;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Aggregated FlashAttention-2 tile counters, norms, probe errors, and split 64-bit FNV-1a state.
+struct Stats {
+    tiles_computed: int = 0,
+    tiles_skipped: int = 0,
+    sum_o_sq: f64 = 0.0,
+    sum_lse: f64 = 0.0,
+    max_o_err: f64 = 0.0,
+    max_lse_err: f64 = 0.0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+}
+
+/// Convert a finite `f64` to an integer, returning `0` on non-finite sentinel values.
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+/// Deterministic 31-bit linear congruential generator step.
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+/// Round an f64 half-away-from-zero to an integer, matching C99 `round_i64`.
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+/// Exact IEEE-754 absolute value.
+local fabs_exact(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+/// Exact IEEE-754 scaling by a power of two via repeated squaring/halving.
+local scale_pow2(v: f64, k: int) -> f64 = if k == 0 { v } else {
+    base0 = if k > 0 { 2.0 } else { 0.5 };
+    rem0 = if k > 0 { k } else { 0 - k };
+    loop {
+        initial .acc = v;
+        initial .base = base0;
+        initial .rem = rem0;
+        while rem > 0;
+        acc' = if bitAnd(rem, 1) != 0 { acc * base } else { acc };
+        base' = base * base;
+        rem' = shr(rem, 1);
+    }.acc
+};
+
+/// Pure IEEE-754 f64 exponential via Cody-Waite range reduction and 11-term Horner polynomial.
+local exp_exact(x: f64) -> f64 = if x < -700.0 { 0.0 } else {
+    xc = if x > 700.0 { 700.0 } else { x };
+    k = round_i64(xc * 1.44269504088896340736);
+    kf = f64(k);
+    r = xc - kf * 0.69314718036912381649 - kf * 1.90821492927058770002e-10;
+    p1 = ((((1.0 / 39916800.0 * r + 1.0 / 3628800.0) * r + 1.0 / 362880.0) * r + 1.0 / 40320.0) * r
+        + 1.0 / 5040.0)
+        * r
+        + 1.0 / 720.0;
+    p2 = (((((p1 * r + 1.0 / 120.0) * r + 1.0 / 24.0) * r + 1.0 / 6.0) * r + 0.5) * r + 1.0) * r + 1.0;
+    scale_pow2(p2, k)
+};
+
+/// Pure IEEE-754 f64 natural logarithm via mantissa reduction into `[sqrt(1/2), sqrt(2))`.
+local ln_exact(x: f64) -> f64 {
+    r1 = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m >= 1.41421356237309504880;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    r2 = loop {
+        initial .m = r1.m;
+        initial .e = r1.e;
+        while m < 0.70710678118654752440;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    u = (r2.m - 1.0) / (r2.m + 1.0);
+    u2 = u * u;
+    p = ((((((1.0 / 15.0 * u2 + 1.0 / 13.0) * u2 + 1.0 / 11.0) * u2 + 1.0 / 9.0) * u2 + 1.0 / 7.0) * u2
+        + 1.0 / 5.0)
+        * u2
+        + 1.0 / 3.0)
+        * u2
+        + 1.0;
+    f64(r2.e) * LN2_VAL + 2.0 * u * p
+}
+
+/// Fold a signed 64-bit integer (little-endian 8 bytes) into split 64-bit FNV-1a state.
+local fnv64_i64(hh: int, hl: int, v: int) -> (int, int) {
+    res = loop b {
+        initial .hi = hh;
+        initial .lo = hl;
+        while b < 8;
+        xl = bitXor(lo, bitAnd(shr(v, b * 8), 255));
+        plo = xl * 435;
+        lo' = bitAnd(plo, U32_MASK);
+        hi' = bitAnd(hi * 435 + bitAnd(xl, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    };
+    (res.hi, res.lo)
+}
+
+/// Fold a range of `f64` values quantized to `1e-9` into split 64-bit FNV-1a state.
+local fnv64_range(hh: int, hl: int, arr: [f64], len: int) -> (int, int) {
+    res = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && i < arr.len;
+        (hi', lo') = fnv64_i64(hi, lo, round_i64(arr[i] * 1.0e9));
+    };
+    (res.hi, res.lo)
+}
+
+/// Format an unsigned 32-bit integer as an 8-character lowercase hexadecimal string.
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    nib = bitAnd(shr(v, (7 - k) * 4), 15);
+    s' = s ++ if nib < HEX_CH.len { HEX_CH[nib] } else { "0" };
+}.s;
+
+/// Deterministically initialize one `[N_HEADS, SEQ_LEN, HEAD_DIM]` tensor from an LCG seed.
+local init_tensor(seed: int) -> [f64] = loop i {
+    initial .s = seed;
+    initial .arr = for _k in 0..<TENSOR_ELEMS { 0.0 };
+    while i < TENSOR_ELEMS && i < arr.len;
+    ns = lcg_next(s);
+    s' = ns;
+    arr' = arr.set(i, f64(ns) * INV_LCG_MOD - 0.5);
+}.arr;
+
+/// Zero the per-Q-tile output accumulator and initialize running softmax stats `m` and `l`.
+local init_tile_ws(ws0: [f64]) -> [f64] {
+    w1 = loop i {
+        initial .w = ws0;
+        while i < BR * HEAD_DIM && WS_O + i < w.len;
+        w' = w.set(WS_O + i, 0.0);
+    }.w;
+    loop i {
+        initial .w = w1;
+        while i < BR && WS_L + i < w.len;
+        w' = w.set(WS_M + i, NEG_INF).set(WS_L + i, 0.0);
+    }.w
+}
+
+/// Compute scaled score row `S[i, 0..BC)` with causal masking and online softmax rescaling.
+local score_and_rescale_row(
+    q: [f64],
+    k: [f64],
+    ws0: [f64],
+    h_off: int,
+    q_row: int,
+    k_start: int,
+    row_i: int,
+) -> [f64] {
+    q_base = h_off + q_row * HEAD_DIM;
+    s_base = row_i * BC;
+    sr = loop j {
+        initial .w = ws0;
+        initial .mb = NEG_INF;
+        while j < BC && s_base + j < w.len;
+        k_col = k_start + j;
+        s_val = if k_col <= q_row {
+            k_base = h_off + k_col * HEAD_DIM;
+            dot = loop d {
+                initial .acc = 0.0;
+                while d < HEAD_DIM && q_base + d < q.len && k_base + d < k.len;
+                acc' = acc + q[q_base + d] * k[k_base + d];
+            }.acc;
+            dot * INV_SQRT_D
+        } else { NEG_INF };
+        w' = w.set(s_base + j, s_val);
+        mb' = if s_val > mb { s_val } else { mb };
+    };
+    m_old = if WS_M + row_i < sr.w.len { sr.w[WS_M + row_i] } else { NEG_INF };
+    l_old = if WS_L + row_i < sr.w.len { sr.w[WS_L + row_i] } else { 0.0 };
+    m_new = if sr.mb > m_old { sr.mb } else { m_old };
+    alpha = if m_old > NEG_INF { exp_exact(m_old - m_new) } else { 0.0 };
+    pr = loop j {
+        initial .w = sr.w;
+        initial .la = alpha * l_old;
+        while j < BC && s_base + j < w.len;
+        pv = if k_start + j <= q_row { exp_exact(w[s_base + j] - m_new) } else { 0.0 };
+        w' = w.set(s_base + j, pv);
+        la' = la + pv;
+    };
+    o_base = WS_O + row_i * HEAD_DIM;
+    wo = loop d {
+        initial .w = pr.w;
+        while d < HEAD_DIM && o_base + d < w.len;
+        w' = w.set(o_base + d, w[o_base + d] * alpha);
+    }.w;
+    wm = if WS_M + row_i < wo.len { wo.set(WS_M + row_i, m_new) } else { wo };
+    if WS_L + row_i < wm.len { wm.set(WS_L + row_i, pr.la) } else { wm }
+}
+
+/// Accumulate `O_tile += P_tile * V_tile` for one 64x32 block.
+local accum_pv_tile(v: [f64], ws0: [f64], h_off: int, k_start: int) -> [f64] = loop i {
+    initial .w = ws0;
+    while i < BR;
+    s_base = i * BC;
+    o_base = WS_O + i * HEAD_DIM;
+    w' = loop j {
+        initial .wj = w;
+        while j < BC && s_base + j < wj.len;
+        p_ij = wj[s_base + j];
+        wj' = if p_ij != 0.0 {
+            v_base = h_off + (k_start + j) * HEAD_DIM;
+            loop d {
+                initial .wd = wj;
+                while d < HEAD_DIM && o_base + d < wd.len && v_base + d < v.len;
+                wd' = wd.set(o_base + d, wd[o_base + d] + p_ij * v[v_base + d]);
+            }.wd
+        } else { wj };
+    }.wj;
+}.w;
+
+/// Write normalized output rows and exact LogSumExp epilogue for one Q-tile.
+local write_q_tile_epilogue(ws: [f64], out0: [f64], lse0: [f64], head: int, q_start: int) -> ([f64], [f64]) {
+    h_off = head * HEAD_ELEMS;
+    lse_h_off = head * SEQ_LEN;
+    res = loop i {
+        initial .out = out0;
+        initial .lse = lse0;
+        while i < BR && WS_L + i < ws.len;
+        q_row = q_start + i;
+        lv = ws[WS_L + i];
+        mv = ws[WS_M + i];
+        inv_l = 1.0 / lv;
+        o_src = WS_O + i * HEAD_DIM;
+        o_dst = h_off + q_row * HEAD_DIM;
+        out' = loop d {
+            initial .od = out;
+            while d < HEAD_DIM && o_src + d < ws.len && o_dst + d < od.len;
+            od' = od.set(o_dst + d, ws[o_src + d] * inv_l);
+        }.od;
+        lse' = if lse_h_off + q_row < lse.len { lse.set(lse_h_off + q_row, mv + ln_exact(lv)) } else { lse };
+    };
+    (res.out, res.lse)
+}
+
+/// Execute FlashAttention-2 across all KV-tiles for one Q-tile (`BR = 64`, `BC = 32`).
+local flash_attn2_q_tile(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    out0: [f64],
+    lse0: [f64],
+    ws0: [f64],
+    head: int,
+    tr: int,
+    comp0: int,
+    skip0: int,
+) -> ([f64], [f64], [f64], int, int) {
+    h_off = head * HEAD_ELEMS;
+    q_start = tr * BR;
+    q_end = q_start + BR - 1;
+    kv = loop tc {
+        initial .w = init_tile_ws(ws0);
+        initial .ct = comp0;
+        initial .sk = skip0;
+        while tc < 8;
+        k_start = tc * BC;
+        (w', ct', sk') = if k_start > q_end { (w, ct, sk + 1) } else {
+            w_sc = loop i {
+                initial .wi = w;
+                while i < BR;
+                wi' = score_and_rescale_row(q, k, wi, h_off, q_start + i, k_start, i);
+            }.wi;
+            (accum_pv_tile(v, w_sc, h_off, k_start), ct + 1, sk)
+        };
+    };
+    (out1, lse1) = write_q_tile_epilogue(kv.w, out0, lse0, head, q_start);
+    (out1, lse1, kv.w, kv.ct, kv.sk)
+}
+
+/// Unfused two-pass reference verification of one causal attention row and its LogSumExp.
+local verify_probe_row(q: [f64], k: [f64], v: [f64], out: [f64], lse: [f64], head: int, row: int) -> (
+    f64,
+    f64,
+) {
+    h_off = head * HEAD_ELEMS;
+    q_base = h_off + row * HEAD_DIM;
+    sc = loop j {
+        initial .scores = for _i in 0..<SEQ_LEN { 0.0 };
+        initial .mx = NEG_INF;
+        while j <= row && j < scores.len;
+        k_base = h_off + j * HEAD_DIM;
+        dot = loop d {
+            initial .acc = 0.0;
+            while d < HEAD_DIM && q_base + d < q.len && k_base + d < k.len;
+            acc' = acc + q[q_base + d] * k[k_base + d];
+        }.acc;
+        sv = dot * INV_SQRT_D;
+        scores' = scores.set(j, sv);
+        mx' = if sv > mx { sv } else { mx };
+    };
+    pr = loop j {
+        initial .probs = sc.scores;
+        initial .ls = 0.0;
+        while j <= row && j < probs.len;
+        pv = exp_exact(probs[j] - sc.mx);
+        probs' = probs.set(j, pv);
+        ls' = ls + pv;
+    };
+    inv_l = 1.0 / pr.ls;
+    max_o_err = loop d {
+        initial .me = 0.0;
+        while d < HEAD_DIM && q_base + d < out.len;
+        acc = loop j {
+            initial .a = 0.0;
+            while j <= row && j < pr.probs.len;
+            vi = h_off + j * HEAD_DIM + d;
+            a' = a + pr.probs[j] * if vi < v.len { v[vi] } else { 0.0 };
+        }.a;
+        err = fabs_exact(out[q_base + d] - acc * inv_l);
+        me' = if err > me { err } else { me };
+    }.me;
+    lse_idx = head * SEQ_LEN + row;
+    lse_val = if lse_idx < lse.len { lse[lse_idx] } else { 0.0 };
+    (max_o_err, fabs_exact(lse_val - (sc.mx + ln_exact(pr.ls))))
+}
+
+/// Deterministic residual mixing of Q, K, V with layer output `out` between layers.
+local residual_mix(q0: [f64], k0: [f64], v0: [f64], out: [f64]) -> ([f64], [f64], [f64]) {
+    res = loop i {
+        initial .q = q0;
+        initial .k = k0;
+        initial .v = v0;
+        while i < TENSOR_ELEMS && i < q.len && i < k.len && i < v.len && i < out.len;
+        o = out[i];
+        q' = q.set(i, 0.75 * q[i] + 0.25 * o);
+        k' = k.set(i, 0.75 * k[i] - 0.25 * o);
+        v' = v.set(i, 0.875 * v[i] + 0.125 * o);
+    };
+    (res.q, res.k, res.v)
+}
+
+/// Run one multi-head FlashAttention-2 layer, probe verification, and checksum fold.
+local run_layer(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    out0: [f64],
+    lse0: [f64],
+    ws0: [f64],
+    st0: Stats,
+    layer: int,
+) -> ([f64], [f64], [f64], Stats) {
+    rh = loop h {
+        initial .out = out0;
+        initial .lse = lse0;
+        initial .ws = ws0;
+        initial .comp = st0.tiles_computed;
+        initial .skip = st0.tiles_skipped;
+        initial .mo = st0.max_o_err;
+        initial .ml = st0.max_lse_err;
+        while h < N_HEADS;
+        rt = loop tr {
+            initial .ot = out;
+            initial .lt = lse;
+            initial .wt = ws;
+            initial .ct = comp;
+            initial .sk = skip;
+            while tr < 4;
+            (ot', lt', wt', ct', sk') = flash_attn2_q_tile(q, k, v, ot, lt, wt, h, tr, ct, sk);
+        };
+        probe_pos = bitAnd(layer * 41 + h * 37 + 23, SEQ_LEN - 1);
+        (o_err, lse_err) = verify_probe_row(q, k, v, rt.ot, rt.lt, h, probe_pos);
+        out' = rt.ot;
+        lse' = rt.lt;
+        ws' = rt.wt;
+        comp' = rt.ct;
+        skip' = rt.sk;
+        mo' = if o_err > mo { o_err } else { mo };
+        ml' = if lse_err > ml { lse_err } else { ml };
+    };
+    o_sq = loop i {
+        initial .a = 0.0;
+        while i < TENSOR_ELEMS && i < rh.out.len;
+        oi = rh.out[i];
+        a' = a + oi * oi;
+    }.a;
+    lse_sum = loop i {
+        initial .a = 0.0;
+        while i < LSE_ELEMS && i < rh.lse.len;
+        a' = a + rh.lse[i];
+    }.a;
+    (h1, l1) = fnv64_range(st0.hh, st0.hl, rh.out, TENSOR_ELEMS);
+    (h2, l2) = fnv64_range(h1, l1, rh.lse, LSE_ELEMS);
+    nst = Stats(
+        tiles_computed: rh.comp,
+        tiles_skipped: rh.skip,
+        sum_o_sq: st0.sum_o_sq + o_sq,
+        sum_lse: st0.sum_lse + lse_sum,
+        max_o_err: rh.mo,
+        max_lse_err: rh.ml,
+        hh: h2,
+        hl: l2,
+    );
+    (rh.out, rh.lse, rh.ws, nst)
+}
+
+/// Entrypoint for the deterministic FlashAttention-2 64x32 tiled exact f64 benchmark.
+main() -> int {
+    q0 = init_tensor(1357911);
+    k0 = init_tensor(2468023);
+    v0 = init_tensor(3691215);
+    res = loop layer {
+        initial .q = q0;
+        initial .k = k0;
+        initial .v = v0;
+        initial .out = for _i in 0..<TENSOR_ELEMS { 0.0 };
+        initial .lse = for _i in 0..<LSE_ELEMS { 0.0 };
+        initial .ws = for _i in 0..<WS_LEN { 0.0 };
+        initial .st = Stats(hh: FNV_HI, hl: FNV_LO);
+        while layer < N_LAYERS;
+        (o1, l1, w1, s1) = run_layer(q, k, v, out, lse, ws, st, layer);
+        (q', k', v') = if layer + 1 < N_LAYERS { residual_mix(q, k, v, o1) } else { (q, k, v) };
+        out' = o1;
+        lse' = l1;
+        ws' = w1;
+        st' = s1;
+    }.st;
+    s_out = "ml_flash_attn2_tiled layers=${N_LAYERS} heads=${N_HEADS} seq=${SEQ_LEN}"
+        ++ " d=${HEAD_DIM} br=${BR} bc=${BC}"
+        ++ " tiles=${res.tiles_computed} skipped=${res.tiles_skipped}\n"
+        ++ "stats o_sq_e6=${round_i64(res.sum_o_sq * 1.0e6)}"
+        ++ " lse_sum_e6=${round_i64(res.sum_lse * 1.0e6)}"
+        ++ " probe_o_err_e15=${round_i64(res.max_o_err * 1.0e15)}"
+        ++ " probe_lse_err_e15=${round_i64(res.max_lse_err * 1.0e15)}"
+        ++ " fnv64=${u32_hex(res.hh) ++ u32_hex(res.hl)}\n";
+    _ = writeStdout(s_out);
+    0
+}
