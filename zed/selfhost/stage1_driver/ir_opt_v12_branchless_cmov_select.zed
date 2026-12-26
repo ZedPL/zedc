@@ -1,0 +1,473 @@
+//! Standalone V12 Branchless Diamond If-Conversion to `IR_SELECT` (`CMOVcc`) Pass (`PortCaps = []`).
+//!
+//! Folds small pure, trap-free, non-allocating, non-aliasing diamond branches (`<= 4` ops/arm) feeding a
+//! single merge PHI (`IR[#block_param]`) into branchless `IR_SELECT` (`cmovcc`). Preserves `ir_validate`
+//! SSA/CFG dominance and `rc_balance` call/memory invariants, and skips `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import ir.{IR, IR_SELECT, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+
+/// Configuration limits for the V12 branchless diamond if-conversion pass.
+local V12_K = { #max_arm_ops -> 4, #max_steps -> 32 };
+
+/// Rewrite statistics returned by `run_ir_opt_v12_branchless_cmov_select_with_stats`.
+///
+/// ## Fields
+/// - [diamonds_folded]: Number of pure single-PHI diamonds folded into `IR_SELECT`.
+/// - [selects_emitted]: Number of `IR_SELECT` instructions emitted.
+/// - [blocks_removed]: Total CFG basic blocks eliminated (arms and fused joins).
+/// - [arm_ops_hoisted]: Total pure arm instructions hoisted into predecessor blocks.
+/// - [skipped_cryptosafe]: `1` if the function was skipped due to `@cryptosafe`, else `0`.
+/// - [rejected_unsafe]: Number of diamond candidates rejected by purity, size, or safety guards.
+struct V12BranchlessCmovStats {
+    diamonds_folded: int,
+    selects_emitted: int,
+    blocks_removed: int,
+    arm_ops_hoisted: int,
+    skipped_cryptosafe: int,
+    rejected_unsafe: int,
+}
+
+/// Returns a zero-initialized [V12BranchlessCmovStats] record.
+v12_branchless_cmov_stats_zero() -> V12BranchlessCmovStats = V12BranchlessCmovStats(
+    diamonds_folded: 0,
+    selects_emitted: 0,
+    blocks_removed: 0,
+    arm_ops_hoisted: 0,
+    skipped_cryptosafe: 0,
+    rejected_unsafe: 0,
+);
+
+/// Combines two [V12BranchlessCmovStats] records by summing each counter.
+v12_branchless_cmov_stats_add(
+    a: V12BranchlessCmovStats,
+    b: V12BranchlessCmovStats,
+) -> V12BranchlessCmovStats = V12BranchlessCmovStats(
+    diamonds_folded: a.diamonds_folded + b.diamonds_folded,
+    selects_emitted: a.selects_emitted + b.selects_emitted,
+    blocks_removed: a.blocks_removed + b.blocks_removed,
+    arm_ops_hoisted: a.arm_ops_hoisted + b.arm_ops_hoisted,
+    skipped_cryptosafe: a.skipped_cryptosafe + b.skipped_cryptosafe,
+    rejected_unsafe: a.rejected_unsafe + b.rejected_unsafe,
+);
+
+/// Flat-arena instruction buffer used while rebuilding a rewritten `IrFunc`.
+local struct V12IrBuf { ops: [int], tys: [int], a0: [int], a1: [int], a2: [int], imm: [int], sec: [int] }
+
+/// Matched pure single-PHI diamond site rooted at predecessor block [p].
+local struct V12Diamond {
+    found: bool,
+    p: int,
+    cond: int,
+    tb: int,
+    eb: int,
+    join: int,
+    fuse_join: bool,
+    d0: int,
+    t0: int,
+    e0: int,
+    hoisted_ops: int,
+}
+
+/// Block-rebuild accumulator carried across one diamond-fold rewrite.
+local struct V12Rebuild {
+    buf: V12IrBuf,
+    o2n: [int],
+    ca: [int],
+    rpd: [int],
+    rps: [int],
+    pnew: [int],
+    sels: int,
+}
+
+local buf_empty() -> V12IrBuf = V12IrBuf(ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: []);
+
+local buf_push(b: V12IrBuf, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (
+    V12IrBuf,
+    int,
+) = (
+    V12IrBuf(
+        ops: b.ops.push(op),
+        tys: b.tys.push(ty),
+        a0: b.a0.push(u0),
+        a1: b.a1.push(u1),
+        a2: b.a2.push(u2),
+        imm: b.imm.push(im),
+        sec: b.sec.push(sc),
+    ),
+    b.ops.len,
+);
+
+local empty_diamond() -> V12Diamond = V12Diamond(
+    found: false,
+    p: -1,
+    cond: -1,
+    tb: -1,
+    eb: -1,
+    join: -1,
+    fuse_join: false,
+    d0: -1,
+    t0: -1,
+    e0: -1,
+    hoisted_ops: 0,
+);
+
+local blk_starts(bl: [int]) -> [int] = loop b {
+    initial .out: [int] = [];
+    initial .cur = 0;
+    while b < bl.len;
+    out*.push(cur);
+    cur' = cur + gi(bl, b, 0);
+}.out;
+
+local build_fn(f: IrFunc, bl: [int], a: V12IrBuf, ca: [int], pd: [int], ps: [int]) -> IrFunc = IrFunc(
+    cryptosafe: f.cryptosafe,
+    host_features: f.host_features,
+    num_blocks: bl.len,
+    block_start: blk_starts(bl),
+    block_len: bl,
+    ops: a.ops,
+    types: a.tys,
+    a0: a.a0,
+    a1: a.a1,
+    a2: a.a2,
+    imm: a.imm,
+    secret: a.sec,
+    call_args: ca,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+/// Computes incoming CFG edge count per basic block of [f].
+local pred_counts(f: IrFunc) -> [int] = loop b {
+    initial .p = fill_ints(f.num_blocks, 0);
+    while b < f.num_blocks;
+    bl = gi(f.block_len, b, 0);
+    if bl > 0 {
+        ti = gi(f.block_start, b, 0) + bl - 1;
+        op = gi(f.ops, ti, -1);
+        if op == IR[#jmp] {
+            t = gi(f.a0, ti, -1);
+            if t >= 0 && t < f.num_blocks {
+                p' = si(p, t, gi(p, t, 0) + 1);
+            };
+        } else if op == IR[#br_if] {
+            (t1, t2) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+            p1 = if t1 >= 0 && t1 < f.num_blocks then si(p, t1, gi(p, t1, 0) + 1) else p;
+            p' = if t2 >= 0 && t2 < f.num_blocks then si(p1, t2, gi(p1, t2, 0) + 1) else p1;
+        };
+    };
+}.p;
+
+/// Counts leading `IR[#block_param]` instructions per basic block of [f].
+local bp_counts(f: IrFunc) -> [int] = loop b {
+    initial .out: [int] = [];
+    while b < f.num_blocks;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    cnt = if b == 0 { 0 } else {
+        loop k {
+            initial .c = 0;
+            initial .go = true;
+            while k < bl && go;
+            if gi(f.ops, bs + k, -1) == IR[#block_param] {
+                c' = c + 1;
+            } else {
+                go' = false;
+            };
+        }.c
+    };
+    out*.push(cnt);
+}.out;
+
+/// Returns `true` iff instruction [i] is pure, trap-free, non-allocating, non-memory, non-call,
+/// non-checked-overflow (`imm == 0` for ALU/shift/cmp), non-secret, and scalar (`i64`/`f64`).
+local is_pure_trap_free_op(f: IrFunc, i: int) -> bool {
+    (op, ty, im, sc) = (gi(f.ops, i, -1), gi(f.types, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+    if sc != 0 || ty != TY[#i64] && ty != TY[#f64] { false } else if op == IR[#const_i64]
+        || op == IR[#const_f64] { true } else if im != 0 { false } else {
+        op == IR[#add]
+            || op == IR[#sub]
+            || op == IR[#mul]
+            || op == IR[#and]
+            || op == IR[#or]
+            || op == IR[#xor]
+            || op == IR[#neg]
+            || op == IR[#shl]
+            || op == IR[#sar]
+            || op == IR[#shr]
+            || op == IR[#cmp]
+            || op == IR_SELECT
+            || op == IR[#fadd]
+            || op == IR[#fsub]
+            || op == IR[#fmul]
+            || op == IR[#fcmp]
+            || op == IR[#f64_to_bits]
+            || op == IR[#f64_from_bits]
+    }
+}
+
+/// Checks that arm block [blk] has `<= 4` non-terminator ops and every op is strictly pure/trap-free.
+local arm_is_safe(f: IrFunc, blk: int) -> bool {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    arm_n = bl - 1;
+    if bl < 1 || arm_n > V12_K[#max_arm_ops] { false } else {
+        loop k {
+            initial .ok = true;
+            while k < arm_n && ok;
+            ok' = is_pure_trap_free_op(f, bs + k);
+        }.ok
+    }
+}
+
+/// Summarizes `(call_count, load_count, store_count)` to verify `rc_balance` & memory invariance.
+local effect_signature(f: IrFunc, exts: [Utf8String]) -> (int, int, int) {
+    ext_guard = if exts.len >= 0 then 0 else 1;
+    res = loop i {
+        initial .nc = ext_guard;
+        initial .nl = 0;
+        initial .ns = 0;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        is_c = ir_is_call(op) || op == IR[#tail_call] || op == IR[#tail_call_indirect];
+        is_l = op == IR[#load_i64] || op == IR[#load_f64];
+        is_s = op == IR[#store_i64] || op == IR[#store_f64];
+        nc' = nc + (if is_c then 1 else 0);
+        nl' = nl + (if is_l then 1 else 0);
+        ns' = ns + (if is_s then 1 else 0);
+    };
+    (res.nc, res.nl, res.ns)
+}
+
+/// Matches a single-PHI diamond rooted at block [p], returning `(site, rejected_unsafe_inc)`.
+local match_diamond_at(f: IrFunc, preds: [int], bps: [int], p: int) -> (V12Diamond, int) {
+    (ps, pl) = (gi(f.block_start, p, 0), gi(f.block_len, p, 0));
+    ti = ps + pl - 1;
+    if pl < 1 || gi(f.ops, ti, -1) != IR[#br_if] {
+        return (empty_diamond(), 0);
+    };
+    (cond, tb, eb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    if cond < 0 || tb <= 0 || eb <= 0 || tb == eb || tb == p || eb == p {
+        return (empty_diamond(), 0);
+    };
+    if gi(preds, tb, 0) != 1 || gi(preds, eb, 0) != 1 {
+        return (empty_diamond(), 0);
+    };
+    (t_ln, e_ln) = (gi(f.block_len, tb, 0), gi(f.block_len, eb, 0));
+    (tti, eti) = (gi(f.block_start, tb, 0) + t_ln - 1, gi(f.block_start, eb, 0) + e_ln - 1);
+    if gi(f.ops, tti, -1) != IR[#jmp] || gi(f.ops, eti, -1) != IR[#jmp] {
+        return (empty_diamond(), 0);
+    };
+    join = gi(f.a0, tti, -1);
+    if join != gi(f.a0, eti, -1) || join <= 0 || join == p || join == tb || join == eb {
+        return (empty_diamond(), 0);
+    };
+    (pt, pl_t, pe, pl_e) = (gi(f.a1, tti, 0), gi(f.a2, tti, 0), gi(f.a1, eti, 0), gi(f.a2, eti, 0));
+    if pl_t != 1 || pl_e != 1 {
+        return (empty_diamond(), 1);
+    };
+    (dt, de) = (gi(f.phi_dsts, pt, -1), gi(f.phi_dsts, pe, -1));
+    (st, se) = (gi(f.phi_srcs, pt, -1), gi(f.phi_srcs, pe, -1));
+    ty = gi(f.types, dt, -1);
+    vals_ok = dt == de
+        && dt >= 0
+        && st >= 0
+        && se >= 0
+        && (ty == TY[#i64] || ty == TY[#f64])
+        && gi(f.types, st, -1) == ty
+        && gi(f.types, se, -1) == ty
+        && gi(f.secret, ti, 0) == 0
+        && gi(f.secret, cond, 0) == 0
+        && gi(f.secret, dt, 0) == 0
+        && gi(f.secret, st, 0) == 0
+        && gi(f.secret, se, 0) == 0;
+    if !vals_ok || !arm_is_safe(f, tb) || !arm_is_safe(f, eb) {
+        return (empty_diamond(), 1);
+    };
+    fj = join > p && gi(preds, join, 0) == 2 && gi(bps, join, 0) == 1;
+    site = V12Diamond(
+        found: true,
+        p:,
+        cond:,
+        tb:,
+        eb:,
+        join:,
+        fuse_join: fj,
+        d0: dt,
+        t0: st,
+        e0: se,
+        hoisted_ops: t_ln - 1 + (e_ln - 1),
+    );
+    (site, 0)
+}
+
+/// Emits typed branchless `IR_SELECT` (direct for `i64`; bitcast-`IR_SELECT`-bitcast for `f64`).
+local emit_typed_select(b: V12IrBuf, ty: int, cond: int, vt: int, vf: int) -> (V12IrBuf, int, int) {
+    if vt == vf { (b, vt, 0) } else if ty == TY[#f64] {
+        (b1, bt) = buf_push(b, IR[#f64_to_bits], TY[#i64], vt, 0, 0, 0, 0);
+        (b2, bf) = buf_push(b1, IR[#f64_to_bits], TY[#i64], vf, 0, 0, 0, 0);
+        (b3, sb) = buf_push(b2, IR_SELECT, TY[#i64], cond, bt, bf, 0, 0);
+        (b4, rf) = buf_push(b3, IR[#f64_from_bits], TY[#f64], sb, 0, 0, 0, 0);
+        (b4, rf, 1)
+    } else {
+        (b1, sv) = buf_push(b, IR_SELECT, TY[#i64], cond, vt, vf, 0, 0);
+        (b1, sv, 1)
+    }
+}
+
+/// Copies instruction slice `[lo..hi)` from [f] into [st0], remapping operands and block targets.
+local copy_slice(f: IrFunc, bm: [int], st0: V12Rebuild, lo: int, hi: int) -> V12Rebuild = loop {
+    initial k = lo;
+    initial .st = st0;
+    while k < hi;
+    (op, u0, u1, u2) = (gi(f.ops, k, 0), gi(f.a0, k, 0), gi(f.a1, k, 0), gi(f.a2, k, 0));
+    r0 = if op == IR[#jmp] then gi(bm, u0, u0) else if ir_uses_a0(op) then gi(st.o2n, u0, u0) else u0;
+    (r1, ca1, rpd1, rps1, pn1) = if op == IR[#br_if] {
+        (gi(bm, u1, u1), st.ca, st.rpd, st.rps, st.pnew)
+    } else if ir_uses_call_args(op) {
+        (st.ca.len, append_ints(st.ca, f.call_args.slice(u1, u1 + u2)), st.rpd, st.rps, st.pnew)
+    } else if op == IR[#jmp] {
+        (
+            st.rpd.len,
+            st.ca,
+            append_ints(st.rpd, f.phi_dsts.slice(u1, u1 + u2)),
+            append_ints(st.rps, f.phi_srcs.slice(u1, u1 + u2)),
+            append_ints(st.pnew, fill_ints(u2, 0)),
+        )
+    } else if ir_uses_a1(op) { (gi(st.o2n, u1, u1), st.ca, st.rpd, st.rps, st.pnew) } else {
+        (u1, st.ca, st.rpd, st.rps, st.pnew)
+    };
+    r2 = if op == IR[#br_if] then gi(bm, u2, u2) else if ir_uses_a2(op) then gi(st.o2n, u2, u2) else u2;
+    (b1, nid) = buf_push(st.buf, op, gi(f.types, k, 0), r0, r1, r2, gi(f.imm, k, 0), gi(f.secret, k, 0));
+    st' = st with { buf = b1, o2n = si(st.o2n, k, nid), ca = ca1, rpd = rpd1, rps = rps1, pnew = pn1 };
+    k' = k + 1;
+}.st;
+
+/// Rewrites predecessor block `s.p` by hoisting both pure arms and emitting branchless `IR_SELECT`.
+local emit_folded_parent(f: IrFunc, bm: [int], s: V12Diamond, st0: V12Rebuild) -> V12Rebuild {
+    (pst, pln) = (gi(f.block_start, s.p, 0), gi(f.block_len, s.p, 0));
+    st1 = copy_slice(f, bm, st0, pst, pst + pln - 1);
+    (ts, tl) = (gi(f.block_start, s.tb, 0), gi(f.block_len, s.tb, 0));
+    (es, el) = (gi(f.block_start, s.eb, 0), gi(f.block_len, s.eb, 0));
+    st2 = copy_slice(f, bm, st1, ts, ts + tl - 1);
+    st3 = copy_slice(f, bm, st2, es, es + el - 1);
+    cond_n = gi(st3.o2n, s.cond, s.cond);
+    (t0_n, e0_n) = (gi(st3.o2n, s.t0, s.t0), gi(st3.o2n, s.e0, s.e0));
+    ty0 = gi(f.types, s.d0, TY[#i64]);
+    (b1, v0, sc0) = emit_typed_select(st3.buf, ty0, cond_n, t0_n, e0_n);
+    st4 = st3 with { buf = b1, sels = st3.sels + sc0 };
+    if s.fuse_join {
+        (jst, jln) = (gi(f.block_start, s.join, 0), gi(f.block_len, s.join, 0));
+        copy_slice(f, bm, st4 with { o2n = si(st4.o2n, s.d0, v0) }, jst + 1, jst + jln)
+    } else {
+        ps0 = st4.rpd.len;
+        (b2, _) = buf_push(st4.buf, IR[#jmp], TY[#i64], gi(bm, s.join, 0), ps0, 1, 0, 0);
+        st4 with { buf = b2, rpd = st4.rpd.push(s.d0), rps = st4.rps.push(v0), pnew = st4.pnew.push(1) }
+    }
+}
+
+/// Applies one [V12Diamond] fold fail-closed, verifying `ir_validate` and `rc_balance` invariance.
+local apply_diamond(f: IrFunc, exts: [Utf8String], s: V12Diamond) -> (IrFunc, bool, int) {
+    nb = f.num_blocks;
+    bm = loop b {
+        initial .m = fill_ints(nb, -1);
+        initial .cur = 0;
+        while b < nb;
+        drop = b == s.tb || b == s.eb || s.fuse_join && b == s.join;
+        if !drop {
+            (m', cur') = (si(m, b, cur), cur + 1);
+        };
+    }.m;
+    st0 = V12Rebuild(
+        buf: buf_empty(),
+        o2n: fill_ints(f.ops.len, -1),
+        ca: [],
+        rpd: [],
+        rps: [],
+        pnew: [],
+        sels: 0,
+    );
+    fin = loop b {
+        initial .st = st0;
+        initial .nbl: [int] = [];
+        while b < nb;
+        if gi(bm, b, -1) >= 0 {
+            s0 = st.buf.ops.len;
+            ns = if b == s.p { emit_folded_parent(f, bm, s, st) } else {
+                (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                copy_slice(f, bm, st, bs, bs + bl)
+            };
+            (st', nbl') = (ns, nbl.push(ns.buf.ops.len - s0));
+        };
+    };
+    ca = for v in fin.st.ca { gi(fin.st.o2n, v, -1) };
+    pd = for v in fin.st.rpd { gi(fin.st.o2n, v, -1) };
+    ps = for k in 0..<fin.st.rps.len {
+        rv = gi(fin.st.rps, k, -1);
+        if gi(fin.st.pnew, k, 0) != 0 then rv else gi(fin.st.o2n, rv, -1)
+    };
+    cand = build_fn(f, fin.nbl, fin.st.buf, ca, pd, ps);
+    (c0, l0, s0_cnt) = effect_signature(f, exts);
+    (c1, l1, s1_cnt) = effect_signature(cand, exts);
+    rc_ok = c0 == c1 && l0 == l1 && s0_cnt == s1_cnt;
+    if rc_ok && ir_validate(cand) is [int] { (cand, true, fin.st.sels) } else { (f, false, 0) }
+}
+
+/// Runs V12 branchless diamond if-conversion on [fn] and returns `(rewritten_fn, stats)`.
+///
+/// Skips `@cryptosafe` functions verbatim and fails closed on every `ir_validate` and `rc_balance` check.
+run_ir_opt_v12_branchless_cmov_select_with_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12BranchlessCmovStats,
+) {
+    if fn.cryptosafe {
+        return (fn, v12_branchless_cmov_stats_zero() with { skipped_cryptosafe = 1 });
+    };
+    if fn.ops.len == 0 || fn.num_blocks < 4 || !(ir_validate(fn) is [int]) {
+        return (fn, v12_branchless_cmov_stats_zero());
+    };
+    res = loop step {
+        initial .cur = fn;
+        initial .tot = v12_branchless_cmov_stats_zero();
+        initial .start_p = 0;
+        initial .go = true;
+        while step < V12_K[#max_steps] && go && cur.num_blocks >= 4;
+        (preds, bps) = (pred_counts(cur), bp_counts(cur));
+        scan = loop k {
+            initial .s = empty_diamond();
+            initial .rej = 0;
+            while start_p + k < cur.num_blocks && !s.found;
+            (cand_s, r_inc) = match_diamond_at(cur, preds, bps, start_p + k);
+            (s', rej') = (cand_s, rej + r_inc);
+        };
+        tot1 = tot with { rejected_unsafe = tot.rejected_unsafe + scan.rej };
+        if !scan.s.found {
+            (tot', go') = (tot1, false);
+        } else {
+            (nxt, ok, sels) = apply_diamond(cur, exts, scan.s);
+            if ok {
+                inc = V12BranchlessCmovStats(
+                    diamonds_folded: 1,
+                    selects_emitted: sels,
+                    blocks_removed: cur.num_blocks - nxt.num_blocks,
+                    arm_ops_hoisted: scan.s.hoisted_ops,
+                    skipped_cryptosafe: 0,
+                    rejected_unsafe: 0,
+                );
+                (cur', tot', start_p') = (nxt, v12_branchless_cmov_stats_add(tot1, inc), 0);
+            } else {
+                (tot', start_p') = (tot1 with { rejected_unsafe = tot1.rejected_unsafe + 1 }, scan.s.p + 1);
+            };
+        };
+    };
+    (res.cur, res.tot)
+}
+
+/// Runs V12 branchless diamond if-conversion on [fn], folding pure `<= 4` op/arm single-PHI diamonds into
+/// `IR_SELECT` while preserving `ir_validate`, `rc_balance`, and `@cryptosafe` invariants.
+run_ir_opt_v12_branchless_cmov_select(fn: IrFunc, exts: [Utf8String]) -> IrFunc {
+    (out, _) = run_ir_opt_v12_branchless_cmov_select_with_stats(fn, exts);
+    out
+}
