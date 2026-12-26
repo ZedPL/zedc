@@ -1,0 +1,493 @@
+//! Wasm32 SIMD128 (`0xFD` prefix: `v128.load`, `v128.store`, `f64x2.mul`, `f64x2.add`, `i64x2.add`,
+//! `f64x2.splat`) 2-wide inner-loop SLP vectorizer and exact LEB128 bytecode emitter (`PortCaps = []`, zero
+//! module-level heap maps).
+
+PortCaps = [];
+
+local SIMD_V128_LOAD = 0x00;
+
+local SIMD_V128_STORE = 0x0b;
+
+local SIMD_F64X2_SPLAT = 0x14;
+
+local SIMD_I64X2_ADD = 0xce;
+
+local SIMD_F64X2_ADD = 0xf0;
+
+local SIMD_F64X2_MUL = 0xf2;
+
+/// Supported 2-wide inner-loop SLP kernel operations.
+type SlpOpKind = #f64Add | #f64Mul | #f64ScaleAdd | #f64MulAdd | #i64Add;
+
+/// Fail-closed error atoms for SLP vectorization, LEB128 decoding, and stream validation.
+type SlpVecErr = #simdDisabled
+    | #cryptosafeSkipped
+    | #i64BigIntUnguarded
+    | #aliasingHazard
+    | #nonContiguousPack
+    | #opMismatch
+    | #invalidLeb128
+    | #invalidAlign
+    | #invalidInst
+    | #invalidModule;
+
+/// Policy governing SIMD128 emission, `@cryptosafe`, BigInt `i64` safety, and alias guards.
+struct SlpVecPolicy {
+    simd128_enabled: bool,
+    cryptosafe: bool,
+    i64_small_range_proven: bool,
+    require_alias_guard: bool,
+}
+
+/// Scalar 8-byte lane statement used as input to 2-wide SLP isomorphism and pack discovery.
+struct SlpScalarStmt {
+    op: SlpOpKind,
+    dst_base: int,
+    dst_off: int,
+    a_base: int,
+    a_off: int,
+    b_base: int,
+    b_off: int,
+    c_base: int,
+    c_off: int,
+    scalar_loc: int,
+    align: int,
+}
+
+/// Verified 2-wide SLP pack formed by bundling two contiguous isomorphic [SlpScalarStmt]s.
+struct SlpPack2 { lane0: SlpScalarStmt, needs_splat: bool }
+
+/// Inner-loop specification for 2-wide SIMD128 SLP lowering with exact `n % 2` scalar tail.
+struct SlpLoopSpec { op: SlpOpKind, dst_off: int, a_off: int, b_off: int, c_off: int, align: int }
+
+/// Byte-exact instruction audit counts returned by `wasm_verify_slp_stream`.
+struct SlpVerifyStats {
+    total_bytes: int,
+    v128_load_cnt: int,
+    v128_store_cnt: int,
+    f64x2_mul_cnt: int,
+    f64x2_add_cnt: int,
+    i64x2_add_cnt: int,
+    f64x2_splat_cnt: int,
+    scalar_op_cnt: int,
+    has_scalar_tail: bool,
+}
+
+/// Lowered 2-wide SIMD128 loop body with Wasm signature metadata and verified [SlpVerifyStats].
+struct SlpVecResult {
+    params: [int],
+    results: [int],
+    locals_hdr: [int],
+    code: [int],
+    alias_guards: int,
+    stats: SlpVerifyStats,
+}
+
+local gb(buf: [int], idx: int, fb: int) -> int = buf[idx] else #outOfBounds -> @sentinel fb;
+
+local gf(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> @sentinel 0.0;
+
+local inc_at(xs: [int], k: int) -> [int] = if k >= 0 && k < xs.len then xs.set(k, gb(xs, k, 0) + 1) else xs;
+
+local app(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(gb(src, i, 0));
+}.out;
+
+/// Appends canonical unsigned LEB128 encoding of [val] onto [buf].
+wasm_encode_uleb128(buf: [int], val: int[0..]) -> [int] = if val <= 0 { buf.push(0) } else {
+    loop step {
+        initial rem = val;
+        initial .out = buf;
+        initial done = false;
+        while !done && step < 10;
+        (lo7, nxt) = (bitAnd(rem, 127), shr(rem, 7));
+        (out', rem', done') = (out.push(if nxt == 0 then lo7 else lo7 + 128), nxt, nxt == 0);
+    }.out
+};
+
+/// Appends canonical signed LEB128 encoding of [val] onto [buf].
+wasm_encode_sleb128(buf: [int], val: int) -> [int] = loop step {
+    initial rem = val;
+    initial .out = buf;
+    initial done = false;
+    while !done && step < 10;
+    (lo7, nxt) = (bitAnd(rem, 127), shr(rem, 7));
+    sign = bitAnd(lo7, 64);
+    is_last = nxt == 0 && sign == 0 || nxt == -1 && sign != 0;
+    (out', rem', done') = (out.push(if is_last then lo7 else lo7 + 128), nxt, is_last);
+}.out;
+
+/// Decodes a canonical 32-bit unsigned LEB128 at [pos], returning `(val, next_pos)` or `(-1, -1)`.
+wasm_decode_uleb128(buf: [int], pos: int) -> (int, int) {
+    st = loop k {
+        initial .cur = pos;
+        initial .acc = 0;
+        initial .sh = 0;
+        initial .done = false;
+        initial .ok = true;
+        while k < 5 && !done && ok;
+        b = gb(buf, cur, -1);
+        step_ok = cur >= 0 && cur < buf.len && b is int[0..=255] && (if k == 4 then b < 16 else true);
+        ok' = step_ok;
+        if step_ok {
+            (acc', sh', cur', done') = (acc + shl(bitAnd(b, 127), sh), sh + 7, cur + 1, b < 128);
+        };
+    };
+    if st.ok && st.done then (st.acc, st.cur) else (-1, -1)
+}
+
+/// Decodes a canonical 32-bit signed LEB128 at [pos], returning `(val, next_pos)` or `(0, -1)`.
+wasm_decode_sleb128(buf: [int], pos: int) -> (int, int) {
+    st = loop k {
+        initial .cur = pos;
+        initial .acc = 0;
+        initial .sh = 0;
+        initial .done = false;
+        initial .ok = true;
+        initial .neg = false;
+        while k < 5 && !done && ok;
+        b = gb(buf, cur, -1);
+        step_ok = cur >= 0 && cur < buf.len && b is int[0..=255];
+        ok' = step_ok;
+        if step_ok {
+            (acc', sh', cur', done') = (acc + shl(bitAnd(b, 127), sh), sh + 7, cur + 1, b < 128);
+            neg' = bitAnd(b, 64) != 0;
+        };
+    };
+    if !st.ok || !st.done { (0, -1) } else if st.neg && st.sh < 32 { (st.acc - shl(1, st.sh), st.cur) } else {
+        (st.acc, st.cur)
+    }
+}
+
+/// Emits `0xFD` followed by canonical ULEB128 [sub_op] onto [buf].
+wasm_emit_simd128_op(buf: [int], sub_op: int[0..]) -> [int] = wasm_encode_uleb128(buf.push(0xfd), sub_op);
+
+/// Emits `v128.load align=[al] offset=[off]` (`0xFD 0x00 <uleb(al)> <uleb(off)>`).
+wasm_emit_v128_load(buf: [int], al: int[0..=4], off: int[0..]) -> [int] = wasm_encode_uleb128(
+    wasm_encode_uleb128(wasm_emit_simd128_op(buf, SIMD_V128_LOAD), al),
+    off,
+);
+
+/// Emits `v128.store align=[al] offset=[off]` (`0xFD 0x0B <uleb(al)> <uleb(off)>`).
+wasm_emit_v128_store(buf: [int], al: int[0..=4], off: int[0..]) -> [int] = wasm_encode_uleb128(
+    wasm_encode_uleb128(wasm_emit_simd128_op(buf, SIMD_V128_STORE), al),
+    off,
+);
+
+/// Emits `f64x2.mul` (`0xFD 0xF2 0x01`).
+wasm_emit_f64x2_mul(buf: [int]) -> [int] = wasm_emit_simd128_op(buf, SIMD_F64X2_MUL);
+
+/// Emits `f64x2.add` (`0xFD 0xF0 0x01`).
+wasm_emit_f64x2_add(buf: [int]) -> [int] = wasm_emit_simd128_op(buf, SIMD_F64X2_ADD);
+
+/// Emits `i64x2.add` (`0xFD 0xCE 0x01`).
+wasm_emit_i64x2_add(buf: [int]) -> [int] = wasm_emit_simd128_op(buf, SIMD_I64X2_ADD);
+
+/// Emits `f64x2.splat` (`0xFD 0x14`).
+wasm_emit_f64x2_splat(buf: [int]) -> [int] = wasm_emit_simd128_op(buf, SIMD_F64X2_SPLAT);
+
+/// Returns `true` iff two 16-byte accesses `(db, do_)` and `(sb, so)` have no static overlap hazard.
+wasm_slp_static_alias_safe(db: int, do_: int, sb: int, so: int) -> bool = db != sb
+    || do_ == so
+    || abs(do_ - so) >= 16;
+
+/// Returns `true` iff runtime byte ranges `[dst, dst+n*eb)` and `[src, src+n*eb)` are safe to vectorize.
+wasm_slp_runtime_alias_safe(dst: int, src: int, n: int, eb: int) -> bool = n <= 0
+    || eb <= 0
+    || dst == src
+    || dst + n * eb <= src
+    || src + n * eb <= dst;
+
+local op_id(x: SlpOpKind) -> int = match x {
+    #f64Add -> 0,
+    #f64Mul -> 1,
+    #f64ScaleAdd -> 2,
+    #f64MulAdd -> 3,
+    #i64Add -> 4,
+};
+
+local pack_alias_ok(s: SlpScalarStmt) -> bool = wasm_slp_static_alias_safe(
+    s.dst_base,
+    s.dst_off,
+    s.a_base,
+    s.a_off,
+)
+    && wasm_slp_static_alias_safe(s.dst_base, s.dst_off, s.b_base, s.b_off)
+    && (!(s.op is #f64MulAdd) || wasm_slp_static_alias_safe(s.dst_base, s.dst_off, s.c_base, s.c_off));
+
+/// Attempts to bundle two scalar inner-loop lane statements `(s0, s1)` into a 2-wide [SlpPack2].
+wasm_slp_try_pack2(s0: SlpScalarStmt, s1: SlpScalarStmt, pol: SlpVecPolicy) -> SlpPack2 | SlpVecErr {
+    if pol.cryptosafe { #cryptosafeSkipped } else if !pol.simd128_enabled { #simdDisabled } else if op_id(
+        s0.op,
+    )
+        != op_id(s1.op) { #opMismatch } else if s0.op is #i64Add && !pol.i64_small_range_proven {
+        #i64BigIntUnguarded
+    } else if s0.align < 0 || s0.align > 4 || s0.align != s1.align { #invalidAlign } else {
+        contig = s1.dst_base == s0.dst_base
+            && s1.dst_off == s0.dst_off + 8
+            && s1.a_base == s0.a_base
+            && s1.a_off == s0.a_off + 8
+            && s1.b_base == s0.b_base
+            && s1.b_off == s0.b_off + 8
+            && (!(s0.op is #f64MulAdd) || s1.c_base == s0.c_base && s1.c_off == s0.c_off + 8)
+            && (!(s0.op is #f64ScaleAdd) || s1.scalar_loc == s0.scalar_loc);
+        if !contig { #nonContiguousPack } else if !pack_alias_ok(s0) { #aliasingHazard } else {
+            SlpPack2(lane0: s0, needs_splat: s0.op is #f64ScaleAdd)
+        }
+    }
+}
+
+local clamp_al(a: int) -> int[0..=4] = if a < 0 { 0 } else if a > 4 { 4 } else { a };
+
+local clamp_u(v: int) -> int[0..] = if v < 0 then 0 else v;
+
+local ea(b: [int], bs: int, of: int) -> [int] = app(b, [0x20, bs, 0x20, of, 0x6a]);
+
+local smem(b: [int], op: int, al: int[0..=4], off: int[0..]) -> [int] = wasm_encode_uleb128(
+    wasm_encode_uleb128(b.push(op), if al > 3 then 3 else al),
+    off,
+);
+
+local vld(b: [int], bs: int, of: int, al: int[0..=4], off: int[0..]) -> [int] = wasm_emit_v128_load(
+    ea(b, bs, of),
+    al,
+    off,
+);
+
+local emit_guard(b: [int], d: int, s: int, bl: int) -> [int] = app(
+    app(app(b, [0x20, d, 0x20, s, 0x47, 0x20, d, 0x20, s, 0x6b]), [0x20, bl, 0x49, 0x20, s, 0x20, d, 0x6b]),
+    [0x20, bl, 0x49, 0x72, 0x71, 0x0d, 0],
+);
+
+local sld(b: [int], bs: int, of: int, ld: int, al: int[0..=4], off: int[0..]) -> [int] = smem(
+    ea(b, bs, of),
+    ld,
+    al,
+    off,
+);
+
+local emit_scalar_tail(buf: [int], sp: SlpLoopSpec, nl: int, ix: int, of: int) -> [int] {
+    al = clamp_al(sp.align);
+    (do_, ao, bo, co) = (clamp_u(sp.dst_off), clamp_u(sp.a_off), clamp_u(sp.b_off), clamp_u(sp.c_off));
+    h = app(buf, [0x02, 0x40, 0x03, 0x40, 0x20, ix, 0x20, nl, 0x4e, 0x0d, 1]);
+    d0 = ea(app(h, [0x20, ix, 0x41, 3, 0x74, 0x21, of]), 0, of);
+    (ld, st) = if sp.op is #i64Add then (0x29, 0x37) else (0x2b, 0x39);
+    b1 = match sp.op {
+        #f64ScaleAdd -> sld(sld(d0.push(0x20).push(4), 1, of, ld, al, ao).push(0xa2), 2, of, ld, al, bo).push(
+            0xa0,
+        ),
+        #f64MulAdd -> sld(
+            sld(sld(d0, 1, of, ld, al, ao), 2, of, ld, al, bo).push(0xa2),
+            3,
+            of,
+            ld,
+            al,
+            co,
+        ).push(0xa0),
+        _ -> sld(sld(d0, 1, of, ld, al, ao), 2, of, ld, al, bo).push(
+            match sp.op { #i64Add -> 0x7c, #f64Mul -> 0xa2, _ -> 0xa0 },
+        ),
+    };
+    app(smem(b1, st, al, do_), [0x20, ix, 0x41, 1, 0x6a, 0x21, ix, 0x0c, 0, 0x0b, 0x0b])
+}
+
+local emit_vec_core(d0: [int], sp: SlpLoopSpec, of: int, al: int[0..=4]) -> [int] {
+    (do_, ao, bo, co) = (clamp_u(sp.dst_off), clamp_u(sp.a_off), clamp_u(sp.b_off), clamp_u(sp.c_off));
+    res = match sp.op {
+        #i64Add -> wasm_emit_i64x2_add(vld(vld(d0, 1, of, al, ao), 2, of, al, bo)),
+        #f64ScaleAdd -> wasm_emit_f64x2_add(
+            vld(wasm_emit_f64x2_mul(vld(d0.push(0x20).push(8), 1, of, al, ao)), 2, of, al, bo),
+        ),
+        #f64MulAdd -> wasm_emit_f64x2_add(
+            vld(wasm_emit_f64x2_mul(vld(vld(d0, 1, of, al, ao), 2, of, al, bo)), 3, of, al, co),
+        ),
+        #f64Mul -> wasm_emit_f64x2_mul(vld(vld(d0, 1, of, al, ao), 2, of, al, bo)),
+        #f64Add -> wasm_emit_f64x2_add(vld(vld(d0, 1, of, al, ao), 2, of, al, bo)),
+    };
+    wasm_emit_v128_store(res, al, do_)
+}
+
+/// Lowers [sp] into a 2-wide SIMD128 vector loop + runtime alias guards + exact `n % 2` scalar tail.
+wasm_slp_vectorize_loop(sp: SlpLoopSpec, pol: SlpVecPolicy) -> SlpVecResult | SlpVecErr {
+    if pol.cryptosafe { #cryptosafeSkipped } else if !pol.simd128_enabled {
+        #simdDisabled
+    } else if sp.op is #i64Add && !pol.i64_small_range_proven { #i64BigIntUnguarded } else if sp.align < 0
+        || sp.align > 4 { #invalidAlign } else {
+        (is3, is_sc) = (sp.op is #f64MulAdd, sp.op is #f64ScaleAdd);
+        (nl, ix, of, bl) = if is3 || is_sc then (if is3 then 4 else 3, 5, 6, 7) else (3, 4, 5, 6);
+        pre = if is_sc then wasm_emit_f64x2_splat([0x20, 4]).push(0x21).push(8) else [];
+        b0 = app(pre, [0x02, 0x40, 0x20, nl, 0x41, 2, 0x48, 0x0d, 0]);
+        (b1, ng) = if pol.require_alias_guard {
+            g0 = app(b0, [0x20, nl, 0x41, 3, 0x74, 0x21, bl]);
+            g2 = emit_guard(emit_guard(g0, 0, 1, bl), 0, 2, bl);
+            if is3 then (emit_guard(g2, 0, 3, bl), 3) else (g2, 2)
+        } else { (b0, 0) };
+        b2 = app(b1, [0x03, 0x40, 0x20, nl, 0x20, ix, 0x6b, 0x41, 2, 0x48, 0x0d, 1]);
+        d0 = ea(app(b2, [0x20, ix, 0x41, 3, 0x74, 0x21, of]), 0, of);
+        v_done = app(
+            emit_vec_core(d0, sp, of, clamp_al(sp.align)),
+            [0x20, ix, 0x41, 2, 0x6a, 0x21, ix, 0x0c, 0, 0x0b, 0x0b],
+        );
+        code = emit_scalar_tail(v_done, sp, nl, ix, of).push(0x0b);
+        params = if is_sc { [0x7f, 0x7f, 0x7f, 0x7f, 0x7c] } else if is3 {
+            [0x7f, 0x7f, 0x7f, 0x7f, 0x7f]
+        } else { [0x7f, 0x7f, 0x7f, 0x7f] };
+        lhdr = if is_sc then [2, 3, 0x7f, 1, 0x7b] else [1, 3, 0x7f];
+        match wasm_verify_slp_stream(code) {
+            (e is SlpVecErr) -> e,
+            stats -> SlpVecResult(params:, results: [], locals_hdr: lhdr, code:, alias_guards: ng, stats:),
+        }
+    }
+}
+
+local struct DecState { pos: int, depth: int, cnts: [int], err: #ok | SlpVecErr }
+
+local verify_simd_inst(code: [int], s: DecState) -> DecState {
+    (sub, p1) = wasm_decode_uleb128(code, s.pos + 1);
+    if p1 < 0 { s with { err = #invalidLeb128 } } else if sub == SIMD_V128_LOAD || sub == SIMD_V128_STORE {
+        (al, p2) = wasm_decode_uleb128(code, p1);
+        (_, p3) = if p2 >= 0 then wasm_decode_uleb128(code, p2) else (-1, -1);
+        if p3 < 0 { s with { err = #invalidLeb128 } } else if al > 4 { s with { err = #invalidAlign } } else {
+            s with { pos = p3, cnts = inc_at(s.cnts, if sub == SIMD_V128_LOAD then 0 else 1) }
+        }
+    } else {
+        sl = if sub == SIMD_F64X2_MUL then 2 else if sub == SIMD_F64X2_ADD then 3 else if sub
+            == SIMD_I64X2_ADD then 4 else if sub == SIMD_F64X2_SPLAT then 5 else -1;
+        if sl < 0 then s with { err = #invalidInst } else s with { pos = p1, cnts = inc_at(s.cnts, sl) }
+    }
+}
+
+local verify_step(code: [int], s: DecState) -> DecState {
+    op = gb(code, s.pos, -1);
+    if op == 0x02 || op == 0x03 {
+        if s.pos + 1 < code.len && gb(code, s.pos + 1, -1) == 0x40 {
+            s with { pos = s.pos + 2, depth = s.depth + 1 }
+        } else { s with { err = #invalidInst } }
+    } else if op == 0x0b {
+        if s.depth == 0 && s.pos + 1 != code.len { s with { err = #invalidInst } } else {
+            s with { pos = s.pos + 1, depth = if s.depth > 0 then s.depth - 1 else -1 }
+        }
+    } else if op is int[0x0c..=0x0d, 0x20..=0x21] {
+        (_, nx) = wasm_decode_uleb128(code, s.pos + 1);
+        if nx < 0 then s with { err = #invalidLeb128 } else s with { pos = nx }
+    } else if op == 0x41 {
+        (_, nx) = wasm_decode_sleb128(code, s.pos + 1);
+        if nx < 0 then s with { err = #invalidLeb128 } else s with { pos = nx }
+    } else if op is int[0x29, 0x2b, 0x37, 0x39] {
+        (al, p1) = wasm_decode_uleb128(code, s.pos + 1);
+        (_, p2) = if p1 >= 0 then wasm_decode_uleb128(code, p1) else (-1, -1);
+        if p2 < 0 { s with { err = #invalidLeb128 } } else if al > 3 { s with { err = #invalidAlign } } else {
+            s with { pos = p2 }
+        }
+    } else if op == 0xfd {
+        verify_simd_inst(code, s)
+    } else if op is int[0x47..=0x49, 0x4e, 0x6a..=0x6b, 0x71..=0x72, 0x74] {
+        s with { pos = s.pos + 1 }
+    } else if op == 0x7c || op == 0xa0 || op == 0xa2 {
+        s with { pos = s.pos + 1, cnts = inc_at(s.cnts, 6) }
+    } else { s with { err = #invalidInst } }
+}
+
+/// Decodes and verifies every instruction and LEB128 immediate in a SIMD128 bytecode body fail-closed.
+wasm_verify_slp_stream(code: [int]) -> SlpVerifyStats | SlpVecErr {
+    fin = loop {
+        initial .s = DecState(pos: 0, depth: 0, cnts: [0, 0, 0, 0, 0, 0, 0], err: #ok);
+        while s.pos < code.len && s.err is #ok;
+        s' = verify_step(code, s);
+    }.s;
+    match fin.err {
+        (e is SlpVecErr) -> e,
+        #ok -> if fin.depth != -1 { #invalidInst } else {
+            sc = gb(fin.cnts, 6, 0);
+            SlpVerifyStats(
+                total_bytes: code.len,
+                v128_load_cnt: gb(fin.cnts, 0, 0),
+                v128_store_cnt: gb(fin.cnts, 1, 0),
+                f64x2_mul_cnt: gb(fin.cnts, 2, 0),
+                f64x2_add_cnt: gb(fin.cnts, 3, 0),
+                i64x2_add_cnt: gb(fin.cnts, 4, 0),
+                f64x2_splat_cnt: gb(fin.cnts, 5, 0),
+                scalar_op_cnt: sc,
+                has_scalar_tail: sc > 0,
+            )
+        },
+    }
+}
+
+local emit_sec(sid: int, pl: [int]) -> [int] = app(wasm_encode_uleb128([sid], pl.len), pl);
+
+/// Wraps a lowered SIMD128 loop body into a standalone core WebAssembly 2.0 binary module.
+wasm_wrap_slp_module(params: [int], results: [int], locals_hdr: [int], code: [int]) -> [int] {
+    ft = app(
+        wasm_encode_uleb128(app(wasm_encode_uleb128([1, 0x60], params.len), params), results.len),
+        results,
+    );
+    fb = app(locals_hdr, code);
+    m0 = app(app([0, 97, 115, 109, 1, 0, 0, 0], emit_sec(1, ft)), emit_sec(3, [1, 0]));
+    m1 = app(app(m0, emit_sec(5, [1, 0, 1])), emit_sec(7, [2, 1, 109, 2, 0, 1, 107, 0, 0]));
+    app(m1, emit_sec(10, app(wasm_encode_uleb128([1], fb.len), fb)))
+}
+
+/// Validates core WebAssembly 2.0 binary header and section framing, returning the section count.
+wasm_validate_slp_module(m: [int]) -> int | SlpVecErr {
+    hdr_ok = m.len >= 8
+        && loop j {
+            initial .ok = true;
+            while j < 8 && ok;
+            ok' = gb(m, j, -1) == gb([0, 97, 115, 109, 1, 0, 0, 0], j, -2);
+        }.ok;
+    if !hdr_ok { #invalidModule } else {
+        st = loop {
+            initial .pos = 8;
+            initial .last_id = 0;
+            initial .cnt = 0;
+            initial .ok = true;
+            while pos < m.len && ok;
+            sid = gb(m, pos, -1);
+            (slen, p1) = wasm_decode_uleb128(m, pos + 1);
+            valid_sec = sid >= 1 && sid <= 12 && sid > last_id && p1 >= 0 && p1 + slen <= m.len;
+            ok' = valid_sec;
+            if valid_sec {
+                (pos', last_id', cnt') = (p1 + slen, sid, cnt + 1);
+            };
+        };
+        if st.ok && st.pos == m.len then st.cnt else #invalidModule
+    }
+}
+
+local f64_step(m: [f64], dst: int, a: int, b: int, k: int, alpha: f64) -> [f64] = if dst + k >= 0
+    && dst + k < m.len { m.set(dst + k, alpha * gf(m, a + k) + gf(m, b + k)) } else { m };
+
+/// Reference 2-wide + `n % 2` tail evaluator for `dst[i] = alpha * a[i] + b[i]` (`f64x2.splat`/`mul`/`add`).
+wasm_eval_slp_f64_scale_add(mem: [f64], dst: int, a: int, b: int, n: int, alpha: f64) -> ([f64], bool) {
+    vec = n >= 2 && wasm_slp_runtime_alias_safe(dst, a, n, 1) && wasm_slp_runtime_alias_safe(dst, b, n, 1);
+    out = loop {
+        initial .i = 0;
+        initial .m = mem;
+        while i < n;
+        (m', i') = if vec && i + 2 <= n {
+            (f64_step(f64_step(m, dst, a, b, i, alpha), dst, a, b, i + 1, alpha), i + 2)
+        } else { (f64_step(m, dst, a, b, i, alpha), i + 1) };
+    }.m;
+    (out, vec)
+}
+
+local i64_step(m: [int], dst: int, a: int, b: int, k: int) -> [int] = if dst + k >= 0 && dst + k < m.len {
+    m.set(dst + k, gb(m, a + k, 0) + gb(m, b + k, 0))
+} else { m };
+
+/// Reference 2-wide + `n % 2` tail evaluator for `dst[i] = a[i] + b[i]` (`i64x2.add`).
+wasm_eval_slp_i64_add(mem: [int], dst: int, a: int, b: int, n: int) -> ([int], bool) {
+    vec = n >= 2 && wasm_slp_runtime_alias_safe(dst, a, n, 1) && wasm_slp_runtime_alias_safe(dst, b, n, 1);
+    out = loop {
+        initial .i = 0;
+        initial .m = mem;
+        while i < n;
+        (m', i') = if vec && i + 2 <= n {
+            (i64_step(i64_step(m, dst, a, b, i), dst, a, b, i + 1), i + 2)
+        } else { (i64_step(m, dst, a, b, i), i + 1) };
+    }.m;
+    (out, vec)
+}
