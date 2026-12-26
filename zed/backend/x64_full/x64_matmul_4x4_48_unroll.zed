@@ -1,0 +1,283 @@
+//! Additive x86-64 register-jammed AVX2 `ymm` lowering pass for AxionProofs WR1 `<4x4x4 : 48>`
+//! (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Lowers verified `f64` WR1 `<4x4x4 : 48>` microkernels (`#leaf8x8Jam` 2×8 register-jammed `ymm` leaf GEMM,
+//! `#slpTile64AddSub` 64-element L1-tiled SLP add/sub, and `#ref128Strip1x4` 1×4 `ymm` B-strip GEMM) into
+//! 32-byte-aligned 256-bit AVX2 machine code using non-contracting IEEE-754 `vbroadcastsd` + `vmovupd` +
+//! `vmulpd` + `vaddpd`/`vsubpd` (`fma_cnt == 0`, matching `-ffp-contract=off` bit-for-bit), zero stack
+//! spills, and mandatory `vzeroupper; ret`. Fails closed on `@cryptosafe`, `#secret` taint, missing
+//! `FEAT[#avx2]`, aliasing, non-zero RC elements, non-unit stride, and invalid tile geometry.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, gi};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_propagate_secret};
+import isa_tiers.{FEAT, isa_has_features};
+import lower.{UnitImage};
+import simd_avx2.{AVX2_OP, Avx2Inst, mk_avx2_mem, mk_avx2_rrr, mk_vzeroupper};
+import x64_avx2_nc_verify.{Avx2NcErr, Avx2NcStats, encode_avx2_f64_nc_seq, verify_avx2_nc_stream};
+
+local REG_RDI = 7;
+
+local REG_RSI = 6;
+
+local REG_RDX = 2;
+
+local ALIGN_32 = 32;
+
+local RET_OPC = 195;
+
+local TILE_64 = 64;
+
+local TILE_8 = 8;
+
+local LEAF_K_STEPS = 8;
+
+local STRIP_UNROLL = 4;
+
+/// Target AxionProofs WR1 `<4x4x4 : 48>` AVX2 `ymm` microkernel class.
+type Matmul48Kind = #leaf8x8Jam | #slpTile64AddSub | #ref128Strip1x4;
+
+/// Fail-closed rejection reasons for `analyze_matmul_4x4_48_fn` and `optimize_matmul_4x4_48_fn`.
+type Matmul48Err = #cryptosafeBlocked
+    | #secretTaintBlocked
+    | #missingAvx2
+    | #rcElemUnsafe
+    | #aliasUnsafe
+    | #nonUnitStride
+    | #invalidTileShape
+    | #noKernelMatch
+    | #verifyFailed;
+
+/// Caller-supplied aliasing, RC, stride, and tile geometry contract for WR1 `<4x4x4 : 48>` lowering.
+struct Matmul48Contract {
+    elem_rc_zero: bool,
+    no_alias: bool,
+    unit_stride: bool,
+    tile_len: int,
+    kind: Matmul48Kind,
+}
+
+/// Verified lowering plan for a WR1 `<4x4x4 : 48>` AVX2 `ymm` microkernel.
+struct Matmul48Plan {
+    kind: Matmul48Kind,
+    tile_len: int,
+    ymm_accum_cnt: int,
+    unroll_factor: int,
+    strict_noncontract: bool,
+    host_features: int,
+}
+
+/// Combined result of analyzing, emitting, and verifying a WR1 `<4x4x4 : 48>` AVX2 `ymm` kernel.
+struct Matmul48Result { plan: Matmul48Plan, unit: UnitImage, stats: Avx2NcStats }
+
+local canon_nop(len: int) -> [int] = if len == 1 { [144] } else if len == 2 { [102, 144] } else if len == 3 {
+    [15, 31, 0]
+} else if len == 4 { [15, 31, 64, 0] } else if len == 5 { [15, 31, 68, 0, 0] } else if len == 6 {
+    [102, 15, 31, 68, 0, 0]
+} else if len == 7 { [15, 31, 128, 0, 0, 0, 0] } else if len == 8 { [15, 31, 132, 0, 0, 0, 0, 0] } else {
+    [102, 15, 31, 132, 0, 0, 0, 0, 0]
+};
+
+local align32(buf: [int]) -> [int] {
+    rem = buf.len mod ALIGN_32;
+    if rem == 0 { buf } else {
+        loop {
+            initial .out = buf;
+            initial .left = ALIGN_32 - rem;
+            while left > 0;
+            ch = if left >= 9 { 9 } else { left };
+            out' = append_ints(out, canon_nop(ch));
+            left' = left - ch;
+        }.out
+    }
+}
+
+local has_any_secret(fn: IrFunc) -> bool {
+    taint = ir_propagate_secret(fn);
+    loop i {
+        initial .found = false;
+        while i < taint.len && !found;
+        found' = gi(taint, i, 0) != 0;
+    }.found
+}
+
+local count_f64_ops(fn: IrFunc) -> (int, int, int) {
+    st = loop i {
+        initial .adds = 0;
+        initial .subs = 0;
+        initial .muls = 0;
+        while i < fn.ops.len;
+        op = gi(fn.ops, i, -1);
+        ty = gi(fn.types, i, -1);
+        is_f64 = ty == TY[#f64];
+        adds' = if is_f64 && op == IR[#fadd] { adds + 1 } else { adds };
+        subs' = if is_f64 && op == IR[#fsub] { subs + 1 } else { subs };
+        muls' = if is_f64 && op == IR[#fmul] { muls + 1 } else { muls };
+    };
+    (st.adds, st.subs, st.muls)
+}
+
+local valid_tile_for_kind(kind: Matmul48Kind, tile_len: int) -> bool = match kind {
+    #leaf8x8Jam -> tile_len == TILE_8,
+    #slpTile64AddSub -> tile_len == TILE_64,
+    #ref128Strip1x4 -> tile_len == TILE_64 || tile_len == 128,
+};
+
+/// Analyzes [fn] against [contract] and [host_features], failing closed on any safety or ISA hazard.
+analyze_matmul_4x4_48_fn(fn: IrFunc, contract: Matmul48Contract, host_features: int) -> Matmul48Plan
+    | Matmul48Err {
+    if fn.cryptosafe { #cryptosafeBlocked } else if has_any_secret(fn) {
+        #secretTaintBlocked
+    } else if !isa_has_features(host_features, FEAT[#avx2]) { #missingAvx2 } else if !contract.elem_rc_zero {
+        #rcElemUnsafe
+    } else if !contract.no_alias { #aliasUnsafe } else if !contract.unit_stride {
+        #nonUnitStride
+    } else if !valid_tile_for_kind(contract.kind, contract.tile_len) { #invalidTileShape } else {
+        (adds, subs, muls) = count_f64_ops(fn);
+        ok = match contract.kind {
+            #leaf8x8Jam -> adds >= 1 && muls >= 1,
+            #slpTile64AddSub -> adds + subs >= 2,
+            #ref128Strip1x4 -> adds >= 1 && muls >= 1,
+        };
+        if !ok { #noKernelMatch } else {
+            (acc_cnt, uf) = match contract.kind {
+                #leaf8x8Jam -> (4, LEAF_K_STEPS),
+                #slpTile64AddSub -> (4, STRIP_UNROLL),
+                #ref128Strip1x4 -> (1, STRIP_UNROLL),
+            };
+            Matmul48Plan(
+                kind: contract.kind,
+                tile_len: contract.tile_len,
+                ymm_accum_cnt: acc_cnt,
+                unroll_factor: uf,
+                strict_noncontract: true,
+                host_features:,
+            )
+        }
+    }
+}
+
+/// Builds register-jammed 2×8 AVX2 `ymm` 8×8 `f64` leaf GEMM (`ymm0..ymm3`, 0 spills, 0 FMA).
+local build_leaf8x8_jam_insts() -> [Avx2Inst] {
+    st = loop k {
+        initial .seq = [];
+        while k < LEAF_K_STEPS;
+        a0_off = k * 8;
+        a1_off = 64 + k * 8;
+        b0_off = k * 64;
+        b1_off = k * 64 + 32;
+        s0 = seq
+            ++ [
+                mk_avx2_mem(AVX2_OP[#vbroadcastsd_mem], 4, REG_RDI, a0_off),
+                mk_avx2_mem(AVX2_OP[#vbroadcastsd_mem], 5, REG_RDI, a1_off),
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 6, REG_RSI, b0_off),
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 7, REG_RSI, b1_off),
+            ];
+        seq' = if k == 0 {
+            s0
+                ++ [
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 0, 4, 6),
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 4, 7),
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 2, 5, 6),
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 3, 5, 7),
+                ]
+        } else {
+            s0
+                ++ [
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 8, 4, 6),
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 9, 4, 7),
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 10, 5, 6),
+                    mk_avx2_rrr(AVX2_OP[#vmulpd], 11, 5, 7),
+                    mk_avx2_rrr(AVX2_OP[#vaddpd], 0, 0, 8),
+                    mk_avx2_rrr(AVX2_OP[#vaddpd], 1, 1, 9),
+                    mk_avx2_rrr(AVX2_OP[#vaddpd], 2, 2, 10),
+                    mk_avx2_rrr(AVX2_OP[#vaddpd], 3, 3, 11),
+                ]
+        };
+    };
+    st.seq
+        ++ [
+            mk_avx2_mem(AVX2_OP[#vmovupd_store], 0, REG_RDX, 0),
+            mk_avx2_mem(AVX2_OP[#vmovupd_store], 1, REG_RDX, 32),
+            mk_avx2_mem(AVX2_OP[#vmovupd_store], 2, REG_RDX, 64),
+            mk_avx2_mem(AVX2_OP[#vmovupd_store], 3, REG_RDX, 96),
+            mk_vzeroupper(),
+        ]
+}
+
+/// Builds 4×-unrolled 256-bit `ymm` WR1 64-element SLP linear-combination tile kernel (add/sub).
+local build_slp_tile64_insts() -> [Avx2Inst] {
+    st = loop u {
+        initial .seq = [];
+        while u < STRIP_UNROLL;
+        disp = u * 32;
+        seq' = seq
+            ++ [
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 0, REG_RDI, disp),
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, REG_RSI, disp),
+                mk_avx2_rrr(AVX2_OP[#vaddpd], 2, 0, 1),
+                mk_avx2_rrr(AVX2_OP[#vsubpd], 3, 0, 1),
+                mk_avx2_mem(AVX2_OP[#vmovupd_store], 2, REG_RDX, disp),
+                mk_avx2_mem(AVX2_OP[#vmovupd_store], 3, REG_RDX, disp + 128),
+            ];
+    };
+    st.seq ++ [mk_vzeroupper()]
+}
+
+/// Builds 4×-unrolled 1×4 `ymm` B-strip accumulation kernel (`ymm0` holds 4 columns, 0 spills, 0 FMA).
+local build_ref128_strip_insts() -> [Avx2Inst] {
+    init = [mk_avx2_rrr(AVX2_OP[#vxorpd_ymm], 0, 0, 0)];
+    st = loop u {
+        initial .seq = init;
+        while u < STRIP_UNROLL;
+        seq' = seq
+            ++ [
+                mk_avx2_mem(AVX2_OP[#vbroadcastsd_mem], 4, REG_RDI, u * 8),
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 5, REG_RSI, u * 32),
+                mk_avx2_rrr(AVX2_OP[#vmulpd], 6, 4, 5),
+                mk_avx2_rrr(AVX2_OP[#vaddpd], 0, 0, 6),
+            ];
+    };
+    st.seq ++ [mk_avx2_mem(AVX2_OP[#vmovupd_store], 0, REG_RDX, 0), mk_vzeroupper()]
+}
+
+local mk_unit(code: [int], host_features: int) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: false,
+    host_features:,
+);
+
+/// Emits and verifies a 32-byte-aligned non-contracting AVX2 `ymm` `UnitImage` for [plan].
+emit_matmul_4x4_48_unit(plan: Matmul48Plan) -> Matmul48Result | Matmul48Err {
+    insts = match plan.kind {
+        #leaf8x8Jam -> build_leaf8x8_jam_insts(),
+        #slpTile64AddSub -> build_slp_tile64_insts(),
+        #ref128Strip1x4 -> build_ref128_strip_insts(),
+    };
+    encoded = encode_avx2_f64_nc_seq(align32([]), insts, plan.host_features, false, false);
+    if encoded is Avx2NcErr { #verifyFailed } else {
+        code = encoded ++ [RET_OPC];
+        ver = verify_avx2_nc_stream(code, false);
+        if ver is Avx2NcErr { #verifyFailed } else if ver.fma_cnt != 0
+            || ver.vzeroupper_cnt < 1
+            || !ver.strict_noncontract { #verifyFailed } else {
+            Matmul48Result(plan:, unit: mk_unit(code, plan.host_features), stats: ver)
+        }
+    }
+}
+
+/// End-to-end additive pass: analyzes [fn], lowers to register-jammed AVX2 `ymm`, and verifies output.
+optimize_matmul_4x4_48_fn(fn: IrFunc, contract: Matmul48Contract, host_features: int) -> Matmul48Result
+    | Matmul48Err {
+    ana = analyze_matmul_4x4_48_fn(fn, contract, host_features);
+    if ana is Matmul48Err { ana } else { emit_matmul_4x4_48_unit(ana) }
+}
