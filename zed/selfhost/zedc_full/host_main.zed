@@ -1,0 +1,252 @@
+//! Standalone host-only static compiler entrypoint (`zedc` / `zedc.wasm`,
+//! `zed/selfhost/zedc_full/host_main.zed`).
+//!
+//! Wraps `zedc_full.boot_main` with strict static host confinement via `zedc_full.host_only_dispatch`:
+//! - `zedc --version` / `zedc version [--json]` reports `host-only static` and the compiled [HostProfile],
+//! - `zedc targets [--json]` lists strictly the compiled host target(s) (`wasm32-wasi` + `wasm32-standalone`
+//!   for `zedc.wasm`),
+//! - Any foreign `--target <slug>` fails closed with `error[E_HOST_ONLY_COMPILER]` directing the user to
+//!   `zedc-cross --target <slug>`,
+//! - Host-matching compilations and multi-call personas (`zedi` / `zedsh`) delegate seamlessly to `boot_main`
+//!   / `stage1_driver`.
+
+import span.types.{span_int_to_dec};
+import stage1_driver.check_infer_v4_ext.{compile_workspace_fast_tier};
+import stage1_driver.cli_workspace_run.{collect_source_warnings};
+import stage1_driver.fs_io.{load_workspace_from_disk, write_binary_file};
+import stage1_driver.ir_opt_v4_inline_batch.{parse_fast_opt_tier};
+import stage1_driver.types.{compile_err_message};
+import zedc_full.boot_dispatch.{compile_stage1_target, select_boot_emit_route, stage1_fallback_adapter};
+import zedc_full.boot_main as bm;
+import zedc_full.cli_parse.{FullCliOutcome, cli_fail, cli_ok, parse_build_cli_args, parse_emit_obj_cli_args};
+import zedc_full.host_only_dispatch.{HostProfile, compiled_host_profile, route_host_cli};
+import zedc_full.main.{
+    guard_err_outcome,
+    join_stdin_lines,
+    run_resolved_build_plan,
+    run_resolved_emit_obj_plan,
+    run_resolved_os_build_plan,
+    run_std_cli,
+    wire_opts_from_flags,
+};
+import zedc_full.multicall.{needs_stdin_for_argv};
+import zedc_full.os_fs.{os_fs_bridge, os_getenv};
+import zedc_full.pipeline_wire.{
+    VerifiedPipelineOpts,
+    compile_verified_workspace_to_elf64_with_fallback,
+    format_verified_wire_error,
+    render_pipeline_report,
+};
+import zedc_full.target_types.{FullTarget};
+import zedc_full.verified_dispatch_guard.{resolve_verified_dispatch};
+
+local HM_ERR_CODE: int[0..=255] = 1;
+
+local HM_USAGE_CODE: int[0..=255] = 2;
+
+local fast_mode(target: FullTarget) -> int = match target {
+    #arm64LinuxElf -> 1,
+    #wasm32Wasi -> 2,
+    #riscv64LinuxElf -> 3,
+    _ -> 0,
+};
+
+local argv_same(a: [Utf8String], b: [Utf8String]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        if a[i] != b[i] {
+            eq' = false;
+        };
+    }.eq;
+
+local run_host_stage1_emit(
+    target: FullTarget,
+    in_path: Utf8String,
+    out_path: Utf8String,
+    deny_warnings: bool,
+    size_budget: int,
+    opt_tier: int,
+) -> FullCliOutcome = match load_workspace_from_disk(in_path) {
+    #ioErr(msg) -> cli_fail(HM_ERR_CODE, "error: " ++ msg ++ "\n"),
+    #err(d) -> cli_fail(HM_ERR_CODE, compile_err_message(#err(d)) ++ "\n"),
+    dw -> {
+        warns = if deny_warnings {
+            match dw.sources.get(dw.entry_name) {
+                #notFound -> [],
+                src -> collect_source_warnings(in_path, src),
+            }
+        } else { [] };
+        if deny_warnings && warns.len > 0 {
+            cli_fail(HM_ERR_CODE, "error: warnings denied (--deny-warnings): " ++ warns[0] ++ "\n")
+        } else {
+            compiled = if opt_tier <= 1 {
+                match compile_workspace_fast_tier(dw.sources, dw.entry_name, fast_mode(target), opt_tier) {
+                    #err(d) -> #err(compile_err_message(#err(d))),
+                    bs -> #ok(bs),
+                }
+            } else { compile_stage1_target(target, dw.sources, dw.entry_name) };
+            match compiled {
+                #err(msg) -> cli_fail(HM_ERR_CODE, "error: " ++ msg ++ "\n"),
+                #ok(out_bytes) -> if size_budget > 0 && out_bytes.len > size_budget {
+                    cli_fail(
+                        HM_ERR_CODE,
+                        "error: emitted binary ("
+                            ++ span_int_to_dec(out_bytes.len)
+                            ++ " bytes) exceeds --max-size-bytes ("
+                            ++ span_int_to_dec(size_budget)
+                            ++ " bytes)\n",
+                    )
+                } else {
+                    match write_binary_file(out_path, out_bytes) {
+                        #ioErr(msg) -> cli_fail(HM_ERR_CODE, "error: " ++ msg ++ "\n"),
+                        #ok -> cli_ok(
+                            "ok: emitted "
+                                ++ span_int_to_dec(out_bytes.len)
+                                ++ " bytes to "
+                                ++ out_path
+                                ++ "\n",
+                        ),
+                    }
+                },
+            }
+        }
+    },
+};
+
+local run_host_verified_emit(
+    in_path: Utf8String,
+    out_path: Utf8String,
+    deny_warnings: bool,
+    wire_opts: VerifiedPipelineOpts,
+) -> FullCliOutcome = match load_workspace_from_disk(in_path) {
+    #ioErr(msg) -> cli_fail(HM_ERR_CODE, "error: " ++ msg ++ "\n"),
+    #err(d) -> cli_fail(HM_ERR_CODE, compile_err_message(#err(d)) ++ "\n"),
+    dw -> {
+        warns = if deny_warnings {
+            match dw.sources.get(dw.entry_name) {
+                #notFound -> [],
+                src -> collect_source_warnings(in_path, src),
+            }
+        } else { [] };
+        if deny_warnings && warns.len > 0 {
+            cli_fail(HM_ERR_CODE, "error: warnings denied (--deny-warnings): " ++ warns[0] ++ "\n")
+        } else {
+            match compile_verified_workspace_to_elf64_with_fallback(
+                dw.sources,
+                dw.entry_name,
+                wire_opts,
+                stage1_fallback_adapter,
+                "stage1_driver_fallback",
+            ) {
+                #err(e) -> cli_fail(HM_ERR_CODE, "error: " ++ format_verified_wire_error(e) ++ "\n"),
+                #ok(res) -> match write_binary_file(out_path, res.elf_bytes) {
+                    #ioErr(msg) -> cli_fail(HM_ERR_CODE, "error: " ++ msg ++ "\n"),
+                    #ok -> cli_ok(
+                        if wire_opts.pipeline_report {
+                            render_pipeline_report(res, wire_opts.json_report)
+                        } else {
+                            "ok: emitted "
+                                ++ span_int_to_dec(res.elf_bytes.len)
+                                ++ " bytes to "
+                                ++ out_path
+                                ++ "\n"
+                        },
+                    ),
+                },
+            }
+        }
+    },
+};
+
+local dispatch_rewritten_host_argv(eff_argv: [Utf8String], stdin_txt: Utf8String) -> FullCliOutcome {
+    cmd = if eff_argv.len > 1 then eff_argv[1] else "";
+    if cmd == "emit-obj" {
+        (opt_tier, clean_argv) = parse_fast_opt_tier(eff_argv, os_getenv("ZED_OPT_LEVEL"));
+        match resolve_verified_dispatch(#vcmdEmitObj, clean_argv) {
+            #err(ge) -> guard_err_outcome(ge),
+            #ok(plan) -> match select_boot_emit_route(plan) {
+                #bootStage1Compile -> match parse_emit_obj_cli_args(plan.flags.filtered_args) {
+                    #err(msg) -> cli_fail(HM_USAGE_CODE, msg ++ "\n"),
+                    #ok(o) -> run_host_stage1_emit(
+                        plan.target,
+                        o.in_path,
+                        o.out_path,
+                        o.deny_warnings,
+                        0,
+                        opt_tier,
+                    ),
+                },
+                #bootVerifiedPipeline -> match parse_emit_obj_cli_args(plan.flags.filtered_args) {
+                    #err(msg) -> cli_fail(HM_USAGE_CODE, msg ++ "\n"),
+                    #ok(o) -> run_host_verified_emit(
+                        o.in_path,
+                        o.out_path,
+                        o.deny_warnings,
+                        wire_opts_from_flags(plan.flags),
+                    ),
+                },
+                #bootStdCli -> run_resolved_emit_obj_plan(plan, os_fs_bridge()),
+            },
+        }
+    } else if cmd == "build" {
+        (opt_tier0, clean_argv) = parse_fast_opt_tier(eff_argv, os_getenv("ZED_OPT_LEVEL"));
+        match resolve_verified_dispatch(#vcmdBuild, clean_argv) {
+            #err(ge) -> guard_err_outcome(ge),
+            #ok(plan) -> match select_boot_emit_route(plan) {
+                #bootStage1Compile -> match parse_build_cli_args(plan.flags.filtered_args) {
+                    #err(msg) -> cli_fail(HM_USAGE_CODE, msg ++ "\n"),
+                    #ok(o) -> {
+                        tier = if opt_tier0 <= 1 { opt_tier0 } else if o.opt_level is #meOff {
+                            0
+                        } else if o.opt_level is #meDebug { 1 } else { 2 };
+                        run_host_stage1_emit(
+                            plan.target,
+                            o.in_path,
+                            o.out_path,
+                            o.deny_warnings,
+                            o.size_budget,
+                            tier,
+                        )
+                    },
+                },
+                #bootVerifiedPipeline -> run_resolved_build_plan(plan, os_fs_bridge()),
+                #bootStdCli -> run_resolved_os_build_plan(plan, clean_argv),
+            },
+        }
+    } else { run_std_cli(eff_argv, stdin_txt) }
+}
+
+/// Runs the host-only `zedc` entrypoint confined to [host] (supports all 7 profiles including `#wasm32`).
+run_host_main_for_profile(host: HostProfile, m: MainArgs) -> int = match route_host_cli(host, m.args) {
+    #hostPrintOk(out) -> {
+        if out != "" {
+            m.stdout <- out;
+        };
+        0
+    },
+    #hostReject(code, err) -> {
+        if err != "" {
+            m.stderr <- err;
+        };
+        code
+    },
+    #hostDelegateBoot(eff_argv, _tgt) -> if argv_same(eff_argv, m.args) { bm.main(m) } else {
+        stdin_txt = if needs_stdin_for_argv(eff_argv) then join_stdin_lines(m.stdin) else "";
+        out = dispatch_rewritten_host_argv(eff_argv, stdin_txt);
+        if out.stdout != "" {
+            m.stdout <- out.stdout;
+        };
+        if out.stderr != "" {
+            m.stderr <- out.stderr;
+        };
+        out.exit_code
+    },
+};
+
+/// Dedicated `zedc.wasm` self-hosting driver entrypoint confined to `#wasm32` (`wasm32-wasi` +
+/// `wasm32-standalone`).
+wasm_self_host_main(m: MainArgs) -> int = run_host_main_for_profile(#wasm32, m);
+
+/// Standalone host-only static `zedc` CLI entrypoint.
+main(m: MainArgs) -> int = run_host_main_for_profile(compiled_host_profile(), m);
