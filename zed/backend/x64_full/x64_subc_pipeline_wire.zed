@@ -1,0 +1,495 @@
+//! Live sub-C x86-64 pipeline wiring (`zed/backend/x64_full/`, `PortCaps = []`). Composes pre-RA Low-ZIR
+//! (`branchless_search_cmov`, `cold_stub_spill_elim`, `split_cold`, `spill_remat`), fast-dispatch
+//! (`matmul_4x4_48`, `avx2_fma_unroll`, `avx2_reduction_vec`, `avx2_nc`), and `mop_verify`-gated post-RA
+//! passes (`promote_loop_spills`, `loop_mach_opt`, `lea_strength_reduce`, `cmov_branchless_opt`,
+//! `ambitious_peep`, `split_cold_mach`, `subc_post_ra_opt`, and `lea_sib+lea_mem`/`xor32+mov` folding).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import decode.{decode_stream};
+import encode.{encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, mk_inst};
+import ir.{IR, IrFunc, TY, ir_is_call};
+import ir_validate.{ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import late_ir_prep.{late_ir_prep_x64};
+import lower.{UnitImage};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline_opt_stages.{x64_opt_scalar_ir, x64_try_idiom_fast_unit};
+import simd_avx2_match.{match_exact_avx2_kernel_ext};
+import x64_cmov_branchless_opt.{x64_cmov_branchless_opt};
+import x64_cold_path_split.{x64_split_cold_ir, x64_split_cold_mach};
+import x64_cold_stub_spill_elim.{x64_cold_stub_spill_elim_fn};
+import x64_lea_strength_reduce.{x64_lea_strength_reduce_stream};
+import x64_loop_mach_opt.{x64_loop_mach_opt};
+import x64_matmul_4x4_48_kernel as mm_kern;
+import x64_matmul_4x4_48_unroll as mm_unroll;
+import x64_pmu_opt_helpers.{x64_mach_build_cfg};
+import x64_sib_peep_core.{sib_blk_la, sib_build_dec_meta, sib_solve_live};
+import x64_spill_remat.{x64_spill_remat_ir};
+import x64_subc_live_hooks.{
+    x64_subc_has_tier3_ir,
+    x64_subc_opt_ir,
+    x64_subc_post_unit,
+    x64_subc_try_avx2_int_byte_unit,
+    x64_subc_try_fast_unit,
+};
+import x64_subc_post_ra_opt.{subc_post_ra_cfg_default, x64_subc_post_ra_opt_cfg};
+import x64_v11_ambitious_peep.{x64_v11_ambitious_peep_unit};
+import x64_v11_avx2_fma_unroll.{Avx2UnrollResult, optimize_v11_avx2_fma_unroll_fn};
+import x64_v11_avx2_fma_unroll_helpers.{Avx2UnrollContract, V11_AVX2_FMA_MASK};
+import x64_v11_avx2_reduction_vec.{Avx2RedResult, optimize_v11_avx2_reduction_vec_fn};
+import x64_v11_avx2_reduction_vec_helpers.{Avx2RedPolicy};
+import x64_v11_branchless_search_cmov.{
+    x64_v11_branchless_search_cmov_ir,
+    x64_v11_branchless_search_cmov_unit,
+};
+import x64_v11_loop_spill_promote.{x64_v11_promote_loop_spills};
+import x64_v7_avx2_sib_opt.{x64_try_avx2_nc_unit};
+
+local COLD_SYM_LO = -15;
+
+local COLD_SYM_HI = -4;
+
+local MAX_REG_CALL_ARGS = 6;
+
+local STRIP_TILE_LEN = 64;
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local op_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.ops, v, -1) else -1;
+
+local a0_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.a0, v, -1) else -1;
+
+local a1_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.a1, v, -1) else -1;
+
+local imm_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.imm, v, 0) else 0;
+
+local is_fp_reg(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local accept_if_valid(prev: UnitImage, cand: UnitImage) -> UnitImage = if cand.code.len == 0
+    || cand.reloc_offs.len != prev.reloc_offs.len
+    || bytes_eq(prev.code, cand.code) { prev } else if verify_machine_code(
+    cand.code,
+    cand.reloc_offs,
+    cand.host_features,
+    cand.cryptosafe,
+    0,
+    0,
+) is VerifyReport { cand } else { prev };
+
+// --- 1. Pre-RA Low-ZIR Sub-C Pipeline Wiring ---
+
+/// Runs the full verified pre-RA Low-ZIR optimization chain (bitboard/BMI, scalar opt, late-IR prep,
+/// branchless CMOV diamond if-conversion, cold-stub spill elimination, hot/cold block out-of-lining, and
+/// spill-avoiding rematerialization). Skips `@cryptosafe` functions verbatim and fails closed.
+x64_subc_wire_opt_ir(fn: IrFunc) -> IrFunc = if fn.cryptosafe || fn.ops.len == 0 {
+    late_ir_prep_x64(x64_opt_scalar_ir(x64_subc_opt_ir(fn)))
+} else {
+    f1 = late_ir_prep_x64(x64_opt_scalar_ir(x64_subc_opt_ir(fn)));
+    f2 = x64_v11_branchless_search_cmov_ir(f1);
+    (f3, _) = x64_cold_stub_spill_elim_fn(f2);
+    f4 = x64_split_cold_ir(f3, 0, [], []).fn;
+    x64_spill_remat_ir(f4)
+};
+
+// --- 2. Fast-Dispatch: 4x4-48 Matmul Strip, 4x-Unroll AVX2+FMA & Reduction-Tree ---
+
+/// Resolves `(base_vreg, byte_disp)` of a single-block `load_f64`/`store_f64` address.
+local resolve_const_addr(fn: IrFunc, v: int) -> (int, int) {
+    o = op_at(fn, v);
+    if o == IR[#add] && imm_at(fn, v) == 0 {
+        (x, y) = (a0_at(fn, v), a1_at(fn, v));
+        if op_at(fn, y) == IR[#const_i64] { (x, imm_at(fn, y)) } else if op_at(fn, x) == IR[#const_i64] {
+            (y, imm_at(fn, x))
+        } else { (v, 0) }
+    } else { (v, 0) }
+}
+
+local is_f64_load_at(fn: IrFunc, v: int, base: int, want_disp: int) -> bool {
+    if op_at(fn, v) != IR[#load_f64] { false } else {
+        (p, d0) = resolve_const_addr(fn, a0_at(fn, v));
+        p == base && d0 + imm_at(fn, v) == want_disp
+    }
+}
+
+local is_f64_zero(fn: IrFunc, v: int) -> bool = op_at(fn, v) == IR[#const_f64] && imm_at(fn, v) == 0;
+
+local is_strip_mul(fn: IrFunc, v: int, u: int, j: int) -> bool {
+    if op_at(fn, v) != IR[#fmul] { false } else {
+        (x, y) = (a0_at(fn, v), a1_at(fn, v));
+        (ad, bd) = (u * 8, u * 32 + j * 8);
+        is_f64_load_at(fn, x, 0, ad) && is_f64_load_at(fn, y, 1, bd)
+            || is_f64_load_at(fn, y, 0, ad) && is_f64_load_at(fn, x, 1, bd)
+    }
+}
+
+/// Verifies `acc = (((0.0 + a0*b0j) + a1*b1j) + a2*b2j) + a3*b3j` (or without `0.0 +` when [allow_approx]).
+local match_strip_col(fn: IrFunc, v: int, j: int, allow_approx: bool) -> bool {
+    st = loop k {
+        initial .cur = v;
+        initial .ok = true;
+        while k < 3 && ok;
+        u = 3 - k;
+        if op_at(fn, cur) != IR[#fadd] {
+            ok' = false;
+        } else {
+            (x, y) = (a0_at(fn, cur), a1_at(fn, cur));
+            if is_strip_mul(fn, y, u, j) {
+                cur' = x;
+            } else if is_strip_mul(fn, x, u, j) {
+                cur' = y;
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    if !st.ok { false } else if op_at(fn, st.cur) == IR[#fadd] {
+        (x, y) = (a0_at(fn, st.cur), a1_at(fn, st.cur));
+        is_f64_zero(fn, x) && is_strip_mul(fn, y, 0, j) || is_f64_zero(fn, y) && is_strip_mul(fn, x, 0, j)
+    } else { allow_approx && is_strip_mul(fn, st.cur, 0, j) }
+}
+
+/// Structurally verifies a standalone 1-block 1x4x4 `f64` row-times-4x4-matrix strip IR `(a, B, c)`.
+local match_exact_1x4x4_strip_ir(fn: IrFunc, allow_approx: bool) -> bool {
+    n = fn.ops.len;
+    p_ok = !fn.cryptosafe
+        && fn.num_blocks == 1
+        && n >= 24
+        && op_at(fn, n - 1) == IR[#ret]
+        && loop k {
+            initial .ok = true;
+            while k < 3 && ok;
+            ok' = op_at(fn, k) == IR[#param] && imm_at(fn, k) == k && gi(fn.types, k, -1) == TY[#i64];
+        }.ok;
+    p_ok
+        && {
+            sc = loop i {
+                initial .ok = true;
+                initial .st_mask = 0;
+                initial .st_cnt = 0;
+                while i < n - 1 && ok;
+                o = op_at(fn, i);
+                if gi(fn.secret, i, 0) != 0 {
+                    ok' = false;
+                } else if i < 3 {} else if o == IR[#store_f64] {
+                    (p, d0) = resolve_const_addr(fn, a0_at(fn, i));
+                    disp = d0 + imm_at(fn, i);
+                    j = disp div 8;
+                    cok = p == 2
+                        && disp mod 8 == 0
+                        && j >= 0
+                        && j < 4
+                        && match_strip_col(fn, a1_at(fn, i), j, allow_approx);
+                    (ok', st_mask', st_cnt') = (
+                        cok,
+                        bitOr(st_mask, shl(1, if cok then j else 0)),
+                        st_cnt + 1,
+                    );
+                } else {
+                    ok' = o == IR[#const_i64]
+                        || o == IR[#const_f64]
+                        || o == IR[#add] && imm_at(fn, i) == 0
+                        || o == IR[#load_f64]
+                        || o == IR[#fmul]
+                        || o == IR[#fadd];
+                };
+            };
+            sc.ok && sc.st_cnt == 4 && sc.st_mask == 15
+        }
+}
+
+/// Auto-dispatches exact 1x4x4 `f64` row-times-4x4-matrix strips to `x64_matmul_4x4_48_unroll` (`0` FMA, `0`
+/// spills, 32-byte aligned, alias-safe because all loads precede the single `vmovupd` store).
+x64_subc_try_matmul_strip_unit(fn: IrFunc, allow_approx: bool) -> UnitImage | #none = if fn.cryptosafe
+    || !isa_has_features(fn.host_features, FEAT[#avx2])
+    || !match_exact_1x4x4_strip_ir(fn, allow_approx) { #none } else {
+    c = mm_unroll.Matmul48Contract(
+        elem_rc_zero: true,
+        no_alias: true,
+        unit_stride: true,
+        tile_len: STRIP_TILE_LEN,
+        kind: #ref128Strip1x4,
+    );
+    match mm_unroll.optimize_matmul_4x4_48_fn(fn, c, fn.host_features) {
+        (r is mm_unroll.Matmul48Result) -> r.unit,
+        _ -> #none,
+    }
+};
+
+/// Verifies standalone raw-pointer 2-param `i64` sum ABI `(a: param 0, n: param 1) -> rax` for multi-block
+/// loops not covered by the 4-block `x64_subc_try_avx2_int_byte_unit` matcher.
+local is_standalone_i64_sum_abi(fn: IrFunc) -> bool {
+    if fn.num_blocks < 3 || fn.ops.len < 10 {
+        return false;
+    };
+    b0l = gi(fn.block_len, 0, 0);
+    p_ok = b0l >= 3
+        && op_at(fn, 0) == IR[#param]
+        && op_at(fn, 1) == IR[#param]
+        && op_at(fn, 2) != IR[#param]
+        && imm_at(fn, 0) == 0
+        && imm_at(fn, 1) == 1;
+    p_ok
+        && loop i {
+            initial .ok = true;
+            while i < fn.ops.len && ok;
+            o = op_at(fn, i);
+            is_s = o == IR[#store_i64] || o == IR[#store_f64] || ir_is_call(o) || o == IR[#wipe];
+            ok' = !is_s && gi(fn.types, i, -1) == TY[#i64] && gi(fn.secret, i, 0) == 0;
+        }.ok
+}
+
+local try_unroll_fma(fn: IrFunc, hf: int, ap: bool, tree: bool) -> UnitImage | #none {
+    c = Avx2UnrollContract(elem_rc_zero: true, no_alias: true, approx_fp: ap, canonical_tree_order: tree);
+    match optimize_v11_avx2_fma_unroll_fn(fn, hf, c) { (r is Avx2UnrollResult) -> r.unit, _ -> #none }
+}
+
+local try_red_vec(fn: IrFunc, hf: int, ap: bool, only_i64: bool) -> UnitImage | #none {
+    pol = Avx2RedPolicy(allow_approx: ap, no_alias: true, elem_rc_zero: true);
+    match optimize_v11_avx2_reduction_vec_fn(fn, hf, pol) {
+        (r is Avx2RedResult) -> if !only_i64 || r.plan.kind is #sumI64 then r.unit else #none,
+        _ -> #none,
+    }
+}
+
+/// Dispatches verified 4x-unrolled AVX2+FMA and 4-wide AVX2 reduction-tree kernels while strictly enforcing
+/// IEEE-754 non-reassociation when `allow_approx == false`.
+x64_subc_try_fma_unroll_or_red_unit(fn: IrFunc, allow_approx: bool) -> UnitImage | #none {
+    hf = fn.host_features;
+    if fn.cryptosafe || !isa_has_features(hf, FEAT[#avx2]) { #none } else {
+        has_fma = isa_has_features(hf, V11_AVX2_FMA_MASK);
+        match match_exact_avx2_kernel_ext(fn) {
+            #none -> if fn.num_blocks != 4 && is_standalone_i64_sum_abi(fn) {
+                try_red_vec(fn, hf, false, true)
+            } else { #none },
+            m -> {
+                is_dot = m.kind is #dotF64 || m.kind is #dotAccF64;
+                if m.kind is #axpyF64 && (!m.strict_ieee || allow_approx) && has_fma {
+                    try_unroll_fma(fn, hf, allow_approx, false)
+                } else if is_dot && allow_approx {
+                    if has_fma then try_unroll_fma(fn, hf, true, true) else try_red_vec(fn, hf, true, false)
+                } else { #none }
+            },
+        }
+    }
+}
+
+/// Unified fast-dispatch hook for `pipeline.zed`: AVX2 `i64`/`u8`, 1x4x4 matmul strip, 4x-unrolled AVX2+FMA /
+/// reduction-tree, leaf BMI bitops, strict-IEEE `simd_avx2_lower`, non-contracting AVX2, and raw-pointer loop
+/// idioms. Always skips `@cryptosafe`.
+x64_subc_wire_try_fast_unit(fn: IrFunc, allow_approx: bool) -> UnitImage | #none = if fn.cryptosafe {
+    #none
+} else {
+    match x64_subc_try_avx2_int_byte_unit(fn) {
+        (u0 is UnitImage) -> u0,
+        #none -> match x64_subc_try_matmul_strip_unit(fn, allow_approx) {
+            (u1 is UnitImage) -> u1,
+            #none -> match x64_subc_try_fma_unroll_or_red_unit(fn, allow_approx) {
+                (u2 is UnitImage) -> u2,
+                #none -> match x64_try_avx2_nc_unit(fn) {
+                    (u3 is UnitImage) -> u3,
+                    #none -> match x64_subc_try_fast_unit(fn) {
+                        (u4 is UnitImage) -> u4,
+                        #none -> x64_try_idiom_fast_unit(fn),
+                    },
+                },
+            },
+        },
+    }
+};
+
+/// Contract-driven live `x64_full` hook for WR1 register-jammed AVX2 `ymm` 4x4-48 microkernels
+/// (`#leaf8x8Jam`, `#slpTile64AddSub`, `#ref128Strip1x4`). Validates IR fail-closed before lowering.
+x64_subc_compile_matmul_4x4_48(fn: IrFunc, contract: mm_unroll.Matmul48Contract) -> mm_unroll.Matmul48Result
+    | mm_unroll.Matmul48Err = if fn.cryptosafe { #cryptosafeBlocked } else {
+    match ir_validate(fn) {
+        #cryptoViolation -> #cryptosafeBlocked,
+        #invalidIr -> #noKernelMatch,
+        _ -> mm_unroll.optimize_matmul_4x4_48_fn(fn, contract, fn.host_features),
+    }
+};
+
+/// Contract-driven live `x64_full` hook for AxionProofs WR1 `<4x4x4 : 48>` 48-mul bilinear microkernels
+/// (`#ringInt`, `#ringFixedPoint`, or `@approx` `#ringF64`). Fails closed on raw non-`@approx` `f64`.
+x64_subc_compile_matmul_4x4_48_wr1(fn: IrFunc, contract: mm_kern.Matmul48Contract) -> mm_kern.Matmul48LowerOut
+    | mm_kern.Matmul48Err = if fn.cryptosafe { #rejectedCryptosafe } else {
+    match ir_validate(fn) {
+        #cryptoViolation -> #rejectedCryptosafe,
+        #invalidIr -> #rejectedShape,
+        _ -> mm_kern.lower_matmul_4x4_48_kernel(fn, contract),
+    }
+};
+
+// --- 3. Post-Schedule / Post-RA Machine-Code Sub-C Pipeline Wiring ---
+
+/// Returns `true` iff [fn] contains calls unsafe for blind machine-level sibling TCO (`> 6` args or
+/// `call_word`) or if [code] escapes a frame pointer (`lea`/`mov` from `rbp`/`rsp`).
+local has_tco_hazard(fn: IrFunc, code: [int]) -> bool {
+    ir_bad = loop i {
+        initial .h = false;
+        while i < fn.ops.len && !h;
+        o = op_at(fn, i);
+        h' = o == IR[#call_word] || ir_is_call(o) && gi(fn.a2, i, 0) > MAX_REG_CALL_ARGS;
+    }.h;
+    if ir_bad { true } else {
+        match decode_stream(code) {
+            #decodeError -> true,
+            ins -> loop k {
+                initial .esc = false;
+                while k < ins.len && !esc;
+                ci = ins[k];
+                op = ci.op;
+                sib = op == EXT_OP[#lea_sib] || op == OP[#load_sib];
+                esc' = op == OP[#lea_mem] && is_fp_reg(ci.src)
+                    || sib && (is_fp_reg(ci.src) || is_fp_reg(ci.src2))
+                    || k >= 2 && op == OP[#mov_rr] && is_fp_reg(ci.src) && !is_fp_reg(ci.dst);
+            }.esc,
+        }
+    }
+}
+
+local run_cold_mach_split(u: UnitImage) -> UnitImage {
+    if u.reloc_offs.len == 0 { u } else {
+        rcold = for r in 0..<u.reloc_offs.len {
+            sym = gi(u.reloc_syms, r, 0);
+            if sym >= COLD_SYM_LO && sym <= COLD_SYM_HI then 1 else 0
+        };
+        cs = x64_split_cold_mach(u.code, u.reloc_offs, rcold, false);
+        if cs.changed && cs.cfg_valid && cs.reloc_offs.len == u.reloc_offs.len {
+            accept_if_valid(u, u with { code = cs.code, reloc_offs = cs.reloc_offs })
+        } else { u }
+    }
+}
+
+local try_lea_zero_pair(c0: X64Inst, c1: X64Inst, ag1: int) -> (bool, X64Inst) {
+    d0_ok = c0.dst >= 0 && c0.dst <= 15 && !is_fp_reg(c0.dst) && !is_fp_reg(c1.dst);
+    d0_dead = d0_ok && bitAnd(ag1, shl(1, c0.dst)) == 0;
+    sd = c0.disp + c1.disp;
+    is_lc = d0_ok
+        && c0.op == EXT_OP[#lea_sib]
+        && c1.op == OP[#lea_mem]
+        && c1.src == c0.dst
+        && (c1.dst == c0.dst || d0_dead)
+        && fits_i32(sd);
+    is_z = c0.op == EXT_OP[#xor32_rr] && c0.dst == c0.src || c0.op == OP[#mov_ri32];
+    is_zc = d0_dead && is_z && c1.op == OP[#mov_rr] && c1.src == c0.dst && c1.dst != c0.dst;
+    if is_lc { (true, c0 with { dst = c1.dst, disp = sd }) } else if is_zc {
+        ni = if c0.op == EXT_OP[#xor32_rr] {
+            mk_inst(EXT_OP[#xor32_rr], c1.dst, c1.dst, 0, 0, 0, 0, 0)
+        } else { c0 with { dst = c1.dst } };
+        (true, ni)
+    } else { (false, c1) }
+}
+
+local run_lea_chain_and_zero_fold(u: UnitImage) -> UnitImage = match decode_with_pcs(u.code) {
+    #decodeError -> u,
+    ds -> {
+        (m, n) = (sib_build_dec_meta(u.code, u.reloc_offs, ds), ds.insts.len);
+        if !m.ok || n < 2 { u } else {
+            (fok, kp0) = (!m.esc && m.hf, fill_ints(n, 1));
+            cfg = x64_mach_build_cfg(ds.insts, m.hr, m.it, m.bt);
+            (lo, ok_lv) = sib_solve_live(cfg, ds.insts, kp0, m.hr, fok);
+            if !ok_lv { u } else {
+                res = loop b {
+                    initial .ins = ds.insts;
+                    initial .kp = kp0;
+                    initial .chg = 0;
+                    while b < cfg.nb;
+                    (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+                    (ag, _) = sib_blk_la(cfg, ins, kp, m.hr, lo, b, fok);
+                    bk = loop {
+                        initial k = bs;
+                        initial .ca = ins;
+                        initial .cp = kp;
+                        initial .cc = chg;
+                        while k + 1 < be;
+                        unp = gi(cp, k, 0) != 0
+                            && gi(cp, k + 1, 0) != 0
+                            && gi(m.hr, k, 0) == 0
+                            && gi(m.hr, k + 1, 0) == 0;
+                        (hit, ni) = if unp then try_lea_zero_pair(
+                            ca[k],
+                            ca[k + 1],
+                            gi(ag, k + 1 - bs, 65535),
+                        ) else (false, ca[k + 1]);
+                        (ca', cp', cc', k') = if hit then (
+                            ca.set(k + 1, ni),
+                            si(cp, k, 0),
+                            cc + 1,
+                            k + 2,
+                        ) else (ca, cp, cc, k + 1);
+                    };
+                    (ins', kp', chg') = (bk.ca, bk.cp, bk.cc);
+                };
+                if res.chg == 0 { u } else {
+                    (nb, no, eok) = encode_stream_relaxed(
+                        u.code,
+                        res.ins,
+                        res.kp,
+                        ds.pcs,
+                        ds.next_pcs,
+                        m.hr,
+                        m.bt,
+                    );
+                    if !eok { u } else {
+                        nrel = for r in 0..<u.reloc_offs.len {
+                            fi = gi(m.ri, r, 0);
+                            gi(no, fi, 0) + (gi(u.reloc_offs, r, 0) - gi(ds.pcs, fi, 0))
+                        };
+                        accept_if_valid(u, u with { code = nb, reloc_offs = nrel })
+                    }
+                }
+            }
+        }
+    },
+};
+
+/// Runs the verified post-schedule / post-RA sub-C optimization chain directly on [u] (zero-spill loop
+/// induction/accumulator promotion, CFG reload/SIB/SSE loop opt, 3-addr LEA strength reduction, branchless
+/// CMOV/SETcc fusion, V11 ambitious peephole, hot/cold block out-of-lining, and unified verified post-RA
+/// peephole + compact `rel8` re-encoding). Skips `@cryptosafe` verbatim; every pass is `mop_verify`-gated.
+x64_subc_wire_post_unit_only(fn: IrFunc, u: UnitImage) -> UnitImage = if fn.cryptosafe
+    || u.cryptosafe
+    || u.code.len == 0 { u } else {
+    (p1, _) = x64_v11_promote_loop_spills(u);
+    u1 = accept_if_valid(u, p1);
+    u2 = accept_if_valid(u1, x64_loop_mach_opt(u1));
+    lr = x64_lea_strength_reduce_stream(u2.code, u2.reloc_offs, u2.host_features, false);
+    u3 = if lr.changed && lr.verified {
+        accept_if_valid(u2, u2 with { code = lr.code, reloc_offs = lr.reloc_offs })
+    } else { u2 };
+    (p4, _) = x64_v11_branchless_search_cmov_unit(u3);
+    u4 = accept_if_valid(u3, p4);
+    cr = x64_cmov_branchless_opt(u4.code, u4.reloc_offs, false);
+    u5 = if cr.changed { accept_if_valid(u4, u4 with { code = cr.code, reloc_offs = cr.relocs }) } else {
+        u4
+    };
+    (p6, _) = x64_v11_ambitious_peep_unit(u5);
+    u6 = accept_if_valid(u5, p6);
+    u7 = run_cold_mach_split(u6);
+    tco_blk = if has_tco_hazard(fn, u7.code) then 1 else 0;
+    cfg = subc_post_ra_cfg_default(u7.host_features) with { pending_post_drops = tco_blk };
+    pr = x64_subc_post_ra_opt_cfg(u7.code, u7.reloc_offs, cfg);
+    u8 = if pr.changed && pr.metrics.verified_ok && !pr.metrics.rolled_back {
+        accept_if_valid(u7, u7 with { code = pr.code, reloc_offs = pr.reloc_offs })
+    } else { u7 };
+    run_lea_chain_and_zero_fold(u8)
+};
+
+/// Live `pipeline.zed` post-schedule hook: runs all verified post-RA sub-C optimizations (preserving
+/// `@cryptosafe` and Tier-3 `sret`/arena invariants) and finishes with Tier-3 lowering + loop alignment.
+x64_subc_wire_post_unit(fn: IrFunc, u: UnitImage, align_bytes: int) -> UnitImage
+    | #invalidIr = if fn.cryptosafe || u.cryptosafe || x64_subc_has_tier3_ir(fn, 0, []) {
+    x64_subc_post_unit(fn, u, align_bytes)
+} else {
+    u_opt = x64_subc_wire_post_unit_only(fn, u);
+    x64_subc_post_unit(fn, u_opt, align_bytes)
+};
