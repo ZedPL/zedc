@@ -1,0 +1,466 @@
+//! Pure-Zed (`PortCaps = []`) strict zero-leak POSIX `join(1)` sorted relational text merge engine supporting
+//! inner join, left/right/full outer joins (`-a 1`/`-a 2`), anti-joins (`-v 1`/`-v 2`), custom join fields
+//! (`-1`/`-2`/`-j`), single-char UTF-8 delimiter (`-t`), empty filler (`-e`), explicit & auto output
+//! formatters (`-o LIST`, `-o auto`), `--header`, `-i`, and `--check-order`.
+
+PortCaps = [];
+
+import coreutils.join_merge_sorted_helpers.{
+    ParsedRecord,
+    PreparedStream,
+    SpecItem,
+    parse_one_record,
+    prepare_stream,
+    run_end_index,
+    build_auto_spec,
+    compare_join_keys,
+    format_joined_row,
+    format_unpaired_row,
+    parse_out_spec_raw,
+    parse_pos_decimal,
+    slice_bytes_utf8,
+    split_fields_posix,
+    split_text_records,
+};
+
+/// Typed fail-closed error atom returned by `coreutils.join_merge_sorted`.
+type JoinMergeErr = #invalidField | #invalidDelimiter | #invalidOutputSpec | #unsortedInput | #invalidOption;
+
+/// Output column selector for POSIX `-o` (`file_num == 0` is join key `0`; `1`/`2` is 1-based field).
+struct JoinFieldSpec { file_num: int = 0, field_idx: int = 0 }
+
+/// Configuration for POSIX `join(1)` sorted relational merge.
+struct JoinMergeConfig {
+    field1: int = 1,
+    field2: int = 1,
+    delimiter: Utf8String = "",
+    empty_filler: Utf8String = "",
+    output_spec: [JoinFieldSpec] = [],
+    auto_format: bool = false,
+    emit_paired: bool = true,
+    emit_unpaired1: bool = false,
+    emit_unpaired2: bool = false,
+    ignore_case: bool = false,
+    check_order: bool = false,
+    has_header: bool = false,
+}
+
+/// Summary counters produced alongside merged output lines.
+struct JoinMergeStats {
+    matched_pairs: int = 0,
+    unpaired1: int = 0,
+    unpaired2: int = 0,
+    emitted_lines: int = 0,
+    left_records: int = 0,
+    right_records: int = 0,
+}
+
+/// Output of [join_merge_lines] and [join_merge_text]: merged lines plus pairing statistics.
+struct JoinMergeResult { lines: [Utf8String], stats: JoinMergeStats }
+
+/// Immutable merge parameters bundled for compact helper calls.
+local struct MergeEnv { cfg: JoinMergeConfig, sep: Utf8String, spec: [SpecItem] }
+
+/// Mutable two-pointer merge cursor and emission accumulators.
+local struct MergeCursor {
+    li: int = 0,
+    ri: int = 0,
+    matched: int = 0,
+    u1: int = 0,
+    u2: int = 0,
+    lines: [Utf8String] = [],
+}
+
+/// Returns the default POSIX `join` configuration (inner join on field 1, blank-delimited).
+default_join_config() -> JoinMergeConfig = JoinMergeConfig();
+
+/// Parses a POSIX `-o` format string (`"0,1.2,2.3"` or blank-separated); rejects `"auto"` here.
+parse_output_format(spec: Utf8String) -> [JoinFieldSpec] | JoinMergeErr {
+    raw = parse_out_spec_raw(spec);
+    if !raw.ok || raw.is_auto { #invalidOutputSpec } else {
+        n = raw.items.len();
+        loop i {
+            initial .out: [JoinFieldSpec] = [];
+            while i < n;
+            it = match raw.items.get(i) { #outOfBounds -> SpecItem(), x -> x };
+            out*.push(JoinFieldSpec(file_num: it.file_num, field_idx: it.field_idx));
+        }.out
+    }
+}
+
+/// Validates [cfg] fields, delimiter length, and `-o` selectors, returning `true` or a typed error.
+validate_join_config(cfg: JoinMergeConfig) -> bool | JoinMergeErr {
+    if cfg.field1 < 1 || cfg.field2 < 1 { #invalidField } else if cfg.delimiter.len() > 1 {
+        #invalidDelimiter
+    } else {
+        n = cfg.output_spec.len();
+        ok = loop i {
+            initial .valid = true;
+            while i < n && valid;
+            it = match cfg.output_spec.get(i) {
+                #outOfBounds -> JoinFieldSpec(file_num: -1, field_idx: 0),
+                x -> x,
+            };
+            is_zero = it.file_num == 0 && it.field_idx == 0;
+            is_col = (it.file_num == 1 || it.file_num == 2) && it.field_idx >= 1;
+            valid' = is_zero || is_col;
+        }.valid;
+        if ok { true } else { #invalidOutputSpec }
+    }
+}
+
+/// Parses a 1-based positive integer argument, returning `-1` on invalid syntax or overflow.
+local parse_pos_arg(s: Utf8String) -> int = parse_pos_decimal(s, 0, s.byte_len());
+
+/// Parses a file selector (`"1"` or `"2"`), returning `-1` otherwise.
+local parse_side_arg(s: Utf8String) -> int = if s == "1" { 1 } else if s == "2" { 2 } else { -1 };
+
+/// Appends [extra] output field selectors onto [base].
+local append_specs(base: [JoinFieldSpec], extra: [SpecItem]) -> [JoinFieldSpec] {
+    n = extra.len();
+    loop i {
+        initial .out = base;
+        while i < n;
+        it = match extra.get(i) { #outOfBounds -> SpecItem(), x -> x };
+        out*.push(JoinFieldSpec(file_num: it.file_num, field_idx: it.field_idx));
+    }.out
+}
+
+/// Mutable state for [parse_join_args].
+local struct ArgState {
+    idx: int = 0,
+    cfg: JoinMergeConfig = JoinMergeConfig(),
+    has_err: bool = false,
+    err: JoinMergeErr = #invalidOption,
+}
+
+/// Applies a single option flag + argument value to [cfg].
+local apply_flag_val(cfg: JoinMergeConfig, flag: Utf8String, val: Utf8String) -> JoinMergeConfig
+    | JoinMergeErr {
+    if flag == "-1" {
+        f = parse_pos_arg(val);
+        if f < 1 { #invalidField } else { cfg with { field1 = f } }
+    } else if flag == "-2" {
+        f = parse_pos_arg(val);
+        if f < 1 { #invalidField } else { cfg with { field2 = f } }
+    } else if flag == "-j" {
+        f = parse_pos_arg(val);
+        if f < 1 { #invalidField } else { cfg with { field1 = f, field2 = f } }
+    } else if flag == "-a" {
+        s = parse_side_arg(val);
+        if s == 1 { cfg with { emit_unpaired1 = true } } else if s == 2 {
+            cfg with { emit_unpaired2 = true }
+        } else { #invalidField }
+    } else if flag == "-v" {
+        s = parse_side_arg(val);
+        if s == 1 { cfg with { emit_paired = false, emit_unpaired1 = true } } else if s == 2 {
+            cfg with { emit_paired = false, emit_unpaired2 = true }
+        } else { #invalidField }
+    } else if flag == "-t" {
+        if val.len() > 1 { #invalidDelimiter } else { cfg with { delimiter = val } }
+    } else if flag == "-e" { cfg with { empty_filler = val } } else if flag == "-o" {
+        raw = parse_out_spec_raw(val);
+        if !raw.ok { #invalidOutputSpec } else if raw.is_auto {
+            cfg with { auto_format = true, output_spec = [] }
+        } else { cfg with { auto_format = false, output_spec = append_specs(cfg.output_spec, raw.items) } }
+    } else { #invalidOption }
+}
+
+/// Checks if 2-byte prefix [pfx] is a short option taking a value (`-1`, `-2`, `-j`, `-a`, `-v`, `-t`, `-e`,
+/// `-o`).
+local is_val_short(pfx: Utf8String) -> bool = pfx == "-1"
+    || pfx == "-2"
+    || pfx == "-j"
+    || pfx == "-a"
+    || pfx == "-v"
+    || pfx == "-t"
+    || pfx == "-e"
+    || pfx == "-o";
+
+/// Parses POSIX `join` CLI option tokens (e.g. `["-t", ",", "-a", "1", "-o", "0,1.2,2.2", "-e", "NA"]`).
+parse_join_args(args: [Utf8String]) -> JoinMergeConfig | JoinMergeErr {
+    n = args.len();
+    st = loop {
+        initial .s = ArgState();
+        while s.idx < n && !s.has_err;
+        tok = match args.get(s.idx) { #outOfBounds -> "", x -> x };
+        s' = if tok == "-i" || tok == "--ignore-case" {
+            s with { idx = s.idx + 1, cfg = s.cfg with { ignore_case = true } }
+        } else if tok == "--header" {
+            s with { idx = s.idx + 1, cfg = s.cfg with { has_header = true } }
+        } else if tok == "--check-order" {
+            s with { idx = s.idx + 1, cfg = s.cfg with { check_order = true } }
+        } else if tok == "--nocheck-order" {
+            s with { idx = s.idx + 1, cfg = s.cfg with { check_order = false } }
+        } else if tok.byte_len() >= 2 && is_val_short(slice_bytes_utf8(tok, 0, 2)) {
+            pfx = slice_bytes_utf8(tok, 0, 2);
+            attached = tok.byte_len() > 2;
+            if !attached && s.idx + 1 >= n { s with { has_err = true, err = #invalidOption } } else {
+                val = if attached { slice_bytes_utf8(tok, 2, tok.byte_len()) } else {
+                    match args.get(s.idx + 1) { #outOfBounds -> "", x -> x }
+                };
+                step = if attached { 1 } else { 2 };
+                match apply_flag_val(s.cfg, pfx, val) {
+                    (nc is JoinMergeConfig) -> s with { idx = s.idx + step, cfg = nc },
+                    e -> s with { has_err = true, err = e },
+                }
+            }
+        } else { s with { has_err = true, err = #invalidOption } };
+    }.s;
+    if st.has_err { st.err } else { st.cfg }
+}
+
+/// Converts public [JoinFieldSpec] list into helper [SpecItem] list.
+local to_spec_items(spec: [JoinFieldSpec]) -> [SpecItem] {
+    n = spec.len();
+    loop i {
+        initial .out: [SpecItem] = [];
+        while i < n;
+        it = match spec.get(i) { #outOfBounds -> JoinFieldSpec(), x -> x };
+        out*.push(SpecItem(file_num: it.file_num, field_idx: it.field_idx));
+    }.out
+}
+
+/// Emits the Cartesian product of left `[l0, l1)` and right `[r0, r1)` matching key runs.
+local emit_cartesian_run(
+    env: MergeEnv,
+    lrecs: [ParsedRecord],
+    rrecs: [ParsedRecord],
+    l0: int,
+    l1: int,
+    r0: int,
+    r1: int,
+    lines_in: [Utf8String],
+) -> [Utf8String] {
+    if !env.cfg.emit_paired { lines_in } else {
+        loop {
+            initial .a = l0;
+            initial .out = lines_in;
+            while a < l1;
+            lr = match lrecs.get(a) { #outOfBounds -> ParsedRecord(key: "", fields: []), r -> r };
+            out' = loop {
+                initial .b = r0;
+                initial .acc = out;
+                while b < r1;
+                rr = match rrecs.get(b) { #outOfBounds -> ParsedRecord(key: "", fields: []), r -> r };
+                row = format_joined_row(
+                    lr.key,
+                    lr.fields,
+                    rr.fields,
+                    env.cfg.field1,
+                    env.cfg.field2,
+                    env.sep,
+                    env.cfg.empty_filler,
+                    env.spec,
+                );
+                acc*.push(row);
+                b' = b + 1;
+            }.acc;
+            a' = a + 1;
+        }.out
+    }
+}
+
+/// Executes one step of the sorted two-pointer relational merge.
+local merge_step(
+    env: MergeEnv,
+    lrecs: [ParsedRecord],
+    rrecs: [ParsedRecord],
+    cur: MergeCursor,
+) -> MergeCursor {
+    ln = lrecs.len();
+    rn = rrecs.len();
+    take_left = cur.li < ln
+        && (cur.ri >= rn
+            || compare_join_keys(
+                match lrecs.get(cur.li) { #outOfBounds -> "", r -> r.key },
+                match rrecs.get(cur.ri) { #outOfBounds -> "", r -> r.key },
+                env.cfg.ignore_case,
+            )
+                < 0);
+    if take_left {
+        lr = match lrecs.get(cur.li) { #outOfBounds -> ParsedRecord(key: "", fields: []), r -> r };
+        next_lines = if env.cfg.emit_unpaired1 {
+            row = format_unpaired_row(
+                1,
+                lr.key,
+                lr.fields,
+                env.cfg.field1,
+                env.sep,
+                env.cfg.empty_filler,
+                env.spec,
+            );
+            o = cur.lines;
+            o*.push(row);
+            o
+        } else { cur.lines };
+        cur with { li = cur.li + 1, u1 = cur.u1 + 1, lines = next_lines }
+    } else {
+        take_right = cur.ri < rn
+            && (cur.li >= ln
+                || compare_join_keys(
+                    match lrecs.get(cur.li) { #outOfBounds -> "", r -> r.key },
+                    match rrecs.get(cur.ri) { #outOfBounds -> "", r -> r.key },
+                    env.cfg.ignore_case,
+                )
+                    > 0);
+        if take_right {
+            rr = match rrecs.get(cur.ri) { #outOfBounds -> ParsedRecord(key: "", fields: []), r -> r };
+            next_lines = if env.cfg.emit_unpaired2 {
+                row = format_unpaired_row(
+                    2,
+                    rr.key,
+                    rr.fields,
+                    env.cfg.field2,
+                    env.sep,
+                    env.cfg.empty_filler,
+                    env.spec,
+                );
+                o = cur.lines;
+                o*.push(row);
+                o
+            } else { cur.lines };
+            cur with { ri = cur.ri + 1, u2 = cur.u2 + 1, lines = next_lines }
+        } else {
+            key = match lrecs.get(cur.li) { #outOfBounds -> "", r -> r.key };
+            l1 = run_end_index(lrecs, cur.li, key, env.cfg.ignore_case);
+            r1 = run_end_index(rrecs, cur.ri, key, env.cfg.ignore_case);
+            pairs = (l1 - cur.li) * (r1 - cur.ri);
+            next_lines = emit_cartesian_run(env, lrecs, rrecs, cur.li, l1, cur.ri, r1, cur.lines);
+            cur with { li = l1, ri = r1, matched = cur.matched + pairs, lines = next_lines }
+        }
+    }
+}
+
+/// Computes effective `-o` spec (explicit or `-o auto` inferred from first line of each stream).
+local resolve_spec(cfg: JoinMergeConfig, left: [Utf8String], right: [Utf8String]) -> [SpecItem] {
+    if cfg.auto_format {
+        n1 = if left.len() > 0 {
+            split_fields_posix(match left.get(0) { #outOfBounds -> "", s -> s }, cfg.delimiter).len()
+        } else { 0 };
+        n2 = if right.len() > 0 {
+            split_fields_posix(match right.get(0) { #outOfBounds -> "", s -> s }, cfg.delimiter).len()
+        } else { 0 };
+        build_auto_spec(n1, n2, cfg.field1, cfg.field2)
+    } else { to_spec_items(cfg.output_spec) }
+}
+
+/// Formats the optional `--header` line from the first line of [left] and [right].
+local build_header_lines(env: MergeEnv, left: [Utf8String], right: [Utf8String]) -> [Utf8String] {
+    hl = left.len() > 0;
+    hr = right.len() > 0;
+    if !env.cfg.has_header || !hl && !hr { [] } else if hl && hr {
+        lr = parse_one_record(
+            match left.get(0) { #outOfBounds -> "", s -> s },
+            env.cfg.delimiter,
+            env.cfg.field1,
+        );
+        rr = parse_one_record(
+            match right.get(0) { #outOfBounds -> "", s -> s },
+            env.cfg.delimiter,
+            env.cfg.field2,
+        );
+        [
+            format_joined_row(
+                lr.key,
+                lr.fields,
+                rr.fields,
+                env.cfg.field1,
+                env.cfg.field2,
+                env.sep,
+                env.cfg.empty_filler,
+                env.spec,
+            ),
+        ]
+    } else if hl {
+        lr = parse_one_record(
+            match left.get(0) { #outOfBounds -> "", s -> s },
+            env.cfg.delimiter,
+            env.cfg.field1,
+        );
+        [format_unpaired_row(1, lr.key, lr.fields, env.cfg.field1, env.sep, env.cfg.empty_filler, env.spec)]
+    } else {
+        rr = parse_one_record(
+            match right.get(0) { #outOfBounds -> "", s -> s },
+            env.cfg.delimiter,
+            env.cfg.field2,
+        );
+        [format_unpaired_row(2, rr.key, rr.fields, env.cfg.field2, env.sep, env.cfg.empty_filler, env.spec)]
+    }
+}
+
+/// Performs a POSIX `join(1)` sorted relational merge over [left_lines] and [right_lines].
+join_merge_lines(left_lines: [Utf8String], right_lines: [Utf8String], cfg: JoinMergeConfig) -> JoinMergeResult
+    | JoinMergeErr {
+    match validate_join_config(cfg) {
+        (ok is bool) -> {
+            skip_l = if cfg.has_header && left_lines.len() > 0 { 1 } else { 0 };
+            skip_r = if cfg.has_header && right_lines.len() > 0 { 1 } else { 0 };
+            pl = prepare_stream(
+                left_lines,
+                skip_l,
+                cfg.delimiter,
+                cfg.field1,
+                cfg.ignore_case,
+                cfg.check_order,
+            );
+            if !pl.ok { #unsortedInput } else {
+                pr = prepare_stream(
+                    right_lines,
+                    skip_r,
+                    cfg.delimiter,
+                    cfg.field2,
+                    cfg.ignore_case,
+                    cfg.check_order,
+                );
+                if !pr.ok { #unsortedInput } else {
+                    sep = if cfg.delimiter.byte_len() == 0 { " " } else { cfg.delimiter };
+                    env = MergeEnv(cfg:, sep:, spec: resolve_spec(cfg, left_lines, right_lines));
+                    hdr = build_header_lines(env, left_lines, right_lines);
+                    ln = pl.recs.len();
+                    rn = pr.recs.len();
+                    fin = loop {
+                        initial .c = MergeCursor(lines: hdr);
+                        while c.li < ln || c.ri < rn;
+                        c' = merge_step(env, pl.recs, pr.recs, c);
+                    }.c;
+                    stats = JoinMergeStats(
+                        matched_pairs: fin.matched,
+                        unpaired1: fin.u1,
+                        unpaired2: fin.u2,
+                        emitted_lines: fin.lines.len(),
+                        left_records: ln,
+                        right_records: rn,
+                    );
+                    JoinMergeResult(lines: fin.lines, stats:)
+                }
+            }
+        },
+        e -> e,
+    }
+}
+
+/// Formats [lines] into a POSIX newline-terminated string (`""` when empty).
+format_join_output(lines: [Utf8String]) -> Utf8String {
+    n = lines.len();
+    loop i {
+        initial .out = "";
+        while i < n;
+        ln = match lines.get(i) { #outOfBounds -> "", s -> s };
+        out' = out ++ ln ++ "\n";
+    }.out
+}
+
+/// Performs a POSIX `join(1)` sorted merge on multi-line text inputs [left_text] and [right_text].
+join_merge_text(left_text: Utf8String, right_text: Utf8String, cfg: JoinMergeConfig) -> JoinMergeResult
+    | JoinMergeErr = join_merge_lines(split_text_records(left_text), split_text_records(right_text), cfg);
+
+/// Parses POSIX CLI option tokens [args] and runs [join_merge_text], returning formatted output text.
+join_merge_with_args(left_text: Utf8String, right_text: Utf8String, args: [Utf8String]) -> Utf8String
+    | JoinMergeErr = match parse_join_args(args) {
+    (cfg is JoinMergeConfig) -> match join_merge_text(left_text, right_text, cfg) {
+        (res is JoinMergeResult) -> format_join_output(res.lines),
+        e -> e,
+    },
+    e -> e,
+};
