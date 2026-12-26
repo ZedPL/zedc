@@ -1,0 +1,485 @@
+//! Fast `O(1)` symbol, canonical struct, field, method, lexical scope, single-pass declaration prescan, and
+//! intrusive flat IR index helpers (`PortCaps = []`) for `zed/selfhost/stage1_driver/check*.zed`.
+//!
+//! Pure module (`PortCaps = []`, zero module-level heap map literals). Preserves 100% exact lookup
+//! precedence, first-match ordering, nested local shadowing, and fail-closed rejection semantics while
+//! eliminating `O(N)` and `O(N^2)` linear scans across large modules and IR functions.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR, IrFunc};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.ids.{DeclId};
+import stage1_driver.const_eval.{unwrap_decl_annots};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_union_merge};
+import stage1_driver.types.{FnSig, ModuleEnv, StructLayout};
+
+/// `O(1)` canonical struct-name index complementing `EnvAccum.struct_by_name` for cross-module struct types.
+struct FastSymIndex { struct_by_canon: Map(Utf8String, int), struct_count: int }
+
+/// Single-pass unwrapped declaration table and canonical name maps built once per compilation unit in `O(D)`.
+struct UnitDeclPrescan {
+    inner_ids: [DeclId],
+    cs_flags: [int],
+    alias_ids: [DeclId],
+    struct_ids: [DeclId],
+    struct_canon: Map(Utf8String, Utf8String),
+    alias_canon: Map(Utf8String, Utf8String),
+}
+
+/// `O(1)` lexically scoped local-binding table with an undo trail guaranteeing sound nested shadowing.
+struct FastLocalScope {
+    active: Map(Utf8String, S1Type),
+    trail: [(Utf8String, int, S1Type)],
+    frame_marks: [int],
+}
+
+/// `O(1)` head-pointer intrusive linked-list index from vreg `v` to all `phi_dsts[k] == v` in ascending `k`.
+struct IrPhiIdx { head: [int], next: [int] }
+
+/// `O(1)` head-pointer intrusive linked-list index from target block `b` to all `IR[#jmp]` insts to `b`.
+struct IrJmpIdx { head: [int], insts: [int], next: [int] }
+
+/// `O(1)` head-pointer intrusive linked-list index from base vreg `v` to all `IR[#store_i64]` insts on `v`.
+struct IrStoreBaseIdx { head: [int], insts: [int], next: [int] }
+
+/// `O(1)` head-pointer bucket indices partitioning `DomGuard`s by `(kind, key_vreg)` for
+/// `v4_eval_dom_bounds`.
+struct IrGuardIdx { ge0_head: [int], lt_head: [int], hl_head: [int], next: [int] }
+
+/// Constructs an empty [FastSymIndex].
+fast_sym_index_empty() -> FastSymIndex = FastSymIndex(struct_by_canon: Map(), struct_count: 0);
+
+/// Incrementally indexes newly appended structs `[idx.struct_count ..< structs.len]` by canonical name,
+/// preserving exact first-match precedence in `O(delta)` time (`O(1)` when already synced).
+fast_sym_index_sync(idx: FastSymIndex, structs: [StructLayout]) -> FastSymIndex = if idx.struct_count
+    == structs.len { idx } else {
+    start = if idx.struct_count >= 0 && idx.struct_count < structs.len then idx.struct_count else 0;
+    base_m = if start == 0 then Map() else idx.struct_by_canon;
+    m2 = loop {
+        initial .m = base_m;
+        initial i = start;
+        while i < structs.len;
+        nm = structs[i].name;
+        if !m.contains(nm) {
+            m' = m.set(nm, i);
+        };
+        i' = i + 1;
+    }.m;
+    FastSymIndex(struct_by_canon: m2, struct_count: structs.len)
+};
+
+/// Builds a [FastSymIndex] over all canonical struct names in [structs] in one `O(S)` pass.
+fast_sym_index_from_structs(structs: [StructLayout]) -> FastSymIndex = fast_sym_index_sync(
+    fast_sym_index_empty(),
+    structs,
+);
+
+/// Builds a [FastSymIndex] from a finalized [ModuleEnv] in one `O(S)` pass.
+fast_sym_index_from_module_env(env: ModuleEnv) -> FastSymIndex = fast_sym_index_from_structs(env.structs);
+
+/// Resolves struct index for [sn] in `O(1)` via [struct_by_name] then [idx.struct_by_canon], returning
+/// `(sidx, probes)` with an exact tail fallback if [structs] grew after [idx] was built.
+fast_lookup_struct_idx_counted(
+    struct_by_name: Map(Utf8String, int),
+    structs: [StructLayout],
+    idx: FastSymIndex,
+    sn: Utf8String,
+) -> (int, int) = match struct_by_name.get(sn) {
+    #notFound -> match idx.struct_by_canon.get(sn) {
+        #notFound -> if idx.struct_count >= structs.len { (-1, 2) } else {
+            res = loop {
+                initial i = if idx.struct_count >= 0 then idx.struct_count else 0;
+                initial .hit = -1;
+                initial .ops = 2;
+                while i < structs.len && hit < 0;
+                ops' = ops + 1;
+                if structs[i].name == sn {
+                    hit' = i;
+                };
+                i' = i + 1;
+            };
+            (res.hit, res.ops)
+        },
+        ci -> (ci, 2),
+    },
+    si_hit -> (si_hit, 1),
+};
+
+/// Resolves struct index for [sn] in `O(1)` amortized time with exact parity against linear struct scans.
+fast_lookup_struct_idx(
+    struct_by_name: Map(Utf8String, int),
+    structs: [StructLayout],
+    idx: FastSymIndex,
+    sn: Utf8String,
+) -> int {
+    (hit, _) = fast_lookup_struct_idx_counted(struct_by_name, structs, idx, sn);
+    hit
+}
+
+/// Resolves field [fnm] on [rty] in `O(1)` for structs and built-in containers, preserving exact `#record`
+/// semantics.
+fast_lookup_field_ty(
+    aliases: Map(Utf8String, S1Type),
+    struct_by_name: Map(Utf8String, int),
+    structs: [StructLayout],
+    idx: FastSymIndex,
+    rty: S1Type,
+    fnm: Utf8String,
+) -> S1Type = match s1_expand_alias(aliases, rty) {
+    #struct(sn) -> {
+        sidx = fast_lookup_struct_idx(struct_by_name, structs, idx, sn);
+        if sidx >= 0 && sidx < structs.len {
+            sl = structs[sidx];
+            match sl.field_index.get(fnm) {
+                #notFound -> #any,
+                p -> if p >= 0 && p < sl.field_types.len then sl.field_types[p] else #any,
+            }
+        } else { #any }
+    },
+    #record(fns, ftys) -> loop k {
+        initial .found: S1Type = #any;
+        while k < fns.len && found is #any;
+        if fns[k] == fnm && k < ftys.len {
+            found' = ftys[k];
+        };
+    }.found,
+    #str -> match fnm { ("byte_len" | "len" | "char_len") -> #int, "is_empty" -> #bool, _ -> #any },
+    (#array(_) | #bytes | #map(_, _) | #set(_)) -> match fnm {
+        "len" -> #int,
+        "is_empty" -> #bool,
+        _ -> #any,
+    },
+    _ -> #any,
+};
+
+/// Resolves identifier [nm] in `O(1)` using single-probe lookups (`loc` shadows module constants).
+fast_lookup_name_ty(
+    loc: Map(Utf8String, S1Type),
+    consts: Map(Utf8String, int),
+    str_consts: Map(Utf8String, Utf8String),
+    f64_consts: Map(Utf8String, Utf8String),
+    const_fns: Map(Utf8String, int),
+    fns: [FnSig],
+    nm: Utf8String,
+) -> S1Type = match loc.get(nm) {
+    #notFound -> if consts.contains(nm) { #int } else if str_consts.contains(nm) {
+        #str
+    } else if f64_consts.contains(nm) { #f64 } else {
+        match const_fns.get(nm) {
+            #notFound -> #any,
+            fi -> if fi >= 0 && fi < fns.len then fns[fi].ret_type else #any,
+        }
+    },
+    lty -> lty,
+};
+
+/// Resolves direct callee [nm] return type in `O(1)` with single-probe map lookups and zero heap concat.
+fast_lookup_callee_ty(
+    struct_canon: Map(Utf8String, Utf8String),
+    fn_by_name: Map(Utf8String, int),
+    fns: [FnSig],
+    foreigns: Map(Utf8String, FnSig),
+    nm: Utf8String,
+) -> S1Type = match struct_canon.get(nm) {
+    #notFound -> match fn_by_name.get(nm) {
+        #notFound -> match foreigns.get(nm) {
+            #notFound -> match nm {
+                ("bitAnd" | "bitOr" | "bitXor" | "shl" | "shr") -> #int,
+                "f64" -> #f64,
+                "bool" -> #bool,
+                "int_to_dec" -> #str,
+                _ -> #any,
+            },
+            fsig -> fsig.ret_type,
+        },
+        fi -> if fi >= 0 && fi < fns.len then fns[fi].ret_type else #any,
+    },
+    sc -> #struct(sc),
+};
+
+/// Returns `true` iff method [m] preserves its receiver's container type during return-type peeling.
+fast_method_is_recv_preserving(m: Utf8String) -> bool = match m {
+    ("slice" | "push" | "reverse" | "sort" | "sortBy" | "take" | "drop") -> true,
+    ("where" | "set" | "remove" | "insert") -> true,
+    _ -> false,
+};
+
+/// Returns receiver-independent built-in method return type in `O(1)` without evaluating the receiver.
+fast_method_fixed_ret_ty(mnm: Utf8String) -> S1Type | #none = match mnm {
+    ("len" | "byte_len" | "char_len") -> #int,
+    ("contains" | "starts_with" | "ends_with" | "is_empty") -> #bool,
+    _ -> #none,
+};
+
+/// Resolves receiver-dependent built-in or user struct method return type in `O(1)` with zero string concat.
+fast_method_recv_ret_ty(
+    methods: Map(Utf8String, int),
+    fns: [FnSig],
+    rty: S1Type,
+    mnm: Utf8String,
+) -> S1Type = match rty {
+    #str -> match mnm {
+        "byte_at" -> s1_union_merge(#int, #atom("outOfBounds")),
+        "bytes" -> #bytes,
+        "concat" -> #str,
+        "slice" -> s1_union_merge(#str, #atom("outOfBounds")),
+        _ -> #any,
+    },
+    #array(et) -> if mnm == "concat" && et is #str then #str else #any,
+    #map(_, vt) -> if mnm == "get" && !(vt is #any) then s1_union_merge(vt, #atom("notFound")) else #any,
+    #struct(sn) -> if mnm == "get" { #any } else {
+        match methods.get(sn ++ "." ++ mnm) {
+            #notFound -> #any,
+            mi -> if mi >= 0 && mi < fns.len then fns[mi].ret_type else #any,
+        }
+    },
+    _ -> #any,
+};
+
+/// Resolves `(fn_idx, probes)` for function [nm] in [env] in `O(1)` (`-1` if unknown).
+fast_env_lookup_fn_counted(env: ModuleEnv, nm: Utf8String) -> (int, int) = match env.fn_by_name.get(nm) {
+    #notFound -> (-1, 1),
+    fi -> (fi, 1),
+};
+
+/// Resolves `(method_idx, probes)` for `canon.method` key [mkey] in [env] in `O(1)` (`-1` if absent).
+fast_env_lookup_method_counted(env: ModuleEnv, mkey: Utf8String) -> (int, int) = match env.methods.get(mkey) {
+    #notFound -> (-1, 1),
+    mi -> (mi, 1),
+};
+
+/// Resolves `(field_pos, field_ty, probes)` for field [fnm] on struct [sn] in [env] in `O(1)`.
+fast_env_lookup_field_counted(env: ModuleEnv, idx: FastSymIndex, sn: Utf8String, fnm: Utf8String) -> (
+    int,
+    S1Type,
+    int,
+) {
+    (sidx, p0) = fast_lookup_struct_idx_counted(env.struct_by_name, env.structs, idx, sn);
+    if sidx < 0 || sidx >= env.structs.len { (-1, #any, p0) } else {
+        sl = env.structs[sidx];
+        match sl.field_index.get(fnm) {
+            #notFound -> (-1, #any, p0 + 1),
+            fp -> (fp, if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #any, p0 + 1),
+        }
+    }
+}
+
+/// Resolves `(alias_ty, probes)` for enum/type-alias [nm] in [env] in `O(1)` (`#notFound` if unknown).
+fast_env_lookup_alias_counted(env: ModuleEnv, nm: Utf8String) -> (
+    S1Type | #notFound,
+    int,
+) = match env.alias_canon.get(nm) {
+    #notFound -> match env.aliases.get(nm) { #notFound -> (#notFound, 2), ty -> (ty, 2) },
+    cn -> match env.aliases.get(cn) { #notFound -> (#notFound, 2), ty -> (ty, 2) },
+};
+
+/// Constructs a [FastLocalScope] initialized with outer parameter bindings [init_bindings].
+fast_scope_new(init_bindings: Map(Utf8String, S1Type)) -> FastLocalScope = FastLocalScope(
+    active: init_bindings,
+    trail: [],
+    frame_marks: [],
+);
+
+/// Opens a nested lexical block frame in `O(1)` without copying the active binding map.
+fast_scope_push(sc: FastLocalScope) -> FastLocalScope = sc with {
+    frame_marks = sc.frame_marks.push(sc.trail.len),
+};
+
+/// Returns the current nesting depth of open lexical frames in [sc].
+fast_scope_depth(sc: FastLocalScope) -> int = sc.frame_marks.len;
+
+/// Binds [nm] to [ty] in the current frame in `O(1)`, shadowing any outer binding and recording undo state.
+fast_scope_bind(sc: FastLocalScope, nm: Utf8String, ty: S1Type) -> FastLocalScope {
+    (had, prev) = match sc.active.get(nm) { #notFound -> (0, #any), p -> (1, p) };
+    sc with { active = sc.active.set(nm, ty), trail = sc.trail.push((nm, had, prev)) }
+}
+
+/// Looks up [nm] in [sc] in `O(1)` regardless of lexical nesting depth, always returning the innermost
+/// binding.
+fast_scope_lookup(sc: FastLocalScope, nm: Utf8String) -> S1Type | #notFound = sc.active.get(nm);
+
+/// Looks up [nm] in [sc] in `O(1)`, returning `(binding_or_notFound, probes)`.
+fast_scope_lookup_counted(sc: FastLocalScope, nm: Utf8String) -> (S1Type | #notFound, int) = (
+    sc.active.get(nm),
+    1,
+);
+
+/// Pops the innermost lexical frame of [sc], restoring every shadowed outer binding and removing frame
+/// locals.
+fast_scope_pop(sc: FastLocalScope) -> FastLocalScope = match sc.frame_marks.pop() {
+    #empty -> sc,
+    (marks2, mark) -> {
+        st = loop {
+            initial .act = sc.active;
+            initial .tr = sc.trail;
+            while tr.len > mark && tr.len > 0;
+            match tr.pop() {
+                #empty -> {},
+                (tr1, entry) -> {
+                    (nm, had, prev) = entry;
+                    act' = if had != 0 then act.set(nm, prev) else act.remove(nm);
+                    tr' = tr1;
+                },
+            };
+        };
+        FastLocalScope(active: st.act, trail: st.tr, frame_marks: marks2)
+    },
+};
+
+/// Formats the canonical globally unique name for type/struct [short_nm] inside module [unit_prefix].
+local prescan_canon_name(unit_prefix: Utf8String, short_nm: Utf8String) -> Utf8String = if unit_prefix
+    == "" then short_nm else unit_prefix ++ "::" ++ short_nm;
+
+/// Unwraps declaration annotations across [top_decls] once in `O(D)`, pre-collecting canonical struct/alias
+/// maps plus dense lists of `#typeAlias` and `#struct` handles so pass 1a/1b/2 avoid redundant full scans.
+prescan_unit_decls(
+    arena: AstArena,
+    it: StringInterner,
+    init_sc: Map(Utf8String, Utf8String),
+    init_ac: Map(Utf8String, Utf8String),
+    unit_prefix: Utf8String,
+    top_decls: [DeclId],
+) -> UnitDeclPrescan {
+    st = loop i {
+        initial .inners: [DeclId] = [];
+        initial .cs: [int] = [];
+        initial .aids: [DeclId] = [];
+        initial .sids: [DeclId] = [];
+        initial .sc = init_sc;
+        initial .ac = init_ac;
+        while i < top_decls.len;
+        (inner_id, is_cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
+        inners*.push(inner_id);
+        cs*.push(if is_cs then 1 else 0);
+        match arena_decl(arena, inner_id) {
+            #struct(sd) -> {
+                nm = interner_resolve_or_empty(it, sd.name);
+                cn = prescan_canon_name(unit_prefix, nm);
+                sids*.push(inner_id);
+                sc' = sc.set(nm, cn).set(cn, cn);
+                ac' = ac.remove(nm);
+            },
+            #typeAlias(ta) -> {
+                nm = interner_resolve_or_empty(it, ta.name);
+                cn = prescan_canon_name(unit_prefix, nm);
+                aids*.push(inner_id);
+                sc' = sc.remove(nm);
+                ac' = ac.set(nm, cn).set(cn, cn);
+            },
+            _ -> {},
+        };
+    };
+    UnitDeclPrescan(
+        inner_ids: st.inners,
+        cs_flags: st.cs,
+        alias_ids: st.aids,
+        struct_ids: st.sids,
+        struct_canon: st.sc,
+        alias_canon: st.ac,
+    )
+}
+
+/// Builds an `O(Ops + Phis)` intrusive index mapping each vreg to all `phi_dsts[k] == v` in ascending `k`.
+ir_build_phi_idx(irf: IrFunc) -> IrPhiIdx {
+    n_ops = irf.ops.len;
+    n_phi = irf.phi_dsts.len;
+    if n_phi == 0 || n_ops == 0 { IrPhiIdx(head: [], next: []) } else {
+        st = loop {
+            initial k = n_phi - 1;
+            initial .hd = fill_ints(n_ops, -1);
+            initial .nx = fill_ints(n_phi, -1);
+            while k >= 0;
+            d = gi(irf.phi_dsts, k, -1);
+            if d >= 0 && d < n_ops {
+                nx' = si(nx, k, gi(hd, d, -1));
+                hd' = si(hd, d, k);
+            };
+            k' = k - 1;
+        };
+        IrPhiIdx(head: st.hd, next: st.nx)
+    }
+}
+
+/// Builds an `O(Ops + Blocks)` intrusive index mapping each target block `b` to all `IR[#jmp]` insts to `b`.
+ir_build_jmp_idx(irf: IrFunc) -> IrJmpIdx {
+    nb = irf.num_blocks;
+    if nb <= 0 || irf.ops.len == 0 { IrJmpIdx(head: [], insts: [], next: []) } else {
+        st = loop {
+            initial j = irf.ops.len - 1;
+            initial .hd = fill_ints(nb, -1);
+            initial .ins: [int] = [];
+            initial .nx: [int] = [];
+            while j >= 0;
+            if gi(irf.ops, j, -1) == IR[#jmp] {
+                tgt = gi(irf.a0, j, -1);
+                if tgt >= 0 && tgt < nb {
+                    e = ins.len;
+                    ins*.push(j);
+                    nx*.push(gi(hd, tgt, -1));
+                    hd' = si(hd, tgt, e);
+                };
+            };
+            j' = j - 1;
+        };
+        IrJmpIdx(head: st.hd, insts: st.ins, next: st.nx)
+    }
+}
+
+/// Builds an `O(Ops)` intrusive index mapping each base vreg `v` to all `IR[#store_i64]` insts with
+/// `a0 == v`.
+ir_build_store_base_idx(irf: IrFunc) -> IrStoreBaseIdx {
+    n_ops = irf.ops.len;
+    if n_ops == 0 { IrStoreBaseIdx(head: [], insts: [], next: []) } else {
+        st = loop {
+            initial s = n_ops - 1;
+            initial .hd = fill_ints(n_ops, -1);
+            initial .ins: [int] = [];
+            initial .nx: [int] = [];
+            while s >= 0;
+            if gi(irf.ops, s, -1) == IR[#store_i64] {
+                bv = gi(irf.a0, s, -1);
+                if bv >= 0 && bv < n_ops {
+                    e = ins.len;
+                    ins*.push(s);
+                    nx*.push(gi(hd, bv, -1));
+                    hd' = si(hd, bv, e);
+                };
+            };
+            s' = s - 1;
+        };
+        IrStoreBaseIdx(head: st.hd, insts: st.ins, next: st.nx)
+    }
+}
+
+/// Builds `O(Ops + Guards)` intrusive indices for `DomGuard` kinds (`1`: `<`, `2`: `>= 0`, `3`: hoist-len).
+ir_build_guard_idx(n_ops: int, g_kinds: [int], g_keys: [int]) -> IrGuardIdx {
+    ng = g_kinds.len;
+    if ng == 0 || n_ops <= 0 { IrGuardIdx(ge0_head: [], lt_head: [], hl_head: [], next: []) } else {
+        st = loop {
+            initial k = ng - 1;
+            initial .ge0 = fill_ints(n_ops, -1);
+            initial .lt = fill_ints(n_ops, -1);
+            initial .hl = fill_ints(n_ops, -1);
+            initial .nx = fill_ints(ng, -1);
+            while k >= 0;
+            (kd, kv) = (gi(g_kinds, k, 0), gi(g_keys, k, -1));
+            if kv >= 0 && kv < n_ops {
+                if kd == 2 {
+                    nx' = si(nx, k, gi(ge0, kv, -1));
+                    ge0' = si(ge0, kv, k);
+                } else if kd == 1 {
+                    nx' = si(nx, k, gi(lt, kv, -1));
+                    lt' = si(lt, kv, k);
+                } else if kd == 3 {
+                    nx' = si(nx, k, gi(hl, kv, -1));
+                    hl' = si(hl, kv, k);
+                };
+            };
+            k' = k - 1;
+        };
+        IrGuardIdx(ge0_head: st.ge0, lt_head: st.lt, hl_head: st.hl, next: st.nx)
+    }
+}
