@@ -25,16 +25,27 @@ function normalizePositiveInt(value, fallback) {
 }
 
 function appendBoundedStderr(session, chunk, maxBytes, onStderr) {
-  const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || "");
-  if (text.length === 0) { return; }
-  let combined = session.stderrText + text;
+  const rawBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk || ""), "utf8");
+  if (rawBuf.length === 0) { return; }
+  const prev = Buffer.isBuffer(session.stderrBuf) ? session.stderrBuf : Buffer.alloc(0);
+  let combined = prev.length > 0 ? Buffer.concat([prev, rawBuf]) : rawBuf;
   if (combined.length > maxBytes) {
-    combined = combined.slice(combined.length - maxBytes);
+    let cut = combined.length - maxBytes;
+    while (cut < combined.length && (combined[cut] & 0xc0) === 0x80) { cut += 1; }
+    combined = Buffer.from(combined.subarray(cut));
   }
-  session.stderrText = combined;
+  session.stderrBuf = combined;
+  session.stderrText = combined.toString("utf8");
   if (typeof onStderr === "function") {
-    try { onStderr(text); } catch (_) {}
+    try { onStderr(rawBuf.toString("utf8")); } catch (_) {}
   }
+}
+
+function validateRpcMessage(msg) {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    throw new Error("Invalid JSON-RPC message: expected object");
+  }
+  return msg;
 }
 
 function attachStderrDiagnostics(err, stderrText) {
@@ -230,7 +241,7 @@ function parseFrames(buffer) {
     const bodyStart = sepIdx + sepLen;
     const bodyEnd = bodyStart + contentLen;
     if (bodyEnd > buffer.length) { break; }
-    messages.push(JSON.parse(buffer.subarray(bodyStart, bodyEnd).toString("utf8")));
+    messages.push(validateRpcMessage(JSON.parse(buffer.subarray(bodyStart, bodyEnd).toString("utf8"))));
     offset = bodyEnd;
   }
   return {
@@ -247,7 +258,7 @@ function parseJsonLines(text) {
     if (nl === -1) { break; }
     const line = text.slice(start, nl).trim();
     start = nl + 1;
-    if (line.length > 0) { messages.push(JSON.parse(line)); }
+    if (line.length > 0) { messages.push(validateRpcMessage(JSON.parse(line))); }
   }
   return { messages, remainder: text.slice(start) };
 }
@@ -302,10 +313,7 @@ class ZedLspClient {
   }
 
   getStderrDiagnostics() {
-    if (this._session && this._session.stderrText.length > 0) {
-      return this._session.stderrText;
-    }
-    return this._lastStderr;
+    return this._session ? this._session.stderrText : this._lastStderr;
   }
 
   onNotification(method, handler) {
@@ -329,6 +337,7 @@ class ZedLspClient {
       child,
       pending: new Map(),
       rxBuffer: Buffer.alloc(0),
+      stderrBuf: Buffer.alloc(0),
       stderrText: "",
       initialized: false,
       initPromise: null,
@@ -340,6 +349,7 @@ class ZedLspClient {
     this.proc = child;
     this._session = session;
     this._tearingDownSession = null;
+    this._lastStderr = "";
     this.initialized = false;
     this.initPromise = null;
 
@@ -399,7 +409,8 @@ class ZedLspClient {
 
   _onSessionData(session, chunk) {
     if (session.closed || this._session !== session) { return; }
-    session.rxBuffer = Buffer.concat([session.rxBuffer, chunk]);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk || ""), "utf8");
+    session.rxBuffer = Buffer.concat([session.rxBuffer, buf]);
     let parsed;
     try {
       parsed = parseFrames(session.rxBuffer);
@@ -408,7 +419,10 @@ class ZedLspClient {
       return;
     }
     session.rxBuffer = parsed.remainder;
-    for (const msg of parsed.messages) { this._dispatchMessage(msg, session.pending); }
+    for (const msg of parsed.messages) {
+      if (session.closed || this._session !== session) { break; }
+      this._dispatchMessage(msg, session.pending);
+    }
   }
 
   _onData(chunk) {
@@ -416,7 +430,8 @@ class ZedLspClient {
       this._onSessionData(this._session, chunk);
       return;
     }
-    this._fallbackRxBuffer = Buffer.concat([this._fallbackRxBuffer, chunk]);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk || ""), "utf8");
+    this._fallbackRxBuffer = Buffer.concat([this._fallbackRxBuffer, buf]);
     let parsed;
     try {
       parsed = parseFrames(this._fallbackRxBuffer);
@@ -449,7 +464,7 @@ class ZedLspClient {
     session.closed = true;
     if (typeof session.cleanupListeners === "function") { session.cleanupListeners(); }
     const isCurrent = this._session === session;
-    if (session.stderrText.length > 0 && (isCurrent || !this._session)) {
+    if (isCurrent) {
       this._lastStderr = session.stderrText;
     }
     const finalErr = attachStderrDiagnostics(err, session.stderrText);
@@ -612,9 +627,10 @@ class ZedLspClient {
   }
 
   initialize() {
-    if (this.initialized) { return Promise.resolve(null); }
+    if (this.initialized && this.proc) { return Promise.resolve(null); }
     this.start();
-    const session = this._session && this._session.child === this.proc ? this._session : null;
+    const child = this.proc;
+    const session = this._session && this._session.child === child ? this._session : null;
     const activePromise = session ? session.initPromise : this.initPromise;
     if (activePromise) { return activePromise; }
 
@@ -630,17 +646,19 @@ class ZedLspClient {
         if (f && f.uri) { this.sentWorkspaceFolderUris.add(f.uri); }
       }
     }
-    const p = this._requestOnTarget(this.proc, session, "initialize", initParams).then((res) => {
-      if (session && (session.closed || this._session !== session)) { return res; }
-      this.notify("initialized", {});
+    const p = this._requestOnTarget(child, session, "initialize", initParams).then((res) => {
+      if (session && (session.closed || this._session !== session)) {
+        throw new Error("LSP session closed during initialize");
+      }
+      this._notifyOnTarget(child, session, "initialized", {});
       if (session) { session.initialized = true; }
       this.initialized = true;
       const pending = this.workspaceFolders.filter(
         (f) => f && f.uri && !this.sentWorkspaceFolderUris.has(f.uri)
       );
-      if (pending.length > 0 && this.proc) {
+      if (pending.length > 0 && this.proc === child) {
         for (const f of pending) { this.sentWorkspaceFolderUris.add(f.uri); }
-        this.notify("workspace/didChangeWorkspaceFolders", {
+        this._notifyOnTarget(child, session, "workspace/didChangeWorkspaceFolders", {
           event: { added: pending, removed: [] },
         });
       }
@@ -785,11 +803,12 @@ class ZedLspClient {
     }
     const child = this.proc;
     const deadline = normalizePositiveInt(timeoutMs, this.shutdownTimeoutMs);
-    const reqBudget = Math.max(10, Math.floor(deadline * 0.6));
-    const graceBudget = Math.max(10, deadline - reqBudget);
+    const reqBudget = Math.max(10, Math.floor(deadline * 0.5));
     const runTeardown = async () => {
       const t0 = Date.now();
-      const exitWait = waitForChildExit(child, deadline);
+      let sawExit = isChildExited(child) || Boolean(session && session.exited);
+      const onEarlyExit = () => { sawExit = true; };
+      if (!sawExit && typeof child.once === "function") { child.once("exit", onEarlyExit); }
       let exitedCleanly = false;
       try {
         await this._requestOnTarget(child, session, "shutdown", null, { timeoutMs: reqBudget });
@@ -797,14 +816,19 @@ class ZedLspClient {
           writeToChildStdin(child, frameMessage({ jsonrpc: "2.0", method: "exit", params: null }), null);
           try { child.stdin.end(); } catch (_) {}
         }
-        const remaining = Math.max(10, deadline - (Date.now() - t0));
-        const postWait = waitForChildExit(child, remaining);
-        exitedCleanly = await postWait.promise;
-        postWait.cancel();
+        if (sawExit || isChildExited(child)) {
+          exitedCleanly = true;
+        } else {
+          const remaining = Math.max(10, deadline - (Date.now() - t0));
+          const exitGrace = Math.max(10, Math.floor(remaining * 0.45));
+          const postWait = waitForChildExit(child, exitGrace);
+          exitedCleanly = await postWait.promise;
+          postWait.cancel();
+        }
       } catch (_) {
-        exitedCleanly = isChildExited(child);
+        exitedCleanly = sawExit || isChildExited(child);
       } finally {
-        exitWait.cancel();
+        if (typeof child.removeListener === "function") { child.removeListener("exit", onEarlyExit); }
       }
       if (session) {
         this._rejectSession(session, new Error("zedc lsp shut down"));
@@ -813,8 +837,9 @@ class ZedLspClient {
         this.initialized = false;
         this.initPromise = null;
       }
-      if (!exitedCleanly && !isChildExited(child)) {
-        await terminateChildBounded(child, graceBudget);
+      if (!exitedCleanly && !sawExit && !(session && session.exited) && !isChildExited(child)) {
+        const killGrace = Math.max(10, deadline - (Date.now() - t0));
+        await terminateChildBounded(child, killGrace);
       }
       if (this._tearingDownSession === session) { this._tearingDownSession = null; }
     };
@@ -874,10 +899,7 @@ class ZedMcpClient {
   }
 
   getStderrDiagnostics() {
-    if (this._session && this._session.stderrText.length > 0) {
-      return this._session.stderrText;
-    }
-    return this._lastStderr;
+    return this._session ? this._session.stderrText : this._lastStderr;
   }
 
   start() {
@@ -891,6 +913,7 @@ class ZedMcpClient {
       child,
       pending: new Map(),
       rxText: "",
+      stderrBuf: Buffer.alloc(0),
       stderrText: "",
       initialized: false,
       initPromise: null,
@@ -904,6 +927,7 @@ class ZedMcpClient {
     this.proc = child;
     this._session = session;
     this._tearingDownSession = null;
+    this._lastStderr = "";
     this.initialized = false;
     this.initPromise = null;
     this.protocolVersion = null;
@@ -962,8 +986,9 @@ class ZedMcpClient {
     };
   }
 
-  _dispatchMessages(messages, pendingMap) {
+  _dispatchMessages(messages, pendingMap, session) {
     for (const msg of messages) {
+      if (session && (session.closed || this._session !== session)) { break; }
       if (Object.prototype.hasOwnProperty.call(msg, "id") && pendingMap.has(msg.id)) {
         const entry = pendingMap.get(msg.id);
         pendingMap.delete(msg.id);
@@ -981,7 +1006,7 @@ class ZedMcpClient {
     try { parsed = parseJsonLines(session.rxText); }
     catch (err) { this._rejectSession(session, err, { terminate: true }); return; }
     session.rxText = parsed.remainder;
-    this._dispatchMessages(parsed.messages, session.pending);
+    this._dispatchMessages(parsed.messages, session.pending, session);
   }
 
   _onData(chunk) {
@@ -1002,7 +1027,7 @@ class ZedMcpClient {
     session.closed = true;
     if (typeof session.cleanupListeners === "function") { session.cleanupListeners(); }
     const isCurrent = this._session === session;
-    if (session.stderrText.length > 0 && (isCurrent || !this._session)) {
+    if (isCurrent) {
       this._lastStderr = session.stderrText;
     }
     const finalErr = attachStderrDiagnostics(err, session.stderrText);
@@ -1103,8 +1128,9 @@ class ZedMcpClient {
   }
 
   initialize() {
-    if (this.initialized) { return Promise.resolve(null); }
-    this.start();
+    const customReq = this.request !== ZedMcpClient.prototype.request;
+    if (this.initialized && (customReq || this.proc)) { return Promise.resolve(null); }
+    if (!customReq) { this.start(); }
     const child = this.proc;
     const session = this._session && this._session.child === child ? this._session : null;
     const activePromise = session ? session.initPromise : this.initPromise;
@@ -1115,7 +1141,10 @@ class ZedMcpClient {
       capabilities: this.clientCapabilities,
       clientInfo: { name: "zed-vscode", version: "0.9.0" },
     };
-    const p = this._requestOnTarget(child, session, "initialize", initParams).then((res) => {
+    const reqP = customReq
+      ? Promise.resolve().then(() => this.request("initialize", initParams))
+      : this._requestOnTarget(child, session, "initialize", initParams);
+    const p = reqP.then((res) => {
       if (session && (session.closed || this._session !== session)) {
         throw new Error("MCP session closed during initialize");
       }
@@ -1128,7 +1157,11 @@ class ZedMcpClient {
       const serverCaps = res && res.capabilities && typeof res.capabilities === "object"
         ? res.capabilities
         : {};
-      const okNotify = this._notifyOnTarget(child, session, "notifications/initialized", {});
+      const okNotify = customReq
+        ? (this.notify !== ZedMcpClient.prototype.notify
+          ? this.notify("notifications/initialized", {}) !== false
+          : true)
+        : this._notifyOnTarget(child, session, "notifications/initialized", {});
       if (!okNotify) {
         throw new Error("Failed to send MCP notifications/initialized");
       }
@@ -1152,12 +1185,16 @@ class ZedMcpClient {
   }
 
   async listTools() {
+    const customReq = this.request !== ZedMcpClient.prototype.request;
     await this.initialize();
+    if (!this.initialized || (!customReq && !this.proc)) { await this.initialize(); }
     return this.request("tools/list", {});
   }
 
   async callTool(name, args) {
+    const customReq = this.request !== ZedMcpClient.prototype.request;
     await this.initialize();
+    if (!this.initialized || (!customReq && !this.proc)) { await this.initialize(); }
     const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
     return this.request("tools/call", { name, arguments: safeArgs });
   }
@@ -1191,7 +1228,7 @@ class ZedMcpClient {
       } catch (_) {}
       const exited = await exitWait.promise;
       exitWait.cancel();
-      if (!exited && !isChildExited(child)) {
+      if (!exited && !(session && session.exited) && !isChildExited(child)) {
         await terminateChildBounded(child, killGrace);
       }
       if (this._tearingDownSession === session) { this._tearingDownSession = null; }
