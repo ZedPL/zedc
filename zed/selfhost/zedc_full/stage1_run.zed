@@ -1,0 +1,276 @@
+//! Pure testable E32 `zedc run` compile-link-execute driver (`PortCaps = []`) for `zed/selfhost/zedc_full/`.
+//!
+//! Routes default `zedc run <file.zed> [-- <args...>]` through `stage1_driver` compilation,
+//! `stage1_build_link` executable linking, and subprocess execution so ordinary valid Zed programs compile,
+//! execute, and return their exact exit code & stdout while invalid programs fail closed with clear
+//! diagnostics and temporary build artifacts are always cleaned up. Keeps the legacy verified evaluator
+//! strictly behind `--verified-only`.
+
+PortCaps = [];
+
+import span.source_file.{utf8_byte_slice};
+import span.types.{span_int_to_dec};
+import zedc_full.boot_route.{has_verified_only_flag, select_boot_run_route, strip_verified_only_flag};
+import zedc_full.cli_parse.{
+    BuildCliOpts,
+    FullCliOutcome,
+    cli_fail,
+    cli_ok,
+    detect_cli_persona,
+    expand_eq_tokens,
+};
+import zedc_full.stage1_build_link.{Stage1LinkOps, run_stage1_build_and_link_with_ops, shell_quote_posix};
+
+local RUN_ERR_CODE: int[0..=255] = 1;
+
+local RUN_USAGE_CODE: int[0..=255] = 2;
+
+local RUN_DASH = 45;
+
+local RUN_SLASH = 47;
+
+local RUN_BSLASH = 92;
+
+local RUN_SIG_MOD = 128;
+
+local RUN_EXIT_SHIFT = 256;
+
+/// Usage summary printed for `zedc run --help` / `-h`.
+RUN_USAGE_BANNER = "usage: zedc run [options] <in.zed> [-- <args...>]\n"
+    ++ "options:\n"
+    ++ "  --deny-warnings           fail closed on compiler warnings\n"
+    ++ "  --dot-assign              use default-local dot-assign surface syntax\n"
+    ++ "  --no-cache                bypass incremental compilation cache\n"
+    ++ "  --strip | --no-strip      strip symbols from the linked executable\n"
+    ++ "  --no-dwarf                omit DWARF debug info when linking\n"
+    ++ "  --verified-only           execute via the legacy verified evaluator\n"
+    ++ "  -h, --help                print this run usage message\n";
+
+/// Parsed CLI options for `zedc run [options] <in.zed> [-- <args...>]`.
+struct RunCliOpts {
+    in_path: Utf8String,
+    prog_args: [Utf8String],
+    deny_warnings: bool = false,
+    dot_assign: bool = true,
+    no_cache: bool = false,
+    verified_only: bool = false,
+    strip: bool = false,
+    no_dwarf: bool = false,
+    show_help: bool = false,
+}
+
+/// Injectable compile-link-execute boundary backing [run_stage1_run_with_ops].
+struct Stage1RunOps {
+    link_ops: Stage1LinkOps,
+    exec_bin: (Utf8String, [Utf8String]) -> #ok((int[0..=255], Utf8String, Utf8String)) | #err(Utf8String),
+    tmp_exe_path: Utf8String,
+}
+
+/// Decodes a POSIX `system()` / `waitpid()` status integer into an exact `0..=255` process exit code
+/// (`WIFEXITED` -> `WEXITSTATUS`; `WIFSIGNALED` -> `128 + WTERMSIG`; negative -> error).
+decode_posix_wait_status(raw_st: int) -> int[0..=255] | #err(Utf8String) = if raw_st < 0 {
+    #err("failed to execute compiled program")
+} else {
+    sig = raw_st mod RUN_SIG_MOD;
+    code = if sig == 0 then raw_st div RUN_EXIT_SHIFT mod RUN_EXIT_SHIFT else (RUN_SIG_MOD + sig)
+        mod RUN_EXIT_SHIFT;
+    if code >= 0 && code <= 255 then code else 1
+};
+
+local has_path_sep(p: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < p.byte_len && !hit;
+    b = p.byte_at(i);
+    if b == RUN_SLASH || b == RUN_BSLASH {
+        hit' = true;
+    };
+}.hit;
+
+/// Builds a POSIX shell-quoted command line executing [exe_path] with [prog_args].
+build_exec_shell_cmd(exe_path: Utf8String, prog_args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) {
+    exec_p = if exe_path.byte_len > 0 && !has_path_sep(exe_path) then "./" ++ exe_path else exe_path;
+    match shell_quote_posix(exec_p) {
+        #err(m) -> #err(m),
+        #ok(q_exe) -> {
+            st = loop i {
+                initial .cmd = q_exe;
+                initial .err = "";
+                while i < prog_args.len && err == "";
+                match shell_quote_posix(prog_args[i]) {
+                    #err(m) -> {
+                        err' = m;
+                    },
+                    #ok(qa) -> {
+                        cmd' = cmd ++ " " ++ qa;
+                    },
+                };
+            };
+            if st.err != "" then #err(st.err) else #ok(st.cmd)
+        },
+    }
+}
+
+/// Builds a deterministic temporary executable path under [tmp_dir] (defaulting to `"/tmp"`) for [pid].
+make_run_temp_exe_path(tmp_dir: Utf8String, pid: int) -> Utf8String {
+    raw = if tmp_dir != "" then tmp_dir else "/tmp";
+    end = loop {
+        initial .e = raw.byte_len;
+        while e > 1 && (raw.byte_at(e - 1) == RUN_SLASH || raw.byte_at(e - 1) == RUN_BSLASH);
+        e' = e - 1;
+    }.e;
+    base = utf8_byte_slice(raw, 0, end) else #none -> @sentinel "/tmp";
+    safe_pid = if pid > 0 then pid else 0 - pid;
+    sep = if base == "/" then "" else "/";
+    base ++ sep ++ "zedc_run_" ++ span_int_to_dec(safe_pid) ++ ".bin"
+}
+
+/// Parses `zedc run [options] <in.zed> [-- <args...>]` from [raw_argv].
+parse_run_cli_args(raw_argv: [Utf8String]) -> #ok(RunCliOpts) | #err(Utf8String) {
+    args = expand_eq_tokens(raw_argv);
+    st = loop i {
+        initial .in_p = "";
+        initial .pargs: [Utf8String] = [];
+        initial .dw = false;
+        initial .da = true;
+        initial .nc = false;
+        initial .vo = false;
+        initial .st_fl = false;
+        initial .nd = false;
+        initial .help = false;
+        initial .in_tail = false;
+        initial .err = "";
+        while i + 2 < args.len && err == "" && !help;
+        tok = args[i + 2];
+        if in_tail {
+            if in_p == "" {
+                in_p' = tok;
+            } else {
+                pargs*.push(tok);
+            };
+        } else if tok == "--" {
+            in_tail' = true;
+        } else if tok == "--help" || tok == "-h" {
+            help' = true;
+        } else if tok == "--deny-warnings" {
+            dw' = true;
+        } else if tok == "--dot-assign" {
+            da' = true;
+        } else if tok == "--legacy" {
+            da' = false;
+        } else if tok == "--no-cache" {
+            nc' = true;
+        } else if tok == "--verified-only" {
+            vo' = true;
+        } else if tok == "--strip" {
+            st_fl' = true;
+        } else if tok == "--no-strip" {
+            st_fl' = false;
+        } else if tok == "--no-dwarf" {
+            nd' = true;
+        } else if tok.byte_len > 0 && tok.byte_at(0) == RUN_DASH {
+            err' = "unknown flag `" ++ tok ++ "` for `run`";
+        } else if in_p != "" {
+            err' = "unexpected extra positional argument `" ++ tok ++ "` (pass program args after `--`)";
+        } else {
+            in_p' = tok;
+        };
+    };
+    if st.err != "" { #err(st.err) } else if st.help {
+        #ok(RunCliOpts(in_path: "", prog_args: [], show_help: true))
+    } else if st.in_p == "" { #err("usage: zedc run [options] <in.zed> [-- <args...>]") } else {
+        #ok(
+            RunCliOpts(
+                in_path: st.in_p,
+                prog_args: st.pargs,
+                deny_warnings: st.dw,
+                dot_assign: st.da,
+                no_cache: st.nc,
+                verified_only: st.vo,
+                strip: st.st_fl,
+                no_dwarf: st.nd,
+                show_help: false,
+            ),
+        )
+    }
+}
+
+/// Compiles [opts.in_path] via `stage1_driver`, links a temporary native ELF64 executable via
+/// `stage1_build_link`, executes it with [opts.prog_args], cleans up the temporary executable, and returns
+/// the executed program's exact exit code and stdout/stderr.
+run_stage1_run_with_ops(opts: RunCliOpts, ops: Stage1RunOps) -> FullCliOutcome = if opts.show_help {
+    cli_ok(RUN_USAGE_BANNER)
+} else if !opts.dot_assign {
+    cli_fail(RUN_USAGE_CODE, "error: stage1 run does not support `--legacy` syntax mode\n")
+} else {
+    bopts = BuildCliOpts(
+        in_path: opts.in_path,
+        out_path: ops.tmp_exe_path,
+        target: #x64LinuxElf,
+        opt_level: #meRelease,
+        strip: opts.strip,
+        json: false,
+        no_dwarf: opts.no_dwarf,
+        deny_warnings: opts.deny_warnings,
+        no_cache: opts.no_cache,
+        dot_assign: opts.dot_assign,
+    );
+    bargs = ["zedc", "build", opts.in_path, "-o", ops.tmp_exe_path];
+    link_res = run_stage1_build_and_link_with_ops(bopts, bargs, ops.link_ops);
+    rm_fn = ops.link_ops.remove_file;
+    if link_res.exit_code != 0 {
+        _ = rm_fn(ops.tmp_exe_path);
+        link_res
+    } else {
+        exec_fn = ops.exec_bin;
+        exec_res = exec_fn(ops.tmp_exe_path, opts.prog_args);
+        _ = rm_fn(ops.tmp_exe_path);
+        match exec_res {
+            #err(msg) -> cli_fail(RUN_ERR_CODE, "error: " ++ msg ++ "\n"),
+            #ok((code, so, se)) -> FullCliOutcome(
+                exit_code: code,
+                stdout: so,
+                stderr: se,
+                artifact_bytes: [],
+            ),
+        }
+    }
+};
+
+/// Builds a pure injectable `exec_bin` callback from flush + shell-run callbacks, preserving stdout order and
+/// decoding POSIX wait status into an exact `0..=255` exit code.
+make_shell_exec_bin(flush_fn: () -> (), run_shell: Utf8String -> int) -> (Utf8String, [Utf8String]) -> #ok(
+    (int[0..=255], Utf8String, Utf8String),
+)
+    | #err(Utf8String) = (exe_path, prog_args) -> match build_exec_shell_cmd(exe_path, prog_args) {
+    #err(m) -> #err(m),
+    #ok(cmd) -> {
+        _ = flush_fn();
+        match decode_posix_wait_status(run_shell(cmd)) { #err(m) -> #err(m), code -> #ok((code, "", "")) }
+    },
+};
+
+/// Strips `--verified-only` from `zedc run --verified-only ...` invocations while leaving all other commands
+/// (`build`, `emit-obj`, etc.) untouched.
+normalize_verified_run_argv(raw_argv: [Utf8String]) -> [Utf8String] {
+    args = expand_eq_tokens(raw_argv);
+    if detect_cli_persona(raw_argv) is #personaZedc
+        && args.len > 1
+        && args[1] == "run"
+        && has_verified_only_flag(args) { strip_verified_only_flag(raw_argv) } else { raw_argv }
+}
+
+/// Top-level `zedc run` dispatcher hook for `boot_main` and `main.run_std_cli`: intercepts default `zedc run`
+/// (non-`--verified-only`) and executes via [run_stage1_run_with_ops]; returns `#none` for `--verified-only`
+/// or non-`run` invocations.
+dispatch_os_stage1_run_with_ops(raw_argv: [Utf8String], make_ops: () -> Stage1RunOps) -> FullCliOutcome
+    | #none = if !(detect_cli_persona(raw_argv) is #personaZedc) { #none } else {
+    args = expand_eq_tokens(raw_argv);
+    if args.len <= 1 || args[1] != "run" { #none } else if select_boot_run_route(
+        args,
+    ) is #bootRunVerifiedEval { #none } else {
+        match parse_run_cli_args(raw_argv) {
+            #err(msg) -> cli_fail(RUN_USAGE_CODE, msg ++ "\n"),
+            #ok(opts) -> run_stage1_run_with_ops(opts, make_ops()),
+        }
+    }
+};
