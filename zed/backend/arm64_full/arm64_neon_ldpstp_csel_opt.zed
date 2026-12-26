@@ -1,0 +1,483 @@
+//! ARM64 NEON `f64x2` non-contracting vectorization + `LDP`/`STP` + `CSEL` + exact integer `MADD`/`MSUB`
+//! fusion optimizer and canonical 32-bit AArch64 encoder/decoder (`PortCaps = []`).
+//!
+//! Enforces strict IEEE-754 non-contracting `f64` semantics (`FMUL.2D` + `FADD.2D`, NEVER silent `FMLA.2D` or
+//! `FMADD D`), strict 8-byte/16-byte alignment and signed-offset bounds on `LDP`/`STP` and `LDR Q`/`STR Q`,
+//! and verbatim preservation of `@cryptosafe` instruction streams.
+
+PortCaps = [];
+
+A64_OPT_INVALID = -1;
+
+A64_OPT_LDR_X = 1;
+
+A64_OPT_STR_X = 2;
+
+A64_OPT_LDP_X = 3;
+
+A64_OPT_STP_X = 4;
+
+A64_OPT_MUL_X = 5;
+
+A64_OPT_ADD_X = 6;
+
+A64_OPT_SUB_X = 7;
+
+A64_OPT_MADD_X = 8;
+
+A64_OPT_MSUB_X = 9;
+
+A64_OPT_MOV_X = 10;
+
+A64_OPT_CMP_X = 11;
+
+A64_OPT_B_COND = 12;
+
+A64_OPT_B = 13;
+
+A64_OPT_CSEL_X = 14;
+
+A64_OPT_LDR_D = 15;
+
+A64_OPT_STR_D = 16;
+
+A64_OPT_FMUL_D = 17;
+
+A64_OPT_FADD_D = 18;
+
+A64_OPT_FMADD_D = 20;
+
+A64_OPT_LDR_Q = 21;
+
+A64_OPT_STR_Q = 22;
+
+A64_OPT_FMUL_2D = 23;
+
+A64_OPT_FADD_2D = 24;
+
+A64_OPT_FSUB_2D = 25;
+
+A64_OPT_FMLA_2D = 26;
+
+A64_OPT_RET = 27;
+
+/// Fail-closed error union for ARM64 instruction encoding and fusion guards.
+type Arm64OptErr = #invalidReg
+    | #misalignedOffset
+    | #offsetOutOfRange
+    | #sameLoadDest
+    | #strictFpContractRejected
+    | #cryptosafePreserved
+    | #invalidOpcode
+    | #noFusionMatch;
+
+/// Canonical decoded 32-bit AArch64 instruction representation.
+struct OptInst { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int }
+
+/// Result of running the ARM64 NEON `f64x2` + `LDP`/`STP` + `CSEL` + `MADD`/`MSUB` pass.
+struct OptPassResult {
+    words: [int],
+    ldp_fused: int,
+    stp_fused: int,
+    csel_fused: int,
+    madd_fused: int,
+    msub_fused: int,
+    neon_vec_pairs: int,
+    fp_contract_blocked: int,
+    cryptosafe_skipped: bool,
+}
+
+/// Constructs an [OptInst] with all fields populated.
+mk_opt_inst(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int) -> OptInst {
+    OptInst(op:, rd:, rn:, rm:, ra:, imm:, cond:)
+}
+
+local ok_r31(r: int) -> bool = r >= 0 && r <= 31;
+
+local ok_r30(r: int) -> bool = r >= 0 && r <= 30;
+
+local bf(v: int, pos: int, width: int) -> int = shl(bitAnd(v, shl(1, width) - 1), pos);
+
+local ub(w: int, pos: int, width: int) -> int = bitAnd(shr(w, pos), shl(1, width) - 1);
+
+local sb(w: int, pos: int, width: int) -> int {
+    raw = ub(w, pos, width);
+    if raw >= shl(1, width - 1) then raw - shl(1, width) else raw
+}
+
+local gi(xs: [int], i: int, dflt: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { dflt };
+
+local enc_pair_x(base: int, is_ld: bool, rt1: int, rt2: int, rn: int, simm: int) -> int | Arm64OptErr {
+    if !ok_r30(rt1) || !ok_r30(rt2) || !ok_r31(rn) { #invalidReg } else if is_ld && rt1 == rt2 {
+        #sameLoadDest
+    } else if simm mod 8 != 0 { #misalignedOffset } else if simm < -512 || simm > 504 {
+        #offsetOutOfRange
+    } else {
+        imm7 = bitAnd(simm div 8, 127);
+        bitOr(base, bitOr(bf(imm7, 15, 7), bitOr(bf(rt2, 10, 5), bitOr(bf(rn, 5, 5), rt1))))
+    }
+}
+
+/// Encodes `LDP Xt1, Xt2, [Xn, #simm]` with 8-byte alignment, `[-512, 504]` range, and `rt1 != rt2`.
+enc_opt_ldp_x(rt1: int, rt2: int, rn: int, simm: int) -> int | Arm64OptErr {
+    enc_pair_x(0xA9400000, true, rt1, rt2, rn, simm)
+}
+
+/// Encodes `STP Xt1, Xt2, [Xn, #simm]` with 8-byte alignment and `[-512, 504]` range checks.
+enc_opt_stp_x(rt1: int, rt2: int, rn: int, simm: int) -> int | Arm64OptErr {
+    enc_pair_x(0xA9000000, false, rt1, rt2, rn, simm)
+}
+
+/// Encodes 64-bit `CSEL Xd, Xn, Xm, cond`.
+enc_opt_csel_x(rd: int, rn: int, rm: int, cond: int) -> int | Arm64OptErr {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || cond < 0 || cond > 14 { #invalidReg } else {
+        bitOr(0x9A800000, bitOr(bf(rm, 16, 5), bitOr(bf(cond, 12, 4), bitOr(bf(rn, 5, 5), rd))))
+    }
+}
+
+local enc_madd_sub(base: int, rd: int, rn: int, rm: int, ra: int) -> int | Arm64OptErr {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || !ok_r30(ra) { #invalidReg } else {
+        bitOr(base, bitOr(bf(rm, 16, 5), bitOr(bf(ra, 10, 5), bitOr(bf(rn, 5, 5), rd))))
+    }
+}
+
+/// Encodes exact 64-bit integer `MADD Xd, Xn, Xm, Xa` (`Xd = Xa + Xn * Xm` mod `$2^{64}`).
+enc_opt_madd_x(rd: int, rn: int, rm: int, ra: int) -> int | Arm64OptErr {
+    enc_madd_sub(0x9B000000, rd, rn, rm, ra)
+}
+
+/// Encodes exact 64-bit integer `MSUB Xd, Xn, Xm, Xa` (`Xd = Xa - Xn * Xm` mod `$2^{64}`).
+enc_opt_msub_x(rd: int, rn: int, rm: int, ra: int) -> int | Arm64OptErr {
+    enc_madd_sub(0x9B008000, rd, rn, rm, ra)
+}
+
+/// Encodes 128-bit NEON `LDR Qt, [Xn, #uimm]` (`uimm` 16-byte aligned in `0..=65520`).
+enc_opt_neon_ldr_q(vt: int, xn: int, uimm: int) -> int | Arm64OptErr {
+    enc_uoff(0x3DC00000, vt, xn, uimm, 16, 65520, true)
+}
+
+/// Encodes 128-bit NEON `STR Qt, [Xn, #uimm]` (`uimm` 16-byte aligned in `0..=65520`).
+enc_opt_neon_str_q(vt: int, xn: int, uimm: int) -> int | Arm64OptErr {
+    enc_uoff(0x3D800000, vt, xn, uimm, 16, 65520, true)
+}
+
+/// Encodes non-contracting NEON `FMUL Vd.2D, Vn.2D, Vm.2D`.
+enc_opt_neon_fmul_2d(vd: int, vn: int, vm: int) -> int | Arm64OptErr = enc_rrr(0x6E60DC00, vd, vn, vm, true);
+
+/// Encodes non-contracting NEON `FADD Vd.2D, Vn.2D, Vm.2D`.
+enc_opt_neon_fadd_2d(vd: int, vn: int, vm: int) -> int | Arm64OptErr = enc_rrr(0x4E60D400, vd, vn, vm, true);
+
+/// Encodes non-contracting NEON `FSUB Vd.2D, Vn.2D, Vm.2D`.
+enc_opt_neon_fsub_2d(vd: int, vn: int, vm: int) -> int | Arm64OptErr = enc_rrr(0x4EE0D400, vd, vn, vm, true);
+
+/// Strict IEEE-754 non-contracting gate: ALWAYS rejects silent `FMLA Vd.2D, Vn.2D, Vm.2D`.
+enc_opt_neon_fmla_2d_strict(vd: int, vn: int, vm: int) -> int | Arm64OptErr {
+    if !ok_r31(vd) || !ok_r31(vn) || !ok_r31(vm) { #invalidReg } else { #strictFpContractRejected }
+}
+
+local enc_uoff(base: int, rt: int, rn: int, uimm: int, al: int, mx: int, fp: bool) -> int | Arm64OptErr {
+    rt_ok = if fp then ok_r31(rt) else ok_r30(rt);
+    if !rt_ok || !ok_r31(rn) { #invalidReg } else if uimm mod al != 0 { #misalignedOffset } else if uimm < 0
+        || uimm > mx { #offsetOutOfRange } else {
+        bitOr(base, bitOr(bf(uimm div al, 10, 12), bitOr(bf(rn, 5, 5), rt)))
+    }
+}
+
+local enc_rrr(base: int, rd: int, rn: int, rm: int, fp: bool) -> int | Arm64OptErr {
+    ok = if fp then ok_r31(rd) && ok_r31(rn) && ok_r31(rm) else ok_r30(rd) && ok_r30(rn) && ok_r30(rm);
+    if !ok { #invalidReg } else { bitOr(base, bitOr(bf(rm, 16, 5), bitOr(bf(rn, 5, 5), rd))) }
+}
+
+local enc_opt_fp_neon(i: OptInst) -> int | Arm64OptErr = match i.op {
+    15 -> enc_uoff(0xFD400000, i.rd, i.rn, i.imm, 8, 32760, true),
+    16 -> enc_uoff(0xFD000000, i.rd, i.rn, i.imm, 8, 32760, true),
+    17 -> enc_rrr(0x1E600800, i.rd, i.rn, i.rm, true),
+    18 -> enc_rrr(0x1E602800, i.rd, i.rn, i.rm, true),
+    20 -> #strictFpContractRejected,
+    21 -> enc_opt_neon_ldr_q(i.rd, i.rn, i.imm),
+    22 -> enc_opt_neon_str_q(i.rd, i.rn, i.imm),
+    23 -> enc_opt_neon_fmul_2d(i.rd, i.rn, i.rm),
+    24 -> enc_opt_neon_fadd_2d(i.rd, i.rn, i.rm),
+    25 -> enc_opt_neon_fsub_2d(i.rd, i.rn, i.rm),
+    26 -> #strictFpContractRejected,
+    27 -> 0xD65F03C0,
+    _ -> #invalidOpcode,
+};
+
+local enc_opt_ctrl(i: OptInst) -> int | Arm64OptErr {
+    if i.op == A64_OPT_MOV_X {
+        if !ok_r30(i.rd) || !ok_r30(i.rm) { #invalidReg } else {
+            bitOr(0xAA0003E0, bitOr(bf(i.rm, 16, 5), i.rd))
+        }
+    } else if i.op == A64_OPT_CMP_X {
+        if !ok_r30(i.rn) || !ok_r30(i.rm) { #invalidReg } else {
+            bitOr(0xEB00001F, bitOr(bf(i.rm, 16, 5), bf(i.rn, 5, 5)))
+        }
+    } else if i.op == A64_OPT_B_COND {
+        if i.cond < 0 || i.cond > 14 { #invalidReg } else if i.imm mod 4 != 0 {
+            #misalignedOffset
+        } else if i.imm < -1048576 || i.imm > 1048572 { #offsetOutOfRange } else {
+            bitOr(0x54000000, bitOr(bf(i.imm div 4, 5, 19), i.cond))
+        }
+    } else if i.op == A64_OPT_B {
+        if i.imm mod 4 != 0 { #misalignedOffset } else if i.imm < -134217728 || i.imm > 134217724 {
+            #offsetOutOfRange
+        } else { bitOr(0x14000000, bf(i.imm div 4, 0, 26)) }
+    } else { enc_opt_fp_neon(i) }
+}
+
+/// Encodes any supported [OptInst] into its canonical 32-bit AArch64 word, failing closed on forbidden FP
+/// contractions (`FMLA.2D`, `FMADD D`), misaligned offsets, or invalid registers.
+enc_opt_inst(i: OptInst) -> int | Arm64OptErr = match i.op {
+    1 -> enc_uoff(0xF9400000, i.rd, i.rn, i.imm, 8, 32760, false),
+    2 -> enc_uoff(0xF9000000, i.rd, i.rn, i.imm, 8, 32760, false),
+    3 -> enc_opt_ldp_x(i.rd, i.ra, i.rn, i.imm),
+    4 -> enc_opt_stp_x(i.rd, i.ra, i.rn, i.imm),
+    5 -> enc_rrr(0x9B007C00, i.rd, i.rn, i.rm, false),
+    6 -> enc_rrr(0x8B000000, i.rd, i.rn, i.rm, false),
+    7 -> enc_rrr(0xCB000000, i.rd, i.rn, i.rm, false),
+    8 -> enc_opt_madd_x(i.rd, i.rn, i.rm, i.ra),
+    9 -> enc_opt_msub_x(i.rd, i.rn, i.rm, i.ra),
+    14 -> enc_opt_csel_x(i.rd, i.rn, i.rm, i.cond),
+    _ -> enc_opt_ctrl(i),
+};
+
+local dec_opt_mem_fp(w: int, rd: int, rn: int, rm: int, top10: int, hi11: int, lo6: int) -> OptInst {
+    inv = mk_opt_inst(A64_OPT_INVALID, 0, 0, 0, 0, 0, 0);
+    if top10 == 0x3E5 && rd <= 30 {
+        mk_opt_inst(A64_OPT_LDR_X, rd, rn, 0, 0, ub(w, 10, 12) * 8, 0)
+    } else if top10 == 0x3E4 && rd <= 30 {
+        mk_opt_inst(A64_OPT_STR_X, rd, rn, 0, 0, ub(w, 10, 12) * 8, 0)
+    } else if top10 == 0x2A5 {
+        rt2 = ub(w, 10, 5);
+        if rd <= 30 && rt2 <= 30 && rd != rt2 then mk_opt_inst(
+            A64_OPT_LDP_X,
+            rd,
+            rn,
+            0,
+            rt2,
+            sb(w, 15, 7) * 8,
+            0,
+        ) else inv
+    } else if top10 == 0x2A4 {
+        rt2 = ub(w, 10, 5);
+        if rd <= 30 && rt2 <= 30 then mk_opt_inst(A64_OPT_STP_X, rd, rn, 0, rt2, sb(w, 15, 7) * 8, 0) else inv
+    } else if top10 == 0x3F5 { mk_opt_inst(A64_OPT_LDR_D, rd, rn, 0, 0, ub(w, 10, 12) * 8, 0) } else if top10
+        == 0x3F4 { mk_opt_inst(A64_OPT_STR_D, rd, rn, 0, 0, ub(w, 10, 12) * 8, 0) } else if top10 == 0x0F7 {
+        mk_opt_inst(A64_OPT_LDR_Q, rd, rn, 0, 0, ub(w, 10, 12) * 16, 0)
+    } else if top10 == 0x0F6 { mk_opt_inst(A64_OPT_STR_Q, rd, rn, 0, 0, ub(w, 10, 12) * 16, 0) } else if hi11
+        == 0x373
+        && lo6 == 0x37 { mk_opt_inst(A64_OPT_FMUL_2D, rd, rn, rm, 0, 0, 0) } else if hi11 == 0x273
+        && lo6 == 0x35 { mk_opt_inst(A64_OPT_FADD_2D, rd, rn, rm, 0, 0, 0) } else if hi11 == 0x277
+        && lo6 == 0x35 { mk_opt_inst(A64_OPT_FSUB_2D, rd, rn, rm, 0, 0, 0) } else if hi11 == 0x273
+        && lo6 == 0x33 { mk_opt_inst(A64_OPT_FMLA_2D, rd, rn, rm, 0, 0, 0) } else if hi11 == 0x0F3
+        && lo6 == 0x02 { mk_opt_inst(A64_OPT_FMUL_D, rd, rn, rm, 0, 0, 0) } else if hi11 == 0x0F3
+        && lo6 == 0x0A { mk_opt_inst(A64_OPT_FADD_D, rd, rn, rm, 0, 0, 0) } else if hi11 == 0x0FA
+        && ub(w, 15, 1) == 0 { mk_opt_inst(A64_OPT_FMADD_D, rd, rn, rm, ub(w, 10, 5), 0, 0) } else { inv }
+}
+
+/// Decodes a 32-bit AArch64 instruction word into its canonical [OptInst] (or `A64_OPT_INVALID`).
+dec_opt_word(w: int) -> OptInst {
+    inv = mk_opt_inst(A64_OPT_INVALID, 0, 0, 0, 0, 0, 0);
+    if w < 0 || w > 4294967295 { inv } else if w == 0xD65F03C0 {
+        mk_opt_inst(A64_OPT_RET, 0, 30, 0, 0, 0, 0)
+    } else {
+        (rd, rn, rm) = (ub(w, 0, 5), ub(w, 5, 5), ub(w, 16, 5));
+        (top10, hi11, lo6) = (ub(w, 22, 10), ub(w, 21, 11), ub(w, 10, 6));
+        if hi11 == 0x458 && lo6 == 0 && rd <= 30 && rn <= 30 && rm <= 30 {
+            mk_opt_inst(A64_OPT_ADD_X, rd, rn, rm, 0, 0, 0)
+        } else if hi11 == 0x658 && lo6 == 0 && rd <= 30 && rn <= 30 && rm <= 30 {
+            mk_opt_inst(A64_OPT_SUB_X, rd, rn, rm, 0, 0, 0)
+        } else if hi11 == 0x758 && lo6 == 0 && rd == 31 && rn <= 30 && rm <= 30 {
+            mk_opt_inst(A64_OPT_CMP_X, 31, rn, rm, 0, 0, 0)
+        } else if hi11 == 0x550 && lo6 == 0 && rn == 31 && rd <= 30 && rm <= 30 {
+            mk_opt_inst(A64_OPT_MOV_X, rd, 31, rm, 0, 0, 0)
+        } else if hi11 == 0x4D8 && rd <= 30 && rn <= 30 && rm <= 30 {
+            (o0, ra) = (ub(w, 15, 1), ub(w, 10, 5));
+            if o0 == 0 && ra == 31 { mk_opt_inst(A64_OPT_MUL_X, rd, rn, rm, 31, 0, 0) } else if o0 == 0
+                && ra <= 30 { mk_opt_inst(A64_OPT_MADD_X, rd, rn, rm, ra, 0, 0) } else if o0 == 1
+                && ra <= 30 { mk_opt_inst(A64_OPT_MSUB_X, rd, rn, rm, ra, 0, 0) } else { inv }
+        } else if hi11 == 0x4D4 && ub(w, 10, 2) == 0 && rd <= 30 && rn <= 30 && rm <= 30 {
+            cond = ub(w, 12, 4);
+            if cond <= 14 then mk_opt_inst(A64_OPT_CSEL_X, rd, rn, rm, 0, 0, cond) else inv
+        } else if ub(w, 24, 8) == 0x54 && ub(w, 4, 1) == 0 && ub(w, 0, 4) <= 14 {
+            mk_opt_inst(A64_OPT_B_COND, 0, 0, 0, 0, sb(w, 5, 19) * 4, ub(w, 0, 4))
+        } else if ub(w, 26, 6) == 0x05 { mk_opt_inst(A64_OPT_B, 0, 0, 0, 0, sb(w, 0, 26) * 4, 0) } else {
+            dec_opt_mem_fp(w, rd, rn, rm, top10, hi11, lo6)
+        }
+    }
+}
+
+/// Attempts to fuse two adjacent 64-bit `LDR`/`STR` words into a single `LDP`/`STP` word.
+try_fuse_ldp_stp_words(w0: int, w1: int) -> int | Arm64OptErr {
+    (i0, i1) = (dec_opt_word(w0), dec_opt_word(w1));
+    if i0.op == A64_OPT_LDR_X && i1.op == A64_OPT_LDR_X && i0.rn == i1.rn && i0.rd != i0.rn {
+        if i1.imm == i0.imm + 8 { enc_opt_ldp_x(i0.rd, i1.rd, i0.rn, i0.imm) } else if i0.imm == i1.imm + 8 {
+            enc_opt_ldp_x(i1.rd, i0.rd, i0.rn, i1.imm)
+        } else { #noFusionMatch }
+    } else if i0.op == A64_OPT_STR_X && i1.op == A64_OPT_STR_X && i0.rn == i1.rn {
+        if i1.imm == i0.imm + 8 { enc_opt_stp_x(i0.rd, i1.rd, i0.rn, i0.imm) } else if i0.imm == i1.imm + 8 {
+            enc_opt_stp_x(i1.rd, i0.rd, i0.rn, i1.imm)
+        } else { #noFusionMatch }
+    } else { #noFusionMatch }
+}
+
+/// Attempts to fuse a 4-word branch-select diamond (`B.cond +12; MOV Xd, Xtrue; B +8; MOV Xd, Xfalse`) into a
+/// single branchless `CSEL Xd, Xtrue, Xfalse, invert(cond)`.
+try_fuse_csel_diamond(w0: int, w1: int, w2: int, w3: int) -> int | Arm64OptErr {
+    (i0, i1, i2, i3) = (dec_opt_word(w0), dec_opt_word(w1), dec_opt_word(w2), dec_opt_word(w3));
+    if i0.op == A64_OPT_B_COND
+        && i0.imm == 12
+        && i0.cond <= 13
+        && i1.op == A64_OPT_MOV_X
+        && i2.op == A64_OPT_B
+        && i2.imm == 8
+        && i3.op == A64_OPT_MOV_X
+        && i1.rd == i3.rd { enc_opt_csel_x(i1.rd, i1.rm, i3.rm, bitXor(i0.cond, 1)) } else { #noFusionMatch }
+}
+
+/// Attempts to fuse exact 64-bit integer `MUL` + `ADD`/`SUB` into `MADD`/`MSUB`. Strictly rejects scalar
+/// IEEE-754 `FMUL D` + `FADD D` contraction with `#strictFpContractRejected`.
+try_fuse_madd_msub_words(w0: int, w1: int) -> int | Arm64OptErr {
+    (i0, i1) = (dec_opt_word(w0), dec_opt_word(w1));
+    if i0.op == A64_OPT_MUL_X && i1.op == A64_OPT_ADD_X && i1.rd == i0.rd {
+        if i1.rm == i0.rd && i1.rn != i0.rd { enc_opt_madd_x(i1.rd, i0.rn, i0.rm, i1.rn) } else if i1.rn
+            == i0.rd
+            && i1.rm != i0.rd { enc_opt_madd_x(i1.rd, i0.rn, i0.rm, i1.rm) } else { #noFusionMatch }
+    } else if i0.op == A64_OPT_MUL_X
+        && i1.op == A64_OPT_SUB_X
+        && i1.rd == i0.rd
+        && i1.rm == i0.rd
+        && i1.rn != i0.rd { enc_opt_msub_x(i1.rd, i0.rn, i0.rm, i1.rn) } else if i0.op == A64_OPT_FMUL_D
+        && i1.op == A64_OPT_FADD_D
+        && (i1.rn == i0.rd || i1.rm == i0.rd) { #strictFpContractRejected } else { #noFusionMatch }
+}
+
+/// Attempts to vectorize two adjacent 16-byte-aligned `LDR D`/`STR D` lanes into `LDR Q`/`STR Q`.
+try_vectorize_f64x2_mem(w0: int, w1: int) -> int | Arm64OptErr {
+    (i0, i1) = (dec_opt_word(w0), dec_opt_word(w1));
+    if i0.op == A64_OPT_LDR_D
+        && i1.op == A64_OPT_LDR_D
+        && i0.rn == i1.rn
+        && i1.imm == i0.imm + 8
+        && i1.rd == i0.rd + 1 { enc_opt_neon_ldr_q(i0.rd, i0.rn, i0.imm) } else if i0.op == A64_OPT_STR_D
+        && i1.op == A64_OPT_STR_D
+        && i0.rn == i1.rn
+        && i1.imm == i0.imm + 8
+        && i1.rd == i0.rd + 1 { enc_opt_neon_str_q(i0.rd, i0.rn, i0.imm) } else { #noFusionMatch }
+}
+
+/// Attempts to vectorize a 2-lane scalar `f64` multiply-add sequence (`FMUL; FMUL; FADD; FADD`) into strictly
+/// non-contracting NEON `[FMUL.2D, FADD.2D]` — NEVER `FMLA.2D`.
+try_vectorize_f64x2_non_contract(w0: int, w1: int, w2: int, w3: int) -> [int] | Arm64OptErr {
+    (m0, m1, a0, a1) = (dec_opt_word(w0), dec_opt_word(w1), dec_opt_word(w2), dec_opt_word(w3));
+    if m0.op == A64_OPT_FMUL_D
+        && m1.op == A64_OPT_FMUL_D
+        && a0.op == A64_OPT_FADD_D
+        && a1.op == A64_OPT_FADD_D
+        && m1.rd == m0.rd + 1
+        && m1.rn == m0.rn + 1
+        && m1.rm == m0.rm + 1
+        && a0.rm == m0.rd
+        && a1.rm == m1.rd
+        && a1.rn == a0.rn + 1
+        && a1.rd == a0.rd + 1 {
+        wm = enc_opt_neon_fmul_2d(m0.rd, m0.rn, m0.rm);
+        wa = enc_opt_neon_fadd_2d(a0.rd, a0.rn, m0.rd);
+        match (wm, wa) { ((x is int), (y is int)) -> [x, y], _ -> #invalidReg }
+    } else { #noFusionMatch }
+}
+
+local step_pair_window(w0: int, w1: int) -> (int, int, int, int, int) {
+    match try_fuse_ldp_stp_words(w0, w1) {
+        (pw is int) -> (pw, 0, 1, 2, if dec_opt_word(pw).op == A64_OPT_LDP_X then 1 else 2),
+        _ -> match try_fuse_madd_msub_words(w0, w1) {
+            (mw is int) -> (mw, 0, 1, 2, if dec_opt_word(mw).op == A64_OPT_MADD_X then 4 else 5),
+            #strictFpContractRejected -> (w0, 0, 1, 1, 7),
+            _ -> match try_vectorize_f64x2_mem(w0, w1) {
+                (qw is int) -> (qw, 0, 1, 2, 6),
+                _ -> (w0, 0, 1, 1, 0),
+            },
+        },
+    }
+}
+
+local step_opt_window(words: [int], i: int) -> (int, int, int, int, int) {
+    w0 = gi(words, i, 0);
+    rem = words.len - i;
+    if rem >= 4 {
+        (w1, w2, w3) = (gi(words, i + 1, 0), gi(words, i + 2, 0), gi(words, i + 3, 0));
+        match try_fuse_csel_diamond(w0, w1, w2, w3) {
+            (cw is int) -> (cw, 0, 1, 4, 3),
+            _ -> match try_vectorize_f64x2_non_contract(w0, w1, w2, w3) {
+                (vw is [int]) -> (gi(vw, 0, 0), gi(vw, 1, 0), 2, 4, 6),
+                _ -> step_pair_window(w0, w1),
+            },
+        }
+    } else if rem >= 2 { step_pair_window(w0, gi(words, i + 1, 0)) } else { (w0, 0, 1, 1, 0) }
+}
+
+/// Runs the ARM64 NEON `f64x2` non-contracting vectorization + `LDP`/`STP` + `CSEL` + exact integer
+/// `MADD`/`MSUB` fusion pass over [words]. Skips `@cryptosafe` functions verbatim.
+arm64_opt_neon_ldpstp_csel(words: [int], cryptosafe: bool) -> OptPassResult {
+    if cryptosafe {
+        OptPassResult(
+            words:,
+            ldp_fused: 0,
+            stp_fused: 0,
+            csel_fused: 0,
+            madd_fused: 0,
+            msub_fused: 0,
+            neon_vec_pairs: 0,
+            fp_contract_blocked: 0,
+            cryptosafe_skipped: true,
+        )
+    } else {
+        st = loop {
+            initial .i = 0;
+            initial .out = [];
+            initial .n_ldp = 0;
+            initial .n_stp = 0;
+            initial .n_csel = 0;
+            initial .n_madd = 0;
+            initial .n_msub = 0;
+            initial .n_vec = 0;
+            initial .n_blk = 0;
+            while i < words.len;
+            (ew0, ew1, ec, adv, kind) = step_opt_window(words, i);
+            out' = if ec == 2 then out.push(ew0).push(ew1) else out.push(ew0);
+            n_ldp' = n_ldp + (if kind == 1 then 1 else 0);
+            n_stp' = n_stp + (if kind == 2 then 1 else 0);
+            n_csel' = n_csel + (if kind == 3 then 1 else 0);
+            n_madd' = n_madd + (if kind == 4 then 1 else 0);
+            n_msub' = n_msub + (if kind == 5 then 1 else 0);
+            n_vec' = n_vec + (if kind == 6 then 1 else 0);
+            n_blk' = n_blk + (if kind == 7 then 1 else 0);
+            i' = i + adv;
+        };
+        OptPassResult(
+            words: st.out,
+            ldp_fused: st.n_ldp,
+            stp_fused: st.n_stp,
+            csel_fused: st.n_csel,
+            madd_fused: st.n_madd,
+            msub_fused: st.n_msub,
+            neon_vec_pairs: st.n_vec,
+            fp_contract_blocked: st.n_blk,
+            cryptosafe_skipped: false,
+        )
+    }
+}
+
+/// Verifies every 32-bit word in [words] decodes canonically, round-trips through [enc_opt_inst], and
+/// contains ZERO contracting FP instructions (`FMLA.2D` or `FMADD D`).
+verify_arm64_opt_words(words: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < words.len && ok;
+    w = gi(words, i, -1);
+    d = dec_opt_word(w);
+    rt_ok = if d.op == A64_OPT_INVALID || d.op == A64_OPT_FMLA_2D || d.op == A64_OPT_FMADD_D { false } else {
+        match enc_opt_inst(d) { (rw is int) -> rw == w, _ -> false }
+    };
+    ok' = rt_ok;
+}.ok;
