@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 # ZedPL Universal Installer for Linux and macOS (https://zedpl.org/install.sh)
-# Installs zedc (compiler/LSP/MCP), zedi (interpreter/JIT/REPL), and zedsh (shell)
+# Installs zedc (host-only static compiler/LSP/MCP), zedc-cross (cross-target driver),
+# zedi (interpreter/JIT/REPL), zedsh (shell), runtime shims (lib/zed/rt_shim.o,
+# share/zed/rt_shim.c), and orthogonal backend dynlibs (lib/zed/backends/libzed_*)
 # with mandatory SHA-256 verification against SHA256SUMS.txt and pre-switch
-# verification of all three binaries before moving staged binaries into place.
+# verification of all binaries before moving staged artifacts into place.
 set -eu
 
 REPO="ZedPL/zedc"
@@ -112,17 +114,48 @@ main() {
   SRC_BIN_DIR="${SRC_ROOT}/bin"
   SRC_RT_OBJ="${SRC_ROOT}/lib/zed/rt_shim.o"
   SRC_RT_C="${SRC_ROOT}/share/zed/rt_shim.c"
+  SRC_BACKENDS_DIR="${SRC_ROOT}/lib/zed/backends"
+
   for bin in zedc zedi zedsh; do
     SRC="${SRC_BIN_DIR}/${bin}"
-    [ -e "$SRC" ] || die "expected binary missing from archive: ${bin}"
+    [ -e "$SRC" ] || [ -L "$SRC" ] || die "expected binary missing from archive: ${bin}"
   done
+
+  HAS_CROSS=0
+  INSTALL_BINS="zedc zedi zedsh"
+  if [ -e "${SRC_BIN_DIR}/zedc-cross" ] || [ -L "${SRC_BIN_DIR}/zedc-cross" ]; then
+    HAS_CROSS=1
+    INSTALL_BINS="zedc zedc-cross zedi zedsh"
+  elif [ "${ZED_REQUIRE_CROSS:-0}" = "1" ]; then
+    die "expected cross-compiler binary missing from archive: zedc-cross"
+  fi
+
   if [ "${ZED_REQUIRE_RT_SHIM:-0}" = "1" ]; then
     [ -s "$SRC_RT_OBJ" ] || die "expected runtime shim missing from archive: lib/zed/rt_shim.o"
     [ -s "$SRC_RT_C" ] || die "expected runtime shim missing from archive: share/zed/rt_shim.c"
   fi
 
-  NORM_INSTALL_DIR="${INSTALL_DIR%/}"
+  HAS_BACKENDS=0
+  if [ -d "$SRC_BACKENDS_DIR" ]; then
+    for be_file in "${SRC_BACKENDS_DIR}"/libzed_*; do
+      if [ -f "$be_file" ] || [ -L "$be_file" ]; then
+        HAS_BACKENDS=1
+        break
+      fi
+    done
+  fi
+  if [ "${ZED_REQUIRE_BACKENDS:-0}" = "1" ] && [ "$HAS_BACKENDS" -ne 1 ]; then
+    die "expected backend dynlibs missing from archive: lib/zed/backends/libzed_*"
+  fi
+
+  # Strip ALL trailing slashes (POSIX while loop) so ~/.local/bin/ and ~/.local/bin///
+  # normalize to ~/.local/bin and PREFIX_DIR resolves cleanly to ~/.local (NEVER bin/lib).
+  NORM_INSTALL_DIR="$INSTALL_DIR"
+  while [ "$NORM_INSTALL_DIR" != "/" ] && [ "${NORM_INSTALL_DIR%/}" != "$NORM_INSTALL_DIR" ]; do
+    NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"
+  done
   [ -n "$NORM_INSTALL_DIR" ] || NORM_INSTALL_DIR="/"
+
   case "$(basename "$NORM_INSTALL_DIR")" in
     bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;
     *)   PREFIX_DIR="$NORM_INSTALL_DIR" ;;
@@ -131,17 +164,25 @@ main() {
     /)
       RT_LIB_DIR="/lib/zed"
       RT_SHARE_DIR="/share/zed"
+      DEFAULT_BACKENDS_DIR="/lib/zed/backends"
       ;;
     *)
       RT_LIB_DIR="${PREFIX_DIR}/lib/zed"
       RT_SHARE_DIR="${PREFIX_DIR}/share/zed"
+      DEFAULT_BACKENDS_DIR="${PREFIX_DIR}/lib/zed/backends"
       ;;
   esac
 
-  mkdir -p "$INSTALL_DIR"
-  STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.zedpl-stage.XXXXXX")"
+  BACKENDS_DIR="${ZED_LIB_DIR:-$DEFAULT_BACKENDS_DIR}"
+  while [ "$BACKENDS_DIR" != "/" ] && [ "${BACKENDS_DIR%/}" != "$BACKENDS_DIR" ]; do
+    BACKENDS_DIR="${BACKENDS_DIR%/}"
+  done
+  [ -n "$BACKENDS_DIR" ] || BACKENDS_DIR="/"
 
-  for bin in zedc zedi zedsh; do
+  mkdir -p "$NORM_INSTALL_DIR"
+  STAGE_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-stage.XXXXXX")"
+
+  for bin in $INSTALL_BINS; do
     SRC="${SRC_BIN_DIR}/${bin}"
     if [ -L "$SRC" ]; then
       cp -P "$SRC" "${STAGE_DIR}/${bin}"
@@ -159,8 +200,19 @@ main() {
     install -m 0644 "$SRC_RT_C" "${STAGE_DIR}/rt_shim.c"
     HAS_RT_C=1
   fi
+  if [ "$HAS_BACKENDS" -eq 1 ]; then
+    mkdir -p "${STAGE_DIR}/backends"
+    for be_file in "${SRC_BACKENDS_DIR}"/libzed_*; do
+      if [ -L "$be_file" ]; then
+        cp -P "$be_file" "${STAGE_DIR}/backends/$(basename "$be_file")"
+      elif [ -f "$be_file" ]; then
+        [ -s "$be_file" ] || die "empty backend dynlib in archive: $(basename "$be_file")"
+        install -m 0755 "$be_file" "${STAGE_DIR}/backends/$(basename "$be_file")"
+      fi
+    done
+  fi
 
-  for bin in zedc zedi zedsh; do
+  for bin in $INSTALL_BINS; do
     [ -x "${STAGE_DIR}/${bin}" ] || die "staged binary is not executable: ${bin}"
     if ! "${STAGE_DIR}/${bin}" --version >/dev/null 2>&1; then
       if [ "$OS_TAG" = "linux" ]; then
@@ -177,8 +229,8 @@ main() {
     die "pre-install verification failed for zedc --version; active installation untouched"
   fi
 
-  for bin in zedc zedi zedsh; do
-    mv -f "${STAGE_DIR}/${bin}" "${INSTALL_DIR}/${bin}"
+  for bin in $INSTALL_BINS; do
+    mv -f "${STAGE_DIR}/${bin}" "${NORM_INSTALL_DIR}/${bin}"
   done
   if [ "$HAS_RT_OBJ" -eq 1 ]; then
     mkdir -p "$RT_LIB_DIR"
@@ -188,16 +240,36 @@ main() {
     mkdir -p "$RT_SHARE_DIR"
     mv -f "${STAGE_DIR}/rt_shim.c" "${RT_SHARE_DIR}/rt_shim.c"
   fi
+  if [ "$HAS_BACKENDS" -eq 1 ]; then
+    mkdir -p "$BACKENDS_DIR"
+    for be_file in "${STAGE_DIR}/backends"/libzed_*; do
+      if [ -e "$be_file" ] || [ -L "$be_file" ]; then
+        be_name="$(basename "$be_file")"
+        mv -f "$be_file" "${BACKENDS_DIR}/${be_name}"
+      fi
+    done
+    rmdir "${STAGE_DIR}/backends" 2>/dev/null || true
+  fi
   rmdir "$STAGE_DIR" 2>/dev/null || true
   STAGE_DIR=""
 
-  say "Installed zedc, zedi, and zedsh to ${INSTALL_DIR}"
+  if [ "$HAS_CROSS" -eq 1 ]; then
+    say "Installed zedc, zedc-cross, zedi, and zedsh to ${NORM_INSTALL_DIR}"
+  else
+    say "Installed zedc, zedi, and zedsh to ${NORM_INSTALL_DIR}"
+  fi
+  if [ "$HAS_BACKENDS" -eq 1 ]; then
+    say "Installed backend dynlibs to ${BACKENDS_DIR}"
+  fi
   IN_PATH=0
   OLD_IFS="$IFS"
   set -f
   IFS=":"
   for entry in ${PATH:-}; do
-    norm_entry="${entry%/}"
+    norm_entry="$entry"
+    while [ "$norm_entry" != "/" ] && [ "${norm_entry%/}" != "$norm_entry" ]; do
+      norm_entry="${norm_entry%/}"
+    done
     [ -n "$norm_entry" ] || norm_entry="/"
     if [ "$norm_entry" = "$NORM_INSTALL_DIR" ]; then
       IN_PATH=1
@@ -207,7 +279,7 @@ main() {
   IFS="$OLD_IFS"
   set +f
   if [ "$IN_PATH" -eq 0 ]; then
-    say "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\""
+    say "Add ${NORM_INSTALL_DIR} to your PATH: export PATH=\"${NORM_INSTALL_DIR}:\$PATH\""
   fi
   printf '%s\n' "$ZEDC_VER_OUT"
 }

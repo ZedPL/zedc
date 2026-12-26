@@ -1,6 +1,7 @@
 # ZedPL Universal Installer for Windows (https://zedpl.org/install.ps1)
-# Installs zedc.exe, zedi.exe, and zedsh.exe with mandatory SHA-256 verification,
-# preflight check of all three binaries, exit-code verification on --version before swap,
+# Installs zedc.exe, zedc-cross.exe, zedi.exe, and zedsh.exe plus runtime shims and
+# orthogonal backend dynlibs (lib\zed\backends\libzed_*) with mandatory SHA-256 verification,
+# preflight check of all binaries, exit-code verification on --version before swap,
 # rollback-safe activation, and exact normalized User PATH entry matching.
 $ErrorActionPreference = "Stop"
 
@@ -79,12 +80,23 @@ try {
   $ExtractDir = Join-Path $TmpDir "extract"
   Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
 
-  # Preflight all three binaries in the extracted archive before touching $InstallDir.
-  $Bins = @("zedc.exe", "zedi.exe", "zedsh.exe")
+  # Preflight all binaries in the extracted archive before touching $InstallDir.
   $SrcRoot = Join-Path $ExtractDir "zedpl-$Version-$Target"
   $SrcBinDir = Join-Path $SrcRoot "bin"
   $SrcRtObj = Join-Path $SrcRoot "lib\zed\rt_shim.o"
   $SrcRtC = Join-Path $SrcRoot "share\zed\rt_shim.c"
+  $SrcBackendsDir = Join-Path $SrcRoot "lib\zed\backends"
+
+  $SrcCross = Join-Path $SrcBinDir "zedc-cross.exe"
+  $HasCross = Test-Path -Path $SrcCross -PathType Leaf
+  if ($HasCross) {
+    $Bins = @("zedc.exe", "zedc-cross.exe", "zedi.exe", "zedsh.exe")
+  } elseif ($env:ZED_REQUIRE_CROSS -eq "1") {
+    throw "Expected cross-compiler binary missing from archive: zedc-cross.exe"
+  } else {
+    $Bins = @("zedc.exe", "zedi.exe", "zedsh.exe")
+  }
+
   foreach ($Bin in $Bins) {
     $Src = Join-Path $SrcBinDir $Bin
     if (-not (Test-Path -Path $Src -PathType Leaf)) {
@@ -97,7 +109,26 @@ try {
     throw "Expected runtime shim files (lib\zed\rt_shim.o, share\zed\rt_shim.c) missing from archive."
   }
 
-  $TrimmedInstallDir = $InstallDir.TrimEnd('\', '/')
+  $BackendFiles = @()
+  if (Test-Path -Path $SrcBackendsDir -PathType Container) {
+    $BackendFiles = @(Get-ChildItem -Path $SrcBackendsDir -Filter "libzed_*" -File)
+  }
+  if ($env:ZED_REQUIRE_BACKENDS -eq "1" -and $BackendFiles.Count -eq 0) {
+    throw "Expected backend dynlibs missing from archive: lib\zed\backends\libzed_*"
+  }
+  foreach ($BeFile in $BackendFiles) {
+    if ($BeFile.Length -le 0) {
+      throw "Empty backend dynlib in archive: $($BeFile.Name)"
+    }
+  }
+
+  # Strip ALL trailing slashes ('\' and '/') and strip leaf '\bin' so backend dynlibs
+  # land in <prefix>\lib\zed\backends\ and NEVER in <prefix>\bin\lib\...
+  $TrimmedInstallDir = $InstallDir.Trim().Replace('/', '\')
+  if ($TrimmedInstallDir -notmatch '^[A-Za-z]:\\$' -and $TrimmedInstallDir -ne '\') {
+    $TrimmedInstallDir = $TrimmedInstallDir.TrimEnd('\')
+  }
+  $InstallDir = $TrimmedInstallDir
   $InstallLeaf = Split-Path -Path $TrimmedInstallDir -Leaf
   if ([string]::Equals($InstallLeaf, "bin", [System.StringComparison]::OrdinalIgnoreCase)) {
     $PrefixDir = Split-Path -Path $TrimmedInstallDir -Parent
@@ -106,10 +137,22 @@ try {
   }
   $RtLibDir = Join-Path $PrefixDir "lib\zed"
   $RtShareDir = Join-Path $PrefixDir "share\zed"
+  $DefaultBackendsDir = Join-Path $PrefixDir "lib\zed\backends"
+  $BackendsDir = if ($env:ZED_LIB_DIR) {
+    $TrimmedLibDir = $env:ZED_LIB_DIR.Trim().Replace('/', '\')
+    if ($TrimmedLibDir -notmatch '^[A-Za-z]:\\$' -and $TrimmedLibDir -ne '\') {
+      $TrimmedLibDir = $TrimmedLibDir.TrimEnd('\')
+    }
+    $TrimmedLibDir
+  } else {
+    $DefaultBackendsDir
+  }
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
   $BackupDir = Join-Path $StageDir "backup"
+  $StageBackendsDir = Join-Path $StageDir "backends"
+  $BackupBackendsDir = Join-Path $BackupDir "backends"
   New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
   New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 
@@ -121,6 +164,12 @@ try {
   }
   if ($HasRtC) {
     Copy-Item -Path $SrcRtC -Destination (Join-Path $StageDir "rt_shim.c") -Force
+  }
+  if ($BackendFiles.Count -gt 0) {
+    New-Item -ItemType Directory -Path $StageBackendsDir -Force | Out-Null
+    foreach ($BeFile in $BackendFiles) {
+      Copy-Item -Path $BeFile.FullName -Destination (Join-Path $StageBackendsDir $BeFile.Name) -Force
+    }
   }
 
   # Verify --version exit code on every staged binary before swapping into $InstallDir.
@@ -138,9 +187,10 @@ try {
     }
   }
 
-  # Rollback-safe swap: back up existing binaries first, then move staged binaries and runtime shims into place.
+  # Rollback-safe swap: back up existing binaries, runtime shims, and backend dynlibs first.
   $BackedUp = @()
   $BackedUpRt = @()
+  $BackedUpBackends = @()
   $RtSwaps = @()
   if ($HasRtObj) {
     $RtSwaps += @{ Name = "rt_shim.o"; Dir = $RtLibDir; Dest = (Join-Path $RtLibDir "rt_shim.o") }
@@ -163,11 +213,25 @@ try {
         $BackedUpRt += $Rt
       }
     }
+    if ($BackendFiles.Count -gt 0) {
+      New-Item -ItemType Directory -Path $BackendsDir -Force | Out-Null
+      New-Item -ItemType Directory -Path $BackupBackendsDir -Force | Out-Null
+      foreach ($BeFile in $BackendFiles) {
+        $BeDest = Join-Path $BackendsDir $BeFile.Name
+        if (Test-Path -Path $BeDest -PathType Leaf) {
+          Move-Item -Path $BeDest -Destination (Join-Path $BackupBackendsDir $BeFile.Name) -Force
+          $BackedUpBackends += $BeFile.Name
+        }
+      }
+    }
     foreach ($Bin in $Bins) {
       Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
     }
     foreach ($Rt in $RtSwaps) {
       Move-Item -Path (Join-Path $StageDir $Rt.Name) -Destination $Rt.Dest -Force
+    }
+    foreach ($BeFile in $BackendFiles) {
+      Move-Item -Path (Join-Path $StageBackendsDir $BeFile.Name) -Destination (Join-Path $BackendsDir $BeFile.Name) -Force
     }
   } catch {
     foreach ($Bin in $Bins) {
@@ -181,6 +245,12 @@ try {
         Remove-Item -Path $Rt.Dest -Force -ErrorAction SilentlyContinue
       }
     }
+    foreach ($BeFile in $BackendFiles) {
+      $BeDest = Join-Path $BackendsDir $BeFile.Name
+      if (Test-Path -Path $BeDest -PathType Leaf) {
+        Remove-Item -Path $BeDest -Force -ErrorAction SilentlyContinue
+      }
+    }
     foreach ($Bin in $BackedUp) {
       $BackupPath = Join-Path $BackupDir $Bin
       if (Test-Path -Path $BackupPath -PathType Leaf) {
@@ -191,6 +261,12 @@ try {
       $BackupPath = Join-Path $BackupDir $Rt.Name
       if (Test-Path -Path $BackupPath -PathType Leaf) {
         Move-Item -Path $BackupPath -Destination $Rt.Dest -Force -ErrorAction SilentlyContinue
+      }
+    }
+    foreach ($BeName in $BackedUpBackends) {
+      $BackupPath = Join-Path $BackupBackendsDir $BeName
+      if (Test-Path -Path $BackupPath -PathType Leaf) {
+        Move-Item -Path $BackupPath -Destination (Join-Path $BackendsDir $BeName) -Force -ErrorAction SilentlyContinue
       }
     }
     throw
@@ -258,7 +334,14 @@ try {
     if ($EnvKey) { $EnvKey.Dispose() }
   }
 
-  Write-Host "Installed zedc.exe, zedi.exe, and zedsh.exe to $InstallDir"
+  if ($HasCross) {
+    Write-Host "Installed zedc.exe, zedc-cross.exe, zedi.exe, and zedsh.exe to $InstallDir"
+  } else {
+    Write-Host "Installed zedc.exe, zedi.exe, and zedsh.exe to $InstallDir"
+  }
+  if ($BackendFiles.Count -gt 0) {
+    Write-Host "Installed backend dynlibs to $BackendsDir"
+  }
   if ($ZedcVerOut) { Write-Host $ZedcVerOut }
 } finally {
   if ($StageDir) {

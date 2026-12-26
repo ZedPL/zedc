@@ -2,12 +2,15 @@
 # Single source of truth for building Arch Linux / Omarchy `.pkg.tar.zst` packages
 # (`x86_64` and `aarch64`) and pacman repository databases (`zedpl.db.tar.gz`) (P14).
 #
-# Preserves the single-binary multicall symlink layout (`zedc` + relative symlinks
-# `zedi -> zedc` and `zedsh -> zedc`).
+# Preserves the two-binary + multicall symlink layout (`zedc` host-only static +
+# `zedc-cross` cross-target compiler + relative symlinks `zedi -> zedc` and
+# `zedsh -> zedc`) plus runtime shims (`usr/lib/zed/rt_shim.o`,
+# `usr/share/zed/rt_shim.c`) and orthogonal backend dynlibs (`usr/lib/zed/backends/libzed_*`).
 #
 # Usage:
 #   packaging/omarchy/build_arch_packages.sh --tag <tag> --bundle-dir <dir> --out-dir <dir> \
-#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] [--require-repo-add] [--require-rt-shim]
+#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] \
+#     [--require-repo-add] [--require-rt-shim] [--require-cross] [--require-backends]
 #
 # Environment:
 #   ARCH_IMAGE_REF     Pinned Arch Linux container image reference with a full @sha256:<64-hex>
@@ -28,6 +31,8 @@ LICENSE_PATH=""
 MODE="docker"
 REQUIRE_REPO_ADD=0
 REQUIRE_RT_SHIM="${ZED_REQUIRE_RT_SHIM:-0}"
+REQUIRE_CROSS="${ZED_REQUIRE_CROSS:-0}"
+REQUIRE_BACKENDS="${ZED_REQUIRE_BACKENDS:-0}"
 # P7: Pinned official library/archlinux base image (2026-12-20 OCI index digest)
 ARCH_IMAGE_REF="${ARCH_IMAGE_REF:-archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334}"
 # P7: Dated Arch Linux Archive snapshot matching the pinned base image date
@@ -44,6 +49,8 @@ while [ $# -gt 0 ]; do
     --arch-archive-date) ARCH_ARCHIVE_DATE="$2"; shift 2 ;;
     --require-repo-add) REQUIRE_REPO_ADD=1; shift 1 ;;
     --require-rt-shim) REQUIRE_RT_SHIM=1; shift 1 ;;
+    --require-cross) REQUIRE_CROSS=1; shift 1 ;;
+    --require-backends) REQUIRE_BACKENDS=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -88,6 +95,8 @@ if [ "$MODE" = "docker" ]; then
   LICENSE_ABS="$(cd "$(dirname "$LICENSE_PATH")" && pwd)/$(basename "$LICENSE_PATH")"
 
   docker run --rm \
+    -e "ZED_REQUIRE_CROSS=${REQUIRE_CROSS}" \
+    -e "ZED_REQUIRE_BACKENDS=${REQUIRE_BACKENDS}" \
     -v "${BUNDLE_ABS}:/work/bundle:ro" \
     -v "${LICENSE_ABS}:/work/LICENSE:ro" \
     -v "${SCRIPT_ABS}:/work/build_arch_packages.sh:ro" \
@@ -128,6 +137,11 @@ build_pkg() {
   rm -rf "$pkgroot"
   mkdir -p "${pkgroot}/usr/bin" "${pkgroot}/usr/share/licenses/zedpl-bin"
   install -m755 "${src}/bin/zedc" "${pkgroot}/usr/bin/zedc"
+  if [ -e "${src}/bin/zedc-cross" ]; then
+    install -m755 "${src}/bin/zedc-cross" "${pkgroot}/usr/bin/zedc-cross"
+  elif [ "$REQUIRE_CROSS" = "1" ]; then
+    die "missing zedc-cross binary for ${arch}: ${src}/bin/zedc-cross"
+  fi
   ln -sf zedc "${pkgroot}/usr/bin/zedi"
   ln -sf zedc "${pkgroot}/usr/bin/zedsh"
   if [ -s "${src}/lib/zed/rt_shim.o" ] || [ -s "${src}/share/zed/rt_shim.c" ] || [ "$REQUIRE_RT_SHIM" = "1" ]; then
@@ -135,6 +149,24 @@ build_pkg() {
     [ -s "${src}/share/zed/rt_shim.c" ] || die "missing rt_shim.c for ${arch}: ${src}/share/zed/rt_shim.c"
     install -Dm644 "${src}/lib/zed/rt_shim.o" "${pkgroot}/usr/lib/zed/rt_shim.o"
     install -Dm644 "${src}/share/zed/rt_shim.c" "${pkgroot}/usr/share/zed/rt_shim.c"
+  fi
+  local has_backends=0
+  if [ -d "${src}/lib/zed/backends" ]; then
+    local be
+    for be in "${src}/lib/zed/backends"/libzed_*; do
+      if [ -L "$be" ]; then
+        mkdir -p "${pkgroot}/usr/lib/zed/backends"
+        cp -P "$be" "${pkgroot}/usr/lib/zed/backends/$(basename "$be")"
+        has_backends=1
+      elif [ -f "$be" ]; then
+        [ -s "$be" ] || die "empty backend dynlib for ${arch}: ${be}"
+        install -Dm755 "$be" "${pkgroot}/usr/lib/zed/backends/$(basename "$be")"
+        has_backends=1
+      fi
+    done
+  fi
+  if [ "$REQUIRE_BACKENDS" = "1" ] && [ "$has_backends" -ne 1 ]; then
+    die "missing backend dynlibs for ${arch}: ${src}/lib/zed/backends/libzed_*"
   fi
   install -m644 "$LICENSE_PATH" "${pkgroot}/usr/share/licenses/zedpl-bin/LICENSE"
 
@@ -144,7 +176,7 @@ build_pkg() {
     "pkgname = zedpl-bin" \
     "pkgbase = zedpl-bin" \
     "pkgver = ${VER}-1" \
-    "pkgdesc = Zed programming language toolchain (zedc compiler/LSP/MCP, zedi interpreter/JIT, zedsh shell)" \
+    "pkgdesc = Zed programming language toolchain (zedc, zedc-cross, zedi interpreter/JIT, zedsh shell)" \
     "url = https://zedpl.org/" \
     "builddate = $(date +%s)" \
     "packager = ZedPL Release Bot <release-bot@zedpl.org>" \
@@ -153,6 +185,7 @@ build_pkg() {
     "license = MIT" \
     "provides = zedpl" \
     "provides = zedc" \
+    "provides = zedc-cross" \
     "provides = zedi" \
     "provides = zedsh" \
     "conflict = zedpl" \

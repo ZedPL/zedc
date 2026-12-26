@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 // Builds @zedpl/cli + 6 platform optionalDependency packages (@zedpl/cli-{linux,darwin,win32}-{x64,arm64})
-// exposing zedc, zedi, and zedsh native binaries with zero runtime npm dependencies.
+// exposing zedc, zedc-cross, zedi, and zedsh native binaries plus lib/zed/backends/libzed_* dynlibs
+// with zero runtime npm dependencies.
 import fs from "node:fs";
 import path from "node:path";
 
 const rawArgs = process.argv.slice(2);
 let requireRtShim = process.env.ZED_REQUIRE_RT_SHIM === "1";
+let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
+let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
 const positional = [];
 for (const a of rawArgs) {
   if (a === "--require-rt-shim") requireRtShim = true;
+  else if (a === "--require-cross") requireCross = true;
+  else if (a === "--require-backends") requireBackends = true;
   else positional.push(a);
 }
 const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
   console.error(
-    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim]",
+    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim] [--require-cross] [--require-backends]",
   );
   process.exit(2);
 }
@@ -41,6 +46,16 @@ for (const p of PLATFORMS) {
     fs.copyFileSync(src, dst);
     if (!p.ext) fs.chmodSync(dst, 0o755);
   }
+  const crossSrc = path.join(binariesRoot, p.dir, "bin", `zedc-cross${p.ext}`);
+  if (fs.existsSync(crossSrc)) {
+    const crossDst = path.join(binDir, `zedc-cross${p.ext}`);
+    fs.copyFileSync(crossSrc, crossDst);
+    if (!p.ext) fs.chmodSync(crossDst, 0o755);
+  } else if (requireCross) {
+    console.error(`build_npm_packages: ERROR: missing bin/zedc-cross${p.ext} for ${p.pkg}: ${crossSrc}`);
+    process.exit(1);
+  }
+
   const rtObjSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt_shim.o");
   const rtCSrc = path.join(binariesRoot, p.dir, "share", "zed", "rt_shim.c");
   const hasRtObj = fs.existsSync(rtObjSrc) && fs.statSync(rtObjSrc).size > 0;
@@ -65,10 +80,47 @@ for (const p of PLATFORMS) {
     fs.copyFileSync(rtCSrc, rtCDst);
     fs.chmodSync(rtCDst, 0o644);
   }
+
+  const backendsSrcDir = path.join(binariesRoot, p.dir, "lib", "zed", "backends");
+  let backendEntries = [];
+  if (fs.existsSync(backendsSrcDir) && fs.statSync(backendsSrcDir).isDirectory()) {
+    backendEntries = fs
+      .readdirSync(backendsSrcDir)
+      .filter((name) => name.startsWith("libzed_"))
+      .sort()
+      .filter((name) => {
+        const st = fs.lstatSync(path.join(backendsSrcDir, name));
+        return st.isFile() || st.isSymbolicLink();
+      });
+  }
+  if (requireBackends && backendEntries.length === 0) {
+    console.error(`build_npm_packages: ERROR: missing lib/zed/backends/libzed_* for ${p.pkg}: ${backendsSrcDir}`);
+    process.exit(1);
+  }
+  if (backendEntries.length > 0) {
+    const backendsDstDir = path.join(pkgDir, "lib", "zed", "backends");
+    fs.mkdirSync(backendsDstDir, { recursive: true });
+    for (const name of backendEntries) {
+      const src = path.join(backendsSrcDir, name);
+      const dst = path.join(backendsDstDir, name);
+      const st = fs.lstatSync(src);
+      if (st.isSymbolicLink()) {
+        fs.symlinkSync(fs.readlinkSync(src), dst);
+      } else {
+        if (st.size <= 0) {
+          console.error(`build_npm_packages: ERROR: empty backend dynlib for ${p.pkg}: ${src}`);
+          process.exit(1);
+        }
+        fs.copyFileSync(src, dst);
+        if (!p.ext) fs.chmodSync(dst, 0o755);
+      }
+    }
+  }
+
   const manifest = {
     name: p.pkg,
     version,
-    description: `Native ZedPL binaries (zedc, zedi, zedsh) for ${p.os}-${p.cpu}`,
+    description: `Native ZedPL binaries (zedc, zedc-cross, zedi, zedsh) and backend dynlibs for ${p.os}-${p.cpu}`,
     license: "MIT",
     homepage: "https://zedpl.org/",
     repository: { type: "git", url: "git+https://github.com/ZedPL/zedc.git" },
@@ -137,7 +189,7 @@ child.on("exit", (code, signal) => {
 });
 `;
 
-for (const name of ["zedc", "zedi", "zedsh"]) {
+for (const name of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
   const f = path.join(mainDir, "bin", `${name}.js`);
   fs.writeFileSync(f, launcherSource, { mode: 0o755 });
 }
@@ -150,7 +202,8 @@ const cliReadme = `<p align="center">
 
 Official native binary distribution of the **Zed** programming language toolchain:
 
-- **\`zedc\`** — compiler, formatter, test/coverage runner, LSP server, and MCP server
+- **\`zedc\`** — host-only static compiler, formatter, test/coverage runner, LSP server, and MCP server
+- **\`zedc-cross\`** — cross-target compiler powered by orthogonal \`libzed_{be,os}_*\` backend dynlibs
 - **\`zedi\`** — interactive interpreter/JIT script runner and REPL
 - **\`zedsh\`** — interactive shell
 
@@ -171,12 +224,13 @@ fs.writeFileSync(path.join(mainDir, "README.md"), cliReadme, "utf8");
 const mainPkg = {
   name: "@zedpl/cli",
   version,
-  description: "Zed programming language toolchain: zedc compiler, zedi interpreter/JIT, zedsh shell",
+  description: "Zed programming language toolchain: zedc, zedc-cross, zedi interpreter/JIT, zedsh shell",
   license: "MIT",
   homepage: "https://zedpl.org/",
   repository: { type: "git", url: "git+https://github.com/ZedPL/zedc.git" },
   bin: {
     zedc: "bin/zedc.js",
+    "zedc-cross": "bin/zedc-cross.js",
     zedi: "bin/zedi.js",
     zedsh: "bin/zedsh.js",
   },

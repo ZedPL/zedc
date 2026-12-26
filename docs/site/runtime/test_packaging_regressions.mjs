@@ -865,4 +865,77 @@ async function withServer(handler, fn) {
   });
 }
 
+// 11. v0.9.1 two-binary & orthogonal backend dynlib regression check:
+//     install.sh strips ALL trailing slashes (bin, bin/, bin///), installs all 4 binaries
+//     (zedc, zedc-cross, zedi, zedsh) into .local/bin/ and backends into .local/lib/zed/backends/,
+//     NEVER creates .local/bin/lib, and verifies zedc-cross --version before atomic swap.
+{
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'zed-v091-site-'));
+  try {
+    const osName = process.platform === 'darwin' ? 'macos' : 'linux';
+    const archName = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    const target = `${archName}-${osName}`;
+    const ver = 'v0.9.1';
+    const archiveName = `zedpl-${ver}-${target}.tar.xz`;
+
+    const root = path.join(tmpDir, 'arc');
+    const top = path.join(root, `zedpl-${ver}-${target}`);
+    await fs.mkdir(path.join(top, 'bin'), { recursive: true });
+    await fs.mkdir(path.join(top, 'lib/zed/backends'), { recursive: true });
+    await fs.mkdir(path.join(top, 'share/zed'), { recursive: true });
+    for (const bin of ['zedc', 'zedc-cross', 'zedi', 'zedsh']) {
+      await fs.writeFile(path.join(top, 'bin', bin), `#!/usr/bin/env sh\necho "${bin} 0.9.1"\n`, { mode: 0o755 });
+    }
+    await fs.writeFile(path.join(top, 'lib/zed/rt_shim.o'), 'OBJ');
+    await fs.writeFile(path.join(top, 'share/zed/rt_shim.c'), '/* rt */\n');
+    await fs.writeFile(path.join(top, 'lib/zed/backends/libzed_be_x64.so'), 'BE_X64', { mode: 0o755 });
+    const arcPath = path.join(tmpDir, archiveName);
+    execFileSync('tar', ['-cJf', arcPath, '-C', root, `zedpl-${ver}-${target}`]);
+    const arcBytes = await fs.readFile(arcPath);
+
+    await withServer((req, res) => {
+      if (req.url === `/${archiveName}`) {
+        res.writeHead(200);
+        res.end(arcBytes);
+      } else if (req.url === '/SHA256SUMS.txt') {
+        res.writeHead(200);
+        res.end(`${sha256Hex(arcBytes)}  ${archiveName}\n`);
+      } else {
+        res.writeHead(404);
+        res.end('not found');
+      }
+    }, async (baseUrl) => {
+      const home = path.join(tmpDir, 'home_triple');
+      const r = await runCmd(path.join(repoRoot, 'packaging/install.sh'), [], {
+        env: {
+          ...process.env,
+          HOME: home,
+          ZED_VERSION: ver,
+          ZED_INSTALL_DIR: `${home}/.local/bin///`,
+          ZED_DOWNLOAD_BASE_URL: baseUrl,
+          ZED_REQUIRE_BACKENDS: '1',
+          ZED_REQUIRE_CROSS: '1',
+        },
+      });
+      assert.equal(r.status, 0, `v0.9.1 install.sh failed: ${r.stderr}`);
+      for (const bin of ['zedc', 'zedc-cross', 'zedi', 'zedsh']) {
+        assert.equal(
+          execFileSync(path.join(home, '.local/bin', bin), ['--version'], { encoding: 'utf8' }).trim(),
+          `${bin} 0.9.1`,
+        );
+      }
+      assert.equal(
+        await fs.readFile(path.join(home, '.local/lib/zed/backends/libzed_be_x64.so'), 'utf8'),
+        'BE_X64',
+      );
+      await assert.rejects(
+        () => fs.access(path.join(home, '.local/bin/lib')),
+        'v0.9.1: install.sh must NEVER create .local/bin/lib',
+      );
+    });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 console.log('PACKAGING_AUDIT_REGRESSIONS_OK');

@@ -1,5 +1,5 @@
 {
-  description = "Zed programming language pure-Zed self-hosted toolchain (zedc compiler, zedi interpreter/JIT, zedsh shell)";
+  description = "Zed programming language pure-Zed self-hosted toolchain (zedc, zedc-cross, zedi interpreter/JIT, zedsh shell)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -103,6 +103,12 @@
               mkdir -p "$out/bin" "$out/lib/zed" "$out/share/zed"
               cp "$stage_bin/zedc" "$out/bin/zedc"
               chmod +x "$out/bin/zedc"
+              if [ -L "$stage_bin/zedc-cross" ]; then
+                cp -P "$stage_bin/zedc-cross" "$out/bin/zedc-cross"
+              elif [ -f "$stage_bin/zedc-cross" ]; then
+                cp "$stage_bin/zedc-cross" "$out/bin/zedc-cross"
+                chmod +x "$out/bin/zedc-cross"
+              fi
               for tool in zedi zedsh; do
                 if [ -L "$stage_bin/$tool" ]; then
                   cp -P "$stage_bin/$tool" "$out/bin/$tool"
@@ -117,10 +123,21 @@
               chmod 0644 "$out/lib/zed/rt_shim.o"
               cp "$stage_root/share/zed/rt_shim.c" "$out/share/zed/rt_shim.c"
               chmod 0644 "$out/share/zed/rt_shim.c"
+              if [ -d "$stage_root/lib/zed/backends" ]; then
+                mkdir -p "$out/lib/zed/backends"
+                for be in "$stage_root/lib/zed/backends"/libzed_*; do
+                  if [ -L "$be" ]; then
+                    cp -P "$be" "$out/lib/zed/backends/$(basename "$be")"
+                  elif [ -f "$be" ]; then
+                    cp "$be" "$out/lib/zed/backends/$(basename "$be")"
+                    chmod 0755 "$out/lib/zed/backends/$(basename "$be")"
+                  fi
+                done
+              fi
               runHook postInstall
             '';
             meta = with pkgs.lib; {
-              description = "Zed programming language pure-Zed compiler (zedc), interpreter/JIT (zedi), and shell (zedsh)";
+              description = "Zed programming language pure-Zed compiler (zedc, zedc-cross), interpreter/JIT (zedi), and shell (zedsh)";
               homepage = "https://zedpl.org/";
               license = licenses.mit;
               mainProgram = "zedc";
@@ -137,6 +154,10 @@
           zedc = {
             type = "app";
             program = "${self.packages.${system}.zedpl}/bin/zedc";
+          };
+          zedc-cross = {
+            type = "app";
+            program = "${self.packages.${system}.zedpl}/bin/zedc-cross";
           };
           zedi = {
             type = "app";

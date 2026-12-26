@@ -3,7 +3,8 @@
 # and pre-publish smoke testing @zedpl/cli + 6 platform npm packages (P1 & P14).
 #
 # Usage:
-#   packaging/npm/pack_and_smoke_test_npm.sh <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-rt-shim]
+#   packaging/npm/pack_and_smoke_test_npm.sh <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> \
+#     [--require-rt-shim] [--require-cross] [--require-backends]
 set -euo pipefail
 
 die() {
@@ -12,15 +13,19 @@ die() {
 }
 
 REQUIRE_RT_SHIM="${ZED_REQUIRE_RT_SHIM:-0}"
+REQUIRE_CROSS="${ZED_REQUIRE_CROSS:-0}"
+REQUIRE_BACKENDS="${ZED_REQUIRE_BACKENDS:-0}"
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --require-rt-shim) REQUIRE_RT_SHIM=1; shift ;;
+    --require-cross) REQUIRE_CROSS=1; shift ;;
+    --require-backends) REQUIRE_BACKENDS=1; shift ;;
     *) POSITIONAL+=("$1"); shift ;;
   esac
 done
 
-[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-rt-shim]"
+[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-rt-shim] [--require-cross] [--require-backends]"
 
 TAG_NAME="${POSITIONAL[0]}"
 BINARIES_ROOT="${POSITIONAL[1]}"
@@ -32,6 +37,12 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_ARGS=("$TAG_NAME" "$BINARIES_ROOT" "$OUT_NPM_DIR")
 if [ "$REQUIRE_RT_SHIM" = "1" ]; then
   BUILD_ARGS+=(--require-rt-shim)
+fi
+if [ "$REQUIRE_CROSS" = "1" ]; then
+  BUILD_ARGS+=(--require-cross)
+fi
+if [ "$REQUIRE_BACKENDS" = "1" ]; then
+  BUILD_ARGS+=(--require-backends)
 fi
 node "$REPO_ROOT/packaging/npm/build_npm_packages.mjs" "${BUILD_ARGS[@]}"
 
@@ -73,7 +84,13 @@ HOST_TGZ="${HOST_TGZ_LIST[0]}"
 
 # Verify 0755 execute permission bits are preserved in the packed platform tarball.
 TAR_LISTING="$(tar -tvzf "$HOST_TGZ")"
-for bin in zedc zedi zedsh; do
+CHECK_BINS=(zedc zedi zedsh)
+CHECK_CROSS=0
+if [ "$REQUIRE_CROSS" = "1" ] || [ -e "${HOST_BIN_DIR}/bin/zedc-cross" ]; then
+  CHECK_CROSS=1
+  CHECK_BINS=(zedc zedc-cross zedi zedsh)
+fi
+for bin in "${CHECK_BINS[@]}"; do
   if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/bin/${bin}$"; then
     die "expected 0755 executable mode for package/bin/${bin} in ${HOST_TGZ}"
   fi
@@ -90,6 +107,15 @@ if [ "$REQUIRE_RT_SHIM" = "1" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt_shim.o" ] ||
   fi
 fi
 
+CHECK_BACKENDS=0
+HOST_BACKENDS=("${HOST_BIN_DIR}/lib/zed/backends"/libzed_*)
+if [ "$REQUIRE_BACKENDS" = "1" ] || [ "${#HOST_BACKENDS[@]}" -gt 0 ]; then
+  CHECK_BACKENDS=1
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/backends/libzed_"; then
+    die "expected package/lib/zed/backends/libzed_* in ${HOST_TGZ}"
+  fi
+fi
+
 SMOKE_DIR="$(mktemp -d)"
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -98,10 +124,13 @@ trap 'rm -rf "$SMOKE_DIR"' EXIT
 
 npm --prefix "$SMOKE_DIR" install --no-audit --no-fund --omit=optional "$HOST_TGZ" "$CLI_TGZ"
 "$SMOKE_DIR/node_modules/.bin/zedc" --version
+if [ "$CHECK_CROSS" -eq 1 ]; then
+  "$SMOKE_DIR/node_modules/.bin/zedc-cross" --version
+fi
 "$SMOKE_DIR/node_modules/.bin/zedi" --version
 "$SMOKE_DIR/node_modules/.bin/zedsh" --version
+HOST_PKG_DIR="${SMOKE_DIR}/node_modules/@zedpl/cli-${NPM_OS}-${NPM_ARCH}"
 if [ "$CHECK_RT_SHIM" -eq 1 ]; then
-  HOST_PKG_DIR="${SMOKE_DIR}/node_modules/@zedpl/cli-${NPM_OS}-${NPM_ARCH}"
   [ -s "${HOST_PKG_DIR}/lib/zed/rt_shim.o" ] || die "installed npm package missing lib/zed/rt_shim.o"
   [ -s "${HOST_PKG_DIR}/share/zed/rt_shim.c" ] || die "installed npm package missing share/zed/rt_shim.c"
   # If installed zedc is a real native binary (not a mock shell script), smoke-test native build.
@@ -113,5 +142,12 @@ if [ "$CHECK_RT_SHIM" -eq 1 ]; then
     BUILD_OUT="$("${WORK_DIR}/one.bin" | tr -d '\r\n')"
     [ "$BUILD_OUT" = "hello" ] || die "npm-installed zedc build output mismatch: expected 'hello', got '${BUILD_OUT}'"
   fi
+fi
+if [ "$CHECK_BACKENDS" -eq 1 ]; then
+  INSTALLED_BACKENDS=("${HOST_PKG_DIR}/lib/zed/backends"/libzed_*)
+  [ "${#INSTALLED_BACKENDS[@]}" -gt 0 ] || die "installed npm package missing lib/zed/backends/libzed_*"
+  for be in "${INSTALLED_BACKENDS[@]}"; do
+    [ -s "$be" ] || [ -L "$be" ] || die "installed npm package has empty backend dynlib: ${be}"
+  done
 fi
 echo "==> Packed and smoke-tested npm tarballs for ${TAG_NAME} (${NPM_OS}-${NPM_ARCH})" >&2

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deterministic template renderer for Homebrew, Scoop, Omarchy, AUR, Fedora COPR, and Chocolatey manifests.
-// Reads SHA256SUMS.txt + version and renders all packaging/*.tmpl files into an output directory.
+// Reads SHA256SUMS.txt + version and renders all packaging/*.tmpl files into an output directory,
+// failing closed on any unexpanded placeholder or invalid JSON output.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -10,8 +11,15 @@ if (!versionArg || !sumsPath || !outDir) {
   process.exit(2);
 }
 
-const version = versionArg.replace(/^v/, "");
-const iconRef = iconRefArg || `v${version}`;
+const version = versionArg.replace(/^v/, "").trim();
+if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+  throw new Error(`Invalid SemVer version: ${versionArg}`);
+}
+const iconRef = (iconRefArg || `v${version}`).trim();
+if (!iconRef || /__[A-Z][A-Z0-9_]+__/.test(iconRef)) {
+  throw new Error(`Invalid iconRef: ${iconRef}`);
+}
+
 const sumsRaw = fs.readFileSync(sumsPath, "utf8");
 const checksums = new Map();
 for (const line of sumsRaw.split(/\r?\n/)) {
@@ -40,6 +48,15 @@ function render(srcRel, dstRel) {
   let txt = fs.readFileSync(srcRel, "utf8");
   for (const [k, v] of Object.entries(vars)) {
     txt = txt.split(k).join(v);
+  }
+  const leftover = txt.match(/__[A-Z][A-Z0-9_]+__/g);
+  if (leftover) {
+    throw new Error(
+      `Unexpanded placeholder(s) in ${srcRel} -> ${dstRel}: ${[...new Set(leftover)].join(", ")}`,
+    );
+  }
+  if (dstRel.endsWith(".json")) {
+    JSON.parse(txt);
   }
   const dst = path.join(outDir, dstRel);
   fs.mkdirSync(path.dirname(dst), { recursive: true });

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Zero-dependency PEP 427 native binary wheel builder for PyPI (`uv tool install zedpl` / `pipx install zedpl`).
-// Produces 6 platform wheels shipping zedc, zedi, and zedsh native executables in zedpl.data/scripts/
-// plus runtime shims in zedpl.data/data/{lib/zed/rt_shim.o,share/zed/rt_shim.c}.
+// Produces 6 platform wheels shipping zedc, zedc-cross, zedi, and zedsh native executables in
+// zedpl.data/scripts/ plus runtime shims in zedpl.data/data/{lib/zed/rt_shim.o,share/zed/rt_shim.c}
+// and orthogonal backend dynlibs in zedpl.data/data/lib/zed/backends/libzed_*.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,15 +10,19 @@ import zlib from "node:zlib";
 
 const rawArgs = process.argv.slice(2);
 let requireRtShim = process.env.ZED_REQUIRE_RT_SHIM === "1";
+let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
+let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
 const positional = [];
 for (const a of rawArgs) {
   if (a === "--require-rt-shim") requireRtShim = true;
+  else if (a === "--require-cross") requireCross = true;
+  else if (a === "--require-backends") requireBackends = true;
   else positional.push(a);
 }
 const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
   console.error(
-    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim]",
+    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim] [--require-cross] [--require-backends]",
   );
   process.exit(2);
 }
@@ -122,7 +127,7 @@ const metadata = Buffer.from(
     "Metadata-Version: 2.1",
     "Name: zedpl",
     `Version: ${version}`,
-    "Summary: Zed programming language toolchain (zedc compiler, zedi interpreter/JIT, zedsh shell)",
+    "Summary: Zed programming language toolchain (zedc, zedc-cross, zedi interpreter/JIT, zedsh shell)",
     "Home-page: https://zedpl.org/",
     "License: MIT",
     "Project-URL: Source, https://github.com/ZedPL/zedc",
@@ -134,14 +139,14 @@ const metadata = Buffer.from(
     "",
     "# Zed Programming Language (`zedpl`)",
     "",
-    "Official native binary distribution of the Zed programming language toolchain (`zedc`, `zedi`, `zedsh`).",
+    "Official native binary distribution of the Zed programming language toolchain (`zedc`, `zedc-cross`, `zedi`, `zedsh`) and orthogonal `libzed_{be,os}_*` backend dynlibs.",
     "",
   ].join("\n"),
   "utf8",
 );
 
 const initPy = Buffer.from(
-  `"""ZedPL toolchain package (ships native zedc, zedi, and zedsh binaries)."""\n__version__ = "${version}"\n`,
+  `"""ZedPL toolchain package (ships native zedc, zedc-cross, zedi, and zedsh binaries)."""\n__version__ = "${version}"\n`,
   "utf8",
 );
 
@@ -164,6 +169,18 @@ for (const w of WHEELS) {
       mode: 0o100755,
     });
   }
+  const crossSrc = path.join(binariesRoot, w.dir, "bin", `zedc-cross${w.ext}`);
+  if (fs.existsSync(crossSrc)) {
+    entries.push({
+      name: `${dataScripts}/zedc-cross${w.ext}`,
+      data: fs.readFileSync(crossSrc),
+      mode: 0o100755,
+    });
+  } else if (requireCross) {
+    console.error(`build_wheels: ERROR: missing bin/zedc-cross${w.ext} for ${w.dir}: ${crossSrc}`);
+    process.exit(1);
+  }
+
   const rtObjSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt_shim.o");
   const rtCSrc = path.join(binariesRoot, w.dir, "share", "zed", "rt_shim.c");
   const hasRtObj = fs.existsSync(rtObjSrc) && fs.statSync(rtObjSrc).size > 0;
@@ -188,6 +205,34 @@ for (const w of WHEELS) {
       mode: 0o100644,
     });
   }
+
+  const backendsSrcDir = path.join(binariesRoot, w.dir, "lib", "zed", "backends");
+  let backendFiles = [];
+  if (fs.existsSync(backendsSrcDir) && fs.statSync(backendsSrcDir).isDirectory()) {
+    backendFiles = fs
+      .readdirSync(backendsSrcDir)
+      .filter((name) => name.startsWith("libzed_"))
+      .sort()
+      .filter((name) => fs.statSync(path.join(backendsSrcDir, name)).isFile());
+  }
+  if (requireBackends && backendFiles.length === 0) {
+    console.error(`build_wheels: ERROR: missing lib/zed/backends/libzed_* for ${w.dir}: ${backendsSrcDir}`);
+    process.exit(1);
+  }
+  for (const name of backendFiles) {
+    const src = path.join(backendsSrcDir, name);
+    const data = fs.readFileSync(src);
+    if (data.length === 0) {
+      console.error(`build_wheels: ERROR: empty backend dynlib for ${w.dir}: ${src}`);
+      process.exit(1);
+    }
+    entries.push({
+      name: `${dataRoot}/lib/zed/backends/${name}`,
+      data,
+      mode: w.ext ? 0o100644 : 0o100755,
+    });
+  }
+
   const recordLines = entries.map((e) => `${e.name},sha256=${sha256B64Url(e.data)},${e.data.length}`);
   const recordPath = `${distInfo}/RECORD`;
   recordLines.push(`${recordPath},,`);

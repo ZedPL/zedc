@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Zero-dependency PEP 427 & manylinux_2_34 ELF glibc verifier for built PyPI wheels (P4).
 // Verifies wheel filenames, WHEEL metadata tags, RECORD SHA-256 digests, Unix execute modes,
-// ELF architecture (x86_64/aarch64), and that no required non-weak GLIBC_X.Y symbol version
-// exceeds the declared manylinux_<major>_<minor> wheel tag.
+// ELF architecture (x86_64/aarch64), orthogonal backend dynlibs in data/lib/zed/backends/,
+// and that no required non-weak GLIBC_X.Y symbol version exceeds the declared manylinux_<major>_<minor> wheel tag.
 //
 // Usage:
-//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim]
+//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim] [--require-cross] [--require-backends]
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,10 +16,14 @@ import { execFileSync } from "node:child_process";
 const args = process.argv.slice(2);
 let requireElf = false;
 let requireRtShimFlag = process.env.ZED_REQUIRE_RT_SHIM === "1";
+let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
+let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
 const positional = [];
 for (const a of args) {
   if (a === "--require-elf") requireElf = true;
   else if (a === "--require-rt-shim") requireRtShimFlag = true;
+  else if (a === "--require-cross") requireCross = true;
+  else if (a === "--require-backends") requireBackends = true;
   else positional.push(a);
 }
 const requireRtShim = requireRtShimFlag || requireElf;
@@ -27,7 +31,7 @@ const requireRtShim = requireRtShimFlag || requireElf;
 const [versionArg, wheelsDir] = positional;
 if (!versionArg || !wheelsDir) {
   console.error(
-    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim]",
+    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim] [--require-cross] [--require-backends]",
   );
   process.exit(2);
 }
@@ -256,7 +260,15 @@ try {
     }
 
     let maxGlibc = null;
-    for (const bin of ["zedc", "zedi", "zedsh"]) {
+    const scriptBins = ["zedc", "zedi", "zedsh"];
+    const crossScriptName = `${dataScripts}/zedc-cross${spec.ext}`;
+    if (entries.has(crossScriptName)) {
+      scriptBins.push("zedc-cross");
+    } else if (requireCross) {
+      fail(`${whlName}: missing packaged cross-compiler script ${crossScriptName}`);
+    }
+
+    for (const bin of scriptBins) {
       const scriptName = `${dataScripts}/${bin}${spec.ext}`;
       const ent = entries.get(scriptName);
       if (!ent) fail(`${whlName}: missing packaged script ${scriptName}`);
@@ -280,6 +292,25 @@ try {
         fail(`${whlName}: missing or empty packaged runtime shim ${rtCName}`);
       }
     }
+
+    const backendPrefix = `${dataRoot}/lib/zed/backends/libzed_`;
+    const backendEntries = [...entries.values()].filter((e) => e.name.startsWith(backendPrefix));
+    if (requireBackends && backendEntries.length === 0) {
+      fail(`${whlName}: missing packaged orthogonal backend dynlibs under ${dataRoot}/lib/zed/backends/`);
+    }
+    for (const beEnt of backendEntries) {
+      if (beEnt.data.length === 0) {
+        fail(`${whlName}: empty packaged backend dynlib ${beEnt.name}`);
+      }
+      if (!spec.ext && (beEnt.mode & 0o111) !== 0o111) {
+        fail(`${whlName}: ${beEnt.name} lacks executable bits (mode 0o${beEnt.mode.toString(8)})`);
+      }
+      if (spec.linuxArch) {
+        const ver = checkElfGlibc(whlName, beEnt.name, beEnt.data, spec, tmpDir);
+        if (ver && (!maxGlibc || cmpVer(ver, maxGlibc) > 0)) maxGlibc = ver;
+      }
+    }
+
     if (spec.linuxArch) {
       const glibcSummary = maxGlibc ? `GLIBC_${maxGlibc[0]}.${maxGlibc[1]}` : "non-ELF/static";
       console.log(`Verified ${whlName} (tag=${spec.tag}, max_glibc=${glibcSummary})`);
