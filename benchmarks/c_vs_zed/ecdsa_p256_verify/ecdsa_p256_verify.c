@@ -118,6 +118,7 @@ static U256 u256_from_be(const uint8_t b[32]) {
     return r;
 }
 
+#ifndef ECDSA_P256_VERIFY_NO_MAIN
 static void u256_to_be(U256 a, uint8_t out[32]) {
     for (int i = 0; i < 4; i++) {
         int o = (3 - i) * 8;
@@ -132,6 +133,7 @@ static void u256_to_be(U256 a, uint8_t out[32]) {
         out[o + 7] = (uint8_t)w;
     }
 }
+#endif
 
 static U256 mod_add(U256 a, U256 b, U256 mod) {
     U256 s;
@@ -398,6 +400,37 @@ static U256 u256_from_hex(const char *s) {
     return u256_from_be(b);
 }
 
+static int run_kat_self_test(U256 d_kat, U256 qx_kat, U256 qy_kat,
+                             U256 z_kat, U256 k_kat, U256 r_kat, U256 s_kat,
+                             const JacPt gtab[16], JacPt g_pt) {
+    AffPt q_kat_m = {{{0ULL, 0ULL, 0ULL, 0ULL}}, {{0ULL, 0ULL, 0ULL, 0ULL}}};
+    if (!jac_to_aff(jac_mul_tab(d_kat, gtab), &q_kat_m)) {
+        return 0;
+    }
+    if (!u256_eq(fp_from_mont(q_kat_m.x), qx_kat) ||
+        !u256_eq(fp_from_mont(q_kat_m.y), qy_kat)) {
+        return 0;
+    }
+    U256 r_got = {{0ULL, 0ULL, 0ULL, 0ULL}};
+    U256 s_got = {{0ULL, 0ULL, 0ULL, 0ULL}};
+    if (!ecdsa_sign(d_kat, z_kat, k_kat, gtab, &r_got, &s_got)) {
+        return 0;
+    }
+    if (!u256_eq(r_got, r_kat) || !u256_eq(s_got, s_kat)) {
+        return 0;
+    }
+    if (!ecdsa_verify(q_kat_m, z_kat, r_got, s_got, g_pt)) {
+        return 0;
+    }
+    U256 s_bad_kat = s_got;
+    s_bad_kat.v[0] ^= 1ULL;
+    if (ecdsa_verify(q_kat_m, z_kat, r_got, s_bad_kat, g_pt)) {
+        return 0;
+    }
+    return 1;
+}
+
+#ifndef ECDSA_P256_VERIFY_NO_MAIN
 static uint64_t fnv64_bytes(uint64_t h, const uint8_t *b, int n) {
     for (int i = 0; i < n; i++) {
         h ^= (uint64_t)b[i];
@@ -455,21 +488,7 @@ int main(int argc, char **argv) {
     U256 r_kat = u256_from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
     U256 s_kat = u256_from_hex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
 
-    AffPt q_kat_m;
-    if (!jac_to_aff(jac_mul_tab(d_kat, gtab), &q_kat_m) ||
-        !u256_eq(fp_from_mont(q_kat_m.x), qx_kat) ||
-        !u256_eq(fp_from_mont(q_kat_m.y), qy_kat)) {
-        return 1;
-    }
-    U256 r_got, s_got;
-    if (!ecdsa_sign(d_kat, z_kat, k_kat, gtab, &r_got, &s_got) ||
-        !u256_eq(r_got, r_kat) || !u256_eq(s_got, s_kat) ||
-        !ecdsa_verify(q_kat_m, z_kat, r_got, s_got, g_pt)) {
-        return 1;
-    }
-    U256 s_bad_kat = s_got;
-    s_bad_kat.v[0] ^= 1ULL;
-    if (ecdsa_verify(q_kat_m, z_kat, r_got, s_bad_kat, g_pt)) {
+    if (!run_kat_self_test(d_kat, qx_kat, qy_kat, z_kat, k_kat, r_kat, s_kat, gtab, g_pt)) {
         return 1;
     }
     int kat_pass = 1;
@@ -492,11 +511,12 @@ int main(int argc, char **argv) {
         U256 z = u256_from_be(zb);
         U256 k = u256_from_be(kb);
 
-        AffPt q_m;
+        AffPt q_m = {{{0ULL, 0ULL, 0ULL, 0ULL}}, {{0ULL, 0ULL, 0ULL, 0ULL}}};
         if (!jac_to_aff(jac_mul_tab(d, gtab), &q_m)) {
             return 1;
         }
-        U256 r_sig, s_sig;
+        U256 r_sig = {{0ULL, 0ULL, 0ULL, 0ULL}};
+        U256 s_sig = {{0ULL, 0ULL, 0ULL, 0ULL}};
         if (!ecdsa_sign(d, z, k, gtab, &r_sig, &s_sig)) {
             return 1;
         }
@@ -533,3 +553,4 @@ int main(int argc, char **argv) {
 
     return (kat_pass == 1 && verified == num_sigs && rejected == num_sigs / 4) ? 0 : 1;
 }
+#endif
