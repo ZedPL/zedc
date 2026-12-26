@@ -1,0 +1,496 @@
+//! Stage1 type-aware `--fix-plan` repair generator and in-memory checker verifier (`PortCaps = []`, Issue
+//! #19).
+//!
+//! Discovers unhandled failure sites (`#outOfBounds`, `#divByZero`, `#notFound`, `#empty`) from parsed stage1
+//! ASTs, derives exact surface expected types (including refined `int[a..=b]` and aliases), synthesizes
+//! type-accurate fallback repairs via `diag.fix_plan_verified`, and re-checks every candidate in memory via
+//! `build_workspace_env` + `run_workspace_static_checks` + `check_workspace`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import diag.fix_plan.{fix_plan_from_diagnostics};
+import diag.fix_plan_verified as fpv;
+import diag.fix_plan_verified.{RepairVerifyResult, VerifiedFixPlan};
+import diag.model as dm;
+import diag.model.{DiagDoc};
+import diag.repair as dr;
+import diag.repair.{RepairSafety};
+import diag.text_util.{str_slice_bytes, str_trim};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import span.source.{SourceMap, source_map_new};
+import span.types.{BytePos, FileId, Span, span_new};
+import stage1_driver.cli_driver_core.{CliOutcome};
+import stage1_driver.closure_plan.{plan_workspace_closures};
+import stage1_driver.compiler_static_gate.{run_workspace_static_checks};
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+import stage1_driver.lower_frames.{ext_pool_new};
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{compile_err_message};
+import syntax.ast as ast;
+import syntax.ast.{AstArena};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+
+local type Str = Utf8String;
+
+local type Env = Map(Str, Str);
+
+local type Sites = [CandidateSite];
+
+local MAX_WALK_DEPTH = 32;
+
+local MAX_HOPS = 8;
+
+local C_COLON = 58;
+
+local C_RBRACK = 93;
+
+/// One candidate unhandled-failure repair site discovered in a parsed stage1 unit.
+struct CandidateSite { fn_name: Str, span: Span, atom: Str, expected_ty: Str, needs_parens: bool }
+
+/// Complete verified stage1 `--fix-plan` result including rendered plain and JSON reports.
+struct Stage1FixPlanResult {
+    vplan: VerifiedFixPlan,
+    sources: SourceMap,
+    has_errors: bool,
+    initial_error: Str,
+    rendered_plain: Str,
+    rendered_json: Str,
+}
+
+local struct WalkCx {
+    a: AstArena,
+    it: StringInterner,
+    src: Str,
+    fn_nm: Str,
+    ret_ty: Str,
+    al: Env,
+    env: Env,
+    h: Set(Str),
+}
+
+local sym_s(it: StringInterner, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+local ty_txt(a: AstArena, src: Str, to: TypeId | #none) -> Str = match to {
+    #none -> "",
+    tid -> match ast.arena_type_span(a, tid) {
+        #none -> "",
+        sp -> str_trim(str_slice_bytes(src, sp.start.raw, sp.end.raw)),
+    },
+};
+
+local res_al(al: Env, raw: Str) -> Str = loop k {
+    initial .cur = str_trim(raw);
+    while k < MAX_HOPS;
+    cur' = match al.get(cur) { #notFound -> cur, nxt -> str_trim(nxt) };
+}.cur;
+
+local unwrap_decl(a: AstArena, raw_id: DeclId) -> DeclId = loop k {
+    initial .id = raw_id;
+    while k < MAX_HOPS;
+    id' = match ast.arena_decl(a, id) { #annotated(an) -> an.decl, _ -> id };
+}.id;
+
+local collect_aliases(u: ParsedUnit, src: Str) -> Env = loop i {
+    initial .m: Env = Map();
+    while i < u.top_decls.len;
+    m' = match ast.arena_decl(u.arena, unwrap_decl(u.arena, gi(u.top_decls, i, -1))) {
+        #typeAlias(ta) -> {
+            (nm, ts) = (sym_s(u.it, ta.name), ty_txt(u.arena, src, ta.ty));
+            if nm != "" && ts != "" then m.set(nm, ts) else m
+        },
+        _ -> m,
+    };
+}.m;
+
+local seed_ret_h(rty: Str) -> Set(Str) = loop i {
+    initial .s: Set(Str) = Set();
+    while i < 4;
+    nm = if i == 0 { "outOfBounds" } else if i == 1 { "divByZero" } else if i == 2 { "notFound" } else {
+        "empty"
+    };
+    s' = if rty.contains("#" ++ nm) then s.insert(nm) else s;
+}.s;
+
+local add_pat_h(a: AstArena, it: StringInterner, h: Set(Str), pid: PatId) -> Set(Str) = match ast.arena_pat(
+    a,
+    pid,
+) {
+    #atom(pa) -> h.insert(sym_s(it, pa.name)),
+    #wild -> h.insert("*"),
+    #or(ps) -> loop k {
+        initial .acc = h;
+        while k < ps.len;
+        acc' = add_pat_h(a, it, acc, ps[k]);
+    }.acc,
+    _ -> h,
+};
+
+local add_pats_h(cx: WalkCx, pids: [PatId]) -> Set(Str) = loop k {
+    initial .acc = cx.h;
+    while k < pids.len;
+    pid = gi(pids, k, -1);
+    acc' = if pid >= 0 then add_pat_h(cx.a, cx.it, acc, pid) else acc;
+}.acc;
+
+local infer_ty(cx: WalkCx, eid: ExprId, d: int) -> Str = if d <= 0 { "" } else {
+    match ast.arena_expr(cx.a, eid) {
+        #name(s) -> res_al(cx.al, cx.env.get(sym_s(cx.it, s)) else #notFound -> @sentinel ""),
+        #annotated(an) -> infer_ty(cx, an.expr, d - 1),
+        #index(ix) -> {
+            rt = infer_ty(cx, ix.receiver, d - 1);
+            mv = fpv.type_str_map_val(rt);
+            res_al(
+                cx.al,
+                if mv != "" { mv } else if rt == "Bytes" { "int" } else { fpv.type_str_arr_elem(rt) },
+            )
+        },
+        #methodCall(mc) -> {
+            (mn, rt) = (sym_s(cx.it, mc.method), infer_ty(cx, mc.receiver, d - 1));
+            (mv, ae) = (fpv.type_str_map_val(rt), fpv.type_str_arr_elem(rt));
+            res_al(
+                cx.al,
+                if mn == "get" { if mv != "" then mv else ae } else if mn == "byte_at" { "int" } else if mn
+                    == "first"
+                    || mn == "last" { ae } else { "" },
+            )
+        },
+        #binary(b) -> if b.op is #intDiv || b.op is #mod then "int" else "",
+        _ -> "",
+    }
+};
+
+local push_site(
+    cx: WalkCx,
+    out: Sites,
+    eid: ExprId,
+    atom: Str,
+    exp_ty: Str,
+    et: Str,
+    np: bool,
+) -> Sites = if atom == "" || cx.h.contains("*") || cx.h.contains(atom) { out } else {
+    match ast.arena_expr_span(cx.a, eid) {
+        #none -> out,
+        sp -> out.push(
+            CandidateSite(
+                fn_name: cx.fn_nm,
+                span: sp,
+                atom:,
+                expected_ty: res_al(cx.al, if exp_ty != "" then exp_ty else et),
+                needs_parens: np,
+            ),
+        ),
+    }
+};
+
+local walk_eids(cx: WalkCx, es: [ExprId], exp_ty: Str, out0: Sites, d: int) -> Sites = loop k {
+    initial .o = out0;
+    while k < es.len;
+    o' = walk_expr(cx, gi(es, k, -1), exp_ty, false, o, d - 1);
+}.o;
+
+local walk_block(cx0: WalkCx, stmts: [int], tail: ExprId | #none, exp_ty: Str, out0: Sites, d: int) -> Sites {
+    st = loop i {
+        initial .cx = cx0;
+        initial .out = out0;
+        while i < stmts.len;
+        (cx', out') = match ast.arena_stmt(cx.a, gi(stmts, i, -1)) {
+            #bind(sb) -> {
+                bty = res_al(cx.al, ty_txt(cx.a, cx.src, sb.ty));
+                vty = if bty != "" then bty else infer_ty(cx, sb.value, MAX_HOPS);
+                e2 = if sb.targets.len == 1 && vty != "" {
+                    match sb.targets[0] { #name(s) -> cx.env.set(sym_s(cx.it, s), vty), _ -> cx.env }
+                } else { cx.env };
+                (cx with { env = e2 }, walk_expr(cx, sb.value, vty, false, out, d - 1))
+            },
+            #initial(si) -> (
+                match si.target {
+                    #typed(itd) -> cx with {
+                        env = cx.env.set(sym_s(cx.it, itd.name), res_al(cx.al, ty_txt(cx.a, cx.src, itd.ty))),
+                    },
+                    _ -> cx,
+                },
+                walk_expr(cx, si.value, "", false, out, d - 1),
+            ),
+            #return(es) -> (cx, walk_eids(cx, es, cx.ret_ty, out, d)),
+            (#expr(e) | #while(e) | #until(e)) -> (cx, walk_expr(cx, e, "", false, out, d - 1)),
+            (#push(sp) | #emit(sp)) -> (cx, walk_expr(cx, sp.value, "", false, out, d - 1)),
+            _ -> (cx, out),
+        };
+    };
+    match tail { #none -> st.out, te -> walk_expr(st.cx, te, exp_ty, false, st.out, d - 1) }
+}
+
+local walk_ctrl(cx: WalkCx, eid: ExprId, exp_ty: Str, out0: Sites, d: int) -> Sites = match ast.arena_expr(
+    cx.a,
+    eid,
+) {
+    #block(blk) -> walk_block(cx, blk.stmts, blk.tail, exp_ty, out0, d),
+    #if(ief) -> {
+        o0 = walk_expr(cx, ief.cond, "bool", false, out0, d - 1);
+        o1 = walk_expr(cx, ief.then_branch, exp_ty, false, o0, d - 1);
+        match ief.else_branch { #none -> o1, eb -> walk_expr(cx, eb, exp_ty, false, o1, d - 1) }
+    },
+    #else(ee) -> {
+        h2 = add_pats_h(cx, for a in ee.arms { a.pat else #none -> @sentinel -1 });
+        o1 = walk_expr(cx with { h = h2 }, ee.expr, exp_ty, false, out0, d - 1);
+        walk_eids(cx, for a in ee.arms { a.body }, exp_ty, o1, d)
+    },
+    #match(m) -> {
+        h2 = add_pats_h(cx, for a in m.arms { if a.guard is #none then a.pat else -1 });
+        o1 = walk_expr(cx with { h = h2 }, m.scrutinee, "", false, out0, d - 1);
+        walk_eids(cx, for a in m.arms { a.body }, exp_ty, o1, d)
+    },
+    #tuple(es) -> {
+        ts = fpv.type_str_tuple_elems(res_al(cx.al, exp_ty));
+        loop k {
+            initial .o = out0;
+            while k < es.len;
+            o' = walk_expr(cx, gi(es, k, -1), if k < ts.len then ts[k] else "", false, o, d - 1);
+        }.o
+    },
+    #array(es) -> walk_eids(cx, es, fpv.type_str_arr_elem(exp_ty), out0, d),
+    #call(c) -> {
+        o1 = walk_expr(cx, c.callee, "", true, out0, d - 1);
+        walk_eids(cx, for a in c.args { a.value else #none -> @sentinel -1 }, "", o1, d)
+    },
+    #loop(lp) -> walk_expr(cx, lp.body, "", false, out0, d - 1),
+    #for(fr) -> walk_expr(cx, fr.body, "", false, out0, d - 1),
+    #unary(u) -> walk_expr(cx, u.operand, "", true, out0, d - 1),
+    #field(ef) -> walk_expr(cx, ef.receiver, "", true, out0, d - 1),
+    _ -> out0,
+};
+
+local walk_expr(cx: WalkCx, eid: ExprId, exp_ty: Str, np: bool, out0: Sites, d: int) -> Sites = if d <= 0
+    || eid < 0 { out0 } else {
+    match ast.arena_expr(cx.a, eid) {
+        #annotated(an) -> walk_expr(cx, an.expr, exp_ty, np, out0, d - 1),
+        #index(ix) -> {
+            o1 = walk_expr(cx, ix.receiver, "", true, out0, d - 1);
+            o2 = walk_expr(cx, ix.index, "int", false, o1, d - 1);
+            rt = infer_ty(cx, ix.receiver, MAX_HOPS);
+            if fpv.type_str_tuple_elems(rt).len >= 2 { o2 } else {
+                mv = fpv.type_str_map_val(rt);
+                (atom, et) = if mv != "" { ("notFound", mv) } else if rt == "Bytes" {
+                    ("outOfBounds", "int")
+                } else { ("outOfBounds", fpv.type_str_arr_elem(rt)) };
+                push_site(cx, o2, eid, atom, exp_ty, et, np)
+            }
+        },
+        #methodCall(mc) -> {
+            o1 = walk_expr(cx, mc.receiver, "", true, out0, d - 1);
+            o2 = walk_eids(cx, for a in mc.args { a.value else #none -> @sentinel -1 }, "", o1, d);
+            (mn, rt) = (sym_s(cx.it, mc.method), infer_ty(cx, mc.receiver, MAX_HOPS));
+            (mv, ae) = (fpv.type_str_map_val(rt), fpv.type_str_arr_elem(rt));
+            (atom, et) = if mn == "get" {
+                if mv != "" { ("notFound", mv) } else if ae != "" { ("outOfBounds", ae) } else { ("", "") }
+            } else if mn == "byte_at" { ("outOfBounds", "int") } else if mn == "first" || mn == "last" {
+                ("empty", ae)
+            } else { ("", "") };
+            push_site(cx, o2, eid, atom, exp_ty, et, np)
+        },
+        #binary(b) -> {
+            is_div = b.op is #intDiv || b.op is #mod || b.op is #div;
+            sty = if is_div || b.op is #add || b.op is #sub || b.op is #mul then "int" else "";
+            o2 = walk_expr(cx, b.rhs, sty, true, walk_expr(cx, b.lhs, sty, true, out0, d - 1), d - 1);
+            if is_div then push_site(cx, o2, eid, "divByZero", exp_ty, "int", np) else o2
+        },
+        _ -> walk_ctrl(cx, eid, exp_ty, out0, d),
+    }
+};
+
+local collect_unit_sites(u: ParsedUnit, src: Str) -> Sites {
+    al = collect_aliases(u, src);
+    loop i {
+        initial .out: Sites = [];
+        while i < u.top_decls.len;
+        (fn_nm, ps, rto, body): (Str, [Param], TypeId | #none, ExprId) = match ast.arena_decl(
+            u.arena,
+            unwrap_decl(u.arena, gi(u.top_decls, i, -1)),
+        ) {
+            #function(f) -> (sym_s(u.it, f.name), f.params, f.ret_ty, f.body),
+            #method(m) -> (sym_s(u.it, m.receiver) ++ "." ++ sym_s(u.it, m.name), m.params, m.ret_ty, m.body),
+            _ -> ("", [], #none, -1),
+        };
+        out' = if body < 0 { out } else {
+            rty = res_al(al, ty_txt(u.arena, src, rto));
+            env = loop k {
+                initial .e: Env = Map();
+                while k < ps.len;
+                pt = res_al(al, ty_txt(u.arena, src, ps[k].ty));
+                e' = if pt != "" then e.set(sym_s(u.it, ps[k].name), pt) else e;
+            }.e;
+            cx = WalkCx(a: u.arena, it: u.it, src:, fn_nm:, ret_ty: rty, al:, env:, h: seed_ret_h(rty));
+            walk_expr(cx, body, rty, false, out, MAX_WALK_DEPTH)
+        };
+    }.out
+}
+
+local extract_err_atom(msg: Str) -> Str = if msg.contains("#outOfBounds") {
+    "outOfBounds"
+} else if msg.contains("#divByZero") { "divByZero" } else if msg.contains("#notFound") {
+    "notFound"
+} else if msg.contains("#empty") { "empty" } else { "" };
+
+local extract_err_fn(msg: Str) -> Str {
+    st = loop i {
+        initial .col = -1;
+        initial .rb = -1;
+        while i < msg.byte_len && rb < 0;
+        b = msg.byte_at(i);
+        col' = if col < 0 && i + 1 < msg.byte_len && b == C_COLON && msg.byte_at(i + 1) == C_COLON {
+            i
+        } else { col };
+        rb' = if col >= 0 && b == C_RBRACK then i else rb;
+    };
+    if st.col >= 0 && st.rb > st.col + 2 then str_slice_bytes(msg, st.col + 2, st.rb) else ""
+}
+
+local build_diags(sites: Sites, src: Str, f0: FileId, init_err: Str) -> [DiagDoc] = if sites.len == 0 {
+    [dm.diag_error("E_CHECK", span_new(f0, BytePos(raw: 0), BytePos(raw: 0)), init_err)]
+} else {
+    for s in sites {
+        et_s = if s.expected_ty != "" then " (expected `" ++ s.expected_ty ++ "`)" else "";
+        d0 = dm.diag_error("E_UNHANDLED_FAILURE", s.span, "unhandled failure `#" ++ s.atom ++ "`" ++ et_s);
+        match fpv.fallback_expr_for_type_str(s.expected_ty) {
+            #none -> dm.diag_with_note(d0, "no canonical literal fallback for `" ++ s.expected_ty ++ "`"),
+            fb -> {
+                raw = str_slice_bytes(src, s.span.start.raw, s.span.end.raw)
+                    ++ " else #"
+                    ++ s.atom
+                    ++ " -> "
+                    ++ fb;
+                rep = dr.repair_single(
+                    s.span,
+                    if s.needs_parens then "(" ++ raw ++ ")" else raw,
+                    "handle #" ++ s.atom ++ " with `" ++ fb ++ "` fallback",
+                );
+                dm.diag_with_repair(d0, dr.repair_with_safety(rep, #localControlOrFallback))
+            },
+        }
+    }
+};
+
+local check_ws_in_mem(ws: WorkspaceEnv) -> RepairVerifyResult = match run_workspace_static_checks(ws) {
+    #err(e) -> #err(compile_err_message(#err(e))),
+    #ok -> {
+        (n, pws) = (ws.fns.len, plan_workspace_closures(ws).ws);
+        loop i {
+            initial .exts = ext_pool_new();
+            initial .rd = rodata_pool_new();
+            initial .err: RepairVerifyResult = #ok;
+            while i < n && err is #ok;
+            sig = pws.fns[i];
+            (exts', rd', err') = match pws.units[sig.unit_idx] {
+                #outOfBounds -> (exts, rd, #err("missing unit for `" ++ sig.name ++ "`")),
+                u -> match lower_fn_to_ir_with_closures(u.arena, u.it, u.scope, sig, exts, rd) {
+                    #err(e) -> (
+                        exts,
+                        rd,
+                        #err(
+                            compile_err_message(
+                                #err(e with { msg = "[" ++ u.name ++ "::" ++ sig.name ++ "] " ++ e.msg }),
+                            ),
+                        ),
+                    ),
+                    out -> (out.exts, out.rd, err),
+                },
+            };
+        }.err
+    },
+};
+
+/// Re-checks [patched_src] in memory inside [sources] at [entry_name] via `build_workspace_env` +
+/// `run_workspace_static_checks` + function lowering strict type/failure checks.
+verify_workspace_source_in_mem(
+    sources: Env,
+    entry_name: Str,
+    patched_src: Str,
+) -> RepairVerifyResult = match build_workspace_env(sources.set(entry_name, patched_src), entry_name) {
+    #err(e) -> #err(compile_err_message(#err(e))),
+    ws -> check_ws_in_mem(ws),
+};
+
+/// Projects and in-memory verifies an explicit diagnostic list [diags] for single-module [src] using the real
+/// stage1 checker (`build_workspace_env` + `run_workspace_static_checks` + strict lowering checks).
+stage1_verify_fix_plan_for_source(src: Str, diags: [DiagDoc], max_safety: RepairSafety) -> VerifiedFixPlan {
+    base: Env = Map().set("__main", src);
+    fpv.filter_verified_fix_plan(
+        fix_plan_from_diagnostics(diags, max_safety),
+        src,
+        p -> verify_workspace_source_in_mem(base, "__main", p),
+    )
+}
+
+/// Generates and in-memory verifies a type-aware `--fix-plan` for workspace [sources] at [entry_name].
+stage1_fix_plan_for_workspace(
+    file_path: Str,
+    sources: Env,
+    entry_name: Str,
+    max_safety: RepairSafety,
+) -> Stage1FixPlanResult {
+    src = sources.get(entry_name) else #notFound -> @sentinel "";
+    (sm, f0) = source_map_new().add_file_raw(file_path, src)
+        else #fileTooLarge(_, _) -> @sentinel ((source_map_new(), FileId(raw: 0))),
+            #tooManyFiles -> @sentinel ((source_map_new(), FileId(raw: 0)));
+    (has_err, init_err, diags) = match build_workspace_env(sources, entry_name) {
+        #err(pe) -> {
+            m = compile_err_message(#err(pe));
+            (true, m, [dm.diag_error("E_PARSE", span_new(f0, BytePos(raw: 0), BytePos(raw: 0)), m)])
+        },
+        ws -> match check_ws_in_mem(ws) {
+            #ok -> (false, "", []),
+            #err(ie) -> {
+                sites = match ws.units[ws.entry_idx] { #outOfBounds -> [], u -> collect_unit_sites(u, src) };
+                (ea, ef) = (extract_err_atom(ie), extract_err_fn(ie));
+                ba = if ea == "" then sites else for s in sites where s.atom == ea { s };
+                bf = if ef == "" then [] else for s in ba where s.fn_name == ef { s };
+                (true, ie, build_diags(if bf.len > 0 then bf else ba, src, f0, ie))
+            },
+        },
+    };
+    vp = fpv.filter_verified_fix_plan(
+        fix_plan_from_diagnostics(diags, max_safety),
+        src,
+        p -> verify_workspace_source_in_mem(sources, entry_name, p),
+    );
+    Stage1FixPlanResult(
+        vplan: vp,
+        sources: sm,
+        has_errors: has_err,
+        initial_error: init_err,
+        rendered_plain: fpv.verified_fix_plan_render_plain(vp, sm),
+        rendered_json: fpv.verified_fix_plan_render_json(vp, sm),
+    )
+}
+
+/// Generates and in-memory verifies a type-aware `--fix-plan` for single-module source [src].
+stage1_fix_plan_for_source(
+    file_path: Str,
+    src: Str,
+    max_safety: RepairSafety,
+) -> Stage1FixPlanResult = stage1_fix_plan_for_workspace(
+    file_path,
+    Map().set("__main", src),
+    "__main",
+    max_safety,
+);
+
+/// CLI entrypoint for `stage1 check --fix-plan [--json] [--max-safety <tier>] <file.zed>`.
+run_stage1_fix_plan_cli(
+    file_path: Str,
+    sources: Env,
+    entry_name: Str,
+    max_safety_raw: Str,
+    json_mode: bool,
+) -> CliOutcome = match if max_safety_raw == "" { #localControlOrFallback } else {
+    dr.repair_safety_parse(max_safety_raw)
+} {
+    #none -> #fail(2, "error: invalid --max-safety tier: " ++ max_safety_raw ++ "\n"),
+    tier -> {
+        res = stage1_fix_plan_for_workspace(file_path, sources, entry_name, tier);
+        #ok(if json_mode then res.rendered_json ++ "\n" else res.rendered_plain)
+    },
+};
