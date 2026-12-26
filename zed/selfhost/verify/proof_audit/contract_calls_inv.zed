@@ -1,0 +1,426 @@
+//! Body `@invariant` verification, identifier scan, and cross-function callee `@require` call-site checking
+//! backing `verify.proof_audit.contract_verify` (`E21`, `PortCaps = []`, zero module-level maps).
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr.{Expr, ExprLoop};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{ExprId};
+import verify.discharge.rung4_util.{negate_cond};
+import verify.proof_audit.contract_discharge.{
+    FnContractOutcome,
+    record_obligation_status,
+    verify_proof_expr_obligation,
+};
+import verify.proof_audit.contract_lower.{lower_ast_expr};
+import verify.proof_audit.contract_params.{LoweredParams, lower_param_binders};
+import verify.proof_kernel.expr.{ProofExpr};
+import verify.proof_replay.text_util.{uint_to_str};
+
+local type Str = Utf8String;
+
+/// Summary of one callable's `@require` clauses used for cross-function call-site verification.
+struct CalleeRequireSpec {
+    qual: Str,
+    param_names: [Str],
+    req_exprs: [ExprId],
+    ast: AstArena,
+    intern: StringInterner,
+}
+
+local struct LoopInitPair { var_sym: SymId, init_expr: ExprId }
+
+local struct InvFrame { eid: ExprId, inits: [LoopInitPair] }
+
+local struct CallSiteFrame { eid: ExprId, path_prems: [ProofExpr] }
+
+/// Collects all `@require` / `@requires` argument expression IDs from [annots].
+collect_require_args(annots: [Annot], intern: StringInterner) -> [ExprId] = loop i {
+    initial .out: [ExprId] = [];
+    while i < annots.len;
+    k = interner_resolve_or_empty(intern, annots[i].name);
+    if (k == "require" || k == "requires") && annots[i].args.len > 0 {
+        match annots[i].args[0].value { #none -> {}, vid -> out*.push(vid) };
+    };
+}.out;
+
+/// Lowers `@require` premises for a declaration and returns `(lowered_params, req_premises, all_premises)`.
+lower_decl_requires(ast: AstArena, annots: [Annot], params: [Param], intern: StringInterner) -> (
+    LoweredParams,
+    [ProofExpr],
+    [ProofExpr],
+) {
+    lp = lower_param_binders(ast, params, intern);
+    req_ids = collect_require_args(annots, intern);
+    req_prems = loop i {
+        initial .prems: [ProofExpr] = [];
+        while i < req_ids.len;
+        match lower_ast_expr(ast, req_ids[i], intern, Map(), lp.var_syms) {
+            #ok(pe) -> prems*.push(pe),
+            #err(_) -> {},
+        };
+    }.prems;
+    (lp, req_prems, lp.type_premises.concat(req_prems))
+}
+
+/// Returns `true` iff identifier [target] appears anywhere inside surface expression [root].
+expr_mentions_ident(ast: AstArena, root: ExprId, intern: StringInterner, target: Str) -> bool {
+    loop {
+        initial stack: [ExprId] = [root];
+        initial .found = false;
+        while stack.len > 0 && !found;
+        (rest, eid) = stack.pop();
+        match arena_expr(ast, eid) {
+            #name(s) -> {
+                found' = interner_resolve_or_empty(intern, s) == target;
+                stack' = rest;
+            },
+            #unary(u) -> {
+                stack' = rest.push(u.operand);
+            },
+            #binary(b) -> {
+                stack' = rest.push(b.rhs).push(b.lhs);
+            },
+            #if(fi) -> {
+                s1 = match fi.else_branch { #none -> rest, eb -> rest.push(eb) };
+                stack' = s1.push(fi.then_branch).push(fi.cond);
+            },
+            #call(c) -> {
+                stack' = loop i {
+                    initial .acc = rest.push(c.callee);
+                    while i < c.args.len;
+                    acc' = match c.args[i].value { #none -> acc, vid -> acc.push(vid) };
+                }.acc;
+            },
+            #annotated(an) -> {
+                stack' = rest.push(an.expr);
+            },
+            #tuple(xs) -> {
+                stack' = rest.concat(xs);
+            },
+            #parBool(pb) -> {
+                stack' = rest.concat(pb.operands);
+            },
+            #block(blk) -> {
+                s1 = match blk.tail { #none -> rest, tid -> rest.push(tid) };
+                stack' = loop i {
+                    initial .acc = s1;
+                    while i < blk.stmts.len;
+                    acc' = match arena_stmt(ast, blk.stmts[i]) {
+                        #bind(sb) -> acc.push(sb.value),
+                        #expr(e) -> acc.push(e),
+                        #return(es) -> acc.concat(es),
+                        _ -> acc,
+                    };
+                }.acc;
+            },
+            _ -> {
+                stack' = rest;
+            },
+        };
+    }.found
+}
+
+local collect_invariant_args(annots: [Annot], intern: StringInterner) -> [ExprId] = loop i {
+    initial .out: [ExprId] = [];
+    while i < annots.len;
+    k = interner_resolve_or_empty(intern, annots[i].name);
+    if (k == "invariant" || k == "invariants") && annots[i].args.len > 0 {
+        match annots[i].args[0].value { #none -> {}, vid -> out*.push(vid) };
+    };
+}.out;
+
+local extract_loop_inits(ast: AstArena, lp: ExprLoop) -> [LoopInitPair] = match arena_expr(ast, lp.body) {
+    #block(blk) -> loop i {
+        initial .out: [LoopInitPair] = [];
+        while i < blk.stmts.len;
+        match arena_stmt(ast, blk.stmts[i]) {
+            #initial(si) -> match si.target {
+                #typed(it) -> out*.push(LoopInitPair(var_sym: it.name, init_expr: si.value)),
+                #names(ns) -> if ns.len == 1 {
+                    out*.push(LoopInitPair(var_sym: ns[0], init_expr: si.value));
+                },
+                _ -> {},
+            },
+            _ -> {},
+        };
+    }.out,
+    _ -> [],
+};
+
+local check_invariant_list(
+    ast: AstArena,
+    invs: [ExprId],
+    inits: [LoopInitPair],
+    intern: StringInterner,
+    sym: Str,
+    lp: LoweredParams,
+    all_prems: [ProofExpr],
+    idx0: int,
+    out0: FnContractOutcome,
+) -> FnContractOutcome {
+    locs = loop k {
+        initial .m: Map(Str, ProofExpr) = Map();
+        while k < inits.len;
+        ip = inits[k];
+        match lower_ast_expr(ast, ip.init_expr, intern, m, lp.var_syms) {
+            #ok(v) -> {
+                m' = m.set(interner_resolve_or_empty(intern, ip.var_sym), v);
+            },
+            #err(_) -> {},
+        };
+    }.m;
+    loop j {
+        initial .acc = out0;
+        while j < invs.len;
+        res = match lower_ast_expr(ast, invs[j], intern, locs, lp.var_syms) {
+            #err(e) -> #cvUnproved("unverified @invariant: " ++ e),
+            #ok(base_g) -> match verify_proof_expr_obligation(lp.binders, all_prems, base_g) {
+                #cvRefuted(m) -> #cvRefuted("invariant falsified: " ++ m),
+                #cvProved(dg) -> if inits.len == 0 { #cvProved(dg) } else {
+                    #cvUnproved("loop @invariant inductive step not discharged")
+                },
+                #cvUnproved(m) -> #cvUnproved(m),
+            },
+        };
+        acc' = record_obligation_status(acc, sym, "invariant_" ++ uint_to_str(idx0 + j), "@invariant", res);
+    }.acc
+}
+
+/// Walks [body_eid] checking every nested or loop-attached `@invariant(...)` clause fail-closed.
+verify_body_invariants(
+    ast: AstArena,
+    body_eid: ExprId,
+    intern: StringInterner,
+    sym: Str,
+    lp: LoweredParams,
+    all_prems: [ProofExpr],
+    out0: FnContractOutcome,
+) -> FnContractOutcome {
+    loop {
+        initial stk: [InvFrame] = [InvFrame(eid: body_eid, inits: [])];
+        initial .out = out0;
+        initial .idx = 0;
+        while stk.len > 0;
+        (rest, fr) = stk.pop();
+        match arena_expr(ast, fr.eid) {
+            #annotated(an) -> {
+                invs = collect_invariant_args(an.annots, intern);
+                inits2 = match arena_expr(ast, an.expr) {
+                    #loop(lp_node) -> fr.inits.concat(extract_loop_inits(ast, lp_node)),
+                    _ -> fr.inits,
+                };
+                out' = check_invariant_list(ast, invs, inits2, intern, sym, lp, all_prems, idx, out);
+                idx' = idx + invs.len;
+                stk' = rest.push(InvFrame(eid: an.expr, inits: inits2));
+            },
+            #loop(lp_node) -> {
+                inits2 = fr.inits.concat(extract_loop_inits(ast, lp_node));
+                stk' = rest.push(InvFrame(eid: lp_node.body, inits: inits2));
+            },
+            #block(blk) -> {
+                s1 = match blk.tail { #none -> rest, tid -> rest.push(InvFrame(eid: tid, inits: fr.inits)) };
+                stk' = loop j {
+                    initial .s = s1;
+                    while j < blk.stmts.len;
+                    s' = match arena_stmt(ast, blk.stmts[j]) {
+                        #bind(sb) -> s.push(InvFrame(eid: sb.value, inits: fr.inits)),
+                        #expr(e) -> s.push(InvFrame(eid: e, inits: fr.inits)),
+                        #return(es) -> loop r {
+                            initial .rs = s;
+                            while r < es.len;
+                            rs*.push(InvFrame(eid: es[r], inits: fr.inits));
+                        }.rs,
+                        _ -> s,
+                    };
+                }.s;
+            },
+            #if(fi) -> {
+                s1 = match fi.else_branch {
+                    #none -> rest,
+                    eb -> rest.push(InvFrame(eid: eb, inits: fr.inits)),
+                };
+                stk' = s1
+                    .push(InvFrame(eid: fi.then_branch, inits: fr.inits))
+                    .push(InvFrame(eid: fi.cond, inits: fr.inits));
+            },
+            #field(ef) -> {
+                stk' = rest.push(InvFrame(eid: ef.receiver, inits: fr.inits));
+            },
+            _ -> {
+                stk' = rest;
+            },
+        };
+    }.out
+}
+
+local verify_one_call_site(
+    ast: AstArena,
+    intern: StringInterner,
+    caller_sym: Str,
+    lp: LoweredParams,
+    prems: [ProofExpr],
+    args: [CallArg],
+    spec: CalleeRequireSpec,
+    out0: FnContractOutcome,
+) -> FnContractOutcome {
+    arg_st = loop i {
+        initial .m: Map(Str, ProofExpr) = Map();
+        initial .ok = args.len == spec.param_names.len;
+        while i < args.len && i < spec.param_names.len && ok;
+        match args[i].value {
+            #none -> {
+                ok' = false;
+            },
+            vid -> match lower_ast_expr(ast, vid, intern, Map(), lp.var_syms) {
+                #err(_) -> {
+                    ok' = false;
+                },
+                #ok(pe) -> {
+                    m' = m.set(spec.param_names[i], pe);
+                },
+            },
+        };
+    };
+    loop i {
+        initial .acc = out0;
+        while i < spec.req_exprs.len;
+        oid = "call_require_" ++ spec.qual ++ "_" ++ uint_to_str(i);
+        res = if !arg_st.ok {
+            #cvUnproved("cannot verify callee @require arguments for " ++ spec.qual)
+        } else {
+            match lower_ast_expr(spec.ast, spec.req_exprs[i], spec.intern, arg_st.m, Map()) {
+                #err(e) -> #cvUnproved("cannot lower callee @require: " ++ e),
+                #ok(goal_pe) -> verify_proof_expr_obligation(lp.binders, prems, goal_pe),
+            }
+        };
+        acc' = record_obligation_status(acc, caller_sym, oid, "@require(" ++ spec.qual ++ ")", res);
+    }.acc
+}
+
+local resolve_call_callee_qual(
+    ast: AstArena,
+    callee_eid: ExprId,
+    mod_name: Str,
+    intern: StringInterner,
+    aliases: Map(Str, Str),
+    selective: Map(Str, Str),
+) -> Str = match arena_expr(ast, callee_eid) {
+    #name(s) -> {
+        nm = interner_resolve_or_empty(intern, s);
+        selective.get(nm) else #notFound -> mod_name ++ "::" ++ nm
+    },
+    #field(ef) -> match arena_expr(ast, ef.receiver) {
+        #name(as_sym) -> match aliases.get(interner_resolve_or_empty(intern, as_sym)) {
+            #notFound -> "",
+            tm -> tm ++ "::" ++ interner_resolve_or_empty(intern, ef.field),
+        },
+        _ -> "",
+    },
+    _ -> "",
+};
+
+local push_call_site_children(
+    ast: AstArena,
+    expr: Expr | #none,
+    fr: CallSiteFrame,
+    rest: [CallSiteFrame],
+    intern: StringInterner,
+    lp: LoweredParams,
+) -> [CallSiteFrame] = match expr {
+    #call(c) -> loop j {
+        initial .s = rest.push(CallSiteFrame(eid: c.callee, path_prems: fr.path_prems));
+        while j < c.args.len;
+        s' = match c.args[j].value {
+            #none -> s,
+            vid -> s.push(CallSiteFrame(eid: vid, path_prems: fr.path_prems)),
+        };
+    }.s,
+    #if(fi) -> {
+        (tp, ep) = match lower_ast_expr(ast, fi.cond, intern, Map(), lp.var_syms) {
+            #ok(cg) -> (fr.path_prems.push(cg), fr.path_prems.push(negate_cond(cg))),
+            #err(_) -> (fr.path_prems, fr.path_prems),
+        };
+        s1 = match fi.else_branch { #none -> rest, eb -> rest.push(CallSiteFrame(eid: eb, path_prems: ep)) };
+        s1
+            .push(CallSiteFrame(eid: fi.then_branch, path_prems: tp))
+            .push(CallSiteFrame(eid: fi.cond, path_prems: fr.path_prems))
+    },
+    #unary(u) -> rest.push(CallSiteFrame(eid: u.operand, path_prems: fr.path_prems)),
+    #binary(b) -> rest
+        .push(CallSiteFrame(eid: b.rhs, path_prems: fr.path_prems))
+        .push(CallSiteFrame(eid: b.lhs, path_prems: fr.path_prems)),
+    #annotated(an) -> rest.push(CallSiteFrame(eid: an.expr, path_prems: fr.path_prems)),
+    #block(blk) -> {
+        s1 = match blk.tail {
+            #none -> rest,
+            tid -> rest.push(CallSiteFrame(eid: tid, path_prems: fr.path_prems)),
+        };
+        loop j {
+            initial .s = s1;
+            while j < blk.stmts.len;
+            s' = match arena_stmt(ast, blk.stmts[j]) {
+                #bind(sb) -> s.push(CallSiteFrame(eid: sb.value, path_prems: fr.path_prems)),
+                #expr(e) -> s.push(CallSiteFrame(eid: e, path_prems: fr.path_prems)),
+                #return(es) -> loop r {
+                    initial .rs = s;
+                    while r < es.len;
+                    rs*.push(CallSiteFrame(eid: es[r], path_prems: fr.path_prems));
+                }.rs,
+                _ -> s,
+            };
+        }.s
+    },
+    _ -> rest,
+};
+
+/// Walks [body_eid] with `if`-branch path conditions and verifies every direct call to a callee present in
+/// [req_specs] against its `@require` preconditions.
+verify_body_call_requires(
+    ast: AstArena,
+    body_eid: ExprId,
+    mod_name: Str,
+    caller_sym: Str,
+    annots: [Annot],
+    params: [Param],
+    intern: StringInterner,
+    aliases: Map(Str, Str),
+    selective: Map(Str, Str),
+    req_specs: Map(Str, CalleeRequireSpec),
+    out0: FnContractOutcome,
+) -> FnContractOutcome {
+    if req_specs.len == 0 {
+        return out0;
+    };
+    (lp, _, all_prems) = lower_decl_requires(ast, annots, params, intern);
+    loop {
+        initial stk: [CallSiteFrame] = [CallSiteFrame(eid: body_eid, path_prems: all_prems)];
+        initial .out = out0;
+        while stk.len > 0;
+        (rest, fr) = stk.pop();
+        expr = arena_expr(ast, fr.eid);
+        out' = match expr {
+            #call(c) -> {
+                cq = resolve_call_callee_qual(ast, c.callee, mod_name, intern, aliases, selective);
+                match req_specs.get(cq) {
+                    #notFound -> out,
+                    spec -> verify_one_call_site(
+                        ast,
+                        intern,
+                        caller_sym,
+                        lp,
+                        fr.path_prems,
+                        c.args,
+                        spec,
+                        out,
+                    ),
+                }
+            },
+            _ -> out,
+        };
+        stk' = push_call_site_children(ast, expr, fr, rest, intern, lp);
+    }.out
+}

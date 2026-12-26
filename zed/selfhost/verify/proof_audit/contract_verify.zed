@@ -1,0 +1,343 @@
+//! Declaration-level contract and `proof { }` verifier backing `zedc proof --audit` (`E21`).
+//!
+//! Verifies `@require` satisfiability, `@ensure`/`@spec`/`@invariant` postconditions, `proof { }` trailer
+//! blocks, `law`/`proof` declarations, and nested body invariants fail-closed (`PortCaps = []`, zero
+//! module-level heap maps).
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_intern, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.spec_meta_arena.{arena_decl_proofs};
+import verify.discharge.types_ops.{obligation_binder_new};
+import verify.proof_audit.contract_calls_inv.{
+    CalleeRequireSpec,
+    collect_require_args,
+    expr_mentions_ident,
+    lower_decl_requires,
+    verify_body_call_requires,
+    verify_body_invariants,
+};
+import verify.proof_audit.contract_discharge.{
+    FnContractOutcome,
+    ObligationStatus,
+    check_requires_not_contradictory,
+    empty_contract_outcome,
+    record_obligation_status,
+    verify_proof_expr_obligation,
+};
+import verify.proof_audit.contract_lower.{lower_ast_expr};
+import verify.proof_audit.contract_params.{LoweredParams, lower_param_binders};
+import verify.proof_kernel.expr.{ProofExpr, expr_unary};
+import verify.proof_replay.text_util.{uint_to_str};
+
+local type Str = Utf8String;
+
+/// Extracted auditable declaration header (`#function`, `#method`, `#law`, named `#proof`, `#signature`).
+struct AuditableDeclHead { bare: Str, body_opt: ExprId | #none, params: [Param] }
+
+/// Extracts the bare symbol name, optional body, and parameter list from one unwrapped declaration.
+extract_auditable_decl_head(
+    ast: AstArena,
+    inner: DeclId,
+    intern: StringInterner,
+) -> AuditableDeclHead = match arena_decl(ast, inner) {
+    #function(df) -> AuditableDeclHead(
+        bare: interner_resolve_or_empty(intern, df.name),
+        body_opt: df.body,
+        params: df.params,
+    ),
+    #method(dm) -> AuditableDeclHead(
+        bare: interner_resolve_or_empty(intern, dm.receiver)
+            ++ "."
+            ++ interner_resolve_or_empty(intern, dm.name),
+        body_opt: dm.body,
+        params: dm.params,
+    ),
+    #law(dl) -> AuditableDeclHead(
+        bare: interner_resolve_or_empty(intern, dl.name),
+        body_opt: dl.body,
+        params: dl.params,
+    ),
+    #proof(dp) -> match dp.name {
+        #none -> AuditableDeclHead(bare: "", body_opt: #none, params: []),
+        ns -> AuditableDeclHead(
+            bare: interner_resolve_or_empty(intern, ns),
+            body_opt: dp.body,
+            params: dp.params,
+        ),
+    },
+    #signature(ds) -> AuditableDeclHead(
+        bare: interner_resolve_or_empty(intern, ds.name),
+        body_opt: #none,
+        params: [],
+    ),
+    _ -> AuditableDeclHead(bare: "", body_opt: #none, params: []),
+};
+
+/// Deferred call-site verification context captured for one callable body during module extraction.
+struct CallCheckEntry {
+    mod_name: Str,
+    qual: Str,
+    ast: AstArena,
+    intern: StringInterner,
+    annots: [Annot],
+    params: [Param],
+    body_opt: ExprId | #none,
+    aliases: Map(Str, Str),
+    selective: Map(Str, Str),
+}
+
+/// Builds a `Map` indexing [specs] by qualified callee symbol.
+index_callee_require_specs(specs: [CalleeRequireSpec]) -> Map(Str, CalleeRequireSpec) = loop i {
+    initial .m: Map(Str, CalleeRequireSpec) = Map();
+    while i < specs.len;
+    m' = m.set(specs[i].qual, specs[i]);
+}.m;
+
+/// Verifies [inner]'s contracts and constructs its deferred [CallCheckEntry] and optional `@require` spec.
+verify_and_build_call_check(
+    mod_name: Str,
+    qual: Str,
+    ast: AstArena,
+    inner: DeclId,
+    annots: [Annot],
+    hd: AuditableDeclHead,
+    intern: StringInterner,
+    aliases: Map(Str, Str),
+    selective: Map(Str, Str),
+) -> (FnContractOutcome, #none | #some(CalleeRequireSpec), CallCheckEntry) {
+    contracts = verify_decl_contracts(ast, inner, annots, hd.params, hd.body_opt, intern, qual);
+    req_opt = build_callee_require_spec(qual, ast, annots, hd.params, intern);
+    cc = CallCheckEntry(
+        mod_name:,
+        qual:,
+        ast:,
+        intern:,
+        annots:,
+        params: hd.params,
+        body_opt: hd.body_opt,
+        aliases:,
+        selective:,
+    );
+    (contracts, req_opt, cc)
+}
+
+/// Builds a [CalleeRequireSpec] when [annots] carries at least one `@require`/`@requires` clause.
+build_callee_require_spec(
+    qual: Str,
+    ast: AstArena,
+    annots: [Annot],
+    params: [Param],
+    intern: StringInterner,
+) -> #none | #some(CalleeRequireSpec) {
+    reqs = collect_require_args(annots, intern);
+    if reqs.len == 0 { #none } else {
+        lp = lower_param_binders(ast, params, intern);
+        #some(CalleeRequireSpec(qual:, param_names: lp.param_names, req_exprs: reqs, ast:, intern:))
+    }
+}
+
+/// Verifies every cross-function call site inside [entry]'s body against [req_specs], merging into [out0].
+verify_entry_call_sites(
+    entry: CallCheckEntry,
+    req_specs: Map(Str, CalleeRequireSpec),
+    out0: FnContractOutcome,
+) -> FnContractOutcome = match entry.body_opt {
+    #none -> out0,
+    bid -> verify_body_call_requires(
+        entry.ast,
+        bid,
+        entry.mod_name,
+        entry.qual,
+        entry.annots,
+        entry.params,
+        entry.intern,
+        entry.aliases,
+        entry.selective,
+        req_specs,
+        out0,
+    ),
+};
+
+local verify_one_postcond(
+    ast: AstArena,
+    prop_eid: ExprId,
+    intern: StringInterner,
+    lp: LoweredParams,
+    all_prems: [ProofExpr],
+    body_opt: #none | #some(ProofExpr),
+) -> ObligationStatus = match body_opt {
+    #some(body_pe) -> {
+        locs = Map().set("result", body_pe);
+        match lower_ast_expr(ast, prop_eid, intern, locs, lp.var_syms) {
+            #err(e) -> #cvUnproved("cannot lower contract expression: " ++ e),
+            #ok(goal_pe) -> verify_proof_expr_obligation(lp.binders, all_prems, goal_pe),
+        }
+    },
+    #none -> if !expr_mentions_ident(ast, prop_eid, intern, "result") {
+        match lower_ast_expr(ast, prop_eid, intern, Map(), lp.var_syms) {
+            #err(e) -> #cvUnproved("cannot lower contract expression: " ++ e),
+            #ok(goal_pe) -> verify_proof_expr_obligation(lp.binders, all_prems, goal_pe),
+        }
+    } else {
+        (it1, res_sym) = interner_intern(intern, "result");
+        vars2 = lp.var_syms.set("result", res_sym);
+        bs2 = lp.binders.push(obligation_binder_new(res_sym, #bdInt));
+        match lower_ast_expr(ast, prop_eid, it1, Map(), vars2) {
+            #err(e) -> #cvUnproved("opaque body and unlowerable @ensure: " ++ e),
+            #ok(goal_pe) -> match verify_proof_expr_obligation(bs2, all_prems, expr_unary(#not, goal_pe)) {
+                #cvProved(_) -> #cvRefuted("contract is unsatisfiable for every possible result"),
+                _ -> match verify_proof_expr_obligation(bs2, all_prems, goal_pe) {
+                    #cvProved(dg) -> #cvProved(dg),
+                    _ -> #cvUnproved("opaque/unanalyzed function body does not discharge @ensure"),
+                },
+            },
+        }
+    },
+};
+
+local verify_proof_block(
+    ast: AstArena,
+    block_eid: ExprId,
+    intern: StringInterner,
+    sym: Str,
+    lp: LoweredParams,
+    all_prems: [ProofExpr],
+    body_opt: #none | #some(ProofExpr),
+    out0: FnContractOutcome,
+) -> FnContractOutcome {
+    init_locs = match body_opt { #none -> Map(), #some(be) -> Map().set("result", be) };
+    match arena_expr(ast, block_eid) {
+        #block(blk) -> {
+            st = loop i {
+                initial .locs = init_locs;
+                initial .out = out0;
+                initial .checked = 0;
+                while i < blk.stmts.len;
+                match arena_stmt(ast, blk.stmts[i]) {
+                    #bind(sb) -> if sb.targets.len == 1 {
+                        match sb.targets[0] {
+                            #name(ns) -> match lower_ast_expr(ast, sb.value, intern, locs, lp.var_syms) {
+                                #ok(v) -> {
+                                    locs' = locs.set(interner_resolve_or_empty(intern, ns), v);
+                                },
+                                #err(_) -> {},
+                            },
+                            _ -> {},
+                        };
+                    },
+                    #expr(eid) -> {
+                        checked' = checked + 1;
+                        res = match lower_ast_expr(ast, eid, intern, locs, lp.var_syms) {
+                            #err(e) -> #cvUnproved("unlowerable proof step: " ++ e),
+                            #ok(pe) -> verify_proof_expr_obligation(lp.binders, all_prems, pe),
+                        };
+                        out' = record_obligation_status(
+                            out,
+                            sym,
+                            "proof_step_" ++ uint_to_str(i),
+                            "proof",
+                            res,
+                        );
+                    },
+                    _ -> {},
+                };
+            };
+            match blk.tail {
+                #none -> if st.checked > 0 { st.out } else {
+                    record_obligation_status(
+                        st.out,
+                        sym,
+                        "proof_empty",
+                        "proof {}",
+                        #cvUnproved("empty proof block"),
+                    )
+                },
+                tid -> {
+                    res = match lower_ast_expr(ast, tid, intern, st.locs, lp.var_syms) {
+                        #err(e) -> #cvUnproved("unlowerable proof conclusion: " ++ e),
+                        #ok(pe) -> verify_proof_expr_obligation(lp.binders, all_prems, pe),
+                    };
+                    record_obligation_status(st.out, sym, "proof_conclusion", "proof", res)
+                },
+            }
+        },
+        _ -> {
+            res = verify_one_postcond(ast, block_eid, intern, lp, all_prems, body_opt);
+            record_obligation_status(out0, sym, "proof_expr", "proof", res)
+        },
+    }
+}
+
+/// Verifies all `@require`, `@ensure`/`@spec`/`@invariant`, nested `@invariant`, and `proof { }` trailer
+/// obligations attached to one function, method, law, or proof declaration.
+verify_decl_contracts(
+    ast: AstArena,
+    inner_decl: DeclId,
+    annots: [Annot],
+    params: [Param],
+    body_opt: ExprId | #none,
+    intern: StringInterner,
+    sym: Str,
+) -> FnContractOutcome {
+    (lp, req_prems, all_prems) = lower_decl_requires(ast, annots, params, intern);
+    out0 = match check_requires_not_contradictory(lp.binders, lp.type_premises, req_prems) {
+        #ok -> empty_contract_outcome(),
+        #err(msg) -> record_obligation_status(
+            empty_contract_outcome(),
+            sym,
+            "require_sat",
+            "@require",
+            #cvRefuted(msg),
+        ),
+    };
+    lowered_body: #none | #some(ProofExpr) = match body_opt {
+        #none -> #none,
+        bid -> match lower_ast_expr(ast, bid, intern, Map(), lp.var_syms) {
+            #ok(pe) -> #some(pe),
+            #err(_) -> #none,
+        },
+    };
+    out1 = loop i {
+        initial .acc = out0;
+        while i < annots.len;
+        k = interner_resolve_or_empty(intern, annots[i].name);
+        is_ob = k == "ensure" || k == "ensures" || k == "spec" || k == "invariant" || k == "invariants";
+        if is_ob && annots[i].args.len > 0 {
+            match annots[i].args[0].value {
+                #none -> {},
+                vid -> {
+                    res = verify_one_postcond(ast, vid, intern, lp, all_prems, lowered_body);
+                    acc' = record_obligation_status(acc, sym, k ++ "_" ++ uint_to_str(i), "@" ++ k, res);
+                },
+            };
+        };
+    }.acc;
+    match arena_decl(ast, inner_decl) {
+        #law(dl) -> {
+            lr = verify_one_postcond(ast, dl.body, intern, lp, all_prems, #none);
+            o_law = record_obligation_status(out1, sym, "law_body", "law", lr);
+            match dl.proof_expr {
+                #none -> o_law,
+                pe -> verify_proof_block(ast, pe, intern, sym, lp, all_prems, #none, o_law),
+            }
+        },
+        #proof(dp) -> verify_proof_block(ast, dp.body, intern, sym, lp, all_prems, #none, out1),
+        _ -> {
+            proofs = arena_decl_proofs(ast, inner_decl);
+            o_pr = loop i {
+                initial .acc = out1;
+                while i < proofs.len;
+                acc' = verify_proof_block(ast, proofs[i], intern, sym, lp, all_prems, lowered_body, acc);
+            }.acc;
+            match body_opt {
+                #none -> o_pr,
+                bid -> verify_body_invariants(ast, bid, intern, sym, lp, all_prems, o_pr),
+            }
+        },
+    }
+}

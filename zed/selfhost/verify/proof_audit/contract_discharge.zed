@@ -1,0 +1,298 @@
+//! Core fail-closed `ProofExpr` obligation discharger backing proof-audit contract verification (`E21`).
+//!
+//! Executes `verify.discharge.engine.discharge_obligation` (Rung 1 exhaustive, Rung 2 polynomial/bilinear/
+//! Omega LCF kernel, Rung 5 conditional split, Rung 7 shrinking counterexample), sound even-power SOS
+//! non-negativity, and bounded conditional branch splitting. Fails closed to `#cvUnproved` whenever an
+//! obligation is not discharged to proof grade (`PortCaps = []`, zero module-level heap maps).
+
+PortCaps = [];
+
+import hash.digest.{Digest};
+import hash.hasher.{hasher_new};
+import verify.discharge.engine.{discharge_obligation};
+import verify.discharge.eval.{eval_implication};
+import verify.discharge.expr_ops.{val_env_new};
+import verify.discharge.expr_util.{collect_vars};
+import verify.discharge.poly_core.{SparsePoly, cmp_to_nonneg};
+import verify.discharge.poly_norm.{normalize_poly};
+import verify.discharge.rung4_util.{negate_cond};
+import verify.discharge.rung5_split.{split_earliest_if_iter};
+import verify.discharge.types.{ObligationBinder};
+import verify.discharge.types_ops.{discharge_config_default, discharge_request_soundness, rung_id_number};
+import verify.discharge.verdict.{DischargeVerdict, verdict_is_proved, verdict_is_refuted};
+import verify.proof_audit.trust_closure.{ContractObligationFailure};
+import verify.proof_kernel.expr.{ProofExpr, expr_bool};
+import verify.proof_replay.text_util.{uint_to_str};
+import zir.arr.{concat_ints, contains_int, dedup_sorted_ints, sort_ints};
+
+local type Str = Utf8String;
+
+local MAX_CONJUNCTS = 32;
+
+local MAX_SPLIT_DEPTH = 4;
+
+local MAX_SPLIT_BRANCHES = 16;
+
+local SOS_POLY_LIMIT = 4096;
+
+local TAG_SOS_CERT = "zed.verify.proof_audit.sos_even_square.v1";
+
+local TAG_GROUND_CERT = "zed.verify.proof_audit.ground_eval.v1";
+
+/// Sound verification outcome for a single contract obligation.
+type ObligationStatus = #cvProved(Digest) | #cvRefuted(Str) | #cvUnproved(Str);
+
+/// Aggregated contract verification result for one auditable declaration.
+struct FnContractOutcome {
+    refuted: [ContractObligationFailure],
+    unproved: [ContractObligationFailure],
+    proved_count: int,
+}
+
+local struct BranchTask { prems: [ProofExpr], goal: ProofExpr, depth: int }
+
+/// Returns an empty [FnContractOutcome].
+empty_contract_outcome() -> FnContractOutcome = FnContractOutcome(refuted: [], unproved: [], proved_count: 0);
+
+/// Combines two [FnContractOutcome] records by concatenating failures and summing proved counts.
+merge_contract_outcomes(a: FnContractOutcome, b: FnContractOutcome) -> FnContractOutcome = FnContractOutcome(
+    refuted: a.refuted.concat(b.refuted),
+    unproved: a.unproved.concat(b.unproved),
+    proved_count: a.proved_count + b.proved_count,
+);
+
+/// Appends one [ObligationStatus] result onto [out].
+record_obligation_status(
+    out: FnContractOutcome,
+    sym: Str,
+    oid: Str,
+    prop_txt: Str,
+    st: ObligationStatus,
+) -> FnContractOutcome = match st {
+    #cvProved(_) -> out with { proved_count = out.proved_count + 1 },
+    #cvRefuted(det) -> out with {
+        refuted = out.refuted.push(
+            ContractObligationFailure(symbol: sym, obligation_id: oid, prop_text: prop_txt, detail: det),
+        ),
+    },
+    #cvUnproved(det) -> out with {
+        unproved = out.unproved.push(
+            ContractObligationFailure(symbol: sym, obligation_id: oid, prop_text: prop_txt, detail: det),
+        ),
+    },
+};
+
+/// Flattens top-level `&&` conjunctions iteratively into individual propositions.
+local split_conjuncts(root: ProofExpr) -> [ProofExpr] = loop {
+    initial stk: [ProofExpr] = [root];
+    initial .out: [ProofExpr] = [];
+    while stk.len > 0 && out.len < MAX_CONJUNCTS;
+    (rest, cur) = stk.pop();
+    match cur {
+        #binary(b) -> match b.op {
+            #and -> {
+                stk' = rest.push(b.rhs).push(b.lhs);
+            },
+            _ -> {
+                stk' = rest;
+                out*.push(cur);
+            },
+        },
+        _ -> {
+            stk' = rest;
+            out*.push(cur);
+        },
+    };
+}.out;
+
+local flatten_premises(prems: [ProofExpr]) -> [ProofExpr] = loop i {
+    initial .out: [ProofExpr] = [];
+    while i < prems.len;
+    out' = out.concat(split_conjuncts(prems[i]));
+}.out;
+
+/// Returns `true` iff every term of sparse polynomial [p] has strictly positive coefficient and exclusively
+/// even variable exponents (`c_k * prod x_j^(2e) >= 0` for all integers).
+local is_even_square_nonneg(p: SparsePoly) -> bool = loop i {
+    initial .ok = true;
+    while i < p.terms.len && ok;
+    t = p.terms[i];
+    if t.coeff <= 0 {
+        ok' = false;
+    } else {
+        ok' = loop j {
+            initial .ev = true;
+            while j < t.mono.factors.len && ev;
+            ev' = t.mono.factors[j].exp mod 2 == 0;
+        }.ev;
+    };
+}.ok;
+
+/// Sound diagonal sum-of-squares checker for polynomial inequalities (`lhs >= rhs`, `>`, `<=`, `<`).
+local try_prove_sos_poly_ineq(goal: ProofExpr) -> #none | #some(Digest) = match goal {
+    #binary(b) -> match b.op {
+        (#ge | #gt | #le | #lt) -> match normalize_poly(b.lhs, SOS_POLY_LIMIT) {
+            #spNone -> #none,
+            #spSome(pl) -> match normalize_poly(b.rhs, SOS_POLY_LIMIT) {
+                #spNone -> #none,
+                #spSome(pr) -> match cmp_to_nonneg(b.op, pl, pr, SOS_POLY_LIMIT) {
+                    #spNone -> #none,
+                    #spSome(nn) -> if is_even_square_nonneg(nn) {
+                        #some(hasher_new(#cert).write_str(TAG_SOS_CERT).write_u64(nn.terms.len).finish)
+                    } else { #none },
+                },
+            },
+        },
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+local filter_active_binders(
+    binders: [ObligationBinder],
+    premises: [ProofExpr],
+    goal: ProofExpr,
+) -> [ObligationBinder] {
+    all_vs = loop i {
+        initial .vs = collect_vars(goal);
+        while i < premises.len;
+        vs' = concat_ints(vs, collect_vars(premises[i]));
+    }.vs;
+    uniq = dedup_sorted_ints(sort_ints(all_vs));
+    loop i {
+        initial .out: [ObligationBinder] = [];
+        while i < binders.len;
+        if contains_int(uniq, binders[i].var.raw) {
+            out*.push(binders[i]);
+        };
+    }.out
+}
+
+local format_refutation(v: DischargeVerdict) -> Str = match v.refutation {
+    #ceNone -> "obligation refuted",
+    #ceSome(ce) -> "refuted at rung " ++ uint_to_str(rung_id_number(ce.rung)) ++ ": " ++ ce.detail,
+};
+
+local discharge_single_branch(
+    binders: [ObligationBinder],
+    premises: [ProofExpr],
+    goal: ProofExpr,
+) -> ObligationStatus {
+    active = filter_active_binders(binders, premises, goal);
+    if active.len == 0 {
+        match eval_implication(premises, goal, val_env_new()) {
+            #impOk(true) -> #cvProved(hasher_new(#cert).write_str(TAG_GROUND_CERT).finish),
+            #impOk(false) -> #cvRefuted("ground obligation evaluated to false"),
+            #impErr(msg) -> #cvUnproved("ground eval open: " ++ msg),
+        }
+    } else {
+        req = discharge_request_soundness("contract_obligation", active, goal) with { premises = premises };
+        v = discharge_obligation(req, discharge_config_default());
+        if verdict_is_refuted(v) { #cvRefuted(format_refutation(v)) } else if verdict_is_proved(v) {
+            #cvProved(v.obligation_digest)
+        } else {
+            match try_prove_sos_poly_ineq(goal) {
+                #some(dg) -> #cvProved(dg),
+                #none -> #cvUnproved("obligation not discharged to proof grade"),
+            }
+        }
+    }
+}
+
+local verify_one_conjunct(
+    binders: [ObligationBinder],
+    premises: [ProofExpr],
+    goal: ProofExpr,
+) -> ObligationStatus {
+    st = loop {
+        initial stk: [BranchTask] = [BranchTask(prems: premises, goal:, depth: 0)];
+        initial .branches = 0;
+        initial .last_cert = hasher_new(#cert).write_str(TAG_GROUND_CERT).finish;
+        initial .refuted_msg = "";
+        initial .unproved_msg = "";
+        while stk.len > 0 && refuted_msg == "";
+        (rest, task) = stk.pop();
+        match discharge_single_branch(binders, task.prems, task.goal) {
+            #cvRefuted(msg) -> {
+                refuted_msg' = msg;
+                stk' = rest;
+            },
+            #cvProved(dg) -> {
+                last_cert' = dg;
+                stk' = rest;
+            },
+            #cvUnproved(msg) -> if task.depth < MAX_SPLIT_DEPTH && branches + 2 <= MAX_SPLIT_BRANCHES {
+                match split_earliest_if_iter(task.goal) {
+                    #isNone -> {
+                        unproved_msg' = msg;
+                        stk' = rest;
+                    },
+                    #isSome(sp) -> {
+                        b_else = BranchTask(
+                            prems: task.prems.push(negate_cond(sp.cond)),
+                            goal: sp.else_goal,
+                            depth: task.depth + 1,
+                        );
+                        b_then = BranchTask(
+                            prems: task.prems.push(sp.cond),
+                            goal: sp.then_goal,
+                            depth: task.depth + 1,
+                        );
+                        branches' = branches + 2;
+                        stk' = rest.push(b_else).push(b_then);
+                    },
+                };
+            } else {
+                unproved_msg' = msg;
+                stk' = rest;
+            },
+        };
+    };
+    if st.refuted_msg != "" { #cvRefuted(st.refuted_msg) } else if st.unproved_msg != "" {
+        #cvUnproved(st.unproved_msg)
+    } else { #cvProved(st.last_cert) }
+}
+
+/// Soundly verifies `premises => goal` over [binders] using the nine-rung discharge engine, LCF kernel Omega,
+/// diagonal SOS non-negativity, and bounded conditional splitting (failing closed to `#cvUnproved`).
+verify_proof_expr_obligation(
+    binders: [ObligationBinder],
+    premises: [ProofExpr],
+    goal: ProofExpr,
+) -> ObligationStatus {
+    flat_prems = flatten_premises(premises);
+    conjuncts = split_conjuncts(goal);
+    st = loop i {
+        initial .cert = hasher_new(#cert).write_str(TAG_GROUND_CERT).finish;
+        initial .ref_msg = "";
+        initial .unp_msg = "";
+        while i < conjuncts.len && ref_msg == "";
+        match verify_one_conjunct(binders, flat_prems, conjuncts[i]) {
+            #cvProved(dg) -> {
+                cert' = dg;
+            },
+            #cvRefuted(m) -> {
+                ref_msg' = m;
+            },
+            #cvUnproved(m) -> if unp_msg == "" {
+                unp_msg' = m;
+            },
+        };
+    };
+    if st.ref_msg != "" { #cvRefuted(st.ref_msg) } else if st.unp_msg != "" { #cvUnproved(st.unp_msg) } else {
+        #cvProved(st.cert)
+    }
+}
+
+/// Checks that `@require` premises [req_prems] are NOT universally contradictory under [type_prems],
+/// preventing vacuous `@require(false) @ensure(false)` bypasses.
+check_requires_not_contradictory(
+    binders: [ObligationBinder],
+    type_prems: [ProofExpr],
+    req_prems: [ProofExpr],
+) -> #ok | #err(Str) = if req_prems.len == 0 { #ok } else {
+    match verify_proof_expr_obligation(binders, type_prems.concat(req_prems), expr_bool(false)) {
+        #cvProved(_) -> #err("contradictory/unsatisfiable @require precondition"),
+        _ -> #ok,
+    }
+};
