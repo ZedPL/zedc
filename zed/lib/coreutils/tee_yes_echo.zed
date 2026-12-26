@@ -1,0 +1,483 @@
+//! Pure-Zed (`PortCaps = []`) GNU Coreutils `echo -e` escape decoder (`\n`/`\t`/`\xHH`/`\0NNN`/`\c`), `tee`
+//! fanout buffer, and `yes` bounded stream generator (`zed/lib/coreutils/tee_yes_echo.zed`).
+
+PortCaps = [];
+
+/// Hard upper bound (1 MiB) for bounded `yes` stream generation to guarantee safe finite allocation.
+YES_MAX_OUTPUT_BYTES = 1048576;
+
+local CH_LF = 10;
+
+local CH_SPACE = 32;
+
+local CH_DASH = 45;
+
+local CH_ZERO = 48;
+
+local CH_BSLASH = 92;
+
+/// Explicit failure atoms returned by `echo`, `tee`, and `yes` operations.
+type CoreErr = #invalidFlag
+    | #invalidErrorMode
+    | #invalidLimit
+    | #unboundedStream
+    | #limitExceeded
+    | #invalidUtf8;
+
+/// GNU `echo` execution options (`-n`, `-e`, `-E`).
+struct EchoOpts { no_newline: bool = false, escapes: bool = false }
+
+/// Parsed GNU `echo` CLI specification holding [opts] and literal [operands].
+struct EchoSpec { opts: EchoOpts, operands: [Utf8String] }
+
+/// Result of decoding GNU `echo -e` escape sequences, recording whether `\c` halted output.
+struct EchoDecodeResult { out: Bytes, stopped: bool = false }
+
+/// GNU `tee` `--output-error` policy mode.
+type TeeOutputError = #errWarnNoPipe | #errWarn | #errExitNoPipe | #errExit;
+
+/// Deterministic sink write status for pure-Zed `tee` fanout simulation.
+type TeeSinkFail = #sinkOk | #brokenPipe | #writeError;
+
+/// GNU `tee` execution options (`-a`, `-i`, `-p`/`--output-error`).
+struct TeeOpts {
+    append: bool = false,
+    ignore_interrupts: bool = false,
+    output_error: TeeOutputError = #errWarnNoPipe,
+}
+
+/// Parsed GNU `tee` CLI specification holding [opts] and ordered output [targets].
+struct TeeSpec { opts: TeeOpts, targets: [Utf8String] }
+
+/// Named in-memory sink buffer for pure-Zed `tee` fanout.
+struct TeeSink { name: Utf8String, buf: Bytes, closed: bool = false, fail_kind: TeeSinkFail = #sinkOk }
+
+/// Diagnostic error event recorded when a `tee` sink fails under the active error policy.
+struct TeeErrEvent { sink_name: Utf8String, kind: TeeSinkFail }
+
+/// Cumulative state of a pure-Zed `tee` fanout pipeline across chunked writes.
+struct TeeState {
+    opts: TeeOpts,
+    stdout_buf: Bytes,
+    sinks: [TeeSink],
+    errors: [TeeErrEvent],
+    aborted: bool = false,
+    bytes_in: int = 0,
+}
+
+/// Stateful bounded stream generator for GNU `yes`.
+struct YesStream { record: Bytes, offset: int = 0, lines_emitted: int = 0, bytes_emitted: int = 0 }
+
+/// One emitted chunk and updated [state] from [yes_next_chunk].
+struct YesChunk { out: Bytes, state: YesStream }
+
+local struct EscStep { emitted: Bytes, next_pos: int, stopped: bool = false }
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local to_u8(x: int) -> int[0..=255] {
+    m = x mod 256;
+    v = if m < 0 { m + 256 } else { m };
+    if v >= 0 && v <= 255 { v } else { 0 }
+}
+
+local decode_utf8(bs: Bytes) -> Utf8String | CoreErr = match str_from_bytes(bs) {
+    (s is Utf8String) -> s,
+    _ -> #invalidUtf8,
+};
+
+local is_octal(b: int) -> bool = b >= 48 && b <= 55;
+
+local hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 {
+    b - 55
+} else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+
+local is_echo_flag_token(bs: Bytes) -> bool = bs.len >= 2
+    && b_at(bs, 0) == CH_DASH
+    && loop i {
+        initial .ok = true;
+        while i + 1 < bs.len && ok;
+        c = b_at(bs, i + 1);
+        ok' = c == 110 || c == 101 || c == 69;
+    }.ok;
+
+local apply_echo_flag_token(opts: EchoOpts, bs: Bytes) -> EchoOpts {
+    r = loop i {
+        initial .nn = opts.no_newline;
+        initial .esc = opts.escapes;
+        while i + 1 < bs.len;
+        c = b_at(bs, i + 1);
+        if c == 110 {
+            nn' = true;
+        } else if c == 101 {
+            esc' = true;
+        } else if c == 69 {
+            esc' = false;
+        };
+    };
+    EchoOpts(no_newline: r.nn, escapes: r.esc)
+}
+
+/// Returns default GNU `echo` options (`no_newline = false`, `escapes = false`).
+echo_default_opts() -> EchoOpts = EchoOpts();
+
+/// Parses GNU `echo` leading option clusters (`-n`, `-e`, `-E`). Any non-flag token (including bare `"-"` or
+/// `"--"`) terminates option parsing and becomes the first literal operand.
+echo_parse_args(args: [Utf8String]) -> EchoSpec {
+    r = loop i {
+        initial .opts = EchoOpts();
+        initial .ops: [Utf8String] = [];
+        initial .in_flags = true;
+        while i < args.len;
+        tok = args[i];
+        bs = tok.bytes();
+        if in_flags && is_echo_flag_token(bs) {
+            opts' = apply_echo_flag_token(opts, bs);
+        } else {
+            in_flags' = false;
+            ops' = ops.push(tok);
+        };
+    };
+    EchoSpec(opts: r.opts, operands: r.ops)
+}
+
+local decode_octal_after(input: Bytes, start: int, init_val: int, max_digits: int) -> EscStep {
+    r = loop k {
+        initial .val = init_val;
+        initial .pos = start;
+        while k < max_digits && pos < input.len && is_octal(b_at(input, pos));
+        val' = val * 8 + (b_at(input, pos) - CH_ZERO);
+        pos' = pos + 1;
+    };
+    EscStep(emitted: Bytes(to_u8(r.val)), next_pos: r.pos)
+}
+
+local decode_hex_after(input: Bytes, start: int) -> EscStep {
+    h1 = if start < input.len { hex_val(b_at(input, start)) } else { -1 };
+    if h1 < 0 { EscStep(emitted: Bytes(CH_BSLASH) ++ Bytes(120), next_pos: start) } else {
+        h2 = if start + 1 < input.len { hex_val(b_at(input, start + 1)) } else { -1 };
+        if h2 < 0 { EscStep(emitted: Bytes(to_u8(h1)), next_pos: start + 1) } else {
+            EscStep(emitted: Bytes(to_u8(h1 * 16 + h2)), next_pos: start + 2)
+        }
+    }
+}
+
+local simple_esc(c: int) -> int = if c == 97 { 7 } else if c == 98 { 8 } else if c == 101 { 27 } else if c
+    == 102 { 12 } else if c == 110 { 10 } else if c == 114 { 13 } else if c == 116 { 9 } else if c == 118 {
+    11
+} else if c == 92 { 92 } else { -1 };
+
+local decode_escape_at(input: Bytes, bs_pos: int) -> EscStep {
+    if bs_pos + 1 >= input.len { EscStep(emitted: Bytes(CH_BSLASH), next_pos: bs_pos + 1) } else {
+        c = b_at(input, bs_pos + 1);
+        sv = simple_esc(c);
+        if sv >= 0 { EscStep(emitted: Bytes(to_u8(sv)), next_pos: bs_pos + 2) } else if c == 99 {
+            EscStep(emitted: Bytes(), next_pos: bs_pos + 2, stopped: true)
+        } else if c == CH_ZERO { decode_octal_after(input, bs_pos + 2, 0, 3) } else if c >= 49 && c <= 55 {
+            decode_octal_after(input, bs_pos + 2, c - CH_ZERO, 2)
+        } else if c == 120 { decode_hex_after(input, bs_pos + 2) } else {
+            EscStep(emitted: Bytes(CH_BSLASH) ++ Bytes(c), next_pos: bs_pos + 2)
+        }
+    }
+}
+
+/// Decodes GNU `echo -e` backslash escapes in [input] (`\a`, `\b`, `\c`, `\e`, `\f`, `\n`, `\r`, `\t`, `\v`,
+/// `\\`, `\0NNN`, `\NNN`, `\xHH`), preserving unknown escapes literally.
+echo_decode_escape_bytes(input: Bytes) -> EchoDecodeResult {
+    n = input.len;
+    r = loop {
+        initial .pos = 0;
+        initial .run_s = 0;
+        initial .out = Bytes();
+        initial .stopped = false;
+        while pos < n && !stopped;
+        if b_at(input, pos) == CH_BSLASH {
+            flushed = if pos > run_s { out ++ input.slice(run_s, pos) } else { out };
+            step = decode_escape_at(input, pos);
+            out' = if step.emitted.len > 0 { flushed ++ step.emitted } else { flushed };
+            pos' = step.next_pos;
+            run_s' = step.next_pos;
+            stopped' = step.stopped;
+        } else {
+            pos' = pos + 1;
+        };
+    };
+    tail_out = if !r.stopped && r.run_s == 0 { input.slice(0, n) } else if !r.stopped && n > r.run_s {
+        r.out ++ input.slice(r.run_s, n)
+    } else { r.out };
+    EchoDecodeResult(out: tail_out, stopped: r.stopped)
+}
+
+/// Executes GNU `echo` on [args], returning raw output bytes (supporting NUL and raw `\xHH`).
+echo_run_bytes(args: [Utf8String]) -> Bytes {
+    spec = echo_parse_args(args);
+    r = loop i {
+        initial .out = Bytes();
+        initial .stopped = false;
+        while i < spec.operands.len && !stopped;
+        sep = if i > 0 { out ++ Bytes(CH_SPACE) } else { out };
+        raw = spec.operands[i].bytes();
+        if spec.opts.escapes {
+            dec = echo_decode_escape_bytes(raw);
+            out' = sep ++ dec.out;
+            stopped' = dec.stopped;
+        } else {
+            out' = sep ++ raw;
+        };
+    };
+    if r.stopped || spec.opts.no_newline { r.out } else { r.out ++ Bytes(CH_LF) }
+}
+
+/// Executes GNU `echo` on [args] and validates UTF-8 output, failing closed with `#invalidUtf8`.
+echo_run(args: [Utf8String]) -> Utf8String | CoreErr = decode_utf8(echo_run_bytes(args));
+
+/// Returns default GNU `tee` options (`append = false`, `ignore_interrupts = false`).
+tee_default_opts() -> TeeOpts = TeeOpts();
+
+local parse_tee_err_mode(mode: Utf8String) -> TeeOutputError | CoreErr = if mode == "warn" {
+    #errWarn
+} else if mode == "warn-nopipe" { #errWarnNoPipe } else if mode == "exit" { #errExit } else if mode
+    == "exit-nopipe" { #errExitNoPipe } else { #invalidErrorMode };
+
+local parse_tee_short(opts: TeeOpts, bs: Bytes) -> TeeOpts | CoreErr {
+    r = loop i {
+        initial .ap = opts.append;
+        initial .ig = opts.ignore_interrupts;
+        initial .oe = opts.output_error;
+        initial .ok = true;
+        while i + 1 < bs.len && ok;
+        c = b_at(bs, i + 1);
+        if c == 97 {
+            ap' = true;
+        } else if c == 105 {
+            ig' = true;
+        } else if c == 112 {
+            oe' = #errWarnNoPipe;
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok { TeeOpts(append: r.ap, ignore_interrupts: r.ig, output_error: r.oe) } else { #invalidFlag }
+}
+
+local parse_tee_long(opts: TeeOpts, tok: Utf8String) -> TeeOpts | CoreErr {
+    if tok == "--append" {
+        TeeOpts(append: true, ignore_interrupts: opts.ignore_interrupts, output_error: opts.output_error)
+    } else if tok == "--ignore-interrupts" {
+        TeeOpts(append: opts.append, ignore_interrupts: true, output_error: opts.output_error)
+    } else if tok == "--output-error" {
+        TeeOpts(append: opts.append, ignore_interrupts: opts.ignore_interrupts, output_error: #errWarnNoPipe)
+    } else if tok.starts_with("--output-error=") {
+        mode_bs = tok.bytes().slice(15, tok.byte_len());
+        match decode_utf8(mode_bs) {
+            (m is Utf8String) -> match parse_tee_err_mode(m) {
+                (oe is TeeOutputError) -> TeeOpts(
+                    append: opts.append,
+                    ignore_interrupts: opts.ignore_interrupts,
+                    output_error: oe,
+                ),
+                err -> err,
+            },
+            err -> err,
+        }
+    } else { #invalidFlag }
+}
+
+/// Parses GNU `tee` CLI arguments (`-a`, `-i`, `-p`, `--output-error[=MODE]`, `--`). Bare `"-"` is preserved
+/// as a literal target filename matching GNU `tee`.
+tee_parse_args(args: [Utf8String]) -> TeeSpec | CoreErr {
+    r = loop i {
+        initial .opts = TeeOpts();
+        initial .targets: [Utf8String] = [];
+        initial .in_flags = true;
+        initial .err: CoreErr | #ok = #ok;
+        while i < args.len && err == #ok;
+        tok = args[i];
+        bs = tok.bytes();
+        if in_flags && tok == "--" {
+            in_flags' = false;
+        } else if in_flags && bs.len >= 2 && b_at(bs, 0) == CH_DASH {
+            res = if b_at(bs, 1) == CH_DASH { parse_tee_long(opts, tok) } else { parse_tee_short(opts, bs) };
+            match res {
+                (next_opts is TeeOpts) -> {
+                    opts' = next_opts;
+                },
+                (e is CoreErr) -> {
+                    err' = e;
+                },
+            };
+        } else {
+            targets' = targets.push(tok);
+        };
+    };
+    match r.err { (e is CoreErr) -> e, _ -> TeeSpec(opts: r.opts, targets: r.targets) }
+}
+
+/// Initializes a pure-Zed `tee` fanout state; truncates existing sink buffers unless `opts.append`.
+tee_init(opts: TeeOpts, sinks: [TeeSink]) -> TeeState {
+    inited = loop i {
+        initial .acc: [TeeSink] = [];
+        while i < sinks.len;
+        s = sinks[i];
+        next_buf = if opts.append { s.buf } else { Bytes() };
+        acc' = acc.push(TeeSink(name: s.name, buf: next_buf, closed: s.closed, fail_kind: s.fail_kind));
+    }.acc;
+    TeeState(opts:, stdout_buf: Bytes(), sinks: inited, errors: [], aborted: false, bytes_in: 0)
+}
+
+local should_record_err(m: TeeOutputError, k: TeeSinkFail) -> bool = k == #writeError
+    || k == #brokenPipe && (m == #errWarn || m == #errExit);
+
+local should_abort(m: TeeOutputError, k: TeeSinkFail) -> bool = k == #writeError
+    && (m == #errExit || m == #errExitNoPipe)
+    || k == #brokenPipe && m == #errExit;
+
+/// Fans out [chunk] to `stdout_buf` and all open sinks in [state], applying the `--output-error` policy.
+tee_write_chunk(state: TeeState, chunk: Bytes) -> TeeState {
+    if state.aborted { state } else {
+        r = loop i {
+            initial .out_sinks: [TeeSink] = [];
+            initial .errs = state.errors;
+            initial .ab = false;
+            while i < state.sinks.len;
+            s = state.sinks[i];
+            if ab || s.closed {
+                out_sinks' = out_sinks.push(s);
+            } else if s.fail_kind == #sinkOk {
+                out_sinks' = out_sinks.push(
+                    TeeSink(name: s.name, buf: s.buf ++ chunk, closed: false, fail_kind: #sinkOk),
+                );
+            } else {
+                out_sinks' = out_sinks.push(
+                    TeeSink(name: s.name, buf: s.buf, closed: true, fail_kind: s.fail_kind),
+                );
+                if should_record_err(state.opts.output_error, s.fail_kind) {
+                    errs' = errs.push(TeeErrEvent(sink_name: s.name, kind: s.fail_kind));
+                };
+                if should_abort(state.opts.output_error, s.fail_kind) {
+                    ab' = true;
+                };
+            };
+        };
+        TeeState(
+            opts: state.opts,
+            stdout_buf: state.stdout_buf ++ chunk,
+            sinks: r.out_sinks,
+            errors: r.errs,
+            aborted: r.ab,
+            bytes_in: state.bytes_in + chunk.len,
+        )
+    }
+}
+
+local find_existing_sink(existing: [TeeSink], name: Utf8String) -> TeeSink {
+    r = loop i {
+        initial .found = false;
+        initial .res = TeeSink(name:, buf: Bytes());
+        while i < existing.len && !found;
+        if existing[i].name == name {
+            found' = true;
+            res' = existing[i];
+        };
+    };
+    r.res
+}
+
+/// Parses [args], initializes sinks from [existing], and runs one-shot `tee` fanout over [input].
+tee_run_bytes(args: [Utf8String], input: Bytes, existing: [TeeSink]) -> TeeState
+    | CoreErr = match tee_parse_args(args) {
+    (spec is TeeSpec) -> {
+        sinks = loop i {
+            initial .acc: [TeeSink] = [];
+            while i < spec.targets.len;
+            acc' = acc.push(find_existing_sink(existing, spec.targets[i]));
+        }.acc;
+        tee_write_chunk(tee_init(spec.opts, sinks), input)
+    },
+    err -> err,
+};
+
+/// Builds the repeated GNU `yes` record (`"y\n"` by default, or space-joined operands + `"\n"`). Strips a
+/// single leading `"--"` option terminator if present.
+yes_build_record(args: [Utf8String]) -> Bytes {
+    start = if args.len > 0 && args[0] == "--" { 1 } else { 0 };
+    if start >= args.len { Bytes(121) ++ Bytes(CH_LF) } else {
+        body = loop i {
+            initial .acc = Bytes();
+            while start + i < args.len;
+            sep = if i > 0 { acc ++ Bytes(CH_SPACE) } else { acc };
+            acc' = sep ++ args[start + i].bytes();
+        }.acc;
+        body ++ Bytes(CH_LF)
+    }
+}
+
+/// Initializes a stateful bounded GNU `yes` stream generator from [args].
+yes_init(args: [Utf8String]) -> YesStream = YesStream(record: yes_build_record(args));
+
+local repeat_bytes(unit: Bytes, count: int) -> Bytes {
+    r = loop {
+        initial .rem = count;
+        initial .blk = unit;
+        initial .acc = Bytes();
+        while rem > 0;
+        if rem mod 2 == 1 {
+            acc' = acc ++ blk;
+        };
+        rem' = rem / 2;
+        blk' = if rem / 2 > 0 { blk ++ blk } else { blk };
+    };
+    r.acc
+}
+
+local fill_ring_bytes(rec: Bytes, offset: int, need: int) -> Bytes {
+    if need <= 0 || rec.len == 0 { Bytes() } else {
+        first_avail = rec.len - offset;
+        if need <= first_avail { rec.slice(offset, offset + need) } else {
+            head = rec.slice(offset, rec.len);
+            rem = need - first_avail;
+            full = rem / rec.len;
+            tail = rem mod rec.len;
+            mid = if full > 0 { repeat_bytes(rec, full) } else { Bytes() };
+            if tail > 0 { head ++ mid ++ rec.slice(0, tail) } else { head ++ mid }
+        }
+    }
+}
+
+/// Emits exactly [chunk_bytes] from [st], wrapping cleanly across record boundaries. Fails closed on negative
+/// counts (`#invalidLimit`) or sizes above [YES_MAX_OUTPUT_BYTES].
+yes_next_chunk(st: YesStream, chunk_bytes: int) -> YesChunk | CoreErr {
+    if chunk_bytes < 0 { #invalidLimit } else if chunk_bytes > YES_MAX_OUTPUT_BYTES { #limitExceeded } else {
+        rec_len = st.record.len;
+        out = fill_ring_bytes(st.record, st.offset, chunk_bytes);
+        next_off = (st.offset + chunk_bytes) mod rec_len;
+        newlines = (st.offset + chunk_bytes) / rec_len;
+        next_st = YesStream(
+            record: st.record,
+            offset: next_off,
+            lines_emitted: st.lines_emitted + newlines,
+            bytes_emitted: st.bytes_emitted + chunk_bytes,
+        );
+        YesChunk(out:, state: next_st)
+    }
+}
+
+/// Generates a bounded GNU `yes` byte stream capped by [max_lines] and/or [max_bytes] (`-1` = unset). Fails
+/// closed if both limits are unset (`#unboundedStream`), negative (`#invalidLimit`), or exceed
+/// [YES_MAX_OUTPUT_BYTES] (`#limitExceeded`).
+yes_generate_bytes(args: [Utf8String], max_lines: int, max_bytes: int) -> Bytes | CoreErr {
+    if max_lines < -1 || max_bytes < -1 { #invalidLimit } else if max_lines == -1 && max_bytes == -1 {
+        #unboundedStream
+    } else if max_bytes > YES_MAX_OUTPUT_BYTES { #limitExceeded } else {
+        st = yes_init(args);
+        rec_len = st.record.len;
+        cap_lines = YES_MAX_OUTPUT_BYTES / rec_len + 1;
+        line_target = if max_lines < 0 { YES_MAX_OUTPUT_BYTES + 1 } else if max_lines > cap_lines {
+            YES_MAX_OUTPUT_BYTES + 1
+        } else { max_lines * rec_len };
+        target = if max_bytes >= 0 && max_bytes < line_target { max_bytes } else { line_target };
+        if target > YES_MAX_OUTPUT_BYTES { #limitExceeded } else {
+            match yes_next_chunk(st, target) { (ch is YesChunk) -> ch.out, err -> err }
+        }
+    }
+}
