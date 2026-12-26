@@ -1,248 +1,218 @@
 /*
- * Iterative Tarjan Strongly Connected Components (SCC) + Condensation DAG Construction +
- * Longest-Weighted-Path DP over Large Deterministic Directed Graphs (C99).
+ * Iterative Tarjan Strongly Connected Components + Condensation DAG Topo-Sort (Strict C99).
  *
- * Builds a deterministic layered community directed graph in CSR format with local cluster
- * rings, intra-layer chords, forward inter-layer DAG edges, and sparse cross-layer back-edges;
- * computes all SCCs via an explicit-stack iterative Tarjan DFS; constructs the deduplicated
- * max-weight condensation DAG using a generation-stamped sparse accumulator while verifying
- * Tarjan's reverse-topological SCC ordering; runs both backward-pull and forward-push
- * longest-weighted-path DP passes over the condensation DAG to cross-verify optimality; and
- * emits a single-line summary with a full-state 64-bit FNV-1a checksum.
+ * Builds deterministic 16,384-node, 98,304-edge directed graphs in contiguous CSR format
+ * (multi-tier 512x32 block-clustered topology grouped into 32 macro-tiers with intra-cluster
+ * cycles, sub-cycles, sparse bridges, forward DAG arcs, and intra-macro feedback arcs), runs
+ * non-recursive iterative Tarjan SCC, constructs the deduplicated condensation DAG in O(N + M)
+ * via timestamped component buckets, runs Kahn's topological sort + longest weighted path DP,
+ * verifies exact DAG acyclicity and component partition invariants, and emits a 64-bit FNV-1a
+ * checksum.
  *
  * Bit-exact parity with Pure Zed (`graph_scc_tarjan_condense.zed`).
  */
 
-#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-#define BASE_NODES 65536
-#define LAYER_SIZE 128
-#define M31 2147483647LL
-#define LCG_A 1103515245LL
-#define LCG_C 12345LL
-#define FNV_OFFSET 14695981039346656037ULL
-#define FNV_PRIME 1099511628211ULL
+enum {
+    GRAPH_NODES = 16384,
+    GRAPH_EDGES = 98304,
+    CLUSTER_SIZE = 32,
+    CLUSTER_COUNT = 512,
+    INSTS_PER_SCALE = 16
+};
+
+typedef struct {
+    int64_t hi;
+    int64_t lo;
+} Hash64;
 
 typedef struct {
     int64_t n;
     int64_t m;
-    int64_t cap;
     int64_t *row_ptr;
     int64_t *col_idx;
-    int64_t *edge_w;
-    int64_t *v_wt;
 } CsrGraph;
 
 typedef struct {
     int64_t num_scc;
     int64_t max_scc;
-    int64_t nontrivial_scc;
-    int64_t *comp;
+    int64_t singletons;
+    int64_t *comp_id;
     int64_t *comp_size;
-    int64_t *comp_vwt;
-} TarjanResult;
+} TarjanRes;
 
 typedef struct {
-    int64_t num_scc;
     int64_t dag_edges;
-    int64_t internal_edges;
-    int64_t topo_bad;
-    int64_t *dag_ptr;
-    int64_t *dag_col;
-    int64_t *dag_w;
-    int64_t *node_score;
-} CondDag;
-
-typedef struct {
-    int64_t best_wt;
-    int64_t best_hops;
-    int64_t best_src;
-    int64_t dp_mismatch;
-    int64_t *dp_wt;
-    int64_t *dp_hops;
-    int64_t *dp_in;
-} DagDpResult;
+    int64_t max_depth;
+    int64_t max_path_nodes;
+    int64_t dag_ok;
+    int64_t *topo_order;
+} CondenseRes;
 
 static int64_t lcg_next(int64_t s) {
-    return ((s & M31) * LCG_A + LCG_C) & M31;
+    return ((s & 2147483647LL) * 1103515245LL + 12345LL) & 2147483647LL;
 }
 
-static uint64_t fnv_i64(uint64_t h, int64_t v) {
-    uint64_t u = (uint64_t)v;
-    for (int k = 0; k < 8; k++) {
-        h ^= (u >> (k * 8)) & 0xffULL;
-        h *= FNV_PRIME;
+static Hash64 fnv_step(Hash64 h, int64_t v) {
+    int64_t xlo = h.lo ^ (v & 4294967295LL);
+    int64_t xhi = h.hi ^ ((v >> 32) & 4294967295LL);
+    int64_t plo = xlo * 435LL;
+    Hash64 out;
+    out.hi = (xhi * 435LL + xlo * 256LL + (plo >> 32)) & 4294967295LL;
+    out.lo = plo & 4294967295LL;
+    return out;
+}
+
+static int64_t parse_pos_int(const char *s, int64_t def_val) {
+    if (!s || s[0] == '\0') {
+        return def_val;
     }
-    return h;
+    int64_t acc = 0;
+    for (int i = 0; s[i] != '\0'; i++) {
+        unsigned char b = (unsigned char)s[i];
+        if (b < 48 || b > 57) {
+            return def_val;
+        }
+        int64_t nxt = acc * 10 + (int64_t)(b - 48);
+        if (nxt > 1000000) {
+            return def_val;
+        }
+        acc = nxt;
+    }
+    return acc > 0 ? acc : def_val;
 }
 
-static int64_t *xmalloc_i64(int64_t count) {
-    size_t sz = (size_t)(count > 0 ? count : 1) * sizeof(int64_t);
-    int64_t *p = (int64_t *)malloc(sz);
-    if (!p) {
+static int64_t parse_cli_scale(int argc, char **argv) {
+    int64_t val = 1;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] == '-' && a[2] == 's' && a[3] == 'c' && a[4] == 'a' &&
+            a[5] == 'l' && a[6] == 'e' && a[7] == '\0' && i + 1 < argc) {
+            val = parse_pos_int(argv[i + 1], 1);
+            break;
+        }
+        if (a[0] != '-') {
+            val = parse_pos_int(a, 1);
+            break;
+        }
+    }
+    return val < 1 ? 1 : val;
+}
+
+static int64_t node_out_deg(int64_t u) {
+    int64_t rem = u & 3;
+    if (rem == 0) {
+        return 8;
+    }
+    if (rem == 3) {
+        return 4;
+    }
+    return 6;
+}
+
+static int64_t pick_target(int64_t u, int64_t b, int64_t pos, int64_t k, int64_t r) {
+    int64_t btype = b & 3;
+    if (btype == 0) {
+        if (k == 0) {
+            return b * CLUSTER_SIZE + ((pos + 1) & 31);
+        }
+        if (k < 3) {
+            return b * CLUSTER_SIZE + (r & 31);
+        }
+    } else if (btype == 1) {
+        if (k == 0) {
+            int64_t half = pos & 16;
+            return b * CLUSTER_SIZE + half + ((pos + 1) & 15);
+        }
+        if (k == 1) {
+            int64_t half = pos & 16;
+            return b * CLUSTER_SIZE + half + (r & 15);
+        }
+    } else if (btype == 2) {
+        if (k < 2) {
+            return b * CLUSTER_SIZE + (r & 31);
+        }
+    } else {
+        if (k == 0 && (r & 3) == 0) {
+            return b * CLUSTER_SIZE + ((pos + 1 + ((r >> 2) & 7)) & 31);
+        }
+    }
+    int64_t in_macro = b & 15;
+    if (in_macro > 0 && k == 3 && (r & 31) == 0) {
+        int64_t back = 1 + ((r >> 5) & 3);
+        int64_t macro_base = b - in_macro;
+        int64_t nb = b - back;
+        if (nb < macro_base) {
+            nb = macro_base;
+        }
+        return nb * CLUSTER_SIZE + ((r >> 7) & 31);
+    }
+    int64_t rem_b = CLUSTER_COUNT - 1 - b;
+    if (rem_b > 0) {
+        int64_t span = rem_b < 24 ? rem_b : 24;
+        int64_t nb = b + 1 + ((r >> 5) % span);
+        return nb * CLUSTER_SIZE + (r & 31);
+    }
+    int64_t tgt = b * CLUSTER_SIZE + ((pos + 1 + (r & 15)) & 31);
+    return tgt == u ? b * CLUSTER_SIZE + ((pos + 1) & 31) : tgt;
+}
+
+static CsrGraph build_graph(int64_t seed0) {
+    CsrGraph g;
+    g.n = GRAPH_NODES;
+    g.m = GRAPH_EDGES;
+    g.row_ptr = (int64_t *)malloc((size_t)(GRAPH_NODES + 1) * sizeof(int64_t));
+    g.col_idx = (int64_t *)malloc((size_t)GRAPH_EDGES * sizeof(int64_t));
+    if (!g.row_ptr || !g.col_idx) {
         fprintf(stderr, "oom\n");
         exit(1);
     }
-    return p;
-}
-
-static void graph_push(CsrGraph *g, int64_t dst, int64_t w) {
-    if (g->m >= g->cap) {
-        int64_t ncap = g->cap * 2;
-        int64_t *nc = (int64_t *)realloc(g->col_idx, (size_t)ncap * sizeof(int64_t));
-        int64_t *nw = (int64_t *)realloc(g->edge_w, (size_t)ncap * sizeof(int64_t));
-        if (!nc || !nw) {
-            fprintf(stderr, "oom\n");
-            exit(1);
+    int64_t rng = seed0;
+    int64_t pos_e = 0;
+    for (int64_t u = 0; u < GRAPH_NODES; u++) {
+        g.row_ptr[u] = pos_e;
+        int64_t deg = node_out_deg(u);
+        int64_t b = u >> 5;
+        int64_t pos = u & 31;
+        for (int64_t k = 0; k < deg; k++) {
+            rng = lcg_next(rng);
+            g.col_idx[pos_e] = pick_target(u, b, pos, k, rng);
+            pos_e++;
         }
-        g->col_idx = nc;
-        g->edge_w = nw;
-        g->cap = ncap;
     }
-    g->col_idx[g->m] = dst;
-    g->edge_w[g->m] = w;
-    g->m++;
-}
-
-static void cluster_bounds(int64_t loc, int64_t *c_lo, int64_t *c_hi) {
-    if (loc < 16) {
-        *c_lo = 0;
-        *c_hi = 15;
-    } else if (loc < 40) {
-        *c_lo = 16;
-        *c_hi = 39;
-    } else if (loc < 72) {
-        *c_lo = 40;
-        *c_hi = 71;
-    } else if (loc < 80) {
-        *c_lo = 72;
-        *c_hi = 79;
-    } else if (loc < 120) {
-        *c_lo = 80;
-        *c_hi = 119;
-    } else {
-        *c_lo = -1;
-        *c_hi = -1;
-    }
-}
-
-static CsrGraph build_directed_graph(int64_t n) {
-    CsrGraph g;
-    g.n = n;
-    g.m = 0;
-    g.cap = n * 6 + 64;
-    g.row_ptr = xmalloc_i64(n + 1);
-    g.col_idx = xmalloc_i64(g.cap);
-    g.edge_w = xmalloc_i64(g.cap);
-    g.v_wt = xmalloc_i64(n);
-    g.row_ptr[0] = 0;
-
-    int64_t num_layers = n / LAYER_SIZE;
-    int64_t s = (2654435761LL + n * 131LL) & M31;
-
-    for (int64_t u = 0; u < n; u++) {
-        int64_t layer = u / LAYER_SIZE;
-        int64_t loc = u % LAYER_SIZE;
-        int64_t c_lo = -1;
-        int64_t c_hi = -1;
-        cluster_bounds(loc, &c_lo, &c_hi);
-
-        int64_t s1 = lcg_next(s);
-        g.v_wt[u] = 1 + ((s1 >> 8) % 97);
-
-        int64_t s2 = s1;
-        if (c_lo >= 0) {
-            s2 = lcg_next(s1);
-            if (((s2 >> 10) % 100) < 88) {
-                int64_t nxt_loc = (loc == c_hi) ? c_lo : (loc + 1);
-                int64_t dst = layer * LAYER_SIZE + nxt_loc;
-                int64_t w = 1 + ((s2 >> 14) % 64);
-                graph_push(&g, dst, w);
-            }
-        }
-
-        int64_t s3 = lcg_next(s2);
-        int64_t s4 = lcg_next(s3);
-        int64_t tgt_loc = (c_lo >= 0) ? (c_lo + ((s3 >> 9) % (c_hi - c_lo + 1)))
-                                      : ((s3 >> 9) % LAYER_SIZE);
-        int64_t dst_c = layer * LAYER_SIZE + tgt_loc;
-        if (dst_c != u) {
-            graph_push(&g, dst_c, 1 + ((s4 >> 12) % 128));
-        }
-
-        int64_t s8 = s4;
-        if (layer + 1 < num_layers) {
-            int64_t rem = num_layers - 1 - layer;
-            int64_t s5 = lcg_next(s4);
-            int64_t s6 = lcg_next(s5);
-            int64_t dl1 = 1 + ((s5 >> 10) % 4);
-            if (dl1 > rem) {
-                dl1 = rem;
-            }
-            int64_t dst1 = (layer + dl1) * LAYER_SIZE + ((s5 >> 15) % LAYER_SIZE);
-            graph_push(&g, dst1, 1 + ((s6 >> 11) % 250));
-
-            int64_t s7 = lcg_next(s6);
-            s8 = lcg_next(s7);
-            int64_t dl2 = 1 + ((s7 >> 10) % 6);
-            if (dl2 > rem) {
-                dl2 = rem;
-            }
-            int64_t dst2 = (layer + dl2) * LAYER_SIZE + ((s7 >> 15) % LAYER_SIZE);
-            graph_push(&g, dst2, 1 + ((s8 >> 11) % 250));
-        }
-
-        int64_t s10 = s8;
-        if (layer >= 1) {
-            int64_t s9 = lcg_next(s8);
-            s10 = s9;
-            if (((s9 >> 13) % 48) == 0) {
-                s10 = lcg_next(s9);
-                int64_t dlb = 1 + ((s10 >> 10) % 2);
-                if (dlb > layer) {
-                    dlb = layer;
-                }
-                int64_t dstb = (layer - dlb) * LAYER_SIZE + ((s10 >> 14) % LAYER_SIZE);
-                graph_push(&g, dstb, 1 + ((s10 >> 7) % 180));
-            }
-        }
-
-        g.row_ptr[u + 1] = g.m;
-        s = s10;
-    }
-
+    g.row_ptr[GRAPH_NODES] = pos_e;
     return g;
 }
 
-static TarjanResult run_tarjan_scc(const CsrGraph *g) {
+static TarjanRes run_tarjan_iterative(const CsrGraph *g) {
     int64_t n = g->n;
-    int64_t *disc = xmalloc_i64(n);
-    int64_t *low = xmalloc_i64(n);
-    int64_t *on_stk = xmalloc_i64(n);
-    int64_t *t_stk = xmalloc_i64(n);
-    int64_t *stk_u = xmalloc_i64(n);
-    int64_t *stk_ei = xmalloc_i64(n);
-    int64_t *comp = xmalloc_i64(n);
-    int64_t *comp_size = xmalloc_i64(n);
-    int64_t *comp_vwt = xmalloc_i64(n);
-
+    int64_t *disc = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *low = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *on_stack = (int64_t *)calloc((size_t)n, sizeof(int64_t));
+    int64_t *tstack = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *dfs_node = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *dfs_edge = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *comp_id = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *comp_size = (int64_t *)calloc((size_t)n, sizeof(int64_t));
+    if (!disc || !low || !on_stack || !tstack || !dfs_node || !dfs_edge || !comp_id || !comp_size) {
+        fprintf(stderr, "oom\n");
+        exit(1);
+    }
     for (int64_t i = 0; i < n; i++) {
         disc[i] = -1;
-        low[i] = 0;
-        on_stk[i] = 0;
-        comp[i] = -1;
-        comp_size[i] = 0;
-        comp_vwt[i] = 0;
+        low[i] = -1;
+        comp_id[i] = -1;
     }
 
     int64_t timer = 0;
-    int64_t tsp = 0;
+    int64_t ttop = 0;
+    int64_t dtop = 0;
     int64_t num_scc = 0;
     int64_t max_scc = 0;
-    int64_t nontrivial_scc = 0;
+    int64_t singletons = 0;
 
     for (int64_t start = 0; start < n; start++) {
         if (disc[start] != -1) {
@@ -251,66 +221,62 @@ static TarjanResult run_tarjan_scc(const CsrGraph *g) {
         disc[start] = timer;
         low[start] = timer;
         timer++;
-        t_stk[tsp++] = start;
-        on_stk[start] = 1;
-        stk_u[0] = start;
-        stk_ei[0] = g->row_ptr[start];
-        int64_t sp = 1;
+        tstack[ttop++] = start;
+        on_stack[start] = 1;
+        dfs_node[dtop] = start;
+        dfs_edge[dtop] = g->row_ptr[start];
+        dtop++;
 
-        while (sp > 0) {
-            int64_t top = sp - 1;
-            int64_t u = stk_u[top];
-            int64_t ei = stk_ei[top];
+        while (dtop > 0) {
+            int64_t u = dfs_node[dtop - 1];
+            int64_t e = dfs_edge[dtop - 1];
             int64_t end_e = g->row_ptr[u + 1];
-
-            if (ei < end_e) {
-                stk_ei[top] = ei + 1;
-                int64_t v = g->col_idx[ei];
+            if (e < end_e) {
+                dfs_edge[dtop - 1] = e + 1;
+                int64_t v = g->col_idx[e];
                 if (disc[v] == -1) {
                     disc[v] = timer;
                     low[v] = timer;
                     timer++;
-                    t_stk[tsp++] = v;
-                    on_stk[v] = 1;
-                    stk_u[sp] = v;
-                    stk_ei[sp] = g->row_ptr[v];
-                    sp++;
-                } else if (on_stk[v] == 1) {
+                    tstack[ttop++] = v;
+                    on_stack[v] = 1;
+                    dfs_node[dtop] = v;
+                    dfs_edge[dtop] = g->row_ptr[v];
+                    dtop++;
+                } else if (on_stack[v] == 1) {
                     if (disc[v] < low[u]) {
                         low[u] = disc[v];
                     }
                 }
             } else {
-                sp--;
-                if (sp > 0) {
-                    int64_t p = stk_u[sp - 1];
-                    if (low[u] < low[p]) {
-                        low[p] = low[u];
-                    }
-                }
+                dtop--;
                 if (low[u] == disc[u]) {
                     int64_t sz = 0;
-                    int64_t vwt = 0;
-                    for (;;) {
-                        tsp--;
-                        int64_t w = t_stk[tsp];
-                        on_stk[w] = 0;
-                        comp[w] = num_scc;
+                    int64_t done = 0;
+                    while (!done) {
+                        ttop--;
+                        int64_t w = tstack[ttop];
+                        on_stack[w] = 0;
+                        comp_id[w] = num_scc;
                         sz++;
-                        vwt += g->v_wt[w];
                         if (w == u) {
-                            break;
+                            done = 1;
                         }
                     }
                     comp_size[num_scc] = sz;
-                    comp_vwt[num_scc] = vwt;
                     if (sz > max_scc) {
                         max_scc = sz;
                     }
-                    if (sz > 1) {
-                        nontrivial_scc++;
+                    if (sz == 1) {
+                        singletons++;
                     }
                     num_scc++;
+                }
+                if (dtop > 0) {
+                    int64_t p = dfs_node[dtop - 1];
+                    if (low[u] < low[p]) {
+                        low[p] = low[u];
+                    }
                 }
             }
         }
@@ -318,288 +284,234 @@ static TarjanResult run_tarjan_scc(const CsrGraph *g) {
 
     free(disc);
     free(low);
-    free(on_stk);
-    free(t_stk);
-    free(stk_u);
-    free(stk_ei);
+    free(on_stack);
+    free(tstack);
+    free(dfs_node);
+    free(dfs_edge);
 
-    TarjanResult res;
+    TarjanRes res;
     res.num_scc = num_scc;
     res.max_scc = max_scc;
-    res.nontrivial_scc = nontrivial_scc;
-    res.comp = comp;
+    res.singletons = singletons;
+    res.comp_id = comp_id;
     res.comp_size = comp_size;
-    res.comp_vwt = comp_vwt;
     return res;
 }
 
-static CondDag build_condensation_dag(const CsrGraph *g, const TarjanResult *tr) {
+static CondenseRes build_condense_and_topo(const CsrGraph *g, const TarjanRes *tr) {
     int64_t n = g->n;
-    int64_t ns = tr->num_scc;
+    int64_t m = g->m;
+    int64_t c = tr->num_scc;
 
-    int64_t *scc_ptr = xmalloc_i64(ns + 1);
-    int64_t *cursor = xmalloc_i64(ns);
+    int64_t *comp_ptr = (int64_t *)malloc((size_t)(c + 1) * sizeof(int64_t));
+    int64_t *comp_cur = (int64_t *)malloc((size_t)c * sizeof(int64_t));
+    int64_t *comp_nodes = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *seen = (int64_t *)malloc((size_t)c * sizeof(int64_t));
+    int64_t *dag_row = (int64_t *)malloc((size_t)(c + 1) * sizeof(int64_t));
+    int64_t *dag_col = (int64_t *)malloc((size_t)m * sizeof(int64_t));
+    int64_t *in_deg = (int64_t *)calloc((size_t)c, sizeof(int64_t));
+    int64_t *queue = (int64_t *)malloc((size_t)c * sizeof(int64_t));
+    int64_t *topo_order = (int64_t *)malloc((size_t)c * sizeof(int64_t));
+    int64_t *topo_pos = (int64_t *)malloc((size_t)c * sizeof(int64_t));
+    int64_t *dp_depth = (int64_t *)calloc((size_t)c, sizeof(int64_t));
+    int64_t *dp_nodes = (int64_t *)malloc((size_t)c * sizeof(int64_t));
+
+    if (!comp_ptr || !comp_cur || !comp_nodes || !seen || !dag_row || !dag_col ||
+        !in_deg || !queue || !topo_order || !topo_pos || !dp_depth || !dp_nodes) {
+        fprintf(stderr, "oom\n");
+        exit(1);
+    }
+
     int64_t acc = 0;
-    for (int64_t c = 0; c < ns; c++) {
-        scc_ptr[c] = acc;
-        cursor[c] = acc;
-        acc += tr->comp_size[c];
+    for (int64_t ci = 0; ci < c; ci++) {
+        comp_ptr[ci] = acc;
+        comp_cur[ci] = acc;
+        seen[ci] = -1;
+        topo_pos[ci] = -1;
+        dp_nodes[ci] = tr->comp_size[ci];
+        acc += tr->comp_size[ci];
     }
-    scc_ptr[ns] = acc;
+    comp_ptr[c] = acc;
 
-    int64_t *scc_nodes = xmalloc_i64(n);
     for (int64_t u = 0; u < n; u++) {
-        int64_t c = tr->comp[u];
-        scc_nodes[cursor[c]++] = u;
-    }
-    free(cursor);
-
-    int64_t *mark = xmalloc_i64(ns);
-    int64_t *best_w = xmalloc_i64(ns);
-    int64_t *node_score = xmalloc_i64(ns);
-    for (int64_t c = 0; c < ns; c++) {
-        mark[c] = 0;
-        best_w[c] = 0;
-        node_score[c] = 0;
+        int64_t ci = tr->comp_id[u];
+        int64_t dst = comp_cur[ci];
+        comp_nodes[dst] = u;
+        comp_cur[ci] = dst + 1;
     }
 
-    int64_t *dag_ptr = xmalloc_i64(ns + 1);
-    int64_t cap = g->m + 16;
-    int64_t *dag_col = xmalloc_i64(cap);
-    int64_t *dag_w = xmalloc_i64(cap);
     int64_t dag_m = 0;
-    int64_t internal_edges = 0;
-    int64_t topo_bad = 0;
-    dag_ptr[0] = 0;
-
-    for (int64_t c = 0; c < ns; c++) {
-        int64_t gen = c + 1;
-        int64_t row_start = dag_m;
-        int64_t iwt = 0;
-        int64_t n0 = scc_ptr[c];
-        int64_t n1 = scc_ptr[c + 1];
-
-        for (int64_t idx = n0; idx < n1; idx++) {
-            int64_t u = scc_nodes[idx];
-            int64_t e0 = g->row_ptr[u];
-            int64_t e1 = g->row_ptr[u + 1];
-            for (int64_t e = e0; e < e1; e++) {
-                int64_t v = g->col_idx[e];
-                int64_t w = g->edge_w[e];
-                int64_t cv = tr->comp[v];
-                if (cv == c) {
-                    iwt += w;
-                    internal_edges++;
-                } else {
-                    if (cv >= c) {
-                        topo_bad++;
-                    }
-                    if (mark[cv] != gen) {
-                        mark[cv] = gen;
-                        best_w[cv] = w;
-                        dag_col[dag_m++] = cv;
-                    } else if (w > best_w[cv]) {
-                        best_w[cv] = w;
-                    }
+    for (int64_t ci = 0; ci < c; ci++) {
+        dag_row[ci] = dag_m;
+        int64_t s_idx = comp_ptr[ci];
+        int64_t e_idx = comp_ptr[ci + 1];
+        for (int64_t k = s_idx; k < e_idx; k++) {
+            int64_t u = comp_nodes[k];
+            int64_t rs = g->row_ptr[u];
+            int64_t re = g->row_ptr[u + 1];
+            for (int64_t e = rs; e < re; e++) {
+                int64_t c2 = tr->comp_id[g->col_idx[e]];
+                if (c2 != ci && seen[c2] != ci) {
+                    seen[c2] = ci;
+                    dag_col[dag_m] = c2;
+                    in_deg[c2] += 1;
+                    dag_m++;
                 }
             }
         }
+    }
+    dag_row[c] = dag_m;
 
-        for (int64_t k = row_start; k < dag_m; k++) {
-            dag_w[k] = best_w[dag_col[k]];
+    int64_t qh = 0;
+    int64_t qt = 0;
+    for (int64_t ci = 0; ci < c; ci++) {
+        if (in_deg[ci] == 0) {
+            queue[qt++] = ci;
         }
-        dag_ptr[c + 1] = dag_m;
-        node_score[c] = tr->comp_vwt[c] + (iwt / 4);
     }
 
-    free(scc_ptr);
-    free(scc_nodes);
-    free(mark);
-    free(best_w);
-
-    CondDag dag;
-    dag.num_scc = ns;
-    dag.dag_edges = dag_m;
-    dag.internal_edges = internal_edges;
-    dag.topo_bad = topo_bad;
-    dag.dag_ptr = dag_ptr;
-    dag.dag_col = dag_col;
-    dag.dag_w = dag_w;
-    dag.node_score = node_score;
-    return dag;
-}
-
-static DagDpResult run_dag_longest_path(const CondDag *dag) {
-    int64_t ns = dag->num_scc;
-    int64_t *dp_wt = xmalloc_i64(ns);
-    int64_t *dp_hops = xmalloc_i64(ns);
-    int64_t *dp_in = xmalloc_i64(ns);
-
-    int64_t best_wt = 0;
-    int64_t best_hops = 0;
-    int64_t best_src = 0;
-
-    for (int64_t c = 0; c < ns; c++) {
-        int64_t b_child = 0;
-        int64_t b_len = 0;
-        int64_t e0 = dag->dag_ptr[c];
-        int64_t e1 = dag->dag_ptr[c + 1];
-        for (int64_t e = e0; e < e1; e++) {
-            int64_t cv = dag->dag_col[e];
-            int64_t cand_wt = dag->dag_w[e] + dp_wt[cv];
-            int64_t cand_hops = 1 + dp_hops[cv];
-            if (cand_wt > b_child || (cand_wt == b_child && cand_hops > b_len)) {
-                b_child = cand_wt;
-                b_len = cand_hops;
+    int64_t topo_cnt = 0;
+    int64_t max_depth = 0;
+    int64_t max_path_nodes = 0;
+    while (qh < qt) {
+        int64_t ci = queue[qh++];
+        topo_order[topo_cnt] = ci;
+        topo_pos[ci] = topo_cnt;
+        topo_cnt++;
+        if (dp_depth[ci] > max_depth) {
+            max_depth = dp_depth[ci];
+        }
+        if (dp_nodes[ci] > max_path_nodes) {
+            max_path_nodes = dp_nodes[ci];
+        }
+        int64_t ds = dag_row[ci];
+        int64_t de = dag_row[ci + 1];
+        for (int64_t e = ds; e < de; e++) {
+            int64_t c2 = dag_col[e];
+            int64_t cand_d = dp_depth[ci] + 1;
+            if (cand_d > dp_depth[c2]) {
+                dp_depth[c2] = cand_d;
             }
-        }
-        int64_t w_c = dag->node_score[c] + b_child;
-        dp_wt[c] = w_c;
-        dp_hops[c] = b_len;
-        dp_in[c] = dag->node_score[c];
-        if (w_c > best_wt || (w_c == best_wt && b_len > best_hops)) {
-            best_wt = w_c;
-            best_hops = b_len;
-            best_src = c;
-        }
-    }
-
-    int64_t max_in = 0;
-    for (int64_t c = ns - 1; c >= 0; c--) {
-        int64_t cur = dp_in[c];
-        if (cur > max_in) {
-            max_in = cur;
-        }
-        int64_t e0 = dag->dag_ptr[c];
-        int64_t e1 = dag->dag_ptr[c + 1];
-        for (int64_t e = e0; e < e1; e++) {
-            int64_t cv = dag->dag_col[e];
-            int64_t cand = cur + dag->dag_w[e] + dag->node_score[cv];
-            if (cand > dp_in[cv]) {
-                dp_in[cv] = cand;
+            int64_t cand_n = dp_nodes[ci] + tr->comp_size[c2];
+            if (cand_n > dp_nodes[c2]) {
+                dp_nodes[c2] = cand_n;
+            }
+            in_deg[c2] -= 1;
+            if (in_deg[c2] == 0) {
+                queue[qt++] = c2;
             }
         }
     }
 
-    DagDpResult res;
-    res.best_wt = best_wt;
-    res.best_hops = best_hops;
-    res.best_src = best_src;
-    res.dp_mismatch = (best_wt == max_in) ? 0 : 1;
-    res.dp_wt = dp_wt;
-    res.dp_hops = dp_hops;
-    res.dp_in = dp_in;
+    int64_t dag_ok = (topo_cnt == c && acc == n) ? 1 : 0;
+    for (int64_t ci = 0; ci < c && dag_ok; ci++) {
+        int64_t pu = topo_pos[ci];
+        int64_t ds = dag_row[ci];
+        int64_t de = dag_row[ci + 1];
+        for (int64_t e = ds; e < de; e++) {
+            if (pu >= topo_pos[dag_col[e]]) {
+                dag_ok = 0;
+                break;
+            }
+        }
+    }
+
+    free(comp_ptr);
+    free(comp_cur);
+    free(comp_nodes);
+    free(seen);
+    free(dag_row);
+    free(dag_col);
+    free(in_deg);
+    free(queue);
+    free(topo_pos);
+    free(dp_depth);
+    free(dp_nodes);
+
+    CondenseRes res;
+    res.dag_edges = dag_m;
+    res.max_depth = max_depth;
+    res.max_path_nodes = max_path_nodes;
+    res.dag_ok = dag_ok;
+    res.topo_order = topo_order;
     return res;
 }
 
-static uint64_t compute_checksum(
-    const CsrGraph *g,
-    const TarjanResult *tr,
-    const CondDag *dag,
-    const DagDpResult *dp
-) {
-    uint64_t h = FNV_OFFSET;
-    h = fnv_i64(h, g->n);
-    h = fnv_i64(h, g->m);
-    h = fnv_i64(h, tr->num_scc);
-    h = fnv_i64(h, tr->max_scc);
-    h = fnv_i64(h, tr->nontrivial_scc);
-    h = fnv_i64(h, dag->dag_edges);
-    h = fnv_i64(h, dag->internal_edges);
-    h = fnv_i64(h, dag->topo_bad);
-    h = fnv_i64(h, dp->best_wt);
-    h = fnv_i64(h, dp->best_hops);
-    h = fnv_i64(h, dp->best_src);
-    h = fnv_i64(h, dp->dp_mismatch);
-
-    for (int64_t u = 0; u < g->n; u++) {
-        h = fnv_i64(h, tr->comp[u]);
+static Hash64 hash_instance(Hash64 h0, const TarjanRes *tr, const CondenseRes *cr, int64_t n) {
+    Hash64 h = fnv_step(h0, tr->num_scc);
+    h = fnv_step(h, tr->max_scc);
+    h = fnv_step(h, tr->singletons);
+    h = fnv_step(h, cr->dag_edges);
+    h = fnv_step(h, cr->max_depth);
+    h = fnv_step(h, cr->max_path_nodes);
+    h = fnv_step(h, cr->dag_ok);
+    for (int64_t i = 0; i < n; i += 16) {
+        h = fnv_step(h, tr->comp_id[i]);
     }
-    for (int64_t c = 0; c < tr->num_scc; c++) {
-        h = fnv_i64(h, dp->dp_wt[c]);
-        h = fnv_i64(h, dp->dp_hops[c]);
-        h = fnv_i64(h, dp->dp_in[c]);
+    for (int64_t ci = 0; ci < tr->num_scc; ci += 8) {
+        h = fnv_step(h, tr->comp_size[ci]);
+        h = fnv_step(h, cr->topo_order[ci]);
     }
     return h;
 }
 
-static int64_t parse_pos_int(const char *s) {
-    if (!s || s[0] == '\0') {
-        return 0;
-    }
-    int64_t acc = 0;
-    for (size_t i = 0; s[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < '0' || c > '9') {
-            return 0;
-        }
-        int64_t nxt = acc * 10 + (int64_t)(c - '0');
-        if (nxt > 1000000) {
-            return 0;
-        }
-        acc = nxt;
-    }
-    return acc > 0 ? acc : 0;
-}
-
-static int64_t parse_scale(int argc, char **argv) {
-    for (int i = 1; i + 1 < argc; i++) {
-        const char *a = argv[i];
-        if (a[0] == '-' && a[1] == '-' && a[2] == 's' && a[3] == 'c' && a[4] == 'a'
-            && a[5] == 'l' && a[6] == 'e' && a[7] == '\0') {
-            int64_t v = parse_pos_int(argv[i + 1]);
-            return v > 0 ? v : 1;
-        }
-    }
-    if (argc > 1) {
-        int64_t v = parse_pos_int(argv[1]);
-        return v > 0 ? v : 1;
-    }
-    return 1;
-}
-
 int main(int argc, char **argv) {
-    int64_t scale = parse_scale(argc, argv);
-    CsrGraph g = build_directed_graph(BASE_NODES * scale);
-    TarjanResult tr = run_tarjan_scc(&g);
-    CondDag dag = build_condensation_dag(&g, &tr);
-    DagDpResult dp = run_dag_longest_path(&dag);
-    uint64_t h = compute_checksum(&g, &tr, &dag, &dp);
+    int64_t scale = parse_cli_scale(argc, argv);
+    int64_t n_inst = scale * INSTS_PER_SCALE;
+    int64_t tot_nodes = 0;
+    int64_t tot_edges = 0;
+    int64_t tot_sccs = 0;
+    int64_t tot_dag_edges = 0;
+    int64_t tot_singletons = 0;
+    int64_t max_scc_all = 0;
+    int64_t sum_max_depth = 0;
+    int64_t sum_max_path = 0;
+    int64_t tot_ok = 0;
+    Hash64 h = {3421674724LL, 2216829733LL};
 
-    printf(
-        "graph_scc_tarjan_condense scale=%" PRId64 " nodes=%" PRId64 " edges=%" PRId64
-        " sccs=%" PRId64 " nontrivial=%" PRId64 " max_scc=%" PRId64 " dag_edges=%" PRId64
-        " internal=%" PRId64 " topo_bad=%" PRId64 " best_wt=%" PRId64 " best_hops=%" PRId64
-        " best_src=%" PRId64 " dp_bad=%" PRId64 " fnv64=%016llx\n",
-        scale,
-        g.n,
-        g.m,
-        tr.num_scc,
-        tr.nontrivial_scc,
-        tr.max_scc,
-        dag.dag_edges,
-        dag.internal_edges,
-        dag.topo_bad,
-        dp.best_wt,
-        dp.best_hops,
-        dp.best_src,
-        dp.dp_mismatch,
-        (unsigned long long)h
-    );
+    for (int64_t idx = 0; idx < n_inst; idx++) {
+        int64_t seed0 = (135792468LL + idx * 2654435761LL) & 2147483647LL;
+        CsrGraph g = build_graph(seed0);
+        TarjanRes tr = run_tarjan_iterative(&g);
+        CondenseRes cr = build_condense_and_topo(&g, &tr);
 
-    free(dp.dp_wt);
-    free(dp.dp_hops);
-    free(dp.dp_in);
-    free(dag.dag_ptr);
-    free(dag.dag_col);
-    free(dag.dag_w);
-    free(dag.node_score);
-    free(tr.comp);
-    free(tr.comp_size);
-    free(tr.comp_vwt);
-    free(g.row_ptr);
-    free(g.col_idx);
-    free(g.edge_w);
-    free(g.v_wt);
+        tot_nodes += g.n;
+        tot_edges += g.m;
+        tot_sccs += tr.num_scc;
+        tot_dag_edges += cr.dag_edges;
+        tot_singletons += tr.singletons;
+        if (tr.max_scc > max_scc_all) {
+            max_scc_all = tr.max_scc;
+        }
+        sum_max_depth += cr.max_depth;
+        sum_max_path += cr.max_path_nodes;
+        tot_ok += cr.dag_ok;
+        h = hash_instance(h, &tr, &cr, g.n);
+
+        free(g.row_ptr);
+        free(g.col_idx);
+        free(tr.comp_id);
+        free(tr.comp_size);
+        free(cr.topo_order);
+    }
+
+    printf("graph_scc_tarjan_condense scale=%lld instances=%lld nodes=%lld edges=%lld "
+           "sccs=%lld max_scc=%lld singletons=%lld dag_edges=%lld "
+           "sum_dag_depth=%lld sum_path_nodes=%lld dag_check=%lld/%lld "
+           "fnv64=%08llx%08llx\n",
+           (long long)scale,
+           (long long)n_inst,
+           (long long)tot_nodes,
+           (long long)tot_edges,
+           (long long)tot_sccs,
+           (long long)max_scc_all,
+           (long long)tot_singletons,
+           (long long)tot_dag_edges,
+           (long long)sum_max_depth,
+           (long long)sum_max_path,
+           (long long)tot_ok,
+           (long long)n_inst,
+           (unsigned long long)(h.hi & 4294967295LL),
+           (unsigned long long)(h.lo & 4294967295LL));
     return 0;
 }
