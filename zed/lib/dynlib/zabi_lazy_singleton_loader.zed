@@ -1,0 +1,397 @@
+//! Pure-Zed (`PortCaps = []`) ZABI lazy singleton `DynLib.load` state machine and resolver.
+//!
+//! Enforces the monotonic lifecycle `Unloaded -> Loading -> Bound -> RelroLocked`, deduplicates singleton
+//! handles by canonical library ID and 32-byte BLAKE3 digest, detects direct and indirect cycles during
+//! transitive dependency loads, and guarantees transactional rollback on missing, digest-mismatched, cyclic,
+//! or ABI-incompatible libraries.
+
+PortCaps = [];
+
+import dynlib.zabi_lazy_singleton_loader_helpers.{
+    DynLibErr,
+    DynLibState,
+    dynlib_abi_compatible,
+    dynlib_advance_state,
+    dynlib_cache_key,
+    dynlib_can_transition,
+    dynlib_canonicalize_id,
+    dynlib_compute_digest,
+    dynlib_digest_eq,
+    dynlib_digest_hex,
+    dynlib_str_index_of,
+    dynlib_valid_digest,
+};
+
+/// Registered catalog specification for a lazily loadable ZABI dynamic library.
+struct DynLibSpec {
+    canonical_id: Utf8String,
+    abi_major: int,
+    abi_minor: int,
+    digest: [int],
+    deps: [Utf8String],
+    symbols: [Utf8String],
+}
+
+/// Deduplicated singleton handle returned by [dynlib_load] and [dynlib_load_pinned].
+struct DynLibHandle {
+    handle_id: int,
+    canonical_id: Utf8String,
+    digest: [int],
+    state: DynLibState,
+    ref_count: int,
+    dep_handles: [int],
+}
+
+/// Full singleton entry stored in a [DynLibLoader], including its verified lifecycle transition trace.
+struct DynLibEntry {
+    handle_id: int,
+    canonical_id: Utf8String,
+    cache_key: Utf8String,
+    abi_major: int,
+    abi_minor: int,
+    digest: [int],
+    state: DynLibState,
+    ref_count: int,
+    dep_handles: [int],
+    symbols: [Utf8String],
+    transitions: [DynLibState],
+}
+
+/// Pure immutable ZABI lazy singleton loader holding the library catalog and deduplicated handle cache.
+struct DynLibLoader {
+    host_abi_major: int,
+    host_abi_minor: int,
+    min_abi_minor: int,
+    catalog: [DynLibSpec],
+    entries: [DynLibEntry],
+    cache_keys: [Utf8String],
+    cache_handles: [int],
+    loading_stack: [Utf8String],
+    next_handle_id: int,
+    cache_hits: int,
+    load_count: int,
+}
+
+/// Outcome of a successful [dynlib_load] or [dynlib_load_pinned] call.
+struct DynLibLoadResult { loader: DynLibLoader, handle: DynLibHandle, from_cache: bool }
+
+local MAX_CATALOG = 256;
+
+local MAX_ENTRIES = 256;
+
+local MAX_DEPS = 64;
+
+local MAX_SYMBOLS = 256;
+
+local MAX_DEPTH = 64;
+
+local FIRST_HANDLE_ID = 1;
+
+local NOT_FOUND_IDX = -1;
+
+/// Creates an empty [DynLibLoader] enforcing host ABI `(host_abi_major, min_abi_minor..=host_abi_minor)`.
+dynlib_loader_new(host_abi_major: int, host_abi_minor: int, min_abi_minor: int) -> DynLibLoader
+    | DynLibErr = if host_abi_major < 0
+    || host_abi_minor < 0
+    || min_abi_minor < 0
+    || min_abi_minor > host_abi_minor { #invalidAbi } else {
+    DynLibLoader(
+        host_abi_major:,
+        host_abi_minor:,
+        min_abi_minor:,
+        catalog: [],
+        entries: [],
+        cache_keys: [],
+        cache_handles: [],
+        loading_stack: [],
+        next_handle_id: FIRST_HANDLE_ID,
+        cache_hits: 0,
+        load_count: 0,
+    )
+};
+
+local canonicalize_deps(deps: [Utf8String]) -> [Utf8String] | DynLibErr = if deps.len > MAX_DEPS {
+    #capacityExceeded
+} else {
+    st = loop i {
+        initial .out: [Utf8String] = [];
+        initial .ok = true;
+        while ok && i < deps.len;
+        c = dynlib_canonicalize_id(deps[i]);
+        if c is Utf8String {
+            out' = out.push(c);
+        } else {
+            ok' = false;
+        }
+    };
+    if st.ok { st.out } else { #invalidId }
+};
+
+local find_catalog_exact(catalog: [DynLibSpec], cid: Utf8String, digest: [int]) -> int = loop i {
+    initial .found = NOT_FOUND_IDX;
+    while found == NOT_FOUND_IDX && i < catalog.len;
+    sp = catalog[i];
+    if sp.canonical_id == cid && dynlib_digest_eq(sp.digest, digest) {
+        found' = i;
+    }
+}.found;
+
+local find_catalog_latest(catalog: [DynLibSpec], cid: Utf8String) -> int = loop i {
+    initial .found = NOT_FOUND_IDX;
+    while i < catalog.len;
+    if catalog[i].canonical_id == cid {
+        found' = i;
+    }
+}.found;
+
+local find_entry_by_handle(entries: [DynLibEntry], handle_id: int) -> int = loop i {
+    initial .found = NOT_FOUND_IDX;
+    while found == NOT_FOUND_IDX && i < entries.len;
+    if entries[i].handle_id == handle_id {
+        found' = i;
+    }
+}.found;
+
+local entry_to_handle(e: DynLibEntry) -> DynLibHandle = DynLibHandle(
+    handle_id: e.handle_id,
+    canonical_id: e.canonical_id,
+    digest: e.digest,
+    state: e.state,
+    ref_count: e.ref_count,
+    dep_handles: e.dep_handles,
+);
+
+/// Registers a library specification in [loader]'s lazy catalog without loading it (`#unloaded`).
+dynlib_register(
+    loader: DynLibLoader,
+    raw_id: Utf8String,
+    abi_major: int,
+    abi_minor: int,
+    digest: [int],
+    deps: [Utf8String],
+    symbols: [Utf8String],
+) -> DynLibLoader | DynLibErr {
+    cid = dynlib_canonicalize_id(raw_id);
+    if cid is Utf8String {
+        if abi_major < 0 || abi_minor < 0 { #invalidAbi } else if !dynlib_valid_digest(digest) {
+            #invalidDigest
+        } else if symbols.len > MAX_SYMBOLS { #capacityExceeded } else {
+            cdeps = canonicalize_deps(deps);
+            if cdeps is [Utf8String] {
+                spec = DynLibSpec(canonical_id: cid, abi_major:, abi_minor:, digest:, deps: cdeps, symbols:);
+                ex = find_catalog_exact(loader.catalog, cid, digest);
+                if ex != NOT_FOUND_IDX {
+                    loader with { catalog = loader.catalog.set(ex, spec) }
+                } else if loader.catalog.len >= MAX_CATALOG { #capacityExceeded } else {
+                    loader with { catalog = loader.catalog.push(spec) }
+                }
+            } else { cdeps }
+        }
+    } else { cid }
+}
+
+/// Registers a library in [loader] by computing its domain-separated 32-byte BLAKE3 digest from [payload].
+dynlib_register_with_payload(
+    loader: DynLibLoader,
+    raw_id: Utf8String,
+    abi_major: int,
+    abi_minor: int,
+    payload: Utf8String,
+    deps: [Utf8String],
+    symbols: [Utf8String],
+) -> DynLibLoader | DynLibErr {
+    d = dynlib_compute_digest(raw_id, payload);
+    if d is [int] { dynlib_register(loader, raw_id, abi_major, abi_minor, d, deps, symbols) } else { d }
+}
+
+local pop_stack(stack: [Utf8String]) -> [Utf8String] = if stack.len == 0 { stack } else {
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i + 1 < stack.len;
+        out' = out.push(stack[i]);
+    }.out
+};
+
+local hit_cached_singleton(loader: DynLibLoader, handle_id: int) -> DynLibLoadResult | DynLibErr {
+    eidx = find_entry_by_handle(loader.entries, handle_id);
+    if eidx == NOT_FOUND_IDX { #handleNotFound } else {
+        e = loader.entries[eidx];
+        if e.state != #relroLocked { #invalidTransition } else {
+            updated = e with { ref_count = e.ref_count + 1 };
+            next_loader = loader with {
+                entries = loader.entries.set(eidx, updated),
+                cache_hits = loader.cache_hits + 1,
+            };
+            DynLibLoadResult(loader: next_loader, handle: entry_to_handle(updated), from_cache: true)
+        }
+    }
+}
+
+local resolve_deps_txn(loader: DynLibLoader, deps: [Utf8String], depth: int) -> (DynLibLoader, [int])
+    | DynLibErr {
+    st = loop i {
+        initial .cur = loader;
+        initial .handles: [int] = [];
+        initial .ok = true;
+        initial .err: DynLibErr = #notFound;
+        while ok && i < deps.len;
+        dep_idx = find_catalog_latest(cur.catalog, deps[i]);
+        if dep_idx == NOT_FOUND_IDX {
+            ok' = false;
+            err' = #notFound;
+        } else {
+            r = load_spec_txn(cur, cur.catalog[dep_idx], depth + 1);
+            if r is DynLibLoadResult {
+                cur' = r.loader;
+                handles' = handles.push(r.handle.handle_id);
+            } else {
+                ok' = false;
+                err' = r;
+            }
+        }
+    };
+    if st.ok { (st.cur, st.handles) } else { st.err }
+}
+
+local commit_bound_and_lock(
+    loader: DynLibLoader,
+    spec: DynLibSpec,
+    key: Utf8String,
+    st1: DynLibState,
+    dep_handles: [int],
+) -> DynLibLoadResult | DynLibErr {
+    st2 = dynlib_advance_state(st1, #bound);
+    if st2 is DynLibState {
+        st3 = dynlib_advance_state(st2, #relroLocked);
+        if st3 is DynLibState {
+            hid = loader.next_handle_id;
+            trace: [DynLibState] = [#unloaded, st1, st2, st3];
+            entry = DynLibEntry(
+                handle_id: hid,
+                canonical_id: spec.canonical_id,
+                cache_key: key,
+                abi_major: spec.abi_major,
+                abi_minor: spec.abi_minor,
+                digest: spec.digest,
+                state: st3,
+                ref_count: 1,
+                dep_handles:,
+                symbols: spec.symbols,
+                transitions: trace,
+            );
+            next_loader = loader with {
+                entries = loader.entries.push(entry),
+                cache_keys = loader.cache_keys.push(key),
+                cache_handles = loader.cache_handles.push(hid),
+                loading_stack = pop_stack(loader.loading_stack),
+                next_handle_id = hid + 1,
+                load_count = loader.load_count + 1,
+            };
+            DynLibLoadResult(loader: next_loader, handle: entry_to_handle(entry), from_cache: false)
+        } else { st3 }
+    } else { st2 }
+}
+
+local load_spec_txn(loader: DynLibLoader, spec: DynLibSpec, depth: int) -> DynLibLoadResult | DynLibErr {
+    if depth > MAX_DEPTH { #capacityExceeded } else {
+        key = dynlib_cache_key(spec.canonical_id, spec.digest);
+        if key is Utf8String {
+            cidx = dynlib_str_index_of(loader.cache_keys, key);
+            if cidx != NOT_FOUND_IDX {
+                hit_cached_singleton(loader, loader.cache_handles[cidx])
+            } else if dynlib_str_index_of(loader.loading_stack, spec.canonical_id) != NOT_FOUND_IDX {
+                #cycleDetected
+            } else if !dynlib_abi_compatible(
+                loader.host_abi_major,
+                loader.host_abi_minor,
+                loader.min_abi_minor,
+                spec.abi_major,
+                spec.abi_minor,
+            ) { #incompatibleAbi } else if loader.entries.len >= MAX_ENTRIES { #capacityExceeded } else {
+                st1 = dynlib_advance_state(#unloaded, #loading);
+                if st1 is DynLibState {
+                    pushed = loader with { loading_stack = loader.loading_stack.push(spec.canonical_id) };
+                    dep_res = resolve_deps_txn(pushed, spec.deps, depth);
+                    if dep_res is (DynLibLoader, [int]) {
+                        (after_deps, dep_handles) = dep_res;
+                        commit_bound_and_lock(after_deps, spec, key, st1, dep_handles)
+                    } else { dep_res }
+                } else { st1 }
+            }
+        } else { key }
+    }
+}
+
+/// Lazily loads [raw_id] as a deduplicated `#relroLocked` singleton, rolling back cleanly on any failure.
+dynlib_load(loader: DynLibLoader, raw_id: Utf8String) -> DynLibLoadResult | DynLibErr {
+    cid = dynlib_canonicalize_id(raw_id);
+    if cid is Utf8String {
+        idx = find_catalog_latest(loader.catalog, cid);
+        if idx == NOT_FOUND_IDX { #notFound } else { load_spec_txn(loader, loader.catalog[idx], 0) }
+    } else { cid }
+}
+
+/// Lazily loads [raw_id] pinned to exact 32-byte BLAKE3 [expected_digest], failing closed on mismatch.
+dynlib_load_pinned(loader: DynLibLoader, raw_id: Utf8String, expected_digest: [int]) -> DynLibLoadResult
+    | DynLibErr {
+    cid = dynlib_canonicalize_id(raw_id);
+    if cid is Utf8String {
+        if !dynlib_valid_digest(expected_digest) { #invalidDigest } else {
+            ex = find_catalog_exact(loader.catalog, cid, expected_digest);
+            if ex != NOT_FOUND_IDX {
+                load_spec_txn(loader, loader.catalog[ex], 0)
+            } else if find_catalog_latest(loader.catalog, cid) != NOT_FOUND_IDX { #digestMismatch } else {
+                #notFound
+            }
+        }
+    } else { cid }
+}
+
+/// Returns the current lifecycle state of [raw_id] (`#unloaded` when not yet loaded or unknown).
+dynlib_state_of(loader: DynLibLoader, raw_id: Utf8String) -> DynLibState {
+    cid = dynlib_canonicalize_id(raw_id);
+    if cid is Utf8String {
+        idx = loop i {
+            initial .found = NOT_FOUND_IDX;
+            while i < loader.entries.len;
+            if loader.entries[i].canonical_id == cid {
+                found' = i;
+            }
+        }.found;
+        if idx == NOT_FOUND_IDX { #unloaded } else { loader.entries[idx].state }
+    } else { #unloaded }
+}
+
+/// Returns the lifecycle state of a loaded singleton identified by [handle_id].
+dynlib_handle_state(loader: DynLibLoader, handle_id: int) -> DynLibState | DynLibErr {
+    idx = find_entry_by_handle(loader.entries, handle_id);
+    if idx == NOT_FOUND_IDX { #handleNotFound } else { loader.entries[idx].state }
+}
+
+/// Returns the full singleton [DynLibEntry] for [handle_id], or `#handleNotFound`.
+dynlib_handle_entry(loader: DynLibLoader, handle_id: int) -> DynLibEntry | DynLibErr {
+    idx = find_entry_by_handle(loader.entries, handle_id);
+    if idx == NOT_FOUND_IDX { #handleNotFound } else { loader.entries[idx] }
+}
+
+/// Resolves exported symbol [sym] from `#relroLocked` singleton [handle_id], failing closed if missing.
+dynlib_resolve_symbol(loader: DynLibLoader, handle_id: int, sym: Utf8String) -> bool | DynLibErr {
+    idx = find_entry_by_handle(loader.entries, handle_id);
+    if idx == NOT_FOUND_IDX { #handleNotFound } else {
+        e = loader.entries[idx];
+        if e.state != #relroLocked { #invalidTransition } else if dynlib_str_index_of(e.symbols, sym)
+            != NOT_FOUND_IDX { true } else { #symbolNotFound }
+    }
+}
+
+/// Returns the number of distinct loaded singleton handles in [loader].
+dynlib_loaded_count(loader: DynLibLoader) -> int = loader.entries.len;
+
+/// Returns the cumulative deduplicated singleton cache hit count recorded by [loader].
+dynlib_cache_hits(loader: DynLibLoader) -> int = loader.cache_hits;
+
+/// Returns the cumulative number of fresh singleton loads committed by [loader].
+dynlib_load_count(loader: DynLibLoader) -> int = loader.load_count;
+
+/// Returns the active DFS loading stack depth (always `0` outside an active load transaction).
+dynlib_active_loading_depth(loader: DynLibLoader) -> int = loader.loading_stack.len;
