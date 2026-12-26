@@ -1,0 +1,608 @@
+//! FlashAttention-2 Tiled GQA with Sliding-Window + Causal Masking, ALiBi Slopes, and Numerically-Stable
+//! Online Softmax Rescaling (Pure Zed, `PortCaps = []`).
+//!
+//! Implements outer-Q / inner-KV block tiling (`BR=24`, `BC=32`) with two-sided block skipping
+//! (upper-triangle causal skip + lower-triangle sliding-window skip), Grouped-Query Attention (8 Q heads
+//! sharing 2 KV heads), per-head ALiBi slopes, online safe softmax rescaling
+//! (`O_tile *= exp(m_old - m_new)`), deferred output normalization + exact LogSumExp (`L_i = m_i + ln(l_i)`)
+//! epilogue, multi-layer residual feedback, and exact unfused reference probe verification (strict IEEE-754
+//! bit-exact parity with C99).
+
+local N_Q_HEADS = 8;
+
+local N_KV_HEADS = 2;
+
+local GQA_GROUP = 4;
+
+local SEQ_LEN = 384;
+
+local HEAD_DIM = 64;
+
+local BR = 24;
+
+local BC = 32;
+
+local N_Q_TILES = 16;
+
+local N_KV_TILES = 12;
+
+local WINDOW_SIZE = 192;
+
+local Q_HEAD_ELEMS = 24576;
+
+local Q_TENSOR_ELEMS = 196608;
+
+local KV_TENSOR_ELEMS = 49152;
+
+local LSE_ELEMS = 3072;
+
+local LAYERS_PER_SCALE = 4;
+
+local WS_S = 0;
+
+local WS_O = 768;
+
+local WS_M = 2304;
+
+local WS_L = 2328;
+
+local WS_ALPHA = 2352;
+
+local WS_LEN = 2376;
+
+local INV_SQRT_D = 0.125;
+
+local NEG_INF = -1.0e30;
+
+local NEG_INF_GUARD = -1.0e29;
+
+local LN2_VAL = 0.69314718055994530942;
+
+local SQRT2_VAL = 1.41421356237309504880;
+
+local SQRT_HALF_VAL = 0.70710678118654752440;
+
+local ALIBI_SLOPES: [f64] = [0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125, 0.00390625];
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Aggregated FlashAttention-2 tile counters, norms, probe errors, and split 64-bit FNV-1a checksum.
+struct Stats {
+    tiles_computed: int = 0,
+    tiles_skipped_causal: int = 0,
+    tiles_skipped_window: int = 0,
+    sum_o_sq: f64 = 0.0,
+    sum_lse: f64 = 0.0,
+    max_probe_err: f64 = 0.0,
+    max_lse_err: f64 = 0.0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { NEG_INF } else {
+    dn = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m >= SQRT2_VAL;
+        m' = m * 0.5;
+        k' = k + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .k = dn.k;
+        while m < SQRT_HALF_VAL;
+        m' = m * 2.0;
+        k' = k - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    tail = 1.0 / 13.0 + u2 * (1.0 / 15.0 + u2 * (1.0 / 17.0));
+    t1 = 1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * tail));
+    poly = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * t1));
+    2.0 * u * poly + f64(up.k) * LN2_VAL
+};
+
+local fnv64_mix(hi: int, lo: int, whi: int, wlo: int) -> (int, int) {
+    xlo = bitXor(lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+    (nhi, bitAnd(plo, 4294967295))
+}
+
+local fnv64_range(hh: int, hl: int, a: [f64], len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && i < a.len;
+        x = a[i];
+        ax = fabs_d(x);
+        small = ax < 0.0009765625 && ax > 0.0;
+        dn = loop {
+            initial .m = if small { ax * 1024.0 } else { ax };
+            initial .e = if small { 1013 } else { 1023 };
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m > 0.0 && m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        whi = if x == 0.0 { 0 } else { if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi };
+        wlo = if x == 0.0 { 0 } else { bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295) };
+        (hi', lo') = fnv64_mix(hi, lo, whi, wlo);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    nib = bitAnd(shr(v, (7 - k) * 4), 15);
+    ch = HEX_CH[nib] else #outOfBounds -> @sentinel "0";
+    s' = s ++ ch;
+}.s;
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local init_qkv() -> ([f64], [f64], [f64]) {
+    rq = loop h {
+        initial .q = for _i in 0..<Q_TENSOR_ELEMS { 0.0 };
+        initial .s = 27182819;
+        while h < N_Q_HEADS;
+        h_bias = 0.015 * f64(h - 3);
+        h_off = h * Q_HEAD_ELEMS;
+        rt = loop t {
+            initial .qt = q;
+            initial .st = s;
+            while t < SEQ_LEN;
+            pos_mod = 0.00125 * f64(bitAnd(t, 15) - 7);
+            row_off = h_off + t * HEAD_DIM;
+            rd = loop d {
+                initial .qd = qt;
+                initial .sd = st;
+                while d < HEAD_DIM;
+                ns = lcg_next(sd);
+                u = f64(bitAnd(shr(ns, 10), 2047)) * (1.0 / 1024.0) - 1.0;
+                qd' = set_f(qd, row_off + d, u * 0.45 + h_bias + pos_mod);
+                sd' = ns;
+            };
+            qt' = rd.qd;
+            st' = rd.sd;
+        };
+        q' = rt.qt;
+        s' = rt.st;
+    };
+    rkv = loop hk {
+        initial .k = for _i in 0..<KV_TENSOR_ELEMS { 0.0 };
+        initial .v = for _i in 0..<KV_TENSOR_ELEMS { 0.0 };
+        initial .s = rq.s;
+        while hk < N_KV_HEADS;
+        hk_bias = 0.02 * f64(hk * 2 - 1);
+        hk_off = hk * Q_HEAD_ELEMS;
+        rt = loop t {
+            initial .kt = k;
+            initial .vt = v;
+            initial .st = s;
+            while t < SEQ_LEN;
+            pos_mod = 0.001 * f64(bitAnd(t, 31) - 15);
+            row_off = hk_off + t * HEAD_DIM;
+            rd = loop d {
+                initial .kd = kt;
+                initial .vd = vt;
+                initial .sd = st;
+                while d < HEAD_DIM;
+                s1 = lcg_next(sd);
+                uk = f64(bitAnd(shr(s1, 10), 2047)) * (1.0 / 1024.0) - 1.0;
+                s2 = lcg_next(s1);
+                uv = f64(bitAnd(shr(s2, 10), 2047)) * (1.0 / 1024.0) - 1.0;
+                kd' = set_f(kd, row_off + d, uk * 0.45 - hk_bias + pos_mod);
+                vd' = set_f(vd, row_off + d, uv * 0.50 + 0.004 * f64(d - 31));
+                sd' = s2;
+            };
+            kt' = rd.kd;
+            vt' = rd.vd;
+            st' = rd.sd;
+        };
+        k' = rt.kt;
+        v' = rt.vt;
+        s' = rt.st;
+    };
+    (rq.q, rkv.k, rkv.v)
+}
+
+local dot_qk(q: [f64], k: [f64], q_row: int, k_row: int) -> f64 = loop d {
+    initial .acc = 0.0;
+    while d < HEAD_DIM;
+    acc' = acc + at_f(q, q_row + d) * at_f(k, k_row + d);
+}.acc;
+
+local reset_tile_ws(ws0: [f64]) -> [f64] {
+    w1 = loop i {
+        initial .w = ws0;
+        while i < BR * HEAD_DIM;
+        w' = set_f(w, WS_O + i, 0.0);
+    }.w;
+    loop r {
+        initial .w = w1;
+        while r < BR;
+        wa = set_f(w, WS_M + r, NEG_INF);
+        wb = set_f(wa, WS_L + r, 0.0);
+        w' = set_f(wb, WS_ALPHA + r, 0.0);
+    }.w
+}
+
+local compute_tile_scores_and_softmax(
+    q: [f64],
+    k: [f64],
+    ws0: [f64],
+    q_head_off: int,
+    kv_head_off: int,
+    q_start: int,
+    kv_start: int,
+    slope: f64,
+) -> [f64] {
+    loop r {
+        initial .w = ws0;
+        while r < BR;
+        q_pos = q_start + r;
+        q_row = q_head_off + q_pos * HEAD_DIM;
+        s_row = WS_S + r * BC;
+        rs = loop c {
+            initial .wc = w;
+            initial .rmax = NEG_INF;
+            while c < BC;
+            k_pos = kv_start + c;
+            s_val = if k_pos <= q_pos && q_pos - k_pos < WINDOW_SIZE {
+                k_row = kv_head_off + k_pos * HEAD_DIM;
+                dot_qk(q, k, q_row, k_row) * INV_SQRT_D - slope * f64(q_pos - k_pos)
+            } else { NEG_INF };
+            wc' = set_f(wc, s_row + c, s_val);
+            rmax' = if s_val > rmax { s_val } else { rmax };
+        };
+        w' = if rs.rmax > NEG_INF_GUARD {
+            m_old = at_f(rs.wc, WS_M + r);
+            m_new = if rs.rmax > m_old { rs.rmax } else { m_old };
+            alpha = if m_old > NEG_INF_GUARD { fast_exp(m_old - m_new) } else { 0.0 };
+            rp = loop c {
+                initial .wp = rs.wc;
+                initial .lt = 0.0;
+                while c < BC;
+                sv = at_f(wp, s_row + c);
+                pv = if sv > NEG_INF_GUARD { fast_exp(sv - m_new) } else { 0.0 };
+                wp' = set_f(wp, s_row + c, pv);
+                lt' = lt + pv;
+            };
+            l_old = at_f(rp.wp, WS_L + r);
+            wa = set_f(rp.wp, WS_M + r, m_new);
+            wb = set_f(wa, WS_L + r, l_old * alpha + rp.lt);
+            set_f(wb, WS_ALPHA + r, alpha)
+        } else {
+            rz = loop c {
+                initial .wz = rs.wc;
+                while c < BC;
+                wz' = set_f(wz, s_row + c, 0.0);
+            }.wz;
+            set_f(rz, WS_ALPHA + r, 1.0)
+        };
+    }.w
+}
+
+local accumulate_tile_pv(ws0: [f64], v: [f64], kv_head_off: int, kv_start: int) -> [f64] {
+    loop r {
+        initial .w = ws0;
+        while r < BR;
+        alpha = at_f(w, WS_ALPHA + r);
+        o_row = WS_O + r * HEAD_DIM;
+        s_row = WS_S + r * BC;
+        w' = loop d {
+            initial .wd = w;
+            while d < HEAD_DIM;
+            acc0 = at_f(wd, o_row + d) * alpha;
+            acc = loop c {
+                initial .a = acc0;
+                while c < BC;
+                pv = at_f(wd, s_row + c);
+                v_idx = kv_head_off + (kv_start + c) * HEAD_DIM + d;
+                a' = a + pv * at_f(v, v_idx);
+            }.a;
+            wd' = set_f(wd, o_row + d, acc);
+        }.wd;
+    }.w
+}
+
+local write_tile_epilogue(out0: [f64], lse0: [f64], ws: [f64], hq: int, q_head_off: int, q_start: int) -> (
+    [f64],
+    [f64],
+) {
+    res = loop r {
+        initial .o = out0;
+        initial .l = lse0;
+        while r < BR;
+        q_pos = q_start + r;
+        l_val = at_f(ws, WS_L + r);
+        inv_l = 1.0 / l_val;
+        lse_val = at_f(ws, WS_M + r) + fast_ln(l_val);
+        l' = set_f(l, hq * SEQ_LEN + q_pos, lse_val);
+        out_row = q_head_off + q_pos * HEAD_DIM;
+        o_row = WS_O + r * HEAD_DIM;
+        o' = loop d {
+            initial .od = o;
+            while d < HEAD_DIM;
+            od' = set_f(od, out_row + d, at_f(ws, o_row + d) * inv_l);
+        }.od;
+    };
+    (res.o, res.l)
+}
+
+local process_q_tile(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    out0: [f64],
+    lse0: [f64],
+    ws0: [f64],
+    hq: int,
+    tr: int,
+    comp0: int,
+    sc0: int,
+    sw0: int,
+) -> ([f64], [f64], [f64], int, int, int) {
+    hkv = hq / GQA_GROUP;
+    q_head_off = hq * Q_HEAD_ELEMS;
+    kv_head_off = hkv * Q_HEAD_ELEMS;
+    q_start = tr * BR;
+    q_end = q_start + BR - 1;
+    slope = at_f(ALIBI_SLOPES, hq);
+    ws_init = reset_tile_ws(ws0);
+    rt = loop tc {
+        initial .w = ws_init;
+        initial .comp = comp0;
+        initial .sc = sc0;
+        initial .sw = sw0;
+        while tc < N_KV_TILES;
+        kv_start = tc * BC;
+        kv_end = kv_start + BC - 1;
+        (w', comp', sc', sw') = if kv_start > q_end { (w, comp, sc + 1, sw) } else if q_start - kv_end
+            >= WINDOW_SIZE { (w, comp, sc, sw + 1) } else {
+            w1 = compute_tile_scores_and_softmax(q, k, w, q_head_off, kv_head_off, q_start, kv_start, slope);
+            w2 = accumulate_tile_pv(w1, v, kv_head_off, kv_start);
+            (w2, comp + 1, sc, sw)
+        };
+    };
+    (out1, lse1) = write_tile_epilogue(out0, lse0, rt.w, hq, q_head_off, q_start);
+    (out1, lse1, rt.w, rt.comp, rt.sc, rt.sw)
+}
+
+local verify_probe_row(q: [f64], k: [f64], v: [f64], out: [f64], lse: [f64], hq: int, q_pos: int) -> (
+    f64,
+    f64,
+) {
+    hkv = hq / GQA_GROUP;
+    q_row = hq * Q_HEAD_ELEMS + q_pos * HEAD_DIM;
+    kv_head_off = hkv * Q_HEAD_ELEMS;
+    slope = at_f(ALIBI_SLOPES, hq);
+    k_lo = if q_pos - WINDOW_SIZE + 1 > 0 { q_pos - WINDOW_SIZE + 1 } else { 0 };
+    k_cnt = q_pos - k_lo + 1;
+    rs = loop idx {
+        initial .sc = for _i in 0..<k_cnt { 0.0 };
+        initial .mref = NEG_INF;
+        while idx < k_cnt;
+        j = k_lo + idx;
+        k_row = kv_head_off + j * HEAD_DIM;
+        s_val = dot_qk(q, k, q_row, k_row) * INV_SQRT_D - slope * f64(q_pos - j);
+        sc' = set_f(sc, idx, s_val);
+        mref' = if s_val > mref { s_val } else { mref };
+    };
+    rw = loop idx {
+        initial .wt = for _i in 0..<k_cnt { 0.0 };
+        initial .lref = 0.0;
+        while idx < k_cnt;
+        pv = fast_exp(at_f(rs.sc, idx) - rs.mref);
+        wt' = set_f(wt, idx, pv);
+        lref' = lref + pv;
+    };
+    inv_l = 1.0 / rw.lref;
+    ref_lse = rs.mref + fast_ln(rw.lref);
+    lse_err = fabs_d(at_f(lse, hq * SEQ_LEN + q_pos) - ref_lse);
+    out_err = loop d {
+        initial .me = 0.0;
+        while d < HEAD_DIM;
+        acc = loop idx {
+            initial .a = 0.0;
+            while idx < k_cnt;
+            j = k_lo + idx;
+            a' = a + at_f(rw.wt, idx) * at_f(v, kv_head_off + j * HEAD_DIM + d);
+        }.a;
+        e = fabs_d(at_f(out, q_row + d) - acc * inv_l);
+        me' = if e > me { e } else { me };
+    }.me;
+    (out_err, lse_err)
+}
+
+local residual_mix(q0: [f64], k0: [f64], v0: [f64], out: [f64]) -> ([f64], [f64], [f64]) {
+    q1 = loop i {
+        initial .qa = q0;
+        while i < Q_TENSOR_ELEMS;
+        qa' = set_f(qa, i, 0.875 * at_f(qa, i) + 0.125 * at_f(out, i));
+    }.qa;
+    rkv = loop hk {
+        initial .ka = k0;
+        initial .va = v0;
+        while hk < N_KV_HEADS;
+        hk_off = hk * Q_HEAD_ELEMS;
+        h0_off = hk * GQA_GROUP * Q_HEAD_ELEMS;
+        h1_off = (hk * GQA_GROUP + 1) * Q_HEAD_ELEMS;
+        h2_off = (hk * GQA_GROUP + 2) * Q_HEAD_ELEMS;
+        h3_off = (hk * GQA_GROUP + 3) * Q_HEAD_ELEMS;
+        ri = loop i {
+            initial .ki = ka;
+            initial .vi = va;
+            while i < Q_HEAD_ELEMS;
+            o_avg = 0.25
+                * (at_f(out, h0_off + i)
+                    + at_f(out, h1_off + i)
+                    + at_f(out, h2_off + i)
+                    + at_f(out, h3_off + i));
+            ki' = set_f(ki, hk_off + i, 0.9375 * at_f(ki, hk_off + i) + 0.0625 * o_avg);
+            vi' = set_f(vi, hk_off + i, 0.90625 * at_f(vi, hk_off + i) - 0.09375 * o_avg);
+        };
+        ka' = ri.ki;
+        va' = ri.vi;
+    };
+    (q1, rkv.ka, rkv.va)
+}
+
+local run_layer(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    out0: [f64],
+    lse0: [f64],
+    ws0: [f64],
+    st0: Stats,
+    layer: int,
+) -> ([f64], [f64], [f64], Stats) {
+    rh = loop hq {
+        initial .out = out0;
+        initial .lse = lse0;
+        initial .ws = ws0;
+        initial .comp = st0.tiles_computed;
+        initial .sc = st0.tiles_skipped_causal;
+        initial .sw = st0.tiles_skipped_window;
+        initial .merr = st0.max_probe_err;
+        initial .lerr = st0.max_lse_err;
+        while hq < N_Q_HEADS;
+        rt = loop tr {
+            initial .ot = out;
+            initial .lt = lse;
+            initial .wt = ws;
+            initial .ct = comp;
+            initial .sct = sc;
+            initial .swt = sw;
+            while tr < N_Q_TILES;
+            (ot', lt', wt', ct', sct', swt') = process_q_tile(q, k, v, ot, lt, wt, hq, tr, ct, sct, swt);
+        };
+        p_raw = layer * 47 + hq * 41 + 19;
+        probe_q = p_raw - p_raw / SEQ_LEN * SEQ_LEN;
+        (perr, plse) = verify_probe_row(q, k, v, rt.ot, rt.lt, hq, probe_q);
+        out' = rt.ot;
+        lse' = rt.lt;
+        ws' = rt.wt;
+        comp' = rt.ct;
+        sc' = rt.sct;
+        sw' = rt.swt;
+        merr' = if perr > merr { perr } else { merr };
+        lerr' = if plse > lerr { plse } else { lerr };
+    };
+    o_sq = loop i {
+        initial .a = 0.0;
+        while i < Q_TENSOR_ELEMS && i < rh.out.len;
+        oi = rh.out[i];
+        a' = a + oi * oi;
+    }.a;
+    lse_sum = loop i {
+        initial .a = 0.0;
+        while i < LSE_ELEMS && i < rh.lse.len;
+        a' = a + rh.lse[i];
+    }.a;
+    (h1, l1) = fnv64_range(st0.hh, st0.hl, rh.out, Q_TENSOR_ELEMS);
+    (h2, l2) = fnv64_range(h1, l1, rh.lse, LSE_ELEMS);
+    nst = Stats(
+        tiles_computed: rh.comp,
+        tiles_skipped_causal: rh.sc,
+        tiles_skipped_window: rh.sw,
+        sum_o_sq: st0.sum_o_sq + o_sq,
+        sum_lse: st0.sum_lse + lse_sum,
+        max_probe_err: rh.merr,
+        max_lse_err: rh.lerr,
+        hh: h2,
+        hl: l2,
+    );
+    (rh.out, rh.lse, rh.ws, nst)
+}
+
+/// CLI entrypoint for the FlashAttention-2 tiled GQA online-softmax benchmark.
+main(m: MainArgs) -> int {
+    argv = m.args;
+    scale = if argv.len > 1 {
+        arg1 = argv[1] else #outOfBounds -> @sentinel "";
+        parse_pos_int(arg1, 1)
+    } else { 1 };
+    n_layers = LAYERS_PER_SCALE * scale;
+    (q0, k0, v0) = init_qkv();
+    res = loop layer {
+        initial .q = q0;
+        initial .k = k0;
+        initial .v = v0;
+        initial .out = for _i in 0..<Q_TENSOR_ELEMS { 0.0 };
+        initial .lse = for _i in 0..<LSE_ELEMS { 0.0 };
+        initial .ws = for _i in 0..<WS_LEN { 0.0 };
+        initial .st = Stats();
+        while layer < n_layers;
+        (o1, l1, w1, s1) = run_layer(q, k, v, out, lse, ws, st, layer);
+        (q', k', v') = if layer + 1 < n_layers { residual_mix(q, k, v, o1) } else { (q, k, v) };
+        out' = o1;
+        lse' = l1;
+        ws' = w1;
+        st' = s1;
+    }.st;
+    m.stdout <- "ml_flash_attn_tiled_online_softmax scale=${scale} layers=${n_layers}"
+        ++ " q_heads=${N_Q_HEADS} kv_heads=${N_KV_HEADS} seq=${SEQ_LEN} d=${HEAD_DIM}"
+        ++ " br=${BR} bc=${BC} win=${WINDOW_SIZE} tiles=${res.tiles_computed}"
+        ++ " skip_causal=${res.tiles_skipped_causal} skip_win=${res.tiles_skipped_window}\n"
+        ++ "stats o_sq_e6=${round_i64(res.sum_o_sq * 1.0e6)}"
+        ++ " lse_sum_e6=${round_i64(res.sum_lse * 1.0e6)}"
+        ++ " probe_err_e15=${round_i64(res.max_probe_err * 1.0e15)}"
+        ++ " lse_err_e15=${round_i64(res.max_lse_err * 1.0e15)}"
+        ++ " fnv64=${u32_hex(res.hh) ++ u32_hex(res.hl)}\n";
+    0
+}
