@@ -6,7 +6,8 @@
 //! - `stage1 info [--json]`
 //! - `stage1 targets [--json]`
 //! - `stage1 check [--deny-warnings] [--dot-assign] [--json] <in.zed>`
-//! - `stage1 fmt [--check] [--dot-assign] <in.zed>` (or `stage1 --format [--check] <in.zed>`)
+//! - `stage1 fmt [--check] [--dot-assign] <in.zed> [more.zed...]` (or
+//!   `stage1 --format [--check] <in.zed>...`)
 //! - `stage1 test [--deny-warnings] [--no-cache] [--dot-assign] [--json] <in.zed> [more.zed...]`
 //! - `stage1 run [--deny-warnings] [--dot-assign] [--json] <in.zed> [dep.zed...]`
 //! - `stage1 build [--deny-warnings] [--dot-assign] [--opt release] [--no-dwarf]`
@@ -29,10 +30,13 @@ import stage1_driver.cli_driver_core.{
     apply_run_outcome,
     dispatch_pure_cli,
     finalize_with_warnings,
+    fmt_input_paths,
     render_emit_success,
     single_source_input_paths,
 };
+import stage1_driver.cli_fmt_strip.{normalize_anon_test_blocks, strip_binary_bytes};
 import stage1_driver.cli_post_retire.{BuildOpts, SingleSourceOpts, check_exe_bytes};
+import stage1_driver.cli_test_discover.{FmtFileResult, aggregate_fmt_results};
 import stage1_driver.cli_targets.{TargetArch};
 import stage1_driver.cli_workspace_run.{
     collect_source_warnings,
@@ -55,7 +59,49 @@ import stage1_driver.compiler.{
 };
 import stage1_driver.fmt.{format_source_canon};
 import stage1_driver.fs_io.{load_workspace_from_disk, read_binary_file, read_source_file, write_binary_file};
+import stage1_driver.manifest_roots.{path_is_c_safe};
 import stage1_driver.types.{CheckSummary, CompileErr, compile_err_message};
+
+@foreign("c", "malloc")
+cli_c_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "memset")
+cli_c_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+cli_c_free: (p: i64) -> () | #lost;
+
+/// Removes a file at C string [path] via ISO C11 `<stdio.h>` `remove`.
+@foreign("c", "remove")
+cli_c_remove: (path: i64) -> i32 | #lost;
+
+local I64_MAX_PATH = 9223372036854775807;
+
+/// Best-effort removal of an existing or oversized output artifact at [path].
+local remove_output_file(path: Utf8String) -> () {
+    blen = path.byte_len;
+    if path_is_c_safe(path) && blen > 0 && blen < I64_MAX_PATH - 1 {
+        sz: i64 = blen + 1;
+        ptr = cli_c_malloc(sz) else #lost -> @sentinel 0;
+        if ptr > 0 && ptr <= I64_MAX_PATH - blen {
+            ok = loop i {
+                initial .ok = true;
+                while i < blen && ok;
+                if (cli_c_memset(ptr + i, path.byte_at(i), 1) else #lost -> @sentinel 0) == 0 {
+                    ok' = false;
+                };
+            }.ok;
+            if ok {
+                _ = cli_c_memset(ptr + blen, 0, 1) else #lost -> @sentinel 0;
+                _ = cli_c_remove(ptr) else #lost -> @sentinel -1;
+            };
+            _ = cli_c_free(ptr) else #lost -> @sentinel (());
+        } else if ptr != 0 {
+            _ = cli_c_free(ptr) else #lost -> @sentinel (());
+        };
+    };
+    ()
+}
 
 /// Formats a `CheckSummary` into a deterministic single-line `stdout` status report (plain or JSON).
 local render_check_summary(s: CheckSummary, json_mode: bool) -> Utf8String = if json_mode {
@@ -127,16 +173,29 @@ local run_check_opts(opts: CheckOpts) -> CliOutcome = match load_workspace_from_
     },
 };
 
-/// Runs `fmt` against [opts.in_path].
-local run_fmt_opts(opts: FmtOpts) -> CliOutcome = match read_source_file(opts.in_path) {
-    #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-    src -> match format_source_canon(src) {
-        #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-        formatted -> if !opts.check_only { #ok(formatted) } else if formatted == src {
-            #ok("ok: formatted cleanly: " ++ opts.in_path ++ "\n")
-        } else { #fail(1, "error: format drift in " ++ opts.in_path ++ "\n") },
-    },
-};
+/// Runs `fmt` or `fmt --check` across every path in [opts], reporting all failures without short-circuiting.
+local run_fmt_opts(opts: FmtOpts) -> CliOutcome {
+    paths = fmt_input_paths(opts);
+    res_list = loop i {
+        initial .out: [(Utf8String, FmtFileResult)] = [];
+        while i < paths.len;
+        p = paths[i];
+        r: FmtFileResult = match read_source_file(p) {
+            #ioErr(msg) -> #fileErr(msg),
+            src -> match format_source_canon(src) {
+                #err(d) -> #fileErr(compile_err_message(#err(d))),
+                formatted -> if !opts.check_only { #formatted(formatted) } else if formatted == src {
+                    #clean
+                } else { #drift },
+            },
+        };
+        out' = out.push((p, r));
+    }.out;
+    match aggregate_fmt_results(opts.check_only, res_list) {
+        #ok(text) -> #ok(text),
+        #fail(code, msg) -> #fail(code, msg),
+    }
+}
 
 /// Runs `test` across all specified `.zed` input files with workspace import loading, full multi-file failure
 /// collection, and JSON failure reporting (D2/D5/D9).
@@ -157,7 +216,11 @@ local run_test_opts(opts: SingleSourceOpts) -> CliOutcome {
             },
             dw -> {
                 warns' = warns ++ entry_warnings(p, dw.sources, dw.entry_name);
-                rep = run_workspace_tests_report(dw.sources, dw.entry_name);
+                norm_srcs = match dw.sources.get(dw.entry_name) {
+                    #notFound -> dw.sources,
+                    esrc -> dw.sources.set(dw.entry_name, normalize_anon_test_blocks(esrc)),
+                };
+                rep = run_workspace_tests_report(norm_srcs, dw.entry_name);
                 agg' = merge_ws_report_into_agg(agg, p, rep, multi);
             },
         };
@@ -241,9 +304,18 @@ local run_build_opts(opts: BuildOpts) -> CliOutcome = match load_workspace_from_
             #fail(c, m) -> #fail(c, m),
             _ -> match compile_for_arch(opts.target_arch, dw.sources, dw.entry_name) {
                 #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-                out_bytes -> match write_binary_file(opts.out_path, out_bytes) {
-                    #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-                    #ok -> apply_build_outcome(opts, out_bytes.len, ws),
+                out_bytes -> {
+                    final_bytes = if opts.strip then strip_binary_bytes(out_bytes) else out_bytes;
+                    match apply_build_outcome(opts, final_bytes.len, ws) {
+                        #fail(c, m) -> {
+                            _ = remove_output_file(opts.out_path);
+                            #fail(c, m)
+                        },
+                        ok_res -> match write_binary_file(opts.out_path, final_bytes) {
+                            #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+                            #ok -> ok_res,
+                        },
+                    }
                 },
             },
         }
