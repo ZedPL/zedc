@@ -1,0 +1,478 @@
+//! `@cryptosafe` AST rule walker (secret table indexing `T[bitAnd(k, 3)]`, `.get`/`.byte_at`/`.slice`/
+//! `.set`, secret loops/allocations/branches/`div`/`mod`/`shl`/`shr`), interprocedural call-site collector,
+//! and `W_CRYPTOSAFE_BARE` warning collector (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprFor, ExprMatch};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import stage1_driver.mod_graph.{WorkspaceEnv};
+import stage1_driver.mod_topo.{ImportSpec};
+import stage1_driver.static_ext_elem_aux.{check_cs_call_node, check_cs_mc_node};
+import stage1_driver.static_facets.{StaticTypeMeta, empty_type_meta, unwrap_decl_annots_static};
+import stage1_driver.static_range_check_decl.{expr_children, p_args};
+import stage1_driver.static_taint_infer_aux.{arg0_facet_aux};
+import stage1_driver.static_taint_pure_ext2.{
+    CsCallSite,
+    FacetRes,
+    UnitTypeTables,
+    empty_facet_res,
+    empty_unit_type_tables,
+    extract_ty_meta_full,
+    join_taint,
+    struct_has_secret_field,
+};
+import stage1_driver.static_taint_tables.{build_unit_type_tables, ty_struct_names_tbl};
+import stage1_driver.types.{CompileErr, err_crypto};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type FEnv = Map(Str, FacetRes);
+
+local type Cache = Map(ExprId, FacetRes);
+
+/// Unit AST, interner, top declarations, imports, and type tables viewed by the interprocedural verifier.
+struct CsUnitView {
+    name: Str,
+    a: AstArena,
+    it: Sym,
+    top_decls: [DeclId],
+    imports: [ImportSpec],
+    tbl: UnitTypeTables,
+}
+
+local struct WalkCx { a: AstArena, it: Sym, tbl: UnitTypeTables, c: Cache, is_cs: bool }
+
+local struct WalkSt { stk: [(Str, ExprId)], ve: FEnv, rt: Str, calls: [CsCallSite], err: CompileErr | #none }
+
+local c_fr(c: Cache, eid: ExprId) -> FacetRes = c.get(eid) else #notFound -> @sentinel empty_facet_res();
+
+local c_vt(c: Cache, eid: ExprId) -> Str = c_fr(c, eid).val_taint;
+
+local check_for_cs(c: Cache, fr: ExprFor) -> CompileErr | #none {
+    g_sec = loop k {
+        initial .h = false;
+        while k < fr.gens.len && !h;
+        h' = c_vt(c, fr.gens[k].iter) == "secret";
+    }.h;
+    if g_sec {
+        err_crypto("E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_LOOP): secret `for` loop/allocation bound")
+    } else {
+        match fr.guard {
+            #none -> #none,
+            ge -> if c_vt(c, ge) == "secret" then err_crypto(
+                "E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_BRANCH): secret `for` guard",
+            ) else #none,
+        }
+    }
+}
+
+local step_match_cs(cx: WalkCx, pc: Str, rest: [(Str, ExprId)], m: ExprMatch) -> (
+    [(Str, ExprId)],
+    CompileErr | #none,
+) {
+    st = c_vt(cx.c, m.scrutinee);
+    g_bad = cx.is_cs
+        && loop k {
+            initial .h = false;
+            while k < m.arms.len && !h;
+            h' = match m.arms[k].guard { #none -> false, g -> c_vt(cx.c, g) == "secret" };
+        }.h;
+    if cx.is_cs && (st == "secret" || g_bad) {
+        (rest, err_crypto("E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_BRANCH): secret match"))
+    } else {
+        pc2 = join_taint(pc, st);
+        ns = loop k {
+            initial .s = rest.push((pc, m.scrutinee));
+            while k < m.arms.len;
+            s1 = match m.arms[k].guard { #none -> s, g -> s.push((pc2, g)) };
+            s' = s1.push((pc2, m.arms[k].body));
+        }.s;
+        (ns, #none)
+    }
+}
+
+local upd_vmap(cx: WalkCx, ve: FEnv, sid: int) -> FEnv = match arena_stmt(cx.a, sid) {
+    #bind(sb) -> if sb.targets.len == 1 {
+        match sb.targets[0] {
+            #name(s) -> ve.set(interner_resolve_or_empty(cx.it, s), c_fr(cx.c, sb.value)),
+            _ -> ve,
+        }
+    } else { ve },
+    #initial(si) -> match si.target {
+        #typed(itd) -> ve.set(interner_resolve_or_empty(cx.it, itd.name), c_fr(cx.c, si.value)),
+        #names(ss) -> if ss.len == 1 then ve.set(
+            interner_resolve_or_empty(cx.it, ss[0]),
+            c_fr(cx.c, si.value),
+        ) else ve,
+        _ -> ve,
+    },
+    _ -> ve,
+};
+
+local step_blk_cs(cx: WalkCx, pc: Str, st0: WalkSt, stmts: [int], tail: ExprId | #none) -> WalkSt {
+    s0 = match tail { #none -> st0.stk, te -> st0.stk.push((pc, te)) };
+    ve1 = loop i {
+        initial .v = st0.ve;
+        while i < stmts.len;
+        v' = upd_vmap(cx, v, gi(stmts, i, -1));
+    }.v;
+    bs = loop idx {
+        initial .s = s0;
+        initial .rt = st0.rt;
+        initial .er: CompileErr | #none = #none;
+        while idx < stmts.len && er is #none;
+        sid = gi(stmts, stmts.len - 1 - idx, -1);
+        (s', rt', er') = match arena_stmt(cx.a, sid) {
+            #bind(sb) -> (s.push((pc, sb.value)), rt, er),
+            #initial(si) -> (s.push((pc, si.value)), rt, er),
+            (#while(ce) | #until(ce)) -> if cx.is_cs && c_vt(cx.c, ce) == "secret" {
+                (s, rt, err_crypto("E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_LOOP): secret loop guard"))
+            } else { (s.push((pc, ce)), rt, er) },
+            #return(es) -> {
+                t_e = if es.len > 0 {
+                    fr0 = c_fr(cx.c, gi(es, 0, -1));
+                    join_taint(fr0.val_taint, fr0.elem_taint)
+                } else { "" };
+                s1 = loop k {
+                    initial .sk = s;
+                    while k < es.len;
+                    sk' = sk.push((pc, gi(es, k, -1)));
+                }.sk;
+                (s1, join_taint(rt, join_taint(pc, t_e)), er)
+            },
+            #expr(ex) -> (s.push((pc, ex)), rt, er),
+            #push(sp) -> (s.push((pc, sp.value)), rt, er),
+            #emit(se) -> (s.push((pc, se.value)), rt, er),
+            _ -> (s, rt, er),
+        };
+    };
+    st0 with { stk = bs.s, ve = ve1, rt = bs.rt, err = bs.er }
+}
+
+local step_mc_cs(cx: WalkCx, pc: Str, st0: WalkSt, recv: ExprId, msym: SymId, args: [CallArg]) -> WalkSt {
+    mnm = interner_resolve_or_empty(cx.it, msym);
+    (cs2, e2) = if cx.is_cs {
+        check_cs_mc_node(cx.a, cx.it, cx.tbl, cx.c, st0.ve, recv, mnm, args, st0.calls)
+    } else { (st0.calls, #none) };
+    st0 with { stk = st0.stk ++ for ch in p_args([recv], args) { (pc, ch) }, calls = cs2, err = e2 }
+}
+
+local step_expr_cs_calls(cx: WalkCx, pc: Str, top: ExprId, st0: WalkSt) -> WalkSt = match arena_expr(
+    cx.a,
+    top,
+) {
+    #binary(b) -> if cx.is_cs
+        && (b.op is #div || b.op is #intDiv || b.op is #mod)
+        && (c_vt(cx.c, b.lhs) == "secret" || c_vt(cx.c, b.rhs) == "secret") {
+        st0 with { err = err_crypto("E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_DIV): secret div/mod") }
+    } else { st0 with { stk = st0.stk.push((pc, b.lhs)).push((pc, b.rhs)) } },
+    #for(fr) -> st0 with {
+        stk = st0.stk ++ for ch in expr_children(cx.a, top) { (pc, ch) },
+        err = if cx.is_cs then check_for_cs(cx.c, fr) else #none,
+    },
+    #call(ce) -> {
+        (cs2, e2) = if cx.is_cs {
+            check_cs_call_node(cx.a, cx.it, cx.tbl, cx.c, st0.ve, ce, st0.calls)
+        } else { (st0.calls, #none) };
+        st0 with {
+            stk = st0.stk ++ for ch in p_args([ce.callee], ce.args) { (pc, ch) },
+            calls = cs2,
+            err = e2,
+        }
+    },
+    #methodCall(mc) -> step_mc_cs(cx, pc, st0, mc.receiver, mc.method, mc.args),
+    #mutMethodCall(mc) -> step_mc_cs(cx, pc, st0, mc.receiver, mc.method, mc.args),
+    _ -> st0 with { stk = st0.stk ++ for ch in expr_children(cx.a, top) { (pc, ch) } },
+};
+
+local step_expr_cs(cx: WalkCx, pc: Str, top: ExprId, st0: WalkSt) -> WalkSt = match arena_expr(cx.a, top) {
+    #block(blk) -> step_blk_cs(cx, pc, st0, blk.stmts, blk.tail),
+    #loop(lp) -> match arena_expr(cx.a, lp.body) {
+        #block(blk) -> {
+            lc = loop i {
+                initial .t = "";
+                while i < blk.stmts.len;
+                t' = match arena_stmt(cx.a, gi(blk.stmts, i, -1)) {
+                    (#while(ce) | #until(ce)) -> join_taint(t, c_vt(cx.c, ce)),
+                    _ -> t,
+                };
+            }.t;
+            step_blk_cs(cx, join_taint(pc, lc), st0, blk.stmts, blk.tail)
+        },
+        _ -> st0 with { stk = st0.stk.push((pc, lp.body)) },
+    },
+    #match(m) -> {
+        (s1, e1) = step_match_cs(cx, pc, st0.stk, m);
+        st0 with { stk = s1, err = e1 }
+    },
+    #index(ix) -> if cx.is_cs && c_vt(cx.c, ix.index) == "secret" {
+        st0 with { err = err_crypto("E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_INDEX): secret index") }
+    } else { st0 with { stk = st0.stk.push((pc, ix.receiver)).push((pc, ix.index)) } },
+    #if(ief) -> {
+        ct = c_vt(cx.c, ief.cond);
+        is_blk = arena_expr(cx.a, ief.then_branch) is #block(_)
+            || match ief.else_branch { #none -> true, eb -> arena_expr(cx.a, eb) is #block(_) };
+        if cx.is_cs && is_blk && ct == "secret" {
+            st0 with {
+                err = err_crypto("E_CRYPTOSAFE_VIOLATION (E_CRYPTOSAFE_SECRET_BRANCH): secret branch"),
+            }
+        } else {
+            pc2 = join_taint(pc, ct);
+            s1 = st0.stk.push((pc, ief.cond)).push((pc2, ief.then_branch));
+            st0 with { stk = match ief.else_branch { #none -> s1, eb -> s1.push((pc2, eb)) } }
+        }
+    },
+    _ -> step_expr_cs_calls(cx, pc, top, st0),
+};
+
+/// Walks [root] using memoized [cache] to collect return taint, enforce all `@cryptosafe` rules (secret
+/// indexing, `.get`/`.byte_at`/`.slice`/`.set`, loops, `for` allocations, branches, `div`/`mod`, shifts), and
+/// collect secret-carrying calls for interprocedural verification.
+walk_taint_and_cs_calls(
+    a: AstArena,
+    it: Sym,
+    tbl: UnitTypeTables,
+    fenv: FEnv,
+    cache: Cache,
+    is_cs: bool,
+    root: ExprId,
+) -> (Str, [CsCallSite], CompileErr | #none) {
+    cx = WalkCx(a:, it:, tbl:, c: cache, is_cs:);
+    w = loop {
+        initial .st = WalkSt(stk: [("", root)], ve: fenv, rt: "", calls: [], err: #none);
+        while st.stk.len > 0 && st.err is #none;
+        (pc, top) = st.stk[st.stk.len - 1];
+        st' = step_expr_cs(cx, pc, top, st with { stk = st.stk.slice(0, st.stk.len - 1) });
+    }.st;
+    (w.rt, w.calls, w.err)
+}
+
+local ty_sec_meta(a: AstArena, it: Sym, tbl: UnitTypeTables, tid: int) -> bool = if tid < 0 { false } else {
+    tm = extract_ty_meta_full(a, it, tbl, tid);
+    (sn, esn) = ty_struct_names_tbl(a, it, tbl, tid);
+    tm.taint == "secret"
+        || tm.elem_taint == "secret"
+        || struct_has_secret_field(tbl, sn, 4)
+        || struct_has_secret_field(tbl, esn, 4)
+};
+
+local params_have_secret(a: AstArena, it: Sym, tbl: UnitTypeTables, params: [Param], recv: Str) -> bool {
+    recv != "" && struct_has_secret_field(tbl, recv, 4)
+        || loop k {
+            initial .h = false;
+            while k < params.len && !h;
+            h' = match params[k].ty { #none -> false, tid -> ty_sec_meta(a, it, tbl, tid) };
+        }.h
+}
+
+local body_has_secret_seed(a: AstArena, it: Sym, tbl: UnitTypeTables, root: ExprId) -> bool = loop {
+    initial .stk: [int] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    top = gi(stk, stk.len - 1, -1);
+    rest = stk.slice(0, stk.len - 1);
+    (hit', stk') = match arena_expr(a, top) {
+        #withFacet(wf) -> {
+            fnm = interner_resolve_or_empty(it, wf.facet);
+            (
+                fnm == "secret" || fnm == "taint" && arg0_facet_aux(a, it, wf.args) == "secret",
+                rest.push(wf.base),
+            )
+        },
+        #block(blk) -> {
+            ts = loop i {
+                initial .h = false;
+                while i < blk.stmts.len && !h;
+                h' = match arena_stmt(a, gi(blk.stmts, i, -1)) {
+                    #bind(sb) -> match sb.ty { #none -> false, tid -> ty_sec_meta(a, it, tbl, tid) },
+                    #initial(si) -> match si.target {
+                        #typed(itd) -> ty_sec_meta(a, it, tbl, itd.ty),
+                        _ -> false,
+                    },
+                    _ -> false,
+                };
+            }.h;
+            (ts, rest ++ expr_children(a, top))
+        },
+        #call(ce) -> {
+            s = match arena_expr(a, ce.callee) {
+                #name(sym) -> match tbl.fn_facets.get(interner_resolve_or_empty(it, sym)) {
+                    #notFound -> false,
+                    fi -> fi.ret_meta.taint == "secret" || fi.ret_meta.elem_taint == "secret",
+                },
+                _ -> false,
+            };
+            (s, rest ++ expr_children(a, top))
+        },
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(it, sym);
+            cm = tbl.const_metas.get(nm) else #notFound -> @sentinel empty_type_meta();
+            (cm.taint == "secret" || cm.elem_taint == "secret", rest)
+        },
+        _ -> (hit, rest ++ expr_children(a, top)),
+    };
+}.hit;
+
+/// Collects `W_CRYPTOSAFE_BARE` warnings for every `@cryptosafe` function or method in [top_decls] lacking
+/// any `taint(#secret)` parameter or `#secret` seed in its body.
+collect_unit_cryptosafe_bare_warnings(
+    uname: Str,
+    a: AstArena,
+    it: Sym,
+    top_decls: [DeclId],
+    tbl: UnitTypeTables,
+) -> [Str] {
+    pfx = if uname != "" && uname != "__main" then uname ++ "::" else "";
+    msg = ": W_CRYPTOSAFE_BARE: @cryptosafe function has no taint(#secret) parameter";
+    loop i {
+        initial .out: [Str] = [];
+        while i < top_decls.len;
+        (iid, is_cs, _, _) = unwrap_decl_annots_static(a, it, gi(top_decls, i, -1));
+        if is_cs {
+            out' = match arena_decl(a, iid) {
+                #function(f) -> if params_have_secret(a, it, tbl, f.params, "")
+                    || body_has_secret_seed(a, it, tbl, f.body) { out } else {
+                    out.push(pfx ++ interner_resolve_or_empty(it, f.name) ++ msg)
+                },
+                #method(md) -> {
+                    rnm = interner_resolve_or_empty(it, md.receiver);
+                    if params_have_secret(a, it, tbl, md.params, rnm)
+                        || body_has_secret_seed(a, it, tbl, md.body) { out } else {
+                        out.push(pfx ++ rnm ++ "." ++ interner_resolve_or_empty(it, md.name) ++ msg)
+                    }
+                },
+                _ -> out,
+            };
+        };
+    }.out
+}
+
+local seed_bare_dep(t0: UnitTypeTables, dep: UnitTypeTables, imp: ImportSpec) -> UnitTypeTables {
+    t1 = loop k {
+        initial .tb = t0;
+        initial .ks = dep.struct_field_names.keys();
+        while k < ks.len;
+        sn = ks[k];
+        fns = dep.struct_field_names.get(sn) else #notFound -> @sentinel [];
+        tb' = tb with {
+            structs = tb.structs.insert(sn),
+            struct_field_names = tb.struct_field_names.set(sn, fns),
+        };
+    }.tb;
+    t2 = loop k {
+        initial .tb = t1;
+        initial .ks = dep.struct_fields.keys();
+        while k < ks.len;
+        tb' = match dep.struct_fields.get(ks[k]) {
+            #notFound -> tb,
+            fm -> tb with { struct_fields = tb.struct_fields.set(ks[k], fm) },
+        };
+    }.tb;
+    t3 = loop k {
+        initial .tb = t2;
+        initial .ks = dep.imp_alias_meta.keys();
+        while k < ks.len;
+        dk = if imp.is_selective then ks[k] else imp.alias ++ "." ++ ks[k];
+        tb' = match dep.imp_alias_meta.get(ks[k]) {
+            #notFound -> tb,
+            am -> tb with { imp_alias_meta = tb.imp_alias_meta.set(dk, am) },
+        };
+    }.tb;
+    loop k {
+        initial .tb = t3;
+        initial .ks = dep.fn_facets.keys();
+        while k < ks.len;
+        dk = if imp.is_selective then ks[k] else imp.alias ++ "." ++ ks[k];
+        tb' = match dep.fn_facets.get(ks[k]) {
+            #notFound -> tb,
+            fi -> tb with { fn_facets = tb.fn_facets.set(dk, fi) },
+        };
+    }.tb
+}
+
+/// Collects `W_CRYPTOSAFE_BARE` warnings across all units of [ws] for every `@cryptosafe` function or method
+/// lacking a `taint(#secret)` parameter or `#secret` seed (propagating imported aliases/structs across
+/// units).
+collect_cryptosafe_bare_warnings(ws: WorkspaceEnv) -> [Str] = loop i {
+    initial .by_mod: Map(Str, UnitTypeTables) = Map();
+    initial .out: [Str] = [];
+    while i < ws.units.len;
+    u = ws.units[i];
+    seed = loop j {
+        initial .t = empty_unit_type_tables();
+        while j < u.imports.len;
+        t' = match by_mod.get(u.imports[j].mod_name) {
+            #notFound -> t,
+            dep -> seed_bare_dep(t, dep, u.imports[j]),
+        };
+    }.t;
+    tbl0 = build_unit_type_tables(u.arena, u.it, u.top_decls, seed);
+    am = loop d {
+        initial .m = tbl0.imp_alias_meta;
+        while d < u.top_decls.len;
+        (iid, _, _, _) = unwrap_decl_annots_static(u.arena, u.it, gi(u.top_decls, d, -1));
+        m' = match arena_decl(u.arena, iid) {
+            #typeAlias(ta) -> m.set(
+                interner_resolve_or_empty(u.it, ta.name),
+                extract_ty_meta_full(u.arena, u.it, tbl0, ta.ty),
+            ),
+            _ -> m,
+        };
+    }.m;
+    tbl = tbl0 with { imp_alias_meta = am };
+    (by_mod', out') = (
+        by_mod.set(u.name, tbl),
+        out ++ collect_unit_cryptosafe_bare_warnings(u.name, u.arena, u.it, u.top_decls, tbl),
+    );
+}.out;
+
+/// Stores nested per-field [FacetRes] entries of [pfx] into legacy `@field:`/`@fields:` keys of [env].
+store_env_field_facets(env: Map(Str, StaticTypeMeta), pfx: Str, ff: Map(Str, FacetRes), depth: int) -> Map(
+    Str,
+    StaticTypeMeta,
+) {
+    ks = if depth <= 0 then [] else ff.keys();
+    if ks.len == 0 {
+        if env.contains("@fields:" ++ pfx) then env.set("@fields:" ++ pfx, empty_type_meta()) else env
+    } else {
+        st = loop k {
+            initial .e = env;
+            initial .csv = "";
+            while k < ks.len;
+            fnm = ks[k];
+            kp = pfx ++ "." ++ fnm;
+            csv' = if csv == "" then fnm else csv ++ "," ++ fnm;
+            e' = match ff.get(fnm) {
+                #notFound -> e,
+                fr -> {
+                    e1 = e.set(
+                        "@field:" ++ kp,
+                        empty_type_meta() with {
+                            taint = fr.val_taint,
+                            elem_taint = fr.elem_taint,
+                            unit = fr.unit,
+                            order = fr.struct_ty,
+                        },
+                    );
+                    e2 = if fr.elem_struct_ty != "" then e1.set(
+                        "@field_es:" ++ kp,
+                        empty_type_meta() with { order = fr.elem_struct_ty },
+                    ) else e1;
+                    e3 = if fr.lam_taint != "" then e2.set(
+                        "@field_lt:" ++ kp,
+                        empty_type_meta() with { taint = fr.lam_taint },
+                    ) else e2;
+                    store_env_field_facets(e3, kp, fr.field_facets, depth - 1)
+                },
+            };
+        };
+        st.e.set("@fields:" ++ pfx, empty_type_meta() with { order = st.csv })
+    }
+}
