@@ -963,6 +963,13 @@ static S1_NOINLINE void s1_oom_abort(const char *ctx) {
     abort();
 }
 
+static S1_NOINLINE void s1_rt_fatal(const char *ctx, const char *msg) {
+    fprintf(stderr, "zed-s1-rt: fatal error in %s: %s\n", ctx, msg);
+    fflush(stdout);
+    fflush(stderr);
+    abort();
+}
+
 static void s1_rc_atexit(void) {
     if (g_inv_cache != NULL) {
         for (size_t i = 0u; i < g_inv_cache_len; ++i) {
@@ -7956,9 +7963,10 @@ S1Word s1_fs_read_file(int64_t path_ptr, int64_t nf_tag, int64_t perm_tag, int64
     char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
     if (cpath == NULL) s1_oom_abort("s1_fs_read_file");
     int fd = s1_os_open_ro(cpath);
+    int open_err = (fd < 0) ? errno : 0;
     if (cpath != stk) free(cpath);
     if (fd < 0) {
-        int e = errno;
+        int e = open_err;
         g_s1_last_io_errno = e;
         int is_nf = (e == ENOENT
 #ifdef ENOTDIR
@@ -8031,9 +8039,10 @@ S1Word s1_fs_write_file(
     char *cpath = s1_cpath_copy(ps, stk, sizeof(stk));
     if (cpath == NULL) s1_oom_abort("s1_fs_write_file");
     int fd = s1_os_open_wo_trunc(cpath);
+    int open_err = (fd < 0) ? errno : 0;
     if (cpath != stk) free(cpath);
     if (fd < 0) {
-        int e = errno;
+        int e = open_err;
         g_s1_last_io_errno = e;
         int is_nf = (e == ENOENT
 #ifdef ENOTDIR
@@ -8075,9 +8084,10 @@ S1Word s1_fs_file_exists(int64_t path_ptr, int64_t perm_tag, int64_t io_tag) {
     char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
     if (cpath == NULL) abort();
     int rc = s1_os_stat_path(cpath);
+    int stat_err = (rc != 0) ? errno : 0;
     if (cpath != stk) free(cpath);
     if (rc == 0) { S1Word w = {0, 1}; return w; }
-    int e = errno;
+    int e = stat_err;
     if (e == ENOENT
 #ifdef ENOTDIR
         || e == ENOTDIR
@@ -8588,12 +8598,14 @@ S1_INLINE uint32_t s1_bi_slab_cls(uint32_t len) {
 
 static S1_NOINLINE void s1_bi_free_push_slow(uint32_t sl) {
     size_t ncap = g_bi_free_cap == 0u ? 16u : g_bi_free_cap * 2u;
-    uint32_t *nf = (uint32_t *)realloc(g_bi_free, ncap * sizeof(uint32_t));
-    if (nf != NULL) {
-        g_bi_free = nf;
-        g_bi_free_cap = ncap;
-        g_bi_free[g_bi_free_len++] = sl;
+    if (ncap <= g_bi_free_cap || ncap > SIZE_MAX / sizeof(uint32_t)) {
+        s1_oom_abort("s1_bi_free_push_slow");
     }
+    uint32_t *nf = (uint32_t *)realloc(g_bi_free, ncap * sizeof(uint32_t));
+    if (nf == NULL) s1_oom_abort("s1_bi_free_push_slow");
+    g_bi_free = nf;
+    g_bi_free_cap = ncap;
+    g_bi_free[g_bi_free_len++] = sl;
 }
 
 static inline S1BigInt *s1_bi_lookup(int64_t v) {
@@ -9586,13 +9598,33 @@ int64_t s1_int_shr(int64_t a, int64_t b);
 
 static S1_NOINLINE int64_t s1_int_shl_bi_slow(int64_t a, int64_t b) {
     if (b == 0 || a == 0) { if (s1_is_bi(a)) { s1_int_dup(a); return a; } return s1_bi_sanitize_i64(a); }
-    if (b < 0) return s1_int_shr(a, -b);
-    if (!s1_is_bi(a) && !s1_is_bi(b) && b < 63) {
+    if (s1_is_bi(b)) {
+        S1BiView vb;
+        s1_bi_view(b, &vb);
+        if (vb.sign == 0) { if (s1_is_bi(a)) { s1_int_dup(a); return a; } return s1_bi_sanitize_i64(a); }
+        if (vb.sign < 0) {
+            S1BiView va0;
+            s1_bi_view(a, &va0);
+            return va0.sign < 0 ? -1 : 0;
+        }
+        s1_rt_fatal("s1_int_shl", "left shift count exceeds maximum supported bit width (1048576)");
+    }
+    if (b < 0) {
+        if (b == INT64_MIN) {
+            S1BiView va0;
+            s1_bi_view(a, &va0);
+            return va0.sign < 0 ? -1 : 0;
+        }
+        return s1_int_shr(a, -b);
+    }
+    if (!s1_is_bi(a) && b < 63) {
         uint64_t u = (uint64_t)a << (unsigned)b;
         int64_t r = (int64_t)u;
         if ((r >> (unsigned)b) == a) return s1_bi_sanitize_i64(r);
     }
-    if (s1_is_bi(b) || b > 1048576) return 0;
+    if (b > 1048576) {
+        s1_rt_fatal("s1_int_shl", "left shift count exceeds maximum supported bit width (1048576)");
+    }
     S1BiView va;
     s1_bi_view(a, &va);
     if (va.sign == 0) return 0;
@@ -9630,19 +9662,36 @@ int64_t s1_int_shl(int64_t a, int64_t b) {
 static S1_NOINLINE int64_t s1_int_shr_bi_slow(int64_t a, int64_t b) {
     if (s1_both_plain_i64(a, b)) {
         if (b == 0 || a == 0) return s1_bi_sanitize_i64(a);
-        if (b < 0) return s1_int_shl(a, -b);
+        if (b < 0) {
+            if (b == INT64_MIN) s1_rt_fatal("s1_int_shr", "negative shift count exceeds maximum supported bit width (1048576)");
+            return s1_int_shl(a, -b);
+        }
         if (b >= 63) return a < 0 ? -1 : 0;
         return s1_bi_sanitize_i64(a >> (unsigned)b);
     }
     if (b == 0 || a == 0) { if (s1_is_bi(a)) { s1_int_dup(a); return a; } return s1_bi_sanitize_i64(a); }
-    if (b < 0) return s1_int_shl(a, -b);
+    if (s1_is_bi(b)) {
+        S1BiView vb;
+        s1_bi_view(b, &vb);
+        if (vb.sign == 0) { if (s1_is_bi(a)) { s1_int_dup(a); return a; } return s1_bi_sanitize_i64(a); }
+        if (vb.sign < 0) {
+            s1_rt_fatal("s1_int_shr", "negative shift count exceeds maximum supported bit width (1048576)");
+        }
+        S1BiView va0;
+        s1_bi_view(a, &va0);
+        return va0.sign < 0 ? -1 : 0;
+    }
+    if (b < 0) {
+        if (b == INT64_MIN) s1_rt_fatal("s1_int_shr", "negative shift count exceeds maximum supported bit width (1048576)");
+        return s1_int_shl(a, -b);
+    }
     S1BigInt *bia = s1_bi_lookup(a);
     if (bia == NULL) {
-        if (s1_is_bi(b) || b >= 63) return a < 0 ? -1 : 0;
+        if (b >= 63) return a < 0 ? -1 : 0;
         return s1_bi_sanitize_i64(a >> (unsigned)b);
     }
 #if defined(__SIZEOF_INT128__)
-    if (bia->sign > 0 && bia->len <= 4u && !s1_val_has_bi_tag(b) && b < 128) {
+    if (bia->sign > 0 && bia->len <= 4u && b < 128) {
         uint64_t lo = (uint64_t)bia->limbs[0] | (bia->len >= 2u ? ((uint64_t)bia->limbs[1] << 32) : 0ULL);
         uint64_t hi = (bia->len >= 3u ? (uint64_t)bia->limbs[2] : 0ULL)
                     | (bia->len == 4u ? ((uint64_t)bia->limbs[3] << 32) : 0ULL);
@@ -9654,8 +9703,9 @@ static S1_NOINLINE int64_t s1_int_shr_bi_slow(int64_t a, int64_t b) {
     S1BiView va;
     s1_bi_view(a, &va);
     if (va.sign == 0) return 0;
-    if (s1_is_bi(b) || b > 1048576) return va.sign < 0 ? -1 : 0;
-    uint32_t wshift = (uint32_t)((uint64_t)b >> 5);
+    uint64_t wshift64 = (uint64_t)b >> 5;
+    if (wshift64 >= (uint64_t)va.len) return va.sign < 0 ? -1 : 0;
+    uint32_t wshift = (uint32_t)wshift64;
     uint32_t bshift = (uint32_t)((uint64_t)b & 31u);
     int dropped_nz = 0;
     for (uint32_t i = 0u; i < wshift && i < va.len; ++i) {
@@ -9752,12 +9802,16 @@ static inline int64_t s1_popcnt64_swar(uint64_t u) {
 
 static S1_NOINLINE int64_t s1_math_popcnt_slow(int64_t x) {
     if (__builtin_expect(g_s1_rt_strict < 0, 0)) s1_rt_strict_init_slow();
-    if (s1_is_bi(x)) {
-        S1BiView v;
-        s1_bi_view(x, &v);
-        int64_t total = 0;
-        for (uint32_t i = 0u; i < v.len; ++i) total += (int64_t)__builtin_popcount(v.limbs[i]);
-        return total;
+    S1BigInt *bi = s1_bi_lookup(x);
+    if (bi != NULL) {
+        int64_t iv = 0;
+        if (s1_bi_fits_i64(bi, &iv)) {
+            x = iv;
+        } else {
+            int64_t total = 0;
+            for (uint32_t i = 0u; i < bi->len; ++i) total += (int64_t)__builtin_popcount(bi->limbs[i]);
+            return total;
+        }
     }
 #if defined(__x86_64__) && !defined(__POPCNT__) && (defined(__GNUC__) || defined(__clang__))
     if (g_s1_cpu_popcnt != 0u) return s1_popcnt64_hw((uint64_t)x);
@@ -13760,6 +13814,72 @@ int64_t s1_str_ends_with(int64_t s_ptr, int64_t p_ptr) {
     return p->len == 0 || memcmp(s->bytes + (s->len - p->len), p->bytes, (size_t)p->len) == 0 ? 1 : 0;
 }
 
+static size_t s1_twoway_max_suffix(const uint8_t *x, size_t m, int rev, size_t *p_out) {
+    size_t ms = (size_t)-1, j = 0u, k = 1u, p = 1u;
+    while (j + k < m) {
+        uint8_t a = x[j + k];
+        uint8_t b = x[ms + k];
+        int cmp = rev ? ((int)b - (int)a) : ((int)a - (int)b);
+        if (cmp < 0) {
+            j += k;
+            k = 1u;
+            p = j - ms;
+        } else if (cmp == 0) {
+            if (k != p) k += 1u;
+            else { j += p; k = 1u; }
+        } else {
+            ms = j;
+            j = ms + 1u;
+            k = 1u;
+            p = 1u;
+        }
+    }
+    *p_out = p;
+    return ms + 1u;
+}
+
+/* Crochemore-Perrin Two-Way O(n+m) time, O(1) space substring search (nlen >= 2). */
+static int64_t s1_memmem_twoway(const uint8_t *hay, size_t hlen, const uint8_t *ndl, size_t nlen) {
+    size_t p1 = 1u, p2 = 1u;
+    size_t l1 = s1_twoway_max_suffix(ndl, nlen, 0, &p1);
+    size_t l2 = s1_twoway_max_suffix(ndl, nlen, 1, &p2);
+    size_t ell = (l1 >= l2) ? l1 : l2;
+    size_t p = (l1 >= l2) ? p1 : p2;
+    if (memcmp(ndl, ndl + p, ell) == 0) {
+        size_t pos = 0u, mem = 0u;
+        while (pos <= hlen - nlen) {
+            size_t i = (ell > mem) ? ell : mem;
+            while (i < nlen && ndl[i] == hay[pos + i]) i += 1u;
+            if (i >= nlen) {
+                size_t j = ell;
+                while (j > mem && ndl[j - 1u] == hay[pos + j - 1u]) j -= 1u;
+                if (j <= mem) return 1;
+                pos += p;
+                mem = nlen - p;
+            } else {
+                pos += (i - ell + 1u);
+                mem = 0u;
+            }
+        }
+    } else {
+        size_t q = (ell > nlen - ell ? ell : nlen - ell) + 1u;
+        size_t pos = 0u;
+        while (pos <= hlen - nlen) {
+            size_t i = ell;
+            while (i < nlen && ndl[i] == hay[pos + i]) i += 1u;
+            if (i >= nlen) {
+                size_t j = ell;
+                while (j > 0u && ndl[j - 1u] == hay[pos + j - 1u]) j -= 1u;
+                if (j == 0u) return 1;
+                pos += q;
+            } else {
+                pos += (i - ell + 1u);
+            }
+        }
+    }
+    return 0;
+}
+
 int64_t s1_str_contains(int64_t s_ptr, int64_t needle_ptr) {
     const S1Str *s = s1_as_str(s_ptr), *n = s1_as_str(needle_ptr);
     if (n->len < 0 || s->len < 0) return 0;
@@ -13769,11 +13889,15 @@ int64_t s1_str_contains(int64_t s_ptr, int64_t needle_ptr) {
     int64_t limit = s->len - n->len;
     const uint8_t *p = s->bytes;
     const uint8_t *end = s->bytes + limit + 1;
+    int misses = 0;
     while (p < end) {
         const uint8_t *hit = (const uint8_t *)memchr(p, first, (size_t)(end - p));
         if (hit == NULL) return 0;
         if (n->len == 1 || memcmp(hit + 1, n->bytes + 1, (size_t)(n->len - 1)) == 0) return 1;
         p = hit + 1;
+        if (n->len >= 3 && ++misses >= 8) {
+            return s1_memmem_twoway(p, (size_t)((s->bytes + s->len) - p), n->bytes, (size_t)n->len);
+        }
     }
     return 0;
 }
@@ -14036,16 +14160,17 @@ static int64_t s1_iset_diff_impl(const S1ISet *a, const S1ISet *b) {
         int64_t cur = a->pairs[i * 2], ahi = a->pairs[i * 2 + 1];
         while (j < b->len && b->pairs[j * 2 + 1] < cur) j += 1;
         int64_t k = j;
+        int exhausted = 0;
         while (k < b->len && b->pairs[k * 2] <= ahi) {
             int64_t blo = b->pairs[k * 2], bhi = b->pairs[k * 2 + 1];
             if (blo > cur) {
                 raw[cnt * 2] = cur; raw[cnt * 2 + 1] = blo - 1; cnt += 1;
             }
-            if (bhi >= ahi) { cur = ahi + 1; break; }
+            if (bhi >= ahi) { exhausted = 1; break; }
             cur = bhi + 1;
             k += 1;
         }
-        if (cur <= ahi) { raw[cnt * 2] = cur; raw[cnt * 2 + 1] = ahi; cnt += 1; }
+        if (!exhausted && cur <= ahi) { raw[cnt * 2] = cur; raw[cnt * 2 + 1] = ahi; cnt += 1; }
     }
     int64_t res = s1_iset_alloc_norm(raw, cnt);
     free(raw);
@@ -16935,12 +17060,28 @@ int64_t s1_linalg_dot(int64_t a_ptr, int64_t b_ptr) {
 
 int64_t s1_linalg_norm2(int64_t a_ptr) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
-    double acc = 0.0;
+    double scale = 0.0;
+    double ssq = 1.0;
+    int has_nan = 0;
     for (int64_t i = 0; i < a->len; ++i) {
         double v = s1_f64_from_bits(s1_arr_at(a, i));
-        acc += v * v;
+        if (v != v) { has_nan = 1; continue; }
+        double av = v < 0.0 ? -v : v;
+        if (av == s1_f64_pos_inf()) return s1_f64_to_bits(s1_f64_pos_inf());
+        if (av > 0.0) {
+            if (scale < av) {
+                double r = scale / av;
+                ssq = 1.0 + ssq * (r * r);
+                scale = av;
+            } else {
+                double r = av / scale;
+                ssq += r * r;
+            }
+        }
     }
-    return s1_f64_to_bits(s1_f64_sqrt_impl(acc));
+    if (has_nan) return s1_f64_to_bits(s1_f64_qnan());
+    if (scale == 0.0) return s1_f64_to_bits(0.0);
+    return s1_f64_to_bits(scale * s1_f64_sqrt_impl(ssq));
 }
 
 int64_t s1_rt_pair(int64_t a, int64_t b) { return s1_box_pair_rc(a, b, S1_PAIR_NONE); }
@@ -17215,9 +17356,10 @@ int64_t s1_range_to_arr(int64_t r_ptr) {
     const int64_t *p = (const int64_t *)(uintptr_t)r_ptr;
     int64_t lo = p[0], hi = p[1];
     if (hi < lo) return out;
-    if (hi - lo > 10000000) hi = lo + 10000000;
-    for (int64_t v = lo; v <= hi; ++v) {
-        out = s1_arr_push_rc(out, v, 0);
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    if (span > 10000000ULL) span = 10000000ULL;
+    for (uint64_t k = 0u; k <= span; ++k) {
+        out = s1_arr_push_rc(out, (int64_t)((uint64_t)lo + k), 0);
     }
     return out;
 }
@@ -17394,24 +17536,18 @@ int64_t s1_alg_eq(int64_t a_ptr, int64_t b_ptr) {
 static void s1_cd_mul_i64(int dim, const int64_t *a, const int64_t *b, int64_t *out) {
     if (dim == 1) { out[0] = s1_int_mul_slow(a[0], b[0]); return; }
     int h = dim >> 1;
-    int64_t ca[4], cb[4], t1[4], t2[4], t3[4], t4[4];
-    ca[0] = a[0]; cb[0] = b[0];
-    s1_int_dup(ca[0]); s1_int_dup(cb[0]);
-    for (int i = 1; i < h; ++i) { ca[i] = s1_int_neg_slow(a[i]); cb[i] = s1_int_neg_slow(b[i]); }
+    int64_t cb[4], csh[4], t1[4], t2[4], t3[4], t4[4];
+    cb[0] = b[0]; csh[0] = b[h];
+    s1_int_dup(cb[0]); s1_int_dup(csh[0]);
+    for (int i = 1; i < h; ++i) { cb[i] = s1_int_neg_slow(b[i]); csh[i] = s1_int_neg_slow(b[h + i]); }
     s1_cd_mul_i64(h, a, b, t1);
-    s1_cd_mul_i64(h, b + h, a + h, t2);
-    /* (p, q)*(r, s) = (pr - conj(s)*q, sp + q*conj(r)): note conj(s) = -s? No, s is in H/C so conj(b+h) is real-negated! */
-    int64_t csh[4];
-    csh[0] = b[h]; s1_int_dup(csh[0]);
-    for (int i = 1; i < h; ++i) csh[i] = s1_int_neg_slow(b[h + i]);
-    for (int i = 0; i < h; ++i) s1_int_drop(t2[i]);
     s1_cd_mul_i64(h, csh, a + h, t2);
     s1_cd_mul_i64(h, b + h, a, t3);
     s1_cd_mul_i64(h, a + h, cb, t4);
     for (int i = 0; i < h; ++i) {
         out[i] = s1_int_sub_slow(t1[i], t2[i]);
         out[h + i] = s1_int_add_slow(t3[i], t4[i]);
-        s1_int_drop(ca[i]); s1_int_drop(cb[i]); s1_int_drop(csh[i]);
+        s1_int_drop(cb[i]); s1_int_drop(csh[i]);
         s1_int_drop(t1[i]); s1_int_drop(t2[i]); s1_int_drop(t3[i]); s1_int_drop(t4[i]);
     }
 }
@@ -18344,28 +18480,193 @@ int64_t s1_memo1_store_exit(int64_t fn_id, int64_t arg, int64_t res) {
     return res;
 }
 
-static double s1_f64_fma_impl(double a, double b, double c) {
-    /* Pure C99 zero-libm Dekker-Veltkamp exact product + TwoSum (exact for two_prod & range reduction). */
-    if (a != a || b != b || c != c) return s1_f64_qnan();
-    double p = a * b;
-    if (p == 0.0 || p == s1_f64_pos_inf() || p == s1_f64_neg_inf() || c == s1_f64_pos_inf() || c == s1_f64_neg_inf()) {
-        return p + c;
+static void s1_fma_u64_mul128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+#if defined(__SIZEOF_INT128__)
+    s1_u128 p = (s1_u128)a * (s1_u128)b;
+    *hi = (uint64_t)(p >> 64);
+    *lo = (uint64_t)p;
+#else
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    *lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+#endif
+}
+
+static void s1_fma_unpack(uint64_t bits, int *sign, int *exp, uint64_t *mant) {
+    *sign = (int)(bits >> 63);
+    int e = (int)((bits >> 52) & 0x7FFULL);
+    uint64_t m = bits & 0x000FFFFFFFFFFFFFULL;
+    if (e == 0) {
+        int lz = __builtin_clzll(m) - 11;
+        m <<= lz;
+        *exp = -1022 - lz;
+    } else {
+        m |= (1ULL << 52);
+        *exp = e - 1023;
     }
-    const double SPLIT = 134217729.0; /* 2^27 + 1 */
-    double aa = a < 0.0 ? -a : a, bb = b < 0.0 ? -b : b;
-    double sa = a, sb = b, scale_inv = 1.0, p_s = p;
-    if (aa > 1.0e150) { sa *= 0x1p-300; scale_inv *= 0x1p300; p_s *= 0x1p-300; }
-    else if (aa < 1.0e-150 && aa != 0.0) { sa *= 0x1p300; scale_inv *= 0x1p-300; p_s *= 0x1p300; }
-    if (bb > 1.0e150) { sb *= 0x1p-300; scale_inv *= 0x1p300; p_s *= 0x1p-300; }
-    else if (bb < 1.0e-150 && bb != 0.0) { sb *= 0x1p300; scale_inv *= 0x1p-300; p_s *= 0x1p300; }
-    double ca = SPLIT * sa, ah = ca - (ca - sa), al = sa - ah;
-    double cb = SPLIT * sb, bh = cb - (cb - sb), bl = sb - bh;
-    double err_s = (((ah * bh - p_s) + ah * bl) + al * bh) + al * bl;
-    double err = err_s * scale_inv;
-    double s = p + c;
-    double v = s - p;
-    double e = (p - (s - v)) + (c - v);
-    return s + (e + err);
+    *mant = m;
+}
+
+static void s1_fma_u192_shr_sticky(uint64_t w[3], int sh, int *sticky) {
+    if (sh <= 0) return;
+    if (sh >= 192) {
+        if ((w[0] | w[1] | w[2]) != 0ULL) *sticky = 1;
+        w[0] = 0ULL; w[1] = 0ULL; w[2] = 0ULL;
+        return;
+    }
+    while (sh >= 64) {
+        if (w[0] != 0ULL) *sticky = 1;
+        w[0] = w[1]; w[1] = w[2]; w[2] = 0ULL;
+        sh -= 64;
+    }
+    if (sh > 0) {
+        uint64_t mask = (1ULL << sh) - 1ULL;
+        if ((w[0] & mask) != 0ULL) *sticky = 1;
+        w[0] = (w[0] >> sh) | (w[1] << (64 - sh));
+        w[1] = (w[1] >> sh) | (w[2] << (64 - sh));
+        w[2] = (w[2] >> sh);
+    }
+}
+
+static int s1_fma_u192_cmp(const uint64_t a[3], const uint64_t b[3]) {
+    if (a[2] != b[2]) return a[2] > b[2] ? 1 : -1;
+    if (a[1] != b[1]) return a[1] > b[1] ? 1 : -1;
+    if (a[0] != b[0]) return a[0] > b[0] ? 1 : -1;
+    return 0;
+}
+
+static void s1_fma_u192_add(uint64_t r[3], const uint64_t a[3], const uint64_t b[3]) {
+    uint64_t c0 = 0ULL, c1 = 0ULL;
+    uint64_t s0 = a[0] + b[0];
+    if (s0 < a[0]) c0 = 1ULL;
+    uint64_t s1 = a[1] + b[1];
+    if (s1 < a[1]) c1 = 1ULL;
+    s1 += c0;
+    if (s1 < c0) c1 = 1ULL;
+    r[0] = s0; r[1] = s1; r[2] = a[2] + b[2] + c1;
+}
+
+static void s1_fma_u192_sub(uint64_t r[3], const uint64_t a[3], const uint64_t b[3], int borrow_in) {
+    uint64_t br = (uint64_t)borrow_in;
+    for (int i = 0; i < 3; ++i) {
+        uint64_t ai = a[i], bi = b[i];
+        uint64_t d1 = ai - bi;
+        uint64_t b1 = (ai < bi) ? 1ULL : 0ULL;
+        uint64_t d2 = d1 - br;
+        uint64_t b2 = (d1 < br) ? 1ULL : 0ULL;
+        r[i] = d2;
+        br = b1 | b2;
+    }
+}
+
+/* Pure C99 zero-libm bit-exact IEEE-754 single-rounded fused multiply-add (round-to-nearest-even). */
+static double s1_f64_fma_impl(double a, double b, double c) {
+    uint64_t ua = (uint64_t)s1_f64_to_bits(a);
+    uint64_t ub = (uint64_t)s1_f64_to_bits(b);
+    uint64_t uc = (uint64_t)s1_f64_to_bits(c);
+    uint64_t ea_raw = (ua >> 52) & 0x7FFULL;
+    uint64_t eb_raw = (ub >> 52) & 0x7FFULL;
+    uint64_t ec_raw = (uc >> 52) & 0x7FFULL;
+    if (ea_raw == 0x7FFULL || eb_raw == 0x7FFULL || ec_raw == 0x7FFULL) {
+        if (a != a || b != b || c != c) return s1_f64_qnan();
+        if (ea_raw != 0x7FFULL && eb_raw != 0x7FFULL && ec_raw == 0x7FFULL) return c;
+        double r = (a * b) + c;
+        return (r != r) ? s1_f64_qnan() : r;
+    }
+    if ((ua & 0x7FFFFFFFFFFFFFFFULL) == 0ULL || (ub & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
+        return (a * b) + c;
+    }
+    if ((uc & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) return a * b;
+    int sa, sb, sc, ea, eb, ec;
+    uint64_t ma, mb, mc;
+    s1_fma_unpack(ua, &sa, &ea, &ma);
+    s1_fma_unpack(ub, &sb, &eb, &mb);
+    s1_fma_unpack(uc, &sc, &ec, &mc);
+    int sp = sa ^ sb;
+    uint64_t p_hi, p_lo;
+    s1_fma_u64_mul128(ma, mb, &p_hi, &p_lo);
+    int ep = ea + eb;
+    uint64_t pw[3];
+    if (p_hi >= (1ULL << 41)) {
+        ep += 1;
+        pw[2] = (p_hi << 21) | (p_lo >> 43);
+        pw[1] = p_lo << 21;
+        pw[0] = 0ULL;
+    } else {
+        pw[2] = (p_hi << 22) | (p_lo >> 42);
+        pw[1] = p_lo << 22;
+        pw[0] = 0ULL;
+    }
+    uint64_t cw[3] = {0ULL, 0ULL, mc << 10};
+    int p_ge_c = (ep > ec) || (ep == ec && s1_fma_u192_cmp(pw, cw) >= 0);
+    int big_s = p_ge_c ? sp : sc;
+    int sml_s = p_ge_c ? sc : sp;
+    int big_e = p_ge_c ? ep : ec;
+    int diff = p_ge_c ? (ep - ec) : (ec - ep);
+    uint64_t big[3], sml[3], rw[3];
+    if (p_ge_c) {
+        big[0] = pw[0]; big[1] = pw[1]; big[2] = pw[2];
+        sml[0] = cw[0]; sml[1] = cw[1]; sml[2] = cw[2];
+    } else {
+        big[0] = cw[0]; big[1] = cw[1]; big[2] = cw[2];
+        sml[0] = pw[0]; sml[1] = pw[1]; sml[2] = pw[2];
+    }
+    int sticky = 0;
+    s1_fma_u192_shr_sticky(sml, diff, &sticky);
+    int rsign = big_s;
+    int rexp = big_e;
+    if (big_s == sml_s) {
+        s1_fma_u192_add(rw, big, sml);
+        if (rw[2] >= (1ULL << 63)) {
+            s1_fma_u192_shr_sticky(rw, 1, &sticky);
+            rexp += 1;
+        }
+    } else {
+        if (s1_fma_u192_cmp(big, sml) == 0 && sticky == 0) return 0.0;
+        s1_fma_u192_sub(rw, big, sml, sticky);
+    }
+    while (rw[2] == 0ULL) {
+        rw[2] = rw[1]; rw[1] = rw[0]; rw[0] = 0ULL;
+        rexp -= 64;
+    }
+    int lz = __builtin_clzll(rw[2]);
+    if (lz == 0) {
+        s1_fma_u192_shr_sticky(rw, 1, &sticky);
+        rexp += 1;
+    } else if (lz > 1) {
+        int sh = lz - 1;
+        rw[2] = (rw[2] << sh) | (rw[1] >> (64 - sh));
+        rw[1] = (rw[1] << sh) | (rw[0] >> (64 - sh));
+        rw[0] = (rw[0] << sh);
+        rexp -= sh;
+    }
+    if (rexp < -1022) {
+        int sub_sh = -1022 - rexp;
+        if (sub_sh > 55) return rsign ? -0.0 : 0.0;
+        s1_fma_u192_shr_sticky(rw, sub_sh, &sticky);
+        rexp = -1023;
+    }
+    uint64_t sig = rw[2] >> 10;
+    uint64_t guard = (rw[2] >> 9) & 1ULL;
+    int st = sticky || ((rw[2] & 0x1FFULL) != 0ULL) || (rw[1] != 0ULL) || (rw[0] != 0ULL);
+    if (guard && (st || (sig & 1ULL))) {
+        sig += 1ULL;
+        if (rexp == -1023) {
+            if (sig == (1ULL << 52)) rexp = -1022;
+        } else if (sig == (1ULL << 53)) {
+            sig >>= 1;
+            rexp += 1;
+        }
+    }
+    if (rexp > 1023) {
+        return s1_f64_from_bits((int64_t)(((uint64_t)rsign << 63) | 0x7FF0000000000000ULL));
+    }
+    uint64_t biased = (rexp == -1023) ? 0ULL : (uint64_t)(rexp + 1023);
+    uint64_t res_bits = ((uint64_t)rsign << 63) | (biased << 52) | (sig & 0x000FFFFFFFFFFFFFULL);
+    return s1_f64_from_bits((int64_t)res_bits);
 }
 
 double s1_f64_fma(int64_t a_bits, int64_t b_bits, int64_t c_bits) {
