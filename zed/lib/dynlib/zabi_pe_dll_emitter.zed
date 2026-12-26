@@ -1,0 +1,488 @@
+//! Pure-Zed (`PortCaps = []`) PE32+ DLL layout builder and verifier for ZABI dynamic libraries.
+//!
+//! Encodes DOS + PE32+ headers (`IMAGE_FILE_DLL`), Export Directory (strictly `@export("c")` symbols), Import
+//! Directory (IDT/ILT/IAT/Hint-Name), read-only `.zedabi` (`IMAGE_SCN_MEM_READ`), and writable `.zedgot`
+//! section headers with independent 4 KiB section / 512 B file alignment verification.
+
+PortCaps = [];
+
+import dynlib.zabi_pe_dll_emitter_helpers.{
+    PeExpTableOut,
+    PeImpTableOut,
+    pe_align_up,
+    pe_append,
+    pe_compute_checksum,
+    pe_encode_coff_header,
+    pe_encode_dos_header,
+    pe_encode_export_table,
+    pe_encode_import_table,
+    pe_encode_opt_header,
+    pe_encode_section_header,
+    pe_gb,
+    pe_is_aligned,
+    pe_match_section_name,
+    pe_pad_len,
+    pe_pad_to,
+    pe_patch_u32,
+    pe_push_zeros,
+    pe_read_u16,
+    pe_read_u32,
+    pe_str_cmp,
+};
+
+local PE_SECT_ALIGN_4K = 4096;
+
+local PE_FILE_ALIGN_512 = 512;
+
+local PE_FILE_DLL = 0x2000;
+
+local PE_DLL_COFF_CHARS = 0x2022;
+
+local PE_SCN_MEM_EXECUTE = 0x20000000;
+
+local PE_SCN_MEM_READ = 0x40000000;
+
+local PE_SCN_MEM_WRITE = 0x80000000;
+
+/// Target PE32+ CPU architecture.
+type PeMachine = #amd64 | #arm64;
+
+/// Export visibility classification; ONLY `#exportC` (`@export("c")`) enters the PE Export Directory.
+type PeSymbolExportKind = #exportC | #exportZed | #internal;
+
+/// Fail-closed error atoms for PE32+ DLL specification validation, emission, and binary verification.
+type PeDllErr = #errEmptyDllName
+    | #errInvalidAlignment
+    | #errInvalidImageBase
+    | #errDuplicateExport
+    | #errInvalidExport
+    | #errInvalidImport
+    | #errInvalidSpec
+    | #errCorruptHeader
+    | #errMissingDllFlag
+    | #errUnalignedLayout
+    | #errInvalidZedabiFlags
+    | #errMissingRequiredSection;
+
+/// Candidate symbol supplied to the DLL emitter; only `#exportC` is emitted into the Export Directory.
+struct PeExportSym { name: Utf8String, code_offset: int, ordinal_hint: int, kind: PeSymbolExportKind }
+
+/// External DLL import entry encoded into the PE32+ Import Directory (IDT/ILT/IAT/Hint-Name).
+struct PeImportSym { dll_name: Utf8String, func_name: Utf8String, hint: int }
+
+/// Input specification for building a PE32+ ZABI DLL image.
+struct PeDllSpec {
+    dll_name: Utf8String,
+    machine: PeMachine,
+    image_base: int,
+    entry_offset: int,
+    section_align: int,
+    file_align: int,
+    text_bytes: [int],
+    zedabi_bytes: [int],
+    zedgot_slots: int,
+    exports: [PeExportSym],
+    imports: [PeImportSym],
+}
+
+/// Planned section header metadata for one PE32+ section.
+struct PeSectionEntry {
+    name: Utf8String,
+    virtual_size: int,
+    virtual_address: int,
+    raw_size: int,
+    raw_offset: int,
+    characteristics: int,
+}
+
+/// RVA and byte size pair for a PE32+ Optional Header Data Directory entry.
+struct PeDataDirEntry { rva: int, size: int }
+
+/// Complete emitted PE32+ DLL layout, directory RVAs, section table, and serialized image bytes.
+struct PeDllLayout {
+    machine_id: int,
+    coff_characteristics: int,
+    image_base: int,
+    entry_rva: int,
+    section_align: int,
+    file_align: int,
+    size_of_headers: int,
+    size_of_image: int,
+    export_dir: PeDataDirEntry,
+    import_dir: PeDataDirEntry,
+    iat_dir: PeDataDirEntry,
+    exported_c_names: [Utf8String],
+    exported_c_rvas: [int],
+    import_iat_rvas: [int],
+    sections: [PeSectionEntry],
+    image_bytes: [int],
+}
+
+/// Independent byte-level verification report for 4 KiB section / 512 B file alignment and ZABI sections.
+struct PeAlignmentReport {
+    ok: bool,
+    dll_flag_ok: bool,
+    section_align_ok: bool,
+    file_align_ok: bool,
+    headers_aligned: bool,
+    image_size_aligned: bool,
+    non_overlapping: bool,
+    zedabi_readonly_ok: bool,
+    zedgot_present: bool,
+    section_count: int,
+    image_bytes_len: int,
+}
+
+local struct SectionScan {
+    sec_al: bool,
+    file_al: bool,
+    no_ov: bool,
+    has_abi: bool,
+    abi_ro: bool,
+    has_got: bool,
+}
+
+local struct RdataPlan {
+    eb: PeExpTableOut,
+    ib: PeImpTableOut,
+    exp_dir: PeDataDirEntry,
+    imp_dir: PeDataDirEntry,
+    iat_dir: PeDataDirEntry,
+    body: [int],
+}
+
+local struct ImgMeta { mach: int, sz_hdr: int, sz_img: int, entry: int, init_sz: int }
+
+/// Creates a default PE32+ DLL specification (`4 KiB` section align, `512 B` file align, `0x180000000` base).
+pe_dll_spec_default(dll_name: Utf8String, machine: PeMachine) -> PeDllSpec = PeDllSpec(
+    dll_name:,
+    machine:,
+    image_base: 6442450944,
+    entry_offset: 0,
+    section_align: PE_SECT_ALIGN_4K,
+    file_align: PE_FILE_ALIGN_512,
+    text_bytes: [],
+    zedabi_bytes: [],
+    zedgot_slots: 0,
+    exports: [],
+    imports: [],
+);
+
+/// Filters candidate symbols to ONLY `#exportC` (`@export("c")`) and sorts them lexicographically by name.
+pe_filter_c_exports(exports: [PeExportSym]) -> [PeExportSym] {
+    only_c = loop i {
+        initial .out: [PeExportSym] = [];
+        while i < exports.len;
+        if exports[i].kind == #exportC {
+            out*.push(exports[i]);
+        };
+    }.out;
+    loop i {
+        initial .arr = only_c;
+        while i < arr.len;
+        key = arr[i];
+        shifted = loop {
+            initial .a = arr;
+            initial .j = i;
+            while j > 0 && pe_str_cmp(a[j - 1].name, key.name) > 0;
+            a' = a.set(j, a[j - 1]);
+            j' = j - 1;
+        };
+        arr' = shifted.a.set(shifted.j, key);
+    }.arr
+}
+
+/// Validates [spec] fail-closed before layout construction.
+pe_dll_validate_spec(spec: PeDllSpec) -> PeDllSpec | PeDllErr {
+    if spec.dll_name.byte_len == 0 { #errEmptyDllName } else if spec.section_align != PE_SECT_ALIGN_4K
+        || spec.file_align != PE_FILE_ALIGN_512 { #errInvalidAlignment } else if spec.image_base <= 0
+        || spec.image_base mod 65536 != 0 { #errInvalidImageBase } else if spec.zedgot_slots < 0
+        || spec.entry_offset < 0
+        || spec.text_bytes.len > 0 && spec.entry_offset >= spec.text_bytes.len { #errInvalidSpec } else {
+        exp_bad = loop i {
+            initial .bad = false;
+            while i < spec.exports.len && !bad;
+            e = spec.exports[i];
+            oob = if spec.text_bytes.len > 0 { e.code_offset >= spec.text_bytes.len } else {
+                e.code_offset != 0
+            };
+            bad' = e.name.byte_len == 0 || e.code_offset < 0 || oob;
+        }.bad;
+        c_sorted = pe_filter_c_exports(spec.exports);
+        dup = loop i {
+            initial .hit = false;
+            while i + 1 < c_sorted.len && !hit;
+            hit' = pe_str_cmp(c_sorted[i].name, c_sorted[i + 1].name) == 0;
+        }.hit;
+        imp_bad = loop i {
+            initial .bad = false;
+            while i < spec.imports.len && !bad;
+            im = spec.imports[i];
+            bad' = im.dll_name.byte_len == 0 || im.func_name.byte_len == 0 || im.hint < 0 || im.hint > 65535;
+        }.bad;
+        if exp_bad { #errInvalidExport } else if dup { #errDuplicateExport } else if imp_bad {
+            #errInvalidImport
+        } else { spec }
+    }
+}
+
+/// Plans `.rdata` payload combining Export Directory (`@export("c")` only), IAT, and Import Directory.
+local plan_rdata(s: PeDllSpec, text_rva: int, rdata_rva: int) -> RdataPlan {
+    c_exps = pe_filter_c_exports(s.exports);
+    ea = loop i {
+        initial .ns: [Utf8String] = [];
+        initial .os: [int] = [];
+        while i < c_exps.len;
+        ns*.push(c_exps[i].name);
+        os*.push(c_exps[i].code_offset);
+    };
+    eb = pe_encode_export_table(s.dll_name, text_rva, rdata_rva, ea.ns, ea.os);
+    exp_dir = PeDataDirEntry(rva: if eb.bytes.len > 0 { rdata_rva } else { 0 }, size: eb.bytes.len);
+    iat_off = pe_align_up(eb.bytes.len, 8);
+    ia = loop i {
+        initial .ds: [Utf8String] = [];
+        initial .fs: [Utf8String] = [];
+        initial .hs: [int] = [];
+        while i < s.imports.len;
+        ds*.push(s.imports[i].dll_name);
+        fs*.push(s.imports[i].func_name);
+        hs*.push(s.imports[i].hint);
+    };
+    ib = pe_encode_import_table(rdata_rva, iat_off, ia.ds, ia.fs, ia.hs);
+    idt_off = pe_align_up(iat_off + ib.iat.len, 8);
+    iat_dir = PeDataDirEntry(rva: if ib.iat.len > 0 { rdata_rva + iat_off } else { 0 }, size: ib.iat.len);
+    imp_dir = PeDataDirEntry(rva: if ib.idt_size > 0 { rdata_rva + idt_off } else { 0 }, size: ib.idt_size);
+    body = pe_append(pe_pad_len(pe_append(pe_pad_len(eb.bytes, iat_off), ib.iat), idt_off), ib.tail);
+    RdataPlan(eb:, ib:, exp_dir:, imp_dir:, iat_dir:, body:)
+}
+
+local pad_sec(b: [int], fa: int) -> [int] = pe_pad_to(if b.len == 0 { pe_push_zeros([], 8) } else { b }, fa);
+
+local mk_sec(n: Utf8String, vs: int, va: int, rs: int, ro: int, fl: int) -> PeSectionEntry = PeSectionEntry(
+    name: n,
+    virtual_size: vs,
+    virtual_address: va,
+    raw_size: rs,
+    raw_offset: ro,
+    characteristics: fl,
+);
+
+/// Assembles headers, section headers, section bodies, and patched PE32+ checksum into raw bytes.
+local assemble_image(m: ImgMeta, s: PeDllSpec, rd: RdataPlan, secs: [PeSectionEntry], body: [int]) -> [int] {
+    h0 = pe_encode_coff_header(pe_encode_dos_header(), m.mach, 4, PE_DLL_COFF_CHARS);
+    h1 = pe_encode_opt_header(
+        h0,
+        m.mach,
+        secs[0].raw_size,
+        m.init_sz,
+        m.entry,
+        secs[0].virtual_address,
+        s.image_base,
+        s.section_align,
+        s.file_align,
+        m.sz_img,
+        m.sz_hdr,
+        rd.exp_dir.rva,
+        rd.exp_dir.size,
+        rd.imp_dir.rva,
+        rd.imp_dir.size,
+        rd.iat_dir.rva,
+        rd.iat_dir.size,
+    );
+    h2 = loop i {
+        initial .b = h1;
+        while i < secs.len;
+        sc = secs[i];
+        b' = pe_encode_section_header(
+            b,
+            sc.name,
+            sc.virtual_size,
+            sc.virtual_address,
+            sc.raw_size,
+            sc.raw_offset,
+            sc.characteristics,
+        );
+    }.b;
+    img0 = pe_append(pe_pad_len(h2, m.sz_hdr), body);
+    pe_patch_u32(img0, 216, pe_compute_checksum(img0))
+}
+
+/// Emits a complete PE32+ DLL layout and byte image with `.text`, `.rdata`, `.zedabi`, and `.zedgot`.
+pe_emit_dll(spec: PeDllSpec) -> PeDllLayout | PeDllErr {
+    match pe_dll_validate_spec(spec) {
+        (err is PeDllErr) -> err,
+        (s is PeDllSpec) -> {
+            mach_id = match s.machine { #amd64 -> 0x8664, #arm64 -> 0xAA64 };
+            sa = s.section_align;
+            fa = s.file_align;
+            size_of_headers = pe_align_up(552, fa);
+            text_vsz = if s.text_bytes.len == 0 { 8 } else { s.text_bytes.len };
+            text_rva = pe_align_up(size_of_headers, sa);
+            text_raw = pad_sec(s.text_bytes, fa);
+            rdata_rva = pe_align_up(text_rva + text_vsz, sa);
+            rd = plan_rdata(s, text_rva, rdata_rva);
+            rdata_vsz = if rd.body.len == 0 { 8 } else { rd.body.len };
+            rdata_raw = pad_sec(rd.body, fa);
+            rdata_off = size_of_headers + text_raw.len;
+            abi_vsz = if s.zedabi_bytes.len == 0 { 8 } else { s.zedabi_bytes.len };
+            abi_rva = pe_align_up(rdata_rva + rdata_vsz, sa);
+            abi_raw = pad_sec(s.zedabi_bytes, fa);
+            abi_off = rdata_off + rdata_raw.len;
+            got_vsz = if s.zedgot_slots == 0 { 8 } else { s.zedgot_slots * 8 };
+            got_rva = pe_align_up(abi_rva + abi_vsz, sa);
+            got_raw = pe_pad_to(pe_push_zeros([], got_vsz), fa);
+            got_off = abi_off + abi_raw.len;
+            size_of_image = pe_align_up(got_rva + got_vsz, sa);
+            entry_rva = if s.text_bytes.len == 0 { 0 } else { text_rva + s.entry_offset };
+            secs = [
+                mk_sec(".text", text_vsz, text_rva, text_raw.len, size_of_headers, 0x60000020),
+                mk_sec(".rdata", rdata_vsz, rdata_rva, rdata_raw.len, rdata_off, 0x40000040),
+                mk_sec(".zedabi", abi_vsz, abi_rva, abi_raw.len, abi_off, 0x40000040),
+                mk_sec(".zedgot", got_vsz, got_rva, got_raw.len, got_off, 0xC0000040),
+            ];
+            body = text_raw.pe_append(rdata_raw).pe_append(abi_raw).pe_append(got_raw);
+            meta = ImgMeta(
+                mach: mach_id,
+                sz_hdr: size_of_headers,
+                sz_img: size_of_image,
+                entry: entry_rva,
+                init_sz: rdata_raw.len + abi_raw.len + got_raw.len,
+            );
+            img = assemble_image(meta, s, rd, secs, body);
+            PeDllLayout(
+                machine_id: mach_id,
+                coff_characteristics: PE_DLL_COFF_CHARS,
+                image_base: s.image_base,
+                entry_rva:,
+                section_align: sa,
+                file_align: fa,
+                size_of_headers:,
+                size_of_image:,
+                export_dir: rd.exp_dir,
+                import_dir: rd.imp_dir,
+                iat_dir: rd.iat_dir,
+                exported_c_names: rd.eb.names,
+                exported_c_rvas: rd.eb.rvas,
+                import_iat_rvas: rd.ib.iat_rvas,
+                sections: secs,
+                image_bytes: img,
+            )
+        },
+    }
+}
+
+/// Scans all section headers in [image] for 4 KiB / 512 B alignment, non-overlap, `.zedabi`, and `.zedgot`.
+local scan_sections(
+    image: [int],
+    shdr_off: int,
+    nsec: int,
+    sz_hdr: int,
+    sz_img: int,
+    sa_ok: bool,
+    fa_ok: bool,
+) -> SectionScan {
+    r = loop i {
+        initial .sec_al = sa_ok;
+        initial .file_al = fa_ok;
+        initial .no_ov = true;
+        initial .prev_vend = pe_align_up(sz_hdr, PE_SECT_ALIGN_4K);
+        initial .prev_rend = sz_hdr;
+        initial .has_abi = false;
+        initial .abi_ro = false;
+        initial .has_got = false;
+        while i < nsec;
+        pos = shdr_off + i * 40;
+        vsz = pe_read_u32(image, pos + 8);
+        rva = pe_read_u32(image, pos + 12);
+        rsz = pe_read_u32(image, pos + 16);
+        roff = pe_read_u32(image, pos + 20);
+        fl = pe_read_u32(image, pos + 36);
+        sec_al' = sec_al && pe_is_aligned(rva, PE_SECT_ALIGN_4K) && rva + vsz <= sz_img;
+        file_al' = file_al
+            && pe_is_aligned(roff, PE_FILE_ALIGN_512)
+            && pe_is_aligned(rsz, PE_FILE_ALIGN_512)
+            && roff + rsz <= image.len;
+        no_ov' = no_ov && rva >= prev_vend && roff >= prev_rend;
+        prev_vend' = pe_align_up(rva + if vsz == 0 { 1 } else { vsz }, PE_SECT_ALIGN_4K);
+        prev_rend' = roff + rsz;
+        if pe_match_section_name(image, pos, ".zedabi") {
+            has_abi' = true;
+            abi_ro' = bitAnd(fl, PE_SCN_MEM_READ) != 0
+                && bitAnd(fl, PE_SCN_MEM_WRITE) == 0
+                && bitAnd(fl, PE_SCN_MEM_EXECUTE) == 0;
+        };
+        if pe_match_section_name(image, pos, ".zedgot") {
+            has_got' = bitAnd(fl, PE_SCN_MEM_READ) != 0 && bitAnd(fl, PE_SCN_MEM_WRITE) != 0;
+        };
+    };
+    SectionScan(
+        sec_al: r.sec_al,
+        file_al: r.file_al,
+        no_ov: r.no_ov,
+        has_abi: r.has_abi,
+        abi_ro: r.abi_ro,
+        has_got: r.has_got,
+    )
+}
+
+/// Independently parses raw PE32+ DLL bytes and verifies DOS/PE headers (`IMAGE_FILE_DLL`), 4 KiB section /
+/// 512 B file alignment, non-overlapping sections, read-only `.zedabi`, and `.zedgot`.
+pe_verify_dll_bytes(image: [int]) -> PeAlignmentReport | PeDllErr {
+    if image.len < 392 { #errCorruptHeader } else {
+        lfanew = pe_read_u32(image, 60);
+        hdr_sig = pe_gb(image, 0) == 0x4D
+            && pe_gb(image, 1) == 0x5A
+            && lfanew == 0x80
+            && pe_gb(image, 0x80) == 0x50
+            && pe_gb(image, 0x81) == 0x45
+            && pe_gb(image, 0x82) == 0
+            && pe_gb(image, 0x83) == 0;
+        coff_off = lfanew + 4;
+        opt_off = coff_off + 20;
+        if !hdr_sig || pe_read_u16(image, opt_off) != 0x020B || pe_read_u16(image, coff_off + 16) != 240 {
+            #errCorruptHeader
+        } else if bitAnd(pe_read_u16(image, coff_off + 18), PE_FILE_DLL) == 0 { #errMissingDllFlag } else {
+            nsec = pe_read_u16(image, coff_off + 2);
+            shdr_off = opt_off + 240;
+            sa = pe_read_u32(image, opt_off + 32);
+            fa = pe_read_u32(image, opt_off + 36);
+            sz_img = pe_read_u32(image, opt_off + 56);
+            sz_hdr = pe_read_u32(image, opt_off + 60);
+            hdr_ok = pe_is_aligned(sz_hdr, PE_FILE_ALIGN_512)
+                && sz_hdr >= shdr_off + nsec * 40
+                && sz_hdr <= image.len;
+            img_ok = pe_is_aligned(sz_img, PE_SECT_ALIGN_4K) && sz_img >= sa;
+            sc = scan_sections(
+                image,
+                shdr_off,
+                nsec,
+                sz_hdr,
+                sz_img,
+                sa == PE_SECT_ALIGN_4K,
+                fa == PE_FILE_ALIGN_512,
+            );
+            if !sc.has_abi || !sc.has_got { #errMissingRequiredSection } else if !sc.abi_ro {
+                #errInvalidZedabiFlags
+            } else if !sc.sec_al || !sc.file_al || !hdr_ok || !img_ok || !sc.no_ov {
+                #errUnalignedLayout
+            } else {
+                PeAlignmentReport(
+                    ok: true,
+                    dll_flag_ok: true,
+                    section_align_ok: sc.sec_al,
+                    file_align_ok: sc.file_al,
+                    headers_aligned: hdr_ok,
+                    image_size_aligned: img_ok,
+                    non_overlapping: sc.no_ov,
+                    zedabi_readonly_ok: sc.abi_ro,
+                    zedgot_present: sc.has_got,
+                    section_count: nsec,
+                    image_bytes_len: image.len,
+                )
+            }
+        }
+    }
+}
+
+/// Verifies an emitted [l] via independent raw-byte PE32+ alignment and section inspection.
+pe_verify_dll_alignment(l: PeDllLayout) -> PeAlignmentReport | PeDllErr = pe_verify_dll_bytes(l.image_bytes);
