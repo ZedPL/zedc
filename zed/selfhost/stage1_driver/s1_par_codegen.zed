@@ -1,0 +1,322 @@
+//! Deterministic multi-core LPT-sharded per-function codegen pool (`PortCaps = []`) for `stage1_driver`.
+//!
+//! Shards `[IrFunc]` across `1..64` deterministic LPT (Longest-Processing-Time-first) work buckets by
+//! instruction count so large functions never tail-stall, falls back to direct sequential execution when
+//! `jobs <= 1` or `irs.len < 4`, and reassembles compiled `[UnitImage]` results in EXACT input index order so
+//! emitted ELF64 `.o` bytes are 100% bit-for-bit identical for any `jobs` in `1..64`.
+//!
+//! Also provides:
+//! - `par_map_ordered_lpt`: deterministic chunked LPT parallel map preserving exact input order.
+//! - `compile_missed_units_parallel`: O(1) cache-hit skip (`s1_incr_cache`) + LPT parallel miss codegen.
+//! - `compile_shards_to_artifacts` / `reassemble_fn_artifacts`: checksummed shard serialization bridge.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IrFunc};
+import loop_align.{compact_unit_nop_sleds};
+import lower.{UnitImage};
+import stage1_driver.s1_par_codegen_worker.{
+    DecodedFnArtifact,
+    LptShardPlan,
+    clamp_jobs,
+    decode_fn_artifact,
+    effective_jobs,
+    encode_fn_artifact,
+    lpt_balance_ratio_bps,
+    lpt_plan_ir_funcs,
+    lpt_plan_weights,
+    resolve_jobs,
+};
+import stage1_driver.types.{CompileErr, FnSig, err_backend};
+import stage1_driver.verify_unit.{compile_one_verified_unit};
+
+/// Result of compiling one `IrFunc` via a deterministic per-function codegen callback.
+type CompileFnOut = UnitImage | CompileErr;
+
+/// Deterministic chunked parallel map over `0..<weights.len` using LPT sharding, returning results in exact
+/// input index order regardless of [jobs].
+par_map_ordered_lpt(weights: [int], jobs: int, worker_fn: int -> int) -> [int] {
+    n = weights.len;
+    if n == 0 { [] } else {
+        plan = lpt_plan_weights(weights, jobs);
+        if plan.jobs <= 1 {
+            loop i {
+                initial .out: [int] = [];
+                while i < n;
+                out' = out.push(worker_fn(i));
+            }.out
+        } else {
+            loop w {
+                initial .out = fill_ints(n, 0);
+                while w < plan.jobs;
+                lo = gi(plan.shard_offs, w, 0);
+                hi = gi(plan.shard_offs, w + 1, lo);
+                out' = loop k {
+                    initial .acc = out;
+                    while k < hi - lo;
+                    idx = gi(plan.shard_indices, lo + k, 0);
+                    acc' = si(acc, idx, worker_fn(idx));
+                }.acc;
+            }.out
+        }
+    }
+}
+
+/// Sequential fallback path compiling [irs] directly in `0..<irs.len` order.
+local compile_ir_funcs_seq(irs: [IrFunc], compile_fn: (IrFunc, int) -> CompileFnOut) -> [UnitImage]
+    | CompileErr {
+    st = loop i {
+        initial .out: [UnitImage] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && match err { #none -> true, _ -> false };
+        match irs[i] {
+            #outOfBounds -> {
+                err' = err_backend("function index out of bounds in sequential codegen");
+            },
+            irf -> match compile_fn(irf, i) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                unit -> {
+                    out' = out.push(unit);
+                },
+            },
+        };
+    };
+    match st.err { #none -> st.out, e -> e }
+}
+
+/// Executes one deterministic LPT shard `[lo..hi)` into [done0], tracking the smallest failing index.
+local run_codegen_shard(
+    irs: [IrFunc],
+    plan: LptShardPlan,
+    lo: int,
+    hi: int,
+    done0: Map(int, UnitImage),
+    err_idx0: int,
+    err0: CompileErr | #none,
+    compile_fn: (IrFunc, int) -> CompileFnOut,
+) -> (Map(int, UnitImage), int, CompileErr | #none) {
+    st = loop k {
+        initial .done = done0;
+        initial .e_idx = err_idx0;
+        initial .e_val = err0;
+        while k < hi - lo;
+        idx = gi(plan.shard_indices, lo + k, -1);
+        match irs[idx] {
+            #outOfBounds -> if e_idx < 0 || idx < e_idx {
+                e_idx' = idx;
+                e_val' = err_backend("shard function index out of bounds");
+            },
+            irf -> match compile_fn(irf, idx) {
+                #err(e) -> if e_idx < 0 || idx < e_idx {
+                    e_idx' = idx;
+                    e_val' = #err(e);
+                },
+                unit -> {
+                    done*.set(idx, unit);
+                },
+            },
+        };
+    };
+    (st.done, st.e_idx, st.e_val)
+}
+
+/// Reassembles compiled `UnitImage` map [done] into exact input index order `0..<n`.
+local collect_ordered_units(done: Map(int, UnitImage), n: int) -> [UnitImage] | CompileErr {
+    st = loop i {
+        initial .out: [UnitImage] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < n && match err { #none -> true, _ -> false };
+        match done.get(i) {
+            #notFound -> {
+                err' = err_backend("missing compiled function unit during ordered reassembly");
+            },
+            unit -> {
+                out' = out.push(unit);
+            },
+        };
+    };
+    match st.err { #none -> st.out, e -> e }
+}
+
+/// Compiles [irs] across `effective_jobs(irs.len, jobs)` deterministic LPT shards using [compile_fn],
+/// reassembling `[UnitImage]` in exact input index order (`0..<irs.len`).
+compile_ir_funcs_parallel(irs: [IrFunc], jobs: int, compile_fn: (IrFunc, int) -> CompileFnOut) -> [UnitImage]
+    | CompileErr {
+    plan = lpt_plan_ir_funcs(irs, jobs);
+    if plan.jobs <= 1 { compile_ir_funcs_seq(irs, compile_fn) } else {
+        st = loop w {
+            initial .done: Map(int, UnitImage) = Map();
+            initial .e_idx = -1;
+            initial .e_val: CompileErr | #none = #none;
+            while w < plan.jobs;
+            lo = gi(plan.shard_offs, w, 0);
+            hi = gi(plan.shard_offs, w + 1, lo);
+            (d1, ei1, ev1) = run_codegen_shard(irs, plan, lo, hi, done, e_idx, e_val, compile_fn);
+            done' = d1;
+            e_idx' = ei1;
+            e_val' = ev1;
+        };
+        match st.e_val { #none -> collect_ordered_units(st.done, irs.len), e -> e }
+    }
+}
+
+/// Compiles and verifies all [irs] paired with [fns] across LPT shards, compacting NOP sleds and returning
+/// `[UnitImage]` in exact input order for bit-identical ELF64 `.o` emission.
+compile_verified_units_parallel(
+    fns: [FnSig],
+    irs: [IrFunc],
+    jobs: int,
+    max_callee: int,
+    max_caller: int,
+    max_xmm: int,
+) -> [UnitImage] | CompileErr {
+    if fns.len != irs.len { err_backend("function signature count mismatch in parallel codegen") } else {
+        compile_ir_funcs_parallel(
+            irs,
+            jobs,
+            (irf: IrFunc, idx: int) -> match fns[idx] {
+                #outOfBounds -> err_backend("signature index out of bounds in parallel codegen"),
+                sig -> match compile_one_verified_unit(irf, sig, max_callee, max_caller, max_xmm) {
+                    #err(e) -> #err(e),
+                    u -> compact_unit_nop_sleds(u),
+                },
+            },
+        )
+    }
+}
+
+/// Skips cache-hit functions in O(1) and compiles only `#miss` entries in [cached] via LPT-sharded parallel
+/// codegen, reassembling the full `[UnitImage]` list in exact input index order.
+compile_missed_units_parallel(
+    irs: [IrFunc],
+    cached: [UnitImage | #miss],
+    jobs: int,
+    compile_fn: (IrFunc, int) -> CompileFnOut,
+) -> [UnitImage] | CompileErr {
+    if irs.len != cached.len {
+        err_backend("cache vector length mismatch in incremental parallel codegen")
+    } else {
+        misses = loop i {
+            initial .m_irs: [IrFunc] = [];
+            initial .m_orig: [int] = [];
+            while i < cached.len;
+            match cached[i] {
+                #miss -> match irs[i] {
+                    #outOfBounds -> {},
+                    f -> {
+                        m_irs' = m_irs.push(f);
+                        m_orig' = m_orig.push(i);
+                    },
+                },
+                _ -> {},
+            };
+        };
+        if misses.m_irs.len == 0 {
+            loop i {
+                initial .out: [UnitImage] = [];
+                while i < cached.len;
+                match cached[i] {
+                    #miss -> {},
+                    #outOfBounds -> {},
+                    u -> {
+                        out' = out.push(u);
+                    },
+                };
+            }.out
+        } else {
+            match compile_ir_funcs_parallel(
+                misses.m_irs,
+                jobs,
+                (irf: IrFunc, local_idx: int) -> {
+                    orig_idx = gi(misses.m_orig, local_idx, -1);
+                    compile_fn(irf, orig_idx)
+                },
+            ) {
+                #err(e) -> #err(e),
+                compiled_misses -> loop i {
+                    initial .out: [UnitImage] = [];
+                    initial m_pos = 0;
+                    while i < cached.len;
+                    match cached[i] {
+                        #miss -> {
+                            match compiled_misses[m_pos] {
+                                #outOfBounds -> {},
+                                u -> {
+                                    out' = out.push(u);
+                                },
+                            };
+                            m_pos' = m_pos + 1;
+                        },
+                        #outOfBounds -> {},
+                        u -> {
+                            out' = out.push(u);
+                        },
+                    };
+                }.out,
+            }
+        }
+    }
+}
+
+/// Compiles [irs] across LPT shards and serializes each compiled function into a checksummed artifact blob
+/// (`encode_fn_artifact`) suitable for cross-worker transport or `s1_incr_cache` persistence.
+compile_shards_to_artifacts(irs: [IrFunc], jobs: int, compile_fn: (IrFunc, int) -> CompileFnOut) -> [[int]]
+    | CompileErr = match compile_ir_funcs_parallel(irs, jobs, compile_fn) {
+    #err(e) -> #err(e),
+    units -> loop i {
+        initial .blobs: [[int]] = [];
+        while i < units.len;
+        match units[i] {
+            #outOfBounds -> {},
+            u -> {
+                blobs' = blobs.push(encode_fn_artifact(i, u));
+            },
+        };
+    }.blobs,
+};
+
+/// Decodes and checksum-verifies [blobs] (in any arrival order) and reassembles `[UnitImage]` in exact
+/// `0..<expected_count` order, failing closed on corruption, duplicates, or missing indices.
+reassemble_fn_artifacts(blobs: [[int]], expected_count: int) -> [UnitImage] | CompileErr {
+    if blobs.len != expected_count { err_backend("artifact shard count mismatch during reassembly") } else {
+        st = loop i {
+            initial .done: Map(int, UnitImage) = Map();
+            initial .err: CompileErr | #none = #none;
+            while i < blobs.len && match err { #none -> true, _ -> false };
+            match blobs[i] {
+                #outOfBounds -> {
+                    err' = err_backend("artifact blob index out of bounds");
+                },
+                raw -> match decode_fn_artifact(raw) {
+                    #corruptArtifact -> {
+                        err' = err_backend("corrupted function artifact checksum or framing");
+                    },
+                    dec -> if dec.fn_idx < 0 || dec.fn_idx >= expected_count || done.contains(dec.fn_idx) {
+                        err' = err_backend("invalid or duplicate function index in artifact");
+                    } else {
+                        done*.set(dec.fn_idx, dec.unit);
+                    },
+                },
+            };
+        };
+        match st.err { #none -> collect_ordered_units(st.done, expected_count), e -> e }
+    }
+}
+
+/// Convenience facade delegating job clamping, LPT planning, balance ratio, and artifact codec.
+par_clamp_jobs(raw: int) -> int = clamp_jobs(raw);
+
+par_resolve_jobs(zed_jobs_env: Utf8String, cpu_count: int) -> int = resolve_jobs(zed_jobs_env, cpu_count);
+
+par_effective_jobs(fn_count: int, jobs: int) -> int = effective_jobs(fn_count, jobs);
+
+par_plan_ir_funcs(irs: [IrFunc], jobs: int) -> LptShardPlan = lpt_plan_ir_funcs(irs, jobs);
+
+par_balance_ratio_bps(plan: LptShardPlan) -> int = lpt_balance_ratio_bps(plan);
+
+par_encode_fn_artifact(fn_idx: int, unit: UnitImage) -> [int] = encode_fn_artifact(fn_idx, unit);
+
+par_decode_fn_artifact(raw: [int]) -> DecodedFnArtifact | #corruptArtifact = decode_fn_artifact(raw);

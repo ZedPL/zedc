@@ -1,0 +1,380 @@
+//! Pure deterministic LPT work-sharding planner and checksummed per-function artifact codec (`PortCaps = []`)
+//! for `stage1_driver/s1_par_codegen.zed`.
+//!
+//! Provides:
+//! 1. `clamp_jobs`, `resolve_jobs`, and `effective_jobs` for normalizing `ZED_JOBS` / CPU counts (`1..64`)
+//!    with automatic single-thread fallback when `jobs <= 1` or `fn_count < 4`.
+//! 2. `lpt_plan_weights` and `lpt_plan_ir_funcs`: O(n log n) deterministic Longest-Processing-Time-first
+//!    (LPT) bin packing into CSR shard buckets with exact `(weight DESC, orig_idx ASC)` tie-breaking.
+//! 3. `encode_fn_artifact` and `decode_fn_artifact`: binary per-function `UnitImage` serialization with
+//!    magic/version header, exact length verification, and dual 31-bit (62-bit total) FNV-1a checksums.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, push_u32, push_u64, read_i64_le, read_u32_le, si};
+import ir.{IrFunc};
+import lower.{UnitImage};
+
+/// Grouped constants for worker bounds, artifact binary framing, and dual-lane checksum math.
+PAR_K = {
+    #minJobs -> 1,
+    #maxJobs -> 64,
+    #parMinFns -> 4,
+    #bpsScale -> 10000,
+    #asciiZero -> 48,
+    #asciiNine -> 57,
+    #decRadix -> 10,
+    #magic -> 0x5A454450,
+    #version -> 1,
+    #hdrBytes -> 44,
+    #trailerBytes -> 8,
+    #u32Bytes -> 4,
+    #u64Bytes -> 8,
+    #relocEntryBytes -> 32,
+    #u8Max -> 255,
+    #hashMask31 -> 0x7FFFFFFF,
+    #fnvBasis1 -> 0x011C9DC5,
+    #fnvPrime1 -> 16777619,
+    #fnvBasis2 -> 0x27D4EB2D,
+    #fnvPrime2 -> 21661361,
+    #hashSalt2 -> 131,
+};
+
+/// Byte offsets of fixed fields in the 44-byte per-function artifact header.
+local HDR_OFF = {
+    #magic -> 0,
+    #version -> 4,
+    #fnIdx -> 8,
+    #codeLen -> 12,
+    #relLen -> 16,
+    #callee -> 20,
+    #spill -> 24,
+    #subRsp -> 28,
+    #flags -> 32,
+    #features -> 36,
+};
+
+/// CSR work-shard plan mapping `0..<jobs` workers to disjoint input function indices.
+struct LptShardPlan {
+    jobs: int,
+    shard_offs: [int],
+    shard_indices: [int],
+    shard_loads: [int],
+    max_load: int,
+    total_load: int,
+}
+
+/// Decoded per-function binary artifact pairing its original module function index with its `UnitImage`.
+struct DecodedFnArtifact { fn_idx: int, unit: UnitImage }
+
+/// Clamps raw worker count [raw] into the supported `1..64` range.
+clamp_jobs(raw: int) -> int = if raw < PAR_K[#minJobs] { PAR_K[#minJobs] } else if raw > PAR_K[#maxJobs] {
+    PAR_K[#maxJobs]
+} else { raw };
+
+/// Parses a positive decimal worker count from [s], returning `0` if empty or non-decimal.
+local parse_positive_decimal(s: Utf8String) -> int {
+    bs = s.bytes();
+    if bs.len == 0 { 0 } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < bs.len && ok;
+            b = bs[i] else #outOfBounds -> @sentinel 0;
+            if b >= PAR_K[#asciiZero] && b <= PAR_K[#asciiNine] {
+                next = acc * PAR_K[#decRadix] + (b - PAR_K[#asciiZero]);
+                acc' = if next > PAR_K[#maxJobs] then PAR_K[#maxJobs] else next;
+            } else {
+                ok' = false;
+            };
+        };
+        if st.ok && st.acc > 0 then st.acc else 0
+    }
+}
+
+/// Resolves worker count from `ZED_JOBS` string [zed_jobs_env] with fallback to [cpu_count], clamped to
+/// `1..64`.
+resolve_jobs(zed_jobs_env: Utf8String, cpu_count: int) -> int {
+    parsed = parse_positive_decimal(zed_jobs_env);
+    if parsed > 0 then clamp_jobs(parsed) else clamp_jobs(cpu_count)
+}
+
+/// Computes effective worker count for [fn_count] functions and requested [jobs], falling back to `1` when
+/// `jobs <= 1` or `fn_count < 4`.
+effective_jobs(fn_count: int, jobs: int) -> int {
+    clamped = clamp_jobs(jobs);
+    if clamped <= PAR_K[#minJobs] || fn_count < PAR_K[#parMinFns] { PAR_K[#minJobs] } else if clamped
+        > fn_count { fn_count } else { clamped }
+}
+
+/// Returns `true` iff function [a] precedes [b] in LPT order: heavier weight first, then smaller index.
+local lpt_before(weights: [int], a: int, b: int) -> bool {
+    wa = gi(weights, a, 0);
+    wb = gi(weights, b, 0);
+    wa > wb || wa == wb && a < b
+}
+
+/// Merges two sorted runs `[lo..mid)` and `[mid..hi)` of [src] into [dst] under LPT order.
+local merge_lpt_run(weights: [int], src: [int], dst: [int], lo: int, mid: int, hi: int) -> [int] = loop k {
+    initial .out = dst;
+    initial l = lo;
+    initial r = mid;
+    while k < hi - lo;
+    pos = lo + k;
+    if l < mid && (r >= hi || lpt_before(weights, gi(src, l, 0), gi(src, r, 0))) {
+        out' = si(out, pos, gi(src, l, 0));
+        l' = l + 1;
+    } else {
+        out' = si(out, pos, gi(src, r, 0));
+        r' = r + 1;
+    };
+}.out;
+
+/// Sorts `0..<weights.len` deterministically in O(n log n) by `(weight DESC, orig_idx ASC)`.
+sort_lpt_indices(weights: [int]) -> [int] {
+    n = weights.len;
+    if n <= 1 { if n == 1 then [0] else [] } else {
+        init_idx = for i in 0..<n { i };
+        buf0 = fill_ints(n, 0);
+        loop {
+            initial .cur = init_idx;
+            initial .tmp = buf0;
+            initial width = 1;
+            while width < n;
+            merged = loop {
+                initial .dst = tmp;
+                initial lo = 0;
+                while lo < n;
+                mid0 = lo + width;
+                mid = if mid0 < n then mid0 else n;
+                hi0 = lo + width + width;
+                hi = if hi0 < n then hi0 else n;
+                dst' = merge_lpt_run(weights, cur, dst, lo, mid, hi);
+                lo' = hi;
+            }.dst;
+            cur' = merged;
+            tmp' = cur;
+            width' = width + width;
+        }.cur
+    }
+}
+
+/// Returns the worker index in `0..<loads.len` with minimum accumulated load (tie-broken by smallest index).
+local min_load_worker(loads: [int]) -> int = loop w {
+    initial .best_w = 0;
+    initial .best_load = gi(loads, 0, 0);
+    while w < loads.len;
+    cur = gi(loads, w, 0);
+    if cur < best_load {
+        best_w' = w;
+        best_load' = cur;
+    };
+}.best_w;
+
+/// Packs worker-to-function assignments [owners] into CSR `(shard_offs, shard_indices)`.
+local build_csr_shards(order: [int], owners: [int], jobs: int) -> ([int], [int]) {
+    counts = loop p {
+        initial .cs = fill_ints(jobs, 0);
+        while p < order.len;
+        w = gi(owners, p, 0);
+        cs' = si(cs, w, gi(cs, w, 0) + 1);
+    }.cs;
+    offs = loop w {
+        initial .os = fill_ints(jobs + 1, 0);
+        initial acc = 0;
+        while w < jobs;
+        os' = si(os, w, acc);
+        acc' = acc + gi(counts, w, 0);
+    }.os;
+    offs_done = si(offs, jobs, order.len);
+    indices = loop p {
+        initial .out = fill_ints(order.len, 0);
+        initial .cur = offs_done;
+        while p < order.len;
+        w = gi(owners, p, 0);
+        slot = gi(cur, w, 0);
+        out' = si(out, slot, gi(order, p, 0));
+        cur' = si(cur, w, slot + 1);
+    }.out;
+    (offs_done, indices)
+}
+
+/// Plans deterministic LPT work shards across `effective_jobs(weights.len, jobs)` workers.
+lpt_plan_weights(weights: [int], jobs: int) -> LptShardPlan {
+    k = effective_jobs(weights.len, jobs);
+    n = weights.len;
+    if n == 0 {
+        LptShardPlan(
+            jobs: k,
+            shard_offs: fill_ints(k + 1, 0),
+            shard_indices: [],
+            shard_loads: fill_ints(k, 0),
+            max_load: 0,
+            total_load: 0,
+        )
+    } else {
+        order = sort_lpt_indices(weights);
+        assigned = loop p {
+            initial .loads = fill_ints(k, 0);
+            initial .owners = fill_ints(n, 0);
+            initial .tot = 0;
+            while p < n;
+            idx = gi(order, p, 0);
+            raw_w = gi(weights, idx, 0);
+            wt = if raw_w > 0 then raw_w else 0;
+            w = min_load_worker(loads);
+            loads' = si(loads, w, gi(loads, w, 0) + wt);
+            owners' = si(owners, p, w);
+            tot' = tot + wt;
+        };
+        (offs, indices) = build_csr_shards(order, assigned.owners, k);
+        mx = loop w {
+            initial .best = 0;
+            while w < k;
+            lw = gi(assigned.loads, w, 0);
+            if lw > best {
+                best' = lw;
+            };
+        }.best;
+        LptShardPlan(
+            jobs: k,
+            shard_offs: offs,
+            shard_indices: indices,
+            shard_loads: assigned.loads,
+            max_load: mx,
+            total_load: assigned.tot,
+        )
+    }
+}
+
+/// Plans deterministic LPT work shards for [irs] weighted by instruction count (`irf.ops.len`).
+lpt_plan_ir_funcs(irs: [IrFunc], jobs: int) -> LptShardPlan {
+    weights = loop i {
+        initial .ws: [int] = [];
+        while i < irs.len;
+        w = match irs[i] { #outOfBounds -> 0, f -> f.ops.len };
+        ws' = ws.push(w);
+    }.ws;
+    lpt_plan_weights(weights, jobs)
+}
+
+/// Returns LPT balance ratio in basis points (`10000 = 1.00x` optimal, `11500 = 1.15x` optimal).
+lpt_balance_ratio_bps(plan: LptShardPlan) -> int {
+    if plan.total_load <= 0 || plan.jobs <= 0 { PAR_K[#bpsScale] } else {
+        ideal = (plan.total_load + plan.jobs - 1) / plan.jobs;
+        if ideal <= 0 then PAR_K[#bpsScale] else plan.max_load * PAR_K[#bpsScale] / ideal
+    }
+}
+
+/// Computes dual independent 31-bit FNV-1a checksums over `buf[0..<len]` without BigInt promotion.
+artifact_checksum_pair(buf: [int], len: int) -> (int, int) {
+    m31 = PAR_K[#hashMask31];
+    p1 = PAR_K[#fnvPrime1];
+    p2 = PAR_K[#fnvPrime2];
+    salt = PAR_K[#hashSalt2];
+    st = loop i {
+        initial .h1 = PAR_K[#fnvBasis1];
+        initial .h2 = PAR_K[#fnvBasis2];
+        while i < len;
+        b = bitAnd(gi(buf, i, 0), PAR_K[#u8Max]);
+        h1' = bitAnd(bitXor(h1, b) * p1, m31);
+        h2' = bitAnd(bitXor(h2, b + salt + bitAnd(i, PAR_K[#u8Max])) * p2, m31);
+    };
+    (st.h1, st.h2)
+}
+
+/// Appends each integer in [xs] as an 8-byte little-endian `i64` onto [buf].
+local push_i64_array(buf: [int], xs: [int]) -> [int] = loop i {
+    initial .out = buf;
+    while i < xs.len;
+    out' = push_u64(out, gi(xs, i, 0));
+}.out;
+
+/// Reads [count] little-endian `i64` values starting at [off] in [raw].
+local read_i64_array(raw: [int], off: int, count: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < count;
+    out' = out.push(read_i64_le(raw, off + i * PAR_K[#u64Bytes]));
+}.out;
+
+/// Encodes one compiled function [unit] and its module index [fn_idx] into a checksummed byte array.
+encode_fn_artifact(fn_idx: int, unit: UnitImage) -> [int] {
+    flags = if unit.cryptosafe then 1 else 0;
+    hdr0 = push_u32(push_u32([], PAR_K[#magic]), PAR_K[#version]);
+    hdr1 = push_u32(push_u32(push_u32(hdr0, fn_idx), unit.code.len), unit.reloc_offs.len);
+    hdr2 = push_u32(push_u32(push_u32(hdr1, unit.callee_count), unit.spill_slots), unit.sub_rsp);
+    hdr3 = push_u64(push_u32(hdr2, flags), unit.host_features);
+    b1 = append_ints(hdr3, unit.code);
+    b2 = push_i64_array(b1, unit.reloc_offs);
+    b3 = push_i64_array(b2, unit.reloc_kinds);
+    b4 = push_i64_array(b3, unit.reloc_syms);
+    body = push_i64_array(b4, unit.reloc_addends);
+    (c1, c2) = artifact_checksum_pair(body, body.len);
+    push_u32(push_u32(body, c1), c2)
+}
+
+/// Validates and decodes [raw] code bytes in `raw[off .. off + len]` ensuring every byte is in `0..=255`.
+local decode_code_bytes_checked(raw: [int], off: int, len: int) -> ([int], bool) {
+    st = loop i {
+        initial .out: [int] = [];
+        initial .ok = true;
+        while i < len && ok;
+        b = gi(raw, off + i, -1);
+        if b >= 0 && b <= PAR_K[#u8Max] {
+            out' = out.push(b);
+        } else {
+            ok' = false;
+        };
+    };
+    (st.out, st.ok)
+}
+
+/// Decodes and verifies a checksummed per-function binary artifact [raw], failing closed on any corruption.
+decode_fn_artifact(raw: [int]) -> DecodedFnArtifact | #corruptArtifact {
+    min_len = PAR_K[#hdrBytes] + PAR_K[#trailerBytes];
+    if raw.len < min_len { #corruptArtifact } else {
+        payload_end = raw.len - PAR_K[#trailerBytes];
+        (exp_c1, exp_c2) = artifact_checksum_pair(raw, payload_end);
+        got_c1 = read_u32_le(raw, payload_end);
+        got_c2 = read_u32_le(raw, payload_end + PAR_K[#u32Bytes]);
+        magic = read_u32_le(raw, HDR_OFF[#magic]);
+        ver = read_u32_le(raw, HDR_OFF[#version]);
+        if got_c1 != exp_c1 || got_c2 != exp_c2 || magic != PAR_K[#magic] || ver != PAR_K[#version] {
+            #corruptArtifact
+        } else {
+            fn_idx = read_u32_le(raw, HDR_OFF[#fnIdx]);
+            code_len = read_u32_le(raw, HDR_OFF[#codeLen]);
+            rel_len = read_u32_le(raw, HDR_OFF[#relLen]);
+            callee_count = read_u32_le(raw, HDR_OFF[#callee]);
+            spill_slots = read_u32_le(raw, HDR_OFF[#spill]);
+            sub_rsp = read_u32_le(raw, HDR_OFF[#subRsp]);
+            flags = read_u32_le(raw, HDR_OFF[#flags]);
+            host_features = read_i64_le(raw, HDR_OFF[#features]);
+            exp_len = min_len + code_len + rel_len * PAR_K[#relocEntryBytes];
+            if flags > 1 || exp_len != raw.len { #corruptArtifact } else {
+                (code, code_ok) = decode_code_bytes_checked(raw, PAR_K[#hdrBytes], code_len);
+                if !code_ok { #corruptArtifact } else {
+                    r0 = PAR_K[#hdrBytes] + code_len;
+                    r_stride = rel_len * PAR_K[#u64Bytes];
+                    r_offs = read_i64_array(raw, r0, rel_len);
+                    r_kinds = read_i64_array(raw, r0 + r_stride, rel_len);
+                    r_syms = read_i64_array(raw, r0 + r_stride * 2, rel_len);
+                    r_adds = read_i64_array(raw, r0 + r_stride * 3, rel_len);
+                    unit = UnitImage(
+                        code:,
+                        reloc_offs: r_offs,
+                        reloc_kinds: r_kinds,
+                        reloc_syms: r_syms,
+                        reloc_addends: r_adds,
+                        callee_count:,
+                        spill_slots:,
+                        sub_rsp:,
+                        cryptosafe: flags == 1,
+                        host_features:,
+                    );
+                    DecodedFnArtifact(fn_idx:, unit:)
+                }
+            }
+        }
+    }
+}

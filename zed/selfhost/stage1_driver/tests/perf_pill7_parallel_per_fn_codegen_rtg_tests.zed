@@ -1,0 +1,402 @@
+//! Strict Red-Then-Green verification tests (`PortCaps = []`) for `w78b_pill_7_parallel_per_fn_codegen_pool`
+//! (`s1_par_codegen.zed` + `s1_par_codegen_worker.zed`).
+//!
+//! Proves:
+//! 1. Exact bit-for-bit determinism of compiled `[UnitImage]` and emitted ELF64 `.o` bytes across
+//!    `jobs = 1, 2, 4, 8, 16` (and single-thread fallback when `jobs <= 1` or `fns.len < 4`).
+//! 2. LPT bin-packing balance `< 1.15x` optimal (`< 11500` bps) on skewed workloads + exact CSR coverage.
+//! 3. `par_map_ordered_lpt` order-preserving determinism across `jobs = 1, 2, 4, 8`.
+//! 4. `encode_fn_artifact` / `decode_fn_artifact` round-trip + fail-closed corrupted-checksum, magic,
+//!    version, truncation, trailing-byte, and duplicate-index negative controls.
+//! 5. `compile_missed_units_parallel` O(1) cache-hit skip + LPT miss compilation + deterministic error order.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+import ir.{IR, IrFunc, TY_I64};
+import lower.{UnitImage};
+import stage1_driver.ir_build.{irb_close_block, irb_const_i64, irb_emit, irb_finish, irb_new, irb_param};
+import stage1_driver.s1_par_codegen.{
+    CompileFnOut,
+    compile_ir_funcs_parallel,
+    compile_missed_units_parallel,
+    compile_shards_to_artifacts,
+    compile_verified_units_parallel,
+    par_balance_ratio_bps,
+    par_clamp_jobs,
+    par_decode_fn_artifact,
+    par_effective_jobs,
+    par_encode_fn_artifact,
+    par_map_ordered_lpt,
+    par_plan_ir_funcs,
+    par_resolve_jobs,
+    reassemble_fn_artifacts,
+};
+import stage1_driver.s1_par_codegen_worker.{LptShardPlan, lpt_balance_ratio_bps, lpt_plan_weights};
+import stage1_driver.types.{FnSig, err_backend};
+
+/// Test constants for register budget, balance threshold, and failure bitmasks.
+local TEST_K = { #raCallee -> 5, #raCaller -> 4, #raXmm -> 13, #maxBps115 -> 11500, #u8Mask -> 255 };
+
+/// Builds a valid Low-ZIR `IrFunc` with [n_adds] chained additions returning a deterministic scalar.
+local mk_synth_ir_fn(seed: int, n_adds: int) -> IrFunc {
+    (b0, vp) = irb_param(irb_new(false), 0, 0);
+    (b0b, c0) = irb_const_i64(b0, seed + 17);
+    (b1, v0) = irb_emit(b0b, IR[#add], TY_I64, vp, c0, 0, 0, 0);
+    (b2, step) = irb_const_i64(b1, seed mod 7 + 1);
+    st = loop k {
+        initial .b = b2;
+        initial .acc = v0;
+        while k < n_adds;
+        (bn, vn) = irb_emit(b, IR[#add], TY_I64, acc, step, 0, 0, 0);
+        b' = bn;
+        acc' = vn;
+    };
+    (b3, _) = irb_emit(st.b, IR[#ret], TY_I64, st.acc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b3))
+}
+
+/// Builds a minimal `FnSig` matching synthetic test function [idx].
+local mk_synth_sig(idx: int) -> FnSig {
+    nm = "par_fn_" ++ Utf8String(idx);
+    FnSig(
+        sym_idx: idx,
+        unit_idx: 0,
+        name: nm,
+        export_name: nm,
+        decl_id: idx,
+        param_names: ["x"],
+        param_types: [#int],
+        param_secret: [0],
+        ret_type: #int,
+        arity: 1,
+        is_local: false,
+        is_cryptosafe: false,
+        init_sec_gpr: 0,
+        init_sec_xmm: 0,
+        is_foreign: false,
+        foreign_c_name: "",
+        foreign_ret_i32: false,
+        is_method: false,
+    )
+}
+
+/// Returns `true` iff two integer arrays have identical length and elements.
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        if gi(a, i, -1) != gi(b, i, -2) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Returns `true` iff two `UnitImage` values match across every field.
+local unit_eq(a: UnitImage, b: UnitImage) -> bool = ints_eq(a.code, b.code)
+    && ints_eq(a.reloc_offs, b.reloc_offs)
+    && ints_eq(a.reloc_kinds, b.reloc_kinds)
+    && ints_eq(a.reloc_syms, b.reloc_syms)
+    && ints_eq(a.reloc_addends, b.reloc_addends)
+    && a.callee_count == b.callee_count
+    && a.spill_slots == b.spill_slots
+    && a.sub_rsp == b.sub_rsp
+    && a.cryptosafe == b.cryptosafe
+    && a.host_features == b.host_features;
+
+/// Returns `true` iff two `[UnitImage]` arrays match element-for-element.
+local units_eq(a: [UnitImage], b: [UnitImage]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = match (a[i], b[i]) {
+            (#outOfBounds, _) -> false,
+            (_, #outOfBounds) -> false,
+            (ua, ub) -> unit_eq(ua, ub),
+        };
+    }.ok;
+
+/// Emits full ELF64 `.o` bytes from [units] and [names] for end-to-end bit-identity checks.
+local emit_test_elf(units: [UnitImage], names: [Utf8String]) -> [int] {
+    comp = compose_units(units);
+    inp = Elf64Input(
+        code: comp.code,
+        rodata: [],
+        fn_offs: comp.fn_offs,
+        fn_lens: comp.fn_lens,
+        fn_names: names,
+        ext_names: [],
+        ro_sym_names: [],
+        ro_sym_offs: [],
+        ro_sym_lens: [],
+        reloc_offs: comp.reloc_offs,
+        reloc_kinds: comp.reloc_kinds,
+        reloc_syms: comp.reloc_syms,
+        reloc_addends: comp.reloc_addends,
+    );
+    match elf64_emit_object(inp) { #elfError -> [], elf -> elf }
+}
+
+/// Builds a 12-function skewed IR workload with corresponding signatures and export names.
+local build_skewed_workload() -> ([FnSig], [IrFunc], [Utf8String]) {
+    sizes = [120, 4, 6, 110, 8, 95, 5, 90, 14, 10, 3, 45];
+    st = loop i {
+        initial .sigs: [FnSig] = [];
+        initial .irs: [IrFunc] = [];
+        initial .names: [Utf8String] = [];
+        while i < sizes.len;
+        sig = mk_synth_sig(i);
+        sigs' = sigs.push(sig);
+        irs' = irs.push(mk_synth_ir_fn(i * 13 + 3, gi(sizes, i, 4)));
+        names' = names.push(sig.export_name);
+    };
+    (st.sigs, st.irs, st.names)
+}
+
+/// Test 1: Proves exact bit-for-bit determinism of compiled `[UnitImage]` and ELF64 `.o` bytes across
+/// `jobs = 1, 2, 4, 8, 16` plus single-thread fallback on `< 4` functions.
+local test_bit_identical_across_jobs() -> bool {
+    (sigs, irs, names) = build_skewed_workload();
+    u1 = compile_verified_units_parallel(sigs, irs, 1, TEST_K[#raCallee], TEST_K[#raCaller], TEST_K[#raXmm]);
+    u2 = compile_verified_units_parallel(sigs, irs, 2, TEST_K[#raCallee], TEST_K[#raCaller], TEST_K[#raXmm]);
+    u4 = compile_verified_units_parallel(sigs, irs, 4, TEST_K[#raCallee], TEST_K[#raCaller], TEST_K[#raXmm]);
+    u8 = compile_verified_units_parallel(sigs, irs, 8, TEST_K[#raCallee], TEST_K[#raCaller], TEST_K[#raXmm]);
+    u16 = compile_verified_units_parallel(
+        sigs,
+        irs,
+        16,
+        TEST_K[#raCallee],
+        TEST_K[#raCaller],
+        TEST_K[#raXmm],
+    );
+    small_ok = par_effective_jobs(3, 8) == 1
+        && par_effective_jobs(12, 1) == 1
+        && par_effective_jobs(12, 4) == 4
+        && par_clamp_jobs(0) == 1
+        && par_clamp_jobs(999) == 64
+        && par_resolve_jobs("8", 2) == 8
+        && par_resolve_jobs("", 4) == 4
+        && par_resolve_jobs("bad", 6) == 6;
+    match (u1, u2, u4, u8, u16) {
+        (#err(_), _, _, _, _) -> false,
+        (_, #err(_), _, _, _) -> false,
+        (_, _, #err(_), _, _) -> false,
+        (_, _, _, #err(_), _) -> false,
+        (_, _, _, _, #err(_)) -> false,
+        (a1, a2, a4, a8, a16) -> {
+            e1 = emit_test_elf(a1, names);
+            e2 = emit_test_elf(a2, names);
+            e4 = emit_test_elf(a4, names);
+            e8 = emit_test_elf(a8, names);
+            e16 = emit_test_elf(a16, names);
+            small_ok
+                && e1.len > 256
+                && units_eq(a1, a2)
+                && units_eq(a1, a4)
+                && units_eq(a1, a8)
+                && units_eq(a1, a16)
+                && ints_eq(e1, e2)
+                && ints_eq(e1, e4)
+                && ints_eq(e1, e8)
+                && ints_eq(e1, e16)
+        },
+    }
+}
+
+/// Verifies CSR shard plan covers every index in `0..<n` exactly once with non-decreasing offsets.
+local verify_plan_partition(plan: LptShardPlan, n: int) -> bool {
+    offs_ok = plan.shard_offs.len == plan.jobs + 1
+        && gi(plan.shard_offs, 0, -1) == 0
+        && gi(plan.shard_offs, plan.jobs, -1) == n
+        && plan.shard_indices.len == n;
+    seen = loop i {
+        initial .m: Map(int, int) = Map();
+        initial .ok = offs_ok;
+        while i < n && ok;
+        idx = gi(plan.shard_indices, i, -1);
+        if idx < 0 || idx >= n || m.contains(idx) {
+            ok' = false;
+        } else {
+            m*.set(idx, 1);
+        };
+    };
+    seen.ok && seen.m.len == n
+}
+
+/// Test 2: Proves LPT bin-packing balances skewed workloads within `< 1.15x` optimal (`< 11500` bps) and
+/// `par_map_ordered_lpt` preserves exact input order across `jobs = 1, 2, 4, 8`.
+local test_lpt_balance_and_par_map() -> bool {
+    skew1 = [500, 10, 10, 480, 20, 470, 30, 460, 40, 25, 15, 10, 5, 5, 20];
+    p1 = lpt_plan_weights(skew1, 4);
+    b1 = lpt_balance_ratio_bps(p1);
+    skew2 = [500, 10, 10, 480, 20, 15, 300, 290, 250, 240, 50, 45, 30, 15, 10, 5];
+    p2 = lpt_plan_weights(skew2, 4);
+    b2 = lpt_balance_ratio_bps(p2);
+    (_, irs, _) = build_skewed_workload();
+    pir = par_plan_ir_funcs(irs, 4);
+    bir = par_balance_ratio_bps(pir);
+    m1 = par_map_ordered_lpt(skew2, 1, (idx: int) -> idx * 31 + gi(skew2, idx, 0));
+    m2 = par_map_ordered_lpt(skew2, 2, (idx: int) -> idx * 31 + gi(skew2, idx, 0));
+    m4 = par_map_ordered_lpt(skew2, 4, (idx: int) -> idx * 31 + gi(skew2, idx, 0));
+    m8 = par_map_ordered_lpt(skew2, 8, (idx: int) -> idx * 31 + gi(skew2, idx, 0));
+    verify_plan_partition(p1, skew1.len)
+        && verify_plan_partition(p2, skew2.len)
+        && verify_plan_partition(pir, irs.len)
+        && b1 < TEST_K[#maxBps115]
+        && b2 < TEST_K[#maxBps115]
+        && bir < TEST_K[#maxBps115]
+        && ints_eq(m1, m2)
+        && ints_eq(m1, m4)
+        && ints_eq(m1, m8)
+        && gi(m4, 0, -1) == 500
+        && gi(m4, 3, -1) == 3 * 31 + 480
+}
+
+/// Test 3: Proves artifact encode/decode round-trip and fail-closed rejection on corrupted checksum, bad
+/// magic, bad version, truncation, trailing bytes, and empty input.
+local test_artifact_codec_and_negatives() -> bool {
+    sample = UnitImage(
+        code: [0x55, 0x48, 0x89, 0xE5, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x5D, 0xC3],
+        reloc_offs: [4, 8],
+        reloc_kinds: [2, 4],
+        reloc_syms: [3, -1],
+        reloc_addends: [-4, 16],
+        callee_count: 2,
+        spill_slots: 3,
+        sub_rsp: 48,
+        cryptosafe: true,
+        host_features: 0x105,
+    );
+    blob = par_encode_fn_artifact(7, sample);
+    rt_ok = match par_decode_fn_artifact(blob) {
+        #corruptArtifact -> false,
+        dec -> dec.fn_idx == 7 && unit_eq(dec.unit, sample),
+    };
+    bad_payload = si(blob, 46, bitXor(gi(blob, 46, 0), 1));
+    bad_cksum = si(blob, blob.len - 1, bitXor(gi(blob, blob.len - 1, 0), 1));
+    bad_magic = si(blob, 0, bitXor(gi(blob, 0, 0), 1));
+    bad_ver = si(blob, 4, 99);
+    trunc = loop i {
+        initial .out: [int] = [];
+        while i < blob.len - 1;
+        out' = out.push(gi(blob, i, 0));
+    }.out;
+    extra = blob.push(0);
+    neg_ok = match par_decode_fn_artifact(bad_payload) { #corruptArtifact -> true, _ -> false }
+        && match par_decode_fn_artifact(bad_cksum) { #corruptArtifact -> true, _ -> false }
+        && match par_decode_fn_artifact(bad_magic) { #corruptArtifact -> true, _ -> false }
+        && match par_decode_fn_artifact(bad_ver) { #corruptArtifact -> true, _ -> false }
+        && match par_decode_fn_artifact(trunc) { #corruptArtifact -> true, _ -> false }
+        && match par_decode_fn_artifact(extra) { #corruptArtifact -> true, _ -> false }
+        && match par_decode_fn_artifact([]) { #corruptArtifact -> true, _ -> false };
+    rt_ok && neg_ok
+}
+
+/// Test 4: Proves out-of-order shard artifact reassembly, incremental cache-hit skipping, and deterministic
+/// smallest-index error propagation across `jobs = 1, 4, 8`.
+local test_shards_cache_and_err_determinism() -> bool {
+    (sigs, irs, _) = build_skewed_workload();
+    base_res = compile_verified_units_parallel(
+        sigs,
+        irs,
+        1,
+        TEST_K[#raCallee],
+        TEST_K[#raCaller],
+        TEST_K[#raXmm],
+    );
+    match base_res {
+        #err(_) -> false,
+        base_units -> {
+            cb = (irf: IrFunc, idx: int) -> match sigs[idx] {
+                #outOfBounds -> err_backend("oob"),
+                sig -> match compile_verified_units_parallel(
+                    [sig],
+                    [irf],
+                    1,
+                    TEST_K[#raCallee],
+                    TEST_K[#raCaller],
+                    TEST_K[#raXmm],
+                ) {
+                    #err(e) -> #err(e),
+                    us -> match us[0] { #outOfBounds -> err_backend("empty"), u -> u },
+                },
+            };
+            shards_ok = match compile_shards_to_artifacts(irs, 4, cb) {
+                #err(_) -> false,
+                blobs -> {
+                    rev = loop i {
+                        initial .out: [[int]] = [];
+                        while i < blobs.len;
+                        idx = blobs.len - 1 - i;
+                        match blobs[idx] {
+                            #outOfBounds -> {},
+                            b -> {
+                                out' = out.push(b);
+                            },
+                        };
+                    }.out;
+                    ok_reasm = match reassemble_fn_artifacts(rev, irs.len) {
+                        #err(_) -> false,
+                        reasm -> units_eq(base_units, reasm),
+                    };
+                    corrupt_b0 = match rev[0] {
+                        #outOfBounds -> [],
+                        b -> si(b, b.len - 2, bitXor(gi(b, b.len - 2, 0), 1)),
+                    };
+                    bad_rev = if rev.len > 0 { rev.set(0, corrupt_b0) } else { rev };
+                    reject_bad = match reassemble_fn_artifacts(bad_rev, irs.len) {
+                        #err(_) -> true,
+                        _ -> false,
+                    };
+                    ok_reasm && reject_bad
+                },
+            };
+            cached = loop i {
+                initial .cs: [UnitImage | #miss] = [];
+                while i < base_units.len;
+                if i mod 2 == 0 {
+                    match base_units[i] {
+                        #outOfBounds -> {},
+                        u -> {
+                            cs' = cs.push(u);
+                        },
+                    };
+                } else {
+                    cs' = cs.push(#miss);
+                };
+            }.cs;
+            incr_ok = match (
+                compile_missed_units_parallel(irs, cached, 1, cb),
+                compile_missed_units_parallel(irs, cached, 4, cb),
+                compile_missed_units_parallel(irs, cached, 8, cb),
+            ) {
+                (#err(_), _, _) -> false,
+                (_, #err(_), _) -> false,
+                (_, _, #err(_)) -> false,
+                (c1, c4, c8) -> units_eq(base_units, c1)
+                    && units_eq(base_units, c4)
+                    && units_eq(base_units, c8),
+            };
+            err_cb = (_irf: IrFunc, idx: int) -> if idx == 2 || idx == 7 {
+                err_backend("boom_" ++ Utf8String(idx))
+            } else { match base_units[idx] { #outOfBounds -> err_backend("oob"), u -> u } };
+            err_det = match (
+                compile_ir_funcs_parallel(irs, 1, err_cb),
+                compile_ir_funcs_parallel(irs, 4, err_cb),
+                compile_ir_funcs_parallel(irs, 8, err_cb),
+            ) {
+                (#err(e1), #err(e4), #err(e8)) -> e1.msg == "boom_2"
+                    && e4.msg == "boom_2"
+                    && e8.msg == "boom_2",
+                _ -> false,
+            };
+            shards_ok && incr_ok && err_det
+        },
+    }
+}
+
+/// Entry point returning `0` iff every positive & negative parallel-codegen test passes cleanly.
+main() -> int = (if test_bit_identical_across_jobs() then 0 else 1)
+    + (if test_lpt_balance_and_par_map() then 0 else 2)
+    + (if test_artifact_codec_and_negatives() then 0 else 4)
+    + (if test_shards_cache_and_err_determinism() then 0 else 8);
