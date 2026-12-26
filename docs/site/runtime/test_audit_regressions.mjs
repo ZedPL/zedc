@@ -30,6 +30,7 @@ import {
 } from './directives.js';
 import {
   extractSparklineNumbers,
+  isFailureAtom,
   isFailureUnionAtom,
   isOptionalAtom,
   renderOutputPanel,
@@ -830,6 +831,44 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(isFailureUnionAtom('#err("boom")', 'int | #err(Utf8String)'), true);
   assert.equal(isFailureUnionAtom('#invalid', 'int | #invalid'), true);
   assert.equal(isFailureUnionAtom('#teapot', 'int | #teapot'), true);
+
+  // W6 residual: `#empty` is a failure atom in the Zed compiler (`lower_display_s53.zed`),
+  // NOT a neutral option sentinel like `#none`.
+  assert.equal(isOptionalAtom('#empty'), false, 'W6: #empty must NOT be classified as a neutral optional atom');
+  assert.equal(isFailureAtom('#empty'), true, 'W6: #empty must be classified as a failure atom');
+  assert.equal(isFailureUnionAtom('#empty', 'int | #empty'), true, 'W6: #empty in int | #empty is a failure');
+  assert.equal(
+    isFailureUnionAtom('#empty', 'int | #empty | #outOfBounds'),
+    true,
+    'W6: #empty in int | #empty | #outOfBounds is a failure',
+  );
+  assert.ok(
+    renderSingleOutputWidget(badgeSpec, { surface: '#empty' }, '').includes('tone-warn'),
+    'W6: standalone #empty badge must render tone-warn',
+  );
+
+  renderOutputPanel(
+    panelHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#empty', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #empty | #outOfBounds', value: '#empty' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    panelHost.innerHTML.includes('tone-warn') && !panelHost.innerHTML.includes('tone-info'),
+    `W6: #empty in int | #empty | #outOfBounds must render tone-warn, got: ${panelHost.innerHTML}`,
+  );
+
+  // W6/W1 check-abort hygiene: app.js must pass `{ signal, terminateOnAbort: true }` to playground.check.
+  const appSource = await fs.readFile(path.join(siteRoot, 'app.js'), 'utf8');
+  assert.match(
+    appSource,
+    /playground\.check\s*\(\s*sourceCode\s*,\s*\{\s*signal\s*,\s*terminateOnAbort:\s*true\s*\}\s*\)/,
+    'W6: app.js must pass { signal, terminateOnAbort: true } to playground.check',
+  );
 
   renderOutputPanel(
     panelHost,

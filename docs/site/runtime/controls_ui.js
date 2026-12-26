@@ -171,9 +171,11 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
 }
 
 const POSITIVE_ATOMS = new Set(['#ok', '#pass', '#valid', '#ready', '#done', '#true', '#accepted', '#allowed']);
+// Neutral optional sentinels (NOT failure atoms). `#empty` is intentionally
+// excluded here: the Zed compiler treats `#empty` as a handled failure atom
+// (`lower_display_s53.zed:FAIL_ATOMS`), so `#empty` renders with `tone-warn`.
 const OPTIONAL_ATOMS = new Set([
   '#none',
-  '#empty',
   '#nil',
   '#null',
   '#nothing',

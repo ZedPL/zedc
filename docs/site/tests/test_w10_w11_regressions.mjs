@@ -636,9 +636,9 @@ const repoRoot = path.resolve(here, '../../..');
   assert.equal(isFailureUnionAtom('#none', 'int | #none | #outOfBounds'), false);
   assert.equal(isFailureUnionAtom(' #none ', '(int | #none)'), false);
   assert.equal(isFailureUnionAtom('#none', '(#none) | int'), false);
-  assert.equal(isFailureUnionAtom('#empty', 'int | #empty'), false);
-  assert.equal(isFailureUnionAtom('#empty', 'int | #empty | #outOfBounds'), false);
-  assert.equal(isFailureAtom('#empty'), false);
+  assert.equal(isFailureUnionAtom('#empty', 'int | #empty'), true);
+  assert.equal(isFailureUnionAtom('#empty', 'int | #empty | #outOfBounds'), true);
+  assert.equal(isFailureAtom('#empty'), true);
   assert.equal(isFailureUnionAtom('#ok', 'int | #ok'), false);
   assert.equal(isFailureUnionAtom('#ok', 'int | #ok | #rejected'), false);
 
@@ -691,8 +691,8 @@ const repoRoot = path.resolve(here, '../../..');
     [badgeSpec],
   );
   assert.ok(
-    badgeHost.innerHTML.includes('tone-info') && !badgeHost.innerHTML.includes('tone-warn'),
-    `W6: #empty in int | #empty | #outOfBounds must render tone-info, got: ${badgeHost.innerHTML}`,
+    badgeHost.innerHTML.includes('tone-warn') && !badgeHost.innerHTML.includes('tone-info'),
+    `W6: #empty in int | #empty | #outOfBounds must render tone-warn, got: ${badgeHost.innerHTML}`,
   );
   renderOutputPanel(
     badgeHost,
@@ -708,7 +708,7 @@ const repoRoot = path.resolve(here, '../../..');
     badgeHost.innerHTML.includes('tone-ok') && !badgeHost.innerHTML.includes('tone-warn'),
     `W6: #ok in int | #ok | #rejected must render tone-ok, got: ${badgeHost.innerHTML}`,
   );
-  console.log('PASS: W6 isFailureUnionAtom keeps #none/#empty neutral (tone-info), #ok positive (tone-ok), and marks genuine failure atoms (tone-warn)');
+  console.log('PASS: W6 isFailureUnionAtom keeps #none neutral (tone-info), #ok positive (tone-ok), and marks #empty & genuine failure atoms (tone-warn)');
 }
 
 console.log('W10_W11_REGRESSIONS_OK');
