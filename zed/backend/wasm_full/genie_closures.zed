@@ -1,0 +1,221 @@
+//! First-class lambda closure fat-pointer ABI and `funcref` `call_indirect` table lowering (`PortCaps = []`).
+//!
+//! Implements ZED-003: lowers first-class lambdas and `IR_CALL_INDIRECT` via Wasm `table funcref` + active
+//! `elem` section + `call_indirect`, passing the closure environment pointer (`env_ptr: i32`) cleanly as the
+//! first argument to every lifted lambda function.
+//!
+//! Closure fat-pointer linear-memory layout (`8 + 8 * n_captures` bytes):
+//! - `[clos_ptr + 0]` (`i32`): `table_idx` in `table 0 funcref`
+//! - `[clos_ptr + 4]` (`i32`): `env_ptr` (`0` for non-capturing, or pointer to capture slots `clos_ptr + 8`)
+//! - `[clos_ptr + 8 + 8*k]` (`i64`): captured free variable `k`
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_ALIGN, WASM_EXT, WASM_OP, WASM_VAL};
+import wasm_full.leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+import wasm_full.lower.{lower_one_zir_func_ex};
+import wasm_full.lower_helpers.{encode_zir_func_type_bytes};
+import wasm_full.lower_ir.{LowerErr, ZirFunc};
+import wasm_full.sections.{
+    emit_code_section,
+    emit_data_section,
+    emit_element_section,
+    emit_export_section,
+    emit_function_section,
+    emit_memory_section,
+    emit_table_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_type,
+    wasm_core_header,
+};
+
+/// Closure fat-pointer field offsets in linear memory.
+CLOSURE_ABI = { #tableIdxOff -> 0, #envPtrOff -> 4, #capturesOff -> 8, #headerBytes -> 8 };
+
+/// Descriptor for one lifted first-class lambda placed in the Wasm `funcref` table.
+///
+/// Its Wasm signature is `(env_ptr: i32, param_types...) -> ret_type`.
+struct ClosureLambdaSpec {
+    name: Utf8String,
+    param_types: [int],
+    ret_type: int,
+    local_types: [int],
+    ops: [int],
+    arg0: [int],
+    arg1: [int],
+}
+
+/// Emits instructions initializing a closure fat-pointer at local [clos_loc] with [table_idx] and [env_loc].
+///
+/// Writes `i32.store offset=0 (clos_loc, table_idx)` and `i32.store offset=4 (clos_loc, env_loc)`.
+emit_closure_init_seq(buf: [int], clos_loc: int[0..], table_idx: int[0..], env_loc: int[0..]) -> [int] {
+    lg = WASM_OP[#localGet];
+    st32 = WASM_OP[#i32Store];
+    a4 = WASM_ALIGN[#a4];
+    b0 = push_sleb_unchecked(push_uleb_unchecked(buf.push(lg), clos_loc).push(WASM_OP[#i32Const]), table_idx);
+    b1 = b0.push(st32).push(a4).push(CLOSURE_ABI[#tableIdxOff]);
+    b2 = push_uleb_unchecked(push_uleb_unchecked(b1.push(lg), clos_loc).push(lg), env_loc);
+    b2.push(st32).push(a4).push(CLOSURE_ABI[#envPtrOff])
+}
+
+/// Emits a `call_indirect` sequence invoking closure fat-pointer at local [clos_loc] with argument locals
+/// [arg_locs] and Wasm function-type index [sig_type_idx] on `table 0`.
+///
+/// Passes `env_ptr = i32.load offset=4 (clos_loc)` as argument 0, pushes each `local.get arg_locs[k]`, loads
+/// `table_idx = i32.load offset=0 (clos_loc)`, and emits `call_indirect (type sig_type_idx) (table 0)`.
+emit_closure_call_indirect_seq(
+    buf: [int],
+    clos_loc: int[0..],
+    arg_locs: [int],
+    sig_type_idx: int[0..],
+) -> [int] {
+    lg = WASM_OP[#localGet];
+    ld32 = WASM_OP[#i32Load];
+    a4 = WASM_ALIGN[#a4];
+    b0 = push_uleb_unchecked(buf.push(lg), clos_loc).push(ld32).push(a4).push(CLOSURE_ABI[#envPtrOff]);
+    b1 = loop k {
+        initial .out = b0;
+        while k < arg_locs.len;
+        out' = push_uleb_unchecked(out.push(lg), get_byte(arg_locs, k, 0));
+    }.out;
+    b2 = push_uleb_unchecked(b1.push(lg), clos_loc).push(ld32).push(a4).push(CLOSURE_ABI[#tableIdxOff]);
+    push_uleb_unchecked(b2.push(WASM_OP[#callIndirect]), sig_type_idx).push(0)
+}
+
+/// Converts a [ClosureLambdaSpec] into a `ZirFunc` with leading `env_ptr: i32` parameter.
+local lambda_to_zir_func(sp: ClosureLambdaSpec) -> ZirFunc {
+    ps = append_bytes([WASM_VAL[#i32]], sp.param_types);
+    ZirFunc(
+        export_name: sp.name,
+        param_types: ps,
+        ret_type: sp.ret_type,
+        local_types: sp.local_types,
+        ops: sp.ops,
+        arg0: sp.arg0,
+        arg1: sp.arg1,
+    )
+}
+
+/// Emits a complete, validated Wasm32 module containing [lambdas] registered in `table 0 funcref` via an
+/// active `elem` section, plus [extra_funcs] (e.g. callers invoking lambdas via `call_indirect`).
+///
+/// Lambda `i` occupies function index `i` and table slot `i` (`0 ..< lambdas.len`).
+emit_closure_table_module(
+    lambdas: [ClosureLambdaSpec],
+    extra_funcs: [ZirFunc],
+    mem_pages: int[0..],
+    data_bytes: [int],
+) -> [int] | LowerErr {
+    nl = lambdas.len;
+    if nl == 0 { #wasmInvalidZirOp } else {
+        all_fns = loop i {
+            initial .out: [ZirFunc] = [];
+            while i < nl;
+            out' = out.push(lambda_to_zir_func(lambdas[i]));
+        }.out;
+        funcs = loop i {
+            initial .out = all_fns;
+            while i < extra_funcs.len;
+            out' = out.push(extra_funcs[i]);
+        }.out;
+        nf = funcs.len;
+        need_mem = mem_pages > 0 || data_bytes.len > 0;
+        ty_bytes = loop i {
+            initial .out: [int] = [];
+            while i < nf;
+            out' = append_bytes(out, encode_zir_func_type_bytes(funcs[i]));
+        }.out;
+        sec_ty = emit_type_section(nf, ty_bytes);
+        sec_fn = emit_function_section(for i in 0..<nf { i });
+        sec_tb = emit_table_section(nl, nl);
+        sec_me = if need_mem then emit_memory_section(if mem_pages > 0 then mem_pages else 1, 16) else [];
+        exp_st = loop i {
+            initial .out = if need_mem then encode_export_entry("memory", WASM_EXT[#mem], 0) else [];
+            initial .cnt: int[0..] = if need_mem then 1 else 0;
+            while i < nf;
+            nm = funcs[i].export_name;
+            if nm.byte_len > 0 {
+                out' = append_bytes(out, encode_export_entry(nm, WASM_EXT[#func], i));
+                cnt' = cnt + 1;
+            };
+        };
+        sec_ex = emit_export_section(exp_st.cnt, exp_st.out);
+        sec_el = emit_element_section(0, for i in 0..<nl { i });
+        cd_st = loop i {
+            initial .out: [int] = [];
+            initial .err: #ok | LowerErr = #ok;
+            while i < nf && err == #ok;
+            match lower_one_zir_func_ex(funcs[i], [], false, need_mem, false, -1, -1, nf, 0) {
+                (e is LowerErr) -> {
+                    err' = e;
+                },
+                body -> {
+                    out' = append_bytes(out, body);
+                },
+            };
+        };
+        match cd_st.err {
+            #ok -> {
+                sec_cd = emit_code_section(nf, cd_st.out);
+                sec_da = emit_data_section(0, data_bytes);
+                b0 = append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_tb);
+                b1 = append_bytes(append_bytes(append_bytes(b0, sec_me), sec_ex), sec_el);
+                append_bytes(append_bytes(b1, sec_cd), sec_da)
+            },
+            e -> e,
+        }
+    }
+}
+
+/// Emits a self-contained closure `call_indirect` demo module with two capturing lambdas (`add_k` and
+/// `mul_k`, each reading an `i64` capture from `[env_ptr + 0]`) and exported `apply_closure(clos, x) -> i64`
+/// plus `make_and_call(table_idx, cap, x) -> i64`.
+emit_closure_fat_ptr_demo_module() -> [int] {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    lg = WASM_OP[#localGet];
+    ls = WASM_OP[#localSet];
+    ld64 = WASM_OP[#i64Load];
+    st64 = WASM_OP[#i64Store];
+    a8 = WASM_ALIGN[#a8];
+    // Type 0: (i32, i64) -> i64 (lifted lambda & apply_closure) Type 1: (i32, i64, i64) -> i64
+    // (make_and_call)
+    tys = append_bytes(encode_func_type([i32, i64], [i64]), encode_func_type([i32, i64, i64], [i64]));
+    // fn 0: add_k(env_ptr, x) = i64.load(env_ptr) + x
+    b0 = encode_code_body([0, lg, 0, ld64, a8, 0, lg, 1, WASM_OP[#i64Add], WASM_OP[#end]]);
+    // fn 1: mul_k(env_ptr, x) = i64.load(env_ptr) * x
+    b1 = encode_code_body([0, lg, 0, ld64, a8, 0, lg, 1, WASM_OP[#i64Mul], WASM_OP[#end]]);
+    // fn 2: apply_closure(clos_ptr, x) -> call_indirect type 0
+    b2 = encode_code_body(
+        append_bytes([0], emit_closure_call_indirect_seq([], 0, [1], 0)).push(WASM_OP[#end]),
+    );
+    // fn 3: make_and_call(tidx: i32, cap: i64, x: i64) -> builds closure at addr 64, env at 72, calls fn 2
+    mc0 = push_sleb_unchecked([1, 2, i32].push(WASM_OP[#i32Const]), 64).push(ls).push(3);
+    mc1 = push_sleb_unchecked(mc0.push(WASM_OP[#i32Const]), 72).push(ls).push(4);
+    mc2 = mc1.push(lg).push(4).push(lg).push(1).push(st64).push(a8).push(0);
+    mc3 = mc2.push(lg).push(3).push(lg).push(0).push(WASM_OP[#i32Store]).push(WASM_ALIGN[#a4]).push(0);
+    mc4 = mc3.push(lg).push(3).push(lg).push(4).push(WASM_OP[#i32Store]).push(WASM_ALIGN[#a4]).push(4);
+    mc5 = mc4.push(lg).push(3).push(lg).push(2).push(WASM_OP[#call]).push(2).push(WASM_OP[#end]);
+    b3 = encode_code_body(mc5);
+    exps = append_bytes(
+        append_bytes(
+            encode_export_entry("memory", WASM_EXT[#mem], 0),
+            encode_export_entry("apply_closure", WASM_EXT[#func], 2),
+        ),
+        encode_export_entry("make_and_call", WASM_EXT[#func], 3),
+    );
+    m0 = append_bytes(
+        append_bytes(
+            append_bytes(wasm_core_header(), emit_type_section(2, tys)),
+            emit_function_section([0, 0, 0, 1]),
+        ),
+        emit_table_section(2, 2),
+    );
+    m1 = append_bytes(
+        append_bytes(append_bytes(m0, emit_memory_section(1, 2)), emit_export_section(3, exps)),
+        emit_element_section(0, [0, 1]),
+    );
+    append_bytes(m1, emit_code_section(4, append_bytes(append_bytes(b0, b1), append_bytes(b2, b3))))
+}

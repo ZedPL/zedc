@@ -1,0 +1,245 @@
+//! Multi-export (`@export("wasm")` / `@export("c")`), linear-memory `zed_alloc`/`zed_dealloc`, and standalone
+//! `zed.read` import emitter for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Implements ZED-002: emits multiple `@export("wasm", name: ...)` and `@export("c", name: ...)` functions
+//! alongside `"memory"` and `"main"`, linear-memory `"zed_alloc"`/`"zed_dealloc"` exports backed by a mutable
+//! `$__heap_ptr` global with `memory.grow`, and optional standalone
+//! `(import "zed" "read" (func $read (param i32 i32) (result i32)))`.
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_EXT, WASM_LIMITS, WASM_OP, WASM_VAL};
+import wasm_full.genie_ops.{emit_zed_alloc_body, emit_zed_dealloc_body};
+import wasm_full.leb128.{append_bytes};
+import wasm_full.lower.{lower_one_zir_func_ex};
+import wasm_full.lower_helpers.{encode_zir_func_type_bytes, has_call_indirect};
+import wasm_full.lower_ir.{LowerErr, ZirFunc, ZirModule};
+import wasm_full.lower_validate.{validate_zir_module_strict};
+import wasm_full.sections.{
+    emit_code_section,
+    emit_data_section,
+    emit_element_section,
+    emit_export_section,
+    emit_function_section,
+    emit_global_section,
+    emit_import_section,
+    emit_memory_section,
+    emit_table_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_import,
+    encode_func_type,
+    encode_i32_global,
+    wasm_core_header,
+};
+
+/// Export calling convention selector for `@export("wasm", ...)` and `@export("c", ...)`.
+type WasmExportAbi = #wasm | #c | #internal;
+
+/// Explicit export binding for one function in a `ZirModule`.
+///
+/// ## Fields
+/// - [func_idx]: Zero-based index into `ZirModule.funcs`.
+/// - [abi]: Calling convention (`#wasm` or `#c`).
+/// - [export_name]: Exported UTF-8 WebAssembly name.
+struct WasmExportSpec { func_idx: int, abi: WasmExportAbi, export_name: Utf8String }
+
+/// Standalone / multi-export emission options for ZED-002.
+///
+/// ## Fields
+/// - [exports]: Explicit `@export("wasm")` / `@export("c")` entries emitted alongside `ZirFunc.export_name`.
+/// - [emit_alloc_dealloc]: `true` to emit linear-memory `"zed_alloc"` and `"zed_dealloc"` exports.
+/// - [import_zed_read]: `true` to import `(import "zed" "read" (func (param i32 i32) (result i32)))`.
+struct StandaloneModuleOpts { exports: [WasmExportSpec], emit_alloc_dealloc: bool, import_zed_read: bool }
+
+/// Linear-memory bump-allocator heap base for `zed_alloc` / `zed_dealloc`.
+local ALLOC_HEAP_BASE = 4096;
+
+/// Returns `true` iff [name] is already present in [seen].
+local has_export_name(seen: [Utf8String], name: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < seen.len && !hit;
+    hit' = seen[i] == name;
+}.hit;
+
+/// Computes aligned initial `$__heap_ptr` past static `.rodata` (at least `4096`).
+local initial_heap_ptr(data_len: int) -> int {
+    raw = data_len + 256;
+    aligned = (raw + 15) div 16 * 16;
+    if aligned < ALLOC_HEAP_BASE then ALLOC_HEAP_BASE else aligned
+}
+
+/// Builds the Export section for multi-export `@export("wasm")` / `@export("c")` functions, `"memory"`, and
+/// optional `"zed_alloc"`/`"zed_dealloc"`, failing closed on invalid indices or duplicate names.
+local build_multi_exports(
+    funcs: [ZirFunc],
+    specs: [WasmExportSpec],
+    need_mem: bool,
+    emit_alloc: bool,
+    fn_off: int[0..],
+    alloc_fn: int[0..],
+) -> [int] | LowerErr {
+    st0 = loop i {
+        initial .out = if need_mem then encode_export_entry("memory", WASM_EXT[#mem], 0) else [];
+        initial .cnt: int[0..] = if need_mem then 1 else 0;
+        initial .seen: [Utf8String] = if need_mem then ["memory"] else [];
+        initial .ok = true;
+        while i < funcs.len && ok;
+        nm = funcs[i].export_name;
+        if nm.byte_len > 0 {
+            if has_export_name(seen, nm) {
+                ok' = false;
+            } else {
+                out' = append_bytes(out, encode_export_entry(nm, WASM_EXT[#func], fn_off + i));
+                cnt' = cnt + 1;
+                seen' = seen.push(nm);
+            };
+        };
+    };
+    st1 = loop i {
+        initial .out = st0.out;
+        initial .cnt: int[0..] = st0.cnt;
+        initial .seen = st0.seen;
+        initial .ok = st0.ok;
+        while i < specs.len && ok;
+        sp = specs[i];
+        if sp.func_idx < 0 || sp.func_idx >= funcs.len || sp.export_name.byte_len == 0 {
+            ok' = false;
+        } else if sp.abi != #internal {
+            if has_export_name(seen, sp.export_name) {
+                ok' = false;
+            } else {
+                out' = append_bytes(
+                    out,
+                    encode_export_entry(sp.export_name, WASM_EXT[#func], fn_off + sp.func_idx),
+                );
+                cnt' = cnt + 1;
+                seen' = seen.push(sp.export_name);
+            };
+        };
+    };
+    if !st1.ok { #wasmInvalidZirOp } else if emit_alloc {
+        if has_export_name(st1.seen, "zed_alloc") || has_export_name(st1.seen, "zed_dealloc") {
+            #wasmInvalidZirOp
+        } else {
+            e1 = append_bytes(st1.out, encode_export_entry("zed_alloc", WASM_EXT[#func], alloc_fn));
+            e2 = append_bytes(e1, encode_export_entry("zed_dealloc", WASM_EXT[#func], alloc_fn + 1));
+            emit_export_section(st1.cnt + 2, e2)
+        }
+    } else { emit_export_section(st1.cnt, st1.out) }
+}
+
+/// Lowers all functions in [m] into concatenated Code-section bodies with [fn_off].
+local lower_multi_bodies(m: ZirModule, need_mem: bool, fn_off: int[0..]) -> [int] | LowerErr {
+    nf = m.funcs.len;
+    st = loop i {
+        initial .out: [int] = [];
+        initial .err: #ok | LowerErr = #ok;
+        while i < nf && err == #ok;
+        match lower_one_zir_func_ex(
+            m.funcs[i],
+            m.br_tables,
+            m.use_gc,
+            need_mem,
+            m.is_cryptosafe,
+            -1,
+            -1,
+            nf,
+            fn_off,
+        ) {
+            (e is LowerErr) -> {
+                err' = e;
+            },
+            body -> {
+                out' = append_bytes(out, body);
+            },
+        };
+    };
+    match st.err { #ok -> st.out, e -> e }
+}
+
+/// Emits a validated standalone/multi-export Wasm32 binary for [m] with [opts] (ZED-002).
+///
+/// Supports multiple `@export("wasm", name: ...)` and `@export("c", name: ...)` functions alongside
+/// `"memory"` and `"main"`, linear-memory `"zed_alloc"`/`"zed_dealloc"` exports, and optional standalone
+/// `(import "zed" "read" (func (param i32 i32) (result i32)))`.
+emit_multi_export_wasm_module(m: ZirModule, opts: StandaloneModuleOpts) -> [int] | LowerErr {
+    nf = m.funcs.len;
+    if nf == 0 || m.use_gc { #wasmInvalidZirOp } else {
+        i32 = WASM_VAL[#i32];
+        need_mem = m.mem_pages > 0 || m.data_bytes.len > 0 || opts.emit_alloc_dealloc || opts.import_zed_read;
+        fn_off: int[0..] = if opts.import_zed_read then 1 else 0;
+        ty_user = loop i {
+            initial .out: [int] = [];
+            while i < nf;
+            out' = append_bytes(out, encode_zir_func_type_bytes(m.funcs[i]));
+        }.out;
+        ty_rd = if opts.import_zed_read then encode_func_type([i32, i32], [i32]) else [];
+        ty_al = if opts.emit_alloc_dealloc then append_bytes(
+            encode_func_type([i32], [i32]),
+            encode_func_type([i32, i32], []),
+        ) else [];
+        rd_ty_idx: int[0..] = nf;
+        al_ty_idx: int[0..] = nf + (if opts.import_zed_read then 1 else 0);
+        ty_cnt: int[0..] = nf
+            + (if opts.import_zed_read then 1 else 0)
+            + (if opts.emit_alloc_dealloc then 2 else 0);
+        sec_ty = emit_type_section(ty_cnt, append_bytes(append_bytes(ty_user, ty_rd), ty_al));
+        sec_imp = if opts.import_zed_read {
+            emit_import_section(1, encode_func_import("zed", "read", rd_ty_idx))
+        } else { [] };
+        fn_tys0 = for i in 0..<nf { i };
+        fn_tys = if opts.emit_alloc_dealloc then fn_tys0.push(al_ty_idx).push(al_ty_idx + 1) else fn_tys0;
+        sec_fn = emit_function_section(fn_tys);
+        has_ind = has_call_indirect(m.funcs);
+        sec_tb = if has_ind then emit_table_section(nf, nf) else [];
+        sec_el = if has_ind then emit_element_section(0, for i in 0..<nf { fn_off + i }) else [];
+        min_pg = if m.mem_pages > 0 then m.mem_pages else 1;
+        max_pg = if min_pg
+            > WASM_LIMITS[#defaultMaxMemPages] then min_pg else WASM_LIMITS[#defaultMaxMemPages];
+        sec_me = if need_mem then emit_memory_section(min_pg, max_pg) else [];
+        sec_gl = if opts.emit_alloc_dealloc {
+            emit_global_section(1, encode_i32_global(true, initial_heap_ptr(m.data_bytes.len)))
+        } else { [] };
+        match build_multi_exports(
+            m.funcs,
+            opts.exports,
+            need_mem,
+            opts.emit_alloc_dealloc,
+            fn_off,
+            fn_off + nf,
+        ) {
+            (e is LowerErr) -> e,
+            sec_ex -> match lower_multi_bodies(m, need_mem, fn_off) {
+                (e is LowerErr) -> e,
+                user_cd -> match validate_zir_module_strict(m) {
+                    #ok -> {
+                        all_cd = if opts.emit_alloc_dealloc {
+                            append_bytes(
+                                append_bytes(user_cd, emit_zed_alloc_body(0)),
+                                emit_zed_dealloc_body(0),
+                            )
+                        } else { user_cd };
+                        cd_cnt: int[0..] = nf + (if opts.emit_alloc_dealloc then 2 else 0);
+                        sec_cd = emit_code_section(cd_cnt, all_cd);
+                        sec_da = emit_data_section(0, m.data_bytes);
+                        b0 = append_bytes(
+                            append_bytes(
+                                append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_imp),
+                                sec_fn,
+                            ),
+                            sec_tb,
+                        );
+                        b1 = append_bytes(
+                            append_bytes(append_bytes(append_bytes(b0, sec_me), sec_gl), sec_ex),
+                            sec_el,
+                        );
+                        append_bytes(append_bytes(b1, sec_cd), sec_da)
+                    },
+                    e -> e,
+                },
+            },
+        }
+    }
+}
