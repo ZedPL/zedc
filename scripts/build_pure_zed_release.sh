@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Zero-Rust pure-Zed release build, hermetic Stage 2 -> Stage 3 -> Stage 4 fixpoint
-# verification, single-binary multicall staging (`zedc` + `zedi`/`zedsh` links),
+# verification, single-binary multicall staging (`zedc` + `zedi`/`zedsh` links plus
+# self-contained `lib/zed/rt_shim.o` & `share/zed/rt_shim.c` runtime shim bundle),
 # full pure-Zed test runner (native + riscv64 QEMU), and WASI builder.
 #
 # Usage:
@@ -720,6 +721,23 @@ install_multicall_links() {
   fi
 }
 
+stage_runtime_shim_bundle() {
+  local stage_dir="$1"
+  local rt_obj="$2"
+  local target_id="$3"
+  [ -s "$rt_obj" ] || die "missing precompiled target runtime shim object: ${rt_obj}"
+  [ -s "$RT_SHIM" ] || die "missing runtime shim C fallback source: ${RT_SHIM}"
+  mkdir -p "$stage_dir/lib/zed" "$stage_dir/share/zed"
+  cp "$rt_obj" "$stage_dir/lib/zed/rt_shim.o"
+  cp "$RT_SHIM" "$stage_dir/share/zed/rt_shim.c"
+  if ! is_windows_target "$target_id"; then
+    chmod 0644 "$stage_dir/lib/zed/rt_shim.o" "$stage_dir/share/zed/rt_shim.c"
+  fi
+  [ -s "$stage_dir/lib/zed/rt_shim.o" ] || die "failed to stage lib/zed/rt_shim.o in ${stage_dir}"
+  [ -s "$stage_dir/share/zed/rt_shim.c" ] || die "failed to stage share/zed/rt_shim.c in ${stage_dir}"
+  echo "==> Staged self-contained runtime shim bundle (${target_id}): lib/zed/rt_shim.o + share/zed/rt_shim.c" >&2
+}
+
 cleanup_wasi_stage() {
   local d="${1:-}"
   if [ -n "$d" ] && [ "$d" != "/" ] && [ -d "$d" ]; then
@@ -848,6 +866,7 @@ cmd_build_native() {
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
   install_multicall_links "$stage_dir/bin" "$target_id"
+  stage_runtime_shim_bundle "$stage_dir" "$rt_obj" "$target_id"
   local staged_archive_ver
   staged_archive_ver="$(infer_expected_ver_from_bin_dir "$stage_dir/bin")"
   if [ -n "$staged_archive_ver" ] && [ "$staged_archive_ver" != "$expected_ver" ]; then
@@ -861,7 +880,7 @@ cmd_build_native() {
   fi
   cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$stage_dir/"
   cp "$stage_dir/bin/zedc${ext}" "$out_dir/${artifact_name}"
-  ls -lh "$stage_dir/bin/"
+  ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/" "$stage_dir/share/zed/"
 }
 
 # Q1 curated release smoke suite selection (single source of truth shared by
