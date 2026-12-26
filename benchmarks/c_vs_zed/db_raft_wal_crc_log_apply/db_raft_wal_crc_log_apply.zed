@@ -1,0 +1,721 @@
+//! Deterministic 5-Node Raft Replicated Key-Value State Machine with CRC32C WAL Framing, Log-Index
+//! Replication, and Snapshot Compaction (`PortCaps = []`).
+//!
+//! Self-contained flat-arena Raft engine: Castagnoli CRC32C (0x82F63B78) 256-entry lookup table over 32-byte
+//! chained WAL frames, leader election with RequestVote log up-to-date checks, AppendEntries log-index
+//! replication with conflict backtracking and suffix truncation, majority commit-index advancement, 256-key
+//! KV state-machine application (PUT/ADD/CAS/DEL), snapshot compaction with CRC32C verification,
+//! InstallSnapshot RPCs for lagging followers, and crash + torn-tail WAL replay recovery.
+
+PortCaps = [];
+
+local N_NODES: int = 5;
+
+local QUORUM: int = 3;
+
+local KV_SIZE: int = 256;
+
+local LOG_CAP: int = 512;
+
+local SNAP_THRESHOLD: int = 48;
+
+local MAX_BATCH: int = 8;
+
+local NODE_STRIDE: int = 24;
+
+local WAL_WORDS: int = 8;
+
+local TICKS_PER_ROUND: int = 360;
+
+local ACTIVE_TICKS: int = 310;
+
+local BASE_ROUNDS: int = 288;
+
+local OP_PUT: int = 1;
+
+local OP_ADD: int = 2;
+
+local OP_CAS: int = 3;
+
+local ROLE_FOLLOWER: int = 0;
+
+local ROLE_CANDIDATE: int = 1;
+
+local ROLE_LEADER: int = 2;
+
+local ST_LEN: int = 16;
+
+local WAL_MAGIC: int = 1380009556;
+
+local CRC32C_POLY: int = 2197175160;
+
+local U32_MASK: int = 4294967295;
+
+local I31_MASK: int = 2147483647;
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Flat integer arenas for the deterministic 5-node Raft WAL/snapshot cluster.
+struct RaftCluster {
+    meta: [int] = [],
+    wal: [int] = [],
+    kv: [int] = [],
+    snap_kv: [int] = [],
+    part: [int] = [],
+    st: [int] = [],
+}
+
+local mk_cluster(
+    meta: [int],
+    wal: [int],
+    kv: [int],
+    snap_kv: [int],
+    part: [int],
+    st: [int],
+) -> RaftCluster = RaftCluster(meta:, wal:, kv:, snap_kv:, part:, st:);
+
+local zeros_i(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local add_st(st: [int], i: int, d: int) -> [int] = si(st, i, gi(st, i) + d);
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, I31_MASK);
+
+local meta_off(n: int, f: int) -> int = n * NODE_STRIDE + f;
+
+local wal_off(n: int, slot: int) -> int = (n * LOG_CAP + slot) * WAL_WORDS;
+
+local init_crc32c_table() -> [int] {
+    for i in 0..<256 {
+        loop b {
+            initial .c = i;
+            while b < 8;
+            c' = if bitAnd(c, 1) != 0 { bitAnd(bitXor(shr(c, 1), CRC32C_POLY), U32_MASK) } else {
+                bitAnd(shr(c, 1), U32_MASK)
+            };
+        }.c
+    }
+}
+
+local crc32c_u32(tab: [int], crc: int, w: int) -> int {
+    c1 = bitAnd(bitXor(shr(crc, 8), gi(tab, bitAnd(bitXor(crc, bitAnd(w, 255)), 255))), U32_MASK);
+    c2 = bitAnd(bitXor(shr(c1, 8), gi(tab, bitAnd(bitXor(c1, bitAnd(shr(w, 8), 255)), 255))), U32_MASK);
+    c3 = bitAnd(bitXor(shr(c2, 8), gi(tab, bitAnd(bitXor(c2, bitAnd(shr(w, 16), 255)), 255))), U32_MASK);
+    bitAnd(bitXor(shr(c3, 8), gi(tab, bitAnd(bitXor(c3, bitAnd(shr(w, 24), 255)), 255))), U32_MASK)
+}
+
+local wal_frame_crc(
+    tab: [int],
+    magic: int,
+    idx: int,
+    term: int,
+    op: int,
+    key: int,
+    val: int,
+    prev_crc: int,
+) -> int {
+    c0 = crc32c_u32(tab, U32_MASK, magic);
+    c1 = crc32c_u32(tab, c0, idx);
+    c2 = crc32c_u32(tab, c1, term);
+    c3 = crc32c_u32(tab, c2, op);
+    c4 = crc32c_u32(tab, c3, key);
+    c5 = crc32c_u32(tab, c4, val);
+    c6 = crc32c_u32(tab, c5, prev_crc);
+    bitAnd(bitXor(c6, U32_MASK), U32_MASK)
+}
+
+local snap_crc32c(tab: [int], snap_idx: int, snap_term: int, kv_arr: [int], base_off: int) -> int {
+    c0 = crc32c_u32(tab, crc32c_u32(tab, crc32c_u32(tab, U32_MASK, WAL_MAGIC), snap_idx), snap_term);
+    cf = loop i {
+        initial .c = c0;
+        while i < KV_SIZE;
+        c' = crc32c_u32(tab, c, bitAnd(gi(kv_arr, base_off + i), U32_MASK));
+    }.c;
+    bitAnd(bitXor(cf, U32_MASK), U32_MASK)
+}
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    x = bitAnd(v, U32_MASK);
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        b = bitAnd(shr(x, k * 8), 255);
+        lo1 = bitAnd(bitXor(lo, b), U32_MASK);
+        p0 = lo1 * 435;
+        carry = bitAnd(shr(p0, 32), U32_MASK);
+        nhi = bitAnd(hi * 435 + bitAnd(lo1, 16777215) * 256 + carry, U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p0, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv64_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local parse_scale(s: Utf8String) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        valid = b >= 48 && b <= 57;
+        next_acc = if valid {
+            cand = acc * 10 + (b - 48);
+            if cand > 64 { 64 } else { cand }
+        } else { acc };
+        (ok', acc') = (valid, next_acc);
+    };
+    if r.ok && r.acc >= 1 { r.acc } else { 1 }
+}
+
+local last_log_idx(meta: [int], n: int) -> int = gi(meta, meta_off(n, 6)) + gi(meta, meta_off(n, 7));
+
+local term_at(meta: [int], wal: [int], n: int, idx: int) -> int {
+    base = gi(meta, meta_off(n, 6));
+    len = gi(meta, meta_off(n, 7));
+    if idx == 0 { 0 } else if idx == base { gi(meta, meta_off(n, 11)) } else if idx > base
+        && idx <= base + len { gi(wal, wal_off(n, idx - base - 1) + 2) } else { -1 }
+}
+
+local last_log_term(meta: [int], wal: [int], n: int) -> int = term_at(meta, wal, n, last_log_idx(meta, n));
+
+local init_cluster(tab: [int], round_idx: int) -> RaftCluster {
+    meta0 = zeros_i(N_NODES * NODE_STRIDE);
+    wal0 = zeros_i(N_NODES * LOG_CAP * WAL_WORDS);
+    kv0 = zeros_i(N_NODES * KV_SIZE);
+    skv0 = zeros_i(N_NODES * KV_SIZE);
+    part0 = zeros_i(N_NODES);
+    st0 = zeros_i(ST_LEN);
+    m_fin = loop n {
+        initial .m = meta0;
+        while n < N_NODES;
+        sc = snap_crc32c(tab, 0, 0, skv0, n * KV_SIZE);
+        et = 3 + (n * 2 + round_idx) mod 5;
+        m1 = si(
+            si(si(si(m, meta_off(n, 1), -1), meta_off(n, 3), et), meta_off(n, 5), -1),
+            meta_off(n, 12),
+            sc,
+        );
+        m2 = si(m1, meta_off(n, 13), sc);
+        m' = loop p {
+            initial .mp = m2;
+            while p < N_NODES;
+            mp' = si(mp, meta_off(n, 14 + p), 1);
+        }.mp;
+    }.m;
+    mk_cluster(m_fin, wal0, kv0, skv0, part0, st0)
+}
+
+local append_wal_entry(
+    tab: [int],
+    cl: RaftCluster,
+    n: int,
+    term: int,
+    op: int,
+    key: int,
+    val: int,
+) -> RaftCluster {
+    base = gi(cl.meta, meta_off(n, 6));
+    len = gi(cl.meta, meta_off(n, 7));
+    if len >= LOG_CAP { cl } else {
+        idx = base + len + 1;
+        prev_crc = gi(cl.meta, meta_off(n, 13));
+        rec_crc = wal_frame_crc(tab, WAL_MAGIC, idx, term, op, key, val, prev_crc);
+        wo = wal_off(n, len);
+        w1 = si(si(si(si(cl.wal, wo + 0, WAL_MAGIC), wo + 1, idx), wo + 2, term), wo + 3, op);
+        w2 = si(si(si(si(w1, wo + 4, key), wo + 5, val), wo + 6, prev_crc), wo + 7, rec_crc);
+        m1 = si(si(cl.meta, meta_off(n, 7), len + 1), meta_off(n, 13), rec_crc);
+        st1 = add_st(cl.st, 6, 32);
+        mk_cluster(m1, w2, cl.kv, cl.snap_kv, cl.part, st1)
+    }
+}
+
+local apply_one_op(cl: RaftCluster, n: int, op: int, key: int, val: int) -> RaftCluster {
+    ko = n * KV_SIZE + key;
+    cur = gi(cl.kv, ko);
+    st0 = add_st(cl.st, 9, 1);
+    if op == OP_PUT { mk_cluster(cl.meta, cl.wal, si(cl.kv, ko, val), cl.snap_kv, cl.part, st0) } else if op
+        == OP_ADD {
+        mk_cluster(cl.meta, cl.wal, si(cl.kv, ko, bitAnd(cur + val, I31_MASK)), cl.snap_kv, cl.part, st0)
+    } else if op == OP_CAS {
+        if bitAnd(cur, 15) == bitAnd(val, 15) {
+            kv1 = si(cl.kv, ko, bitAnd(bitXor(cur, val), I31_MASK));
+            mk_cluster(cl.meta, cl.wal, kv1, cl.snap_kv, cl.part, add_st(st0, 10, 1))
+        } else { mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, cl.part, add_st(st0, 11, 1)) }
+    } else { mk_cluster(cl.meta, cl.wal, si(cl.kv, ko, 0), cl.snap_kv, cl.part, st0) }
+}
+
+local maybe_compact(tab: [int], cl: RaftCluster, n: int) -> RaftCluster {
+    base = gi(cl.meta, meta_off(n, 6));
+    len = gi(cl.meta, meta_off(n, 7));
+    applied = gi(cl.meta, meta_off(n, 9));
+    drop = applied - base;
+    if drop < SNAP_THRESHOLD || drop <= 0 || drop > len { cl } else {
+        cut_term = term_at(cl.meta, cl.wal, n, applied);
+        kbase = n * KV_SIZE;
+        skv1 = loop i {
+            initial .skv = cl.snap_kv;
+            while i < KV_SIZE;
+            skv' = si(skv, kbase + i, gi(cl.kv, kbase + i));
+        }.skv;
+        new_scrc = snap_crc32c(tab, applied, cut_term, skv1, kbase);
+        rem = len - drop;
+        sh = loop s {
+            initial .w = cl.wal;
+            initial .pc = new_scrc;
+            while s < rem;
+            src = wal_off(n, s + drop);
+            dst = wal_off(n, s);
+            idx = gi(w, src + 1);
+            tm = gi(w, src + 2);
+            op = gi(w, src + 3);
+            key = gi(w, src + 4);
+            val = gi(w, src + 5);
+            rc = wal_frame_crc(tab, WAL_MAGIC, idx, tm, op, key, val, pc);
+            w1 = si(si(si(si(w, dst + 0, WAL_MAGIC), dst + 1, idx), dst + 2, tm), dst + 3, op);
+            w2 = si(si(si(si(w1, dst + 4, key), dst + 5, val), dst + 6, pc), dst + 7, rc);
+            (w', pc') = (w2, rc);
+        };
+        m1 = si(si(si(cl.meta, meta_off(n, 6), applied), meta_off(n, 7), rem), meta_off(n, 10), applied);
+        m2 = si(si(si(m1, meta_off(n, 11), cut_term), meta_off(n, 12), new_scrc), meta_off(n, 13), sh.pc);
+        mk_cluster(m2, sh.w, cl.kv, skv1, cl.part, add_st(cl.st, 12, 1))
+    }
+}
+
+local apply_committed(tab: [int], cl: RaftCluster, n: int) -> RaftCluster {
+    commit_idx = gi(cl.meta, meta_off(n, 8));
+    applied0 = gi(cl.meta, meta_off(n, 9));
+    base = gi(cl.meta, meta_off(n, 6));
+    len = gi(cl.meta, meta_off(n, 7));
+    lim = if commit_idx < base + len { commit_idx } else { base + len };
+    res = loop _step {
+        initial .c = cl;
+        initial .app = applied0;
+        while app < lim;
+        next_i = app + 1;
+        wo = wal_off(n, next_i - base - 1);
+        op = gi(c.wal, wo + 3);
+        key = gi(c.wal, wo + 4);
+        val = gi(c.wal, wo + 5);
+        (c', app') = (apply_one_op(c, n, op, key, val), next_i);
+    };
+    m1 = si(res.c.meta, meta_off(n, 9), res.app);
+    c1 = mk_cluster(m1, res.c.wal, res.c.kv, res.c.snap_kv, res.c.part, res.c.st);
+    maybe_compact(tab, c1, n)
+}
+
+local start_election(cl: RaftCluster, cand: int) -> RaftCluster {
+    new_term = gi(cl.meta, meta_off(cand, 0)) + 1;
+    m0 = si(si(cl.meta, meta_off(cand, 0), new_term), meta_off(cand, 1), cand);
+    m1 = si(
+        si(si(m0, meta_off(cand, 2), ROLE_CANDIDATE), meta_off(cand, 3), 5 + cand mod 3),
+        meta_off(cand, 5),
+        -1,
+    );
+    st1 = add_st(cl.st, 0, 1);
+    c_last_idx = last_log_idx(m1, cand);
+    c_last_term = last_log_term(m1, cl.wal, cand);
+    vr = loop p {
+        initial .m = m1;
+        initial .votes = 1;
+        while p < N_NODES;
+        skip = p == cand || gi(cl.part, cand) != 0 || gi(cl.part, p) != 0;
+        p_term = gi(m, meta_off(p, 0));
+        (m', votes') = if skip || new_term < p_term { (m, votes) } else {
+            ma = if new_term > p_term {
+                si(
+                    si(
+                        si(si(m, meta_off(p, 0), new_term), meta_off(p, 1), -1),
+                        meta_off(p, 2),
+                        ROLE_FOLLOWER,
+                    ),
+                    meta_off(p, 5),
+                    -1,
+                )
+            } else { m };
+            p_vf = gi(ma, meta_off(p, 1));
+            p_last_idx = last_log_idx(ma, p);
+            p_last_term = last_log_term(ma, cl.wal, p);
+            utd = c_last_term > p_last_term || c_last_term == p_last_term && c_last_idx >= p_last_idx;
+            if (p_vf == -1 || p_vf == cand) && utd {
+                mb = si(si(ma, meta_off(p, 1), cand), meta_off(p, 3), 5 + p mod 3);
+                (mb, votes + 1)
+            } else { (ma, votes) }
+        };
+    };
+    m_fin = if vr.votes >= QUORUM {
+        ml = si(si(si(vr.m, meta_off(cand, 2), ROLE_LEADER), meta_off(cand, 5), cand), meta_off(cand, 4), 0);
+        loop p {
+            initial .mp = ml;
+            while p < N_NODES;
+            mi = if p == cand { c_last_idx } else { 0 };
+            mp' = si(si(mp, meta_off(cand, 14 + p), c_last_idx + 1), meta_off(cand, 19 + p), mi);
+        }.mp
+    } else { vr.m };
+    mk_cluster(m_fin, cl.wal, cl.kv, cl.snap_kv, cl.part, st1)
+}
+
+local install_snapshot_rpc(tab: [int], cl: RaftCluster, ldr: int, peer: int) -> RaftCluster {
+    l_term = gi(cl.meta, meta_off(ldr, 0));
+    s_idx = gi(cl.meta, meta_off(ldr, 10));
+    s_term = gi(cl.meta, meta_off(ldr, 11));
+    s_crc = gi(cl.meta, meta_off(ldr, 12));
+    l_kbase = ldr * KV_SIZE;
+    p_kbase = peer * KV_SIZE;
+    check_crc = snap_crc32c(tab, s_idx, s_term, cl.snap_kv, l_kbase);
+    st1 = add_st(cl.st, 5, 1);
+    if check_crc != s_crc { mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, cl.part, st1) } else {
+        m0 = si(si(cl.meta, meta_off(peer, 0), l_term), meta_off(peer, 2), ROLE_FOLLOWER);
+        m1 = si(si(m0, meta_off(peer, 5), ldr), meta_off(peer, 3), 5 + peer mod 3);
+        inst = s_idx > gi(m1, meta_off(peer, 10));
+        cp = loop i {
+            initial .kv = cl.kv;
+            initial .skv = cl.snap_kv;
+            while inst && i < KV_SIZE;
+            v = gi(skv, l_kbase + i);
+            (kv', skv') = (si(kv, p_kbase + i, v), si(skv, p_kbase + i, v));
+        };
+        m2 = if inst {
+            ma = si(
+                si(si(si(m1, meta_off(peer, 6), s_idx), meta_off(peer, 7), 0), meta_off(peer, 8), s_idx),
+                meta_off(peer, 9),
+                s_idx,
+            );
+            si(
+                si(
+                    si(si(ma, meta_off(peer, 10), s_idx), meta_off(peer, 11), s_term),
+                    meta_off(peer, 12),
+                    s_crc,
+                ),
+                meta_off(peer, 13),
+                s_crc,
+            )
+        } else { m1 };
+        st2 = if inst { add_st(st1, 13, 1) } else { st1 };
+        m3 = si(si(m2, meta_off(ldr, 14 + peer), s_idx + 1), meta_off(ldr, 19 + peer), s_idx);
+        mk_cluster(m3, cl.wal, cp.kv, cp.skv, cl.part, st2)
+    }
+}
+
+local replicate_batch(
+    tab: [int],
+    cl: RaftCluster,
+    ldr: int,
+    peer: int,
+    next_i: int,
+    l_base: int,
+    l_last: int,
+) -> (RaftCluster, int) {
+    res = loop _k {
+        initial .c = cl;
+        initial .sent = 0;
+        initial .go = 1;
+        while go == 1 && next_i + sent <= l_last && sent < MAX_BATCH;
+        e_idx = next_i + sent;
+        lwo = wal_off(ldr, e_idx - l_base - 1);
+        emagic = gi(c.wal, lwo + 0);
+        eterm = gi(c.wal, lwo + 2);
+        eop = gi(c.wal, lwo + 3);
+        ekey = gi(c.wal, lwo + 4);
+        eval = gi(c.wal, lwo + 5);
+        eprev = gi(c.wal, lwo + 6);
+        ecrc = gi(c.wal, lwo + 7);
+        ver = wal_frame_crc(tab, emagic, e_idx, eterm, eop, ekey, eval, eprev);
+        c1 = mk_cluster(c.meta, c.wal, c.kv, c.snap_kv, c.part, add_st(c.st, 5, 1));
+        (c', sent', go') = if emagic != WAL_MAGIC || ver != ecrc { (c1, sent, 0) } else {
+            c2 = append_wal_entry(tab, c1, peer, eterm, eop, ekey, eval);
+            c3 = mk_cluster(c2.meta, c2.wal, c2.kv, c2.snap_kv, c2.part, add_st(c2.st, 3, 1));
+            (c3, sent + 1, 1)
+        };
+    };
+    (res.c, res.sent)
+}
+
+local replicate_to_peer(tab: [int], cl: RaftCluster, ldr: int, peer: int) -> RaftCluster {
+    if gi(cl.part, ldr) != 0 || gi(cl.part, peer) != 0 { cl } else {
+        l_term = gi(cl.meta, meta_off(ldr, 0));
+        p_term = gi(cl.meta, meta_off(peer, 0));
+        if p_term > l_term {
+            m1 = si(
+                si(
+                    si(si(cl.meta, meta_off(ldr, 0), p_term), meta_off(ldr, 1), -1),
+                    meta_off(ldr, 2),
+                    ROLE_FOLLOWER,
+                ),
+                meta_off(ldr, 5),
+                -1,
+            );
+            mk_cluster(m1, cl.wal, cl.kv, cl.snap_kv, cl.part, cl.st)
+        } else {
+            next_i = gi(cl.meta, meta_off(ldr, 14 + peer));
+            l_base = gi(cl.meta, meta_off(ldr, 6));
+            if next_i <= l_base { install_snapshot_rpc(tab, cl, ldr, peer) } else {
+                st1 = add_st(cl.st, 2, 1);
+                m1 = si(
+                    si(
+                        si(si(cl.meta, meta_off(peer, 0), l_term), meta_off(peer, 2), ROLE_FOLLOWER),
+                        meta_off(peer, 5),
+                        ldr,
+                    ),
+                    meta_off(peer, 3),
+                    5 + peer mod 3,
+                );
+                prev_idx = next_i - 1;
+                prev_term = term_at(m1, cl.wal, ldr, prev_idx);
+                peer_prev_term = term_at(m1, cl.wal, peer, prev_idx);
+                if peer_prev_term != prev_term {
+                    dec = if next_i > 1 { next_i - 1 } else { 1 };
+                    m2 = si(m1, meta_off(ldr, 14 + peer), dec);
+                    mk_cluster(m2, cl.wal, cl.kv, cl.snap_kv, cl.part, add_st(st1, 4, 1))
+                } else {
+                    p_base = gi(m1, meta_off(peer, 6));
+                    p_len = gi(m1, meta_off(peer, 7));
+                    want_len = prev_idx - p_base;
+                    (m_tr, st_tr) = if want_len < p_len {
+                        hcrc = if want_len == 0 { gi(m1, meta_off(peer, 12)) } else {
+                            gi(cl.wal, wal_off(peer, want_len - 1) + 7)
+                        };
+                        (si(si(m1, meta_off(peer, 7), want_len), meta_off(peer, 13), hcrc), add_st(st1, 4, 1))
+                    } else { (m1, st1) };
+                    c_pre = mk_cluster(m_tr, cl.wal, cl.kv, cl.snap_kv, cl.part, st_tr);
+                    l_last = last_log_idx(c_pre.meta, ldr);
+                    (c_post, sent_n) = replicate_batch(tab, c_pre, ldr, peer, next_i, l_base, l_last);
+                    new_match = prev_idx + sent_n;
+                    m3 = si(
+                        si(c_post.meta, meta_off(ldr, 14 + peer), new_match + 1),
+                        meta_off(ldr, 19 + peer),
+                        new_match,
+                    );
+                    l_commit = gi(m3, meta_off(ldr, 8));
+                    p_last = last_log_idx(m3, peer);
+                    p_commit = gi(m3, meta_off(peer, 8));
+                    tgt = if l_commit < p_last { l_commit } else { p_last };
+                    m4 = if tgt > p_commit { si(m3, meta_off(peer, 8), tgt) } else { m3 };
+                    c_fin = mk_cluster(m4, c_post.wal, c_post.kv, c_post.snap_kv, c_post.part, c_post.st);
+                    apply_committed(tab, c_fin, peer)
+                }
+            }
+        }
+    }
+}
+
+local advance_leader_commit(tab: [int], cl: RaftCluster, ldr: int) -> RaftCluster {
+    l_term = gi(cl.meta, meta_off(ldr, 0));
+    l_last = last_log_idx(cl.meta, ldr);
+    cur0 = gi(cl.meta, meta_off(ldr, 8));
+    m0 = si(cl.meta, meta_off(ldr, 19 + ldr), l_last);
+    new_commit = loop _step {
+        initial .idx = cur0 + 1;
+        initial .cc = cur0;
+        while idx <= l_last;
+        cc1 = if term_at(m0, cl.wal, ldr, idx) == l_term {
+            cnt = loop p {
+                initial .k = 0;
+                while p < N_NODES;
+                k' = if gi(m0, meta_off(ldr, 19 + p)) >= idx { k + 1 } else { k };
+            }.k;
+            if cnt >= QUORUM { idx } else { cc }
+        } else { cc };
+        (idx', cc') = (idx + 1, cc1);
+    }.cc;
+    m1 = si(m0, meta_off(ldr, 8), new_commit);
+    apply_committed(tab, mk_cluster(m1, cl.wal, cl.kv, cl.snap_kv, cl.part, cl.st), ldr)
+}
+
+local crash_and_wal_recover(tab: [int], cl: RaftCluster, n: int) -> RaftCluster {
+    s_idx = gi(cl.meta, meta_off(n, 10));
+    s_crc = gi(cl.meta, meta_off(n, 12));
+    len = gi(cl.meta, meta_off(n, 7));
+    kbase = n * KV_SIZE;
+    wal1 = if len > 0 {
+        two = wal_off(n, len - 1);
+        si(cl.wal, two + 5, bitAnd(bitXor(gi(cl.wal, two + 5), 255), I31_MASK))
+    } else { cl.wal };
+    kv1 = loop i {
+        initial .kv = cl.kv;
+        while i < KV_SIZE;
+        kv' = si(kv, kbase + i, gi(cl.snap_kv, kbase + i));
+    }.kv;
+    m0 = si(si(si(cl.meta, meta_off(n, 2), ROLE_FOLLOWER), meta_off(n, 5), -1), meta_off(n, 3), 4 + n mod 3);
+    sc = loop s {
+        initial .pc = s_crc;
+        initial .valid = 0;
+        initial .st = cl.st;
+        initial .go = 1;
+        while s < len && go == 1;
+        wo = wal_off(n, s);
+        magic = gi(wal1, wo + 0);
+        idx = gi(wal1, wo + 1);
+        tm = gi(wal1, wo + 2);
+        op = gi(wal1, wo + 3);
+        key = gi(wal1, wo + 4);
+        val = gi(wal1, wo + 5);
+        fpc = gi(wal1, wo + 6);
+        frc = gi(wal1, wo + 7);
+        ver = wal_frame_crc(tab, magic, idx, tm, op, key, val, fpc);
+        st1 = add_st(st, 5, 1);
+        bad = magic != WAL_MAGIC || idx != s_idx + s + 1 || fpc != pc || ver != frc;
+        (pc', valid', st', go') = if bad { (pc, valid, add_st(st1, 8, len - s), 0) } else {
+            (frc, s + 1, add_st(st1, 7, 1), 1)
+        };
+    };
+    new_last = s_idx + sc.valid;
+    cur_c = gi(m0, meta_off(n, 8));
+    new_c = if cur_c > new_last { new_last } else { cur_c };
+    m1 = si(
+        si(si(si(m0, meta_off(n, 7), sc.valid), meta_off(n, 13), sc.pc), meta_off(n, 8), new_c),
+        meta_off(n, 9),
+        s_idx,
+    );
+    apply_committed(tab, mk_cluster(m1, wal1, kv1, cl.snap_kv, cl.part, sc.st), n)
+}
+
+local find_leader(cl: RaftCluster) -> int = loop n {
+    initial .best = -1;
+    initial .bterm = -1;
+    while n < N_NODES;
+    is_l = gi(cl.meta, meta_off(n, 2)) == ROLE_LEADER && gi(cl.part, n) == 0;
+    tm = gi(cl.meta, meta_off(n, 0));
+    (best', bterm') = if is_l && tm > bterm { (n, tm) } else { (best, bterm) };
+}.best;
+
+local apply_fault_schedule(tab: [int], cl: RaftCluster, r: int, tick: int, iso_ldr: int) -> (
+    RaftCluster,
+    int,
+) {
+    if tick == 60 {
+        p1 = si(cl.part, (r + 1) mod N_NODES, 1);
+        (mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, p1, cl.st), iso_ldr)
+    } else if tick == 115 {
+        p1 = si(cl.part, (r + 1) mod N_NODES, 0);
+        (mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, p1, cl.st), iso_ldr)
+    } else if tick == 125 { (crash_and_wal_recover(tab, cl, (r + 2) mod N_NODES), iso_ldr) } else if tick
+        == 160 {
+        nl = find_leader(cl);
+        p1 = if nl >= 0 { si(cl.part, nl, 1) } else { cl.part };
+        (mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, p1, cl.st), nl)
+    } else if tick == 215 {
+        p1 = if iso_ldr >= 0 { si(cl.part, iso_ldr, 0) } else { cl.part };
+        (mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, p1, cl.st), -1)
+    } else if tick == 245 { (crash_and_wal_recover(tab, cl, (r + 3) mod N_NODES), iso_ldr) } else if tick
+        == ACTIVE_TICKS {
+        (mk_cluster(cl.meta, cl.wal, cl.kv, cl.snap_kv, zeros_i(N_NODES), cl.st), iso_ldr)
+    } else { (cl, iso_ldr) }
+}
+
+local run_tick(tab: [int], cl0: RaftCluster, r: int, tick: int, sd0: int, iso0: int) -> (
+    RaftCluster,
+    int,
+    int,
+) {
+    (cl_f, iso1) = apply_fault_schedule(tab, cl0, r, tick, iso0);
+    cl1 = loop n {
+        initial .c = cl_f;
+        while n < N_NODES;
+        c' = if gi(c.meta, meta_off(n, 2)) != ROLE_LEADER {
+            et = gi(c.meta, meta_off(n, 3)) - 1;
+            ca = mk_cluster(si(c.meta, meta_off(n, 3), et), c.wal, c.kv, c.snap_kv, c.part, c.st);
+            if et <= 0 { start_election(ca, n) } else { ca }
+        } else { c };
+    }.c;
+    ldr = find_leader(cl1);
+    do_prop = ldr >= 0 && tick < ACTIVE_TICKS;
+    sd_p = if do_prop { lcg_next(sd0) } else { sd0 };
+    n_ops = if do_prop { 1 + shr(sd_p, 8) mod 3 } else { 0 };
+    l_term = if do_prop { gi(cl1.meta, meta_off(ldr, 0)) } else { 0 };
+    pr = loop k {
+        initial .c = cl1;
+        initial .sd = sd_p;
+        while k < n_ops;
+        sd2 = lcg_next(sd);
+        op = 1 + bitAnd(shr(sd2, 7), 3);
+        key = bitAnd(shr(sd2, 11), 255);
+        sd3 = lcg_next(sd2);
+        val = bitAnd(sd3, I31_MASK);
+        ca = append_wal_entry(tab, c, ldr, l_term, op, key, val);
+        cb = mk_cluster(ca.meta, ca.wal, ca.kv, ca.snap_kv, ca.part, add_st(ca.st, 1, 1));
+        (c', sd') = (cb, sd3);
+    };
+    cl2 = loop n {
+        initial .c = pr.c;
+        while n < N_NODES;
+        c' = if gi(c.meta, meta_off(n, 2)) == ROLE_LEADER {
+            cr = loop p {
+                initial .cp = c;
+                while p < N_NODES;
+                cp' = if p != n { replicate_to_peer(tab, cp, n, p) } else { cp };
+            }.cp;
+            if gi(cr.meta, meta_off(n, 2)) == ROLE_LEADER { advance_leader_commit(tab, cr, n) } else { cr }
+        } else { c };
+    }.c;
+    (cl2, pr.sd, iso1)
+}
+
+local run_round(tab: [int], r: int, tot0: [int], h0: Hash64) -> ([int], Hash64) {
+    cl0 = init_cluster(tab, r);
+    sd0 = bitAnd(135791113 + r * 2654435761, I31_MASK);
+    sim = loop tick {
+        initial .c = cl0;
+        initial .sd = sd0;
+        initial .iso = -1;
+        while tick < TICKS_PER_ROUND;
+        (c', sd', iso') = run_tick(tab, c, r, tick, sd, iso);
+    };
+    cl = sim.c;
+    ref_app = gi(cl.meta, meta_off(0, 9));
+    ref_crc = snap_crc32c(tab, ref_app, term_at(cl.meta, cl.wal, 0, ref_app), cl.kv, 0);
+    conv = loop n {
+        initial .ok = 1;
+        while n < N_NODES;
+        app_n = gi(cl.meta, meta_off(n, 9));
+        nc = snap_crc32c(tab, app_n, term_at(cl.meta, cl.wal, n, app_n), cl.kv, n * KV_SIZE);
+        ok' = if nc != ref_crc || app_n != ref_app { 0 } else { ok };
+    }.ok;
+    stf = si(si(cl.st, 14, conv), 15, ref_app);
+    h1 = fnv64_i64(fnv64_i64(h0, ref_crc), ref_app);
+    fin = loop i {
+        initial .tot = tot0;
+        initial .h = h1;
+        while i < ST_LEN;
+        v = gi(stf, i);
+        (tot', h') = (si(tot, i, gi(tot, i) + v), fnv64_i64(h, v));
+    };
+    (fin.tot, fin.h)
+}
+
+/// CLI entrypoint for the Raft WAL CRC32C log-apply & snapshot compaction benchmark.
+main(m: MainArgs) -> int {
+    argv = m.args;
+    scale = if argv.len > 1 { parse_scale(argv[1]) } else { 1 };
+    rounds = scale * BASE_ROUNDS;
+    tab = init_crc32c_table();
+    agg = loop r {
+        initial .tot = zeros_i(ST_LEN);
+        initial .h = Hash64();
+        while r < rounds;
+        (tot', h') = run_round(tab, r, tot, h);
+    };
+    t = agg.tot;
+    conv_ok = if gi(t, 14) == rounds { 1 } else { 0 };
+    m.stdout <- "db_raft_wal_crc_log_apply scale=${scale} rounds=${rounds}"
+        ++ " nodes=${N_NODES} ticks=${rounds * TICKS_PER_ROUND}\n"
+        ++ "raft elections=${gi(t, 0)} proposals=${gi(t, 1)} ae_rpcs=${gi(t, 2)}"
+        ++ " ae_entries=${gi(t, 3)} conflicts=${gi(t, 4)}\n"
+        ++ "wal crc_checks=${gi(t, 5)} bytes=${gi(t, 6)} replays=${gi(t, 7)}"
+        ++ " corrupt_trunc=${gi(t, 8)}\n"
+        ++ "state applied=${gi(t, 9)} cas_hits=${gi(t, 10)} cas_misses=${gi(t, 11)}"
+        ++ " compactions=${gi(t, 12)} install_snaps=${gi(t, 13)}\n"
+        ++ "verify converged=${gi(t, 14)}/${rounds} ok=${conv_ok}"
+        ++ " applied_sum=${gi(t, 15)} fnv64=${fnv64_hex(agg.h)}\n";
+    0
+}

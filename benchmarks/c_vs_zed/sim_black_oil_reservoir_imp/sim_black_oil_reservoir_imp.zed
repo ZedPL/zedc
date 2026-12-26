@@ -1,0 +1,497 @@
+//! 2D Two-Phase Porous-Media Darcy Flow IMPES Reservoir Simulator (Pure Zed, `PortCaps = []`).
+//!
+//! Implements on an NxN heterogeneous reservoir grid (`N = 80`, `dx = dy = 10 m`, `h = 5 m`):
+//!   - Deterministic fluvial channel + shale baffle permeability & porosity fields
+//!   - Corey quadratic relative permeabilities (water/oil, `M = 4` viscosity ratio)
+//!   - Smooth rational capillary pressure `Pc(Sw)` and slight rock/fluid compressibility
+//!   - Peaceman BHP-controlled quarter-five-spot injectors and producers
+//!   - 5-point TPFA pressure assembly with phase-upwind mobilities & Red-Black SOR solve
+//!   - Strictly conservative upwind water saturation transport with adaptive CFL `dt`
+//!   - 64-bit FNV-1a verification digest over pressure, saturation, and production totals.
+
+PortCaps = [];
+
+local GRID_N: int = 80;
+
+local CELLS: int = 6400;
+
+local NUM_STEPS: int = 180;
+
+local PRESSURE_ITERS: int = 48;
+
+local LAM_W_MAX: f64 = 0.80;
+
+local SCALE_E6: f64 = 1.0e6;
+
+local U32_MASK: int = 4294967295;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Exact 64-bit FNV-1a accumulator split into unsigned 32-bit `(hi, lo)` halves.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Static heterogeneous rock, geometric transmissibility, and Peaceman well properties.
+struct GridProps {
+    pv: [f64] = [],
+    tx_geo: [f64] = [],
+    ty_geo: [f64] = [],
+    wi: [f64] = [],
+    well_type: [int] = [],
+    well_bhp: [f64] = [],
+}
+
+/// Reusable per-step mobility, capillary, 5-point TPFA matrix, and transport buffers.
+struct WorkBufs {
+    lam_w: [f64] = [],
+    lam_o: [f64] = [],
+    pc: [f64] = [],
+    tx: [f64] = [],
+    ty: [f64] = [],
+    diag: [f64] = [],
+    rhs: [f64] = [],
+    net_qw: [f64] = [],
+    out_q: [f64] = [],
+}
+
+/// Initial reservoir setup bundle returned by `init_reservoir`.
+struct InitBundle { gp: GridProps = GridProps(), p: [f64] = [], sw: [f64] = [] }
+
+/// Result of one explicit upwind saturation transport step.
+struct TransportRes {
+    wb: WorkBufs = WorkBufs(),
+    sw: [f64] = [],
+    dt: f64 = 0.0,
+    inj_rate: f64 = 0.0,
+    prod_wat_rate: f64 = 0.0,
+    prod_oil_rate: f64 = 0.0,
+}
+
+/// Final reservoir state and cumulative production metrics.
+struct SimResult {
+    p: [f64] = [],
+    sw: [f64] = [],
+    sim_time: f64 = 0.0,
+    cum_inj: f64 = 0.0,
+    cum_wat: f64 = 0.0,
+    cum_oil: f64 = 0.0,
+    last_wcut: f64 = 0.0,
+    max_res: f64 = 0.0,
+}
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local clamp_f64(x: f64, lo: f64, hi: f64) -> f64 = if x < lo { lo } else if x > hi { hi } else { x };
+
+local round_i64(x: f64) -> int {
+    adj = if x >= 0.0 { x + 0.5 } else { x - 0.5 };
+    int(adj) else #notFinite -> @sentinel 0
+}
+
+local xorshift32(s0: int) -> int {
+    s1 = bitAnd(bitXor(s0, shl(s0, 13)), U32_MASK);
+    s2 = bitXor(s1, shr(s1, 17));
+    bitAnd(bitXor(s2, shl(s2, 5)), U32_MASK)
+}
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    xlo = bitXor(h.lo, bitAnd(v, U32_MASK));
+    xhi = bitXor(h.hi, bitAnd(shr(v, 32), U32_MASK));
+    plo = xlo * 435;
+    nlo = bitAnd(plo, U32_MASK);
+    nhi = bitAnd(xhi * 435 + xlo * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: nlo)
+}
+
+local alloc_f64(n: int, v: f64) -> [f64] = for _ in 0..<n { v };
+
+local build_trans_geo(perm: [f64]) -> ([f64], [f64]) {
+    r = loop idx {
+        initial .txg = alloc_f64(CELLS, 0.0);
+        initial .tyg = alloc_f64(CELLS, 0.0);
+        while idx < CELLS;
+        j = idx / GRID_N;
+        i = idx - j * GRID_N;
+        tx_v = if i + 1 < GRID_N {
+            kl = gf(perm, idx);
+            kr = gf(perm, idx + 1);
+            5.0 * (2.0 * kl * kr / (kl + kr))
+        } else { 0.0 };
+        ty_v = if j + 1 < GRID_N {
+            kb = gf(perm, idx);
+            kt = gf(perm, idx + GRID_N);
+            5.0 * (2.0 * kb * kt / (kb + kt))
+        } else { 0.0 };
+        txg' = sf(txg, idx, tx_v);
+        tyg' = sf(tyg, idx, ty_v);
+    };
+    (r.txg, r.tyg)
+}
+
+local init_reservoir() -> InitBundle {
+    r = loop idx {
+        initial .perm = alloc_f64(CELLS, 0.0);
+        initial .pv = alloc_f64(CELLS, 0.0);
+        initial .rng = 305419896;
+        while idx < CELLS;
+        j = idx / GRID_N;
+        i = idx - j * GRID_N;
+        r1 = xorshift32(rng);
+        r2 = xorshift32(r1);
+        x = (f64(i) + 0.5) / f64(GRID_N);
+        y = (f64(j) + 0.5) / f64(GRID_N);
+        chan_y = x + 0.14 * (4.0 * x * (1.0 - x) - 0.5);
+        d_chan = (y - chan_y) / 0.11;
+        k_chan = 1.15 / (1.0 + d_chan * d_chan);
+        sx = (x - 0.58) / 0.14;
+        sy = (y - 0.42) / 0.10;
+        k_shale = 0.20 / (1.0 + sx * sx + sy * sy);
+        bx = (x - 0.30) / 0.18;
+        by = (y - 0.72) / 0.12;
+        k_lobe = 0.45 / (1.0 + bx * bx + by * by);
+        k_base = clamp_f64(0.28 + k_chan + k_lobe - k_shale, 0.04, 2.20);
+        k_val = clamp_f64(
+            k_base * (1.0 + 0.18 * (f64(bitAnd(r1, 16777215)) / 16777216.0 * 2.0 - 1.0)),
+            0.03,
+            2.50,
+        );
+        phi_val = clamp_f64(
+            0.18 + 0.04 * k_chan + 0.025 * (f64(bitAnd(r2, 16777215)) / 16777216.0 * 2.0 - 1.0),
+            0.12,
+            0.30,
+        );
+        perm' = sf(perm, idx, k_val);
+        pv' = sf(pv, idx, 500.0 * phi_val);
+        rng' = r2;
+    };
+    (tx_geo, ty_geo) = build_trans_geo(r.perm);
+    w_i = [2, 2, GRID_N - 3, GRID_N - 3];
+    w_j = [2, GRID_N - 3, GRID_N - 3, 2];
+    w_t = [1, 1, -1, -1];
+    w_p = [260.0, 260.0, 140.0, 140.0];
+    ws = loop w {
+        initial .wi = alloc_f64(CELLS, 0.0);
+        initial .wt = for _ in 0..<CELLS { 0 };
+        initial .wbhp = alloc_f64(CELLS, 0.0);
+        while w < 4;
+        idx = gi(w_j, w) * GRID_N + gi(w_i, w);
+        wt' = si(wt, idx, gi(w_t, w));
+        wbhp' = sf(wbhp, idx, gf(w_p, w));
+        wi' = sf(wi, idx, 2.0973870062624395 * gf(r.perm, idx) * 5.0);
+    };
+    gp = GridProps(pv: r.pv, tx_geo:, ty_geo:, wi: ws.wi, well_type: ws.wt, well_bhp: ws.wbhp);
+    InitBundle(gp:, p: alloc_f64(CELLS, 200.0), sw: alloc_f64(CELLS, 0.22))
+}
+
+local eval_mob_and_diag(gp: GridProps, p: [f64], sw: [f64], dt_est: f64, wb: WorkBufs) -> WorkBufs {
+    inv_span = 1.0 / 0.60;
+    inv_dt = 1.0 / dt_est;
+    r = loop idx {
+        initial .lw = wb.lam_w;
+        initial .lo = wb.lam_o;
+        initial .pc = wb.pc;
+        initial .diag = wb.diag;
+        initial .rhs = wb.rhs;
+        while idx < CELLS;
+        sw_i = gf(sw, idx);
+        se = clamp_f64((sw_i - 0.20) * inv_span, 0.0, 1.0);
+        om = 1.0 - se;
+        lw_v = LAM_W_MAX * se * se;
+        lo_v = 0.225 * om * om;
+        pc_v = 2.0 * om * om / (1.0 + 4.0 * se);
+        ct = 1.0e-5 + sw_i * 4.0e-5 + (1.0 - sw_i) * 1.2e-4;
+        acc = gf(gp.pv, idx) * ct * inv_dt;
+        wt = gi(gp.well_type, idx);
+        c_w = if wt == 1 { gf(gp.wi, idx) * LAM_W_MAX } else if wt == -1 {
+            gf(gp.wi, idx) * (lw_v + lo_v)
+        } else { 0.0 };
+        d_val = if wt == 0 { acc } else { acc + c_w };
+        r_val = if wt == 0 { acc * gf(p, idx) } else { acc * gf(p, idx) + c_w * gf(gp.well_bhp, idx) };
+        lw' = sf(lw, idx, lw_v);
+        lo' = sf(lo, idx, lo_v);
+        pc' = sf(pc, idx, pc_v);
+        diag' = sf(diag, idx, d_val);
+        rhs' = sf(rhs, idx, r_val);
+    };
+    wb with { lam_w = r.lw, lam_o = r.lo, pc = r.pc, diag = r.diag, rhs = r.rhs }
+}
+
+local assemble_faces(gp: GridProps, p: [f64], wb: WorkBufs) -> WorkBufs {
+    r = loop idx {
+        initial .tx = wb.tx;
+        initial .ty = wb.ty;
+        initial .diag = wb.diag;
+        initial .rhs = wb.rhs;
+        while idx < CELLS;
+        j = idx / GRID_N;
+        i = idx - j * GRID_N;
+        (tx1, d1, r1) = if i + 1 < GRID_N {
+            r_idx = idx + 1;
+            dpo = gf(p, r_idx) - gf(p, idx);
+            dpc = gf(wb.pc, r_idx) - gf(wb.pc, idx);
+            lw = if dpo - dpc >= 0.0 { gf(wb.lam_w, r_idx) } else { gf(wb.lam_w, idx) };
+            lo = if dpo >= 0.0 { gf(wb.lam_o, r_idx) } else { gf(wb.lam_o, idx) };
+            tg = gf(gp.tx_geo, idx);
+            tt = tg * (lw + lo);
+            qc = tg * lw * dpc;
+            da = sf(diag, idx, gf(diag, idx) + tt);
+            ra = sf(rhs, idx, gf(rhs, idx) - qc);
+            (sf(tx, idx, tt), sf(da, r_idx, gf(da, r_idx) + tt), sf(ra, r_idx, gf(ra, r_idx) + qc))
+        } else { (sf(tx, idx, 0.0), diag, rhs) };
+        (ty2, d2, r2) = if j + 1 < GRID_N {
+            t_idx = idx + GRID_N;
+            dpo = gf(p, t_idx) - gf(p, idx);
+            dpc = gf(wb.pc, t_idx) - gf(wb.pc, idx);
+            lw = if dpo - dpc >= 0.0 { gf(wb.lam_w, t_idx) } else { gf(wb.lam_w, idx) };
+            lo = if dpo >= 0.0 { gf(wb.lam_o, t_idx) } else { gf(wb.lam_o, idx) };
+            tg = gf(gp.ty_geo, idx);
+            tt = tg * (lw + lo);
+            qc = tg * lw * dpc;
+            da = sf(d1, idx, gf(d1, idx) + tt);
+            ra = sf(r1, idx, gf(r1, idx) - qc);
+            (sf(ty, idx, tt), sf(da, t_idx, gf(da, t_idx) + tt), sf(ra, t_idx, gf(ra, t_idx) + qc))
+        } else { (sf(ty, idx, 0.0), d1, r1) };
+        tx' = tx1;
+        ty' = ty2;
+        diag' = d2;
+        rhs' = r2;
+    };
+    wb with { tx = r.tx, ty = r.ty, diag = r.diag, rhs = r.rhs }
+}
+
+local sor_sweep_color(wb: WorkBufs, p_in: [f64], color: int) -> [f64] {
+    r = loop j {
+        initial .p = p_in;
+        while j < GRID_N;
+        row = j * GRID_N;
+        start_i = bitAnd(j + color, 1);
+        rp = loop k {
+            initial .pi = p;
+            while start_i + k * 2 < GRID_N;
+            i = start_i + k * 2;
+            idx = row + i;
+            s0 = gf(wb.rhs, idx);
+            s1 = if i > 0 { s0 + gf(wb.tx, idx - 1) * gf(pi, idx - 1) } else { s0 };
+            s2 = if i + 1 < GRID_N { s1 + gf(wb.tx, idx) * gf(pi, idx + 1) } else { s1 };
+            s3 = if j > 0 { s2 + gf(wb.ty, idx - GRID_N) * gf(pi, idx - GRID_N) } else { s2 };
+            s4 = if j + 1 < GRID_N { s3 + gf(wb.ty, idx) * gf(pi, idx + GRID_N) } else { s3 };
+            p_old = gf(pi, idx);
+            pi' = sf(pi, idx, p_old + 1.65 * (s4 / gf(wb.diag, idx) - p_old));
+        };
+        p' = rp.pi;
+    };
+    r.p
+}
+
+local solve_pressure_rb_sor(wb: WorkBufs, p_in: [f64]) -> [f64] {
+    r = loop it {
+        initial .p = p_in;
+        while it < PRESSURE_ITERS;
+        p' = sor_sweep_color(wb, sor_sweep_color(wb, p, 0), 1);
+    };
+    r.p
+}
+
+local pressure_residual_l2(wb: WorkBufs, p: [f64]) -> f64 {
+    r = loop idx {
+        initial .sum_sq = 0.0;
+        while idx < CELLS;
+        j = idx / GRID_N;
+        i = idx - j * GRID_N;
+        a0 = gf(wb.diag, idx) * gf(p, idx);
+        a1 = if i > 0 { a0 - gf(wb.tx, idx - 1) * gf(p, idx - 1) } else { a0 };
+        a2 = if i + 1 < GRID_N { a1 - gf(wb.tx, idx) * gf(p, idx + 1) } else { a1 };
+        a3 = if j > 0 { a2 - gf(wb.ty, idx - GRID_N) * gf(p, idx - GRID_N) } else { a2 };
+        a4 = if j + 1 < GRID_N { a3 - gf(wb.ty, idx) * gf(p, idx + GRID_N) } else { a3 };
+        res = gf(wb.rhs, idx) - a4;
+        sum_sq' = sum_sq + res * res;
+    };
+    sqrt(r.sum_sq / f64(CELLS))
+}
+
+local transport_faces(gp: GridProps, p: [f64], wb: WorkBufs) -> WorkBufs {
+    z = loop idx {
+        initial .nq = wb.net_qw;
+        initial .oq = wb.out_q;
+        while idx < CELLS;
+        nq' = sf(nq, idx, 0.0);
+        oq' = sf(oq, idx, 0.0);
+    };
+    r = loop idx {
+        initial .nq = z.nq;
+        initial .oq = z.oq;
+        while idx < CELLS;
+        j = idx / GRID_N;
+        i = idx - j * GRID_N;
+        (nq1, oq1) = if i + 1 < GRID_N {
+            r_idx = idx + 1;
+            dpw = gf(p, idx) - gf(wb.pc, idx) - (gf(p, r_idx) - gf(wb.pc, r_idx));
+            lw = if dpw >= 0.0 { gf(wb.lam_w, idx) } else { gf(wb.lam_w, r_idx) };
+            qw = gf(gp.tx_geo, idx) * lw * dpw;
+            na = sf(nq, idx, gf(nq, idx) - qw);
+            ob = if qw > 0.0 { sf(oq, idx, gf(oq, idx) + qw) } else {
+                sf(oq, r_idx, gf(oq, r_idx) + (0.0 - qw))
+            };
+            (sf(na, r_idx, gf(na, r_idx) + qw), ob)
+        } else { (nq, oq) };
+        (nq2, oq2) = if j + 1 < GRID_N {
+            t_idx = idx + GRID_N;
+            dpw = gf(p, idx) - gf(wb.pc, idx) - (gf(p, t_idx) - gf(wb.pc, t_idx));
+            lw = if dpw >= 0.0 { gf(wb.lam_w, idx) } else { gf(wb.lam_w, t_idx) };
+            qw = gf(gp.ty_geo, idx) * lw * dpw;
+            na = sf(nq1, idx, gf(nq1, idx) - qw);
+            ob = if qw > 0.0 { sf(oq1, idx, gf(oq1, idx) + qw) } else {
+                sf(oq1, t_idx, gf(oq1, t_idx) + (0.0 - qw))
+            };
+            (sf(na, t_idx, gf(na, t_idx) + qw), ob)
+        } else { (nq1, oq1) };
+        nq' = nq2;
+        oq' = oq2;
+    };
+    wb with { net_qw = r.nq, out_q = r.oq }
+}
+
+local transport_saturation(gp: GridProps, p: [f64], wb_in: WorkBufs, sw_in: [f64]) -> TransportRes {
+    wb1 = transport_faces(gp, p, wb_in);
+    rw = loop idx {
+        initial .nq = wb1.net_qw;
+        initial .oq = wb1.out_q;
+        initial .inj = 0.0;
+        initial .pw = 0.0;
+        initial .po = 0.0;
+        initial .dt = 2.0;
+        while idx < CELLS;
+        wt = gi(gp.well_type, idx);
+        (nq1, oq1, inj1, pw1, po1) = if wt == 1 {
+            dp = gf(gp.well_bhp, idx) - gf(p, idx);
+            if dp > 0.0 {
+                q_in = gf(gp.wi, idx) * LAM_W_MAX * dp;
+                (sf(nq, idx, gf(nq, idx) + q_in), sf(oq, idx, gf(oq, idx) + q_in), inj + q_in, pw, po)
+            } else { (nq, oq, inj, pw, po) }
+        } else if wt == -1 {
+            dp = gf(p, idx) - gf(gp.well_bhp, idx);
+            if dp > 0.0 {
+                qw_out = gf(gp.wi, idx) * gf(wb1.lam_w, idx) * dp;
+                qo_out = gf(gp.wi, idx) * gf(wb1.lam_o, idx) * dp;
+                (
+                    sf(nq, idx, gf(nq, idx) - qw_out),
+                    sf(oq, idx, gf(oq, idx) + (qw_out + qo_out)),
+                    inj,
+                    pw + qw_out,
+                    po + qo_out,
+                )
+            } else { (nq, oq, inj, pw, po) }
+        } else { (nq, oq, inj, pw, po) };
+        oq_v = gf(oq1, idx);
+        denom = if oq_v > 1.0e-12 { oq_v } else { 1.0e-12 };
+        cell_dt = 0.45 * gf(gp.pv, idx) / denom;
+        nq' = nq1;
+        oq' = oq1;
+        inj' = inj1;
+        pw' = pw1;
+        po' = po1;
+        dt' = if cell_dt < dt { cell_dt } else { dt };
+    };
+    dt = clamp_f64(rw.dt, 0.05, 2.0);
+    ru = loop idx {
+        initial .sw = sw_in;
+        while idx < CELLS;
+        next_sw = gf(sw, idx) + dt * gf(rw.nq, idx) / gf(gp.pv, idx);
+        sw' = sf(sw, idx, clamp_f64(next_sw, 0.20, 0.80));
+    };
+    wb2 = wb1 with { net_qw = rw.nq, out_q = rw.oq };
+    TransportRes(wb: wb2, sw: ru.sw, dt:, inj_rate: rw.inj, prod_wat_rate: rw.pw, prod_oil_rate: rw.po)
+}
+
+local run_sim() -> SimResult {
+    ib = init_reservoir();
+    wb0 = WorkBufs(
+        lam_w: alloc_f64(CELLS, 0.0),
+        lam_o: alloc_f64(CELLS, 0.0),
+        pc: alloc_f64(CELLS, 0.0),
+        tx: alloc_f64(CELLS, 0.0),
+        ty: alloc_f64(CELLS, 0.0),
+        diag: alloc_f64(CELLS, 0.0),
+        rhs: alloc_f64(CELLS, 0.0),
+        net_qw: alloc_f64(CELLS, 0.0),
+        out_q: alloc_f64(CELLS, 0.0),
+    );
+    r = loop step {
+        initial .p = ib.p;
+        initial .sw = ib.sw;
+        initial .wb = wb0;
+        initial .dt_est = 0.5;
+        initial .sim_time = 0.0;
+        initial .cum_inj = 0.0;
+        initial .cum_wat = 0.0;
+        initial .cum_oil = 0.0;
+        initial .last_wcut = 0.0;
+        initial .max_res = 0.0;
+        while step < NUM_STEPS;
+        wb2 = eval_mob_and_diag(ib.gp, p, sw, dt_est, wb);
+        wb3 = assemble_faces(ib.gp, p, wb2);
+        p_next = solve_pressure_rb_sor(wb3, p);
+        res = pressure_residual_l2(wb3, p_next);
+        ts = transport_saturation(ib.gp, p_next, wb3, sw);
+        tot_prod = ts.prod_wat_rate + ts.prod_oil_rate;
+        p' = p_next;
+        sw' = ts.sw;
+        wb' = ts.wb;
+        dt_est' = ts.dt;
+        sim_time' = sim_time + ts.dt;
+        cum_inj' = cum_inj + ts.dt * ts.inj_rate;
+        cum_wat' = cum_wat + ts.dt * ts.prod_wat_rate;
+        cum_oil' = cum_oil + ts.dt * ts.prod_oil_rate;
+        last_wcut' = if tot_prod > 1.0e-12 { ts.prod_wat_rate / tot_prod } else { 0.0 };
+        max_res' = if res > max_res { res } else { max_res };
+    };
+    SimResult(
+        p: r.p,
+        sw: r.sw,
+        sim_time: r.sim_time,
+        cum_inj: r.cum_inj,
+        cum_wat: r.cum_wat,
+        cum_oil: r.cum_oil,
+        last_wcut: r.last_wcut,
+        max_res: r.max_res,
+    )
+}
+
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] };
+    parts.concat("")
+}
+
+/// Entrypoint for the 2D two-phase porous-media Darcy flow IMPES reservoir simulator benchmark.
+main(m: MainArgs) -> int {
+    sr = run_sim();
+    sm = loop idx {
+        initial .sum_p = 0.0;
+        initial .sum_sw = 0.0;
+        initial .dig = Hash64();
+        while idx < CELLS;
+        pi = gf(sr.p, idx);
+        swi = gf(sr.sw, idx);
+        sum_p' = sum_p + pi;
+        sum_sw' = sum_sw + swi;
+        d1 = fnv64_step(dig, round_i64(pi * SCALE_E6));
+        dig' = fnv64_step(d1, round_i64(swi * SCALE_E6));
+    };
+    hex = u32_hex(sm.dig.hi) ++ u32_hex(sm.dig.lo);
+    l1 = "bench=sim_black_oil_reservoir_imp n=${GRID_N} steps=${NUM_STEPS} "
+        ++ "sor_iters=${PRESSURE_ITERS} sim_time_e6=${round_i64(sr.sim_time * SCALE_E6)}\n";
+    l2 = "result avg_p_e6=${round_i64(sm.sum_p / f64(CELLS) * SCALE_E6)} "
+        ++ "avg_sw_e6=${round_i64(sm.sum_sw / f64(CELLS) * SCALE_E6)} "
+        ++ "cum_oil_e6=${round_i64(sr.cum_oil * SCALE_E6)} "
+        ++ "cum_wat_e6=${round_i64(sr.cum_wat * SCALE_E6)} "
+        ++ "cum_inj_e6=${round_i64(sr.cum_inj * SCALE_E6)} "
+        ++ "water_cut_e6=${round_i64(sr.last_wcut * SCALE_E6)} "
+        ++ "max_res_e9=${round_i64(sr.max_res * 1.0e9)} fnv64=${hex}\n";
+    m.stdout <- l1 ++ l2;
+    0
+}

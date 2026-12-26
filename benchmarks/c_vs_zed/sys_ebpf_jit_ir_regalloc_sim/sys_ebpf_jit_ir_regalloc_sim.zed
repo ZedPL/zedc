@@ -1,0 +1,830 @@
+//! eBPF-Style JIT SSA IR Liveness, Linear-Scan Register Allocator & Register-VM Simulator (`PortCaps = []`).
+//!
+//! Deterministic 4-stage pipeline over procedurally generated SSA IR programs:
+//!   1. Procedural SSA IR generator with high virtual-register pressure (32..48 vregs > K=8 physical regs),
+//!      forward diamond branches, and counted backward loops.
+//!   2. Iterative backward bitset dataflow liveness analysis (`live_in`/`live_out`) and live-interval
+//!      extraction.
+//!   3. Poletto-Sarkar linear-scan register allocation over `K=8` physical regs (`r0..r7`) with farthest-end
+//!      spill eviction and scratch regs (`r8`, `r9`).
+//!   4. Spill/reload IR rewriting with branch-target remapping, physical-register VM execution, and
+//!      virtual-VM equivalence verification with split-32 FNV-1a 64-bit digests bit-identical to C99.
+
+PortCaps = [];
+
+local BASE_ROUNDS: int = 200;
+
+local PROGS_PER_ROUND: int = 8;
+
+local PKTS_PER_PROG: int = 160;
+
+local K_REGS: int = 8;
+
+local NUM_PHYS_REGS: int = 10;
+
+local SCRATCH_R0: int = 8;
+
+local SCRATCH_R1: int = 9;
+
+local MAX_VREGS: int = 64;
+
+local MAX_SPILLS: int = 64;
+
+local CTX_WORDS: int = 16;
+
+local MAX_VIRT_INSNS: int = 160;
+
+local MAX_PHYS_INSNS: int = 512;
+
+local MAX_VM_STEPS: int = 4096;
+
+local INSN_STRIDE: int = 4;
+
+local MASK32: int = 4294967295;
+
+local U32_MOD: int = 4294967296;
+
+local OP_CONST: int = 0;
+
+local OP_LDCTX: int = 1;
+
+local OP_ADD: int = 2;
+
+local OP_SUB: int = 3;
+
+local OP_XOR: int = 4;
+
+local OP_AND: int = 5;
+
+local OP_OR: int = 6;
+
+local OP_MUL: int = 7;
+
+local OP_SHL: int = 8;
+
+local OP_SHR: int = 9;
+
+local OP_ADDI: int = 10;
+
+local OP_XORI: int = 11;
+
+local OP_CMOV: int = 12;
+
+local OP_BR_LT: int = 13;
+
+local OP_JMP: int = 14;
+
+local OP_RET: int = 15;
+
+local OP_RELOAD: int = 16;
+
+local OP_SPILL: int = 17;
+
+local OFF_USE_LO: int = 0;
+
+local OFF_USE_HI: int = 160;
+
+local OFF_DEF_LO: int = 320;
+
+local OFF_DEF_HI: int = 480;
+
+local OFF_IN_LO: int = 640;
+
+local OFF_IN_HI: int = 800;
+
+local OFF_OUT_LO: int = 960;
+
+local OFF_OUT_HI: int = 1120;
+
+/// Split-32 unsigned 64-bit FNV-1a checksum state.
+struct Fnv64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Aggregated benchmark metrics and checksums.
+struct BenchRes {
+    progs: int = 0,
+    liters: int = 0,
+    intervals: int = 0,
+    reg_assigned: int = 0,
+    spilled: int = 0,
+    reloads: int = 0,
+    stores: int = 0,
+    phys_insns: int = 0,
+    virt_checks: int = 0,
+    mismatches: int = 0,
+    alloc_chk: Fnv64 = Fnv64(),
+    vm_chk: Fnv64 = Fnv64(),
+}
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> @sentinel [];
+
+local umod(a: int, b: int) -> int = a mod b else #divByZero -> @sentinel 0;
+
+local udiv(a: int, b: int) -> int = a div b else #divByZero -> @sentinel 0;
+
+local xorshift32(s: int) -> int {
+    x0 = bitAnd(s, MASK32);
+    x1 = if x0 == 0 { 2463534242 } else { x0 };
+    x2 = bitAnd(bitXor(x1, bitAnd(shl(x1, 13), MASK32)), MASK32);
+    x3 = bitAnd(bitXor(x2, shr(x2, 17)), MASK32);
+    bitAnd(bitXor(x3, bitAnd(shl(x3, 5), MASK32)), MASK32)
+}
+
+local fnv64_u32(h0: Fnv64, v: int) -> Fnv64 {
+    u = bitAnd(v, MASK32);
+    r = loop k {
+        initial .hi = h0.hi;
+        initial .lo = h0.lo;
+        while k < 4;
+        xlo = bitXor(lo, bitAnd(shr(u, k * 8), 255));
+        tlo = xlo * 435;
+        hi' = bitAnd(hi * 435 + xlo * 256 + shr(tlo, 32), MASK32);
+        lo' = bitAnd(tlo, MASK32);
+    };
+    Fnv64(hi: r.hi, lo: r.lo)
+}
+
+local u32_hex(x: int) -> Utf8String {
+    hx = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+    loop k {
+        initial .out = "";
+        while k < 8;
+        out' = out ++ (hx[bitAnd(shr(x, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0");
+    }.out
+}
+
+local op_has_dst(op: int) -> bool = op <= OP_CMOV || op == OP_RELOAD;
+
+local op_has_src1(op: int) -> bool = op >= OP_ADD && op <= OP_CMOV
+    || op == OP_BR_LT
+    || op == OP_RET
+    || op == OP_SPILL;
+
+local op_has_src2(op: int) -> bool = op >= OP_ADD && op <= OP_MUL || op == OP_CMOV || op == OP_BR_LT;
+
+local emit_op(code: [int], n: int, op: int, dst: int, s1: int, s2: int) -> ([int], int) {
+    b = n * INSN_STRIDE;
+    c1 = si(si(si(si(code, b, op), b + 1, dst), b + 2, s1), b + 3, s2);
+    (c1, n + 1)
+}
+
+local gen_ssa_prog(code0: [int], seed: int) -> ([int], int, int) {
+    r0 = xorshift32(seed);
+    base_v = 12 + bitAnd(r0, 3);
+    loop_iters = 4 + bitAnd(shr(r0, 2), 3);
+    tail_ops = 14 + bitAnd(shr(r0, 4), 7);
+
+    p1 = loop i {
+        initial .c = code0;
+        initial .n = 0;
+        initial .nv = 0;
+        initial .rng = r0;
+        while i < base_v;
+        nr = xorshift32(rng);
+        (nc, nn) = if bitAnd(i, 3) == 3 { emit_op(c, n, OP_CONST, nv, 0, bitAnd(nr, 65535)) } else {
+            emit_op(c, n, OP_LDCTX, nv, 0, bitAnd(nr, 15))
+        };
+        c' = nc;
+        n' = nn;
+        nv' = nv + 1;
+        rng' = nr;
+    };
+
+    dag_ops = 14 + bitAnd(p1.rng, 7);
+    p2 = loop i {
+        initial .c = p1.c;
+        initial .n = p1.n;
+        initial .nv = p1.nv;
+        initial .rng = p1.rng;
+        while i < dag_ops && nv < 40;
+        nr = xorshift32(rng);
+        op = OP_ADD + umod(nr, 11);
+        s1 = umod(shr(nr, 4), nv);
+        s2 = if op == OP_SHL || op == OP_SHR { bitAnd(shr(nr, 12), 7) } else if op == OP_ADDI
+            || op == OP_XORI { bitAnd(shr(nr, 12), 4095) } else { umod(shr(nr, 12), nv) };
+        (nc, nn) = emit_op(c, n, op, nv, s1, s2);
+        c' = nc;
+        n' = nn;
+        nv' = nv + 1;
+        rng' = nr;
+    };
+
+    v_merge = p2.nv;
+    nv3 = p2.nv + 1;
+    v_a = umod(p2.rng, nv3 - 1);
+    r3 = xorshift32(p2.rng);
+    v_b = umod(r3, nv3 - 1);
+    (c, n) = emit_op(p2.c, p2.n, OP_CONST, v_merge, 0, 0);
+    br_pc = n;
+    (c, n) = emit_op(c, n, OP_BR_LT, 0, v_a, v_b);
+    v_f1 = nv3;
+    s_f1 = umod(shr(r3, 5), base_v);
+    (c, n) = emit_op(c, n, OP_XOR, v_f1, v_a, s_f1);
+    (c, n) = emit_op(c, n, OP_ADDI, v_merge, v_f1, bitAnd(shr(r3, 9), 1023));
+    jmp_pc = n;
+    (c, n) = emit_op(c, n, OP_JMP, 0, 0, 0);
+    true_pc = n;
+    v_t1 = nv3 + 1;
+    s_t1 = umod(shr(r3, 11), base_v);
+    (c, n) = emit_op(c, n, OP_ADD, v_t1, v_b, s_t1);
+    (c, n) = emit_op(c, n, OP_XORI, v_merge, v_t1, bitAnd(shr(r3, 15), 1023));
+    join_pc = n;
+    c = si(c, br_pc * INSN_STRIDE + 1, true_pc);
+    c = si(c, jmp_pc * INSN_STRIDE + 3, join_pc);
+
+    v_idx = nv3 + 2;
+    v_lim = nv3 + 3;
+    v_acc = nv3 + 4;
+    (c, n) = emit_op(c, n, OP_CONST, v_idx, 0, 0);
+    (c, n) = emit_op(c, n, OP_CONST, v_lim, 0, loop_iters);
+    (c, n) = emit_op(c, n, OP_XOR, v_acc, v_merge, 0);
+    loop_hdr = n;
+    v_lt1 = nv3 + 5;
+    v_lt2 = nv3 + 6;
+    tap0 = umod(r3, base_v);
+    tap1 = umod(shr(r3, 7), base_v);
+    (c, n) = emit_op(c, n, OP_ADD, v_lt1, v_acc, tap0);
+    (c, n) = emit_op(c, n, OP_MUL, v_lt2, v_lt1, tap1);
+    (c, n) = emit_op(c, n, OP_XOR, v_acc, v_acc, v_lt2);
+    (c, n) = emit_op(c, n, OP_ADDI, v_idx, v_idx, 1);
+    (c, n) = emit_op(c, n, OP_BR_LT, loop_hdr, v_idx, v_lim);
+    nv4 = nv3 + 7;
+
+    p5 = loop i {
+        initial .cc = c;
+        initial .nn = n;
+        initial .nv = nv4;
+        initial .cur = v_acc;
+        initial .rng = r3;
+        while i < tail_ops && nv < MAX_VREGS - 1 && nn < MAX_VIRT_INSNS - 2;
+        nr = xorshift32(rng);
+        tap = umod(nr, nv - 1);
+        m4 = bitAnd(i, 3);
+        op = if m4 == 0 { OP_ADD } else if m4 == 1 { OP_XOR } else if m4 == 2 { OP_SUB } else { OP_CMOV };
+        (nc, n2) = emit_op(cc, nn, op, nv, cur, tap);
+        cc' = nc;
+        nn' = n2;
+        cur' = nv;
+        nv' = nv + 1;
+        rng' = nr;
+    };
+    (cf, nf) = emit_op(p5.cc, p5.nn, OP_RET, 0, p5.cur, 0);
+    (cf, nf, p5.nv)
+}
+
+local compute_liveness(code: [int], n: int, nv: int, lb0: [int], sb0: [int], ivs0: [int], ive0: [int]) -> (
+    int,
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    init = loop pc {
+        initial .lb = lb0;
+        initial .sb = sb0;
+        while pc < n;
+        b = pc * INSN_STRIDE;
+        op = gi(code, b);
+        dst = gi(code, b + 1);
+        s1 = gi(code, b + 2);
+        s2 = gi(code, b + 3);
+        ul0 = if op_has_src1(op) && s1 < 32 { shl(1, s1) } else { 0 };
+        uh0 = if op_has_src1(op) && s1 >= 32 { shl(1, s1 - 32) } else { 0 };
+        ul = if op_has_src2(op) && s2 < 32 { bitOr(ul0, shl(1, s2)) } else { ul0 };
+        uh = if op_has_src2(op) && s2 >= 32 { bitOr(uh0, shl(1, s2 - 32)) } else { uh0 };
+        dl = if op_has_dst(op) && dst < 32 { shl(1, dst) } else { 0 };
+        dh = if op_has_dst(op) && dst >= 32 { shl(1, dst - 32) } else { 0 };
+        l1 = si(
+            si(si(si(lb, OFF_USE_LO + pc, ul), OFF_USE_HI + pc, uh), OFF_DEF_LO + pc, dl),
+            OFF_DEF_HI + pc,
+            dh,
+        );
+        l2 = si(si(si(si(l1, OFF_IN_LO + pc, 0), OFF_IN_HI + pc, 0), OFF_OUT_LO + pc, 0), OFF_OUT_HI + pc, 0);
+        sc0 = if op == OP_RET { -1 } else if op == OP_JMP { s2 } else if op == OP_BR_LT { pc + 1 } else if pc
+            + 1
+            < n { pc + 1 } else { -1 };
+        sc1 = if op == OP_BR_LT { dst } else { -1 };
+        lb' = l2;
+        sb' = si(si(sb, pc * 2, sc0), pc * 2 + 1, sc1);
+    };
+
+    fp = loop it {
+        initial .lb = init.lb;
+        initial .chg = 1;
+        initial .iters = 0;
+        while chg != 0 && it < 64;
+        sw = loop k {
+            initial .l = lb;
+            initial .c = 0;
+            while k < n;
+            pc = n - 1 - k;
+            sc0 = gi(init.sb, pc * 2);
+            sc1 = gi(init.sb, pc * 2 + 1);
+            ol0 = if sc0 >= 0 { gi(l, OFF_IN_LO + sc0) } else { 0 };
+            oh0 = if sc0 >= 0 { gi(l, OFF_IN_HI + sc0) } else { 0 };
+            ol = if sc1 >= 0 { bitOr(ol0, gi(l, OFF_IN_LO + sc1)) } else { ol0 };
+            oh = if sc1 >= 0 { bitOr(oh0, gi(l, OFF_IN_HI + sc1)) } else { oh0 };
+            nl = bitOr(gi(l, OFF_USE_LO + pc), bitAnd(ol, bitXor(gi(l, OFF_DEF_LO + pc), MASK32)));
+            nh = bitOr(gi(l, OFF_USE_HI + pc), bitAnd(oh, bitXor(gi(l, OFF_DEF_HI + pc), MASK32)));
+            diff = ol != gi(l, OFF_OUT_LO + pc)
+                || oh != gi(l, OFF_OUT_HI + pc)
+                || nl != gi(l, OFF_IN_LO + pc)
+                || nh != gi(l, OFF_IN_HI + pc);
+            if diff {
+                l1 = si(
+                    si(si(si(l, OFF_OUT_LO + pc, ol), OFF_OUT_HI + pc, oh), OFF_IN_LO + pc, nl),
+                    OFF_IN_HI + pc,
+                    nh,
+                );
+                l' = l1;
+                c' = 1;
+            };
+        };
+        lb' = sw.l;
+        chg' = sw.c;
+        iters' = iters + 1;
+    };
+
+    iv0 = loop v {
+        initial .s = ivs0;
+        initial .e = ive0;
+        while v < nv;
+        s' = si(s, v, n);
+        e' = si(e, v, -1);
+    };
+
+    ivf = loop pc {
+        initial .s = iv0.s;
+        initial .e = iv0.e;
+        while pc < n;
+        ml = bitOr(
+            bitOr(gi(fp.lb, OFF_IN_LO + pc), gi(fp.lb, OFF_OUT_LO + pc)),
+            bitOr(gi(fp.lb, OFF_DEF_LO + pc), gi(fp.lb, OFF_USE_LO + pc)),
+        );
+        mh = bitOr(
+            bitOr(gi(fp.lb, OFF_IN_HI + pc), gi(fp.lb, OFF_OUT_HI + pc)),
+            bitOr(gi(fp.lb, OFF_DEF_HI + pc), gi(fp.lb, OFF_USE_HI + pc)),
+        );
+        inner = loop v {
+            initial .ss = s;
+            initial .ee = e;
+            while v < nv;
+            live = if v < 32 { bitAnd(shr(ml, v), 1) } else { bitAnd(shr(mh, v - 32), 1) };
+            if live != 0 {
+                ss' = if pc < gi(ss, v) { si(ss, v, pc) } else { ss };
+                ee' = if pc > gi(ee, v) { si(ee, v, pc) } else { ee };
+            };
+        };
+        s' = inner.ss;
+        e' = inner.ee;
+    };
+    (fp.iters, fp.lb, init.sb, ivf.s, ivf.e)
+}
+
+local insert_active_sorted(act0: [int], alen: int, iv_end: [int], v: int) -> ([int], int) {
+    ev = gi(iv_end, v);
+    sh = loop {
+        initial .a = act0;
+        initial .pos = alen;
+        while pos > 0 && gi(iv_end, gi(a, pos - 1)) > ev;
+        a' = si(a, pos, gi(a, pos - 1));
+        pos' = pos - 1;
+    };
+    (si(sh.a, sh.pos, v), alen + 1)
+}
+
+local linear_scan_alloc(
+    nv: int,
+    iv_start: [int],
+    iv_end: [int],
+    vp0: [int],
+    vs0: [int],
+    ord0: [int],
+    act0: [int],
+) -> (int, int, int, [int], [int], [int], [int]) {
+    srt = loop v {
+        initial .vp = vp0;
+        initial .vs = vs0;
+        initial .ord = ord0;
+        initial .olen = 0;
+        while v < nv;
+        vp1 = si(vp, v, -1);
+        vs1 = si(vs, v, -1);
+        st = gi(iv_start, v);
+        if gi(iv_end, v) >= st {
+            ins = loop {
+                initial .o = ord;
+                initial .pos = olen;
+                while pos > 0
+                    && (gi(iv_start, gi(o, pos - 1)) > st
+                        || gi(iv_start, gi(o, pos - 1)) == st && gi(o, pos - 1) > v);
+                o' = si(o, pos, gi(o, pos - 1));
+                pos' = pos - 1;
+            };
+            ord' = si(ins.o, ins.pos, v);
+            olen' = olen + 1;
+        };
+        vp' = vp1;
+        vs' = vs1;
+    };
+
+    sc = loop idx {
+        initial .vp = srt.vp;
+        initial .vs = srt.vs;
+        initial .act = act0;
+        initial .alen = 0;
+        initial .fmask = shl(1, K_REGS) - 1;
+        initial .nspill = 0;
+        while idx < srt.olen;
+        v = gi(srt.ord, idx);
+        vst = gi(iv_start, v);
+
+        ex = loop a {
+            initial .ac = act;
+            initial .keep = 0;
+            initial .fm = fmask;
+            while a < alen;
+            av = gi(ac, a);
+            if gi(iv_end, av) < vst {
+                fm' = bitOr(fm, shl(1, gi(vp, av)));
+            } else {
+                ac' = si(ac, keep, av);
+                keep' = keep + 1;
+            };
+        };
+
+        if ex.fm != 0 {
+            fr = loop {
+                initial .r = 0;
+                while bitAnd(shr(ex.fm, r), 1) == 0;
+                r' = r + 1;
+            }.r;
+            fm2 = bitAnd(ex.fm, bitXor(shl(1, fr), MASK32));
+            vp2 = si(vp, v, fr);
+            (ac2, al2) = insert_active_sorted(ex.ac, ex.keep, iv_end, v);
+            vp' = vp2;
+            act' = ac2;
+            alen' = al2;
+            fmask' = fm2;
+        } else {
+            cand = gi(ex.ac, ex.keep - 1);
+            if gi(iv_end, cand) > gi(iv_end, v) {
+                cr = gi(vp, cand);
+                vp2 = si(si(vp, cand, -1), v, cr);
+                vs2 = si(vs, cand, nspill);
+                (ac2, al2) = insert_active_sorted(ex.ac, ex.keep - 1, iv_end, v);
+                vp' = vp2;
+                vs' = vs2;
+                act' = ac2;
+                alen' = al2;
+                fmask' = ex.fm;
+                nspill' = nspill + 1;
+            } else {
+                vs' = si(vs, v, nspill);
+                act' = ex.ac;
+                alen' = ex.keep;
+                fmask' = ex.fm;
+                nspill' = nspill + 1;
+            };
+        };
+    };
+
+    cnt = loop v {
+        initial .ra = 0;
+        initial .sp = 0;
+        while v < nv;
+        if gi(sc.vp, v) >= 0 {
+            ra' = ra + 1;
+        };
+        if gi(sc.vs, v) >= 0 {
+            sp' = sp + 1;
+        };
+    };
+    (srt.olen, cnt.ra, cnt.sp, sc.vp, sc.vs, srt.ord, sc.act)
+}
+
+local rewrite_spills(vcode: [int], n: int, vp: [int], vs: [int], pcode0: [int], pmap0: [int]) -> (
+    int,
+    int,
+    int,
+    [int],
+    [int],
+) {
+    rw = loop pc {
+        initial .pc_out = pcode0;
+        initial .pmap = pmap0;
+        initial .out_n = 0;
+        initial .rl = 0;
+        initial .st = 0;
+        while pc < n;
+        pm1 = si(pmap, pc, out_n);
+        b = pc * INSN_STRIDE;
+        op = gi(vcode, b);
+        dst = gi(vcode, b + 1);
+        s1 = gi(vcode, b + 2);
+        s2 = gi(vcode, b + 3);
+
+        (c1, n1, p_s1, rl1) = if op_has_src1(op) {
+            if gi(vp, s1) >= 0 { (pc_out, out_n, gi(vp, s1), rl) } else {
+                (ca, na) = emit_op(pc_out, out_n, OP_RELOAD, SCRATCH_R0, 0, gi(vs, s1));
+                (ca, na, SCRATCH_R0, rl + 1)
+            }
+        } else { (pc_out, out_n, s1, rl) };
+
+        (c2, n2, p_s2, rl2) = if op_has_src2(op) {
+            if gi(vp, s2) >= 0 { (c1, n1, gi(vp, s2), rl1) } else {
+                (cb, nb) = emit_op(c1, n1, OP_RELOAD, SCRATCH_R1, 0, gi(vs, s2));
+                (cb, nb, SCRATCH_R1, rl1 + 1)
+            }
+        } else { (c1, n1, s2, rl1) };
+
+        (p_dst, need_st, st_slot) = if op_has_dst(op) {
+            if gi(vp, dst) >= 0 { (gi(vp, dst), 0, 0) } else { (SCRATCH_R0, 1, gi(vs, dst)) }
+        } else { (dst, 0, 0) };
+
+        (c3, n3) = emit_op(c2, n2, op, p_dst, p_s1, p_s2);
+        (c4, n4, st1) = if need_st != 0 {
+            (cd, nd) = emit_op(c3, n3, OP_SPILL, 0, SCRATCH_R0, st_slot);
+            (cd, nd, st + 1)
+        } else { (c3, n3, st) };
+        pc_out' = c4;
+        pmap' = pm1;
+        out_n' = n4;
+        rl' = rl2;
+        st' = st1;
+    };
+
+    fix = loop pc {
+        initial .p = rw.pc_out;
+        while pc < rw.out_n;
+        b = pc * INSN_STRIDE;
+        op = gi(p, b);
+        if op == OP_BR_LT {
+            p' = si(p, b + 1, gi(rw.pmap, gi(p, b + 1)));
+        } else if op == OP_JMP {
+            p' = si(p, b + 3, gi(rw.pmap, gi(p, b + 3)));
+        };
+    };
+    (rw.out_n, rw.rl, rw.st, fix.p, rw.pmap)
+}
+
+local exec_vm(code: [int], n: int, ctx: [int], num_regs: int, regs0: [int], spills0: [int]) -> (
+    int,
+    int,
+    [int],
+    [int],
+) {
+    rclr = loop i {
+        initial .a = regs0;
+        while i < num_regs;
+        a' = si(a, i, 0);
+    }.a;
+    sclr = loop i {
+        initial .a = spills0;
+        while i < MAX_SPILLS;
+        a' = si(a, i, 0);
+    }.a;
+
+    lp = loop {
+        initial .rg = rclr;
+        initial .sp = sclr;
+        initial .pc = 0;
+        initial .steps = 0;
+        initial .ret_val = 0;
+        initial .done = 0;
+        while done == 0 && pc >= 0 && pc < n && steps < MAX_VM_STEPS;
+        b = pc * INSN_STRIDE;
+        op = gi(code, b);
+        dst = gi(code, b + 1);
+        s1 = gi(code, b + 2);
+        s2 = gi(code, b + 3);
+        steps' = steps + 1;
+
+        if op == OP_CONST {
+            rg' = si(rg, dst, bitAnd(s2, MASK32));
+            pc' = pc + 1;
+        } else if op == OP_LDCTX {
+            rg' = si(rg, dst, gi(ctx, bitAnd(s2, 15)));
+            pc' = pc + 1;
+        } else if op == OP_ADD {
+            rg' = si(rg, dst, bitAnd(gi(rg, s1) + gi(rg, s2), MASK32));
+            pc' = pc + 1;
+        } else if op == OP_SUB {
+            rg' = si(rg, dst, bitAnd(gi(rg, s1) + U32_MOD - gi(rg, s2), MASK32));
+            pc' = pc + 1;
+        } else if op == OP_XOR {
+            rg' = si(rg, dst, bitXor(gi(rg, s1), gi(rg, s2)));
+            pc' = pc + 1;
+        } else if op == OP_AND {
+            rg' = si(rg, dst, bitAnd(gi(rg, s1), gi(rg, s2)));
+            pc' = pc + 1;
+        } else if op == OP_OR {
+            rg' = si(rg, dst, bitOr(gi(rg, s1), gi(rg, s2)));
+            pc' = pc + 1;
+        } else if op == OP_MUL {
+            a = bitAnd(gi(rg, s1), 65535);
+            c = bitOr(bitAnd(gi(rg, s2), 65535), 1);
+            rg' = si(rg, dst, bitAnd(a * c, MASK32));
+            pc' = pc + 1;
+        } else if op == OP_SHL {
+            rg' = si(rg, dst, bitAnd(shl(gi(rg, s1), bitAnd(s2, 7)), MASK32));
+            pc' = pc + 1;
+        } else if op == OP_SHR {
+            rg' = si(rg, dst, shr(gi(rg, s1), bitAnd(s2, 7)));
+            pc' = pc + 1;
+        } else if op == OP_ADDI {
+            rg' = si(rg, dst, bitAnd(gi(rg, s1) + s2, MASK32));
+            pc' = pc + 1;
+        } else if op == OP_XORI {
+            rg' = si(rg, dst, bitXor(gi(rg, s1), bitAnd(s2, MASK32)));
+            pc' = pc + 1;
+        } else if op == OP_CMOV {
+            v1 = gi(rg, s1);
+            v2 = gi(rg, s2);
+            rg' = si(rg, dst, if bitAnd(bitXor(v1, v2), 1) != 0 { v1 } else { v2 });
+            pc' = pc + 1;
+        } else if op == OP_BR_LT {
+            pc' = if gi(rg, s1) < gi(rg, s2) { dst } else { pc + 1 };
+        } else if op == OP_JMP {
+            pc' = s2;
+        } else if op == OP_RELOAD {
+            rg' = si(rg, dst, gi(sp, s2));
+            pc' = pc + 1;
+        } else if op == OP_SPILL {
+            sp' = si(sp, s2, gi(rg, s1));
+            pc' = pc + 1;
+        } else {
+            ret_val' = gi(rg, s1);
+            done' = 1;
+        };
+    };
+    (lp.ret_val, lp.steps, lp.rg, lp.sp)
+}
+
+local run_pkts(
+    vcode: [int],
+    vn: int,
+    nv: int,
+    pcode: [int],
+    pn: int,
+    prng0: int,
+    ctx0: [int],
+    rg0: [int],
+    sp0: [int],
+    chk0: Fnv64,
+) -> (int, int, int, int, Fnv64, [int], [int], [int]) {
+    lp = loop k {
+        initial .prng = prng0;
+        initial .ctx = ctx0;
+        initial .rg = rg0;
+        initial .sp = sp0;
+        initial .chk = chk0;
+        initial .pinsns = 0;
+        initial .vchecks = 0;
+        initial .mm = 0;
+        while k < PKTS_PER_PROG;
+        cf = loop w {
+            initial .r = prng;
+            initial .c = ctx;
+            while w < CTX_WORDS;
+            nr = xorshift32(r);
+            r' = nr;
+            c' = si(c, w, nr);
+        };
+        (pval, psteps, rg1, sp1) = exec_vm(pcode, pn, cf.c, NUM_PHYS_REGS, rg, sp);
+        ch1 = fnv64_u32(fnv64_u32(chk, pval), psteps);
+        if bitAnd(k, 15) == 0 {
+            (vval, _, rg2, sp2) = exec_vm(vcode, vn, cf.c, nv, rg1, sp1);
+            prng' = cf.r;
+            ctx' = cf.c;
+            rg' = rg2;
+            sp' = sp2;
+            chk' = ch1;
+            pinsns' = pinsns + psteps;
+            vchecks' = vchecks + 1;
+            mm' = if vval != pval { mm + 1 } else { mm };
+        } else {
+            prng' = cf.r;
+            ctx' = cf.c;
+            rg' = rg1;
+            sp' = sp1;
+            chk' = ch1;
+            pinsns' = pinsns + psteps;
+        };
+    };
+    (lp.prng, lp.pinsns, lp.vchecks, lp.mm, lp.chk, lp.ctx, lp.rg, lp.sp)
+}
+
+local run_suite(rounds: int) -> BenchRes {
+    total = rounds * PROGS_PER_ROUND;
+    lp = loop idx {
+        initial .vcode = for _ in 0..<MAX_VIRT_INSNS * INSN_STRIDE { 0 };
+        initial .pcode = for _ in 0..<MAX_PHYS_INSNS * INSN_STRIDE { 0 };
+        initial .lb = for _ in 0..<MAX_VIRT_INSNS * 8 { 0 };
+        initial .sb = for _ in 0..<MAX_VIRT_INSNS * 2 { 0 };
+        initial .ivs = for _ in 0..<MAX_VREGS { 0 };
+        initial .ive = for _ in 0..<MAX_VREGS { 0 };
+        initial .vp = for _ in 0..<MAX_VREGS { 0 };
+        initial .vs = for _ in 0..<MAX_VREGS { 0 };
+        initial .ord = for _ in 0..<MAX_VREGS { 0 };
+        initial .act = for _ in 0..<K_REGS + 1 { 0 };
+        initial .pmap = for _ in 0..<MAX_VIRT_INSNS { 0 };
+        initial .ctx = for _ in 0..<CTX_WORDS { 0 };
+        initial .rg = for _ in 0..<MAX_VREGS { 0 };
+        initial .sp = for _ in 0..<MAX_SPILLS { 0 };
+        initial .prng = 2654435769;
+        initial .tot_lit = 0;
+        initial .tot_iv = 0;
+        initial .tot_ra = 0;
+        initial .tot_sp = 0;
+        initial .tot_rl = 0;
+        initial .tot_st = 0;
+        initial .tot_pi = 0;
+        initial .tot_vc = 0;
+        initial .tot_mm = 0;
+        initial .achk = Fnv64();
+        initial .vchk = Fnv64();
+        while idx < total;
+
+        r = udiv(idx, PROGS_PER_ROUND);
+        p = umod(idx, PROGS_PER_ROUND);
+        pseed = bitAnd(r * 1315423911 + p * 2654435761 + 1367130551, MASK32);
+        (vc1, vn, nv) = gen_ssa_prog(vcode, pseed);
+        (lit, lb1, sb1, ivs1, ive1) = compute_liveness(vc1, vn, nv, lb, sb, ivs, ive);
+        (ivc, ra, spc, vp1, vs1, ord1, act1) = linear_scan_alloc(nv, ivs1, ive1, vp, vs, ord, act);
+        (pn, rl, st, pc1, pm1) = rewrite_spills(vc1, vn, vp1, vs1, pcode, pmap);
+
+        ah0 = fnv64_u32(fnv64_u32(achk, lit), pn);
+        ah1 = loop v {
+            initial .h = ah0;
+            while v < nv;
+            packed = bitOr(
+                bitOr(bitAnd(gi(ivs1, v), 255), shl(bitAnd(gi(ive1, v), 255), 8)),
+                bitOr(shl(bitAnd(gi(vp1, v) + 1, 15), 16), shl(bitAnd(gi(vs1, v) + 1, 255), 20)),
+            );
+            h' = fnv64_u32(h, packed);
+        }.h;
+
+        (prng1, pi, vc, mm, vchk1, ctx1, rg1, sp1) = run_pkts(vc1, vn, nv, pc1, pn, prng, ctx, rg, sp, vchk);
+        vcode' = vc1;
+        pcode' = pc1;
+        lb' = lb1;
+        sb' = sb1;
+        ivs' = ivs1;
+        ive' = ive1;
+        vp' = vp1;
+        vs' = vs1;
+        ord' = ord1;
+        act' = act1;
+        pmap' = pm1;
+        ctx' = ctx1;
+        rg' = rg1;
+        sp' = sp1;
+        prng' = prng1;
+        tot_lit' = tot_lit + lit;
+        tot_iv' = tot_iv + ivc;
+        tot_ra' = tot_ra + ra;
+        tot_sp' = tot_sp + spc;
+        tot_rl' = tot_rl + rl;
+        tot_st' = tot_st + st;
+        tot_pi' = tot_pi + pi;
+        tot_vc' = tot_vc + vc;
+        tot_mm' = tot_mm + mm;
+        achk' = ah1;
+        vchk' = vchk1;
+    };
+
+    BenchRes(
+        progs: total,
+        liters: lp.tot_lit,
+        intervals: lp.tot_iv,
+        reg_assigned: lp.tot_ra,
+        spilled: lp.tot_sp,
+        reloads: lp.tot_rl,
+        stores: lp.tot_st,
+        phys_insns: lp.tot_pi,
+        virt_checks: lp.tot_vc,
+        mismatches: lp.tot_mm,
+        alloc_chk: lp.achk,
+        vm_chk: lp.vchk,
+    )
+}
+
+/// CLI entrypoint for the eBPF JIT SSA IR liveness, linear-scan regalloc & VM simulator benchmark.
+main(m: MainArgs) -> int {
+    scale = 1;
+    rounds = scale * BASE_ROUNDS;
+    res = run_suite(rounds);
+    ahx = u32_hex(res.alloc_chk.hi) ++ u32_hex(res.alloc_chk.lo);
+    vhx = u32_hex(res.vm_chk.hi) ++ u32_hex(res.vm_chk.lo);
+    l1 = "sys_ebpf_jit_ir_regalloc_sim scale=${scale} rounds=${rounds}"
+        ++ " progs=${res.progs} k=${K_REGS}\n";
+    l2 = "regalloc liveness_iters=${res.liters} intervals=${res.intervals}"
+        ++ " reg_assigned=${res.reg_assigned} spilled=${res.spilled}"
+        ++ " reloads=${res.reloads} stores=${res.stores} fnv64=${ahx}\n";
+    l3 = "vm_exec phys_insns=${res.phys_insns} virt_checks=${res.virt_checks}"
+        ++ " mismatches=${res.mismatches} fnv64=${vhx}\n";
+    m.stdout <- l1 ++ l2 ++ l3;
+    0
+}
