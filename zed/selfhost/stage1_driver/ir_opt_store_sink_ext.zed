@@ -1,0 +1,387 @@
+//! Pure extension helpers (`PortCaps = []`) for `ir_opt_store_sink`, `ir_opt_fp_licm`, `ir_opt_gvn_cse`, and
+//! `ir_opt_licm_scalar`: cross-block dominating store-to-load forwarding, `f64` phi candidate discovery,
+//! dominator flat-array hoisting, and dependency-ordered fast-guard conjunction emission.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_build.{IrBuilder, irb_emit};
+import stage1_driver.ir_opt_licm_arr_dom.{hoist_flat_chains, match_flat_chain};
+import stage1_driver.ir_opt_mem_licm_ext.{licm_unfold_addr};
+import stage1_driver.ir_opt_mem_licm_helpers.{LicmEdges, licm_build_edges, licm_has_edge};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_pmu_helpers_ext.{pmu_build_blk_writes, pmu_path_mem_clean};
+import stage1_driver.lower_frames.{ExtPool};
+
+local S2L = { #slot_bytes -> 8, #rc -> -16 };
+
+local struct DomS2lCtx { f: IrFunc, dom: DomTree, e: LicmEdges, vb: [int], bst: [int] }
+
+local is_st(op: int) -> bool = op == IR[#store_i64] || op == IR[#store_f64];
+
+local is_ld(op: int) -> bool = op == IR[#load_i64] || op == IR[#load_f64];
+
+local blk_clobbers(f: IrFunc, blk: int, lb: int, lo: int) -> bool {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    loop k {
+        initial .bad = false;
+        while k < bl && !bad;
+        (idx, o) = (bs + k, gi(f.ops, bs + k, -1));
+        if ir_is_call(o) || o == IR[#wipe] || gi(f.secret, idx, 0) != 0 {
+            bad' = true;
+        } else if is_st(o) {
+            (sb, so) = licm_unfold_addr(f, gi(f.a0, idx, -1), gi(f.imm, idx, 0));
+            bad' = !(sb == lb && (so - lo >= S2L[#slot_bytes] || so - lo <= -S2L[#slot_bytes]));
+        };
+    }.bad
+}
+
+local path_slot_clean(f: IrFunc, e: LicmEdges, u: int, d: int, lb: int, lo: int) -> bool = loop {
+    initial .vis = fill_ints(f.num_blocks, 0);
+    initial .wl = [u];
+    initial .hd = 0;
+    initial .ok = true;
+    while hd < wl.len && ok;
+    cur = gi(wl, hd, 0);
+    hd' = hd + 1;
+    st = loop p {
+        initial .v = vis;
+        initial .q = wl;
+        initial .o = true;
+        while p < f.num_blocks && o;
+        if p != d && licm_has_edge(e, p, cur) {
+            (v', q', o') = if blk_clobbers(f, p, lb, lo) { (v, q, false) } else if gi(v, p, 0) == 0 {
+                (si(v, p, 1), q.push(p), true)
+            } else { (v, q, true) };
+        };
+    };
+    (vis', wl', ok') = (st.v, st.q, st.o);
+}.ok;
+
+local dom_blk_st_val(f: IrFunc, d: int, lb: int, lo: int, isf: int) -> int {
+    (bs, bl) = (gi(f.block_start, d, 0), gi(f.block_len, d, 0));
+    loop k {
+        initial .rv = -1;
+        while k < bl;
+        (idx, o) = (bs + k, gi(f.ops, bs + k, -1));
+        if ir_is_call(o) || o == IR[#wipe] || gi(f.secret, idx, 0) != 0 {
+            rv' = -1;
+        } else if is_st(o) {
+            (sb, so) = licm_unfold_addr(f, gi(f.a0, idx, -1), gi(f.imm, idx, 0));
+            sf = if o == IR[#store_f64] then 1 else 0;
+            if sb == lb && so == lo {
+                rv' = if sf == isf then gi(f.a1, idx, -1) else -1;
+            } else if !(sb == lb && (so - lo >= S2L[#slot_bytes] || so - lo <= -S2L[#slot_bytes])) {
+                rv' = -1;
+            };
+        };
+    }.rv
+}
+
+local dom_s2l_find_hit(c: DomS2lCtx, u: int, idx: int, lb: int, lo: int, isf: int) -> int = loop d {
+    initial .h = -1;
+    while d < u && h < 0;
+    if gi(c.bst, d, 0) != 0 && gi(c.dom.tin, d, 0) > 0 && ir_dom_dominates(c.dom, d, u) {
+        cv = dom_blk_st_val(c.f, d, lb, lo, isf);
+        if cv >= 0
+            && cv < idx
+            && ir_dom_dominates(c.dom, gi(c.vb, cv, -1), u)
+            && path_slot_clean(c.f, c.e, u, d, lb, lo) {
+            h' = cv;
+        };
+    };
+}.h;
+
+local dom_s2l_scan_blk(c: DomS2lCtx, u: int, fwd: [int], cnt: int) -> ([int], int) {
+    f = c.f;
+    (bs, bl) = (gi(f.block_start, u, 0), gi(f.block_len, u, 0));
+    inn = loop k {
+        initial .fw = fwd;
+        initial .cc = cnt;
+        initial .sb: [int] = [];
+        initial .so: [int] = [];
+        initial .clob = false;
+        while k < bl;
+        (idx, o) = (bs + k, gi(f.ops, bs + k, -1));
+        if ir_is_call(o) || o == IR[#wipe] || gi(f.secret, idx, 0) != 0 {
+            clob' = true;
+        } else if is_st(o) {
+            (nb, no) = licm_unfold_addr(f, gi(f.a0, idx, -1), gi(f.imm, idx, 0));
+            (sb', so') = (sb.push(nb), so.push(no));
+        } else if is_ld(o) && !clob {
+            (lb, lo) = licm_unfold_addr(f, gi(f.a0, idx, -1), gi(f.imm, idx, 0));
+            ok_l = lo != S2L[#rc]
+                && loop m {
+                    initial .ok = true;
+                    while m < sb.len && ok;
+                    d = gi(so, m, 0) - lo;
+                    ok' = gi(sb, m, -1) == lb && (d >= S2L[#slot_bytes] || d <= -S2L[#slot_bytes]);
+                }.ok;
+            if ok_l {
+                hit = dom_s2l_find_hit(c, u, idx, lb, lo, if o == IR[#load_f64] then 1 else 0);
+                if hit >= 0 {
+                    (fw', cc') = (si(fw, idx, hit), cc + 1);
+                };
+            };
+        };
+    };
+    (inn.fw, inn.cc)
+}
+
+local dom_s2l_rebuild(f: IrFunc, fwd: [int]) -> IrFunc {
+    vm = loop i {
+        initial .m = fill_ints(f.ops.len, -1);
+        initial .cur = 0;
+        while i < f.ops.len;
+        rv = gi(fwd, i, -1);
+        (m', cur') = if rv >= 0 then (si(m, i, gi(m, rv, rv)), cur) else (si(m, i, cur), cur + 1);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            a' = if gi(fwd, idx, -1) < 0 { ir_remap_inst(f, idx, vm, 0, f.num_blocks, false, a) } else { a };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Fail-closed cross-block dominating Store-to-Load Forwarding across clean intermediate CFG paths.
+ss_run_dom_s2l(f: IrFunc) -> (IrFunc, int) {
+    has_st = f.num_blocks >= 2
+        && loop i {
+            initial .h = false;
+            while i < f.ops.len && !h;
+            h' = is_st(gi(f.ops, i, -1));
+        }.h;
+    vb = if has_st then match ir_build_block_map(f) { #invalidIr -> @sentinel [], m -> m } else [];
+    if vb.len != f.ops.len { (f, 0) } else {
+        match ir_build_dom_tree(f) {
+            #invalidIr -> (f, 0),
+            dom -> {
+                e = licm_build_edges(f);
+                bst = for b in 0..<f.num_blocks {
+                    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                    if loop k {
+                        initial .h = false;
+                        while k < bl && !h;
+                        h' = is_st(gi(f.ops, bs + k, -1));
+                    }.h then 1 else 0
+                };
+                ctx = DomS2lCtx(f:, dom:, e:, vb:, bst:);
+                sc = loop u {
+                    initial .fwd = fill_ints(f.ops.len, -1);
+                    initial .cnt = 0;
+                    while u < f.num_blocks;
+                    (fwd', cnt') = dom_s2l_scan_blk(ctx, u, fwd, cnt);
+                };
+                if sc.cnt == 0 { (f, 0) } else {
+                    cand = dom_s2l_rebuild(f, sc.fwd);
+                    if ir_validate(cand) is [int] then (cand, sc.cnt) else (f, 0)
+                }
+            },
+        }
+    }
+}
+
+local mark_sl(m0: [int], xs: [int], s: int, l: int, add1: bool) -> [int] = loop k {
+    initial .m = m0;
+    while k < l;
+    v = gi(xs, s + k, -1);
+    m' = if v >= 0 then si(m, v, if add1 then gi(m, v, 0) + 1 else 1) else m;
+}.m;
+
+local f64_phi_uses(f0: IrFunc) -> ([int], [int], [int]) {
+    n = f0.ops.len;
+    us = loop i {
+        initial .bad = fill_ints(n, 0);
+        initial .fu = fill_ints(n, 0);
+        initial .inc = fill_ints(n, 0);
+        while i < n;
+        (o, u0, u1, u2) = (gi(f0.ops, i, -1), gi(f0.a0, i, -1), gi(f0.a1, i, -1), gi(f0.a2, i, -1));
+        fb = o == IR[#f64_from_bits] && gi(f0.secret, i, 0) == 0;
+        b1 = if ir_uses_a0(o) && !fb && u0 >= 0 then si(bad, u0, 1) else bad;
+        b2 = if ir_uses_a1(o) && u1 >= 0 then si(b1, u1, 1) else b1;
+        b3 = if ir_uses_a2(o) && u2 >= 0 then si(b2, u2, 1) else b2;
+        fu' = if fb && u0 >= 0 then si(fu, u0, gi(fu, u0, 0) + 1) else fu;
+        bad' = if ir_uses_call_args(o) then mark_sl(b3, f0.call_args, u1, u2, false) else b3;
+        inc' = if o == IR[#jmp] then mark_sl(inc, f0.phi_dsts, u1, u2, true) else inc;
+    };
+    (us.bad, us.fu, us.inc)
+}
+
+/// Identifies `TY_I64` `block_param` cycles used strictly by `IR_F64_FROM_BITS` for `TY_F64` promotion.
+ss_find_f64_phi_cands(f0: IrFunc, vb: [int]) -> ([int], bool) {
+    n = f0.ops.len;
+    (bad, fu, inc) = f64_phi_uses(f0);
+    p0 = for i in 0..<n {
+        if gi(f0.ops, i, -1) == IR[#block_param]
+            && gi(f0.types, i, -1) == TY[#i64]
+            && gi(f0.secret, i, 0) == 0
+            && gi(bad, i, 0) == 0
+            && gi(inc, i, 0) > 0 then 1 else 0
+    };
+    p1 = loop rd {
+        initial .p = p0;
+        initial .go = true;
+        while rd < n + 1 && go;
+        st = loop i {
+            initial .pm = p;
+            initial .ch = false;
+            while i < n;
+            if gi(f0.ops, i, -1) == IR[#jmp] {
+                (jb, ps, pl) = (gi(vb, i, -1), gi(f0.a1, i, 0), gi(f0.a2, i, 0));
+                r = loop k {
+                    initial .m = pm;
+                    initial .c = ch;
+                    while k < pl;
+                    (d, s) = (gi(f0.phi_dsts, ps + k, -1), gi(f0.phi_srcs, ps + k, -1));
+                    (m1, c1) = if s >= 0 && gi(m, s, 0) == 1 && (d < 0 || gi(m, d, 0) == 0) {
+                        (si(m, s, 0), true)
+                    } else { (m, c) };
+                    s_ok = s >= 0 && s < n && gi(f0.types, s, -1) == TY[#i64] && gi(f0.secret, s, 0) == 0;
+                    dom_s = gi(m1, s, 0) == 1 || jb >= 0 && gi(vb, s, -1) >= 0 && gi(vb, s, -1) <= jb;
+                    (m', c') = if d >= 0 && gi(m1, d, 0) == 1 && !(s_ok && dom_s) {
+                        (si(m1, d, 0), true)
+                    } else { (m1, c1) };
+                };
+                (pm', ch') = (r.m, r.c);
+            };
+        };
+        (p', go') = (st.pm, st.ch);
+    }.p;
+    r0 = for i in 0..<n { if gi(p1, i, 0) == 1 && gi(fu, i, 0) > 0 then 1 else 0 };
+    if !r0.contains(1) {
+        return (r0, false);
+    };
+    rfu = loop rd {
+        initial .r = r0;
+        initial .go = true;
+        while rd < n + 1 && go;
+        st = loop k {
+            initial .m = r;
+            initial .c = false;
+            while k < f0.phi_dsts.len;
+            (d, s) = (gi(f0.phi_dsts, k, -1), gi(f0.phi_srcs, k, -1));
+            if d >= 0 && s >= 0 && gi(p1, d, 0) == 1 && gi(p1, s, 0) == 1 && gi(m, d, 0) != gi(m, s, 0) {
+                (m', c') = (si(si(m, d, 1), s, 1), true);
+            };
+        };
+        (r', go') = (st.m, st.c);
+    }.r;
+    (rfu, true)
+}
+
+/// Hoists dominating read-only flat-array header chains shared across multiple dominated blocks.
+ss_hoist_dom_arr(f0: IrFunc, exts: ExtPool, fc: int) -> IrFunc = loop rd {
+    initial .f = f0;
+    initial .go = true;
+    while rd < 8 && go;
+    (nxt, chg) = match ir_build_dom_tree(f) {
+        #invalidIr -> (f, false),
+        dom -> {
+            db = match ir_build_block_map(f) { #invalidIr -> @sentinel [], m -> m };
+            (bw, ro) = pmu_build_blk_writes(f, exts, fc);
+            all = loop b {
+                initial .cs: [[int]] = [];
+                while b < f.num_blocks;
+                ch = match_flat_chain(f, db, b);
+                cs' = if ch.len == 11 then cs.push(ch) else cs;
+            }.cs;
+            grp = loop i {
+                initial .best: [[int]] = [];
+                while i < all.len && best.len < 2;
+                (c0, b0, a0v) = (all[i], gi(all[i], 1, -1), gi(all[i], 0, -1));
+                (fb0, bb0, hb0) = (gi(c0, 3, -1), gi(c0, 4, -1), gi(c0, 5, -1));
+                c0_ok = bb0 > b0
+                    && hb0 > b0
+                    && gi(bw, fb0, 1) == 0
+                    && gi(bw, bb0, 1) == 0
+                    && gi(bw, hb0, 1) == 0;
+                cand = if !c0_ok { [] } else {
+                    loop j {
+                        initial .g = [c0];
+                        while j < all.len;
+                        ck = if j > i then all[j] else [];
+                        (bk, fbk, bbk, hbk) = (gi(ck, 1, -1), gi(ck, 3, -1), gi(ck, 4, -1), gi(ck, 5, -1));
+                        ok1 = ck.len == 11 && gi(ck, 0, -1) == a0v && bk > b0 && bbk > b0 && hbk > b0;
+                        ok2 = ok1
+                            && gi(bw, bk, 1) == 0
+                            && gi(bw, fbk, 1) == 0
+                            && gi(bw, bbk, 1) == 0
+                            && gi(bw, hbk, 1) == 0;
+                        ok3 = ok2 && ir_dom_dominates(dom, b0, bk) && pmu_path_mem_clean(f, bk, b0, bw, ro);
+                        g' = if ok3 then g.push(ck) else g;
+                    }.g
+                };
+                best' = if cand.len >= 2 then cand else best;
+            }.best;
+            if grp.len < 2 { (f, false) } else {
+                (sb, sa) = (gi(grp[0], 1, 0), gi(grp[0], 0, 0));
+                cand = hoist_flat_chains(f, sb, false, sa, grp, fill_ints(grp.len, -1), []);
+                if ir_validate(cand) is [int] then (cand, true) else (f, false)
+            }
+        },
+    };
+    (f', go') = (nxt, chg);
+}.f;
+
+local dep_of(b0: IrBuilder, dep: [int], pre_s: int, u: int) -> int = if u < 0 { 0 } else if u >= pre_s {
+    gi(dep, u - pre_s, 0)
+} else if gi(b0.ops, u, -1) == IR[#const_i64] { 0 } else { u + 1 };
+
+/// Sorts fast-guard predicates [preds] (emitted at `>= pre_s`) by earliest transitive outside dependency so
+/// outer-loop-invariant checks fold first and get hoisted out of enclosing loops by `run_int_licm`.
+ss_fg_emit_sorted_and(b0: IrBuilder, pre_s: int, preds: [int]) -> (IrBuilder, int) {
+    if preds.len == 0 {
+        return irb_emit(b0, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    };
+    m = b0.ops.len - pre_s;
+    dep = loop j {
+        initial .d = fill_ints(m, 0);
+        while j < m;
+        (i, op) = (pre_s + j, gi(b0.ops, pre_s + j, -1));
+        if op != IR[#const_i64] {
+            d0 = if ir_uses_a0(op) then dep_of(b0, d, pre_s, gi(b0.a0, i, -1)) else 0;
+            d1 = if ir_uses_a1(op) then dep_of(b0, d, pre_s, gi(b0.a1, i, -1)) else 0;
+            d2 = if ir_uses_a2(op) then dep_of(b0, d, pre_s, gi(b0.a2, i, -1)) else 0;
+            d' = si(d, j, max(d0, max(d1, d2)));
+        };
+    }.d;
+    ord = loop k {
+        initial .ps = preds;
+        while k < ps.len;
+        pv = gi(ps, k, 0);
+        pk = dep_of(b0, dep, pre_s, pv);
+        ins = loop j {
+            initial .a = ps;
+            initial .pos = k;
+            while pos > 0;
+            qv = gi(a, pos - 1, 0);
+            if dep_of(b0, dep, pre_s, qv) > pk {
+                (a', pos') = (si(a, pos, qv), pos - 1);
+            } else {
+                pos' = 0 - pos;
+            };
+        };
+        ps' = si(ins.a, if ins.pos < 0 then 0 - ins.pos else ins.pos, pv);
+    }.ps;
+    r = loop k {
+        initial .b = b0;
+        initial .acc = gi(ord, 0, 0);
+        while k + 1 < ord.len;
+        (b', acc') = irb_emit(b, IR[#and], TY[#i64], acc, gi(ord, k + 1, 0), 0, 0, 0);
+    };
+    (r.b, r.acc)
+}
