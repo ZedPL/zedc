@@ -1502,7 +1502,7 @@ int64_t s1_const_cache_put(int64_t slot, int64_t val) {
             ncap *= 2u;
         }
         int64_t *nc = (int64_t *)realloc(g_const_cache, ncap * sizeof(int64_t));
-        if (nc == NULL) abort();
+        if (nc == NULL) s1_oom_abort("s1_const_cache_store");
         memset(nc + g_const_cache_cap, 0, (ncap - g_const_cache_cap) * sizeof(int64_t));
         g_const_cache = nc;
         g_const_cache_cap = ncap;
@@ -1580,7 +1580,7 @@ static S1_NOINLINE void s1_drop_stk_push_heap(
     if (!*use_heap) {
         if (g_drop_stk_cap < 256u) {
             void **ns = (void **)realloc(g_drop_stk, 256u * sizeof(void *));
-            if (ns == NULL) abort();
+            if (ns == NULL) s1_oom_abort("s1_drop_stk_push_heap");
             g_drop_stk = ns;
             g_drop_stk_cap = 256u;
         }
@@ -1591,7 +1591,7 @@ static S1_NOINLINE void s1_drop_stk_push_heap(
         if (g_drop_stk_cap > SIZE_MAX / (2u * sizeof(void *))) abort();
         size_t ncap = g_drop_stk_cap * 2u;
         void **ns = (void **)realloc(g_drop_stk, ncap * sizeof(void *));
-        if (ns == NULL) abort();
+        if (ns == NULL) s1_oom_abort("s1_drop_stk_push_heap");
         g_drop_stk = ns;
         g_drop_stk_cap = ncap;
     }
@@ -4497,7 +4497,7 @@ static S1_NOINLINE int64_t s1_arr_push_rc_slow(int64_t a_ptr, int64_t val, int64
             s1_flat_buf_free(a->u.f.data, old_cap);
         } else {
             nd = (int64_t *)realloc(a->u.f.data, (size_t)new_cap * sizeof(int64_t));
-            if (nd == NULL) abort();
+            if (nd == NULL) s1_oom_abort("s1_arr_push_flat_grow");
             g_s1_alloc_bytes += (int64_t)((size_t)(new_cap - old_cap) * sizeof(int64_t));
         }
         a->u.f.data = nd;
@@ -4648,7 +4648,7 @@ static S1_NOINLINE int64_t s1_arr_push_flat_grow_realloc_slow(
     if (new_cap <= len) new_cap = s1_arr_next_cap(len + 1);
     if ((uint64_t)new_cap > SIZE_MAX / sizeof(int64_t)) abort();
     int64_t *nd = (int64_t *)realloc(a->u.f.data, (size_t)new_cap * sizeof(int64_t));
-    if (nd == NULL) abort();
+    if (nd == NULL) s1_oom_abort("s1_arr_push_flat_grow_realloc_slow");
     g_s1_alloc_bytes += (int64_t)((size_t)(new_cap - old_cap) * sizeof(int64_t));
     a->u.f.data = nd;
     a->u.f.cap = new_cap;
