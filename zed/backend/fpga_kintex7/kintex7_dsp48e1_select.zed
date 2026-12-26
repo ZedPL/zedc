@@ -1,0 +1,438 @@
+//! Pure-Zed (`PortCaps = []`) width-aware Kintex-7 multiplier/MAC techmapper
+//! (`zed/backend/fpga_kintex7/kintex7_dsp48e1_select.zed`). Lowers narrow exact ZIR products (`int[lo..=hi]`)
+//! to minimal `LUT6`/`CARRY4` fabric and wide products/pre-adders/MACs/systolic FIRs to pipelined `DSP48E1`
+//! slices with `PCOUT->PCIN` cascading.
+
+PortCaps = [];
+
+import kintex7_dsp48e1_select_helpers.{
+    AluOp,
+    Dsp48SliceConfig,
+    IntRange,
+    Lut6Cell,
+    PreAddOp,
+    ZMuxMode,
+    k7_ceil_div,
+    k7_const_pow2_shift,
+    k7_dont_care_count,
+    k7_dsp48_alumode,
+    k7_dsp48_inmode,
+    k7_dsp48_opmode,
+    k7_emit_dsp_fasm,
+    k7_emit_lut6_fasm,
+    k7_exact_width,
+    k7_int_str,
+    k7_pow2,
+    k7_range_add,
+    k7_range_mul,
+    k7_range_sub,
+    k7_sext,
+    k7_signed_port_width,
+    k7_sim_dsp48_cascade,
+    k7_sim_dsp48_slice,
+    k7_sim_dsp48_wide_mul,
+    k7_sim_lut6_carry4_mul,
+    k7_sim_lut6_direct,
+    k7_synth_lut6_direct,
+};
+
+local K7_XC7K325T_DSP48 = 840;
+
+local K7_XC7K325T_LUT6 = 203800;
+
+local K7_DEFAULT_LUT_AREA = 36;
+
+local K7_LUT6_MAX_INPUTS = 6;
+
+local K7_DSP_A_MAX = 25;
+
+local K7_DSP_B_MAX = 18;
+
+local K7_DSP_WIDE_A_MAX = 41;
+
+local K7_DSP_P_MAX = 48;
+
+local K7_DSP_S25_MIN = -16777216;
+
+local K7_DSP_S25_MAX = 16777215;
+
+local K7_DSP_S48_MIN = -140737488355328;
+
+local K7_DSP_S48_MAX = 140737488355327;
+
+/// High-level ZIR multiplier/MAC operation class to techmap onto Kintex-7 primitives.
+type MulOpKind = #mul | #mac | #preAddMul | #preAddMac | #systolicFir;
+
+/// Selected Kintex-7 physical primitive lowering strategy.
+type LoweringKind = #constFold
+    | #shiftWire
+    | #lut6Direct
+    | #lut6Carry4
+    | #dsp48Single
+    | #dsp48PreAdd
+    | #dsp48Mac
+    | #dsp48Cascade
+    | #dsp48WideSplit;
+
+/// Fail-closed validation and resource-budget error atoms for Kintex-7 multiplier/MAC selection.
+type SelectErr = #invalidRange
+    | #invalidTaps
+    | #invalidPipe
+    | #preAddOverflow
+    | #accumOverflow
+    | #widthExceedsMax
+    | #dspBudgetExceeded
+    | #lutBudgetExceeded;
+
+/// Resource-budget and area-threshold policy governing LUT6/CARRY4 vs `DSP48E1` selection.
+struct SelectPolicy {
+    lut_area_threshold: int,
+    prefer_dsp_for_mac: bool,
+    allow_wide_split: bool,
+    max_dsp48: int,
+    max_lut6: int,
+    target_pipe_stages: int,
+}
+
+/// ZIR multiplier/MAC specification carrying exact operand intervals and pipeline register depths.
+struct MulMacSpec {
+    kind: MulOpKind,
+    a_range: IntRange,
+    b_range: IntRange,
+    d_range: IntRange,
+    acc_bits: int,
+    taps: int,
+    alu: AluOp,
+    preadd: PreAddOp,
+    areg: int,
+    breg: int,
+    dreg: int,
+    adreg: int,
+    mreg: int,
+    preg: int,
+    force_dsp: bool,
+    force_fabric: bool,
+}
+
+/// Complete Kintex-7 multiplier/MAC techmapping plan with primitive counts and exact configurations.
+struct TechmapPlan {
+    lowering: LoweringKind,
+    a_bits: int,
+    b_bits: int,
+    out_bits: int,
+    a_dont_care: int,
+    b_dont_care: int,
+    shift_amt: int,
+    const_val: int,
+    lut6_count: int,
+    carry4_count: int,
+    dsp48_count: int,
+    ff_count: int,
+    pipe_latency: int,
+    swap_ab: bool,
+    lut6_cells: [Lut6Cell],
+    dsp_slices: [Dsp48SliceConfig],
+}
+
+/// Returns the default `xc7k325tffg900-2` width-aware techmapping policy.
+k7_default_policy() -> SelectPolicy = SelectPolicy(
+    lut_area_threshold: K7_DEFAULT_LUT_AREA,
+    prefer_dsp_for_mac: true,
+    allow_wide_split: true,
+    max_dsp48: K7_XC7K325T_DSP48,
+    max_lut6: K7_XC7K325T_LUT6,
+    target_pipe_stages: 3,
+);
+
+local max2(a: int, b: int) -> int = if a > b { a } else { b };
+
+local preadd_range(spec: MulMacSpec) -> IntRange = match spec.preadd {
+    #none -> spec.a_range,
+    #dPlusA -> k7_range_add(spec.d_range, spec.a_range),
+    #dMinusA -> k7_range_sub(spec.d_range, spec.a_range),
+};
+
+local uses_preadd(spec: MulMacSpec) -> bool = match spec.preadd { #none -> false, _ -> true };
+
+local is_pure_mul(kind: MulOpKind) -> bool = match kind { #mul -> true, _ -> false };
+
+local mk_plan(
+    spec: MulMacSpec,
+    lowering: LoweringKind,
+    a_bits: int,
+    b_bits: int,
+    out_bits: int,
+    shift_amt: int,
+    const_val: int,
+    lut6_count: int,
+    carry4_count: int,
+    dsp48_count: int,
+    ff_count: int,
+    pipe_latency: int,
+    swap_ab: bool,
+    lut6_cells: [Lut6Cell],
+    dsp_slices: [Dsp48SliceConfig],
+) -> TechmapPlan = TechmapPlan(
+    lowering:,
+    a_bits:,
+    b_bits:,
+    out_bits:,
+    a_dont_care: k7_dont_care_count(spec.a_range),
+    b_dont_care: k7_dont_care_count(spec.b_range),
+    shift_amt:,
+    const_val:,
+    lut6_count:,
+    carry4_count:,
+    dsp48_count:,
+    ff_count:,
+    pipe_latency:,
+    swap_ab:,
+    lut6_cells:,
+    dsp_slices:,
+);
+
+local validate_spec(spec: MulMacSpec) -> SelectErr | bool {
+    bad_r = spec.a_range.lo > spec.a_range.hi
+        || spec.b_range.lo > spec.b_range.hi
+        || spec.d_range.lo > spec.d_range.hi;
+    bad_p = spec.areg < 0
+        || spec.areg > 2
+        || spec.breg < 0
+        || spec.breg > 2
+        || spec.dreg < 0
+        || spec.dreg > 1
+        || spec.adreg < 0
+        || spec.adreg > 1
+        || spec.mreg < 0
+        || spec.mreg > 1
+        || spec.preg < 0
+        || spec.preg > 1;
+    if bad_r { #invalidRange } else if spec.taps <= 0 { #invalidTaps } else if bad_p {
+        #invalidPipe
+    } else if spec.acc_bits < 0 || spec.acc_bits > K7_DSP_P_MAX { #accumOverflow } else if uses_preadd(spec) {
+        pr = preadd_range(spec);
+        if pr.lo < K7_DSP_S25_MIN || pr.hi > K7_DSP_S25_MAX { #preAddOverflow } else { true }
+    } else { true }
+}
+
+local mk_dsp_slice(
+    idx: int,
+    spec: MulMacSpec,
+    z_mux: ZMuxMode,
+    use_pcin: bool,
+    use_pcout: bool,
+    swap_ab: bool,
+) -> Dsp48SliceConfig {
+    creg = match z_mux { #zC -> 1, _ -> 0 };
+    Dsp48SliceConfig(
+        slice_idx: idx,
+        tile_x: 0,
+        tile_y: idx,
+        areg: spec.areg,
+        breg: spec.breg,
+        dreg: if uses_preadd(spec) { spec.dreg } else { 0 },
+        adreg: if uses_preadd(spec) { spec.adreg } else { 0 },
+        mreg: spec.mreg,
+        preg: spec.preg,
+        creg:,
+        preadd: spec.preadd,
+        z_mux:,
+        alu: spec.alu,
+        use_pcin:,
+        use_pcout:,
+        swap_ab:,
+        inmode: k7_dsp48_inmode(spec.preadd, spec.dreg, spec.areg),
+        opmode: k7_dsp48_opmode(true, z_mux),
+        alumode: k7_dsp48_alumode(spec.alu),
+    )
+}
+
+local build_lut6_direct(spec: MulMacSpec, policy: SelectPolicy, a_w: int, b_w: int, out_w: int) -> TechmapPlan
+    | SelectErr {
+    cells = k7_synth_lut6_direct(spec.a_range, spec.b_range, a_w, b_w, out_w);
+    n_luts = loop i {
+        initial .c = 0;
+        while i < cells.len;
+        c' = c + if cells[i].is_const { 0 } else { 1 };
+    }.c;
+    if n_luts > policy.max_lut6 { #lutBudgetExceeded } else {
+        ff = if spec.preg > 0 { out_w } else { 0 };
+        mk_plan(spec, #lut6Direct, a_w, b_w, out_w, 0, 0, n_luts, 0, 0, ff, spec.preg, false, cells, [])
+    }
+}
+
+local build_lut6_carry4(spec: MulMacSpec, policy: SelectPolicy, a_w: int, b_w: int, out_w: int) -> TechmapPlan
+    | SelectErr {
+    add_stages = max2(1, b_w - 1);
+    n_carry4 = add_stages * k7_ceil_div(out_w, 4);
+    n_luts = a_w * b_w + add_stages * out_w;
+    if n_luts > policy.max_lut6 { #lutBudgetExceeded } else {
+        ff = if spec.preg > 0 { out_w } else { 0 };
+        mk_plan(spec, #lut6Carry4, a_w, b_w, out_w, 0, 0, n_luts, n_carry4, 0, ff, spec.preg, false, [], [])
+    }
+}
+
+local build_dsp_wide(
+    spec: MulMacSpec,
+    policy: SelectPolicy,
+    a_w: int,
+    b_w: int,
+    out_w: int,
+    swap_ab: bool,
+) -> TechmapPlan | SelectErr {
+    if 2 > policy.max_dsp48 { #dspBudgetExceeded } else {
+        s0 = mk_dsp_slice(0, spec, #zZero, false, true, swap_ab);
+        s1 = mk_dsp_slice(1, spec, #zPcinShift17, true, false, swap_ab);
+        pipe = max2(spec.areg, spec.breg) + spec.mreg + spec.preg + 1;
+        mk_plan(spec, #dsp48WideSplit, a_w, b_w, out_w, 0, 0, 0, 0, 2, 0, pipe, swap_ab, [], [s0, s1])
+    }
+}
+
+local build_dsp_plan(spec: MulMacSpec, policy: SelectPolicy, a_w: int, b_w: int, out_w: int) -> TechmapPlan
+    | SelectErr {
+    eff_a = preadd_range(spec);
+    a_sw = k7_signed_port_width(eff_a);
+    b_sw = k7_signed_port_width(spec.b_range);
+    direct_fit = a_sw <= K7_DSP_A_MAX && b_sw <= K7_DSP_B_MAX;
+    swap_fit = !uses_preadd(spec) && b_sw <= K7_DSP_A_MAX && a_sw <= K7_DSP_B_MAX;
+    wide_ok = is_pure_mul(spec.kind) && !uses_preadd(spec) && spec.taps == 1 && policy.allow_wide_split;
+    wide_direct = wide_ok && a_sw <= K7_DSP_WIDE_A_MAX && b_sw <= K7_DSP_B_MAX;
+    wide_swap = wide_ok && b_sw <= K7_DSP_WIDE_A_MAX && a_sw <= K7_DSP_B_MAX;
+    prod_r = k7_range_mul(eff_a, spec.b_range);
+    prod_48 = prod_r.lo >= K7_DSP_S48_MIN && prod_r.hi <= K7_DSP_S48_MAX;
+    if !direct_fit && !swap_fit {
+        if (wide_direct || wide_swap) && prod_48 {
+            build_dsp_wide(spec, policy, a_w, b_w, out_w, !wide_direct)
+        } else { #widthExceedsMax }
+    } else if spec.taps > policy.max_dsp48 { #dspBudgetExceeded } else {
+        sw = !direct_fit;
+        is_casc = spec.taps > 1 || match spec.kind { #systolicFir -> true, _ -> false };
+        slices = loop i {
+            initial .arr: [Dsp48SliceConfig] = [];
+            while i < spec.taps;
+            zm = if is_casc { if i == 0 { #zC } else { #zPcin } } else {
+                match spec.kind { #mac -> #zP, #preAddMac -> #zP, _ -> #zZero }
+            };
+            arr' = arr ++ [mk_dsp_slice(i, spec, zm, is_casc && i > 0, is_casc && i + 1 < spec.taps, sw)];
+        }.arr;
+        lk = if is_casc { #dsp48Cascade } else {
+            match spec.kind {
+                #mac -> #dsp48Mac,
+                #preAddMac -> #dsp48Mac,
+                #preAddMul -> #dsp48PreAdd,
+                _ -> if uses_preadd(spec) { #dsp48PreAdd } else { #dsp48Single },
+            }
+        };
+        in_p = max2(max2(spec.areg, spec.breg), if uses_preadd(spec) { spec.dreg + spec.adreg } else { 0 });
+        pipe = in_p + spec.mreg + spec.preg + if is_casc { spec.taps - 1 } else { 0 };
+        ow = if spec.acc_bits > out_w { spec.acc_bits } else { out_w };
+        mk_plan(spec, lk, a_w, b_w, ow, 0, 0, 0, 0, spec.taps, 0, pipe, sw, [], slices)
+    }
+}
+
+/// Techmaps a ZIR multiplier/MAC specification to minimal Kintex-7 `LUT6`/`CARRY4` or `DSP48E1` primitives.
+k7_select_mul_mac(spec: MulMacSpec, policy: SelectPolicy) -> TechmapPlan | SelectErr {
+    match validate_spec(spec) {
+        (e is SelectErr) -> e,
+        _ -> {
+            a_w = k7_exact_width(spec.a_range);
+            b_w = k7_exact_width(spec.b_range);
+            out_w = k7_exact_width(k7_range_mul(preadd_range(spec), spec.b_range));
+            a_zero = spec.a_range.lo == 0 && spec.a_range.hi == 0;
+            b_zero = spec.b_range.lo == 0 && spec.b_range.hi == 0;
+            a_sh = k7_const_pow2_shift(spec.a_range);
+            b_sh = k7_const_pow2_shift(spec.b_range);
+            pure_s = is_pure_mul(spec.kind) && !uses_preadd(spec) && spec.taps == 1;
+            if pure_s && !spec.force_dsp && (a_zero || b_zero) {
+                mk_plan(spec, #constFold, a_w, b_w, 1, 0, 0, 0, 0, 0, 0, 0, false, [], [])
+            } else if pure_s && !spec.force_dsp && (a_sh >= 0 || b_sh >= 0) {
+                sh = if b_sh >= 0 { b_sh } else { a_sh };
+                mk_plan(spec, #shiftWire, a_w, b_w, out_w, sh, k7_pow2(sh), 0, 0, 0, 0, 0, false, [], [])
+            } else if pure_s && !spec.force_dsp && a_w + b_w <= K7_LUT6_MAX_INPUTS {
+                build_lut6_direct(spec, policy, a_w, b_w, out_w)
+            } else if pure_s
+                && !spec.force_dsp
+                && (spec.force_fabric || a_w * b_w <= policy.lut_area_threshold) {
+                build_lut6_carry4(spec, policy, a_w, b_w, out_w)
+            } else { build_dsp_plan(spec, policy, a_w, b_w, out_w) }
+        },
+    }
+}
+
+/// Emits direct `prjxray-db` FASM feature tags for the lowered Kintex-7 primitive plan.
+k7_emit_fasm_features(plan: TechmapPlan, site_prefix: Utf8String) -> Utf8String = match plan.lowering {
+    #constFold -> "# " ++ site_prefix ++ " CONST_FOLD=" ++ k7_int_str(plan.const_val) ++ "\n",
+    #shiftWire -> "# " ++ site_prefix ++ " SHIFT_WIRE=" ++ k7_int_str(plan.shift_amt) ++ "\n",
+    #lut6Direct -> k7_emit_lut6_fasm(plan.lut6_cells, site_prefix),
+    #lut6Carry4 -> site_prefix
+        ++ ".LUT6_COUNT="
+        ++ k7_int_str(plan.lut6_count)
+        ++ "\n"
+        ++ site_prefix
+        ++ ".CARRY4_COUNT="
+        ++ k7_int_str(plan.carry4_count)
+        ++ "\n",
+    _ -> k7_emit_dsp_fasm(plan.dsp_slices, site_prefix),
+};
+
+/// Verifies bit-exact equivalence between a lowered single-op Kintex-7 plan and exact ZIR math.
+k7_verify_mul_mac(spec: MulMacSpec, plan: TechmapPlan, a: int, b: int, d: int, c: int, prev_p: int) -> bool {
+    pre = match spec.preadd { #none -> a, #dPlusA -> d + a, #dMinusA -> d - a };
+    prod = pre * b;
+    expected = match plan.lowering {
+        #dsp48Mac -> k7_sext(match spec.alu { #add -> prev_p + prod, #sub -> prev_p - prod }, K7_DSP_P_MAX),
+        #dsp48Single -> k7_sext(prod, K7_DSP_P_MAX),
+        #dsp48PreAdd -> k7_sext(prod, K7_DSP_P_MAX),
+        #dsp48WideSplit -> k7_sext(prod, K7_DSP_P_MAX),
+        _ -> prod,
+    };
+    actual = match plan.lowering {
+        #constFold -> plan.const_val,
+        #shiftWire -> {
+            a_sh = k7_const_pow2_shift(spec.a_range);
+            b_sh = k7_const_pow2_shift(spec.b_range);
+            if b_sh >= 0 { a * k7_pow2(b_sh) } else { b * k7_pow2(a_sh) }
+        },
+        #lut6Direct -> {
+            is_s = spec.a_range.lo < 0 || spec.b_range.lo < 0;
+            k7_sim_lut6_direct(plan.lut6_cells, plan.a_bits, plan.b_bits, plan.out_bits, is_s, a, b)
+        },
+        #lut6Carry4 -> k7_sim_lut6_carry4_mul(
+            plan.a_bits,
+            plan.b_bits,
+            plan.out_bits,
+            spec.a_range.lo < 0,
+            spec.b_range.lo < 0,
+            a,
+            b,
+        ),
+        #dsp48WideSplit -> k7_sim_dsp48_wide_mul(plan.dsp_slices, a, b),
+        _ -> if plan.dsp_slices.len > 0 {
+            k7_sim_dsp48_slice(plan.dsp_slices[0], a, b, d, c, 0, prev_p)
+        } else { 0 },
+    };
+    actual == expected
+}
+
+/// Verifies bit-exact equivalence of a multi-tap `PCOUT -> PCIN` systolic `DSP48E1` cascade chain.
+k7_verify_systolic_fir(
+    spec: MulMacSpec,
+    plan: TechmapPlan,
+    a_vec: [int],
+    b_vec: [int],
+    d_vec: [int],
+    c_init: int,
+) -> bool {
+    hw = k7_sim_dsp48_cascade(plan.dsp_slices, a_vec, b_vec, d_vec, c_init);
+    ref = loop i {
+        initial .acc = c_init;
+        while i < spec.taps;
+        av = if i < a_vec.len { a_vec[i] } else { 0 };
+        bv = if i < b_vec.len { b_vec[i] } else { 0 };
+        dv = if i < d_vec.len { d_vec[i] } else { 0 };
+        pre = match spec.preadd { #none -> av, #dPlusA -> dv + av, #dMinusA -> dv - av };
+        term = pre * bv;
+        acc' = match spec.alu { #add -> acc + term, #sub -> acc - term };
+    }.acc;
+    hw == k7_sext(ref, K7_DSP_P_MAX)
+}
