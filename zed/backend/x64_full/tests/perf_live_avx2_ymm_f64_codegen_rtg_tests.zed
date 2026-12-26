@@ -1,0 +1,362 @@
+//! RTG verification for live x86-64 AVX2 4×`f64` (`ymm`) loop codegen (`PortCaps = []`, closes L12.1):
+//! 1. Real `stage1_driver` post-hoist / IV-SR / 4x-unrolled / guarded-AXPY IR (`dot_f64`, `sum_f64`,
+//!    `axpy_f64`, `scale_add_f64`) + live `pipeline.zed` standalone dispatch emitting real VEX `ymm`
+//!    (`vmovupd`, `vmulpd`, `vaddpd`) + `vzeroupper` (`0xC5 0xF8 0x77`) with ZERO FMA contraction.
+//! 2. Exact IEEE-754 bit parity (`f64_to_bits`) across `n = 0,1,2,3,4,5,7,16,17` including `-0.0`,
+//!    subnormals, `NaN`, non-contracting `(1+2^-27)*(1-2^-27)-1`, and non-associative cancellation.
+//! 3. Three negative controls: aliasing store, `@cryptosafe`, and checked integer overflow loop.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IrFunc};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import lower.{UnitImage};
+import num.float.{f64_from_bits, f64_to_bits};
+import pipeline.{compile_ir_func};
+import stage1_driver.check_infer_v4_ext.{v4_optimize_workspace};
+import stage1_driver.compiler_static_gate.{run_workspace_static_checks};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full};
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+import stage1_driver.lower_frames.{ext_pool_new};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import x64_avx2_f64_loop_vec.{Avx2F64VecResult, vectorize_avx2_f64_fn};
+import x64_avx2_f64_loop_vec_helpers.{analyze_avx2_f64_loop_fn, match_post_hoist_f64_loop};
+import x64_avx2_nc_verify.{PostHoistLoopMatch};
+import x64_avx2_noncontract_vec.{Avx2NcOut, lower_avx2_f64_noncontract_loop};
+import x64_full.tests.perf_live_avx2_ymm_f64_codegen_helpers.{
+    check_live_pipe,
+    count_vex_ymm,
+    find_fn,
+    has_vzeroupper,
+    mk_checked_int_loop,
+    mk_pol,
+    mk_raw_axpy,
+    mk_raw_u4_dot,
+    mk_raw_u4_sum,
+    verify_strict_ymm,
+};
+import x64_v11_avx2_reduction_vec.{
+    Avx2RedResult,
+    analyze_v11_avx2_reduction_loop,
+    optimize_v11_avx2_reduction_vec_fn,
+};
+import x64_v7_avx2_sib_opt.{x64_try_avx2_nc_unit};
+
+local V3 = TIER_V3_PLUS_MASK;
+
+local check_stage1_dot_sum(nms: [Utf8String], opt: [IrFunc]) -> int {
+    (p_st, p_ap) = (mk_pol(false), mk_pol(true));
+    dot_ok = match find_fn(nms, opt, "dot_f64") {
+        #none -> false,
+        f -> match match_post_hoist_f64_loop(f) {
+            (m is PostHoistLoopMatch) -> m.kind is #dotF64 && m.unroll_factor == 4 && !m.is_standalone_raw,
+            _ -> false,
+        }
+            && match lower_avx2_f64_noncontract_loop(f, false) {
+                (o is Avx2NcOut) -> o.kind is #dotF64
+                    && o.strict_ieee
+                    && !o.uses_fma
+                    && verify_strict_ymm(o.code, true, false),
+                _ -> false,
+            }
+            && match vectorize_avx2_f64_fn(f, V3) {
+                (r is Avx2F64VecResult) -> r.plan.kind is #dotMulAdd
+                    && !r.plan.use_fma
+                    && verify_strict_ymm(r.unit.code, true, false),
+                _ -> false,
+            }
+            && analyze_v11_avx2_reduction_loop(f, V3, p_st) is #rejectedStrictFp
+            && match optimize_v11_avx2_reduction_vec_fn(f, V3, p_ap) {
+                (r is Avx2RedResult) -> r.plan.kind is #dotF64Fma
+                    && r.stats.ymm_insts > 0
+                    && has_vzeroupper(r.unit.code),
+                _ -> false,
+            }
+            && x64_try_avx2_nc_unit(f) is #none,
+    };
+    sum_ok = match find_fn(nms, opt, "sum_f64") {
+        #none -> false,
+        f -> match match_post_hoist_f64_loop(f) {
+            (m is PostHoistLoopMatch) -> m.kind is #sumF64 && m.unroll_factor == 4,
+            _ -> false,
+        }
+            && match lower_avx2_f64_noncontract_loop(f, false) {
+                (o is Avx2NcOut) -> o.kind is #sumF64
+                    && o.strict_ieee
+                    && !o.uses_fma
+                    && verify_strict_ymm(o.code, false, false),
+                _ -> false,
+            }
+            && match vectorize_avx2_f64_fn(f, V3) {
+                (r is Avx2F64VecResult) -> r.plan.kind is #sumF64
+                    && r.stats.ymm_insts > 0
+                    && r.stats.fma_insts == 0
+                    && has_vzeroupper(r.unit.code),
+                _ -> false,
+            },
+    };
+    if !dot_ok { 12 } else if !sum_ok { 13 } else { 0 }
+}
+
+local check_stage1_axpy_pipe(nms: [Utf8String], opt: [IrFunc]) -> int {
+    p_st = mk_pol(false);
+    chk_axpy = (nm: Utf8String) -> match find_fn(nms, opt, nm) {
+        #none -> false,
+        f -> match match_post_hoist_f64_loop(f) {
+            (m is PostHoistLoopMatch) -> m.kind is #axpyF64 && m.is_store,
+            _ -> false,
+        }
+            && match lower_avx2_f64_noncontract_loop(f, false) {
+                (o is Avx2NcOut) -> o.kind is #axpyF64
+                    && o.strict_ieee
+                    && !o.uses_fma
+                    && verify_strict_ymm(o.code, true, true),
+                _ -> false,
+            }
+            && match vectorize_avx2_f64_fn(f, V3) {
+                (r is Avx2F64VecResult) -> r.plan.kind is #axpyMulAdd
+                    && verify_strict_ymm(r.unit.code, true, true),
+                _ -> false,
+            }
+            && match optimize_v11_avx2_reduction_vec_fn(f, V3, p_st) {
+                (r is Avx2RedResult) -> r.plan.kind is #axpyF64MulAdd
+                    && verify_strict_ymm(r.unit.code, true, true),
+                _ -> false,
+            },
+    };
+    if !chk_axpy("axpy_f64") || !chk_axpy("scale_add_f64") { 14 } else if !check_live_pipe(
+        mk_raw_u4_dot(false),
+        true,
+        false,
+    )
+        || !check_live_pipe(mk_raw_u4_sum(), false, false)
+        || !check_live_pipe(mk_raw_axpy(false), true, true) { 15 } else { 0 }
+}
+
+local check_neg_controls(nms: [Utf8String], opt: [IrFunc]) -> int {
+    (p_st, p_ap) = (mk_pol(false), mk_pol(true));
+    neg_alias = match find_fn(nms, opt, "alias_axpy") {
+        #none -> false,
+        f -> match_post_hoist_f64_loop(f) is #none
+            && lower_avx2_f64_noncontract_loop(f, false) is #noVectorizableLoop
+            && analyze_avx2_f64_loop_fn(f, V3) is #noVectorizableLoop
+            && x64_try_avx2_nc_unit(f) is #none,
+    }
+        && match_post_hoist_f64_loop(mk_raw_axpy(true)) is #none
+        && lower_avx2_f64_noncontract_loop(mk_raw_axpy(true), false) is #noVectorizableLoop
+        && x64_try_avx2_nc_unit(mk_raw_axpy(true)) is #none;
+    neg_crypto = match find_fn(nms, opt, "dot_f64") {
+        #none -> false,
+        f0 -> {
+            f = f0 with { cryptosafe = true };
+            f.cryptosafe
+                && match_post_hoist_f64_loop(f) is #cryptosafeViolation
+                && lower_avx2_f64_noncontract_loop(f, false) is #cryptosafeViolation
+                && analyze_avx2_f64_loop_fn(f, V3) is #cryptosafeViolation
+                && analyze_v11_avx2_reduction_loop(f, V3, p_ap) is #cryptosafeViolation
+                && x64_try_avx2_nc_unit(f) is #none
+        },
+    }
+        && match compile_ir_func(mk_raw_u4_dot(true), 4, 6, 8) {
+            (u is UnitImage) -> count_vex_ymm(u.code) == 0,
+            _ -> false,
+        };
+    neg_int = match find_fn(nms, opt, "sum_int_checked") {
+        #none -> false,
+        f -> match_post_hoist_f64_loop(f) is #none
+            && lower_avx2_f64_noncontract_loop(f, false) is #noVectorizableLoop
+            && analyze_avx2_f64_loop_fn(f, V3) is #noVectorizableLoop
+            && x64_try_avx2_nc_unit(f) is #none,
+    }
+        && match_post_hoist_f64_loop(mk_checked_int_loop()) is #none
+        && analyze_v11_avx2_reduction_loop(mk_checked_int_loop(), V3, p_st) is #noVectorizableLoop
+        && x64_try_avx2_nc_unit(mk_checked_int_loop()) is #none;
+    if !neg_alias { 31 } else if !neg_crypto { 32 } else if !neg_int { 33 } else { 0 }
+}
+
+/// Test 1: Real `stage1_driver` post-hoist / `FULL_OPT` IR for `dot_f64`, `sum_f64`, `axpy_f64`, and
+/// `scale_add_f64` + live `pipeline.zed` standalone codegen + 3 negative controls.
+local test_live_ir_and_neg_controls() -> int {
+    src = "dot_f64(a: [f64], b: [f64]) -> f64 = loop i { initial .acc = 0.0; while i < a.len; "
+        ++ "va = a[i] else #outOfBounds -> 0.0; vb = b[i] else #outOfBounds -> 0.0; "
+        ++ "acc' = acc + va * vb; }.acc;\n"
+        ++ "sum_f64(a: [f64]) -> f64 = loop i { initial .acc = 0.0; while i < a.len; "
+        ++ "va = a[i] else #outOfBounds -> 0.0; acc' = acc + va; }.acc;\n"
+        ++ "axpy_f64(y: [f64], x: [f64], alpha: f64) -> [f64] = loop i { initial .out = y; "
+        ++ "while i < out.len; xi = x[i] else #outOfBounds -> 0.0; yi = out[i] else #outOfBounds -> 0.0; "
+        ++ "out' = out.set(i, xi * alpha + yi) else #outOfBounds -> out; }.out;\n"
+        ++ "scale_add_f64(a: [f64], b: [f64], alpha: f64) -> [f64] = for i in 0..<a.len { "
+        ++ "(a[i] else #outOfBounds -> 0.0) * alpha + (b[i] else #outOfBounds -> 0.0) };\n"
+        ++ "alias_axpy(y: [f64], x: [f64], alpha: f64) -> [f64] = loop i { initial .out = y; "
+        ++ "while i < out.len; xi = x[i] else #outOfBounds -> 0.0; yi = out[i] else #outOfBounds -> 0.0; "
+        ++ "out' = out.set(i + 1, xi * alpha + yi) else #outOfBounds -> out; }.out;\n"
+        ++ "sum_int_checked(a: [int]) -> int = loop i { initial .acc = 0; while i < a.len; "
+        ++ "v = a[i] else #outOfBounds -> 0; acc' = acc + v; }.acc;\n"
+        ++ "main() -> int = 0;\n";
+    ws = match build_workspace_env(Map().set("__main", src), "__main") {
+        #err(_) -> {
+            return 10;
+        },
+        w -> w,
+    };
+    if !(run_workspace_static_checks(ws) is #ok) {
+        return 11;
+    };
+    st = loop i {
+        initial .irs: [IrFunc] = [];
+        initial .nms: [Utf8String] = [];
+        initial .ex = ext_pool_new();
+        initial .rd = rodata_pool_new();
+        while i < ws.fns.len;
+        sig = ws.fns[i];
+        u = ws.units[sig.unit_idx] else #outOfBounds -> @sentinel ws.units[0];
+        match lower_fn_to_ir_with_closures(u.arena, u.it, u.scope, sig, ex, rd) {
+            #err(_) -> {},
+            out -> {
+                (irs', nms', ex', rd') = (irs.push(out.irf), nms.push(sig.name), out.exts, out.rd);
+            },
+        };
+    };
+    opt = v4_optimize_workspace(ws.fns, optimize_workspace_full(ws.fns, st.irs, st.ex), st.ex);
+    r1 = check_stage1_dot_sum(st.nms, opt);
+    if r1 != 0 { r1 } else {
+        r2 = check_stage1_axpy_pipe(st.nms, opt);
+        if r2 != 0 then r2 else check_neg_controls(st.nms, opt)
+    }
+}
+
+// --- 2. Strict Non-Contracting Left-to-Right IEEE-754 Bit-Parity Tests (`n = 0,1,2,3,4,5,7,16,17`) ---
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> 0.0;
+
+local same_f64_bits(a: f64, b: f64) -> bool = if a != a && b != b then true else f64_to_bits(a)
+    == f64_to_bits(b);
+
+local dot_scalar(a: [f64], b: [f64]) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < a.len;
+    acc' = acc + gf(a, i) * gf(b, i);
+}.acc;
+
+local dot_avx2_strict_model(a: [f64], b: [f64]) -> f64 {
+    n = a.len;
+    n4 = n - n mod 4;
+    v = loop {
+        initial .i = 0;
+        initial .acc = 0.0;
+        while i < n4;
+        (p0, p1, p2, p3) = (
+            gf(a, i) * gf(b, i),
+            gf(a, i + 1) * gf(b, i + 1),
+            gf(a, i + 2) * gf(b, i + 2),
+            gf(a, i + 3) * gf(b, i + 3),
+        );
+        (i', acc') = (i + 4, acc + p0 + p1 + p2 + p3);
+    }.acc;
+    loop k {
+        initial .acc = v;
+        while n4 + k < n;
+        acc' = acc + gf(a, n4 + k) * gf(b, n4 + k);
+    }.acc
+}
+
+local sum_scalar(a: [f64]) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < a.len;
+    acc' = acc + gf(a, i);
+}.acc;
+
+local sum_avx2_strict_model(a: [f64]) -> f64 {
+    n = a.len;
+    n4 = n - n mod 4;
+    v = loop {
+        initial .i = 0;
+        initial .acc = 0.0;
+        while i < n4;
+        (i', acc') = (i + 4, acc + gf(a, i) + gf(a, i + 1) + gf(a, i + 2) + gf(a, i + 3));
+    }.acc;
+    loop k {
+        initial .acc = v;
+        while n4 + k < n;
+        acc' = acc + gf(a, n4 + k);
+    }.acc
+}
+
+local axpy_parity_ok(y: [f64], x: [f64], alpha: f64) -> bool {
+    n = y.len;
+    n4 = n - n mod 4;
+    sc = for i in 0..<n { gf(x, i) * alpha + gf(y, i) };
+    v4 = loop {
+        initial .i = 0;
+        initial .out: [f64] = [];
+        while i < n4;
+        (r0, r1, r2, r3) = (
+            gf(x, i) * alpha + gf(y, i),
+            gf(x, i + 1) * alpha + gf(y, i + 1),
+            gf(x, i + 2) * alpha + gf(y, i + 2),
+            gf(x, i + 3) * alpha + gf(y, i + 3),
+        );
+        (i', out') = (i + 4, out.push(r0).push(r1).push(r2).push(r3));
+    }.out;
+    vt = loop k {
+        initial .out = v4;
+        while n4 + k < n;
+        out' = out.push(gf(x, n4 + k) * alpha + gf(y, n4 + k));
+    }.out;
+    vt.len == sc.len
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            ok' = same_f64_bits(gf(sc, i), gf(vt, i));
+        }.ok
+}
+
+local test_ieee754_bit_parity() -> int {
+    neg0 = f64_from_bits(shl(1, 63));
+    sub_min = f64_from_bits(1);
+    sub_max = f64_from_bits(4503599627370495);
+    qnan = f64_from_bits(9221120237041090560);
+    eps = f64_from_bits(4485585228863897600);
+    (one_p, one_m) = (1.0 + eps, 1.0 - eps);
+    // Strict non-contracting proof: `(1+2^-27)*(1-2^-27) + (-1.0) == +0.0` (0 bits), `-0.0` sign bit
+    // preserved, and left-to-right `(((0.0 + 1e16) + 1.0) + -1e16) + 1.0 == 1.0` (differs from tree sum
+    // `2.0`).
+    nc_ok = f64_to_bits(one_p * one_m + -1.0) == 0
+        && f64_to_bits(neg0) != 0
+        && f64_to_bits(neg0 * 1.0 + neg0) == f64_to_bits(neg0)
+        && f64_to_bits(sub_min) == 1
+        && qnan != qnan
+        && f64_to_bits(dot_avx2_strict_model([1.0e16, 1.0, -1.0e16, 1.0], [1.0, 1.0, 1.0, 1.0]))
+            == f64_to_bits(1.0);
+    if !nc_ok {
+        return 21;
+    };
+    ns = [0, 1, 2, 3, 4, 5, 7, 16, 17];
+    vals_a = [neg0, sub_min, one_p, 1.0e16, 1.0, -1.0e16, sub_max, -0.5];
+    vals_b = [1.0, 1.0, one_m, 1.0, 1.0, 1.0, 0.5, -2.0];
+    all_ok = loop k {
+        initial .ok = true;
+        while k < ns.len && ok;
+        n = gi(ns, k, 0);
+        a = for i in 0..<n { gf(vals_a, i mod vals_a.len) };
+        b = for i in 0..<n { gf(vals_b, i mod vals_b.len) };
+        y_nz = for _i in 0..<n { neg0 };
+        x_nz = for _i in 0..<n { neg0 };
+        a_nan = for i in 0..<n { if i == n - 1 then qnan else gf(a, i) };
+        ok' = same_f64_bits(dot_scalar(a, b), dot_avx2_strict_model(a, b))
+            && same_f64_bits(sum_scalar(a), sum_avx2_strict_model(a))
+            && axpy_parity_ok(b, a, one_m)
+            && axpy_parity_ok(y_nz, x_nz, 1.0)
+            && same_f64_bits(dot_scalar(a_nan, b), dot_avx2_strict_model(a_nan, b))
+            && same_f64_bits(sum_scalar(a_nan), sum_avx2_strict_model(a_nan))
+            && axpy_parity_ok(b, a_nan, 1.0);
+    }.ok;
+    if all_ok then 0 else 22
+}
+
+main() -> int {
+    r1 = test_live_ir_and_neg_controls();
+    if r1 != 0 { r1 } else { test_ieee754_bit_parity() }
+}

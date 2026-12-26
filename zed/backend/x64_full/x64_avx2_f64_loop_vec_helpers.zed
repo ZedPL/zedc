@@ -11,7 +11,7 @@
 
 PortCaps = [];
 
-import bytes_util.{fits_i32, gi};
+import bytes_util.{fill_ints, fits_i32, gi, si};
 import decode.{decode_inst};
 import decode_mem.{byte_at, decode_mem_op};
 import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
@@ -20,7 +20,19 @@ import ir.{IR, IrFunc, TY, ir_is_call};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_build_block_map, ir_propagate_secret};
 import isa_tiers.{FEAT, isa_has_features};
+import x64_avx2_nc_verify.{
+    PhCx,
+    PostHoistKind,
+    PostHoistLoopMatch,
+    ph_arr_ok,
+    ph_classify_red,
+    ph_classify_stores,
+    ph_inv,
+    ph_phi,
+    ph_step_of,
+};
 import x64_enc_consts.{EVEX, MODRM, REGBITS, VEX};
+import x64_v7_avx2_sib_vec.{ph_blk_pure, ph_mk_match, ph_pre_and_latch, ph_trace_fast, ph_try_guarded_st};
 
 /// Supported 4×`f64` AVX2 loop kernel classes.
 type Avx2F64Kind = #dotFma | #dotMulAdd | #sumF64 | #axpyFma | #axpyMulAdd | #mapAdd | #mapMul | #scaleF64;
@@ -292,209 +304,180 @@ verify_avx2_f64_stream(buf: [int], allow_fma: bool) -> Avx2F64EmitStats | #inval
     }
 }
 
-// --- 3. Multi-Block Natural-Loop IR Analyzer (Standalone & Post-`raw_farr_hoist`) ---
+// --- 3. Multi-Block Natural-Loop IR Analyzer (Standalone, Post-Hoist, IV-SR & 4x-Unrolled) ---
 
-local struct LpCx { f: IrFunc, d: DomTree, vb: [int], hdr: int, body: int, iv: int, hf: int }
+local po(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.ops, v, -1) else -1;
 
-local op(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.ops, v, -1) else -1;
-
-local a0(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a0, v, -1) else -1;
-
-local a1(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a1, v, -1) else -1;
-
-local a2(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a2, v, -1) else -1;
-
-local is_c64(f: IrFunc, v: int, val: int) -> bool = op(f, v) == IR[#const_i64] && gi(f.imm, v, 0) == val;
-
-local is_inv(cx: LpCx, v: int) -> bool {
-    b = if v >= 0 then gi(cx.vb, v, -1) else -1;
-    b >= 0 && b != cx.hdr && b != cx.body && ir_dom_dominates(cx.d, b, cx.hdr)
-}
-
-local is_sc8(f: IrFunc, v: int, iv: int) -> bool {
-    (o, x, y) = (op(f, v), a0(f, v), a1(f, v));
-    gi(f.imm, v, 0) == 0
-        && (o == IR[#shl] && x == iv && is_c64(f, y, 3)
-            || o == IR[#mul] && (x == iv && is_c64(f, y, 8) || y == iv && is_c64(f, x, 8)))
-}
-
-local addr_base(cx: LpCx, v: int) -> int {
-    f = cx.f;
-    if op(f, v) != IR[#add] || gi(f.imm, v, 0) != 0 { -1 } else {
-        (x, y) = (a0(f, v), a1(f, v));
-        if is_sc8(f, y, cx.iv) && is_inv(cx, x) { x } else if is_sc8(f, x, cx.iv) && is_inv(cx, y) {
-            y
-        } else { -1 }
-    }
-}
-
-local load_f64_base(cx: LpCx, v: int) -> int {
-    f = cx.f;
-    m = if op(f, v) == IR[#f64_from_bits] then a0(f, v) else v;
-    o = op(f, m);
-    ok = (o == IR[#load_f64] && m == v || o == IR[#load_i64] && m != v) && gi(f.imm, m, 0) == 0;
-    if ok then addr_base(cx, a0(f, m)) else -1
-}
-
-local phi_src_in(f: IrFunc, ji: int, dst: int) -> int {
-    (ps, pn) = (a1(f, ji), a2(f, ji));
-    loop k {
-        initial .hit = -1;
-        while k < pn && hit < 0;
-        if gi(f.phi_dsts, ps + k, -1) == dst {
-            hit' = gi(f.phi_srcs, ps + k, -1);
+local ph_standalone_ok(f: IrFunc, kd: PostHoistKind, has_calls: bool) -> bool = if has_calls { false } else {
+    st = loop i {
+        initial .gp = 0;
+        initial .fp = 0;
+        initial .ld = false;
+        while i < gi(f.block_len, 0, 0);
+        o = po(f, i);
+        if o == IR[#param] {
+            (gp', fp') = if gi(f.types, i, -1) == TY[#f64] then (gp, fp + 1) else (gp + 1, fp);
+        } else if o == IR[#load_i64] || o == IR[#load_f64] {
+            ld' = true;
         };
-    }.hit
-}
-
-local classify_red(cx: LpCx, acc: int, anx: int) -> Avx2F64Kind | #none {
-    (f, has_fma) = (cx.f, isa_has_features(cx.hf, FEAT[#fma]));
-    (o, x, y, z) = (op(f, anx), a0(f, anx), a1(f, anx), a2(f, anx));
-    if o == IR[#fma] && z == acc {
-        if load_f64_base(cx, x) >= 0 && load_f64_base(cx, y) >= 0 {
-            if has_fma then #dotFma else #dotMulAdd
-        } else { #none }
-    } else if o == IR[#fadd] && (x == acc || y == acc) {
-        rhs = if x == acc then y else x;
-        if op(f, rhs) == IR[#fmul] {
-            if load_f64_base(cx, a0(f, rhs)) >= 0 && load_f64_base(cx, a1(f, rhs)) >= 0 { #dotMulAdd } else {
-                #none
-            }
-        } else if load_f64_base(cx, rhs) >= 0 { #sumF64 } else { #none }
-    } else { #none }
-}
-
-local classify_store(cx: LpCx, sti: int) -> Avx2F64Kind | #none {
-    (f, has_fma) = (cx.f, isa_has_features(cx.hf, FEAT[#fma]));
-    (ob, sv) = (addr_base(cx, a0(f, sti)), a1(f, sti));
-    val = if op(f, sti) == IR[#store_f64] { sv } else if op(f, sv) == IR[#f64_to_bits] { a0(f, sv) } else {
-        -1
     };
-    if ob < 0 || val < 0 || gi(f.imm, sti, 0) != 0 {
-        return #none;
-    };
-    (o, x, y, z) = (op(f, val), a0(f, val), a1(f, val), a2(f, val));
-    if o == IR[#fma] && load_f64_base(cx, z) == ob {
-        ok = load_f64_base(cx, x) >= 0 && is_inv(cx, y) || load_f64_base(cx, y) >= 0 && is_inv(cx, x);
-        if ok then if has_fma then #axpyFma else #axpyMulAdd else #none
-    } else if o == IR[#fadd] || o == IR[#fmul] {
-        (bx, by) = (load_f64_base(cx, x), load_f64_base(cx, y));
-        if o == IR[#fadd] && (bx == ob || by == ob) {
-            pr = if bx == ob then y else x;
-            if op(f, pr) == IR[#fmul] {
-                (p0, p1) = (a0(f, pr), a1(f, pr));
-                ok = load_f64_base(cx, p0) >= 0 && is_inv(cx, p1)
-                    || load_f64_base(cx, p1) >= 0 && is_inv(cx, p0);
-                if ok then #axpyMulAdd else #none
-            } else { #none }
-        } else if bx >= 0 && by >= 0 { if o == IR[#fadd] then #mapAdd else #mapMul } else if o == IR[#fmul]
-            && (bx >= 0 && is_inv(cx, y) || by >= 0 && is_inv(cx, x)) { #scaleF64 } else { #none }
-    } else { #none }
-}
+    !st.ld
+        && (kd is #dotF64 && st.gp == 3 && st.fp == 0
+            || kd is #sumF64 && st.gp == 2 && st.fp == 0
+            || (kd is #axpyF64 || kd is #scaleF64) && st.gp == 3 && st.fp == 1
+            || (kd is #mapAddF64 || kd is #mapSubF64 || kd is #mapMulF64) && st.gp == 4 && st.fp == 0)
+};
 
-local body_scan_ok(f: IrFunc, taint: [int], bs: int, bl: int) -> (bool, int, int) {
+local ph_scan_bps(f: IrFunc, ali: [int], hs: int, n_bp: int, lat_j: int, pre_j: int) -> ([int], int, bool) {
     r = loop k {
-        initial .ok = bl >= 2;
-        initial .stc = 0;
-        initial .sti = -1;
-        while k < bl - 1 && ok;
-        (i, o) = (bs + k, op(f, bs + k));
-        pure = o == IR[#const_i64]
-            || o == IR[#const_f64]
-            || (o == IR[#add] || o == IR[#mul] || o == IR[#shl]) && gi(f.imm, i, 0) == 0
-            || (o == IR[#load_i64] || o == IR[#load_f64]) && gi(f.imm, i, 0) == 0
-            || o == IR[#f64_from_bits]
-            || o == IR[#f64_to_bits]
-            || o == IR[#fadd]
-            || o == IR[#fmul]
-            || o == IR[#fma];
-        is_st = o == IR[#store_f64] || o == IR[#store_i64];
-        if gi(taint, i, 0) != 0 || ir_is_call(o) || !pure && !is_st {
-            ok' = false;
-        } else if is_st {
-            (stc', sti') = (stc + 1, i);
+        initial .ist = fill_ints(f.ops.len, 0);
+        initial .acc = -1;
+        initial .fc = 0;
+        initial .bad = false;
+        while k < n_bp && !bad;
+        bp = hs + k;
+        if gi(f.types, bp, -1) == TY[#f64] {
+            (acc', fc', bad') = (bp, fc + 1, fc >= 1);
+        } else {
+            s = ph_step_of(f, ali, bp, ph_phi(f, lat_j, bp), pre_j);
+            (ist', bad') = if s == 0 then (ist, true) else (si(ist, bp, s), false);
         };
     };
-    (r.ok, r.stc, r.sti)
+    (r.ist, r.acc, r.bad)
 }
 
-local try_hdr_vec(f: IrFunc, d: DomTree, vb: [int], taint: [int], h: int, hf: int) -> Avx2F64Plan | #none {
+local ph_try_hdr(
+    f: IrFunc,
+    d: DomTree,
+    vb: [int],
+    taint: [int],
+    h: int,
+    has_calls: bool,
+) -> PostHoistLoopMatch | #none | #secretTaint {
     (hs, hl) = (gi(f.block_start, h, 0), gi(f.block_len, h, 0));
-    (ci, bi) = (hs + hl - 2, hs + hl - 1);
-    if hl < 3
-        || op(f, ci) != IR[#cmp]
-        || op(f, bi) != IR[#br_if]
-        || a0(f, bi) != ci
-        || gi(taint, ci, 0) != 0 {
-        return #none;
-    };
-    (c0, c1, cc, t1, t2) = (a0(f, ci), a1(f, ci), a2(f, ci), a1(f, bi), a2(f, bi));
+    bi = hs + hl - 1;
+    ci = if hl >= 3 && po(f, bi) == IR[#br_if] then gi(f.a0, bi, -1) else -1;
     n_bp = loop k {
         initial .c = 0;
-        while k < hl - 2 && op(f, hs + k) == IR[#block_param];
+        while k < hl && po(f, hs + k) == IR[#block_param];
         c' = c + 1;
     }.c;
-    (body, ex) = if ir_dom_dominates(d, h, t1) && t1 != h && !ir_dom_dominates(d, t1, h) {
-        (t1, t2)
-    } else if ir_dom_dominates(d, h, t2) && t2 != h { (t2, t1) } else { (-1, -1) };
-    if n_bp != 1 && n_bp != 2 || body < 0 {
+    if n_bp < 1 || ci < hs + n_bp || ci >= bi || po(f, ci) != IR[#cmp] || gi(f.imm, ci, 0) != 0 {
         return #none;
     };
-    (bs, bl) = (gi(f.block_start, body, 0), gi(f.block_len, body, 0));
-    j2 = bs + bl - 1;
-    if bl < 2 || op(f, j2) != IR[#jmp] || a0(f, j2) != h || a2(f, j2) != n_bp {
+    if gi(taint, ci, 0) != 0 || gi(taint, bi, 0) != 0 {
+        return #secretTaint;
+    };
+    (t1, t2) = (gi(f.a1, bi, -1), gi(f.a2, bi, -1));
+    (be, ex) = if t1 != h && ir_dom_dominates(d, h, t1) && !ir_dom_dominates(d, t1, h) { (t1, t2) } else if t2
+        != h
+        && ir_dom_dominates(d, h, t2) { (t2, t1) } else { (-1, -1) };
+    (pre_j, lat) = if be >= 0 then ph_pre_and_latch(f, d, h, n_bp) else (-1, -1);
+    if lat < 0 {
         return #none;
     };
-    (iv, acc) = if n_bp == 1 { (hs, -1) } else if gi(f.types, hs, 0) == TY[#i64]
-        && gi(f.types, hs + 1, 0) == TY[#f64] { (hs, hs + 1) } else if gi(f.types, hs + 1, 0) == TY[#i64]
-        && gi(f.types, hs, 0) == TY[#f64] { (hs + 1, hs) } else { (-1, -1) };
-    cx = LpCx(f:, d:, vb:, hdr: h, body:, iv:, hf:);
-    hi = if c0 == iv then c1 else if c1 == iv then c0 else -1;
-    cc_ok = c0 == iv && (cc == CC[#l] || cc == CC[#b] || cc == CC[#ge] || cc == CC[#ae])
-        || c1 == iv && (cc == CC[#g] || cc == CC[#a] || cc == CC[#le] || cc == CC[#be]);
-    inx = phi_src_in(f, j2, iv);
-    step1 = op(f, inx) == IR[#add]
-        && gi(f.imm, inx, 0) == 0
-        && (a0(f, inx) == iv && is_c64(f, a1(f, inx), 1) || a1(f, inx) == iv && is_c64(f, a0(f, inx), 1));
-    (bok, stc, sti) = if iv >= 0 && hi >= 0 && cc_ok && step1 && is_inv(cx, hi) {
-        body_scan_ok(f, taint, bs, bl)
-    } else { (false, 0, -1) };
-    kind_r = if !bok { #none } else if acc >= 0 && stc == 0 {
-        classify_red(cx, acc, phi_src_in(f, j2, acc))
-    } else if acc < 0 && stc == 1 { classify_store(cx, sti) } else { #none };
-    match kind_r {
-        #none -> #none,
-        k -> Avx2F64Plan(
-            kind: k,
-            hdr: h,
-            body:,
-            ex:,
-            use_fma: k is #dotFma || k is #axpyFma,
-            vec_width: 4,
-            needs_alias_guard: stc == 1,
-            host_features: hf,
-        ),
+    (lat_j, is_s) = (gi(f.block_start, lat, 0) + gi(f.block_len, lat, 0) - 1, be == lat);
+    (path, ali, in_lp, pok) = if is_s {
+        ([be], fill_ints(f.ops.len, -1), si(si(fill_ints(f.num_blocks, 0), h, 1), be, 1), true)
+    } else { ph_trace_fast(f, d, taint, h, be, lat) };
+    if !pok {
+        return #none;
+    };
+    (ist, acc, bad) = ph_scan_bps(f, ali, hs, n_bp, lat_j, pre_j);
+    (c0, c1, cc) = (gi(f.a0, ci, -1), gi(f.a1, ci, -1), gi(f.a2, ci, -1));
+    (s0, s1) = (if c0 >= 0 then gi(ist, c0, 0) else 0, if c1 >= 0 then gi(ist, c1, 0) else 0);
+    (civ, hi, cst) = if s0 > 0 && (cc == CC[#l] || cc == CC[#b] || cc == CC[#ge] || cc == CC[#ae]) {
+        (c0, c1, s0)
+    } else if s1 > 0 && (cc == CC[#g] || cc == CC[#a] || cc == CC[#le] || cc == CC[#be]) {
+        (c1, c0, s1)
+    } else { (-1, -1, 0) };
+    u = if cst == 1 || cst == 8 then 1 else if cst == 4 || cst == 32 then 4 else 0;
+    cx = PhCx(f:, d:, vb:, hdr: h, in_lp:, iv_st: ist, ali:, pre_j:, u:);
+    hi_ok = ph_inv(cx, hi)
+        || po(f, hi) == IR[#load_i64] && gi(f.imm, hi, 0) == 0 && ph_arr_ok(cx, gi(f.a0, hi, -1));
+    if bad || civ < 0 || u == 0 || !is_s && u != 1 || !hi_ok { #none } else if !is_s {
+        if acc >= 0 then #none else ph_try_guarded_st(cx, path, be, ex)
+    } else {
+        (er, sts) = ph_blk_pure(f, taint, gi(f.block_start, be, 0), gi(f.block_len, be, 0));
+        if er == 1 { #secretTaint } else if er != 0 { #none } else {
+            res = if acc >= 0 && sts.len == 0 { ph_classify_red(cx, acc, ph_phi(f, lat_j, acc)) } else if acc
+                < 0
+                && sts.len == u { ph_classify_stores(cx, sts) } else { #none };
+            match res {
+                #none -> #none,
+                (kd, fm) -> ph_mk_match(kd, h, be, ex, fm, u, acc < 0, ph_standalone_ok(f, kd, has_calls)),
+            }
+        }
     }
 }
 
-/// Analyzes [fn] for a 4×`f64` AVX2 vectorizable natural inner loop (standalone or post-`raw_farr_hoist`).
+/// Detects unit-stride 4-wide `f64` loops (dot, sum, AXPY, scale, map) in standalone, post-hoist, IV-SR,
+/// 4x-unrolled, or guarded `stage1_driver` CFGs; fails closed on `@cryptosafe`, `#secret`, aliasing, or int
+/// overflow.
+match_post_hoist_f64_loop(fn: IrFunc) -> PostHoistLoopMatch
+    | #none
+    | #cryptosafeViolation
+    | #secretTaint = if fn.cryptosafe { #cryptosafeViolation } else if fn.num_blocks < 3 || fn.ops.len < 6 {
+    #none
+} else {
+    has_calls = loop i {
+        initial .hc = false;
+        while i < fn.ops.len && !hc;
+        o = po(fn, i);
+        hc' = ir_is_call(o) || o == IR[#tail_call] || o == IR[#tail_call_indirect];
+    }.hc;
+    match (ir_build_dom_tree(fn), ir_build_block_map(fn)) {
+        ((d is DomTree), (vb is [int])) -> {
+            taint = ir_propagate_secret(fn);
+            loop h {
+                initial .hit: PostHoistLoopMatch | #none | #secretTaint = #none;
+                while h < fn.num_blocks && hit is #none;
+                if h > 0 && gi(d.tin, h, 0) > 0 {
+                    hit' = ph_try_hdr(fn, d, vb, taint, h, has_calls);
+                };
+            }.hit
+        },
+        _ -> #none,
+    }
+};
+
+/// Analyzes [fn] for a 4×`f64` AVX2 vectorizable natural inner loop (standalone, post-hoist, IV-SR,
+/// 4x-unrolled, or guarded `stage1_driver` AXPY).
 analyze_avx2_f64_loop_fn(fn: IrFunc, host_features: int) -> Avx2F64Plan | Avx2F64Err {
-    if fn.cryptosafe { #cryptosafeViolation } else if !isa_has_features(host_features, FEAT[#avx2]) {
-        #unsupportedFeature
-    } else if fn.num_blocks < 3 || fn.ops.len < 6 { #noVectorizableLoop } else {
-        match (ir_build_dom_tree(fn), ir_build_block_map(fn)) {
-            ((d is DomTree), (vb is [int])) -> {
-                taint = ir_propagate_secret(fn);
-                res = loop h {
-                    initial .hit: Avx2F64Plan | #none = #none;
-                    while h < fn.num_blocks && hit is #none;
-                    if h > 0 && gi(d.tin, h, 0) > 0 {
-                        hit' = try_hdr_vec(fn, d, vb, taint, h, host_features);
-                    };
-                }.hit;
-                match res { #none -> #noVectorizableLoop, p -> p }
-            },
-            _ -> #noVectorizableLoop,
-        }
+    if fn.cryptosafe {
+        return #cryptosafeViolation;
+    };
+    if !isa_has_features(host_features, FEAT[#avx2]) {
+        return #unsupportedFeature;
+    };
+    has_fma = isa_has_features(host_features, FEAT[#fma]);
+    match match_post_hoist_f64_loop(fn) {
+        #cryptosafeViolation -> #cryptosafeViolation,
+        #secretTaint -> #noVectorizableLoop,
+        #none -> #noVectorizableLoop,
+        (pm is PostHoistLoopMatch) -> {
+            k_res: Avx2F64Kind | #none = match pm.kind {
+                #dotF64 -> if pm.has_explicit_fma && has_fma then #dotFma else #dotMulAdd,
+                #sumF64 -> #sumF64,
+                #axpyF64 -> if pm.has_explicit_fma && has_fma then #axpyFma else #axpyMulAdd,
+                #scaleF64 -> #scaleF64,
+                #mapAddF64 -> #mapAdd,
+                #mapMulF64 -> #mapMul,
+                #mapSubF64 -> #none,
+            };
+            match k_res {
+                #none -> #noVectorizableLoop,
+                k -> Avx2F64Plan(
+                    kind: k,
+                    hdr: pm.hdr,
+                    body: pm.body,
+                    ex: pm.ex,
+                    use_fma: k is #dotFma || k is #axpyFma,
+                    vec_width: 4,
+                    needs_alias_guard: pm.is_store,
+                    host_features:,
+                ),
+            }
+        },
     }
 }
