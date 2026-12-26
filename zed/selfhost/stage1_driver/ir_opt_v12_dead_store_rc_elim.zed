@@ -1,0 +1,441 @@
+//! Standalone V12 Dead-Store, Redundant-Load & Dead-Allocation RC Elimination Pass (`PortCaps = []`).
+//!
+//! Performs three fail-closed Low-ZIR optimization phases in a bounded fixpoint:
+//! 1. Intra-block redundant load elimination (store-to-load and load-to-load forwarding) across provably
+//!    disjoint memory accesses and strictly read-only runtime helpers.
+//! 2. Intra-block dead field overwrite elimination (DSE) deleting stores unconditionally overwritten at the
+//!    exact same `(base, off)` without intervening aliasing loads, calls, or trapping ops.
+//! 3. Dead fresh allocation & `s1_rc_drop` elimination for bounded, non-escaping local allocations whose sole
+//!    remaining uses are dead scalar stores and path-balanced `s1_rc_drop` calls.
+//!
+//! Skips `@cryptosafe` functions verbatim and validates every rewrite with `ir_validate` and exact Perceus RC
+//! balance preservation.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    bp_count_uses,
+    bp_inst_uses,
+    bp_is_fresh_rc1,
+    bp_is_rc_alloc_name,
+    bp_is_ro_runtime,
+    bp_rebuild_ir,
+    bp_unary_ext_arg,
+    bp_verify_rc_balance,
+};
+
+/// Symbolic bounds and sentinel constants for the V12 dead-store / redundant-load / RC-elim pass.
+local K = {
+    #none -> -1,
+    #max_rounds -> 4,
+    #max_slots -> 64,
+    #max_box_fields -> 64,
+    #max_alloc_bytes -> 1048576,
+    #word_bytes -> 8,
+    #alloc_none -> 0,
+    #alloc_rc_mask -> 1,
+    #alloc_scalar -> 2,
+};
+
+/// Rewrite and safety statistics returned by [run_ir_opt_v12_dead_store_rc_elim_with_stats].
+struct V12DeadStoreRcStats {
+    redundant_loads_elided: int,
+    dead_stores_elided: int,
+    dead_allocs_elided: int,
+    dead_rc_drops_elided: int,
+    skipped_cryptosafe: int,
+    skipped_unsafe: int,
+}
+
+/// Returns a zeroed [V12DeadStoreRcStats] record.
+v12_dead_store_rc_stats_zero() -> V12DeadStoreRcStats = V12DeadStoreRcStats(
+    redundant_loads_elided: 0,
+    dead_stores_elided: 0,
+    dead_allocs_elided: 0,
+    dead_rc_drops_elided: 0,
+    skipped_cryptosafe: 0,
+    skipped_unsafe: 0,
+);
+
+local struct MemSlot { base: int, off: int, val: int, is_f64: bool }
+
+local struct PendStore { idx: int, base: int, off: int }
+
+local struct AllocPlan { ok: bool, stores: [int], drops: [int] }
+
+local ext_at(exts: [Utf8String], sym: int) -> Utf8String = if sym >= 0 && sym < exts.len { exts[sym] } else {
+    ""
+};
+
+local const_i64_of(fn: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < fn.ops.len
+    && gi(fn.ops, v, K[#none]) == IR[#const_i64]
+    && gi(fn.secret, v, 0) == 0 { (true, gi(fn.imm, v, 0)) } else { (false, 0) };
+
+local mark_fresh_allocs(fn: IrFunc, exts: [Utf8String]) -> [int] = loop i {
+    initial .fr = fill_ints(fn.ops.len, 0);
+    while i < fn.ops.len;
+    fr' = if bp_is_fresh_rc1(fn, 0, exts, i) { si(fr, i, 1) } else { fr };
+}.fr;
+
+local slots_disjoint(fresh: [int], b1: int, o1: int, b2: int, o2: int) -> bool = if !fits_i32(o1)
+    || !fits_i32(o2) { false } else if b1 == b2 {
+    o1 + K[#word_bytes] <= o2 || o2 + K[#word_bytes] <= o1
+} else { gi(fresh, b1, 0) != 0 && gi(fresh, b2, 0) != 0 };
+
+local find_mem_slot(slots: [MemSlot], base: int, off: int, is_f: bool) -> int = loop k {
+    initial .hit = K[#none];
+    while k < slots.len && hit < 0;
+    s = slots[k];
+    hit' = if s.base == base && s.off == off && s.is_f64 == is_f then s.val else hit;
+}.hit;
+
+local filter_mem_slots(slots: [MemSlot], fresh: [int], base: int, off: int) -> [MemSlot] = loop k {
+    initial .out: [MemSlot] = [];
+    while k < slots.len;
+    s = slots[k];
+    out' = if slots_disjoint(fresh, s.base, s.off, base, off) then out.push(s) else out;
+}.out;
+
+local push_mem_slot(slots: [MemSlot], base: int, off: int, val: int, is_f: bool) -> [MemSlot] = if slots.len
+    < K[#max_slots] { slots.push(MemSlot(base:, off:, val:, is_f64: is_f)) } else { slots };
+
+local count_rc_kind(fn: IrFunc, exts: [Utf8String], target: Utf8String) -> int = loop i {
+    initial .c = 0;
+    while i < fn.ops.len;
+    hit = gi(fn.ops, i, K[#none]) == IR[#call] && ext_at(exts, gi(fn.a0, i, K[#none])) == target;
+    c' = c + (if hit then 1 else 0);
+}.c;
+
+/// Verifies that [after] passes `ir_validate`, preserves all `s1_rc_dup` / `s1_int_dup` / `s1_int_drop`
+/// counts verbatim, and reduces `s1_rc_drop` by exactly [elim_drops] (`>= elim_allocs`).
+v12_dead_store_rc_verify_balance(
+    before: IrFunc,
+    after: IrFunc,
+    exts: [Utf8String],
+    elim_allocs: int,
+    elim_drops: int,
+) -> bool {
+    if !(ir_validate(after) is [int]) || elim_allocs < 0 || elim_drops < elim_allocs { false } else {
+        b_dup = count_rc_kind(before, exts, "s1_rc_dup");
+        a_dup = count_rc_kind(after, exts, "s1_rc_dup");
+        b_idup = count_rc_kind(before, exts, "s1_int_dup");
+        a_idup = count_rc_kind(after, exts, "s1_int_dup");
+        b_idrp = count_rc_kind(before, exts, "s1_int_drop");
+        a_idrp = count_rc_kind(after, exts, "s1_int_drop");
+        b_drp = count_rc_kind(before, exts, "s1_rc_drop");
+        a_drp = count_rc_kind(after, exts, "s1_rc_drop");
+        b_dup == a_dup && b_idup == a_idup && b_idrp == a_idrp && a_drp == b_drp - elim_drops
+    }
+}
+
+/// Phase 1: Intra-block redundant load elimination (store-to-load & load-to-load forwarding).
+local run_rle_phase(fn: IrFunc, exts: [Utf8String], fresh: [int]) -> (IrFunc, int, int) {
+    n = fn.ops.len;
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .alias = fill_ints(n, K[#none]);
+        initial .el = 0;
+        while b < fn.num_blocks;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        bk = loop k {
+            initial .d = dead;
+            initial .a = alias;
+            initial .c = el;
+            initial .slots: [MemSlot] = [];
+            while k < bl;
+            i = bs + k;
+            (op, u0, u1, im) = (
+                gi(fn.ops, i, K[#none]),
+                gi(fn.a0, i, K[#none]),
+                gi(fn.a1, i, K[#none]),
+                gi(fn.imm, i, 0),
+            );
+            sec = gi(fn.secret, i, 0) != 0;
+            if op == IR[#load_i64] || op == IR[#load_f64] {
+                is_f = op == IR[#load_f64];
+                if !sec && fits_i32(im) && gi(fn.secret, u0, 0) == 0 {
+                    fv = find_mem_slot(slots, u0, im, is_f);
+                    ok_f = fv >= 0
+                        && fv < i
+                        && gi(fn.secret, fv, 0) == 0
+                        && (gi(fn.types, fv, 0) == TY[#f64]) == is_f;
+                    if ok_f {
+                        (d', a', c') = (si(d, i, 1), si(a, i, fv), c + 1);
+                    } else {
+                        slots' = push_mem_slot(slots, u0, im, i, is_f);
+                    };
+                };
+            } else if op == IR[#store_i64] || op == IR[#store_f64] {
+                is_f = op == IR[#store_f64];
+                s1 = filter_mem_slots(slots, fresh, u0, im);
+                ok_s = !sec && fits_i32(im) && gi(fn.secret, u0, 0) == 0 && gi(fn.secret, u1, 0) == 0;
+                slots' = if ok_s then push_mem_slot(s1, u0, im, u1, is_f) else s1;
+            } else if op == IR[#call] {
+                if !bp_is_ro_runtime(ext_at(exts, u0)) {
+                    slots' = [];
+                };
+            } else if op == IR[#call_word] || op == IR[#call_indirect] || op == IR[#wipe] {
+                slots' = [];
+            };
+        };
+        (dead', alias', el') = (bk.d, bk.a, bk.c);
+    };
+    if res.el == 0 { (fn, 0, 0) } else {
+        cand = bp_rebuild_ir(fn, res.dead, res.alias, [], [], K[#none], 0);
+        if v12_dead_store_rc_verify_balance(fn, cand, exts, 0, 0) { (cand, res.el, 0) } else {
+            (fn, 0, res.el)
+        }
+    }
+}
+
+local filter_pend_by_load(ps: [PendStore], fresh: [int], base: int, off: int) -> [PendStore] = loop k {
+    initial .out: [PendStore] = [];
+    while k < ps.len;
+    p = ps[k];
+    out' = if slots_disjoint(fresh, p.base, p.off, base, off) then out.push(p) else out;
+}.out;
+
+local pop_exact_pend(ps: [PendStore], base: int, off: int) -> (int, [PendStore]) {
+    r = loop k {
+        initial .hit = K[#none];
+        initial .out: [PendStore] = [];
+        while k < ps.len;
+        p = ps[k];
+        if hit < 0 && p.base == base && p.off == off {
+            hit' = p.idx;
+        } else {
+            out' = out.push(p);
+        };
+    };
+    (r.hit, r.out)
+}
+
+/// Phase 2: Intra-block dead field overwrite elimination (DSE).
+local run_dse_phase(fn: IrFunc, exts: [Utf8String], fresh: [int]) -> (IrFunc, int, int) {
+    n = fn.ops.len;
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .el = 0;
+        while b < fn.num_blocks;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        bk = loop k {
+            initial .d = dead;
+            initial .c = el;
+            initial .ps: [PendStore] = [];
+            while k < bl;
+            i = bs + k;
+            (op, u0, im) = (gi(fn.ops, i, K[#none]), gi(fn.a0, i, K[#none]), gi(fn.imm, i, 0));
+            sec = gi(fn.secret, i, 0) != 0;
+            if op == IR[#store_i64] || op == IR[#store_f64] {
+                if !sec && fits_i32(im) && gi(fn.secret, u0, 0) == 0 {
+                    (prev, p1) = pop_exact_pend(ps, u0, im);
+                    if prev >= 0 && gi(fn.secret, prev, 0) == 0 {
+                        (d', c') = (si(d, prev, 1), c + 1);
+                    };
+                    ps' = if p1.len < K[#max_slots] { p1.push(PendStore(idx: i, base: u0, off: im)) } else {
+                        p1
+                    };
+                } else {
+                    ps' = [];
+                };
+            } else if op == IR[#load_i64] || op == IR[#load_f64] {
+                ps' = filter_pend_by_load(ps, fresh, u0, im);
+            } else if op == IR[#call]
+                || op == IR[#call_word]
+                || op == IR[#call_indirect]
+                || op == IR[#wipe]
+                || op == IR[#div]
+                || op == IR[#mod]
+                || op == IR[#rodata_lut_load]
+                || op >= IR[#jmp] && op <= IR[#tail_call_indirect] {
+                ps' = [];
+            };
+        };
+        (dead', el') = (bk.d, bk.c);
+    };
+    if res.el == 0 { (fn, 0, 0) } else {
+        cand = bp_rebuild_ir(fn, res.dead, fill_ints(n, K[#none]), [], [], K[#none], 0);
+        if v12_dead_store_rc_verify_balance(fn, cand, exts, 0, 0) { (cand, res.el, 0) } else {
+            (fn, 0, res.el)
+        }
+    }
+}
+
+/// Classifies bounded, non-consuming fresh allocations safe for dead-alloc RC elimination.
+local classify_dead_alloc(fn: IrFunc, exts: [Utf8String], i: int) -> int {
+    if gi(fn.ops, i, K[#none]) != IR[#call] || gi(fn.secret, i, 0) != 0 {
+        return K[#alloc_none];
+    };
+    nm = ext_at(exts, gi(fn.a0, i, K[#none]));
+    (cs, cl) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+    if cs < 0 || cl <= 0 || cs + cl > fn.call_args.len {
+        return K[#alloc_none];
+    };
+    if nm == "s1_box_alloc" && cl == 2 {
+        (ok0, nf) = const_i64_of(fn, gi(fn.call_args, cs, K[#none]));
+        (ok1, rm) = const_i64_of(fn, gi(fn.call_args, cs + 1, K[#none]));
+        if ok0 && ok1 && nf >= 0 && nf <= K[#max_box_fields] {
+            if rm == 0 then K[#alloc_scalar] else K[#alloc_rc_mask]
+        } else { K[#alloc_none] }
+    } else if (nm == "s1_arr_new" || nm == "s1_farr_new" || nm == "zed_s1_alloc" || nm == "s1_heap_alloc")
+        && cl == 1 {
+        (ok0, sz) = const_i64_of(fn, gi(fn.call_args, cs, K[#none]));
+        if ok0 && sz >= 0 && sz <= K[#max_alloc_bytes] { K[#alloc_scalar] } else { K[#alloc_none] }
+    } else { K[#alloc_none] }
+}
+
+local is_safe_scalar_val(fn: IrFunc, exts: [Utf8String], v: int) -> bool {
+    if v < 0 || v >= fn.ops.len || gi(fn.secret, v, 0) != 0 {
+        return false;
+    };
+    op = gi(fn.ops, v, K[#none]);
+    if op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op >= IR[#add] && op <= IR[#tzcnt]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits] { true } else if op == IR[#call] {
+        !bp_is_rc_alloc_name(ext_at(exts, gi(fn.a0, v, K[#none])))
+    } else { false }
+}
+
+/// Checks if fresh allocation [v] has zero escape and only dead scalar stores + balanced `s1_rc_drop`.
+local analyze_dead_alloc(
+    fn: IrFunc,
+    exts: [Utf8String],
+    vblk: [int],
+    dom: DomTree,
+    uses: [int],
+    v: int,
+    kind: int,
+) -> AllocPlan {
+    n = fn.ops.len;
+    sc = loop j {
+        initial .ok = true;
+        initial .sts: [int] = [];
+        initial .drps: [int] = [];
+        initial .dl = fill_ints(n, 0);
+        while j < n && ok;
+        if j != v && bp_inst_uses(fn, j, v) {
+            op = gi(fn.ops, j, K[#none]);
+            sec = gi(fn.secret, j, 0) != 0;
+            if !sec && bp_unary_ext_arg(fn, 0, exts, j, "s1_rc_drop") == v && gi(uses, j, 1) == 0 {
+                (drps', dl') = (drps.push(j), si(dl, j, -1));
+            } else if kind == K[#alloc_scalar]
+                && !sec
+                && (op == IR[#store_i64] || op == IR[#store_f64])
+                && gi(fn.a0, j, K[#none]) == v
+                && gi(fn.a1, j, K[#none]) != v
+                && is_safe_scalar_val(fn, exts, gi(fn.a1, j, K[#none])) {
+                sts' = sts.push(j);
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    vb = gi(vblk, v, K[#none]);
+    bal = sc.ok && sc.drps.len > 0 && vb >= 0 && bp_verify_rc_balance(fn, dom, v, vb, v + 1, sc.dl);
+    AllocPlan(ok: bal, stores: sc.sts, drops: sc.drps)
+}
+
+local mark_idx_list(d: [int], xs: [int]) -> [int] = loop k {
+    initial .o = d;
+    while k < xs.len;
+    o' = si(o, gi(xs, k, 0), 1);
+}.o;
+
+/// Phase 3: Eliminates non-escaping dead fresh allocations along with dead scalar stores and `s1_rc_drop`.
+local run_dead_alloc_phase(fn: IrFunc, exts: [Utf8String], vblk: [int], dom: DomTree) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+    int,
+) {
+    n = fn.ops.len;
+    uses = bp_count_uses(fn);
+    sc = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .na = 0;
+        initial .ns = 0;
+        initial .nd = 0;
+        while i < n;
+        kind = classify_dead_alloc(fn, exts, i);
+        if kind != K[#alloc_none] {
+            pl = analyze_dead_alloc(fn, exts, vblk, dom, uses, i, kind);
+            if pl.ok {
+                d1 = si(dead, i, 1);
+                d2 = mark_idx_list(mark_idx_list(d1, pl.stores), pl.drops);
+                (dead', na', ns', nd') = (d2, na + 1, ns + pl.stores.len, nd + pl.drops.len);
+            };
+        };
+    };
+    if sc.na == 0 { (fn, 0, 0, 0, 0) } else {
+        cand = bp_rebuild_ir(fn, sc.dead, fill_ints(n, K[#none]), [], [], K[#none], 0);
+        if v12_dead_store_rc_verify_balance(fn, cand, exts, sc.na, sc.nd) {
+            (cand, sc.na, sc.ns, sc.nd, 0)
+        } else { (fn, 0, 0, 0, sc.na) }
+    }
+}
+
+/// Runs the V12 dead-store, redundant-load, and dead-allocation RC elimination pass on [fn], returning
+/// `(rewritten_fn, stats)`. Skips `@cryptosafe` functions verbatim and fails closed.
+run_ir_opt_v12_dead_store_rc_elim_with_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12DeadStoreRcStats,
+) {
+    if fn.cryptosafe {
+        return (fn, v12_dead_store_rc_stats_zero() with { skipped_cryptosafe = 1 });
+    };
+    if fn.ops.len == 0 || fn.num_blocks <= 0 || !(ir_validate(fn) is [int]) {
+        return (fn, v12_dead_store_rc_stats_zero());
+    };
+    fp = loop round {
+        initial .cur = fn;
+        initial .rl = 0;
+        initial .ds = 0;
+        initial .da = 0;
+        initial .dd = 0;
+        initial .sk = 0;
+        initial .go = true;
+        while round < K[#max_rounds] && go;
+        fr1 = mark_fresh_allocs(cur, exts);
+        (c1, r1, sk1) = run_rle_phase(cur, exts, fr1);
+        fr2 = if r1 > 0 then mark_fresh_allocs(c1, exts) else fr1;
+        (c2, s2, sk2) = run_dse_phase(c1, exts, fr2);
+        (c3, a3, s3, d3, sk3) = match (ir_build_block_map(c2), ir_build_dom_tree(c2)) {
+            ((vb is [int]), (dom is DomTree)) -> run_dead_alloc_phase(c2, exts, vb, dom),
+            _ -> (c2, 0, 0, 0, 0),
+        };
+        did = r1 + s2 + a3 + s3 + d3;
+        (cur', rl', ds', da', dd', sk', go') = (
+            c3,
+            rl + r1,
+            ds + s2 + s3,
+            da + a3,
+            dd + d3,
+            sk + sk1 + sk2 + sk3,
+            did > 0,
+        );
+    };
+    stats = V12DeadStoreRcStats(
+        redundant_loads_elided: fp.rl,
+        dead_stores_elided: fp.ds,
+        dead_allocs_elided: fp.da,
+        dead_rc_drops_elided: fp.dd,
+        skipped_cryptosafe: 0,
+        skipped_unsafe: fp.sk,
+    );
+    (fp.cur, stats)
+}
+
+/// Runs the V12 dead-store, redundant-load, and dead-allocation RC elimination pass on [fn] and returns the
+/// verified `IrFunc`.
+run_ir_opt_v12_dead_store_rc_elim(fn: IrFunc, exts: [Utf8String]) -> IrFunc {
+    (out, _) = run_ir_opt_v12_dead_store_rc_elim_with_stats(fn, exts);
+    out
+}

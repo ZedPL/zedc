@@ -1,0 +1,458 @@
+//! Pure-Zed `V12` Self-Tail-Call to Flat SSA Loop Elimination Pass (`zed/selfhost/stage1_driver/`,
+//! `PortCaps = []`).
+//!
+//! Converts direct self-tail-calls (`IR_CALL` immediately followed by `IR_RET` with zero post-call live RC
+//! drops, or direct `IR_TAIL_CALL` terminators) into an entry preheader + loop-header `IR_BLOCK_PARAM` PHIs
+//! and backedge `IR_JMP` instructions while keeping loop-invariant parameters in preheader block `0`.
+//!
+//! Safety invariants:
+//! - Skips `@cryptosafe` functions verbatim.
+//! - Rejects any self-call with post-call instructions (including RC drops, stores, or checked ops), non-zero
+//!   `imm` flags (such as `IR_INT_CHECKED` / `IR_INT_RC_GUARD`), escaping call results (`uses > 1`), or
+//!   pre-call use-after-drop / aliased-drop hazards.
+//! - Fail-closed verification via `ir_validate` and exact RC-operation balance preservation.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses};
+
+/// Internal classification tags and limits for `V12` self-tail-call elimination.
+local K = { #none -> 0, #self_tail -> 1, #self_cret -> 2, #skip -> 3, #max_params -> 16 };
+
+/// Rewrite statistics returned by the `V12` self-tail-call to flat SSA loop pass.
+struct V12TailCallSelfLoopStats {
+    fns_rewritten: int,
+    tail_calls_converted: int,
+    header_phis_created: int,
+    invariant_params_kept: int,
+    skipped_cryptosafe: int,
+    skipped_invalid_ir: int,
+    skipped_unsafe_rc: int,
+    skipped_overflow: int,
+    reverted_validate: int,
+}
+
+/// Returns a zeroed [V12TailCallSelfLoopStats] record.
+v12_tcsl_stats_zero() -> V12TailCallSelfLoopStats = V12TailCallSelfLoopStats(
+    fns_rewritten: 0,
+    tail_calls_converted: 0,
+    header_phis_created: 0,
+    invariant_params_kept: 0,
+    skipped_cryptosafe: 0,
+    skipped_invalid_ir: 0,
+    skipped_unsafe_rc: 0,
+    skipped_overflow: 0,
+    reverted_validate: 0,
+);
+
+/// Returns the external symbol name for [sym] if in bounds of [exts], or `""` otherwise.
+local ext_name_at(exts: [Utf8String], sym: int) -> Utf8String = if sym >= 0 && sym < exts.len {
+    exts[sym]
+} else { "" };
+
+/// Returns `true` iff [name] identifies a Perceus/BigInt RC runtime symbol.
+local is_rc_sym_name(name: Utf8String) -> bool = name == "s1_rc_drop"
+    || name == "s1_int_drop"
+    || name == "s1_rc_dup"
+    || name == "s1_int_dup"
+    || name == "s1_rc_dec"
+    || name == "s1_rc_inc";
+
+/// Returns `true` iff [name] is an external runtime symbol that must never be treated as self.
+local is_runtime_ext_name(name: Utf8String) -> bool = is_rc_sym_name(name)
+    || name == "s1_alloc"
+    || name == "s1_free"
+    || name == "s1_panic";
+
+/// Resolves the implicit self-symbol index from [exts] (`"__self__"`/`"self"`, or `0` if non-runtime).
+local resolve_self_sym(exts: [Utf8String]) -> int {
+    hit = loop i {
+        initial .idx = -1;
+        while i < exts.len && idx < 0;
+        if exts[i] == "__self__" || exts[i] == "self" {
+            idx' = i;
+        };
+    }.idx;
+    if hit >= 0 { hit } else if exts.len > 0 && is_runtime_ext_name(exts[0]) { -1 } else { 0 }
+}
+
+/// Returns `true` iff [ty] is a register-carried scalar type (`TY[#i64]` or `TY[#f64]`).
+local is_scalar_ty(ty: int) -> bool = ty == TY[#i64] || ty == TY[#f64];
+
+/// Counts leading `IR[#param]` instructions in entry block `0` of [fn].
+local count_entry_params(fn: IrFunc) -> int {
+    b0 = if fn.num_blocks > 0 then gi(fn.block_len, 0, 0) else 0;
+    loop i {
+        initial .c = 0;
+        while i < b0 && gi(fn.ops, i, -1) == IR[#param];
+        c' = c + 1;
+    }.c
+}
+
+/// Returns `true` iff all entry parameters `0..<np` have scalar types.
+local params_scalar_ok(fn: IrFunc, np: int) -> bool = loop p {
+    initial .ok = true;
+    while p < np && ok;
+    if !is_scalar_ty(gi(fn.types, p, -1)) {
+        ok' = false;
+    };
+}.ok;
+
+/// Returns `true` iff all return terminators in [fn] use a uniform scalar type (no `IR[#ret_word]`).
+local returns_uniform_scalar(fn: IrFunc) -> bool {
+    st = loop b {
+        initial .rt = -1;
+        initial .ok = true;
+        while b < fn.num_blocks && ok;
+        ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+        op = gi(fn.ops, ti, -1);
+        if op == IR[#ret_word] {
+            ok' = false;
+        } else if op == IR[#ret] {
+            (t, vt) = (gi(fn.types, ti, -1), gi(fn.types, gi(fn.a0, ti, -1), -1));
+            if !is_scalar_ty(t) || t != vt || rt >= 0 && rt != t {
+                ok' = false;
+            } else {
+                rt' = t;
+            };
+        };
+    };
+    st.ok
+}
+
+/// Returns `true` iff call [ci] passes [np] arguments whose types match entry parameters `0..<np`.
+local args_match_params(fn: IrFunc, ci: int, np: int) -> bool {
+    (cs, cl, n) = (gi(fn.a1, ci, 0), gi(fn.a2, ci, 0), fn.ops.len);
+    cl == np
+        && loop p {
+            initial .ok = true;
+            while p < np && ok;
+            av = gi(fn.call_args, cs + p, -1);
+            if av < 0 || av >= n || gi(fn.types, av, -1) != gi(fn.types, p, -2) {
+                ok' = false;
+            };
+        }.ok
+}
+
+/// Returns `true` iff instruction [idx] is an RC drop/dup/guard call.
+local is_rc_op(fn: IrFunc, idx: int, exts: [Utf8String]) -> bool {
+    op = gi(fn.ops, idx, -1);
+    im = gi(fn.imm, idx, 0);
+    op == IR[#call]
+        && (im == IR_RC_DROP_INLINE
+            || im == IR_INT_RC_GUARD
+            || is_rc_sym_name(ext_name_at(exts, gi(fn.a0, idx, -1))))
+}
+
+/// Counts total RC operations in [fn] to verify exact RC-balance preservation across rewrites.
+local count_rc_ops(fn: IrFunc, exts: [Utf8String]) -> int = loop i {
+    initial .c = 0;
+    while i < fn.ops.len;
+    c' = c + (if is_rc_op(fn, i, exts) then 1 else 0);
+}.c;
+
+/// Returns `true` iff any value dropped in `[bs, ci)` is aliased or passed into self-call [ci].
+local has_precall_drop_alias(fn: IrFunc, bs: int, ci: int, exts: [Utf8String]) -> bool {
+    (cs, cl) = (gi(fn.a1, ci, 0), gi(fn.a2, ci, 0));
+    loop k {
+        initial .bad = false;
+        while bs + k < ci && !bad;
+        idx = bs + k;
+        if is_rc_op(fn, idx, exts) && gi(fn.a2, idx, 0) >= 1 {
+            dv = gi(fn.call_args, gi(fn.a1, idx, 0), -1);
+            dop = gi(fn.ops, dv, -1);
+            hit = loop p {
+                initial .h = false;
+                while p < cl && !h;
+                av = gi(fn.call_args, cs + p, -1);
+                if av == dv || dop == IR[#select] && (gi(fn.a1, dv, -1) == av || gi(fn.a2, dv, -1) == av) {
+                    h' = true;
+                };
+            }.h;
+            if hit {
+                bad' = true;
+            };
+        };
+    }.bad
+}
+
+/// Clears `inv[p]` for each parameter `p` whose self-call argument differs from `p`.
+local update_inv_mask(fn: IrFunc, ci: int, np: int, inv: [int]) -> [int] {
+    cs = gi(fn.a1, ci, 0);
+    loop p {
+        initial .m = inv;
+        while p < np;
+        if gi(m, p, 0) != 0 && gi(fn.call_args, cs + p, -1) != p {
+            m' = si(m, p, 0);
+        };
+    }.m
+}
+
+/// Internal accumulator for scanning candidate self-tail-call sites across all blocks.
+local struct ScanState { kinds: [int], inv_mask: [int], converted: int, unsafe_rc: int, overflow: int }
+
+/// Scans one basic block [b] for eligible direct self-tail-call sites and classifies rejections.
+local scan_block(
+    fn: IrFunc,
+    self_sym: int,
+    np: int,
+    uses: [int],
+    exts: [Utf8String],
+    b: int,
+    st: ScanState,
+) -> ScanState {
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    ti = bs + bl - 1;
+    top = gi(fn.ops, ti, -1);
+    if top == IR[#tail_call] && gi(fn.a0, ti, -1) == self_sym {
+        if gi(fn.imm, ti, 0) != 0 || !args_match_params(fn, ti, np) {
+            st with { overflow = st.overflow + 1 }
+        } else if has_precall_drop_alias(fn, bs, ti, exts) { st with { unsafe_rc = st.unsafe_rc + 1 } } else {
+            st with {
+                kinds = si(st.kinds, ti, K[#self_tail]),
+                inv_mask = update_inv_mask(fn, ti, np, st.inv_mask),
+                converted = st.converted + 1,
+            }
+        }
+    } else {
+        loop k {
+            initial .cur = st;
+            while k < bl - 1;
+            ci = bs + k;
+            if gi(fn.ops, ci, -1) == IR[#call] && gi(fn.a0, ci, -1) == self_sym {
+                if gi(fn.imm, ci, 0) != 0 || !args_match_params(fn, ci, np) {
+                    cur' = cur with { overflow = cur.overflow + 1 };
+                } else if ci + 1 == ti
+                    && top == IR[#ret]
+                    && gi(fn.a0, ti, -1) == ci
+                    && gi(fn.types, ci, -1) == gi(fn.types, ti, -1)
+                    && gi(uses, ci, 0) == 1
+                    && !has_precall_drop_alias(fn, bs, ci, exts) {
+                    k1 = si(si(cur.kinds, ci, K[#self_cret]), ti, K[#skip]);
+                    cur' = cur with {
+                        kinds = k1,
+                        inv_mask = update_inv_mask(fn, ci, np, cur.inv_mask),
+                        converted = cur.converted + 1,
+                    };
+                } else {
+                    has_chk = ci + 1 < ti && gi(fn.imm, ci + 1, 0) != 0 && !is_rc_op(fn, ci + 1, exts);
+                    cur' = if has_chk { cur with { overflow = cur.overflow + 1 } } else {
+                        cur with { unsafe_rc = cur.unsafe_rc + 1 }
+                    };
+                };
+            };
+        }.cur
+    }
+}
+
+/// Appends one instruction to [f].
+local push_inst(f: IrFunc, op: int, ty: int, v0: int, v1: int, v2: int, im: int, sc: int) -> IrFunc = f with {
+    ops = f.ops.push(op),
+    types = f.types.push(ty),
+    a0 = f.a0.push(v0),
+    a1 = f.a1.push(v1),
+    a2 = f.a2.push(v2),
+    imm = f.imm.push(im),
+    secret = f.secret.push(sc),
+};
+
+/// Closes a basic block starting at [st] in [f].
+local close_blk(f: IrFunc, st: int) -> IrFunc = f with {
+    num_blocks = f.num_blocks + 1,
+    block_start = f.block_start.push(st),
+    block_len = f.block_len.push(f.ops.len - st),
+};
+
+/// Emits an `IR[#jmp]` to [tgt] carrying parallel phi edges `(dsts[k] <- srcs[k])`.
+local emit_jmp(f: IrFunc, tgt: int, dsts: [int], srcs: [int]) -> IrFunc {
+    pr = loop k {
+        initial .pd = f.phi_dsts;
+        initial .pv = f.phi_srcs;
+        while k < dsts.len;
+        (pd', pv') = (pd.push(gi(dsts, k, 0)), pv.push(gi(srcs, k, 0)));
+    };
+    f2 = f with { phi_dsts = pr.pd, phi_srcs = pr.pv };
+    push_inst(f2, IR[#jmp], TY[#i64], tgt, f.phi_dsts.len, dsts.len, 0, 0)
+}
+
+/// Remaps and emits instruction [idx] from [fn] into [f] using [vmap] and [bmap].
+local emit_remapped(f: IrFunc, fn: IrFunc, idx: int, vmap: [int], bmap: [int]) -> IrFunc {
+    op = gi(fn.ops, idx, -1);
+    (v0, v1, v2) = (gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(vmap, v0, v0) else if op == IR[#jmp] then gi(bmap, v0, v0) else v0;
+    m1 = if ir_uses_a1(op) then gi(vmap, v1, v1) else if op == IR[#br_if] then gi(bmap, v1, v1) else v1;
+    m2 = if ir_uses_a2(op) then gi(vmap, v2, v2) else if op == IR[#br_if] then gi(bmap, v2, v2) else v2;
+    (f2, r1) = if ir_uses_call_args(op) {
+        nc = loop k {
+            initial .ca = f.call_args;
+            while k < v2;
+            ca' = ca.push(gi(vmap, gi(fn.call_args, v1 + k, 0), 0));
+        }.ca;
+        (f with { call_args = nc }, f.call_args.len)
+    } else if op == IR[#jmp] {
+        pr = loop k {
+            initial .pd = f.phi_dsts;
+            initial .pv = f.phi_srcs;
+            while k < v2;
+            (pd', pv') = (
+                pd.push(gi(vmap, gi(fn.phi_dsts, v1 + k, 0), 0)),
+                pv.push(gi(vmap, gi(fn.phi_srcs, v1 + k, 0), 0)),
+            );
+        };
+        (f with { phi_dsts = pr.pd, phi_srcs = pr.pv }, f.phi_dsts.len)
+    } else { (f, m1) };
+    push_inst(f2, op, gi(fn.types, idx, 0), m0, r1, m2, gi(fn.imm, idx, 0), gi(fn.secret, idx, 0))
+}
+
+/// Computes variant parameter indices (`var_params`) and per-param PHI slot (`-1` if invariant).
+local compute_var_params(np: int, inv_mask: [int]) -> ([int], [int]) {
+    st = loop j {
+        initial .vp: [int] = [];
+        initial .slot = fill_ints(np, -1);
+        while j < np;
+        if gi(inv_mask, j, 0) == 0 {
+            (vp', slot') = (vp.push(j), si(slot, j, vp.len));
+        };
+    };
+    (st.vp, st.slot)
+}
+
+/// Builds the SSA value remap table for loop conversion.
+local build_vmap(fn: IrFunc, np: int, var_slot: [int], n_var: int, kinds: [int], bp0: int) -> [int] = loop i {
+    initial .m = fill_ints(fn.ops.len, -1);
+    initial .cur = bp0 + n_var;
+    while i < fn.ops.len;
+    if i < np {
+        sl = gi(var_slot, i, -1);
+        m' = si(m, i, if sl >= 0 then bp0 + sl else i);
+    } else if gi(kinds, i, 0) != K[#skip] {
+        (m', cur') = (si(m, i, cur), cur + 1);
+    };
+}.m;
+
+/// Rewrites [fn] into an entry preheader (`block 0`) + flat SSA loop header (`block 1`) + backedge jumps.
+local build_flat_loop_ir(fn: IrFunc, np: int, inv_mask: [int], kinds: [int]) -> (IrFunc, int, int) {
+    (var_params, var_slot) = compute_var_params(np, inv_mask);
+    n_var = var_params.len;
+    bp0 = np + 1;
+    vmap = build_vmap(fn, np, var_slot, n_var, kinds, bp0);
+    bmap = for b in 0..<fn.num_blocks { b + 1 };
+    bp_dsts = for k in 0..<n_var { bp0 + k };
+    f0 = loop j {
+        initial .f = ir_empty_like(fn);
+        while j < np;
+        f' = emit_remapped(f, fn, j, [], []);
+    }.f;
+    f1 = close_blk(emit_jmp(f0, 1, bp_dsts, var_params), 0);
+    out = loop b {
+        initial .f = f1;
+        while b < fn.num_blocks;
+        (b_st, bs, bl) = (f.ops.len, gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        (fb, i0) = if b == 0 {
+            hdr = loop k {
+                initial .h = f;
+                while k < n_var;
+                p = gi(var_params, k, 0);
+                h' = push_inst(h, IR[#block_param], gi(fn.types, p, 0), 0, 0, 0, 0, gi(fn.secret, p, 0));
+            }.h;
+            (hdr, np)
+        } else { (f, bs) };
+        fe = loop k {
+            initial .g = fb;
+            while k < bs + bl - i0;
+            idx = i0 + k;
+            kd = gi(kinds, idx, 0);
+            if kd == K[#self_tail] || kd == K[#self_cret] {
+                cs = gi(fn.a1, idx, 0);
+                ts = for p in 0..<n_var { gi(vmap, gi(fn.call_args, cs + gi(var_params, p, 0), 0), 0) };
+                g' = emit_jmp(g, 1, bp_dsts, ts);
+            } else if kd != K[#skip] {
+                g' = emit_remapped(g, fn, idx, vmap, bmap);
+            };
+        }.g;
+        f' = close_blk(fe, b_st);
+    }.f;
+    (out, n_var, np - n_var)
+}
+
+/// Runs the `V12` self-tail-call to flat SSA loop pass with an explicit [self_sym], returning `(out, stats)`.
+run_ir_opt_v12_tail_call_self_loop_with_stats(fn: IrFunc, self_sym: int, exts: [Utf8String]) -> (
+    IrFunc,
+    V12TailCallSelfLoopStats,
+) {
+    z = v12_tcsl_stats_zero();
+    if fn.cryptosafe { (fn, z with { skipped_cryptosafe = 1 }) } else if fn.ops.len == 0
+        || fn.num_blocks <= 0
+        || !(ir_validate(fn) is [int]) { (fn, z with { skipped_invalid_ir = 1 }) } else {
+        (np, b0) = (count_entry_params(fn), gi(fn.block_len, 0, 0));
+        bad_sym = self_sym < 0 || is_runtime_ext_name(ext_name_at(exts, self_sym));
+        if bad_sym
+            || np <= 0
+            || np >= b0
+            || np > K[#max_params]
+            || !params_scalar_ok(fn, np)
+            || !returns_uniform_scalar(fn) {
+            (fn, if np > K[#max_params] then z with { skipped_overflow = 1 } else z)
+        } else {
+            uses = rc_count_uses(fn);
+            init = ScanState(
+                kinds: fill_ints(fn.ops.len, K[#none]),
+                inv_mask: fill_ints(np, 1),
+                converted: 0,
+                unsafe_rc: 0,
+                overflow: 0,
+            );
+            sc = loop b {
+                initial .st = init;
+                while b < fn.num_blocks;
+                st' = scan_block(fn, self_sym, np, uses, exts, b, st);
+            }.st;
+            if sc.converted == 0 {
+                (fn, z with { skipped_unsafe_rc = sc.unsafe_rc, skipped_overflow = sc.overflow })
+            } else {
+                (cand, n_phi, n_inv) = build_flat_loop_ir(fn, np, sc.inv_mask, sc.kinds);
+                rc_ok = count_rc_ops(fn, exts) == count_rc_ops(cand, exts);
+                if ir_validate(cand) is [int] && rc_ok {
+                    (
+                        cand,
+                        z with {
+                            fns_rewritten = 1,
+                            tail_calls_converted = sc.converted,
+                            header_phis_created = n_phi,
+                            invariant_params_kept = n_inv,
+                            skipped_unsafe_rc = sc.unsafe_rc,
+                            skipped_overflow = sc.overflow,
+                        },
+                    )
+                } else {
+                    (
+                        fn,
+                        z with {
+                            skipped_unsafe_rc = sc.unsafe_rc,
+                            skipped_overflow = sc.overflow,
+                            reverted_validate = 1,
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Runs the `V12` self-tail-call to flat SSA loop pass resolving `self_sym` from [exts], returning
+/// `(out, stats)`.
+run_ir_opt_v12_tail_call_self_loop_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12TailCallSelfLoopStats,
+) = run_ir_opt_v12_tail_call_self_loop_with_stats(fn, resolve_self_sym(exts), exts);
+
+/// Runs the `V12` self-tail-call to flat SSA loop elimination pass on [fn] with external table [exts].
+run_ir_opt_v12_tail_call_self_loop(fn: IrFunc, exts: [Utf8String]) -> IrFunc {
+    (out, _) = run_ir_opt_v12_tail_call_self_loop_stats(fn, exts);
+    out
+}
