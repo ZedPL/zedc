@@ -1,0 +1,491 @@
+//! Deterministic 32-byte/iter AVX2 `vpsubb` + `vpsadbw` masked byte-predicate counter (`PortCaps = []`).
+//!
+//! Counts occurrences of `b == target` (`#eqByte`) or `lo <= b && b <= hi` (`#rangeByte`) across `[u8]` /
+//! `Utf8String` / `Bytes` in 255-iteration inner strips (`<= 8160` bytes/strip) so unsigned 8-bit lane
+//! accumulators in `ymm3` never overflow, flushing via `vpsadbw` + `vpaddq` into 4x `u64` lanes, followed by
+//! horizontal reduction, exact `n % 32` scalar tail, and `vzeroupper` before `ret`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import decode.{decode_inst};
+import decode_mem.{byte_at};
+import encode_simd.{calc_modrm_rr, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import lower.{UnitImage};
+import x64_enc_consts.{VEX};
+import x64_v11_avx2_flat_vec_helpers.{
+    FvBuf,
+    fv_align32,
+    fv_buf_new,
+    fv_enc_hred_i64,
+    fv_enc_vex_0f_rrr,
+    fv_enc_vmovdqu,
+    fv_gpr,
+    fv_jcc,
+    fv_mk_unit,
+    fv_p32,
+    fv_vex,
+};
+import x64_v8_general_avx2_vec_emit.{
+    v8_dec_nop_len,
+    v8_dec_u8_mem_len,
+    v8_dec_vex_op,
+    v8_emit_vex_c,
+    v8_enc_u8_ld,
+};
+
+type BytePredKind = #eqByte | #rangeByte;
+
+type ByteSrcKind = #u8Array | #utf8String | #bytes;
+
+type ByteCountErr = #invalidInst
+    | #unsupportedFeature
+    | #cryptosafeSkipped
+    | #invalidRange
+    | #noByteCountLoop;
+
+struct ByteCountPlan {
+    pred: BytePredKind,
+    src_kind: ByteSrcKind,
+    vec_bytes: int,
+    strip_max_iters: int,
+    strip_max_bytes: int,
+    host_features: int,
+}
+
+struct ByteCountStats {
+    total_bytes: int,
+    ymm_insts: int,
+    vmovdqu_cnt: int,
+    vpcmpeqb_cnt: int,
+    vpcmpgtb_cnt: int,
+    vpsubb_cnt: int,
+    vpsadbw_cnt: int,
+    vpaddq_cnt: int,
+    vpbroadcastb_cnt: int,
+    has_strip_cap_255: bool,
+    has_vzeroupper: bool,
+}
+
+struct ByteCountResult { plan: ByteCountPlan, unit: UnitImage, stats: ByteCountStats }
+
+struct ByteCountIrPass {
+    vectorized: bool,
+    status: #vectorized | ByteCountErr,
+    ir: IrFunc,
+    result: ByteCountResult | #none,
+}
+
+BC_ABI = { #vec_b -> 32, #cap -> 255, #cap_b -> 8160, #bias -> 128, #lim -> 129 };
+
+BC_OPC = { #exti -> 57, #gtb -> 100, #movd -> 110, #dqu -> 111, #shuf -> 112, #eqb -> 116, #vzu -> 119 };
+
+BC_OPC2 = { #bcb -> 120, #movq -> 126, #addq -> 212, #pxor -> 239, #sad -> 246, #subb -> 248, #p1 -> 248 };
+
+// --- 1. SysV AMD64 32B/iter 255-Strip `vpsubb` + `vpsadbw` Machine-Code Emitters ---
+
+local rr(op: int, d: int, s: int) -> X64Inst = inst_rr(op, d, s);
+
+local ri(op: int, d: int, im: int) -> X64Inst = inst_ri(op, d, im);
+
+local bc0(a: FvBuf, op: int, d: int, s1: int, s2: int) -> FvBuf = fv_vex(
+    a,
+    fv_enc_vex_0f_rrr(a.b, 1, 1, op, d, s1, s2),
+);
+
+local splat(a: FvBuf, yd: int, gs: int) -> FvBuf = if !a.ok || !reg_ok(yd) || !reg_ok(gs) {
+    a with { ok = false }
+} else {
+    b1 = v8_emit_vex_c(a.b, yd, 0, gs, 1, 0, 0, 1).push(BC_OPC[#movd]).push(calc_modrm_rr(yd, gs));
+    b2 = v8_emit_vex_c(b1, yd, 0, yd, 2, 0, 1, 1).push(BC_OPC2[#bcb]).push(calc_modrm_rr(yd, yd));
+    a with { b = b2 }
+};
+
+local emit_strip_core(ap: FvBuf, rng: bool, j_er: [int], j_tl: int) -> FvBuf | #invalidInst {
+    (rdi, rsi, rcx, r8, r9, r10) = (REG[#rdi], REG[#rsi], REG[#rcx], REG[#r8], REG[#r9], REG[#r10]);
+    outer = ap.b.len;
+    a1 = fv_gpr(
+        ap,
+        [
+            ri(OP[#mov_ri32], rcx, 255),
+            rr(OP[#cmp_rr], r8, rcx),
+            mk_inst(OP[#cmovcc], rcx, r8, 0, 0, CC[#b], 0, 0),
+            rr(OP[#sub_rr], r8, rcx),
+        ],
+    );
+    a2 = fv_align32(bc0(a1, BC_OPC2[#pxor], 3, 3, 3));
+    inner = a2.b.len;
+    a3 = fv_vex(a2, fv_enc_vmovdqu(a2.b, 4, rdi, 0, false));
+    a4 = if rng then bc0(bc0(a3, BC_OPC2[#subb], 4, 4, 2), BC_OPC[#gtb], 4, 5, 4) else bc0(
+        a3,
+        BC_OPC[#eqb],
+        4,
+        4,
+        2,
+    );
+    a5 = bc0(a4, BC_OPC2[#subb], 3, 3, 4);
+    (a6, j_in) = fv_jcc(fv_gpr(a5, [ri(OP[#add_ri], rdi, 32), ri(OP[#sub_ri], rcx, 1)]), CC[#ne]);
+    a7 = bc0(bc0(fv_p32(a6, j_in, inner), BC_OPC2[#sad], 3, 3, 1), BC_OPC2[#addq], 0, 0, 3);
+    (a8, j_out) = fv_jcc(fv_gpr(a7, [rr(OP[#test_rr], r8, r8)]), CC[#ne]);
+    a9 = fv_p32(a8, j_out, outer);
+    a10 = a9 with { b = fv_enc_hred_i64(a9.b) };
+    (a11, j_tz) = fv_jcc(fv_gpr(a10, [ri(OP[#and_ri], rsi, 31)]), CC[#e]);
+    tlp = a11.b.len;
+    a12 = v8_enc_u8_ld(fv_p32(a11, j_tl, tlp), r9, rdi);
+    a13 = fv_gpr(
+        a12,
+        if rng then [
+            rr(OP[#sub_rr], r9, REG[#rdx]),
+            rr(OP[#cmp_rr], r9, REG[#r11]),
+            mk_inst(OP[#setcc], r10, 0, 0, 0, CC[#be], 0, 0),
+            rr(OP[#movzx_r64_r8], r10, r10),
+        ] else [
+            rr(OP[#cmp_rr], r9, REG[#rdx]),
+            mk_inst(OP[#setcc], r10, 0, 0, 0, CC[#e], 0, 0),
+            rr(OP[#movzx_r64_r8], r10, r10),
+        ],
+    );
+    (a14, jb) = fv_jcc(
+        fv_gpr(a13, [rr(OP[#add_rr], REG[#rax], r10), ri(OP[#add_ri], rdi, 1), ri(OP[#sub_ri], rsi, 1)]),
+        CC[#ne],
+    );
+    a15 = fv_p32(fv_p32(a14, jb, tlp), j_tz, a14.b.len);
+    a16 = a15 with { b = a15.b.push(VEX[#vex2]).push(BC_OPC2[#p1]).push(BC_OPC[#vzu]) };
+    done = a16.b.len;
+    a17 = loop k {
+        initial .c = a16;
+        while k < j_er.len;
+        c' = fv_p32(c, gi(j_er, k, -1), done);
+    }.c;
+    a18 = fv_gpr(a17, [inst_zero(OP[#ret])]);
+    if a18.ok then a18 else #invalidInst
+}
+
+local emit_bc_code(rng: bool) -> FvBuf | #invalidInst {
+    (rsi, rdx, rcx, r8, r9, r11) = (REG[#rsi], REG[#rdx], REG[#rcx], REG[#r8], REG[#r9], REG[#r11]);
+    (a0, j_le) = fv_jcc(
+        fv_gpr(fv_buf_new(), [rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), rr(OP[#test_rr], rsi, rsi)]),
+        CC[#le],
+    );
+    if !rng {
+        (a1, j_lt) = fv_jcc(
+            fv_gpr(a0, [ri(OP[#and_ri], rdx, 255), rr(OP[#mov_rr], r8, rsi), ri(OP[#shr_ri], r8, 5)]),
+            CC[#e],
+        );
+        a2 = splat(bc0(bc0(a1, BC_OPC2[#pxor], 0, 0, 0), BC_OPC2[#pxor], 1, 1, 1), 2, rdx);
+        emit_strip_core(a2, false, [j_le], j_lt)
+    } else {
+        (a1, j_em) = fv_jcc(
+            fv_gpr(
+                a0,
+                [
+                    ri(OP[#and_ri], rdx, 255),
+                    ri(OP[#and_ri], rcx, 255),
+                    rr(OP[#mov_rr], r11, rcx),
+                    rr(OP[#sub_rr], r11, rdx),
+                ],
+            ),
+            CC[#l],
+        );
+        (a2, j_na) = fv_jcc(fv_gpr(a1, [ri(OP[#cmp_ri], r11, 255)]), CC[#ne]);
+        a3 = fv_gpr(a2, [rr(OP[#mov_rr], REG[#rax], rsi), mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0)]);
+        j_all = a3.b.len;
+        (a4, j_lt) = fv_jcc(
+            fv_gpr(fv_p32(a3, j_na, j_all), [rr(OP[#mov_rr], r8, rsi), ri(OP[#shr_ri], r8, 5)]),
+            CC[#e],
+        );
+        a5 = bc0(bc0(a4, BC_OPC2[#pxor], 0, 0, 0), BC_OPC2[#pxor], 1, 1, 1);
+        a6 = splat(
+            fv_gpr(a5, [rr(OP[#mov_rr], r9, rdx), ri(OP[#add_ri], r9, 128), ri(OP[#and_ri], r9, 255)]),
+            2,
+            r9,
+        );
+        a7 = splat(
+            fv_gpr(a6, [rr(OP[#mov_rr], r9, r11), ri(OP[#add_ri], r9, 129), ri(OP[#and_ri], r9, 255)]),
+            5,
+            r9,
+        );
+        emit_strip_core(a7, true, [j_le, j_em, j_all], j_lt)
+    }
+}
+
+// --- 2. Byte-Exact Stream Verifier & Direct Emitter ---
+
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel -1;
+
+/// Decodes and verifies every byte of emitted `x64_v8_avx2_byte_count` machine code fail-closed.
+verify_v8_byte_count_stream(code: [int]) -> ByteCountStats | #invalidInst {
+    if code.len == 0 {
+        return #invalidInst;
+    };
+    st = loop {
+        initial .off = 0;
+        initial .ym = 0;
+        initial .vd = 0;
+        initial .eq = 0;
+        initial .gt = 0;
+        initial .sb = 0;
+        initial .sd = 0;
+        initial .pq = 0;
+        initial .bc = 0;
+        initial .c255 = false;
+        initial .vz = false;
+        initial .dt = false;
+        initial .bad = false;
+        while off < code.len && !bad;
+        (b0, nl) = (b_at(code, off), v8_dec_nop_len(code, off));
+        u8l = if nl > 0 then 0 else v8_dec_u8_mem_len(code, off);
+        if nl > 0 || u8l > 0 {
+            off' = off + nl + u8l;
+        } else if b0 == VEX[#vex2] || b0 == VEX[#vex3] {
+            (nx, mp, _w, l, pp, op) = v8_dec_vex_op(code, off);
+            if nx <= off {
+                bad' = true;
+            } else if mp == 9 {
+                (off', vz', dt') = (nx, true, false);
+            } else {
+                p1 = l == 1 && mp == 1 && pp == 1;
+                (off', ym', dt') = (nx, ym + l, dt || l == 1);
+                vd' = vd + (if l == 1 && mp == 1 && pp == 2 && op == BC_OPC[#dqu] then 1 else 0);
+                eq' = eq + (if p1 && op == BC_OPC[#eqb] then 1 else 0);
+                gt' = gt + (if p1 && op == BC_OPC[#gtb] then 1 else 0);
+                sb' = sb + (if p1 && op == BC_OPC2[#subb] then 1 else 0);
+                sd' = sd + (if p1 && op == BC_OPC2[#sad] then 1 else 0);
+                pq' = pq + (if p1 && op == BC_OPC2[#addq] then 1 else 0);
+                bc' = bc + (if l == 1 && mp == 2 && pp == 1 && op == BC_OPC2[#bcb] then 1 else 0);
+            };
+        } else {
+            match decode_inst(code, off) {
+                #decodeError -> {
+                    bad' = true;
+                },
+                dr -> if dr.inst.op == OP[#ret] && dt {
+                    bad' = true;
+                } else {
+                    if dr.inst.op == OP[#mov_ri32] && dr.inst.imm == 255 {
+                        c255' = true;
+                    };
+                    off' = dr.next_off;
+                },
+            };
+        };
+    };
+    if st.bad
+        || st.dt
+        || !st.vz
+        || !st.c255
+        || st.sd < 1
+        || st.sb < 1
+        || st.vd < 1 then #invalidInst else ByteCountStats(
+        total_bytes: code.len,
+        ymm_insts: st.ym,
+        vmovdqu_cnt: st.vd,
+        vpcmpeqb_cnt: st.eq,
+        vpcmpgtb_cnt: st.gt,
+        vpsubb_cnt: st.sb,
+        vpsadbw_cnt: st.sd,
+        vpaddq_cnt: st.pq,
+        vpbroadcastb_cnt: st.bc,
+        has_strip_cap_255: st.c255,
+        has_vzeroupper: st.vz,
+    )
+}
+
+/// Emits and self-verifies a standalone SysV AMD64 32B/iter AVX2 byte-predicate counter `UnitImage`.
+emit_v8_byte_count_unit(pred: BytePredKind, src_kind: ByteSrcKind, hf: int, cs: bool) -> ByteCountResult
+    | ByteCountErr = if cs { #cryptosafeSkipped } else if !isa_has_features(hf, FEAT[#avx2]) {
+    #unsupportedFeature
+} else {
+    match emit_bc_code(pred is #rangeByte) {
+        #invalidInst -> #invalidInst,
+        fb -> match verify_v8_byte_count_stream(fb.b) {
+            #invalidInst -> #invalidInst,
+            stats -> ByteCountResult(
+                plan: ByteCountPlan(
+                    pred:,
+                    src_kind:,
+                    vec_bytes: 32,
+                    strip_max_iters: 255,
+                    strip_max_bytes: 8160,
+                    host_features: hf,
+                ),
+                unit: fv_mk_unit(fb, hf),
+                stats:,
+            ),
+        },
+    }
+};
+
+// --- 3. Low-ZIR `IrFunc` Byte-Predicate Loop Recognizer ---
+
+local ia(xs: [int], v: int) -> int = if v >= 0 then gi(xs, v, -1) else -1;
+
+local scan_bc_body(f: IrFunc, tn: [int], ci: int, bs: int, bl: int) -> BytePredKind | ByteCountErr {
+    sc = loop k {
+        initial .sec = gi(tn, ci, 0) != 0;
+        initial .bad = false;
+        initial .eq = 0;
+        initial .rn = 0;
+        initial .ld = 0;
+        while k + 1 < bl && !sec && !bad;
+        (vi, o) = (bs + k, ia(f.ops, bs + k));
+        if gi(tn, vi, 0) != 0 {
+            sec' = true;
+        } else if ir_is_call(o) || o == IR[#store_i64] || o == IR[#store_f64] {
+            bad' = true;
+        } else if o == IR[#load_i64] {
+            ld' = ld + 1;
+        } else if o == IR[#cmp] {
+            cc = ia(f.a2, vi);
+            if cc == CC[#e] {
+                eq' = eq + 1;
+            } else if cc == CC[#ge] || cc == CC[#le] || cc == CC[#ae] || cc == CC[#be] {
+                rn' = rn + 1;
+            };
+        };
+    };
+    if sc.sec { #cryptosafeSkipped } else if !sc.bad && sc.ld == 1 && (sc.eq == 1 || sc.rn == 2) {
+        if sc.rn == 2 then #rangeByte else #eqByte
+    } else { #noByteCountLoop }
+}
+
+/// Recognizes counted unit-step byte-predicate accumulation loops in Low-ZIR, skipping
+/// `@cryptosafe`/`#secret`.
+analyze_v8_byte_count_ir(fn: IrFunc, hf: int, src_kind: ByteSrcKind) -> ByteCountPlan | ByteCountErr {
+    if fn.cryptosafe { #cryptosafeSkipped } else if !isa_has_features(hf, FEAT[#avx2]) {
+        #unsupportedFeature
+    } else if fn.num_blocks < 3 || fn.ops.len < 8 { #noByteCountLoop } else if !(ir_validate(fn) is [int]) {
+        #invalidInst
+    } else {
+        match (ir_build_dom_tree(fn), ir_build_block_map(fn)) {
+            ((d is DomTree), (_vb is [int])) -> {
+                tn = ir_propagate_secret(fn);
+                loop h {
+                    initial .hit: ByteCountPlan | ByteCountErr = #noByteCountLoop;
+                    while h < fn.num_blocks && hit is #noByteCountLoop;
+                    (hs, hl) = (gi(fn.block_start, h, 0), gi(fn.block_len, h, 0));
+                    (ci, bi) = (hs + hl - 2, hs + hl - 1);
+                    if h > 0
+                        && hl == 4
+                        && ia(fn.ops, hs) == IR[#block_param]
+                        && ia(fn.ops, hs + 1) == IR[#block_param]
+                        && ia(fn.ops, ci) == IR[#cmp]
+                        && ia(fn.ops, bi) == IR[#br_if] {
+                        (t1, t2) = (ia(fn.a1, bi), ia(fn.a2, bi));
+                        bd = if ir_dom_dominates(d, h, t1) && t1 != h then t1 else if ir_dom_dominates(
+                            d,
+                            h,
+                            t2,
+                        )
+                            && t2 != h then t2 else -1;
+                        (bs, bl) = if bd >= 0 then (gi(fn.block_start, bd, 0), gi(fn.block_len, bd, 0)) else (
+                            0,
+                            0,
+                        );
+                        if bd >= 0
+                            && bl >= 3
+                            && ia(fn.ops, bs + bl - 1) == IR[#jmp]
+                            && ia(fn.a0, bs + bl - 1) == h {
+                            hit' = match scan_bc_body(fn, tn, ci, bs, bl) {
+                                (e is ByteCountErr) -> e,
+                                pred -> ByteCountPlan(
+                                    pred:,
+                                    src_kind:,
+                                    vec_bytes: 32,
+                                    strip_max_iters: 255,
+                                    strip_max_bytes: 8160,
+                                    host_features: hf,
+                                ),
+                            };
+                        };
+                    };
+                }.hit
+            },
+            _ -> #noByteCountLoop,
+        }
+    }
+}
+
+/// End-to-end byte-predicate vectorizer pass over [fn]; skips `@cryptosafe` / rejected loops verbatim.
+optimize_v8_byte_count_ir(
+    fn: IrFunc,
+    hf: int,
+    src_kind: ByteSrcKind,
+) -> ByteCountIrPass = match analyze_v8_byte_count_ir(fn, hf, src_kind) {
+    (e is ByteCountErr) -> ByteCountIrPass(vectorized: false, status: e, ir: fn, result: #none),
+    plan -> match emit_v8_byte_count_unit(plan.pred, src_kind, hf, fn.cryptosafe) {
+        (e is ByteCountErr) -> ByteCountIrPass(vectorized: false, status: e, ir: fn, result: #none),
+        res -> ByteCountIrPass(vectorized: true, status: #vectorized, ir: fn, result: res),
+    },
+};
+
+// --- 4. Deterministic 255-Strip 32B/iter `vpsubb` + `vpsadbw` Reference Executors ---
+
+local s8(x: int) -> int = if bitAnd(x, 255) >= 128 then bitAnd(x, 255) - 256 else bitAnd(x, 255);
+
+local flush_vpsadbw(acc: [int]) -> int = loop g {
+    initial .tot = 0;
+    while g < 4;
+    tot' = tot
+        + loop j {
+            initial .q = 0;
+            while j < 8;
+            q' = q + gi(acc, g * 8 + j, 0);
+        }.q;
+}.tot;
+
+/// Executes exact 255-iter strip `vpsubb` (8-bit lane wrap) + `vpsadbw` + scalar tail over `[int]` bytes.
+local exec_bc_u8(buf: [int], rng: bool, lo_t: int, hi: int) -> int {
+    (n, lo, hv) = (buf.len, bitAnd(lo_t, 255), bitAnd(hi, 255));
+    if n <= 0 || rng && lo > hv { 0 } else if rng && lo == 0 && hv == 255 { n } else {
+        (p0, p1) = if rng then (bitAnd(lo + 128, 255), bitAnd(hv - lo + 129, 255)) else (lo, 0);
+        st = loop {
+            initial .pos = 0;
+            initial .rem = shr(n, 5);
+            initial .tot = 0;
+            while rem > 0;
+            strip = if rem > 255 then 255 else rem;
+            inn = loop it {
+                initial .acc = fill_ints(32, 0);
+                initial .p = pos;
+                while it < strip;
+                acc' = loop j {
+                    initial .a = acc;
+                    while j < 32;
+                    b = bitAnd(gi(buf, p + j, 0), 255);
+                    m = if rng then if s8(p1) > s8(bitAnd(b - p0, 255)) then 255 else 0 else if b
+                        == p0 then 255 else 0;
+                    a' = si(a, j, bitAnd(gi(a, j, 0) - m, 255));
+                }.a;
+                p' = p + 32;
+            };
+            (pos', rem', tot') = (inn.p, rem - strip, tot + flush_vpsadbw(inn.acc));
+        };
+        loop {
+            initial .i = st.pos;
+            initial .ans = st.tot;
+            while i < n;
+            b = bitAnd(gi(buf, i, 0), 255);
+            (i', ans') = (i + 1, ans + (if if rng then b >= lo && b <= hv else b == lo then 1 else 0));
+        }.ans
+    }
+}
+
+local bs_u8(bs: Bytes) -> [int] = for i in 0..<bs.len { bs[i] else #outOfBounds -> @sentinel 0 };
+
+v8_avx2_count_eq_u8(buf: [int], target: int) -> int = exec_bc_u8(buf, false, target, 0);
+
+v8_avx2_count_range_u8(buf: [int], lo: int, hi: int) -> int = exec_bc_u8(buf, true, lo, hi);
+
+v8_avx2_count_eq_bytes(bs: Bytes, target: int) -> int = exec_bc_u8(bs_u8(bs), false, target, 0);
+
+v8_avx2_count_range_bytes(bs: Bytes, lo: int, hi: int) -> int = exec_bc_u8(bs_u8(bs), true, lo, hi);
+
+v8_avx2_count_eq_utf8(s: Utf8String, target: int) -> int = exec_bc_u8(bs_u8(s.bytes()), false, target, 0);
+
+v8_avx2_count_range_utf8(s: Utf8String, lo: int, hi: int) -> int = exec_bc_u8(bs_u8(s.bytes()), true, lo, hi);

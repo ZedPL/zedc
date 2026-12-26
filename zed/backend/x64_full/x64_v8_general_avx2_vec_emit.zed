@@ -1,0 +1,360 @@
+//! Shortest canonical VEX-128/256 & byte-memory primitives, runtime alias-guard emitter, 256-bit AVX2 DAG
+//! body emitter, and exact scalar tail emitter for `x64_v8_general_avx2_vec.zed` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, gi};
+import decode_mem.{byte_at, decode_mem_op};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, push_opt_rex, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import x64_enc_consts.{OPC_0F, REX, VEX};
+import x64_v11_avx2_flat_vec_helpers.{
+    FvBuf,
+    fv_align32,
+    fv_buf_new,
+    fv_enc_vex_0f_rrr,
+    fv_enc_vfmadd231,
+    fv_enc_vmovdqu,
+    fv_enc_vmovsd,
+    fv_enc_vmovupd,
+    fv_gpr,
+    fv_jcc,
+    fv_p32,
+    fv_vex,
+};
+
+type V8ElemTy = #i64 | #f64 | #u8;
+
+type V8DagOp = #load | #add | #sub | #mul | #xor | #and | #or | #min | #max | #fma;
+
+struct V8DagNode { op: V8DagOp, a: int, b: int, c: int }
+
+struct V8LoopDag { elem_ty: V8ElemTy, num_srcs: int, nodes: [V8DagNode], root: int }
+
+V8_OPC = { #vmovdqu_st -> 127, #mov_u8_st -> 136, #vzu_p1 -> 248, #vzu -> 119 };
+
+local SRC_R = [REG[#rdx], REG[#rcx], REG[#r8], REG[#r9]];
+
+// --- 1. Shortest Canonical VEX-128/256, Byte-Mem, & VEX-Decode Primitives (Shared) ---
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix into [b].
+v8_emit_vex_c(b: [int], reg: int, vv: int, rm: int, mp: int, w: int, l: int, pp: int) -> [int] {
+    (ri, bi, vi, lb) = (1 - reg div 8, 1 - rm div 8, 15 - bitAnd(vv, 15), l * 4);
+    if mp == 1 && w == 0 && bi == 1 then b.push(197).push(ri * 128 + vi * 8 + lb + pp) else b
+        .push(196)
+        .push(ri * 128 + 64 + bi * 32 + mp)
+        .push(w * 128 + vi * 8 + lb + pp)
+}
+
+/// Encodes `movzx r64, byte [base]` (`REX.W 0F B6 /r`) onto [a].
+v8_enc_u8_ld(a: FvBuf, dst: int, base: int) -> FvBuf = if !a.ok || !reg_ok(dst) || !reg_ok(base) then a with {
+    ok = false,
+} else a with {
+    b = emit_modrm_mem(
+        push_opt_rex(a.b, 1, dst, 0, base, true).push(15).push(OPC_0F[#movzx_r8]),
+        dst,
+        base,
+        0,
+    ),
+};
+
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel -1;
+
+local zeros_ok(buf: [int], off: int, cnt: int) -> bool = loop k {
+    initial .ok = true;
+    while k < cnt && ok;
+    ok' = b_at(buf, off + k) == 0;
+}.ok;
+
+/// Returns byte length of a canonical Intel multi-byte NOP at [off], or `0`.
+v8_dec_nop_len(buf: [int], off: int) -> int {
+    (b0, b1, b2) = (b_at(buf, off), b_at(buf, off + 1), b_at(buf, off + 2));
+    if b0 == 144 { 1 } else if b0 == 102 && b1 == 144 { 2 } else {
+        p = if b0 == 102 && b1 == 15 && b2 == 31 { 1 } else if b0 == 15 && b1 == 31 { 0 } else { -1 };
+        if p < 0 { 0 } else {
+            (m, z) = (b_at(buf, off + p + 2), off + p + 3);
+            if m == 0 && p == 0 { 3 } else if m == 64 && p == 0 && zeros_ok(buf, z, 1) { 4 } else if m == 68
+                && zeros_ok(buf, z, 2) { 5 + p } else if m == 128 && p == 0 && zeros_ok(buf, z, 4) {
+                7
+            } else if m == 132 && zeros_ok(buf, z, 5) { 8 + p } else { 0 }
+        }
+    }
+}
+
+/// Returns byte length of `movzx r64, byte [m]` or `mov byte [m], r8` at [off], or `0`.
+v8_dec_u8_mem_len(buf: [int], off: int) -> int {
+    (b0, b1, b2) = (b_at(buf, off), b_at(buf, off + 1), b_at(buf, off + 2));
+    rx = b0 >= REX[#base] && b0 <= REX[#max];
+    (rw, rr, rxb, rb) = if rx then (
+        bitAnd(b0 div 8, 1),
+        bitAnd(b0 div 4, 1),
+        bitAnd(b0 div 2, 1),
+        bitAnd(b0, 1),
+    ) else (0, 0, 0, 0);
+    mo = if rx && rw == 1 && rxb == 0 && b1 == 15 && b2 == 182 then off + 3 else if !rx && b0 == 136
+        || rx && rw == 0 && rxb == 0 && b1 == 136 then off + (if rx then 2 else 1) else -1;
+    if mo < 0 then 0 else match decode_mem_op(buf, mo, rr, 0, rb) {
+        #decodeError -> 0,
+        md -> md.next_off - off,
+    }
+}
+
+/// Decodes one canonical shortest VEX-128/256 prefix + ModRM + optional imm8 -> `(nx, mp, w, l, pp, op)`.
+v8_dec_vex_op(buf: [int], off: int) -> (int, int, int, int, int, int) {
+    v2 = b_at(buf, off) == VEX[#vex2];
+    (q1, q2, op, mo) = if v2 then (b_at(buf, off + 1), 0, b_at(buf, off + 2), off + 3) else (
+        b_at(buf, off + 1),
+        b_at(buf, off + 2),
+        b_at(buf, off + 3),
+        off + 4,
+    );
+    if v2 && q1 == 248 && op == 119 {
+        return (off + 3, 9, 0, 0, 0, op);
+    };
+    m = b_at(buf, mo);
+    if q1 < 0 || q2 < 0 || op < 0 || m < 0 {
+        return (-1, 0, 0, 0, 0, 0);
+    };
+    (mp, r, x, b) = if v2 then (1, 1 - q1 div 128, 0, 0) else (
+        bitAnd(q1, 31),
+        1 - q1 div 128,
+        1 - bitAnd(q1 div 64, 1),
+        1 - bitAnd(q1 div 32, 1),
+    );
+    (w, l, pp) = if v2 then (0, bitAnd(q1 div 4, 1), bitAnd(q1, 3)) else (
+        q2 div 128,
+        bitAnd(q2 div 4, 1),
+        bitAnd(q2, 3),
+    );
+    if !v2 && mp == 1 && w == 0 && x == 0 && b == 0 {
+        return (-1, 0, 0, 0, 0, 0);
+    };
+    nx0 = if m div 64 == 3 then mo + 1 else match decode_mem_op(buf, mo, r, x, b) {
+        #decodeError -> -1,
+        md -> md.next_off,
+    };
+    ib = mp == 3 && (op == 75 || op == 57) || mp == 1 && (op == 115 || op == 113 || op == 112);
+    (
+        if nx0 < 0 then -1 else if ib then if b_at(buf, nx0) >= 0 then nx0 + 1 else -1 else nx0,
+        mp,
+        w,
+        l,
+        pp,
+        op,
+    )
+}
+
+local v0(a: FvBuf, op: int, d: int, s1: int, s2: int) -> FvBuf = fv_vex(
+    a,
+    fv_enc_vex_0f_rrr(a.b, 1, 1, op, d, s1, s2),
+);
+
+local v0f(a: FvBuf, l: int, pp: int, op: int, d: int, s1: int, s2: int) -> FvBuf = fv_vex(
+    a,
+    fv_enc_vex_0f_rrr(a.b, l, pp, op, d, s1, s2),
+);
+
+local vsh(a: FvBuf, op: int, ex: int, d: int, s: int, ib: int) -> FvBuf = if !a.ok
+    || !reg_ok(d)
+    || !reg_ok(s) then a with { ok = false } else a with {
+    b = v8_emit_vex_c(a.b, ex, d, s, 1, 0, 1, 1).push(op).push(calc_modrm_rr(ex, s)).push(ib),
+};
+
+local u8_st(a: FvBuf, base: int, src: int) -> FvBuf = if !a.ok || !reg_ok(base) || !reg_ok(src) then a with {
+    ok = false,
+} else a with { b = emit_modrm_mem(push_opt_rex(a.b, 0, src, 0, base, src >= 4).push(136), src, base, 0) };
+
+local vm(g: FvBuf, f: bool, vr: int, b: int, st: bool) -> FvBuf = fv_vex(
+    g,
+    if f then fv_enc_vmovupd(g.b, vr, b, 0, st) else fv_enc_vmovdqu(g.b, vr, b, 0, st),
+);
+
+local rr(op: int, d: int, s: int) -> X64Inst = inst_rr(op, d, s);
+
+local ri(op: int, d: int, im: int) -> X64Inst = inst_ri(op, d, im);
+
+// --- 2. Runtime Alias Guard, 256-Bit AVX2 DAG Body, & Exact Scalar Tail Emitters ---
+
+local emit_alias_guards(g0: FvBuf, nsrc: int, eb: int) -> (FvBuf, [int]) {
+    (r10, r11, rdi) = (REG[#r10], REG[#r11], REG[#rdi]);
+    g1 = fv_gpr(
+        g0,
+        if eb == 8 then [rr(OP[#mov_rr], r11, REG[#rsi]), ri(OP[#shl_ri], r11, 3)] else [
+            rr(OP[#mov_rr], r11, REG[#rsi]),
+        ],
+    );
+    st = loop k {
+        initial .g = g1;
+        initial .js: [int] = [];
+        while k < nsrc;
+        sr = gi(SRC_R, k, REG[#rdx]);
+        (ga, j1) = fv_jcc(fv_gpr(g, [rr(OP[#mov_rr], r10, rdi), rr(OP[#add_rr], r10, r11)]), CC[#b]);
+        (gb, jok) = fv_jcc(fv_gpr(ga, [rr(OP[#cmp_rr], r10, sr)]), CC[#be]);
+        (gc, j2) = fv_jcc(fv_gpr(gb, [rr(OP[#mov_rr], r10, sr), rr(OP[#add_rr], r10, r11)]), CC[#b]);
+        (gd, j3) = fv_jcc(fv_gpr(gc, [rr(OP[#cmp_rr], r10, rdi)]), CC[#a]);
+        (g', js') = (fv_p32(gd, jok, gd.b.len), js.push(j1).push(j2).push(j3));
+    };
+    (st.g, st.js)
+}
+
+local f64_op(op: V8DagOp) -> int = match op {
+    #add -> 88,
+    #sub -> 92,
+    #mul -> 89,
+    #min -> 93,
+    #max -> 95,
+    #xor -> 87,
+    #and -> 84,
+    #or -> 86,
+    _ -> -1,
+};
+
+local emit_vec_iu(g: FvBuf, u8: bool, k: int, d: V8DagNode) -> FvBuf {
+    (a, b) = (d.a, d.b);
+    if d.op is #mul {
+        if u8 {
+            g1 = vsh(v0(g, 116, 15, 15, 15), 113, 2, 15, 15, 8);
+            g2 = v0(v0(g1, 213, 13, a, b), 219, 13, 13, 15);
+            g3 = vsh(vsh(g2, 113, 2, 14, a, 8), 113, 2, 15, b, 8);
+            v0(vsh(v0(g3, 213, 14, 14, 15), 113, 6, 14, 14, 8), 235, k, 13, 14)
+        } else {
+            g1 = vsh(vsh(g, 115, 2, 13, a, 32), 115, 2, 14, b, 32);
+            g2 = v0(v0(g1, 244, 13, 13, b), 244, 14, a, 14);
+            g3 = vsh(v0(g2, 212, 13, 13, 14), 115, 6, 13, 13, 32);
+            v0(v0(g3, 244, 14, a, b), 212, k, 14, 13)
+        }
+    } else if !u8 && (d.op is #min || d.op is #max) {
+        (lo, hi) = if d.op is #min then (a, b) else (b, a);
+        b1 = v8_emit_vex_c(g.b, 13, a, b, 2, 0, 1, 1).push(55).push(calc_modrm_rr(13, b));
+        g with { b = v8_emit_vex_c(b1, k, lo, hi, 3, 0, 1, 1).push(75).push(calc_modrm_rr(k, hi)).push(208) }
+    } else {
+        op = match d.op {
+            #add -> if u8 then 252 else 212,
+            #sub -> if u8 then 248 else 251,
+            #xor -> 239,
+            #and -> 219,
+            #or -> 235,
+            #min -> 218,
+            #max -> 222,
+            _ -> -1,
+        };
+        if op < 0 then g with { ok = false } else v0(g, op, k, a, b)
+    }
+}
+
+local emit_vec_node(g: FvBuf, ty: V8ElemTy, k: int, d: V8DagNode) -> FvBuf = if d.op is #load {
+    vm(g, ty is #f64, k, gi(SRC_R, d.a, REG[#rdx]), false)
+} else if ty is #f64 {
+    if d.op is #fma {
+        g1 = v0(g, 40, k, 0, d.c);
+        fv_vex(g1, fv_enc_vfmadd231(g1.b, 1, k, d.a, d.b))
+    } else { v0(g, f64_op(d.op), k, d.a, d.b) }
+} else { emit_vec_iu(g, ty is #u8, k, d) };
+
+local emit_sc_node(g: FvBuf, ty: V8ElemTy, k: int, d: V8DagNode) -> FvBuf {
+    (a, b, r10, r11, rsp) = (d.a, d.b, REG[#r10], REG[#r11], REG[#rsp]);
+    if ty is #f64 {
+        if d.op is #load {
+            fv_vex(g, fv_enc_vmovsd(g.b, k, gi(SRC_R, a, REG[#rdx]), 0, false))
+        } else if d.op is #fma {
+            g1 = v0f(g, 0, 3, 16, k, d.c, d.c);
+            fv_vex(g1, fv_enc_vfmadd231(g1.b, 0, k, a, b))
+        } else {
+            v0f(g, 0, if d.op is #xor || d.op is #and || d.op is #or then 1 else 3, f64_op(d.op), k, a, b)
+        }
+    } else if d.op is #load {
+        sr = gi(SRC_R, a, REG[#rdx]);
+        g1 = if ty is #i64 then fv_gpr(g, [inst_mem(OP[#load_mem], r10, sr, 0)]) else v8_enc_u8_ld(
+            g,
+            r10,
+            sr,
+        );
+        fv_gpr(g1, [inst_mem(OP[#store_mem], rsp, r10, k * 8)])
+    } else {
+        g1 = fv_gpr(g, [inst_mem(OP[#load_mem], r10, rsp, a * 8), inst_mem(OP[#load_mem], r11, rsp, b * 8)]);
+        (cn, cx) = if ty is #i64 then (CC[#g], CC[#l]) else (CC[#a], CC[#b]);
+        bop = match d.op {
+            #add -> OP[#add_rr],
+            #sub -> OP[#sub_rr],
+            #mul -> OP[#imul_rr],
+            #xor -> OP[#xor_rr],
+            #and -> OP[#and_rr],
+            #or -> OP[#or_rr],
+            _ -> -1,
+        };
+        g2 = fv_gpr(
+            g1,
+            if bop >= 0 then [rr(bop, r10, r11)] else [
+                rr(OP[#cmp_rr], r10, r11),
+                mk_inst(OP[#cmovcc], r10, r11, 0, 0, if d.op is #min then cn else cx, 0, 0),
+            ],
+        );
+        g3 = if ty is #u8 && (d.op is #add || d.op is #sub || d.op is #mul) then fv_gpr(
+            g2,
+            [ri(OP[#and_ri], r10, 255)],
+        ) else g2;
+        fv_gpr(g3, [inst_mem(OP[#store_mem], rsp, r10, k * 8)])
+    }
+}
+
+local step_jnz(g: FvBuf, nsrc: int, step: int, cnt: int, lp: int) -> FvBuf {
+    g1 = loop k {
+        initial .c = fv_gpr(g, [ri(OP[#add_ri], REG[#rdi], step)]);
+        while k < nsrc;
+        c' = fv_gpr(c, [ri(OP[#add_ri], gi(SRC_R, k, REG[#rdx]), step)]);
+    }.c;
+    (g2, j) = fv_jcc(fv_gpr(g1, [ri(OP[#sub_ri], cnt, 1)]), CC[#ne]);
+    fv_p32(g2, j, lp)
+}
+
+/// Emits SysV AMD64 + 256-bit AVX2 loop code with optional alias guards, exact scalar tail, and `vzeroupper`.
+v8_emit_dag_code(dag: V8LoopDag, alias: bool) -> (FvBuf, int) | #invalidInst {
+    (is_f, is_u8, rsi, rdi, rsp) = (dag.elem_ty is #f64, dag.elem_ty is #u8, REG[#rsi], REG[#rdi], REG[#rsp]);
+    (lanes, lsh, eb, fr) = (
+        if is_u8 then 32 else 4,
+        if is_u8 then 5 else 2,
+        if is_u8 then 1 else 8,
+        if is_f then 0 else 96,
+    );
+    (g0, j_le) = fv_jcc(
+        fv_gpr(fv_buf_new(), [rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), rr(OP[#test_rr], rsi, rsi)]),
+        CC[#le],
+    );
+    p1 = if fr > 0 then [rr(OP[#mov_rr], REG[#rax], rsi), ri(OP[#sub_ri], rsp, fr)] else [
+        rr(OP[#mov_rr], REG[#rax], rsi),
+    ];
+    (g2, j_lt) = fv_jcc(fv_gpr(fv_gpr(g0, p1), [ri(OP[#cmp_ri], rsi, lanes)]), CC[#l]);
+    (g3, ajs) = if alias then emit_alias_guards(g2, dag.num_srcs, eb) else (g2, []);
+    g4 = fv_align32(fv_gpr(g3, [rr(OP[#mov_rr], REG[#r11], rsi), ri(OP[#shr_ri], REG[#r11], lsh)]));
+    vlp = g4.b.len;
+    g5 = loop k {
+        initial .c = g4;
+        while k < dag.nodes.len;
+        c' = emit_vec_node(c, dag.elem_ty, k, dag.nodes[k]);
+    }.c;
+    g6 = step_jnz(vm(g5, is_f, dag.root, rdi, true), dag.num_srcs, 32, REG[#r11], vlp);
+    (g7, j_tz) = fv_jcc(fv_gpr(g6, [ri(OP[#and_ri], rsi, lanes - 1)]), CC[#e]);
+    slp = g7.b.len;
+    g8 = loop k {
+        initial .c = fv_p32(g7, j_lt, slp);
+        while k < ajs.len;
+        c' = fv_p32(c, gi(ajs, k, -1), slp);
+    }.c;
+    g9 = loop k {
+        initial .c = g8;
+        while k < dag.nodes.len;
+        c' = emit_sc_node(c, dag.elem_ty, k, dag.nodes[k]);
+    }.c;
+    lr = inst_mem(OP[#load_mem], REG[#r10], rsp, dag.root * 8);
+    g10 = if is_f then fv_vex(g9, fv_enc_vmovsd(g9.b, dag.root, rdi, 0, true)) else if is_u8 then u8_st(
+        fv_gpr(g9, [lr]),
+        rdi,
+        REG[#r10],
+    ) else fv_gpr(g9, [lr, inst_mem(OP[#store_mem], rdi, REG[#r10], 0)]);
+    g11 = step_jnz(g10, dag.num_srcs, eb, rsi, slp);
+    g12 = fv_p32(g11, j_tz, g11.b.len);
+    g13 = g12 with { b = g12.b.push(197).push(248).push(119) };
+    g14 = if fr > 0 then fv_gpr(g13, [ri(OP[#add_ri], rsp, fr)]) else g13;
+    g15 = fv_gpr(fv_p32(g14, j_le, g14.b.len), [inst_zero(OP[#ret])]);
+    if g15.ok then (g15, fr) else #invalidInst
+}

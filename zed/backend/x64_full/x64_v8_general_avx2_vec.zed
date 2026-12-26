@@ -1,0 +1,419 @@
+//! General innermost-loop 256-bit AVX2 vectorizer over arbitrary pure DAG unit-step loops
+//! (`load`/`add`/`sub`/`mul`/`xor`/`and`/`or`/`min`/`max` on `i64`/`f64`/`u8` flat arrays, `PortCaps = []`).
+//!
+//! Emits SysV AMD64 + 256-bit VEX code via `x64_v8_general_avx2_vec_emit.zed` with runtime alias/overlap
+//! guards (`dst + n*elem <= src || src + n*elem <= dst`) falling back to an exact scalar loop on overlap,
+//! exact `n % lanes` scalar tail, and `vzeroupper` before epilogue/return. Strictly gated on `FEAT[#avx2]`,
+//! `!cryptosafe` / zero `#secret`, proven non-overflow ints, and non-contracting IEEE-754 `f64` (no `vfmadd`
+//! unless `@approx` + `FEAT[#fma]`).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import decode.{decode_inst};
+import decode_mem.{byte_at};
+import inst.{CC, OP};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_validate.{ir_propagate_secret, ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import lower.{UnitImage};
+import x64_v11_avx2_flat_vec_helpers.{fv_mk_unit};
+import x64_v8_general_avx2_vec_emit.{
+    V8DagNode,
+    V8DagOp,
+    V8LoopDag,
+    v8_dec_nop_len,
+    v8_dec_u8_mem_len,
+    v8_dec_vex_op,
+    v8_emit_dag_code,
+};
+
+type V8VecErr = #invalidDag
+    | #invalidInst
+    | #unsupportedFeature
+    | #cryptosafeSkipped
+    | #rejectedIntOverflow
+    | #fmaContractForbidden
+    | #noVectorizableLoop;
+
+struct V8VecPolicy { proven_no_overflow_int: bool, allow_approx: bool, require_alias_guard: bool }
+
+struct V8VecStats {
+    total_bytes: int,
+    ymm_insts: int,
+    vmovupd_cnt: int,
+    vmovdqu_cnt: int,
+    vaddpd_cnt: int,
+    vmulpd_cnt: int,
+    fma_cnt: int,
+    alias_guards: int,
+    has_vzeroupper: bool,
+    strict_noncontract: bool,
+}
+
+struct V8VecResult { dag: V8LoopDag, unit: UnitImage, stats: V8VecStats, lanes: int, elem_bytes: int }
+
+struct V8IrPassResult {
+    vectorized: bool,
+    status: #vectorized | V8VecErr,
+    ir: IrFunc,
+    result: V8VecResult | #none,
+}
+
+/// Returns `true` iff `[dst, dst + n*eb)` and `[src, src + n*eb)` are disjoint.
+v8_alias_ranges_disjoint(dst: int, src: int, n: int, eb: int) -> bool = n <= 0
+    || eb <= 0
+    || dst + n * eb <= src
+    || src + n * eb <= dst;
+
+/// Validates acyclicity/bounds of [dag] and returns `(has_int_overflow_op, has_fma)`.
+local check_dag(d: V8LoopDag) -> (bool, bool) | V8VecErr {
+    n = d.nodes.len;
+    if d.num_srcs < 1 || d.num_srcs > 4 || n < 1 || n > 12 || d.root < 0 || d.root >= n { #invalidDag } else {
+        r = loop i {
+            initial .g = true;
+            initial .ov = false;
+            initial .fm = false;
+            while i < n && g;
+            nd = d.nodes[i];
+            in_b = nd.a >= 0 && nd.a < i && nd.b >= 0 && nd.b < i;
+            g' = if nd.op is #load then nd.a >= 0
+                && nd.a < d.num_srcs else if nd.op is #fma then d.elem_ty is #f64
+                && in_b
+                && nd.c >= 0
+                && nd.c < i else in_b;
+            ov' = ov || !(d.elem_ty is #f64) && (nd.op is #add || nd.op is #sub || nd.op is #mul);
+            fm' = fm || nd.op is #fma;
+        };
+        if r.g then (r.ov, r.fm) else #invalidDag
+    }
+}
+
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel -1;
+
+// --- 1. Byte-Exact Stream Verifier & Direct DAG Vectorizer ---
+
+/// Decodes and verifies every byte of [code], enforcing shortest VEX, `-ffp-contract=off`, and `vzeroupper`.
+verify_v8_general_avx2_stream(code: [int], allow_fma: bool, alias_guards: int) -> V8VecStats | V8VecErr {
+    if code.len == 0 {
+        return #invalidInst;
+    };
+    s0 = V8VecStats(
+        total_bytes: code.len,
+        ymm_insts: 0,
+        vmovupd_cnt: 0,
+        vmovdqu_cnt: 0,
+        vaddpd_cnt: 0,
+        vmulpd_cnt: 0,
+        fma_cnt: 0,
+        alias_guards:,
+        has_vzeroupper: false,
+        strict_noncontract: true,
+    );
+    st = loop {
+        initial .off = 0;
+        initial .s = s0;
+        initial .dt = false;
+        initial .err: #ok | V8VecErr = #ok;
+        while off < code.len && err is #ok;
+        (b0, nl) = (b_at(code, off), v8_dec_nop_len(code, off));
+        u8l = if nl > 0 then 0 else v8_dec_u8_mem_len(code, off);
+        if nl > 0 || u8l > 0 {
+            off' = off + nl + u8l;
+        } else if b0 == 197 || b0 == 196 {
+            (nx, mp, _w, l, pp, op) = v8_dec_vex_op(code, off);
+            if nx <= off {
+                err' = #invalidInst;
+            } else if mp == 9 {
+                (off', dt', s') = (nx, false, s with { has_vzeroupper = true });
+            } else if mp == 2 && (op == 184 || op == 185) {
+                if !allow_fma {
+                    err' = #fmaContractForbidden;
+                } else {
+                    (off', dt', s') = (
+                        nx,
+                        dt || l == 1,
+                        s with {
+                            ymm_insts = s.ymm_insts + l,
+                            fma_cnt = s.fma_cnt + 1,
+                            strict_noncontract = false,
+                        },
+                    );
+                };
+            } else {
+                p1 = l == 1 && mp == 1 && pp == 1;
+                (off', dt') = (nx, dt || l == 1);
+                s' = s with {
+                    ymm_insts = s.ymm_insts + l,
+                    vmovupd_cnt = s.vmovupd_cnt + (if p1 && (op == 16 || op == 17) then 1 else 0),
+                    vmovdqu_cnt = s.vmovdqu_cnt
+                        + (if l == 1 && mp == 1 && pp == 2 && (op == 111 || op == 127) then 1 else 0),
+                    vaddpd_cnt = s.vaddpd_cnt + (if p1 && op == 88 then 1 else 0),
+                    vmulpd_cnt = s.vmulpd_cnt + (if p1 && op == 89 then 1 else 0),
+                };
+            };
+        } else {
+            match decode_inst(code, off) {
+                #decodeError -> {
+                    err' = #invalidInst;
+                },
+                dr -> if dr.inst.op == OP[#ret] && dt {
+                    err' = #invalidInst;
+                } else {
+                    off' = dr.next_off;
+                },
+            };
+        };
+    };
+    match st.err { #ok -> if st.dt || !st.s.has_vzeroupper then #invalidInst else st.s, (e is V8VecErr) -> e }
+}
+
+/// Validates, gates, emits, and byte-verifies a general 256-bit AVX2 `UnitImage` for arbitrary pure [dag].
+vectorize_v8_general_dag(dag: V8LoopDag, hf: int, cs: bool, pol: V8VecPolicy) -> V8VecResult | V8VecErr {
+    if cs { #cryptosafeSkipped } else if !isa_has_features(hf, FEAT[#avx2]) { #unsupportedFeature } else {
+        match check_dag(dag) {
+            (e is V8VecErr) -> e,
+            (ov, fm) -> if ov && !pol.proven_no_overflow_int { #rejectedIntOverflow } else if fm
+                && !pol.allow_approx { #fmaContractForbidden } else if fm
+                && !isa_has_features(hf, FEAT[#fma]) { #unsupportedFeature } else {
+                match v8_emit_dag_code(dag, pol.require_alias_guard) {
+                    #invalidInst -> #invalidInst,
+                    (fb, fr) -> match verify_v8_general_avx2_stream(
+                        fb.b,
+                        pol.allow_approx,
+                        if pol.require_alias_guard then dag.num_srcs else 0,
+                    ) {
+                        (e is V8VecErr) -> e,
+                        stats -> V8VecResult(
+                            dag:,
+                            unit: fv_mk_unit(fb, hf) with { spill_slots = fr div 8, sub_rsp = fr },
+                            stats:,
+                            lanes: if dag.elem_ty is #u8 then 32 else 4,
+                            elem_bytes: if dag.elem_ty is #u8 then 1 else 8,
+                        ),
+                    },
+                }
+            },
+        }
+    }
+}
+
+// --- 2. Low-ZIR `IrFunc` Inner-Loop Arbitrary Pure DAG Extractor (SSA-Dominance Validated) ---
+
+local struct ExSt { srcs: [int], nds: [V8DagNode], v2n: [int], root: int, tt: int, err: #ok | V8VecErr }
+
+local ia(xs: [int], v: int) -> int = if v >= 0 then gi(xs, v, -1) else -1;
+
+local c64(f: IrFunc, v: int, k: int) -> bool = ia(f.ops, v) == IR[#const_i64] && gi(f.imm, v, 0) == k;
+
+local is_s8(f: IrFunc, v: int, iv: int) -> bool = gi(f.imm, v, 0) == 0
+    && (ia(f.ops, v) == IR[#shl] && ia(f.a0, v) == iv && c64(f, ia(f.a1, v), 3)
+        || ia(f.ops, v) == IR[#mul]
+            && (ia(f.a0, v) == iv && c64(f, ia(f.a1, v), 8) || ia(f.a1, v) == iv && c64(f, ia(f.a0, v), 8)));
+
+local u8_base(f: IrFunc, hs: int, he: int, bs: int, be: int, iv: int, v: int) -> int {
+    (x, y) = (ia(f.a0, v), ia(f.a1, v));
+    ix = x >= 0 && (x < hs || x >= he) && (x < bs || x >= be);
+    iy = y >= 0 && (y < hs || y >= he) && (y < bs || y >= be);
+    if ia(f.ops, v) != IR[#add] || gi(f.imm, v, 0) != 0 then -1 else if is_s8(f, y, iv)
+        && ix then x else if is_s8(f, x, iv) && iy then y else -1
+}
+
+local push_nd(s: ExSt, vi: int, op: V8DagOp, a: int, b: int, c: int) -> ExSt = if s.nds.len
+    >= 12 then s with { err = #noVectorizableLoop } else s with {
+    v2n = si(s.v2n, vi, s.nds.len),
+    nds = s.nds.push(V8DagNode(op:, a:, b:, c:)),
+};
+
+local ir_dop(o: int, f: bool) -> V8DagOp | #none = if f then if o == IR[#fadd] then #add else if o
+    == IR[#fsub] then #sub else if o == IR[#fmul] then #mul else if o
+    == IR[#fma] then #fma else #none else if o == IR[#add] then #add else if o == IR[#sub] then #sub else if o
+    == IR[#mul] then #mul else if o == IR[#xor] then #xor else if o == IR[#and] then #and else if o
+    == IR[#or] then #or else #none;
+
+local step_dag_load(f: IrFunc, hs: int, he: int, bs: int, be: int, vi: int, o: int, s: ExSt) -> ExSt {
+    (bt, bp) = (if o == IR[#load_f64] then 1 else 0, u8_base(f, hs, he, bs, be, hs, ia(f.a0, vi)));
+    hit = loop i {
+        initial .x = -1;
+        while i < s.srcs.len && x < 0;
+        if gi(s.srcs, i, -1) == bp {
+            x' = i;
+        };
+    }.x;
+    (s2, sl) = if bp < 0 then (s.srcs, -1) else if hit >= 0 then (s.srcs, hit) else if s.srcs.len < 4 then (
+        s.srcs.push(bp),
+        s.srcs.len,
+    ) else (s.srcs, -1);
+    if sl < 0 || s.tt >= 0 && s.tt != bt then s with { err = #noVectorizableLoop } else push_nd(
+        s with { srcs = s2, tt = bt },
+        vi,
+        #load,
+        sl,
+        0,
+        0,
+    )
+}
+
+local step_dag_ir(
+    f: IrFunc,
+    tn: [int],
+    hs: int,
+    he: int,
+    bs: int,
+    be: int,
+    inx: int,
+    vi: int,
+    s: ExSt,
+) -> ExSt {
+    o = ia(f.ops, vi);
+    if gi(tn, vi, 0) != 0 { s with { err = #cryptosafeSkipped } } else if vi == inx
+        || o == IR[#const_i64]
+        || is_s8(f, vi, hs)
+        || u8_base(f, hs, he, bs, be, hs, vi) >= 0
+        || o == IR[#cmp]
+        || o == IR[#fcmp] { s } else if o == IR[#load_f64] || o == IR[#load_i64] {
+        step_dag_load(f, hs, he, bs, be, vi, o, s)
+    } else if o == IR[#store_f64] || o == IR[#store_i64] {
+        (bt, bp, rv) = (
+            if o == IR[#store_f64] then 1 else 0,
+            u8_base(f, hs, he, bs, be, hs, ia(f.a0, vi)),
+            ia(s.v2n, ia(f.a1, vi)),
+        );
+        if s.root >= 0 || bp < 0 || rv < 0 || s.tt >= 0 && s.tt != bt then s with {
+            err = #noVectorizableLoop,
+        } else s with { root = rv, tt = bt }
+    } else if o == IR[#select] {
+        (ci, x, y) = (ia(f.a0, vi), ia(f.a1, vi), ia(f.a2, vi));
+        (co, cc, nx, ny) = (ia(f.ops, ci), ia(f.a2, ci), ia(s.v2n, x), ia(s.v2n, y));
+        if (co == IR[#cmp] || co == IR[#fcmp])
+            && nx >= 0
+            && ny >= 0
+            && ia(f.a0, ci) == x
+            && ia(f.a1, ci) == y
+            && (cc == CC[#l] || cc == CC[#g]) then push_nd(
+            s,
+            vi,
+            if cc == CC[#l] then #min else #max,
+            nx,
+            ny,
+            0,
+        ) else s with { err = #noVectorizableLoop }
+    } else if ir_is_call(o) { s with { err = #noVectorizableLoop } } else {
+        match ir_dop(o, s.tt == 1) {
+            #none -> s with { err = #noVectorizableLoop },
+            dop -> {
+                (na, nb, nc) = (
+                    ia(s.v2n, ia(f.a0, vi)),
+                    ia(s.v2n, ia(f.a1, vi)),
+                    if dop is #fma then ia(s.v2n, ia(f.a2, vi)) else 0,
+                );
+                if na < 0 || nb < 0 || nc < 0 then s with { err = #noVectorizableLoop } else push_nd(
+                    s,
+                    vi,
+                    dop,
+                    na,
+                    nb,
+                    nc,
+                )
+            },
+        }
+    }
+}
+
+local find_v8_ir_loop(fn: IrFunc) -> (int, int, int) {
+    lp = loop h {
+        initial .rh = -1;
+        initial .rb = -1;
+        initial .rx = -1;
+        while h < fn.num_blocks && rh < 0;
+        (hs, hl) = (gi(fn.block_start, h, 0), gi(fn.block_len, h, 0));
+        if h > 0
+            && hl == 3
+            && ia(fn.ops, hs) == IR[#block_param]
+            && ia(fn.ops, hs + 1) == IR[#cmp]
+            && ia(fn.ops, hs + 2) == IR[#br_if] {
+            (t1, t2) = (ia(fn.a1, hs + 2), ia(fn.a2, hs + 2));
+            (b1s, b1l) = (gi(fn.block_start, t1, 0), gi(fn.block_len, t1, 0));
+            (b2s, b2l) = (gi(fn.block_start, t2, 0), gi(fn.block_len, t2, 0));
+            bd = if t1 > h
+                && b1l >= 2
+                && ia(fn.ops, b1s + b1l - 1) == IR[#jmp]
+                && ia(fn.a0, b1s + b1l - 1) == h then t1 else if t2 > h
+                && b2l >= 2
+                && ia(fn.ops, b2s + b2l - 1) == IR[#jmp]
+                && ia(fn.a0, b2s + b2l - 1) == h then t2 else -1;
+            j2 = if bd >= 0 then gi(fn.block_start, bd, 0) + gi(fn.block_len, bd, 0) - 1 else -1;
+            inx = if j2 >= 0 && ia(fn.a2, j2) == 1 && gi(fn.phi_dsts, ia(fn.a1, j2), -1) == hs then gi(
+                fn.phi_srcs,
+                ia(fn.a1, j2),
+                -1,
+            ) else -1;
+            if inx >= 0
+                && ia(fn.ops, inx) == IR[#add]
+                && (ia(fn.a0, inx) == hs && c64(fn, ia(fn.a1, inx), 1)
+                    || ia(fn.a1, inx) == hs && c64(fn, ia(fn.a0, inx), 1)) {
+                (rh', rb', rx') = (h, bd, inx);
+            };
+        };
+    };
+    (lp.rh, lp.rb, lp.rx)
+}
+
+/// Analyzes [fn] for a vectorizable unit-step pure-DAG innermost loop and extracts its [V8LoopDag].
+analyze_v8_general_ir(fn: IrFunc, hf: int, pol: V8VecPolicy) -> V8LoopDag | V8VecErr {
+    if fn.cryptosafe { #cryptosafeSkipped } else if !isa_has_features(hf, FEAT[#avx2]) {
+        #unsupportedFeature
+    } else if fn.num_blocks < 3 || fn.ops.len < 8 { #noVectorizableLoop } else if !(ir_validate(
+        fn,
+    ) is [int]) { #invalidInst } else {
+        tn = ir_propagate_secret(fn);
+        (rh, rb, rx) = find_v8_ir_loop(fn);
+        if rh < 0 { #noVectorizableLoop } else {
+            (hs, bs, bl) = (gi(fn.block_start, rh, 0), gi(fn.block_start, rb, 0), gi(fn.block_len, rb, 0));
+            if gi(tn, hs + 1, 0) != 0 { #cryptosafeSkipped } else {
+                st = loop k {
+                    initial .s = ExSt(
+                        srcs: [],
+                        nds: [],
+                        v2n: for _ in 0..<fn.ops.len { -1 },
+                        root: -1,
+                        tt: -1,
+                        err: #ok,
+                    );
+                    while k + 1 < bl && s.err is #ok;
+                    s' = step_dag_ir(fn, tn, hs, hs + 3, bs, bs + bl, rx, bs + k, s);
+                }.s;
+                match st.err {
+                    (e is V8VecErr) -> e,
+                    #ok -> if st.root < 0 || st.srcs.len < 1 || st.tt < 0 { #noVectorizableLoop } else {
+                        dag = V8LoopDag(
+                            elem_ty: if st.tt == 1 then #f64 else #i64,
+                            num_srcs: st.srcs.len,
+                            nodes: st.nds,
+                            root: st.root,
+                        );
+                        match check_dag(dag) {
+                            (e is V8VecErr) -> e,
+                            (ov, fm) -> if ov
+                                && !pol.proven_no_overflow_int then #rejectedIntOverflow else if fm
+                                && !pol.allow_approx then #fmaContractForbidden else dag,
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// End-to-end general AVX2 DAG vectorizer pass over [fn]; skips `@cryptosafe` / rejected loops verbatim.
+optimize_v8_general_avx2_ir(
+    fn: IrFunc,
+    hf: int,
+    pol: V8VecPolicy,
+) -> V8IrPassResult = match analyze_v8_general_ir(fn, hf, pol) {
+    (e is V8VecErr) -> V8IrPassResult(vectorized: false, status: e, ir: fn, result: #none),
+    dag -> match vectorize_v8_general_dag(dag, hf, fn.cryptosafe, pol) {
+        (e is V8VecErr) -> V8IrPassResult(vectorized: false, status: e, ir: fn, result: #none),
+        res -> V8IrPassResult(vectorized: true, status: #vectorized, ir: fn, result: res),
+    },
+};
