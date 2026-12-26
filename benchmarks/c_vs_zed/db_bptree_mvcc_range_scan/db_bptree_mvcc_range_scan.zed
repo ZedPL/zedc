@@ -1,0 +1,1086 @@
+//! Deterministic B+Tree Insert/Split/Rebalance + MVCC Snapshot-Isolated Range Scan
+//! + Key Prefix Compression Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! Order-16 B+Tree with doubly-linked leaves, per-leaf longest-common-prefix (LCP) key compression,
+//! leaf/internal splits, sibling borrow/merge rebalancing, MVCC snapshot-isolated transactions with
+//! first-committer-wins conflict detection, vacuum version pruning & physical deletes, and bit-exact 64-bit
+//! FNV-1a checksums matching the C99 reference.
+
+PortCaps = [];
+
+local MAX_KEYS: int = 16;
+
+local MIN_KEYS: int = 8;
+
+local KEY_STRIDE: int = 18;
+
+local VAL_STRIDE: int = 18;
+
+local META_STRIDE: int = 8;
+
+local VER_STRIDE: int = 6;
+
+local MAX_NODES: int = 2048;
+
+local MAX_VERS: int = 65536;
+
+local MAX_TXNS: int = 4096;
+
+local ST_LEN: int = 24;
+
+local TX_COMMITTED: int = 1;
+
+local TX_ABORTED: int = 2;
+
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+struct Tree {
+    meta: [int] = [],
+    keys: [int] = [],
+    vals: [int] = [],
+    ver: [int] = [],
+    tx_state: [int] = [],
+    tx_cts: [int] = [],
+    st: [int] = [],
+    del_buf: [int] = [],
+}
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_i(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), 4294967295);
+        (hi', lo') = (nhi, bitAnd(p, 4294967295));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv64_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local make_key(tenant: int, table: int, shard: int, row: int) -> int = shl(tenant, 40)
+    + shl(table, 32)
+    + shl(shard, 24)
+    + row;
+
+local compute_lcp_bytes(kmin: int, kmax: int) -> int {
+    diff = bitXor(kmin, kmax);
+    loop step {
+        initial .plen = 0;
+        initial .done = 0;
+        while step < 6 && done == 0;
+        b = 5 - step;
+        if bitAnd(shr(diff, b * 8), 255) == 0 {
+            (plen', done') = (plen + 1, 0);
+        } else {
+            (plen', done') = (plen, 1);
+        }
+    }.plen
+}
+
+local prefix_of_key(k: int, plen: int) -> int = if plen <= 0 { 0 } else if plen >= 6 { k } else {
+    shift = (6 - plen) * 8;
+    shl(shr(k, shift), shift)
+};
+
+local leaf_key_at(meta: [int], keys: [int], leaf: int, slot: int) -> int = gi(meta, leaf * META_STRIDE + 5)
+    + gi(keys, leaf * KEY_STRIDE + slot);
+
+local leaf_recompress(t: Tree, leaf: int) -> Tree {
+    mb = leaf * META_STRIDE;
+    kb = leaf * KEY_STRIDE;
+    n = gi(t.meta, mb + 1);
+    if n <= 0 {
+        m1 = si(si(t.meta, mb + 5, 0), mb + 6, 0);
+        t with { meta = m1 }
+    } else {
+        old_p = gi(t.meta, mb + 5);
+        kmin = old_p + gi(t.keys, kb);
+        kmax = old_p + gi(t.keys, kb + n - 1);
+        new_len = compute_lcp_bytes(kmin, kmax);
+        new_p = prefix_of_key(kmin, new_len);
+        (m1, k1) = if new_p != old_p || new_len != gi(t.meta, mb + 6) {
+            kn = loop i {
+                initial .ka = t.keys;
+                while i < n;
+                ka' = si(ka, kb + i, old_p + gi(ka, kb + i) - new_p);
+            }.ka;
+            (si(si(t.meta, mb + 5, new_p), mb + 6, new_len), kn)
+        } else { (t.meta, t.keys) };
+        st1 = si(t.st, 22, gi(t.st, 22) + new_len * n);
+        t with { meta = m1, keys = k1, st = st1 }
+    }
+}
+
+local leaf_decompress(t: Tree, leaf: int) -> Tree {
+    mb = leaf * META_STRIDE;
+    kb = leaf * KEY_STRIDE;
+    old_p = gi(t.meta, mb + 5);
+    if old_p != 0 {
+        n = gi(t.meta, mb + 1);
+        k1 = loop i {
+            initial .ka = t.keys;
+            while i < n;
+            ka' = si(ka, kb + i, gi(ka, kb + i) + old_p);
+        }.ka;
+        m1 = si(si(t.meta, mb + 5, 0), mb + 6, 0);
+        t with { meta = m1, keys = k1 }
+    } else { t }
+}
+
+local alloc_node(t: Tree, is_leaf: int) -> (Tree, int) {
+    id = gi(t.st, 1);
+    if id >= MAX_NODES { (t, -1) } else {
+        st1 = si(si(t.st, 1, id + 1), 4, gi(t.st, 4) + 1);
+        mb = id * META_STRIDE;
+        m1 = si(si(si(si(t.meta, mb + 0, is_leaf), mb + 1, 0), mb + 2, -1), mb + 3, -1);
+        m2 = si(si(si(si(m1, mb + 4, -1), mb + 5, 0), mb + 6, 0), mb + 7, 1);
+        (t with { meta = m2, st = st1 }, id)
+    }
+}
+
+local alloc_ver(t: Tree, val: int, xmin: int, prev: int, flags: int) -> (Tree, int) {
+    vid = gi(t.st, 2) + 1;
+    if vid >= MAX_VERS { (t, 0) } else {
+        st1 = si(t.st, 2, vid);
+        vb = vid * VER_STRIDE;
+        v1 = si(si(si(t.ver, vb + 0, val), vb + 1, xmin), vb + 2, 0);
+        v2 = si(si(si(v1, vb + 3, prev), vb + 4, flags), vb + 5, 0);
+        (t with { ver = v2, st = st1 }, vid)
+    }
+}
+
+local find_leaf(meta: [int], keys: [int], vals: [int], root: int, key: int) -> int = loop _step {
+    initial .cur = root;
+    while cur >= 0 && gi(meta, cur * META_STRIDE + 0) == 0;
+    n = gi(meta, cur * META_STRIDE + 1);
+    kb = cur * KEY_STRIDE;
+    pos = loop _bs {
+        initial .lo = 0;
+        initial .hi = n;
+        while lo < hi;
+        mid = shr(lo + hi, 1);
+        if key < gi(keys, kb + mid) {
+            (lo', hi') = (lo, mid);
+        } else {
+            (lo', hi') = (mid + 1, hi);
+        }
+    }.lo;
+    cur' = gi(vals, cur * VAL_STRIDE + pos);
+}.cur;
+
+local leaf_lower_bound(meta: [int], keys: [int], leaf: int, key: int) -> int {
+    mb = leaf * META_STRIDE;
+    n = gi(meta, mb + 1);
+    pval = gi(meta, mb + 5);
+    plen = gi(meta, mb + 6);
+    short_res = if plen > 0 {
+        tp = prefix_of_key(key, plen);
+        if tp < pval { 0 } else if tp > pval { n } else { -1 }
+    } else { -1 };
+    if short_res >= 0 { short_res } else {
+        target_suf = key - pval;
+        kb = leaf * KEY_STRIDE;
+        loop _bs {
+            initial .lo = 0;
+            initial .hi = n;
+            while lo < hi;
+            mid = shr(lo + hi, 1);
+            if gi(keys, kb + mid) < target_suf {
+                (lo', hi') = (mid + 1, hi);
+            } else {
+                (lo', hi') = (lo, mid);
+            }
+        }.lo
+    }
+}
+
+local find_child_idx(meta: [int], vals: [int], parent: int, child: int) -> int {
+    n = gi(meta, parent * META_STRIDE + 1);
+    vb = parent * VAL_STRIDE;
+    loop i {
+        initial .res = -1;
+        while i <= n && res < 0;
+        res' = if gi(vals, vb + i) == child { i } else { -1 };
+    }.res
+}
+
+local insert_into_parent(t0: Tree, left0: int, sep0: int, right0: int) -> Tree = loop _up {
+    initial .t = t0;
+    initial .left = left0;
+    initial .sep_key = sep0;
+    initial .right = right0;
+    initial .done = 0;
+    while done == 0;
+    par = gi(t.meta, left * META_STRIDE + 2);
+    if par < 0 {
+        (t1, nr) = alloc_node(t, 0);
+        if nr < 0 {
+            (t', left', sep_key', right', done') = (t1, left, sep_key, right, 1);
+        } else {
+            m1 = si(
+                si(si(t1.meta, nr * META_STRIDE + 1, 1), left * META_STRIDE + 2, nr),
+                right * META_STRIDE + 2,
+                nr,
+            );
+            k1 = si(t1.keys, nr * KEY_STRIDE + 0, sep_key);
+            v1 = si(si(t1.vals, nr * VAL_STRIDE + 0, left), nr * VAL_STRIDE + 1, right);
+            st1 = si(t1.st, 0, nr);
+            (t', left', sep_key', right', done') = (
+                t1 with { meta = m1, keys = k1, vals = v1, st = st1 },
+                left,
+                sep_key,
+                right,
+                1,
+            );
+        }
+    } else {
+        idx = find_child_idx(t.meta, t.vals, par, left);
+        if idx < 0 {
+            (t', left', sep_key', right', done') = (t, left, sep_key, right, 1);
+        } else {
+            pn0 = gi(t.meta, par * META_STRIDE + 1);
+            pkb = par * KEY_STRIDE;
+            pvb = par * VAL_STRIDE;
+            k1 = loop s {
+                initial .ka = t.keys;
+                while s < pn0 - idx;
+                i = pn0 - s;
+                ka' = si(ka, pkb + i, gi(ka, pkb + i - 1));
+            }.ka;
+            v1 = loop s {
+                initial .va = t.vals;
+                while s < pn0 - idx;
+                i = pn0 + 1 - s;
+                va' = si(va, pvb + i, gi(va, pvb + i - 1));
+            }.va;
+            k2 = si(k1, pkb + idx, sep_key);
+            v2 = si(v1, pvb + idx + 1, right);
+            pn = pn0 + 1;
+            m1 = si(si(t.meta, right * META_STRIDE + 2, par), par * META_STRIDE + 1, pn);
+            t1 = t with { meta = m1, keys = k2, vals = v2 };
+            if pn <= MAX_KEYS {
+                (t', left', sep_key', right', done') = (t1, left, sep_key, right, 1);
+            } else {
+                mid = shr(pn, 1);
+                push_key = gi(t1.keys, pkb + mid);
+                (t2, rnode) = alloc_node(t1, 0);
+                if rnode < 0 {
+                    (t', left', sep_key', right', done') = (t2, left, sep_key, right, 1);
+                } else {
+                    rkb = rnode * KEY_STRIDE;
+                    rvb = rnode * VAL_STRIDE;
+                    rn = pn - mid - 1;
+                    k3 = loop i {
+                        initial .ka = t2.keys;
+                        while i < rn;
+                        ka' = si(ka, rkb + i, gi(ka, pkb + mid + 1 + i));
+                    }.ka;
+                    vm = loop i {
+                        initial .va = t2.vals;
+                        initial .ma = t2.meta;
+                        while i <= rn;
+                        ch = gi(va, pvb + mid + 1 + i);
+                        va' = si(va, rvb + i, ch);
+                        ma' = si(ma, ch * META_STRIDE + 2, rnode);
+                    };
+                    m3 = si(si(vm.ma, par * META_STRIDE + 1, mid), rnode * META_STRIDE + 1, rn);
+                    st3 = si(t2.st, 6, gi(t2.st, 6) + 1);
+                    t3 = t2 with { meta = m3, keys = k3, vals = vm.va, st = st3 };
+                    (t', left', sep_key', right', done') = (t3, par, push_key, rnode, 0);
+                }
+            }
+        }
+    }
+}.t;
+
+local split_leaf(t0: Tree, leaf: int) -> Tree {
+    t1 = leaf_decompress(t0, leaf);
+    n = gi(t1.meta, leaf * META_STRIDE + 1);
+    mid = shr(n, 1);
+    rn = n - mid;
+    (t2, rleaf) = alloc_node(t1, 1);
+    if rleaf < 0 { t2 } else {
+        lkb = leaf * KEY_STRIDE;
+        lvb = leaf * VAL_STRIDE;
+        rkb = rleaf * KEY_STRIDE;
+        rvb = rleaf * VAL_STRIDE;
+        kv = loop i {
+            initial .ka = t2.keys;
+            initial .va = t2.vals;
+            while i < rn;
+            ka' = si(ka, rkb + i, gi(ka, lkb + mid + i));
+            va' = si(va, rvb + i, gi(va, lvb + mid + i));
+        };
+        sep_key = gi(kv.ka, rkb + 0);
+        old_next = gi(t2.meta, leaf * META_STRIDE + 3);
+        m1 = si(
+            si(
+                si(si(t2.meta, leaf * META_STRIDE + 1, mid), rleaf * META_STRIDE + 1, rn),
+                rleaf * META_STRIDE + 3,
+                old_next,
+            ),
+            rleaf * META_STRIDE + 4,
+            leaf,
+        );
+        m2 = si(m1, leaf * META_STRIDE + 3, rleaf);
+        m3 = if old_next >= 0 { si(m2, old_next * META_STRIDE + 4, rleaf) } else { m2 };
+        st3 = si(t2.st, 5, gi(t2.st, 5) + 1);
+        t3 = t2 with { meta = m3, keys = kv.ka, vals = kv.va, st = st3 };
+        t4 = leaf_recompress(t3, leaf);
+        t5 = leaf_recompress(t4, rleaf);
+        insert_into_parent(t5, leaf, sep_key, rleaf)
+    }
+}
+
+local rebalance_internal(t0: Tree, node0: int) -> Tree = loop _up {
+    initial .t = t0;
+    initial .node = node0;
+    initial .done = 0;
+    while done == 0;
+    if node == gi(t.st, 0) {
+        if gi(t.meta, node * META_STRIDE + 1) == 0 {
+            child = gi(t.vals, node * VAL_STRIDE + 0);
+            m1 = si(si(t.meta, child * META_STRIDE + 2, -1), node * META_STRIDE + 7, 0);
+            st1 = si(si(si(t.st, 0, child), 4, gi(t.st, 4) - 1), 10, gi(t.st, 10) + 1);
+            (t', node', done') = (t with { meta = m1, st = st1 }, node, 1);
+        } else {
+            (t', node', done') = (t, node, 1);
+        }
+    } else {
+        n = gi(t.meta, node * META_STRIDE + 1);
+        if n >= MIN_KEYS {
+            (t', node', done') = (t, node, 1);
+        } else {
+            par = gi(t.meta, node * META_STRIDE + 2);
+            idx = find_child_idx(t.meta, t.vals, par, node);
+            if idx < 0 {
+                (t', node', done') = (t, node, 1);
+            } else {
+                pn = gi(t.meta, par * META_STRIDE + 1);
+                pkb = par * KEY_STRIDE;
+                pvb = par * VAL_STRIDE;
+                nkb = node * KEY_STRIDE;
+                nvb = node * VAL_STRIDE;
+                lsib = if idx > 0 { gi(t.vals, pvb + idx - 1) } else { -1 };
+                ln = if lsib >= 0 { gi(t.meta, lsib * META_STRIDE + 1) } else { 0 };
+                rsib = if idx < pn { gi(t.vals, pvb + idx + 1) } else { -1 };
+                rn = if rsib >= 0 { gi(t.meta, rsib * META_STRIDE + 1) } else { 0 };
+                if idx > 0 && ln > MIN_KEYS {
+                    lkb = lsib * KEY_STRIDE;
+                    lvb = lsib * VAL_STRIDE;
+                    k1 = loop s {
+                        initial .ka = t.keys;
+                        while s < n;
+                        i = n - s;
+                        ka' = si(ka, nkb + i, gi(ka, nkb + i - 1));
+                    }.ka;
+                    v1 = loop s {
+                        initial .va = t.vals;
+                        while s < n + 1;
+                        i = n + 1 - s;
+                        va' = si(va, nvb + i, gi(va, nvb + i - 1));
+                    }.va;
+                    k2 = si(si(k1, nkb + 0, gi(k1, pkb + idx - 1)), pkb + idx - 1, gi(k1, lkb + ln - 1));
+                    moved_ch = gi(v1, lvb + ln);
+                    v2 = si(v1, nvb + 0, moved_ch);
+                    m1 = si(
+                        si(si(t.meta, moved_ch * META_STRIDE + 2, node), node * META_STRIDE + 1, n + 1),
+                        lsib * META_STRIDE + 1,
+                        ln - 1,
+                    );
+                    st1 = si(t.st, 9, gi(t.st, 9) + 1);
+                    (t', node', done') = (t with { meta = m1, keys = k2, vals = v2, st = st1 }, node, 1);
+                } else if idx < pn && rn > MIN_KEYS {
+                    rkb = rsib * KEY_STRIDE;
+                    rvb = rsib * VAL_STRIDE;
+                    k1 = si(si(t.keys, nkb + n, gi(t.keys, pkb + idx)), pkb + idx, gi(t.keys, rkb + 0));
+                    moved_ch = gi(t.vals, rvb + 0);
+                    v1 = si(t.vals, nvb + n + 1, moved_ch);
+                    k2 = loop i {
+                        initial .ka = k1;
+                        while i < rn - 1;
+                        ka' = si(ka, rkb + i, gi(ka, rkb + i + 1));
+                    }.ka;
+                    v2 = loop i {
+                        initial .va = v1;
+                        while i < rn;
+                        va' = si(va, rvb + i, gi(va, rvb + i + 1));
+                    }.va;
+                    m1 = si(
+                        si(si(t.meta, moved_ch * META_STRIDE + 2, node), node * META_STRIDE + 1, n + 1),
+                        rsib * META_STRIDE + 1,
+                        rn - 1,
+                    );
+                    st1 = si(t.st, 9, gi(t.st, 9) + 1);
+                    (t', node', done') = (t with { meta = m1, keys = k2, vals = v2, st = st1 }, node, 1);
+                } else {
+                    (dst, src, sep_idx) = if idx > 0 { (lsib, node, idx - 1) } else { (node, rsib, idx) };
+                    dn = gi(t.meta, dst * META_STRIDE + 1);
+                    sn = gi(t.meta, src * META_STRIDE + 1);
+                    dkb = dst * KEY_STRIDE;
+                    dvb = dst * VAL_STRIDE;
+                    skb = src * KEY_STRIDE;
+                    svb = src * VAL_STRIDE;
+                    k1 = si(t.keys, dkb + dn, gi(t.keys, pkb + sep_idx));
+                    k2 = loop i {
+                        initial .ka = k1;
+                        while i < sn;
+                        ka' = si(ka, dkb + dn + 1 + i, gi(ka, skb + i));
+                    }.ka;
+                    vm = loop i {
+                        initial .va = t.vals;
+                        initial .ma = t.meta;
+                        while i <= sn;
+                        ch = gi(va, svb + i);
+                        va' = si(va, dvb + dn + 1 + i, ch);
+                        ma' = si(ma, ch * META_STRIDE + 2, dst);
+                    };
+                    k3 = loop i {
+                        initial .ka = k2;
+                        while i < pn - 1 - sep_idx;
+                        p = sep_idx + i;
+                        ka' = si(ka, pkb + p, gi(ka, pkb + p + 1));
+                    }.ka;
+                    v3 = loop i {
+                        initial .va = vm.va;
+                        while i < pn - 1 - sep_idx;
+                        p = sep_idx + 1 + i;
+                        va' = si(va, pvb + p, gi(va, pvb + p + 1));
+                    }.va;
+                    m3 = si(
+                        si(si(vm.ma, dst * META_STRIDE + 1, dn + 1 + sn), src * META_STRIDE + 7, 0),
+                        par * META_STRIDE + 1,
+                        pn - 1,
+                    );
+                    st3 = si(si(t.st, 4, gi(t.st, 4) - 1), 9, gi(t.st, 9) + 1);
+                    (t', node', done') = (t with { meta = m3, keys = k3, vals = v3, st = st3 }, par, 0);
+                }
+            }
+        }
+    }
+}.t;
+
+local rebalance_leaf(t0: Tree, leaf: int) -> Tree {
+    if leaf == gi(t0.st, 0) { t0 } else {
+        n = gi(t0.meta, leaf * META_STRIDE + 1);
+        par = gi(t0.meta, leaf * META_STRIDE + 2);
+        if n >= MIN_KEYS || par < 0 { t0 } else {
+            idx = find_child_idx(t0.meta, t0.vals, par, leaf);
+            if idx < 0 { t0 } else {
+                pn = gi(t0.meta, par * META_STRIDE + 1);
+                pkb = par * KEY_STRIDE;
+                pvb = par * VAL_STRIDE;
+                lsib = if idx > 0 { gi(t0.vals, pvb + idx - 1) } else { -1 };
+                ln = if lsib >= 0 { gi(t0.meta, lsib * META_STRIDE + 1) } else { 0 };
+                rsib = if idx < pn { gi(t0.vals, pvb + idx + 1) } else { -1 };
+                rn = if rsib >= 0 { gi(t0.meta, rsib * META_STRIDE + 1) } else { 0 };
+                if idx > 0 && ln > MIN_KEYS {
+                    t1 = leaf_decompress(leaf_decompress(t0, lsib), leaf);
+                    lkb = lsib * KEY_STRIDE;
+                    lvb = lsib * VAL_STRIDE;
+                    kb = leaf * KEY_STRIDE;
+                    vb = leaf * VAL_STRIDE;
+                    kv = loop s {
+                        initial .ka = t1.keys;
+                        initial .va = t1.vals;
+                        while s < n;
+                        i = n - s;
+                        ka' = si(ka, kb + i, gi(ka, kb + i - 1));
+                        va' = si(va, vb + i, gi(va, vb + i - 1));
+                    };
+                    new_first = gi(kv.ka, lkb + ln - 1);
+                    k2 = si(si(kv.ka, kb + 0, new_first), pkb + idx - 1, new_first);
+                    v2 = si(kv.va, vb + 0, gi(kv.va, lvb + ln - 1));
+                    m2 = si(si(t1.meta, leaf * META_STRIDE + 1, n + 1), lsib * META_STRIDE + 1, ln - 1);
+                    st2 = si(t1.st, 7, gi(t1.st, 7) + 1);
+                    t2 = t1 with { meta = m2, keys = k2, vals = v2, st = st2 };
+                    leaf_recompress(leaf_recompress(t2, lsib), leaf)
+                } else if idx < pn && rn > MIN_KEYS {
+                    t1 = leaf_decompress(leaf_decompress(t0, leaf), rsib);
+                    kb = leaf * KEY_STRIDE;
+                    vb = leaf * VAL_STRIDE;
+                    rkb = rsib * KEY_STRIDE;
+                    rvb = rsib * VAL_STRIDE;
+                    k1 = si(t1.keys, kb + n, gi(t1.keys, rkb + 0));
+                    v1 = si(t1.vals, vb + n, gi(t1.vals, rvb + 0));
+                    kv = loop i {
+                        initial .ka = k1;
+                        initial .va = v1;
+                        while i < rn - 1;
+                        ka' = si(ka, rkb + i, gi(ka, rkb + i + 1));
+                        va' = si(va, rvb + i, gi(va, rvb + i + 1));
+                    };
+                    k2 = si(kv.ka, pkb + idx, gi(kv.ka, rkb + 0));
+                    m2 = si(si(t1.meta, leaf * META_STRIDE + 1, n + 1), rsib * META_STRIDE + 1, rn - 1);
+                    st2 = si(t1.st, 7, gi(t1.st, 7) + 1);
+                    t2 = t1 with { meta = m2, keys = k2, vals = kv.va, st = st2 };
+                    leaf_recompress(leaf_recompress(t2, leaf), rsib)
+                } else {
+                    (dst, src, sep_idx) = if idx > 0 { (lsib, leaf, idx - 1) } else { (leaf, rsib, idx) };
+                    t1 = leaf_decompress(leaf_decompress(t0, dst), src);
+                    dn = gi(t1.meta, dst * META_STRIDE + 1);
+                    sn = gi(t1.meta, src * META_STRIDE + 1);
+                    dkb = dst * KEY_STRIDE;
+                    dvb = dst * VAL_STRIDE;
+                    skb = src * KEY_STRIDE;
+                    svb = src * VAL_STRIDE;
+                    kv = loop i {
+                        initial .ka = t1.keys;
+                        initial .va = t1.vals;
+                        while i < sn;
+                        ka' = si(ka, dkb + dn + i, gi(ka, skb + i));
+                        va' = si(va, dvb + dn + i, gi(va, svb + i));
+                    };
+                    src_next = gi(t1.meta, src * META_STRIDE + 3);
+                    m1 = si(
+                        si(si(t1.meta, dst * META_STRIDE + 1, dn + sn), dst * META_STRIDE + 3, src_next),
+                        src * META_STRIDE + 7,
+                        0,
+                    );
+                    m2 = if src_next >= 0 { si(m1, src_next * META_STRIDE + 4, dst) } else { m1 };
+                    k2 = loop i {
+                        initial .ka = kv.ka;
+                        while i < pn - 1 - sep_idx;
+                        p = sep_idx + i;
+                        ka' = si(ka, pkb + p, gi(ka, pkb + p + 1));
+                    }.ka;
+                    v2 = loop i {
+                        initial .va = kv.va;
+                        while i < pn - 1 - sep_idx;
+                        p = sep_idx + 1 + i;
+                        va' = si(va, pvb + p, gi(va, pvb + p + 1));
+                    }.va;
+                    m3 = si(m2, par * META_STRIDE + 1, pn - 1);
+                    st3 = si(si(t1.st, 4, gi(t1.st, 4) - 1), 8, gi(t1.st, 8) + 1);
+                    t2 = t1 with { meta = m3, keys = k2, vals = v2, st = st3 };
+                    t3 = leaf_recompress(t2, dst);
+                    rebalance_internal(t3, par)
+                }
+            }
+        }
+    }
+}
+
+local btree_delete_key(t0: Tree, key: int) -> Tree {
+    leaf = find_leaf(t0.meta, t0.keys, t0.vals, gi(t0.st, 0), key);
+    if leaf < 0 { t0 } else {
+        pos = leaf_lower_bound(t0.meta, t0.keys, leaf, key);
+        n = gi(t0.meta, leaf * META_STRIDE + 1);
+        if pos >= n || leaf_key_at(t0.meta, t0.keys, leaf, pos) != key { t0 } else {
+            t1 = leaf_decompress(t0, leaf);
+            kb = leaf * KEY_STRIDE;
+            vb = leaf * VAL_STRIDE;
+            kv = loop i {
+                initial .ka = t1.keys;
+                initial .va = t1.vals;
+                while i < n - 1 - pos;
+                p = pos + i;
+                ka' = si(ka, kb + p, gi(ka, kb + p + 1));
+                va' = si(va, vb + p, gi(va, vb + p + 1));
+            };
+            m2 = si(t1.meta, leaf * META_STRIDE + 1, n - 1);
+            st2 = si(t1.st, 17, gi(t1.st, 17) + 1);
+            t2 = t1 with { meta = m2, keys = kv.ka, vals = kv.va, st = st2 };
+            t3 = leaf_recompress(t2, leaf);
+            rebalance_leaf(t3, leaf)
+        }
+    }
+}
+
+local btree_upsert(t0: Tree, key: int, val: int, tx: int, snap_ts: int, is_del: int) -> (Tree, int) {
+    leaf = find_leaf(t0.meta, t0.keys, t0.vals, gi(t0.st, 0), key);
+    pos = leaf_lower_bound(t0.meta, t0.keys, leaf, key);
+    n = gi(t0.meta, leaf * META_STRIDE + 1);
+    vb = leaf * VAL_STRIDE;
+    if pos < n && leaf_key_at(t0.meta, t0.keys, leaf, pos) == key {
+        head = gi(t0.vals, vb + pos);
+        conflict = if head > 0 {
+            hxmin = gi(t0.ver, head * VER_STRIDE + 1);
+            if hxmin != tx && gi(t0.tx_state, hxmin) == TX_COMMITTED && gi(t0.tx_cts, hxmin) > snap_ts {
+                1
+            } else { 0 }
+        } else { 0 };
+        if conflict != 0 { (t0, 1) } else {
+            (t1, nv) = alloc_ver(t0, val, tx, head, is_del);
+            if nv <= 0 { (t1, 0) } else {
+                ver1 = if head > 0 { si(t1.ver, head * VER_STRIDE + 2, tx) } else { t1.ver };
+                vals1 = si(t1.vals, vb + pos, nv);
+                st_idx = if is_del != 0 { 13 } else { 12 };
+                st1 = si(t1.st, st_idx, gi(t1.st, st_idx) + 1);
+                (t1 with { vals = vals1, ver = ver1, st = st1 }, 0)
+            }
+        }
+    } else if is_del != 0 { (t0, 0) } else {
+        (t1, nv) = alloc_ver(t0, val, tx, 0, 0);
+        if nv <= 0 { (t1, 0) } else {
+            t2 = leaf_decompress(t1, leaf);
+            kb = leaf * KEY_STRIDE;
+            kv = loop s {
+                initial .ka = t2.keys;
+                initial .va = t2.vals;
+                while s < n - pos;
+                i = n - s;
+                ka' = si(ka, kb + i, gi(ka, kb + i - 1));
+                va' = si(va, vb + i, gi(va, vb + i - 1));
+            };
+            k3 = si(kv.ka, kb + pos, key);
+            v3 = si(kv.va, vb + pos, nv);
+            n1 = n + 1;
+            m3 = si(t2.meta, leaf * META_STRIDE + 1, n1);
+            st3 = si(t2.st, 11, gi(t2.st, 11) + 1);
+            t3 = t2 with { meta = m3, keys = k3, vals = v3, st = st3 };
+            t4 = if n1 > MAX_KEYS { split_leaf(t3, leaf) } else { leaf_recompress(t3, leaf) };
+            (t4, 0)
+        }
+    }
+}
+
+local ver_is_visible(
+    ver: [int],
+    tx_state: [int],
+    tx_cts: [int],
+    vid: int,
+    snap_ts: int,
+    self_tx: int,
+) -> bool {
+    vb = vid * VER_STRIDE;
+    xmin = gi(ver, vb + 1);
+    created = xmin == self_tx || gi(tx_state, xmin) == TX_COMMITTED && gi(tx_cts, xmin) <= snap_ts;
+    if !created { false } else {
+        xmax = gi(ver, vb + 2);
+        if xmax == 0 { true } else if xmax == self_tx { false } else if gi(tx_state, xmax) == TX_COMMITTED
+            && gi(tx_cts, xmax) <= snap_ts { false } else { true }
+    }
+}
+
+local point_lookup(t: Tree, key: int, snap_ts: int, self_tx: int) -> (Tree, int, int) {
+    leaf = find_leaf(t.meta, t.keys, t.vals, gi(t.st, 0), key);
+    pos = leaf_lower_bound(t.meta, t.keys, leaf, key);
+    n = gi(t.meta, leaf * META_STRIDE + 1);
+    if pos < n && leaf_key_at(t.meta, t.keys, leaf, pos) == key {
+        res = loop _w {
+            initial .vid = gi(t.vals, leaf * VAL_STRIDE + pos);
+            initial .steps = 0;
+            initial .found = 0;
+            initial .val = 0;
+            initial .done = 0;
+            while vid > 0 && done == 0;
+            s1 = steps + 1;
+            if ver_is_visible(t.ver, t.tx_state, t.tx_cts, vid, snap_ts, self_tx) {
+                vb = vid * VER_STRIDE;
+                if gi(t.ver, vb + 4) == 0 {
+                    (vid', steps', found', val', done') = (vid, s1, 1, gi(t.ver, vb + 0), 1);
+                } else {
+                    (vid', steps', found', val', done') = (vid, s1, 0, 0, 1);
+                }
+            } else {
+                (vid', steps', found', val', done') = (gi(t.ver, vid * VER_STRIDE + 3), s1, 0, 0, 0);
+            }
+        };
+        st1 = si(t.st, 21, gi(t.st, 21) + res.steps);
+        st2 = if res.found != 0 { si(st1, 18, gi(st1, 18) + 1) } else { si(st1, 19, gi(st1, 19) + 1) };
+        (t with { st = st2 }, res.found, res.val)
+    } else {
+        st1 = si(t.st, 19, gi(t.st, 19) + 1);
+        (t with { st = st1 }, 0, 0)
+    }
+}
+
+local range_scan(t: Tree, lo_key: int, hi_key: int, snap_ts: int, self_tx: int, h0: Hash64) -> (
+    Tree,
+    Hash64,
+) {
+    leaf0 = find_leaf(t.meta, t.keys, t.vals, gi(t.st, 0), lo_key);
+    start0 = if leaf0 >= 0 { leaf_lower_bound(t.meta, t.keys, leaf0, lo_key) } else { 0 };
+    sc = loop _lf {
+        initial .leaf = leaf0;
+        initial .start_slot = start0;
+        initial .cnt = 0;
+        initial .sum = 0;
+        initial .mn = 1000000000;
+        initial .mx = -1000000000;
+        initial .xmix = 0;
+        initial .vsteps = 0;
+        initial .psaved = 0;
+        initial .done = 0;
+        while leaf >= 0 && done == 0;
+        mb = leaf * META_STRIDE;
+        n = gi(t.meta, mb + 1);
+        pval = gi(t.meta, mb + 5);
+        plen = gi(t.meta, mb + 6);
+        kb = leaf * KEY_STRIDE;
+        vb = leaf * VAL_STRIDE;
+        lr = loop step {
+            initial .c = cnt;
+            initial .s = sum;
+            initial .lo_v = mn;
+            initial .hi_v = mx;
+            initial .xm = xmix;
+            initial .vs = vsteps;
+            initial .ld = 0;
+            while start_slot + step < n && ld == 0;
+            i = start_slot + step;
+            fk = pval + gi(t.keys, kb + i);
+            if fk > hi_key {
+                (c', s', lo_v', hi_v', xm', vs', ld') = (c, s, lo_v, hi_v, xm, vs, 1);
+            } else if fk >= lo_key {
+                vr = loop _vw {
+                    initial .vid = gi(t.vals, vb + i);
+                    initial .stps = 0;
+                    initial .hit = 0;
+                    initial .vv = 0;
+                    initial .vd = 0;
+                    while vid > 0 && vd == 0;
+                    s1 = stps + 1;
+                    if ver_is_visible(t.ver, t.tx_state, t.tx_cts, vid, snap_ts, self_tx) {
+                        verb = vid * VER_STRIDE;
+                        if gi(t.ver, verb + 4) == 0 {
+                            (vid', stps', hit', vv', vd') = (vid, s1, 1, gi(t.ver, verb + 0), 1);
+                        } else {
+                            (vid', stps', hit', vv', vd') = (vid, s1, 0, 0, 1);
+                        }
+                    } else {
+                        (vid', stps', hit', vv', vd') = (gi(t.ver, vid * VER_STRIDE + 3), s1, 0, 0, 0);
+                    }
+                };
+                if vr.hit != 0 {
+                    v = vr.vv;
+                    (c', s', lo_v', hi_v', xm', vs', ld') = (
+                        c + 1,
+                        s + v,
+                        if v < lo_v { v } else { lo_v },
+                        if v > hi_v { v } else { hi_v },
+                        bitXor(xm, bitXor(fk, v)),
+                        vs + vr.stps,
+                        0,
+                    );
+                } else {
+                    (c', s', lo_v', hi_v', xm', vs', ld') = (c, s, lo_v, hi_v, xm, vs + vr.stps, 0);
+                }
+            } else {
+                (c', s', lo_v', hi_v', xm', vs', ld') = (c, s, lo_v, hi_v, xm, vs, 0);
+            }
+        };
+        (leaf', start_slot', cnt', sum', mn', mx', xmix', vsteps', psaved', done') = (
+            gi(t.meta, mb + 3),
+            0,
+            lr.c,
+            lr.s,
+            lr.lo_v,
+            lr.hi_v,
+            lr.xm,
+            lr.vs,
+            psaved + plen,
+            lr.ld,
+        );
+    };
+    st1 = si(
+        si(
+            si(si(t.st, 20, gi(t.st, 20) + sc.cnt), 21, gi(t.st, 21) + sc.vsteps),
+            22,
+            gi(t.st, 22) + sc.psaved,
+        ),
+        23,
+        gi(t.st, 23) + sc.sum,
+    );
+    h1 = fnv64_step(h0, sc.cnt);
+    h2 = fnv64_step(h1, sc.sum);
+    h3 = fnv64_step(h2, if sc.cnt > 0 { sc.mn } else { 0 });
+    h4 = fnv64_step(h3, if sc.cnt > 0 { sc.mx } else { 0 });
+    h5 = fnv64_step(h4, sc.xmix);
+    (t with { st = st1 }, h5)
+}
+
+local vacuum_pass(t0: Tree, low_water_ts: int, max_deletes: int) -> Tree {
+    leaf0 = find_leaf(t0.meta, t0.keys, t0.vals, gi(t0.st, 0), 0);
+    vp = loop _lf {
+        initial .leaf = leaf0;
+        initial .vals = t0.vals;
+        initial .ver = t0.ver;
+        initial .dbuf = t0.del_buf;
+        initial .dcnt = 0;
+        initial .pruned = 0;
+        while leaf >= 0;
+        mb = leaf * META_STRIDE;
+        n = gi(t0.meta, mb + 1);
+        pval = gi(t0.meta, mb + 5);
+        kb = leaf * KEY_STRIDE;
+        vb = leaf * VAL_STRIDE;
+        lr = loop i {
+            initial .va = vals;
+            initial .ve = ver;
+            initial .db = dbuf;
+            initial .dc = dcnt;
+            initial .pr = pruned;
+            while i < n;
+            ab = loop _ua {
+                initial .hd = gi(va, vb + i);
+                initial .p = 0;
+                initial .stop = 0;
+                while hd > 0 && stop == 0;
+                hxmin = gi(ve, hd * VER_STRIDE + 1);
+                if gi(t0.tx_state, hxmin) == TX_ABORTED {
+                    (hd', p', stop') = (gi(ve, hd * VER_STRIDE + 3), p + 1, 0);
+                } else {
+                    (hd', p', stop') = (hd, p, 1);
+                }
+            };
+            va1 = if ab.p > 0 { si(va, vb + i, ab.hd) } else { va };
+            pr1 = pr + ab.p;
+            head = ab.hd;
+            if head <= 0 {
+                (va', ve', db', dc', pr') = (va1, ve, db, dc, pr1);
+            } else {
+                hxmin = gi(ve, head * VER_STRIDE + 1);
+                h_comm = gi(t0.tx_state, hxmin) == TX_COMMITTED && gi(t0.tx_cts, hxmin) <= low_water_ts;
+                (db1, dc1) = if h_comm && gi(ve, head * VER_STRIDE + 4) == 1 && dc < max_deletes {
+                    (si(db, dc, pval + gi(t0.keys, kb + i)), dc + 1)
+                } else { (db, dc) };
+                pw = loop _pr {
+                    initial .cur = head;
+                    initial .vea = ve;
+                    initial .pc = 0;
+                    initial .done = 0;
+                    while cur > 0 && done == 0;
+                    cxmin = gi(vea, cur * VER_STRIDE + 1);
+                    if gi(t0.tx_state, cxmin) == TX_COMMITTED && gi(t0.tx_cts, cxmin) <= low_water_ts {
+                        nxt0 = gi(vea, cur * VER_STRIDE + 3);
+                        if nxt0 > 0 {
+                            vea1 = si(vea, cur * VER_STRIDE + 3, 0);
+                            cnt_p = loop _cp {
+                                initial .nx = nxt0;
+                                initial .cc = 0;
+                                while nx > 0;
+                                (nx', cc') = (gi(vea1, nx * VER_STRIDE + 3), cc + 1);
+                            }.cc;
+                            (cur', vea', pc', done') = (cur, vea1, cnt_p, 1);
+                        } else {
+                            (cur', vea', pc', done') = (cur, vea, 0, 1);
+                        }
+                    } else {
+                        (cur', vea', pc', done') = (gi(vea, cur * VER_STRIDE + 3), vea, 0, 0);
+                    }
+                };
+                (va', ve', db', dc', pr') = (va1, pw.vea, db1, dc1, pr1 + pw.pc);
+            }
+        };
+        (leaf', vals', ver', dbuf', dcnt', pruned') = (
+            gi(t0.meta, mb + 3),
+            lr.va,
+            lr.ve,
+            lr.db,
+            lr.dc,
+            lr.pr,
+        );
+    };
+    st1 = si(t0.st, 16, gi(t0.st, 16) + vp.pruned);
+    t1 = t0 with { vals = vp.vals, ver = vp.ver, del_buf = vp.dbuf, st = st1 };
+    loop i {
+        initial .t = t1;
+        while i < vp.dcnt;
+        t' = btree_delete_key(t, gi(t.del_buf, i));
+    }.t
+}
+
+local run_round(seed0: int, h0: Hash64) -> ([int], Hash64) {
+    t_init = Tree(
+        meta: zeros_i(MAX_NODES * META_STRIDE),
+        keys: zeros_i(MAX_NODES * KEY_STRIDE),
+        vals: zeros_i(MAX_NODES * VAL_STRIDE),
+        ver: zeros_i(MAX_VERS * VER_STRIDE),
+        tx_state: zeros_i(MAX_TXNS),
+        tx_cts: zeros_i(MAX_TXNS),
+        st: zeros_i(ST_LEN),
+        del_buf: zeros_i(1024),
+    );
+    (t_r, root) = alloc_node(t_init, 1);
+    t_base = t_r with { st = si(t_r.st, 0, root) };
+
+    p1 = loop tx_i {
+        initial .t = t_base;
+        initial .r = seed0;
+        while tx_i < 32;
+        tx = tx_i + 1;
+        snap = gi(t.st, 3);
+        ins = loop j {
+            initial .ti = t;
+            initial .ri = r;
+            while j < 100;
+            r1 = lcg_next(ri);
+            ten = bitAnd(shr(r1, 8), 3);
+            tbl = bitAnd(shr(r1, 10), 7);
+            shd = bitAnd(shr(r1, 13), 3);
+            row = bitAnd(shr(r1, 15), 63);
+            r2 = lcg_next(r1);
+            val = 100 + shr(r2, 8) mod 9000;
+            key = make_key(ten, tbl, shd, row);
+            (ti1, _c) = btree_upsert(ti, key, val, tx, snap, 0);
+            (ti', ri') = (ti1, r2);
+        };
+        nts = gi(ins.ti.st, 3) + 1;
+        st1 = si(si(ins.ti.st, 3, nts), 14, gi(ins.ti.st, 14) + 1);
+        txs1 = si(ins.ti.tx_state, tx, TX_COMMITTED);
+        txc1 = si(ins.ti.tx_cts, tx, nts);
+        (t', r') = (ins.ti with { tx_state = txs1, tx_cts = txc1, st = st1 }, ins.ri);
+    };
+    snap_load = gi(p1.t.st, 3);
+
+    p2 = loop w {
+        initial .t = p1.t;
+        initial .r = p1.r;
+        initial .h = h0;
+        initial .snap_mid = snap_load;
+        while w < 2400;
+        tx = 33 + w;
+        cur_ts = gi(t.st, 3);
+        snap = if bitAnd(w, 3) == 0 && cur_ts > 16 { cur_ts - 16 } else { cur_ts };
+        ops = loop op {
+            initial .to = t;
+            initial .ro = r;
+            initial .ho = h;
+            initial .ab = 0;
+            while op < 3 && ab == 0;
+            r1 = lcg_next(ro);
+            kind = shr(r1, 8) mod 100;
+            ten = bitAnd(shr(r1, 15), 3);
+            tbl = bitAnd(shr(r1, 17), 7);
+            shd = bitAnd(shr(r1, 20), 3);
+            r2 = lcg_next(r1);
+            row = bitAnd(shr(r2, 8), 63);
+            key = make_key(ten, tbl, shd, row);
+            if kind < 24 {
+                val = 200 + shr(r2, 16) mod 8500;
+                (t1, conf) = btree_upsert(to, key, val, tx, snap, 0);
+                (to', ro', ho', ab') = (t1, r2, ho, conf);
+            } else if kind < 50 {
+                hkey = make_key(ten, tbl, shd, bitAnd(row, 31));
+                val = 500 + shr(r2, 16) mod 7500;
+                (t1, conf) = btree_upsert(to, hkey, val, tx, snap, 0);
+                (to', ro', ho', ab') = (t1, r2, ho, conf);
+            } else if kind < 78 {
+                dkey = make_key(ten, tbl, shd, bitAnd(row, 63));
+                (t1, conf) = btree_upsert(to, dkey, 0, tx, snap, 1);
+                (to', ro', ho', ab') = (t1, r2, ho, conf);
+            } else if kind < 92 {
+                (t1, found, pv) = point_lookup(to, key, snap, tx);
+                if found != 0 {
+                    st1 = si(t1.st, 23, gi(t1.st, 23) + pv);
+                    (to', ro', ho', ab') = (t1 with { st = st1 }, r2, fnv64_step(ho, pv), 0);
+                } else {
+                    (to', ro', ho', ab') = (t1, r2, ho, 0);
+                }
+            } else {
+                rlo = bitAnd(row, 31);
+                lo = make_key(ten, tbl, shd, rlo);
+                hi = make_key(ten, tbl, shd, rlo + 32);
+                (t1, h1) = range_scan(to, lo, hi, snap, tx, ho);
+                (to', ro', ho', ab') = (t1, r2, h1, 0);
+            }
+        };
+        t_tx = if ops.ab != 0 {
+            txs1 = si(ops.to.tx_state, tx, TX_ABORTED);
+            st1 = si(ops.to.st, 15, gi(ops.to.st, 15) + 1);
+            ops.to with { tx_state = txs1, st = st1 }
+        } else {
+            nts = gi(ops.to.st, 3) + 1;
+            txs1 = si(ops.to.tx_state, tx, TX_COMMITTED);
+            txc1 = si(ops.to.tx_cts, tx, nts);
+            st1 = si(si(ops.to.st, 3, nts), 14, gi(ops.to.st, 14) + 1);
+            ops.to with { tx_state = txs1, tx_cts = txc1, st = st1 }
+        };
+        if w == 600 {
+            (t', r', h', snap_mid') = (vacuum_pass(t_tx, snap_load, 400), ops.ro, ops.ho, snap_mid);
+        } else if w == 1200 {
+            sm1 = gi(t_tx.st, 3);
+            (t1, h1) = range_scan(t_tx, make_key(0, 0, 0, 0), make_key(3, 7, 3, 63), snap_load, 0, ops.ho);
+            (t', r', h', snap_mid') = (t1, ops.ro, h1, sm1);
+        } else if w == 1800 {
+            lw = if snap_mid > 10 { snap_mid - 10 } else { 0 };
+            (t', r', h', snap_mid') = (vacuum_pass(t_tx, lw, 500), ops.ro, ops.ho, snap_mid);
+        } else {
+            (t', r', h', snap_mid') = (t_tx, ops.ro, ops.ho, snap_mid);
+        }
+    };
+
+    snap_late = gi(p2.t.st, 3);
+    p3 = loop s {
+        initial .t = p2.t;
+        initial .h = p2.h;
+        while s < 64;
+        ten = bitAnd(s, 3);
+        tbl = bitAnd(shr(s, 2), 7);
+        lo = make_key(ten, tbl, 0, 0);
+        hi = make_key(ten, tbl, 3, 63);
+        (t1, h1) = range_scan(t, lo, hi, p2.snap_mid, 0, h);
+        (t2, h2) = range_scan(t1, lo, hi, snap_late, 0, h1);
+        (t', h') = (t2, h2);
+    };
+
+    k_all_lo = make_key(0, 0, 0, 0);
+    k_all_hi = make_key(3, 7, 3, 63);
+    (t4, h4) = range_scan(p3.t, k_all_lo, k_all_hi, snap_late, 0, p3.h);
+    t5 = vacuum_pass(t4, snap_late, 1024);
+    (t6, h6) = range_scan(t5, k_all_lo, k_all_hi, snap_late, 0, h4);
+
+    hf = loop i {
+        initial .h = h6;
+        while i < ST_LEN;
+        h' = fnv64_step(h, gi(t6.st, i));
+    }.h;
+    (t6.st, hf)
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+/// CLI entrypoint for the B+Tree insert/split/rebalance + MVCC snapshot range scan
+/// + key prefix compression benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    rounds = 4 * scale;
+    agg = loop r {
+        initial .tot = zeros_i(ST_LEN);
+        initial .h = Hash64();
+        while r < rounds;
+        seed0 = bitAnd(135792468 + r * 2654435761, 2147483647);
+        (st_r, h1) = run_round(seed0, h);
+        tot' = for i in 0..<ST_LEN { gi(tot, i) + gi(st_r, i) };
+        h' = h1;
+    };
+    t = agg.tot;
+    m.stdout <- "db_bptree_mvcc_range_scan scale=${scale} rounds=${rounds} order=${MAX_KEYS}"
+        ++ " txns=${rounds * 2432}\n"
+        ++ "tree nodes=${gi(t, 1)} live=${gi(t, 4)} lsplits=${gi(t, 5)} isplits=${gi(t, 6)}"
+        ++ " borrows=${gi(t, 7)} merges=${gi(t, 8)} irebal=${gi(t, 9)} rcoll=${gi(t, 10)}\n"
+        ++ "mvcc vers=${gi(t, 2)} ins=${gi(t, 11)} upd=${gi(t, 12)} tomb=${gi(t, 13)}"
+        ++ " commits=${gi(t, 14)} aborts=${gi(t, 15)} pruned=${gi(t, 16)} pdel=${gi(t, 17)}\n"
+        ++ "scan pt_hits=${gi(t, 18)} pt_miss=${gi(t, 19)} range_rows=${gi(t, 20)}"
+        ++ " ver_steps=${gi(t, 21)} pfx_saved=${gi(t, 22)} agg_sum=${gi(t, 23)}"
+        ++ " fnv64=${fnv64_hex(agg.h)}\n";
+    0
+}
