@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
+COMPILER="${ZEDC_BIN:-}"
 WASMTIME_BIN="${WASMTIME_BIN:-/home/luke/.cargo/bin/wasmtime}"
 WASM_VALIDATE_BIN="${WASM_VALIDATE_BIN:-/usr/bin/wasm-validate}"
 TEST_ZED="$REPO_ROOT/zed/tests/cross_target_parity/wasm_wasi_e2e_parity_rtg_tests.zed"
@@ -19,20 +19,52 @@ die() {
   exit 1
 }
 
+usage() {
+  cat <<'USAGE'
+Usage: scripts/run_wasm_wasi_parity.sh --compiler <PATH> [OPTIONS]
+
+Options:
+  --compiler <PATH>       Pure-Zed compiler binary (required unless ZEDC_BIN is set)
+  --wasmtime <PATH>       Path to wasmtime binary
+  --wasm-validate <PATH>  Path to wasm-validate binary
+  -h, --help              Show this help message
+USAGE
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --compiler) COMPILER="$2"; shift 2 ;;
-    --wasmtime) WASMTIME_BIN="$2"; shift 2 ;;
-    --wasm-validate) WASM_VALIDATE_BIN="$2"; shift 2 ;;
+    --compiler)
+      [ $# -ge 2 ] || die "--compiler requires a path"
+      COMPILER="$2"
+      shift 2
+      ;;
+    --wasmtime)
+      [ $# -ge 2 ] || die "--wasmtime requires a path"
+      WASMTIME_BIN="$2"
+      shift 2
+      ;;
+    --wasm-validate)
+      [ $# -ge 2 ] || die "--wasm-validate requires a path"
+      WASM_VALIDATE_BIN="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
     *) die "unknown option: $1" ;;
   esac
 done
 
+[ -n "$COMPILER" ] || die "compiler required: pass --compiler <path> or set ZEDC_BIN=<path>"
 [ -x "$COMPILER" ] || die "compiler not found or not executable: $COMPILER"
 [ -x "$WASMTIME_BIN" ] || die "wasmtime not found or not executable: $WASMTIME_BIN"
 [ -x "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found or not executable: $WASM_VALIDATE_BIN"
 [ -f "$TEST_ZED" ] || die "parity suite not found: $TEST_ZED"
 [ -f "$RT_SHIM_C" ] || die "runtime shim not found: $RT_SHIM_C"
+
+COMPILER_VERSION="$("$COMPILER" version 2>/dev/null | head -n 1 || "$COMPILER" --version 2>/dev/null | head -n 1 || echo "unknown")"
+echo "Compiler: $COMPILER ($COMPILER_VERSION)"
 
 CC_BIN=""
 for cand in gcc clang cc; do
@@ -205,4 +237,4 @@ ct_val="$("$WASMTIME_BIN" --invoke ct_pick "$TMP_DIR/demo_4.wasm" 1 42 99 2>/dev
 f64_val="$("$WASMTIME_BIN" --invoke hypot_trunc "$TMP_DIR/demo_5.wasm" 3.0 4.0 2>/dev/null | tr -d '\r\n')"
 [ "$f64_val" = "5" ] || die "demo_5 hypot_trunc(3.0,4.0) expected 5, got '$f64_val'"
 
-echo "WASM32_WASI_PARITY_PASS: cases=${CASE_COUNT} demos=6 wasm-validate=ALL_OK wasmtime=ALL_MATCH"
+echo "WASM32_WASI_PARITY_PASS: compiler=\"${COMPILER_VERSION}\" cases=${CASE_COUNT} demos=6 wasm-validate=ALL_OK wasmtime=ALL_MATCH"

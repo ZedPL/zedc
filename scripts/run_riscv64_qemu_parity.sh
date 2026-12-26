@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-COMPILER=""
+COMPILER="${ZEDC_BIN:-}"
 STAGE1_BIN=""
 FIXTURES_DIR="zed/tests/riscv64_qemu_parity"
 REQUIRE_QEMU=0
@@ -21,12 +21,12 @@ MIN_FIXTURES=15
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/run_riscv64_qemu_parity.sh [OPTIONS]
+Usage: scripts/run_riscv64_qemu_parity.sh --compiler <PATH> [OPTIONS]
 
 Options:
   --compiler <PATH>      Compiler binary (uses directly if it supports emit-riscv64, else builds
-                         current-tree stage1 from main.zed; defaults to /tmp/stage2_latest,
-                         dist/bootstrap/zedc, or zedc in PATH)
+                         current-tree stage1 from main.zed; required unless --stage1 or ZEDC_BIN
+                         is provided)
   --stage1 <PATH>        Pre-built current-tree stage1 binary supporting emit-riscv64
   --build-stage1         Always rebuild current-tree stage1 from zed/selfhost/stage1_driver/main.zed
   --fixtures-dir <DIR>   Directory containing p[0-9][0-9]_*.zed fixtures
@@ -86,20 +86,11 @@ rm -rf --one-file-system --preserve-root=all dist/r3_emit_riscv64_parity
 mkdir -p dist/r3_emit_riscv64_parity
 
 resolve_compiler() {
-  if [ -n "$COMPILER" ]; then
-    [ -x "$COMPILER" ] || { echo "ERROR: compiler not executable: $COMPILER" >&2; exit 1; }
-    return 0
-  fi
-  if [ -x /tmp/stage2_latest ]; then
-    COMPILER="/tmp/stage2_latest"
-  elif [ -x dist/bootstrap/zedc ]; then
-    COMPILER="dist/bootstrap/zedc"
-  elif command -v zedc >/dev/null 2>&1; then
-    COMPILER="$(command -v zedc)"
-  else
-    echo "ERROR: no bootstrap compiler found; pass --compiler <path>" >&2
+  if [ -z "$COMPILER" ]; then
+    echo "ERROR: compiler required: pass --compiler <path> (or --stage1 <path> or set ZEDC_BIN=<path>)" >&2
     exit 1
   fi
+  [ -x "$COMPILER" ] || { echo "ERROR: compiler not executable: $COMPILER" >&2; exit 1; }
 }
 
 RV64_CC_CMD=()
@@ -245,6 +236,9 @@ else
   fi
 fi
 
+STAGE1_VERSION="$("$STAGE1_EXE" version 2>/dev/null | head -n 1 || "$STAGE1_EXE" --version 2>/dev/null | head -n 1 || echo "unknown")"
+echo "==> Compiler: ${STAGE1_EXE} (${STAGE1_VERSION})"
+
 mapfile -t FIXTURES < <(find "$FIXTURES_DIR" -maxdepth 1 -type f -name 'p[0-9][0-9]_*.zed' | LC_ALL=C sort)
 if [ "${#FIXTURES[@]}" -lt "$MIN_FIXTURES" ]; then
   echo "ERROR: expected at least ${MIN_FIXTURES} fixtures in ${FIXTURES_DIR}, found ${#FIXTURES[@]}" >&2
@@ -331,9 +325,9 @@ for src in "${FIXTURES[@]}"; do
 done
 
 if [ "$HAVE_RV64_CC" -eq 1 ] && [ "$HAVE_QEMU" -eq 1 ]; then
-  echo "==> R3 stage1 emit-riscv64 QEMU vs x86-64 parity passed (${passed}/${#FIXTURES[@]} cases, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1)"
+  echo "==> R3 stage1 emit-riscv64 QEMU vs x86-64 parity passed (${passed}/${#FIXTURES[@]} cases, compiler=\"${STAGE1_VERSION}\", ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1)"
 elif [ "$HAVE_RV64_CC" -eq 1 ]; then
-  echo "==> R3 stage1 x86-64 strict run + emit-riscv64 ELF64 object + RV64 cross-link passed (${passed}/${#FIXTURES[@]} cases; qemu-riscv64 not installed locally)"
+  echo "==> R3 stage1 x86-64 strict run + emit-riscv64 ELF64 object + RV64 cross-link passed (${passed}/${#FIXTURES[@]} cases, compiler=\"${STAGE1_VERSION}\"; qemu-riscv64 not installed locally)"
 else
-  echo "==> R3 stage1 x86-64 strict run + emit-riscv64 ELF64 object check passed (${passed}/${#FIXTURES[@]} cases; rv64 cross-cc/qemu-riscv64 not installed locally)"
+  echo "==> R3 stage1 x86-64 strict run + emit-riscv64 ELF64 object check passed (${passed}/${#FIXTURES[@]} cases, compiler=\"${STAGE1_VERSION}\"; rv64 cross-cc/qemu-riscv64 not installed locally)"
 fi
