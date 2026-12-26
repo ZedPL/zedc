@@ -1,0 +1,338 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 Kintex-7 AXI4 Scatter-Gather DMA descriptor ring engine: circular
+//! 64-byte descriptor ring init/enqueue/execute/reap lifecycle, SOF/EOF packet framing, AXI4 burst alignment
+//! & 4KB boundary splitting, and IOC/delay interrupt coalescing (`zed/lib/fpga/kintex7_axi_dma_ring.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_axi_dma_ring_helpers.{
+    K7AxiBurst,
+    K7AxiResp,
+    K7BurstMode,
+    K7BurstPlan,
+    K7DmaConfig,
+    K7DmaDir,
+    K7DmaErr,
+    K7DmaRing,
+    K7IrqCause,
+    K7IrqState,
+    K7ReapOut,
+    K7ResourceEst,
+    K7SgDesc,
+    K7StepOut,
+    k7_dma_min2,
+    k7_dma_plan_bursts,
+    k7_dma_validate_config,
+};
+
+local K7_DESC_ALIGN = 64;
+
+local K7_IRQ_DELAY_PRESCALE = 125;
+
+local empty_desc(next_addr: int) -> K7SgDesc = K7SgDesc(
+    next_desc_addr: next_addr,
+    buf_addr: 0,
+    len_bytes: 0,
+    sof: false,
+    eof: false,
+    burst_mode: #incr,
+    completed: false,
+    actual_bytes: 0,
+    err_int: false,
+    err_slv: false,
+    err_dec: false,
+    app0: 0,
+);
+
+local init_irq_state() -> K7IrqState = K7IrqState(
+    pending_ioc_count: 0,
+    delay_cycles_elapsed: 0,
+    irq_asserted: false,
+    cause: #none,
+    total_irqs_fired: 0,
+    total_ioc_irqs: 0,
+    total_delay_irqs: 0,
+    total_err_irqs: 0,
+);
+
+/// Initializes a circular 64-byte-aligned scatter-gather descriptor ring for [cfg].
+k7_dma_ring_init(cfg: K7DmaConfig) -> K7DmaRing | K7DmaErr {
+    match k7_dma_validate_config(cfg) {
+        (e is K7DmaErr) -> e,
+        _ -> {
+            slots = loop i {
+                initial .xs: [K7SgDesc] = [];
+                while i < cfg.ring_depth;
+                nxt_idx = (i + 1) mod cfg.ring_depth;
+                nxt_addr = cfg.ring_base_addr + nxt_idx * K7_DESC_ALIGN;
+                xs' = xs.push(empty_desc(nxt_addr));
+            }.xs;
+            occ = loop i {
+                initial .bs: [bool] = [];
+                while i < cfg.ring_depth;
+                bs' = bs.push(false);
+            }.bs;
+            K7DmaRing(
+                cfg:,
+                slots:,
+                occupied: occ,
+                head: 0,
+                fetch_ptr: 0,
+                tail: 0,
+                queued: 0,
+                completed_unreaped: 0,
+                in_packet: false,
+                halted: false,
+                total_bytes_xfer: 0,
+                total_beats_xfer: 0,
+                total_packets: 0,
+                irq: init_irq_state(),
+            )
+        },
+    }
+}
+
+/// Enqueues a new scatter-gather descriptor at [ring.tail], enforcing SOF/EOF framing & burst legality.
+k7_dma_ring_enqueue(
+    ring: K7DmaRing,
+    buf_addr: int,
+    len_bytes: int,
+    sof: bool,
+    eof: bool,
+    mode: K7BurstMode,
+    app0: int,
+) -> K7DmaRing | K7DmaErr {
+    if ring.halted { #ringHalted } else if ring.occupied[ring.tail] { #ringFull } else if !ring.in_packet
+        && !sof { #badFraming } else if ring.in_packet && sof { #badFraming } else {
+        match k7_dma_plan_bursts(ring.cfg, buf_addr, len_bytes, mode) {
+            (e is K7DmaErr) -> e,
+            _ -> {
+                old = ring.slots[ring.tail];
+                nd = K7SgDesc(
+                    next_desc_addr: old.next_desc_addr,
+                    buf_addr:,
+                    len_bytes:,
+                    sof:,
+                    eof:,
+                    burst_mode: mode,
+                    completed: false,
+                    actual_bytes: 0,
+                    err_int: false,
+                    err_slv: false,
+                    err_dec: false,
+                    app0:,
+                );
+                K7DmaRing(
+                    cfg: ring.cfg,
+                    slots: ring.slots.set(ring.tail, nd),
+                    occupied: ring.occupied.set(ring.tail, true),
+                    head: ring.head,
+                    fetch_ptr: ring.fetch_ptr,
+                    tail: (ring.tail + 1) mod ring.cfg.ring_depth,
+                    queued: ring.queued + 1,
+                    completed_unreaped: ring.completed_unreaped,
+                    in_packet: !eof,
+                    halted: ring.halted,
+                    total_bytes_xfer: ring.total_bytes_xfer,
+                    total_beats_xfer: ring.total_beats_xfer,
+                    total_packets: ring.total_packets,
+                    irq: ring.irq,
+                )
+            },
+        }
+    }
+}
+
+local eval_coalesce_irq(cfg: K7DmaConfig, prev: K7IrqState, step_cycles: int, is_err: bool) -> K7IrqState {
+    if is_err {
+        K7IrqState(
+            pending_ioc_count: prev.pending_ioc_count,
+            delay_cycles_elapsed: prev.delay_cycles_elapsed,
+            irq_asserted: true,
+            cause: #error,
+            total_irqs_fired: prev.total_irqs_fired + 1,
+            total_ioc_irqs: prev.total_ioc_irqs,
+            total_delay_irqs: prev.total_delay_irqs,
+            total_err_irqs: prev.total_err_irqs + 1,
+        )
+    } else {
+        cnt = prev.pending_ioc_count + 1;
+        cyc = prev.delay_cycles_elapsed + if step_cycles > 0 { step_cycles } else { 0 };
+        ioc_hit = cnt >= cfg.irq_threshold;
+        delay_limit = cfg.irq_delay_ticks * K7_IRQ_DELAY_PRESCALE;
+        delay_hit = cfg.irq_delay_ticks > 0 && cyc >= delay_limit;
+        cause: K7IrqCause = if ioc_hit && delay_hit { #iocAndDelay } else if ioc_hit {
+            #ioc
+        } else if delay_hit { #delay } else { prev.cause };
+        newly_fired = !prev.irq_asserted && (ioc_hit || delay_hit);
+        K7IrqState(
+            pending_ioc_count: cnt,
+            delay_cycles_elapsed: cyc,
+            irq_asserted: prev.irq_asserted || ioc_hit || delay_hit,
+            cause:,
+            total_irqs_fired: prev.total_irqs_fired + if newly_fired { 1 } else { 0 },
+            total_ioc_irqs: prev.total_ioc_irqs + if newly_fired && ioc_hit { 1 } else { 0 },
+            total_delay_irqs: prev.total_delay_irqs
+                + if newly_fired && delay_hit && !ioc_hit { 1 } else { 0 },
+            total_err_irqs: prev.total_err_irqs,
+        )
+    }
+}
+
+/// Executes the next queued descriptor at [ring.fetch_ptr], updating status & interrupt coalescing.
+k7_dma_ring_step(ring: K7DmaRing, resp: K7AxiResp, step_cycles: int) -> K7StepOut | K7DmaErr {
+    if ring.halted { #ringHalted } else if ring.queued <= 0 { #ringEmpty } else {
+        idx = ring.fetch_ptr;
+        d = ring.slots[idx];
+        match k7_dma_plan_bursts(ring.cfg, d.buf_addr, d.len_bytes, d.burst_mode) {
+            (e is K7DmaErr) -> e,
+            (plan is K7BurstPlan) -> {
+                is_slv = match resp { #slverr -> true, _ -> false };
+                is_dec = match resp { #decerr -> true, _ -> false };
+                is_err = is_slv || is_dec;
+                done_d = K7SgDesc(
+                    next_desc_addr: d.next_desc_addr,
+                    buf_addr: d.buf_addr,
+                    len_bytes: d.len_bytes,
+                    sof: d.sof,
+                    eof: d.eof,
+                    burst_mode: d.burst_mode,
+                    completed: true,
+                    actual_bytes: if is_err { 0 } else { d.len_bytes },
+                    err_int: false,
+                    err_slv: is_slv,
+                    err_dec: is_dec,
+                    app0: d.app0,
+                );
+                nirq = eval_coalesce_irq(ring.cfg, ring.irq, step_cycles, is_err);
+                nring = K7DmaRing(
+                    cfg: ring.cfg,
+                    slots: ring.slots.set(idx, done_d),
+                    occupied: ring.occupied,
+                    head: ring.head,
+                    fetch_ptr: (idx + 1) mod ring.cfg.ring_depth,
+                    tail: ring.tail,
+                    queued: ring.queued - 1,
+                    completed_unreaped: ring.completed_unreaped + 1,
+                    in_packet: ring.in_packet,
+                    halted: is_err,
+                    total_bytes_xfer: ring.total_bytes_xfer + if is_err { 0 } else { d.len_bytes },
+                    total_beats_xfer: ring.total_beats_xfer + if is_err { 0 } else { plan.total_beats },
+                    total_packets: ring.total_packets + if !is_err && d.eof { 1 } else { 0 },
+                    irq: nirq,
+                );
+                K7StepOut(
+                    ring: nring,
+                    desc_idx: idx,
+                    plan:,
+                    irq_fired: nirq.irq_asserted,
+                    irq_cause: nirq.cause,
+                )
+            },
+        }
+    }
+}
+
+/// Advances the interrupt coalescing delay timer by [idle_cycles] while completions are pending.
+k7_dma_ring_tick_irq(ring: K7DmaRing, idle_cycles: int) -> K7DmaRing {
+    if idle_cycles <= 0
+        || ring.irq.pending_ioc_count <= 0
+        || ring.irq.irq_asserted
+        || ring.cfg.irq_delay_ticks <= 0 { ring } else {
+        cyc = ring.irq.delay_cycles_elapsed + idle_cycles;
+        delay_limit = ring.cfg.irq_delay_ticks * K7_IRQ_DELAY_PRESCALE;
+        fired = cyc >= delay_limit;
+        nirq = K7IrqState(
+            pending_ioc_count: ring.irq.pending_ioc_count,
+            delay_cycles_elapsed: cyc,
+            irq_asserted: fired,
+            cause: if fired { #delay } else { #none },
+            total_irqs_fired: ring.irq.total_irqs_fired + if fired { 1 } else { 0 },
+            total_ioc_irqs: ring.irq.total_ioc_irqs,
+            total_delay_irqs: ring.irq.total_delay_irqs + if fired { 1 } else { 0 },
+            total_err_irqs: ring.irq.total_err_irqs,
+        );
+        K7DmaRing(
+            cfg: ring.cfg,
+            slots: ring.slots,
+            occupied: ring.occupied,
+            head: ring.head,
+            fetch_ptr: ring.fetch_ptr,
+            tail: ring.tail,
+            queued: ring.queued,
+            completed_unreaped: ring.completed_unreaped,
+            in_packet: ring.in_packet,
+            halted: ring.halted,
+            total_bytes_xfer: ring.total_bytes_xfer,
+            total_beats_xfer: ring.total_beats_xfer,
+            total_packets: ring.total_packets,
+            irq: nirq,
+        )
+    }
+}
+
+/// Acknowledges and clears the active coalesced interrupt (W1C behavior on DMASR).
+k7_dma_ring_ack_irq(ring: K7DmaRing) -> K7DmaRing {
+    nirq = K7IrqState(
+        pending_ioc_count: 0,
+        delay_cycles_elapsed: 0,
+        irq_asserted: false,
+        cause: #none,
+        total_irqs_fired: ring.irq.total_irqs_fired,
+        total_ioc_irqs: ring.irq.total_ioc_irqs,
+        total_delay_irqs: ring.irq.total_delay_irqs,
+        total_err_irqs: ring.irq.total_err_irqs,
+    );
+    K7DmaRing(
+        cfg: ring.cfg,
+        slots: ring.slots,
+        occupied: ring.occupied,
+        head: ring.head,
+        fetch_ptr: ring.fetch_ptr,
+        tail: ring.tail,
+        queued: ring.queued,
+        completed_unreaped: ring.completed_unreaped,
+        in_packet: ring.in_packet,
+        halted: ring.halted,
+        total_bytes_xfer: ring.total_bytes_xfer,
+        total_beats_xfer: ring.total_beats_xfer,
+        total_packets: ring.total_packets,
+        irq: nirq,
+    )
+}
+
+/// Reaps up to [max_reap] completed descriptors from [ring.head], freeing slots for reuse.
+k7_dma_ring_reap(ring: K7DmaRing, max_reap: int) -> K7ReapOut | K7DmaErr {
+    if max_reap < 1 { #invalidLength } else if ring.completed_unreaped <= 0 { #descNotComplete } else {
+        target = k7_dma_min2(max_reap, ring.completed_unreaped);
+        fin = loop i {
+            initial .h = ring.head;
+            initial .occ = ring.occupied;
+            initial .bytes = 0;
+            while i < target;
+            d = ring.slots[h];
+            occ' = occ.set(h, false);
+            bytes' = bytes + d.actual_bytes;
+            h' = (h + 1) mod ring.cfg.ring_depth;
+        };
+        nring = K7DmaRing(
+            cfg: ring.cfg,
+            slots: ring.slots,
+            occupied: fin.occ,
+            head: fin.h,
+            fetch_ptr: ring.fetch_ptr,
+            tail: ring.tail,
+            queued: ring.queued,
+            completed_unreaped: ring.completed_unreaped - target,
+            in_packet: ring.in_packet,
+            halted: ring.halted,
+            total_bytes_xfer: ring.total_bytes_xfer,
+            total_beats_xfer: ring.total_beats_xfer,
+            total_packets: ring.total_packets,
+            irq: ring.irq,
+        );
+        K7ReapOut(ring: nring, reaped_count: target, reaped_bytes: fin.bytes)
+    }
+}
+
+/// Returns the number of free descriptor slots currently available in [ring].
+k7_dma_ring_free_slots(ring: K7DmaRing) -> int = ring.cfg.ring_depth - ring.queued - ring.completed_unreaped;
