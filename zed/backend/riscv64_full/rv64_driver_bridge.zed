@@ -1,0 +1,325 @@
+//! Unified RV64GC/Zba/Zbb/RVV driver bridge connecting `stage1_driver.riscv64_elf64_emit` (`UnitImage`) with
+//! `zed/backend/riscv64_full/` ABI validation (`lp64d_abi`), `v11` loop/bitmanip optimization
+//! (`rv64_v11_zba_zbb_loop_opt`), Zba scaled-index folding (`rv64_zba_rvv_f64_vec`), and verified ELF64
+//! `EM_RISCV` (`243`) object emission (`elf64_rv64`) (`PortCaps = []`).
+//!
+//! Closes CLAUDE_AUDIT `B21` (bridging `riscv64_full` into the unified target emitter interface) and `T6`
+//! (wiring `rv64_v11_zba_zbb_loop_opt` into the production RV64 pipeline with strict `@cryptosafe` gating).
+
+PortCaps = [];
+
+import codegen.s1_core.str_util.{fmt_int};
+import ir.{IrFunc};
+import lower.{UnitImage};
+import riscv64_full.elf64_rv64.{
+    Elf64Rv64Input,
+    Rv64ComposedText,
+    elf64_rv64_emit_object,
+    mk_rv64_elf_input,
+    rv64_compose_units,
+    verify_rv64_elf64_obj,
+};
+import riscv64_full.elf64_rv64_relocs.{Rv64Reloc, Rv64UnitImage, gi};
+import riscv64_full.isa_tiers.{elf_e_flags_for_mask, tier_rv64gc, tier_rv64gc_zba_zbb, tier_rv64gcv};
+import riscv64_full.lp64d_abi.{Lp64dPlan, rv64_plan_lp64d_params, rv64_validate_ir};
+import riscv64_full.rv64_v11_zba_zbb_loop_opt.{
+    Rv64V11OptStats,
+    Rv64V11UnitResult,
+    rv64_v11_opt_stats_zero,
+    rv64_v11_zba_zbb_opt_unit,
+};
+import riscv64_full.rv64_zba_rvv_f64_vec.{Rv64ZbaFoldStats, Rv64ZbaUnitFoldRes, rv64_zba_fold_unit};
+import stage1_driver.riscv64_elf64_emit.{compile_ir_func_riscv64};
+
+/// Forbidden RISC-V linker relaxation relocation (`R_RISCV_RELAX = 51`).
+local RV64_RELOC_RELAX_FORBIDDEN = 51;
+
+/// `R_RISCV_PCREL_HI20 (23)` relocation code.
+local RV64_RELOC_PCREL_HI20 = 23;
+
+/// `R_RISCV_PCREL_LO12_I (24)` relocation code.
+local RV64_RELOC_PCREL_LO12_I = 24;
+
+/// `R_RISCV_PCREL_LO12_S (25)` relocation code.
+local RV64_RELOC_PCREL_LO12_S = 25;
+
+/// ELF64 LP64D `e_flags` without RVC (`0x4`).
+local RV64_EF_LP64D = 4;
+
+/// ELF64 LP64D `e_flags` with RVC (`0x5`).
+local RV64_EF_LP64D_RVC = 5;
+
+/// Sentinel `auipc_off` for relocations not paired with an `auipc` site.
+local RV64_AUIPC_NONE = -1;
+
+/// Configuration governing which `riscv64_full` passes execute on top of `stage1_driver` lowering.
+struct Rv64DriverBridgeConfig {
+    feat_mask: int,
+    enable_v11_loop_opt: bool,
+    enable_zba_fold: bool,
+    verify_lp64d: bool,
+}
+
+/// Complete output of `rv64_compile_ir_bridged`, preserving both driver `UnitImage` and `Rv64UnitImage`.
+struct Rv64DriverBridgeResult {
+    unit: UnitImage,
+    full_unit: Rv64UnitImage,
+    v11_stats: Rv64V11OptStats,
+    zba_stats: Rv64ZbaFoldStats,
+    e_flags: int,
+    param_count: int,
+    gpr_args: int,
+    fpr_args: int,
+    stack_args: int,
+}
+
+/// Returns zero-initialized [Rv64ZbaFoldStats].
+local zba_stats_zero(skipped_cs: bool) -> Rv64ZbaFoldStats = Rv64ZbaFoldStats(
+    sh1add_folded: 0,
+    sh2add_folded: 0,
+    sh3add_folded: 0,
+    total_folded: 0,
+    branches_remapped: 0,
+    relocs_remapped: 0,
+    saved_words: 0,
+    skipped_cryptosafe: skipped_cs,
+    reverted_invalid: false,
+);
+
+/// Returns the canonical backend identifier shared with `zedc_full.target_types`.
+rv64_bridge_backend_id() -> Utf8String = "zed/backend/riscv64_full";
+
+/// Returns the ordered canonical pipeline stages wired through `rv64_driver_bridge`.
+rv64_bridge_pipeline_stages() -> [Utf8String] = [
+    "lp64d_abi",
+    "stage1_driver.riscv64_elf64_emit",
+    "rv64_v11_zba_zbb_loop_opt",
+    "rv64_zba_rvv_f64_vec",
+    "elf64_rv64",
+];
+
+/// Baseline RV64GC config with LP64D verification and `v11`/Zba passes (no-op without Zba/Zbb).
+rv64_driver_config_rv64gc() -> Rv64DriverBridgeConfig = Rv64DriverBridgeConfig(
+    feat_mask: tier_rv64gc(),
+    enable_v11_loop_opt: true,
+    enable_zba_fold: true,
+    verify_lp64d: true,
+);
+
+/// RV64GC + Zba + Zbb configuration enabling `v11` loop/bitmanip fusion and Zba scaled-index folding.
+rv64_driver_config_zba_zbb() -> Rv64DriverBridgeConfig = Rv64DriverBridgeConfig(
+    feat_mask: tier_rv64gc_zba_zbb(),
+    enable_v11_loop_opt: true,
+    enable_zba_fold: true,
+    verify_lp64d: true,
+);
+
+/// Full RV64GCV (`RV64GC` + `Zba` + `Zbb` + `Zbs` + `Zkt` + `RVV 1.0`) configuration.
+rv64_driver_config_gcv() -> Rv64DriverBridgeConfig = Rv64DriverBridgeConfig(
+    feat_mask: tier_rv64gcv(),
+    enable_v11_loop_opt: true,
+    enable_zba_fold: true,
+    verify_lp64d: true,
+);
+
+/// Finds the nearest preceding `PCREL_HI20` offset for a `PCREL_LO12_I`/`S` relocation at index [idx].
+local find_paired_auipc_off(reloc_offs: [int], reloc_kinds: [int], idx: int) -> int = loop k {
+    initial .cur = idx - 1;
+    initial .hit = RV64_AUIPC_NONE;
+    while cur >= 0 && hit == RV64_AUIPC_NONE;
+    if gi(reloc_kinds, cur, -1) == RV64_RELOC_PCREL_HI20 {
+        hit' = gi(reloc_offs, cur, RV64_AUIPC_NONE);
+    };
+    cur' = cur - 1;
+}.hit;
+
+/// Converts a `stage1_driver` `lower.UnitImage` into a `riscv64_full` [Rv64UnitImage] fail-closed.
+rv64_driver_unit_to_full(u: UnitImage) -> #ok(Rv64UnitImage) | #err(Utf8String) {
+    rc = u.reloc_offs.len;
+    if u.code.len mod 4 != 0 { #err("rv64_driver_bridge: code length not 4-byte aligned") } else if rc
+        != u.reloc_kinds.len
+        || rc != u.reloc_syms.len
+        || rc != u.reloc_addends.len {
+        #err("rv64_driver_bridge: mismatched relocation parallel array lengths")
+    } else {
+        st = loop i {
+            initial .rs: [Rv64Reloc] = [];
+            initial .err = "";
+            while i < rc && err == "";
+            off = gi(u.reloc_offs, i, -1);
+            kind = gi(u.reloc_kinds, i, -1);
+            sym_idx = gi(u.reloc_syms, i, -1);
+            addend = gi(u.reloc_addends, i, 0);
+            if off < 0 || off + 4 > u.code.len || off mod 4 != 0 {
+                err' = "rv64_driver_bridge: relocation offset out of range at #" ++ fmt_int(i);
+            } else if kind == RV64_RELOC_RELAX_FORBIDDEN {
+                err' = "rv64_driver_bridge: forbidden R_RISCV_RELAX (51) relocation";
+            } else {
+                is_lo12 = kind == RV64_RELOC_PCREL_LO12_I || kind == RV64_RELOC_PCREL_LO12_S;
+                auipc_off = if is_lo12 { find_paired_auipc_off(u.reloc_offs, u.reloc_kinds, i) } else {
+                    RV64_AUIPC_NONE
+                };
+                rs*.push(Rv64Reloc(offset: off, kind:, sym_idx:, addend:, auipc_off:));
+            };
+        };
+        if st.err != "" { #err(st.err) } else { #ok(Rv64UnitImage(code: u.code, relocs: st.rs)) }
+    }
+}
+
+/// Converts an optimized [Rv64UnitImage] back into a `stage1_driver` `lower.UnitImage` fail-closed.
+rv64_full_unit_to_driver(u: Rv64UnitImage, orig: UnitImage) -> #ok(UnitImage) | #err(Utf8String) {
+    if u.code.len mod 4 != 0 { #err("rv64_driver_bridge: optimized code length not 4-byte aligned") } else {
+        st = loop i {
+            initial .offs: [int] = [];
+            initial .kinds: [int] = [];
+            initial .syms: [int] = [];
+            initial .adds: [int] = [];
+            initial .err = "";
+            while i < u.relocs.len && err == "";
+            r = u.relocs[i];
+            if r.offset < 0 || r.offset + 4 > u.code.len || r.offset mod 4 != 0 {
+                err' = "rv64_driver_bridge: remapped relocation offset out of range at #" ++ fmt_int(i);
+            } else if r.kind == RV64_RELOC_RELAX_FORBIDDEN {
+                err' = "rv64_driver_bridge: forbidden R_RISCV_RELAX (51) relocation";
+            } else {
+                offs*.push(r.offset);
+                kinds*.push(r.kind);
+                syms*.push(r.sym_idx);
+                adds*.push(r.addend);
+            };
+        };
+        if st.err != "" { #err(st.err) } else {
+            #ok(
+                orig with {
+                    code = u.code,
+                    reloc_offs = st.offs,
+                    reloc_kinds = st.kinds,
+                    reloc_syms = st.syms,
+                    reloc_addends = st.adds,
+                },
+            )
+        }
+    }
+}
+
+/// Runs `rv64_v11_zba_zbb_opt_unit` (`T6`) and `rv64_zba_fold_unit` on a driver `UnitImage`, honoring
+/// `u.cryptosafe` verbatim and remapping all relocation offsets.
+rv64_optimize_driver_unit(u: UnitImage, feat_mask: int, enable_v11: bool, enable_zba: bool) -> #ok(
+    (UnitImage, Rv64UnitImage, Rv64V11OptStats, Rv64ZbaFoldStats),
+)
+    | #err(Utf8String) = match rv64_driver_unit_to_full(u) {
+    #err(m) -> #err(m),
+    #ok(fu0) -> {
+        v11_r = if enable_v11 { rv64_v11_zba_zbb_opt_unit(fu0, feat_mask, u.cryptosafe) } else {
+            Rv64V11UnitResult(unit: fu0, stats: rv64_v11_opt_stats_zero(u.cryptosafe))
+        };
+        zba_r = if enable_zba { rv64_zba_fold_unit(v11_r.unit, feat_mask, u.cryptosafe) } else {
+            Rv64ZbaUnitFoldRes(unit: v11_r.unit, stats: zba_stats_zero(u.cryptosafe))
+        };
+        match rv64_full_unit_to_driver(zba_r.unit, u) {
+            #err(m) -> #err(m),
+            #ok(du) -> #ok((du with { host_features = feat_mask }, zba_r.unit, v11_r.stats, zba_r.stats)),
+        }
+    },
+};
+
+/// Validates [fn] against `riscv64_full.lp64d_abi` and computes its LP64D incoming parameter plan.
+local validate_and_plan_lp64d(fn: IrFunc, verify_lp64d: bool) -> #ok((int, int, int, int))
+    | #err(Utf8String) = if !verify_lp64d { #ok((0, 0, 0, 0)) } else {
+    match rv64_validate_ir(fn) {
+        #invalidIr -> #err("rv64_driver_bridge: lp64d_abi rejected invalid IR"),
+        #cryptoViolation -> #err("rv64_driver_bridge: lp64d_abi rejected @cryptosafe violation"),
+        _ -> {
+            (plan, pvs) = rv64_plan_lp64d_params(fn);
+            #ok((pvs.len, plan.gpr_used, plan.fpr_used, plan.stk_count))
+        },
+    }
+};
+
+/// Compiles [fn] through the active `stage1_driver.riscv64_elf64_emit` backend, validates LP64D ABI via
+/// `riscv64_full.lp64d_abi`, and applies `rv64_v11_zba_zbb_loop_opt` (`T6`) + `rv64_zba_fold_unit`.
+rv64_compile_ir_bridged(fn: IrFunc, cfg: Rv64DriverBridgeConfig) -> #ok(Rv64DriverBridgeResult)
+    | #err(Utf8String) = match validate_and_plan_lp64d(fn, cfg.verify_lp64d) {
+    #err(m) -> #err(m),
+    #ok((pcnt, gpr_a, fpr_a, stk_a)) -> match compile_ir_func_riscv64(fn) {
+        #invalidIr -> #err("rv64_driver_bridge: stage1_driver rejected invalid IR"),
+        #cryptoViolation -> #err("rv64_driver_bridge: stage1_driver rejected @cryptosafe violation"),
+        #unsupportedRv64Op(d) -> #err("rv64_driver_bridge: " ++ d),
+        #jumpRangeExceeded(r) -> #err("rv64_driver_bridge: jump range exceeded (" ++ fmt_int(r) ++ ")"),
+        #encOutOfBounds -> #err("rv64_driver_bridge: encoder index out of bounds"),
+        du0 -> match rv64_optimize_driver_unit(
+            du0,
+            cfg.feat_mask,
+            cfg.enable_v11_loop_opt,
+            cfg.enable_zba_fold,
+        ) {
+            #err(m) -> #err(m),
+            #ok((du, fu, v11_s, zba_s)) -> #ok(
+                Rv64DriverBridgeResult(
+                    unit: du,
+                    full_unit: fu,
+                    v11_stats: v11_s,
+                    zba_stats: zba_s,
+                    e_flags: elf_e_flags_for_mask(cfg.feat_mask),
+                    param_count: pcnt,
+                    gpr_args: gpr_a,
+                    fpr_args: fpr_a,
+                    stack_args: stk_a,
+                ),
+            ),
+        },
+    },
+};
+
+/// Converts [units] to `Rv64UnitImage`, composes `.text` and relocations via `riscv64_full.elf64_rv64`, emits
+/// an LP64D `EM_RISCV` (`243`) ELF64 `.o` object, and verifies it via `verify_rv64_elf64_obj`.
+rv64_emit_bridged_elf64_object(
+    units: [UnitImage],
+    fn_names: [Utf8String],
+    ext_names: [Utf8String],
+    rodata: [int],
+    feat_mask: int,
+) -> #ok([int]) | #err(Utf8String) {
+    ef = elf_e_flags_for_mask(feat_mask);
+    if units.len == 0 || units.len != fn_names.len {
+        #err("rv64_driver_bridge: units/fn_names must be non-empty and equal length")
+    } else if ef != RV64_EF_LP64D && ef != RV64_EF_LP64D_RVC {
+        #err("rv64_driver_bridge: feature mask must select LP64D e_flags (0x4 or 0x5)")
+    } else {
+        conv = loop i {
+            initial .out: [Rv64UnitImage] = [];
+            initial .err = "";
+            while i < units.len && err == "";
+            match rv64_driver_unit_to_full(units[i]) {
+                #err(m) -> {
+                    err' = m;
+                },
+                #ok(fu) -> {
+                    out*.push(fu);
+                },
+            };
+        };
+        if conv.err != "" { #err(conv.err) } else {
+            comp = rv64_compose_units(conv.out);
+            inp = mk_rv64_elf_input(
+                comp.code,
+                rodata,
+                ef,
+                comp.fn_offs,
+                comp.fn_lens,
+                fn_names,
+                ext_names,
+                [],
+                [],
+                [],
+                comp.relocs,
+            );
+            match elf64_rv64_emit_object(inp) {
+                #elfError -> #err("rv64_driver_bridge: elf64_rv64_emit_object rejected composed units"),
+                elf -> if verify_rv64_elf64_obj(elf) { #ok(elf) } else {
+                    #err("rv64_driver_bridge: emitted ELF64 failed verify_rv64_elf64_obj")
+                },
+            }
+        }
+    }
+}
