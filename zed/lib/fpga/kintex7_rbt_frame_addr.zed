@@ -1,0 +1,429 @@
+//! Pure-Zed (`PortCaps = []`) Xilinx 7-series / Kintex-7 `.rbt` ASCII bitstream codec, multi-FAR `FDRI` frame
+//! extractor, and `.rbt`/`.bit` frame-level diff verifier (`zed/lib/fpga/kintex7_rbt_frame_addr.zed`).
+
+PortCaps = [];
+
+import fpga.kintex7_bitstream_crc.{
+    CrcVerifyReport,
+    PacketHeader,
+    XC7_CRC32C_INIT,
+    XC7_FRAME_WORDS,
+    XC7_NOOP_WORD,
+    xc7_crc32c_update_reg,
+    xc7_crc32c_update_words,
+    xc7_decode_header,
+    xc7_emit_preamble,
+    xc7_emit_reg_write,
+    xc7_find_sync_word,
+    xc7_parse_and_verify,
+    xc7_part_idcode,
+};
+import fpga.kintex7_rbt_frame_addr_helpers.{
+    ConfigFrame,
+    FarAddr,
+    FarBlockType,
+    FarColKind,
+    FarDeviceLayout,
+    FarErr,
+    FarHalf,
+    FrameDiffEntry,
+    FrameDiffKind,
+    FrameDiffReport,
+    RbtBitstream,
+    XC7_FAR_MINOR_MASK,
+    XC7_RBT_WORD_BITS,
+    xc7_far_decode,
+    xc7_far_encode,
+    xc7_far_next_frame,
+    xc7_popcount32,
+    xc7_rbt_is_header_line,
+    xc7_rbt_parse_bits_header,
+    xc7_rbt_parse_slice,
+    xc7_rbt_part_label,
+    xc7_word_to_rbt_line,
+};
+import fpga.openxc7_kintex7_types.{Kintex7Part, rtl_int_to_str};
+
+local CP_LF = 10;
+
+local CP_CR = 13;
+
+local struct ExtractState {
+    pos: int,
+    t1_reg: int,
+    t1_wc: int,
+    cur_far: int,
+    has_far: bool,
+    wcfg_active: bool,
+    frames: [ConfigFrame],
+    err: FarErr | #ok,
+}
+
+/// Serializes 32-bit configuration [words] into a standard Xilinx `.rbt` ASCII bitstream document.
+xc7_words_to_rbt(part: Kintex7Part, design_name: Utf8String, words: [int]) -> Utf8String
+    | FarErr = if words.len == 0 { #emptyRbt } else {
+    st = loop i {
+        initial .lines: [Utf8String] = [
+            "Xilinx ASCII Bitstream",
+            "Created by zed-kintex7",
+            "Design name: " ++ design_name,
+            "Architecture: kintex7",
+            "Part: " ++ xc7_rbt_part_label(part),
+            "Bits: " ++ rtl_int_to_str(words.len * XC7_RBT_WORD_BITS),
+        ];
+        initial .ok = true;
+        while ok && i < words.len;
+        r = xc7_word_to_rbt_line(words[i]);
+        ok' = match r { (s is Utf8String) -> true, _ -> false };
+        lines' = match r { (s is Utf8String) -> lines.push(s), _ -> lines };
+    };
+    if st.ok { st.lines.concat("\n") } else { #invalidWord }
+};
+
+/// Parses a Xilinx `.rbt` ASCII bitstream into [RbtBitstream], enforcing strict bit-count and line checks.
+xc7_parse_rbt(text: Utf8String) -> RbtBitstream | FarErr {
+    cps = text.codepoints;
+    st = loop {
+        initial .p = 0;
+        initial .in_body = false;
+        initial .decl = -1;
+        initial .words: [int] = [];
+        initial .err: FarErr | #ok = #ok;
+        while err == #ok && p < cps.len;
+        nl = loop {
+            initial .k = p;
+            while k < cps.len && cps[k] != CP_LF;
+            k' = k + 1;
+        }.k;
+        end_idx = if nl > p && cps[nl - 1] == CP_CR { nl - 1 } else { nl };
+        p' = if nl < cps.len { nl + 1 } else { cps.len };
+        if end_idx == p {
+            in_body' = in_body;
+            decl' = decl;
+            words' = words;
+            err' = err;
+        } else if !in_body && xc7_rbt_is_header_line(cps, p, end_idx) {
+            bh = xc7_rbt_parse_bits_header(cps, p, end_idx);
+            in_body' = false;
+            decl' = if bh >= 0 { bh } else { decl };
+            words' = words;
+            err' = if bh == -2 { #invalidRbtLine } else { #ok };
+        } else {
+            in_body' = true;
+            decl' = decl;
+            match xc7_rbt_parse_slice(cps, p, end_idx) {
+                (w is int) -> {
+                    words' = words.push(w);
+                    err' = #ok;
+                },
+                e -> {
+                    words' = words;
+                    err' = e;
+                },
+            }
+        }
+    };
+    match st.err {
+        #ok -> if st.words.len == 0 { #emptyRbt } else if st.decl >= 0
+            && st.decl != st.words.len * XC7_RBT_WORD_BITS { #rbtBitCountMismatch } else {
+            RbtBitstream(declared_bits: st.decl, words: st.words)
+        },
+        e -> e,
+    }
+}
+
+local push_all_words(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(src[i]);
+}.out;
+
+local emit_reg1(dst: [int], reg_addr: int, val: int) -> [int] {
+    h = bitOr(bitOr(shl(1, 29), shl(2, 27)), bitOr(shl(reg_addr, 13), 1));
+    dst.push(h).push(val)
+}
+
+/// Builds a CRC-32C-verified 7-series bitstream containing one `FAR`+`WCFG`+`FDRI` block per [ConfigFrame].
+xc7_build_multi_far_bitstream(part: Kintex7Part, frames: [ConfigFrame]) -> [int] | FarErr = if frames.len
+    == 0 { #emptyRbt } else {
+    idcode = xc7_part_idcode(part);
+    s0 = emit_reg1(emit_reg1(xc7_emit_preamble(true, 8), 4, 7), 12, idcode);
+    c0 = xc7_crc32c_update_reg(XC7_CRC32C_INIT, 12, idcode);
+    st = loop i {
+        initial .out = s0;
+        initial .crc = c0;
+        initial .err: FarErr | #ok = #ok;
+        while err == #ok && i < frames.len;
+        f = frames[i];
+        if f.words.len != XC7_FRAME_WORDS {
+            out' = out;
+            crc' = crc;
+            err' = #unalignedFdriFrame;
+        } else {
+            match xc7_far_encode(f.far) {
+                (fw is int) -> match xc7_emit_reg_write(2, f.words) {
+                    (fdri is [int]) -> {
+                        c1 = xc7_crc32c_update_reg(xc7_crc32c_update_reg(crc, 1, fw), 4, 1);
+                        out' = push_all_words(emit_reg1(emit_reg1(out, 1, fw), 4, 1), fdri);
+                        crc' = xc7_crc32c_update_words(c1, 2, f.words);
+                        err' = #ok;
+                    },
+                    _ -> {
+                        out' = out;
+                        crc' = crc;
+                        err' = #invalidWord;
+                    },
+                },
+                e -> {
+                    out' = out;
+                    crc' = crc;
+                    err' = e;
+                },
+            }
+        }
+    };
+    match st.err {
+        #ok -> emit_reg1(emit_reg1(emit_reg1(st.out, 0, st.crc), 4, 5), 4, 13)
+            .push(XC7_NOOP_WORD)
+            .push(XC7_NOOP_WORD),
+        e -> e,
+    }
+};
+
+local slice_fdri_frames(words: [int], data_start: int, wc: int, start_far: int) -> [ConfigFrame]
+    | FarErr = if wc mod XC7_FRAME_WORDS != 0 { #unalignedFdriFrame } else {
+    nframes = wc div XC7_FRAME_WORDS;
+    match xc7_far_decode(start_far) {
+        (f0 is FarAddr) -> {
+            st = loop fi {
+                initial .cur = f0;
+                initial .out: [ConfigFrame] = [];
+                initial .err: FarErr | #ok = #ok;
+                while err == #ok && fi < nframes;
+                fw = xc7_far_encode(cur);
+                fwords = for k in 0..<XC7_FRAME_WORDS { words[data_start + fi * XC7_FRAME_WORDS + k] };
+                out' = match fw {
+                    (w is int) -> out.push(ConfigFrame(far_word: w, far: cur, words: fwords)),
+                    _ -> out,
+                };
+                if fi + 1 < nframes {
+                    match xc7_far_next_frame(cur, XC7_FAR_MINOR_MASK + 1) {
+                        (nxt is FarAddr) -> {
+                            cur' = nxt;
+                            err' = #ok;
+                        },
+                        e -> {
+                            cur' = cur;
+                            err' = e;
+                        },
+                    }
+                } else {
+                    cur' = cur;
+                    err' = #ok;
+                }
+            };
+            match st.err { #ok -> st.out, e -> e }
+        },
+        _ -> #invalidFarInStream,
+    }
+};
+
+local push_frames(dst: [ConfigFrame], src: [ConfigFrame]) -> [ConfigFrame] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(src[i]);
+}.out;
+
+local step_extract(words: [int], st: ExtractState) -> ExtractState = match xc7_decode_header(words[st.pos]) {
+    (hdr is PacketHeader) -> {
+        end_pos = st.pos + 1 + hdr.word_count;
+        if hdr.is_type2 && (st.t1_reg < 0 || st.t1_wc != 0) {
+            st with { err = #bitstreamError }
+        } else if end_pos > words.len { st with { err = #truncatedPayload } } else {
+            eff_reg = if hdr.is_type2 { st.t1_reg } else { hdr.reg_addr };
+            base = st with {
+                pos = end_pos,
+                t1_reg = if hdr.is_type2 { -1 } else { hdr.reg_addr },
+                t1_wc = if hdr.is_type2 { st.t1_wc } else { hdr.word_count },
+            };
+            if hdr.opcode != #write || hdr.word_count == 0 { base } else if eff_reg == 1 {
+                base with { cur_far = words[st.pos + 1], has_far = true }
+            } else if eff_reg == 4 { base with { wcfg_active = words[st.pos + 1] == 1 } } else if eff_reg == 2
+                && base.wcfg_active {
+                if !base.has_far { base with { err = #invalidFarInStream } } else {
+                    match slice_fdri_frames(words, st.pos + 1, hdr.word_count, base.cur_far) {
+                        (fs is [ConfigFrame]) -> base with { frames = push_frames(base.frames, fs) },
+                        e -> base with { err = e },
+                    }
+                }
+            } else { base }
+        }
+    },
+    _ -> st with { err = #bitstreamError },
+};
+
+/// Extracts all 101-word `FDRI` configuration frames with their FAR addresses from a 7-series word stream.
+xc7_extract_frames(words: [int]) -> [ConfigFrame] | FarErr = match xc7_find_sync_word(words) {
+    (sync_idx is int) -> {
+        st = loop {
+            initial .s = ExtractState(
+                pos: sync_idx + 1,
+                t1_reg: -1,
+                t1_wc: 0,
+                cur_far: 0,
+                has_far: false,
+                wcfg_active: false,
+                frames: [],
+                err: #ok,
+            );
+            while s.err == #ok && s.pos < words.len;
+            s' = step_extract(words, s);
+        }.s;
+        match st.err { #ok -> st.frames, e -> e }
+    },
+    _ -> #missingSyncWord,
+};
+
+local merge_frames(left: [ConfigFrame], right: [ConfigFrame]) -> [ConfigFrame] = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [ConfigFrame] = [];
+    while i < left.len || j < right.len;
+    take_l = j >= right.len || i < left.len && left[i].far_word <= right[j].far_word;
+    out' = out.push(if take_l { left[i] } else { right[j] });
+    i' = if take_l { i + 1 } else { i };
+    j' = if take_l { j } else { j + 1 };
+}.out;
+
+local sort_frames(xs: [ConfigFrame]) -> [ConfigFrame] = if xs.len <= 1 { xs } else {
+    mid = xs.len div 2;
+    merge_frames(sort_frames(for i in 0..<mid { xs[i] }), sort_frames(for i in mid..<xs.len { xs[i] }))
+};
+
+local has_dup_far(sorted: [ConfigFrame]) -> bool = loop i {
+    initial .dup = false;
+    while !dup && i + 1 < sorted.len;
+    dup' = sorted[i].far_word == sorted[i + 1].far_word;
+}.dup;
+
+local diff_one_frame(a: ConfigFrame, b: ConfigFrame) -> FrameDiffEntry {
+    st = loop k {
+        initial .cw = 0;
+        initial .cb = 0;
+        initial .first = -1;
+        while k < XC7_FRAME_WORDS;
+        x = bitXor(a.words[k], b.words[k]);
+        cw' = if x != 0 { cw + 1 } else { cw };
+        cb' = if x != 0 { cb + xc7_popcount32(x) } else { cb };
+        first' = if x != 0 && first < 0 { k } else { first };
+    };
+    FrameDiffEntry(
+        far_word: a.far_word,
+        kind: #modified,
+        changed_words: st.cw,
+        changed_bits: st.cb,
+        first_diff_word: st.first,
+    )
+}
+
+local mk_missing_diff(far_word: int, kind: FrameDiffKind) -> FrameDiffEntry = FrameDiffEntry(
+    far_word:,
+    kind:,
+    changed_words: XC7_FRAME_WORDS,
+    changed_bits: 0,
+    first_diff_word: 0,
+);
+
+/// Computes a deterministic FAR-aligned frame-level diff between [lhs] and [rhs] configuration frames.
+xc7_diff_frames(lhs: [ConfigFrame], rhs: [ConfigFrame]) -> FrameDiffReport | FarErr {
+    ls = sort_frames(lhs);
+    rs = sort_frames(rhs);
+    if has_dup_far(ls) || has_dup_far(rs) { #duplicateFar } else {
+        st = loop {
+            initial .i = 0;
+            initial .j = 0;
+            initial .common = 0;
+            initial .ident = 0;
+            initial .modf = 0;
+            initial .ol = 0;
+            initial .or_cnt = 0;
+            initial .cw = 0;
+            initial .cb = 0;
+            initial .diffs: [FrameDiffEntry] = [];
+            while i < ls.len || j < rs.len;
+            if j >= rs.len || i < ls.len && ls[i].far_word < rs[j].far_word {
+                i' = i + 1;
+                j' = j;
+                common' = common;
+                ident' = ident;
+                modf' = modf;
+                ol' = ol + 1;
+                or_cnt' = or_cnt;
+                cw' = cw + XC7_FRAME_WORDS;
+                cb' = cb;
+                diffs' = diffs.push(mk_missing_diff(ls[i].far_word, #onlyLhs));
+            } else if i >= ls.len || rs[j].far_word < ls[i].far_word {
+                i' = i;
+                j' = j + 1;
+                common' = common;
+                ident' = ident;
+                modf' = modf;
+                ol' = ol;
+                or_cnt' = or_cnt + 1;
+                cw' = cw + XC7_FRAME_WORDS;
+                cb' = cb;
+                diffs' = diffs.push(mk_missing_diff(rs[j].far_word, #onlyRhs));
+            } else {
+                d = diff_one_frame(ls[i], rs[j]);
+                i' = i + 1;
+                j' = j + 1;
+                common' = common + 1;
+                ident' = if d.changed_words == 0 { ident + 1 } else { ident };
+                modf' = if d.changed_words > 0 { modf + 1 } else { modf };
+                ol' = ol;
+                or_cnt' = or_cnt;
+                cw' = cw + d.changed_words;
+                cb' = cb + d.changed_bits;
+                diffs' = if d.changed_words > 0 { diffs.push(d) } else { diffs };
+            }
+        };
+        FrameDiffReport(
+            lhs_frames: ls.len,
+            rhs_frames: rs.len,
+            common_frames: st.common,
+            identical_frames: st.ident,
+            modified_frames: st.modf,
+            only_lhs_frames: st.ol,
+            only_rhs_frames: st.or_cnt,
+            changed_words: st.cw,
+            changed_bits: st.cb,
+            diffs: st.diffs,
+        )
+    }
+}
+
+/// Returns `true` iff [rep] confirms zero frame additions, removals, or bit differences.
+xc7_diff_is_equivalent(rep: FrameDiffReport) -> bool = rep.modified_frames == 0
+    && rep.only_lhs_frames == 0
+    && rep.only_rhs_frames == 0
+    && rep.changed_words == 0
+    && rep.changed_bits == 0;
+
+/// Verifies CRC-32C integrity of both `.rbt` text and `.bit` words and returns their frame-level diff.
+xc7_verify_rbt_bit_equivalence(rbt_text: Utf8String, bit_words: [int]) -> FrameDiffReport
+    | FarErr = match xc7_parse_rbt(rbt_text) {
+    (rbt is RbtBitstream) -> match xc7_parse_and_verify(rbt.words) {
+        (r1 is CrcVerifyReport) -> match xc7_parse_and_verify(bit_words) {
+            (r2 is CrcVerifyReport) -> match xc7_extract_frames(rbt.words) {
+                (f1 is [ConfigFrame]) -> match xc7_extract_frames(bit_words) {
+                    (f2 is [ConfigFrame]) -> xc7_diff_frames(f1, f2),
+                    e -> e,
+                },
+                e -> e,
+            },
+            _ -> #bitstreamError,
+        },
+        _ -> #bitstreamError,
+    },
+    e -> e,
+};
