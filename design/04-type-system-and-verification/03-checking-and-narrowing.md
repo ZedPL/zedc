@@ -232,3 +232,17 @@ Three import forms are legal in any block or unit top level (no wildcard imports
    - **Default (`zedc build`):** All soundness/type/refinement checks finish at compile time; warns on `#bug`, `@assume`, unisolated foreign libraries, and unbounded memory/recursion.
    - **Strict (`zedc build --strict`):** Production tier; rejects every `@assume` (except manifest-granted foreign assertions), every reachable `#bug`, every unisolated foreign library (outside libzed's OS layer), and every value or recursion depth lacking a proved memory bound.
    - **Total (`zedc build --total`):** Enforces all `--strict` requirements plus proved termination for every loop and recursion (used to build the self-hosted Zed compiler).
+
+## Prelude `Ordering` & Checking/Narrowing Parity Rules (ZED-006..027)
+
+- **Prelude `Ordering` type**: The type environment seeds `Ordering = #lt | #eq | #gt` as a first-class prelude named type (`TypeEnv.ordering_ty`) across both type-checking and elaboration bridges.
+- **Contextual `[]` target propagation & branch widening (ZED-006, ZED-027, ZED-017)**:
+  - Empty array literals `[]` adopt the expected element type from contextual `#check(target)` (including `else` fallback arms), avoiding spurious `[never]` when an expected `[T]` is known.
+  - Control-flow branch joins (`if`, `match`, `else`) widen `[T] | [never]` to `[T]`, widen narrow-variant array pushes `[#a] | [#a | #b]` to `[#a | #b]`, and widen same-arity tuples with matching prefix slots such as `(State, #a) | (State, #b)` to `(State, #a | #b)`.
+- **Structural equality on `[Struct]` (ZED-007)**: `==` / `!=` finiteness checks verify structural `Eq` coinductively across structs, records, tuples, arrays, unions, and finite maps/ranges; `[Struct] == [Struct]` is accepted whenever all fields implement `Eq`, while functions and infinite ranges/morphisms remain rejected with `E_NON_FINITE_OP`.
+- **De Morgan interval narrowing (ZED-009)**: Negated conjunctions `!(x >= lo && x <= hi)` propagate the exact complement union `int[..=lo - 1] | int[hi + 1..]` into interval narrowing so guarded codepoint and range checks (such as `from_codepoint(cp)`) discharge without redundant casts.
+- **Cross-module `Utf8String.contains` elaboration (ZED-011)**: `Utf8String.contains` is recorded as a `#strContains` collection op and lowered directly in ZIR without emitting `SymId(0)`; out-of-bounds cross-module selected `DefId`s fall back to the resolved method/callee symbol name.
+- **ADT wildcard discard vs. failure atoms (ZED-012)**: Wildcard discards (`_ = adt`, `(n, _) = pair()`) inspect failure atoms specifically; ordinary ADT data variants (payload atoms, closed non-failure atom unions, and recursive `#mu` ADTs) may be discarded without triggering `E_UNHANDLED_FAILURE`, while discarding failure atoms still emits `E_UNHANDLED_FAILURE`.
+- **Empty `{}` branches inside loops (ZED-013)**: Empty `{}` blocks nested strictly inside a `loop` body are marked as loop-scoped so `E_DEAD_EFFECTLESS_BLOCK` is not emitted on legitimate no-op branches, while standalone top-level empty blocks remain diagnosed.
+- **`else ... is #Variant` lowering (ZED-015)**: `#is` expressions over `else`-wrapped index/result expressions lower through `#finishIs` with exact precedence and balanced reference counting.
+- **Numeric `min`/`max` parity (ZED-016)**: Prelude `min` and `max` accept `f64`, `f32`, and `rat` pairs in `zed/selfhost/check/`, matching `stage1_driver`.
