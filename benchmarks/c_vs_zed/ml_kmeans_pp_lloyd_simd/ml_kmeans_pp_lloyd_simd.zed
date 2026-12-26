@@ -1,0 +1,464 @@
+//! High-Dimensional 32D k-means++ Deterministic Seeding + Multi-Iteration Lloyd Clustering (SIMD-friendly
+//! 4-way unrolled Euclidean distance & centroid accumulation kernels, `PortCaps = []`).
+//!
+//! Pipeline on deterministic 32D anisotropic Gaussian-mixture corpora (N=4096, K=32, D=32):
+//!   1. 24-cluster anisotropic Irwin-Hall mixture with 5% high-variance outlier points
+//!   2. k-means++ D^2-weighted deterministic seeding with incremental min-distance maintenance
+//!   3. Multi-iteration Lloyd clustering (up to 24 iterations) with 4-way unrolled 32D squared Euclidean
+//!      distance, 4-way centroid accumulation, and deterministic empty-cluster reseeding
+//!   4. Post-clustering inter-centroid separation diagnostics and split-limb 64-bit FNV-1a digest
+//!
+//! Bit-exact IEEE-754 f64 parity with C99 (`ml_kmeans_pp_lloyd_simd.c`).
+
+PortCaps = [];
+
+local DIM = 32;
+
+local N_PTS = 4096;
+
+local ROUNDS_PER_SCALE = 2;
+
+local K_TRUE = 24;
+
+local K_CLUST = 32;
+
+local MAX_ITERS = 24;
+
+local LCG_MASK = 2147483647;
+
+local U32_MASK = 4294967295;
+
+local INV_2P31 = 1.0 / 2147483648.0;
+
+local HUGE_D2 = 1.0e30;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Per-round k-means++ and Lloyd clustering summary.
+struct RoundRes {
+    iters: int = 0,
+    changes: int = 0,
+    reseeds: int = 0,
+    min_cnt: int = 4096,
+    max_cnt: int = 0,
+    init_sse: f64 = 0.0,
+    final_sse: f64 = 0.0,
+    min_sep: f64 = 1.0e30,
+    mean_sep: f64 = 0.0,
+    fnv: Hash64 = Hash64(),
+}
+
+/// Accumulated benchmark totals across all scaled rounds.
+struct RunTotals {
+    iters: int = 0,
+    changes: int = 0,
+    reseeds: int = 0,
+    min_cnt: int = 4096,
+    max_cnt: int = 0,
+    init_sse: f64 = 0.0,
+    final_sse: f64 = 0.0,
+    min_sep: f64 = 1.0e30,
+    mean_sep: f64 = 0.0,
+    fnv: Hash64 = Hash64(),
+}
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local lcg_u01(s: int) -> f64 = f64(s) * INV_2P31;
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local at_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
+
+local at_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+local set_f(xs: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local set_i(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .out = "";
+    while k < 8;
+    nib = bitAnd(shr(v, (7 - k) * 4), 15);
+    ch = HEX_CH[nib] else #outOfBounds -> @sentinel "0";
+    out' = out ++ ch;
+}.out;
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local parse_scale_args(args: [Utf8String]) -> int {
+    r = loop i {
+        initial .found = false;
+        initial .val = 1;
+        while i < args.len && !found;
+        cur = args[i];
+        is_flag = i >= 1 && cur == "--scale" && i + 1 < args.len;
+        next_arg = if is_flag { args[i + 1] else #outOfBounds -> @sentinel "" } else { "" };
+        found' = is_flag;
+        val' = if is_flag { parse_pos_int(next_arg, 1) } else { val };
+    };
+    if r.found { r.val } else if args.len > 1 {
+        arg1 = args[1] else #outOfBounds -> @sentinel "";
+        parse_pos_int(arg1, 1)
+    } else { 1 }
+}
+
+/// 4-way unrolled 32D squared Euclidean distance matching C99 FP reduction order.
+local dist2_32(a: [f64], a_off: int, b: [f64], b_off: int) -> f64 {
+    r = loop g {
+        initial .s0 = 0.0;
+        initial .s1 = 0.0;
+        initial .s2 = 0.0;
+        initial .s3 = 0.0;
+        while g < 8;
+        d = g * 4;
+        d0 = at_f(a, a_off + d) - at_f(b, b_off + d);
+        d1 = at_f(a, a_off + d + 1) - at_f(b, b_off + d + 1);
+        d2 = at_f(a, a_off + d + 2) - at_f(b, b_off + d + 2);
+        d3 = at_f(a, a_off + d + 3) - at_f(b, b_off + d + 3);
+        s0' = s0 + d0 * d0;
+        s1' = s1 + d1 * d1;
+        s2' = s2 + d2 * d2;
+        s3' = s3 + d3 * d3;
+    };
+    r.s0 + r.s1 + (r.s2 + r.s3)
+}
+
+local copy_vec32(dst0: [f64], dst_off: int, src: [f64], src_off: int) -> [f64] = loop g {
+    initial .dst = dst0;
+    while g < 8;
+    d = g * 4;
+    a1 = set_f(dst, dst_off + d, at_f(src, src_off + d));
+    a2 = set_f(a1, dst_off + d + 1, at_f(src, src_off + d + 1));
+    a3 = set_f(a2, dst_off + d + 2, at_f(src, src_off + d + 2));
+    dst' = set_f(a3, dst_off + d + 3, at_f(src, src_off + d + 3));
+}.dst;
+
+local add_vec32(dst0: [f64], dst_off: int, src: [f64], src_off: int) -> [f64] = loop g {
+    initial .dst = dst0;
+    while g < 8;
+    d = g * 4;
+    a1 = set_f(dst, dst_off + d, at_f(dst, dst_off + d) + at_f(src, src_off + d));
+    a2 = set_f(a1, dst_off + d + 1, at_f(a1, dst_off + d + 1) + at_f(src, src_off + d + 1));
+    a3 = set_f(a2, dst_off + d + 2, at_f(a2, dst_off + d + 2) + at_f(src, src_off + d + 2));
+    dst' = set_f(a3, dst_off + d + 3, at_f(a3, dst_off + d + 3) + at_f(src, src_off + d + 3));
+}.dst;
+
+local gen_irwin_vec(dst0: [f64], dst_off: int, true_c: [f64], c_off: int, spread: f64, seed0: int) -> (
+    [f64],
+    int,
+) {
+    r = loop d {
+        initial .dst = dst0;
+        initial .s = seed0;
+        while d < DIM;
+        nr = loop j {
+            initial .ns = s;
+            initial .acc = 0.0;
+            while j < 4;
+            ns1 = lcg_next(ns);
+            ns' = ns1;
+            acc' = acc + lcg_u01(ns1);
+        };
+        dst' = set_f(dst, dst_off + d, at_f(true_c, c_off + d) + (nr.acc - 2.0) * spread);
+        s' = nr.ns;
+    };
+    (r.dst, r.s)
+}
+
+local gen_corpus(seed0: int) -> ([f64], int) {
+    tc = loop k {
+        initial .arr = for _i in 0..<K_TRUE * DIM { 0.0 };
+        initial .s = seed0;
+        while k < K_TRUE * DIM;
+        s1 = lcg_next(s);
+        arr' = set_f(arr, k, (lcg_u01(s1) - 0.5) * 6.0);
+        s' = s1;
+    };
+    pr = loop i {
+        initial .pts = for _i in 0..<N_PTS * DIM { 0.0 };
+        initial .s = tc.s;
+        while i < N_PTS;
+        c_idx = i mod K_TRUE;
+        spread = if i mod 20 == 0 { 1.85 } else { 0.45 + 0.05 * f64(bitAnd(c_idx, 7)) };
+        (pts', s') = gen_irwin_vec(pts, i * DIM, tc.arr, c_idx * DIM, spread, s);
+    };
+    (pr.pts, pr.s)
+}
+
+local kmeans_pp_seed(pts: [f64], seed0: int) -> ([f64], f64, int) {
+    s0 = lcg_next(seed0);
+    first = bitAnd(s0, N_PTS - 1);
+    c0 = copy_vec32(for _i in 0..<K_CLUST * DIM { 0.0 }, 0, pts, first * DIM);
+    init_d = loop i {
+        initial .md = for _j in 0..<N_PTS { 0.0 };
+        initial .tw = 0.0;
+        while i < N_PTS;
+        d2 = dist2_32(pts, i * DIM, c0, 0);
+        md' = set_f(md, i, d2);
+        tw' = tw + d2;
+    };
+    res = loop k {
+        initial .cents = c0;
+        initial .md = init_d.md;
+        initial .tw = init_d.tw;
+        initial .s = s0;
+        while k + 1 < K_CLUST;
+        ck = k + 1;
+        s1 = lcg_next(s);
+        target = lcg_u01(s1) * tw;
+        pick = loop i {
+            initial .acc = 0.0;
+            initial .chosen = N_PTS - 1;
+            initial .found = false;
+            while i < N_PTS;
+            na = acc + at_f(md, i);
+            hit = !found && na >= target;
+            acc' = na;
+            chosen' = if hit { i } else { chosen };
+            found' = found || hit;
+        };
+        c_off = ck * DIM;
+        cents1 = copy_vec32(cents, c_off, pts, pick.chosen * DIM);
+        upd = loop i {
+            initial .m = md;
+            initial .nw = 0.0;
+            while i < N_PTS;
+            d2 = dist2_32(pts, i * DIM, cents1, c_off);
+            cur = at_f(m, i);
+            best = if d2 < cur { d2 } else { cur };
+            m' = set_f(m, i, best);
+            nw' = nw + best;
+        };
+        cents' = cents1;
+        md' = upd.m;
+        tw' = upd.nw;
+        s' = s1;
+    };
+    (res.cents, res.tw, res.s)
+}
+
+local lloyd_assign_pass(pts: [f64], cents: [f64], assign0: [int]) -> ([int], [int], [f64], int, f64, int) {
+    r = loop i {
+        initial .assign = assign0;
+        initial .counts = for _k in 0..<K_CLUST { 0 };
+        initial .sums = for _j in 0..<K_CLUST * DIM { 0.0 };
+        initial .changes = 0;
+        initial .sse = 0.0;
+        initial .max_d2 = -1.0;
+        initial .farthest = 0;
+        while i < N_PTS;
+        p_off = i * DIM;
+        best = loop k {
+            initial .bd2 = HUGE_D2;
+            initial .bk = 0;
+            while k < K_CLUST;
+            d2 = dist2_32(pts, p_off, cents, k * DIM);
+            better = d2 < bd2;
+            bd2' = if better { d2 } else { bd2 };
+            bk' = if better { k } else { bk };
+        };
+        changed = at_i(assign, i) != best.bk;
+        assign' = if changed { set_i(assign, i, best.bk) } else { assign };
+        changes' = if changed { changes + 1 } else { changes };
+        counts' = set_i(counts, best.bk, at_i(counts, best.bk) + 1);
+        sums' = add_vec32(sums, best.bk * DIM, pts, p_off);
+        sse' = sse + best.bd2;
+        farther = best.bd2 > max_d2;
+        max_d2' = if farther { best.bd2 } else { max_d2 };
+        farthest' = if farther { i } else { farthest };
+    };
+    (r.assign, r.counts, r.sums, r.changes, r.sse, r.farthest)
+}
+
+local lloyd_update_centroids(cents0: [f64], sums: [f64], counts: [int], pts: [f64], farthest0: int) -> (
+    [f64],
+    int,
+) {
+    r = loop k {
+        initial .cents = cents0;
+        initial .rpt = farthest0;
+        initial .reseeds = 0;
+        while k < K_CLUST;
+        cnt = at_i(counts, k);
+        c_off = k * DIM;
+        (cents', rpt', reseeds') = if cnt > 0 {
+            inv = 1.0 / f64(cnt);
+            c_new = loop g {
+                initial .c = cents;
+                while g < 8;
+                d = g * 4;
+                c1 = set_f(c, c_off + d, at_f(sums, c_off + d) * inv);
+                c2 = set_f(c1, c_off + d + 1, at_f(sums, c_off + d + 1) * inv);
+                c3 = set_f(c2, c_off + d + 2, at_f(sums, c_off + d + 2) * inv);
+                c' = set_f(c3, c_off + d + 3, at_f(sums, c_off + d + 3) * inv);
+            }.c;
+            (c_new, rpt, reseeds)
+        } else { (copy_vec32(cents, c_off, pts, rpt * DIM), bitAnd(rpt + 131, N_PTS - 1), reseeds + 1) };
+    };
+    (r.cents, r.reseeds)
+}
+
+local centroid_separation(cents: [f64]) -> (f64, f64) {
+    r = loop a {
+        initial .min_sep = HUGE_D2;
+        initial .sep_sum = 0.0;
+        initial .pairs = 0;
+        while a < K_CLUST;
+        inner = loop b {
+            initial .ms = min_sep;
+            initial .ss = sep_sum;
+            initial .ps = pairs;
+            while a + 1 + b < K_CLUST;
+            bi = a + 1 + b;
+            d2 = dist2_32(cents, a * DIM, cents, bi * DIM);
+            ms' = if d2 < ms { d2 } else { ms };
+            ss' = ss + d2;
+            ps' = ps + 1;
+        };
+        min_sep' = inner.ms;
+        sep_sum' = inner.ss;
+        pairs' = inner.ps;
+    };
+    (r.min_sep, r.sep_sum / f64(r.pairs))
+}
+
+local digest_round(
+    h0: Hash64,
+    iters: int,
+    changes: int,
+    reseeds: int,
+    counts: [int],
+    assign: [int],
+    cents: [f64],
+) -> Hash64 {
+    h1 = fnv64_i64(fnv64_i64(fnv64_i64(h0, iters), changes), reseeds);
+    h2 = loop k {
+        initial .h = h1;
+        while k < K_CLUST;
+        h' = fnv64_i64(h, at_i(counts, k));
+    }.h;
+    h3 = loop i {
+        initial .h = h2;
+        while i * 4 < N_PTS;
+        h' = fnv64_i64(h, at_i(assign, i * 4));
+    }.h;
+    loop j {
+        initial .h = h3;
+        while j < K_CLUST * DIM;
+        h' = fnv64_i64(h, round_i64(at_f(cents, j) * 10000.0));
+    }.h
+}
+
+local run_round(r_idx: int, h0: Hash64) -> RoundRes {
+    seed0 = 13374209 + r_idx * 99991;
+    (pts, seed1) = gen_corpus(seed0);
+    (cents0, init_sse, _seed2) = kmeans_pp_seed(pts, seed1);
+    ll = loop it {
+        initial .cents = cents0;
+        initial .assign = for _i in 0..<N_PTS { -1 };
+        initial .counts = for _k in 0..<K_CLUST { 0 };
+        initial .iters = 0;
+        initial .changes = 0;
+        initial .reseeds = 0;
+        initial .sse = init_sse;
+        initial .done = false;
+        while it < MAX_ITERS && !done;
+        (a1, cnt1, sums1, ch, isse, far) = lloyd_assign_pass(pts, cents, assign);
+        (c1, rs) = lloyd_update_centroids(cents, sums1, cnt1, pts, far);
+        cents' = c1;
+        assign' = a1;
+        counts' = cnt1;
+        iters' = it + 1;
+        changes' = changes + ch;
+        reseeds' = reseeds + rs;
+        sse' = isse;
+        done' = ch == 0;
+    };
+    cnt_mm = loop k {
+        initial .mn = N_PTS;
+        initial .mx = 0;
+        while k < K_CLUST;
+        c = at_i(ll.counts, k);
+        mn' = if c < mn { c } else { mn };
+        mx' = if c > mx { c } else { mx };
+    };
+    (min_sep, mean_sep) = centroid_separation(ll.cents);
+    fnv = digest_round(h0, ll.iters, ll.changes, ll.reseeds, ll.counts, ll.assign, ll.cents);
+    RoundRes(
+        iters: ll.iters,
+        changes: ll.changes,
+        reseeds: ll.reseeds,
+        min_cnt: cnt_mm.mn,
+        max_cnt: cnt_mm.mx,
+        init_sse:,
+        final_sse: ll.sse,
+        min_sep:,
+        mean_sep:,
+        fnv:,
+    )
+}
+
+/// CLI entrypoint for the 32D k-means++ seeding and Lloyd clustering benchmark.
+main(m: MainArgs) -> int {
+    args = m.args;
+    scale = parse_scale_args(args);
+    rounds = scale * ROUNDS_PER_SCALE;
+    tot = loop r {
+        initial .t = RunTotals();
+        while r < rounds;
+        rr = run_round(r, t.fnv);
+        t' = RunTotals(
+            iters: t.iters + rr.iters,
+            changes: t.changes + rr.changes,
+            reseeds: t.reseeds + rr.reseeds,
+            min_cnt: if rr.min_cnt < t.min_cnt { rr.min_cnt } else { t.min_cnt },
+            max_cnt: if rr.max_cnt > t.max_cnt { rr.max_cnt } else { t.max_cnt },
+            init_sse: t.init_sse + rr.init_sse,
+            final_sse: t.final_sse + rr.final_sse,
+            min_sep: if rr.min_sep < t.min_sep { rr.min_sep } else { t.min_sep },
+            mean_sep: t.mean_sep + rr.mean_sep,
+            fnv: rr.fnv,
+        );
+    }.t;
+    m.stdout <- "ml_kmeans_pp_lloyd_simd scale=${scale} rounds=${rounds} n=${N_PTS} k=${K_CLUST}"
+        ++ " d=${DIM} max_iters=${MAX_ITERS}\n"
+        ++ "lloyd iters=${tot.iters} changes=${tot.changes} reseeds=${tot.reseeds}"
+        ++ " min_cnt=${tot.min_cnt} max_cnt=${tot.max_cnt}\n"
+        ++ "metrics init_sse_e3=${round_i64(tot.init_sse * 1000.0)}"
+        ++ " final_sse_e3=${round_i64(tot.final_sse * 1000.0)}"
+        ++ " min_sep_e4=${round_i64(tot.min_sep * 10000.0)}"
+        ++ " mean_sep_e4=${round_i64(tot.mean_sep / f64(rounds) * 10000.0)}"
+        ++ " fnv64=${u32_hex(tot.fnv.hi) ++ u32_hex(tot.fnv.lo)}\n";
+    0
+}
