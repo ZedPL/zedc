@@ -1,0 +1,387 @@
+//! Red-Then-Green cross-backend audit suite (`w91_be_01_gpu_ptx_spirv`, `PortCaps = []`).
+//!
+//! Verifies CUDA PTX 8.0 and Vulkan SPIR-V 1.6 soundness and cross-backend parity:
+//! - Non-`@approx` IEEE-754 `.rn` rounding & non-contraction across `zir_to_ptx_lower`, `gpu_perf_opt_ptx`,
+//!   `gpu_parity_emit`, and differential PTX/SPIR-V execution (`gpu_ptx_interp_ops`).
+//! - PTX register widths, 8B/16B vector alignment (`v2.f64` coalescing vs scalar fallback), and `bar.sync`.
+//! - SPIR-V structured CFG `lp_depth` scope exit (catching unmerged post-loop branches), missing basic-block
+//!   terminator rejection, and capability/decoration headers.
+
+PortCaps = [];
+
+import gpu_noncontract_f64_verify.{
+    GpuPtxFpAudit,
+    GpuSpvFpAudit,
+    gpu_verify_ptx_noncontract_f64,
+    gpu_verify_spirv_noncontract_f64,
+};
+import gpu_parity_diff.{gp_diff_verify_elemwise, gp_diff_verify_reduce};
+import gpu_parity_kernels.{GpuParityBundle, gp_default_spec, gp_lower_parity_bundle};
+import gpu_perf_opt_ptx.{gpu_emit_bfly_reduce_ptx, gpu_emit_vec_kernel_ptx};
+import gpu_perf_opt_spec.{GpuBflyReduceSpec, GpuVecKernelSpec};
+import gpu_perf_opt_spv.{gpu_emit_bfly_reduce_spv};
+import gpu_perf_opt_spv_vec.{gpu_emit_vec_kernel_spv};
+import kernel_verify.{KvSpirvAudit, kv_spirv_r8_self_check, kv_verify_spirv_words};
+import ptx_cuda_verify.{kv_cr4_self_check, kv_verify_ptx_text};
+import x64_full.bytes_util.{fill_ints};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{TIER_BASELINE_MASK};
+import zir_to_ptx_lower.{zir_lower_to_ptx};
+import zir_to_spirv_lower.{zir_lower_to_spirv_words};
+
+local SPV_MAGIC = 119734787;
+
+local SPV_V12 = 66048;
+
+local SPV_MAIN_W = 1852399981;
+
+local spv_op(wc: int, op: int) -> int = shl(wc, 16) + op;
+
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+    hb = hay.bytes();
+    nb = needle.bytes();
+    if nb.len == 0 || nb.len > hb.len { false } else {
+        lim = hb.len - nb.len;
+        loop i {
+            initial .found = false;
+            while i <= lim && !found;
+            ok = loop k {
+                initial .m = true;
+                while k < nb.len && m;
+                m' = hb[i + k] == nb[k];
+            }.m;
+            if ok {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+local flat_insns(insns: [[int]]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < insns.len;
+    out' = out.concat(insns[i]);
+}.out;
+
+local mk_spv_mod(bnd: int, lx: int, decls: [[int]], body: [[int]]) -> [int] {
+    (vty, fty) = (bnd - 2, bnd - 1);
+    hdr = [
+        SPV_MAGIC,
+        SPV_V12,
+        0,
+        bnd,
+        0,
+        spv_op(2, 17),
+        1,
+        spv_op(3, 14),
+        0,
+        1,
+        spv_op(5, 15),
+        5,
+        1,
+        SPV_MAIN_W,
+        0,
+        spv_op(6, 16),
+        1,
+        17,
+        lx,
+        1,
+        1,
+    ];
+    fn_open = [[spv_op(2, 19), vty], [spv_op(3, 33), fty, vty], [spv_op(5, 54), vty, 1, 0, fty]];
+    fn_close = [[spv_op(1, 56)]];
+    hdr.concat(flat_insns(decls.concat(fn_open).concat(body).concat(fn_close)))
+}
+
+/// Builds a 1-block Low-ZIR `f64` kernel computing `(x * x + x) - x`.
+local mk_zir_f64_alu_ir() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [5],
+    ops: [IR[#param], IR[#fmul], IR[#fadd], IR[#fsub], IR[#ret]],
+    types: [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#f64]],
+    a0: [0, 0, 1, 2, 3],
+    a1: [0, 0, 0, 0, 0],
+    a2: fill_ints(5, 0),
+    imm: fill_ints(5, 0),
+    secret: fill_ints(5, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a 1-block Low-ZIR pointer load/store kernel with immediate byte displacement [disp].
+local mk_zir_align_ir(disp: int) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [6],
+    ops: [IR[#param], IR[#param], IR[#const_i64], IR[#load_f64], IR[#store_f64], IR[#ret]],
+    types: [TY[#word_ptr], TY[#word_ptr], TY[#i64], TY[#f64], TY[#f64], TY[#i64]],
+    a0: [0, 0, 0, 0, 1, 2],
+    a1: [0, 0, 0, 0, 3, 0],
+    a2: fill_ints(6, 0),
+    imm: [0, 1, 0, disp, 0, 0],
+    secret: fill_ints(6, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Verifies `zir_to_ptx_lower` emits strict `.rn.f64` matching SPIR-V `NoContraction` + negative control.
+local test_zir_f64_noncontract_parity() -> bool {
+    fn = mk_zir_f64_alu_ir();
+    ptx_ok = match zir_lower_to_ptx(fn) {
+        (ptx is Utf8String) -> {
+            has_rn = has_sub(ptx, "mul.rn.f64")
+                && has_sub(ptx, "add.rn.f64")
+                && has_sub(ptx, "sub.rn.f64")
+                && !has_sub(ptx, "fma.rn.f64");
+            v_ok = match kv_verify_ptx_text(ptx) { 0 -> true, _ -> false };
+            fp_ok = match gpu_verify_ptx_noncontract_f64(ptx, false) {
+                (a is GpuPtxFpAudit) -> a.mul_rn_f64_count == 1
+                    && a.add_rn_f64_count == 1
+                    && a.sub_rn_f64_count == 1
+                    && a.fma_f64_count == 0,
+                _ -> false,
+            };
+            has_rn && v_ok && fp_ok
+        },
+        _ -> false,
+    };
+    spv_ok = match zir_lower_to_spirv_words(fn) {
+        (ws is [int]) -> {
+            v_ok = match kv_verify_spirv_words(ws) { (is KvSpirvAudit) -> true, _ -> false };
+            fp_ok = match gpu_verify_spirv_noncontract_f64(ws, false) {
+                (a is GpuSpvFpAudit) -> a.has_preserve_f64
+                    && a.fmul_count == 1
+                    && a.fadd_count == 1
+                    && a.fsub_count == 1
+                    && a.nocontr_count >= 3,
+                _ -> false,
+            };
+            v_ok && fp_ok
+        },
+        _ -> false,
+    };
+    bad_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .reg .f64 %fd<3>;\n  add.f64 %fd2, %fd0, %fd1;\n  ret;\n}\n";
+    neg_ok = match gpu_verify_ptx_noncontract_f64(bad_ptx, false) { #ptxUnroundedF64Op -> true, _ -> false };
+    ptx_ok && spv_ok && neg_ok
+}
+
+/// Verifies `gpu_perf_opt_ptx` vs `gpu_perf_opt_spv` strict `.rn`, `@approx`, and 16B/8B alignment fallback.
+local test_perf_opt_ptx_spv_rounding_and_vec_parity() -> bool {
+    bspec = GpuBflyReduceSpec(op: #sum, dtype: #f64, block_threads: 64, use_shuffle: true);
+    bfly_ok = match (gpu_emit_bfly_reduce_ptx(bspec), gpu_emit_bfly_reduce_spv(bspec)) {
+        ((ptx is Utf8String), (spv is [int])) -> {
+            p_fp = match gpu_verify_ptx_noncontract_f64(ptx, false) {
+                (is GpuPtxFpAudit) -> true,
+                _ -> false,
+            };
+            s_fp = match gpu_verify_spirv_noncontract_f64(spv, false) {
+                (is GpuSpvFpAudit) -> true,
+                _ -> false,
+            };
+            has_sub(ptx, "add.rn.f64") && p_fp && s_fp
+        },
+        _ -> false,
+    };
+    vspec16 = GpuVecKernelSpec(
+        kind: #vecStencil,
+        dtype: #f64,
+        block_threads: 64,
+        align_bytes: 16,
+        contiguous: true,
+        approx: false,
+    );
+    vec16_ok = match (gpu_emit_vec_kernel_ptx(vspec16), gpu_emit_vec_kernel_spv(vspec16)) {
+        ((ptx is Utf8String), (spv is [int])) -> {
+            p_fp = match gpu_verify_ptx_noncontract_f64(ptx, false) {
+                (is GpuPtxFpAudit) -> true,
+                _ -> false,
+            };
+            s_fp = match gpu_verify_spirv_noncontract_f64(spv, false) {
+                (is GpuSpvFpAudit) -> true,
+                _ -> false,
+            };
+            has_sub(ptx, "ld.global.v2.f64")
+                && has_sub(ptx, "st.global.v2.f64")
+                && has_sub(ptx, "mul.rn.f64")
+                && has_sub(ptx, "add.rn.f64")
+                && p_fp
+                && s_fp
+        },
+        _ -> false,
+    };
+    vec8_ok = match gpu_emit_vec_kernel_ptx(vspec16 with { align_bytes = 8 }) {
+        (ptx is Utf8String) -> !has_sub(ptx, ".v2.f64") && has_sub(ptx, "ld.global.f64"),
+        _ -> false,
+    };
+    dspec = vspec16 with { kind = #vecDot };
+    dot_strict_ok = match gpu_emit_vec_kernel_ptx(dspec) {
+        (ptx is Utf8String) -> match gpu_verify_ptx_noncontract_f64(ptx, false) {
+            (is GpuPtxFpAudit) -> true,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    dot_approx_ok = match gpu_emit_vec_kernel_ptx(dspec with { approx = true }) {
+        (ptx is Utf8String) -> {
+            a_ok = match gpu_verify_ptx_noncontract_f64(ptx, true) {
+                (a is GpuPtxFpAudit) -> a.fma_f64_count >= 1,
+                _ -> false,
+            };
+            neg_strict = match gpu_verify_ptx_noncontract_f64(ptx, false) {
+                #ptxForbiddenFma -> true,
+                _ -> false,
+            };
+            a_ok && neg_strict
+        },
+        _ -> false,
+    };
+    bfly_ok && vec16_ok && vec8_ok && dot_strict_ok && dot_approx_ok
+}
+
+/// Verifies `gpu_parity_emit` non-`@approx` `#elemwiseF64` + `#warpReduce` differential PTX/SPIR-V execution.
+local test_parity_kernels_noncontract_and_diff_exec() -> bool {
+    elem_ok = match gp_lower_parity_bundle(gp_default_spec(#elemwiseF64)) {
+        (b is GpuParityBundle) -> {
+            p_fp = match gpu_verify_ptx_noncontract_f64(b.ptx_text, false) {
+                (a is GpuPtxFpAudit) -> a.mul_rn_f64_count == 1
+                    && a.add_rn_f64_count == 1
+                    && a.fma_f64_count == 0,
+                _ -> false,
+            };
+            s_fp = match gpu_verify_spirv_noncontract_f64(b.spirv_words, false) {
+                (a is GpuSpvFpAudit) -> a.has_preserve_f64
+                    && a.fmul_count == 1
+                    && a.fadd_count == 1
+                    && a.nocontr_count >= 2,
+                _ -> false,
+            };
+            p_fp && s_fp && gp_diff_verify_elemwise(b.spirv_words, b.ptx_text, 64)
+        },
+        _ -> false,
+    };
+    red_ok = match gp_lower_parity_bundle(gp_default_spec(#warpReduce)) {
+        (b is GpuParityBundle) -> has_sub(b.ptx_text, "add.rn.f32")
+            && gp_diff_verify_reduce(b.spirv_words, b.ptx_text, 128),
+        _ -> false,
+    };
+    elem_ok && red_ok
+}
+
+/// Verifies PTX `bar.sync` uniformity, target/SMEM guards, and Low-ZIR 8B alignment rejection parity.
+local test_ptx_bar_sync_and_align_controls() -> bool {
+    uni_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .reg .u32 %r0;\n  mov.u32 %r0, %tid.x;\n  bar.sync 0;\n  ret;\n}\n";
+    div_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .reg .u32 %r0; .reg .pred %p0;\n  mov.u32 %r0, %tid.x;\n"
+        ++ "  setp.eq.u32 %p0, %r0, 0;\n  @%p0 bra L_SKIP;\n  bar.sync 0;\nL_SKIP:\n  ret;\n}\n";
+    bad_tgt = ".version 8.0\n.target sm_70\n.address_size 64\n.visible .entry k() { ret; }\n";
+    big_sm = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .shared .align 8 .f64 big[8192];\n  ret;\n}\n";
+    u_ok = match kv_verify_ptx_text(uni_ptx) { 1 -> true, _ -> false };
+    d_rej = match kv_verify_ptx_text(div_ptx) { #divergentBarrier -> true, _ -> false };
+    t_rej = match kv_verify_ptx_text(bad_tgt) { #invalidPtxTarget -> true, _ -> false };
+    s_rej = match kv_verify_ptx_text(big_sm) { #smemLimitExceeded -> true, _ -> false };
+    al_ok = match (zir_lower_to_ptx(mk_zir_align_ir(8)), zir_lower_to_spirv_words(mk_zir_align_ir(8))) {
+        ((is Utf8String), (is [int])) -> true,
+        _ -> false,
+    };
+    al_rej = match (zir_lower_to_ptx(mk_zir_align_ir(4)), zir_lower_to_spirv_words(mk_zir_align_ir(4))) {
+        (#unalignedAccess, #unalignedAccess) -> true,
+        _ -> false,
+    };
+    u_ok && d_rej && t_rej && s_rej && al_ok && al_rej
+}
+
+/// Builds a SPIR-V module with a valid structured loop followed by a post-loop branch (merged or unmerged).
+local mk_post_loop_branch_spv(with_sel_merge: bool, div_cond: bool) -> [int] {
+    decls = [
+        [spv_op(4, 71), 6, 11, 28],
+        [spv_op(4, 21), 2, 32, 0],
+        [spv_op(2, 20), 3],
+        [spv_op(4, 23), 4, 2, 3],
+        [spv_op(4, 32), 5, 1, 4],
+        [spv_op(4, 59), 5, 6, 1],
+        [spv_op(3, 41), 3, 7],
+        [spv_op(4, 43), 2, 8, 0],
+    ];
+    cond_id = if div_cond then 18 else 7;
+    div_insns = if div_cond {
+        [[spv_op(4, 61), 4, 16, 6], [spv_op(5, 81), 2, 17, 16, 0], [spv_op(5, 170), 3, 18, 17, 8]]
+    } else { [] };
+    sel_m = if with_sel_merge then [[spv_op(3, 247), 15, 0]] else [];
+    body = [
+        [spv_op(2, 248), 10],
+        [spv_op(2, 249), 11],
+        [spv_op(2, 248), 11],
+        [spv_op(4, 246), 13, 12, 0],
+        [spv_op(4, 250), 7, 12, 13],
+        [spv_op(2, 248), 12],
+        [spv_op(2, 249), 11],
+        [spv_op(2, 248), 13],
+    ]
+        .concat(div_insns)
+        .concat(sel_m)
+        .concat(
+            [
+                [spv_op(4, 250), cond_id, 14, 15],
+                [spv_op(2, 248), 14],
+                [spv_op(2, 249), 15],
+                [spv_op(2, 248), 15],
+                [spv_op(1, 253)],
+            ],
+        );
+    mk_spv_mod(24, 64, decls, body)
+}
+
+/// Regression tests for SPIR-V `lp_depth` scope-exit bug (post-loop unmerged branch must fail closed).
+local test_spirv_lp_depth_post_loop_regression() -> bool {
+    merged_ok = match kv_verify_spirv_words(mk_post_loop_branch_spv(true, false)) {
+        (is KvSpirvAudit) -> true,
+        _ -> false,
+    };
+    unm_uni_rej = match kv_verify_spirv_words(mk_post_loop_branch_spv(false, false)) {
+        #invalidSpirvBody -> true,
+        _ -> false,
+    };
+    unm_div_rej = match kv_verify_spirv_words(mk_post_loop_branch_spv(false, true)) {
+        #divergentBarrier -> true,
+        _ -> false,
+    };
+    merged_ok && unm_uni_rej && unm_div_rej
+}
+
+/// Regression tests for SPIR-V missing block terminator rejection, header checks, and verifier self-checks.
+local test_spirv_missing_terminator_and_headers() -> bool {
+    miss_term = mk_spv_mod(16, 64, [], [[spv_op(2, 248), 10], [spv_op(2, 248), 11], [spv_op(1, 253)]]);
+    mt_rej = match kv_verify_spirv_words(miss_term) { #invalidSpirvBody -> true, _ -> false };
+    good_term = mk_spv_mod(
+        16,
+        64,
+        [],
+        [[spv_op(2, 248), 10], [spv_op(2, 249), 11], [spv_op(2, 248), 11], [spv_op(1, 253)]],
+    );
+    gt_ok = match kv_verify_spirv_words(good_term) { (is KvSpirvAudit) -> true, _ -> false };
+    bad_hdr = good_term.set(0, 12345);
+    bh_rej = match kv_verify_spirv_words(bad_hdr) { #invalidSpirvHeader -> true, _ -> false };
+    sc_ok = kv_spirv_r8_self_check() == 63 && kv_cr4_self_check() == 4095;
+    mt_rej && gt_ok && bh_rej && sc_ok
+}
+
+/// CLI entrypoint running all GPU PTX + SPIR-V parity & regression tests; returns `0` on pass, `1` on fail.
+main() -> int {
+    ok = test_zir_f64_noncontract_parity()
+        && test_perf_opt_ptx_spv_rounding_and_vec_parity()
+        && test_parity_kernels_noncontract_and_diff_exec()
+        && test_ptx_bar_sync_and_align_controls()
+        && test_spirv_lp_depth_post_loop_regression()
+        && test_spirv_missing_terminator_and_headers();
+    if ok then 0 else 1
+}
