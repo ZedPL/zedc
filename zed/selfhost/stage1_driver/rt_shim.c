@@ -6569,17 +6569,160 @@ enum {
     S1_OP_RAT_MAX = 22
 };
 
-static int s1_val_eq_scalar_vs_rc(int64_t sc, int64_t rc);
-static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t root_id);
-static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t root_id);
+/* Deterministic 31-bit FNV-1a non-atom union discriminator tags (`s1_non_atom_tag_id`). */
+#define S1_TAG_NA_INT      0x6939cce8LL  /* atom_tag_id("__na_int") */
+#define S1_TAG_NA_BOOL     0x5862bfb3LL  /* atom_tag_id("__na_bool") */
+#define S1_TAG_NA_F64      0x26cfad71LL  /* atom_tag_id("__na_f64") */
+#define S1_TAG_NA_UNIT     0x131d8e05LL  /* atom_tag_id("__na_unit") */
+#define S1_TAG_NA_MAINARGS 0x45d4af9fLL  /* atom_tag_id("__na_mainArgs") */
+#define S1_TAG_NA_FW_F32   0x672e9a2dLL  /* atom_tag_id("__na_fw:f32") */
+#define S1_TAG_NA_FW_F16   0x53293403LL  /* atom_tag_id("__na_fw:f16") */
+#define S1_TAG_NA_FW_BF16  0x51b0cc9dLL  /* atom_tag_id("__na_fw:bf16") */
+#define S1_TAG_NA_FW_F8E4  0x2c08fcb9LL  /* atom_tag_id("__na_fw:f8e4m3") */
+#define S1_TAG_NA_FW_F8E5  0x483ba715LL  /* atom_tag_id("__na_fw:f8e5m2") */
+#define S1_TAG_NA_STR      0x751d5b7eLL  /* atom_tag_id("__na_str") */
+#define S1_TAG_NA_BYTES    0x34592eb2LL  /* atom_tag_id("__na_bytes") */
+#define S1_TAG_NA_RAT      0x67945b1aLL  /* atom_tag_id("__na_rat") */
+#define S1_TAG_NA_ISET     0x34d3b36aLL  /* atom_tag_id("__na_iset") */
+#define S1_TAG_NA_ZSET     0x0aa57dddLL  /* atom_tag_id("__na_zset") */
+#define S1_TAG_NA_ARRAY    0x4f99aec4LL  /* atom_tag_id("__na_array") */
+#define S1_TAG_NA_MAP      0x3b115fe7LL  /* atom_tag_id("__na_map") */
+#define S1_TAG_NA_SET      0x7d46b61dLL  /* atom_tag_id("__na_set") */
+#define S1_TAG_NA_RECORD   0x23837d8eLL  /* atom_tag_id("__na_record") */
+#define S1_TAG_NA_FN       0x17ac91e7LL  /* atom_tag_id("__na_fn") */
 
-static int s1_box_eq_fmask(int64_t a, int64_t b, uint64_t fmask) {
+static inline int64_t s1_fnv1a_31_bytes(const char *s, size_t n) {
+    uint32_t acc = 2166136261u;
+    for (size_t i = 0u; i < n; ++i) {
+        acc = ((acc ^ (uint32_t)(uint8_t)s[i]) * 16777619u) & 0x7FFFFFFFu;
+    }
+    return acc == 0u ? 1LL : (int64_t)acc;
+}
+
+static inline int64_t s1_tuple_v20_tag(uint32_t nw) {
+    char buf[24];
+    memcpy(buf, "__na_tuple:", 11u);
+    size_t len = 11u;
+    if (nw == 0u) {
+        buf[len++] = '0';
+    } else {
+        char tmp[12];
+        size_t t = 0u;
+        uint32_t x = nw;
+        while (x > 0u) { tmp[t++] = (char)('0' + (x % 10u)); x /= 10u; }
+        while (t > 0u) buf[len++] = tmp[--t];
+    }
+    return s1_fnv1a_31_bytes(buf, len);
+}
+
+static inline int s1_tag_is_na_scalar(int64_t tag) {
+    return tag == S1_TAG_NA_INT
+        || tag == S1_TAG_NA_BOOL
+        || tag == S1_TAG_NA_F64
+        || tag == S1_TAG_NA_UNIT
+        || tag == S1_TAG_NA_MAINARGS
+        || tag == S1_TAG_NA_FW_F32
+        || tag == S1_TAG_NA_FW_F16
+        || tag == S1_TAG_NA_FW_BF16
+        || tag == S1_TAG_NA_FW_F8E4
+        || tag == S1_TAG_NA_FW_F8E5;
+}
+
+static inline int s1_pair_is_tagged_union_shape(const S1RcHdr *h) {
+    uint32_t aux = s1_hdr_aux(h);
+    return aux != S1_PAIR_W0_RC
+        && aux != S1_PAIR_BOTH_RC
+        && !(aux == S1_PAIR_NONE && s1_hdr_hi48(h) == S1_PAIR_HI_RANGE);
+}
+
+static inline int s1_pair_is_untagged_box(const S1RcHdr *h, const int64_t *p) {
+    return p[0] == 0 && s1_pair_is_tagged_union_shape(h);
+}
+
+static inline int s1_tag_matches_rc_obj(int64_t tag, const S1RcHdr *oh) {
+    if (tag == 0) return 1;
+    uint32_t ok = s1_hdr_kind(oh);
+    if (ok == S1_KIND_STR) {
+        uint32_t oa = s1_hdr_aux(oh);
+        if (oa == 0u) return tag == S1_TAG_NA_STR || tag == S1_TAG_NA_BYTES;
+        if (oa == S1_AUX_RAT) return tag == S1_TAG_NA_RAT;
+        if (oa == S1_AUX_ISET) return tag == S1_TAG_NA_ISET;
+        return 0;
+    }
+    if (ok == S1_KIND_ARR) return tag == S1_TAG_NA_ARRAY;
+    if (ok == S1_KIND_MAP_NODE) {
+        return tag == S1_TAG_NA_ZSET || tag == S1_TAG_NA_MAP || tag == S1_TAG_NA_SET;
+    }
+    if (ok == S1_KIND_BOX) {
+        if (tag == S1_TAG_NA_RECORD) return 1;
+        return tag == s1_tuple_v20_tag(s1_hdr_aux(oh));
+    }
+    if (ok == S1_KIND_PAIR) return tag == S1_TAG_NA_FN;
+    return 0;
+}
+
+static inline int s1_rc_pair_is_f64_nan(int64_t p_i64) {
+    if (p_i64 == 0) return 0;
+    const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)p_i64);
+    if (s1_hdr_kind(h) == S1_KIND_PAIR && s1_pair_is_tagged_union_shape(h)) {
+        const int64_t *p = (const int64_t *)(uintptr_t)p_i64;
+        if (!s1_pair_w1_is_rc(h, p) && p[0] == S1_TAG_NA_F64) {
+            return !s1_f64_bits_eq(p[1], p[1]);
+        }
+    }
+    return 0;
+}
+
+static inline int s1_desc_find_tag(
+    const int64_t *desc, int64_t off, int64_t tag, int64_t *out_pid
+) {
+    int64_t nent = desc[off + 1];
+    for (int64_t k = 0; k < nent; ++k) {
+        if (desc[off + 2 + k * 2] == tag) {
+            *out_pid = desc[off + 3 + k * 2];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int s1_val_eq_scalar_vs_rc_mode(int64_t sc, int64_t rc, int expect_f64);
+static int s1_val_eq_scalar_vs_rc(int64_t sc, int64_t rc);
+static int s1_val_eq_desc_id_rc(
+    int64_t a, int64_t b, const int64_t *desc, int64_t root_id, int init_a_rc, int init_b_rc
+);
+static int s1_val_cmp_desc_id_rc(
+    int64_t a, int64_t b, const int64_t *desc, int64_t root_id, int init_a_rc, int init_b_rc
+);
+
+static int s1_box_eq_fmask_rc(int64_t a, int64_t b, uint64_t fmask, int a_rc, int b_rc) {
+    if (a_rc == 0 && b_rc == 0) {
+        return (fmask & 2ULL) ? s1_f64_bits_eq(a, b) : s1_scalar_eq(a, b);
+    }
+    if (a_rc == 0 && b_rc == 1) return s1_val_eq_scalar_vs_rc_mode(a, b, (fmask & 2ULL) != 0ULL);
+    if (a_rc == 1 && b_rc == 0) return s1_val_eq_scalar_vs_rc_mode(b, a, (fmask & 2ULL) != 0ULL);
     if (a == 0 || b == 0) return a == b ? 1 : 0;
-    if (!s1_is_heap_ptr(a) || !s1_is_heap_ptr(b)) return 0;
+    if ((a_rc < 0 && !s1_is_heap_ptr(a)) || (b_rc < 0 && !s1_is_heap_ptr(b))) return 0;
     const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)a);
     const S1RcHdr *hb = s1_chdr((const void *)(uintptr_t)b);
     uint32_t ka = s1_hdr_kind(ha), kb = s1_hdr_kind(hb);
-    if (ka != kb) return 0;
+    if (ka != kb) {
+        if (ka == S1_KIND_PAIR) {
+            const int64_t *pa = (const int64_t *)(uintptr_t)a;
+            if (s1_pair_is_tagged_union_shape(ha) && s1_pair_w1_is_rc(ha, pa)
+                && s1_tag_matches_rc_obj(pa[0], hb)) {
+                return s1_box_eq_fmask_rc(pa[1], b, fmask, 1, 1);
+            }
+        }
+        if (kb == S1_KIND_PAIR) {
+            const int64_t *pb = (const int64_t *)(uintptr_t)b;
+            if (s1_pair_is_tagged_union_shape(hb) && s1_pair_w1_is_rc(hb, pb)
+                && s1_tag_matches_rc_obj(pb[0], ha)) {
+                return s1_box_eq_fmask_rc(a, pb[1], fmask, 1, 1);
+            }
+        }
+        return 0;
+    }
     if (ka == S1_KIND_BOX) {
         uint32_t na = s1_hdr_aux(ha), nb = s1_hdr_aux(hb);
         if (na != nb) return 0;
@@ -6587,13 +6730,19 @@ static int s1_box_eq_fmask(int64_t a, int64_t b, uint64_t fmask) {
         const int64_t *pa = (const int64_t *)(uintptr_t)a;
         const int64_t *pb = (const int64_t *)(uintptr_t)b;
         for (uint32_t i = 0u; i < na; ++i) {
+            int ra = i < 48u && (((rca >> i) & 1ULL) != 0ULL);
+            int rb = i < 48u && (((rcb >> i) & 1ULL) != 0ULL);
             if (i < 48u && (((fmask >> i) & 1ULL) != 0ULL)) {
-                if (!s1_f64_bits_eq(pa[i], pb[i])) return 0;
+                if (!ra && !rb) { if (!s1_f64_bits_eq(pa[i], pb[i])) return 0; }
+                else if (ra && !rb) { if (!s1_val_eq_scalar_vs_rc_mode(pb[i], pa[i], 1)) return 0; }
+                else if (!ra && rb) { if (!s1_val_eq_scalar_vs_rc_mode(pa[i], pb[i], 1)) return 0; }
+                else { if (!s1_box_eq_fmask_rc(pa[i], pb[i], 2ULL, 1, 1)) return 0; }
             } else {
-                int ra = i < 48u && (((rca >> i) & 1ULL) != 0ULL);
-                int rb = i < 48u && (((rcb >> i) & 1ULL) != 0ULL);
-                if (ra && rb) { if (!s1_val_eq(pa[i], pb[i])) return 0; }
-                else if (!ra && !rb) { if (!s1_scalar_eq(pa[i], pb[i])) return 0; }
+                if (ra && rb) {
+                    if (pa[i] == pb[i] ? s1_rc_pair_is_f64_nan(pa[i]) : !s1_val_eq(pa[i], pb[i])) {
+                        return 0;
+                    }
+                } else if (!ra && !rb) { if (!s1_scalar_eq(pa[i], pb[i])) return 0; }
                 else if (ra) { if (!s1_val_eq_scalar_vs_rc(pb[i], pa[i])) return 0; }
                 else { if (!s1_val_eq_scalar_vs_rc(pa[i], pb[i])) return 0; }
             }
@@ -6608,13 +6757,22 @@ static int s1_box_eq_fmask(int64_t a, int64_t b, uint64_t fmask) {
         int w0_rc_b = (aux_b == S1_PAIR_W0_RC || aux_b == S1_PAIR_BOTH_RC);
         int w1_rc_a = s1_pair_w1_is_rc(ha, pa);
         int w1_rc_b = s1_pair_w1_is_rc(hb, pb);
-        if ((fmask & 1ULL) != 0ULL) { if (!s1_f64_bits_eq(pa[0], pb[0])) return 0; }
-        else if (w0_rc_a && w0_rc_b) { if (!s1_val_eq(pa[0], pb[0])) return 0; }
-        else if (!w0_rc_a && !w0_rc_b) { if (!s1_scalar_eq(pa[0], pb[0])) return 0; }
-        else if (w0_rc_a) { if (!s1_val_eq_scalar_vs_rc(pb[0], pa[0])) return 0; }
-        else { if (!s1_val_eq_scalar_vs_rc(pa[0], pb[0])) return 0; }
-        if ((fmask & 2ULL) != 0ULL) { if (!s1_f64_bits_eq(pa[1], pb[1])) return 0; }
-        else if (w1_rc_a && w1_rc_b) { if (!s1_val_eq(pa[1], pb[1])) return 0; }
+        int cross_f64 = !w0_rc_a && !w0_rc_b && !w1_rc_a && !w1_rc_b
+            && s1_pair_is_tagged_union_shape(ha) && s1_pair_is_tagged_union_shape(hb)
+            && ((pa[0] == 0 && pb[0] == S1_TAG_NA_F64) || (pb[0] == 0 && pa[0] == S1_TAG_NA_F64));
+        if (!cross_f64) {
+            if ((fmask & 1ULL) != 0ULL) { if (!s1_f64_bits_eq(pa[0], pb[0])) return 0; }
+            else if (w0_rc_a && w0_rc_b) { if (!s1_val_eq(pa[0], pb[0])) return 0; }
+            else if (!w0_rc_a && !w0_rc_b) { if (!s1_scalar_eq(pa[0], pb[0])) return 0; }
+            else if (w0_rc_a) { if (!s1_val_eq_scalar_vs_rc(pb[0], pa[0])) return 0; }
+            else { if (!s1_val_eq_scalar_vs_rc(pa[0], pb[0])) return 0; }
+        }
+        if ((fmask & 2ULL) != 0ULL || cross_f64) {
+            if (!w1_rc_a && !w1_rc_b) { if (!s1_f64_bits_eq(pa[1], pb[1])) return 0; }
+            else if (w1_rc_a && !w1_rc_b) { if (!s1_val_eq_scalar_vs_rc_mode(pb[1], pa[1], 1)) return 0; }
+            else if (!w1_rc_a && w1_rc_b) { if (!s1_val_eq_scalar_vs_rc_mode(pa[1], pb[1], 1)) return 0; }
+            else { if (!s1_val_eq(pa[1], pb[1])) return 0; }
+        } else if (w1_rc_a && w1_rc_b) { if (!s1_val_eq(pa[1], pb[1])) return 0; }
         else if (!w1_rc_a && !w1_rc_b) { if (!s1_scalar_eq(pa[1], pb[1])) return 0; }
         else if (w1_rc_a) { if (!s1_val_eq_scalar_vs_rc(pb[1], pa[1])) return 0; }
         else { if (!s1_val_eq_scalar_vs_rc(pa[1], pb[1])) return 0; }
@@ -6623,16 +6781,35 @@ static int s1_box_eq_fmask(int64_t a, int64_t b, uint64_t fmask) {
     return s1_val_eq(a, b) != 0 ? 1 : 0;
 }
 
-static inline int s1_elem_eq_typed(int64_t a, int64_t b, int64_t mode, uint32_t auto_rc) {
-    if (mode == S1_EQ_MODE_STR) return s1_str_eq(a, b) != 0;
-    if (mode == S1_EQ_MODE_F64) return s1_f64_bits_eq(a, b);
-    if (mode == S1_EQ_MODE_VAL) return auto_rc ? (s1_val_eq(a, b) != 0) : (s1_scalar_eq(a, b) != 0);
-    if (mode == S1_EQ_MODE_ARR_F64) return s1_arr_eq_f64(a, b) != 0;
-    if ((mode & 15LL) == S1_EQ_MODE_BOX_FMASK) return s1_box_eq_fmask(a, b, (uint64_t)mode >> 4);
-    if ((mode & 7LL) == S1_EQ_MODE_DESC_TAG) {
-        return s1_val_eq_desc_id(a, b, (const int64_t *)(uintptr_t)(mode & ~7LL), 2);
+static inline int s1_elem_eq_typed_rc(int64_t a, int64_t b, int64_t mode, int a_rc, int b_rc) {
+    if (mode == S1_EQ_MODE_STR) {
+        if (a_rc == 0 && b_rc == 0) return s1_scalar_eq(a, b) != 0;
+        if (a_rc == 0 && b_rc == 1) return s1_val_eq_scalar_vs_rc(a, b) != 0;
+        if (a_rc == 1 && b_rc == 0) return s1_val_eq_scalar_vs_rc(b, a) != 0;
+        return s1_str_eq(a, b) != 0;
     }
-    return auto_rc ? (s1_val_eq(a, b) != 0) : (s1_scalar_eq(a, b) != 0);
+    if (mode == S1_EQ_MODE_F64) {
+        if (a_rc == 0 && b_rc == 0) return s1_f64_bits_eq(a, b);
+        if (a_rc == 0 && b_rc == 1) return s1_val_eq_scalar_vs_rc_mode(a, b, 1) != 0;
+        if (a_rc == 1 && b_rc == 0) return s1_val_eq_scalar_vs_rc_mode(b, a, 1) != 0;
+        return s1_box_eq_fmask_rc(a, b, 2ULL, 1, 1) != 0;
+    }
+    if (mode == S1_EQ_MODE_ARR_F64) {
+        if (a_rc == 0 && b_rc == 0) return s1_scalar_eq(a, b) != 0;
+        if (a_rc == 0 && b_rc == 1) return s1_val_eq_scalar_vs_rc(a, b) != 0;
+        if (a_rc == 1 && b_rc == 0) return s1_val_eq_scalar_vs_rc(b, a) != 0;
+        return s1_arr_eq_f64(a, b) != 0;
+    }
+    if ((mode & 15LL) == S1_EQ_MODE_BOX_FMASK) {
+        return s1_box_eq_fmask_rc(a, b, (uint64_t)mode >> 4, a_rc, b_rc);
+    }
+    if ((mode & 7LL) == S1_EQ_MODE_DESC_TAG) {
+        return s1_val_eq_desc_id_rc(a, b, (const int64_t *)(uintptr_t)(mode & ~7LL), 2, a_rc, b_rc);
+    }
+    if (a_rc == 0 && b_rc == 0) return s1_scalar_eq(a, b) != 0;
+    if (a_rc == 0 && b_rc == 1) return s1_val_eq_scalar_vs_rc(a, b) != 0;
+    if (a_rc == 1 && b_rc == 0) return s1_val_eq_scalar_vs_rc(b, a) != 0;
+    return s1_val_eq(a, b) != 0;
 }
 
 int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
@@ -6646,11 +6823,14 @@ int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
     }
     for (int64_t i = 0; i < a->len; ++i) {
         int64_t va = s1_arr_at(a, i), vb = s1_arr_at(b, i);
-        if (va == vb) continue;
         if (erc_a && erc_b) {
+            if (va == vb) {
+                if (s1_rc_pair_is_f64_nan(va)) return 0;
+                continue;
+            }
             if (va != 0 && vb != 0 && s1_val_eq(va, vb)) continue;
         } else if (!erc_a && !erc_b) {
-            if (s1_scalar_eq(va, vb)) continue;
+            if (va == vb || s1_scalar_eq(va, vb)) continue;
         } else if (erc_a) {
             if (s1_val_eq_scalar_vs_rc(vb, va)) continue;
         } else {
@@ -6663,19 +6843,20 @@ int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
 
 int64_t s1_arr_eq_typed(int64_t a_ptr, int64_t b_ptr, int64_t mode) {
     if (mode == 0 || mode == 1 || mode == 3) return s1_arr_eq(a_ptr, b_ptr);
-    if (mode == 2) return s1_arr_eq_f64(a_ptr, b_ptr);
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
     if (a->len != b->len) return 0;
-    uint32_t erc = s1_arr_elem_rc(a) | s1_arr_elem_rc(b);
+    uint32_t erc_a = s1_arr_elem_rc(a), erc_b = s1_arr_elem_rc(b);
+    if (mode == 2 && !erc_a && !erc_b) return s1_arr_eq_f64(a_ptr, b_ptr);
     for (int64_t i = 0; i < a->len; ++i) {
-        if (!s1_elem_eq_typed(s1_arr_at(a, i), s1_arr_at(b, i), mode, erc)) return 0;
+        if (!s1_elem_eq_typed_rc(s1_arr_at(a, i), s1_arr_at(b, i), mode, (int)erc_a, (int)erc_b)) return 0;
     }
     return 1;
 }
 
 int64_t s1_val_eq_typed(int64_t a, int64_t b, int64_t mode) {
-    return s1_elem_eq_typed(a, b, mode, 1u) ? 1 : 0;
+    int is_sc = (mode == S1_EQ_MODE_SCALAR || mode == S1_EQ_MODE_F64);
+    return s1_elem_eq_typed_rc(a, b, mode, is_sc ? 0 : 1, is_sc ? 0 : 1) ? 1 : 0;
 }
 
 int64_t s1_str_split(int64_t s_ptr, int64_t sep_ptr) {
@@ -9835,8 +10016,9 @@ int64_t s1_math_popcnt(int64_t x) {
 int64_t s1_arr_contains(int64_t arr_ptr, int64_t val, int64_t mode) {
     const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     uint32_t erc = s1_arr_elem_rc(a);
+    int b_rc = (mode == S1_EQ_MODE_F64) ? 0 : (int)erc;
     for (int64_t i = 0; i < a->len; ++i) {
-        if (s1_elem_eq_typed(s1_arr_at(a, i), val, mode, erc)) return 1;
+        if (s1_elem_eq_typed_rc(s1_arr_at(a, i), val, mode, (int)erc, b_rc)) return 1;
     }
     return 0;
 }
@@ -10898,10 +11080,14 @@ S1Word s1_arr_reduce(int64_t arr_ptr, int64_t clo_ptr, int64_t none_tag) {
     return out;
 }
 
-static int s1_box_cmp_fmask(int64_t a, int64_t b, uint64_t fmask) {
+static int s1_box_cmp_fmask_rc(int64_t a, int64_t b, uint64_t fmask, int a_rc, int b_rc) {
+    if (a_rc == 0 && b_rc == 0) {
+        return (fmask & 2ULL) ? s1_f64_bits_cmp(a, b) : s1_scalar_cmp(a, b);
+    }
+    if (a_rc != b_rc && a_rc >= 0 && b_rc >= 0) return a_rc ? 1 : -1;
     if (a == b) return 0;
     if (a == 0 || b == 0) return a < b ? -1 : 1;
-    if (!s1_is_heap_ptr(a) || !s1_is_heap_ptr(b)) return s1_val_cmp(a, b);
+    if ((a_rc < 0 && !s1_is_heap_ptr(a)) || (b_rc < 0 && !s1_is_heap_ptr(b))) return s1_val_cmp(a, b);
     const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)a);
     const S1RcHdr *hb = s1_chdr((const void *)(uintptr_t)b);
     uint32_t ka = s1_hdr_kind(ha), kb = s1_hdr_kind(hb);
@@ -10949,7 +11135,7 @@ static int s1_box_cmp_fmask(int64_t a, int64_t b, uint64_t fmask) {
 static inline int s1_sort_key_cmp(
     int64_t a, int64_t b, int64_t sort_kind, uint64_t fmask, const int64_t *desc, uint32_t auto_rc
 ) {
-    if (desc != NULL) return s1_val_cmp_desc_id(a, b, desc, 2);
+    if (desc != NULL) return s1_val_cmp_desc_id_rc(a, b, desc, 2, (int)auto_rc, (int)auto_rc);
     if (sort_kind == S1_SORT_KIND_STR) {
         const S1Str *sa = s1_as_str(a), *sb = s1_as_str(b);
         return sa == sb ? 0 : s1_str_cmp_fast_nonnull(sa, sb);
@@ -10958,7 +11144,7 @@ static inline int s1_sort_key_cmp(
     if (sort_kind == S1_SORT_KIND_RAT) return (int)s1_rat_cmp(a, b);
     if (sort_kind == S1_SORT_KIND_VAL) {
         if (!auto_rc) return s1_scalar_cmp(a, b);
-        return fmask != 0ULL ? s1_box_cmp_fmask(a, b, fmask) : s1_val_cmp(a, b);
+        return fmask != 0ULL ? s1_box_cmp_fmask_rc(a, b, fmask, 1, 1) : s1_val_cmp(a, b);
     }
     return auto_rc ? s1_val_cmp(a, b) : s1_scalar_cmp(a, b);
 }
@@ -12541,26 +12727,34 @@ S1Word s1_pmu_stop_read_tagged(int64_t handle, int64_t unavail_tag, int64_t mux_
 #endif
 }
 
-static inline int s1_pair_is_untagged_box(const S1RcHdr *h, const int64_t *p) {
-    uint32_t aux = s1_hdr_aux(h);
-    return p[0] == 0
-        && aux != S1_PAIR_W0_RC
-        && aux != S1_PAIR_BOTH_RC
-        && !(aux == S1_PAIR_NONE && s1_hdr_hi48(h) == S1_PAIR_HI_RANGE);
-}
-
-static int s1_val_eq_scalar_vs_rc(int64_t sc, int64_t rc) {
-    if (rc == 0) return s1_scalar_eq(sc, 0);
+static int s1_val_eq_scalar_vs_rc_mode(int64_t sc, int64_t rc, int expect_f64) {
+    if (rc == 0) return expect_f64 ? s1_f64_bits_eq(sc, 0) : s1_scalar_eq(sc, 0);
     const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)rc);
     while (s1_hdr_kind(h) == S1_KIND_PAIR) {
         const int64_t *p = (const int64_t *)(uintptr_t)rc;
-        if (!s1_pair_is_untagged_box(h, p)) return 0;
-        if (!s1_pair_w1_is_rc(h, p)) return s1_scalar_eq(sc, p[1]);
-        rc = p[1];
-        if (rc == 0) return s1_scalar_eq(sc, 0);
-        h = s1_chdr((const void *)(uintptr_t)rc);
+        if (!s1_pair_is_tagged_union_shape(h)) return 0;
+        int64_t tag = p[0];
+        int w1_rc = s1_pair_w1_is_rc(h, p);
+        if (tag == 0) {
+            if (!w1_rc) {
+                return expect_f64 ? s1_f64_bits_eq(sc, p[1]) : s1_scalar_eq(sc, p[1]);
+            }
+            rc = p[1];
+            if (rc == 0) return expect_f64 ? s1_f64_bits_eq(sc, 0) : s1_scalar_eq(sc, 0);
+            h = s1_chdr((const void *)(uintptr_t)rc);
+            continue;
+        }
+        if (!w1_rc && s1_tag_is_na_scalar(tag)) {
+            if (expect_f64 || tag == S1_TAG_NA_F64) return s1_f64_bits_eq(sc, p[1]);
+            return s1_scalar_eq(sc, p[1]);
+        }
+        return 0;
     }
     return 0;
+}
+
+static int s1_val_eq_scalar_vs_rc(int64_t sc, int64_t rc) {
+    return s1_val_eq_scalar_vs_rc_mode(sc, rc, 0);
 }
 
 int64_t s1_val_eq(int64_t a, int64_t b) {
@@ -12582,30 +12776,12 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
             int bbi = s1_is_bi(cb);
             if (abi || bbi) {
                 if (!abi && s1_is_heap_ptr(ca)) {
-                    const S1RcHdr *ha0 = s1_chdr((const void *)(uintptr_t)ca);
-                    if (s1_hdr_kind(ha0) == S1_KIND_PAIR) {
-                        const int64_t *pa0 = (const int64_t *)(uintptr_t)ca;
-                        if (s1_pair_is_untagged_box(ha0, pa0)) {
-                            if (!s1_pair_w1_is_rc(ha0, pa0)) {
-                                if (!s1_scalar_eq(pa0[1], cb)) { res = 0; goto done; }
-                                continue;
-                            }
-                            ca = pa0[1]; have_pair = 1; continue;
-                        }
-                    }
+                    if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+                    continue;
                 }
                 if (!bbi && s1_is_heap_ptr(cb)) {
-                    const S1RcHdr *hb0 = s1_chdr((const void *)(uintptr_t)cb);
-                    if (s1_hdr_kind(hb0) == S1_KIND_PAIR) {
-                        const int64_t *pb0 = (const int64_t *)(uintptr_t)cb;
-                        if (s1_pair_is_untagged_box(hb0, pb0)) {
-                            if (!s1_pair_w1_is_rc(hb0, pb0)) {
-                                if (!s1_scalar_eq(ca, pb0[1])) { res = 0; goto done; }
-                                continue;
-                            }
-                            cb = pb0[1]; have_pair = 1; continue;
-                        }
-                    }
+                    if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+                    continue;
                 }
                 if (!s1_int_cmp_slow(ca, cb, 4)) { res = 0; goto done; }
                 continue;
@@ -12613,30 +12789,12 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
             int ah = s1_is_heap_ptr(ca), bh = s1_is_heap_ptr(cb);
             if (!ah || !bh) {
                 if (ah) {
-                    const S1RcHdr *ha0 = s1_chdr((const void *)(uintptr_t)ca);
-                    if (s1_hdr_kind(ha0) == S1_KIND_PAIR) {
-                        const int64_t *pa0 = (const int64_t *)(uintptr_t)ca;
-                        if (s1_pair_is_untagged_box(ha0, pa0)) {
-                            if (!s1_pair_w1_is_rc(ha0, pa0)) {
-                                if (!s1_scalar_eq(pa0[1], cb)) { res = 0; goto done; }
-                                continue;
-                            }
-                            ca = pa0[1]; have_pair = 1; continue;
-                        }
-                    }
+                    if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+                    continue;
                 }
                 if (bh) {
-                    const S1RcHdr *hb0 = s1_chdr((const void *)(uintptr_t)cb);
-                    if (s1_hdr_kind(hb0) == S1_KIND_PAIR) {
-                        const int64_t *pb0 = (const int64_t *)(uintptr_t)cb;
-                        if (s1_pair_is_untagged_box(hb0, pb0)) {
-                            if (!s1_pair_w1_is_rc(hb0, pb0)) {
-                                if (!s1_scalar_eq(ca, pb0[1])) { res = 0; goto done; }
-                                continue;
-                            }
-                            cb = pb0[1]; have_pair = 1; continue;
-                        }
-                    }
+                    if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+                    continue;
                 }
                 res = 0;
                 goto done;
@@ -12647,15 +12805,15 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
             if (ka != kb) {
                 if (ka == S1_KIND_PAIR) {
                     const int64_t *pa0 = (const int64_t *)(uintptr_t)ca;
-                    if (s1_pair_is_untagged_box(ha, pa0)) {
-                        if (!s1_pair_w1_is_rc(ha, pa0)) { res = 0; goto done; }
+                    if (s1_pair_is_tagged_union_shape(ha) && s1_pair_w1_is_rc(ha, pa0)
+                        && s1_tag_matches_rc_obj(pa0[0], hb)) {
                         ca = pa0[1]; have_pair = 1; continue;
                     }
                 }
                 if (kb == S1_KIND_PAIR) {
                     const int64_t *pb0 = (const int64_t *)(uintptr_t)cb;
-                    if (s1_pair_is_untagged_box(hb, pb0)) {
-                        if (!s1_pair_w1_is_rc(hb, pb0)) { res = 0; goto done; }
+                    if (s1_pair_is_tagged_union_shape(hb) && s1_pair_w1_is_rc(hb, pb0)
+                        && s1_tag_matches_rc_obj(pb0[0], ha)) {
                         cb = pb0[1]; have_pair = 1; continue;
                     }
                 }
@@ -12719,7 +12877,6 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                 if (erc_a != erc_b) {
                     for (int64_t i = 0; i < aa->len; ++i) {
                         int64_t ea = s1_arr_at(aa, i), eb = s1_arr_at(ab, i);
-                        if (ea == eb) continue;
                         int ok = erc_a ? s1_val_eq_scalar_vs_rc(eb, ea) : s1_val_eq_scalar_vs_rc(ea, eb);
                         if (!ok) { res = 0; goto done; }
                     }
@@ -12780,7 +12937,30 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                         cb = pb[1]; have_pair = 1; continue;
                     }
                 }
-                if (pa[0] != pb[0]) {
+                int u_shape = !w0_rc_a && !w0_rc_b
+                    && s1_pair_is_tagged_union_shape(ha) && s1_pair_is_tagged_union_shape(hb);
+                if (u_shape && !w1_rc_a && !w1_rc_b) {
+                    if (pa[0] == S1_TAG_NA_F64 && pb[0] == S1_TAG_NA_F64) {
+                        if (!s1_f64_bits_eq(pa[1], pb[1])) { res = 0; goto done; }
+                        continue;
+                    }
+                    if ((pa[0] == 0 && s1_tag_is_na_scalar(pb[0]))
+                        || (pb[0] == 0 && s1_tag_is_na_scalar(pa[0]))) {
+                        int is_f = (pa[0] == S1_TAG_NA_F64 || pb[0] == S1_TAG_NA_F64);
+                        int ok = is_f ? s1_f64_bits_eq(pa[1], pb[1]) : s1_scalar_eq(pa[1], pb[1]);
+                        if (!ok) { res = 0; goto done; }
+                        continue;
+                    }
+                }
+                if (u_shape && w1_rc_a && w1_rc_b && pa[0] != pb[0] && pa[1] != 0 && pb[1] != 0) {
+                    if (pa[0] == 0 && s1_tag_matches_rc_obj(pb[0], s1_chdr((const void *)(uintptr_t)pa[1]))) {
+                        ca = pa[1]; cb = pb[1]; have_pair = 1; continue;
+                    }
+                    if (pb[0] == 0 && s1_tag_matches_rc_obj(pa[0], s1_chdr((const void *)(uintptr_t)pb[1]))) {
+                        ca = pa[1]; cb = pb[1]; have_pair = 1; continue;
+                    }
+                }
+                if (w0_rc_a != w0_rc_b || pa[0] != pb[0]) {
                     if (!w0_rc_a && !w0_rc_b) {
                         if (!s1_scalar_eq(pa[0], pb[0])) {
                             if (w1_rc_a && pa[1] != 0 && s1_pair_is_untagged_box(ha, pa)
@@ -12813,7 +12993,7 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                         if (!ok0) { res = 0; goto done; }
                     }
                 }
-                if (pa[1] != pb[1]) {
+                if (w1_rc_a != w1_rc_b || pa[1] != pb[1]) {
                     if (!w1_rc_a && !w1_rc_b) {
                         if (!s1_scalar_eq(pa[1], pb[1])) { res = 0; goto done; }
                     } else if (w1_rc_a && w1_rc_b) {
@@ -12834,6 +13014,8 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                                           : s1_val_eq_scalar_vs_rc(pa[1], pb[1]);
                         if (!ok1) { res = 0; goto done; }
                     }
+                } else if (w1_rc_a && w1_rc_b && s1_rc_pair_is_f64_nan(pa[1])) {
+                    res = 0; goto done;
                 }
                 continue;
             }
@@ -12884,18 +13066,20 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
             const int64_t *pb = (const int64_t *)f->pb;
             uint8_t w1_fl = f->flag;
             sp -= 1u;
-            if (pa[1] != pb[1]) {
-                if (w1_fl == 0u) {
-                    if (!s1_scalar_eq(pa[1], pb[1])) { res = 0; goto done; }
-                } else if (w1_fl == 3u) {
+            if (w1_fl == 0u) {
+                if (pa[1] != pb[1] && !s1_scalar_eq(pa[1], pb[1])) { res = 0; goto done; }
+            } else if (w1_fl == 3u) {
+                if (pa[1] == pb[1]) {
+                    if (s1_rc_pair_is_f64_nan(pa[1])) { res = 0; goto done; }
+                } else {
                     ca = pa[1];
                     cb = pb[1];
                     have_pair = 1;
-                } else {
-                    int ok1 = (w1_fl == 1u) ? s1_val_eq_scalar_vs_rc(pb[1], pa[1])
-                                            : s1_val_eq_scalar_vs_rc(pa[1], pb[1]);
-                    if (!ok1) { res = 0; goto done; }
                 }
+            } else {
+                int ok1 = (w1_fl == 1u) ? s1_val_eq_scalar_vs_rc(pb[1], pa[1])
+                                        : s1_val_eq_scalar_vs_rc(pa[1], pb[1]);
+                if (!ok1) { res = 0; goto done; }
             }
             continue;
         }
@@ -12906,7 +13090,10 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                 int64_t ea = s1_arr_at(aa, (int64_t)f->idx);
                 int64_t eb = s1_arr_at(ab, (int64_t)f->idx);
                 f->idx += 1u;
-                if (ea == eb) continue;
+                if (ea == eb) {
+                    if (s1_rc_pair_is_f64_nan(ea)) { res = 0; goto done; }
+                    continue;
+                }
                 ca = ea;
                 cb = eb;
                 have_pair = 1;
@@ -12922,17 +13109,20 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
             uint64_t mask_b = s1_hdr_hi48(s1_chdr(pb));
             while (f->idx < f->lim) {
                 size_t i = f->idx++;
-                if (pa[i] == pb[i]) continue;
                 int ra = i < 48u && (((mask_a >> i) & 1u) != 0u);
                 int rb = i < 48u && (((mask_b >> i) & 1u) != 0u);
                 if (ra && rb) {
+                    if (pa[i] == pb[i]) {
+                        if (s1_rc_pair_is_f64_nan(pa[i])) { res = 0; goto done; }
+                        continue;
+                    }
                     ca = pa[i];
                     cb = pb[i];
                     have_pair = 1;
                     break;
                 }
                 if (!ra && !rb) {
-                    if (!s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
+                    if (pa[i] != pb[i] && !s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
                 } else {
                     int ok = ra ? s1_val_eq_scalar_vs_rc(pb[i], pa[i])
                                 : s1_val_eq_scalar_vs_rc(pa[i], pb[i]);
@@ -12950,18 +13140,21 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
             const uint64_t *bmb = (const uint64_t *)(pb + nw);
             while (f->idx < nw) {
                 size_t i = f->idx++;
-                if (pa[i] == pb[i]) continue;
                 uint64_t bit_m = 1ULL << (i & 63u);
                 int ra = (bma[i >> 6] & bit_m) != 0ULL;
                 int rb = (bmb[i >> 6] & bit_m) != 0ULL;
                 if (ra && rb) {
+                    if (pa[i] == pb[i]) {
+                        if (s1_rc_pair_is_f64_nan(pa[i])) { res = 0; goto done; }
+                        continue;
+                    }
                     ca = pa[i];
                     cb = pb[i];
                     have_pair = 1;
                     break;
                 }
                 if (!ra && !rb) {
-                    if (!s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
+                    if (pa[i] != pb[i] && !s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
                 } else {
                     int ok = ra ? s1_val_eq_scalar_vs_rc(pb[i], pa[i])
                                 : s1_val_eq_scalar_vs_rc(pa[i], pb[i]);
@@ -12977,20 +13170,21 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                 if (w->phase == 1u) {
                     w->phase = 0u;
                     int64_t va = w->pending_va, vb = w->pending_vb;
-                    if (va != vb) {
-                        if (w->vrc == 3u) {
+                    if (w->vrc == 3u) {
+                        if (va == vb) {
+                            if (s1_rc_pair_is_f64_nan(va)) { res = 0; goto done; }
+                        } else {
                             ca = va;
                             cb = vb;
                             have_pair = 1;
                             break;
                         }
-                        if (w->vrc == 0u) {
-                            if (!s1_scalar_eq(va, vb)) { res = 0; goto done; }
-                        } else {
-                            int ok = (w->vrc == 1u) ? s1_val_eq_scalar_vs_rc(vb, va)
-                                                    : s1_val_eq_scalar_vs_rc(va, vb);
-                            if (!ok) { res = 0; goto done; }
-                        }
+                    } else if (w->vrc == 0u) {
+                        if (va != vb && !s1_scalar_eq(va, vb)) { res = 0; goto done; }
+                    } else {
+                        int ok = (w->vrc == 1u) ? s1_val_eq_scalar_vs_rc(vb, va)
+                                                : s1_val_eq_scalar_vs_rc(va, vb);
+                        if (!ok) { res = 0; goto done; }
                     }
                 }
                 while (w->ca != NULL) {
@@ -13015,20 +13209,21 @@ int64_t s1_val_eq(int64_t a, int64_t b) {
                 w->pending_va = na->val;
                 w->pending_vb = nb->val;
                 w->phase = 1u;
-                if (na->key != nb->key) {
-                    if (w->krc == 3u) {
+                if (w->krc == 3u) {
+                    if (na->key == nb->key) {
+                        if (s1_rc_pair_is_f64_nan(na->key)) { res = 0; goto done; }
+                    } else {
                         ca = na->key;
                         cb = nb->key;
                         have_pair = 1;
                         break;
                     }
-                    if (w->krc == 0u) {
-                        if (!s1_scalar_eq(na->key, nb->key)) { res = 0; goto done; }
-                    } else {
-                        int ok = (w->krc == 1u) ? s1_val_eq_scalar_vs_rc(nb->key, na->key)
-                                                : s1_val_eq_scalar_vs_rc(na->key, nb->key);
-                        if (!ok) { res = 0; goto done; }
-                    }
+                } else if (w->krc == 0u) {
+                    if (na->key != nb->key && !s1_scalar_eq(na->key, nb->key)) { res = 0; goto done; }
+                } else {
+                    int ok = (w->krc == 1u) ? s1_val_eq_scalar_vs_rc(nb->key, na->key)
+                                            : s1_val_eq_scalar_vs_rc(na->key, nb->key);
+                    if (!ok) { res = 0; goto done; }
                 }
             }
             continue;
@@ -13046,14 +13241,17 @@ done:
 
 int64_t s1_tagged_eq_rc(int64_t tl, int64_t pl, int64_t tr, int64_t pr, int64_t rc_enc) {
     if (tl != tr) return 0;
-    if (pl == pr) return 1;
     uint32_t mode = (uint32_t)(rc_enc & 0xFu);
     int is_rc = 0;
     if (mode == S1_PAIR_W1_RC) is_rc = 1;
     else if (mode == S1_PAIR_TAG_ZERO) is_rc = (tl == 0);
     else if (mode == S1_PAIR_TAG_NZ) is_rc = (tl != 0);
     else if (mode == S1_PAIR_TAG_EQ) is_rc = (tl == (int64_t)((uint64_t)rc_enc >> 4));
-    if (!is_rc) return s1_scalar_eq(pl, pr) ? 1 : 0;
+    if (!is_rc) {
+        if (tl == S1_TAG_NA_F64) return s1_f64_bits_eq(pl, pr) ? 1 : 0;
+        return (pl == pr || s1_scalar_eq(pl, pr)) ? 1 : 0;
+    }
+    if (pl == pr) return s1_rc_pair_is_f64_nan(pl) ? 0 : 1;
     if (pl == 0 || pr == 0) return 0;
     return s1_val_eq(pl, pr);
 }
@@ -13062,10 +13260,13 @@ int64_t s1_tagged_eq_taglist(
     int64_t tl, int64_t pl, int64_t tr, int64_t pr, int64_t list_ptr, int64_t is_neg
 ) {
     if (tl != tr) return 0;
-    if (pl == pr) return 1;
     int hit = s1_tag_in_list(tl, (uint64_t)(uintptr_t)list_ptr);
     int is_rc = is_neg ? !hit : hit;
-    if (!is_rc) return s1_scalar_eq(pl, pr) ? 1 : 0;
+    if (!is_rc) {
+        if (tl == S1_TAG_NA_F64) return s1_f64_bits_eq(pl, pr) ? 1 : 0;
+        return (pl == pr || s1_scalar_eq(pl, pr)) ? 1 : 0;
+    }
+    if (pl == pr) return s1_rc_pair_is_f64_nan(pl) ? 0 : 1;
     if (pl == 0 || pr == 0) return 0;
     return s1_val_eq(pl, pr);
 }
@@ -13121,8 +13322,15 @@ static inline int s1_desc_box_slot_rc(
     return ((bm[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL;
 }
 
-static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t root_id) {
-    if (desc == NULL) return s1_val_eq(a, b) != 0 ? 1 : 0;
+static int s1_val_eq_desc_id_rc(
+    int64_t a, int64_t b, const int64_t *desc, int64_t root_id, int init_a_rc, int init_b_rc
+) {
+    if (desc == NULL) {
+        if (init_a_rc == 0 && init_b_rc == 0) return s1_scalar_eq(a, b) != 0 ? 1 : 0;
+        if (init_a_rc == 0 && init_b_rc == 1) return s1_val_eq_scalar_vs_rc(a, b) != 0 ? 1 : 0;
+        if (init_a_rc == 1 && init_b_rc == 0) return s1_val_eq_scalar_vs_rc(b, a) != 0 ? 1 : 0;
+        return s1_val_eq(a, b) != 0 ? 1 : 0;
+    }
     int64_t n_nodes = desc[0];
     S1DescEqFrame inl_stk[64];
     S1DescEqFrame *stk = inl_stk;
@@ -13130,7 +13338,7 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
     S1MapWalk inl_walk;
     int inl_walk_used = 0;
     int64_t ca = a, cb = b, cid = root_id;
-    int ca_rc = -1, cb_rc = -1;
+    int ca_rc = init_a_rc, cb_rc = init_b_rc;
     int have_pair = 1;
     int res = 1;
 
@@ -13138,25 +13346,74 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
         if (have_pair) {
             have_pair = 0;
             if (cid == 1) {
-                if (!s1_f64_bits_eq(ca, cb)) { res = 0; goto done; }
+                if (ca_rc == 0 && cb_rc == 1) {
+                    if (!s1_val_eq_scalar_vs_rc_mode(ca, cb, 1)) { res = 0; goto done; }
+                } else if (ca_rc == 1 && cb_rc == 0) {
+                    if (!s1_val_eq_scalar_vs_rc_mode(cb, ca, 1)) { res = 0; goto done; }
+                } else if (ca_rc == 1 && cb_rc == 1) {
+                    if (!s1_box_eq_fmask_rc(ca, cb, 2ULL, 1, 1)) { res = 0; goto done; }
+                } else {
+                    if (!s1_f64_bits_eq(ca, cb)) { res = 0; goto done; }
+                }
+                continue;
+            }
+            if (cid == -2) {
+                if (ca_rc == 0 && cb_rc == 1) {
+                    if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 1 && cb_rc == 0) {
+                    if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+                } else {
+                    if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                }
                 continue;
             }
             if (cid == -1) {
-                if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                if (ca_rc == 0 && cb_rc == 0) {
+                    if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 0 && cb_rc == 1) {
+                    if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 1 && cb_rc == 0) {
+                    if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+                } else if (ca == cb) {
+                    if (ca_rc == 1 && s1_rc_pair_is_f64_nan(ca)) { res = 0; goto done; }
+                } else if (!s1_val_eq(ca, cb)) { res = 0; goto done; }
                 continue;
             }
-            if (cid == 0 || cid == -2) {
-                if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+            if (cid == 0) {
+                if (ca_rc == 1 && cb_rc == 1) {
+                    if (ca == cb ? s1_rc_pair_is_f64_nan(ca) : !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 0 && cb_rc == 1) {
+                    if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 1 && cb_rc == 0) {
+                    if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+                } else {
+                    if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                }
                 continue;
             }
             int64_t nidx = cid - 2;
             if (nidx < 0 || nidx >= n_nodes) {
-                if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                if (ca_rc == 0 && cb_rc == 0) {
+                    if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 0 && cb_rc == 1) {
+                    if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+                } else if (ca_rc == 1 && cb_rc == 0) {
+                    if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+                } else if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
                 continue;
             }
             int64_t off = desc[1 + nidx];
             int64_t nkind = desc[off];
             if (nkind == 1) {
+                if (ca_rc == 0 || cb_rc == 0) {
+                    if (ca_rc == 0 && cb_rc == 0) {
+                        if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                    } else {
+                        int ok = ca_rc ? s1_val_eq_scalar_vs_rc(cb, ca) : s1_val_eq_scalar_vs_rc(ca, cb);
+                        if (!ok) { res = 0; goto done; }
+                    }
+                    continue;
+                }
                 const S1Arr *aa = ca != 0 ? (const S1Arr *)(uintptr_t)ca : g_empty_arr_ptr;
                 const S1Arr *ab = cb != 0 ? (const S1Arr *)(uintptr_t)cb : g_empty_arr_ptr;
                 if (aa->len != ab->len) { res = 0; goto done; }
@@ -13176,6 +13433,15 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
                 continue;
             }
             if (nkind == 2) {
+                if (ca_rc == 0 || cb_rc == 0) {
+                    if (ca_rc == 0 && cb_rc == 0) {
+                        if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                    } else {
+                        int ok = ca_rc ? s1_val_eq_scalar_vs_rc(cb, ca) : s1_val_eq_scalar_vs_rc(ca, cb);
+                        if (!ok) { res = 0; goto done; }
+                    }
+                    continue;
+                }
                 if (ca == 0 && cb == 0) continue;
                 if (ca == 0 || cb == 0) { res = 0; goto done; }
                 const S1MapNode *ma = (const S1MapNode *)(uintptr_t)ca;
@@ -13228,7 +13494,23 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
                 const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)ca);
                 const S1RcHdr *hb = s1_chdr((const void *)(uintptr_t)cb);
                 uint32_t ka = s1_hdr_kind(ha), kb = s1_hdr_kind(hb);
-                if (ka != kb) { res = 0; goto done; }
+                if (ka != kb) {
+                    if (ka == S1_KIND_PAIR) {
+                        const int64_t *pa0 = (const int64_t *)(uintptr_t)ca;
+                        if (s1_pair_is_tagged_union_shape(ha) && s1_pair_w1_is_rc(ha, pa0)
+                            && s1_tag_matches_rc_obj(pa0[0], hb)) {
+                            ca = pa0[1]; ca_rc = 1; have_pair = 1; continue;
+                        }
+                    }
+                    if (kb == S1_KIND_PAIR) {
+                        const int64_t *pb0 = (const int64_t *)(uintptr_t)cb;
+                        if (s1_pair_is_tagged_union_shape(hb) && s1_pair_w1_is_rc(hb, pb0)
+                            && s1_tag_matches_rc_obj(pb0[0], ha)) {
+                            cb = pb0[1]; cb_rc = 1; have_pair = 1; continue;
+                        }
+                    }
+                    res = 0; goto done;
+                }
                 if (ka != S1_KIND_BOX && ka != S1_KIND_BOX_BIG && ka != S1_KIND_PAIR) {
                     if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
                     continue;
@@ -13269,28 +13551,78 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
                                 : (ca_rc == 0 ? 0 : (ca_rc == 1 ? 1 : (s1_is_heap_ptr(va) ? 1 : 0)));
                 int w1b = pb_is ? s1_pair_w1_is_rc(hb, pb)
                                 : (cb_rc == 0 ? 0 : (cb_rc == 1 ? 1 : (s1_is_heap_ptr(vb) ? 1 : 0)));
-                if (ta != tb) { res = 0; goto done; }
-                int64_t nent = desc[off + 1];
-                int matched = 0;
-                for (int64_t k = 0; k < nent; ++k) {
-                    if (desc[off + 2 + k * 2] == ta) {
-                        ca = va;
-                        cb = vb;
-                        ca_rc = w1a;
-                        cb_rc = w1b;
-                        cid = desc[off + 3 + k * 2];
-                        have_pair = 1;
-                        matched = 1;
-                        break;
+                int64_t match_tag = ta;
+                if (pa_is != pb_is) {
+                    int is_left = pa_is;
+                    const S1RcHdr *uh = is_left ? ha : hb;
+                    int64_t utag = is_left ? ta : tb;
+                    int uw1 = is_left ? w1a : w1b;
+                    int64_t uval = is_left ? va : vb;
+                    int64_t pval = is_left ? cb : ca;
+                    int prc = is_left ? w1b : w1a;
+                    if (!s1_pair_is_tagged_union_shape(uh)) { res = 0; goto done; }
+                    if (prc == 0) {
+                        if (utag == 0 && uw1) {
+                            int64_t pid0 = 0;
+                            if (s1_desc_find_tag(desc, off, 0, &pid0) && pid0 >= 2) {
+                                ca = is_left ? uval : pval;
+                                cb = is_left ? pval : uval;
+                                ca_rc = is_left ? 1 : 0;
+                                cb_rc = is_left ? 0 : 1;
+                                cid = pid0;
+                                have_pair = 1;
+                                continue;
+                            }
+                            if (!s1_val_eq_scalar_vs_rc(pval, uval)) { res = 0; goto done; }
+                            continue;
+                        }
+                        if (uw1 || (utag != 0 && !s1_tag_is_na_scalar(utag))) { res = 0; goto done; }
+                        match_tag = utag;
+                    } else {
+                        if (!uw1 || uval == 0 || pval == 0) {
+                            if (uval != pval || !uw1) { res = 0; goto done; }
+                            if (utag != 0 && utag != S1_TAG_NA_MAP && utag != S1_TAG_NA_SET
+                                && utag != S1_TAG_NA_ZSET) { res = 0; goto done; }
+                            continue;
+                        }
+                        if (!s1_tag_matches_rc_obj(utag, s1_chdr((const void *)(uintptr_t)pval))) {
+                            res = 0; goto done;
+                        }
+                        match_tag = utag;
+                    }
+                } else if (ta != tb) {
+                    int cross_ok = pa_is && pb_is
+                        && s1_pair_is_tagged_union_shape(ha) && s1_pair_is_tagged_union_shape(hb);
+                    if (cross_ok && !w1a && !w1b
+                        && ((ta == 0 && s1_tag_is_na_scalar(tb))
+                            || (tb == 0 && s1_tag_is_na_scalar(ta)))) {
+                        match_tag = ta != 0 ? ta : tb;
+                    } else if (cross_ok && w1a && w1b && va != 0 && vb != 0
+                        && ((ta == 0 && s1_tag_matches_rc_obj(tb, s1_chdr((const void *)(uintptr_t)va)))
+                            || (tb == 0 && s1_tag_matches_rc_obj(ta, s1_chdr((const void *)(uintptr_t)vb))))) {
+                        match_tag = ta != 0 ? ta : tb;
+                    } else {
+                        res = 0; goto done;
                     }
                 }
-                if (matched) continue;
+                int64_t pid = 0;
+                if (s1_desc_find_tag(desc, off, match_tag, &pid)) {
+                    ca = va;
+                    cb = vb;
+                    ca_rc = w1a;
+                    cb_rc = w1b;
+                    cid = pid;
+                    have_pair = 1;
+                    continue;
+                }
                 if (w1a && w1b) {
-                    if (va != vb && (va == 0 || vb == 0 || !s1_val_eq(va, vb))) {
+                    if (va == vb ? s1_rc_pair_is_f64_nan(va)
+                                 : (va == 0 || vb == 0 || !s1_val_eq(va, vb))) {
                         res = 0; goto done;
                     }
                 } else if (!w1a && !w1b) {
-                    if (!s1_scalar_eq(va, vb)) { res = 0; goto done; }
+                    int ok = (match_tag == S1_TAG_NA_F64) ? s1_f64_bits_eq(va, vb) : s1_scalar_eq(va, vb);
+                    if (!ok) { res = 0; goto done; }
                 } else {
                     int ok = w1a ? s1_val_eq_scalar_vs_rc(vb, va)
                                  : s1_val_eq_scalar_vs_rc(va, vb);
@@ -13298,7 +13630,13 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
                 }
                 continue;
             }
-            if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+            if (ca_rc == 0 && cb_rc == 0) {
+                if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+            } else if (ca_rc == 0 && cb_rc == 1) {
+                if (!s1_val_eq_scalar_vs_rc(ca, cb)) { res = 0; goto done; }
+            } else if (ca_rc == 1 && cb_rc == 0) {
+                if (!s1_val_eq_scalar_vs_rc(cb, ca)) { res = 0; goto done; }
+            } else if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
             continue;
         }
         if (sp == 0u) break;
@@ -13313,16 +13651,30 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
                 int64_t eb = s1_arr_at(ab, (int64_t)f->idx);
                 f->idx += 1u;
                 if (f->child_id == 1) {
-                    if (!s1_f64_bits_eq(ea, eb)) { res = 0; goto done; }
+                    if (!erc_a && !erc_b) { if (!s1_f64_bits_eq(ea, eb)) { res = 0; goto done; } }
+                    else if (erc_a && !erc_b) { if (!s1_val_eq_scalar_vs_rc_mode(eb, ea, 1)) { res = 0; goto done; } }
+                    else if (!erc_a && erc_b) { if (!s1_val_eq_scalar_vs_rc_mode(ea, eb, 1)) { res = 0; goto done; } }
+                    else { if (!s1_box_eq_fmask_rc(ea, eb, 2ULL, 1, 1)) { res = 0; goto done; } }
                 } else if (f->child_id == -2) {
-                    if (!s1_scalar_eq(ea, eb)) { res = 0; goto done; }
+                    if (!erc_a && !erc_b) { if (!s1_scalar_eq(ea, eb)) { res = 0; goto done; } }
+                    else {
+                        int ok = erc_a ? s1_val_eq_scalar_vs_rc(eb, ea) : s1_val_eq_scalar_vs_rc(ea, eb);
+                        if (!ok) { res = 0; goto done; }
+                    }
                 } else if (f->child_id == -1) {
-                    if (ea != eb && !s1_val_eq(ea, eb)) { res = 0; goto done; }
+                    if (erc_a && erc_b) {
+                        if (ea == eb ? s1_rc_pair_is_f64_nan(ea) : !s1_val_eq(ea, eb)) { res = 0; goto done; }
+                    } else if (!erc_a && !erc_b) {
+                        if (!s1_scalar_eq(ea, eb)) { res = 0; goto done; }
+                    } else {
+                        int ok = erc_a ? s1_val_eq_scalar_vs_rc(eb, ea) : s1_val_eq_scalar_vs_rc(ea, eb);
+                        if (!ok) { res = 0; goto done; }
+                    }
                 } else if (f->child_id >= 2) {
                     ca = ea; cb = eb; ca_rc = (int)erc_a; cb_rc = (int)erc_b;
                     cid = f->child_id; have_pair = 1; break;
                 } else if (erc_a && erc_b) {
-                    if (ea != eb && !s1_val_eq(ea, eb)) { res = 0; goto done; }
+                    if (ea == eb ? s1_rc_pair_is_f64_nan(ea) : !s1_val_eq(ea, eb)) { res = 0; goto done; }
                 } else if (!erc_a && !erc_b) {
                     if (!s1_scalar_eq(ea, eb)) { res = 0; goto done; }
                 } else {
@@ -13343,41 +13695,32 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
             while (f->idx < f->lim) {
                 size_t i = f->idx++;
                 int64_t fid = i < nf ? f->node[1u + i] : 0;
-                if (fid == 1) {
-                    if (!s1_f64_bits_eq(pa[i], pb[i])) { res = 0; goto done; }
-                } else if (fid == -2) {
-                    if (!s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
-                } else if (fid == -1) {
-                    if (pa[i] != pb[i] && !s1_val_eq(pa[i], pb[i])) { res = 0; goto done; }
-                } else if (fid >= 2) {
+                if (fid >= 2) {
                     ca = pa[i]; cb = pb[i];
                     ca_rc = s1_desc_box_slot_rc(bkind, ha, pa, f->lim, i);
                     cb_rc = s1_desc_box_slot_rc(bkind, hb, pb, f->lim, i);
                     cid = fid; have_pair = 1; break;
-                } else {
-                    if (pa[i] == pb[i]) continue;
-                    int ra, rb;
-                    if (bkind == S1_KIND_PAIR) {
-                        uint32_t aux_a = s1_hdr_aux(ha), aux_b = s1_hdr_aux(hb);
-                        ra = (i == 0u) ? (aux_a == S1_PAIR_W0_RC || aux_a == S1_PAIR_BOTH_RC)
-                                       : s1_pair_w1_is_rc(ha, pa);
-                        rb = (i == 0u) ? (aux_b == S1_PAIR_W0_RC || aux_b == S1_PAIR_BOTH_RC)
-                                       : s1_pair_w1_is_rc(hb, pb);
-                    } else if (bkind == S1_KIND_BOX) {
-                        uint64_t ma = s1_hdr_hi48(ha), mb = s1_hdr_hi48(hb);
-                        ra = i < 48u && (((ma >> i) & 1ULL) != 0ULL);
-                        rb = i < 48u && (((mb >> i) & 1ULL) != 0ULL);
-                    } else {
-                        const uint64_t *bma = (const uint64_t *)(pa + f->lim);
-                        const uint64_t *bmb = (const uint64_t *)(pb + f->lim);
-                        uint64_t bm = 1ULL << (i & 63u);
-                        ra = (bma[i >> 6] & bm) != 0ULL;
-                        rb = (bmb[i >> 6] & bm) != 0ULL;
+                }
+                int ra = s1_desc_box_slot_rc(bkind, ha, pa, f->lim, i);
+                int rb = s1_desc_box_slot_rc(bkind, hb, pb, f->lim, i);
+                if (fid == 1) {
+                    if (!ra && !rb) { if (!s1_f64_bits_eq(pa[i], pb[i])) { res = 0; goto done; } }
+                    else if (ra && !rb) { if (!s1_val_eq_scalar_vs_rc_mode(pb[i], pa[i], 1)) { res = 0; goto done; } }
+                    else if (!ra && rb) { if (!s1_val_eq_scalar_vs_rc_mode(pa[i], pb[i], 1)) { res = 0; goto done; } }
+                    else { if (!s1_box_eq_fmask_rc(pa[i], pb[i], 2ULL, 1, 1)) { res = 0; goto done; } }
+                } else if (fid == -2) {
+                    if (!ra && !rb) { if (!s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; } }
+                    else {
+                        int ok = ra ? s1_val_eq_scalar_vs_rc(pb[i], pa[i]) : s1_val_eq_scalar_vs_rc(pa[i], pb[i]);
+                        if (!ok) { res = 0; goto done; }
                     }
+                } else {
                     if (ra && rb) {
-                        if (!s1_val_eq(pa[i], pb[i])) { res = 0; goto done; }
+                        if (pa[i] == pb[i] ? s1_rc_pair_is_f64_nan(pa[i]) : !s1_val_eq(pa[i], pb[i])) {
+                            res = 0; goto done;
+                        }
                     } else if (!ra && !rb) {
-                        if (!s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
+                        if (pa[i] != pb[i] && !s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
                     } else {
                         int ok = ra ? s1_val_eq_scalar_vs_rc(pb[i], pa[i])
                                     : s1_val_eq_scalar_vs_rc(pa[i], pb[i]);
@@ -13410,37 +13753,44 @@ static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t 
                 const S1MapNode *nb = w->stkb[--w->tb];
                 w->ca = na->right;
                 w->cb = nb->right;
-                if (na->key != nb->key) {
-                    if (w->krc == 3u) {
-                        if (!s1_val_eq(na->key, nb->key)) { res = 0; goto done; }
-                    } else if (w->krc == 0u) {
-                        if (!s1_scalar_eq(na->key, nb->key)) { res = 0; goto done; }
-                    } else {
-                        int ok = (w->krc == 1u) ? s1_val_eq_scalar_vs_rc(nb->key, na->key)
-                                                : s1_val_eq_scalar_vs_rc(na->key, nb->key);
-                        if (!ok) { res = 0; goto done; }
+                if (w->krc == 3u) {
+                    if (na->key == nb->key ? s1_rc_pair_is_f64_nan(na->key) : !s1_val_eq(na->key, nb->key)) {
+                        res = 0; goto done;
                     }
+                } else if (w->krc == 0u) {
+                    if (na->key != nb->key && !s1_scalar_eq(na->key, nb->key)) { res = 0; goto done; }
+                } else {
+                    int ok = (w->krc == 1u) ? s1_val_eq_scalar_vs_rc(nb->key, na->key)
+                                            : s1_val_eq_scalar_vs_rc(na->key, nb->key);
+                    if (!ok) { res = 0; goto done; }
                 }
-                if (f->child_id == 1) {
-                    if (!s1_f64_bits_eq(na->val, nb->val)) { res = 0; goto done; }
-                } else if (f->child_id == -2) {
-                    if (!s1_scalar_eq(na->val, nb->val)) { res = 0; goto done; }
-                } else if (f->child_id == -1) {
-                    if (na->val != nb->val && !s1_val_eq(na->val, nb->val)) { res = 0; goto done; }
-                } else if (f->child_id >= 2) {
+                if (f->child_id >= 2) {
                     ca = na->val; cb = nb->val;
                     ca_rc = (int)(w->vrc & 1u); cb_rc = (int)((w->vrc >> 1) & 1u);
                     cid = f->child_id; have_pair = 1; break;
-                } else if (na->val != nb->val) {
-                    if (w->vrc == 3u) {
-                        if (!s1_val_eq(na->val, nb->val)) { res = 0; goto done; }
-                    } else if (w->vrc == 0u) {
-                        if (!s1_scalar_eq(na->val, nb->val)) { res = 0; goto done; }
-                    } else {
+                }
+                if (f->child_id == 1) {
+                    if (w->vrc == 0u) { if (!s1_f64_bits_eq(na->val, nb->val)) { res = 0; goto done; } }
+                    else if (w->vrc == 1u) { if (!s1_val_eq_scalar_vs_rc_mode(nb->val, na->val, 1)) { res = 0; goto done; } }
+                    else if (w->vrc == 2u) { if (!s1_val_eq_scalar_vs_rc_mode(na->val, nb->val, 1)) { res = 0; goto done; } }
+                    else { if (!s1_box_eq_fmask_rc(na->val, nb->val, 2ULL, 1, 1)) { res = 0; goto done; } }
+                } else if (f->child_id == -2) {
+                    if (w->vrc == 0u) { if (!s1_scalar_eq(na->val, nb->val)) { res = 0; goto done; } }
+                    else {
                         int ok = (w->vrc == 1u) ? s1_val_eq_scalar_vs_rc(nb->val, na->val)
                                                 : s1_val_eq_scalar_vs_rc(na->val, nb->val);
                         if (!ok) { res = 0; goto done; }
                     }
+                } else if (w->vrc == 3u) {
+                    if (na->val == nb->val ? s1_rc_pair_is_f64_nan(na->val) : !s1_val_eq(na->val, nb->val)) {
+                        res = 0; goto done;
+                    }
+                } else if (w->vrc == 0u) {
+                    if (na->val != nb->val && !s1_scalar_eq(na->val, nb->val)) { res = 0; goto done; }
+                } else {
+                    int ok = (w->vrc == 1u) ? s1_val_eq_scalar_vs_rc(nb->val, na->val)
+                                            : s1_val_eq_scalar_vs_rc(na->val, nb->val);
+                    if (!ok) { res = 0; goto done; }
                 }
             }
             continue;
@@ -13456,8 +13806,14 @@ done:
     return res;
 }
 
-static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t root_id) {
-    if (desc == NULL) return s1_val_cmp(a, b);
+static int s1_val_cmp_desc_id_rc(
+    int64_t a, int64_t b, const int64_t *desc, int64_t root_id, int init_a_rc, int init_b_rc
+) {
+    if (desc == NULL) {
+        if (init_a_rc == 0 && init_b_rc == 0) return s1_scalar_cmp(a, b);
+        if (init_a_rc != init_b_rc && init_a_rc >= 0 && init_b_rc >= 0) return init_a_rc ? 1 : -1;
+        return s1_val_cmp(a, b);
+    }
     int64_t n_nodes = desc[0];
     S1DescEqFrame inl_stk[64];
     S1DescEqFrame *stk = inl_stk;
@@ -13465,7 +13821,7 @@ static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t
     S1MapWalk inl_walk;
     int inl_walk_used = 0;
     int64_t ca = a, cb = b, cid = root_id;
-    int ca_rc = -1, cb_rc = -1;
+    int ca_rc = init_a_rc, cb_rc = init_b_rc;
     int have_pair = 1;
     int res = 0;
 
@@ -13477,25 +13833,42 @@ static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t
                 if (c != 0) { res = c; goto done; }
                 continue;
             }
-            if (cid == -1) {
-                int c = (ca == cb) ? 0 : s1_val_cmp(ca, cb);
+            if (cid == -2) {
+                int c = s1_scalar_cmp(ca, cb);
                 if (c != 0) { res = c; goto done; }
                 continue;
             }
-            if (cid == 0 || cid == -2) {
-                int c = s1_scalar_cmp(ca, cb);
+            if (cid == -1) {
+                int c = (ca_rc == 0 && cb_rc == 0) ? s1_scalar_cmp(ca, cb)
+                      : ((ca_rc != cb_rc && ca_rc >= 0 && cb_rc >= 0) ? (ca_rc ? 1 : -1)
+                                                                      : ((ca == cb) ? 0 : s1_val_cmp(ca, cb)));
+                if (c != 0) { res = c; goto done; }
+                continue;
+            }
+            if (cid == 0) {
+                int c = (ca_rc == 1 && cb_rc == 1) ? ((ca == cb) ? 0 : s1_val_cmp(ca, cb))
+                      : ((ca_rc != cb_rc && ca_rc >= 0 && cb_rc >= 0) ? (ca_rc ? 1 : -1)
+                                                                      : s1_scalar_cmp(ca, cb));
                 if (c != 0) { res = c; goto done; }
                 continue;
             }
             int64_t nidx = cid - 2;
             if (nidx < 0 || nidx >= n_nodes) {
-                int c = (ca == cb) ? 0 : s1_val_cmp(ca, cb);
+                int c = (ca_rc == 0 && cb_rc == 0) ? s1_scalar_cmp(ca, cb)
+                      : ((ca_rc != cb_rc && ca_rc >= 0 && cb_rc >= 0) ? (ca_rc ? 1 : -1)
+                                                                      : ((ca == cb) ? 0 : s1_val_cmp(ca, cb)));
                 if (c != 0) { res = c; goto done; }
                 continue;
             }
             int64_t off = desc[1 + nidx];
             int64_t nkind = desc[off];
             if (nkind == 1) {
+                if (ca_rc == 0 || cb_rc == 0) {
+                    if (ca_rc != cb_rc) { res = ca_rc ? 1 : -1; goto done; }
+                    int c = s1_scalar_cmp(ca, cb);
+                    if (c != 0) { res = c; goto done; }
+                    continue;
+                }
                 const S1Arr *aa = ca != 0 ? (const S1Arr *)(uintptr_t)ca : g_empty_arr_ptr;
                 const S1Arr *ab = cb != 0 ? (const S1Arr *)(uintptr_t)cb : g_empty_arr_ptr;
                 int64_t m = aa->len < ab->len ? aa->len : ab->len;
@@ -13518,6 +13891,12 @@ static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t
                 continue;
             }
             if (nkind == 2) {
+                if (ca_rc == 0 || cb_rc == 0) {
+                    if (ca_rc != cb_rc) { res = ca_rc ? 1 : -1; goto done; }
+                    int c = s1_scalar_cmp(ca, cb);
+                    if (c != 0) { res = c; goto done; }
+                    continue;
+                }
                 if (ca == 0 && cb == 0) continue;
                 if (ca == 0 || cb == 0) { res = ca == 0 ? -1 : 1; goto done; }
                 const S1MapNode *ma = (const S1MapNode *)(uintptr_t)ca;
@@ -13605,29 +13984,65 @@ static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t
                                 : (ca_rc == 0 ? 0 : (ca_rc == 1 ? 1 : (s1_is_heap_ptr(va) ? 1 : 0)));
                 int w1b = pb_is ? s1_pair_w1_is_rc(hb, pb)
                                 : (cb_rc == 0 ? 0 : (cb_rc == 1 ? 1 : (s1_is_heap_ptr(vb) ? 1 : 0)));
-                if (ta != tb) { res = ta < tb ? -1 : 1; goto done; }
-                int64_t nent = desc[off + 1];
-                int matched = 0;
-                for (int64_t k = 0; k < nent; ++k) {
-                    if (desc[off + 2 + k * 2] == ta) {
-                        ca = va;
-                        cb = vb;
-                        ca_rc = w1a;
-                        cb_rc = w1b;
-                        cid = desc[off + 3 + k * 2];
-                        have_pair = 1;
-                        matched = 1;
-                        break;
+                int64_t match_tag = ta;
+                if (pa_is != pb_is) {
+                    int is_left = pa_is;
+                    const S1RcHdr *uh = is_left ? ha : hb;
+                    int64_t utag = is_left ? ta : tb;
+                    int uw1 = is_left ? w1a : w1b;
+                    int64_t uval = is_left ? va : vb;
+                    int64_t pval = is_left ? cb : ca;
+                    int prc = is_left ? w1b : w1a;
+                    int ok_unwrap = 0;
+                    if (s1_pair_is_tagged_union_shape(uh)) {
+                        if (prc == 0 && !uw1 && (utag == 0 || s1_tag_is_na_scalar(utag))) {
+                            ok_unwrap = 1;
+                            match_tag = utag;
+                        } else if (prc == 1 && uw1 && uval != 0 && pval != 0
+                                   && s1_tag_matches_rc_obj(utag, s1_chdr((const void *)(uintptr_t)pval))) {
+                            ok_unwrap = 1;
+                            match_tag = utag;
+                        }
+                    }
+                    if (!ok_unwrap) {
+                        if (ta != tb) { res = ta < tb ? -1 : 1; goto done; }
+                        res = pa_is ? 1 : -1; goto done;
+                    }
+                } else if (ta != tb) {
+                    int cross_ok = pa_is && pb_is
+                        && s1_pair_is_tagged_union_shape(ha) && s1_pair_is_tagged_union_shape(hb);
+                    if (cross_ok && !w1a && !w1b
+                        && ((ta == 0 && s1_tag_is_na_scalar(tb))
+                            || (tb == 0 && s1_tag_is_na_scalar(ta)))) {
+                        match_tag = ta != 0 ? ta : tb;
+                    } else if (cross_ok && w1a && w1b && va != 0 && vb != 0
+                        && ((ta == 0 && s1_tag_matches_rc_obj(tb, s1_chdr((const void *)(uintptr_t)va)))
+                            || (tb == 0 && s1_tag_matches_rc_obj(ta, s1_chdr((const void *)(uintptr_t)vb))))) {
+                        match_tag = ta != 0 ? ta : tb;
+                    } else {
+                        res = ta < tb ? -1 : 1; goto done;
                     }
                 }
-                if (matched) continue;
+                int64_t pid = 0;
+                if (s1_desc_find_tag(desc, off, match_tag, &pid)) {
+                    ca = va;
+                    cb = vb;
+                    ca_rc = w1a;
+                    cb_rc = w1b;
+                    cid = pid;
+                    have_pair = 1;
+                    continue;
+                }
                 if (w1a != w1b) { res = w1a ? 1 : -1; goto done; }
-                int c = w1a ? s1_val_cmp(va, vb) : s1_scalar_cmp(va, vb);
+                int c = w1a ? s1_val_cmp(va, vb)
+                            : ((match_tag == S1_TAG_NA_F64) ? s1_f64_bits_cmp(va, vb) : s1_scalar_cmp(va, vb));
                 if (c != 0) { res = c; goto done; }
                 continue;
             }
             {
-                int c = (ca == cb) ? 0 : s1_val_cmp(ca, cb);
+                int c = (ca_rc == 0 && cb_rc == 0) ? s1_scalar_cmp(ca, cb)
+                      : ((ca_rc != cb_rc && ca_rc >= 0 && cb_rc >= 0) ? (ca_rc ? 1 : -1)
+                                                                      : ((ca == cb) ? 0 : s1_val_cmp(ca, cb)));
                 if (c != 0) { res = c; goto done; }
             }
             continue;
@@ -13693,24 +14108,8 @@ static int s1_val_cmp_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t
                     cb_rc = s1_desc_box_slot_rc(bkind, hb, pb, f->lim, i);
                     cid = fid; have_pair = 1; break;
                 } else {
-                    int ra, rb;
-                    if (bkind == S1_KIND_PAIR) {
-                        uint32_t aux_a = s1_hdr_aux(ha), aux_b = s1_hdr_aux(hb);
-                        ra = (i == 0u) ? (aux_a == S1_PAIR_W0_RC || aux_a == S1_PAIR_BOTH_RC)
-                                       : s1_pair_w1_is_rc(ha, pa);
-                        rb = (i == 0u) ? (aux_b == S1_PAIR_W0_RC || aux_b == S1_PAIR_BOTH_RC)
-                                       : s1_pair_w1_is_rc(hb, pb);
-                    } else if (bkind == S1_KIND_BOX) {
-                        uint64_t ma = s1_hdr_hi48(ha), mb = s1_hdr_hi48(hb);
-                        ra = i < 48u && (((ma >> i) & 1ULL) != 0ULL);
-                        rb = i < 48u && (((mb >> i) & 1ULL) != 0ULL);
-                    } else {
-                        const uint64_t *bma = (const uint64_t *)(pa + f->lim);
-                        const uint64_t *bmb = (const uint64_t *)(pb + f->lim);
-                        uint64_t bm = 1ULL << (i & 63u);
-                        ra = (bma[i >> 6] & bm) != 0ULL;
-                        rb = (bmb[i >> 6] & bm) != 0ULL;
-                    }
+                    int ra = s1_desc_box_slot_rc(bkind, ha, pa, f->lim, i);
+                    int rb = s1_desc_box_slot_rc(bkind, hb, pb, f->lim, i);
                     if (ra != rb) { res = ra ? 1 : -1; goto done; }
                     if (pa[i] == pb[i]) continue;
                     int c = ra ? s1_val_cmp(pa[i], pb[i]) : s1_scalar_cmp(pa[i], pb[i]);
@@ -13789,15 +14188,12 @@ int64_t s1_tagged_eq_desc(int64_t tl, int64_t pl, int64_t tr, int64_t pr, int64_
     if (desc == NULL || desc[0] <= 0) return s1_scalar_eq(pl, pr) ? 1 : 0;
     int64_t off = desc[1];
     if (desc[off] != 4) return s1_scalar_eq(pl, pr) ? 1 : 0;
-    int64_t nent = desc[off + 1];
-    for (int64_t k = 0; k < nent; ++k) {
-        if (desc[off + 2 + k * 2] == tl) {
-            int64_t pid = desc[off + 3 + k * 2];
-            if (pid == 1) return s1_f64_bits_eq(pl, pr) ? 1 : 0;
-            if (pid == -1) return (pl == pr || (pl != 0 && pr != 0 && s1_val_eq(pl, pr))) ? 1 : 0;
-            if (pid >= 2) return s1_val_eq_desc_id(pl, pr, desc, pid) ? 1 : 0;
-            return s1_scalar_eq(pl, pr) ? 1 : 0;
-        }
+    int64_t pid = 0;
+    if (s1_desc_find_tag(desc, off, tl, &pid)) {
+        if (pid == 1) return s1_f64_bits_eq(pl, pr) ? 1 : 0;
+        if (pid == -1) return (pl == pr || (pl != 0 && pr != 0 && s1_val_eq(pl, pr))) ? 1 : 0;
+        if (pid >= 2) return s1_val_eq_desc_id_rc(pl, pr, desc, pid, 1, 1) ? 1 : 0;
+        return s1_scalar_eq(pl, pr) ? 1 : 0;
     }
     return s1_scalar_eq(pl, pr) ? 1 : 0;
 }
@@ -14179,7 +14575,7 @@ static int64_t s1_iset_diff_impl(const S1ISet *a, const S1ISet *b) {
 
 int64_t s1_coll_contains_typed(int64_t coll_ptr, int64_t val, int64_t mode) {
     if (coll_ptr == 0) return 0;
-    if (!s1_is_heap_ptr(coll_ptr)) return s1_elem_eq_typed(coll_ptr, val, mode, 0u) ? 1 : 0;
+    if (!s1_is_heap_ptr(coll_ptr)) return s1_elem_eq_typed_rc(coll_ptr, val, mode, 0, 0) ? 1 : 0;
     const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)coll_ptr);
     uint32_t k = s1_hdr_kind(h);
     if (s1_is_iset(h)) return s1_iset_contains((const S1ISet *)(uintptr_t)coll_ptr, val);
@@ -14195,16 +14591,20 @@ int64_t s1_coll_contains_typed(int64_t coll_ptr, int64_t val, int64_t mode) {
         if (mode == 0 && aux == S1_PAIR_NONE && s1_hdr_hi48(h) == S1_PAIR_HI_RANGE) {
             return (s1_scalar_cmp(val, p[0]) >= 0 && s1_scalar_cmp(val, p[1]) <= 0) ? 1 : 0;
         }
-        uint32_t w0_rc = (aux == S1_PAIR_W0_RC || aux == S1_PAIR_BOTH_RC) ? 1u : 0u;
-        uint32_t w1_rc = s1_pair_w1_is_rc(h, p) ? 1u : 0u;
-        return (s1_elem_eq_typed(p[0], val, mode, w0_rc) || s1_elem_eq_typed(p[1], val, mode, w1_rc)) ? 1 : 0;
+        int w0_rc = (aux == S1_PAIR_W0_RC || aux == S1_PAIR_BOTH_RC) ? 1 : 0;
+        int w1_rc = s1_pair_w1_is_rc(h, p) ? 1 : 0;
+        int v_rc0 = (mode == S1_EQ_MODE_F64) ? 0 : w0_rc;
+        int v_rc1 = (mode == S1_EQ_MODE_F64) ? 0 : w1_rc;
+        return (s1_elem_eq_typed_rc(p[0], val, mode, w0_rc, v_rc0)
+                || s1_elem_eq_typed_rc(p[1], val, mode, w1_rc, v_rc1)) ? 1 : 0;
     }
     if (k == S1_KIND_BOX) {
         uint32_t nw = s1_hdr_aux(h);
         const int64_t *p = (const int64_t *)(uintptr_t)coll_ptr;
         for (uint32_t i = 0; i < nw; ++i) {
-            uint32_t src = s1_box_slot_is_rc(h, p, i) ? 1u : 0u;
-            if (s1_elem_eq_typed(p[i], val, mode, src)) return 1;
+            int src = s1_box_slot_is_rc(h, p, i) ? 1 : 0;
+            int v_rc = (mode == S1_EQ_MODE_F64) ? 0 : src;
+            if (s1_elem_eq_typed_rc(p[i], val, mode, src, v_rc)) return 1;
         }
         return 0;
     }
@@ -14378,17 +14778,30 @@ static inline uint64_t s1_scalar_hash(int64_t v) {
     return s1_mix_u64((uint64_t)v);
 }
 
+static inline uint64_t s1_f64_bits_hash(int64_t bits) {
+    uint64_t u = (uint64_t)bits;
+    uint64_t abs_u = u & 0x7FFFFFFFFFFFFFFFULL;
+    if (abs_u == 0ULL) u = 0ULL; /* canonicalize -0.0 == +0.0 */
+    else if (abs_u > 0x7FF0000000000000ULL) u = 0x7FF8000000000000ULL;
+    return s1_mix_u64(u);
+}
+
 static uint64_t s1_val_hash_depth(int64_t v, int depth) {
     while (s1_is_heap_ptr(v)) {
         const S1RcHdr *h0 = s1_chdr((const void *)(uintptr_t)v);
-        if (s1_hdr_kind(h0) == S1_KIND_PAIR) {
+        if (s1_hdr_kind(h0) == S1_KIND_PAIR && s1_pair_is_tagged_union_shape(h0)) {
             const int64_t *p0 = (const int64_t *)(uintptr_t)v;
-            if (s1_pair_is_untagged_box(h0, p0)) {
-                if (!s1_pair_w1_is_rc(h0, p0)) return s1_scalar_hash(p0[1]);
+            int64_t tag = p0[0];
+            int w1 = s1_pair_w1_is_rc(h0, p0);
+            if (!w1 && (tag == 0 || s1_tag_is_na_scalar(tag))) {
+                return tag == S1_TAG_NA_F64 ? s1_f64_bits_hash(p0[1]) : s1_scalar_hash(p0[1]);
+            }
+            if (w1 && p0[1] != 0
+                && (tag == 0 || s1_tag_matches_rc_obj(tag, s1_chdr((const void *)(uintptr_t)p0[1])))) {
                 v = p0[1];
-                if (v == 0) return s1_mix_u64(0ULL);
                 continue;
             }
+            if (tag == 0 && w1 && p0[1] == 0) return s1_mix_u64(0ULL);
         }
         break;
     }
@@ -14508,14 +14921,6 @@ static uint64_t s1_val_hash_depth(int64_t v, int depth) {
     return s1_mix_u64((uint64_t)kind ^ (uint64_t)v);
 }
 
-static inline uint64_t s1_f64_bits_hash(int64_t bits) {
-    uint64_t u = (uint64_t)bits;
-    uint64_t abs_u = u & 0x7FFFFFFFFFFFFFFFULL;
-    if (abs_u == 0ULL) u = 0ULL; /* canonicalize -0.0 == +0.0 */
-    else if (abs_u > 0x7FF0000000000000ULL) u = 0x7FF8000000000000ULL;
-    return s1_mix_u64(u);
-}
-
 typedef struct S1MapOneWalk {
     const S1MapNode *cur;
     const S1MapNode **stk;
@@ -14576,8 +14981,10 @@ static S1DescHashFrame *s1_dh_push(
     return &(*stk)[(*sp)++];
 }
 
-static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root_id) {
-    if (desc == NULL) return s1_val_hash_depth(v, 0);
+static uint64_t s1_val_hash_desc_id_rc(
+    int64_t v, const int64_t *desc, int64_t root_id, int init_v_rc
+) {
+    if (desc == NULL) return init_v_rc == 0 ? s1_scalar_hash(v) : s1_val_hash_depth(v, 0);
     int64_t n_nodes = desc[0];
     S1DescHashFrame inl_stk[64];
     S1DescHashFrame *stk = inl_stk;
@@ -14585,7 +14992,7 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
     S1MapOneWalk inl_walk;
     int inl_walk_used = 0;
     int64_t cv = v, cid = root_id;
-    int cv_rc = -1;
+    int cv_rc = init_v_rc;
     int have_val = 1;
     int has_res = 0;
     uint64_t cur_h = 0ULL;
@@ -14594,15 +15001,27 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
         if (have_val) {
             have_val = 0;
             if (cid == 1) { cur_h = s1_f64_bits_hash(cv); has_res = 1; continue; }
-            if (cid == -1) { cur_h = s1_val_hash_depth(cv, 0); has_res = 1; continue; }
-            if (cid == 0 || cid == -2) { cur_h = s1_scalar_hash(cv); has_res = 1; continue; }
+            if (cid == -2) { cur_h = s1_scalar_hash(cv); has_res = 1; continue; }
+            if (cid == -1) {
+                cur_h = (cv_rc == 0) ? s1_scalar_hash(cv) : s1_val_hash_depth(cv, 0);
+                has_res = 1;
+                continue;
+            }
+            if (cid == 0) {
+                cur_h = (cv_rc == 1) ? s1_val_hash_depth(cv, 0) : s1_scalar_hash(cv);
+                has_res = 1;
+                continue;
+            }
             int64_t nidx = cid - 2;
             if (nidx < 0 || nidx >= n_nodes) {
-                cur_h = s1_val_hash_depth(cv, 0); has_res = 1; continue;
+                cur_h = (cv_rc == 0) ? s1_scalar_hash(cv) : s1_val_hash_depth(cv, 0);
+                has_res = 1;
+                continue;
             }
             int64_t off = desc[1 + nidx];
             int64_t nkind = desc[off];
             if (nkind == 1) {
+                if (cv_rc == 0) { cur_h = s1_scalar_hash(cv); has_res = 1; continue; }
                 const S1Arr *a = cv != 0 ? (const S1Arr *)(uintptr_t)cv : g_empty_arr_ptr;
                 uint64_t base = s1_mix_u64(0x4152520000000001ULL ^ (uint64_t)a->len);
                 if (a->len == 0) { cur_h = base; has_res = 1; continue; }
@@ -14613,6 +15032,7 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
                 continue;
             }
             if (nkind == 2) {
+                if (cv_rc == 0) { cur_h = s1_scalar_hash(cv); has_res = 1; continue; }
                 if (cv == 0) { cur_h = s1_mix_u64(0x4D41500000000001ULL); has_res = 1; continue; }
                 const S1MapNode *root = (const S1MapNode *)(uintptr_t)cv;
                 uint64_t base = s1_mix_u64(0x4D41500000000001ULL ^ (uint64_t)s1_m_sz(root));
@@ -14659,13 +15079,22 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
                 int64_t val = is_p ? p[1] : cv;
                 int w1 = is_p ? s1_pair_w1_is_rc(h, p)
                               : (cv_rc == 0 ? 0 : (cv_rc == 1 ? 1 : (s1_is_heap_ptr(val) ? 1 : 0)));
-                int64_t nent = desc[off + 1];
-                int matched = 0;
                 int64_t pid = 0;
-                for (int64_t k = 0; k < nent; ++k) {
-                    if (desc[off + 2 + k * 2] == tag) {
-                        pid = desc[off + 3 + k * 2]; matched = 1; break;
+                int matched = s1_desc_find_tag(desc, off, tag, &pid);
+                int transparent = !is_p
+                    || (s1_pair_is_tagged_union_shape(h)
+                        && ((!w1 && (tag == 0 || s1_tag_is_na_scalar(tag)))
+                            || (w1 && val != 0
+                                && (tag == 0 || s1_tag_matches_rc_obj(tag, s1_chdr((const void *)(uintptr_t)val))))));
+                if (transparent) {
+                    if (matched) {
+                        cv = val; cv_rc = w1; cid = pid; have_val = 1;
+                        continue;
                     }
+                    cur_h = w1 ? s1_val_hash_depth(val, 0)
+                               : ((tag == S1_TAG_NA_F64) ? s1_f64_bits_hash(val) : s1_scalar_hash(val));
+                    has_res = 1;
+                    continue;
                 }
                 uint64_t h0 = s1_scalar_hash(tag);
                 if (matched) {
@@ -14681,7 +15110,7 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
                 has_res = 1;
                 continue;
             }
-            cur_h = s1_val_hash_depth(cv, 0);
+            cur_h = (cv_rc == 0) ? s1_scalar_hash(cv) : s1_val_hash_depth(cv, 0);
             has_res = 1;
             continue;
         }
@@ -14708,7 +15137,7 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
                 } else if (f->child_id == -2) {
                     f->acc = s1_mix_u64(f->acc ^ s1_scalar_hash(el));
                 } else if (f->child_id == -1) {
-                    f->acc = s1_mix_u64(f->acc ^ s1_val_hash_depth(el, 0));
+                    f->acc = s1_mix_u64(f->acc ^ (f->flag ? s1_val_hash_depth(el, 0) : s1_scalar_hash(el)));
                 } else if (f->child_id >= 2) {
                     cv = el; cv_rc = (int)f->flag; cid = f->child_id; have_val = 1; break;
                 } else {
@@ -14727,28 +15156,17 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
             while (f->idx < f->lim) {
                 size_t i = f->idx++;
                 int64_t fid = i < nf ? f->node[1u + i] : 0;
+                if (fid >= 2) {
+                    cv = p[i];
+                    cv_rc = s1_desc_box_slot_rc(bk, h, p, f->lim, i);
+                    cid = fid; have_val = 1; break;
+                }
+                int is_rc = s1_desc_box_slot_rc(bk, h, p, f->lim, i);
                 if (fid == 1) {
                     f->acc = s1_mix_u64(f->acc ^ s1_f64_bits_hash(p[i]));
                 } else if (fid == -2) {
                     f->acc = s1_mix_u64(f->acc ^ s1_scalar_hash(p[i]));
-                } else if (fid == -1) {
-                    f->acc = s1_mix_u64(f->acc ^ s1_val_hash_depth(p[i], 0));
-                } else if (fid >= 2) {
-                    cv = p[i];
-                    cv_rc = s1_desc_box_slot_rc(bk, h, p, f->lim, i);
-                    cid = fid; have_val = 1; break;
                 } else {
-                    int is_rc;
-                    if (bk == S1_KIND_PAIR) {
-                        uint32_t aux = s1_hdr_aux(h);
-                        is_rc = (i == 0u) ? (aux == S1_PAIR_W0_RC || aux == S1_PAIR_BOTH_RC)
-                                          : s1_pair_w1_is_rc(h, p);
-                    } else if (bk == S1_KIND_BOX) {
-                        is_rc = i < 48u && (((s1_hdr_hi48(h) >> i) & 1ULL) != 0ULL);
-                    } else {
-                        const uint64_t *bm = (const uint64_t *)(p + f->lim);
-                        is_rc = ((bm[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL;
-                    }
                     uint64_t eh = is_rc ? s1_val_hash_depth(p[i], 0) : s1_scalar_hash(p[i]);
                     f->acc = s1_mix_u64(f->acc ^ eh);
                 }
@@ -14781,7 +15199,7 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
                     uint64_t hv = s1_scalar_hash(n->val);
                     f->acc = s1_mix_u64(f->acc ^ hk ^ s1_mix_u64(hv));
                 } else if (f->child_id == -1) {
-                    uint64_t hv = s1_val_hash_depth(n->val, 0);
+                    uint64_t hv = (w->fl & 2u) ? s1_val_hash_depth(n->val, 0) : s1_scalar_hash(n->val);
                     f->acc = s1_mix_u64(f->acc ^ hk ^ s1_mix_u64(hv));
                 } else if (f->child_id >= 2) {
                     f->acc ^= hk;
@@ -14801,8 +15219,9 @@ static uint64_t s1_val_hash_desc_id(int64_t v, const int64_t *desc, int64_t root
     return cur_h;
 }
 
-static uint64_t s1_box_hash_fmask(int64_t v, uint64_t fmask) {
-    if (v == 0 || !s1_is_heap_ptr(v)) return s1_scalar_hash(v);
+static uint64_t s1_box_hash_fmask_rc(int64_t v, uint64_t fmask, int v_rc) {
+    if (v_rc == 0) return (fmask & 2ULL) ? s1_f64_bits_hash(v) : s1_scalar_hash(v);
+    if (v == 0 || (v_rc < 0 && !s1_is_heap_ptr(v))) return s1_scalar_hash(v);
     const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)v);
     uint32_t k = s1_hdr_kind(h);
     if (k == S1_KIND_BOX) {
@@ -14825,6 +15244,10 @@ static uint64_t s1_box_hash_fmask(int64_t v, uint64_t fmask) {
         uint32_t aux = s1_hdr_aux(h);
         int w0_rc = (aux == S1_PAIR_W0_RC || aux == S1_PAIR_BOTH_RC);
         int w1_rc = s1_pair_w1_is_rc(h, p);
+        if (!w0_rc && !w1_rc && s1_pair_is_tagged_union_shape(h)
+            && (p[0] == 0 || s1_tag_is_na_scalar(p[0]))) {
+            return ((fmask & 2ULL) || p[0] == S1_TAG_NA_F64) ? s1_f64_bits_hash(p[1]) : s1_scalar_hash(p[1]);
+        }
         uint64_t h0 = (fmask & 1ULL) ? s1_f64_bits_hash(p[0])
                     : (w0_rc ? s1_val_hash_depth(p[0], 0) : s1_scalar_hash(p[0]));
         uint64_t h1 = (fmask & 2ULL) ? s1_f64_bits_hash(p[1])
@@ -14844,15 +15267,18 @@ static uint64_t s1_elem_hash_typed(int64_t v, int64_t mode, uint32_t auto_rc) {
         }
         return acc;
     }
-    if ((mode & 15LL) == S1_EQ_MODE_BOX_FMASK) return s1_box_hash_fmask(v, (uint64_t)mode >> 4);
+    if ((mode & 15LL) == S1_EQ_MODE_BOX_FMASK) {
+        return s1_box_hash_fmask_rc(v, (uint64_t)mode >> 4, (int)auto_rc);
+    }
     if ((mode & 7LL) == S1_EQ_MODE_DESC_TAG) {
-        return s1_val_hash_desc_id(v, (const int64_t *)(uintptr_t)(mode & ~7LL), 2);
+        return s1_val_hash_desc_id_rc(v, (const int64_t *)(uintptr_t)(mode & ~7LL), 2, (int)auto_rc);
     }
     return auto_rc ? s1_val_hash_depth(v, 0) : s1_scalar_hash(v);
 }
 
 int64_t s1_val_hash_typed(int64_t v, int64_t mode) {
-    return (int64_t)s1_elem_hash_typed(v, mode, 1u);
+    uint32_t rc = (mode == S1_EQ_MODE_SCALAR || mode == S1_EQ_MODE_F64) ? 0u : 1u;
+    return (int64_t)s1_elem_hash_typed(v, mode, rc);
 }
 
 typedef struct S1DedupSlot {
@@ -14914,8 +15340,8 @@ int64_t s1_arr_dedup_typed(int64_t arr_ptr, int64_t mode) {
         while (tab[pos].hash != 0ULL) {
             if (tab[pos].hash == h) {
                 int eq = has_float
-                    ? s1_elem_eq_typed(tab[pos].val, v, mode, erc)
-                    : ((tab[pos].val == v)
+                    ? s1_elem_eq_typed_rc(tab[pos].val, v, mode, (int)erc, (int)erc)
+                    : ((tab[pos].val == v && (!erc || !s1_rc_pair_is_f64_nan(v)))
                         || (!fast_scalar && (erc ? (s1_val_eq(tab[pos].val, v) != 0)
                                                  : (s1_scalar_eq(tab[pos].val, v) != 0))));
                 if (eq) { found = 1; break; }
