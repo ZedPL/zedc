@@ -1,0 +1,497 @@
+//! Mixture-of-Experts Top-2 Softmax Router + Sparse SwiGLU GEMM Dispatch Benchmark (Pure Zed).
+//!
+//! 2-layer Mixtral-style MoE FFN stack (`N_LAYERS=2`, `N_TOKENS=256`, `N_EXPERTS=8`, `TOP_K=2`,
+//! `D_MODEL=128`, `D_FF=256`): RMSNorm, router GEMM, softmax + Switch aux loss, Top-2 gating, CSR dispatch,
+//! sparse SwiGLU GEMM, weighted scatter-add (`PortCaps = []`, bit-exact C99 parity).
+
+PortCaps = [];
+
+local N_LAYERS = 2;
+
+local N_TOKENS = 256;
+
+local N_EXPERTS = 8;
+
+local TOP_K = 2;
+
+local D_MODEL = 128;
+
+local D_FF = 256;
+
+local TOTAL_SLOTS = 512;
+
+local X_LEN = 32768;
+
+local OFF_ROUTER = 128;
+
+local OFF_EXPERTS = 1152;
+
+local EXPERT_UP_OFF = 32768;
+
+local EXPERT_DOWN_OFF = 65536;
+
+local EXPERT_STRIDE = 98304;
+
+local LAYER_WEIGHT_LEN = 787584;
+
+local TOTAL_WEIGHTS = 1575168;
+
+local RMS_EPS = 1.0e-5;
+
+local NEG_INF = -1.0e30;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Sparse CSR token-to-expert dispatch plan produced by the Top-2 softmax router.
+struct Plan { offs: [int], tok: [int], w: [f64] }
+
+/// Aggregated MoE dispatch counters, routing diagnostics, energy norm, and split 64-bit FNV-1a.
+struct Stats {
+    dispatched_pairs: int = 0,
+    route_hash: int = 17,
+    max_expert_load: int = 0,
+    sum_aux_loss: f64 = 0.0,
+    sum_top1_prob: f64 = 0.0,
+    sum_y_sq: f64 = 0.0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local at_i(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local set_i(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local u32_hex(v: int) -> Utf8String {
+    loop k {
+        initial .s = "";
+        while k < 8;
+        s' = s ++ (HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0");
+    }.s
+}
+
+local fast_sqrt(x: f64) -> f64 = if x <= 0.0 { 0.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .sc = 1.0;
+        while m >= 4.0;
+        m' = m * 0.25;
+        sc' = sc * 2.0;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .sc = dn.sc;
+        while m < 0.25;
+        m' = m * 4.0;
+        sc' = sc * 0.5;
+    };
+    g = loop i {
+        initial .v = 0.5 * (1.0 + up.m);
+        while i < 6;
+        v' = 0.5 * (v + up.m / v);
+    }.v;
+    g * up.sc
+};
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        e' = shr(e, 1);
+        base' = if e > 1 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local silu_d(x: f64) -> f64 = x / (1.0 + fast_exp(0.0 - x));
+
+local fnv64_mix(hi: int, lo: int, whi: int, wlo: int) -> (int, int) {
+    xlo = bitXor(lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+    (nhi, bitAnd(plo, 4294967295))
+}
+
+local fnv64_range(hh: int, hl: int, a: [f64], off: int, len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && off + i < a.len;
+        x = a[off + i];
+        ax = fabs_d(x);
+        small = ax < 0.0009765625 && ax > 0.0;
+        dn = loop {
+            initial .m = if small { ax * 1024.0 } else { ax };
+            initial .e = if small { 1013 } else { 1023 };
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m > 0.0 && m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        whi = if x == 0.0 { 0 } else { if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi };
+        wlo = if x == 0.0 { 0 } else { bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295) };
+        (hi', lo') = fnv64_mix(hi, lo, whi, wlo);
+    };
+    (r.hi, r.lo)
+}
+
+local dot_slice(a: [f64], a_off: int, b: [f64], b_off: int, len: int) -> f64 {
+    loop k {
+        initial .acc = 0.0;
+        while k < len && a_off + k < a.len && b_off + k < b.len;
+        acc' = acc + a[a_off + k] * b[b_off + k];
+    }.acc
+}
+
+local fill_lcg(w0: [f64], sd0: int, off: int, len: int, bias: f64, s1: f64, s2: f64, s3: f64) -> (
+    [f64],
+    int,
+) {
+    r = loop i {
+        initial .w = w0;
+        initial .sd = sd0;
+        while i < len;
+        ns = lcg_next(sd);
+        u = f64(bitAnd(ns, 65535)) / 32768.0 - 1.0;
+        w' = set_f(w, off + i, bias + u * s1 * s2 * s3);
+        sd' = ns;
+    };
+    (r.w, r.sd)
+}
+
+local init_weights() -> [f64] {
+    inv_rm = 1.0 / fast_sqrt(f64(D_MODEL));
+    inv_ff = 1.0 / fast_sqrt(f64(D_FF));
+    loop layer {
+        initial .w = for _i in 0..<TOTAL_WEIGHTS { 0.0 };
+        initial .sd = 421337;
+        while layer < N_LAYERS;
+        lbase = layer * LAYER_WEIGHT_LEN;
+        (w1, s1) = fill_lcg(w, sd, lbase, D_MODEL, 0.9, 0.2, 1.0, 1.0);
+        (w2, s2) = fill_lcg(w1, s1, lbase + OFF_ROUTER, N_EXPERTS * D_MODEL, 0.0, inv_rm, 1.4, 1.0);
+        rex = loop e {
+            initial .we = w2;
+            initial .se = s2;
+            while e < N_EXPERTS;
+            ebase = lbase + OFF_EXPERTS + e * EXPERT_STRIDE;
+            eb = 0.85 + 0.04 * f64(e);
+            (we1, se1) = fill_lcg(we, se, ebase, 2 * D_FF * D_MODEL, 0.0, inv_rm, 0.55, eb);
+            (we', se') = fill_lcg(we1, se1, ebase + EXPERT_DOWN_OFF, D_MODEL * D_FF, 0.0, inv_ff, 0.55, eb);
+        };
+        w' = rex.we;
+        sd' = rex.se;
+    }.w
+}
+
+local init_tokens(x0: [f64], pass: int) -> [f64] {
+    loop t {
+        initial .x = x0;
+        initial .sd = 918273 + pass * 7919;
+        while t < N_TOKENS;
+        x_off = t * D_MODEL;
+        cluster = bitAnd(t + pass, 7);
+        rt = loop d {
+            initial .xd = x;
+            initial .s = sd;
+            while d < D_MODEL;
+            ns = lcg_next(s);
+            u = f64(bitAnd(ns, 65535)) / 32768.0 - 1.0;
+            xd' = set_f(xd, x_off + d, 0.45 * u + if bitAnd(d, 7) == cluster { 0.35 } else { -0.05 });
+            s' = ns;
+        };
+        x' = rt.xd;
+        sd' = rt.s;
+    }.x
+}
+
+local rms_norm_tokens(x: [f64], w: [f64], rms_off: int, xn0: [f64]) -> [f64] {
+    loop t {
+        initial .xn = xn0;
+        while t < N_TOKENS;
+        off = t * D_MODEL;
+        sq = loop d {
+            initial .a = 0.0;
+            while d < D_MODEL && off + d < x.len;
+            a' = a + x[off + d] * x[off + d];
+        }.a;
+        inv = 1.0 / fast_sqrt(sq / f64(D_MODEL) + RMS_EPS);
+        xn' = loop d {
+            initial .cur = xn;
+            while d < D_MODEL;
+            cur' = set_f(cur, off + d, at_f(x, off + d) * inv * at_f(w, rms_off + d));
+        }.cur;
+    }.xn
+}
+
+local route_one_token(xn: [f64], w: [f64], r_off: int, x_off: int, ps0: [f64]) -> (
+    int,
+    int,
+    f64,
+    f64,
+    f64,
+    [f64],
+) {
+    rl = loop e {
+        initial .lg = for _i in 0..<N_EXPERTS { 0.0 };
+        initial .ml = NEG_INF;
+        while e < N_EXPERTS;
+        lv = dot_slice(xn, x_off, w, r_off + e * D_MODEL, D_MODEL);
+        lg' = set_f(lg, e, lv);
+        ml' = if lv > ml { lv } else { ml };
+    };
+    re = loop e {
+        initial .pr = for _i in 0..<N_EXPERTS { 0.0 };
+        initial .se = 0.0;
+        while e < N_EXPERTS;
+        ev = fast_exp(at_f(rl.lg, e) - rl.ml);
+        pr' = set_f(pr, e, ev);
+        se' = se + ev;
+    };
+    inv_s = 1.0 / re.se;
+    r1 = loop e {
+        initial .ps = ps0;
+        initial .e0 = 0;
+        initial .p0 = NEG_INF;
+        initial .e1 = 1;
+        initial .p1 = NEG_INF;
+        while e < N_EXPERTS;
+        pe = at_f(re.pr, e) * inv_s;
+        ps' = set_f(ps, e, at_f(ps, e) + pe);
+        gt0 = pe > p0;
+        gt1 = !gt0 && pe > p1;
+        e1' = if gt0 { e0 } else if gt1 { e } else { e1 };
+        p1' = if gt0 { p0 } else if gt1 { pe } else { p1 };
+        e0' = if gt0 { e } else { e0 };
+        p0' = if gt0 { pe } else { p0 };
+    };
+    w_inv = 1.0 / (r1.p0 + r1.p1);
+    (r1.e0, r1.e1, r1.p0 * w_inv, r1.p1 * w_inv, r1.p0, r1.ps)
+}
+
+local route_topk(xn: [f64], w: [f64], r_off: int, rh0: int, ml0: int) -> (Plan, int, int, f64, f64) {
+    rt = loop t {
+        initial .te0 = for _i in 0..<N_TOKENS { 0 };
+        initial .te1 = for _i in 0..<N_TOKENS { 0 };
+        initial .tw0 = for _i in 0..<N_TOKENS { 0.0 };
+        initial .tw1 = for _i in 0..<N_TOKENS { 0.0 };
+        initial .cnt = for _i in 0..<N_EXPERTS { 0 };
+        initial .psum = for _i in 0..<N_EXPERTS { 0.0 };
+        initial .rhash = rh0;
+        initial .top1 = 0.0;
+        while t < N_TOKENS;
+        (e0, e1, w0, w1, p0, nps) = route_one_token(xn, w, r_off, t * D_MODEL, psum);
+        te0' = set_i(te0, t, e0);
+        te1' = set_i(te1, t, e1);
+        tw0' = set_f(tw0, t, w0);
+        tw1' = set_f(tw1, t, w1);
+        c1 = set_i(cnt, e0, at_i(cnt, e0) + 1);
+        cnt' = set_i(c1, e1, at_i(c1, e1) + 1);
+        psum' = nps;
+        rhash' = bitAnd(rhash * 131 + e0 * N_EXPERTS + e1 + 1, 2147483647);
+        top1' = top1 + p0;
+    };
+    rp = loop e {
+        initial .offs = for _i in 0..<N_EXPERTS + 1 { 0 };
+        initial .cur = for _i in 0..<N_EXPERTS { 0 };
+        initial .acc = 0;
+        initial .aux = 0.0;
+        initial .mload = ml0;
+        while e < N_EXPERTS;
+        c = at_i(rt.cnt, e);
+        offs' = set_i(offs, e, acc);
+        cur' = set_i(cur, e, acc);
+        acc' = acc + c;
+        mload' = if c > mload { c } else { mload };
+        aux' = aux + f64(c) / f64(TOTAL_SLOTS) * (at_f(rt.psum, e) / f64(N_TOKENS));
+    };
+    rs = loop t {
+        initial .cur = rp.cur;
+        initial .dtok = for _i in 0..<TOTAL_SLOTS { 0 };
+        initial .dw = for _i in 0..<TOTAL_SLOTS { 0.0 };
+        while t < N_TOKENS;
+        e0 = at_i(rt.te0, t);
+        s0 = at_i(cur, e0);
+        d1 = set_i(dtok, s0, t);
+        w1 = set_f(dw, s0, at_f(rt.tw0, t));
+        c1 = set_i(cur, e0, s0 + 1);
+        e1 = at_i(rt.te1, t);
+        s1 = at_i(c1, e1);
+        dtok' = set_i(d1, s1, t);
+        dw' = set_f(w1, s1, at_f(rt.tw1, t));
+        cur' = set_i(c1, e1, s1 + 1);
+    };
+    plan = Plan(offs: set_i(rp.offs, N_EXPERTS, rp.acc), tok: rs.dtok, w: rs.dw);
+    (plan, rt.rhash, rp.mload, f64(N_EXPERTS) * rp.aux, rt.top1)
+}
+
+local dispatch_experts(xn: [f64], w: [f64], ex_off: int, pl: Plan, hb0: [f64], ya0: [f64], p0: int) -> (
+    [f64],
+    [f64],
+    int,
+) {
+    y_zero = loop i {
+        initial .y = ya0;
+        while i < X_LEN;
+        y' = set_f(y, i, 0.0);
+    }.y;
+    r = loop e {
+        initial .hb = hb0;
+        initial .ya = y_zero;
+        initial .pairs = p0;
+        while e < N_EXPERTS;
+        end = at_i(pl.offs, e + 1);
+        ebase = ex_off + e * EXPERT_STRIDE;
+        re = loop {
+            initial .slot = at_i(pl.offs, e);
+            initial .hbe = hb;
+            initial .yae = ya;
+            initial .pe = pairs;
+            while slot < end;
+            wt = at_f(pl.w, slot);
+            x_off = at_i(pl.tok, slot) * D_MODEL;
+            nhb = loop j {
+                initial .h = hbe;
+                while j < D_FF;
+                w_row = j * D_MODEL;
+                g = dot_slice(xn, x_off, w, ebase + w_row, D_MODEL);
+                u = dot_slice(xn, x_off, w, ebase + EXPERT_UP_OFF + w_row, D_MODEL);
+                h' = set_f(h, j, silu_d(g) * u);
+            }.h;
+            nya = loop d {
+                initial .y = yae;
+                while d < D_MODEL;
+                o = dot_slice(nhb, 0, w, ebase + EXPERT_DOWN_OFF + d * D_FF, D_FF);
+                y' = set_f(y, x_off + d, at_f(y, x_off + d) + wt * o);
+            }.y;
+            slot' = slot + 1;
+            hbe' = nhb;
+            yae' = nya;
+            pe' = pe + 1;
+        };
+        hb' = re.hbe;
+        ya' = re.yae;
+        pairs' = re.pe;
+    };
+    (r.hb, r.ya, r.pairs)
+}
+
+local run_pass(w: [f64], x0: [f64], xn0: [f64], ya0: [f64], hb0: [f64], pass: int, st0: Stats) -> (
+    [f64],
+    [f64],
+    [f64],
+    [f64],
+    Stats,
+) {
+    rl = loop layer {
+        initial .x = init_tokens(x0, pass);
+        initial .xn = xn0;
+        initial .ya = ya0;
+        initial .hb = hb0;
+        initial .pairs = st0.dispatched_pairs;
+        initial .rhash = st0.route_hash;
+        initial .mload = st0.max_expert_load;
+        initial .aux = st0.sum_aux_loss;
+        initial .top1 = st0.sum_top1_prob;
+        while layer < N_LAYERS;
+        lbase = layer * LAYER_WEIGHT_LEN;
+        nxn = rms_norm_tokens(x, w, lbase, xn);
+        (plan, nrhash, nmload, d_aux, d_top1) = route_topk(nxn, w, lbase + OFF_ROUTER, rhash, mload);
+        (nhb, nya, npairs) = dispatch_experts(nxn, w, lbase + OFF_EXPERTS, plan, hb, ya, pairs);
+        x' = loop i {
+            initial .cur = x;
+            while i < X_LEN;
+            cur' = set_f(cur, i, at_f(cur, i) + at_f(nya, i));
+        }.cur;
+        xn' = nxn;
+        ya' = nya;
+        hb' = nhb;
+        pairs' = npairs;
+        rhash' = nrhash;
+        mload' = nmload;
+        aux' = aux + d_aux;
+        top1' = top1 + d_top1;
+    };
+    y_sq = loop i {
+        initial .a = 0.0;
+        while i < X_LEN && i < rl.x.len;
+        a' = a + rl.x[i] * rl.x[i];
+    }.a;
+    (nhh, nhl) = fnv64_range(st0.hh, st0.hl, rl.x, 0, X_LEN);
+    nst = Stats(
+        dispatched_pairs: rl.pairs,
+        route_hash: rl.rhash,
+        max_expert_load: rl.mload,
+        sum_aux_loss: rl.aux,
+        sum_top1_prob: rl.top1,
+        sum_y_sq: st0.sum_y_sq + y_sq,
+        hh: nhh,
+        hl: nhl,
+    );
+    (rl.x, rl.xn, rl.ya, rl.hb, nst)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+/// CLI entrypoint for the MoE Top-2 softmax router + sparse SwiGLU GEMM dispatch benchmark.
+main(m: MainArgs) -> int {
+    argv = m.args;
+    scale = if argv.len > 1 { parse_pos_int(argv[1], 1) } else { 1 };
+    weights = init_weights();
+    res = loop pass {
+        initial .x = for _i in 0..<X_LEN { 0.0 };
+        initial .xn = for _i in 0..<X_LEN { 0.0 };
+        initial .ya = for _i in 0..<X_LEN { 0.0 };
+        initial .hb = for _i in 0..<D_FF { 0.0 };
+        initial .st = Stats();
+        while pass < scale;
+        (x', xn', ya', hb', st') = run_pass(weights, x, xn, ya, hb, pass, st);
+    }.st;
+    m.stdout <- "ml_moe_topk_router_gemm scale=${scale} layers=${N_LAYERS} tokens=${N_TOKENS}"
+        ++ " experts=${N_EXPERTS} topk=${TOP_K} d=${D_MODEL} ff=${D_FF}"
+        ++ " pairs=${res.dispatched_pairs}\n"
+        ++ "stats route_hash=${res.route_hash} max_load=${res.max_expert_load}"
+        ++ " aux_e6=${round_i64(res.sum_aux_loss * 1.0e6)}"
+        ++ " top1_e6=${round_i64(res.sum_top1_prob * 1.0e6)}"
+        ++ " y_sq_e6=${round_i64(res.sum_y_sq * 1.0e6)}"
+        ++ " fnv64=${u32_hex(res.hh) ++ u32_hex(res.hl)}\n";
+    0
+}
