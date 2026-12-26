@@ -78,7 +78,6 @@ inductive ZType where
   | tMap (key : ZType) (val : ZType)
   | tStruct (name : String) (fields : List (String × ZType))
   | tUnion (members : List ZType)
-  deriving Repr
 
 /-- Runtime values corresponding to `ZType`. Live failure atoms (`vFail`) are
     first-class tagged runtime values—never silently coerced to `0`. -/
@@ -92,7 +91,6 @@ inductive ZVal where
   | vArray (elems : List ZVal)
   | vMap (entries : List (ZVal × ZVal))
   | vStruct (name : String) (fields : List (String × ZVal))
-  deriving Repr
 
 /-! ## Section 2: Runtime Typing (`HasType`) and Failure-Free Predicates -/
 
@@ -301,7 +299,6 @@ end
 inductive UnwrapResult where
   | caughtBoundary (a : FailureAtom)
   | ok (v : ZVal)
-  deriving Repr
 
 def unwrapOuter : ZVal → UnwrapResult
   | .vFail a => if isBoundaryAtom a then .caughtBoundary a else .ok (.vFail a)
@@ -849,7 +846,6 @@ theorem hasType_tInt_no_silent_zero {v : ZVal} (hv : HasType v .tInt) :
 inductive BuildResult where
   | propagatedFail (a : FailureAtom)
   | ok (v : ZVal)
-  deriving Repr
 
 /-- Scans a list of element values, propagating the first `vFail` encountered. -/
 def scanElems : List ZVal → Except FailureAtom (List ZVal)

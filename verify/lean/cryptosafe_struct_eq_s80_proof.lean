@@ -86,14 +86,12 @@ inductive FieldTy where
   | scalar (lbl : SecLabel)
   | pair   (fst snd : FieldTy)
   | record (fields : List FieldTy)
-  deriving Repr
 
 /-- Concrete runtime value matching a `FieldTy` schema. -/
 inductive FieldVal where
   | scalar (w : UInt64)
   | pair   (fst snd : FieldVal)
   | record (fields : List FieldVal)
-  deriving Repr
 
 mutual
   /-- Well-typedness relation `HasType v ty` ensuring `v` conforms to schema `ty`. -/

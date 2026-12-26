@@ -203,7 +203,6 @@ theorem fip_reuse_size_mismatch_netAlloc_zero {h : Heap} (hwf : WellFormedHeap h
 /-! ## 5. Deep Value Denotation & Exact Semantic Equivalence -/
 inductive SemVal where
   | imm (n : Int) | node (tag : Nat) (children : List SemVal) | dangling | fuelOut
-  deriving Repr
 mutual
   def denoteVal (h : Heap) : Nat → Val → SemVal
     | 0, _ => SemVal.fuelOut
