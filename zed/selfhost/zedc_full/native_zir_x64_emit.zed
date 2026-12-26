@@ -4,8 +4,22 @@
 
 PortCaps = [];
 
-import zedc_full.target_emit_wasi.{buf_append_all, buf_u32_le};
-import zir.ir_ops.{PrimOp};
+import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
+import check.s4_core.util.{unescape_string_lit};
+import codegen.s3_core.zir_nav.{s3_func_at, s3_region_at};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl.{PushTarget};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.lexer.{lex_recovering};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_contains};
+import zedc_full.native_elf_x64.{NativeReturnKind};
+import zedc_full.native_x64_ops.{x64_emit_inline_write_str, x64_is_signed_i64, x64_patch_u32_le};
+import zedc_full.target_emit_wasi.{buf_append_all, buf_str_bytes, buf_u32_le, buf_u64_le};
+import zir.ir.{ZirModule, zir_const_val};
+import zir.ir_ops.{PortOp, PrimOp};
 
 /// Stack-slot width in bytes for SysV AMD64 frame addressing.
 local SLOT_BYTES = 8;
@@ -31,6 +45,7 @@ emit_rbp_mem(buf: [int], rex: int, opcode: int, modrm: int, slot_idx: int) -> [i
 /// Emits a SysV AMD64 argument-register (`rdi`..`r9`) load (`is_load = true`) or store (`is_load = false`)
 /// for stack slot [slot_idx], failing closed on out-of-range argument register indices.
 emit_arg_reg_mem(buf: [int], is_load: bool, arg_idx: int, slot_idx: int) -> #ok([int]) | #err(Utf8String) {
+    // `8B` (`mov reg, [rbp+disp32]`) vs `89` (`mov [rbp+disp32], reg`)
     op = if is_load then 139 else 137;
     if arg_idx == 0 { #ok(emit_rbp_mem(buf, 72, op, 189, slot_idx)) } else if arg_idx == 1 {
         #ok(emit_rbp_mem(buf, 72, op, 181, slot_idx))
@@ -40,6 +55,35 @@ emit_arg_reg_mem(buf: [int], is_load: bool, arg_idx: int, slot_idx: int) -> #ok(
         #ok(emit_rbp_mem(buf, 76, op, 141, slot_idx))
     } else { #err("argument register index exceeds 6 SysV AMD64 registers") }
 }
+
+/// Lowers one ZIR `#portCall(port_raw, pop)` node onto [buf], emitting real Linux x86-64 `SYS_write` for
+/// constant string-literal stdout/stderr pushes and failing closed on every dynamic or unsupported port op.
+emit_port_call_op(
+    buf: [int],
+    port_fds: Map(int, int),
+    str_slots: Map(int, Utf8String),
+    port_raw: int,
+    pop: PortOp,
+    ins: [int],
+) -> #ok(([int], int, bool)) | #err(Utf8String) = if !(pop is #push) {
+    #err("E_NATIVE_UNSUPPORTED: unsupported port operation in native x86-64 lowering")
+} else {
+    match port_fds.get(port_raw) {
+        #notFound -> #err("E_NATIVE_UNSUPPORTED: unsupported port target in native x86-64 lowering"),
+        fd -> {
+            val_vid = if ins.len == 2 { ins[1] } else if ins.len == 1 { ins[0] } else { -1 };
+            match str_slots.get(val_vid) {
+                #notFound -> #err(
+                    "E_NATIVE_UNSUPPORTED: dynamic or non-literal port write unsupported in native x86-64",
+                ),
+                txt -> {
+                    (b1, ic) = x64_emit_inline_write_str(buf, fd, txt);
+                    #ok((b1, ic, txt.byte_len > 0))
+                },
+            }
+        },
+    }
+};
 
 /// Maps relational comparison `PrimOp` [op] to its x86-64 `0F <cc> C0` `setcc al` opcode (`-1` otherwise).
 local cmp_setcc_opcode(op: PrimOp) -> int = match op {
@@ -99,4 +143,319 @@ emit_prim_op(buf: [int], op: PrimOp, s0: int, s1: int, dst: int) -> #ok(([int], 
             _ -> #err("unsupported primitive op for multi-function x86-64 lowering"),
         }
     }
+}
+
+/// Emits one scalar `#constVal(cid)` (`#int`, `#bool`, `#unit`) into stack slot [dst] fail-closed.
+emit_const_scalar_op(buf: [int], zir: ZirModule, cid: int, dst: int) -> #ok(([int], int))
+    | #err(Utf8String) = match zir_const_val(zir, cid) {
+    #some(#int(k)) -> if !x64_is_signed_i64(k) { #err("integer constant outside signed 64-bit range") } else {
+        // `movabs rax, imm64; mov [rbp+disp32], rax`
+        #ok((emit_rbp_mem(buf_u64_le(buf.push(72).push(184), k), 72, 137, 133, dst), 2))
+    },
+    #some(#bool(bv)) -> {
+        b1 = emit_rbp_mem(buf_u64_le(buf.push(72).push(184), if bv then 1 else 0), 72, 137, 133, dst);
+        #ok((b1, 2))
+    },
+    #some(#unit) -> {
+        // `xor eax, eax; mov [rbp+disp32], rax`
+        #ok((emit_rbp_mem(buf_append_all(buf, [49, 192]), 72, 137, 133, dst), 2))
+    },
+    _ -> #err("unsupported constant for multi-function x86-64 lowering"),
+};
+
+/// Resolves stack slots for `#gamma` forwarded arguments `ins[1..]` fail-closed.
+resolve_gamma_arg_slots(smap: Map(int, int), ins: [int]) -> #ok([int]) | #err(Utf8String) {
+    st = loop k {
+        initial .xs: [int] = [];
+        initial .aerr = "";
+        while k + 1 < ins.len && aerr == "";
+        match slot_of(smap, ins, k + 1) {
+            #err(m) -> {
+                aerr' = m;
+            },
+            #ok(sl) -> {
+                xs*.push(sl);
+            },
+        };
+    };
+    if st.aerr != "" then #err(st.aerr) else #ok(st.xs)
+}
+
+/// Emits SysV AMD64 direct-call argument register loads (`rdi..r9`) for [ins] onto [buf] fail-closed.
+emit_direct_call_args(buf: [int], smap: Map(int, int), ins: [int]) -> #ok([int]) | #err(Utf8String) {
+    st = loop k {
+        initial .b = buf;
+        initial .cerr = "";
+        while k < ins.len && cerr == "";
+        match slot_of(smap, ins, k) {
+            #err(m) -> {
+                cerr' = m;
+            },
+            #ok(sl) -> match emit_arg_reg_mem(b, true, k, sl) {
+                #err(m) -> {
+                    cerr' = m;
+                },
+                #ok(b2) -> {
+                    b' = b2;
+                },
+            },
+        };
+    };
+    if st.cerr != "" then #err(st.cerr) else #ok(st.b)
+}
+
+/// Resolves `(NativeReturnKind, rodata)` for entry function [entry_fid] from `zir.edge_facts` fail-closed.
+resolve_entry_ret_kind(zir: ZirModule, entry_fid: int) -> #ok((NativeReturnKind, [int])) | #err(Utf8String) {
+    reg = s3_region_at(zir, s3_func_at(zir, entry_fid).body);
+    if reg.results.len == 0 { #ok((#retUnit, buf_str_bytes("()\n"))) } else if reg.results.len > 1 {
+        #err("multi-result entry function unsupported in x86-64 lowering")
+    } else {
+        rvid = reg.results[0];
+        if rvid < 0 || rvid >= zir.edge_facts.len { #err("entry result ValueId out of bounds") } else {
+            match zir.edge_facts[rvid].ty {
+                #int -> #ok((#retInt, [])),
+                #bool -> #ok((#retBool, buf_str_bytes("true\nfalse\n"))),
+                #unit -> #ok((#retUnit, buf_str_bytes("()\n"))),
+                _ -> #err("non-scalar or unknown main return type requires S0 lowering"),
+            }
+        }
+    }
+}
+
+/// Patches all recorded direct `call rel32` fixups in [code] against function start offsets [offs].
+patch_direct_calls(code: [int], fixups: [(int, int)], offs: Map(int, int)) -> #ok([int]) | #err(Utf8String) {
+    patched = loop i {
+        initial .c = code;
+        initial .err = "";
+        while i < fixups.len && err == "";
+        (call_off, callee_fid) = fixups[i];
+        match offs.get(callee_fid) {
+            #notFound -> {
+                err' = "unresolved direct callee FuncId in x86-64 module linker";
+            },
+            target_off -> {
+                c' = x64_patch_u32_le(c, call_off + 1, target_off - (call_off + 5));
+            },
+        };
+    };
+    if patched.err != "" then #err(patched.err) else #ok(patched.c)
+}
+
+/// Unwraps leading `#annotated` wrappers from declaration [raw_id].
+local unwrap_decl_id(ast: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    initial .stop = false;
+    while !stop;
+    match arena_decl(ast, cur) {
+        #annotated(a) -> {
+            cur' = a.decl;
+        },
+        _ -> {
+            stop' = true;
+        },
+    };
+}.cur;
+
+/// Classifies an unkeyed qualified stdio push target as FD `1` (`stdout`), `2` (`stderr`), or `0` otherwise.
+local classify_stdio_push_fd(it: StringInterner, target: PushTarget) -> int = if target.keys.len > 0 {
+    0
+} else {
+    sym_opt = match target.port { #none -> if target.path.len == 2 then target.path[1] else #none, ps -> ps };
+    match sym_opt {
+        #none -> 0,
+        sym -> {
+            nm = interner_resolve_or_empty(it, sym);
+            if nm == "stdout" then 1 else if nm == "stderr" then 2 else 0
+        },
+    }
+};
+
+/// Evaluates a constant UTF-8 string literal (or `++` chain of literals), returning `#none` if dynamic.
+local eval_const_str_expr(ast: AstArena, it: StringInterner, root: ExprId) -> Utf8String | #none {
+    st = loop {
+        initial .wl: [ExprId] = [root];
+        initial .out = "";
+        initial .ok = true;
+        while wl.len > 0 && ok;
+        (rest, eid) = match wl.pop() { (r, e) -> (r, e) };
+        match arena_expr(ast, eid) {
+            #string(sym) -> match unescape_string_lit(interner_resolve_or_empty(it, sym)) {
+                #none -> {
+                    ok' = false;
+                },
+                s -> {
+                    out' = out ++ s;
+                    wl' = rest;
+                },
+            },
+            #binary(b) -> if b.op is #concat {
+                wl' = rest.push(b.rhs).push(b.lhs);
+            } else {
+                ok' = false;
+            },
+            _ -> {
+                ok' = false;
+            },
+        };
+    };
+    if st.ok then st.out else #none
+}
+
+/// Returns `true` iff any `#push` or `#emit` statement/decl occurs anywhere inside [roots].
+local exprs_have_push_or_emit(ast: AstArena, roots: [ExprId]) -> bool = loop {
+    initial .wl = roots;
+    initial .hit = false;
+    while wl.len > 0 && !hit;
+    (rest, eid) = match wl.pop() { (r, e) -> (r, e) };
+    match arena_expr(ast, eid) {
+        #block(b) -> {
+            st = loop i {
+                initial .found = false;
+                initial .w = rest;
+                while i < b.stmts.len && !found;
+                match arena_stmt(ast, b.stmts[i]) {
+                    (#push(_) | #emit(_)) -> {
+                        found' = true;
+                    },
+                    #decl(did) -> match arena_decl(ast, unwrap_decl_id(ast, did)) {
+                        (#push(_) | #emit(_)) -> {
+                            found' = true;
+                        },
+                        #function(f) -> {
+                            w*.push(f.body);
+                        },
+                        #method(dm) -> {
+                            w*.push(dm.body);
+                        },
+                        #bind(db) -> {
+                            w*.push(db.value);
+                        },
+                        _ -> {},
+                    },
+                    _ -> {
+                        w' = push_stmt_body_exprs(ast, b.stmts[i], w);
+                    },
+                };
+            };
+            hit' = st.found;
+            wl' = match b.tail { #none -> st.w, te -> st.w.push(te) };
+        },
+        _ -> {
+            wl' = push_expr_children(ast, eid, rest);
+        },
+    };
+}.hit;
+
+/// Extracts sequential top-level constant `m.stdout`/`m.stderr` writes from `main`'s body, failing closed on
+/// dynamic values, non-stdio ports, nested branch/loop pushes, or post-return pushes.
+local inspect_main_stdio_writes(ast: AstArena, it: StringInterner, body: ExprId) -> #ok([(int, Utf8String)])
+    | #err(Utf8String) = match arena_expr(ast, body) {
+    #block(blk) -> {
+        st = loop i {
+            initial .ws: [(int, Utf8String)] = [];
+            initial .seen_ret = false;
+            initial .err = "";
+            while i < blk.stmts.len && err == "";
+            match arena_stmt(ast, blk.stmts[i]) {
+                #push(sp) -> {
+                    fd = classify_stdio_push_fd(it, sp.target);
+                    if seen_ret {
+                        err' = "E_NATIVE_UNSUPPORTED: port write after return unsupported in native x86-64";
+                    } else if fd <= 0 {
+                        err' = "E_NATIVE_UNSUPPORTED: unsupported port push target in native x86-64";
+                    } else {
+                        match eval_const_str_expr(ast, it, sp.value) {
+                            #none -> {
+                                err' = "E_NATIVE_UNSUPPORTED: dynamic port write unsupported in x86-64";
+                            },
+                            txt -> {
+                                ws*.push((fd, txt));
+                            },
+                        };
+                    };
+                },
+                #emit(_) -> {
+                    err' = "E_NATIVE_UNSUPPORTED: emit statement unsupported in native x86-64";
+                },
+                #return(es) -> {
+                    seen_ret' = true;
+                    if exprs_have_push_or_emit(ast, es) {
+                        err' = "E_NATIVE_UNSUPPORTED: nested port write unsupported in native x86-64";
+                    };
+                },
+                _ -> if exprs_have_push_or_emit(ast, push_stmt_body_exprs(ast, blk.stmts[i], [])) {
+                    err' = "E_NATIVE_UNSUPPORTED: nested port write unsupported in native x86-64";
+                },
+            };
+        };
+        if st.err != "" { #err(st.err) } else {
+            tail_bad = match blk.tail { #none -> false, te -> exprs_have_push_or_emit(ast, [te]) };
+            if tail_bad {
+                #err("E_NATIVE_UNSUPPORTED: nested port write unsupported in native x86-64")
+            } else { #ok(st.ws) }
+        }
+    },
+    _ -> if exprs_have_push_or_emit(ast, [body]) {
+        #err("E_NATIVE_UNSUPPORTED: nested port write unsupported in native x86-64")
+    } else { #ok([]) },
+};
+
+/// Scans all workspace source modules for surface `#push`/`#emit` statements so constant
+/// `m.stdout`/`m.stderr` writes in `main` emit real `SYS_write` syscalls and unsupported/dynamic port writes
+/// fail closed.
+collect_source_stdio_writes(
+    entry_mod: Utf8String,
+    compile_order: [Utf8String],
+    sources_by_mod: Map(Utf8String, Utf8String),
+) -> #ok([(int, Utf8String)]) | #err(Utf8String) {
+    st = loop i {
+        initial .writes: [(int, Utf8String)] = [];
+        initial .err = "";
+        while i < compile_order.len && err == "";
+        m = compile_order[i];
+        match sources_by_mod.get(m) {
+            #notFound -> {
+                err' = "missing source file for module `" ++ m ++ "` in snapshot";
+            },
+            src -> if str_contains(src, "<-") || str_contains(src, "emit") {
+                fid = file_id_new(0);
+                (it1, _) = lex_recovering(fid, src, interner_new());
+                (it2, parsed) = parse_module_with_mode(fid, src, it1, #dotAssign);
+                d_st = loop d {
+                    initial .dw = writes;
+                    initial .derr = "";
+                    while d < parsed.top_decls.len && derr == "";
+                    did = unwrap_decl_id(parsed.arena, parsed.top_decls[d]);
+                    match arena_decl(parsed.arena, did) {
+                        #function(f) -> if m == entry_mod
+                            && interner_resolve_or_empty(it2, f.name) == "main" {
+                            match inspect_main_stdio_writes(parsed.arena, it2, f.body) {
+                                #err(em) -> {
+                                    derr' = em;
+                                },
+                                #ok(mw) -> {
+                                    dw' = dw.concat(mw);
+                                },
+                            };
+                        } else if exprs_have_push_or_emit(parsed.arena, [f.body]) {
+                            derr' = "E_NATIVE_UNSUPPORTED: helper port write unsupported in native x86-64";
+                        },
+                        #method(dm) -> if exprs_have_push_or_emit(parsed.arena, [dm.body]) {
+                            derr' = "E_NATIVE_UNSUPPORTED: method port write unsupported in native x86-64";
+                        },
+                        (#push(_) | #emit(_)) -> {
+                            derr' = "E_NATIVE_UNSUPPORTED: top-level port push/emit unsupported in x86-64";
+                        },
+                        #bind(db) -> if exprs_have_push_or_emit(parsed.arena, [db.value]) {
+                            derr' = "E_NATIVE_UNSUPPORTED: nested port write unsupported in native x86-64";
+                        },
+                        _ -> {},
+                    };
+                };
+                writes' = d_st.dw;
+                err' = d_st.derr;
+            },
+        };
+    };
+    if st.err != "" then #err(st.err) else #ok(st.writes)
 }
