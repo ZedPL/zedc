@@ -190,6 +190,28 @@ is_valid_sha256_hex() {
   esac
 }
 
+normalize_sha256_hex() {
+  local raw="$1"
+  if ! is_valid_sha256_hex "$raw"; then
+    die "invalid --bootstrap-sha256 value (expected 64 hex chars): $raw"
+  fi
+  printf '%s' "$raw" | tr '[:upper:]' '[:lower:]'
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}
+
+# Canonical identity-keyed cache path: tag + host + verified lowercase SHA-256 digest.
+bootstrap_identity_cache_path() {
+  local cache_tag="$1"
+  local host_tgt="$2"
+  local sha256_hex="$3"
+  local host_asset="$4"
+  printf '%s/dist/bootstrap/by-identity/%s/%s/%s/%s\n' \
+    "$REPO_ROOT" "$cache_tag" "$host_tgt" "$sha256_hex" "$host_asset"
+}
+
 # Pinned per-host SHA-256 table for sealed bootstrap release tags.
 # Verified against official GitHub Release `SHA256SUMS.txt` assets.
 pinned_bootstrap_sha256() {
@@ -218,6 +240,99 @@ verify_sha256_file() {
     return 1
   fi
   return 0
+}
+
+# Verifies an explicitly supplied local bootstrap binary (--bootstrap-bin / ZED_BOOTSTRAP_BIN)
+# against --bootstrap-sha256 / ZED_BOOTSTRAP_SHA256 (or pinned --bootstrap-tag digest) BEFORE
+# any chmod +x or execution. Prints "verified:<sha256>" or "unpinned:<sha256>".
+verify_local_bootstrap_binary() {
+  local bin_path="$1"
+  local bootstrap_tag="${2:-}"
+  local explicit_sha256="${3:-${ZED_BOOTSTRAP_SHA256:-}}"
+  local host_tgt="${4:-$(detect_host_target_id)}"
+  local expected_sha256="" actual_sha256=""
+
+  [ -f "$bin_path" ] || die "bootstrap binary not found: ${bin_path}"
+  if [ -n "$explicit_sha256" ]; then
+    expected_sha256="$(normalize_sha256_hex "$explicit_sha256")"
+  elif [ -n "$bootstrap_tag" ] && expected_sha256="$(pinned_bootstrap_sha256 "$bootstrap_tag" "$host_tgt")"; then
+    expected_sha256="$(normalize_sha256_hex "$expected_sha256")"
+  fi
+
+  if [ -n "$expected_sha256" ]; then
+    if ! verify_sha256_file "$bin_path" "$expected_sha256"; then
+      die "bootstrap binary (${bin_path}) failed SHA-256 verification before execution"
+    fi
+    printf 'verified:%s\n' "$expected_sha256"
+  else
+    actual_sha256="$(sha256_file "$bin_path" | tr '[:upper:]' '[:lower:]')"
+    printf 'unpinned:%s\n' "$actual_sha256"
+  fi
+}
+
+# Records bootstrap seed provenance JSON alongside build outputs (R2).
+record_bootstrap_seed_provenance() {
+  local out_json="$1"
+  local host_tgt="$2"
+  local target_id="$3"
+  local release_tag="$4"
+  local seed_source="$5"
+  local seed_tag="$6"
+  local seed_path="$7"
+  local seed_sha256="$8"
+  local seed_verified="$9"
+  local seed_emit_mode="${10}"
+  local seed_version="${11}"
+  local fixpoint_ok="${12}"
+  local fixpoint_obj_sha="${13}"
+  local output_artifact="${14}"
+  local output_sha256="${15}"
+  local verified_json="false" fixpoint_json="false" tmp_json
+  [ "$seed_verified" = "1" ] && verified_json="true"
+  [ "$fixpoint_ok" = "1" ] && fixpoint_json="true"
+  mkdir -p "$(dirname "$out_json")"
+  tmp_json="$(mktemp "$(dirname "$out_json")/.seed_json.XXXXXX")"
+  cat > "$tmp_json" <<EOF
+{
+  "schema": "zed.bootstrap.seed.v1",
+  "host": "$(json_escape "$host_tgt")",
+  "target": "$(json_escape "$target_id")",
+  "release_tag": "$(json_escape "$release_tag")",
+  "seed_source": "$(json_escape "$seed_source")",
+  "seed_tag": "$(json_escape "$seed_tag")",
+  "seed_path": "$(json_escape "$seed_path")",
+  "seed_sha256": "$(json_escape "$seed_sha256")",
+  "seed_sha256_verified": ${verified_json},
+  "seed_emit_mode": "$(json_escape "$seed_emit_mode")",
+  "seed_version": "$(json_escape "$seed_version")",
+  "fixpoint_verified": ${fixpoint_json},
+  "fixpoint_stage3_obj_sha256": "$(json_escape "$fixpoint_obj_sha")",
+  "output_artifact": "$(json_escape "$output_artifact")",
+  "output_sha256": "$(json_escape "$output_sha256")"
+}
+EOF
+  chmod 0644 "$tmp_json"
+  mv -f "$tmp_json" "$out_json"
+}
+
+stage_verified_bootstrap_copy() {
+  local src_path="$1"
+  local dst_path="$2"
+  local expected_sha="$3"
+  local host_tgt="$4"
+  local tmp_copy
+  mkdir -p "$(dirname "$dst_path")"
+  tmp_copy="$(mktemp "$(dirname "$dst_path")/.bootstrap.XXXXXX")"
+  chmod 0600 "$tmp_copy"
+  cat "$src_path" > "$tmp_copy"
+  if ! verify_sha256_file "$tmp_copy" "$expected_sha"; then
+    rm -f "$tmp_copy"
+    die "staged bootstrap copy failed SHA-256 verification before chmod +x"
+  fi
+  if ! is_windows_target "$host_tgt"; then
+    chmod 0755 "$tmp_copy"
+  fi
+  mv -f "$tmp_copy" "$dst_path"
 }
 
 fetch_release_sha256() {
@@ -303,13 +418,13 @@ download_bootstrap_binary() {
   local out_path="${2:-}"
   local allow_latest="${3:-0}"
   local explicit_sha256="${4:-${ZED_BOOTSTRAP_SHA256:-}}"
-  local host_tgt host_asset effective_tag cache_tag url sums_url expected_sha256 tmp_path
+  local host_tgt host_asset effective_tag cache_tag url sums_url expected_sha256 identity_cache tmp_path
 
   if [ -n "$bootstrap_tag" ] && [ "$allow_latest" -eq 1 ]; then
     die "--allow-latest cannot be combined with --bootstrap-tag (${bootstrap_tag})"
   fi
-  if [ -n "$explicit_sha256" ] && ! is_valid_sha256_hex "$explicit_sha256"; then
-    die "invalid --bootstrap-sha256 value (expected 64 hex chars): $explicit_sha256"
+  if [ -n "$explicit_sha256" ]; then
+    explicit_sha256="$(normalize_sha256_hex "$explicit_sha256")"
   fi
 
   host_tgt="$(detect_host_target_id)"
@@ -323,23 +438,17 @@ download_bootstrap_binary() {
     cache_tag="$effective_tag"
   fi
 
-  if [ -z "$out_path" ]; then
-    out_path="$REPO_ROOT/dist/bootstrap/${cache_tag}-${host_asset}"
-  fi
-  mkdir -p "$(dirname "$out_path")"
-
-  if [ -n "${ZED_BOOTSTRAP_BIN:-}" ] && [ -f "$ZED_BOOTSTRAP_BIN" ]; then
-    echo "==> Using pre-supplied bootstrap zedc: $ZED_BOOTSTRAP_BIN" >&2
-    tmp_path="${out_path}.tmp.$$"
-    cp "$ZED_BOOTSTRAP_BIN" "$tmp_path"
-    if [ -n "$explicit_sha256" ]; then
-      if ! verify_sha256_file "$tmp_path" "$explicit_sha256"; then
-        rm -f "$tmp_path"
-        die "pre-supplied bootstrap binary failed SHA-256 verification"
-      fi
+  if [ -n "${ZED_BOOTSTRAP_BIN:-}" ]; then
+    [ -f "$ZED_BOOTSTRAP_BIN" ] || die "ZED_BOOTSTRAP_BIN does not exist: ${ZED_BOOTSTRAP_BIN}"
+    local local_check actual_sha
+    local_check="$(verify_local_bootstrap_binary "$ZED_BOOTSTRAP_BIN" "$bootstrap_tag" "$explicit_sha256" "$host_tgt")"
+    actual_sha="${local_check#*:}"
+    identity_cache="$(bootstrap_identity_cache_path "${bootstrap_tag:-local}" "$host_tgt" "$actual_sha" "$host_asset")"
+    if [ -z "$out_path" ]; then
+      out_path="$identity_cache"
     fi
-    mv -f "$tmp_path" "$out_path"
-    if ! is_windows_target "$host_tgt"; then chmod +x "$out_path"; fi
+    echo "==> Using pre-supplied bootstrap zedc (${local_check}): $ZED_BOOTSTRAP_BIN" >&2
+    stage_verified_bootstrap_copy "$ZED_BOOTSTRAP_BIN" "$out_path" "$actual_sha" "$host_tgt"
     echo "$out_path"
     return 0
   fi
@@ -361,26 +470,48 @@ download_bootstrap_binary() {
   if [ -n "$explicit_sha256" ]; then
     expected_sha256="$explicit_sha256"
   elif [ -n "$effective_tag" ] && expected_sha256="$(pinned_bootstrap_sha256 "$effective_tag" "$host_tgt")"; then
-    :
+    expected_sha256="$(normalize_sha256_hex "$expected_sha256")"
   else
-    expected_sha256="$(fetch_release_sha256 "$sums_url" "$host_asset" "${auth_hdr[@]}")"
+    expected_sha256="$(normalize_sha256_hex "$(fetch_release_sha256 "$sums_url" "$host_asset" "${auth_hdr[@]}")")"
   fi
+
+  identity_cache="$(bootstrap_identity_cache_path "$cache_tag" "$host_tgt" "$expected_sha256" "$host_asset")"
+  if [ -z "$out_path" ]; then
+    out_path="$identity_cache"
+  fi
+  mkdir -p "$(dirname "$identity_cache")" "$(dirname "$out_path")"
 
   if [ -f "$out_path" ]; then
     if verify_sha256_file "$out_path" "$expected_sha256"; then
-      if ! is_windows_target "$host_tgt"; then chmod +x "$out_path"; fi
+      if [ "$out_path" != "$identity_cache" ] && [ ! -f "$identity_cache" ]; then
+        stage_verified_bootstrap_copy "$out_path" "$identity_cache" "$expected_sha256" "$host_tgt"
+      fi
+      if ! is_windows_target "$host_tgt"; then chmod 0755 "$out_path"; fi
       if "$out_path" --version >/dev/null 2>&1; then
-        echo "==> Reusing SHA-256 verified cached bootstrap zedc (${cache_tag}/${host_tgt}): $out_path" >&2
+        echo "==> Reusing SHA-256 verified cached bootstrap zedc (${cache_tag}/${host_tgt}/${expected_sha256}): $out_path" >&2
         echo "$out_path"
         return 0
       fi
     fi
-    echo "==> Cached bootstrap zedc at ${out_path} failed verification; re-downloading..." >&2
+    echo "==> Stale or mismatched cached bootstrap zedc at ${out_path} failed SHA-256 verification; purging without executing..." >&2
     rm -f "$out_path"
   fi
 
-  tmp_path="${out_path}.tmp.$$"
-  rm -f "$tmp_path"
+  if [ "$identity_cache" != "$out_path" ] && [ -f "$identity_cache" ]; then
+    if verify_sha256_file "$identity_cache" "$expected_sha256"; then
+      stage_verified_bootstrap_copy "$identity_cache" "$out_path" "$expected_sha256" "$host_tgt"
+      if "$out_path" --version >/dev/null 2>&1; then
+        echo "==> Reusing SHA-256 verified identity-cached bootstrap zedc (${cache_tag}/${host_tgt}/${expected_sha256}): $out_path" >&2
+        echo "$out_path"
+        return 0
+      fi
+    fi
+    echo "==> Identity-cached bootstrap zedc at ${identity_cache} failed SHA-256 verification; purging without executing..." >&2
+    rm -f "$identity_cache"
+  fi
+
+  tmp_path="$(mktemp "$(dirname "$identity_cache")/.bootstrap.XXXXXX")"
+  chmod 0600 "$tmp_path"
   if [ -n "$effective_tag" ]; then
     echo "==> Downloading pinned bootstrap zedc (${effective_tag}/${host_tgt}): $url" >&2
   else
@@ -397,9 +528,12 @@ download_bootstrap_binary() {
     die "downloaded bootstrap zedc failed SHA-256 verification before chmod +x"
   fi
 
-  mv -f "$tmp_path" "$out_path"
   if ! is_windows_target "$host_tgt"; then
-    chmod +x "$out_path"
+    chmod 0755 "$tmp_path"
+  fi
+  mv -f "$tmp_path" "$identity_cache"
+  if [ "$out_path" != "$identity_cache" ]; then
+    stage_verified_bootstrap_copy "$identity_cache" "$out_path" "$expected_sha256" "$host_tgt"
   fi
   echo "==> SHA-256 verified bootstrap zedc (${expected_sha256}): $out_path" >&2
   "$out_path" --version >&2
@@ -793,7 +927,10 @@ cmd_build_native() {
     stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-${target_id}"
   fi
 
-  local artifact_name cc_bin build_dir boot_emit_mode
+  local artifact_name cc_bin build_dir boot_emit_mode host_tgt
+  local seed_source="" seed_tag="" seed_sha256="" seed_verified=0 seed_version=""
+  local fixpoint_obj_sha=""
+  host_tgt="$(detect_host_target_id)"
   artifact_name="$(artifact_name_for_target "$target_id")"
   cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
   build_dir="$REPO_ROOT/dist/pure_zed_build/${target_id}"
@@ -802,9 +939,38 @@ cmd_build_native() {
 
   if [ -z "$bootstrap_bin" ]; then
     bootstrap_bin="$(download_bootstrap_binary "$bootstrap_tag" "" "$allow_latest" "$bootstrap_sha256")"
+    seed_sha256="$(sha256_file "$bootstrap_bin" | tr '[:upper:]' '[:lower:]')"
+    if [ -n "${ZED_BOOTSTRAP_BIN:-}" ]; then
+      seed_source="env-bin"
+      seed_tag="${bootstrap_tag:-local}"
+      if [ -n "${bootstrap_sha256:-${ZED_BOOTSTRAP_SHA256:-}}" ] || [ -n "$bootstrap_tag" ]; then
+        seed_verified=1
+      fi
+    elif [ "$allow_latest" -eq 1 ]; then
+      seed_source="allow-latest"
+      seed_tag="latest"
+      seed_verified=1
+    else
+      seed_source="pinned-tag"
+      seed_tag="${bootstrap_tag:-$DEFAULT_BOOTSTRAP_TAG}"
+      seed_verified=1
+    fi
+  else
+    if [ -n "$bootstrap_tag" ] && [ "$allow_latest" -eq 1 ]; then
+      die "--allow-latest cannot be combined with --bootstrap-tag (${bootstrap_tag})"
+    fi
+    local local_seed_check
+    local_seed_check="$(verify_local_bootstrap_binary "$bootstrap_bin" "$bootstrap_tag" "$bootstrap_sha256" "$host_tgt")"
+    seed_source="explicit-bin"
+    seed_tag="${bootstrap_tag:-local}"
+    seed_sha256="${local_seed_check#*:}"
+    if [ "${local_seed_check%%:*}" = "verified" ]; then
+      seed_verified=1
+    fi
   fi
 
   boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin")"
+  seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 
   local entry_c="$build_dir/s1_cli_entry.c"
   local rt_obj="$build_dir/rt_shim.o"
@@ -845,6 +1011,7 @@ cmd_build_native() {
       die "Stage 3 == Stage 4 hermetic fixpoint MISMATCH: ${sha_s3} != ${sha_s4}"
     fi
     echo "FIXPOINT_OK sha256(s3.o)==sha256(s4.o)=${sha_s3}"
+    fixpoint_obj_sha="$sha_s3"
     final_bin="$build_dir/s3_zedc${ext}"
   fi
 
@@ -880,6 +1047,16 @@ cmd_build_native() {
   fi
   cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$stage_dir/"
   cp "$stage_dir/bin/zedc${ext}" "$out_dir/${artifact_name}"
+  local out_sha256
+  out_sha256="$(sha256_file "$out_dir/${artifact_name}" | tr '[:upper:]' '[:lower:]')"
+  record_bootstrap_seed_provenance \
+    "$stage_dir/share/zed/bootstrap_seed.json" \
+    "$host_tgt" "$target_id" "$tag_name" \
+    "$seed_source" "$seed_tag" "$bootstrap_bin" "$seed_sha256" "$seed_verified" \
+    "$boot_emit_mode" "$seed_version" "$run_fixpoint" "$fixpoint_obj_sha" \
+    "$artifact_name" "$out_sha256"
+  cp "$stage_dir/share/zed/bootstrap_seed.json" "$out_dir/${artifact_name}.seed.json"
+  echo "==> Recorded bootstrap seed provenance (${seed_source}/${seed_tag}, sha256=${seed_sha256}): $stage_dir/share/zed/bootstrap_seed.json" >&2
   ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/" "$stage_dir/share/zed/"
 }
 
@@ -1630,6 +1807,18 @@ cmd_build_wasi() {
 
   # Run pure-Zed WASI test suite via freshly built host zedc + wasmtime validation.
   cmd_test_suite --bin-dir "$host_stage/bin" --tag "$tag_name"
+  if [ -f "$host_stage/share/zed/bootstrap_seed.json" ]; then
+    local wasi_sha256 host_seed_sha256 host_seed_ver
+    wasi_sha256="$(sha256_file "$out_wasm" | tr '[:upper:]' '[:lower:]')"
+    host_seed_sha256="$(sha256_file "$host_zedc" | tr '[:upper:]' '[:lower:]')"
+    host_seed_ver="$("$host_zedc" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+    record_bootstrap_seed_provenance \
+      "${out_wasm}.seed.json" \
+      "$host_tgt" "wasm32-wasip1" "$tag_name" \
+      "staged-host-zedc" "$tag_name" "$host_zedc" "$host_seed_sha256" 1 \
+      "build-wasi" "$host_seed_ver" 0 "" \
+      "$(basename "$out_wasm")" "$wasi_sha256"
+  fi
 }
 
 cmd_resolve_tag() {
@@ -1687,15 +1876,46 @@ cmd_build_stage1() {
   fi
   [ -f "$STAGE1_MAIN" ] || die "stage1 main source not found: ${STAGE1_MAIN}"
 
-  local cc_bin build_dir boot_emit_mode
+  local cc_bin build_dir boot_emit_mode host_tgt
+  local seed_source="" seed_tag="" seed_sha256="" seed_verified=0 seed_version=""
+  host_tgt="$(detect_host_target_id)"
   cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
   build_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage1_build.XXXXXX")"
   mkdir -p "$(dirname "$out_bin")"
 
   if [ -z "$bootstrap_bin" ]; then
     bootstrap_bin="$(download_bootstrap_binary "$bootstrap_tag" "" "$allow_latest" "$bootstrap_sha256")"
+    seed_sha256="$(sha256_file "$bootstrap_bin" | tr '[:upper:]' '[:lower:]')"
+    if [ -n "${ZED_BOOTSTRAP_BIN:-}" ]; then
+      seed_source="env-bin"
+      seed_tag="${bootstrap_tag:-local}"
+      if [ -n "${bootstrap_sha256:-${ZED_BOOTSTRAP_SHA256:-}}" ] || [ -n "$bootstrap_tag" ]; then
+        seed_verified=1
+      fi
+    elif [ "$allow_latest" -eq 1 ]; then
+      seed_source="allow-latest"
+      seed_tag="latest"
+      seed_verified=1
+    else
+      seed_source="pinned-tag"
+      seed_tag="${bootstrap_tag:-$DEFAULT_BOOTSTRAP_TAG}"
+      seed_verified=1
+    fi
+  else
+    if [ -n "$bootstrap_tag" ] && [ "$allow_latest" -eq 1 ]; then
+      die "--allow-latest cannot be combined with --bootstrap-tag (${bootstrap_tag})"
+    fi
+    local local_seed_check
+    local_seed_check="$(verify_local_bootstrap_binary "$bootstrap_bin" "$bootstrap_tag" "$bootstrap_sha256" "$host_tgt")"
+    seed_source="explicit-bin"
+    seed_tag="${bootstrap_tag:-local}"
+    seed_sha256="${local_seed_check#*:}"
+    if [ "${local_seed_check%%:*}" = "verified" ]; then
+      seed_verified=1
+    fi
   fi
   boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin")"
+  seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 
   local entry_c="$build_dir/s1_cli_entry.c"
   local rt_obj="$build_dir/rt_shim.o"
@@ -1720,7 +1940,15 @@ cmd_build_stage1() {
     verify_cli_version_output "$out_bin" "$expected_ver"
     verify_stage1_commit_output "$out_bin" "$expected_commit"
   fi
-  echo "==> Built verified stage1 binary: ${out_bin} (version=${expected_ver}, commit=${expected_commit})"
+  local out_s1_sha256
+  out_s1_sha256="$(sha256_file "$out_bin" | tr '[:upper:]' '[:lower:]')"
+  record_bootstrap_seed_provenance \
+    "${out_bin}.seed.json" \
+    "$host_tgt" "$target_id" "$tag_name" \
+    "$seed_source" "$seed_tag" "$bootstrap_bin" "$seed_sha256" "$seed_verified" \
+    "$boot_emit_mode" "$seed_version" 0 "" \
+    "$(basename "$out_bin")" "$out_s1_sha256"
+  echo "==> Built verified stage1 binary: ${out_bin} (version=${expected_ver}, commit=${expected_commit}, seed_sha256=${seed_sha256})"
 }
 
 cmd_check_version_sync() {
