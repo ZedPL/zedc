@@ -1,0 +1,494 @@
+//! Direct ZIR-to-Kintex-7 `.bit` configuration bitstream assembler and verifier
+//! (`zed/backend/fpga_kintex7/kintex7_bitgen_crc32c.zed`, `PortCaps = []`).
+//!
+//! Lowers placed/routed FASM features via Project X-Ray segbits into 101-word (`3232`-bit) configuration
+//! frames indexed by exact 32-bit `FAR`, emits Xilinx `.bit` headers + Sync `0xAA995566` + Type-1/Type-2
+//! configuration packets (`IDCODE`, `CMD=WCFG`, `FAR`, `FDRI`, `CRC`, `GRESTORE`, `START`, `DESYNC`),
+//! computes exact Xilinx 37-bit Castagnoli CRC-32C (`0x1EDC6F41`), verifies roundtrip packet decoding, and
+//! provides an optional `--emit=fasm` canonical text view.
+
+PortCaps = [];
+
+import fpga_kintex7.kintex7_bitgen_crc32c_helpers.{
+    K7_BUS_WIDTH_DETECT,
+    K7_BUS_WIDTH_SYNC,
+    K7_CMD_DESYNC,
+    K7_CMD_GRESTORE,
+    K7_CMD_RCRC,
+    K7_CMD_START,
+    K7_CMD_WCFG,
+    K7_DUMMY_WORD,
+    K7_FRAME_BITS,
+    K7_FRAME_WORDS,
+    K7_NOOP_WORD,
+    K7_REG_CMD,
+    K7_REG_CRC,
+    K7_REG_FAR,
+    K7_REG_FDRI,
+    K7_REG_IDCODE,
+    K7_SYNC_WORD,
+    K7_TYPE1_MAX_WORDS,
+    K7_U32_MASK,
+    K7BitMeta,
+    K7BitgenErr,
+    K7Far,
+    K7FasmFeature,
+    K7Frame,
+    K7PacketHeader,
+    K7ParsedHeader,
+    K7Part,
+    K7Segbit,
+    K7VerifyReport,
+    k7_be_bytes_to_words,
+    k7_crc32c_update_reg,
+    k7_decode_header,
+    k7_encode_type1,
+    k7_encode_type2,
+    k7_far_decode,
+    k7_int_to_str,
+    k7_is_u32,
+    k7_parse_bit_header,
+    k7_part_idcode,
+    k7_str_cmp,
+    k7_words_to_be_bytes,
+    k7_wrap_bit_container,
+    k7_zero_frame,
+};
+
+local struct BufCrc { buf: [int], crc: int }
+
+// Packed parser counters: `cr = checks * 65536 + resets`, `t1 = -1` or `reg * 4096 + wc`.
+local struct ParseAcc { pkts: int, fwords: int, cr: int, crc: int, idcode: int, flags: int, last_far: int }
+
+local struct ParseState { pos: int, t1: int, acc: ParseAcc, err: K7BitgenErr | #ok }
+
+local cmd_flag(reg: int, w: int) -> int = if reg != K7_REG_CMD { 0 } else if w == K7_CMD_WCFG { 1 } else if w
+    == K7_CMD_GRESTORE { 2 } else if w == K7_CMD_START { 4 } else if w == K7_CMD_DESYNC { 8 } else { 0 };
+
+local ps_err(s: ParseState, e: K7BitgenErr) -> ParseState = ParseState(
+    pos: s.pos,
+    t1: s.t1,
+    acc: s.acc,
+    err: e,
+);
+
+local ps_pos(s: ParseState, p: int) -> ParseState = ParseState(pos: p, t1: s.t1, acc: s.acc, err: s.err);
+
+/// Applies one Project X-Ray [sb] segbit with logical [bit_val] to a 101-word [frame].
+k7_apply_segbit(frame: K7Frame, sb: K7Segbit, bit_val: bool) -> K7Frame | K7BitgenErr {
+    if frame.words.len != K7_FRAME_WORDS { #invalidFrameLen } else if sb.bit_index < 0
+        || sb.bit_index >= K7_FRAME_BITS
+        || sb.minor_off < 0 { #invalidSegbit } else {
+        widx = sb.bit_index div 32;
+        mask = shl(1, sb.bit_index mod 32);
+        set_one = if sb.inverted { !bit_val } else { bit_val };
+        old_w = frame.words[widx];
+        new_w = if set_one { bitOr(old_w, mask) } else { bitAnd(old_w, bitXor(K7_U32_MASK, mask)) };
+        ws = loop i {
+            initial .out: [int] = [];
+            while i < K7_FRAME_WORDS;
+            out*.push(if i == widx { new_w } else { frame.words[i] });
+        }.out;
+        K7Frame(far: frame.far, words: ws)
+    }
+}
+
+local upsert_frame_segbit(frames: [K7Frame], far: int, sb: K7Segbit, bit_val: bool) -> [K7Frame]
+    | K7BitgenErr {
+    found = loop i {
+        initial .idx = -1;
+        while i < frames.len && idx == -1;
+        idx' = if frames[i].far == far { i } else { -1 };
+    }.idx;
+    base = if found >= 0 { frames[found] } else { k7_zero_frame(far) };
+    match k7_apply_segbit(base, sb, bit_val) {
+        (e is K7BitgenErr) -> e,
+        (nf is K7Frame) -> {
+            ins = if found >= 0 { found } else {
+                loop i {
+                    initial .pos = frames.len;
+                    while i < frames.len && pos == frames.len;
+                    pos' = if frames[i].far > far { i } else { frames.len };
+                }.pos
+            };
+            n_out = if found >= 0 { frames.len } else { frames.len + 1 };
+            loop i {
+                initial .out: [K7Frame] = [];
+                while i < n_out;
+                out' = out.push(
+                    if i < ins { frames[i] } else if i == ins { nf } else if found >= 0 { frames[i] } else {
+                        frames[i - 1]
+                    },
+                );
+            }.out
+        },
+    }
+}
+
+local feat_bit(feat: K7FasmFeature, k: int) -> bool = if k < 32 { bitAnd(shr(feat.val_lo, k), 1) != 0 } else {
+    bitAnd(shr(feat.val_hi, k - 32), 1) != 0
+};
+
+local apply_one_feature(frames: [K7Frame], feat: K7FasmFeature) -> [K7Frame] | K7BitgenErr {
+    if feat.bit_width < 1 || feat.bit_width > 64 { #invalidFeatureWidth } else if !k7_is_u32(feat.val_lo)
+        || !k7_is_u32(feat.val_hi) { #invalidWord } else {
+        match k7_far_decode(feat.base_far) {
+            (e is K7BitgenErr) -> e,
+            (base is K7Far) -> if feat.bit_width > 1 && feat.segbits.len != feat.bit_width {
+                #invalidSegbit
+            } else {
+                st = loop i {
+                    initial .cur = frames;
+                    initial .err: K7BitgenErr | #ok = #ok;
+                    while i < feat.segbits.len && err is #ok;
+                    sb = feat.segbits[i];
+                    bv = if feat.bit_width == 1 { bitAnd(feat.val_lo, 1) != 0 } else { feat_bit(feat, i) };
+                    next_res: [K7Frame] | K7BitgenErr = if feat.bit_width == 1 && !bv {
+                        cur
+                    } else if sb.minor_off < 0 || base.minor + sb.minor_off > 127 { #invalidFarField } else {
+                        upsert_frame_segbit(cur, feat.base_far + sb.minor_off, sb, bv)
+                    };
+                    (cur', err') = match next_res {
+                        (fs is [K7Frame]) -> (fs, #ok),
+                        (e is K7BitgenErr) -> (cur, e),
+                    };
+                };
+                match st.err { #ok -> st.cur, (e is K7BitgenErr) -> e }
+            },
+        }
+    }
+}
+
+/// Lowers placed/routed [features] via Project X-Ray segbits into sorted 101-word `K7Frame` records.
+k7_lower_fasm_to_frames(features: [K7FasmFeature]) -> [K7Frame] | K7BitgenErr {
+    st = loop i {
+        initial .cur: [K7Frame] = [];
+        initial .err: K7BitgenErr | #ok = #ok;
+        while i < features.len && err is #ok;
+        (cur', err') = match apply_one_feature(cur, features[i]) {
+            (fs is [K7Frame]) -> (fs, #ok),
+            (e is K7BitgenErr) -> (cur, e),
+        };
+    };
+    match st.err { #ok -> st.cur, (e is K7BitgenErr) -> e }
+}
+
+/// Emits the Xilinx 7-series preamble: 8 dummy words, bus-width auto-detect, Sync `0xAA995566`, and NOOP.
+k7_emit_preamble() -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < 14;
+    w = if i == 8 { K7_BUS_WIDTH_SYNC } else if i == 9 { K7_BUS_WIDTH_DETECT } else if i == 12 {
+        K7_SYNC_WORD
+    } else if i == 13 { K7_NOOP_WORD } else { K7_DUMMY_WORD };
+    o*.push(w);
+}.o;
+
+local emit_reg_step(prev: BufCrc | K7BitgenErr, reg_addr: int, val: int, use_crc: bool, noops: int) -> BufCrc
+    | K7BitgenErr = match prev {
+    (e is K7BitgenErr) -> e,
+    (bc is BufCrc) -> {
+        v = if use_crc { bc.crc } else { val };
+        if !k7_is_u32(v) { #invalidWord } else {
+            match k7_encode_type1(#write, reg_addr, 1) {
+                (e is K7BitgenErr) -> e,
+                (hdr is int) -> {
+                    nb = loop i {
+                        initial .o = bc.buf.push(hdr).push(v);
+                        while i < noops;
+                        o*.push(K7_NOOP_WORD);
+                    }.o;
+                    nc = if reg_addr == K7_REG_CRC { bc.crc } else if reg_addr == K7_REG_CMD
+                        && v == K7_CMD_RCRC { 0 } else { k7_crc32c_update_reg(bc.crc, reg_addr, v) };
+                    BufCrc(buf: nb, crc: nc)
+                },
+            }
+        }
+    },
+};
+
+local emit_fdri_hdr(buf: [int], nw: int) -> [int] | K7BitgenErr = if nw <= K7_TYPE1_MAX_WORDS {
+    match k7_encode_type1(#write, K7_REG_FDRI, nw) { (h is int) -> buf.push(h), (e is K7BitgenErr) -> e }
+} else {
+    match k7_encode_type1(#write, K7_REG_FDRI, 0) {
+        (h1 is int) -> match k7_encode_type2(#write, nw) {
+            (h2 is int) -> buf.push(h1).push(h2),
+            (e is K7BitgenErr) -> e,
+        },
+        (e is K7BitgenErr) -> e,
+    }
+};
+
+local emit_fdri_words(bc: BufCrc, start_far: int, payload: [int]) -> BufCrc
+    | K7BitgenErr = match emit_reg_step(bc, K7_REG_FAR, start_far, false, 0) {
+    (e is K7BitgenErr) -> e,
+    (b1 is BufCrc) -> match emit_fdri_hdr(b1.buf, payload.len) {
+        (e is K7BitgenErr) -> e,
+        (b2 is [int]) -> {
+            st = loop i {
+                initial .o = b2;
+                initial .c = b1.crc;
+                while i < payload.len;
+                w = payload[i];
+                o*.push(w);
+                c' = k7_crc32c_update_reg(c, K7_REG_FDRI, w);
+            };
+            BufCrc(buf: st.o, crc: st.c)
+        },
+    },
+};
+
+local validate_frames(frames: [K7Frame]) -> K7BitgenErr | #ok = loop i {
+    initial .err: K7BitgenErr | #ok = #ok;
+    while i < frames.len && err is #ok;
+    f = frames[i];
+    ok_far = match k7_far_decode(f.far) { (d is K7Far) -> d.minor >= 0, _ -> false };
+    ok_words = f.words.len == K7_FRAME_WORDS
+        && loop j {
+            initial .w_ok = true;
+            while j < K7_FRAME_WORDS && w_ok;
+            w_ok' = k7_is_u32(f.words[j]);
+        }.w_ok;
+    err' = if !ok_far || i > 0 && f.far <= frames[i - 1].far { #invalidFarField } else if f.words.len
+        != K7_FRAME_WORDS { #invalidFrameLen } else if !ok_words { #invalidWord } else { #ok };
+}.err;
+
+local collect_run_payload(frames: [K7Frame], start_idx: int, end_idx: int) -> [int] {
+    data_words = (end_idx - start_idx) * K7_FRAME_WORDS;
+    loop k {
+        initial .out: [int] = [];
+        while k < data_words + K7_FRAME_WORDS;
+        w = if k < data_words { frames[start_idx + k div K7_FRAME_WORDS].words[k mod K7_FRAME_WORDS] } else {
+            0
+        };
+        out*.push(w);
+    }.out
+}
+
+local emit_frame_runs(prev: BufCrc | K7BitgenErr, frames: [K7Frame]) -> BufCrc | K7BitgenErr = match prev {
+    (e is K7BitgenErr) -> e,
+    (bc0 is BufCrc) -> {
+        st = loop {
+            initial .i = 0;
+            initial .bc = bc0;
+            initial .err: K7BitgenErr | #ok = #ok;
+            while i < frames.len && err is #ok;
+            run_end = loop {
+                initial .j = i + 1;
+                while j < frames.len && frames[j].far == frames[j - 1].far + 1;
+                j' = j + 1;
+            }.j;
+            (bc', err') = match emit_fdri_words(bc, frames[i].far, collect_run_payload(frames, i, run_end)) {
+                (nb is BufCrc) -> (nb, #ok),
+                (e is K7BitgenErr) -> (bc, e),
+            };
+            i' = run_end;
+        };
+        match st.err { #ok -> st.bc, (e is K7BitgenErr) -> e }
+    },
+};
+
+/// Assembles a complete Xilinx 7-series packet stream (`RCRC`, `IDCODE`, `WCFG`, `FAR`/`FDRI`, `CRC`,
+/// `GRESTORE`, `START`, `CRC`, `DESYNC`) for Kintex-7 [part] and sorted [frames].
+k7_assemble_packet_words(part: K7Part, frames: [K7Frame]) -> [int] | K7BitgenErr = match validate_frames(
+    frames,
+) {
+    (e is K7BitgenErr) -> e,
+    #ok -> {
+        s0: BufCrc | K7BitgenErr = BufCrc(buf: k7_emit_preamble(), crc: 0);
+        s1 = emit_reg_step(s0, K7_REG_CMD, K7_CMD_RCRC, false, 2);
+        s2 = emit_reg_step(s1, K7_REG_IDCODE, k7_part_idcode(part), false, 0);
+        s3 = emit_reg_step(s2, K7_REG_CMD, K7_CMD_WCFG, false, 1);
+        s4 = emit_frame_runs(s3, frames);
+        s5 = emit_reg_step(s4, K7_REG_CRC, 0, true, 0);
+        s6 = emit_reg_step(s5, K7_REG_CMD, K7_CMD_GRESTORE, false, 1);
+        s7 = emit_reg_step(s6, K7_REG_CMD, K7_CMD_START, false, 1);
+        s8 = emit_reg_step(s7, K7_REG_CRC, 0, true, 0);
+        s9 = emit_reg_step(s8, K7_REG_CMD, K7_CMD_DESYNC, false, 4);
+        match s9 { (fin is BufCrc) -> fin.buf, (e is K7BitgenErr) -> e }
+    },
+};
+
+/// Emits a complete Xilinx `.bit` binary container (header + big-endian packet body) as bytes (`0..=255`).
+k7_emit_bit_file(part: K7Part, meta: K7BitMeta, frames: [K7Frame]) -> [int]
+    | K7BitgenErr = match k7_assemble_packet_words(part, frames) {
+    (words is [int]) -> match k7_words_to_be_bytes(words) {
+        (body is [int]) -> k7_wrap_bit_container(meta, body),
+        (e is K7BitgenErr) -> e,
+    },
+    (e is K7BitgenErr) -> e,
+};
+
+local apply_write_word(s: ParseState, reg: int, w: int) -> ParseState {
+    a = s.acc;
+    if !k7_is_u32(w) { ps_err(s, #invalidWord) } else if reg == K7_REG_CRC && w != a.crc {
+        ps_err(s, #crcMismatch)
+    } else {
+        is_crc = reg == K7_REG_CRC;
+        is_rcrc = reg == K7_REG_CMD && w == K7_CMD_RCRC;
+        na = ParseAcc(
+            pkts: a.pkts,
+            fwords: if reg == K7_REG_FDRI { a.fwords + 1 } else { a.fwords },
+            cr: a.cr + if is_crc { 65536 } else if is_rcrc { 1 } else { 0 },
+            crc: if is_crc { a.crc } else if is_rcrc { 0 } else { k7_crc32c_update_reg(a.crc, reg, w) },
+            idcode: if reg == K7_REG_IDCODE { w } else { a.idcode },
+            flags: bitOr(a.flags, cmd_flag(reg, w)),
+            last_far: if reg == K7_REG_FAR { w } else { a.last_far },
+        );
+        ParseState(pos: s.pos, t1: s.t1, acc: na, err: s.err)
+    }
+}
+
+local step_packet(st: ParseState, words: [int]) -> ParseState = match k7_decode_header(words[st.pos]) {
+    (e is K7BitgenErr) -> ps_err(st, e),
+    (h is K7PacketHeader) -> {
+        p1 = st.pos + 1;
+        a = st.acc;
+        na = ParseAcc(
+            pkts: a.pkts + 1,
+            fwords: a.fwords,
+            cr: a.cr,
+            crc: a.crc,
+            idcode: a.idcode,
+            flags: a.flags,
+            last_far: a.last_far,
+        );
+        if p1 + h.word_count > words.len { ps_err(st, #truncatedPayload) } else if h.is_type2 && st.t1 < 0 {
+            ps_err(st, #orphanType2)
+        } else if h.is_type2 && st.t1 mod 4096 != 0 { ps_err(st, #type2AfterNonZeroType1) } else {
+            reg = if h.is_type2 { st.t1 div 4096 } else { h.reg_addr };
+            nt1 = if h.is_type2 { -1 } else { h.reg_addr * 4096 + h.word_count };
+            base = ParseState(pos: st.pos, t1: nt1, acc: na, err: st.err);
+            if h.opcode is #write && h.word_count > 0 {
+                res = loop k {
+                    initial .s = base;
+                    while k < h.word_count && s.err is #ok;
+                    s' = apply_write_word(s, reg, words[p1 + k]);
+                }.s;
+                ps_pos(res, p1 + h.word_count)
+            } else { ps_pos(base, p1 + h.word_count) }
+        }
+    },
+};
+
+/// Decodes and verifies a Xilinx 7-series packet stream against [expected_part] and hardware CRC-32C.
+k7_verify_packet_words(words: [int], expected_part: K7Part) -> K7VerifyReport | K7BitgenErr {
+    if words.len == 0 { #emptyStream } else {
+        sync_idx = loop i {
+            initial .idx = -1;
+            while i < words.len && idx == -1;
+            idx' = if words[i] == K7_SYNC_WORD { i } else { -1 };
+        }.idx;
+        if sync_idx < 0 { #missingSyncWord } else {
+            fin = loop {
+                initial .st = ParseState(
+                    pos: sync_idx + 1,
+                    t1: -1,
+                    acc: ParseAcc(pkts: 0, fwords: 0, cr: 0, crc: 0, idcode: 0, flags: 0, last_far: 0),
+                    err: #ok,
+                );
+                while st.pos < words.len && st.err is #ok;
+                st' = step_packet(st, words);
+            }.st;
+            a = fin.acc;
+            match fin.err {
+                (e is K7BitgenErr) -> e,
+                #ok -> if a.idcode != k7_part_idcode(expected_part) { #idcodeMismatch } else if bitAnd(
+                    a.flags,
+                    8,
+                )
+                    == 0 { #missingDesync } else {
+                    K7VerifyReport(
+                        sync_index: sync_idx,
+                        packet_count: a.pkts,
+                        frame_words_written: a.fwords,
+                        crc_checks: a.cr div 65536,
+                        rcrc_resets: a.cr mod 65536,
+                        final_crc: a.crc,
+                        idcode: a.idcode,
+                        saw_wcfg: bitAnd(a.flags, 1) != 0,
+                        saw_grestore: bitAnd(a.flags, 2) != 0,
+                        saw_start: bitAnd(a.flags, 4) != 0,
+                        desynced: true,
+                        last_far: a.last_far,
+                    )
+                },
+            }
+        }
+    }
+}
+
+/// Performs full roundtrip verification of a Xilinx `.bit` byte stream (header + packets + CRC-32C).
+k7_verify_bit_file(bit_bytes: [int], expected_part: K7Part) -> K7VerifyReport
+    | K7BitgenErr = match k7_parse_bit_header(bit_bytes) {
+    (e is K7BitgenErr) -> e,
+    (hdr is K7ParsedHeader) -> {
+        body = loop i {
+            initial .out: [int] = [];
+            while i < hdr.body_len;
+            out*.push(bit_bytes[hdr.body_offset + i]);
+        }.out;
+        match k7_be_bytes_to_words(body) {
+            (ws is [int]) -> k7_verify_packet_words(ws, expected_part),
+            (e is K7BitgenErr) -> e,
+        }
+    },
+};
+
+local format_bits_msb(feat: K7FasmFeature) -> Utf8String = loop i {
+    initial .acc = "";
+    while i < feat.bit_width;
+    acc' = acc ++ if feat_bit(feat, feat.bit_width - 1 - i) { "1" } else { "0" };
+}.acc;
+
+local insert_sorted_line(lines: [Utf8String], line: Utf8String) -> [Utf8String] {
+    ins = loop i {
+        initial .pos = lines.len;
+        while i < lines.len && pos == lines.len;
+        pos' = if k7_str_cmp(line, lines[i]) < 0 { i } else { lines.len };
+    }.pos;
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i <= lines.len;
+        out' = out.push(if i < ins { lines[i] } else if i == ins { line } else { lines[i - 1] });
+    }.out
+}
+
+/// Optional `--emit=fasm` canonical sorted text view of placed/routed [features] for debug inspection.
+k7_emit_fasm_text(features: [K7FasmFeature]) -> Utf8String | K7BitgenErr {
+    st = loop i {
+        initial .lines: [Utf8String] = [];
+        initial .err: K7BitgenErr | #ok = #ok;
+        while i < features.len && err is #ok;
+        f = features[i];
+        (lines', err') = if f.bit_width < 1 || f.bit_width > 64 {
+            (lines, #invalidFeatureWidth)
+        } else if f.val_lo == 0 && f.val_hi == 0 { (lines, #ok) } else {
+            hdr = f.tile ++ "." ++ f.feature;
+            line = if f.bit_width == 1 { hdr } else {
+                hdr
+                    ++ "["
+                    ++ k7_int_to_str(f.bit_width - 1)
+                    ++ ":0] = "
+                    ++ k7_int_to_str(f.bit_width)
+                    ++ "'b"
+                    ++ format_bits_msb(f)
+            };
+            (insert_sorted_line(lines, line), #ok)
+        };
+    };
+    match st.err {
+        (e is K7BitgenErr) -> e,
+        #ok -> loop i {
+            initial .out = "";
+            while i < st.lines.len;
+            out' = out ++ st.lines[i] ++ "\n";
+        }.out,
+    }
+}
+
+/// End-to-end direct FASM-via-segbits to Xilinx Kintex-7 `.bit` bitstream pipeline.
+k7_bitgen_from_fasm(part: K7Part, meta: K7BitMeta, features: [K7FasmFeature]) -> [int]
+    | K7BitgenErr = match k7_lower_fasm_to_frames(features) {
+    (frames is [K7Frame]) -> k7_emit_bit_file(part, meta, frames),
+    (e is K7BitgenErr) -> e,
+};
