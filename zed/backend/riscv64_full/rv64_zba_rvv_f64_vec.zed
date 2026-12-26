@@ -1,0 +1,492 @@
+//! Pure-Zed RISC-V 64 `Zba` scaled-index address folding (`sh1add`/`sh2add`/`sh3add` replacing `slli + add`)
+//! and non-contracting IEEE-754 RVV 1.0 `f64` (`vsetvli e64,m1,ta,ma`, `vle64.v`, `vfmul.vv`, `vfadd.vv`,
+//! `vse64.v`, ordered `vfredosum.vs`) loop vectorization with aliasing-store fallback and `@cryptosafe`
+//! verbatim skip (`PortCaps = []`).
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{Rv64UnitImage, gi};
+import riscv64_full.encode_fp_rvv.{make_vtypei};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{RV64_GPR, feat_rvv10, feat_zba, tier_has_features};
+import riscv64_full.lp64d_abi.{rv64_validate_ir};
+import riscv64_full.rv64_inner_loop_codec.{
+    RV_LOOP_OP,
+    mk_loop_inst,
+    rv64_loop_decode_word,
+    rv64_loop_encode_word,
+};
+import riscv64_full.rv64_inner_loop_verify.{
+    rv64_stream_count_op,
+    rv64_stream_has_contracting_fma,
+    rv64_stream_verify_noncontracting,
+};
+import riscv64_full.rv64_zba_zbb_loop_peep.{
+    RvLoopPeepStats,
+    rv64_opt_zba_zbb_unit,
+    rv64_opt_zba_zbb_words,
+    rv64_peep_bytes_to_words,
+    rv64_peep_words_to_bytes,
+};
+import riscv64_full.rvv_lower_helpers.{
+    LoopBounds,
+    find_counted_inner_loop,
+    ir_has_secret_taint,
+    rvv_verify_le32_stream,
+};
+import x64_full.ir.{IR, IrFunc, TY};
+
+/// Canonical RVV 1.0 `vtypei` immediate for `e64, m1, ta, ma` (`0x0D8 = 216`).
+RV64_VTYPE_E64_M1_TAMA = 0x0D8;
+
+/// Supported non-contracting VLA RVV 1.0 `f64` (`e64, m1, ta, ma`) loop kernel classes.
+type RvvF64Kernel = #vecAddF64 | #vecSubF64 | #vecMulF64 | #vecMulAddF64 | #vecAxpyF64 | #vecDotF64;
+
+/// Fail-closed rejection atoms for RVV 1.0 `f64` loop vectorization.
+type RvvF64Reject = #cryptosafeSkipped
+    | #missingRvv
+    | #invalidIr
+    | #noCountedLoop
+    | #aliasingStoreFallback
+    | #disqualifyingOp
+    | #nonAffineAccess
+    | #unsupportedKernel
+    | #contractingFmaForbidden;
+
+/// Per-rule counts reported by `rv64_zba_fold_word_stream` and `rv64_zba_fold_unit`.
+struct Rv64ZbaFoldStats {
+    sh1add_folded: int,
+    sh2add_folded: int,
+    sh3add_folded: int,
+    total_folded: int,
+    branches_remapped: int,
+    relocs_remapped: int,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+    reverted_invalid: bool,
+}
+
+/// Output of Zba scaled-index word-stream folding (`slli + add -> sh{1,2,3}add`).
+struct Rv64ZbaFoldRes { words: [int], reloc_offs: [int], stats: Rv64ZbaFoldStats }
+
+/// Output of Zba scaled-index [Rv64UnitImage] folding with remapped relocations.
+struct Rv64ZbaUnitFoldRes { unit: Rv64UnitImage, stats: Rv64ZbaFoldStats }
+
+/// Verified output of `rv64_rvv_emit_f64_vla_kernel` and `rv64_rvv_lower_ir_f64_vec`.
+struct RvvF64VecOut {
+    vectorized: bool,
+    kind: RvvF64Kernel | #none,
+    reject: RvvF64Reject | #none,
+    words: [int],
+    bytes: [int],
+    vtypei: int,
+    allow_approx: bool,
+    uses_fma: bool,
+    uses_ordered_red: bool,
+    uses_zba_stride: bool,
+    skipped_cryptosafe: bool,
+    rejected_aliasing_store: bool,
+}
+
+local struct F64LoopScan {
+    bad: bool,
+    non_aff: bool,
+    step1: bool,
+    i64_m: int,
+    fa: int,
+    fs: int,
+    fm: int,
+    fma: int,
+    fparam: bool,
+    lb: [int],
+    lo: [int],
+    sb: [int],
+    so: [int],
+}
+
+local ew(op: int, rd: int, r1: int, r2: int, im: int, aux: int) -> int | #invalidInst = rv64_loop_encode_word(
+    mk_loop_inst(op, rd, r1, r2, 0, im, aux),
+);
+
+local ev(op: int, rd: int, r1: int, r2: int) -> int | #invalidInst = ew(op, rd, r1, r2, 0, 1);
+
+local app_chk(a: [int | #invalidInst], b: [int | #invalidInst]) -> [int | #invalidInst] = loop i {
+    initial .o = a;
+    while i < b.len;
+    o*.push(b[i] else #outOfBounds -> #invalidInst);
+}.o;
+
+local collect_w(xs: [int | #invalidInst]) -> [int] | #invalidInst {
+    st = loop i {
+        initial .o: [int] = [];
+        initial .ok = true;
+        while i < xs.len && ok;
+        match xs[i] else #outOfBounds -> #invalidInst {
+            #invalidInst -> {
+                ok' = false;
+            },
+            w -> {
+                o*.push(w);
+            },
+        };
+    };
+    if st.ok then st.o else #invalidInst
+}
+
+local all_roundtrip(ws: [int]) -> bool = ws.len > 0
+    && loop i {
+        initial .ok = true;
+        while i < ws.len && ok;
+        w = gi(ws, i, -1);
+        d = rv64_loop_decode_word(w);
+        ok' = w >= 0
+            && d.op != RV_LOOP_OP[#opaque]
+            && match rv64_loop_encode_word(d) { #invalidInst -> false, rw -> rw == w };
+    }.ok;
+
+// --- 1. Zba Scaled-Index Folding (`slli + add -> sh1add / sh2add / sh3add`) ---
+
+/// Emits scaled-index address `rd = base + (idx << scale_shift)` (`1..=3`), folding to 1-word `Zba`
+/// `sh1add`/`sh2add`/`sh3add` when `feat_zba()` is active or 2-word `slli + add` otherwise.
+rv64_zba_emit_scaled_index(rd: int, base: int, idx: int, tmp: int, scale_shift: int, feat_mask: int) -> [int]
+    | #invalidReg
+    | #invalidShift {
+    bad_r = rd <= 0 || rd > 31 || base < 0 || base > 31 || idx < 0 || idx > 31 || tmp <= 0 || tmp > 31;
+    if bad_r { #invalidReg } else if scale_shift < 1 || scale_shift > 3 {
+        #invalidShift
+    } else if tier_has_features(feat_mask, feat_zba()) {
+        match ew(RVOP[#sh1add] + scale_shift - 1, rd, idx, base, 0, 0) {
+            #invalidInst -> #invalidReg,
+            w -> [w],
+        }
+    } else if tmp == base { #invalidReg } else {
+        match collect_w([ew(RVOP[#slli], tmp, idx, 0, scale_shift, 0), ew(RVOP[#add], rd, base, tmp, 0, 0)]) {
+            #invalidInst -> #invalidReg,
+            ws -> ws,
+        }
+    }
+}
+
+local zba_stats_from(old_w: [int], new_w: [int], ps: RvLoopPeepStats) -> Rv64ZbaFoldStats {
+    d1 = rv64_stream_count_op(new_w, RVOP[#sh1add]) - rv64_stream_count_op(old_w, RVOP[#sh1add]);
+    d2 = rv64_stream_count_op(new_w, RVOP[#sh2add]) - rv64_stream_count_op(old_w, RVOP[#sh2add]);
+    d3 = rv64_stream_count_op(new_w, RVOP[#sh3add]) - rv64_stream_count_op(old_w, RVOP[#sh3add]);
+    Rv64ZbaFoldStats(
+        sh1add_folded: if d1 > 0 then d1 else 0,
+        sh2add_folded: if d2 > 0 then d2 else 0,
+        sh3add_folded: if d3 > 0 then d3 else 0,
+        total_folded: ps.zba_fused,
+        branches_remapped: ps.branches_remapped,
+        relocs_remapped: ps.relocs_remapped,
+        saved_words: ps.saved_words,
+        skipped_cryptosafe: ps.skipped_cryptosafe,
+        reverted_invalid: ps.reverted_invalid,
+    )
+}
+
+/// Folds `slli + add` scaled-index pairs into `Zba` `sh1add`/`sh2add`/`sh3add` across a 32-bit word stream.
+/// Skips `@cryptosafe` verbatim and remaps all B/J branch displacements and relocation offsets fail-closed.
+rv64_zba_fold_word_stream(words: [int], reloc_offs: [int], feat_mask: int, cs: bool) -> Rv64ZbaFoldRes {
+    r = rv64_opt_zba_zbb_words(words, reloc_offs, bitAnd(feat_mask, feat_zba()), cs);
+    Rv64ZbaFoldRes(words: r.words, reloc_offs: r.reloc_offs, stats: zba_stats_from(words, r.words, r.stats))
+}
+
+/// Folds `slli + add` scaled-index pairs in an [Rv64UnitImage], remapping every [Rv64Reloc] offset.
+rv64_zba_fold_unit(unit: Rv64UnitImage, feat_mask: int, cs: bool) -> Rv64ZbaUnitFoldRes {
+    old_w = rv64_peep_bytes_to_words(unit.code);
+    r = rv64_opt_zba_zbb_unit(unit, bitAnd(feat_mask, feat_zba()), cs);
+    Rv64ZbaUnitFoldRes(
+        unit: r.unit,
+        stats: zba_stats_from(old_w, rv64_peep_bytes_to_words(r.unit.code), r.stats),
+    )
+}
+
+// --- 2. Non-Contracting RVV 1.0 (`e64, m1, ta, ma`) VLA `f64` Loop Emitters ---
+
+local mk_rvv_reject(rej: RvvF64Reject, allow_approx: bool, fb: [int]) -> RvvF64VecOut = RvvF64VecOut(
+    vectorized: false,
+    kind: #none,
+    reject: rej,
+    words: fb,
+    bytes: rv64_peep_words_to_bytes(fb),
+    vtypei: 0,
+    allow_approx:,
+    uses_fma: false,
+    uses_ordered_red: false,
+    uses_zba_stride: false,
+    skipped_cryptosafe: rej == #cryptosafeSkipped,
+    rejected_aliasing_store: rej == #aliasingStoreFallback,
+);
+
+local build_vla_m1_loop(
+    nr: int,
+    vt: int,
+    init: [int | #invalidInst],
+    core: [int | #invalidInst],
+    ptrs: [int],
+    post: [int | #invalidInst],
+    zba: bool,
+) -> [int] | #invalidInst {
+    (t0, t1, ra) = (RV64_GPR[#t0], RV64_GPR[#t1], RV64_GPR[#ra]);
+    bp = loop i {
+        initial .w: [int | #invalidInst] = if zba then [] else [ew(RVOP[#slli], t1, t0, 0, 3, 0)];
+        while i < ptrs.len;
+        r = gi(ptrs, i, RV64_GPR[#a0]);
+        w*.push(if zba then ew(RVOP[#sh3add], r, t0, r, 0, 0) else ew(RVOP[#add], r, r, t1, 0, 0));
+    }.w;
+    bd = app_chk(app_chk([ew(RVOP[#vsetvli], t0, nr, 0, vt, 0)], core), bp).push(
+        ew(RVOP[#sub], nr, nr, t0, 0, 0),
+    );
+    lp = bd.push(ew(RVOP[#bne], 0, nr, 0, 0 - bd.len * 4, 0));
+    pre = init.push(ew(RVOP[#bge], 0, 0, nr, (lp.len + 1) * 4, 0));
+    collect_w(app_chk(app_chk(pre, lp), post).push(ew(RVOP[#jalr], 0, ra, 0, 0, 0)))
+}
+
+local emit_m1_kernel_raw(kind: RvvF64Kernel, vt: int, approx: bool, zba: bool) -> [int] | #invalidInst {
+    (t0, a0, a1, a2, a3, a4) = (5, 10, 11, 12, 13, 14);
+    match kind {
+        #vecDotF64 -> {
+            vc = ew(RVOP[#vsetvli], t0, 0, 0, vt, 0);
+            ini = [vc, ev(RV_LOOP_OP[#vxor_vv], 0, 0, 0), ev(RV_LOOP_OP[#vxor_vv], 4, 4, 4)];
+            lds = [ev(RVOP[#vle64_v], 1, a0, 0), ev(RVOP[#vle64_v], 2, a1, 0)];
+            cr = if approx then lds.push(ev(RVOP[#vfmacc_vv], 4, 1, 2)) else lds
+                .push(ev(RVOP[#vfmul_vv], 3, 2, 1))
+                .push(ev(RVOP[#vfredosum_vs], 0, 0, 3));
+            mv = ev(RV_LOOP_OP[#vfmv_f_s], 10, 0, 0);
+            post = if approx then [vc, ev(RV_LOOP_OP[#vfredusum_vs], 0, 0, 4), mv] else [mv];
+            build_vla_m1_loop(a2, vt, ini, cr, [a0, a1], post, zba)
+        },
+        #vecAxpyF64 -> {
+            lds = [ev(RVOP[#vle64_v], 1, a1, 0), ev(RVOP[#vle64_v], 2, a0, 0)];
+            cr = if approx then lds.push(ev(RV_LOOP_OP[#vfmacc_vf], 2, 10, 1)) else lds
+                .push(ev(RVOP[#vfmul_vf], 3, 10, 1))
+                .push(ev(RVOP[#vfadd_vv], 2, 2, 3));
+            build_vla_m1_loop(a2, vt, [], cr.push(ev(RVOP[#vse64_v], 2, a0, 0)), [a0, a1], [], zba)
+        },
+        #vecMulAddF64 -> {
+            lds = [ev(RVOP[#vle64_v], 1, a1, 0), ev(RVOP[#vle64_v], 2, a2, 0), ev(RVOP[#vle64_v], 3, a3, 0)];
+            cr = if approx then lds
+                .push(ev(RVOP[#vfmacc_vv], 3, 1, 2))
+                .push(ev(RVOP[#vse64_v], 3, a0, 0)) else lds
+                .push(ev(RVOP[#vfmul_vv], 4, 2, 1))
+                .push(ev(RVOP[#vfadd_vv], 4, 3, 4))
+                .push(ev(RVOP[#vse64_v], 4, a0, 0));
+            build_vla_m1_loop(a4, vt, [], cr, [a0, a1, a2, a3], [], zba)
+        },
+        (#vecAddF64 | #vecSubF64 | #vecMulF64) -> {
+            op = match kind {
+                #vecSubF64 -> RV_LOOP_OP[#vfsub_vv],
+                #vecMulF64 -> RVOP[#vfmul_vv],
+                _ -> RVOP[#vfadd_vv],
+            };
+            cr = [
+                ev(RVOP[#vle64_v], 1, a1, 0),
+                ev(RVOP[#vle64_v], 2, a2, 0),
+                ev(op, 3, 2, 1),
+                ev(RVOP[#vse64_v], 3, a0, 0),
+            ];
+            build_vla_m1_loop(a3, vt, [], cr, [a0, a1, a2], [], zba)
+        },
+    }
+}
+
+/// Emits a verified VLA RVV 1.0 `f64` (`e64, m1, ta, ma`) kernel with strict `-ffp-contract=off` (ZERO
+/// `vfmacc` unless [allow_approx]), aliasing-store fallback, and verbatim `@cryptosafe` skip.
+rv64_rvv_emit_f64_vla_kernel(
+    kind: RvvF64Kernel,
+    feat_mask: int,
+    allow_approx: bool,
+    cryptosafe: bool,
+    alias_disjoint: bool,
+    fallback_words: [int],
+) -> RvvF64VecOut = if cryptosafe {
+    mk_rvv_reject(#cryptosafeSkipped, allow_approx, fallback_words)
+} else if !tier_has_features(feat_mask, feat_rvv10()) {
+    mk_rvv_reject(#missingRvv, allow_approx, fallback_words)
+} else if kind != #vecDotF64 && !alias_disjoint {
+    mk_rvv_reject(#aliasingStoreFallback, allow_approx, fallback_words)
+} else {
+    vt = match make_vtypei(3, 0, 1, 1) { (v is int) -> v, _ -> -1 };
+    raw = if vt != RV64_VTYPE_E64_M1_TAMA { #invalidInst } else {
+        emit_m1_kernel_raw(kind, vt, allow_approx, tier_has_features(feat_mask, feat_zba()))
+    };
+    match raw {
+        #invalidInst -> mk_rvv_reject(#unsupportedKernel, allow_approx, fallback_words),
+        ws -> {
+            bs = rv64_peep_words_to_bytes(ws);
+            if !rv64_stream_verify_noncontracting(ws, allow_approx) {
+                mk_rvv_reject(#contractingFmaForbidden, allow_approx, fallback_words)
+            } else if !all_roundtrip(ws)
+                || rv64_stream_count_op(ws, RVOP[#vsetvli]) < 1
+                || !rvv_verify_le32_stream(ws, bs) {
+                mk_rvv_reject(#unsupportedKernel, allow_approx, fallback_words)
+            } else {
+                RvvF64VecOut(
+                    vectorized: true,
+                    kind:,
+                    reject: #none,
+                    words: ws,
+                    bytes: bs,
+                    vtypei: vt,
+                    allow_approx:,
+                    uses_fma: rv64_stream_has_contracting_fma(ws),
+                    uses_ordered_red: rv64_stream_count_op(ws, RVOP[#vfredosum_vs]) > 0,
+                    uses_zba_stride: rv64_stream_count_op(ws, RVOP[#sh3add]) > 0,
+                    skipped_cryptosafe: false,
+                    rejected_aliasing_store: false,
+                )
+            }
+        },
+    }
+};
+
+// --- 3. Low-ZIR (`IrFunc`) Aliasing-Store Analysis & RVV 1.0 `f64` Lowering ---
+
+local ir_c64(fn: IrFunc, v: int) -> (bool, int) = if v >= 0 && gi(fn.ops, v, -1) == IR[#const_i64] then (
+    true,
+    gi(fn.imm, v, 0),
+) else (false, 0);
+
+local match_iv_scaled8(fn: IrFunc, v: int, iv: int) -> (bool, int) {
+    op = if v >= 0 then gi(fn.ops, v, -1) else -1;
+    (u0, u1) = (if v >= 0 then gi(fn.a0, v, -1) else -1, if v >= 0 then gi(fn.a1, v, -1) else -1);
+    (k1_ok, k1) = ir_c64(fn, u1);
+    if op == IR[#shl] && k1_ok && k1 == 3 {
+        if u0 == iv { (true, 0) } else if u0 >= 0 && gi(fn.ops, u0, -1) == IR[#add] {
+            (a0, a1) = (gi(fn.a0, u0, -1), gi(fn.a1, u0, -1));
+            (c0_ok, c0) = ir_c64(fn, a0);
+            (c1_ok, c1) = ir_c64(fn, a1);
+            if a0 == iv && c1_ok then (true, c1) else if a1 == iv && c0_ok then (true, c0) else (false, 0)
+        } else { (false, 0) }
+    } else { (false, 0) }
+}
+
+local match_f64_addr(fn: IrFunc, ptr_v: int, imm_b: int, iv: int) -> (bool, int, int) = if ptr_v < 0
+    || gi(fn.ops, ptr_v, -1) != IR[#add] { (false, -1, 0) } else {
+    (u0, u1) = (gi(fn.a0, ptr_v, -1), gi(fn.a1, ptr_v, -1));
+    (ok0, eo0) = match_iv_scaled8(fn, u0, iv);
+    (ok1, eo1) = match_iv_scaled8(fn, u1, iv);
+    if ok0 then (true, u1, eo0 * 8 + imm_b) else if ok1 then (true, u0, eo1 * 8 + imm_b) else (false, -1, 0)
+};
+
+local has_aliasing_store(sc: F64LoopScan, disjoint: bool) -> bool = sc.sb.len > 1
+    || loop si {
+        initial .hit = false;
+        while si < sc.sb.len && !hit;
+        (sb, so) = (gi(sc.sb, si, -1), gi(sc.so, si, 0));
+        hit' = loop li {
+            initial .al = false;
+            while li < sc.lb.len && !al;
+            (lb, lo) = (gi(sc.lb, li, -2), gi(sc.lo, li, 0));
+            al' = sb == lb && so != lo || sb != lb && !disjoint;
+        }.al;
+    }.hit;
+
+local scan_f64_body(fn: IrFunc, lb: LoopBounds) -> F64LoopScan {
+    (st, ln, iv) = (gi(fn.block_start, lb.body, 0), gi(fn.block_len, lb.body, 0), lb.iv_vreg);
+    fp = loop i {
+        initial .h = false;
+        while i < fn.ops.len && !h;
+        h' = gi(fn.ops, i, -1) == IR[#param] && gi(fn.types, i, -1) == TY[#f64];
+    }.h;
+    loop k {
+        initial .acc = F64LoopScan(
+            bad: false,
+            non_aff: false,
+            step1: false,
+            i64_m: 0,
+            fa: 0,
+            fs: 0,
+            fm: 0,
+            fma: 0,
+            fparam: fp,
+            lb: [],
+            lo: [],
+            sb: [],
+            so: [],
+        );
+        while k < ln;
+        idx = st + k;
+        (op, x, y) = (gi(fn.ops, idx, -1), gi(fn.a0, idx, -1), gi(fn.a1, idx, -1));
+        (cx_ok, cx) = ir_c64(fn, x);
+        (cy_ok, cy) = ir_c64(fn, y);
+        step1 = op == IR[#add] && (x == iv && cy_ok && cy == 1 || y == iv && cx_ok && cx == 1);
+        is_bad = op == IR[#div]
+            || op == IR[#mod]
+            || op == IR[#fdiv]
+            || op == IR[#fsqrt]
+            || op >= IR[#call] && op <= IR[#wipe]
+            || op >= IR[#tail_call] && op <= IR[#tail_call_indirect];
+        acc' = if is_bad { acc with { bad = true } } else if op == IR[#load_i64] || op == IR[#store_i64] {
+            acc with { i64_m = acc.i64_m + 1 }
+        } else if op == IR[#load_f64] || op == IR[#store_f64] {
+            (ok, b, off) = match_f64_addr(fn, x, gi(fn.imm, idx, 0), iv);
+            if !ok { acc with { non_aff = true } } else if op == IR[#load_f64] {
+                acc with { lb = acc.lb.push(b), lo = acc.lo.push(off) }
+            } else { acc with { sb = acc.sb.push(b), so = acc.so.push(off) } }
+        } else if step1 { acc with { step1 = true } } else {
+            acc with {
+                fa = acc.fa + (if op == IR[#fadd] then 1 else 0),
+                fs = acc.fs + (if op == IR[#fsub] then 1 else 0),
+                fm = acc.fm + (if op == IR[#fmul] then 1 else 0),
+                fma = acc.fma + (if op == IR[#fma] then 1 else 0),
+            }
+        };
+    }.acc
+}
+
+local any_nz(xs: [int]) -> bool = loop i {
+    initial .nz = false;
+    while i < xs.len && !nz;
+    nz' = gi(xs, i, 0) != 0;
+}.nz;
+
+local classify_f64(sc: F64LoopScan, dj: bool) -> RvvF64Kernel | RvvF64Reject {
+    (lds, sts) = (sc.lb.len, sc.sb.len);
+    ma = sc.fma == 1 && sc.fm + sc.fa == 0 || sc.fma == 0 && sc.fm == 1 && sc.fa == 1;
+    if sc.bad { #disqualifyingOp } else if sc.non_aff { #nonAffineAccess } else if has_aliasing_store(
+        sc,
+        dj,
+    ) { #aliasingStoreFallback } else if any_nz(sc.lo) || any_nz(sc.so) {
+        #nonAffineAccess
+    } else if !sc.step1 { #noCountedLoop } else if lds < 2 || sc.i64_m > 0 { #unsupportedKernel } else if sts
+        == 0
+        && ma { #vecDotF64 } else if sts == 1 && lds >= 3 && ma && sc.fs == 0 { #vecMulAddF64 } else if sts
+        == 1
+        && sc.fparam
+        && ma { #vecAxpyF64 } else if sts == 1 && sc.fma == 0 && sc.fa == 1 && sc.fs + sc.fm == 0 {
+        #vecAddF64
+    } else if sts == 1 && sc.fma == 0 && sc.fs == 1 && sc.fa + sc.fm == 0 { #vecSubF64 } else if sts == 1
+        && sc.fma == 0
+        && sc.fm == 1
+        && sc.fa + sc.fs == 0 { #vecMulF64 } else { #unsupportedKernel }
+}
+
+/// Lowers a validated Low-ZIR [IrFunc] counted `f64` loop to VLA RVV 1.0 (`e64, m1, ta, ma`) machine code.
+/// Enforces `-ffp-contract=off` (NO `vfmacc` unless [allow_approx]), exact left-to-right `vfredosum.vs`
+/// reduction parity, fail-closed aliasing-store fallback, and verbatim `@cryptosafe`/`#secret` skip.
+rv64_rvv_lower_ir_f64_vec(fn: IrFunc, ap: bool, dj: bool, fb: [int]) -> RvvF64VecOut = if fn.cryptosafe
+    || ir_has_secret_taint(fn) { mk_rvv_reject(#cryptosafeSkipped, ap, fb) } else if !tier_has_features(
+    fn.host_features,
+    feat_rvv10(),
+) { mk_rvv_reject(#missingRvv, ap, fb) } else {
+    match rv64_validate_ir(fn) {
+        (#invalidIr | #cryptoViolation) -> mk_rvv_reject(#invalidIr, ap, fb),
+        _ -> {
+            lb = find_counted_inner_loop(fn);
+            if !lb.found { mk_rvv_reject(#noCountedLoop, ap, fb) } else {
+                match classify_f64(scan_f64_body(fn, lb), dj) {
+                    (rej is RvvF64Reject) -> mk_rvv_reject(rej, ap, fb),
+                    (k is RvvF64Kernel) -> rv64_rvv_emit_f64_vla_kernel(
+                        k,
+                        fn.host_features,
+                        ap,
+                        fn.cryptosafe,
+                        k == #vecDotF64 || dj,
+                        fb,
+                    ),
+                }
+            }
+        },
+    }
+};

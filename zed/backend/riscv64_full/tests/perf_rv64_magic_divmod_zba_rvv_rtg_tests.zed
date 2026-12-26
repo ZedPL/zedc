@@ -1,0 +1,488 @@
+//! Strict zero-leak RTG suite for RISC-V 64 cross-ISA parity (`agy39f`): 64-bit magic `div`/`mod`
+//! (`mulh`/`mulhu`, `pow2` `srai`, `Zba` `add.uw`), `Zba` scaled-index folding + non-contracting VLA RVV 1.0
+//! `f64` vectorization, and 3 negative controls (`PortCaps = []`).
+
+PortCaps = [];
+
+import num.float.{f64_to_bits};
+import riscv64_full.elf64_rv64_relocs.{Rv64UnitImage, gi, rv64_reloc_call_plt};
+import riscv64_full.encode_rv64gc.{RV_OPC, encode_rv64gc, mk_rv_gc};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{tier_rv64gc, tier_rv64gc_zba_zbb, tier_rv64gcv};
+import riscv64_full.rv64_inner_loop_codec.{RV_LOOP_OP, rv64_decode_vtypei, rv64_loop_decode_word};
+import riscv64_full.rv64_inner_loop_verify.{
+    rv64_stream_count_op,
+    rv64_stream_has_contracting_fma,
+    rv64_stream_verify_noncontracting,
+};
+import riscv64_full.rv64_magic_divmod64.{RvMagicEmitOut, RvMagicEmitRes, RvMagicErr};
+import riscv64_full.rv64_magic_divmod64.{rv64_compute_signed_magic64, rv64_compute_unsigned_magic64};
+import riscv64_full.rv64_magic_divmod64.{rv64_emit_divmod_safe_fallback, rv64_emit_magic_sdiv64};
+import riscv64_full.rv64_magic_divmod64.{rv64_emit_magic_smod64, rv64_emit_magic_udiv64};
+import riscv64_full.rv64_magic_divmod64.{rv64_emit_magic_umod64, rv64_emit_zext_u32_zba, rv64_i64_to_u64};
+import riscv64_full.rv64_magic_divmod64.{rv64_magic_stream_is_branchless_no_div, rv64_pow2_parity_exact};
+import riscv64_full.rv64_zba_rvv_f64_vec.{RV64_VTYPE_E64_M1_TAMA, RvvF64Reject, RvvF64VecOut};
+import riscv64_full.rv64_zba_rvv_f64_vec.{rv64_rvv_emit_f64_vla_kernel, rv64_rvv_lower_ir_f64_vec};
+import riscv64_full.rv64_zba_rvv_f64_vec.{rv64_zba_emit_scaled_index, rv64_zba_fold_unit};
+import riscv64_full.rv64_zba_rvv_f64_vec.{rv64_zba_fold_word_stream};
+import riscv64_full.rv64_zba_zbb_loop_peep.{rv64_peep_words_to_bytes};
+import x64_full.bytes_util.{fill_ints, si};
+import x64_full.ir.{IR, IrFunc, TY};
+
+local K_I64_MIN = -9223372036854775808;
+
+local K_I64_MAX = 9223372036854775807;
+
+local K_TWO63 = 9223372036854775808;
+
+local K_U64_MAX = 18446744073709551615;
+
+local struct RvvSim { pc: int, g: [int], vl: int, vr: [f64], out: [f64], fa0: f64, done: bool }
+
+local ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+local sext(u: int, b: int) -> int = if u >= shl(1, b - 1) then u - shl(1, b) else u;
+
+local w64(x: int) -> int = sext(bitAnd(x, K_U64_MAX), 64);
+
+local w32s(x: int) -> int = sext(bitAnd(x, 0xFFFFFFFF), 32);
+
+local trunc_div(n: int, d: int) -> int {
+    q = (if n < 0 then 0 - n else n) div (if d < 0 then 0 - d else d);
+    if n < 0 != d < 0 then 0 - q else q
+}
+
+local eq_i(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local has_all(ws: [int], wants: [int]) -> bool = loop k {
+    initial .ok = true;
+    while k < wants.len && ok;
+    t = gi(wants, k, -1);
+    ok' = loop i {
+        initial .h = false;
+        while i < ws.len && !h;
+        h' = gi(ws, i, -2) == t;
+    }.h;
+}.ok;
+
+local cat(a: [int], b: [int]) -> [int] = loop i {
+    initial .o = a;
+    while i < b.len;
+    o*.push(gi(b, i, 0));
+}.o;
+
+local gw(
+    op: #addi | #slli | #add | #beq | #jalr,
+    d: int,
+    a: int,
+    b: int,
+    m: int,
+) -> int = match encode_rv64gc(mk_rv_gc(op, d, a, b, m)) { #enc32(w) -> w, #encErr(_) -> -1 };
+
+local gf(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
+
+local sf(xs: [f64], i: int, v: f64) -> [f64] = xs.set(i, v) else #outOfBounds -> xs;
+
+// --- Bit-Exact RV64IM + Zba & RVV 1.0 (`e64,m1,ta,ma`) Machine-Word Simulators ---
+
+local sim_rv64(ws: [int], rn: int, val_i64: int, dst: int) -> (bool, int) {
+    st = loop i {
+        initial .g = si(fill_ints(32, 0), rn, val_i64);
+        initial .ok = true;
+        while i < ws.len && ok;
+        w = gi(ws, i, 0);
+        (opc, rd, f3, r1) = (bitAnd(w, 127), ub(w, 7, 31), ub(w, 12, 7), ub(w, 15, 31));
+        (r2, f7, im12) = (ub(w, 20, 31), ub(w, 25, 127), sext(ub(w, 20, 4095), 12));
+        (v1, v2) = (gi(g, r1, 0), gi(g, r2, 0));
+        (u1, u2, sh6, h6) = (rv64_i64_to_u64(v1), rv64_i64_to_u64(v2), ub(w, 20, 63), ub(w, 26, 63));
+        (sok, res) = if opc == RV_OPC[#lui] { (true, w32s(shl(ub(w, 12, 1048575), 12))) } else if opc
+            == RV_OPC[#opImm]
+            && f3 == 0 { (true, w64(v1 + im12)) } else if opc == RV_OPC[#opImm] && f3 == 7 {
+            (true, w64(bitAnd(v1, im12)))
+        } else if opc == RV_OPC[#opImm] && f3 == 1 && h6 == 0 { (true, w64(shl(u1, sh6))) } else if opc
+            == RV_OPC[#opImm]
+            && f3 == 5
+            && h6 == 0 { (true, w64(shr(u1, sh6))) } else if opc == RV_OPC[#opImm] && f3 == 5 && h6 == 0x10 {
+            (true, w64(shr(v1, sh6)))
+        } else if opc == RV_OPC[#opImm32] && f3 == 0 { (true, w32s(v1 + im12)) } else if opc == RV_OPC[#op32]
+            && f3 == 0
+            && f7 == 0x04 { (true, w64(bitAnd(u1, 0xFFFFFFFF) + u2)) } else if opc == RV_OPC[#op]
+            && f7 == 0
+            && f3 == 0 { (true, w64(v1 + v2)) } else if opc == RV_OPC[#op] && f7 == 0x20 && f3 == 0 {
+            (true, w64(v1 - v2))
+        } else if opc == RV_OPC[#op] && f7 == 1 && f3 == 0 { (true, w64(v1 * v2)) } else if opc == RV_OPC[#op]
+            && f7 == 1
+            && f3 == 1 { (true, w64(shr(v1 * v2, 64))) } else if opc == RV_OPC[#op] && f7 == 1 && f3 == 3 {
+            (true, w64(shr(u1 * u2, 64)))
+        } else if opc == RV_OPC[#op] && f7 == 0x10 && (f3 == 2 || f3 == 4 || f3 == 6) {
+            (true, w64(shl(u1, f3 div 2) + u2))
+        } else { (false, 0) };
+        (g', ok') = (if sok && rd != 0 then si(g, rd, res) else g, sok);
+    };
+    (st.ok, gi(st.g, dst, 0))
+}
+
+local sim_rvv_step(s: RvvSim, w: int, a: [f64], b: [f64], c: [f64], vm: int, nw: int) -> RvvSim {
+    d = rv64_loop_decode_word(w);
+    (p1, p2, op) = (gi(s.g, d.rs1, 0), gi(s.g, d.rs2, 0), d.op);
+    if op == RVOP[#jalr] && d.rd == 0 && d.rs1 == 1 { s with { done = true } } else if op == RVOP[#vsetvli] {
+        avl = if d.rs1 == 0 then vm else p1;
+        nvl = if avl <= 0 then 0 else if avl < vm then avl else vm;
+        s with { vl = nvl, g = if d.rd == 0 then s.g else si(s.g, d.rd, nvl), pc = s.pc + 1 }
+    } else if op == RVOP[#sh3add] || op == RVOP[#sub] {
+        nv = if op == RVOP[#sh3add] then shl(p1, 3) + p2 else p1 - p2;
+        s with { g = if d.rd == 0 then s.g else si(s.g, d.rd, nv), pc = s.pc + 1 }
+    } else if op == RVOP[#bge] || op == RVOP[#bne] {
+        s with {
+            pc = if if op == RVOP[#bge] then p1 >= p2 else p1 != p2 then s.pc + d.imm div 4 else s.pc + 1,
+        }
+    } else if op == RV_LOOP_OP[#vxor_vv] {
+        (lo, hi) = (d.rd * vm, (d.rd + 1) * vm);
+        s with {
+            vr = for j in 0..<s.vr.len { if j >= lo && j < hi then 0.0 else gf(s.vr, j) },
+            pc = s.pc + 1,
+        }
+    } else if op == RVOP[#vle64_v] {
+        (src, bs, lo) = (if p1 < 1024 then a else if p1 < 2048 then b else c, p1 mod 1024 div 8, d.rd * vm);
+        s with {
+            vr = for j in 0..<s.vr.len {
+                if j >= lo && j < lo + s.vl then gf(src, bs + j - lo) else gf(s.vr, j)
+            },
+            pc = s.pc + 1,
+        }
+    } else if op == RVOP[#vse64_v] {
+        bs = (p1 - 3072) div 8;
+        s with {
+            out = for j in 0..<s.out.len {
+                if j >= bs && j < bs + s.vl then gf(s.vr, d.rd * vm + j - bs) else gf(s.out, j)
+            },
+            pc = s.pc + 1,
+        }
+    } else if op == RVOP[#vfmul_vv] || op == RVOP[#vfadd_vv] {
+        lo = d.rd * vm;
+        s with {
+            vr = for j in 0..<s.vr.len {
+                if j < lo || j >= lo + s.vl { gf(s.vr, j) } else {
+                    (lx, rx) = (gf(s.vr, d.rs2 * vm + j - lo), gf(s.vr, d.rs1 * vm + j - lo));
+                    if op == RVOP[#vfmul_vv] then lx * rx else lx + rx
+                }
+            },
+            pc = s.pc + 1,
+        }
+    } else if op == RVOP[#vfredosum_vs] {
+        sa = loop j {
+            initial .acc = gf(s.vr, d.rs1 * vm);
+            while j < s.vl;
+            acc' = acc + gf(s.vr, d.rs2 * vm + j);
+        }.acc;
+        s with { vr = sf(s.vr, d.rd * vm, sa), pc = s.pc + 1 }
+    } else if op == RV_LOOP_OP[#vfmv_f_s] { s with { fa0 = gf(s.vr, d.rs2 * vm), pc = s.pc + 1 } } else {
+        s with { pc = nw }
+    }
+}
+
+local sim_rvv(ws: [int], a: [f64], b: [f64], c: [f64], n: int, vlen: int, dot: bool) -> (bool, f64, [f64]) {
+    vm = vlen div 64;
+    g0 = if dot { si(si(si(fill_ints(32, 0), 10, 0), 11, 1024), 12, n) } else {
+        si(si(si(si(si(fill_ints(32, 0), 10, 3072), 11, 0), 12, 1024), 13, 2048), 14, n)
+    };
+    (vr0, o0) = (for _ in 0..<vm * 5 { 0.0 }, for _ in 0..<n { 0.0 });
+    st = loop step {
+        initial .s = RvvSim(pc: 0, g: g0, vl: 0, vr: vr0, out: o0, fa0: 0.0, done: false);
+        while !s.done && step < 4000 && s.pc >= 0 && s.pc < ws.len;
+        s' = sim_rvv_step(s, gi(ws, s.pc, 0), a, b, c, vm, ws.len);
+    }.s;
+    (st.done, st.fa0, st.out)
+}
+
+// --- Test 1: Exact RV64GC / Zba / RVV 1.0 Instruction Word Encodings ---
+
+local zba_w1(sh: int, f: int, exp: int) -> bool = match rv64_zba_emit_scaled_index(10, 12, 11, 5, sh, f) {
+    (ws is [int]) -> ws.len == 1 && gi(ws, 0, 0) == exp,
+    _ -> false,
+};
+
+local m_has(r: RvMagicEmitRes, w: int, mulh: bool, mulhu: bool) -> bool = match r {
+    (o is RvMagicEmitOut) -> o.branchless_no_div
+        && o.uses_mulh == mulh
+        && o.uses_mulhu == mulhu
+        && o.bytes.len == o.words.len * 4
+        && has_all(o.words, [w]),
+    _ -> false,
+};
+
+local test_exact_encodings() -> int {
+    (f_gcv, f_gc) = (tier_rv64gcv(), tier_rv64gc());
+    ok_mul = m_has(rv64_emit_magic_sdiv64(10, 10, 5, 6, 7, f_gcv, false, false), 0x025512B3, true, false)
+        && m_has(rv64_emit_magic_udiv64(10, 10, 5, 6, 7, f_gcv, false), 0x025532B3, false, true);
+    ok_uw = match (rv64_emit_zext_u32_zba(10, 11, f_gcv), rv64_emit_zext_u32_zba(10, 11, f_gc)) {
+        ((a is RvMagicEmitOut), (b is RvMagicEmitOut)) -> a.words.len == 1
+            && gi(a.words, 0, 0) == 0x0805853B
+            && a.uses_zba
+            && b.words.len == 2
+            && !b.uses_zba,
+        _ -> false,
+    };
+    ok_zba = zba_w1(1, f_gcv, 0x20C5A533) && zba_w1(2, f_gcv, 0x20C5C533) && zba_w1(3, f_gcv, 0x20C5E533);
+    r_ma = rv64_rvv_emit_f64_vla_kernel(#vecMulAddF64, f_gcv, false, false, true, []);
+    r_dot = rv64_rvv_emit_f64_vla_kernel(#vecDotF64, f_gcv, false, false, true, []);
+    vt = rv64_decode_vtypei(rv64_loop_decode_word(gi(r_ma.words, 1, 0)).imm);
+    ok_rvv = r_ma.vectorized
+        && r_dot.vectorized
+        && r_ma.vtypei == RV64_VTYPE_E64_M1_TAMA
+        && vt.vsew == 3
+        && vt.vlmul == 0
+        && vt.vta == 1
+        && vt.vma == 1
+        && has_all(r_ma.words, [0x0D8772D7, 0x0205F087, 0x92111257, 0x02419257, 0x02057227, 0x20A2E533])
+        && has_all(r_dot.words, [0x0D8672D7, 0x0E301057])
+        && !r_ma.uses_fma
+        && !r_dot.uses_fma;
+    if !ok_mul { 10 } else if !ok_uw { 11 } else if !ok_zba { 12 } else if !ok_rvv { 13 } else { 0 }
+}
+
+// --- Test 2: Full-Range Signed & Unsigned 64-Bit Magic Div/Mod Bit-Exactness ---
+
+local chk_s(d: int, ns: [int], fm: int, par: bool) -> bool = match (
+    rv64_emit_magic_sdiv64(10, 10, 5, 6, d, fm, par, false),
+    rv64_emit_magic_smod64(10, 10, 5, 6, d, fm, par, false),
+) {
+    ((od is RvMagicEmitOut), (om is RvMagicEmitOut)) -> od.branchless_no_div
+        && om.branchless_no_div
+        && loop i {
+            initial .ok = true;
+            while i < ns.len && ok;
+            n = gi(ns, i, 0);
+            (ok_q, qv) = sim_rv64(od.words, 10, n, 10);
+            (ok_r, rv) = sim_rv64(om.words, 10, n, 10);
+            qe = trunc_div(n, d);
+            ok' = ok_q && ok_r && qv == qe && rv == n - qe * d;
+        }.ok,
+    _ -> false,
+};
+
+local chk_u(d: int, us: [int], fm: int) -> bool = match (
+    rv64_emit_magic_udiv64(10, 10, 5, 6, d, fm, false),
+    rv64_emit_magic_umod64(10, 10, 5, 6, d, fm, false),
+) {
+    ((od is RvMagicEmitOut), (om is RvMagicEmitOut)) -> od.branchless_no_div
+        && om.branchless_no_div
+        && loop i {
+            initial .ok = true;
+            while i < us.len && ok;
+            u = gi(us, i, 0);
+            ni = sext(u, 64);
+            (ok_q, qv) = sim_rv64(od.words, 10, ni, 10);
+            (ok_r, rv) = sim_rv64(om.words, 10, ni, 10);
+            ok' = ok_q && ok_r && rv64_i64_to_u64(qv) == u div d && rv64_i64_to_u64(rv) == u mod d;
+        }.ok,
+    _ -> false,
+};
+
+local test_magic_divmod_bit_exact() -> int {
+    (f_gcv, mn, mx) = (tier_rv64gcv(), K_I64_MIN, K_I64_MAX);
+    (d31, d62, d62p) = (2147483649, 4611686018427387904, 4611686018427387905);
+    ns = [mn, mn + 1, -1000000000003, -7, -1, 0, 1, 7, 1000000000003, mx - 1, mx];
+    s_divs = cat([2, -2, 3, -3, 7, -7, 10, -10], [d31, 0 - d31, d62, 0 - d62, d62p, 0 - d62p, mx, 0 - mx]);
+    ok_s = loop i {
+        initial .ok = true;
+        while i < s_divs.len && ok;
+        ok' = chk_s(gi(s_divs, i, 3), ns, f_gcv, false);
+    }.ok;
+    us = [0, 1, 6, 7, 9, 10, d31, 0xFFFFFFFF, 4294967296, d62p, mx, K_TWO63, K_U64_MAX];
+    u_divs = [2, 3, 7, 10, d31, 4294967296, d62, d62p, mx, K_U64_MAX - 1, K_U64_MAX];
+    ok_u = loop i {
+        initial .ok = true;
+        while i < u_divs.len && ok;
+        ok' = chk_u(gi(u_divs, i, 3), us, f_gcv);
+    }.ok;
+    ev = [mn, -16, -8, 0, 8, 16, d62];
+    ok_par = rv64_pow2_parity_exact(0x7, 3)
+        && !rv64_pow2_parity_exact(0x5, 3)
+        && chk_s(8, ev, f_gcv, true)
+        && chk_s(-8, ev, f_gcv, true)
+        && match rv64_emit_magic_sdiv64(10, 10, 5, 6, 8, f_gcv, true, false) {
+            (o is RvMagicEmitOut) -> o.words.len == 1 && o.parity_exact,
+            _ -> false,
+        };
+    ok_zx = match rv64_emit_zext_u32_zba(10, 10, f_gcv) {
+        (o is RvMagicEmitOut) -> {
+            (ok1, v1) = sim_rv64(o.words, 10, -1, 10);
+            (ok2, v2) = sim_rv64(o.words, 10, mn, 10);
+            ok1 && ok2 && v1 == 0xFFFFFFFF && v2 == 0
+        },
+        _ -> false,
+    };
+    if !ok_s { 20 } else if !ok_u { 21 } else if !ok_par { 22 } else if !ok_zx { 23 } else { 0 }
+}
+
+// --- Test 3: Zba Folding + Non-Contracting RVV `f64` Exact Left-to-Right Parity ---
+
+local mk_f64_ir(is_dot: bool, feats: int, cs: bool, sec: bool, al_off: int) -> IrFunc {
+    (ti, tf) = (TY[#i64], TY[#f64]);
+    h0 = [IR[#param], IR[#param], IR[#param], if is_dot then IR[#const_f64] else IR[#param], IR[#const_i64]];
+    hdr = cat(h0, [IR[#jmp], IR[#block_param], IR[#block_param], IR[#cmp], IR[#br_if]]);
+    b2_0 = [IR[#const_i64], IR[#shl], IR[#add], IR[#load_f64], IR[#add], IR[#load_f64]];
+    tl = [IR[#const_i64], IR[#add], IR[#jmp]];
+    b2_m = if is_dot { [IR[#fmul], IR[#fadd]] } else {
+        [IR[#add], IR[#load_f64], IR[#fmul], IR[#fadd], IR[#store_f64]]
+    };
+    b2 = cat(cat(b2_0, b2_m), tl);
+    ops = cat(hdr, b2).push(IR[#ret]);
+    n = ops.len;
+    tys = if is_dot {
+        cat([ti, ti, ti, tf, ti, ti, ti, tf, ti, ti, ti, ti], [ti, tf, ti, tf, tf, tf, ti, ti, ti, tf])
+    } else { cat(fill_ints(13, ti), [tf, ti, tf, ti, tf, tf, tf, tf, ti, ti, ti, ti]) };
+    a0 = if is_dot { cat([0, 1, 2, 0, 0, 1, 0, 1, 6, 8, 0, 6], [0, 12, 1, 14, 13, 16, 0, 6, 1, 7]) } else {
+        cat([0, 1, 2, 3, 0, 1, 0, 1, 6, 8, 0, 6], [0, 12, 1, 14, 2, 16, 13, 18, 12, 0, 6, 1, 6])
+    };
+    a1 = if is_dot { cat([0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 10], [11, 0, 11, 0, 15, 7, 0, 18, 2, 0]) } else {
+        cat([0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 0, 10], [11, 0, 11, 0, 11, 0, 15, 17, 19, 0, 21, 2, 0])
+    };
+    imm0 = si(si(fill_ints(n, 0), 10, 3), if is_dot then 18 else 21, 1);
+    IrFunc(
+        cryptosafe: cs,
+        host_features: feats,
+        num_blocks: 4,
+        block_start: [0, 6, 10, n - 1],
+        block_len: [6, 4, b2.len, 1],
+        ops:,
+        types: tys,
+        a0:,
+        a1:,
+        a2: si(si(si(si(fill_ints(n, 0), 5, 2), 8, 12), 9, 3), n - 2, 2),
+        imm: if al_off != 0 then si(imm0, 13, al_off) else imm0,
+        secret: if sec then si(fill_ints(n, 0), 13, 1) else fill_ints(n, 0),
+        call_args: [],
+        phi_dsts: [6, 7, 6, 7],
+        phi_srcs: if is_dot then [4, 3, 19, 17] else [4, 4, 22, 22],
+    )
+}
+
+local test_zba_fold_and_rvv_parity() -> int {
+    (t0, t1, a0, a1, a2, f_gcv, f_gc) = (5, 6, 10, 11, 12, tier_rv64gcv(), tier_rv64gc());
+    ws_in = cat(
+        [gw(#slli, t0, a2, 0, 1), gw(#add, t1, a0, t0, 0), gw(#slli, t0, a2, 0, 2), gw(#add, t1, a0, t0, 0)],
+        [gw(#slli, t0, a2, 0, 3), gw(#add, t1, a0, t0, 0), gw(#beq, 0, a1, 0, -24), gw(#jalr, 0, 1, 0, 0)],
+    );
+    zf = rv64_zba_fold_word_stream(ws_in, [28], f_gcv, false);
+    zu = rv64_zba_fold_unit(
+        Rv64UnitImage(code: rv64_peep_words_to_bytes(ws_in), relocs: [rv64_reloc_call_plt(28, 1)]),
+        f_gcv,
+        false,
+    );
+    ok_zba = zf.stats.sh1add_folded == 1
+        && zf.stats.sh2add_folded == 1
+        && zf.stats.sh3add_folded == 1
+        && zf.stats.saved_words == 3
+        && zf.stats.branches_remapped == 1
+        && gi(zf.reloc_offs, 0, -1) == 16
+        && eq_i(rv64_zba_fold_word_stream(ws_in, [28], f_gc, false).words, ws_in)
+        && zu.stats.relocs_remapped == 1;
+    fb = [gw(#addi, a0, a0, 0, 1), gw(#jalr, 0, 1, 0, 0)];
+    r_dot = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(true, f_gcv, false, false, 0), false, true, fb);
+    r_ap = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(true, f_gcv, false, false, 0), true, true, fb);
+    r_ma = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(false, f_gcv, false, false, 0), false, true, fb);
+    a = [1.0e16, 1.0, -1.0e16, 1.0, 1.0000000000000002, 1.0e-16, 3.5];
+    b = [1.0, 1.0, 1.0, 1.0, 1.0000000000000002, 1.0, 1.5];
+    c = [0.5, -1.0, 0.25, 0.125, -1.0000000000000004, 1.0, -5.25];
+    sc_b = f64_to_bits(
+        loop i {
+            initial .s = 0.0;
+            while i < a.len;
+            s' = s + gf(a, i) * gf(b, i);
+        }.s,
+    );
+    ok_dot = dot_ok(r_dot.words, a, b, c, 0, 128, 0)
+        && dot_ok(r_dot.words, a, b, c, 7, 128, sc_b)
+        && dot_ok(r_dot.words, a, b, c, 7, 256, sc_b)
+        && dot_ok(r_dot.words, a, b, c, 7, 512, sc_b);
+    (ok_m1, _, o1) = sim_rvv(r_ma.words, a, b, c, 7, 128, false);
+    (ok_m2, _, o2) = sim_rvv(r_ma.words, a, b, c, 7, 256, false);
+    ok_ma = ok_m1
+        && ok_m2
+        && f64_to_bits(gf(o1, 4)) == 0
+        && loop i {
+            initial .ok = true;
+            while i < 7 && ok;
+            eb = f64_to_bits(gf(a, i) * gf(b, i) + gf(c, i));
+            ok' = f64_to_bits(gf(o1, i)) == eb && f64_to_bits(gf(o2, i)) == eb;
+        }.ok;
+    ok_nc = !r_dot.uses_fma
+        && r_dot.uses_ordered_red
+        && !r_ma.uses_fma
+        && r_ap.uses_fma
+        && rv64_stream_verify_noncontracting(r_dot.words, false)
+        && !rv64_stream_verify_noncontracting(r_ap.words, false)
+        && rv64_stream_has_contracting_fma(r_ap.words)
+        && rv64_stream_count_op(r_ma.words, RVOP[#vfmacc_vv]) == 0;
+    if !ok_zba { 30 } else if !ok_dot { 31 } else if !ok_ma { 32 } else if !ok_nc { 33 } else { 0 }
+}
+
+local dot_ok(ws: [int], a: [f64], b: [f64], c: [f64], n: int, vl: int, eb: int) -> bool {
+    (ok, v, _) = sim_rvv(ws, a, b, c, n, vl, true);
+    ok && f64_to_bits(v) == eb
+}
+
+local is_err(r: RvMagicEmitRes, w: RvMagicErr) -> bool = match r { (e is RvMagicErr) -> e == w, _ -> false };
+
+local is_rej(r: RvvF64VecOut, want: RvvF64Reject, fb: [int]) -> bool = !r.vectorized
+    && r.reject == want
+    && eq_i(r.words, fb);
+
+local test_three_negative_controls() -> int {
+    (f_gcv, f_b, f_gc) = (tier_rv64gcv(), tier_rv64gc_zba_zbb(), tier_rv64gc());
+    bads = [0, -1, K_I64_MIN];
+    ok_neg1 = loop i {
+        initial .ok = true;
+        while i < bads.len && ok;
+        d = gi(bads, i, 0);
+        ok' = !rv64_compute_signed_magic64(d).valid
+            && !rv64_compute_unsigned_magic64(d).valid
+            && is_err(rv64_emit_magic_sdiv64(10, 10, 5, 6, d, f_gcv, false, false), #unsupportedDivisor)
+            && is_err(rv64_emit_magic_udiv64(10, 10, 5, 6, d, f_gcv, false), #unsupportedDivisor);
+    }.ok
+        && match (
+            rv64_emit_divmod_safe_fallback(10, 11, 12, true, false, f_gcv, false),
+            rv64_emit_divmod_safe_fallback(10, 11, 12, true, true, f_gcv, true),
+        ) {
+            ((ws is [int]), #cryptosafeUnsupported) -> ws.len == 1
+                && gi(ws, 0, 0) == 0x02C5C533
+                && !rv64_magic_stream_is_branchless_no_div(ws),
+            _ -> false,
+        };
+    fb = [gw(#slli, 5, 12, 0, 3), gw(#add, 6, 10, 5, 0), gw(#jalr, 0, 1, 0, 0)];
+    z_cs = rv64_zba_fold_word_stream(fb, [8], f_gcv, true);
+    r_cs = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(false, f_gcv, true, false, 0), false, true, fb);
+    r_sc = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(false, f_gcv, false, true, 0), false, true, fb);
+    r_ck = rv64_rvv_emit_f64_vla_kernel(#vecAddF64, f_gcv, false, true, true, fb);
+    ok_neg2 = z_cs.stats.skipped_cryptosafe
+        && z_cs.stats.total_folded == 0
+        && eq_i(z_cs.words, fb)
+        && is_rej(r_cs, #cryptosafeSkipped, fb)
+        && is_rej(r_sc, #cryptosafeSkipped, fb)
+        && is_rej(r_ck, #cryptosafeSkipped, fb)
+        && is_err(rv64_emit_magic_sdiv64(10, 10, 5, 6, 7, f_b, false, true), #cryptosafeUnsupported)
+        && is_err(rv64_emit_magic_udiv64(10, 10, 5, 6, 7, f_gc, true), #cryptosafeUnsupported);
+    r_ao = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(false, f_gcv, false, false, -8), false, true, fb);
+    r_ap = rv64_rvv_lower_ir_f64_vec(mk_f64_ir(false, f_gcv, false, false, 0), false, false, fb);
+    r_ak = rv64_rvv_emit_f64_vla_kernel(#vecAddF64, f_gcv, false, false, false, fb);
+    ok_neg3 = is_rej(r_ao, #aliasingStoreFallback, fb)
+        && r_ao.rejected_aliasing_store
+        && is_rej(r_ap, #aliasingStoreFallback, fb)
+        && r_ap.rejected_aliasing_store
+        && is_rej(r_ak, #aliasingStoreFallback, fb)
+        && rv64_rvv_emit_f64_vla_kernel(#vecDotF64, f_gcv, false, false, false, fb).vectorized;
+    if !ok_neg1 { 40 } else if !ok_neg2 { 41 } else if !ok_neg3 { 42 } else { 0 }
+}
+
+main() -> int {
+    (r1, r2) = (test_exact_encodings(), test_magic_divmod_bit_exact());
+    (r3, r4) = (test_zba_fold_and_rvv_parity(), test_three_negative_controls());
+    if r1 != 0 then r1 else if r2 != 0 then r2 else if r3 != 0 then r3 else r4
+}
