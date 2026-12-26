@@ -212,7 +212,7 @@ sessions = clicks
 run = <b>loop</b> t {
   <b>while</b> t &lt; edits::len &amp;&amp; !closed;
   <b>initial</b> .doc = empty;
-  doc' = doc.patch(edits[t]);
+  .doc' = .doc.patch(edits[t]);
 };
 
 past = run::frames[run::len - 2].doc <b>else</b> <b>#outOfBounds</b> -&gt; empty;

@@ -30,7 +30,7 @@ input port carries the prelude taint `#untrusted`.
   <pre><code>maybeLog(debug: <b>bool</b>, msg: <b>Utf8String</b>) {
     <b>if</b> debug {
         m.stdout &lt;- msg;
-    };
+    }
 }
 
 pureCaller() -&gt; <b>int</b> {
@@ -44,7 +44,7 @@ ioCaller(m: <b>MainArgs</b>) {
     maybeLog(<b>true</b>, "started");
 }</code></pre>
   Two call sites whose specializations fold to the same control flow and residual code share a single deduplicated `CanonicalSpecId` via post-fold α-invariant hashing (`CanonicalSpecHash`), with zero duplicated codegen. Inside `@cryptosafe`, branches conditioned on secret values execute branchlessly via `ctselect` and are excluded only when the condition is a non-secret compile-time constant.
-- **Unification with purity and dead-block rejection:** A callable, specialization, or region is structurally **pure** iff `!readsExternal && !writesExternal`. A functionally empty (Form 0) block outside enclosing-loop/stream state/control effects (`break;`, `emit`, `x' =`, `x*.m()`) **MUST** carry `writesExternal` (`readsExternal` alone does not suffice) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`; see [Values and Equality — Blocks](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return)). When `GuardSelect` or call-site specialization prunes an effectful branch of a well-formed conditional (`if (DEBUG) { m.stdout <- msg; };` or `maybeLog(false)`), the specialized site elides cleanly to a pure no-op (`!writesExternal`) without falsely rejecting the well-formed conditional or callee as `E_DEAD_EFFECTLESS_BLOCK`.
+- **Unification with purity and dead-block rejection:** A callable, specialization, or region is structurally **pure** iff `!readsExternal && !writesExternal`. A functionally empty (Form 0) block outside enclosing-loop/stream state/control effects (`break;`, `emit`, `x' =`, `x*.m()`) **MUST** carry `writesExternal` (`readsExternal` alone does not suffice) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`; see [Values and Equality — Blocks](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return)). When `GuardSelect` or call-site specialization prunes an effectful branch of a well-formed conditional (`if (DEBUG) { m.stdout <- msg; }` or `maybeLog(false)`), the specialized site elides cleanly to a pure no-op (`!writesExternal`) without falsely rejecting the well-formed conditional or callee as `E_DEAD_EFFECTLESS_BLOCK`.
 
 ### Commit Strength and Acknowledgments
 

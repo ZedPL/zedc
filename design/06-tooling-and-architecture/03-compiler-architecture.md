@@ -138,7 +138,7 @@ flowchart TB
 | **Layer 4** | `zed-rt` | Standalone `< 1 MB` runtime: Perceus RC allocator & in-place reuse, iterative drop, work-stealing scheduler, DBSP deltas, port adapters. | `deny` (audited) |
 | **Layer 4** | `zed-codegen` | Single SSA Cranelift JIT + AOT backend consuming verified typed ZIR, DWARF 5 emission, and LLD object linking. | `deny` (audited) |
 | **Layer 4** | `zed-driver` | End-to-end compilation pipeline, caching, multi-unit orchestration, and 4-way differential oracle harness. | `forbid` |
-| **Layer 4** | `zedc` | 3-binary `zedpl` CLI suite (`zedc` compiler/LSP/MCP, `zedi` "Jedi" interpreter/JIT/REPL, `zedsh` shell) exposing all subcommands. | `forbid` |
+| **Layer 4** | `zedc` | Two-binary compiler suite (`zedc` host-only static compiler/LSP/MCP + `zedc.wasm`, `zedc-cross` orthogonal `ZABI v1` dynlib cross-compiler) plus multicall `zedi` ("Jedi" interpreter/JIT/REPL) and `zedsh` (shell) exposing all subcommands. | `forbid` |
 | **Layer 5 (Tooling)** | `zed-benchkit` | Hardware `perf_event` retired-instruction and heap-allocation `1x` vs. `8x` scaling harness. | `deny` (audited) |
 | **Layer 5 (Tooling)** | `xtask` | Automated workspace verification: 6-layer package / legacy Rust bootstrap crate DAG check, lint hygiene, format/clippy/test/doc orchestration. | `forbid` |
 
@@ -150,7 +150,7 @@ The Zed toolchain spans three coordinated repositories under the `ZedPL` organiz
   - `design/` — Authoritative 7-part language specification and [`ZED_AUTHORING_PROMPT.md`](../ZED_AUTHORING_PROMPT.md).
   - `RUST_STANDARDS.md` — Mandatory ownership, complexity, coverage, and lint standards for the bootstrap host.
   - `verify/lean/` — Machine-checked Lean 4 (`--trust=0`) soundness proofs for `zed-verify`.
-  - `zed/` — PEG grammars (`grammar/`), embedded prelude (`prelude/`), 31-program falsification corpus (`corpus/`), pure-Zed self-hosting compiler (`selfhost/`), pure-Zed native/multi-target backends and 7-target zero-external-SDK linkers (`backend/`, `backend/link/`), ecosystem & pure-Zed flagship ML libraries (`lib/`, including deterministic `PortCaps = []` `lib/ml/llama/`, `lib/ml/torch/`, and `lib/ml/jax/`), and tooling (`tooling/`, including the VS Code extension `tooling/vscode_ext/` under publisher `zedpl`).
+  - `zed/` — PEG grammars (`grammar/`), embedded prelude (`prelude/`), 31-program falsification corpus (`corpus/`), pure-Zed self-hosting compiler (`selfhost/`), pure-Zed native/multi-target backends, direct Kintex-7 `.bit` FPGA pipeline (`backend/fpga_kintex7/`), `ZABI v1` backend plugins (`backend/plugins/`), and 7-target zero-external-SDK linkers (`backend/`, `backend/link/`), ecosystem, `ZABI v1` dynlib core (`lib/dynlib_v2/`), & pure-Zed flagship ML libraries (`lib/`, including deterministic `PortCaps = []` `lib/ml/llama/`, `lib/ml/torch/`, and `lib/ml/jax/`), and tooling (`tooling/`, including the VS Code extension `tooling/vscode_ext/` under publisher `zedpl`).
   - `docs/site/` — Interactive breadth-first documentation site with live Wasm-backed reactive playgrounds and visualizers.
   - `editors/textmate/` — TextMate grammar (`zed.tmLanguage.json`).
 - **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`) with full unit and hardware-PMU scaling benchmark suites.

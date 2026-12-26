@@ -266,6 +266,14 @@ Every generated `<prefix>.h` guarantees ABI soundness at compile time and load t
 2. **Deterministic `held(by:)` refcount pinning and deleter:** Exporting pins the underlying `RtHeap` (or GPU device) tensor via Zed's `held(by:)` refcount pin (§3) and attaches a deterministic `DLManagedTensorVersioned.deleter` callback that decrements the refcount when the foreign consumer releases the capsule — guaranteeing zero leaks (`live_objects() == 0` under test harnesses) and zero copies.
 3. **Safe import policy:** Importing a foreign `DLPack` capsule copies once into an immutable Zed tensor buffer unless the incoming `DLManagedTensorVersioned` capsule already sets `DLPACK_FLAG_BITMASK_READ_ONLY` and transfers exclusive immutable lifetime ownership to Zed's deleter handle.
 
+### 9.6 `ZABI v1` Dynamic Libraries: Strict `@export("c")` Isolation, Shared `ZedRtContext`, & W^X `.zed_got` / `Zed-RELRO`
+
+**Normative:** Zed-to-Zed dynamic libraries (including `zedc-cross`'s orthogonal `libzed_be_*` × `libzed_os_*` compiler backend plugins in `<prefix>/lib/zed/backends/` or `<prefix>/lib64/zed/backends/`, NEVER `bin/lib` and requiring zero `LD_LIBRARY_PATH`) obey the **`ZABI v1`** binary contract ([Codegen and Targets Part 2 §7.8](./04-codegen-and-targets-part2.md#78-two-binary-release-zedc--zedc-cross-and-orthogonal-zabi-v1-dynamic-libraries)):
+
+1. **Strict C symbol isolation (`@export("c")` only):** Default-hidden lowering (`STV_HIDDEN` on ELF64, `N_PEXT` on Mach-O 64, non-dllexport on PE/COFF) ensures **only** `@export("c")` symbols enter the OS C dynamic export table (ELF `.dynsym`, Mach-O export trie, PE Export Directory). All Zed-native functions stay strictly hidden from C linkers and are exposed solely through the immutable, digest-verified `__zed_zabi_v1_manifest` table (`zed/lib/dynlib_v2/zabi_c_export_visibility_gate.zed`, `verify/lean/zed_zabi_hidden_c_isolation.lean`).
+2. **Shared `ZedRtContext` Perceus RC conservation:** Loaded `ZABI v1` libraries verify the `ZABI v1` ABI major/minor version, Perceus layout hash, and context handshake cookie to share one **`ZedRtContext`** allocator/RC table with the host — guaranteeing exact Perceus refcount conservation across owned transfers, scoped borrows, and drops with zero leaks or dangling handles (`verify/lean/zed_zabi_perceus_cross_dylib.lean`, `zabi_rc_conservation_proof.lean`).
+3. **W^X `.zed_got` + `Zed-RELRO`:** Cross-dylib indirection runs through page-aligned `.zed_got` slots obeying strict `W^X` (`.text` RX, `.zed_got` never executable) with Mode A lazy `call_once` per-dylib page sealing and Mode B eager startup verification + monotonic `mprotect(.zed_got, PROT_READ)` **`Zed-RELRO`** lock prior to `main` (`zed/lib/dynlib_v2/zabi_got_relro_builder.zed`, `verify/lean/zed_zabi_wx_relro_monotonic.lean`).
+
 ---
 
 ## 10. Cryptographic Native-Bundle Locks and Zero-Preprocessor Target Variants

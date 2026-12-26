@@ -218,14 +218,14 @@ braced function, method, or lambda bodies:
      `W_UNUSED_VALUE`), while continuing to report unused bare local
      bindings `y = expr;`.
 
-6. **Trailing anonymous record literal advisory warning (`W_REDUNDANT_BLOCK_RETURN`):**
+6. **Trailing anonymous record literal & redundant block-tail `return` warning (`W_REDUNDANT_BLOCK_RETURN`):**
    - Returning a trailing anonymous record literal `{ f1: e1, f2: e2 }` from a
      multi-statement block, `for` comprehension body, or `loop` body (Form 1/3)
      instead of exposing those fields directly via Form 2 dot-field statements
-     (`.f1 = e1; .f2 = e2;`) emits the advisory warning
+     (`.f1 = e1; .f2 = e2;`), or writing a redundant `return expr;` at a block
+     tail where a bare expression `expr` suffices, emits the advisory warning
      **`W_REDUNDANT_BLOCK_RETURN`** (legacy alias `W_BLOCK_TRAIL_REC_LIT`) with
-     a verified `BehaviorPreserving` repair rewriting `{ f1: e1, f2: e2 }` →
-     `.f1 = e1; .f2 = e2;`.
+     a verified `BehaviorPreserving` repair.
    - **Six-condition soundness gate (`canRewriteBlockRecordToDot`):** Both the
      warning and its automated rewrite are gated strictly on six decidable
      conditions: (1) the block ends in a trailing anonymous record literal,

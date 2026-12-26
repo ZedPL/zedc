@@ -2,7 +2,7 @@
 
 # 5. `zedi` ("Jedi") Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`
 
-> **Status:** Normative specification for Zed's **3-binary `zedpl` suite** (**`zedc`** compiler/LSP/MCP, **`zedi`** "Jedi" interpreter/JIT/REPL, and **`zedsh`** interactive & scripting shell — `zed/selfhost/zedc_full/multicall.zed` ships the multi-call `zedi`/`zedsh`/`zedc` entrypoints; full backtick/pipe/`=>` shell language extensions follow in `docs/TODO.md` §9.5.5).
+> **Status:** Normative specification for Zed's **`zedpl`** CLI binaries (**`zedc`** host-only static compiler/LSP/MCP + **`zedc-cross`** `ZABI v1` dynlib cross-compiler, alongside multicall **`zedi`** "Jedi" interpreter/JIT/REPL and **`zedsh`** interactive & scripting shell — `zed/selfhost/zedc_full/multicall.zed` ships the `zedi`/`zedsh`/`zedc` personas; full backtick/pipe/`=>` shell language extensions follow in `docs/TODO.md` §9.5.5).
 
 This chapter specifies:
 1. The standalone **`zedi`** ("Jedi") interpreter, JIT script runner, and interactive REPL binary (`.zir` and shebang `.zed`, zero AOT/compiler surface).
@@ -14,7 +14,7 @@ This chapter specifies:
 
 ## 5.1 The `zedi` ("Jedi") Standalone Interpreter, JIT & REPL Binary
 
-**Normative.** `zedi` (pronounced *"Jedi"*) is the lightweight runtime binary in the 3-binary `zedpl` suite (`zedc`, `zedi`, `zedsh`) containing **only** the parser/checker/ZIR loader, `zed-kernel` interpreter, fast native JIT engine, and interactive REPL — **NOT** the AOT object/linker emitter, LSP, MCP, doc generator, or audit commands of `zedc`.
+**Normative.** `zedi` (pronounced *"Jedi"*) is the lightweight runtime persona in the `zedpl` toolchain (`zedc`/`zedc-cross`, `zedi`, `zedsh`) containing **only** the parser/checker/ZIR loader, `zed-kernel` interpreter, fast native JIT engine, and interactive REPL — **NOT** the AOT object/linker emitter, LSP, MCP, doc generator, or audit commands of `zedc`.
 
 - **Accepted inputs (`zed/selfhost/zedc_full/multicall.zed`):**
   - Interactive REPL when invoked with no script (`zedi`, with optional `--batch` and `--json`).
@@ -31,7 +31,7 @@ This chapter specifies:
 
 ## 5.2 The `zedsh` Interactive Shell & Non-Interactive Proxy
 
-**Normative.** `zedsh` (`zed/selfhost/zedc_full/multicall.zed`) is the interactive and scripting shell binary of the 3-binary `zedpl` suite built directly over `zedi` / `zedc`:
+**Normative.** `zedsh` (`zed/selfhost/zedc_full/multicall.zed`) is the interactive and scripting shell persona of the `zedpl` toolchain built directly over `zedi` / `zedc`:
 
 - **Non-interactive proxy invariant:** When invoked non-interactively (`zedsh script.zed [args...]`, `#!/usr/bin/env zedsh`, `zedsh -c '<code...>'`, or non-TTY piped stdin; accepting `-l`/`--login`, `-i`, `--interp`, and `--json`), `zedsh` **SHALL** execute with identical parsing, typing, capabilities, and execution semantics as `zedi` / `zedc run --dot-assign`.
 - **Interactive mode:**

@@ -10,7 +10,7 @@
 
 ## 1. Executive Architectural Invariant
 
-A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom `zedc` binary—from a full cross-compiling workstation toolchain (including native pure-Zed Xilinx Kintex-7 direct `.bit` bitstreams via `--target=kintex7 --part=xc7k70t`) to a sub-megabyte single-target compiler or a browser-embedded `wasm32-wasi` compiler—with **zero C preprocessor `#ifdef` directives, zero LLVM, zero Cargo/Rust, zero C++ toolchain bloat (delivering tiny pure-Zed build times), and zero runtime dispatch overhead for excluded targets**.
+A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom compiler artifact—from the self-contained statically-linked host-only **`zedc`** (`PROFILE_SELF`, plus `zedc.wasm` targeting `wasm32`) to the **`zedc-cross`** orthogonal **`ZABI v1`** dynamic cross-compiler (loading `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, enforcing `@export("c")`-only isolation, shared `ZedRtContext` Perceus RC, and W^X `.zed_got` + `Zed-RELRO`) and direct pure-Zed Xilinx Kintex-7 `.bit` synthesis (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`, bit-exact `int[lo..=hi]` hardware bit-width synthesis + bounded incremental CDCL SAT LUT6/miter pass)—with **zero C preprocessor `#ifdef` directives, zero LLVM, zero Cargo/Rust, zero C++ toolchain bloat (delivering tiny pure-Zed build times), and zero runtime dispatch overhead for excluded targets**.
 
 Instead, `zedc` is parameterized by two orthogonal compile-time (stage 0, `S0`) records:
 
@@ -126,7 +126,7 @@ A direct audit of `zed/backend/**` on `main` covers pure-Zed lowering, encoding,
 | `x64_full/` (+ `x64/`) | 198 | 83,247 | `targets.x86_64_linux \|\| targets.x86_64_macos \|\| targets.x86_64_windows` |
 | `arm64_full/` (+ `arm64/`) | 119 | 44,574 | `targets.aarch64_linux \|\| targets.aarch64_macos \|\| targets.aarch64_windows` |
 | `wasm_full/` (+ `wasm/`, `wasm_simd/`) | 93 | 33,265 | `targets.wasm32_wasi` |
-| `fpga_kintex7/` (`--target=kintex7 --part=xc7k70t`) | 46 | 21,548 | `targets.fpga_kintex7` |
+| `fpga_kintex7/` (`--target=kintex7 --part=xc7k70t --emit=bit\|fasm\|sv`, `int[lo..=hi]` bit-width + CDCL SAT LUT6/miter) | 46 | 21,548 | `targets.fpga_kintex7` |
 | `gpu_full/` (`cuda_emit`, `spirv_emit`, `ozaki_*`, `quant_*`, `tile_schedule`) | 48 | 18,229 | `targets.gpu_cuda \|\| targets.gpu_spirv \|\| targets.gpu_metal` |
 | `riscv64_full/` (`rv64gcv`, vector/bitmanip passes) | 35 | 14,878 | `targets.riscv64_linux` |
 | `link/` (`elf64`, `macho64`, `pe_coff`, `wasm32_wasi`, `icf`, `unit_image`) | 31 | 11,385 | Always retains `unit_image` + `icf`; per-format linkers gated by target OS (`elf64` / `macho64` / `pe_coff` / `wasm32_wasi`) |
@@ -204,8 +204,8 @@ Target module: `zed/selfhost/zedc/zedc_profiles.zed` (pure `SyntaxMode::DotAssig
 
 | Preset Constant | `profile_id` | Enabled Targets | Enabled Subsystems | Primary Use Case |
 | :--- | :--- | :--- | :--- | :--- |
-| `PROFILE_ALL` | `"full"` | All 7 hosted/WASI + `riscv64-linux` + GPU (CUDA/SPIR-V/Metal) + Kintex-7 FPGA (`--target=kintex7 --part=xc7k70t`) + HDL + MLIR + all MCUs | All (`jit` disabled automatically on `wasm32-wasi` host) | General-purpose developer & CI release (`zedc-<host>-full`) |
-| `PROFILE_SELF(host)` | `"self"` | **Only** the single `ReleaseTargetTriple` matching `host.arch` | Core build/check/test/fmt/targets/info/size/explain + host `jit` (if native) + `dwarf`; **strips** LSP, MCP, REPL, GPU, HDL, MLIR, MCU, `dist_exec`, `live_debug` | Ultra-compact native compiler (`zedc-<host>-self`), CI runners, containers, self-hosting fixpoint |
+| `PROFILE_ALL` | `"full"` | All 7 hosted/WASI + `riscv64-linux` + GPU (CUDA/SPIR-V/Metal) + Kintex-7 FPGA (`--target=kintex7 --part=xc7k70t --emit=bit\|fasm\|sv`) + HDL + MLIR + all MCUs | All (`jit` disabled automatically on `wasm32-wasi` host) | General-purpose / `zedc-cross` `ZABI v1` dynlib cross-compiler (`zedc-<host>-full` / `zedc-cross`) |
+| `PROFILE_SELF(host)` | `"self"` | **Only** the single `ReleaseTargetTriple` matching `host.arch` (for `zedc.wasm` / `wasm32`, both WASI & standalone) | Core build/check/test/fmt/targets/info/size/explain + host `jit` (if native) + `dwarf`; **strips** cross backends (host-only `zedc` rejects foreign `--target` with `E_HOST_ONLY_COMPILER`) | Self-contained statically-linked host-only `zedc` (`zedc-<host>-self`), CI runners, containers, self-hosting fixpoint |
 | `PROFILE_CPU_ONLY` | `"cpu-only"` | All 6 native CPU triples + `wasm32-wasi` | Core + `jit` + `dwarf` + `lsp` + `mcp` + `repl` + `doc_and_diff` + `proof_and_abi`; **strips** `gpu_full`, `gpu_verify`, `hdl`, `mlir_llvm`, `mcu`, `dist_exec`, `approx_quant` | Cross-compiling workstation CLI without GPU/HDL/MCU weight |
 | `PROFILE_WASM_ONLY` | `"wasm-only"` | `wasm32-wasi` only | Core build/check/fmt/targets/info/explain; **strips** all native ISAs, all native linkers, `jit`, `lsp`, `mcp`, `repl`, GPU, MCU | Browser playground, edge workers, WASI sandboxes (`zedc-wasm32-wasi-wasm-only.wasm`) |
 | `PROFILE_LINUX_X64_ONLY` | `"linux-x64-only"` | `x86_64-linux` only | Core + `jit` + `dwarf` + `bench_pmu` | Minimal Linux x86-64 CI/server compiler |

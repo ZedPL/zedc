@@ -1,20 +1,21 @@
-# `zedc`, `zedi`, & `zedsh` Command-Line Reference (`zedpl`)
+# `zedc`, `zedc-cross`, `zedi`, & `zedsh` Command-Line Reference (`zedpl`)
 
-Authoritative reference for the 3-binary **`zedpl`** suite — **`zedc`** (compiler/LSP/MCP), **`zedi`** (*"Jedi"* — standalone interpreter/JIT script runner/REPL), and **`zedsh`** (interactive & scripting shell) — covering every global switch, subcommand, flag, shorthand, portable path rule, and environment variable.
+Authoritative reference for the **`zedpl`** two-binary compiler release and runtime suite — **`zedc`** (self-contained statically-linked host-only compiler/LSP/MCP; `zedc.wasm` targets `wasm32`), **`zedc-cross`** (cross-compiler loading orthogonal `ZABI v1` backend & OS dynlibs from `<prefix>/lib[64]/zed/backends/` with zero `LD_LIBRARY_PATH`), **`zedi`** (*"Jedi"* — interpreter/JIT script runner/REPL), and **`zedsh`** (interactive & scripting shell) — covering every global switch, subcommand, flag, shorthand, portable path rule, and environment variable.
 
-- **Related specifications:** [`design/06-01 §1.1`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes) · [`design/06-05`](../design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md) · [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) · [`docs/README.md`](./README.md)
+- **Related specifications:** [`design/05-04 Part 2 §7.8`](../design/05-compilation-and-runtime/04-codegen-and-targets-part2.md#78-two-binary-release-zedc--zedc-cross-and-orthogonal-zabi-v1-dynamic-libraries) · [`design/06-01 §1.1`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes) · [`design/06-05`](../design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md) · [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) · [`docs/README.md`](./README.md)
 - **MCP access:** Served directly by `zedc mcp` at resource URI `zed://docs/cli-reference` and MCP prompt `zed-cli`.
 - **Portable Unix-structured paths on Windows:** All Zed path arguments and runtime port paths use Unix `/` separators (`/c/work/app.zed` ↔ `\\?\C:\work\app.zed`, `//server/share/a.zed` ↔ `\\?\UNC\server\share\a.zed`, relative `a/b` ↔ `a\b`; `zed/selfhost/rt/win_path.zed`). Raw `\`, `..` traversal, forbidden Win32 characters, trailing `.`/space, and DOS device names (`CON`, `NUL`, `COM0..9`, `LPT0..9`) fail closed with `#invalidPath`.
 - **Top-level formatting shorthand:** `zedc --format [--check] <PATH>`, `zedc --format=<PATH>`, `zedc --check --format <PATH>`, and `zedc --check --format=<PATH>` are normalized directly to `zedc fmt [--check] <PATH>`.
 - **FFI child-crash containment (`--zed-isolate-worker`):** `zedc --zed-isolate-worker` (`zed/selfhost/zedc_full/main.zed`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls (guarded by Landlock/OS sandboxing, framed inter-process communication (IPC), and handle-loss tracking in `zed/selfhost/rt/ffi_isolate_handle/` so foreign library crashes or aborts are contained to the child worker and fail deterministically with `#lost` without crashing or corrupting the host process) and is not intended for direct user invocation.
 
-### The 3-Binary `zedpl` Suite
+### The Two-Binary Compiler Release (`zedc` / `zedc-cross`) & `zedi` / `zedsh` Personas
 
 | Binary | Role | Typical Invocations |
 | --- | --- | --- |
-| **`zedc`** | Full compiler, verifier, formatter, test/PMU runner, LSP server, and MCP `2024-11-05` server | `zedc build`, `zedc check`, `zedc run`, `zedc test`, `zedc cover`, `zedc lsp`, `zedc mcp` |
-| **`zedi`** (*"Jedi"*) | Standalone interpreter, JIT script runner, and interactive REPL (`zed/selfhost/zedc_full/multicall.zed`) | `zedi` (REPL), `zedi -e '<expr>'`, `zedi [--interp] <script.zed> [args...]`, `zedi -` (stdin); flags: `-e`/`--eval`, `--interp`, `--batch`, `--json`, `-h`, `-V` |
-| **`zedsh`** | Interactive and scripting shell (`zed/selfhost/zedc_full/multicall.zed`) | `zedsh` (interactive), `zedsh -c '<code...>'`, `zedsh <script.zed> [args...]`; flags: `-c`, `-i`, `-l`/`--login`, `--interp`, `--json`, `-h`, `-V` |
+| **`zedc`** | **Self-contained statically-linked host-only compiler**, verifier, formatter, test/PMU runner, LSP server, and MCP `2024-11-05` server (`zed/selfhost/zedc_full/host_main.zed`). Compiles strictly for its host target (`zedc.wasm` targets `wasm32-wasi` and `wasm32-standalone`); foreign `--target <slug>` or `--list-backends` / `--backend-dir` fails closed with **`E_HOST_ONLY_COMPILER`** directing the user to `zedc-cross`. | `zedc build app.zed -o app`, `zedc check`, `zedc run`, `zedc test`, `zedc cover`, `zedc lsp`, `zedc mcp` |
+| **`zedc-cross`** | **Orthogonal `ZABI v1` dynamic cross-compiler** (`zed/selfhost/zedc_full/cross_main.zed`). Loads orthogonal **`libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}`** × **`libzed_os_{linux,macos,windows,wasi}`** `ZABI v1` dynlibs relative to the executable prefix from `<prefix>/lib64/zed/backends/` or `<prefix>/lib/zed/backends/` (**NEVER** `bin/lib`, **zero `LD_LIBRARY_PATH`**; overridable via `--backend-dir <DIR>` or `$ZED_BACKEND_DIR`). Enforces strict `@export("c")`-only C symbol isolation (`__zed_zabi_v1_manifest`), shared `ZedRtContext` Perceus RC conservation, and W^X `.zed_got` + `Zed-RELRO`. | `zedc-cross --list-backends [--json]`, `zedc-cross targets [--json]`, `zedc-cross build --target aarch64-macos app.zed -o app`, `zedc-cross build --target=kintex7 --part=xc7k70t --emit=bit design.zed -o design.bit` |
+| **`zedi`** (*"Jedi"*) | Interpreter, JIT script runner, and interactive REPL (`argv[0]` multicall link to `zedc`, `zed/selfhost/zedc_full/multicall.zed`) | `zedi` (REPL), `zedi -e '<expr>'`, `zedi [--interp] <script.zed> [args...]`, `zedi -` (stdin); flags: `-e`/`--eval`, `--interp`, `--batch`, `--json`, `-h`, `-V` |
+| **`zedsh`** | Interactive and scripting shell (`argv[0]` multicall link to `zedc`, `zed/selfhost/zedc_full/multicall.zed`) | `zedsh` (interactive), `zedsh -c '<code...>'`, `zedsh <script.zed> [args...]`; flags: `-c`, `-i`, `-l`/`--login`, `--interp`, `--json`, `-h`, `-V` |
 
 ---
 
@@ -26,9 +27,11 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | --- | --- | --- | --- |
 | `-h`, `--help` | — | All commands | Print usage help for `zedc` or a subcommand. |
 | `-V`, `--version` | — | Top-level | Print the `zedc` compiler version. |
-| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `kintex7`, `c-library`, `mcu`, or cross-compilation triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `riscv64-linux`, `wasm32-wasi`, `wasm32-standalone`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class, native pure-Zed Xilinx Series-7 / Kintex-7 FPGA direct `.bit` bitstream target (`--target=kintex7 --part=xc7k70t`), or zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode / zero-Windows-SDK native cross-compilation triple (built-in pure-Zed ELF64, Mach-O 64 + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ + Windows unwind/import tables (SEH/IAT), Wasm32 WASI/standalone, and Kintex-7 `.bit` emitters/linkers in `zed/backend/`). |
-| `--part <PART>` | Xilinx Series-7 part (e.g. `xc7k70t`, `xc7k160t`, `xc7k325t`, `xc7k410t`, `xc7a100t`, `xc7a200t`) | `build` (with `--target=kintex7`) | Select target Xilinx Series-7 / Kintex-7 FPGA silicon geometry (`prjxray-db` FAR layout, DS180 LUT6/FF/CARRY4/DSP48E1/BRAM36/SRL budgets, word-50 Hamming ECC, UG470 startup). |
-| `--emit <FMT>` | `fasm`, `sv` | `build` (with `--target=kintex7`) | Optional inspection output alongside direct `.bit` bitstream synthesis (`--emit=fasm` FPGA Assembly, `--emit=sv` SystemVerilog). |
+| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `kintex7`, `c-library`, `mcu`, or cross-compilation triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `riscv64-linux`, `wasm32-wasi`, `wasm32-standalone`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `emit-obj`, `run` | Select compilation target class, direct pure-Zed Xilinx Series-7 / Kintex-7 FPGA `.bit` bitstream target (`--target=kintex7 --part=xc7k70t --emit=bit\|fasm\|sv`), or zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode / zero-Windows-SDK cross-compilation triple. Host-only `zedc` accepts only its host target (`zedc.wasm` accepts `wasm32-wasi`/`wasm32-standalone`) and fails closed with `E_HOST_ONLY_COMPILER` on foreign targets; use `zedc-cross` for foreign targets via orthogonal `ZABI v1` dynlibs in `<prefix>/lib[64]/zed/backends/`. |
+| `--part <PART>` | Xilinx Series-7 part (e.g. `xc7k70t`, `xc7k160t`, `xc7k325t`, `xc7k410t`, `xc7a100t`, `xc7a200t`) | `build` (with `--target=kintex7`) | Select target Xilinx Series-7 / Kintex-7 FPGA silicon geometry (`prjxray-db` FAR layout, bit-exact `int[lo..=hi]` `CARRY4`/`DSP48E1`/`BRAM36E1`/`SRL` synthesis, bounded incremental CDCL SAT LUT6/miter pass, word-50 Hamming ECC, CRC32-C, UG470 startup). |
+| `--emit <FMT>` | `bit` (default), `fasm`, `sv` | `build` (with `--target=kintex7`) | Select Kintex-7 emitted artifact (`--emit=bit` direct silicon `.bit` bitstream, `--emit=fasm` FPGA Assembly, `--emit=sv` SystemVerilog). |
+| `--backend-dir <DIR>` | directory path | `zedc-cross` (all commands) | Override the `ZABI v1` backend dynlib search directory before `$ZED_BACKEND_DIR`, `<prefix>/lib64/zed/backends/`, `<prefix>/lib/zed/backends/`, and `<exe_dir>/backends` (rejected on host-only `zedc` with `E_HOST_ONLY_COMPILER`). |
+| `--list-backends` | flag (optional `--json`) | `zedc-cross` | Print resolved `ZABI v1` search directories, all 8 `libzed_be_*` + 4 `libzed_os_*` dynlib filenames, and every target's orthogonal `(be_lib, os_lib)` mapping (rejected on host-only `zedc` with `E_HOST_ONLY_COMPILER`). |
 | `--backend <BACKEND>` | `pure-zed` (default), `cranelift`, `mlir-llvm`, `wami` | `build`, `run` | Select the codegen backend — `pure-zed` runs the fast self-hosted pure-Zed native compiler with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK** for tiny build times (no silent fallback; unsupported pairs fail closed with `TargetBlocker`). |
 | `--gpu-backend <DEVICE>` | `cuda`, `spirv` | `build`, `run` (with `--target gpu`) | Select CUDA executable or validated Vulkan SPIR-V shader format. |
 | `--wasi` | flag (default for `--target wasm`, conflicts with `--standalone`) | `build`, `run` | Build/run a WASI Preview 1 command module. |
@@ -380,12 +383,14 @@ zedc inspect <FILE> [OPTIONS]
 | `--relevant-laws <TARGET>` (alias `--relevant_laws`) | symbol/expr name | Return algebraic, refinement, and security laws active on `<TARGET>`. |
 | `--json` | flag | Emit deterministic JSON report. |
 
-### 5.4 `zedc targets`
+### 5.4 `zedc targets` & `zedc-cross --list-backends`
 
-Display the 7-target capability matrix, backend lifecycles, and host toolchain readiness.
+Display host-confined targets on `zedc` (`zedc.host_targets.v1`) or the full orthogonal `ZABI v1` backend catalog (`libzed_be_*` × `libzed_os_*`) and search directories on `zedc-cross` (`zedc_cross.targets.v1` / `zedc_cross.backends.v1`).
 
 ```text
-zedc targets [--check <TARGET>] [--backend <BACKEND>] [--json]
+zedc targets [--json]
+zedc-cross targets [--json]
+zedc-cross --list-backends [--json]
 ```
 
 | Switch | Values / Default | Description |
@@ -789,6 +794,7 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 
 | Environment Variable | Component | Effect |
 | --- | --- | --- |
+| `ZED_BACKEND_DIR` | `zedc-cross`, `zed/lib/dynlib_v2/prefix_libdir_resolver.zed` | Optional override directory for `ZABI v1` `libzed_be_*` / `libzed_os_*` dynlibs (priority: `--backend-dir` -> `$ZED_BACKEND_DIR` -> `<prefix>/lib64/zed/backends/` -> `<prefix>/lib/zed/backends/` -> `<exe_dir>/backends`; NEVER `bin/lib`, zero `LD_LIBRARY_PATH` required). |
 | `ZED_COMPILE_JOBS` | `zed-driver`, `zed-ds`, `zed/selfhost/ds/par_exec` | Worker parallelism for deterministic `jobs=1 == jobs=N` SHA-256 identical compilation (clamped to `[1, 256]`; falls back to `ZED_CODEGEN_THREADS`, then host core count). |
 | `ZED_PROFILE_PHASES` | `zed-ds`, `zed/selfhost/ds/par_exec` | Set to `1` for zero-overhead opt-in `[zed-prof]` per-phase wall-time and current/peak RSS telemetry on `stderr`. |
 | `ZED_SIM_TRACE` | `zedc sim`, `zed/selfhost/rt/vopr_sim` | Compact hexadecimal 4,096-event `FaultMask` printed by `zedc sim --shrink` for exact 1-minimal failure replay (`ZED_SIM_TRACE=<hex> zedc sim --seed <S>`). |
@@ -827,16 +833,17 @@ zedc check app.zed --deny-warnings --dot-assign --json
 zedc build app.zed -o app --backend pure-zed --strip --opt release --deny-warnings --dot-assign
 zedc check-exe ./app app.zed --dot-assign --json
 
-# Zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode native cross-compilation from any OS
-zedc build --target aarch64-macos --strip --no-dwarf app.zed -o app-macos
-zedc build --target x86_64-windows --strip --no-dwarf app.zed -o app.exe
-zedc build --target riscv64-linux --strip --no-dwarf app.zed -o app-rv64
-zedc build --target wasm32-wasi --wasi app.zed -o app.wasm
+# Zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode native cross-compilation via `zedc-cross` (`ZABI v1` dynlibs)
+zedc-cross --list-backends
+zedc-cross build --target aarch64-macos --strip --no-dwarf app.zed -o app-macos
+zedc-cross build --target x86_64-windows --strip --no-dwarf app.zed -o app.exe
+zedc-cross build --target riscv64-linux --strip --no-dwarf app.zed -o app-rv64
+zedc-cross build --target wasm32-wasi --wasi app.zed -o app.wasm
 
-# Direct pure-Zed ZIR -> Xilinx Kintex-7 FPGA .bit bitstream (+ optional FASM / SystemVerilog inspection)
-zedc build --target=kintex7 --part=xc7k70t design.zed -o design.bit
-zedc build --target=kintex7 --part=xc7k70t --emit=fasm design.zed -o design.fasm
-zedc build --target=kintex7 --part=xc7k70t --emit=sv design.zed -o design.sv
+# Direct pure-Zed ZIR -> Xilinx Kintex-7 FPGA .bit bitstream (+ FASM / SystemVerilog)
+zedc-cross build --target=kintex7 --part=xc7k70t --emit=bit design.zed -o design.bit
+zedc-cross build --target=kintex7 --part=xc7k70t --emit=fasm design.zed -o design.fasm
+zedc-cross build --target=kintex7 --part=xc7k70t --emit=sv design.zed -o design.sv
 
 # Run inline tests, mutation testing, and Core-0 hardware-PMU 1x -> 8x benchmarks
 zedc test app.zed --mutate --max-mutants 64 --dot-assign --json
@@ -862,7 +869,7 @@ zedc opt-audit --max-fallbacks 0 --strict --json
 
 ## 10. All 16 Package Distribution Channels & Cross-Compilation Platforms
 
-The 3-binary multicall **`zedpl`** suite (`zedc`, `zedi`, `zedsh` — all bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` for zero-config bare-`PATH` native compilation) ships signed binaries across **7 distribution targets** (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) — plus out-of-the-box pure-Zed cross-compilation to `riscv64-linux`, `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, and Xilinx Kintex-7 FPGAs (`--target=kintex7 --part=xc7k70t`) — across all **16 automated distribution channels** (see [`INSTALL.md`](../INSTALL.md) and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
+The two-binary **`zedpl`** compiler release — host-only static **`zedc`** (with multicall `zedi`/`zedsh` links and `zedc.wasm` targeting `wasm32`) plus **`zedc-cross`** (loading orthogonal `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` `ZABI v1` dynlibs from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, all bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c`) — ships signed binaries across **7 distribution targets** (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) — plus out-of-the-box cross-compilation to `riscv64-linux`, `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, and Xilinx Kintex-7 FPGAs (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`) — across all **16 automated distribution channels** (see [`INSTALL.md`](../INSTALL.md) and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
 
 1. **GitHub Releases & SLSA Build Provenance** (`.tar.xz`/`.zip`, `.deb`, `.rpm`, `.pkg.tar.zst`, `zedc-wasm32-wasi.wasm`, `SHA256SUMS.txt`), plus **Nix Flakes** (`github:ZedPL/zedc`)
 2. **Docker / GHCR Multi-Arch OCI Image** (`ghcr.io/zedpl/zedpl`)

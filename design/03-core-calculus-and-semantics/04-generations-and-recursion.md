@@ -18,9 +18,9 @@ generation `t` from committed earlier generations.
 <pre><code>sim = <b>loop</b> {
     <b>initial</b> .pos = p0;  <i>// sentinel value at frame -1</i>
     <b>initial</b> .vel = v0;
-    pos' = pos + vel * dt;  <i>// x' builds frame t; bare x reads frame t - 1</i>
-    vel' = vel + accel(pos) * dt;
-    <b>until</b> pos'.x &gt; bound;
+    .pos' = .pos + .vel * dt;  <i>// .x' builds frame t; .x reads frame t - 1</i>
+    .vel' = .vel + accel(.pos) * dt;
+    <b>until</b> .pos'.x &gt; bound;
 };</code></pre>
 
 ### Naming Rules and Step Clock
@@ -57,8 +57,13 @@ generation `t` from committed earlier generations.
   every dot-exposed top-level step binding (`.y = ...;`). Bare `initial h = ...;`
   and bare `tmp = ...;` are block-local by default and hidden from both the
   frame and the loop result (`local` inside loop/block bodies is rejected with
-  `E_RETIRED_LOCAL_BINDING`, and `.x' = ...;` nested inside `if`/`match` or
-  outside a `loop` is rejected with `E_DOT_ON_STATE_UPDATE`; see
+  `E_RETIRED_LOCAL_BINDING`). Inside any `loop` declaring `initial .x = ...;`,
+  **every** read (`.x`, `.x'`, `while .x < n;`), next-state write (`.x' = ...;`
+  at loop top-level AND inside nested `if`/`match`), and `*.` mutating call
+  (`.x*.m(...)`) MUST carry the explicit leading `.` prefix
+  (`E_SYN_UNDOTTED_FIELD_REF`); conversely, `.x' = ...;` on a **non-dotted**
+  `initial x` nested inside `if`/`match` or outside a `loop` is rejected with
+  `E_DOT_ON_STATE_UPDATE` (see
   [Chapter III.5b](./05-default-local-and-dot-exposed-blocks.md)). Bindings in
   nested blocks are never frame fields.
 
@@ -117,7 +122,7 @@ visibility outside the loop is controlled by whether it carries a leading `.`:
 | Notation | Meaning | How to Read Outside the Loop |
 |---|---|---|
 | `initial x = e0; ... x' = next;` *(no leading `.`)* | **Private** loop-carried generation variable; hidden from frames and loop result unless returned in a Form 3 tail. | Return via a Form 3 bare trailing expression (`x'` for final `s_N`; bare `x` yields penultimate `s_{N-1}`). |
-| `initial .x = e0; ... x' = next;` *(leading `.` on `initial`)* | **Dot-exposed** generation variable; exported on the Form 2 final-frame record and `w::frames[t]`, including when `x'` is updated inside `if`/`match` branches. | Read as `res.x` on the loop result record (`res = loop { ... }; res.x` or inline `loop { ... }.x`). |
+| `initial .x = e0; ... .x' = next;` *(leading `.` on `initial`, mandatory `.x`/`.x'` everywhere)* | **Dot-exposed** generation variable; exported on the Form 2 final-frame record and `w::frames[t]`. ALL reads (`.x`, `.x'`, `while .x < n;`), writes (`.x' = ...;` at top level and inside `if`/`match`), and `.x*.m(...)` calls MUST carry `.` (`E_SYN_UNDOTTED_FIELD_REF`). | Read as `res.x` on the loop result record (`res = loop { ... }; res.x` or inline `loop { ... }.x`). |
 | `initial x = e0; ... .x' = next;` *(leading `.` on top-level update)* | **Dot-exposed post-update** field on the Form 2 final-frame record (top-level only; nested `.x' = ...` inside `if`/`match` is rejected with `E_DOT_ON_STATE_UPDATE`). | Read as `res.x'` on the loop result record (`res = loop { ... }; res.x'` or inline `loop { ... }.x'`). |
 
 There are therefore **two** ways to read mutated state out of a `loop` (and
@@ -148,8 +153,8 @@ stats(n: <b>int</b>) -&gt; <b>int</b> {
         <b>initial</b> last = 0;  <i>// private initial; exposed below as r.last'</i>
         <b>while</b> i &lt; n;
         <b>if</b> i <b>mod</b> 2 == 0 {
-            total' = total + i;
-        };
+            .total' = .total + i;
+        }
         .last' = i;  <i>// top-level dot-exposed post-update field</i>
     };
     r.total + r.last'
@@ -193,7 +198,7 @@ run_counters(k: <b>int</b>) -&gt; <b>int</b> {
         <b>initial</b> .c = Counter(n: 0, step: 2);
         <b>initial</b> prev_sum = 0;
         <b>while</b> i &lt; k;
-        old = c*.take(c.step);  <i>// desugars to: (c', old) = c.take(c.step);</i>
+        old = .c*.take(.c.step);  <i>// desugars to: (.c', old) = .c.take(.c.step);</i>
         .prev_sum' = prev_sum + old;
     };
     final_c.n + frame.c.n + frame.prev_sum'
@@ -361,12 +366,12 @@ than falling back to source statement order.
     b = ys[i];
     <b>if</b> a &lt; 0 {
         <b>break</b>;
-    };  <i>// b1: level 1</i>
+    }  <i>// b1: level 1</i>
     <b>if</b> b &lt; 0 {
         <b>break</b>;
-    };  <i>// b2: level 1</i>
+    }  <i>// b2: level 1</i>
     na = a * 2;  <i>// outside U_1</i>
-    s' = s + a + b;  <i>// outside U_1 (never commits on break)</i>
+    .s' = .s + a + b;  <i>// outside U_1 (never commits on break)</i>
 };</code></pre>
   Both `b1` and `b2` share checkpoint 1 with `U_1 = { a, b }`. Whether `b1`,
   `b2`, or both fire, `a` and `b` are present, `na` is `#skippedByBreak`, and
@@ -436,7 +441,7 @@ keys sequentially without speculation.
 
 All primed updates in a loop step commit atomically at the generation boundary.
 Abort-and-retry needs no separate construct: writing
-`if ok { x' = attempt; };` commits `attempt` when `ok` holds and carries the
+`if ok { x' = attempt; }` commits `attempt` when `ok` holds and carries the
 prior snapshot `x` forward automatically otherwise (writing an explicit
 `x' = x;` fallback emits `W_REDUNDANT_SELF_NEXT_ASSIGN`).
 

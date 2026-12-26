@@ -1,6 +1,6 @@
-# Bootstrapping Zed (`zedc`) from Source
+# Bootstrapping Zed (`zedc` & `zedc-cross`) from Source
 
-This guide documents how to independently reproduce the fast, pure-Zed self-hosted compiler (`zedc`) with **zero LLVM, zero Rust/Cargo, and zero C++ toolchain** (delivering tiny build times), verify the hermetic bit-identical multi-stage fixpoint (`stage3.o == stage4.o`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode / zero-Windows-SDK** native cross-compilation across all 7 signed distribution targets plus `riscv64-linux` and direct Kintex-7 FPGA `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`), and verify zero external SDK dependencies.
+This guide documents how to independently reproduce the fast, pure-Zed self-hosted two-binary compiler release — **`zedc`** (self-contained statically-linked host-only compiler; `zedc.wasm` targeting `wasm32`) and **`zedc-cross`** (loading orthogonal `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` **`ZABI v1`** dynlibs from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`; strict `@export("c")` symbol isolation, shared `ZedRtContext` Perceus RC conservation, W^X `.zed_got` + `Zed-RELRO`) — with **zero LLVM, zero Rust/Cargo, and zero C++ toolchain** (delivering tiny build times), verify the hermetic bit-identical multi-stage fixpoint (`stage3.o == stage4.o`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Cargo / zero-C++ / zero-Xcode / zero-Windows-SDK** cross-compilation across all 7 signed distribution targets plus `riscv64-linux` and direct Kintex-7 FPGA `.bit` bitstreams (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`), and verify zero external SDK dependencies.
 
 - **Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -136,9 +136,9 @@ For the permanent **Trusting-Trust genesis migration plan**, stepping-stone inva
 
 ---
 
-## 5. Verify All 7 Zero-LLVM / Zero-Cargo / Zero-C++ Cross-Compilation Targets (+ `riscv64-linux` & Kintex-7 FPGA)
+## 5. Verify Two-Binary `zedc`/`zedc-cross` (`ZABI v1`) & All 7 Zero-SDK Cross-Compilation Targets (+ `riscv64-linux` & Kintex-7 FPGA)
 
-Zed ships **7 signed distribution artifacts** across all **16 automated distribution channels** (each bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` for zero-config native compilation) spanning 6 native OS × CPU-architecture platforms plus portable `wasm32-wasi` — compiled and linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/riscv64_full/`, `zed/backend/wasm_full/`, `zed/backend/fpga_kintex7/`, `zed/backend/link/`) with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
+Zed ships **two distinct compiler binaries** across **7 signed distribution targets** and all **16 automated distribution channels** — host-only static **`zedc`** (`zed/selfhost/zedc_full/host_main.zed`, plus `zedi`/`zedsh` multicall links and `zedc.wasm` targeting `wasm32`, rejecting foreign `--target` with `E_HOST_ONLY_COMPILER`) and **`zedc-cross`** (`zed/selfhost/zedc_full/cross_main.zed`, dynamically loading orthogonal `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` `ZABI v1` dynlibs from `<prefix>/lib64/zed/backends/` or `<prefix>/lib/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, enforcing `@export("c")`-only symbol isolation with hidden `__zed_zabi_v1_manifest`, shared `ZedRtContext` Perceus RC conservation, and W^X `.zed_got` + `Zed-RELRO`) — each bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` and compiled/linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/riscv64_full/`, `zed/backend/wasm_full/`, `zed/backend/fpga_kintex7/`, `zed/backend/link/`) with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
 
 | # | Target ID | Distribution Artifact | ABI Profile | Binary Format | Native CI Runner |
 | --- | --- | --- | --- | --- | --- |
@@ -203,7 +203,7 @@ sha256sum -c SHA256SUMS.txt
 
 ### Cross-Host Bit-Identity & FPGA Bitstream Attestation
 
-Selecting `--target <target_id>` constructs a pure compile-time (stage 0, `S0`) `TargetSpec` containing zero host-environment paths, timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for any target triple — including `riscv64-linux` (verified under `qemu-riscv64`), `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, or the native pure-Zed Xilinx Kintex-7 direct bitstream backend (`--target=kintex7 --part=xc7k70t`, verified by `zed/backend/fpga_kintex7/k7_bitstream_verifier.zed` and `scripts/test_kintex7_bitstream_sim.sh`) — produces identical SHA-256 and BLAKE3 digests across every host.
+Selecting `--target <target_id>` on `zedc-cross` constructs a pure compile-time (stage 0, `S0`) `TargetSpec` containing zero host-environment paths, timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for any target triple — including `riscv64-linux` (verified under `qemu-riscv64`), `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, or the direct pure-Zed Xilinx Kintex-7 `.bit` backend (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`, with bit-exact `int[lo..=hi]` hardware bit-width synthesis and bounded incremental CDCL SAT LUT6/miter pass, verified by `zed/backend/fpga_kintex7/k7_bitstream_verifier.zed` and `scripts/test_kintex7_bitstream_sim.sh`) — produces identical SHA-256 and BLAKE3 digests across every host.
 
 ---
 
