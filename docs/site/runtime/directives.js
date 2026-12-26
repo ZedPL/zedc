@@ -1,6 +1,8 @@
 // Declarative //@control and //@output comment directive parser, stripper,
 // and two-way binding helpers for live Zed documentation examples.
 
+import { highlightZed } from '../highlight.js';
+
 function parseAttrMap(rest) {
   const attrs = {};
   const re = /([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))/g;
@@ -31,182 +33,155 @@ function toFinite(val, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function isIdentStart(ch) {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_';
+const HTML_UNESCAPE_RE = /&(?:amp|lt|gt|quot);/g;
+const HIGHLIGHT_SPAN_RE = /<span class="tok-([a-z]+)">([\s\S]*?)<\/span>/g;
+const PLAIN_SUBTOKEN_RE = /(\s+)|([A-Za-z_][A-Za-z0-9_]*)|([\s\S])/g;
+
+function unescapeHighlightHtml(html) {
+  return html.replace(HTML_UNESCAPE_RE, (ent) => {
+    if (ent === '&amp;') return '&';
+    if (ent === '&lt;') return '<';
+    if (ent === '&gt;') return '>';
+    return '"';
+  });
 }
 
-function isIdentCont(ch) {
-  return isIdentStart(ch) || (ch >= '0' && ch <= '9');
-}
-
-function skipLineComment(src, i) {
-  while (i < src.length && src[i] !== '\n') i += 1;
-  return i;
-}
-
-function skipBlockComment(src, i) {
-  let depth = 1;
-  i += 2;
-  while (i < src.length && depth > 0) {
-    if (src[i] === '/' && src[i + 1] === '*') {
-      depth += 1;
-      i += 2;
-    } else if (src[i] === '*' && src[i + 1] === '/') {
-      depth -= 1;
-      i += 2;
-    } else {
-      i += 1;
-    }
+function pushPlainSubtokens(tokens, raw, baseOffset) {
+  let offset = baseOffset;
+  PLAIN_SUBTOKEN_RE.lastIndex = 0;
+  while (true) {
+    const m = PLAIN_SUBTOKEN_RE.exec(raw);
+    if (!m) break;
+    const text = m[0];
+    const cls = m[1] ? 'ws' : m[2] ? 'ident' : 'punct';
+    tokens.push({ start: offset, end: offset + text.length, cls, text });
+    offset += text.length;
   }
-  return i;
+  return offset;
 }
 
-function skipStringLiteral(src, i) {
-  if (src.startsWith('"""', i)) {
-    i += 3;
-    while (i < src.length) {
-      if (src[i] === '\\' && i + 1 < src.length) {
-        i += 2;
-      } else if (src.startsWith('"""', i)) {
-        return i + 3;
-      } else {
-        i += 1;
-      }
+/**
+ * Tokenizes Zed source using the canonical `highlight.js` tokenizer so comments
+ * (`//`, `//>`, nested block comments) and strings (`"..."`, `"""..."""`) are
+ * never misread as bindings or statement delimiters.
+ */
+function tokenizeSource(src) {
+  const html = highlightZed(src);
+  const tokens = [];
+  let htmlPos = 0;
+  let offset = 0;
+  HIGHLIGHT_SPAN_RE.lastIndex = 0;
+
+  while (true) {
+    const m = HIGHLIGHT_SPAN_RE.exec(html);
+    if (!m) break;
+    if (m.index > htmlPos) {
+      const plain = unescapeHighlightHtml(html.slice(htmlPos, m.index));
+      offset = pushPlainSubtokens(tokens, plain, offset);
     }
-    return i;
+    const cls = m[1];
+    const text = unescapeHighlightHtml(m[2]);
+    tokens.push({ start: offset, end: offset + text.length, cls, text });
+    offset += text.length;
+    htmlPos = m.index + m[0].length;
   }
-  i += 1;
-  while (i < src.length) {
-    if (src[i] === '\\' && i + 1 < src.length) {
-      i += 2;
-    } else if (src[i] === '"') {
-      return i + 1;
-    } else {
-      i += 1;
-    }
+
+  if (htmlPos < html.length) {
+    const plain = unescapeHighlightHtml(html.slice(htmlPos));
+    pushPlainSubtokens(tokens, plain, offset);
   }
-  return i;
+  return tokens;
 }
 
-function skipTrivia(src, i) {
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
-      i += 1;
-    } else if (ch === '/' && src[i + 1] === '/') {
-      i = skipLineComment(src, i + 2);
-    } else if (ch === '/' && src[i + 1] === '*') {
-      i = skipBlockComment(src, i);
-    } else {
-      break;
-    }
+function isTriviaToken(tok) {
+  return tok.cls === 'ws' || tok.cls === 'comment' || tok.cls === 'watch';
+}
+
+function nextNonTriviaIndex(tokens, startIdx) {
+  let idx = startIdx;
+  while (idx < tokens.length && isTriviaToken(tokens[idx])) {
+    idx += 1;
   }
-  return i;
+  return idx;
 }
 
 function findBindingSpan(code, varName) {
   const src = String(code ?? '');
   if (!varName) return null;
-  let i = 0;
-  let prevCanDot = false;
-  let prevWasDot = false;
-  let prevIdent = '';
+
+  const tokens = tokenizeSource(src);
   const braceStack = [];
   let nestedFallback = null;
+  let prevNonTrivia = null;
 
-  while (i < src.length) {
-    i = skipTrivia(src, i);
-    if (i >= src.length) break;
-    const ch = src[i];
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx];
+    if (isTriviaToken(tok)) continue;
 
-    if (ch === '"') {
-      i = skipStringLiteral(src, i);
-      prevCanDot = true;
-      prevWasDot = false;
-      prevIdent = '';
+    if (tok.cls === 'punct' && tok.text === '{') {
+      braceStack.push(prevNonTrivia && prevNonTrivia.cls === 'kw' && prevNonTrivia.text === 'with' ? 'with' : 'block');
+      prevNonTrivia = tok;
       continue;
     }
 
-    if (ch === '{') {
-      braceStack.push(prevIdent === 'with' ? 'with' : 'block');
-      prevCanDot = false;
-      prevWasDot = false;
-      prevIdent = '';
-      i += 1;
-      continue;
-    }
-
-    if (ch === '}') {
+    if (tok.cls === 'punct' && tok.text === '}') {
       if (braceStack.length > 0) braceStack.pop();
-      prevCanDot = true;
-      prevWasDot = false;
-      prevIdent = '';
-      i += 1;
+      prevNonTrivia = tok;
       continue;
     }
 
-    if ((ch === '#' || ch === '@') && i + 1 < src.length && isIdentStart(src[i + 1])) {
-      i += 2;
-      while (i < src.length && isIdentCont(src[i])) i += 1;
-      prevCanDot = true;
-      prevWasDot = false;
-      prevIdent = '';
-      continue;
+    let candidateName = null;
+    if (tok.cls === 'dotfield') {
+      // Reject immediate postfix access like `arr[0].n` or `{ a = 1 }.n` or `"s".n`.
+      const prevCh = tok.start > 0 ? src[tok.start - 1] : '';
+      if (prevCh !== ']' && prevCh !== '}' && prevCh !== '"') {
+        candidateName = tok.text.slice(1);
+      }
+    } else if (
+      tok.cls === 'ident' ||
+      tok.cls === 'kw' ||
+      tok.cls === 'type' ||
+      tok.cls === 'builtin'
+    ) {
+      const isMemberAccess = prevNonTrivia !== null && prevNonTrivia.cls === 'punct' && prevNonTrivia.text === '.';
+      if (!isMemberAccess) {
+        candidateName = tok.text;
+      }
     }
 
-    let identStart = -1;
-    let identEnd = -1;
-    let isMemberAccess = false;
-    if (ch === '.' && !prevCanDot && i + 1 < src.length && isIdentStart(src[i + 1])) {
-      identStart = i + 1;
-      identEnd = identStart + 1;
-      while (identEnd < src.length && isIdentCont(src[identEnd])) identEnd += 1;
-      if (identEnd < src.length && src[identEnd] === "'") identEnd += 1;
-    } else if (isIdentStart(ch)) {
-      identStart = i;
-      identEnd = i + 1;
-      while (identEnd < src.length && isIdentCont(src[identEnd])) identEnd += 1;
-      if (identEnd < src.length && src[identEnd] === "'") identEnd += 1;
-      isMemberAccess = prevWasDot;
-    }
-
-    if (identStart !== -1) {
-      const ident = src.slice(identStart, identEnd);
-      if (!isMemberAccess && ident === varName) {
-        const eqPos = skipTrivia(src, identEnd);
-        if (src[eqPos] === '=' && src[eqPos + 1] !== '=' && src[eqPos + 1] !== '>') {
-          const valStart = skipTrivia(src, eqPos + 1);
-          let j = valStart;
+    if (candidateName === varName) {
+      const eqIdx = nextNonTriviaIndex(tokens, idx + 1);
+      const eqTok = eqIdx < tokens.length ? tokens[eqIdx] : null;
+      if (eqTok && eqTok.cls === 'op' && eqTok.text === '=' && src[eqTok.end] !== '>') {
+        const valIdx = nextNonTriviaIndex(tokens, eqIdx + 1);
+        if (valIdx < tokens.length) {
+          const valStart = tokens[valIdx].start;
           let depth = 0;
           let semiIdx = -1;
           let lastNonTriviaEnd = valStart;
-          while (j < src.length) {
-            const c = src[j];
-            if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-              j += 1;
-            } else if (c === '"') {
-              j = skipStringLiteral(src, j);
-              lastNonTriviaEnd = j;
-            } else if (c === '/' && src[j + 1] === '/') {
-              j = skipLineComment(src, j + 2);
-            } else if (c === '/' && src[j + 1] === '*') {
-              j = skipBlockComment(src, j);
-            } else if (c === '(' || c === '[' || c === '{') {
-              depth += 1;
-              j += 1;
-              lastNonTriviaEnd = j;
-            } else if (c === ')' || c === ']' || c === '}') {
-              if (depth > 0) depth -= 1;
-              j += 1;
-              lastNonTriviaEnd = j;
-            } else if (c === ';' && depth === 0) {
-              semiIdx = j;
-              break;
-            } else {
-              j += 1;
-              lastNonTriviaEnd = j;
+
+          for (let j = valIdx; j < tokens.length; j += 1) {
+            const cur = tokens[j];
+            if (isTriviaToken(cur)) continue;
+            if (cur.cls === 'punct') {
+              if (cur.text === '(' || cur.text === '[' || cur.text === '{') {
+                depth += 1;
+                lastNonTriviaEnd = cur.end;
+                continue;
+              }
+              if (cur.text === ')' || cur.text === ']' || cur.text === '}') {
+                if (depth > 0) depth -= 1;
+                lastNonTriviaEnd = cur.end;
+                continue;
+              }
+              if (cur.text === ';' && depth === 0) {
+                semiIdx = cur.start;
+                break;
+              }
             }
+            lastNonTriviaEnd = cur.end;
           }
+
           if (semiIdx !== -1) {
             const valEnd = lastNonTriviaEnd;
             const span = { valStart, valEnd, semiIdx, value: src.slice(valStart, valEnd) };
@@ -220,26 +195,9 @@ function findBindingSpan(code, varName) {
           }
         }
       }
-      i = identEnd;
-      prevCanDot = true;
-      prevWasDot = false;
-      prevIdent = isMemberAccess || ch === '.' ? '' : ident;
-      continue;
     }
 
-    if (ch >= '0' && ch <= '9') {
-      i += 1;
-      while (i < src.length && isIdentCont(src[i])) i += 1;
-      prevCanDot = true;
-      prevWasDot = false;
-      prevIdent = '';
-      continue;
-    }
-
-    prevWasDot = ch === '.';
-    prevCanDot = ch === ')' || ch === ']' || ch === '}';
-    prevIdent = '';
-    i += 1;
+    prevNonTrivia = tok;
   }
 
   return nestedFallback;

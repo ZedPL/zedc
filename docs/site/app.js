@@ -1291,14 +1291,22 @@ export async function init({ forceRebind = false } = {}) {
   if (savedTheme) applyTheme(savedTheme);
   updateRunnerBadge();
   attachGlobalHandlers(forceRebind);
-  initLandingShowcase(getPlayground);
+  try {
+    initLandingShowcase(getPlayground);
+  } catch (showcaseErr) {
+    console.warn(`[Zed Docs] Landing showcase init failed: ${String(showcaseErr?.message || showcaseErr)}`);
+  }
   try {
     const resp = await fetch('toc.json');
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} loading toc.json`);
     }
-    state.toc = await resp.json();
-    state.flatTopics = buildFlatTopics(state.toc);
+    const toc = await resp.json();
+    if (!toc || typeof toc !== 'object' || !Array.isArray(toc.tiers)) {
+      throw new Error('Invalid toc.json payload');
+    }
+    state.toc = toc;
+    state.flatTopics = buildFlatTopics(toc);
   } catch (err) {
     console.warn(`[Zed Docs] Failed to load curriculum: ${String(err?.message || err)}`);
     const view = document.getElementById('topic-view');

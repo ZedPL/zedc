@@ -66,6 +66,11 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
         const snapped = snapNumericLiteral(input.value, ctrl);
         onControlChange?.(ctrl.name, snapped, ctrl);
       });
+      input.addEventListener('change', () => {
+        const snapped = snapNumericLiteral(input.value, ctrl);
+        input.value = snapped;
+        onControlChange?.(ctrl.name, snapped, ctrl);
+      });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
         if (cur !== null && Number.isFinite(parseZedNumericLiteral(cur)) && document.activeElement !== input) {
@@ -406,11 +411,27 @@ export function extractSparklineNumbers(surface, entry = null) {
   const isIdentCont = (c) => isIdentStart(c) || (c >= '0' && c <= '9');
   const isDigit = (c) => c >= '0' && c <= '9';
   const numRe = /^[+-]?\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?/;
+  const zedNumSuffixRe =
+    /^(?:f8e4m3fnuz|f8e5m2fnuz|f8e4m3fn|f8e4m3|f8e5m2|f8e8m0|e8m0|f6e2m3|f6e3m2|f4e2m1|f128|tf32|bf16|f16|f32|f64|bf8|[iu](?:12[0-8]|1[01][0-9]|[1-9][0-9]?)|r)$/;
 
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
     if (ch === '"') {
+      if (text.startsWith('"""', i)) {
+        i += 3;
+        while (i < text.length) {
+          if (text[i] === '\\' && i + 1 < text.length) {
+            i += 2;
+          } else if (text.startsWith('"""', i)) {
+            i += 3;
+            break;
+          } else {
+            i += 1;
+          }
+        }
+        continue;
+      }
       i += 1;
       while (i < text.length) {
         if (text[i] === '\\' && i + 1 < text.length) {
@@ -437,11 +458,16 @@ export function extractSparklineNumbers(surface, entry = null) {
     if (isDigit(ch) || ((ch === '-' || ch === '+') && i + 1 < text.length && isDigit(text[i + 1]))) {
       const m = numRe.exec(text.slice(i));
       if (m) {
-        const end = i + m[0].length;
+        let end = i + m[0].length;
         if (end < text.length && isIdentStart(text[end])) {
-          i = end + 1;
-          while (i < text.length && isIdentCont(text[i])) i += 1;
-          continue;
+          let suffixEnd = end + 1;
+          while (suffixEnd < text.length && isIdentCont(text[suffixEnd])) suffixEnd += 1;
+          const suffix = text.slice(end, suffixEnd);
+          if (!zedNumSuffixRe.test(suffix)) {
+            i = suffixEnd;
+            continue;
+          }
+          end = suffixEnd;
         }
         const n = Number(m[0].replaceAll('_', ''));
         if (Number.isFinite(n)) nums.push(n);
