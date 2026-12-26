@@ -1,0 +1,476 @@
+//! Live `ZED_PROFILE_COMPILE=1|true|json` instrumentation & stderr reporting bridge (`PortCaps = []`) for
+//! `stage1_driver.compiler` and `stage1_driver.s1_incr_cache`.
+//!
+//! Zero overhead when `ZED_PROFILE_COMPILE` is unset/disabled: reads `ZED_PROFILE_COMPILE` once per workspace
+//! compile and runs the uninstrumented fast path with zero clock or hotspot allocations. When enabled,
+//! measures monotonic nanosecond wall times via `rt_shim.c`'s `s1_clock_now` across `parse_load`,
+//! `static_check`, `ir_lower`, `ir_opt`, `cache_lookup`, `x64_codegen`, and `elf_emit` plus per-function
+//! `(name, ir_ops, blocks, code_bytes, codegen_ns, cache_hit)` hotspots (top-20), and writes the rendered
+//! table or RFC-8259 JSON report to stderr via `s1_stderr_write`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IrFunc};
+import lower.{UnitImage};
+import stage1_driver.check_infer_v4_ext.{v4_optimize_workspace};
+import stage1_driver.compiler_static_gate.{run_workspace_static_checks};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool};
+import stage1_driver.s1_compile_profile as cp;
+import stage1_driver.s1_compile_profile.{CompileProfile, FnHotspot};
+import stage1_driver.s1_incr_cache as ic;
+import stage1_driver.s1_incr_cache.{CachedUnitsOut, IncrCacheStats};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.s1_par_codegen.{CompileFnOut, par_plan_ir_funcs};
+import stage1_driver.s1_par_codegen_worker.{LptShardPlan};
+import stage1_driver.types.{CompileErr, FnSig, err_backend};
+
+/// Monotonic nanosecond clock provided by `rt_shim.c` (`CLOCK_MONOTONIC` / QPC / WASI).
+@foreign("c", "s1_clock_now")
+prof_clock_now_c: () -> i64 | #lost;
+
+/// Writes a Zed `Utf8String` directly to OS `stderr` (`fd = 2`) via `rt_shim.c` (`s1_stderr_write`).
+@foreign("c", "s1_stderr_write")
+prof_stderr_write_c: (s: Utf8String) -> i64 | #lost;
+
+/// Default maximum number of slowest functions rendered in live compile profiles.
+local PROFILE_TOP_K = 20;
+
+/// Lowered workspace bundle passed cleanly through single-word tagged union callbacks.
+struct LoweredWs { fns: [FnSig], irs: [IrFunc], exts: ExtPool, rd: RodataPool }
+
+/// Result type alias for workspace lowering callbacks.
+type LowerWsRes = LoweredWs | CompileErr;
+
+/// Result type alias for ELF64 object emission callbacks.
+type EmitElfRes = [int[0..=255]] | CompileErr;
+
+/// Captured x64 optimization, cache-lookup, codegen timings, and per-function hotspot records.
+struct X64ProfileCapture {
+    opt_ns: int,
+    opt_items: int,
+    cache_lookup_ns: int,
+    cache_items: int,
+    codegen_ns: int,
+    codegen_items: int,
+    hotspots: [FnHotspot],
+}
+
+/// Front-end phase timestamps and item counts captured before x64 optimization and codegen.
+local struct FrontTimings { t0: int, parse_ns: int, parse_n: int, check_ns: int, check_n: int, lower_ns: int }
+
+/// Mutable shard execution state for timed LPT miss compilation.
+local struct TimedShardState {
+    done: Map(int, UnitImage),
+    fn_ns: [int],
+    e_idx: int,
+    e_val: CompileErr | #none,
+}
+
+/// Reads the live `ZED_PROFILE_COMPILE` environment variable (`""` when unset).
+profile_live_env() -> Utf8String = cio.cache_getenv("ZED_PROFILE_COMPILE");
+
+/// Returns `true` iff `ZED_PROFILE_COMPILE` value [env_val] enables live profiling.
+profile_live_enabled(env_val: Utf8String) -> bool = cp.profile_env_enabled(env_val);
+
+/// Returns monotonic nanosecond timestamp from `s1_clock_now` (`0` if unavailable).
+profile_clock_now_ns() -> int = prof_clock_now_c() else #lost -> @sentinel 0;
+
+/// Returns non-negative elapsed nanoseconds `max(0, t1 - t0)`.
+profile_elapsed_ns(t0: int, t1: int) -> int = if t1 > t0 then t1 - t0 else 0;
+
+/// Writes non-empty [text] directly to OS `stderr` via `s1_stderr_write`.
+profile_write_stderr(text: Utf8String) -> () {
+    if text != "" {
+        _ = prof_stderr_write_c(text) else #lost -> @sentinel 0;
+    };
+    ()
+}
+
+/// Returns the canonical top-K hotspot count (`20`) used by live `ZED_PROFILE_COMPILE` output.
+profile_live_top_k() -> int = PROFILE_TOP_K;
+
+/// Constructs one per-function [FnHotspot] record from [sig], [irf], [unit], [cg_ns], and [hit].
+local make_fn_hotspot(sig: FnSig, irf: IrFunc, u: UnitImage, cg_ns: int, hit: bool) -> FnHotspot = FnHotspot(
+    name: sig.export_name,
+    ir_ops: irf.ops.len,
+    blocks: irf.num_blocks,
+    code_bytes: u.code.len,
+    opt_ns: 0,
+    codegen_ns: if cg_ns < 0 then 0 else cg_ns,
+    cache_hit: hit,
+);
+
+/// Builds `[FnHotspot]` records for a 100% warm workspace cache fast-hit (`codegen_ns == 0`).
+local ws_hit_hotspots(fns: [FnSig], irs: [IrFunc], units: [UnitImage]) -> [FnHotspot] = loop i {
+    initial .out: [FnHotspot] = [];
+    while i < units.len && i < fns.len && i < irs.len;
+    out' = out.push(make_fn_hotspot(fns[i], irs[i], units[i], 0, true));
+}.out;
+
+/// Builds `[FnHotspot]` records for optimized functions after timed per-function miss codegen.
+local opt_hotspots(
+    fns: [FnSig],
+    opt: [IrFunc],
+    units: [UnitImage],
+    cached: [UnitImage | #miss],
+    fn_ns: [int],
+) -> [FnHotspot] = loop i {
+    initial .out: [FnHotspot] = [];
+    while i < units.len && i < fns.len && i < opt.len && i < cached.len;
+    out' = out.push(make_fn_hotspot(fns[i], opt[i], units[i], gi(fn_ns, i, 0), !(cached[i] is #miss)));
+}.out;
+
+/// Runs full stage1 IR optimization (`optimize_workspace_full` followed by `v4_optimize_workspace`).
+local opt_workspace_o3(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] = v4_optimize_workspace(
+    fns,
+    optimize_workspace_full(fns, irs, exts),
+    exts,
+);
+
+/// Executes one LPT shard `[lo..hi)` of missed functions while timing each function with `s1_clock_now`.
+local run_timed_miss_shard(
+    irs: [IrFunc],
+    m_orig: [int],
+    plan: LptShardPlan,
+    lo: int,
+    hi: int,
+    st0: TimedShardState,
+    compile_fn: (IrFunc, int) -> CompileFnOut,
+) -> TimedShardState {
+    st = loop k {
+        initial .done = st0.done;
+        initial .fn_ns = st0.fn_ns;
+        initial .e_idx = st0.e_idx;
+        initial .e_val = st0.e_val;
+        while k < hi - lo;
+        oidx = gi(m_orig, gi(plan.shard_indices, lo + k, -1), -1);
+        match irs[oidx] {
+            #outOfBounds -> if e_idx < 0 || oidx < e_idx {
+                (e_idx', e_val') = (oidx, err_backend("profiled shard function index out of bounds"));
+            },
+            irf -> {
+                t0 = profile_clock_now_ns();
+                res = compile_fn(irf, oidx);
+                t1 = profile_clock_now_ns();
+                match res {
+                    #err(e) -> if e_idx < 0 || oidx < e_idx {
+                        (e_idx', e_val') = (oidx, #err(e));
+                    },
+                    unit -> {
+                        done*.set(oidx, unit);
+                        fn_ns' = si(fn_ns, oidx, profile_elapsed_ns(t0, t1));
+                    },
+                };
+            },
+        };
+    };
+    TimedShardState(done: st.done, fn_ns: st.fn_ns, e_idx: st.e_idx, e_val: st.e_val)
+}
+
+/// Reassembles hits from [cached] and freshly compiled misses from [done] in exact `0..<cached.len` order.
+local reassemble_timed_units(cached: [UnitImage | #miss], done: Map(int, UnitImage)) -> [UnitImage]
+    | CompileErr {
+    st = loop i {
+        initial .out: [UnitImage] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < cached.len && err is #none;
+        (out', err') = match cached[i] {
+            #miss -> match done.get(i) {
+                #notFound -> (out, err_backend("missing compiled function unit in profiled reassembly")),
+                u -> (out.push(u), err),
+            },
+            #outOfBounds -> (out, err_backend("cache slot out of bounds in profiled reassembly")),
+            u -> (out.push(u), err),
+        };
+    };
+    match st.err { #none -> st.out, e -> e }
+}
+
+/// Compiles only `#miss` slots in [cached] across LPT shards while recording exact per-function `codegen_ns`.
+local compile_missed_units_timed(
+    irs: [IrFunc],
+    cached: [UnitImage | #miss],
+    jobs: int,
+    compile_fn: (IrFunc, int) -> CompileFnOut,
+) -> ([UnitImage], [int], int) | CompileErr {
+    misses = loop i {
+        initial .m_irs: [IrFunc] = [];
+        initial .m_orig: [int] = [];
+        while i < cached.len && i < irs.len;
+        if cached[i] is #miss {
+            (m_irs', m_orig') = (m_irs.push(irs[i]), m_orig.push(i));
+        };
+    };
+    if misses.m_irs.len == 0 {
+        match reassemble_timed_units(cached, Map()) {
+            #err(e) -> #err(e),
+            us -> (us, fill_ints(irs.len, 0), 0),
+        }
+    } else {
+        plan = par_plan_ir_funcs(misses.m_irs, jobs);
+        fin = loop w {
+            initial .cur = TimedShardState(
+                done: Map(),
+                fn_ns: fill_ints(irs.len, 0),
+                e_idx: -1,
+                e_val: #none,
+            );
+            while w < plan.jobs;
+            lo = gi(plan.shard_offs, w, 0);
+            hi = gi(plan.shard_offs, w + 1, lo);
+            cur' = run_timed_miss_shard(irs, misses.m_orig, plan, lo, hi, cur, compile_fn);
+        }.cur;
+        match fin.e_val {
+            #err(e) -> #err(e),
+            #none -> match reassemble_timed_units(cached, fin.done) {
+                #err(e) -> #err(e),
+                us -> (us, fin.fn_ns, misses.m_orig.len),
+            },
+        }
+    }
+}
+
+/// Compiles optimized functions [opt] with `.zfc` caching, LPT sharding, and per-function timing telemetry.
+local compile_opt_units_profiled(
+    fns: [FnSig],
+    opt: [IrFunc],
+    exts: ExtPool,
+    root: Utf8String,
+    ws_key: Utf8String,
+    use_cache: bool,
+    jobs: int,
+    opt_ns: int,
+) -> (CachedUnitsOut, X64ProfileCapture) | CompileErr {
+    t_lu0 = profile_clock_now_ns();
+    scan_res = ic.cache_scan_opt_entries(fns, opt, exts, root, use_cache);
+    lu_ns = if use_cache then profile_elapsed_ns(t_lu0, profile_clock_now_ns()) else 0;
+    match scan_res {
+        #err(e) -> #err(e),
+        scan -> {
+            keys = scan.keys;
+            t_cg0 = profile_clock_now_ns();
+            cg_res = compile_missed_units_timed(
+                opt,
+                scan.cached,
+                jobs,
+                (irf: IrFunc, idx: int) -> ic.cache_compile_and_store_one(
+                    fns,
+                    irf,
+                    idx,
+                    exts,
+                    root,
+                    keys,
+                    use_cache,
+                ),
+            );
+            cg_ns = profile_elapsed_ns(t_cg0, profile_clock_now_ns());
+            match cg_res {
+                #err(e) -> #err(e),
+                (units, fn_ns, compiled_n) -> (
+                    ic.cache_finish_units_out(scan, units, root, ws_key, use_cache),
+                    X64ProfileCapture(
+                        opt_ns:,
+                        opt_items: opt.len,
+                        cache_lookup_ns: lu_ns,
+                        cache_items: if use_cache then opt.len else 0,
+                        codegen_ns: cg_ns,
+                        codegen_items: compiled_n,
+                        hotspots: opt_hotspots(fns, opt, units, scan.cached, fn_ns),
+                    ),
+                ),
+            }
+        },
+    }
+}
+
+/// Optimizes and compiles [irs] with live cache + timing telemetry across all x64 sub-phases.
+local compile_x64_units_profiled(fns: [FnSig], irs: [IrFunc], exts: ExtPool, no_cache: bool, jobs: int) -> (
+    CachedUnitsOut,
+    X64ProfileCapture,
+)
+    | CompileErr {
+    root = if no_cache || cio.cache_env_disabled() then "" else cio.cache_resolve_root();
+    use_cache = root != "";
+    t_ws0 = if use_cache then profile_clock_now_ns() else 0;
+    ws_key = if use_cache then ic.cache_ws_preopt_key(fns, irs, exts) else "";
+    ws_hit = if use_cache then ic.cache_try_ws_fast_hit(root, ws_key, fns, irs.len) else #miss;
+    t_ws1 = if use_cache then profile_clock_now_ns() else 0;
+    match ws_hit {
+        #miss -> {
+            t_opt0 = profile_clock_now_ns();
+            opt = opt_workspace_o3(fns, irs, exts);
+            opt_ns = profile_elapsed_ns(t_opt0, profile_clock_now_ns());
+            compile_opt_units_profiled(fns, opt, exts, root, ws_key, use_cache, jobs, opt_ns)
+        },
+        fast -> (
+            fast,
+            X64ProfileCapture(
+                opt_ns: 0,
+                opt_items: 0,
+                cache_lookup_ns: profile_elapsed_ns(t_ws0, t_ws1),
+                cache_items: irs.len,
+                codegen_ns: 0,
+                codegen_items: 0,
+                hotspots: ws_hit_hotspots(fns, irs, fast.units),
+            ),
+        ),
+    }
+}
+
+/// Assembles a complete [CompileProfile] from [ft], [lower_n], [x64], [elf_ns], [elf_n], and [total_ns].
+local build_workspace_profile(
+    ft: FrontTimings,
+    lower_n: int,
+    x64: X64ProfileCapture,
+    elf_ns: int,
+    elf_n: int,
+    total_ns: int,
+) -> CompileProfile {
+    p1 = cp.profile_record_phase(cp.compile_profile_new(), "parse_load", ft.parse_ns, ft.parse_n);
+    p2 = cp.profile_record_phase(p1, "static_check", ft.check_ns, ft.check_n);
+    p3 = cp.profile_record_phase(p2, "ir_lower", ft.lower_ns, lower_n);
+    p4 = cp.profile_record_phase(p3, "ir_opt", x64.opt_ns, x64.opt_items);
+    p5 = cp.profile_record_phase(p4, "cache_lookup", x64.cache_lookup_ns, x64.cache_items);
+    p6 = cp.profile_record_phase(p5, "x64_codegen", x64.codegen_ns, x64.codegen_items);
+    p7 = cp.profile_record_phase(p6, "elf_emit", elf_ns, elf_n);
+    p8 = loop i {
+        initial .acc = p7;
+        while i < x64.hotspots.len;
+        acc' = cp.profile_record_fn(acc, x64.hotspots[i]);
+    }.acc;
+    cp.profile_set_total_ns(p8, if total_ns >= p8.elapsed_ns then total_ns else p8.elapsed_ns)
+}
+
+/// Renders [p] for `ZED_PROFILE_COMPILE` value [env_val] (top-20 functions) and prints it to OS `stderr`.
+profile_emit_live_stderr(p: CompileProfile, env_val: Utf8String) -> Utf8String {
+    rendered = cp.render_profile_for_env(p, env_val, PROFILE_TOP_K);
+    if rendered != "" {
+        out = if cp.profile_env_is_json(env_val) then rendered ++ "\n" else rendered;
+        _ = profile_write_stderr(out);
+    };
+    rendered
+}
+
+/// Completes x64 codegen, ELF64 emission, and [CompileProfile] assembly after lowering [lw].
+local finish_profiled_after_lower(
+    lw: LoweredWs,
+    no_cache: bool,
+    jobs: int,
+    emit_fn: (CachedUnitsOut, ExtPool, RodataPool) -> EmitElfRes,
+    ft: FrontTimings,
+) -> ([int[0..=255]], IncrCacheStats, CompileProfile) | CompileErr = match compile_x64_units_profiled(
+    lw.fns,
+    lw.irs,
+    lw.exts,
+    no_cache,
+    jobs,
+) {
+    #err(e) -> #err(e),
+    (out, x64p) -> {
+        t4 = profile_clock_now_ns();
+        match emit_fn(out, lw.exts, lw.rd) {
+            #err(e) -> #err(e),
+            elf -> {
+                t5 = profile_clock_now_ns();
+                prof = build_workspace_profile(
+                    ft,
+                    lw.irs.len,
+                    x64p,
+                    profile_elapsed_ns(t4, t5),
+                    elf.len,
+                    profile_elapsed_ns(ft.t0, t5),
+                );
+                (elf, out.stats, prof)
+            },
+        }
+    },
+};
+
+/// Compiles workspace [sources] from [entry_name] to x86-64 ELF64 `.o` while capturing a live
+/// [CompileProfile] across all compilation phases and per-function hotspots.
+compile_workspace_elf64_profiled(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    no_cache: bool,
+    jobs: int,
+    lower_fn: WorkspaceEnv -> LowerWsRes,
+    emit_fn: (CachedUnitsOut, ExtPool, RodataPool) -> EmitElfRes,
+) -> ([int[0..=255]], IncrCacheStats, CompileProfile) | CompileErr {
+    t0 = profile_clock_now_ns();
+    match build_workspace_env(sources, entry_name) {
+        #err(e) -> #err(e),
+        ws -> {
+            t1 = profile_clock_now_ns();
+            match run_workspace_static_checks(ws) {
+                #err(e) -> #err(e),
+                #ok -> {
+                    t2 = profile_clock_now_ns();
+                    match lower_fn(ws) {
+                        #err(e) -> #err(e),
+                        lw -> {
+                            ft = FrontTimings(
+                                t0:,
+                                parse_ns: profile_elapsed_ns(t0, t1),
+                                parse_n: ws.units.len,
+                                check_ns: profile_elapsed_ns(t1, t2),
+                                check_n: ws.fns.len,
+                                lower_ns: profile_elapsed_ns(t2, profile_clock_now_ns()),
+                            );
+                            finish_profiled_after_lower(lw, no_cache, jobs, emit_fn, ft)
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Runs x86-64 workspace compilation with ZERO profiling overhead when `ZED_PROFILE_COMPILE` is disabled, or
+/// live monotonic phase + top-20 function stderr reporting when `ZED_PROFILE_COMPILE=1|true|json`.
+compile_workspace_elf64_with_live_profile(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    no_cache: bool,
+    lower_fn: WorkspaceEnv -> LowerWsRes,
+    emit_fn: (CachedUnitsOut, ExtPool, RodataPool) -> EmitElfRes,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr {
+    env_val = profile_live_env();
+    jobs = ic.cache_resolve_jobs();
+    if profile_live_enabled(env_val) {
+        match compile_workspace_elf64_profiled(sources, entry_name, no_cache, jobs, lower_fn, emit_fn) {
+            #err(e) -> #err(e),
+            (elf, stats, prof) -> {
+                _ = profile_emit_live_stderr(prof, env_val);
+                (elf, stats)
+            },
+        }
+    } else {
+        match build_workspace_env(sources, entry_name) {
+            #err(e) -> #err(e),
+            ws -> match run_workspace_static_checks(ws) {
+                #err(e) -> #err(e),
+                #ok -> match lower_fn(ws) {
+                    #err(e) -> #err(e),
+                    lw -> match ic.compile_x64_units_cached_jobs(
+                        lw.fns,
+                        lw.irs,
+                        lw.exts,
+                        no_cache,
+                        jobs,
+                        (f, r, e) -> opt_workspace_o3(f, r, e),
+                    ) {
+                        #err(e) -> #err(e),
+                        out -> match emit_fn(out, lw.exts, lw.rd) {
+                            #err(e) -> #err(e),
+                            elf -> (elf, out.stats),
+                        },
+                    },
+                },
+            },
+        }
+    }
+}

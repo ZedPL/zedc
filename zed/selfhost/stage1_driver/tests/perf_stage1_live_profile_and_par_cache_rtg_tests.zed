@@ -1,0 +1,457 @@
+//! Strict Red-Then-Green tests (`PortCaps = []`) verifying live pre-v21 wiring across
+//! `stage1_driver.compiler`, `stage1_driver.s1_incr_cache`, `stage1_driver.s1_par_codegen`, and
+//! `stage1_driver.s1_compile_profile_live`:
+//! 1. Fresh `v21-o3-pill-perceus-zfc1` cache commit tag invalidates pre-v21 keys and drives cold, warm
+//!    (`ws_fast_hit`), and 1-function incremental compiles via `compile_workspace_to_elf64_obj_with_stats`.
+//! 2. `s1_par_codegen` + `ZED_JOBS` produce 100% bit-for-bit identical ELF64 `.o` bytes for `jobs = 1` vs
+//!    `jobs = 4` (across both unprofiled fast path and profiled capture).
+//! 3. Live `ZED_PROFILE_COMPILE=1` / `ZED_PROFILE_COMPILE=json` capture populates all phases (`parse_load`,
+//!    `static_check`, `ir_lower`, `ir_opt`, `cache_lookup`, `x64_codegen`, `elf_emit`) and top-20
+//!    per-function hotspots, rendering valid human tables and RFC-8259 JSON with zero leaks under
+//!    `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+import span.types.{span_int_to_dec};
+import stage1_driver.compiler.{
+    compile_workspace_to_elf64_obj_profiled,
+    compile_workspace_to_elf64_obj_with_stats,
+};
+import stage1_driver.s1_compile_profile.{
+    CompileProfile,
+    render_profile_json,
+    render_profile_table,
+    top_k_hotspots,
+};
+import stage1_driver.s1_compile_profile_live.{profile_live_enabled, profile_live_env, profile_live_top_k};
+import stage1_driver.s1_incr_cache.{cache_commit_tag, cache_resolve_jobs};
+import stage1_driver.s1_incr_cache_io.{h120_init, h120_mix_str, h120_to_hex};
+import stage1_driver.s1_par_codegen.{par_effective_jobs};
+
+@foreign("c", "malloc")
+t_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+t_free: (p: i64) -> () | #lost;
+
+@foreign("c", "memset")
+t_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "setenv")
+t_setenv: (name: i64, val: i64, overwrite: i32) -> i32 | #lost;
+
+@foreign("c", "unsetenv")
+t_unsetenv: (name: i64) -> i32 | #lost;
+
+@foreign("c", "getpid")
+t_getpid: () -> i32 | #lost;
+
+local U8_MAX = 255;
+
+local MIN_ELF_LEN = 256;
+
+local WS_MOD_CNT = 2;
+
+local WS_FN_CNT = 10;
+
+local PHASE_CNT = 7;
+
+local TOP_K_20 = 20;
+
+local ASCII_SPACE = 32;
+
+local ASCII_QUOTE = 34;
+
+local ASCII_COMMA = 44;
+
+local ASCII_LBRACK = 91;
+
+local ASCII_BSLASH = 92;
+
+local ASCII_RBRACK = 93;
+
+local ASCII_LBRACE = 123;
+
+local ASCII_RBRACE = 125;
+
+/// Allocates a NUL-terminated C string copy of [s] for test `setenv`/`unsetenv`.
+local alloc_tstr(s: Utf8String) -> i64 {
+    n = s.byte_len;
+    p = t_malloc(n + 1) else #lost -> @sentinel 0;
+    if p <= 0 { 0 } else {
+        _ = loop i {
+            initial .u = 0;
+            while i < n;
+            b: i32 = if s.byte_at(i) <= U8_MAX then s.byte_at(i) else 0;
+            _ = t_memset(p + i, b, 1) else #lost -> @sentinel 0;
+            u' = u + 1;
+        };
+        _ = t_memset(p + n, 0, 1) else #lost -> @sentinel 0;
+        p
+    }
+}
+
+/// Sets process environment variable [k] to [v].
+local set_env(k: Utf8String, v: Utf8String) -> bool {
+    kp = alloc_tstr(k);
+    vp = alloc_tstr(v);
+    rc = if kp != 0 && vp != 0 then (t_setenv(kp, vp, 1) else #lost -> @sentinel -1) else -1;
+    if vp != 0 {
+        _ = t_free(vp) else #lost -> @sentinel (());
+    };
+    if kp != 0 {
+        _ = t_free(kp) else #lost -> @sentinel (());
+    };
+    rc == 0
+}
+
+/// Unsets process environment variable [k].
+local unset_env(k: Utf8String) -> () {
+    kp = alloc_tstr(k);
+    if kp != 0 {
+        _ = t_unsetenv(kp) else #lost -> @sentinel -1;
+        _ = t_free(kp) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+/// Returns `true` iff two `[int[0..=255]]` buffers are 100% bit-for-bit identical.
+local bytes_eq(a: [int[0..=255]], b: [int[0..=255]]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        if a[i] != b[i] {
+            ok' = false;
+        };
+    }.ok;
+
+/// Returns `true` iff [elf] begins with the 4-byte ELF magic header `0x7F 'E' 'L' 'F'`.
+local has_elf_magic(elf: [int[0..=255]]) -> bool = elf.len > MIN_ELF_LEN
+    && elf[0] == 127
+    && elf[1] == 69
+    && elf[2] == 76
+    && elf[3] == 70;
+
+/// Builds a 2-module, 10-function (8 user + 2 `PortCaps` const getters) pure Zed workspace with `f3`
+/// parameterized by [f3_add].
+local build_ws(f3_add: int) -> Map(Utf8String, Utf8String) {
+    math_src = "PortCaps = [];\n"
+        ++ "f0(x: int) -> int = x * 3 + 7;\n"
+        ++ "f1(x: int) -> int = (x + 11) * 5;\n"
+        ++ "f2(x: int) -> int = bitXor(x * 7 + 13, 29);\n"
+        ++ "f3(x: int) -> int = x * 9 + "
+        ++ span_int_to_dec(f3_add)
+        ++ ";\n"
+        ++ "f4(x: int) -> int = f0(x) + f1(x) + f2(x);\n";
+    entry_src = "PortCaps = [];\n"
+        ++ "import math_ops.{f0, f1, f2, f4};\n"
+        ++ "combine(a: int, b: int) -> int = f0(a) + f1(b) + f2(a + b);\n"
+        ++ "scale(x: int) -> int = f0(x) * 2 + f4(x);\n"
+        ++ "main() -> int = combine(5, 9) + scale(4);\n";
+    Map().set("math_ops", math_src).set("entry", entry_src)
+}
+
+/// Validates structural RFC-8259 JSON object syntax: balanced braces/brackets, clean strings, no trailing
+/// commas.
+local is_valid_json_obj(s: Utf8String) -> bool {
+    n = s.byte_len;
+    if n < 2 || s.byte_at(0) != ASCII_LBRACE || s.byte_at(n - 1) != ASCII_RBRACE { false } else {
+        st = loop {
+            initial i = 0;
+            initial .in_str = false;
+            initial .braces = 0;
+            initial .bracks = 0;
+            initial .prev_comma = false;
+            initial .ok = true;
+            while i < n && ok;
+            b = s.byte_at(i);
+            if in_str {
+                if b < ASCII_SPACE {
+                    ok' = false;
+                } else if b == ASCII_BSLASH {
+                    if i + 1 >= n {
+                        ok' = false;
+                    } else {
+                        i' = i + 2;
+                    };
+                } else if b == ASCII_QUOTE {
+                    in_str' = false;
+                    i' = i + 1;
+                } else {
+                    i' = i + 1;
+                };
+            } else {
+                if b == ASCII_QUOTE {
+                    (in_str', prev_comma') = (true, false);
+                } else if b == ASCII_LBRACE {
+                    (braces', prev_comma') = (braces + 1, false);
+                } else if b == ASCII_RBRACE {
+                    if prev_comma || braces <= 0 {
+                        ok' = false;
+                    } else {
+                        braces' = braces - 1;
+                    };
+                } else if b == ASCII_LBRACK {
+                    (bracks', prev_comma') = (bracks + 1, false);
+                } else if b == ASCII_RBRACK {
+                    if prev_comma || bracks <= 0 {
+                        ok' = false;
+                    } else {
+                        bracks' = bracks - 1;
+                    };
+                } else if b == ASCII_COMMA {
+                    if prev_comma {
+                        ok' = false;
+                    } else {
+                        prev_comma' = true;
+                    };
+                } else if b > ASCII_SPACE {
+                    prev_comma' = false;
+                };
+                i' = i + 1;
+            };
+        };
+        st.ok && !st.in_str && st.braces == 0 && st.bracks == 0 && !st.prev_comma
+    }
+}
+
+/// Checks Test 1: fresh `v21` cache tag + cold, warm (`ws_fast_hit`), and 1-fn edit incremental cache parity.
+local test_v21_cache_cold_warm_incr(base_dir: Utf8String) -> int {
+    tag = cache_commit_tag();
+    tag_ok = tag == "v21-o3-pill-perceus-zfc1"
+        && h120_to_hex(h120_mix_str(h120_init(), tag))
+            != h120_to_hex(h120_mix_str(h120_init(), "77fe1539-stage1-x64-zfc1"));
+    ws1 = build_ws(17);
+    ws2 = build_ws(99);
+    _ = unset_env("ZED_NO_CACHE");
+    _ = unset_env("ZED_PROFILE_COMPILE");
+    _ = unset_env("ZED_JOBS");
+    if !tag_ok || !set_env("ZED_CACHE_DIR", base_dir) { 10 } else {
+        match compile_workspace_to_elf64_obj_with_stats(ws1, "entry", false) {
+            #err(_) -> 11,
+            (elf_cold, st_cold) -> {
+                cold_ok = has_elf_magic(elf_cold)
+                    && !st_cold.bypassed
+                    && !st_cold.ws_fast_hit
+                    && st_cold.hits == 0
+                    && st_cold.misses == WS_FN_CNT
+                    && st_cold.corrupt_recompiled == 0;
+                if !cold_ok { 12 } else {
+                    match compile_workspace_to_elf64_obj_with_stats(ws1, "entry", false) {
+                        #err(_) -> 13,
+                        (elf_warm, st_warm) -> {
+                            warm_ok = !st_warm.bypassed
+                                && st_warm.ws_fast_hit
+                                && st_warm.hits == WS_FN_CNT
+                                && st_warm.misses == 0
+                                && st_warm.corrupt_recompiled == 0
+                                && bytes_eq(elf_warm, elf_cold);
+                            if !warm_ok { 14 } else {
+                                match compile_workspace_to_elf64_obj_with_stats(ws2, "entry", false) {
+                                    #err(_) -> 15,
+                                    (elf_inc, st_inc) -> match compile_workspace_to_elf64_obj_with_stats(
+                                        ws2,
+                                        "entry",
+                                        true,
+                                    ) {
+                                        #err(_) -> 16,
+                                        (elf_fr, st_fr) -> if !st_inc.bypassed
+                                            && !st_inc.ws_fast_hit
+                                            && st_inc.hits == WS_FN_CNT - 1
+                                            && st_inc.misses == 1
+                                            && st_fr.bypassed
+                                            && bytes_eq(elf_inc, elf_fr)
+                                            && !bytes_eq(elf_inc, elf_cold) { 0 } else { 17 },
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Checks Test 2: `s1_par_codegen` + `ZED_JOBS` produce 100% bit-identical ELF bytes for `jobs = 1` vs `4`.
+local test_par_codegen_jobs_1_vs_4() -> int {
+    ws = build_ws(17);
+    _ = unset_env("ZED_PROFILE_COMPILE");
+    eff_ok = par_effective_jobs(WS_FN_CNT, 1) == 1 && par_effective_jobs(WS_FN_CNT, 4) == 4;
+    if !eff_ok || !set_env("ZED_JOBS", "1") || cache_resolve_jobs() != 1 { 20 } else {
+        match compile_workspace_to_elf64_obj_with_stats(ws, "entry", true) {
+            #err(_) -> 21,
+            (elf_j1, st_j1) -> if !set_env("ZED_JOBS", "4") || cache_resolve_jobs() != 4 { 22 } else {
+                match compile_workspace_to_elf64_obj_with_stats(ws, "entry", true) {
+                    #err(_) -> 23,
+                    (elf_j4, st_j4) -> match compile_workspace_to_elf64_obj_profiled(ws, "entry", true, 1) {
+                        #err(_) -> 24,
+                        (elf_p1, _, _) -> match compile_workspace_to_elf64_obj_profiled(
+                            ws,
+                            "entry",
+                            true,
+                            4,
+                        ) {
+                            #err(_) -> 25,
+                            (elf_p4, _, _) -> if has_elf_magic(elf_j1)
+                                && st_j1.bypassed
+                                && st_j4.bypassed
+                                && bytes_eq(elf_j1, elf_j4)
+                                && bytes_eq(elf_j1, elf_p1)
+                                && bytes_eq(elf_j1, elf_p4) { 0 } else { 26 },
+                        },
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Verifies all 7 phase names, item counts, and non-negative timings on a captured [CompileProfile].
+local verify_profile_phases(p: CompileProfile, elf_len: int, expect_opt: bool) -> bool {
+    want_opt = if expect_opt then WS_FN_CNT else 0;
+    p.phases.len == PHASE_CNT
+        && p.elapsed_ns >= 0
+        && p.phases[0].name == "parse_load"
+        && p.phases[0].items == WS_MOD_CNT
+        && p.phases[0].elapsed_ns >= 0
+        && p.phases[1].name == "static_check"
+        && p.phases[1].items == WS_FN_CNT
+        && p.phases[1].elapsed_ns >= 0
+        && p.phases[2].name == "ir_lower"
+        && p.phases[2].items == WS_FN_CNT
+        && p.phases[2].elapsed_ns >= 0
+        && p.phases[3].name == "ir_opt"
+        && p.phases[3].items == want_opt
+        && p.phases[3].elapsed_ns >= 0
+        && p.phases[4].name == "cache_lookup"
+        && p.phases[4].items == WS_FN_CNT
+        && p.phases[4].elapsed_ns >= 0
+        && p.phases[5].name == "x64_codegen"
+        && p.phases[5].items == want_opt
+        && p.phases[5].elapsed_ns >= 0
+        && p.phases[6].name == "elf_emit"
+        && p.phases[6].items == elf_len
+        && p.phases[6].elapsed_ns >= 0
+}
+
+/// Verifies every captured [FnHotspot] record in [p] matches expected cache-hit and size invariants.
+local verify_profile_fns(p: CompileProfile, expect_hit: bool) -> bool = p.fns.len == WS_FN_CNT
+    && loop i {
+        initial .ok = true;
+        while i < p.fns.len && ok;
+        h = p.fns[i];
+        if h.name == ""
+            || h.ir_ops <= 0
+            || h.blocks <= 0
+            || h.code_bytes <= 0
+            || h.codegen_ns < 0
+            || h.cache_hit != expect_hit {
+            ok' = false;
+        };
+    }.ok;
+
+/// Verifies rendered table & RFC-8259 JSON strings for [p] contain all phases, schema, and hotspot rows.
+local verify_rendered_table_and_json(p: CompileProfile, expect_hit: bool) -> bool {
+    tbl = render_profile_table(p, TOP_K_20);
+    js = render_profile_json(p, TOP_K_20);
+    hit_tok = if expect_hit then "hit" else "miss";
+    js_hit = if expect_hit then "\"cache_hit\":true" else "\"cache_hit\":false";
+    tbl_ok = tbl.contains("Compile Profile:")
+        && tbl.contains("parse_load")
+        && tbl.contains("static_check")
+        && tbl.contains("ir_lower")
+        && tbl.contains("ir_opt")
+        && tbl.contains("cache_lookup")
+        && tbl.contains("x64_codegen")
+        && tbl.contains("elf_emit")
+        && tbl.contains("Top 10 Functions (of 10):")
+        && tbl.contains("zed_main")
+        && tbl.contains(hit_tok);
+    js_ok = is_valid_json_obj(js)
+        && js.contains("\"schema\":\"zedc.compile_profile.v1\"")
+        && js.contains("\"name\":\"parse_load\"")
+        && js.contains("\"name\":\"static_check\"")
+        && js.contains("\"name\":\"ir_lower\"")
+        && js.contains("\"name\":\"ir_opt\"")
+        && js.contains("\"name\":\"cache_lookup\"")
+        && js.contains("\"name\":\"x64_codegen\"")
+        && js.contains("\"name\":\"elf_emit\"")
+        && js.contains("\"fn_count\":10")
+        && js.contains("\"top_k\":20")
+        && js.contains("\"name\":\"zed_main\"")
+        && js.contains(js_hit);
+    tbl_ok && js_ok
+}
+
+/// Checks Test 3: live profile capture (cold & warm), top-20 table/JSON rendering, and live env stderr hook.
+local test_live_profile_capture_and_env(prof_dir: Utf8String) -> int {
+    ws = build_ws(23);
+    _ = unset_env("ZED_NO_CACHE");
+    _ = unset_env("ZED_PROFILE_COMPILE");
+    if profile_live_top_k() != TOP_K_20
+        || profile_live_enabled(profile_live_env())
+        || !set_env("ZED_CACHE_DIR", prof_dir)
+        || !set_env("ZED_JOBS", "4") { 30 } else {
+        match compile_workspace_to_elf64_obj_profiled(ws, "entry", false, 4) {
+            #err(_) -> 31,
+            (elf_c, st_c, prof_c) -> {
+                c_ok = has_elf_magic(elf_c)
+                    && !st_c.ws_fast_hit
+                    && st_c.misses == WS_FN_CNT
+                    && prof_c.cache_hits == 0
+                    && prof_c.cache_misses == WS_FN_CNT
+                    && top_k_hotspots(prof_c.fns, TOP_K_20).len == WS_FN_CNT
+                    && top_k_hotspots(prof_c.fns, 3).len == 3
+                    && verify_profile_phases(prof_c, elf_c.len, true)
+                    && verify_profile_fns(prof_c, false)
+                    && verify_rendered_table_and_json(prof_c, false);
+                if !c_ok { 32 } else {
+                    match compile_workspace_to_elf64_obj_profiled(ws, "entry", false, 4) {
+                        #err(_) -> 33,
+                        (elf_w, st_w, prof_w) -> {
+                            w_ok = bytes_eq(elf_w, elf_c)
+                                && st_w.ws_fast_hit
+                                && st_w.hits == WS_FN_CNT
+                                && prof_w.cache_hits == WS_FN_CNT
+                                && prof_w.cache_misses == 0
+                                && verify_profile_phases(prof_w, elf_w.len, false)
+                                && verify_profile_fns(prof_w, true)
+                                && verify_rendered_table_and_json(prof_w, true);
+                            if !w_ok { 34 } else if !set_env("ZED_PROFILE_COMPILE", "1")
+                                || !profile_live_enabled(profile_live_env()) { 35 } else {
+                                match compile_workspace_to_elf64_obj_with_stats(ws, "entry", false) {
+                                    #err(_) -> 36,
+                                    (elf_e1, st_e1) -> if !bytes_eq(elf_e1, elf_c)
+                                        || !st_e1.ws_fast_hit
+                                        || !set_env("ZED_PROFILE_COMPILE", "json") { 37 } else {
+                                        match compile_workspace_to_elf64_obj_with_stats(ws, "entry", false) {
+                                            #err(_) -> 38,
+                                            (elf_ej, st_ej) -> if bytes_eq(elf_ej, elf_c)
+                                                && st_ej.ws_fast_hit then 0 else 39,
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Entry point returning `0` iff all live cache-tag, parallel-codegen, and compile-profiler checks pass.
+main() -> int {
+    pid = t_getpid() else #lost -> @sentinel 9999;
+    base_dir = "/tmp/39s_live_cache_" ++ span_int_to_dec(pid);
+    prof_dir = "/tmp/39s_live_prof_" ++ span_int_to_dec(pid);
+    rc1 = test_v21_cache_cold_warm_incr(base_dir);
+    rc2 = if rc1 == 0 then test_par_codegen_jobs_1_vs_4() else rc1;
+    rc3 = if rc2 == 0 then test_live_profile_capture_and_env(prof_dir) else rc2;
+    _ = unset_env("ZED_PROFILE_COMPILE");
+    _ = unset_env("ZED_JOBS");
+    _ = unset_env("ZED_NO_CACHE");
+    _ = unset_env("ZED_CACHE_DIR");
+    rc3
+}
