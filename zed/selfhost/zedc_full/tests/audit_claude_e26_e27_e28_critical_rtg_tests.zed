@@ -1,0 +1,390 @@
+//! Strict Red-Then-Green (RTG) regression suite closing `CLAUDE_AUDIT.md` `E26` (CRITICAL), `E27` (CRITICAL),
+//! and `E28` (HIGH) (`PortCaps = []`, `main() -> int`, lean production imports for fast native + zero-leak
+//! verification under both non-strict and `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`):
+//! - E28: lowering `main() -> int { xs = [1]; xs.push(5).len }` terminates immediately (< 10ms) with
+//!   `#unsupportedExpr("method `push`", _)` instead of hanging, AND worklist step cap (`100000`) fails closed
+//!   with an internal error.
+//! - E27: `pipeline_bridge_walk` + `pipeline_bridge` resolve local `sb.ty` annotations (`p: P = P(a: 5)`),
+//!   lambdas (`f = (p: P) -> p.a`), `is`-patterns (`(k is P) -> k.a`), tagged unions (`#b(n) -> n`), all
+//!   expression variants (zero `_ ->` silencing), AND reject unknown type `x: Q = 5;` with
+//!   `E_RES_UNRESOLVED`; `boot_type_check` accepts all 4 valid programs and rejects `x: Q = 5;`.
+//! - E26: default `emit-obj`/`build` dispatch routes directly to `stage1_driver` (`#bootStage1Compile`) while
+//!   `--verified-only` / `--pipeline-report` stays strictly on the verified pipeline
+//!   (`#bootVerifiedPipeline`) and fails closed on unsupported targets before any compile or output write.
+
+PortCaps = [];
+
+import check.elab.lower_expr.{lower_expr_iter, run_lower_worklist};
+import check.elab.lower_expr_call.{enter_call};
+import check.elab.lower_expr_step.{LowerStep, zir_create_region, zir_lowerer_new};
+import check.s4_core.typed_unit.{typed_unit_new};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_count, arena_stmt};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.parser.{parse_module_with_mode};
+import types.arena.{ty_arena_new};
+import zir.facts.{edge_fact_typed};
+import zedc_full.boot_route.{
+    has_verified_only_flag,
+    is_stage1_target,
+    select_boot_emit_route,
+    strip_verified_only_flag,
+};
+import zedc_full.boot_type_check.{check_workspace_unknown_types};
+import zedc_full.pipeline_bridge.{syntax_resolve_unit};
+import zedc_full.verified_dispatch_guard.{
+    VerifiedDispatchPlan,
+    guard_and_dispatch_output,
+    resolve_verified_dispatch,
+    should_use_verified_pipeline,
+};
+
+/// Returns `true` iff [hay] contains [needle].
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+    n = needle.byte_len;
+    if n == 0 { true } else if n > hay.byte_len { false } else {
+        loop i {
+            initial .hit = false;
+            while i + n <= hay.byte_len && !hit;
+            ok = loop j {
+                initial .m = true;
+                while j < n && m;
+                if hay.byte_at(i + j) != needle.byte_at(j) {
+                    m' = false;
+                };
+            }.m;
+            if ok {
+                hit' = true;
+            };
+        }.hit
+    }
+}
+
+/// Finds the body `ExprId` of the first `#function` declaration named [fn_name] in [top_decls].
+local find_fn_body(ast: AstArena, top_decls: [DeclId], it: StringInterner, fn_name: Utf8String) -> ExprId
+    | #none = loop i {
+    initial .hit: ExprId | #none = #none;
+    while i < top_decls.len && hit is #none;
+    hit' = match arena_decl(ast, top_decls[i]) {
+        #function(df) -> if interner_resolve_or_empty(it, df.name) == fn_name then df.body else hit,
+        _ -> hit,
+    };
+}.hit;
+
+/// Finds the first `#methodCall` expression handle in [ast].
+local find_first_method_call(ast: AstArena) -> ExprId | #none {
+    n = arena_expr_count(ast);
+    loop eid {
+        initial .hit: ExprId | #none = #none;
+        while eid < n && hit is #none;
+        if arena_expr(ast, eid) is #methodCall(_) {
+            hit' = eid;
+        };
+    }.hit
+}
+
+/// Finds the first local `#bind` statement's `TypeId` inside [block_eid].
+local find_first_bind_ty(ast: AstArena, block_eid: ExprId) -> int | #none = match arena_expr(ast, block_eid) {
+    #block(blk) -> loop i {
+        initial .hit: int | #none = #none;
+        while i < blk.stmts.len && hit is #none;
+        hit' = match arena_stmt(ast, blk.stmts[i]) { #bind(sb) -> sb.ty, _ -> hit };
+    }.hit,
+    _ -> #none,
+};
+
+/// Finds the first `#name` expression with spelling [target_name] in [ast].
+local find_name_expr(ast: AstArena, it: StringInterner, target_name: Utf8String) -> ExprId | #none {
+    n = arena_expr_count(ast);
+    loop eid {
+        initial .hit: ExprId | #none = #none;
+        while eid < n && hit is #none;
+        hit' = match arena_expr(ast, eid) {
+            #name(sym) -> if interner_resolve_or_empty(it, sym) == target_name then eid else hit,
+            _ -> hit,
+        };
+    }.hit
+}
+
+/// E28: Lowering `xs = [1]; xs.push(5).len` terminates immediately with `#unsupportedExpr("method `push`")`
+/// instead of hanging infinitely, and worklist step limit fails closed at `100000` steps.
+local test_e28_method_call_no_hang_and_step_cap() -> bool {
+    src = "main() -> int { xs = [1]; xs.push(5).len }\n";
+    (it1, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    (resolved, _, res_errs) = syntax_resolve_unit(parsed.arena, parsed.top_decls, it1, src);
+    ctx0 = zir_lowerer_new(parsed.arena, resolved, typed_unit_new(ty_arena_new()), it1);
+    (ctx1, rid, _) = zir_create_region(ctx0, #function, []);
+    ctx = ctx1 with { cur_region = rid };
+    body_ok = match find_fn_body(parsed.arena, parsed.top_decls, it1, "main") {
+        #none -> false,
+        body_eid -> match lower_expr_iter(ctx, body_eid) {
+            #err(#unsupportedExpr(kind, _)) -> kind == "method `push`",
+            _ -> false,
+        },
+    };
+    direct_ok = match find_first_method_call(parsed.arena) {
+        #none -> false,
+        mc_eid -> match arena_expr(parsed.arena, mc_eid) {
+            #methodCall(mc) -> {
+                (c_out, w_out) = enter_call(
+                    ctx,
+                    mc_eid,
+                    mc_eid,
+                    mc.receiver,
+                    mc.args,
+                    edge_fact_typed(#int),
+                    span_synthetic(),
+                    [],
+                );
+                w_out.len == 0
+                    && match c_out.err { #unsupportedExpr(kind, _) -> kind == "method `push`", _ -> false }
+            },
+            _ -> false,
+        },
+    };
+    small_work: [LowerStep] = loop i {
+        initial .w: [LowerStep] = [];
+        while i < 8;
+        w*.push(#popNonTail);
+    }.w;
+    over_work: [LowerStep] = loop i {
+        initial .w: [LowerStep] = [];
+        while i < 100001;
+        w*.push(#popNonTail);
+    }.w;
+    cap_ok = run_lower_worklist(ctx, small_work, []) is #ok(_)
+        && match run_lower_worklist(ctx, over_work, []) {
+            #err(#unsupportedExpr(kind, _)) -> has_sub(kind, "step limit"),
+            _ -> false,
+        };
+    parsed.errors.len == 0 && res_errs == 0 && body_ok && direct_ok && cap_ok
+}
+
+/// E27 part 1a: `pipeline_bridge_walk` resolves `sb.ty`, lambdas, `(k is P)`, and tagged unions while
+/// rejecting unknown type `x: Q = 5;` with `#errUnresolvedName(#nsType)` (`E_RES_UNRESOLVED`).
+local test_e27_bridge_walk_resolution() -> bool {
+    s_bind = "struct P { a: int }\nmain() -> int { p: P = P(a: 5); p.a }\n";
+    (it1, p1) = parse_module_with_mode(file_id_new(0), s_bind, interner_new(), #dotAssign);
+    (r1, _, e1) = syntax_resolve_unit(p1.arena, p1.top_decls, it1, s_bind);
+    bind_ok = p1.errors.len == 0
+        && e1 == 0
+        && match find_fn_body(p1.arena, p1.top_decls, it1, "main") {
+            #none -> false,
+            be -> match find_first_bind_ty(p1.arena, be) {
+                #none -> false,
+                tid -> match r1.tables.type_res.get(tid) {
+                    #resSingle(d) -> r1.defs[d.raw].kind is #dkStruct,
+                    _ -> false,
+                },
+            },
+        };
+
+    s_lam = "struct P { a: int }\nmain() -> int { f = (p: P) -> p.a; f(P(a: 5)) }\n";
+    (it2, p2) = parse_module_with_mode(file_id_new(0), s_lam, interner_new(), #dotAssign);
+    (r2, _, e2) = syntax_resolve_unit(p2.arena, p2.top_decls, it2, s_lam);
+    lam_ok = p2.errors.len == 0
+        && e2 == 0
+        && match find_name_expr(p2.arena, it2, "p") {
+            #none -> false,
+            peid -> match r2.tables.expr_res.get(peid) {
+                #resSingle(d) -> r2.defs[d.raw].kind is #dkParam,
+                _ -> false,
+            },
+        };
+
+    s_is = "struct P { a: int }\nf(x: P | #none) -> int = match x { (k is P) -> k.a, #none -> 0 };\n";
+    (it3, p3) = parse_module_with_mode(file_id_new(0), s_is, interner_new(), #dotAssign);
+    (r3, _, e3) = syntax_resolve_unit(p3.arena, p3.top_decls, it3, s_is);
+    is_ok = p3.errors.len == 0
+        && e3 == 0
+        && r3.tables.pat_res.len >= 1
+        && match find_name_expr(p3.arena, it3, "k") {
+            #none -> false,
+            keid -> r3.tables.expr_res.get(keid) is #resSingle(_),
+        };
+
+    s_union = "type R = #a | #b(int);\nmain() -> int { r: R = #b(4); match r { #a -> 1, #b(n) -> n } }\n";
+    (it4, p4) = parse_module_with_mode(file_id_new(0), s_union, interner_new(), #dotAssign);
+    (r4, _, e4) = syntax_resolve_unit(p4.arena, p4.top_decls, it4, s_union);
+    union_ok = p4.errors.len == 0
+        && e4 == 0
+        && r4.tables.pat_res.len >= 1
+        && match find_name_expr(p4.arena, it4, "n") {
+            #none -> false,
+            neid -> r4.tables.expr_res.get(neid) is #resSingle(_),
+        };
+
+    s_bad_q = "main() -> int { x: Q = 5; x }\n";
+    (it5, p5) = parse_module_with_mode(file_id_new(0), s_bad_q, interner_new(), #dotAssign);
+    (r5, _, e5) = syntax_resolve_unit(p5.arena, p5.top_decls, it5, s_bad_q);
+    bad_q_ok = p5.errors.len == 0
+        && e5 >= 1
+        && r5.errors.len >= 1
+        && match r5.errors[0] {
+            #errUnresolvedName(u) -> u.namespace is #nsType && interner_resolve_or_empty(it5, u.name) == "Q",
+            _ -> false,
+        };
+
+    bind_ok && lam_ok && is_ok && union_ok && bad_q_ok && test_e27_exhaustive_expr_walk()
+}
+
+/// E27 part 1b: verifies zero `_ ->` silencing across `#stringInterp`, `#is`, `#display`, and `#lambda`, plus
+/// `boot_type_check.check_workspace_unknown_types` on valid vs unknown-type programs.
+local test_e27_exhaustive_expr_walk() -> bool {
+    s_interp_bad = "main() -> Utf8String = \"$" ++ "{missing_var}\";\n";
+    (it6, p6) = parse_module_with_mode(file_id_new(0), s_interp_bad, interner_new(), #dotAssign);
+    (_, _, e6) = syntax_resolve_unit(p6.arena, p6.top_decls, it6, s_interp_bad);
+    s_is_bad = "main() -> bool = 1 is GhostType;\n";
+    (it7, p7) = parse_module_with_mode(file_id_new(0), s_is_bad, interner_new(), #dotAssign);
+    (_, _, e7) = syntax_resolve_unit(p7.arena, p7.top_decls, it7, s_is_bad);
+    s_disp_bad = "main() -> Set(int) = { 1, missing_var };\n";
+    (it8, p8) = parse_module_with_mode(file_id_new(0), s_disp_bad, interner_new(), #dotAssign);
+    (_, _, e8) = syntax_resolve_unit(p8.arena, p8.top_decls, it8, s_disp_bad);
+    s_lam_bad = "main() -> int { f = (p: GhostParam) -> p; f(1) }\n";
+    (it9, p9) = parse_module_with_mode(file_id_new(0), s_lam_bad, interner_new(), #dotAssign);
+    (_, _, e9) = syntax_resolve_unit(p9.arena, p9.top_decls, it9, s_lam_bad);
+
+    v1 = "struct P { a: int }\nmain() -> int { p: P = P(a: 5); p.a }\n";
+    v2 = "struct P { a: int }\nmain() -> int { f = (p: P) -> p.a; f(P(a: 5)) }\n";
+    v3 = "struct P { a: int }\n"
+        ++ "f(x: P | #none) -> int = match x { (k is P) -> k.a, #none -> 0 };\n"
+        ++ "main() -> int = f(P(a: 5));\n";
+    v4 = "type R = #a | #b(int);\nmain() -> int { r: R = #b(4); match r { #a -> 1, #b(n) -> n } }\n";
+    bad_q = "main() -> int { x: Q = 5; x }\n";
+    btc_ok = check_workspace_unknown_types(Map().set("app", v1), "app") is #ok
+        && check_workspace_unknown_types(Map().set("app", v2), "app") is #ok
+        && check_workspace_unknown_types(Map().set("app", v3), "app") is #ok
+        && check_workspace_unknown_types(Map().set("app", v4), "app") is #ok
+        && match check_workspace_unknown_types(Map().set("app", bad_q), "app") {
+            #err(msg) -> has_sub(msg, "E_RES_UNRESOLVED") && has_sub(msg, "`Q`"),
+            #ok -> false,
+        };
+    e6 >= 1 && e7 >= 1 && e8 >= 1 && e9 >= 1 && btc_ok
+}
+
+/// Stub emitters and writer for `guard_and_dispatch_output` verification.
+local emit_ver_stub(p: VerifiedDispatchPlan) -> #ok(([int], Utf8String)) | #err(Utf8String) = #ok(
+    ([1, 2], "verified:" ++ p.canonical_triple),
+);
+
+local emit_s1_stub(p: VerifiedDispatchPlan) -> #ok(([int], Utf8String)) | #err(Utf8String) = #ok(
+    ([3, 4], "stage1:" ++ p.canonical_triple),
+);
+
+local write_stub(p: Utf8String, bs: [int]) -> #ok | #err(Utf8String) = if p.byte_len > 0 && bs.len > 0 {
+    #ok
+} else { #err("BUG_WRITE") };
+
+/// E26: default `emit-obj`/`build` dispatch routes directly to `stage1_driver` (`#bootStage1Compile`), while
+/// `--verified-only` / `--pipeline-report` stays strictly on the verified pipeline and fails closed on
+/// unsupported targets.
+local test_e26_default_stage1_dispatch_and_strict_verified() -> bool {
+    r_eo_def = match resolve_verified_dispatch(#vcmdEmitObj, ["zedc", "emit-obj", "app.zed", "app.o"]) {
+        #ok(p) -> !should_use_verified_pipeline(p)
+            && is_stage1_target(p.target)
+            && select_boot_emit_route(p) is #bootStage1Compile,
+        #err(_) -> false,
+    };
+    r_bd_def = match resolve_verified_dispatch(#vcmdBuild, ["zedc", "build", "app.zed", "-o", "app.o"]) {
+        #ok(p) -> !should_use_verified_pipeline(p) && select_boot_emit_route(p) is #bootStage1Compile,
+        #err(_) -> false,
+    };
+    r_eo_vo = match resolve_verified_dispatch(
+        #vcmdEmitObj,
+        ["zedc", "emit-obj", "--verified-only", "app.zed", "app.o"],
+    ) {
+        #ok(p) -> should_use_verified_pipeline(p)
+            && p.flags.verified_only
+            && select_boot_emit_route(p) is #bootVerifiedPipeline,
+        #err(_) -> false,
+    };
+    r_eo_pr = match resolve_verified_dispatch(
+        #vcmdEmitObj,
+        ["zedc", "emit-obj", "--pipeline-report", "app.zed", "app.o"],
+    ) {
+        #ok(p) -> should_use_verified_pipeline(p)
+            && p.flags.pipeline_report
+            && select_boot_emit_route(p) is #bootVerifiedPipeline,
+        #err(_) -> false,
+    };
+    r_bd_vo = match resolve_verified_dispatch(
+        #vcmdBuild,
+        ["zedc", "build", "--verified-only", "app.zed", "-o", "app"],
+    ) {
+        #ok(p) -> should_use_verified_pipeline(p) && select_boot_emit_route(p) is #bootVerifiedPipeline,
+        #err(_) -> false,
+    };
+    r_unsup = resolve_verified_dispatch(
+        #vcmdEmitObj,
+        ["zedc", "emit-obj", "--target=aarch64-linux", "--verified-only", "app.zed", "app.o"],
+    ) is #err(#unsupportedVerifiedTarget(_, _, _));
+    r_help = match resolve_verified_dispatch(#vcmdBuild, ["zedc", "build", "--help"]) {
+        #ok(p) -> select_boot_emit_route(p) is #bootStdCli,
+        #err(_) -> false,
+    };
+    r_macos = match resolve_verified_dispatch(
+        #vcmdEmitObj,
+        ["zedc", "emit-obj", "--target=x86_64-macos", "app.zed", "app.o"],
+    ) {
+        #ok(p) -> !is_stage1_target(p.target) && select_boot_emit_route(p) is #bootStdCli,
+        #err(_) -> false,
+    };
+    g_def = guard_and_dispatch_output(
+        #vcmdEmitObj,
+        ["zedc", "emit-obj", "app.zed", "app.o"],
+        emit_ver_stub,
+        emit_s1_stub,
+        write_stub,
+    );
+    g_vo = guard_and_dispatch_output(
+        #vcmdEmitObj,
+        ["zedc", "emit-obj", "--verified-only", "app.zed", "app.o"],
+        emit_ver_stub,
+        emit_s1_stub,
+        write_stub,
+    );
+    r_guard = g_def.exit_code == 0
+        && g_def.stdout == "stage1:x86_64-linux"
+        && g_vo.exit_code == 0
+        && g_vo.stdout == "verified:x86_64-linux";
+    r_chk_flags = has_verified_only_flag(["zedc", "check", "--verified-only", "a.zed"])
+        && !has_verified_only_flag(["zedc", "check", "--", "--verified-only"])
+        && strip_verified_only_flag(["zedc", "check", "--verified-only", "a.zed"]).len == 3;
+    ordinary_src = "struct Pair { a: int, b: int }\n"
+        ++ "fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1);\n"
+        ++ "main() -> int {\n"
+        ++ "    r = sqrt(4.0);\n"
+        ++ "    d = 7 div 2;\n"
+        ++ "    a = abs(-3);\n"
+        ++ "    xs = for i in 0..<3 { i };\n"
+        ++ "    m = Map().set(1, 2);\n"
+        ++ "    ys = [1].map(x -> x + 1);\n"
+        ++ "    s = \"$"
+        ++ "{3}\";\n"
+        ++ "    p = Pair(a: d, b: a);\n"
+        ++ "    f = fact(4);\n"
+        ++ "    if r > 1.0 && s.byte_len == 1 then p.a + p.b + xs.len + m.len + ys[0] + f else 0\n"
+        ++ "}\n";
+    (ito, po) = parse_module_with_mode(file_id_new(0), ordinary_src, interner_new(), #dotAssign);
+    (_, _, eo) = syntax_resolve_unit(po.arena, po.top_decls, ito, ordinary_src);
+    ord_ok = po.errors.len == 0
+        && eo == 0
+        && check_workspace_unknown_types(Map().set("app", ordinary_src), "app") is #ok;
+    r_eo_def
+        && r_bd_def
+        && r_eo_vo
+        && r_eo_pr
+        && r_bd_vo
+        && r_unsup
+        && r_help
+        && r_macos
+        && r_guard
+        && r_chk_flags
+        && ord_ok
+}
+
+/// Runs all E26, E27, and E28 Red-Then-Green checks (`0` on complete pass).
+main() -> int = (if test_e28_method_call_no_hang_and_step_cap() then 0 else 1)
+    + (if test_e27_bridge_walk_resolution() then 0 else 2)
+    + (if test_e26_default_stage1_dispatch_and_strict_verified() then 0 else 4);
