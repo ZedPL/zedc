@@ -1,0 +1,492 @@
+//! Direct ZIR-to-Kintex-7 arbitrary-width `CARRY4` fast carry-chain techmapper (`yosys` `arith_map.v` exact
+//! semantics, `PortCaps = []`). Lowers exact N-bit add, sub, and unsigned/signed comparisons for `N = 1..64`
+//! (without padding to 32/64) directly to minimal `ceil(N / 4)` `CARRY4` primitives with pin-level `S[3:0]`,
+//! `DI[3:0]`, `CI`/`CYINIT`, `CO[3:0]`, and `O[3:0]` simulation verification.
+
+PortCaps = [];
+
+import kintex7_carry4_arbwidth_helpers.{
+    c4_append_cell_fasm,
+    c4_bit_set,
+    c4_di_code_for_bit,
+    c4_dont_care_states,
+    c4_estimate_delay_ps,
+    c4_eval_cell_nibbles,
+    c4_eval_prim_raw,
+    c4_get_i,
+    c4_min_carry4_count,
+    c4_ref_cmp_by_code,
+    c4_ref_ripple_add,
+    c4_s_lut_half,
+    c4_signed_bits_for_range,
+    c4_trunc_n,
+    c4_unsigned_bits_for_max,
+    c4_validate_cell_geom,
+};
+
+local C4_MIN_WIDTH = 1;
+
+local C4_MAX_WIDTH = 64;
+
+local C4_LANES = 4;
+
+local C4_EXHAUSTIVE_MAX_W = 5;
+
+/// Arbitrary-width arithmetic or comparison operation lowered to a Kintex-7 `CARRY4` chain.
+type Carry4ArbOp = #add | #sub | #ult | #ule | #ugt | #uge | #slt | #sle | #sgt | #sge | #eq | #ne;
+
+/// Initial carry-in source mode for a `CARRY4` primitive (`PRECYINIT` / cascade `CI`).
+type Carry4CyinitMode = #const0 | #const1 | #dynAx | #cascadeCi;
+
+/// Per-lane `DI[j]` mux-cy data source inside a `CARRY4` primitive.
+type Carry4DiSrc = #bitA | #bitB | #const0 | #const1 | #unused;
+
+/// Fail-closed error atoms returned by arbitrary-width `CARRY4` techmapping and verification.
+type Carry4ArbErr = #invalidWidth
+    | #invalidRange
+    | #invalidCarryIn
+    | #invalidPlacement
+    | #emptyChain
+    | #invalidChainLayout
+    | #vectorLengthMismatch
+    | #widthTooLargeForExhaustive;
+
+/// Exact wire-width and don't-care state analysis for a Zed integer range `int[lo..=hi]`.
+struct Carry4WidthInfo {
+    lo: int,
+    hi: int,
+    is_signed: bool,
+    width: int,
+    carry4_count: int,
+    unused_top_lanes: int,
+    dont_care_states: int,
+}
+
+/// Single lowered Kintex-7 `CARRY4` primitive covering up to 4 bits (`bit_lo..=bit_hi`).
+struct Carry4Cell {
+    chain_idx: int,
+    slice_x: int,
+    slice_y: int,
+    bit_lo: int,
+    bit_hi: int,
+    active_lanes: int,
+    uses_cyinit: bool,
+    cyinit_mode: Carry4CyinitMode,
+    s_lut_init_lo: [int],
+    s_lut_init_hi: [int],
+    di_src: [Carry4DiSrc],
+    o_used_mask: int,
+    co_used_mask: int,
+}
+
+/// Complete lowered vertical column of minimal `ceil(N / 4)` Kintex-7 `CARRY4` primitives.
+struct Carry4ChainPlan {
+    op: Carry4ArbOp,
+    width: int,
+    base_x: int,
+    base_y: int,
+    dynamic_cin: bool,
+    default_cin: int,
+    cells: [Carry4Cell],
+    total_carry4: int,
+    total_active_luts: int,
+    unused_top_lanes: int,
+    est_delay_ps: int,
+}
+
+/// Exact 4-bit outputs of a single Kintex-7 `CARRY4` primitive (`O[3:0]` and `CO[3:0]`).
+struct Carry4PrimOut { o_nibble: int, co_nibble: int }
+
+/// Full pin-level simulation trace across every `CARRY4` primitive in a [Carry4ChainPlan].
+struct Carry4SimTrace {
+    result: int,
+    cout: int,
+    s_nibbles: [int],
+    di_nibbles: [int],
+    ci_bits: [int],
+    cyinit_bits: [int],
+    o_nibbles: [int],
+    co_nibbles: [int],
+}
+
+/// Reference oracle output for N-bit arithmetic or comparison.
+struct Carry4RefOut { result: int, cout: int }
+
+/// Summary report returned by exhaustive or vector-based bit-level verification.
+struct Carry4VerifySummary {
+    passed: bool,
+    cases_checked: int,
+    mismatches: int,
+    first_fail_a: int,
+    first_fail_b: int,
+    first_fail_cin: int,
+}
+
+/// Returns `true` iff [op] is a 1-bit comparison whose output is tapped from `CO[N - 1]`.
+carry4_is_compare_op(op: Carry4ArbOp) -> bool = op != #add && op != #sub;
+
+/// Returns `true` iff [op] performs signed two's-complement comparison.
+carry4_is_signed_op(op: Carry4ArbOp) -> bool = op == #slt || op == #sle || op == #sgt || op == #sge;
+
+/// Returns the default initial carry-in (`CYINIT`) for [op].
+carry4_default_cin(op: Carry4ArbOp) -> int = if op == #sub
+    || op == #ule
+    || op == #uge
+    || op == #sle
+    || op == #sge
+    || op == #eq { 1 } else { 0 };
+
+local op_to_code(op: Carry4ArbOp) -> int = match op {
+    #add -> 0,
+    #sub -> 1,
+    #ult -> 2,
+    #ule -> 3,
+    #ugt -> 4,
+    #uge -> 5,
+    #slt -> 6,
+    #sle -> 7,
+    #sgt -> 8,
+    #sge -> 9,
+    #eq -> 10,
+    #ne -> 11,
+};
+
+local di_src_to_code(src: Carry4DiSrc) -> int = match src {
+    #bitA -> 0,
+    #bitB -> 1,
+    #const0 -> 2,
+    #const1 -> 3,
+    #unused -> 4,
+};
+
+/// Computes minimal exact wire width, `ceil(N / 4)` `CARRY4` count, and don't-care states for `int[lo..=hi]`.
+carry4_width_for_range(lo: int, hi: int) -> Carry4WidthInfo | Carry4ArbErr {
+    if lo > hi { #invalidRange } else {
+        is_signed = lo < 0;
+        width = if is_signed { c4_signed_bits_for_range(lo, hi) } else { c4_unsigned_bits_for_max(hi) };
+        c4_cnt = c4_min_carry4_count(width);
+        Carry4WidthInfo(
+            lo:,
+            hi:,
+            is_signed:,
+            width:,
+            carry4_count: c4_cnt,
+            unused_top_lanes: c4_cnt * C4_LANES - width,
+            dont_care_states: c4_dont_care_states(lo, hi, width),
+        )
+    }
+}
+
+local build_carry4_cell(
+    op: Carry4ArbOp,
+    width: int,
+    base_x: int,
+    base_y: int,
+    chain_idx: int,
+    num_cells: int,
+    dynamic_cin: bool,
+) -> Carry4Cell {
+    bit_lo = chain_idx * C4_LANES;
+    rem = width - bit_lo;
+    active = if rem >= C4_LANES { C4_LANES } else { rem };
+    uses_cyinit = chain_idx == 0;
+    is_cmp = carry4_is_compare_op(op);
+    lut_half = c4_s_lut_half(match op { #add -> false, _ -> true });
+    op_code = op_to_code(op);
+    cy_mode = if !uses_cyinit { #cascadeCi } else if dynamic_cin && !is_cmp {
+        #dynAx
+    } else if carry4_default_cin(op) == 1 { #const1 } else { #const0 };
+    st = loop lane {
+        initial .los = [];
+        initial .his = [];
+        initial .dis = [];
+        initial .o_mask = 0;
+        while lane < C4_LANES;
+        is_act = lane < active;
+        dc = c4_di_code_for_bit(op_code, bit_lo + lane, width);
+        di_tag = match dc { 0 -> #bitA, 1 -> #bitB, 2 -> #const0, 3 -> #const1, _ -> #unused };
+        los' = los.push(if is_act { lut_half } else { 0 });
+        his' = his.push(if is_act { lut_half } else { 0 });
+        dis' = dis.push(di_tag);
+        o_mask' = if is_act && !is_cmp { bitOr(o_mask, shl(1, lane)) } else { o_mask };
+    };
+    co_mask = if chain_idx + 1 < num_cells { shl(1, 3) } else { shl(1, active - 1) };
+    Carry4Cell(
+        chain_idx:,
+        slice_x: base_x,
+        slice_y: base_y + chain_idx,
+        bit_lo:,
+        bit_hi: bit_lo + active - 1,
+        active_lanes: active,
+        uses_cyinit:,
+        cyinit_mode: cy_mode,
+        s_lut_init_lo: st.los,
+        s_lut_init_hi: st.his,
+        di_src: st.dis,
+        o_used_mask: st.o_mask,
+        co_used_mask: co_mask,
+    )
+}
+
+/// Lowers an exact [width]-bit (`1..=64`) arithmetic or comparison op to minimal `ceil(width / 4)` `CARRY4`s.
+carry4_lower_arbwidth(
+    op: Carry4ArbOp,
+    width: int,
+    base_x: int,
+    base_y: int,
+    dynamic_cin: bool,
+) -> Carry4ChainPlan | Carry4ArbErr {
+    if width < C4_MIN_WIDTH || width > C4_MAX_WIDTH { #invalidWidth } else if base_x < 0 || base_y < 0 {
+        #invalidPlacement
+    } else {
+        num_cells = c4_min_carry4_count(width);
+        st = loop idx {
+            initial .cells = [];
+            while idx < num_cells;
+            cells' = cells.push(build_carry4_cell(op, width, base_x, base_y, idx, num_cells, dynamic_cin));
+        };
+        Carry4ChainPlan(
+            op:,
+            width:,
+            base_x:,
+            base_y:,
+            dynamic_cin: dynamic_cin && !carry4_is_compare_op(op),
+            default_cin: carry4_default_cin(op),
+            cells: st.cells,
+            total_carry4: num_cells,
+            total_active_luts: width,
+            unused_top_lanes: num_cells * C4_LANES - width,
+            est_delay_ps: c4_estimate_delay_ps(num_cells, carry4_is_compare_op(op)),
+        )
+    }
+}
+
+/// Simulates one Kintex-7 `CARRY4` primitive: `O[j] = S[j] ^ c_j`, `CO[j] = S[j] ? c_j : DI[j]`.
+carry4_eval_primitive(
+    s_nibble: int,
+    di_nibble: int,
+    ci: int,
+    cyinit: int,
+    uses_cyinit: bool,
+) -> Carry4PrimOut {
+    p = c4_eval_prim_raw(s_nibble, di_nibble, ci, cyinit, uses_cyinit);
+    Carry4PrimOut(o_nibble: c4_get_i(p, 0), co_nibble: c4_get_i(p, 1))
+}
+
+local cell_di_codes(di_src: [Carry4DiSrc]) -> [int] {
+    st = loop j {
+        initial .codes = [];
+        while j < di_src.len;
+        codes' = codes.push(di_src_to_code(di_src[j]));
+    };
+    st.codes
+}
+
+/// Simulates every `CARRY4` primitive in [plan] at the pin level for N-bit operands `(a, b, cin)`.
+carry4_sim_chain(plan: Carry4ChainPlan, a: int, b: int, cin: int) -> Carry4SimTrace | Carry4ArbErr {
+    if plan.cells.len == 0 { #emptyChain } else if cin != 0 && cin != 1 { #invalidCarryIn } else {
+        am = c4_trunc_n(a, plan.width);
+        bm = c4_trunc_n(b, plan.width);
+        eff_cyinit = if plan.dynamic_cin { cin } else { plan.default_cin };
+        st = loop idx {
+            initial .carry_prev = 0;
+            initial .sum_acc = 0;
+            initial .top_cout = 0;
+            initial .s_list = [];
+            initial .di_list = [];
+            initial .ci_list = [];
+            initial .cy_list = [];
+            initial .o_list = [];
+            initial .co_list = [];
+            while idx < plan.cells.len;
+            cell = plan.cells[idx];
+            in_p = c4_eval_cell_nibbles(
+                cell.bit_lo,
+                cell.active_lanes,
+                cell.s_lut_init_lo,
+                cell.s_lut_init_hi,
+                cell_di_codes(cell.di_src),
+                am,
+                bm,
+            );
+            s_nib = c4_get_i(in_p, 0);
+            di_nib = c4_get_i(in_p, 1);
+            ci_in = if cell.uses_cyinit { 0 } else { carry_prev };
+            cy_in = if cell.uses_cyinit { eff_cyinit } else { 0 };
+            po = carry4_eval_primitive(s_nib, di_nib, ci_in, cy_in, cell.uses_cyinit);
+            lane_st = loop lane {
+                initial .acc = sum_acc;
+                while lane < cell.active_lanes;
+                acc' = c4_bit_set(acc, cell.bit_lo + lane, bitAnd(shr(po.o_nibble, lane), 1));
+            };
+            carry_prev' = bitAnd(shr(po.co_nibble, 3), 1);
+            sum_acc' = lane_st.acc;
+            top_cout' = if idx + 1 == plan.cells.len {
+                bitAnd(shr(po.co_nibble, cell.active_lanes - 1), 1)
+            } else { top_cout };
+            s_list' = s_list.push(s_nib);
+            di_list' = di_list.push(di_nib);
+            ci_list' = ci_list.push(ci_in);
+            cy_list' = cy_list.push(cy_in);
+            o_list' = o_list.push(po.o_nibble);
+            co_list' = co_list.push(po.co_nibble);
+        };
+        Carry4SimTrace(
+            result: if carry4_is_compare_op(plan.op) { st.top_cout } else { st.sum_acc },
+            cout: st.top_cout,
+            s_nibbles: st.s_list,
+            di_nibbles: st.di_list,
+            ci_bits: st.ci_list,
+            cyinit_bits: st.cy_list,
+            o_nibbles: st.o_list,
+            co_nibbles: st.co_list,
+        )
+    }
+}
+
+/// Independent bit-exact mathematical reference oracle for all 12 ops and `width in 1..=64`.
+carry4_ref_eval(op: Carry4ArbOp, width: int, a: int, b: int, cin: int) -> Carry4RefOut | Carry4ArbErr {
+    if width < C4_MIN_WIDTH || width > C4_MAX_WIDTH { #invalidWidth } else if cin != 0 && cin != 1 {
+        #invalidCarryIn
+    } else {
+        am = c4_trunc_n(a, width);
+        bm = c4_trunc_n(b, width);
+        if op == #add || op == #sub {
+            b_eff = if op == #sub { bitXor(bm, -1) } else { bm };
+            r = c4_ref_ripple_add(width, am, b_eff, cin);
+            Carry4RefOut(result: c4_get_i(r, 0), cout: c4_get_i(r, 1))
+        } else {
+            v = c4_ref_cmp_by_code(op_to_code(op), width, am, bm);
+            Carry4RefOut(result: v, cout: v)
+        }
+    }
+}
+
+/// Validates that [plan] uses strictly minimal `ceil(N / 4)` contiguous vertical `CARRY4` cells.
+carry4_validate_plan(plan: Carry4ChainPlan) -> bool | Carry4ArbErr {
+    if plan.width < C4_MIN_WIDTH || plan.width > C4_MAX_WIDTH { #invalidWidth } else if plan.cells.len == 0 {
+        #emptyChain
+    } else if plan.base_x < 0 || plan.base_y < 0 { #invalidPlacement } else {
+        exp_c4 = c4_min_carry4_count(plan.width);
+        if plan.cells.len != exp_c4 || plan.total_carry4 != exp_c4 || plan.total_active_luts != plan.width {
+            #invalidChainLayout
+        } else {
+            st = loop idx {
+                initial .ok = true;
+                while idx < plan.cells.len && ok;
+                c = plan.cells[idx];
+                fs = [c.chain_idx, c.slice_x, c.slice_y, c.bit_lo, c.bit_hi, c.active_lanes];
+                ok' = c.s_lut_init_lo.len == C4_LANES
+                    && c.s_lut_init_hi.len == C4_LANES
+                    && c.di_src.len == C4_LANES
+                    && c4_validate_cell_geom(idx, plan.width, plan.base_x, plan.base_y, c.uses_cyinit, fs);
+            };
+            if st.ok { true } else { #invalidChainLayout }
+        }
+    }
+}
+
+/// Verifies a single `(a, b, cin)` vector by comparing pin-level `CARRY4` simulation to the oracle.
+carry4_verify_case(plan: Carry4ChainPlan, a: int, b: int, cin: int) -> bool | Carry4ArbErr {
+    eff_cin = if plan.dynamic_cin { cin } else { plan.default_cin };
+    match carry4_sim_chain(plan, a, b, eff_cin) {
+        (trace is Carry4SimTrace) -> match carry4_ref_eval(plan.op, plan.width, a, b, eff_cin) {
+            (ref_out is Carry4RefOut) -> trace.result == ref_out.result && trace.cout == ref_out.cout,
+            (err is Carry4ArbErr) -> err,
+        },
+        (err is Carry4ArbErr) -> err,
+    }
+}
+
+local mk_summary(
+    cases: int,
+    mism: int,
+    fa: int,
+    fb: int,
+    fc: int,
+) -> Carry4VerifySummary = Carry4VerifySummary(
+    passed: mism == 0,
+    cases_checked: cases,
+    mismatches: mism,
+    first_fail_a: fa,
+    first_fail_b: fb,
+    first_fail_cin: fc,
+);
+
+/// Exhaustively verifies all `2^N * 2^N` operand pairs (and both carry-ins if `dynamic_cin`) for `N <= 5`.
+carry4_verify_exhaustive(plan: Carry4ChainPlan) -> Carry4VerifySummary | Carry4ArbErr {
+    if plan.width < C4_MIN_WIDTH || plan.width > C4_EXHAUSTIVE_MAX_W { #widthTooLargeForExhaustive } else {
+        lim = shl(1, plan.width);
+        cin_count = if plan.dynamic_cin { 2 } else { 1 };
+        total = lim * lim * cin_count;
+        st = loop k {
+            initial .mism = 0;
+            initial .fa = -1;
+            initial .fb = -1;
+            initial .fc = -1;
+            while k < total;
+            ab = k div cin_count;
+            a = ab div lim;
+            b = ab mod lim;
+            cin = if plan.dynamic_cin { k mod cin_count } else { plan.default_cin };
+            eq_ok = match carry4_verify_case(plan, a, b, cin) { (ok is bool) -> ok, _ -> false };
+            mism' = if eq_ok { mism } else { mism + 1 };
+            fa' = if !eq_ok && fa < 0 { a } else { fa };
+            fb' = if !eq_ok && fb < 0 { b } else { fb };
+            fc' = if !eq_ok && fc < 0 { cin } else { fc };
+        };
+        mk_summary(total, st.mism, st.fa, st.fb, st.fc)
+    }
+}
+
+/// Verifies arbitrary widths up to `N = 64` on parallel operand vectors `(a_vals, b_vals, cin_vals)`.
+carry4_verify_vectors(
+    plan: Carry4ChainPlan,
+    a_vals: [int],
+    b_vals: [int],
+    cin_vals: [int],
+) -> Carry4VerifySummary | Carry4ArbErr {
+    if a_vals.len != b_vals.len || a_vals.len != cin_vals.len { #vectorLengthMismatch } else {
+        st = loop i {
+            initial .mism = 0;
+            initial .fa = -1;
+            initial .fb = -1;
+            initial .fc = -1;
+            while i < a_vals.len;
+            a = a_vals[i];
+            b = b_vals[i];
+            cin = cin_vals[i];
+            eq_ok = match carry4_verify_case(plan, a, b, cin) { (ok is bool) -> ok, _ -> false };
+            mism' = if eq_ok { mism } else { mism + 1 };
+            fa' = if !eq_ok && fa < 0 { a } else { fa };
+            fb' = if !eq_ok && fb < 0 { b } else { fb };
+            fc' = if !eq_ok && fc < 0 { cin } else { fc };
+        };
+        mk_summary(a_vals.len, st.mism, st.fa, st.fb, st.fc)
+    }
+}
+
+/// Emits optional `prjxray-db` Kintex-7 FASM debug feature lines for every `CARRY4` cell in [plan].
+carry4_emit_fasm_lines(plan: Carry4ChainPlan) -> [Utf8String] {
+    st = loop idx {
+        initial .lines = [];
+        while idx < plan.cells.len;
+        cell = plan.cells[idx];
+        cy_f = match cell.cyinit_mode {
+            #const0 -> "PRECYINIT.C0",
+            #const1 -> "PRECYINIT.C1",
+            #dynAx -> "PRECYINIT.AX",
+            #cascadeCi -> "PRECYINIT.CIN",
+        };
+        lines' = c4_append_cell_fasm(
+            lines,
+            cell.slice_x,
+            cell.slice_y,
+            cy_f,
+            cell.active_lanes,
+            cell.s_lut_init_lo,
+            cell.s_lut_init_hi,
+        );
+    };
+    st.lines
+}
