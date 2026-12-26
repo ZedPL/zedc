@@ -1,0 +1,462 @@
+//! Pure-Zed RISC-V 64 (`RV64GC` + `Zbb` + `Zkt`) exact 32-bit Zbb bit-manipulation encoder/lowerer
+//! (`CLZ`/`CTZ`/`CPOP`/`ROL`/`ROR`/`RORI`/`ANDN`/`ORN`/`XNOR`), LP64D ABI caller-owned `sret` (`a0` hidden
+//! ptr) planner & emitters, and 16-byte-aligned `sp` frame bump-arena mark/alloc/rewind lowering
+//! (`PortCaps = []`, zero module-level heap maps).
+
+PortCaps = [];
+
+RV_ARG_GPR = 0;
+
+RV_ARG_FPR = 1;
+
+RV_ARG_F64_IN_GPR = 2;
+
+RV_ARG_STK = 3;
+
+RV_REG_ZERO = 0;
+
+RV_REG_SP = 2;
+
+RV_REG_A0 = 10;
+
+local RV_REG_T5 = 30;
+
+local RV_REG_T6 = 31;
+
+local FEAT_RV64I = 1;
+
+local FEAT_RV64GC = 63;
+
+local FEAT_ZBA = 64;
+
+local FEAT_ZBB = 128;
+
+local FEAT_ZBS = 256;
+
+local FEAT_ZKT = 512;
+
+local OPC_LOAD = 0x03;
+
+local OPC_OP_IMM = 0x13;
+
+local OPC_STORE = 0x23;
+
+local OPC_OP = 0x33;
+
+local OPC_LUI = 0x37;
+
+local MAX_ARENA_FRAME = 16777216;
+
+local MAX_LARGE_OFF = 2147479552;
+
+/// Closed union of supported 64-bit RISC-V `Zbb` bit-manipulation operations.
+type RvZbbOp = #clz | #ctz | #cpop | #rol | #ror | #rori | #andn | #orn | #xnor;
+
+/// Fail-closed error atoms for RV64 Zbb bitop, `sret`, and bump-arena lowering.
+type RvLowerErr = #badReg
+    | #badImm
+    | #badAlign
+    | #badSize
+    | #zbbRequired
+    | #cryptosafeUnsupported
+    | #stackOverflow;
+
+/// Emitted 32-bit RV64 instruction words and little-endian byte encoding.
+struct RvEmitOut { words: [int], bytes: [int], uses_zbb: bool, cryptosafe_ok: bool }
+
+/// Result type for Zbb bitop and `sret` lowering.
+type RvEmitRes = RvEmitOut | RvLowerErr;
+
+/// LP64D ABI call placement plan with optional caller-owned hidden `a0` `sret` buffer.
+struct RvSretPlan {
+    uses_sret: bool,
+    sret_reg: int,
+    sret_off: int,
+    sret_size_aligned: int,
+    gpr_used: int,
+    fpr_used: int,
+    stk_slots: int,
+    arg_kinds: [int],
+    arg_slots: [int],
+}
+
+/// Emitted 16-byte-aligned `sp` frame bump-arena instruction sequence and metadata.
+struct RvArenaEmitOut {
+    words: [int],
+    bytes: [int],
+    alloc_bytes: int,
+    align_bytes: int,
+    sp_aligned_16: bool,
+    cryptosafe_ok: bool,
+}
+
+/// Result type for `sp` frame bump-arena mark/alloc/rewind lowering.
+type RvArenaEmitRes = RvArenaEmitOut | RvLowerErr;
+
+/// Returns the `RV64GC` baseline feature mask (without `Zbb` or `Zkt`).
+rv64_feat_rv64gc() -> int = FEAT_RV64GC;
+
+/// Returns the `RV64GC + Zba + Zbb` feature mask (without `Zkt`).
+rv64_feat_rv64gc_zbb() -> int = bitOr(FEAT_RV64GC, bitOr(FEAT_ZBA, FEAT_ZBB));
+
+/// Returns the `RV64GC + Zba + Zbb + Zbs + Zkt` (`@cryptosafe`-eligible) feature mask.
+rv64_feat_rv64gc_zbb_zkt() -> int = bitOr(rv64_feat_rv64gc_zbb(), bitOr(FEAT_ZBS, FEAT_ZKT));
+
+local has_feat(mask: int, req: int) -> bool = req >= 0 && bitAnd(mask, req) == req;
+
+local zkt_host_ok(mask: int) -> bool = has_feat(mask, bitOr(FEAT_RV64I, FEAT_ZKT));
+
+local ok_reg(r: int) -> bool = r >= 0 && r <= 31;
+
+local ok_dst_nonsp(r: int) -> bool = r > 0 && r <= 31 && r != RV_REG_SP;
+
+local is_pow2(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+local align_up(n: int, a: int) -> int = if n <= 0 then 0 else (n + a - 1) div a * a;
+
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
+
+local gb(xs: [bool], i: int, d: bool) -> bool = xs[i] else #outOfBounds -> d;
+
+local pack_r(opc: int, rd: int, f3: int, rs1: int, rs2: int, f7: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(rs1, 15), shl(rs2, 20)), shl(f7, 25)),
+);
+
+local pack_i(opc: int, rd: int, f3: int, rs1: int, imm12: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+    bitOr(shl(rs1, 15), shl(bitAnd(imm12, 4095), 20)),
+);
+
+local pack_s(opc: int, f3: int, rs1: int, rs2: int, imm12: int) -> int {
+    u = bitAnd(imm12, 4095);
+    pack_r(opc, bitAnd(u, 31), f3, rs1, rs2, bitAnd(shr(u, 5), 127))
+}
+
+local pack_u(opc: int, rd: int, imm20: int) -> int = bitOr(
+    bitOr(opc, shl(rd, 7)),
+    shl(bitAnd(imm20, 1048575), 12),
+);
+
+/// Serializes 32-bit instruction words [ws] to little-endian bytes.
+rv64_words_to_le32(ws: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < ws.len;
+    w = gi(ws, i, 0);
+    bs' = bs
+        .push(bitAnd(w, 255))
+        .push(bitAnd(shr(w, 8), 255))
+        .push(bitAnd(shr(w, 16), 255))
+        .push(bitAnd(shr(w, 24), 255));
+}.bs;
+
+local mk_emit(ws: [int], uses_zbb: bool, feat_mask: int) -> RvEmitOut = RvEmitOut(
+    words: ws,
+    bytes: rv64_words_to_le32(ws),
+    uses_zbb:,
+    cryptosafe_ok: zkt_host_ok(feat_mask),
+);
+
+local emit_imm32(ws: [int], rd: int, val: int) -> [int] {
+    lo_u = bitAnd(val, 4095);
+    lo = if lo_u >= 2048 then lo_u - 4096 else lo_u;
+    hi = bitAnd((val - lo) div 4096, 1048575);
+    w1 = ws.push(pack_u(OPC_LUI, rd, hi));
+    if lo == 0 then w1 else w1.push(pack_i(OPC_OP_IMM, rd, 0, rd, lo))
+}
+
+local enc_u_zbb(rd: int, rs1: int, imm12: int) -> int | RvLowerErr = if !ok_reg(rd)
+    || !ok_reg(rs1) then #badReg else pack_i(OPC_OP_IMM, rd, 1, rs1, imm12);
+
+local enc_r_zbb(rd: int, rs1: int, rs2: int, f3: int, f7: int) -> int | RvLowerErr = if !ok_reg(rd)
+    || !ok_reg(rs1)
+    || !ok_reg(rs2) then #badReg else pack_r(OPC_OP, rd, f3, rs1, rs2, f7);
+
+/// Encodes `CLZ rd, rs1` (`opcode=0x13, funct3=1, imm12=0x600`).
+rv64_enc_clz(rd: int, rs1: int) -> int | RvLowerErr = enc_u_zbb(rd, rs1, 0x600);
+
+/// Encodes `CTZ rd, rs1` (`opcode=0x13, funct3=1, imm12=0x601`).
+rv64_enc_ctz(rd: int, rs1: int) -> int | RvLowerErr = enc_u_zbb(rd, rs1, 0x601);
+
+/// Encodes `CPOP rd, rs1` (`opcode=0x13, funct3=1, imm12=0x602`).
+rv64_enc_cpop(rd: int, rs1: int) -> int | RvLowerErr = enc_u_zbb(rd, rs1, 0x602);
+
+/// Encodes `ROL rd, rs1, rs2` (`opcode=0x33, funct3=1, funct7=0x30`).
+rv64_enc_rol(rd: int, rs1: int, rs2: int) -> int | RvLowerErr = enc_r_zbb(rd, rs1, rs2, 1, 0x30);
+
+/// Encodes `ROR rd, rs1, rs2` (`opcode=0x33, funct3=5, funct7=0x30`).
+rv64_enc_ror(rd: int, rs1: int, rs2: int) -> int | RvLowerErr = enc_r_zbb(rd, rs1, rs2, 5, 0x30);
+
+/// Encodes `RORI rd, rs1, shamt` (`opcode=0x13, funct3=5, imm12=0x600|shamt`, `0 <= shamt <= 63`).
+rv64_enc_rori(rd: int, rs1: int, shamt: int) -> int | RvLowerErr = if !ok_reg(rd) || !ok_reg(rs1) {
+    #badReg
+} else if shamt < 0 || shamt > 63 { #badImm } else { pack_i(OPC_OP_IMM, rd, 5, rs1, bitOr(0x600, shamt)) };
+
+/// Encodes `ANDN rd, rs1, rs2` (`opcode=0x33, funct3=7, funct7=0x20`).
+rv64_enc_andn(rd: int, rs1: int, rs2: int) -> int | RvLowerErr = enc_r_zbb(rd, rs1, rs2, 7, 0x20);
+
+/// Encodes `ORN rd, rs1, rs2` (`opcode=0x33, funct3=6, funct7=0x20`).
+rv64_enc_orn(rd: int, rs1: int, rs2: int) -> int | RvLowerErr = enc_r_zbb(rd, rs1, rs2, 6, 0x20);
+
+/// Encodes `XNOR rd, rs1, rs2` (`opcode=0x33, funct3=4, funct7=0x20`).
+rv64_enc_xnor(rd: int, rs1: int, rs2: int) -> int | RvLowerErr = enc_r_zbb(rd, rs1, rs2, 4, 0x20);
+
+local lower_zbb_fb(op: RvZbbOp, rd: int, rs1: int, rs2: int, shamt: int, fm: int) -> RvEmitRes {
+    scr_ok = rs1 != RV_REG_T5 && rs1 != RV_REG_T6 && rs2 != RV_REG_T5 && rs2 != RV_REG_T6;
+    match op {
+        (#clz | #ctz | #cpop) -> #zbbRequired,
+        (#andn | #orn) -> if rs1 == RV_REG_T5 || rs2 == RV_REG_T5 { #badReg } else {
+            f3 = if op == #andn then 7 else 6;
+            ws = [pack_i(OPC_OP_IMM, RV_REG_T5, 4, rs2, -1), pack_r(OPC_OP, rd, f3, rs1, RV_REG_T5, 0)];
+            mk_emit(ws, false, fm)
+        },
+        #xnor -> mk_emit([pack_r(OPC_OP, rd, 4, rs1, rs2, 0), pack_i(OPC_OP_IMM, rd, 4, rd, -1)], false, fm),
+        #rori -> if shamt < 0 || shamt > 63 { #badImm } else if shamt == 0 {
+            mk_emit([pack_i(OPC_OP_IMM, rd, 0, rs1, 0)], false, fm)
+        } else if rs1 == RV_REG_T5 || rs1 == RV_REG_T6 { #badReg } else {
+            ws = [
+                pack_i(OPC_OP_IMM, RV_REG_T5, 1, rs1, 64 - shamt),
+                pack_i(OPC_OP_IMM, RV_REG_T6, 5, rs1, shamt),
+                pack_r(OPC_OP, rd, 6, RV_REG_T5, RV_REG_T6, 0),
+            ];
+            mk_emit(ws, false, fm)
+        },
+        (#rol | #ror) -> if !scr_ok { #badReg } else {
+            (f3a, f3b) = if op == #rol then (1, 5) else (5, 1);
+            ws = [
+                pack_r(OPC_OP, RV_REG_T5, 0, RV_REG_ZERO, rs2, 0x20),
+                pack_r(OPC_OP, RV_REG_T6, f3a, rs1, rs2, 0),
+                pack_r(OPC_OP, RV_REG_T5, f3b, rs1, RV_REG_T5, 0),
+                pack_r(OPC_OP, rd, 6, RV_REG_T6, RV_REG_T5, 0),
+            ];
+            mk_emit(ws, false, fm)
+        },
+    }
+}
+
+/// Lowers any of the 9 RV64 `Zbb` bitops to its exact 32-bit Zbb instruction (or branchless constant-time
+/// RV64I fallback when `Zbb` is absent), enforcing `Zkt` host gating under `@cryptosafe`.
+rv64_lower_zbb_bitop(
+    op: RvZbbOp,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    shamt: int,
+    feat_mask: int,
+    cryptosafe: bool,
+) -> RvEmitRes {
+    if !ok_reg(rd) || !ok_reg(rs1) || !ok_reg(rs2) { #badReg } else if cryptosafe && !zkt_host_ok(feat_mask) {
+        #cryptosafeUnsupported
+    } else if has_feat(feat_mask, FEAT_ZBB) {
+        w_res = match op {
+            #clz -> rv64_enc_clz(rd, rs1),
+            #ctz -> rv64_enc_ctz(rd, rs1),
+            #cpop -> rv64_enc_cpop(rd, rs1),
+            #rol -> rv64_enc_rol(rd, rs1, rs2),
+            #ror -> rv64_enc_ror(rd, rs1, rs2),
+            #rori -> rv64_enc_rori(rd, rs1, shamt),
+            #andn -> rv64_enc_andn(rd, rs1, rs2),
+            #orn -> rv64_enc_orn(rd, rs1, rs2),
+            #xnor -> rv64_enc_xnor(rd, rs1, rs2),
+        };
+        match w_res { (e is RvLowerErr) -> e, (w is int) -> mk_emit([w], true, feat_mask) }
+    } else { lower_zbb_fb(op, rd, rs1, rs2, shamt, feat_mask) }
+}
+
+/// Plans RV64 LP64D call argument placement with caller-owned `a0` hidden `sret` for `ret_bytes > 16`.
+rv64_plan_sret_call(ret_bytes: int, out_stk_base: int, arg_is_f64: [bool]) -> RvSretPlan | RvLowerErr {
+    if ret_bytes < 0 || out_stk_base < 0 { #badSize } else if bitAnd(out_stk_base, 15) != 0 {
+        #badAlign
+    } else {
+        uses_sret = ret_bytes > 16;
+        st = loop k {
+            initial .kinds: [int] = [];
+            initial .slots: [int] = [];
+            initial .gn = if uses_sret then 1 else 0;
+            initial .fn = 0;
+            initial .sn = 0;
+            while k < arg_is_f64.len;
+            isf = gb(arg_is_f64, k, false);
+            if isf && fn < 8 {
+                (kinds', slots', fn') = (kinds.push(RV_ARG_FPR), slots.push(RV_REG_A0 + fn), fn + 1);
+            } else if isf && gn < 8 {
+                (kinds', slots', gn') = (kinds.push(RV_ARG_F64_IN_GPR), slots.push(RV_REG_A0 + gn), gn + 1);
+            } else if !isf && gn < 8 {
+                (kinds', slots', gn') = (kinds.push(RV_ARG_GPR), slots.push(RV_REG_A0 + gn), gn + 1);
+            } else {
+                (kinds', slots', sn') = (kinds.push(RV_ARG_STK), slots.push(sn), sn + 1);
+            };
+        };
+        sret_off = if uses_sret then out_stk_base + align_up(st.sn * 8, 16) else 0;
+        RvSretPlan(
+            uses_sret:,
+            sret_reg: if uses_sret then RV_REG_A0 else -1,
+            sret_off:,
+            sret_size_aligned: if uses_sret then align_up(ret_bytes, 16) else 0,
+            gpr_used: st.gn,
+            fpr_used: st.fn,
+            stk_slots: st.sn,
+            arg_kinds: st.kinds,
+            arg_slots: st.slots,
+        )
+    }
+}
+
+/// Emits caller-side hidden `a0` `sret` pointer setup (`a0 = sp + sret_off`) with 16-byte alignment check.
+rv64_emit_sret_caller_setup(sret_off: int, feat_mask: int, cryptosafe: bool) -> RvEmitRes = if cryptosafe
+    && !zkt_host_ok(feat_mask) { #cryptosafeUnsupported } else if sret_off < 0 || sret_off > MAX_LARGE_OFF {
+    #badSize
+} else if bitAnd(sret_off, 15) != 0 { #badAlign } else if sret_off <= 2047 {
+    mk_emit([pack_i(OPC_OP_IMM, RV_REG_A0, 0, RV_REG_SP, sret_off)], false, feat_mask)
+} else {
+    ws = emit_imm32([], RV_REG_T5, sret_off).push(pack_r(OPC_OP, RV_REG_A0, 0, RV_REG_SP, RV_REG_T5, 0));
+    mk_emit(ws, false, feat_mask)
+};
+
+local emit_base_mem(ws: [int], is_st: bool, base: int, reg: int, off: int) -> [int] = if off <= 2047 {
+    ws.push(if is_st then pack_s(OPC_STORE, 3, base, reg, off) else pack_i(OPC_LOAD, reg, 3, base, off))
+} else {
+    w1 = emit_imm32(ws, RV_REG_T5, off).push(pack_r(OPC_OP, RV_REG_T5, 0, base, RV_REG_T5, 0));
+    w1.push(if is_st then pack_s(OPC_STORE, 3, RV_REG_T5, reg, 0) else pack_i(OPC_LOAD, reg, 3, RV_REG_T5, 0))
+};
+
+/// Emits callee-side `sd` stores into the caller-owned `sret` buffer (`sret_ptr_reg + field_offs[i]`).
+rv64_emit_sret_callee_store_fields(
+    sret_ptr_reg: int,
+    src_regs: [int],
+    field_offs: [int],
+    restore_a0: bool,
+    feat_mask: int,
+    cryptosafe: bool,
+) -> RvEmitRes {
+    if cryptosafe && !zkt_host_ok(feat_mask) { #cryptosafeUnsupported } else if !ok_dst_nonsp(sret_ptr_reg)
+        || sret_ptr_reg == RV_REG_T5 { #badReg } else if src_regs.len != field_offs.len { #badSize } else {
+        st = loop i {
+            initial .ws: [int] = [];
+            initial .err: RvLowerErr | #ok = #ok;
+            while i < src_regs.len && err == #ok;
+            (sr, off) = (gi(src_regs, i, -1), gi(field_offs, i, -1));
+            if !ok_reg(sr) || off > 2047 && sr == RV_REG_T5 {
+                err' = #badReg;
+            } else if off < 0 || off > MAX_LARGE_OFF {
+                err' = #badSize;
+            } else if bitAnd(off, 7) != 0 {
+                err' = #badAlign;
+            } else {
+                ws' = emit_base_mem(ws, true, sret_ptr_reg, sr, off);
+            };
+        };
+        match st.err {
+            #ok -> {
+                wf = if restore_a0 && sret_ptr_reg != RV_REG_A0 then st.ws.push(
+                    pack_i(OPC_OP_IMM, RV_REG_A0, 0, sret_ptr_reg, 0),
+                ) else st.ws;
+                mk_emit(wf, false, feat_mask)
+            },
+            e -> e,
+        }
+    }
+}
+
+/// Emits caller-side `ld` reads from the caller-owned `sret` buffer (`sp + sret_off + field_offs[i]`).
+rv64_emit_sret_caller_load_fields(
+    sret_off: int,
+    dst_regs: [int],
+    field_offs: [int],
+    feat_mask: int,
+    cryptosafe: bool,
+) -> RvEmitRes {
+    if cryptosafe && !zkt_host_ok(feat_mask) { #cryptosafeUnsupported } else if sret_off < 0
+        || sret_off > MAX_LARGE_OFF { #badSize } else if bitAnd(sret_off, 15) != 0 {
+        #badAlign
+    } else if dst_regs.len != field_offs.len { #badSize } else {
+        st = loop i {
+            initial .ws: [int] = [];
+            initial .err: RvLowerErr | #ok = #ok;
+            while i < dst_regs.len && err == #ok;
+            (dr, fo) = (gi(dst_regs, i, -1), gi(field_offs, i, -1));
+            tot = sret_off + fo;
+            if !ok_dst_nonsp(dr) {
+                err' = #badReg;
+            } else if fo < 0 || tot > MAX_LARGE_OFF {
+                err' = #badSize;
+            } else if bitAnd(fo, 7) != 0 {
+                err' = #badAlign;
+            } else {
+                ws' = emit_base_mem(ws, false, RV_REG_SP, dr, tot);
+            };
+        };
+        match st.err { #ok -> mk_emit(st.ws, false, feat_mask), e -> e }
+    }
+}
+
+local mk_arena_out(ws: [int], alloc_b: int, align_b: int, fm: int) -> RvArenaEmitOut = RvArenaEmitOut(
+    words: ws,
+    bytes: rv64_words_to_le32(ws),
+    alloc_bytes: alloc_b,
+    align_bytes: align_b,
+    sp_aligned_16: bitAnd(alloc_b, 15) == 0 && bitAnd(align_b, 15) == 0,
+    cryptosafe_ok: zkt_host_ok(fm),
+);
+
+/// Emits bump-arena `mark` (`addi mark_reg, sp, 0`), capturing the 16-byte-aligned frame stack pointer.
+rv64_emit_arena_mark(mark_reg: int, feat_mask: int, cryptosafe: bool) -> RvArenaEmitRes = if cryptosafe
+    && !zkt_host_ok(feat_mask) { #cryptosafeUnsupported } else if !ok_dst_nonsp(mark_reg) { #badReg } else {
+    mk_arena_out([pack_i(OPC_OP_IMM, mark_reg, 0, RV_REG_SP, 0)], 0, 16, feat_mask)
+};
+
+/// Emits 16-byte-aligned `sp` bump-arena allocation (`dst_reg = sp'`,
+/// `sp' <= sp - align_up(size, max(16, align))`).
+rv64_emit_arena_alloc(
+    dst_reg: int,
+    size_bytes: int,
+    align_bytes: int,
+    tmp_reg: int,
+    feat_mask: int,
+    cryptosafe: bool,
+) -> RvArenaEmitRes {
+    if cryptosafe && !zkt_host_ok(feat_mask) { #cryptosafeUnsupported } else if !ok_dst_nonsp(dst_reg) {
+        #badReg
+    } else if size_bytes < 0 { #badSize } else if size_bytes > MAX_ARENA_FRAME {
+        #stackOverflow
+    } else if !is_pow2(align_bytes) || align_bytes > 2048 { #badAlign } else {
+        eff_align = if align_bytes < 16 then 16 else align_bytes;
+        alloc_b = align_up(size_bytes, eff_align);
+        if alloc_b > MAX_ARENA_FRAME { #stackOverflow } else if alloc_b > 2048
+            && (!ok_dst_nonsp(tmp_reg) || tmp_reg == dst_reg) { #badReg } else {
+            w1 = if alloc_b == 0 { [] } else if alloc_b <= 2048 {
+                [pack_i(OPC_OP_IMM, RV_REG_SP, 0, RV_REG_SP, -alloc_b)]
+            } else {
+                emit_imm32([], tmp_reg, alloc_b).push(pack_r(OPC_OP, RV_REG_SP, 0, RV_REG_SP, tmp_reg, 0x20))
+            };
+            w2 = if eff_align > 16 then w1.push(
+                pack_i(OPC_OP_IMM, RV_REG_SP, 7, RV_REG_SP, -eff_align),
+            ) else w1;
+            mk_arena_out(w2.push(pack_i(OPC_OP_IMM, dst_reg, 0, RV_REG_SP, 0)), alloc_b, eff_align, feat_mask)
+        }
+    }
+}
+
+/// Emits bump-arena `rewind` (`addi sp, mark_reg, 0`), with optional constant-time `sd x0, k*8(sp)` scrub.
+rv64_emit_arena_rewind(
+    mark_reg: int,
+    zeroize_bytes: int,
+    feat_mask: int,
+    cryptosafe: bool,
+) -> RvArenaEmitRes {
+    if cryptosafe && !zkt_host_ok(feat_mask) { #cryptosafeUnsupported } else if !ok_dst_nonsp(mark_reg) {
+        #badReg
+    } else if zeroize_bytes < 0 { #badSize } else if zeroize_bytes > 2048 { #stackOverflow } else if bitAnd(
+        zeroize_bytes,
+        7,
+    )
+        != 0 { #badAlign } else {
+        n_slots = zeroize_bytes div 8;
+        w0 = loop k {
+            initial .ws: [int] = [];
+            while k < n_slots;
+            ws' = ws.push(pack_s(OPC_STORE, 3, RV_REG_SP, RV_REG_ZERO, k * 8));
+        }.ws;
+        mk_arena_out(w0.push(pack_i(OPC_OP_IMM, RV_REG_SP, 0, mark_reg, 0)), 0, 16, feat_mask)
+    }
+}
