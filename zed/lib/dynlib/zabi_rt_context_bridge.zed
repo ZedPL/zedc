@@ -1,0 +1,473 @@
+//! Pure-Zed (`PortCaps = []`) Single Shared `ZedRtContext` Allocator and Perceus RC-Table Handshake Protocol
+//! across Zed Dynamic Libraries (`zed/lib/dynlib/zabi_rt_context_bridge.zed`).
+//!
+//! Models host-owned allocator and Perceus RC table registration, fail-closed rejection on mismatched RC
+//! layout versions/headers/alignment/ABI tags, cross-dylib owned and borrowed transfers with strict refcount
+//! conservation, borrow-protected drops, and COW uniqueness preservation.
+
+PortCaps = [];
+
+import dynlib.zabi_rt_context_bridge_helpers.{
+    BorrowToken,
+    BridgeErr,
+    DylibHandshakeReq,
+    DylibSlot,
+    RcLayoutDesc,
+    RcObjectEntry,
+    ZedRtContext,
+    default_rc_layout,
+    expand_obj_vecs,
+    find_dylib_slot,
+    find_obj_slot,
+    host_dylib_id,
+    max_dylibs,
+    max_rc_limit,
+    validate_handshake_layout,
+    zero_int_vec,
+};
+
+/// Creates a fresh host-owned `ZedRtContext` with host slot 0 bound to [host_alloc_table_id] and
+/// [host_rc_table_id].
+rt_context_new(host_alloc_table_id: int, host_rc_table_id: int) -> ZedRtContext {
+    host_slot = DylibSlot(
+        dylib_id: host_dylib_id(),
+        active: true,
+        layout_verified: true,
+        alloc_table_bound: true,
+        rc_table_bound: true,
+        cow_fastpath_enabled: true,
+        owned_refs: 0,
+        borrowed_in: 0,
+        allocs_performed: 0,
+        drops_performed: 0,
+        cow_in_place: 0,
+        cow_clones: 0,
+    );
+    ZedRtContext(
+        host_layout: default_rc_layout(),
+        host_alloc_table_id:,
+        host_rc_table_id:,
+        dylibs: [host_slot],
+        objects: [],
+        next_obj_id: 1,
+        total_allocs: 0,
+        total_frees: 0,
+        total_transfers_owned: 0,
+        total_transfers_borrowed: 0,
+        total_transfers_dup: 0,
+        total_cow_in_place: 0,
+        total_cow_clones: 0,
+        rejected_handshakes: 0,
+    )
+}
+
+/// Resolves an active dylib slot index for [dylib_id], failing closed if unregistered or inactive.
+local require_active_dylib(ctx: ZedRtContext, dylib_id: int) -> #ok(int) | #err(BridgeErr) {
+    slot = find_dylib_slot(ctx.dylibs, dylib_id);
+    if slot < 0 || !ctx.dylibs[slot].active { #err(#dylibNotRegistered) } else { #ok(slot) }
+}
+
+/// Resolves a live RC table entry index for `(obj_id, gen)`, failing closed on missing, freed, or stale
+/// generation handles.
+local require_live_obj(ctx: ZedRtContext, obj_id: int, gen: int) -> #ok(int) | #err(BridgeErr) {
+    idx = find_obj_slot(ctx.objects, obj_id);
+    if idx < 0 { #err(#invalidObject) } else {
+        o = ctx.objects[idx];
+        if !o.live { #err(#useAfterFree) } else if o.generation != gen { #err(#generationMismatch) } else {
+            #ok(idx)
+        }
+    }
+}
+
+/// Registers a Zed dynamic library into the single shared host allocator and Perceus RC table after
+/// fail-closed layout verification.
+register_dylib(ctx: ZedRtContext, req: DylibHandshakeReq) -> #ok(ZedRtContext) | #err(BridgeErr) {
+    if req.dylib_id <= host_dylib_id() { #err(#invalidDylibId) } else {
+        match validate_handshake_layout(ctx.host_layout, req.layout) {
+            #err(e) -> #err(e),
+            #ok(_) -> {
+                existing = find_dylib_slot(ctx.dylibs, req.dylib_id);
+                if existing >= 0 {
+                    d_old = ctx.dylibs[existing];
+                    if d_old.active { #err(#duplicateDylibId) } else {
+                        d_re = d_old with {
+                            active = true,
+                            layout_verified = true,
+                            alloc_table_bound = true,
+                            rc_table_bound = true,
+                            cow_fastpath_enabled = req.wants_cow_fastpath,
+                        };
+                        #ok(ctx with { dylibs = ctx.dylibs.set(existing, d_re) })
+                    }
+                } else if ctx.dylibs.len >= max_dylibs() { #err(#dylibCapacityExceeded) } else {
+                    slot = DylibSlot(
+                        dylib_id: req.dylib_id,
+                        active: true,
+                        layout_verified: true,
+                        alloc_table_bound: true,
+                        rc_table_bound: true,
+                        cow_fastpath_enabled: req.wants_cow_fastpath,
+                        owned_refs: 0,
+                        borrowed_in: 0,
+                        allocs_performed: 0,
+                        drops_performed: 0,
+                        cow_in_place: 0,
+                        cow_clones: 0,
+                    );
+                    #ok(ctx with { dylibs = ctx.dylibs.push(slot), objects = expand_obj_vecs(ctx.objects) })
+                }
+            },
+        }
+    }
+}
+
+/// Executes [register_dylib] and records any fail-closed rejection in `rejected_handshakes`.
+handshake_register_audited(ctx: ZedRtContext, req: DylibHandshakeReq) -> (
+    ZedRtContext,
+    #ok(int) | #err(BridgeErr),
+) = match register_dylib(ctx, req) {
+    #ok(ctx1) -> (ctx1, #ok(req.dylib_id)),
+    #err(e) -> (ctx with { rejected_handshakes = ctx.rejected_handshakes + 1 }, #err(e)),
+};
+
+/// Unregisters a non-host dynamic library only when it holds zero owned references and zero active borrows.
+unregister_dylib(ctx: ZedRtContext, dylib_id: int) -> #ok(ZedRtContext) | #err(BridgeErr) {
+    if dylib_id == host_dylib_id() { #err(#invalidDylibId) } else {
+        match require_active_dylib(ctx, dylib_id) {
+            #err(e) -> #err(e),
+            #ok(slot) -> {
+                d = ctx.dylibs[slot];
+                if d.owned_refs != 0 || d.borrowed_in != 0 { #err(#dylibStillHoldsRefs) } else {
+                    d_off = d with {
+                        active = false,
+                        alloc_table_bound = false,
+                        rc_table_bound = false,
+                        cow_fastpath_enabled = false,
+                    };
+                    #ok(ctx with { dylibs = ctx.dylibs.set(slot, d_off) })
+                }
+            },
+        }
+    }
+}
+
+/// Allocates a new host-owned Perceus RC object on behalf of [dylib_id], returning
+/// `(ctx, obj_id, generation)`.
+ctx_alloc(ctx: ZedRtContext, dylib_id: int, payload_bytes: int, init_val: int) -> #ok(
+    (ZedRtContext, int, int),
+)
+    | #err(BridgeErr) {
+    if payload_bytes <= 0 { #err(#invalidSize) } else {
+        match require_active_dylib(ctx, dylib_id) {
+            #err(e) -> #err(e),
+            #ok(slot) -> {
+                oid = ctx.next_obj_id;
+                gen = 1;
+                own_vec = zero_int_vec(ctx.dylibs.len).set(slot, 1);
+                bor_vec = zero_int_vec(ctx.dylibs.len);
+                entry = RcObjectEntry(
+                    obj_id: oid,
+                    live: true,
+                    creator_dylib: dylib_id,
+                    payload_bytes:,
+                    payload_val: init_val,
+                    strong_rc: 1,
+                    active_borrows: 0,
+                    generation: gen,
+                    owner_counts: own_vec,
+                    borrow_counts: bor_vec,
+                );
+                d = ctx.dylibs[slot];
+                d_next = d with { owned_refs = d.owned_refs + 1, allocs_performed = d.allocs_performed + 1 };
+                ctx_next = ctx with {
+                    dylibs = ctx.dylibs.set(slot, d_next),
+                    objects = ctx.objects.push(entry),
+                    next_obj_id = oid + 1,
+                    total_allocs = ctx.total_allocs + 1,
+                };
+                #ok((ctx_next, oid, gen))
+            },
+        }
+    }
+}
+
+/// Increments the Perceus strong refcount for [dylib_id] on `(obj_id, gen)` when [dylib_id] already owns a
+/// reference.
+ctx_rc_dup(ctx: ZedRtContext, dylib_id: int, obj_id: int, gen: int) -> #ok(ZedRtContext) | #err(BridgeErr) {
+    match require_active_dylib(ctx, dylib_id) {
+        #err(e) -> #err(e),
+        #ok(slot) -> match require_live_obj(ctx, obj_id, gen) {
+            #err(e) -> #err(e),
+            #ok(oidx) -> {
+                o = ctx.objects[oidx];
+                if o.owner_counts[slot] <= 0 { #err(#notOwner) } else if o.strong_rc >= max_rc_limit() {
+                    #err(#rcOverflow)
+                } else {
+                    o_next = o with {
+                        strong_rc = o.strong_rc + 1,
+                        owner_counts = o.owner_counts.set(slot, o.owner_counts[slot] + 1),
+                    };
+                    d = ctx.dylibs[slot];
+                    d_next = d with { owned_refs = d.owned_refs + 1 };
+                    #ok(
+                        ctx with {
+                            dylibs = ctx.dylibs.set(slot, d_next),
+                            objects = ctx.objects.set(oidx, o_next),
+                        },
+                    )
+                }
+            },
+        },
+    }
+}
+
+/// Drops one strong reference owned by [dylib_id] on `(obj_id, gen)`, failing closed if dropping to zero
+/// while any cross-dylib borrow is still active.
+ctx_rc_drop(ctx: ZedRtContext, dylib_id: int, obj_id: int, gen: int) -> #ok((ZedRtContext, bool))
+    | #err(BridgeErr) {
+    match require_active_dylib(ctx, dylib_id) {
+        #err(e) -> #err(e),
+        #ok(slot) -> match require_live_obj(ctx, obj_id, gen) {
+            #err(e) -> #err(e),
+            #ok(oidx) -> {
+                o = ctx.objects[oidx];
+                if o.owner_counts[slot] <= 0 { #err(#notOwner) } else if o.strong_rc == 1
+                    && o.active_borrows > 0 { #err(#activeBorrowConflict) } else {
+                    rc_next = o.strong_rc - 1;
+                    freed = rc_next == 0;
+                    o_next = o with {
+                        live = !freed,
+                        strong_rc = rc_next,
+                        generation = if freed { o.generation + 1 } else { o.generation },
+                        owner_counts = o.owner_counts.set(slot, o.owner_counts[slot] - 1),
+                    };
+                    d = ctx.dylibs[slot];
+                    d_next = d with {
+                        owned_refs = d.owned_refs - 1,
+                        drops_performed = d.drops_performed + 1,
+                    };
+                    ctx_next = ctx with {
+                        dylibs = ctx.dylibs.set(slot, d_next),
+                        objects = ctx.objects.set(oidx, o_next),
+                        total_frees = ctx.total_frees + if freed { 1 } else { 0 },
+                    };
+                    #ok((ctx_next, freed))
+                }
+            },
+        },
+    }
+}
+
+/// Returns true iff `(obj_id, gen)` is live with `strong_rc == 1` and `active_borrows == 0`.
+ctx_rc_is_unique(ctx: ZedRtContext, obj_id: int, gen: int) -> #ok(bool)
+    | #err(BridgeErr) = match require_live_obj(ctx, obj_id, gen) {
+    #err(e) -> #err(e),
+    #ok(oidx) -> {
+        o = ctx.objects[oidx];
+        #ok(o.strong_rc == 1 && o.active_borrows == 0)
+    },
+};
+
+/// Reads the payload value of `(obj_id, gen)` on behalf of [dylib_id], requiring either an owned reference or
+/// an active borrow held by [dylib_id].
+ctx_read_payload(ctx: ZedRtContext, dylib_id: int, obj_id: int, gen: int) -> #ok(int) | #err(BridgeErr) {
+    match require_active_dylib(ctx, dylib_id) {
+        #err(e) -> #err(e),
+        #ok(slot) -> match require_live_obj(ctx, obj_id, gen) {
+            #err(e) -> #err(e),
+            #ok(oidx) -> {
+                o = ctx.objects[oidx];
+                if o.owner_counts[slot] <= 0 && o.borrow_counts[slot] <= 0 { #err(#notOwner) } else {
+                    #ok(o.payload_val)
+                }
+            },
+        },
+    }
+}
+
+/// Moves one owned strong reference across the dylib boundary from [src_dylib] to [dst_dylib] with exact
+/// Perceus refcount conservation (`strong_rc` unchanged) and COW uniqueness preservation.
+transfer_owned(ctx: ZedRtContext, src_dylib: int, dst_dylib: int, obj_id: int, gen: int) -> #ok(ZedRtContext)
+    | #err(BridgeErr) {
+    if src_dylib == dst_dylib { #err(#selfTransferInvalid) } else {
+        match (require_active_dylib(ctx, src_dylib), require_active_dylib(ctx, dst_dylib)) {
+            (#err(e), _) -> #err(e),
+            (_, #err(e)) -> #err(e),
+            (#ok(s_slot), #ok(d_slot)) -> match require_live_obj(ctx, obj_id, gen) {
+                #err(e) -> #err(e),
+                #ok(oidx) -> {
+                    o = ctx.objects[oidx];
+                    if o.owner_counts[s_slot] <= 0 { #err(#notOwner) } else {
+                        oc1 = o.owner_counts.set(s_slot, o.owner_counts[s_slot] - 1);
+                        oc2 = oc1.set(d_slot, oc1[d_slot] + 1);
+                        o_next = o with { owner_counts = oc2 };
+                        ds = ctx.dylibs[s_slot];
+                        dd = ctx.dylibs[d_slot];
+                        d1 = ctx.dylibs.set(s_slot, ds with { owned_refs = ds.owned_refs - 1 });
+                        d2 = d1.set(d_slot, dd with { owned_refs = dd.owned_refs + 1 });
+                        #ok(
+                            ctx with {
+                                dylibs = d2,
+                                objects = ctx.objects.set(oidx, o_next),
+                                total_transfers_owned = ctx.total_transfers_owned + 1,
+                            },
+                        )
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Clones a strong reference across the dylib boundary from [src_dylib] to [dst_dylib] (`strong_rc + 1`).
+transfer_shared_dup(ctx: ZedRtContext, src_dylib: int, dst_dylib: int, obj_id: int, gen: int) -> #ok(
+    ZedRtContext,
+)
+    | #err(BridgeErr) {
+    if src_dylib == dst_dylib { #err(#selfTransferInvalid) } else {
+        match (require_active_dylib(ctx, src_dylib), require_active_dylib(ctx, dst_dylib)) {
+            (#err(e), _) -> #err(e),
+            (_, #err(e)) -> #err(e),
+            (#ok(s_slot), #ok(d_slot)) -> match require_live_obj(ctx, obj_id, gen) {
+                #err(e) -> #err(e),
+                #ok(oidx) -> {
+                    o = ctx.objects[oidx];
+                    if o.owner_counts[s_slot] <= 0 { #err(#notOwner) } else if o.strong_rc >= max_rc_limit() {
+                        #err(#rcOverflow)
+                    } else {
+                        o_next = o with {
+                            strong_rc = o.strong_rc + 1,
+                            owner_counts = o.owner_counts.set(d_slot, o.owner_counts[d_slot] + 1),
+                        };
+                        dd = ctx.dylibs[d_slot];
+                        d_next = ctx.dylibs.set(d_slot, dd with { owned_refs = dd.owned_refs + 1 });
+                        #ok(
+                            ctx with {
+                                dylibs = d_next,
+                                objects = ctx.objects.set(oidx, o_next),
+                                total_transfers_dup = ctx.total_transfers_dup + 1,
+                            },
+                        )
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Begins a zero-RC-bump cross-dylib borrowed view from [lender_dylib] to [borrower_dylib].
+transfer_borrow_begin(
+    ctx: ZedRtContext,
+    lender_dylib: int,
+    borrower_dylib: int,
+    obj_id: int,
+    gen: int,
+) -> #ok((ZedRtContext, BorrowToken)) | #err(BridgeErr) {
+    if lender_dylib == borrower_dylib { #err(#selfTransferInvalid) } else {
+        match (require_active_dylib(ctx, lender_dylib), require_active_dylib(ctx, borrower_dylib)) {
+            (#err(e), _) -> #err(e),
+            (_, #err(e)) -> #err(e),
+            (#ok(l_slot), #ok(b_slot)) -> match require_live_obj(ctx, obj_id, gen) {
+                #err(e) -> #err(e),
+                #ok(oidx) -> {
+                    o = ctx.objects[oidx];
+                    if o.owner_counts[l_slot] <= 0 { #err(#notOwner) } else {
+                        o_next = o with {
+                            active_borrows = o.active_borrows + 1,
+                            borrow_counts = o.borrow_counts.set(b_slot, o.borrow_counts[b_slot] + 1),
+                        };
+                        db = ctx.dylibs[b_slot];
+                        d_next = ctx.dylibs.set(b_slot, db with { borrowed_in = db.borrowed_in + 1 });
+                        tok = BorrowToken(
+                            obj_id:,
+                            generation: gen,
+                            lender_dylib:,
+                            borrower_dylib:,
+                            active: true,
+                        );
+                        ctx_next = ctx with {
+                            dylibs = d_next,
+                            objects = ctx.objects.set(oidx, o_next),
+                            total_transfers_borrowed = ctx.total_transfers_borrowed + 1,
+                        };
+                        #ok((ctx_next, tok))
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Ends a scoped cross-dylib borrow identified by [tok], restoring COW uniqueness if `strong_rc == 1` and no
+/// other borrows remain.
+transfer_borrow_end(ctx: ZedRtContext, tok: BorrowToken) -> #ok(ZedRtContext) | #err(BridgeErr) {
+    if !tok.active { #err(#borrowNotHeld) } else {
+        match require_active_dylib(ctx, tok.borrower_dylib) {
+            #err(e) -> #err(e),
+            #ok(b_slot) -> match require_live_obj(ctx, tok.obj_id, tok.generation) {
+                #err(e) -> #err(e),
+                #ok(oidx) -> {
+                    o = ctx.objects[oidx];
+                    if o.borrow_counts[b_slot] <= 0 || o.active_borrows <= 0 { #err(#borrowNotHeld) } else {
+                        o_next = o with {
+                            active_borrows = o.active_borrows - 1,
+                            borrow_counts = o.borrow_counts.set(b_slot, o.borrow_counts[b_slot] - 1),
+                        };
+                        db = ctx.dylibs[b_slot];
+                        d_next = ctx.dylibs.set(b_slot, db with { borrowed_in = db.borrowed_in - 1 });
+                        #ok(ctx with { dylibs = d_next, objects = ctx.objects.set(oidx, o_next) })
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Performs Perceus COW mutation for [dylib_id] on `(obj_id, gen)` with [new_val], returning
+/// `(ctx, res_obj_id, res_gen, was_in_place)`. Mutates in-place iff unique (`strong_rc == 1` and
+/// `active_borrows == 0` with COW fastpath enabled), clones into a fresh host object when shared, and fails
+/// closed on sole-owner active-borrow conflict.
+cow_mutate(ctx: ZedRtContext, dylib_id: int, obj_id: int, gen: int, new_val: int) -> #ok(
+    (ZedRtContext, int, int, bool),
+)
+    | #err(BridgeErr) {
+    match require_active_dylib(ctx, dylib_id) {
+        #err(e) -> #err(e),
+        #ok(slot) -> match require_live_obj(ctx, obj_id, gen) {
+            #err(e) -> #err(e),
+            #ok(oidx) -> {
+                o = ctx.objects[oidx];
+                d = ctx.dylibs[slot];
+                if o.owner_counts[slot] <= 0 { #err(#notOwner) } else if o.strong_rc == 1
+                    && o.active_borrows > 0 { #err(#activeBorrowConflict) } else if o.strong_rc == 1
+                    && o.active_borrows == 0
+                    && d.cow_fastpath_enabled {
+                    o_next = o with { payload_val = new_val };
+                    d_next = d with { cow_in_place = d.cow_in_place + 1 };
+                    ctx_next = ctx with {
+                        dylibs = ctx.dylibs.set(slot, d_next),
+                        objects = ctx.objects.set(oidx, o_next),
+                        total_cow_in_place = ctx.total_cow_in_place + 1,
+                    };
+                    #ok((ctx_next, obj_id, gen, true))
+                } else {
+                    match ctx_alloc(ctx, dylib_id, o.payload_bytes, new_val) {
+                        #err(e) -> #err(e),
+                        #ok((ctx1, clone_id, clone_gen)) -> match ctx_rc_drop(ctx1, dylib_id, obj_id, gen) {
+                            #err(e) -> #err(e),
+                            #ok((ctx2, _)) -> {
+                                d2 = ctx2.dylibs[slot];
+                                d2_next = d2 with { cow_clones = d2.cow_clones + 1 };
+                                ctx3 = ctx2 with {
+                                    dylibs = ctx2.dylibs.set(slot, d2_next),
+                                    total_cow_clones = ctx2.total_cow_clones + 1,
+                                };
+                                #ok((ctx3, clone_id, clone_gen, false))
+                            },
+                        },
+                    }
+                }
+            },
+        },
+    }
+}
