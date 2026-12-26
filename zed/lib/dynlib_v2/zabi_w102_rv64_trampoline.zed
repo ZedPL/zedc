@@ -1,0 +1,483 @@
+//! Pure-Zed (`PortCaps = []`) RISC-V 64 `auipc`/`ld`/`jalr` PC-relative ZABI v1 GOT-slot trampoline encoder,
+//! fail-closed verifier, table builder, and ABI register-preservation simulator.
+//!
+//! Encodes and verifies canonical 12-byte (3-word, little-endian) RV64I GOT-slot trampolines:
+//! - Tail trampoline: `AUIPC t1, hi20` ; `LD t1, lo12(t1)` ; `JALR zero, t1, 0`
+//! - Direct callsite: `AUIPC t1, hi20` ; `LD t1, lo12(t1)` ; `JALR ra, t1, 0`
+//!
+//! Enforces exact `+0x800` signed 12-bit carry compensation across `[-0x80000800, +0x7FFFF7FF]`, 4-byte PC
+//! alignment, 8-byte GOT-slot alignment, and strict LP64D / ZABI v1 preservation of `a0..a7` (`x10..x17`),
+//! `s0..s11` (`x8..x9`, `x18..x27`), `sp`/`gp`/`tp` (`x2..x4`), and `ra` (`x1`) on tail trampolines.
+
+PortCaps = [];
+
+local RV_WORD_NOP = 0x00000013;
+
+local RV_MASK_RA = 0x00000002;
+
+local RV_MASK_FIXED = 0x0000001C;
+
+local RV_MASK_ARGS = 0x0003FC00;
+
+local RV_MASK_SAVED = 0x0FFC0300;
+
+local RV_DELTA_MIN = -2147485696;
+
+local RV_DELTA_MAX = 2147481599;
+
+type Rv64DispatchKind = #tailTrampoline | #directCall;
+
+type Rv64RegClass = #regZero | #regRa | #regFixed | #regTemp | #regSaved | #regArg | #regInvalid;
+
+type Rv64TrampErr = #unalignedPc
+    | #unalignedGotSlot
+    | #unalignedGotBase
+    | #badSlotIndex
+    | #badSlotCount
+    | #badStride
+    | #deltaOutOfRange
+    | #regionOverlap
+    | #clobbersArgReg
+    | #clobbersCalleeSaved
+    | #clobbersFixedReg
+    | #invalidReg
+    | #badByteLen
+    | #badByteVal
+    | #badWordVal
+    | #badOpcode
+    | #badFunct3
+    | #badJalrImm
+    | #badLinkReg
+    | #scratchRegMismatch
+    | #targetMismatch
+    | #kindMismatch
+    | #unalignedCallee
+    | #abiViolation;
+
+struct Rv64PcRelSplit { hi20: int, lo12: int, delta: int }
+
+struct Rv64Trampoline {
+    pc: int,
+    got_slot_va: int,
+    kind: Rv64DispatchKind,
+    scratch_reg: int,
+    link_reg: int,
+    hi20: int,
+    lo12: int,
+    delta: int,
+    auipc_word: int,
+    ld_word: int,
+    jalr_word: int,
+    clobber_mask: int,
+}
+
+struct Rv64AbiAudit {
+    kind: Rv64DispatchKind,
+    scratch_reg: int,
+    link_reg: int,
+    clobber_mask: int,
+    preserves_args_a0_a7: bool,
+    preserves_saved_s0_s11: bool,
+    preserves_fixed_sp_gp_tp: bool,
+    preserves_ra: bool,
+    resolved_got_slot_va: int,
+    delta: int,
+}
+
+struct Rv64TrampTable {
+    base_pc: int,
+    got_base_va: int,
+    slot_count: int,
+    stride_bytes: int,
+    kind: Rv64DispatchKind,
+    scratch_reg: int,
+    entries: [Rv64Trampoline],
+    code_bytes: [int],
+}
+
+struct Rv64SimState { pc: int, ra: int, sp: int, gp: int, tp: int, arg_regs: [int], saved_regs: [int] }
+
+struct Rv64SimResult {
+    next_pc: int,
+    final_ra: int,
+    got_load_va: int,
+    args_preserved: bool,
+    saved_preserved: bool,
+    fixed_preserved: bool,
+    ra_contract_ok: bool,
+}
+
+rv64_tramp_size_bytes() -> int = 12;
+
+rv64_tramp_default_scratch() -> int = 6;
+
+rv64_tramp_min_delta() -> int = RV_DELTA_MIN;
+
+rv64_tramp_max_delta() -> int = RV_DELTA_MAX;
+
+rv64_tramp_arg_mask() -> int = RV_MASK_ARGS;
+
+rv64_tramp_callee_saved_mask() -> int = RV_MASK_SAVED;
+
+rv64_tramp_classify_reg(reg: int) -> Rv64RegClass = if reg < 0 || reg > 31 { #regInvalid } else if reg == 0 {
+    #regZero
+} else if reg == 1 { #regRa } else if reg >= 2 && reg <= 4 { #regFixed } else if reg >= 10 && reg <= 17 {
+    #regArg
+} else if reg == 8 || reg == 9 || reg >= 18 && reg <= 27 { #regSaved } else if reg >= 5 && reg <= 7
+    || reg >= 28 && reg <= 31 { #regTemp } else { #regInvalid };
+
+rv64_tramp_is_valid_scratch(reg: int) -> bool = match rv64_tramp_classify_reg(reg) {
+    #regTemp -> true,
+    _ -> false,
+};
+
+rv64_tramp_validate_scratch(reg: int) -> int | Rv64TrampErr = match rv64_tramp_classify_reg(reg) {
+    #regTemp -> reg,
+    #regArg -> #clobbersArgReg,
+    #regSaved -> #clobbersCalleeSaved,
+    #regZero -> #clobbersFixedReg,
+    #regRa -> #clobbersFixedReg,
+    #regFixed -> #clobbersFixedReg,
+    #regInvalid -> #invalidReg,
+};
+
+rv64_tramp_sign_ext_12(u12: int) -> int {
+    m = bitAnd(u12, 4095);
+    if m >= 2048 { m - 4096 } else { m }
+}
+
+rv64_tramp_sign_ext_20(u20: int) -> int {
+    m = bitAnd(u20, 1048575);
+    if m >= 524288 { m - 1048576 } else { m }
+}
+
+rv64_tramp_split_pcrel(delta: int) -> Rv64PcRelSplit | Rv64TrampErr = if delta < RV_DELTA_MIN
+    || delta > RV_DELTA_MAX { #deltaOutOfRange } else {
+    adj = delta + 2048;
+    hi20 = (adj - bitAnd(adj, 4095)) div 4096;
+    lo12 = delta - hi20 * 4096;
+    if hi20 < -524288 || hi20 > 524287 || lo12 < -2048 || lo12 > 2047 { #deltaOutOfRange } else {
+        Rv64PcRelSplit(hi20:, lo12:, delta:)
+    }
+};
+
+rv64_tramp_encode_auipc(rd: int, hi20: int) -> int = bitOr(
+    bitOr(shl(bitAnd(hi20, 1048575), 12), shl(bitAnd(rd, 31), 7)),
+    0x17,
+);
+
+rv64_tramp_encode_ld(rd: int, rs1: int, lo12: int) -> int {
+    lo = bitOr(bitOr(shl(3, 12), shl(bitAnd(rd, 31), 7)), 0x03);
+    bitOr(bitOr(shl(bitAnd(lo12, 4095), 20), shl(bitAnd(rs1, 31), 15)), lo)
+}
+
+rv64_tramp_encode_jalr(rd: int, rs1: int, imm12: int) -> int {
+    lo = bitOr(shl(bitAnd(rd, 31), 7), 0x67);
+    bitOr(bitOr(shl(bitAnd(imm12, 4095), 20), shl(bitAnd(rs1, 31), 15)), lo)
+}
+
+local same_kind(a: Rv64DispatchKind, b: Rv64DispatchKind) -> bool = match a {
+    #tailTrampoline -> match b { #tailTrampoline -> true, #directCall -> false },
+    #directCall -> match b { #tailTrampoline -> false, #directCall -> true },
+};
+
+local clobber_mask_for(scratch_reg: int, link_reg: int) -> int {
+    s_bit = shl(1, scratch_reg);
+    if link_reg == 0 { s_bit } else { bitOr(s_bit, shl(1, link_reg)) }
+}
+
+local push_u32_le(out: [int], w: int) -> [int] = out
+    .push(bitAnd(w, 255))
+    .push(bitAnd(shr(w, 8), 255))
+    .push(bitAnd(shr(w, 16), 255))
+    .push(bitAnd(shr(w, 24), 255));
+
+local read_u32_le(bs: [int], off: int) -> int | Rv64TrampErr = if off < 0 || off + 4 > bs.len {
+    #badByteLen
+} else {
+    b0 = bs[off];
+    b1 = bs[off + 1];
+    b2 = bs[off + 2];
+    b3 = bs[off + 3];
+    if b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255 {
+        #badByteVal
+    } else { bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))) }
+};
+
+local ranges_overlap(a0: int, a_len: int, b0: int, b_len: int) -> bool = a0 < b0 + b_len && b0 < a0 + a_len;
+
+rv64_tramp_encode(pc: int, got_slot_va: int, kind: Rv64DispatchKind, scratch_reg: int) -> Rv64Trampoline
+    | Rv64TrampErr = if pc <= 0 || bitAnd(pc, 3) != 0 { #unalignedPc } else if got_slot_va <= 0
+    || bitAnd(got_slot_va, 7) != 0 { #unalignedGotSlot } else {
+    match rv64_tramp_validate_scratch(scratch_reg) {
+        (e is Rv64TrampErr) -> e,
+        (sr is int) -> match rv64_tramp_split_pcrel(got_slot_va - pc) {
+            (e is Rv64TrampErr) -> e,
+            (sp is Rv64PcRelSplit) -> {
+                link_reg = match kind { #tailTrampoline -> 0, #directCall -> 1 };
+                Rv64Trampoline(
+                    pc:,
+                    got_slot_va:,
+                    kind:,
+                    scratch_reg: sr,
+                    link_reg:,
+                    hi20: sp.hi20,
+                    lo12: sp.lo12,
+                    delta: sp.delta,
+                    auipc_word: rv64_tramp_encode_auipc(sr, sp.hi20),
+                    ld_word: rv64_tramp_encode_ld(sr, sr, sp.lo12),
+                    jalr_word: rv64_tramp_encode_jalr(link_reg, sr, 0),
+                    clobber_mask: clobber_mask_for(sr, link_reg),
+                )
+            },
+        },
+    }
+};
+
+rv64_tramp_encode_tail(pc: int, got_slot_va: int) -> Rv64Trampoline | Rv64TrampErr = rv64_tramp_encode(
+    pc,
+    got_slot_va,
+    #tailTrampoline,
+    6,
+);
+
+rv64_tramp_encode_slot(
+    pc: int,
+    got_base_va: int,
+    slot_index: int,
+    kind: Rv64DispatchKind,
+    scratch_reg: int,
+) -> Rv64Trampoline | Rv64TrampErr = if got_base_va <= 0 || bitAnd(got_base_va, 7) != 0 {
+    #unalignedGotBase
+} else if slot_index < 0 { #badSlotIndex } else {
+    rv64_tramp_encode(pc, got_base_va + slot_index * 8, kind, scratch_reg)
+};
+
+rv64_tramp_to_bytes(t: Rv64Trampoline) -> [int] {
+    s0: [int] = [];
+    push_u32_le(push_u32_le(push_u32_le(s0, t.auipc_word), t.ld_word), t.jalr_word)
+}
+
+local decode_audit_checked(w0: int, w1: int, rd2: int, sr: int, pc: int) -> Rv64AbiAudit | Rv64TrampErr {
+    delta = rv64_tramp_sign_ext_20(shr(w0, 12)) * 4096 + rv64_tramp_sign_ext_12(shr(w1, 20));
+    resolved = pc + delta;
+    if resolved <= 0 || bitAnd(resolved, 7) != 0 { #unalignedGotSlot } else {
+        kind = if rd2 == 0 { #tailTrampoline } else { #directCall };
+        cmask = clobber_mask_for(sr, rd2);
+        Rv64AbiAudit(
+            kind:,
+            scratch_reg: sr,
+            link_reg: rd2,
+            clobber_mask: cmask,
+            preserves_args_a0_a7: bitAnd(cmask, RV_MASK_ARGS) == 0,
+            preserves_saved_s0_s11: bitAnd(cmask, RV_MASK_SAVED) == 0,
+            preserves_fixed_sp_gp_tp: bitAnd(cmask, RV_MASK_FIXED) == 0,
+            preserves_ra: bitAnd(cmask, RV_MASK_RA) == 0,
+            resolved_got_slot_va: resolved,
+            delta:,
+        )
+    }
+}
+
+rv64_tramp_decode_words(w0: int, w1: int, w2: int, pc: int) -> Rv64AbiAudit | Rv64TrampErr = if pc <= 0
+    || bitAnd(pc, 3) != 0 { #unalignedPc } else if w0 < 0
+    || w0 > 4294967295
+    || w1 < 0
+    || w1 > 4294967295
+    || w2 < 0
+    || w2 > 4294967295 { #badWordVal } else if bitAnd(w0, 127) != 0x17
+    || bitAnd(w1, 127) != 0x03
+    || bitAnd(w2, 127) != 0x67 { #badOpcode } else if bitAnd(shr(w1, 12), 7) != 3
+    || bitAnd(shr(w2, 12), 7) != 0 { #badFunct3 } else if rv64_tramp_sign_ext_12(shr(w2, 20)) != 0 {
+    #badJalrImm
+} else {
+    rd0 = bitAnd(shr(w0, 7), 31);
+    rd1 = bitAnd(shr(w1, 7), 31);
+    rs1_1 = bitAnd(shr(w1, 15), 31);
+    rd2 = bitAnd(shr(w2, 7), 31);
+    rs1_2 = bitAnd(shr(w2, 15), 31);
+    if rd2 != 0 && rd2 != 1 { #badLinkReg } else {
+        match rv64_tramp_validate_scratch(rd0) {
+            (e is Rv64TrampErr) -> e,
+            (sr is int) -> if rd1 != sr {
+                match rv64_tramp_validate_scratch(rd1) { (e is Rv64TrampErr) -> e, _ -> #scratchRegMismatch }
+            } else if rs1_1 != sr || rs1_2 != sr { #scratchRegMismatch } else {
+                decode_audit_checked(w0, w1, rd2, sr, pc)
+            },
+        }
+    }
+};
+
+rv64_tramp_decode_bytes(bs: [int], pc: int) -> Rv64AbiAudit | Rv64TrampErr = if bs.len != 12 {
+    #badByteLen
+} else {
+    match read_u32_le(bs, 0) {
+        (e is Rv64TrampErr) -> e,
+        (w0 is int) -> match read_u32_le(bs, 4) {
+            (e is Rv64TrampErr) -> e,
+            (w1 is int) -> match read_u32_le(bs, 8) {
+                (e is Rv64TrampErr) -> e,
+                (w2 is int) -> rv64_tramp_decode_words(w0, w1, w2, pc),
+            },
+        },
+    }
+};
+
+rv64_tramp_verify_bytes(
+    bs: [int],
+    pc: int,
+    expected_got_slot_va: int,
+    expected_kind: Rv64DispatchKind,
+    expected_scratch: int,
+) -> Rv64AbiAudit | Rv64TrampErr = match rv64_tramp_decode_bytes(bs, pc) {
+    (e is Rv64TrampErr) -> e,
+    (aud is Rv64AbiAudit) -> if !same_kind(aud.kind, expected_kind) { #kindMismatch } else if aud.scratch_reg
+        != expected_scratch { #scratchRegMismatch } else if aud.resolved_got_slot_va != expected_got_slot_va {
+        #targetMismatch
+    } else if !aud.preserves_args_a0_a7
+        || !aud.preserves_saved_s0_s11
+        || !aud.preserves_fixed_sp_gp_tp
+        || same_kind(expected_kind, #tailTrampoline) && !aud.preserves_ra { #abiViolation } else { aud },
+};
+
+local append_nop_pad(out: [int], pad_words: int) -> [int] = loop i {
+    initial .acc = out;
+    while i < pad_words;
+    acc' = push_u32_le(acc, RV_WORD_NOP);
+}.acc;
+
+rv64_tramp_build_table(
+    base_pc: int,
+    got_base_va: int,
+    slot_count: int,
+    stride_bytes: int,
+    kind: Rv64DispatchKind,
+    scratch_reg: int,
+) -> Rv64TrampTable | Rv64TrampErr = if base_pc <= 0 || bitAnd(base_pc, 3) != 0 {
+    #unalignedPc
+} else if got_base_va <= 0 || bitAnd(got_base_va, 7) != 0 { #unalignedGotBase } else if slot_count <= 0
+    || slot_count > 4096 { #badSlotCount } else if stride_bytes < 12 || bitAnd(stride_bytes, 3) != 0 {
+    #badStride
+} else if ranges_overlap(base_pc, slot_count * stride_bytes, got_base_va, slot_count * 8) {
+    #regionOverlap
+} else {
+    match rv64_tramp_validate_scratch(scratch_reg) {
+        (e is Rv64TrampErr) -> e,
+        (sr is int) -> {
+            pad_words = (stride_bytes - 12) div 4;
+            st = loop i {
+                initial .entries: [Rv64Trampoline] = [];
+                initial .code: [int] = [];
+                initial .err_code = 0;
+                while i < slot_count && err_code == 0;
+                match rv64_tramp_encode(base_pc + i * stride_bytes, got_base_va + i * 8, kind, sr) {
+                    (e is Rv64TrampErr) -> {
+                        entries' = entries;
+                        code' = code;
+                        err_code' = 1;
+                    },
+                    (tr is Rv64Trampoline) -> {
+                        c = push_u32_le(
+                            push_u32_le(push_u32_le(code, tr.auipc_word), tr.ld_word),
+                            tr.jalr_word,
+                        );
+                        entries' = entries.push(tr);
+                        code' = append_nop_pad(c, pad_words);
+                        err_code' = 0;
+                    },
+                }
+            };
+            if st.err_code != 0 { #deltaOutOfRange } else {
+                Rv64TrampTable(
+                    base_pc:,
+                    got_base_va:,
+                    slot_count:,
+                    stride_bytes:,
+                    kind:,
+                    scratch_reg: sr,
+                    entries: st.entries,
+                    code_bytes: st.code,
+                )
+            }
+        },
+    }
+};
+
+local slice_bytes(bs: [int], start: int, count: int) -> [int] = loop i {
+    initial .acc: [int] = [];
+    while i < count;
+    acc' = acc.push(bs[start + i]);
+}.acc;
+
+rv64_tramp_verify_table(tbl: Rv64TrampTable) -> bool | Rv64TrampErr = if tbl.slot_count <= 0
+    || tbl.entries.len != tbl.slot_count { #badSlotCount } else if tbl.stride_bytes < 12
+    || bitAnd(tbl.stride_bytes, 3) != 0 { #badStride } else if tbl.code_bytes.len
+    != tbl.slot_count * tbl.stride_bytes { #badByteLen } else if ranges_overlap(
+    tbl.base_pc,
+    tbl.slot_count * tbl.stride_bytes,
+    tbl.got_base_va,
+    tbl.slot_count * 8,
+) { #regionOverlap } else {
+    pad_words = (tbl.stride_bytes - 12) div 4;
+    res = loop i {
+        initial .ok = true;
+        initial .bad = #targetMismatch;
+        while i < tbl.slot_count && ok;
+        off = i * tbl.stride_bytes;
+        chunk = slice_bytes(tbl.code_bytes, off, 12);
+        match rv64_tramp_verify_bytes(
+            chunk,
+            tbl.base_pc + off,
+            tbl.got_base_va + i * 8,
+            tbl.kind,
+            tbl.scratch_reg,
+        ) {
+            (e is Rv64TrampErr) -> {
+                ok' = false;
+                bad' = e;
+            },
+            _ -> {
+                pad_ok = loop p {
+                    initial .good = true;
+                    while p < pad_words && good;
+                    good' = match read_u32_le(tbl.code_bytes, off + 12 + p * 4) {
+                        (w is int) -> w == RV_WORD_NOP,
+                        _ -> false,
+                    };
+                }.good;
+                ok' = pad_ok;
+                bad' = if pad_ok { bad } else { #badOpcode };
+            },
+        }
+    };
+    if res.ok { true } else { res.bad }
+};
+
+rv64_tramp_simulate(bs: [int], state: Rv64SimState, got_slot_va: int, callee_va: int) -> Rv64SimResult
+    | Rv64TrampErr = if callee_va <= 0 || bitAnd(callee_va, 3) != 0 {
+    #unalignedCallee
+} else if state.arg_regs.len != 8 || state.saved_regs.len != 12 { #abiViolation } else {
+    match rv64_tramp_decode_bytes(bs, state.pc) {
+        (e is Rv64TrampErr) -> e,
+        (aud is Rv64AbiAudit) -> if aud.resolved_got_slot_va != got_slot_va { #targetMismatch } else {
+            final_ra = if aud.link_reg == 0 { state.ra } else { state.pc + 12 };
+            ra_ok = match aud.kind {
+                #tailTrampoline -> final_ra == state.ra && aud.preserves_ra,
+                #directCall -> final_ra == state.pc + 12,
+            };
+            Rv64SimResult(
+                next_pc: callee_va,
+                final_ra:,
+                got_load_va: aud.resolved_got_slot_va,
+                args_preserved: aud.preserves_args_a0_a7 && bitAnd(aud.clobber_mask, RV_MASK_ARGS) == 0,
+                saved_preserved: aud.preserves_saved_s0_s11 && bitAnd(aud.clobber_mask, RV_MASK_SAVED) == 0,
+                fixed_preserved: aud.preserves_fixed_sp_gp_tp
+                    && bitAnd(aud.clobber_mask, RV_MASK_FIXED) == 0
+                    && state.sp > 0
+                    && state.gp >= 0
+                    && state.tp >= 0,
+                ra_contract_ok: ra_ok,
+            )
+        },
+    }
+};
