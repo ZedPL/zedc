@@ -38,12 +38,21 @@ WASI_WASM_OLD=""
 PG_WASM_STAGE=""
 PG_WASM_STAGE_DIR=""
 PG_WASM_OLD=""
+PG_STANDALONE_ERR_LOG=""
+PG_FALLBACK_ERR_LOG=""
+LEGACY_BOOTSTRAP_ZEDC=0
 DOC_ERR_LOG=""
 COMMIT_COMPLETE=0
 
 cleanup() {
   if [ -n "$DOC_ERR_LOG" ] && [ -e "$DOC_ERR_LOG" ]; then
     rm -f "$DOC_ERR_LOG"
+  fi
+  if [ -n "$PG_STANDALONE_ERR_LOG" ] && [ -e "$PG_STANDALONE_ERR_LOG" ]; then
+    rm -f "$PG_STANDALONE_ERR_LOG"
+  fi
+  if [ -n "$PG_FALLBACK_ERR_LOG" ] && [ -e "$PG_FALLBACK_ERR_LOG" ]; then
+    rm -f "$PG_FALLBACK_ERR_LOG"
   fi
   if [ -n "$WASI_WASM_STAGE" ] && [ -e "$WASI_WASM_STAGE" ]; then
     rm -f "$WASI_WASM_STAGE"
@@ -127,6 +136,94 @@ fi
 API_DIR="$SITE_DIR/api"
 WASM_DIR="$SITE_DIR/wasm"
 mkdir -p "$WASM_DIR"
+
+# Zero-dependency WebAssembly binary validator: verifies exact `\0asm\x01\x00\x00\x00`
+# magic+version header, strict section framing (valid section IDs, LEB128 u32 lengths,
+# custom section names, zero trailing garbage), and full V8 `WebAssembly.validate` +
+# `new WebAssembly.Module` verification (plus `wasm-validate` when installed).
+validate_wasm_binary() {
+  local wasm_path="$1"
+  [ -f "$wasm_path" ] || { echo "WASM_BINARY_VALIDATION_FAIL: file not found: $wasm_path" >&2; return 1; }
+  node --input-type=module -e '
+    import fs from "node:fs";
+    import path from "node:path";
+
+    const wasmPath = path.resolve(process.argv[1]);
+    const bytes = fs.readFileSync(wasmPath);
+    const fail = (msg) => {
+      console.error(`WASM_BINARY_VALIDATION_FAIL (${path.basename(wasmPath)}): ${msg}`);
+      process.exit(1);
+    };
+
+    if (bytes.length < 8) {
+      fail(`file too small (${bytes.length} bytes; expected >= 8-byte WASM header)`);
+    }
+    if (
+      bytes[0] !== 0x00 ||
+      bytes[1] !== 0x61 ||
+      bytes[2] !== 0x73 ||
+      bytes[3] !== 0x6d ||
+      bytes[4] !== 0x01 ||
+      bytes[5] !== 0x00 ||
+      bytes[6] !== 0x00 ||
+      bytes[7] !== 0x00
+    ) {
+      fail("invalid WebAssembly header (expected \\0asm\\x01\\x00\\x00\\x00)");
+    }
+
+    const readLebU32 = (pos, limit, label) => {
+      let result = 0;
+      let shift = 0;
+      let count = 0;
+      while (true) {
+        if (pos >= limit) fail(`unterminated LEB128 ${label}`);
+        const b = bytes[pos++];
+        count += 1;
+        if (count > 5) fail(`overlong LEB128 ${label} (> 5 bytes)`);
+        if (count === 5 && (b & 0xf0) !== 0) fail(`LEB128 ${label} overflows u32`);
+        result = (result | ((b & 0x7f) << shift)) >>> 0;
+        if ((b & 0x80) === 0) return { value: result, next: pos };
+        shift += 7;
+      }
+    };
+
+    let off = 8;
+    let sections = 0;
+    while (off < bytes.length) {
+      const secId = bytes[off++];
+      if (secId > 13) {
+        fail(`invalid WebAssembly section id ${secId} at offset ${off - 1}`);
+      }
+      const { value: secLen, next: payloadStart } = readLebU32(off, bytes.length, `section[${secId}] length`);
+      const payloadEnd = payloadStart + secLen;
+      if (payloadEnd > bytes.length) {
+        fail(`truncated section id=${secId}: declares ${secLen} bytes at offset ${payloadStart}, file ends at ${bytes.length}`);
+      }
+      if (secId === 0) {
+        const { value: nameLen, next: nameStart } = readLebU32(payloadStart, payloadEnd, "custom section name length");
+        if (nameStart + nameLen > payloadEnd) {
+          fail(`truncated custom section name (declares ${nameLen} bytes, exceeds section end)`);
+        }
+      }
+      off = payloadEnd;
+      sections += 1;
+    }
+    if (off !== bytes.length) {
+      fail(`section framing mismatch: ended at ${off}, file length is ${bytes.length}`);
+    }
+    if (!WebAssembly.validate(bytes)) {
+      fail("WebAssembly.validate() rejected binary module");
+    }
+    try {
+      new WebAssembly.Module(bytes);
+    } catch (err) {
+      fail(`WebAssembly.Module compilation failed: ${err?.message || err}`);
+    }
+  ' "$wasm_path" || return 1
+  if command -v wasm-validate >/dev/null 2>&1; then
+    wasm-validate "$wasm_path" || return 1
+  fi
+}
 
 # Shared D1 validator imported directly from docs/site/runtime/playground_wasm.js:
 # verifies memory + all 5 function exports (alloc, dealloc, eval_zed, check_zed, format_zed)
@@ -313,9 +410,7 @@ run_build_api_docs_staged() {
 # 1. Stage & validate WASM artifacts into temp files (NEVER overwriting live files yet!).
 if [ -n "$WASI_WASM" ]; then
   [ -f "$WASI_WASM" ] || die "WASI WASM not found: $WASI_WASM"
-  if command -v wasm-validate >/dev/null 2>&1; then
-    wasm-validate "$WASI_WASM"
-  fi
+  validate_wasm_binary "$WASI_WASM" || die "WASI WASM failed WebAssembly header/section validation: $WASI_WASM"
   WASI_WASM_STAGE="$(mktemp "$WASM_DIR/.zedc-wasm32-wasi.XXXXXX")"
   cp "$WASI_WASM" "$WASI_WASM_STAGE"
   chmod 0644 "$WASI_WASM_STAGE"
@@ -324,55 +419,104 @@ fi
 
 if [ -n "$PLAYGROUND_WASM" ]; then
   [ -f "$PLAYGROUND_WASM" ] || die "playground WASM not found: $PLAYGROUND_WASM"
+  validate_wasm_binary "$PLAYGROUND_WASM" || die "$PLAYGROUND_WASM failed WebAssembly header/section validation"
   check_playground_abi "$PLAYGROUND_WASM" || die "$PLAYGROUND_WASM failed playground ABI/round-trip validation"
   PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
   cp "$PLAYGROUND_WASM" "$PG_WASM_STAGE"
   chmod 0644 "$PG_WASM_STAGE"
   echo "==> Validated & staged playground WASM candidate from --playground-wasm (awaiting atomic commit)"
+elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main.zed" ]; then
+  echo "==> Building pure-Zed playground WASM via $ZEDC_BIN into temporary staging file..."
+  PG_WASM_STAGE_DIR="$(mktemp -d "$WASM_DIR/.zed_playground.stage.XXXXXX")"
+  PG_WASM_STAGE="$PG_WASM_STAGE_DIR/zed_playground.wasm"
+  PG_STANDALONE_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/.zed_pg_standalone_err.XXXXXX")"
+  PG_FALLBACK_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/.zed_pg_fallback_err.XXXXXX")"
+  if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
+    "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>"$PG_STANDALONE_ERR_LOG" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_STANDALONE_ERR_LOG" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_STANDALONE_ERR_LOG"; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-standalone (awaiting atomic commit)"
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasi --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-wasi (awaiting atomic commit)"
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasip1 --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-wasip1 (awaiting atomic commit)"
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm --standalone --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm --standalone (awaiting atomic commit)"
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm (awaiting atomic commit)"
+  else
+    pg_standalone_err="$(cat "$PG_STANDALONE_ERR_LOG" 2>/dev/null || true)"
+    pg_fallback_err="$(cat "$PG_FALLBACK_ERR_LOG" 2>/dev/null || true)"
+    rm -f "$PG_STANDALONE_ERR_LOG" "$PG_FALLBACK_ERR_LOG"
+    PG_STANDALONE_ERR_LOG=""
+    PG_FALLBACK_ERR_LOG=""
+    if printf '%s\n' "$pg_standalone_err" | grep -Eqi \
+      'unknown target|unsupported target|E_TARGET_BLOCKED|invalid target|unrecognized|unknown flag'; then
+      LEGACY_BOOTSTRAP_ZEDC=1
+    fi
+
+    if [ "$LEGACY_BOOTSTRAP_ZEDC" -eq 1 ] && [ -n "$WASI_WASM_STAGE" ] && [ -f "$WASI_WASM_STAGE" ]; then
+      if check_playground_abi "$WASI_WASM" 2>/dev/null; then
+        rm -f "$PG_WASM_STAGE"
+        cp "$WASI_WASM" "$PG_WASM_STAGE"
+        chmod 0644 "$PG_WASM_STAGE"
+        echo "==> Legacy bootstrap $ZEDC_BIN lacks wasm32-standalone support; staged unified verified release WASM candidate (awaiting atomic commit)"
+      else
+        rm -rf "$PG_WASM_STAGE_DIR"
+        PG_WASM_STAGE=""
+        PG_WASM_STAGE_DIR=""
+        [ -f "$WASM_DIR/zed_playground.wasm" ] \
+          || die "legacy bootstrap $ZEDC_BIN lacks wasm32-standalone support and $WASM_DIR/zed_playground.wasm is missing; existing site untouched"
+        validate_wasm_binary "$WASM_DIR/zed_playground.wasm" \
+          || die "legacy bootstrap fallback rejected: existing $WASM_DIR/zed_playground.wasm failed WASM header/section validation; existing site untouched"
+        check_playground_abi "$WASM_DIR/zed_playground.wasm" \
+          || die "legacy bootstrap fallback rejected: existing $WASM_DIR/zed_playground.wasm failed playground ABI/round-trip validation; existing site untouched"
+        echo "==> Legacy bootstrap $ZEDC_BIN lacks wasm32-standalone support; staging verified release zedc-wasm32-wasi.wasm directly and keeping ABI-verified $WASM_DIR/zed_playground.wasm (awaiting atomic commit)"
+      fi
+    else
+      [ -n "$pg_standalone_err" ] && printf '%s\n' "$pg_standalone_err" >&2
+      [ -n "$pg_fallback_err" ] && printf '%s\n' "$pg_fallback_err" >&2
+      die "failed to build playground WASM with wasm32-standalone, wasm32-wasi, wasm32-wasip1, or wasm; existing site untouched"
+    fi
+  fi
+  rm -f "$PG_STANDALONE_ERR_LOG" "$PG_FALLBACK_ERR_LOG"
+  PG_STANDALONE_ERR_LOG=""
+  PG_FALLBACK_ERR_LOG=""
 elif [ -n "$WASI_WASM" ] && check_playground_abi "$WASI_WASM" 2>/dev/null; then
   PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
   cp "$WASI_WASM" "$PG_WASM_STAGE"
   chmod 0644 "$PG_WASM_STAGE"
   echo "==> Validated & staged playground WASM candidate from unified pure-Zed WASM (awaiting atomic commit)"
-elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main.zed" ]; then
-  echo "==> Building pure-Zed playground WASM via $ZEDC_BIN into temporary staging file..."
-  PG_WASM_STAGE_DIR="$(mktemp -d "$WASM_DIR/.zed_playground.stage.XXXXXX")"
-  PG_WASM_STAGE="$PG_WASM_STAGE_DIR/zed_playground.wasm"
-  if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
-    "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
-    && [ -s "$PG_WASM_STAGE" ] \
-    && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
-    chmod 0644 "$PG_WASM_STAGE"
-    echo "==> Built & verified playground WASM via --target wasm32-standalone (awaiting atomic commit)"
-  elif rm -f "$PG_WASM_STAGE" \
-    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasi --dot-assign \
-      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
-    && [ -s "$PG_WASM_STAGE" ] \
-    && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
-    chmod 0644 "$PG_WASM_STAGE"
-    echo "==> Built & verified playground WASM via --target wasm32-wasi (awaiting atomic commit)"
-  elif rm -f "$PG_WASM_STAGE" \
-    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasip1 --dot-assign \
-      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
-    && [ -s "$PG_WASM_STAGE" ] \
-    && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
-    chmod 0644 "$PG_WASM_STAGE"
-    echo "==> Built & verified playground WASM via --target wasm32-wasip1 (awaiting atomic commit)"
-  else
-    echo "==> Retrying playground WASM build via compatible --target wasm..."
-    rm -f "$PG_WASM_STAGE"
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm --dot-assign \
-      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
-      || die "failed to build playground WASM with wasm32-standalone, wasm32-wasi, wasm32-wasip1, or wasm; existing site untouched"
-    [ -s "$PG_WASM_STAGE" ] \
-      || die "built zed_playground.wasm is empty; existing site untouched"
-    check_playground_abi "$PG_WASM_STAGE" \
-      || die "built zed_playground.wasm failed playground ABI/round-trip validation; existing site untouched"
-    chmod 0644 "$PG_WASM_STAGE"
-    echo "==> Built & verified playground WASM via --target wasm (awaiting atomic commit)"
-  fi
 else
   [ -f "$WASM_DIR/zed_playground.wasm" ] || die "missing $WASM_DIR/zed_playground.wasm"
+  validate_wasm_binary "$WASM_DIR/zed_playground.wasm" \
+    || die "existing $WASM_DIR/zed_playground.wasm failed WebAssembly header/section validation"
   check_playground_abi "$WASM_DIR/zed_playground.wasm" \
     || die "existing $WASM_DIR/zed_playground.wasm failed ABI/round-trip validation"
   echo "==> Verified existing $WASM_DIR/zed_playground.wasm (memory + 5-fn ABI + eval/check/format ok, zero-Rust mode)"
@@ -381,6 +525,18 @@ fi
 # 2. Generate & validate compiled HTML API docs into a staging dir (NEVER deleting live $API_DIR first!).
 if [ -n "$ZEDC_BIN" ]; then
   [ -x "$ZEDC_BIN" ] || die "zedc binary is not executable: $ZEDC_BIN"
+  LEGACY_API_PRESERVED=0
+  if [ "$DOC_GENERATOR" = "auto" ] && [ "$LEGACY_BOOTSTRAP_ZEDC" -eq 1 ]; then
+    emit_obj_probe="$("$ZEDC_BIN" emit-obj 2>&1 || true)"
+    if printf '%s\n' "$emit_obj_probe" | grep -Eqi 'unrecognized subcommand|unknown subcommand|unknown command' \
+      && [ -d "$API_DIR" ] \
+      && validate_staged_api_docs "$API_DIR" 0 "existing" 2>/dev/null; then
+      echo "==> Legacy bootstrap $ZEDC_BIN lacks pure-Zed emit-obj (required by build_api_docs.sh); verified and preserved existing $API_DIR"
+      LEGACY_API_PRESERVED=1
+    fi
+  fi
+
+  if [ "$LEGACY_API_PRESERVED" -eq 0 ]; then
   API_STAGE="$(mktemp -d "$SITE_DIR/.api-stage.XXXXXX")"
   chmod 0755 "$API_STAGE"
 
@@ -458,6 +614,7 @@ EOF
         die "zedc doc generation failed; existing $API_DIR and $WASM_DIR untouched"
       fi
     fi
+  fi
   fi
 else
   echo "==> --zedc-bin not provided; verifying existing $API_DIR..."
