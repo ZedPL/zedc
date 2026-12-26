@@ -1,0 +1,385 @@
+//! Strict Red-Then-Green tests (`PortCaps = []`) proving live on-disk incremental per-function x86-64
+//! compilation caching in `stage1_driver.s1_incr_cache` + `s1_incr_cache_io` + `elf64`:
+//! 1. Cold compile populates `.zfc`/`.zfw`; warm compile hits 100% cache (`ws_fast_hit == true`) and emits
+//!    byte-for-byte identical ELF64 `.o` bytes.
+//! 2. Editing 1 function invalidates ONLY that 1 function (all other functions hit cache) and emits
+//!    byte-for-byte identical ELF64 `.o` bytes as a fresh no-cache compile.
+//! 3. Corrupting (bit-flip) or truncating a `.zfc` cache file on disk is caught fail-closed by its 120-bit
+//!    checksum, recompiles identically, and atomically heals the cache file via temp+rename.
+//! 4. Setting `ZED_NO_CACHE=1` cleanly bypasses all cache reads and writes while emitting identical ELF64.
+
+PortCaps = [];
+
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+import ir.{IR, IrFunc, TY};
+import lower.{UnitImage};
+import span.types.{span_int_to_dec};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_new};
+import stage1_driver.s1_incr_cache.{
+    IncrCacheStats,
+    compile_x64_units_cached_stats,
+    decode_zfc_unit,
+    encode_zfc_unit,
+    fn_cache_key_hex,
+};
+import stage1_driver.s1_incr_cache_io.{
+    cache_entry_path,
+    cache_read_bytes,
+    cache_resolve_root,
+    cache_write_atomic,
+};
+import stage1_driver.types.{FnSig};
+
+@foreign("c", "malloc")
+t_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+t_free: (p: i64) -> () | #lost;
+
+@foreign("c", "memset")
+t_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "setenv")
+t_setenv: (name: i64, val: i64, overwrite: i32) -> i32 | #lost;
+
+@foreign("c", "unsetenv")
+t_unsetenv: (name: i64) -> i32 | #lost;
+
+@foreign("c", "getpid")
+t_getpid: () -> i32 | #lost;
+
+local TEST_K = { #u8Max -> 255, #minElf -> 256, #truncLen -> 12, #flipByte -> 42, #nFns -> 5 };
+
+/// Allocates a NUL-terminated C string for test `setenv`/`unsetenv` calls.
+local alloc_tstr(s: Utf8String) -> i64 {
+    n = s.byte_len;
+    p = t_malloc(n + 1) else #lost -> @sentinel 0;
+    if p <= 0 { 0 } else {
+        _ = loop i {
+            initial .u = 0;
+            while i < n;
+            b: i32 = if s.byte_at(i) <= TEST_K[#u8Max] then s.byte_at(i) else 0;
+            _ = t_memset(p + i, b, 1) else #lost -> @sentinel 0;
+            u' = u + 1;
+        };
+        _ = t_memset(p + n, 0, 1) else #lost -> @sentinel 0;
+        p
+    }
+}
+
+/// Sets process environment variable [k] to [v].
+local set_env(k: Utf8String, v: Utf8String) -> bool {
+    kp = alloc_tstr(k);
+    vp = alloc_tstr(v);
+    rc = if kp != 0 && vp != 0 then (t_setenv(kp, vp, 1) else #lost -> @sentinel -1) else -1;
+    if vp != 0 {
+        _ = t_free(vp) else #lost -> @sentinel (());
+    };
+    if kp != 0 {
+        _ = t_free(kp) else #lost -> @sentinel (());
+    };
+    rc == 0
+}
+
+/// Unsets process environment variable [k].
+local unset_env(k: Utf8String) -> () {
+    kp = alloc_tstr(k);
+    if kp != 0 {
+        _ = t_unsetenv(kp) else #lost -> @sentinel -1;
+        _ = t_free(kp) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+/// Returns `true` iff two ELF64 byte buffers are byte-for-byte identical.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        if a[i] != b[i] {
+            ok' = false;
+        };
+    }.ok;
+
+/// Builds a synthetic `FnSig` for test function [idx] / [nm] with 1 `int` parameter.
+local make_sig(idx: int, nm: Utf8String, exp: Utf8String) -> FnSig = FnSig(
+    sym_idx: idx,
+    unit_idx: 0,
+    name: nm,
+    export_name: exp,
+    decl_id: idx,
+    param_names: ["x"],
+    param_types: [#int],
+    param_secret: [0],
+    ret_type: #int,
+    arity: 1,
+    is_local: false,
+    is_cryptosafe: false,
+    init_sec_gpr: 0,
+    init_sec_xmm: 0,
+    is_foreign: false,
+    foreign_c_name: "",
+    foreign_ret_i32: false,
+    is_method: false,
+);
+
+/// Builds a valid single-block `IrFunc` computing `((x * mul_k) + add_k) ^ xor_k`.
+local make_arith_ir(mul_k: int, add_k: int, xor_k: int) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [8],
+    ops: [IR[#param], IR[#const_i64], IR[#mul], IR[#const_i64], IR[#add], IR[#const_i64], IR[#xor], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 0, 2, 0, 4, 6],
+    a1: [0, 0, 1, 0, 3, 0, 5, 0],
+    a2: [0, 0, 0, 0, 0, 0, 0, 0],
+    imm: [0, mul_k, 0, add_k, 0, xor_k, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a valid `zed_main` `IrFunc` calling `f0(x) + f1(x) + f2(x) + f3(x)`.
+local make_main_ir() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [9],
+    ops: [IR[#param], IR[#call], IR[#call], IR[#add], IR[#call], IR[#add], IR[#call], IR[#add], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 1, 1, 2, 3, 3, 5, 7],
+    a1: [0, 0, 1, 2, 2, 4, 3, 6, 0],
+    a2: [0, 1, 1, 0, 1, 0, 1, 0, 0],
+    imm: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [0, 0, 0, 0],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds the 5-function test workspace (`f0..f3` + `zed_main`), parameterizing `f2` by [f2_xor].
+local build_test_ws(f2_xor: int) -> ([FnSig], [IrFunc], ExtPool) {
+    fns = [
+        make_sig(0, "f0", "f0"),
+        make_sig(1, "f1", "f1"),
+        make_sig(2, "f2", "f2"),
+        make_sig(3, "f3", "f3"),
+        make_sig(4, "main", "zed_main"),
+    ];
+    irs = [
+        make_arith_ir(3, 7, 11),
+        make_arith_ir(5, 13, 19),
+        make_arith_ir(7, 17, f2_xor),
+        make_arith_ir(11, 23, 29),
+        make_main_ir(),
+    ];
+    (fns, irs, ext_pool_new())
+}
+
+/// Compiles test workspace [fns]/[irs]/[exts] through `s1_incr_cache` + `elf64_emit_object`.
+local compile_test_elf(fns: [FnSig], irs: [IrFunc], exts: ExtPool, no_cache: bool) -> ([int], IncrCacheStats)
+    | #fail {
+    match compile_x64_units_cached_stats(fns, irs, exts, no_cache, (_f, r, _e) -> r) {
+        #err(_) -> #fail,
+        out -> {
+            comp = compose_units(out.units);
+            inp = Elf64Input(
+                code: comp.code,
+                rodata: [],
+                fn_offs: comp.fn_offs,
+                fn_lens: comp.fn_lens,
+                fn_names: out.names,
+                ext_names: exts.names,
+                ro_sym_names: [],
+                ro_sym_offs: [],
+                ro_sym_lens: [],
+                reloc_offs: comp.reloc_offs,
+                reloc_kinds: comp.reloc_kinds,
+                reloc_syms: comp.reloc_syms,
+                reloc_addends: comp.reloc_addends,
+            );
+            match elf64_emit_object(inp) { #elfError -> #fail, elf -> (elf, out.stats) }
+        },
+    }
+}
+
+/// Flips one byte near the end of [raw] to simulate on-disk bit-rot corruption.
+local flip_last_byte(raw: [int[0..=255]]) -> [int[0..=255]] = loop i {
+    initial .out: [int[0..=255]] = [];
+    while i < raw.len;
+    b: int[0..=255] = if i == raw.len - 1 then bitXor(raw[i], TEST_K[#flipByte]) else raw[i];
+    out' = out.push(b);
+}.out;
+
+/// Truncates [raw] to at most [n] bytes to simulate a torn/truncated cache file.
+local truncate_bytes(raw: [int[0..=255]], n: int) -> [int[0..=255]] = loop i {
+    initial .out: [int[0..=255]] = [];
+    while i < raw.len && i < n;
+    out' = out.push(raw[i]);
+}.out;
+
+/// Verifies pure `.zfc` round-trip encoding and fail-closed rejection on corruption/truncation.
+local test_zfc_codec_roundtrip() -> bool {
+    u = UnitImage(
+        code: [85, 72, 137, 229, 72, 199, 192, 42, 0, 0, 0, 93, 195],
+        reloc_offs: [3, 9],
+        reloc_kinds: [2, 4],
+        reloc_syms: [0, -1],
+        reloc_addends: [-4, 16],
+        callee_count: 2,
+        spill_slots: 1,
+        sub_rsp: 24,
+        cryptosafe: true,
+        host_features: 7,
+    );
+    enc = encode_zfc_unit(u);
+    ok_rt = match decode_zfc_unit(enc) {
+        #corrupt -> false,
+        d -> d.code.len == u.code.len
+            && d.reloc_offs.len == 2
+            && d.reloc_syms[1] == -1
+            && d.reloc_addends[0] == -4
+            && d.callee_count == 2
+            && d.spill_slots == 1
+            && d.sub_rsp == 24
+            && d.cryptosafe
+            && d.host_features == 7,
+    };
+    ok_flip = match decode_zfc_unit(flip_last_byte(enc)) { #corrupt -> true, _ -> false };
+    ok_trunc = match decode_zfc_unit(truncate_bytes(enc, TEST_K[#truncLen])) { #corrupt -> true, _ -> false };
+    ok_rt && ok_flip && ok_trunc
+}
+
+/// Runs cold, warm, and 1-function-edit incremental parity checks.
+local run_e2e_cache_suite(base_dir: Utf8String) -> int {
+    (fns1, irs1, exts1) = build_test_ws(31);
+    (fns2, irs2, exts2) = build_test_ws(37);
+    _ = unset_env("ZED_NO_CACHE");
+    if !set_env("ZED_CACHE_DIR", base_dir) { 10 } else {
+        match compile_test_elf(fns1, irs1, exts1, false) {
+            #fail -> 11,
+            (elf_cold, st_cold) -> if elf_cold.len <= TEST_K[#minElf]
+                || st_cold.bypassed
+                || st_cold.ws_fast_hit
+                || st_cold.hits != 0
+                || st_cold.misses != TEST_K[#nFns]
+                || st_cold.corrupt_recompiled != 0 { 12 } else {
+                match compile_test_elf(fns1, irs1, exts1, false) {
+                    #fail -> 13,
+                    (elf_warm, st_warm) -> {
+                        ok_warm = !st_warm.bypassed
+                            && st_warm.ws_fast_hit
+                            && st_warm.hits == TEST_K[#nFns]
+                            && st_warm.misses == 0
+                            && st_warm.corrupt_recompiled == 0
+                            && bytes_eq(elf_warm, elf_cold);
+                        if !ok_warm { 14 } else {
+                            match compile_test_elf(fns2, irs2, exts2, false) {
+                                #fail -> 15,
+                                (elf_inc, st_inc) -> match compile_test_elf(fns2, irs2, exts2, true) {
+                                    #fail -> 16,
+                                    (elf_fresh, st_fresh) -> {
+                                        ok_inc = !st_inc.bypassed
+                                            && !st_inc.ws_fast_hit
+                                            && st_inc.misses == 1
+                                            && st_inc.hits == TEST_K[#nFns] - 1
+                                            && st_inc.corrupt_recompiled == 0
+                                            && st_fresh.bypassed
+                                            && bytes_eq(elf_inc, elf_fresh)
+                                            && !bytes_eq(elf_inc, elf_cold);
+                                        if !ok_inc { 17 } else {
+                                            run_corrupt_and_bypass(base_dir, fns2, irs2, exts2, elf_fresh)
+                                        }
+                                    },
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Verifies fail-closed checksum recovery on bit-flipped & truncated `.zfc` files and `ZED_NO_CACHE=1`.
+local run_corrupt_and_bypass(
+    base_dir: Utf8String,
+    fns2: [FnSig],
+    irs2: [IrFunc],
+    exts2: ExtPool,
+    elf_fresh: [int],
+) -> int {
+    root = cache_resolve_root();
+    k0 = fn_cache_key_hex("post", irs2[0], fns2[0], exts2, fns2.len);
+    zfc_p = cache_entry_path(root, k0, ".zfc");
+    match cache_read_bytes(zfc_p) {
+        #miss -> 21,
+        orig_raw -> {
+            _ = cache_write_atomic(zfc_p, flip_last_byte(orig_raw));
+            rc_flip = match compile_test_elf(fns2, irs2, exts2, false) {
+                #fail -> 22,
+                (elf_h1, st_h1) -> if !st_h1.ws_fast_hit
+                    && st_h1.corrupt_recompiled == 1
+                    && st_h1.misses == 1
+                    && st_h1.hits == TEST_K[#nFns] - 1
+                    && bytes_eq(elf_h1, elf_fresh) { 0 } else { 23 },
+            };
+            if rc_flip != 0 { rc_flip } else {
+                rc_rewarm = match compile_test_elf(fns2, irs2, exts2, false) {
+                    #fail -> 24,
+                    (elf_rw, st_rw) -> if st_rw.ws_fast_hit
+                        && st_rw.hits == TEST_K[#nFns]
+                        && st_rw.misses == 0
+                        && st_rw.corrupt_recompiled == 0
+                        && bytes_eq(elf_rw, elf_fresh) { 0 } else { 25 },
+                };
+                if rc_rewarm != 0 { rc_rewarm } else {
+                    _ = cache_write_atomic(zfc_p, truncate_bytes(orig_raw, TEST_K[#truncLen]));
+                    rc_trunc = match compile_test_elf(fns2, irs2, exts2, false) {
+                        #fail -> 26,
+                        (elf_h2, st_h2) -> if !st_h2.ws_fast_hit
+                            && st_h2.corrupt_recompiled == 1
+                            && st_h2.misses == 1
+                            && st_h2.hits == TEST_K[#nFns] - 1
+                            && bytes_eq(elf_h2, elf_fresh) { 0 } else { 27 },
+                    };
+                    if rc_trunc != 0 { rc_trunc } else {
+                        nc_dir = base_dir ++ "_nocache";
+                        _ = set_env("ZED_CACHE_DIR", nc_dir);
+                        _ = set_env("ZED_NO_CACHE", "1");
+                        nc_p = cache_entry_path(nc_dir ++ "/s1_fn_cache", k0, ".zfc");
+                        match compile_test_elf(fns2, irs2, exts2, false) {
+                            #fail -> 28,
+                            (elf_nc, st_nc) -> {
+                                no_file = match cache_read_bytes(nc_p) { #miss -> true, _ -> false };
+                                if st_nc.bypassed
+                                    && !st_nc.ws_fast_hit
+                                    && st_nc.hits == 0
+                                    && st_nc.misses == 0
+                                    && st_nc.corrupt_recompiled == 0
+                                    && bytes_eq(elf_nc, elf_fresh)
+                                    && no_file { 0 } else { 29 }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Entry point returning `0` iff all incremental cache RTG invariants pass.
+main() -> int {
+    if !test_zfc_codec_roundtrip() { 1 } else {
+        pid = t_getpid() else #lost -> @sentinel 9999;
+        base_dir = "/tmp/zed_s1_incr_rtg_" ++ span_int_to_dec(pid);
+        rc = run_e2e_cache_suite(base_dir);
+        _ = unset_env("ZED_NO_CACHE");
+        _ = unset_env("ZED_CACHE_DIR");
+        rc
+    }
+}

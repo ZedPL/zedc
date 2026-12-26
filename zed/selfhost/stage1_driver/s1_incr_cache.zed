@@ -1,0 +1,446 @@
+//! On-disk incremental per-function x86-64 compilation cache (`PortCaps = []`) for `stage1_driver.compiler`.
+//!
+//! Computes a 120-bit collision-resistant deterministic content hash over
+//! `(compiler_commit, target_id, opt_mode, ra_budget, sig_flags, canonical_ir, extern_sym_table_for_fn)`,
+//! stores/loads verified `UnitImage` artifacts in `$ZED_CACHE_DIR/s1_fn_cache/<bucket>/<key>.zfc` (defaulting
+//! to `$HOME/.cache/zed/s1_fn_cache/`, bypassed when `ZED_NO_CACHE=1` or `no_cache = true`), and fails closed
+//! on any corrupt/truncated/checksum-mismatched file by recompiling and atomically overwriting via
+//! temp+rename.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import loop_align.{compact_unit_nop_sleds};
+import lower.{UnitImage};
+import stage1_driver.compiler_static_gate.{lookup_fn_sig_checked};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_interior_borrow.{ir_verify_no_interior_uaf};
+import stage1_driver.s1_incr_cache_io.{
+    Hash120,
+    cache_entry_path,
+    cache_env_disabled,
+    cache_read_bytes,
+    cache_resolve_root,
+    cache_write_atomic,
+    h120_init,
+    h120_mix_bytes,
+    h120_mix_int,
+    h120_mix_ints,
+    h120_mix_str,
+    h120_to_hex,
+    zfc_frame_checksum,
+    zfc_push_i64_le,
+    zfc_push_u32_le,
+    zfc_push_u8,
+    zfc_read_i64_le,
+    zfc_read_u32_le,
+};
+import stage1_driver.types.{CompileErr, FnSig, err_backend};
+import stage1_driver.verify_unit.{compile_one_verified_unit};
+
+/// Compiler/schema version tag baked into every cache key.
+local CACHE_COMMIT_TAG = "77fe1539-stage1-x64-zfc1";
+
+/// Target architecture identifier baked into every cache key.
+local CACHE_TARGET_ID = "x86_64-linux-elf64";
+
+/// Optimization pipeline identifier baked into every cache key.
+local CACHE_OPT_MODE = "o3-full-v4";
+
+/// Binary `.zfc` / `.zfw` format constants and register-allocator budget.
+local ZFC_K = {
+    #magicZ -> 90,
+    #magicF -> 70,
+    #magicC -> 67,
+    #magicW -> 87,
+    #magic1 -> 49,
+    #ver -> 1,
+    #hdrLen -> 24,
+    #metaLen -> 57,
+    #relocStride -> 32,
+    #keyHexLen -> 30,
+    #raCallee -> 5,
+    #raCaller -> 4,
+    #raXmm -> 13,
+};
+
+/// Per-compile incremental cache telemetry returned by `compile_x64_units_cached_stats`.
+struct IncrCacheStats { hits: int, misses: int, corrupt_recompiled: int, bypassed: bool, ws_fast_hit: bool }
+
+/// Result of compiling x86-64 `UnitImage`s with optional incremental cache telemetry.
+struct CachedUnitsOut { units: [UnitImage], names: [Utf8String], stats: IncrCacheStats }
+
+/// Mixes every external symbol referenced by [irf] into [st0].
+local hash_extern_syms_for_fn(st0: Hash120, irf: IrFunc, exts: ExtPool, fns_len: int) -> Hash120 {
+    ext_n = exts.names.len;
+    loop i {
+        initial .h = h120_mix_int(st0, fns_len);
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        is_call = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+        is_sym = op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32];
+        if is_call || is_sym {
+            sym = if is_call then gi(irf.a0, i, -1) else gi(irf.imm, i, -1);
+            eidx = sym - fns_len;
+            if eidx >= 0 && eidx < ext_n {
+                h' = h120_mix_str(h120_mix_int(h, eidx), exts.names[eidx]);
+            };
+        };
+    }.h
+}
+
+/// Computes the deterministic 30-hex-char content hash for one function [irf] + [sig] at [stage_tag].
+fn_cache_key_hex(stage_tag: Utf8String, irf: IrFunc, sig: FnSig, exts: ExtPool, fns_len: int) -> Utf8String {
+    h0 = h120_mix_str(h120_init(), CACHE_COMMIT_TAG);
+    h1 = h120_mix_str(h120_mix_str(h120_mix_str(h0, CACHE_TARGET_ID), CACHE_OPT_MODE), stage_tag);
+    h2 = h120_mix_int(h120_mix_int(h120_mix_int(h1, ZFC_K[#raCallee]), ZFC_K[#raCaller]), ZFC_K[#raXmm]);
+    h3 = h120_mix_int(
+        h120_mix_int(h120_mix_int(h2, if sig.is_cryptosafe then 1 else 0), sig.init_sec_gpr),
+        sig.init_sec_xmm,
+    );
+    h4 = h120_mix_int(
+        h120_mix_int(h120_mix_int(h3, if irf.cryptosafe then 1 else 0), irf.host_features),
+        irf.num_blocks,
+    );
+    h5 = h120_mix_ints(h120_mix_ints(h120_mix_ints(h4, irf.block_start), irf.block_len), irf.ops);
+    h6 = h120_mix_ints(h120_mix_ints(h120_mix_ints(h5, irf.types), irf.a0), irf.a1);
+    h7 = h120_mix_ints(h120_mix_ints(h120_mix_ints(h6, irf.a2), irf.imm), irf.secret);
+    h8 = h120_mix_ints(h120_mix_ints(h120_mix_ints(h7, irf.call_args), irf.phi_dsts), irf.phi_srcs);
+    h120_to_hex(hash_extern_syms_for_fn(h8, irf, exts, fns_len))
+}
+
+/// Computes the deterministic workspace-level pre-opt key over all lowered `IrFunc`s in [irs].
+local ws_preopt_key_hex(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> Utf8String {
+    h0 = h120_mix_int(h120_mix_str(h120_init(), CACHE_COMMIT_TAG), irs.len);
+    h1 = loop i {
+        initial .h = h0;
+        while i < irs.len && i < fns.len;
+        h' = h120_mix_str(h, fn_cache_key_hex("pre", irs[i], fns[i], exts, fns.len));
+    }.h;
+    h2 = loop e {
+        initial .h = h120_mix_int(h1, exts.names.len);
+        while e < exts.names.len;
+        h' = h120_mix_str(h, exts.names[e]);
+    }.h;
+    h120_to_hex(h2)
+}
+
+/// Builds a 24-byte checksummed frame header for magic byte [kind_byte] (`'C'` or `'W'`) and [payload].
+local make_frame_header(kind_byte: int, payload: [int[0..=255]]) -> [int[0..=255]] {
+    p0 = zfc_push_u8(
+        zfc_push_u8(zfc_push_u8(zfc_push_u8([], ZFC_K[#magicZ]), ZFC_K[#magicF]), kind_byte),
+        ZFC_K[#magic1],
+    );
+    pre = zfc_push_u32_le(p0, ZFC_K[#ver]);
+    chk = h120_mix_bytes(h120_mix_bytes(h120_init(), pre, 0, 8), payload, 0, payload.len);
+    zfc_push_i64_le(zfc_push_i64_le(pre, chk.h0), chk.h1)
+}
+
+/// Validates 24-byte frame header magic, version, and 120-bit integrity checksum for [kind_byte].
+local verify_frame_header(bs: [int[0..=255]], kind_byte: int) -> bool {
+    if bs.len < ZFC_K[#hdrLen] { false } else {
+        magic_ok = bs[0] == ZFC_K[#magicZ]
+            && bs[1] == ZFC_K[#magicF]
+            && bs[2] == kind_byte
+            && bs[3] == ZFC_K[#magic1]
+            && zfc_read_u32_le(bs, 4) == ZFC_K[#ver];
+        if !magic_ok { false } else {
+            chk = zfc_frame_checksum(bs);
+            zfc_read_i64_le(bs, 8) == chk.h0 && zfc_read_i64_le(bs, 16) == chk.h1
+        }
+    }
+}
+
+/// Serializes one verified `UnitImage` [u] into a self-validating `.zfc` byte buffer with 120-bit checksum.
+encode_zfc_unit(u: UnitImage) -> [int[0..=255]] {
+    p0: [int[0..=255]] = [];
+    p1 = zfc_push_i64_le(zfc_push_i64_le(zfc_push_i64_le(p0, u.callee_count), u.spill_slots), u.sub_rsp);
+    p2 = zfc_push_u8(p1, if u.cryptosafe then 1 else 0);
+    p3 = zfc_push_i64_le(
+        zfc_push_i64_le(zfc_push_i64_le(zfc_push_i64_le(p2, u.host_features), 0), u.code.len),
+        u.reloc_offs.len,
+    );
+    p4 = loop i {
+        initial .acc = p3;
+        while i < u.code.len;
+        acc' = zfc_push_u8(acc, gi(u.code, i, 0));
+    }.acc;
+    payload = loop r {
+        initial .acc = p4;
+        while r < u.reloc_offs.len;
+        a1 = zfc_push_i64_le(acc, gi(u.reloc_offs, r, 0));
+        a2 = zfc_push_i64_le(a1, gi(u.reloc_kinds, r, 0));
+        a3 = zfc_push_i64_le(a2, gi(u.reloc_syms, r, 0));
+        acc' = zfc_push_i64_le(a3, gi(u.reloc_addends, r, 0));
+    }.acc;
+    make_frame_header(ZFC_K[#magicC], payload) ++ payload
+}
+
+/// Decodes and verifies a `.zfc` byte buffer [bs], failing closed with `#corrupt` on any mismatch.
+decode_zfc_unit(bs: [int[0..=255]]) -> UnitImage | #corrupt {
+    min_len = ZFC_K[#hdrLen] + ZFC_K[#metaLen];
+    if bs.len < min_len || !verify_frame_header(bs, ZFC_K[#magicC]) { #corrupt } else {
+        o = ZFC_K[#hdrLen];
+        cc = zfc_read_i64_le(bs, o);
+        sp = zfc_read_i64_le(bs, o + 8);
+        sr = zfc_read_i64_le(bs, o + 16);
+        cs_b = bs[o + 24];
+        hf = zfc_read_i64_le(bs, o + 25);
+        rd_len = zfc_read_i64_le(bs, o + 33);
+        c_len = zfc_read_i64_le(bs, o + 41);
+        r_len = zfc_read_i64_le(bs, o + 49);
+        need = min_len + c_len + r_len * ZFC_K[#relocStride] + rd_len;
+        meta_ok = cc >= 0
+            && sp >= 0
+            && sr >= 0
+            && (cs_b == 0 || cs_b == 1)
+            && rd_len == 0
+            && c_len >= 0
+            && r_len >= 0
+            && need == bs.len;
+        if !meta_ok { #corrupt } else {
+            code = loop i {
+                initial .acc: [int] = [];
+                while i < c_len;
+                acc' = acc.push(bs[min_len + i]);
+            }.acc;
+            rbase = min_len + c_len;
+            rels = loop r {
+                initial .offs: [int] = [];
+                initial .kinds: [int] = [];
+                initial .syms: [int] = [];
+                initial .adds: [int] = [];
+                while r < r_len;
+                rb = rbase + r * ZFC_K[#relocStride];
+                offs' = offs.push(zfc_read_i64_le(bs, rb));
+                kinds' = kinds.push(zfc_read_i64_le(bs, rb + 8));
+                syms' = syms.push(zfc_read_i64_le(bs, rb + 16));
+                adds' = adds.push(zfc_read_i64_le(bs, rb + 24));
+            };
+            UnitImage(
+                code:,
+                reloc_offs: rels.offs,
+                reloc_kinds: rels.kinds,
+                reloc_syms: rels.syms,
+                reloc_addends: rels.adds,
+                callee_count: cc,
+                spill_slots: sp,
+                sub_rsp: sr,
+                cryptosafe: cs_b == 1,
+                host_features: hf,
+            )
+        }
+    }
+}
+
+/// Serializes workspace post-opt key manifest [keys] into a checksummed `.zfw` byte buffer.
+local encode_zfw_manifest(keys: [Utf8String]) -> [int[0..=255]] {
+    payload = loop i {
+        initial .acc = zfc_push_i64_le([], keys.len);
+        while i < keys.len;
+        k = keys[i];
+        acc' = loop j {
+            initial .b = acc;
+            while j < ZFC_K[#keyHexLen];
+            b' = zfc_push_u8(b, if j < k.byte_len then k.byte_at(j) else 48);
+        }.b;
+    }.acc;
+    make_frame_header(ZFC_K[#magicW], payload) ++ payload
+}
+
+/// Decodes and verifies a `.zfw` manifest expecting [expected_n] keys, failing closed with `#corrupt`.
+local decode_zfw_manifest(bs: [int[0..=255]], expected_n: int) -> [Utf8String] | #corrupt {
+    base = ZFC_K[#hdrLen] + 8;
+    need = base + expected_n * ZFC_K[#keyHexLen];
+    if bs.len != need || !verify_frame_header(bs, ZFC_K[#magicW]) { #corrupt } else if zfc_read_i64_le(
+        bs,
+        ZFC_K[#hdrLen],
+    )
+        != expected_n { #corrupt } else {
+        loop i {
+            initial .out: [Utf8String] = [];
+            while i < expected_n;
+            off = base + i * ZFC_K[#keyHexLen];
+            s = loop j {
+                initial .b = Bytes();
+                while j < ZFC_K[#keyHexLen];
+                b' = b ++ Bytes(bs[off + j]);
+            }.b;
+            out' = out.push(str_from_bytes(s) else #badEncoding -> @sentinel "");
+        }.out
+    }
+}
+
+/// Attempts a 100% warm workspace fast-path load from `.zfw` + all per-function `.zfc` files.
+local try_ws_fast_hit(root: Utf8String, ws_key: Utf8String, fns: [FnSig], n: int) -> CachedUnitsOut | #miss {
+    match cache_read_bytes(cache_entry_path(root, ws_key, ".zfw")) {
+        #miss -> #miss,
+        mbytes -> match decode_zfw_manifest(mbytes, n) {
+            #corrupt -> #miss,
+            keys -> {
+                st = loop i {
+                    initial .units: [UnitImage] = [];
+                    initial .names: [Utf8String] = [];
+                    initial .ok = true;
+                    while i < n && ok;
+                    match cache_read_bytes(cache_entry_path(root, keys[i], ".zfc")) {
+                        #miss -> {
+                            ok' = false;
+                        },
+                        ubytes -> match decode_zfc_unit(ubytes) {
+                            #corrupt -> {
+                                ok' = false;
+                            },
+                            u -> {
+                                units' = units.push(u);
+                                names' = names.push(fns[i].export_name);
+                            },
+                        },
+                    };
+                };
+                if st.ok {
+                    CachedUnitsOut(
+                        units: st.units,
+                        names: st.names,
+                        stats: IncrCacheStats(
+                            hits: n,
+                            misses: 0,
+                            corrupt_recompiled: 0,
+                            bypassed: false,
+                            ws_fast_hit: true,
+                        ),
+                    )
+                } else { #miss }
+            },
+        },
+    }
+}
+
+/// Compiles one optimized `IrFunc` [irf] / [sig] from scratch with full UAF, `mop_verify`, and NOP
+/// compaction.
+local compile_one_fresh(irf: IrFunc, sig: FnSig, exts: ExtPool, fns_len: int) -> UnitImage
+    | CompileErr = if !ir_verify_no_interior_uaf(irf, exts, fns_len) {
+    err_backend("interior-pointer UAF detected in `" ++ sig.name ++ "`")
+} else {
+    match compile_one_verified_unit(irf, sig, ZFC_K[#raCallee], ZFC_K[#raCaller], ZFC_K[#raXmm]) {
+        #err(e) -> #err(e),
+        u -> compact_unit_nop_sleds(u),
+    }
+};
+
+/// Resolves one optimized function [irf] / [sig] through the per-function `.zfc` cache or compiles fresh.
+local resolve_one_cached(irf: IrFunc, sig: FnSig, exts: ExtPool, fns_len: int, root: Utf8String) -> (
+    UnitImage,
+    Utf8String,
+    int,
+    int,
+)
+    | CompileErr {
+    key = fn_cache_key_hex("post", irf, sig, exts, fns_len);
+    fpath = cache_entry_path(root, key, ".zfc");
+    (hit_u, was_corrupt) = match cache_read_bytes(fpath) {
+        #miss -> (#none, false),
+        raw -> match decode_zfc_unit(raw) { #corrupt -> (#none, true), u -> (u, false) },
+    };
+    match hit_u {
+        #none -> match compile_one_fresh(irf, sig, exts, fns_len) {
+            #err(e) -> #err(e),
+            u -> {
+                _ = cache_write_atomic(fpath, encode_zfc_unit(u));
+                (u, key, 0, if was_corrupt then 1 else 0)
+            },
+        },
+        u -> (u, key, 1, 0),
+    }
+}
+
+/// Compiles all optimized `IrFunc`s in [opt] with per-function `.zfc` caching (when [use_cache] is true).
+local compile_opt_units_with_cache(
+    fns: [FnSig],
+    opt: [IrFunc],
+    exts: ExtPool,
+    root: Utf8String,
+    ws_key: Utf8String,
+    use_cache: bool,
+) -> CachedUnitsOut | CompileErr {
+    st = loop i {
+        initial .units: [UnitImage] = [];
+        initial .names: [Utf8String] = [];
+        initial .keys: [Utf8String] = [];
+        initial .hits = 0;
+        initial .misses = 0;
+        initial .corrupt = 0;
+        initial .err: CompileErr | #none = #none;
+        while i < opt.len && match err { #none -> true, _ -> false };
+        match lookup_fn_sig_checked(fns, i, "ELF64 emission") {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            sig -> if !use_cache {
+                match compile_one_fresh(opt[i], sig, exts, fns.len) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    u -> {
+                        units' = units.push(u);
+                        names' = names.push(sig.export_name);
+                    },
+                };
+            } else {
+                match resolve_one_cached(opt[i], sig, exts, fns.len, root) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (u, key, is_hit, is_corrupt) -> {
+                        units' = units.push(u);
+                        names' = names.push(sig.export_name);
+                        keys' = keys.push(key);
+                        hits' = hits + is_hit;
+                        misses' = misses + (1 - is_hit);
+                        corrupt' = corrupt + is_corrupt;
+                    },
+                };
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            if use_cache && ws_key != "" && st.keys.len == opt.len {
+                _ = cache_write_atomic(cache_entry_path(root, ws_key, ".zfw"), encode_zfw_manifest(st.keys));
+            };
+            CachedUnitsOut(
+                units: st.units,
+                names: st.names,
+                stats: IncrCacheStats(
+                    hits: st.hits,
+                    misses: st.misses,
+                    corrupt_recompiled: st.corrupt,
+                    bypassed: !use_cache,
+                    ws_fast_hit: false,
+                ),
+            )
+        },
+    }
+}
+
+/// Optimizes (via [opt_fn] on cache miss) and compiles all lowered x86-64 functions [irs] with live on-disk
+/// incremental `.zfc` caching, returning compiled `UnitImage`s, export names, and cache telemetry.
+compile_x64_units_cached_stats(
+    fns: [FnSig],
+    irs: [IrFunc],
+    exts: ExtPool,
+    no_cache: bool,
+    opt_fn: ([FnSig], [IrFunc], ExtPool) -> [IrFunc],
+) -> CachedUnitsOut | CompileErr {
+    root = if no_cache || cache_env_disabled() then "" else cache_resolve_root();
+    use_cache = root != "";
+    ws_key = if use_cache then ws_preopt_key_hex(fns, irs, exts) else "";
+    if use_cache {
+        match try_ws_fast_hit(root, ws_key, fns, irs.len) {
+            #miss -> compile_opt_units_with_cache(fns, opt_fn(fns, irs, exts), exts, root, ws_key, true),
+            fast -> fast,
+        }
+    } else { compile_opt_units_with_cache(fns, opt_fn(fns, irs, exts), exts, "", "", false) }
+}

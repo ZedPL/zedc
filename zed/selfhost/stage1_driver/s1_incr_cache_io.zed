@@ -1,0 +1,440 @@
+//! On-disk cache I/O, environment resolution, atomic temp+rename persistence, 120-bit collision-resistant
+//! hashing, and little-endian integer framing (`PortCaps = []`) for `stage1_driver.s1_incr_cache`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import span.source_file.{utf8_byte_slice};
+import span.types.{span_int_to_dec};
+import stage1_driver.manifest_roots.{path_is_c_safe};
+
+/// Portable C11/POSIX foreign primitives for environment lookup and atomic cache file I/O.
+@foreign("c", "malloc")
+c_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+c_free: (p: i64) -> () | #lost;
+
+@foreign("c", "memset")
+c_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "memcmp")
+c_memcmp: (a: i64, b: i64, n: i64) -> i32 | #lost;
+
+@foreign("c", "strlen")
+c_strlen: (s: i64) -> i64 | #lost;
+
+@foreign("c", "getenv")
+c_getenv: (name: i64) -> i64 | #lost;
+
+@foreign("c", "fopen")
+c_fopen: (path: i64, mode: i64) -> i64 | #lost;
+
+@foreign("c", "fgetc")
+c_fgetc: (fp: i64) -> i32 | #lost;
+
+@foreign("c", "fwrite")
+c_fwrite: (ptr: i64, size: i64, nmemb: i64, stream: i64) -> i64 | #lost;
+
+@foreign("c", "fclose")
+c_fclose: (fp: i64) -> i32 | #lost;
+
+@foreign("c", "mkdir")
+c_mkdir: (path: i64, mode: i32) -> i32 | #lost;
+
+@foreign("c", "rename")
+c_rename: (old_p: i64, new_p: i64) -> i32 | #lost;
+
+@foreign("c", "remove")
+c_remove: (path: i64) -> i32 | #lost;
+
+@foreign("c", "getpid")
+c_getpid: () -> i32 | #lost;
+
+/// Lowercase hexadecimal alphabet for 30-character 120-bit cache keys.
+local HEX_DIGITS = "0123456789abcdef";
+
+/// Cache I/O bounds, byte masks, and POSIX directory mode constants.
+local IO_LIMITS = {
+    #i64Max -> 9223372036854775807,
+    #i64NegMax -> -9223372036854775807,
+    #u8Max -> 255,
+    #mode0755 -> 493,
+    #maxCacheBytes -> 8388608,
+    #readChunk -> 128,
+    #slash -> 47,
+    #bslash -> 92,
+    #colon -> 58,
+    #bucketLen -> 2,
+    #hdrLen -> 24,
+};
+
+/// Dual-lane 60-bit avalanche mixer constants (strictly within unboxed `i64`).
+local HASH_K = {
+    #m30 -> 1073741823,
+    #m60 -> 1152921504606846975,
+    #m4 -> 15,
+    #seed0 -> 721853492107634219,
+    #seed1 -> 419283746501928371,
+    #p0a -> 2654435761,
+    #p0b -> 2246822519,
+    #c0 -> 3266489917,
+    #p1a -> 374761393,
+    #p1b -> 668265263,
+    #c1 -> 1442695041,
+};
+
+/// Dual-lane 120-bit hash state (two coupled 60-bit unboxed `i64` lanes).
+struct Hash120 { h0: int, h1: int }
+
+/// Initializes a fresh 120-bit hash state.
+h120_init() -> Hash120 = Hash120(h0: HASH_K[#seed0], h1: HASH_K[#seed1]);
+
+/// Mixes one integer [x] into both coupled 60-bit hash lanes without BigInt overflow.
+h120_mix_int(st: Hash120, x: int) -> Hash120 {
+    m30 = HASH_K[#m30];
+    m60 = HASH_K[#m60];
+    x0 = bitAnd(x, m30);
+    x1 = bitAnd(shr(x, 30), m30);
+    x2 = bitAnd(shr(x, 60), HASH_K[#m4]);
+    v = bitOr(x0, shl(x1, 30));
+    a = bitXor(bitXor(st.h0, v), shl(x2, 53));
+    t0 = bitAnd(
+        bitAnd(a, m30) * HASH_K[#p0a] + bitAnd(shr(a, 30), m30) * HASH_K[#p0b] + x2 + HASH_K[#c0],
+        m60,
+    );
+    n0 = bitXor(t0, shr(t0, 29));
+    b = bitXor(bitXor(st.h1, v), shl(bitAnd(n0, m30), 27));
+    t1 = bitAnd(
+        bitAnd(b, m30) * HASH_K[#p1a] + bitAnd(shr(b, 30), m30) * HASH_K[#p1b] + x2 + HASH_K[#c1],
+        m60,
+    );
+    n1 = bitXor(t1, shr(t1, 31));
+    Hash120(h0: bitXor(n0, shr(n1, 17)), h1: bitXor(n1, shr(n0, 19)))
+}
+
+/// Mixes length-prefixed UTF-8 string [s] into [st].
+h120_mix_str(st: Hash120, s: Utf8String) -> Hash120 = loop i {
+    initial .h = h120_mix_int(st, s.byte_len);
+    while i < s.byte_len;
+    h' = h120_mix_int(h, s.byte_at(i));
+}.h;
+
+/// Mixes length-prefixed integer array [xs] into [st].
+h120_mix_ints(st: Hash120, xs: [int]) -> Hash120 = loop i {
+    initial .h = h120_mix_int(st, xs.len);
+    while i < xs.len;
+    h' = h120_mix_int(h, gi(xs, i, 0));
+}.h;
+
+/// Mixes raw byte range `[start..end_idx)` of [bs] into [st].
+h120_mix_bytes(st: Hash120, bs: [int[0..=255]], start: int, end_idx: int) -> Hash120 = loop {
+    initial i = start;
+    initial .h = st;
+    while i < end_idx;
+    h' = h120_mix_int(h, bs[i]);
+    i' = i + 1;
+}.h;
+
+/// Formats one 60-bit lane [v] as 15 lowercase hexadecimal characters.
+local lane60_to_hex(v: int) -> Utf8String = loop k {
+    initial .out = "";
+    while k < 15;
+    nib = bitAnd(shr(v, (14 - k) * 4), HASH_K[#m4]);
+    ch = utf8_byte_slice(HEX_DIGITS, nib, nib + 1) else #none -> @sentinel "0";
+    out' = out ++ ch;
+}.out;
+
+/// Formats a 120-bit hash [h] as a 30-character lowercase hexadecimal key.
+h120_to_hex(h: Hash120) -> Utf8String = lane60_to_hex(h.h0) ++ lane60_to_hex(h.h1);
+
+/// Appends one unsigned 8-bit integer [v] to [out].
+zfc_push_u8(out: [int[0..=255]], v: int) -> [int[0..=255]] {
+    b: int[0..=255] = bitAnd(v, IO_LIMITS[#u8Max]);
+    out.push(b)
+}
+
+/// Appends signed 64-bit integer [v] in little-endian two's-complement order to [out].
+zfc_push_i64_le(out: [int[0..=255]], v: int) -> [int[0..=255]] = loop k {
+    initial .acc = out;
+    while k < 8;
+    acc' = zfc_push_u8(acc, shr(v, k * 8));
+}.acc;
+
+/// Appends unsigned 32-bit integer [v] in little-endian order to [out].
+zfc_push_u32_le(out: [int[0..=255]], v: int) -> [int[0..=255]] = loop k {
+    initial .acc = out;
+    while k < 4;
+    acc' = zfc_push_u8(acc, shr(v, k * 8));
+}.acc;
+
+/// Reads a signed 64-bit little-endian integer from [bs] at [off].
+zfc_read_i64_le(bs: [int[0..=255]], off: int) -> int {
+    lo = bs[off]
+        + shl(bs[off + 1], 8)
+        + shl(bs[off + 2], 16)
+        + shl(bs[off + 3], 24)
+        + shl(bs[off + 4], 32)
+        + shl(bs[off + 5], 40)
+        + shl(bs[off + 6], 48);
+    b7 = bs[off + 7];
+    lo + shl(if b7 >= 128 then b7 - 256 else b7, 56)
+}
+
+/// Reads an unsigned 32-bit little-endian integer from [bs] at [off].
+zfc_read_u32_le(bs: [int[0..=255]], off: int) -> int = bs[off]
+    + shl(bs[off + 1], 8)
+    + shl(bs[off + 2], 16)
+    + shl(bs[off + 3], 24);
+
+/// Computes the 120-bit integrity checksum over header prefix `[0..8)` and payload `[24..len)`.
+zfc_frame_checksum(bs: [int[0..=255]]) -> Hash120 = h120_mix_bytes(
+    h120_mix_bytes(h120_init(), bs, 0, 8),
+    bs,
+    IO_LIMITS[#hdrLen],
+    bs.len,
+);
+
+/// Clamps [x] into signed 64-bit integer range.
+local clamp_i64(x: int) -> i64 = if x >= IO_LIMITS[#i64NegMax] && x <= IO_LIMITS[#i64Max] then x else 0;
+
+/// Clamps unsigned byte [b] into C `i32`.
+local clamp_u8_i32(b: int) -> i32 = if b >= 0 && b <= IO_LIMITS[#u8Max] then b else 0;
+
+/// Releases C heap pointer [p] when non-zero.
+local free_nz(p: i64) -> () {
+    if p != 0 {
+        _ = c_free(p) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+/// Allocates a NUL-terminated C string copy of [s] (`0` on allocation failure).
+local alloc_c_str(s: Utf8String) -> i64 {
+    blen = s.byte_len;
+    sz = clamp_i64(blen + 1);
+    ptr = if sz <= 0 then 0 else (c_malloc(sz) else #lost -> @sentinel 0);
+    if ptr <= 0 || ptr > IO_LIMITS[#i64Max] - blen {
+        _ = free_nz(ptr);
+        0
+    } else {
+        ok = loop i {
+            initial .ok = true;
+            while i < blen && ok;
+            if (c_memset(clamp_i64(ptr + i), clamp_u8_i32(s.byte_at(i)), 1) else #lost -> @sentinel 0) == 0 {
+                ok' = false;
+            };
+        }.ok;
+        if !ok {
+            _ = free_nz(ptr);
+            0
+        } else {
+            _ = c_memset(clamp_i64(ptr + blen), 0, 1) else #lost -> @sentinel 0;
+            ptr
+        }
+    }
+}
+
+/// Allocates a contiguous C byte buffer initialized from [bytes] (`0` on allocation failure).
+local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
+    n = bytes.len;
+    sz = clamp_i64(if n > 0 then n else 1);
+    ptr = if sz <= 0 then 0 else (c_malloc(sz) else #lost -> @sentinel 0);
+    if ptr <= 0 || ptr > IO_LIMITS[#i64Max] - n {
+        _ = free_nz(ptr);
+        0
+    } else {
+        ok = loop i {
+            initial .ok = true;
+            while i < n && ok;
+            if (c_memset(clamp_i64(ptr + i), clamp_u8_i32(bytes[i]), 1) else #lost -> @sentinel 0) == 0 {
+                ok' = false;
+            };
+        }.ok;
+        if !ok {
+            _ = free_nz(ptr);
+            0
+        } else { ptr }
+    }
+}
+
+/// Reads one unsigned byte (`0..=255`) from C address [addr] using `memcmp` binary search.
+local read_c_byte(addr: i64, tmp: i64) -> int = loop {
+    initial .lo = 0;
+    initial .hi = IO_LIMITS[#u8Max];
+    initial .found = -1;
+    while lo <= hi && found < 0;
+    mid = (lo + hi) div 2;
+    _ = c_memset(tmp, clamp_u8_i32(mid), 1) else #lost -> @sentinel 0;
+    cmp = c_memcmp(addr, tmp, 1) else #lost -> @sentinel 0;
+    found' = if cmp == 0 then mid else found;
+    hi' = if cmp < 0 then mid - 1 else hi;
+    lo' = if cmp > 0 then mid + 1 else lo;
+}.found;
+
+/// Balances a vector of byte chunks into one `Bytes` buffer in `O(N log N)`.
+local join_chunks(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    loop {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = loop {
+            initial i = 0;
+            initial .next: [Bytes] = [];
+            while i < cur.len;
+            next' = next.push(if i + 1 < cur.len then cur[i] ++ cur[i + 1] else cur[i]);
+            i' = i + 2;
+        }.next;
+    }.cur[0]
+};
+
+/// Reads NUL-terminated C string [ptr] into a `Utf8String` (`""` on NULL or invalid UTF-8).
+local read_c_str(ptr: i64) -> Utf8String = if ptr <= 0 { "" } else {
+    n = c_strlen(ptr) else #lost -> @sentinel 0;
+    tmp = if n <= 0 || ptr > IO_LIMITS[#i64Max] - n then 0 else (c_malloc(1) else #lost -> @sentinel 0);
+    if tmp <= 0 { "" } else {
+        st = loop i {
+            initial .out: [Bytes] = [];
+            initial .cur = Bytes();
+            while i < n;
+            b = read_c_byte(clamp_i64(ptr + i), tmp);
+            c2 = cur ++ Bytes(if b >= 0 && b <= IO_LIMITS[#u8Max] then b else 0);
+            if c2.len >= IO_LIMITS[#readChunk] {
+                out' = out.push(c2);
+                cur' = Bytes();
+            } else {
+                cur' = c2;
+            };
+        };
+        _ = free_nz(tmp);
+        all = if st.cur.len > 0 then st.out.push(st.cur) else st.out;
+        str_from_bytes(join_chunks(all)) else #badEncoding -> @sentinel ""
+    }
+};
+
+/// Reads process environment variable [name], returning `""` when unset or unavailable.
+cache_getenv(name: Utf8String) -> Utf8String = if !path_is_c_safe(name) { "" } else {
+    nbuf = alloc_c_str(name);
+    vptr = if nbuf == 0 then 0 else (c_getenv(nbuf) else #lost -> @sentinel 0);
+    _ = free_nz(nbuf);
+    read_c_str(vptr)
+};
+
+/// Returns `true` iff `ZED_NO_CACHE` is set to `"1"`, `"true"`, or `"TRUE"`.
+cache_env_disabled() -> bool {
+    v = cache_getenv("ZED_NO_CACHE");
+    v == "1" || v == "true" || v == "TRUE"
+}
+
+/// Resolves the on-disk Stage 1 function cache root (`$ZED_CACHE_DIR/s1_fn_cache` or
+/// `$HOME/.cache/zed/s1_fn_cache`), returning `""` if neither environment variable is set.
+cache_resolve_root() -> Utf8String {
+    zcd = cache_getenv("ZED_CACHE_DIR");
+    if zcd != "" { zcd ++ "/s1_fn_cache" } else {
+        home = cache_getenv("HOME");
+        if home != "" then home ++ "/.cache/zed/s1_fn_cache" else ""
+    }
+}
+
+/// Computes the bucketed cache file path `<root>/<bucket>/<key_hex><ext>`.
+cache_entry_path(root: Utf8String, key_hex: Utf8String, ext: Utf8String) -> Utf8String {
+    bucket = utf8_byte_slice(key_hex, 0, IO_LIMITS[#bucketLen]) else #none -> @sentinel "00";
+    root ++ "/" ++ bucket ++ "/" ++ key_hex ++ ext
+}
+
+/// Ensures every parent directory of [path] exists via POSIX `mkdir(..., 0755)`.
+cache_mkdir_parents(path: Utf8String) -> () {
+    _ = loop i {
+        initial .u = 0;
+        while i < path.byte_len;
+        b = path.byte_at(i);
+        is_sep = b == IO_LIMITS[#slash] || b == IO_LIMITS[#bslash];
+        skip = i == 2 && path.byte_at(1) == IO_LIMITS[#colon]
+            || i == 1 && (path.byte_at(0) == IO_LIMITS[#slash] || path.byte_at(0) == IO_LIMITS[#bslash]);
+        if i > 0 && is_sep && !skip {
+            dir = utf8_byte_slice(path, 0, i) else #none -> @sentinel "";
+            dbuf = if dir != "" && path_is_c_safe(dir) then alloc_c_str(dir) else 0;
+            if dbuf > 0 {
+                _ = c_mkdir(dbuf, IO_LIMITS[#mode0755]) else #lost -> @sentinel -1;
+                _ = free_nz(dbuf);
+            };
+        };
+        u' = u + 1;
+    };
+    ()
+}
+
+/// Reads all bytes from cache file [path], returning `#miss` if absent, unreadable, or over limit.
+cache_read_bytes(path: Utf8String) -> [int[0..=255]] | #miss = if !path_is_c_safe(path) { #miss } else {
+    pbuf = alloc_c_str(path);
+    mbuf = if pbuf == 0 then 0 else alloc_c_str("rb");
+    fp = if pbuf != 0 && mbuf != 0 then (c_fopen(pbuf, mbuf) else #lost -> @sentinel 0) else 0;
+    _ = free_nz(mbuf);
+    _ = free_nz(pbuf);
+    if fp == 0 { #miss } else {
+        st = loop {
+            initial .out: [int[0..=255]] = [];
+            initial done = false;
+            initial .too_big = false;
+            while !done && !too_big;
+            ch = c_fgetc(fp) else #lost -> @sentinel -1;
+            if ch < 0 {
+                done' = true;
+            } else if out.len >= IO_LIMITS[#maxCacheBytes] {
+                too_big' = true;
+            } else {
+                b: int[0..=255] = if ch <= IO_LIMITS[#u8Max] then ch else 0;
+                out' = out.push(b);
+            };
+        };
+        _ = c_fclose(fp) else #lost -> @sentinel -1;
+        if st.too_big then #miss else st.out
+    }
+};
+
+/// Writes [len] bytes from C buffer [buf_ptr] into binary stream [fp], handling short writes.
+local write_all_stream(fp: i64, buf_ptr: i64, len: int) -> bool = if len == 0 { true } else if buf_ptr <= 0
+    || buf_ptr > IO_LIMITS[#i64Max] - len { false } else {
+    loop {
+        initial .off = 0;
+        initial .ok = true;
+        while off < len && ok;
+        nw = c_fwrite(clamp_i64(buf_ptr + off), 1, clamp_i64(len - off), fp) else #lost -> @sentinel 0;
+        ok' = nw > 0;
+        off' = if nw > 0 then off + nw else off;
+    }.ok
+};
+
+/// Atomically writes [bytes] to [path] via sibling `<path>.tmp.<pid>` + `rename`, removing the temp file on
+/// any failure. Returns `true` iff persisted atomically.
+cache_write_atomic(path: Utf8String, bytes: [int[0..=255]]) -> bool = if !path_is_c_safe(path) {
+    false
+} else {
+    _ = cache_mkdir_parents(path);
+    pid = c_getpid() else #lost -> @sentinel 0;
+    tmp_path = path ++ ".tmp." ++ span_int_to_dec(pid);
+    pbuf = alloc_c_str(path);
+    tbuf = if pbuf == 0 then 0 else alloc_c_str(tmp_path);
+    mbuf = if tbuf == 0 then 0 else alloc_c_str("wb");
+    dbuf = if mbuf == 0 then 0 else alloc_c_bytes(bytes);
+    fp = if pbuf != 0 && tbuf != 0 && mbuf != 0 && dbuf != 0 then (c_fopen(tbuf, mbuf)
+        else #lost -> @sentinel 0) else 0;
+    _ = free_nz(mbuf);
+    if pbuf == 0 || tbuf == 0 || dbuf == 0 || fp == 0 {
+        _ = free_nz(dbuf);
+        _ = free_nz(tbuf);
+        _ = free_nz(pbuf);
+        false
+    } else {
+        wrote = write_all_stream(fp, dbuf, bytes.len);
+        _ = free_nz(dbuf);
+        closed = c_fclose(fp) else #lost -> @sentinel -1;
+        renamed = if wrote && closed == 0 then (c_rename(tbuf, pbuf) else #lost -> @sentinel -1)
+            == 0 else false;
+        if !renamed {
+            _ = c_remove(tbuf) else #lost -> @sentinel -1;
+        };
+        _ = free_nz(tbuf);
+        _ = free_nz(pbuf);
+        renamed
+    }
+};
