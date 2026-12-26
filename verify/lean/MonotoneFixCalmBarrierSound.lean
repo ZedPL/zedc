@@ -56,6 +56,8 @@
           * `neg_unbarriered_notContains_races`
           * `neg_unbarriered_exactCount_races`
           * `neg_compatible_thresholds_nondeterministic`
+          * `neg_state_returning_threshold_read_nondeterministic`
+          * `neg_truncating_join_breaks_upper_bound_and_comm`
 
   Check with:
     lean --trust=0 -DwarningAsError=true verify/lean/MonotoneFixCalmBarrierSound.lean
@@ -1329,6 +1331,88 @@ theorem neg_compatible_thresholds_nondeterministic :
     have h0 := congrArg (fun x => x.mem 0) heq
     simp [FinBitSet.singleton] at h0
 
+/-- Buggy state-returning threshold read (CODEX_AUDIT L4): returns the raw
+    fluctuating state `s` instead of the deterministic threshold witness `t`. -/
+noncomputable def badStateThresholdRead {α : Type} [JoinSemilattice α]
+    (t s : α) : ThresholdResult α := by
+  classical
+  exact if JoinSemilattice.le t s then .ready s else .notYetFinal
+
+/-- **Negative Control 5 (`neg_state_returning_threshold_read_nondeterministic`)**:
+    Returning the instantaneous state `s` instead of threshold witness `t` breaks
+    quasi-determinism across partial schedules: for `BoundedMaxNat 100`, threshold
+    `t = 50`, and reachable schedule states `s₁ = 65` and `s₂ = 90` (`t ≤ s₁ ≤ s₂`),
+    `badStateThresholdRead` returns two DIFFERENT ready values (`65 ≠ 90`), whereas
+    the sound `thresholdRead` returns the exact same witness `50` on both schedules. -/
+theorem neg_state_returning_threshold_read_nondeterministic :
+    let t : BoundedMaxNat 100 := ⟨50, by omega⟩
+    let s₁ : BoundedMaxNat 100 := ⟨65, by omega⟩
+    let s₂ : BoundedMaxNat 100 := ⟨90, by omega⟩
+    JoinSemilattice.le t s₁ ∧
+    JoinSemilattice.le s₁ s₂ ∧
+    badStateThresholdRead t s₁ = .ready s₁ ∧
+    badStateThresholdRead t s₂ = .ready s₂ ∧
+    s₁ ≠ s₂ ∧
+    thresholdRead t s₁ = .ready t ∧
+    thresholdRead t s₂ = .ready t := by
+  have hts₁ : JoinSemilattice.le (⟨50, by omega⟩ : BoundedMaxNat 100) ⟨65, by omega⟩ := by
+    show (50 : Nat) ≤ 65; omega
+  have hs₁s₂ : JoinSemilattice.le (⟨65, by omega⟩ : BoundedMaxNat 100) ⟨90, by omega⟩ := by
+    show (65 : Nat) ≤ 90; omega
+  have hts₂ : JoinSemilattice.le (⟨50, by omega⟩ : BoundedMaxNat 100) ⟨90, by omega⟩ :=
+    JoinSemilattice.le_trans hts₁ hs₁s₂
+  refine ⟨hts₁, hs₁s₂, ?_, ?_, ?_, ?_, ?_⟩
+  · classical
+    simp only [badStateThresholdRead]
+    simp [hts₁]
+  · classical
+    simp only [badStateThresholdRead]
+    simp [hts₂]
+  · intro heq
+    have hval := congrArg BoundedMaxNat.val heq
+    simp at hval
+  · classical
+    simp only [thresholdRead]
+    simp [hts₁]
+  · classical
+    simp only [thresholdRead]
+    simp [hts₂]
+
+/-- Buggy capacity-1 truncating set join (CODEX_AUDIT L1): silently drops the
+    right operand when `|a ∪ b| > 1` instead of overflowing to `#top`. -/
+def badTruncatingJoin (a b : FinBitSet 2) : FinBitSet 2 :=
+  let u := FinBitSet.union a b
+  if FinBitSet.card u ≤ 1 then u else a
+
+/-- **Negative Control 6 (`neg_truncating_join_breaks_upper_bound_and_comm`)**:
+    A truncating bounded set join that keeps the left operand on capacity overflow
+    instead of transitioning to `#top` violates BOTH the right upper-bound law
+    `¬ (b ≤ badTruncatingJoin a b)` AND commutativity
+    `badTruncatingJoin a b ≠ badTruncatingJoin b a` on singletons `{0}` and `{1}`. -/
+theorem neg_truncating_join_breaks_upper_bound_and_comm :
+    let a : FinBitSet 2 := FinBitSet.singleton 2 0
+    let b : FinBitSet 2 := FinBitSet.singleton 2 1
+    ¬ JoinSemilattice.le b (badTruncatingJoin a b) ∧
+    badTruncatingJoin a b ≠ badTruncatingJoin b a := by
+  let a : FinBitSet 2 := FinBitSet.singleton 2 0
+  let b : FinBitSet 2 := FinBitSet.singleton 2 1
+  have hab : badTruncatingJoin a b = a := by
+    simp [badTruncatingJoin, a, b, FinBitSet.card, FinBitSet.cardBelow,
+          FinBitSet.union, FinBitSet.singleton]
+  have hba : badTruncatingJoin b a = b := by
+    simp [badTruncatingJoin, a, b, FinBitSet.card, FinBitSet.cardBelow,
+          FinBitSet.union, FinBitSet.singleton]
+  constructor
+  · intro hle
+    rw [hab] at hle
+    have hb1 : b.mem 1 = true := by simp [b, FinBitSet.singleton]
+    have ha1 : a.mem 1 = true := hle 1 hb1
+    simp [a, FinBitSet.singleton] at ha1
+  · rw [hab, hba]
+    intro heq
+    have h0 := congrArg (fun x => x.mem 0) heq
+    simp [a, b, FinBitSet.singleton] at h0
+
 /-! ============================================================================
     Zero-Trust Axiom Audit (`#print axioms`)
     ============================================================================ -/
@@ -1482,5 +1566,20 @@ info: 'ZedVerify.MonotoneFixCalmBarrierSound.neg_compatible_thresholds_nondeterm
 -/
 #guard_msgs in
 #print axioms ZedVerify.MonotoneFixCalmBarrierSound.neg_compatible_thresholds_nondeterministic
+
+/--
+info: 'ZedVerify.MonotoneFixCalmBarrierSound.neg_state_returning_threshold_read_nondeterministic' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MonotoneFixCalmBarrierSound.neg_state_returning_threshold_read_nondeterministic
+
+/--
+info: 'ZedVerify.MonotoneFixCalmBarrierSound.neg_truncating_join_breaks_upper_bound_and_comm' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MonotoneFixCalmBarrierSound.neg_truncating_join_breaks_upper_bound_and_comm
 
 end ZedVerify.MonotoneFixCalmBarrierSound
