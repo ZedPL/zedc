@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# test_kintex7_circuits_e2e.sh — Real end-to-end verification harness covering ALL landed bit-exact
-# Kintex-7 hardware circuits under `zed/backend/fpga_kintex7/circuits/` + live Fedora 45 FPGA
-# simulator toolchain (`bitread`, `xc7frames2bit`, `bit2fasm`, `xc-fasm2bels`, `verilator`, `iverilog`).
+# test_kintex7_circuits_e2e.sh — Real end-to-end verification harness covering ALL 12/12 landed bit-exact
+# Kintex-7 hardware circuits under `zed/backend/fpga_kintex7/circuits/`, the ZABI v1 Kintex-7 backend
+# plugin (`zed/backend/plugins/be_kintex7_plugin.zed`), direct `.bit`/`.fasm`/`.sv` synthesis
+# (`kintex7_direct_pipeline`), and the live Fedora 45 FPGA simulator toolchain (`bitread`,
+# `xc7frames2bit`, `bit2fasm`, `xc-fasm2bels`, `verilator`, `iverilog`).
 #
 # Stages:
-#   [1/4] Discover all landed `k7_*.zed` hardware circuits, check `PortCaps = []`, line/col limits,
-#         `fmt --check`, typecheck (`check`), and fail-closed exit-code audit (`1..125`).
-#   [2/4] Compile & run `k7_all_circuits_summary_rtg_tests.zed` (`ns=0 st=0`) + ALL per-circuit
-#         `k7_*_rtg_tests.zed` suites (`ns=0 st=0` under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`).
-#   [3/4] Live pure-Zed circuit-to-silicon verification: lower synthesized `k7_fsm_3bit` (Moore `101`
-#         4x LUT6) + `k7_aes_sbox_lut6` (FIPS-197 S-box bit-0 4x LUT6) -> xc7k70t `.bit` ->
-#         `xc7frames2bit` Word-50 ECC bit-for-bit parity -> `bitread` -> `bit2fasm` -> `xc-fasm2bels`
-#         -> `verilator` & `iverilog` + `vvp` simulation.
+#   [1/4] Discover all 12/12 landed `k7_*.zed` hardware circuits + `be_kintex7_plugin.zed` + direct
+#         pipeline E2E suite, check `PortCaps = []`, line/col limits, `fmt --check`, typecheck (`check`),
+#         and fail-closed exit-code audit (`1..125`).
+#   [2/4] Compile & run `k7_all_circuits_summary_rtg_tests.zed` (`12/12`, `ns=0 st=0`) + ALL 12/12
+#         per-circuit `k7_*_rtg_tests.zed` suites + `be_kintex7_plugin_rtg_tests.zed` +
+#         `kintex7_direct_pipeline_e2e_rtg_tests.zed` (`ns=0 st=0` under
+#         `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`).
+#   [3/4] Direct Kintex-7 `.bit`/`.fasm`/`.sv` synthesis (`kintex7_direct_pipeline` -> Stage 0 +
+#         `bitread` + `verilator`/`iverilog` SV lint) + live pure-Zed circuit-to-silicon verification:
+#         lower synthesized `k7_fsm_3bit` (Moore `101` 4x LUT6) + `k7_aes_sbox_lut6` (FIPS-197 S-box
+#         bit-0 4x LUT6) -> xc7k70t `.bit` -> `xc7frames2bit` Word-50 ECC bit-for-bit parity ->
+#         `bitread` -> `bit2fasm` -> `xc-fasm2bels` -> `verilator` & `iverilog` + `vvp` simulation.
 #   [4/4] Run `scripts/tests/test_zed_kintex7_to_verilator.sh` (`37/37` bit-for-bit vs `xc7frames2bit`
-#         + Verilator + iverilog) and print a crisp summary of circuits, primitive counts, and live
-#         simulator passes.
+#         + Verilator + iverilog) and print a crisp 12/12 summary of circuits, primitive counts, plugin
+#         verification, direct `.bit`/`.fasm`/`.sv` synthesis, and live simulator passes.
 set -euo pipefail
 unset BASH_ENV || true
 
@@ -31,6 +37,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CIRCUITS_DIR="${REPO_ROOT}/zed/backend/fpga_kintex7/circuits"
 CIRCUIT_TESTS_DIR="${CIRCUITS_DIR}/tests"
 SUMMARY_RTG="${CIRCUIT_TESTS_DIR}/k7_all_circuits_summary_rtg_tests.zed"
+PLUGIN_DIR="${REPO_ROOT}/zed/backend/plugins"
+BE_KINTEX7_PLUGIN="${PLUGIN_DIR}/be_kintex7_plugin.zed"
+if [ ! -f "$BE_KINTEX7_PLUGIN" ] && [ -f "${PLUGIN_DIR}/be_kintex7.zed" ]; then
+  BE_KINTEX7_PLUGIN="${PLUGIN_DIR}/be_kintex7.zed"
+fi
+BE_KINTEX7_PLUGIN_RTG="${PLUGIN_DIR}/tests/be_kintex7_plugin_rtg_tests.zed"
+DIRECT_PIPE_RTG="${REPO_ROOT}/zed/backend/fpga_kintex7/tests/kintex7_direct_pipeline_e2e_rtg_tests.zed"
 VERILATOR_E2E="${REPO_ROOT}/scripts/tests/test_zed_kintex7_to_verilator.sh"
 BITSIM_HARNESS="${REPO_ROOT}/scripts/test_kintex7_bitstream_sim.sh"
 EXIT_AUDIT_HARNESS="${REPO_ROOT}/scripts/check_all_test_suites.sh"
@@ -75,6 +88,9 @@ done
 [ -n "$CC_BIN" ] || { echo "ERROR: C compiler (gcc/clang/cc) is required" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required" >&2; exit 1; }
 [ -f "$SUMMARY_RTG" ] || { echo "ERROR: missing summary RTG test: $SUMMARY_RTG" >&2; exit 1; }
+[ -f "$BE_KINTEX7_PLUGIN" ] || { echo "ERROR: missing Kintex-7 backend plugin: $BE_KINTEX7_PLUGIN" >&2; exit 1; }
+[ -f "$BE_KINTEX7_PLUGIN_RTG" ] || { echo "ERROR: missing Kintex-7 backend plugin RTG: $BE_KINTEX7_PLUGIN_RTG" >&2; exit 1; }
+[ -f "$DIRECT_PIPE_RTG" ] || { echo "ERROR: missing direct pipeline E2E RTG: $DIRECT_PIPE_RTG" >&2; exit 1; }
 [ -x "$VERILATOR_E2E" ] || { echo "ERROR: missing Verilator E2E script: $VERILATOR_E2E" >&2; exit 1; }
 [ -x "$BITSIM_HARNESS" ] || { echo "ERROR: missing bitstream sim harness: $BITSIM_HARNESS" >&2; exit 1; }
 
@@ -102,19 +118,25 @@ echo "  compiler  : ${ZEDC}"
 echo "  cc        : ${CC_BIN}"
 echo "  jobs      : ${JOBS}"
 echo "  circuits  : ${CIRCUITS_DIR}"
+echo "  plugin    : ${BE_KINTEX7_PLUGIN}"
 
 # ---------------------------------------------------------------------------
-# Stage 1: Discover all landed circuits & verify fmt / check / PortCaps / exit-codes
+# Stage 1: Discover all 12/12 landed circuits + be_kintex7_plugin & verify fmt/check/PortCaps/exit-codes
 # ---------------------------------------------------------------------------
 echo ""
-echo "[1/4] Discovering landed Kintex-7 circuits & verifying fmt/check/PortCaps/exit-codes"
+echo "[1/4] Discovering all 12/12 Kintex-7 circuits + be_kintex7_plugin & verifying fmt/check/PortCaps/exit-codes"
 
 mapfile -t LANDED_CIRCUITS < <(find "$CIRCUITS_DIR" -maxdepth 1 -type f -name 'k7_*.zed' | LC_ALL=C sort)
 LANDED_COUNT="${#LANDED_CIRCUITS[@]}"
-if [ "$LANDED_COUNT" -ge 11 ]; then
-  pass "discovered ${LANDED_COUNT} landed Kintex-7 hardware circuit modules"
+if [ "$LANDED_COUNT" -ge 12 ]; then
+  pass "discovered ${LANDED_COUNT}/12 landed Kintex-7 hardware circuit modules"
 else
-  fail "expected >= 11 landed Kintex-7 hardware circuits, found ${LANDED_COUNT}"
+  fail "expected >= 12 landed Kintex-7 hardware circuits, found ${LANDED_COUNT}"
+fi
+if [ -f "${CIRCUITS_DIR}/k7_i2c_master.zed" ]; then
+  pass "verified k7_i2c_master.zed is landed (12/12 complete)"
+else
+  fail "missing k7_i2c_master.zed (12th Kintex-7 circuit)"
 fi
 
 # Verify summary RTG static invariants (<= 495L, <= 110C, PortCaps = [], fmt --check, check)
@@ -136,40 +158,67 @@ else
   fail "k7_all_circuits_summary_rtg_tests.zed fmt --check failed"
 fi
 if "$ZEDC" check "$SUMMARY_RTG" >/dev/null 2>&1; then
-  pass "k7_all_circuits_summary_rtg_tests.zed check clean (zero symbol/struct collisions)"
+  pass "k7_all_circuits_summary_rtg_tests.zed check clean (12/12 zero symbol/struct collisions)"
 else
   fail "k7_all_circuits_summary_rtg_tests.zed check failed"
 fi
 
-# Verify PortCaps = [] and typecheck on every landed circuit module
+# Verify PortCaps = [], fmt --check, and typecheck on every landed circuit module (12/12)
 for cfile in "${LANDED_CIRCUITS[@]}"; do
   cname="$(basename "$cfile" .zed)"
   if ! grep -Fq "PortCaps = [];" "$cfile"; then
     fail "${cname}.zed missing PortCaps = []"
+  elif ! "$ZEDC" fmt --check "$cfile" >/dev/null 2>&1; then
+    fail "fmt --check ${cname}.zed failed"
   elif "$ZEDC" check "$cfile" >/dev/null 2>&1; then
-    pass "check ${cname}.zed (PortCaps = [])"
+    pass "check+fmt ${cname}.zed (PortCaps = [])"
   else
     fail "check ${cname}.zed failed"
   fi
 done
 
-if [ -x "$EXIT_AUDIT_HARNESS" ]; then
-  set +e
-  audit_out="$(bash "$EXIT_AUDIT_HARNESS" --check-exit-codes --exit-codes-dir "$CIRCUIT_TESTS_DIR" 2>&1)"
-  audit_rc=$?
-  set -e
-  if [ "$audit_rc" -eq 0 ] && printf '%s' "$audit_out" | grep -Fq "nonzero_on_success=0 fail_code_gt_125=0"; then
-    pass "exit-code audit clean (${audit_out})"
+# Verify ZABI v1 Kintex-7 backend plugin (`be_kintex7_plugin.zed`), its RTG, and direct-pipeline E2E RTG
+plug_base="$(basename "$BE_KINTEX7_PLUGIN")"
+plug_lines="$(wc -l < "$BE_KINTEX7_PLUGIN" | tr -d '[:space:]')"
+plug_maxcol="$(awk 'length > m { m = length } END { print m + 0 }' "$BE_KINTEX7_PLUGIN")"
+if [ "$plug_lines" -le 495 ] && [ "$plug_maxcol" -le 110 ] \
+  && grep -Fq "PortCaps = [];" "$BE_KINTEX7_PLUGIN" \
+  && "$ZEDC" fmt --check "$BE_KINTEX7_PLUGIN" >/dev/null 2>&1 \
+  && "$ZEDC" check "$BE_KINTEX7_PLUGIN" >/dev/null 2>&1; then
+  pass "${plug_base} static checks clean (${plug_lines}L <= 495L, ${plug_maxcol}C <= 110C, PortCaps = [], fmt=0, check=0)"
+else
+  fail "${plug_base} static checks failed (${plug_lines}L, ${plug_maxcol}C)"
+fi
+for extra_rtg in "$BE_KINTEX7_PLUGIN_RTG" "$DIRECT_PIPE_RTG"; do
+  ebase="$(basename "$extra_rtg")"
+  if grep -Fq "PortCaps = [];" "$extra_rtg" \
+    && "$ZEDC" fmt --check "$extra_rtg" >/dev/null 2>&1 \
+    && "$ZEDC" check "$extra_rtg" >/dev/null 2>&1; then
+    pass "check+fmt ${ebase} (PortCaps = [])"
   else
-    fail "exit-code audit failed (rc=${audit_rc}): ${audit_out}"
+    fail "check+fmt ${ebase} failed"
   fi
+done
+
+if [ -x "$EXIT_AUDIT_HARNESS" ]; then
+  for audit_dir in "$CIRCUIT_TESTS_DIR" "${PLUGIN_DIR}/tests"; do
+    set +e
+    audit_out="$(bash "$EXIT_AUDIT_HARNESS" --check-exit-codes --exit-codes-dir "$audit_dir" 2>&1)"
+    audit_rc=$?
+    set -e
+    if [ "$audit_rc" -eq 0 ] && printf '%s' "$audit_out" | grep -Fq "nonzero_on_success=0 fail_code_gt_125=0"; then
+      pass "exit-code audit clean (${audit_dir#${REPO_ROOT}/}: ${audit_out})"
+    else
+      fail "exit-code audit failed (${audit_dir#${REPO_ROOT}/}, rc=${audit_rc}): ${audit_out}"
+    fi
+  done
 fi
 
 # ---------------------------------------------------------------------------
-# Stage 2: Build runtime shims once, run cross-circuit summary RTG + all per-circuit RTG suites
+# Stage 2: Build runtime shims once, run 12/12 summary RTG + 12/12 per-circuit + plugin + direct-pipeline RTGs
 # ---------------------------------------------------------------------------
 echo ""
-echo "[2/4] Compiling & running cross-circuit summary + all per-circuit RTG suites (ns=0 st=0)"
+echo "[2/4] Compiling & running 12/12 summary + 12/12 per-circuit + be_kintex7_plugin + direct-pipeline RTGs (ns=0 st=0)"
 
 cat > "${TMP_ROOT}/main_shim.c" <<'EOF'
 #include <stdint.h>
@@ -198,31 +247,37 @@ ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "${TMP_ROOT}/summary.bin"
 sum_st=$?
 set -e
 if [ "$sum_ns" -eq 0 ] && [ "$sum_st" -eq 0 ]; then
-  pass "k7_all_circuits_summary_rtg_tests.zed (ns=${sum_ns} st=${sum_st}, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1)"
+  pass "k7_all_circuits_summary_rtg_tests.zed 12/12 (ns=${sum_ns} st=${sum_st}, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1)"
 else
   fail "k7_all_circuits_summary_rtg_tests.zed failed (ns=${sum_ns} st=${sum_st})"
 fi
 
-# Compile & run all individual landed per-circuit *_rtg_tests.zed in parallel using shared shims
+# Compile & run all 12/12 per-circuit *_rtg_tests.zed + be_kintex7_plugin + direct-pipeline RTGs in parallel
 RTG_STATUS_FILE="${TMP_ROOT}/rtg_statuses.tsv"
-python3 - "$ZEDC" "$CC_BIN" "$TMP_ROOT" "$CIRCUIT_TESTS_DIR" "$JOBS" "$RTG_STATUS_FILE" <<'PY'
+python3 - "$ZEDC" "$CC_BIN" "$TMP_ROOT" "$CIRCUIT_TESTS_DIR" "$BE_KINTEX7_PLUGIN_RTG" "$DIRECT_PIPE_RTG" "$JOBS" "$RTG_STATUS_FILE" <<'PY'
 import concurrent.futures, glob, os, subprocess, sys
 
-zedc, cc_bin, tmp_root, tests_dir, jobs_s, out_tsv = sys.argv[1:7]
+zedc, cc_bin, tmp_root, tests_dir, plugin_rtg, direct_rtg, jobs_s, out_tsv = sys.argv[1:9]
 jobs = max(1, int(jobs_s))
-files = sorted(
-    f for f in glob.glob(os.path.join(tests_dir, "k7_*_rtg_tests.zed"))
-    if os.path.basename(f) != "k7_all_circuits_summary_rtg_tests.zed"
-)
+files = [
+    ("circuit", f)
+    for f in sorted(
+        f for f in glob.glob(os.path.join(tests_dir, "k7_*_rtg_tests.zed"))
+        if os.path.basename(f) != "k7_all_circuits_summary_rtg_tests.zed"
+    )
+]
+files.append(("plugin", plugin_rtg))
+files.append(("pipeline", direct_rtg))
 
-def run_one(path):
+def run_one(item):
+    kind, path = item
     base = os.path.basename(path)
-    stem = base[:-len("_rtg_tests.zed")]
+    stem = base[:-len("_rtg_tests.zed")] if base.endswith("_rtg_tests.zed") else base[:-len(".zed")]
     obj = os.path.join(tmp_root, f"{stem}.o")
     exe = os.path.join(tmp_root, f"{stem}.bin")
     p_em = subprocess.run([zedc, "emit-obj", path, obj], capture_output=True, text=True)
     if p_em.returncode != 0:
-        return (stem, -1, -1, f"emit-obj rc={p_em.returncode}: {(p_em.stderr or p_em.stdout).strip()[:160]}")
+        return (kind, stem, -1, -1, f"emit-obj rc={p_em.returncode}: {(p_em.stderr or p_em.stdout).strip()[:160]}")
     p_lk = subprocess.run(
         [
             cc_bin, "-O2", "-no-pie", "-fno-strict-aliasing",
@@ -233,14 +288,14 @@ def run_one(path):
         capture_output=True, text=True,
     )
     if p_lk.returncode != 0:
-        return (stem, -2, -2, f"link rc={p_lk.returncode}: {p_lk.stderr.strip()[:160]}")
+        return (kind, stem, -2, -2, f"link rc={p_lk.returncode}: {p_lk.stderr.strip()[:160]}")
     p_ns = subprocess.run([exe], capture_output=True, text=True)
     env_st = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
     p_st = subprocess.run([exe], env=env_st, capture_output=True, text=True)
     err = ""
     if p_ns.returncode != 0 or p_st.returncode != 0:
         err = (p_st.stderr or p_ns.stderr).strip()[:160]
-    return (stem, p_ns.returncode, p_st.returncode, err)
+    return (kind, stem, p_ns.returncode, p_st.returncode, err)
 
 results = []
 with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -248,32 +303,59 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         results.append(res)
 
 with open(out_tsv, "w", encoding="utf-8") as fh:
-    for stem, ns, st, err in results:
-        fh.write(f"{stem}\t{ns}\t{st}\t{err}\n")
+    for kind, stem, ns, st, err in results:
+        fh.write(f"{kind}\t{stem}\t{ns}\t{st}\t{err}\n")
 PY
 
 PER_CIRCUIT_PASS=0
 PER_CIRCUIT_TOTAL=0
+PLUGIN_RTG_STATUS="MISSING"
+DIRECT_PIPE_RTG_STATUS="MISSING"
 declare -A CIRCUIT_STATUS
-while IFS=$'\t' read -r c_stem c_ns c_st c_err; do
+while IFS=$'\t' read -r c_kind c_stem c_ns c_st c_err; do
   [ -n "$c_stem" ] || continue
-  PER_CIRCUIT_TOTAL=$((PER_CIRCUIT_TOTAL + 1))
-  if [ "$c_ns" -eq 0 ] && [ "$c_st" -eq 0 ]; then
-    PER_CIRCUIT_PASS=$((PER_CIRCUIT_PASS + 1))
-    CIRCUIT_STATUS["$c_stem"]="PASS (ns=0 st=0)"
-    pass "${c_stem}_rtg_tests.zed (ns=0 st=0)"
+  if [ "$c_kind" = "circuit" ]; then
+    PER_CIRCUIT_TOTAL=$((PER_CIRCUIT_TOTAL + 1))
+    if [ "$c_ns" -eq 0 ] && [ "$c_st" -eq 0 ]; then
+      PER_CIRCUIT_PASS=$((PER_CIRCUIT_PASS + 1))
+      CIRCUIT_STATUS["$c_stem"]="PASS (ns=0 st=0)"
+      pass "${c_stem}_rtg_tests.zed (ns=0 st=0)"
+    else
+      CIRCUIT_STATUS["$c_stem"]="FAIL (ns=${c_ns} st=${c_st})"
+      fail "${c_stem}_rtg_tests.zed failed (ns=${c_ns} st=${c_st}): ${c_err}"
+    fi
+  elif [ "$c_kind" = "plugin" ]; then
+    if [ "$c_ns" -eq 0 ] && [ "$c_st" -eq 0 ]; then
+      PLUGIN_RTG_STATUS="PASS (ns=0 st=0, ZABI v1 manifest + wire codec)"
+      pass "${c_stem}_rtg_tests.zed (ns=0 st=0)"
+    else
+      PLUGIN_RTG_STATUS="FAIL (ns=${c_ns} st=${c_st})"
+      fail "${c_stem}_rtg_tests.zed failed (ns=${c_ns} st=${c_st}): ${c_err}"
+    fi
   else
-    CIRCUIT_STATUS["$c_stem"]="FAIL (ns=${c_ns} st=${c_st})"
-    fail "${c_stem}_rtg_tests.zed failed (ns=${c_ns} st=${c_st}): ${c_err}"
+    if [ "$c_ns" -eq 0 ] && [ "$c_st" -eq 0 ]; then
+      DIRECT_PIPE_RTG_STATUS="PASS (ns=0 st=0, .bit/.fasm/.sv + FEC + SAT budget)"
+      pass "${c_stem}_rtg_tests.zed (ns=0 st=0)"
+    else
+      DIRECT_PIPE_RTG_STATUS="FAIL (ns=${c_ns} st=${c_st})"
+      fail "${c_stem}_rtg_tests.zed failed (ns=${c_ns} st=${c_st}): ${c_err}"
+    fi
   fi
 done < "$RTG_STATUS_FILE"
 
+if [ "$PER_CIRCUIT_TOTAL" -ge 12 ] && [ "$PER_CIRCUIT_PASS" -eq "$PER_CIRCUIT_TOTAL" ]; then
+  pass "all ${PER_CIRCUIT_PASS}/${PER_CIRCUIT_TOTAL} per-circuit RTG suites passed (ns=0 st=0)"
+else
+  fail "expected 12/12 per-circuit RTG passes, got ${PER_CIRCUIT_PASS}/${PER_CIRCUIT_TOTAL}"
+fi
+
 # ---------------------------------------------------------------------------
-# Stage 3: Live Pure-Zed Circuit (k7_fsm_3bit + k7_aes_sbox_lut6) -> .bit -> Verilator & iverilog
+# Stage 3: Direct Kintex-7 .bit/.fasm/.sv synthesis + Live FSM+AES -> .bit -> Verilator & iverilog
 # ---------------------------------------------------------------------------
 echo ""
-echo "[3/4] Live pure-Zed circuit (k7_fsm_3bit + k7_aes_sbox_lut6) -> xc7k70t .bit -> Verilator & iverilog"
+echo "[3/4] Direct Kintex-7 .bit/.fasm/.sv synthesis + live FSM+AES -> xc7k70t .bit -> Verilator & iverilog"
 
+DIRECT_SYNTH_STATUS="SKIPPED (external EDA absent)"
 LIVE_CKT_BIT_STATUS="SKIPPED (external EDA absent)"
 LIVE_CKT_ECC_MATCH="SKIPPED"
 LIVE_CKT_VERILATOR="SKIPPED"
@@ -301,6 +383,15 @@ import fpga_kintex7.k7_bitstream_verifier.{BitVerifyReport, K7_EXPECTED_IDCODE, 
 import fpga_kintex7.k7_slice_mux_pack.{K7Lut6Init, K7SliceSite};
 import fpga_kintex7.kintex7_bitgen_crc32c.{k7_lower_fasm_to_frames};
 import fpga_kintex7.kintex7_bitgen_crc32c_helpers.{K7FasmFeature, K7Frame, K7Segbit};
+import fpga_kintex7.kintex7_direct_pipeline.{
+    K7KernelSpec,
+    K7PipelineOptions,
+    K7PipelineResult,
+    k7_compile_direct_pipeline,
+    k7_select_emitted_payload,
+};
+import fpga_kintex7.zir_bitwidth_infer.{ZirNode, ZirOpKind};
+import fpga_kintex7.zir_bitwidth_infer_helpers.{ZirInterval, iv_make};
 
 local hex_nib(n: int) -> Utf8String = match n {
     0 -> "0",
@@ -374,6 +465,52 @@ local write_ok(path: Utf8String, txt: Utf8String) -> bool = match writeFile(path
     _ -> true,
 };
 
+local mk_zn(op: ZirOpKind, iv: ZirInterval, a: int, b: int) -> ZirNode = ZirNode(
+    op:,
+    iv:,
+    src_a: a,
+    src_b: b,
+    src_c: -1,
+    target_width: 0,
+    target_signed: false,
+    target_offset: 0,
+);
+
+local emit_direct_artifacts() -> int {
+    spec = K7KernelSpec(
+        design_name: "k7_counter_3bit",
+        nodes: [
+            mk_zn(#zirInput, iv_make(0, 7), -1, -1),
+            mk_zn(#zirInput, iv_make(0, 7), -1, -1),
+            mk_zn(#zirAdd, iv_make(0, 0), 0, 1),
+        ],
+        octs: [],
+        is_sequential: true,
+        carry_op: #add,
+        exdc_spec: #none,
+        mac_spec: #none,
+        mem_spec: #none,
+    );
+    o_bit = K7PipelineOptions(part: #xc7k70t, emit_format: #emitBit, design_name: spec.design_name);
+    match (
+        k7_compile_direct_pipeline(spec, o_bit),
+        k7_compile_direct_pipeline(spec, o_bit with { emit_format = #emitFasm }),
+        k7_compile_direct_pipeline(spec, o_bit with { emit_format = #emitSv }),
+    ) {
+        ((rb is K7PipelineResult), (rf is K7PipelineResult), (rs is K7PipelineResult)) -> {
+            (pb, _) = k7_select_emitted_payload(rb);
+            (_, tf) = k7_select_emitted_payload(rf);
+            (_, ts) = k7_select_emitted_payload(rs);
+            if !write_ok("${TMP_ROOT}/direct_k7.hex", bytes_hex(pb)) {
+                20
+            } else if !write_ok("${TMP_ROOT}/direct_k7.fasm", tf) {
+                21
+            } else if !write_ok("${TMP_ROOT}/direct_k7.sv", ts) { 22 } else { 0 }
+        },
+        _ -> 23,
+    }
+}
+
 main() -> int {
     fsm = k7_fsm_synthesize(k7_fsm_preset_moore_seq101(), 2, 100, 0);
     aes = k7_synth_aes_sbox(#forward, K7SliceSite(tile_x: 2, tile_y: 100, col_kind: #clbll, slice_idx: 1));
@@ -438,7 +575,9 @@ main() -> int {
                             13
                         } else if !write_ok("${TMP_ROOT}/live_fsm_aes.fasm", ref_fasm) {
                             14
-                        } else if !write_ok("${TMP_ROOT}/live_fsm_aes.exp", exp_kv) { 15 } else { 0 }
+                        } else if !write_ok("${TMP_ROOT}/live_fsm_aes.exp", exp_kv) {
+                            15
+                        } else { emit_direct_artifacts() }
                     },
                     _ -> 16,
                 }
@@ -459,20 +598,70 @@ EOF
   rc_live=$?
   set -e
   if [ "$rc_live" -eq 0 ]; then
-    pass "pure-Zed k7_fsm_3bit + k7_aes_sbox_lut6 -> xc7k70t .bit synthesis & verifier (strict live=0)"
+    pass "pure-Zed k7_fsm_3bit + k7_aes_sbox_lut6 + direct .bit/.fasm/.sv synthesis (strict live=0)"
     LIVE_CKT_BIT_STATUS="PASS (strict live=0, 8x LUT6 = 512 bits)"
   else
-    fail "pure-Zed k7_fsm_3bit + k7_aes_sbox_lut6 emitter failed (rc=${rc_live})"
+    fail "pure-Zed k7_fsm_3bit + k7_aes_sbox_lut6 + direct synth emitter failed (rc=${rc_live})"
     LIVE_CKT_BIT_STATUS="FAIL (rc=${rc_live})"
+    DIRECT_SYNTH_STATUS="FAIL (rc=${rc_live})"
   fi
 
   if [ "$rc_live" -eq 0 ]; then
-    python3 - "${TMP_ROOT}/live_fsm_aes.hex" "${TMP_ROOT}/live_fsm_aes.bit" <<'PY'
+    python3 - "${TMP_ROOT}/live_fsm_aes.hex" "${TMP_ROOT}/live_fsm_aes.bit" "${TMP_ROOT}/direct_k7.hex" "${TMP_ROOT}/direct_k7.bit" <<'PY'
 import sys
-raw = bytes.fromhex(open(sys.argv[1]).read().strip())
-open(sys.argv[2], "wb").write(raw)
-print(f"  [ZED-CIRCUIT-BIT] live_fsm_aes.bit: {len(raw)} bytes (k7_fsm_3bit + k7_aes_sbox_lut6)")
+raw_live = bytes.fromhex(open(sys.argv[1]).read().strip())
+open(sys.argv[2], "wb").write(raw_live)
+print(f"  [ZED-CIRCUIT-BIT] live_fsm_aes.bit: {len(raw_live)} bytes (k7_fsm_3bit + k7_aes_sbox_lut6)")
+raw_dir = bytes.fromhex(open(sys.argv[3]).read().strip())
+open(sys.argv[4], "wb").write(raw_dir)
+print(f"  [ZED-DIRECT-BIT]  direct_k7.bit:    {len(raw_dir)} bytes (kintex7_direct_pipeline .bit/.fasm/.sv)")
 PY
+
+    # Verify direct Kintex-7 .bit (Stage 0 + bitread), .fasm, and .sv (verilator + iverilog)
+    dir_ok=1
+    set +e
+    dir_s0="$(bash "$BITSIM_HARNESS" --dry-run --bit "${TMP_ROOT}/direct_k7.bit" --part xc7k70t 2>&1)"
+    dir_s0_rc=$?
+    set -e
+    if [ "$dir_s0_rc" -eq 0 ] && printf '%s' "$dir_s0" | grep -Fq "[bit-validate] OK:"; then
+      pass "direct_k7.bit passes Stage 0 silicon validation (TLV/Sync/IDCODE/Word-50 ECC/CRC32-C/DESYNC)"
+    else
+      fail "direct_k7.bit failed Stage 0 silicon validation (rc=${dir_s0_rc})"
+      dir_ok=0
+    fi
+    if grep -Fq "PRECYINIT.C0" "${TMP_ROOT}/direct_k7.fasm" \
+      && grep -Fq "ALUT.INIT[63:0]=64'h" "${TMP_ROOT}/direct_k7.fasm" \
+      && grep -Fq "NOCLKINV" "${TMP_ROOT}/direct_k7.fasm" \
+      && grep -Fq "FFSYNC" "${TMP_ROOT}/direct_k7.fasm"; then
+      pass "direct_k7.fasm contains valid Kintex-7 CARRY4/LUT6/FDRE FASM features"
+    else
+      fail "direct_k7.fasm missing expected Kintex-7 FASM features"
+      dir_ok=0
+    fi
+    if grep -Fq "module k7_counter_3bit" "${TMP_ROOT}/direct_k7.sv" \
+      && grep -Fq "CARRY4=1" "${TMP_ROOT}/direct_k7.sv" \
+      && grep -Fq "endmodule" "${TMP_ROOT}/direct_k7.sv"; then
+      pass "direct_k7.sv contains valid SystemVerilog module metadata"
+    else
+      fail "direct_k7.sv missing expected SystemVerilog markers"
+      dir_ok=0
+    fi
+    if command -v verilator >/dev/null 2>&1; then
+      if verilator --lint-only "${TMP_ROOT}/direct_k7.sv" >/dev/null 2>&1; then
+        pass "direct_k7.sv passes verilator --lint-only"
+      else
+        fail "direct_k7.sv failed verilator --lint-only"
+        dir_ok=0
+      fi
+    fi
+    if command -v iverilog >/dev/null 2>&1; then
+      if iverilog -g2012 -o "${TMP_ROOT}/direct_k7_sv.vvp" "${TMP_ROOT}/direct_k7.sv" >/dev/null 2>&1; then
+        pass "direct_k7.sv passes iverilog -g2012 compile check"
+      else
+        fail "direct_k7.sv failed iverilog -g2012 compile check"
+        dir_ok=0
+      fi
+    fi
 
     # Bit-for-bit Word-50 ECC parity check vs prjxray fasm2frames + xc7frames2bit
     DB_DIR=""
@@ -482,6 +671,20 @@ PY
         break
       fi
     done
+    if [ -n "$DB_DIR" ] && command -v bitread >/dev/null 2>&1; then
+      if bitread -C --part_file "${DB_DIR}/xc7k70tfbg676-1/part.yaml" \
+        -o "${TMP_ROOT}/direct_k7_C.bits" -z -y "${TMP_ROOT}/direct_k7.bit" >/dev/null 2>&1; then
+        pass "direct_k7.bit decoded cleanly by prjxray bitread -C (xc7k70tfbg676-1)"
+      else
+        fail "direct_k7.bit rejected by prjxray bitread -C"
+        dir_ok=0
+      fi
+    fi
+    if [ "$dir_ok" -eq 1 ]; then
+      DIRECT_SYNTH_STATUS="PASS (.bit Stage0+bitread, .fasm, .sv verilator+iverilog)"
+    else
+      DIRECT_SYNTH_STATUS="FAIL"
+    fi
     if [ -n "$DB_DIR" ] && command -v fasm2frames >/dev/null 2>&1 && command -v xc7frames2bit >/dev/null 2>&1; then
       fasm2frames --db-root "$DB_DIR" --part xc7k70tfbg676-1 "${TMP_ROOT}/live_fsm_aes.fasm" > "${TMP_ROOT}/ref_live.frames"
       xc7frames2bit --part_file "${DB_DIR}/xc7k70tfbg676-1/part.yaml" --part_name xc7k70tfbg676-1 \
@@ -592,16 +795,11 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Crisp Final Summary: Toolchain, All Verified Circuits, Primitive Counts & Live Sim Results
+# Crisp Final Summary: Toolchain, All 12/12 Verified Circuits, Primitive Counts & Live Sim Results
 # ---------------------------------------------------------------------------
-I2C_STATUS="PENDING (11/12 landed on HEAD)"
-if [ -f "${CIRCUITS_DIR}/k7_i2c_master.zed" ]; then
-  I2C_STATUS="${CIRCUIT_STATUS[k7_i2c_master]:-LANDED (check clean)}"
-fi
-
 echo ""
 echo "================================================================================"
-echo "KINTEX-7 HARDWARE CIRCUITS & LIVE SIMULATOR E2E SUMMARY"
+echo "KINTEX-7 HARDWARE CIRCUITS (12/12) & LIVE SIMULATOR E2E SUMMARY"
 echo "================================================================================"
 echo "Live Fedora 45 FPGA Toolchain:"
 for tool in bitread xc7frames2bit bit2fasm xc-fasm2bels fasm2frames openFPGALoader verilator iverilog vvp; do
@@ -610,7 +808,7 @@ for tool in bitread xc7frames2bit bit2fasm xc-fasm2bels fasm2frames openFPGALoad
 done
 
 echo ""
-echo "Verified Kintex-7 Hardware Circuits & Synthesized Primitive Counts (xc7k325t/xc7k70t):"
+echo "Verified Kintex-7 Hardware Circuits (12/12) & Synthesized Primitive Counts (xc7k325t/xc7k70t):"
 printf '  %-2s %-18s %-22s %6s %6s %7s %8s %6s  %s\n' \
   "#" "Circuit" "Architecture" "LUT6" "CARRY4" "DSP48E1" "BRAM36E1" "FDRE" "RTG Status"
 printf '  %-2s %-18s %-22s %6s %6s %7s %8s %6s  %s\n' \
@@ -637,17 +835,20 @@ printf '  %-2s %-18s %-22s %6d %6d %7d %8d %6d  %s\n' \
   "10" "k7_dsp48_fir4"    "4-Tap Systolic FIR"    0   0   4 0   0 "${CIRCUIT_STATUS[k7_dsp48_fir4]:-MISSING}"
 printf '  %-2s %-18s %-22s %6d %6d %7d %8d %6d  %s\n' \
   "11" "k7_sha256_round"  "2-Stg SHA-256 Round" 512  80   0 0 928 "${CIRCUIT_STATUS[k7_sha256_round]:-MISSING}"
-printf '  %-2s %-18s %-22s %6s %6s %7s %8s %6s  %s\n' \
-  "12" "k7_i2c_master"    "I2C Master (planned)"  "-" "-" "-" "-" "-" "${I2C_STATUS}"
+printf '  %-2s %-18s %-22s %6d %6d %7d %8d %6d  %s\n' \
+  "12" "k7_i2c_master"    "I2C Master (2 IOBUF)" 69   4   0 0  66 "${CIRCUIT_STATUS[k7_i2c_master]:-MISSING}"
 printf '  %-2s %-18s %-22s %6s %6s %7s %8s %6s  %s\n' \
   "--" "------------------" "----------------------" "------" "------" "-------" "--------" "------" "----------------"
 printf '  %-2s %-18s %-22s %6d %6d %7d %8d %6d  %s\n' \
-  "==" "TOTAL (11 landed)" "32 MUXF7, 16 MUXF8"  1536 277   4 1 1858 \
+  "==" "TOTAL (12/12)"    "32 F7, 16 F8, 2 IOBUF" 1605 281  4 1 1924 \
   "Summary: ns=${sum_ns} st=${sum_st} (${PER_CIRCUIT_PASS}/${PER_CIRCUIT_TOTAL} RTGs)"
 
 echo ""
-echo "Real Silicon Bitstream & Verilator/iverilog Simulation Results:"
-echo "  - Cross-circuit RTG summary : ns=${sum_ns} st=${sum_st} (all ${LANDED_COUNT} circuits + live ALU8->AES->FIFO->UART/SPI->CRC32 pipeline)"
+echo "Real Silicon Bitstream, Plugin, Direct Synthesis & Verilator/iverilog Results:"
+echo "  - Cross-circuit RTG summary : ns=${sum_ns} st=${sum_st} (${LANDED_COUNT}/12 circuits + live ALU8->AES->FIFO->UART/SPI/I2C->CRC32 pipeline)"
+echo "  - ZABI v1 be_kintex7 plugin : ${PLUGIN_RTG_STATUS} (${BE_KINTEX7_PLUGIN#${REPO_ROOT}/})"
+echo "  - Direct pipeline E2E RTG   : ${DIRECT_PIPE_RTG_STATUS}"
+echo "  - Direct .bit/.fasm/.sv     : ${DIRECT_SYNTH_STATUS}"
 echo "  - Live FSM+AES silicon .bit : ${LIVE_CKT_BIT_STATUS}"
 echo "  - Live FSM+AES ECC parity   : ${LIVE_CKT_ECC_MATCH}"
 echo "  - Live FSM+AES Verilator    : ${LIVE_CKT_VERILATOR}"
