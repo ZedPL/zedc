@@ -1,0 +1,492 @@
+//! Conflict-budgeted pure-Zed incremental CDCL SAT-sweeping & don't-care Boolean resubstitution pass
+//! (`ABC &fraig`-style) for ZIR/AIG Kintex-7 hardware netlists (`PortCaps = []`).
+
+PortCaps = [];
+
+import kintex7_sat_sweep_helpers.{
+    AigNetlist,
+    AigNode,
+    CnfFormula,
+    IntervalDc,
+    SatResult,
+    SatSolveReport,
+    SimVectors,
+    aig_is_inv,
+    aig_node_id,
+    aig_not,
+    cdcl_solve_cnf,
+    encode_miter_cnf,
+};
+
+local U32_MASK = 4294967295;
+
+local DEFAULT_CONFLICT_LIMIT = 500;
+
+local DEFAULT_PROP_LIMIT = 50000;
+
+local DEFAULT_SIM_SEED = 2463534242;
+
+local STRASH_MULT = 1048576;
+
+local SIG_HI_MASK = 16777215;
+
+/// Configuration for deterministic conflict-budgeted SAT-sweeping and don't-care resubstitution.
+struct SatSweepConfig { conflict_limit: int, prop_limit: int, enable_resub: bool, sim_seed: int }
+
+/// Telemetry counters produced by [sat_sweep_aig].
+struct SatSweepStats {
+    orig_and_count: int,
+    final_and_count: int,
+    strash_merges: int,
+    const_merges: int,
+    sat_merges: int,
+    resub_merges: int,
+    sim_filtered: int,
+    sat_calls: int,
+    sat_disproved: int,
+    budget_exceeded: int,
+    total_conflicts: int,
+    total_props: int,
+}
+
+/// Output of [sat_sweep_aig]: reduced AIG netlist and exact deterministic pass statistics.
+struct SatSweepResult { netlist: AigNetlist, stats: SatSweepStats }
+
+/// Internal state threaded through the topological SAT-sweeping loop.
+local struct SweepState {
+    out: AigNetlist,
+    sim_lo: [int],
+    sim_hi: [int],
+    strash: Map(int, int),
+    sig_buckets: Map(int, [int]),
+    reps: [int],
+    stats: SatSweepStats,
+}
+
+/// Returns the default deterministic SAT-sweep configuration (`conflict_limit=500`, `prop_limit=50000`).
+default_sat_sweep_config() -> SatSweepConfig = SatSweepConfig(
+    conflict_limit: DEFAULT_CONFLICT_LIMIT,
+    prop_limit: DEFAULT_PROP_LIMIT,
+    enable_resub: true,
+    sim_seed: DEFAULT_SIM_SEED,
+);
+
+/// Encodes an AIG node ID and inversion polarity into a literal (`2*node_id + inv`).
+aig_lit(node_id: int, inv: bool) -> int = node_id * 2 + if inv { 1 } else { 0 };
+
+/// Returns the positive literal for primary input `pi_idx` (`0`-based).
+aig_pi_lit(pi_idx: int) -> int = (pi_idx + 1) * 2;
+
+/// Creates an AIG initialized with constant `0` (node `0`) and `num_pis` primary inputs.
+aig_empty(num_pis: int, dcs: [IntervalDc]) -> AigNetlist {
+    nodes = loop i {
+        initial .ns = [AigNode(kind: #aigConst, fanin0: 0, fanin1: 0, pi_idx: -1)];
+        while i < num_pis;
+        ns' = ns.push(AigNode(kind: #aigPi, fanin0: 0, fanin1: 0, pi_idx: i));
+    }.ns;
+    AigNetlist(num_pis:, nodes:, pos: [], dcs:)
+}
+
+/// Appends a raw AND gate `(l0 & l1)` to [net] and returns `(updated_net, positive_lit)`.
+aig_add_and(net: AigNetlist, l0: int, l1: int) -> (AigNetlist, int) = (
+    net with { nodes = net.nodes.push(AigNode(kind: #aigAnd, fanin0: l0, fanin1: l1, pi_idx: -1)) },
+    net.nodes.len * 2,
+);
+
+/// Appends `l0 | l1 = !(!l0 & !l1)` to [net].
+aig_add_or(net: AigNetlist, l0: int, l1: int) -> (AigNetlist, int) {
+    (n1, a) = aig_add_and(net, aig_not(l0), aig_not(l1));
+    (n1, aig_not(a))
+}
+
+/// Appends `l0 ^ l1 = (l0 & !l1) | (!l0 & l1)` to [net].
+aig_add_xor(net: AigNetlist, l0: int, l1: int) -> (AigNetlist, int) {
+    (n1, a) = aig_add_and(net, l0, aig_not(l1));
+    (n2, b) = aig_add_and(n1, aig_not(l0), l1);
+    aig_add_or(n2, a, b)
+}
+
+/// Appends a primary output literal to [net].
+aig_add_po(net: AigNetlist, lit: int) -> AigNetlist = net with { pos = net.pos.push(lit) };
+
+/// Counts `#aigAnd` gates in [net].
+aig_and_count(net: AigNetlist) -> int = loop i {
+    initial .c = 0;
+    while i < net.nodes.len;
+    if net.nodes[i].kind == #aigAnd {
+        c' = c + 1;
+    };
+}.c;
+
+/// Evaluates every node in [net] on a single boolean PI assignment `pi_bits` (`0` or `1`).
+aig_eval_pattern(net: AigNetlist, pi_bits: [int]) -> [int] = loop i {
+    initial .vals = [];
+    while i < net.nodes.len;
+    nd = net.nodes[i];
+    v = match nd.kind {
+        #aigConst -> 0,
+        #aigPi -> if nd.pi_idx >= 0 && nd.pi_idx < pi_bits.len { bitAnd(pi_bits[nd.pi_idx], 1) } else { 0 },
+        #aigAnd -> bitAnd(
+            bitXor(vals[aig_node_id(nd.fanin0)], bitAnd(nd.fanin0, 1)),
+            bitXor(vals[aig_node_id(nd.fanin1)], bitAnd(nd.fanin1, 1)),
+        ),
+    };
+    vals' = vals.push(v);
+}.vals;
+
+/// Evaluates a single literal [lit] given node values from [aig_eval_pattern].
+aig_eval_lit(vals: [int], lit: int) -> int = bitXor(vals[aig_node_id(lit)], bitAnd(lit, 1));
+
+/// Deterministic Xorshift32 step masked to unsigned 32 bits.
+local xorshift32(s: int) -> int {
+    x0 = if s == 0 { DEFAULT_SIM_SEED } else { bitAnd(s, U32_MASK) };
+    x1 = bitAnd(bitXor(x0, shl(x0, 13)), U32_MASK);
+    x2 = bitAnd(bitXor(x1, shr(x1, 17)), U32_MASK);
+    bitAnd(bitXor(x2, shl(x2, 5)), U32_MASK)
+}
+
+/// Applies one [IntervalDc] to the 64-bit PI simulation vectors so every vector satisfies `lo..=hi`.
+local apply_dc_to_sim(lo_arr: [int], hi_arr: [int], dc: IntervalDc, seed: int) -> ([int], [int], int) {
+    (w, span) = (dc.pi_lits.len, dc.hi - dc.lo + 1);
+    if w == 0 || span <= 0 { (lo_arr, hi_arr, seed) } else {
+        st = loop k {
+            initial .la = lo_arr;
+            initial .ha = hi_arr;
+            initial .rng = seed;
+            while k < 64;
+            rng1 = xorshift32(rng);
+            val = if k == 0 { dc.lo } else if k == 1 { dc.hi } else { dc.lo + rng1 mod span };
+            bm = shl(1, if k < 32 { k } else { k - 32 });
+            nbm = bitXor(U32_MASK, bm);
+            upd = loop b {
+                initial .cl = la;
+                initial .ch = ha;
+                while b < w;
+                lit = dc.pi_lits[b];
+                (nid, want) = (aig_node_id(lit), bitXor(bitAnd(shr(val, b), 1), bitAnd(lit, 1)));
+                cur = if k < 32 { cl[nid] } else { ch[nid] };
+                nv = if want != 0 { bitOr(cur, bm) } else { bitAnd(cur, nbm) };
+                if k < 32 {
+                    cl' = cl.set(nid, nv);
+                } else {
+                    ch' = ch.set(nid, nv);
+                };
+            };
+            (la', ha', rng') = (upd.cl, upd.ch, rng1);
+        };
+        (st.la, st.ha, st.rng)
+    }
+}
+
+/// Simulates 64 deterministic don't-care-valid random vectors across every node in [net].
+sim_aig_64(net: AigNetlist, seed: int) -> SimVectors {
+    n = net.nodes.len;
+    init = loop i {
+        initial .la = [];
+        initial .ha = [];
+        initial .rng = if seed == 0 { DEFAULT_SIM_SEED } else { bitAnd(seed, U32_MASK) };
+        while i < n;
+        is_pi = net.nodes[i].kind == #aigPi;
+        r1 = if is_pi { xorshift32(rng) } else { 0 };
+        r2 = if is_pi { xorshift32(r1) } else { 0 };
+        (la', ha', rng') = (la.push(r1), ha.push(r2), if is_pi { r2 } else { rng });
+    };
+    dc_st = loop d {
+        initial .la = init.la;
+        initial .ha = init.ha;
+        initial .rng = init.rng;
+        while d < net.dcs.len;
+        (nl, nh, nr) = apply_dc_to_sim(la, ha, net.dcs[d], rng);
+        (la', ha', rng') = (nl, nh, nr);
+    };
+    fin = loop i {
+        initial .la = dc_st.la;
+        initial .ha = dc_st.ha;
+        while i < n;
+        nd = net.nodes[i];
+        if nd.kind == #aigAnd {
+            (lo0, hi0) = lit_sim(la, ha, nd.fanin0);
+            (lo1, hi1) = lit_sim(la, ha, nd.fanin1);
+            (la', ha') = (la.set(i, bitAnd(lo0, lo1)), ha.set(i, bitAnd(hi0, hi1)));
+        };
+    };
+    SimVectors(lo: fin.la, hi: fin.ha)
+}
+
+/// Checks bounded equivalence `lit_a == lit_b` under all interval don't-care constraints in [net].
+check_equiv_bounded(net: AigNetlist, lit_a: int, lit_b: int, cfg: SatSweepConfig) -> SatSolveReport = if lit_a
+    == lit_b { SatSolveReport(result: #unsatEquiv, conflicts: 0, props: 0) } else {
+    cdcl_solve_cnf(encode_miter_cnf(net, lit_a, lit_b), cfg.conflict_limit, cfg.prop_limit, net.num_pis)
+};
+
+/// Solves a standalone CNF formula under strict deterministic conflict and propagation limits.
+solve_cnf_bounded(
+    formula: CnfFormula,
+    conflict_limit: int,
+    prop_limit: int,
+) -> SatSolveReport = cdcl_solve_cnf(formula, conflict_limit, prop_limit, formula.nvars);
+
+/// Evaluates the 64-bit simulation signature of literal `lit` against `(sim_lo, sim_hi)`.
+local lit_sim(sim_lo: [int], sim_hi: [int], lit: int) -> (int, int) {
+    id = aig_node_id(lit);
+    if aig_is_inv(lit) { (bitXor(sim_lo[id], U32_MASK), bitXor(sim_hi[id], U32_MASK)) } else {
+        (sim_lo[id], sim_hi[id])
+    }
+}
+
+/// Inserts a canonical positive representative `lit` into the O(1) simulation signature bucket map.
+local register_rep(st: SweepState, lit: int, slo: int, shi: int) -> SweepState {
+    k = bitXor(slo, bitAnd(shi, SIG_HI_MASK) * 256);
+    cur = st.sig_buckets.get(k) else #notFound -> [];
+    st with { sig_buckets = st.sig_buckets.set(k, cur.push(lit)), reps = st.reps.push(lit) }
+}
+
+/// Records a bounded CDCL report into [SatSweepStats].
+local add_sat_stats(s: SatSweepStats, rep: SatSolveReport) -> SatSweepStats {
+    s1 = s with {
+        sat_calls = s.sat_calls + 1,
+        total_conflicts = s.total_conflicts + rep.conflicts,
+        total_props = s.total_props + rep.props,
+    };
+    match rep.result {
+        #unsatEquiv -> s1,
+        #satDiff(_) -> s1 with { sat_disproved = s1.sat_disproved + 1 },
+        #budgetExceeded -> s1 with { budget_exceeded = s1.budget_exceeded + 1 },
+    }
+}
+
+/// Structurally hashes `(l0 & l1)` into `st.out`, returning `(updated_state, lit, is_new_node)`.
+local strash_add_and(st: SweepState, l0: int, l1: int) -> (SweepState, int, bool) {
+    inc = st with { stats = st.stats with { strash_merges = st.stats.strash_merges + 1 } };
+    if l0 == 0 || l1 == 0 || l0 == aig_not(l1) { (inc, 0, false) } else if l0 == 1 {
+        (inc, l1, false)
+    } else if l1 == 1 || l0 == l1 { (inc, l0, false) } else {
+        (a, b) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
+        key = a * STRASH_MULT + b;
+        hit = st.strash.get(key) else #notFound -> -1;
+        if hit != -1 { (inc, hit, false) } else {
+            (n1, lit) = aig_add_and(st.out, a, b);
+            (lo0, hi0) = lit_sim(st.sim_lo, st.sim_hi, a);
+            (lo1, hi1) = lit_sim(st.sim_lo, st.sim_hi, b);
+            st1 = st with {
+                out = n1,
+                sim_lo = st.sim_lo.push(bitAnd(lo0, lo1)),
+                sim_hi = st.sim_hi.push(bitAnd(hi0, hi1)),
+                strash = st.strash.set(key, lit),
+            };
+            (st1, lit, true)
+        }
+    }
+}
+
+/// Probes simulation-matched candidate representatives for bounded CDCL equivalence against `clit`.
+local probe_sim_bucket(st: SweepState, clit: int, slo: int, shi: int, inv: bool, cfg: SatSweepConfig) -> (
+    SweepState,
+    int,
+) {
+    bucket = st.sig_buckets.get(bitXor(slo, bitAnd(shi, SIG_HI_MASK) * 256)) else #notFound -> [];
+    res = loop i {
+        initial .s = st;
+        initial .found = -1;
+        while i < bucket.len && found == -1;
+        rep_lit = bucket[i];
+        (rlo, rhi) = lit_sim(s.sim_lo, s.sim_hi, rep_lit);
+        if rlo == slo && rhi == shi {
+            target = if inv { aig_not(rep_lit) } else { rep_lit };
+            r = check_equiv_bounded(s.out, clit, target, cfg);
+            st1 = add_sat_stats(s.stats, r);
+            match r.result {
+                #unsatEquiv -> {
+                    s' = s with { stats = st1 with { sat_merges = st1.sat_merges + 1 } };
+                    found' = target;
+                },
+                _ -> {
+                    s' = s with { stats = st1 };
+                },
+            };
+        };
+    };
+    (res.s, res.found)
+}
+
+/// Attempts 2-input don't-care Boolean resubstitution `(r1 & r2)` using smaller-cone representatives.
+local try_dc_resub(st: SweepState, cand_lit: int, slo: int, shi: int, cfg: SatSweepConfig) -> (
+    SweepState,
+    int,
+) {
+    limit = if st.reps.len > 12 { 12 } else { st.reps.len };
+    res = loop i {
+        initial .s = st;
+        initial .found = -1;
+        while i < limit && found == -1;
+        (lo1, hi1) = lit_sim(s.sim_lo, s.sim_hi, s.reps[i]);
+        inner = loop j {
+            initial .si = s;
+            initial .fi = -1;
+            while j < limit && fi == -1;
+            if j > i {
+                (lo2, hi2) = lit_sim(si.sim_lo, si.sim_hi, si.reps[j]);
+                (alo, ahi) = (bitAnd(lo1, lo2), bitAnd(hi1, hi2));
+                (ilo, ihi) = (bitXor(alo, U32_MASK), bitXor(ahi, U32_MASK));
+                if alo == slo && ahi == shi || ilo == slo && ihi == shi {
+                    (si1, glit, _) = strash_add_and(si, si.reps[i], si.reps[j]);
+                    target = if alo == slo && ahi == shi { glit } else { aig_not(glit) };
+                    r = check_equiv_bounded(si1.out, cand_lit, target, cfg);
+                    st1 = add_sat_stats(si1.stats, r);
+                    match r.result {
+                        #unsatEquiv -> {
+                            si' = si1 with { stats = st1 with { resub_merges = st1.resub_merges + 1 } };
+                            fi' = target;
+                        },
+                        _ -> {
+                            si' = si1 with { stats = st1 };
+                        },
+                    };
+                };
+            };
+        };
+        (s', found') = (inner.si, inner.fi);
+    };
+    (res.s, res.found)
+}
+
+/// Sweeps one newly added AND literal: checks constant equivalence, sim-bucket `&fraig`, and resub.
+local sweep_new_and(st: SweepState, cand_lit: int, cfg: SatSweepConfig) -> (SweepState, int) {
+    (slo, shi) = lit_sim(st.sim_lo, st.sim_hi, cand_lit);
+    (nlo, nhi) = (bitXor(slo, U32_MASK), bitXor(shi, U32_MASK));
+    if slo == 0 && shi == 0 || slo == U32_MASK && shi == U32_MASK {
+        c_lit = if slo == 0 { 0 } else { 1 };
+        r = check_equiv_bounded(st.out, cand_lit, c_lit, cfg);
+        st1 = add_sat_stats(st.stats, r);
+        match r.result {
+            #unsatEquiv -> (st with { stats = st1 with { const_merges = st1.const_merges + 1 } }, c_lit),
+            _ -> (register_rep(st with { stats = st1 }, cand_lit, slo, shi), cand_lit),
+        }
+    } else {
+        (s1, f_pos) = probe_sim_bucket(st, cand_lit, slo, shi, false, cfg);
+        if f_pos != -1 { (s1, f_pos) } else {
+            (s2, f_neg) = probe_sim_bucket(s1, cand_lit, nlo, nhi, true, cfg);
+            if f_neg != -1 { (s2, f_neg) } else {
+                s3 = if s2.stats.sat_calls == st.stats.sat_calls {
+                    s2 with { stats = s2.stats with { sim_filtered = s2.stats.sim_filtered + 1 } }
+                } else { s2 };
+                if cfg.enable_resub && s3.out.dcs.len > 0 {
+                    (s4, f_rs) = try_dc_resub(s3, cand_lit, slo, shi, cfg);
+                    if f_rs != -1 { (s4, f_rs) } else { (register_rep(s4, cand_lit, slo, shi), cand_lit) }
+                } else { (register_rep(s3, cand_lit, slo, shi), cand_lit) }
+            }
+        }
+    }
+}
+
+/// Remaps an old AIG literal through `old_to_new`, preserving inversion polarity.
+local remap_lit(old_to_new: [int], lit: int) -> int {
+    base = old_to_new[aig_node_id(lit)];
+    if aig_is_inv(lit) { aig_not(base) } else { base }
+}
+
+/// Prunes unreachable dead AND nodes from [net] while preserving const `0`, all PIs, POs, and DCs.
+prune_dead_aig_nodes(net: AigNetlist) -> AigNetlist {
+    n = net.nodes.len;
+    po_m = loop i {
+        initial .m = loop j {
+            initial .a = [];
+            while j < n;
+            a' = a.push(if net.nodes[j].kind != #aigAnd { 1 } else { 0 });
+        }.a;
+        while i < net.pos.len;
+        m' = m.set(aig_node_id(net.pos[i]), 1);
+    }.m;
+    reach = loop k {
+        initial .m = po_m;
+        while k < n;
+        idx = n - 1 - k;
+        nd = net.nodes[idx];
+        if m[idx] != 0 && nd.kind == #aigAnd {
+            m' = m.set(aig_node_id(nd.fanin0), 1).set(aig_node_id(nd.fanin1), 1);
+        };
+    }.m;
+    comp = loop i {
+        initial .ns = [];
+        initial .rmap = [];
+        while i < n;
+        if reach[i] != 0 {
+            nd = net.nodes[i];
+            nd2 = if nd.kind == #aigAnd {
+                nd with { fanin0 = remap_lit(rmap, nd.fanin0), fanin1 = remap_lit(rmap, nd.fanin1) }
+            } else { nd };
+            (ns', rmap') = (ns.push(nd2), rmap.push(ns.len * 2));
+        } else {
+            rmap' = rmap.push(0);
+        };
+    };
+    new_pos = loop i {
+        initial .ps = [];
+        while i < net.pos.len;
+        ps' = ps.push(remap_lit(comp.rmap, net.pos[i]));
+    }.ps;
+    AigNetlist(num_pis: net.num_pis, nodes: comp.ns, pos: new_pos, dcs: net.dcs)
+}
+
+/// Runs conflict-budgeted 64-bit sim-filtered CDCL SAT-sweeping & don't-care resubstitution on [net].
+sat_sweep_aig(net: AigNetlist, cfg: SatSweepConfig) -> SatSweepResult {
+    (sim0, orig_ands, out0) = (
+        sim_aig_64(net, cfg.sim_seed),
+        aig_and_count(net),
+        aig_empty(net.num_pis, net.dcs),
+    );
+    sl = loop i {
+        initial .lo = [];
+        initial .hi = [];
+        while i < out0.nodes.len;
+        (lo', hi') = (lo.push(sim0.lo[i]), hi.push(sim0.hi[i]));
+    };
+    st0 = SweepState(
+        out: out0,
+        sim_lo: sl.lo,
+        sim_hi: sl.hi,
+        strash: Map(),
+        sig_buckets: Map(),
+        reps: [],
+        stats: SatSweepStats(
+            orig_and_count: orig_ands,
+            final_and_count: orig_ands,
+            strash_merges: 0,
+            const_merges: 0,
+            sat_merges: 0,
+            resub_merges: 0,
+            sim_filtered: 0,
+            sat_calls: 0,
+            sat_disproved: 0,
+            budget_exceeded: 0,
+            total_conflicts: 0,
+            total_props: 0,
+        ),
+    );
+    st1 = loop i {
+        initial .s = st0;
+        while i < net.num_pis;
+        s' = register_rep(s, aig_pi_lit(i), s.sim_lo[i + 1], s.sim_hi[i + 1]);
+    }.s;
+    sw = loop i {
+        initial .s = st1;
+        initial .o2n = [];
+        while i < net.nodes.len;
+        nd = net.nodes[i];
+        if nd.kind != #aigAnd {
+            o2n' = o2n.push(if nd.kind == #aigConst { 0 } else { aig_pi_lit(nd.pi_idx) });
+        } else {
+            (l0, l1) = (remap_lit(o2n, nd.fanin0), remap_lit(o2n, nd.fanin1));
+            (s_add, cand_lit, is_new) = strash_add_and(s, l0, l1);
+            (s_sw, fin_lit) = if is_new { sweep_new_and(s_add, cand_lit, cfg) } else { (s_add, cand_lit) };
+            (s', o2n') = (s_sw, o2n.push(fin_lit));
+        };
+    };
+    with_pos = loop i {
+        initial .n = sw.s.out;
+        while i < net.pos.len;
+        n' = aig_add_po(n, remap_lit(sw.o2n, net.pos[i]));
+    }.n;
+    pruned = prune_dead_aig_nodes(with_pos);
+    SatSweepResult(netlist: pruned, stats: sw.s.stats with { final_and_count = aig_and_count(pruned) })
+}
