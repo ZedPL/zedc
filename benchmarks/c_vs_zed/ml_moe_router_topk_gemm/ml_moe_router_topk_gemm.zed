@@ -1,0 +1,453 @@
+//! Mixture-of-Experts Top-2 Softmax Gating Router + Grouped Sparse Expert GEMM (Pure Zed).
+//!
+//! Deterministic workload (fixed LCG seed, zero external inputs):
+//!   - 256 tokens x 96 hidden dim, 16 experts, Top-2 softmax gating, capacity=40, D_FF=192 SwiGLU
+//!   - Pre-RMSNorm -> Router GEMM -> Stable Softmax + Top-2 Renorm + Switch Aux Loss -> CSR Grouped Gather ->
+//!     Sparse Per-Expert SwiGLU GEMM -> Weighted Scatter-Add + Residual
+//!   - Strict IEEE-754 non-contracting f64 arithmetic with 100% bit-exact C99 parity (`PortCaps = []`).
+
+PortCaps = [];
+
+local N_TOKENS: int = 256;
+
+local D_MODEL: int = 96;
+
+local N_EXPERTS: int = 16;
+
+local TOP_K: int = 2;
+
+local D_FF: int = 192;
+
+local EXPERT_CAP: int = 40;
+
+local N_SLOTS: int = 512;
+
+local BASE_LAYERS: int = 2;
+
+local X_LEN: int = 24576;
+
+local W_ROUTER_LEN: int = 1536;
+
+local EXPERT_MAT_LEN: int = 18432;
+
+local W_ALL_LEN: int = 294912;
+
+local INIT_SEED: int = 20260409;
+
+local RMS_EPS: f64 = 1.0e-5;
+
+local NEG_INF: f64 = -1.0e30;
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Immutable MoE layer weights shared across layers.
+struct MoeWeights { rms_w: [f64], w_router: [f64], w_gate: [f64], w_up: [f64], w_down: [f64] }
+
+/// Routing result buffers and load-balance statistics for one layer.
+struct RouteOut {
+    tok_e: [int],
+    tok_w: [f64],
+    counts: [int],
+    routed: int = 0,
+    dropped: int = 0,
+    aux_loss: f64 = 0.0,
+}
+
+/// CSR grouped token dispatch buffers for per-expert SwiGLU GEMM.
+struct DispatchOut { offs: [int], csr_tok: [int], csr_w: [f64], x_grp: [f64] }
+
+/// State carried across sequential MoE layers.
+struct LayerState {
+    x: [f64],
+    expert_hist: [int],
+    total_routed: int = 0,
+    total_dropped: int = 0,
+    aux_sum: f64 = 0.0,
+    hh: Hash64 = Hash64(),
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), 4294967295);
+        (hi', lo') = (nhi, bitAnd(p, 4294967295));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local fast_sqrt(x: f64) -> f64 = if x <= 0.0 { 0.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .sc = 1.0;
+        while m >= 2.0;
+        m' = m * 0.25;
+        sc' = sc * 2.0;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .sc = dn.sc;
+        while m < 0.5;
+        m' = m * 4.0;
+        sc' = sc * 0.5;
+    };
+    g = loop i {
+        initial .cur = 0.5 * (up.m + 1.0);
+        while i < 6;
+        cur' = 0.5 * (cur + up.m / cur);
+    }.cur;
+    g * up.sc
+};
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    kd = f64(k);
+    r = x - kd * (2977044471.0 / 4294967296.0) - kd * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local init_mat(len: int, seed: int, scale: f64) -> ([f64], int) {
+    res = loop i {
+        initial .arr = for _k in 0..<len { 0.0 };
+        initial .s = seed;
+        while i < len;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 65535)) * (1.0 / 32768.0) - 1.0;
+        arr' = sf(arr, i, u * scale);
+        s' = ns;
+    };
+    (res.arr, res.s)
+}
+
+local rmsnorm_tokens(x: [f64], rms_w: [f64]) -> [f64] {
+    inv_d = 1.0 / f64(D_MODEL);
+    loop t {
+        initial .out = for _k in 0..<X_LEN { 0.0 };
+        while t < N_TOKENS;
+        base = t * D_MODEL;
+        ss = loop d {
+            initial .acc = 0.0;
+            while d < D_MODEL;
+            v = gf(x, base + d);
+            acc' = acc + v * v;
+        }.acc;
+        inv_rms = 1.0 / fast_sqrt(ss * inv_d + RMS_EPS);
+        out' = loop d {
+            initial .o = out;
+            while d < D_MODEL;
+            o' = sf(o, base + d, gf(x, base + d) * inv_rms * gf(rms_w, d));
+        }.o;
+    }.out
+}
+
+local assign_slot(
+    tok_e: [int],
+    tok_w: [f64],
+    counts: [int],
+    slot: int,
+    expert: int,
+    w: f64,
+    routed: int,
+    dropped: int,
+) -> ([int], [f64], [int], int, int) {
+    c = gi(counts, expert);
+    if c < EXPERT_CAP {
+        (si(tok_e, slot, expert), sf(tok_w, slot, w), si(counts, expert, c + 1), routed + 1, dropped)
+    } else { (si(tok_e, slot, -1), sf(tok_w, slot, 0.0), counts, routed, dropped + 1) }
+}
+
+local route_topk_softmax(x_norm: [f64], w_router: [f64]) -> RouteOut {
+    st = loop t {
+        initial .tok_e = for _k in 0..<N_SLOTS { -1 };
+        initial .tok_w = for _k in 0..<N_SLOTS { 0.0 };
+        initial .counts = for _e in 0..<N_EXPERTS { 0 };
+        initial .prob_sum = for _e in 0..<N_EXPERTS { 0.0 };
+        initial .logits = for _e in 0..<N_EXPERTS { 0.0 };
+        initial .probs = for _e in 0..<N_EXPERTS { 0.0 };
+        initial .routed = 0;
+        initial .dropped = 0;
+        while t < N_TOKENS;
+        x_base = t * D_MODEL;
+        lg = loop e {
+            initial .arr = logits;
+            initial .mx = NEG_INF;
+            while e < N_EXPERTS;
+            w_base = e * D_MODEL;
+            acc = loop d {
+                initial .s = 0.0;
+                while d < D_MODEL;
+                s' = s + gf(x_norm, x_base + d) * gf(w_router, w_base + d);
+            }.s;
+            arr' = sf(arr, e, acc);
+            mx' = if acc > mx { acc } else { mx };
+        };
+        ex = loop e {
+            initial .pr = probs;
+            initial .se = 0.0;
+            while e < N_EXPERTS;
+            ev = fast_exp(gf(lg.arr, e) - lg.mx);
+            pr' = sf(pr, e, ev);
+            se' = se + ev;
+        };
+        inv_sum = 1.0 / ex.se;
+        tk = loop e {
+            initial .ps = prob_sum;
+            initial .e0 = 0;
+            initial .e1 = 1;
+            initial .p0 = NEG_INF;
+            initial .p1 = NEG_INF;
+            while e < N_EXPERTS;
+            pr = gf(ex.pr, e) * inv_sum;
+            ps' = sf(ps, e, gf(ps, e) + pr);
+            (e0', e1', p0', p1') = if pr > p0 { (e, e0, pr, p0) } else if pr > p1 { (e0, e, p0, pr) } else {
+                (e0, e1, p0, p1)
+            };
+        };
+        inv_top = 1.0 / (tk.p0 + tk.p1);
+        slot0 = t * TOP_K;
+        (te1, tw1, cnt1, rt1, dr1) = assign_slot(
+            tok_e,
+            tok_w,
+            counts,
+            slot0,
+            tk.e0,
+            tk.p0 * inv_top,
+            routed,
+            dropped,
+        );
+        (te2, tw2, cnt2, rt2, dr2) = assign_slot(te1, tw1, cnt1, slot0 + 1, tk.e1, tk.p1 * inv_top, rt1, dr1);
+        tok_e' = te2;
+        tok_w' = tw2;
+        counts' = cnt2;
+        prob_sum' = tk.ps;
+        logits' = lg.arr;
+        probs' = ex.pr;
+        routed' = rt2;
+        dropped' = dr2;
+    };
+    inv_routed = if st.routed > 0 { 1.0 / f64(st.routed) } else { 0.0 };
+    inv_tok = 1.0 / f64(N_TOKENS);
+    aux = loop e {
+        initial .acc = 0.0;
+        while e < N_EXPERTS;
+        acc' = acc + f64(gi(st.counts, e)) * inv_routed * (gf(st.prob_sum, e) * inv_tok);
+    }.acc;
+    RouteOut(
+        tok_e: st.tok_e,
+        tok_w: st.tok_w,
+        counts: st.counts,
+        routed: st.routed,
+        dropped: st.dropped,
+        aux_loss: f64(N_EXPERTS) * aux,
+    )
+}
+
+local build_csr_dispatch(x_norm: [f64], rt: RouteOut) -> DispatchOut {
+    pf = loop e {
+        initial .offs = for _k in 0..<N_EXPERTS + 1 { 0 };
+        initial .cur = for _k in 0..<N_EXPERTS { 0 };
+        initial .pref = 0;
+        while e < N_EXPERTS;
+        offs' = si(offs, e, pref);
+        cur' = si(cur, e, pref);
+        pref' = pref + gi(rt.counts, e);
+    };
+    offs_fin = si(pf.offs, N_EXPERTS, pf.pref);
+    pk = loop slot {
+        initial .cur = pf.cur;
+        initial .csr_tok = for _k in 0..<N_SLOTS { 0 };
+        initial .csr_w = for _k in 0..<N_SLOTS { 0.0 };
+        initial .x_grp = for _k in 0..<N_SLOTS * D_MODEL { 0.0 };
+        while slot < N_SLOTS;
+        e = gi(rt.tok_e, slot);
+        (cur', csr_tok', csr_w', x_grp') = if e >= 0 {
+            pos = gi(cur, e);
+            t = slot / TOP_K;
+            src_base = t * D_MODEL;
+            dst_base = pos * D_MODEL;
+            xg = loop d {
+                initial .arr = x_grp;
+                while d < D_MODEL;
+                arr' = sf(arr, dst_base + d, gf(x_norm, src_base + d));
+            }.arr;
+            (si(cur, e, pos + 1), si(csr_tok, pos, t), sf(csr_w, pos, gf(rt.tok_w, slot)), xg)
+        } else { (cur, csr_tok, csr_w, x_grp) };
+    };
+    DispatchOut(offs: offs_fin, csr_tok: pk.csr_tok, csr_w: pk.csr_w, x_grp: pk.x_grp)
+}
+
+local run_grouped_expert_gemm(wt: MoeWeights, dp: DispatchOut, x_in: [f64]) -> [f64] {
+    loop e {
+        initial .x = x_in;
+        initial .h_act = for _j in 0..<D_FF { 0.0 };
+        while e < N_EXPERTS;
+        s0 = gi(dp.offs, e);
+        s1 = gi(dp.offs, e + 1);
+        e_base = e * EXPERT_MAT_LEN;
+        er = loop p {
+            initial .cur_x = x;
+            initial .cur_h = h_act;
+            while p < s1 - s0;
+            slot_p = s0 + p;
+            x_base = slot_p * D_MODEL;
+            nh = loop j {
+                initial .ha = cur_h;
+                while j < D_FF;
+                w_base = e_base + j * D_MODEL;
+                gu = loop d {
+                    initial .g = 0.0;
+                    initial .u = 0.0;
+                    while d < D_MODEL;
+                    xv = gf(dp.x_grp, x_base + d);
+                    g' = g + xv * gf(wt.w_gate, w_base + d);
+                    u' = u + xv * gf(wt.w_up, w_base + d);
+                };
+                silu = gu.g / (1.0 + fast_exp(0.0 - gu.g));
+                ha' = sf(ha, j, silu * gu.u);
+            }.ha;
+            t = gi(dp.csr_tok, slot_p);
+            gw = gf(dp.csr_w, slot_p);
+            y_base = t * D_MODEL;
+            nx = loop d {
+                initial .xx = cur_x;
+                while d < D_MODEL;
+                wd_base = e_base + d * D_FF;
+                acc = loop j {
+                    initial .s = 0.0;
+                    while j < D_FF;
+                    s' = s + gf(nh, j) * gf(wt.w_down, wd_base + j);
+                }.s;
+                xx' = sf(xx, y_base + d, gf(xx, y_base + d) + gw * acc);
+            }.xx;
+            cur_x' = nx;
+            cur_h' = nh;
+        };
+        x' = er.cur_x;
+        h_act' = er.cur_h;
+    }.x
+}
+
+local run_moe_layer(wt: MoeWeights, st: LayerState) -> LayerState {
+    x_norm = rmsnorm_tokens(st.x, wt.rms_w);
+    rt = route_topk_softmax(x_norm, wt.w_router);
+    dp = build_csr_dispatch(x_norm, rt);
+    nx = run_grouped_expert_gemm(wt, dp, st.x);
+    h0 = fnv64_step(st.hh, round_i64(rt.aux_loss * 1.0e6));
+    upd = loop e {
+        initial .hist = st.expert_hist;
+        initial .hh = h0;
+        while e < N_EXPERTS;
+        c = gi(rt.counts, e);
+        hist' = si(hist, e, gi(hist, e) + c);
+        hh' = fnv64_step(hh, c);
+    };
+    LayerState(
+        x: nx,
+        expert_hist: upd.hist,
+        total_routed: st.total_routed + rt.routed,
+        total_dropped: st.total_dropped + rt.dropped,
+        aux_sum: st.aux_sum + rt.aux_loss,
+        hh: upd.hh,
+    )
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+/// CLI entrypoint for the Mixture-of-Experts Top-2 softmax router + grouped sparse expert GEMM benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    layers = BASE_LAYERS * scale;
+
+    rms_w = for d in 0..<D_MODEL { 0.95 + 0.1 * (f64(d) / f64(D_MODEL)) };
+    (w_router, s1) = init_mat(W_ROUTER_LEN, INIT_SEED, 0.35);
+    (w_gate, s2) = init_mat(W_ALL_LEN, s1, 0.125);
+    (w_up, s3) = init_mat(W_ALL_LEN, s2, 0.125);
+    (w_down, s4) = init_mat(W_ALL_LEN, s3, 0.125);
+    (x_init, _s5) = init_mat(X_LEN, s4, 0.5);
+
+    wt = MoeWeights(rms_w:, w_router:, w_gate:, w_up:, w_down:);
+    st0 = LayerState(x: x_init, expert_hist: for _e in 0..<N_EXPERTS { 0 });
+
+    st = loop layer {
+        initial .cur = st0;
+        while layer < layers;
+        cur' = run_moe_layer(wt, cur);
+    }.cur;
+
+    fin = loop i {
+        initial .l2s = 0.0;
+        initial .hh = st.hh;
+        while i < X_LEN;
+        v = gf(st.x, i);
+        l2s' = l2s + v * v;
+        hh' = fnv64_step(hh, round_i64(v * 1.0e6));
+    };
+    out_l2 = fast_sqrt(fin.l2s);
+
+    c0 = gi(st.expert_hist, 0);
+    sum = loop e {
+        initial .max_l = c0;
+        initial .min_l = c0;
+        initial .hh = fin.hh;
+        while e < N_EXPERTS;
+        c = gi(st.expert_hist, e);
+        max_l' = if c > max_l { c } else { max_l };
+        min_l' = if c < min_l { c } else { min_l };
+        hh' = fnv64_step(hh, c);
+    };
+
+    m.stdout <- "ml_moe_router_topk_gemm scale=${scale} layers=${layers} tokens=${N_TOKENS}"
+        ++ " dim=${D_MODEL} experts=${N_EXPERTS} top_k=${TOP_K} d_ff=${D_FF} cap=${EXPERT_CAP}\n"
+        ++ "stats routed=${st.total_routed} dropped=${st.total_dropped}"
+        ++ " max_load=${sum.max_l} min_load=${sum.min_l} aux_loss_e6=${round_i64(st.aux_sum * 1.0e6)}\n"
+        ++ "result out_l2_e6=${round_i64(out_l2 * 1.0e6)} fnv64=${fnv_hex(sum.hh)}\n";
+    0
+}
