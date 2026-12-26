@@ -1,0 +1,1755 @@
+//! FlashAttention-2 Tiled Multi-Head Causal Backward Pass Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! Complexity: `O(n^2)` in sequence length per head/layer (tiled with `O(N)` HBM memory). Implements
+//! multi-head causal FlashAttention-2 forward + backward pass (Dao 2023 Algorithms 1 & 2):
+//!   - Forward: outer-Q / inner-KV tiling (`BR=16`, `BC=16`), causal upper-triangle tile skipping, online
+//!     safe softmax with deferred output rescaling, exact LogSumExp `L_i = m_i + ln(l_i)`.
+//!   - Backward: `D_i = rowsum(dO_i * O_i)` precomputation, outer-KV / inner-Q tiling, causal lower-triangle
+//!     tile skipping, on-the-fly `P_ij = exp(S_ij - L_i)` recomputation from `L_i`, exact `dQ`, `dK`, `dV`
+//!     gradient accumulation, and unfused `O(n^2)` reference verification.
+//!   - Strict IEEE-754 bit-exact parity with `ml_flash_attn_bwd_tiled.c` and zero leaks under
+//!     `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local N_HEADS: int[> 0] = 4;
+
+local SEQ_LEN: int[> 0] = 128;
+
+local HEAD_DIM: int[> 0] = 64;
+
+local BR: int[> 0] = 16;
+
+local BC: int[> 0] = 16;
+
+local N_Q_TILES: int[> 0] = 8;
+
+local N_KV_TILES: int[> 0] = 8;
+
+local HEAD_ELEMS: int[> 0] = 8192;
+
+local TENSOR_ELEMS: int[> 0] = 32768;
+
+local LSE_ELEMS: int[> 0] = 512;
+
+local LAYERS_PER_SCALE: int[> 0] = 2;
+
+local TILE_SP_LEN: int[> 0] = 256;
+
+local TILE_Q_LEN: int[> 0] = 1024;
+
+local TILE_KV_LEN: int[> 0] = 1024;
+
+local REF_MAT_LEN: int[> 0] = 16384;
+
+local INV_SQRT_D: f64 = 0.125;
+
+local GRAD_LR: f64 = 0.015625;
+
+local NEG_INF: f64 = -1.0e30;
+
+local LN2_VAL: f64 = 0.69314718055994530942;
+
+local SQRT2_VAL: f64 = 1.41421356237309504880;
+
+local SQRT_HALF_VAL: f64 = 0.70710678118654752440;
+
+local ERR_TOL: f64 = 1.0e-11;
+
+local LCG_MASK: int = 2147483647;
+
+local U32_MASK: int = 4294967295;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Explicit fail-closed error union (zero silent fallbacks).
+type BenchErr = #outOfBounds | #notFinite;
+
+/// Aggregated FlashAttention-2 backward tile counters, norms, verification errors, and FNV-1a state.
+struct Stats {
+    fwd_tiles: int = 0,
+    bwd_tiles: int = 0,
+    skipped_tiles: int = 0,
+    sum_dq_sq: f64 = 0.0,
+    sum_dk_sq: f64 = 0.0,
+    sum_dv_sq: f64 = 0.0,
+    sum_lse: f64 = 0.0,
+    max_dq_err: f64 = 0.0,
+    max_dk_err: f64 = 0.0,
+    max_dv_err: f64 = 0.0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+}
+
+/// Forward pass state carried across query tiles.
+struct FwdState {
+    out: [f64],
+    lse: [f64],
+    s_tile: [f64],
+    o_tile: [f64],
+    m_tile: [f64],
+    l_tile: [f64],
+    fwd_tiles: int = 0,
+    skipped_tiles: int = 0,
+}
+
+/// Backward pass state carried across key/value tiles.
+struct BwdState {
+    dq: [f64],
+    dk: [f64],
+    dv: [f64],
+    p_tile: [f64],
+    ds_tile: [f64],
+    dk_tile: [f64],
+    dv_tile: [f64],
+    bwd_tiles: int = 0,
+    skipped_tiles: int = 0,
+}
+
+/// Reference verification buffers and maximum gradient errors.
+struct RefState {
+    p_ref: [f64],
+    ds_ref: [f64],
+    dq_ref: [f64],
+    dk_ref: [f64],
+    dv_ref: [f64],
+    max_dq_err: f64 = 0.0,
+    max_dk_err: f64 = 0.0,
+    max_dv_err: f64 = 0.0,
+}
+
+/// Full multi-layer benchmark state threaded linearly for Perceus in-place reuse.
+struct LayerState {
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    do_buf: [f64],
+    out: [f64],
+    dq: [f64],
+    dk: [f64],
+    dv: [f64],
+    lse: [f64],
+    delta: [f64],
+    s_tile: [f64],
+    ds_tile: [f64],
+    o_tile: [f64],
+    dk_tile: [f64],
+    dv_tile: [f64],
+    m_tile: [f64],
+    l_tile: [f64],
+    p_ref: [f64],
+    ds_ref: [f64],
+    dq_ref: [f64],
+    dk_ref: [f64],
+    dv_ref: [f64],
+    st: Stats = Stats(),
+}
+
+local zeros_f64(n: int[> 0]) -> [f64] = for _i in 0..<n { 0.0 };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local round_i64(x: f64) -> int | BenchErr = int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fast_exp(x: f64) -> f64 | BenchErr = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    match round_i64(x * 1.4426950408889634) {
+        #outOfBounds -> #outOfBounds,
+        #notFinite -> #notFinite,
+        k -> {
+            r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+            p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+            p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+            p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+            sc = loop {
+                initial .e = if k >= 0 { k } else { 0 - k };
+                initial .base = if k >= 0 { 2.0 } else { 0.5 };
+                initial .acc = 1.0;
+                while e > 0;
+                acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+                ne = shr(e, 1);
+                e' = ne;
+                base' = if ne > 0 { base * base } else { base };
+            }.acc;
+            p * sc
+        },
+    }
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { NEG_INF } else {
+    dn = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m >= SQRT2_VAL;
+        m' = m * 0.5;
+        k' = k + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .k = dn.k;
+        while m < SQRT_HALF_VAL;
+        m' = m * 2.0;
+        k' = k - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    tail = 1.0 / 13.0 + u2 * (1.0 / 15.0 + u2 * (1.0 / 17.0));
+    t1 = 1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * tail));
+    poly = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * t1));
+    2.0 * u * poly + f64(up.k) * LN2_VAL
+};
+
+local fnv64_mix(hi: int, lo: int, whi: int, wlo: int) -> (int, int) {
+    xlo = bitXor(lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    (nhi, bitAnd(plo, U32_MASK))
+}
+
+local fnv64_range(hh: int, hl: int, a: [f64], len: int[> 0]) -> (int, int) | BenchErr = if a.len < len {
+    #outOfBounds
+} else {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        initial .err = 0;
+        while i < len && i < a.len && err == 0;
+        x = a[i];
+        if x == 0.0 {
+            (hi', lo') = fnv64_mix(hi, lo, 0, 0);
+            err' = 0;
+        } else {
+            ax = fabs_d(x);
+            small = ax < 0.0009765625 && ax > 0.0;
+            dn = loop {
+                initial .m = if small { ax * 1024.0 } else { ax };
+                initial .e = if small { 1013 } else { 1023 };
+                while m >= 2.0 && e < 2046;
+                m' = m * 0.5;
+                e' = e + 1;
+            };
+            up = loop {
+                initial .m = dn.m;
+                initial .e = dn.e;
+                while m > 0.0 && m < 1.0 && e > 0;
+                m' = m * 2.0;
+                e' = e - 1;
+            };
+            t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+            match int(t) {
+                #notFinite -> {
+                    hi' = hi;
+                    lo' = lo;
+                    err' = 1;
+                },
+                ti -> {
+                    mhi = bitAnd(ti, 1048575);
+                    whi = if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi;
+                    match int((t - f64(mhi)) * 4294967296.0) {
+                        #notFinite -> {
+                            hi' = hi;
+                            lo' = lo;
+                            err' = 1;
+                        },
+                        lo_i -> {
+                            wlo = bitAnd(lo_i, U32_MASK);
+                            (hi', lo') = fnv64_mix(hi, lo, whi, wlo);
+                            err' = 0;
+                        },
+                    }
+                },
+            }
+        };
+    };
+    if r.err != 0 { #notFinite } else { (r.hi, r.lo) }
+};
+
+local u32_hex(v: int) -> Utf8String | BenchErr {
+    r = loop k {
+        initial .s = "";
+        initial .bad = false;
+        while k < 8 && !bad;
+        nib = bitAnd(shr(v, (7 - k) * 4), 15);
+        if nib >= 0 && nib < HEX_CH.len {
+            s' = s ++ HEX_CH[nib];
+            bad' = false;
+        } else {
+            s' = s;
+            bad' = true;
+        };
+    };
+    if r.bad { #outOfBounds } else { r.s }
+}
+
+local dot_row(a: [f64], a_off: int[0..], b: [f64], b_off: int[0..]) -> f64 | BenchErr = if a_off + HEAD_DIM
+    > a.len
+    || b_off + HEAD_DIM > b.len { #outOfBounds } else {
+    loop d {
+        initial .s = 0.0;
+        while d < HEAD_DIM;
+        s' = s + a[a_off + d] * b[b_off + d];
+    }.s
+};
+
+local axpy_row(dst: [f64], dst_off: int[0..], src: [f64], src_off: int[0..], alpha: f64) -> [f64]
+    | BenchErr = if dst_off + HEAD_DIM > dst.len || src_off + HEAD_DIM > src.len { #outOfBounds } else {
+    loop d {
+        initial .out = dst;
+        while d < HEAD_DIM && dst_off + d < out.len;
+        idx = dst_off + d;
+        out' = out.set(idx, out[idx] + alpha * src[src_off + d]);
+    }.out
+};
+
+local scale_row(dst: [f64], dst_off: int[0..], alpha: f64) -> [f64] | BenchErr = if dst_off + HEAD_DIM
+    > dst.len { #outOfBounds } else {
+    loop d {
+        initial .out = dst;
+        while d < HEAD_DIM && dst_off + d < out.len;
+        idx = dst_off + d;
+        out' = out.set(idx, out[idx] * alpha);
+    }.out
+};
+
+local copy_scaled_row(dst: [f64], dst_off: int[0..], src: [f64], src_off: int[0..], alpha: f64) -> [f64]
+    | BenchErr = if dst_off + HEAD_DIM > dst.len || src_off + HEAD_DIM > src.len { #outOfBounds } else {
+    loop d {
+        initial .out = dst;
+        while d < HEAD_DIM && dst_off + d < out.len;
+        out' = out.set(dst_off + d, src[src_off + d] * alpha);
+    }.out
+};
+
+local zero_buf(buf: [f64], n: int[> 0]) -> [f64] | BenchErr = if buf.len < n { #outOfBounds } else {
+    loop i {
+        initial .a = buf;
+        while i < n && i < a.len;
+        a' = a.set(i, 0.0);
+    }.a
+};
+
+local init_tensors() -> ([f64], [f64], [f64], [f64]) {
+    r = loop h {
+        initial .q = zeros_f64(TENSOR_ELEMS);
+        initial .k = zeros_f64(TENSOR_ELEMS);
+        initial .v = zeros_f64(TENSOR_ELEMS);
+        initial .do_b = zeros_f64(TENSOR_ELEMS);
+        initial .s = 13370042;
+        while h < N_HEADS;
+        h_bias = 0.02 * f64(h - 1);
+        h_off = h * HEAD_ELEMS;
+        rt = loop t {
+            initial .qt = q;
+            initial .kt = k;
+            initial .vt = v;
+            initial .dot = do_b;
+            initial .st = s;
+            while t < SEQ_LEN;
+            pos_mod = 0.001 * f64(bitAnd(t, 15) - 7);
+            row_off = h_off + t * HEAD_DIM;
+            rd = loop d {
+                initial .qd = qt;
+                initial .kd = kt;
+                initial .vd = vt;
+                initial .dod = dot;
+                initial .sd = st;
+                while d < HEAD_DIM
+                    && row_off + d < qd.len
+                    && row_off + d < kd.len
+                    && row_off + d < vd.len
+                    && row_off + d < dod.len;
+                s1 = lcg_next(sd);
+                qv = f64(s1 mod 2001 - 1000) * 0.0005 + h_bias + pos_mod;
+                s2 = lcg_next(s1);
+                kv = f64(s2 mod 2001 - 1000) * 0.0005 - h_bias + pos_mod;
+                s3 = lcg_next(s2);
+                vv = f64(s3 mod 2001 - 1000) * 0.0005;
+                s4 = lcg_next(s3);
+                dov = f64(s4 mod 2001 - 1000) * 0.0005 + 0.5 * pos_mod;
+                idx = row_off + d;
+                qd' = qd.set(idx, qv);
+                kd' = kd.set(idx, kv);
+                vd' = vd.set(idx, vv);
+                dod' = dod.set(idx, dov);
+                sd' = s4;
+            };
+            qt' = rd.qd;
+            kt' = rd.kd;
+            vt' = rd.vd;
+            dot' = rd.dod;
+            st' = rd.sd;
+        };
+        q' = rt.qt;
+        k' = rt.kt;
+        v' = rt.vt;
+        do_b' = rt.dot;
+        s' = rt.st;
+    };
+    (r.q, r.k, r.v, r.do_b)
+}
+
+local flash_attn2_fwd_q_tile(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    fs0: FwdState,
+    h: int[0..],
+    tr: int[0..],
+) -> FwdState | BenchErr {
+    h_off = h * HEAD_ELEMS;
+    lse_off = h * SEQ_LEN;
+    q_start = tr * BR;
+    q_end = q_start + BR;
+    if q.len < TENSOR_ELEMS
+        || k.len < TENSOR_ELEMS
+        || v.len < TENSOR_ELEMS
+        || fs0.out.len < TENSOR_ELEMS
+        || fs0.lse.len < LSE_ELEMS
+        || fs0.s_tile.len < TILE_SP_LEN
+        || fs0.o_tile.len < TILE_Q_LEN
+        || fs0.m_tile.len < BR
+        || fs0.l_tile.len < BR
+        || h >= N_HEADS
+        || tr >= N_Q_TILES { #outOfBounds } else {
+        o_init = match zero_buf(fs0.o_tile, TILE_Q_LEN) { #outOfBounds -> [], #notFinite -> [], a -> a };
+        if o_init.len < TILE_Q_LEN { #outOfBounds } else {
+            ml_init = loop qi {
+                initial .mt = fs0.m_tile;
+                initial .lt = fs0.l_tile;
+                while qi < BR && qi < mt.len && qi < lt.len;
+                mt' = mt.set(qi, NEG_INF);
+                lt' = lt.set(qi, 0.0);
+            };
+            rtc = loop tc {
+                initial .st = fs0.s_tile;
+                initial .ot = o_init;
+                initial .mt = ml_init.mt;
+                initial .lt = ml_init.lt;
+                initial .ft = fs0.fwd_tiles;
+                initial .sk = fs0.skipped_tiles;
+                initial .err = 0;
+                while tc < N_KV_TILES && err == 0;
+                k_start = tc * BC;
+                if k_start >= q_end {
+                    st' = st;
+                    ot' = ot;
+                    mt' = mt;
+                    lt' = lt;
+                    ft' = ft;
+                    sk' = sk + 1;
+                    err' = 0;
+                } else {
+                    rqi = loop qi {
+                        initial .sq = st;
+                        initial .oq = ot;
+                        initial .mq = mt;
+                        initial .lq = lt;
+                        initial .qerr = 0;
+                        while qi < BR && qi < mq.len && qi < lq.len && qerr == 0;
+                        q_pos = q_start + qi;
+                        q_row = h_off + q_pos * HEAD_DIM;
+                        s_base = qi * BC;
+                        rkj1 = loop kj {
+                            initial .sk1 = sq;
+                            initial .rmax = NEG_INF;
+                            initial .kerr = 0;
+                            while kj < BC && s_base + kj < sk1.len && kerr == 0;
+                            k_pos = k_start + kj;
+                            if k_pos <= q_pos {
+                                match dot_row(q, q_row, k, h_off + k_pos * HEAD_DIM) {
+                                    #outOfBounds -> {
+                                        sk1' = sk1;
+                                        rmax' = rmax;
+                                        kerr' = 1;
+                                    },
+                                    #notFinite -> {
+                                        sk1' = sk1;
+                                        rmax' = rmax;
+                                        kerr' = 2;
+                                    },
+                                    dv -> {
+                                        sc = dv * INV_SQRT_D;
+                                        sk1' = sk1.set(s_base + kj, sc);
+                                        rmax' = if sc > rmax { sc } else { rmax };
+                                        kerr' = 0;
+                                    },
+                                }
+                            } else {
+                                sk1' = sk1.set(s_base + kj, NEG_INF);
+                                rmax' = rmax;
+                                kerr' = 0;
+                            };
+                        };
+                        if rkj1.kerr != 0 {
+                            sq' = rkj1.sk1;
+                            oq' = oq;
+                            mq' = mq;
+                            lq' = lq;
+                            qerr' = rkj1.kerr;
+                        } else {
+                            m_old = mq[qi];
+                            m_new = if rkj1.rmax > m_old { rkj1.rmax } else { m_old };
+                            alpha_r = if m_old > -1.0e20 { fast_exp(m_old - m_new) } else { 0.0 };
+                            match alpha_r {
+                                #outOfBounds -> {
+                                    sq' = rkj1.sk1;
+                                    oq' = oq;
+                                    mq' = mq;
+                                    lq' = lq;
+                                    qerr' = 1;
+                                },
+                                #notFinite -> {
+                                    sq' = rkj1.sk1;
+                                    oq' = oq;
+                                    mq' = mq;
+                                    lq' = lq;
+                                    qerr' = 2;
+                                },
+                                alpha -> {
+                                    rkj2 = loop kj {
+                                        initial .sk2 = rkj1.sk1;
+                                        initial .rsum = 0.0;
+                                        initial .kerr = 0;
+                                        while kj < BC && s_base + kj < sk2.len && kerr == 0;
+                                        k_pos = k_start + kj;
+                                        idx = s_base + kj;
+                                        if k_pos <= q_pos {
+                                            match fast_exp(sk2[idx] - m_new) {
+                                                #outOfBounds -> {
+                                                    sk2' = sk2;
+                                                    rsum' = rsum;
+                                                    kerr' = 1;
+                                                },
+                                                #notFinite -> {
+                                                    sk2' = sk2;
+                                                    rsum' = rsum;
+                                                    kerr' = 2;
+                                                },
+                                                pv -> {
+                                                    sk2' = sk2.set(idx, pv);
+                                                    rsum' = rsum + pv;
+                                                    kerr' = 0;
+                                                },
+                                            }
+                                        } else {
+                                            sk2' = sk2.set(idx, 0.0);
+                                            rsum' = rsum;
+                                            kerr' = 0;
+                                        };
+                                    };
+                                    if rkj2.kerr != 0 {
+                                        sq' = rkj2.sk2;
+                                        oq' = oq;
+                                        mq' = mq;
+                                        lq' = lq;
+                                        qerr' = rkj2.kerr;
+                                    } else {
+                                        mq1 = mq.set(qi, m_new);
+                                        lq1 = lq.set(qi, lq[qi] * alpha + rkj2.rsum);
+                                        o_row = qi * HEAD_DIM;
+                                        match scale_row(oq, o_row, alpha) {
+                                            #outOfBounds -> {
+                                                sq' = rkj2.sk2;
+                                                oq' = oq;
+                                                mq' = mq1;
+                                                lq' = lq1;
+                                                qerr' = 1;
+                                            },
+                                            #notFinite -> {
+                                                sq' = rkj2.sk2;
+                                                oq' = oq;
+                                                mq' = mq1;
+                                                lq' = lq1;
+                                                qerr' = 2;
+                                            },
+                                            oq_sc -> {
+                                                rkj3 = loop kj {
+                                                    initial .ov = oq_sc;
+                                                    initial .kerr = 0;
+                                                    while kj < BC && s_base + kj < rkj2.sk2.len && kerr == 0;
+                                                    k_pos = k_start + kj;
+                                                    if k_pos <= q_pos {
+                                                        pv = rkj2.sk2[s_base + kj];
+                                                        v_row = h_off + k_pos * HEAD_DIM;
+                                                        match axpy_row(ov, o_row, v, v_row, pv) {
+                                                            #outOfBounds -> {
+                                                                ov' = ov;
+                                                                kerr' = 1;
+                                                            },
+                                                            #notFinite -> {
+                                                                ov' = ov;
+                                                                kerr' = 2;
+                                                            },
+                                                            nv -> {
+                                                                ov' = nv;
+                                                                kerr' = 0;
+                                                            },
+                                                        }
+                                                    } else {
+                                                        ov' = ov;
+                                                        kerr' = 0;
+                                                    };
+                                                };
+                                                sq' = rkj2.sk2;
+                                                oq' = rkj3.ov;
+                                                mq' = mq1;
+                                                lq' = lq1;
+                                                qerr' = rkj3.kerr;
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        };
+                    };
+                    st' = rqi.sq;
+                    ot' = rqi.oq;
+                    mt' = rqi.mq;
+                    lt' = rqi.lq;
+                    ft' = ft + 1;
+                    sk' = sk;
+                    err' = rqi.qerr;
+                };
+            };
+            if rtc.err == 1 { #outOfBounds } else if rtc.err == 2 { #notFinite } else {
+                ep = loop qi {
+                    initial .out_a = fs0.out;
+                    initial .lse_a = fs0.lse;
+                    initial .eerr = 0;
+                    while qi < BR && qi < rtc.mt.len && qi < rtc.lt.len && eerr == 0;
+                    q_pos = q_start + qi;
+                    l_val = rtc.lt[qi];
+                    inv_l = 1.0 / l_val;
+                    o_row = qi * HEAD_DIM;
+                    out_row = h_off + q_pos * HEAD_DIM;
+                    l_idx = lse_off + q_pos;
+                    if l_idx < lse_a.len {
+                        match copy_scaled_row(out_a, out_row, rtc.ot, o_row, inv_l) {
+                            #outOfBounds -> {
+                                out_a' = out_a;
+                                lse_a' = lse_a;
+                                eerr' = 1;
+                            },
+                            #notFinite -> {
+                                out_a' = out_a;
+                                lse_a' = lse_a;
+                                eerr' = 2;
+                            },
+                            no -> {
+                                out_a' = no;
+                                lse_a' = lse_a.set(l_idx, rtc.mt[qi] + fast_ln(l_val));
+                                eerr' = 0;
+                            },
+                        }
+                    } else {
+                        out_a' = out_a;
+                        lse_a' = lse_a;
+                        eerr' = 1;
+                    };
+                };
+                if ep.eerr == 1 { #outOfBounds } else if ep.eerr == 2 { #notFinite } else {
+                    FwdState(
+                        out: ep.out_a,
+                        lse: ep.lse_a,
+                        s_tile: rtc.st,
+                        o_tile: rtc.ot,
+                        m_tile: rtc.mt,
+                        l_tile: rtc.lt,
+                        fwd_tiles: rtc.ft,
+                        skipped_tiles: rtc.sk,
+                    )
+                }
+            }
+        }
+    }
+}
+
+local compute_delta_head(do_buf: [f64], out: [f64], delta0: [f64], h: int[0..]) -> [f64] | BenchErr {
+    h_off = h * HEAD_ELEMS;
+    d_off = h * SEQ_LEN;
+    if do_buf.len < TENSOR_ELEMS || out.len < TENSOR_ELEMS || delta0.len < LSE_ELEMS || h >= N_HEADS {
+        #outOfBounds
+    } else {
+        r = loop t {
+            initial .d = delta0;
+            initial .err = 0;
+            while t < SEQ_LEN && d_off + t < d.len && err == 0;
+            row = h_off + t * HEAD_DIM;
+            match dot_row(do_buf, row, out, row) {
+                #outOfBounds -> {
+                    d' = d;
+                    err' = 1;
+                },
+                #notFinite -> {
+                    d' = d;
+                    err' = 2;
+                },
+                dv -> {
+                    d' = d.set(d_off + t, dv);
+                    err' = 0;
+                },
+            }
+        };
+        if r.err == 1 { #outOfBounds } else if r.err == 2 { #notFinite } else { r.d }
+    }
+}
+
+local flash_attn2_bwd_kv_tile(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    do_buf: [f64],
+    lse: [f64],
+    delta: [f64],
+    bs0: BwdState,
+    h: int[0..],
+    tc: int[0..],
+) -> BwdState | BenchErr {
+    h_off = h * HEAD_ELEMS;
+    lse_off = h * SEQ_LEN;
+    k_start = tc * BC;
+    if q.len < TENSOR_ELEMS
+        || k.len < TENSOR_ELEMS
+        || v.len < TENSOR_ELEMS
+        || do_buf.len < TENSOR_ELEMS
+        || lse.len < LSE_ELEMS
+        || delta.len < LSE_ELEMS
+        || bs0.dq.len < TENSOR_ELEMS
+        || bs0.dk.len < TENSOR_ELEMS
+        || bs0.dv.len < TENSOR_ELEMS
+        || bs0.p_tile.len < TILE_SP_LEN
+        || bs0.ds_tile.len < TILE_SP_LEN
+        || bs0.dk_tile.len < TILE_KV_LEN
+        || bs0.dv_tile.len < TILE_KV_LEN
+        || h >= N_HEADS
+        || tc >= N_KV_TILES { #outOfBounds } else {
+        dk_init = match zero_buf(bs0.dk_tile, TILE_KV_LEN) { #outOfBounds -> [], #notFinite -> [], a -> a };
+        dv_init = match zero_buf(bs0.dv_tile, TILE_KV_LEN) { #outOfBounds -> [], #notFinite -> [], a -> a };
+        if dk_init.len < TILE_KV_LEN || dv_init.len < TILE_KV_LEN { #outOfBounds } else {
+            rtr = loop tr {
+                initial .dq_a = bs0.dq;
+                initial .pt = bs0.p_tile;
+                initial .dst = bs0.ds_tile;
+                initial .dkt = dk_init;
+                initial .dvt = dv_init;
+                initial .bt = bs0.bwd_tiles;
+                initial .sk = bs0.skipped_tiles;
+                initial .err = 0;
+                while tr < N_Q_TILES && err == 0;
+                q_start = tr * BR;
+                q_end = q_start + BR;
+                if q_end <= k_start {
+                    dq_a' = dq_a;
+                    pt' = pt;
+                    dst' = dst;
+                    dkt' = dkt;
+                    dvt' = dvt;
+                    bt' = bt;
+                    sk' = sk + 1;
+                    err' = 0;
+                } else {
+                    /* Step 1: recompute P_ij and dS_ij from saved L_i and D_i */
+                    r1 = loop qi {
+                        initial .p1 = pt;
+                        initial .ds1 = dst;
+                        initial .e1 = 0;
+                        while qi < BR && e1 == 0;
+                        q_pos = q_start + qi;
+                        q_row = h_off + q_pos * HEAD_DIM;
+                        ld_idx = lse_off + q_pos;
+                        if ld_idx < lse.len && ld_idx < delta.len {
+                            l_i = lse[ld_idx];
+                            d_i = delta[ld_idx];
+                            s_base = qi * BC;
+                            rk = loop kj {
+                                initial .pk = p1;
+                                initial .dsk = ds1;
+                                initial .ek = 0;
+                                while kj < BC && s_base + kj < pk.len && s_base + kj < dsk.len && ek == 0;
+                                k_pos = k_start + kj;
+                                tidx = s_base + kj;
+                                if k_pos <= q_pos {
+                                    k_row = h_off + k_pos * HEAD_DIM;
+                                    match dot_row(q, q_row, k, k_row) {
+                                        #outOfBounds -> {
+                                            pk' = pk;
+                                            dsk' = dsk;
+                                            ek' = 1;
+                                        },
+                                        #notFinite -> {
+                                            pk' = pk;
+                                            dsk' = dsk;
+                                            ek' = 2;
+                                        },
+                                        s_raw -> {
+                                            s_val = s_raw * INV_SQRT_D;
+                                            match fast_exp(s_val - l_i) {
+                                                #outOfBounds -> {
+                                                    pk' = pk;
+                                                    dsk' = dsk;
+                                                    ek' = 1;
+                                                },
+                                                #notFinite -> {
+                                                    pk' = pk;
+                                                    dsk' = dsk;
+                                                    ek' = 2;
+                                                },
+                                                p_val -> {
+                                                    match dot_row(do_buf, q_row, v, k_row) {
+                                                        #outOfBounds -> {
+                                                            pk' = pk;
+                                                            dsk' = dsk;
+                                                            ek' = 1;
+                                                        },
+                                                        #notFinite -> {
+                                                            pk' = pk;
+                                                            dsk' = dsk;
+                                                            ek' = 2;
+                                                        },
+                                                        dp_val -> {
+                                                            pk' = pk.set(tidx, p_val);
+                                                            dsk' = dsk.set(tidx, p_val * (dp_val - d_i));
+                                                            ek' = 0;
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                } else {
+                                    pk' = pk.set(tidx, 0.0);
+                                    dsk' = dsk.set(tidx, 0.0);
+                                    ek' = 0;
+                                };
+                            };
+                            p1' = rk.pk;
+                            ds1' = rk.dsk;
+                            e1' = rk.ek;
+                        } else {
+                            p1' = p1;
+                            ds1' = ds1;
+                            e1' = 1;
+                        };
+                    };
+                    if r1.e1 != 0 {
+                        dq_a' = dq_a;
+                        pt' = r1.p1;
+                        dst' = r1.ds1;
+                        dkt' = dkt;
+                        dvt' = dvt;
+                        bt' = bt;
+                        sk' = sk;
+                        err' = r1.e1;
+                    } else {
+                        /* Step 2: dV_j += P_ij^T * dO_i */
+                        r2 = loop kj {
+                            initial .dv2 = dvt;
+                            initial .e2 = 0;
+                            while kj < BC && e2 == 0;
+                            k_pos = k_start + kj;
+                            dv_row = kj * HEAD_DIM;
+                            rq2 = loop qi {
+                                initial .dvq = dv2;
+                                initial .eq2 = 0;
+                                while qi < BR && qi * BC + kj < r1.p1.len && eq2 == 0;
+                                q_pos = q_start + qi;
+                                if k_pos <= q_pos {
+                                    p_val = r1.p1[qi * BC + kj];
+                                    do_row = h_off + q_pos * HEAD_DIM;
+                                    match axpy_row(dvq, dv_row, do_buf, do_row, p_val) {
+                                        #outOfBounds -> {
+                                            dvq' = dvq;
+                                            eq2' = 1;
+                                        },
+                                        #notFinite -> {
+                                            dvq' = dvq;
+                                            eq2' = 2;
+                                        },
+                                        ndv -> {
+                                            dvq' = ndv;
+                                            eq2' = 0;
+                                        },
+                                    }
+                                } else {
+                                    dvq' = dvq;
+                                    eq2' = 0;
+                                };
+                            };
+                            dv2' = rq2.dvq;
+                            e2' = rq2.eq2;
+                        };
+                        /* Step 3: dQ_i += (1/sqrt(d)) * dS_ij * K_j */
+                        r3 = loop qi {
+                            initial .dq3 = dq_a;
+                            initial .e3 = r2.e2;
+                            while qi < BR && e3 == 0;
+                            q_pos = q_start + qi;
+                            dq_row = h_off + q_pos * HEAD_DIM;
+                            s_base = qi * BC;
+                            rk3 = loop kj {
+                                initial .dqk = dq3;
+                                initial .ek3 = 0;
+                                while kj < BC && s_base + kj < r1.ds1.len && ek3 == 0;
+                                k_pos = k_start + kj;
+                                if k_pos <= q_pos {
+                                    ds_s = r1.ds1[s_base + kj] * INV_SQRT_D;
+                                    k_row = h_off + k_pos * HEAD_DIM;
+                                    match axpy_row(dqk, dq_row, k, k_row, ds_s) {
+                                        #outOfBounds -> {
+                                            dqk' = dqk;
+                                            ek3' = 1;
+                                        },
+                                        #notFinite -> {
+                                            dqk' = dqk;
+                                            ek3' = 2;
+                                        },
+                                        ndq -> {
+                                            dqk' = ndq;
+                                            ek3' = 0;
+                                        },
+                                    }
+                                } else {
+                                    dqk' = dqk;
+                                    ek3' = 0;
+                                };
+                            };
+                            dq3' = rk3.dqk;
+                            e3' = rk3.ek3;
+                        };
+                        /* Step 4: dK_j += (1/sqrt(d)) * dS_ij^T * Q_i */
+                        r4 = loop kj {
+                            initial .dk4 = dkt;
+                            initial .e4 = r3.e3;
+                            while kj < BC && e4 == 0;
+                            k_pos = k_start + kj;
+                            dk_row = kj * HEAD_DIM;
+                            rq4 = loop qi {
+                                initial .dkq = dk4;
+                                initial .eq4 = 0;
+                                while qi < BR && qi * BC + kj < r1.ds1.len && eq4 == 0;
+                                q_pos = q_start + qi;
+                                if k_pos <= q_pos {
+                                    ds_s = r1.ds1[qi * BC + kj] * INV_SQRT_D;
+                                    q_row = h_off + q_pos * HEAD_DIM;
+                                    match axpy_row(dkq, dk_row, q, q_row, ds_s) {
+                                        #outOfBounds -> {
+                                            dkq' = dkq;
+                                            eq4' = 1;
+                                        },
+                                        #notFinite -> {
+                                            dkq' = dkq;
+                                            eq4' = 2;
+                                        },
+                                        ndk -> {
+                                            dkq' = ndk;
+                                            eq4' = 0;
+                                        },
+                                    }
+                                } else {
+                                    dkq' = dkq;
+                                    eq4' = 0;
+                                };
+                            };
+                            dk4' = rq4.dkq;
+                            e4' = rq4.eq4;
+                        };
+                        dq_a' = r3.dq3;
+                        pt' = r1.p1;
+                        dst' = r1.ds1;
+                        dkt' = r4.dk4;
+                        dvt' = r2.dv2;
+                        bt' = bt + 1;
+                        sk' = sk;
+                        err' = r4.e4;
+                    }
+                };
+            };
+            if rtr.err == 1 { #outOfBounds } else if rtr.err == 2 { #notFinite } else {
+                kv_out = h_off + k_start * HEAD_DIM;
+                wr = loop i {
+                    initial .dk_out = bs0.dk;
+                    initial .dv_out = bs0.dv;
+                    while i < TILE_KV_LEN
+                        && i < rtr.dkt.len
+                        && i < rtr.dvt.len
+                        && kv_out + i < dk_out.len
+                        && kv_out + i < dv_out.len;
+                    dk_out' = dk_out.set(kv_out + i, rtr.dkt[i]);
+                    dv_out' = dv_out.set(kv_out + i, rtr.dvt[i]);
+                };
+                BwdState(
+                    dq: rtr.dq_a,
+                    dk: wr.dk_out,
+                    dv: wr.dv_out,
+                    p_tile: rtr.pt,
+                    ds_tile: rtr.dst,
+                    dk_tile: rtr.dkt,
+                    dv_tile: rtr.dvt,
+                    bwd_tiles: rtr.bt,
+                    skipped_tiles: rtr.sk,
+                )
+            }
+        }
+    }
+}
+
+local verify_unfused_head(
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    do_buf: [f64],
+    dq: [f64],
+    dk: [f64],
+    dv: [f64],
+    h: int[0..],
+    rs0: RefState,
+) -> RefState | BenchErr {
+    h_off = h * HEAD_ELEMS;
+    if q.len < TENSOR_ELEMS
+        || k.len < TENSOR_ELEMS
+        || v.len < TENSOR_ELEMS
+        || do_buf.len < TENSOR_ELEMS
+        || dq.len < TENSOR_ELEMS
+        || dk.len < TENSOR_ELEMS
+        || dv.len < TENSOR_ELEMS
+        || rs0.p_ref.len < REF_MAT_LEN
+        || rs0.ds_ref.len < REF_MAT_LEN
+        || rs0.dq_ref.len < HEAD_ELEMS
+        || rs0.dk_ref.len < HEAD_ELEMS
+        || rs0.dv_ref.len < HEAD_ELEMS
+        || h >= N_HEADS { #outOfBounds } else {
+        dqr0 = match zero_buf(rs0.dq_ref, HEAD_ELEMS) { #outOfBounds -> [], #notFinite -> [], a -> a };
+        dkr0 = match zero_buf(rs0.dk_ref, HEAD_ELEMS) { #outOfBounds -> [], #notFinite -> [], a -> a };
+        dvr0 = match zero_buf(rs0.dv_ref, HEAD_ELEMS) { #outOfBounds -> [], #notFinite -> [], a -> a };
+        if dqr0.len < HEAD_ELEMS || dkr0.len < HEAD_ELEMS || dvr0.len < HEAD_ELEMS { #outOfBounds } else {
+            /* Phase 1: full O(N^2) unfused softmax + D_i + dS_ref */
+            r1 = loop i {
+                initial .pr = rs0.p_ref;
+                initial .dsr = rs0.ds_ref;
+                initial .err = 0;
+                while i < SEQ_LEN && err == 0;
+                q_row = h_off + i * HEAD_DIM;
+                row_s = i * SEQ_LEN;
+                rm = loop j {
+                    initial .p1 = pr;
+                    initial .m = NEG_INF;
+                    initial .em = 0;
+                    while j <= i && row_s + j < p1.len && em == 0;
+                    match dot_row(q, q_row, k, h_off + j * HEAD_DIM) {
+                        #outOfBounds -> {
+                            p1' = p1;
+                            m' = m;
+                            em' = 1;
+                        },
+                        #notFinite -> {
+                            p1' = p1;
+                            m' = m;
+                            em' = 2;
+                        },
+                        dv_dot -> {
+                            sc = dv_dot * INV_SQRT_D;
+                            p1' = p1.set(row_s + j, sc);
+                            m' = if sc > m { sc } else { m };
+                            em' = 0;
+                        },
+                    }
+                };
+                if rm.em != 0 {
+                    pr' = rm.p1;
+                    dsr' = dsr;
+                    err' = rm.em;
+                } else {
+                    re = loop j {
+                        initial .p2 = rm.p1;
+                        initial .se = 0.0;
+                        initial .ee = 0;
+                        while j <= i && row_s + j < p2.len && ee == 0;
+                        idx = row_s + j;
+                        match fast_exp(p2[idx] - rm.m) {
+                            #outOfBounds -> {
+                                p2' = p2;
+                                se' = se;
+                                ee' = 1;
+                            },
+                            #notFinite -> {
+                                p2' = p2;
+                                se' = se;
+                                ee' = 2;
+                            },
+                            ev -> {
+                                p2' = p2.set(idx, ev);
+                                se' = se + ev;
+                                ee' = 0;
+                            },
+                        }
+                    };
+                    if re.ee != 0 {
+                        pr' = re.p2;
+                        dsr' = dsr;
+                        err' = re.ee;
+                    } else {
+                        inv_s = 1.0 / re.se;
+                        pn1 = loop j {
+                            initial .p3 = re.p2;
+                            while j <= i && row_s + j < p3.len;
+                            idx = row_s + j;
+                            p3' = p3.set(idx, p3[idx] * inv_s);
+                        }.p3;
+                        pn2 = loop {
+                            initial .j = i + 1;
+                            initial .p4 = pn1;
+                            while j < SEQ_LEN && row_s + j < p4.len;
+                            p4' = p4.set(row_s + j, 0.0);
+                            j' = j + 1;
+                        }.p4;
+                        d_i = loop d {
+                            initial .acc = 0.0;
+                            while d < HEAD_DIM && q_row + d < do_buf.len;
+                            o_id = loop j {
+                                initial .oa = 0.0;
+                                while j <= i && row_s + j < pn2.len && h_off + j * HEAD_DIM + d < v.len;
+                                oa' = oa + pn2[row_s + j] * v[h_off + j * HEAD_DIM + d];
+                            }.oa;
+                            acc' = acc + do_buf[q_row + d] * o_id;
+                        }.acc;
+                        rds = loop j {
+                            initial .ds1 = dsr;
+                            initial .ed = 0;
+                            while j <= i && row_s + j < pn2.len && row_s + j < ds1.len && ed == 0;
+                            match dot_row(do_buf, q_row, v, h_off + j * HEAD_DIM) {
+                                #outOfBounds -> {
+                                    ds1' = ds1;
+                                    ed' = 1;
+                                },
+                                #notFinite -> {
+                                    ds1' = ds1;
+                                    ed' = 2;
+                                },
+                                dp -> {
+                                    ds1' = ds1.set(row_s + j, pn2[row_s + j] * (dp - d_i));
+                                    ed' = 0;
+                                },
+                            }
+                        };
+                        ds2 = loop {
+                            initial .j = i + 1;
+                            initial .dsz = rds.ds1;
+                            while j < SEQ_LEN && row_s + j < dsz.len;
+                            dsz' = dsz.set(row_s + j, 0.0);
+                            j' = j + 1;
+                        }.dsz;
+                        pr' = pn2;
+                        dsr' = ds2;
+                        err' = rds.ed;
+                    }
+                };
+            };
+            if r1.err == 1 { #outOfBounds } else if r1.err == 2 { #notFinite } else {
+                /* Phase 2: reference dQ, dK, dV */
+                r2 = loop i {
+                    initial .dqa = dqr0;
+                    initial .dka = dkr0;
+                    initial .dva = dvr0;
+                    initial .e2 = 0;
+                    while i < SEQ_LEN && e2 == 0;
+                    row_s = i * SEQ_LEN;
+                    q_row = h_off + i * HEAD_DIM;
+                    rq_off = i * HEAD_DIM;
+                    rj = loop j {
+                        initial .dqj = dqa;
+                        initial .dkj = dka;
+                        initial .dvj = dva;
+                        initial .ej = 0;
+                        while j <= i && row_s + j < r1.pr.len && row_s + j < r1.dsr.len && ej == 0;
+                        p_ij = r1.pr[row_s + j];
+                        ds_s = r1.dsr[row_s + j] * INV_SQRT_D;
+                        k_row = h_off + j * HEAD_DIM;
+                        rk_off = j * HEAD_DIM;
+                        match axpy_row(dvj, rk_off, do_buf, q_row, p_ij) {
+                            #outOfBounds -> {
+                                dqj' = dqj;
+                                dkj' = dkj;
+                                dvj' = dvj;
+                                ej' = 1;
+                            },
+                            #notFinite -> {
+                                dqj' = dqj;
+                                dkj' = dkj;
+                                dvj' = dvj;
+                                ej' = 2;
+                            },
+                            ndv -> {
+                                match axpy_row(dqj, rq_off, k, k_row, ds_s) {
+                                    #outOfBounds -> {
+                                        dqj' = dqj;
+                                        dkj' = dkj;
+                                        dvj' = ndv;
+                                        ej' = 1;
+                                    },
+                                    #notFinite -> {
+                                        dqj' = dqj;
+                                        dkj' = dkj;
+                                        dvj' = ndv;
+                                        ej' = 2;
+                                    },
+                                    ndq -> {
+                                        match axpy_row(dkj, rk_off, q, q_row, ds_s) {
+                                            #outOfBounds -> {
+                                                dqj' = ndq;
+                                                dkj' = dkj;
+                                                dvj' = ndv;
+                                                ej' = 1;
+                                            },
+                                            #notFinite -> {
+                                                dqj' = ndq;
+                                                dkj' = dkj;
+                                                dvj' = ndv;
+                                                ej' = 2;
+                                            },
+                                            ndk -> {
+                                                dqj' = ndq;
+                                                dkj' = ndk;
+                                                dvj' = ndv;
+                                                ej' = 0;
+                                            },
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    };
+                    dqa' = rj.dqj;
+                    dka' = rj.dkj;
+                    dva' = rj.dvj;
+                    e2' = rj.ej;
+                };
+                if r2.e2 == 1 { #outOfBounds } else if r2.e2 == 2 { #notFinite } else {
+                    er = loop i {
+                        initial .mq = rs0.max_dq_err;
+                        initial .mk = rs0.max_dk_err;
+                        initial .mv = rs0.max_dv_err;
+                        while i < HEAD_ELEMS
+                            && h_off + i < dq.len
+                            && h_off + i < dk.len
+                            && h_off + i < dv.len
+                            && i < r2.dqa.len
+                            && i < r2.dka.len
+                            && i < r2.dva.len;
+                        eq = fabs_d(dq[h_off + i] - r2.dqa[i]);
+                        ek = fabs_d(dk[h_off + i] - r2.dka[i]);
+                        ev = fabs_d(dv[h_off + i] - r2.dva[i]);
+                        mq' = if eq > mq { eq } else { mq };
+                        mk' = if ek > mk { ek } else { mk };
+                        mv' = if ev > mv { ev } else { mv };
+                    };
+                    RefState(
+                        p_ref: r1.pr,
+                        ds_ref: r1.dsr,
+                        dq_ref: r2.dqa,
+                        dk_ref: r2.dka,
+                        dv_ref: r2.dva,
+                        max_dq_err: er.mq,
+                        max_dk_err: er.mk,
+                        max_dv_err: er.mv,
+                    )
+                }
+            }
+        }
+    }
+}
+
+local step_update(
+    q0: [f64],
+    k0: [f64],
+    v0: [f64],
+    do0: [f64],
+    out: [f64],
+    dq: [f64],
+    dk: [f64],
+    dv: [f64],
+) -> ([f64], [f64], [f64], [f64]) | BenchErr = if q0.len < TENSOR_ELEMS
+    || k0.len < TENSOR_ELEMS
+    || v0.len < TENSOR_ELEMS
+    || do0.len < TENSOR_ELEMS
+    || out.len < TENSOR_ELEMS
+    || dq.len < TENSOR_ELEMS
+    || dk.len < TENSOR_ELEMS
+    || dv.len < TENSOR_ELEMS { #outOfBounds } else {
+    r = loop i {
+        initial .q = q0;
+        initial .k = k0;
+        initial .v = v0;
+        initial .do_b = do0;
+        while i < TENSOR_ELEMS && i < q.len && i < k.len && i < v.len && i < do_b.len;
+        q' = q.set(i, q[i] - GRAD_LR * dq[i]);
+        k' = k.set(i, k[i] - GRAD_LR * dk[i]);
+        v' = v.set(i, v[i] - GRAD_LR * dv[i]);
+        do_b' = do_b.set(i, 0.875 * do_b[i] + 0.125 * out[i]);
+    };
+    (r.q, r.k, r.v, r.do_b)
+};
+
+local run_layer(ls0: LayerState, layer: int[0..], do_step: bool) -> LayerState | BenchErr {
+    dq0 = match zero_buf(ls0.dq, TENSOR_ELEMS) { #outOfBounds -> [], #notFinite -> [], a -> a };
+    dk0 = match zero_buf(ls0.dk, TENSOR_ELEMS) { #outOfBounds -> [], #notFinite -> [], a -> a };
+    dv0 = match zero_buf(ls0.dv, TENSOR_ELEMS) { #outOfBounds -> [], #notFinite -> [], a -> a };
+    if dq0.len < TENSOR_ELEMS || dk0.len < TENSOR_ELEMS || dv0.len < TENSOR_ELEMS { #outOfBounds } else {
+        rh = loop h {
+            initial .out_a = ls0.out;
+            initial .lse_a = ls0.lse;
+            initial .del_a = ls0.delta;
+            initial .dq_a = dq0;
+            initial .dk_a = dk0;
+            initial .dv_a = dv0;
+            initial .st_a = ls0.s_tile;
+            initial .dst_a = ls0.ds_tile;
+            initial .ot_a = ls0.o_tile;
+            initial .dkt_a = ls0.dk_tile;
+            initial .dvt_a = ls0.dv_tile;
+            initial .mt_a = ls0.m_tile;
+            initial .lt_a = ls0.l_tile;
+            initial .ft = ls0.st.fwd_tiles;
+            initial .bt = ls0.st.bwd_tiles;
+            initial .sk = ls0.st.skipped_tiles;
+            initial .err = 0;
+            while h < N_HEADS && err == 0;
+            rf = loop tr {
+                initial .fs = FwdState(
+                    out: out_a,
+                    lse: lse_a,
+                    s_tile: st_a,
+                    o_tile: ot_a,
+                    m_tile: mt_a,
+                    l_tile: lt_a,
+                    fwd_tiles: ft,
+                    skipped_tiles: sk,
+                );
+                initial .ef = 0;
+                while tr < N_Q_TILES && ef == 0;
+                match flash_attn2_fwd_q_tile(ls0.q, ls0.k, ls0.v, fs, h, tr) {
+                    #outOfBounds -> {
+                        fs' = fs;
+                        ef' = 1;
+                    },
+                    #notFinite -> {
+                        fs' = fs;
+                        ef' = 2;
+                    },
+                    nfs -> {
+                        fs' = nfs;
+                        ef' = 0;
+                    },
+                }
+            };
+            if rf.ef != 0 {
+                out_a' = rf.fs.out;
+                lse_a' = rf.fs.lse;
+                del_a' = del_a;
+                dq_a' = dq_a;
+                dk_a' = dk_a;
+                dv_a' = dv_a;
+                st_a' = rf.fs.s_tile;
+                dst_a' = dst_a;
+                ot_a' = rf.fs.o_tile;
+                dkt_a' = dkt_a;
+                dvt_a' = dvt_a;
+                mt_a' = rf.fs.m_tile;
+                lt_a' = rf.fs.l_tile;
+                ft' = rf.fs.fwd_tiles;
+                bt' = bt;
+                sk' = rf.fs.skipped_tiles;
+                err' = rf.ef;
+            } else {
+                match compute_delta_head(ls0.do_buf, rf.fs.out, del_a, h) {
+                    #outOfBounds -> {
+                        out_a' = rf.fs.out;
+                        lse_a' = rf.fs.lse;
+                        del_a' = del_a;
+                        dq_a' = dq_a;
+                        dk_a' = dk_a;
+                        dv_a' = dv_a;
+                        st_a' = rf.fs.s_tile;
+                        dst_a' = dst_a;
+                        ot_a' = rf.fs.o_tile;
+                        dkt_a' = dkt_a;
+                        dvt_a' = dvt_a;
+                        mt_a' = rf.fs.m_tile;
+                        lt_a' = rf.fs.l_tile;
+                        ft' = rf.fs.fwd_tiles;
+                        bt' = bt;
+                        sk' = rf.fs.skipped_tiles;
+                        err' = 1;
+                    },
+                    #notFinite -> {
+                        out_a' = rf.fs.out;
+                        lse_a' = rf.fs.lse;
+                        del_a' = del_a;
+                        dq_a' = dq_a;
+                        dk_a' = dk_a;
+                        dv_a' = dv_a;
+                        st_a' = rf.fs.s_tile;
+                        dst_a' = dst_a;
+                        ot_a' = rf.fs.o_tile;
+                        dkt_a' = dkt_a;
+                        dvt_a' = dvt_a;
+                        mt_a' = rf.fs.m_tile;
+                        lt_a' = rf.fs.l_tile;
+                        ft' = rf.fs.fwd_tiles;
+                        bt' = bt;
+                        sk' = rf.fs.skipped_tiles;
+                        err' = 2;
+                    },
+                    ndel -> {
+                        rb = loop tc {
+                            initial .bs = BwdState(
+                                dq: dq_a,
+                                dk: dk_a,
+                                dv: dv_a,
+                                p_tile: rf.fs.s_tile,
+                                ds_tile: dst_a,
+                                dk_tile: dkt_a,
+                                dv_tile: dvt_a,
+                                bwd_tiles: bt,
+                                skipped_tiles: rf.fs.skipped_tiles,
+                            );
+                            initial .eb = 0;
+                            while tc < N_KV_TILES && eb == 0;
+                            match flash_attn2_bwd_kv_tile(
+                                ls0.q,
+                                ls0.k,
+                                ls0.v,
+                                ls0.do_buf,
+                                rf.fs.lse,
+                                ndel,
+                                bs,
+                                h,
+                                tc,
+                            ) {
+                                #outOfBounds -> {
+                                    bs' = bs;
+                                    eb' = 1;
+                                },
+                                #notFinite -> {
+                                    bs' = bs;
+                                    eb' = 2;
+                                },
+                                nbs -> {
+                                    bs' = nbs;
+                                    eb' = 0;
+                                },
+                            }
+                        };
+                        out_a' = rf.fs.out;
+                        lse_a' = rf.fs.lse;
+                        del_a' = ndel;
+                        dq_a' = rb.bs.dq;
+                        dk_a' = rb.bs.dk;
+                        dv_a' = rb.bs.dv;
+                        st_a' = rb.bs.p_tile;
+                        dst_a' = rb.bs.ds_tile;
+                        ot_a' = rf.fs.o_tile;
+                        dkt_a' = rb.bs.dk_tile;
+                        dvt_a' = rb.bs.dv_tile;
+                        mt_a' = rf.fs.m_tile;
+                        lt_a' = rf.fs.l_tile;
+                        ft' = rf.fs.fwd_tiles;
+                        bt' = rb.bs.bwd_tiles;
+                        sk' = rb.bs.skipped_tiles;
+                        err' = rb.eb;
+                    },
+                }
+            };
+        };
+        if rh.err == 1 { #outOfBounds } else if rh.err == 2 { #notFinite } else {
+            probe_h = layer mod N_HEADS;
+            rs0 = RefState(
+                p_ref: ls0.p_ref,
+                ds_ref: ls0.ds_ref,
+                dq_ref: ls0.dq_ref,
+                dk_ref: ls0.dk_ref,
+                dv_ref: ls0.dv_ref,
+                max_dq_err: ls0.st.max_dq_err,
+                max_dk_err: ls0.st.max_dk_err,
+                max_dv_err: ls0.st.max_dv_err,
+            );
+            match verify_unfused_head(
+                ls0.q,
+                ls0.k,
+                ls0.v,
+                ls0.do_buf,
+                rh.dq_a,
+                rh.dk_a,
+                rh.dv_a,
+                probe_h,
+                rs0,
+            ) {
+                #outOfBounds -> #outOfBounds,
+                #notFinite -> #notFinite,
+                rs1 -> {
+                    norms = loop i {
+                        initial .q2 = 0.0;
+                        initial .k2 = 0.0;
+                        initial .v2 = 0.0;
+                        while i < TENSOR_ELEMS && i < rh.dq_a.len && i < rh.dk_a.len && i < rh.dv_a.len;
+                        dqv = rh.dq_a[i];
+                        dkv = rh.dk_a[i];
+                        dvv = rh.dv_a[i];
+                        q2' = q2 + dqv * dqv;
+                        k2' = k2 + dkv * dkv;
+                        v2' = v2 + dvv * dvv;
+                    };
+                    lse_s = loop i {
+                        initial .a = 0.0;
+                        while i < LSE_ELEMS && i < rh.lse_a.len;
+                        a' = a + rh.lse_a[i];
+                    }.a;
+                    match fnv64_range(ls0.st.hh, ls0.st.hl, rh.dq_a, TENSOR_ELEMS) {
+                        #outOfBounds -> #outOfBounds,
+                        #notFinite -> #notFinite,
+                        (h1, l1) -> match fnv64_range(h1, l1, rh.dk_a, TENSOR_ELEMS) {
+                            #outOfBounds -> #outOfBounds,
+                            #notFinite -> #notFinite,
+                            (h2, l2) -> match fnv64_range(h2, l2, rh.dv_a, TENSOR_ELEMS) {
+                                #outOfBounds -> #outOfBounds,
+                                #notFinite -> #notFinite,
+                                (h3, l3) -> match fnv64_range(h3, l3, rh.lse_a, LSE_ELEMS) {
+                                    #outOfBounds -> #outOfBounds,
+                                    #notFinite -> #notFinite,
+                                    (h4, l4) -> {
+                                        nst = Stats(
+                                            fwd_tiles: rh.ft,
+                                            bwd_tiles: rh.bt,
+                                            skipped_tiles: rh.sk,
+                                            sum_dq_sq: ls0.st.sum_dq_sq + norms.q2,
+                                            sum_dk_sq: ls0.st.sum_dk_sq + norms.k2,
+                                            sum_dv_sq: ls0.st.sum_dv_sq + norms.v2,
+                                            sum_lse: ls0.st.sum_lse + lse_s,
+                                            max_dq_err: rs1.max_dq_err,
+                                            max_dk_err: rs1.max_dk_err,
+                                            max_dv_err: rs1.max_dv_err,
+                                            hh: h4,
+                                            hl: l4,
+                                        );
+                                        if do_step {
+                                            match step_update(
+                                                ls0.q,
+                                                ls0.k,
+                                                ls0.v,
+                                                ls0.do_buf,
+                                                rh.out_a,
+                                                rh.dq_a,
+                                                rh.dk_a,
+                                                rh.dv_a,
+                                            ) {
+                                                #outOfBounds -> #outOfBounds,
+                                                #notFinite -> #notFinite,
+                                                (q1, k1, v1, do1) -> LayerState(
+                                                    q: q1,
+                                                    k: k1,
+                                                    v: v1,
+                                                    do_buf: do1,
+                                                    out: rh.out_a,
+                                                    dq: rh.dq_a,
+                                                    dk: rh.dk_a,
+                                                    dv: rh.dv_a,
+                                                    lse: rh.lse_a,
+                                                    delta: rh.del_a,
+                                                    s_tile: rh.st_a,
+                                                    ds_tile: rh.dst_a,
+                                                    o_tile: rh.ot_a,
+                                                    dk_tile: rh.dkt_a,
+                                                    dv_tile: rh.dvt_a,
+                                                    m_tile: rh.mt_a,
+                                                    l_tile: rh.lt_a,
+                                                    p_ref: rs1.p_ref,
+                                                    ds_ref: rs1.ds_ref,
+                                                    dq_ref: rs1.dq_ref,
+                                                    dk_ref: rs1.dk_ref,
+                                                    dv_ref: rs1.dv_ref,
+                                                    st: nst,
+                                                ),
+                                            }
+                                        } else {
+                                            LayerState(
+                                                q: ls0.q,
+                                                k: ls0.k,
+                                                v: ls0.v,
+                                                do_buf: ls0.do_buf,
+                                                out: rh.out_a,
+                                                dq: rh.dq_a,
+                                                dk: rh.dk_a,
+                                                dv: rh.dv_a,
+                                                lse: rh.lse_a,
+                                                delta: rh.del_a,
+                                                s_tile: rh.st_a,
+                                                ds_tile: rh.dst_a,
+                                                o_tile: rh.ot_a,
+                                                dk_tile: rh.dkt_a,
+                                                dv_tile: rh.dvt_a,
+                                                m_tile: rh.mt_a,
+                                                l_tile: rh.lt_a,
+                                                p_ref: rs1.p_ref,
+                                                ds_ref: rs1.ds_ref,
+                                                dq_ref: rs1.dq_ref,
+                                                dk_ref: rs1.dk_ref,
+                                                dv_ref: rs1.dv_ref,
+                                                st: nst,
+                                            )
+                                        }
+                                    },
+                                },
+                            },
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+local parse_pos_int(s: Utf8String, def_val: int[> 0]) -> int[> 0] {
+    bs = s.bytes;
+    if bs.len == 0 { def_val } else {
+        r = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < bs.len && ok;
+            b = bs[i];
+            d = b >= 48 && b <= 57 && acc <= 100000;
+            acc' = if d { acc * 10 + (b - 48) } else { acc };
+            ok' = d;
+        };
+        if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+    }
+}
+
+local parse_scale_args(args: [Utf8String]) -> int[> 0] {
+    found = loop i {
+        initial .val = 0;
+        while i + 1 < args.len && val == 0;
+        if i >= 1 && args[i] == "--scale" {
+            val' = parse_pos_int(args[i + 1], 1);
+        } else {
+            val' = 0;
+        };
+    }.val;
+    if found >= 1 { found } else if args.len > 1 { parse_pos_int(args[1], 1) } else { 1 }
+}
+
+local format_report(scale: int[> 0], n_layers: int[> 0], res: Stats) -> (Utf8String, bool) | BenchErr {
+    match round_i64(res.sum_dq_sq * 1.0e6) {
+        #outOfBounds -> #outOfBounds,
+        #notFinite -> #notFinite,
+        dq_e6 -> match round_i64(res.sum_dk_sq * 1.0e6) {
+            #outOfBounds -> #outOfBounds,
+            #notFinite -> #notFinite,
+            dk_e6 -> match round_i64(res.sum_dv_sq * 1.0e6) {
+                #outOfBounds -> #outOfBounds,
+                #notFinite -> #notFinite,
+                dv_e6 -> match round_i64(res.sum_lse * 1.0e6) {
+                    #outOfBounds -> #outOfBounds,
+                    #notFinite -> #notFinite,
+                    lse_e6 -> match round_i64(res.max_dq_err * 1.0e15) {
+                        #outOfBounds -> #outOfBounds,
+                        #notFinite -> #notFinite,
+                        edq -> match round_i64(res.max_dk_err * 1.0e15) {
+                            #outOfBounds -> #outOfBounds,
+                            #notFinite -> #notFinite,
+                            edk -> match round_i64(res.max_dv_err * 1.0e15) {
+                                #outOfBounds -> #outOfBounds,
+                                #notFinite -> #notFinite,
+                                edv -> match u32_hex(res.hh) {
+                                    #outOfBounds -> #outOfBounds,
+                                    #notFinite -> #notFinite,
+                                    hhi -> match u32_hex(res.hl) {
+                                        #outOfBounds -> #outOfBounds,
+                                        #notFinite -> #notFinite,
+                                        hlo -> {
+                                            ok = res.max_dq_err < ERR_TOL
+                                                && res.max_dk_err < ERR_TOL
+                                                && res.max_dv_err < ERR_TOL;
+                                            ok_i = if ok { 1 } else { 0 };
+                                            out = "ml_flash_attn_bwd_tiled scale=${scale}"
+                                                ++ " complexity=O(n^2) layers=${n_layers}"
+                                                ++ " heads=${N_HEADS} seq=${SEQ_LEN} d=${HEAD_DIM}"
+                                                ++ " br=${BR} bc=${BC} fwd_tiles=${res.fwd_tiles}"
+                                                ++ " bwd_tiles=${res.bwd_tiles}"
+                                                ++ " skipped=${res.skipped_tiles}\n"
+                                                ++ "stats dq_sq_e6=${dq_e6} dk_sq_e6=${dk_e6}"
+                                                ++ " dv_sq_e6=${dv_e6} lse_e6=${lse_e6}"
+                                                ++ " err_dq_e15=${edq} err_dk_e15=${edk}"
+                                                ++ " err_dv_e15=${edv} ok=${ok_i}"
+                                                ++ " fnv64=${hhi ++ hlo}\n";
+                                            (out, ok)
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// CLI entrypoint for the FlashAttention-2 tiled backward pass benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale_args(m.args);
+    n_layers = LAYERS_PER_SCALE * scale;
+    (q0, k0, v0, do0) = init_tensors();
+    init_ls = LayerState(
+        q: q0,
+        k: k0,
+        v: v0,
+        do_buf: do0,
+        out: zeros_f64(TENSOR_ELEMS),
+        dq: zeros_f64(TENSOR_ELEMS),
+        dk: zeros_f64(TENSOR_ELEMS),
+        dv: zeros_f64(TENSOR_ELEMS),
+        lse: zeros_f64(LSE_ELEMS),
+        delta: zeros_f64(LSE_ELEMS),
+        s_tile: zeros_f64(TILE_SP_LEN),
+        ds_tile: zeros_f64(TILE_SP_LEN),
+        o_tile: zeros_f64(TILE_Q_LEN),
+        dk_tile: zeros_f64(TILE_KV_LEN),
+        dv_tile: zeros_f64(TILE_KV_LEN),
+        m_tile: zeros_f64(BR),
+        l_tile: zeros_f64(BR),
+        p_ref: zeros_f64(REF_MAT_LEN),
+        ds_ref: zeros_f64(REF_MAT_LEN),
+        dq_ref: zeros_f64(HEAD_ELEMS),
+        dk_ref: zeros_f64(HEAD_ELEMS),
+        dv_ref: zeros_f64(HEAD_ELEMS),
+    );
+    rl = loop layer {
+        initial .ls = init_ls;
+        initial .err = 0;
+        while layer < n_layers && err == 0;
+        match run_layer(ls, layer, layer + 1 < n_layers) {
+            #outOfBounds -> {
+                ls' = ls;
+                err' = 1;
+            },
+            #notFinite -> {
+                ls' = ls;
+                err' = 2;
+            },
+            nls -> {
+                ls' = nls;
+                err' = 0;
+            },
+        }
+    };
+    if rl.err != 0 { 1 } else {
+        match format_report(scale, n_layers, rl.ls.st) {
+            #outOfBounds -> 1,
+            #notFinite -> 1,
+            (out, ok) -> {
+                m.stdout <- out;
+                if ok { 0 } else { 1 }
+            },
+        }
+    }
+}
