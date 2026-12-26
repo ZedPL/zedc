@@ -1,0 +1,463 @@
+//! Strict zero-leak RTG suite for RISC-V 64 `Zba` (`sh1add`/`sh2add`/`sh3add`) + non-contracting RVV 1.0
+//! `f64` (`vfmul.vv` + `vfadd.vv`) + sibling TCO (`jal x0, target` after stack/RC epilogue)
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import num.float.{f64_to_bits};
+import riscv64_full.elf64_rv64_relocs.{gi};
+import riscv64_full.encode_rv64gc.{RV_OPC, encode_rv64gc, mk_rv_gc};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{tier_rv64gc, tier_rv64gcv};
+import riscv64_full.rv64_inner_loop_codec.{rv64_loop_decode_word};
+import riscv64_full.rv64_inner_loop_verify.{rv64_stream_count_op, rv64_stream_has_contracting_fma};
+import riscv64_full.rv64_zba_rvv_tco_opt.{
+    RV64_ZBA_VTYPE_E64_M1_TAMA,
+    Rv64OptReject,
+    Rv64TcoSpec,
+    rv64_rvv_lower_f64_muladd_checked,
+    rv64_rvv_verify_noncontract_f64_stream,
+    rv64_tco_encode_tail_jal,
+    rv64_tco_lower_sibling_epilogue,
+    rv64_tco_rewrite_call_ret_stream,
+    rv64_zba_encode_shadd,
+    rv64_zba_fold_stride_stream,
+    rv64_zba_lower_stride_addr,
+    rv64_zba_rvv_tco_opt_stream,
+};
+import x64_full.bytes_util.{fill_ints, si};
+
+local K_VFMACC_VV_V6_V2_V4 = 0xB2411357;
+
+local ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+local sext(u: int, b: int) -> int = if u >= shl(1, b - 1) then u - shl(1, b) else u;
+
+local eq_i(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local has_w(ws: [int], target: int) -> bool = loop i {
+    initial .h = false;
+    while i < ws.len && !h;
+    h' = gi(ws, i, -1) == target;
+}.h;
+
+local has_all(ws: [int], wants: [int]) -> bool = loop k {
+    initial .ok = true;
+    while k < wants.len && ok;
+    ok' = has_w(ws, gi(wants, k, -1));
+}.ok;
+
+local gw(
+    op: #addi | #slli | #add | #ld | #jal | #jalr,
+    d: int,
+    a: int,
+    b: int,
+    m: int,
+) -> int = match encode_rv64gc(mk_rv_gc(op, d, a, b, m)) { #enc32(w) -> w, #encErr(_) -> -1 };
+
+local gf(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
+
+local sf(xs: [f64], i: int, v: f64) -> [f64] = xs.set(i, v) else #outOfBounds -> xs;
+
+local mk_spec(
+    target_off: int,
+    frame_size: int,
+    ra_save_off: int,
+    s_regs: [int],
+    s_offs: [int],
+    rc_drops: int,
+    stk_slots: int,
+    cs: bool,
+) -> Rv64TcoSpec = Rv64TcoSpec(
+    target_off:,
+    frame_size:,
+    ra_save_off:,
+    saved_s_regs: s_regs,
+    saved_s_offs: s_offs,
+    pending_rc_drops: rc_drops,
+    out_stk_slots: stk_slots,
+    cryptosafe: cs,
+);
+
+// --- Bit-Exact RV64 Zba + RVV 1.0 (`e64, m1, ta, ma`) + TCO Simulators ---
+
+local sim_zba_addr(ws: [int], base_v: int, idx_v: int) -> (bool, int) {
+    g0 = si(si(fill_ints(32, 0), 12, base_v), 11, idx_v);
+    st = loop i {
+        initial .g = g0;
+        initial .ok = true;
+        while i < ws.len && ok;
+        w = gi(ws, i, 0);
+        (opc, rd, f3, r1) = (bitAnd(w, 127), ub(w, 7, 31), ub(w, 12, 7), ub(w, 15, 31));
+        (r2, f7, sh6) = (ub(w, 20, 31), ub(w, 25, 127), ub(w, 20, 63));
+        (v1, v2) = (gi(g, r1, 0), gi(g, r2, 0));
+        (sok, res) = if opc == RV_OPC[#opImm] && f3 == 1 && ub(w, 26, 63) == 0 {
+            (true, shl(v1, sh6))
+        } else if opc == RV_OPC[#op] && f7 == 0 && f3 == 0 { (true, v1 + v2) } else if opc == RV_OPC[#op]
+            && f7 == 0x10
+            && (f3 == 2 || f3 == 4 || f3 == 6) { (true, shl(v1, f3 div 2) + v2) } else { (false, 0) };
+        if !sok {
+            ok' = false;
+        } else if rd != 0 {
+            g' = si(g, rd, res);
+        };
+    };
+    (st.ok, gi(st.g, 10, -1))
+}
+
+local sim_rvv_muladd(ws: [int], a: [f64], b: [f64], c: [f64], vlmax: int) -> (bool, [f64]) {
+    n = a.len;
+    g0 = si(si(si(si(si(fill_ints(32, 0), 10, 0), 11, 1024), 12, 2048), 13, 3072), 14, n);
+    st = loop step {
+        initial .pc = 0;
+        initial .g = g0;
+        initial .vl = 0;
+        initial .vr = for _ in 0..<32 * 4 { 0.0 };
+        initial .out = for _ in 0..<n { 0.0 };
+        initial .ok = true;
+        initial .done = false;
+        while !done && ok && step < 1024;
+        if pc < 0 || pc >= ws.len {
+            ok' = false;
+        } else {
+            w = gi(ws, pc, 0);
+            d = rv64_loop_decode_word(w);
+            if d.op == RVOP[#vsetvli] {
+                rem = gi(g, d.rs1, 0);
+                nv = if rem < vlmax then rem else vlmax;
+                (vl', g', pc') = (nv, si(g, d.rd, nv), pc + 1);
+            } else if d.op == RVOP[#vle64_v] {
+                base = gi(g, d.rs1, 0);
+                nv = loop k {
+                    initial .v = vr;
+                    while k < vl;
+                    idx = base mod 1024 div 8 + k;
+                    src = if base >= 3072 { c } else if base >= 2048 { b } else { a };
+                    v' = sf(v, d.rd * 4 + k, gf(src, idx));
+                }.v;
+                (vr', pc') = (nv, pc + 1);
+            } else if d.op == RVOP[#vfmul_vv] || d.op == RVOP[#vfadd_vv] {
+                nv = loop k {
+                    initial .v = vr;
+                    while k < vl;
+                    x = gf(v, d.rs2 * 4 + k);
+                    y = gf(v, d.rs1 * 4 + k);
+                    v' = sf(v, d.rd * 4 + k, if d.op == RVOP[#vfmul_vv] then x * y else x + y);
+                }.v;
+                (vr', pc') = (nv, pc + 1);
+            } else if d.op == RVOP[#vse64_v] {
+                base = gi(g, d.rs1, 0);
+                no = loop k {
+                    initial .o = out;
+                    while k < vl;
+                    o' = sf(o, base div 8 + k, gf(vr, d.rd * 4 + k));
+                }.o;
+                (out', pc') = (no, pc + 1);
+            } else if d.op == RVOP[#sh3add] {
+                res = shl(gi(g, d.rs1, 0), 3) + gi(g, d.rs2, 0);
+                (g', pc') = (si(g, d.rd, res), pc + 1);
+            } else if d.op == RVOP[#slli] {
+                (g', pc') = (si(g, d.rd, shl(gi(g, d.rs1, 0), d.imm)), pc + 1);
+            } else if d.op == RVOP[#add] {
+                (g', pc') = (si(g, d.rd, gi(g, d.rs1, 0) + gi(g, d.rs2, 0)), pc + 1);
+            } else if d.op == RVOP[#sub] {
+                (g', pc') = (si(g, d.rd, gi(g, d.rs1, 0) - gi(g, d.rs2, 0)), pc + 1);
+            } else if d.op == RVOP[#bge] {
+                pc' = if gi(g, d.rs1, 0) >= gi(g, d.rs2, 0) then pc + d.imm div 4 else pc + 1;
+            } else if d.op == RVOP[#bne] {
+                pc' = if gi(g, d.rs1, 0) != gi(g, d.rs2, 0) then pc + d.imm div 4 else pc + 1;
+            } else if d.op == RVOP[#jalr] && d.rd == 0 && d.rs1 == 1 {
+                done' = true;
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (st.ok && st.done, st.out)
+}
+
+local sim_tco_epilogue(ws: [int], sp0: int, ra_mem: int, s0_mem: int, s1_mem: int) -> (
+    bool,
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    st = loop i {
+        initial .g = si(fill_ints(32, 0), 2, sp0);
+        initial .target_pc = -1;
+        initial .ok = true;
+        while i < ws.len && ok && target_pc < 0;
+        d = rv64_loop_decode_word(gi(ws, i, -1));
+        if d.op == RVOP[#ld] && d.rs1 == 2 {
+            v = if d.imm == 24 { ra_mem } else if d.imm == 16 { s0_mem } else if d.imm == 8 { s1_mem } else {
+                -1
+            };
+            if v < 0 {
+                ok' = false;
+            } else {
+                g' = si(g, d.rd, v);
+            };
+        } else if d.op == RVOP[#addi] && d.rd == 2 && d.rs1 == 2 {
+            g' = si(g, 2, gi(g, 2, 0) + d.imm);
+        } else if d.op == RVOP[#jal] && d.rd == 0 {
+            target_pc' = i * 4 + d.imm;
+        } else {
+            ok' = false;
+        };
+    };
+    (st.ok && st.target_pc >= 0, gi(st.g, 2, 0), gi(st.g, 1, 0), gi(st.g, 8, 0), gi(st.g, 9, 0), st.target_pc)
+}
+
+// --- Test 1: Exact 32-Bit RV64 Encodings (Zba + RVV 1.0 Non-Contracting + TCO) ---
+
+local test_exact_encodings() -> int {
+    (f_gcv, f_gc) = (tier_rv64gcv(), tier_rv64gc());
+    // 1. Zba sh1add / sh2add / sh3add exact 32-bit encodings + simulation parity.
+    e1 = rv64_zba_encode_shadd(1, 10, 11, 12);
+    e2 = rv64_zba_encode_shadd(2, 10, 11, 12);
+    e3 = rv64_zba_encode_shadd(3, 10, 11, 12);
+    ok_zba_enc = match (e1, e2, e3) {
+        ((w1 is int), (w2 is int), (w3 is int)) -> w1 == 0x20C5A533 && w2 == 0x20C5C533 && w3 == 0x20C5E533,
+        _ -> false,
+    };
+    ok_zba_sim = loop sh {
+        initial .ok = true;
+        while sh < 3 && ok;
+        s = sh + 1;
+        z = rv64_zba_lower_stride_addr(10, 12, 11, 5, s, f_gcv, false);
+        fb = rv64_zba_lower_stride_addr(10, 12, 11, 5, s, f_gc, false);
+        ok' = match (z, fb) {
+            ((zw is [int]), (fw is [int])) -> {
+                (z_ok, zv) = sim_zba_addr(zw, 4096, 13);
+                (f_ok, fv) = sim_zba_addr(fw, 4096, 13);
+                zw.len == 1 && fw.len == 2 && z_ok && f_ok && zv == fv && zv == 4096 + shl(13, s)
+            },
+            _ -> false,
+        };
+    }.ok;
+
+    // 2. Zba word-stream folding across sh1add, sh2add, sh3add.
+    z_in = [
+        gw(#slli, 5, 11, 0, 1),
+        gw(#add, 10, 12, 5, 0),
+        gw(#slli, 5, 11, 0, 2),
+        gw(#add, 13, 12, 5, 0),
+        gw(#slli, 5, 11, 0, 3),
+        gw(#add, 14, 12, 5, 0),
+        gw(#jalr, 0, 1, 0, 0),
+    ];
+    zf = rv64_zba_fold_stride_stream(z_in, [24], f_gcv, false);
+    ok_zba_fold = zf.reject == #none
+        && zf.sh1add_count == 1
+        && zf.sh2add_count == 1
+        && zf.sh3add_count == 1
+        && zf.saved_words == 3
+        && zf.words.len == 4
+        && eq_i(zf.reloc_offs, [12])
+        && gi(zf.words, 0, 0) == 0x20C5A533;
+
+    // 3. RVV 1.0 non-contracting f64 exact encodings (`vsetvli`, `vle64.v`, `vfmul.vv`, `vfadd.vv`,
+    //    `vse64.v`).
+    rv = rv64_rvv_lower_f64_muladd_checked(f_gcv, false, false, false, []);
+    ok_rvv_enc = rv.ok
+        && rv.reject == #none
+        && rv.uses_zba_stride
+        && rv.has_vfmul_vv
+        && rv.has_vfadd_vv
+        && !rv.has_contracting_fma
+        && rv64_stream_count_op(rv.words, RVOP[#vfmacc_vv]) == 0
+        && has_all(
+            rv.words,
+            [0x0D8772D7, 0x0205F107, 0x02067207, 0x0206F307, 0x92411457, 0x02641457, 0x02057427, 0x20A2E533],
+        );
+
+    // 4. Sibling TCO exact encodings (`jal x0, +256` = 0x1000006F, `jal x0, -16` = 0xFF1FF06F, epilogue).
+    j_pos = rv64_tco_encode_tail_jal(256);
+    j_neg = rv64_tco_encode_tail_jal(-16);
+    ok_jal_enc = match (j_pos, j_neg) {
+        ((wp is int), (wn is int)) -> wp == 0x1000006F && wn == 0xFF1FF06F,
+        _ -> false,
+    };
+    sp_ok = mk_spec(256, 32, 24, [8, 9], [16, 8], 0, 0, false);
+    tr = rv64_tco_lower_sibling_epilogue(sp_ok, []);
+    (sim_ok, sp1, ra1, s0_1, s1_1, tpc) = sim_tco_epilogue(tr.words, 1000, 0x4400, 0x5500, 0x6600);
+    ok_tco_enc = tr.lowered
+        && tr.reject == #none
+        && tr.epilogue_words == 4
+        && tr.jal_word == 0x1000006F
+        && eq_i(tr.words, [0x01813083, 0x01013403, 0x00813483, 0x02010113, 0x1000006F])
+        && sim_ok
+        && sp1 == 1032
+        && ra1 == 0x4400
+        && s0_1 == 0x5500
+        && s1_1 == 0x6600
+        && tpc == 16 + 256;
+
+    if !ok_zba_enc { 10 } else if !ok_zba_sim { 11 } else if !ok_zba_fold { 12 } else if !ok_rvv_enc {
+        13
+    } else if !ok_jal_enc { 14 } else if !ok_tco_enc { 15 } else { 0 }
+}
+
+// --- Test 2: Non-Contracting RVV IEEE-754 Bit-Exact Parity + Unified Zba/TCO Rewrite ---
+
+local test_rvv_parity_and_unified_pass() -> int {
+    f_gcv = tier_rv64gcv();
+    rv = rv64_rvv_lower_f64_muladd_checked(f_gcv, false, false, false, []);
+    // Crafted IEEE-754 cancellation vector: (1 + 2^-27) * (1 - 2^-27) rounds to 1.0 under two-rounding, so
+    // (a*b) + (-1.0) == 0.0 bit-identically (whereas contracted FMA would yield -2^-54 != 0.0!).
+    eps = 0.000000007450580596923828125;
+    a = [1.0 + eps, 1.5, -3.25, 0.125, 7.5];
+    b = [1.0 - eps, 2.5, 4.0, -8.0, 0.25];
+    c = [-1.0, 0.75, 1.125, 2.0, -0.5];
+    ok_vl = loop vi {
+        initial .ok = true;
+        while vi < 3 && ok;
+        vl = if vi == 0 { 1 } else if vi == 1 { 2 } else { 4 };
+        (sok, out) = sim_rvv_muladd(rv.words, a, b, c, vl);
+        ok' = sok
+            && out.len == a.len
+            && loop k {
+                initial .eq = true;
+                while k < a.len && eq;
+                want = gf(a, k) * gf(b, k) + gf(c, k);
+                eq' = f64_to_bits(gf(out, k)) == f64_to_bits(want);
+            }.eq
+            && f64_to_bits(gf(out, 0)) == f64_to_bits(0.0);
+    }.ok;
+
+    // Unified Zba + TCO peephole: folds `slli+add -> sh3add` AND
+    // `jal ra, 264 + ld ra + addi sp,32 + ret -> jal x0, 256`.
+    comb_in = [
+        gw(#slli, 10, 11, 0, 3),
+        gw(#add, 10, 12, 10, 0),
+        gw(#jal, 1, 0, 0, 264),
+        gw(#ld, 1, 2, 0, 24),
+        gw(#addi, 2, 2, 0, 32),
+        gw(#jalr, 0, 1, 0, 0),
+    ];
+    ur = rv64_zba_rvv_tco_opt_stream(comb_in, [8], f_gcv, false, 0, 0, false);
+    ok_uni = ur.reject == #none
+        && ur.rvv_verified
+        && ur.zba_folded == 1
+        && ur.tco_lowered == 1
+        && ur.words.len == 4
+        && eq_i(ur.words, [0x20C5E533, 0x01813083, 0x02010113, 0x1000006F]);
+
+    if !ok_vl { 20 } else if !ok_uni { 21 } else { 0 }
+}
+
+// --- Test 3: 3 Mandatory Negative Controls (Silent vfmacc, Unaligned/Pending-Drop TCO, @cryptosafe) ---
+
+local test_three_negative_controls() -> int {
+    f_gcv = tier_rv64gcv();
+    fb = [gw(#slli, 5, 11, 0, 3), gw(#add, 10, 12, 5, 0), gw(#jalr, 0, 1, 0, 0)];
+
+    // Negative Control 1: Silent `vfmacc` rejected on strict `f64` (`allow_approx = false`).
+    r_fma_req = rv64_rvv_lower_f64_muladd_checked(f_gcv, true, false, false, fb);
+    ws_fma = [0x0D8772D7, K_VFMACC_VV_V6_V2_V4, gw(#jalr, 0, 1, 0, 0)];
+    r_fma_chk = rv64_rvv_verify_noncontract_f64_stream(ws_fma, false, false);
+    r_fma_uni = rv64_zba_rvv_tco_opt_stream(ws_fma, [], f_gcv, false, 0, 0, false);
+    r_fma_ok = rv64_rvv_lower_f64_muladd_checked(f_gcv, true, true, false, fb);
+    ok_neg1 = !r_fma_req.ok
+        && r_fma_req.reject == #silentVfmaccRejected
+        && r_fma_req.has_contracting_fma
+        && eq_i(r_fma_req.words, fb)
+        && !r_fma_chk.ok
+        && r_fma_chk.reject == #silentVfmaccRejected
+        && rv64_stream_has_contracting_fma(ws_fma)
+        && r_fma_uni.reject == #silentVfmaccRejected
+        && !r_fma_uni.rvv_verified
+        && eq_i(r_fma_uni.words, ws_fma)
+        && r_fma_ok.ok
+        && r_fma_ok.has_contracting_fma;
+
+    // Negative Control 2: Unaligned stack/target & pending-RC-drop TCO rejected fail-closed.
+    sp_unalign_stk = mk_spec(256, 24, 16, [], [], 0, 0, false);
+    sp_unalign_tgt = mk_spec(6, 32, 24, [], [], 0, 0, false);
+    sp_oor_tgt = mk_spec(1048576, 32, 24, [], [], 0, 0, false);
+    sp_rc_drop = mk_spec(256, 32, 24, [], [], 2, 0, false);
+    sp_stk_arg = mk_spec(256, 32, 24, [], [], 0, 1, false);
+    t_ua_stk = rv64_tco_lower_sibling_epilogue(sp_unalign_stk, fb);
+    t_ua_tgt = rv64_tco_lower_sibling_epilogue(sp_unalign_tgt, fb);
+    t_oor = rv64_tco_lower_sibling_epilogue(sp_oor_tgt, fb);
+    t_rc = rv64_tco_lower_sibling_epilogue(sp_rc_drop, fb);
+    t_arg = rv64_tco_lower_sibling_epilogue(sp_stk_arg, fb);
+    bad_stk_stream = [
+        gw(#jal, 1, 0, 0, 264),
+        gw(#ld, 1, 2, 0, 16),
+        gw(#addi, 2, 2, 0, 24),
+        gw(#jalr, 0, 1, 0, 0),
+    ];
+    good_tco_stream = [
+        gw(#jal, 1, 0, 0, 264),
+        gw(#ld, 1, 2, 0, 24),
+        gw(#addi, 2, 2, 0, 32),
+        gw(#jalr, 0, 1, 0, 0),
+    ];
+    t_rw_stk = rv64_tco_rewrite_call_ret_stream(bad_stk_stream, 0, 0, false);
+    t_rw_rc = rv64_tco_rewrite_call_ret_stream(good_tco_stream, 1, 0, false);
+    ok_neg2 = !t_ua_stk.lowered
+        && t_ua_stk.reject == #unalignedStackFrame
+        && eq_i(t_ua_stk.words, fb)
+        && !t_ua_tgt.lowered
+        && t_ua_tgt.reject == #unalignedTargetOffset
+        && !t_oor.lowered
+        && t_oor.reject == #targetOutOfRange
+        && !t_rc.lowered
+        && t_rc.reject == #pendingRcDropRejected
+        && eq_i(t_rc.words, fb)
+        && !t_arg.lowered
+        && t_arg.reject == #stackArgsUnsupported
+        && !t_rw_stk.lowered
+        && t_rw_stk.reject == #unalignedStackFrame
+        && eq_i(t_rw_stk.words, bad_stk_stream)
+        && !t_rw_rc.lowered
+        && t_rw_rc.reject == #pendingRcDropRejected
+        && eq_i(t_rw_rc.words, good_tco_stream);
+
+    // Negative Control 3: `@cryptosafe` preserved verbatim across all 3 passes + unified entry.
+    cs_addr = rv64_zba_lower_stride_addr(10, 12, 11, 5, 3, f_gcv, true);
+    cs_zba = rv64_zba_fold_stride_stream(fb, [8], f_gcv, true);
+    cs_rvv_v = rv64_rvv_verify_noncontract_f64_stream(fb, false, true);
+    cs_rvv_e = rv64_rvv_lower_f64_muladd_checked(f_gcv, false, false, true, fb);
+    cs_tco_e = rv64_tco_lower_sibling_epilogue(mk_spec(256, 32, 24, [], [], 0, 0, true), fb);
+    cs_tco_r = rv64_tco_rewrite_call_ret_stream(good_tco_stream, 0, 0, true);
+    cs_uni = rv64_zba_rvv_tco_opt_stream(good_tco_stream, [0], f_gcv, false, 0, 0, true);
+    ok_neg3 = match cs_addr { (e is Rv64OptReject) -> e == #cryptosafePreserved, _ -> false }
+        && cs_zba.skipped_cryptosafe
+        && cs_zba.reject == #cryptosafePreserved
+        && eq_i(cs_zba.words, fb)
+        && !cs_rvv_v.ok
+        && cs_rvv_v.skipped_cryptosafe
+        && cs_rvv_v.reject == #cryptosafePreserved
+        && !cs_rvv_e.ok
+        && cs_rvv_e.skipped_cryptosafe
+        && eq_i(cs_rvv_e.words, fb)
+        && !cs_tco_e.lowered
+        && cs_tco_e.skipped_cryptosafe
+        && eq_i(cs_tco_e.words, fb)
+        && !cs_tco_r.lowered
+        && cs_tco_r.skipped_cryptosafe
+        && eq_i(cs_tco_r.words, good_tco_stream)
+        && cs_uni.skipped_cryptosafe
+        && cs_uni.reject == #cryptosafePreserved
+        && cs_uni.zba_folded == 0
+        && cs_uni.tco_lowered == 0
+        && eq_i(cs_uni.words, good_tco_stream);
+
+    if !ok_neg1 { 30 } else if !ok_neg2 { 31 } else if !ok_neg3 { 32 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_exact_encodings();
+    r2 = test_rvv_parity_and_unified_pass();
+    r3 = test_three_negative_controls();
+    if r1 != 0 then r1 else if r2 != 0 then r2 else r3
+}

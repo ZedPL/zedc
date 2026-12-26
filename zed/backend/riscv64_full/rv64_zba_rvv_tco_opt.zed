@@ -1,0 +1,493 @@
+//! RISC-V 64 `Zba` (`sh1add`/`sh2add`/`sh3add`), non-contracting RVV 1.0 `f64` (`vfmul.vv`+`vfadd.vv`), and
+//! sibling TCO (`jal x0, target` after stack/RC epilogue) pass (`PortCaps = []`).
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{gi};
+import riscv64_full.encode_rv64gc.{enc_j_type, enc_r_type};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{RV64_GPR, feat_rvv10, feat_zba, tier_has_features};
+import riscv64_full.rv64_inner_loop_codec.{
+    RV_LOOP_OP,
+    RvLoopInst,
+    mk_loop_inst,
+    rv64_loop_decode_word,
+    rv64_loop_encode_word,
+};
+import riscv64_full.rv64_inner_loop_verify.{
+    rv64_stream_count_op,
+    rv64_stream_has_contracting_fma,
+    rv64_stream_verify_noncontracting,
+};
+import riscv64_full.rv64_zba_rvv_f64_vec.{rv64_zba_fold_word_stream};
+
+/// Canonical RVV 1.0 `vtypei` immediate for `e64, m1, ta, ma` (`0x0D8 = 216`).
+RV64_ZBA_VTYPE_E64_M1_TAMA = 0x0D8;
+
+/// LP64D ABI mandatory stack-pointer alignment in bytes (`sp mod 16 == 0`).
+RV64_TCO_STACK_ALIGN = 16;
+
+/// Fail-closed rejection atoms for Zba stride, non-contracting RVV `f64`, and sibling TCO passes.
+type Rv64OptReject = #cryptosafePreserved
+    | #missingZba
+    | #missingRvv
+    | #invalidReg
+    | #invalidShift
+    | #silentVfmaccRejected
+    | #unalignedStackFrame
+    | #unalignedTargetOffset
+    | #targetOutOfRange
+    | #pendingRcDropRejected
+    | #stackArgsUnsupported
+    | #invalidEncoding
+    | #noTailCallPattern;
+
+/// Output of `rv64_zba_fold_stride_stream`.
+struct Rv64ZbaStrideRes {
+    words: [int],
+    reloc_offs: [int],
+    sh1add_count: int,
+    sh2add_count: int,
+    sh3add_count: int,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+    reject: Rv64OptReject | #none,
+}
+
+/// Output of non-contracting RVV 1.0 `f64` verification and emission helpers.
+struct Rv64RvvF64OptRes {
+    ok: bool,
+    words: [int],
+    uses_zba_stride: bool,
+    has_vfmul_vv: bool,
+    has_vfadd_vv: bool,
+    has_contracting_fma: bool,
+    skipped_cryptosafe: bool,
+    reject: Rv64OptReject | #none,
+}
+
+/// Specification for lowering a sibling tail call (`jal x0, target`) after stack/RC epilogue.
+struct Rv64TcoSpec {
+    target_off: int,
+    frame_size: int,
+    ra_save_off: int,
+    saved_s_regs: [int],
+    saved_s_offs: [int],
+    pending_rc_drops: int,
+    out_stk_slots: int,
+    cryptosafe: bool,
+}
+
+/// Output of sibling tail-call emission and peephole rewriting.
+struct Rv64TcoOptRes {
+    lowered: bool,
+    words: [int],
+    jal_word: int,
+    epilogue_words: int,
+    skipped_cryptosafe: bool,
+    reject: Rv64OptReject | #none,
+}
+
+/// Output of the unified `rv64_zba_rvv_tco_opt_stream` pipeline pass.
+struct Rv64ZbaRvvTcoUnitRes {
+    words: [int],
+    reloc_offs: [int],
+    zba_folded: int,
+    rvv_verified: bool,
+    tco_lowered: int,
+    skipped_cryptosafe: bool,
+    reject: Rv64OptReject | #none,
+}
+
+local ew(op: int, rd: int, r1: int, r2: int, im: int, aux: int) -> int | #invalidInst = rv64_loop_encode_word(
+    mk_loop_inst(op, rd, r1, r2, 0, im, aux),
+);
+
+local app_chk(a: [int | #invalidInst], b: [int | #invalidInst]) -> [int | #invalidInst] = loop i {
+    initial .o = a;
+    while i < b.len;
+    o*.push(b[i] else #outOfBounds -> #invalidInst);
+}.o;
+
+local collect_w(xs: [int | #invalidInst]) -> [int] | #invalidInst {
+    st = loop i {
+        initial .o: [int] = [];
+        initial .ok = true;
+        while i < xs.len && ok;
+        v = xs[i] else #outOfBounds -> #invalidInst;
+        if v is #invalidInst {
+            ok' = false;
+        } else {
+            o*.push(v);
+        };
+    };
+    if st.ok then st.o else #invalidInst
+}
+
+local all_rt(ws: [int]) -> bool = ws.len > 0
+    && loop i {
+        initial .ok = true;
+        while i < ws.len && ok;
+        w = gi(ws, i, -1);
+        d = rv64_loop_decode_word(w);
+        ok' = w >= 0
+            && d.op != RV_LOOP_OP[#opaque]
+            && match rv64_loop_encode_word(d) { #invalidInst -> false, rw -> rw == w };
+    }.ok;
+
+local is_saved_s(r: int) -> bool = r == 8 || r == 9 || r >= 18 && r <= 27;
+
+local gi_d(ds: [RvLoopInst], i: int) -> RvLoopInst = ds[i]
+    else #outOfBounds -> mk_loop_inst(-1, 0, 0, 0, 0, 0, 0);
+
+local zba_noop(ws: [int], ro: [int], rej: Rv64OptReject | #none) -> Rv64ZbaStrideRes = Rv64ZbaStrideRes(
+    words: ws,
+    reloc_offs: ro,
+    sh1add_count: 0,
+    sh2add_count: 0,
+    sh3add_count: 0,
+    saved_words: 0,
+    skipped_cryptosafe: rej == #cryptosafePreserved,
+    reject: rej,
+);
+
+/// Directly encodes a 32-bit RV64 `Zba` `sh1add`/`sh2add`/`sh3add` word for `scale_shift` in `1..=3`.
+rv64_zba_encode_shadd(scale_shift: int, rd: int, idx: int, base: int) -> int | Rv64OptReject = if rd <= 0
+    || rd > 31
+    || idx < 0
+    || idx > 31
+    || base < 0
+    || base > 31 { #invalidReg } else if scale_shift < 1 || scale_shift > 3 { #invalidShift } else {
+    match enc_r_type(0x33, rd, scale_shift * 2, idx, base, 0x10) {
+        #encErr(_) -> #invalidEncoding,
+        #enc32(w) -> if all_rt([w]) then w else #invalidEncoding,
+    }
+};
+
+/// Lowers `rd = base + (idx << scale_shift)` (`1..=3`) to `sh{1,2,3}add` or `slli+add` (fail-closed).
+rv64_zba_lower_stride_addr(
+    rd: int,
+    base: int,
+    idx: int,
+    tmp: int,
+    scale_shift: int,
+    feat_mask: int,
+    cryptosafe: bool,
+) -> [int] | Rv64OptReject {
+    bad_r = rd <= 0 || rd > 31 || base < 0 || base > 31 || idx < 0 || idx > 31 || tmp <= 0 || tmp > 31;
+    if cryptosafe { #cryptosafePreserved } else if bad_r { #invalidReg } else if scale_shift < 1
+        || scale_shift > 3 { #invalidShift } else if tier_has_features(feat_mask, feat_zba()) {
+        match rv64_zba_encode_shadd(scale_shift, rd, idx, base) { (e is Rv64OptReject) -> e, w -> [w] }
+    } else if tmp == base { #invalidReg } else {
+        match collect_w([ew(RVOP[#slli], tmp, idx, 0, scale_shift, 0), ew(RVOP[#add], rd, base, tmp, 0, 0)]) {
+            #invalidInst -> #invalidEncoding,
+            ws -> ws,
+        }
+    }
+}
+
+/// Folds `slli + add` pairs into `Zba` `sh{1,2,3}add` with branch/reloc remapping (`@cryptosafe` skipped).
+rv64_zba_fold_stride_stream(
+    words: [int],
+    reloc_offs: [int],
+    feat_mask: int,
+    cryptosafe: bool,
+) -> Rv64ZbaStrideRes = if cryptosafe {
+    zba_noop(words, reloc_offs, #cryptosafePreserved)
+} else if !tier_has_features(feat_mask, feat_zba()) { zba_noop(words, reloc_offs, #missingZba) } else {
+    r = rv64_zba_fold_word_stream(words, reloc_offs, feat_mask, false);
+    Rv64ZbaStrideRes(
+        words: r.words,
+        reloc_offs: r.reloc_offs,
+        sh1add_count: r.stats.sh1add_folded,
+        sh2add_count: r.stats.sh2add_folded,
+        sh3add_count: r.stats.sh3add_folded,
+        saved_words: r.stats.saved_words,
+        skipped_cryptosafe: false,
+        reject: if r.stats.reverted_invalid then #invalidEncoding else #none,
+    )
+};
+
+local mk_rvv(
+    ok: bool,
+    ws: [int],
+    zba: bool,
+    fma: bool,
+    rej: Rv64OptReject | #none,
+) -> Rv64RvvF64OptRes = Rv64RvvF64OptRes(
+    ok:,
+    words: ws,
+    uses_zba_stride: zba,
+    has_vfmul_vv: rv64_stream_count_op(ws, RVOP[#vfmul_vv]) > 0,
+    has_vfadd_vv: rv64_stream_count_op(ws, RVOP[#vfadd_vv]) > 0,
+    has_contracting_fma: fma,
+    skipped_cryptosafe: rej == #cryptosafePreserved,
+    reject: rej,
+);
+
+/// Verifies non-contracting RVV `f64` (rejects silent `vfmacc`/`fmadd.d` when `!allow_approx`).
+rv64_rvv_verify_noncontract_f64_stream(
+    words: [int],
+    allow_approx: bool,
+    cryptosafe: bool,
+) -> Rv64RvvF64OptRes {
+    fma = rv64_stream_has_contracting_fma(words);
+    if cryptosafe { mk_rvv(false, words, false, fma, #cryptosafePreserved) } else if !allow_approx && fma {
+        mk_rvv(false, words, false, true, #silentVfmaccRejected)
+    } else if !all_rt(words) { mk_rvv(false, words, false, fma, #invalidEncoding) } else {
+        mk_rvv(true, words, rv64_stream_count_op(words, RVOP[#sh3add]) > 0, fma, #none)
+    }
+}
+
+/// Emits VLA RVV 1.0 `e64,m1` `a*b+c` via `vfmul.vv`+`vfadd.vv` (rejects silent `vfmacc` on strict `f64`).
+rv64_rvv_lower_f64_muladd_checked(
+    feat_mask: int,
+    request_fma: bool,
+    allow_approx: bool,
+    cryptosafe: bool,
+    fallback: [int],
+) -> Rv64RvvF64OptRes = if cryptosafe {
+    mk_rvv(false, fallback, false, false, #cryptosafePreserved)
+} else if request_fma && !allow_approx {
+    mk_rvv(false, fallback, false, true, #silentVfmaccRejected)
+} else if !tier_has_features(feat_mask, feat_rvv10()) {
+    mk_rvv(false, fallback, false, false, #missingRvv)
+} else {
+    (t0, t1, ra) = (RV64_GPR[#t0], RV64_GPR[#t1], RV64_GPR[#ra]);
+    (a0, a1, a2, a3, a4) = (RV64_GPR[#a0], RV64_GPR[#a1], RV64_GPR[#a2], RV64_GPR[#a3], RV64_GPR[#a4]);
+    zba = tier_has_features(feat_mask, feat_zba());
+    lds = [
+        ew(RVOP[#vle64_v], 2, a1, 0, 0, 1),
+        ew(RVOP[#vle64_v], 4, a2, 0, 0, 1),
+        ew(RVOP[#vle64_v], 6, a3, 0, 0, 1),
+    ];
+    comp = if request_fma && allow_approx {
+        [ew(RVOP[#vfmacc_vv], 6, 2, 4, 0, 1), ew(RVOP[#vse64_v], 6, a0, 0, 0, 1)]
+    } else {
+        [
+            ew(RVOP[#vfmul_vv], 8, 2, 4, 0, 1),
+            ew(RVOP[#vfadd_vv], 8, 8, 6, 0, 1),
+            ew(RVOP[#vse64_v], 8, a0, 0, 0, 1),
+        ]
+    };
+    ptrs = [a0, a1, a2, a3];
+    adv = loop i {
+        initial .w: [int | #invalidInst] = if zba then [] else [ew(RVOP[#slli], t1, t0, 0, 3, 0)];
+        while i < ptrs.len;
+        r = gi(ptrs, i, a0);
+        w*.push(if zba then ew(RVOP[#sh3add], r, t0, r, 0, 0) else ew(RVOP[#add], r, r, t1, 0, 0));
+    }.w;
+    vset = [ew(RVOP[#vsetvli], t0, a4, 0, RV64_ZBA_VTYPE_E64_M1_TAMA, 0)];
+    body = app_chk(app_chk(app_chk(vset, lds), comp), adv).push(ew(RVOP[#sub], a4, a4, t0, 0, 0));
+    lp = body.push(ew(RVOP[#bne], 0, a4, 0, 0 - body.len * 4, 0));
+    full = app_chk([ew(RVOP[#bge], 0, 0, a4, (lp.len + 1) * 4, 0)], lp).push(ew(RVOP[#jalr], 0, ra, 0, 0, 0));
+    match collect_w(full) {
+        #invalidInst -> mk_rvv(false, fallback, false, false, #invalidEncoding),
+        ws -> if !rv64_stream_verify_noncontracting(ws, allow_approx) {
+            mk_rvv(false, fallback, false, true, #silentVfmaccRejected)
+        } else if !all_rt(ws) { mk_rvv(false, fallback, false, false, #invalidEncoding) } else {
+            mk_rvv(true, ws, zba, rv64_stream_has_contracting_fma(ws), #none)
+        },
+    }
+};
+
+local mk_tco(
+    lo: bool,
+    ws: [int],
+    jw: int,
+    ep: int,
+    rej: Rv64OptReject | #none,
+) -> Rv64TcoOptRes = Rv64TcoOptRes(
+    lowered: lo,
+    words: ws,
+    jal_word: jw,
+    epilogue_words: ep,
+    skipped_cryptosafe: rej == #cryptosafePreserved,
+    reject: rej,
+);
+
+/// Encodes a 32-bit RV64 sibling tail jump `jal x0, target_off` with 4-byte alignment and J-type range
+/// checks.
+rv64_tco_encode_tail_jal(target_off: int) -> int | Rv64OptReject = if target_off mod 4 != 0 {
+    #unalignedTargetOffset
+} else {
+    match enc_j_type(0, target_off) {
+        #encErr(#badImm) -> #targetOutOfRange,
+        #encErr(_) -> #invalidEncoding,
+        #enc32(w) -> if all_rt([w]) then w else #invalidEncoding,
+    }
+};
+
+local build_tco_epilogue(spec: Rv64TcoSpec) -> [int] | Rv64OptReject {
+    (ra, sp) = (RV64_GPR[#ra], RV64_GPR[#sp]);
+    ra_ok = spec.ra_save_off < 0 || spec.ra_save_off mod 8 == 0 && spec.ra_save_off + 8 <= spec.frame_size;
+    if spec.saved_s_regs.len != spec.saved_s_offs.len || !ra_ok { #invalidReg } else {
+        st = loop i {
+            initial .o: [int | #invalidInst] = if spec.ra_save_off >= 0 then [
+                ew(RVOP[#ld], ra, sp, 0, spec.ra_save_off, 0),
+            ] else [];
+            initial .ok = true;
+            while i < spec.saved_s_regs.len && ok;
+            (sr, so) = (gi(spec.saved_s_regs, i, -1), gi(spec.saved_s_offs, i, -1));
+            if !is_saved_s(sr) || so < 0 || so mod 8 != 0 || so + 8 > spec.frame_size {
+                ok' = false;
+            } else {
+                o*.push(ew(RVOP[#ld], sr, sp, 0, so, 0));
+            };
+        };
+        if !st.ok { #invalidReg } else {
+            with_sp = if spec.frame_size > 0 then st.o.push(
+                ew(RVOP[#addi], sp, sp, 0, spec.frame_size, 0),
+            ) else st.o;
+            match collect_w(with_sp) { #invalidInst -> #invalidEncoding, ws -> ws }
+        }
+    }
+}
+
+/// Lowers sibling tail call to stack/RC epilogue + `jal x0, target_off` (fail-closed on all invariants).
+rv64_tco_lower_sibling_epilogue(spec: Rv64TcoSpec, fallback: [int]) -> Rv64TcoOptRes = if spec.cryptosafe {
+    mk_tco(false, fallback, 0, 0, #cryptosafePreserved)
+} else if spec.pending_rc_drops != 0 {
+    mk_tco(false, fallback, 0, 0, #pendingRcDropRejected)
+} else if spec.out_stk_slots != 0 {
+    mk_tco(false, fallback, 0, 0, #stackArgsUnsupported)
+} else if spec.frame_size < 0 || spec.frame_size mod RV64_TCO_STACK_ALIGN != 0 {
+    mk_tco(false, fallback, 0, 0, #unalignedStackFrame)
+} else if spec.frame_size > 2047 { mk_tco(false, fallback, 0, 0, #invalidEncoding) } else {
+    match rv64_tco_encode_tail_jal(spec.target_off) {
+        (e is Rv64OptReject) -> mk_tco(false, fallback, 0, 0, e),
+        jw -> match build_tco_epilogue(spec) {
+            (e is Rv64OptReject) -> mk_tco(false, fallback, 0, 0, e),
+            epi -> {
+                ws = epi.push(jw);
+                if !all_rt(ws) then mk_tco(false, fallback, 0, 0, #invalidEncoding) else mk_tco(
+                    true,
+                    ws,
+                    jw,
+                    epi.len,
+                    #none,
+                )
+            },
+        },
+    }
+};
+
+local validate_epilogue_slice(ds: [RvLoopInst], start: int, end: int) -> int | Rv64OptReject {
+    (ra, sp) = (RV64_GPR[#ra], RV64_GPR[#sp]);
+    st = loop i {
+        initial .idx = start;
+        initial .frame = 0;
+        initial .seen_sp = false;
+        initial .rej: Rv64OptReject | #none = #none;
+        while idx < end && rej == #none;
+        d = gi_d(ds, idx);
+        ok_ld = d.op == RVOP[#ld] && d.rs1 == sp && (d.rd == ra || is_saved_s(d.rd)) && d.imm >= 0;
+        if ok_ld && !seen_sp {
+            idx' = idx + 1;
+        } else if d.op == RVOP[#addi] && d.rd == sp && d.rs1 == sp && !seen_sp {
+            if d.imm < 0 || d.imm mod RV64_TCO_STACK_ALIGN != 0 {
+                rej' = #unalignedStackFrame;
+            } else {
+                (frame', seen_sp', idx') = (d.imm, true, idx + 1);
+            };
+        } else {
+            rej' = #noTailCallPattern;
+        };
+    };
+    match st.rej { #none -> st.frame, (e is Rv64OptReject) -> e }
+}
+
+/// Rewrites `[..., jal ra, target, <epilogue>, ret]` to `[..., <epilogue>, jal x0, adj]` (fail-closed).
+rv64_tco_rewrite_call_ret_stream(
+    words: [int],
+    pending_rc_drops: int,
+    out_stk_slots: int,
+    cryptosafe: bool,
+) -> Rv64TcoOptRes = if cryptosafe {
+    mk_tco(false, words, 0, 0, #cryptosafePreserved)
+} else if pending_rc_drops != 0 { mk_tco(false, words, 0, 0, #pendingRcDropRejected) } else if out_stk_slots
+    != 0 { mk_tco(false, words, 0, 0, #stackArgsUnsupported) } else {
+    ra = RV64_GPR[#ra];
+    ds = for i in 0..<words.len { rv64_loop_decode_word(gi(words, i, -1)) };
+    last = gi_d(ds, ds.len - 1);
+    ci = if ds.len < 2 || !(last.op == RVOP[#jalr] && last.rd == 0 && last.rs1 == ra && last.imm == 0) {
+        -1
+    } else {
+        loop s {
+            initial k = ds.len - 2;
+            initial .f = -1;
+            while k >= 0 && f < 0;
+            d = gi_d(ds, k);
+            if d.op == RVOP[#jal] && d.rd == ra {
+                f' = k;
+            } else {
+                k' = k - 1;
+            };
+        }.f
+    };
+    if ci < 0 { mk_tco(false, words, 0, 0, #noTailCallPattern) } else {
+        epi_len = words.len - 2 - ci;
+        match validate_epilogue_slice(ds, ci + 1, words.len - 1) {
+            (e is Rv64OptReject) -> mk_tco(false, words, 0, 0, e),
+            _ -> match rv64_tco_encode_tail_jal(gi_d(ds, ci).imm - epi_len * 4) {
+                (e is Rv64OptReject) -> mk_tco(false, words, 0, 0, e),
+                jw -> {
+                    out = loop i {
+                        initial .o: [int] = [];
+                        while i < words.len - 1;
+                        if i != ci {
+                            o*.push(gi(words, i, 0));
+                        };
+                    }.o.push(jw);
+                    if !all_rt(out) then mk_tco(false, words, 0, 0, #invalidEncoding) else mk_tco(
+                        true,
+                        out,
+                        jw,
+                        epi_len,
+                        #none,
+                    )
+                },
+            },
+        }
+    }
+};
+
+/// Combined RV64 Zba stride + non-contracting RVV `f64` + sibling TCO pass (`@cryptosafe` verbatim).
+rv64_zba_rvv_tco_opt_stream(
+    words: [int],
+    reloc_offs: [int],
+    feat_mask: int,
+    allow_approx: bool,
+    pending_rc_drops: int,
+    out_stk_slots: int,
+    cryptosafe: bool,
+) -> Rv64ZbaRvvTcoUnitRes {
+    (out_w, out_r, zf, rv, tl, rej) = if cryptosafe {
+        (words, reloc_offs, 0, false, 0, #cryptosafePreserved)
+    } else if !allow_approx && rv64_stream_has_contracting_fma(words) {
+        (words, reloc_offs, 0, false, 0, #silentVfmaccRejected)
+    } else {
+        zr = if tier_has_features(feat_mask, feat_zba()) {
+            rv64_zba_fold_stride_stream(words, reloc_offs, feat_mask, false)
+        } else { zba_noop(words, reloc_offs, #none) };
+        tr = rv64_tco_rewrite_call_ret_stream(zr.words, pending_rc_drops, out_stk_slots, false);
+        hard_err = tr.reject != #none && tr.reject != #noTailCallPattern;
+        (
+            if tr.lowered then tr.words else zr.words,
+            zr.reloc_offs,
+            zr.sh1add_count + zr.sh2add_count + zr.sh3add_count,
+            true,
+            if tr.lowered then 1 else 0,
+            if hard_err then tr.reject else #none,
+        )
+    };
+    Rv64ZbaRvvTcoUnitRes(
+        words: out_w,
+        reloc_offs: out_r,
+        zba_folded: zf,
+        rvv_verified: rv,
+        tco_lowered: tl,
+        skipped_cryptosafe: rej == #cryptosafePreserved,
+        reject: rej,
+    )
+}
