@@ -1,0 +1,424 @@
+//! Pure-Zed (`PortCaps = []`) W^X-safe `.zed_got` indirect call-slot table and Zed-RELRO state machine.
+//!
+//! Enforces a 1-slot-per-imported-Zed-symbol page-aligned table, monotonic `PROT_NONE -> PROT_RW -> PROT_RO`
+//! RELRO locking, zero `.text` patching invariant, and strict write-after-RELRO-lock rejection.
+
+PortCaps = [];
+
+/// Protection and lifecycle state of the `.zed_got` RELRO mapping.
+type RelroState = #uninitialized | #writableRw | #lockedRo;
+
+/// Lifecycle state of an individual indirect call slot in `.zed_got`.
+type SlotState = #unbound | #bound | #sealed;
+
+/// Fail-closed error variants for `.zed_got` table layout, RELRO locking, and W^X invariants.
+type GotErr = #invalidPageSize
+    | #invalidBaseAddr
+    | #invalidTextRange
+    | #duplicateSymbol
+    | #emptySymbolName
+    | #tableFull
+    | #slotNotFound
+    | #invalidTarget
+    | #abiMismatch
+    | #relroLocked
+    | #relroAlreadyLocked
+    | #unresolvedSlots
+    | #wxViolation
+    | #textPatchForbidden
+    | #unsealedCall
+    | #invalidState;
+
+/// Single 8-byte indirect call slot for one imported Zed symbol.
+struct GotSlot { slot_index: int, symbol_name: Utf8String, abi_hash: int, target_addr: int, state: SlotState }
+
+/// Immutable RX `.text` segment descriptor tracked to enforce the zero `.text` patching invariant.
+struct TextSegment { base_addr: int, size_bytes: int, prot: int, digest: int }
+
+/// Verified indirect call dispatch descriptor returned only after RELRO lock.
+struct GotCallTarget { slot_index: int, slot_vaddr: int, target_addr: int, abi_hash: int }
+
+/// Page-aligned `.zed_got` indirect call-slot table with Zed-RELRO state machine.
+struct GotTable {
+    base_addr: int,
+    page_size: int,
+    mapped_bytes: int,
+    max_slots: int,
+    prot: int,
+    relro_state: RelroState,
+    write_count: int,
+    lock_epoch: int,
+    text: TextSegment,
+    slots: [GotSlot],
+}
+
+local GOT_SLOT_BYTES = 8;
+
+local GOT_PAGE_MIN = 4096;
+
+local GOT_PAGE_MAX = 65536;
+
+local GOT_MAX_SLOTS = 4096;
+
+local PROT_NONE = 0;
+
+local PROT_R = 1;
+
+local PROT_W = 2;
+
+local PROT_RW = 3;
+
+local PROT_X = 4;
+
+local PROT_RX = 5;
+
+local PROT_WX_MASK = 6;
+
+/// Returns the `PROT_NONE` (0) protection bitmask.
+got_prot_none() -> int = PROT_NONE;
+
+/// Returns the `PROT_R` (1) read-only RELRO protection bitmask.
+got_prot_ro() -> int = PROT_R;
+
+/// Returns the `PROT_RW` (3) writable-non-executable protection bitmask.
+got_prot_rw() -> int = PROT_RW;
+
+/// Returns the `PROT_RX` (5) read-execute `.text` protection bitmask.
+got_prot_rx() -> int = PROT_RX;
+
+/// Returns the fixed byte stride (8 bytes) of each `.zed_got` call slot.
+got_slot_size_bytes() -> int = GOT_SLOT_BYTES;
+
+/// Returns `true` iff `page_size` is a power of two within `[4096, 65536]`.
+got_is_valid_page_size(page_size: int) -> bool = if page_size < GOT_PAGE_MIN || page_size > GOT_PAGE_MAX {
+    false
+} else { bitAnd(page_size, page_size - 1) == 0 };
+
+/// Returns `true` iff `addr > 0` and `addr` is aligned to `page_size`.
+got_is_page_aligned(addr: int, page_size: int) -> bool = if addr <= 0 || !got_is_valid_page_size(page_size) {
+    false
+} else { bitAnd(addr, page_size - 1) == 0 };
+
+/// Rounds `byte_len` up to the next multiple of `page_size` (minimum one page).
+got_round_up_page(byte_len: int, page_size: int) -> int = if !got_is_valid_page_size(page_size) {
+    0
+} else if byte_len <= 0 { page_size } else {
+    rem = bitAnd(byte_len, page_size - 1);
+    if rem == 0 { byte_len } else { byte_len + (page_size - rem) }
+};
+
+local ranges_overlap(a_start: int, a_len: int, b_start: int, b_len: int) -> bool {
+    a_end = a_start + a_len;
+    b_end = b_start + b_len;
+    a_start < b_end && b_start < a_end
+}
+
+/// Returns `true` iff `prot` is a valid 3-bit mask that never sets both `PROT_W` and `PROT_X`.
+got_is_wx_safe_prot(prot: int) -> bool = if prot < PROT_NONE || prot > 7 { false } else {
+    bitAnd(prot, PROT_WX_MASK) != PROT_WX_MASK
+};
+
+/// Creates a new page-aligned `.zed_got` table in `#uninitialized` (`PROT_NONE`) state.
+got_table_new(
+    base_addr: int,
+    page_size: int,
+    max_slots: int,
+    text_base: int,
+    text_size: int,
+    text_digest: int,
+) -> GotTable | GotErr = if !got_is_valid_page_size(page_size) { #invalidPageSize } else if max_slots <= 0
+    || max_slots > GOT_MAX_SLOTS { #invalidState } else if !got_is_page_aligned(base_addr, page_size) {
+    #invalidBaseAddr
+} else if text_size <= 0 || !got_is_page_aligned(text_base, page_size) { #invalidTextRange } else {
+    raw_bytes = max_slots * GOT_SLOT_BYTES;
+    mapped = got_round_up_page(raw_bytes, page_size);
+    text_mapped = got_round_up_page(text_size, page_size);
+    if ranges_overlap(base_addr, mapped, text_base, text_mapped) { #invalidTextRange } else {
+        seg = TextSegment(base_addr: text_base, size_bytes: text_size, prot: PROT_RX, digest: text_digest);
+        GotTable(
+            base_addr:,
+            page_size:,
+            mapped_bytes: mapped,
+            max_slots:,
+            prot: PROT_NONE,
+            relro_state: #uninitialized,
+            write_count: 0,
+            lock_epoch: 0,
+            text: seg,
+            slots: [],
+        )
+    }
+};
+
+/// Transitions `.zed_got` from `#uninitialized` (`PROT_NONE`) to `#writableRw` (`PROT_RW`).
+got_begin_relro_init(table: GotTable) -> GotTable | GotErr = match table.relro_state {
+    #uninitialized -> if table.prot != PROT_NONE { #invalidState } else {
+        table with { prot = PROT_RW, relro_state = #writableRw }
+    },
+    #writableRw -> #invalidState,
+    #lockedRo -> #relroAlreadyLocked,
+};
+
+/// Finds the slot index for `symbol_name`, or `-1` if absent.
+got_find_slot_index(table: GotTable, symbol_name: Utf8String) -> int {
+    n = table.slots.len;
+    loop i {
+        initial .found = -1;
+        while i < n && found < 0;
+        slot = table.slots[i];
+        found' = if slot.symbol_name == symbol_name { i } else { found };
+    }.found
+}
+
+/// Computes the page-bounded virtual address of `slot_index` in `.zed_got`.
+got_slot_vaddr(table: GotTable, slot_index: int) -> int | GotErr = if slot_index < 0
+    || slot_index >= table.slots.len { #slotNotFound } else {
+    offset = slot_index * GOT_SLOT_BYTES;
+    if offset + GOT_SLOT_BYTES > table.mapped_bytes { #invalidBaseAddr } else { table.base_addr + offset }
+};
+
+/// Reserves one unique `.zed_got` slot for an imported Zed symbol during `#writableRw`.
+got_reserve_symbol(table: GotTable, symbol_name: Utf8String, abi_hash: int) -> GotTable
+    | GotErr = match table.relro_state {
+    #lockedRo -> #relroLocked,
+    #uninitialized -> #invalidState,
+    #writableRw -> if table.prot != PROT_RW { #wxViolation } else if symbol_name == "" {
+        #emptySymbolName
+    } else if abi_hash == 0 { #abiMismatch } else if table.slots.len >= table.max_slots {
+        #tableFull
+    } else if got_find_slot_index(table, symbol_name) >= 0 { #duplicateSymbol } else {
+        idx = table.slots.len;
+        entry = GotSlot(slot_index: idx, symbol_name:, abi_hash:, target_addr: 0, state: #unbound);
+        table with { slots = table.slots.push(entry), write_count = table.write_count + 1 }
+    },
+};
+
+local is_valid_call_target(table: GotTable, target_addr: int) -> bool = if target_addr <= 0 {
+    false
+} else if ranges_overlap(target_addr, 1, table.base_addr, table.mapped_bytes) { false } else { true };
+
+/// Binds a reserved `.zed_got` slot to a verified call target during `#writableRw`.
+got_bind_slot(table: GotTable, symbol_name: Utf8String, target_addr: int, abi_hash: int) -> GotTable
+    | GotErr = match table.relro_state {
+    #lockedRo -> #relroLocked,
+    #uninitialized -> #invalidState,
+    #writableRw -> if table.prot != PROT_RW { #wxViolation } else if !is_valid_call_target(
+        table,
+        target_addr,
+    ) { #invalidTarget } else {
+        idx = got_find_slot_index(table, symbol_name);
+        if idx < 0 { #slotNotFound } else {
+            cur = table.slots[idx];
+            if cur.abi_hash != abi_hash { #abiMismatch } else {
+                updated = cur with { target_addr = target_addr, state = #bound };
+                table with { slots = table.slots.set(idx, updated), write_count = table.write_count + 1 }
+            }
+        }
+    },
+};
+
+local all_slots_bound(slots: [GotSlot]) -> bool {
+    n = slots.len;
+    loop i {
+        initial .ok = true;
+        while i < n && ok;
+        s = slots[i];
+        bound_ok = match s.state { #bound -> s.target_addr > 0, #unbound -> false, #sealed -> false };
+        ok' = ok && bound_ok;
+    }.ok
+}
+
+local seal_all_slots(slots: [GotSlot]) -> [GotSlot] {
+    n = slots.len;
+    loop i {
+        initial .out: [GotSlot] = [];
+        while i < n;
+        s = slots[i];
+        out' = out.push(s with { state = #sealed });
+    }.out
+}
+
+/// Monotonically transitions `.zed_got` from `PROT_RW` (`#writableRw`) to `PROT_RO` (`#lockedRo`).
+got_lock_relro(table: GotTable) -> GotTable | GotErr = match table.relro_state {
+    #lockedRo -> #relroAlreadyLocked,
+    #uninitialized -> #invalidState,
+    #writableRw -> if table.prot != PROT_RW { #wxViolation } else if !all_slots_bound(table.slots) {
+        #unresolvedSlots
+    } else {
+        sealed = seal_all_slots(table.slots);
+        table with {
+            prot = PROT_R,
+            relro_state = #lockedRo,
+            lock_epoch = table.lock_epoch + 1,
+            slots = sealed,
+        }
+    },
+};
+
+/// Always rejects unlocking RELRO (`RO -> RW` downgrade is forbidden).
+got_unlock_relro(table: GotTable) -> GotTable | GotErr = match table.relro_state {
+    #lockedRo -> #relroLocked,
+    #writableRw -> #invalidState,
+    #uninitialized -> #invalidState,
+};
+
+/// Models `mprotect` on `.zed_got`, enforcing W^X and monotonic `PROT_NONE -> PROT_RW -> PROT_RO`.
+got_set_prot(table: GotTable, new_prot: int) -> GotTable | GotErr = if !got_is_wx_safe_prot(new_prot)
+    || bitAnd(new_prot, PROT_X) != 0 { #wxViolation } else {
+    match table.relro_state {
+        #lockedRo -> #relroLocked,
+        #uninitialized -> if new_prot == PROT_RW { got_begin_relro_init(table) } else { #invalidState },
+        #writableRw -> if new_prot == PROT_R { got_lock_relro(table) } else { #invalidState },
+    }
+};
+
+/// Always fails closed: patching `.text` is forbidden by the zero-`.text`-patching invariant.
+got_attempt_text_patch(table: GotTable, patch_addr: int, patch_len: int) -> GotTable | GotErr = if patch_len
+    <= 0
+    || patch_addr <= 0 { #invalidTextRange } else if ranges_overlap(
+    patch_addr,
+    patch_len,
+    table.text.base_addr,
+    table.text.size_bytes,
+) { #textPatchForbidden } else { #invalidTextRange };
+
+/// Verifies `.text` remains `PROT_RX` (non-writable) and matches its immutable digest.
+got_verify_text_unmodified(table: GotTable, observed_digest: int) -> bool | GotErr = if table.text.prot
+    != PROT_RX
+    || bitAnd(table.text.prot, PROT_W) != 0 { #wxViolation } else if observed_digest != table.text.digest {
+    #textPatchForbidden
+} else { true };
+
+/// Resolves an indirect call through a sealed `.zed_got` slot by symbol name and ABI hash.
+got_resolve_indirect_call(table: GotTable, symbol_name: Utf8String, expected_abi_hash: int) -> GotCallTarget
+    | GotErr = match table.relro_state {
+    #lockedRo -> if table.prot != PROT_R { #wxViolation } else {
+        idx = got_find_slot_index(table, symbol_name);
+        if idx < 0 { #slotNotFound } else {
+            slot = table.slots[idx];
+            if slot.abi_hash != expected_abi_hash { #abiMismatch } else {
+                is_sealed = match slot.state { #sealed -> true, #bound -> false, #unbound -> false };
+                if !is_sealed || slot.target_addr <= 0 { #unsealedCall } else {
+                    GotCallTarget(
+                        slot_index: idx,
+                        slot_vaddr: table.base_addr + idx * GOT_SLOT_BYTES,
+                        target_addr: slot.target_addr,
+                        abi_hash: slot.abi_hash,
+                    )
+                }
+            }
+        }
+    },
+    #uninitialized -> #unsealedCall,
+    #writableRw -> #unsealedCall,
+};
+
+/// Resolves an indirect call through a sealed `.zed_got` slot by `slot_index`.
+got_resolve_slot_by_index(table: GotTable, slot_index: int) -> GotCallTarget
+    | GotErr = match table.relro_state {
+    #lockedRo -> if slot_index < 0 || slot_index >= table.slots.len { #slotNotFound } else {
+        slot = table.slots[slot_index];
+        is_sealed = match slot.state { #sealed -> true, #bound -> false, #unbound -> false };
+        if !is_sealed || slot.target_addr <= 0 { #unsealedCall } else {
+            GotCallTarget(
+                slot_index:,
+                slot_vaddr: table.base_addr + slot_index * GOT_SLOT_BYTES,
+                target_addr: slot.target_addr,
+                abi_hash: slot.abi_hash,
+            )
+        }
+    },
+    #uninitialized -> #unsealedCall,
+    #writableRw -> #unsealedCall,
+};
+
+local check_prot_matches_state(table: GotTable) -> bool = match table.relro_state {
+    #uninitialized -> table.prot == PROT_NONE,
+    #writableRw -> table.prot == PROT_RW,
+    #lockedRo -> table.prot == PROT_R,
+};
+
+local check_locked_slots_sealed(slots: [GotSlot]) -> bool {
+    n = slots.len;
+    loop i {
+        initial .ok = true;
+        while i < n && ok;
+        s = slots[i];
+        sealed_ok = match s.state {
+            #sealed -> s.target_addr > 0 && s.slot_index == i,
+            #bound -> false,
+            #unbound -> false,
+        };
+        ok' = ok && sealed_ok;
+    }.ok
+}
+
+/// Checks all W^X, page-alignment, non-overlap, RELRO state, and sealed-slot invariants.
+got_check_wx_invariants(table: GotTable) -> bool | GotErr = if !got_is_valid_page_size(table.page_size) {
+    #invalidPageSize
+} else if !got_is_page_aligned(table.base_addr, table.page_size)
+    || !got_is_page_aligned(table.mapped_bytes, table.page_size) { #invalidBaseAddr } else if bitAnd(
+    table.prot,
+    PROT_X,
+)
+    != 0
+    || !got_is_wx_safe_prot(table.prot) { #wxViolation } else if table.text.prot != PROT_RX
+    || bitAnd(table.text.prot, PROT_W) != 0 { #wxViolation } else if !check_prot_matches_state(table) {
+    #invalidState
+} else {
+    text_mapped = got_round_up_page(table.text.size_bytes, table.page_size);
+    if ranges_overlap(table.base_addr, table.mapped_bytes, table.text.base_addr, text_mapped) {
+        #invalidTextRange
+    } else {
+        match table.relro_state {
+            #lockedRo -> if check_locked_slots_sealed(table.slots) { true } else { #unresolvedSlots },
+            #writableRw -> true,
+            #uninitialized -> true,
+        }
+    }
+};
+
+/// Returns the number of reserved `.zed_got` slots.
+got_slot_count(table: GotTable) -> int = table.slots.len;
+
+/// Returns the number of bound or sealed `.zed_got` slots.
+got_bound_count(table: GotTable) -> int {
+    n = table.slots.len;
+    loop i {
+        initial .cnt = 0;
+        while i < n;
+        inc = match table.slots[i].state { #bound -> 1, #sealed -> 1, #unbound -> 0 };
+        cnt' = cnt + inc;
+    }.cnt
+}
+
+/// Returns the number of sealed `.zed_got` slots.
+got_sealed_count(table: GotTable) -> int {
+    n = table.slots.len;
+    loop i {
+        initial .cnt = 0;
+        while i < n;
+        inc = match table.slots[i].state { #sealed -> 1, #bound -> 0, #unbound -> 0 };
+        cnt' = cnt + inc;
+    }.cnt
+}
+
+/// Maps each `GotErr` variant to a stable positive error code.
+got_err_code(err: GotErr) -> int = match err {
+    #invalidPageSize -> 1,
+    #invalidBaseAddr -> 2,
+    #invalidTextRange -> 3,
+    #duplicateSymbol -> 4,
+    #emptySymbolName -> 5,
+    #tableFull -> 6,
+    #slotNotFound -> 7,
+    #invalidTarget -> 8,
+    #abiMismatch -> 9,
+    #relroLocked -> 10,
+    #relroAlreadyLocked -> 11,
+    #unresolvedSlots -> 12,
+    #wxViolation -> 13,
+    #textPatchForbidden -> 14,
+    #unsealedCall -> 15,
+    #invalidState -> 16,
+};
