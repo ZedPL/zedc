@@ -1,0 +1,374 @@
+//! Post-schedule x86-64 SIB scaled-index addressing fusion (`[base + idx*8 + disp]`), redundant `mov` and
+//! `[rbp - k]` store-reload elimination, and dead flag/compare folding (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Skips `@cryptosafe` streams verbatim and fails closed on decode/encode.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import encode.{encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, inst_rr};
+import isa_tiers.{FEAT, isa_has_features};
+import mop_checks.{decode_with_pcs};
+import mop_lower.{mop_inst_liveness};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg, x64_mach_spill_dse};
+import x64_sib_peep_core.{sib_build_dec_meta, sib_fuse_pass, sib_solve_live};
+import x64_sib_peep_flags.{sib_peep_cfg_dce, sib_peep_fuse_flags};
+import x64_v4_pmu_opt_ext.{x64_mach_drop_fallthrough_jmps};
+
+local PK = { #max_passes -> 3 };
+
+/// Per-category rewrite counts produced by `x64_sib_peep_opt_stream`.
+struct SibPeepStats {
+    sib_fused: int,
+    mov_elim: int,
+    reload_elim: int,
+    flag_cmp_elim: int,
+    dce_elim: int,
+    insts_before: int,
+    insts_after: int,
+}
+
+/// Output of `x64_sib_peep_opt_stream` with optimized machine bytes, remapped relocs, and rewrite stats.
+struct SibPeepResult { code: [int], reloc_offs: [int], stats: SibPeepStats, changed: bool }
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_st(op: int) -> bool = op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_store]
+    || op == EXT_OP[#store_sib]
+    || op == EXT_OP[#movsd_store_sib]
+    || op == EXT_OP[#vmovsd_store_sib];
+
+local set_i(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+local empty_stats(n: int) -> SibPeepStats = SibPeepStats(
+    sib_fused: 0,
+    mov_elim: 0,
+    reload_elim: 0,
+    flag_cmp_elim: 0,
+    dce_elim: 0,
+    insts_before: n,
+    insts_after: n,
+);
+
+// --- 1. Pass B: Redundant `mov`, Same-Slot `[rbp - k]` Store-Reload, & Copy Prop ---
+
+local inv_cp32(cp: [int], ba: int, wm: int) -> [int] = loop r {
+    initial .a = cp;
+    while r < 16;
+    s = gi(a, ba + r, -1);
+    if bitAnd(wm, rb(r)) != 0 || s >= 0 && bitAnd(wm, rb(s)) != 0 {
+        a' = si(a, ba + r, -1);
+    };
+}.a;
+
+local clr_vns32(vns: [int], ba: int, m: int, nv: int) -> ([int], int) {
+    r = loop i {
+        initial .a = vns;
+        initial .c = nv;
+        while i < 16;
+        if bitAnd(m, rb(i)) != 0 {
+            (a', c') = (si(a, ba + i, c), c + 1);
+        };
+    };
+    (r.a, r.c)
+}
+
+local cg(cp: [int], r: int) -> int {
+    s = gi(cp, r, -1);
+    if s >= 0 then s else r
+}
+
+local prop_op(ci: X64Inst, cp: [int]) -> (X64Inst, bool) {
+    op = ci.op;
+    (d2, s2, i2, xs) = (cg(cp, ci.dst), cg(cp, ci.src), cg(cp, ci.src2), gi(cp, 16 + ci.src, -1));
+    if op == OP[#mov_rr]
+        || op == OP[#load_mem]
+        || op == OP[#lea_mem]
+        || op == OP[#movsd_load]
+        || op == OP[#cvtsi2sd]
+        || op == OP[#movq_xmm_gpr]
+        || op >= OP[#add_rr] && op <= OP[#xor_rr] && !(op == OP[#xor_rr] && ci.dst == ci.src) {
+        (ci with { src = s2 }, s2 != ci.src)
+    } else if op == OP[#load_sib]
+        || op == EXT_OP[#lea_sib]
+        || op == EXT_OP[#movsd_load_sib]
+        || op == EXT_OP[#vmovsd_load_sib] {
+        ni = if i2 == REG[#rsp] then ci.src2 else i2;
+        (ci with { src = s2, src2 = ni }, s2 != ci.src || ni != ci.src2)
+    } else if op == OP[#store_mem] || op == OP[#cmp_rr] || op == OP[#test_rr] {
+        (ci with { dst = d2, src = s2 }, d2 != ci.dst || s2 != ci.src)
+    } else if op == EXT_OP[#store_sib] {
+        ni = if i2 == REG[#rsp] then ci.src2 else i2;
+        (ci with { dst = d2, src = s2, src2 = ni }, d2 != ci.dst || s2 != ci.src || ni != ci.src2)
+    } else if op == OP[#cmp_ri] || op == OP[#movsd_store] {
+        (nx, xc) = if op == OP[#movsd_store] && xs >= 0 then (xs, true) else (ci.src, false);
+        (ci with { dst = d2, src = nx }, d2 != ci.dst || xc)
+    } else if op == EXT_OP[#movsd_store_sib] || op == EXT_OP[#vmovsd_store_sib] {
+        ni = if i2 == REG[#rsp] then ci.src2 else i2;
+        (nx, xc) = if xs >= 0 then (xs, true) else (ci.src, false);
+        (ci with { dst = d2, src = nx, src2 = ni }, d2 != ci.dst || ni != ci.src2 || xc)
+    } else if (op >= OP[#addsd] && op <= OP[#ucomisd] || op == OP[#movsd_rr]) && xs >= 0 {
+        (ci with { src = xs }, true)
+    } else { (ci, false) }
+}
+
+local vn_load_slot(ci: X64Inst, vns: [int], cp: [int], sm: Map(int, int), nv: int) -> (
+    X64Inst,
+    int,
+    [int],
+    [int],
+    Map(int, int),
+    int,
+) {
+    ix = if ci.op == OP[#movsd_load] then 1 else 0;
+    ba = ix * 16;
+    tok = sm[ci.disp] else #notFound -> @sentinel -1;
+    cp1 = inv_cp32(cp, ba, rb(ci.dst));
+    if tok >= 0 && bitAnd(tok, 1) == ix {
+        sv = tok div 2;
+        if gi(vns, ba + ci.dst, -2) == sv { (ci, -1, vns, cp, sm, nv) } else {
+            rr = loop r {
+                initial .h = -1;
+                while r < 16 && h < 0;
+                if (ba != 0 || !is_fp(r)) && gi(vns, ba + r, -1) == sv {
+                    h' = r;
+                };
+            }.h;
+            if rr >= 0 {
+                ni = inst_rr(if ix == 1 then OP[#movsd_rr] else OP[#mov_rr], ci.dst, rr);
+                cp2 = if ci.dst != rr then si(cp1, ba + ci.dst, rr) else cp1;
+                (ni, 1, si(vns, ba + ci.dst, sv), cp2, sm, nv)
+            } else { (ci, 0, si(vns, ba + ci.dst, sv), cp1, sm, nv) }
+        }
+    } else { (ci, 0, si(vns, ba + ci.dst, nv), cp1, sm.set(ci.disp, nv * 2 + ix), nv + 1) }
+}
+
+local vn_step_other(
+    ci: X64Inst,
+    is_r: bool,
+    mok: bool,
+    vns: [int],
+    cp: [int],
+    sm: Map(int, int),
+    nv: int,
+) -> ([int], [int], Map(int, int), int) {
+    op = ci.op;
+    (_, wg, _, wx, _, _, dk) = mop_inst_liveness(ci, is_r, false);
+    if dk == 4 { (for r in 0..<32 { nv + r }, fill_ints(32, -1), Map(), nv + 32) } else {
+        (v1, n1) = clr_vns32(vns, 0, wg, nv);
+        (v2, n2) = clr_vns32(v1, 16, wx, n1);
+        clr_m = !mok && (is_st(op) || op == OP[#call_rel32] || op == OP[#call_reg]);
+        sm1 = if clr_m { Map() } else if op == OP[#store_zero_mem] && ci.dst == REG[#rbp] && ci.disp < 0 {
+            sm.set(ci.disp, -1)
+        } else if op == EXT_OP[#movaps_store] && ci.dst == REG[#rbp] && ci.disp < 0 {
+            sm.set(ci.disp, -1).set(ci.disp + 8, -1)
+        } else { sm };
+        (v2, inv_cp32(inv_cp32(cp, 0, wg), 16, wx), sm1, n2)
+    }
+}
+
+local vn_step_mov(ci: X64Inst, vns: [int], cp: [int]) -> (bool, [int], [int]) {
+    ba = if ci.op == OP[#movsd_rr] then 16 else 0;
+    vs = gi(vns, ba + ci.src, -1);
+    if ci.dst == ci.src || gi(vns, ba + ci.dst, -2) == vs { (true, vns, cp) } else {
+        cp1 = inv_cp32(cp, ba, rb(ci.dst));
+        rt = if gi(cp1, ba + ci.src, -1) >= 0 then gi(cp1, ba + ci.src, -1) else ci.src;
+        cp2 = if ci.dst != rt then si(cp1, ba + ci.dst, rt) else cp1;
+        (false, si(vns, ba + ci.dst, vs), cp2)
+    }
+}
+
+local peep_mov_and_reload(cfg: MachCfg, ins: [X64Inst], keep: [int], hr: [int], mok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+    int,
+) {
+    res = loop b {
+        initial .ca = ins;
+        initial .kp = keep;
+        initial .nm = 0;
+        initial .nr = 0;
+        while b < cfg.nb;
+        bk = loop {
+            initial k = gi(cfg.b_st, b, 0);
+            initial .vns = for r in 0..<32 { r };
+            initial .cp = fill_ints(32, -1);
+            initial .sm: Map(int, int) = Map();
+            initial .nv = 32;
+            initial .a = ca;
+            initial .p = kp;
+            initial .cm = nm;
+            initial .cr = nr;
+            while k < gi(cfg.b_en, b, 0);
+            if gi(p, k, 0) != 0 {
+                is_r = gi(hr, k, 0) != 0;
+                (ci, pc) = if !is_r then prop_op(a[k], cp) else (a[k], false);
+                op = ci.op;
+                if !is_r && (op == OP[#mov_rr] && !is_fp(ci.dst) && !is_fp(ci.src) || op == OP[#movsd_rr]) {
+                    (drop, vn1, cp1) = vn_step_mov(ci, vns, cp);
+                    if drop {
+                        (p', cm') = (si(p, k, 0), cm + 1);
+                    } else {
+                        (a', vns', cp') = (if pc then set_i(a, k, ci) else a, vn1, cp1);
+                        if pc {
+                            cm' = cm + 1;
+                        };
+                    };
+                } else if !is_r
+                    && (op == OP[#store_mem] && !is_fp(ci.src) || op == OP[#movsd_store])
+                    && ci.dst == REG[#rbp]
+                    && ci.disp < 0
+                    && bitAnd(ci.disp, 7) == 0 {
+                    ix = if op == OP[#movsd_store] then 1 else 0;
+                    tok = gi(vns, ix * 16 + ci.src, -1) * 2 + ix;
+                    sm0 = if mok then sm else Map();
+                    if (sm[ci.disp] else #notFound -> @sentinel -2) == tok && tok >= 0 {
+                        (p', cr') = (si(p, k, 0), cr + 1);
+                    } else {
+                        (a', sm') = (if pc then set_i(a, k, ci) else a, sm0.set(ci.disp, tok));
+                    };
+                } else if !is_r
+                    && (op == OP[#load_mem] && !is_fp(ci.dst) || op == OP[#movsd_load])
+                    && ci.src == REG[#rbp]
+                    && ci.disp < 0
+                    && bitAnd(ci.disp, 7) == 0 {
+                    (ni, st, vn1, cp1, sm1, nv1) = vn_load_slot(ci, vns, cp, sm, nv);
+                    (vns', cp', sm', nv') = (vn1, cp1, sm1, nv1);
+                    if st < 0 {
+                        (p', cr') = (si(p, k, 0), cr + 1);
+                    } else if st > 0 {
+                        (a', cr') = (set_i(a, k, ni), cr + 1);
+                    };
+                } else {
+                    if pc {
+                        a' = set_i(a, k, ci);
+                    };
+                    (vns', cp', sm', nv') = vn_step_other(ci, is_r, mok, vns, cp, sm, nv);
+                };
+            };
+            k' = k + 1;
+        };
+        (ca', kp', nm', nr') = (bk.a, bk.p, bk.cm, bk.cr);
+    };
+    (res.ca, res.kp, res.nm, res.nr)
+}
+
+// --- 2. Public Entrypoint ---
+
+local run_sib_fixpoint(
+    cfg: MachCfg,
+    ins0: [X64Inst],
+    hr: [int],
+    bt: [int],
+    esc: bool,
+    hf: bool,
+    vex: bool,
+) -> ([X64Inst], [int], int, int, int, int, int) {
+    (n0, fok) = (ins0.len, !esc && hf);
+    st = loop pass {
+        initial .ins = ins0;
+        initial .kp = fill_ints(n0, 1);
+        initial .sf = 0;
+        initial .sm = 0;
+        initial .sr = 0;
+        initial .sc = 0;
+        initial .sd = 0;
+        initial .go = true;
+        while go && pass < PK[#max_passes];
+        (lo0, ok0) = sib_solve_live(cfg, ins, kp, hr, fok);
+        if !ok0 {
+            go' = false;
+        } else {
+            (i1, k1, c1) = sib_fuse_pass(cfg, ins, kp, hr, lo0, fok, vex);
+            (i2, k2, cm2, cr2) = peep_mov_and_reload(cfg, i1, k1, hr, fok);
+            (lo1, ok1) = if c1 + cm2 + cr2 > 0 then sib_solve_live(cfg, i2, k2, hr, fok) else (lo0, true);
+            (i3, k3, cf3) = if ok1 then sib_peep_fuse_flags(cfg, i2, k2, hr, lo1, fok) else (i2, k2, 0);
+            (lo2, ok2) = if ok1 && cf3 > 0 then sib_solve_live(cfg, i3, k3, hr, fok) else (lo1, ok1);
+            (k4, cm4, cf4, cd4) = if ok2 then sib_peep_cfg_dce(cfg, i3, k3, hr, lo2, fok) else (k3, 0, 0, 0);
+            (k5, c5) = x64_mach_spill_dse(cfg, i3, k4, hr, esc, hf);
+            (k6, c6) = x64_mach_drop_fallthrough_jmps(i3, k5, hr, bt);
+            (ins', kp') = (i3, k6);
+            (sf', sm', sr', sc', sd') = (
+                sf + c1,
+                sm + cm2 + cm4,
+                sr + cr2 + c5,
+                sc + cf3 + cf4,
+                sd + cd4 + c6,
+            );
+            go' = c1 + cm2 + cr2 + cf3 + cm4 + cf4 + cd4 + c5 + c6 > 0;
+        };
+    };
+    (st.ins, st.kp, st.sf, st.sm, st.sr, st.sc, st.sd)
+}
+
+/// Runs post-schedule SIB scaled-index fusion, redundant `mov` and `[rbp - k]` store-reload elimination, dead
+/// flag/compare folding, and CFG DCE/spill-DSE on machine-code stream [code]. Skips `@cryptosafe` functions
+/// verbatim (byte-for-byte unchanged, all stats `0`).
+x64_sib_peep_opt_stream(
+    code: [int],
+    reloc_offs: [int],
+    host_features: int,
+    cryptosafe: bool,
+    use_vex_sib: bool,
+) -> SibPeepResult = if cryptosafe || code.len == 0 {
+    SibPeepResult(code:, reloc_offs:, stats: empty_stats(0), changed: false)
+} else {
+    match decode_with_pcs(code) {
+        #decodeError -> SibPeepResult(code:, reloc_offs:, stats: empty_stats(0), changed: false),
+        ds -> {
+            m = sib_build_dec_meta(code, reloc_offs, ds);
+            n0 = ds.insts.len;
+            if !m.ok || n0 == 0 {
+                SibPeepResult(code:, reloc_offs:, stats: empty_stats(n0), changed: false)
+            } else {
+                cfg = x64_mach_build_cfg(ds.insts, m.hr, m.it, m.bt);
+                vex = use_vex_sib && isa_has_features(host_features, FEAT[#avx]);
+                (ins, kp, sf, sm, sr, sc, sd) = run_sib_fixpoint(cfg, ds.insts, m.hr, m.bt, m.esc, m.hf, vex);
+                kept = loop k {
+                    initial .c = 0;
+                    while k < n0;
+                    if gi(kp, k, 0) != 0 {
+                        c' = c + 1;
+                    };
+                }.c;
+                if sf + sm + sr + sc + sd == 0 {
+                    SibPeepResult(code:, reloc_offs:, stats: empty_stats(n0), changed: false)
+                } else {
+                    (buf, no, ok) = encode_stream_relaxed(code, ins, kp, ds.pcs, ds.next_pcs, m.hr, m.bt);
+                    if !ok {
+                        SibPeepResult(code:, reloc_offs:, stats: empty_stats(n0), changed: false)
+                    } else {
+                        nrel = for r in 0..<reloc_offs.len {
+                            fi = gi(m.ri, r, 0);
+                            gi(no, fi, 0) + (gi(reloc_offs, r, 0) - gi(ds.pcs, fi, 0))
+                        };
+                        SibPeepResult(
+                            code: buf,
+                            reloc_offs: nrel,
+                            stats: SibPeepStats(
+                                sib_fused: sf,
+                                mov_elim: sm,
+                                reload_elim: sr,
+                                flag_cmp_elim: sc,
+                                dce_elim: sd,
+                                insts_before: n0,
+                                insts_after: kept,
+                            ),
+                            changed: true,
+                        )
+                    }
+                }
+            }
+        },
+    }
+};

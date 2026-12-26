@@ -1,0 +1,470 @@
+//! CFG metadata, exact backward liveness, and scaled-index SIB fusion (`[base + idx*8 + disp]`) core for
+//! `x64_sib_peep_opt.zed` (`zed/backend/x64_full/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import inst.{OP, REG, X64Inst, inst_mem, mk_inst};
+import mop_checks.{DecodedStream};
+import mop_lower.{mop_inst_liveness, mop_step_live_bwd};
+import x64_pmu_opt_helpers.{MachCfg};
+
+local CK = { #all_r -> 65535, #max_it -> 64, #shl_scan -> 4, #lea_scan -> 6 };
+
+/// Decoded stream metadata, relocation indices, branch targets, and frame-escape summary.
+struct SibDecMeta {
+    ds: DecodedStream,
+    hr: [int],
+    ri: [int],
+    it: [int],
+    bt: [int],
+    esc: bool,
+    hf: bool,
+    ok: bool,
+}
+
+/// Block live-out bitmasks (`og`=GPR, `ox`=XMM, `of0`=RFLAGS) solved over a `MachCfg`.
+struct SibLiveOut { og: [int], ox: [int], of0: [int] }
+
+local struct SibTrk { cp: [int], ss: [int], sk: [int], bb: [int], bi: [int], bk: [int], bd: [int] }
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local is_st(op: int) -> bool = op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_store]
+    || op == EXT_OP[#store_sib]
+    || op == EXT_OP[#movsd_store_sib]
+    || op == EXT_OP[#vmovsd_store_sib];
+
+local set_i(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+// --- 1. Decode Metadata & Exact Full-CFG Backward Liveness ---
+
+/// Builds relocation masks, intra-function branch targets, and frame-escape flags for [ds].
+sib_build_dec_meta(code: [int], reloc_offs: [int], ds: DecodedStream) -> SibDecMeta {
+    n = ds.insts.len;
+    omap = loop k {
+        initial .m: Map(int, int) = Map();
+        while k < n;
+        m*.set(gi(ds.pcs, k, 0), k);
+    }.m.set(code.len, n);
+    rm = loop r {
+        initial .hr = fill_ints(n, 0);
+        initial .ri = fill_ints(reloc_offs.len, -1);
+        initial .ok = true;
+        while ok && r < reloc_offs.len;
+        ro = gi(reloc_offs, r, -1);
+        fi = loop {
+            initial .lo = 0;
+            initial .hi = n;
+            while lo < hi;
+            mid = lo + (hi - lo) div 2;
+            (lo', hi') = if gi(ds.next_pcs, mid, 0) <= ro then (mid + 1, hi) else (lo, mid);
+        }.lo;
+        (hr', ri', ok') = if fi < n && ro >= gi(ds.pcs, fi, 0) && ro < gi(ds.next_pcs, fi, 0) {
+            (si(hr, fi, 1), si(ri, r, fi), ok)
+        } else { (hr, ri, false) };
+    };
+    tg = loop k {
+        initial .it = fill_ints(n + 1, 0);
+        initial .bt = fill_ints(n, -1);
+        initial .esc = false;
+        initial .ok = rm.ok;
+        while ok && k < n;
+        (ci, nr) = (ds.insts[k], gi(rm.hr, k, 0) == 0);
+        (op, st) = (ci.op, is_st(ci.op));
+        sib = op == EXT_OP[#lea_sib]
+            || op == OP[#load_sib]
+            || op >= EXT_OP[#store_sib] && op <= EXT_OP[#vmovsd_store_sib];
+        if op == OP[#lea_mem] && is_fp(ci.src)
+            || sib && (is_fp(if st then ci.dst else ci.src) || is_fp(ci.src2))
+            || op == OP[#mov_rr] && is_fp(ci.src) && !is_fp(ci.dst)
+            || k >= 2 && ci.dst == REG[#rbp] && op != OP[#pop_r] && !st {
+            esc' = true;
+        };
+        if is_br(op) && nr {
+            t = omap[gi(ds.next_pcs, k, 0) + ci.disp] else #notFound -> @sentinel -1;
+            (it', bt', ok') = if t >= 0 then (si(it, t, 1), si(bt, k, t), ok) else (it, bt, false);
+        } else if !nr && op == OP[#jcc_rel32]
+            || nr
+                && (op == OP[#lea_rip]
+                    || op == EXT_OP[#load_rip]
+                    || op == OP[#movsd_rip]
+                    || op == OP[#call_rel32]) {
+            ok' = false;
+        };
+    };
+    hf = n >= 2
+        && ds.insts[0].op == OP[#push_r]
+        && ds.insts[0].src == REG[#rbp]
+        && ds.insts[1].op == OP[#mov_rr]
+        && ds.insts[1].dst == REG[#rbp]
+        && ds.insts[1].src == REG[#rsp];
+    SibDecMeta(ds:, hr: rm.hr, ri: rm.ri, it: tg.it, bt: tg.bt, esc: tg.esc, hf:, ok: tg.ok)
+}
+
+/// Solves exact backward GPR/XMM/RFLAGS liveness across all basic blocks of [cfg].
+sib_solve_live(cfg: MachCfg, ins: [X64Inst], keep: [int], hr: [int], fok: bool) -> (SibLiveOut, bool) {
+    nb = cfg.nb;
+    fp = loop it {
+        initial .ig = fill_ints(nb, 0);
+        initial .ix = fill_ints(nb, 0);
+        initial .if0 = fill_ints(nb, 0);
+        initial .og = fill_ints(nb, 0);
+        initial .ox = fill_ints(nb, 0);
+        initial .of0 = fill_ints(nb, 0);
+        initial .chg = true;
+        while chg && it < CK[#max_it];
+        st = loop j {
+            initial .aig = ig;
+            initial .aix = ix;
+            initial .aif = if0;
+            initial .aog = og;
+            initial .aox = ox;
+            initial .aof = of0;
+            initial .ch = false;
+            while j < nb;
+            b = nb - 1 - j;
+            (t0, t1) = (gi(cfg.s0, b, -1), gi(cfg.s1, b, -1));
+            lg0 = bitOr(if t0 >= 0 then gi(aig, t0, 0) else 0, if t1 >= 0 then gi(aig, t1, 0) else 0);
+            lx0 = bitOr(if t0 >= 0 then gi(aix, t0, 0) else 0, if t1 >= 0 then gi(aix, t1, 0) else 0);
+            lf0 = bitOr(if t0 >= 0 then gi(aif, t0, 0) else 0, if t1 >= 0 then gi(aif, t1, 0) else 0);
+            bk = loop {
+                initial k = gi(cfg.b_en, b, 0) - 1;
+                initial .lg = lg0;
+                initial .lx = lx0;
+                initial .lf = lf0;
+                initial .zx = 0;
+                while k >= gi(cfg.b_st, b, 0);
+                if gi(keep, k, 0) != 0 {
+                    (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, ins[k], gi(hr, k, 0) != 0, fok);
+                };
+                k' = k - 1;
+            };
+            if lg0 != gi(aog, b, 0)
+                || lx0 != gi(aox, b, 0)
+                || lf0 != gi(aof, b, 0)
+                || bk.lg != gi(aig, b, 0)
+                || bk.lx != gi(aix, b, 0)
+                || bk.lf != gi(aif, b, 0) {
+                (aog', aox', aof') = (si(aog, b, lg0), si(aox, b, lx0), si(aof, b, lf0));
+                (aig', aix', aif', ch') = (si(aig, b, bk.lg), si(aix, b, bk.lx), si(aif, b, bk.lf), true);
+            };
+        };
+        (ig', ix', if0', og', ox', of0', chg') = (st.aig, st.aix, st.aif, st.aog, st.aox, st.aof, st.ch);
+    };
+    (SibLiveOut(og: fp.og, ox: fp.ox, of0: fp.of0), !fp.chg)
+}
+
+/// Computes per-instruction GPR and RFLAGS live-out arrays `(ag, af)` for block [b].
+sib_blk_la(cfg: MachCfg, ins: [X64Inst], keep: [int], hr: [int], lo: SibLiveOut, b: int, fok: bool) -> (
+    [int],
+    [int],
+) {
+    (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+    ln = be - bs;
+    r = loop j {
+        initial .lg = gi(lo.og, b, 0);
+        initial .lx = gi(lo.ox, b, 0);
+        initial .lf = gi(lo.of0, b, 0);
+        initial .zx = 0;
+        initial .ag = fill_ints(ln, 0);
+        initial .af = fill_ints(ln, 0);
+        while j < ln;
+        ix = ln - 1 - j;
+        k = bs + ix;
+        (ag', af') = (si(ag, ix, lg), si(af, ix, lf));
+        if gi(keep, k, 0) != 0 {
+            (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, ins[k], gi(hr, k, 0) != 0, fok);
+        };
+    };
+    (r.ag, r.af)
+}
+
+// --- 2. Pass A: Scaled-Index (`shl`+`add`+`load/store` -> 1-Inst SIB) Fusion ---
+
+local trk_empty() -> SibTrk = SibTrk(
+    cp: fill_ints(16, -1),
+    ss: fill_ints(16, -1),
+    sk: fill_ints(16, 0),
+    bb: fill_ints(16, -1),
+    bi: fill_ints(16, -1),
+    bk: fill_ints(16, 0),
+    bd: fill_ints(16, 0),
+);
+
+local trk_kill(t: SibTrk, wm: int) -> SibTrk = if bitAnd(wm, CK[#all_r]) == 0 { t } else {
+    r = loop i {
+        initial .cp = t.cp;
+        initial .ss = t.ss;
+        initial .sk = t.sk;
+        initial .bb = t.bb;
+        initial .bi = t.bi;
+        while i < 16;
+        (w, c, s) = (bitAnd(wm, rb(i)) != 0, gi(cp, i, -1), gi(ss, i, -1));
+        (b, ix) = (gi(bb, i, -1), gi(bi, i, -1));
+        if w || c >= 0 && bitAnd(wm, rb(c)) != 0 {
+            cp' = si(cp, i, -1);
+        };
+        if w || s >= 0 && bitAnd(wm, rb(s)) != 0 {
+            (ss', sk') = (si(ss, i, -1), si(sk, i, 0));
+        };
+        if w || b >= 0 && bitAnd(wm, rb(b)) != 0 || ix >= 0 && bitAnd(wm, rb(ix)) != 0 {
+            (bb', bi') = (si(bb, i, -1), si(bi, i, -1));
+        };
+    };
+    t with { cp = r.cp, ss = r.ss, sk = r.sk, bb = r.bb, bi = r.bi }
+};
+
+local mk_sib_mem(op: int, c1: X64Inst, base: int, idx: int, sc: int, disp: int, vex: bool) -> (
+    X64Inst,
+    bool,
+) {
+    if idx == REG[#rsp] || !fits_i32(disp) { (c1, false) } else if op == OP[#load_mem] {
+        (mk_inst(OP[#load_sib], c1.dst, base, idx, sc, 0, disp, 0), true)
+    } else if op == OP[#store_mem] {
+        (mk_inst(EXT_OP[#store_sib], base, c1.src, idx, sc, 0, disp, 0), true)
+    } else if op == OP[#movsd_load] {
+        op2 = if vex then EXT_OP[#vmovsd_load_sib] else EXT_OP[#movsd_load_sib];
+        (mk_inst(op2, c1.dst, base, idx, sc, 0, disp, 0), true)
+    } else if op == OP[#movsd_store] {
+        op2 = if vex then EXT_OP[#vmovsd_store_sib] else EXT_OP[#movsd_store_sib];
+        (mk_inst(op2, base, c1.src, idx, sc, 0, disp, 0), true)
+    } else { (c1, false) }
+}
+
+local find_lea_use(ca: [X64Inst], kp: [int], hr: [int], k0: int, en: int, tmp: int, km: int) -> int = loop {
+    initial k = k0 + 1;
+    initial .s = 0;
+    initial .h = -1;
+    initial .stop = false;
+    while k < en && s < CK[#lea_scan] && h < 0 && !stop;
+    if gi(kp, k, 0) != 0 {
+        s' = s + 1;
+        (ci, is_r) = (ca[k], gi(hr, k, 0) != 0);
+        (rg, wg, _, _, _, _, dk) = mop_inst_liveness(ci, is_r, false);
+        im = !is_r
+            && ((ci.op == OP[#load_mem] || ci.op == OP[#movsd_load]) && ci.src == tmp
+                || (ci.op == OP[#store_mem] && ci.src != tmp || ci.op == OP[#movsd_store]) && ci.dst == tmp);
+        if im {
+            h' = k;
+        } else if dk == 4 || bitAnd(wg, bitOr(km, rb(tmp))) != 0 || bitAnd(rg, rb(tmp)) != 0 {
+            stop' = true;
+        };
+    };
+    k' = k + 1;
+}.h;
+
+local find_shl_add(
+    ca: [X64Inst],
+    kp: [int],
+    hr: [int],
+    ag: [int],
+    af: [int],
+    bs: int,
+    k0: int,
+    en: int,
+    r: int,
+) -> int = loop {
+    initial k = k0 + 1;
+    initial .s = 0;
+    initial .h = -1;
+    initial .stop = false;
+    while k < en && s < CK[#shl_scan] && h < 0 && !stop;
+    if gi(kp, k, 0) != 0 {
+        s' = s + 1;
+        (ci, is_r) = (ca[k], gi(hr, k, 0) != 0);
+        (rg, wg, _, _, rf, _, dk) = mop_inst_liveness(ci, is_r, false);
+        dok = ci.dst == r || ci.src == r && bitAnd(gi(ag, k - bs, CK[#all_r]), rb(r)) == 0;
+        if !is_r && ci.op == OP[#add_rr] && ci.dst != ci.src && dok && gi(af, k - bs, 1) == 0 {
+            h' = k;
+        } else if dk == 4 || rf != 0 || bitAnd(bitOr(rg, wg), rb(r)) != 0 {
+            stop' = true;
+        };
+    };
+    k' = k + 1;
+}.h;
+
+local trk_step(t: SibTrk, ci: X64Inst, hr: bool) -> SibTrk {
+    (_, wg, _, _, _, _, dk) = mop_inst_liveness(ci, hr, false);
+    if dk == 4 || hr { trk_empty() } else {
+        t1 = trk_kill(t, wg);
+        op = ci.op;
+        if op == OP[#mov_rr] && ci.dst != ci.src {
+            rt = if gi(t.cp, ci.src, -1) >= 0 then gi(t.cp, ci.src, -1) else ci.src;
+            (s0, b0, i0) = (gi(t.ss, ci.src, -1), gi(t.bb, ci.src, -1), gi(t.bi, ci.src, -1));
+            ok_b = b0 >= 0 && b0 != ci.dst && i0 != ci.dst;
+            t1 with {
+                cp = if rt != ci.dst then si(t1.cp, ci.dst, rt) else t1.cp,
+                ss = if s0 >= 0 && s0 != ci.dst then si(t1.ss, ci.dst, s0) else t1.ss,
+                sk = if s0 >= 0 && s0 != ci.dst then si(t1.sk, ci.dst, gi(t.sk, ci.src, 0)) else t1.sk,
+                bb = if ok_b then si(t1.bb, ci.dst, b0) else t1.bb,
+                bi = if ok_b then si(t1.bi, ci.dst, i0) else t1.bi,
+                bk = if ok_b then si(t1.bk, ci.dst, gi(t.bk, ci.src, 0)) else t1.bk,
+                bd = if ok_b then si(t1.bd, ci.dst, gi(t.bd, ci.src, 0)) else t1.bd,
+            }
+        } else if op == OP[#shl_ri] && ci.imm >= 1 && ci.imm <= 3 {
+            o = gi(t.cp, ci.dst, -1);
+            if o >= 0 && o != ci.dst {
+                t1 with { ss = si(t1.ss, ci.dst, o), sk = si(t1.sk, ci.dst, ci.imm) }
+            } else { t1 }
+        } else if op == EXT_OP[#lea_sib] && ci.dst != ci.src && ci.dst != ci.src2 && ci.src2 != REG[#rsp] {
+            t1 with {
+                bb = si(t1.bb, ci.dst, ci.src),
+                bi = si(t1.bi, ci.dst, ci.src2),
+                bk = si(t1.bk, ci.dst, ci.scale),
+                bd = si(t1.bd, ci.dst, ci.disp),
+            }
+        } else if op == OP[#lea_mem] && ci.dst != ci.src {
+            t1 with {
+                bb = si(t1.bb, ci.dst, ci.src),
+                bi = si(t1.bi, ci.dst, -1),
+                bk = si(t1.bk, ci.dst, 0),
+                bd = si(t1.bd, ci.dst, ci.disp),
+            }
+        } else { t1 }
+    }
+}
+
+local fuse_lea_mem_step(
+    a: [X64Inst],
+    p: [int],
+    hr: [int],
+    ag: [int],
+    t: SibTrk,
+    bs: int,
+    be: int,
+    k: int,
+    vex: bool,
+) -> ([X64Inst], [int], SibTrk, int) {
+    (ci, is_r) = (a[k], gi(hr, k, 0) != 0);
+    op = ci.op;
+    if !is_r
+        && (op == OP[#load_mem] || op == OP[#movsd_load] || op == OP[#store_mem] || op == OP[#movsd_store]) {
+        ptr = if op == OP[#load_mem] || op == OP[#movsd_load] then ci.src else ci.dst;
+        (b0, i0, k0, d0) = (gi(t.bb, ptr, -1), gi(t.bi, ptr, -1), gi(t.bk, ptr, 0), gi(t.bd, ptr, 0));
+        if b0 >= 0 && i0 >= 0 && i0 != REG[#rsp] && fits_i32(d0 + ci.disp) {
+            (ni, ok) = mk_sib_mem(op, ci, b0, i0, k0, d0 + ci.disp, vex);
+            if ok { (set_i(a, k, ni), p, trk_step(t, ni, false), 1) } else {
+                (a, p, trk_step(t, ci, false), 0)
+            }
+        } else { (a, p, trk_step(t, ci, false), 0) }
+    } else if !is_r && (op == EXT_OP[#lea_sib] && ci.src2 != REG[#rsp] || op == OP[#lea_mem]) {
+        km = bitOr(rb(ci.src), if op == EXT_OP[#lea_sib] then rb(ci.src2) else 0);
+        uk = find_lea_use(a, p, hr, k, be, ci.dst, km);
+        dead = uk >= 0
+            && (a[uk].op == OP[#load_mem] && a[uk].dst == ci.dst
+                || bitAnd(gi(ag, uk - bs, CK[#all_r]), rb(ci.dst)) == 0);
+        if dead && fits_i32(ci.disp + a[uk].disp) {
+            c1 = a[uk];
+            sd = ci.disp + c1.disp;
+            (ni, ok) = if op == EXT_OP[#lea_sib] {
+                mk_sib_mem(c1.op, c1, ci.src, ci.src2, ci.scale, sd, vex)
+            } else {
+                is_ld = c1.op == OP[#load_mem] || c1.op == OP[#movsd_load];
+                (
+                    if is_ld then inst_mem(c1.op, c1.dst, ci.src, sd) else inst_mem(
+                        c1.op,
+                        ci.src,
+                        c1.src,
+                        sd,
+                    ),
+                    true,
+                )
+            };
+            if ok { (set_i(a, uk, ni), si(p, k, 0), t, 1) } else { (a, p, trk_step(t, ci, false), 0) }
+        } else { (a, p, trk_step(t, ci, false), 0) }
+    } else { (a, p, trk_step(t, ci, is_r), 0) }
+}
+
+local fuse_sib_step(
+    a: [X64Inst],
+    p: [int],
+    hr: [int],
+    ag: [int],
+    af: [int],
+    t: SibTrk,
+    bs: int,
+    be: int,
+    k: int,
+    vex: bool,
+) -> ([X64Inst], [int], SibTrk, int) {
+    (ci, is_r) = (a[k], gi(hr, k, 0) != 0);
+    op = ci.op;
+    if !is_r && op == OP[#add_rr] && gi(af, k - bs, 1) == 0 && ci.dst != ci.src {
+        (sd, ss) = (gi(t.ss, ci.dst, -1), gi(t.ss, ci.src, -1));
+        if ss >= 0 && ss != REG[#rsp] {
+            bsr = if gi(t.cp, ci.dst, -1) >= 0 then gi(t.cp, ci.dst, -1) else ci.dst;
+            ni = mk_inst(EXT_OP[#lea_sib], ci.dst, bsr, ss, gi(t.sk, ci.src, 0), 0, 0, 0);
+            (set_i(a, k, ni), p, trk_step(t, ni, false), 1)
+        } else if sd >= 0 && sd != REG[#rsp] {
+            bsr = if gi(t.cp, ci.src, -1) >= 0 then gi(t.cp, ci.src, -1) else ci.src;
+            ni = mk_inst(EXT_OP[#lea_sib], ci.dst, bsr, sd, gi(t.sk, ci.dst, 0), 0, 0, 0);
+            (set_i(a, k, ni), p, trk_step(t, ni, false), 1)
+        } else { (a, p, trk_step(t, ci, false), 0) }
+    } else if !is_r
+        && op == OP[#shl_ri]
+        && ci.imm >= 1
+        && ci.imm <= 3
+        && ci.dst != REG[#rsp]
+        && gi(t.cp, ci.dst, -1) < 0 {
+        ak = find_shl_add(a, p, hr, ag, af, bs, k, be, ci.dst);
+        if ak >= 0 {
+            c1 = a[ak];
+            bsr = if c1.dst == ci.dst then c1.src else c1.dst;
+            ni = mk_inst(EXT_OP[#lea_sib], c1.dst, bsr, ci.dst, ci.imm, 0, 0, 0);
+            (set_i(a, ak, ni), si(p, k, 0), t, 1)
+        } else { (a, p, trk_step(t, ci, false), 0) }
+    } else if !is_r
+        && op == EXT_OP[#lea_sib]
+        && ci.scale == 0
+        && (gi(t.ss, ci.src2, -1) >= 0 || gi(t.ss, ci.src, -1) >= 0) {
+        (s2, s1) = (gi(t.ss, ci.src2, -1), gi(t.ss, ci.src, -1));
+        ni = if s2 >= 0 && s2 != REG[#rsp] { ci with { src2 = s2, scale = gi(t.sk, ci.src2, 0) } } else if s1
+            >= 0
+            && s1 != REG[#rsp] { ci with { src = ci.src2, src2 = s1, scale = gi(t.sk, ci.src, 0) } } else {
+            ci
+        };
+        (set_i(a, k, ni), p, trk_step(t, ni, false), if ni.scale > 0 then 1 else 0)
+    } else { fuse_lea_mem_step(a, p, hr, ag, t, bs, be, k, vex) }
+}
+
+/// Fuses `shl`+`add`/`lea_sib`+`load/store`/`movsd` sequences into 1-instruction x86-64 SIB memory ops.
+sib_fuse_pass(cfg: MachCfg, ins: [X64Inst], keep: [int], hr: [int], lo: SibLiveOut, fok: bool, vex: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    res = loop b {
+        initial .ca = ins;
+        initial .kp = keep;
+        initial .nf = 0;
+        while b < cfg.nb;
+        (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        (ag, af) = sib_blk_la(cfg, ca, kp, hr, lo, b, fok);
+        bk = loop {
+            initial k = bs;
+            initial .a = ca;
+            initial .p = kp;
+            initial .t = trk_empty();
+            initial .c = nf;
+            while k < be;
+            if gi(p, k, 0) != 0 {
+                (a', p', t', dc) = fuse_sib_step(a, p, hr, ag, af, t, bs, be, k, vex);
+                c' = c + dc;
+            };
+            k' = k + 1;
+        };
+        (ca', kp', nf') = (bk.a, bk.p, bk.c);
+    };
+    (res.ca, res.kp, res.nf)
+}
