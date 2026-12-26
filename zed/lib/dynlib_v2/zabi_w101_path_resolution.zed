@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) W101 cross-platform backend search-path resolver and fail-closed verifier.
+//!
+//! Resolves ordered backend search directories across `$ZED_LIB_DIR`, executable-relative
+//! `../lib/zed/backends/` and `../lib64/zed/backends/`, and platform system fallbacks such as
+//! `/usr/lib64/zed/backends/`, while enforcing trailing-slash normalization and the strict anti-`bin/lib`
+//! invariant.
+
+PortCaps = [];
+
+/// Wire ABI version for W101 backend search-path resolution.
+W101_PATH_RESOLVER_ABI_VERSION = 1;
+
+/// Maximum accepted byte length for any path or environment-variable input.
+MAX_PATH_BYTES = 4096;
+
+/// Maximum accepted byte length for a backend library stem.
+MAX_BACKEND_NAME_BYTES = 128;
+
+/// Maximum number of deduplicated search directories in a single plan.
+MAX_SEARCH_ENTRIES = 16;
+
+local B_SPACE = 32;
+
+local B_DOT = 46;
+
+local B_SLASH = 47;
+
+local B_COLON = 58;
+
+local B_SEMI = 59;
+
+local B_UPPER_A = 65;
+
+local B_UPPER_Z = 90;
+
+local B_BSLASH = 92;
+
+local B_LOWER_A = 97;
+
+local B_LOWER_Z = 122;
+
+local B_DEL = 127;
+
+local CASE_DELTA = 32;
+
+local MIN_DRIVE_ROOT_LEN = 3;
+
+local BIN_LEN = 3;
+
+local BIN_LIB_INNER_LEN = 7;
+
+/// Host operating system layout governing path separators, `lib64` precedence, and dylib extensions.
+type TargetOs = #linuxFhs | #linuxLib64 | #macos | #windows | #bsd;
+
+/// Provenance tag for each resolved backend search directory in priority order.
+type SearchOrigin = #zedLibDirEnv
+    | #exeRelativeLib64
+    | #exeRelativeLib
+    | #sysUsrLib64
+    | #sysUsrLib
+    | #sysUsrLocalLib;
+
+/// Fail-closed validation, normalization, and post-plan verification error atoms.
+type PathResolveErr = #errEmptyInput
+    | #errControlByte
+    | #errPathTooLong
+    | #errPathTraversal
+    | #errInvalidBackendName
+    | #errBinLibForbidden
+    | #errRelativeExePath
+    | #errDuplicateSearchEntry
+    | #errMissingTrailingSlash
+    | #errNoMatchingBackend;
+
+/// Input specification for cross-platform backend search-path resolution.
+struct PathResolveRequest {
+    os: TargetOs,
+    exe_path: Utf8String,
+    zed_lib_dir: Utf8String,
+    include_system_fallbacks: bool,
+    prefer_lib64: bool,
+}
+
+/// A canonicalized backend search directory paired with its origin.
+struct SearchEntry { dir: Utf8String, origin: SearchOrigin }
+
+/// Verified, ordered, and deduplicated backend search plan.
+struct SearchPlan { os: TargetOs, abi_version: int, ext: Utf8String, entries: [SearchEntry] }
+
+/// A fully qualified backend library candidate path derived from a verified plan.
+struct BackendCandidate { full_path: Utf8String, dir: Utf8String, filename: Utf8String, origin: SearchOrigin }
+
+local sslice(s: Utf8String, lo: int, hi: int) -> Utf8String = if lo < 0 || hi <= lo || hi > s.byte_len {
+    ""
+} else { str_from_bytes(s.bytes().slice(lo, hi)) else #badEncoding -> @sentinel "" };
+
+local is_sep(b: int) -> bool = b == B_SLASH || b == B_BSLASH;
+
+local to_lower_byte(b: int) -> int = if b >= B_UPPER_A && b <= B_UPPER_Z { b + CASE_DELTA } else { b };
+
+local is_drive_root(s: Utf8String) -> bool = s.byte_len >= MIN_DRIVE_ROOT_LEN
+    && (s.byte_at(0) >= B_UPPER_A && s.byte_at(0) <= B_UPPER_Z
+        || s.byte_at(0) >= B_LOWER_A && s.byte_at(0) <= B_LOWER_Z)
+    && s.byte_at(1) == B_COLON
+    && is_sep(s.byte_at(2));
+
+local ascii_eq_ci(a: Utf8String, b: Utf8String) -> bool = if a.byte_len != b.byte_len { false } else {
+    loop i {
+        initial .eq = true;
+        while i < a.byte_len && eq;
+        if to_lower_byte(a.byte_at(i)) != to_lower_byte(b.byte_at(i)) {
+            eq' = false;
+        }
+    }.eq
+};
+
+/// Returns the canonical shared-library extension for [os].
+os_dylib_ext(os: TargetOs) -> Utf8String = match os { #macos -> ".dylib", #windows -> ".dll", _ -> ".so" };
+
+/// Rejects overlong strings and NUL or ASCII control bytes (`< 0x20` or `0x7F`).
+validate_path_bytes(s: Utf8String) -> bool | PathResolveErr = if s.byte_len > MAX_PATH_BYTES {
+    #errPathTooLong
+} else {
+    bad = loop i {
+        initial .hit = false;
+        while i < s.byte_len && !hit;
+        b = s.byte_at(i);
+        if b < B_SPACE || b == B_DEL {
+            hit' = true;
+        }
+    }.hit;
+    if bad { #errControlByte } else { true }
+};
+
+/// Returns `true` iff [s] contains a `..` traversal segment bounded by separators or string boundaries.
+has_dotdot_segment(s: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i + 1 < s.byte_len && !hit;
+    if s.byte_at(i) == B_DOT
+        && s.byte_at(i + 1) == B_DOT
+        && (i == 0 || is_sep(s.byte_at(i - 1)))
+        && (i + 2 == s.byte_len || is_sep(s.byte_at(i + 2))) {
+        hit' = true;
+    }
+}.hit;
+
+/// Returns `true` iff [path] violates the strict anti-`bin/lib` invariant (case-insensitive, either slash).
+has_bin_lib_violation(path: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i + BIN_LIB_INNER_LEN <= path.byte_len && !hit;
+    end_pos = i + BIN_LIB_INNER_LEN;
+    if (i == 0 || is_sep(path.byte_at(i - 1)))
+        && is_sep(path.byte_at(i + BIN_LEN))
+        && (end_pos == path.byte_len || is_sep(path.byte_at(end_pos)))
+        && ascii_eq_ci(sslice(path, i, i + BIN_LEN), "bin")
+        && ascii_eq_ci(sslice(path, i + BIN_LEN + 1, end_pos), "lib") {
+        hit' = true;
+    }
+}.hit;
+
+/// Validates a backend library stem (e.g. `libzed_be_x64`), failing closed on separators, spaces, or `..`.
+validate_backend_name(name: Utf8String) -> bool | PathResolveErr = if name.byte_len == 0
+    || name.byte_len > MAX_BACKEND_NAME_BYTES { #errInvalidBackendName } else {
+    match validate_path_bytes(name) {
+        (e is PathResolveErr) -> e,
+        _ -> if name.byte_at(0) == B_DOT || has_dotdot_segment(name) { #errInvalidBackendName } else {
+            bad = loop i {
+                initial .hit = false;
+                while i < name.byte_len && !hit;
+                b = name.byte_at(i);
+                if is_sep(b) || b == B_COLON || b == B_SEMI || b == B_SPACE {
+                    hit' = true;
+                }
+            }.hit;
+            if bad { #errInvalidBackendName } else { true }
+        },
+    }
+};
+
+/// Returns `true` iff [path] is an absolute path for POSIX (`use_bslash = false`) or Windows (`true`).
+is_absolute_path(path: Utf8String, use_bslash: bool) -> bool = path.byte_len > 0
+    && if use_bslash {
+        is_drive_root(path)
+            || path.byte_len >= 2 && path.byte_at(0) == B_BSLASH && path.byte_at(1) == B_BSLASH
+    } else { path.byte_at(0) == B_SLASH };
+
+/// Strips repeated trailing `/` or `\` separators while preserving POSIX `/` and Windows `X:\` roots.
+strip_trailing_slashes(path: Utf8String) -> Utf8String = if path.byte_len == 0 { "" } else {
+    min_len = if is_drive_root(path) { MIN_DRIVE_ROOT_LEN } else if path.byte_len >= 2
+        && path.byte_at(0) == B_BSLASH
+        && path.byte_at(1) == B_BSLASH { 2 } else if is_sep(path.byte_at(0)) { 1 } else { 0 };
+    end_idx = loop i {
+        initial .hi = path.byte_len;
+        while hi > min_len && is_sep(path.byte_at(hi - 1));
+        hi' = hi - 1;
+    }.hi;
+    sslice(path, 0, end_idx)
+};
+
+/// Normalizes separators to `/` or `\` and collapses repeated separators while preserving Windows UNC `\\`.
+normalize_separators(path: Utf8String, use_bslash: bool) -> Utf8String {
+    sep_str = if use_bslash { "\\" } else { "/" };
+    keep_unc = use_bslash
+        && (path.byte_len >= 2 && path.byte_at(0) == B_BSLASH && path.byte_at(1) == B_BSLASH);
+    loop i {
+        initial .idx = if keep_unc { 2 } else { 0 };
+        initial .out = if keep_unc { "\\\\" } else { "" };
+        initial .prev_sep = false;
+        while idx < path.byte_len;
+        if is_sep(path.byte_at(idx)) {
+            if !prev_sep {
+                out' = out ++ sep_str;
+                prev_sep' = true;
+            }
+        } else {
+            out' = out ++ sslice(path, idx, idx + 1);
+            prev_sep' = false;
+        };
+        idx' = idx + 1;
+    }.out
+}
+
+/// Normalizes separators and ensures exactly one canonical trailing slash (`/` or `\`).
+ensure_trailing_slash(path: Utf8String, use_bslash: bool) -> Utf8String {
+    trimmed = strip_trailing_slashes(normalize_separators(path, use_bslash));
+    sep_str = if use_bslash { "\\" } else { "/" };
+    if trimmed.byte_len == 0 || is_sep(trimmed.byte_at(trimmed.byte_len - 1)) { trimmed } else {
+        trimmed ++ sep_str
+    }
+}
+
+/// Returns the parent directory of [path] after trimming trailing separators, preserving filesystem roots.
+dirname_of(path: Utf8String) -> Utf8String {
+    trimmed = strip_trailing_slashes(path);
+    n = trimmed.byte_len;
+    if n == 0 || n == 1 && is_sep(trimmed.byte_at(0)) || n == MIN_DRIVE_ROOT_LEN && is_drive_root(trimmed) {
+        trimmed
+    } else {
+        last_sep = loop i {
+            initial .pos = -1;
+            while i < n;
+            if is_sep(trimmed.byte_at(i)) {
+                pos' = i;
+            }
+        }.pos;
+        if last_sep < 0 { "" } else if last_sep == 0 { sslice(trimmed, 0, 1) } else if last_sep == 2
+            && is_drive_root(trimmed) { sslice(trimmed, 0, MIN_DRIVE_ROOT_LEN) } else {
+            sslice(trimmed, 0, last_sep)
+        }
+    }
+}
+
+/// Strips repeated trailing slashes and a final `/bin` or `\bin` segment (case-insensitive).
+strip_trailing_bin_segment(dir: Utf8String) -> Utf8String {
+    trimmed = strip_trailing_slashes(dir);
+    n = trimmed.byte_len;
+    if n < BIN_LEN { trimmed } else if n == BIN_LEN && ascii_eq_ci(trimmed, "bin") { "." } else if n > BIN_LEN
+        && is_sep(trimmed.byte_at(n - BIN_LEN - 1))
+        && ascii_eq_ci(sslice(trimmed, n - BIN_LEN, n), "bin") {
+        sep_pos = n - BIN_LEN - 1;
+        if sep_pos == 0 { sslice(trimmed, 0, 1) } else if sep_pos == 2 && is_drive_root(trimmed) {
+            sslice(trimmed, 0, MIN_DRIVE_ROOT_LEN)
+        } else { sslice(trimmed, 0, sep_pos) }
+    } else { trimmed }
+}
+
+/// Resolves executable-relative `../lib/zed/backends/` (or `../lib64/zed/backends/`) from [exe_path],
+/// enforcing absolute path input, trailing-slash normalization, and the strict anti-`bin/lib` invariant.
+resolve_relative_backend_dir(exe_path: Utf8String, use_lib64: bool, use_bslash: bool) -> Utf8String
+    | PathResolveErr = if exe_path.byte_len == 0 { #errEmptyInput } else {
+    match validate_path_bytes(exe_path) {
+        (e is PathResolveErr) -> e,
+        _ -> if has_dotdot_segment(exe_path) { #errPathTraversal } else {
+            norm_exe = normalize_separators(exe_path, use_bslash);
+            if !is_absolute_path(norm_exe, use_bslash) { #errRelativeExePath } else {
+                base = ensure_trailing_slash(strip_trailing_bin_segment(dirname_of(norm_exe)), use_bslash);
+                suffix = if use_bslash { "lib\\zed\\backends\\" } else if use_lib64 {
+                    "lib64/zed/backends/"
+                } else { "lib/zed/backends/" };
+                out = base ++ suffix;
+                if has_bin_lib_violation(out) { #errBinLibForbidden } else { out }
+            }
+        },
+    }
+};
+
+local push_unique_entry(entries: [SearchEntry], entry: SearchEntry) -> [SearchEntry] {
+    dup = loop i {
+        initial .hit = false;
+        while i < entries.len && !hit;
+        if entries[i].dir == entry.dir {
+            hit' = true;
+        }
+    }.hit;
+    if dup || entries.len >= MAX_SEARCH_ENTRIES { entries } else { entries.push(entry) }
+}
+
+/// Parses and normalizes `$ZED_LIB_DIR` (`:`-delimited on POSIX, `;`-delimited on Windows), failing closed on
+/// control bytes, `..` traversal, or `bin/lib` violations.
+parse_zed_lib_dir_env(raw_env: Utf8String, use_bslash: bool) -> [Utf8String]
+    | PathResolveErr = match validate_path_bytes(raw_env) {
+    (e is PathResolveErr) -> e,
+    _ -> {
+        delim = if use_bslash { B_SEMI } else { B_COLON };
+        n = raw_env.byte_len;
+        st = loop i {
+            initial .start = 0;
+            initial .out: [Utf8String] = [];
+            initial .err_code = 0;
+            while i <= n && err_code == 0;
+            at_end = i == n;
+            if at_end || raw_env.byte_at(i) == delim {
+                if i > start {
+                    seg = sslice(raw_env, start, i);
+                    if has_dotdot_segment(seg) {
+                        err_code' = 1;
+                    } else {
+                        norm = ensure_trailing_slash(seg, use_bslash);
+                        if has_bin_lib_violation(norm) {
+                            err_code' = 2;
+                        } else if norm.byte_len > 0 {
+                            out' = out.push(norm);
+                        }
+                    }
+                };
+                start' = i + 1;
+            }
+        };
+        if st.err_code == 1 { #errPathTraversal } else if st.err_code == 2 { #errBinLibForbidden } else {
+            st.out
+        }
+    },
+};
+
+local has_valid_trailing_slash(dir: Utf8String, use_bslash: bool) -> bool {
+    n = dir.byte_len;
+    want_sep = if use_bslash { B_BSLASH } else { B_SLASH };
+    n > 0
+        && dir.byte_at(n - 1) == want_sep
+        && (n == 1 && !use_bslash
+            || n == 2
+                && use_bslash
+                && (dir.byte_len >= 2 && dir.byte_at(0) == B_BSLASH && dir.byte_at(1) == B_BSLASH)
+            || n == MIN_DRIVE_ROOT_LEN && use_bslash && is_drive_root(dir)
+            || n > 1 && !is_sep(dir.byte_at(n - 2)))
+}
+
+/// Fail-closed post-plan verifier auditing every entry for safe bytes, no `..`, no `bin/lib`, single
+/// canonical trailing slash, and zero duplicate directories.
+verify_search_plan(plan: SearchPlan) -> bool | PathResolveErr = if plan.entries.len == 0
+    || plan.entries.len > MAX_SEARCH_ENTRIES { #errEmptyInput } else {
+    use_bs = plan.os == #windows;
+    code = loop i {
+        initial .c = 0;
+        while i < plan.entries.len && c == 0;
+        d = plan.entries[i].dir;
+        match validate_path_bytes(d) {
+            #errPathTooLong -> {
+                c' = 1;
+            },
+            #errControlByte -> {
+                c' = 2;
+            },
+            _ -> if has_dotdot_segment(d) {
+                c' = 3;
+            } else if has_bin_lib_violation(d) {
+                c' = 4;
+            } else if !has_valid_trailing_slash(d, use_bs) {
+                c' = 5;
+            } else if loop j {
+                initial .hit = false;
+                while j < i && !hit;
+                if plan.entries[j].dir == d {
+                    hit' = true;
+                }
+            }.hit {
+                c' = 6;
+            },
+        }
+    }.c;
+    if code == 1 { #errPathTooLong } else if code == 2 { #errControlByte } else if code == 3 {
+        #errPathTraversal
+    } else if code == 4 { #errBinLibForbidden } else if code == 5 { #errMissingTrailingSlash } else if code
+        == 6 { #errDuplicateSearchEntry } else { true }
+};
+
+local append_system_fallbacks(req: PathResolveRequest, base: [SearchEntry]) -> [SearchEntry] {
+    if !req.include_system_fallbacks || req.os == #windows { base } else {
+        e64 = SearchEntry(dir: "/usr/lib64/zed/backends/", origin: #sysUsrLib64);
+        eu = SearchEntry(dir: "/usr/lib/zed/backends/", origin: #sysUsrLib);
+        el = SearchEntry(dir: "/usr/local/lib/zed/backends/", origin: #sysUsrLocalLib);
+        if req.os == #linuxLib64 || req.os == #linuxFhs && req.prefer_lib64 {
+            push_unique_entry(push_unique_entry(push_unique_entry(base, e64), eu), el)
+        } else if req.os == #linuxFhs { push_unique_entry(push_unique_entry(base, eu), el) } else {
+            push_unique_entry(push_unique_entry(base, el), eu)
+        }
+    }
+}
+
+local append_exe_entries(req: PathResolveRequest, base: [SearchEntry]) -> [SearchEntry]
+    | PathResolveErr = if req.exe_path.byte_len == 0 { base } else {
+    use_bs = req.os == #windows;
+    step1 = if !use_bs && (req.os == #linuxLib64 || req.prefer_lib64) {
+        match resolve_relative_backend_dir(req.exe_path, true, false) {
+            (e is PathResolveErr) -> e,
+            (d64 is Utf8String) -> push_unique_entry(base, SearchEntry(dir: d64, origin: #exeRelativeLib64)),
+        }
+    } else { base };
+    match step1 {
+        (e is PathResolveErr) -> e,
+        (acc is [SearchEntry]) -> match resolve_relative_backend_dir(req.exe_path, false, use_bs) {
+            (e is PathResolveErr) -> e,
+            (d is Utf8String) -> push_unique_entry(acc, SearchEntry(dir: d, origin: #exeRelativeLib)),
+        },
+    }
+};
+
+/// Builds and verifies the ordered backend search plan (`$ZED_LIB_DIR` -> exe-relative -> system fallbacks).
+build_backend_search_plan(req: PathResolveRequest) -> SearchPlan
+    | PathResolveErr = match parse_zed_lib_dir_env(req.zed_lib_dir, req.os == #windows) {
+    (e is PathResolveErr) -> e,
+    (env_dirs is [Utf8String]) -> {
+        after_env = loop i {
+            initial .acc: [SearchEntry] = [];
+            while i < env_dirs.len;
+            acc' = push_unique_entry(acc, SearchEntry(dir: env_dirs[i], origin: #zedLibDirEnv));
+        }.acc;
+        match append_exe_entries(req, after_env) {
+            (e is PathResolveErr) -> e,
+            (after_exe is [SearchEntry]) -> {
+                plan = SearchPlan(
+                    os: req.os,
+                    abi_version: W101_PATH_RESOLVER_ABI_VERSION,
+                    ext: os_dylib_ext(req.os),
+                    entries: append_system_fallbacks(req, after_exe),
+                );
+                match verify_search_plan(plan) { (e is PathResolveErr) -> e, _ -> plan }
+            },
+        }
+    },
+};
+
+/// Expands a verified [plan] into full candidate paths for [backend_name], re-verifying [plan] fail-closed.
+expand_backend_candidates(plan: SearchPlan, backend_name: Utf8String) -> [BackendCandidate]
+    | PathResolveErr = match validate_backend_name(backend_name) {
+    (e is PathResolveErr) -> e,
+    _ -> match verify_search_plan(plan) {
+        (e is PathResolveErr) -> e,
+        _ -> {
+            fname = backend_name ++ plan.ext;
+            loop i {
+                initial .out: [BackendCandidate] = [];
+                while i < plan.entries.len;
+                ent = plan.entries[i];
+                out' = out.push(
+                    BackendCandidate(
+                        full_path: ent.dir ++ fname,
+                        dir: ent.dir,
+                        filename: fname,
+                        origin: ent.origin,
+                    ),
+                );
+            }.out
+        },
+    },
+};
+
+/// Selects the highest-priority candidate whose `full_path` is in [existing], failing closed if none match or
+/// if any candidate violates path safety.
+select_first_present_backend(cands: [BackendCandidate], existing: [Utf8String]) -> BackendCandidate
+    | PathResolveErr {
+    st = loop i {
+        initial .found = -1;
+        initial .bad = 0;
+        while i < cands.len && found < 0 && bad == 0;
+        fp = cands[i].full_path;
+        if has_dotdot_segment(fp) {
+            bad' = 1;
+        } else if has_bin_lib_violation(fp) {
+            bad' = 2;
+        } else if loop j {
+            initial .ok = false;
+            while j < existing.len && !ok;
+            if existing[j] == fp {
+                ok' = true;
+            }
+        }.ok {
+            found' = i;
+        }
+    };
+    if st.bad == 1 { #errPathTraversal } else if st.bad == 2 { #errBinLibForbidden } else if st.found < 0 {
+        #errNoMatchingBackend
+    } else { cands[st.found] }
+}
