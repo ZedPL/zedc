@@ -1,0 +1,287 @@
+//! Strict zero-leak Red-Then-Green (RTG) audit regression suite for CLAUDE_AUDIT `E4` (GPU targets lower
+//! actual user ZIR program & post-emit verify CUDA), `G2` (`tts_emit_ptx_gemm` loads A/B & stores exact C),
+//! and `G11` (all 3 kernel verifiers wired post-emit on SPIR-V, PTX, and CUDA emitters) (`PortCaps = []`).
+
+PortCaps = [];
+
+import cuda_emit.{
+    CuKernelSpec,
+    cu_emit_core_module,
+    cu_emit_quant_fp8_mxfp8,
+    cu_emit_quant_i4_gemm,
+    cu_emit_tiled_gemm,
+    cu_emit_tiled_gemm_opt,
+    cu_emit_tiled_gemm_regblock4x4,
+    cu_emit_warp_reduce,
+    cu_verify_emitted_cuda,
+};
+import cuda_ozaki_emit.{CuOzakiSpec, cu_oz_emit_crt_gemm_f64, cu_oz_verify_emitted_cuda};
+import gpu_ptx_interp.{ptx_exec_compute};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import ptx_cuda_verify.{kv_verify_cuda_uniformity, kv_verify_ptx_text};
+import span.types.{span_synthetic};
+import tensor_tile_swizzle.{
+    TtsSwizzleSpec,
+    TtsTileLayout,
+    tts_emit_ptx_gemm,
+    tts_emit_ptx_gemm_ieee,
+    tts_make_cute_layout,
+    tts_optimize_swizzle,
+};
+import x64_full.bytes_util.{fill_ints, gi};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{TIER_BASELINE_MASK};
+import zedc_full.gpu_emit_dispatch.{emit_gpu_artifact, gpu_verify_emitted_cuda_artifact};
+import zedc_full.target_types.{target_emit_options_default};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_finish,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.ir_ops.{ConstVal, PrimOp};
+import zir.rc_model.{module_rc_plan_empty};
+import zir_to_ptx_lower.{zir_lower_to_ptx};
+import zir_to_spirv_lower.{zir_lower_to_spirv_words};
+
+local SPV_MAGIC_NUM = 119734787;
+
+local SPV_VER_16 = 67072;
+
+/// Returns `true` when [hay] contains substring [needle].
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+    (hb, nb) = (hay.bytes(), needle.bytes());
+    if nb.len == 0 { true } else if hb.len < nb.len { false } else {
+        lim = hb.len - nb.len;
+        loop i {
+            initial .hit = false;
+            while i <= lim && !hit;
+            hit' = loop k {
+                initial .m = true;
+                while k < nb.len && m;
+                m' = hb[i + k] == nb[k];
+            }.m;
+        }.hit
+    }
+}
+
+/// Returns `true` when float vectors [a] and [b] match within `1e-4`.
+local vecs_eq(a: [f64], b: [f64]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        d = a[i] - b[i];
+        ad = if d < 0.0 then 0.0 - d else d;
+        ok' = ad < 0.0001;
+    }.ok
+};
+
+/// Builds a 2-constant + 1-binary-prim ZIR module returning `a <op> b`.
+local mk_bin_zir(a: int, b: int, op: PrimOp) -> (ZirModule, StringInterner) {
+    (it1, s_main) = interner_intern(interner_new(), "main");
+    (b1, fid, body, _) = match builder_begin_function(
+        builder_new(),
+        { raw: s_main.raw },
+        [],
+        true,
+        span_synthetic(),
+    ) {
+        #err(_) -> @sentinel ((builder_new(), 0, 0, [])),
+        ok -> ok,
+    };
+    (b2, c1) = match builder_emit_const(b1, body, #int(a), edge_fact_typed(#int), span_synthetic()) {
+        #err(_) -> (b1, 0),
+        (nb, _, vid) -> (nb, vid),
+    };
+    (b3, c2) = match builder_emit_const(b2, body, #int(b), edge_fact_typed(#int), span_synthetic()) {
+        #err(_) -> (b2, 0),
+        (nb, _, vid) -> (nb, vid),
+    };
+    (b4, v_res) = match builder_emit_prim(b3, body, op, [c1, c2], edge_fact_typed(#int), span_synthetic()) {
+        #err(_) -> (b3, 0),
+        (nb, _, vid) -> (nb, vid),
+    };
+    b5 = match builder_set_region_results(b4, body, [v_res]) { #err(_) -> @sentinel b4, nb -> nb };
+    (builder_finish(builder_set_entry(b5, fid)), it1)
+}
+
+/// E4: `emit_gpu_artifact` lowers distinct user ZIR programs into distinct CUDA & SPIR-V kernels, fails
+/// closed on unsupported ops, and runs `kv_verify_cuda_uniformity` post-emit on CUDA artifacts.
+local test_e4_gpu_dispatch_lowers_user_program() -> bool {
+    (z1, it1) = mk_bin_zir(10, 32, #add);
+    (z2, it2) = mk_bin_zir(7, 13, #mul);
+    (z_bad, it_bad) = mk_bin_zir(5, 9, #bitXor);
+    opts = target_emit_options_default("main");
+    rc = module_rc_plan_empty();
+    {
+        cu_ok = match (
+            emit_gpu_artifact(z1, rc, 0, #gpuCuda, opts),
+            emit_gpu_artifact(z2, rc, 0, #gpuCuda, opts),
+            emit_gpu_artifact(z_bad, rc, 0, #gpuCuda, opts),
+        ) {
+            (#ok(a1), #ok(a2), #err(#lowerFailed(_))) -> a1.text != a2.text
+                && a1.text.byte_len > 0
+                && a2.text.byte_len > 0
+                && has_sub(a1.text, "z_add")
+                && has_sub(a2.text, "z_mul")
+                && kv_verify_cuda_uniformity(a1.text) is int
+                && kv_verify_cuda_uniformity(a2.text) is int,
+            _ -> false,
+        };
+        spv_ok = match (
+            emit_gpu_artifact(z1, rc, 0, #gpuSpirv, opts),
+            emit_gpu_artifact(z2, rc, 0, #gpuSpirv, opts),
+            emit_gpu_artifact(z_bad, rc, 0, #gpuSpirv, opts),
+        ) {
+            (#ok(s1), #ok(s2), #err(#lowerFailed(_))) -> s1.text != s2.text
+                && has_sub(s1.text, "z_add")
+                && has_sub(s2.text, "z_mul"),
+            _ -> false,
+        };
+        div_cu = "void k() {\n if (threadIdx.x < 16) { __syncthreads(); }\n}\n";
+        uni_cu = "void k() {\n __syncthreads();\n}\n";
+        gate_ok = gpu_verify_emitted_cuda_artifact(div_cu) is #err(#verifyFailed(_))
+            && gpu_verify_emitted_cuda_artifact(uni_cu) is #ok;
+        cu_ok && spv_ok && gate_ok
+    }
+}
+
+/// G2: `tts_emit_ptx_gemm` loads A/B via `ld.param`/`ld.global`, synchronizes via `bar.sync`, indexes shared
+/// tiles by loop counter `%r0`, stores C via `st.global`, and computes exact matmul.
+local test_g2_tts_ptx_gemm_loads_and_stores() -> bool = match tts_make_cute_layout(16, 16, 4, 32) {
+    (lay is TtsTileLayout) -> match tts_optimize_swizzle(lay, 1) {
+        (sp is TtsSwizzleSpec) -> match (tts_emit_ptx_gemm(lay, sp), tts_emit_ptx_gemm_ieee(lay, sp, false)) {
+            ((ptx is Utf8String), (ieee is Utf8String)) -> {
+                (m, n, k_d) = (16, 16, 32);
+                a1 = for i in 0..<m * k_d { f64((i * 3 + 1) mod 5 + 1) };
+                b1 = for i in 0..<k_d * n { f64((i * 7 + 2) mod 5 + 1) };
+                ref1 = for idx in 0..<m * n {
+                    (r, c) = (idx div n, idx mod n);
+                    loop k {
+                        initial .s = 0.0;
+                        while k < k_d;
+                        s' = s + a1[r * k_d + k] * b1[k * n + c];
+                    }.s
+                };
+                a2 = for i in 0..<m * k_d { f64((i * 5 + 2) mod 7 + 1) };
+                ref2 = for idx in 0..<m * n {
+                    (r, c) = (idx div n, idx mod n);
+                    loop k {
+                        initial .s = 0.0;
+                        while k < k_d;
+                        s' = s + a2[r * k_d + k] * b1[k * n + c];
+                    }.s
+                };
+                ex1 = match ptx_exec_compute(ptx, 1, 1, 16, 16, a1, b1, [m, n, k_d], 3, m * n) {
+                    (out is [f64]) -> vecs_eq(out, ref1) && !vecs_eq(out, ref2),
+                    _ -> false,
+                };
+                ex2 = match ptx_exec_compute(ptx, 1, 1, 16, 16, a2, b1, [m, n, k_d], 3, m * n) {
+                    (out is [f64]) -> vecs_eq(out, ref2),
+                    _ -> false,
+                };
+                ex1
+                    && ex2
+                    && has_sub(ptx, "ld.param.u64")
+                    && has_sub(ptx, "ld.global.f32")
+                    && has_sub(ptx, "st.shared.f32")
+                    && has_sub(ptx, "bar.sync 0;")
+                    && has_sub(ptx, "LOOP_K:")
+                    && has_sub(ptx, "st.global.f32")
+                    && has_sub(ptx, "fma.rn.f32")
+                    && !has_sub(ieee, "fma.rn.f32")
+                    && has_sub(ieee, "mul.f32")
+                    && match kv_verify_ptx_text(ptx) { 2 -> true, _ -> false }
+            },
+            _ -> false,
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Builds a simple 1-block Low-ZIR `IrFunc` (`out[i] = x + 7`) for PTX and SPIR-V emitter checks.
+local mk_simple_ir_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [4],
+    ops: [IR[#param], IR[#const_i64], IR[#add], IR[#ret]],
+    types: fill_ints(4, TY[#i64]),
+    a0: [0, 0, 0, 2],
+    a1: [0, 0, 1, 0],
+    a2: fill_ints(4, 0),
+    imm: [0, 7, 0, 0],
+    secret: fill_ints(4, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// G11: All 3 kernel verifiers (`kv_verify_cuda_uniformity`, `kv_verify_ptx_text`, `kv_verify_spirv_words`)
+/// run post-emit on CUDA, PTX, and SPIR-V emitters and reject bad kernels.
+local test_g11_all_three_verifiers_wired() -> bool {
+    sp = CuKernelSpec(
+        tile_m: 16,
+        tile_n: 16,
+        tile_k: 16,
+        pad_a: 1,
+        pad_b: 1,
+        block_reduce_threads: 128,
+        enable_nan_origin: true,
+    );
+    cu_emit_ok = cu_emit_tiled_gemm(sp) is Utf8String
+        && cu_emit_tiled_gemm_regblock4x4(sp) is Utf8String
+        && cu_emit_tiled_gemm_opt(sp, true) is Utf8String
+        && cu_emit_tiled_gemm_opt(sp, false) is Utf8String
+        && cu_emit_quant_i4_gemm(sp) is Utf8String
+        && cu_emit_quant_fp8_mxfp8(sp) is Utf8String
+        && cu_emit_warp_reduce(sp) is Utf8String
+        && cu_emit_core_module(sp) is Utf8String;
+    oz_sp = CuOzakiSpec(
+        tile_m: 16,
+        tile_n: 16,
+        tile_k: 16,
+        pad_a: 1,
+        pad_b: 1,
+        cert_verified: true,
+        moduli: [251, 241, 239, 233],
+        garner_invs: [1, 217, 10, 209],
+    );
+    oz_ok = cu_oz_emit_crt_gemm_f64(oz_sp) is Utf8String;
+    div_cu = "void k() {\n if (threadIdx.x < 16) { __syncthreads(); }\n}\n";
+    uni_cu = "void k() {\n __syncthreads();\n}\n";
+    cu_gate_ok = match cu_verify_emitted_cuda(div_cu) { #postEmitVerifyFailed -> true, _ -> false }
+        && match cu_verify_emitted_cuda(uni_cu) { (s is Utf8String) -> s == uni_cu, _ -> false }
+        && match cu_oz_verify_emitted_cuda(div_cu) { #postEmitVerifyFailed -> true, _ -> false }
+        && match cu_oz_verify_emitted_cuda(uni_cu) { (s is Utf8String) -> s == uni_cu, _ -> false };
+    fn = mk_simple_ir_fn();
+    ptx_ok = match zir_lower_to_ptx(fn) {
+        (s is Utf8String) -> match kv_verify_ptx_text(s) { 0 -> true, _ -> false },
+        _ -> false,
+    };
+    spv_ok = match zir_lower_to_spirv_words(fn) {
+        (ws is [int]) -> gi(ws, 0, 0) == SPV_MAGIC_NUM
+            && gi(ws, 1, 0) == SPV_VER_16
+            && kv_verify_spirv_words(ws) is KvSpirvAudit,
+        _ -> false,
+    };
+    neg_ok = match kv_verify_spirv_words([1, 2, 3]) { #invalidSpirvHeader -> true, _ -> false }
+        && match kv_verify_ptx_text(".version 6.5\n.target sm_70\n") { #invalidPtxTarget -> true, _ -> false }
+        && match kv_verify_cuda_uniformity(div_cu) { #divergentBarrier -> true, _ -> false };
+    cu_emit_ok && oz_ok && cu_gate_ok && ptx_ok && spv_ok && neg_ok
+}
+
+main() -> int {
+    r1 = if test_e4_gpu_dispatch_lowers_user_program() then 0 else 1;
+    r2 = if test_g2_tts_ptx_gemm_loads_and_stores() then 0 else 2;
+    r3 = if test_g11_all_three_verifiers_wired() then 0 else 4;
+    r1 + r2 + r3
+}
