@@ -1,0 +1,422 @@
+//! Deduplicated `.rodata` `f64` constant pool plan (`ADRP` + `LDR dN, [xTmp, #:lo12:sym]`) and real AArch64
+//! NEON 128-bit `2x f64` (`LDR qN`, `FMUL.2D`, `FADD.2D`, `STR qN`) non-contracting IEEE-754 loop
+//! vectorization (`-ffp-contract=off`, NO `FMLA` unless `@approx`, exact left-to-right reduction parity,
+//! exact `n % 2` scalar tail, static & runtime aliasing store fallback, `@cryptosafe` skipped verbatim)
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import arm64_magic_divmod64.{u64_wrap};
+import arm64_neon_f64_loop_vec_aux.{
+    neon_f64_count_v2d,
+    neon_f64_emit_axpy_scale_loop,
+    neon_f64_emit_map_loop,
+    neon_f64_emit_reduce_loop,
+};
+import arm64_neon_f64x2.{NeonV2dInst, V2D_OP, dec_v2d_word, v2d_stream_has_fma, verify_v2d_non_contracting};
+import arm64_opt_neon_vec_helpers.{find_neon_loop_bounds, has_secret_taint, scan_neon_loop_body};
+import decode.{decode_word};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import encode_ext.{ok_r, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP};
+import isa_tiers.{cond_cc, fill_i, gi, push_u64, set_i, tier_has_features};
+import lower_step.{sym_rodata};
+import neon_fma.{NEON_FMA_MASK};
+import obj_emit_common.{OBJ_RELOC_EXT};
+
+local F64_BYTES = 8;
+
+local MAX_SIM_STEPS = 4096;
+
+local PAGE_BYTES = 4096;
+
+/// Supported 2-wide NEON `f64x2` (`v.2d`) loop vectorization kernels.
+type NeonF64VecKind = #dotF64 | #sumF64 | #axpyF64 | #mapAddF64 | #mapMulF64 | #scaleF64;
+
+/// Fail-closed error and rejection reasons for `.rodata` `f64` pool and NEON `2x f64` loop vectorization.
+type NeonF64VecErr = #invalidReg
+    | #invalidOffset
+    | #cryptosafeSkipped
+    | #unsupportedFeature
+    | #aliasingStoreFallback
+    | #strictFpContractForbidden
+    | #noVectorizableLoop;
+
+/// Deduplicated 8-byte-aligned `.rodata` pool of non-zero IEEE-754 `f64` bit patterns.
+struct Arm64F64ConstPool {
+    unique_bits: [int],
+    rodata_bytes: [int],
+    bit_to_off: Map(int, int),
+    const_uses: int,
+    dedup_saved: int,
+}
+
+/// Per-function deduplicated `.rodata` `f64` constant pool plan (`inst_slot_off[i] == -1` if not pooled).
+struct Arm64F64PoolPlan { pool: Arm64F64ConstPool, inst_slot_off: [int], skipped_cryptosafe: bool }
+
+/// Emitted `ADRP` + `LDR dN, [xTmp, #:lo12:sym]` (or 1-insn `FMOV dN, XZR` for `+0.0`) load sequence.
+struct Arm64F64PoolLoadEmit {
+    words: [int],
+    bytes: [int],
+    reloc_offs: [int],
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    reloc_addends: [int],
+    uses_zero_fmov: bool,
+}
+
+/// Verified Low-ZIR 2-wide NEON `f64` loop vectorization plan.
+struct NeonF64LoopPlan { kind: NeonF64VecKind, hdr: int, latch: int, allow_approx: bool, host_feats: int }
+
+/// Emitted & verified AArch64 NEON `2x f64` main loop + `n % 2` scalar tail + runtime alias guard.
+struct NeonF64VecResult {
+    kind: NeonF64VecKind,
+    words: [int],
+    bytes: [int],
+    allow_approx: bool,
+    has_fma: bool,
+    has_alias_guard: bool,
+    vec_body_idx: int,
+    scalar_loop_idx: int,
+    ldr_q_count: int,
+    fmul_2d_count: int,
+    fadd_2d_count: int,
+}
+
+/// Result of architectural IEEE-754 `f64` execution over emitted AArch64 NEON + scalar-tail words.
+struct NeonF64SimResult { ok: bool, ret_d0: f64, mem: [f64], vec_iters: int, scalar_iters: int, steps: int }
+
+// --- 1. Deduplicated `.rodata` `f64` Constant Pool (`ADRP` + `LDR dN, [xTmp, #:lo12:sym]`) ---
+
+/// Creates an empty deduplicated `.rodata` `f64` constant pool.
+arm64_f64_pool_new() -> Arm64F64ConstPool = Arm64F64ConstPool(
+    unique_bits: [],
+    rodata_bytes: [],
+    bit_to_off: Map(),
+    const_uses: 0,
+    dedup_saved: 0,
+);
+
+/// Interns IEEE-754 `f64` 64-bit pattern [bits64] into [pool] (`+0.0` -> `-1`; `-0.0` & non-zero -> 8B slot).
+arm64_f64_pool_intern(pool: Arm64F64ConstPool, bits64: int) -> (Arm64F64ConstPool, int) {
+    u = u64_wrap(bits64);
+    if u == 0 { (pool, -1) } else {
+        match pool.bit_to_off.get(u) {
+            #notFound -> {
+                off = pool.rodata_bytes.len;
+                np = pool with {
+                    unique_bits = pool.unique_bits.push(u),
+                    rodata_bytes = push_u64(pool.rodata_bytes, u),
+                    bit_to_off = pool.bit_to_off.set(u, off),
+                    const_uses = pool.const_uses + 1,
+                };
+                (np, off)
+            },
+            off -> (pool with { const_uses = pool.const_uses + 1, dedup_saved = pool.dedup_saved + 1 }, off),
+        }
+    }
+}
+
+/// Scans [fn] for `IR_OP[#const_f64]` instructions and builds a deduplicated `.rodata` pool plan, skipping
+/// `@cryptosafe` and `#secret`-tainted functions verbatim.
+arm64_plan_f64_const_pool(fn: IrFunc) -> Arm64F64PoolPlan = if fn.cryptosafe || has_secret_taint(fn) {
+    Arm64F64PoolPlan(
+        pool: arm64_f64_pool_new(),
+        inst_slot_off: fill_i(fn.ops.len, -1),
+        skipped_cryptosafe: true,
+    )
+} else {
+    st = loop i {
+        initial .pool = arm64_f64_pool_new();
+        initial .offs = fill_i(fn.ops.len, -1);
+        while i < fn.ops.len;
+        if gi(fn.ops, i, -1) == IR_OP[#const_f64] {
+            (p2, off) = arm64_f64_pool_intern(pool, gi(fn.imm, i, 0));
+            (pool', offs') = (p2, set_i(offs, i, off));
+        };
+    };
+    Arm64F64PoolPlan(pool: st.pool, inst_slot_off: st.offs, skipped_cryptosafe: false)
+};
+
+local mk_pool_emit(ws: [int], rk: [int], rs: [int], ra: [int], zf: bool) -> Arm64F64PoolLoadEmit {
+    Arm64F64PoolLoadEmit(
+        words: ws,
+        bytes: words_to_bytes(ws),
+        reloc_offs: if zf then [] else [0, A64_ENC[#insn_bytes]],
+        reloc_kinds: rk,
+        reloc_syms: rs,
+        reloc_addends: ra,
+        uses_zero_fmov: zf,
+    )
+}
+
+/// Emits `ADRP x_tmp, sym` (`PAGE21`) + `LDR d_reg, [x_tmp, #:lo12:sym]` (`LDST64_ABS_LO12_NC`), or single
+/// `FMOV d_reg, XZR` when `byte_off == -1` (`+0.0`). Pass `rodata_base < 0` for relocatable `.o` mode.
+arm64_emit_f64_pool_load(
+    d_reg: int,
+    x_tmp: int,
+    byte_off: int,
+    site_pc: int,
+    rodata_base: int,
+) -> Arm64F64PoolLoadEmit | NeonF64VecErr {
+    if !ok_r(d_reg) || !ok_r30(x_tmp) { #invalidReg } else if byte_off == -1 {
+        mk_pool_emit(
+            [encode_inst(mk_inst(A64_OP[#fmov_dx], d_reg, A64_REG[#zr], 0, 0, 0, 0, 0))],
+            [],
+            [],
+            [],
+            true,
+        )
+    } else if byte_off < 0
+        || byte_off mod F64_BYTES != 0
+        || rodata_base >= 0 && (rodata_base mod F64_BYTES != 0 || site_pc < 0) { #invalidOffset } else {
+        (pg, lo12) = if rodata_base < 0 { (0, 0) } else {
+            t = rodata_base + byte_off;
+            (t div PAGE_BYTES - site_pc div PAGE_BYTES, t mod PAGE_BYTES)
+        };
+        w0 = encode_inst(mk_inst(A64_OP[#adrp], x_tmp, 0, 0, 0, pg, 0, 0));
+        w1 = encode_inst(mk_inst(A64_OP[#ldr_d_uoff], d_reg, x_tmp, 0, 0, lo12, 0, 0));
+        if w0 < 0 || w1 < 0 { #invalidOffset } else {
+            mk_pool_emit(
+                [w0, w1],
+                [OBJ_RELOC_EXT[#page21], OBJ_RELOC_EXT[#pageoff12l]],
+                [sym_rodata(), sym_rodata()],
+                [byte_off, byte_off],
+                false,
+            )
+        }
+    }
+}
+
+// --- 2. Low-ZIR Stride-1 Loop & Static Aliasing Store Analyzer ---
+
+local scan_fmadd_and_root_alias(fn: IrFunc, hdr: int, latch: int) -> (int, bool) {
+    st = loop i {
+        initial .fma = 0;
+        initial .r_al = false;
+        initial .st_r = -1;
+        while i < fn.ops.len;
+        (op, b, a) = (gi(fn.ops, i, -1), gi(fn.blk, i, -1), gi(fn.a0, i, -1));
+        if b >= hdr && b <= latch {
+            rt = if a >= 0 && gi(fn.ops, a, -1) == IR_OP[#add] then gi(fn.a0, a, -1) else a;
+            if op == IR_OP[#fmadd] {
+                fma' = fma + 1;
+            } else if op == IR_OP[#store_off] {
+                st_r' = rt;
+            } else if (op == IR_OP[#load_off] || op == IR_OP[#load_idx]) && st_r >= 0 {
+                r_al' = r_al || rt == st_r;
+            };
+        };
+    };
+    (st.fma, st.r_al)
+}
+
+/// Analyzes [fn] for non-contracting 2-wide NEON `f64` loop vectorization, failing closed on `@cryptosafe`,
+/// `#secret` taint, missing `FP+NEON`, unauthorized `FMADD`, or static aliasing store hazards.
+analyze_arm64_neon_f64_loop(fn: IrFunc, allow_approx: bool) -> NeonF64LoopPlan | NeonF64VecErr {
+    if fn.cryptosafe || has_secret_taint(fn) { #cryptosafeSkipped } else if !tier_has_features(
+        fn.host_feats,
+        NEON_FMA_MASK,
+    ) { #unsupportedFeature } else if fn.num_blocks < 2 || fn.ops.len < 4 { #noVectorizableLoop } else {
+        (hdr, latch) = find_neon_loop_bounds(fn);
+        if hdr < 0 { #noVectorizableLoop } else {
+            sc = scan_neon_loop_body(fn, hdr, latch);
+            (fma_c, root_al) = scan_fmadd_and_root_alias(fn, hdr, latch);
+            if fma_c > 0 && !allow_approx { #strictFpContractForbidden } else if sc.alias_haz
+                || root_al
+                || sc.stores > 1 { #aliasingStoreFallback } else if sc.disqual
+                || sc.non_unit
+                || !sc.has_unit_stride { #noVectorizableLoop } else {
+                (l, s, fa, fm, iv) = (sc.loads, sc.stores, sc.fadd, sc.fmul, sc.inv_fp);
+                kind: NeonF64VecKind | NeonF64VecErr = if s == 0
+                    && l == 2
+                    && (fm == 1 && fa == 1 || fma_c == 1) { #dotF64 } else if s == 0
+                    && l == 1
+                    && fa == 1
+                    && fm == 0
+                    && fma_c == 0 { #sumF64 } else if s == 1
+                    && l == 2
+                    && iv >= 1
+                    && (fm == 1 && fa == 1 || fma_c == 1) { #axpyF64 } else if s == 1
+                    && l == 2
+                    && fa == 1
+                    && fm == 0
+                    && fma_c == 0 { #mapAddF64 } else if s == 1
+                    && l == 2
+                    && fm == 1
+                    && fa == 0
+                    && fma_c == 0 { #mapMulF64 } else if s == 1 && l == 1 && fm == 1 && iv >= 1 && fa == 0 {
+                    #scaleF64
+                } else { #noVectorizableLoop };
+                match kind {
+                    (e is NeonF64VecErr) -> e,
+                    k -> NeonF64LoopPlan(kind: k, hdr:, latch:, allow_approx:, host_feats: fn.host_feats),
+                }
+            }
+        }
+    }
+}
+
+// --- 3. Real AArch64 NEON 128-Bit `2x f64` Emitter (Strict `-ffp-contract=off` + Alias Guard) ---
+
+/// Emits and self-verifies a 2-wide NEON `f64` loop kernel with exact `n % 2` scalar tail and runtime alias
+/// guard (NO `FMLA`/`FMADD` unless [allow_approx], `@cryptosafe` skipped fail-closed).
+arm64_emit_neon_f64_loop(
+    kind: NeonF64VecKind,
+    allow_approx: bool,
+    host_feats: int,
+    cryptosafe: bool,
+) -> NeonF64VecResult | NeonF64VecErr {
+    if cryptosafe { #cryptosafeSkipped } else if !tier_has_features(host_feats, NEON_FMA_MASK) {
+        #unsupportedFeature
+    } else {
+        (ws, vi, si) = if kind == #dotF64 || kind == #sumF64 {
+            neon_f64_emit_reduce_loop(kind == #dotF64, allow_approx)
+        } else if kind == #axpyF64 || kind == #scaleF64 {
+            neon_f64_emit_axpy_scale_loop(kind == #axpyF64, allow_approx)
+        } else { neon_f64_emit_map_loop(kind == #mapMulF64) };
+        bs = words_to_bytes(ws);
+        if !verify_v2d_non_contracting(ws, bs, allow_approx) { #strictFpContractForbidden } else {
+            NeonF64VecResult(
+                kind:,
+                words: ws,
+                bytes: bs,
+                allow_approx:,
+                has_fma: v2d_stream_has_fma(ws),
+                has_alias_guard: kind != #dotF64 && kind != #sumF64,
+                vec_body_idx: vi,
+                scalar_loop_idx: si,
+                ldr_q_count: neon_f64_count_v2d(ws, V2D_OP[#ldr_q]),
+                fmul_2d_count: neon_f64_count_v2d(ws, V2D_OP[#fmul_2d]),
+                fadd_2d_count: neon_f64_count_v2d(ws, V2D_OP[#fadd_2d]),
+            )
+        }
+    }
+}
+
+/// End-to-end `IrFunc -> analyze -> emit -> verify` non-contracting 2-wide NEON `f64` loop vectorizer.
+arm64_vectorize_neon_f64_fn(fn: IrFunc, allow_approx: bool) -> NeonF64VecResult | NeonF64VecErr {
+    match analyze_arm64_neon_f64_loop(fn, allow_approx) {
+        (e is NeonF64VecErr) -> e,
+        pl -> arm64_emit_neon_f64_loop(pl.kind, pl.allow_approx, pl.host_feats, fn.cryptosafe),
+    }
+}
+
+// --- 4. Architectural IEEE-754 `f64` NEON + Scalar-Tail Simulator ---
+
+/// Packed sim flags `fl = [s_cmp, u_lt, vec_iters, scalar_iters, done, ok]`.
+local struct F64Sim { pc: int, rs: [int], lo: [f64], hi: [f64], mem: [f64], fl: [int] }
+
+local gf(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(xs: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < xs.len then xs.set(i, v) else xs;
+
+local step_v2d(s: F64Sim, d: NeonV2dInst) -> F64Sim {
+    (op, vd, vn, vm, p1) = (d.op, d.vd, d.vn, d.vm, s.pc + 1);
+    idx = (gi(s.rs, vn, 0) + d.uimm) div F64_BYTES;
+    if op == V2D_OP[#ldr_q] {
+        s with { pc = p1, lo = sf(s.lo, vd, gf(s.mem, idx)), hi = sf(s.hi, vd, gf(s.mem, idx + 1)) }
+    } else if op == V2D_OP[#str_q] {
+        s with { pc = p1, mem = sf(sf(s.mem, idx, gf(s.lo, vd)), idx + 1, gf(s.hi, vd)) }
+    } else if op == V2D_OP[#fmul_2d] || op == V2D_OP[#fadd_2d] || op == V2D_OP[#fmla_2d] {
+        (a0, b0, a1, b1) = (gf(s.lo, vn), gf(s.lo, vm), gf(s.hi, vn), gf(s.hi, vm));
+        (r0, r1) = if op == V2D_OP[#fmul_2d] { (a0 * b0, a1 * b1) } else if op == V2D_OP[#fadd_2d] {
+            (a0 + b0, a1 + b1)
+        } else { (gf(s.lo, vd) + a0 * b0, gf(s.hi, vd) + a1 * b1) };
+        s with { pc = p1, lo = sf(s.lo, vd, r0), hi = sf(s.hi, vd, r1) }
+    } else if op == V2D_OP[#faddp_d] || op == V2D_OP[#dup_d_lane1] {
+        v = if op == V2D_OP[#faddp_d] then gf(s.lo, vn) + gf(s.hi, vn) else gf(s.hi, vn);
+        s with { pc = p1, lo = sf(s.lo, vd, v) }
+    } else if op == V2D_OP[#dup_2d_d0] || op == V2D_OP[#eor_16b] && vd == vn && vn == vm {
+        v = if op == V2D_OP[#dup_2d_d0] then gf(s.lo, vn) else 0.0;
+        s with { pc = p1, lo = sf(s.lo, vd, v), hi = sf(s.hi, vd, v) }
+    } else { s with { fl = set_i(s.fl, 5, 0) } }
+}
+
+local step_sc_f64(s: F64Sim, w: int, vi_pc: int, si_pc: int) -> F64Sim {
+    d = decode_word(w);
+    (op, fl, p1) = (d.op, s.fl, s.pc + 1);
+    idx = (gi(s.rs, d.rn, 0) + d.imm) div F64_BYTES;
+    if op == A64_OP[#cmp_imm] {
+        lhs = gi(s.rs, d.rn, 0);
+        s with {
+            pc = p1,
+            fl = set_i(set_i(fl, 0, lhs - d.imm), 1, if u64_wrap(lhs) < u64_wrap(d.imm) then 1 else 0),
+        }
+    } else if op == A64_OP[#b_cond] || op == A64_OP[#cbz] {
+        (scv, ul) = (gi(fl, 0, 0), gi(fl, 1, 0) != 0);
+        tk = if op == A64_OP[#cbz] { gi(s.rs, d.rd, 0) == 0 } else {
+            d.cond == A64_COND[#le] && scv <= 0
+                || d.cond == A64_COND[#lt] && scv < 0
+                || d.cond == A64_COND[#ge] && scv >= 0
+                || d.cond == A64_COND[#gt] && scv > 0
+                || d.cond == cond_cc() && ul
+        };
+        s with { pc = if tk then s.pc + d.imm div A64_ENC[#insn_bytes] else p1 }
+    } else if op == A64_OP[#add_imm] || op == A64_OP[#sub_imm] || op == A64_OP[#subs_imm] {
+        lhs = gi(s.rs, d.rn, 0);
+        v = if op == A64_OP[#add_imm] then lhs + d.imm else lhs - d.imm;
+        f1 = if op == A64_OP[#subs_imm] {
+            set_i(
+                set_i(set_i(fl, 0, v), 1, if u64_wrap(lhs) < u64_wrap(d.imm) then 1 else 0),
+                3,
+                gi(fl, 3, 0) + 1,
+            )
+        } else if op == A64_OP[#sub_imm] && s.pc >= vi_pc && s.pc < si_pc {
+            set_i(fl, 2, gi(fl, 2, 0) + 1)
+        } else { fl };
+        s with { pc = p1, rs = set_i(s.rs, d.rd, v), fl = f1 }
+    } else if op == A64_OP[#sub_reg] {
+        s with { pc = p1, rs = set_i(s.rs, d.rd, gi(s.rs, d.rn, 0) - gi(s.rs, d.rm, 0)) }
+    } else if op == A64_OP[#ldr_d_uoff] { s with { pc = p1, lo = sf(s.lo, d.rd, gf(s.mem, idx)) } } else if op
+        == A64_OP[#str_d_uoff] { s with { pc = p1, mem = sf(s.mem, idx, gf(s.lo, d.rd)) } } else if op
+        == A64_OP[#fadd_d]
+        || op == A64_OP[#fmul_d]
+        || op == A64_OP[#fmadd_d] {
+        (a, b) = (gf(s.lo, d.rn), gf(s.lo, d.rm));
+        v = if op == A64_OP[#fadd_d] then a + b else if op == A64_OP[#fmul_d] then a * b else gf(s.lo, d.ra)
+            + a * b;
+        s with { pc = p1, lo = sf(s.lo, d.rd, v) }
+    } else if op == A64_OP[#ret] { s with { fl = set_i(fl, 4, 1) } } else { s with { fl = set_i(fl, 5, 0) } }
+}
+
+/// Architecturally executes emitted NEON `2x f64` + scalar-tail words over flat IEEE-754 `[f64]` memory.
+sim_neon_f64_exec(
+    res: NeonF64VecResult,
+    mem: [f64],
+    x0: int,
+    x1: int,
+    x2: int,
+    x3: int,
+    alpha: f64,
+) -> NeonF64SimResult {
+    r0 = set_i(set_i(set_i(set_i(fill_i(32, 0), 0, x0), 1, x1), 2, x2), 3, x3);
+    s0 = F64Sim(
+        pc: 0,
+        rs: r0,
+        lo: [alpha, 0.0, 0.0, 0.0],
+        hi: [0.0, 0.0, 0.0, 0.0],
+        mem:,
+        fl: [0, 0, 0, 0, 0, 1],
+    );
+    st = loop {
+        initial .s = s0;
+        initial .steps = 0;
+        while gi(s.fl, 4, 0) == 0 && gi(s.fl, 5, 0) != 0 && steps < MAX_SIM_STEPS;
+        (w, steps') = (gi(res.words, s.pc, -1), steps + 1);
+        s' = match dec_v2d_word(w) {
+            (vd is NeonV2dInst) -> step_v2d(s, vd),
+            _ -> step_sc_f64(s, w, res.vec_body_idx, res.scalar_loop_idx),
+        };
+    };
+    NeonF64SimResult(
+        ok: gi(st.s.fl, 5, 0) != 0 && gi(st.s.fl, 4, 0) != 0,
+        ret_d0: gf(st.s.lo, 0),
+        mem: st.s.mem,
+        vec_iters: gi(st.s.fl, 2, 0),
+        scalar_iters: gi(st.s.fl, 3, 0),
+        steps: st.steps,
+    )
+}

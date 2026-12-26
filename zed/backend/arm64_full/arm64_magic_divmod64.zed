@@ -1,0 +1,489 @@
+//! Full-range 64-bit Hacker's Delight branchless magic-multiplier signed/unsigned `div`/`mod` (`smulh`/
+//! `umulh`/`asr`/`lsr`/`add`/`msub`), parity-guarded exact `pow2` `asr`, zero-cost `mov wD, wS` 32-bit
+//! zero-extension, round-trip decoder, and architectural 64-bit evaluator (`PortCaps = []`).
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_ENC, A64_OP, A64_REG};
+import arm64_parity_ops_ext.{A64_PARITY_OP, decode_parity_word, encode_parity_inst};
+import decode.{decode_word};
+import decode_mem_ctrl.{r5, ub};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import encode_clever.{A64_CLEVER_OP};
+import encode_ext.{bf, ok_r30};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_alu.{arm64_encode_umulh};
+
+/// Bijective opcode discriminants decoded by [dec_magic_word] (`1..=14`).
+MAGIC_OP = {
+    #smulh <-> 1,
+    #umulh <-> 2,
+    #asr_imm <-> 3,
+    #lsr_imm <-> 4,
+    #msub <-> 5,
+    #mov_w32 <-> 6,
+    #ubfx <-> 7,
+    #add_reg <-> 8,
+    #sub_reg <-> 9,
+    #neg <-> 10,
+    #mov_x <-> 11,
+    #movz <-> 12,
+    #movk <-> 13,
+    #movn <-> 14,
+};
+
+local UMULH_HI11 = 0x4DE;
+
+local MOV_W32_HI11 = 0x150;
+
+local MOV_W32_HDR = 0x2A00_03E0;
+
+/// Fail-closed error reasons for 64-bit magic division/modulo planning and emission.
+type MagicDivErr = #divByZero | #unsupportedDivisor | #invalidReg | #cryptosafeSkipped;
+
+/// Signed power-of-2 division rounding guard mode (prevents unsound raw `ASR` on negative odd inputs).
+type Pow2GuardMode = #generalBias | #nonnegProven | #exactMultipleProven;
+
+/// Full-range Hacker's Delight 64-bit signed division plan for `2 <= |d| <= 2^63 - 1`.
+struct SignedMagic64Plan {
+    divisor: int,
+    abs_d: int,
+    is_neg: bool,
+    is_pow2: bool,
+    pow2_k: int,
+    mult_u64: int,
+    mult_s64: int,
+    shift: int,
+    add_sub: int,
+}
+
+/// Full-range Hacker's Delight 64-bit unsigned division plan for `2 <= d <= 2^64 - 1`.
+struct UnsignedMagic64Plan {
+    divisor: int,
+    is_pow2: bool,
+    pow2_k: int,
+    mult_u64: int,
+    shift: int,
+    add_ind: bool,
+}
+
+/// Emitted 32-bit AArch64 machine words and telemetry flags for magic `div`/`mod`.
+struct MagicDivEmitResult {
+    words: [int],
+    bytes: [int],
+    uses_smulh: bool,
+    uses_umulh: bool,
+    uses_msub: bool,
+    uses_asr: bool,
+    uses_lsr: bool,
+}
+
+/// Decoded architectural fields for an emitted magic-divmod / zero-extension instruction word.
+struct MagicDecodedWord { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, shift: int }
+
+// --- 1. Exact 64-Bit Modular & Sign-Conversion Arithmetic Helpers ---
+
+/// Converts any integer [x] to its exact unsigned 64-bit residue in `0..=(2^64 - 1)`.
+u64_wrap(x: int) -> int = bitAnd(x, shl(1, 64) - 1);
+
+/// Converts an unsigned 64-bit residue [u] to its exact signed two's-complement `i64`.
+u64_to_s64(u: int) -> int {
+    v = u64_wrap(u);
+    if v >= shl(1, 63) then v - shl(1, 64) else v
+}
+
+local exact_pow2_exp(v: int) -> int = if v < 2 || bitAnd(v, v - 1) != 0 { -1 } else {
+    loop {
+        initial .k = 1;
+        initial cur = 2;
+        while cur < v && k < 63;
+        (cur', k') = (cur * 2, k + 1);
+    }.k
+};
+
+local ok_user_gpr(r: int) -> bool = ok_r30(r)
+    && r != A64_REG[#x8]
+    && r != A64_REG[#x16]
+    && r != A64_REG[#x17]
+    && r != A64_REG[#x18]
+    && r != A64_REG[#fp]
+    && r != A64_REG[#lr];
+
+// --- 2. Exact 32-Bit AArch64 Encoders & Round-Trip Decoder ---
+
+/// Encodes `SMULH Xd, Xn, Xm` (`1_00_11011_010_Rm_0_11111_Rn_Rd`).
+enc_smulh_x(rd: int, rn: int, rm: int) -> int | MagicDivErr = if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) {
+    #invalidReg
+} else { encode_inst(mk_inst(A64_CLEVER_OP[#smulh], rd, rn, rm, 0, 0, 0, 0)) };
+
+/// Encodes `UMULH Xd, Xn, Xm` (`1_00_11011_110_Rm_0_11111_Rn_Rd`).
+enc_umulh_x(rd: int, rn: int, rm: int) -> int | MagicDivErr = if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) {
+    #invalidReg
+} else { arm64_encode_umulh(rd, rn, rm) };
+
+/// Encodes `ASR Xd, Xn, #shift` (`SBFM Xd, Xn, #shift, #63`, `shift in 0..=63`).
+enc_asr_imm_x(rd: int, rn: int, shift: int) -> int | MagicDivErr = if !ok_r30(rd) || !ok_r30(rn) {
+    #invalidReg
+} else if shift < 0 || shift > 63 { #unsupportedDivisor } else {
+    encode_inst(mk_inst(A64_OP[#sbfx], rd, rn, 0, 0, shift, 0, 64 - shift))
+};
+
+/// Encodes `LSR Xd, Xn, #shift` (`UBFM Xd, Xn, #shift, #63`, `shift in 0..=63`).
+enc_lsr_imm_x(rd: int, rn: int, shift: int) -> int | MagicDivErr = if !ok_r30(rd) || !ok_r30(rn) {
+    #invalidReg
+} else if shift < 0 || shift > 63 { #unsupportedDivisor } else {
+    encode_inst(mk_inst(A64_OP[#ubfx], rd, rn, 0, 0, shift, 0, 64 - shift))
+};
+
+/// Encodes `MSUB Xd, Xn, Xm, Xa` (`Xd = Xa - Xn * Xm`).
+enc_msub64_x(rd: int, rn: int, rm: int, ra: int) -> int | MagicDivErr = if !ok_r30(rd)
+    || !ok_r30(rn)
+    || !ok_r30(rm)
+    || !ok_r30(ra) { #invalidReg } else {
+    encode_parity_inst(mk_inst(A64_PARITY_OP[#msub], rd, rn, rm, ra, 0, 0, 0))
+};
+
+/// Encodes zero-cost 32-bit zero-extension `MOV Wd, Ws` (`ORR Wd, WZR, Ws`, `sf=0`).
+enc_mov_w32_zext(rd: int, rm: int) -> int | MagicDivErr = if !ok_r30(rd) || !ok_r30(rm) { #invalidReg } else {
+    bitOr(MOV_W32_HDR, bitOr(bf(rm, 16, 5), bf(rd, 0, 5)))
+};
+
+/// Alias entrypoint for zero-cost 32-bit zero-extension `MOV Wd, Ws` (`Xd = Xs & 0xFFFF_FFFF`).
+arm64_emit_zext32_zero_cost(rd: int, rs: int) -> int | MagicDivErr = enc_mov_w32_zext(rd, rs);
+
+local dw(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, shift: int) -> MagicDecodedWord {
+    MagicDecodedWord(op:, rd:, rn:, rm:, ra:, imm:, shift:)
+}
+
+/// Decodes any 32-bit instruction word emitted by this module back into its architectural fields.
+dec_magic_word(w: int) -> MagicDecodedWord | #notMagicInst {
+    if w < 0 || w > A64_ENC[#u32_max] { #notMagicInst } else if ub(w, 21, 11) == UMULH_HI11
+        && ub(w, 15, 1) == 0
+        && r5(w, 10) == A64_REG[#zr] {
+        dw(MAGIC_OP[#umulh], r5(w, 0), r5(w, 5), r5(w, 16), 0, 0, 0)
+    } else if ub(w, 21, 11) == MOV_W32_HI11
+        && ub(w, 10, 6) == 0
+        && r5(w, 5) == A64_REG[#zr]
+        && ok_r30(r5(w, 0))
+        && ok_r30(r5(w, 16)) { dw(MAGIC_OP[#mov_w32], r5(w, 0), A64_REG[#zr], r5(w, 16), 0, 0, 0) } else {
+        dp = decode_parity_word(w);
+        if dp.op == A64_PARITY_OP[#msub] { dw(MAGIC_OP[#msub], dp.rd, dp.rn, dp.rm, dp.ra, 0, 0) } else {
+            d = decode_word(w);
+            op = d.op;
+            if op == A64_CLEVER_OP[#smulh] { dw(MAGIC_OP[#smulh], d.rd, d.rn, d.rm, 0, 0, 0) } else if op
+                == A64_OP[#sbfx]
+                && d.imm + d.shift == 64 { dw(MAGIC_OP[#asr_imm], d.rd, d.rn, 0, 0, 0, d.imm) } else if op
+                == A64_OP[#ubfx]
+                && d.imm + d.shift == 64 { dw(MAGIC_OP[#lsr_imm], d.rd, d.rn, 0, 0, 0, d.imm) } else if op
+                == A64_OP[#ubfx] { dw(MAGIC_OP[#ubfx], d.rd, d.rn, 0, 0, d.imm, d.shift) } else if op
+                == A64_OP[#add_reg] { dw(MAGIC_OP[#add_reg], d.rd, d.rn, d.rm, 0, 0, d.shift) } else if op
+                == A64_OP[#sub_reg] { dw(MAGIC_OP[#sub_reg], d.rd, d.rn, d.rm, 0, 0, d.shift) } else if op
+                == A64_OP[#neg] { dw(MAGIC_OP[#neg], d.rd, d.rn, d.rm, 0, 0, 0) } else if op
+                == A64_OP[#orr_reg]
+                && d.rn == A64_REG[#zr] { dw(MAGIC_OP[#mov_x], d.rd, d.rn, d.rm, 0, 0, 0) } else if op
+                == A64_OP[#movz] { dw(MAGIC_OP[#movz], d.rd, 0, 0, 0, d.imm, d.shift) } else if op
+                == A64_OP[#movk] { dw(MAGIC_OP[#movk], d.rd, 0, 0, 0, d.imm, d.shift) } else if op
+                == A64_OP[#movn] { dw(MAGIC_OP[#movn], d.rd, 0, 0, 0, d.imm, d.shift) } else { #notMagicInst }
+        }
+    }
+}
+
+// --- 3. Full-Range 64-Bit Hacker's Delight Planners (`2 <= |d| <= 2^63 - 1`) ---
+
+/// Computes a full-range Hacker's Delight signed 64-bit magic-multiplier plan for `2 <= |d| <= 2^63 - 1`.
+plan_signed_magic_div64(d: int) -> SignedMagic64Plan | MagicDivErr {
+    (two63, two64) = (shl(1, 63), shl(1, 64));
+    if d == 0 { #divByZero } else if d == 1 || d == -1 || d <= 0 - two63 || d >= two63 {
+        #unsupportedDivisor
+    } else {
+        ad = if d < 0 then 0 - d else d;
+        pk = exact_pow2_exp(ad);
+        if pk >= 1 {
+            SignedMagic64Plan(
+                divisor: d,
+                abs_d: ad,
+                is_neg: d < 0,
+                is_pow2: true,
+                pow2_k: pk,
+                mult_u64: 0,
+                mult_s64: 0,
+                shift: pk,
+                add_sub: 0,
+            )
+        } else {
+            t = two63 + (if d < 0 then 1 else 0);
+            anc = t - 1 - t mod ad;
+            two62 = shl(1, 62);
+            st = loop {
+                initial .p = 63;
+                initial .q1 = if anc == two62 then 2 else 1;
+                initial .r1 = if anc == two62 then 0 else two63 - anc;
+                initial .q2 = two63 div ad;
+                initial .r2 = two63 mod ad;
+                initial .done = false;
+                while !done && p < 128;
+                (nq1, nr1) = if 2 * r1 >= anc then (2 * q1 + 1, 2 * r1 - anc) else (2 * q1, 2 * r1);
+                (nq2, nr2) = if 2 * r2 >= ad then (2 * q2 + 1, 2 * r2 - ad) else (2 * q2, 2 * r2);
+                delta = ad - nr2;
+                (p', q1', r1', q2', r2') = (p + 1, nq1, nr1, nq2, nr2);
+                done' = nq1 > delta || nq1 == delta && nr1 != 0;
+            };
+            mp = st.q2 + 1;
+            (m_u, a_s) = if d > 0 { (mp, if mp >= two63 then 1 else 0) } else if mp <= two63 {
+                (two64 - mp, 0)
+            } else { (two64 - mp, -1) };
+            SignedMagic64Plan(
+                divisor: d,
+                abs_d: ad,
+                is_neg: d < 0,
+                is_pow2: false,
+                pow2_k: 0,
+                mult_u64: m_u,
+                mult_s64: u64_to_s64(m_u),
+                shift: st.p - 64,
+                add_sub: a_s,
+            )
+        }
+    }
+}
+
+/// Computes a full-range Hacker's Delight unsigned 64-bit magic-multiplier plan for `2 <= d <= 2^64 - 1`.
+plan_unsigned_magic_div64(d: int) -> UnsignedMagic64Plan | MagicDivErr {
+    (two63, two64) = (shl(1, 63), shl(1, 64));
+    if d == 0 { #divByZero } else if d < 2 || d >= two64 { #unsupportedDivisor } else {
+        pk = exact_pow2_exp(d);
+        if pk >= 1 {
+            UnsignedMagic64Plan(divisor: d, is_pow2: true, pow2_k: pk, mult_u64: 0, shift: pk, add_ind: false)
+        } else {
+            nc = two64 - 1 - (if d >= two63 then two64 - d else two64 mod d);
+            st = loop {
+                initial .p = 63;
+                initial .q1 = if nc == two63 then 1 else 0;
+                initial .r1 = if nc == two63 then 0 else two63;
+                initial .q2 = (two63 - 1) div d;
+                initial .r2 = (two63 - 1) mod d;
+                initial .done = false;
+                while !done && p < 129;
+                (nq1, nr1) = if 2 * r1 >= nc then (2 * q1 + 1, 2 * r1 - nc) else (2 * q1, 2 * r1);
+                (nq2, nr2) = if 2 * r2 + 1 >= d then (2 * q2 + 1, 2 * r2 + 1 - d) else (2 * q2, 2 * r2 + 1);
+                delta = d - 1 - nr2;
+                (p', q1', r1', q2', r2') = (p + 1, nq1, nr1, nq2, nr2);
+                done' = p + 1 >= 64 && (nq1 > delta || nq1 == delta && nr1 != 0);
+            };
+            mf = st.q2 + 1;
+            ai = mf >= two64;
+            UnsignedMagic64Plan(
+                divisor: d,
+                is_pow2: false,
+                pow2_k: 0,
+                mult_u64: if ai then mf - two64 else mf,
+                shift: st.p - 64,
+                add_ind: ai,
+            )
+        }
+    }
+}
+
+// --- 4. Real 32-Bit AArch64 Branchless Magic & Parity-Guarded Pow2 Emitters ---
+
+local ew(ws: [int], op: int, rd: int, rn: int, rm: int, imm: int, sh: int) -> [int] = ws.push(
+    encode_inst(mk_inst(op, rd, rn, rm, 0, imm, 0, sh)),
+);
+
+local uw(r: int | MagicDivErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local emit_u64_const(ws: [int], rd: int, val: int) -> [int] {
+    u = u64_wrap(val);
+    (c0, c1, c2, c3) = (
+        bitAnd(u, 65535),
+        bitAnd(shr(u, 16), 65535),
+        bitAnd(shr(u, 32), 65535),
+        bitAnd(shr(u, 48), 65535),
+    );
+    if c1 == 65535 && c2 == 65535 && c3 == 65535 {
+        ew(ws, A64_OP[#movn], rd, 0, 0, bitXor(c0, 65535), 0)
+    } else {
+        w0 = ew(ws, A64_OP[#movz], rd, 0, 0, c0, 0);
+        w1 = if c1 != 0 then ew(w0, A64_OP[#movk], rd, 0, 0, c1, 16) else w0;
+        w2 = if c2 != 0 then ew(w1, A64_OP[#movk], rd, 0, 0, c2, 32) else w1;
+        if c3 != 0 then ew(w2, A64_OP[#movk], rd, 0, 0, c3, 48) else w2
+    }
+}
+
+local mk_emit_res(ws: [int]) -> MagicDivEmitResult {
+    st = loop i {
+        initial .sm = false;
+        initial .um = false;
+        initial .ms = false;
+        initial .as_ = false;
+        initial .ls = false;
+        while i < ws.len;
+        match dec_magic_word(gi(ws, i, -1)) {
+            (d is MagicDecodedWord) -> {
+                (sm', um', ms') = (
+                    sm || d.op == MAGIC_OP[#smulh],
+                    um || d.op == MAGIC_OP[#umulh],
+                    ms || d.op == MAGIC_OP[#msub],
+                );
+                (as_', ls') = (as_ || d.op == MAGIC_OP[#asr_imm], ls || d.op == MAGIC_OP[#lsr_imm]);
+            },
+            _ -> {},
+        };
+    };
+    MagicDivEmitResult(
+        words: ws,
+        bytes: words_to_bytes(ws),
+        uses_smulh: st.sm,
+        uses_umulh: st.um,
+        uses_msub: st.ms,
+        uses_asr: st.as_,
+        uses_lsr: st.ls,
+    )
+}
+
+local emit_signed_pow2(rd: int, rn: int, d: int, k: int, is_mod: bool, g: Pow2GuardMode) -> [int] {
+    (x17, x8) = (A64_REG[#x17], A64_REG[#x8]);
+    if g == #exactMultipleProven || g == #nonnegProven {
+        if is_mod {
+            if g == #exactMultipleProven then ew([], A64_OP[#movz], rd, 0, 0, 0, 0) else ew(
+                [],
+                A64_OP[#ubfx],
+                rd,
+                rn,
+                0,
+                0,
+                k,
+            )
+        } else if d > 0 { [uw(enc_asr_imm_x(rd, rn, k))] } else {
+            ew([uw(enc_asr_imm_x(x17, rn, k))], A64_OP[#neg], rd, A64_REG[#zr], x17, 0, 0)
+        }
+    } else {
+        b0 = if k == 1 { [uw(enc_lsr_imm_x(x8, rn, 63))] } else {
+            [uw(enc_asr_imm_x(x8, rn, 63)), uw(enc_lsr_imm_x(x8, x8, 64 - k))]
+        };
+        w0 = ew(b0, A64_OP[#add_reg], x8, rn, x8, 0, 0);
+        if is_mod {
+            ew(w0.push(uw(enc_asr_imm_x(x17, x8, k))), A64_OP[#sub_reg], rd, rn, x17, 0, k)
+        } else if d > 0 { w0.push(uw(enc_asr_imm_x(rd, x8, k))) } else {
+            ew(w0.push(uw(enc_asr_imm_x(x17, x8, k))), A64_OP[#neg], rd, A64_REG[#zr], x17, 0, 0)
+        }
+    }
+}
+
+/// Emits branchless 64-bit signed magic `div`/`mod` (`smulh`+`asr`/`lsr`+`add`+`msub`) or parity-guarded
+/// exact `pow2` `asr` for `2 <= |d| <= 2^63 - 1`, skipping `@cryptosafe` fail-closed.
+arm64_emit_signed_magic_divmod(
+    rd: int,
+    rn: int,
+    d: int,
+    is_mod: bool,
+    guard: Pow2GuardMode,
+    cryptosafe: bool,
+) -> MagicDivEmitResult | MagicDivErr {
+    if cryptosafe { #cryptosafeSkipped } else if !ok_user_gpr(rd) || !ok_user_gpr(rn) { #invalidReg } else {
+        match plan_signed_magic_div64(d) {
+            (e is MagicDivErr) -> e,
+            p -> if p.is_pow2 { mk_emit_res(emit_signed_pow2(rd, rn, d, p.pow2_k, is_mod, guard)) } else {
+                (x16, x17, x8) = (A64_REG[#x16], A64_REG[#x17], A64_REG[#x8]);
+                w0 = emit_u64_const([], x16, p.mult_u64).push(uw(enc_smulh_x(x17, rn, x16)));
+                w1 = if p.add_sub > 0 { ew(w0, A64_OP[#add_reg], x17, x17, rn, 0, 0) } else if p.add_sub < 0 {
+                    ew(w0, A64_OP[#sub_reg], x17, x17, rn, 0, 0)
+                } else { w0 };
+                w2 = if p.shift > 0 then w1.push(uw(enc_asr_imm_x(x17, x17, p.shift))) else w1;
+                qd = if is_mod then x17 else rd;
+                w3 = ew(w2.push(uw(enc_lsr_imm_x(x8, x17, 63))), A64_OP[#add_reg], qd, x17, x8, 0, 0);
+                ws = if is_mod { emit_u64_const(w3, x16, d).push(uw(enc_msub64_x(rd, x17, x16, rn))) } else {
+                    w3
+                };
+                mk_emit_res(ws)
+            },
+        }
+    }
+}
+
+/// Emits branchless 64-bit unsigned magic `udiv`/`umod` (`umulh`+`sub`/`lsr`/`add`+`msub`) or exact `pow2`
+/// `lsr`/`ubfx` for `2 <= d <= 2^64 - 1`, skipping `@cryptosafe` fail-closed.
+arm64_emit_unsigned_magic_divmod(
+    rd: int,
+    rn: int,
+    d: int,
+    is_mod: bool,
+    cryptosafe: bool,
+) -> MagicDivEmitResult | MagicDivErr {
+    if cryptosafe { #cryptosafeSkipped } else if !ok_user_gpr(rd) || !ok_user_gpr(rn) { #invalidReg } else {
+        match plan_unsigned_magic_div64(d) {
+            (e is MagicDivErr) -> e,
+            p -> if p.is_pow2 {
+                mk_emit_res(
+                    if is_mod then ew([], A64_OP[#ubfx], rd, rn, 0, 0, p.pow2_k) else [
+                        uw(enc_lsr_imm_x(rd, rn, p.pow2_k)),
+                    ],
+                )
+            } else {
+                (x16, x17, x8) = (A64_REG[#x16], A64_REG[#x17], A64_REG[#x8]);
+                qd = if is_mod then x17 else rd;
+                w0 = emit_u64_const([], x16, p.mult_u64).push(uw(enc_umulh_x(x17, rn, x16)));
+                w1 = if p.add_ind {
+                    wa = ew(w0, A64_OP[#sub_reg], x8, rn, x17, 0, 0).push(uw(enc_lsr_imm_x(x8, x8, 1)));
+                    if p.shift > 1 {
+                        ew(wa, A64_OP[#add_reg], x17, x17, x8, 0, 0).push(
+                            uw(enc_lsr_imm_x(qd, x17, p.shift - 1)),
+                        )
+                    } else { ew(wa, A64_OP[#add_reg], qd, x17, x8, 0, 0) }
+                } else if p.shift > 0 { w0.push(uw(enc_lsr_imm_x(qd, x17, p.shift))) } else if is_mod {
+                    w0
+                } else { ew(w0, A64_OP[#orr_reg], rd, A64_REG[#zr], x17, 0, 0) };
+                ws = if is_mod { emit_u64_const(w1, x16, d).push(uw(enc_msub64_x(rd, x17, x16, rn))) } else {
+                    w1
+                };
+                mk_emit_res(ws)
+            },
+        }
+    }
+}
+
+// --- 5. Architectural 64-Bit AArch64 Machine-Word Evaluator ---
+
+local step_magic_word(regs: [int], d: MagicDecodedWord) -> [int] {
+    (op, rn_v, rm_v, ra_v) = (d.op, gi(regs, d.rn, 0), gi(regs, d.rm, 0), gi(regs, d.ra, 0));
+    val = if op == MAGIC_OP[#smulh] { u64_wrap(shr(u64_to_s64(rn_v) * u64_to_s64(rm_v), 64)) } else if op
+        == MAGIC_OP[#umulh] { u64_wrap(shr(rn_v * rm_v, 64)) } else if op == MAGIC_OP[#asr_imm] {
+        u64_wrap(shr(u64_to_s64(rn_v), d.shift))
+    } else if op == MAGIC_OP[#lsr_imm] { shr(rn_v, d.shift) } else if op == MAGIC_OP[#ubfx] {
+        bitAnd(shr(rn_v, d.imm), shl(1, d.shift) - 1)
+    } else if op == MAGIC_OP[#msub] { u64_wrap(ra_v - rn_v * rm_v) } else if op == MAGIC_OP[#mov_w32] {
+        bitAnd(rm_v, 0xFFFF_FFFF)
+    } else if op == MAGIC_OP[#add_reg] { u64_wrap(rn_v + shl(rm_v, d.shift)) } else if op
+        == MAGIC_OP[#sub_reg] { u64_wrap(rn_v - shl(rm_v, d.shift)) } else if op == MAGIC_OP[#neg] {
+        u64_wrap(0 - rm_v)
+    } else if op == MAGIC_OP[#mov_x] { rm_v } else if op == MAGIC_OP[#movz] {
+        u64_wrap(shl(d.imm, d.shift))
+    } else if op == MAGIC_OP[#movn] { u64_wrap(0 - 1 - shl(d.imm, d.shift)) } else {
+        old = gi(regs, d.rd, 0);
+        lo = bitAnd(old, shl(1, d.shift) - 1);
+        hi = shl(shr(old, d.shift + 16), d.shift + 16);
+        u64_wrap(lo + shl(d.imm, d.shift) + hi)
+    };
+    set_i(regs, d.rd, val)
+}
+
+/// Architecturally executes emitted 32-bit AArch64 magic-divmod words starting with
+/// `regs[rn] = u64_wrap(x_in)`, returning exact `u64` result in `regs[rd]`.
+eval_magic_divmod_words(words: [int], rn: int, rd: int, x_in: int) -> int | #evalError {
+    if !ok_r30(rn) || !ok_r30(rd) || words.len == 0 { #evalError } else {
+        st = loop i {
+            initial .regs = set_i(fill_i(32, 0), rn, u64_wrap(x_in));
+            initial .ok = true;
+            while i < words.len && ok;
+            match dec_magic_word(gi(words, i, -1)) {
+                #notMagicInst -> {
+                    ok' = false;
+                },
+                d -> {
+                    regs' = step_magic_word(regs, d);
+                },
+            };
+        };
+        if st.ok then gi(st.regs, rd, 0) else #evalError
+    }
+}
