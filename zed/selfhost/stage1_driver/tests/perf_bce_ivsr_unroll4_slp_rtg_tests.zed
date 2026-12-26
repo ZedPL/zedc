@@ -1,0 +1,455 @@
+//! Strict RTG suite for `w77_perf_bce_ivsr_unroll4_slp` (`PortCaps = []`):
+//! 1. Real lowered Zed kernels (`dot_f64`, `axpy_f64`, `stencil3_f64`, `matmul_row_idx`, `sum_xor_i64`)
+//!    across `n = 0, 1, 3, 5, 7, 17` with exact IEEE-754 non-contracting & left-to-right parity.
+//! 2. Monotone IV BCE (`min(a.len, b.len)` & stencil `i-1, i, i+1`), IV-SR (`i*8`, `i*stride+j`,
+//!    `i-1`/`i+1`), and non-contracting 4x unrolling (`0` FMA, `0` reassociation).
+//! 3. Four negative controls: unbounded `i`, `a[i+2]` under `i < a.len - 1`, `n > a.len` `#outOfBounds`, and
+//!    `@cryptosafe` verbatim preservation across all passes.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{FEAT};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_iv_nonneg_bce.{optimize_iv_nonneg_bce_fn, optimize_iv_nonneg_bce_fn_ext};
+import stage1_driver.ir_opt_iv_sr.{optimize_iv_sr_fn};
+import stage1_driver.ir_opt_loop_unroll.{UNROLL4_DEFAULT_MAX_BODY_OPS, optimize_loop_unroll4_with_stats};
+import stage1_driver.ir_opt_loop_unroll_helpers.{lu_ir_close, lu_ir_jmp, lu_ir_p, lu_ir_push};
+import stage1_driver.ir_opt_sccp.{optimize_sccp_workspace};
+import stage1_driver.ir_opt_v12_avx2_fma_unroll4.{run_ir_opt_v12_noncontract_unroll4_with_stats};
+
+local K = { #avx -> FEAT[#avx2] + FEAT[#fma], #oob -> -999999 };
+
+local NS = [0, 1, 3, 5, 7, 17];
+
+local valid_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local em_jmp(b: IrBuilder, tgt: int, ds: [int], ss: [int]) -> (IrBuilder, int) {
+    (b1, j) = irb_emit_jmp_placeholder(b);
+    (irb_patch_jmp_phi(b1, j, tgt, ds, ss), j)
+}
+
+local cnt_op(f: IrFunc, op: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if gi(f.ops, i, -1) == op then 1 else 0);
+}.c;
+
+/// Real Zed `dot_f64` with `n = min(a.len, b.len)` and strict left-to-right IEEE-754 order.
+local dot_f64(a: [f64], b: [f64]) -> f64 {
+    n = if a.len < b.len then a.len else b.len;
+    loop i {
+        initial .acc = 0.0;
+        while i < n;
+        av = a[i] else #outOfBounds -> @sentinel 0.0;
+        bv = b[i] else #outOfBounds -> @sentinel 0.0;
+        acc' = acc + av * bv;
+    }.acc
+}
+
+/// Real Zed `axpy_f64` returning `y[i] + alpha * x[i]` across `n = min(x.len, y.len)`.
+local axpy_f64(alpha: f64, x: [f64], y: [f64]) -> [f64] {
+    n = if x.len < y.len then x.len else y.len;
+    loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        xv = x[i] else #outOfBounds -> @sentinel 0.0;
+        yv = y[i] else #outOfBounds -> @sentinel 0.0;
+        out' = out.push(yv + alpha * xv);
+    }.out
+}
+
+/// Real Zed 3-point stencil `initial i = 1; while i < a.len - 1` reading `a[i-1], a[i], a[i+1]`.
+local stencil3_f64(a: [f64]) -> f64 {
+    if a.len < 3 { 0.0 } else {
+        loop {
+            initial .i = 1;
+            initial .acc = 0.0;
+            while i < a.len - 1;
+            l = a[i - 1] else #outOfBounds -> @sentinel 0.0;
+            m = a[i] else #outOfBounds -> @sentinel 0.0;
+            r = a[i + 1] else #outOfBounds -> @sentinel 0.0;
+            acc' = acc + (0.25 * l + 0.5 * m + 0.25 * r);
+            i' = i + 1;
+        }.acc
+    }
+}
+
+/// Real Zed row-indexed dot `a[row * stride + j] * b[j]`.
+local matmul_row_idx(a: [f64], b: [f64], row: int, stride: int, n: int) -> f64 = loop j {
+    initial .acc = 0.0;
+    while j < n;
+    av = a[row * stride + j] else #outOfBounds -> @sentinel 0.0;
+    bv = b[j] else #outOfBounds -> @sentinel 0.0;
+    acc' = acc + av * bv;
+}.acc;
+
+/// Real Zed integer XOR reduction `sum_xor_i64`.
+local sum_xor_i64(a: [int], n: int) -> int = loop i {
+    initial .acc = 0;
+    while i < n;
+    v = a[i] else #outOfBounds -> @sentinel 0;
+    acc' = bitXor(acc, v + i * 3);
+}.acc;
+
+/// Negative control #3 helper: returns `#oob` sentinel when `n > a.len` triggers `#outOfBounds`.
+local read_oob_check(a: [int], n: int) -> int = loop i {
+    initial .acc = 0;
+    initial .hit = false;
+    while i < n && !hit;
+    match a[i] {
+        #outOfBounds -> {
+            (acc', hit') = (K[#oob], true);
+        },
+        v -> {
+            acc' = acc + v;
+        },
+    };
+}.acc;
+
+local mk_f64_arr(n: int, scale: f64) -> [f64] = loop i {
+    initial .xs: [f64] = [];
+    initial .v = 0.5;
+    while i < n;
+    (xs', v') = (xs.push(v), v + scale);
+}.xs;
+
+local mk_i64_arr(n: int) -> [int] = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i * 17 + 5);
+}.xs;
+
+/// Verifies runtime parity across `n = 0, 1, 3, 5, 7, 17`, strict IEEE-754 order, and `#outOfBounds`.
+local test_runtime_kernels_and_epilogue() -> bool {
+    ok_ns = loop k {
+        initial .ok = true;
+        while k < NS.len && ok;
+        n = NS[k];
+        a = mk_f64_arr(n, 1.0);
+        b = mk_f64_arr(n + 2, 0.5);
+        exp_dot = loop i {
+            initial .s = 0.0;
+            initial .va = 0.5;
+            initial .vb = 0.5;
+            while i < n;
+            (s', va', vb') = (s + va * vb, va + 1.0, vb + 0.5);
+        }.s;
+        ax = axpy_f64(2.0, a, b);
+        ok_ax = ax.len == n
+            && (n == 0
+                || (ax[n - 1] else #outOfBounds -> @sentinel -1.0)
+                    == (b[n - 1] else #outOfBounds -> @sentinel 0.0)
+                        + 2.0 * (a[n - 1] else #outOfBounds -> @sentinel 0.0));
+        st = stencil3_f64(a);
+        exp_st = if n < 3 then 0.0 else loop i {
+            initial .s = 0.0;
+            initial .v = 1.5;
+            while i < n - 2;
+            (s', v') = (s + (0.25 * (v - 1.0) + 0.5 * v + 0.25 * (v + 1.0)), v + 1.0);
+        }.s;
+        ma = mk_f64_arr(n * 2 + 4, 1.0);
+        mm = matmul_row_idx(ma, b, 1, n, n);
+        exp_mm = loop j {
+            initial .s = 0.0;
+            while j < n;
+            s' = s
+                + (ma[n + j] else #outOfBounds -> @sentinel 0.0) * (b[j] else #outOfBounds -> @sentinel 0.0);
+        }.s;
+        xs = mk_i64_arr(n);
+        xr = sum_xor_i64(xs, n);
+        exp_xr = loop i {
+            initial .x = 0;
+            while i < n;
+            x' = bitXor(x, i * 17 + 5 + i * 3);
+        }.x;
+        ok' = dot_f64(a, b) == exp_dot && ok_ax && st == exp_st && mm == exp_mm && xr == exp_xr;
+    }.ok;
+    // Strict IEEE-754 left-to-right non-reassociation & non-contracting check (`-ffp-contract=off`).
+    strict_sum = dot_f64([1.0e16, 0.1, -1.0e16, 1.0, 2.0], [1.0, 1.0, 1.0, 1.0, 1.0]) == 3.0;
+    eps = 2.220446049250313e-16;
+    strict_nc = (1.0 + eps) * (1.0 - eps) - 1.0 == 0.0;
+    // Negative Control #3: `n > a.len` MUST fire `#outOfBounds`.
+    oob_ok = read_oob_check([10, 20, 30], 4) == K[#oob] && read_oob_check([10, 20, 30], 3) == 60;
+    ok_ns && strict_sum && strict_nc && oob_ok
+}
+
+/// Real `@cryptosafe` Zed function verified at runtime alongside IR `@cryptosafe` skip controls.
+@cryptosafe
+local ct_xor_fold(a: int, b: int) -> int = bitXor(a, b);
+
+/// Builds `matmul_row_idx` IR (`a_data + ((i * stride + j) << 3)`) for IV-SR verification.
+local build_matmul_ivsr_ir() -> IrFunc {
+    b0 = irb_new(false);
+    (b1, ad) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, st) = irb_emit(b1, IR[#param], TY[#i64], 1, 0, 0, 0, 0);
+    (b3, jj) = irb_emit(b2, IR[#param], TY[#i64], 2, 0, 0, 0, 0);
+    (b4, lim) = irb_emit(b3, IR[#param], TY[#i64], 3, 0, 0, 0, 0);
+    (b5, z) = irb_emit(b4, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+    (b6, one) = irb_emit(b5, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    (b7, sh3) = irb_emit(b6, IR[#const_i64], TY[#i64], 0, 0, 0, 3, 0);
+    (b8, zf) = irb_emit(b7, IR[#const_f64], TY[#f64], 0, 0, 0, 0, 0);
+    (b9, _) = em_jmp(b8, 1, [9, 10], [z, zf]);
+    (b10, _) = irb_open_block(irb_close_block(b9));
+    (b11, iv) = irb_emit(b10, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+    (b12, acc) = irb_emit(b11, IR[#block_param], TY[#f64], 0, 0, 0, 0, 0);
+    (b13, lc) = irb_emit(b12, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b14, _) = irb_emit(b13, IR[#br_if], TY[#i64], lc, 2, 3, 0, 0);
+    (b15, _) = irb_open_block(irb_close_block(b14));
+    (b16, im) = irb_emit(b15, IR[#mul], TY[#i64], iv, st, 0, 0, 0);
+    (b17, ix) = irb_emit(b16, IR[#add], TY[#i64], im, jj, 0, 0, 0);
+    (b18, of) = irb_emit(b17, IR[#shl], TY[#i64], ix, sh3, 0, 0, 0);
+    (b19, pt) = irb_emit(b18, IR[#add], TY[#i64], ad, of, 0, 0, 0);
+    (b20, v) = irb_emit(b19, IR[#load_f64], TY[#f64], pt, 0, 0, 0, 0);
+    (b21, acc2) = irb_emit(b20, IR[#fadd], TY[#f64], acc, v, 0, 0, 0);
+    (b22, nx) = irb_emit(b21, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b23, _) = em_jmp(b22, 1, [iv, acc], [nx, acc2]);
+    (b24, _) = irb_open_block(irb_close_block(b23));
+    (b25, _) = irb_emit(b24, IR[#ret], TY[#f64], acc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b25))
+}
+
+local test_matmul_ivsr_and_ct_runtime() -> bool {
+    mm_ir = build_matmul_ivsr_ir();
+    (mm_o, mm_s) = optimize_iv_sr_fn(mm_ir);
+    valid_ir(mm_ir)
+        && valid_ir(mm_o)
+        && mm_s.loops_transformed == 1
+        && mm_s.muls_reduced >= 1
+        && mm_s.shifts_reduced >= 1
+        && ct_xor_fold(13, 6) == 11
+}
+
+/// Builds IR for `n = select(a_len < b_len, a_len, b_len); for i in 0..<n` with `i < 0` & `i <u a_len/b_len`.
+local build_min_len_bce_ir() -> IrFunc {
+    b0 = irb_new(false);
+    (b1, al) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, bl) = irb_emit(b1, IR[#param], TY[#i64], 1, 0, 0, 0, 0);
+    (b3, c_lt) = irb_emit(b2, IR[#cmp], TY[#i64], al, bl, CC[#l], 0, 0);
+    (b4, n) = irb_emit(b3, IR[#select], TY[#i64], c_lt, al, bl, 0, 0);
+    (b5, z) = irb_emit(b4, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+    (b6, one) = irb_emit(b5, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    (b7, _) = em_jmp(b6, 1, [7], [z]);
+    (b8, _) = irb_open_block(irb_close_block(b7));
+    (b9, iv) = irb_emit(b8, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+    (b10, lc) = irb_emit(b9, IR[#cmp], TY[#i64], iv, n, CC[#l], 0, 0);
+    (b11, _) = irb_emit(b10, IR[#br_if], TY[#i64], lc, 2, 3, 0, 0);
+    (b12, _) = irb_open_block(irb_close_block(b11));
+    (b13, cn) = irb_emit(b12, IR[#cmp], TY[#i64], iv, z, CC[#l], 0, 0);
+    (b14, ca) = irb_emit(b13, IR[#cmp], TY[#i64], iv, al, CC[#b], 0, 0);
+    (b15, cb) = irb_emit(b14, IR[#cmp], TY[#i64], iv, bl, CC[#b], 0, 0);
+    (b16, _) = irb_emit(b15, IR[#or], TY[#i64], cn, ca, 0, 0, 0);
+    (b17, _) = irb_emit(b16, IR[#or], TY[#i64], b16.ops.len - 1, cb, 0, 0, 0);
+    (b18, nx) = irb_emit(b17, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b19, _) = em_jmp(b18, 1, [iv], [nx]);
+    (b20, _) = irb_open_block(irb_close_block(b19));
+    (b21, _) = irb_emit(b20, IR[#ret], TY[#i64], iv, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b21))
+}
+
+/// Builds stencil IR `if a_len < 3 { ret } else { for i = 1; i < a_len - 1 }` checking `i + off < 0` &
+/// `i + off <u a_len` for `off` in `[-1, 0, 1]` (or `[2]` for negative control when `test_oob` is true).
+local build_stencil_bce_ir(test_oob: bool) -> IrFunc {
+    b0 = irb_new(false);
+    (b1, al) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, z) = irb_emit(b1, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+    (b3, one) = irb_emit(b2, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    (b4, two) = irb_emit(b3, IR[#const_i64], TY[#i64], 0, 0, 0, 2, 0);
+    (b5, three) = irb_emit(b4, IR[#const_i64], TY[#i64], 0, 0, 0, 3, 0);
+    (b6, c3) = irb_emit(b5, IR[#cmp], TY[#i64], al, three, CC[#l], 0, 0);
+    (b7, _) = irb_emit(b6, IR[#br_if], TY[#i64], c3, 4, 1, 0, 0);
+    (b8, _) = irb_open_block(irb_close_block(b7));
+    (b9, lim) = irb_emit(b8, IR[#sub], TY[#i64], al, one, 0, 0, 0);
+    (b10, _) = em_jmp(b9, 2, [9], [one]);
+    (b11, _) = irb_open_block(irb_close_block(b10));
+    (b12, iv) = irb_emit(b11, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+    (b13, lc) = irb_emit(b12, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b14, _) = irb_emit(b13, IR[#br_if], TY[#i64], lc, 3, 4, 0, 0);
+    (b15, _) = irb_open_block(irb_close_block(b14));
+    b16 = if test_oob {
+        (g1, ip2) = irb_emit(b15, IR[#add], TY[#i64], iv, two, 0, 0, 0);
+        (g2, _) = irb_emit(g1, IR[#cmp], TY[#i64], ip2, al, CC[#b], 0, 0);
+        g2
+    } else {
+        (g1, im1) = irb_emit(b15, IR[#sub], TY[#i64], iv, one, 0, 0, 0);
+        (g2, ip1) = irb_emit(g1, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+        (g3, _) = irb_emit(g2, IR[#cmp], TY[#i64], im1, z, CC[#l], 0, 0);
+        (g4, _) = irb_emit(g3, IR[#cmp], TY[#i64], iv, z, CC[#l], 0, 0);
+        (g5, _) = irb_emit(g4, IR[#cmp], TY[#i64], ip1, z, CC[#l], 0, 0);
+        (g6, _) = irb_emit(g5, IR[#cmp], TY[#i64], im1, al, CC[#b], 0, 0);
+        (g7, _) = irb_emit(g6, IR[#cmp], TY[#i64], iv, al, CC[#b], 0, 0);
+        (g8, _) = irb_emit(g7, IR[#cmp], TY[#i64], ip1, al, CC[#b], 0, 0);
+        g8
+    };
+    (b17, nx) = irb_emit(b16, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b18, _) = em_jmp(b17, 2, [iv], [nx]);
+    (b19, _) = irb_open_block(irb_close_block(b18));
+    (b20, _) = irb_emit(b19, IR[#ret], TY[#i64], z, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b20))
+}
+
+/// Builds stencil IV-SR IR reading `a_data + ((i - 1) << 3)`, `a_data + (i << 3)`, `a_data + ((i + 1) << 3)`.
+local build_stencil_ivsr_ir(cs: bool) -> IrFunc {
+    b0 = irb_new(cs);
+    (b1, ad) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, lim) = irb_emit(b1, IR[#param], TY[#i64], 1, 0, 0, 0, 0);
+    (b3, one) = irb_emit(b2, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    (b4, sh3) = irb_emit(b3, IR[#const_i64], TY[#i64], 0, 0, 0, 3, 0);
+    (b5, zf) = irb_emit(b4, IR[#const_f64], TY[#f64], 0, 0, 0, 0, 0);
+    (b6, _) = em_jmp(b5, 1, [6, 7], [one, zf]);
+    (b7, _) = irb_open_block(irb_close_block(b6));
+    (b8, iv) = irb_emit(b7, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+    (b9, acc) = irb_emit(b8, IR[#block_param], TY[#f64], 0, 0, 0, 0, 0);
+    (b10, lc) = irb_emit(b9, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b11, _) = irb_emit(b10, IR[#br_if], TY[#i64], lc, 2, 3, 0, 0);
+    (b12, _) = irb_open_block(irb_close_block(b11));
+    (b13, im1) = irb_emit(b12, IR[#sub], TY[#i64], iv, one, 0, 0, 0);
+    (b14, nx) = irb_emit(b13, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b15, om1) = irb_emit(b14, IR[#shl], TY[#i64], im1, sh3, 0, 0, 0);
+    (b16, pm1) = irb_emit(b15, IR[#add], TY[#i64], ad, om1, 0, 0, 0);
+    (b17, v0) = irb_emit(b16, IR[#load_f64], TY[#f64], pm1, 0, 0, 0, 0);
+    (b18, op1) = irb_emit(b17, IR[#shl], TY[#i64], nx, sh3, 0, 0, 0);
+    (b19, pp1) = irb_emit(b18, IR[#add], TY[#i64], ad, op1, 0, 0, 0);
+    (b20, v2) = irb_emit(b19, IR[#load_f64], TY[#f64], pp1, 0, 0, 0, 0);
+    (b21, s0) = irb_emit(b20, IR[#fadd], TY[#f64], v0, v2, 0, 0, 0);
+    (b22, acc2) = irb_emit(b21, IR[#fadd], TY[#f64], acc, s0, 0, 0, 0);
+    (b23, _) = em_jmp(b22, 1, [iv, acc], [nx, acc2]);
+    (b24, _) = irb_open_block(irb_close_block(b23));
+    (b25, _) = irb_emit(b24, IR[#ret], TY[#f64], acc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b25))
+}
+
+/// Builds clean flat `dot_f64` IR for non-contracting 4x unroll verification.
+local build_dot_unroll_ir(cs: bool) -> IrFunc {
+    f0 = irb_finish(irb_new(cs)) with {
+        host_features = K[#avx],
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+    };
+    f1 = lu_ir_p(
+        lu_ir_p(lu_ir_p(f0, IR[#param], 0, 0, 0, 0), IR[#param], 1, 0, 0, 0),
+        IR[#param],
+        2,
+        0,
+        0,
+        0,
+    );
+    f2 = lu_ir_push(f1, IR[#param], TY[#f64], 3, 0, 0, 0, 0);
+    (iv0, f3) = (f2.ops.len, lu_ir_p(f2, IR[#const_i64], 0, 0, 0, 0));
+    hs = f3.ops.len + 1;
+    f4 = lu_ir_close(lu_ir_jmp(f3, 1, [hs, hs + 1], [iv0, 3]), 0);
+    f5 = lu_ir_push(lu_ir_p(f4, IR[#block_param], 0, 0, 0, 0), IR[#block_param], TY[#f64], 0, 0, 0, 0, 0);
+    ci = f5.ops.len;
+    f6 = lu_ir_close(lu_ir_p(lu_ir_p(f5, IR[#cmp], hs, 2, CC[#l], 0), IR[#br_if], ci, 2, 3, 0), hs);
+    bs = f6.ops.len;
+    b1 = lu_ir_p(lu_ir_p(f6, IR[#const_i64], 0, 0, 0, 3), IR[#shl], hs, bs, 0, 0);
+    b2 = lu_ir_push(lu_ir_p(b1, IR[#add], 0, bs + 1, 0, 0), IR[#load_f64], TY[#f64], bs + 2, 0, 0, 0, 0);
+    b3 = lu_ir_push(lu_ir_p(b2, IR[#add], 1, bs + 1, 0, 0), IR[#load_f64], TY[#f64], bs + 4, 0, 0, 0, 0);
+    b4 = lu_ir_push(b3, IR[#fmul], TY[#f64], bs + 3, bs + 5, 0, 0, 0);
+    b5 = lu_ir_push(b4, IR[#fadd], TY[#f64], hs + 1, bs + 6, 0, 0, 0);
+    c1 = b5.ops.len;
+    b6 = lu_ir_p(lu_ir_p(b5, IR[#const_i64], 0, 0, 0, 1), IR[#add], hs, c1, 0, 0);
+    b7 = lu_ir_close(lu_ir_jmp(b6, 1, [hs, hs + 1], [c1 + 1, bs + 7]), bs);
+    lu_ir_close(lu_ir_push(b7, IR[#ret], TY[#f64], hs + 1, 0, 0, 0, 0), b7.ops.len)
+}
+
+/// Verifies BCE (`min`, stencil, negative controls #1/#2), IV-SR (`i-1`, `i+1`), non-contracting 4x unroll,
+/// and `@cryptosafe` skip (negative control #4).
+local test_ir_passes_and_neg_controls() -> int {
+    // 1. BCE on `n = min(a.len, b.len)`.
+    min_ir = build_min_len_bce_ir();
+    (min_o, min_s) = optimize_iv_nonneg_bce_fn_ext(min_ir, 0, []);
+    (min_sc, _) = optimize_sccp_workspace([min_o]);
+    ok_min = valid_ir(min_ir)
+        && valid_ir(min_o)
+        && valid_ir(min_sc[0])
+        && min_s.neg_checks_stripped == 1
+        && min_s.len_cmps_stripped == 2
+        && cnt_op(min_o, IR[#cmp]) == 2;
+    // 2. BCE on stencil `i = 1; i < a.len - 1` reading `a[i-1], a[i], a[i+1]`.
+    st_ir = build_stencil_bce_ir(false);
+    (st_o, st_s) = optimize_iv_nonneg_bce_fn(st_ir);
+    ok_st = valid_ir(st_ir)
+        && valid_ir(st_o)
+        && st_s.neg_checks_stripped == 3
+        && st_s.len_cmps_stripped == 3
+        && st_s.cmps_folded == 6;
+    // 3. Negative Control #2: `a[i + 2]` when `i < a.len - 1` MUST NOT fold.
+    neg2_ir = build_stencil_bce_ir(true);
+    (neg2_o, neg2_s) = optimize_iv_nonneg_bce_fn(neg2_ir);
+    ok_neg2 = valid_ir(neg2_o) && neg2_s.len_cmps_stripped == 0 && neg2_s.cmps_folded == 0;
+    // 4. Negative Control #1: unbounded `i` (negative init `-3`) MUST NOT fold `< 0` or `<u len`.
+    b0 = irb_new(false);
+    (b1, n0) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, m3) = irb_emit(b1, IR[#const_i64], TY[#i64], 0, 0, 0, -3, 0);
+    (b3, z0) = irb_emit(b2, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+    (b4, one) = irb_emit(b3, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    (b5, _) = em_jmp(b4, 1, [5], [m3]);
+    (b6, _) = irb_open_block(irb_close_block(b5));
+    (b7, iv) = irb_emit(b6, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+    (b8, c0) = irb_emit(b7, IR[#cmp], TY[#i64], iv, n0, CC[#l], 0, 0);
+    (b9, _) = irb_emit(b8, IR[#br_if], TY[#i64], c0, 2, 3, 0, 0);
+    (b10, _) = irb_open_block(irb_close_block(b9));
+    (b11, _) = irb_emit(b10, IR[#cmp], TY[#i64], iv, z0, CC[#l], 0, 0);
+    (b12, _) = irb_emit(b11, IR[#cmp], TY[#i64], iv, n0, CC[#b], 0, 0);
+    (b13, nx) = irb_emit(b12, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b14, _) = em_jmp(b13, 1, [iv], [nx]);
+    (b15, _) = irb_open_block(irb_close_block(b14));
+    (b16, _) = irb_emit(b15, IR[#ret], TY[#i64], iv, 0, 0, 0, 0);
+    neg1_ir = irb_finish(irb_close_block(b16));
+    (neg1_o, neg1_s) = optimize_iv_nonneg_bce_fn(neg1_ir);
+    ok_neg1 = valid_ir(neg1_o) && neg1_s.cmps_folded == 0;
+    // 5. IV-SR on stencil `i - 1` and `i + 1` pointer stepping.
+    sr_ir = build_stencil_ivsr_ir(false);
+    (sr_o, sr_s) = optimize_iv_sr_fn(sr_ir);
+    ok_sr = valid_ir(sr_o) && sr_s.loops_transformed == 1 && sr_s.shifts_reduced >= 2;
+    // 6. Non-contracting 4x unrolling (`loop_unroll` & `v12_noncontract`): 0 FMA, exact single-acc order.
+    dot_ir = build_dot_unroll_ir(false);
+    (u_o, u_s) = optimize_loop_unroll4_with_stats(dot_ir, UNROLL4_DEFAULT_MAX_BODY_OPS);
+    (v_o, v_s) = run_ir_opt_v12_noncontract_unroll4_with_stats(dot_ir, []);
+    ok_unr = valid_ir(u_o)
+        && u_s.loops_unrolled == 1
+        && cnt_op(u_o, IR[#fma]) == 0
+        && valid_ir(v_o)
+        && v_s.loops_rewritten == 1
+        && v_s.fma_ops_emitted == 0
+        && cnt_op(v_o, IR[#fma]) == 0
+        && cnt_op(v_o, IR[#fadd]) == 5
+        && cnt_op(v_o, IR[#fmul]) == 5;
+    // 7. Negative Control #4: `@cryptosafe` skipped verbatim across all 4 passes.
+    cs_ir = build_dot_unroll_ir(true);
+    (c1, s1) = optimize_iv_nonneg_bce_fn(cs_ir);
+    (c2, s2) = optimize_iv_sr_fn(build_stencil_ivsr_ir(true));
+    (c3, s3) = optimize_loop_unroll4_with_stats(cs_ir, UNROLL4_DEFAULT_MAX_BODY_OPS);
+    (c4, s4) = run_ir_opt_v12_noncontract_unroll4_with_stats(cs_ir, []);
+    ok_cs = s1.fns_skipped_cryptosafe == 1
+        && c1.ops.len == cs_ir.ops.len
+        && s2.fns_skipped_cryptosafe == 1
+        && s3.fns_skipped_cryptosafe == 1
+        && c3.ops.len == cs_ir.ops.len
+        && s4.fns_skipped_cryptosafe == 1
+        && c4.ops.len == cs_ir.ops.len;
+    if !ok_min { 31 } else if !ok_st { 32 } else if !ok_neg2 { 33 } else if !ok_neg1 { 34 } else if !ok_sr {
+        35
+    } else if !ok_unr { 36 } else if !ok_cs { 37 } else { 0 }
+}
+
+/// Entrypoint for `w77_perf_bce_ivsr_unroll4_slp` strict RTG tests; returns `0` on full pass.
+main() -> int {
+    if !test_runtime_kernels_and_epilogue() { 1 } else if !test_matmul_ivsr_and_ct_runtime() { 2 } else {
+        test_ir_passes_and_neg_controls()
+    }
+}
