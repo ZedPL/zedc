@@ -1,0 +1,281 @@
+//! Beyond-Perceus zero-alias `rc_pass` optimizations (`PortCaps = []`):
+//! 1. Trivial loop-invariant RC `IR_BLOCK_PARAM` simplification (`rza_simplify_inv_rc_phis`) before Perceus
+//!    liveness, enabling read-only loop-carried containers to elide per-loop phi RC and infer borrowed
+//!    parameters cleanly while failing closed on COW mutations (`xs' = xs.push(...)`).
+//! 2. Whole-function multi-block borrowed-load RC elision (`rza_elide_multiblock_loads`) eliminating
+//!    `s1_rc_dup`/`s1_rc_drop` across multi-block checked array/string/field reads whenever the owning
+//!    container stays strictly live, unmutated, and unconsumed across the loaded value's entire lifetime.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{
+    IR_BLOCK_PARAM,
+    IR_CALL_INDIRECT,
+    IR_CONST_I64,
+    IR_JMP,
+    IR_RODATA_ADDR,
+    IR_TAIL_CALL_INDIRECT,
+    TY_I64,
+    ir_uses_a0,
+    ir_uses_a1,
+    ir_uses_a2,
+    ir_uses_call_args,
+};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_pass.{RcAnalysis};
+import stage1_driver.rc_pass_live.{compute_block_live_after};
+import stage1_driver.rc_zero_alias_pass_helpers.{
+    rza_build_load_scan_meta,
+    rza_no_conflict_while_live,
+    rza_owner_covers_v_liveness,
+    rza_resolve_load_owner,
+};
+
+local collect_tag_refs(b: IrBuilder) -> Set(int) = loop v {
+    initial .s: Set(int) = Set();
+    while v < b.ops.len;
+    t = gi(b.vreg_rc_tag, v, -1);
+    if t >= 0 {
+        s*.insert(t);
+    };
+}.s;
+
+local find_inv_phi_repl(b: IrBuilder, vb: [int], dom: DomTree) -> [int] {
+    n = b.ops.len;
+    tag_refs = collect_tag_refs(b);
+    in_src = loop k {
+        initial .src = fill_ints(n, -1);
+        initial .bad = fill_ints(n, 0);
+        while k < b.phi_dsts.len;
+        (d, s) = (gi(b.phi_dsts, k, -1), gi(b.phi_srcs, k, -1));
+        if d >= 0 && d < n && s != d {
+            cur = gi(src, d, -1);
+            if s < 0 || s >= n {
+                bad' = si(bad, d, 1);
+            } else if cur < 0 {
+                src' = si(src, d, s);
+            } else if cur != s {
+                bad' = si(bad, d, 1);
+            };
+        };
+    };
+    raw = loop v {
+        initial .rep = fill_ints(n, -1);
+        while v < n;
+        s = gi(in_src.src, v, -1);
+        if gi(b.ops, v, -1) == IR_BLOCK_PARAM
+            && gi(in_src.bad, v, 0) == 0
+            && s >= 0
+            && s < v
+            && gi(b.secret, v, 0) == 0
+            && gi(b.secret, s, 0) == 0
+            && !tag_refs.contains(v)
+            && gi(b.types, v, TY_I64) == gi(b.types, s, TY_I64) {
+            (bv, bs) = (gi(vb, v, -1), gi(vb, s, -1));
+            (kv, ks) = (gi(b.vreg_rc, v, 0), gi(b.vreg_rc, s, 0));
+            sop = gi(b.ops, s, -1);
+            rc_ok = kv < RC_KIND[#tagZero]
+                && (kv == RC_KIND[#none]
+                    || kv == ks
+                    || kv == RC_KIND[#ptr]
+                        && (sop == IR_RODATA_ADDR || sop == IR_CONST_I64 && gi(b.imm, s, -1) == 0));
+            if rc_ok && bs >= 0 && bv >= 0 && bs != bv && ir_dom_dominates(dom, bs, bv) {
+                rep' = si(rep, v, s);
+            };
+        };
+    }.rep;
+    loop v {
+        initial .out = fill_ints(n, -1);
+        while v < n;
+        r0 = gi(raw, v, -1);
+        if r0 >= 0 {
+            ch = loop step {
+                initial .cur = r0;
+                while step < 8 && gi(raw, cur, -1) >= 0;
+                cur' = gi(raw, cur, -1);
+            }.cur;
+            if ch >= 0 && ch < v && gi(raw, ch, -1) < 0 {
+                out' = si(out, v, ch);
+            };
+        };
+    }.out
+}
+
+local emit_phi_simp_inst(b0: IrBuilder, nb: IrBuilder, vm: [int], rep: [int], idx: int) -> (IrBuilder, int) {
+    (op, u0, u1, u2) = (gi(b0.ops, idx, 0), gi(b0.a0, idx, 0), gi(b0.a1, idx, 0), gi(b0.a2, idx, 0));
+    (ty, im, sec) = (gi(b0.types, idx, TY_I64), gi(b0.imm, idx, 0), gi(b0.secret, idx, 0));
+    if op == IR_JMP {
+        ph = loop k {
+            initial .ds: [int] = [];
+            initial .ss: [int] = [];
+            while k < u2;
+            (od, os) = (gi(b0.phi_dsts, u1 + k, 0), gi(b0.phi_srcs, u1 + k, 0));
+            if gi(rep, od, -1) < 0 {
+                (ds', ss') = (ds.push(od), ss.push(gi(vm, os, 0)));
+            };
+        };
+        (b1, ji) = irb_emit_jmp_placeholder(nb);
+        (irb_patch_jmp_phi(b1, ji, u0, ph.ds, ph.ss), ji)
+    } else if ir_uses_call_args(op) {
+        ra = for k in 0..<u2 { gi(vm, gi(b0.call_args, u1 + k, 0), 0) };
+        (b1, cs, cl) = irb_push_call_args(nb, ra);
+        m0 = if op == IR_CALL_INDIRECT || op == IR_TAIL_CALL_INDIRECT then gi(vm, u0, 0) else u0;
+        irb_emit(b1, op, ty, m0, cs, cl, im, sec)
+    } else {
+        m0 = if ir_uses_a0(op) then gi(vm, u0, u0) else u0;
+        m1 = if ir_uses_a1(op) then gi(vm, u1, u1) else u1;
+        m2 = if ir_uses_a2(op) then gi(vm, u2, u2) else u2;
+        irb_emit(nb, op, ty, m0, m1, m2, im, sec)
+    }
+}
+
+local rebuild_inv_phi_builder(b0: IrBuilder, rep: [int]) -> IrBuilder {
+    st = loop blk {
+        initial .nb = irb_new(b0.cryptosafe) with { host_features = b0.host_features };
+        initial .vm = fill_ints(b0.ops.len, -1);
+        initial .tags: [int] = [];
+        while blk < b0.block_start.len;
+        (nb0, _) = if blk == 0 then (nb, 0) else irb_open_block(nb);
+        (bs, bl) = (gi(b0.block_start, blk, 0), gi(b0.block_len, blk, 0));
+        bst = loop j {
+            initial .b = nb0;
+            initial .m = vm;
+            initial .tg = tags;
+            while j < bl;
+            idx = bs + j;
+            r = gi(rep, idx, -1);
+            if r >= 0 {
+                m' = si(m, idx, gi(m, r, 0));
+            } else {
+                (b1, nv) = emit_phi_simp_inst(b0, b, m, rep, idx);
+                b2 = b1 with {
+                    vreg_rc = si(b1.vreg_rc, nv, gi(b0.vreg_rc, idx, 0)),
+                    vreg_rc_aux = si(b1.vreg_rc_aux, nv, gi(b0.vreg_rc_aux, idx, 0)),
+                };
+                op = gi(b0.ops, idx, 0);
+                b' = if j == bl - 1 && op != IR_JMP then irb_close_block(b2) else b2;
+                (m', tg') = (si(m, idx, nv), tg.push(gi(b0.vreg_rc_tag, idx, -1)));
+            };
+        };
+        (nb', vm', tags') = (bst.b, bst.m, bst.tg);
+    };
+    rpd = for k in 0..<st.nb.phi_dsts.len { gi(st.vm, gi(st.nb.phi_dsts, k, 0), 0) };
+    rtg = for k in 0..<st.tags.len {
+        ot = gi(st.tags, k, -1);
+        if ot >= 0 then gi(st.vm, ot, -1) else -1
+    };
+    rpv = for k in 0..<b0.rc_patch_vreg.len { gi(st.vm, gi(b0.rc_patch_vreg, k, 0), 0) };
+    st.nb with {
+        phi_dsts = rpd,
+        vreg_rc_tag = rtg,
+        rc_tables = b0.rc_tables,
+        rc_patch_vreg = rpv,
+        rc_patch_tbl = b0.rc_patch_tbl,
+    }
+}
+
+/// Simplifies trivial dominating loop-invariant `IR_BLOCK_PARAM`s in [b0] before `rc_analyze_fn`. Skips
+/// `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+rza_simplify_inv_rc_phis(b0: IrBuilder) -> IrBuilder {
+    if b0.cryptosafe
+        || b0.ops.len == 0
+        || b0.block_start.len <= 1
+        || b0.phi_dsts.len == 0
+        || b0.secret_arr_vregs.len > 0 {
+        return b0;
+    };
+    f0 = irb_finish(b0);
+    match (ir_build_block_map(f0), ir_build_dom_tree(f0)) {
+        ((vb is [int]), (dom is DomTree)) -> {
+            rep = find_inv_phi_repl(b0, vb, dom);
+            any = loop i {
+                initial .h = false;
+                while i < rep.len && !h;
+                h' = gi(rep, i, -1) >= 0;
+            }.h;
+            if !any { b0 } else {
+                cand = rebuild_inv_phi_builder(b0, rep);
+                if ir_validate(irb_finish(cand)) is [int] then cand else b0
+            }
+        },
+        _ -> b0,
+    }
+}
+
+/// Whole-function multi-block borrowed-load RC elision wired into `rc_finish_fn`. Marks provably
+/// non-escaping, owner-covered `IR_LOAD_I64` vregs in `skip_rc` and filters them from `all_rc` (preventing
+/// empty critical-edge trampolines). Skips `@cryptosafe` functions verbatim.
+rza_elide_multiblock_loads(
+    b: IrBuilder,
+    an: RcAnalysis,
+    fn_cnt: int,
+    exts: ExtPool,
+    all_rc0: [int],
+    skip_rc0: [int],
+) -> ([int], [int]) {
+    if b.cryptosafe || b.ops.len == 0 || b.block_start.len == 0 {
+        return (all_rc0, skip_rc0);
+    };
+    meta = rza_build_load_scan_meta(b, an, fn_cnt, exts, skip_rc0);
+    if meta.use_map.len == 0 {
+        return (all_rc0, skip_rc0);
+    };
+    la_blks = for blk in 0..<b.block_start.len { compute_block_live_after(b, an, blk) };
+    fin = loop rd {
+        initial .sk = skip_rc0;
+        initial .roots: Map(int, int) = Map();
+        initial .elided: Set(int) = Set();
+        initial .ch = true;
+        while rd < 4 && ch;
+        st = loop k {
+            initial .s = sk;
+            initial .r = roots;
+            initial .el = elided;
+            initial .c = false;
+            while k < meta.cands.len;
+            v = gi(meta.cands, k, -1);
+            if v >= 0 && gi(s, v, 0) == 0 && !meta.bad_v.contains(v) {
+                uses = match meta.use_map.get(v) { #notFound -> [], xs -> xs };
+                base = gi(b.a0, v, -1);
+                (owner, is_der) = rza_resolve_load_owner(b, an, base, r);
+                if uses.len > 0
+                    && owner >= 0
+                    && owner != v
+                    && rza_owner_covers_v_liveness(b, an, la_blks, meta.vb, v, owner, uses)
+                    && rza_no_conflict_while_live(b, an, la_blks, meta, v, base, owner, is_der) {
+                    (s', el', c') = (si(s, v, 1), el.insert(v), true);
+                    if !is_der {
+                        r' = r.set(v, owner);
+                    };
+                };
+            };
+        };
+        (sk', roots', elided', ch') = (st.s, st.r, st.el, st.c);
+    };
+    if fin.elided.len == 0 { (all_rc0, skip_rc0) } else {
+        all_rc1 = loop k {
+            initial .out: [int] = [];
+            while k < all_rc0.len;
+            v = gi(all_rc0, k, -1);
+            if !fin.elided.contains(v) {
+                out*.push(v);
+            };
+        }.out;
+        (all_rc1, fin.sk)
+    }
+}

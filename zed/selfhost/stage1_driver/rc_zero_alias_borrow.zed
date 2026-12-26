@@ -1,0 +1,443 @@
+//! Beyond-Perceus zero-alias borrowed-load & call-prologue helpers (`PortCaps = []`) for
+//! `rc_borrow_analyze.zed` and `rc_borrow_loads.zed`:
+//! 1. Pure-ALU `rza_is_dup_prologue` scanning across non-mem, non-call, non-secret argument arithmetic.
+//! 2. Transitive borrowed-param load chain seeding (`rr`) through already-elided `IR[#load_i64]`s.
+//! 3. CFG-aware initializing-store-tolerant & cross-block/loop owner-liveness borrowed-load RC elision,
+//!    strictly gated by `ir_validate` AND `ir_verify_no_interior_uaf` (zero UAF, zero leaks).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_interior_borrow.{ir_verify_no_interior_uaf};
+import stage1_driver.rc_meta.{rc_inst_forces_owned};
+import stage1_driver.rc_meta_syms.{rc_arr_base_of, rc_ext_nm, rc_has_bit, rc_inst_uses_v, rc_unary_arg};
+
+/// Returns `true` iff instruction [pos] in [irf] is safe to step past when matching caller `dup` to `call`.
+rza_is_dup_prologue(irf: IrFunc, pos: int, fc: int, exts: ExtPool) -> bool {
+    op = gi(irf.ops, pos, 0);
+    if gi(irf.secret, pos, 0) != 0 { false } else if op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#rodata_addr]
+        || op == IR[#rodata_f64] { true } else if op == IR[#call] {
+        nm = rc_ext_nm(exts, fc, gi(irf.a0, pos, -1));
+        nm == "s1_rc_dup" || nm == "s1_int_dup" || nm == "s1_rc_dup_tagged" || nm == "s1_rc_dup_taglist"
+    } else if gi(irf.imm, pos, 0) == IR_INT_CHECKED { false } else {
+        op >= IR[#add] && op <= IR[#cmp]
+            || op >= IR[#fadd] && op <= IR[#fcmp]
+            || op == IR[#i2f]
+            || op == IR[#f2i]
+            || op == IR[#f64_from_bits]
+            || op == IR[#f64_to_bits]
+            || op >= IR[#popcnt] && op <= IR[#tzcnt]
+    }
+}
+
+local blk_succs(irf: IrFunc, b: int) -> (int, int) {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if bl <= 0 { (-1, -1) } else {
+        ti = bs + bl - 1;
+        op = gi(irf.ops, ti, -1);
+        if op == IR[#jmp] { (gi(irf.a0, ti, -1), -1) } else if op == IR[#br_if] {
+            (gi(irf.a1, ti, -1), gi(irf.a2, ti, -1))
+        } else { (-1, -1) }
+    }
+}
+
+local collect_vblk_and_mut(irf: IrFunc) -> ([int], Set(int)) {
+    vb = loop b {
+        initial .m: [int] = [];
+        while b < irf.num_blocks;
+        bl = gi(irf.block_len, b, 0);
+        m' = loop k {
+            initial .x = m;
+            while k < bl;
+            x' = x.push(b);
+        }.x;
+    }.m;
+    ms = loop i {
+        initial .s: Set(int) = Set();
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, 0);
+        if op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] {
+            s*.insert(gi(irf.a0, i, -1));
+            (dp, arr) = rc_arr_base_of(irf, gi(irf.a0, i, -1));
+            if dp >= 0 {
+                s*.insert(dp);
+                s*.insert(arr);
+            };
+        };
+    }.s;
+    (vb, ms)
+}
+
+local inst_uses_or_phi(irf: IrFunc, i: int, v: int) -> bool = if gi(irf.ops, i, 0) == IR[#jmp] {
+    (ps, pl) = (gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+    loop k {
+        initial .h = false;
+        while k < pl && !h;
+        h' = gi(irf.phi_srcs, ps + k, -1) == v;
+    }.h
+} else { rc_inst_uses_v(irf, i, v) };
+
+local is_any_drop_of(irf: IrFunc, i: int, owner: int, fc: int, exts: ExtPool, syms: [int]) -> bool {
+    (drop_s, idrop_s) = (gi(syms, 1, -1), gi(syms, 3, -1));
+    if rc_unary_arg(irf, i, drop_s) == owner || rc_unary_arg(irf, i, idrop_s) == owner { true } else if gi(
+        irf.ops,
+        i,
+        0,
+    )
+        == IR[#call] {
+        nm = rc_ext_nm(exts, fc, gi(irf.a0, i, -1));
+        (nm == "s1_rc_drop_tagged" || nm == "s1_rc_drop_taglist")
+            && gi(irf.a2, i, 0) >= 2
+            && gi(irf.call_args, gi(irf.a1, i, 0) + 1, -1) == owner
+    } else { false }
+}
+
+local is_mut_conflict(irf: IrFunc, idx: int, v: int, base: int, owner: int, is_der: bool) -> bool {
+    op = gi(irf.ops, idx, 0);
+    if op != IR[#store_i64] && op != IR[#store_f64] && op != IR[#wipe] { false } else {
+        a0 = gi(irf.a0, idx, -1);
+        (_, sarr) = rc_arr_base_of(irf, a0);
+        hit = a0 == owner || a0 == base || sarr == owner || sarr == base;
+        if !hit { false } else {
+            disj = !is_der
+                && base == owner
+                && op == IR[#store_i64]
+                && a0 == owner
+                && gi(irf.imm, idx, -1) != gi(irf.imm, v, -2);
+            !disj
+        }
+    }
+}
+
+/// Seeds and propagates already-elided borrowed-param container loads into [rr0] so multi-hop chains
+/// (`nd -> nd.left -> pay_left` in `tree_sum`) retain borrowed-lifetime provenance.
+local expand_borrowed_roots(
+    irf: IrFunc,
+    fc: int,
+    exts: ExtPool,
+    rm: [int],
+    im: [int],
+    syms: [int],
+    mut_s: Set(int),
+    rr0: Set(int),
+) -> Set(int) {
+    (dup_s, drop_s, idup_s, idrop_s) = (gi(syms, 0, -1), gi(syms, 1, -1), gi(syms, 2, -1), gi(syms, 3, -1));
+    n = irf.ops.len;
+    loop rd {
+        initial .rr = rr0;
+        initial .ch = true;
+        while rd < 6 && ch;
+        st = loop v {
+            initial .cur = rr;
+            initial .c = false;
+            while v < n;
+            if gi(irf.ops, v, 0) == IR[#load_i64]
+                && gi(irf.secret, v, 0) == 0
+                && !cur.contains(v)
+                && !mut_s.contains(v) {
+                base = gi(irf.a0, v, -1);
+                (_, arr) = rc_arr_base_of(irf, base);
+                pok = !mut_s.contains(base)
+                    && (cur.contains(base) || arr >= 0 && !mut_s.contains(arr) && cur.contains(arr));
+                if pok {
+                    clean = loop j {
+                        initial .ok = true;
+                        while j < n && ok;
+                        bad = rc_unary_arg(irf, j, dup_s) == v
+                            || rc_unary_arg(irf, j, drop_s) == v
+                            || rc_unary_arg(irf, j, idup_s) == v
+                            || rc_unary_arg(irf, j, idrop_s) == v
+                            || rc_inst_forces_owned(irf, j, v, 1, fc, exts, rm, im);
+                        ok' = !bad;
+                    }.ok;
+                    if clean {
+                        (cur', c') = (cur.insert(v), true);
+                    };
+                };
+            };
+        };
+        (rr', ch') = (st.cur, st.c);
+    }.rr
+}
+
+local owner_live_after_drop(irf: IrFunc, vb: [int], db: int, d: int, owner: int) -> bool {
+    (bs, bl) = (gi(irf.block_start, db, 0), gi(irf.block_len, db, 0));
+    in_blk = loop k {
+        initial .h = false;
+        while d + 1 + k < bs + bl && !h;
+        h' = inst_uses_or_phi(irf, d + 1 + k, owner);
+    }.h;
+    if in_blk { true } else {
+        redef_b = if owner >= 0 && gi(irf.ops, owner, 0) == IR[#block_param] then gi(vb, owner, -1) else -1;
+        (s0, s1) = blk_succs(irf, db);
+        wl0: [int] = [];
+        wl1 = if s0 >= 0 && s0 != redef_b then wl0.push(s0) else wl0;
+        wl2 = if s1 >= 0 && s1 != redef_b then wl1.push(s1) else wl1;
+        loop {
+            initial .vis = fill_ints(irf.num_blocks, 0);
+            initial .wl = wl2;
+            initial .hd = 0;
+            initial .hit = false;
+            while hd < wl.len && !hit;
+            b = gi(wl, hd, -1);
+            hd' = hd + 1;
+            if b >= 0 && b < irf.num_blocks && b != redef_b && gi(vis, b, 1) == 0 {
+                vis' = si(vis, b, 1);
+                (bbs, bbl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+                u = loop k {
+                    initial .f = false;
+                    while k < bbl && !f;
+                    f' = inst_uses_or_phi(irf, bbs + k, owner);
+                }.f;
+                if u {
+                    hit' = true;
+                } else {
+                    (n0, n1) = blk_succs(irf, b);
+                    w1 = if n0 >= 0 && n0 != redef_b then wl.push(n0) else wl;
+                    wl' = if n1 >= 0 && n1 != redef_b then w1.push(n1) else w1;
+                };
+            };
+        }.hit
+    }
+}
+
+local build_drop_blk_map(irf: IrFunc, vb: [int], dps: [int]) -> ([int], Set(int), bool) {
+    st = loop k {
+        initial .fd = fill_ints(irf.num_blocks, -1);
+        initial .ds: Set(int) = Set();
+        initial .ok = dps.len > 0;
+        while k < dps.len && ok;
+        d = gi(dps, k, -1);
+        db = gi(vb, d, -1);
+        if d < 0 || db < 0 || gi(fd, db, -1) >= 0 {
+            ok' = false;
+        } else {
+            (fd', ds') = (si(fd, db, d), ds.insert(d));
+        };
+    };
+    (st.fd, st.ds, st.ok)
+}
+
+/// Verifies via forward CFG walk from `(vb[v], v + 2)` stopping at [dps] that: (1) every path reaches a drop
+/// in [dps] without exiting or looping back to `v`, (2) `owner` is never dropped, consumed, or conflictingly
+/// mutated inside `[v .. dps]`, (3) `owner` remains live after every `d` in [dps], and (4) `v` has no use
+/// outside `[v .. dps]`.
+local cfg_local_owner_alive(
+    irf: IrFunc,
+    fc: int,
+    exts: ExtPool,
+    rm: [int],
+    im: [int],
+    syms: [int],
+    vb: [int],
+    v: int,
+    dps: [int],
+    owner: int,
+    base: int,
+    is_der: bool,
+) -> bool {
+    vblk = gi(vb, v, -1);
+    (fd, ds, dm_ok) = build_drop_blk_map(irf, vb, dps);
+    if !dm_ok || vblk < 0 || owner < 0 || owner == v {
+        return false;
+    };
+    fd_v = gi(fd, vblk, -1);
+    if fd_v >= 0 && fd_v <= v + 1 {
+        return false;
+    };
+    walk = loop {
+        initial .vis = fill_ints(irf.num_blocks, 0);
+        initial .wl = [vblk];
+        initial .hd = 0;
+        initial .ok = true;
+        while hd < wl.len && ok;
+        b = gi(wl, hd, -1);
+        hd' = hd + 1;
+        if b < 0 || b >= irf.num_blocks {
+            ok' = false;
+        } else if gi(vis, b, 1) == 0 {
+            vis' = si(vis, b, 1);
+            (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+            st_i = if b == vblk then v + 2 else bs;
+            d_b = gi(fd, b, -1);
+            en_i = if d_b >= 0 then d_b + 1 else bs + bl;
+            scan_ok = loop {
+                initial idx = st_i;
+                initial .g = true;
+                while idx < en_i && g;
+                bad = is_any_drop_of(irf, idx, owner, fc, exts, syms)
+                    || rc_inst_forces_owned(irf, idx, owner, 1, fc, exts, rm, im)
+                    || is_mut_conflict(irf, idx, v, base, owner, is_der);
+                (g', idx') = (!bad, idx + 1);
+            }.g;
+            if !scan_ok {
+                ok' = false;
+            } else if d_b < 0 {
+                (s0, s1) = blk_succs(irf, b);
+                if s0 < 0 || s0 == vblk || s1 == vblk {
+                    ok' = false;
+                } else {
+                    w1 = wl.push(s0);
+                    wl' = if s1 >= 0 then w1.push(s1) else w1;
+                };
+            };
+        };
+    };
+    if !walk.ok { false } else {
+        live_ok = loop k {
+            initial .g = true;
+            while k < dps.len && g;
+            d = gi(dps, k, -1);
+            g' = owner_live_after_drop(irf, vb, gi(vb, d, -1), d, owner);
+        }.g;
+        live_ok
+            && loop j {
+                initial .g = true;
+                while j < irf.ops.len && g;
+                if j != v + 1 && !ds.contains(j) && inst_uses_or_phi(irf, j, v) {
+                    jb = gi(vb, j, -1);
+                    d_j = gi(fd, jb, -1);
+                    g' = jb >= 0 && gi(walk.vis, jb, 0) == 1 && (jb != vblk || j > v) && (d_j < 0 || j < d_j);
+                };
+            }.g
+    }
+}
+
+local check_load_cand_ext(
+    irf: IrFunc,
+    fc: int,
+    exts: ExtPool,
+    rm: [int],
+    im: [int],
+    syms: [int],
+    mut_s: Set(int),
+    vb: [int],
+    rr: Set(int),
+    lloc: Set(int),
+    v: int,
+) -> (int, [int]) {
+    (n, dup_s, drop_s, idup_s, idrop_s) = (
+        irf.ops.len,
+        gi(syms, 0, -1),
+        gi(syms, 1, -1),
+        gi(syms, 2, -1),
+        gi(syms, 3, -1),
+    );
+    base = gi(irf.a0, v, -1);
+    (_, arr) = rc_arr_base_of(irf, base);
+    (owner, is_der) = if arr >= 0 then (arr, true) else (base, false);
+    pok_r = !mut_s.contains(base)
+        && (rr.contains(base) || arr >= 0 && !mut_s.contains(arr) && rr.contains(arr));
+    kd = if rc_unary_arg(irf, v + 1, dup_s) == v { 1 } else if rc_unary_arg(irf, v + 1, idup_s) == v {
+        2
+    } else { 0 };
+    if kd == 0 || !pok_r && (owner < 0 || lloc.contains(owner)) { (0, []) } else {
+        (ds, ps) = if kd == 1 then (dup_s, drop_s) else (idup_s, idrop_s);
+        chk = loop j {
+            initial .ok = true;
+            initial .dps: [int] = [];
+            while j < n && ok;
+            if j != v + 1 {
+                if rc_unary_arg(irf, j, ps) == v {
+                    dps*.push(j);
+                } else if rc_unary_arg(irf, j, ds) == v
+                    || rc_inst_forces_owned(irf, j, v, kd, fc, exts, rm, im) {
+                    ok' = false;
+                };
+            };
+        };
+        loc_ok = !pok_r
+            && chk.ok
+            && chk.dps.len > 0
+            && cfg_local_owner_alive(irf, fc, exts, rm, im, syms, vb, v, chk.dps, owner, base, is_der);
+        if chk.ok && chk.dps.len > 0 && (pok_r || loc_ok) {
+            (if pok_r && kd == 1 then 1 else if loc_ok then 2 else 3, chk.dps)
+        } else { (0, []) }
+    }
+}
+
+/// Runs Beyond-Perceus transitive borrowed-param + CFG-aware local-owner load RC elision on [irf]. Skips
+/// `@cryptosafe` verbatim and fails closed via `ir_validate` AND `ir_verify_no_interior_uaf`.
+rza_elide_borrowed_loads_ext(
+    irf: IrFunc,
+    fc: int,
+    exts: ExtPool,
+    rm: [int],
+    im: [int],
+    f_rm: int,
+    syms: [int],
+) -> (IrFunc, int, int) {
+    if irf.cryptosafe || irf.ops.len == 0 {
+        return (irf, 0, 0);
+    };
+    n = irf.ops.len;
+    (vb, mut_s) = collect_vblk_and_mut(irf);
+    bp0 = loop i {
+        initial .s: Set(int) = Set();
+        while i < n;
+        if gi(irf.ops, i, 0) == IR[#param] && rc_has_bit(f_rm, gi(irf.imm, i, -1)) && !mut_s.contains(i) {
+            s*.insert(i);
+        };
+    }.s;
+    rr_seed = expand_borrowed_roots(irf, fc, exts, rm, im, syms, mut_s, bp0);
+    fin = loop rd {
+        initial .r = rr_seed;
+        initial .du: Set(int) = Set();
+        initial .dr: Set(int) = Set();
+        initial .loc: Set(int) = Set();
+        initial .ch = true;
+        while rd < 4 && ch;
+        st = loop v {
+            initial .rr = r;
+            initial .ddu = du;
+            initial .ddr = dr;
+            initial .lloc = loc;
+            initial .c = false;
+            while v + 1 < n;
+            if gi(irf.ops, v, 0) == IR[#load_i64]
+                && gi(irf.secret, v, 0) == 0
+                && !ddu.contains(v + 1)
+                && !mut_s.contains(v)
+                && gi(vb, v, -1) == gi(vb, v + 1, -2) {
+                (tag, dps) = check_load_cand_ext(irf, fc, exts, rm, im, syms, mut_s, vb, rr, lloc, v);
+                if tag > 0 {
+                    ddu*.insert(v + 1);
+                    ddr' = loop k {
+                        initial .s = ddr;
+                        while k < dps.len;
+                        s*.insert(gi(dps, k, 0));
+                    }.s;
+                    if tag == 1 {
+                        rr*.insert(v);
+                    } else if tag == 2 {
+                        lloc*.insert(v);
+                    };
+                    c' = true;
+                };
+            };
+        };
+        (r', du', dr', loc', ch') = (st.rr, st.ddu, st.ddr, st.lloc, st.c);
+    };
+    if fin.du.len == 0 { (irf, 0, 0) } else {
+        cand = irf with {
+            ops = for i in 0..<n {
+                if fin.du.contains(i) || fin.dr.contains(i) then IR[#const_i64] else gi(irf.ops, i, 0)
+            },
+            a0 = for i in 0..<n { if fin.du.contains(i) || fin.dr.contains(i) then 0 else gi(irf.a0, i, 0) },
+            a1 = for i in 0..<n { if fin.du.contains(i) || fin.dr.contains(i) then 0 else gi(irf.a1, i, 0) },
+            a2 = for i in 0..<n { if fin.du.contains(i) || fin.dr.contains(i) then 0 else gi(irf.a2, i, 0) },
+            imm = for i in 0..<n {
+                if fin.du.contains(i) || fin.dr.contains(i) then 0 else gi(irf.imm, i, 0)
+            },
+        };
+        if ir_validate(cand) is [int] && ir_verify_no_interior_uaf(cand, exts, fc) {
+            (cand, fin.du.len, fin.dr.len)
+        } else { (irf, 0, 0) }
+    }
+}
