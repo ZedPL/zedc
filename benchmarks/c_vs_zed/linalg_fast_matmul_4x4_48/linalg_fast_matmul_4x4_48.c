@@ -893,10 +893,10 @@ int main(int argc, char **argv) {
     int ok = (wr1_max_err < ERR_TOL && m3_f64_max_err < ERR_TOL && m3_i64_max_err == 0) ? 1 : 0;
 
     printf("linalg_fast_matmul_4x4_48 scale=%d wr1_n=%d wr1_cut=%d wr1_batch=%d"
-           " m3_n=%d m3_cut=%d m3_f64_batch=%d m3_i64_batch=%d\n",
-           scale, N4, CUTOFF_4X4, wr1_batch, N3, CUTOFF_3X3, m3_f64_batch, m3_i64_batch);
-    printf("result wr1_max_err_e15=%lld m3_f64_max_err_e15=%lld m3_i64_max_err=%lld"
-           " ok=%d fnv64=%08x%08x\n",
+           " m3_n=%d m3_cut=%d m3_f64_batch=%d m3_i64_batch=%d"
+           " wr1_max_err_e15=%lld m3_f64_max_err_e15=%lld m3_i64_max_err=%lld"
+           " ok=%d checksum=%08x%08x\n",
+           scale, N4, CUTOFF_4X4, wr1_batch, N3, CUTOFF_3X3, m3_f64_batch, m3_i64_batch,
            (long long)wr1_err_e15, (long long)m3_f64_err_e15, (long long)m3_i64_max_err,
            ok, h.hi, h.lo);
 
