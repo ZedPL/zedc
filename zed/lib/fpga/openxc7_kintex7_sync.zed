@@ -1,0 +1,464 @@
+//! Pure-Zed (`PortCaps = []`) OpenXC7 / Xilinx Kintex-7 synchronous generation-loop lowering, exact bounded
+//! `int[lo..=hi]` bit-width inference, `LUT6`/`CARRY4`/`DSP48E1` cell targeting, and deterministic Yosys
+//! RTLIL + Verilog-2001 emission (`zed/lib/fpga/openxc7_kintex7_sync.zed`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{Kintex7Part, RtlErr, rtl_int_to_str, rtl_part_spec, rtl_valid_ident};
+
+/// Maximum signed A-port bit width of a Xilinx Kintex-7 `DSP48E1` slice.
+XC7K_DSP48E1_A_MAX = 25;
+
+/// Maximum signed B-port bit width of a Xilinx Kintex-7 `DSP48E1` slice.
+XC7K_DSP48E1_B_MAX = 18;
+
+/// Maximum accumulator/output P-port bit width of a Xilinx Kintex-7 `DSP48E1` slice.
+XC7K_DSP48E1_P_MAX = 48;
+
+/// Minimum operand width before routing a standalone multiply into `DSP48E1` instead of `LUT6` fabric.
+XC7K_DSP48E1_MIN_MUL_BITS = 4;
+
+/// Maximum adder/subtractor width routed to pure `LUT6` before using a `CARRY4` fast carry chain.
+XC7K_CARRY4_MIN_BITS = 3;
+
+/// Maximum integer bit width supported by the pure-Zed synchronous RTL emitter.
+XC7K_MAX_INT_BITS = 63;
+
+/// Closed integer interval `[lo..=hi]` representing a bounded Zed `int[lo..=hi]` type.
+struct IntBounds { lo: int, hi: int }
+
+/// Exact inferred bit-width and signedness for a bounded Zed `int[lo..=hi]` register or wire.
+struct IntWidthInfo { bits: int, is_signed: bool, lo: int, hi: int }
+
+/// Next-state datapath operation kind for a synchronous Zed generation-loop `x'` update.
+type SyncOpKind = #constVal | #addConst | #addIn | #subIn | #mulIn | #macIn | #xorIn | #muxIn;
+
+/// Target Xilinx Kintex-7 primitive family selected for a synchronous next-state datapath.
+type Xc7CellTarget = #lut6 | #carry4 | #dsp48e1;
+
+/// One synchronous state register in a Zed generation loop (`initial` -> reset value, `x'` -> next-state).
+struct SyncRegSpec {
+    name: Utf8String,
+    lo: int,
+    hi: int,
+    init_val: int,
+    op: SyncOpKind,
+    in_name: Utf8String,
+    in_lo: int,
+    in_hi: int,
+    imm: int,
+}
+
+/// Complete Zed synchronous generation-loop specification lowered to OpenXC7 / Kintex-7 RTLIL and Verilog.
+struct SyncLoopSpec {
+    module_name: Utf8String,
+    part: Kintex7Part,
+    clk_name: Utf8String,
+    rst_name: Utf8String,
+    ce_name: Utf8String,
+    regs: [SyncRegSpec],
+}
+
+/// Validated and width-inferred synchronous register lowered to a Kintex-7 primitive target.
+struct SyncLoweredReg {
+    spec: SyncRegSpec,
+    reg_w: IntWidthInfo,
+    in_w: IntWidthInfo,
+    cell_target: Xc7CellTarget,
+}
+
+local min2(a: int, b: int) -> int = if a < b { a } else { b };
+
+local max2(a: int, b: int) -> int = if a > b { a } else { b };
+
+local unsigned_bits(v: int) -> int = if v <= 1 { 1 } else {
+    loop {
+        initial .rem = v;
+        initial .bits = 0;
+        while rem > 0;
+        rem' = rem div 2;
+        bits' = bits + 1;
+    }.bits
+};
+
+local signed_bits(lo: int, hi: int) -> int {
+    // Two's complement w bits covers [-2^(w-1) ..= 2^(w-1) - 1]. Need 2^(w-1) >= -lo AND 2^(w-1) - 1 >= hi,
+    // i.e., 2^(w-1) >= max(-lo, hi + 1).
+    need_neg = if lo < 0 { -(lo + 1) } else { 0 };
+    need_pos = if hi > 0 { hi } else { 0 };
+    mag = max2(need_neg, need_pos);
+    if mag == 0 { 1 } else { unsigned_bits(mag) + 1 }
+}
+
+/// Infers the exact minimal bit width and signedness for a bounded Zed `int[lo..=hi]` interval.
+rtl_infer_int_width(lo: int, hi: int) -> IntWidthInfo | RtlErr {
+    if lo > hi { #invalidWidth } else if lo >= 0 {
+        w = unsigned_bits(hi);
+        if w > XC7K_MAX_INT_BITS { #invalidWidth } else { IntWidthInfo(bits: w, is_signed: false, lo:, hi:) }
+    } else {
+        w = signed_bits(lo, hi);
+        if w > XC7K_MAX_INT_BITS { #invalidWidth } else { IntWidthInfo(bits: w, is_signed: true, lo:, hi:) }
+    }
+}
+
+/// Computes exact interval sum `[a.lo + b.lo ..= a.hi + b.hi]` for bounded integers.
+rtl_bounds_add(a: IntBounds, b: IntBounds) -> IntBounds | RtlErr = if a.lo > a.hi || b.lo > b.hi {
+    #invalidWidth
+} else { IntBounds(lo: a.lo + b.lo, hi: a.hi + b.hi) };
+
+/// Computes exact interval difference `[a.lo - b.hi ..= a.hi - b.lo]` for bounded integers.
+rtl_bounds_sub(a: IntBounds, b: IntBounds) -> IntBounds | RtlErr = if a.lo > a.hi || b.lo > b.hi {
+    #invalidWidth
+} else { IntBounds(lo: a.lo - b.hi, hi: a.hi - b.lo) };
+
+/// Computes exact interval product over all four endpoint products of [a] and [b].
+rtl_bounds_mul(a: IntBounds, b: IntBounds) -> IntBounds | RtlErr = if a.lo > a.hi || b.lo > b.hi {
+    #invalidWidth
+} else {
+    p0 = a.lo * b.lo;
+    p1 = a.lo * b.hi;
+    p2 = a.hi * b.lo;
+    p3 = a.hi * b.hi;
+    IntBounds(lo: min2(min2(p0, p1), min2(p2, p3)), hi: max2(max2(p0, p1), max2(p2, p3)))
+};
+
+/// Selects the optimal Kintex-7 primitive family (`#lut6`, `#carry4`, or `#dsp48e1`) for a datapath op.
+rtl_select_kintex7_cell(
+    op: SyncOpKind,
+    lhs: IntWidthInfo,
+    rhs: IntWidthInfo,
+    out_w: IntWidthInfo,
+) -> Xc7CellTarget = match op {
+    (#mulIn | #macIn) -> {
+        // Unsigned operands require 1 extra sign bit when mapped to signed DSP48E1 A(25)/B(18) ports.
+        wa = if lhs.is_signed { lhs.bits } else { lhs.bits + 1 };
+        wb = if rhs.is_signed { rhs.bits } else { rhs.bits + 1 };
+        hi_w = max2(wa, wb);
+        lo_w = min2(wa, wb);
+        fits_dsp = hi_w <= XC7K_DSP48E1_A_MAX
+            && lo_w <= XC7K_DSP48E1_B_MAX
+            && out_w.bits <= XC7K_DSP48E1_P_MAX;
+        worth_dsp = match op { #macIn -> true, _ -> max2(lhs.bits, rhs.bits) >= XC7K_DSP48E1_MIN_MUL_BITS };
+        if fits_dsp && worth_dsp { #dsp48e1 } else { #lut6 }
+    },
+    (#addConst | #addIn | #subIn) -> if out_w.bits >= XC7K_CARRY4_MIN_BITS { #carry4 } else { #lut6 },
+    (#constVal | #xorIn | #muxIn) -> #lut6,
+};
+
+/// Returns the canonical Kintex-7 cell family label for [target].
+rtl_xc7_target_name(target: Xc7CellTarget) -> Utf8String = match target {
+    #lut6 -> "LUT6",
+    #carry4 -> "LUT6_CARRY4",
+    #dsp48e1 -> "DSP48E1",
+};
+
+local op_uses_input(op: SyncOpKind) -> bool = match op { (#constVal | #addConst) -> false, _ -> true };
+
+local has_dup_reg(regs: [SyncRegSpec], idx: int, name: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while !hit && i < idx;
+    hit' = regs[i].name == name;
+}.hit;
+
+local lower_one_reg(r: SyncRegSpec) -> SyncLoweredReg | RtlErr {
+    if !rtl_valid_ident(r.name) { #invalidName } else if op_uses_input(r.op) && !rtl_valid_ident(r.in_name) {
+        #invalidName
+    } else if r.lo > r.hi { #invalidWidth } else if r.init_val < r.lo || r.init_val > r.hi {
+        #invalidInit
+    } else {
+        match rtl_infer_int_width(r.lo, r.hi) {
+            (rw is IntWidthInfo) -> {
+                in_res = if op_uses_input(r.op) { rtl_infer_int_width(r.in_lo, r.in_hi) } else {
+                    rtl_infer_int_width(0, 1)
+                };
+                match in_res {
+                    (iw is IntWidthInfo) -> {
+                        ct = rtl_select_kintex7_cell(r.op, rw, iw, rw);
+                        SyncLoweredReg(spec: r, reg_w: rw, in_w: iw, cell_target: ct)
+                    },
+                    e -> e,
+                }
+            },
+            e -> e,
+        }
+    }
+}
+
+/// Validates [spec] and lowers all synchronous registers with exact bit-widths and Kintex-7 cell targets.
+rtl_lower_sync_loop(spec: SyncLoopSpec) -> [SyncLoweredReg] | RtlErr {
+    if !rtl_valid_ident(spec.module_name)
+        || !rtl_valid_ident(spec.clk_name)
+        || !rtl_valid_ident(spec.rst_name)
+        || !rtl_valid_ident(spec.ce_name) { #invalidName } else if spec.regs.len == 0 { #invalidWidth } else {
+        st = loop i {
+            initial .out: [SyncLoweredReg] = [];
+            initial .err_code = 0;
+            while err_code == 0 && i < spec.regs.len;
+            r = spec.regs[i];
+            if has_dup_reg(spec.regs, i, r.name) {
+                err_code' = 1;
+                out' = out;
+            } else {
+                match lower_one_reg(r) {
+                    (lr is SyncLoweredReg) -> {
+                        out' = out.push(lr);
+                        err_code' = 0;
+                    },
+                    #invalidName -> {
+                        out' = out;
+                        err_code' = 2;
+                    },
+                    #invalidInit -> {
+                        out' = out;
+                        err_code' = 3;
+                    },
+                    _ -> {
+                        out' = out;
+                        err_code' = 4;
+                    },
+                }
+            }
+        };
+        if st.err_code == 1 { #duplicateCell } else if st.err_code == 2 { #invalidName } else if st.err_code
+            == 3 { #invalidInit } else if st.err_code == 4 { #invalidWidth } else { st.out }
+    }
+}
+
+local int_to_bin_width(val: int, width: int) -> Utf8String = loop i {
+    initial .out: [Utf8String] = [];
+    while i < width;
+    bit_idx = width - 1 - i;
+    b = bitAnd(shr(val, bit_idx), 1);
+    out*.push(if b == 1 { "1" } else { "0" });
+}.out.concat("");
+
+local rtlil_const(val: int, width: int) -> Utf8String = rtl_int_to_str(width)
+    ++ "'"
+    ++ int_to_bin_width(val, width);
+
+local rtlil_op_cell_type(op: SyncOpKind) -> Utf8String = match op {
+    #constVal -> "$pos",
+    #addConst -> "$add",
+    #addIn -> "$add",
+    #subIn -> "$sub",
+    #mulIn -> "$mul",
+    #macIn -> "$mul",
+    #xorIn -> "$xor",
+    #muxIn -> "$mux",
+};
+
+local emit_rtlil_reg_cells(spec: SyncLoopSpec, lr: SyncLoweredReg) -> [Utf8String] {
+    r = lr.spec;
+    w = lr.reg_w.bits;
+    ws = rtl_int_to_str(w);
+    sgn = if lr.reg_w.is_signed { "1" } else { "0" };
+    b_sig = if op_uses_input(r.op) { "\\" ++ r.in_name } else { rtlil_const(r.imm, w) };
+    b_w = if op_uses_input(r.op) { rtl_int_to_str(lr.in_w.bits) } else { ws };
+    b_sgn = if op_uses_input(r.op) && lr.in_w.is_signed { "1" } else { sgn };
+    d_sig = "\\" ++ r.name ++ "_d";
+    q_sig = "\\" ++ r.name ++ "_q";
+    cell_t = rtlil_op_cell_type(r.op);
+    tname = rtl_xc7_target_name(lr.cell_target);
+    ls0: [Utf8String] = [
+        "  attribute \\techmap_celltype \"" ++ tname ++ "\"",
+        "  cell " ++ cell_t ++ " $" ++ r.name ++ "_next",
+        "    parameter \\A_SIGNED " ++ sgn,
+        "    parameter \\A_WIDTH " ++ ws,
+        "    parameter \\B_SIGNED " ++ b_sgn,
+        "    parameter \\B_WIDTH " ++ b_w,
+        "    parameter \\Y_WIDTH " ++ ws,
+        "    connect \\A " ++ q_sig,
+        "    connect \\B " ++ b_sig,
+        "    connect \\Y " ++ d_sig,
+        "  end",
+    ];
+    ls1: [Utf8String] = [
+        "  attribute \\zed_sync_initial " ++ rtl_int_to_str(r.init_val),
+        "  cell $sdffe $" ++ r.name ++ "_dff",
+        "    parameter \\CLK_POLARITY 1'1",
+        "    parameter \\EN_POLARITY 1'1",
+        "    parameter \\SRST_POLARITY 1'1",
+        "    parameter \\SRST_VALUE " ++ rtlil_const(r.init_val, w),
+        "    parameter \\WIDTH " ++ ws,
+        "    connect \\CLK \\" ++ spec.clk_name,
+        "    connect \\EN \\" ++ spec.ce_name,
+        "    connect \\SRST \\" ++ spec.rst_name,
+        "    connect \\D " ++ d_sig,
+        "    connect \\Q " ++ q_sig,
+        "  end",
+    ];
+    loop i {
+        initial .acc = ls0;
+        while i < ls1.len;
+        acc*.push(ls1[i]);
+    }.acc
+}
+
+/// Emits deterministic Yosys RTLIL for a synchronous Zed generation loop targeting OpenXC7 / Kintex-7.
+rtl_emit_sync_rtlil(spec: SyncLoopSpec) -> Utf8String | RtlErr {
+    match rtl_lower_sync_loop(spec) {
+        (lrs is [SyncLoweredReg]) -> {
+            ps = rtl_part_spec(spec.part);
+            hdr: [Utf8String] = [
+                "# OpenXC7 Kintex-7 (" ++ ps.name ++ ") Zed synchronous loop RTLIL",
+                "autoidx 1",
+                "attribute \\zed_target \"" ++ ps.name ++ "\"",
+                "module \\" ++ spec.module_name,
+                "  wire input 1 \\" ++ spec.clk_name,
+                "  wire input 2 \\" ++ spec.rst_name,
+                "  wire input 3 \\" ++ spec.ce_name,
+            ];
+            wires = loop i {
+                initial .out = hdr;
+                initial .pidx = 4;
+                while i < lrs.len;
+                lr = lrs[i];
+                r = lr.spec;
+                ws = rtl_int_to_str(lr.reg_w.bits);
+                out1 = out.push(
+                    "  wire width " ++ ws ++ " output " ++ rtl_int_to_str(pidx) ++ " \\" ++ r.name ++ "_q",
+                );
+                out2 = out1.push("  wire width " ++ ws ++ " \\" ++ r.name ++ "_d");
+                if op_uses_input(r.op) {
+                    iws = rtl_int_to_str(lr.in_w.bits);
+                    out' = out2.push(
+                        "  wire width " ++ iws ++ " input " ++ rtl_int_to_str(pidx + 1) ++ " \\" ++ r.in_name,
+                    );
+                    pidx' = pidx + 2;
+                } else {
+                    out' = out2;
+                    pidx' = pidx + 1;
+                }
+            }.out;
+            body = loop i {
+                initial .out = wires;
+                while i < lrs.len;
+                cs = emit_rtlil_reg_cells(spec, lrs[i]);
+                out' = loop k {
+                    initial .acc = out;
+                    while k < cs.len;
+                    acc*.push(cs[k]);
+                }.acc;
+            }.out;
+            body.push("end").concat("\n") ++ "\n"
+        },
+        e -> e,
+    }
+}
+
+local v_range(w: IntWidthInfo) -> Utf8String {
+    sgn = if w.is_signed { "signed " } else { "" };
+    if w.bits > 1 { sgn ++ "[" ++ rtl_int_to_str(w.bits - 1) ++ ":0] " } else { sgn }
+}
+
+local v_lit(val: int, w: IntWidthInfo) -> Utf8String {
+    if val < 0 { "-" ++ rtl_int_to_str(w.bits) ++ "'sd" ++ rtl_int_to_str(-val) } else if w.is_signed {
+        rtl_int_to_str(w.bits) ++ "'sd" ++ rtl_int_to_str(val)
+    } else { rtl_int_to_str(w.bits) ++ "'d" ++ rtl_int_to_str(val) }
+}
+
+local v_next_expr(lr: SyncLoweredReg) -> Utf8String {
+    r = lr.spec;
+    q = r.name ++ "_q";
+    match r.op {
+        #constVal -> v_lit(r.imm, lr.reg_w),
+        #addConst -> q ++ " + " ++ v_lit(r.imm, lr.reg_w),
+        #addIn -> q ++ " + " ++ r.in_name,
+        #subIn -> q ++ " - " ++ r.in_name,
+        #mulIn -> q ++ " * " ++ r.in_name,
+        #macIn -> q ++ " + (" ++ r.in_name ++ " * " ++ v_lit(r.imm, lr.reg_w) ++ ")",
+        #xorIn -> q ++ " ^ " ++ r.in_name,
+        #muxIn -> "(" ++ r.in_name ++ " != 0) ? " ++ r.in_name ++ " : " ++ q,
+    }
+}
+
+/// Emits deterministic OpenXC7 / Kintex-7 Verilog-2001 for a synchronous Zed generation loop.
+rtl_emit_sync_verilog(spec: SyncLoopSpec) -> Utf8String | RtlErr {
+    match rtl_lower_sync_loop(spec) {
+        (lrs is [SyncLoweredReg]) -> {
+            ps = rtl_part_spec(spec.part);
+            pnames = loop i {
+                initial .ps_l: [Utf8String] = [spec.clk_name, spec.rst_name, spec.ce_name];
+                while i < lrs.len;
+                r = lrs[i].spec;
+                ps1 = ps_l.push(r.name ++ "_q");
+                ps_l' = if op_uses_input(r.op) { ps1.push(r.in_name) } else { ps1 };
+            }.ps_l;
+            hdr: [Utf8String] = [
+                "// OpenXC7 Kintex-7 (" ++ ps.name ++ ") Zed synchronous loop Verilog-2001",
+                "module " ++ spec.module_name ++ " (" ++ pnames.concat(", ") ++ ");",
+                "  input wire " ++ spec.clk_name ++ ";",
+                "  input wire " ++ spec.rst_name ++ ";",
+                "  input wire " ++ spec.ce_name ++ ";",
+            ];
+            decls = loop i {
+                initial .out = hdr;
+                while i < lrs.len;
+                lr = lrs[i];
+                r = lr.spec;
+                o1 = out.push("  output reg " ++ v_range(lr.reg_w) ++ r.name ++ "_q;");
+                o2 = if op_uses_input(r.op) {
+                    o1.push("  input wire " ++ v_range(lr.in_w) ++ r.in_name ++ ";")
+                } else { o1 };
+                hint = match lr.cell_target {
+                    #dsp48e1 -> "  (* use_dsp = \"yes\" *) // Kintex-7 DSP48E1",
+                    #carry4 -> "  // Kintex-7 LUT6 + CARRY4",
+                    #lut6 -> "  // Kintex-7 LUT6",
+                };
+                o3 = o2.push(hint);
+                out' = o3.push("  wire " ++ v_range(lr.reg_w) ++ r.name ++ "_d = " ++ v_next_expr(lr) ++ ";");
+            }.out;
+            rst_lines = loop i {
+                initial .out: [Utf8String] = [];
+                while i < lrs.len;
+                lr = lrs[i];
+                out*.push("      " ++ lr.spec.name ++ "_q <= " ++ v_lit(lr.spec.init_val, lr.reg_w) ++ ";");
+            }.out;
+            step_lines = loop i {
+                initial .out: [Utf8String] = [];
+                while i < lrs.len;
+                r = lrs[i].spec;
+                out*.push("      " ++ r.name ++ "_q <= " ++ r.name ++ "_d;");
+            }.out;
+            l1 = decls
+                .push("  always @(posedge " ++ spec.clk_name ++ ") begin")
+                .push("    if (" ++ spec.rst_name ++ ") begin");
+            l2 = loop i {
+                initial .acc = l1;
+                while i < rst_lines.len;
+                acc*.push(rst_lines[i]);
+            }.acc;
+            l3 = l2.push("    end else if (" ++ spec.ce_name ++ ") begin");
+            l4 = loop i {
+                initial .acc = l3;
+                while i < step_lines.len;
+                acc*.push(step_lines[i]);
+            }.acc;
+            l4.push("    end").push("  end").push("endmodule").concat("\n") ++ "\n"
+        },
+        e -> e,
+    }
+}
+
+/// Evaluates one synchronous clock edge for a lowered Zed generation loop (reset -> `initial`, `ce` -> `x'`).
+rtl_sim_sync_step(lrs: [SyncLoweredReg], state: [int], inputs: [int], rst: bool, ce: bool) -> [int] = loop i {
+    initial .next: [int] = [];
+    while i < lrs.len;
+    lr = lrs[i];
+    r = lr.spec;
+    cur = if i < state.len { state[i] } else { r.init_val };
+    inp = if i < inputs.len { inputs[i] } else { 0 };
+    nv = if rst { r.init_val } else if !ce { cur } else {
+        match r.op {
+            #constVal -> r.imm,
+            #addConst -> cur + r.imm,
+            #addIn -> cur + inp,
+            #subIn -> cur - inp,
+            #mulIn -> cur * inp,
+            #macIn -> cur + inp * r.imm,
+            #xorIn -> bitXor(cur, inp),
+            #muxIn -> if inp != 0 { inp } else { cur },
+        }
+    };
+    next*.push(nv);
+}.next;
