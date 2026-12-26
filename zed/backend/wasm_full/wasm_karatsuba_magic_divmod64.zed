@@ -1,0 +1,493 @@
+//! Branchless 64-bit strength-reduced magic `div`/`mod` for Wasm32 (`i64.mul` 3-multiply 32-bit Karatsuba
+//! high-64-bit widening multiply + shift) with checked-integer and `@cryptosafe` preservation
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import leb128.{WASM_INT_BOUNDS, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+import wasm_full.consts.{WASM_LIMITS, WASM_OP};
+import wasm_opt_const_prop_helpers.{WASM_CP_OP, WasmCpDecErr, cp_copy_slice, cp_decode_and_verify};
+
+local MD_K = {
+    #m16 -> 65535,
+    #shift16 -> 16,
+    #m32 -> 4294967295,
+    #two32 -> 4294967296,
+    #s32Sign -> 2147483648,
+    #shift32 -> 32,
+    #shift63 -> 63,
+    #karatLocals -> 6,
+    #minP -> 63,
+    #maxPSigned -> 127,
+    #maxPUnsigned -> 128,
+    #shiftBase -> 64,
+};
+
+/// Signed 64-bit Hacker's Delight magic-multiplier plan (`2 <= |divisor| <= 2^63 - 1`).
+struct WasmMagicS64 { valid: bool, divisor: int, magic: int, shift: int, adj: int }
+
+/// Unsigned 64-bit Hacker's Delight magic-multiplier plan (`2 <= divisor <= 2^63 - 1`).
+struct WasmMagicU64 { valid: bool, divisor: int, magic: int, shift: int, add_ind: bool }
+
+/// Rewrite statistics returned by `wasm_optimize_magic_divmod_body`.
+struct WasmMagicDivModStats {
+    div_rewritten: int,
+    mod_rewritten: int,
+    checked_skipped: int,
+    invalid_skipped: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Output of `wasm_optimize_magic_divmod_body` with rewritten Wasm bytecode and scratch local count.
+struct WasmMagicDivModResult { code: [int], extra_i64_locals: int, stats: WasmMagicDivModStats }
+
+// --- 1. Overflow-Free 64-Bit Unsigned Arithmetic & 3-Multiply 32-Bit Karatsuba Hi-Mul ---
+
+local u64_shr(x: int, k: int) -> int = if k <= 0 { x } else if x >= 0 { shr(x, k) } else {
+    bitAnd(shr(x, k), shr(WASM_INT_BOUNDS[#maxI64], k - 1))
+};
+
+local to_s64(hi: int, lo: int) -> int = (if hi >= MD_K[#s32Sign] then hi - MD_K[#two32] else hi)
+    * MD_K[#two32]
+    + lo;
+
+local u64_lt(a: int, b: int) -> bool = if a < 0 == b < 0 then a < b else a >= 0;
+
+local u64_add(a: int, b: int) -> int {
+    lo = bitAnd(a, MD_K[#m32]) + bitAnd(b, MD_K[#m32]);
+    hi = bitAnd(
+        u64_shr(a, MD_K[#shift32]) + u64_shr(b, MD_K[#shift32]) + shr(lo, MD_K[#shift32]),
+        MD_K[#m32],
+    );
+    to_s64(hi, bitAnd(lo, MD_K[#m32]))
+}
+
+local u64_sub(a: int, b: int) -> int {
+    lo = bitAnd(a, MD_K[#m32]) - bitAnd(b, MD_K[#m32]);
+    hi = bitAnd(
+        u64_shr(a, MD_K[#shift32]) - u64_shr(b, MD_K[#shift32]) - (if lo < 0 then 1 else 0),
+        MD_K[#m32],
+    );
+    to_s64(hi, if lo < 0 then lo + MD_K[#two32] else lo)
+}
+
+local u32_mul_u64(a: int, b: int) -> int {
+    (m16, s16) = (MD_K[#m16], MD_K[#shift16]);
+    (a0, a1) = (bitAnd(a, m16), shr(a, s16));
+    (b0, b1) = (bitAnd(b, m16), shr(b, s16));
+    p0 = a0 * b0;
+    mid = a0 * b1 + a1 * b0 + shr(p0, s16);
+    hi = a1 * b1 + shr(mid, s16);
+    lo = bitAnd(p0, m16) + shl(bitAnd(mid, m16), s16);
+    to_s64(hi, lo)
+}
+
+local u64_mul_lo_32(x: int, m: int) -> int {
+    (x0, x1) = (bitAnd(x, MD_K[#m32]), u64_shr(x, MD_K[#shift32]));
+    (m0, m1) = (bitAnd(m, MD_K[#m32]), u64_shr(m, MD_K[#shift32]));
+    p0 = u32_mul_u64(x0, m0);
+    mid = bitAnd(u32_mul_u64(x0, m1), MD_K[#m32])
+        + bitAnd(u32_mul_u64(x1, m0), MD_K[#m32])
+        + u64_shr(p0, MD_K[#shift32]);
+    to_s64(bitAnd(mid, MD_K[#m32]), bitAnd(p0, MD_K[#m32]))
+}
+
+local divmod_two63(x: int) -> (int, int) {
+    max64 = WASM_INT_BOUNDS[#maxI64];
+    (q, r) = (max64 div x, max64 mod x);
+    if r + 1 == x then (q + 1, 0) else (q, r + 1)
+}
+
+/// Evaluates exact unsigned 64x64->high-64 product via branchless 3-multiply 32-bit Karatsuba.
+wasm_eval_karatsuba_umulhi64(x: int, m: int) -> int {
+    (m32, s32) = (MD_K[#m32], MD_K[#shift32]);
+    (x0, x1) = (bitAnd(x, m32), u64_shr(x, s32));
+    (m0, m1) = (bitAnd(m, m32), u64_shr(m, s32));
+    (p0, p1) = (u32_mul_u64(x0, m0), u32_mul_u64(x1, m1));
+    (sx, sm) = (x0 + x1, m0 + m1);
+    (cx, rx) = (shr(sx, s32), bitAnd(sx, m32));
+    (cm, rm) = (shr(sm, s32), bitAnd(sm, m32));
+    pm = u32_mul_u64(rx, rm);
+    a_sum = (if cx != 0 then rm else 0) + (if cm != 0 then rx else 0) + u64_shr(pm, s32);
+    s_lo = to_s64(bitAnd(a_sum, m32), bitAnd(pm, m32));
+    s_hi = (if cx != 0 && cm != 0 then 1 else 0) + shr(a_sum, s32);
+    b0 = if u64_lt(s_lo, p0) then 1 else 0;
+    d0 = u64_sub(s_lo, p0);
+    b1 = if u64_lt(d0, p1) then 1 else 0;
+    m_lo = u64_sub(d0, p1);
+    m_hi = s_hi - b0 - b1;
+    l_sum = bitAnd(m_lo, m32) + u64_shr(p0, s32);
+    h0 = u64_add(p1, shl(m_hi, s32));
+    u64_add(u64_add(h0, u64_shr(m_lo, s32)), shr(l_sum, s32))
+}
+
+/// Evaluates exact signed 64x64->high-64 product using [wasm_eval_karatsuba_umulhi64].
+wasm_eval_karatsuba_smulhi64(x: int, m: int) -> int {
+    h0 = wasm_eval_karatsuba_umulhi64(x, m);
+    h1 = if x < 0 then u64_sub(h0, m) else h0;
+    if m < 0 then u64_sub(h1, x) else h1
+}
+
+// --- 2. Hacker's Delight 64-Bit Signed & Unsigned Magic-Multiplier Planners & Evaluators ---
+
+/// Computes exact Hacker's Delight Fig. 10-1 signed 64-bit magic multiplier for `2 <= |d| <= 2^63 - 1`.
+wasm_magic_sdiv64_plan(d: int) -> WasmMagicS64 {
+    min64 = WASM_INT_BOUNDS[#minI64];
+    max64 = WASM_INT_BOUNDS[#maxI64];
+    if d == 0 || d == 1 || d == -1 || d == min64 {
+        WasmMagicS64(valid: false, divisor: d, magic: 0, shift: 0, adj: 0)
+    } else {
+        ad = if d < 0 then 0 - d else d;
+        (q2_0, r2_0) = divmod_two63(ad);
+        (anc_t63, anc) = if d > 0 { (false, max64 - r2_0) } else {
+            tr = if r2_0 + 1 == ad then 0 else r2_0 + 1;
+            if tr == 0 then (true, 0) else (false, max64 - (tr - 1))
+        };
+        (q1_0, r1_0) = if anc_t63 then (1, 0) else divmod_two63(anc);
+        st = loop {
+            initial .p = MD_K[#minP];
+            initial .q1 = q1_0;
+            initial .r1 = r1_0;
+            initial .q2 = q2_0;
+            initial .r2 = r2_0;
+            initial .done = false;
+            while !done && p < MD_K[#maxPSigned];
+            (nq1, nr1) = if anc_t63 { (u64_add(q1, q1), 0) } else if r1 >= anc - r1 {
+                (u64_add(u64_add(q1, q1), 1), r1 - (anc - r1))
+            } else { (u64_add(q1, q1), r1 + r1) };
+            (nq2, nr2) = if r2 >= ad - r2 { (u64_add(u64_add(q2, q2), 1), r2 - (ad - r2)) } else {
+                (u64_add(q2, q2), r2 + r2)
+            };
+            delta = ad - nr2;
+            more = u64_lt(nq1, delta) || nq1 == delta && nr1 == 0;
+            (p', q1', r1', q2', r2', done') = (p + 1, nq1, nr1, nq2, nr2, !more);
+        };
+        m0 = u64_add(st.q2, 1);
+        m_s = if d < 0 then u64_sub(0, m0) else m0;
+        adj = if d > 0 && m_s < 0 then 1 else if d < 0 && m_s > 0 then -1 else 0;
+        WasmMagicS64(valid: true, divisor: d, magic: m_s, shift: st.p - MD_K[#shiftBase], adj:)
+    }
+}
+
+/// Computes unsigned 64-bit magic multiplier for non-negative `0 <= x <= 2^63 - 1` (`add_ind == false`).
+wasm_magic_udiv64_nn_plan(d: int) -> WasmMagicU64 {
+    s = wasm_magic_sdiv64_plan(d);
+    if d < 2 || !s.valid { WasmMagicU64(valid: false, divisor: d, magic: 0, shift: 0, add_ind: false) } else {
+        WasmMagicU64(valid: true, divisor: d, magic: s.magic, shift: s.shift, add_ind: false)
+    }
+}
+
+/// Computes Hacker's Delight Fig. 10-2 full-range unsigned 64-bit magic multiplier (`0 <= x <= 2^64-1`).
+wasm_magic_udiv64_plan(d: int) -> WasmMagicU64 {
+    max64 = WASM_INT_BOUNDS[#maxI64];
+    min64 = WASM_INT_BOUNDS[#minI64];
+    if d < 2 || d > max64 {
+        WasmMagicU64(valid: false, divisor: d, magic: 0, shift: 0, add_ind: false)
+    } else {
+        (_, r_h) = divmod_two63(d);
+        nc_s = u64_sub(-1, if r_h >= d - r_h then r_h - (d - r_h) else r_h + r_h);
+        st = loop {
+            initial .p = MD_K[#minP];
+            initial .q1 = 0;
+            initial .r1 = min64;
+            initial .q2 = max64 div d;
+            initial .r2 = max64 mod d;
+            initial .ai = false;
+            initial .done = false;
+            while !done && p < MD_K[#maxPUnsigned];
+            d_nc = u64_sub(nc_s, r1);
+            (nq1, nr1) = if !u64_lt(r1, d_nc) { (u64_add(u64_add(q1, q1), 1), u64_sub(r1, d_nc)) } else {
+                (u64_add(q1, q1), u64_add(r1, r1))
+            };
+            (nq2, nr2, nai) = if r2 + 1 >= d - r2 {
+                (u64_add(u64_add(q2, q2), 1), r2 + 1 - (d - r2), ai || q2 < 0 || q2 == max64)
+            } else { (u64_add(q2, q2), r2 + r2 + 1, ai || q2 < 0) };
+            delta = d - 1 - nr2;
+            more = u64_lt(nq1, delta) || nq1 == delta && nr1 == 0;
+            (p', q1', r1', q2', r2', ai', done') = (p + 1, nq1, nr1, nq2, nr2, nai, !more);
+        };
+        WasmMagicU64(
+            valid: true,
+            divisor: d,
+            magic: u64_add(st.q2, 1),
+            shift: st.p - MD_K[#shiftBase],
+            add_ind: st.ai,
+        )
+    }
+}
+
+/// Evaluates signed 64-bit `x / p.divisor` using the exact branchless Karatsuba magic sequence.
+wasm_eval_magic_sdiv64(x: int, p: WasmMagicS64) -> int {
+    h0 = wasm_eval_karatsuba_smulhi64(x, p.magic);
+    h1 = if p.adj == 1 then u64_add(h0, x) else if p.adj == -1 then u64_sub(h0, x) else h0;
+    h2 = if p.shift > 0 then shr(h1, p.shift) else h1;
+    u64_add(h2, u64_shr(h2, MD_K[#shift63]))
+}
+
+/// Evaluates signed 64-bit `x % p.divisor` via `x - q * d` using [wasm_eval_magic_sdiv64].
+wasm_eval_magic_smod64(x: int, p: WasmMagicS64) -> int = u64_sub(
+    x,
+    u64_mul_lo_32(wasm_eval_magic_sdiv64(x, p), p.divisor),
+);
+
+/// Evaluates unsigned 64-bit `x /u p.divisor` using the exact branchless Karatsuba magic sequence.
+wasm_eval_magic_udiv64(x: int, p: WasmMagicU64) -> int {
+    hi = wasm_eval_karatsuba_umulhi64(x, p.magic);
+    if p.add_ind {
+        t = u64_add(u64_shr(u64_sub(x, hi), 1), hi);
+        if p.shift > 1 then u64_shr(t, p.shift - 1) else t
+    } else if p.shift > 0 { u64_shr(hi, p.shift) } else { hi }
+}
+
+/// Evaluates unsigned 64-bit `x %u p.divisor` via `x - q * d` using [wasm_eval_magic_udiv64].
+wasm_eval_magic_umod64(x: int, p: WasmMagicU64) -> int = u64_sub(
+    x,
+    u64_mul_lo_32(wasm_eval_magic_udiv64(x, p), p.divisor),
+);
+
+// --- 3. Wasm32 Bytecode Emitters (Branchless 3-Mul Karatsuba Hi-Mul + Magic Div/Mod) ---
+
+local emit_u(buf: [int], op: int, imm: int) -> [int] = push_uleb_unchecked(buf.push(op), imm);
+
+local emit_i64(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i64Const]), val);
+
+local emit_get(buf: [int], loc: int) -> [int] = emit_u(buf, WASM_OP[#localGet], loc);
+
+local emit_set(buf: [int], loc: int) -> [int] = emit_u(buf, WASM_OP[#localSet], loc);
+
+local emit_tee(buf: [int], loc: int) -> [int] = emit_u(buf, WASM_OP[#localTee], loc);
+
+/// Emits branchless 3-multiply 32-bit Karatsuba `umulhi64(local[x_loc], m)` leaving `hi: i64` on stack. Uses
+/// 5 scratch `i64` locals `[tmp_base .. tmp_base + 4]`; emits zero `div`/`rem` and zero branches.
+wasm_emit_karatsuba_umulhi64(buf: [int], x_loc: int, m: int, tmp_base: int) -> [int] {
+    (m32, s32) = (MD_K[#m32], MD_K[#shift32]);
+    (m0, m1) = (bitAnd(m, m32), u64_shr(m, s32));
+    (cm, rm) = (shr(m0 + m1, s32), bitAnd(m0 + m1, m32));
+    (t0, t1, t2, t3, t4) = (tmp_base, tmp_base + 1, tmp_base + 2, tmp_base + 3, tmp_base + 4);
+    b1 = emit_set(
+        emit_i64(emit_tee(emit_i64(emit_get(buf, x_loc), m32).push(WASM_OP[#i64And]), t0), m0).push(
+            WASM_OP[#i64Mul],
+        ),
+        t2,
+    );
+    b2 = emit_set(
+        emit_i64(emit_tee(emit_i64(emit_get(b1, x_loc), s32).push(WASM_OP[#i64ShrU]), t1), m1).push(
+            WASM_OP[#i64Mul],
+        ),
+        t3,
+    );
+    b3 = emit_set(
+        emit_i64(
+            emit_tee(
+                emit_i64(emit_tee(emit_get(emit_get(b2, t0), t1).push(WASM_OP[#i64Add]), t0), m32).push(
+                    WASM_OP[#i64And],
+                ),
+                t1,
+            ),
+            rm,
+        ).push(WASM_OP[#i64Mul]),
+        t4,
+    );
+    b4 = emit_set(emit_i64(emit_get(b3, t0), s32).push(WASM_OP[#i64ShrU]), t0);
+    b5 = emit_i64(emit_get(b4, t4), s32).push(WASM_OP[#i64ShrU]);
+    b6 = if rm != 0 {
+        emit_i64(emit_get(emit_i64(b5, 0), t0).push(WASM_OP[#i64Sub]), rm)
+            .push(WASM_OP[#i64And])
+            .push(WASM_OP[#i64Add])
+    } else { b5 };
+    b7 = emit_set(if cm != 0 then emit_get(b6, t1).push(WASM_OP[#i64Add]) else b6, t1);
+    b8 = if cm != 0 {
+        emit_set(
+            emit_i64(emit_get(emit_get(b7, t0), t1), s32).push(WASM_OP[#i64ShrU]).push(WASM_OP[#i64Add]),
+            t0,
+        )
+    } else { emit_set(emit_i64(emit_get(b7, t1), s32).push(WASM_OP[#i64ShrU]), t0) };
+    emit_karatsuba_combine(b8, t0, t1, t2, t3, t4)
+}
+
+local emit_karatsuba_combine(buf: [int], t0: int, t1: int, t2: int, t3: int, t4: int) -> [int] {
+    (m32, s32) = (MD_K[#m32], MD_K[#shift32]);
+    b9 = emit_set(
+        emit_i64(emit_get(emit_i64(emit_get(buf, t1), s32).push(WASM_OP[#i64Shl]), t4), m32)
+            .push(WASM_OP[#i64And])
+            .push(WASM_OP[#i64Or]),
+        t4,
+    );
+    b10 = emit_set(
+        emit_get(emit_get(emit_get(b9, t0), t4), t2)
+            .push(WASM_OP[#i64LtU])
+            .push(WASM_OP[#i64ExtendI32U])
+            .push(WASM_OP[#i64Sub]),
+        t0,
+    );
+    b11 = emit_set(emit_get(emit_get(b10, t4), t2).push(WASM_OP[#i64Sub]), t4);
+    b12 = emit_set(
+        emit_get(emit_get(emit_get(b11, t0), t4), t3)
+            .push(WASM_OP[#i64LtU])
+            .push(WASM_OP[#i64ExtendI32U])
+            .push(WASM_OP[#i64Sub]),
+        t0,
+    );
+    b13 = emit_set(emit_get(emit_get(b12, t4), t3).push(WASM_OP[#i64Sub]), t4);
+    b14 = emit_i64(
+        emit_get(
+            emit_i64(emit_get(emit_get(b13, t3), t0), s32).push(WASM_OP[#i64Shl]).push(WASM_OP[#i64Add]),
+            t4,
+        ),
+        s32,
+    )
+        .push(WASM_OP[#i64ShrU])
+        .push(WASM_OP[#i64Add]);
+    emit_i64(
+        emit_i64(emit_get(emit_i64(emit_get(b14, t4), m32).push(WASM_OP[#i64And]), t2), s32)
+            .push(WASM_OP[#i64ShrU])
+            .push(WASM_OP[#i64Add]),
+        s32,
+    )
+        .push(WASM_OP[#i64ShrU])
+        .push(WASM_OP[#i64Add])
+}
+
+local emit_rem_from_quot(buf: [int], x_loc: int, d: int, tmp: int) -> [int] = emit_i64(
+    emit_get(emit_get(emit_set(buf, tmp), x_loc), tmp),
+    d,
+)
+    .push(WASM_OP[#i64Mul])
+    .push(WASM_OP[#i64Sub]);
+
+/// Emits branchless 64-bit signed magic `div_s`/`rem_s` for `local[x_loc]` and constant `d`. Algebraically
+/// cancels `-x + x` when `d > 0 && magic < 0`, leaving `result: i64` on stack.
+wasm_emit_magic_sdivmod64(buf: [int], x_loc: int, d: int, is_mod: bool, is_nn: bool, tmp_base: int) -> (
+    [int],
+    bool,
+) {
+    p = wasm_magic_sdiv64_plan(d);
+    if !p.valid { (buf, false) } else {
+        b0 = wasm_emit_karatsuba_umulhi64(buf, x_loc, p.magic, tmp_base);
+        b1 = if is_nn { b0 } else {
+            emit_i64(emit_i64(emit_get(b0, x_loc), MD_K[#shift63]).push(WASM_OP[#i64ShrS]), p.magic)
+                .push(WASM_OP[#i64And])
+                .push(WASM_OP[#i64Sub])
+        };
+        b2 = if d < 0 then emit_get(b1, x_loc).push(WASM_OP[#i64Sub]) else b1;
+        b3 = if p.shift > 0 then emit_i64(b2, p.shift).push(WASM_OP[#i64ShrS]) else b2;
+        b4 = if is_nn && d > 0 { b3 } else {
+            emit_i64(emit_get(emit_tee(b3, tmp_base), tmp_base), MD_K[#shift63])
+                .push(WASM_OP[#i64ShrU])
+                .push(WASM_OP[#i64Add])
+        };
+        b5 = if is_mod then emit_rem_from_quot(b4, x_loc, d, tmp_base) else b4;
+        (b5, true)
+    }
+}
+
+/// Emits branchless 64-bit unsigned magic `div_u`/`rem_u` for `local[x_loc]` and constant `d`.
+wasm_emit_magic_udivmod64(buf: [int], x_loc: int, d: int, is_mod: bool, tmp_base: int) -> ([int], bool) {
+    p = wasm_magic_udiv64_plan(d);
+    if !p.valid { (buf, false) } else {
+        b0 = wasm_emit_karatsuba_umulhi64(buf, x_loc, p.magic, tmp_base);
+        b1 = if p.add_ind {
+            t = emit_get(
+                emit_i64(
+                    emit_get(emit_get(emit_set(b0, tmp_base), x_loc), tmp_base).push(WASM_OP[#i64Sub]),
+                    1,
+                ).push(WASM_OP[#i64ShrU]),
+                tmp_base,
+            ).push(WASM_OP[#i64Add]);
+            if p.shift > 1 then emit_i64(t, p.shift - 1).push(WASM_OP[#i64ShrU]) else t
+        } else if p.shift > 0 { emit_i64(b0, p.shift).push(WASM_OP[#i64ShrU]) } else { b0 };
+        b2 = if is_mod then emit_rem_from_quot(b1, x_loc, d, tmp_base) else b1;
+        (b2, true)
+    }
+}
+
+// --- 4. Wasm32 Instruction-Stream Magic Div/Mod Strength-Reduction Pass ---
+
+local is_i64_divmod_op(op: int) -> bool = op == WASM_OP[#i64DivS]
+    || op == WASM_OP[#i64RemS]
+    || op == WASM_OP[#i64DivU]
+    || op == WASM_CP_OP[#i64RemU];
+
+/// Rewrites constant-divisor `i64.{div_s,rem_s,div_u,rem_u}` sequences in a validated Wasm32 body [code] into
+/// branchless 3-multiply Karatsuba magic-multiplier sequences. Preserves checked-integer mode ([is_checked])
+/// and `@cryptosafe` functions ([is_cryptosafe]) verbatim.
+wasm_optimize_magic_divmod_body(
+    code: [int],
+    num_locals: int,
+    is_checked: bool,
+    is_cryptosafe: bool,
+) -> WasmMagicDivModResult | WasmCpDecErr {
+    zstats = WasmMagicDivModStats(
+        div_rewritten: 0,
+        mod_rewritten: 0,
+        checked_skipped: 0,
+        invalid_skipped: 0,
+        untouched_cryptosafe: is_cryptosafe,
+    );
+    if is_cryptosafe { WasmMagicDivModResult(code:, extra_i64_locals: 0, stats: zstats) } else if num_locals
+        < 0
+        || num_locals + MD_K[#karatLocals] > WASM_LIMITS[#maxLocals] {
+        WasmMagicDivModResult(code:, extra_i64_locals: 0, stats: zstats)
+    } else {
+        match cp_decode_and_verify(code) {
+            (err is WasmCpDecErr) -> err,
+            (ins, _) -> {
+                n = ins.len;
+                x_loc = num_locals;
+                tmp_base = num_locals + 1;
+                st = loop {
+                    initial i = 0;
+                    initial .out: [int] = [];
+                    initial .dr = 0;
+                    initial .mr = 0;
+                    initial .cs = 0;
+                    initial .inv = 0;
+                    while i < n;
+                    cur = ins[i];
+                    if i + 1 < n && cur.op == WASM_OP[#i64Const] && is_i64_divmod_op(ins[i + 1].op) {
+                        dop = ins[i + 1].op;
+                        d = cur.imm0;
+                        if is_checked {
+                            out' = cp_copy_slice(out, code, cur.s, ins[i + 1].e);
+                            cs' = cs + 1;
+                            i' = i + 2;
+                        } else {
+                            is_s = dop == WASM_OP[#i64DivS] || dop == WASM_OP[#i64RemS];
+                            is_m = dop == WASM_OP[#i64RemS] || dop == WASM_CP_OP[#i64RemU];
+                            pref = emit_set(out, x_loc);
+                            (rew, ok) = if is_s {
+                                wasm_emit_magic_sdivmod64(pref, x_loc, d, is_m, false, tmp_base)
+                            } else { wasm_emit_magic_udivmod64(pref, x_loc, d, is_m, tmp_base) };
+                            if ok {
+                                (out', dr', mr') = (
+                                    rew,
+                                    dr + (if is_m then 0 else 1),
+                                    mr + (if is_m then 1 else 0),
+                                );
+                            } else {
+                                out' = cp_copy_slice(out, code, cur.s, ins[i + 1].e);
+                                inv' = inv + 1;
+                            };
+                            i' = i + 2;
+                        };
+                    } else {
+                        out' = cp_copy_slice(out, code, cur.s, cur.e);
+                        i' = i + 1;
+                    };
+                };
+                used = if st.dr + st.mr > 0 then MD_K[#karatLocals] else 0;
+                WasmMagicDivModResult(
+                    code: st.out,
+                    extra_i64_locals: used,
+                    stats: WasmMagicDivModStats(
+                        div_rewritten: st.dr,
+                        mod_rewritten: st.mr,
+                        checked_skipped: st.cs,
+                        invalid_skipped: st.inv,
+                        untouched_cryptosafe: false,
+                    ),
+                )
+            },
+        }
+    }
+}

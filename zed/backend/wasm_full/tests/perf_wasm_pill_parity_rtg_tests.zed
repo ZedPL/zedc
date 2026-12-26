@@ -1,0 +1,398 @@
+//! Red-Then-Green verification suite for Wasm32 cross-ISA pill parity (`PortCaps = []`):
+//! 1. Branchless 64-bit 3-multiply 32-bit Karatsuba magic `div`/`mod` (`wasm_karatsuba_magic_divmod64.zed`).
+//! 2. Deduplicated `.rodata` constant pool, intra-function multi-byte constant deduplication, and pure
+//!    structured loop-header bottom-test rotation (`wasm_loop_rotate_and_const_pool.zed`).
+//! 3. Checked-integer trap/slow-path preservation, IEEE-754 `NaN` loop guard safety, and `@cryptosafe`
+//!    invariance + `validate_core_module` + `verify_wasm_module_ct` verification.
+
+PortCaps = [];
+
+import leb128.{
+    WASM_INT_BOUNDS,
+    append_bytes,
+    decode_hex_bytes,
+    get_byte,
+    push_sleb_unchecked,
+    push_uleb_unchecked,
+};
+import sections.{
+    ModuleValidation,
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_memory_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_type,
+    validate_core_module,
+    wasm_core_header,
+};
+import validate_ct.{verify_wasm_module_ct};
+import wasm_full.consts.{WASM_EXT, WASM_OP, WASM_VAL};
+import wasm_loop_rotate_and_const_pool.{
+    WasmConstDedupResult,
+    WasmLoopRotateResult,
+    is_wasm_pure_header_op,
+    wasm_const_pool_new,
+    wasm_dedup_consts_body,
+    wasm_pool_intern_f64,
+    wasm_pool_intern_i64,
+    wasm_pool_intern_v128,
+    wasm_rotate_loops_body,
+};
+import wasm_karatsuba_magic_divmod64.{
+    WasmMagicDivModResult,
+    wasm_emit_karatsuba_umulhi64,
+    wasm_emit_magic_sdivmod64,
+    wasm_emit_magic_udivmod64,
+    wasm_eval_karatsuba_smulhi64,
+    wasm_eval_karatsuba_umulhi64,
+    wasm_eval_magic_sdiv64,
+    wasm_eval_magic_smod64,
+    wasm_eval_magic_udiv64,
+    wasm_eval_magic_umod64,
+    wasm_magic_sdiv64_plan,
+    wasm_magic_udiv64_nn_plan,
+    wasm_magic_udiv64_plan,
+    wasm_optimize_magic_divmod_body,
+};
+import wasm_opt_const_prop_helpers.{
+    WASM_CP_OP,
+    WasmCpDecErr,
+    cp_decode_and_verify,
+    cp_trunc_div_s,
+    cp_trunc_rem_s,
+};
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+    }.ok;
+
+local count_op(code: [int], op: int) -> int = match cp_decode_and_verify(code) {
+    (is WasmCpDecErr) -> -1,
+    (ins, _) -> loop i {
+        initial .c = 0;
+        while i < ins.len;
+        if ins[i].op == op {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+local has_op(code: [int], op: int) -> bool = count_op(code, op) > 0;
+
+local has_subseq(hay: [int], needle: [int]) -> bool = needle.len <= hay.len
+    && loop i {
+        initial .found = needle.len == 0;
+        while i + needle.len <= hay.len && !found;
+        found' = loop j {
+            initial .ok = true;
+            while j < needle.len && ok;
+            ok' = get_byte(hay, i + j, -1) == get_byte(needle, j, -2);
+        }.ok;
+    }.found;
+
+local mod_validates(bs: [int]) -> bool = match validate_core_module(bs) {
+    (mv is ModuleValidation) -> mv.func_count >= 1 && mv.code_count == mv.func_count,
+    _ -> false,
+};
+
+local mod_ct_clean(bs: [int]) -> bool = match verify_wasm_module_ct(bs, 1) {
+    (n is int) -> n >= 1,
+    _ -> false,
+};
+
+local encode_locals_decls(tys: [int]) -> [int] = if tys.len == 0 { [0] } else {
+    loop i {
+        initial .out = push_uleb_unchecked([], tys.len);
+        while i < tys.len;
+        out' = out.push(1).push(get_byte(tys, i, WASM_VAL[#i64]));
+    }.out
+};
+
+local wrap_body_mod(params: [int], rets: [int], loc_hdr: [int], body: [int], with_mem: bool) -> [int] {
+    s_ty = emit_type_section(1, encode_func_type(params, rets));
+    s_fn = emit_function_section([0]);
+    s_me = if with_mem then emit_memory_section(1, 4) else [];
+    s_ex = emit_export_section(1, encode_export_entry("f", WASM_EXT[#func], 0));
+    s_cd = emit_code_section(1, encode_code_body(append_bytes(loc_hdr, body)));
+    m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
+    append_bytes(append_bytes(append_bytes(m0, s_me), s_ex), s_cd)
+}
+
+local mk_i64_const_op(d: int, op: int) -> [int] = push_sleb_unchecked(
+    [WASM_OP[#localGet], 0, WASM_OP[#i64Const]],
+    d,
+)
+    .push(op)
+    .push(WASM_OP[#end]);
+
+/// Test 1: Karatsuba 64x64->hi64 exactness + Hacker's Delight signed/unsigned magic div/mod parity.
+local test_karatsuba_and_magic_plans() -> int {
+    min64 = WASM_INT_BOUNDS[#minI64];
+    max64 = WASM_INT_BOUNDS[#maxI64];
+    // (1) Karatsuba hi-mul edge cases: (-1 * -1)_u = (2^64 - 1)^2 => hi = 2^64 - 2 = -2
+    k_ok = wasm_eval_karatsuba_umulhi64(0, -1) == 0
+        && wasm_eval_karatsuba_umulhi64(1, -1) == 0
+        && wasm_eval_karatsuba_umulhi64(-1, -1) == -2
+        && wasm_eval_karatsuba_umulhi64(min64, 2) == 1
+        && wasm_eval_karatsuba_umulhi64(min64, min64) == 4611686018427387904
+        && wasm_eval_karatsuba_smulhi64(-1, -1) == 0
+        && wasm_eval_karatsuba_smulhi64(min64, -1) == 0
+        && wasm_eval_karatsuba_smulhi64(min64, 2) == -1;
+    // (2) Invalid divisors MUST return valid == false (preserving #divByZero and INT64_MIN / -1)
+    inv_ok = !wasm_magic_sdiv64_plan(0).valid
+        && !wasm_magic_sdiv64_plan(1).valid
+        && !wasm_magic_sdiv64_plan(-1).valid
+        && !wasm_magic_sdiv64_plan(min64).valid
+        && !wasm_magic_udiv64_plan(0).valid
+        && !wasm_magic_udiv64_plan(1).valid
+        && !wasm_magic_udiv64_nn_plan(1).valid;
+    // (3) Signed magic div/mod exactness across positive & negative divisors and full i64 edge inputs
+    sdivs = [3, 5, 7, 10, 100, 1000000007, -3, -7, -10, -1000000007];
+    sxs = [0, 1, -1, 2, -2, 7, -7, 100, -100, 999999999999999, -999999999999999, max64, min64];
+    s_ok = loop i {
+        initial .ok = true;
+        while i < sdivs.len && ok;
+        d = get_byte(sdivs, i, 3);
+        p = wasm_magic_sdiv64_plan(d);
+        ok' = p.valid
+            && loop j {
+                initial .inner = true;
+                while j < sxs.len && inner;
+                x = get_byte(sxs, j, 0);
+                q = wasm_eval_magic_sdiv64(x, p);
+                r = wasm_eval_magic_smod64(x, p);
+                inner' = q == cp_trunc_div_s(x, d) && r == cp_trunc_rem_s(x, d);
+            }.inner;
+    }.ok;
+    // (4) Unsigned magic div/mod (including add_ind == true divisor 7 and add_ind == false divisor 3, 10)
+    p7 = wasm_magic_udiv64_plan(7);
+    p3 = wasm_magic_udiv64_plan(3);
+    p10 = wasm_magic_udiv64_plan(10);
+    p1e9 = wasm_magic_udiv64_plan(1000000007);
+    u_ok = p7.valid
+        && p7.add_ind
+        && p3.valid
+        && !p3.add_ind
+        && p10.valid
+        && p1e9.valid
+        && wasm_eval_magic_udiv64(max64, p7) == max64 div 7
+        && wasm_eval_magic_umod64(max64, p7) == max64 mod 7
+        && wasm_eval_magic_udiv64(-1, p7) == 2635249153387078802
+        && wasm_eval_magic_umod64(-1, p7) == 1
+        && wasm_eval_magic_udiv64(-1, p3) == 6148914691236517205
+        && wasm_eval_magic_umod64(-1, p3) == 0
+        && wasm_eval_magic_udiv64(min64, p10) == 922337203685477580
+        && wasm_eval_magic_umod64(min64, p10) == 8
+        && wasm_eval_magic_udiv64(max64, p1e9) == max64 div 1000000007
+        && wasm_eval_magic_umod64(max64, p1e9) == max64 mod 1000000007;
+    if k_ok && inv_ok && s_ok && u_ok then 0 else 1
+}
+
+/// Test 2: Wasm32 Karatsuba magic div/mod bytecode validation, CT verification, and negative controls.
+local test_wasm_magic_divmod_bytecode_and_ct() -> int {
+    i64 = WASM_VAL[#i64];
+    // (1) Strictly 3 i64.mul instructions in Karatsuba umulhi64 emitter, 0 div/rem, 0 branches
+    km = wasm_emit_karatsuba_umulhi64([], 0, 6148914691236517206, 1).push(WASM_OP[#end]);
+    km_ok = count_op(km, WASM_OP[#i64Mul]) == 3
+        && !has_op(km, WASM_OP[#i64DivS])
+        && !has_op(km, WASM_OP[#i64DivU])
+        && !has_op(km, WASM_OP[#if])
+        && !has_op(km, WASM_OP[#brIf]);
+    // (2) Direct signed & unsigned magic emitters validate cleanly and pass verify_wasm_module_ct
+    (sb, sok) = wasm_emit_magic_sdivmod64([], 0, 7, false, false, 1);
+    (ub, uok) = wasm_emit_magic_udivmod64([], 0, 7, true, 1);
+    smod = wrap_body_mod([i64], [i64], [1, 5, i64], sb.push(WASM_OP[#end]), false);
+    umod = wrap_body_mod([i64], [i64], [1, 5, i64], ub.push(WASM_OP[#end]), false);
+    ct_ok = sok
+        && uok
+        && mod_validates(smod)
+        && mod_ct_clean(smod)
+        && mod_validates(umod)
+        && mod_ct_clean(umod);
+    // (3) Stream pass rewrites div_s, rem_s, div_u, rem_u cleanly and validates
+    c_div = mk_i64_const_op(1000000007, WASM_OP[#i64DivS]);
+    c_rem = mk_i64_const_op(-7, WASM_OP[#i64RemS]);
+    c_udv = mk_i64_const_op(7, WASM_OP[#i64DivU]);
+    c_urm = mk_i64_const_op(10, WASM_CP_OP[#i64RemU]);
+    rew_ok = match wasm_optimize_magic_divmod_body(c_div, 1, false, false) {
+        (r is WasmMagicDivModResult) -> r.stats.div_rewritten == 1
+            && r.stats.mod_rewritten == 0
+            && r.extra_i64_locals == 6
+            && !has_op(r.code, WASM_OP[#i64DivS])
+            && mod_validates(wrap_body_mod([i64], [i64], [1, 6, i64], r.code, false))
+            && mod_ct_clean(wrap_body_mod([i64], [i64], [1, 6, i64], r.code, false)),
+        _ -> false,
+    }
+        && match wasm_optimize_magic_divmod_body(c_rem, 1, false, false) {
+            (r is WasmMagicDivModResult) -> r.stats.mod_rewritten == 1
+                && !has_op(r.code, WASM_OP[#i64RemS])
+                && mod_validates(wrap_body_mod([i64], [i64], [1, 6, i64], r.code, false)),
+            _ -> false,
+        }
+        && match wasm_optimize_magic_divmod_body(c_udv, 1, false, false) {
+            (r is WasmMagicDivModResult) -> r.stats.div_rewritten == 1
+                && !has_op(r.code, WASM_OP[#i64DivU])
+                && mod_validates(wrap_body_mod([i64], [i64], [1, 6, i64], r.code, false)),
+            _ -> false,
+        }
+        && match wasm_optimize_magic_divmod_body(c_urm, 1, false, false) {
+            (r is WasmMagicDivModResult) -> r.stats.mod_rewritten == 1
+                && !has_op(r.code, WASM_CP_OP[#i64RemU])
+                && mod_validates(wrap_body_mod([i64], [i64], [1, 6, i64], r.code, false)),
+            _ -> false,
+        };
+    if km_ok && ct_ok && rew_ok && check_divmod_negatives(c_div) then 0 else 1
+}
+
+local check_divmod_negatives(c_div: [int]) -> bool {
+    c_zero = mk_i64_const_op(0, WASM_OP[#i64DivS]);
+    c_neg1 = mk_i64_const_op(-1, WASM_OP[#i64DivS]);
+    match wasm_optimize_magic_divmod_body(c_div, 1, true, false) {
+        (r is WasmMagicDivModResult) -> r.stats.checked_skipped == 1
+            && r.stats.div_rewritten == 0
+            && r.extra_i64_locals == 0
+            && bytes_eq(r.code, c_div),
+        _ -> false,
+    }
+        && match wasm_optimize_magic_divmod_body(c_div, 1, false, true) {
+            (r is WasmMagicDivModResult) -> r.stats.untouched_cryptosafe
+                && r.stats.div_rewritten == 0
+                && bytes_eq(r.code, c_div),
+            _ -> false,
+        }
+        && match wasm_optimize_magic_divmod_body(c_zero, 1, false, false) {
+            (r is WasmMagicDivModResult) -> r.stats.invalid_skipped == 1
+                && r.stats.div_rewritten == 0
+                && bytes_eq(r.code, c_zero),
+            _ -> false,
+        }
+        && match wasm_optimize_magic_divmod_body(c_neg1, 1, false, false) {
+            (r is WasmMagicDivModResult) -> r.stats.invalid_skipped == 1
+                && r.stats.div_rewritten == 0
+                && bytes_eq(r.code, c_neg1),
+            _ -> false,
+        }
+}
+
+/// Test 3: Deduplicated `.rodata` constant pool + intra-function multi-byte constant deduplication.
+local test_wasm_const_pool_and_dedup() -> int {
+    i64 = WASM_VAL[#i64];
+    f64 = WASM_VAL[#f64];
+    // (1) Deduplicated .rodata pool (f64, i64, 16-byte aligned v128 mask)
+    p0 = wasm_const_pool_new(64);
+    (p1, f_o1) = wasm_pool_intern_f64(p0, 0, 1072693248);
+    (p2, f_o2) = wasm_pool_intern_f64(p1, 0, 1072693248);
+    (p3, i_o1) = wasm_pool_intern_i64(p2, 1000000007);
+    (p4, i_o2) = wasm_pool_intern_i64(p3, 1000000007);
+    (p5, v_o1) = wasm_pool_intern_v128(p4, WASM_INT_BOUNDS[#maxI64], WASM_INT_BOUNDS[#maxI64]);
+    (p6, v_o2) = wasm_pool_intern_v128(p5, WASM_INT_BOUNDS[#maxI64], WASM_INT_BOUNDS[#maxI64]);
+    pool_ok = f_o1 == 64
+        && f_o2 == f_o1
+        && i_o1 == 72
+        && i_o2 == i_o1
+        && v_o1 mod 16 == 0
+        && v_o2 == v_o1
+        && p6.f64_hits == 1
+        && p6.i64_hits == 1
+        && p6.v128_hits == 1
+        && p6.bytes_saved == 32;
+    // (2) Intra-function dedup: 3x i64.const 1000000007 + 3x f64.const 1.5 -> shrinks & validates
+    c_big = push_sleb_unchecked([WASM_OP[#i64Const]], 1000000007);
+    c_f64 = decode_hex_bytes("44000000000000f83f");
+    body0 = append_bytes(append_bytes(c_big, c_big), [WASM_OP[#i64Add]]);
+    body1 = append_bytes(append_bytes(body0, c_big), [WASM_OP[#i64Add], WASM_OP[#drop]]);
+    body2 = append_bytes(append_bytes(body1, c_f64), c_f64).push(WASM_OP[#f64Add]);
+    body3 = append_bytes(body2, c_f64).push(WASM_OP[#f64Add]).push(WASM_OP[#end]);
+    dedup_ok = match wasm_dedup_consts_body(body3, 0, false) {
+        (r is WasmConstDedupResult) -> r.consts_deduped == 2
+            && r.occurrences_replaced == 6
+            && r.bytes_after < r.bytes_before
+            && r.new_local_types.len == 2
+            && get_byte(r.new_local_types, 0, 0) == i64
+            && get_byte(r.new_local_types, 1, 0) == f64
+            && !r.untouched_cryptosafe
+            && mod_validates(wrap_body_mod([], [f64], encode_locals_decls(r.new_local_types), r.code, false)),
+        _ -> false,
+    };
+    // (3) Negative controls: @cryptosafe untouched; trap markers i32.const 101 never deduplicated
+    trap2 = decode_hex_bytes("41e5001a41e5001a000b");
+    neg_ok = match wasm_dedup_consts_body(body3, 0, true) {
+        (r is WasmConstDedupResult) -> r.untouched_cryptosafe
+            && r.consts_deduped == 0
+            && bytes_eq(r.code, body3),
+        _ -> false,
+    }
+        && match wasm_dedup_consts_body(trap2, 0, false) {
+            (r is WasmConstDedupResult) -> r.consts_deduped == 0 && bytes_eq(r.code, trap2),
+            _ -> false,
+        };
+    if pool_ok && dedup_ok && neg_ok then 0 else 1
+}
+
+/// Test 4: Pure structured Wasm32 loop-header rotation + NaN/trapping/continue/@cryptosafe negatives.
+local test_wasm_loop_rotation_and_negatives() -> int {
+    (i64, f64) = (WASM_VAL[#i64], WASM_VAL[#f64]);
+    // (1) Canonical top-tested i64 while loop: block 40; loop 40; get 0; get 1; i64.ge_s; br_if 1; get 0;
+    // i64.const 1; i64.add; set 0; br 0; end; end; get 0; end
+    lp_i64 = decode_hex_bytes("0240034020002001590d01200042017c21000c000b0b20000b");
+    // Expected rotated: block 40; get 0; get 1; i64.ge_s; br_if 0; loop 40; get 0; i64.const 1; i64.add; set
+    // 0; get 0; get 1; i64.lt_s; br_if 0; end; end; get 0; end
+    exp_i64 = decode_hex_bytes("024020002001590d000340200042017c210020002001530d000b0b20000b");
+    rot_ok = match wasm_rotate_loops_body(lp_i64, false) {
+        (r is WasmLoopRotateResult) -> r.stats.loops_scanned == 1
+            && r.stats.loops_rotated == 1
+            && r.stats.back_edge_brs_removed == 1
+            && r.stats.header_ops_duplicated == 3
+            && !r.stats.untouched_cryptosafe
+            && bytes_eq(r.code, exp_i64)
+            && !has_subseq(r.code, [WASM_OP[#br], 0])
+            && mod_validates(wrap_body_mod([i64, i64], [i64], [0], r.code, false)),
+        _ -> false,
+    };
+    // (2) f64 header MUST NOT flip f64.ge -> f64.lt (NaN safety!): must emit f64.ge; i32.eqz; br_if 0
+    lp_f64 = decode_hex_bytes("0240034020002001660d0120002000a021000c000b0b20000b");
+    f64_ok = match wasm_rotate_loops_body(lp_f64, false) {
+        (r is WasmLoopRotateResult) -> r.stats.loops_rotated == 1
+            && has_subseq(r.code, [WASM_OP[#f64Ge], WASM_OP[#i32Eqz], WASM_OP[#brIf], 0])
+            && mod_validates(wrap_body_mod([f64, f64], [f64], [0], r.code, false)),
+        _ -> false,
+    };
+    // (3) Negative controls: impure trapping header (i64.div_s), interior br 0 (continue), and @cryptosafe
+    lp_div = decode_hex_bytes("02400340200020017f500d01200042017c21000c000b0b20000b");
+    lp_cont = decode_hex_bytes("0240034020002001590d01200042017c2200500d000c000b0b20000b");
+    pure_ok = !is_wasm_pure_header_op(WASM_OP[#i64DivS])
+        && !is_wasm_pure_header_op(WASM_OP[#i64RemS])
+        && !is_wasm_pure_header_op(WASM_OP[#i64Load])
+        && !is_wasm_pure_header_op(WASM_OP[#call])
+        && !is_wasm_pure_header_op(WASM_OP[#localSet]);
+    neg_ok = pure_ok
+        && match wasm_rotate_loops_body(lp_div, false) {
+            (r is WasmLoopRotateResult) -> r.stats.loops_rotated == 0 && bytes_eq(r.code, lp_div),
+            _ -> false,
+        }
+        && match wasm_rotate_loops_body(lp_cont, false) {
+            (r is WasmLoopRotateResult) -> r.stats.loops_rotated == 0 && bytes_eq(r.code, lp_cont),
+            _ -> false,
+        }
+        && match wasm_rotate_loops_body(lp_i64, true) {
+            (r is WasmLoopRotateResult) -> r.stats.untouched_cryptosafe
+                && r.stats.loops_rotated == 0
+                && bytes_eq(r.code, lp_i64),
+            _ -> false,
+        };
+    if rot_ok && f64_ok && neg_ok then 0 else 1
+}
+
+main() -> int {
+    r1 = test_karatsuba_and_magic_plans();
+    r2 = test_wasm_magic_divmod_bytecode_and_ct();
+    r3 = test_wasm_const_pool_and_dedup();
+    r4 = test_wasm_loop_rotation_and_negatives();
+    r1 + r2 * 2 + r3 * 4 + r4 * 8
+}

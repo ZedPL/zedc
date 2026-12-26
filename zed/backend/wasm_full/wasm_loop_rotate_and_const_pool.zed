@@ -1,0 +1,489 @@
+//! Wasm32 deduplicated `.rodata` constant pool, intra-function multi-byte constant deduplication, and pure
+//! structured loop-header bottom-test rotation preserving checked integer semantics and `@cryptosafe`
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import leb128.{append_bytes, get_byte, push_f64_bits_le, push_u64_le, push_uleb_unchecked};
+import wasm_full.consts.{WASM_LIMITS, WASM_OP, WASM_VAL};
+import wasm_opt_const_prop_helpers.{WasmCpDecErr, WasmCpInst, cp_copy_slice, cp_decode_and_verify};
+
+local POOL_CFG = {
+    #none -> -1,
+    #align8 -> 8,
+    #align16 -> 16,
+    #minI64ConstBytes -> 4,
+    #f64ConstBytes -> 9,
+    #maxDedupLocals -> 64,
+    #maxHdrOps -> 8,
+    #localGetBytes -> 2,
+};
+
+/// Deduplicated Wasm32 linear-memory `.rodata` pool for 8-byte `f64`/`i64` literals and 16-byte `v128` masks.
+struct WasmConstPool {
+    rodata: [int],
+    base_off: int,
+    f64_lo: [int],
+    f64_hi: [int],
+    f64_offs: [int],
+    i64_vals: [int],
+    i64_offs: [int],
+    v128_lo: [int],
+    v128_hi: [int],
+    v128_offs: [int],
+    f64_hits: int,
+    i64_hits: int,
+    v128_hits: int,
+    bytes_saved: int,
+}
+
+/// Result of intra-function Wasm32 constant deduplication (`wasm_dedup_consts_body`).
+struct WasmConstDedupResult {
+    code: [int],
+    new_local_types: [int],
+    consts_deduped: int,
+    occurrences_replaced: int,
+    bytes_before: int,
+    bytes_after: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Loop-rotation pass counters returned alongside rewritten Wasm32 bytecode.
+struct WasmLoopRotateStats {
+    loops_scanned: int,
+    loops_rotated: int,
+    back_edge_brs_removed: int,
+    header_ops_duplicated: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Result of pure Wasm32 structured loop-header rotation (`wasm_rotate_loops_body`).
+struct WasmLoopRotateResult { code: [int], stats: WasmLoopRotateStats }
+
+local struct ConstEntry { op: int, val_ty: int, raw: [int], count: int, loc: int }
+
+// --- 1. Deduplicated Linear-Memory `.rodata` Constant Pool ---
+
+local push_pad(buf: [int], align: int) -> [int] {
+    rem = buf.len mod align;
+    pad = if rem == 0 then 0 else align - rem;
+    loop k {
+        initial .out = buf;
+        while k < pad;
+        out' = out.push(0);
+    }.out
+}
+
+/// Creates an empty Wasm32 linear-memory `.rodata` constant pool starting at [base_off].
+wasm_const_pool_new(base_off: int) -> WasmConstPool = WasmConstPool(
+    rodata: [],
+    base_off:,
+    f64_lo: [],
+    f64_hi: [],
+    f64_offs: [],
+    i64_vals: [],
+    i64_offs: [],
+    v128_lo: [],
+    v128_hi: [],
+    v128_offs: [],
+    f64_hits: 0,
+    i64_hits: 0,
+    v128_hits: 0,
+    bytes_saved: 0,
+);
+
+/// Interns an 8-byte `f64` bit pattern `(lo32, hi32)` into [pool], returning `(updated_pool, offset)`.
+wasm_pool_intern_f64(pool: WasmConstPool, lo32: int, hi32: int) -> (WasmConstPool, int) {
+    hit = loop k {
+        initial .found = POOL_CFG[#none];
+        while k < pool.f64_lo.len && found < 0;
+        if get_byte(pool.f64_lo, k, 0) == lo32 && get_byte(pool.f64_hi, k, 0) == hi32 {
+            found' = k;
+        };
+    }.found;
+    if hit >= 0 {
+        np = pool with { f64_hits = pool.f64_hits + 1, bytes_saved = pool.bytes_saved + POOL_CFG[#align8] };
+        (np, get_byte(pool.f64_offs, hit, 0))
+    } else {
+        ro1 = push_pad(pool.rodata, POOL_CFG[#align8]);
+        off = pool.base_off + ro1.len;
+        ro2 = push_f64_bits_le(ro1, lo32, hi32);
+        np = pool with {
+            rodata = ro2,
+            f64_lo = pool.f64_lo.push(lo32),
+            f64_hi = pool.f64_hi.push(hi32),
+            f64_offs = pool.f64_offs.push(off),
+        };
+        (np, off)
+    }
+}
+
+/// Interns an 8-byte `i64` constant [val] into [pool], returning `(updated_pool, offset)`.
+wasm_pool_intern_i64(pool: WasmConstPool, val: int) -> (WasmConstPool, int) {
+    hit = loop k {
+        initial .found = POOL_CFG[#none];
+        while k < pool.i64_vals.len && found < 0;
+        if get_byte(pool.i64_vals, k, 0) == val {
+            found' = k;
+        };
+    }.found;
+    if hit >= 0 {
+        np = pool with { i64_hits = pool.i64_hits + 1, bytes_saved = pool.bytes_saved + POOL_CFG[#align8] };
+        (np, get_byte(pool.i64_offs, hit, 0))
+    } else {
+        ro1 = push_pad(pool.rodata, POOL_CFG[#align8]);
+        off = pool.base_off + ro1.len;
+        ro2 = push_u64_le(ro1, val);
+        np = pool with {
+            rodata = ro2,
+            i64_vals = pool.i64_vals.push(val),
+            i64_offs = pool.i64_offs.push(off),
+        };
+        (np, off)
+    }
+}
+
+/// Interns a 16-byte aligned `v128` SIMD mask `(lo64, hi64)` into [pool], returning `(updated_pool, offset)`.
+wasm_pool_intern_v128(pool: WasmConstPool, lo64: int, hi64: int) -> (WasmConstPool, int) {
+    hit = loop k {
+        initial .found = POOL_CFG[#none];
+        while k < pool.v128_lo.len && found < 0;
+        if get_byte(pool.v128_lo, k, 0) == lo64 && get_byte(pool.v128_hi, k, 0) == hi64 {
+            found' = k;
+        };
+    }.found;
+    if hit >= 0 {
+        np = pool with {
+            v128_hits = pool.v128_hits + 1,
+            bytes_saved = pool.bytes_saved + POOL_CFG[#align16],
+        };
+        (np, get_byte(pool.v128_offs, hit, 0))
+    } else {
+        ro1 = push_pad(pool.rodata, POOL_CFG[#align16]);
+        off = pool.base_off + ro1.len;
+        ro2 = push_u64_le(push_u64_le(ro1, lo64), hi64);
+        np = pool with {
+            rodata = ro2,
+            v128_lo = pool.v128_lo.push(lo64),
+            v128_hi = pool.v128_hi.push(hi64),
+            v128_offs = pool.v128_offs.push(off),
+        };
+        (np, off)
+    }
+}
+
+// --- 2. Intra-Function Wasm32 Multi-Byte Constant Deduplication ---
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+    }.ok;
+
+local is_dedup_const(inst: WasmCpInst) -> bool {
+    sz = inst.e - inst.s;
+    inst.op == WASM_OP[#i64Const] && sz >= POOL_CFG[#minI64ConstBytes]
+        || inst.op == WASM_OP[#f64Const] && sz == POOL_CFG[#f64ConstBytes]
+}
+
+local find_const_entry(entries: [ConstEntry], op: int, raw: [int]) -> int = loop k {
+    initial .hit = POOL_CFG[#none];
+    while k < entries.len && hit < 0;
+    if entries[k].op == op && bytes_eq(entries[k].raw, raw) {
+        hit' = k;
+    };
+}.hit;
+
+local collect_const_entries(code: [int], ins: [WasmCpInst]) -> [ConstEntry] = loop i {
+    initial .es: [ConstEntry] = [];
+    while i < ins.len;
+    inst = ins[i];
+    if is_dedup_const(inst) {
+        raw = cp_copy_slice([], code, inst.s, inst.e);
+        hit = find_const_entry(es, inst.op, raw);
+        if hit >= 0 {
+            old = es[hit];
+            es' = es.set(hit, old with { count = old.count + 1 });
+        } else {
+            vt = if inst.op == WASM_OP[#f64Const] then WASM_VAL[#f64] else WASM_VAL[#i64];
+            es' = es.push(ConstEntry(op: inst.op, val_ty: vt, raw:, count: 1, loc: POOL_CFG[#none]));
+        };
+    };
+}.es;
+
+local assign_dedup_locals(entries: [ConstEntry], num_locals: int) -> ([ConstEntry], [int], int) {
+    st = loop k {
+        initial .es = entries;
+        initial .tys: [int] = [];
+        initial .cnt = 0;
+        while k < es.len;
+        e = es[k];
+        if e.count >= 2 && cnt < POOL_CFG[#maxDedupLocals] && num_locals + cnt < WASM_LIMITS[#maxLocals] {
+            loc = num_locals + cnt;
+            es' = es.set(k, e with { loc = loc });
+            tys' = tys.push(e.val_ty);
+            cnt' = cnt + 1;
+        };
+    };
+    (st.es, st.tys, st.cnt)
+}
+
+local dedup_noop(code: [int], untouched_cryptosafe: bool) -> WasmConstDedupResult = WasmConstDedupResult(
+    code:,
+    new_local_types: [],
+    consts_deduped: 0,
+    occurrences_replaced: 0,
+    bytes_before: code.len,
+    bytes_after: code.len,
+    untouched_cryptosafe:,
+);
+
+/// Deduplicates repeated multi-byte `i64.const` (`>= 4B`) and `f64.const` (`9B`) literals in [code] into
+/// prologue-initialized typed locals, shrinking code size while skipping `@cryptosafe` functions verbatim.
+wasm_dedup_consts_body(code: [int], num_locals: int, is_cryptosafe: bool) -> WasmConstDedupResult
+    | WasmCpDecErr {
+    if is_cryptosafe { dedup_noop(code, true) } else {
+        match cp_decode_and_verify(code) {
+            (err is WasmCpDecErr) -> err,
+            (ins, _) -> {
+                raw_es = collect_const_entries(code, ins);
+                (es, tys, n_dedup) = assign_dedup_locals(raw_es, num_locals);
+                if n_dedup == 0 { dedup_noop(code, false) } else {
+                    pro = loop k {
+                        initial .b: [int] = [];
+                        while k < es.len;
+                        e = es[k];
+                        if e.loc >= 0 {
+                            b' = push_uleb_unchecked(append_bytes(b, e.raw).push(WASM_OP[#localSet]), e.loc);
+                        };
+                    }.b;
+                    rew = loop i {
+                        initial .b = pro;
+                        initial .rep = 0;
+                        while i < ins.len;
+                        inst = ins[i];
+                        if is_dedup_const(inst) {
+                            raw = cp_copy_slice([], code, inst.s, inst.e);
+                            hit = find_const_entry(es, inst.op, raw);
+                            if hit >= 0 && es[hit].loc >= 0 {
+                                b' = push_uleb_unchecked(b.push(WASM_OP[#localGet]), es[hit].loc);
+                                rep' = rep + 1;
+                            } else {
+                                b' = cp_copy_slice(b, code, inst.s, inst.e);
+                            };
+                        } else {
+                            b' = cp_copy_slice(b, code, inst.s, inst.e);
+                        };
+                    };
+                    WasmConstDedupResult(
+                        code: rew.b,
+                        new_local_types: tys,
+                        consts_deduped: n_dedup,
+                        occurrences_replaced: rew.rep,
+                        bytes_before: code.len,
+                        bytes_after: rew.b.len,
+                        untouched_cryptosafe: false,
+                    )
+                }
+            },
+        }
+    }
+}
+
+// --- 3. Pure Wasm32 Structured Loop-Header Bottom-Test Rotation ---
+
+/// Returns `true` iff [op] is a pure, non-trapping, side-effect-free Wasm32 instruction safe to duplicate in
+/// a rotated loop header (strictly rejects `div`/`rem`, loads/stores, calls, writes, and control flow).
+is_wasm_pure_header_op(op: int) -> bool = op == WASM_OP[#localGet]
+    || op == WASM_OP[#globalGet]
+    || op == WASM_OP[#i32Const]
+    || op == WASM_OP[#i64Const]
+    || op == WASM_OP[#f64Const]
+    || op == WASM_OP[#select]
+    || op == WASM_OP[#nop]
+    || op == WASM_OP[#i32WrapI64]
+    || op == WASM_OP[#i64ExtendI32S]
+    || op == WASM_OP[#i64ExtendI32U]
+    || op >= WASM_OP[#i32Eqz] && op <= WASM_OP[#f64Ge]
+    || op >= WASM_OP[#i32Add] && op <= WASM_OP[#i32Mul]
+    || op >= WASM_OP[#i32And] && op <= WASM_OP[#i64Mul]
+    || op >= WASM_OP[#i64And] && op <= WASM_OP[#i64Rotr];
+
+/// Inverts an integer comparison opcode (`i32`/`i64` relational/equality) to avoid emitting `i32.eqz`. Never
+/// inverts `f64` comparisons (preserving IEEE-754 `NaN` semantics) and returns `-1` if non-invertible.
+local invert_int_cmp_op(op: int) -> int = if op == WASM_OP[#i32Eq] then WASM_OP[#i32Ne] else if op
+    == WASM_OP[#i32Ne] then WASM_OP[#i32Eq] else if op == WASM_OP[#i32LtS] then WASM_OP[#i32GeS] else if op
+    == WASM_OP[#i32GeS] then WASM_OP[#i32LtS] else if op == WASM_OP[#i32LtU] then WASM_OP[#i32GeU] else if op
+    == WASM_OP[#i32GeU] then WASM_OP[#i32LtU] else if op == WASM_OP[#i32GtS] then WASM_OP[#i32LeS] else if op
+    == WASM_OP[#i32LeS] then WASM_OP[#i32GtS] else if op == WASM_OP[#i32GtU] then WASM_OP[#i32LeU] else if op
+    == WASM_OP[#i32LeU] then WASM_OP[#i32GtU] else if op == WASM_OP[#i64Eq] then WASM_OP[#i64Ne] else if op
+    == WASM_OP[#i64Ne] then WASM_OP[#i64Eq] else if op == WASM_OP[#i64LtS] then WASM_OP[#i64GeS] else if op
+    == WASM_OP[#i64GeS] then WASM_OP[#i64LtS] else if op == WASM_OP[#i64LtU] then WASM_OP[#i64GeU] else if op
+    == WASM_OP[#i64GeU] then WASM_OP[#i64LtU] else if op == WASM_OP[#i64GtS] then WASM_OP[#i64LeS] else if op
+    == WASM_OP[#i64LeS] then WASM_OP[#i64GtS] else if op == WASM_OP[#i64GtU] then WASM_OP[#i64LeU] else if op
+    == WASM_OP[#i64LeU] then WASM_OP[#i64GtU] else POOL_CFG[#none];
+
+/// Finds the matching `end` index for a structured `block`/`loop`/`if` starting at [start_idx].
+local find_matching_end(ins: [WasmCpInst], start_idx: int) -> int = loop {
+    initial i = start_idx + 1;
+    initial depth = 1;
+    initial .hit = POOL_CFG[#none];
+    while i < ins.len && hit < 0;
+    op = ins[i].op;
+    if op == WASM_OP[#block] || op == WASM_OP[#loop] || op == WASM_OP[#if] {
+        depth' = depth + 1;
+    } else if op == WASM_OP[#end] {
+        if depth == 1 {
+            hit' = i;
+        } else {
+            depth' = depth - 1;
+        };
+    };
+    i' = i + 1;
+}.hit;
+
+/// Verifies that body slice `[body_s .. body_e)` contains zero branches targeting the enclosing loop header.
+local body_has_no_head_br(ins: [WasmCpInst], body_s: int, body_e: int) -> bool = loop {
+    initial i = body_s;
+    initial depth = 0;
+    initial .ok = true;
+    while i < body_e && ok;
+    inst = ins[i];
+    op = inst.op;
+    if op == WASM_OP[#block] || op == WASM_OP[#loop] || op == WASM_OP[#if] {
+        depth' = depth + 1;
+    } else if op == WASM_OP[#end] {
+        depth' = if depth > 0 then depth - 1 else 0;
+    } else if op == WASM_OP[#br] || op == WASM_OP[#brIf] {
+        if inst.imm0 == depth {
+            ok' = false;
+        };
+    } else if op == WASM_OP[#brTable] {
+        ok' = false;
+    };
+    i' = i + 1;
+}.ok;
+
+/// Scans pure header `[hdr_s .. lim)` for `1..=8` pure ops terminated by `br_if 1`, returning `br_if` index.
+local scan_wasm_pure_header(ins: [WasmCpInst], hdr_s: int, loop_end: int) -> int {
+    lim = if hdr_s + POOL_CFG[#maxHdrOps] + 1 < loop_end { hdr_s + POOL_CFG[#maxHdrOps] + 1 } else {
+        loop_end
+    };
+    st = loop {
+        initial i = hdr_s;
+        initial .hit = POOL_CFG[#none];
+        initial .ok = true;
+        while ok && hit < 0 && i < lim;
+        inst = ins[i];
+        if inst.op == WASM_OP[#brIf] && inst.imm0 == 1 && i > hdr_s {
+            hit' = i;
+        } else if is_wasm_pure_header_op(inst.op) {
+            i' = i + 1;
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok then st.hit else POOL_CFG[#none]
+}
+
+/// Emits inverted header condition bytes for `[hdr_s .. br_i)`: flips integer cmp directly or appends
+/// `i32.eqz`.
+local emit_inverted_header(buf: [int], code: [int], ins: [WasmCpInst], hdr_s: int, br_i: int) -> [int] {
+    last = ins[br_i - 1];
+    inv = invert_int_cmp_op(last.op);
+    if inv >= 0 {
+        b0 = if br_i - 1 > hdr_s { cp_copy_slice(buf, code, ins[hdr_s].s, last.s) } else { buf };
+        b0.push(inv)
+    } else { cp_copy_slice(buf, code, ins[hdr_s].s, last.e).push(WASM_OP[#i32Eqz]) }
+}
+
+local emit_rotated_loop(
+    out: [int],
+    code: [int],
+    ins: [WasmCpInst],
+    i: int,
+    br_i: int,
+    latch_i: int,
+) -> [int] {
+    b0 = cp_copy_slice(out, code, ins[i].s, ins[i].e);
+    b1 = cp_copy_slice(b0, code, ins[i + 2].s, ins[br_i - 1].e).push(WASM_OP[#brIf]).push(0);
+    b2 = cp_copy_slice(b1, code, ins[i + 1].s, ins[i + 1].e);
+    b3 = cp_copy_slice(b2, code, ins[br_i + 1].s, ins[latch_i - 1].e);
+    emit_inverted_header(b3, code, ins, i + 2, br_i)
+        .push(WASM_OP[#brIf])
+        .push(0)
+        .push(WASM_OP[#end])
+        .push(WASM_OP[#end])
+}
+
+/// Rotates pure structured top-tested Wasm32 `block (loop <pure_cond>; br_if 1; <body>; br 0; end) end` loops
+/// into bottom-tested `block (<pure_cond>; br_if 0; loop <body>; <pure_cond_inv>; br_if 0; end) end`,
+/// eliminating the unconditional back-edge `br 0` on every iteration while skipping `@cryptosafe` verbatim.
+wasm_rotate_loops_body(code: [int], is_cryptosafe: bool) -> WasmLoopRotateResult | WasmCpDecErr {
+    zstats = WasmLoopRotateStats(
+        loops_scanned: 0,
+        loops_rotated: 0,
+        back_edge_brs_removed: 0,
+        header_ops_duplicated: 0,
+        untouched_cryptosafe: is_cryptosafe,
+    );
+    if is_cryptosafe { WasmLoopRotateResult(code:, stats: zstats) } else {
+        match cp_decode_and_verify(code) {
+            (err is WasmCpDecErr) -> err,
+            (ins, _) -> {
+                n = ins.len;
+                st = loop {
+                    initial i = 0;
+                    initial .out: [int] = [];
+                    initial .scanned = 0;
+                    initial .rotated = 0;
+                    initial .br_rem = 0;
+                    initial .dup = 0;
+                    while i < n;
+                    cur = ins[i];
+                    if cur.op == WASM_OP[#block]
+                        && cur.imm0 == WASM_VAL[#blockVoid]
+                        && i + 1 < n
+                        && ins[i + 1].op == WASM_OP[#loop]
+                        && ins[i + 1].imm0 == WASM_VAL[#blockVoid] {
+                        blk_end = find_matching_end(ins, i);
+                        lp_end = find_matching_end(ins, i + 1);
+                        scanned' = scanned + 1;
+                        if blk_end == lp_end + 1 && lp_end > i + 3 {
+                            br_i = scan_wasm_pure_header(ins, i + 2, lp_end);
+                            latch_i = lp_end - 1;
+                            has_latch = ins[latch_i].op == WASM_OP[#br] && ins[latch_i].imm0 == 0;
+                            if br_i > i + 2
+                                && br_i + 1 < latch_i
+                                && has_latch
+                                && body_has_no_head_br(ins, br_i + 1, latch_i) {
+                                out' = emit_rotated_loop(out, code, ins, i, br_i, latch_i);
+                                rotated' = rotated + 1;
+                                br_rem' = br_rem + 1;
+                                dup' = dup + (br_i - (i + 2));
+                                i' = blk_end + 1;
+                            } else {
+                                (out', i') = (cp_copy_slice(out, code, cur.s, cur.e), i + 1);
+                            };
+                        } else {
+                            out' = cp_copy_slice(out, code, cur.s, cur.e);
+                            i' = i + 1;
+                        };
+                    } else {
+                        (out', i') = (cp_copy_slice(out, code, cur.s, cur.e), i + 1);
+                    };
+                };
+                WasmLoopRotateResult(
+                    code: st.out,
+                    stats: WasmLoopRotateStats(
+                        loops_scanned: st.scanned,
+                        loops_rotated: st.rotated,
+                        back_edge_brs_removed: st.br_rem,
+                        header_ops_duplicated: st.dup,
+                        untouched_cryptosafe: false,
+                    ),
+                )
+            },
+        }
+    }
+}
