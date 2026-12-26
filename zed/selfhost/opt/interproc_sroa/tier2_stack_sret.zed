@@ -1,0 +1,487 @@
+//! Tier-2 Stack-Local Array/Struct & Caller-Stack `sret` Promotion (`opt.interproc_sroa.tier2_stack_sret`).
+//!
+//! Exploits Zed's zero-value-aliasing invariant to promote:
+//! 1. Non-escaping small fixed-size `#arrayMake` / `#recordMake` / `#tupleMake` allocations (`<= 16` scalar
+//!    elements/fields, `<= 128` bytes) from heap RC allocations into stack-local frame slots with `0` heap
+//!    allocations and `0` RC ops (`#dup`/`#drop` stripped from `ModuleRcPlan`).
+//! 2. Returned mid-size aggregates (`> 16` bytes, `<= 256` bytes) across direct `#apply(#direct(callee))`
+//!    boundaries into caller-allocated stack `sret` slots when the caller consumes them locally without
+//!    escaping, eliding heap allocation and caller-side `#drop`.
+
+import opt.rc_specialize.bump_frame.{unboxed_scalar_size_bytes};
+import opt.rc_specialize.card1_elision.{is_container_payload_slot};
+import zir.arr.{contains_int, get_int};
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+import zir.rc_borrow.{value_needs_rc};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+local MAX_STACK_ELEMS = 16;
+
+local MAX_STACK_LOCAL_BYTES = 128;
+
+local MIN_SRET_BYTES = 17;
+
+local MAX_SRET_BYTES = 256;
+
+/// Tier-2 storage promotion strategy chosen for an allocation or call-site return.
+type Tier2Placement = #stackLocalArray | #stackLocalStruct | #sretCallerStack | #heapRcFallback;
+
+/// Structured decline reason when Tier-2 promotion falls back to heap RC.
+type Tier2DeclineReason = #cryptoSafeOrMemoized
+    | #escapesFrame
+    | #sizeOrTypeIneligible
+    | #parallelOrClosure
+    | #invalidRef;
+
+/// Per-site Tier-2 stack-local or `sret` promotion decision.
+struct Tier2Site {
+    func_id: FuncId,
+    region_id: RegionId,
+    node_id: NodeId,
+    value: ValueId,
+    placement: Tier2Placement,
+    byte_size: int,
+    rc_ops_elided: int,
+    decline: #none | #some(Tier2DeclineReason),
+}
+
+/// Summary counters returned by [plan_tier2_stack_sret].
+struct Tier2Stats {
+    stack_arrays_promoted: int,
+    stack_structs_promoted: int,
+    sret_calls_promoted: int,
+    heap_allocs_elided: int,
+    rc_ops_elided: int,
+    declined_sites: int,
+    cryptosafe_skipped: int,
+}
+
+/// Complete output of [plan_tier2_stack_sret].
+struct Tier2StackSretPlan { rc_plan: ModuleRcPlan, sites: [Tier2Site], stats: Tier2Stats }
+
+/// Fail-closed verification error returned by [verify_tier2_stack_sret_plan].
+struct Tier2VerifyError { func_id: FuncId, node_id: NodeId, value: ValueId, reason: Tier2DeclineReason }
+
+/// Result of independently verifying [Tier2StackSretPlan] against [ZirModule].
+struct Tier2VerifyResult { ok: bool, errors: [Tier2VerifyError] }
+
+local mk_tier2(
+    fid: FuncId,
+    rid: RegionId,
+    nid: NodeId,
+    vid: ValueId,
+    pl: Tier2Placement,
+    sz: int,
+    elided: int,
+    dec: #none | #some(Tier2DeclineReason),
+) -> Tier2Site = Tier2Site(
+    func_id: fid,
+    region_id: rid,
+    node_id: nid,
+    value: vid,
+    placement: pl,
+    byte_size: sz,
+    rc_ops_elided: elided,
+    decline: dec,
+);
+
+local set_node_ops(rc: ModuleRcPlan, nid: NodeId, nops: NodeRcOps) -> ModuleRcPlan = if nid >= 0
+    && nid < rc.node_ops.len { rc with { node_ops = rc.node_ops.set(nid, nops) } } else { rc };
+
+local set_region_ops(rc: ModuleRcPlan, rid: RegionId, rp: RegionRcPlan) -> ModuleRcPlan = if rid >= 0
+    && rid < rc.regions.len { rc with { regions = rc.regions.set(rid, rp) } } else { rc };
+
+local strip_val_rc(ops: [RcOp], vid: ValueId) -> ([RcOp], int) {
+    st = loop i {
+        initial .out: [RcOp] = [];
+        initial .rm = 0;
+        while i < ops.len;
+        op = ops[i];
+        if match op { #dup(v) -> v == vid, #drop(v) -> v == vid, _ -> false } {
+            rm' = rm + 1;
+        } else {
+            out*.push(op);
+        };
+    };
+    (st.out, st.rm)
+}
+
+local strip_rc_across_regions(rc: ModuleRcPlan, regs: [RegionId], vid: ValueId) -> (ModuleRcPlan, int) {
+    st = loop ri {
+        initial .cur = rc;
+        initial .tot = 0;
+        while ri < regs.len;
+        rid = regs[ri];
+        match rc_plan_region(cur, rid) {
+            #none -> {},
+            #some(rp) -> {
+                (e1, rm_e) = strip_val_rc(rp.entry_ops, vid);
+                (x1, rm_x) = strip_val_rc(rp.exit_ops, vid);
+                nst = loop ni {
+                    initial .nrc = cur;
+                    initial .nrm = rm_e + rm_x;
+                    while ni < rp.node_order.len;
+                    nid = rp.node_order[ni];
+                    (nrc', nrm') = match rc_plan_node(nrc, nid) {
+                        #none -> (nrc, nrm),
+                        #some(np) -> {
+                            (p1, r1) = strip_val_rc(np.pre, vid);
+                            (q1, r2) = strip_val_rc(np.post, vid);
+                            if r1 + r2 > 0 {
+                                (set_node_ops(nrc, nid, np with { pre = p1, post = q1 }), nrm + r1 + r2)
+                            } else { (nrc, nrm) }
+                        },
+                    };
+                };
+                cur' = set_region_ops(nst.nrc, rid, rp with { entry_ops = e1, exit_ops = x1 });
+                tot' = tot + nst.nrm;
+            },
+        };
+    };
+    (st.cur, st.tot)
+}
+
+local collect_fn_regions(m: ZirModule, root_rid: RegionId) -> ([RegionId], bool) {
+    st = loop {
+        initial .stk: [RegionId] = [root_rid];
+        initial .seen: [RegionId] = [];
+        initial .has_pl = false;
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        if rid < 0 || rid >= m.regions.len || contains_int(seen, rid) {
+            stk' = rest;
+        } else {
+            reg = m.regions[rid];
+            inn = loop i {
+                initial .s = rest;
+                initial .pl = has_pl;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    (s', pl') = match m.nodes[nid].kind {
+                        #theta(b) -> (s.push(b), pl),
+                        #gamma(sp) -> (
+                            match zir_region_pool_slice(m, sp) {
+                                #none -> s,
+                                #some(rs) -> loop j {
+                                    initial .acc = s;
+                                    while j < rs.len;
+                                    acc*.push(rs[j]);
+                                }.acc,
+                            },
+                            pl,
+                        ),
+                        #parFork(_, _, _, _) -> (s, true),
+                        #lambda(_, _, _) -> (s, true),
+                        _ -> (s, pl),
+                    };
+                };
+            };
+            (stk', seen', has_pl') = (inn.s, seen.push(rid), inn.pl);
+        };
+    };
+    (st.seen, st.has_pl)
+}
+
+local sum_scalar_input_bytes(m: ZirModule, ins: [ValueId]) -> int = if ins.len == 0
+    || ins.len > MAX_STACK_ELEMS { -1 } else {
+    loop i {
+        initial .b = 0;
+        while b >= 0 && i < ins.len;
+        sz = match zir_edge_fact(m, ins[i]) { #none -> -1, #some(ef) -> unboxed_scalar_size_bytes(ef.ty) };
+        b' = if sz <= 0 then -1 else b + sz;
+    }.b
+};
+
+local alloc_static_bytes(m: ZirModule, nid: NodeId) -> (int, bool) = if nid < 0 || nid >= m.nodes.len {
+    (-1, false)
+} else {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    match m.nodes[nid].kind {
+        #prim(#arrayMake) -> (sum_scalar_input_bytes(m, ins), true),
+        #prim(#tupleMake) -> (sum_scalar_input_bytes(m, ins), false),
+        #prim(#recordMake) -> {
+            outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            sz = if outs.len == 0 { -1 } else {
+                match zir_edge_fact(m, outs[0]) { #none -> -1, #some(ef) -> unboxed_scalar_size_bytes(ef.ty) }
+            };
+            if sz > 0 { (sz, false) } else { (sum_scalar_input_bytes(m, ins), false) }
+        },
+        _ -> (-1, false),
+    }
+};
+
+local is_frame_local_agg_prim(op: PrimOp, slot: int) -> bool = match op {
+    #arrayGet -> slot == 0,
+    #arrayLen -> slot == 0,
+    #arraySet -> slot == 0,
+    #recordGet(_) -> slot == 0,
+    #tupleGet(_) -> slot == 0,
+    _ -> false,
+};
+
+local value_is_frame_local(m: ZirModule, regs: [RegionId], vid: ValueId) -> bool = loop ri {
+    initial .ok = true;
+    while ri < regs.len && ok;
+    reg = m.regions[regs[ri]];
+    ok' = !contains_int(reg.results, vid)
+        && loop ni {
+            initial .nok = true;
+            while ni < reg.nodes.len && nok;
+            nid = reg.nodes[ni];
+            ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            nok' = loop si {
+                initial .sok = true;
+                while si < ins.len && sok;
+                if get_int(ins, si, -1) == vid {
+                    sok' = match m.nodes[nid].kind {
+                        #prim(op) -> is_frame_local_agg_prim(op, si) && !is_container_payload_slot(op, si),
+                        _ -> false,
+                    };
+                };
+            }.sok;
+        }.nok;
+}.ok;
+
+local callee_sret_bytes(m: ZirModule, callee: FuncId) -> int {
+    if callee < 0
+        || callee >= m.funcs.len
+        || zir_is_cryptosafe_func(m, callee)
+        || zir_is_memoized_func(m, callee) { -1 } else {
+        body = m.funcs[callee].body;
+        if body < 0 || body >= m.regions.len || m.regions[body].results.len != 1 { -1 } else {
+            rv = m.regions[body].results[0];
+            def_nid = if rv >= 0 && rv < m.values.len {
+                match m.values[rv].origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 }
+            } else { -1 };
+            (sz, _) = alloc_static_bytes(m, def_nid);
+            if sz >= MIN_SRET_BYTES && sz <= MAX_SRET_BYTES { sz } else { -1 }
+        }
+    }
+}
+
+local eval_stack_alloc(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    fid: FuncId,
+    regs: [RegionId],
+    has_pl: bool,
+    nid: NodeId,
+    vid: ValueId,
+) -> (ModuleRcPlan, #none | #some(Tier2Site)) {
+    rid = m.nodes[nid].region;
+    if !value_needs_rc(m, vid) { (rc, #none) } else if has_pl {
+        (rc, #some(mk_tier2(fid, rid, nid, vid, #heapRcFallback, 0, 0, #some(#parallelOrClosure))))
+    } else {
+        (sz, is_arr) = alloc_static_bytes(m, nid);
+        if sz <= 0 || sz > MAX_STACK_LOCAL_BYTES {
+            (rc, #some(mk_tier2(fid, rid, nid, vid, #heapRcFallback, sz, 0, #some(#sizeOrTypeIneligible))))
+        } else if !value_is_frame_local(m, regs, vid) {
+            (rc, #some(mk_tier2(fid, rid, nid, vid, #heapRcFallback, sz, 0, #some(#escapesFrame))))
+        } else {
+            (rc1, elided) = strip_rc_across_regions(rc, regs, vid);
+            pl: Tier2Placement = if is_arr then #stackLocalArray else #stackLocalStruct;
+            (rc1, #some(mk_tier2(fid, rid, nid, vid, pl, sz, elided, #none)))
+        }
+    }
+}
+
+local eval_sret_call(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    fid: FuncId,
+    regs: [RegionId],
+    has_pl: bool,
+    nid: NodeId,
+    callee: FuncId,
+    vid: ValueId,
+) -> (ModuleRcPlan, #none | #some(Tier2Site)) {
+    rid = m.nodes[nid].region;
+    sz = callee_sret_bytes(m, callee);
+    if sz < 0 { (rc, #none) } else if has_pl {
+        (rc, #some(mk_tier2(fid, rid, nid, vid, #heapRcFallback, sz, 0, #some(#parallelOrClosure))))
+    } else if !value_is_frame_local(m, regs, vid) {
+        (rc, #some(mk_tier2(fid, rid, nid, vid, #heapRcFallback, sz, 0, #some(#escapesFrame))))
+    } else {
+        (rc1, elided) = strip_rc_across_regions(rc, regs, vid);
+        (rc1, #some(mk_tier2(fid, rid, nid, vid, #sretCallerStack, sz, elided, #none)))
+    }
+}
+
+local eval_tier2_node(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    fid: FuncId,
+    regs: [RegionId],
+    has_pl: bool,
+    nid: NodeId,
+) -> (ModuleRcPlan, #none | #some(Tier2Site)) {
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    if outs.len == 0 { (rc, #none) } else {
+        vid = outs[0];
+        match m.nodes[nid].kind {
+            #prim(#arrayMake) -> eval_stack_alloc(m, rc, fid, regs, has_pl, nid, vid),
+            #prim(#recordMake) -> eval_stack_alloc(m, rc, fid, regs, has_pl, nid, vid),
+            #prim(#tupleMake) -> eval_stack_alloc(m, rc, fid, regs, has_pl, nid, vid),
+            #apply(#direct(callee)) -> eval_sret_call(m, rc, fid, regs, has_pl, nid, callee, vid),
+            _ -> (rc, #none),
+        }
+    }
+}
+
+local process_func_tier2(m: ZirModule, rc: ModuleRcPlan, sites0: [Tier2Site], fid: FuncId) -> (
+    ModuleRcPlan,
+    [Tier2Site],
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    (regs, has_pl) = collect_fn_regions(m, m.funcs[fid].body);
+    st = loop ri {
+        initial .crc = rc;
+        initial .ss = sites0;
+        initial .sa = 0;
+        initial .st_s = 0;
+        initial .sr = 0;
+        initial .re = 0;
+        initial .dc = 0;
+        while ri < regs.len;
+        reg = m.regions[regs[ri]];
+        nst = loop ni {
+            initial .nrc = crc;
+            initial .nss = ss;
+            initial .nsa = sa;
+            initial .nst_s = st_s;
+            initial .nsr = sr;
+            initial .nre = re;
+            initial .ndc = dc;
+            while ni < reg.nodes.len;
+            (nrc2, s_opt) = eval_tier2_node(m, nrc, fid, regs, has_pl, reg.nodes[ni]);
+            nrc' = nrc2;
+            match s_opt {
+                #none -> {},
+                #some(s) -> {
+                    nss*.push(s);
+                    (nsa', nst_s', nsr', nre', ndc') = match s.placement {
+                        #stackLocalArray -> (nsa + 1, nst_s, nsr, nre + s.rc_ops_elided, ndc),
+                        #stackLocalStruct -> (nsa, nst_s + 1, nsr, nre + s.rc_ops_elided, ndc),
+                        #sretCallerStack -> (nsa, nst_s, nsr + 1, nre + s.rc_ops_elided, ndc),
+                        #heapRcFallback -> (nsa, nst_s, nsr, nre, ndc + 1),
+                    };
+                },
+            };
+        };
+        (crc', ss', sa', st_s', sr', re', dc') = (
+            nst.nrc,
+            nst.nss,
+            nst.nsa,
+            nst.nst_s,
+            nst.nsr,
+            nst.nre,
+            nst.ndc,
+        );
+    };
+    (st.crc, st.ss, st.sa, st.st_s, st.sr, st.re, st.dc)
+}
+
+/// Runs Tier-2 stack-local array/struct and caller-stack `sret` promotion across [m].
+plan_tier2_stack_sret(m: ZirModule, rc: ModuleRcPlan) -> Tier2StackSretPlan {
+    st = loop fid {
+        initial .cur_rc = rc;
+        initial .sites: [Tier2Site] = [];
+        initial .s_arr = 0;
+        initial .s_str = 0;
+        initial .s_ret = 0;
+        initial .rc_el = 0;
+        initial .decl = 0;
+        initial .cs_skip = 0;
+        while fid < m.funcs.len;
+        if zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) {
+            cs_skip' = cs_skip + 1;
+        } else {
+            (rc2, ss2, sa, st_s, sr, re, dc) = process_func_tier2(m, cur_rc, sites, fid);
+            (cur_rc', sites', s_arr', s_str', s_ret', rc_el', decl') = (
+                rc2,
+                ss2,
+                s_arr + sa,
+                s_str + st_s,
+                s_ret + sr,
+                rc_el + re,
+                decl + dc,
+            );
+        };
+    };
+    Tier2StackSretPlan(
+        rc_plan: st.cur_rc,
+        sites: st.sites,
+        stats: Tier2Stats(
+            stack_arrays_promoted: st.s_arr,
+            stack_structs_promoted: st.s_str,
+            sret_calls_promoted: st.s_ret,
+            heap_allocs_elided: st.s_arr + st.s_str + st.s_ret,
+            rc_ops_elided: st.rc_el,
+            declined_sites: st.decl,
+            cryptosafe_skipped: st.cs_skip,
+        ),
+    )
+}
+
+/// Independent fail-closed verifier rejecting any unsound Tier-2 stack-local or `sret` promotion claim.
+verify_tier2_stack_sret_plan(m: ZirModule, plan: Tier2StackSretPlan) -> Tier2VerifyResult {
+    errs = loop i {
+        initial .es: [Tier2VerifyError] = [];
+        while i < plan.sites.len;
+        s = plan.sites[i];
+        if match s.placement { #heapRcFallback -> false, _ -> true } {
+            bad: #none | #some(Tier2DeclineReason) = if s.func_id < 0
+                || s.func_id >= m.funcs.len
+                || s.node_id < 0
+                || s.node_id >= m.nodes.len { #some(#invalidRef) } else if zir_is_cryptosafe_func(
+                m,
+                s.func_id,
+            )
+                || zir_is_memoized_func(m, s.func_id) { #some(#cryptoSafeOrMemoized) } else {
+                (regs, has_pl) = collect_fn_regions(m, m.funcs[s.func_id].body);
+                if has_pl { #some(#parallelOrClosure) } else if !value_is_frame_local(m, regs, s.value) {
+                    #some(#escapesFrame)
+                } else {
+                    match s.placement {
+                        #sretCallerStack -> match m.nodes[s.node_id].kind {
+                            #apply(#direct(callee)) -> if callee_sret_bytes(m, callee) >= MIN_SRET_BYTES {
+                                #none
+                            } else { #some(#sizeOrTypeIneligible) },
+                            _ -> #some(#invalidRef),
+                        },
+                        _ -> {
+                            (sz, _) = alloc_static_bytes(m, s.node_id);
+                            if sz > 0 && sz <= MAX_STACK_LOCAL_BYTES { #none } else {
+                                #some(#sizeOrTypeIneligible)
+                            }
+                        },
+                    }
+                }
+            };
+            match bad {
+                #none -> {},
+                #some(r) -> {
+                    es*.push(
+                        Tier2VerifyError(func_id: s.func_id, node_id: s.node_id, value: s.value, reason: r),
+                    );
+                },
+            };
+        };
+    }.es;
+    Tier2VerifyResult(ok: errs.len == 0, errors: errs)
+}

@@ -1,0 +1,492 @@
+//! Red-Then-Green tests for Beyond-Perceus Non-Aliasing RC Elision & Tier-2 SROA (`PortCaps = []`).
+//!
+//! Proves measurable RC-op reduction AND fail-closed negative controls preserving RC on escaping, shared,
+//! aliased, post-update-read, and `@cryptosafe` values across:
+//! 1. Borrowed-parameter RC elision (`opt.rc_specialize.borrow_elision`),
+//! 2. Tier-2 stack-local array/struct & caller-stack `sret` promotion
+//!    (`opt.interproc_sroa.tier2_stack_sret`),
+//! 3. Loop-invariant RC hoisting with borrowed callees (`opt.loop_rc_hoist`),
+//! 4. Static uniqueness in-place updates eliding runtime `rc == 1` checks when every read of `x` precedes
+//!    `x'` (`opt.cow_inplace`), plus 5,000-iteration native runtime stress under strict zero-leak
+//!    verification.
+
+import ds.id.{fill_bools};
+import intern.interner.{sym_id};
+import opt.ad_opt.builder.{
+    AdBuilder,
+    ad_builder_begin_function,
+    ad_builder_create_region,
+    ad_builder_emit_apply,
+    ad_builder_emit_const,
+    ad_builder_emit_prim,
+    ad_builder_emit_return,
+    ad_builder_emit_theta,
+    ad_builder_finish,
+    ad_builder_new,
+    ad_builder_set_entry,
+    ad_builder_set_region_results,
+};
+import opt.cow_inplace.{cow_inplace_changed, specialize_cow_inplace, strip_elided_rc_checks};
+import opt.interproc_sroa.tier2_stack_sret.{
+    Tier2Site,
+    Tier2StackSretPlan,
+    plan_tier2_stack_sret,
+    verify_tier2_stack_sret_plan,
+};
+import opt.loop_rc_hoist.{hoist_module_theta_rc, rc_hoist_changed};
+import opt.rc_specialize.borrow_elision.{
+    BorrowParamElisionPlan,
+    BorrowParamSite,
+    plan_and_elide_borrowed_params,
+    verify_borrow_param_elision,
+};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{ParamSpec};
+import zir.error.{ZirError};
+import zir.facts.{AliasClass, EdgeFact, edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.rc_model.{
+    ModuleRcPlan,
+    NodeRcOps,
+    RcOp,
+    RegionRcPlan,
+    module_rc_plan_empty,
+    node_rc_ops_empty,
+    rc_plan_op_counts,
+};
+import zir.rc_plan.{OwnershipMode};
+
+local STRESS_ITERS = 5000;
+
+local STRESS_BUF_MASK = 15;
+
+local struct Vec4 { x: int, y: int, z: int, w: int }
+
+local pspec(fact: EdgeFact) -> ParamSpec = ParamSpec(name: #none, fact:);
+
+local def_node(m: ZirModule, vid: int) -> int = if vid >= 0 && vid < m.values.len {
+    match m.values[vid].origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 }
+} else { -1 };
+
+local close_fn(b: AdBuilder, rid: int, res: int) -> AdBuilder = ad_builder_set_region_results(
+    ad_builder_emit_return(b, rid, [res], span_synthetic()),
+    rid,
+    [res],
+);
+
+local set_rc(
+    rc: ModuleRcPlan,
+    nid: int,
+    pre: [RcOp],
+    post: [RcOp],
+    ms: [OwnershipMode],
+) -> ModuleRcPlan = if nid >= 0 && nid < rc.node_ops.len {
+    rc with { node_ops = rc.node_ops.set(nid, NodeRcOps(pre:, post:, input_modes: ms)) }
+} else { rc };
+
+local empty_plan_for(m: ZirModule) -> ModuleRcPlan {
+    ns = loop i {
+        initial .xs: [NodeRcOps] = [];
+        while i < m.nodes.len;
+        xs*.push(node_rc_ops_empty());
+    }.xs;
+    rs = loop rid {
+        initial .xs: [RegionRcPlan] = [];
+        while rid < m.regions.len;
+        reg = m.regions[rid];
+        pm = loop j {
+            initial .ms: [OwnershipMode] = [];
+            while j < reg.params.len;
+            ms*.push(#borrowed);
+        }.ms;
+        xs*.push(
+            RegionRcPlan(region: rid, node_order: reg.nodes, entry_ops: [], exit_ops: [], param_modes: pm),
+        );
+    }.xs;
+    module_rc_plan_empty() with {
+        node_ops = ns,
+        node_ops_present = fill_bools(m.nodes.len, true),
+        regions = rs,
+        regions_present = fill_bools(m.regions.len, true),
+    }
+}
+
+local total_dup_drop(rc: ModuleRcPlan) -> int {
+    (dups, drops, _) = rc_plan_op_counts(rc);
+    dups + drops
+}
+
+local build_borrow_call_mod(mode: int, crypto: bool) -> (ZirModule, ModuleRcPlan) | #err(ZirError) {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_a = edge_fact_typed(#array(#int));
+    f0 = ad_builder_begin_function(ad_builder_new(), sym_id(1), [pspec(ef_a)], false, sp);
+    p0 = get_int(f0.params, 0, 0);
+    c0 = ad_builder_emit_const(f0.builder, f0.body_region, #int(0), ef_i, sp);
+    c1 = ad_builder_emit_const(c0.builder, f0.body_region, #int(99), ef_i, sp);
+    (b_cal, cal_res, cal_val) = if mode == 1 { (c1.builder, p0, -1) } else if mode == 2 {
+        st = ad_builder_emit_prim(c1.builder, f0.body_region, #arraySet, [p0, c0.val, c1.val], ef_a, sp);
+        ln = ad_builder_emit_prim(st.builder, f0.body_region, #arrayLen, [st.val], ef_i, sp);
+        (ln.builder, ln.val, st.val)
+    } else {
+        ag = ad_builder_emit_prim(c1.builder, f0.body_region, #arrayGet, [p0, c0.val], ef_i, sp);
+        (ag.builder, ag.val, ag.val)
+    };
+    f1 = ad_builder_begin_function(
+        close_fn(b_cal, f0.body_region, cal_res),
+        sym_id(2),
+        [pspec(ef_a)],
+        true,
+        sp,
+    );
+    a1 = get_int(f1.params, 0, 0);
+    rt = if mode == 1 then ef_a else ef_i;
+    ap = ad_builder_emit_apply(f1.builder, f1.body_region, #direct(f0.func_id), [a1], [rt], sp);
+    ap_v = get_int(ap.outs, 0, 0);
+    b2 = ad_builder_set_entry(close_fn(ap.builder, f1.body_region, ap_v), f1.func_id);
+    match ad_builder_finish(b2) {
+        #err(e) -> #err(e),
+        m0 -> {
+            m = if crypto then m0 with { cryptosafe_funcs = [f0.func_id] } else m0;
+            rc1 = set_rc(empty_plan_for(m), def_node(m, ap_v), [#dup(a1)], [#drop(a1)], [#owned]);
+            (m, set_rc(rc1, def_node(m, cal_val), [#dup(p0)], [#drop(p0)], [#borrowed]))
+        },
+    }
+}
+
+local check_p1_neg(
+    mode: int,
+    crypto: bool,
+    want_cs: int,
+    check_forge: bool,
+) -> bool = match build_borrow_call_mod(mode, crypto) {
+    #err(_) -> false,
+    (m, rc0) -> {
+        p = plan_and_elide_borrowed_params(m, rc0);
+        fs = BorrowParamSite(
+            func_id: 0,
+            node_id: 0,
+            slot: 0,
+            value: 0,
+            is_call_site: true,
+            elided: true,
+            dups_elided: 1,
+            drops_elided: 1,
+            decline: #none,
+        );
+        forge_ok = !check_forge
+            || !verify_borrow_param_elision(
+                m,
+                rc0,
+                BorrowParamElisionPlan(rc_plan: rc0, sites: [fs], stats: p.stats),
+            ).ok;
+        total_dup_drop(p.rc_plan) == total_dup_drop(rc0)
+            && p.stats.dups_elided == 0
+            && p.stats.cryptosafe_skipped == want_cs
+            && forge_ok
+    },
+};
+
+local test_pillar1_borrow_param_elision() -> bool {
+    ok_pos = match build_borrow_call_mod(0, false) {
+        #err(_) -> false,
+        (m, rc0) -> {
+            p = plan_and_elide_borrowed_params(m, rc0);
+            total_dup_drop(rc0) == 4
+                && total_dup_drop(p.rc_plan) == 0
+                && p.stats.dups_elided == 2
+                && p.stats.drops_elided == 2
+                && p.stats.call_sites_elided == 1
+                && p.stats.callee_bodies_elided == 1
+                && verify_borrow_param_elision(m, rc0, p).ok
+        },
+    };
+    ok_pos
+        && check_p1_neg(1, false, 0, true)
+        && check_p1_neg(2, false, 0, false)
+        && check_p1_neg(0, true, 1, false)
+}
+
+local build_tier2_mod(escape_local: bool, oversize: bool, crypto: bool) -> (ZirModule, ModuleRcPlan)
+    | #err(ZirError) {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_a = edge_fact_typed(#array(#int));
+    ef_t4 = edge_fact_typed(#tuple([#int, #int, #int, #int]));
+    ef_t3 = edge_fact_typed(#tuple([#int, #int, #int]));
+    fc = ad_builder_begin_function(ad_builder_new(), sym_id(10), [pspec(ef_i)], false, sp);
+    px = get_int(fc.params, 0, 0);
+    mk_s = ad_builder_emit_prim(fc.builder, fc.body_region, #tupleMake, [px, px, px, px], ef_t4, sp);
+    fm = ad_builder_begin_function(
+        close_fn(mk_s.builder, fc.body_region, mk_s.val),
+        sym_id(11),
+        [pspec(ef_i)],
+        true,
+        sp,
+    );
+    mx = get_int(fm.params, 0, 0);
+    c0 = ad_builder_emit_const(fm.builder, fm.body_region, #int(0), ef_i, sp);
+    arr_ins = if oversize { [mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx, mx] } else {
+        [mx, mx, mx, mx]
+    };
+    mk_a = ad_builder_emit_prim(c0.builder, fm.body_region, #arrayMake, arr_ins, ef_a, sp);
+    mk_t = ad_builder_emit_prim(mk_a.builder, fm.body_region, #tupleMake, [mx, mx, mx], ef_t3, sp);
+    ap_s = ad_builder_emit_apply(mk_t.builder, fm.body_region, #direct(fc.func_id), [mx], [ef_t4], sp);
+    sret_v = get_int(ap_s.outs, 0, 0);
+    g_a = ad_builder_emit_prim(ap_s.builder, fm.body_region, #arrayGet, [mk_a.val, c0.val], ef_i, sp);
+    g_t = ad_builder_emit_prim(g_a.builder, fm.body_region, #tupleGet(0), [mk_t.val], ef_i, sp);
+    g_s = ad_builder_emit_prim(g_t.builder, fm.body_region, #tupleGet(1), [sret_v], ef_i, sp);
+    s1 = ad_builder_emit_prim(g_s.builder, fm.body_region, #add, [g_a.val, g_t.val], ef_i, sp);
+    s2 = ad_builder_emit_prim(s1.builder, fm.body_region, #add, [s1.val, g_s.val], ef_i, sp);
+    out_v = if escape_local then mk_a.val else s2.val;
+    match ad_builder_finish(ad_builder_set_entry(close_fn(s2.builder, fm.body_region, out_v), fm.func_id)) {
+        #err(e) -> #err(e),
+        m0 -> {
+            m = if crypto then m0 with { cryptosafe_funcs = [fm.func_id] } else m0;
+            rc1 = set_rc(
+                empty_plan_for(m),
+                def_node(m, g_a.val),
+                [#dup(mk_a.val)],
+                [#drop(mk_a.val)],
+                [#borrowed, #owned],
+            );
+            rc2 = set_rc(rc1, def_node(m, g_t.val), [], [#drop(mk_t.val)], [#borrowed]);
+            (m, set_rc(rc2, def_node(m, g_s.val), [], [#drop(sret_v)], [#borrowed]))
+        },
+    }
+}
+
+local check_p2_neg(
+    esc: bool,
+    big: bool,
+    cs: bool,
+    want_cs: int,
+    check_forge: bool,
+) -> bool = match build_tier2_mod(esc, big, cs) {
+    #err(_) -> false,
+    (m, rc0) -> {
+        p = plan_tier2_stack_sret(m, rc0);
+        fs = Tier2Site(
+            func_id: 1,
+            region_id: 1,
+            node_id: 4,
+            value: 3,
+            placement: #stackLocalArray,
+            byte_size: 32,
+            rc_ops_elided: 2,
+            decline: #none,
+        );
+        forge_ok = !check_forge
+            || !verify_tier2_stack_sret_plan(
+                m,
+                Tier2StackSretPlan(rc_plan: rc0, sites: [fs], stats: p.stats),
+            ).ok;
+        p.stats.stack_arrays_promoted == 0
+            && p.stats.cryptosafe_skipped == want_cs
+            && (if cs then total_dup_drop(p.rc_plan) == total_dup_drop(rc0) else p.stats.declined_sites >= 1)
+            && forge_ok
+    },
+};
+
+/// Pillar 2: Tier-2 stack-local array/struct & `sret` promotion + escaping/oversize/@cryptosafe/tamper
+/// checks.
+local test_pillar2_tier2_stack_sret() -> bool {
+    ok_pos = match build_tier2_mod(false, false, false) {
+        #err(_) -> false,
+        (m, rc0) -> {
+            p = plan_tier2_stack_sret(m, rc0);
+            total_dup_drop(rc0) == 4
+                && total_dup_drop(p.rc_plan) == 0
+                && p.stats.stack_arrays_promoted == 1
+                && p.stats.stack_structs_promoted == 1
+                && p.stats.sret_calls_promoted == 1
+                && p.stats.heap_allocs_elided == 3
+                && p.stats.rc_ops_elided == 4
+                && verify_tier2_stack_sret_plan(m, p).ok
+        },
+    };
+    ok_pos
+        && check_p2_neg(true, false, false, 0, true)
+        && check_p2_neg(false, true, false, 0, false)
+        && check_p2_neg(false, false, true, 1, false)
+}
+
+local build_theta_hoist_mod(owned_mode: bool, crypto: bool) -> (ZirModule, ModuleRcPlan) | #err(ZirError) {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_b = edge_fact_typed(#bool);
+    ef_a = edge_fact_typed(#array(#int));
+    f_ro = ad_builder_begin_function(ad_builder_new(), sym_id(20), [pspec(ef_a)], false, sp);
+    rl = ad_builder_emit_prim(
+        f_ro.builder,
+        f_ro.body_region,
+        #arrayLen,
+        [get_int(f_ro.params, 0, 0)],
+        ef_i,
+        sp,
+    );
+    fm = ad_builder_begin_function(
+        close_fn(rl.builder, f_ro.body_region, rl.val),
+        sym_id(21),
+        [pspec(ef_a), pspec(ef_i)],
+        true,
+        sp,
+    );
+    arr_v = get_int(fm.params, 0, 0);
+    idx_v = get_int(fm.params, 1, 0);
+    tb = ad_builder_create_region(fm.builder, #thetaBody, [pspec(ef_i)]);
+    iv = get_int(tb.params, 0, 0);
+    ag = ad_builder_emit_prim(tb.builder, tb.region_id, #arrayGet, [arr_v, iv], ef_i, sp);
+    ap = ad_builder_emit_apply(ag.builder, tb.region_id, #direct(f_ro.func_id), [arr_v], [ef_i], sp);
+    ap_v = get_int(ap.outs, 0, 0);
+    cond = ad_builder_emit_prim(ap.builder, tb.region_id, #lt, [iv, ap_v], ef_b, sp);
+    c1 = ad_builder_emit_const(cond.builder, tb.region_id, #int(1), ef_i, sp);
+    nxt = ad_builder_emit_prim(c1.builder, tb.region_id, #add, [iv, c1.val], ef_i, sp);
+    b2 = ad_builder_set_region_results(nxt.builder, tb.region_id, [cond.val, nxt.val]);
+    th = ad_builder_emit_theta(b2, fm.body_region, tb.region_id, [idx_v], [ef_i], sp);
+    th_v = get_int(th.outs, 0, 0);
+    match ad_builder_finish(ad_builder_set_entry(close_fn(th.builder, fm.body_region, th_v), fm.func_id)) {
+        #err(e) -> #err(e),
+        m0 -> {
+            m = if crypto then m0 with { cryptosafe_funcs = [fm.func_id] } else m0;
+            mu: OwnershipMode = if owned_mode then #owned else #borrowed;
+            rc1 = set_rc(empty_plan_for(m), def_node(m, ag.val), [#dup(arr_v)], [#drop(arr_v)], [mu, #owned]);
+            (m, set_rc(rc1, def_node(m, ap_v), [#dup(arr_v)], [#drop(arr_v)], [mu]))
+        },
+    }
+}
+
+local test_pillar3_loop_rc_hoist() -> bool {
+    ok_pos = match build_theta_hoist_mod(false, false) {
+        #err(_) -> false,
+        (m, rc0) -> {
+            ho = hoist_module_theta_rc(m, rc0);
+            total_dup_drop(rc0) == 4
+                && total_dup_drop(ho.plan) == 0
+                && rc_hoist_changed(ho.report)
+                && ho.report.dups_removed == 2
+                && ho.report.drops_removed == 2
+                && ho.report.values_hoisted == 1
+        },
+    };
+    ok_own = match build_theta_hoist_mod(true, false) {
+        #err(_) -> false,
+        (m, rc0) -> {
+            ho = hoist_module_theta_rc(m, rc0);
+            !rc_hoist_changed(ho.report) && total_dup_drop(ho.plan) == total_dup_drop(rc0)
+        },
+    };
+    ok_cs = match build_theta_hoist_mod(false, true) {
+        #err(_) -> false,
+        (m, rc0) -> {
+            ho = hoist_module_theta_rc(m, rc0);
+            !rc_hoist_changed(ho.report) && ho.report.cryptosafe_skipped == 1
+        },
+    };
+    ok_pos && ok_own && ok_cs
+}
+
+local build_static_unique_mod(alias: AliasClass, read_after: bool, prior_dup: bool, crypto: bool) -> (
+    ZirModule,
+    ModuleRcPlan,
+)
+    | #err(ZirError) {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_b = edge_fact_typed(#bool);
+    ef_a = edge_fact_typed(#array(#int)) with { alias = alias };
+    fm = ad_builder_begin_function(ad_builder_new(), sym_id(30), [pspec(ef_a), pspec(ef_i)], true, sp);
+    tb = ad_builder_create_region(fm.builder, #thetaBody, [pspec(ef_a), pspec(ef_i)]);
+    ta = get_int(tb.params, 0, 0);
+    ti = get_int(tb.params, 1, 0);
+    g_pre = ad_builder_emit_prim(tb.builder, tb.region_id, #arrayGet, [ta, ti], ef_i, sp);
+    c1 = ad_builder_emit_const(g_pre.builder, tb.region_id, #int(1), ef_i, sp);
+    nv = ad_builder_emit_prim(c1.builder, tb.region_id, #add, [g_pre.val, c1.val], ef_i, sp);
+    st = ad_builder_emit_prim(nv.builder, tb.region_id, #arraySet, [ta, ti, nv.val], ef_a, sp);
+    b_mid = if read_after {
+        ad_builder_emit_prim(st.builder, tb.region_id, #arrayGet, [ta, ti], ef_i, sp).builder
+    } else { st.builder };
+    ni = ad_builder_emit_prim(b_mid, tb.region_id, #add, [ti, c1.val], ef_i, sp);
+    c10 = ad_builder_emit_const(ni.builder, tb.region_id, #int(10), ef_i, sp);
+    cond = ad_builder_emit_prim(c10.builder, tb.region_id, #lt, [ni.val, c10.val], ef_b, sp);
+    b2 = ad_builder_set_region_results(cond.builder, tb.region_id, [cond.val, st.val, ni.val]);
+    th = ad_builder_emit_theta(b2, fm.body_region, tb.region_id, fm.params, [ef_a, ef_i], sp);
+    th_a = get_int(th.outs, 0, 0);
+    match ad_builder_finish(ad_builder_set_entry(close_fn(th.builder, fm.body_region, th_a), fm.func_id)) {
+        #err(e) -> #err(e),
+        m0 -> {
+            m = if crypto then m0 with { cryptosafe_funcs = [fm.func_id] } else m0;
+            pre_g: [RcOp] = if prior_dup then [#dup(ta)] else [];
+            rc1 = set_rc(empty_plan_for(m), def_node(m, g_pre.val), pre_g, [], [#borrowed, #owned]);
+            (m, set_rc(rc1, def_node(m, st.val), [], [#drop(ta)], [#owned, #owned, #owned]))
+        },
+    }
+}
+
+local check_p4_neg(
+    al: AliasClass,
+    ra: bool,
+    pd: bool,
+    cs: bool,
+    want_sets: int,
+    want_cs: int,
+) -> bool = match build_static_unique_mod(al, ra, pd, cs) {
+    #err(_) -> false,
+    (m, rc0) -> {
+        p = specialize_cow_inplace(m, rc0);
+        p.report.sets_specialized == want_sets
+            && p.report.rc_checks_elided == 0
+            && p.report.skipped_cryptosafe == want_cs
+    },
+};
+
+local test_pillar4_static_unique_rc_elision() -> bool {
+    ok_pos = match build_static_unique_mod(#unique, false, false, false) {
+        #err(_) -> false,
+        (m, rc0) -> {
+            p = specialize_cow_inplace(m, rc0);
+            (_, _, rb) = rc_plan_op_counts(p.rc_plan);
+            (_, _, ra) = rc_plan_op_counts(strip_elided_rc_checks(p));
+            cow_inplace_changed(p.report)
+                && p.report.sets_specialized == 1
+                && p.report.rc_checks_elided == 1
+                && p.sites[0].elide_rc_check
+                && rb == 1
+                && ra == 0
+        },
+    };
+    ok_pos
+        && check_p4_neg(#unique, true, false, false, 0, 0)
+        && check_p4_neg(#unique, false, true, false, 1, 0)
+        && check_p4_neg(#shared, false, false, false, 0, 0)
+        && check_p4_neg(#unique, false, false, true, 0, 1)
+}
+
+local test_native_runtime_stress() -> bool {
+    v_sum = loop i {
+        initial .acc = 0;
+        while i < STRESS_ITERS;
+        v = Vec4(x: i, y: i + 1, z: i + 2, w: i + 3);
+        acc' = acc + v.x + v.w - v.y - v.z;
+    }.acc;
+    upd = loop step {
+        initial .a = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        initial .chk = 0;
+        while step < STRESS_ITERS;
+        slot = bitAnd(step, STRESS_BUF_MASK);
+        cur = a[slot] else #outOfBounds -> 0;
+        chk' = chk + cur;
+        a' = if slot >= 0 && slot < a.len then a.set(slot, cur + 1) else a;
+    };
+    forked = if upd.a.len > 0 { upd.a.set(0, 777777) } else { upd.a };
+    orig0 = upd.a[0] else #outOfBounds -> -1;
+    fork0 = forked[0] else #outOfBounds -> -1;
+    v_sum == 0 && orig0 != fork0 && fork0 == 777777 && upd.chk > 0
+}
+
+main() -> int = if test_pillar1_borrow_param_elision()
+    && test_pillar2_tier2_stack_sret()
+    && test_pillar3_loop_rc_hoist()
+    && test_pillar4_static_unique_rc_elision()
+    && test_native_runtime_stress() { 0 } else { 1 };

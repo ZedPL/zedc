@@ -1,13 +1,15 @@
 //! Perceus loop-invariant RC hoisting and borrow-aware `dup`/`drop` cancellation for `zed/selfhost/opt/`.
 //!
 //! Eliminates balanced per-iteration `#dup(v)` / `#drop(v)` pairs on read-only borrowed arrays, records, and
-//! structs inside `Theta` loops and straight-line regions, failing closed under `@cryptosafe`, `#tryReuse` /
-//! `#restitute` / `#dismantleTake` / `#dropResidual`, or any `#owned` / mutating use of `v`.
+//! structs inside `Theta` loops and straight-line regions — including read-only `#borrowed` direct calls
+//! proved safe under Zed's zero-value-aliasing invariant — failing closed under `@cryptosafe`, `#tryReuse`
+//! / `#restitute` / `#dismantleTake` / `#dropResidual`, or any `#owned` / mutating use of `v`.
 
+import opt.rc_specialize.borrow_elision.{param_is_strictly_readonly};
 import zir.arr.{get_int};
-import zir.ir.{ZirModule, zir_node_inputs};
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_node_inputs, zir_region_pool_slice};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
-import zir.ir_ops.{NodeKind, PrimOp};
+import zir.ir_ops.{PrimOp};
 import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
 
 /// Bounds-guarded in-place `NodeRcOps` update in [rc].
@@ -18,16 +20,11 @@ local set_node_rc(rc: ModuleRcPlan, nid: NodeId, nops: NodeRcOps) -> ModuleRcPla
 local set_region_rc(rc: ModuleRcPlan, rid: RegionId, rp: RegionRcPlan) -> ModuleRcPlan = if rid >= 0
     && rid < rc.regions.len { rc with { regions = rc.regions.set(rid, rp) } } else { rc };
 
-/// Summary counters returned by [hoist_theta_invariant_rc] and [cancel_node_dup_drop].
-///
-/// ## Fields
-/// - [dups_removed]: Total redundant `#dup` operations eliminated.
-/// - [drops_removed]: Total redundant `#drop` operations eliminated.
-/// - [values_hoisted]: Number of loop-invariant borrowed values freed from per-iteration RC traffic.
-/// - [cryptosafe_skipped]: Number of regions skipped due to `@cryptosafe` preservation.
+/// Summary counters returned by [hoist_theta_invariant_rc], [cancel_node_dup_drop], and
+/// [hoist_module_theta_rc].
 struct RcHoistReport { dups_removed: int, drops_removed: int, values_hoisted: int, cryptosafe_skipped: int }
 
-/// Output of [hoist_theta_invariant_rc].
+/// Output of [hoist_theta_invariant_rc] and [hoist_module_theta_rc].
 struct RcHoistOut { plan: ModuleRcPlan, report: RcHoistReport }
 
 /// Creates a zero-initialized [RcHoistReport].
@@ -36,6 +33,14 @@ rc_hoist_report_empty() -> RcHoistReport = RcHoistReport(
     drops_removed: 0,
     values_hoisted: 0,
     cryptosafe_skipped: 0,
+);
+
+/// Combines two [RcHoistReport] totals.
+local merge_hoist_report(a: RcHoistReport, b: RcHoistReport) -> RcHoistReport = RcHoistReport(
+    dups_removed: a.dups_removed + b.dups_removed,
+    drops_removed: a.drops_removed + b.drops_removed,
+    values_hoisted: a.values_hoisted + b.values_hoisted,
+    cryptosafe_skipped: a.cryptosafe_skipped + b.cryptosafe_skipped,
 );
 
 /// Returns `true` iff any RC operation was eliminated in [rep].
@@ -87,7 +92,7 @@ local is_readonly_borrow_prim(op: PrimOp) -> bool = match op {
     _ -> false,
 };
 
-/// Returns `true` iff [kind] is a read-only node safe to borrow [vid] without mutating or escaping it.
+/// Returns `true` iff [nid] is a read-only node safe to borrow [vid] without mutating or escaping it.
 local node_is_readonly_for(m: ZirModule, rc: ModuleRcPlan, nid: NodeId, vid: ValueId) -> bool {
     ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
     used = loop i {
@@ -96,7 +101,17 @@ local node_is_readonly_for(m: ZirModule, rc: ModuleRcPlan, nid: NodeId, vid: Val
         hit' = get_int(ins, i, -1) == vid;
     }.hit;
     if !used { true } else if nid < 0 || nid >= m.nodes.len { false } else {
-        k_ok = match m.nodes[nid].kind { #prim(op) -> is_readonly_borrow_prim(op), _ -> false };
+        k_ok = match m.nodes[nid].kind {
+            #prim(op) -> is_readonly_borrow_prim(op),
+            #apply(#direct(callee)) -> loop i {
+                initial .ok = true;
+                while i < ins.len && ok;
+                if get_int(ins, i, -1) == vid {
+                    ok' = param_is_strictly_readonly(m, rc, callee, i);
+                };
+            }.ok,
+            _ -> false,
+        };
         m_ok = match rc_plan_node(rc, nid) {
             #none -> true,
             #some(nops) -> loop i {
@@ -354,4 +369,79 @@ hoist_theta_invariant_rc(m: ZirModule, rc: ModuleRcPlan, body_rid: RegionId, in_
             },
         }
     }
+}
+
+/// Collects all `Theta` body `RegionId`s reachable from [root_rid] inside a single function.
+local collect_func_thetas(m: ZirModule, root_rid: RegionId) -> [RegionId] {
+    loop {
+        initial .stk: [RegionId] = [root_rid];
+        initial .thetas: [RegionId] = [];
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        if rid < 0 || rid >= m.regions.len {
+            stk' = rest;
+        } else {
+            reg = m.regions[rid];
+            st = loop i {
+                initial .s = rest;
+                initial .ts = thetas;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    (s', ts') = match m.nodes[nid].kind {
+                        #theta(b_rid) -> (s.push(b_rid), ts.push(b_rid)),
+                        #gamma(brs) -> (
+                            match zir_region_pool_slice(m, brs) {
+                                #some(rs) -> loop j {
+                                    initial .acc = s;
+                                    while j < rs.len;
+                                    acc*.push(rs[j]);
+                                }.acc,
+                                #none -> s,
+                            },
+                            ts,
+                        ),
+                        _ -> (s, ts),
+                    };
+                };
+            };
+            stk' = st.s;
+            thetas' = st.ts;
+        };
+    }.thetas
+}
+
+/// Runs loop-invariant RC hoisting across every `Theta` loop and straight-line read-only node in [m],
+/// skipping `@cryptosafe` functions verbatim.
+hoist_module_theta_rc(m: ZirModule, rc: ModuleRcPlan) -> RcHoistOut {
+    st = loop fid {
+        initial .cur_rc = rc;
+        initial .rep = rc_hoist_report_empty();
+        while fid < m.funcs.len;
+        if zir_is_cryptosafe_func(m, fid) {
+            rep' = rep with { cryptosafe_skipped = rep.cryptosafe_skipped + 1 };
+        } else {
+            thetas = collect_func_thetas(m, m.funcs[fid].body);
+            tst = loop j {
+                initial .crc = cur_rc;
+                initial .cr = rep;
+                while j < thetas.len;
+                out = hoist_theta_invariant_rc(m, crc, thetas[j], false);
+                crc' = out.plan;
+                cr' = merge_hoist_report(cr, out.report);
+            };
+            body_nodes: [NodeId] = match m.regions[m.funcs[fid].body] { #outOfBounds -> [], rg -> rg.nodes };
+            bst = loop k {
+                initial .crc = tst.crc;
+                initial .cr = tst.cr;
+                while k < body_nodes.len;
+                out = cancel_node_dup_drop(m, crc, body_nodes[k], false);
+                crc' = out.plan;
+                cr' = merge_hoist_report(cr, out.report);
+            };
+            cur_rc' = bst.crc;
+            rep' = bst.cr;
+        };
+    };
+    RcHoistOut(plan: st.cur_rc, report: st.rep)
 }

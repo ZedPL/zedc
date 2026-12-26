@@ -1,0 +1,453 @@
+//! Beyond-Perceus Borrowed-Parameter RC Elision (`opt.rc_specialize.borrow_elision`).
+//!
+//! Exploits Zed's zero-value-aliasing invariant: when a non-`@cryptosafe`, non-`@memoized` callee parameter
+//! is strictly read-only (never returned, stored in a container, captured by a closure, mutated, or stolen),
+//! balanced `#dup(v)`/`#drop(v)` pairs at direct call sites and inside the callee body are provably redundant
+//! and elided from `ModuleRcPlan`, with an independent fail-closed verifier.
+
+import opt.rc_specialize.card1_elision.{is_container_payload_slot};
+import opt.rc_specialize.mem_plan_state.{is_linear_cow_mutator};
+import zir.arr.{contains_int, get_int};
+import zir.ir.{
+    ZirModule,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+import zir.rc_borrow.{value_needs_rc};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+import zir.rc_plan.{OwnershipMode};
+
+/// Reason a callee parameter or call-site argument declined borrowed-parameter RC elision.
+type BorrowParamDecline = #cryptoSafeOrMemoized
+    | #scalarValue
+    | #escapesOrMutated
+    | #unbalancedRc
+    | #invalidRef;
+
+/// Per-call-site or per-callee-param elision decision recorded by [plan_and_elide_borrowed_params].
+struct BorrowParamSite {
+    func_id: FuncId,
+    node_id: NodeId,
+    slot: int,
+    value: ValueId,
+    is_call_site: bool,
+    elided: bool,
+    dups_elided: int,
+    drops_elided: int,
+    decline: #none | #some(BorrowParamDecline),
+}
+
+/// Summary telemetry counters returned in [BorrowParamElisionPlan].
+struct BorrowParamStats {
+    readonly_params_proved: int,
+    call_sites_elided: int,
+    callee_bodies_elided: int,
+    dups_elided: int,
+    drops_elided: int,
+    declined_sites: int,
+    cryptosafe_skipped: int,
+}
+
+/// Complete output of [plan_and_elide_borrowed_params].
+struct BorrowParamElisionPlan { rc_plan: ModuleRcPlan, sites: [BorrowParamSite], stats: BorrowParamStats }
+
+/// Fail-closed verification error returned by [verify_borrow_param_elision].
+struct BorrowParamVerifyError { func_id: FuncId, node_id: NodeId, value: ValueId, reason: BorrowParamDecline }
+
+/// Result of independently verifying [BorrowParamElisionPlan] against [ZirModule].
+struct BorrowParamVerifyResult { ok: bool, errors: [BorrowParamVerifyError] }
+
+local mk_site(
+    fid: FuncId,
+    nid: NodeId,
+    slot: int,
+    val: ValueId,
+    is_cs: bool,
+    elided: bool,
+    dups: int,
+    drops: int,
+    dec: #none | #some(BorrowParamDecline),
+) -> BorrowParamSite = BorrowParamSite(
+    func_id: fid,
+    node_id: nid,
+    slot:,
+    value: val,
+    is_call_site: is_cs,
+    elided:,
+    dups_elided: dups,
+    drops_elided: drops,
+    decline: dec,
+);
+
+local is_readonly_param_prim(op: PrimOp) -> bool = match op {
+    #eq -> true,
+    #ne -> true,
+    #arrayGet -> true,
+    #arrayLen -> true,
+    #recordGet(_) -> true,
+    #tupleGet(_) -> true,
+    #bytesGet -> true,
+    #bytesLen -> true,
+    #mapGet -> true,
+    #mapLen -> true,
+    #mapContains -> true,
+    #strLen -> true,
+    _ -> false,
+};
+
+local set_node_ops(rc: ModuleRcPlan, nid: NodeId, nops: NodeRcOps) -> ModuleRcPlan = if nid >= 0
+    && nid < rc.node_ops.len { rc with { node_ops = rc.node_ops.set(nid, nops) } } else { rc };
+
+local set_region_ops(rc: ModuleRcPlan, rid: RegionId, rp: RegionRcPlan) -> ModuleRcPlan = if rid >= 0
+    && rid < rc.regions.len { rc with { regions = rc.regions.set(rid, rp) } } else { rc };
+
+local mark_slot_borrowed(modes: [OwnershipMode], slot: int) -> [OwnershipMode] = if slot >= 0
+    && slot < modes.len { modes.set(slot, #borrowed) } else { modes };
+
+local scan_ops(ops: [RcOp], vid: ValueId) -> (int, int, bool) {
+    st = loop i {
+        initial .dups = 0;
+        initial .drops = 0;
+        initial .bad = false;
+        while i < ops.len;
+        (dups', drops', bad') = match ops[i] {
+            #dup(v) -> (dups + (if v == vid then 1 else 0), drops, bad),
+            #drop(v) -> (dups, drops + (if v == vid then 1 else 0), bad),
+            #tryReuse(v, _) -> (dups, drops, bad || v == vid),
+            #restitute(v, _, _) -> (dups, drops, bad || v == vid),
+            #dismantleTake(v, _, _, _) -> (dups, drops, bad || v == vid),
+            #dropResidual(v, _) -> (dups, drops, bad || v == vid),
+        };
+    };
+    (st.dups, st.drops, st.bad)
+}
+
+local strip_ops(ops: [RcOp], vid: ValueId) -> ([RcOp], int, int) {
+    st = loop i {
+        initial .out: [RcOp] = [];
+        initial .dups = 0;
+        initial .drops = 0;
+        while i < ops.len;
+        op = ops[i];
+        (keep, dm, rm) = match op {
+            #dup(v) -> if v == vid then (false, 1, 0) else (true, 0, 0),
+            #drop(v) -> if v == vid then (false, 0, 1) else (true, 0, 0),
+            _ -> (true, 0, 0),
+        };
+        if keep {
+            out*.push(op);
+        };
+        (dups', drops') = (dups + dm, drops + rm);
+    };
+    (st.out, st.dups, st.drops)
+}
+
+local collect_func_regions(m: ZirModule, root_rid: RegionId) -> [RegionId] = loop {
+    initial .stk: [RegionId] = [root_rid];
+    initial .seen: [RegionId] = [];
+    while stk.len > 0;
+    (rest, rid) = stk.pop();
+    if rid < 0 || rid >= m.regions.len || contains_int(seen, rid) {
+        stk' = rest;
+    } else {
+        reg = m.regions[rid];
+        stk' = loop i {
+            initial .s = rest;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < m.nodes.len {
+                s' = match m.nodes[nid].kind {
+                    #theta(b) -> s.push(b),
+                    #gamma(sp) -> match zir_region_pool_slice(m, sp) {
+                        #none -> s,
+                        #some(rs) -> loop j {
+                            initial .acc = s;
+                            while j < rs.len;
+                            acc*.push(rs[j]);
+                        }.acc,
+                    },
+                    #elseHandle(eb, _, def_arm) -> match def_arm {
+                        #some(dr) -> s.push(eb).push(dr),
+                        #none -> s.push(eb),
+                    },
+                    _ -> s,
+                };
+            };
+        }.s;
+        seen' = seen.push(rid);
+    };
+}.seen;
+
+/// Checks whether [pv] is strictly read-only and non-escaping across all regions of function [fid].
+param_is_strictly_readonly(m: ZirModule, rc: ModuleRcPlan, fid: FuncId, slot: int) -> bool {
+    if fid < 0 || fid >= m.funcs.len || zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) {
+        false
+    } else {
+        body = m.funcs[fid].body;
+        if body < 0 || body >= m.regions.len || slot < 0 || slot >= m.regions[body].params.len {
+            false
+        } else {
+            pv = m.regions[body].params[slot];
+            if !value_needs_rc(m, pv) { false } else {
+                regs = collect_func_regions(m, body);
+                loop ri {
+                    initial .ok = true;
+                    while ri < regs.len && ok;
+                    reg = m.regions[regs[ri]];
+                    ok' = !contains_int(reg.results, pv)
+                        && loop ni {
+                            initial .nok = true;
+                            while ni < reg.nodes.len && nok;
+                            nid = reg.nodes[ni];
+                            ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                            steal = match rc_plan_node(rc, nid) {
+                                #none -> false,
+                                #some(np) -> {
+                                    (_, _, u1) = scan_ops(np.pre, pv);
+                                    (_, _, u2) = scan_ops(np.post, pv);
+                                    u1 || u2
+                                },
+                            };
+                            nok' = !steal
+                                && loop si {
+                                    initial .sok = true;
+                                    while si < ins.len && sok;
+                                    if get_int(ins, si, -1) == pv {
+                                        sok' = match m.nodes[nid].kind {
+                                            #prim(op) -> is_readonly_param_prim(op)
+                                                && !(si == 0 && is_linear_cow_mutator(op))
+                                                && !is_container_payload_slot(op, si),
+                                            _ -> false,
+                                        };
+                                    };
+                                }.sok;
+                        }.nok;
+                }.ok
+            }
+        }
+    }
+}
+
+local elide_callee_param_rc(m: ZirModule, rc: ModuleRcPlan, fid: FuncId, slot: int) -> (
+    ModuleRcPlan,
+    #none | #some(BorrowParamSite),
+) {
+    body = m.funcs[fid].body;
+    pv = m.regions[body].params[slot];
+    match rc_plan_region(rc, body) {
+        #none -> (rc, #none),
+        #some(rp) -> {
+            (ed, er, eb) = scan_ops(rp.entry_ops, pv);
+            (xd, xr, xb) = scan_ops(rp.exit_ops, pv);
+            tot = loop i {
+                initial .d = ed + xd;
+                initial .r = er + xr;
+                initial .bad = eb || xb;
+                while i < rp.node_order.len && !bad;
+                (d', r', bad') = match rc_plan_node(rc, rp.node_order[i]) {
+                    #none -> (d, r, bad),
+                    #some(np) -> {
+                        (d1, r1, u1) = scan_ops(np.pre, pv);
+                        (d2, r2, u2) = scan_ops(np.post, pv);
+                        (d + d1 + d2, r + r1 + r2, u1 || u2)
+                    },
+                };
+            };
+            if tot.bad || tot.d == 0 || tot.d != tot.r { (rc, #none) } else {
+                (e1, _, _) = strip_ops(rp.entry_ops, pv);
+                (x1, _, _) = strip_ops(rp.exit_ops, pv);
+                rc1 = loop i {
+                    initial .cur = rc;
+                    while i < rp.node_order.len;
+                    nid = rp.node_order[i];
+                    cur' = match rc_plan_node(cur, nid) {
+                        #none -> cur,
+                        #some(np) -> {
+                            (p1, pd, pr) = strip_ops(np.pre, pv);
+                            (q1, qd, qr) = strip_ops(np.post, pv);
+                            if pd + pr + qd + qr > 0 {
+                                set_node_ops(cur, nid, np with { pre = p1, post = q1 })
+                            } else { cur }
+                        },
+                    };
+                }.cur;
+                pm1 = mark_slot_borrowed(rp.param_modes, slot);
+                rc2 = set_region_ops(rc1, body, rp with { entry_ops = e1, exit_ops = x1, param_modes = pm1 });
+                (rc2, #some(mk_site(fid, -1, slot, pv, false, true, tot.d, tot.r, #none)))
+            }
+        },
+    }
+}
+
+local elide_call_site_slot(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    caller_fid: FuncId,
+    nid: NodeId,
+    callee: FuncId,
+    slot: int,
+    arg: ValueId,
+) -> (ModuleRcPlan, BorrowParamSite) {
+    if zir_is_cryptosafe_func(m, caller_fid)
+        || zir_is_cryptosafe_func(m, callee)
+        || zir_is_memoized_func(m, callee) {
+        (rc, mk_site(callee, nid, slot, arg, true, false, 0, 0, #some(#cryptoSafeOrMemoized)))
+    } else if !value_needs_rc(m, arg) {
+        (rc, mk_site(callee, nid, slot, arg, true, false, 0, 0, #some(#scalarValue)))
+    } else if !param_is_strictly_readonly(m, rc, callee, slot) {
+        (rc, mk_site(callee, nid, slot, arg, true, false, 0, 0, #some(#escapesOrMutated)))
+    } else {
+        match rc_plan_node(rc, nid) {
+            #none -> (rc, mk_site(callee, nid, slot, arg, true, false, 0, 0, #some(#unbalancedRc))),
+            #some(np) -> {
+                (d1, r1, u1) = scan_ops(np.pre, arg);
+                (d2, r2, u2) = scan_ops(np.post, arg);
+                if u1 || u2 || d1 == 0 || d1 != r2 || r1 != 0 || d2 != 0 {
+                    (rc, mk_site(callee, nid, slot, arg, true, false, 0, 0, #some(#unbalancedRc)))
+                } else {
+                    (p1, dm, _) = strip_ops(np.pre, arg);
+                    (q1, _, rm) = strip_ops(np.post, arg);
+                    im1 = mark_slot_borrowed(np.input_modes, slot);
+                    rc1 = set_node_ops(rc, nid, NodeRcOps(pre: p1, post: q1, input_modes: im1));
+                    (rc1, mk_site(callee, nid, slot, arg, true, true, dm, rm, #none))
+                }
+            },
+        }
+    }
+}
+
+local elide_all_callee_bodies(m: ZirModule, rc: ModuleRcPlan) -> BorrowParamElisionPlan {
+    st = loop fid {
+        initial .cur_rc = rc;
+        initial .sites: [BorrowParamSite] = [];
+        initial .proved = 0;
+        initial .bodies = 0;
+        initial .dups = 0;
+        initial .drops = 0;
+        initial .cs_skip = 0;
+        while fid < m.funcs.len;
+        if zir_is_cryptosafe_func(m, fid) {
+            cs_skip' = cs_skip + 1;
+        } else {
+            body = m.funcs[fid].body;
+            plen = if body >= 0 && body < m.regions.len { m.regions[body].params.len } else { 0 };
+            pst = loop slot {
+                initial .crc = cur_rc;
+                initial .ss = sites;
+                initial .pr = proved;
+                initial .bd = bodies;
+                initial .dd = dups;
+                initial .dr = drops;
+                while slot < plen;
+                if param_is_strictly_readonly(m, crc, fid, slot) {
+                    (crc', s_opt) = elide_callee_param_rc(m, crc, fid, slot);
+                    pr' = pr + 1;
+                    match s_opt {
+                        #none -> {},
+                        #some(s) -> {
+                            ss*.push(s);
+                            (bd', dd', dr') = (bd + 1, dd + s.dups_elided, dr + s.drops_elided);
+                        },
+                    };
+                };
+            };
+            (cur_rc', sites', proved', bodies', dups', drops') = (
+                pst.crc,
+                pst.ss,
+                pst.pr,
+                pst.bd,
+                pst.dd,
+                pst.dr,
+            );
+        };
+    };
+    BorrowParamElisionPlan(
+        rc_plan: st.cur_rc,
+        sites: st.sites,
+        stats: BorrowParamStats(
+            readonly_params_proved: st.proved,
+            call_sites_elided: 0,
+            callee_bodies_elided: st.bodies,
+            dups_elided: st.dups,
+            drops_elided: st.drops,
+            declined_sites: 0,
+            cryptosafe_skipped: st.cs_skip,
+        ),
+    )
+}
+
+local elide_func_call_sites(m: ZirModule, p0: BorrowParamElisionPlan, fid: FuncId) -> BorrowParamElisionPlan {
+    regs = collect_func_regions(m, m.funcs[fid].body);
+    st = loop ri {
+        initial .p = p0;
+        while ri < regs.len;
+        reg = m.regions[regs[ri]];
+        p' = loop ni {
+            initial .np = p;
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni];
+            np' = match m.nodes[nid].kind {
+                #apply(#direct(callee)) -> {
+                    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                    loop si {
+                        initial .ap = np;
+                        while si < ins.len;
+                        (rc2, s) = elide_call_site_slot(m, ap.rc_plan, fid, nid, callee, si, ins[si]);
+                        st2 = if s.elided {
+                            ap.stats with {
+                                call_sites_elided = ap.stats.call_sites_elided + 1,
+                                dups_elided = ap.stats.dups_elided + s.dups_elided,
+                                drops_elided = ap.stats.drops_elided + s.drops_elided,
+                            }
+                        } else { ap.stats with { declined_sites = ap.stats.declined_sites + 1 } };
+                        ap' = BorrowParamElisionPlan(rc_plan: rc2, sites: ap.sites.push(s), stats: st2);
+                    }.ap
+                },
+                _ -> np,
+            };
+        }.np;
+    }.p;
+    st
+}
+
+/// Runs borrowed-parameter RC elision across all functions and direct call sites in [m].
+plan_and_elide_borrowed_params(m: ZirModule, rc: ModuleRcPlan) -> BorrowParamElisionPlan = loop fid {
+    initial .p = elide_all_callee_bodies(m, rc);
+    while fid < m.funcs.len;
+    p' = elide_func_call_sites(m, p, fid);
+}.p;
+
+/// Independent fail-closed verifier rejecting any unsound borrowed-parameter RC elision claim.
+verify_borrow_param_elision(
+    m: ZirModule,
+    before_rc: ModuleRcPlan,
+    plan: BorrowParamElisionPlan,
+) -> BorrowParamVerifyResult {
+    errs = loop i {
+        initial .es: [BorrowParamVerifyError] = [];
+        while i < plan.sites.len;
+        s = plan.sites[i];
+        if s.elided || s.dups_elided > 0 || s.drops_elided > 0 {
+            bad: #none | #some(BorrowParamDecline) = if s.func_id < 0 || s.func_id >= m.funcs.len {
+                #some(#invalidRef)
+            } else if zir_is_cryptosafe_func(m, s.func_id) || zir_is_memoized_func(m, s.func_id) {
+                #some(#cryptoSafeOrMemoized)
+            } else if !param_is_strictly_readonly(m, before_rc, s.func_id, s.slot) {
+                #some(#escapesOrMutated)
+            } else if s.dups_elided != s.drops_elided || s.dups_elided <= 0 { #some(#unbalancedRc) } else {
+                #none
+            };
+            es' = match bad {
+                #none -> es,
+                #some(r) -> es.push(
+                    BorrowParamVerifyError(func_id: s.func_id, node_id: s.node_id, value: s.value, reason: r),
+                ),
+            };
+        };
+    }.es;
+    BorrowParamVerifyResult(ok: errs.len == 0, errors: errs)
+}
