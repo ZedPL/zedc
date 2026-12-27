@@ -1750,7 +1750,7 @@ verify_multicall_versions() {
   local expected_ver="$2"
   local runner_cmd="${3:-}"
   local ext="${4:-}"
-  local tool zedc_bin ver_json mcp_init
+  local tool zedc_bin ver_json mcp_init lsp_req lsp_init
   for tool in zedc zedi zedsh; do
     verify_cli_version_output "${bin_dir}/${tool}${ext}" "$expected_ver" "$runner_cmd"
   done
@@ -1758,14 +1758,18 @@ verify_multicall_versions() {
     verify_cli_version_output "${bin_dir}/zedc-cross${ext}" "$expected_ver" "$runner_cmd"
   fi
   zedc_bin="${bin_dir}/zedc${ext}"
+  lsp_req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
   if [ -n "$runner_cmd" ]; then
     # shellcheck disable=SC2086
     ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" version --json | tr -d '\r\n')"
     # shellcheck disable=SC2086
-    mcp_init="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" mcp --once | tr -d '\r\n')"
+    mcp_init="$(printf '%s\n' "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" mcp --once | tr -d '\r\n')"
+    # shellcheck disable=SC2086
+    lsp_init="$(printf 'Content-Length: %d\r\n\r\n%s' "${#lsp_req}" "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" lsp --once | tr -d '\r\n')"
   else
     ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" version --json | tr -d '\r\n')"
-    mcp_init="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" mcp --once | tr -d '\r\n')"
+    mcp_init="$(printf '%s\n' "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" mcp --once | tr -d '\r\n')"
+    lsp_init="$(printf 'Content-Length: %d\r\n\r\n%s' "${#lsp_req}" "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" lsp --once | tr -d '\r\n')"
   fi
   if ! printf '%s\n' "$ver_json" | grep -Fq "\"version\":\"${expected_ver}\""; then
     die "zedc version --json printed '${ver_json}', which does not match expected tag version '${expected_ver}'"
@@ -1773,7 +1777,10 @@ verify_multicall_versions() {
   if ! printf '%s\n' "$mcp_init" | grep -Fq "\"serverInfo\":{\"name\":\"zedc-mcp\",\"version\":\"${expected_ver}\"}"; then
     die "zedc mcp initialize printed '${mcp_init}', which does not match expected tag version '${expected_ver}'"
   fi
-  echo "  [version] zedc version --json & mcp initialize: ${expected_ver}"
+  if ! printf '%s\n' "$lsp_init" | grep -Fq "\"serverInfo\":{\"name\":\"zedc-lsp\",\"version\":\"${expected_ver}\"}"; then
+    die "zedc lsp initialize printed '${lsp_init}', which does not match expected tag version '${expected_ver}'"
+  fi
+  echo "  [version] zedc version --json, lsp & mcp initialize: ${expected_ver}"
 }
 
 verify_stage1_commit_output() {
