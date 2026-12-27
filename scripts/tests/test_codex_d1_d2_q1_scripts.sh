@@ -351,6 +351,7 @@ me="$(basename "$0")"
 if [ "${1:-}" = "--version" ]; then echo "${me} 0.9.1"; exit 0; fi
 if [ "${1:-}" = "version" ] && [ "${2:-}" = "--json" ]; then echo '{"version":"0.9.1"}'; exit 0; fi
 if [ "${1:-}" = "mcp" ]; then echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"zedc-mcp","version":"0.9.1"}}}'; exit 0; fi
+if [ "${1:-}" = "lsp" ]; then echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"zedc-lsp","version":"0.9.1"}}}'; exit 0; fi
 if [ "${1:-}" = "info" ] || [ "${1:-}" = "targets" ] || [ "${1:-}" = "check" ]; then echo "ok"; exit 0; fi
 if [ "$me" = "zedi" ] && [ "${1:-}" = "-e" ]; then echo "42"; exit 0; fi
 if [ "$me" = "zedsh" ] && [ "${1:-}" = "-c" ]; then echo "42"; exit 0; fi
