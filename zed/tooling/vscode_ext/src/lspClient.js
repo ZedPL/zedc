@@ -802,6 +802,12 @@ class ZedLspClient {
     return this.request("textDocument/completion", { textDocument: { uri }, position: { line, character } });
   }
 
+  async documentSymbols(uri, text) {
+    await this.initialize();
+    this.ensureOpen(uri, text);
+    return this.request("textDocument/documentSymbol", { textDocument: { uri } });
+  }
+
   async astSearch(params) {
     await this.initialize();
     return this.request("zed/astSearch", params || {});

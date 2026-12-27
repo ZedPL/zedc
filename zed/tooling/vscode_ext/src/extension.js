@@ -261,7 +261,35 @@ async function promoteWatchProbeCommand(vs, editor, dagMargin) {
     return { ok: false, targetFn: null, rowText: "", updatedSource: doc.getText() };
   }
   const docEol = doc.eol === 2 ? "\r\n" : doc.eol === 1 ? "\n" : undefined;
-  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, cached.result, { eol: docEol });
+  let documentSymbols = null;
+  if (activeClient && typeof activeClient.documentSymbols === "function") {
+    try {
+      const lspSyms = await activeClient.documentSymbols(uri, doc.getText());
+      if (Array.isArray(lspSyms) && lspSyms.length > 0) {
+        documentSymbols = lspSyms;
+      }
+    } catch (_) {
+      documentSymbols = null;
+    }
+  }
+  if (
+    (!Array.isArray(documentSymbols) || documentSymbols.length === 0) &&
+    vs.commands &&
+    typeof vs.commands.executeCommand === "function"
+  ) {
+    try {
+      const vsSyms = await vs.commands.executeCommand("vscode.executeDocumentSymbolProvider", doc.uri);
+      if (Array.isArray(vsSyms) && vsSyms.length > 0) {
+        documentSymbols = vsSyms;
+      }
+    } catch (_) {
+      documentSymbols = null;
+    }
+  }
+  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, cached.result, {
+    eol: docEol,
+    documentSymbols,
+  });
   if (promoted.ok && typeof editor.edit === "function" && vs.Range && vs.Position) {
     const fullEnd = new vs.Position(Math.max(0, doc.lineCount), 0);
     await editor.edit((eb) => {
@@ -453,7 +481,7 @@ module.exports = {
   extractLineDependencyGraph, extractWatchProbeExpr, fileUriToFsPath, findNearestManifestRoot,
   formatFileWithZedc, formatWatchProbeInlay, frameMessage, fsPathToFileUri, inspectCacheWithZedc,
   isCommentLineText, lspPosToIndex, parseFrames, parseJsonLines, parseWatchProbes,
-  promoteWatchProbeToTest, queryAstMatchWithZedc, registerRpDagFileWatcher,
+  promoteWatchProbeCommand, promoteWatchProbeToTest, queryAstMatchWithZedc, registerRpDagFileWatcher,
   resolveWorkspaceFolders, runAstSearchCommand, runCacheInspectCommand, runOptAuditCommand,
   runProofAuditCommand, runZedcCli, selectDependencyCone, shouldTriggerReflow, syncLiveDocument,
   topoSortCells,

@@ -61,13 +61,561 @@ function formatWatchProbeInlay(expr, result) {
 }
 
 /**
+ * Scans Zed source lines within an optional `[startLine, endLine]` / column range,
+ * emitting code tokens while skipping strings (`"..."`, `"""..."""`), char literals,
+ * line comments (`//...`), and nested block comments.
+ * @param {string[]} lines
+ * @param {number} startLine
+ * @param {number} startCol
+ * @param {number} endLine
+ * @param {number} endCol
+ * @returns {Array<{ type: "ident" | "punct", text: string, line: number, col: number, endCol: number }>}
+ */
+function scanZedTokens(lines, startLine, startCol, endLine, endCol) {
+  const tokens = [];
+  const lastLine = Math.min(lines.length - 1, endLine);
+  let inBlockComment = 0;
+  let inTripleString = false;
+
+  for (let l = Math.max(0, startLine); l <= lastLine; l += 1) {
+    const line = lines[l];
+    const colStart = l === startLine ? Math.max(0, startCol) : 0;
+    const colLimit = l === endLine ? Math.min(line.length, endCol) : line.length;
+    let c = colStart;
+
+    while (c < colLimit) {
+      const ch = line[c];
+      const next = c + 1 < colLimit ? line[c + 1] : "";
+
+      if (inBlockComment > 0) {
+        if (ch === "/" && next === "*") {
+          inBlockComment += 1;
+          c += 2;
+        } else if (ch === "*" && next === "/") {
+          inBlockComment -= 1;
+          c += 2;
+        } else {
+          c += 1;
+        }
+        continue;
+      }
+
+      if (inTripleString) {
+        if (ch === '"' && line.slice(c, c + 3) === '"""') {
+          inTripleString = false;
+          c += 3;
+        } else {
+          c += 1;
+        }
+        continue;
+      }
+
+      if (ch === " " || ch === "\t" || ch === "\r") {
+        c += 1;
+        continue;
+      }
+
+      if (ch === "/" && next === "/") {
+        break;
+      }
+
+      if (ch === "/" && next === "*") {
+        inBlockComment = 1;
+        c += 2;
+        continue;
+      }
+
+      if (ch === '"') {
+        if (line.slice(c, c + 3) === '"""') {
+          inTripleString = true;
+          c += 3;
+          continue;
+        }
+        c += 1;
+        while (c < colLimit) {
+          if (line[c] === "\\") {
+            c += 2;
+          } else if (line[c] === '"') {
+            c += 1;
+            break;
+          } else {
+            c += 1;
+          }
+        }
+        continue;
+      }
+
+      if (ch === "'") {
+        // Skip char literals like 'a', '\n', '\'', '\x7f' without swallowing lifetimes like 'a.
+        let closed = -1;
+        if (c + 2 < colLimit && line[c + 1] !== "\\" && line[c + 2] === "'") {
+          closed = c + 3;
+        } else if (c + 1 < colLimit && line[c + 1] === "\\") {
+          for (let k = c + 2; k < Math.min(colLimit, c + 8); k += 1) {
+            if (line[k] === "'") {
+              closed = k + 1;
+              break;
+            }
+          }
+        }
+        if (closed !== -1) {
+          c = closed;
+          continue;
+        }
+      }
+
+      if (/[A-Za-z_]/.test(ch)) {
+        const start = c;
+        c += 1;
+        while (c < colLimit && /[A-Za-z0-9_]/.test(line[c])) {
+          c += 1;
+        }
+        tokens.push({ type: "ident", text: line.slice(start, c), line: l, col: start, endCol: c });
+        continue;
+      }
+
+      const two = ch + next;
+      if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "->" || two === "=>") {
+        tokens.push({ type: "punct", text: two, line: l, col: c, endCol: c + 2 });
+        c += 2;
+        continue;
+      }
+
+      tokens.push({ type: "punct", text: ch, line: l, col: c, endCol: c + 1 });
+      c += 1;
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Parses a single function-call watch probe expression (`fn_name(args)`),
+ * formatting `inputText` in parentheses whenever there are not exactly one argument
+ * (`()` for 0 args, `a` for 1 arg, `(a, b, ...)` for 2+ args).
+ * @param {string} expr
+ * @returns {{ targetFn: string, inputText: string } | null}
+ */
+function parseWatchCallExpr(expr) {
+  const head = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(expr);
+  if (!head) {
+    return null;
+  }
+  const targetFn = head[1];
+  const openIdx = head[0].length - 1;
+  const tokens = scanZedTokens([expr], 0, openIdx, 0, expr.length);
+  if (tokens.length === 0 || tokens[0].text !== "(") {
+    return null;
+  }
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let closeIdx = -1;
+  const commaCols = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type !== "punct") {
+      continue;
+    }
+    if (t.text === "(") {
+      parenDepth += 1;
+    } else if (t.text === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        closeIdx = t.col;
+        break;
+      }
+    } else if (t.text === "[") {
+      bracketDepth += 1;
+    } else if (t.text === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+    } else if (t.text === "{") {
+      braceDepth += 1;
+    } else if (t.text === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (t.text === "," && parenDepth === 1 && bracketDepth === 0 && braceDepth === 0) {
+      commaCols.push(t.col);
+    }
+  }
+
+  if (closeIdx === -1 || expr.slice(closeIdx + 1).trim().length > 0) {
+    return null;
+  }
+
+  const args = [];
+  let segStart = openIdx + 1;
+  for (const commaCol of commaCols) {
+    const seg = expr.slice(segStart, commaCol).trim();
+    if (seg.length > 0) {
+      args.push(seg);
+    }
+    segStart = commaCol + 1;
+  }
+  const lastSeg = expr.slice(segStart, closeIdx).trim();
+  if (lastSeg.length > 0) {
+    args.push(lastSeg);
+  }
+
+  let inputText;
+  if (args.length === 0) {
+    inputText = "()";
+  } else if (args.length === 1) {
+    inputText = args[0];
+  } else {
+    inputText = `(${args.join(", ")})`;
+  }
+  return { targetFn, inputText };
+}
+
+/**
+ * Extracts a normalized `{ startLine, startCol, endLine, endCol }` range for `targetFn`
+ * from LSP `DocumentSymbol[]` or `SymbolInformation[]` (or an explicit `fnRange` option).
+ * @param {any} symbols
+ * @param {string} targetFn
+ * @returns {{ startLine: number, startCol: number, endLine: number, endCol: number } | null}
+ */
+function findFunctionSymbolRange(symbols, targetFn) {
+  if (!Array.isArray(symbols)) {
+    return null;
+  }
+  for (const sym of symbols) {
+    if (!sym || typeof sym !== "object") {
+      continue;
+    }
+    const kind = sym.kind;
+    const isFnKind =
+      kind === undefined ||
+      kind === null ||
+      kind === 12 ||
+      kind === 6 ||
+      kind === "function" ||
+      kind === "method";
+    if (sym.name === targetFn && isFnKind) {
+      const rawRange = sym.range || (sym.location && sym.location.range);
+      if (
+        rawRange &&
+        rawRange.start &&
+        rawRange.end &&
+        Number.isInteger(rawRange.start.line) &&
+        Number.isInteger(rawRange.end.line)
+      ) {
+        return {
+          startLine: Math.max(0, rawRange.start.line),
+          startCol: Number.isInteger(rawRange.start.character) ? Math.max(0, rawRange.start.character) : 0,
+          endLine: Math.max(rawRange.start.line, rawRange.end.line),
+          endCol: Number.isInteger(rawRange.end.character) ? Math.max(0, rawRange.end.character) : Infinity,
+        };
+      }
+    }
+    if (Array.isArray(sym.children) && sym.children.length > 0) {
+      const nested = findFunctionSymbolRange(sym.children, targetFn);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes an explicit `options.fnRange` into `{ startLine, startCol, endLine, endCol }`.
+ * @param {any} fnRange
+ * @returns {{ startLine: number, startCol: number, endLine: number, endCol: number } | null}
+ */
+function normalizeFnRange(fnRange) {
+  if (!fnRange || typeof fnRange !== "object") {
+    return null;
+  }
+  if (fnRange.start && fnRange.end && Number.isInteger(fnRange.start.line) && Number.isInteger(fnRange.end.line)) {
+    return {
+      startLine: Math.max(0, fnRange.start.line),
+      startCol: Number.isInteger(fnRange.start.character) ? Math.max(0, fnRange.start.character) : 0,
+      endLine: Math.max(fnRange.start.line, fnRange.end.line),
+      endCol: Number.isInteger(fnRange.end.character) ? Math.max(0, fnRange.end.character) : Infinity,
+    };
+  }
+  if (Number.isInteger(fnRange.startLine) && Number.isInteger(fnRange.endLine)) {
+    return {
+      startLine: Math.max(0, fnRange.startLine),
+      startCol: Number.isInteger(fnRange.startCol) ? Math.max(0, fnRange.startCol) : 0,
+      endLine: Math.max(fnRange.startLine, fnRange.endLine),
+      endCol: Number.isInteger(fnRange.endCol) ? Math.max(0, fnRange.endCol) : Infinity,
+    };
+  }
+  return null;
+}
+
+const FN_DECL_MODIFIERS = new Set(["pub", "local", "extern", "async", "pure", "inline", "const", "fn", "def"]);
+
+/**
+ * Finds the top-level declaration start of `targetFn` using string/comment-aware scanning.
+ * @param {string[]} lines
+ * @param {string} targetFn
+ * @returns {{ line: number, col: number } | null}
+ */
+function findFunctionDeclStart(lines, targetFn) {
+  const tokens = scanZedTokens(lines, 0, 0, lines.length - 1, Infinity);
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && t.type === "ident" && t.text === targetFn) {
+      let atDeclHead = true;
+      for (let p = i - 1; p >= 0 && tokens[p].line === t.line; p -= 1) {
+        if (tokens[p].type !== "ident" || !FN_DECL_MODIFIERS.has(tokens[p].text)) {
+          atDeclHead = false;
+          break;
+        }
+      }
+      if (atDeclHead) {
+        let j = i + 1;
+        if (j < tokens.length && tokens[j].type === "punct" && tokens[j].text === "<") {
+          let angleDepth = 1;
+          j += 1;
+          while (j < tokens.length && angleDepth > 0) {
+            if (tokens[j].type === "punct" && tokens[j].text === "<") angleDepth += 1;
+            else if (tokens[j].type === "punct" && tokens[j].text === ">") angleDepth -= 1;
+            j += 1;
+          }
+        }
+        if (j < tokens.length && tokens[j].type === "punct" && tokens[j].text === "(") {
+          return { line: t.line, col: t.col };
+        }
+      }
+    }
+    if (t.type === "punct") {
+      if (t.text === "{") braceDepth += 1;
+      else if (t.text === "}" && braceDepth > 0) braceDepth -= 1;
+      else if (t.text === "(") parenDepth += 1;
+      else if (t.text === ")" && parenDepth > 0) parenDepth -= 1;
+      else if (t.text === "[") bracketDepth += 1;
+      else if (t.text === "]" && bracketDepth > 0) bracketDepth -= 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Given tokens starting at `openBraceIdx` (where `tokens[openBraceIdx].text === "{"`),
+ * finds the matching closing `}` token.
+ * @param {Array<{ type: string, text: string, line: number, col: number }>} tokens
+ * @param {number} openBraceIdx
+ * @returns {{ openLine: number, openCol: number, closeLine: number, closeCol: number } | null}
+ */
+function matchBraceBlock(tokens, openBraceIdx) {
+  const openTok = tokens[openBraceIdx];
+  if (!openTok || openTok.type !== "punct" || openTok.text !== "{") {
+    return null;
+  }
+  let depth = 1;
+  for (let i = openBraceIdx + 1; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type !== "punct") continue;
+    if (t.text === "{") {
+      depth += 1;
+    } else if (t.text === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { openLine: openTok.line, openCol: openTok.col, closeLine: t.line, closeCol: t.col };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Locates `targetFn`'s body end and any existing inline `test { ... }` block belonging
+ * strictly to `targetFn` (never crossing into a subsequent function).
+ * @param {string[]} lines
+ * @param {string} targetFn
+ * @param {{ startLine: number, startCol: number, endLine: number, endCol: number } | null} symRange
+ * @returns {{ found: boolean, existingTest?: { openLine: number, openCol: number, closeLine: number, closeCol: number }, bodyKind?: "expr" | "block", endLine?: number, endCol?: number }}
+ */
+function locateFunctionBodyAndTest(lines, targetFn, symRange) {
+  let startLine;
+  let startCol;
+  let endLine;
+  let endCol;
+
+  if (symRange) {
+    startLine = symRange.startLine;
+    startCol = symRange.startCol;
+    endLine = symRange.endLine;
+    endCol = symRange.endCol;
+  } else {
+    const declStart = findFunctionDeclStart(lines, targetFn);
+    if (!declStart) {
+      return { found: false };
+    }
+    startLine = declStart.line;
+    startCol = declStart.col;
+    endLine = lines.length - 1;
+    endCol = Infinity;
+  }
+
+  const tokens = scanZedTokens(lines, startLine, startCol, endLine, endCol);
+  let i = 0;
+  // Advance to the parameter list `(` of targetFn.
+  while (i < tokens.length && !(tokens[i].type === "punct" && tokens[i].text === "(")) {
+    i += 1;
+  }
+  if (i >= tokens.length) {
+    return { found: false };
+  }
+
+  let parenDepth = 0;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t.type === "punct" && t.text === "(") parenDepth += 1;
+    else if (t.type === "punct" && t.text === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        i += 1;
+        break;
+      }
+    }
+    i += 1;
+  }
+  if (parenDepth !== 0) {
+    return { found: false };
+  }
+
+  // Scan signature tokens until `=`, `{`, or a pre-body `test { ... }` block.
+  let sigParen = 0;
+  let sigBracket = 0;
+  let bodyKind = null;
+  let bodyStartIdx = -1;
+
+  for (; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (sigParen === 0 && sigBracket === 0) {
+      if (
+        t.type === "ident" &&
+        t.text === "test" &&
+        i + 1 < tokens.length &&
+        tokens[i + 1].type === "punct" &&
+        tokens[i + 1].text === "{"
+      ) {
+        const block = matchBraceBlock(tokens, i + 1);
+        if (block) {
+          return { found: true, existingTest: block };
+        }
+        return { found: false };
+      }
+      if (t.type === "punct" && t.text === "=") {
+        bodyKind = "expr";
+        bodyStartIdx = i + 1;
+        break;
+      }
+      if (t.type === "punct" && t.text === "{") {
+        bodyKind = "block";
+        bodyStartIdx = i;
+        break;
+      }
+    }
+    if (t.type === "punct") {
+      if (t.text === "(") sigParen += 1;
+      else if (t.text === ")" && sigParen > 0) sigParen -= 1;
+      else if (t.text === "[") sigBracket += 1;
+      else if (t.text === "]" && sigBracket > 0) sigBracket -= 1;
+    }
+  }
+
+  if (bodyKind === "expr") {
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    for (let j = bodyStartIdx; j < tokens.length; j += 1) {
+      const t = tokens[j];
+      if (pDepth === 0 && bDepth === 0 && cDepth === 0) {
+        if (
+          t.type === "ident" &&
+          t.text === "test" &&
+          j + 1 < tokens.length &&
+          tokens[j + 1].type === "punct" &&
+          tokens[j + 1].text === "{"
+        ) {
+          const block = matchBraceBlock(tokens, j + 1);
+          if (block) {
+            return { found: true, existingTest: block };
+          }
+          return { found: false };
+        }
+        if (t.type === "punct" && t.text === ";") {
+          const nextTok = j + 1 < tokens.length ? tokens[j + 1] : null;
+          const nextNext = j + 2 < tokens.length ? tokens[j + 2] : null;
+          if (
+            nextTok &&
+            nextTok.type === "ident" &&
+            nextTok.text === "test" &&
+            nextNext &&
+            nextNext.type === "punct" &&
+            nextNext.text === "{"
+          ) {
+            const block = matchBraceBlock(tokens, j + 2);
+            if (block) {
+              return { found: true, existingTest: block };
+            }
+          }
+          return { found: true, bodyKind: "expr", endLine: t.line, endCol: t.col };
+        }
+      }
+      if (t.type === "punct") {
+        if (t.text === "(") pDepth += 1;
+        else if (t.text === ")" && pDepth > 0) pDepth -= 1;
+        else if (t.text === "[") bDepth += 1;
+        else if (t.text === "]" && bDepth > 0) bDepth -= 1;
+        else if (t.text === "{") cDepth += 1;
+        else if (t.text === "}" && cDepth > 0) cDepth -= 1;
+      }
+    }
+    return { found: false };
+  }
+
+  if (bodyKind === "block") {
+    const bodyBlock = matchBraceBlock(tokens, bodyStartIdx);
+    if (!bodyBlock) {
+      return { found: false };
+    }
+    // Find index of the closing brace token in `tokens`.
+    let closeIdx = -1;
+    for (let j = bodyStartIdx + 1; j < tokens.length; j += 1) {
+      if (tokens[j].line === bodyBlock.closeLine && tokens[j].col === bodyBlock.closeCol) {
+        closeIdx = j;
+        break;
+      }
+    }
+    if (
+      closeIdx !== -1 &&
+      closeIdx + 2 < tokens.length &&
+      tokens[closeIdx + 1].type === "ident" &&
+      tokens[closeIdx + 1].text === "test" &&
+      tokens[closeIdx + 2].type === "punct" &&
+      tokens[closeIdx + 2].text === "{"
+    ) {
+      const testBlock = matchBraceBlock(tokens, closeIdx + 2);
+      if (testBlock) {
+        return { found: true, existingTest: testBlock };
+      }
+    }
+    return { found: true, bodyKind: "block", endLine: bodyBlock.closeLine, endCol: bodyBlock.closeCol };
+  }
+
+  return { found: false };
+}
+
+/**
  * Promotes a pure watch probe (`//> fn_name(args)`) and its observed value
  * into a structured inline `test { input -> expected, }` block on `fn_name`.
- * Preserves document EOLs and rejects non-call probes or undeclared functions.
+ * Uses LSP document symbols (or `fnRange`) when supplied, skips strings and comments,
+ * wraps 0-arg or multi-arg inputs in parentheses, preserves EOLs, and rejects
+ * non-call probes or undeclared functions.
  * @param {string} source
  * @param {number} probeLine
  * @param {string} observedValue
- * @param {{ eol?: string }} [options]
+ * @param {{ eol?: string, documentSymbols?: any[], fnRange?: any }} [options]
  * @returns {{ ok: boolean, targetFn: string | null, rowText: string, updatedSource: string, message?: string }}
  */
 function promoteWatchProbeToTest(source, probeLine, observedValue, options) {
@@ -88,8 +636,8 @@ function promoteWatchProbeToTest(source, probeLine, observedValue, options) {
   if (expr === null) {
     return { ok: false, targetFn: null, rowText: "", updatedSource: source, message: "Line is not a watch probe." };
   }
-  const callMatch = /^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$/.exec(expr);
-  if (!callMatch) {
+  const parsedCall = parseWatchCallExpr(expr);
+  if (!parsedCall) {
     return {
       ok: false,
       targetFn: null,
@@ -98,20 +646,17 @@ function promoteWatchProbeToTest(source, probeLine, observedValue, options) {
       message: "Watch probe is not a function call; cannot promote to an inline function test block.",
     };
   }
-  const targetFn = callMatch[1];
-  const inputText = callMatch[2].trim();
-  const rowText = `${inputText} -> ${String(observedValue).trim()}`;
+  const targetFn = parsedCall.targetFn;
+  const rowText = `${parsedCall.inputText} -> ${String(observedValue).trim()}`;
 
   const outLines = lines.slice();
-  const fnRe = new RegExp(`^\\s*(?:local\\s+)?${targetFn}\\s*\\(`);
-  let declIdx = -1;
-  for (let i = 0; i < outLines.length; i += 1) {
-    if (fnRe.test(outLines[i])) {
-      declIdx = i;
-      break;
-    }
-  }
-  if (declIdx === -1) {
+  const symRange =
+    (options && normalizeFnRange(options.fnRange)) ||
+    (options && findFunctionSymbolRange(options.documentSymbols, targetFn)) ||
+    null;
+
+  const located = locateFunctionBodyAndTest(outLines, targetFn, symRange);
+  if (!located.found) {
     return {
       ok: false,
       targetFn,
@@ -121,114 +666,38 @@ function promoteWatchProbeToTest(source, probeLine, observedValue, options) {
     };
   }
 
-  // 1. Check for an existing `test { ... }` block (single-line or multi-line) on `targetFn`.
-  const scanLimit = Math.min(outLines.length, declIdx + 16);
-  for (let j = declIdx; j < scanLimit; j += 1) {
-    const testMatch = /\btest\s*\{/.exec(outLines[j]);
-    if (!testMatch) {
-      continue;
+  if (located.existingTest) {
+    const { openLine, openCol, closeLine, closeCol } = located.existingTest;
+    if (openLine === closeLine) {
+      const line = outLines[openLine];
+      const inner = line.slice(openCol + 1, closeCol).trim();
+      const sep = inner.length === 0 ? " " : inner.endsWith(",") ? " " : ", ";
+      const newInner = inner.length === 0 ? ` ${rowText}, ` : ` ${inner}${sep}${rowText}, `;
+      outLines[openLine] = line.slice(0, openCol + 1) + newInner + line.slice(closeCol);
+      outLines.splice(probeLine, 1);
+      return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
     }
-    const openCol = testMatch.index + testMatch[0].length - 1;
-    let depth = 1;
-    // Search remainder of line j for matching closing brace (single-line test block).
-    for (let c = openCol + 1; c < outLines[j].length; c += 1) {
-      const ch = outLines[j][c];
-      if (ch === "{") depth += 1;
-      else if (ch === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          const inner = outLines[j].slice(openCol + 1, c).trim();
-          const sep = inner.length === 0 ? " " : inner.endsWith(",") ? " " : ", ";
-          const newInner = inner.length === 0 ? ` ${rowText}, ` : ` ${inner}${sep}${rowText}, `;
-          outLines[j] = outLines[j].slice(0, openCol + 1) + newInner + outLines[j].slice(c);
-          outLines.splice(probeLine, 1);
-          return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
-        }
-      }
-    }
-    // Multi-line test block: scan forward until matching closing brace.
-    for (let k = j + 1; k < Math.min(outLines.length, j + 64); k += 1) {
-      for (let c = 0; c < outLines[k].length; c += 1) {
-        const ch = outLines[k][c];
-        if (ch === "{") depth += 1;
-        else if (ch === "}") {
-          depth -= 1;
-          if (depth === 0) {
-            outLines.splice(k, 0, `    ${rowText},`);
-            outLines.splice(probeLine >= k ? probeLine + 1 : probeLine, 1);
-            return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
-          }
-        }
-      }
-    }
+    outLines.splice(closeLine, 0, `    ${rowText},`);
+    outLines.splice(probeLine >= closeLine ? probeLine + 1 : probeLine, 1);
+    return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
   }
 
-  // 2. No existing test block: locate the end of `targetFn`'s body (`;` for `= expr;` or
-  //    matching `}` for `{ ... }`) and attach ` test { row, }` right after the body (valid Zed syntax).
-  let parenDepth = 0;
-  let sawOpenParen = false;
-  let paramsClosed = false;
-  let bodyKind = null; // "expr" | "block"
-  let braceDepth = 0;
-  const bodyLimit = Math.min(outLines.length, declIdx + 128);
-  for (let j = declIdx; j < bodyLimit; j += 1) {
-    const line = outLines[j];
-    const commentIdx = line.indexOf("//");
-    const codeEnd = commentIdx >= 0 ? commentIdx : line.length;
-    for (let c = 0; c < codeEnd; c += 1) {
-      const ch = line[c];
-      if (!paramsClosed) {
-        if (ch === "(") {
-          parenDepth += 1;
-          sawOpenParen = true;
-        } else if (ch === ")") {
-          parenDepth -= 1;
-          if (sawOpenParen && parenDepth === 0) {
-            paramsClosed = true;
-          }
-        }
-        continue;
-      }
-      if (bodyKind === null) {
-        const prev = c > 0 ? line[c - 1] : "";
-        const next = c + 1 < codeEnd ? line[c + 1] : "";
-        const isAssignEq =
-          ch === "=" && prev !== "=" && prev !== "!" && prev !== "<" && prev !== ">" && next !== "=" && next !== ">";
-        if (isAssignEq) {
-          bodyKind = "expr";
-        } else if (ch === "{") {
-          bodyKind = "block";
-          braceDepth = 1;
-        }
-        continue;
-      }
-      if (bodyKind === "expr") {
-        if (ch === "{") {
-          braceDepth += 1;
-        } else if (ch === "}" && braceDepth > 0) {
-          braceDepth -= 1;
-        } else if (ch === ";" && braceDepth === 0) {
-          const before = line.slice(0, c).replace(/\s+$/, "");
-          const after = line.slice(c + 1);
-          outLines[j] = `${before} test { ${rowText}, }${after}`;
-          outLines.splice(probeLine, 1);
-          return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
-        }
-      } else if (bodyKind === "block") {
-        if (ch === "{") {
-          braceDepth += 1;
-        } else if (ch === "}") {
-          braceDepth -= 1;
-          if (braceDepth === 0) {
-            const before = line.slice(0, c + 1);
-            const after = line.slice(c + 1);
-            outLines[j] = `${before} test { ${rowText}, }${after}`;
-            outLines.splice(probeLine, 1);
-            return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
-          }
-        }
-      }
-    }
+  if (located.bodyKind === "expr") {
+    const line = outLines[located.endLine];
+    const before = line.slice(0, located.endCol).replace(/\s+$/, "");
+    const after = line.slice(located.endCol + 1);
+    outLines[located.endLine] = `${before} test { ${rowText}, }${after}`;
+    outLines.splice(probeLine, 1);
+    return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
+  }
+
+  if (located.bodyKind === "block") {
+    const line = outLines[located.endLine];
+    const before = line.slice(0, located.endCol + 1);
+    const after = line.slice(located.endCol + 1);
+    outLines[located.endLine] = `${before} test { ${rowText}, }${after}`;
+    outLines.splice(probeLine, 1);
+    return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
   }
 
   return {
