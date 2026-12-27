@@ -1,0 +1,489 @@
+//! Deep AST `is` type-test lowering for `#atomApply` payloads, literal types, `#infer`, `#not`, `#and`,
+//! `#diff`, and nested tuples (`CLAUDE_AUDIT.md` `S221` & `S244`, `PortCaps = []`, bounded depth).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_AND, IR_CMP, IR_FCMP, IR_OR, IR_RODATA_ADDR, TY_I64};
+import syntax.ast.{arena_ty};
+import syntax.ast.ids.{TypeId};
+import syntax.ast.ty_pat.{TypeAtomApply};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_box.{emit_rt_call, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_is_ranges.{emit_alias_int_ranges_test, lookup_alias_int_ranges};
+import stage1_driver.lower_union.{s1_find_field_pos, s1_non_atom_tag_id_env, s1_union_multi_non_atom};
+import stage1_driver.lower_v4_pat_union_ext.{v4_emit_tag_set_test, v4_invert_bool_pred};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.rc_lower.{emit_load_typed_word};
+import stage1_driver.rc_meta.{RC_LAYOUT};
+import stage1_driver.rodata.{RodataPool, rodata_intern_str_lit};
+import stage1_driver.s1_dual_atom.{s1_bare_atom_tag_id};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{
+    S1Type,
+    atom_tag_id,
+    s1_expand_alias,
+    s1_type_is_tagged,
+    s1_union_members_env,
+    s1_union_merge,
+};
+import stage1_driver.s1_union_tag.{s1_is_member_match};
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
+
+local type Str = Utf8String;
+
+local IS_MAX_DEPTH = 16;
+
+/// Returns `true` iff [tid] carries a refutable payload/literal/range test that must NOT mark a whole union
+/// variant as covered in exhaustiveness/narrowing (`S221`).
+is_type_test_refutable(ro: LowerRo, root_tid: TypeId) -> bool = loop {
+    initial .stk: [TypeId] = [root_tid];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, tid) = match stk.pop() { p -> p };
+    (stk', hit') = match arena_ty(ro.arena, tid) {
+        (#litInt(_) | #litBool(_) | #litFloat(_) | #litRat(_) | #litString(_) | #range(_)) -> (rest, true),
+        #atomApply(aa) -> if aa.args.len == 0 { (rest, false) } else {
+            non_triv = loop k {
+                initial .y = false;
+                while k < aa.args.len && !y;
+                y' = !(arena_ty(ro.arena, aa.args[k].ty) is #infer);
+            }.y;
+            (rest, non_triv)
+        },
+        (#not(_) | #diff(_)) -> (rest, true),
+        (#and(ms) | #or(ms) | #tuple(ms)) -> (rest ++ ms, false),
+        _ -> (rest, false),
+    };
+}.hit;
+
+/// Returns `true` iff [tid] needs AST-level payload/literal/set-op dispatch rather than plain `S1Type` tags.
+is_type_needs_deep_ast(ro: LowerRo, root_tid: TypeId) -> bool = loop {
+    initial .stk: [TypeId] = [root_tid];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, tid) = match stk.pop() { p -> p };
+    (stk', hit') = match arena_ty(ro.arena, tid) {
+        (#infer
+        | #hole
+        | #litInt(_)
+        | #litBool(_)
+        | #litFloat(_)
+        | #litRat(_)
+        | #litString(_)
+        | #atomApply(_)
+        | #not(_)
+        | #and(_)
+        | #diff(_)) -> (rest, true),
+        (#tuple(ts) | #or(ts)) -> (rest ++ ts, false),
+        _ -> (rest, false),
+    };
+}.hit;
+
+local lookup_atom_pty_opt(ro: LowerRo, sty: S1Type, anm: Str) -> S1Type | #none {
+    ms = s1_union_members_env(ro.mod_env.aliases, sty);
+    st = loop k {
+        initial .found: S1Type | #none = #none;
+        initial .has_any = false;
+        while k < ms.len;
+        (found', has_any') = match ms[k] {
+            #atomVal(nm, pty) -> if nm == anm {
+                (match found { #none -> pty, prev -> s1_union_merge(prev, pty) }, has_any)
+            } else { (found, has_any) },
+            (#any | #alias(_)) -> (found, true),
+            _ -> (found, has_any),
+        };
+    };
+    match st.found { #none -> if st.has_any then #any else #none, t -> t }
+}
+
+local emit_const01(em: Emit, rd: RodataPool, v: int) -> (Emit, RodataPool, int) {
+    (b1, c) = irb_const_i64(em.b, v);
+    (Emit(b: b1, exts: em.exts), rd, c)
+}
+
+local emit_eq_i64(b: IrBuilder, v: int, want: int) -> (IrBuilder, int) {
+    (b1, c) = irb_const_i64(b, want);
+    irb_emit(b1, IR_CMP, TY_I64, v, c, CC_E, 0, 0)
+}
+
+local and_opt(em: Emit, acc: int, p: int) -> (Emit, int) = if acc < 0 { (em, p) } else {
+    (b1, out) = irb_emit(em.b, IR_AND, TY_I64, acc, p, 0, 0, 0);
+    (Emit(b: b1, exts: em.exts), out)
+};
+
+local open_is_guard(em: Emit, gpred: int) -> (Emit, int) {
+    (b1, br_i) = irb_emit_br_placeholder(em.b, gpred, em.b.block_start.len);
+    (b2, _) = irb_open_block(b1);
+    (Emit(b: b2, exts: em.exts), br_i)
+}
+
+local close_is_guard(em: Emit, br_i: int, in_pred: int) -> (Emit, int) {
+    (b1, j_t) = irb_emit_jmp_placeholder(em.b);
+    (b2, _) = irb_open_block(irb_patch_br_else(b1, br_i, b1.block_start.len));
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, j_f) = irb_emit_jmp_placeholder(b3);
+    (b5, jblk) = irb_open_block(b4);
+    (b6, pv) = irb_block_param(b5);
+    b7 = irb_patch_jmp_phi(irb_patch_jmp_phi(b6, j_t, jblk, [pv], [in_pred]), j_f, jblk, [pv], [z0]);
+    (Emit(b: b7, exts: em.exts), pv)
+}
+
+local emit_lit_scalar_test(ro: LowerRo, em: Emit, rd: RodataPool, val: LowerVal, want: int, ty_s: S1Type) -> (
+    Emit,
+    RodataPool,
+    int,
+) = match val {
+    #val(v, vt) -> if vt is #any || ty_s is #bool && vt is #bool || ty_s is #int && vt is #int {
+        (b1, eq) = emit_eq_i64(em.b, v, want);
+        (Emit(b: b1, exts: em.exts), rd, eq)
+    } else { emit_const01(em, rd, 0) },
+    #tagged(tv, pv, bty) -> {
+        et = if s1_union_multi_non_atom(ro.mod_env.aliases, bty) then s1_non_atom_tag_id_env(
+            ro.mod_env.aliases,
+            ty_s,
+        ) else 0;
+        (b1, t0) = emit_eq_i64(em.b, tv, et);
+        (b2, pe) = emit_eq_i64(b1, pv, want);
+        (b3, ok) = irb_emit(b2, IR_AND, TY_I64, t0, pe, 0, 0, 0);
+        (Emit(b: b3, exts: em.exts), rd, ok)
+    },
+    _ -> emit_const01(em, rd, 0),
+};
+
+local emit_lit_f64_test(ro: LowerRo, em: Emit, rd: RodataPool, val: LowerVal, raw: Str) -> (
+    Emit,
+    RodataPool,
+    int,
+)
+    | CompileErr = match parse_f64_lit_bits(raw) {
+    #badFloat -> err_check("malformed float literal in `is` type test"),
+    bits -> match val {
+        #val(v, #f64) -> {
+            (b1, c) = irb_const_f64(em.b, bits);
+            (b2, eq) = irb_emit(b1, IR_FCMP, TY_I64, v, c, CC_E, 0, 0);
+            (Emit(b: b2, exts: em.exts), rd, eq)
+        },
+        #tagged(tv, pv, bty) -> {
+            et = if s1_union_multi_non_atom(ro.mod_env.aliases, bty) then s1_non_atom_tag_id_env(
+                ro.mod_env.aliases,
+                #f64,
+            ) else 0;
+            (b1, t0) = emit_eq_i64(em.b, tv, et);
+            (em1, br_i) = open_is_guard(Emit(b: b1, exts: em.exts), t0);
+            (em2, ulv) = unbox_word_to_val(ro.mod_env, em1, pv, #f64);
+            fv = match ulv { #val(x, _) -> x, _ -> pv };
+            (b2, c) = irb_const_f64(em2.b, bits);
+            (b3, eq) = irb_emit(b2, IR_FCMP, TY_I64, fv, c, CC_E, 0, 0);
+            (em3, out) = close_is_guard(Emit(b: b3, exts: em2.exts), br_i, eq);
+            (em3, rd, out)
+        },
+        _ -> emit_const01(em, rd, 0),
+    },
+};
+
+local emit_lit_str_test(ro: LowerRo, em: Emit, rd: RodataPool, val: LowerVal, raw: Str) -> (
+    Emit,
+    RodataPool,
+    int,
+) {
+    (rd2, roff) = rodata_intern_str_lit(rd, raw);
+    (b1, lit_v) = irb_emit(em.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
+    em0 = Emit(b: b1, exts: em.exts);
+    match val {
+        (#val(sv, #str) | #val(sv, #any)) -> {
+            (em1, eq) = emit_rt_call(ro.mod_env.fns.len, em0, "s1_str_eq", [sv, lit_v]);
+            (em1, rd2, eq)
+        },
+        #tagged(tv, pv, bty) -> {
+            et = if s1_union_multi_non_atom(ro.mod_env.aliases, bty) then s1_non_atom_tag_id_env(
+                ro.mod_env.aliases,
+                #str,
+            ) else 0;
+            (b2, t0) = emit_eq_i64(em0.b, tv, et);
+            (em1, br_i) = open_is_guard(Emit(b: b2, exts: em0.exts), t0);
+            (em2, eq) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_str_eq", [pv, lit_v]);
+            (em3, out) = close_is_guard(em2, br_i, eq);
+            (em3, rd2, out)
+        },
+        _ -> emit_const01(em0, rd2, 0),
+    }
+}
+
+/// Emits a non-range atomic type test for resolved [S1Type] [want_ty] against [val] (`S244`/`S90`).
+emit_s1_type_member_test_pub(ro: LowerRo, b: IrBuilder, val: LowerVal, want_ty: S1Type) -> (
+    IrBuilder,
+    int,
+) = match val {
+    #tagged(tv, _, bty) -> {
+        wms = s1_union_members_env(ro.mod_env.aliases, want_ty);
+        bms = s1_union_members_env(ro.mod_env.aliases, bty);
+        mna = s1_union_multi_non_atom(ro.mod_env.aliases, bty);
+        wtags = loop k {
+            initial .ts: [int] = [];
+            while k < wms.len;
+            ts' = match wms[k] {
+                #atom(anm) -> ts.push(s1_bare_atom_tag_id(ro.mod_env.aliases, bty, anm)),
+                #atomVal(anm, _) -> ts.push(atom_tag_id(anm)),
+                wm -> if mna {
+                    loop j {
+                        initial .mts = ts;
+                        while j < bms.len;
+                        bm = bms[j];
+                        if !s1_type_is_tagged(bm) && s1_is_member_match(ro.mod_env, bm, wm) {
+                            tt = if bm is #any then wm else bm;
+                            mts' = mts.push(s1_non_atom_tag_id_env(ro.mod_env.aliases, tt));
+                        };
+                    }.mts
+                } else {
+                    has_na = loop j {
+                        initial .y = false;
+                        while j < bms.len && !y;
+                        y' = !s1_type_is_tagged(bms[j]) && s1_is_member_match(ro.mod_env, bms[j], wm);
+                    }.y;
+                    if has_na then ts.push(0) else ts
+                },
+            };
+        }.ts;
+        v4_emit_tag_set_test(ro, b, tv, bty, wtags)
+    },
+    _ -> irb_const_i64(b, if s1_is_member_match(ro.mod_env, val_type_of(val), want_ty) then 1 else 0),
+};
+
+local emit_simple_s1_is(ro: LowerRo, em: Emit, rd: RodataPool, val: LowerVal, tid: TypeId) -> (
+    Emit,
+    RodataPool,
+    int,
+)
+    | CompileErr = match lookup_alias_int_ranges(ro, tid) {
+    #none -> match resolve_s1_type(
+        ro.arena,
+        ro.it,
+        ro.mod_env.struct_canon,
+        ro.mod_env.aliases,
+        ro.mod_env.alias_canon,
+        tid,
+    ) {
+        #unknownType(u) -> err_check("unknown type `" ++ u ++ "` in `is` test"),
+        want_ty -> {
+            (b1, p) = emit_s1_type_member_test_pub(ro, em.b, val, want_ty);
+            (Emit(b: b1, exts: em.exts), rd, p)
+        },
+    },
+    pairs -> {
+        (e1, pk) = emit_alias_int_ranges_test(ro, em, val, pairs);
+        (e1, rd, pk)
+    },
+};
+
+local emit_atom_multi_args_is(
+    ro: LowerRo,
+    em1: Emit,
+    rd: RodataPool,
+    pv: int,
+    anm: Str,
+    pty: S1Type,
+    aa: TypeAtomApply,
+    depth: int,
+) -> (Emit, RodataPool, int) | CompileErr {
+    pe = s1_expand_alias(ro.mod_env.aliases, pty);
+    etys: [S1Type] = match pe { #tuple(ts) -> ts, _ -> [] };
+    if !(pe is #any) && etys.len != aa.args.len { emit_const01(em1, rd, 0) } else {
+        af = ro.mod_env.atom_fields;
+        fns: [Str] = if af.contains(anm) then af.get(anm) else [];
+        st = loop k {
+            initial .cur = em1;
+            initial .crd = rd;
+            initial .acc = -1;
+            initial .err: CompileErr | #none = #none;
+            while k < aa.args.len && err is #none;
+            atid = aa.args[k].ty;
+            if !(arena_ty(ro.arena, atid) is #infer) {
+                fidx = match aa.args[k].name {
+                    #none -> k,
+                    ns -> {
+                        sl = s1_find_field_pos(fns, interner_resolve_or_empty(ro.it, ns));
+                        if sl >= 0 then sl else k
+                    },
+                };
+                ft = if fidx >= 0 && fidx < etys.len then etys[fidx] else #any;
+                (bl, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv, fidx * RC_LAYOUT[#wordBytes], ft);
+                (eu, slv) = unbox_word_to_val(ro.mod_env, Emit(b: bl, exts: cur.exts), wk, ft);
+                match emit_deep_is_d(ro, eu, crd, slv, atid, depth - 1) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (e2, rd2, pk) -> {
+                        (e3, na) = and_opt(e2, acc, pk);
+                        (cur', crd', acc') = (e3, rd2, na);
+                    },
+                };
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> if st.acc >= 0 then (st.cur, st.crd, st.acc) else emit_const01(st.cur, st.crd, 1),
+        }
+    }
+}
+
+local emit_atom_apply_is(
+    ro: LowerRo,
+    em: Emit,
+    rd: RodataPool,
+    val: LowerVal,
+    aa: TypeAtomApply,
+    depth: int,
+) -> (Emit, RodataPool, int) | CompileErr {
+    anm = interner_resolve_or_empty(ro.it, aa.name);
+    match val {
+        #tagged(tv, pv, bty) -> if aa.args.len == 0 {
+            bt = s1_bare_atom_tag_id(ro.mod_env.aliases, bty, anm);
+            (b1, p) = v4_emit_tag_set_test(ro, em.b, tv, bty, [bt]);
+            (Emit(b: b1, exts: em.exts), rd, p)
+        } else {
+            match lookup_atom_pty_opt(ro, bty, anm) {
+                #none -> emit_const01(em, rd, 0),
+                pty -> {
+                    (b1, t_ok) = v4_emit_tag_set_test(ro, em.b, tv, bty, [atom_tag_id(anm)]);
+                    em0 = Emit(b: b1, exts: em.exts);
+                    all_inf = loop k {
+                        initial .ok = true;
+                        while k < aa.args.len && ok;
+                        ok' = arena_ty(ro.arena, aa.args[k].ty) is #infer;
+                    }.ok;
+                    if all_inf { (em0, rd, t_ok) } else {
+                        (em1, br_i) = open_is_guard(em0, t_ok);
+                        inner = if aa.args.len == 1 {
+                            (em2, sub_lv) = unbox_word_to_val(ro.mod_env, em1, pv, pty);
+                            emit_deep_is_d(ro, em2, rd, sub_lv, aa.args[0].ty, depth - 1)
+                        } else { emit_atom_multi_args_is(ro, em1, rd, pv, anm, pty, aa, depth) };
+                        match inner {
+                            #err(e) -> #err(e),
+                            (em_in, rd_in, p_in) -> {
+                                (em_f, out) = close_is_guard(em_in, br_i, p_in);
+                                (em_f, rd_in, out)
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        _ -> emit_const01(em, rd, 0),
+    }
+}
+
+local emit_comb_is(
+    ro: LowerRo,
+    em: Emit,
+    rd: RodataPool,
+    val: LowerVal,
+    ms: [TypeId],
+    is_and: bool,
+    d: int,
+) -> (Emit, RodataPool, int) | CompileErr {
+    st = loop k {
+        initial .cur = em;
+        initial .crd = rd;
+        initial .acc = -1;
+        initial .err: CompileErr | #none = #none;
+        while k < ms.len && err is #none;
+        match emit_deep_is_d(ro, cur, crd, val, gi(ms, k, -1), d - 1) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (e1, rd1, pk) -> {
+                (e2, na) = if acc < 0 { (e1, pk) } else {
+                    (bc, cv) = irb_emit(e1.b, if is_and then IR_AND else IR_OR, TY_I64, acc, pk, 0, 0, 0);
+                    (Emit(b: bc, exts: e1.exts), cv)
+                };
+                (cur', crd', acc') = (e2, rd1, na);
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> if st.acc >= 0 then (st.cur, st.crd, st.acc) else emit_const01(
+            st.cur,
+            st.crd,
+            if is_and then 1 else 0,
+        ),
+    }
+}
+
+/// Bounded-depth deep AST `is` test dispatcher handling literals, `#atomApply`, `#not`, `#and`, `#diff`,
+/// `#or`.
+local emit_deep_is_d(ro: LowerRo, em: Emit, rd: RodataPool, val: LowerVal, tid: TypeId, d: int) -> (
+    Emit,
+    RodataPool,
+    int,
+)
+    | CompileErr = if d <= 0 { err_check("nested `is` type test exceeded maximum depth") } else {
+    match arena_ty(ro.arena, tid) {
+        (#infer | #hole) -> emit_const01(em, rd, 1),
+        #litBool(flag) -> emit_lit_scalar_test(ro, em, rd, val, if flag then 1 else 0, #bool),
+        #litInt(li) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, li.text), li.neg) {
+            #badInt -> err_check("malformed integer literal in `is` type test"),
+            n -> emit_lit_scalar_test(ro, em, rd, val, n, #int),
+        },
+        #litFloat(lf) -> emit_lit_f64_test(
+            ro,
+            em,
+            rd,
+            val,
+            (if lf.neg then "-" else "") ++ interner_resolve_or_empty(ro.it, lf.text),
+        ),
+        #litRat(lr) -> emit_lit_f64_test(
+            ro,
+            em,
+            rd,
+            val,
+            (if lr.neg then "-" else "") ++ interner_resolve_or_empty(ro.it, lr.text),
+        ),
+        #litString(sym) -> emit_lit_str_test(ro, em, rd, val, interner_resolve_or_empty(ro.it, sym)),
+        #atomApply(aa) -> emit_atom_apply_is(ro, em, rd, val, aa, d),
+        #not(sub) -> match emit_deep_is_d(ro, em, rd, val, sub, d - 1) {
+            #err(e) -> #err(e),
+            (e1, rd1, p1) -> {
+                (b2, inv) = v4_invert_bool_pred(e1.b, p1);
+                (Emit(b: b2, exts: e1.exts), rd1, inv)
+            },
+        },
+        #diff(td) -> match emit_deep_is_d(ro, em, rd, val, td.base, d - 1) {
+            #err(e) -> #err(e),
+            (e1, rd1, p1) -> match emit_deep_is_d(ro, e1, rd1, val, td.without_ty, d - 1) {
+                #err(e) -> #err(e),
+                (e2, rd2, p2) -> {
+                    (b3, np2) = v4_invert_bool_pred(e2.b, p2);
+                    (b4, out) = irb_emit(b3, IR_AND, TY_I64, p1, np2, 0, 0, 0);
+                    (Emit(b: b4, exts: e2.exts), rd2, out)
+                },
+            },
+        },
+        #and(ms) -> emit_comb_is(ro, em, rd, val, ms, true, d),
+        #or(ms) -> emit_comb_is(ro, em, rd, val, ms, false, d),
+        _ -> emit_simple_s1_is(ro, em, rd, val, tid),
+    }
+};
+
+/// Public entry point called from `lower_is.zed` for deep AST `is` tests with rodata support.
+emit_deep_is_type_test(ro: LowerRo, em: Emit, rd: RodataPool, val: LowerVal, tid: TypeId) -> (
+    Emit,
+    RodataPool,
+    int,
+)
+    | CompileErr = emit_deep_is_d(ro, em, rd, val, tid, IS_MAX_DEPTH);
