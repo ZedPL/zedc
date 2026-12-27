@@ -81,6 +81,13 @@ Values crossing between generated native machine code (`zed-codegen`) and unmang
 3. **Inlined hot runtime fast paths (zero `extern "C"` boundary):** Because runtime collections (`FlatVec` indexing, Perceus `rc == 1` in-place reuse checks, slab allocator fast paths, `CancelGroup` inline short-circuits) compile as ordinary ZIR alongside user code, `zed-opt` and `zed-stage` inline hot runtime paths directly into user loops while preserving the 16-byte `Word` ABI at polymorphic and `@export("c")` boundaries.
 4. **Zero-tax EOP & middleware devirtualization:** Capability ports, `Schedule` retry policies, `WireGraph`/`Layer` middleware stacks, `TestClock`/`TestRandom` doubles, and `trace_enabled`/`log_level` flags are ordinary typed values. Specializing at `S0`/`I1` devirtualizes production middleware completely and compiles disabled tracing or debug logging to zero emitted instructions (not even a runtime branch).
 
+### 1.5 Zero-C-Shim Pure-Zed Runtime Cutover (`libzed_rt_pure.a`)
+
+**Normative:** Under the Zero-C-Shim pure-Zed runtime architecture (`--zero-c-shim` / `--rt-mode=pure-zed`; full ISA/linker specification in [5.4 Part 2 §7.9](./04-codegen-and-targets-part2.md#79-zero-c-shim-pure-zed-runtime-libzed_rt_purea-wave-0-__rt_-lowering--crt-free-entrypoints)), every runtime primitive formerly supplied by C shims (`444` symbols across `rt_shim.c`, `rt_shim_ecs_v091.h`, `mcp_tty_bridge.c`, and `main_shim.c`) is authored directly in pure Zed:
+
+- **Non-circular Tier-0 raw-pointer kernel (`zed/prelude/rt_kernel/`, `zed/prelude/rt_kernel_ext/`):** Implements slab allocation, Perceus RC headers, vectors/strings, Option A packed primitives, Hurwitz `[Complex]`/`[Quat]`/`[Oct]` buffers, word-granularity `@dense` arrays (`+1` zero guard word for non-pow2 `W`), and `@unboxed` flat structs strictly over raw word/byte offsets backed by Wave-0 `__rt_*` ISA intrinsics (zero circular `Map()`/`Set()`/`.push()`/`s1_*` dependencies).
+- **Standard pure-Zed `.a` archive & CRT-free startup (`libzed_rt_pure.a`):** `zed/selfhost/codegen/rt_archive/rt_archive_builder.zed` packages Tier-0, Tier-1 (`rt_dropin`/`rt_core`), `rt_os`, and CRT-free `_start` / `LC_MAIN` / `mainCRTStartup` units into a standard GNU/SVR4 archive guarded by `CShimDeletionCertificate` (`rt_delete_c_shim_gate.zed`), enforcing zero C-shim inputs and exact `live_objects() == 0` Perceus conservation.
+
 ---
 
 ## 2. Six Compiler-Chosen Execution Strategies

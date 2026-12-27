@@ -120,9 +120,9 @@ After `rc = submitRead(ring:, fd:, offset: 0, page:)`, the binding `page` ends i
 | `@borrowed xs: [f32]` / `[u17..u32]` / `[i17..i32]` | `(const float *ptr, size_t len)` / `(const uint32_t *ptr, size_t len)` / `(const int32_t *ptr, size_t len)` | 4 B / 4 B | Exact 4-byte packed buffer (`S1_ARR_AUX_PACKED_F32` for `[f32]`, `0` copies). |
 | `@borrowed xs: [f64]` / `[i64]` / `[u64]` / `[int]` | `(const double *ptr, size_t len)` / `(const int64_t *ptr, size_t len)` / `(const uint64_t *ptr, size_t len)` | 8 B / 8 B | Exact 8-byte flat `S1_ARR_AUX_FLAT` buffer (`0` copies). |
 | `@borrowed xs: [u65..u128]` / `[i65..i128]` / `[f128]` | `(const __uint128_t *ptr, size_t len)` / `(const __int128_t *ptr, size_t len)` / `(const _Float128 *ptr, size_t len)` | 16 B / 16 B | Exact 16-byte flat buffer (`0` copies, `elem_rc = 0`). |
-| `@borrowed xs: [complex(T)]` | `(const struct { T re, im; } *ptr, size_t len)` | `2 * sizeof(T)` / `alignof(T)` | Contiguous `2×` Hurwitz pairs (`8 B` for `f32`, `16 B` for `f64`; `0` copies). |
-| `@borrowed xs: [quat(T)]` | `(const struct { T w, i, j, k; } *ptr, size_t len)` | `4 * sizeof(T)` / `alignof(T)` | Contiguous `4×` Hurwitz quadruples (`16 B` for `f32`, `32 B` for `f64`; `0` copies). |
-| `@borrowed xs: [oct(T)]` | `(const struct { T e[8]; } *ptr, size_t len)` | `8 * sizeof(T)` / `alignof(T)` | Contiguous `8×` Hurwitz octuples (`32 B` for `f32`, **64 B** cache line for `f64`; `0` copies). |
+| `@borrowed xs: [complex(T)]` / `[Complex(T)]` | `(const struct { T re, im; } *ptr, size_t len)` | `2 * sizeof(T)` / `alignof(T)` | Contiguous `2×` Hurwitz pairs (`8 B` for `f32`, `16 B` for `f64`; `0` copies). |
+| `@borrowed xs: [quat(T)]` / `[Quat(T)]` | `(const struct { T w, i, j, k; } *ptr, size_t len)` | `4 * sizeof(T)` / `alignof(T)` | Contiguous `4×` Hurwitz quadruples (`16 B` for `f32`, `32 B` for `f64`; `0` copies). |
+| `@borrowed xs: [oct(T)]` / `[Oct(T)]` | `(const struct { T e[8]; } *ptr, size_t len)` | `8 * sizeof(T)` / `alignof(T)` | Contiguous `8×` Hurwitz octuples (`32 B` for `f32`, **64 B** cache line for `f64`; `0` copies). |
 | `@borrowed xs: [T]` (`@unboxed T`) | `(const T *ptr, size_t len)` | `sizeof(T)` / `alignof(T)` | Direct pointer to inline `@unboxed` struct AoS buffer (`S1_ARR_AUX_UNBOXED`, `0` per-element RC). |
 | `@borrowed xs: @dense [T]` (`W`-bit) | `(const uint8_t *ptr, size_t byte_len)` | `W` bits (word-aligned backing, raw byte slice) | Word-rounded owned backing (`data_words` for pow2 `W \| word_bits`; `data_words + 1` zero guard word for non-pow2 `W <= word_bits`); FFI passes `byte_len == (xs::len * W + 7) >> 3` (private padding/guard word excluded, tail bits `0`); typed element-pointer borrows rejected (`E_DENSE_ELEM_PTR_BORROW`). |
 
@@ -140,25 +140,25 @@ Normative guarantees for `@borrowed` slice FFI:
 
 <i>// Read-only zero-copy `@borrowed` input slices (`const T *ptr, size_t len`):</i>
 <b><i>@foreign</i></b>("c", "c_crc32")
-crc32: (<b><i>@borrowed</i></b> data: <b>Bytes</b>) -&gt; <b>u32</b> <b>with</b> commutes(<b>#all</b>);
+crc32: (<b><i>@borrowed</i></b> data: <b>Bytes</b>) -&gt; <b>u32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <b><i>@foreign</i></b>("c", "c_f32_dot")
-f32Dot: (<b><i>@borrowed</i></b> a: [<b>f32</b>], <b><i>@borrowed</i></b> b: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+f32Dot: (<b><i>@borrowed</i></b> a: [<b>f32</b>], <b><i>@borrowed</i></b> b: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Contiguous 64 B cache-line Hurwitz `[oct(f64)]` slice (`const struct { double e[8]; } *, size_t`):</i>
 <b><i>@foreign</i></b>("c", "c_oct_norm_sum")
-octNormSum: (<b><i>@borrowed</i></b> xs: [oct(<b>f64</b>)]) -&gt; <b>f64</b> <b>with</b> commutes(<b>#all</b>);
+octNormSum: (<b><i>@borrowed</i></b> xs: [oct(<b>f64</b>)]) -&gt; <b>f64</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Opt-in `@dense [f4]` lowers strictly as raw bytes `(const uint8_t *, size_t byte_len)`:</i>
 <b><i>@foreign</i></b>("c", "c_unpack_fp4_dot")
-unpackFp4Dot: (<b><i>@borrowed</i></b> w: <b><i>@dense</i></b> [<b>f4</b>], n: <b>u64</b>, <b><i>@borrowed</i></b> x: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+unpackFp4Dot: (<b><i>@borrowed</i></b> w: <b><i>@dense</i></b> [<b>f4</b>], n: <b>u64</b>, <b><i>@borrowed</i></b> x: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Unique out-buffer pattern: `@borrowed` read-only inputs + fresh `rc == 1` output `[Vec3]`:</i>
 <b><i>@foreign</i></b>("c", "c_transform_vec3")
 transformVec3: (
     <b><i>@borrowed</i></b> pts: [Vec3],
     <b><i>@borrowed</i></b> mat: [<b>f32</b>],
-) -&gt; [Vec3] <b>with</b> commutes(<b>#all</b>);</code></pre>
+) -&gt; [Vec3] <b>with</b> <b>commutes</b>(<b>#all</b>);</code></pre>
 
 > **Normative Contract vs. Incremental Front-End Lowering:** The C ABI slice pairs, unique out-buffer protocol, and `E_DENSE_ELEM_PTR_BORROW` rejection rule define the normative `@borrowed` FFI contract. Runtime slice-borrow primitives and word-granularity `@dense` ABI layouts (`zed/prelude/rt_core/abi_layout.zed`, `zed/prelude/rt_core/rt_packed_dense.zed`) implement the underlying buffer contracts; bootstrap front-end builds may reject `@borrowed`, `@dense`, Hurwitz (`[complex(T)]`/`[quat(T)]`/`[oct(T)]`), sub-byte `f4`, or sub-8-byte packed primitive parameter annotations in `@foreign` signatures until full front-end FFI lowering is enabled.
 

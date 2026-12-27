@@ -810,10 +810,19 @@ function verifyPostStage0SyncConstructs() {
   for (const bad of ["1.0f4", "1.0fp4", "1.0nf4"]) {
     assertNotScope(invalidFloatToks, bad, "constant.numeric.float.zed", `reject-invalid-float-${bad}`);
   }
-  const layoutAnnotToks = tokenize("@dense\nstruct S { x: int }\n@unboxed\nstruct U { y: int }").tokens;
+  const layoutAnnotToks = tokenize(
+    "@dense\nstruct S { x: int }\n@unboxed\nstruct Vec3 { x: f32, y: f32, z: f32 }\n" +
+    "type Alg = (Complex(f64), Quat(f32), Oct(f64), complex(f64), quat(f32), oct(f64));\n" +
+    "upd(cs: [[f64]], c: int, v: f64) { if c >= 0 { cs[c]*.push(v); } }"
+  ).tokens;
   assertAllNonWsScoped(layoutAnnotToks, "layout-annots");
   assertScope(layoutAnnotToks, "dense", "storage.modifier.annotation.dense.zed", "annot-dense-scope");
   assertScope(layoutAnnotToks, "unboxed", "storage.modifier.annotation.unboxed.zed", "annot-unboxed-scope");
+  for (const h of ["Complex", "Quat", "Oct", "complex", "quat", "oct"]) {
+    assertScope(layoutAnnotToks, h, "support.type.algebra.hurwitz.zed", `hurwitz-${h}`);
+  }
+  assertScope(layoutAnnotToks, "*.", "keyword.operator.accessor.zed", "auto-swapout-op");
+  assertScope(layoutAnnotToks, "push", "entity.name.function.method.zed", "auto-swapout-method");
 }
 
 verifyManifestAndBranding();
