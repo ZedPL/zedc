@@ -1,10 +1,11 @@
-//! Windows ARM64 SEH `.pdata` (packed 1-word and full) and `.xdata` unwind-code synthesis helpers for
-//! `zed/backend/abi/seh_cfi.zed`.
+//! Windows ARM64 SEH `.pdata` (packed 1-word and full), `.xdata` unwind-code synthesis, and prologue-vs-SEH
+//! decoder/verifier for `zed/backend/abi/seh_cfi.zed`.
 //!
 //! Pure module (`PortCaps = []`).
 
-import abi.consts.{A64_ARCH, ABI_GEOM, CODEC};
-import util.{gi, push_u32_le};
+import abi.consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, CODEC};
+import inst_arm64.{ARM_OP, ArmInst, arm64_decode_word};
+import util.{gi, push_u32_le, read_u32_le};
 
 // --- 1. Windows ARM64 SEH Unwind Opcode & Bitfield Constants ---
 
@@ -43,12 +44,32 @@ ARM64_SEH = {
     #pdataShRegi -> 16,
     #pdataShCr -> 21,
     #pdataShFrame -> 23,
+    #pdataRegfMask -> 7,
+    #pdataRegiMask -> 15,
+    #pdataCrMask -> 3,
     #xdataWordsMask -> 0x3FFFF,
     #xdataShE -> 21,
     #xdataEBit -> 0x0020_0000,
+    #xdataShEp -> 22,
+    #xdataEpMask -> 31,
     #xdataShCw -> 27,
+    #xdataCwMask -> 31,
     #xdataCwMul -> 0x0800_0000,
     #xdataRvaMask -> 0xFFFF_FFFC,
+};
+
+local UW_KIND = {
+    #end -> 0,
+    #alloc -> 1,
+    #saveFplr -> 2,
+    #saveFplrX -> 3,
+    #saveRegp -> 4,
+    #saveReg -> 5,
+    #saveFregp -> 6,
+    #saveFreg -> 7,
+    #setFp -> 8,
+    #addFp -> 9,
+    #nop -> 10,
 };
 
 /// Appends ARM64 `.xdata` unwind allocation opcode (`alloc_s`, `alloc_m`, or `alloc_l`) for [frame_bytes].
@@ -68,19 +89,20 @@ local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
     }
 }
 
-/// Builds full ARM64 `.xdata` unwind codes in reverse prologue order with outgoing stack area [out_base].
-local build_arm64_xdata_codes(
-    frame_bytes: int,
-    out_base: int,
-    saved_gpr_cnt: int,
-    saved_fp_cnt: int,
-    has_chkstk: bool,
-) -> [int] {
-    out_z = out_base div ABI_GEOM[#wordBytes];
+/// Appends 1–2 unwind allocation opcodes mirroring `push_arm_sp_adj` (`hi * 4096` and `lo` chunks).
+local push_arm64_sp_unwind(codes: [int], bytes: int, reverse: bool) -> [int] {
+    hi = bytes div ABI_GEOM[#winPageBytes] * ABI_GEOM[#winPageBytes];
+    lo = bitAnd(bytes, ABI_GEOM[#winPageBytes] - 1);
+    if reverse { push_arm64_alloc_unwind(push_arm64_alloc_unwind(codes, lo), hi) } else {
+        push_arm64_alloc_unwind(push_arm64_alloc_unwind(codes, hi), lo)
+    }
+}
+
+/// Appends saved FP and saved GPR unwind opcodes in reverse prologue / forward epilogue order.
+local build_arm64_save_codes(gpr_z0: int, saved_gpr_cnt: int, saved_fp_cnt: int) -> [int] {
     gpr_steps = (saved_gpr_cnt + 1) div 2;
     fp_steps = (saved_fp_cnt + 1) div 2;
-    fp_z0 = out_z + 2 + gpr_steps * 2;
-    // Emit unwind codes in reverse prologue order: saved FP pairs -> saved GPR pairs -> FP setup -> alloc.
+    fp_z0 = gpr_z0 + gpr_steps * 2;
     c_fp = loop i {
         initial .b: [int] = [];
         while i < fp_steps;
@@ -92,34 +114,158 @@ local build_arm64_xdata_codes(
             .push(bitOr(opc, bitAnd(xr div A64_ARCH[#insnBytes], 1)))
             .push(bitOr(shl(bitAnd(xr, ARM64_UW[#reg2bitMask]), ARM64_UW[#regLoSh]), z));
     }.b;
-    c_gpr = loop i {
+    loop i {
         initial .b = c_fp;
         while i < gpr_steps;
         k = gpr_steps - 1 - i;
         xr = k * 2;
-        z = bitAnd(out_z + k * 2 + 2, ARM64_UW[#off6Mask]);
+        z = bitAnd(gpr_z0 + k * 2, ARM64_UW[#off6Mask]);
         opc = if xr + 1 < saved_gpr_cnt then ARM64_UW[#saveRegp] else ARM64_UW[#saveReg];
         b' = b
             .push(bitOr(opc, bitAnd(xr div A64_ARCH[#insnBytes], ARM64_UW[#reg2bitMask])))
             .push(bitOr(shl(bitAnd(xr, ARM64_UW[#reg2bitMask]), ARM64_UW[#regLoSh]), z));
-    }.b;
-    c_setfp = if out_z == 0 { c_gpr.push(ARM64_UW[#setFp]) } else {
-        c_gpr.push(ARM64_UW[#addFp]).push(bitAnd(out_z, CODEC[#byteMask]))
-    };
-    c_alloc = if has_chkstk || out_z > 0 || frame_bytes > A64_ARCH[#stpMaxOff] {
-        push_arm64_alloc_unwind(
-            c_setfp.push(bitOr(ARM64_UW[#saveFplr], bitAnd(out_z, ARM64_UW[#off6Mask]))),
+    }.b
+}
+
+/// Builds combined prologue + epilogue ARM64 `.xdata` unwind codes, returning `(codes, epilog_start_idx)`.
+local build_arm64_xdata_codes_ex(
+    frame_bytes: int,
+    out_base: int,
+    saved_gpr_cnt: int,
+    saved_fp_cnt: int,
+    has_chkstk: bool,
+    cryptosafe: bool,
+) -> ([int], int) {
+    out_z = out_base div ABI_GEOM[#wordBytes];
+    chk_full = has_chkstk && frame_bytes >= ABI_GEOM[#stackAlignBytes];
+    gpr_z0 = if chk_full then out_z else out_z + 2;
+    saves = build_arm64_save_codes(gpr_z0, saved_gpr_cnt, saved_fp_cnt);
+    p0 = if cryptosafe then saves.push(ARM64_UW[#nop]) else saves;
+    pro = if chk_full {
+        rem = frame_bytes - ABI_GEOM[#stackAlignBytes];
+        has_movk = rem div ABI_GEOM[#stackAlignBytes] div CODEC[#u16Div] > 0;
+        p1 = push_arm64_alloc_unwind(p0, rem).push(ARM64_UW[#nop]);
+        p2 = if has_movk then p1.push(ARM64_UW[#nop]) else p1;
+        p2
+            .push(ARM64_UW[#nop])
+            .push(ARM64_UW[#setFp])
+            .push(bitOr(ARM64_UW[#saveFplrX], 1))
+            .push(ARM64_UW[#end])
+    } else if has_chkstk || out_z > 0 || frame_bytes > A64_ARCH[#stpMaxOff] {
+        p1 = if out_z == 0 { p0.push(ARM64_UW[#setFp]) } else {
+            p0.push(ARM64_UW[#addFp]).push(bitAnd(out_z, CODEC[#byteMask]))
+        };
+        push_arm64_sp_unwind(
+            p1.push(bitOr(ARM64_UW[#saveFplr], bitAnd(out_z, ARM64_UW[#off6Mask]))),
             frame_bytes,
-        )
+            true,
+        ).push(ARM64_UW[#end])
     } else if frame_bytes >= ABI_GEOM[#stackAlignBytes] {
-        c_setfp.push(
+        p0
+            .push(ARM64_UW[#setFp])
+            .push(
+                bitOr(
+                    ARM64_UW[#saveFplrX],
+                    bitAnd(frame_bytes div ABI_GEOM[#wordBytes] - 1, ARM64_UW[#off6Mask]),
+                ),
+            )
+            .push(ARM64_UW[#end])
+    } else { p0.push(ARM64_UW[#setFp]).push(ARM64_UW[#end]) };
+    e0 = if cryptosafe then saves.push(ARM64_UW[#nop]).push(ARM64_UW[#nop]) else saves;
+    epi = if chk_full {
+        rem = frame_bytes - ABI_GEOM[#stackAlignBytes];
+        push_arm64_sp_unwind(e0, rem, false).push(bitOr(ARM64_UW[#saveFplrX], 1)).push(ARM64_UW[#end])
+    } else if has_chkstk || out_z > 0 || frame_bytes > A64_ARCH[#stpMaxOff] {
+        push_arm64_sp_unwind(
+            e0.push(bitOr(ARM64_UW[#saveFplr], bitAnd(out_z, ARM64_UW[#off6Mask]))),
+            frame_bytes,
+            false,
+        ).push(ARM64_UW[#end])
+    } else if frame_bytes >= ABI_GEOM[#stackAlignBytes] {
+        e0
+            .push(
+                bitOr(
+                    ARM64_UW[#saveFplrX],
+                    bitAnd(frame_bytes div ABI_GEOM[#wordBytes] - 1, ARM64_UW[#off6Mask]),
+                ),
+            )
+            .push(ARM64_UW[#end])
+    } else { e0.push(ARM64_UW[#end]) };
+    all = loop i {
+        initial .b = pro;
+        while i < epi.len;
+        b*.push(gi(epi, i, ARM64_UW[#nop]));
+    }.b;
+    (all, pro.len)
+}
+
+/// Emits raw Windows ARM64 SEH `(is_packed, prolog_bytes, unwind_code_count, pdata, xdata)` with cryptosafe.
+///
+/// Packed 1-word `.pdata` is emitted ONLY when no callee GPR/FP register besides `(x29, x30)` is saved,
+/// `cryptosafe` is off, `out_base == 0`, `!has_chkstk`, and `16 <= frame_bytes <= 504`.
+build_win_arm64_seh_raw_ex(
+    begin_rva: int,
+    code_bytes: int,
+    xdata_rva: int,
+    frame_bytes: int,
+    out_base: int,
+    saved_gpr_cnt: int,
+    saved_fp_cnt: int,
+    has_chkstk: bool,
+    cryptosafe: bool,
+) -> (bool, int, int, [int], [int]) {
+    words = code_bytes div A64_ARCH[#insnBytes];
+    f_units = frame_bytes div ABI_GEOM[#stackAlignBytes];
+    sz_ok = code_bytes >= 0
+        && frame_bytes >= ABI_GEOM[#stackAlignBytes]
+        && words <= ARM64_SEH[#pdataMaxWords]
+        && f_units <= ARM64_SEH[#pdataMaxFrameUnits]
+        && frame_bytes <= A64_ARCH[#stpMaxOff];
+    can_pack = !has_chkstk
+        && !cryptosafe
+        && out_base == 0
+        && saved_gpr_cnt == 0
+        && saved_fp_cnt == 0
+        && sz_ok;
+    if can_pack {
+        packed = bitOr(
+            1,
             bitOr(
-                ARM64_UW[#saveFplrX],
-                bitAnd(frame_bytes div ABI_GEOM[#wordBytes] - 1, ARM64_UW[#off6Mask]),
+                shl(words, ARM64_SEH[#pdataShWords]),
+                bitOr(ARM64_SEH[#pdataCrChainedShifted], shl(f_units, ARM64_SEH[#pdataShFrame])),
             ),
-        )
-    } else { c_setfp };
-    c_alloc.push(ARM64_UW[#end])
+        );
+        pdata = push_u32_le(push_u32_le([], begin_rva), packed);
+        (true, 2, 1, pdata, [])
+    } else {
+        (c_all, ep_idx) = build_arm64_xdata_codes_ex(
+            frame_bytes,
+            out_base,
+            saved_gpr_cnt,
+            saved_fp_cnt,
+            has_chkstk,
+            cryptosafe,
+        );
+        pad_len = (c_all.len + A64_ARCH[#insnBytes] - 1) div A64_ARCH[#insnBytes] * A64_ARCH[#insnBytes];
+        padded = loop {
+            initial .b = c_all;
+            while b.len < pad_len;
+            b*.push(ARM64_UW[#nop]);
+        }.b;
+        code_words = pad_len div A64_ARCH[#insnBytes];
+        ep_f = shl(bitAnd(ep_idx, ARM64_SEH[#xdataEpMask]), ARM64_SEH[#xdataShEp]);
+        hdr_word = bitOr(
+            bitAnd(words, ARM64_SEH[#xdataWordsMask]),
+            bitOr(ARM64_SEH[#xdataEBit], bitOr(ep_f, code_words * ARM64_SEH[#xdataCwMul])),
+        );
+        xdata = loop i {
+            initial .b = push_u32_le([], hdr_word);
+            while i < padded.len;
+            b*.push(gi(padded, i, ARM64_UW[#nop]));
+        }.b;
+        pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, ARM64_SEH[#xdataRvaMask]));
+        (false, ep_idx, c_all.len, pdata, xdata)
+    }
 }
 
 /// Emits raw Windows ARM64 SEH `(is_packed, prolog_bytes, unwind_code_count, pdata, xdata)`.
@@ -132,57 +278,210 @@ build_win_arm64_seh_raw(
     saved_gpr_cnt: int,
     saved_fp_cnt: int,
     has_chkstk: bool,
-) -> (bool, int, int, [int], [int]) {
-    words = code_bytes div A64_ARCH[#insnBytes];
-    f_units = frame_bytes div ABI_GEOM[#stackAlignBytes];
-    sz_ok = code_bytes >= 0
-        && frame_bytes >= 0
-        && words <= ARM64_SEH[#pdataMaxWords]
-        && f_units <= ARM64_SEH[#pdataMaxFrameUnits]
-        && frame_bytes <= A64_ARCH[#stpMaxOff];
-    reg_ok = saved_gpr_cnt >= 0
-        && saved_gpr_cnt <= ARM64_SEH[#pdataMaxGprs]
-        && saved_fp_cnt >= 0
-        && saved_fp_cnt != 1
-        && saved_fp_cnt <= ARM64_SEH[#pdataMaxFps];
-    can_pack = !has_chkstk && out_base == 0 && sz_ok && reg_ok;
-    if can_pack {
-        reg_f = if saved_fp_cnt == 0 then 0 else saved_fp_cnt - 1;
-        // Pack 1-word Windows ARM64 .pdata: [flag=1 | words | regF | regI | CR=chained | frameUnits].
-        packed = bitOr(
-            1,
-            bitOr(
-                shl(words, ARM64_SEH[#pdataShWords]),
-                bitOr(
-                    shl(reg_f, ARM64_SEH[#pdataShRegf]),
-                    bitOr(
-                        shl(saved_gpr_cnt, ARM64_SEH[#pdataShRegi]),
-                        bitOr(ARM64_SEH[#pdataCrChainedShifted], shl(f_units, ARM64_SEH[#pdataShFrame])),
-                    ),
-                ),
-            ),
-        );
-        pdata = push_u32_le(push_u32_le([], begin_rva), packed);
-        (true, 2 + (saved_gpr_cnt + 1) div 2 + (saved_fp_cnt + 1) div 2, 1, pdata, [])
+) -> (bool, int, int, [int], [int]) = build_win_arm64_seh_raw_ex(
+    begin_rva,
+    code_bytes,
+    xdata_rva,
+    frame_bytes,
+    out_base,
+    saved_gpr_cnt,
+    saved_fp_cnt,
+    has_chkstk,
+    false,
+);
+
+// --- 2. Windows ARM64 SEH Decoder & Prologue-vs-SEH Verifier ---
+
+/// Decodes one Windows ARM64 `.xdata` unwind opcode at [pos], returning `(kind, reg, imm, next_pos, ok)`.
+local decode_arm64_uw_op(xd: [int], pos: int) -> (int, int, int, int, bool) {
+    if pos < 4 || pos >= xd.len { (0, 0, 0, pos, false) } else {
+        b0 = gi(xd, pos, -1);
+        b1 = gi(xd, pos + 1, -1);
+        if b0 < 0x20 { (UW_KIND[#alloc], 0, b0 * 16, pos + 1, true) } else if b0 >= 0x40 && b0 < 0x80 {
+            (UW_KIND[#saveFplr], 0, bitAnd(b0, 63) * 8, pos + 1, true)
+        } else if b0 >= 0x80 && b0 < 0xC0 {
+            (UW_KIND[#saveFplrX], 0, (bitAnd(b0, 63) + 1) * 8, pos + 1, true)
+        } else if b0 >= 0xC0 && b0 < 0xC8 && pos + 1 < xd.len {
+            (UW_KIND[#alloc], 0, (bitAnd(b0, 7) * 256 + b1) * 16, pos + 2, true)
+        } else if b0 >= 0xC8 && b0 < 0xCC && pos + 1 < xd.len {
+            (UW_KIND[#saveRegp], 19 + bitAnd(b0, 3) * 4 + shr(b1, 6), bitAnd(b1, 63) * 8, pos + 2, true)
+        } else if b0 >= 0xD0 && b0 < 0xD4 && pos + 1 < xd.len {
+            (UW_KIND[#saveReg], 19 + bitAnd(b0, 3) * 4 + shr(b1, 6), bitAnd(b1, 63) * 8, pos + 2, true)
+        } else if b0 >= 0xD8 && b0 < 0xDA && pos + 1 < xd.len {
+            (UW_KIND[#saveFregp], 8 + bitAnd(b0, 1) * 4 + shr(b1, 6), bitAnd(b1, 63) * 8, pos + 2, true)
+        } else if b0 >= 0xDC && b0 < 0xDE && pos + 1 < xd.len {
+            (UW_KIND[#saveFreg], 8 + bitAnd(b0, 1) * 4 + shr(b1, 6), bitAnd(b1, 63) * 8, pos + 2, true)
+        } else if b0 == 0xE0 && pos + 3 < xd.len {
+            b2 = gi(xd, pos + 2, 0);
+            b3 = gi(xd, pos + 3, 0);
+            (UW_KIND[#alloc], 0, (b1 * 65536 + b2 * 256 + b3) * 16, pos + 4, true)
+        } else if b0 == 0xE1 { (UW_KIND[#setFp], 0, 0, pos + 1, true) } else if b0 == 0xE2
+            && pos + 1 < xd.len { (UW_KIND[#addFp], 0, b1 * 8, pos + 2, true) } else if b0 == 0xE3 {
+            (UW_KIND[#nop], 0, 0, pos + 1, true)
+        } else if b0 == 0xE4 { (UW_KIND[#end], 0, 0, pos + 1, true) } else { (0, 0, 0, pos, false) }
+    }
+}
+
+/// Validates that a `.xdata` unwind stream starting at [start_pos] decodes cleanly to an `end` (`0xE4`) byte.
+local xdata_stream_valid(xd: [int], start_pos: int) -> bool = loop t {
+    initial pos = start_pos;
+    initial .done = false;
+    initial .ok = start_pos >= 4 && start_pos < xd.len;
+    while !done && ok && t < xd.len;
+    (k, _, _, npos, dok) = decode_arm64_uw_op(xd, pos);
+    if !dok {
+        ok' = false;
+    } else if k == UW_KIND[#end] {
+        done' = true;
     } else {
-        c3 = build_arm64_xdata_codes(frame_bytes, out_base, saved_gpr_cnt, saved_fp_cnt, has_chkstk);
-        pad_len = (c3.len + A64_ARCH[#insnBytes] - 1) div A64_ARCH[#insnBytes] * A64_ARCH[#insnBytes];
-        padded = loop {
-            initial .b = c3;
-            while b.len < pad_len;
-            b*.push(ARM64_UW[#nop]);
-        }.b;
-        code_words = pad_len div A64_ARCH[#insnBytes];
-        hdr_word = bitOr(
-            bitAnd(words, ARM64_SEH[#xdataWordsMask]),
-            bitOr(ARM64_SEH[#xdataEBit], code_words * ARM64_SEH[#xdataCwMul]),
-        );
-        xdata = loop i {
-            initial .b = push_u32_le([], hdr_word);
-            while i < padded.len;
-            b*.push(gi(padded, i, ARM64_UW[#nop]));
-        }.b;
-        pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, ARM64_SEH[#xdataRvaMask]));
-        (false, c3.len, c3.len, pdata, xdata)
+        pos' = npos;
+    };
+}.done;
+
+/// Structurally validates Windows ARM64 SEH `.pdata` and `.xdata` records (rejects mismatched packed regs).
+verify_arm64_seh_struct(pdata: [int], xdata: [int], is_packed: bool, expected_code_bytes: int) -> bool {
+    if pdata.len != 8 { false } else {
+        w1 = read_u32_le(pdata, 4);
+        flag = bitAnd(w1, 3);
+        if is_packed {
+            fn_w = bitAnd(shr(w1, ARM64_SEH[#pdataShWords]), ARM64_SEH[#pdataMaxWords]);
+            reg_f = bitAnd(shr(w1, ARM64_SEH[#pdataShRegf]), ARM64_SEH[#pdataRegfMask]);
+            reg_i = bitAnd(shr(w1, ARM64_SEH[#pdataShRegi]), ARM64_SEH[#pdataRegiMask]);
+            cr = bitAnd(shr(w1, ARM64_SEH[#pdataShCr]), ARM64_SEH[#pdataCrMask]);
+            fu = bitAnd(shr(w1, ARM64_SEH[#pdataShFrame]), ARM64_SEH[#pdataMaxFrameUnits]);
+            flag == 1
+                && fn_w * A64_ARCH[#insnBytes] == expected_code_bytes
+                && xdata.len == 0
+                && reg_f == 0
+                && reg_i == 0
+                && cr == ARM64_SEH[#pdataCrChained]
+                && fu >= 1
+                && fu * ABI_GEOM[#stackAlignBytes] <= A64_ARCH[#stpMaxOff]
+        } else if flag != 0 || xdata.len < 8 || bitAnd(xdata.len, 3) != 0 { false } else {
+            xh = read_u32_le(xdata, 0);
+            fn_w = bitAnd(xh, ARM64_SEH[#xdataWordsMask]);
+            cw = bitAnd(shr(xh, ARM64_SEH[#xdataShCw]), ARM64_SEH[#xdataCwMask]);
+            ep_idx = bitAnd(shr(xh, ARM64_SEH[#xdataShEp]), ARM64_SEH[#xdataEpMask]);
+            e_bit = bitAnd(shr(xh, ARM64_SEH[#xdataShE]), 1);
+            hdr_ok = fn_w * A64_ARCH[#insnBytes] == expected_code_bytes && xdata.len == 4 + cw * 4;
+            hdr_ok && xdata_stream_valid(xdata, 4) && (e_bit == 0 || xdata_stream_valid(xdata, 4 + ep_idx))
+        }
+    }
+}
+
+/// Checks whether one decoded `.xdata` unwind op `(k, reg, imm)` matches AArch64 instruction [ins].
+local uw_matches_inst(k: int, reg: int, imm: int, ins: ArmInst) -> bool {
+    if k == UW_KIND[#alloc] {
+        ins.op == ARM_OP[#subImm]
+            && ins.rd == A64_GPR[#sp]
+            && ins.rn == A64_GPR[#sp]
+            && shl(ins.imm, ins.shift) == imm
+            || ins.op == ARM_OP[#subExtSp]
+                && ins.rd == A64_GPR[#sp]
+                && ins.rn == A64_GPR[#sp]
+                && ins.rm == A64_GPR[#x15]
+                && ins.shift == 4
+    } else if k == UW_KIND[#saveFplr] {
+        ins.op == ARM_OP[#stpOff]
+            && ins.rd == A64_GPR[#fp]
+            && ins.rn == A64_GPR[#sp]
+            && ins.ra == A64_GPR[#lr]
+            && ins.imm == imm
+    } else if k == UW_KIND[#saveFplrX] {
+        ins.op == ARM_OP[#stpPre]
+            && ins.rd == A64_GPR[#fp]
+            && ins.rn == A64_GPR[#sp]
+            && ins.ra == A64_GPR[#lr]
+            && ins.imm == -imm
+    } else if k == UW_KIND[#saveRegp] {
+        ins.op == ARM_OP[#stpOff]
+            && ins.rd == reg
+            && ins.ra == reg + 1
+            && ins.rn == A64_GPR[#sp]
+            && ins.imm == imm
+    } else if k == UW_KIND[#saveReg] {
+        ins.op == ARM_OP[#strOff] && ins.rd == reg && ins.rn == A64_GPR[#sp] && ins.imm == imm
+    } else if k == UW_KIND[#saveFregp] {
+        ins.op == ARM_OP[#stpDOff]
+            && ins.rd == reg
+            && ins.ra == reg + 1
+            && ins.rn == A64_GPR[#sp]
+            && ins.imm == imm
+    } else if k == UW_KIND[#saveFreg] {
+        ins.op == ARM_OP[#strDOff] && ins.rd == reg && ins.rn == A64_GPR[#sp] && ins.imm == imm
+    } else if k == UW_KIND[#setFp] {
+        ins.op == ARM_OP[#addImm] && ins.rd == A64_GPR[#fp] && ins.rn == A64_GPR[#sp] && ins.imm == 0
+    } else if k == UW_KIND[#addFp] {
+        ins.op == ARM_OP[#addImm] && ins.rd == A64_GPR[#fp] && ins.rn == A64_GPR[#sp] && ins.imm == imm
+    } else if k == UW_KIND[#nop] {
+        ins.op == ARM_OP[#movz] && ins.rd == A64_GPR[#x15]
+            || ins.op == ARM_OP[#movk] && ins.rd == A64_GPR[#x15]
+            || ins.op == ARM_OP[#bl]
+            || ins.op == ARM_OP[#msrDit]
+    } else { false }
+}
+
+/// Decodes Windows ARM64 SEH `.pdata`/`.xdata` and compares every unwind op 1-to-1 against [prologue_bytes].
+verify_arm64_seh_prologue(pdata: [int], xdata: [int], is_packed: bool, prologue_bytes: [int]) -> bool {
+    if prologue_bytes.len == 0 || bitAnd(prologue_bytes.len, 3) != 0 { false } else {
+        n_ins = prologue_bytes.len div A64_ARCH[#insnBytes];
+        dec = loop i {
+            initial .arr: [ArmInst] = [];
+            initial .ok = true;
+            while i < n_ins && ok;
+            match arm64_decode_word(read_u32_le(prologue_bytes, i * A64_ARCH[#insnBytes])) {
+                #decodeError -> {
+                    ok' = false;
+                },
+                ins -> {
+                    arr*.push(ins);
+                },
+            };
+        };
+        arr = dec.arr;
+        if !dec.ok { false } else if is_packed {
+            w1 = read_u32_le(pdata, 4);
+            fb = bitAnd(shr(w1, ARM64_SEH[#pdataShFrame]), ARM64_SEH[#pdataMaxFrameUnits])
+                * ABI_GEOM[#stackAlignBytes];
+            if arr.len != 2 { false } else {
+                uw_matches_inst(UW_KIND[#saveFplrX], 0, fb, arr[0])
+                    && uw_matches_inst(UW_KIND[#setFp], 0, 0, arr[1])
+            }
+        } else {
+            st = loop t {
+                initial pos = 4;
+                initial idx = arr.len - 1;
+                initial want_x15 = 0;
+                initial got_x15 = 0;
+                initial .done = false;
+                initial .ok = true;
+                while !done && ok && t < xdata.len;
+                (k, reg, imm, npos, dok) = decode_arm64_uw_op(xdata, pos);
+                if !dok {
+                    ok' = false;
+                } else if k == UW_KIND[#end] {
+                    done' = true;
+                    ok' = idx == -1 && (want_x15 == 0 || got_x15 == want_x15);
+                } else if idx < 0 || idx >= arr.len {
+                    ok' = false;
+                } else {
+                    ins = arr[idx];
+                    if !uw_matches_inst(k, reg, imm, ins) {
+                        ok' = false;
+                    } else {
+                        if k == UW_KIND[#alloc] && ins.op == ARM_OP[#subExtSp] {
+                            want_x15' = imm div ABI_GEOM[#stackAlignBytes];
+                        } else if ins.op == ARM_OP[#movz] && ins.rd == A64_GPR[#x15] {
+                            got_x15' = bitOr(got_x15, ins.imm);
+                        } else if ins.op == ARM_OP[#movk] && ins.rd == A64_GPR[#x15] {
+                            got_x15' = bitOr(got_x15, shl(ins.imm, ins.shift));
+                        };
+                        pos' = npos;
+                        idx' = idx - 1;
+                    };
+                };
+            };
+            st.done && st.ok
+        }
     }
 }
