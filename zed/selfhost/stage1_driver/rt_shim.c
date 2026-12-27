@@ -257,11 +257,15 @@ typedef struct S1Word { int64_t tag; int64_t val; } S1Word;
 #define S1_ARR_META_SHARED_COW ((uint64_t)S1_ARR_AUX_SHARED_COW << 3)
 #define S1_ARR_AUX_FLAT       0x800u  /* aux bit 11 (meta bit 14 = 16384): contiguous flat buffer */
 #define S1_ARR_META_FLAT      ((uint64_t)S1_ARR_AUX_FLAT << 3)
-#define S1_ARR_FLATTEN_MAX_LEN 524288LL
-#define S1_ARR_FLATTEN_READ_W  1ULL
-#define S1_ARR_FLATTEN_WRITE_W 2ULL
+#define S1_ARR_FLATTEN_MAX_LEN  524288LL
+#define S1_ARR_FLATTEN_READ_W   1ULL
+#define S1_ARR_FLATTEN_WRITE_W  2ULL
+#define S1_ARR_COW_STRIKE_SHIFT 32u     /* 4-bit strike counter in meta[35:32] when SHARED_COW is set */
+#define S1_ARR_COW_PROB_MASK    0xFFFFULL /* 16-bit probation countdown in meta[31:16] */
+#define S1_ARR_COW_HYST_MAX_LEN 8192LL  /* flat scalar arrays in (512..8192] use delayed wtrie hysteresis */
+#define S1_ARR_COW_HYST_STRIKES 3u      /* promote to wtrie on 4th consecutive COW; 1..3 transient COWs stay flat */
 #ifndef S1_WLEAF_BITS
-#define S1_WLEAF_BITS         9u      /* 512 scalar int64s per wide leaf (4096 bytes = 1 OS page) */
+#define S1_WLEAF_BITS           7u      /* 128 scalar int64s per wide leaf (1024 bytes = 16 cache lines) */
 #endif
 #define S1_WLEAF_N            (1u << S1_WLEAF_BITS)
 #define S1_WLEAF_MASK         (S1_WLEAF_N - 1u)
@@ -358,21 +362,8 @@ S1_INLINE int64_t *s1_copy_i64_fast_end(
     const int64_t *src,
     size_t nwords
 ) {
-#if S1_X86_64_GNU_ASM
-    int64_t *d = dst;
-    const int64_t *s = src;
-    size_t c = nwords;
-    __asm__ __volatile__(
-        "rep movsq"
-        : "+D"(d), "+S"(s), "+c"(c)
-        :
-        : "memory"
-    );
-    return d;
-#else
     if (nwords > 0u) memcpy(dst, src, nwords * sizeof(int64_t));
     return dst + nwords;
-#endif
 }
 S1_INLINE void s1_copy_i64_fast(
     int64_t *dst,
@@ -3880,7 +3871,7 @@ static S1Arr *s1_arr_flat_to_trie(const S1Arr *a, uint32_t elem_rc) {
     return s1_arr_alloc_tree(len, shift, root, tail, elem_rc);
 }
 
-/* --- 3b. Non-Sticky SHARED_COW Decay & Amortized `rc == 1` `trie -> flat` Re-Flattening --- */
+/* --- 3b. Non-Sticky SHARED_COW Decay, Delayed wtrie Hysteresis, & Amortized Re-Flattening --- */
 S1_INLINE uint64_t s1_arr_cow_probation(int64_t len) {
     uint64_t p = (uint64_t)len >> 5;
     if (p < 16u) return 16u;
@@ -3888,10 +3879,42 @@ S1_INLINE uint64_t s1_arr_cow_probation(int64_t len) {
     return p;
 }
 
+S1_INLINE uint64_t s1_arr_cow_strikes(uint64_t meta) {
+    return (meta & S1_ARR_META_SHARED_COW) != 0u
+        ? ((meta >> S1_ARR_COW_STRIKE_SHIFT) & 0xFULL)
+        : 0u;
+}
+
+S1_INLINE int s1_arr_cow_should_promote(int64_t len, uint64_t meta, uint32_t elem_rc) {
+    if (len <= 512) return 0;
+    if ((meta & S1_ARR_META_SHARED_COW) == 0u) return 0;
+    uint64_t strikes = s1_arr_cow_strikes(meta);
+    uint64_t limit = (elem_rc == 0u && g_s1_bigint_active == 0 && len <= S1_ARR_COW_HYST_MAX_LEN)
+        ? (uint64_t)S1_ARR_COW_HYST_STRIKES
+        : 1ULL;
+    return strikes >= limit;
+}
+
+S1_INLINE void s1_arr_cow_record_strike(
+    S1RcHdr *src_h,
+    S1RcHdr *dst_h,
+    int64_t dst_len,
+    uint64_t prev_strikes
+) {
+    uint64_t next_s = prev_strikes < 15u ? (prev_strikes + 1u) : 15u;
+    uint64_t prob = s1_arr_cow_probation(dst_len) & S1_ARR_COW_PROB_MASK;
+    uint64_t hi = (prob << 16) | (next_s << S1_ARR_COW_STRIKE_SHIFT);
+    dst_h->meta = (dst_h->meta & 0xFFFFULL) | S1_ARR_META_SHARED_COW | hi;
+    if (src_h->rc != S1_RC_IMMORTAL) {
+        src_h->meta = (src_h->meta & 0xFFFFULL) | S1_ARR_META_SHARED_COW | hi;
+    }
+}
+
 S1_INLINE void s1_arr_decay_shared_cow(S1RcHdr *h) {
     uint64_t meta = h->meta;
     if (__builtin_expect((meta & S1_ARR_META_SHARED_COW) != 0u, 0)) {
-        if (meta >= (2ULL << 16)) {
+        uint64_t prob = (meta >> 16) & S1_ARR_COW_PROB_MASK;
+        if (prob > 1u) {
             h->meta = meta - (1ULL << 16);
         } else {
             h->meta = meta & ~(S1_ARR_META_SHARED_COW | ~0xFFFFULL);
@@ -4532,8 +4555,7 @@ static S1_NOINLINE int64_t s1_arr_push_rc_slow(int64_t a_ptr, int64_t val, int64
         }
     }
     if (__builtin_expect((meta & S1_ARR_META_FLAT) != 0u, 1)) {
-        uint32_t aux = s1_hdr_aux(h);
-        if (len > 512 && (aux & S1_ARR_AUX_SHARED_COW) != 0u) {
+        if (s1_arr_cow_should_promote(len, meta, elem_rc)) {
             S1Arr *tr = s1_arr_flat_to_trie(a, elem_rc);
             s1_rc_drop(a_ptr);
             a_ptr = (int64_t)(uintptr_t)tr;
@@ -4542,11 +4564,9 @@ static S1_NOINLINE int64_t s1_arr_push_rc_slow(int64_t a_ptr, int64_t val, int64
         } else {
             int64_t new_cap = s1_arr_next_cap(len + 1);
             uint32_t extra = (len > 512) ? S1_ARR_AUX_SHARED_COW : 0u;
-            if (len > 512 && h->rc != S1_RC_IMMORTAL) {
-                h->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
-            }
+            uint64_t prev_s = s1_arr_cow_strikes(meta);
             S1Arr *na = s1_arr_alloc_flat(len + 1, new_cap, elem_rc, extra);
-            if (extra != 0u) s1_hdr(na)->meta |= (s1_arr_cow_probation(len + 1) << 16);
+            if (extra != 0u) s1_arr_cow_record_strike(h, s1_hdr(na), len + 1, prev_s);
             s1_copy_i64_fast(na->u.f.data, a->u.f.data, (size_t)len);
             if (__builtin_expect(elem_rc != 0u, 0)) {
                 for (int64_t i = 0; i < len; ++i) s1_rc_dup(na->u.f.data[i]);
@@ -5291,8 +5311,7 @@ static S1_NOINLINE S1Word s1_arr_set_checked_rc_slow(
             return w;
         }
         int64_t len = a->len;
-        uint32_t aux = s1_hdr_aux(s1_chdr(a));
-        if (len > 512 && (aux & S1_ARR_AUX_SHARED_COW) != 0u) {
+        if (s1_arr_cow_should_promote(len, meta, elem_rc)) {
             S1Arr *tr = s1_arr_flat_to_trie(a, elem_rc);
             s1_rc_drop(a_ptr);
             a_ptr = (int64_t)(uintptr_t)tr;
@@ -5301,12 +5320,10 @@ static S1_NOINLINE S1Word s1_arr_set_checked_rc_slow(
         } else {
             int64_t cap = a->u.f.cap >= len ? a->u.f.cap : s1_arr_next_cap(len);
             uint32_t extra = (len > 512) ? S1_ARR_AUX_SHARED_COW : 0u;
+            uint64_t prev_s = s1_arr_cow_strikes(meta);
             S1RcHdr *ah = s1_hdr(a);
-            if (len > 512 && ah->rc != S1_RC_IMMORTAL) {
-                ah->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
-            }
             S1Arr *na = s1_arr_alloc_flat(len, cap, elem_rc, extra);
-            if (extra != 0u) s1_hdr(na)->meta |= (s1_arr_cow_probation(len) << 16);
+            if (extra != 0u) s1_arr_cow_record_strike(ah, s1_hdr(na), len, prev_s);
             s1_copy_i64_fast(na->u.f.data, a->u.f.data, (size_t)len);
             if (__builtin_expect(elem_rc != 0u, 0)) {
                 for (int64_t i = 0; i < len; ++i) {
@@ -5509,14 +5526,7 @@ S1_INLINE int64_t *s1_wleaf_alloc_nostrict(uint64_t leaf_meta) {
 }
 
 S1_INLINE void s1_wleaf_copy_fast(int64_t *dst, const int64_t *src) {
-#if S1_X86_64_GNU_ASM
-    void *d = (void *)dst;
-    const void *s = (const void *)src;
-    size_t c = S1_WLEAF_N * sizeof(int64_t);
-    __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(c) : : "memory");
-#else
     memcpy(dst, src, S1_WLEAF_N * sizeof(int64_t));
-#endif
 }
 
 S1_INLINE void s1_wleaf_copy_active(int64_t *dst, const int64_t *src, uint64_t leaf_meta) {
@@ -6224,7 +6234,8 @@ S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
         return w;
     }
     int uniq = s1_is_unique(a);
-    if (__builtin_expect((s1_chdr(a)->meta & S1_ARR_META_FLAT) != 0u, 1)) {
+    uint64_t meta = s1_chdr(a)->meta;
+    if (__builtin_expect((meta & S1_ARR_META_FLAT) != 0u, 1)) {
         int64_t nlen = a->len - 1;
         int64_t last = a->u.f.data[nlen];
         if (__builtin_expect(uniq, 1)) {
@@ -6245,8 +6256,7 @@ S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
             S1Word w = {0, s1_box_pair_rc(s1_arr_empty(), last, pair_mode)};
             return w;
         }
-        uint32_t aux = s1_hdr_aux(s1_chdr(a));
-        if (a->len > 512 && (aux & S1_ARR_AUX_SHARED_COW) != 0u) {
+        if (s1_arr_cow_should_promote(a->len, meta, elem_rc)) {
             S1Arr *tr = s1_arr_flat_to_trie(a, elem_rc);
             s1_rc_drop(a_ptr);
             a_ptr = (int64_t)(uintptr_t)tr;
@@ -6255,11 +6265,9 @@ S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
         } else {
             s1_dup_elem(last, elem_rc);
             uint32_t extra = (a->len > 512) ? S1_ARR_AUX_SHARED_COW : 0u;
-            if (a->len > 512 && s1_hdr(a)->rc != S1_RC_IMMORTAL) {
-                s1_hdr(a)->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
-            }
+            uint64_t prev_s = s1_arr_cow_strikes(meta);
             S1Arr *na = s1_arr_alloc_flat(nlen, s1_arr_next_cap(nlen), elem_rc, extra);
-            if (extra != 0u) s1_hdr(na)->meta |= (s1_arr_cow_probation(nlen) << 16);
+            if (extra != 0u) s1_arr_cow_record_strike(s1_hdr(a), s1_hdr(na), nlen, prev_s);
             memcpy(na->u.f.data, a->u.f.data, (size_t)nlen * sizeof(int64_t));
             if (elem_rc) {
                 for (int64_t i = 0; i < nlen; ++i) s1_rc_dup(na->u.f.data[i]);
@@ -8417,6 +8425,343 @@ S1Word s1_fs_file_exists(int64_t path_ptr, int64_t perm_tag, int64_t io_tag) {
     ) { S1Word w = {0, 0}; return w; }
     S1Word w = {(e == EACCES || e == EPERM) ? perm_tag : io_tag, 0};
     return w;
+}
+
+/* --- 5b. Bulk C99 File I/O & 120-Bit Incremental Cache Hash Primitives (Fix #5a-shim) --- */
+#define S1_FS_BULK_MAX_BYTES (256ULL * 1024ULL * 1024ULL)
+
+static uint64_t g_s1_atomic_write_seq = 0u;
+
+/* Reads entire file at `path_ptr` (borrowed `Utf8String`) in bulk via `fopen`/`fseek`/`fread` into an
+ * owned flat scalar `[int[0..=255]]` `S1Arr` (`s1_arr_empty()` on 0-byte file, `0` on I/O error). */
+int64_t s1_fs_read_file_bytes(int64_t path_ptr) {
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        return 0;
+    }
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) s1_oom_abort("s1_fs_read_file_bytes");
+    FILE *fp = fopen(cpath, "rb");
+    int open_err = (fp == NULL) ? errno : 0;
+    if (cpath != stk) free(cpath);
+    if (fp == NULL) {
+        g_s1_last_io_errno = open_err;
+        return 0;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    int seek_ok = 0;
+    if (fseek(fp, 0L, SEEK_END) == 0) {
+        long fsz = ftell(fp);
+        if (fsz >= 0L && fseek(fp, 0L, SEEK_SET) == 0) {
+            if ((uint64_t)fsz > S1_FS_BULK_MAX_BYTES) {
+                (void)fclose(fp);
+                g_s1_last_io_errno = EFBIG;
+                return 0;
+            }
+            seek_ok = 1;
+            if (fsz == 0L) {
+                (void)fclose(fp);
+                g_s1_last_io_errno = 0;
+                return s1_arr_empty();
+            }
+            size_t want = (size_t)fsz;
+            buf = (uint8_t *)malloc(want);
+            if (buf == NULL) {
+                (void)fclose(fp);
+                s1_oom_abort("s1_fs_read_file_bytes");
+            }
+            while (len < want) {
+                size_t nr = fread(buf + len, 1u, want - len, fp);
+                if (nr == 0u) {
+                    if (ferror(fp)) {
+                        g_s1_last_io_errno = errno != 0 ? errno : EIO;
+                        free(buf);
+                        (void)fclose(fp);
+                        return 0;
+                    }
+                    break;
+                }
+                len += nr;
+            }
+        }
+    }
+    if (!seek_ok) {
+        size_t cap = 4096u;
+        buf = (uint8_t *)malloc(cap);
+        if (buf == NULL) {
+            (void)fclose(fp);
+            s1_oom_abort("s1_fs_read_file_bytes");
+        }
+        for (;;) {
+            if (len + 4096u > cap) {
+                if (cap >= S1_FS_BULK_MAX_BYTES || cap > SIZE_MAX / 2u) {
+                    free(buf);
+                    (void)fclose(fp);
+                    g_s1_last_io_errno = EFBIG;
+                    return 0;
+                }
+                cap *= 2u;
+                uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                if (nb == NULL) {
+                    free(buf);
+                    (void)fclose(fp);
+                    s1_oom_abort("s1_fs_read_file_bytes");
+                }
+                buf = nb;
+            }
+            size_t nr = fread(buf + len, 1u, cap - len, fp);
+            if (nr == 0u) {
+                if (ferror(fp)) {
+                    g_s1_last_io_errno = errno != 0 ? errno : EIO;
+                    free(buf);
+                    (void)fclose(fp);
+                    return 0;
+                }
+                break;
+            }
+            len += nr;
+            if ((uint64_t)len > S1_FS_BULK_MAX_BYTES) {
+                free(buf);
+                (void)fclose(fp);
+                g_s1_last_io_errno = EFBIG;
+                return 0;
+            }
+        }
+    }
+    if (fclose(fp) != 0) {
+        g_s1_last_io_errno = errno != 0 ? errno : EIO;
+        free(buf);
+        return 0;
+    }
+    if (len == 0u) {
+        free(buf);
+        g_s1_last_io_errno = 0;
+        return s1_arr_empty();
+    }
+    S1Arr *na = s1_arr_alloc_flat((int64_t)len, s1_arr_next_cap((int64_t)len), 0u, 0u);
+    int64_t *dst = na->u.f.data;
+    for (size_t i = 0u; i < len; ++i) dst[i] = (int64_t)buf[i];
+    free(buf);
+    g_s1_last_io_errno = 0;
+    return (int64_t)(uintptr_t)na;
+}
+
+/* Atomically writes `bytes_ptr` (borrowed `[int[0..=255]]` `S1Arr` OR `Bytes`/`Utf8String` `S1Str`)
+ * to `path_ptr` via sibling `<path>.tmp.<pid>.<seq>` + `rename`. Returns `0` on success, `-1` on error. */
+int64_t s1_fs_write_file_atomic(int64_t path_ptr, int64_t bytes_ptr) {
+    const S1Str *ps = s1_as_str(path_ptr);
+    if (ps->len <= 0 || memchr(ps->bytes, 0, (size_t)ps->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        return -1;
+    }
+    uint8_t bstk[4096];
+    const uint8_t *wbuf = NULL;
+    uint8_t *heap_buf = NULL;
+    size_t wlen = 0u;
+    if (bytes_ptr != 0) {
+        const S1RcHdr *bh = s1_chdr((const void *)(uintptr_t)bytes_ptr);
+        uint32_t kind = s1_hdr_kind(bh);
+        if (kind == S1_KIND_STR) {
+            const S1Str *bs = (const S1Str *)(uintptr_t)bytes_ptr;
+            if (bs->len < 0) { g_s1_last_io_errno = EINVAL; return -1; }
+            wlen = (size_t)bs->len;
+            wbuf = bs->bytes;
+        } else if (kind == S1_KIND_ARR) {
+            const S1Arr *ba = (const S1Arr *)(uintptr_t)bytes_ptr;
+            if (ba->len < 0 || (uint64_t)ba->len > S1_FS_BULK_MAX_BYTES) {
+                g_s1_last_io_errno = EFBIG;
+                return -1;
+            }
+            wlen = (size_t)ba->len;
+            if (wlen > 0u) {
+                uint8_t *dst = wlen <= sizeof(bstk) ? bstk : (uint8_t *)malloc(wlen);
+                if (dst == NULL) s1_oom_abort("s1_fs_write_file_atomic");
+                if (dst != bstk) heap_buf = dst;
+                if ((bh->meta & S1_ARR_META_FLAT) != 0u) {
+                    const int64_t *src = ba->u.f.data;
+                    for (size_t i = 0u; i < wlen; ++i) dst[i] = (uint8_t)(src[i] & 0xFFLL);
+                } else {
+                    for (size_t i = 0u; i < wlen; ++i) dst[i] = (uint8_t)(s1_arr_at(ba, (int64_t)i) & 0xFFLL);
+                }
+                wbuf = dst;
+            }
+        } else {
+            g_s1_last_io_errno = EINVAL;
+            return -1;
+        }
+    }
+    char pstk[512];
+    char *cpath = s1_cpath_copy(ps, pstk, sizeof(pstk));
+    if (cpath == NULL) {
+        free(heap_buf);
+        s1_oom_abort("s1_fs_write_file_atomic");
+    }
+    size_t plen = (size_t)ps->len;
+    char tstk[576];
+    size_t tcap = plen + 64u;
+    char *tpath = tcap <= sizeof(tstk) ? tstk : (char *)malloc(tcap);
+    if (tpath == NULL) {
+        if (cpath != pstk) free(cpath);
+        free(heap_buf);
+        s1_oom_abort("s1_fs_write_file_atomic");
+    }
+#if defined(_WIN32)
+    unsigned long long pid_u = (unsigned long long)GetCurrentProcessId();
+#elif defined(__wasm__)
+    unsigned long long pid_u = 1ULL;
+#else
+    unsigned long long pid_u = (unsigned long long)getpid();
+#endif
+    uint64_t seq = ++g_s1_atomic_write_seq;
+    (void)snprintf(tpath, tcap, "%s.tmp.%llu.%llu", cpath, pid_u, (unsigned long long)seq);
+#if defined(_WIN32)
+    FILE *fp = fopen(tpath, "wb");
+    if (fp == NULL) {
+        g_s1_last_io_errno = errno != 0 ? errno : EIO;
+        if (tpath != tstk) free(tpath);
+        if (cpath != pstk) free(cpath);
+        free(heap_buf);
+        return -1;
+    }
+    int wrote_ok = (wlen == 0u) || (fwrite(wbuf, 1u, wlen, fp) == wlen);
+    int werr = wrote_ok ? 0 : (errno != 0 ? errno : EIO);
+    int closed_ok = (fclose(fp) == 0);
+    int cerr = closed_ok ? 0 : (errno != 0 ? errno : EIO);
+#else
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(tpath, flags, 0644);
+    if (fd < 0) {
+        g_s1_last_io_errno = errno != 0 ? errno : EIO;
+        if (tpath != tstk) free(tpath);
+        if (cpath != pstk) free(cpath);
+        free(heap_buf);
+        return -1;
+    }
+    int wrote_ok = (wlen == 0u) || (s1_os_write_all_fd(fd, wbuf, wlen) == 0);
+    int werr = wrote_ok ? 0 : (errno != 0 ? errno : EIO);
+    int closed_ok = (s1_os_close_fd(fd) == 0);
+    int cerr = closed_ok ? 0 : (errno != 0 ? errno : EIO);
+#endif
+    free(heap_buf);
+    int ok = 0;
+    int ferr = 0;
+    if (wrote_ok && closed_ok) {
+        if (rename(tpath, cpath) == 0) {
+            ok = 1;
+        } else {
+            ferr = errno != 0 ? errno : EIO;
+            (void)remove(tpath);
+        }
+    } else {
+        ferr = !wrote_ok ? werr : cerr;
+        (void)remove(tpath);
+    }
+    if (tpath != tstk) free(tpath);
+    if (cpath != pstk) free(cpath);
+    g_s1_last_io_errno = ok ? 0 : ferr;
+    return ok ? 0 : -1;
+}
+
+/* Bit-exact C99 implementation of `stage1_driver.s1_incr_cache_io::h120` dual-lane 60-bit mixer. */
+S1_INLINE void s1_h120_step_u64(uint64_t *h0p, uint64_t *h1p, uint64_t x) {
+    const uint64_t M30 = 1073741823ULL;
+    const uint64_t M60 = 1152921504606846975ULL;
+    const uint64_t M4  = 15ULL;
+    uint64_t x0 = x & M30;
+    uint64_t x1 = (x >> 30) & M30;
+    uint64_t x2 = (x >> 60) & M4;
+    uint64_t v  = x0 | (x1 << 30);
+    uint64_t a  = (*h0p ^ v) ^ (x2 << 53);
+    uint64_t t0 = ((a & M30) * 2654435761ULL + ((a >> 30) & M30) * 2246822519ULL + x2 + 3266489917ULL) & M60;
+    uint64_t n0 = t0 ^ (t0 >> 29);
+    uint64_t b  = (*h1p ^ v) ^ ((n0 & M30) << 27);
+    uint64_t t1 = ((b & M30) * 374761393ULL + ((b >> 30) & M30) * 668265263ULL + x2 + 1442695041ULL) & M60;
+    uint64_t n1 = t1 ^ (t1 >> 31);
+    *h0p = n0 ^ (n1 >> 17);
+    *h1p = n1 ^ (n0 >> 19);
+}
+
+static void s1_h120_mix_obj_range(
+    uint64_t *h0p,
+    uint64_t *h1p,
+    int64_t obj_ptr,
+    int64_t start,
+    int64_t end
+) {
+    if (obj_ptr == 0) return;
+    const S1RcHdr *bh = s1_chdr((const void *)(uintptr_t)obj_ptr);
+    uint32_t kind = s1_hdr_kind(bh);
+    uint64_t h0 = *h0p;
+    uint64_t h1 = *h1p;
+    if (kind == S1_KIND_STR) {
+        const S1Str *bs = (const S1Str *)(uintptr_t)obj_ptr;
+        int64_t lo = start < 0 ? 0 : start;
+        int64_t hi = end > bs->len ? bs->len : end;
+        const uint8_t *p = bs->bytes;
+        for (int64_t i = lo; i < hi; ++i) s1_h120_step_u64(&h0, &h1, (uint64_t)p[i]);
+    } else if (kind == S1_KIND_ARR) {
+        const S1Arr *ba = (const S1Arr *)(uintptr_t)obj_ptr;
+        int64_t lo = start < 0 ? 0 : start;
+        int64_t hi = end > ba->len ? ba->len : end;
+        if ((bh->meta & S1_ARR_META_FLAT) != 0u) {
+            const int64_t *d = ba->u.f.data;
+            for (int64_t i = lo; i < hi; ++i) s1_h120_step_u64(&h0, &h1, (uint64_t)d[i]);
+        } else {
+            for (int64_t i = lo; i < hi; ++i) s1_h120_step_u64(&h0, &h1, (uint64_t)s1_arr_at(ba, i));
+        }
+    }
+    *h0p = h0;
+    *h1p = h1;
+}
+
+/* Bulk 120-bit hash over `[start..end)` of `bytes_ptr` (`S1Arr` `[int]` or `S1Str` `Bytes`/`Utf8String`),
+ * returning updated two 60-bit halves `(h0, h1)` in `S1Word`. */
+S1Word s1_hash_bytes_120_range(int64_t h0_in, int64_t h1_in, int64_t bytes_ptr, int64_t start, int64_t end) {
+    uint64_t h0 = (uint64_t)h0_in;
+    uint64_t h1 = (uint64_t)h1_in;
+    s1_h120_mix_obj_range(&h0, &h1, bytes_ptr, start, end);
+    S1Word w = {(int64_t)h0, (int64_t)h1};
+    return w;
+}
+
+/* Bulk 120-bit hash over all bytes of `bytes_ptr` (matching `h120_mix_bytes(h120_init(), bs, 0, bs.len)`),
+ * returning `(h0, h1)` in `S1Word` (`rax = h0`, `rdx = h1`). */
+S1Word s1_hash_bytes_120(int64_t bytes_ptr) {
+    uint64_t h0 = 721853492107634219ULL;
+    uint64_t h1 = 419283746501928371ULL;
+    s1_h120_mix_obj_range(&h0, &h1, bytes_ptr, 0, INT64_MAX);
+    S1Word w = {(int64_t)h0, (int64_t)h1};
+    return w;
+}
+
+/* Single-word `h0` (low 60-bit lane) helper for 1-word `@foreign("c", ...)` callers. */
+int64_t s1_hash_bytes_120_lo(int64_t bytes_ptr) {
+    return s1_hash_bytes_120(bytes_ptr).tag;
+}
+
+/* Single-word `h1` (high 60-bit lane) helper for 1-word `@foreign("c", ...)` callers. */
+int64_t s1_hash_bytes_120_hi(int64_t bytes_ptr) {
+    return s1_hash_bytes_120(bytes_ptr).val;
+}
+
+/* Returns an owned 30-character lowercase hex `Utf8String` matching `h120_to_hex(s1_hash_bytes_120(bs))`. */
+int64_t s1_hash_bytes_120_hex(int64_t bytes_ptr) {
+    static const char hex[] = "0123456789abcdef";
+    S1Word hw = s1_hash_bytes_120(bytes_ptr);
+    uint64_t h0 = (uint64_t)hw.tag;
+    uint64_t h1 = (uint64_t)hw.val;
+    S1Str *out = s1_str_alloc_ascii(30);
+    for (int k = 0; k < 15; ++k) {
+        out->bytes[k] = (uint8_t)hex[(h0 >> ((14 - k) * 4)) & 15u];
+        out->bytes[15 + k] = (uint8_t)hex[(h1 >> ((14 - k) * 4)) & 15u];
+    }
+    return (int64_t)(uintptr_t)out;
 }
 
 /* --- 6. Full-Surface Runtime Helpers (stdin, case, pow, join, bytes, contains, clock) --- */
