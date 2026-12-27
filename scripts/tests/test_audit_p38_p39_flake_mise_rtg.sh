@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Standalone RED-THEN-GREEN regression test for CLAUDE_AUDIT Delta 12:
+# Standalone RED-THEN-GREEN regression test for CLAUDE_AUDIT Delta 12 / Delta 17:
 #   P38 (HIGH): flake.nix unescaped ${stem}${dylib_ext} Nix interpolation bug
 #   P39 (LOW):  packaging/mise-asdf/bin/install verify_cmd_version substring match bug
+#   P40 (HIGH): packaging/mise-asdf/bin/install verify_cmd_version must compare $2 of line 1
+#               across all 3 real zedc/zedc-cross --version formats (not $NF)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -395,6 +397,181 @@ run_mise_version_case "accept_exact_091" "0.9.1" "0.9.1" "ok"
 run_mise_version_case "accept_leading_v_in_asdf" "v0.9.1" "0.9.1" "ok"
 run_mise_version_case "accept_leading_v_in_output_and_line2" "0.9.1" "RAW:zedc v0.9.1  \nbuild abcdef" "ok"
 run_mise_version_case "accept_exact_prerelease" "0.9.1-rc.1" "0.9.1-rc.1" "ok"
+
+printf '\n=== P40: packaging/mise-asdf/bin/install real 3-format --version checks ===\n'
+
+# Helper: run packaging/mise-asdf/bin/install with per-binary realistic --version outputs
+# matching the real compiler formats:
+#   1. zedc_cli_version_line:  "zedc V (<sha|unknown>)"
+#   2. host_version_line:      "zedc V (host-only static <target>)"
+#   3. cross_version_line:     "zedc-cross V (cross-dynlib <target>)"
+#   4. zedi/zedsh banners:     "zedi V" / "zedi V (pure-zed multicall-repl <target>)"
+run_mise_per_bin_case() {
+  local case_name="$1"
+  local want_ver="$2"
+  local zedc_out="$3"
+  local cross_out="$4"
+  local zedi_out="$5"
+  local zedsh_out="$6"
+  local expect_rc="$7" # "ok" or "fail"
+
+  local case_dir="${TMP_DIR}/p40_${case_name}"
+  local mock_bin="${case_dir}/mock_bin"
+  local install_path="${case_dir}/install_root"
+  local mock_installer="${case_dir}/mock_installer.sh"
+  mkdir -p "$mock_bin" "$install_path"
+
+  cat > "$mock_installer" << 'EOF_P40_INST'
+#!/usr/bin/env sh
+set -eu
+mkdir -p "$ZED_INSTALL_DIR"
+write_mock() {
+  name="$1"
+  payload="$2"
+  {
+    printf '%s\n' '#!/usr/bin/env sh'
+    printf "printf '%s\\n' '%s'\n" "%b" "$payload"
+  } > "${ZED_INSTALL_DIR}/${name}"
+  chmod 0755 "${ZED_INSTALL_DIR}/${name}"
+}
+write_mock zedc "$MOCK_ZEDC_OUT"
+write_mock zedc-cross "$MOCK_CROSS_OUT"
+write_mock zedi "$MOCK_ZEDI_OUT"
+write_mock zedsh "$MOCK_ZEDSH_OUT"
+EOF_P40_INST
+  chmod 0755 "$mock_installer"
+
+  cat > "${mock_bin}/curl" << EOF_CURL
+#!/usr/bin/env sh
+out=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "-o" ]; then
+    out="\$2"
+    shift 2
+  else
+    shift
+  fi
+done
+cp "${mock_installer}" "\$out"
+EOF_CURL
+  chmod 0755 "${mock_bin}/curl"
+
+  local out_log="${case_dir}/run.log"
+  set +e
+  PATH="${mock_bin}:${PATH}" \
+    ASDF_INSTALL_VERSION="$want_ver" \
+    ASDF_INSTALL_PATH="$install_path" \
+    ZED_INSTALLER_URL="http://127.0.0.1/mock-install.sh" \
+    ZED_VERIFY_INSTALLED_BINS="1" \
+    ZED_REQUIRE_CROSS="1" \
+    MOCK_ZEDC_OUT="$zedc_out" \
+    MOCK_CROSS_OUT="$cross_out" \
+    MOCK_ZEDI_OUT="$zedi_out" \
+    MOCK_ZEDSH_OUT="$zedsh_out" \
+    sh "$MISE_INSTALL" >"$out_log" 2>&1
+  local rc=$?
+  set -e
+
+  if [ "$expect_rc" = "ok" ]; then
+    if [ "$rc" -eq 0 ]; then
+      pass "P40 (${case_name}): want='${want_ver}' zedc='${zedc_out}' cross='${cross_out}' -> accepted (rc=0)"
+    else
+      fail "P40 (${case_name}): expected rc=0 for want='${want_ver}' zedc='${zedc_out}' cross='${cross_out}', got rc=${rc}: $(cat "$out_log")"
+    fi
+  else
+    if [ "$rc" -ne 0 ] && grep -qi "version mismatch" "$out_log"; then
+      pass "P40 (${case_name}): want='${want_ver}' zedc='${zedc_out}' cross='${cross_out}' -> rejected with version mismatch (rc=${rc})"
+    else
+      fail "P40 (${case_name}): expected version mismatch failure for want='${want_ver}' zedc='${zedc_out}' cross='${cross_out}', got rc=${rc}: $(cat "$out_log")"
+    fi
+  fi
+}
+
+# Positive controls across all 3 real zedc/zedc-cross --version formats
+run_mise_per_bin_case "real_cli_unknown_090" "0.9.0" \
+  "zedc 0.9.0 (unknown)" \
+  "zedc-cross 0.9.0 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.0" \
+  "zedsh 0.9.0" \
+  "ok"
+
+run_mise_per_bin_case "real_cli_sha_091" "0.9.1" \
+  "zedc 0.9.1 (3035ee8cb)" \
+  "zedc-cross 0.9.1 (cross-dynlib aarch64-linux)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "ok"
+
+run_mise_per_bin_case "real_host_only_and_cross_dynlib" "v0.9.1" \
+  "zedc 0.9.1 (host-only static x86_64-linux)" \
+  "zedc-cross 0.9.1 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.1 (pure-zed multicall-repl x86_64-linux)" \
+  "zedsh 0.9.1 (pure-zed multicall-shell x86_64-linux)" \
+  "ok"
+
+run_mise_per_bin_case "real_host_only_wasm32" "0.9.1" \
+  "zedc 0.9.1 (host-only static wasm32 / zedc.wasm)" \
+  "zedc-cross 0.9.1 (cross-dynlib aarch64-macos)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "ok"
+
+run_mise_per_bin_case "real_prerelease_and_crlf" "v0.9.1-rc.2" \
+  "zedc 0.9.1-rc.2 (deadbeef)\r" \
+  "zedc-cross 0.9.1-rc.2 (cross-dynlib x86_64-windows)\r" \
+  "zedi 0.9.1-rc.2\r" \
+  "zedsh 0.9.1-rc.2\r" \
+  "ok"
+
+# Negative controls with real formats and smuggling attempts (must REJECT!)
+run_mise_per_bin_case "reject_real_cli_wrong_ver" "0.9.1" \
+  "zedc 0.9.10 (unknown)" \
+  "zedc-cross 0.9.1 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
+
+run_mise_per_bin_case "reject_real_host_only_wrong_ver" "0.9.1" \
+  "zedc 0.9.0 (host-only static x86_64-linux)" \
+  "zedc-cross 0.9.1 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
+
+run_mise_per_bin_case "reject_real_cross_wrong_ver" "0.9.1" \
+  "zedc 0.9.1 (host-only static x86_64-linux)" \
+  "zedc-cross 0.9.0 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
+
+run_mise_per_bin_case "reject_trailing_token_smuggle_nf" "0.9.1" \
+  "zedc 0.9.10 0.9.1" \
+  "zedc-cross 0.9.1" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
+
+run_mise_per_bin_case "reject_paren_smuggle" "0.9.1" \
+  "zedc 0.9.10 (0.9.1)" \
+  "zedc-cross 0.9.1 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
+
+run_mise_per_bin_case "reject_single_token_no_toolname" "0.9.1" \
+  "0.9.1" \
+  "zedc-cross 0.9.1" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
+
+run_mise_per_bin_case "reject_blank_line1_smuggle" "0.9.1" \
+  "\nzedc 0.9.1 (unknown)" \
+  "zedc-cross 0.9.1 (cross-dynlib x86_64-linux)" \
+  "zedi 0.9.1" \
+  "zedsh 0.9.1" \
+  "fail"
 
 printf '\n=== Summary: %d passed, %d failed ===\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
