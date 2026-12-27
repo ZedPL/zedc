@@ -1,0 +1,490 @@
+//! Extended Stack-Aggregate SROA Helpers (`PortCaps = []`, disjoint helper for `ir_opt_sroa_stack_agg`).
+//!
+//! Adds:
+//! - Dead field load elimination on local boxes and immutable struct params (cascades across nested fields).
+//! - Non-escaping single-allocation scalarization (including RC-bearing outer boxes like `Aabb { mn, mx }`,
+//!   `s1_box_take_field` stealing, and `f64`<->`i64` bitcast forwarding) with exact Perceus RC balance.
+//! - Enhanced `sroa_is_non_bi_ex` IEEE-754 float-bit awareness (no bogus `s1_int_drop` on `1.0e30` bits).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_dom_dominates, ir_dom_inst_dominates};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_escape_sroa_helpers.{sroa_is_non_bi_ex, sroa_match_alloc};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw, fs_is_rc_on};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_clear_ops,
+    rc_count_uses,
+    rc_ext_name,
+    rc_inst_uses_vreg,
+    rc_push_inst,
+    rc_rebuild_delete,
+};
+import stage1_driver.ir_opt_sroa_phi_analyze.{sroa_match_phi_load};
+import stage1_driver.ir_opt_sroa_stack_agg_helpers.{
+    StackAggStats,
+    sa_mark_m,
+    sa_rc_syms,
+    sa_stats_zero,
+    sa_verify_rc_balance,
+};
+
+local EK = { #wb -> 8, #max_slots -> 16 };
+
+local struct BoxPlan {
+    ok: bool,
+    av: int,
+    stores: [int],
+    lds: ([int], [int], [int]),
+    takes: ([int], [int]),
+    rcs: ([int], [int], [int]),
+    defs: ([int], [int], [int]),
+}
+
+local empty_box_plan() -> BoxPlan {
+    e: [int] = [];
+    BoxPlan(ok: false, av: -1, stores: e, lds: (e, e, e), takes: (e, e), rcs: (e, e, e), defs: (e, e, e))
+}
+
+local is_non_bi_val(f: IrFunc, en: [Utf8String], fc: int, v: int) -> bool = sroa_is_non_bi_ex(f, en, fc, v)
+    || v >= 0
+        && v < f.ops.len
+        && (gi(f.ops, v, -1) == IR[#f64_to_bits] || gi(f.ops, v, -1) == IR[#const_f64]);
+
+local match_take_field(f: IrFunc, en: [Utf8String], fc: int, av: int, nw: int, i: int) -> (bool, int) {
+    if gi(f.ops, i, -1) != IR[#call]
+        || gi(f.a2, i, 0) != 2
+        || gi(f.secret, i, 0) != 0
+        || gi(f.types, i, -1) != TY[#i64]
+        || rc_ext_name(en, fc, gi(f.a0, i, -1)) != "s1_box_take_field" { (false, -1) } else {
+        cs = gi(f.a1, i, 0);
+        iv = gi(f.call_args, cs + 1, -1);
+        sl = if iv >= 0 && gi(f.ops, iv, -1) == IR[#const_i64] then gi(f.imm, iv, -1) else -1;
+        if gi(f.call_args, cs, -1) == av && sl >= 0 && sl < nw then (true, sl) else (false, -1)
+    }
+}
+
+/// Eliminates dead field loads from local boxes and immutable struct params (cascading across fixpoint).
+sa_elim_dead_loads_step(f: IrFunc, en: [Utf8String], fc: int) -> (IrFunc, int, bool) {
+    (n, us) = (f.ops.len, rc_count_uses(f));
+    wr = loop i {
+        initial .m = fill_ints(n, 0);
+        while i < n;
+        (o, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+        if (o == IR[#store_i64] || o == IR[#store_f64]) && u0 >= 0 {
+            m' = si(m, u0, 1);
+        } else if (o == IR[#call] || o == IR[#call_word]) && u2 >= 1 {
+            nm = rc_ext_name(en, fc, u0);
+            if nm.starts_with("s1_box_set")
+                || nm.starts_with("s1_arr_set")
+                || nm.starts_with("s1_arr_push")
+                || nm == "s1_box_take_field" {
+                p = gi(f.call_args, u1, -1);
+                m' = if p >= 0 then si(m, p, 1) else m;
+            };
+        };
+    }.m;
+    bnw = for i in 0..<n { sroa_match_alloc(f, en, fc, i)[0] };
+    sp = loop pass {
+        initial .s = for i in 0..<n {
+            if gi(bnw, i, 0) > 0
+                || gi(f.ops, i, -1) == IR[#param] && gi(f.types, i, -1) == TY[#i64] && gi(wr, i, 0) == 0 {
+                1
+            } else { 0 }
+        };
+        while pass < 4;
+        s' = loop i {
+            initial .ns = s;
+            while i < n;
+            if gi(ns, i, 0) == 0 && gi(f.ops, i, -1) == IR[#load_i64] && gi(wr, i, 0) == 0 {
+                (p, off) = (gi(f.a0, i, -1), gi(f.imm, i, -1));
+                sl = if off >= 0 then shr(off, 3) else -1;
+                if p >= 0 && gi(ns, p, 0) != 0 && off >= 0 && sl * EK[#wb] == off && sl < EK[#max_slots] {
+                    ns' = si(ns, i, 1);
+                };
+            };
+        }.ns;
+    }.s;
+    mk = loop i {
+        initial .dd = fill_ints(n, 0);
+        initial .cnt = 0;
+        while i < n;
+        if gi(us, i, 1) == 0 && gi(f.secret, i, 0) == 0 {
+            o = gi(f.ops, i, -1);
+            if o == IR[#load_i64] || o == IR[#load_f64] {
+                (p, off) = (gi(f.a0, i, -1), gi(f.imm, i, -1));
+                sl = if off >= 0 then shr(off, 3) else -1;
+                nw = gi(bnw, p, 0);
+                ok_l = p >= 0
+                    && off >= 0
+                    && sl * EK[#wb] == off
+                    && (nw > 0 && sl < nw || nw == 0 && gi(sp, p, 0) != 0 && sl < EK[#max_slots]);
+                if ok_l {
+                    (dd', cnt') = (si(dd, i, 1), cnt + 1);
+                };
+            } else if o == IR[#call]
+                && gi(f.a2, i, 0) == 2
+                && rc_ext_name(en, fc, gi(f.a0, i, -1)) == "s1_box_get" {
+                cs = gi(f.a1, i, 0);
+                (p, iv) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1));
+                sl = if iv >= 0 && gi(f.ops, iv, -1) == IR[#const_i64] then gi(f.imm, iv, -1) else -1;
+                nw = gi(bnw, p, 0);
+                ok_g = p >= 0
+                    && sl >= 0
+                    && (nw > 0 && sl < nw || nw == 0 && gi(sp, p, 0) != 0 && sl < EK[#max_slots]);
+                if ok_g {
+                    (dd', cnt') = (si(dd, i, 1), cnt + 1);
+                };
+            };
+        };
+    };
+    if mk.cnt == 0 { (f, 0, false) } else {
+        cand = rc_rebuild_delete(f, mk.dd);
+        if ir_validate(cand) is [int] then (cand, mk.cnt, true) else (f, 0, false)
+    }
+}
+
+local check_takes_and_drops(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    vb: [int],
+    dom: DomTree,
+    meta: (int, int, int, bool),
+    sv: [int],
+    st: [int],
+    tk_at: [int],
+    lds: [int],
+    lsl: [int],
+    dups: [int],
+    fins: [int],
+) -> (bool, [int], [int], [int]) {
+    (nw, pm, im, is_ba) = meta;
+    (_, s_rd, _, s_id) = sa_rc_syms(en, fc);
+    t_ok = loop sl {
+        initial .ok = true;
+        while sl < nw && ok;
+        tk = gi(tk_at, sl, -1);
+        if tk >= 0 {
+            ok_d = dups.len == 0
+                && bitAnd(shr(pm, sl), 1) != 0
+                && loop k {
+                    initial .g = true;
+                    while k < fins.len && g;
+                    g' = ir_dom_inst_dominates(dom, vb, tk, gi(fins, k, -1));
+                }.g;
+            ok_l = ok_d
+                && loop k {
+                    initial .g = true;
+                    while k < lds.len && g;
+                    if gi(lsl, k, -1) == sl {
+                        li = gi(lds, k, -1);
+                        g' = li < tk && ir_dom_inst_dominates(dom, vb, li, tk);
+                    };
+                }.g;
+            ok' = ok_l;
+        };
+    }.ok;
+    if !t_ok { (false, [], [], []) } else {
+        dr = loop sl {
+            initial .ok = true;
+            initial .ds: [int] = [];
+            initial .dv: [int] = [];
+            initial .dh: [int] = [];
+            while sl < nw && ok;
+            v = gi(sv, sl, -1);
+            if v >= 0 {
+                is_rc = bitAnd(shr(pm, sl), 1) != 0;
+                is_im = bitAnd(shr(im, sl), 1) != 0
+                    || is_ba
+                        && !is_rc
+                        && s_id >= 0
+                        && gi(st, sl, -1) == TY[#i64]
+                        && !is_non_bi_val(f, en, fc, v);
+                if is_rc && gi(tk_at, sl, -1) < 0 {
+                    if s_rd < 0 || gi(st, sl, -1) != TY[#i64] {
+                        ok' = false;
+                    } else {
+                        (ds', dv', dh') = (ds.push(s_rd), dv.push(v), dh.push(IR_RC_DROP_INLINE));
+                    };
+                } else if !is_rc && is_im {
+                    if s_id < 0 || gi(st, sl, -1) != TY[#i64] {
+                        ok' = false;
+                    } else {
+                        (ds', dv', dh') = (ds.push(s_id), dv.push(v), dh.push(IR_INT_RC_GUARD));
+                    };
+                };
+            };
+        };
+        (dr.ok, dr.ds, dr.dv, dr.dh)
+    }
+}
+
+local analyze_single_box(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    vb: [int],
+    dom: DomTree,
+    us: [int],
+    av: int,
+) -> BoxPlan {
+    (nw, pm, im, is_ba, sv0, st0, si0) = sroa_match_alloc(f, en, fc, av);
+    ab = gi(vb, av, -1);
+    (s_rdup, s_rdrop, _, _) = sa_rc_syms(en, fc);
+    if nw <= 0 || nw > EK[#max_slots] || ab < 0 || gi(f.secret, av, 0) != 0 { empty_box_plan() } else {
+        sc = loop j {
+            initial .ok = true;
+            initial .sv = sv0;
+            initial .st = st0;
+            initial .sd = si0;
+            initial .seen_rd = fill_ints(nw, 0);
+            initial .tk_at = fill_ints(nw, -1);
+            initial .stores: [int] = [];
+            initial .lds: [int] = [];
+            initial .lvals: [int] = [];
+            initial .lkind: [int] = [];
+            initial .lsl: [int] = [];
+            initial .takes: [int] = [];
+            initial .tvals: [int] = [];
+            initial .dups: [int] = [];
+            initial .drops: [int] = [];
+            while j < f.ops.len && ok;
+            if rc_inst_uses_vreg(f, j, av) {
+                if j <= av || gi(f.secret, j, 0) != 0 {
+                    ok' = false;
+                } else {
+                    (o, u0, u1, d) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.imm, j, -1));
+                    if (o == IR[#store_i64] || o == IR[#store_f64]) && u0 == av && u1 != av {
+                        (isf, sl) = (o == IR[#store_f64], if d >= 0 then shr(d, 3) else -1);
+                        ty = if isf then TY[#f64] else TY[#i64];
+                        tok = gi(vb, j, -1) == ab
+                            && d >= 0
+                            && sl * EK[#wb] == d
+                            && sl < nw
+                            && gi(sv, sl, -1) < 0
+                            && gi(seen_rd, sl, 0) == 0
+                            && u1 >= 0
+                            && u1 < j
+                            && gi(f.secret, u1, 0) == 0
+                            && gi(f.types, u1, -1) == ty;
+                        if tok {
+                            (sv', st', sd', stores') = (
+                                si(sv, sl, u1),
+                                si(st, sl, ty),
+                                si(sd, sl, j),
+                                stores.push(j),
+                            );
+                        } else {
+                            ok' = false;
+                        };
+                    } else {
+                        (is_ld, sl, lty) = sroa_match_phi_load(f, en, fc, av, nw, j);
+                        if is_ld {
+                            (v, vty, sdi) = (gi(sv, sl, -1), gi(st, sl, -1), gi(sd, sl, -1));
+                            dom_ok = v >= 0
+                                && sdi >= 0
+                                && ir_dom_inst_dominates(dom, vb, sdi, j)
+                                && (gi(vb, j, -1) != ab || j > sdi);
+                            lk = if vty == lty { 0 } else if lty == TY[#f64] && vty == TY[#i64] {
+                                1
+                            } else if lty == TY[#i64] && vty == TY[#f64] { 2 } else { -1 };
+                            if dom_ok && lk >= 0 && (lk == 0 || o == IR[#load_i64] || o == IR[#load_f64]) {
+                                (seen_rd', lds', lvals', lkind', lsl') = (
+                                    si(seen_rd, sl, 1),
+                                    lds.push(j),
+                                    lvals.push(v),
+                                    lkind.push(lk),
+                                    lsl.push(sl),
+                                );
+                            } else {
+                                ok' = false;
+                            };
+                        } else {
+                            (is_tk, tsl) = match_take_field(f, en, fc, av, nw, j);
+                            if is_tk {
+                                (v, vty, sdi) = (gi(sv, tsl, -1), gi(st, tsl, -1), gi(sd, tsl, -1));
+                                tok = v >= 0
+                                    && vty == TY[#i64]
+                                    && gi(tk_at, tsl, -1) < 0
+                                    && sdi >= 0
+                                    && ir_dom_inst_dominates(dom, vb, sdi, j)
+                                    && (gi(vb, j, -1) != ab || j > sdi);
+                                if tok {
+                                    (seen_rd', tk_at', takes', tvals') = (
+                                        si(seen_rd, tsl, 1),
+                                        si(tk_at, tsl, j),
+                                        takes.push(j),
+                                        tvals.push(v),
+                                    );
+                                } else {
+                                    ok' = false;
+                                };
+                            } else if s_rdrop >= 0 && fs_is_rc_on(f, j, s_rdrop, av) && gi(us, j, 1) == 0 {
+                                drops' = drops.push(j);
+                            } else if s_rdup >= 0 && fs_is_rc_on(f, j, s_rdup, av) && gi(us, j, 1) == 0 {
+                                dups' = dups.push(j);
+                            } else {
+                                ok' = false;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if !sc.ok || sc.drops.len == 0 { empty_box_plan() } else {
+            (bok, fins) = sa_verify_rc_balance(f, dom, av, ab, sc.dups, sc.drops, []);
+            if !bok || fins.len == 0 { empty_box_plan() } else {
+                (dok, dsym, dval, dhint) = check_takes_and_drops(
+                    f,
+                    en,
+                    fc,
+                    vb,
+                    dom,
+                    (nw, pm, im, is_ba),
+                    sc.sv,
+                    sc.st,
+                    sc.tk_at,
+                    sc.lds,
+                    sc.lsl,
+                    sc.dups,
+                    fins,
+                );
+                if !dok then empty_box_plan() else BoxPlan(
+                    ok: true,
+                    av:,
+                    stores: sc.stores,
+                    lds: (sc.lds, sc.lvals, sc.lkind),
+                    takes: (sc.takes, sc.tvals),
+                    rcs: (sc.dups, sc.drops, fins),
+                    defs: (dsym, dval, dhint),
+                )
+            }
+        }
+    }
+}
+
+local rewrite_single_box(f: IrFunc, pl: BoxPlan) -> IrFunc {
+    (lds, lvals, lkind) = pl.lds;
+    (takes, tvals) = pl.takes;
+    (dups, drops, fins) = pl.rcs;
+    (dsym, dval, dhint) = pl.defs;
+    n = f.ops.len;
+    d0 = sa_mark_m(sa_mark_m(sa_mark_m(si(fill_ints(n, 0), pl.av, 1), pl.stores, 1), dups, 1), drops, 1);
+    fin_m = sa_mark_m(fill_ints(n, 0), fins, 1);
+    l_res = loop k {
+        initial .d = d0;
+        initial .al = fill_ints(n, -1);
+        initial .bc = fill_ints(n, 0);
+        while k < lds.len;
+        (li, lv, lk) = (gi(lds, k, 0), gi(lvals, k, -1), gi(lkind, k, 0));
+        if lk == 0 {
+            (d', al') = (si(d, li, 1), si(al, li, lv));
+        } else {
+            (al', bc') = (si(al, li, lv), si(bc, li, lk));
+        };
+    };
+    t_res = loop k {
+        initial .d = l_res.d;
+        initial .al = l_res.al;
+        while k < takes.len;
+        ti = gi(takes, k, 0);
+        (d', al') = (si(d, ti, 1), si(al, ti, gi(tvals, k, -1)));
+    };
+    (dead, alias, bc) = (t_res.d, t_res.al, l_res.bc);
+    lm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .c = 0;
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            (m', c') = (si(m, i, c), c + 1);
+        } else if gi(fin_m, i, 0) != 0 {
+            c' = c + dsym.len;
+        };
+    }.m;
+    vm = for i in 0..<n {
+        if gi(dead, i, 0) != 0 && gi(alias, i, -1) >= 0 then gi(lm, gi(alias, i, 0), -1) else gi(lm, i, -1)
+    };
+    loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            bck = gi(bc, idx, 0);
+            if bck != 0 {
+                (nop, nty) = if bck == 1 then (IR[#f64_from_bits], TY[#f64]) else (
+                    IR[#f64_to_bits],
+                    TY[#i64],
+                );
+                (a1, nv) = fs_emit_raw(a, nop, gi(vm, gi(alias, idx, 0), 0), 0, 0, 0);
+                a' = a1 with { types = si(a1.types, nv, nty) };
+            } else if gi(fin_m, idx, 0) != 0 {
+                a' = loop r {
+                    initial .ca = a;
+                    while r < dsym.len;
+                    ca1 = ca with { call_args = ca.call_args.push(gi(vm, gi(dval, r, 0), 0)) };
+                    (ca', _) = fs_emit_raw(
+                        ca1,
+                        IR[#call],
+                        gi(dsym, r, 0),
+                        ca.call_args.len,
+                        1,
+                        gi(dhint, r, 0),
+                    );
+                }.ca;
+            } else if gi(dead, idx, 0) != 0 {
+                a' = a;
+            } else {
+                a' = rc_push_inst(f, vm, a, idx);
+            };
+        }.a;
+        nl = a2.ops.len - ns;
+        acc' = if nl > 0 then a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(nl),
+        } else a2;
+    }.acc
+}
+
+/// Runs one non-escaping single-box scalarization step (supports nested RC boxes & `s1_box_take_field`).
+sa_scalarize_single_box_step(f: IrFunc, en: [Utf8String], fc: int, vb: [int], dom: DomTree) -> (
+    IrFunc,
+    StackAggStats,
+    bool,
+) {
+    us = rc_count_uses(f);
+    r = loop i {
+        initial .hit = false;
+        initial .out = f;
+        initial .st = sa_stats_zero();
+        while i < f.ops.len && !hit;
+        if gi(f.ops, i, -1) == IR[#call] {
+            pl = analyze_single_box(f, en, fc, vb, dom, us, i);
+            if pl.ok {
+                cand = rewrite_single_box(f, pl);
+                if ir_validate(cand) is [int] {
+                    (lds, _, _) = pl.lds;
+                    (takes, _) = pl.takes;
+                    (dups, drops, _) = pl.rcs;
+                    st1 = StackAggStats(
+                        boxes_eliminated: 1,
+                        phis_scalarized: 0,
+                        loads_scalarized: lds.len + takes.len,
+                        stores_eliminated: pl.stores.len,
+                        rc_ops_eliminated: dups.len + drops.len,
+                        fns_skipped_cryptosafe: 0,
+                    );
+                    (hit', out', st') = (true, cand, st1);
+                };
+            };
+        };
+    };
+    (r.out, r.st, r.hit)
+}
