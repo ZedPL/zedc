@@ -21,6 +21,8 @@ MODE_MANIFEST=0
 MODE_CHECK_ONLY=0
 MODE_RUN_TESTS=0
 MODE_RUN_RTG=0
+MODE_REPORT_UNRUN_MAINS=0
+MODE_CHECK_T224_PROBES=0
 MODE_STRICT_RUN=0
 MODE_CHECK_REACHABILITY=0
 MODE_STRICT_REACHABILITY=0
@@ -157,6 +159,10 @@ Options:
                                    on any unreachable file not listed in --reachability-allowlist
   --reachability-allowlist <f>     Newline-separated list of accepted unreachable repo-relative paths
   --strict-reachability            Exit non-zero if ANY non-test stage1_driver/*.zed is unreachable
+  --report-unrun-mains             Report zed/tests/*.zed files with numeric main() not
+                                   imported elsewhere and lacking *_rtg_tests.zed (T225).
+  --check-t224-probes              Run literal S409/S410/C129 compiler probes (T224);
+                                   fails until all three compiler faults are repaired.
   --check-exit-codes               Fail-closed audit of zed/lib test main() exit codes (0 pass, 1..125 fail)
   --self-test                      Run full fail-closed self-test suite (alias: --verify-fail-closed)
   --verify-fail-closed             Alias for --self-test
@@ -322,6 +328,143 @@ assert_no_singular_rtg_test_files() {
   if [ -n "$bad" ]; then
     die "singular '*_rtg_test.zed' file(s) found (must end in '_rtg_tests.zed' so CI executes them):\n${bad}"
   fi
+}
+
+report_unrun_zed_tests_mains() {
+  cd "$REPO_ROOT"
+  python3 - <<'PY'
+import glob
+import os
+import re
+
+all_tests = sorted(glob.glob(os.path.join("zed", "tests", "**", "*.zed"), recursive=True))
+all_repo = sorted(glob.glob(os.path.join("zed", "**", "*.zed"), recursive=True))
+
+import_re = re.compile(r'^\s*import\s+([A-Za-z0-9_.]+)', re.M)
+imported_stems = set()
+for path in all_repo:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for m in import_re.finditer(fh.read()):
+            for part in m.group(1).split("."):
+                imported_stems.add(part)
+
+main_re = re.compile(
+    r'^\s*(?:fn\s+)?main\s*\([^)]*\)\s*->\s*(?:int|i64|i32|u64|u32|f64)\b',
+    re.M,
+)
+
+unrun = []
+for path in all_tests:
+    base = os.path.basename(path)
+    if base.endswith("_rtg_tests.zed"):
+        continue
+    stem = os.path.splitext(base)[0]
+    if stem in imported_stems:
+        continue
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        if main_re.search(fh.read()):
+            unrun.append(path.replace(os.sep, "/"))
+
+print(f"=== Unrun zed/tests/ files with numeric main() lacking *_rtg_tests.zed ({len(unrun)}) ===")
+for item in unrun:
+    print(f"  UNRUN_MAIN  {item}")
+PY
+}
+
+run_t224_compiler_probes() {
+  require_explicit_compiler "--check-t224-probes"
+  local cc_bin
+  cc_bin="$(resolve_cc)"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dir:-}"' RETURN
+
+  local rt_obj="${RT_SHIM_OBJ:-}"
+  local main_obj="${MAIN_SHIM_OBJ:-}"
+  if [ -z "$rt_obj" ]; then
+    rt_obj="$tmp_dir/rt_shim.o"
+    "$cc_bin" -std=gnu11 -O2 -Wall -Wextra -Werror -c \
+      "$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$rt_obj"
+  fi
+  if [ -z "$main_obj" ]; then
+    main_obj="$tmp_dir/main_shim.o"
+    cat >"$tmp_dir/main_shim.c" <<'CEOF'
+extern long long zed_main(int argc, char **argv);
+int main(int argc, char **argv) { return (int)zed_main(argc, argv); }
+CEOF
+    "$cc_bin" -std=gnu11 -O2 -Wall -Wextra -Werror -c "$tmp_dir/main_shim.c" -o "$main_obj"
+  fi
+
+  local fails=0
+
+  # Probe 1 (S409): bare operators `(-)` / `min` / `(+)` as first-class function values
+  cat >"$tmp_dir/probe_s409.zed" <<'ZEOF'
+PortCaps = [];
+struct Ops { f_sub: (int, int) -> int, f_min: (int, int) -> int, f_add: (int, int) -> int }
+apply2(f: (int, int) -> int, a: int, b: int) -> int = f(a, b);
+main() -> int {
+    ops = Ops(f_sub: (-), f_min: min, f_add: (+));
+    fs = ops.f_sub;
+    fm = ops.f_min;
+    fa = ops.f_add;
+    if fs(10, 3) == 7 && fm(10, 3) == 3 && fa(10, 3) == 13
+        && apply2((-), 10, 3) == 7 && apply2(min, 10, 3) == 3 { 0 } else { 1 }
+}
+ZEOF
+  if "$COMPILER" check "$tmp_dir/probe_s409.zed" >/dev/null 2>&1 \
+    && "$COMPILER" emit-obj "$tmp_dir/probe_s409.zed" "$tmp_dir/probe_s409.o" >/dev/null 2>&1 \
+    && "$cc_bin" -no-pie "$tmp_dir/probe_s409.o" "$rt_obj" "$main_obj" -o "$tmp_dir/probe_s409" >/dev/null 2>&1 \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$tmp_dir/probe_s409" >/dev/null 2>&1; then
+    echo "T224_PROBE_PASS  S409 (bare operator values)"
+  else
+    echo "T224_PROBE_FAIL  S409 (bare operator values: compiler fault still present)"
+    fails=$((fails + 1))
+  fi
+
+  # Probe 2 (S410): `[k, 2] >< (div)` with runtime k = -7 must yield -4 (not -3)
+  cat >"$tmp_dir/probe_s410.zed" <<'ZEOF'
+PortCaps = [];
+neg_val(x: int) -> int = 0 - x;
+main() -> int {
+    k = neg_val(7);
+    q1 = [k, 2] >< (div);
+    q2 = [2].foldl(k, (div));
+    if q1 == -4 && q2 == -4 { 0 } else { 1 }
+}
+ZEOF
+  if "$COMPILER" check "$tmp_dir/probe_s410.zed" >/dev/null 2>&1 \
+    && "$COMPILER" emit-obj "$tmp_dir/probe_s410.zed" "$tmp_dir/probe_s410.o" >/dev/null 2>&1 \
+    && "$cc_bin" -no-pie "$tmp_dir/probe_s410.o" "$rt_obj" "$main_obj" -o "$tmp_dir/probe_s410" >/dev/null 2>&1 \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$tmp_dir/probe_s410" >/dev/null 2>&1; then
+    echo "T224_PROBE_PASS  S410 ([k, 2] >< (div) with k=-7 == -4)"
+  else
+    echo "T224_PROBE_FAIL  S410 ([k, 2] >< (div) with k=-7 != -4: compiler fault still present)"
+    fails=$((fails + 1))
+  fi
+
+  # Probe 3 (C129): passing an overloaded function name where the second overload matches
+  cat >"$tmp_dir/probe_c129.zed" <<'ZEOF'
+PortCaps = [];
+local ov_score(s: Utf8String) -> int = s.len;
+local ov_score(x: int) -> int = x * 2 + 1;
+local apply_i(f: int -> int, x: int) -> int = f(x);
+local apply_s(f: Utf8String -> int, s: Utf8String) -> int = f(s);
+main() -> int {
+    if apply_i(ov_score, 10) == 21 && apply_s(ov_score, "hello") == 5 { 0 } else { 1 }
+}
+ZEOF
+  if "$COMPILER" check "$tmp_dir/probe_c129.zed" >/dev/null 2>&1 \
+    && "$COMPILER" emit-obj "$tmp_dir/probe_c129.zed" "$tmp_dir/probe_c129.o" >/dev/null 2>&1 \
+    && "$cc_bin" -no-pie "$tmp_dir/probe_c129.o" "$rt_obj" "$main_obj" -o "$tmp_dir/probe_c129" >/dev/null 2>&1 \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$tmp_dir/probe_c129" >/dev/null 2>&1; then
+    echo "T224_PROBE_PASS  C129 (overloaded function name passed to HOF)"
+  else
+    echo "T224_PROBE_FAIL  C129 (overloaded function name passed to HOF: compiler fault still present)"
+    fails=$((fails + 1))
+  fi
+
+  echo "T224_PROBES_SUMMARY: failed=${fails}/3"
+  [ "$fails" -eq 0 ]
 }
 
 discover_suite_files() {
@@ -552,6 +695,7 @@ run_list_counts() {
   done < <(find zed/tests -type d | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/tests/"
   printf '  SUBTOTAL zed/tests/: %d files across %d leaf directories\n' "$suite_total" "$dir_count"
+  report_unrun_zed_tests_mains
   grand_total=$((grand_total + suite_total))
 
   echo "=== [2/5] zed/selfhost/**/tests/ (+ package *_test.zed / *_tests.zed / tests.zed) ==="
@@ -3591,6 +3735,8 @@ while [ $# -gt 0 ]; do
       MODE_STRICT_REACHABILITY=1
       shift
       ;;
+    --report-unrun-mains) MODE_REPORT_UNRUN_MAINS=1; shift ;;
+    --check-t224-probes) MODE_CHECK_T224_PROBES=1; shift ;;
     --check-exit-codes) MODE_CHECK_EXIT_CODES=1; shift ;;
     --exit-codes-dir)
       [ $# -ge 2 ] || die "--exit-codes-dir requires an argument"
@@ -3610,7 +3756,9 @@ if [ "$MODE_SELF_TEST" -eq 0 ] \
   && [ "$MODE_RUN_TESTS" -eq 0 ] \
   && [ "$MODE_RUN_RTG" -eq 0 ] \
   && [ "$MODE_CHECK_REACHABILITY" -eq 0 ] \
-  && [ "$MODE_CHECK_EXIT_CODES" -eq 0 ]; then
+  && [ "$MODE_CHECK_EXIT_CODES" -eq 0 ] \
+  && [ "$MODE_REPORT_UNRUN_MAINS" -eq 0 ] \
+  && [ "$MODE_CHECK_T224_PROBES" -eq 0 ]; then
   die "no action mode selected (pass --list-counts, --manifest, --check-only, --run-tests, --run-rtg, --check-reachability, --check-exit-codes, or --self-test)"
 fi
 
@@ -3624,4 +3772,6 @@ fi
 [ "$MODE_RUN_RTG" -eq 1 ] && run_rtg_tests
 [ "$MODE_CHECK_REACHABILITY" -eq 1 ] && run_check_reachability
 [ "$MODE_CHECK_EXIT_CODES" -eq 1 ] && run_check_exit_codes
+[ "$MODE_REPORT_UNRUN_MAINS" -eq 1 ] && report_unrun_zed_tests_mains
+[ "$MODE_CHECK_T224_PROBES" -eq 1 ] && run_t224_compiler_probes
 exit 0
