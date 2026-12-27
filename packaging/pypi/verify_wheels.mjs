@@ -276,7 +276,7 @@ try {
     }
     for (const entName of entries.keys()) {
       if (!seenInRecord.has(entName)) fail(`${whlName}: file ${entName} missing from RECORD`);
-      if (/(^|\/)(bin|scripts)\/lib(\/|$)/i.test(entName)) {
+      if (/(^|\/)(bin|scripts)\/lib(?:64)?(\/|$)/i.test(entName)) {
         fail(`${whlName}: forbidden bin/lib or scripts/lib path in wheel: ${entName}`);
       }
     }

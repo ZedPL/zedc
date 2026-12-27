@@ -557,6 +557,9 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     await fsp.writeFile(path.join(fakeRepo, "README.md"), "# mock\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), realVersionInfoBefore, "utf8");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/boot_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/cross_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedi_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedsh_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(
       path.join(fakeRepo, "zed/selfhost/stage1_driver/rt_shim.c"),
       "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n",
@@ -722,6 +725,9 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     const origVerInfo = await fsp.readFile(path.join(repoRoot, "zed/selfhost/zedc/version_info.zed"), "utf8");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), origVerInfo, "utf8");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/boot_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/cross_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedi_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedsh_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(
       path.join(fakeRepo, "zed/selfhost/stage1_driver/rt_shim.c"),
       "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n",

@@ -112,7 +112,8 @@ const CANONICAL_BACKEND_STEMS = [
   const siteSh = await fsp.readFile(path.join(repoRoot, "docs/site/install.sh"), "utf8");
   assert.equal(pkgSh, siteSh, "packaging/install.sh and docs/site/install.sh must be byte-identical");
   assert.ok(
-    /while\s+\[\s*"\$NORM_INSTALL_DIR"\s*!=\s*"\/"\s*\]/.test(pkgSh),
+    (/while\s+\[\s*"\$_p"\s*!=\s*"\/"\s*\]/.test(pkgSh) && pkgSh.includes('NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"'))
+      || /while\s+\[\s*"\$NORM_INSTALL_DIR"\s*!=\s*"\/"\s*\]/.test(pkgSh),
     "install.sh must use a POSIX while loop to strip ALL trailing slashes from INSTALL_DIR",
   );
   assert.ok(pkgSh.includes('ZED_LIB_DIR:-$DEFAULT_BACKENDS_DIR'), "install.sh must support ZED_LIB_DIR override");

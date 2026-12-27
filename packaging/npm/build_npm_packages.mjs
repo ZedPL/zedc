@@ -52,10 +52,12 @@ const PLATFORMS = [
 const optionalDependencies = {};
 
 for (const p of PLATFORMS) {
-  const srcBinLib = path.join(binariesRoot, p.dir, "bin", "lib");
-  if (fs.existsSync(srcBinLib)) {
-    console.error(`build_npm_packages: ERROR: forbidden bin/lib directory present for ${p.pkg}: ${srcBinLib}`);
-    process.exit(1);
+  for (const badSub of ["lib", "lib64"]) {
+    const srcBinLib = path.join(binariesRoot, p.dir, "bin", badSub);
+    if (fs.existsSync(srcBinLib)) {
+      console.error(`build_npm_packages: ERROR: forbidden bin/${badSub} directory present for ${p.pkg}: ${srcBinLib}`);
+      process.exit(1);
+    }
   }
   const pkgDir = path.join(outDir, p.pkg.replace("@zedpl/", "pkg-"));
   const binDir = path.join(pkgDir, "bin");
@@ -154,9 +156,11 @@ for (const p of PLATFORMS) {
       }
     }
   }
-  if (fs.existsSync(path.join(pkgDir, "bin", "lib"))) {
-    console.error(`build_npm_packages: ERROR: forbidden bin/lib created in ${pkgDir}`);
-    process.exit(1);
+  for (const badSub of ["lib", "lib64"]) {
+    if (fs.existsSync(path.join(pkgDir, "bin", badSub))) {
+      console.error(`build_npm_packages: ERROR: forbidden bin/${badSub} created in ${pkgDir}`);
+      process.exit(1);
+    }
   }
 
   const manifest = {

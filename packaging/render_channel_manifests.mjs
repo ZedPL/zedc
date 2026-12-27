@@ -55,7 +55,7 @@ function render(srcRel, dstRel) {
       `Unexpanded placeholder(s) in ${srcRel} -> ${dstRel}: ${[...new Set(leftover)].join(", ")}`,
     );
   }
-  if (/(^|[^A-Za-z0-9_])bin[\\/]lib([\\/]|$)|\/usr\/bin\/lib|%\{_bindir\}\/lib/i.test(txt)) {
+  if (/(^|[^A-Za-z0-9_])bin[\\/]+lib(?:64)?([\\/]|$)|\/usr\/bin\/+lib(?:64)?|%\{_bindir\}\/+lib(?:64)?/i.test(txt)) {
     throw new Error(`Forbidden bin/lib path detected in rendered manifest ${srcRel} -> ${dstRel}`);
   }
   if (/\bln\s+-sf?\s+zedc\b/.test(txt)) {
