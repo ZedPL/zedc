@@ -1,0 +1,376 @@
+//! Pure inline `@hash("...")` import pin verification and `zed.pins` lockfile validation (`S206` HIGH,
+//! `PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Uses `hash.hasher` (`BLAKE3-256`, domain `#source`, tag `0xB1`) to verify inline `@hash("<64-hex>")`
+//! import pins and `zed.pins` `<kind> <64-lowercase-hex> <key>` entries fail-closed.
+
+PortCaps = [];
+
+import hash.hasher.{hasher_new};
+import span.source_file.{utf8_byte_slice};
+import span.types.{span_int_to_dec};
+import stage1_driver.caps_grants.{ParsedManifest, check_dep_foreign_grants};
+import stage1_driver.manifest_roots.{
+    fallback_import_candidates,
+    mod_name_to_rel_path,
+    prelude_import_candidates,
+    selfhost_import_candidates,
+    split_mod_pkg_prefix,
+};
+import stage1_driver.mod_topo.{join_dir_rel};
+
+local PIN_K = {
+    #cr -> 13,
+    #space -> 32,
+    #dquote -> 34,
+    #digit0 -> 48,
+    #digit9 -> 57,
+    #lowerA -> 97,
+    #lowerF -> 102,
+    #hexLen -> 64,
+    #tagPin -> 177,
+};
+
+local b_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+/// Strips surrounding `"` quotes from a raw `@hash("...")` pin token literal.
+unquote_pin_lit(raw: Utf8String) -> Utf8String = if raw.byte_len >= 2
+    && b_at(raw, 0) == PIN_K[#dquote]
+    && b_at(raw, raw.byte_len - 1) == PIN_K[#dquote] {
+    utf8_byte_slice(raw, 1, raw.byte_len - 1) else #none -> @sentinel raw
+} else { raw };
+
+/// Returns `true` iff [hex] is strictly 64 lowercase ASCII hexadecimal characters (`[0-9a-f]{64}`).
+is_valid_pin_hex(hex: Utf8String) -> bool = hex.byte_len == PIN_K[#hexLen]
+    && loop i {
+        initial .ok = true;
+        while i < hex.byte_len && ok;
+        b = b_at(hex, i);
+        ok' = b >= PIN_K[#digit0] && b <= PIN_K[#digit9] || b >= PIN_K[#lowerA] && b <= PIN_K[#lowerF];
+    }.ok;
+
+/// Computes the deterministic framed BLAKE3-256 lowercase hex digest of module source text [src].
+compute_module_pin_hex(src: Utf8String) -> Utf8String = hasher_new(#source)
+    .write_tag(PIN_K[#tagPin])
+    .write_str(src).finish.to_hex;
+
+/// Sorts UTF-8 keys in ascending byte order (`O(n^2)` insertion sort for small package file lists).
+local sort_keys(xs: [Utf8String]) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < xs.len;
+    cur = xs[i];
+    pos = loop j {
+        initial .ins = out.len;
+        while j < out.len && ins == out.len;
+        if cur < out[j] {
+            ins' = j;
+        };
+    }.ins;
+    out' = out.slice(0, pos).push(cur) ++ out.slice(pos, out.len);
+}.out;
+
+/// Computes the canonical framed BLAKE3-256 byte-tree digest across sorted `(rel_path, content)` entries of
+/// one dependency package (`zed.pins` `bytes` entry verification).
+compute_dep_bytes_pin_hex(entries: Map(Utf8String, Utf8String)) -> Utf8String {
+    ks = sort_keys(entries.keys());
+    h = loop i {
+        initial .cur = hasher_new(#source).write_tag(PIN_K[#tagPin]).write_u64(ks.len);
+        while i < ks.len;
+        k = ks[i];
+        v = entries.get(k) else #notFound -> @sentinel "";
+        cur' = cur.write_u8(0).write_str(k).write_str(v);
+    }.cur;
+    h.finish.to_hex
+}
+
+/// Verifies one inline `@hash(raw_pin)` annotation on `import <target_mod>` inside [caller_mod] against the
+/// actual BLAKE3-256 digest [actual_hex] of [target_mod].
+verify_inline_pin_hex(
+    caller_mod: Utf8String,
+    target_mod: Utf8String,
+    raw_pin: Utf8String,
+    actual_hex: Utf8String,
+) -> #ok | #pinErr(Utf8String) {
+    hex = unquote_pin_lit(raw_pin);
+    if !is_valid_pin_hex(hex) {
+        #pinErr(
+            "E_PIN_INVALID: malformed @hash pin `"
+                ++ hex
+                ++ "` on import `"
+                ++ target_mod
+                ++ "` in `"
+                ++ caller_mod
+                ++ "` (expected 64 lowercase hex characters)",
+        )
+    } else if hex != actual_hex {
+        #pinErr(
+            "E_PIN_MISMATCH: @hash pin mismatch for `"
+                ++ target_mod
+                ++ "` imported by `"
+                ++ caller_mod
+                ++ "` (expected `"
+                ++ hex
+                ++ "`, actual `"
+                ++ actual_hex
+                ++ "`)",
+        )
+    } else { #ok }
+}
+
+local is_valid_pin_kind(k: Utf8String) -> bool = k == "bytes" || k == "export" || k == "dep";
+
+local trim_cr(line: Utf8String) -> Utf8String = if line.byte_len > 0
+    && b_at(line, line.byte_len - 1) == PIN_K[#cr] {
+    utf8_byte_slice(line, 0, line.byte_len - 1) else #none -> @sentinel line
+} else { line };
+
+local pin_ln_err(ln: int, msg: Utf8String) -> Utf8String = "E_PIN_INVALID: zed.pins:"
+    ++ span_int_to_dec(ln)
+    ++ ": "
+    ++ msg;
+
+/// Parses and verifies every line of a `zed.pins` lockfile against computed dependency byte hashes
+/// [dep_bytes_hashes] and module pin hashes [mod_pin_hashes] (`S206` HIGH).
+verify_pins_file_text(
+    pins_text: Utf8String,
+    dep_bytes_hashes: Map(Utf8String, Utf8String),
+    mod_pin_hashes: Map(Utf8String, Utf8String),
+) -> #ok | #pinErr(Utf8String) {
+    raw_lines = pins_text.split("\n");
+    lim = if raw_lines.len > 0 && raw_lines[raw_lines.len - 1] == "" { raw_lines.len - 1 } else {
+        raw_lines.len
+    };
+    st = loop i {
+        initial .seen: Set(Utf8String) = Set();
+        initial .err = "";
+        while i < lim && i < raw_lines.len && err == "";
+        ln = i + 1;
+        line = trim_cr(raw_lines[i]);
+        if line == "" {
+            err' = pin_ln_err(ln, "blank lines are not permitted in `zed.pins`");
+        } else {
+            parts = line.split(" ");
+            bad_fmt = "expected `<kind> <64-lowercase-hex> <key>` separated by single spaces";
+            if parts.len != 3 {
+                err' = pin_ln_err(ln, bad_fmt);
+            } else {
+                (kind, hex, key) = (parts[0], parts[1], parts[2]);
+                if kind == "" || hex == "" || key == "" {
+                    err' = pin_ln_err(ln, bad_fmt);
+                } else {
+                    dk = kind ++ ":" ++ key;
+                    if !is_valid_pin_kind(kind) {
+                        err' = pin_ln_err(ln, "invalid pin kind `" ++ kind ++ "`");
+                    } else if !is_valid_pin_hex(hex) {
+                        err' = pin_ln_err(
+                            ln,
+                            "invalid digest `" ++ hex ++ "` (expected 64 lowercase hex chars)",
+                        );
+                    } else if seen.contains(dk) {
+                        err' = pin_ln_err(ln, "duplicate pin entry `" ++ kind ++ " " ++ key ++ "`");
+                    } else {
+                        seen' = seen.insert(dk);
+                        if kind == "bytes" {
+                            match dep_bytes_hashes.get(key) {
+                                #notFound -> {},
+                                actual -> if actual != hex {
+                                    err' = "E_PIN_MISMATCH: zed.pins `bytes` digest mismatch for `"
+                                        ++ key
+                                        ++ "` (expected `"
+                                        ++ hex
+                                        ++ "`, actual `"
+                                        ++ actual
+                                        ++ "`)";
+                                },
+                            };
+                        } else if kind == "export" {
+                            match mod_pin_hashes.get(key) {
+                                #notFound -> {},
+                                actual -> if actual != hex {
+                                    err' = "E_PIN_MISMATCH: zed.pins `export` digest mismatch for `"
+                                        ++ key
+                                        ++ "` (expected `"
+                                        ++ hex
+                                        ++ "`, actual `"
+                                        ++ actual
+                                        ++ "`)";
+                                },
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if st.err != "" then #pinErr(st.err) else #ok
+}
+
+/// Computes `dep_bytes_hashes` from [dep_files] and `mod_pin_hashes` from [srcs], then validates [pins_text]
+/// via [verify_pins_file_text] (`S206` HIGH).
+verify_workspace_pins_on_load(
+    pins_text: Utf8String,
+    dep_files: Map(Utf8String, Map(Utf8String, Utf8String)),
+    srcs: Map(Utf8String, Utf8String),
+) -> #ok | #pinErr(Utf8String) {
+    dks = dep_files.keys();
+    dhashes = loop i {
+        initial .m: Map(Utf8String, Utf8String) = Map();
+        while i < dks.len;
+        k = dks[i];
+        m' = match dep_files.get(k) { #notFound -> m, fs -> m.set(k, compute_dep_bytes_pin_hex(fs)) };
+    }.m;
+    sks = srcs.keys();
+    mhashes = loop i {
+        initial .m: Map(Utf8String, Utf8String) = Map();
+        while i < sks.len;
+        k = sks[i];
+        m' = match srcs.get(k) { #notFound -> m, s -> m.set(k, compute_module_pin_hex(s)) };
+    }.m;
+    verify_pins_file_text(pins_text, dhashes, mhashes)
+}
+
+/// Discovered root directories for disk workspace closure loading.
+struct DiskRoots { base: Utf8String, libzed: Utf8String, selfhost: Utf8String, prelude: Utf8String }
+
+/// Worklist item tracking module identity, owning package directory, alias prefix, and ancestor grant gates.
+struct LoadItem {
+    mname: Utf8String,
+    fpath: Utf8String,
+    pkg_dir: Utf8String,
+    pkg_pfx: Utf8String,
+    root_dep: Utf8String,
+    g_checks: [(Utf8String, Map(Utf8String, Set(Utf8String)))],
+}
+
+/// Returns an empty [ParsedManifest] for packages without a `zed.manifest`.
+empty_parsed_manifest() -> ParsedManifest = ParsedManifest(deps: Map(), grants_raw: "", grants: Map());
+
+/// Builds a [LoadItem] for a manifest-declared dependency import [dep] (`S215`/`S207`).
+make_dep_load_item(
+    cur: LoadItem,
+    pkg: Utf8String,
+    dep: Utf8String,
+    dep_root: Utf8String,
+    fpath: Utf8String,
+    grants: Map(Utf8String, Set(Utf8String)),
+) -> LoadItem = LoadItem(
+    mname: if cur.pkg_pfx == "" then dep else cur.pkg_pfx ++ "." ++ dep,
+    fpath:,
+    pkg_dir: dep_root,
+    pkg_pfx: if cur.pkg_pfx == "" then pkg else cur.pkg_pfx ++ "." ++ pkg,
+    root_dep: if cur.root_dep != "" then cur.root_dep else pkg,
+    g_checks: cur.g_checks.push((pkg, grants)),
+);
+
+/// Builds a [LoadItem] for a sibling module inside the same dependency package [cur].
+make_sib_load_item(cur: LoadItem, dep: Utf8String, fpath: Utf8String) -> LoadItem = LoadItem(
+    mname: cur.pkg_pfx ++ "." ++ dep,
+    fpath:,
+    pkg_dir: cur.pkg_dir,
+    pkg_pfx: cur.pkg_pfx,
+    root_dep: cur.root_dep,
+    g_checks: cur.g_checks,
+);
+
+/// Builds a root/fallback [LoadItem] for stdlib, prelude, selfhost, or workspace-root module [dep].
+make_fb_load_item(dep: Utf8String, fpath: Utf8String, base: Utf8String) -> LoadItem = LoadItem(
+    mname: dep,
+    fpath:,
+    pkg_dir: base,
+    pkg_pfx: "",
+    root_dep: "",
+    g_checks: [],
+);
+
+/// Verifies every enclosing package's capability grants for [item] against source [text] (`S207`).
+check_load_item_grants(item: LoadItem, text: Utf8String) -> #ok | #grantErr(Utf8String) {
+    err = loop k {
+        initial .e = "";
+        while k < item.g_checks.len && e == "";
+        (dp, gm) = item.g_checks[k];
+        e' = match check_dep_foreign_grants(gm, dp, item.mname, text) { #ok -> e, #grantErr(msg) -> msg };
+    }.e;
+    if err != "" then #grantErr(err) else #ok
+}
+
+/// Records dependency module [item]'s source [text] under its root dependency alias for `zed.pins` hashing.
+record_dep_source(
+    dep_files: Map(Utf8String, Map(Utf8String, Utf8String)),
+    item: LoadItem,
+    text: Utf8String,
+) -> Map(Utf8String, Map(Utf8String, Utf8String)) = if item.root_dep == "" { dep_files } else {
+    cur_m: Map(Utf8String, Utf8String) = dep_files.get(item.root_dep) else #notFound -> @sentinel Map();
+    dep_files.set(item.root_dep, cur_m.set(item.mname, text))
+};
+
+/// Returns ordered `(candidate_paths, fallback_path)` for non-dependency module [mod_name].
+plan_fallback_disk_paths(cur_dir: Utf8String, roots: DiskRoots, mod_name: Utf8String) -> (
+    [Utf8String],
+    Utf8String,
+) {
+    rel_path = mod_name_to_rel_path(mod_name);
+    (pkg, pkg_rel) = split_mod_pkg_prefix(mod_name);
+    if pkg == "libzed" && roots.libzed != "" {
+        lp = join_dir_rel(roots.libzed, pkg_rel);
+        ([lp], lp)
+    } else {
+        c0: [Utf8String] = if cur_dir != "" && cur_dir != roots.base {
+            [join_dir_rel(cur_dir, rel_path)]
+        } else { [] };
+        c1 = c0
+            ++ fallback_import_candidates(roots.base, mod_name, rel_path)
+            ++ prelude_import_candidates(roots.prelude, mod_name, rel_path)
+            ++ selfhost_import_candidates(roots.selfhost, mod_name, rel_path);
+        (c1, join_dir_rel(roots.base, rel_path))
+    }
+}
+
+/// Returns ordered candidate [LoadItem]s (plus a fallback [LoadItem]) for import [dep] emitted by [cur].
+plan_import_candidates(
+    cur: LoadItem,
+    cur_dir: Utf8String,
+    cur_pm: ParsedManifest,
+    roots: DiskRoots,
+    dep: Utf8String,
+) -> ([LoadItem], LoadItem) {
+    (pkg, pkg_rel) = split_mod_pkg_prefix(dep);
+    rel_path = mod_name_to_rel_path(dep);
+    if cur_pm.deps.contains(pkg) {
+        dep_root = cur_pm.deps.get(pkg);
+        p1 = join_dir_rel(dep_root, pkg_rel);
+        p2 = join_dir_rel(dep_root, rel_path);
+        i1 = make_dep_load_item(cur, pkg, dep, dep_root, p1, cur_pm.grants);
+        ([i1, make_dep_load_item(cur, pkg, dep, dep_root, p2, cur_pm.grants)], i1)
+    } else {
+        (fb_paths, fb_def) = plan_fallback_disk_paths(cur_dir, roots, dep);
+        c0: [LoadItem] = if cur.pkg_pfx != "" {
+            [
+                make_sib_load_item(cur, dep, join_dir_rel(cur_dir, rel_path)),
+                make_sib_load_item(cur, dep, join_dir_rel(cur.pkg_dir, rel_path)),
+            ]
+        } else { [] };
+        c1 = loop k {
+            initial .out = c0;
+            while k < fb_paths.len;
+            out' = out.push(make_fb_load_item(dep, fb_paths[k], roots.base));
+        }.out;
+        (c1, make_fb_load_item(dep, fb_def, roots.base))
+    }
+}
+
+/// Returns `true` iff [bs] starts with an ELF `ET_EXEC` or Mach-O 64 `MH_EXECUTE` header.
+output_bin_is_exec(bs: [int[0..=255]]) -> bool = bs.len > 16
+    && bs[0] == 127
+    && bs[1] == 69
+    && bs[2] == 76
+    && bs[3] == 70
+    && bs[16] == 2
+    || bs.len > 15
+        && bs[0] == 207
+        && bs[1] == 250
+        && bs[2] == 237
+        && bs[3] == 254
+        && bs[12] == 2
+        && bs[13] == 0
+        && bs[14] == 0
+        && bs[15] == 0;
