@@ -345,6 +345,113 @@ try {
     assert.equal(res.status, 0, `expected token-audit PASS, got ${res.status}\nstderr:\n${res.stderr}`);
   });
 
+  // 4g. L128: subtype bar `//-`, non-ASCII & non-BMP char literals, unprefixed `println!` / multiline
+  //     `dbg_trace` sandwiched inside `"{ /-"` ... `"-/ }"`, import allowlist (`Init` vs `Lean`/`all`),
+  //     and L141/L142 deep nesting + linear time on repeated `{"`.
+  await testCase("L128(a) subtype bar `//-` cannot open a block comment to hide debug.skipKernelTC", async () => {
+    const file = path.join(tmpDir, "l128_subtype_slash_dash.lean");
+    await fs.writeFile(
+      file,
+      [
+        "def T := {x : Int //-x = 1}",
+        "set_option debug.skipKernelTC true",
+        "-- -/",
+        "theorem ok_after_subtype : 1 = 1 := rfl",
+        "",
+      ].join("\n"),
+    );
+    const res = await runCmd("node", [auditJs, "token-audit", file]);
+    assert.notEqual(res.status, 0, `expected token-audit failure for //- bypass, got 0`);
+    assert.match(res.stderr, /forbidden zero-trust token `debug\.skipKernelTC`/);
+  });
+
+  await testCase("L128(b) non-ASCII and non-BMP char literals next to '\"' cannot open a string to hide axiom", async () => {
+    for (const [label, ch] of [["alpha", "α"], ["emoji", "😀"]]) {
+      const file = path.join(tmpDir, `l128_char_${label}.lean`);
+      await fs.writeFile(
+        file,
+        [
+          `def cs1 := ['${ch}','"']`,
+          "axiom hidden_char_ax : False",
+          `def cs2 := ['"','${ch}']`,
+          "",
+        ].join("\n"),
+      );
+      const res = await runCmd("node", [auditJs, "token-audit", file]);
+      assert.notEqual(res.status, 0, `expected token-audit failure for ${label} char literal, got 0`);
+      assert.match(res.stderr, /forbidden zero-trust token `axiom`/);
+    }
+  });
+
+  await testCase("L128(c) bare println!/dbg_trace interpolation caught even when sandwiched between '\"{ /-\"' and '\"-/ }\"'", async () => {
+    const cases = [
+      [
+        "println_sandwich.lean",
+        [
+          'def a : String := "{ /-"',
+          'def hidden : IO Unit := println! "{(sorry : Nat)}"',
+          'def b : String := "-/ }"',
+          "",
+        ],
+      ],
+      [
+        "dbg_trace_multiline_sandwich.lean",
+        [
+          'def a : String := "{ /-"',
+          "def h (n : Nat) : Nat :=",
+          "  dbg_trace",
+          '    "{(sorry : Nat)}"; n',
+          'def b : String := "-/ }"',
+          "",
+        ],
+      ],
+    ];
+    for (const [fname, lines] of cases) {
+      const file = path.join(tmpDir, fname);
+      await fs.writeFile(file, lines.join("\n"));
+      const res = await runCmd("node", [auditJs, "token-audit", file]);
+      assert.notEqual(res.status, 0, `expected token-audit failure for ${fname}, got 0`);
+      assert.match(res.stderr, /forbidden zero-trust token `sorry`/);
+    }
+  });
+
+  await testCase("L128 import allowlist accepts literal `import Init` and rejects `import Lean`, `import «Lean»`, `import all`, `meta import Init`", async () => {
+    const okFile = path.join(tmpDir, "l128_import_init_ok.lean");
+    await fs.writeFile(okFile, "import Init\ntheorem init_ok : 1 = 1 := rfl\n");
+    const okRes = await runCmd("node", [auditJs, "token-audit", okFile]);
+    assert.equal(okRes.status, 0, `expected import Init PASS, got rc=${okRes.status}\n${okRes.stderr}`);
+
+    for (const [name, src] of [
+      ["lean", "import Lean\ntheorem t : 1 = 1 := rfl\n"],
+      ["guil_lean", "import «Lean»\ntheorem t : 1 = 1 := rfl\n"],
+      ["guil_init", "import «Init»\ntheorem t : 1 = 1 := rfl\n"],
+      ["all", "import all Init\ntheorem t : 1 = 1 := rfl\n"],
+      ["meta_init", "meta import Init\ntheorem t : 1 = 1 := rfl\n"],
+    ]) {
+      const badFile = path.join(tmpDir, `l128_import_bad_${name}.lean`);
+      await fs.writeFile(badFile, src);
+      const badRes = await runCmd("node", [auditJs, "token-audit", badFile]);
+      assert.notEqual(badRes.status, 0, `expected refusal for import case ${name}, got 0`);
+      assert.match(badRes.stderr, /forbidden zero-trust token `import/);
+    }
+  });
+
+  await testCase("L128/L141/L142 deep interpolated nesting catches sorry and repeated `{\"` runs in linear time", async () => {
+    const deepFile = path.join(tmpDir, "l141_deep_interp.lean");
+    await fs.writeFile(deepFile, 'def s := ' + 's!"{' .repeat(1500) + "(sorry : Nat)" + '}"'.repeat(1500) + "\n");
+    const deepRes = await runCmd("node", [auditJs, "token-audit", deepFile]);
+    assert.notEqual(deepRes.status, 0, "expected sorry caught at 1500 nesting depth");
+    assert.match(deepRes.stderr, /forbidden zero-trust token `sorry`/);
+
+    const expFile = path.join(tmpDir, "l142_linear_open_quotes.lean");
+    await fs.writeFile(expFile, 'def s := "' + '{"'.repeat(3000) + '"\n');
+    const t0 = Date.now();
+    const expRes = await runCmd("node", [auditJs, "token-audit", expFile]);
+    const elapsedMs = Date.now() - t0;
+    assert.equal(expRes.status, 0, `expected clean PASS on repeated '{"', got rc=${expRes.status}\n${expRes.stderr}`);
+    assert.ok(elapsedMs < 3000, `expected linear time (<3s) on 3000x '{"', took ${elapsedMs}ms`);
+  });
+
   // 5. --no-strict-axioms hardening: refused in CI, loud warning locally
   await testCase("L2 --no-strict-axioms is refused when CI=true", async () => {
     const res = await runCmd(

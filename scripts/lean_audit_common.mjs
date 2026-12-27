@@ -17,17 +17,48 @@ function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const ALLOWED_IMPORTS = new Set(
+  Array.isArray(PATTERNS_DATA.allowed_imports) ? PATTERNS_DATA.allowed_imports : ["Init"],
+);
 const CI_FORBID_TOKENS = [
   ...PATTERNS_DATA.core_soundness_tokens,
-  ...PATTERNS_DATA.ci_only_tokens,
+  ...PATTERNS_DATA.ci_only_tokens.filter((t) => t !== "import"),
 ];
 const FORBID = new RegExp(
   `(?<![\\p{L}\\p{N}_])(${CI_FORBID_TOKENS.map(escapeRegExp).join("|")})(?![\\p{L}\\p{N}_])`,
   "u",
 );
 const FORBID_DECIDE = /(?<![\p{L}\p{N}_])decide(?![\p{L}\p{N}_])/gu;
+const FORBID_IMPORT = /(?<![\p{L}\p{N}_])import(?![\p{L}\p{N}_])/gu;
 const FORBID_EVAL = /(?<![\p{L}\p{N}_])(#eval)(?![\p{L}\p{N}_])/u;
 const FORBID_IO = /(?<![\p{L}\p{N}_])(IO)(?![\p{L}\p{N}_])/u;
+
+function findForbiddenImport(rawCleanText, noGuilText) {
+  FORBID_IMPORT.lastIndex = 0;
+  const n = rawCleanText.length;
+  let m;
+  while ((m = FORBID_IMPORT.exec(noGuilText)) !== null) {
+    // Reject guillemet-wrapped `«import»` or module-system modifiers (`meta import`, `public import`, `private import`).
+    const before = noGuilText.slice(Math.max(0, m.index - 32), m.index).trimEnd();
+    if (/(?:^|[^\p{L}\p{N}_])(?:meta|public|private|all)$/u.test(before)) {
+      return { token: "import", index: m.index };
+    }
+    let j = m.index + m[0].length;
+    while (j < n && /\s/.test(rawCleanText[j])) j += 1;
+    let k = j;
+    while (k < n && !/[\s;(),{}\[\]]/.test(rawCleanText[k])) k += 1;
+    const rawMod = rawCleanText.slice(j, k);
+    const normMod = rawMod.replace(/[«»]/g, "");
+    if (normMod === "all") {
+      return { token: "import all", index: m.index };
+    }
+    // Only literal unquoted allowlisted imports (e.g. `import Init`) are accepted.
+    if (!rawMod || rawMod !== normMod || !ALLOWED_IMPORTS.has(rawMod)) {
+      return { token: "import", index: m.index };
+    }
+  }
+  return null;
+}
 
 function findDecideNative(cleanText) {
   FORBID_DECIDE.lastIndex = 0;
@@ -95,20 +126,25 @@ function isEvalAllowlisted(filePath) {
 }
 
 function findForbiddenToken(cleanText, filePath) {
-  const m = FORBID.exec(cleanText);
+  const noGuil = cleanText.replace(/[«»]/g, " ");
+  const m = FORBID.exec(noGuil);
   if (m) {
     return { token: m[1], index: m.index };
   }
-  const md = findDecideNative(cleanText);
+  const md = findDecideNative(noGuil);
   if (md) {
     return md;
   }
-  const me = FORBID_EVAL.exec(cleanText);
+  const mi = findForbiddenImport(cleanText, noGuil);
+  if (mi) {
+    return mi;
+  }
+  const me = FORBID_EVAL.exec(noGuil);
   if (me) {
     if (!isEvalAllowlisted(filePath)) {
       return { token: me[1], index: me.index };
     }
-    const mio = FORBID_IO.exec(cleanText);
+    const mio = FORBID_IO.exec(noGuil);
     if (mio) {
       return { token: mio[1], index: mio.index };
     }
@@ -120,6 +156,19 @@ const RAW_STR_PREV = /[\p{L}\p{N}_.']/u;
 const CHAR_LIT_PREV = /[\p{L}\p{N}_'»]/u;
 const DECL_NAME_RE = /^[A-Za-z0-9_.']+/;
 
+function prevCodePointMatches(src, i, re) {
+  if (i <= 0) return false;
+  const prevCode = src.charCodeAt(i - 1);
+  if (prevCode >= 0xdc00 && prevCode <= 0xdfff && i >= 2) {
+    const hi = src.charCodeAt(i - 2);
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      const cp = src.codePointAt(i - 2);
+      if (cp !== undefined) return re.test(String.fromCodePoint(cp));
+    }
+  }
+  return re.test(src[i - 1]);
+}
+
 function isRegularFile(p) {
   try {
     return fs.statSync(p).isFile();
@@ -129,21 +178,53 @@ function isRegularFile(p) {
 }
 
 const BARE_INTERP_KW_RE =
-  /(?:^|[^\p{L}\p{N}_])(throwError|throwErrorAt|logError|logErrorAt|logWarning|logWarningAt|logInfo|logInfoAt|logDbgTrace|dbg_trace|trace)(?![\p{L}\p{N}_])/u;
+  /(?:^|[^\p{L}\p{N}_])(throwError|throwErrorAt|throwUserError|logError|logErrorAt|logWarning|logWarningAt|logInfo|logInfoAt|logDbgTrace|dbg_trace|trace|println!|print!|eprintln!|eprint!|panic!|unreachable!|assert!)(?![\p{L}\p{N}_])/u;
 
-function hasBareInterpKeywordOnLine(src, quoteIdx) {
-  let lineStart = quoteIdx - 1;
-  while (lineStart >= 0 && src[lineStart] !== "\n") {
-    lineStart -= 1;
+function hasBareInterpKeywordBefore(src, quoteIdx) {
+  // Check the current line prefix AND up to two preceding lines (for multiline `dbg_trace\n  "..."` / `throwError\n  "..."`).
+  let start = quoteIdx - 1;
+  let nlSeen = 0;
+  while (start >= 0 && quoteIdx - start <= 256) {
+    if (src[start] === "\n") {
+      nlSeen += 1;
+      if (nlSeen > 2) break;
+    }
+    start -= 1;
   }
-  const prefix = src.slice(lineStart + 1, quoteIdx);
+  const prefix = src.slice(start + 1, quoteIdx);
   return BARE_INTERP_KW_RE.test(prefix);
 }
 
+const BARE_FAILED = null;
+
+function precomputeSuffixCounts(src) {
+  const n = src.length;
+  const remClose = new Int32Array(n + 1);
+  const remQuote = new Int32Array(n + 1);
+  for (let idx = n - 1; idx >= 0; idx -= 1) {
+    const c = src.charCodeAt(idx);
+    remClose[idx] = remClose[idx + 1] + (c === 125 ? 1 : 0); // '}'
+    remQuote[idx] = remQuote[idx + 1] + (c === 34 ? 1 : 0); // '"'
+  }
+  return { remClose, remQuote };
+}
+
+/**
+ * Iterative explicit-stack, memoized Lean 4 comment/string stripper (O(N), zero recursion cap).
+ * Resolves L128 (`//` before `/-`, full UTF-8/non-BMP char literals, bare interpolated strings),
+ * L141 (no nesting depth cliff / JS stack overflow), and L142 (memoized bare-interp speculation
+ * eliminates exponential backtracking).
+ */
 function stripLeanCommentsAndStrings(src, options = {}) {
   const bareInterpMode = options.bareInterpMode ?? "auto";
-  const out = [];
+  const bareMemo = options.bareMemo ?? new Map();
+  const suffixCounts = options.suffixCounts ?? precomputeSuffixCounts(src);
+  const collectPlainStringStarts = options.collectPlainStringStarts ?? null;
+  const startAtBareInterpQuote = options.startAtBareInterpQuote ?? -1;
+  const { remClose, remQuote } = suffixCounts;
+
   const n = src.length;
+  const out = [];
 
   function scanRawString(i) {
     let j = i + 1;
@@ -151,24 +232,27 @@ function stripLeanCommentsAndStrings(src, options = {}) {
       j += 1;
     }
     if (j >= n || src[j] !== '"') {
-      return -1;
+      return { matched: false, ok: false, nextIdx: -1 };
     }
     const hashes = j - (i + 1);
     const closing = '"' + "#".repeat(hashes);
+    const savedLen = out.length;
     out.push(" ".repeat(j - i + 1));
     let k = j + 1;
     while (k < n) {
       if (src.startsWith(closing, k)) {
         out.push(" ".repeat(closing.length));
-        return k + closing.length;
+        return { matched: true, ok: true, nextIdx: k + closing.length };
       }
       out.push(src[k] === "\n" ? "\n" : " ");
       k += 1;
     }
-    throw new Error("unterminated raw string literal");
+    out.length = savedLen;
+    return { matched: true, ok: false, nextIdx: -1 };
   }
 
   function scanPlainString(i) {
+    const savedLen = out.length;
     out.push(" ");
     let k = i + 1;
     while (k < n) {
@@ -186,234 +270,348 @@ function stripLeanCommentsAndStrings(src, options = {}) {
       out.push(c === "\n" ? "\n" : " ");
       k += 1;
     }
-    throw new Error("unterminated string literal");
+    out.length = savedLen;
+    return -1;
   }
 
-  function scanInterpString(i) {
-    // Handles Lean 4 interpolated strings: s!"...", m!"...", f!"..."
-    out.push("   ");
-    let k = i + 3;
-    while (k < n) {
-      const c = src[k];
-      if (c === "\\" && k + 1 < n) {
+  const frames = [];
+  let i = 0;
+  let openBraceNeed = 0;
+  let openInterpStrs = 0;
+  let speculativeCount = 0;
+
+  if (startAtBareInterpQuote >= 0) {
+    const cached = bareMemo.get(startAtBareInterpQuote);
+    if (cached === BARE_FAILED) {
+      return null;
+    }
+    if (cached !== undefined) {
+      return cached.text;
+    }
+    if (startAtBareInterpQuote >= n || src[startAtBareInterpQuote] !== '"') {
+      return null;
+    }
+    out.push(" ");
+    frames.push({
+      kind: "interp_str",
+      speculative: true,
+      startIdx: startAtBareInterpQuote,
+      savedOutLen: 0,
+      savedOpenBraceNeed: 0,
+      savedOpenInterpStrs: 0,
+      savedSpeculativeCount: 0,
+      rootSingle: true,
+    });
+    openInterpStrs = 1;
+    speculativeCount = 1;
+    i = startAtBareInterpQuote + 1;
+  } else {
+    frames.push({
+      kind: "code",
+      stopAtCloseBrace: false,
+      braceDepth: 0,
+      commentDepth: 0,
+    });
+  }
+
+  function rollbackOrThrow(errMsg) {
+    while (true) {
+      let sIdx = -1;
+      for (let f = frames.length - 1; f >= 0; f -= 1) {
+        if (frames[f].kind === "interp_str" && frames[f].speculative) {
+          sIdx = f;
+          break;
+        }
+      }
+      if (sIdx < 0) {
+        throw new Error(errMsg);
+      }
+      const spec = frames[sIdx];
+      bareMemo.set(spec.startIdx, BARE_FAILED);
+      frames.length = sIdx;
+      out.length = spec.savedOutLen;
+      openBraceNeed = spec.savedOpenBraceNeed;
+      openInterpStrs = spec.savedOpenInterpStrs;
+      speculativeCount = spec.savedSpeculativeCount;
+      if (spec.rootSingle) {
+        return false;
+      }
+      const plainEnd = scanPlainString(spec.startIdx);
+      if (plainEnd >= 0) {
+        i = plainEnd;
+        return true;
+      }
+      // Plain fallback was also unterminated; propagate rollback to outer speculative frame if any.
+      errMsg = "unterminated string literal";
+    }
+  }
+
+  while (frames.length > 0) {
+    if (speculativeCount > 0 && (openBraceNeed > remClose[i] || openInterpStrs > remQuote[i])) {
+      if (!rollbackOrThrow("unterminated bare interpolated string literal")) {
+        return null;
+      }
+      continue;
+    }
+
+    const top = frames[frames.length - 1];
+    if (top.kind === "interp_str") {
+      if (i >= n) {
+        if (!rollbackOrThrow("unterminated interpolated string literal")) {
+          return null;
+        }
+        continue;
+      }
+      const c = src[i];
+      if (c === "\\" && i + 1 < n) {
         out.push(" ");
-        out.push(src[k + 1] === "\n" ? "\n" : " ");
-        k += 2;
+        out.push(src[i + 1] === "\n" ? "\n" : " ");
+        i += 2;
         continue;
       }
       if (c === '"') {
         out.push(" ");
-        return k + 1;
+        i += 1;
+        frames.pop();
+        openInterpStrs -= 1;
+        if (top.speculative) {
+          speculativeCount -= 1;
+          const segText = out.slice(top.savedOutLen).join("");
+          bareMemo.set(top.startIdx, { endIdx: i, text: segText });
+          if (top.rootSingle) {
+            return segText;
+          }
+        }
+        continue;
       }
       if (c === "{") {
         out.push("{");
-        k = scanSegment(k + 1, true);
-        if (k >= n || src[k] !== "}") {
-          throw new Error("unterminated interpolation brace in interpolated string");
-        }
-        out.push("}");
-        k += 1;
+        i += 1;
+        frames.push({
+          kind: "code",
+          stopAtCloseBrace: true,
+          braceDepth: 0,
+          commentDepth: 0,
+        });
+        openBraceNeed += 1;
         continue;
       }
       out.push(c === "\n" ? "\n" : " ");
-      k += 1;
+      i += 1;
+      continue;
     }
-    throw new Error("unterminated interpolated string literal");
-  }
 
-  function tryScanBareInterpString(i) {
-    // Handles bare unprefixed Lean 4 interpolated strings such as `throwError "{"/-"}{"a"}"`.
-    // Speculatively parses `{...}` interpolation segments and rolls back cleanly if unmatched.
-    const savedLen = out.length;
-    try {
-      out.push(" ");
-      let k = i + 1;
-      while (k < n) {
-        const c = src[k];
-        if (c === "\\" && k + 1 < n) {
-          out.push(" ");
-          out.push(src[k + 1] === "\n" ? "\n" : " ");
-          k += 2;
-          continue;
+    // top.kind === "code"
+    if (i >= n) {
+      if (top.commentDepth > 0) {
+        if (!rollbackOrThrow("unterminated block comment")) {
+          return null;
         }
-        if (c === '"') {
-          out.push(" ");
-          return k + 1;
-        }
-        if (c === "{") {
-          out.push("{");
-          k = scanSegment(k + 1, true);
-          if (k >= n || src[k] !== "}") {
-            throw new Error("unterminated interpolation brace");
-          }
-          out.push("}");
-          k += 1;
-          continue;
-        }
-        out.push(c === "\n" ? "\n" : " ");
-        k += 1;
+        continue;
       }
-      throw new Error("unterminated bare interpolated string literal");
-    } catch {
-      out.length = savedLen;
-      return -1;
+      if (top.stopAtCloseBrace) {
+        if (!rollbackOrThrow("unterminated interpolation brace in interpolated string")) {
+          return null;
+        }
+        continue;
+      }
+      frames.pop();
+      break;
     }
-  }
 
-  function scanSegment(startIdx, stopAtCloseBrace) {
-    let i = startIdx;
-    let depth = 0;
-    let braceDepth = 0;
-
-    while (i < n) {
-      const ch = src[i];
-      if (depth > 0) {
-        if (src.startsWith("/-", i)) {
-          depth += 1;
-          out.push("  ");
-          i += 2;
-        } else if (src.startsWith("-/", i)) {
-          depth -= 1;
-          out.push("  ");
-          i += 2;
-        } else {
-          out.push(ch === "\n" ? "\n" : " ");
-          i += 1;
-        }
-        continue;
-      }
-
-      if (stopAtCloseBrace) {
-        if (ch === "{") {
-          braceDepth += 1;
-          out.push(ch);
-          i += 1;
-          continue;
-        }
-        if (ch === "}") {
-          if (braceDepth === 0) {
-            return i;
-          }
-          braceDepth -= 1;
-          out.push(ch);
-          i += 1;
-          continue;
-        }
-      }
-
-      // Line comment: -- ... \n
-      if (src.startsWith("--", i)) {
-        while (i < n && src[i] !== "\n") {
-          out.push(" ");
-          i += 1;
-        }
-        continue;
-      }
-
-      // Subtype bar token `//` must be consumed before `/-` so `//-x` cannot open a block comment (L128).
-      if (src.startsWith("//", i)) {
-        out.push("//");
-        i += 2;
-        continue;
-      }
-
-      // Block comment: /- ... -/ (nestable)
+    const ch = src[i];
+    if (top.commentDepth > 0) {
       if (src.startsWith("/-", i)) {
-        depth = 1;
+        top.commentDepth += 1;
         out.push("  ");
         i += 2;
+      } else if (src.startsWith("-/", i)) {
+        top.commentDepth -= 1;
+        out.push("  ");
+        i += 2;
+      } else {
+        out.push(ch === "\n" ? "\n" : " ");
+        i += 1;
+      }
+      continue;
+    }
+
+    if (top.stopAtCloseBrace) {
+      if (ch === "{") {
+        top.braceDepth += 1;
+        openBraceNeed += 1;
+        out.push(ch);
+        i += 1;
         continue;
       }
-
-      // Interpolated string literal: s!"...", m!"...", f!"..."
-      if (
-        (ch === "s" || ch === "m" || ch === "f") &&
-        (i === 0 || !RAW_STR_PREV.test(src[i - 1])) &&
-        i + 2 < n &&
-        src[i + 1] === "!" &&
-        src[i + 2] === '"'
-      ) {
-        i = scanInterpString(i);
+      if (ch === "}") {
+        if (top.braceDepth === 0) {
+          openBraceNeed -= 1;
+          frames.pop();
+          out.push("}");
+          i += 1;
+          continue;
+        }
+        top.braceDepth -= 1;
+        openBraceNeed -= 1;
+        out.push(ch);
+        i += 1;
         continue;
       }
+    }
 
-      // Raw string literal: r#*"..."#*
-      if (ch === "r" && (i === 0 || !RAW_STR_PREV.test(src[i - 1]))) {
-        const nextIdx = scanRawString(i);
-        if (nextIdx >= 0) {
-          i = nextIdx;
+    // Line comment: -- ... \n
+    if (src.startsWith("--", i)) {
+      while (i < n && src[i] !== "\n") {
+        out.push(" ");
+        i += 1;
+      }
+      continue;
+    }
+
+    // Subtype bar token `//` must be consumed before `/-` so `//-x` cannot open a block comment (L128).
+    if (src.startsWith("//", i)) {
+      out.push("//");
+      i += 2;
+      continue;
+    }
+
+    // Block comment: /- ... -/ (nestable)
+    if (src.startsWith("/-", i)) {
+      top.commentDepth = 1;
+      out.push("  ");
+      i += 2;
+      continue;
+    }
+
+    // Prefixed interpolated string literal: s!"...", m!"...", f!"..."
+    if (
+      (ch === "s" || ch === "m" || ch === "f") &&
+      !prevCodePointMatches(src, i, RAW_STR_PREV) &&
+      i + 2 < n &&
+      src[i + 1] === "!" &&
+      src[i + 2] === '"'
+    ) {
+      out.push("   ");
+      i += 3;
+      frames.push({
+        kind: "interp_str",
+        speculative: false,
+        startIdx: i - 3,
+        savedOutLen: out.length,
+        savedOpenBraceNeed: openBraceNeed,
+        savedOpenInterpStrs: openInterpStrs,
+        savedSpeculativeCount: speculativeCount,
+        rootSingle: false,
+      });
+      openInterpStrs += 1;
+      continue;
+    }
+
+    // Raw string literal: r#*"..."#*
+    if (ch === "r" && !prevCodePointMatches(src, i, RAW_STR_PREV)) {
+      const rawRes = scanRawString(i);
+      if (rawRes.matched) {
+        if (!rawRes.ok) {
+          if (!rollbackOrThrow("unterminated raw string literal")) {
+            return null;
+          }
+          continue;
+        }
+        i = rawRes.nextIdx;
+        continue;
+      }
+    }
+
+    // String literal: "..." (supports bare unprefixed interpolated strings like `println! "{...}"`, `dbg_trace "{...}"`, `throwError "{"/-"}{"a"}"`)
+    if (ch === '"') {
+      const shouldTryBare =
+        bareInterpMode === "auto" ||
+        (bareInterpMode === "keyword" && hasBareInterpKeywordBefore(src, i));
+      if (shouldTryBare) {
+        const cached = bareMemo.get(i);
+        if (cached !== BARE_FAILED) {
+          if (cached !== undefined) {
+            out.push(cached.text);
+            i = cached.endIdx;
+            continue;
+          }
+          const savedOutLen = out.length;
+          out.push(" ");
+          frames.push({
+            kind: "interp_str",
+            speculative: true,
+            startIdx: i,
+            savedOutLen,
+            savedOpenBraceNeed: openBraceNeed,
+            savedOpenInterpStrs: openInterpStrs,
+            savedSpeculativeCount: speculativeCount,
+            rootSingle: false,
+          });
+          openInterpStrs += 1;
+          speculativeCount += 1;
+          i += 1;
+          continue;
+        }
+      } else if (collectPlainStringStarts && frames.length === 1) {
+        collectPlainStringStarts.push(i);
+      }
+      const plainEnd = scanPlainString(i);
+      if (plainEnd < 0) {
+        if (!rollbackOrThrow("unterminated string literal")) {
+          return null;
+        }
+        continue;
+      }
+      i = plainEnd;
+      continue;
+    }
+
+    // Character literal: '...' (distinguished from identifier prime suffix x', supporting full UTF-8/non-BMP code points)
+    if (ch === "'" && !prevCodePointMatches(src, i, CHAR_LIT_PREV)) {
+      if (i + 2 < n && src[i + 1] === "\\") {
+        let j = i + 2;
+        if (j < n) {
+          j += 1;
+          while (j < n && src[j] !== "'" && src[j] !== "\n" && j - i <= 12) {
+            j += 1;
+          }
+          if (j < n && src[j] === "'") {
+            out.push(" ".repeat(j - i + 1));
+            i = j + 1;
+            continue;
+          }
+        }
+      } else if (i + 2 < n && src[i + 1] !== "'" && src[i + 1] !== "\n") {
+        const cp = src.codePointAt(i + 1);
+        const cpLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+        if (i + 1 + cpLen < n && src[i + 1 + cpLen] === "'") {
+          out.push(" ".repeat(cpLen + 2));
+          i += cpLen + 2;
           continue;
         }
       }
+    }
 
-      // String literal: "..." (supports bare unprefixed interpolated strings like `throwError "{"/-"}{"a"}"`)
-      if (ch === '"') {
-        if (
-          bareInterpMode === "auto" ||
-          (bareInterpMode === "keyword" && hasBareInterpKeywordOnLine(src, i))
-        ) {
-          const nextIdx = tryScanBareInterpString(i);
-          if (nextIdx >= 0) {
-            i = nextIdx;
-            continue;
-          }
-        }
-        i = scanPlainString(i);
-        continue;
-      }
-
-      // Character literal: '...' (distinguished from identifier prime suffix x')
-      if (ch === "'" && (i === 0 || !CHAR_LIT_PREV.test(src[i - 1]))) {
-        if (i + 2 < n && src[i + 1] === "\\") {
-          let j = i + 2;
-          if (j < n) {
-            j += 1;
-            while (j < n && src[j] !== "'" && src[j] !== "\n" && j - i <= 10) {
-              j += 1;
-            }
-            if (j < n && src[j] === "'") {
-              out.push(" ".repeat(j - i + 1));
-              i = j + 1;
-              continue;
-            }
-          }
-        } else if (i + 2 < n && src[i + 1] !== "'" && src[i + 1] !== "\n") {
-          const cp = src.codePointAt(i + 1);
-          const cpLen = cp !== undefined && cp > 0xffff ? 2 : 1;
-          if (i + 1 + cpLen < n && src[i + 1 + cpLen] === "'") {
-            out.push(" ".repeat(cpLen + 2));
-            i += cpLen + 2;
-            continue;
-          }
-        }
-      }
-
-      // Escaped identifier: «...»
-      if (ch === "«") {
-        out.push(ch);
-        i += 1;
-        while (i < n && src[i] !== "»") {
-          out.push(src[i]);
-          i += 1;
-        }
-        if (i < n) {
-          out.push("»");
-          i += 1;
-        }
-        continue;
-      }
-
+    // Escaped identifier: «...»
+    if (ch === "«") {
       out.push(ch);
       i += 1;
+      while (i < n && src[i] !== "»") {
+        out.push(src[i]);
+        i += 1;
+      }
+      if (i < n) {
+        out.push("»");
+        i += 1;
+      }
+      continue;
     }
 
-    if (depth > 0) {
-      throw new Error("unterminated block comment");
-    }
-    return i;
+    out.push(ch);
+    i += 1;
   }
 
-  scanSegment(0, false);
   return out.join("");
 }
 
@@ -433,9 +631,15 @@ function cmdTokenAudit(paths) {
       continue;
     }
     const raw = fs.readFileSync(p, "utf8");
+    const suffixCounts = precomputeSuffixCounts(raw);
+    const autoMemo = new Map();
     let cleanAuto;
     try {
-      cleanAuto = stripLeanCommentsAndStrings(raw, { bareInterpMode: "auto" });
+      cleanAuto = stripLeanCommentsAndStrings(raw, {
+        bareInterpMode: "auto",
+        bareMemo: autoMemo,
+        suffixCounts,
+      });
     } catch (e) {
       bad.push([p, `<lex error: ${e.message}>`, 0]);
       continue;
@@ -446,10 +650,16 @@ function cmdTokenAudit(paths) {
       bad.push([p, hit.token, lineNo]);
       continue;
     }
+    const plainStringStarts = [];
+    let foundAlt = false;
     for (const mode of ["none", "keyword"]) {
       let cleanAlt = null;
       try {
-        cleanAlt = stripLeanCommentsAndStrings(raw, { bareInterpMode: mode });
+        cleanAlt = stripLeanCommentsAndStrings(raw, {
+          bareInterpMode: mode,
+          suffixCounts,
+          collectPlainStringStarts: mode === "none" ? plainStringStarts : null,
+        });
       } catch {
         cleanAlt = null;
       }
@@ -458,7 +668,33 @@ function cmdTokenAudit(paths) {
         if (hit) {
           const lineNo = countNewlinesBefore(cleanAlt, hit.index) + 1;
           bad.push([p, hit.token, lineNo]);
+          foundAlt = true;
           break;
+        }
+      }
+    }
+    if (foundAlt) continue;
+
+    // Local bare-interpolation check on every top-level string found in plain ("none") mode so
+    // an outer plain string like `"{ /-"` cannot swallow a subsequent bare interpolated string
+    // like `println! "{(sorry : Nat)}"` or multiline `dbg_trace\n  "{(sorry : Nat)}"`.
+    if (suffixCounts.remClose[0] > 0) {
+      for (const qIdx of plainStringStarts) {
+        if (suffixCounts.remClose[qIdx] === 0) break;
+        const localSeg = stripLeanCommentsAndStrings(raw, {
+          bareInterpMode: "auto",
+          bareMemo: autoMemo,
+          suffixCounts,
+          startAtBareInterpQuote: qIdx,
+        });
+        if (localSeg !== null && localSeg.includes("{")) {
+          hit = findForbiddenToken(localSeg, p);
+          if (hit) {
+            const lineNo =
+              countNewlinesBefore(raw, qIdx) + countNewlinesBefore(localSeg, hit.index) + 1;
+            bad.push([p, hit.token, lineNo]);
+            break;
+          }
         }
       }
     }
@@ -884,7 +1120,26 @@ function cmdCheckPatternSync(repoRoot) {
       return 1;
     }
   }
-  console.log(`==> Pattern catalog sync PASS (${expected.length} Zed patterns, ${PATTERNS_DATA.core_soundness_tokens.length} shared core tokens).`);
+  const expectedAllowedImports = Array.isArray(PATTERNS_DATA.allowed_imports)
+    ? PATTERNS_DATA.allowed_imports
+    : ["Init"];
+  const mImp = /ALLOWED_IMPORTS\s*=\s*\[([^\]]*)\]\s*;/.exec(zedSrc);
+  const zedAllowedImports = mImp
+    ? [...mImp[1].matchAll(/"([^"]+)"/g)].map((mm) => mm[1])
+    : null;
+  if (
+    !zedAllowedImports ||
+    zedAllowedImports.length !== expectedAllowedImports.length ||
+    zedAllowedImports.some((v, idx) => v !== expectedAllowedImports[idx])
+  ) {
+    console.error(
+      `ERROR: bypass_scanner.zed ALLOWED_IMPORTS (${JSON.stringify(zedAllowedImports)}) != lean_forbidden_patterns.json allowed_imports (${JSON.stringify(expectedAllowedImports)})`,
+    );
+    return 1;
+  }
+  console.log(
+    `==> Pattern catalog sync PASS (${expected.length} Zed patterns, ${PATTERNS_DATA.core_soundness_tokens.length} shared core tokens, ${expectedAllowedImports.length} allowed import(s)).`,
+  );
   return 0;
 }
 

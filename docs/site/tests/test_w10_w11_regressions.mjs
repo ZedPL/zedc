@@ -4,6 +4,7 @@
 // external script/img origins allowed, including benchmarks.js & charts).
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +82,33 @@ const repoRoot = path.resolve(here, '../../..');
       };
       const mod2 = await playgroundWasm.compilePlaygroundWasmModule(new URL('https://example.test/fallback.wasm'));
       assert.ok(mod2 instanceof WebAssembly.Module, 'W10: must fall back to ArrayBuffer compile');
+      // Malformed / duplicate content-type header must skip compileStreaming directly
+      // and use ArrayBuffer compile with only ONE fetch (no wasted streaming re-fetch).
+      streamingCalls = 0;
+      fetchCalls = 0;
+      globalThis.fetch = async () => {
+        fetchCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (k) =>
+              k.toLowerCase() === 'content-type' ? 'application/wasm, application/wasm' : null,
+          },
+          arrayBuffer: async () =>
+            wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+        };
+      };
+      WebAssembly.compileStreaming = async () => {
+        streamingCalls += 1;
+        return realMod;
+      };
+      const mod3 = await playgroundWasm.compilePlaygroundWasmModule(
+        new URL('https://example.test/dup-mime.wasm'),
+      );
+      assert.ok(mod3 instanceof WebAssembly.Module, 'W10: duplicate MIME must compile via ArrayBuffer');
+      assert.equal(streamingCalls, 0, 'W10: malformed MIME essence must not invoke compileStreaming');
+      assert.equal(fetchCalls, 1, 'W10: malformed MIME essence must not double-fetch WASM');
     } finally {
       globalThis.fetch = prevFetch;
       WebAssembly.compileStreaming = prevCompileStreaming;
@@ -232,6 +260,8 @@ const repoRoot = path.resolve(here, '../../..');
 
   const loadErrRes = await failingRunner.evaluate('.x = 1;\n');
   assert.equal(loadErrRes.ok, false);
+  assert.equal(loadErrRes.loadFailed, true);
+  assert.equal(loadErrRes.retryable, true, 'W10: HTTP 503 load failure must be retryable');
   assert.notEqual(loadErrRes.timedOut, true, 'W10: download failure must not be misreported as E_TIMEOUT');
   assert.equal(loadErrRes.diagnostics?.[0]?.code, 'E_WASM_LOAD');
   assert.match(loadErrRes.error, /HTTP 503/);
@@ -482,16 +512,31 @@ const repoRoot = path.resolve(here, '../../..');
     assert.ok(allowedTokens.includes("'self'"), `W11: same-origin asset ${trimmed} in ${label} requires 'self'`);
   }
 
-  const topHtmlFiles = (await fs.readdir(siteRoot))
-    .filter((f) => f.endsWith('.html'))
-    .sort();
-  assert.ok(topHtmlFiles.includes('index.html'), 'W11: missing docs/site/index.html');
-  assert.ok(topHtmlFiles.includes('benchmarks.html'), 'W11: missing docs/site/benchmarks.html');
+  async function collectHtmlFiles(dir, relPrefix = '') {
+    const out = [];
+    for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (ent.name === 'tests' || ent.name === 'node_modules') continue;
+        out.push(...(await collectHtmlFiles(path.join(dir, ent.name), rel)));
+      } else if (ent.isFile() && ent.name.endsWith('.html')) {
+        out.push(rel);
+      }
+    }
+    return out.sort();
+  }
 
-  for (const htmlFile of topHtmlFiles) {
-    const html = await fs.readFile(path.join(siteRoot, htmlFile), 'utf8');
+  const allHtmlFiles = await collectHtmlFiles(siteRoot);
+  assert.ok(allHtmlFiles.includes('index.html'), 'W11: missing docs/site/index.html');
+  assert.ok(allHtmlFiles.includes('benchmarks.html'), 'W11: missing docs/site/benchmarks.html');
+  assert.ok(allHtmlFiles.includes('api/index.html'), 'W11: missing docs/site/api/index.html');
 
-    // (a) ZERO inline <script> tags
+  for (const htmlFile of allHtmlFiles) {
+    const htmlAbs = path.join(siteRoot, htmlFile);
+    const htmlDir = path.dirname(htmlAbs);
+    const html = await fs.readFile(htmlAbs, 'utf8');
+
+    // (a) ZERO inline <script> tags across ALL served HTML pages (including docs/site/api/*.html!)
     const scriptTagRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
     for (const m of html.matchAll(scriptTagRe)) {
       const attrs = m[1] || '';
@@ -509,7 +554,7 @@ const repoRoot = path.resolve(here, '../../..');
       const srcVal = srcMatch[1] || srcMatch[2];
       isSourceAllowed(srcVal, scriptSrc, `${htmlFile} <script src="${srcVal}">`);
       if (!/^https?:\/\//i.test(srcVal)) {
-        await fs.access(path.join(siteRoot, srcVal));
+        await fs.access(path.resolve(htmlDir, srcVal));
       }
     }
 
@@ -528,8 +573,56 @@ const repoRoot = path.resolve(here, '../../..');
       const srcVal = srcMatch[1] ?? srcMatch[2] ?? '';
       isSourceAllowed(srcVal, imgSrc, `${htmlFile} <img src="${srcVal}">`);
       if (!/^https?:\/\//i.test(srcVal) && !srcVal.startsWith('data:')) {
-        await fs.access(path.join(siteRoot, srcVal));
+        await fs.access(path.resolve(htmlDir, srcVal));
       }
+    }
+  }
+
+  // Live local HTTP check serving docs/site with exact firebase.json headers.
+  {
+    const headerRules = firebaseCfg.hosting?.headers || [];
+    const srv = http.createServer(async (req, res) => {
+      const reqPath = (req.url || '/').split('?')[0];
+      const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+      const full = path.resolve(siteRoot, rel);
+      if (!full.startsWith(siteRoot)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      try {
+        const buf = await fs.readFile(full);
+        const hdrs = {};
+        if (full.endsWith('.html')) hdrs['Content-Type'] = 'text/html; charset=utf-8';
+        else if (full.endsWith('.js')) hdrs['Content-Type'] = 'application/javascript; charset=utf-8';
+        else if (full.endsWith('.css')) hdrs['Content-Type'] = 'text/css; charset=utf-8';
+        for (const rule of headerRules) {
+          if (rule.source === '**' || (rule.source === '**/*.wasm' && full.endsWith('.wasm'))) {
+            for (const h of rule.headers || []) hdrs[h.key] = h.value;
+          }
+        }
+        res.writeHead(200, hdrs);
+        res.end(buf);
+      } catch {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const { port } = srv.address();
+    try {
+      for (const route of ['/index.html', '/benchmarks.html', '/api/index.html', '/api/api.js']) {
+        const resp = await fetch(`http://127.0.0.1:${port}${route}`);
+        assert.equal(resp.status, 200, `W11: expected HTTP 200 for ${route}`);
+        assert.equal(resp.headers.get('content-security-policy'), cspHeader.value);
+        assert.equal(resp.headers.get('x-content-type-options'), 'nosniff');
+      }
+      const wasmResp = await fetch(`http://127.0.0.1:${port}/wasm/zed_playground.wasm`, { method: 'GET' });
+      assert.equal(wasmResp.status, 200);
+      assert.equal(wasmResp.headers.get('content-type'), 'application/wasm');
+      await wasmResp.body?.cancel();
+    } finally {
+      await new Promise((r) => srv.close(r));
     }
   }
 

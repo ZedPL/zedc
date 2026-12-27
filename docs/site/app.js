@@ -170,7 +170,7 @@ export function createWorkerPlaygroundRunner({
       ok: false,
       loadFailed: true,
       downloadTimedOut: err?.downloadTimedOut === true,
-      retryable: err?.retryable === true || err?.downloadTimedOut === true,
+      retryable: err?.retryable !== false,
       error: message,
       diagnostics: [
         {
@@ -989,7 +989,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     try {
       const playground = getPlayground();
       const st = playground.getStatus?.();
-      if (st && (st.state === 'idle' || st.state === 'loading')) {
+      if (st && (st.state === 'idle' || st.state === 'loading' || st.state === 'error')) {
         outputPanel.innerHTML = `<div class="out-empty" data-compiler-loading>${escapeHtml(PLAYGROUND_LOADING_STATUS)}</div>`;
       }
       const res = await playground.evaluate(sourceCode, { signal, terminateOnAbort: true });
@@ -1123,17 +1123,35 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     editor.setShowValues(state.showValues);
   });
   view.querySelector('[data-format]')?.addEventListener('click', async () => {
+    const retryFormat = () => {
+      view.querySelector('[data-format]')?.click();
+    };
     try {
-      const res = await getPlayground().format(editor.getValue());
+      const playground = getPlayground();
+      const st = playground.getStatus?.();
+      if (st && (st.state === 'idle' || st.state === 'loading' || st.state === 'error')) {
+        outputPanel.innerHTML = `<div class="out-empty" data-compiler-loading>${escapeHtml(PLAYGROUND_LOADING_STATUS)}</div>`;
+      }
+      const res = await playground.format(editor.getValue());
       if (res.ok && typeof res.formatted === 'string') {
         editor.setValue(res.formatted, { silent: true });
         activeCtrlHandle.syncFromCode(res.formatted);
         evalScheduler.schedule(res.formatted, { immediate: true, abortInFlight: true });
       } else {
-        renderOutputPanel(outputPanel, res, []);
+        renderOutputPanel(outputPanel, res, [], { onRetry: retryFormat });
       }
     } catch (err) {
-      renderOutputPanel(outputPanel, { ok: false, error: String(err?.message || err) }, []);
+      renderOutputPanel(
+        outputPanel,
+        {
+          ok: false,
+          error: String(err?.message || err),
+          retryable: err?.retryable === true || err?.downloadTimedOut === true,
+          downloadTimedOut: err?.downloadTimedOut === true,
+        },
+        [],
+        { onRetry: retryFormat },
+      );
     }
   });
   view.querySelector('[data-reset]')?.addEventListener('click', () => selectExample(activeExampleIdx));

@@ -167,7 +167,15 @@ while [ "$#" -gt 0 ]; do
 done
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_api_docs_build.XXXXXX")"
+SWAP_DIR=""
+BACKUP_DIR=""
 cleanup() {
+  if [ -n "${SWAP_DIR:-}" ] && [ -d "$SWAP_DIR" ]; then
+    rm -rf "$SWAP_DIR"
+  fi
+  if [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+    rm -rf "$BACKUP_DIR"
+  fi
   if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR"
   fi
@@ -292,12 +300,12 @@ if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
   fi
 
   if [ -z "$COMPILER" ]; then
-    if [ -x "/tmp/stage2_full" ]; then
-      COMPILER="/tmp/stage2_full"
-    elif command -v zedc >/dev/null 2>&1; then
+    if command -v zedc >/dev/null 2>&1; then
       COMPILER="$(command -v zedc)"
+    elif [ -x "/tmp/stage2_full" ]; then
+      COMPILER="/tmp/stage2_full"
     else
-      echo "error: no Zed compiler found (expected /tmp/stage2_full or zedc on PATH)" >&2
+      echo "error: no Zed compiler found (expected zedc on PATH or /tmp/stage2_full)" >&2
       exit 1
     fi
   fi
@@ -1021,26 +1029,89 @@ print(
 PY
 
 if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
-  mkdir -p "$OUT_DIR"
-  GEN_MANIFEST="$OUT_DIR/.zed_api_docs_manifest"
-  NEW_MANIFEST="$STAGE_DIR/new_generated_files.txt"
-  (cd "$WORK_OUT_DIR" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort) > "$NEW_MANIFEST"
-
-  if [ -f "$GEN_MANIFEST" ]; then
-    while IFS= read -r old_f; do
-      [ -z "$old_f" ] && continue
-      case "$old_f" in
-        */*|..|.) continue ;;
-      esac
-      if ! grep -Fxq "$old_f" "$NEW_MANIFEST"; then
-        rm -f "$OUT_DIR/$old_f"
-      fi
-    done < "$GEN_MANIFEST"
+  OUT_NORM="${OUT_DIR%/}"
+  [ -z "$OUT_NORM" ] && OUT_NORM="$OUT_DIR"
+  if [ -e "$OUT_NORM" ] && [ ! -d "$OUT_NORM" ]; then
+    echo "error: --out path exists and is not a directory: $OUT_NORM" >&2
+    exit 1
+  fi
+  if [ -d "$OUT_NORM" ] && [ ! -w "$OUT_NORM" ]; then
+    echo "error: output directory is not writable: $OUT_NORM" >&2
+    exit 1
   fi
 
-  while IFS= read -r new_f; do
-    [ -z "$new_f" ] && continue
-    cp -f "$WORK_OUT_DIR/$new_f" "$OUT_DIR/$new_f"
-  done < "$NEW_MANIFEST"
-  cp -f "$NEW_MANIFEST" "$GEN_MANIFEST"
+  NEW_MANIFEST="$STAGE_DIR/new_generated_files.txt"
+  python3 - "$WORK_OUT_DIR" "$NEW_MANIFEST" <<'PY_MAN'
+import os, sys
+work_dir, out_file = sys.argv[1], sys.argv[2]
+names = sorted(
+    e.name for e in os.scandir(work_dir)
+    if e.is_file(follow_symlinks=False)
+)
+with open(out_file, "w", encoding="utf-8") as fh:
+    for n in names:
+        fh.write(n + "\n")
+PY_MAN
+  cp -f "$NEW_MANIFEST" "$WORK_OUT_DIR/.zed_api_docs_manifest"
+
+  OUT_PARENT="$(dirname "$OUT_NORM")"
+  OUT_BASE="$(basename "$OUT_NORM")"
+  mkdir -p "$OUT_PARENT"
+  if [ ! -w "$OUT_PARENT" ] && [ ! -d "$OUT_NORM" ]; then
+    echo "error: output parent directory is not writable: $OUT_PARENT" >&2
+    exit 1
+  fi
+
+  # Prefer atomic same-filesystem directory swap once staging + link validation succeed,
+  # so a failure never leaves OUT_DIR empty or half-written (W21).
+  CAN_SWAP=0
+  case "$OUT_NORM" in
+    /|/tmp|/var/tmp|"${HOME:-}") CAN_SWAP=0 ;;
+    *)
+      if [ -w "$OUT_PARENT" ] && [ ! -L "$OUT_NORM" ]; then
+        CAN_SWAP=1
+      fi
+      ;;
+  esac
+
+  if [ "$CAN_SWAP" -eq 1 ]; then
+    SWAP_DIR="$(mktemp -d "${OUT_PARENT}/.${OUT_BASE}.stage.XXXXXX")"
+    cp -a "$WORK_OUT_DIR/." "$SWAP_DIR/"
+    chmod 755 "$SWAP_DIR" 2>/dev/null || true
+    if [ -d "$OUT_NORM" ]; then
+      BACKUP_DIR="${OUT_PARENT}/.${OUT_BASE}.old.$$.$(date +%s)"
+      mv "$OUT_NORM" "$BACKUP_DIR"
+      if ! mv "$SWAP_DIR" "$OUT_NORM"; then
+        mv "$BACKUP_DIR" "$OUT_NORM" || true
+        BACKUP_DIR=""
+        echo "error: failed to atomically install generated API docs into $OUT_NORM" >&2
+        exit 1
+      fi
+      SWAP_DIR=""
+      rm -rf "$BACKUP_DIR"
+      BACKUP_DIR=""
+    else
+      mv "$SWAP_DIR" "$OUT_NORM"
+      SWAP_DIR=""
+    fi
+  else
+    mkdir -p "$OUT_NORM"
+    GEN_MANIFEST="$OUT_NORM/.zed_api_docs_manifest"
+    if [ -f "$GEN_MANIFEST" ]; then
+      while IFS= read -r old_f; do
+        [ -z "$old_f" ] && continue
+        case "$old_f" in
+          */*|..|.) continue ;;
+        esac
+        if ! grep -Fxq "$old_f" "$NEW_MANIFEST"; then
+          rm -f "$OUT_NORM/$old_f"
+        fi
+      done < "$GEN_MANIFEST"
+    fi
+    while IFS= read -r new_f; do
+      [ -z "$new_f" ] && continue
+      cp -f "$WORK_OUT_DIR/$new_f" "$OUT_NORM/$new_f"
+    done < "$NEW_MANIFEST"
+    cp -f "$NEW_MANIFEST" "$GEN_MANIFEST"
+  fi
 fi

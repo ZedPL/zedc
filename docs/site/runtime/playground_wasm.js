@@ -19,6 +19,7 @@ export const WASM_DOWNLOAD_TIMEOUT_MESSAGE =
 
 let cachedModulePromise = null;
 let cachedInstancePromise = null;
+let lastLoadFailed = false;
 
 function createDownloadTimeoutError(timeoutMs) {
   const secs = Math.max(1, Math.round(timeoutMs / 1000));
@@ -89,9 +90,13 @@ async function compileWasmFromUrl(wasmUrl, { timeoutMs = WASM_DOWNLOAD_TIMEOUT_M
     return err;
   };
 
+  const fetchInit = lastLoadFailed
+    ? { signal: controller.signal, cache: 'reload' }
+    : { signal: controller.signal };
+
   try {
     const resp = await raceWithAbort(
-      fetch(wasmUrl, { signal: controller.signal }),
+      fetch(wasmUrl, fetchInit),
       controller.signal,
       makeAbortErr,
     );
@@ -99,9 +104,10 @@ async function compileWasmFromUrl(wasmUrl, { timeoutMs = WASM_DOWNLOAD_TIMEOUT_M
       throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${resp.status})`);
     }
     const contentType = resp.headers?.get?.('content-type') || '';
+    const mimeEssence = contentType.split(';')[0].trim().toLowerCase();
     if (
       typeof WebAssembly.compileStreaming === 'function' &&
-      (!contentType || contentType.toLowerCase().includes('application/wasm'))
+      (!mimeEssence || mimeEssence === 'application/wasm')
     ) {
       try {
         return await raceWithAbort(
@@ -162,9 +168,13 @@ export async function compilePlaygroundWasmModule(customUrlOrOptions, maybeOptio
   const promise = (async () => {
     const mod = await compileWasmFromUrl(url, options);
     validatePlaygroundWasmModule(mod);
+    if (!customUrl) lastLoadFailed = false;
     return mod;
   })().catch((err) => {
-    if (!customUrl) cachedModulePromise = null;
+    if (!customUrl) {
+      cachedModulePromise = null;
+      lastLoadFailed = true;
+    }
     throw err;
   });
 
