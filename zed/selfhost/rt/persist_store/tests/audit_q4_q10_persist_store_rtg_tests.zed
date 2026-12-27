@@ -1,0 +1,321 @@
+//! RED-then-GREEN native regression tests for Delta-7 Q4..Q10 (`rt/persist_store`).
+
+PortCaps = [];
+
+import rt.persist_store.backend.{
+    memory_journal_append_raw_wal_bytes,
+    memory_journal_new,
+    memory_journal_truncate_wal,
+};
+import rt.persist_store.backend_sandbox.{matches_grant_prefix, sandboxed_store_dir_open};
+import rt.persist_store.engine.{persist_config_default, persist_store_begin_txn, persist_store_open_memory};
+import rt.persist_store.engine_commit.{persist_store_checkpoint, persist_store_commit_txn};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{WalReplayDecoded, WalWriteEntry, encode_wal_commit_frame, encode_wal_header};
+import rt.persist_store.format_wal.{decode_wal};
+import rt.persist_store.host.{persist_registry_execute, persist_registry_new};
+import rt.persist_store.migrate_checks.{validate_value_transform};
+import rt.persist_store.recover.{recover_backend_state};
+import rt.persist_store.schema.{VersionedSchema, versioned_schema_new};
+import rt.persist_store.store.{store_begin_txn, store_new, store_txn_commit, store_txn_rollback};
+import rt.persist_store.store_schema.{
+    StoreSchema,
+    store_col_type_matches_value,
+    store_column_new,
+    store_row_new,
+    store_row_set,
+    store_schema_new,
+    store_schema_validate_row_for_write,
+};
+import rt.persist_store.store_txn.{store_txn_put, txn_finalizer_registry_new};
+import rt.persist_store.txn.{persist_txn_put};
+import rt.persist_store.util.{ps_append_bytes, ps_slice_bytes};
+import rt.port_cap.{port_caps_deny_all};
+
+/// Builds a minimal valid `VersionedSchema` with integer primary key `id`, unique `tag`, and `ts`.
+local mk_test_schema() -> VersionedSchema {
+    c_id = store_column_new("id", #colInt) with { primary_key = true };
+    c_u = store_column_new("tag", #colInt64) with { unique = true };
+    c_ts = store_column_new("ts", #colTimestamp);
+    base = store_schema_new("items", #file, #transactional, [c_id, c_u, c_ts])
+        else _ -> @sentinel StoreSchema(
+            name: "err",
+            kind: #file,
+            commit_strength: #transactional,
+            columns: [],
+            primary_key_cols: [],
+            unique_cols: [],
+            fingerprint: 0,
+        );
+    versioned_schema_new(1, base, [])
+        else _ -> @sentinel VersionedSchema(
+            version: 1,
+            schema: base,
+            composite_unique_indexes: [],
+            all_unique_indexes: [],
+            schema_hash: [],
+        )
+}
+
+/// Replaces the last [count] bytes of [buf] with zeros.
+local zero_suffix(buf: [int], count: int) -> [int] {
+    keep = if buf.len > count then buf.len - count else 0;
+    loop i {
+        initial .out: [int] = [];
+        while i < buf.len;
+        out' = out.push(if i < keep then buf[i] else 0);
+    }.out
+}
+
+/// Q4: torn tail with zeroed suffix or partial header at EOF must truncate cleanly; mid-log damage must fail.
+local test_q4_torn_tail_recovery() -> bool {
+    vs = mk_test_schema();
+    (hdr, hhash) = encode_wal_header(1, 0, vs.schema_hash);
+    r1 = store_row_set(
+        store_row_set(store_row_set(store_row_new(), "id", #valInt(1)), "tag", #valInt(10)),
+        "ts",
+        #valTimestamp(100),
+    );
+    r2 = store_row_set(
+        store_row_set(store_row_set(store_row_new(), "id", #valInt(2)), "tag", #valInt(20)),
+        "ts",
+        #valTimestamp(200),
+    );
+    (f1, fh1) = encode_wal_commit_frame(1, 1, hhash, [WalWriteEntry(key: "k1", op: #walPut(r1))]);
+    (f2, _fh2) = encode_wal_commit_frame(2, 1, fh1, [WalWriteEntry(key: "k2", op: #walPut(r2))]);
+
+    f2_z40 = zero_suffix(f2, 40);
+    wal_z40 = ps_append_bytes(ps_append_bytes(hdr, f1), f2_z40);
+    ok_z40 = match decode_wal(wal_z40, true) {
+        (dec is WalReplayDecoded) -> dec.frames.len == 1
+            && dec.truncated_tail
+            && dec.valid_byte_len == hdr.len + f1.len,
+        _ -> false,
+    };
+
+    f2_p30 = zero_suffix(f2, if f2.len > 30 then f2.len - 30 else 0);
+    wal_p30 = ps_append_bytes(ps_append_bytes(hdr, f1), f2_p30);
+    ok_p30 = match decode_wal(wal_p30, true) {
+        (dec is WalReplayDecoded) -> dec.frames.len == 1
+            && dec.truncated_tail
+            && dec.valid_byte_len == hdr.len + f1.len,
+        _ -> false,
+    };
+
+    f1_dmg = zero_suffix(f1, 10);
+    wal_mid = ps_append_bytes(ps_append_bytes(hdr, f1_dmg), f2);
+    ok_mid = match decode_wal(wal_mid, true) { #pCorruptWalFrame(_, _) -> true, _ -> false };
+
+    ok_z40 && ok_p30 && ok_mid
+}
+
+/// Q5: WAL shorter than 88-byte header (1..87 bytes) must be treated as empty in `#truncateTornTail`.
+local test_q5_torn_wal_header() -> bool {
+    vs = mk_test_schema();
+    (hdr, _hhash) = encode_wal_header(1, 0, vs.schema_hash);
+    short_hdr = ps_slice_bytes(hdr, 0, 20);
+    j0 = memory_journal_append_raw_wal_bytes(memory_journal_new(), short_hdr);
+    ok_trunc = match recover_backend_state(j0, vs, #truncateTornTail) {
+        #recOk(st) -> st.generation == 0 && st.wal_frames_replayed == 0,
+        _ -> false,
+    };
+    ok_strict = match recover_backend_state(j0, vs, #strict) { #pCorruptHeader(_) -> true, _ -> false };
+    ok_trunc && ok_strict
+}
+
+/// Q6: Snapshot present with empty WAL must fail with `#pCorruptHeader` in `#strict` mode.
+local test_q6_missing_wal_with_snapshot_strict() -> bool {
+    vs = mk_test_schema();
+    match persist_store_open_memory(1, vs, persist_config_default()) {
+        #storeOk(s0) -> match persist_store_begin_txn(s0) {
+            (s1, t0) -> {
+                r1 = store_row_set(
+                    store_row_set(store_row_set(store_row_new(), "id", #valInt(1)), "tag", #valInt(10)),
+                    "ts",
+                    #valTimestamp(100),
+                );
+                match persist_txn_put(t0, "k1", r1) {
+                    #txnOk(t1) -> match persist_store_commit_txn(s1, t1) {
+                        #psOk(s2, _) -> match persist_store_checkpoint(s2) {
+                            #psOk(s3, _) -> {
+                                j_wiped = memory_journal_truncate_wal(s3.journal, 0);
+                                strict_err = match recover_backend_state(j_wiped, vs, #strict) {
+                                    #pCorruptHeader(_) -> true,
+                                    _ -> false,
+                                };
+                                trunc_ok = match recover_backend_state(j_wiped, vs, #truncateTornTail) {
+                                    #recOk(st) -> st.generation == 1,
+                                    _ -> false,
+                                };
+                                strict_err && trunc_ok
+                            },
+                            _ -> false,
+                        },
+                        _ -> false,
+                    },
+                    _ -> false,
+                }
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Q7: Integers outside signed 64-bit range must be rejected by schema validation.
+local test_q7_int64_range_check() -> bool {
+    vs = mk_test_schema();
+    over_u64 = 18446744073709551621;
+    over_i64 = 9223372036854775808;
+    under_i64 = -9223372036854775809;
+    max_i64 = 9223372036854775807;
+    min_i64 = -9223372036854775808;
+
+    bad_int = !store_col_type_matches_value(#colInt, #valInt(over_u64))
+        && !store_col_type_matches_value(#colInt, #valInt(over_i64))
+        && !store_col_type_matches_value(#colInt, #valInt(under_i64));
+    bad_i64 = !store_col_type_matches_value(#colInt64, #valInt(over_i64))
+        && !store_col_type_matches_value(#colInt64, #valInt(under_i64));
+    bad_ts = !store_col_type_matches_value(#colTimestamp, #valTimestamp(over_u64))
+        && !store_col_type_matches_value(#colTimestamp, #valTimestamp(over_i64));
+    good_edges = store_col_type_matches_value(#colInt, #valInt(max_i64))
+        && store_col_type_matches_value(#colInt64, #valInt(min_i64))
+        && store_col_type_matches_value(#colTimestamp, #valTimestamp(max_i64));
+
+    row_bad = store_row_set(
+        store_row_set(store_row_set(store_row_new(), "id", #valInt(over_u64)), "tag", #valInt(1)),
+        "ts",
+        #valTimestamp(1),
+    );
+    row_rej = match store_schema_validate_row_for_write(vs.schema, row_bad) {
+        #invalidRow(_) -> true,
+        _ -> false,
+    };
+    bad_int && bad_i64 && bad_ts && good_edges && row_rej
+}
+
+/// Q8: `#opOpen(dir, spec)` with a filesystem path must fail with missing file backend error.
+local test_q8_host_open_path_fails_closed() -> bool {
+    spec = "v1:items:kv:transactional:id=int!pk,v=int";
+    (_, rv) = persist_registry_execute(persist_registry_new(), #opOpen, [#rtStr("/tmp/my_db"), #rtStr(spec)]);
+    path_err = match rv {
+        #rtAtom(#atomContractMismatch, msg) -> msg == "file backend not implemented",
+        _ -> false,
+    };
+    (reg1, rv_mem) = persist_registry_execute(
+        persist_registry_new(),
+        #opOpen,
+        [#rtStr(":memory:"), #rtStr(spec)],
+    );
+    mem_ok = match rv_mem { #rtInt(0) -> true, _ -> false };
+    // Also verify Q10c host StoreSlot.txns free-slot reuse across 20 begin/rollback cycles.
+    st = loop i {
+        initial .r = reg1;
+        while i < 20;
+        (r2, tok) = persist_registry_execute(r, #opBegin, [#rtInt(0)]);
+        (r3, _) = persist_registry_execute(r2, #opRollback, [tok]);
+        r' = r3;
+    };
+    txns_bounded = st.r.stores.len == 1 && st.r.stores[0].txns.len <= 2;
+    path_err && mem_ok && txns_bounded
+}
+
+/// Q10a: Empty string primary key `""` must still enforce unique column ownership.
+local test_q10a_empty_key_unique_owner() -> bool {
+    vs = mk_test_schema();
+    s0 = store_new(vs.schema, 1);
+    reg0 = txn_finalizer_registry_new();
+    (s1, reg1, t1) = store_begin_txn(s0, reg0, []);
+    r1 = store_row_set(
+        store_row_set(store_row_set(store_row_new(), "id", #valInt(1)), "tag", #valInt(77)),
+        "ts",
+        #valTimestamp(1),
+    );
+    t1b = store_txn_put(t1, "", r1);
+    (s2, reg2, c1) = store_txn_commit(s1, reg1, t1b);
+    c1_ok = match c1 { #collision(_, _) -> false, _ -> true };
+
+    (s3, reg3, t2) = store_begin_txn(s2, reg2, []);
+    r2 = store_row_set(
+        store_row_set(store_row_set(store_row_new(), "id", #valInt(2)), "tag", #valInt(77)),
+        "ts",
+        #valTimestamp(2),
+    );
+    t2b = store_txn_put(t2, "k2", r2);
+    (_s4, _reg4, c2) = store_txn_commit(s3, reg3, t2b);
+    c2_coll = match c2 { #collision(_, _) -> true, _ -> false };
+    c1_ok && c2_coll
+}
+
+/// Q10b: Sandbox grant `.` must allow relative subdirectories like `store` and reject absolute paths.
+local test_q10b_dot_grant_prefix() -> bool {
+    caps = port_caps_deny_all() with { write_paths = ["."] };
+    m_rel = matches_grant_prefix("store", ".") && matches_grant_prefix("a/b", ".");
+    m_abs = !matches_grant_prefix("/etc/passwd", ".");
+    open_ok = match sandboxed_store_dir_open("./store", caps) {
+        (e is PersistError) -> {
+            _ = e;
+            false
+        },
+        _ -> true,
+    };
+    open_abs_rej = match sandboxed_store_dir_open("/etc/passwd", caps) {
+        (e is PersistError) -> {
+            _ = e;
+            true
+        },
+        _ -> false,
+    };
+    m_rel && m_abs && open_ok && open_abs_rej
+}
+
+/// Q10c: `TxnFinalizerRegistry.entries` must reuse released slots instead of growing without bound.
+local test_q10c_finalizer_slot_reuse() -> bool {
+    vs = mk_test_schema();
+    s0 = store_new(vs.schema, 1);
+    reg0 = txn_finalizer_registry_new();
+    st = loop i {
+        initial .s = s0;
+        initial .r = reg0;
+        while i < 20;
+        (s1, r1, t1) = store_begin_txn(s, r, []);
+        (s2, r2, _) = store_txn_rollback(s1, r1, t1);
+        s' = s2;
+        r' = r2;
+    };
+    st.r.entries.len <= 2
+}
+
+/// Q10d: `IntToUtf8` migration check must reject `str(N)` with `N < 20` and accept `N >= 20` or unbounded.
+local test_q10d_int_to_utf8_width() -> bool {
+    c_i64 = store_column_new("n", #colInt64);
+    c_s8 = store_column_new("s", #colUtf8(8));
+    c_s19 = store_column_new("s", #colUtf8(19));
+    c_s20 = store_column_new("s", #colUtf8(20));
+    c_sunb = store_column_new("s", #colUtf8(-1));
+    rej_8 = match validate_value_transform(c_i64, c_s8, #vtIntToUtf8) {
+        #pMigrationRejected(_) -> true,
+        _ -> false,
+    };
+    rej_19 = match validate_value_transform(c_i64, c_s19, #vtIntToUtf8) {
+        #pMigrationRejected(_) -> true,
+        _ -> false,
+    };
+    ok_20 = match validate_value_transform(c_i64, c_s20, #vtIntToUtf8) { #ok -> true, _ -> false };
+    ok_unb = match validate_value_transform(c_i64, c_sunb, #vtIntToUtf8) { #ok -> true, _ -> false };
+    rej_8 && rej_19 && ok_20 && ok_unb
+}
+
+/// Runs Q4..Q10 regression checks; returns `0` on full pass or non-zero bitmask on failure.
+main() -> int {
+    b0 = if test_q4_torn_tail_recovery() then 0 else 1;
+    b1 = if test_q5_torn_wal_header() then 0 else 2;
+    b2 = if test_q6_missing_wal_with_snapshot_strict() then 0 else 4;
+    b3 = if test_q7_int64_range_check() then 0 else 8;
+    b4 = if test_q8_host_open_path_fails_closed() then 0 else 16;
+    b5 = if test_q10a_empty_key_unique_owner() then 0 else 32;
+    b6 = if test_q10b_dot_grant_prefix() then 0 else 64;
+    b7 = if test_q10c_finalizer_slot_reuse() then 0 else 128;
+    b8 = if test_q10d_int_to_utf8_width() then 0 else 256;
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8
+}
