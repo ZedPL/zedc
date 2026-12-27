@@ -116,6 +116,10 @@ main() {
   SRC_RT_C="${SRC_ROOT}/share/zed/rt_shim.c"
   SRC_BACKENDS_DIR="${SRC_ROOT}/lib/zed/backends"
 
+  if [ -e "${SRC_BIN_DIR}/lib" ] || [ -L "${SRC_BIN_DIR}/lib" ]; then
+    die "forbidden bin/lib directory present in archive: ${SRC_BIN_DIR}/lib"
+  fi
+
   for bin in zedc zedi zedsh; do
     SRC="${SRC_BIN_DIR}/${bin}"
     [ -e "$SRC" ] || [ -L "$SRC" ] || die "expected binary missing from archive: ${bin}"
@@ -180,6 +184,19 @@ main() {
   [ -n "$BACKENDS_DIR" ] || BACKENDS_DIR="/"
   case "$BACKENDS_DIR" in
     bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*|bin/lib64|bin/lib64/*|*/bin/lib64|*/bin/lib64/*)
+      die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
+      ;;
+  esac
+
+  NORM_RT_LIB_CHECK="$(printf '%s' "$RT_LIB_DIR" | tr -s '/')"
+  case "$NORM_RT_LIB_CHECK" in
+    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
+      die "refusing forbidden bin/lib runtime library directory: ${RT_LIB_DIR}"
+      ;;
+  esac
+  NORM_BACKENDS_CHECK="$(printf '%s' "$BACKENDS_DIR" | tr -s '/')"
+  case "$NORM_BACKENDS_CHECK" in
+    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
       die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
       ;;
   esac

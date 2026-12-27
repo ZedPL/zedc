@@ -87,6 +87,10 @@ try {
   $SrcRtC = Join-Path $SrcRoot "share\zed\rt_shim.c"
   $SrcBackendsDir = Join-Path $SrcRoot "lib\zed\backends"
 
+  if (Test-Path -Path (Join-Path $SrcBinDir "lib")) {
+    throw "Forbidden bin\lib directory present in archive: $(Join-Path $SrcBinDir 'lib')"
+  }
+
   $SrcCross = Join-Path $SrcBinDir "zedc-cross.exe"
   $HasCross = Test-Path -Path $SrcCross -PathType Leaf
   if ($HasCross) {
@@ -149,6 +153,17 @@ try {
   }
   $NormBackendsCheck = ("\" + $BackendsDir.Replace('/', '\').ToLowerInvariant() + "\")
   if ($NormBackendsCheck.Contains('\bin\lib\') -or $NormBackendsCheck.Contains('\bin\lib64\')) {
+    throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
+  }
+
+  $CheckRtLibDir = $RtLibDir.Trim().Replace('/', '\')
+  while ($CheckRtLibDir.Contains('\\')) { $CheckRtLibDir = $CheckRtLibDir.Replace('\\', '\') }
+  if ($CheckRtLibDir -match '(?i)(^|\\)bin\\lib(\\|$)') {
+    throw "Refusing forbidden bin\lib runtime library directory: $RtLibDir"
+  }
+  $CheckBackendsDir = $BackendsDir.Trim().Replace('/', '\')
+  while ($CheckBackendsDir.Contains('\\')) { $CheckBackendsDir = $CheckBackendsDir.Replace('\\', '\') }
+  if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(\\|$)') {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
 
