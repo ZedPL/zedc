@@ -862,12 +862,39 @@ function encodeLspFrame(obj) {
   return `Content-Length: ${len}\r\n\r\n${body}`;
 }
 
+function extractLspHoverText(result) {
+  if (!result || typeof result !== "object") return "";
+  const contents = result.contents;
+  if (typeof contents === "string") return contents;
+  if (Array.isArray(contents)) {
+    return contents
+      .map((item) => (typeof item === "string" ? item : typeof item?.value === "string" ? item.value : ""))
+      .join("\n");
+  }
+  if (contents && typeof contents === "object" && typeof contents.value === "string") {
+    return contents.value;
+  }
+  return "";
+}
+
+function extractLspDefinitionLocation(result) {
+  const loc = Array.isArray(result) ? result[0] : result;
+  if (!loc || typeof loc !== "object") return null;
+  const uri = typeof loc.uri === "string" ? loc.uri : typeof loc.targetUri === "string" ? loc.targetUri : null;
+  const range = loc.range || loc.targetSelectionRange || loc.targetRange || null;
+  const line = range?.start?.line;
+  if (typeof uri !== "string" || typeof line !== "number") return null;
+  return { uri, line };
+}
+
 function mockLspServerScriptSource() {
   return String.raw`
+const mode = process.argv[2] || "normal";
 let buf = Buffer.alloc(0);
 const docs = new Map();
 function send(msg) {
-  const body = JSON.stringify(msg);
+  const out = mode === "missing_jsonrpc" ? { id: msg.id, result: msg.result } : msg;
+  const body = JSON.stringify(out);
   process.stdout.write("Content-Length: " + Buffer.byteLength(body, "utf8") + "\r\n\r\n" + body);
 }
 process.stdin.on("data", (chunk) => {
@@ -884,18 +911,43 @@ process.stdin.on("data", (chunk) => {
     const msg = JSON.parse(buf.subarray(hdrEnd + 4, total).toString("utf8"));
     buf = buf.subarray(total);
     if (msg.method === "initialize") {
-      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { hoverProvider: true, definitionProvider: true, textDocumentSync: 1 } } });
+      const caps = mode === "empty_caps"
+        ? {}
+        : { hoverProvider: true, definitionProvider: true, textDocumentSync: 1 };
+      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: caps } });
     } else if (msg.method === "textDocument/didOpen") {
       docs.set(msg.params.textDocument.uri, msg.params.textDocument.text);
     } else if (msg.method === "textDocument/didChange") {
-      const ch = msg.params.contentChanges?.[0]?.text ?? "";
-      docs.set(msg.params.textDocument.uri, ch);
+      if (mode !== "stale_did_change") {
+        const ch = msg.params.contentChanges?.[0]?.text ?? "";
+        docs.set(msg.params.textDocument.uri, ch);
+      }
     } else if (msg.method === "textDocument/didClose") {
       docs.delete(msg.params.textDocument.uri);
     } else if (msg.method === "textDocument/hover") {
-      send({ jsonrpc: "2.0", id: msg.id, result: { contents: { kind: "markdown", value: "fn helper(x: int) -> int" } } });
+      if (mode === "null_results") {
+        send({ jsonrpc: "2.0", id: msg.id, result: null });
+      } else if (mode === "wrong_hover") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { contents: { kind: "markdown", value: "something else" } } });
+      } else {
+        const text = docs.get(msg.params.textDocument.uri) || "";
+        const lineText = (text.split("\n")[msg.params.position.line] || "");
+        if (lineText.includes("changed_helper") && text.includes("changed_helper(")) {
+          send({ jsonrpc: "2.0", id: msg.id, result: { contents: { kind: "markdown", value: "changed_helper -> int" } } });
+        } else if (lineText.includes("helper") && text.includes("helper(")) {
+          send({ jsonrpc: "2.0", id: msg.id, result: { contents: { kind: "markdown", value: "helper -> int" } } });
+        } else {
+          send({ jsonrpc: "2.0", id: msg.id, result: null });
+        }
+      }
     } else if (msg.method === "textDocument/definition") {
-      send({ jsonrpc: "2.0", id: msg.id, result: { uri: msg.params.textDocument.uri, range: { start: { line: 1, character: 0 }, end: { line: 1, character: 6 } } } });
+      if (mode === "null_results") {
+        send({ jsonrpc: "2.0", id: msg.id, result: null });
+      } else if (mode === "wrong_def") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { uri: "file:///wrong/file.zed", range: { start: { line: 999, character: 0 }, end: { line: 999, character: 6 } } } });
+      } else {
+        send({ jsonrpc: "2.0", id: msg.id, result: { uri: msg.params.textDocument.uri, range: { start: { line: 1, character: 0 }, end: { line: 1, character: 6 } } } });
+      }
     } else if (msg.method === "shutdown") {
       send({ jsonrpc: "2.0", id: msg.id, result: null });
     } else if (msg.method === "exit") {
@@ -946,6 +998,8 @@ async function runInteractiveLspSession({ command, args, cwd, timeoutMs = 5_000,
 
   const sampleUri = `file://${path.join(cwd, "t91_lsp_probe.zed")}`;
   const sampleSrc = "PortCaps = [];\nhelper(x: int) -> int = x + 1;\nmain() -> int = helper(41);\n";
+  const changedSrc =
+    "PortCaps = [];\nhelper(x: int) -> int = x + 1;\nchanged_helper(y: int) -> int = y + 2;\nmain() -> int = changed_helper(42);\n";
 
   try {
     child.stdin.write(encodeLspFrame({
@@ -953,7 +1007,11 @@ async function runInteractiveLspSession({ command, args, cwd, timeoutMs = 5_000,
       params: { processId: process.pid, rootUri: `file://${cwd}`, capabilities: {} },
     }));
     const initRes = await waitReply(1);
+    assertJsonRpc2Envelope(initRes, 1);
+    assert.equal(initRes.error, undefined, "LSP initialize must not return JSON-RPC error");
     assert.ok(initRes.result && typeof initRes.result.capabilities === "object", "LSP initialize must return capabilities");
+    assert.equal(initRes.result.capabilities.hoverProvider, true, "LSP initialize must advertise hoverProvider: true");
+    assert.equal(initRes.result.capabilities.definitionProvider, true, "LSP initialize must advertise definitionProvider: true");
 
     child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", method: "initialized", params: {} }));
     child.stdin.write(encodeLspFrame({
@@ -966,29 +1024,54 @@ async function runInteractiveLspSession({ command, args, cwd, timeoutMs = 5_000,
       params: { textDocument: { uri: sampleUri }, position: { line: 2, character: 16 } },
     }));
     const hoverRes = await waitReply(2);
+    assertJsonRpc2Envelope(hoverRes, 2);
     assert.equal(hoverRes.error, undefined, "LSP hover must not return JSON-RPC error");
+    const hoverText = extractLspHoverText(hoverRes.result);
+    assert.ok(
+      hoverText.includes("helper -> int"),
+      `LSP hover must contain 'helper -> int', got ${JSON.stringify(hoverRes.result)}`,
+    );
 
     child.stdin.write(encodeLspFrame({
       jsonrpc: "2.0", id: 3, method: "textDocument/definition",
       params: { textDocument: { uri: sampleUri }, position: { line: 2, character: 16 } },
     }));
     const defRes = await waitReply(3);
+    assertJsonRpc2Envelope(defRes, 3);
     assert.equal(defRes.error, undefined, "LSP definition must not return JSON-RPC error");
+    const defLoc = extractLspDefinitionLocation(defRes.result);
+    assert.ok(defLoc !== null, `LSP definition must return a Location, got ${JSON.stringify(defRes.result)}`);
+    assert.equal(defLoc.uri, sampleUri, `LSP definition uri must match opened file ${sampleUri}, got ${defLoc.uri}`);
+    assert.equal(defLoc.line, 1, `LSP definition line must be 1, got ${defLoc.line}`);
 
     child.stdin.write(encodeLspFrame({
       jsonrpc: "2.0", method: "textDocument/didChange",
       params: {
         textDocument: { uri: sampleUri, version: 2 },
-        contentChanges: [{ text: sampleSrc.replace("41", "42") }],
+        contentChanges: [{ text: changedSrc }],
       },
     }));
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", id: 4, method: "textDocument/hover",
+      params: { textDocument: { uri: sampleUri }, position: { line: 3, character: 16 } },
+    }));
+    const changedHoverRes = await waitReply(4);
+    assertJsonRpc2Envelope(changedHoverRes, 4);
+    assert.equal(changedHoverRes.error, undefined, "LSP post-didChange hover must not return JSON-RPC error");
+    const changedHoverText = extractLspHoverText(changedHoverRes.result);
+    assert.ok(
+      changedHoverText.includes("changed_helper -> int"),
+      `LSP post-didChange hover must contain 'changed_helper -> int', got ${JSON.stringify(changedHoverRes.result)}`,
+    );
+
     child.stdin.write(encodeLspFrame({
       jsonrpc: "2.0", method: "textDocument/didClose",
       params: { textDocument: { uri: sampleUri } },
     }));
 
-    child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", id: 4, method: "shutdown", params: null }));
-    const sdRes = await waitReply(4);
+    child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", id: 5, method: "shutdown", params: null }));
+    const sdRes = await waitReply(5);
+    assertJsonRpc2Envelope(sdRes, 5);
     assert.equal(sdRes.error, undefined, "LSP shutdown must not return JSON-RPC error");
 
     child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", method: "exit", params: null }));
@@ -999,7 +1082,13 @@ async function runInteractiveLspSession({ command, args, cwd, timeoutMs = 5_000,
       child.once("exit", (code, sig) => { clearTimeout(t); resolve(sig ? -1 : (code ?? 0)); });
     });
     assert.equal(exitCode, 0, `LSP server must exit cleanly with 0, got ${exitCode}`);
-    return { initialized: true, hoverOk: hoverRes.error === undefined, definitionOk: defRes.error === undefined, cleanShutdown: true };
+    return {
+      initialized: true,
+      hoverOk: true,
+      definitionOk: true,
+      didChangeHoverOk: true,
+      cleanShutdown: true,
+    };
   } finally {
     if (child.exitCode === null && !child.killed) {
       child.kill("SIGKILL");
@@ -1150,7 +1239,32 @@ async function runSelfTest(opts) {
     assert.equal(lspSelf.initialized, true);
     assert.equal(lspSelf.hoverOk, true);
     assert.equal(lspSelf.definitionOk, true);
+    assert.equal(lspSelf.didChangeHoverOk, true);
     assert.equal(lspSelf.cleanShutdown, true);
+
+    // 8. T302 negative controls: bad LSP replies must fail closed.
+    for (const badMode of [
+      'null_results',
+      'wrong_def',
+      'wrong_hover',
+      'empty_caps',
+      'missing_jsonrpc',
+      'stale_did_change',
+    ]) {
+      let failed = false;
+      try {
+        await runInteractiveLspSession({
+          command: process.execPath,
+          args: [mockLspPath, badMode],
+          cwd: REPO_ROOT,
+          timeoutMs: 3_000,
+          shutdownTimeoutMs: 2_000,
+        });
+      } catch {
+        failed = true;
+      }
+      assert.equal(failed, true, `LSP negative control '${badMode}' must fail closed`);
+    }
 
     console.log('MCP_LSP_LIVE_STDIO_M1_SELF_TEST_OK');
   } finally {

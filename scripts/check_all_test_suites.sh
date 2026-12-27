@@ -325,11 +325,44 @@ resolve_corpus_root() {
 
 assert_no_singular_rtg_test_files() {
   local root="${1:-zed}"
+  [ -d "$root" ] || return 0
   local bad
   bad="$(find "$root" -type f -name '*_rtg_test.zed' | LC_ALL=C sort -u)"
   if [ -n "$bad" ]; then
-    die "singular '*_rtg_test.zed' file(s) found (must end in '_rtg_tests.zed' so CI executes them):\n${bad}"
+    die "singular '*_rtg_test.zed' file(s) found (must end in '_rtg_tests.zed' so CI executes them):"$'\n'"${bad}"
   fi
+}
+
+assert_no_orphan_rtg_test_files() {
+  local all_rtg covered orphans
+  all_rtg="$({
+    if [ -d "zed" ]; then find zed -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
+  } | LC_ALL=C sort -u)"
+  [ -n "$all_rtg" ] || return 0
+  covered="$({
+    if [ -d "zed/selfhost" ]; then find zed/selfhost -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "zed/backend" ]; then find zed/backend -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "zed/lib" ]; then find zed/lib -type f -path '*/tests/*_tests.zed'; fi
+    if [ -d "zed" ]; then
+      find zed -type f -name '*_rtg_tests.zed' \
+        ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*'
+    fi
+    if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
+  } | LC_ALL=C sort -u)"
+  orphans="$(comm -23 <(printf '%s\n' "$all_rtg") <(if [ -n "$covered" ]; then printf '%s\n' "$covered"; fi))"
+  if [ -n "$orphans" ]; then
+    die "orphan '*_rtg_tests.zed' file(s) belong to no --run-rtg suite (move under a tests/ directory):"$'\n'"${orphans}"
+  fi
+}
+
+assert_rtg_test_file_hygiene() {
+  (
+    cd "$REPO_ROOT"
+    assert_no_singular_rtg_test_files "zed"
+    assert_no_singular_rtg_test_files "benchmarks"
+    assert_no_orphan_rtg_test_files
+  )
 }
 
 report_unrun_zed_tests_mains() {
@@ -548,12 +581,10 @@ PYEXT
         ;;
       selfhost-rtg)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
-        assert_no_singular_rtg_test_files "zed/selfhost"
         find zed/selfhost -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       backend-rtg)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
-        assert_no_singular_rtg_test_files "zed/backend"
         find zed/backend -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       lib-tests)
@@ -562,30 +593,25 @@ PYEXT
         ;;
       lib-rtg)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
-        assert_no_singular_rtg_test_files "zed/lib"
         find zed/lib -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       extended-rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
-        assert_no_singular_rtg_test_files "zed"
         find zed -type f -name '*_rtg_tests.zed' \
           ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*' \
           | LC_ALL=C sort -u
         ;;
       benchmarks-rtg)
         if [ -d "benchmarks" ]; then
-          assert_no_singular_rtg_test_files "benchmarks"
           find benchmarks -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         fi
         ;;
       rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
-        assert_no_singular_rtg_test_files "zed"
         {
           find zed -type f -name '*_rtg_tests.zed'
           if [ -d "benchmarks" ]; then
-            assert_no_singular_rtg_test_files "benchmarks"
-            find benchmarks -type f -name '*_rtg_tests.zed'
+              find benchmarks -type f -name '*_rtg_tests.zed'
           fi
         } | LC_ALL=C sort -u
         ;;
@@ -610,6 +636,8 @@ collect_target_files() {
     printf '[discover] explicit files=%d\n' "${#EXPLICIT_FILES[@]}"
     return 0
   fi
+
+  assert_rtg_test_file_hygiene
 
   local -a suites=()
   local -a optional_suites=()
@@ -663,7 +691,7 @@ collect_target_files() {
 }
 
 run_list_counts() {
-  (cd "$REPO_ROOT" && assert_no_singular_rtg_test_files "zed")
+  assert_rtg_test_file_hygiene
   local corpus_root
   corpus_root="$(resolve_corpus_root)"
   cd "$REPO_ROOT"
