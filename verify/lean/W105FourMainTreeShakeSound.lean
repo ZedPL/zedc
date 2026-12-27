@@ -14,7 +14,7 @@ module call-graph model for PE tree-shaking.
    and `--posix` are rejected with exit code `2`; `zedi`-exclusive (`-e`/`--eval`, `--batch`),
    `zedsh`-exclusive (`-c`, `-i`, `-l`), and cross-exclusive flags are pairwise disjoint.
 3. Abstract PE call-graph reachability (`hostMain_treeShake_zero_foreign_backends`,
-   `hostMain_treeShake_zero_zedi_nodes`, `hostMain_treeShake_zero_zedsh_nodes`,
+   `hostMain_treeShake_zero_zedi_zedsh`,
    `hostMain_treeShake_reaches_own_host_backend`, cross-binary isolation, and negative control).
 -/
 
