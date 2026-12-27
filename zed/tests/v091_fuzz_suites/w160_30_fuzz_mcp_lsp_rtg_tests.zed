@@ -1,0 +1,435 @@
+//! Pre-v0.9.1 deep MCP & LSP server safety RTG suite (`w160_30`, `PortCaps = []`, 0 leaks).
+//!
+//! Covers:
+//! 1. MCP `patch_apply` D24 stale-file etag guard (BLAKE3 sensitivity, uppercase/whitespace normalization,
+//!    stale `expect_hash` refusal, workspace confinement, mid-UTF8/inverted/OOB/overlapping edit refusal,
+//!    `dry_run`, closed compiler repair `repair_index`, and fail-closed post-patch error rejection).
+//! 2. Concurrent read/edit race rejection across two competing MCP agents + multi-round interleaved race
+//!    stress loop verifying zero silent overwrites and preservation of concurrent edits.
+//! 3. UTF-8 byte <-> UTF-16 `(line, character)` <-> scalar span mapping (`lsp_json` + `span.source_file`)
+//!    across 1/2/3/4-byte scalars, surrogate pairs, LF/CRLF, mid-char & OOB clamping, plus `SpanLookupIndex`
+//!    differential parity against `span_lookup_exact_scan`.
+//! 4. Incremental LSP diagnostics, UTF-16 range edits (`lsp_pos_to_byte_offset` + `str_replace_range`),
+//!    semantic/type checks (`mcp_patch_check_sem`), `lsp_code_action_rpc`, `lsp_framing` round-trip &
+//!    malformed-frame rejection, and 0-leak stress under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+import driver.lsp_session.features_sort.{SpanFactEntry};
+import driver.lsp_span_lookup.{span_lookup_at, span_lookup_build, span_lookup_exact_scan};
+import intern.interner.{interner_new};
+import span.line_index.{line_index_from_bytes};
+import span.source_file.{SourceFile};
+import span.types.{byte_pos_new, file_id_new};
+import syntax.diag_convert.{syntax_errors_to_diags};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_contains, str_replace_range};
+import zedc.lsp_code_action_rpc.{handle_code_action_rpc, handle_completion_rpc};
+import zedc.lsp_framing.{read_lsp_frame_bytes, write_lsp_frame_bytes};
+import zedc.lsp_json.{
+    full_doc_end_position,
+    line_span_at,
+    lsp_parse_json,
+    lsp_pos_to_byte_offset,
+    read_lsp_frame_at,
+    scalar_col_to_utf16_col,
+    str_utf16_len,
+    utf16_col_to_scalar_col,
+    write_lsp_frame_str,
+};
+import zedc.lsp_json_lex.{json_get};
+import zedc.mcp_patch_rpc.{
+    confine_mcp_virtual_path,
+    handle_mcp_patch_apply,
+    mcp_hash_source_hex,
+    mcp_patch_session_with_root,
+};
+import zedc_full.mcp_patch_check_sem.{collect_semantic_check_diags};
+
+/// Builds a JSON-RPC `tools/call` MCP `patch_apply` request for [file] with optional [hash_s] and [body].
+local mk_patch(id: int, file: Utf8String, hash_s: Utf8String, body: Utf8String) -> Utf8String {
+    hpart = if hash_s == "" then "" else ",\"expect_hash\":" ++ json_quote_str(hash_s);
+    "{\"jsonrpc\":\"2.0\",\"id\":"
+        ++ diag_int_dec(id)
+        ++ ",\"method\":\"tools/call\",\"params\":{\"name\":\"patch_apply\",\"arguments\":{\"file\":"
+        ++ json_quote_str(file)
+        ++ hpart
+        ++ ","
+        ++ body
+        ++ "}}}"
+}
+
+/// Looks up [key] in [m] with empty string sentinel fallback.
+local map_get_s(m: Map(Utf8String, Utf8String), key: Utf8String) -> Utf8String = m.get(key)
+    else #notFound -> @sentinel "";
+
+/// Builds a `SourceFile` over [src] for `line_col_utf16` differential testing.
+local mk_sf(src: Utf8String) -> SourceFile {
+    rb = src.bytes();
+    SourceFile(id: file_id_new(0), name: "<fuzz>", text: src, raw_bytes: rb, lines: line_index_from_bytes(rb))
+}
+
+/// Constructs a minimal [SpanFactEntry] for differential `SpanLookupIndex` testing.
+local mk_span_ent(sb: int, eb: int, nm: Utf8String, is_def: bool) -> SpanFactEntry = SpanFactEntry(
+    start_byte: sb,
+    end_byte: eb,
+    line: 0,
+    col: sb,
+    name: nm,
+    kind: "function",
+    inferred_type: #none,
+    failure_atoms: [],
+    def_line: 0,
+    def_col: sb,
+    def_start_byte: sb,
+    def_end_byte: eb,
+    is_def:,
+);
+
+/// Suite 1a: D24 stale-file etag guard, hash normalization, closed repair, and `dry_run`.
+local test_d24_patch_apply_stale_etag_guard() -> int {
+    src_v1 = "f(x: int) -> int = x + 1;\n";
+    src_v2 = src_v1 ++ "g(y: int) -> int = y * 2;\n";
+    (h1, h2) = (mcp_hash_source_hex(src_v1), mcp_hash_source_hex(src_v2));
+    if h1.byte_len != 64 || h2.byte_len != 64 || h1 == h2 {
+        return 1;
+    };
+    sess = mcp_patch_session_with_root("/ws");
+    fm_v2 = Map().set("/ws/app.zed", src_v2);
+    ed = "\"edits\":[{\"start\":23,\"end\":24,\"replacement\":\"2\"}]";
+    st_ok = match handle_mcp_patch_apply(mk_patch(1, "app.zed", h1, ed), sess, fm_v2) {
+        #err(msg) -> str_contains(msg, "stale buffer hash"),
+        #ok(_) -> false,
+    };
+    if !st_ok {
+        return 2;
+    };
+    // Whitespace-padded fresh hash succeeds, updates DAG, and preserves concurrent `g(y: int)`.
+    fr_ok = match handle_mcp_patch_apply(mk_patch(2, "app.zed", "  " ++ h2 ++ "\n", ed), sess, fm_v2) {
+        #err(_) -> false,
+        #ok((s2, out_json, f2)) -> {
+            saved = map_get_s(f2, "/ws/app.zed");
+            s2.revisions_applied == 1
+                && str_contains(out_json, "\"applied\":true")
+                && str_contains(out_json, "\"written\":true")
+                && str_contains(saved, "x + 2")
+                && str_contains(saved, "g(y: int)")
+        },
+    };
+    if !fr_ok {
+        return 3;
+    };
+    // Dry-run returns preview without mutating virtual file map.
+    dr_ok = match handle_mcp_patch_apply(mk_patch(3, "app.zed", h2, "\"dry_run\":true," ++ ed), sess, fm_v2) {
+        #err(_) -> false,
+        #ok((_, out_json, f2)) -> str_contains(out_json, "\"written\":false")
+            && str_contains(out_json, "\"dry_run\":true")
+            && map_get_s(f2, "/ws/app.zed") == src_v2,
+    };
+    if !dr_ok {
+        return 4;
+    };
+    // Automatic closed compiler repair via `repair_index: 0` (`a % b` -> `a mod b`).
+    bad_mod = "f(a: int, b: int) -> int = a % b;\n";
+    rep_req = mk_patch(
+        4,
+        "fix.zed",
+        mcp_hash_source_hex(bad_mod),
+        "\"repair_index\":0,\"max_safety\":\"behavior_preserving\",\"edits\":[]",
+    );
+    rep_ok = match handle_mcp_patch_apply(rep_req, sess, Map().set("/ws/fix.zed", bad_mod)) {
+        #err(_) -> false,
+        #ok((_, out_json, f2)) -> {
+            fixed = map_get_s(f2, "/ws/fix.zed");
+            str_contains(out_json, "\"applied\":true")
+                && str_contains(out_json, "\"after_errors\":0")
+                && !str_contains(fixed, "%")
+                && str_contains(fixed, "a mod b")
+        },
+    };
+    if !rep_ok then 5 else 0
+}
+
+/// Suite 1b: Workspace confinement, mid-UTF8/inverted/OOB/overlapping spans, and fail-closed syntax guard.
+local test_patch_apply_confinement_and_edit_guards() -> int {
+    if !(confine_mcp_virtual_path("/ws", "../etc/passwd") is #err(_))
+        || !(confine_mcp_virtual_path("/ws", "/etc/passwd") is #err(_))
+        || !(confine_mcp_virtual_path("/ws", "") is #err(_))
+        || !(confine_mcp_virtual_path("/ws", "a" ++ from_codepoint(0) ++ "b.zed") is #err(_)) {
+        return 1;
+    };
+    utf_src = "// " ++ from_codepoint(0x1F680) ++ "\nf(x: int) -> int = x + 1;\n";
+    h_utf = mcp_hash_source_hex(utf_src);
+    ps = mcp_patch_session_with_root("/ws");
+    fm = Map().set("/ws/u.zed", utf_src);
+    r_mid = handle_mcp_patch_apply(
+        mk_patch(10, "u.zed", h_utf, "\"edits\":[{\"start\":4,\"end\":5,\"replacement\":\"x\"}]"),
+        ps,
+        fm,
+    );
+    r_inv = handle_mcp_patch_apply(
+        mk_patch(11, "u.zed", h_utf, "\"edits\":[{\"start\":10,\"end\":5,\"replacement\":\"x\"}]"),
+        ps,
+        fm,
+    );
+    r_oob = handle_mcp_patch_apply(
+        mk_patch(12, "u.zed", h_utf, "\"edits\":[{\"start\":0,\"end\":999,\"replacement\":\"x\"}]"),
+        ps,
+        fm,
+    );
+    r_ovl = handle_mcp_patch_apply(
+        mk_patch(
+            13,
+            "u.zed",
+            h_utf,
+            "\"edits\":[{\"start\":0,\"end\":3,\"replacement\":\"a\"},"
+                ++ "{\"start\":2,\"end\":7,\"replacement\":\"b\"}]",
+        ),
+        ps,
+        fm,
+    );
+    if !(r_mid is #err(_)) || !(r_inv is #err(_)) || !(r_oob is #err(_)) || !(r_ovl is #err(_)) {
+        return 2;
+    };
+    // Introducing syntax error rejected fail-closed (`!force`), accepted only when `force: true`.
+    good = "f(x: int) -> int = x + 1;\n";
+    hg = mcp_hash_source_hex(good);
+    fmg = Map().set("/ws/g.zed", good);
+    bad_ed = "\"edits\":[{\"start\":23,\"end\":24,\"replacement\":\"\"}]";
+    r_rej = handle_mcp_patch_apply(mk_patch(14, "g.zed", hg, bad_ed), ps, fmg);
+    r_frc = handle_mcp_patch_apply(mk_patch(15, "g.zed", hg, "\"force\":true," ++ bad_ed), ps, fmg);
+    if !(r_rej is #err(_)) || !(r_frc is #ok(_)) then 3 else 0
+}
+
+/// Suite 2: Concurrent read/edit race rejection between competing agents across 12 interleaved rounds.
+local test_concurrent_read_edit_race_rejection() -> int {
+    src0 = "f(x: int) -> int = x + 10;\n";
+    st = loop k {
+        initial .sess = mcp_patch_session_with_root("/ws");
+        initial .files = Map().set("/ws/race.zed", src0);
+        initial .err = 0;
+        while k < 12 && err == 0;
+        cur = map_get_s(files, "/ws/race.zed");
+        h_shared = mcp_hash_source_hex(cur);
+        // Agent A and Agent B both read `h_shared`; Agent A commits first.
+        ed_a = "\"edits\":[{\"start\":23,\"end\":25,\"replacement\":\"" ++ diag_int_dec(20 + k) ++ "\"}]";
+        ed_b = "\"edits\":[{\"start\":23,\"end\":25,\"replacement\":\"" ++ diag_int_dec(40 + k) ++ "\"}]";
+        match handle_mcp_patch_apply(mk_patch(100 + k * 3, "race.zed", h_shared, ed_a), sess, files) {
+            #err(_) -> {
+                err' = 1;
+            },
+            #ok((s_a, _j_a, f_a)) -> {
+                // Agent B's stale concurrent write with `h_shared` MUST fail closed!
+                b_stale_rej = match handle_mcp_patch_apply(
+                    mk_patch(101 + k * 3, "race.zed", h_shared, ed_b),
+                    s_a,
+                    f_a,
+                ) {
+                    #err(msg) -> str_contains(msg, "stale buffer hash"),
+                    #ok(_) -> false,
+                };
+                if !b_stale_rej {
+                    err' = 2;
+                } else {
+                    // Agent B re-reads current hash and commits cleanly without losing state.
+                    h_fresh = mcp_hash_source_hex(map_get_s(f_a, "/ws/race.zed"));
+                    match handle_mcp_patch_apply(mk_patch(102 + k * 3, "race.zed", h_fresh, ed_b), s_a, f_a) {
+                        #err(_) -> {
+                            err' = 3;
+                        },
+                        #ok((s_b, _j_b, f_b)) -> {
+                            sess' = s_b;
+                            files' = f_b;
+                        },
+                    };
+                };
+            },
+        };
+    };
+    if st.err != 0 {
+        return st.err;
+    };
+    if st.sess.revisions_applied != 24 then 4 else 0
+}
+
+/// Verifies `SourceFile.line_col_utf16` <-> `lsp_pos_to_byte_offset` round-trip at every scalar boundary.
+local check_utf8_roundtrip(src: Utf8String) -> bool {
+    sf = mk_sf(src);
+    bs = src.bytes();
+    n = bs.len;
+    loop i {
+        initial .ok = true;
+        while i <= n && ok;
+        is_cont = i < n && bs[i] >= 128 && bs[i] < 192;
+        is_cr_lf = i > 0 && i < n && bs[i - 1] == 13 && bs[i] == 10;
+        if !is_cont && !is_cr_lf {
+            lc = sf.line_col_utf16(byte_pos_new(i));
+            back = lsp_pos_to_byte_offset(src, lc.line - 1, lc.col - 1);
+            if back != i {
+                ok' = false;
+            };
+        };
+    }.ok
+}
+
+/// Suite 3: UTF-8 byte/UTF-16/scalar span mapping + `SpanLookupIndex` differential parity.
+local test_utf8_byte_char_span_mapping() -> int {
+    line0 = "a" ++ from_codepoint(0x00E9) ++ from_codepoint(0x4E2D) ++ from_codepoint(0x1F680) ++ "z";
+    m4 = from_codepoint(0x1D11E);
+    doc_lf = line0 ++ "\n" ++ m4 ++ "ok\nend";
+    doc_crlf = line0 ++ "\r\n" ++ m4 ++ "ok\r\nend";
+    if line0.byte_len != 11
+        || str_utf16_len(line0) != 6
+        || scalar_col_to_utf16_col(line0, 4) != 5
+        || utf16_col_to_scalar_col(line0, 5) != 4
+        || utf16_col_to_scalar_col(line0, 4) != 3 {
+        return 1;
+    };
+    if !check_utf8_roundtrip(doc_lf) || !check_utf8_roundtrip(doc_crlf) {
+        return 2;
+    };
+    // Mid-surrogate UTF-16 offset clamps to emoji start byte 6; CRLF line_span_at strips `\r\n`.
+    sp0_ok = match line_span_at(doc_crlf, 0) {
+        #none -> false,
+        sp -> sp.text == line0 && sp.has_newline && sp.is_crlf,
+    };
+    if lsp_pos_to_byte_offset(line0, 0, 4) != 6 || !sp0_ok {
+        return 3;
+    };
+    (el1, ec1) = full_doc_end_position(doc_lf);
+    (el2, ec2) = full_doc_end_position(doc_crlf);
+    if el1 != 2
+        || ec1 != 3
+        || el2 != 2
+        || ec2 != 3
+        || lsp_pos_to_byte_offset(doc_lf, 99, 0) != doc_lf.byte_len {
+        return 4;
+    };
+    entries = [
+        mk_span_ent(0, 18, "outer", true),
+        mk_span_ent(3, 10, "mid_def", true),
+        mk_span_ent(3, 10, "mid_ref", false),
+        mk_span_ent(6, 9, "inner", false),
+        mk_span_ent(12, 16, "tail", true),
+    ];
+    idx = span_lookup_build(entries);
+    parity = loop b {
+        initial .ok = true;
+        while b <= 20 && ok;
+        ok' = match (span_lookup_at(idx, b), span_lookup_exact_scan(entries, b)) {
+            (#none, #none) -> true,
+            ((g is SpanFactEntry), (w is SpanFactEntry)) -> g.name == w.name && g.is_def == w.is_def,
+            _ -> false,
+        };
+    }.ok;
+    if !parity then 5 else 0
+}
+
+/// Applies an incremental LSP UTF-16 range edit `(sl, sc)..(el, ec) -> rep` to [src].
+local apply_lsp_range_edit(
+    src: Utf8String,
+    sl: int,
+    sc: int,
+    el: int,
+    ec: int,
+    rep: Utf8String,
+) -> Utf8String {
+    sb = lsp_pos_to_byte_offset(src, sl, sc);
+    eb = lsp_pos_to_byte_offset(src, el, ec);
+    str_replace_range(src, sb, max(eb, sb), rep)
+}
+
+/// Counts combined syntax + semantic diagnostics for [src] under `#dotAssign`.
+local count_total_diags(src: Utf8String) -> int {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 { syntax_errors_to_diags(parsed.errors).len } else {
+        collect_semantic_check_diags(parsed.arena, parsed.top_decls, it).len
+    }
+}
+
+/// Suite 4: Incremental diagnostics (syntax + semantic), UTF-16 range edits, code actions, and framing.
+local test_incremental_diagnostics_and_framing() -> int {
+    // Line 0: "// 🚀中\n", Line 1: "f(x: int) -> int = x + ;\n"
+    hdr = "// " ++ from_codepoint(0x1F680) ++ from_codepoint(0x4E2D) ++ "\n";
+    bad_syn = hdr ++ "f(x: int) -> int = x + ;\n";
+    if count_total_diags(bad_syn) == 0 {
+        return 1;
+    };
+    // Incremental range edit inserts "1" at (line 1, col 23) -> 0 syntax & semantic errors!
+    good1 = apply_lsp_range_edit(bad_syn, 1, 23, 1, 23, "1");
+    if count_total_diags(good1) != 0 {
+        return 2;
+    };
+    // Incremental range edit replaces `x + 1` with `"bad"` -> semantic `E_TYPE_MISMATCH`!
+    bad_ty = apply_lsp_range_edit(good1, 1, 19, 1, 24, "\"bad\"");
+    if count_total_diags(bad_ty) == 0 {
+        return 3;
+    };
+    // Stress 12 incremental UTF-8 edit cycles alternating broken/type-err/valid (0 leaks).
+    stress_ok = loop k {
+        initial .doc = good1;
+        initial .ok = true;
+        while k < 12 && ok;
+        d_bad = apply_lsp_range_edit(doc, 1, 23, 1, 24, "");
+        d_fix = apply_lsp_range_edit(d_bad, 1, 23, 1, 23, "9");
+        if count_total_diags(d_bad) == 0 || count_total_diags(d_fix) != 0 {
+            ok' = false;
+        } else {
+            doc' = d_fix;
+        };
+    }.ok;
+    if !stress_ok {
+        return 4;
+    };
+    // LSP Content-Length framing round-trip (str + bytes) & malformed-frame rejection.
+    fr_str = write_lsp_frame_str(bad_syn);
+    fr_bs = write_lsp_frame_bytes(bad_syn).bytes();
+    fr_ok = match read_lsp_frame_at(fr_str, 0) {
+        #ok((b, nxt)) -> b == bad_syn && nxt == fr_str.byte_len,
+        _ -> false,
+    };
+    bs_ok = match read_lsp_frame_bytes(fr_bs, 0) { #ok((b, _)) -> b == bad_syn, _ -> false };
+    bad_hdr = read_lsp_frame_at("Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello", 0) is #err(_);
+    trunc = read_lsp_frame_at("Content-Length: 99\r\n\r\nhi", 0) is #err(_);
+    if !fr_ok || !bs_ok || !bad_hdr || !trunc {
+        return 5;
+    };
+    // Completion after 4-byte emoji + dot trigger and code action JSON response smoke.
+    comp_src = "s = \"" ++ from_codepoint(0x1F680) ++ "\"; x = s.";
+    comp_resp = handle_completion_rpc(#rpcNum("7"), comp_src, 0, str_utf16_len(comp_src));
+    ca_params = "{\"textDocument\":{\"uri\":\"file:///ws/a.zed\"},\"context\":{\"diagnostics\":[]}}";
+    ca_ok = match lsp_parse_json(ca_params) {
+        #err(_) -> false,
+        #ok(doc) -> str_contains(
+            handle_code_action_rpc(#rpcNum("8"), "file:///ws/a.zed", good1, doc, doc.root),
+            "\"result\":",
+        ),
+    };
+    if !str_contains(comp_resp, "\"result\":") || !ca_ok then 6 else 0
+}
+
+/// Native RTG entrypoint returning `0` on full pass under normal and strict zero-leak runtime modes.
+main() -> int {
+    r1 = test_d24_patch_apply_stale_etag_guard();
+    if r1 != 0 {
+        return 10 + r1;
+    };
+    r2 = test_patch_apply_confinement_and_edit_guards();
+    if r2 != 0 {
+        return 20 + r2;
+    };
+    r3 = test_concurrent_read_edit_race_rejection();
+    if r3 != 0 {
+        return 30 + r3;
+    };
+    r4 = test_utf8_byte_char_span_mapping();
+    if r4 != 0 {
+        return 40 + r4;
+    };
+    r5 = test_incremental_diagnostics_and_framing();
+    if r5 != 0 {
+        return 50 + r5;
+    };
+    0
+}
