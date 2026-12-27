@@ -466,31 +466,33 @@ def main() -> int:
     )
     parser.add_argument(
         "--probe-elf",
-        default="/tmp/zero_c_shim_probe.elf",
-        help="Output path for emitted standalone static ELF64 binary (default: /tmp/zero_c_shim_probe.elf)",
+        default=None,
+        help="Optional output path for emitted standalone static ELF64 binary (default: inside script temp dir)",
     )
     parser.add_argument(
         "--keep-probe",
         action="store_true",
-        help="Keep the emitted probe ELF binary on disk after verification finishes",
+        help="Keep the default temp-dir probe ELF binary on disk after verification finishes (user-supplied --probe-elf is never deleted)",
     )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
-    probe_elf = Path(args.probe_elf)
+    user_supplied_probe = args.probe_elf is not None
+    if user_supplied_probe and Path(args.probe_elf).is_symlink():
+        raise RuntimeError(f"refusing to follow symlink for --probe-elf: {args.probe_elf}")
     check_host_prerequisites(compiler, args.cc)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="53g_zero_c_shim_"))
+    probe_elf = Path(args.probe_elf) if user_supplied_probe else (tmp_dir / "zero_c_shim_probe.elf")
     try:
         rt_shim_o, mcp_tty_o = emit_probe_elf(repo_root, compiler, args.cc, tmp_dir, probe_elf)
         verify_static_elf_metadata(probe_elf)
         execute_probe_elf_live(probe_elf)
         audit_c_shim_symbols(repo_root, rt_shim_o, mcp_tty_o)
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        if not args.keep_probe and probe_elf.exists():
-            probe_elf.unlink()
+        if user_supplied_probe or not args.keep_probe:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     print("ZERO_C_SHIM_WAVE4_LINUX_X64_VERIFIED: ALL GATES PASS")
     return 0

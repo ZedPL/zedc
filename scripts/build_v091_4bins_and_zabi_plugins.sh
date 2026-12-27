@@ -73,9 +73,8 @@ plus zero-xcode-tools macOS Hardened Runtime JIT signing.
 
 Options:
   -o, --out-dir <dir>       Output install prefix (required unless --sign-macho)
-  --target <slug>           auto | x86_64-linux | aarch64-linux | riscv64-linux |
-                            x86_64-macos | aarch64-macos | x86_64-windows |
-                            aarch64-windows | wasm32-wasi (default: auto)
+  --target <slug>           auto (current host target) | wasm32-wasi (default: auto;
+                            native target slugs are accepted only when matching the host)
   --compiler <bin>          Zed compiler path (default: /tmp/stage2_latest or zedc)
   --cc <bin>                C99 compiler/linker override
   --rt-shim <path>          Prebuilt rt_shim.o (optional; built from rt_shim.c if omitted)
@@ -155,28 +154,6 @@ resolve_cc() {
     command -v "$CC_BIN" >/dev/null 2>&1 || die "requested --cc not found: $CC_BIN"
     printf '%s\n' "$CC_BIN"
     return
-  fi
-  if [ "$TARGET" != "$HOST_TARGET" ] && [ "$TARGET" != "wasm32-wasi" ]; then
-    case "$TARGET" in
-      aarch64-linux)
-        command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || die "aarch64-linux-gnu-gcc not found for --target aarch64-linux"
-        printf '%s\n' "aarch64-linux-gnu-gcc"
-        return
-        ;;
-      riscv64-linux)
-        command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 || die "riscv64-linux-gnu-gcc not found for --target riscv64-linux"
-        printf '%s\n' "riscv64-linux-gnu-gcc"
-        return
-        ;;
-      x86_64-linux)
-        command -v x86_64-linux-gnu-gcc >/dev/null 2>&1 || die "x86_64-linux-gnu-gcc not found for --target x86_64-linux"
-        printf '%s\n' "x86_64-linux-gnu-gcc"
-        return
-        ;;
-      *)
-        die "no cross C99 compiler configured for --target '${TARGET}' on host '${HOST_TARGET}' (pass --cc)"
-        ;;
-    esac
   fi
   for cand in cc gcc clang; do
     if command -v "$cand" >/dev/null 2>&1; then
@@ -606,10 +583,15 @@ case "$TARGET" in
     ;;
 esac
 
+if [ "$TARGET" != "$HOST_TARGET" ] && [ "$TARGET" != "wasm32-wasi" ]; then
+  die "cross-building native binaries for --target '${TARGET}' from host '${HOST_TARGET}' is not supported (emit-obj emits host objects only; build natively on '${TARGET}' or use zedc-cross)"
+fi
+
 case "$TARGET" in
   x86_64-*) DYNLIB_ARCH="x86_64" ;;
   aarch64-*) DYNLIB_ARCH="arm64" ;;
   riscv64-*) DYNLIB_ARCH="riscv64" ;;
+  wasm32-wasi) DYNLIB_ARCH="wasm32" ;;
   *) DYNLIB_ARCH="auto" ;;
 esac
 
@@ -655,10 +637,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "    binaries=4 (zedc${EXE_EXT}, zedc-cross${EXE_EXT}, zedi${EXE_EXT}, zedsh${EXE_EXT})"
   echo "    plugins=12 (8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; MCUs need zero OS lib)"
   exit 0
-fi
-
-if [ "$TARGET" != "$HOST_TARGET" ] && [ "$TARGET" != "wasm32-wasi" ]; then
-  die "cross-building native binaries for --target '${TARGET}' from host '${HOST_TARGET}' is not supported (emit-obj emits host objects only; build natively on '${TARGET}' or use zedc-cross)"
 fi
 
 COMPILER_BIN="$(resolve_compiler)"

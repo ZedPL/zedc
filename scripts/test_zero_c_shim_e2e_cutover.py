@@ -362,31 +362,38 @@ def main() -> int:
     )
     parser.add_argument(
         "--proof-elf",
-        default="/tmp/zed_cutover_hw_proof",
-        help="Path where the emitted standalone static ELF64 binary is written (default: /tmp/zed_cutover_hw_proof)",
+        default=None,
+        help="Optional output path for emitted standalone static ELF64 binary (default: inside script temp dir)",
     )
     parser.add_argument(
         "--keep-proof",
         action="store_true",
-        help="Keep /tmp/zed_cutover_hw_proof on disk after verification finishes",
+        help="Keep the default temp-dir proof ELF binary on disk after verification finishes (user-supplied --proof-elf is never deleted)",
     )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
-    proof_elf = Path(args.proof_elf)
+    user_supplied_proof = args.proof_elf is not None
+    if user_supplied_proof and Path(args.proof_elf).is_symlink():
+        raise RuntimeError(f"refusing to follow symlink for --proof-elf: {args.proof_elf}")
     check_host_tools(compiler, args.cc)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="54g_cutover_e2e_"))
+    proof_elf = Path(args.proof_elf) if user_supplied_proof else (tmp_dir / "zed_cutover_hw_proof")
     try:
         compile_run_rtg_and_extract_elf(repo_root, compiler, args.cc, tmp_dir, proof_elf)
         verify_static_elf_zero_deps_and_symbols(proof_elf)
         execute_hw_proof_live(proof_elf)
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        if not args.keep_proof and proof_elf.exists():
-            proof_elf.unlink()
-            print(f"[4/4] Cleaned up {proof_elf} and temp dir")
+        if user_supplied_proof:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            print(f"[4/4] Cleaned up temp dir (preserved user-supplied {proof_elf})")
+        elif args.keep_proof:
+            print(f"[4/4] Kept default proof ELF at {proof_elf}")
+        else:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            print("[4/4] Cleaned up temp dir and default proof ELF")
 
     print("STAGE_Z3_ZERO_C_SHIM_CUTOVER_E2E_VERIFIED: ALL GATES PASS")
     return 0

@@ -31,7 +31,7 @@ into <out_dir>/lib/zed/backends/ (never bin/lib/).
 Options:
   -o, --out-dir <dir>   Output prefix directory (required unless given positionally)
   --format <fmt>        Output format: auto | elf | macho | pe | wasm (default: auto)
-  --arch <arch>         Target arch: auto | x86_64 | arm64 | riscv64 (default: auto)
+  --arch <arch>         Target arch: auto | x86_64 | arm64 | riscv64 | wasm32 (default: auto)
   --cc <compiler>       C99 compiler override (default: cc/gcc/clang)
   --compiler <bin>      Zed compiler path for --verify-zed (default: /tmp/stage2_latest)
   --verify-zed          Typecheck all 12 pure-Zed plugin sources before building
@@ -162,15 +162,30 @@ case "$FORMAT" in
 esac
 
 if [ "$TARGET_ARCH" = "auto" ]; then
-  TARGET_ARCH="$HOST_ARCH"
+  if [ "$FORMAT" = "wasm" ]; then
+    TARGET_ARCH="wasm32"
+  else
+    TARGET_ARCH="$HOST_ARCH"
+  fi
 else
   case "$TARGET_ARCH" in
     x86_64|amd64|AMD64)   TARGET_ARCH="x86_64" ;;
     aarch64|arm64|ARM64)  TARGET_ARCH="arm64" ;;
     riscv64)              TARGET_ARCH="riscv64" ;;
-    *)                    die "unsupported --arch '$TARGET_ARCH' (expected: auto|x86_64|arm64|riscv64)" ;;
+    wasm32|wasm)          TARGET_ARCH="wasm32" ;;
+    *)                    die "unsupported --arch '$TARGET_ARCH' (expected: auto|x86_64|arm64|riscv64|wasm32)" ;;
   esac
 fi
+
+case "${FORMAT}:${TARGET_ARCH}" in
+  elf:x86_64|elf:arm64|elf:riscv64) ;;
+  macho:x86_64|macho:arm64) ;;
+  pe:x86_64|pe:arm64) ;;
+  wasm:wasm32) ;;
+  *)
+    die "unsupported format/arch combination '${FORMAT}' + '${TARGET_ARCH}' (supported: elf:{x86_64,arm64,riscv64}, macho:{x86_64,arm64}, pe:{x86_64,arm64}, wasm:wasm32)"
+    ;;
+esac
 
 # Canonical 12-plugin matrix matching zed/backend/plugins/be_*_plugin.zed and
 # zed/backend/os_plugins/os_*_plugin.zed:
@@ -630,8 +645,10 @@ if fmt == "elf":
         sys.exit(f"expected 64-bit little-endian ELF for {path}, got class={raw[4]} data={raw[5]}")
     e_machine = struct.unpack_from("<H", raw, 18)[0]
     want_map = {"x86_64": 62, "arm64": 183, "riscv64": 243}
-    want = want_map.get(arch)
-    if want is not None and e_machine != want:
+    if arch not in want_map:
+        sys.exit(f"unsupported ELF architecture for {path}: {arch!r}")
+    want = want_map[arch]
+    if e_machine != want:
         sys.exit(f"ELF e_machine mismatch for {path}: expected {want} ({arch}), got {e_machine}")
 elif fmt == "pe":
     if len(raw) < 64 or raw[:2] != b"MZ":
@@ -641,18 +658,24 @@ elif fmt == "pe":
         sys.exit(f"missing PE header signature in {path}")
     machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
     want_map = {"x86_64": 0x8664, "arm64": 0xAA64}
-    want = want_map.get(arch)
-    if want is not None and machine != want:
+    if arch not in want_map:
+        sys.exit(f"unsupported PE architecture for {path}: {arch!r}")
+    want = want_map[arch]
+    if machine != want:
         sys.exit(f"PE Machine mismatch for {path}: expected 0x{want:04x} ({arch}), got 0x{machine:04x}")
 elif fmt == "macho":
     if len(raw) < 8 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
         sys.exit(f"expected 64-bit little-endian Mach-O binary for {path}")
     cputype = struct.unpack_from("<I", raw, 4)[0]
     want_map = {"x86_64": 0x01000007, "arm64": 0x0100000C}
-    want = want_map.get(arch)
-    if want is not None and cputype != want:
+    if arch not in want_map:
+        sys.exit(f"unsupported Mach-O architecture for {path}: {arch!r}")
+    want = want_map[arch]
+    if cputype != want:
         sys.exit(f"Mach-O cputype mismatch for {path}: expected 0x{want:08x} ({arch}), got 0x{cputype:08x}")
 elif fmt == "wasm":
+    if arch != "wasm32":
+        sys.exit(f"unsupported Wasm architecture for {path}: {arch!r}")
     if len(raw) < 8 or raw[:8] != b"\x00asm\x01\x00\x00\x00":
         sys.exit(f"expected Wasm v1 module for {path}, got header {raw[:8]!r}")
 else:
@@ -682,13 +705,15 @@ PY
           x86_64)  want_lo="3e" ;;
           arm64)   want_lo="b7" ;;
           riscv64) want_lo="f3" ;;
+          *) rm -f "$bin_path"; die "unsupported ELF architecture for ${bin_path}: ${want_arch}" ;;
         esac
-        if [ -n "$want_lo" ] && { [ "$m_lo" != "$want_lo" ] || [ "$m_hi" != "00" ]; }; then
+        if [ "$m_lo" != "$want_lo" ] || [ "$m_hi" != "00" ]; then
           rm -f "$bin_path"
           die "ELF e_machine mismatch for ${bin_path}: expected 0x00${want_lo} (${want_arch}), got 0x${m_hi}${m_lo}"
         fi
         ;;
       wasm)
+        [ "$want_arch" = "wasm32" ] || { rm -f "$bin_path"; die "unsupported Wasm architecture for ${bin_path}: ${want_arch}"; }
         case "$hdr" in
           "00 61 73 6d 01 00 00 00"*) ;;
           *) rm -f "$bin_path"; die "expected Wasm v1 module for ${bin_path}" ;;
@@ -901,7 +926,7 @@ build_one_plugin() {
       local cc_bin
       cc_bin="$(resolve_cc)"
       "$cc_bin" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding -fno-builtin \
-        -Wall -Wextra -Werror "${defines[@]}" \
+        -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
         -shared -nostdlib \
         "-Wl,-soname,${stem}.so" \
         -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
@@ -910,11 +935,18 @@ build_one_plugin() {
       chmod 0755 "$out_file"
       ;;
     macho)
+      local macho_triple=""
+      local macho_arch=""
+      case "$TARGET_ARCH" in
+        x86_64) macho_triple="x86_64-apple-darwin"; macho_arch="x86_64" ;;
+        arm64)  macho_triple="arm64-apple-darwin"; macho_arch="arm64" ;;
+        *)      die "unsupported --arch '${TARGET_ARCH}' for --format macho (expected: x86_64|arm64)" ;;
+      esac
       if [ "$HOST_UNAME_S" = "Darwin" ]; then
         local cc_bin
         cc_bin="$(resolve_cc)"
-        "$cc_bin" -arch "$TARGET_ARCH" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding -fno-builtin \
-          -Wall -Wextra -Werror "${defines[@]}" \
+        "$cc_bin" -arch "$macho_arch" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding \
+          -fno-builtin -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -dynamiclib -nostdlib \
           "-Wl,-install_name,@rpath/${stem}.dylib" \
           "-Wl,-exported_symbols_list,${MACHO_EXP}" \
@@ -922,14 +954,8 @@ build_one_plugin() {
       else
         command -v clang >/dev/null 2>&1 || die "cross --format macho requires clang + ld64.lld"
         command -v ld64.lld >/dev/null 2>&1 || die "cross --format macho requires ld64.lld"
-        local macho_triple="x86_64-apple-darwin"
-        local macho_arch="x86_64"
-        if [ "$TARGET_ARCH" = "arm64" ]; then
-          macho_triple="arm64-apple-darwin"
-          macho_arch="arm64"
-        fi
         clang --target="$macho_triple" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden \
-          -ffreestanding -fno-builtin -Wall -Wextra -Werror "${defines[@]}" \
+          -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -c "$PLUGIN_TMPL" -o "$obj_file"
         ld64.lld -arch "$macho_arch" -platform_version macos 12.0 12.0 -dylib \
           -install_name "@rpath/${stem}.dylib" \
@@ -939,26 +965,27 @@ build_one_plugin() {
       chmod 0755 "$out_file"
       ;;
     pe)
+      local pe_triple=""
+      local pe_machine=""
+      case "$TARGET_ARCH" in
+        x86_64) pe_triple="x86_64-pc-windows-msvc"; pe_machine="x64" ;;
+        arm64)  pe_triple="aarch64-pc-windows-msvc"; pe_machine="arm64" ;;
+        *)      die "unsupported --arch '${TARGET_ARCH}' for --format pe (expected: x86_64|arm64)" ;;
+      esac
       if command -v clang >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then
-        local pe_triple="x86_64-pc-windows-msvc"
-        local pe_machine="x64"
-        if [ "$TARGET_ARCH" = "arm64" ]; then
-          pe_triple="aarch64-pc-windows-msvc"
-          pe_machine="arm64"
-        fi
         clang --target="$pe_triple" -std=c99 -O2 -g0 -fvisibility=hidden \
-          -ffreestanding -fno-builtin -Wall -Wextra -Werror "${defines[@]}" \
+          -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -c "$PLUGIN_TMPL" -o "$obj_file"
         lld-link /nologo /dll /noentry "/machine:${pe_machine}" "/def:${PE_DEF}" \
           "/out:${out_file}" "$obj_file" >/dev/null
         rm -f "${out_file%.dll}.lib" "${out_file%.dll}.exp"
       elif [ "$TARGET_ARCH" = "x86_64" ] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
         x86_64-w64-mingw32-gcc -std=c99 -O2 -g0 -fvisibility=hidden -ffreestanding -fno-builtin \
-          -Wall -Wextra -Werror "${defines[@]}" \
+          -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -shared -nostdlib "$PLUGIN_TMPL" "$PE_DEF" -o "$out_file"
       elif [ "$TARGET_ARCH" = "arm64" ] && command -v aarch64-w64-mingw32-gcc >/dev/null 2>&1; then
         aarch64-w64-mingw32-gcc -std=c99 -O2 -g0 -fvisibility=hidden -ffreestanding -fno-builtin \
-          -Wall -Wextra -Werror "${defines[@]}" \
+          -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -shared -nostdlib "$PLUGIN_TMPL" "$PE_DEF" -o "$out_file"
       else
         die "--format pe --arch ${TARGET_ARCH} requires clang+lld-link or matching mingw-w64 cross-compiler"
@@ -968,7 +995,7 @@ build_one_plugin() {
     wasm)
       if command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
         clang --target=wasm32-unknown-unknown -std=c99 -O2 -g0 -fvisibility=hidden \
-          -ffreestanding -fno-builtin -Wall -Wextra -Werror "${defines[@]}" \
+          -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -c "$PLUGIN_TMPL" -o "$obj_file"
         wasm-ld --no-entry --export-memory \
           --export=__zed_zabi_v1_manifest \
