@@ -51,6 +51,23 @@ assert.equal(
   `diag catalog shard count (${catalogCount}) disagrees with diag_catalog.zed header (${declaredCatalogCount})`,
 );
 
+function findStaleDeclaredDiagCounts(txt, expectedCount) {
+  const stale = [];
+  const declaredRe = /\b(\d{3,4})\s+(?:offline\s+)?(?:diagnostic|rule|cataloged)\b/gi;
+  for (const m of txt.matchAll(declaredRe)) {
+    const declared = Number(m[1]);
+    if (declared !== expectedCount) {
+      stale.push({ declared, phrase: m[0] });
+    }
+  }
+  return stale;
+}
+
+// Self-check D3 dynamic comparator (not a hardcoded 386/387/393 denylist).
+assert.equal(findStaleDeclaredDiagCounts(`Live catalog has ${catalogCount} diagnostic rules.`, catalogCount).length, 0);
+assert.equal(findStaleDeclaredDiagCounts('Catalog has 393 offline diagnostic rules.', catalogCount).length, 1);
+assert.equal(findStaleDeclaredDiagCounts('Catalog has 399 diagnostic rules and 405 cataloged items.', catalogCount).length, 2);
+
 const mdFiles = await walkMd(designRoot);
 assert.ok(mdFiles.length >= 44, `expected >= 44 design markdown files, got ${mdFiles.length}`);
 
@@ -62,8 +79,10 @@ for (const f of mdFiles) {
   if (rel !== 'design/ZED_AUTHORING_PROMPT.md' && loc > 500) {
     failures.push(`${rel} exceeds 500 LOC (${loc})`);
   }
-  if (/\b(?:386|387|393)\s+(?:offline\s+)?(?:diagnostic|rule|cataloged)/i.test(txt)) {
-    failures.push(`${rel} has stale pre-400 diagnostic count (live catalog has ${catalogCount} rules)`);
+  for (const hit of findStaleDeclaredDiagCounts(txt, catalogCount)) {
+    failures.push(
+      `${rel} declares stale diagnostic count "${hit.phrase}" (${hit.declared} != live catalog ${catalogCount})`,
+    );
   }
 }
 

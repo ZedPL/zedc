@@ -1228,9 +1228,26 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   const documentedLines = Math.round(Number(kMatch[1]) * 1000);
   const relErr = Math.abs(documentedLines - rtShimLines) / rtShimLines;
   assert.ok(
-    relErr <= 0.2,
-    `M2: BOOTSTRAP.md rt_shim.c line count (~${kMatch[1]}K) drifted >20% from actual (${rtShimLines.toLocaleString('en-US')})`,
+    relErr <= 0.1,
+    `M2: BOOTSTRAP.md rt_shim.c line count (~${kMatch[1]}K) drifted >10% from actual (${rtShimLines.toLocaleString('en-US')})`,
   );
+  const ttyLines = (await fs.readFile(path.join(repoRoot, 'zed/selfhost/zedc_full/mcp_tty_bridge.c'), 'utf8'))
+    .trimEnd()
+    .split('\n').length;
+  const ttyMatch = bootMd.match(/~?(\d+)-line POSIX\/Win32/i);
+  assert.ok(ttyMatch, 'M2: BOOTSTRAP.md must state approximate mcp_tty_bridge.c line count');
+  const ttyErr = Math.abs(Number(ttyMatch[1]) - ttyLines) / ttyLines;
+  assert.ok(
+    ttyErr <= 0.15,
+    `M2: BOOTSTRAP.md mcp_tty_bridge.c line count (${ttyMatch[1]}) drifted >15% from actual (${ttyLines})`,
+  );
+  assert.ok(
+    !/multicall\s+(?:CLI|links|staging)/i.test(bootMd),
+    'M2/P17: BOOTSTRAP.md must not describe stale multicall symlinks',
+  );
+  for (const bin of ['zedc', 'zedc-cross', 'zedi', 'zedsh']) {
+    assert.ok(bootMd.includes(`\`${bin}\``), `M2/P17: BOOTSTRAP.md must document standalone binary ${bin}`);
+  }
   assert.ok(
     bootMd.includes('scripts/build_pure_zed_release.sh') &&
       bootMd.includes('logical lineage labels') &&

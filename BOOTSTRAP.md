@@ -27,8 +27,8 @@ The self-hosted compiler and bootstrap verification modules live in two layers:
 
 | Layer / Module | Role |
 | --- | --- |
-| [`zed/selfhost/zedc_full/boot_main.zed`](zed/selfhost/zedc_full/boot_main.zed) + [`zed/selfhost/stage1_driver/`](zed/selfhost/stage1_driver/main.zed) | Pure-Zed multi-module self-hosting compiler and multicall CLI (`zedc`, `zedi`, `zedsh`) compiling workspaces directly to native object files (`emit-obj`) and WASI (`wasm32-wasip1`) with zero Rust and zero Cranelift. |
-| [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) + [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) | Standalone ~16.8K-line C99 runtime shim plus 243-line POSIX/Win32 raw-mode TTY bridge for interactive `zedc mcp install` (zero Rust, zero Cranelift, zero GC, zero `-lm`, both compiled with `-Wall -Wextra -Werror -fno-strict-aliasing`). |
+| [`zed/selfhost/zedc_full/boot_main.zed`](zed/selfhost/zedc_full/boot_main.zed) + [`zed/selfhost/stage1_driver/`](zed/selfhost/stage1_driver/main.zed) | Pure-Zed multi-module self-hosting compiler and four-standalone-binary CLI (`zedc` via `host_main.zed`, `zedc-cross` via `cross_main.zed`, `zedi` via `zedi_main.zed`, `zedsh` via `zedsh_main.zed`) compiling workspaces directly to native object files (`emit-obj`) and WASI (`wasm32-wasip1`) with zero Rust and zero Cranelift. |
+| [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) + [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) | Standalone ~20.7K-line C99 runtime shim plus ~385-line POSIX/Win32 raw-mode TTY bridge for interactive `zedc mcp install` (zero Rust, zero Cranelift, zero GC, zero `-lm`, both compiled with `-Wall -Wextra -Werror -fno-strict-aliasing`). |
 | [`zed/bootstrap/stage1.zed`](zed/bootstrap/stage1.zed) + [`stage1/`](zed/bootstrap/stage1/manifest.zed) | Self-hosted frontend, ZIR elaborator, optimizer, certificate checker (`s1_verify_zir_cert`), bounded evaluator, and ELF planner. |
 | [`zed/bootstrap/fixpoint.zed`](zed/bootstrap/fixpoint.zed) | Hermetic fixpoint verifier, cross-directory path-invariance checker, and `zed.fixpoint.stage23.v1` JSON emitter. |
 | [`zed/bootstrap/ddc.zed`](zed/bootstrap/ddc.zed) + [`ddc/elf_audit.zed`](zed/bootstrap/ddc/elf_audit.zed) | Wheeler Diverse Double-Compiling (DDC) verifier, Trusting-Trust detector, post-link ELF64 `W^X` & x86-64 machine-code verifier, and `zed.tcb.ddc.v1` report emitter. |
@@ -37,7 +37,7 @@ The self-hosted compiler and bootstrap verification modules live in two layers:
 
 ### `rt_shim.c` Runtime Architecture
 
-`zed/selfhost/stage1_driver/rt_shim.c` (~16.8K lines of strict C99), linked alongside the 243-line POSIX/Win32 TTY bridge [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) and the 7-line CLI entry stub (`s1_cli_entry.c`, emitted by `scripts/build_pure_zed_release.sh`), forms the minimal C99 host runtime boundary. It has zero `<math.h>` (`-lm`) or garbage-collector dependencies and provides:
+`zed/selfhost/stage1_driver/rt_shim.c` (~20.7K lines of strict C99), linked alongside the ~385-line POSIX/Win32 TTY bridge [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) and the 7-line CLI entry stub (`s1_cli_entry.c`, emitted by `scripts/build_pure_zed_release.sh`), forms the minimal C99 host runtime boundary. It has zero `<math.h>` (`-lm`) or garbage-collector dependencies and provides:
 
 - **Cross-Compiler & Cross-OS Portability (`§0`):** Unified macros for GCC, Clang, MinGW, and MSVC across Linux, macOS, and Windows (POSIX/Win32).
 - **Exact Deterministic Perceus Reference Counting (`§1`, `§1b`):** Deterministic heap refcounting with `rc == 1` in-place reuse, zero-leak exit verification (`ZED_S1_VERIFY_LIVE_ZERO=1`, asserting `g_s1_live_objects == 0`), and opt-in hardened audit checks (`ZED_RT_STRICT=1`).
@@ -53,7 +53,7 @@ The self-hosted compiler and bootstrap verification modules live in two layers:
    > **Pure-Zed Bootstrap Seed Contract:** The retired Rust genesis binary does **not** pass `detect_emit_obj_mode` or adapt cleanly to `build --emit-obj`: it has no `emit-obj` subcommand, rejects bare `build --emit-obj` unless `--backend pure-zed` is passed, and predates the current self-hosted `boot_main.zed` module graph. Self-hosting builds of `main` strictly require a pure-Zed `zedc` bootstrap seed supporting `emit-obj` (supplied via `--bootstrap-bin` / `ZED_BOOTSTRAP_BIN`, or via `--bootstrap-tag <pure-zed-tag>`).
 3. **Stage 2 Build & Version Sync (`build-native`):** Compiles `rt_shim.c` and `mcp_tty_bridge.c` with `-O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing` (zero `-lm`), injects the validated release version into an isolated staged copy of `zed/selfhost/zedc/version_info.zed` (leaving tracked sources untouched), emits `s2.o` from `zed/selfhost/zedc_full/boot_main.zed`, and links `s2_zedc`.
 4. **Hermetic Stage 3 == Stage 4 Fixpoint (`--fixpoint`):** Runs `s2_zedc` and `s3_zedc` inside `env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1`, asserting bit-for-bit equality `sha256(s3.o) == sha256(s4.o)`.
-5. **Multicall Staging & Test Suite (`test-suite`):** Stages `zedc` plus `zedi` and `zedsh` multicall links into `dist/stage/zedpl-<tag>-<target>/bin` (copying the standalone binary to `dist/out/`), verifies `--version` parity against the release tag, and executes the curated release smoke suite plus discovered RTG, stdlib, and corpus checks under `ZED_S1_VERIFY_LIVE_ZERO=1` (with full repository discovery run by [`scripts/check_all_test_suites.sh`](scripts/check_all_test_suites.sh)).
+5. **Four-Binary Staging & Test Suite (`test-suite`):** Compiles and stages all four standalone binaries (`zedc` from `host_main.zed`, `zedc-cross` from `cross_main.zed`, `zedi` from `zedi_main.zed`, `zedsh` from `zedsh_main.zed` — zero `ln -sf` symlinks) plus orthogonal `lib/zed/backends/` dynlibs into `dist/stage/zedpl-<tag>-<target>/`, verifies `--version` parity against the release tag, and executes the curated release smoke suite plus discovered RTG, stdlib, and corpus checks under `ZED_S1_VERIFY_LIVE_ZERO=1` (with full repository discovery run by [`scripts/check_all_test_suites.sh`](scripts/check_all_test_suites.sh)).
 6. **WASI Build (`build-wasi`):** Builds a host `zedc` in an isolated staging directory (cleaned up automatically via an `EXIT`/`INT`/`TERM` trap), compiles `wasi_main.zed` to `wasm32-wasip1`, validates with `wasm-validate`, and runs `wasmtime` smoke and test suites.
 
 ---
@@ -121,7 +121,7 @@ bash scripts/build_pure_zed_release.sh build-native \
   --out-dir dist/out \
   --fixpoint
 
-# 3. Run the pure-Zed multicall, ABI, language, and selfhost test suites (ZED_S1_VERIFY_LIVE_ZERO=1)
+# 3. Run the pure-Zed four-binary, ABI, language, and selfhost test suites (ZED_S1_VERIFY_LIVE_ZERO=1)
 bash scripts/build_pure_zed_release.sh test-suite \
   --bin-dir dist/stage/zedpl-<release-tag>-x86_64-linux/bin
 

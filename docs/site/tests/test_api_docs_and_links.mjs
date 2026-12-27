@@ -506,6 +506,51 @@ try {
   assert.ok(!STALE_VERSION_RE.test(stagedIndex), `staged api/index.html must be version-free, got: ${stagedIndex}`);
   assert.ok(stagedIndex.includes('./libzed/index.html'), 'staged api/index.html must link ./libzed/index.html when libzed is present');
   assert.ok(stagedIndex.includes('../index.html'), 'staged api/index.html must link back to ../index.html');
+
+  // S4 negative control: drifted TextMate <-> VS Code extension assets must fail closed BEFORE swapping.
+  const driftExtRoot = path.join(tmpRoot, 'ext_drift_root');
+  fs.mkdirSync(path.join(driftExtRoot, 'editors/textmate/snippets'), { recursive: true });
+  fs.mkdirSync(path.join(driftExtRoot, 'zed/tooling/vscode_ext/syntaxes'), { recursive: true });
+  fs.mkdirSync(path.join(driftExtRoot, 'zed/tooling/vscode_ext/snippets'), { recursive: true });
+  fs.copyFileSync(
+    path.join(repoRoot, 'editors/textmate/zed.tmLanguage.json'),
+    path.join(driftExtRoot, 'editors/textmate/zed.tmLanguage.json'),
+  );
+  fs.copyFileSync(
+    path.join(repoRoot, 'editors/textmate/language-configuration.json'),
+    path.join(driftExtRoot, 'editors/textmate/language-configuration.json'),
+  );
+  fs.copyFileSync(
+    path.join(repoRoot, 'editors/textmate/snippets/zed.json'),
+    path.join(driftExtRoot, 'editors/textmate/snippets/zed.json'),
+  );
+  fs.copyFileSync(
+    path.join(repoRoot, 'zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json'),
+    path.join(driftExtRoot, 'zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json'),
+  );
+  fs.copyFileSync(
+    path.join(repoRoot, 'zed/tooling/vscode_ext/language-configuration.json'),
+    path.join(driftExtRoot, 'zed/tooling/vscode_ext/language-configuration.json'),
+  );
+  // Drift snippets/zed.json so the pre-swap S4 gate must reject the release update.
+  fs.writeFileSync(path.join(driftExtRoot, 'zed/tooling/vscode_ext/snippets/zed.json'), '{}\n');
+  const driftRes = runSync(
+    updateReleaseScript,
+    [
+      '--tag', 'v0.9.9',
+      '--site-dir', relSite,
+      '--zedc-bin', docOutZedc,
+      '--playground-wasm', realPlaygroundWasm,
+      '--libzed-dir', mockLibzed,
+      '--skip-npm-test',
+    ],
+    { env: { ...process.env, ZED_EXT_ASSET_ROOT: driftExtRoot } },
+  );
+  assert.notEqual(
+    driftRes.status,
+    0,
+    'S4: update_docs_site_release.sh must fail closed when VS Code extension assets drift from editors/textmate/',
+  );
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

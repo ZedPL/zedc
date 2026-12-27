@@ -938,4 +938,23 @@ async function withServer(handler, fn) {
   }
 }
 
+// 13. P33: win_and_ecosystem_layout_spec.zed documents & verifies the 4 standalone binaries
+//     (zedc, zedc-cross, zedi, zedsh) rather than stale zed-lsp in its specification header.
+{
+  const winSpecPath = path.join(repoRoot, 'zed/tooling/packaging_v2/win_and_ecosystem_layout_spec.zed');
+  const winSpec = await fs.readFile(winSpecPath, 'utf8');
+  const headerLines = winSpec.split('\n').slice(0, 25).join('\n');
+  for (const bin of ['`zedc`', '`zedc-cross`', '`zedi`', '`zedsh`']) {
+    assert.ok(headerLines.includes(bin), `P33: win_and_ecosystem_layout_spec.zed header must name ${bin}`);
+  }
+  assert.ok(
+    !headerLines.includes('zed-lsp'),
+    'P33: win_and_ecosystem_layout_spec.zed header must not name stale zed-lsp',
+  );
+  assert.ok(
+    winSpec.includes('canonical_four_binary_names(') && winSpec.includes('"zedc-cross" ++ ext'),
+    'P33: win_and_ecosystem_layout_spec.zed must expose canonical_four_binary_names and accept zedc-cross',
+  );
+}
+
 console.log('PACKAGING_AUDIT_REGRESSIONS_OK');

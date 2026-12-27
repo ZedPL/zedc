@@ -650,12 +650,28 @@ else
     || die "existing $API_DIR failed link/hygiene validation"
 fi
 
-# 3. Verify installer byte-identity contract (`docs/site/install.*` == `packaging/install.*`) BEFORE swapping.
+# 3. Verify installer byte-identity contract (`docs/site/install.*` == `packaging/install.*`)
+#    AND TextMate <-> VS Code extension asset parity (S4) BEFORE swapping.
 echo "==> Verifying $SITE_DIR/install.{sh,ps1} byte-identity with packaging/..."
 cmp -s "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh" \
   || { diff -u "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh"; exit 1; }
 cmp -s "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1" \
   || { diff -u "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1"; exit 1; }
+
+EXT_ASSET_ROOT="${ZED_EXT_ASSET_ROOT:-$REPO_ROOT}"
+echo "==> Verifying TextMate <-> VS Code extension asset parity (S4)..."
+cmp -s "$EXT_ASSET_ROOT/editors/textmate/zed.tmLanguage.json" \
+  "$EXT_ASSET_ROOT/zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json" \
+  || { diff -u "$EXT_ASSET_ROOT/editors/textmate/zed.tmLanguage.json" \
+    "$EXT_ASSET_ROOT/zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json"; exit 1; }
+cmp -s "$EXT_ASSET_ROOT/editors/textmate/language-configuration.json" \
+  "$EXT_ASSET_ROOT/zed/tooling/vscode_ext/language-configuration.json" \
+  || { diff -u "$EXT_ASSET_ROOT/editors/textmate/language-configuration.json" \
+    "$EXT_ASSET_ROOT/zed/tooling/vscode_ext/language-configuration.json"; exit 1; }
+cmp -s "$EXT_ASSET_ROOT/editors/textmate/snippets/zed.json" \
+  "$EXT_ASSET_ROOT/zed/tooling/vscode_ext/snippets/zed.json" \
+  || { diff -u "$EXT_ASSET_ROOT/editors/textmate/snippets/zed.json" \
+    "$EXT_ASSET_ROOT/zed/tooling/vscode_ext/snippets/zed.json"; exit 1; }
 
 # 4. Atomic commit phase: all staged WASM + API docs passed validation; swap cleanly with rollback on error.
 if [ -n "$API_STAGE" ]; then
