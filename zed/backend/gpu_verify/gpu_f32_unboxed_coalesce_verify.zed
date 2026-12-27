@@ -1,0 +1,497 @@
+//! End-to-end GPU backend verifier for packed `[f32]` and `@unboxed` (`Vec2`/`Vec3`/`Vec4`/custom) struct
+//! coalesced loads/stores (`ld.global.v4.f32`/`st.global.v4.f32`) and Vulkan `std430` (`OpTypeVector` float
+//! 4, `ArrayStride`, `OpMemberDecorate Offset`) buffer alignment
+//! (`zed/backend/gpu_verify/gpu_f32_unboxed_coalesce_verify.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import gpu_full.gpu_perf_opt_ptx.{gpu_emit_vec_kernel_ptx};
+import gpu_full.gpu_perf_opt_spec.{GpuVecKernelSpec};
+import gpu_full.gpu_perf_opt_spv_vec.{gpu_emit_vec_kernel_spv};
+import gpu_full.kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import gpu_full.kernel_verify_pdom.{SPV_OP, kv_get, kv_set};
+import gpu_full.ptx_cuda_verify.{kv_verify_ptx_text};
+import gpu_full.ptx_cuda_verify_helpers.{pcv_bytes, pcv_get, pcv_has, pcv_strip_all_comments};
+
+/// Constant table for `gpu_verify/gpu_f32_unboxed_coalesce_verify.zed`.
+local GV = {
+    #hdr -> 5,
+    #wc_sh -> 16,
+    #op_m -> 65535,
+    #d_blk -> 2,
+    #d_str -> 6,
+    #d_off -> 35,
+    #t_f32 -> 1,
+    #t_vec -> 4,
+    #t_rta -> 5,
+    #t_st -> 6,
+    #ch_lb -> 123,
+    #ch_rb -> 125,
+    #ch_lk -> 91,
+    #ch_rk -> 93,
+    #ch_cm -> 44,
+    #ch_sm -> 59,
+    #ch_nl -> 10,
+    #max_s -> 1073741824,
+};
+
+/// Canonical GPU buffer element shapes (`[f32]` and `@unboxed` `Vec2`/`Vec3`/`Vec4`).
+type GpuBufKind = #packedF32 | #unboxedVec2 | #unboxedVec3 | #unboxedVec4;
+
+/// Field types permitted in `@unboxed` struct layout auditing (`#boxedRef` is fail-closed rejected).
+type GpuFieldTy = #f32 | #f64 | #i32 | #u32 | #vec2f32 | #vec3f32 | #vec4f32 | #boxedRef;
+
+/// Fail-closed verification errors for packed `[f32]` / `@unboxed` GPU coalescing and `std430` layout.
+type GpuCoalesceErr = #invalidLayout
+    | #invalidStd430Stride
+    | #invalidStd430Offset
+    | #unalignedCoalesce
+    | #missingCoalescedVec4
+    | #ptxVerifyFailed
+    | #spvVerifyFailed;
+
+/// Layout specification for an `@unboxed` struct buffer on CUDA PTX or Vulkan `std430`.
+struct GpuUnboxedStructSpec {
+    fields: [GpuFieldTy] = [],
+    offsets: [int] = [],
+    stride_bytes: int = 16,
+    base_align_bytes: int = 16,
+    contiguous: bool = true,
+    is_vulkan_std430: bool = true,
+}
+
+/// Verified byte size, `std430` alignment/stride, and `v4.f32` coalescing eligibility.
+struct GpuLayoutAudit {
+    elem_size: int,
+    std430_align: int,
+    std430_stride: int,
+    can_coalesce_v4_f32: bool,
+    ptx_vec_width: int,
+    spv_vec_lanes: int,
+}
+
+/// Verified PTX `f32` vector/scalar load-store and 16-byte address-stride audit summary.
+struct GpuPtxCoalesceAudit {
+    ld_v4_f32_count: int,
+    st_v4_f32_count: int,
+    ld_scalar_f32_count: int,
+    st_scalar_f32_count: int,
+    stride_16_addrs: int,
+    barriers: int,
+}
+
+/// Verified SPIR-V `OpTypeVector` float 4, `ArrayStride`, and `std430` struct layout audit summary.
+struct GpuSpvCoalesceAudit {
+    has_f32_ty: bool,
+    vec4_f32_count: int,
+    vec3_f32_count: int,
+    rt_array_count: int,
+    min_vec_array_stride: int,
+    std430_structs_checked: int,
+    inst_count: int,
+}
+
+/// Combined end-to-end layout, PTX, and SPIR-V coalescing audit report.
+struct GpuEndToEndCoalesceReport {
+    layout: GpuLayoutAudit,
+    ptx: GpuPtxCoalesceAudit,
+    spv: GpuSpvCoalesceAudit,
+}
+
+/// Rounds non-negative byte offset [n] up to a multiple of positive alignment [al].
+gpu_align_up(n: int, al: int) -> int = if al <= 1 || n mod al == 0 then n else n + (al - n mod al);
+
+/// Returns byte size of [ft] (`0` for `#boxedRef`).
+gpu_field_size(ft: GpuFieldTy) -> int = if ft == #boxedRef { 0 } else if ft == #vec4f32 { 16 } else if ft
+    == #vec3f32 { 12 } else if ft == #f64 || ft == #vec2f32 { 8 } else { 4 };
+
+/// Returns base alignment of [ft] (`vec3f32` rounds up to 16B under Vulkan `std430`, 4B packed).
+gpu_field_align(ft: GpuFieldTy, vk: bool) -> int = if ft == #boxedRef { 0 } else if ft == #vec4f32 {
+    16
+} else if ft == #vec3f32 { if vk then 16 else 4 } else if ft == #f64 || ft == #vec2f32 { 8 } else { 4 };
+
+/// Verifies an `@unboxed` struct buffer layout against CUDA packed or Vulkan `std430` rules.
+gpu_verify_unboxed_layout(spec: GpuUnboxedStructSpec) -> GpuLayoutAudit | GpuCoalesceErr {
+    (nf, ba) = (spec.fields.len, spec.base_align_bytes);
+    if nf == 0
+        || ba <= 0
+        || bitAnd(ba, ba - 1) != 0
+        || spec.stride_bytes <= 0
+        || spec.offsets.len != 0 && spec.offsets.len != nf { #invalidLayout } else {
+        scan = loop i {
+            initial .cur = 0;
+            initial .mal = 1;
+            initial .all_f = true;
+            initial .err = 0;
+            while i < spec.fields.len && err == 0;
+            ft = spec.fields[i];
+            (sz, al) = (gpu_field_size(ft), gpu_field_align(ft, spec.is_vulkan_std430));
+            if sz <= 0 || al <= 0 {
+                err' = 3;
+            } else {
+                off = if i < spec.offsets.len then spec.offsets[i] else gpu_align_up(cur, al);
+                if off < cur || off mod al != 0 {
+                    err' = 2;
+                } else {
+                    is_f = ft == #f32 || ft == #vec2f32 || ft == #vec3f32 || ft == #vec4f32;
+                    (cur', mal', all_f') = (off + sz, if al > mal then al else mal, all_f && is_f);
+                };
+            };
+        };
+        mal = scan.mal;
+        if scan.err == 3 || mal <= 0 { #invalidLayout } else if scan.err == 2 { #invalidStd430Offset } else {
+            ms = gpu_align_up(scan.cur, mal);
+            if spec.stride_bytes < ms || spec.stride_bytes mod mal != 0 { #invalidStd430Stride } else {
+                can_v4 = scan.all_f
+                    && spec.contiguous
+                    && ba >= 16
+                    && ba mod 16 == 0
+                    && spec.stride_bytes mod 16 == 0
+                    && (spec.stride_bytes == 16 || scan.cur == 16);
+                pw = if can_v4 then 4 else if scan.all_f
+                    && spec.contiguous
+                    && ba >= 8
+                    && spec.stride_bytes == 8 then 2 else 1;
+                sl = if can_v4 then 4 else if spec.fields.len == 1
+                    && spec.fields[0] == #vec3f32 then 3 else pw;
+                GpuLayoutAudit(
+                    elem_size: scan.cur,
+                    std430_align: scan.mal,
+                    std430_stride: ms,
+                    can_coalesce_v4_f32: can_v4,
+                    ptx_vec_width: pw,
+                    spv_vec_lanes: sl,
+                )
+            }
+        }
+    }
+}
+
+/// Verifies canonical buffer layout for `[f32]` or `@unboxed` `[Vec2]`/`[Vec3]`/`[Vec4]`.
+gpu_verify_buf_layout(kind: GpuBufKind, stride: int, align: int, contig: bool, vk: bool) -> GpuLayoutAudit
+    | GpuCoalesceErr = if kind == #packedF32 {
+    if align <= 0 || bitAnd(align, align - 1) != 0 || stride <= 0 { #invalidLayout } else if stride < 4
+        || stride mod 4 != 0 { #invalidStd430Stride } else {
+        can_v4 = contig && align >= 16 && align mod 16 == 0 && (stride == 4 || stride == 16);
+        w = if can_v4 then 4 else 1;
+        GpuLayoutAudit(
+            elem_size: 4,
+            std430_align: 4,
+            std430_stride: 4,
+            can_coalesce_v4_f32: can_v4,
+            ptx_vec_width: w,
+            spv_vec_lanes: w,
+        )
+    }
+} else {
+    ft = if kind == #unboxedVec2 then #vec2f32 else if kind == #unboxedVec3 then #vec3f32 else #vec4f32;
+    gpu_verify_unboxed_layout(
+        GpuUnboxedStructSpec(
+            fields: [ft],
+            stride_bytes: stride,
+            base_align_bytes: align,
+            contiguous: contig,
+            is_vulkan_std430: vk,
+        ),
+    )
+};
+
+/// Verifies a single `v4.f32` PTX statement `bs[lo..<hi]` has `{r0, r1, r2, r3}` and `[addr]`.
+local ptx_v4_stmt_ok(bs: [int], lo: int, hi: int) -> bool {
+    sc = loop {
+        initial p = lo;
+        initial .in_b = false;
+        initial .saw_b = false;
+        initial .cm = 0;
+        initial .lb = false;
+        initial .rb = false;
+        while p < hi;
+        c = pcv_get(bs, p, 0);
+        in_b' = if c == GV[#ch_lb] then true else if c == GV[#ch_rb] then false else in_b;
+        saw_b' = saw_b || in_b && c == GV[#ch_rb];
+        cm' = cm + (if in_b && c == GV[#ch_cm] then 1 else 0);
+        lb' = lb || c == GV[#ch_lk];
+        rb' = rb || lb && c == GV[#ch_rk];
+        p' = p + 1;
+    };
+    sc.saw_b && !sc.in_b && sc.cm == 3 && sc.lb && sc.rb
+}
+
+/// Scans comment-stripped PTX bytes [bs] for `v4.f32` / scalar `f32` ops and 16-byte address strides.
+local scan_ptx_f32_stmts(bs: [int], bars: int) -> GpuPtxCoalesceAudit | GpuCoalesceErr {
+    (n, p_lv4, p_sv4) = (bs.len, pcv_bytes("ld.global.v4.f32"), pcv_bytes("st.global.v4.f32"));
+    (p_ls, p_ss) = (pcv_bytes("ld.global.f32"), pcv_bytes("st.global.f32"));
+    (p_m16, p_c16, p_sh4, p_c4) = (
+        pcv_bytes("mul.wide.u32"),
+        pcv_bytes(", 16"),
+        pcv_bytes("shl.b64"),
+        pcv_bytes(", 4"),
+    );
+    res = loop {
+        initial pos = 0;
+        initial .ld4 = 0;
+        initial .st4 = 0;
+        initial .lds = 0;
+        initial .sts = 0;
+        initial .s16 = 0;
+        initial .bad = false;
+        while pos < n && !bad;
+        hi = loop {
+            initial .q = pos;
+            while q < n && pcv_get(bs, q, 0) != GV[#ch_sm] && pcv_get(bs, q, 0) != GV[#ch_nl];
+            q' = q + 1;
+        }.q;
+        if hi > pos {
+            (lv, sv) = (pcv_has(bs, pos, hi, p_lv4), pcv_has(bs, pos, hi, p_sv4));
+            ok4 = !lv && !sv || ptx_v4_stmt_ok(bs, pos, hi);
+            bad' = !ok4;
+            ld4' = ld4 + (if lv && ok4 then 1 else 0);
+            st4' = st4 + (if sv && ok4 then 1 else 0);
+            lds' = lds + (if !lv && !sv && pcv_has(bs, pos, hi, p_ls) then 1 else 0);
+            sts' = sts + (if !lv && !sv && pcv_has(bs, pos, hi, p_ss) then 1 else 0);
+            s16' = s16
+                + (if pcv_has(bs, pos, hi, p_m16) && pcv_has(bs, pos, hi, p_c16)
+                    || pcv_has(bs, pos, hi, p_sh4) && pcv_has(bs, pos, hi, p_c4) then 1 else 0);
+        };
+        pos' = hi + 1;
+    };
+    if res.bad { #ptxVerifyFailed } else {
+        GpuPtxCoalesceAudit(
+            ld_v4_f32_count: res.ld4,
+            st_v4_f32_count: res.st4,
+            ld_scalar_f32_count: res.lds,
+            st_scalar_f32_count: res.sts,
+            stride_16_addrs: res.s16,
+            barriers: bars,
+        )
+    }
+}
+
+/// Verifies PTX text [ptx] for `ld.global.v4.f32`/`st.global.v4.f32` coalescing against [layout].
+gpu_verify_ptx_f32_coalesce(
+    ptx: Utf8String,
+    layout: GpuLayoutAudit,
+    req_v4: bool,
+    req_st: bool,
+) -> GpuPtxCoalesceAudit | GpuCoalesceErr = match kv_verify_ptx_text(ptx) {
+    (bars is int) -> match scan_ptx_f32_stmts(pcv_strip_all_comments(pcv_bytes(ptx)), bars) {
+        (aud is GpuPtxCoalesceAudit) -> {
+            has_v4 = aud.ld_v4_f32_count > 0 || aud.st_v4_f32_count > 0;
+            if !layout.can_coalesce_v4_f32 && has_v4 || has_v4 && aud.stride_16_addrs == 0 {
+                #unalignedCoalesce
+            } else if req_v4
+                && layout.can_coalesce_v4_f32
+                && (aud.ld_v4_f32_count == 0 || req_st && aud.st_v4_f32_count == 0) {
+                #missingCoalescedVec4
+            } else { aud }
+        },
+        err -> err,
+    },
+    _ -> #ptxVerifyFailed,
+};
+
+/// Internal Pass-1 SPIR-V type and `std430` decoration state.
+local struct SpvSt {
+    ty_k: [int],
+    ty_sz: [int],
+    ty_al: [int],
+    ty_el: [int],
+    arr_s: [int],
+    is_blk: [int],
+    mo_st: [int] = [],
+    mo_ix: [int] = [],
+    mo_of: [int] = [],
+    has_f32: bool = false,
+    v4_f32: int = 0,
+    v3_f32: int = 0,
+    rta: int = 0,
+    min_vs: int = 1073741824,
+    st_chk: int = 0,
+    err: int = 0,
+}
+
+/// Finds `OpMemberDecorate Offset` for `(st_id, midx)` or `-1` if absent.
+local find_spv_mo(st: SpvSt, st_id: int, midx: int) -> int = loop i {
+    initial .res = -1;
+    while i < st.mo_st.len && res < 0;
+    if st.mo_st[i] == st_id && kv_get(st.mo_ix, i, -1) == midx {
+        res' = kv_get(st.mo_of, i, -1);
+    };
+}.res;
+
+/// Validates `OpTypeStruct` member `std430` offsets and updates `(size, align)`.
+local step_spv_struct(st: SpvSt, words: [int], pos: int, wc: int, bnd: int) -> SpvSt {
+    id = kv_get(words, pos + 1, -1);
+    if id <= 0 || id >= bnd { st } else {
+        blk = kv_get(st.is_blk, id, 0) != 0;
+        sc = loop k {
+            initial .cur = 0;
+            initial .mal = 1;
+            initial .bad = false;
+            while k < wc - 2 && !bad;
+            mty = kv_get(words, pos + 2 + k, -1);
+            (msz, ma0) = (kv_get(st.ty_sz, mty, 0), kv_get(st.ty_al, mty, 1));
+            ma = if ma0 > 0 then ma0 else 1;
+            mo = find_spv_mo(st, id, k);
+            if blk && (mo < 0 || mo < cur || mo mod ma != 0)
+                || !blk && mo >= 0 && (mo < cur || mo mod ma != 0) {
+                bad' = true;
+            } else {
+                off = if mo >= 0 then mo else gpu_align_up(cur, ma);
+                (cur', mal') = (off + msz, if ma > mal then ma else mal);
+            };
+        };
+        if sc.bad { st with { err = 2 } } else {
+            st with {
+                ty_k = kv_set(st.ty_k, id, GV[#t_st]),
+                ty_sz = kv_set(st.ty_sz, id, gpu_align_up(sc.cur, sc.mal)),
+                ty_al = kv_set(st.ty_al, id, sc.mal),
+                st_chk = st.st_chk + (if blk then 1 else 0),
+            }
+        }
+    }
+}
+
+/// Validates `OpTypeRuntimeArray` explicit `ArrayStride` against `std430` element alignment.
+local step_spv_rta(st: SpvSt, words: [int], pos: int, bnd: int) -> SpvSt {
+    (id, ety) = (kv_get(words, pos + 1, -1), kv_get(words, pos + 2, -1));
+    if id <= 0 || id >= bnd { st } else {
+        (esz, eal, astr) = (kv_get(st.ty_sz, ety, 0), kv_get(st.ty_al, ety, 1), kv_get(st.arr_s, id, 0));
+        al = if eal > 0 then eal else 1;
+        if esz <= 0 || astr < gpu_align_up(esz, al) || astr mod al != 0 { st with { err = 1 } } else {
+            is_fv = kv_get(st.ty_k, ety, 0) == GV[#t_vec]
+                && kv_get(st.ty_k, kv_get(st.ty_el, ety, -1), 0) == GV[#t_f32];
+            st with {
+                ty_k = kv_set(st.ty_k, id, GV[#t_rta]),
+                ty_el = kv_set(st.ty_el, id, ety),
+                ty_al = kv_set(st.ty_al, id, al),
+                rta = st.rta + 1,
+                min_vs = if is_fv && astr < st.min_vs then astr else st.min_vs,
+            }
+        }
+    }
+}
+
+/// Validates one SPIR-V instruction during the `std430` & `OpTypeVector` scan.
+local step_spv_inst(st: SpvSt, words: [int], pos: int, op: int, wc: int, bnd: int) -> SpvSt {
+    if op == SPV_OP[#OpDecorate] && wc >= 3 {
+        (tid, dec) = (kv_get(words, pos + 1, -1), kv_get(words, pos + 2, -1));
+        if tid > 0 && tid < bnd && dec == GV[#d_str] && wc >= 4 {
+            st with { arr_s = kv_set(st.arr_s, tid, kv_get(words, pos + 3, 0)) }
+        } else if tid > 0 && tid < bnd && dec == GV[#d_blk] {
+            st with { is_blk = kv_set(st.is_blk, tid, 1) }
+        } else { st }
+    } else if op == SPV_OP[#OpMemberDecorate] && wc >= 5 && kv_get(words, pos + 3, -1) == GV[#d_off] {
+        st with {
+            mo_st = st.mo_st.push(kv_get(words, pos + 1, -1)),
+            mo_ix = st.mo_ix.push(kv_get(words, pos + 2, -1)),
+            mo_of = st.mo_of.push(kv_get(words, pos + 4, -1)),
+        }
+    } else if op == SPV_OP[#OpTypeFloat] && wc >= 3 || op == SPV_OP[#OpTypeInt] && wc >= 4 {
+        (id, bits) = (kv_get(words, pos + 1, -1), kv_get(words, pos + 2, 0));
+        if id > 0 && id < bnd && bits >= 8 && bits mod 8 == 0 {
+            (sb, is_fp) = (bits div 8, op == SPV_OP[#OpTypeFloat]);
+            tk = if is_fp && bits == 32 then GV[#t_f32] else 2;
+            st with {
+                ty_k = kv_set(st.ty_k, id, tk),
+                ty_sz = kv_set(st.ty_sz, id, sb),
+                ty_al = kv_set(st.ty_al, id, sb),
+                has_f32 = st.has_f32 || is_fp && bits == 32,
+            }
+        } else { st }
+    } else if op == SPV_OP[#OpTypeVector] && wc >= 4 {
+        (id, ety, cnt) = (kv_get(words, pos + 1, -1), kv_get(words, pos + 2, -1), kv_get(words, pos + 3, 0));
+        if id > 0 && id < bnd && cnt >= 2 && cnt <= 4 {
+            (esz, is_f) = (kv_get(st.ty_sz, ety, 0), kv_get(st.ty_k, ety, 0) == GV[#t_f32]);
+            al = esz * (if cnt == 3 then 4 else cnt);
+            st with {
+                ty_k = kv_set(st.ty_k, id, GV[#t_vec]),
+                ty_sz = kv_set(st.ty_sz, id, esz * cnt),
+                ty_al = kv_set(st.ty_al, id, if al > 0 then al else 1),
+                ty_el = kv_set(st.ty_el, id, ety),
+                v4_f32 = st.v4_f32 + (if is_f && cnt == 4 then 1 else 0),
+                v3_f32 = st.v3_f32 + (if is_f && cnt == 3 then 1 else 0),
+            }
+        } else { st }
+    } else if op == SPV_OP[#OpTypeRuntimeArray] && wc >= 3 { step_spv_rta(st, words, pos, bnd) } else if op
+        == SPV_OP[#OpTypeStruct]
+        && wc >= 2 { step_spv_struct(st, words, pos, wc, bnd) } else { st }
+}
+
+/// Verifies SPIR-V binary [words] for `OpTypeVector` float 4, `ArrayStride`, and `std430` compliance.
+gpu_verify_spv_f32_coalesce(words: [int], layout: GpuLayoutAudit, req_v4: bool) -> GpuSpvCoalesceAudit
+    | GpuCoalesceErr = match kv_verify_spirv_words(words) {
+    (ka is KvSpirvAudit) -> {
+        bnd = kv_get(words, 3, 0);
+        z = for _ in 0..<bnd { 0 };
+        fin = loop {
+            initial pos = GV[#hdr];
+            initial .st = SpvSt(ty_k: z, ty_sz: z, ty_al: z, ty_el: z, arr_s: z, is_blk: z);
+            while pos < words.len && st.err == 0;
+            w0 = kv_get(words, pos, 0);
+            (wc, op) = (shr(w0, GV[#wc_sh]), bitAnd(w0, GV[#op_m]));
+            if wc < 1 || pos + wc > words.len {
+                st' = st with { err = 3 };
+            } else {
+                st' = step_spv_inst(st, words, pos, op, wc, bnd);
+                pos' = pos + wc;
+            };
+        }.st;
+        if fin.err != 0 {
+            match fin.err { 1 -> #invalidStd430Stride, 2 -> #invalidStd430Offset, _ -> #spvVerifyFailed }
+        } else {
+            ms = if fin.min_vs == GV[#max_s] then 0 else fin.min_vs;
+            if !layout.can_coalesce_v4_f32 && fin.v4_f32 > 0 { #unalignedCoalesce } else if req_v4
+                && layout.can_coalesce_v4_f32
+                && (fin.v4_f32 == 0 || ms < 16 || ms mod 16 != 0) { #missingCoalescedVec4 } else {
+                GpuSpvCoalesceAudit(
+                    has_f32_ty: fin.has_f32,
+                    vec4_f32_count: fin.v4_f32,
+                    vec3_f32_count: fin.v3_f32,
+                    rt_array_count: fin.rta,
+                    min_vec_array_stride: ms,
+                    std430_structs_checked: fin.st_chk,
+                    inst_count: ka.inst_count,
+                )
+            }
+        }
+    },
+    _ -> #spvVerifyFailed,
+};
+
+/// Verifies layout, PTX text, and SPIR-V binary together for packed `[f32]` / `@unboxed` coalescing.
+gpu_verify_f32_unboxed_pair(
+    lay: GpuLayoutAudit,
+    ptx: Utf8String,
+    spv: [int],
+    rv4: bool,
+    rst: bool,
+) -> GpuEndToEndCoalesceReport | GpuCoalesceErr = match (
+    gpu_verify_ptx_f32_coalesce(ptx, lay, rv4, rst),
+    gpu_verify_spv_f32_coalesce(spv, lay, rv4),
+) {
+    ((pa is GpuPtxCoalesceAudit), (sa is GpuSpvCoalesceAudit)) -> GpuEndToEndCoalesceReport(
+        layout: lay,
+        ptx: pa,
+        spv: sa,
+    ),
+    ((e is GpuCoalesceErr), _) -> e,
+    (_, (e is GpuCoalesceErr)) -> e,
+    _ -> #spvVerifyFailed,
+};
+
+/// Emits PTX and SPIR-V kernels from [spec] and runs end-to-end `f32`/`@unboxed` coalescing verification.
+gpu_verify_emitted_f32_kernel(sp: GpuVecKernelSpec, kd: GpuBufKind, st: int) -> GpuEndToEndCoalesceReport
+    | GpuCoalesceErr = match gpu_verify_buf_layout(kd, st, sp.align_bytes, sp.contiguous, true) {
+    (lay is GpuLayoutAudit) -> match (gpu_emit_vec_kernel_ptx(sp), gpu_emit_vec_kernel_spv(sp)) {
+        ((ptx is Utf8String), (spv is [int])) -> gpu_verify_f32_unboxed_pair(
+            lay,
+            ptx,
+            spv,
+            lay.can_coalesce_v4_f32,
+            sp.kind == #vecStencil,
+        ),
+        _ -> #ptxVerifyFailed,
+    },
+    err -> err,
+};
