@@ -3,25 +3,33 @@
 
 Strictly read-only verification script auditing ALL `.md` files across:
   - `README.md`
+  - `INSTALL.md`
+  - `BOOTSTRAP.md`
   - `design/**/*.md`
   - `docs/**/*.md`
 
-Enforces four evergreen documentation & code-example invariants:
+Enforces five evergreen documentation & code-example invariants:
   1. Zero Zed release version numbers outside `CHANGELOG.md` and release notes
      (`RELEASE_NOTES*.md`), while permitting external protocol/ISA/schema tokens
      (e.g. `ZABI v1`, `OCP MX v1.0`, `DLPack v1.0`, `Safe Pickle v0-5`,
      `x86-64 v3+`, IP addresses, and `v*` globs).
   2. `<b>..</b>`/`<i>..</i>` syntax-highlighted `<pre><code>...</code></pre>`
      blocks across all evergreen docs, balanced/escaped HTML tags, highlighted
-     Zed keywords/types/attributes/atoms/comments, and zero raw unhighlighted
-     ```` ```zed ```` fenced blocks.
+     Zed keywords/types/attributes/atoms/comments, and CommonMark-parsed fenced
+     code blocks with an explicit non-Zed language tag (no bare fences, no
+     `~~~zed`, no ```` ```{.zed} ````).
   3. Zero stale undotted loop fields (`acc`/`acc'`/`out*.push` -> `.acc`/`.acc'`/
      `.out*.push` when `initial .field` is declared), zero forbidden trailing `;`
-     on non-bound `if`/`for` statements (`E_SYN_EMPTY_STMT`), zero stray `;;` or
-     `{;`, and zero missing `;` on bound `if`/`for` expressions followed by
-     another statement in a block.
+     on non-bound `if`/`for` statements (`E_SYN_EMPTY_STMT`), zero stray `;;`,
+     `; ;`, or `{;`, zero missing `;` on bound `if`/`for` expressions followed by
+     another statement in a block, and balanced/syntactically sane Zed blocks
+     (cross-checked with `codemod_v091_grammar`, failing closed on import error).
   4. `zedpl`/`ZedPL` branding everywhere with `@ZedLang` (official X/Twitter
-     handle) as the sole allowed `ZedLang` exception.
+     handle) as the sole allowed `ZedLang` exception (exempting only the handle
+     or X/Twitter URL itself, never the rest of the line).
+  5. Complete standalone Zed examples (`main(...)` without `...` or external
+     imports) compiled with `zedc check` when a `zedc` binary is available or
+     requested via `--zedc` / `ZEDC` / `--require-zedc`.
 
 Exits 0 with a machine-readable JSON summary when all checks pass, or 1 on any
 violation. Pass `--self-test` to execute built-in RED-then-GREEN positive and
@@ -32,10 +40,15 @@ from __future__ import annotations
 
 import argparse
 import html
+import importlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -43,10 +56,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-try:
-    import codemod_v091_grammar as _codemod  # type: ignore[import-not-found]
-except Exception:
-    _codemod = None
+
+def load_codemod(module_name: str = "codemod_v091_grammar") -> Any:
+    """Import the required grammar codemod module; fail loudly if unavailable."""
+    return importlib.import_module(module_name)
+
+
+_codemod: Any = load_codemod()
 
 
 # ---------------------------------------------------------------------------
@@ -54,12 +70,11 @@ except Exception:
 # ---------------------------------------------------------------------------
 
 VERSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("inline_zed_semver", re.compile(r"\bv0\.\d+(?:\.\d+)*\+?\b")),
-    ("bare_zed_semver", re.compile(r"(?<![0-9.])0\.[789]\.\d+\b")),
     (
         "prefixed_zed_version",
         re.compile(
-            r"\b(?:Zed|zedc|zedc-cross|zedi|zedsh|zedpl)\s+v\d+(?:\.\d+)*\+?\b",
+            r"(?<![A-Za-z0-9_-])(?:Zed|zedc|zedc-cross|zedi|zedsh|zedpl)"
+            r"\s+(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)\+?\b",
             re.I,
         ),
     ),
@@ -67,22 +82,44 @@ VERSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "temporal_version_phrase",
         re.compile(
             r"\b(?:since|as of|starting in|new in|added in|introduced in|"
-            r"removed in|deprecated in|planned for)\s+v\d+(?:\.\d+)*\+?\b",
+            r"removed in|deprecated in|planned for)\s+"
+            r"(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)\+?\b",
             re.I,
         ),
     ),
-    ("pre_version_tag", re.compile(r"\bpre-v\d+(?:\.\d+)*\b", re.I)),
-)
-
-BRANDING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("deprecated_zedlang_token", re.compile(r"\bzed[-_]?lang\b", re.I)),
+    ("pre_version_tag", re.compile(r"\bpre-v?\d+(?:\.\d+)+\b|\bpre-v\d+\b", re.I)),
+    ("inline_zed_semver", re.compile(r"\bv0\.\d+(?:\.\d+)*\+?\b")),
+    ("bare_zed_semver", re.compile(r"(?<![0-9.])0\.\d+\.\d+(?![0-9.])")),
     (
-        "deprecated_zedlang_domain",
-        re.compile(r"\bzedlang\.(?:org|dev|io|com)\b", re.I),
+        "bare_zed_minor",
+        re.compile(
+            r"(?<![0-9.])0\.[789](?![0-9.])"
+            r"(?!\s*(?:\\text\{|MB\b|KB\b|GB\b|TB\b|ms\b|us\b|µs\b|ns\b|s\b|%|x\b))"
+        ),
     ),
 )
 
-RAW_ZED_FENCE_RE = re.compile(r"^\s*```+\s*zed\b", re.I)
+BRANDING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "deprecated_zedlang_domain",
+        re.compile(r"(?<![A-Za-z0-9_])zed[-_]?lang\.(?:org|dev|io|com)(?![A-Za-z0-9_])", re.I),
+    ),
+    (
+        "deprecated_zedlang_token",
+        re.compile(r"(?<![A-Za-z0-9_])zed[-_\s]?lang(?:_[A-Za-z0-9_]+)?(?![A-Za-z0-9_])", re.I),
+    ),
+)
+
+EXEMPT_X_HANDLE_URL_RE = re.compile(
+    r"(?:https?://)?(?:twitter\.com|x\.com)/ZedLang(?![A-Za-z0-9_])"
+)
+EXEMPT_X_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])@ZedLang(?![A-Za-z0-9_])")
+
+COMMONMARK_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+INVALID_ADJACENT_OP_RE = re.compile(
+    r"(?:\+\s*\*|\*\s*\+|\+\s*/|/\s*\*|\*\s*/|%\s*\*|\*\s*%)"
+)
 
 ZED_KEYWORDS_AND_TYPES: tuple[str, ...] = (
     "type",
@@ -156,6 +193,8 @@ EXCLUDED_AUDIT_BASENAMES: frozenset[str] = frozenset(
     {"CLAUDE_AUDIT.md", "CODEX_AUDIT.md"}
 )
 
+ROOT_EVERGREEN_DOCS: tuple[str, ...] = ("README.md", "INSTALL.md", "BOOTSTRAP.md")
+
 
 def is_excluded_version_doc(rel_path: str) -> bool:
     """Return True for CHANGELOG.md, RELEASE_NOTES*.md, and internal audit docs."""
@@ -170,16 +209,17 @@ def is_excluded_version_doc(rel_path: str) -> bool:
 def collect_target_markdown_files(
     repo_root: Path,
 ) -> tuple[list[tuple[Path, str]], list[str]]:
-    """Collect all .md files across README.md, design/, and docs/.
+    """Collect all .md files across README.md, INSTALL.md, BOOTSTRAP.md, design/, and docs/.
 
     Returns (evergreen_files, excluded_release_or_changelog_paths).
     """
     evergreen: list[tuple[Path, str]] = []
     excluded: list[str] = []
 
-    readme = repo_root / "README.md"
-    if readme.is_file():
-        evergreen.append((readme, "README.md"))
+    for root_name in ROOT_EVERGREEN_DOCS:
+        doc_path = repo_root / root_name
+        if doc_path.is_file():
+            evergreen.append((doc_path, root_name))
 
     for subdir in ("design", "docs"):
         root = repo_root / subdir
@@ -264,6 +304,19 @@ def _find_loop_bodies(code: str) -> list[tuple[str, int]]:
     return bodies
 
 
+def _dedupe_overlapping_spans(
+    matches: list[tuple[int, int, str, str]],
+) -> list[tuple[int, int, str, str]]:
+    """Keep non-overlapping matches, preferring earlier start and wider span."""
+    ordered = sorted(matches, key=lambda item: (item[0], -(item[1] - item[0])))
+    kept: list[tuple[int, int, str, str]] = []
+    for start, end, pat_name, text in ordered:
+        if any(not (end <= ks or start >= ke) for ks, ke, _, _ in kept):
+            continue
+        kept.append((start, end, pat_name, text))
+    return kept
+
+
 # ---------------------------------------------------------------------------
 # Check 1: Version-Free Evergreen Docs
 # ---------------------------------------------------------------------------
@@ -271,25 +324,92 @@ def _find_loop_bodies(code: str) -> list[tuple[str, int]]:
 def check_version_free(rel_path: str, content: str) -> list[str]:
     violations: list[str] = []
     for lineno, line in enumerate(content.splitlines(), 1):
+        raw_matches: list[tuple[int, int, str, str]] = []
         for pat_name, pat in VERSION_PATTERNS:
             for m in pat.finditer(line):
-                violations.append(
-                    f"{rel_path}:{lineno}: version number outside changelog/release notes "
-                    f"({pat_name}): {m.group(0)!r}"
-                )
+                raw_matches.append((m.start(), m.end(), pat_name, m.group(0)))
+        for _, _, pat_name, matched in _dedupe_overlapping_spans(raw_matches):
+            violations.append(
+                f"{rel_path}:{lineno}: version number outside changelog/release notes "
+                f"({pat_name}): {matched!r}"
+            )
     return violations
 
 
 # ---------------------------------------------------------------------------
-# Check 2: Syntax-Highlighted <pre><code> Blocks & Zero Raw ```zed Fences
+# Check 2: Syntax-Highlighted <pre><code> Blocks & CommonMark Fenced Blocks
 # ---------------------------------------------------------------------------
+
+def parse_commonmark_fenced_blocks(
+    content: str,
+) -> list[tuple[int, str, int, str, str]]:
+    """Parse fenced code blocks per CommonMark §4.5 (both ``` and ~~~).
+
+    Returns list of (start_line_1based, fence_char, fence_len, info_string, body).
+    """
+    lines = content.splitlines()
+    blocks: list[tuple[int, str, int, str, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = COMMONMARK_FENCE_OPEN_RE.match(lines[i])
+        if m:
+            fence = m.group(1)
+            ch = fence[0]
+            flen = len(fence)
+            info = m.group(2)
+            # CommonMark §4.5: backtick fence info string cannot contain backticks.
+            if ch == "`" and "`" in info:
+                i += 1
+                continue
+            start_line = i + 1
+            body_lines: list[str] = []
+            i += 1
+            close_re = re.compile(rf"^[ ]{{0,3}}{re.escape(ch)}{{{flen},}}[ \t]*$")
+            while i < n:
+                if close_re.match(lines[i]):
+                    i += 1
+                    break
+                body_lines.append(lines[i])
+                i += 1
+            blocks.append((start_line, ch, flen, info.strip(), "\n".join(body_lines)))
+        else:
+            i += 1
+    return blocks
+
+
+def _extract_fence_language_tokens(info: str) -> list[str]:
+    """Extract normalized language tokens from a CommonMark/Pandoc info string."""
+    cleaned = info.strip()
+    if not cleaned:
+        return []
+    tokens: list[str] = []
+    for raw in re.split(r"[\s,{};]+", cleaned):
+        tok = raw.strip().lstrip(".").lower()
+        if not tok:
+            continue
+        for prefix in ("language-", "lang-", "language=", "lang="):
+            if tok.startswith(prefix):
+                tok = tok[len(prefix) :].strip("\"'")
+                break
+        if tok:
+            tokens.append(tok)
+    return tokens
+
 
 def check_no_raw_zed_fences(rel_path: str, content: str) -> list[str]:
     violations: list[str] = []
-    for lineno, line in enumerate(content.splitlines(), 1):
-        if RAW_ZED_FENCE_RE.match(line):
+    for start_line, ch, flen, info, _ in parse_commonmark_fenced_blocks(content):
+        tokens = _extract_fence_language_tokens(info)
+        if not tokens:
             violations.append(
-                f"{rel_path}:{lineno}: raw ```zed fence found "
+                f"{rel_path}:{start_line}: fenced code block ({ch * flen}) missing language name "
+                "(specify a non-Zed language or use <pre><code> with <b>/<i> highlighting for Zed)"
+            )
+            continue
+        if any(tok in ("zed", "zedpl") for tok in tokens):
+            violations.append(
+                f"{rel_path}:{start_line}: raw Zed fence ({ch * flen}{info}) found "
                 "(must use <pre><code> with <b>/<i> syntax highlighting)"
             )
     return violations
@@ -425,16 +545,50 @@ def check_pre_code_highlighting(
 
 
 # ---------------------------------------------------------------------------
-# Check 3: Dotted Loop Fields & Strict if/for Semicolon Hygiene
+# Check 3: Dotted Loop Fields, Strict if/for Semicolon Hygiene & Syntax Sanity
 # ---------------------------------------------------------------------------
+
+def check_zed_block_syntax(rel_path: str, block_line: int, code: str) -> list[str]:
+    """Validate basic Zed structural syntax on any non-negative <pre><code> block."""
+    stack: list[str] = []
+    open_to_close = {"(": ")", "[": "]", "{": "}"}
+    close_to_open = {")": "(", "]": "[", "}": "{"}
+    for ch in code:
+        if ch in open_to_close:
+            stack.append(ch)
+        elif ch in close_to_open:
+            if not stack or stack[-1] != close_to_open[ch]:
+                return [
+                    f"{rel_path}:{block_line}: invalid Zed syntax in <pre><code> "
+                    f"(unmatched closing delimiter {ch!r})"
+                ]
+            stack.pop()
+    if stack:
+        return [
+            f"{rel_path}:{block_line}: invalid Zed syntax in <pre><code> "
+            f"(unclosed delimiter(s): {''.join(stack)!r})"
+        ]
+    bad_op = INVALID_ADJACENT_OP_RE.search(code)
+    if bad_op:
+        return [
+            f"{rel_path}:{block_line}: invalid Zed syntax in <pre><code> "
+            f"(invalid operator sequence {bad_op.group(0)!r})"
+        ]
+    return []
+
 
 def check_loop_fields_and_semicolons(
     rel_path: str, content: str
 ) -> tuple[int, int, list[str]]:
-    """Verify dotted loop fields (.acc/.acc') and strict if/for semicolon hygiene.
+    """Verify dotted loop fields (.acc/.acc'), strict if/for semicolon hygiene, and syntax sanity.
 
     Returns (undotted_count, semi_violation_count, violations).
     """
+    if _codemod is None:
+        raise RuntimeError(
+            "codemod_v091_grammar is unavailable; refusing to skip grammar cross-check"
+        )
+
     violations: list[str] = []
     undotted_count = 0
     semi_count = 0
@@ -485,6 +639,9 @@ def check_loop_fields_and_semicolons(
         code = _strip_comments_and_strings_preserve_lines(masked)
         code_lines = code.split("\n")
 
+        # Structural syntax sanity (catches unbalanced delimiters / nonsense non-Zed text)
+        violations.extend(check_zed_block_syntax(rel_path, block_line, code))
+
         # Lexical loop-body check for undotted refs to `initial .field`
         block_undotted = 0
         for body, start_offset in _find_loop_bodies(code):
@@ -527,15 +684,21 @@ def check_loop_fields_and_semicolons(
                             f"loop field (use `.{field}`)"
                         )
 
-        # Semicolon hygiene: forbidden trailing `;` on non-bound if/for, stray `;;`/`{;`,
+        # Semicolon hygiene: forbidden trailing `;` on non-bound if/for, stray `;;`/`; ;`/`{;`,
         # and missing `;` on single-line bound `x = if/for { ... }` followed by a statement.
         block_semi = 0
+        prev_nonempty_trimmed = ""
         for idx, ln in enumerate(code_lines):
             abs_line = block_line + idx
-            if ";;" in ln:
+            if re.search(r";\s*;", ln):
                 block_semi += 1
                 violations.append(
-                    f"{rel_path}:{abs_line}: double semicolon ';;' (E_SYN_EMPTY_STMT)"
+                    f"{rel_path}:{abs_line}: empty semicolon statement ';;' / '; ;' (E_SYN_EMPTY_STMT)"
+                )
+            elif prev_nonempty_trimmed.endswith(";") and ln.lstrip().startswith(";"):
+                block_semi += 1
+                violations.append(
+                    f"{rel_path}:{abs_line}: stray leading ';' after previous ';' (E_SYN_EMPTY_STMT)"
                 )
             if re.search(r"\{\s*;", ln):
                 block_semi += 1
@@ -604,24 +767,26 @@ def check_loop_fields_and_semicolons(
                         f"{rel_path}:{abs_line}: missing ';' on bound if/for expression"
                     )
 
-        # Cross-check with codemod_v091_grammar if available (catches complex multi-line cases)
-        if _codemod is not None:
-            _, st = _codemod.transform_source(masked)
-            cm_undot = (
-                st.dot_reads + st.dot_writes + st.dot_mut_calls + st.dot_unpunned
+            if trimmed:
+                prev_nonempty_trimmed = trimmed
+
+        # Cross-check with codemod_v091_grammar (mandatory; never silently skipped)
+        _, st = _codemod.transform_source(masked)
+        cm_undot = (
+            st.dot_reads + st.dot_writes + st.dot_mut_calls + st.dot_unpunned
+        )
+        if cm_undot > 0 and block_undotted == 0:
+            block_undotted += cm_undot
+            violations.append(
+                f"{rel_path}:{block_line}: {cm_undot} stale undotted loop-field ref(s) "
+                "detected by codemod_v091_grammar"
             )
-            if cm_undot > 0 and block_undotted == 0:
-                block_undotted += cm_undot
-                violations.append(
-                    f"{rel_path}:{block_line}: {cm_undot} stale undotted loop-field ref(s) "
-                    "detected by codemod_v091_grammar"
-                )
-            if st.semi_stripped > 0 and block_semi == 0:
-                block_semi += st.semi_stripped
-                violations.append(
-                    f"{rel_path}:{block_line}: {st.semi_stripped} forbidden trailing ';' on "
-                    "non-bound if/for detected by codemod_v091_grammar"
-                )
+        if st.semi_stripped > 0 and block_semi == 0:
+            block_semi += st.semi_stripped
+            violations.append(
+                f"{rel_path}:{block_line}: {st.semi_stripped} forbidden trailing ';' on "
+                "non-bound if/for detected by codemod_v091_grammar"
+            )
 
         undotted_count += block_undotted
         semi_count += block_semi
@@ -633,33 +798,136 @@ def check_loop_fields_and_semicolons(
 # Check 4: zedpl / ZedPL Branding (`@ZedLang` X Handle Only Exception)
 # ---------------------------------------------------------------------------
 
+def _scrub_allowed_x_handle_only(rel_path: str, line: str) -> str:
+    """Remove only the exempt @ZedLang X/Twitter handle/URL, never the whole line."""
+    scrubbed = EXEMPT_X_HANDLE_URL_RE.sub("", line)
+    scrubbed = EXEMPT_X_HANDLE_RE.sub("", scrubbed)
+    if rel_path == "README.md":
+        scrubbed = scrubbed.replace("not ZedLang", "")
+        scrubbed = scrubbed.replace(
+            '"ZedLang" is used only in the official X/Twitter handle', ""
+        )
+    return scrubbed
+
+
 def check_branding(rel_path: str, content: str) -> list[str]:
     violations: list[str] = []
     for lineno, line in enumerate(content.splitlines(), 1):
+        scrubbed = _scrub_allowed_x_handle_only(rel_path, line)
+        raw_matches: list[tuple[int, int, str, str]] = []
         for pat_name, pat in BRANDING_PATTERNS:
-            if not pat.search(line):
-                continue
-            # Sole allowed exception: @ZedLang X/Twitter handle (and explicit "not ZedLang"
-            # naming clarification in README.md).
-            allowed_x_handle = (
-                "@ZedLang" in line
-                or "twitter.com/ZedLang" in line
-                or "x.com/ZedLang" in line
-                or (rel_path == "README.md" and "not ZedLang" in line)
+            for m in pat.finditer(scrubbed):
+                raw_matches.append((m.start(), m.end(), pat_name, m.group(0)))
+        for _, _, pat_name, matched in _dedupe_overlapping_spans(raw_matches):
+            violations.append(
+                f"{rel_path}:{lineno}: deprecated 'zedlang' branding ({pat_name}: {matched!r}); "
+                "use 'zedpl'/'ZedPL' (sole exception: @ZedLang X handle)"
             )
-            if not allowed_x_handle:
-                violations.append(
-                    f"{rel_path}:{lineno}: deprecated 'zedlang' branding ({pat_name}); "
-                    "use 'zedpl'/'ZedPL' (sole exception: @ZedLang X handle)"
-                )
     return violations
+
+
+# ---------------------------------------------------------------------------
+# Check 5: `zedc check` Compilation of Complete Standalone Examples
+# ---------------------------------------------------------------------------
+
+def resolve_zedc_binary(
+    repo_root: Path, explicit: str | None = None
+) -> tuple[Path | None, str | None]:
+    """Locate a `zedc` binary for compiling complete doc examples."""
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve(), None
+        return None, f"explicit --zedc binary not found or not executable: {explicit}"
+
+    env_zedc = os.environ.get("ZEDC")
+    if env_zedc:
+        p = Path(env_zedc).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve(), None
+
+    on_path = shutil.which("zedc")
+    if on_path:
+        return Path(on_path).resolve(), None
+
+    for cand in (
+        repo_root / "target" / "release" / "zedc",
+        repo_root / "target" / "debug" / "zedc",
+        repo_root / "build" / "zedc",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve(), None
+
+    return None, None
+
+
+def is_complete_zed_example(plain: str) -> bool:
+    """Return True iff `plain` is a standalone, non-negative Zed program with `main(`."""
+    if _is_negative_example_block(plain):
+        return False
+    if any(_is_negative_example_line(ln) for ln in plain.splitlines()):
+        return False
+    code = _strip_comments_and_strings_preserve_lines(plain)
+    if "..." in code:
+        return False
+    if re.search(r"^\s*import\b", code, re.M):
+        return False
+    return re.search(r"^\s*main\s*\(", code, re.M) is not None
+
+
+def check_complete_examples_with_zedc(
+    rel_path: str, content: str, zedc_bin: Path
+) -> tuple[int, list[str]]:
+    """Run `zedc check` on every complete standalone `<pre><code>` example in `content`."""
+    checked = 0
+    violations: list[str] = []
+    candidates: list[tuple[int, str]] = []
+    for m in re.finditer(r"<pre><code>([\s\S]*?)</code></pre>", content):
+        block_line = content[: m.start()].count("\n") + 1
+        plain = _strip_tags_to_plain_zed(m.group(1))
+        if is_complete_zed_example(plain):
+            candidates.append((block_line, plain))
+
+    if not candidates:
+        return 0, violations
+
+    with tempfile.TemporaryDirectory(prefix="zed_evergreen_check_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, (block_line, plain) in enumerate(candidates):
+            checked += 1
+            src_path = tmp_root / f"example_{idx}.zed"
+            src_path.write_text(plain, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [str(zedc_bin), "check", str(src_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception as exc:
+                violations.append(
+                    f"{rel_path}:{block_line}: zedc check failed to run: {exc}"
+                )
+                continue
+            if proc.returncode != 0:
+                raw_err = (proc.stderr or proc.stdout).strip()
+                first_err = raw_err.splitlines()[0] if raw_err else f"rc={proc.returncode}"
+                violations.append(
+                    f"{rel_path}:{block_line}: zedc check failed on complete example: {first_err}"
+                )
+    return checked, violations
 
 
 # ---------------------------------------------------------------------------
 # Full Repository Audit
 # ---------------------------------------------------------------------------
 
-def audit_repo(repo_root: Path) -> dict[str, Any]:
+def audit_repo(
+    repo_root: Path,
+    zedc_bin: Path | None = None,
+    require_zedc: bool = False,
+) -> dict[str, Any]:
     t0 = time.monotonic()
     evergreen_docs, excluded_docs = collect_target_markdown_files(repo_root)
 
@@ -668,17 +936,35 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
     highlight_violations: list[str] = []
     loop_semi_violations: list[str] = []
     branding_violations: list[str] = []
+    compile_violations: list[str] = []
+
+    if _codemod is None:
+        loop_semi_violations.append(
+            "codemod_v091_grammar failed to import; grammar cross-check disabled"
+        )
+
+    if require_zedc and zedc_bin is None:
+        compile_violations.append(
+            "zedc binary required (--require-zedc) to compile complete examples, but none found"
+        )
 
     pre_code_blocks_total = 0
+    complete_examples_checked = 0
     undotted_total = 0
     semi_total = 0
     readme_has_zedpl = False
 
-    per_scope_counts = {"README.md": 0, "design": 0, "docs": 0}
+    per_scope_counts = {
+        "README.md": 0,
+        "INSTALL.md": 0,
+        "BOOTSTRAP.md": 0,
+        "design": 0,
+        "docs": 0,
+    }
 
     for abs_path, rel in evergreen_docs:
-        if rel == "README.md":
-            per_scope_counts["README.md"] += 1
+        if rel in per_scope_counts:
+            per_scope_counts[rel] += 1
         elif rel.startswith("design/"):
             per_scope_counts["design"] += 1
         elif rel.startswith("docs/"):
@@ -693,11 +979,16 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
         blocks, hl_viols = check_pre_code_highlighting(rel, content)
         pre_code_blocks_total += blocks
         highlight_violations.extend(hl_viols)
-        undot, semi, ls_viols = check_loop_fields_and_semicolons(rel, content)
-        undotted_total += undot
-        semi_total += semi
-        loop_semi_violations.extend(ls_viols)
+        if _codemod is not None:
+            undot, semi, ls_viols = check_loop_fields_and_semicolons(rel, content)
+            undotted_total += undot
+            semi_total += semi
+            loop_semi_violations.extend(ls_viols)
         branding_violations.extend(check_branding(rel, content))
+        if zedc_bin is not None:
+            checked_n, cmp_viols = check_complete_examples_with_zedc(rel, content, zedc_bin)
+            complete_examples_checked += checked_n
+            compile_violations.extend(cmp_viols)
 
     # Also enforce branding (check 4) across excluded release notes so @ZedLang
     # remains the sole exception everywhere under README.md, design/, and docs/.
@@ -714,6 +1005,7 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
         + highlight_violations
         + loop_semi_violations
         + branding_violations
+        + compile_violations
     )
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
@@ -749,6 +1041,12 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
                 "readme_has_zedpl": readme_has_zedpl,
                 "violations": len(branding_violations),
             },
+            "5_complete_examples_zedc_check": {
+                "ok": len(compile_violations) == 0,
+                "zedc_bin": str(zedc_bin) if zedc_bin is not None else None,
+                "complete_examples_checked": complete_examples_checked,
+                "violations": len(compile_violations),
+            },
         },
         "violations": all_violations,
     }
@@ -758,34 +1056,59 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
 # Built-in Self-Test (RED-then-GREEN Fail-Closed Proof)
 # ---------------------------------------------------------------------------
 
-def run_self_test() -> dict[str, Any]:
+def run_self_test(zedc_bin: Path | None = None) -> dict[str, Any]:
     cases: list[tuple[str, bool, str]] = []
 
     def check(name: str, cond: bool, detail: str = "") -> None:
         cases.append((name, cond, detail))
 
+    # 0. Codemod fail-closed import check
+    codemod_err_raised = False
+    try:
+        load_codemod("_nonexistent_codemod_v091_missing_")
+    except ImportError:
+        codemod_err_raised = True
+    check("codemod_red_missing_import_raises", codemod_err_raised)
+
     # 1. Version-free checks
     check(
         "ver_red_inline_semver",
-        len(check_version_free("docs/guide.md", "New in v0.9.1: dotted fields.")) >= 1,
+        len(check_version_free("docs/guide.md", "New in v0.9.1: dotted fields.")) == 1,
     )
     check(
         "ver_red_bare_semver",
-        len(check_version_free("design/spec.md", "Targets 0.9.1 release.")) >= 1,
+        len(check_version_free("design/spec.md", "Targets 0.9.1 release.")) == 1,
+    )
+    check(
+        "ver_red_bare_0_10_2",
+        len(check_version_free("docs/a.md", "Targets 0.10.2 release.")) == 1,
+    )
+    check(
+        "ver_red_bare_0_9",
+        len(check_version_free("docs/a.md", "Targets 0.9 release.")) == 1,
+    )
+    check(
+        "ver_red_zed_1_0",
+        len(check_version_free("docs/a.md", "Zed 1.0 ships today.")) == 1,
+    )
+    check(
+        "ver_red_zedc_1_2_3",
+        len(check_version_free("docs/a.md", "Upgrade zedc 1.2.3 now.")) == 1,
     )
     check(
         "ver_red_prefixed_zed",
-        len(check_version_free("README.md", "zedc v1.0 supports WASI.")) >= 1,
+        len(check_version_free("README.md", "zedc v1.0 supports WASI.")) == 1,
     )
     check(
         "ver_red_pre_tag",
-        len(check_version_free("docs/a.md", "pre-v0.9.1 checklist")) >= 1,
+        len(check_version_free("docs/a.md", "pre-v0.9.1 checklist")) == 1,
     )
     check(
         "ver_green_external_protocols",
         check_version_free(
             "docs/a.md",
-            "ZABI v1, OCP MX v1.0, DLPack v1.0, Safe Pickle v0-5, 10.0.0.12:5432, x86-64 v3+, v* tags.",
+            "ZABI v1, OCP MX v1.0, DLPack v1.0, Safe Pickle v0-5, 10.0.0.12:5432, "
+            "x86-64 v3+, v* tags, pure-Zed 7-target backend, 0.9 MB.",
         )
         == [],
     )
@@ -799,10 +1122,22 @@ def run_self_test() -> dict[str, Any]:
         is_excluded_version_doc("docs/RELEASE_DISTRIBUTION_SETUP.md") is False,
     )
 
-    # 2. Highlighting & raw ```zed fence checks
+    # 2. Highlighting & CommonMark fenced code block checks
     check(
         "hl_red_raw_zed_fence",
         len(check_no_raw_zed_fences("docs/a.md", "```zed\nmain() -> int = 0;\n```\n")) == 1,
+    )
+    check(
+        "hl_red_bare_fence_no_lang",
+        len(check_no_raw_zed_fences("docs/a.md", "```\nmain() -> int = 0;\n```\n")) == 1,
+    )
+    check(
+        "hl_red_tilde_zed_fence",
+        len(check_no_raw_zed_fences("docs/a.md", "~~~zed\nmain() -> int = 0;\n~~~\n")) == 1,
+    )
+    check(
+        "hl_red_brace_dot_zed_fence",
+        len(check_no_raw_zed_fences("docs/a.md", "```{.zed}\nmain() -> int = 0;\n```\n")) == 1,
     )
     check(
         "hl_green_bash_fence",
@@ -824,7 +1159,7 @@ def run_self_test() -> dict[str, Any]:
     )
     check("hl_green_valid_pre_code", v_good_hl == [])
 
-    # 3. Dotted loop fields & if/for semicolon checks
+    # 3. Dotted loop fields, if/for semicolons, spaced `; ;`, and nonsense Zed syntax
     good_loop = (
         "<pre><code>r = <b>loop</b> i {\n"
         "    <b>initial</b> .acc = 0;\n"
@@ -857,6 +1192,14 @@ def run_self_test() -> dict[str, Any]:
     _, s_bf, _ = check_loop_fields_and_semicolons("docs/a.md", bad_for_semi)
     check("semi_red_nonbound_for_trailing", s_bf >= 1)
 
+    bad_spaced_semi = "<pre><code><b>if</b> c { x = 1; ; }</code></pre>"
+    _, s_sp, v_sp = check_loop_fields_and_semicolons("docs/a.md", bad_spaced_semi)
+    check("semi_red_spaced_double_semi", s_sp == 1 and len(v_sp) == 1)
+
+    bad_nonsense = "<pre><code><b>if</b> ((( nonsense ]] +* 5</code></pre>"
+    _, _, v_ns = check_loop_fields_and_semicolons("docs/a.md", bad_nonsense)
+    check("syntax_red_nonsense_zed", len(v_ns) == 1)
+
     bad_bound_missing = (
         "<pre><code>f(c: <b>bool</b>) -&gt; <b>int</b> {\n"
         "    v = <b>if</b> c { 1 } <b>else</b> { 2 }\n"
@@ -878,14 +1221,26 @@ def run_self_test() -> dict[str, Any]:
     u_g, s_g, v_g = check_loop_fields_and_semicolons("docs/a.md", good_bound_and_nonbound)
     check("semi_green_valid_if_for", u_g == 0 and s_g == 0 and v_g == [])
 
-    # 4. Branding checks
+    # 4. Branding checks (exempt ONLY the @ZedLang handle, never the whole line)
     check(
         "brand_red_zedlang_body",
-        len(check_branding("docs/guide.md", "Visit https://zedlang.org for ZedLang docs.")) >= 1,
+        len(check_branding("docs/guide.md", "Visit https://zedlang.org for ZedLang docs.")) == 2,
     )
     check(
         "brand_red_zed_lang_hyphen",
-        len(check_branding("design/spec.md", "The zed-lang compiler.")) >= 1,
+        len(check_branding("design/spec.md", "The zed-lang compiler.")) == 1,
+    )
+    check(
+        "brand_red_zed_lang_space_with_handle",
+        len(check_branding("docs/a.md", "Follow @ZedLang for Zed Lang updates.")) == 1,
+    )
+    check(
+        "brand_red_zedlang_org_ident_with_handle",
+        len(check_branding("docs/a.md", "Follow @ZedLang and zedlang_org.")) == 1,
+    )
+    check(
+        "brand_red_zedlang_url_with_handle",
+        len(check_branding("docs/a.md", "Follow @ZedLang at https://zedlang.org.")) == 1,
     )
     check(
         "brand_green_x_handle_exception",
@@ -899,6 +1254,21 @@ def run_self_test() -> dict[str, Any]:
         "brand_green_zedpl",
         check_branding("docs/README.md", "Welcome to ZedPL (`zedpl`) documentation.") == [],
     )
+
+    # 5. Complete example compilation via zedc check (when zedc_bin provided)
+    if zedc_bin is not None:
+        n_ok, v_ok_ex = check_complete_examples_with_zedc(
+            "docs/a.md",
+            "<pre><code>main() -&gt; <b>int</b> = 0;</code></pre>",
+            zedc_bin,
+        )
+        check("compile_green_complete_example", n_ok == 1 and v_ok_ex == [])
+        n_bad, v_bad_ex = check_complete_examples_with_zedc(
+            "docs/a.md",
+            "<pre><code>main() -&gt; <b>int</b> { <b>if</b> ((( nonsense ]] +* 5 }</code></pre>",
+            zedc_bin,
+        )
+        check("compile_red_broken_complete_example", n_bad == 1 and len(v_bad_ex) == 1)
 
     failed = [name for name, ok, _ in cases if not ok]
     return {
@@ -915,6 +1285,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--repo-root",
         default=str(SCRIPT_DIR.parent),
         help="Repository root directory (default: parent of scripts/).",
+    )
+    ap.add_argument(
+        "--zedc",
+        default=None,
+        help="Path to zedc compiler binary for `zedc check` on complete examples.",
+    )
+    ap.add_argument(
+        "--require-zedc",
+        action="store_true",
+        help="Fail if no `zedc` binary is available to compile complete examples.",
     )
     ap.add_argument(
         "--self-test",
@@ -936,18 +1316,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    repo_root = Path(args.repo_root).resolve()
+    zedc_bin, zedc_err = resolve_zedc_binary(repo_root, args.zedc)
     payload: dict[str, Any] = {}
     ok = True
 
+    if zedc_err is not None:
+        payload["error"] = zedc_err
+        payload["ok"] = False
+        payload["status"] = "FAIL"
+        if args.compact:
+            print(json.dumps(payload, separators=(",", ":")))
+        else:
+            print(json.dumps(payload, indent=2))
+        return 1
+
     if args.self_test or args.self_test_only:
-        st = run_self_test()
+        st = run_self_test(zedc_bin=zedc_bin)
         payload["self_test"] = st
         if not st["ok"]:
             ok = False
 
     if not args.self_test_only:
-        repo_root = Path(args.repo_root).resolve()
-        audit = audit_repo(repo_root)
+        audit = audit_repo(
+            repo_root, zedc_bin=zedc_bin, require_zedc=args.require_zedc
+        )
         payload["audit"] = audit
         if not audit["ok"]:
             ok = False
