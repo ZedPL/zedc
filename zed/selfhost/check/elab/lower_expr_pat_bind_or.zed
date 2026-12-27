@@ -1,0 +1,362 @@
+//! `#or`-pattern `Gamma` binder lowering and shared binder-resolution helpers for
+//! `check.elab.lower_expr_pat_bind`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_pat_bind.rs
+
+PortCaps = [];
+
+import check.elab.lower_expr_pat.{emit_pat_predicate_ty};
+import check.elab.lower_expr_step.{
+    ZirLowerer,
+    zir_bind_def,
+    zir_create_region,
+    zir_def_fact_ro,
+    zir_emit_gamma,
+    zir_emit_prim,
+    zir_rollback_scope,
+    zir_scope_mark,
+    zir_set_region_results,
+};
+import check.elab.pat_ty.{PatTypeSet};
+import check.s4_core.util.{get_int_or, sym_span_key};
+import check.s4_core.zir_step_types.{ScopeMark};
+import intern.interner.{SymId};
+import resolve.model.{DefId};
+import span.types.{Span, span_synthetic};
+import syntax.ast.{AstArena, arena_pat};
+import syntax.ast.ids.{PatId};
+import syntax.ast.ty_pat.{PatField};
+import types.arena_node.{TypeArena, TypeId};
+import zir.facts.{edge_fact_unknown};
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Work item pairing one pattern node with its projected scrutinee `ValueId`, `PatTypeSet`, and active
+/// or-pattern symbol-to-canonical-`DefId` map.
+struct BindPatItem { pid: PatId, val: ValueId, pty: PatTypeSet, or_defs: Map(int, DefId) }
+
+/// Active alternative frame while iteratively lowering a binder-carrying `#or` pattern.
+struct OrActive {
+    is_last: bool,
+    mark: ScopeMark,
+    owner: RegionId,
+    pred: ValueId,
+    else_rid: RegionId,
+    then_rid: RegionId,
+}
+
+/// Iterative state machine for lowering a binder-carrying `#or` pattern via nested `Gamma` selectors.
+struct OrBindState {
+    alts: [PatId],
+    idx: int,
+    val: ValueId,
+    pty: PatTypeSet,
+    ordered: [(SymId, DefId)],
+    sym_map: Map(int, DefId),
+    outer_region: RegionId,
+    pending: [(RegionId, ValueId, RegionId, RegionId)],
+    active: OrActive | #none,
+    span: Span,
+}
+
+/// Iterative worklist entry unifying pattern projection items and `#or`-pattern selector steps.
+type BindWork = #pat(BindPatItem) | #orStep(OrBindState);
+
+/// Iterative binder-collection task for `collect_ordered_pat_binders`.
+local type CollectTask = #pat(PatId) | #punField(SymId, Span) | #listRest(PatId, SymId, Span);
+
+/// Extracts a single `TypeId` from [pt] for helpers expecting one handle (`arena.any` for multi-unions).
+pty_single_or_any(pt: PatTypeSet, arena: TypeArena) -> TypeId = match pt {
+    #single(id) -> id,
+    #union(_) -> arena.any,
+};
+
+/// Returns the source span recorded for pattern [pid], falling back to [fallback].
+pat_span_or(ast: AstArena, pid: PatId, fallback: Span) -> Span = if pid >= 0 && pid < ast.pat_spans.len {
+    ast.pat_spans[pid]
+} else { fallback };
+
+/// Resolves a pattern binder's `DefId` via `or_defs`, `resolved.tables.pat_res`, or `ctx.binder_defs`.
+resolve_pat_binder(ctx: ZirLowerer, pid: PatId, sym: SymId, sp: Span, or_defs: Map(int, DefId)) -> DefId
+    | #none = match or_defs.get(sym.raw) {
+    #notFound -> match ctx.resolved.tables.pat_res.get(pid) {
+        #notFound -> ctx.binder_defs.get(sym_span_key(sym, sp)) else #notFound -> #none,
+        res -> match res {
+            #resSingle(d) -> d,
+            _ -> ctx.binder_defs.get(sym_span_key(sym, sp)) else #notFound -> #none,
+        },
+    },
+    d -> d,
+};
+
+/// Binds one pattern variable `(pid, sym, sp) -> val`.
+bind_pat_sym(
+    ctx: ZirLowerer,
+    pid: PatId,
+    sym: SymId,
+    sp: Span,
+    val: ValueId,
+    or_defs: Map(int, DefId),
+) -> ZirLowerer = match resolve_pat_binder(ctx, pid, sym, sp, or_defs) {
+    #none -> ctx,
+    def_id -> zir_bind_def(ctx, def_id, sym, val),
+};
+
+/// Binds one punned field variable `(sym, sp) -> val`.
+bind_field_sym(ctx: ZirLowerer, sym: SymId, sp: Span, val: ValueId, or_defs: Map(int, DefId)) -> ZirLowerer {
+    def_opt: DefId | #none = match or_defs.get(sym.raw) {
+        #notFound -> ctx.binder_defs.get(sym_span_key(sym, sp)) else #notFound -> #none,
+        d -> d,
+    };
+    match def_opt { #none -> ctx, def_id -> zir_bind_def(ctx, def_id, sym, val) }
+}
+
+/// Pushes pattern IDs in reverse order as `#pat` tasks onto [stack].
+local push_collect_pats_rev(stack: [CollectTask], ps: [PatId]) -> [CollectTask] = loop i {
+    initial .s = stack;
+    while i < ps.len;
+    s*.push(#pat(ps[ps.len - 1 - i]));
+}.s;
+
+/// Pushes field sub-patterns and punned field binders in reverse order onto [stack].
+local push_collect_fields_rev(stack: [CollectTask], fs: [PatField]) -> [CollectTask] = loop i {
+    initial .s = stack;
+    while i < fs.len;
+    f = fs[fs.len - 1 - i];
+    s' = match f.pat { #none -> s.push(#punField(f.name, f.span)), sub -> s.push(#pat(sub)) };
+}.s;
+
+/// Appends `(sym, def_id)` into `(seen, out)` if [sym] has not yet been recorded.
+local record_binder_once(seen: Set(int), out: [(SymId, DefId)], sym: SymId, def_opt: DefId | #none) -> (
+    Set(int),
+    [(SymId, DefId)],
+) = if seen.contains(sym.raw) { (seen, out) } else {
+    match def_opt { #none -> (seen, out), d -> (seen.insert(sym.raw), out.push((sym, d))) }
+};
+
+/// Steps one `#pat(pid)` node during ordered pattern-binder collection.
+local step_collect_pat_node(
+    ctx: ZirLowerer,
+    pid: PatId,
+    rest: [CollectTask],
+    seen: Set(int),
+    out: [(SymId, DefId)],
+    empty_map: Map(int, DefId),
+) -> ([CollectTask], Set(int), [(SymId, DefId)]) {
+    sp = pat_span_or(ctx.ast, pid, span_synthetic());
+    match arena_pat(ctx.ast, pid) {
+        #name(sym) -> {
+            (s1, o1) = record_binder_once(seen, out, sym, resolve_pat_binder(ctx, pid, sym, sp, empty_map));
+            (rest, s1, o1)
+        },
+        #is(pi) -> match pi.binder {
+            #none -> (rest, seen, out),
+            sym -> {
+                (s1, o1) = record_binder_once(
+                    seen,
+                    out,
+                    sym,
+                    resolve_pat_binder(ctx, pid, sym, sp, empty_map),
+                );
+                (rest, s1, o1)
+            },
+        },
+        #tuple(items) -> (push_collect_pats_rev(rest, items), seen, out),
+        #or(alts) -> (if alts.len > 0 { rest.push(#pat(alts[0])) } else { rest }, seen, out),
+        #atom(pa) -> (push_collect_fields_rev(push_collect_pats_rev(rest, pa.ordered), pa.fields), seen, out),
+        #record(fs) -> (push_collect_fields_rev(rest, fs), seen, out),
+        #ctor(pc) -> (push_collect_fields_rev(rest, pc.fields), seen, out),
+        #list(pl) -> {
+            s1 = match pl.rest { #none -> rest, rs -> rest.push(#listRest(pid, rs, sp)) };
+            (push_collect_pats_rev(s1, pl.items), seen, out)
+        },
+        _ -> (rest, seen, out),
+    }
+}
+
+/// Collects deduplicated ordered `(SymId, DefId)` binders introduced by pattern [root].
+collect_ordered_pat_binders(ctx: ZirLowerer, root: PatId) -> [(SymId, DefId)] {
+    empty_map: Map(int, DefId) = Map();
+    loop {
+        initial stack: [CollectTask] = [#pat(root)];
+        initial seen: Set(int) = Set();
+        initial .out: [(SymId, DefId)] = [];
+        while stack.len > 0;
+        (rest, task) = stack.pop();
+        match task {
+            #punField(sym, sp) -> {
+                def_opt: DefId | #none = ctx.binder_defs.get(sym_span_key(sym, sp)) else #notFound -> #none;
+                (s1, o1) = record_binder_once(seen, out, sym, def_opt);
+                stack' = rest;
+                seen' = s1;
+                out' = o1;
+            },
+            #listRest(pid, sym, sp) -> {
+                (s1, o1) = record_binder_once(
+                    seen,
+                    out,
+                    sym,
+                    resolve_pat_binder(ctx, pid, sym, sp, empty_map),
+                );
+                stack' = rest;
+                seen' = s1;
+                out' = o1;
+            },
+            #pat(pid) -> {
+                (st1, s1, o1) = step_collect_pat_node(ctx, pid, rest, seen, out, empty_map);
+                stack' = st1;
+                seen' = s1;
+                out' = o1;
+            },
+        };
+    }.out
+}
+
+/// Enters an `#or(alts)` pattern, scheduling `Gamma` binder selection when alternatives bind names.
+enter_or_pat_bind(
+    ctx: ZirLowerer,
+    alts: [PatId],
+    val: ValueId,
+    pty: PatTypeSet,
+    outer_defs: Map(int, DefId),
+    pat_sp: Span,
+    span: Span,
+    work: [BindWork],
+) -> (ZirLowerer, [BindWork]) = if alts.len == 0 { (ctx, work) } else {
+    raw_ord = collect_ordered_pat_binders(ctx, alts[0]);
+    if raw_ord.len == 0 {
+        // Fail closed if any later alternative binds names while `alts[0]` has none.
+        bad = loop i {
+            initial .hit = false;
+            while i + 1 < alts.len && !hit;
+            hit' = collect_ordered_pat_binders(ctx, alts[i + 1]).len > 0;
+        }.hit;
+        if bad { (ctx with { err = #unsupportedExpr("or-pattern binding mismatch", pat_sp) }, work) } else {
+            (ctx, work)
+        }
+    } else {
+        st_m = loop i {
+            initial .ord: [(SymId, DefId)] = [];
+            initial .sm: Map(int, DefId) = Map();
+            while i < raw_ord.len;
+            (sym, d0) = raw_ord[i];
+            d = outer_defs.get(sym.raw) else #notFound -> @sentinel d0;
+            ord*.push((sym, d));
+            sm' = sm.set(sym.raw, d);
+        };
+        if alts.len == 1 {
+            (ctx, work.push(#pat(BindPatItem(pid: alts[0], val:, pty:, or_defs: st_m.sm))))
+        } else {
+            ost = OrBindState(
+                alts:,
+                idx: 0,
+                val:,
+                pty:,
+                ordered: st_m.ord,
+                sym_map: st_m.sm,
+                outer_region: ctx.cur_region,
+                pending: [],
+                active: #none,
+                span:,
+            );
+            (ctx, work.push(#orStep(ost)))
+        }
+    }
+};
+
+/// Packs bound alternative values, unwinds pending `Gamma` frames, and binds outputs into [ctx].
+local finish_or_bind_last(ctx: ZirLowerer, st: OrBindState, last_val: ValueId) -> ZirLowerer {
+    unw = loop {
+        initial .c = ctx;
+        initial .cur_v = last_val;
+        initial pend = st.pending;
+        while pend.len > 0;
+        (prest, frame) = pend.pop();
+        (owner, pred, else_rid, then_rid) = frame;
+        c1 = zir_set_region_results(c, else_rid, [cur_v]);
+        (c2, gv) = zir_emit_gamma(
+            c1 with { cur_region = owner },
+            owner,
+            pred,
+            [],
+            [else_rid, then_rid],
+            edge_fact_unknown(),
+            st.span,
+        );
+        c' = c2;
+        cur_v' = gv;
+        pend' = prest;
+    };
+    c_root = unw.c with { cur_region = st.outer_region };
+    if st.ordered.len == 1 {
+        (sym0, def0) = st.ordered[0];
+        zir_bind_def(c_root, def0, sym0, unw.cur_v)
+    } else {
+        loop i {
+            initial .c = c_root;
+            while i < st.ordered.len;
+            (sym_i, def_i) = st.ordered[i];
+            (c1, ev) = zir_emit_prim(
+                c,
+                c.cur_region,
+                #tupleGet(i),
+                [unw.cur_v],
+                zir_def_fact_ro(c, def_i),
+                st.span,
+            );
+            c' = zir_bind_def(c1, def_i, sym_i, ev);
+        }.c
+    }
+}
+
+/// Advances one step of `OrBindState` (`bind_or_pat_value`).
+step_or_bind(ctx: ZirLowerer, st: OrBindState, work: [BindWork]) -> (
+    ZirLowerer,
+    [BindWork],
+) = match st.active {
+    #none -> {
+        alt_pid = get_int_or(st.alts, st.idx, -1);
+        if st.idx + 1 >= st.alts.len {
+            mk = zir_scope_mark(ctx);
+            act = OrActive(is_last: true, mark: mk, owner: ctx.cur_region, pred: 0, else_rid: 0, then_rid: 0);
+            w1 = work
+                .push(#orStep(st with { active = act }))
+                .push(#pat(BindPatItem(pid: alt_pid, val: st.val, pty: st.pty, or_defs: st.sym_map)));
+            (ctx, w1)
+        } else {
+            owner = ctx.cur_region;
+            (c1, pred) = emit_pat_predicate_ty(
+                ctx,
+                alt_pid,
+                st.val,
+                pty_single_or_any(st.pty, ctx.typed.arena),
+                st.span,
+            );
+            (c2, then_rid, _) = zir_create_region(c1, #gammaBranch, []);
+            (c3, else_rid, _) = zir_create_region(c2, #gammaBranch, []);
+            mk = zir_scope_mark(c3);
+            act = OrActive(is_last: false, mark: mk, owner:, pred:, else_rid:, then_rid:);
+            w1 = work
+                .push(#orStep(st with { active = act }))
+                .push(#pat(BindPatItem(pid: alt_pid, val: st.val, pty: st.pty, or_defs: st.sym_map)));
+            (c3 with { cur_region = then_rid }, w1)
+        }
+    },
+    act -> {
+        vs = loop i {
+            initial .acc: [ValueId] = [];
+            while i < st.ordered.len;
+            item = st.ordered[i];
+            acc*.push(ctx.def_values.get(item[1].raw) else #notFound -> @sentinel st.val);
+        }.acc;
+        c1 = zir_rollback_scope(ctx, act.mark);
+        (c2, packed) = if vs.len == 1 { (c1, get_int_or(vs, 0, st.val)) } else {
+            zir_emit_prim(c1, c1.cur_region, #tupleMake, vs, edge_fact_unknown(), st.span)
+        };
+        if act.is_last { (finish_or_bind_last(c2, st, packed), work) } else {
+            c3 = zir_set_region_results(c2, act.then_rid, [packed]);
+            pend1 = st.pending.push((act.owner, act.pred, act.else_rid, act.then_rid));
+            nxt = st with { idx = st.idx + 1, pending = pend1, active = #none };
+            (c3 with { cur_region = act.else_rid }, work.push(#orStep(nxt)))
+        }
+    },
+};
