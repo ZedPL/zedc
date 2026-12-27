@@ -1,0 +1,413 @@
+//! Strict zero-leak native RTG test suite for `zed/backend/arm64_full/arm64_dense_word_lower.zed`.
+//!
+//! Executes emitted AArch64 `@dense` machine words through a byte-addressable 64-bit simulator with
+//! `#oobReadTrap`, `#unalignedTrap`, and `#guardWriteTrap` across pow2 (`1,2,4,8,16,32,64`) and non-pow2
+//! (`3,5,7,9,17,57,63`, `+1` zero guard word) widths.
+
+PortCaps = [];
+
+import arm64_dense_word_lower.{
+    Arm64DenseCfg,
+    Arm64DenseErr,
+    Arm64DenseLayout,
+    Arm64DenseRegs,
+    Arm64DenseSign,
+    arm64_dense_cfg_aligned,
+    arm64_dense_cfg_unaligned,
+    arm64_dense_check_read_bounds,
+    arm64_dense_check_write_bounds,
+    arm64_dense_default_regs,
+    arm64_dense_is_pow2,
+    arm64_dense_layout,
+    arm64_dense_lower_get_const,
+    arm64_dense_lower_get_dyn,
+    arm64_dense_lower_set_const,
+    arm64_dense_lower_set_dyn,
+    arm64_dense_read_mode,
+    arm64_dense_validate_regs,
+    arm64_dense_words_to_bytes,
+    arm64_encode_bfi,
+    arm64_encode_ldr_byte_idx,
+};
+import arm64_full.consts.{A64_OP};
+import decode.{decode_word};
+import isa_tiers.{gi};
+
+type A64Trap = #ok | #badCode | #oobReadTrap | #unalignedTrap | #guardWriteTrap | #stepLimit;
+
+struct A64Sim { trap: A64Trap, regs: [int], mem: [int], cf: bool, zf: bool }
+
+local u64_mask() -> int = shl(1, 64) - 1;
+
+local u64_w(v: int) -> int = bitAnd(v, u64_mask());
+
+local u64_shr(u: int, sh: int) -> int = if sh <= 0 { u64_w(u) } else if sh >= 64 { 0 } else {
+    bitAnd(shr(u64_w(u), sh), shl(1, 64 - sh) - 1)
+};
+
+local zints(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out*.push(0);
+}.out;
+
+local set_i(xs: [int], idx: int, v: int) -> [int] = xs.set(idx, v) else #outOfBounds -> xs;
+
+local rget(regs: [int], r: int) -> int = if r == 31 { 0 } else { gi(regs, r, 0) };
+
+local rset(regs: [int], r: int, v: int) -> [int] = if r == 31 { regs } else { set_i(regs, r, u64_w(v)) };
+
+local rd_u64(mem: [int], addr: int) -> int = loop k {
+    initial .acc = 0;
+    while k < 8;
+    acc' = bitOr(acc, shl(gi(mem, addr + k, 0), k * 8));
+}.acc;
+
+local wr_u64(mem: [int], addr: int, v: int) -> [int] = loop k {
+    initial .m = mem;
+    while k < 8;
+    m' = set_i(m, addr + k, bitAnd(u64_shr(v, k * 8), 255));
+}.m;
+
+local sbits(u: int, n: int) -> int = if u >= shl(1, n - 1) { u - shl(1, n) } else { u };
+
+local bf_get(w: int, lo: int, n: int) -> int = bitAnd(shr(w, lo), shl(1, n) - 1);
+
+local wmask(w: int) -> int = if w == 64 { u64_mask() } else { shl(1, w) - 1 };
+
+local eq_ws(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        if gi(a, i, -1) != gi(b, i, -2) {
+            ok' = false;
+        };
+    }.ok;
+
+local has_w(ws: [int], w: int) -> bool = loop i {
+    initial .hit = false;
+    while i < ws.len && !hit;
+    if gi(ws, i, -1) == w {
+        hit' = true;
+    };
+}.hit;
+
+local unwrap_d(r: [int] | Arm64DenseErr) -> [int] = match r { (e is Arm64DenseErr) -> [], ws -> ws };
+
+local exp_val(raw: int, w: int, sign: Arm64DenseSign) -> int {
+    u = bitAnd(raw, wmask(w));
+    match sign {
+        #unsigned -> u,
+        #signed -> if w == 64 { u } else if u >= shl(1, w - 1) { u64_w(u - shl(1, w)) } else { u },
+    }
+}
+
+local gen_val(idx: int, w: int) -> int = bitAnd(
+    bitXor((idx + 1) * 11400714819323198485, shl(idx, 5) + 0x5A5A5A5A5A5A5A5A),
+    wmask(w),
+);
+
+local ref_le_read(mem: [int], idx: int, w: int) -> int = loop k {
+    initial .acc = 0;
+    while k < w;
+    g = idx * w + k;
+    acc' = bitOr(acc, shl(bitAnd(shr(gi(mem, shr(g, 3), 0), bitAnd(g, 7)), 1), k));
+}.acc;
+
+local tail_zero_ok(mem: [int], lay: Arm64DenseLayout) -> bool {
+    guard_ok = if lay.guard_words == 0 { true } else { rd_u64(mem, lay.data_words * 8) == 0 };
+    rem = bitAnd(lay.total_bits, 63);
+    tail_ok = if lay.data_words == 0 || rem == 0 { true } else {
+        u64_shr(rd_u64(mem, (lay.data_words - 1) * 8), rem) == 0
+    };
+    guard_ok && tail_ok
+}
+
+/// Executes one 32-bit AArch64 `@dense` instruction word with strict OOB/align/guard-write traps.
+local step_a64(w: int, pc: int, st: A64Sim, data_bytes: int, strict_align: bool) -> (int, A64Sim) {
+    (rd, rn, rm) = (bf_get(w, 0, 5), bf_get(w, 5, 5), bf_get(w, 16, 5));
+    (imms, immr) = (bf_get(w, 10, 6), bf_get(w, 16, 6));
+    if bitAnd(w, 0xFF000010) == 0x54000000 {
+        cond = bf_get(w, 0, 4);
+        disp = sbits(bf_get(w, 5, 19), 19);
+        take = cond == 9 && (!st.cf || st.zf);
+        (pc + if take { disp } else { 1 }, st)
+    } else if bitAnd(w, 0xFF80001F) == 0xF100001F {
+        a = rget(st.regs, rn);
+        imm = bf_get(w, 10, 12);
+        (pc + 1, st with { cf = a >= imm, zf = a == imm })
+    } else if bitAnd(w, 0xFF200000) == 0x8B000000 {
+        v = rget(st.regs, rn) + shl(rget(st.regs, rm), imms);
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFF800000) == 0x91000000 || bitAnd(w, 0xFF800000) == 0xD1000000 {
+        imm = bf_get(w, 10, 12);
+        a = rget(st.regs, rn);
+        v = if bitAnd(w, 0x40000000) != 0 { a - imm } else { a + imm };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFE0FC00) == 0xCB000000 {
+        (pc + 1, st with { regs = rset(st.regs, rd, rget(st.regs, rn) - rget(st.regs, rm)) })
+    } else if bitAnd(w, 0xFF800000) == 0xD2800000 || bitAnd(w, 0xFF800000) == 0x92800000 {
+        v0 = shl(bf_get(w, 5, 16), bf_get(w, 21, 2) * 16);
+        v = if bitAnd(w, 0x40000000) != 0 { v0 } else { bitXor(v0, u64_mask()) };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFF800000) == 0xF2800000 {
+        hw = bf_get(w, 21, 2) * 16;
+        keep = bitXor(shl(65535, hw), u64_mask());
+        v = bitOr(bitAnd(rget(st.regs, rd), keep), shl(bf_get(w, 5, 16), hw));
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFE0FC00) == 0x9B007C00 {
+        (pc + 1, st with { regs = rset(st.regs, rd, rget(st.regs, rn) * rget(st.regs, rm)) })
+    } else if bitAnd(w, 0xFFE0FC00) == 0xAA000000 || bitAnd(w, 0xFFE0FC00) == 0x8A200000 {
+        (a, b) = (rget(st.regs, rn), rget(st.regs, rm));
+        v = if bitAnd(w, 0x20000000) != 0 { bitOr(a, b) } else { bitAnd(a, bitXor(b, u64_mask())) };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFE0FC00) == 0x9AC02000 || bitAnd(w, 0xFFE0FC00) == 0x9AC02400 {
+        (a, sh) = (rget(st.regs, rn), bitAnd(rget(st.regs, rm), 63));
+        v = if bitAnd(w, 0x400) != 0 { u64_shr(a, sh) } else { shl(a, sh) };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFE00C00) == 0x9A800000 {
+        cond = bf_get(w, 12, 4);
+        v = if cond == 0 && st.zf { rget(st.regs, rn) } else { rget(st.regs, rm) };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFC00000) == 0xD3400000 || bitAnd(w, 0xFFC00000) == 0x93400000 {
+        bw = imms - immr + 1;
+        u = bitAnd(u64_shr(rget(st.regs, rn), immr), wmask(bw));
+        v = if bitAnd(w, 0x40000000) != 0 || bw == 64 || u < shl(1, bw - 1) { u } else { u - shl(1, bw) };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFC00000) == 0xB3400000 {
+        (lsb, bw) = (bitAnd(64 - immr, 63), imms + 1);
+        m = shl(wmask(bw), lsb);
+        v = bitOr(
+            bitAnd(rget(st.regs, rd), bitXor(m, u64_mask())),
+            shl(bitAnd(rget(st.regs, rn), wmask(bw)), lsb),
+        );
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFE00000) == 0x93C00000 {
+        (hi, lo) = (rget(st.regs, rn), rget(st.regs, rm));
+        v = if imms == 0 { lo } else { bitOr(u64_shr(lo, imms), shl(hi, 64 - imms)) };
+        (pc + 1, st with { regs = rset(st.regs, rd, v) })
+    } else if bitAnd(w, 0xFFC00000) == 0xF9400000
+        || bitAnd(w, 0xFFE0FC00) == 0xF8607800
+        || bitAnd(w, 0xFFE0FC00) == 0xF8606800 {
+        ea = if bitAnd(w, 0xFFC00000) == 0xF9400000 {
+            rget(st.regs, rn) + bf_get(w, 10, 12) * 8
+        } else if bitAnd(w, 0x1000) != 0 { rget(st.regs, rn) + rget(st.regs, rm) * 8 } else {
+            rget(st.regs, rn) + rget(st.regs, rm)
+        };
+        if strict_align && bitAnd(ea, 7) != 0 { (pc, st with { trap = #unalignedTrap }) } else if ea < 0
+            || ea + 8 > st.mem.len { (pc, st with { trap = #oobReadTrap }) } else {
+            (pc + 1, st with { regs = rset(st.regs, rd, rd_u64(st.mem, ea)) })
+        }
+    } else if bitAnd(w, 0xFFC00000) == 0xF9000000 {
+        ea = rget(st.regs, rn) + bf_get(w, 10, 12) * 8;
+        if strict_align && bitAnd(ea, 7) != 0 { (pc, st with { trap = #unalignedTrap }) } else if ea < 0
+            || ea + 8 > data_bytes { (pc, st with { trap = #guardWriteTrap }) } else {
+            (pc + 1, st with { mem = wr_u64(st.mem, ea, rget(st.regs, rd)) })
+        }
+    } else if bitAnd(w, 0xFFC00000) == 0xA9400000 || bitAnd(w, 0xFFC00000) == 0xA9000000 {
+        rt2 = bf_get(w, 10, 5);
+        ea = rget(st.regs, rn) + sbits(bf_get(w, 15, 7), 7) * 8;
+        if strict_align && bitAnd(ea, 7) != 0 { (pc, st with { trap = #unalignedTrap }) } else if bitAnd(
+            w,
+            0x00400000,
+        )
+            != 0 {
+            if ea < 0 || ea + 16 > st.mem.len { (pc, st with { trap = #oobReadTrap }) } else {
+                r1 = rset(rset(st.regs, rd, rd_u64(st.mem, ea)), rt2, rd_u64(st.mem, ea + 8));
+                (pc + 1, st with { regs = r1 })
+            }
+        } else if ea < 0 || ea + 16 > data_bytes { (pc, st with { trap = #guardWriteTrap }) } else {
+            m1 = wr_u64(wr_u64(st.mem, ea, rget(st.regs, rd)), ea + 8, rget(st.regs, rt2));
+            (pc + 1, st with { mem = m1 })
+        }
+    } else { (pc, st with { trap = #badCode }) }
+}
+
+local sim_a64(code: [int], regs0: [int], mem0: [int], data_bytes: int, strict_align: bool) -> A64Sim {
+    st = loop {
+        initial .pc = 0;
+        initial .steps = 0;
+        initial .s = A64Sim(trap: #ok, regs: regs0, mem: mem0, cf: false, zf: false);
+        while pc >= 0 && pc < code.len && s.trap == #ok && steps < 128;
+        steps' = steps + 1;
+        (np, ns) = step_a64(gi(code, pc, 0), pc, s, data_bytes, strict_align);
+        pc' = np;
+        s' = ns;
+    };
+    if st.s.trap == #ok && st.steps >= 128 { st.s with { trap = #stepLimit } } else { st.s }
+}
+
+/// Test 3: `@dense` geometry (`+1` guard word iff non-pow2), `ldp`/`ubfx`/`sbfx`/`bfi` encodings, and decode.
+local t3_dense_layout_and_encodings() -> int {
+    r = arm64_dense_default_regs();
+    lens: [int] = [0, 1, 2, 7, 8, 9, 63, 64, 65];
+    geom_ok = loop wi {
+        initial .ok = true;
+        while wi < 64 && ok;
+        w = wi + 1;
+        p2 = arm64_dense_is_pow2(w);
+        ok' = loop li {
+            initial .lok = true;
+            while li < lens.len && lok;
+            n = gi(lens, li, 0);
+            lok' = match arm64_dense_layout(w, n) {
+                (e is Arm64DenseErr) -> false,
+                lay -> {
+                    dw = if n == 0 { 0 } else { shr(n * w + 63, 6) };
+                    gw = if n == 0 || p2 { 0 } else { 1 };
+                    g_ok = lay.data_words == dw
+                        && lay.guard_words == gw
+                        && lay.alloc_words == dw + gw
+                        && lay.alloc_bytes == shl(dw + gw, 3);
+                    if !g_ok || n == 0 { g_ok } else {
+                        !(arm64_dense_check_read_bounds(
+                            w,
+                            n,
+                            n - 1,
+                            arm64_dense_cfg_aligned(),
+                        ) is Arm64DenseErr)
+                            && !(arm64_dense_check_read_bounds(
+                                w,
+                                n,
+                                n - 1,
+                                arm64_dense_cfg_unaligned(),
+                            ) is Arm64DenseErr)
+                            && !(arm64_dense_check_write_bounds(w, n, n - 1) is Arm64DenseErr)
+                    }
+                },
+            };
+        }.lok;
+    }.ok;
+    g_p2 = unwrap_d(arm64_dense_lower_get_dyn(4, #unsigned, arm64_dense_cfg_aligned(), r));
+    g_np = unwrap_d(arm64_dense_lower_get_dyn(57, #signed, arm64_dense_cfg_aligned(), r));
+    s_c1 = unwrap_d(arm64_dense_lower_set_const(5, 16, 1, r));
+    s_cs = unwrap_d(arm64_dense_lower_set_const(9, 16, 7, r));
+    bfi_ex = match arm64_encode_bfi(r.t0, r.val, 5, 5) { (e is Arm64DenseErr) -> -1, w -> w };
+    ldr_b = match arm64_encode_ldr_byte_idx(r.val, r.base, r.t1) { (e is Arm64DenseErr) -> -1, w -> w };
+    has_ldp = loop i {
+        initial .h = false;
+        while i < g_np.len && !h;
+        if decode_word(gi(g_np, i, 0)).op == A64_OP[#ldp_off] {
+            h' = true;
+        };
+    }.h;
+    has_ubfx = decode_word(gi(g_p2, g_p2.len - 1, 0)).op == A64_OP[#ubfx];
+    has_sbfx = decode_word(gi(g_np, g_np.len - 1, 0)).op == A64_OP[#sbfx];
+    has_bfi = has_w(s_c1, bfi_ex) && s_c1.len == 3 && s_cs.len == 5 && bfi_ex == 0xB37B1049;
+    bytes_ok = ldr_b == 0xF86A6802 && arm64_dense_words_to_bytes([bfi_ex]).len == 4;
+    if geom_ok && has_ldp && has_ubfx && has_sbfx && has_bfi && bytes_ok { 0 } else { 30 }
+}
+
+local verify_a64_exec(w: int, len: int, cfg: Arm64DenseCfg, use_dyn: bool, strict_trap: bool) -> bool {
+    r = arm64_dense_default_regs();
+    match arm64_dense_layout(w, len) {
+        (e is Arm64DenseErr) -> false,
+        lay -> {
+            db = lay.data_words * 8;
+            wr = loop i {
+                initial .mem = zints(lay.alloc_bytes);
+                initial .ok = true;
+                while i < len && ok;
+                code = unwrap_d(
+                    if use_dyn { arm64_dense_lower_set_dyn(w, r) } else {
+                        arm64_dense_lower_set_const(w, len, i, r)
+                    },
+                );
+                r0 = set_i(set_i(set_i(zints(31), r.base, 0), r.idx, i), r.val, gen_val(i, w));
+                s = sim_a64(code, r0, mem, db, true);
+                if code.len == 0 || s.trap != #ok {
+                    ok' = false;
+                } else {
+                    mem' = s.mem;
+                };
+            };
+            if !wr.ok || !tail_zero_ok(wr.mem, lay) { false } else {
+                loop i {
+                    initial .ok = true;
+                    while i < len && ok;
+                    cu = unwrap_d(
+                        if use_dyn { arm64_dense_lower_get_dyn(w, #unsigned, cfg, r) } else {
+                            arm64_dense_lower_get_const(w, len, i, #unsigned, cfg, r)
+                        },
+                    );
+                    cs = unwrap_d(
+                        if use_dyn { arm64_dense_lower_get_dyn(w, #signed, cfg, r) } else {
+                            arm64_dense_lower_get_const(w, len, i, #signed, cfg, r)
+                        },
+                    );
+                    v = gen_val(i, w);
+                    r0 = set_i(set_i(zints(31), r.base, 0), r.idx, i);
+                    su = sim_a64(cu, r0, wr.mem, db, strict_trap);
+                    ss = sim_a64(cs, r0, wr.mem, db, strict_trap);
+                    if cu.len == 0
+                        || cs.len == 0
+                        || su.trap != #ok
+                        || ss.trap != #ok
+                        || gi(su.regs, r.val, -1) != exp_val(v, w, #unsigned)
+                        || gi(su.regs, r.val, -1) != ref_le_read(wr.mem, i, w)
+                        || gi(ss.regs, r.val, -1) != exp_val(v, w, #signed) {
+                        ok' = false;
+                    };
+                }.ok
+            }
+        },
+    }
+}
+
+/// Test 4: Executes pow2 (`1,2,4,8,16,32,64`) & non-pow2 (`3,5,7,9,17,57,63`) with strict traps + guard word.
+local t4_dense_exec_pow2_and_non_pow2() -> int {
+    p2s: [int] = [1, 2, 4, 8, 16, 32, 64];
+    nps: [int] = [3, 5, 7, 9, 17, 57, 63];
+    p2_ok = loop i {
+        initial .good = true;
+        while i < p2s.len && good;
+        w = gi(p2s, i, 1);
+        good' = verify_a64_exec(w, 19, arm64_dense_cfg_aligned(), true, true)
+            && verify_a64_exec(w, 19, arm64_dense_cfg_aligned(), false, true);
+    }.good;
+    np_ok = loop i {
+        initial .good = true;
+        while i < nps.len && good;
+        w = gi(nps, i, 3);
+        good' = verify_a64_exec(w, 17, arm64_dense_cfg_aligned(), true, true)
+            && verify_a64_exec(w, 17, arm64_dense_cfg_aligned(), false, true)
+            && verify_a64_exec(w, 17, arm64_dense_cfg_unaligned(), true, false);
+    }.good;
+    if p2_ok && np_ok { 0 } else { 40 }
+}
+
+/// Test 5: Negative controls proving omitted guard word traps (`#oobReadTrap`) and fail-closed errors.
+local t5_dense_negative_controls() -> int {
+    r = arm64_dense_default_regs();
+    c_u3 = unwrap_d(arm64_dense_lower_get_dyn(3, #unsigned, arm64_dense_cfg_unaligned(), r));
+    c_a57 = unwrap_d(arm64_dense_lower_get_dyn(57, #unsigned, arm64_dense_cfg_aligned(), r));
+    c_a63 = unwrap_d(arm64_dense_lower_get_dyn(63, #unsigned, arm64_dense_cfg_aligned(), r));
+    r_20 = set_i(set_i(zints(31), r.base, 0), r.idx, 20);
+    r_0 = set_i(set_i(zints(31), r.base, 0), r.idx, 0);
+    traps_ok = sim_a64(c_u3, r_20, zints(8), 8, false).trap == #oobReadTrap
+        && sim_a64(c_a57, r_0, zints(8), 8, true).trap == #oobReadTrap
+        && sim_a64(c_a63, r_0, zints(8), 8, true).trap == #oobReadTrap;
+    errs_ok = arm64_dense_read_mode(4, arm64_dense_cfg_aligned()) == #pow2Aligned
+        && arm64_dense_read_mode(57, arm64_dense_cfg_unaligned()) == #unalignedSingle
+        && arm64_dense_read_mode(57, arm64_dense_cfg_aligned()) == #alignedTwoWord
+        && arm64_dense_read_mode(63, arm64_dense_cfg_unaligned()) == #alignedTwoWord
+        && arm64_dense_layout(0, 4) == #badWidth
+        && arm64_dense_layout(65, 4) == #badWidth
+        && arm64_dense_layout(3, -1) == #badLen
+        && arm64_dense_check_read_bounds(3, 8, 8, arm64_dense_cfg_aligned()) == #outOfBounds
+        && arm64_dense_check_write_bounds(3, 8, -1) == #outOfBounds
+        && arm64_dense_validate_regs(r with { t0 = 31 }, true) == #badReg
+        && arm64_dense_validate_regs(r with { t1 = r.base }, true) == #regAlias
+        && arm64_encode_bfi(0, 1, 60, 8) == #badField
+        && arm64_encode_ldr_byte_idx(31, 0, 1) == #badReg;
+    if traps_ok && errs_ok { 0 } else { 50 }
+}
+
+/// Entrypoint returning `0` on full pass or failing group code (`30`, `40`, or `50`).
+main() -> int {
+    r3 = t3_dense_layout_and_encodings();
+    if r3 != 0 { r3 } else {
+        r4 = t4_dense_exec_pow2_and_non_pow2();
+        if r4 != 0 { r4 } else { t5_dense_negative_controls() }
+    }
+}

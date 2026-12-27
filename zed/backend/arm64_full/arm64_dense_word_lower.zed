@@ -1,0 +1,406 @@
+//! Pure-Zed (`PortCaps = []`) AArch64 `word_bits=64` `@dense [T]` word-granularity lowering.
+//!
+//! Implements Chapter 5.9b (`09-dense-bitpacked-word-abi.md` §2 & §5.3):
+//! - Pow2 `W in {1, 2, 4, 8, 16, 32, 64}`: `alloc_words = data_words` (`0` guard words), single aligned
+//!   `ldr x, [base, w, lsl #3]` + `lsr` + `ubfx`/`sbfx`.
+//! - Non-pow2 `W in {3, 5, 6, 7, 9..63}`: `alloc_words = data_words + 1` zero guard word, branchless 2-word
+//!   `add addr, base, w, lsl #3` + `ldp lo, hi, [addr]` + `lsr`/`neg`/`lsl`/`cmp`/`csel`/`orr` +
+//!   `ubfx`/`sbfx` (or optional single unaligned `ldr` for `W <= 57`).
+//! - Const offsets: `ubfx`/`sbfx`/`extr` for reads and `bfi` (3-insn single-word, 5-insn straddle `ldp`+
+//!   `bfi`+`ubfx`+`bfi`+`stp`) for writes; dynamic writes strictly guard `sh + W > 64` so `words[data_words]`
+//!   is NEVER written.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_COND, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import encode_ext.{bf, ok_r30};
+import isa_tiers.{gi};
+
+/// Fail-closed error atoms for AArch64 `@dense` word-granularity lowering.
+type Arm64DenseErr = #badWidth | #badLen | #outOfBounds | #badReg | #regAlias | #badField | #encodeErr;
+
+/// Element value signedness for AArch64 `@dense` extraction.
+type Arm64DenseSign = #unsigned | #signed;
+
+/// Selected AArch64 read lowering mode per Chapter 5.9b §2.1 & §5.3.
+type Arm64DenseReadMode = #pow2Aligned | #unalignedSingle | #alignedTwoWord;
+
+/// Normative 64-bit word-granularity `@dense` allocation geometry (`word_bits = 64`, `word_bytes = 8`).
+struct Arm64DenseLayout {
+    width: int,
+    len: int,
+    total_bits: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    is_pow2: bool,
+}
+
+/// Register set for AArch64 `@dense` lowering (`base, idx, val` + 5 scratch GPRs in `0..=30`, disjoint).
+struct Arm64DenseRegs { base: int, idx: int, val: int, t0: int, t1: int, t2: int, t3: int, t4: int }
+
+/// Alignment policy for AArch64 `@dense` codegen (`allow_unaligned = false` enforces strict 8B alignment).
+struct Arm64DenseCfg { allow_unaligned: bool }
+
+/// Default AAPCS64 register set (`x0=base, x1=idx, x2=val, x9..x13` caller-saved temporaries).
+arm64_dense_default_regs() -> Arm64DenseRegs = Arm64DenseRegs(
+    base: 0,
+    idx: 1,
+    val: 2,
+    t0: 9,
+    t1: 10,
+    t2: 11,
+    t3: 12,
+    t4: 13,
+);
+
+/// Strict 8-byte aligned AArch64 policy (`ldr [base, w, lsl #3]` / `ldp` + `csel`).
+arm64_dense_cfg_aligned() -> Arm64DenseCfg = Arm64DenseCfg(allow_unaligned: false);
+
+/// Unaligned-capable user-space AArch64 policy (enables single `ldr` for non-pow2 `W <= 57`).
+arm64_dense_cfg_unaligned() -> Arm64DenseCfg = Arm64DenseCfg(allow_unaligned: true);
+
+/// Returns `true` iff [width] divides `64` (`W in {1, 2, 4, 8, 16, 32, 64}`).
+arm64_dense_is_pow2(width: int) -> bool = width >= 1 && width <= 64 && bitAnd(width, width - 1) == 0;
+
+local pow2_log2(w: int) -> int = if w == 1 { 0 } else if w == 2 { 1 } else if w == 4 { 2 } else if w == 8 {
+    3
+} else if w == 16 { 4 } else if w == 32 { 5 } else if w == 64 { 6 } else { -1 };
+
+/// Selects the legal AArch64 read lowering mode for ([width], [cfg]).
+arm64_dense_read_mode(width: int, cfg: Arm64DenseCfg) -> Arm64DenseReadMode | Arm64DenseErr = if width < 1
+    || width > 64 { #badWidth } else if arm64_dense_is_pow2(width) {
+    #pow2Aligned
+} else if cfg.allow_unaligned && width <= 57 { #unalignedSingle } else { #alignedTwoWord };
+
+/// Computes canonical 64-bit word-granularity `@dense` backing geometry (`+1` guard word for non-pow2 `W`).
+arm64_dense_layout(width: int, len: int) -> Arm64DenseLayout | Arm64DenseErr = if width < 1 || width > 64 {
+    #badWidth
+} else if len < 0 { #badLen } else {
+    pow2 = arm64_dense_is_pow2(width);
+    tb = len * width;
+    dw = if len == 0 { 0 } else { shr(tb + 63, 6) };
+    gw = if len == 0 || pow2 { 0 } else { 1 };
+    aw = dw + gw;
+    Arm64DenseLayout(
+        width:,
+        len:,
+        total_bits: tb,
+        logical_bytes: shr(tb + 7, 3),
+        data_words: dw,
+        guard_words: gw,
+        alloc_words: aw,
+        alloc_bytes: shl(aw, 3),
+        is_pow2: pow2,
+    )
+};
+
+/// Verifies owned byte read window `(start_byte, end_byte_excl)` for element [idx] is strictly in bounds.
+arm64_dense_check_read_bounds(width: int, len: int, idx: int, cfg: Arm64DenseCfg) -> (int, int)
+    | Arm64DenseErr = if idx < 0 || idx >= len { #outOfBounds } else {
+    match arm64_dense_layout(width, len) {
+        (e is Arm64DenseErr) -> e,
+        lay -> match arm64_dense_read_mode(width, cfg) {
+            (e2 is Arm64DenseErr) -> e2,
+            mode -> {
+                bp = idx * width;
+                (lo, hi) = match mode {
+                    #pow2Aligned -> (shl(shr(bp, 6), 3), shl(shr(bp, 6), 3) + 8),
+                    #unalignedSingle -> (shr(bp, 3), shr(bp, 3) + 8),
+                    #alignedTwoWord -> (shl(shr(bp, 6), 3), shl(shr(bp, 6), 3) + 16),
+                };
+                if hi > lay.alloc_bytes { #outOfBounds } else { (lo, hi) }
+            },
+        },
+    }
+};
+
+/// Verifies write word window `(start_word, end_word_excl)` NEVER touches `words[data_words]` (guard word).
+arm64_dense_check_write_bounds(width: int, len: int, idx: int) -> (int, int) | Arm64DenseErr = if idx < 0
+    || idx >= len { #outOfBounds } else {
+    match arm64_dense_layout(width, len) {
+        (e is Arm64DenseErr) -> e,
+        lay -> {
+            bp = idx * width;
+            w = shr(bp, 6);
+            end_w = if bitAnd(bp, 63) + width > 64 { w + 2 } else { w + 1 };
+            if end_w > lay.data_words { #outOfBounds } else { (w, end_w) }
+        },
+    }
+};
+
+/// Validates [regs]: all GPRs in `0..=30` with zero aliasing between roles.
+arm64_dense_validate_regs(r: Arm64DenseRegs, need_idx: bool) -> #ok | Arm64DenseErr {
+    ok_all = ok_r30(r.base)
+        && ok_r30(r.val)
+        && ok_r30(r.t0)
+        && ok_r30(r.t1)
+        && ok_r30(r.t2)
+        && ok_r30(r.t3)
+        && ok_r30(r.t4)
+        && (!need_idx || ok_r30(r.idx));
+    if !ok_all { #badReg } else {
+        rs: [int] = if need_idx { [r.base, r.idx, r.val, r.t0, r.t1, r.t2, r.t3, r.t4] } else {
+            [r.base, r.val, r.t0, r.t1, r.t2, r.t3, r.t4]
+        };
+        dup = loop i {
+            initial .hit = false;
+            while i < rs.len && !hit;
+            ri = gi(rs, i, -1);
+            hit' = loop j {
+                initial .f = false;
+                while j < rs.len && !f;
+                if j > i && gi(rs, j, -2) == ri {
+                    f' = true;
+                };
+            }.f;
+        }.hit;
+        if dup { #regAlias } else { #ok }
+    }
+}
+
+/// Encodes 64-bit `BFI X<rd>, X<rn>, #lsb, #width` (`BFM` with `immr = (-lsb) & 63`, `imms = width - 1`).
+arm64_encode_bfi(rd: int, rn: int, lsb: int, width: int) -> int | Arm64DenseErr = if !ok_r30(rd)
+    || !ok_r30(rn) { #badReg } else if lsb < 0 || lsb > 63 || width < 1 || lsb + width > 64 {
+    #badField
+} else {
+    immr = bitAnd(64 - lsb, 63);
+    imms = width - 1;
+    bitOr(0xB3400000, bitOr(bf(immr, 16, 6), bitOr(bf(imms, 10, 6), bitOr(bf(rn, 5, 5), rd))))
+};
+
+/// Encodes unscaled register-offset 64-bit `LDR X<rd>, [X<rn>, X<rm>]` (`S = 0`, byte offset).
+arm64_encode_ldr_byte_idx(rd: int, rn: int, rm: int) -> int | Arm64DenseErr = if !ok_r30(rd)
+    || !ok_r30(rn)
+    || !ok_r30(rm) { #badReg } else { bitOr(0xF8606800, bitOr(bf(rm, 16, 5), bitOr(bf(rn, 5, 5), rd))) };
+
+/// Serializes 32-bit AArch64 instruction words to little-endian bytes.
+arm64_dense_words_to_bytes(ws: [int]) -> [int] = words_to_bytes(ws);
+
+local enc(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, sh: int) -> int = encode_inst(
+    mk_inst(op, rd, rn, rm, ra, imm, cond, sh),
+);
+
+local append_extract(ws: [int], dst: int, src: int, lsb: int, width: int, sign: Arm64DenseSign) -> [int] {
+    if width == 64 && lsb == 0 {
+        if dst == src { ws } else { ws.push(enc(A64_OP[#orr_reg], dst, A64_REG[#zr], src, 0, 0, 0, 0)) }
+    } else {
+        op = match sign { #unsigned -> A64_OP[#ubfx], #signed -> A64_OP[#sbfx] };
+        ws.push(enc(op, dst, src, 0, 0, lsb, 0, width))
+    }
+}
+
+/// Appends `bit_pos = idx * width` into `r.t0`.
+local append_bit_pos(ws: [int], r: Arm64DenseRegs, width: int) -> [int] {
+    lg = pow2_log2(width);
+    if lg >= 0 { ws.push(enc(A64_OP[#add_reg], r.t0, A64_REG[#zr], r.idx, 0, 0, 0, lg)) } else {
+        ws
+            .push(enc(A64_OP[#movz], r.t3, 0, 0, 0, width, 0, 0))
+            .push(enc(A64_OP[#mul], r.t0, r.idx, r.t3, A64_REG[#zr], 0, 0, 0))
+    }
+}
+
+/// Materializes `base + byte_off` into `dst` when `byte_off` exceeds direct immediate offset range.
+local append_addr_off(ws: [int], dst: int, base: int, byte_off: int) -> [int] = if byte_off <= 4095 {
+    ws.push(enc(A64_OP[#add_imm], dst, base, 0, 0, byte_off, 0, 0))
+} else {
+    lo = bitAnd(byte_off, 65535);
+    hi = bitAnd(shr(byte_off, 16), 65535);
+    w0 = ws.push(enc(A64_OP[#movz], dst, 0, 0, 0, lo, 0, 0));
+    w1 = if hi > 0 { w0.push(enc(A64_OP[#movk], dst, 0, 0, 0, hi, 0, 16)) } else { w0 };
+    w1.push(enc(A64_OP[#add_reg], dst, base, dst, 0, 0, 0, 0))
+};
+
+/// Lowers dynamic-index `@dense` load `arr[idx]` (`ldr [base, w, lsl #3]` for pow2; `ldp` + branchless
+/// `lsr`/`neg`/`lsl`/`cmp`/`csel`/`orr` + `ubfx`/`sbfx` for non-pow2; or unaligned `ldr` if enabled &
+/// `W<=57`).
+arm64_dense_lower_get_dyn(width: int, sign: Arm64DenseSign, cfg: Arm64DenseCfg, r: Arm64DenseRegs) -> [int]
+    | Arm64DenseErr = match arm64_dense_read_mode(width, cfg) {
+    (e is Arm64DenseErr) -> e,
+    mode -> match arm64_dense_validate_regs(r, true) {
+        (e2 is Arm64DenseErr) -> e2,
+        #ok -> {
+            w0 = append_bit_pos([], r, width);
+            match mode {
+                #pow2Aligned -> {
+                    w1 = w0
+                        .push(enc(A64_OP[#ubfx], r.t1, r.t0, 0, 0, 6, 0, 58))
+                        .push(enc(A64_OP[#ubfx], r.t2, r.t0, 0, 0, 0, 0, 6))
+                        .push(enc(A64_OP[#ldr_reg], r.val, r.base, r.t1, 0, 0, 0, 0));
+                    if width == 64 { w1 } else {
+                        append_extract(
+                            w1.push(enc(A64_OP[#lsrv], r.val, r.val, r.t2, 0, 0, 0, 0)),
+                            r.val,
+                            r.val,
+                            0,
+                            width,
+                            sign,
+                        )
+                    }
+                },
+                #unalignedSingle -> match arm64_encode_ldr_byte_idx(r.val, r.base, r.t1) {
+                    (e3 is Arm64DenseErr) -> e3,
+                    ldr_u -> {
+                        w1 = w0
+                            .push(enc(A64_OP[#ubfx], r.t1, r.t0, 0, 0, 3, 0, 61))
+                            .push(enc(A64_OP[#ubfx], r.t2, r.t0, 0, 0, 0, 0, 3))
+                            .push(ldr_u)
+                            .push(enc(A64_OP[#lsrv], r.val, r.val, r.t2, 0, 0, 0, 0));
+                        append_extract(w1, r.val, r.val, 0, width, sign)
+                    },
+                },
+                #alignedTwoWord -> {
+                    w1 = w0
+                        .push(enc(A64_OP[#ubfx], r.t1, r.t0, 0, 0, 6, 0, 58))
+                        .push(enc(A64_OP[#ubfx], r.t2, r.t0, 0, 0, 0, 0, 6))
+                        .push(enc(A64_OP[#add_reg], r.t3, r.base, r.t1, 0, 0, 0, 3))
+                        .push(enc(A64_OP[#ldp_off], r.t0, r.t3, 0, r.t1, 0, 0, 0))
+                        .push(enc(A64_OP[#lsrv], r.t0, r.t0, r.t2, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#neg], r.t4, A64_REG[#zr], r.t2, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#lslv], r.t1, r.t1, r.t4, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#cmp_imm], A64_REG[#zr], r.t2, 0, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#csel], r.t1, A64_REG[#zr], r.t1, 0, 0, A64_COND[#eq], 0))
+                        .push(enc(A64_OP[#orr_reg], r.val, r.t0, r.t1, 0, 0, 0, 0));
+                    append_extract(w1, r.val, r.val, 0, width, sign)
+                },
+            }
+        },
+    },
+};
+
+/// Lowers static-index `@dense` load `arr[idx]` (`idx < len`) using `ldr` + `ubfx`/`sbfx` (non-straddling) or
+/// `ldp` + `extr` + `ubfx`/`sbfx` (straddling).
+arm64_dense_lower_get_const(
+    width: int,
+    len: int,
+    idx: int,
+    sign: Arm64DenseSign,
+    cfg: Arm64DenseCfg,
+    r: Arm64DenseRegs,
+) -> [int] | Arm64DenseErr = match arm64_dense_check_read_bounds(width, len, idx, cfg) {
+    (e is Arm64DenseErr) -> e,
+    _ -> match arm64_dense_validate_regs(r, false) {
+        (e2 is Arm64DenseErr) -> e2,
+        #ok -> {
+            bp = idx * width;
+            (w_off, sh) = (shl(shr(bp, 6), 3), bitAnd(bp, 63));
+            if sh + width <= 64 {
+                direct = w_off <= 32760;
+                (ar, off) = if direct { (r.base, w_off) } else { (r.t3, 0) };
+                w0: [int] = if direct { [] } else { append_addr_off([], r.t3, r.base, w_off) };
+                append_extract(
+                    w0.push(enc(A64_OP[#ldr_uoff], r.val, ar, 0, 0, off, 0, 0)),
+                    r.val,
+                    r.val,
+                    sh,
+                    width,
+                    sign,
+                )
+            } else {
+                direct = w_off <= 504;
+                (ar, off) = if direct { (r.base, w_off) } else { (r.t3, 0) };
+                w0: [int] = if direct { [] } else { append_addr_off([], r.t3, r.base, w_off) };
+                w1 = w0
+                    .push(enc(A64_OP[#ldp_off], r.t0, ar, 0, r.t1, off, 0, 0))
+                    .push(enc(A64_OP[#extr], r.val, r.t1, r.t0, 0, 0, 0, sh));
+                append_extract(w1, r.val, r.val, 0, width, sign)
+            }
+        },
+    },
+};
+
+/// Lowers static-index `@dense` store `arr[idx] = val` (`idx < len`) using `bfi` (`ldr`+`bfi`+`str` for
+/// single-word; `ldp`+`bfi`+`ubfx`+`bfi`+`stp` for straddling), NEVER touching `words[data_words]`.
+arm64_dense_lower_set_const(width: int, len: int, idx: int, r: Arm64DenseRegs) -> [int]
+    | Arm64DenseErr = match arm64_dense_check_write_bounds(width, len, idx) {
+    (e is Arm64DenseErr) -> e,
+    _ -> match arm64_dense_validate_regs(r, false) {
+        (e2 is Arm64DenseErr) -> e2,
+        #ok -> {
+            bp = idx * width;
+            (w_off, sh) = (shl(shr(bp, 6), 3), bitAnd(bp, 63));
+            if width == 64 {
+                direct = w_off <= 32760;
+                (ar, off) = if direct { (r.base, w_off) } else { (r.t3, 0) };
+                w0: [int] = if direct { [] } else { append_addr_off([], r.t3, r.base, w_off) };
+                w0.push(enc(A64_OP[#str_uoff], r.val, ar, 0, 0, off, 0, 0))
+            } else if sh + width <= 64 {
+                match arm64_encode_bfi(r.t0, r.val, sh, width) {
+                    (e3 is Arm64DenseErr) -> e3,
+                    bfi_w -> {
+                        direct = w_off <= 32760;
+                        (ar, off) = if direct { (r.base, w_off) } else { (r.t3, 0) };
+                        w0: [int] = if direct { [] } else { append_addr_off([], r.t3, r.base, w_off) };
+                        w0
+                            .push(enc(A64_OP[#ldr_uoff], r.t0, ar, 0, 0, off, 0, 0))
+                            .push(bfi_w)
+                            .push(enc(A64_OP[#str_uoff], r.t0, ar, 0, 0, off, 0, 0))
+                    },
+                }
+            } else {
+                (lo_b, hi_b) = (64 - sh, sh + width - 64);
+                match arm64_encode_bfi(r.t0, r.val, sh, lo_b) {
+                    (e3 is Arm64DenseErr) -> e3,
+                    bfi_lo -> match arm64_encode_bfi(r.t1, r.t2, 0, hi_b) {
+                        (e4 is Arm64DenseErr) -> e4,
+                        bfi_hi -> {
+                            direct = w_off <= 504;
+                            (ar, off) = if direct { (r.base, w_off) } else { (r.t3, 0) };
+                            w0: [int] = if direct { [] } else { append_addr_off([], r.t3, r.base, w_off) };
+                            w0
+                                .push(enc(A64_OP[#ldp_off], r.t0, ar, 0, r.t1, off, 0, 0))
+                                .push(bfi_lo)
+                                .push(enc(A64_OP[#ubfx], r.t2, r.val, 0, 0, lo_b, 0, hi_b))
+                                .push(bfi_hi)
+                                .push(enc(A64_OP[#stp_off], r.t0, ar, 0, r.t1, off, 0, 0))
+                        },
+                    },
+                }
+            }
+        },
+    },
+};
+
+/// Lowers dynamic-index `@dense` store `arr[idx] = val` touching ONLY `words[0 ..< data_words]` (strictly
+/// guards `sh + W > 64` via `b.ls` so the trailing guard word is NEVER written).
+arm64_dense_lower_set_dyn(width: int, r: Arm64DenseRegs) -> [int] | Arm64DenseErr = if width < 1
+    || width > 64 { #badWidth } else {
+    match arm64_dense_validate_regs(r, true) {
+        (e is Arm64DenseErr) -> e,
+        #ok -> {
+            w0 = append_bit_pos([], r, width)
+                .push(enc(A64_OP[#ubfx], r.t1, r.t0, 0, 0, 6, 0, 58))
+                .push(enc(A64_OP[#ubfx], r.t2, r.t0, 0, 0, 0, 0, 6))
+                .push(enc(A64_OP[#add_reg], r.t3, r.base, r.t1, 0, 0, 0, 3));
+            if width == 64 { w0.push(enc(A64_OP[#str_uoff], r.val, r.t3, 0, 0, 0, 0, 0)) } else {
+                w1 = w0
+                    .push(enc(A64_OP[#ubfx], r.t4, r.val, 0, 0, 0, 0, width))
+                    .push(enc(A64_OP[#movn], r.t1, 0, 0, 0, 0, 0, 0))
+                    .push(enc(A64_OP[#ubfx], r.t1, r.t1, 0, 0, 0, 0, width))
+                    .push(enc(A64_OP[#lslv], r.t1, r.t1, r.t2, 0, 0, 0, 0))
+                    .push(enc(A64_OP[#ldr_uoff], r.t0, r.t3, 0, 0, 0, 0, 0))
+                    .push(enc(A64_OP[#bic_reg], r.t0, r.t0, r.t1, 0, 0, 0, 0))
+                    .push(enc(A64_OP[#lslv], r.t1, r.t4, r.t2, 0, 0, 0, 0))
+                    .push(enc(A64_OP[#orr_reg], r.t0, r.t0, r.t1, 0, 0, 0, 0))
+                    .push(enc(A64_OP[#str_uoff], r.t0, r.t3, 0, 0, 0, 0, 0));
+                if arm64_dense_is_pow2(width) { w1 } else {
+                    w1
+                        .push(enc(A64_OP[#add_imm], r.t1, r.t2, 0, 0, width, 0, 0))
+                        .push(enc(A64_OP[#cmp_imm], A64_REG[#zr], r.t1, 0, 0, 64, 0, 0))
+                        .push(enc(A64_OP[#b_cond], 0, 0, 0, 0, 36, 9, 0))
+                        .push(enc(A64_OP[#sub_imm], r.t1, r.t1, 0, 0, 64, 0, 0))
+                        .push(enc(A64_OP[#ldr_uoff], r.t0, r.t3, 0, 0, 8, 0, 0))
+                        .push(enc(A64_OP[#lsrv], r.t0, r.t0, r.t1, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#lslv], r.t0, r.t0, r.t1, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#neg], r.t1, A64_REG[#zr], r.t2, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#lsrv], r.t1, r.t4, r.t1, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#orr_reg], r.t0, r.t0, r.t1, 0, 0, 0, 0))
+                        .push(enc(A64_OP[#str_uoff], r.t0, r.t3, 0, 0, 8, 0, 0))
+                }
+            }
+        },
+    }
+};

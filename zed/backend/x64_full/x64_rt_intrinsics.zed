@@ -1,0 +1,450 @@
+//! Pure-Zed (`PortCaps = []`) x86-64 lowering for the 12 internal-only Zero-C-Shim `__rt_*` primitives.
+//!
+//! Strictly caller-gated to `zed/prelude/rt_core/**` and `zed/prelude/rt_os/**` (rejecting traversal,
+//! backslashes, NUL bytes, and all non-prelude callers with `#forbiddenCaller`). Emits exact canonical x86-64
+//! machine bytes for typed raw loads/stores (`u8..u64`, `f32`, `f64`), `memcpy`/`memmove`/`memset`, probed
+//! 16B `stack_alloca`, Linux `syscall6`, `lock xadd`/`lock cmpxchg` atomics, `pause`, `rdtsc`/`cpuid`, and
+//! OS-gated TLS base (`fs:[0]` / `gs:[0]` / `gs:[0x30]` / `rdfsbase`).
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fits_i32, gi, patch_i32, push_u32};
+import encode.{encode_inst_into};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, emit_modrm_sib, push_opt_rex, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+
+/// Fail-closed errors returned by x86-64 Zero-C-Shim `__rt_*` lowering.
+type X64RtErr = #forbiddenCaller
+    | #unknownIntrinsic
+    | #unsupportedTarget
+    | #invalidReg
+    | #invalidDisp
+    | #invalidSize
+    | #badArgCount
+    | #regAlias
+    | #encodeErr;
+
+/// Raw scalar memory types lowered by `__rt_load_*` and `__rt_store_*`.
+type X64RtScalarTy = #u8 | #i8 | #u16 | #i16 | #u32 | #i32 | #u64 | #f32 | #f64;
+
+/// Operating-system target selector for x86-64 syscall and TLS-base lowering.
+type X64RtTarget = #linuxX64 | #macosX64 | #windowsX64;
+
+/// Return convention for `__rt_atomic_cas` (`#oldVal` returns prior word; `#boolSuccess` returns `0`/`1`).
+type X64CasMode = #oldVal | #boolSuccess;
+
+/// Canonical classification of the 12 Zero-C-Shim `__rt_*` intrinsic families.
+type X64RtKind = #load(X64RtScalarTy)
+    | #store(X64RtScalarTy)
+    | #memcpy
+    | #memmove
+    | #memset
+    | #stackAlloca
+    | #syscall6
+    | #atomicFetchAdd
+    | #atomicCas
+    | #pause
+    | #rdtsc
+    | #cpuid
+    | #tlsBase;
+
+local PRE_CORE = "zed/prelude/rt_core/";
+
+local PRE_OS = "zed/prelude/rt_os/";
+
+local bat(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
+
+local has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
+    && loop i {
+        initial .ok = true;
+        while i < pfx.byte_len && ok;
+        if bat(s, i) != bat(pfx, i) {
+            ok' = false;
+        };
+    }.ok;
+
+local clean_suffix(s: Utf8String, start: int) -> bool {
+    n = s.byte_len;
+    if start >= n || bat(s, n - 1) == 47 { false } else {
+        loop {
+            initial .i = start;
+            initial .seg = start;
+            initial .ok = true;
+            while i <= n && ok;
+            b = if i < n { bat(s, i) } else { 47 };
+            if b <= 0 || b == 92 {
+                ok' = false;
+            } else if b == 47 {
+                len = i - seg;
+                if len == 0
+                    || len == 1 && bat(s, seg) == 46
+                    || len == 2 && bat(s, seg) == 46 && bat(s, seg + 1) == 46 {
+                    ok' = false;
+                };
+                seg' = i + 1;
+            };
+            i' = i + 1;
+        }.ok
+    }
+}
+
+/// Returns `true` iff [module_path] lies strictly inside `zed/prelude/rt_core/**` or `zed/prelude/rt_os/**`.
+x64_rt_caller_allowed(module_path: Utf8String) -> bool = if has_prefix(module_path, PRE_CORE) {
+    clean_suffix(module_path, PRE_CORE.byte_len)
+} else if has_prefix(module_path, PRE_OS) { clean_suffix(module_path, PRE_OS.byte_len) } else { false };
+
+/// Fail-closed caller gate returning `#ok` or `#forbiddenCaller`.
+x64_rt_check_caller(module_path: Utf8String) -> #ok | X64RtErr = if x64_rt_caller_allowed(module_path) {
+    #ok
+} else { #forbiddenCaller };
+
+/// Resolves an internal `__rt_*` symbol name, gated strictly to `zed/prelude/rt_core/**` & `rt_os/**`.
+x64_rt_resolve_symbol(caller: Utf8String, sym: Utf8String) -> X64RtKind
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else {
+    match sym {
+        "__rt_load_u8" -> #load(#u8),
+        "__rt_load_i8" -> #load(#i8),
+        "__rt_load_u16" -> #load(#u16),
+        "__rt_load_i16" -> #load(#i16),
+        "__rt_load_u32" -> #load(#u32),
+        "__rt_load_i32" -> #load(#i32),
+        "__rt_load_u64" -> #load(#u64),
+        "__rt_load_f32" -> #load(#f32),
+        "__rt_load_f64" -> #load(#f64),
+        "__rt_store_u8" -> #store(#u8),
+        "__rt_store_i8" -> #store(#i8),
+        "__rt_store_u16" -> #store(#u16),
+        "__rt_store_i16" -> #store(#i16),
+        "__rt_store_u32" -> #store(#u32),
+        "__rt_store_i32" -> #store(#i32),
+        "__rt_store_u64" -> #store(#u64),
+        "__rt_store_f32" -> #store(#f32),
+        "__rt_store_f64" -> #store(#f64),
+        "__rt_memcpy" -> #memcpy,
+        "__rt_memmove" -> #memmove,
+        "__rt_memset" -> #memset,
+        "__rt_stack_alloca" -> #stackAlloca,
+        "__rt_syscall6" -> #syscall6,
+        "__rt_atomic_fetch_add" -> #atomicFetchAdd,
+        "__rt_atomic_cas" -> #atomicCas,
+        "__rt_pause" -> #pause,
+        "__rt_rdtsc" -> #rdtsc,
+        "__rt_cpuid" -> #cpuid,
+        "__rt_tls_base" -> #tlsBase,
+        _ -> #unknownIntrinsic,
+    }
+};
+
+local gp_non_sp(r: int) -> bool = reg_ok(r) && r != REG[#rsp];
+
+local rr(op: int, d: int, s: int) -> X64Inst = inst_rr(op, d, s);
+
+local ri(op: int, d: int, imm: int) -> X64Inst = inst_ri(op, d, imm);
+
+local jcc32(cc: int) -> X64Inst = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0);
+
+local jmp32(d: int) -> X64Inst = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, d, 0);
+
+local enc_step(p: ([int], bool), ins: X64Inst) -> ([int], bool) = if !p[1] { p } else {
+    match encode_inst_into(p[0], ins) { #invalidInst -> (p[0], false), nb -> (nb, true) }
+};
+
+local enc_list(p: ([int], bool), xs: [X64Inst]) -> ([int], bool) = loop i {
+    initial .cur = p;
+    while i < xs.len && cur[1];
+    cur' = enc_step(cur, xs[i] else #outOfBounds -> inst_zero(OP[#nop]));
+}.cur;
+
+local fin_res(p: ([int], bool)) -> [int] | X64RtErr = if p[1] { p[0] } else { #encodeErr };
+
+/// Emits cycle-safe register moves `dsts[i] <- srcs[i]` using direct `mov` or `push`/`pop` staging.
+local stage_moves(p: ([int], bool), dsts: [int], srcs: [int]) -> ([int], bool) {
+    n = dsts.len;
+    conflict = loop i {
+        initial .hit = false;
+        while i < n && !hit;
+        di = gi(dsts, i, -1);
+        hit' = loop j {
+            initial .c = false;
+            while j < n && !c;
+            if j > i && gi(srcs, j, -2) == di {
+                c' = true;
+            };
+        }.c;
+    }.hit;
+    if !conflict {
+        xs = loop i {
+            initial .out: [X64Inst] = [];
+            while i < n;
+            (di, si) = (gi(dsts, i, 0), gi(srcs, i, 0));
+            if di != si {
+                out*.push(rr(OP[#mov_rr], di, si));
+            };
+        }.out;
+        enc_list(p, xs)
+    } else {
+        ps = loop i {
+            initial .out: [X64Inst] = [];
+            while i < n;
+            out*.push(mk_inst(OP[#push_r], 0, gi(srcs, i, 0), 0, 0, 0, 0, 0));
+        }.out;
+        all = loop k {
+            initial .out = ps;
+            while k < n;
+            out*.push(mk_inst(OP[#pop_r], gi(dsts, n - 1 - k, 0), 0, 0, 0, 0, 0, 0));
+        }.out;
+        enc_list(p, all)
+    }
+}
+
+/// Lowers `__rt_load_{u8,i8,u16,i16,u32,i32,u64,f32,f64}` (`dst <- [base + disp]`).
+x64_lower_rt_load(caller: Utf8String, ty: X64RtScalarTy, dst: int, base: int, disp: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !reg_ok(dst)
+    || !reg_ok(base) { #invalidReg } else if !fits_i32(disp) { #invalidDisp } else {
+    hdr = match ty {
+        #u8 -> push_opt_rex([], 0, dst, 0, base, false).push(15).push(182),
+        #i8 -> push_opt_rex([], 1, dst, 0, base, true).push(15).push(190),
+        #u16 -> push_opt_rex([], 0, dst, 0, base, false).push(15).push(183),
+        #i16 -> push_opt_rex([], 1, dst, 0, base, true).push(15).push(191),
+        #u32 -> push_opt_rex([], 0, dst, 0, base, false).push(139),
+        #i32 -> push_opt_rex([], 1, dst, 0, base, true).push(99),
+        #u64 -> push_opt_rex([], 1, dst, 0, base, true).push(139),
+        #f32 -> push_opt_rex([243], 0, dst, 0, base, false).push(15).push(16),
+        #f64 -> push_opt_rex([242], 0, dst, 0, base, false).push(15).push(16),
+    };
+    emit_modrm_mem(hdr, dst, base, disp)
+};
+
+/// Lowers `__rt_store_{u8,i8,u16,i16,u32,i32,u64,f32,f64}` (`[base + disp] <- src`).
+x64_lower_rt_store(caller: Utf8String, ty: X64RtScalarTy, base: int, disp: int, src: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !reg_ok(base)
+    || !reg_ok(src) { #invalidReg } else if !fits_i32(disp) { #invalidDisp } else {
+    hdr = match ty {
+        (#u8 | #i8) -> push_opt_rex([], 0, src, 0, base, src >= 4).push(136),
+        (#u16 | #i16) -> push_opt_rex([102], 0, src, 0, base, false).push(137),
+        (#u32 | #i32) -> push_opt_rex([], 0, src, 0, base, false).push(137),
+        #u64 -> push_opt_rex([], 1, src, 0, base, true).push(137),
+        #f32 -> push_opt_rex([243], 0, src, 0, base, false).push(15).push(17),
+        #f64 -> push_opt_rex([242], 0, src, 0, base, false).push(15).push(17),
+    };
+    emit_modrm_mem(hdr, src, base, disp)
+};
+
+/// Lowers `__rt_memcpy(dst, src, len)`: stages `(rdi, rsi, rcx)`, saves `rax = rdi`, emits `cld; rep movsb`.
+x64_lower_rt_memcpy(caller: Utf8String, dst: int, src: int, len_reg: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(dst)
+    || !gp_non_sp(src)
+    || !gp_non_sp(len_reg) { #invalidReg } else {
+    p0 = stage_moves(([], true), [REG[#rdi], REG[#rsi], REG[#rcx]], [dst, src, len_reg]);
+    p1 = enc_step(p0, rr(OP[#mov_rr], REG[#rax], REG[#rdi]));
+    fin_res((p1[0].push(252).push(243).push(164), p1[1]))
+};
+
+local lea_end_m1(reg: int) -> [int] = emit_modrm_sib(
+    push_opt_rex([], 1, reg, REG[#rcx], reg, true).push(141),
+    reg,
+    reg,
+    REG[#rcx],
+    0,
+    -1,
+);
+
+/// Lowers overlap-safe `__rt_memmove(dst, src, len)`: forward `cld; rep movsb` (`dst <= src`) or backward
+/// `std; rep movsb; cld` (`dst > src`), always restoring `DF = 0`.
+x64_lower_rt_memmove(caller: Utf8String, dst: int, src: int, len_reg: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(dst)
+    || !gp_non_sp(src)
+    || !gp_non_sp(len_reg) { #invalidReg } else {
+    p0 = stage_moves(([], true), [REG[#rdi], REG[#rsi], REG[#rcx]], [dst, src, len_reg]);
+    p1 = enc_list(p0, [rr(OP[#mov_rr], REG[#rax], REG[#rdi]), rr(OP[#test_rr], REG[#rcx], REG[#rcx])]);
+    (cb, cok) = enc_step(([], true), rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]));
+    bwd = append_ints(lea_end_m1(REG[#rdi]), lea_end_m1(REG[#rsi]))
+        .push(253)
+        .push(243)
+        .push(164)
+        .push(252)
+        .push(235)
+        .push(3);
+    fwd: [int] = [252, 243, 164];
+    hdr = append_ints(p1[0].push(112 + CC[#e]).push(cb.len + 2 + bwd.len + fwd.len), cb)
+        .push(112 + CC[#be])
+        .push(bwd.len);
+    fin_res((append_ints(hdr, append_ints(bwd, fwd)), p1[1] && cok))
+};
+
+/// Lowers `__rt_memset(dst, val, len)`: stages `(rdi, rax, rcx)`, preserves `dst`, emits `cld; rep stosb`.
+x64_lower_rt_memset(caller: Utf8String, dst: int, val_reg: int, len_reg: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(dst)
+    || !gp_non_sp(val_reg)
+    || !gp_non_sp(len_reg) { #invalidReg } else {
+    p0 = stage_moves(([], true), [REG[#rdi], REG[#rax], REG[#rcx]], [dst, val_reg, len_reg]);
+    p1 = enc_step(p0, rr(OP[#mov_rr], REG[#r11], REG[#rdi]));
+    fin_res(enc_step((p1[0].push(252).push(243).push(170), p1[1]), rr(OP[#mov_rr], REG[#rax], REG[#r11])))
+};
+
+/// Lowers `__rt_stack_alloca(dst, size_reg, max_bytes)`: bounded `cmp/ja -> ud2`, 16B align, 4 KiB guard-page
+/// probe loop, `sub rsp, r10`, `mov dst, rsp`.
+x64_lower_rt_stack_alloca(caller: Utf8String, dst: int, size_reg: int, max_bytes: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(dst)
+    || dst == REG[#rbp]
+    || !gp_non_sp(size_reg) { #invalidReg } else if max_bytes <= 0 || !fits_i32(max_bytes) {
+    #invalidSize
+} else {
+    p0 = enc_list(
+        ([], true),
+        [rr(OP[#mov_rr], REG[#r10], size_reg), ri(OP[#cmp_ri], REG[#r10], max_bytes), jcc32(CC[#a])],
+    );
+    (ja_p, ja_n) = (p0[0].len - 4, p0[0].len);
+    p1 = enc_list(p0, [ri(OP[#add_ri], REG[#r10], 15), ri(OP[#and_ri], REG[#r10], -16)]);
+    lp_s = p1[0].len;
+    p2 = enc_list(p1, [ri(OP[#cmp_ri], REG[#r10], 4096), jcc32(CC[#be])]);
+    (jb_p, jb_n) = (p2[0].len - 4, p2[0].len);
+    p3 = enc_list(
+        p2,
+        [
+            ri(OP[#sub_ri], REG[#rsp], 4096),
+            inst_mem(OP[#load_mem], REG[#r11], REG[#rsp], 0),
+            ri(OP[#sub_ri], REG[#r10], 4096),
+            jmp32(0),
+        ],
+    );
+    b3 = patch_i32(patch_i32(p3[0], p3[0].len - 4, lp_s - p3[0].len), jb_p, p3[0].len - jb_n);
+    p4 = enc_list(
+        (b3, p3[1]),
+        [
+            rr(OP[#sub_rr], REG[#rsp], REG[#r10]),
+            rr(OP[#mov_rr], dst, REG[#rsp]),
+            jmp32(2),
+            inst_zero(OP[#ud2]),
+        ],
+    );
+    fin_res((patch_i32(p4[0], ja_p, p4[0].len - 2 - ja_n), p4[1]))
+};
+
+/// Lowers Linux x86-64 `__rt_syscall6(nr, args[0..6])`: stages `[rax, rdi, rsi, rdx, r10, r8, r9]`, emits
+/// `syscall` (`0F 05`). Rejects non-Linux targets with `#unsupportedTarget`.
+x64_lower_rt_syscall6(caller: Utf8String, target: X64RtTarget, nr_reg: int, arg_regs: [int]) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if target != #linuxX64 {
+    #unsupportedTarget
+} else if arg_regs.len > 6 { #badArgCount } else if !gp_non_sp(nr_reg) { #invalidReg } else {
+    abi: [int] = [REG[#rdi], REG[#rsi], REG[#rdx], REG[#r10], REG[#r8], REG[#r9]];
+    st = loop i {
+        initial .ds: [int] = [REG[#rax]];
+        initial .ss: [int] = [nr_reg];
+        initial .ok = true;
+        while i < arg_regs.len && ok;
+        r = gi(arg_regs, i, -1);
+        if !gp_non_sp(r) {
+            ok' = false;
+        } else {
+            ds*.push(gi(abi, i, 0));
+            ss*.push(r);
+        };
+    };
+    if !st.ok { #invalidReg } else {
+        p = stage_moves(([], true), st.ds, st.ss);
+        fin_res((p[0].push(15).push(5), p[1]))
+    }
+};
+
+/// Lowers `__rt_atomic_fetch_add(ptr, delta, dst)`: `lock xadd qword ptr [ptr], work` returning old value.
+x64_lower_rt_atomic_fetch_add(caller: Utf8String, ptr: int, delta: int, dst: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !reg_ok(ptr)
+    || !gp_non_sp(delta)
+    || !gp_non_sp(dst) { #invalidReg } else {
+    work = if dst != ptr { dst } else { REG[#r11] };
+    p0 = if work == delta { ([], true) } else { enc_step(([], true), rr(OP[#mov_rr], work, delta)) };
+    b1 = emit_modrm_mem(
+        push_opt_rex(p0[0].push(240), 1, work, 0, ptr, true).push(15).push(193),
+        work,
+        ptr,
+        0,
+    );
+    fin_res(if work == dst { (b1, p0[1]) } else { enc_step((b1, p0[1]), rr(OP[#mov_rr], dst, work)) })
+};
+
+/// Lowers `__rt_atomic_cas(ptr, expected, desired, dst, mode)`: `lock cmpxchg qword ptr [ptr], desired` with
+/// `rax = expected`, returning old value or `0`/`1` success flag.
+x64_lower_rt_atomic_cas(
+    caller: Utf8String,
+    ptr: int,
+    expected: int,
+    desired: int,
+    dst: int,
+    mode: X64CasMode,
+) -> [int] | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !reg_ok(ptr)
+    || !gp_non_sp(expected)
+    || !gp_non_sp(desired)
+    || !gp_non_sp(dst) { #invalidReg } else {
+    ptr_r = if ptr == REG[#rax] { REG[#r10] } else { ptr };
+    des_r = if desired == REG[#rax] || desired == ptr_r { REG[#r11] } else { desired };
+    p0 = stage_moves(([], true), [ptr_r, des_r, REG[#rax]], [ptr, desired, expected]);
+    b1 = emit_modrm_mem(
+        push_opt_rex(p0[0].push(240), 1, des_r, 0, ptr_r, true).push(15).push(177),
+        des_r,
+        ptr_r,
+        0,
+    );
+    fin_res(
+        match mode {
+            #oldVal -> if dst == REG[#rax] { (b1, p0[1]) } else {
+                enc_step((b1, p0[1]), rr(OP[#mov_rr], dst, REG[#rax]))
+            },
+            #boolSuccess -> enc_list(
+                (b1, p0[1]),
+                [
+                    mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, CC[#e], 0, 0),
+                    rr(OP[#movzx_r64_r8], dst, REG[#rax]),
+                ],
+            ),
+        },
+    )
+};
+
+/// Lowers `__rt_pause()` into canonical 2-byte x86-64 `pause` (`F3 90`).
+x64_lower_rt_pause(caller: Utf8String) -> [int] | X64RtErr = if !x64_rt_caller_allowed(caller) {
+    #forbiddenCaller
+} else { [243, 144] };
+
+/// Lowers `__rt_rdtsc(dst, serialize)`: optional `lfence` (`0F AE E8`), `rdtsc` (`0F 31`),
+/// `shl rdx, 32; or rax, rdx`, and move into [dst].
+x64_lower_rt_rdtsc(caller: Utf8String, dst: int, serialize: bool) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(dst) {
+    #invalidReg
+} else {
+    b0: [int] = if serialize { [15, 174, 232, 15, 49] } else { [15, 49] };
+    p1 = enc_list((b0, true), [ri(OP[#shl_ri], REG[#rdx], 32), rr(OP[#or_rr], REG[#rax], REG[#rdx])]);
+    fin_res(if dst == REG[#rax] { p1 } else { enc_step(p1, rr(OP[#mov_rr], dst, REG[#rax])) })
+};
+
+/// Lowers `__rt_cpuid(leaf, subleaf, out_ptr)`: stages `(eax, ecx)`, emits `cpuid` (`0F A2`), and if
+/// `out_ptr >= 0` stores `eax/ebx/ecx/edx` as four `u32` words at `[out_ptr + 0/4/8/12]`.
+x64_lower_rt_cpuid(caller: Utf8String, leaf_reg: int, subleaf_reg: int, out_ptr: int) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(leaf_reg)
+    || !gp_non_sp(subleaf_reg)
+    || out_ptr >= 0 && (!reg_ok(out_ptr) || out_ptr <= REG[#rbx]) { #invalidReg } else {
+    p0 = stage_moves(([], true), [REG[#rax], REG[#rcx]], [leaf_reg, subleaf_reg]);
+    b1 = p0[0].push(15).push(162);
+    if out_ptr < 0 { fin_res((b1, p0[1])) } else {
+        regs: [int] = [REG[#rax], REG[#rbx], REG[#rcx], REG[#rdx]];
+        b2 = loop i {
+            initial .cur = b1;
+            while i < 4;
+            r = gi(regs, i, 0);
+            cur' = emit_modrm_mem(push_opt_rex(cur, 0, r, 0, out_ptr, false).push(137), r, out_ptr, i * 4);
+        }.cur;
+        fin_res((b2, p0[1]))
+    }
+};
+
+/// Lowers `__rt_tls_base(target, dst, use_fsgsbase)`: Linux `mov dst, fs:[0]` (or `rdfsbase dst`), macOS
+/// `mov dst, gs:[0]`, Windows `mov dst, gs:[0x30]`.
+x64_lower_rt_tls_base(caller: Utf8String, target: X64RtTarget, dst: int, use_fsgsbase: bool) -> [int]
+    | X64RtErr = if !x64_rt_caller_allowed(caller) { #forbiddenCaller } else if !gp_non_sp(dst) {
+    #invalidReg
+} else if use_fsgsbase && target == #linuxX64 {
+    push_opt_rex([243], 1, 0, 0, dst, true).push(15).push(174).push(calc_modrm_rr(0, dst))
+} else {
+    (seg, off) = match target { #linuxX64 -> (100, 0), #macosX64 -> (101, 0), #windowsX64 -> (101, 48) };
+    push_u32(push_opt_rex([seg], 1, dst, 0, 0, true).push(139).push(bitAnd(dst, 7) * 8 + 4).push(37), off)
+};

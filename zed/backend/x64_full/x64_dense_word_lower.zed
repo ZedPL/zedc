@@ -1,0 +1,498 @@
+//! Pure-Zed (`PortCaps = []`) x86-64 `word_bits=64` `@dense [T]` word-granularity lowering.
+//!
+//! Implements Chapter 5.9b (`09-dense-bitpacked-word-abi.md` §2 & §5.2):
+//! - Pow2 `W in {1, 2, 4, 8, 16, 32, 64}`: `alloc_words = data_words` (`0` guard words), 1 aligned `mov`,
+//!   `shr`/`shrx`, `and`/`bzhi` (`bt` + `setb`/`movzx` for `W = 1`).
+//! - Non-pow2 `W in {3, 5, 6, 7, 9..63}`: `alloc_words = data_words + 1` zero guard word, `W <= 57` single
+//!   unaligned `mov` or 2-word aligned `mov` + `shrd lo, hi, cl`, signed `shl (64 - W); sar (64 - W)`, and
+//!   write RMW touching ONLY `words[0 ..< data_words]` (never the guard word).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fits_i32, gi};
+import encode.{encode_inst_into};
+import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+
+/// Fail-closed error atoms for x86-64 `@dense` word-granularity lowering and bounds checking.
+type X64DenseErr = #badWidth | #badLen | #outOfBounds | #badReg | #regAlias | #encodeErr;
+
+/// Element value signedness for x86-64 `@dense` extraction.
+type X64DenseSign = #unsigned | #signed;
+
+/// Selected x86-64 read lowering path per Chapter 5.9b §2.1 & §5.2.
+type X64DenseReadMode = #pow2Aligned | #unalignedSingle | #alignedTwoWord;
+
+/// Normative 64-bit word-granularity `@dense` allocation geometry (`word_bits = 64`, `word_bytes = 8`).
+struct X64DenseLayout {
+    width: int,
+    len: int,
+    total_bits: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    is_pow2: bool,
+    unaligned_safe: bool,
+}
+
+/// Register assignment for x86-64 `@dense` lowering (`sh` MUST be `RCX`; `idx/t0..t3` cannot be `RSP`).
+struct X64DenseRegs { base: int, idx: int, val: int, sh: int, t0: int, t1: int, t2: int, t3: int }
+
+/// ISA feature and alignment policy for x86-64 `@dense` codegen.
+struct X64DenseCfg { use_bmi2: bool, strict_align: bool, use_bt_w1: bool }
+
+/// Default SysV-friendly register set (`rdi=base, rsi=idx, rdx=val, rcx=sh, rax/r8/r9/r10` scratch).
+x64_dense_default_regs() -> X64DenseRegs = X64DenseRegs(
+    base: REG[#rdi],
+    idx: REG[#rsi],
+    val: REG[#rdx],
+    sh: REG[#rcx],
+    t0: REG[#rax],
+    t1: REG[#r8],
+    t2: REG[#r9],
+    t3: REG[#r10],
+);
+
+/// Baseline x86-64 policy (`shr`/`and`/`bt`, unaligned fast path enabled for `W <= 57`).
+x64_dense_cfg_baseline() -> X64DenseCfg = X64DenseCfg(use_bmi2: false, strict_align: false, use_bt_w1: true);
+
+/// BMI2 (`x86-64-v3+`) policy (`shrx`/`bzhi`, unaligned fast path enabled for `W <= 57`).
+x64_dense_cfg_bmi2() -> X64DenseCfg = X64DenseCfg(use_bmi2: true, strict_align: false, use_bt_w1: true);
+
+/// Strict 8-byte-aligned policy (forces branchless 2-word `shrd` path for all non-pow2 widths).
+x64_dense_cfg_strict_align(use_bmi2: bool) -> X64DenseCfg = X64DenseCfg(
+    use_bmi2:,
+    strict_align: true,
+    use_bt_w1: true,
+);
+
+/// Returns `true` iff [width] divides `64` (`W in {1, 2, 4, 8, 16, 32, 64}`).
+x64_dense_is_pow2(width: int) -> bool = width >= 1 && width <= 64 && bitAnd(width, width - 1) == 0;
+
+local pow2_log2(w: int) -> int = if w == 1 { 0 } else if w == 2 { 1 } else if w == 4 { 2 } else if w == 8 {
+    3
+} else if w == 16 { 4 } else if w == 32 { 5 } else if w == 64 { 6 } else { -1 };
+
+/// Selects the legal x86-64 read lowering mode for ([width], [cfg]).
+x64_dense_read_mode(width: int, cfg: X64DenseCfg) -> X64DenseReadMode | X64DenseErr = if width < 1
+    || width > 64 { #badWidth } else if x64_dense_is_pow2(width) { #pow2Aligned } else if !cfg.strict_align
+    && width <= 57 { #unalignedSingle } else { #alignedTwoWord };
+
+/// Computes canonical 64-bit word-granularity `@dense` backing geometry (`+1` guard word for non-pow2 `W`).
+x64_dense_layout(width: int, len: int) -> X64DenseLayout | X64DenseErr = if width < 1 || width > 64 {
+    #badWidth
+} else if len < 0 { #badLen } else {
+    pow2 = x64_dense_is_pow2(width);
+    tb = len * width;
+    dw = if len == 0 { 0 } else { shr(tb + 63, 6) };
+    gw = if len == 0 || pow2 { 0 } else { 1 };
+    aw = dw + gw;
+    X64DenseLayout(
+        width:,
+        len:,
+        total_bits: tb,
+        logical_bytes: shr(tb + 7, 3),
+        data_words: dw,
+        guard_words: gw,
+        alloc_words: aw,
+        alloc_bytes: shl(aw, 3),
+        is_pow2: pow2,
+        unaligned_safe: !pow2 && width <= 57,
+    )
+};
+
+/// Verifies owned byte read window `(start_byte, end_byte_excl)` for element [idx] is strictly in bounds.
+x64_dense_check_read_bounds(width: int, len: int, idx: int, cfg: X64DenseCfg) -> (int, int)
+    | X64DenseErr = if idx < 0 || idx >= len { #outOfBounds } else {
+    match x64_dense_layout(width, len) {
+        (e is X64DenseErr) -> e,
+        lay -> match x64_dense_read_mode(width, cfg) {
+            (e2 is X64DenseErr) -> e2,
+            mode -> {
+                bp = idx * width;
+                (lo, hi) = match mode {
+                    #pow2Aligned -> (shl(shr(bp, 6), 3), shl(shr(bp, 6), 3) + 8),
+                    #unalignedSingle -> (shr(bp, 3), shr(bp, 3) + 8),
+                    #alignedTwoWord -> (shl(shr(bp, 6), 3), shl(shr(bp, 6), 3) + 16),
+                };
+                if hi > lay.alloc_bytes { #outOfBounds } else { (lo, hi) }
+            },
+        },
+    }
+};
+
+/// Verifies write word window `(start_word, end_word_excl)` NEVER touches `words[data_words]` (guard word).
+x64_dense_check_write_bounds(width: int, len: int, idx: int) -> (int, int) | X64DenseErr = if idx < 0
+    || idx >= len { #outOfBounds } else {
+    match x64_dense_layout(width, len) {
+        (e is X64DenseErr) -> e,
+        lay -> {
+            bp = idx * width;
+            w = shr(bp, 6);
+            end_w = if bitAnd(bp, 63) + width > 64 { w + 2 } else { w + 1 };
+            if end_w > lay.data_words { #outOfBounds } else { (w, end_w) }
+        },
+    }
+};
+
+/// Validates [regs]: all valid GPRs, `sh == rcx`, `idx/t0..t3 != rsp`, and zero register aliasing.
+x64_dense_validate_regs(regs: X64DenseRegs, need_idx: bool) -> #ok | X64DenseErr {
+    sp = REG[#rsp];
+    ok_all = reg_ok(regs.base)
+        && reg_ok(regs.val)
+        && regs.sh == REG[#rcx]
+        && reg_ok(regs.t0)
+        && regs.t0 != sp
+        && reg_ok(regs.t1)
+        && regs.t1 != sp
+        && reg_ok(regs.t2)
+        && regs.t2 != sp
+        && reg_ok(regs.t3)
+        && regs.t3 != sp
+        && (!need_idx || reg_ok(regs.idx) && regs.idx != sp);
+    if !ok_all { #badReg } else {
+        rs: [int] = if need_idx {
+            [regs.base, regs.idx, regs.val, regs.sh, regs.t0, regs.t1, regs.t2, regs.t3]
+        } else { [regs.base, regs.val, regs.sh, regs.t0, regs.t1, regs.t2, regs.t3] };
+        dup = loop i {
+            initial .hit = false;
+            while i < rs.len && !hit;
+            ri = gi(rs, i, -1);
+            hit' = loop j {
+                initial .f = false;
+                while j < rs.len && !f;
+                if j > i && gi(rs, j, -2) == ri {
+                    f' = true;
+                };
+            }.f;
+        }.hit;
+        if dup { #regAlias } else { #ok }
+    }
+}
+
+/// Emits BMI2 64-bit `shrx dst, src, cnt` (`VEX.LZ.F2.0F38.W1 F7 /r`).
+x64_emit_shrx64(buf: [int], dst: int, src: int, cnt: int) -> [int] | X64DenseErr = if !reg_ok(dst)
+    || !reg_ok(src)
+    || !reg_ok(cnt) { #badReg } else {
+    p1 = (1 - shr(dst, 3)) * 128 + 64 + (1 - shr(src, 3)) * 32 + 2;
+    p2 = 128 + (15 - bitAnd(cnt, 15)) * 8 + 3;
+    buf.push(196).push(p1).push(p2).push(247).push(calc_modrm_rr(dst, src))
+};
+
+/// Emits BMI2 64-bit `bzhi dst, src, idx_reg` (`VEX.LZ.0F38.W1 F5 /r`).
+x64_emit_bzhi64(buf: [int], dst: int, src: int, idx_reg: int) -> [int] | X64DenseErr = match encode_inst_into(
+    buf,
+    mk_inst(EXT_OP[#bmi_bzhi], dst, src, idx_reg, 0, 0, 0, 0),
+) {
+    #invalidInst -> #badReg,
+    nb -> nb,
+};
+
+/// Emits 64-bit `bt word_reg, bit_reg` (`REX.W 0F A3 /r`).
+x64_emit_bt64_rr(buf: [int], word_reg: int, bit_reg: int) -> [int] | X64DenseErr = if !reg_ok(word_reg)
+    || !reg_ok(bit_reg) { #badReg } else {
+    push_opt_rex(buf, 1, bit_reg, 0, word_reg, true).push(15).push(163).push(calc_modrm_rr(bit_reg, word_reg))
+};
+
+/// Emits 64-bit `bt word_reg, bit_imm` (`REX.W 0F BA /4 ib`).
+x64_emit_bt64_imm(buf: [int], word_reg: int, bit_imm: int) -> [int] | X64DenseErr = if !reg_ok(word_reg)
+    || bit_imm < 0
+    || bit_imm > 63 { #badReg } else {
+    push_opt_rex(buf, 1, 0, 0, word_reg, true)
+        .push(15)
+        .push(186)
+        .push(calc_modrm_rr(4, word_reg))
+        .push(bit_imm)
+};
+
+/// Emits 64-bit `shrd lo, hi, cl` (`REX.W 0F AD /r`, architectural no-op when `cl & 63 == 0`).
+x64_emit_shrd64_cl(buf: [int], lo: int, hi: int) -> [int] | X64DenseErr = if !reg_ok(lo) || !reg_ok(hi) {
+    #badReg
+} else { push_opt_rex(buf, 1, hi, 0, lo, true).push(15).push(173).push(calc_modrm_rr(hi, lo)) };
+
+/// Emits 64-bit `shrd lo, hi, imm8` (`REX.W 0F AC /r ib`).
+x64_emit_shrd64_imm(buf: [int], lo: int, hi: int, imm: int) -> [int] | X64DenseErr = if !reg_ok(lo)
+    || !reg_ok(hi)
+    || imm < 0
+    || imm > 63 { #badReg } else {
+    push_opt_rex(buf, 1, hi, 0, lo, true).push(15).push(172).push(calc_modrm_rr(hi, lo)).push(imm)
+};
+
+local u1(op: int, d: int) -> X64Inst = mk_inst(op, d, 0, 0, 0, 0, 0, 0);
+
+local sib(op: int, d: int, b: int, i: int, sc: int, off: int) -> X64Inst = mk_inst(
+    op,
+    d,
+    b,
+    i,
+    sc,
+    0,
+    off,
+    0,
+);
+
+local enc_list(p: ([int], bool), xs: [X64Inst]) -> ([int], bool) = loop i {
+    initial .cur = p;
+    while i < xs.len && cur[1];
+    ins = xs[i] else #outOfBounds -> inst_zero(OP[#nop]);
+    cur' = match encode_inst_into(cur[0], ins) { #invalidInst -> (cur[0], false), nb -> (nb, true) };
+}.cur;
+
+local lift(p: ([int], bool), r: [int] | X64DenseErr) -> ([int], bool) = if !p[1] { p } else {
+    match r { (e is X64DenseErr) -> (p[0], false), nb -> (nb, true) }
+};
+
+local fin(p: ([int], bool)) -> [int] | X64DenseErr = if p[1] { p[0] } else { #encodeErr };
+
+local not64(p: ([int], bool), r: int) -> ([int], bool) = if !p[1] { p } else {
+    (push_opt_rex(p[0], 1, 0, 0, r, true).push(247).push(calc_modrm_rr(2, r)), true)
+};
+
+local bit_pos_seq(p: ([int], bool), dst: int, idx: int, w: int) -> ([int], bool) {
+    lg = pow2_log2(w);
+    if lg == 0 { enc_list(p, [inst_rr(OP[#mov_rr], dst, idx)]) } else if lg > 0 {
+        enc_list(p, [inst_rr(OP[#mov_rr], dst, idx), inst_ri(OP[#shl_ri], dst, lg)])
+    } else if !p[1] { p } else {
+        (
+            push_opt_rex(p[0], 1, dst, 0, idx, true)
+                .push(107)
+                .push(calc_modrm_rr(dst, idx))
+                .push(bitAnd(w, 255)),
+            true,
+        )
+    }
+}
+
+local ext_r(p: ([int], bool), d: int, t: int, w: int, s: X64DenseSign, bmi2: bool) -> ([int], bool) = if w
+    == 64
+    || !p[1] { p } else {
+    ext = 64 - w;
+    match s {
+        #signed -> enc_list(p, [inst_ri(OP[#shl_ri], d, ext), inst_ri(OP[#sar_ri], d, ext)]),
+        #unsigned -> if bmi2 {
+            p1 = enc_list(p, [inst_ri(OP[#mov_ri32], t, w)]);
+            lift(p1, x64_emit_bzhi64(p1[0], d, d, t))
+        } else if w <= 31 { enc_list(p, [inst_ri(OP[#and_ri], d, shl(1, w) - 1)]) } else {
+            enc_list(p, [inst_ri(OP[#shl_ri], d, ext), inst_ri(OP[#shr_ri], d, ext)])
+        },
+    }
+};
+
+local ext_v(p: ([int], bool), r: X64DenseRegs, w: int, s: X64DenseSign, c: X64DenseCfg) -> (
+    [int],
+    bool,
+) = ext_r(p, r.val, r.t2, w, s, c.use_bmi2);
+
+local bt_fin(p: ([int], bool), d: int, s: X64DenseSign) -> ([int], bool) {
+    p1 = enc_list(p, [mk_inst(OP[#setcc], d, 0, 0, 0, CC[#b], 0, 0), inst_rr(OP[#movzx_r64_r8], d, d)]);
+    match s { #unsigned -> p1, #signed -> enc_list(p1, [u1(OP[#neg_r], d)]) }
+}
+
+local shr_dyn(p: ([int], bool), r: X64DenseRegs, c: X64DenseCfg) -> ([int], bool) = if c.use_bmi2 {
+    lift(p, x64_emit_shrx64(p[0], r.val, r.val, r.sh))
+} else { enc_list(p, [u1(OP[#shr_cl], r.val)]) };
+
+local split_bp(p: ([int], bool), r: X64DenseRegs, mask: int, sh_bits: int) -> ([int], bool) = enc_list(
+    p,
+    [inst_rr(OP[#mov_rr], r.sh, r.t0), inst_ri(OP[#and_ri], r.sh, mask), inst_ri(OP[#shr_ri], r.t0, sh_bits)],
+);
+
+/// Lowers dynamic-index `@dense` load `arr[idx]` per Chapter 5.9b §5.2.
+x64_dense_lower_get_dyn(width: int, sign: X64DenseSign, cfg: X64DenseCfg, r: X64DenseRegs) -> [int]
+    | X64DenseErr = match x64_dense_read_mode(width, cfg) {
+    (e is X64DenseErr) -> e,
+    mode -> match x64_dense_validate_regs(r, true) {
+        (e2 is X64DenseErr) -> e2,
+        #ok -> {
+            p0 = bit_pos_seq(([], true), r.t0, r.idx, width);
+            fin(
+                match mode {
+                    #pow2Aligned -> {
+                        p1 = enc_list(
+                            split_bp(p0, r, 63, 6),
+                            [sib(OP[#load_sib], r.val, r.base, r.t0, 3, 0)],
+                        );
+                        if width == 1 && cfg.use_bt_w1 {
+                            bt_fin(lift(p1, x64_emit_bt64_rr(p1[0], r.val, r.sh)), r.val, sign)
+                        } else if width == 64 { p1 } else { ext_v(shr_dyn(p1, r, cfg), r, width, sign, cfg) }
+                    },
+                    #unalignedSingle -> {
+                        p1 = enc_list(split_bp(p0, r, 7, 3), [sib(OP[#load_sib], r.val, r.base, r.t0, 0, 0)]);
+                        ext_v(shr_dyn(p1, r, cfg), r, width, sign, cfg)
+                    },
+                    #alignedTwoWord -> {
+                        p1 = enc_list(
+                            split_bp(p0, r, 63, 6),
+                            [
+                                sib(OP[#load_sib], r.val, r.base, r.t0, 3, 0),
+                                sib(OP[#load_sib], r.t1, r.base, r.t0, 3, 8),
+                            ],
+                        );
+                        ext_v(lift(p1, x64_emit_shrd64_cl(p1[0], r.val, r.t1)), r, width, sign, cfg)
+                    },
+                },
+            )
+        },
+    },
+};
+
+/// Lowers static-index `@dense` load `arr[idx]` (`idx < len`) using aligned/unaligned `mov`, `bt`, `shrd`,
+/// and `bzhi`/`and`/`shl+sar`.
+x64_dense_lower_get_const(
+    width: int,
+    len: int,
+    idx: int,
+    sign: X64DenseSign,
+    cfg: X64DenseCfg,
+    r: X64DenseRegs,
+) -> [int] | X64DenseErr = match x64_dense_check_read_bounds(width, len, idx, cfg) {
+    (e is X64DenseErr) -> e,
+    _ -> match x64_dense_validate_regs(r, false) {
+        (e2 is X64DenseErr) -> e2,
+        #ok -> {
+            bp = idx * width;
+            (w_off, sh) = (shl(shr(bp, 6), 3), bitAnd(bp, 63));
+            if !fits_i32(w_off + 8) { #outOfBounds } else if width == 1 && cfg.use_bt_w1 {
+                p0 = enc_list(([], true), [inst_mem(OP[#load_mem], r.val, r.base, w_off)]);
+                fin(bt_fin(lift(p0, x64_emit_bt64_imm(p0[0], r.val, sh)), r.val, sign))
+            } else if sh + width <= 64 || !cfg.strict_align && width <= 57 {
+                (off, s) = if sh + width <= 64 { (w_off, sh) } else { (shr(bp, 3), bitAnd(bp, 7)) };
+                p0 = enc_list(([], true), [inst_mem(OP[#load_mem], r.val, r.base, off)]);
+                p1 = if s > 0 { enc_list(p0, [inst_ri(OP[#shr_ri], r.val, s)]) } else { p0 };
+                fin(ext_v(p1, r, width, sign, cfg))
+            } else {
+                p0 = enc_list(
+                    ([], true),
+                    [
+                        inst_mem(OP[#load_mem], r.val, r.base, w_off),
+                        inst_mem(OP[#load_mem], r.t1, r.base, w_off + 8),
+                    ],
+                );
+                fin(ext_v(lift(p0, x64_emit_shrd64_imm(p0[0], r.val, r.t1, sh)), r, width, sign, cfg))
+            }
+        },
+    },
+};
+
+local set_dyn_hi(p: ([int], bool), w: int, r: X64DenseRegs) -> ([int], bool) {
+    (hb, hok) = enc_list(
+        ([], true),
+        [
+            inst_ri(OP[#sub_ri], r.t2, 64),
+            inst_mem(OP[#load_mem], r.t3, r.t0, 8),
+            u1(OP[#neg_r], r.sh),
+            inst_ri(OP[#add_ri], r.sh, 64),
+            u1(OP[#shr_cl], r.t1),
+            inst_rr(OP[#mov_rr], r.sh, r.t2),
+            u1(OP[#shr_cl], r.t3),
+            u1(OP[#shl_cl], r.t3),
+            inst_rr(OP[#or_rr], r.t3, r.t1),
+            inst_mem(OP[#store_mem], r.t0, r.t3, 8),
+        ],
+    );
+    p1 = enc_list(
+        p,
+        [inst_rr(OP[#mov_rr], r.t2, r.sh), inst_ri(OP[#add_ri], r.t2, w), inst_ri(OP[#cmp_ri], r.t2, 64)],
+    );
+    (append_ints(p1[0].push(112 + CC[#be]).push(hb.len), hb), p1[1] && hok)
+}
+
+/// Lowers dynamic-index `@dense` store `arr[idx] = val` touching ONLY `words[0 ..< data_words]` (guard word
+/// is strictly never written via `cmp (sh + W), 64; jbe skip_hi`).
+x64_dense_lower_set_dyn(width: int, cfg: X64DenseCfg, r: X64DenseRegs) -> [int] | X64DenseErr = if width < 1
+    || width > 64 { #badWidth } else {
+    match x64_dense_validate_regs(r, true) {
+        (e is X64DenseErr) -> e,
+        #ok -> {
+            p0 = enc_list(
+                split_bp(bit_pos_seq(([], true), r.t0, r.idx, width), r, 63, 6),
+                [sib(EXT_OP[#lea_sib], r.t0, r.base, r.t0, 3, 0), inst_rr(OP[#mov_rr], r.t1, r.val)],
+            );
+            p1 = ext_r(p0, r.t1, r.t2, width, #unsigned, cfg.use_bmi2);
+            if width == 64 { fin(enc_list(p1, [inst_mem(OP[#store_mem], r.t0, r.t1, 0)])) } else {
+                p2 = not64(
+                    enc_list(
+                        p1,
+                        [
+                            inst_ri(OP[#mov_ri32], r.t2, -1),
+                            inst_ri(OP[#shr_ri], r.t2, 64 - width),
+                            u1(OP[#shl_cl], r.t2),
+                        ],
+                    ),
+                    r.t2,
+                );
+                p3 = enc_list(
+                    p2,
+                    [
+                        inst_mem(OP[#load_mem], r.t3, r.t0, 0),
+                        inst_rr(OP[#and_rr], r.t3, r.t2),
+                        inst_rr(OP[#mov_rr], r.t2, r.t1),
+                        u1(OP[#shl_cl], r.t2),
+                        inst_rr(OP[#or_rr], r.t3, r.t2),
+                        inst_mem(OP[#store_mem], r.t0, r.t3, 0),
+                    ],
+                );
+                fin(if x64_dense_is_pow2(width) { p3 } else { set_dyn_hi(p3, width, r) })
+            }
+        },
+    }
+};
+
+local set_const_single(p1: ([int], bool), w: int, sh: int, off: int, r: X64DenseRegs) -> ([int], bool) {
+    p2 = enc_list(p1, [inst_ri(OP[#mov_ri32], r.t2, -1), inst_ri(OP[#shr_ri], r.t2, 64 - w)]);
+    p3 = not64(if sh > 0 { enc_list(p2, [inst_ri(OP[#shl_ri], r.t2, sh)]) } else { p2 }, r.t2);
+    p4 = enc_list(p3, [inst_mem(OP[#load_mem], r.t3, r.base, off), inst_rr(OP[#and_rr], r.t3, r.t2)]);
+    p5 = if sh > 0 { enc_list(p4, [inst_ri(OP[#shl_ri], r.t1, sh)]) } else { p4 };
+    enc_list(p5, [inst_rr(OP[#or_rr], r.t3, r.t1), inst_mem(OP[#store_mem], r.base, r.t3, off)])
+}
+
+/// Lowers static-index `@dense` store `arr[idx] = val` (`idx < len`), touching ONLY
+/// `words[0 ..< data_words]`.
+x64_dense_lower_set_const(width: int, len: int, idx: int, cfg: X64DenseCfg, r: X64DenseRegs) -> [int]
+    | X64DenseErr = match x64_dense_check_write_bounds(width, len, idx) {
+    (e is X64DenseErr) -> e,
+    _ -> match x64_dense_validate_regs(r, false) {
+        (e2 is X64DenseErr) -> e2,
+        #ok -> {
+            bp = idx * width;
+            (w_off, sh) = (shl(shr(bp, 6), 3), bitAnd(bp, 63));
+            if !fits_i32(w_off + 8) { #outOfBounds } else {
+                p1 = ext_r(
+                    enc_list(([], true), [inst_rr(OP[#mov_rr], r.t1, r.val)]),
+                    r.t1,
+                    r.t2,
+                    width,
+                    #unsigned,
+                    cfg.use_bmi2,
+                );
+                if width == 64 {
+                    fin(enc_list(p1, [inst_mem(OP[#store_mem], r.base, r.t1, w_off)]))
+                } else if sh + width <= 64 { fin(set_const_single(p1, width, sh, w_off, r)) } else {
+                    (lo_b, hi_b) = (64 - sh, sh + width - 64);
+                    fin(
+                        enc_list(
+                            p1,
+                            [
+                                inst_mem(OP[#load_mem], r.t3, r.base, w_off),
+                                inst_ri(OP[#shl_ri], r.t3, lo_b),
+                                inst_ri(OP[#shr_ri], r.t3, lo_b),
+                                inst_rr(OP[#mov_rr], r.t2, r.t1),
+                                inst_ri(OP[#shl_ri], r.t2, sh),
+                                inst_rr(OP[#or_rr], r.t3, r.t2),
+                                inst_mem(OP[#store_mem], r.base, r.t3, w_off),
+                                inst_mem(OP[#load_mem], r.t3, r.base, w_off + 8),
+                                inst_ri(OP[#shr_ri], r.t3, hi_b),
+                                inst_ri(OP[#shl_ri], r.t3, hi_b),
+                                inst_ri(OP[#shr_ri], r.t1, lo_b),
+                                inst_rr(OP[#or_rr], r.t3, r.t1),
+                                inst_mem(OP[#store_mem], r.base, r.t3, w_off + 8),
+                            ],
+                        ),
+                    )
+                }
+            }
+        },
+    },
+};
