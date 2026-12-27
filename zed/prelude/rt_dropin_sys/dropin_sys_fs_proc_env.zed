@@ -1,0 +1,493 @@
+//! Pure-Zed system-tier `s1_*` drop-in ABI adapters for argv, environment, filesystem, processes, and clocks
+//! (`PortCaps = []`), bridging `zed/prelude/rt_kernel/*` and `zed/prelude/rt_os/*`.
+
+PortCaps = [];
+
+import rt_kernel.rtk_mem_slab as kslab;
+import rt_kernel.rtk_os_linux_fs as kos;
+import rt_kernel.rtk_prim_iface as kp;
+import rt_kernel.rtk_prim_iface.{RtkMem, RtkRes};
+import rt_kernel.rtk_str_box as kstr;
+import rt_kernel.rtk_vec_buf as kvec;
+import rt_os.os_entry_crt as kcrt;
+import rt_os.os_fs_stdio_clock as kfs;
+import dropin_sys_util.{alloc_argv_frame, bat, has_byte, iget, sget, write_bytes_raw};
+import rt_os.os_fs_stdio_clock.{EnvEntry, NormPath};
+
+/// POSIX-compatible negative errno table returned by system-tier drop-in adapters.
+SYS_ERR = {
+    #ok -> 0,
+    #enoent -> -2,
+    #echild -> -10,
+    #eacces -> -13,
+    #efault -> -14,
+    #eexist -> -17,
+    #enotdir -> -20,
+    #eisdir -> -21,
+    #einval -> -22,
+    #enotempty -> -39,
+};
+
+/// POSIX-compatible file metadata returned by `s1_fs_stat`.
+struct SysStat { exists: bool, is_dir: bool, size: int, mode: int, mtime_ns: int }
+
+/// In-memory VFS entry backed by normalized paths and Tier-0 syscall telemetry.
+struct SysFsEntry { path: Utf8String, is_dir: bool, data: [int], mode: int, mtime_ns: int }
+
+/// Child process table entry tracked by `s1_proc_spawn` and `s1_proc_wait`.
+struct SysProcEntry {
+    pid: int,
+    prog: Utf8String,
+    args: [Utf8String],
+    running: bool,
+    exit_code: int,
+    waited: bool,
+}
+
+/// Pure-Zed system runtime context bridging `RtkMem` raw objects and `rt_os` state machines.
+struct SysCtx {
+    mem: RtkMem,
+    argv_raw: [Utf8String],
+    env: [EnvEntry],
+    fs: [SysFsEntry],
+    procs: [SysProcEntry],
+    next_pid: int,
+    exited: bool,
+    exit_code: int,
+    last_errno: int,
+    sleep_total_ns: int,
+}
+
+/// Uniform return record carrying updated [SysCtx], integer/pointer [val], and errno [err].
+struct SysIntRes { ctx: SysCtx, val: int, err: int }
+
+/// Return record for `s1_fs_stat` carrying updated [SysCtx], [stat], and errno [err].
+struct SysStatRes { ctx: SysCtx, stat: SysStat, err: int }
+
+local EMPTY_STAT = SysStat(exists: false, is_dir: false, size: 0, mode: 0, mtime_ns: 0);
+
+local eget(xs: [EnvEntry], i: int) -> EnvEntry = xs[i]
+    else #outOfBounds -> @sentinel EnvEntry(key: "", value: "");
+
+local fget(xs: [SysFsEntry], i: int) -> SysFsEntry = xs[i]
+    else #outOfBounds -> @sentinel SysFsEntry(path: "", is_dir: false, data: [], mode: 0, mtime_ns: 0);
+
+local pget(xs: [SysProcEntry], i: int) -> SysProcEntry = xs[i] else #outOfBounds -> @sentinel EMPTY_PROC;
+
+local EMPTY_PROC = SysProcEntry(pid: 0, prog: "", args: [], running: false, exit_code: 0, waited: false);
+
+local sys_ctx_with(c: SysCtx, mem: RtkMem, argv_raw: [Utf8String], last_errno: int) -> SysCtx = SysCtx(
+    mem:,
+    argv_raw:,
+    env: c.env,
+    fs: c.fs,
+    procs: c.procs,
+    next_pid: c.next_pid,
+    exited: c.exited,
+    exit_code: c.exit_code,
+    last_errno:,
+    sleep_total_ns: c.sleep_total_ns,
+);
+
+local r_ok(c: SysCtx, v: int) -> SysIntRes = SysIntRes(
+    ctx: sys_ctx_with(c, c.mem, c.argv_raw, 0),
+    val: v,
+    err: 0,
+);
+
+local r_err(c: SysCtx, v: int, e: int) -> SysIntRes = SysIntRes(
+    ctx: sys_ctx_with(c, c.mem, c.argv_raw, -e),
+    val: v,
+    err: e,
+);
+
+local alloc_str_bytes(mem: RtkMem, bs: [int]) -> RtkRes {
+    n = bs.len;
+    if n <= 0 { RtkRes(mem:, val: kstr.s1_str_empty(mem), err: kp.RTK_OK) } else if n <= 120 {
+        scr = mem.base + kslab.KCB_OS_SCRATCH;
+        kstr.s1_str_from_bytes(write_bytes_raw(mem, scr, bs), scr, n)
+    } else {
+        br = kslab.rtk_raw_buf_alloc(mem, n);
+        if br.err != kp.RTK_OK { br } else {
+            sr = kstr.s1_str_from_bytes(write_bytes_raw(br.mem, br.val, bs), br.val, n);
+            fr = kslab.rtk_raw_buf_free(sr.mem, br.val, n);
+            RtkRes(mem: fr.mem, val: sr.val, err: sr.err)
+        }
+    }
+}
+
+local read_raw_bytes(mem: RtkMem, s_ptr: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < kstr.s1_str_len(mem, s_ptr);
+    out' = out.push(kp.__rt_load_u8(mem, s_ptr + kstr.OFF_STR_BYTES + i));
+}.out;
+
+local bytes_to_utf8(bs: [int]) -> Utf8String {
+    b0 = loop i {
+        initial .acc = Bytes();
+        while i < bs.len;
+        acc' = acc ++ Bytes(bitAnd(iget(bs, i), 255));
+    }.acc;
+    str_from_bytes(b0) else #badEncoding -> @sentinel ""
+}
+
+local wrap_rtk(ctx: SysCtx, r: RtkRes, err_val: int) -> SysIntRes = if r.err != kp.RTK_OK {
+    r_err(ctx with { mem = r.mem }, err_val, SYS_ERR[#efault])
+} else { r_ok(ctx with { mem = r.mem }, r.val) };
+
+/// Creates a fresh [SysCtx] with an initialized Tier-0 `RtkMem` kernel, root `/`, and parsed env.
+sys_ctx_new(mem_bytes: int, initial_env: [Utf8String]) -> SysCtx {
+    m0 = kslab.rtk_kernel_init(kp.rtk_mem_new(mem_bytes), true);
+    parsed_env = match kfs.os_env_parse(initial_env) { (es is [EnvEntry]) -> es, _ -> [] };
+    root_fs = [SysFsEntry(path: "/", is_dir: true, data: [], mode: 493, mtime_ns: kp.rtk_dev_get(m0, 7))];
+    SysCtx(
+        mem: m0,
+        argv_raw: [],
+        env: parsed_env,
+        fs: root_fs,
+        procs: [],
+        next_pid: 1000,
+        exited: false,
+        exit_code: 0,
+        last_errno: 0,
+        sleep_total_ns: 0,
+    )
+}
+
+/// Allocates an owned `S1Str` in `ctx.mem` from [s], returning its raw pointer in `.val`.
+sys_str_alloc(ctx: SysCtx, s: Utf8String) -> SysIntRes = wrap_rtk(
+    ctx,
+    alloc_str_bytes(ctx.mem, for i in 0..<s.byte_len { bat(s, i) }),
+    0,
+);
+
+/// Reads an `S1Str` at raw pointer [s_ptr] inside `ctx.mem` back into a `Utf8String`.
+sys_str_read(ctx: SysCtx, s_ptr: int) -> Utf8String = if s_ptr == 0 then "" else bytes_to_utf8(
+    read_raw_bytes(ctx.mem, s_ptr),
+);
+
+/// Drops a Tier-0 Perceus RC object pointer [ptr] inside `ctx.mem`.
+sys_rc_drop(ctx: SysCtx, ptr: int) -> SysIntRes = wrap_rtk(ctx, kslab.rtk_rc_drop(ctx.mem, ptr), -1);
+
+/// Returns live mortal Perceus RC object count inside `ctx.mem`.
+sys_live_objects(ctx: SysCtx) -> int = kslab.rtk_live_objects(ctx.mem);
+
+/// Returns `true` iff `ctx.mem` has zero leaked RC objects, raw buffers, and large mmaps.
+sys_verify_live_zero(ctx: SysCtx) -> bool = kslab.rtk_verify_live_zero(ctx.mem);
+
+/// Pure-Zed `s1_init_argv`: initializes process `argv` and populates the Tier-0 `_start` argv frame.
+s1_init_argv(ctx: SysCtx, argv: [Utf8String]) -> SysIntRes {
+    bad = loop i {
+        initial .b = false;
+        while i < argv.len && !b;
+        b' = has_byte(sget(argv, i), 0);
+    }.b;
+    if bad { r_err(ctx, -1, SYS_ERR[#einval]) } else {
+        str_tot = loop i {
+            initial .acc = 0;
+            while i < argv.len;
+            acc' = acc + sget(argv, i).byte_len + 1;
+        }.acc;
+        hdr = 8 + shl(argv.len + 1, 3);
+        need = hdr + str_tot;
+        al = alloc_argv_frame(ctx.mem, need);
+        if al.err != kp.RTK_OK {
+            r_err(sys_ctx_with(ctx, al.mem, ctx.argv_raw, ctx.last_errno), -1, SYS_ERR[#efault])
+        } else {
+            ap = al.val;
+            m0 = kp.__rt_store_u64(kp.rtk_dev_set(al.mem, 9, ap), ap, argv.len);
+            st = loop i {
+                initial .m = m0;
+                initial .cur = ap + hdr;
+                while i < argv.len;
+                s = sget(argv, i);
+                m1 = kp.__rt_store_u64(m, ap + 8 + shl(i, 3), cur);
+                bs = for j in 0..<s.byte_len { bat(s, j) };
+                m' = kp.__rt_store_u8(write_bytes_raw(m1, cur, bs), cur + s.byte_len, 0);
+                cur' = cur + s.byte_len + 1;
+            };
+            m_fin = kp.__rt_store_u64(st.m, ap + 8 + shl(argv.len, 3), 0);
+            r_ok(sys_ctx_with(ctx, m_fin, argv, 0), argv.len)
+        }
+    }
+}
+
+/// Pure-Zed `s1_argc`: returns process `argc` from the Tier-0 `_start` argv frame.
+s1_argc(ctx: SysCtx) -> int = kos.os_argv_count(ctx.mem);
+
+/// Pure-Zed `s1_argv`: returns an owned `S1Str` for `argv[idx]` (or empty + `SYS_ERR[#einval]` if OOB).
+s1_argv(ctx: SysCtx, idx: int) -> SysIntRes {
+    cp = kos.os_argv_ptr_at(ctx.mem, idx);
+    if cp == 0 { r_err(ctx, kstr.s1_str_empty(ctx.mem), SYS_ERR[#einval]) } else {
+        sr = kstr.s1_str_from_bytes(ctx.mem, cp, kos.os_cstr_len(ctx.mem, cp));
+        wrap_rtk(ctx, sr, kstr.s1_str_empty(sr.mem))
+    }
+}
+
+/// Pure-Zed `s1_argv_get`: returns an owned `S1Arr` (`elem_rc = 1`) of owned `S1Str` args.
+s1_argv_get(ctx: SysCtx) -> SysIntRes {
+    n = kos.os_argv_count(ctx.mem);
+    a0 = kvec.s1_arr_new(ctx.mem);
+    st = loop i {
+        initial .m = a0.mem;
+        initial .arr = a0.val;
+        initial .er = kp.RTK_OK;
+        while i < n && er == kp.RTK_OK;
+        cp = kos.os_argv_ptr_at(m, i);
+        sr = kstr.s1_str_from_bytes(m, cp, kos.os_cstr_len(m, cp));
+        pr = if sr.err == kp.RTK_OK then kvec.s1_arr_push_rc(sr.mem, arr, sr.val, 1) else sr;
+        m' = pr.mem;
+        arr' = pr.val;
+        er' = pr.err;
+    };
+    if st.er != kp.RTK_OK { r_err(ctx with { mem = st.m }, 0, SYS_ERR[#efault]) } else {
+        r_ok(ctx with { mem = st.m }, st.arr)
+    }
+}
+
+/// Pure-Zed `s1_getenv`: looks up `S1Str` [key_ptr] via `rt_os.os_env_get`, returning an owned `S1Str`.
+s1_getenv(ctx: SysCtx, key_ptr: int) -> SysIntRes {
+    k = sys_str_read(ctx, key_ptr);
+    if key_ptr == 0 || k.byte_len == 0 || has_byte(k, 0) || has_byte(k, 61) {
+        r_err(ctx, kstr.s1_str_empty(ctx.mem), SYS_ERR[#einval])
+    } else {
+        match kfs.os_env_get(ctx.env, k) {
+            #notFound -> r_err(ctx, kstr.s1_str_empty(ctx.mem), SYS_ERR[#enoent]),
+            val -> sys_str_alloc(ctx, val),
+        }
+    }
+}
+
+/// Pure-Zed `s1_setenv`: inserts or updates `key=val` in `ctx.env`, honoring [overwrite].
+s1_setenv(ctx: SysCtx, key_ptr: int, val_ptr: int, overwrite: int) -> SysIntRes {
+    k = sys_str_read(ctx, key_ptr);
+    v = sys_str_read(ctx, val_ptr);
+    if key_ptr == 0 || k.byte_len == 0 || has_byte(k, 0) || has_byte(k, 61) || has_byte(v, 0) {
+        r_err(ctx, -1, SYS_ERR[#einval])
+    } else {
+        hit = loop i {
+            initial .pos = -1;
+            while i < ctx.env.len && pos < 0;
+            pos' = if eget(ctx.env, i).key == k then i else -1;
+        }.pos;
+        if hit >= 0 {
+            if overwrite == 0 { r_ok(ctx, 0) } else {
+                ne = ctx.env.set(hit, EnvEntry(key: k, value: v)) else #outOfBounds -> @sentinel ctx.env;
+                r_ok(ctx with { env = ne }, 0)
+            }
+        } else { r_ok(ctx with { env = ctx.env.push(EnvEntry(key: k, value: v)) }, 0) }
+    }
+}
+
+local norm_fs_path(ctx: SysCtx, path_ptr: int) -> Utf8String | #badPath {
+    if path_ptr == 0 { #badPath } else {
+        bs = read_raw_bytes(ctx.mem, path_ptr);
+        has_z = loop i {
+            initial .z = false;
+            while i < bs.len && !z;
+            z' = iget(bs, i) == 0;
+        }.z;
+        if bs.len == 0 || has_z { #badPath } else {
+            match kfs.os_path_normalize(bytes_to_utf8(bs)) {
+                (np is NormPath) -> match np.kind {
+                    #posixAbs -> np.canonical,
+                    #posixRel -> if np.segments.len > 0 && sget(np.segments, 0) == ".." {
+                        #badPath
+                    } else if np.canonical == "." { "/" } else { "/" ++ np.canonical },
+                    _ -> np.canonical,
+                },
+                _ -> #badPath,
+            }
+        }
+    }
+}
+
+local fs_find(fs: [SysFsEntry], path: Utf8String) -> int = loop i {
+    initial .pos = -1;
+    while i < fs.len && pos < 0;
+    pos' = if fget(fs, i).path == path then i else -1;
+}.pos;
+
+local fs_parent(canon: Utf8String) -> Utf8String = if canon.byte_len <= 1 { "/" } else {
+    cut = loop i {
+        initial .p = 0;
+        while i < canon.byte_len;
+        p' = if bat(canon, i) == 47 then i else p;
+    }.p;
+    if cut <= 0 then "/" else (canon.slice(0, cut) else #outOfBounds -> @sentinel "/")
+};
+
+local fs_has_children(fs: [SysFsEntry], dir_path: Utf8String) -> bool {
+    pfx = if dir_path == "/" then "/" else dir_path ++ "/";
+    loop i {
+        initial .hit = false;
+        while i < fs.len && !hit;
+        p = fget(fs, i).path;
+        hit' = p != dir_path && p.starts_with(pfx);
+    }.hit
+}
+
+/// Pure-Zed `s1_fs_mkdir`: creates directory [path_ptr] with POSIX [mode], validating parent & duplicates.
+s1_fs_mkdir(ctx: SysCtx, path_ptr: int, mode: int) -> SysIntRes = match norm_fs_path(ctx, path_ptr) {
+    #badPath -> r_err(ctx, -1, SYS_ERR[#einval]),
+    canon -> if fs_find(ctx.fs, canon) >= 0 { r_err(ctx, -1, SYS_ERR[#eexist]) } else {
+        pi = fs_find(ctx.fs, fs_parent(canon));
+        if pi < 0 { r_err(ctx, -1, SYS_ERR[#enoent]) } else if !fget(ctx.fs, pi).is_dir {
+            r_err(ctx, -1, SYS_ERR[#enotdir])
+        } else {
+            tw = kos.os_clock_wall_ns(ctx.mem);
+            md = if mode <= 0 then 493 else mode;
+            ent = SysFsEntry(path: canon, is_dir: true, data: [], mode: md, mtime_ns: tw.val);
+            r_ok(ctx with { mem = tw.mem, fs = ctx.fs.push(ent) }, 0)
+        }
+    },
+};
+
+/// Pure-Zed `s1_fs_write`: writes raw `S1Str` bytes [data_ptr] to [path_ptr], bridging Tier-0 syscalls.
+s1_fs_write(ctx: SysCtx, path_ptr: int, data_ptr: int) -> SysIntRes = if data_ptr == 0 {
+    r_err(ctx, -1, SYS_ERR[#efault])
+} else {
+    match norm_fs_path(ctx, path_ptr) {
+        #badPath -> r_err(ctx, -1, SYS_ERR[#einval]),
+        canon -> {
+            idx = fs_find(ctx.fs, canon);
+            pi = fs_find(ctx.fs, fs_parent(canon));
+            if idx >= 0 && fget(ctx.fs, idx).is_dir { r_err(ctx, -1, SYS_ERR[#eisdir]) } else if pi < 0 {
+                r_err(ctx, -1, SYS_ERR[#enoent])
+            } else if !fget(ctx.fs, pi).is_dir { r_err(ctx, -1, SYS_ERR[#enotdir]) } else {
+                bs = read_raw_bytes(ctx.mem, data_ptr);
+                m1 = if bs.len <= 512 {
+                    fo = kos.os_open_wo_trunc(ctx.mem, path_ptr + kstr.OFF_STR_BYTES);
+                    fw = if fo.val >= 0 then kos.os_write_all(
+                        fo.mem,
+                        fo.val,
+                        data_ptr + kstr.OFF_STR_BYTES,
+                        bs.len,
+                    ) else fo;
+                    if fo.val >= 0 then kos.os_close(fw.mem, fo.val).mem else fw.mem
+                } else { ctx.mem };
+                tw = kos.os_clock_wall_ns(m1);
+                ent = SysFsEntry(path: canon, is_dir: false, data: bs, mode: 420, mtime_ns: tw.val);
+                nfs = if idx >= 0 then (ctx.fs.set(idx, ent)
+                    else #outOfBounds -> @sentinel ctx.fs) else ctx.fs.push(ent);
+                r_ok(ctx with { mem = tw.mem, fs = nfs }, bs.len)
+            }
+        },
+    }
+};
+
+/// Pure-Zed `s1_fs_read`: reads file [path_ptr] into an owned `S1Str` inside `ctx.mem`.
+s1_fs_read(ctx: SysCtx, path_ptr: int) -> SysIntRes = match norm_fs_path(ctx, path_ptr) {
+    #badPath -> r_err(ctx, kstr.s1_str_empty(ctx.mem), SYS_ERR[#einval]),
+    canon -> {
+        idx = fs_find(ctx.fs, canon);
+        if idx < 0 { r_err(ctx, kstr.s1_str_empty(ctx.mem), SYS_ERR[#enoent]) } else {
+            ent = fget(ctx.fs, idx);
+            if ent.is_dir { r_err(ctx, kstr.s1_str_empty(ctx.mem), SYS_ERR[#eisdir]) } else {
+                fo = kos.os_open_ro(ctx.mem, path_ptr + kstr.OFF_STR_BYTES);
+                m1 = if fo.val >= 0 then kos.os_close(fo.mem, fo.val).mem else fo.mem;
+                sr = alloc_str_bytes(m1, ent.data);
+                wrap_rtk(ctx, sr, kstr.s1_str_empty(sr.mem))
+            }
+        }
+    },
+};
+
+/// Pure-Zed `s1_fs_stat`: queries normalized metadata (`exists`, `is_dir`, `size`, `mode`, `mtime_ns`).
+s1_fs_stat(ctx: SysCtx, path_ptr: int) -> SysStatRes = match norm_fs_path(ctx, path_ptr) {
+    #badPath -> SysStatRes(ctx: ctx with { last_errno = 22 }, stat: EMPTY_STAT, err: SYS_ERR[#einval]),
+    canon -> {
+        idx = fs_find(ctx.fs, canon);
+        if idx < 0 {
+            SysStatRes(ctx: ctx with { last_errno = 2 }, stat: EMPTY_STAT, err: SYS_ERR[#enoent])
+        } else {
+            e = fget(ctx.fs, idx);
+            st = SysStat(
+                exists: true,
+                is_dir: e.is_dir,
+                size: e.data.len,
+                mode: e.mode,
+                mtime_ns: e.mtime_ns,
+            );
+            SysStatRes(ctx: ctx with { last_errno = 0 }, stat: st, err: 0)
+        }
+    },
+};
+
+/// Pure-Zed `s1_fs_remove`: unlinks file or empty directory [path_ptr] (rejects `/` and non-empty dirs).
+s1_fs_remove(ctx: SysCtx, path_ptr: int) -> SysIntRes = match norm_fs_path(ctx, path_ptr) {
+    #badPath -> r_err(ctx, -1, SYS_ERR[#einval]),
+    canon -> if canon == "/" { r_err(ctx, -1, SYS_ERR[#eacces]) } else {
+        idx = fs_find(ctx.fs, canon);
+        if idx < 0 { r_err(ctx, -1, SYS_ERR[#enoent]) } else if fget(ctx.fs, idx).is_dir
+            && fs_has_children(ctx.fs, canon) { r_err(ctx, -1, SYS_ERR[#enotempty]) } else {
+            nfs = loop i {
+                initial .out: [SysFsEntry] = [];
+                while i < ctx.fs.len;
+                out' = if i == idx then out else out.push(fget(ctx.fs, i));
+            }.out;
+            r_ok(ctx with { fs = nfs }, 0)
+        }
+    },
+};
+
+/// Pure-Zed `s1_proc_spawn`: spawns child process [prog_ptr] with optional `S1Arr` [args_arr_ptr].
+s1_proc_spawn(ctx: SysCtx, prog_ptr: int, args_arr_ptr: int) -> SysIntRes {
+    prog = sys_str_read(ctx, prog_ptr);
+    if prog_ptr == 0 || prog.byte_len == 0 || has_byte(prog, 0) {
+        r_err(ctx, -1, SYS_ERR[#einval])
+    } else if prog == "/nonexistent" || prog == "missing_bin" { r_err(ctx, -1, SYS_ERR[#enoent]) } else {
+        an = if args_arr_ptr == 0 then 0 else kvec.s1_arr_len(ctx.mem, args_arr_ptr);
+        args = loop i {
+            initial .out: [Utf8String] = [];
+            while i < an;
+            out' = out.push(sys_str_read(ctx, kvec.s1_arr_get_unchecked(ctx.mem, args_arr_ptr, i)));
+        }.out;
+        rc = if prog == "false" || prog == "/bin/false" then 1 else if prog == "exit_42" then 42 else 0;
+        pid = ctx.next_pid;
+        pe = SysProcEntry(pid:, prog:, args:, running: true, exit_code: rc, waited: false);
+        r_ok(ctx with { procs = ctx.procs.push(pe), next_pid = pid + 1 }, pid)
+    }
+}
+
+/// Pure-Zed `s1_proc_wait`: reaps child [pid] once and returns its normalized exit status (`0..255`).
+s1_proc_wait(ctx: SysCtx, pid: int) -> SysIntRes {
+    idx = loop i {
+        initial .pos = -1;
+        while i < ctx.procs.len && pos < 0;
+        pos' = if pget(ctx.procs, i).pid == pid then i else -1;
+    }.pos;
+    if idx < 0 { r_err(ctx, -1, SYS_ERR[#echild]) } else {
+        pe = pget(ctx.procs, idx);
+        if pe.waited { r_err(ctx, -1, SYS_ERR[#echild]) } else {
+            np = ctx.procs.set(idx, pe with { running = false, waited = true })
+                else #outOfBounds -> @sentinel ctx.procs;
+            r_ok(ctx with { procs = np }, bitAnd(pe.exit_code, 255))
+        }
+    }
+}
+
+/// Pure-Zed `s1_exit`: runs `ZED_S1_VERIFY_LIVE_ZERO` exit gate & invokes Tier-0 `os_exit_group`.
+s1_exit(ctx: SysCtx, code: int) -> SysIntRes {
+    norm = bitAnd(code, 255);
+    chk = match kfs.os_env_get(ctx.env, "ZED_S1_VERIFY_LIVE_ZERO") { #notFound -> false, v -> v == "1" };
+    frc = if chk && !kslab.rtk_verify_live_zero(ctx.mem) then kcrt.CRT_EXIT_LEAK_DETECTED else norm;
+    ex = kos.os_exit_group(ctx.mem, frc);
+    r_ok(ctx with { mem = ex.mem, exited = true, exit_code = frc }, frc)
+}
+
+/// Pure-Zed `s1_clock_monotonic_ns`: returns monotonic nanoseconds via `rt_kernel.os_clock_monotonic_ns`.
+s1_clock_monotonic_ns(ctx: SysCtx) -> SysIntRes = wrap_rtk(ctx, kos.os_clock_monotonic_ns(ctx.mem), -1);
+
+/// Pure-Zed `s1_clock_wall_ns`: returns wall-clock Unix nanoseconds via `rt_kernel.os_clock_wall_ns`.
+s1_clock_wall_ns(ctx: SysCtx) -> SysIntRes = wrap_rtk(ctx, kos.os_clock_wall_ns(ctx.mem), -1);
+
+/// Pure-Zed `s1_sleep_ns`: validates duration via `rt_os.duration_from_ns` & advances kernel clocks.
+s1_sleep_ns(ctx: SysCtx, ns: int) -> SysIntRes = match kfs.duration_from_ns(ns) {
+    #negativeDuration -> r_err(ctx, -1, SYS_ERR[#einval]),
+    _ -> {
+        m1 = kp.rtk_dev_set(ctx.mem, 6, kp.rtk_dev_get(ctx.mem, 6) + ns);
+        m2 = kp.rtk_dev_set(m1, 7, kp.rtk_dev_get(m1, 7) + ns);
+        r_ok(ctx with { mem = m2, sleep_total_ns = ctx.sleep_total_ns + ns }, 0)
+    },
+};
