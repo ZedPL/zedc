@@ -8,11 +8,19 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 COMPILER="${ZEDC_BIN:-}"
 WASMTIME_BIN="${WASMTIME_BIN:-$(command -v wasmtime 2>/dev/null || true)}"
 WASM_VALIDATE_BIN="${WASM_VALIDATE_BIN:-$(command -v wasm-validate 2>/dev/null || true)}"
 TEST_ZED="$REPO_ROOT/zed/tests/cross_target_parity/wasm_wasi_e2e_parity_rtg_tests.zed"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-}"
+RT_SHIM_OBJ="${RT_SHIM_O:-}"
 RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+EXPLICIT_ZERO_C_SHIM=0
+MODE_LEGACY_C_SHIM=0
+USE_PURE_RT=1
 
 die() {
   echo "ERROR: $*" >&2
@@ -24,10 +32,16 @@ usage() {
 Usage: scripts/run_wasm_wasi_parity.sh --compiler <PATH> [OPTIONS]
 
 Options:
-  --compiler <PATH>       Pure-Zed compiler binary (required unless ZEDC_BIN is set)
-  --wasmtime <PATH>       Path to wasmtime binary
-  --wasm-validate <PATH>  Path to wasm-validate binary
-  -h, --help              Show this help message
+  --compiler <PATH>        Pure-Zed compiler binary (required unless ZEDC_BIN is set)
+  --wasmtime <PATH>        Path to wasmtime binary
+  --wasm-validate <PATH>   Path to wasm-validate binary
+  --pure-rt-archive <PATH> Prebuilt pure-Zed libzed_rt_pure.a (default: auto-probed or staged)
+  --pure-start-obj <PATH>  Prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or staged)
+  --ld <PATH>              Pure static ELF linker (default: ld.lld or ld)
+  --zero-c-shim            DEFAULT: link against pure-Zed libzed_rt_pure.a + zed_start.o (0 C shims)
+  --legacy-c-shim          Explicitly opt in to legacy rt_shim.c linking while present on disk
+  --rt-shim <PATH>         Optional explicit legacy rt_shim.o object path
+  -h, --help               Show this help message
 USAGE
 }
 
@@ -48,6 +62,35 @@ while [ $# -gt 0 ]; do
       WASM_VALIDATE_BIN="$2"
       shift 2
       ;;
+    --pure-rt-archive)
+      [ $# -ge 2 ] || die "--pure-rt-archive requires a path"
+      PURE_RT_ARCHIVE="$2"
+      shift 2
+      ;;
+    --pure-start-obj)
+      [ $# -ge 2 ] || die "--pure-start-obj requires a path"
+      PURE_START_OBJ="$2"
+      shift 2
+      ;;
+    --ld)
+      [ $# -ge 2 ] || die "--ld requires a path"
+      LD_BIN="$2"
+      shift 2
+      ;;
+    --zero-c-shim)
+      EXPLICIT_ZERO_C_SHIM=1
+      shift
+      ;;
+    --legacy-c-shim)
+      MODE_LEGACY_C_SHIM=1
+      shift
+      ;;
+    --rt-shim)
+      [ $# -ge 2 ] || die "--rt-shim requires a path"
+      RT_SHIM_OBJ="$2"
+      MODE_LEGACY_C_SHIM=1
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -55,6 +98,16 @@ while [ $# -gt 0 ]; do
     *) die "unknown option: $1" ;;
   esac
 done
+
+if [ -n "$RT_SHIM_OBJ" ]; then
+  MODE_LEGACY_C_SHIM=1
+fi
+if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ] && [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  die "--zero-c-shim forbids --legacy-c-shim / --rt-shim"
+fi
+if [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  USE_PURE_RT=0
+fi
 
 [ -n "$COMPILER" ] || die "compiler required: pass --compiler <path> or set ZEDC_BIN=<path>"
 [ -x "$COMPILER" ] || die "compiler not found or not executable: $COMPILER"
@@ -71,10 +124,24 @@ fi
 [ -n "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found on PATH: install wabt (wasm-validate) or pass --wasm-validate <path> / set WASM_VALIDATE_BIN=<path>"
 [ -x "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found or not executable: $WASM_VALIDATE_BIN"
 [ -f "$TEST_ZED" ] || die "parity suite not found: $TEST_ZED"
-[ -f "$RT_SHIM_C" ] || die "runtime shim not found: $RT_SHIM_C"
+if [ "$USE_PURE_RT" -eq 0 ] && [ -z "$RT_SHIM_OBJ" ]; then
+  [ -f "$RT_SHIM_C" ] || die "legacy --legacy-c-shim requested, but runtime shim not found: $RT_SHIM_C (omit --legacy-c-shim to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
+fi
 
 COMPILER_VERSION="$("$COMPILER" version 2>/dev/null | head -n 1 || "$COMPILER" --version 2>/dev/null | head -n 1 || echo "unknown")"
 echo "Compiler: $COMPILER ($COMPILER_VERSION)"
+
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  if [ -z "$LD_BIN" ]; then
+    for cand in ld.lld ld; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        LD_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+fi
 
 CC_BIN=""
 for cand in gcc clang cc; do
@@ -93,12 +160,45 @@ trap cleanup EXIT
 
 cd "$REPO_ROOT"
 
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    sib_rt="$(cd "$(dirname "$COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+      PURE_START_OBJ="${sib_rt}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "$TMP_DIR/pure_rt_stage" \
+      --compiler "$COMPILER"
+    PURE_RT_ARCHIVE="$TMP_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="$TMP_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+fi
+
 echo "[1/5] Compiling WASM32-WASI parity suite to native x86-64..."
 "$COMPILER" emit-obj "$TEST_ZED" "$TMP_DIR/parity.o"
 
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$TMP_DIR/rt_shim.o"
-
-cat > "$TMP_DIR/main_shim.c" <<'EOF'
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    "$PURE_START_OBJ" "$TMP_DIR/parity.o" \
+    --start-group "$PURE_RT_ARCHIVE" --end-group \
+    -o "$TMP_DIR/parity_test_bin"
+  chmod 0755 "$TMP_DIR/parity_test_bin"
+else
+  if [ -z "$RT_SHIM_OBJ" ]; then
+    "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$TMP_DIR/rt_shim.o"
+    RT_SHIM_OBJ="$TMP_DIR/rt_shim.o"
+  fi
+  cat > "$TMP_DIR/main_shim.c" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -107,9 +207,10 @@ int main(int argc, char **argv) {
     return (int)zed_main(0);
 }
 EOF
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$TMP_DIR/main_shim.c" -o "$TMP_DIR/main_shim.o"
-"$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/main_shim.o" "$TMP_DIR/rt_shim.o" "$TMP_DIR/parity.o" \
-  -o "$TMP_DIR/parity_test_bin"
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$TMP_DIR/main_shim.c" -o "$TMP_DIR/main_shim.o"
+  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/main_shim.o" "$RT_SHIM_OBJ" "$TMP_DIR/parity.o" \
+    -o "$TMP_DIR/parity_test_bin"
+fi
 
 echo "[2/5] Running native parity suite (non-strict + strict 0-leak)..."
 "$TMP_DIR/parity_test_bin"
@@ -184,8 +285,14 @@ int main(int argc, char **argv) {
 }
 EOF
 "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$TMP_DIR/extract.c" -o "$TMP_DIR/extract.o"
-"$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/extract.o" "$TMP_DIR/rt_shim.o" "$TMP_DIR/parity.o" \
-  -o "$TMP_DIR/extract_bin"
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/extract.o" "$TMP_DIR/parity.o" \
+    -Wl,--start-group "$PURE_RT_ARCHIVE" -Wl,--end-group \
+    -o "$TMP_DIR/extract_bin"
+else
+  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/extract.o" "$RT_SHIM_OBJ" "$TMP_DIR/parity.o" \
+    -o "$TMP_DIR/extract_bin"
+fi
 
 echo "[3/5] Extracting emitted WASM32-WASI binaries & native x86-64 oracles..."
 "$TMP_DIR/extract_bin" "$TMP_DIR"

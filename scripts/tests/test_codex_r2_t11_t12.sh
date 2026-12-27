@@ -90,10 +90,28 @@ make_sandbox_repo() {
   printf 'main() -> int = 3;\n' > "$dst/zed/selfhost/zedc_full/zedi_main.zed"
   printf 'main() -> int = 4;\n' > "$dst/zed/selfhost/zedc_full/zedsh_main.zed"
   printf 'main() -> int = 0;\n' > "$dst/zed/selfhost/stage1_driver/main.zed"
-  printf 'void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n' \
-    > "$dst/zed/selfhost/stage1_driver/rt_shim.c"
-  printf 'int mcp_tty_stub(void) { return 0; }\n' \
-    > "$dst/zed/selfhost/zedc_full/mcp_tty_bridge.c"
+  mkdir -p "$dst/dist/mock_pure_rt"
+  cat > "$dst/dist/mock_pure_rt/zed_start.c" <<'CEOF'
+#include <stdint.h>
+extern int64_t zed_main(int64_t m);
+void _start(void) {
+  int64_t rc = zed_main(0);
+  long code = (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (long)rc : 123);
+  __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");
+  __builtin_unreachable();
+}
+CEOF
+  cat > "$dst/dist/mock_pure_rt/rt_stub.c" <<'CEOF'
+long g_s1_live_objects = 0;
+void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }
+long s1_verify_live_zero(void) { return 0; }
+long s1_int_return_main(long v) { return v; }
+CEOF
+  cc -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables \
+    -c "$dst/dist/mock_pure_rt/zed_start.c" -o "$dst/dist/mock_pure_rt/zed_start.o"
+  cc -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables \
+    -c "$dst/dist/mock_pure_rt/rt_stub.c" -o "$dst/dist/mock_pure_rt/rt_stub.o"
+  ar rcs "$dst/dist/mock_pure_rt/libzed_rt_pure.a" "$dst/dist/mock_pure_rt/rt_stub.o"
 }
 
 write_good_seed() {
@@ -113,11 +131,9 @@ if [ "\${1:-}" = "emit-obj" ]; then
   c_tmp="\$(mktemp --suffix=.c)"
   cat > "\$c_tmp" <<'CEOF'
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
 int64_t zed_main(int64_t m) { (void)m; return 0; }
 CEOF
-  cc -c "\$c_tmp" -o "\$out"
+  cc -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "\$c_tmp" -o "\$out"
   rm -f "\$c_tmp"
   exit 0
 fi
@@ -380,6 +396,9 @@ if [ -n "$OFFLINE_BOOT" ] && [ ! -e "$NET_MARKER" ] \
   && PATH="$MOCK_BIN_OFFLINE:$PATH" bash "$SB_ID/scripts/build_pure_zed_release.sh" build-native \
     --target "$HOST_TGT" --tag v0.9.1 \
     --bootstrap-tag v0.9.1 --bootstrap-sha256 "$SHA_A" \
+    --skip-plugins \
+    --pure-rt-archive "$SB_ID/dist/mock_pure_rt/libzed_rt_pure.a" \
+    --pure-start-obj "$SB_ID/dist/mock_pure_rt/zed_start.o" \
     --stage-dir "$OFFLINE_STAGE" --out-dir "$OFFLINE_OUT" \
     >"$TMP_ROOT/offline_build.out" 2>"$TMP_ROOT/offline_build.err"; then
   SEED_STAGE_JSON="$OFFLINE_STAGE/share/zed/bootstrap_seed.json"
@@ -465,6 +484,9 @@ UNPIN_STAGE="$TMP_ROOT/unpin_stage/zedpl-v0.9.1-${HOST_TGT}"
 UNPIN_OUT="$TMP_ROOT/unpin_out"
 if ZED_BOOTSTRAP_BIN="$GOOD_A" bash "$SB_ID/scripts/build_pure_zed_release.sh" build-native \
   --target "$HOST_TGT" --tag v0.9.1 --bootstrap-tag v9.9.9-unpinned \
+  --skip-plugins \
+  --pure-rt-archive "$SB_ID/dist/mock_pure_rt/libzed_rt_pure.a" \
+  --pure-start-obj "$SB_ID/dist/mock_pure_rt/zed_start.o" \
   --stage-dir "$UNPIN_STAGE" --out-dir "$UNPIN_OUT" >/dev/null 2>"$TMP_ROOT/unpin.err" \
   && python3 - "$UNPIN_STAGE/share/zed/bootstrap_seed.json" "$SHA_A" <<'PY'
 import json, sys
@@ -482,7 +504,14 @@ fi
 
 # ---------------------------------------------------------------------------
 # 8. T11: Failed Growth OOM Injection (--wrap=calloc / --wrap=realloc)
+#    (Runs while legacy rt_shim.c still exists; cleanly skipped post-delete.)
 # ---------------------------------------------------------------------------
+if [ ! -f "$RT_SHIM_C" ]; then
+  pass "T11/T12: legacy rt_shim.c physically deleted (0 LOC; window OOM/overflow covered by pure-Zed RTG suites)"
+  echo "=== CODEX R2/T11/T12 Test Summary: PASS=$PASS_CNT FAIL=$FAIL_CNT ==="
+  [ "$FAIL_CNT" -eq 0 ]
+  exit $?
+fi
 CC_CLANG="$(command -v clang || command -v cc)"
 cat > "$TMP_ROOT/t11_oom.c" <<'EOF'
 #include <stdint.h>

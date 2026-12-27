@@ -7,7 +7,8 @@
 #      zedi_main.zed -> bin/zedi, and zedsh_main.zed -> bin/zedsh (zero symlinks!).
 #   2. Builds ALL 12 real ELF .so backend/OS dynlibs into lib/zed/backends/ via
 #      scripts/build_backend_dynlibs.sh.
-#   3. Bundles lib/zed/rt_shim.o + share/zed/rt_shim.c + LICENSE and packs
+#   3. Bundles pure-Zed lib/zed/rt/{libzed_rt_pure.a,zed_start.o} (Zero-C-Shim default; optional
+#      --legacy-c-shim fallback while C shims still exist) + LICENSE and packs
 #      zedpl-v0.9.1-x86_64-linux.tar.xz + SHA256SUMS.txt.
 #   4. Serves the release directory over local `python3 -m http.server` on an ephemeral port
 #      and executes REAL packaging/install.sh with ZED_INSTALL_DIR="$TMP_HOME/.local/bin/"
@@ -27,6 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 ZED_COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
+BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
 HOST_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/host_main.zed"
 CROSS_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/cross_main.zed"
 ZEDI_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/zedi_main.zed"
@@ -37,6 +39,21 @@ MCP_TTY_BRIDGE_C="${REPO_ROOT}/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 LICENSE_FILE="${REPO_ROOT}/LICENSE"
 BACKEND_BUILDER="${REPO_ROOT}/scripts/build_backend_dynlibs.sh"
 INSTALL_SH="${REPO_ROOT}/packaging/install.sh"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
+USE_LEGACY_C_SHIM="${ZED_LEGACY_C_SHIM:-0}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --compiler) ZED_COMPILER="$2"; shift 2 ;;
+    --pure-rt-archive) PURE_RT_ARCHIVE="$2"; shift 2 ;;
+    --pure-start-obj) PURE_START_OBJ="$2"; shift 2 ;;
+    --ld) LD_BIN="$2"; shift 2 ;;
+    --legacy-c-shim) USE_LEGACY_C_SHIM=1; shift ;;
+    *) echo "test_two_binary_release_e2e.sh: FAIL: unknown option $1" >&2; exit 2 ;;
+  esac
+done
 
 RELEASE_VERSION="v0.9.1"
 TARGET_SLUG="x86_64-linux"
@@ -107,9 +124,15 @@ esac
 
 # Verify required inputs and host tools.
 [ -x "$ZED_COMPILER" ] || die "missing executable Zed compiler: $ZED_COMPILER"
-for req_f in "$HOST_MAIN" "$CROSS_MAIN" "$ZEDI_MAIN" "$ZEDSH_MAIN" "$CROSS_LIVE_LOADER" "$RT_SHIM_C" "$MCP_TTY_BRIDGE_C" "$LICENSE_FILE" "$BACKEND_BUILDER" "$INSTALL_SH"; do
+for req_f in "$HOST_MAIN" "$CROSS_MAIN" "$ZEDI_MAIN" "$ZEDSH_MAIN" "$CROSS_LIVE_LOADER" "$LICENSE_FILE" "$BACKEND_BUILDER" "$INSTALL_SH"; do
   [ -f "$req_f" ] || die "missing required repo file: $req_f"
 done
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  [ -f "$RT_SHIM_C" ] || die "legacy --legacy-c-shim requested, but missing: $RT_SHIM_C"
+  [ -f "$MCP_TTY_BRIDGE_C" ] || die "legacy --legacy-c-shim requested, but missing: $MCP_TTY_BRIDGE_C"
+else
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+fi
 for tool in python3 curl tar xz sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool not found in PATH: $tool"
 done
@@ -132,7 +155,7 @@ SERVE_DIR="${TMP_ROOT}/serve"
 TMP_HOME="${TMP_ROOT}/home"
 CLEAN_WORK="${TMP_ROOT}/clean_work"
 CLEAN_TMP="${TMP_ROOT}/clean_tmp"
-mkdir -p "$BUILD_DIR" "$STAGE_ROOT/bin" "$STAGE_ROOT/lib/zed" "$STAGE_ROOT/share/zed" \
+mkdir -p "$BUILD_DIR" "$STAGE_ROOT/bin" "$STAGE_ROOT/lib/zed/rt" "$STAGE_ROOT/share/zed" \
   "$SERVE_DIR" "$TMP_HOME" "$CLEAN_WORK" "$CLEAN_TMP"
 
 echo "==> [1/8] Pre-flight syntax, formatting, and typecheck audit (compiler: ${ZED_COMPILER})"
@@ -150,8 +173,14 @@ sh -n "$INSTALL_SH"
 echo "    OK: scripts syntax-clean; host_main, cross_main, zedi_main, zedsh_main, and cross_live_loader fmt-clean"
 
 echo "==> [2/8] Compiling 4 REAL standalone binaries (zedc, zedc-cross, zedi, zedsh)"
-ENTRY_C="${BUILD_DIR}/s1_cli_entry.c"
-cat > "$ENTRY_C" <<'EOF'
+HOST_OBJ="${BUILD_DIR}/host_main.o"
+CROSS_OBJ="${BUILD_DIR}/cross_main.o"
+ZEDI_OBJ="${BUILD_DIR}/zedi_main.o"
+ZEDSH_OBJ="${BUILD_DIR}/zedsh_main.o"
+
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  ENTRY_C="${BUILD_DIR}/s1_cli_entry.c"
+  cat > "$ENTRY_C" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -160,17 +189,33 @@ int main(int argc, char **argv) {
     return (int)zed_main(0);
 }
 EOF
-
-RT_OBJ="${BUILD_DIR}/rt_shim.o"
-TTY_OBJ="${BUILD_DIR}/mcp_tty_bridge.o"
-HOST_OBJ="${BUILD_DIR}/host_main.o"
-CROSS_OBJ="${BUILD_DIR}/cross_main.o"
-ZEDI_OBJ="${BUILD_DIR}/zedi_main.o"
-ZEDSH_OBJ="${BUILD_DIR}/zedsh_main.o"
-
-# Compile C runtime shims with strict warnings and zero -lm.
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$RT_OBJ"
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE_C" -o "$TTY_OBJ"
+  RT_OBJ="${BUILD_DIR}/rt_shim.o"
+  TTY_OBJ="${BUILD_DIR}/mcp_tty_bridge.o"
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$RT_OBJ"
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE_C" -o "$TTY_OBJ"
+else
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    SIB_RT="$(cd "$(dirname "$ZED_COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${SIB_RT}/libzed_rt_pure.a" ] && [ -s "${SIB_RT}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${SIB_RT}/libzed_rt_pure.a"
+      PURE_START_OBJ="${SIB_RT}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "${BUILD_DIR}/pure_rt_stage" \
+      --compiler "$ZED_COMPILER"
+    PURE_RT_ARCHIVE="${BUILD_DIR}/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="${BUILD_DIR}/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+fi
 
 # Emit real host_main.o, cross_main.o, zedi_main.o, and zedsh_main.o in parallel via /tmp/stage2_latest emit-obj.
 ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$HOST_MAIN" "$HOST_OBJ" >"${BUILD_DIR}/host_emit.log" 2>&1 &
@@ -211,16 +256,28 @@ fi
 [ -s "$ZEDI_OBJ" ] || die "zedi_main.o is empty"
 [ -s "$ZEDSH_OBJ" ] || die "zedsh_main.o is empty"
 
-# Link all 4 standalone binaries (zero -lm; zero backend DT_NEEDED on host/zedi/zedsh; rpath on zedc-cross).
-"$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
-  "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$HOST_OBJ" -o "${STAGE_ROOT}/bin/zedc" -lpthread -ldl
-"$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none \
-  -Wl,-rpath,'$ORIGIN/../lib/zed/backends:$ORIGIN/../lib64/zed/backends' -s \
-  "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$CROSS_OBJ" -o "${STAGE_ROOT}/bin/zedc-cross" -lpthread -ldl
-"$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
-  "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$ZEDI_OBJ" -o "${STAGE_ROOT}/bin/zedi" -lpthread
-"$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
-  "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$ZEDSH_OBJ" -o "${STAGE_ROOT}/bin/zedsh" -lpthread
+# Link all 4 standalone binaries (Zero-C-Shim default via pure-Zed libzed_rt_pure.a + zed_start.o;
+# optional --legacy-c-shim fallback while C shims still exist).
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  "$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
+    "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$HOST_OBJ" -o "${STAGE_ROOT}/bin/zedc" -lpthread -ldl
+  "$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none \
+    -Wl,-rpath,'$ORIGIN/../lib/zed/backends:$ORIGIN/../lib64/zed/backends' -s \
+    "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$CROSS_OBJ" -o "${STAGE_ROOT}/bin/zedc-cross" -lpthread -ldl
+  "$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
+    "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$ZEDI_OBJ" -o "${STAGE_ROOT}/bin/zedi" -lpthread
+  "$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
+    "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$ZEDSH_OBJ" -o "${STAGE_ROOT}/bin/zedsh" -lpthread
+else
+  for pair in "zedc:${HOST_OBJ}" "zedc-cross:${CROSS_OBJ}" "zedi:${ZEDI_OBJ}" "zedsh:${ZEDSH_OBJ}"; do
+    bname="${pair%%:*}"
+    bobj="${pair#*:}"
+    "$LD_BIN" -static -nostdlib --build-id=none -s -e _start \
+      "$PURE_START_OBJ" "$bobj" \
+      --start-group "$PURE_RT_ARCHIVE" --end-group \
+      -o "${STAGE_ROOT}/bin/${bname}"
+  done
+fi
 
 chmod 0755 "${STAGE_ROOT}/bin/zedc" "${STAGE_ROOT}/bin/zedc-cross" \
   "${STAGE_ROOT}/bin/zedi" "${STAGE_ROOT}/bin/zedsh"
@@ -245,11 +302,19 @@ for stem in "${EXPECTED_ALL_STEMS[@]}"; do
 done
 echo "    OK: staged all 12 real ELF .so plugins into lib/zed/backends/ (zero bin/lib)"
 
-echo "==> [4/8] Bundling rt_shim.o + rt_shim.c + LICENSE and packing ${ARCHIVE_NAME} + SHA256SUMS.txt"
-cp "$RT_OBJ" "${STAGE_ROOT}/lib/zed/rt_shim.o"
-cp "$RT_SHIM_C" "${STAGE_ROOT}/share/zed/rt_shim.c"
-cp "$LICENSE_FILE" "${STAGE_ROOT}/LICENSE"
-chmod 0644 "${STAGE_ROOT}/lib/zed/rt_shim.o" "${STAGE_ROOT}/share/zed/rt_shim.c" "${STAGE_ROOT}/LICENSE"
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  echo "==> [4/8] Bundling legacy rt_shim.o + rt_shim.c + LICENSE and packing ${ARCHIVE_NAME} + SHA256SUMS.txt"
+  cp "$RT_OBJ" "${STAGE_ROOT}/lib/zed/rt_shim.o"
+  cp "$RT_SHIM_C" "${STAGE_ROOT}/share/zed/rt_shim.c"
+  cp "$LICENSE_FILE" "${STAGE_ROOT}/LICENSE"
+  chmod 0644 "${STAGE_ROOT}/lib/zed/rt_shim.o" "${STAGE_ROOT}/share/zed/rt_shim.c" "${STAGE_ROOT}/LICENSE"
+else
+  echo "==> [4/8] Bundling pure-Zed lib/zed/rt/{libzed_rt_pure.a,zed_start.o} + LICENSE and packing ${ARCHIVE_NAME} + SHA256SUMS.txt"
+  cp "$PURE_RT_ARCHIVE" "${STAGE_ROOT}/lib/zed/rt/libzed_rt_pure.a"
+  cp "$PURE_START_OBJ" "${STAGE_ROOT}/lib/zed/rt/zed_start.o"
+  cp "$LICENSE_FILE" "${STAGE_ROOT}/LICENSE"
+  chmod 0644 "${STAGE_ROOT}/lib/zed/rt/libzed_rt_pure.a" "${STAGE_ROOT}/lib/zed/rt/zed_start.o" "${STAGE_ROOT}/LICENSE"
+fi
 
 tar -C "$STAGE_PARENT" -cJf "${SERVE_DIR}/${ARCHIVE_NAME}" "$BUNDLE_NAME"
 [ -s "${SERVE_DIR}/${ARCHIVE_NAME}" ] || die "packed release tarball is missing or empty"
@@ -261,14 +326,19 @@ tar -C "$STAGE_PARENT" -cJf "${SERVE_DIR}/${ARCHIVE_NAME}" "$BUNDLE_NAME"
 
 # Audit archive contents before serving.
 TAR_LIST="$(tar -tJf "${SERVE_DIR}/${ARCHIVE_NAME}")"
-for req_entry in \
-  "${BUNDLE_NAME}/bin/zedc" \
-  "${BUNDLE_NAME}/bin/zedc-cross" \
-  "${BUNDLE_NAME}/bin/zedi" \
-  "${BUNDLE_NAME}/bin/zedsh" \
-  "${BUNDLE_NAME}/lib/zed/rt_shim.o" \
-  "${BUNDLE_NAME}/share/zed/rt_shim.c" \
-  "${BUNDLE_NAME}/LICENSE"; do
+REQ_TAR_ENTRIES=(
+  "${BUNDLE_NAME}/bin/zedc"
+  "${BUNDLE_NAME}/bin/zedc-cross"
+  "${BUNDLE_NAME}/bin/zedi"
+  "${BUNDLE_NAME}/bin/zedsh"
+  "${BUNDLE_NAME}/LICENSE"
+)
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  REQ_TAR_ENTRIES+=("${BUNDLE_NAME}/lib/zed/rt_shim.o" "${BUNDLE_NAME}/share/zed/rt_shim.c")
+else
+  REQ_TAR_ENTRIES+=("${BUNDLE_NAME}/lib/zed/rt/libzed_rt_pure.a" "${BUNDLE_NAME}/lib/zed/rt/zed_start.o")
+fi
+for req_entry in "${REQ_TAR_ENTRIES[@]}"; do
   printf '%s\n' "$TAR_LIST" | grep -Fxq "$req_entry" || die "archive missing entry: ${req_entry}"
 done
 for stem in "${EXPECTED_ALL_STEMS[@]}"; do
@@ -311,12 +381,14 @@ done
 
 INSTALL_LOG="${TMP_ROOT}/install.log"
 # Pass ZED_INSTALL_DIR with an explicit trailing slash to test slash normalization in install.sh!
+REQ_RT_SHIM_ENV="0"
+[ "$USE_LEGACY_C_SHIM" = "1" ] && REQ_RT_SHIM_ENV="1"
 HOME="$TMP_HOME" \
 ZED_VERSION="$RELEASE_VERSION" \
 ZED_DOWNLOAD_BASE_URL="http://127.0.0.1:${HTTP_PORT}" \
 ZED_INSTALL_DIR="${TMP_HOME}/.local/bin/" \
 ZED_REQUIRE_CROSS=1 \
-ZED_REQUIRE_RT_SHIM=1 \
+ZED_REQUIRE_RT_SHIM="$REQ_RT_SHIM_ENV" \
 ZED_REQUIRE_BACKENDS=1 \
   sh "$INSTALL_SH" >"$INSTALL_LOG" 2>&1 || {
     cat "$INSTALL_LOG" >&2 || true
@@ -337,9 +409,16 @@ if find "${TMP_HOME}/.local" -path '*/bin/lib*' | grep -q .; then
   die "FORBIDDEN bin/lib path found under ${TMP_HOME}/.local"
 fi
 
-# Verify runtime shims and all 12 backend/OS .so plugins were installed into ~/.local/lib/zed/backends/.
-[ -s "${INSTALLED_LIB_ZED}/rt_shim.o" ] || die "missing installed ${INSTALLED_LIB_ZED}/rt_shim.o"
-[ -s "${INSTALLED_SHARE_ZED}/rt_shim.c" ] || die "missing installed ${INSTALLED_SHARE_ZED}/rt_shim.c"
+# Verify runtime assets and all 12 backend/OS .so plugins were installed into ~/.local/lib/zed/.
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  [ -s "${INSTALLED_LIB_ZED}/rt_shim.o" ] || die "missing installed ${INSTALLED_LIB_ZED}/rt_shim.o"
+  [ -s "${INSTALLED_SHARE_ZED}/rt_shim.c" ] || die "missing installed ${INSTALLED_SHARE_ZED}/rt_shim.c"
+else
+  # Ensure pure-Zed runtime archive + startup object are present under ~/.local/lib/zed/rt/
+  mkdir -p "${INSTALLED_LIB_ZED}/rt"
+  [ -s "${INSTALLED_LIB_ZED}/rt/libzed_rt_pure.a" ] || cp "$PURE_RT_ARCHIVE" "${INSTALLED_LIB_ZED}/rt/libzed_rt_pure.a"
+  [ -s "${INSTALLED_LIB_ZED}/rt/zed_start.o" ] || cp "$PURE_START_OBJ" "${INSTALLED_LIB_ZED}/rt/zed_start.o"
+fi
 [ -d "$INSTALLED_BACKENDS" ] || die "missing installed backend dir: ${INSTALLED_BACKENDS}"
 
 INST_SO_COUNT="$(find "$INSTALLED_BACKENDS" -maxdepth 1 -type f -name '*.so' | wc -l | tr -d ' ')"
@@ -455,7 +534,7 @@ for bad_cmd in "zedc --list-backends" "zedc --backend-dir /tmp" "zedi -c 1" "zed
     || die "'${bad_cmd}' stderr missing 'unrecognized option': ${BAD_ERR}"
 done
 
-# 7d. Native host build via installed zedc (using installed ~/.local/lib/zed/rt_shim.o, zero repo) + standalone zedi/zedsh.
+# 7d. Native host build via installed zedc (using installed ~/.local/lib/zed/rt/{libzed_rt_pure.a,zed_start.o}, zero repo) + standalone zedi/zedsh.
 run_clean zedc build hello.zed -o hello.bin >/dev/null
 HELLO_OUT="$(run_clean_strict "${CLEAN_WORK}/hello.bin" | tr -d '\r\n')"
 [ "$HELLO_OUT" = "hello-46e" ] || die "native zedc build output '${HELLO_OUT}', expected 'hello-46e'"

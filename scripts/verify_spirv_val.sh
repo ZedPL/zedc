@@ -5,7 +5,26 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_RELEASE_SCRIPT="$ROOT_DIR/scripts/build_pure_zed_release.sh"
 ZED_COMPILER="${ZED_COMPILER:-stage2_latest}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+RT_SHIM_OBJ="${RT_SHIM_O:-}"
+USE_LEGACY_C_SHIM=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --compiler|--zedc) ZED_COMPILER="$2"; shift 2 ;;
+        --pure-rt-archive) PURE_RT_ARCHIVE="$2"; shift 2 ;;
+        --pure-start-obj) PURE_START_OBJ="$2"; shift 2 ;;
+        --rt-shim) RT_SHIM_OBJ="$2"; USE_LEGACY_C_SHIM=1; shift 2 ;;
+        --legacy-c-shim) USE_LEGACY_C_SHIM=1; shift ;;
+        *) echo "ERROR: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+if [ -n "$RT_SHIM_OBJ" ]; then
+    USE_LEGACY_C_SHIM=1
+fi
 
 if ! command -v spirv-val >/dev/null 2>&1; then
     echo "ERROR: spirv-val not found in PATH (required for G161 Vulkan 1.3 SPIR-V validation; do not skip in CI)." >&2
@@ -16,11 +35,37 @@ if ! command -v "$ZED_COMPILER" >/dev/null 2>&1 && [ ! -x "$ZED_COMPILER" ]; the
     echo "ERROR: Zed compiler not found: $ZED_COMPILER (set ZED_COMPILER=/path/to/stage2_latest)." >&2
     exit 1
 fi
+if [ ! -x "$ZED_COMPILER" ]; then
+    ZED_COMPILER="$(command -v "$ZED_COMPILER")"
+fi
 
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 
-cc -O2 -ffp-contract=off -c "$ROOT_DIR/zed/selfhost/stage1_driver/rt_shim.c" -o "$TMPD/rt_shim.o"
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+    if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+        SIB_RT="$(cd "$(dirname "$ZED_COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+        if [ -s "${SIB_RT}/libzed_rt_pure.a" ] && [ -s "${SIB_RT}/zed_start.o" ]; then
+            PURE_RT_ARCHIVE="${SIB_RT}/libzed_rt_pure.a"
+            PURE_START_OBJ="${SIB_RT}/zed_start.o"
+        fi
+    fi
+    if [ -z "$PURE_RT_ARCHIVE" ]; then
+        bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+            --stage-dir "$TMPD/pure_rt_stage" \
+            --compiler "$ZED_COMPILER"
+        PURE_RT_ARCHIVE="$TMPD/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    fi
+    [ -s "$PURE_RT_ARCHIVE" ] || { echo "ERROR: missing pure-Zed runtime archive: $PURE_RT_ARCHIVE" >&2; exit 1; }
+else
+    if [ -z "$RT_SHIM_OBJ" ]; then
+        RT_SHIM_C="$ROOT_DIR/zed/selfhost/stage1_driver/rt_shim.c"
+        [ -f "$RT_SHIM_C" ] || { echo "ERROR: --legacy-c-shim requested, but $RT_SHIM_C not found" >&2; exit 1; }
+        cc -O2 -ffp-contract=off -c "$RT_SHIM_C" -o "$TMPD/rt_shim.o"
+        RT_SHIM_OBJ="$TMPD/rt_shim.o"
+    fi
+    [ -f "$RT_SHIM_OBJ" ] || { echo "ERROR: --rt-shim object not found: $RT_SHIM_OBJ" >&2; exit 1; }
+fi
 
 # Format: <suite_name>|<zed_file>|<export_fn>|<len_fn>|<get_fn>|<count>
 SUITES=(
@@ -80,8 +125,14 @@ int main(int argc, char **argv) {
 }
 EOF
     cc -O2 -ffp-contract=off -c "$TMPD/${name}_driver.c" -o "$TMPD/${name}_driver.o"
-    cc -no-pie "$TMPD/${name}.o" "$TMPD/rt_shim.o" "$TMPD/${name}_driver.o" \
-        -lpthread -ldl -lm -o "$TMPD/${name}_bin"
+    if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+        cc -no-pie "$TMPD/${name}.o" "$TMPD/${name}_driver.o" \
+            -Wl,--start-group "$PURE_RT_ARCHIVE" -Wl,--end-group \
+            -lpthread -ldl -lm -o "$TMPD/${name}_bin"
+    else
+        cc -no-pie "$TMPD/${name}.o" "$RT_SHIM_OBJ" "$TMPD/${name}_driver.o" \
+            -lpthread -ldl -lm -o "$TMPD/${name}_bin"
+    fi
     "$TMPD/${name}_bin" "$TMPD"
 
     for ((k = 0; k < count; k++)); do

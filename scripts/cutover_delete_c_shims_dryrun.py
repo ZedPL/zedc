@@ -46,6 +46,10 @@ TARGET_SHIM_RX = re.compile(
     r"rt_shim\.c|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c"
 )
 
+WORKFLOW_SHIM_RX = re.compile(
+    r"rt_shim\.(?:c|o)|rt_shim_ecs_v091\.h|mcp_tty_bridge\.(?:c|o)"
+)
+
 AUDIT_SCOPES: tuple[str, ...] = (
     "scripts",
     "zed/selfhost",
@@ -83,6 +87,24 @@ PRODUCTION_SCRIPTS: tuple[str, ...] = (
 )
 
 PRODUCTION_SCRIPTS_SET = frozenset(PRODUCTION_SCRIPTS)
+
+# Build / CI / test / fuzz / bench / parity runner scripts cut over in agy59e to default
+# cleanly to pure-Zed `libzed_rt_pure.a` + `zed_start.o` and work 100% cleanly post-delete.
+CI_AND_TEST_RUNNER_SCRIPTS: tuple[str, ...] = (
+    "scripts/check_all_test_suites.sh",
+    "scripts/test_corpus_e2e.sh",
+    "scripts/test_bootstrap_gate.sh",
+    "scripts/run_bootstrapped_self_fuzz.sh",
+    "scripts/run_colab_self_fuzz.py",
+    "scripts/bench_c_vs_zed_pmu.sh",
+    "scripts/verify_audit_and_bench_parity.sh",
+    "scripts/run_wasm_wasi_parity.sh",
+    "scripts/run_riscv64_qemu_parity.sh",
+    "scripts/test_wasm_c61_wasmtime_parity.sh",
+    "scripts/verify_spirv_val.sh",
+    "scripts/rea_c_vs_zed_disasm_audit.py",
+    "scripts/test_audit_57r_w10_w11_w21_l128.py",
+)
 
 LEGACY_COMPAT_PURE_MODULES = frozenset(
     {
@@ -315,6 +337,430 @@ def scan_repository(repo_root: Path) -> dict[str, Any]:
     return scan_production_scopes(repo_root)
 
 
+def scan_github_workflows(repo_root: Path) -> dict[str, Any]:
+    """Deterministically scans `.github/workflows/**` for legacy C-shim references."""
+    wf_root = repo_root / ".github" / "workflows"
+    entries: list[dict[str, Any]] = []
+    total_hits = 0
+    if wf_root.is_dir():
+        for p in sorted(wf_root.rglob("*")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            hit_lines: list[int] = []
+            tokens: set[str] = set()
+            for ln, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                found = WORKFLOW_SHIM_RX.findall(line)
+                if found:
+                    hit_lines.append(ln)
+                    tokens.update(found)
+            if hit_lines:
+                total_hits += len(hit_lines)
+                entries.append(
+                    {
+                        "path": rel,
+                        "tokens": sorted(tokens),
+                        "match_count": len(hit_lines),
+                        "lines": hit_lines[:20],
+                    }
+                )
+    return {
+        "scanned_dir": ".github/workflows",
+        "files_with_legacy_refs_count": len(entries),
+        "total_legacy_ref_lines": total_hits,
+        "files": entries,
+    }
+
+
+def _make_post_delete_shadow_repo(repo_root: Path, shadow_root: Path) -> None:
+    """Create a fast shadow repo where `scripts/` is materialized as regular files and ALL 3 legacy
+    C shims are PHYSICALLY ABSENT under `zed/selfhost/`, so `REPO_ROOT="$(dirname "$0")/.."` and
+    `Path(__file__).resolve()` stay strictly inside `shadow_root`."""
+    shadow_root.mkdir(parents=True, exist_ok=True)
+    for child in sorted(repo_root.iterdir()):
+        if child.name in (".git", "dist", "target", "build", "scripts", "zed"):
+            continue
+        os.symlink(str(child), str(shadow_root / child.name))
+
+    # Materialize `scripts/` as real files so bash `$0` and Python `Path(__file__).resolve()`
+    # resolve `REPO_ROOT` strictly to `shadow_root`.
+    src_scripts = repo_root / "scripts"
+    for dirpath, dirnames, filenames in os.walk(src_scripts):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        rel_dir = Path(dirpath).relative_to(repo_root)
+        dst_dir = shadow_root / rel_dir
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for fn in filenames:
+            src_f = Path(dirpath) / fn
+            if src_f.is_symlink():
+                continue
+            shutil.copy2(str(src_f), str(dst_dir / fn))
+
+    # Recreate `zed/` overlay with ONLY the 3 legacy C-shim files physically absent.
+    (shadow_root / "zed").mkdir()
+    for child in sorted((repo_root / "zed").iterdir()):
+        if child.name == "selfhost":
+            continue
+        os.symlink(str(child), str(shadow_root / "zed" / child.name))
+
+    (shadow_root / "zed" / "selfhost").mkdir()
+    for child in sorted((repo_root / "zed" / "selfhost").iterdir()):
+        if child.name in ("stage1_driver", "zedc_full"):
+            continue
+        os.symlink(str(child), str(shadow_root / "zed" / "selfhost" / child.name))
+
+    for sub, omit in (
+        ("stage1_driver", {"rt_shim.c", "rt_shim_ecs_v091.h"}),
+        ("zedc_full", {"mcp_tty_bridge.c"}),
+    ):
+        src_sub = repo_root / "zed" / "selfhost" / sub
+        dst_sub = shadow_root / "zed" / "selfhost" / sub
+        dst_sub.mkdir()
+        for child in sorted(src_sub.iterdir()):
+            if child.name in omit:
+                continue
+            os.symlink(str(child), str(dst_sub / child.name))
+
+
+def audit_post_delete_readiness(
+    repo_root: Path,
+    compiler: Path,
+    *,
+    audit_only: bool,
+) -> dict[str, Any]:
+    """Verify ZERO production scripts, runner scripts, or release paths break when all 3 C shims are absent."""
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    tmp_dir = Path(tempfile.mkdtemp(prefix="59e_post_delete_audit_", dir="/tmp"))
+    try:
+        # 1. Syntax & pure-Zed default invariant checks across all CI/test/fuzz/bench/parity runners.
+        for rel in CI_AND_TEST_RUNNER_SCRIPTS:
+            fpath = repo_root / rel
+            if not fpath.is_file():
+                failures.append(f"missing runner script: {rel}")
+                continue
+            if rel.endswith(".sh"):
+                proc = run_cmd(["bash", "-n", str(fpath)], cwd=repo_root, check=False)
+                if proc.returncode != 0:
+                    failures.append(f"bash -n failed on {rel}: {proc.stderr.strip()}")
+                else:
+                    checks.append({"check": f"runner_syntax:{rel}", "ok": True})
+            elif rel.endswith(".py"):
+                try:
+                    py_compile.compile(str(fpath), cfile=str(tmp_dir / f"{fpath.stem}.pyc"), doraise=True)
+                    checks.append({"check": f"runner_syntax:{rel}", "ok": True})
+                except py_compile.PyCompileError as exc:
+                    failures.append(f"py_compile failed on {rel}: {exc}")
+
+            src_txt = fpath.read_text(encoding="utf-8")
+            if "libzed_rt_pure.a" not in src_txt:
+                failures.append(f"{rel} does not wire pure-Zed libzed_rt_pure.a as default runtime")
+            else:
+                checks.append({"check": f"runner_pure_rt_default:{rel}", "ok": True})
+
+            # Ensure no unconditional hard-coded C-shim default assignment remains.
+            for bad_default in (
+                'RT_SHIM="$ROOT_DIR/zed/selfhost/stage1_driver/rt_shim.c"',
+                'RT_SHIM_O="${RT_SHIM_O:-/tmp/rt_shim_v21.o}"',
+                'RT_OBJ="${RT_OBJ:-/tmp/rt_shim_v21.o}"',
+            ):
+                if bad_default in src_txt:
+                    failures.append(f"{rel} still contains unconditional legacy default: {bad_default}")
+
+        # 2. Live shadow-repo verification with ALL 3 C shim files physically absent!
+        shadow_verified = False
+        if not audit_only:
+            shadow_repo = tmp_dir / "shadow_repo"
+            _make_post_delete_shadow_repo(repo_root, shadow_repo)
+
+            # Assert all 3 legacy C shims are genuinely absent in the shadow repo.
+            for rel_shim in sorted(LEGACY_ON_DISK_FILES):
+                if (shadow_repo / rel_shim).exists():
+                    failures.append(f"shadow repo unexpectedly still contains {rel_shim}")
+            checks.append({"check": "shadow_repo:all_3_c_shims_absent", "ok": True})
+
+            # 2a. build_pure_zed_release.sh check-version-sync + resolve-tag + stage-pure-rt --dry-run (0 C shims)
+            p_vs = run_cmd(
+                ["bash", str(shadow_repo / "scripts/build_pure_zed_release.sh"), "check-version-sync"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_vs.returncode != 0:
+                failures.append(f"post-delete build_pure_zed_release.sh check-version-sync failed: {p_vs.stderr.strip()}")
+            else:
+                checks.append({"check": "post_delete:build_pure_zed_release.sh check-version-sync", "ok": True})
+
+            p_rt = run_cmd(
+                ["bash", str(shadow_repo / "scripts/build_pure_zed_release.sh"), "resolve-tag"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_rt.returncode != 0 or not p_rt.stdout.strip().startswith("v"):
+                failures.append(f"post-delete build_pure_zed_release.sh resolve-tag failed: {p_rt.stdout} {p_rt.stderr}")
+            else:
+                checks.append({"check": "post_delete:build_pure_zed_release.sh resolve-tag", "ok": True})
+
+            if compiler.is_file() and os.access(compiler, os.X_OK):
+                p_spr = run_cmd(
+                    [
+                        "bash",
+                        str(shadow_repo / "scripts/build_pure_zed_release.sh"),
+                        "stage-pure-rt",
+                        "--dry-run",
+                        "--stage-dir",
+                        str(tmp_dir / "spr_stage"),
+                        "--compiler",
+                        str(compiler),
+                    ],
+                    cwd=shadow_repo,
+                    check=False,
+                )
+                if p_spr.returncode != 0 or "STAGE_PURE_RT_DRY_RUN_OK" not in p_spr.stdout:
+                    failures.append(
+                        f"post-delete stage-pure-rt --dry-run failed: {p_spr.stdout} {p_spr.stderr}"
+                    )
+                else:
+                    checks.append({"check": "post_delete:build_pure_zed_release.sh stage-pure-rt --dry-run", "ok": True})
+
+                p_4b = run_cmd(
+                    [
+                        sys.executable,
+                        str(shadow_repo / "scripts/build_all_4_standalone_bins.py"),
+                        "--dry-run",
+                        "--stage2-latest",
+                        str(compiler),
+                    ],
+                    cwd=shadow_repo,
+                    check=False,
+                )
+                if p_4b.returncode != 0 or json.loads(p_4b.stdout).get("c_shim_count") != 0:
+                    failures.append(f"post-delete build_all_4_standalone_bins.py --dry-run failed: {p_4b.stderr}")
+                else:
+                    checks.append({"check": "post_delete:build_all_4_standalone_bins.py --dry-run", "ok": True})
+
+            # 2b. build_v091_4bins_and_zabi_plugins.sh --dry-run (0 C shims)
+            p_v091 = run_cmd(
+                [
+                    "bash",
+                    str(shadow_repo / "scripts/build_v091_4bins_and_zabi_plugins.sh"),
+                    "--dry-run",
+                    "--out-dir",
+                    str(tmp_dir / "v091_shadow"),
+                ],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_v091.returncode != 0 or "zero_c_shim=1 (DEFAULT)" not in p_v091.stdout:
+                failures.append(f"post-delete build_v091_4bins_and_zabi_plugins.sh --dry-run failed: {p_v091.stderr}")
+            else:
+                checks.append({"check": "post_delete:build_v091_4bins_and_zabi_plugins.sh --dry-run", "ok": True})
+
+            # 2c. test_clean_tarball_smoke.sh --self-test (0 C shims)
+            p_sm = run_cmd(
+                ["bash", str(shadow_repo / "scripts/test_clean_tarball_smoke.sh"), "--self-test"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_sm.returncode != 0:
+                failures.append(f"post-delete test_clean_tarball_smoke.sh --self-test failed: {p_sm.stderr.strip()}")
+            else:
+                checks.append({"check": "post_delete:test_clean_tarball_smoke.sh --self-test", "ok": True})
+
+            # 2d. test_corpus_e2e.sh --self-test (0 C shims!)
+            p_ce = run_cmd(
+                ["bash", str(shadow_repo / "scripts/test_corpus_e2e.sh"), "--self-test"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_ce.returncode != 0 or "CORPUS_E2E_SELF_TEST_OK" not in p_ce.stdout:
+                failures.append(f"post-delete test_corpus_e2e.sh --self-test failed: {p_ce.stdout} {p_ce.stderr}")
+            else:
+                checks.append({"check": "post_delete:test_corpus_e2e.sh --self-test", "ok": True})
+
+            # 2e. test_bootstrap_gate.sh --list-gates (0 C shims)
+            p_bg = run_cmd(
+                ["bash", str(shadow_repo / "scripts/test_bootstrap_gate.sh"), "--list-gates"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_bg.returncode != 0:
+                failures.append(f"post-delete test_bootstrap_gate.sh --list-gates failed: {p_bg.stderr.strip()}")
+            else:
+                checks.append({"check": "post_delete:test_bootstrap_gate.sh --list-gates", "ok": True})
+
+            # 2f. run_bootstrapped_self_fuzz.sh --dry-run + run_colab_self_fuzz.py payload (0 C shims!)
+            dummy_zedc = tmp_dir / "dummy_zedc"
+            dummy_zedc.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            dummy_zedc.chmod(0o755)
+            fake_libzed = tmp_dir / "fake_libzed"
+            (fake_libzed / "src" / "fuzz_smt").mkdir(parents=True, exist_ok=True)
+            (fake_libzed / "src" / "fuzz_smt" / "zed_fuzz_cli.zed").write_text("PortCaps = [];\nmain() -> int = 0;\n")
+            (fake_libzed / "src" / "fuzz_smt" / "unified_corpus_runner.zed").write_text("PortCaps = [];\n")
+
+            p_sf = run_cmd(
+                [
+                    "bash",
+                    str(shadow_repo / "scripts/run_bootstrapped_self_fuzz.sh"),
+                    "--zedc",
+                    str(dummy_zedc),
+                    "--libzed-dir",
+                    str(fake_libzed),
+                    "--smoke",
+                    "--out-dir",
+                    str(tmp_dir / "sf_dry"),
+                    "--dry-run",
+                ],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_sf.returncode != 0 or "active_shards: 2" not in p_sf.stdout:
+                failures.append(f"post-delete run_bootstrapped_self_fuzz.sh --dry-run failed: {p_sf.stderr}")
+            else:
+                checks.append({"check": "post_delete:run_bootstrapped_self_fuzz.sh --dry-run", "ok": True})
+
+            p_col = run_cmd(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import importlib.util, io, pathlib, tarfile, sys; "
+                        "spec = importlib.util.spec_from_file_location('rcf', sys.argv[1]); "
+                        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                        "raw = m.build_payload_tar_xz(repo_root=pathlib.Path(sys.argv[2]), "
+                        "zedc_path=pathlib.Path(sys.argv[3]), libzed_dir=pathlib.Path(sys.argv[4])); "
+                        "tf = tarfile.open(fileobj=io.BytesIO(raw), mode='r:xz'); "
+                        "names = set(tf.getnames()); "
+                        "assert not any('rt_shim' in n or 'mcp_tty_bridge' in n for n in names), 'legacy shim in payload'; "
+                        "assert 'payload/repo/scripts/build_pure_zed_release.sh' in names"
+                    ),
+                    str(shadow_repo / "scripts/run_colab_self_fuzz.py"),
+                    str(shadow_repo),
+                    str(dummy_zedc),
+                    str(fake_libzed),
+                ],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_col.returncode != 0:
+                failures.append(f"post-delete run_colab_self_fuzz.py build_payload_tar_xz failed: {p_col.stderr}")
+            else:
+                checks.append({"check": "post_delete:run_colab_self_fuzz.py payload (0 C shims)", "ok": True})
+
+            # 2g. verify_audit_and_bench_parity.sh --self-test (0 C shims!)
+            p_ab = run_cmd(
+                ["bash", str(shadow_repo / "scripts/verify_audit_and_bench_parity.sh"), "--self-test"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_ab.returncode != 0 or "VERIFY_AUDIT_AND_BENCH_PARITY_SELF_TEST_OK" not in p_ab.stdout:
+                failures.append(f"post-delete verify_audit_and_bench_parity.sh --self-test failed: {p_ab.stderr}")
+            else:
+                checks.append({"check": "post_delete:verify_audit_and_bench_parity.sh --self-test", "ok": True})
+
+            # 2h. check_all_test_suites.sh default --run-rtg (NO --zero-c-shim flag!) works with 0 C shims!
+            cc_bin = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+            ld_bin = shutil.which("ld.lld") or shutil.which("ld")
+            if cc_bin and ld_bin:
+                prt_dir = tmp_dir / "shadow_pure_rt"
+                prt_dir.mkdir(parents=True, exist_ok=True)
+                (prt_dir / "zed_start.c").write_text(
+                    "#include <stdint.h>\n"
+                    "extern int64_t zed_main(int64_t m);\n"
+                    "void _start(void) {\n"
+                    "  int64_t rc = zed_main(0);\n"
+                    "  long code = (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (long)rc : 123);\n"
+                    '  __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");\n'
+                    "  __builtin_unreachable();\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                (prt_dir / "rt_stub.c").write_text(
+                    "long g_s1_live_objects = 0;\n"
+                    "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n"
+                    "long s1_verify_live_zero(void) { return 0; }\n"
+                    "long s1_int_return_main(long v) { return v; }\n",
+                    encoding="utf-8",
+                )
+                run_cmd([cc_bin, "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-fno-asynchronous-unwind-tables", "-c", str(prt_dir / "zed_start.c"), "-o", str(prt_dir / "zed_start.o")])
+                run_cmd([cc_bin, "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-fno-asynchronous-unwind-tables", "-c", str(prt_dir / "rt_stub.c"), "-o", str(prt_dir / "rt_stub.o")])
+                run_cmd(["ar", "rcs", str(prt_dir / "libzed_rt_pure.a"), str(prt_dir / "rt_stub.o")])
+
+                mock_cc = tmp_dir / "shadow_mock_zedc.sh"
+                mock_cc.write_text(
+                    "#!/usr/bin/env bash\nset -euo pipefail\ncmd=\"$1\"; shift\n"
+                    'if [ "$cmd" = "check" ]; then exit 0; fi\n'
+                    'if [ "$cmd" = "emit-obj" ]; then\n'
+                    '  if [ "${1:-}" = "--target" ]; then shift 2; fi\n'
+                    '  src="$1"; out="$2"; tmpc="${out}.c"\n'
+                    '  printf \'#include <stdint.h>\\nint64_t zed_main(int64_t m) { (void)m; return 0; }\\n\' > "$tmpc"\n'
+                    f'  "{cc_bin}" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$tmpc" -o "$out"\n'
+                    '  rm -f "$tmpc"; exit 0\n'
+                    "fi\nexit 2\n",
+                    encoding="utf-8",
+                )
+                mock_cc.chmod(0o755)
+                ok_zed = tmp_dir / "shadow_ok_rtg_tests.zed"
+                ok_zed.write_text("PortCaps = [];\nmain() -> int = 0;\n", encoding="utf-8")
+                p_ca = run_cmd(
+                    [
+                        "bash",
+                        str(shadow_repo / "scripts/check_all_test_suites.sh"),
+                        "--run-rtg",
+                        "--compiler",
+                        str(mock_cc),
+                        "--pure-rt-archive",
+                        str(prt_dir / "libzed_rt_pure.a"),
+                        "--pure-start-obj",
+                        str(prt_dir / "zed_start.o"),
+                        "--file",
+                        str(ok_zed),
+                    ],
+                    cwd=shadow_repo,
+                    check=False,
+                )
+                if p_ca.returncode != 0 or "zero_c_shim=1" not in p_ca.stdout or "executed=1 passed=1" not in p_ca.stdout:
+                    failures.append(f"post-delete check_all_test_suites.sh default --run-rtg failed: {p_ca.stdout} {p_ca.stderr}")
+                else:
+                    checks.append({"check": "post_delete:check_all_test_suites.sh default --run-rtg (zero_c_shim=1)", "ok": True})
+
+                # Negative control: explicit --legacy-c-shim MUST fail closed cleanly when rt_shim.c is absent!
+                p_leg = run_cmd(
+                    [
+                        "bash",
+                        str(shadow_repo / "scripts/check_all_test_suites.sh"),
+                        "--run-rtg",
+                        "--legacy-c-shim",
+                        "--compiler",
+                        str(mock_cc),
+                        "--file",
+                        str(ok_zed),
+                    ],
+                    cwd=shadow_repo,
+                    check=False,
+                )
+                if p_leg.returncode == 0:
+                    failures.append("post-delete check_all_test_suites.sh --legacy-c-shim unexpectedly passed with rt_shim.c absent!")
+                else:
+                    checks.append({"check": "post_delete:check_all_test_suites.sh --legacy-c-shim fails closed cleanly", "ok": True, "rc": p_leg.returncode})
+
+            shadow_verified = True
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return {
+        "passed": len(failures) == 0,
+        "shadow_repo_verified": shadow_verified,
+        "runner_scripts_audited": list(CI_AND_TEST_RUNNER_SCRIPTS),
+        "checks_passed": len(checks),
+        "failures": failures,
+        "checks": checks,
+    }
+
+
 def audit_production_scripts(
     repo_root: Path,
     compiler: Path,
@@ -541,19 +987,32 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Omit detailed per-file line-sample entries from JSON stdout (keeps files_by_category)",
     )
+    parser.add_argument(
+        "--strict-workflows",
+        action="store_true",
+        help="Also fail closed if `.github/workflows/**` still contains legacy rt_shim/mcp_tty_bridge refs",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
 
     inventory = scan_production_scopes(repo_root)
+    wf_audit = scan_github_workflows(repo_root)
     prod_audit = audit_production_scripts(repo_root, compiler, audit_only=args.audit_only)
+    post_delete_audit = audit_post_delete_readiness(repo_root, compiler, audit_only=args.audit_only)
     live_proofs: dict[str, Any] = {}
     if args.with_live_proofs:
         live_proofs = run_optional_live_proofs(repo_root, compiler, args.cc)
 
     prod_callers = inventory["production_callers_remaining"]
-    ready_for_cutover = len(prod_callers) == 0 and prod_audit["passed"]
+    workflows_clean = wf_audit["files_with_legacy_refs_count"] == 0
+    ready_for_cutover = (
+        len(prod_callers) == 0
+        and prod_audit["passed"]
+        and post_delete_audit["passed"]
+        and (workflows_clean or not args.strict_workflows)
+    )
 
     out_inv = dict(inventory)
     if args.compact_entries:
@@ -562,11 +1021,17 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "stage": "ZERO_C_SHIM_DEFAULT_CUTOVER_DRYRUN_AUDIT",
         "inventory": out_inv,
+        "github_workflows_audit": wf_audit,
         "production_scripts_audit": prod_audit,
+        "post_delete_runners_audit": post_delete_audit,
         "readiness": {
             "production_callers_count": len(prod_callers),
             "production_callers_remaining": prod_callers,
             "all_production_script_checks_passed": prod_audit["passed"],
+            "all_post_delete_runner_checks_passed": post_delete_audit["passed"],
+            "post_delete_shadow_repo_verified": post_delete_audit["shadow_repo_verified"],
+            "workflows_with_legacy_c_shim_refs_count": wf_audit["files_with_legacy_refs_count"],
+            "workflow_files_pending_cutover": [e["path"] for e in wf_audit["files"]],
             "ready_for_zero_shim_default_cutover": ready_for_cutover,
             "legacy_c_shims_pending_final_git_rm": inventory["legacy_shims_on_disk"],
             "legacy_compat_pure_modules": inventory["files_by_category"]["legacy_compat_pure_module"],
@@ -575,7 +1040,8 @@ def main(argv: list[str] | None = None) -> int:
             "next_step": (
                 "Physical `git rm zed/selfhost/stage1_driver/rt_shim.c "
                 "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h "
-                "zed/selfhost/zedc_full/mcp_tty_bridge.c` once test harnesses finish migrating."
+                "zed/selfhost/zedc_full/mcp_tty_bridge.c` once Stage Z20g 5/5 passes "
+                "(and follow-up `.github/workflows/*.yml` cutover PR)."
             ),
         },
     }

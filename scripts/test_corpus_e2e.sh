@@ -4,22 +4,30 @@
 #
 # Usage:
 #   ZEDC=/tmp/stage2_latest bash scripts/test_corpus_e2e.sh
-#   bash scripts/test_corpus_e2e.sh --compiler /path/to/zedc [--rt-shim <obj>] [--check-only] [--all-run]
+#   bash scripts/test_corpus_e2e.sh --compiler /path/to/zedc [--pure-rt-archive <a.a>] [--pure-start-obj <start.o>] [--ld <ld.lld|ld>] [--check-only] [--all-run]
+#   bash scripts/test_corpus_e2e.sh --compiler /path/to/zedc [--legacy-c-shim | --rt-shim <obj>]
 #   bash scripts/test_corpus_e2e.sh --self-test
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_RELEASE_SCRIPT="$ROOT/scripts/build_pure_zed_release.sh"
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 RT_SHIM="${RT_SHIM:-}"
 MAIN_SHIM="${MAIN_SHIM:-}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-}"
 CC_BIN="${CC:-}"
 TIMEOUT_SECS="${CORPUS_TIMEOUT:-60}"
 MODE_CHECK_ONLY=0
 MODE_ALL_RUN=0
 MODE_SELF_TEST=0
+EXPLICIT_ZERO_C_SHIM=0
+MODE_LEGACY_C_SHIM=0
+USE_PURE_RT=1
 
 usage() {
-  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -32,12 +40,23 @@ while [ $# -gt 0 ]; do
     --compiler|--zedc)
       [ $# -ge 2 ] || die "$1 requires a path"
       ZEDC="$2"; shift 2 ;;
+    --pure-rt-archive)
+      [ $# -ge 2 ] || die "--pure-rt-archive requires a path"
+      PURE_RT_ARCHIVE="$2"; shift 2 ;;
+    --pure-start-obj)
+      [ $# -ge 2 ] || die "--pure-start-obj requires a path"
+      PURE_START_OBJ="$2"; shift 2 ;;
+    --ld)
+      [ $# -ge 2 ] || die "--ld requires a linker path"
+      LD_BIN="$2"; shift 2 ;;
+    --zero-c-shim) EXPLICIT_ZERO_C_SHIM=1; shift ;;
+    --legacy-c-shim) MODE_LEGACY_C_SHIM=1; shift ;;
     --rt-shim)
       [ $# -ge 2 ] || die "--rt-shim requires a path"
-      RT_SHIM="$2"; shift 2 ;;
+      RT_SHIM="$2"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --main-shim)
       [ $# -ge 2 ] || die "--main-shim requires a path"
-      MAIN_SHIM="$2"; shift 2 ;;
+      MAIN_SHIM="$2"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --cc)
       [ $# -ge 2 ] || die "--cc requires a compiler"
       CC_BIN="$2"; shift 2 ;;
@@ -52,6 +71,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -n "$RT_SHIM" ] || [ -n "$MAIN_SHIM" ]; then
+  MODE_LEGACY_C_SHIM=1
+fi
+if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ] && [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  die "--zero-c-shim forbids --legacy-c-shim / --rt-shim / --main-shim"
+fi
+if [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  USE_PURE_RT=0
+fi
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_corpus_e2e.XXXXXX")"
 cleanup() {
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
@@ -62,6 +91,21 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup EXIT
+
+resolve_ld() {
+  if [ -n "$LD_BIN" ]; then
+    command -v "$LD_BIN" >/dev/null 2>&1 || die "static linker not found: $LD_BIN"
+    return 0
+  fi
+  local cand
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      return 0
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH"
+}
 
 resolve_cc() {
   if [ -n "$CC_BIN" ]; then
@@ -113,23 +157,50 @@ emit_obj_for() {
   fi
 }
 
-ensure_shims() {
-  if [ -z "$RT_SHIM" ]; then
-    if [ -f /tmp/rt_shim_v21.o ]; then
-      RT_SHIM=/tmp/rt_shim_v21.o
-    else
-      "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
-        "$ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$TMP_DIR/rt_shim.o"
-      RT_SHIM="$TMP_DIR/rt_shim.o"
+ensure_pure_rt() {
+  resolve_ld
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ] && [ -n "$ZEDC" ]; then
+    local sib_rt
+    sib_rt="$(cd "$(dirname "$ZEDC")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+      PURE_START_OBJ="${sib_rt}/zed_start.o"
     fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: $BUILD_RELEASE_SCRIPT"
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "$TMP_DIR/pure_rt_stage" \
+      --compiler "$ZEDC"
+    PURE_RT_ARCHIVE="$TMP_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="$TMP_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+}
+
+ensure_shims() {
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    ensure_pure_rt
+    return 0
+  fi
+  resolve_cc
+  if [ -z "$RT_SHIM" ]; then
+    local rt_c="$ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+    [ -f "$rt_c" ] || die "legacy --legacy-c-shim requested, but $rt_c does not exist (omit --legacy-c-shim to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
+    "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
+      "$rt_c" -o "$TMP_DIR/rt_shim.o"
+    RT_SHIM="$TMP_DIR/rt_shim.o"
   fi
   [ -f "$RT_SHIM" ] || die "RT_SHIM object not found: $RT_SHIM"
 
   if [ -z "$MAIN_SHIM" ]; then
-    if [ -f /tmp/main_shim_p6.o ]; then
-      MAIN_SHIM=/tmp/main_shim_p6.o
-    else
-      cat >"$TMP_DIR/main_shim.c" <<'EOF'
+    cat >"$TMP_DIR/main_shim.c" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -142,10 +213,9 @@ int main(int argc, char **argv) {
     return (rc >= 1 && rc <= 123) ? (int)rc : 123;
 }
 EOF
-      "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
-        "$TMP_DIR/main_shim.c" -o "$TMP_DIR/main_shim.o"
-      MAIN_SHIM="$TMP_DIR/main_shim.o"
-    fi
+    "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
+      "$TMP_DIR/main_shim.c" -o "$TMP_DIR/main_shim.o"
+    MAIN_SHIM="$TMP_DIR/main_shim.o"
   fi
   [ -f "$MAIN_SHIM" ] || die "MAIN_SHIM object not found: $MAIN_SHIM"
 }
@@ -153,6 +223,14 @@ EOF
 link_native() {
   local obj="$1"
   local bin="$2"
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    run_timed "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+      "$PURE_START_OBJ" "$obj" \
+      --start-group "$PURE_RT_ARCHIVE" --end-group \
+      -o "$bin"
+    chmod 0755 "$bin"
+    return 0
+  fi
   local -a cmd=("$CC_BIN" -O2 -fno-strict-aliasing)
   if [ "$(uname -s)" = "Linux" ]; then
     cmd+=(-no-pie)
@@ -165,29 +243,39 @@ link_native() {
 }
 
 run_self_test() {
+  resolve_ld
   resolve_cc
-  # Verify on-demand rt_shim.c + main_shim.c compile cleanly without /tmp prebuilts
-  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
-    "$ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$TMP_DIR/st_rt.o"
-  cat >"$TMP_DIR/st_main.c" <<'EOF'
+  # Hermetic Zero-C-Shim self-test: works 100% cleanly even when rt_shim.c / mcp_tty_bridge.c are deleted!
+  cat >"$TMP_DIR/st_start.c" <<'EOF'
 #include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
+void _start(void) {
     int64_t rc = zed_main(0);
-    return rc == 0 ? 0 : ((rc >= 1 && rc <= 123) ? (int)rc : 123);
+    long code = (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (long)rc : 123);
+    __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");
+    __builtin_unreachable();
 }
 EOF
-  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
-    "$TMP_DIR/st_main.c" -o "$TMP_DIR/st_main.o"
+  printf 'long zed_pure_rt_self_test_stub(void) { return 0; }\n' >"$TMP_DIR/st_rt_stub.c"
   printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return 0; }\n' >"$TMP_DIR/st_ok.c"
-  "$CC_BIN" -O2 -c "$TMP_DIR/st_ok.c" -o "$TMP_DIR/st_ok.o"
-  RT_SHIM="$TMP_DIR/st_rt.o"
-  MAIN_SHIM="$TMP_DIR/st_main.o"
+  "$CC_BIN" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables \
+    -c "$TMP_DIR/st_start.c" -o "$TMP_DIR/zed_start.o"
+  "$CC_BIN" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables \
+    -c "$TMP_DIR/st_rt_stub.c" -o "$TMP_DIR/st_rt_stub.o"
+  "$CC_BIN" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables \
+    -c "$TMP_DIR/st_ok.c" -o "$TMP_DIR/st_ok.o"
+  ar rcs "$TMP_DIR/libzed_rt_pure.a" "$TMP_DIR/st_rt_stub.o"
+  USE_PURE_RT=1
+  PURE_RT_ARCHIVE="$TMP_DIR/libzed_rt_pure.a"
+  PURE_START_OBJ="$TMP_DIR/zed_start.o"
   link_native "$TMP_DIR/st_ok.o" "$TMP_DIR/st_ok.bin"
+  if command -v readelf >/dev/null 2>&1; then
+    if readelf -d "$TMP_DIR/st_ok.bin" 2>&1 | grep -Fq "NEEDED"; then
+      die "self-test failed: pure-Zed static link emitted dynamic NEEDED entries"
+    fi
+  fi
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$TMP_DIR/st_ok.bin"
-  echo "CORPUS_E2E_SELF_TEST_OK (rt_shim.c + s1_init_argv/zed_main main_shim.c compile+link+strict-run verified)"
+  echo "CORPUS_E2E_SELF_TEST_OK (pure-Zed Zero-C-Shim libzed_rt_pure.a + zed_start.o static -nostdlib link+strict-run verified; zero rt_shim.c dependency)"
 }
 
 if [ "$MODE_SELF_TEST" -eq 1 ]; then
@@ -233,7 +321,6 @@ if [ "$MODE_CHECK_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-resolve_cc
 detect_emit_mode
 ensure_shims
 

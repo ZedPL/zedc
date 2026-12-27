@@ -493,19 +493,34 @@ def test_w21_api_docs_generator():
 
     tmp_root = tempfile.mkdtemp(prefix="zed_57r_w21_")
     try:
-        # 1. Compile and execute both native Zed RTG suites under strict zero-leak!
-        entry_c = os.path.join(tmp_root, "entry.c")
-        with open(entry_c, "w", encoding="utf-8") as fh:
-            fh.write(
-                "#include <stdint.h>\n"
-                "extern void s1_init_argv(int argc, char **argv);\n"
-                "extern int64_t zed_main(int64_t m);\n"
-                "int main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n"
-            )
-        rt_shim = os.path.join(REPO_ROOT, "zed", "selfhost", "stage1_driver", "rt_shim.c")
-        rt_shim_obj = os.path.join(tmp_root, "rt_shim.o")
-        r_rt = run_cmd(["gcc", "-O0", "-fno-strict-aliasing", "-c", rt_shim, "-o", rt_shim_obj])
-        assert r_rt.returncode == 0, f"W21: gcc compile rt_shim.c failed:\n{r_rt.stderr}"
+        # 1. Compile and execute both native Zed RTG suites under strict zero-leak (Zero-C-Shim default)!
+        pure_ar = os.environ.get("ZED_RT_PURE_ARCHIVE", "").strip()
+        pure_st = os.environ.get("ZED_START_OBJ", "").strip()
+        if not pure_ar or not pure_st:
+            sib_rt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(compiler))), "lib", "zed", "rt")
+            if os.path.isfile(os.path.join(sib_rt, "libzed_rt_pure.a")) and os.path.isfile(
+                os.path.join(sib_rt, "zed_start.o")
+            ):
+                pure_ar = os.path.join(sib_rt, "libzed_rt_pure.a")
+                pure_st = os.path.join(sib_rt, "zed_start.o")
+            else:
+                stage_dir = os.path.join(tmp_root, "pure_rt_stage")
+                r_rt = run_cmd(
+                    [
+                        "bash",
+                        os.path.join(REPO_ROOT, "scripts", "build_pure_zed_release.sh"),
+                        "stage-pure-rt",
+                        "--stage-dir",
+                        stage_dir,
+                        "--compiler",
+                        compiler,
+                    ]
+                )
+                assert r_rt.returncode == 0, f"W21: stage-pure-rt failed:\n{r_rt.stdout}\n{r_rt.stderr}"
+                pure_ar = os.path.join(stage_dir, "lib", "zed", "rt", "libzed_rt_pure.a")
+                pure_st = os.path.join(stage_dir, "lib", "zed", "rt", "zed_start.o")
+        ld_bin = os.environ.get("ZED_LD", "").strip() or shutil.which("ld.lld") or shutil.which("ld")
+        assert ld_bin, "W21: no pure static ELF linker (ld.lld or ld) found on PATH"
         strict_env = os.environ.copy()
         strict_env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
         strict_env["ZED_RT_STRICT"] = "1"
@@ -519,11 +534,28 @@ def test_w21_api_docs_generator():
             exe = os.path.join(tmp_root, base)
             r_emit = run_cmd([compiler, "emit-obj", os.path.join(REPO_ROOT, tf), obj])
             assert r_emit.returncode == 0, f"W21: emit-obj {tf} failed:\n{r_emit.stdout}\n{r_emit.stderr}"
-            r_cc = run_cmd(["gcc", "-O0", "-fno-strict-aliasing", entry_c, rt_shim_obj, obj, "-o", exe])
-            assert r_cc.returncode == 0, f"W21: gcc link {tf} failed:\n{r_cc.stderr}"
+            r_ld = run_cmd(
+                [
+                    ld_bin,
+                    "-static",
+                    "-nostdlib",
+                    "--build-id=none",
+                    "-e",
+                    "_start",
+                    pure_st,
+                    obj,
+                    "--start-group",
+                    pure_ar,
+                    "--end-group",
+                    "-o",
+                    exe,
+                ]
+            )
+            assert r_ld.returncode == 0, f"W21: pure-Zed ld link {tf} failed:\n{r_ld.stderr}"
+            os.chmod(exe, 0o755)
             r_run = run_cmd([exe], env=strict_env)
             assert r_run.returncode == 0, f"W21: native RTG {base} failed (rc={r_run.returncode}):\n{r_run.stdout}\n{r_run.stderr}"
-            print(f"PASS: W21 native RTG {base} (rc=0, strict zero-leak)")
+            print(f"PASS: W21 native RTG {base} (rc=0, Zero-C-Shim strict zero-leak)")
 
         # 2. Live build_api_docs.sh positive control with pre-existing stale file -> atomic swap cleans stale page!
         out_live = os.path.join(tmp_root, "api_live")

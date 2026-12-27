@@ -50,6 +50,11 @@ EXIT_AUDIT_HARNESS="${REPO_ROOT}/scripts/check_all_test_suites.sh"
 
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 JOBS="${JOBS:-8}"
+BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
+USE_LEGACY_C_SHIM=0
 
 CC_BIN="${CC:-}"
 if [ -z "$CC_BIN" ]; then
@@ -73,8 +78,27 @@ while [ "$#" -gt 0 ]; do
       JOBS="$2"
       shift 2
       ;;
+    --pure-rt-archive)
+      [ "$#" -ge 2 ] || { echo "ERROR: --pure-rt-archive requires a path" >&2; exit 2; }
+      PURE_RT_ARCHIVE="$2"
+      shift 2
+      ;;
+    --pure-start-obj)
+      [ "$#" -ge 2 ] || { echo "ERROR: --pure-start-obj requires a path" >&2; exit 2; }
+      PURE_START_OBJ="$2"
+      shift 2
+      ;;
+    --ld)
+      [ "$#" -ge 2 ] || { echo "ERROR: --ld requires a linker" >&2; exit 2; }
+      LD_BIN="$2"
+      shift 2
+      ;;
+    --legacy-c-shim)
+      USE_LEGACY_C_SHIM=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: scripts/tests/test_kintex7_circuits_e2e.sh [--compiler <zedc>] [--jobs <N>]"
+      echo "Usage: scripts/tests/test_kintex7_circuits_e2e.sh [--compiler <zedc>] [--jobs <N>] [--pure-rt-archive <a.a>] [--pure-start-obj <start.o>] [--ld <ld.lld|ld>]"
       exit 0
       ;;
     *)
@@ -85,7 +109,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -x "$ZEDC" ] || { echo "ERROR: Zed compiler not found or not executable: $ZEDC" >&2; exit 1; }
-[ -n "$CC_BIN" ] || { echo "ERROR: C compiler (gcc/clang/cc) is required" >&2; exit 1; }
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  [ -n "$LD_BIN" ] || { echo "ERROR: pure static ELF linker (ld.lld or ld) is required" >&2; exit 1; }
+else
+  [ -n "$CC_BIN" ] || { echo "ERROR: C compiler (gcc/clang/cc) is required for --legacy-c-shim" >&2; exit 1; }
+fi
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required" >&2; exit 1; }
 [ -f "$SUMMARY_RTG" ] || { echo "ERROR: missing summary RTG test: $SUMMARY_RTG" >&2; exit 1; }
 [ -f "$BE_KINTEX7_PLUGIN" ] || { echo "ERROR: missing Kintex-7 backend plugin: $BE_KINTEX7_PLUGIN" >&2; exit 1; }
@@ -215,12 +243,36 @@ if [ -x "$EXIT_AUDIT_HARNESS" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Stage 2: Build runtime shims once, run 12/12 summary RTG + 12/12 per-circuit + plugin + direct-pipeline RTGs
+# Stage 2: Prepare pure-Zed runtime once (Zero-C-Shim default), run 12/12 summary RTG + 12/12 per-circuit + plugin + direct-pipeline RTGs
 # ---------------------------------------------------------------------------
 echo ""
 echo "[2/4] Compiling & running 12/12 summary + 12/12 per-circuit + be_kintex7_plugin + direct-pipeline RTGs (ns=0 st=0)"
 
-cat > "${TMP_ROOT}/main_shim.c" <<'EOF'
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    SIB_RT="$(cd "$(dirname "$ZEDC")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${SIB_RT}/libzed_rt_pure.a" ] && [ -s "${SIB_RT}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${SIB_RT}/libzed_rt_pure.a"
+      PURE_START_OBJ="${SIB_RT}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "${TMP_ROOT}/pure_rt_stage" \
+      --compiler "$ZEDC"
+    PURE_RT_ARCHIVE="${TMP_ROOT}/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="${TMP_ROOT}/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || { echo "ERROR: missing pure-Zed runtime archive: $PURE_RT_ARCHIVE" >&2; exit 1; }
+  [ -s "$PURE_START_OBJ" ] || { echo "ERROR: missing pure-Zed startup object: $PURE_START_OBJ" >&2; exit 1; }
+  export ZED_RT_PURE_ARCHIVE="$PURE_RT_ARCHIVE" ZED_START_OBJ="$PURE_START_OBJ" ZED_LD="$LD_BIN"
+else
+  cat > "${TMP_ROOT}/main_shim.c" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -230,15 +282,24 @@ int main(int argc, char **argv) {
     return (rc == 0) ? 0 : ((rc >= 1 && rc <= 125) ? (int)rc : 125);
 }
 EOF
-
-"$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${TMP_ROOT}/main_shim.c" -o "${TMP_ROOT}/main_shim.o"
-"$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" -o "${TMP_ROOT}/rt_shim.o"
+  [ -f "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" ] || { echo "ERROR: --legacy-c-shim requested, but rt_shim.c not found" >&2; exit 1; }
+  "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${TMP_ROOT}/main_shim.c" -o "${TMP_ROOT}/main_shim.o"
+  "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" -o "${TMP_ROOT}/rt_shim.o"
+fi
 
 # Compile & run cross-circuit summary RTG test first (explicitly verify ns=0 and st=0)
 "$ZEDC" emit-obj "$SUMMARY_RTG" "${TMP_ROOT}/summary.o" >/dev/null
-"$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
-  "${TMP_ROOT}/main_shim.o" "${TMP_ROOT}/rt_shim.o" "${TMP_ROOT}/summary.o" \
-  -lpthread -ldl -lm -o "${TMP_ROOT}/summary.bin"
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    "$PURE_START_OBJ" "${TMP_ROOT}/summary.o" \
+    --start-group "$PURE_RT_ARCHIVE" --end-group \
+    -o "${TMP_ROOT}/summary.bin"
+  chmod 0755 "${TMP_ROOT}/summary.bin"
+else
+  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
+    "${TMP_ROOT}/main_shim.o" "${TMP_ROOT}/rt_shim.o" "${TMP_ROOT}/summary.o" \
+    -lpthread -ldl -lm -o "${TMP_ROOT}/summary.bin"
+fi
 
 set +e
 "${TMP_ROOT}/summary.bin"
@@ -254,10 +315,11 @@ fi
 
 # Compile & run all 12/12 per-circuit *_rtg_tests.zed + be_kintex7_plugin + direct-pipeline RTGs in parallel
 RTG_STATUS_FILE="${TMP_ROOT}/rtg_statuses.tsv"
-python3 - "$ZEDC" "$CC_BIN" "$TMP_ROOT" "$CIRCUIT_TESTS_DIR" "$BE_KINTEX7_PLUGIN_RTG" "$DIRECT_PIPE_RTG" "$JOBS" "$RTG_STATUS_FILE" <<'PY'
+python3 - "$ZEDC" "$CC_BIN" "$TMP_ROOT" "$CIRCUIT_TESTS_DIR" "$BE_KINTEX7_PLUGIN_RTG" "$DIRECT_PIPE_RTG" "$JOBS" "$RTG_STATUS_FILE" "$USE_LEGACY_C_SHIM" "$LD_BIN" "$PURE_RT_ARCHIVE" "$PURE_START_OBJ" <<'PY'
 import concurrent.futures, glob, os, subprocess, sys
 
-zedc, cc_bin, tmp_root, tests_dir, plugin_rtg, direct_rtg, jobs_s, out_tsv = sys.argv[1:9]
+zedc, cc_bin, tmp_root, tests_dir, plugin_rtg, direct_rtg, jobs_s, out_tsv, use_legacy_s, ld_bin, pure_ar, pure_st = sys.argv[1:13]
+use_legacy = use_legacy_s == "1"
 jobs = max(1, int(jobs_s))
 files = [
     ("circuit", f)
@@ -278,17 +340,23 @@ def run_one(item):
     p_em = subprocess.run([zedc, "emit-obj", path, obj], capture_output=True, text=True)
     if p_em.returncode != 0:
         return (kind, stem, -1, -1, f"emit-obj rc={p_em.returncode}: {(p_em.stderr or p_em.stdout).strip()[:160]}")
-    p_lk = subprocess.run(
-        [
+    if use_legacy:
+        lcmd = [
             cc_bin, "-O2", "-no-pie", "-fno-strict-aliasing",
             os.path.join(tmp_root, "main_shim.o"),
             os.path.join(tmp_root, "rt_shim.o"),
             obj, "-lpthread", "-ldl", "-lm", "-o", exe,
-        ],
-        capture_output=True, text=True,
-    )
+        ]
+    else:
+        lcmd = [
+            ld_bin, "-static", "-nostdlib", "--build-id=none", "-e", "_start",
+            pure_st, obj, "--start-group", pure_ar, "--end-group", "-o", exe,
+        ]
+    p_lk = subprocess.run(lcmd, capture_output=True, text=True)
     if p_lk.returncode != 0:
         return (kind, stem, -2, -2, f"link rc={p_lk.returncode}: {p_lk.stderr.strip()[:160]}")
+    if not use_legacy:
+        os.chmod(exe, 0o755)
     p_ns = subprocess.run([exe], capture_output=True, text=True)
     env_st = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
     p_st = subprocess.run([exe], env=env_st, capture_output=True, text=True)
@@ -589,9 +657,17 @@ main() -> int {
 EOF
 
   "$ZEDC" emit-obj "${TMP_ROOT}/emit_live_circuits.zed" "${TMP_ROOT}/emit_live_circuits.o" >/dev/null
-  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
-    "${TMP_ROOT}/main_shim.o" "${TMP_ROOT}/rt_shim.o" "${TMP_ROOT}/emit_live_circuits.o" \
-    -lpthread -ldl -lm -o "${TMP_ROOT}/emit_live_circuits.bin"
+  if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+    "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+      "$PURE_START_OBJ" "${TMP_ROOT}/emit_live_circuits.o" \
+      --start-group "$PURE_RT_ARCHIVE" --end-group \
+      -o "${TMP_ROOT}/emit_live_circuits.bin"
+    chmod 0755 "${TMP_ROOT}/emit_live_circuits.bin"
+  else
+    "$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
+      "${TMP_ROOT}/main_shim.o" "${TMP_ROOT}/rt_shim.o" "${TMP_ROOT}/emit_live_circuits.o" \
+      -lpthread -ldl -lm -o "${TMP_ROOT}/emit_live_circuits.bin"
+  fi
 
   set +e
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "${TMP_ROOT}/emit_live_circuits.bin"

@@ -16,11 +16,13 @@
 #     [--timeout SECS] [--harness-timeout SECS] \
 #     [--wasm-target wasm32-wasi|wasm32-standalone|none] [--no-wasm] \
 #     [--skip-harnesses] [--skip-live-generators] [--harnesses-only] \
-#     [--rt-shim OBJ] [--main-shim OBJ] [--cc CC] \
+#     [--pure-rt-archive A] [--pure-start-obj O] [--ld LD] [--zero-c-shim] \
+#     [--legacy-c-shim] [--rt-shim OBJ] [--main-shim OBJ] [--cc CC] \
 #     [--smoke] [--dry-run] [-h|--help]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_RELEASE_SCRIPT="$ROOT/scripts/build_pure_zed_release.sh"
 ZEDC="${ZEDC_BIN:-${ZEDC:-}}"
 LIBZED_DIR="${LIBZED_DIR:-/home/luke/Work/libzed}"
 JOBS="${FUZZ_JOBS:-}"
@@ -31,9 +33,15 @@ OUT_DIR=""
 TIMEOUT_SECS="${SELF_FUZZ_TIMEOUT:-30}"
 HARNESS_TIMEOUT_SECS="${SELF_FUZZ_HARNESS_TIMEOUT:-}"
 WASM_TARGET="wasm32-wasi"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-}"
 RT_SHIM="${RT_SHIM:-}"
 MAIN_SHIM="${MAIN_SHIM:-}"
 CC_BIN="${CC:-}"
+EXPLICIT_ZERO_C_SHIM=0
+MODE_LEGACY_C_SHIM=0
+USE_PURE_RT=1
 SMOKE=0
 DRY_RUN=0
 SKIP_HARNESSES=0
@@ -42,7 +50,7 @@ HARNESSES_ONLY=0
 UCR_BUDGET="32"
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -107,12 +115,25 @@ while [ $# -gt 0 ]; do
       SKIP_LIVE_GENS=1; shift ;;
     --harnesses-only)
       HARNESSES_ONLY=1; shift ;;
+    --pure-rt-archive)
+      [ $# -ge 2 ] || die "--pure-rt-archive requires a path"
+      PURE_RT_ARCHIVE="$2"; shift 2 ;;
+    --pure-start-obj)
+      [ $# -ge 2 ] || die "--pure-start-obj requires a path"
+      PURE_START_OBJ="$2"; shift 2 ;;
+    --ld)
+      [ $# -ge 2 ] || die "--ld requires a linker path"
+      LD_BIN="$2"; shift 2 ;;
+    --zero-c-shim)
+      EXPLICIT_ZERO_C_SHIM=1; shift ;;
+    --legacy-c-shim)
+      MODE_LEGACY_C_SHIM=1; shift ;;
     --rt-shim)
       [ $# -ge 2 ] || die "--rt-shim requires an object path"
-      RT_SHIM="$2"; shift 2 ;;
+      RT_SHIM="$2"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --main-shim)
       [ $# -ge 2 ] || die "--main-shim requires an object path"
-      MAIN_SHIM="$2"; shift 2 ;;
+      MAIN_SHIM="$2"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --cc)
       [ $# -ge 2 ] || die "--cc requires a C compiler"
       CC_BIN="$2"; shift 2 ;;
@@ -126,6 +147,16 @@ while [ $# -gt 0 ]; do
       die "unknown option: $1 (use --help)" ;;
   esac
 done
+
+if [ -n "$RT_SHIM" ] || [ -n "$MAIN_SHIM" ]; then
+  MODE_LEGACY_C_SHIM=1
+fi
+if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ] && [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  die "--zero-c-shim forbids --legacy-c-shim / --rt-shim / --main-shim"
+fi
+if [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  USE_PURE_RT=0
+fi
 
 if [ "$SMOKE" -eq 1 ]; then
   [ -n "$JOBS" ] || JOBS="2"
@@ -378,6 +409,21 @@ mkdir -p "$OUT_DIR" "$OUT_DIR/reproducers" "$WORK_DIR/bin" "$WORK_DIR/obj" \
 # `src.fuzz_smt.*` without ever writing a single file inside LIBZED_DIR.
 ln -sfn "$LIBZED_DIR/src" "$WORK_DIR/src"
 
+resolve_ld() {
+  if [ -n "$LD_BIN" ]; then
+    command -v "$LD_BIN" >/dev/null 2>&1 || die "static linker not found: $LD_BIN"
+    return 0
+  fi
+  local cand
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      return 0
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH"
+}
+
 resolve_cc() {
   if [ -n "$CC_BIN" ]; then
     command -v "$CC_BIN" >/dev/null 2>&1 || die "C compiler not found: $CC_BIN"
@@ -418,9 +464,38 @@ run_strict_harness_timed() {
 }
 
 ensure_shims() {
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    resolve_ld
+    if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ] && [ -n "$ZEDC" ]; then
+      local sib_rt
+      sib_rt="$(cd "$(dirname "$ZEDC")/.." 2>/dev/null && pwd)/lib/zed/rt"
+      if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+        PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+        PURE_START_OBJ="${sib_rt}/zed_start.o"
+      fi
+    fi
+    if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+      PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+    elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+      PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+    fi
+    if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+      [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: $BUILD_RELEASE_SCRIPT"
+      bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+        --stage-dir "$WORK_DIR/pure_rt_stage" \
+        --compiler "$ZEDC"
+      PURE_RT_ARCHIVE="$WORK_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+      PURE_START_OBJ="$WORK_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+    fi
+    [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+    [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+    return 0
+  fi
+
+  resolve_cc
   if [ -z "$RT_SHIM" ]; then
     [ -f "$ROOT/zed/selfhost/stage1_driver/rt_shim.c" ] || \
-      die "missing $ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+      die "legacy --legacy-c-shim requested, but missing $ROOT/zed/selfhost/stage1_driver/rt_shim.c (omit --legacy-c-shim to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
     "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c \
       "$ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$WORK_DIR/obj/rt_shim.o"
     RT_SHIM="$WORK_DIR/obj/rt_shim.o"
@@ -451,6 +526,14 @@ EOF
 link_native() {
   local obj="$1"
   local bin="$2"
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    run_timed "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+      "$PURE_START_OBJ" "$obj" \
+      --start-group "$PURE_RT_ARCHIVE" --end-group \
+      -o "$bin"
+    chmod 0755 "$bin"
+    return 0
+  fi
   local -a cmd=("$CC_BIN" -O2 -fno-strict-aliasing)
   if [ "$(uname -s)" = "Linux" ]; then
     cmd+=(-no-pie)
@@ -2329,7 +2412,6 @@ emit_triage_report() {
 # ==============================================================================
 # Stage 0: Toolchain & Dialect Probe
 # ==============================================================================
-resolve_cc
 ensure_shims
 detect_compiler_dialect
 

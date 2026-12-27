@@ -342,12 +342,18 @@ def prepare_support_objs(
     repo_root: Path,
     rt_obj_arg: Optional[str],
     main_obj_arg: Optional[str],
-    rt_shim_c: Path,
+    rt_shim_c: Optional[Path],
     isa: str,
-) -> Tuple[Optional[Path], Optional[Path]]:
-    """Return (rt_obj, main_obj) for linking Zed ELF objects."""
+    *,
+    zedc: Optional[Path] = None,
+    pure_rt_archive_arg: Optional[str] = None,
+    pure_start_obj_arg: Optional[str] = None,
+    ld_arg: Optional[str] = None,
+    legacy_c_shim: bool = False,
+) -> Tuple[Optional[Path], Optional[Path], bool, Optional[str]]:
+    """Return (rt_or_archive, main_or_start, use_pure_rt, ld_bin) for linking Zed ELF objects."""
     if isa == "wasm32":
-        return (None, None)
+        return (None, None, False, None)
 
     rt_obj: Optional[Path] = Path(rt_obj_arg).resolve() if rt_obj_arg else None
     main_obj: Optional[Path] = Path(main_obj_arg).resolve() if main_obj_arg else None
@@ -359,15 +365,60 @@ def prepare_support_objs(
 
     if isa != "x86_64":
         # For cross-ISA targets, only link if user provided cross rt/main objs
-        return (rt_obj, main_obj)
+        return (rt_obj, main_obj, False, None)
+
+    use_legacy = legacy_c_shim or (rt_obj is not None) or (main_obj is not None)
+    if not use_legacy:
+        ld_bin = ld_arg or os.environ.get("ZED_LD") or shutil.which("ld.lld") or shutil.which("ld")
+        if not ld_bin:
+            raise SystemExit("error: no pure static ELF linker (ld.lld or ld) found on PATH")
+        ar_p: Optional[Path] = (
+            Path(pure_rt_archive_arg).expanduser().resolve()
+            if pure_rt_archive_arg
+            else (Path(os.environ["ZED_RT_PURE_ARCHIVE"]).expanduser().resolve() if os.environ.get("ZED_RT_PURE_ARCHIVE") else None)
+        )
+        st_p: Optional[Path] = (
+            Path(pure_start_obj_arg).expanduser().resolve()
+            if pure_start_obj_arg
+            else (Path(os.environ["ZED_START_OBJ"]).expanduser().resolve() if os.environ.get("ZED_START_OBJ") else None)
+        )
+        if ar_p is None and st_p is None and zedc is not None:
+            sib = zedc.parent.parent / "lib" / "zed" / "rt"
+            if (sib / "libzed_rt_pure.a").is_file() and (sib / "zed_start.o").is_file():
+                ar_p = sib / "libzed_rt_pure.a"
+                st_p = sib / "zed_start.o"
+        elif ar_p is not None and st_p is None:
+            st_p = ar_p.parent / "zed_start.o"
+        elif ar_p is None and st_p is not None:
+            ar_p = st_p.parent / "libzed_rt_pure.a"
+        if ar_p is None or st_p is None:
+            if zedc is None:
+                raise SystemExit("error: zedc compiler path required to stage pure-Zed runtime")
+            stage_dir = work_dir / "pure_rt_stage"
+            release_sh = repo_root / "scripts" / "build_pure_zed_release.sh"
+            res = run_cmd(
+                ["bash", str(release_sh), "stage-pure-rt", "--stage-dir", str(stage_dir), "--compiler", str(zedc)],
+                timeout=300,
+            )
+            if res.returncode != 0:
+                raise SystemExit(
+                    f"error: failed to stage pure-Zed runtime:\n{res.stderr.decode(errors='replace')}"
+                )
+            ar_p = stage_dir / "lib" / "zed" / "rt" / "libzed_rt_pure.a"
+            st_p = stage_dir / "lib" / "zed" / "rt" / "zed_start.o"
+        if not ar_p.is_file() or not st_p.is_file():
+            raise SystemExit(f"error: pure-Zed runtime files missing: archive={ar_p} start={st_p}")
+        return (ar_p, st_p, True, ld_bin)
 
     cc = shutil.which("gcc") or shutil.which("clang")
     if not cc:
         raise SystemExit("error: 'gcc' or 'clang' required to compile x86_64 binaries")
 
     if rt_obj is None:
-        if not rt_shim_c.is_file():
-            raise SystemExit(f"error: rt_shim.c not found at {rt_shim_c}; pass --rt-obj explicitly")
+        if rt_shim_c is None or not rt_shim_c.is_file():
+            raise SystemExit(
+                f"error: legacy rt_shim.c not found at {rt_shim_c}; omit --legacy-c-shim to use default pure-Zed libzed_rt_pure.a + zed_start.o"
+            )
         rt_obj = work_dir / "rt_shim.o"
         res = run_cmd([
             cc, "-O3", "-march=native", "-g0", "-fno-strict-aliasing", "-fno-omit-frame-pointer",
@@ -398,7 +449,7 @@ def prepare_support_objs(
                 f"error: failed to compile main_shim.c:\n{res.stderr.decode(errors='replace')}"
             )
 
-    return (rt_obj, main_obj)
+    return (rt_obj, main_obj, False, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1234,6 +1285,8 @@ def audit_single_benchmark(
     zedc: Path,
     rt_obj: Optional[Path],
     main_obj: Optional[Path],
+    use_pure_rt: bool = True,
+    ld_bin: Optional[str] = None,
     work_dir: Path,
     isa: str,
     disasm_kind: str,
@@ -1310,12 +1363,36 @@ def audit_single_benchmark(
     # 3. Link Zed executable on x86_64
     z_bin_ok = False
     if isa == "x86_64":
-        cc = shutil.which("gcc") or shutil.which("clang")
-        assert cc and rt_obj and main_obj
-        link_res = run_cmd(
-            [cc, "-O3", "-no-pie", str(main_obj), str(rt_obj), str(z_obj), "-o", str(z_bin), "-lm"],
-            timeout=timeout,
-        )
+        assert rt_obj and main_obj
+        if use_pure_rt:
+            assert ld_bin
+            link_res = run_cmd(
+                [
+                    ld_bin,
+                    "-static",
+                    "-nostdlib",
+                    "--build-id=none",
+                    "-e",
+                    "_start",
+                    str(main_obj),
+                    str(z_obj),
+                    "--start-group",
+                    str(rt_obj),
+                    "--end-group",
+                    "-o",
+                    str(z_bin),
+                ],
+                timeout=timeout,
+            )
+            if link_res.returncode == 0 and z_bin.is_file():
+                os.chmod(z_bin, 0o755)
+        else:
+            cc = shutil.which("gcc") or shutil.which("clang")
+            assert cc
+            link_res = run_cmd(
+                [cc, "-O3", "-no-pie", str(main_obj), str(rt_obj), str(z_obj), "-o", str(z_bin), "-lm"],
+                timeout=timeout,
+            )
         if link_res.returncode != 0 or not z_bin.is_file():
             result["status"] = "zed_link_failed"
             result["errors"].append(f"Zed link failed: {link_res.stderr.decode(errors='replace')[:400]}")
@@ -1625,19 +1702,39 @@ def build_arg_parser(repo_root: Path) -> argparse.ArgumentParser:
         help="Path to pure-Zed compiler binary (zedc / stage2)",
     )
     p.add_argument(
+        "--pure-rt-archive",
+        default=None,
+        help="Path to prebuilt pure-Zed libzed_rt_pure.a (default: auto-probed or staged via stage-pure-rt)",
+    )
+    p.add_argument(
+        "--pure-start-obj",
+        default=None,
+        help="Path to prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or staged)",
+    )
+    p.add_argument(
+        "--ld",
+        default=None,
+        help="Pure static ELF linker for x86_64 Zed builds (default: ld.lld or ld)",
+    )
+    p.add_argument(
+        "--legacy-c-shim",
+        action="store_true",
+        help="Explicitly opt in to legacy rt_shim.c + cc linking while present on disk",
+    )
+    p.add_argument(
         "--rt-obj",
         default=None,
-        help="Path to precompiled rt_shim.o (if omitted on x86_64, auto-compiled once from rt_shim.c)",
+        help="Optional explicit legacy rt_shim.o path (opts out of default pure-Zed runtime)",
     )
     p.add_argument(
         "--main-obj",
         default=None,
-        help="Path to precompiled main_shim.o calling s1_init_argv + zed_main(0) (if omitted, auto-compiled once)",
+        help="Optional explicit legacy main_shim.o path (opts out of default pure-Zed runtime)",
     )
     p.add_argument(
         "--rt-shim",
         default=str(repo_root / "zed/selfhost/stage1_driver/rt_shim.c"),
-        help="Path to rt_shim.c used when --rt-obj is not supplied",
+        help="Path to legacy rt_shim.c used only when --legacy-c-shim is explicitly passed",
     )
     p.add_argument(
         "--bench-dir",
@@ -1728,8 +1825,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not selected:
         raise SystemExit("error: no benchmarks selected to audit")
 
-    rt_obj, main_obj = prepare_support_objs(
-        work_dir, repo_root, args.rt_obj, args.main_obj, Path(args.rt_shim), args.isa
+    rt_obj, main_obj, use_pure_rt, ld_bin = prepare_support_objs(
+        work_dir,
+        repo_root,
+        args.rt_obj,
+        args.main_obj,
+        Path(args.rt_shim) if args.rt_shim else None,
+        args.isa,
+        zedc=zedc,
+        pure_rt_archive_arg=args.pure_rt_archive,
+        pure_start_obj_arg=args.pure_start_obj,
+        ld_arg=args.ld,
+        legacy_c_shim=bool(args.legacy_c_shim),
     )
 
     have_perf_stat, have_perf_record = (False, False)
@@ -1761,6 +1868,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             zedc=zedc,
             rt_obj=rt_obj,
             main_obj=main_obj,
+            use_pure_rt=use_pure_rt,
+            ld_bin=ld_bin,
             work_dir=work_dir,
             isa=args.isa,
             disasm_kind=disasm_kind,

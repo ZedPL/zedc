@@ -19,9 +19,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BUILDER="${REPO_ROOT}/scripts/build_backend_dynlibs.sh"
+BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
 TEST_ZED="${REPO_ROOT}/zed/selfhost/zedc_full/tests/zabi_live_12_plugins_dlopen_rtg_tests.zed"
 RT_SHIM_C="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
 ZED_COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
+USE_LEGACY_C_SHIM="${ZED_LEGACY_C_SHIM:-0}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --compiler) ZED_COMPILER="$2"; shift 2 ;;
+    --pure-rt-archive) PURE_RT_ARCHIVE="$2"; shift 2 ;;
+    --pure-start-obj) PURE_START_OBJ="$2"; shift 2 ;;
+    --ld) LD_BIN="$2"; shift 2 ;;
+    --legacy-c-shim) USE_LEGACY_C_SHIM=1; shift ;;
+    *) echo "test_two_binary_live_dlopen.sh: FAIL: unknown option $1" >&2; exit 2 ;;
+  esac
+done
 
 die() {
   echo "test_two_binary_live_dlopen.sh: FAIL: $*" >&2
@@ -30,7 +46,11 @@ die() {
 
 [ -x "$BUILDER" ] || die "missing executable builder script: $BUILDER"
 [ -f "$TEST_ZED" ] || die "missing RTG test source: $TEST_ZED"
-[ -f "$RT_SHIM_C" ] || die "missing runtime shim C source: $RT_SHIM_C"
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  [ -f "$RT_SHIM_C" ] || die "legacy --legacy-c-shim requested, but missing runtime shim C source: $RT_SHIM_C"
+else
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+fi
 [ -x "$ZED_COMPILER" ] || die "missing executable Zed compiler: $ZED_COMPILER"
 
 for tool in nm readelf node; do
@@ -146,7 +166,9 @@ echo "==> [4/7] Compiling zabi_live_12_plugins_dlopen_rtg_tests.zed with ${ZED_C
 "$ZED_COMPILER" emit-obj "$TEST_ZED" "${BUILD_DIR}/live_12.o" >/dev/null
 [ -s "${BUILD_DIR}/live_12.o" ] || die "emit-obj produced empty object file"
 
-cat > "${BUILD_DIR}/main_shim.c" <<'EOF'
+TEST_BIN="${BIN_DIR}/zabi_live_12_plugins_dlopen_test"
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  cat > "${BUILD_DIR}/main_shim.c" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -159,14 +181,38 @@ int main(int argc, char **argv) {
     return (rc >= 1 && rc <= 123) ? (int)rc : 123;
 }
 EOF
-
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "${BUILD_DIR}/rt_shim.o"
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "${BUILD_DIR}/main_shim.c" -o "${BUILD_DIR}/main_shim.o"
-
-TEST_BIN="${BIN_DIR}/zabi_live_12_plugins_dlopen_test"
-"$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
-  "${BUILD_DIR}/main_shim.o" "${BUILD_DIR}/rt_shim.o" "${BUILD_DIR}/live_12.o" \
-  -o "$TEST_BIN" -lpthread -ldl
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "${BUILD_DIR}/rt_shim.o"
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "${BUILD_DIR}/main_shim.c" -o "${BUILD_DIR}/main_shim.o"
+  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
+    "${BUILD_DIR}/main_shim.o" "${BUILD_DIR}/rt_shim.o" "${BUILD_DIR}/live_12.o" \
+    -o "$TEST_BIN" -lpthread -ldl
+else
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    SIB_RT="$(cd "$(dirname "$ZED_COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${SIB_RT}/libzed_rt_pure.a" ] && [ -s "${SIB_RT}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${SIB_RT}/libzed_rt_pure.a"
+      PURE_START_OBJ="${SIB_RT}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "${BUILD_DIR}/pure_rt_stage" \
+      --compiler "$ZED_COMPILER"
+    PURE_RT_ARCHIVE="${BUILD_DIR}/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="${BUILD_DIR}/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    "$PURE_START_OBJ" "${BUILD_DIR}/live_12.o" \
+    --start-group "$PURE_RT_ARCHIVE" --end-group \
+    -o "$TEST_BIN"
+fi
 chmod 0755 "$TEST_BIN"
 
 echo "==> [5/7] Running live 12-plugin dlopen from <prefix>/bin/ with ZERO LD_LIBRARY_PATH & ZERO ZED_BACKEND_DIR"

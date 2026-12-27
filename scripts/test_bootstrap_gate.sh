@@ -23,25 +23,35 @@
 #   bash scripts/test_bootstrap_gate.sh --list-gates
 #
 # Environment variables:
-#   ZEDC          Candidate bootstrap compiler binary (default: /tmp/stage2_latest)
-#   ZEDI          Optional multicall `zedi` binary for REPL transcript verification (default: empty)
-#   RT_SHIM_O     Prebuilt runtime shim object (default: /tmp/rt_shim_v21.o; compiled on demand if absent)
-#   MAIN_SHIM_O   Prebuilt main shim object (default: /tmp/main_shim_p6.o; compiled on demand if absent)
-#   CC            C compiler/linker used for linking probes (default: gcc/clang/cc)
-#   GATE_TIMEOUT  Per-step timeout in seconds (default: 120)
-#   GATE_FULL_RTG Set to 1 (or pass --full-rtg) to also compile+run heavyweight compiler RTG suites
+#   ZEDC                 Candidate bootstrap compiler binary (default: /tmp/stage2_latest)
+#   ZEDI                 Optional multicall `zedi` binary for REPL transcript verification (default: empty)
+#   ZED_RT_PURE_ARCHIVE  Optional prebuilt pure-Zed libzed_rt_pure.a (default: auto-probed or built via stage-pure-rt)
+#   ZED_START_OBJ        Optional prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or built via stage-pure-rt)
+#   ZED_LD               Pure static ELF linker (default: ld.lld or ld; zero C shims)
+#   RT_SHIM_O            Optional explicit legacy runtime shim object (opts out of default pure-Zed runtime)
+#   MAIN_SHIM_O          Optional explicit legacy main shim object (opts out of default pure-Zed runtime)
+#   CC                   C compiler/linker used only in explicit --legacy-c-shim mode
+#   GATE_TIMEOUT         Per-step timeout in seconds (default: 120)
+#   GATE_FULL_RTG        Set to 1 (or pass --full-rtg) to also compile+run heavyweight compiler RTG suites
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 ZEDI="${ZEDI:-}"
-RT_SHIM_O="${RT_SHIM_O:-/tmp/rt_shim_v21.o}"
-MAIN_SHIM_O="${MAIN_SHIM_O:-/tmp/main_shim_p6.o}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-}"
+RT_SHIM_O="${RT_SHIM_O:-}"
+MAIN_SHIM_O="${MAIN_SHIM_O:-}"
 CC_BIN="${CC:-}"
 GATE_TIMEOUT="${GATE_TIMEOUT:-120}"
 GATE_FULL_RTG="${GATE_FULL_RTG:-0}"
 MODE_LIST_GATES=0
+EXPLICIT_ZERO_C_SHIM=0
+MODE_LEGACY_C_SHIM=0
+USE_PURE_RT=1
 
 RTG_D8="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_d8_bootstrap_gate_rtg_tests.zed"
 RTG_C61="$REPO_ROOT/zed/selfhost/stage1_driver/tests/audit_claude_c59_c61_c63_wasm_runtime_rtg_tests.zed"
@@ -55,7 +65,7 @@ WASM_C61_SCRIPT="$REPO_ROOT/scripts/test_wasm_c61_wasmtime_parity.sh"
 RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 
 usage() {
-  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 list_gates() {
@@ -90,12 +100,25 @@ while [ $# -gt 0 ]; do
     --zedi)
       [ $# -ge 2 ] || { echo "ERROR: --zedi requires a path" >&2; exit 2; }
       ZEDI="$2"; shift 2 ;;
+    --pure-rt-archive)
+      [ $# -ge 2 ] || { echo "ERROR: --pure-rt-archive requires a path" >&2; exit 2; }
+      PURE_RT_ARCHIVE="$2"; shift 2 ;;
+    --pure-start-obj)
+      [ $# -ge 2 ] || { echo "ERROR: --pure-start-obj requires a path" >&2; exit 2; }
+      PURE_START_OBJ="$2"; shift 2 ;;
+    --ld)
+      [ $# -ge 2 ] || { echo "ERROR: --ld requires a linker" >&2; exit 2; }
+      LD_BIN="$2"; shift 2 ;;
+    --zero-c-shim)
+      EXPLICIT_ZERO_C_SHIM=1; shift ;;
+    --legacy-c-shim)
+      MODE_LEGACY_C_SHIM=1; shift ;;
     --rt-shim)
       [ $# -ge 2 ] || { echo "ERROR: --rt-shim requires a path" >&2; exit 2; }
-      RT_SHIM_O="$2"; shift 2 ;;
+      RT_SHIM_O="$2"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --main-shim)
       [ $# -ge 2 ] || { echo "ERROR: --main-shim requires a path" >&2; exit 2; }
-      MAIN_SHIM_O="$2"; shift 2 ;;
+      MAIN_SHIM_O="$2"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --cc)
       [ $# -ge 2 ] || { echo "ERROR: --cc requires a compiler" >&2; exit 2; }
       CC_BIN="$2"; shift 2 ;;
@@ -116,6 +139,17 @@ done
 if [ "$MODE_LIST_GATES" -eq 1 ]; then
   list_gates
   exit 0
+fi
+
+if [ -n "$RT_SHIM_O" ] || [ -n "$MAIN_SHIM_O" ]; then
+  MODE_LEGACY_C_SHIM=1
+fi
+if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ] && [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  echo "[FAIL] --zero-c-shim forbids --legacy-c-shim / --rt-shim / --main-shim" >&2
+  exit 1
+fi
+if [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  USE_PURE_RT=0
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_bootstrap_gate.XXXXXX")"
@@ -146,6 +180,21 @@ pass_step() {
 fail_step() {
   FAIL_COUNT=$((FAIL_COUNT + 1))
   echo "[FAIL] $*" >&2
+}
+
+resolve_ld() {
+  if [ -n "$LD_BIN" ]; then
+    command -v "$LD_BIN" >/dev/null 2>&1 || die "static linker not found: $LD_BIN"
+    return 0
+  fi
+  local cand
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      return 0
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH"
 }
 
 resolve_cc() {
@@ -198,15 +247,44 @@ emit_obj_file() {
 }
 
 ensure_shims() {
-  if [ ! -f "$RT_SHIM_O" ]; then
-    [ -f "$RT_SHIM_C" ] || die "RT_SHIM_O missing ($RT_SHIM_O) and rt_shim.c not found ($RT_SHIM_C)"
-    echo "[INFO] Prebuilt RT_SHIM_O not found at $RT_SHIM_O; compiling rt_shim.c into $TMP_DIR/rt_shim.o..."
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    resolve_ld
+    if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ] && [ -n "$ZEDC" ]; then
+      local sib_rt
+      sib_rt="$(cd "$(dirname "$ZEDC")/.." 2>/dev/null && pwd)/lib/zed/rt"
+      if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+        PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+        PURE_START_OBJ="${sib_rt}/zed_start.o"
+      fi
+    fi
+    if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+      PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+    elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+      PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+    fi
+    if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+      [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: $BUILD_RELEASE_SCRIPT"
+      bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+        --stage-dir "$TMP_DIR/pure_rt_stage" \
+        --compiler "$ZEDC"
+      PURE_RT_ARCHIVE="$TMP_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+      PURE_START_OBJ="$TMP_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+    fi
+    [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+    [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+    return 0
+  fi
+
+  resolve_cc
+  if [ -z "$RT_SHIM_O" ] || [ ! -f "$RT_SHIM_O" ]; then
+    [ -f "$RT_SHIM_C" ] || die "legacy --legacy-c-shim requested, but RT_SHIM_O missing ($RT_SHIM_O) and rt_shim.c not found ($RT_SHIM_C); omit --legacy-c-shim to use pure-Zed libzed_rt_pure.a + zed_start.o"
+    echo "[INFO] Prebuilt RT_SHIM_O not found at ${RT_SHIM_O:-<unset>}; compiling rt_shim.c into $TMP_DIR/rt_shim.o..."
     RT_SHIM_O="$TMP_DIR/rt_shim.o"
     "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$RT_SHIM_O"
   fi
 
-  if [ ! -f "$MAIN_SHIM_O" ]; then
-    echo "[INFO] Prebuilt MAIN_SHIM_O not found at $MAIN_SHIM_O; compiling main_shim.c into $TMP_DIR/main_shim.o..."
+  if [ -z "$MAIN_SHIM_O" ] || [ ! -f "$MAIN_SHIM_O" ]; then
+    echo "[INFO] Prebuilt MAIN_SHIM_O not found at ${MAIN_SHIM_O:-<unset>}; compiling main_shim.c into $TMP_DIR/main_shim.o..."
     local main_c="$TMP_DIR/main_shim.c"
     cat >"$main_c" <<'EOF'
 #include <stdint.h>
@@ -243,18 +321,24 @@ compile_and_run_both() {
     return 1
   fi
 
-  local -a link_cmd=("$CC_BIN" -O2 -fno-strict-aliasing)
-  if [ "$(uname -s)" = "Linux" ]; then
-    link_cmd+=(-no-pie)
-  fi
-  link_cmd+=("$MAIN_SHIM_O" "$RT_SHIM_O" "$obj_path" -o "$bin_path")
-  if [ "$(uname -s)" = "Linux" ]; then
-    link_cmd+=(-lpthread -ldl -lm)
+  local -a link_cmd=()
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    link_cmd=("$LD_BIN" -static -nostdlib --build-id=none -e _start "$PURE_START_OBJ" "$obj_path" --start-group "$PURE_RT_ARCHIVE" --end-group -o "$bin_path")
+  else
+    link_cmd=("$CC_BIN" -O2 -fno-strict-aliasing)
+    if [ "$(uname -s)" = "Linux" ]; then
+      link_cmd+=(-no-pie)
+    fi
+    link_cmd+=("$MAIN_SHIM_O" "$RT_SHIM_O" "$obj_path" -o "$bin_path")
+    if [ "$(uname -s)" = "Linux" ]; then
+      link_cmd+=(-lpthread -ldl -lm)
+    fi
   fi
   if ! run_timed "${link_cmd[@]}" >"$log_path" 2>&1; then
     fail_step "$label: link failed ($(head -n 5 "$log_path" | tr '\n' ' '))"
     return 1
   fi
+  chmod 0755 "$bin_path"
 
   local rc=0
   run_timed "$bin_path" >"$log_path" 2>&1 || rc=$?
@@ -436,9 +520,17 @@ verify_c61_wasm_parity() {
 
   local c61_log="$TMP_DIR/gate3g_c61.log"
   if [ -x "$WASM_C61_SCRIPT" ] && [ -n "$wasm_validate_bin" ] && [ -n "$wasmtime_bin" ]; then
-    if ZEDC="$ZEDC" RT_OBJ="$RT_SHIM_O" MAIN_OBJ="$MAIN_SHIM_O" \
-       WASM_VALIDATE="$wasm_validate_bin" WASMTIME="$wasmtime_bin" CC="$CC_BIN" \
-       run_timed bash "$WASM_C61_SCRIPT" >"$c61_log" 2>&1; then
+    local c61_rc=0
+    if [ "$USE_PURE_RT" -eq 1 ]; then
+      ZEDC="$ZEDC" ZED_RT_PURE_ARCHIVE="$PURE_RT_ARCHIVE" ZED_START_OBJ="$PURE_START_OBJ" ZED_LD="$LD_BIN" \
+        WASM_VALIDATE="$wasm_validate_bin" WASMTIME="$wasmtime_bin" \
+        run_timed bash "$WASM_C61_SCRIPT" >"$c61_log" 2>&1 || c61_rc=$?
+    else
+      ZEDC="$ZEDC" RT_OBJ="$RT_SHIM_O" MAIN_OBJ="$MAIN_SHIM_O" \
+        WASM_VALIDATE="$wasm_validate_bin" WASMTIME="$wasmtime_bin" CC="$CC_BIN" \
+        run_timed bash "$WASM_C61_SCRIPT" >"$c61_log" 2>&1 || c61_rc=$?
+    fi
+    if [ "$c61_rc" -eq 0 ]; then
       pass_step "Gate 3g: C61 live Wasm32/WASI vs native wasmtime parity suite (19 cases, wasm-validate=ALL_OK)"
     else
       fail_step "Gate 3g: C61 live Wasm32/WASI parity failed ($(tail -n 5 "$c61_log" | tr '\n' ' '))"
@@ -604,14 +696,19 @@ EOF
 echo "=== Zed Automated Bootstrap Regression Gate (D8 + Claude Top-10 + Luke 8-line zedi) ==="
 echo "ZEDC=$ZEDC"
 echo "ZEDI=${ZEDI:-<unset>}"
-echo "RT_SHIM_O=$RT_SHIM_O"
-echo "MAIN_SHIM_O=$MAIN_SHIM_O"
+echo "USE_PURE_RT=$USE_PURE_RT"
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  echo "PURE_RT_ARCHIVE=${PURE_RT_ARCHIVE:-<auto>}"
+  echo "PURE_START_OBJ=${PURE_START_OBJ:-<auto>}"
+else
+  echo "RT_SHIM_O=${RT_SHIM_O:-<auto>}"
+  echo "MAIN_SHIM_O=${MAIN_SHIM_O:-<auto>}"
+fi
 echo "GATE_TIMEOUT=$GATE_TIMEOUT GATE_FULL_RTG=$GATE_FULL_RTG"
 
 [ -x "$ZEDC" ] || die "ZEDC compiler binary not executable: $ZEDC"
 [ -f "$RTG_D8" ] || die "missing D8 bootstrap gate RTG test: $RTG_D8"
 
-resolve_cc
 detect_emit_obj_mode
 ensure_shims
 

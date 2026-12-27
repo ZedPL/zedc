@@ -274,21 +274,78 @@ def build_payload_tar_xz(
     repo_root: Path,
     zedc_path: Path,
     libzed_dir: Path,
+    pure_rt_archive: Path | None = None,
+    pure_start_obj: Path | None = None,
+    legacy_c_shim: bool = False,
 ) -> bytes:
-    """Create a compressed tar.xz payload with zedc, runner, rt_shim.c, self_fuzz/v2 (incl. fuzz_ecs_4_pillars_gen.zed), domain harnesses, and libzed/src/fuzz_smt."""
+    """Create a compressed tar.xz payload with zedc, runner, pure-Zed runtime (libzed_rt_pure.a + zed_start.o or pure-Zed RT sources), self_fuzz/v2 (incl. fuzz_ecs_4_pillars_gen.zed), domain harnesses, and libzed/src/fuzz_smt."""
     runner = repo_root / "scripts" / "run_bootstrapped_self_fuzz.sh"
-    rt_shim = repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
     ecs_gen = repo_root / "zed" / "tooling" / "self_fuzz" / "fuzz_ecs_4_pillars_gen.zed"
     fuzz_smt_dir = libzed_dir / "src" / "fuzz_smt"
-    for req in (zedc_path, runner, rt_shim, ecs_gen, fuzz_smt_dir):
+    for req in (zedc_path, runner, ecs_gen, fuzz_smt_dir):
         if not req.exists():
             raise FileNotFoundError(f"missing required payload input: {req}")
+
+    # Resolve optional prebuilt pure-Zed runtime bundle (explicit args -> env -> sibling lib/zed/rt/).
+    ar_path = pure_rt_archive
+    st_path = pure_start_obj
+    if ar_path is None and os.environ.get("ZED_RT_PURE_ARCHIVE"):
+        ar_path = Path(os.environ["ZED_RT_PURE_ARCHIVE"]).expanduser()
+    if st_path is None and os.environ.get("ZED_START_OBJ"):
+        st_path = Path(os.environ["ZED_START_OBJ"]).expanduser()
+    if ar_path is None and st_path is None:
+        sib_rt = zedc_path.parent.parent / "lib" / "zed" / "rt"
+        if (sib_rt / "libzed_rt_pure.a").is_file() and (sib_rt / "zed_start.o").is_file():
+            ar_path = sib_rt / "libzed_rt_pure.a"
+            st_path = sib_rt / "zed_start.o"
+    elif ar_path is not None and st_path is None:
+        st_path = ar_path.parent / "zed_start.o"
+    elif ar_path is None and st_path is not None:
+        ar_path = st_path.parent / "libzed_rt_pure.a"
+
+    rt_shim: Path | None = None
+    if legacy_c_shim:
+        rt_shim = repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
+        if not rt_shim.is_file():
+            raise FileNotFoundError(
+                f"legacy --legacy-c-shim requested, but missing {rt_shim}; omit --legacy-c-shim for pure-Zed runtime"
+            )
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:xz") as tf:
         tf.add(str(zedc_path), arcname="payload/bin/zedc")
         tf.add(str(runner), arcname="payload/repo/scripts/run_bootstrapped_self_fuzz.sh")
-        tf.add(str(rt_shim), arcname="payload/repo/zed/selfhost/stage1_driver/rt_shim.c")
+
+        if ar_path is not None and st_path is not None and ar_path.is_file() and st_path.is_file():
+            tf.add(str(ar_path), arcname="payload/lib/zed/rt/libzed_rt_pure.a")
+            tf.add(str(st_path), arcname="payload/lib/zed/rt/zed_start.o")
+        elif not legacy_c_shim:
+            # Pack pure-Zed runtime build inputs so the Colab VM builds libzed_rt_pure.a + zed_start.o cleanly with 0 C shims.
+            for rel_rt_file in (
+                "scripts/build_pure_zed_release.sh",
+                "scripts/build_and_test_unified_libzed_rt_pure.py",
+                "zed/prelude/zed.manifest",
+                "zed/selfhost/zed.manifest",
+                "zed/selfhost/stage1_driver/zero_shim_cli/zero_shim_tty_elf_emit.zed",
+            ):
+                full_rt = repo_root / rel_rt_file
+                if full_rt.is_file():
+                    tf.add(str(full_rt), arcname=f"payload/repo/{rel_rt_file}")
+            for rel_rt_dir in (
+                "zed/prelude/rt_exports_s1_abi",
+                "zed/prelude/rt_exports_s1_coll",
+                "zed/prelude/rt_exports_s1_full",
+                "zed/prelude/rt_exports_s1_num",
+                "zed/prelude/rt_exports_num",
+                "zed/prelude/rt_exports_s1_gap",
+                "zed/prelude/rt_exports_s1_ecs",
+                "zed/prelude/rt_exports_s1_tail",
+                "zed/prelude/rt_unified_pure",
+            ):
+                _add_tree_files(tf, repo_root, repo_root / rel_rt_dir, "payload/repo", include_tests=False)
+
+        if rt_shim is not None:
+            tf.add(str(rt_shim), arcname="payload/repo/zed/selfhost/stage1_driver/rt_shim.c")
 
         # Pack libzed manifest + src/fuzz_smt (including RTG tests).
         libzed_manifest = libzed_dir / "zed.manifest"
@@ -351,8 +408,8 @@ cleanup_remote() {{
 }}
 trap cleanup_remote EXIT
 
-if ! command -v gcc >/dev/null 2>&1; then
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc binutils >/dev/null
+if ! command -v ld >/dev/null 2>&1 || ! command -v ar >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq binutils >/dev/null
 fi
 
 base64 -d <<'__PAYLOAD_B64__' | tar -xJf - -C "$WORK"
@@ -360,11 +417,18 @@ base64 -d <<'__PAYLOAD_B64__' | tar -xJf - -C "$WORK"
 __PAYLOAD_B64__
 
 chmod +x "$WORK/payload/bin/zedc" "$WORK/payload/repo/scripts/run_bootstrapped_self_fuzz.sh"
+[ -f "$WORK/payload/repo/scripts/build_pure_zed_release.sh" ] && chmod +x "$WORK/payload/repo/scripts/build_pure_zed_release.sh" || true
+
+PURE_RT_ARGS=()
+if [ -s "$WORK/payload/lib/zed/rt/libzed_rt_pure.a" ] && [ -s "$WORK/payload/lib/zed/rt/zed_start.o" ]; then
+  PURE_RT_ARGS+=(--pure-rt-archive "$WORK/payload/lib/zed/rt/libzed_rt_pure.a" --pure-start-obj "$WORK/payload/lib/zed/rt/zed_start.o")
+fi
 
 FUZZ_RC=0
 timeout --kill-after=10 {cmd_budget} bash "$WORK/payload/repo/scripts/run_bootstrapped_self_fuzz.sh" \\
   --zedc "$WORK/payload/bin/zedc" \\
   --libzed-dir "$WORK/payload/libzed" \\
+  "${{PURE_RT_ARGS[@]}}" \\
   --jobs {spec.jobs_per_shard} \\
   --iters {spec.iters} \\
   --seed {spec.seed_start} \\
@@ -630,6 +694,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip 16-generator self_fuzz live corpus emitter (incl. fuzz_ecs_4_pillars_gen.zed) on Colab shards",
     )
+    ap.add_argument(
+        "--pure-rt-archive",
+        default=os.environ.get("ZED_RT_PURE_ARCHIVE") or None,
+        help="Optional prebuilt pure-Zed libzed_rt_pure.a packed into Colab payload (zero C shims)",
+    )
+    ap.add_argument(
+        "--pure-start-obj",
+        default=os.environ.get("ZED_START_OBJ") or None,
+        help="Optional prebuilt pure-Zed CRT-free zed_start.o packed into Colab payload",
+    )
+    ap.add_argument(
+        "--legacy-c-shim",
+        action="store_true",
+        help="Explicitly opt into packing legacy rt_shim.c while present on disk",
+    )
     ap.add_argument("--fleet-dir", default=None, help="Path to gemini-fleet directory or fleet_resources.py")
     ap.add_argument("--json", action="store_true", help="Print structured JSON output")
     return ap.parse_args(argv)
@@ -847,6 +926,9 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=repo_root,
         zedc_path=zedc_path,
         libzed_dir=libzed_dir,
+        pure_rt_archive=Path(args.pure_rt_archive).expanduser().resolve() if args.pure_rt_archive else None,
+        pure_start_obj=Path(args.pure_start_obj).expanduser().resolve() if args.pure_start_obj else None,
+        legacy_c_shim=bool(args.legacy_c_shim),
     )
     payload_b64 = base64.b64encode(payload_bytes).decode("ascii")
 

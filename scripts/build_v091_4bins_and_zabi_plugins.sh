@@ -800,15 +800,26 @@ STAGED_PURE_AR=""
 STAGED_PURE_START=""
 if [ "$DYNLIB_FMT" != "wasm" ]; then
   [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: ${BUILD_RELEASE_SCRIPT}"
-  RT_STAGE_PREFIX="${WORK_DIR}/pure_rt_stage"
-  STAGE_ARGS=(stage-pure-rt --stage-dir "$RT_STAGE_PREFIX" --compiler "$COMPILER_BIN")
-  [ -n "$PURE_RT_ARCHIVE" ] && STAGE_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
-  [ -n "$PURE_START_OBJ" ] && STAGE_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
-  bash "$BUILD_RELEASE_SCRIPT" "${STAGE_ARGS[@]}"
-  mkdir -p "$RT_DIR"
-  cp "${RT_STAGE_PREFIX}/lib/zed/rt/libzed_rt_pure.a" "${RT_DIR}/libzed_rt_pure.a"
-  cp "${RT_STAGE_PREFIX}/lib/zed/rt/zed_start.o" "${RT_DIR}/zed_start.o"
-  chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
+  if [ "$VERIFY_PLUGINS" -eq 0 ] && ! command -v nm >/dev/null 2>&1 \
+    && [ -n "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ] \
+    && [ -s "$PURE_RT_ARCHIVE" ] && [ -s "$PURE_START_OBJ" ]; then
+    is_forbidden_zero_c_shim_token "$PURE_RT_ARCHIVE" && die "Zero-C-Shim forbids archive: ${PURE_RT_ARCHIVE}"
+    is_forbidden_zero_c_shim_token "$PURE_START_OBJ" && die "Zero-C-Shim forbids start obj: ${PURE_START_OBJ}"
+    mkdir -p "$RT_DIR"
+    cp "$PURE_RT_ARCHIVE" "${RT_DIR}/libzed_rt_pure.a"
+    cp "$PURE_START_OBJ" "${RT_DIR}/zed_start.o"
+    chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
+  else
+    RT_STAGE_PREFIX="${WORK_DIR}/pure_rt_stage"
+    STAGE_ARGS=(stage-pure-rt --stage-dir "$RT_STAGE_PREFIX" --compiler "$COMPILER_BIN")
+    [ -n "$PURE_RT_ARCHIVE" ] && STAGE_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
+    [ -n "$PURE_START_OBJ" ] && STAGE_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
+    bash "$BUILD_RELEASE_SCRIPT" "${STAGE_ARGS[@]}"
+    mkdir -p "$RT_DIR"
+    cp "${RT_STAGE_PREFIX}/lib/zed/rt/libzed_rt_pure.a" "${RT_DIR}/libzed_rt_pure.a"
+    cp "${RT_STAGE_PREFIX}/lib/zed/rt/zed_start.o" "${RT_DIR}/zed_start.o"
+    chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
+  fi
   STAGED_PURE_AR="${RT_DIR}/libzed_rt_pure.a"
   STAGED_PURE_START="${RT_DIR}/zed_start.o"
 fi

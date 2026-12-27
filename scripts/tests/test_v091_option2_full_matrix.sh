@@ -21,7 +21,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 ZED_COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
+BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
 RT_SHIM_C="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
+USE_LEGACY_C_SHIM="${ZED_LEGACY_C_SHIM:-0}"
 LIVE_DLOPEN_SCRIPT="${REPO_ROOT}/scripts/tests/test_two_binary_live_dlopen.sh"
 LEAN_CHECK_SCRIPT="${REPO_ROOT}/scripts/check_lean_proofs.sh"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
@@ -35,7 +40,11 @@ die() {
 }
 
 [ -x "$ZED_COMPILER" ] || die "missing executable Zed compiler: $ZED_COMPILER"
-[ -f "$RT_SHIM_C" ] || die "missing runtime shim C source: $RT_SHIM_C"
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  [ -f "$RT_SHIM_C" ] || die "legacy ZED_LEGACY_C_SHIM=1 requested, but missing runtime shim C source: $RT_SHIM_C"
+else
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+fi
 [ -x "$LIVE_DLOPEN_SCRIPT" ] || die "missing executable live dlopen test: $LIVE_DLOPEN_SCRIPT"
 [ -x "$LEAN_CHECK_SCRIPT" ] || die "missing executable Lean checker: $LEAN_CHECK_SCRIPT"
 
@@ -71,8 +80,8 @@ trap cleanup EXIT
 BUILD_DIR="${TMP_ROOT}/build"
 mkdir -p "$BUILD_DIR"
 
-# Compile shared rt_shim.o and main_shim.o once for all native RTG tests.
-cat > "${BUILD_DIR}/main_shim.c" <<'EOF'
+if [ "$USE_LEGACY_C_SHIM" = "1" ]; then
+  cat > "${BUILD_DIR}/main_shim.c" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -85,11 +94,34 @@ int main(int argc, char **argv) {
     return (rc >= 1 && rc <= 125) ? (int)rc : 125;
 }
 EOF
-
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing \
-  -c "$RT_SHIM_C" -o "${BUILD_DIR}/rt_shim.o"
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing \
-  -c "${BUILD_DIR}/main_shim.c" -o "${BUILD_DIR}/main_shim.o"
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing \
+    -c "$RT_SHIM_C" -o "${BUILD_DIR}/rt_shim.o"
+  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing \
+    -c "${BUILD_DIR}/main_shim.c" -o "${BUILD_DIR}/main_shim.o"
+else
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    SIB_RT="$(cd "$(dirname "$ZED_COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${SIB_RT}/libzed_rt_pure.a" ] && [ -s "${SIB_RT}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${SIB_RT}/libzed_rt_pure.a"
+      PURE_START_OBJ="${SIB_RT}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "${BUILD_DIR}/pure_rt_stage" \
+      --compiler "$ZED_COMPILER"
+    PURE_RT_ARCHIVE="${BUILD_DIR}/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="${BUILD_DIR}/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+  export ZED_RT_PURE_ARCHIVE="$PURE_RT_ARCHIVE" ZED_START_OBJ="$PURE_START_OBJ" ZED_LD="$LD_BIN"
+fi
 
 # Run a batch of .zed RTG tests in parallel: fmt --check, check, emit-obj, link, ns=0, st=0.
 run_zed_rtg_group() {
@@ -102,11 +134,12 @@ run_zed_rtg_group() {
     die "${label}: expected at least ${min_expected} .zed test files, found ${count}"
   fi
   echo "==> ${label} (${count} tests; fmt --check + check + emit-obj + ns=0 + st=0)"
-  python3 - "$REPO_ROOT" "$ZED_COMPILER" "$CC_BIN" "$BUILD_DIR" "$JOBS" "$label" "${files[@]}" <<'PY'
+  python3 - "$REPO_ROOT" "$ZED_COMPILER" "$CC_BIN" "$BUILD_DIR" "$JOBS" "$label" "$USE_LEGACY_C_SHIM" "$LD_BIN" "$PURE_RT_ARCHIVE" "$PURE_START_OBJ" "${files[@]}" <<'PY'
 import concurrent.futures, os, subprocess, sys
 
-repo_root, zedc, cc_bin, build_dir, jobs_s, label = sys.argv[1:7]
-files = sys.argv[7:]
+repo_root, zedc, cc_bin, build_dir, jobs_s, label, use_legacy_s, ld_bin, pure_ar, pure_st = sys.argv[1:11]
+files = sys.argv[11:]
+use_legacy = use_legacy_s == "1"
 jobs = max(1, int(jobs_s))
 rt_o = os.path.join(build_dir, "rt_shim.o")
 main_o = os.path.join(build_dir, "main_shim.o")
@@ -141,14 +174,18 @@ def run_one(item):
             msg = (p_emit.stdout + "\n" + p_emit.stderr).strip()[:240]
             return (rel, f"emit-obj failed (rc={p_emit.returncode}): {msg}")
 
-        p_lnk = subprocess.run(
-            [cc_bin, "-O2", "-no-pie", "-fno-strict-aliasing", main_o, rt_o, obj, "-o", exe,
-             "-lpthread", "-ldl", "-lm"],
-            capture_output=True, text=True, timeout=60,
-        )
+        if use_legacy:
+            lcmd = [cc_bin, "-O2", "-no-pie", "-fno-strict-aliasing", main_o, rt_o, obj, "-o", exe,
+                    "-lpthread", "-ldl", "-lm"]
+        else:
+            lcmd = [ld_bin, "-static", "-nostdlib", "--build-id=none", "-e", "_start",
+                    pure_st, obj, "--start-group", pure_ar, "--end-group", "-o", exe]
+        p_lnk = subprocess.run(lcmd, capture_output=True, text=True, timeout=60)
         if p_lnk.returncode != 0:
             msg = (p_lnk.stdout + "\n" + p_lnk.stderr).strip()[:240]
             return (rel, f"link failed (rc={p_lnk.returncode}): {msg}")
+        if not use_legacy:
+            os.chmod(exe, 0o755)
 
         env_ns = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1")
         env_ns.pop("ZED_RT_STRICT", None)

@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 # End-to-end live differential verification harness for Claude C61 / C59 / C60 / C63 (Wasm32/WASI).
 #
-# Compiles real Zed programs to BOTH native x86-64 (via `$ZEDC emit-obj` + link with `$MAIN_OBJ` and
-# `$RT_OBJ`) AND Wasm32/WASI (via `$ZEDC emit-wasm`), validates EVERY emitted `.wasm` binary with
+# Compiles real Zed programs to BOTH native x86-64 (default: pure-Zed `libzed_rt_pure.a` +
+# `zed_start.o` via `ld.lld`/`ld -static -nostdlib`; explicit `RT_OBJ`/`MAIN_OBJ` legacy fallback)
+# AND Wasm32/WASI (via `$ZEDC emit-wasm`), validates EVERY emitted `.wasm` binary with
 # `wasm-validate`, executes it with `wasmtime`, and compares stdout, exit codes, and checked-overflow
 # trap behavior against native x86-64 across all 13 rows of `CLAUDE_AUDIT.md` C61 plus monotonic clock,
 # RFC 3629 UTF-8 validation, surrogate rejection, `f2i` NaN/out-of-range handling, and C60 WASI exit
 # status normalization.
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
-RT_OBJ="${RT_OBJ:-/tmp/rt_shim_v21.o}"
-MAIN_OBJ="${MAIN_OBJ:-/tmp/main_shim_p6.o}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-}"
+RT_OBJ="${RT_OBJ:-}"
+MAIN_OBJ="${MAIN_OBJ:-}"
+USE_PURE_RT=1
+if [ -n "$RT_OBJ" ] || [ -n "$MAIN_OBJ" ]; then
+  USE_PURE_RT=0
+fi
 
 WASM_VALIDATE="${WASM_VALIDATE:-/usr/bin/wasm-validate}"
 if [ ! -x "$WASM_VALIDATE" ]; then
@@ -24,10 +34,19 @@ if [ ! -x "$WASMTIME" ]; then
 fi
 
 CC_BIN="${CC:-}"
-if [ -z "$CC_BIN" ]; then
+if [ "$USE_PURE_RT" -eq 0 ] && [ -z "$CC_BIN" ]; then
   for cand in gcc clang cc; do
     if command -v "$cand" >/dev/null 2>&1; then
       CC_BIN="$cand"
+      break
+    fi
+  done
+fi
+
+if [ "$USE_PURE_RT" -eq 1 ] && [ -z "$LD_BIN" ]; then
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
       break
     fi
   done
@@ -39,11 +58,15 @@ die() {
 }
 
 [ -x "$ZEDC" ] || die "ZEDC not found or not executable: $ZEDC"
-[ -f "$RT_OBJ" ] || die "RT_OBJ not found: $RT_OBJ"
-[ -f "$MAIN_OBJ" ] || die "MAIN_OBJ not found: $MAIN_OBJ"
 [ -n "$WASM_VALIDATE" ] && [ -x "$WASM_VALIDATE" ] || die "wasm-validate not found or not executable"
 [ -n "$WASMTIME" ] && [ -x "$WASMTIME" ] || die "wasmtime not found or not executable"
-[ -n "$CC_BIN" ] || die "no C compiler found (tried gcc, clang, cc)"
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+else
+  [ -f "$RT_OBJ" ] || die "RT_OBJ not found: $RT_OBJ"
+  [ -f "$MAIN_OBJ" ] || die "MAIN_OBJ not found: $MAIN_OBJ"
+  [ -n "$CC_BIN" ] || die "no C compiler found (tried gcc, clang, cc)"
+fi
 
 TMP_DIR="/tmp/zed_wasm_c61_parity_$$"
 cleanup() {
@@ -51,6 +74,30 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$TMP_DIR"
+
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    sib_rt="$(cd "$(dirname "$ZEDC")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+      PURE_START_OBJ="${sib_rt}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "$TMP_DIR/pure_rt_stage" \
+      --compiler "$ZEDC"
+    PURE_RT_ARCHIVE="$TMP_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="$TMP_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+fi
 
 PASS_CNT=0
 FAIL_CNT=0
@@ -76,7 +123,16 @@ compile_native() {
     record_fail "$name" "native emit-obj failed: $(tr '\n' ' ' <"$cerr")"
     return 1
   fi
-  if ! "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$MAIN_OBJ" "$RT_OBJ" "$obj" -o "$bin" 2>>"$cerr"; then
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    if ! "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+        "$PURE_START_OBJ" "$obj" \
+        --start-group "$PURE_RT_ARCHIVE" --end-group \
+        -o "$bin" 2>>"$cerr"; then
+      record_fail "$name" "native pure-Zed link failed: $(tr '\n' ' ' <"$cerr")"
+      return 1
+    fi
+    chmod 0755 "$bin"
+  elif ! "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$MAIN_OBJ" "$RT_OBJ" "$obj" -o "$bin" 2>>"$cerr"; then
     record_fail "$name" "native link failed: $(tr '\n' ' ' <"$cerr")"
     return 1
   fi

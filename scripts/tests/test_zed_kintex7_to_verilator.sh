@@ -15,11 +15,16 @@ unset BASH_ENV || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HARNESS="${REPO_ROOT}/scripts/test_kintex7_bitstream_sim.sh"
+BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
 
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 if [ ! -x "$ZEDC" ]; then
   ZEDC="$(command -v zedc 2>/dev/null || true)"
 fi
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
+USE_LEGACY_C_SHIM=0
 
 CC_BIN="${CC:-}"
 if [ -z "$CC_BIN" ]; then
@@ -44,8 +49,27 @@ while [ "$#" -gt 0 ]; do
       ZEDC="$2"
       shift 2
       ;;
+    --pure-rt-archive)
+      [ "$#" -ge 2 ] || { echo "ERROR: --pure-rt-archive requires a path" >&2; exit 2; }
+      PURE_RT_ARCHIVE="$2"
+      shift 2
+      ;;
+    --pure-start-obj)
+      [ "$#" -ge 2 ] || { echo "ERROR: --pure-start-obj requires a path" >&2; exit 2; }
+      PURE_START_OBJ="$2"
+      shift 2
+      ;;
+    --ld)
+      [ "$#" -ge 2 ] || { echo "ERROR: --ld requires a linker" >&2; exit 2; }
+      LD_BIN="$2"
+      shift 2
+      ;;
+    --legacy-c-shim)
+      USE_LEGACY_C_SHIM=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: scripts/tests/test_zed_kintex7_to_verilator.sh [--compiler <zedc>] [--out-bit <path>]"
+      echo "Usage: scripts/tests/test_zed_kintex7_to_verilator.sh [--compiler <zedc>] [--out-bit <path>] [--pure-rt-archive <a.a>] [--pure-start-obj <start.o>]"
       exit 0
       ;;
     *)
@@ -97,7 +121,12 @@ if [ -z "$ZEDC" ] || [ ! -x "$ZEDC" ]; then
   echo "[SKIP] Zed compiler not found (set ZEDC=<path> or build /tmp/stage2_latest); skipping."
   exit 0
 fi
-if [ -z "$CC_BIN" ]; then
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  if [ -z "$LD_BIN" ]; then
+    echo "[SKIP] pure static ELF linker (ld.lld/ld) not found; skipping."
+    exit 0
+  fi
+elif [ -z "$CC_BIN" ]; then
   echo "[SKIP] C compiler (gcc/clang/cc) not found; skipping."
   exit 0
 fi
@@ -110,14 +139,41 @@ trap cleanup EXIT
 
 echo "=== Zed Kintex-7 Pure-Zed Bitstream -> External Verilator/iverilog E2E Test ==="
 echo "  compiler : ${ZEDC}"
-echo "  cc       : ${CC_BIN}"
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  echo "  linker   : ${LD_BIN} (Zero-C-Shim)"
+else
+  echo "  cc       : ${CC_BIN} (legacy-c-shim)"
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Compile & run Zed emitter harness producing real xc7k70t CLBLL_L LUT6 .bit files
 # ---------------------------------------------------------------------------
 echo "[1/4] Building & executing pure-Zed Kintex-7 bitstream emitters (3 independent Zed emitters)"
 
-cat > "${TMP_ROOT}/main_shim.c" <<'EOF'
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    SIB_RT="$(cd "$(dirname "$ZEDC")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${SIB_RT}/libzed_rt_pure.a" ] && [ -s "${SIB_RT}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${SIB_RT}/libzed_rt_pure.a"
+      PURE_START_OBJ="${SIB_RT}/zed_start.o"
+    fi
+  fi
+  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  fi
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --stage-dir "${TMP_ROOT}/pure_rt_stage" \
+      --compiler "$ZEDC"
+    PURE_RT_ARCHIVE="${TMP_ROOT}/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+    PURE_START_OBJ="${TMP_ROOT}/pure_rt_stage/lib/zed/rt/zed_start.o"
+  fi
+  [ -s "$PURE_RT_ARCHIVE" ] || { echo "ERROR: missing pure-Zed runtime archive: $PURE_RT_ARCHIVE" >&2; exit 1; }
+  [ -s "$PURE_START_OBJ" ] || { echo "ERROR: missing pure-Zed startup object: $PURE_START_OBJ" >&2; exit 1; }
+else
+  cat > "${TMP_ROOT}/main_shim.c" <<'EOF'
 #include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -127,9 +183,10 @@ int main(int argc, char **argv) {
     return (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (int)rc : 123);
 }
 EOF
-
-"$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${TMP_ROOT}/main_shim.c" -o "${TMP_ROOT}/main_shim.o"
-"$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" -o "${TMP_ROOT}/rt_shim.o"
+  [ -f "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" ] || { echo "ERROR: --legacy-c-shim requested, but rt_shim.c not found" >&2; exit 1; }
+  "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${TMP_ROOT}/main_shim.c" -o "${TMP_ROOT}/main_shim.o"
+  "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" -o "${TMP_ROOT}/rt_shim.o"
+fi
 
 cat > "${TMP_ROOT}/zed.manifest" <<EOF
 version = "0.1.0";
@@ -302,9 +359,17 @@ main() -> int {
 EOF
 
 "$ZEDC" emit-obj "${TMP_ROOT}/emit_k7_real.zed" "${TMP_ROOT}/emit_k7_real.o"
-"$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
-  "${TMP_ROOT}/main_shim.o" "${TMP_ROOT}/rt_shim.o" "${TMP_ROOT}/emit_k7_real.o" \
-  -lm -lpthread -o "${TMP_ROOT}/emit_k7_real"
+if [ "$USE_LEGACY_C_SHIM" -eq 0 ]; then
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    "$PURE_START_OBJ" "${TMP_ROOT}/emit_k7_real.o" \
+    --start-group "$PURE_RT_ARCHIVE" --end-group \
+    -o "${TMP_ROOT}/emit_k7_real"
+  chmod 0755 "${TMP_ROOT}/emit_k7_real"
+else
+  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing \
+    "${TMP_ROOT}/main_shim.o" "${TMP_ROOT}/rt_shim.o" "${TMP_ROOT}/emit_k7_real.o" \
+    -lm -lpthread -o "${TMP_ROOT}/emit_k7_real"
+fi
 
 set +e
 ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "${TMP_ROOT}/emit_k7_real"

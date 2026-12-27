@@ -21,14 +21,26 @@ const repoRoot = path.resolve(here, '../..');
 
 const ZEDC = process.env.ZEDC || '/tmp/stage2_latest';
 const ZEDC_V21 = process.env.ZEDC_V21 || '/tmp/stage2_v21_s0';
-const RT_SHIM_OBJ = process.env.ZED_RT_SHIM_OBJ || '/tmp/rt_shim_v21.o';
-const MAIN_SHIM_OBJ = process.env.ZED_MAIN_SHIM_OBJ || '/tmp/main_shim_p6.o';
+const RT_SHIM_OBJ = process.env.ZED_RT_SHIM_OBJ || '';
+const MAIN_SHIM_OBJ = process.env.ZED_MAIN_SHIM_OBJ || '';
+const USE_LEGACY_C_SHIM = Boolean(RT_SHIM_OBJ || MAIN_SHIM_OBJ || process.env.ZED_LEGACY_C_SHIM === '1');
 const CC = process.env.CC || 'cc';
+
+function resolveLd() {
+  if (process.env.ZED_LD) return process.env.ZED_LD;
+  for (const cand of ['ld.lld', 'ld']) {
+    const r = spawnSync('sh', ['-c', `command -v ${cand}`], { encoding: 'utf8' });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  }
+  return '';
+}
 
 assert.ok(fs.existsSync(ZEDC), `Missing compiler: ${ZEDC}`);
 assert.ok(fs.existsSync(ZEDC_V21), `Missing v21 compiler: ${ZEDC_V21}`);
-assert.ok(fs.existsSync(RT_SHIM_OBJ), `Missing runtime shim obj: ${RT_SHIM_OBJ}`);
-assert.ok(fs.existsSync(MAIN_SHIM_OBJ), `Missing main shim obj: ${MAIN_SHIM_OBJ}`);
+if (USE_LEGACY_C_SHIM) {
+  assert.ok(fs.existsSync(RT_SHIM_OBJ), `Missing legacy runtime shim obj: ${RT_SHIM_OBJ}`);
+  assert.ok(fs.existsSync(MAIN_SHIM_OBJ), `Missing legacy main shim obj: ${MAIN_SHIM_OBJ}`);
+}
 
 const promptPath = path.join(repoRoot, 'design/ZED_AUTHORING_PROMPT.md');
 const mcpDataPath = path.join(repoRoot, 'zed/selfhost/zedc/mcp_resources_prompts_data.zed');
@@ -39,6 +51,30 @@ const mcpDataZed = fs.readFileSync(mcpDataPath, 'utf8');
 const readmeMd = fs.readFileSync(readmePath, 'utf8');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zed_w14_rtg_'));
+let PURE_RT_ARCHIVE = process.env.ZED_RT_PURE_ARCHIVE || '';
+let PURE_START_OBJ = process.env.ZED_START_OBJ || '';
+const LD_BIN = USE_LEGACY_C_SHIM ? '' : resolveLd();
+
+if (!USE_LEGACY_C_SHIM) {
+  assert.ok(LD_BIN, 'Missing pure static ELF linker (ld.lld or ld)');
+  if (!PURE_RT_ARCHIVE || !PURE_START_OBJ) {
+    const sibRt = path.resolve(path.dirname(ZEDC), '../lib/zed/rt');
+    if (fs.existsSync(path.join(sibRt, 'libzed_rt_pure.a')) && fs.existsSync(path.join(sibRt, 'zed_start.o'))) {
+      PURE_RT_ARCHIVE = path.join(sibRt, 'libzed_rt_pure.a');
+      PURE_START_OBJ = path.join(sibRt, 'zed_start.o');
+    } else {
+      const stageDir = path.join(tmpDir, 'pure_rt_stage');
+      const st = spawnSync(
+        'bash',
+        [path.join(repoRoot, 'scripts/build_pure_zed_release.sh'), 'stage-pure-rt', '--stage-dir', stageDir, '--compiler', ZEDC],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      assert.equal(st.status, 0, `[W14] stage-pure-rt failed:\n${st.stderr}\n${st.stdout}`);
+      PURE_RT_ARCHIVE = path.join(stageDir, 'lib/zed/rt/libzed_rt_pure.a');
+      PURE_START_OBJ = path.join(stageDir, 'lib/zed/rt/zed_start.o');
+    }
+  }
+}
 
 function decodeHtmlEntities(s) {
   return s
@@ -76,12 +112,32 @@ function compileAndRunStrict(compiler, name, src, wantExit = 0, runArgs = []) {
     `[W14] emit-obj failed (${compiler}) for ${name}:\n${emit.stderr}\n${emit.stdout}`,
   );
 
-  const link = spawnSync(
-    CC,
-    [objPath, RT_SHIM_OBJ, MAIN_SHIM_OBJ, '-lm', '-lpthread', '-ldl', '-o', binPath],
-    { cwd: repoRoot, encoding: 'utf8' },
-  );
-  assert.equal(link.status, 0, `[W14] cc link failed for ${name}:\n${link.stderr}`);
+  const link = USE_LEGACY_C_SHIM
+    ? spawnSync(
+        CC,
+        [objPath, RT_SHIM_OBJ, MAIN_SHIM_OBJ, '-lm', '-lpthread', '-ldl', '-o', binPath],
+        { cwd: repoRoot, encoding: 'utf8' },
+      )
+    : spawnSync(
+        LD_BIN,
+        [
+          '-static',
+          '-nostdlib',
+          '--build-id=none',
+          '-e',
+          '_start',
+          PURE_START_OBJ,
+          objPath,
+          '--start-group',
+          PURE_RT_ARCHIVE,
+          '--end-group',
+          '-o',
+          binPath,
+        ],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+  assert.equal(link.status, 0, `[W14] link failed for ${name}:\n${link.stderr}`);
+  if (!USE_LEGACY_C_SHIM) fs.chmodSync(binPath, 0o755);
 
   const run = spawnSync(binPath, runArgs, {
     cwd: repoRoot,

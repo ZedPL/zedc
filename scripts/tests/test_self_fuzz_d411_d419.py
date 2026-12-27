@@ -29,6 +29,7 @@ import io
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -263,6 +264,27 @@ class TestRunColabSelfFuzz(unittest.TestCase):
             self.assertIn("payload/repo/zed/tooling/self_fuzz/gen_wasm_c61_genie_oracle.zed", names)
             self.assertIn("payload/repo/zed/tooling/self_fuzz/fuzz_common.zed", names)
             self.assertIn("payload/repo/zed/tooling/self_fuzz_v2/ddmin_shrinker_v2.zed", names)
+            # Zero legacy C shims packed by default!
+            self.assertNotIn("payload/repo/zed/selfhost/stage1_driver/rt_shim.c", names)
+            self.assertIn("payload/repo/scripts/build_pure_zed_release.sh", names)
+
+            # Prebuilt pure-Zed runtime bundle packs cleanly into payload/lib/zed/rt/ with 0 C shims.
+            fake_ar = tpath / "libzed_rt_pure.a"
+            fake_st = tpath / "zed_start.o"
+            fake_ar.write_bytes(b"!<arch>\n")
+            fake_st.write_bytes(b"\x7fELF")
+            raw_pure = colab.build_payload_tar_xz(
+                repo_root=REPO_ROOT,
+                zedc_path=fake_zedc,
+                libzed_dir=fake_libzed,
+                pure_rt_archive=fake_ar,
+                pure_start_obj=fake_st,
+            )
+            with tarfile.open(fileobj=io.BytesIO(raw_pure), mode="r:xz") as tf2:
+                names2 = set(tf2.getnames())
+            self.assertIn("payload/lib/zed/rt/libzed_rt_pure.a", names2)
+            self.assertIn("payload/lib/zed/rt/zed_start.o", names2)
+            self.assertNotIn("payload/repo/zed/selfhost/stage1_driver/rt_shim.c", names2)
 
 
 class TestSelfFuzzD411ToD419(unittest.TestCase):
@@ -480,37 +502,35 @@ main() -> int = if !test_d411_rng() { 1 } else if !test_d412_exit_cap() { 2 } el
             os.symlink(str(REPO_ROOT / "zed" / "tooling" / "self_fuzz"), str(tpath / "self_fuzz"))
             os.symlink(str(REPO_ROOT / "zed" / "tooling" / "self_fuzz_v2"), str(tpath / "self_fuzz_v2"))
 
-            rt_obj = tpath / "rt_shim.o"
-            main_c = tpath / "main_shim.c"
-            main_obj = tpath / "main_shim.o"
             probe_obj = tpath / "probe.o"
             probe_bin = tpath / "probe_bin"
 
-            main_c.write_text(
-                "#include <stdint.h>\n"
-                "extern void s1_init_argv(int argc, char **argv);\n"
-                "extern int64_t zed_main(int64_t m);\n"
-                "int main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [
-                    "gcc",
-                    "-O2",
-                    "-fno-strict-aliasing",
-                    "-c",
-                    str(REPO_ROOT / "zed/selfhost/stage1_driver/rt_shim.c"),
-                    "-o",
-                    str(rt_obj),
-                ],
-                check=True,
-                capture_output=True,
-            )
-            subprocess.run(
-                ["gcc", "-O2", "-fno-strict-aliasing", "-c", str(main_c), "-o", str(main_obj)],
-                check=True,
-                capture_output=True,
-            )
+            pure_ar = os.environ.get("ZED_RT_PURE_ARCHIVE", "").strip()
+            pure_st = os.environ.get("ZED_START_OBJ", "").strip()
+            if not pure_ar or not pure_st:
+                sib_rt = Path(zedc).resolve().parent.parent / "lib" / "zed" / "rt"
+                if (sib_rt / "libzed_rt_pure.a").is_file() and (sib_rt / "zed_start.o").is_file():
+                    pure_ar = str(sib_rt / "libzed_rt_pure.a")
+                    pure_st = str(sib_rt / "zed_start.o")
+                else:
+                    stage_dir = tpath / "pure_rt_stage"
+                    subprocess.run(
+                        [
+                            "bash",
+                            str(REPO_ROOT / "scripts/build_pure_zed_release.sh"),
+                            "stage-pure-rt",
+                            "--stage-dir",
+                            str(stage_dir),
+                            "--compiler",
+                            zedc,
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    pure_ar = str(stage_dir / "lib/zed/rt/libzed_rt_pure.a")
+                    pure_st = str(stage_dir / "lib/zed/rt/zed_start.o")
+            ld_bin = os.environ.get("ZED_LD", "").strip() or shutil.which("ld.lld") or shutil.which("ld")
+            self.assertTrue(ld_bin, "no pure static ELF linker (ld.lld or ld) found on PATH")
             r_emit = subprocess.run(
                 [zedc, "emit-obj", str(probe_zed), str(probe_obj)],
                 capture_output=True,
@@ -519,21 +539,24 @@ main() -> int = if !test_d411_rng() { 1 } else if !test_d412_exit_cap() { 2 } el
             self.assertEqual(r_emit.returncode, 0, f"emit-obj failed:\n{r_emit.stdout}\n{r_emit.stderr}")
             subprocess.run(
                 [
-                    "gcc",
-                    "-O2",
-                    "-no-pie",
-                    str(main_obj),
-                    str(rt_obj),
+                    ld_bin,
+                    "-static",
+                    "-nostdlib",
+                    "--build-id=none",
+                    "-e",
+                    "_start",
+                    pure_st,
                     str(probe_obj),
+                    "--start-group",
+                    pure_ar,
+                    "--end-group",
                     "-o",
                     str(probe_bin),
-                    "-lpthread",
-                    "-ldl",
-                    "-lm",
                 ],
                 check=True,
                 capture_output=True,
             )
+            probe_bin.chmod(0o755)
             env = os.environ.copy()
             env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
             env["ZED_RT_STRICT"] = "1"

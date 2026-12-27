@@ -18,9 +18,14 @@
 #   --list-counts           Print exact discovered benchmark-pair and Lean-proof counts
 #   --compiler <path>       Pure-Zed compiler binary (or set ZEDC=<path>; required for benchmarks)
 #   --zedc <path>           Alias for --compiler <path>
-#   --cc <path>             C99 compiler for C references & shims (default: gcc/clang/cc)
-#   --rt-shim <path>        Optional prebuilt rt_shim.o object (compiled from rt_shim.c if absent)
-#   --main-shim <path>      Optional prebuilt main_shim.o object (compiled on demand if absent)
+#   --cc <path>              C99 compiler for C references (and optional legacy shims; default: gcc/clang/cc)
+#   --pure-rt-archive <path> Prebuilt pure-Zed libzed_rt_pure.a (default: auto-probed or staged)
+#   --pure-start-obj <path>  Prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or staged)
+#   --ld <path>              Pure static ELF linker for Zed benchmarks (default: ld.lld or ld)
+#   --zero-c-shim            DEFAULT: link Zed benchmarks against pure-Zed libzed_rt_pure.a + zed_start.o
+#   --legacy-c-shim          Explicitly opt in to legacy rt_shim.c linking while present on disk
+#   --rt-shim <path>         Optional explicit legacy/mock rt_shim.o object (opts out of default pure-Zed RT)
+#   --main-shim <path>       Optional explicit legacy/mock main_shim.o object (opts out of default pure-Zed RT)
 #   --bench-dir <dir>       Override benchmark root directory (default: benchmarks/c_vs_zed)
 #   --lean-dir <dir>        Override Lean proof root directory (default: verify/lean)
 #   --only <pattern>        Filter benchmark keys or Lean proof paths by glob/substring (repeatable)
@@ -42,12 +47,19 @@ CALLER_PWD="$(pwd)"
 BENCH_DIR="$REPO_ROOT/benchmarks/c_vs_zed"
 LEAN_DIR="$REPO_ROOT/verify/lean"
 LEAN_CHECKER_SCRIPT="$REPO_ROOT/scripts/check_lean_proofs.sh"
+BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 
 COMPILER="${ZEDC:-}"
 CC_BIN="${CC:-}"
+LD_BIN="${ZED_LD:-}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
 RT_SHIM_OBJ="${RT_SHIM_O:-}"
 MAIN_SHIM_OBJ="${MAIN_SHIM_O:-}"
+EXPLICIT_ZERO_C_SHIM=0
+MODE_LEGACY_C_SHIM=0
+USE_PURE_RT=1
 RUN_BENCH=1
 RUN_LEAN=1
 MODE_LIST_COUNTS=0
@@ -83,7 +95,7 @@ die() {
 }
 
 usage() {
-  sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 resolve_path() {
@@ -123,6 +135,21 @@ validate_shard_spec() {
   SHARD_SPEC="${k}/${n}"
 }
 
+resolve_ld() {
+  if [ -n "$LD_BIN" ]; then
+    command -v "$LD_BIN" >/dev/null 2>&1 || die "static linker not found: $LD_BIN"
+    return 0
+  fi
+  local cand
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      return 0
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH"
+}
+
 resolve_cc() {
   if [ -n "$CC_BIN" ]; then
     command -v "$CC_BIN" >/dev/null 2>&1 || die "C compiler not found: $CC_BIN"
@@ -154,12 +181,40 @@ require_compiler() {
 
 ensure_shims() {
   local work_dir="$1"
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    resolve_ld
+    if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ] && [ -n "$COMPILER" ]; then
+      local sib_rt
+      sib_rt="$(cd "$(dirname "$COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+      if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+        PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+        PURE_START_OBJ="${sib_rt}/zed_start.o"
+      fi
+    fi
+    if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+      PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+    elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+      PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+    fi
+    if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+      [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: $BUILD_RELEASE_SCRIPT"
+      bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+        --stage-dir "$work_dir/pure_rt_stage" \
+        --compiler "$COMPILER"
+      PURE_RT_ARCHIVE="$work_dir/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+      PURE_START_OBJ="$work_dir/pure_rt_stage/lib/zed/rt/zed_start.o"
+    fi
+    [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+    [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+    return 0
+  fi
+
   if [ -n "$RT_SHIM_OBJ" ] && [ -f "$RT_SHIM_OBJ" ]; then
     :
   elif [ -n "$RT_SHIM_OBJ" ]; then
     die "RT_SHIM_OBJ not found: $RT_SHIM_OBJ"
   else
-    [ -f "$RT_SHIM_C" ] || die "missing runtime shim source: $RT_SHIM_C"
+    [ -f "$RT_SHIM_C" ] || die "legacy --legacy-c-shim requested, but missing runtime shim source: $RT_SHIM_C (omit --legacy-c-shim to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
     "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$work_dir/rt_shim.o"
     RT_SHIM_OBJ="$work_dir/rt_shim.o"
   fi
@@ -271,7 +326,11 @@ run_bench_parity() {
     "$STRICT_ZERO_LEAK" \
     "$JOBS" \
     "$TIMEOUT_SECS" \
-    "$bench_json" <<'PYBENCH'
+    "$bench_json" \
+    "$USE_PURE_RT" \
+    "$LD_BIN" \
+    "$PURE_RT_ARCHIVE" \
+    "$PURE_START_OBJ" <<'PYBENCH'
 import concurrent.futures
 import fnmatch
 import hashlib
@@ -298,7 +357,13 @@ import sys
     jobs_s,
     timeout_s,
     json_out,
-) = sys.argv[1:15]
+    use_pure_rt_s,
+    ld_bin,
+    pure_rt_archive,
+    pure_start_obj,
+) = sys.argv[1:19]
+
+use_pure_rt = use_pure_rt_s == "1"
 
 shard_index = int(shard_index_s)
 shard_total = int(shard_total_s)
@@ -449,15 +514,34 @@ def check_one_bench(args):
         if rc != 0 or not os.path.isfile(z_obj) or os.path.getsize(z_obj) == 0:
             return {"key": key, "status": "ZED_EMIT_FAIL", "detail": (out + err).decode("utf-8", "replace")[:240]}
 
-        link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
-        if is_linux:
-            link_cmd.append("-no-pie")
-        link_cmd.extend([main_shim_o, rt_shim_o, z_obj, "-o", z_bin])
-        if is_linux:
-            link_cmd.extend(["-lpthread", "-ldl", "-lm"])
+        if use_pure_rt:
+            link_cmd = [
+                ld_bin,
+                "-static",
+                "-nostdlib",
+                "--build-id=none",
+                "-e",
+                "_start",
+                pure_start_obj,
+                z_obj,
+                "--start-group",
+                pure_rt_archive,
+                "--end-group",
+                "-o",
+                z_bin,
+            ]
+        else:
+            link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
+            if is_linux:
+                link_cmd.append("-no-pie")
+            link_cmd.extend([main_shim_o, rt_shim_o, z_obj, "-o", z_bin])
+            if is_linux:
+                link_cmd.extend(["-lpthread", "-ldl", "-lm"])
         rc, out, err = run_cmd_bytes(link_cmd)
         if rc != 0:
             return {"key": key, "status": "ZED_LINK_FAIL", "detail": (out + err).decode("utf-8", "replace")[:240]}
+        if use_pure_rt:
+            os.chmod(z_bin, 0o755)
 
         scale_hashes = {}
         for s_lbl, s_arg in scales:
@@ -749,6 +833,59 @@ EOF
   fi
   printf '%s\n' "$lk_out" | grep -q 'STRICT_LEAK_FAIL' || die "self-test failed: missing STRICT_LEAK_FAIL diagnostic: $lk_out"
 
+  # 4d. Default pure-Zed Zero-C-Shim link path (NO --rt-shim, NO --main-shim, ZERO rt_shim.c!)
+  if [ "$(uname -s):$(uname -m)" = "Linux:x86_64" ] && { command -v ld.lld >/dev/null 2>&1 || command -v ld >/dev/null 2>&1; }; then
+    local pure_dir="$TMP_DIR/mock_pure_rt"
+    mkdir -p "$pure_dir" "$mock_bdir/pure_ok"
+    cat >"$mock_bdir/pure_ok/pure_ok.c" <<'EOF'
+#include <stdio.h>
+int main(void) { printf("pure_zero_c_shim_ok\n"); return 0; }
+EOF
+    printf '// PURE_OK\nmain() -> int = 0;\n' >"$mock_bdir/pure_ok/pure_ok.zed"
+    cat >"$pure_dir/zed_start.c" <<'EOF'
+#include <stdint.h>
+extern int64_t zed_main(int64_t m);
+void _start(void) {
+  int64_t rc = zed_main(0);
+  long code = (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (long)rc : 123);
+  __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");
+  __builtin_unreachable();
+}
+EOF
+    printf 'long zed_pure_rt_bench_stub(void) { return 0; }\n' >"$pure_dir/rt_stub.c"
+    "$CC_BIN" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$pure_dir/zed_start.c" -o "$pure_dir/zed_start.o"
+    "$CC_BIN" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$pure_dir/rt_stub.c" -o "$pure_dir/rt_stub.o"
+    ar rcs "$pure_dir/libzed_rt_pure.a" "$pure_dir/rt_stub.o"
+    local mock_pure_cc="$TMP_DIR/mock_pure_zedc.sh"
+    cat >"$mock_pure_cc" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\$1"; shift
+if [ "\$cmd" = "emit-obj" ]; then
+  src="\$1"; out="\$2"; tmpc="\${out}.c"
+  cat >"\$tmpc" <<'CEOF'
+#include <stdint.h>
+static const char msg[] = "pure_zero_c_shim_ok\n";
+int64_t zed_main(int64_t m) {
+  (void)m;
+  long ret;
+  __asm__ volatile("syscall" : "=a"(ret) : "a"(1L), "D"(1L), "S"(msg), "d"(20L) : "rcx", "r11", "memory");
+  return 0;
+}
+CEOF
+  "$CC_BIN" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "\$tmpc" -o "\$out"
+  rm -f "\$tmpc"
+  exit 0
+fi
+exit 2
+EOF
+    chmod +x "$mock_pure_cc"
+    bash "$0" --bench-only --bench-dir "$mock_bdir" --only pure_ok \
+      --compiler "$mock_pure_cc" \
+      --pure-rt-archive "$pure_dir/libzed_rt_pure.a" \
+      --pure-start-obj "$pure_dir/zed_start.o" >/dev/null
+  fi
+
   # 5. Live verify/lean/baseline.lock verification
   bash "$LEAN_CHECKER_SCRIPT" --check-baseline-lock >/dev/null
 
@@ -769,12 +906,23 @@ while [ $# -gt 0 ]; do
     --cc)
       [ $# -ge 2 ] || die "--cc requires a compiler"
       CC_BIN="$2"; shift 2 ;;
+    --ld)
+      [ $# -ge 2 ] || die "--ld requires a linker"
+      LD_BIN="$2"; shift 2 ;;
+    --pure-rt-archive)
+      [ $# -ge 2 ] || die "--pure-rt-archive requires a path"
+      PURE_RT_ARCHIVE="$(resolve_path "$2")"; shift 2 ;;
+    --pure-start-obj)
+      [ $# -ge 2 ] || die "--pure-start-obj requires a path"
+      PURE_START_OBJ="$(resolve_path "$2")"; shift 2 ;;
+    --zero-c-shim) EXPLICIT_ZERO_C_SHIM=1; shift ;;
+    --legacy-c-shim) MODE_LEGACY_C_SHIM=1; shift ;;
     --rt-shim)
       [ $# -ge 2 ] || die "--rt-shim requires a path"
-      RT_SHIM_OBJ="$(resolve_path "$2")"; shift 2 ;;
+      RT_SHIM_OBJ="$(resolve_path "$2")"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --main-shim)
       [ $# -ge 2 ] || die "--main-shim requires a path"
-      MAIN_SHIM_OBJ="$(resolve_path "$2")"; shift 2 ;;
+      MAIN_SHIM_OBJ="$(resolve_path "$2")"; MODE_LEGACY_C_SHIM=1; shift 2 ;;
     --bench-dir)
       [ $# -ge 2 ] || die "--bench-dir requires a directory"
       BENCH_DIR="$(resolve_path "$2")"; shift 2 ;;
@@ -815,6 +963,16 @@ while [ $# -gt 0 ]; do
     *) die "unknown option: $1 (use --help)" ;;
   esac
 done
+
+if [ -n "$RT_SHIM_OBJ" ] || [ -n "$MAIN_SHIM_OBJ" ]; then
+  MODE_LEGACY_C_SHIM=1
+fi
+if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ] && [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  die "--zero-c-shim forbids --legacy-c-shim / --rt-shim / --main-shim"
+fi
+if [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
+  USE_PURE_RT=0
+fi
 
 if [ "$MODE_SELF_TEST" -eq 1 ]; then
   run_self_test

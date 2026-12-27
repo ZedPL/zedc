@@ -20,8 +20,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../..');
 
 const ZEDC = process.env.ZEDC || '/tmp/stage2_latest';
-const RT_SHIM_OBJ = process.env.ZED_RT_SHIM_OBJ || '/tmp/rt_shim_v21.o';
-const MAIN_SHIM_OBJ = process.env.ZED_MAIN_SHIM_OBJ || '/tmp/main_shim_p6.o';
+const RT_SHIM_OBJ = process.env.ZED_RT_SHIM_OBJ || '';
+const MAIN_SHIM_OBJ = process.env.ZED_MAIN_SHIM_OBJ || '';
+const USE_LEGACY_C_SHIM = Boolean(RT_SHIM_OBJ || MAIN_SHIM_OBJ || process.env.ZED_LEGACY_C_SHIM === '1');
 const DRIVER_OBJ_ENV = process.env.ZED_WASM_DRIVER_OBJ || '';
 const CC = process.env.CC || 'cc';
 
@@ -29,6 +30,43 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zed_w15_matrix_'));
+
+function resolveLd() {
+  if (process.env.ZED_LD) return process.env.ZED_LD;
+  for (const cand of ['ld.lld', 'ld']) {
+    const r = spawnSync('sh', ['-c', `command -v ${cand}`], { encoding: 'utf8' });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  }
+  return '';
+}
+
+let PURE_RT_ARCHIVE = process.env.ZED_RT_PURE_ARCHIVE || '';
+let PURE_START_OBJ = process.env.ZED_START_OBJ || '';
+const LD_BIN = USE_LEGACY_C_SHIM ? '' : resolveLd();
+
+function ensurePureRt() {
+  if (USE_LEGACY_C_SHIM) return;
+  assert.ok(LD_BIN, 'Missing pure static ELF linker (ld.lld or ld)');
+  if (!PURE_RT_ARCHIVE || !PURE_START_OBJ) {
+    const sibRt = path.resolve(path.dirname(ZEDC), '../lib/zed/rt');
+    if (fs.existsSync(path.join(sibRt, 'libzed_rt_pure.a')) && fs.existsSync(path.join(sibRt, 'zed_start.o'))) {
+      PURE_RT_ARCHIVE = path.join(sibRt, 'libzed_rt_pure.a');
+      PURE_START_OBJ = path.join(sibRt, 'zed_start.o');
+    } else {
+      const stageDir = path.join(tmpDir, 'pure_rt_stage');
+      mustRun('bash', [
+        path.join(repoRoot, 'scripts/build_pure_zed_release.sh'),
+        'stage-pure-rt',
+        '--stage-dir',
+        stageDir,
+        '--compiler',
+        ZEDC,
+      ]);
+      PURE_RT_ARCHIVE = path.join(stageDir, 'lib/zed/rt/libzed_rt_pure.a');
+      PURE_START_OBJ = path.join(stageDir, 'lib/zed/rt/zed_start.o');
+    }
+  }
+}
 
 function mustRun(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { cwd: repoRoot, encoding: 'utf8', ...opts });
@@ -145,7 +183,11 @@ int main(int argc, char **argv) {
 }
 `,
   );
-  mustRun(CC, ['-O2', cPath, driverObj, RT_SHIM_OBJ, '-lm', '-ldl', '-lpthread', '-o', binPath]);
+  if (USE_LEGACY_C_SHIM) {
+    mustRun(CC, ['-O2', cPath, driverObj, RT_SHIM_OBJ, '-lm', '-ldl', '-lpthread', '-o', binPath]);
+  } else {
+    mustRun(CC, ['-O2', '-no-pie', cPath, driverObj, '-Wl,--start-group', PURE_RT_ARCHIVE, '-Wl,--end-group', '-lm', '-ldl', '-lpthread', '-o', binPath]);
+  }
   return binPath;
 }
 
@@ -174,7 +216,25 @@ function runNativeOracle(name, src) {
     '\nmain(m: MainArgs) { v = __oracle_main(); m.stdout <- "${v}\\n"; }\n';
   fs.writeFileSync(zPath, wrapped);
   mustRun(ZEDC, ['emit-obj', zPath, oPath]);
-  mustRun(CC, [oPath, RT_SHIM_OBJ, MAIN_SHIM_OBJ, '-lm', '-lpthread', '-ldl', '-o', bPath]);
+  if (USE_LEGACY_C_SHIM) {
+    mustRun(CC, [oPath, RT_SHIM_OBJ, MAIN_SHIM_OBJ, '-lm', '-lpthread', '-ldl', '-o', bPath]);
+  } else {
+    mustRun(LD_BIN, [
+      '-static',
+      '-nostdlib',
+      '--build-id=none',
+      '-e',
+      '_start',
+      PURE_START_OBJ,
+      oPath,
+      '--start-group',
+      PURE_RT_ARCHIVE,
+      '--end-group',
+      '-o',
+      bPath,
+    ]);
+    fs.chmodSync(bPath, 0o755);
+  }
   const r = mustRun(bPath, [], {
     env: { ...process.env, ZED_S1_VERIFY_LIVE_ZERO: '1', ZED_RT_STRICT: '1' },
   });
@@ -182,6 +242,7 @@ function runNativeOracle(name, src) {
 }
 
 try {
+  ensurePureRt();
   // Build driver object (or reuse prebuilt one from env) + build fresh zedc.wasm / zedc-cross.wasm bundle.
   let driverObj = DRIVER_OBJ_ENV;
   if (!driverObj) {
@@ -196,7 +257,7 @@ try {
     '--driver-obj',
     driverObj,
     '--rt-shim-obj',
-    RT_SHIM_OBJ,
+    USE_LEGACY_C_SHIM ? RT_SHIM_OBJ : PURE_RT_ARCHIVE,
     '--skip-e2e',
     '--out-dir',
     bundleDir,

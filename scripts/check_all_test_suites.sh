@@ -29,6 +29,8 @@ MODE_STRICT_REACHABILITY=0
 MODE_CHECK_EXIT_CODES=0
 MODE_SELF_TEST=0
 MODE_ZERO_C_SHIM=0
+EXPLICIT_ZERO_C_SHIM=0
+MODE_LEGACY_C_SHIM=0
 EXIT_CONVENTION=""
 EXPLICIT_FAIL_ON_ZERO_TESTS=0
 SUITE_FILTER="all"
@@ -97,7 +99,9 @@ Options:
                                    --check-only)
   --manifest-json <path>           Write structured JSON manifest (implies --manifest)
   --check-only                     Run <compiler> check over discovered suites + corpus
-  --run-tests                      Compile, link (rt_shim.o + contract harness), and RUN
+  --run-tests                      Compile, link (default: pure-Zed libzed_rt_pure.a +
+                                   zed_start.o via ld.lld/ld -static -nostdlib on x86_64-linux;
+                                   explicit --rt-shim/--legacy-c-shim fallback), and RUN
                                    every discovered test with main() -> int OR public 0-arg
                                    test_*() -> bool functions, enforcing unambiguous exact
                                    int64_t PASS/FAIL contracts (T14/T15; fail-closed on 0
@@ -114,9 +118,10 @@ Options:
   --fail-on-zero-tests             Explicitly enforce fail-closed non-zero test execution
                                    (always active for --run-tests/--run-rtg; also enforces
                                    non-zero test declarations for --check-only/--manifest)
-  --run-rtg                        Compile (emit-obj), link with current tree's rt_shim.c +
-                                   main_shim.c, and RUN RTG & stdlib regression suites in
-                                   parallel with per-test timeout and strict exit-code 0
+  --run-rtg                        Compile (emit-obj), link with pure-Zed libzed_rt_pure.a +
+                                   zed_start.o (default on x86_64-linux; explicit --rt-shim /
+                                   --legacy-c-shim fallback), and RUN RTG & stdlib regression
+                                   suites in parallel with per-test timeout and strict exit-code 0
                                    (prints "checked only" for any test without a main entry;
                                    default suites: selfhost-rtg,backend-rtg,lib-tests)
   --strict                         With --run-tests / --run-rtg, also run each test with
@@ -142,11 +147,16 @@ Options:
   --runner <cmd>                   Optional runner command (e.g. "qemu-riscv64 -L ...") used to
                                    execute cross-compiled compiler and test binaries
   --ext <.exe>                     Optional executable extension for Windows targets
-  --rt-shim <path>                 Optional prebuilt rt_shim.o object path for --run-tests/--run-rtg
-  --main-shim <path>               Optional prebuilt main_shim.o object path for --run-tests/--run-rtg
-  --zero-c-shim                    Build pure-Zed libzed_rt_pure.a + zed_start.o once into $TMPDIR
-                                   and link/execute tests via ld.lld/ld -static -nostdlib -e _start
-                                   with ZERO rt_shim.c / main_shim.c / mcp_tty_bridge.c / cc / -lc
+  --rt-shim <path>                 Optional explicit legacy/mock rt_shim.o path (opts out of
+                                   default pure-Zed runtime; forbidden with explicit --zero-c-shim)
+  --main-shim <path>               Optional explicit legacy/mock main_shim.o path (opts out of
+                                   default pure-Zed runtime; forbidden with explicit --zero-c-shim)
+  --legacy-c-shim                  Explicitly opt in to legacy rt_shim.c + cc linking while C shims
+                                   still exist on disk (forbidden with explicit --zero-c-shim)
+  --zero-c-shim                    DEFAULT on x86_64-linux: build/reuse pure-Zed libzed_rt_pure.a +
+                                   zed_start.o and link/execute tests via ld.lld/ld -static -nostdlib
+                                   -e _start with ZERO rt_shim.c / main_shim.c / mcp_tty_bridge.c / cc / -lc;
+                                   when passed explicitly, enforces strict fail-closed rejection of --cc/--rt-shim
   --ld <path>                      Pure static ELF linker for --zero-c-shim (ld.lld or ld; refuses cc)
   --pure-rt-archive <path>         Optional prebuilt libzed_rt_pure.a for --zero-c-shim
   --pure-start-obj <path>          Optional prebuilt zed_start.o for --zero-c-shim
@@ -449,27 +459,47 @@ PY
 
 run_t224_compiler_probes() {
   require_explicit_compiler "--check-t224-probes"
-  local cc_bin
-  cc_bin="$(resolve_cc)"
   local tmp_dir
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir:-}"' RETURN
 
-  local rt_obj="${RT_SHIM_OBJ:-}"
-  local main_obj="${MAIN_SHIM_OBJ:-}"
-  if [ -z "$rt_obj" ]; then
-    rt_obj="$tmp_dir/rt_shim.o"
-    "$cc_bin" -std=gnu11 -O2 -Wall -Wextra -Werror -c \
-      "$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$rt_obj"
-  fi
-  if [ -z "$main_obj" ]; then
-    main_obj="$tmp_dir/main_shim.o"
-    cat >"$tmp_dir/main_shim.c" <<'CEOF'
+  local use_pure_rt=0
+  local ld_bin="" pure_rt_ar="" pure_start_o=""
+  local cc_bin="" rt_obj="${RT_SHIM_OBJ:-}" main_obj="${MAIN_SHIM_OBJ:-}"
+  if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
+    use_pure_rt=1
+    ld_bin="$(resolve_zero_c_shim_ld)"
+    build_pure_rt_runtime "$tmp_dir"
+    pure_rt_ar="$_BUILT_PURE_RT_ARCHIVE"
+    pure_start_o="$_BUILT_PURE_START_OBJ"
+  else
+    cc_bin="$(resolve_cc)"
+    if [ -z "$rt_obj" ]; then
+      local rt_shim_c="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+      [ -f "$rt_shim_c" ] || die "missing legacy runtime shim C source: $rt_shim_c (omit --legacy-c-shim/--cc to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
+      rt_obj="$tmp_dir/rt_shim.o"
+      "$cc_bin" -std=gnu11 -O2 -Wall -Wextra -Werror -c "$rt_shim_c" -o "$rt_obj"
+    fi
+    if [ -z "$main_obj" ]; then
+      main_obj="$tmp_dir/main_shim.o"
+      cat >"$tmp_dir/main_shim.c" <<'CEOF'
 extern long long zed_main(int argc, char **argv);
 int main(int argc, char **argv) { return (int)zed_main(argc, argv); }
 CEOF
-    "$cc_bin" -std=gnu11 -O2 -Wall -Wextra -Werror -c "$tmp_dir/main_shim.c" -o "$main_obj"
+      "$cc_bin" -std=gnu11 -O2 -Wall -Wextra -Werror -c "$tmp_dir/main_shim.c" -o "$main_obj"
+    fi
   fi
+
+  _link_t224_probe() {
+    local obj_in="$1" bin_out="$2"
+    if [ "$use_pure_rt" -eq 1 ]; then
+      "$ld_bin" -static -nostdlib --build-id=none -e _start \
+        "$pure_start_o" "$obj_in" --start-group "$pure_rt_ar" --end-group -o "$bin_out" \
+        && chmod 0755 "$bin_out"
+    else
+      "$cc_bin" -no-pie "$obj_in" "$rt_obj" "$main_obj" -o "$bin_out"
+    fi
+  }
 
   local fails=0
 
@@ -489,7 +519,7 @@ main() -> int {
 ZEOF
   if "$COMPILER" check "$tmp_dir/probe_s409.zed" >/dev/null 2>&1 \
     && "$COMPILER" emit-obj "$tmp_dir/probe_s409.zed" "$tmp_dir/probe_s409.o" >/dev/null 2>&1 \
-    && "$cc_bin" -no-pie "$tmp_dir/probe_s409.o" "$rt_obj" "$main_obj" -o "$tmp_dir/probe_s409" >/dev/null 2>&1 \
+    && _link_t224_probe "$tmp_dir/probe_s409.o" "$tmp_dir/probe_s409" >/dev/null 2>&1 \
     && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$tmp_dir/probe_s409" >/dev/null 2>&1; then
     echo "T224_PROBE_PASS  S409 (bare operator values)"
   else
@@ -510,7 +540,7 @@ main() -> int {
 ZEOF
   if "$COMPILER" check "$tmp_dir/probe_s410.zed" >/dev/null 2>&1 \
     && "$COMPILER" emit-obj "$tmp_dir/probe_s410.zed" "$tmp_dir/probe_s410.o" >/dev/null 2>&1 \
-    && "$cc_bin" -no-pie "$tmp_dir/probe_s410.o" "$rt_obj" "$main_obj" -o "$tmp_dir/probe_s410" >/dev/null 2>&1 \
+    && _link_t224_probe "$tmp_dir/probe_s410.o" "$tmp_dir/probe_s410" >/dev/null 2>&1 \
     && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$tmp_dir/probe_s410" >/dev/null 2>&1; then
     echo "T224_PROBE_PASS  S410 ([k, 2] >< (div) with k=-7 == -4)"
   else
@@ -531,7 +561,7 @@ main() -> int {
 ZEOF
   if "$COMPILER" check "$tmp_dir/probe_c129.zed" >/dev/null 2>&1 \
     && "$COMPILER" emit-obj "$tmp_dir/probe_c129.zed" "$tmp_dir/probe_c129.o" >/dev/null 2>&1 \
-    && "$cc_bin" -no-pie "$tmp_dir/probe_c129.o" "$rt_obj" "$main_obj" -o "$tmp_dir/probe_c129" >/dev/null 2>&1 \
+    && _link_t224_probe "$tmp_dir/probe_c129.o" "$tmp_dir/probe_c129" >/dev/null 2>&1 \
     && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$tmp_dir/probe_c129" >/dev/null 2>&1; then
     echo "T224_PROBE_PASS  C129 (overloaded function name passed to HOF)"
   else
@@ -2618,7 +2648,7 @@ build_runtime_shims() {
   if [ -n "$RT_SHIM_OBJ" ]; then
     [ -f "$RT_SHIM_OBJ" ] || die "runtime shim object not found: $RT_SHIM_OBJ"
   else
-    [ -f "$rt_shim_c" ] || die "missing runtime shim C source: $rt_shim_c"
+    [ -f "$rt_shim_c" ] || die "missing legacy runtime shim C source: $rt_shim_c (legacy C shims deleted; omit --legacy-c-shim/--cc to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
     "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$rt_shim_c" -o "$out_dir/rt_shim.o"
   fi
 
@@ -2660,6 +2690,15 @@ build_pure_rt_runtime() {
   fi
   if [ -n "$st_path" ] && is_forbidden_zero_c_shim_token "$st_path"; then
     die "--zero-c-shim forbids C-shim/CRT startup object path: $st_path"
+  fi
+
+  if [ -z "$ar_path" ] && [ -z "$st_path" ] && [ -n "$COMPILER" ]; then
+    local comp_sib_rt=""
+    comp_sib_rt="$(cd "$(dirname "$COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${comp_sib_rt}/libzed_rt_pure.a" ] && [ -s "${comp_sib_rt}/zed_start.o" ]; then
+      ar_path="${comp_sib_rt}/libzed_rt_pure.a"
+      st_path="${comp_sib_rt}/zed_start.o"
+    fi
   fi
 
   if [ -n "$ar_path" ] || [ -n "$st_path" ]; then
@@ -3443,12 +3482,61 @@ EOF
     die "self-test failed: --check-only dishonestly reported Full pure-Zed test suite passed"
   fi
 
-  # 7b. --run-rtg compiles current tree's rt_shim.c + main_shim.c, runs in parallel,
+  # 7b. --run-rtg in explicit mock-shim mode generates main_shim.c on demand, runs in parallel,
   #     reports "checked only" for no-main files, fails on nonzero exit, and enforces --timeout!
   local rtg_ok_out=""
-  rtg_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --jobs 2 --timeout 30 --file "$rt_pass" --file "$rt_pass2" --file "$rt_nomain")"
+  rtg_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --jobs 2 --timeout 30 --file "$rt_pass" --file "$rt_pass2" --file "$rt_nomain")"
   printf '%s\n' "$rtg_ok_out" | grep -q "checked only: $rt_nomain" || die "self-test failed: --run-rtg did not report checked only for no-main file: $rtg_ok_out"
   printf '%s\n' "$rtg_ok_out" | grep -q "RUN_RTG_SUMMARY:.*executed=2 passed=2 checked_only=1" || die "self-test failed: unexpected --run-rtg summary: $rtg_ok_out"
+
+  # 7b-zcs. Default Zero-C-Shim mode (NO --zero-c-shim flag, NO --cc, NO --rt-shim!) on Linux x86_64
+  #         links statically via ld.lld/ld -static -nostdlib -e _start with ZERO rt_shim.c!
+  if [ "$(uname -s):$(uname -m)" = "Linux:x86_64" ] && { command -v ld.lld >/dev/null 2>&1 || command -v ld >/dev/null 2>&1; }; then
+    local zcs_rt_dir="$TMP_DIR/mock_pure_rt"
+    mkdir -p "$zcs_rt_dir"
+    cat > "$zcs_rt_dir/zed_start.c" <<'CEOF'
+#include <stdint.h>
+extern int64_t zed_main(int64_t m);
+void _start(void) {
+  int64_t rc = zed_main(0);
+  long code = (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (long)rc : 123);
+  __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");
+  __builtin_unreachable();
+}
+CEOF
+    printf 'long zed_pure_rt_stub_v1(void) { return 0; }\n' > "$zcs_rt_dir/rt_stub.c"
+    "$cc_bin" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$zcs_rt_dir/zed_start.c" -o "$zcs_rt_dir/zed_start.o"
+    "$cc_bin" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$zcs_rt_dir/rt_stub.c" -o "$zcs_rt_dir/rt_stub.o"
+    ar rcs "$zcs_rt_dir/libzed_rt_pure.a" "$zcs_rt_dir/rt_stub.o"
+    local mock_pure_cc="$TMP_DIR/mock_pure_compiler.sh"
+    cat > "$mock_pure_cc" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\$1"; shift
+if [ "\$cmd" = "check" ]; then
+  exit 0
+elif [ "\$cmd" = "emit-obj" ]; then
+  if [ "\${1:-}" = "--target" ]; then shift 2; fi
+  src="\$1"; out="\$2"
+  tmpc="\${out}.c"
+  rc=0
+  if grep -q 'RETURN_256' "\$src"; then rc=256; elif grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
+  printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  "$cc_bin" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "\$tmpc" -o "\$out"
+  rm -f "\$tmpc"
+  exit 0
+fi
+exit 2
+EOF
+    chmod +x "$mock_pure_cc"
+    local zcs_def_out=""
+    zcs_def_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_pure_cc" --pure-rt-archive "$zcs_rt_dir/libzed_rt_pure.a" --pure-start-obj "$zcs_rt_dir/zed_start.o" --jobs 2 --timeout 30 --file "$rt_pass" --file "$rt_pass2" --file "$rt_nomain")"
+    printf '%s\n' "$zcs_def_out" | grep -q "RUN_RTG_SUMMARY:.*executed=2 passed=2 checked_only=1.*zero_c_shim=1" \
+      || die "self-test failed: default --run-rtg did not default to pure-Zed zero_c_shim=1: $zcs_def_out"
+    if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_pure_cc" --pure-rt-archive "$zcs_rt_dir/libzed_rt_pure.a" --pure-start-obj "$zcs_rt_dir/zed_start.o" --timeout 30 --file "$rt_wrap256" >/dev/null 2>&1; then
+      die "self-test failed: default Zero-C-Shim --run-rtg allowed zed_main returning 256 to wrap to 0"
+    fi
+  fi
 
   # 7c. --strict enforces ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 and fails closed on strict failure (B11/T11).
   local strict_ok_out=""
@@ -3470,7 +3558,7 @@ EOF
 
   # 7d. POSIX mod-256 wraparound guard: zed_main returning 256 MUST fail closed via main_shim.c (never wrap to 0).
   local wrap256_out=""
-  if wrap256_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --timeout 30 --file "$rt_wrap256" 2>&1)"; then
+  if wrap256_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-rtg --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --timeout 30 --file "$rt_wrap256" 2>&1)"; then
     die "self-test failed: zed_main returning 256 wrapped modulo-256 to 0 instead of failing closed"
   fi
   printf '%s\n' "$wrap256_out" | grep -q 'RUN_FAIL' || die "self-test failed: 256 exit-code failure missing RUN_FAIL: $wrap256_out"
@@ -3730,7 +3818,8 @@ while [ $# -gt 0 ]; do
       validate_positive_int "--timeout" "$TIMEOUT_SECS"
       shift
       ;;
-    --zero-c-shim) MODE_ZERO_C_SHIM=1; shift ;;
+    --zero-c-shim) MODE_ZERO_C_SHIM=1; EXPLICIT_ZERO_C_SHIM=1; shift ;;
+    --legacy-c-shim) MODE_LEGACY_C_SHIM=1; shift ;;
     --ld)
       [ $# -ge 2 ] || die "--ld requires an argument"
       LD_BIN="$2"
@@ -3838,14 +3927,15 @@ if [ "$MODE_SELF_TEST" -eq 0 ] \
   die "no action mode selected (pass --list-counts, --manifest, --check-only, --run-tests, --run-rtg, --check-reachability, --check-exit-codes, or --self-test)"
 fi
 
-if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
+if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ]; then
   # P84(4): Refuse option pairs where --zero-c-shim has no effect or targets unsupported architectures.
   if [ "$MODE_CHECK_ONLY" -eq 1 ]; then
     die "--zero-c-shim cannot be combined with --check-only (--check-only does not link or run tests)"
   fi
-  if [ "$MODE_RUN_TESTS" -eq 0 ] && [ "$MODE_RUN_RTG" -eq 0 ]; then
+  if [ "$MODE_RUN_TESTS" -eq 0 ] && [ "$MODE_RUN_RTG" -eq 0 ] && [ "$MODE_CHECK_T224_PROBES" -eq 0 ]; then
     die "--zero-c-shim requires --run-tests or --run-rtg (has no effect with --list-counts / --manifest / audit-only modes)"
   fi
+  [ "$MODE_LEGACY_C_SHIM" -eq 0 ] || die "--zero-c-shim forbids --legacy-c-shim"
   [ -z "$RT_SHIM_OBJ" ] || die "--zero-c-shim forbids --rt-shim: $RT_SHIM_OBJ"
   [ -z "$MAIN_SHIM_OBJ" ] || die "--zero-c-shim forbids --main-shim: $MAIN_SHIM_OBJ"
   [ "$CC_EXPLICIT" -eq 0 ] || die "--zero-c-shim forbids --cc: $CC_BIN (use --ld ld.lld or --ld ld)"
@@ -3858,6 +3948,21 @@ if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
   fi
   if [ "$eff_zero_target" != "x86_64-linux" ]; then
     die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only, refusing target: ${eff_zero_target}"
+  fi
+elif [ "$MODE_RUN_TESTS" -eq 1 ] || [ "$MODE_RUN_RTG" -eq 1 ] || [ "$MODE_CHECK_T224_PROBES" -eq 1 ]; then
+  # Default cleanly to pure-Zed Zero-C-Shim (libzed_rt_pure.a + zed_start.o) on x86_64-linux
+  # unless the caller explicitly opted into legacy/mock C shims (--legacy-c-shim/--rt-shim/--main-shim/--cc).
+  if [ "$MODE_LEGACY_C_SHIM" -eq 0 ] && [ -z "$RT_SHIM_OBJ" ] && [ -z "$MAIN_SHIM_OBJ" ] && [ "$CC_EXPLICIT" -eq 0 ]; then
+    eff_default_target="$TARGET_ID"
+    if [ -z "$eff_default_target" ]; then
+      case "$(uname -s):$(uname -m)" in
+        Linux:x86_64|Linux:amd64) eff_default_target="x86_64-linux" ;;
+        *) eff_default_target="$(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')" ;;
+      esac
+    fi
+    if [ "$eff_default_target" = "x86_64-linux" ]; then
+      MODE_ZERO_C_SHIM=1
+    fi
   fi
 fi
 

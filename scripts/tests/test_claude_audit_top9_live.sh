@@ -21,8 +21,11 @@
 #   ZED_COMPILER / STAGE2_V21   Path to primary compiler binary under test (required unless --compiler or --self-test)
 #   STAGE2_LATEST               Optional baseline compiler binary (defaults to primary compiler)
 #   ZEDC_FULL                   Optional full zedc binary with `mcp`/`proof` (default: auto-detected `zedc`)
-#   RT_SHIM_O                   Optional prebuilt runtime shim object (default: built from checked-out rt_shim.c)
-#   MAIN_SHIM_O                 Optional prebuilt main shim object (default: built in private mktemp work dir)
+#   ZED_RT_PURE_ARCHIVE         Optional prebuilt pure-Zed libzed_rt_pure.a (default: auto-probed or staged)
+#   ZED_START_OBJ               Optional prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or staged)
+#   ZED_LD                      Pure static ELF linker (default: ld.lld or ld; zero C shims)
+#   RT_SHIM_O                   Optional explicit legacy runtime shim object (opts out of default pure-Zed runtime)
+#   MAIN_SHIM_O                 Optional explicit legacy main shim object (opts out of default pure-Zed runtime)
 #   WORK_DIR                    Optional parent directory for private mktemp scratch subdir (never deleted itself)
 #   STEP_TIMEOUT                Per-command timeout in seconds (default: 15)
 
@@ -41,8 +44,12 @@ Options:
   --compiler, --bin <path>  Primary compiler binary to test (or set ZED_COMPILER / STAGE2_V21)
   --baseline <path>         Optional baseline compiler binary for side-by-side comparison (or STAGE2_LATEST)
   --zedc-full <path>        Optional full zedc binary exposing mcp/proof subcommands
-  --rt-shim <path>          Optional prebuilt rt_shim.o (otherwise built from checked-out rt_shim.c)
-  --main-shim <path>        Optional prebuilt main_shim.o (otherwise built fresh in mktemp dir)
+  --pure-rt-archive <path>  Optional prebuilt pure-Zed libzed_rt_pure.a (default: auto-probed or staged)
+  --pure-start-obj <path>   Optional prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or staged)
+  --ld <path>               Pure static ELF linker (default: ld.lld or ld)
+  --legacy-c-shim           Explicitly opt in to legacy rt_shim.c linking while present on disk
+  --rt-shim <path>          Optional explicit legacy rt_shim.o (opts out of default pure-Zed runtime)
+  --main-shim <path>        Optional explicit legacy main_shim.o (opts out of default pure-Zed runtime)
   --self-test               Run deterministic T12 harness self-tests (no prebuilt compiler required)
   -h, --help                Show this help text
 USAGE
@@ -59,6 +66,10 @@ CLI_BASELINE=""
 CLI_ZEDC_FULL=""
 CLI_RT_SHIM=""
 CLI_MAIN_SHIM=""
+CLI_PURE_RT_ARCHIVE=""
+CLI_PURE_START_OBJ=""
+CLI_LD=""
+MODE_LEGACY_C_SHIM=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -77,14 +88,35 @@ while [ "$#" -gt 0 ]; do
       CLI_ZEDC_FULL="$2"
       shift 2
       ;;
+    --pure-rt-archive)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_PURE_RT_ARCHIVE="$2"
+      shift 2
+      ;;
+    --pure-start-obj)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_PURE_START_OBJ="$2"
+      shift 2
+      ;;
+    --ld)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_LD="$2"
+      shift 2
+      ;;
+    --legacy-c-shim)
+      MODE_LEGACY_C_SHIM=1
+      shift 1
+      ;;
     --rt-shim)
       [ "$#" -ge 2 ] || die "missing value for $1"
       CLI_RT_SHIM="$2"
+      MODE_LEGACY_C_SHIM=1
       shift 2
       ;;
     --main-shim)
       [ "$#" -ge 2 ] || die "missing value for $1"
       CLI_MAIN_SHIM="$2"
+      MODE_LEGACY_C_SHIM=1
       shift 2
       ;;
     --self-test)
@@ -224,7 +256,24 @@ STAGE2_LATEST="${CLI_BASELINE:-${STAGE2_LATEST:-$STAGE2_V21}}"
 ZEDC_FULL="${CLI_ZEDC_FULL:-${ZEDC_FULL:-$(command -v zedc 2>/dev/null || true)}}"
 RT_SHIM_O="${CLI_RT_SHIM:-${RT_SHIM_O:-}}"
 MAIN_SHIM_O="${CLI_MAIN_SHIM:-${MAIN_SHIM_O:-}}"
+PURE_RT_ARCHIVE="${CLI_PURE_RT_ARCHIVE:-${ZED_RT_PURE_ARCHIVE:-}}"
+PURE_START_OBJ="${CLI_PURE_START_OBJ:-${ZED_START_OBJ:-}}"
+LD_BIN="${CLI_LD:-${ZED_LD:-}}"
+BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
+USE_PURE_RT=1
+if [ "$MODE_LEGACY_C_SHIM" -eq 1 ] || [ -n "$RT_SHIM_O" ] || [ -n "$MAIN_SHIM_O" ]; then
+  USE_PURE_RT=0
+fi
 STEP_TIMEOUT="${STEP_TIMEOUT:-15}"
+
+if [ "$USE_PURE_RT" -eq 1 ] && [ -z "$LD_BIN" ]; then
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      break
+    fi
+  done
+fi
 
 CC_BIN="${CC:-}"
 if [ -z "$CC_BIN" ]; then
@@ -243,7 +292,11 @@ NODE_BIN="$(command -v node 2>/dev/null || true)"
 
 [ -x "$STAGE2_V21" ] || die "compiler binary not executable: $STAGE2_V21"
 [ -x "$STAGE2_LATEST" ] || die "baseline compiler binary not executable: $STAGE2_LATEST"
-[ -n "$CC_BIN" ] || die "no C compiler found (gcc/clang/cc)"
+if [ "$USE_PURE_RT" -eq 1 ]; then
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+else
+  [ -n "$CC_BIN" ] || die "no C compiler found (gcc/clang/cc)"
+fi
 command -v python3 >/dev/null 2>&1 || die "python3 not found"
 
 GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -286,9 +339,35 @@ assert_under_40l() {
 }
 
 ensure_shims() {
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+      local sib_rt
+      sib_rt="$(cd "$(dirname "$STAGE2_V21")/.." 2>/dev/null && pwd)/lib/zed/rt"
+      if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+        PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+        PURE_START_OBJ="${sib_rt}/zed_start.o"
+      fi
+    fi
+    if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+      PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+    elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+      PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+    fi
+    if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+      bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+        --stage-dir "$WORK_DIR/pure_rt_stage" \
+        --compiler "$STAGE2_V21"
+      PURE_RT_ARCHIVE="$WORK_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+      PURE_START_OBJ="$WORK_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+    fi
+    [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+    [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+    return 0
+  fi
+
   if [ -z "$RT_SHIM_O" ] || [ ! -f "$RT_SHIM_O" ]; then
     local rt_c="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
-    [ -f "$rt_c" ] || die "RT_SHIM_O missing ($RT_SHIM_O) and rt_shim.c not found ($rt_c)"
+    [ -f "$rt_c" ] || die "legacy --legacy-c-shim requested, but RT_SHIM_O missing ($RT_SHIM_O) and rt_shim.c not found ($rt_c)"
     RT_SHIM_O="$WORK_DIR/rt_shim.o"
     "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "$rt_c" -o "$RT_SHIM_O"
   fi
@@ -327,18 +406,24 @@ compile_and_link() {
     LAST_BUILD_ERR="empty object emitted"
     return 1
   fi
-  local -a lcmd=("$CC_BIN" -O2 -fno-strict-aliasing)
-  if [ "$(uname -s)" = "Linux" ]; then
-    lcmd+=(-no-pie)
-  fi
-  lcmd+=("$MAIN_SHIM_O" "$RT_SHIM_O" "$obj" -o "$exe")
-  if [ "$(uname -s)" = "Linux" ]; then
-    lcmd+=(-lpthread -ldl -lm)
+  local -a lcmd=()
+  if [ "$USE_PURE_RT" -eq 1 ]; then
+    lcmd=("$LD_BIN" -static -nostdlib --build-id=none -e _start "$PURE_START_OBJ" "$obj" --start-group "$PURE_RT_ARCHIVE" --end-group -o "$exe")
+  else
+    lcmd=("$CC_BIN" -O2 -fno-strict-aliasing)
+    if [ "$(uname -s)" = "Linux" ]; then
+      lcmd+=(-no-pie)
+    fi
+    lcmd+=("$MAIN_SHIM_O" "$RT_SHIM_O" "$obj" -o "$exe")
+    if [ "$(uname -s)" = "Linux" ]; then
+      lcmd+=(-lpthread -ldl -lm)
+    fi
   fi
   if ! run_timed "${lcmd[@]}" >"$log" 2>&1; then
     LAST_BUILD_ERR="link failed: $(head -n 2 "$log" | tr '\n' ' ')"
     return 1
   fi
+  chmod 0755 "$exe"
   return 0
 }
 
