@@ -353,7 +353,9 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
 
 ### 8.5 Unified Packed Primitive, Hurwitz Algebra, `@unboxed`, and `@dense` Arrays
 
-**Normative.** Every primitive numeric type, all three higher Hurwitz normed division algebras (`complex`, `quat`, `oct`), flat `@unboxed` structs, and opt-in `@dense` bit-packed arrays lower directly to contiguous unboxed storage (`elem_rc = 0`, **0 per-element heap allocations and 0 per-element Perceus RC ops**; only the array header is reference-counted):
+**Target Normative Design (Planned — not yet implemented in the current `v0.9.1` compiler).** *Current compiler status:* the `v0.9.1` self-hosted compiler stores `[bool]`, `[u8]`, `[u16]`, `[u32]`, `[f32]`, `[f64]`, and `[int]` elements in uniform 8-byte slots; `@dense`, Hurwitz array types (`[complex(T)]`, `[quat(T)]`, `[oct(T)]`), sub-byte float types (`f4`), float range bounds (`f32[lo..=hi]`), `@borrowed` slice FFI, and diagnostic `E_DENSE_ELEM_PTR_BORROW` are target specifications not yet accepted by the current parser/typechecker.
+
+Under the target lowering model, every primitive numeric type, all three higher Hurwitz normed division algebras (`complex`, `quat`, `oct`), flat `@unboxed` structs, and opt-in `@dense` bit-packed arrays lower directly to contiguous unboxed storage (`elem_rc = 0`, **0 per-element heap allocations and 0 per-element Perceus RC ops**; only the array header is reference-counted):
 
 | Array Element Family | Default Stride / Align | Backing Layout & Semantics |
 |---|---|---|
@@ -369,7 +371,7 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
 | Opt-in `@dense [T]` (`@dense [bool]`, `@dense [f4]`, `@dense [int[0..=7]]`, `W`-bit) | Exact **`W` bits** (align 1 B) | Tight LSB-first bit packing: `bit_pos = idx * W`, `backing_bytes = (len * W + 7) >> 3` |
 
 1. **Unified byte-default packing and Hurwitz / `@unboxed` inline AoS:** Default `[T]` over sub-byte primitives (`bool`, `f4`/`fp4`/`nf4`, `u1..u7`, `i1..i7`, and ranged `int[lo..=hi]` fitting in `<= 8` bits) uses a **1-byte** stride so indexing avoids bit-shift/mask overhead and stays directly byte-addressable for SIMD and C FFI; all wider primitives use their exact `1`/`2`/`4`/`8`/`16` B widths. All three higher Hurwitz normed division algebras (`[complex(T)]` `2×`, `[quat(T)]` `4×`, `[oct(T)]` `8×` — e.g. `[oct(f64)]` = 64 B cache line) and `@unboxed` structs pack inline in contiguous AoS buffers with `elem_rc = 0` and natural alignment, enabling zero-copy `(const T *ptr, size_t len)` borrowing across `@foreign("c", ...)` calls ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
-2. **Opt-in `@dense` exact bit-width packing:** Writing `@dense [T]` opts into exact bit-width storage (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \lceil \log_2(	ext{hi} - 	ext{lo} + 1) ceil`$ for ranged `int[lo..=hi]`). Element `idx` resides at LSB-first bit offset **`bit_pos = idx * W`** inside a buffer of **`backing_bytes = (len * W + 7) >> 3`** bytes with unused trailing bits in the final byte canonicalized to `0` (`elem_rc = 0`). Borrowing `@dense [T]` across C FFI as a typed element pointer `(const T *, size_t)` is **statically rejected at compile time**; `@borrowed` on `@dense [T]` lowers strictly to a raw-byte read-only slice `(const uint8_t *ptr, size_t byte_len)` ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+2. **Opt-in `@dense` exact bit-width packing:** Writing `@dense [T]` opts into exact bit-width storage (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \max(1, \lceil \log_2(\text{hi} - \text{lo} + 1) \rceil)`$ for ranged `int[lo..=hi]`). Element `idx` resides at LSB-first bit offset **`bit_pos = idx * W`** inside a buffer of **`backing_bytes = (len * W + 7) >> 3`** bytes with unused trailing bits in the final byte canonicalized to `0` (`elem_rc = 0`). Borrowing `@dense [T]` across C FFI as a typed element pointer `(const T *, size_t)` is **statically rejected at compile time**; `@borrowed` on `@dense [T]` lowers strictly to a raw-byte read-only slice `(const uint8_t *ptr, size_t byte_len)` ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
 3. **Native `f32` hardware ops and cross-target SIMD auto-vectorization:** Scalar `f32` arithmetic emits native 32-bit IEEE 754 instructions (`addss`/`subss`/`mulss`/`divss`/`sqrtss`/`vfmadd231ss`/`ucomiss` on x86-64; `fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`/`fmadd`/`fcmp` on ARM64 `s`-registers) without promoting to `f64` or double-rounding. Counted unit-stride loops over contiguous packed buffers (such as `S1_ARR_AUX_PACKED_F32`) with proven bounds auto-vectorize into native SIMD lanes (vector body + scalar cleanup tail for `len mod VL`, or VLA `vsetvli` strip-mining on RVV):
 
 | Target Architecture | Vector Width | Strict IEEE Vector Ops (`a * b + c` uncontracted) | Explicit `fma` or `@approx`-Gated FMA |
@@ -381,17 +383,22 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
 
 4. **`@approx`-gated FMA contraction discipline:** Under strict IEEE 754 default (§1), auto-vectorizing unannotated `a[i] * b[i] + c[i]` **MUST NOT** contract the multiply and add into a single-rounding FMA, because single-rounding FMA differs from two-rounding `fl(fl(a * b) + c)`; the vectorizer emits separate multiply and add vector instructions (`fmul.4s` + `fadd.4s`, `vmulps` + `vaddps`, `vfmul.vv` + `vfadd.vv`, `f32x4.mul` + `f32x4.add`). Explicit `fma(a[i], b[i], c[i])` lowers directly to single-rounding IEEE FMA where supported (`fmla.4s` / `vfmadd231ps` / `vfmacc.vv`), while contracting written `a[i] * b[i] + c[i]` (or reassociating horizontal reductions) is admitted **exclusively under `@approx(...)`** once `zed-verify` discharges the stated error budget (§4).
 
-<pre><code><i>// Default 1 B byte-addressable [bool], 64 B cache-line [oct(f64)], and opt-in @dense bit packing:</i>
-<b>type</b> MaskBytes  = [<b>bool</b>];                     <i>// 1 B/elem (direct byte loads &amp; SIMD byte lanes)</i>
-<b>type</b> OctCache   = [oct(<b>f64</b>)];                 <i>// 64 B/elem (8 x 8 B = 1 CPU cache line)</i>
-<b>type</b> BitMask    = <b><i>@dense</i></b> [<b>bool</b>];              <i>// W = 1: bit_pos = idx, bytes = (len + 7) &gt;&gt; 3</i>
-<b>type</b> NibbleWts  = <b><i>@dense</i></b> [<b>f4</b>];                <i>// W = 4: bit_pos = idx * 4, bytes = (len * 4 + 7) &gt;&gt; 3</i>
-<b>type</b> OctalCodes = <b><i>@dense</i></b> [<b>int</b>[0..=7]];        <i>// W = 3: bit_pos = idx * 3, bytes = (len * 3 + 7) &gt;&gt; 3</i>
+<pre><code><i>// Compiles today (bounds-safe strict IEEE saxpy &amp; [bool] alias):</i>
+<b>type</b> MaskBytes  = [<b>bool</b>];
+saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] {
+    n = <b>if</b> xs.len &lt; ys.len <b>then</b> xs.len <b>else</b> ys.len;
+    <b>for</b> i <b>in</b> 0..&lt;n { a * xs[i] + ys[i] }
+}
 
-<i>// Packed 4 B [f32] (`S1_ARR_AUX_PACKED_F32`): strict IEEE vector loop vs @approx-gated FMA:</i>
-saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] = <b>for</b> i <b>in</b> 0..&lt;xs::len { a * xs[i] + ys[i] };
-saxpyFast(a: <b>f32</b>[-1024.0..=1024.0], xs: [<b>f32</b>[-1024.0..=1024.0]], ys: [<b>f32</b>[-1024.0..=1024.0]]) -&gt; [<b>f32</b>] =
-    <b>for</b> i <b>in</b> 0..&lt;xs::len { <b><i>@approx</i></b>(relErr: 1e-6) (a * xs[i] + ys[i]) };</code></pre>
+<i>// Target design syntax (planned — not yet accepted by the v0.9.1 compiler):</i>
+<i>// type OctCache   = [oct(f64)];                 // 64 B/elem (8 x 8 B = 1 CPU cache line)</i>
+<i>// type BitMask    = @dense [bool];              // W = 1: bit_pos = idx, bytes = (len + 7) &gt;&gt; 3</i>
+<i>// type NibbleWts  = @dense [f4];                // W = 4: bit_pos = idx * 4, bytes = (len * 4 + 7) &gt;&gt; 3</i>
+<i>// type OctalCodes = @dense [int[0..=7]];        // W = 3: bit_pos = idx * 3, bytes = (len * 3 + 7) &gt;&gt; 3</i>
+<i>// saxpyFast(a: f32[-1024.0..=1024.0], xs: [f32[-1024.0..=1024.0]], ys: [f32[-1024.0..=1024.0]]) -&gt; [f32] {</i>
+<i>//     n = if xs.len &lt; ys.len then xs.len else ys.len;</i>
+<i>//     for i in 0..&lt;n { @approx(relErr: 1e-6) (a * xs[i] + ys[i]) }</i>
+<i>// }</i></code></pre>
 
 ---
 

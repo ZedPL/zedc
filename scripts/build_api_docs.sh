@@ -348,23 +348,23 @@ EOF
     "$STAGE_DIR/entry.c" "$RT_SHIM" "$STAGE_DIR/gen_api_site_cli.o" \
     -o "$STAGE_DIR/gen_api_site_cli"
 
-  mkdir -p "$OUT_DIR"
-  find "$OUT_DIR" -maxdepth 1 -type f -name '*.html' -delete
-  rm -f "$OUT_DIR/style.css" "$OUT_DIR/api.js"
+  WORK_OUT_DIR="$STAGE_DIR/out_stage"
+  mkdir -p "$WORK_OUT_DIR"
 
-  CLI_CMD=("$STAGE_DIR/gen_api_site_cli" --out "$OUT_DIR" --manifest "$MANIFEST" --title "$SITE_TITLE")
+  CLI_CMD=("$STAGE_DIR/gen_api_site_cli" --out "$WORK_OUT_DIR" --manifest "$MANIFEST" --title "$SITE_TITLE")
   RUN_ROOT="$REPO_ROOT"
   if [ "$USE_SYMLINK_ROOT" -eq 1 ]; then
     RUN_ROOT="$SRC_ROOT"
   fi
 
   if [ -n "$LIBZED_SRC_DIR" ]; then
-    echo "==> Generating static HTML API docs for $PKG_COUNT modules (zed/lib + libzed) into $OUT_DIR ..."
+    echo "==> Generating static HTML API docs for $PKG_COUNT modules (zed/lib + libzed) into staging dir for $OUT_DIR ..."
   else
-    echo "==> Generating static HTML API docs for $PKG_COUNT modules (zed/lib) into $OUT_DIR ..."
+    echo "==> Generating static HTML API docs for $PKG_COUNT modules (zed/lib) into staging dir for $OUT_DIR ..."
   fi
   (cd "$RUN_ROOT" && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "${CLI_CMD[@]}")
 else
+  WORK_OUT_DIR="$OUT_DIR"
   if [ -n "$CUSTOM_MANIFEST" ]; then
     if [ ! -f "$CUSTOM_MANIFEST" ]; then
       echo "error: manifest not found: $CUSTOM_MANIFEST" >&2
@@ -381,7 +381,7 @@ else
 fi
 
 echo "==> Wiring [symbol] links (LSP F12/hover semantics), externalizing CSP-safe api.js, and validating all generated HTML/CSS/anchors (strict=$STRICT_LINKS) ..."
-python3 - "$OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" "$RUN_ROOT" <<'PY'
+python3 - "$WORK_OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" "$RUN_ROOT" <<'PY'
 import html
 import os
 import re
@@ -455,10 +455,39 @@ local_syms_by_page = {}
 expected_pages = set()
 
 
-def slug_for_manifest_entry(raw_entry):
+def base_slug_for_manifest_entry(raw_entry):
     mod = raw_entry[:-4] if raw_entry.endswith(".zed") else raw_entry
-    mod = mod.lstrip("/\\").replace("/", ".").replace("\\", ".")
-    return re.sub(r"[^A-Za-z0-9_-]", "_", mod) + ".html"
+    parts = [p for p in re.split(r"[./\\]+", mod) if p]
+    dot = ".".join(parts)
+    if not dot:
+        return "module"
+    bs = dot.encode("utf-8")
+    out = []
+    for b in bs:
+        if (65 <= b <= 90) or (97 <= b <= 122) or (48 <= b <= 57) or b in (95, 45):
+            out.append(chr(b))
+        else:
+            out.append("_")
+    return "".join(out)
+
+
+used_slugs = {"index"}
+slug_counts = {"index": 1}
+
+
+def alloc_page_fn(raw_entry):
+    base = base_slug_for_manifest_entry(raw_entry)
+    if base not in used_slugs:
+        chosen = base
+        slug_counts[base] = 1
+    else:
+        k = slug_counts.get(base, 1) + 1
+        while f"{base}-{k}" in used_slugs:
+            k += 1
+        chosen = f"{base}-{k}"
+        slug_counts[base] = k
+    used_slugs.add(chosen)
+    return chosen + ".html"
 
 
 if manifest_path and os.path.isfile(manifest_path):
@@ -469,10 +498,10 @@ if manifest_path and os.path.isfile(manifest_path):
                 continue
             if "\t" in raw_ln:
                 mod_col, path_col = raw_ln.split("\t", 1)
-                page_fn = slug_for_manifest_entry(mod_col.strip())
+                page_fn = alloc_page_fn(mod_col.strip())
                 rel_disk = path_col.strip()
             else:
-                page_fn = slug_for_manifest_entry(raw_ln)
+                page_fn = alloc_page_fn(raw_ln)
                 rel_disk = raw_ln
             expected_pages.add(page_fn)
             src_path = rel_disk if os.path.isabs(rel_disk) else os.path.join(run_root, rel_disk)
@@ -978,3 +1007,28 @@ print(
     f"{total_sym_links} [symbol] links, {total_param_links} [param] links, 0 broken links."
 )
 PY
+
+if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
+  mkdir -p "$OUT_DIR"
+  GEN_MANIFEST="$OUT_DIR/.zed_api_docs_manifest"
+  NEW_MANIFEST="$STAGE_DIR/new_generated_files.txt"
+  (cd "$WORK_OUT_DIR" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort) > "$NEW_MANIFEST"
+
+  if [ -f "$GEN_MANIFEST" ]; then
+    while IFS= read -r old_f; do
+      [ -z "$old_f" ] && continue
+      case "$old_f" in
+        */*|..|.) continue ;;
+      esac
+      if ! grep -Fxq "$old_f" "$NEW_MANIFEST"; then
+        rm -f "$OUT_DIR/$old_f"
+      fi
+    done < "$GEN_MANIFEST"
+  fi
+
+  while IFS= read -r new_f; do
+    [ -z "$new_f" ] && continue
+    cp -f "$WORK_OUT_DIR/$new_f" "$OUT_DIR/$new_f"
+  done < "$NEW_MANIFEST"
+  cp -f "$NEW_MANIFEST" "$GEN_MANIFEST"
+fi
