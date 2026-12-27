@@ -512,6 +512,21 @@ function verifyRealGrammarScaling() {
   return ratios.join(" ");
 }
 
+function verifyVscodeExtAssetParity() {
+  const pairs = [
+    ["editors/textmate/zed.tmLanguage.json", "zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json"],
+    ["editors/textmate/language-configuration.json", "zed/tooling/vscode_ext/language-configuration.json"],
+    ["editors/textmate/snippets/zed.json", "zed/tooling/vscode_ext/snippets/zed.json"],
+  ];
+  for (const [tmRel, vsRel] of pairs) {
+    const tmBuf = fs.readFileSync(path.join(repoRoot, tmRel));
+    const vsBuf = fs.readFileSync(path.join(repoRoot, vsRel));
+    if (Buffer.compare(tmBuf, vsBuf) !== 0) {
+      throw new Error(`TextMate/VS Code asset drift detected: ${tmRel} differs from ${vsRel}`);
+    }
+  }
+}
+
 function verifyManifestAndBranding() {
   const pkg = JSON.parse(fs.readFileSync(path.join(here, "package.json"), "utf8"));
   if (pkg.version !== "0.9.0") {
@@ -788,9 +803,21 @@ function verifyPostStage0SyncConstructs() {
   const outsideBytes = tokenize("b = bytes(4);").tokens;
   assertAllNonWsScoped(outsideBytes, "outside-bytes");
   assertNotScope(outsideBytes, "bytes", "support.function.grammar.bytes.zed", "outside-bytes-not-grammar");
+
+  // W28: lexer-rejected float suffixes (f4, fp4, nf4) must NOT highlight as valid floats,
+  // while @dense and @unboxed declaration annotations retain their dedicated scopes.
+  const invalidFloatToks = tokenize("a = 1.0f4; b = 1.0fp4; c = 1.0nf4;").tokens;
+  for (const bad of ["1.0f4", "1.0fp4", "1.0nf4"]) {
+    assertNotScope(invalidFloatToks, bad, "constant.numeric.float.zed", `reject-invalid-float-${bad}`);
+  }
+  const layoutAnnotToks = tokenize("@dense\nstruct S { x: int }\n@unboxed\nstruct U { y: int }").tokens;
+  assertAllNonWsScoped(layoutAnnotToks, "layout-annots");
+  assertScope(layoutAnnotToks, "dense", "storage.modifier.annotation.dense.zed", "annot-dense-scope");
+  assertScope(layoutAnnotToks, "unboxed", "storage.modifier.annotation.unboxed.zed", "annot-unboxed-scope");
 }
 
 verifyManifestAndBranding();
+verifyVscodeExtAssetParity();
 verifyStaticGrammarSafety();
 verifyPostStage0SyncConstructs();
 verifyCoreConstructs();
