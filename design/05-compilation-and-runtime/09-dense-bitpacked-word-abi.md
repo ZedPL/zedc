@@ -23,7 +23,7 @@ Let `word_bits` be the target's native backing word width (`64` on 64-bit CPUs a
 
 Every heap-backed `@dense [T]` buffer (header `S1RcHdr` + `S1Arr` with `S1_ARR_AUX_PACKED | S1_ARR_AUX_DENSE`, `S1_ARR_AUX_FLAT = 0`, `S1_ARR_AUX_SHARED_COW = 0`, `elem_rc = 0`; see §2.3 for C runtime integration) MUST satisfy the following single normative sizing and alignment contract (shared by `abi_layout.zed`, `rt_packed_dense.zed`, `dense_word_lower.zed`, and [4.5 §8.5](../04-type-system-and-verification/05-numerics-and-approx.md#85-unified-packed-primitive-hurwitz-algebra-unboxed-and-dense-arrays)):
 
-```
+```text
 total_bits    = len * W
 logical_bytes = (total_bits + 7) >> 3
 data_words    = (total_bits + word_bits - 1) / word_bits      // ceil(len * W / word_bits); 0 when len == 0
@@ -117,7 +117,7 @@ Because `@dense [T]` elements are bit-packed rather than byte-addressed, `slice(
 
 A `@dense [T]` buffer has a **single, target-independent canonical memory image**. Bit `k` (`0 <= k < W`, with `k = 0` as the least significant bit) of element `idx` (`0 <= idx < len`) resides at global bit index `g = idx * W + k`. On every little-endian architecture, all three word granularities address the exact same physical bit:
 
-```
+```text
 Global bit index:   g = idx * W + k
 
   8-bit view (u8 / FFI):    byte = g >> 3,   bit = g & 7
