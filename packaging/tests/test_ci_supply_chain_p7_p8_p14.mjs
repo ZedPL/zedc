@@ -354,14 +354,14 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
   assert.ok(releaseRaw.includes("gh attestation verify"), "P12: release.yml release notes must include gh attestation verify guidance");
   assert.ok(releaseRaw.includes("sha256sum -c"), "P12: release.yml release notes must include sha256sum verification guidance");
 
-  // P14: AUR and Omarchy install hooks stay byte-identical and PKGBUILD uses multicall symlinks
+  // P14: AUR and Omarchy install hooks stay byte-identical and PKGBUILD installs 4 standalone binaries
   const aurInstall = await fsp.readFile(path.join(repoRoot, "packaging/aur/zedpl-bin.install"), "utf8");
   const omarchyInstall = await fsp.readFile(path.join(repoRoot, "packaging/omarchy/zedpl-bin.install"), "utf8");
   assert.equal(aurInstall, omarchyInstall, "P14: aur and omarchy zedpl-bin.install must stay identical");
   for (const rel of ["packaging/aur/PKGBUILD.tmpl", "packaging/omarchy/PKGBUILD.tmpl"]) {
     const txt = await fsp.readFile(path.join(repoRoot, rel), "utf8");
-    assert.ok(txt.includes('ln -sf zedc "${pkgdir}/usr/bin/zedi"'), `P14: ${rel} must symlink zedi -> zedc`);
-    assert.ok(txt.includes('ln -sf zedc "${pkgdir}/usr/bin/zedsh"'), `P14: ${rel} must symlink zedsh -> zedc`);
+    assert.ok(!/\bln\s+-sf?\s+zedc\b/.test(txt), `P14: ${rel} must not symlink zedi/zedsh -> zedc`);
+    assert.ok(txt.includes("for bin in zedc zedc-cross zedi zedsh; do"), `P14: ${rel} must install all 4 standalone binaries`);
   }
 
   // Empirical end-to-end test of reusable npm pack/smoke/publish + Arch local build + Chocolatey ARM64 render
@@ -455,9 +455,11 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     for (const arch of ["x86_64", "aarch64"]) {
       const pkgFile = path.join(outArch, arch, `zedpl-bin-0.9.1-1-${arch}.pkg.tar.zst`);
       const listing = execFileSync("tar", ["--zstd", "-tvf", pkgFile], { encoding: "utf8" });
-      assert.ok(listing.includes("usr/bin/zedc"), `Arch ${arch} pkg missing usr/bin/zedc`);
-      assert.ok(listing.includes("usr/bin/zedi -> zedc"), `P14: Arch ${arch} pkg must symlink zedi -> zedc`);
-      assert.ok(listing.includes("usr/bin/zedsh -> zedc"), `P14: Arch ${arch} pkg must symlink zedsh -> zedc`);
+      assert.match(listing, /^-rwxr-xr-x .*usr\/bin\/zedc$/m, `Arch ${arch} pkg missing standalone usr/bin/zedc`);
+      assert.match(listing, /^-rwxr-xr-x .*usr\/bin\/zedi$/m, `P14: Arch ${arch} pkg must install standalone usr/bin/zedi`);
+      assert.match(listing, /^-rwxr-xr-x .*usr\/bin\/zedsh$/m, `P14: Arch ${arch} pkg must install standalone usr/bin/zedsh`);
+      assert.ok(!listing.includes("usr/bin/zedi ->"), `P14: Arch ${arch} pkg must not symlink zedi`);
+      assert.ok(!listing.includes("usr/bin/zedsh ->"), `P14: Arch ${arch} pkg must not symlink zedsh`);
       const pkginfo = execFileSync("tar", ["--zstd", "-xOf", pkgFile, ".PKGINFO"], { encoding: "utf8" });
       assert.ok(pkginfo.includes("pkgver = 0.9.1-1"), `Arch ${arch} .PKGINFO wrong pkgver`);
       assert.ok(pkginfo.includes(`arch = ${arch}`), `Arch ${arch} .PKGINFO wrong arch`);

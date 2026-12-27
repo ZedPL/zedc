@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Comprehensive regression suite for v0.9.1 two-binary release (`zedc` host-only static +
+// Comprehensive regression suite for the four-standalone-binary release (`zedc` host-only static +
 // `zedc-cross` + `zedi` + `zedsh` + orthogonal `libzed_{be,os}_*` backend dynlibs)
-// across all 16 packaging installers and channel templates (`agy45n`).
+// across all 16 packaging installers and channel templates.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -564,6 +564,8 @@ const CANONICAL_BACKEND_STEMS = [
       await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
       await fsp.writeFile(path.join(top, "bin/zedc"), "BIN_ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedc-cross"), "BIN_CROSS", { mode: 0o755 });
+      await fsp.writeFile(path.join(top, "bin/zedi"), "BIN_ZEDI", { mode: 0o755 });
+      await fsp.writeFile(path.join(top, "bin/zedsh"), "BIN_ZEDSH", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), "OBJ");
       await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "C");
       for (const stem of CANONICAL_BACKEND_STEMS) {
@@ -577,10 +579,17 @@ const CANONICAL_BACKEND_STEMS = [
         "_", pkgbuildPath, fakeSrc, fakePkg,
       ]);
       assert.equal(rPkg.status, 0, `${rel} package() execution failed: ${rPkg.stderr}`);
-      assert.equal(await fsp.readFile(path.join(fakePkg, "usr/bin/zedc"), "utf8"), "BIN_ZEDC");
-      assert.equal(await fsp.readFile(path.join(fakePkg, "usr/bin/zedc-cross"), "utf8"), "BIN_CROSS");
-      assert.equal(await fsp.readlink(path.join(fakePkg, "usr/bin/zedi")), "zedc");
-      assert.equal(await fsp.readlink(path.join(fakePkg, "usr/bin/zedsh")), "zedc");
+      for (const [b, expected] of [
+        ["zedc", "BIN_ZEDC"],
+        ["zedc-cross", "BIN_CROSS"],
+        ["zedi", "BIN_ZEDI"],
+        ["zedsh", "BIN_ZEDSH"],
+      ]) {
+        const p = path.join(fakePkg, "usr/bin", b);
+        const st = await fsp.lstat(p);
+        assert.ok(st.isFile() && !st.isSymbolicLink(), `${rel} must install standalone regular file ${b}`);
+        assert.equal(await fsp.readFile(p, "utf8"), expected);
+      }
       for (const stem of CANONICAL_BACKEND_STEMS) {
         assert.equal(await fsp.readFile(path.join(fakePkg, `usr/lib/zed/backends/${stem}.so`), "utf8"), `PKG_${stem}`);
       }
@@ -597,6 +606,8 @@ const CANONICAL_BACKEND_STEMS = [
       await fsp.mkdir(path.join(base, "share/zed"), { recursive: true });
       await fsp.writeFile(path.join(base, "bin/zedc"), "ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(base, "bin/zedc-cross"), "CROSS", { mode: 0o755 });
+      await fsp.writeFile(path.join(base, "bin/zedi"), "ZEDI", { mode: 0o755 });
+      await fsp.writeFile(path.join(base, "bin/zedsh"), "ZEDSH", { mode: 0o755 });
       await fsp.writeFile(path.join(base, "lib/zed/rt_shim.o"), "OBJ");
       await fsp.writeFile(path.join(base, "share/zed/rt_shim.c"), "C");
       for (const stem of CANONICAL_BACKEND_STEMS) {
@@ -619,11 +630,12 @@ const CANONICAL_BACKEND_STEMS = [
     for (const arch of ["x86_64", "aarch64"]) {
       const pkgFile = path.join(archOut, arch, `zedpl-bin-0.9.1-1-${arch}.pkg.tar.zst`);
       const list = execFileSync("tar", ["--zstd", "-tvf", pkgFile], { encoding: "utf8" });
+      for (const bin of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
+        assert.match(list, new RegExp(`^-rwxr-xr-x .*usr/bin/${bin}$`, "m"), `Arch ${arch} pkg missing standalone usr/bin/${bin}`);
+      }
+      assert.ok(!list.includes("usr/bin/zedi ->"), `Arch ${arch} pkg must not symlink zedi`);
+      assert.ok(!list.includes("usr/bin/zedsh ->"), `Arch ${arch} pkg must not symlink zedsh`);
       for (const p of [
-        "usr/bin/zedc",
-        "usr/bin/zedc-cross",
-        "usr/bin/zedi -> zedc",
-        "usr/bin/zedsh -> zedc",
         "usr/lib/zed/rt_shim.o",
         "usr/share/zed/rt_shim.c",
         ...CANONICAL_BACKEND_STEMS.map((s) => `usr/lib/zed/backends/${s}.so`),

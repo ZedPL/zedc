@@ -809,7 +809,7 @@ async function withServer(handler, fn) {
   assert.ok(releaseYml.includes('packaging/omarchy/build_arch_packages.sh'), 'P14: release.yml must use shared build_arch_packages.sh');
   assert.ok(singleYml.includes('packaging/omarchy/build_arch_packages.sh'), 'P14: publish-single-channel.yml must use shared build_arch_packages.sh');
   const archScript = await fs.readFile(path.join(repoRoot, 'packaging/omarchy/build_arch_packages.sh'), 'utf8');
-  assert.ok(archScript.includes('ln -sf zedc "${pkgroot}/usr/bin/zedi"') && archScript.includes('ln -sf zedc "${pkgroot}/usr/bin/zedsh"'), 'P14: Arch package must symlink zedi/zedsh -> zedc');
+  assert.ok(archScript.includes('install -m755 "${src}/bin/zedi" "${pkgroot}/usr/bin/zedi"') && archScript.includes('install -m755 "${src}/bin/zedsh" "${pkgroot}/usr/bin/zedsh"') && !/\bln\s+-sf?\s+zedc\b/.test(archScript), 'P14: Arch package must install standalone zedi/zedsh binaries (no zedc symlinks)');
 
   // Verify early release-notes check exists in BOTH concurrent Step 1 jobs (cross_os_isa_qemu & build)
   const releaseObj = JSON.parse(

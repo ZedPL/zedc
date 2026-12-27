@@ -1,10 +1,11 @@
 /-
   Zero-Trust Lean 4 Formal Verification (`w104_30_lean_wasm_selfhost_det`)
-  Repository: ZedPL/zedc (`zedc.wasm` Deterministic LEB128 Section Encoding & Host-Only Gate)
+  Repository: ZedPL/zedc (`zedc.wasm` Deterministic LEB128 Section Encoding &
+  Unconditional WASM32 Compilation with Zero Target-Slug Dispatch)
   Module: verify/lean/W104WasmSelfhostDetSound.lean
 
-  Formalizes and machine-checks that deterministic canonical LEB128 section encoding
-  in `zedc.wasm` is injective and preserves host-only target rejection:
+  Formalizes and machine-checks deterministic canonical LEB128 section encoding
+  and unconditional WASM32 compilation in `zedc.wasm` (`docs/site/wasm/zedc_wasm_host.zed`):
     1. Canonical unsigned LEB128 encoding (`encodeUleb128`) is total, non-empty,
        self-delimiting (prefix-free), and strictly injective via a streaming
        prefix decoder (`decodeUleb128Prefix`).
@@ -12,17 +13,19 @@
        and full module encoding (`\0asm` + version 1 + section stream) are prefix-free,
        round-trip exact, and strictly injective on both single sections and arbitrary
        section lists.
-    3. The `zedc.wasm` host-only target gate (`zedcWasmHostGate`) accepts a target `t`
-       iff `hostAllowsTarget .wasm32 t = true` (`wasm32Standalone` or `wasm32Wasi`),
-       and fails closed with `eHostOnlyCompiler .wasm32 t` on all 15 foreign targets
-       (hosted Linux/macOS/Windows, FPGA/HDL, GPU, and bare-metal MCU).
-    4. End-to-end `zedc.wasm` compilation (`compileZedcWasm`) preserves host-only
-       target rejection exactly, is byte-for-byte deterministic, recovers exact
-       sections via `decodeWasmModule`, and is injective on `(FullTarget, ProgramIR)`
-       under canonical `zabi.v1` target-tagged lowering.
+    3. `zedc.wasm` compiles unconditionally to WASM32 parameterized solely by
+       `wasi : Bool` (`false` -> `standalone`, `true` -> `wasiP1`) — with ZERO
+       target-slug parameter, ZERO foreign backends linked in (PE + tree-shaking
+       retains strictly `beWasm`), and `--target` / `--backend-dir` / `--list-backends`
+       simply absent from its CLI option set (unrecognized option -> usage exit code `2`).
+    4. End-to-end `zedc.wasm` compilation (`compileZedcWasm`) is total, always
+       emits a `\0asm` v1 module, is byte-for-byte deterministic, recovers exact
+       sections via `decodeWasmModule`, and is strictly injective on
+       `(wasi : Bool, ProgramIR)` under canonical `zabi.v1` mode-tagged lowering.
     5. Negative-control theorems proving that non-canonical padded LEB128 breaks
        value-encoding injectivity, omitting LEB128 section lengths breaks section-stream
-       injectivity, and bypassing the host gate breaks host-only confinement.
+       injectivity, and omitting the `wasi` mode tag breaks standalone-vs-WASI
+       distinguishability.
 
   Pure Lean 4 core + `Init` (zero imports, zero `sorry`, zero `admit`, zero `axiom`,
   zero `#eval`, zero `#exit`, zero `native_decide`, zero `partial`, zero `unsafe`).
@@ -466,113 +469,71 @@ theorem encodeWasmModule_injective {xs ys : List WasmSection}
   cases hd
   rfl
 
-/-! ## Section 3: `zedc.wasm` Host-Only Target Gate -/
+/-! ## Section 3: Unconditional WASM32 `zedc.wasm` ABI & Tree-Shaken Closure -/
 
-/-- Static host compiler profile baked into a `zedc` binary or `zedc.wasm` module
-    (`zed/selfhost/zedc_full/host_only_dispatch.zed`). -/
-inductive HostProfile where
-  | x86_64Linux
-  | aarch64Linux
-  | aarch64Macos
-  | x86_64Macos
-  | x86_64Windows
-  | aarch64Windows
-  | wasm32
-  deriving DecidableEq, Repr
-
-/-- Complete compilation target matrix (`zed/selfhost/zedc_full/target_types.zed`). -/
-inductive FullTarget where
-  | x64LinuxElf
-  | arm64LinuxElf
-  | riscv64LinuxElf
-  | x64MacosMacho
-  | arm64MacosMacho
-  | x64WindowsPe
-  | arm64WindowsPe
-  | wasm32Wasi
-  | wasm32Standalone
-  | fpgaKintex7
-  | hdlSystemVerilog
-  | hdlFirrtl
-  | gpuCuda
-  | gpuSpirv
-  | mcuCortexM0
-  | mcuCortexM4NoFpu
-  | mcuRv32imac
-  deriving DecidableEq, Repr
-
-/-- Emission mode accepted by `zedc.wasm` (`zed/lib/dynlib_v2/wasm_selfhost_compiler_abi.zed`). -/
+/-- Emission mode selected purely by `wasi : Bool` in `zedc.wasm`
+    (`docs/site/wasm/zedc_wasm_host.zed`). Zero target-slug parameter exists. -/
 inductive WasmEmitMode where
   | standalone
   | wasiP1
   deriving DecidableEq, Repr
 
-/-- Fail-closed host-only confinement error (`E_HOST_ONLY_COMPILER`). -/
-inductive HostGateErr where
-  | eHostOnlyCompiler (host : HostProfile) (requested : FullTarget)
+/-- Maps the sole `wasi : Bool` mode flag of `zedc.wasm` to `WasmEmitMode`. -/
+def wasmModeOfBool (wasi : Bool) : WasmEmitMode :=
+  if wasi then .wasiP1 else .standalone
+
+theorem wasmModeOfBool_injective {w1 w2 : Bool}
+    (h : wasmModeOfBool w1 = wasmModeOfBool w2) : w1 = w2 := by
+  cases w1 <;> cases w2 <;> simp [wasmModeOfBool] at h ⊢
+
+/-- Backend units across the compiler; `zedc.wasm` retains strictly `.beWasm`. -/
+inductive BackendUnit where
+  | beX64 | beArm64 | beRiscv64 | beWasm
+  | beKintex7 | bePtx | beSpirv | beMcu
+  | dynlibLoader | zediRepl | zedshShell
   deriving DecidableEq, Repr
 
-/-- Predicate characterizing `wasm32` compilation targets. -/
-def isWasm32Target : FullTarget → Bool
-  | .wasm32Wasi | .wasm32Standalone => true
-  | _ => false
+/-- Tree-shaken backend closure baked into `zedc.wasm` (`zedc_wasm_host.zed`). -/
+def zedcWasmLinkedUnits : List BackendUnit := [.beWasm]
 
-/-- Maps each hosted target to its unique `HostProfile`; cross-only targets map to `none`. -/
-def targetHostProfile? : FullTarget → Option HostProfile
-  | .x64LinuxElf      => some .x86_64Linux
-  | .arm64LinuxElf    => some .aarch64Linux
-  | .x64MacosMacho    => some .x86_64Macos
-  | .arm64MacosMacho  => some .aarch64Macos
-  | .x64WindowsPe     => some .x86_64Windows
-  | .arm64WindowsPe   => some .aarch64Windows
-  | .wasm32Wasi       => some .wasm32
-  | .wasm32Standalone => some .wasm32
-  | .riscv64LinuxElf  => none
-  | .fpgaKintex7      => none
-  | .hdlSystemVerilog => none
-  | .hdlFirrtl        => none
-  | .gpuCuda          => none
-  | .gpuSpirv         => none
-  | .mcuCortexM0      => none
-  | .mcuCortexM4NoFpu => none
-  | .mcuRv32imac      => none
+/-- Theorem: `zedc.wasm` links strictly `.beWasm` — zero foreign native/FPGA/GPU/MCU
+    backends, zero dynamic loader, zero `zedi`, and zero `zedsh`. -/
+theorem zedcWasm_links_only_wasm_backend (u : BackendUnit) :
+    u ∈ zedcWasmLinkedUnits ↔ u = .beWasm := by
+  simp [zedcWasmLinkedUnits]
 
-/-- Host-only acceptance predicate for any `zedc` build with baked profile `h`. -/
-def hostAllowsTarget (h : HostProfile) (t : FullTarget) : Bool :=
-  targetHostProfile? t == some h
+/-- CLI option universe for `zedc.wasm` vs `zedc-cross.wasm`. -/
+inductive WasmCliOption where
+  | optWasi
+  | optVersion
+  | optHelp
+  | optTarget
+  | optBackendDir
+  | optListBackends
+  deriving DecidableEq, Repr
 
-/-- Static host-only target gate executed by `zedc.wasm` before WASM emission. -/
-def zedcWasmHostGate (t : FullTarget) : Except HostGateErr WasmEmitMode :=
-  match t with
-  | .wasm32Standalone => .ok .standalone
-  | .wasm32Wasi       => .ok .wasiP1
-  | other             => .error (.eHostOnlyCompiler .wasm32 other)
+/-- Result of parsing a CLI option in `zedc.wasm`. -/
+inductive WasmCliParse where
+  | accepted (opt : WasmCliOption)
+  | unrecognized (exitCode : Nat) (opt : WasmCliOption)
+  deriving DecidableEq, Repr
 
-theorem hostAllowsTarget_wasm32_eq_isWasm32 (t : FullTarget) :
-    hostAllowsTarget .wasm32 t = isWasm32Target t := by
-  cases t <;> rfl
+/-- `zedc.wasm` accepts only `--wasi`, `--version`, and `--help`;
+    `--target`, `--backend-dir`, and `--list-backends` do not exist in
+    `zedc.wasm` (unrecognized CLI option -> usage exit code `2`). -/
+def parseZedcWasmCli : WasmCliOption → WasmCliParse
+  | .optWasi    => .accepted .optWasi
+  | .optVersion => .accepted .optVersion
+  | .optHelp    => .accepted .optHelp
+  | other       => .unrecognized 2 other
 
-theorem zedcWasmHostGate_ok_iff (t : FullTarget) :
-    (∃ m, zedcWasmHostGate t = .ok m) ↔ hostAllowsTarget .wasm32 t = true := by
-  cases t <;> simp [zedcWasmHostGate, hostAllowsTarget, targetHostProfile?]
+theorem zedcWasm_cli_rejects_cross_flags_exit2 :
+    parseZedcWasmCli .optTarget = .unrecognized 2 .optTarget ∧
+    parseZedcWasmCli .optBackendDir = .unrecognized 2 .optBackendDir ∧
+    parseZedcWasmCli .optListBackends = .unrecognized 2 .optListBackends := by
+  exact ⟨rfl, rfl, rfl⟩
 
-theorem zedcWasmHostGate_err_iff (t : FullTarget) :
-    zedcWasmHostGate t = .error (.eHostOnlyCompiler .wasm32 t) ↔
-      hostAllowsTarget .wasm32 t = false := by
-  cases t <;> simp [zedcWasmHostGate, hostAllowsTarget, targetHostProfile?]
-
-theorem zedcWasmHostGate_injective_on_ok {t1 t2 : FullTarget} {m : WasmEmitMode}
-    (h1 : zedcWasmHostGate t1 = .ok m)
-    (h2 : zedcWasmHostGate t2 = .ok m) : t1 = t2 := by
-  cases t1 <;> cases t2 <;> simp [zedcWasmHostGate] at h1 h2
-  · rfl
-  · rw [← h1] at h2
-    cases h2
-  · rw [← h1] at h2
-    cases h2
-  · rfl
-
-/-! ## Section 4: End-to-End `zedc.wasm` Compilation Soundness & Target-Rejection Preservation -/
+/-! ## Section 4: End-to-End Unconditional `zedc.wasm` Compilation Soundness & Injectivity -/
 
 /-- Minimal deterministic IR payload lowered by `zedc.wasm` into WASM sections. -/
 structure ProgramIR where
@@ -580,7 +541,7 @@ structure ProgramIR where
   codeBodyBytes : List UInt8
   deriving DecidableEq, Repr
 
-/-- Canonical `zabi.v1` target-mode tag byte distinguishing `standalone` vs `wasiP1`. -/
+/-- Canonical `zabi.v1` mode tag byte distinguishing `standalone` vs `wasiP1`. -/
 def WasmEmitMode.tagByte : WasmEmitMode → UInt8
   | .standalone => 0x01
   | .wasiP1     => 0x02
@@ -617,142 +578,67 @@ theorem canonicalLower_injective {m1 m2 : WasmEmitMode} {p1 p2 : ProgramIR}
       simp only [List.cons.injEq, and_true] at htag'
       exact ⟨WasmEmitMode.tagByte_injective htag', by rw [he, hc]⟩
 
-/-- Full `zedc.wasm` compilation pipeline:
-    1. Enforce static host-only target gate (`zedcWasmHostGate`).
-    2. Lower IR to deterministic section list (`lower mode prog`).
+/-- Full unconditional `zedc.wasm` compilation pipeline (`docs/site/wasm/zedc_wasm_host.zed`):
+    1. Map `wasi : Bool` directly to `WasmEmitMode` (zero target-slug dispatch).
+    2. Lower IR to deterministic WASM32 section list (`lower (wasmModeOfBool wasi) prog`).
     3. Encode sections with deterministic canonical LEB128 (`encodeWasmModule`). -/
 def compileZedcWasm (lower : WasmEmitMode → ProgramIR → List WasmSection)
-    (t : FullTarget) (prog : ProgramIR) : Except HostGateErr (List UInt8) :=
-  match zedcWasmHostGate t with
-  | .error e => .error e
-  | .ok mode => .ok (encodeWasmModule (lower mode prog))
+    (wasi : Bool) (prog : ProgramIR) : List UInt8 :=
+  encodeWasmModule (lower (wasmModeOfBool wasi) prog)
 
-/-- **Main Theorem 1 (Preservation of Host-Only Target Rejection)**:
-    For ANY section lowering `lower` and ANY program `prog`, `compileZedcWasm`
-    fails closed with `eHostOnlyCompiler .wasm32 t` if and only if
-    `hostAllowsTarget .wasm32 t = false`. Deterministic LEB128 section encoding
-    never bypasses, weakens, or alters host-only target rejection. -/
-theorem compileZedcWasm_preserves_host_only_rejection
-    (lower : WasmEmitMode → ProgramIR → List WasmSection)
-    (t : FullTarget) (prog : ProgramIR) :
-    compileZedcWasm lower t prog = .error (.eHostOnlyCompiler .wasm32 t) ↔
-      hostAllowsTarget .wasm32 t = false := by
-  unfold compileZedcWasm
-  cases hgate : zedcWasmHostGate t with
-  | error e =>
-    have herr : hostAllowsTarget .wasm32 t = false := by
-      cases t <;> simp [zedcWasmHostGate, hostAllowsTarget, targetHostProfile?] at hgate ⊢
-    have heq : e = .eHostOnlyCompiler .wasm32 t := by
-      cases t <;> simp [zedcWasmHostGate] at hgate <;> exact hgate.symm
-    subst heq
-    simp [herr]
-  | ok mode =>
-    have hallow : hostAllowsTarget .wasm32 t = true :=
-      (zedcWasmHostGate_ok_iff t).mp ⟨mode, hgate⟩
-    simp [hallow]
-
-/-- **Main Theorem 2 (Exact Acceptance Characterization)**:
-    `compileZedcWasm` produces a `.wasm` byte stream iff `t` is a `wasm32` target
-    (`wasm32Standalone` or `wasm32Wasi`). -/
-theorem compileZedcWasm_ok_iff
-    (lower : WasmEmitMode → ProgramIR → List WasmSection)
-    (t : FullTarget) (prog : ProgramIR) :
-    (∃ bytes, compileZedcWasm lower t prog = .ok bytes) ↔
-      isWasm32Target t = true := by
-  rw [← hostAllowsTarget_wasm32_eq_isWasm32]
-  unfold compileZedcWasm
-  cases hgate : zedcWasmHostGate t with
-  | error e =>
-    have hfalse : hostAllowsTarget .wasm32 t = false := by
-      cases t <;> simp [zedcWasmHostGate, hostAllowsTarget, targetHostProfile?] at hgate ⊢
-    simp [hfalse]
-  | ok mode =>
-    have htrue : hostAllowsTarget .wasm32 t = true :=
-      (zedcWasmHostGate_ok_iff t).mp ⟨mode, hgate⟩
-    simp [htrue]
-
-/-- **Main Theorem 3 (Section-Level Injectivity Through `compileZedcWasm`)**:
-    Whenever two accepted `zedc.wasm` compilations emit identical `.wasm` bytes,
-    both targets are `wasm32` targets and their lowered section lists are identical. -/
-theorem compileZedcWasm_section_injective
-    (lower : WasmEmitMode → ProgramIR → List WasmSection)
-    {t1 t2 : FullTarget} {p1 p2 : ProgramIR} {m1 m2 : WasmEmitMode} {bytes : List UInt8}
-    (hg1 : zedcWasmHostGate t1 = .ok m1)
-    (hg2 : zedcWasmHostGate t2 = .ok m2)
-    (hc1 : compileZedcWasm lower t1 p1 = .ok bytes)
-    (hc2 : compileZedcWasm lower t2 p2 = .ok bytes) :
-    isWasm32Target t1 = true ∧ isWasm32Target t2 = true ∧
-      lower m1 p1 = lower m2 p2 := by
-  have ht1 : isWasm32Target t1 = true := by
-    rw [← hostAllowsTarget_wasm32_eq_isWasm32]
-    exact (zedcWasmHostGate_ok_iff t1).mp ⟨m1, hg1⟩
-  have ht2 : isWasm32Target t2 = true := by
-    rw [← hostAllowsTarget_wasm32_eq_isWasm32]
-    exact (zedcWasmHostGate_ok_iff t2).mp ⟨m2, hg2⟩
-  simp only [compileZedcWasm, hg1, Except.ok.injEq] at hc1
-  simp only [compileZedcWasm, hg2, Except.ok.injEq] at hc2
-  have heq : encodeWasmModule (lower m1 p1) = encodeWasmModule (lower m2 p2) :=
-    hc1.trans hc2.symm
-  exact ⟨ht1, ht2, encodeWasmModule_injective heq⟩
-
-/-- **Main Theorem 4 (End-to-End Injectivity for Canonical `zedc.wasm` Compilation)**:
-    Under `canonicalLower`, equal successful `.wasm` outputs uniquely determine
-    BOTH the compilation target `t` (`wasm32Standalone` vs `wasm32Wasi`) AND the
-    input `ProgramIR`. -/
-theorem compileZedcWasm_canonical_injective
-    {t1 t2 : FullTarget} {p1 p2 : ProgramIR} {bytes : List UInt8}
-    (hc1 : compileZedcWasm canonicalLower t1 p1 = .ok bytes)
-    (hc2 : compileZedcWasm canonicalLower t2 p2 = .ok bytes) :
-    t1 = t2 ∧ p1 = p2 := by
-  unfold compileZedcWasm at hc1 hc2
-  cases hg1 : zedcWasmHostGate t1 with
-  | error e => simp [hg1] at hc1
-  | ok m1 =>
-    cases hg2 : zedcWasmHostGate t2 with
-    | error e => simp [hg2] at hc2
-    | ok m2 =>
-      simp only [hg1, Except.ok.injEq] at hc1
-      simp only [hg2, Except.ok.injEq] at hc2
-      have hsecs : canonicalLower m1 p1 = canonicalLower m2 p2 :=
-        encodeWasmModule_injective (hc1.trans hc2.symm)
-      have ⟨hm, hp⟩ := canonicalLower_injective hsecs
-      subst hm
-      exact ⟨zedcWasmHostGate_injective_on_ok hg1 hg2, hp⟩
-
-/-- **Main Theorem 5 (Deterministic Reproducibility & Exact Decode Round-Trip)**:
-    Any successful `zedc.wasm` compilation is deterministic and its encoded bytes
-    decode back to the exact lowered section list. -/
+/-- **Main Theorem 1 (Unconditional WASM32 Header & Decode Round-Trip)**:
+    For ANY section lowering `lower`, ANY `wasi : Bool`, and ANY `prog : ProgramIR`,
+    `compileZedcWasm` unconditionally emits a valid `\0asm` v1 module that decodes
+    back to the exact lowered WASM32 section list. -/
 theorem compileZedcWasm_roundtrip
     (lower : WasmEmitMode → ProgramIR → List WasmSection)
-    {t : FullTarget} {m : WasmEmitMode} {prog : ProgramIR} {bytes : List UInt8}
-    (hg : zedcWasmHostGate t = .ok m)
-    (hc : compileZedcWasm lower t prog = .ok bytes) :
-    decodeWasmModule bytes = some (lower m prog) := by
-  simp only [compileZedcWasm, hg, Except.ok.injEq] at hc
-  rw [← hc]
-  exact decodeWasmModule_encodeWasmModule (lower m prog)
+    (wasi : Bool) (prog : ProgramIR) :
+    decodeWasmModule (compileZedcWasm lower wasi prog) =
+      some (lower (wasmModeOfBool wasi) prog) := by
+  exact decodeWasmModule_encodeWasmModule (lower (wasmModeOfBool wasi) prog)
 
-/-- Exhaustive foreign-target rejection witness across all 15 non-WASM targets. -/
-theorem compileZedcWasm_rejects_all_15_foreign_targets
-    (lower : WasmEmitMode → ProgramIR → List WasmSection) (prog : ProgramIR) :
-    compileZedcWasm lower .x64LinuxElf prog = .error (.eHostOnlyCompiler .wasm32 .x64LinuxElf) ∧
-    compileZedcWasm lower .arm64LinuxElf prog = .error (.eHostOnlyCompiler .wasm32 .arm64LinuxElf) ∧
-    compileZedcWasm lower .riscv64LinuxElf prog = .error (.eHostOnlyCompiler .wasm32 .riscv64LinuxElf) ∧
-    compileZedcWasm lower .x64MacosMacho prog = .error (.eHostOnlyCompiler .wasm32 .x64MacosMacho) ∧
-    compileZedcWasm lower .arm64MacosMacho prog = .error (.eHostOnlyCompiler .wasm32 .arm64MacosMacho) ∧
-    compileZedcWasm lower .x64WindowsPe prog = .error (.eHostOnlyCompiler .wasm32 .x64WindowsPe) ∧
-    compileZedcWasm lower .arm64WindowsPe prog = .error (.eHostOnlyCompiler .wasm32 .arm64WindowsPe) ∧
-    compileZedcWasm lower .fpgaKintex7 prog = .error (.eHostOnlyCompiler .wasm32 .fpgaKintex7) ∧
-    compileZedcWasm lower .hdlSystemVerilog prog = .error (.eHostOnlyCompiler .wasm32 .hdlSystemVerilog) ∧
-    compileZedcWasm lower .hdlFirrtl prog = .error (.eHostOnlyCompiler .wasm32 .hdlFirrtl) ∧
-    compileZedcWasm lower .gpuCuda prog = .error (.eHostOnlyCompiler .wasm32 .gpuCuda) ∧
-    compileZedcWasm lower .gpuSpirv prog = .error (.eHostOnlyCompiler .wasm32 .gpuSpirv) ∧
-    compileZedcWasm lower .mcuCortexM0 prog = .error (.eHostOnlyCompiler .wasm32 .mcuCortexM0) ∧
-    compileZedcWasm lower .mcuCortexM4NoFpu prog = .error (.eHostOnlyCompiler .wasm32 .mcuCortexM4NoFpu) ∧
-    compileZedcWasm lower .mcuRv32imac prog = .error (.eHostOnlyCompiler .wasm32 .mcuRv32imac) := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+/-- **Main Theorem 2 (Byte-for-Byte Determinism)**:
+    Equal `(wasi, prog)` inputs always emit byte-for-byte identical `.wasm` outputs. -/
+theorem compileZedcWasm_deterministic
+    (lower : WasmEmitMode → ProgramIR → List WasmSection)
+    {w1 w2 : Bool} {p1 p2 : ProgramIR}
+    (hw : w1 = w2) (hp : p1 = p2) :
+    compileZedcWasm lower w1 p1 = compileZedcWasm lower w2 p2 := by
+  subst hw
+  subst hp
+  rfl
 
-/-! ## Section 5: Negative Controls (Necessity of Canonical LEB128, Framing, and Host Gate) -/
+/-- **Main Theorem 3 (Section-Level Injectivity Through `compileZedcWasm`)**:
+    Whenever two `zedc.wasm` compilations emit identical `.wasm` bytes, their
+    lowered WASM32 section lists are identical. -/
+theorem compileZedcWasm_section_injective
+    (lower : WasmEmitMode → ProgramIR → List WasmSection)
+    {w1 w2 : Bool} {p1 p2 : ProgramIR}
+    (h : compileZedcWasm lower w1 p1 = compileZedcWasm lower w2 p2) :
+    lower (wasmModeOfBool w1) p1 = lower (wasmModeOfBool w2) p2 := by
+  exact encodeWasmModule_injective h
+
+/-- **Main Theorem 4 (End-to-End Injectivity for Canonical `zedc.wasm` Compilation)**:
+    Under `canonicalLower`, equal emitted `.wasm` outputs uniquely determine
+    BOTH `wasi : Bool` (`standalone` vs `wasiP1`) AND the input `ProgramIR`. -/
+theorem compileZedcWasm_canonical_injective
+    {w1 w2 : Bool} {p1 p2 : ProgramIR}
+    (h : compileZedcWasm canonicalLower w1 p1 = compileZedcWasm canonicalLower w2 p2) :
+    w1 = w2 ∧ p1 = p2 := by
+  have hsecs := compileZedcWasm_section_injective canonicalLower h
+  have ⟨hm, hp⟩ := canonicalLower_injective hsecs
+  exact ⟨wasmModeOfBool_injective hm, hp⟩
+
+/-- **Main Theorem 5 (Standalone vs WASI Byte Separation)**:
+    Compiling the same program with `wasi = false` vs `wasi = true` under
+    `canonicalLower` always produces distinct `.wasm` byte streams. -/
+theorem compileZedcWasm_standalone_ne_wasi (prog : ProgramIR) :
+    compileZedcWasm canonicalLower false prog ≠ compileZedcWasm canonicalLower true prog := by
+  intro heq
+  have ⟨hbool, _⟩ := compileZedcWasm_canonical_injective heq
+  cases hbool
+
+/-! ## Section 5: Negative Controls (Necessity of Canonical LEB128, Framing, and Mode Tag) -/
 
 /-- Negative control 1: Non-canonical (overlong zero-padded) LEB128 breaks uniqueness
     of representation (`[0x00]` and `[0x80, 0x00]` are distinct byte sequences that
@@ -781,16 +667,50 @@ theorem negative_control_unframed_sections_not_injective :
   intro h
   cases h
 
-/-- Negative control 3: Bypassing the host-only target gate breaks confinement by
-    emitting `.ok` WASM bytes for a foreign `.x64LinuxElf` target. -/
-def compileZedcWasmUngated (lower : WasmEmitMode → ProgramIR → List WasmSection)
-    (_t : FullTarget) (prog : ProgramIR) : Except HostGateErr (List UInt8) :=
-  .ok (encodeWasmModule (lower .standalone prog))
+/-- Negative control 3: Lowering that drops `mode.tagByte` collides standalone
+    and WASI Preview 1 outputs for the same `ProgramIR`. -/
+def modeBlindLower (_mode : WasmEmitMode) (prog : ProgramIR) : List WasmSection :=
+  [ { id := .exportSec, payload := prog.exportNameBytes }
+  , { id := .codeSec,   payload := prog.codeBodyBytes } ]
 
-theorem negative_control_ungated_compiler_violates_host_confinement
-    (prog : ProgramIR) :
-    hostAllowsTarget .wasm32 .x64LinuxElf = false ∧
-    ∃ bytes, compileZedcWasmUngated canonicalLower .x64LinuxElf prog = .ok bytes := by
-  exact ⟨rfl, ⟨encodeWasmModule (canonicalLower .standalone prog), rfl⟩⟩
+theorem negative_control_mode_blind_lower_collides (prog : ProgramIR) :
+    compileZedcWasm modeBlindLower false prog = compileZedcWasm modeBlindLower true prog := by
+  rfl
+
+/-! ## Section 6: Zero-Trust Kernel Axiom Audit -/
+
+/-- info: 'ZedVerify.W104WasmSelfhostDetSound.encodeUleb128_injective' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms encodeUleb128_injective
+
+/--
+info: 'ZedVerify.W104WasmSelfhostDetSound.encodeWasmModule_injective' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms encodeWasmModule_injective
+
+/-- info: 'ZedVerify.W104WasmSelfhostDetSound.zedcWasm_links_only_wasm_backend' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedcWasm_links_only_wasm_backend
+
+/--
+info: 'ZedVerify.W104WasmSelfhostDetSound.compileZedcWasm_roundtrip' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms compileZedcWasm_roundtrip
+
+/--
+info: 'ZedVerify.W104WasmSelfhostDetSound.compileZedcWasm_canonical_injective' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms compileZedcWasm_canonical_injective
+
+/--
+info: 'ZedVerify.W104WasmSelfhostDetSound.compileZedcWasm_standalone_ne_wasi' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms compileZedcWasm_standalone_ne_wasi
 
 end ZedVerify.W104WasmSelfhostDetSound

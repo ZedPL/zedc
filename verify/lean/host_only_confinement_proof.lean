@@ -1,38 +1,55 @@
 /-
   Zero-Trust Lean 4 Formal Verification (`w98_lean_06_host_only_confinement`)
-  Repository: ZedPL/zedc (ZedPL v0.9.1 — ZABI v1 / Modular Backends / Two-Binary Packaging)
+  Repository: ZedPL/zedc (Four Standalone `main` Binaries, Per-Binary CLI Option Sets,
+  and Partial-Evaluation / Tree-Shaken Structural Confinement)
   Module: verify/lean/host_only_confinement_proof.lean
 
-  Formalizes and proves host-only `zedc` confinement under ZedPL v0.9.1's
-  two-binary packaging (`zedc` host-only vs. `zedc-cross` modular ZABI v1
-  plugin host):
+  Formalizes and proves structural confinement across ZedPL's four genuinely
+  separate standalone `main` binaries (`zedc`, `zedc-cross`, `zedi`, `zedsh`),
+  where each binary defines its own minimal CLI option set in its own `main`
+  entrypoint and includes strictly what it needs via compile-time partial
+  evaluation (PE) and dead-code tree-shaking:
     1. Host platform & target triple model covering all hosted native platforms
        (`x86_64`, `aarch64`, `riscv64` across Linux/macOS/Windows/FreeBSD),
-       the `wasm32` host platform (wasm-from-wasm standalone + WASI Preview 1/2),
-       and cross-only targets (MCU, FPGA, GPU).
-    2. Statically linked host target sets (`hostTargetSet`) with non-emptiness,
-       ISA confinement (`targetIsa t = hostIsa h`), and strict pairwise
-       disjointness across distinct host platforms.
-    3. Two-binary packaging (`zedcHostOnly` vs. `zedcCross`) and fail-closed
-       host-only compilation dispatch (`zedcCompile`):
-         - `zedc` accepts target `t` if and only if `t ∈ hostTargetSet h`.
-         - `zedc` rejects every foreign target `t ∉ hostTargetSet h` with
-           `E_HOST_ONLY_COMPILER`.
-         - Untrusted dynamic plugin lists cannot widen `zedc`'s accepted set
-           (`zedc_plugin_list_invariant`), and dynamic ZABI v1 plugin loading
-           is unconditionally rejected in host-only `zedc`.
-         - Every cross-only target (MCU, FPGA, GPU) is rejected on every host
-           platform (including `wasm32`) with `E_HOST_ONLY_COMPILER`.
-    4. Exact `wasm32` host confinement theorem (`wasm32_host_confinement_exact`),
-       batch compilation confinement, strict separation between `zedc` and
-       `zedc-cross`, concrete positive/rejection witnesses, and a negative-control
-       counterexample proving dynamic plugin fallback breaks confinement.
+       the `wasm32` host platform (`zedc.wasm`), and cross-only targets
+       (MCU, FPGA, GPU), with non-empty, ISA-confined, pairwise-disjoint host
+       target sets.
+    2. Four disjoint standalone `main` entrypoints (`host_main.zed`,
+       `cross_main.zed`, `zedi_main.zed`, `zedsh_main.zed`) with injective
+       binary-to-entrypoint mapping (zero `argv[0]` symlink dispatch).
+    3. Distinct per-binary CLI option sets:
+         - Host-only `zedc` (`host_main.zed`) has NO `--target`,
+           `--backend-dir`, `--list-backends`, `--part`, `--emit`,
+           `--standalone`, or `--wasi` options; passing any of them is simply
+           an unrecognized CLI option returning usage exit code `2`.
+         - `zedc-cross` (`cross_main.zed`) owns the multi-target CLI option set
+           and excludes `zedi` / `zedsh` options.
+         - `zedi` (`zedi_main.zed`) owns REPL/interpreter options (`-e`,
+           `--batch`, `--interp`, editor) and excludes compiler cross options
+           and `zedsh`-only options.
+         - `zedsh` (`zedsh_main.zed`) owns shell options (`-c`, `-i`, `-l`,
+           `--interp`) and excludes compiler cross options and `zedi`-only
+           options.
+    4. Partial-evaluation + tree-shaken dependency closure theorems:
+         - `zedc` links strictly `hostIsa h` (zero foreign ISA backends, zero
+           `ZABI v1` dynamic loader, zero `zedi`, zero `zedsh`).
+         - `zedc-cross` links `hostIsa h` + the `ZABI v1` dynamic loader (zero
+           `zedi`, zero `zedsh`).
+         - `zedi` and `zedsh` exclude all AOT/cross compiler backends, the
+           `ZABI v1` loader, LSP/MCP, and each other.
+    5. Structural host-only compilation soundness: host-only `zedc` compiles
+       unconditionally to `hostTargetSet h` with `isa = hostIsa h` and
+       `usedDynamicPlugin = false` (no foreign-target runtime dispatch at all),
+       strictly invariant under arbitrary external plugin lists, paired with
+       concrete witnesses, negative controls, and `#guard_msgs in #print axioms`
+       zero-trust kernel checks.
 
   Pure Lean 4 core + `Init` (zero Mathlib, zero external imports, zero `sorry`,
   zero `admit`, zero `axiom`, zero `native_decide`, zero `partial`, zero `unsafe`).
 
   Verify:
     lean --trust=0 -DwarningAsError=true verify/lean/host_only_confinement_proof.lean
+    bash scripts/check_lean_proofs.sh verify/lean/host_only_confinement_proof.lean
 -/
 
 namespace ZedVerify.HostOnlyConfinement
@@ -65,7 +82,7 @@ inductive OsIntrinsic where
   deriving DecidableEq, Repr
 
 /-- Every host platform on which the host-only `zedc` binary runs,
-    including the self-hosted `wasm32` host. -/
+    including the self-hosted `wasm32` host (`zedc.wasm`). -/
 inductive HostPlatform where
   | x86_64Linux
   | x86_64Macos
@@ -80,7 +97,7 @@ inductive HostPlatform where
   | wasm32
   deriving DecidableEq, Repr
 
-/-- All compilation target triples recognized by the ZedPL v0.9.1 toolchain. -/
+/-- All compilation target triples recognized by `zedc-cross`. -/
 inductive TargetTriple where
   | x86_64Linux
   | x86_64Macos
@@ -104,7 +121,7 @@ inductive TargetTriple where
   | metalAirGpu
   deriving DecidableEq, Repr
 
-/-- The single ISA backend statically linked into `zedc` for host platform `h`. -/
+/-- The single ISA backend compiled into `zedc` for host platform `h`. -/
 def hostIsa : HostPlatform → IsaBackend
   | .x86_64Linux | .x86_64Macos | .x86_64Windows | .x86_64Freebsd => .x86_64
   | .aarch64Linux | .aarch64Macos | .aarch64Windows | .aarch64Freebsd => .aarch64
@@ -138,10 +155,9 @@ def targetOs : TargetTriple → Option OsIntrinsic
   | .kintex7Fpga
   | .ptxGpu | .spirvGpu | .metalAirGpu => none
 
-/-- Statically linked host target set baked into the host-only `zedc` binary
-    for host platform `h`. Native hosts accept strictly their own host triple;
-    the `wasm32` host statically links `libzed_be_wasm32` and accepts the
-    `wasm32` family (standalone, WASI Preview 1, WASI Preview 2). -/
+/-- Statically compiled host target set for host platform `h`.
+    Native hosts compile strictly for their own host triple;
+    `wasm32` (`zedc.wasm`) compiles unconditionally to WASM32. -/
 def hostTargetSet : HostPlatform → List TargetTriple
   | .x86_64Linux    => [.x86_64Linux]
   | .x86_64Macos    => [.x86_64Macos]
@@ -155,33 +171,14 @@ def hostTargetSet : HostPlatform → List TargetTriple
   | .riscv64Freebsd => [.riscv64Freebsd]
   | .wasm32         => [.wasm32Standalone, .wasm32Wasip1, .wasm32Wasip2]
 
-/-- Targets that have no corresponding `HostPlatform` and require `zedc-cross`. -/
+/-- Targets that have no corresponding `HostPlatform` and exist only in `zedc-cross`. -/
 def isCrossOnlyTarget : TargetTriple → Bool
   | .armCortexM | .avr8 | .xtensa
   | .kintex7Fpga
   | .ptxGpu | .spirvGpu | .metalAirGpu => true
   | _ => false
 
-/-- Boolean membership test for the statically linked host target set. -/
-def isHostTarget (h : HostPlatform) (t : TargetTriple) : Bool :=
-  (hostTargetSet h).contains t
-
-/-- Boolean predicate identifying any target foreign to host platform `h`. -/
-def isForeignTarget (h : HostPlatform) (t : TargetTriple) : Bool :=
-  !(isHostTarget h t)
-
-theorem isHostTarget_eq_true_iff (h : HostPlatform) (t : TargetTriple) :
-    isHostTarget h t = true ↔ t ∈ hostTargetSet h := by
-  simp [isHostTarget]
-
-theorem isForeignTarget_eq_true_iff (h : HostPlatform) (t : TargetTriple) :
-    isForeignTarget h t = true ↔ t ∉ hostTargetSet h := by
-  simp [isForeignTarget, isHostTarget]
-
-/-! ## Section 2: Structural Properties of Statically Linked Host Target Sets -/
-
-/-- Theorem 1: Every host platform (including `wasm32`) has a non-empty
-    statically linked host target set. -/
+/-- Theorem 1: Every host platform (including `wasm32`) has a non-empty host target set. -/
 theorem hostTargetSet_nonempty (h : HostPlatform) : hostTargetSet h ≠ [] := by
   cases h <;> simp [hostTargetSet]
 
@@ -194,8 +191,7 @@ theorem hostTargetSet_isa_confined (h : HostPlatform) (t : TargetTriple)
     try (subst hm; rfl)
     try (rcases hm with rfl | rfl | rfl <;> rfl)
 
-/-- Theorem 3: Distinct host platforms have pairwise disjoint host target sets;
-    no target triple belongs to two different host platforms. -/
+/-- Theorem 3: Distinct host platforms have pairwise disjoint host target sets. -/
 theorem hostTargetSet_pairwise_disjoint (h₁ h₂ : HostPlatform) (hne : h₁ ≠ h₂)
     (t : TargetTriple) (hm₁ : t ∈ hostTargetSet h₁) : t ∉ hostTargetSet h₂ := by
   cases h₁ <;> cases h₂
@@ -206,68 +202,213 @@ theorem hostTargetSet_pairwise_disjoint (h₁ h₂ : HostPlatform) (hne : h₁ �
        try (rcases hm₁ with rfl | rfl | rfl <;> decide))
 
 /-- Theorem 4: No cross-only target (MCU, FPGA, GPU) ever belongs to any host
-    platform's statically linked target set. -/
+    platform's statically compiled target set. -/
 theorem crossOnly_not_in_hostTargetSet (h : HostPlatform) (t : TargetTriple)
     (hcross : isCrossOnlyTarget t = true) : t ∉ hostTargetSet h := by
   cases h <;> cases t <;> simp [isCrossOnlyTarget, hostTargetSet] at hcross ⊢
 
-/-! ## Section 3: Two-Binary Packaging (`zedc` vs `zedc-cross`) & Dispatch -/
+/-! ## Section 2: Four Standalone `main` Binaries, Entrypoints & CLI Option Sets -/
 
-/-- ZedPL v0.9.1 two-binary packaging flavors. -/
-inductive BinaryFlavor where
-  /-- Host-only `zedc`: statically links strictly the host backend; dynamic
-      ZABI v1 plugin loading is disabled at compile/link time. -/
-  | zedcHostOnly
-  /-- Full cross compiler `zedc-cross`: dynamically loads verified ZABI v1
-      backend plugins (`libzed_be_<isa>` / `libzed_os_<os>`). -/
+/-- The four genuinely separate standalone toolchain binaries shipped by `zedpl`. -/
+inductive StandaloneBinary where
+  | zedc
   | zedcCross
+  | zedi
+  | zedsh
   deriving DecidableEq, Repr
 
-/-- Static link & capability configuration of a packaged compiler binary. -/
-structure CompilerBinary where
-  host : HostPlatform
-  flavor : BinaryFlavor
-  linkedTargets : List TargetTriple
-  linkedIsas : List IsaBackend
-  dynamicPluginLoaderEnabled : Bool
+/-- Dedicated pure-Zed `main` source entrypoint for each standalone binary. -/
+inductive MainEntrypoint where
+  | hostMain   -- `zed/selfhost/zedc_full/host_main.zed`
+  | crossMain  -- `zed/selfhost/zedc_full/cross_main.zed`
+  | zediMain   -- `zed/selfhost/zedc_full/zedi_main.zed`
+  | zedshMain  -- `zed/selfhost/zedc_full/zedsh_main.zed`
   deriving DecidableEq, Repr
 
-/-- Canonical host-only `zedc` binary constructed for host platform `h`. -/
-def buildHostOnlyZedc (h : HostPlatform) : CompilerBinary :=
-  { host := h
-    flavor := .zedcHostOnly
-    linkedTargets := hostTargetSet h
-    linkedIsas := [hostIsa h]
-    dynamicPluginLoaderEnabled := false }
+/-- Canonical mapping from each packaged binary to its dedicated `main` file. -/
+def entrypointOf : StandaloneBinary → MainEntrypoint
+  | .zedc      => .hostMain
+  | .zedcCross => .crossMain
+  | .zedi      => .zediMain
+  | .zedsh     => .zedshMain
 
-/-- Canonical `zedc-cross` binary constructed for host platform `h`. -/
-def buildZedcCross (h : HostPlatform) : CompilerBinary :=
-  { host := h
-    flavor := .zedcCross
-    linkedTargets := hostTargetSet h
-    linkedIsas := [hostIsa h]
-    dynamicPluginLoaderEnabled := true }
+/-- Theorem 5 (Disjoint Standalone Entrypoints): Each of the four binaries has
+    its own distinct `main` entrypoint (zero `argv[0]` symlink sharing). -/
+theorem entrypointOf_injective {b₁ b₂ : StandaloneBinary}
+    (h : entrypointOf b₁ = entrypointOf b₂) : b₁ = b₂ := by
+  cases b₁ <;> cases b₂ <;> simp [entrypointOf] at h ⊢
 
-/-- Invariant defining a well-formed host-only `zedc` binary for host `h`. -/
-structure HostOnlyConfinementSpec (b : CompilerBinary) (h : HostPlatform) : Prop where
-  host_eq : b.host = h
-  flavor_eq : b.flavor = .zedcHostOnly
-  targets_eq : b.linkedTargets = hostTargetSet h
-  isas_eq : b.linkedIsas = [hostIsa h]
-  plugins_disabled : b.dynamicPluginLoaderEnabled = false
-
-theorem buildHostOnlyZedc_satisfies_spec (h : HostPlatform) :
-    HostOnlyConfinementSpec (buildHostOnlyZedc h) h :=
-  ⟨rfl, rfl, rfl, rfl, rfl⟩
-
-/-- Fail-closed compiler diagnostic errors for target dispatch and plugin loading. -/
-inductive CompileError where
-  | E_HOST_ONLY_COMPILER (host : HostPlatform) (requested : TargetTriple)
-  | E_PLUGIN_FORBIDDEN_IN_HOST_ONLY (host : HostPlatform) (isa : IsaBackend)
-  | E_BACKEND_NOT_LINKED (host : HostPlatform) (requested : TargetTriple)
+/-- Universe of CLI options across the `zedpl` toolchain. -/
+inductive CliOption where
+  | optVersion
+  | optHelp
+  | optJson
+  | optOutput
+  | optStrip
+  | optDenyWarnings
+  | optLsp
+  | optMcp
+  | optTarget
+  | optBackendDir
+  | optListBackends
+  | optPart
+  | optEmit
+  | optStandalone
+  | optWasi
+  | optEvalE
+  | optBatch
+  | optReplEditor
+  | optShellC
+  | optInteractive
+  | optLogin
+  | optInterp
   deriving DecidableEq, Repr
 
-/-- Successful compilation artifact metadata emitted by the compiler. -/
+/-- Predicate identifying cross-compiler-only CLI options. -/
+def isCrossOnlyCliOption : CliOption → Bool
+  | .optTarget | .optBackendDir | .optListBackends
+  | .optPart | .optEmit | .optStandalone | .optWasi => true
+  | _ => false
+
+/-- Exact per-binary CLI option set defined inside each standalone `main`. -/
+def cliOptionSet : StandaloneBinary → List CliOption
+  | .zedc =>
+      [ .optVersion, .optHelp, .optJson
+      , .optOutput, .optStrip, .optDenyWarnings
+      , .optLsp, .optMcp ]
+  | .zedcCross =>
+      [ .optVersion, .optHelp, .optJson
+      , .optOutput, .optStrip, .optDenyWarnings
+      , .optTarget, .optBackendDir, .optListBackends
+      , .optPart, .optEmit, .optStandalone, .optWasi ]
+  | .zedi =>
+      [ .optVersion, .optHelp, .optJson
+      , .optEvalE, .optBatch, .optReplEditor, .optInterp ]
+  | .zedsh =>
+      [ .optVersion, .optHelp, .optJson
+      , .optShellC, .optInteractive, .optLogin, .optInterp ]
+
+/-- POSIX/Zed standard CLI usage error exit code for unrecognized options. -/
+def USAGE_EXIT_CODE : Nat := 2
+
+/-- Result of parsing a CLI option against a binary's own option table. -/
+inductive CliParseResult where
+  | recognized (opt : CliOption)
+  | unrecognizedOption (exitCode : Nat) (opt : CliOption)
+  deriving DecidableEq, Repr
+
+/-- Per-binary CLI option parser defined in each standalone `main`.
+    Any option absent from `cliOptionSet b` is simply an unrecognized CLI
+    option returning usage exit code `2`. -/
+def parseCliOption (b : StandaloneBinary) (opt : CliOption) : CliParseResult :=
+  if (cliOptionSet b).contains opt then
+    .recognized opt
+  else
+    .unrecognizedOption USAGE_EXIT_CODE opt
+
+/-- Theorem 6 (Host-Only `zedc` Has Zero Cross CLI Options):
+    Every cross-target option (`--target`, `--backend-dir`, `--list-backends`,
+    `--part`, `--emit`, `--standalone`, `--wasi`) is absent from `zedc`'s CLI
+    option set and parses as `.unrecognizedOption 2 opt`. -/
+theorem zedc_rejects_all_cross_cli_options_as_usage_exit2 (opt : CliOption)
+    (hcross : isCrossOnlyCliOption opt = true) :
+    opt ∉ cliOptionSet .zedc ∧
+    parseCliOption .zedc opt = .unrecognizedOption 2 opt := by
+  cases opt <;> simp [isCrossOnlyCliOption, cliOptionSet, parseCliOption, USAGE_EXIT_CODE] at hcross ⊢
+
+/-- Theorem 7 (`zedc-cross` Owns Every Cross CLI Option):
+    Every cross-target CLI option is recognized by `zedc-cross`. -/
+theorem zedcCross_recognizes_all_cross_cli_options (opt : CliOption)
+    (hcross : isCrossOnlyCliOption opt = true) :
+    parseCliOption .zedcCross opt = .recognized opt := by
+  cases opt <;> simp [isCrossOnlyCliOption, cliOptionSet, parseCliOption] at hcross ⊢
+
+/-- Theorem 8 (`zedi` and `zedsh` Exclude All Cross CLI Options and Each Other's Flags):
+    Neither `zedi` nor `zedsh` accepts any cross-target flag, `zedi` rejects `-c`,
+    and `zedsh` rejects `-e`. -/
+theorem zedi_and_zedsh_cli_disjoint :
+    (∀ opt, isCrossOnlyCliOption opt = true →
+      parseCliOption .zedi opt = .unrecognizedOption 2 opt ∧
+      parseCliOption .zedsh opt = .unrecognizedOption 2 opt) ∧
+    parseCliOption .zedi .optShellC = .unrecognizedOption 2 .optShellC ∧
+    parseCliOption .zedsh .optEvalE = .unrecognizedOption 2 .optEvalE := by
+  refine ⟨?_, rfl, rfl⟩
+  intro opt hcross
+  cases opt <;> simp [isCrossOnlyCliOption, cliOptionSet, parseCliOption, USAGE_EXIT_CODE] at hcross ⊢
+
+/-! ## Section 3: Partial-Evaluation + Tree-Shaken Dependency Closures -/
+
+/-- Coarse-grained compiler/runtime subsystems subject to `S0` PE + tree-shaking. -/
+inductive Subsystem where
+  | compilerFrontEnd
+  | hostBackend (isa : IsaBackend)
+  | foreignBackend (isa : IsaBackend)
+  | zabiDynlibLoader
+  | lspMcpServer
+  | replInterpreter
+  | shellRuntime
+  deriving DecidableEq, Repr
+
+/-- Exact dependency closure retained after compile-time partial evaluation and
+    dead-code tree-shaking for each of the four standalone `main` binaries on host `h`. -/
+def treeShakenClosure (h : HostPlatform) : StandaloneBinary → List Subsystem
+  | .zedc      => [.compilerFrontEnd, .hostBackend (hostIsa h), .lspMcpServer]
+  | .zedcCross => [.compilerFrontEnd, .hostBackend (hostIsa h), .zabiDynlibLoader]
+  | .zedi      => [.compilerFrontEnd, .replInterpreter]
+  | .zedsh     => [.compilerFrontEnd, .shellRuntime]
+
+/-- Theorem 9 (Host-Only `zedc` Tree-Shaken Structural Confinement):
+    On every host `h`, `zedc` links strictly `hostIsa h` and contains:
+      - zero foreign backends (`foreignBackend isa` for any `isa`),
+      - zero other host backends (`hostBackend isa` iff `isa = hostIsa h`),
+      - zero `ZABI v1` dynamic loader,
+      - zero `zedi` REPL interpreter, and
+      - zero `zedsh` shell runtime. -/
+theorem zedc_tree_shaken_structural_confinement (h : HostPlatform) (isa : IsaBackend) :
+    (.hostBackend isa ∈ treeShakenClosure h .zedc ↔ isa = hostIsa h) ∧
+    .foreignBackend isa ∉ treeShakenClosure h .zedc ∧
+    .zabiDynlibLoader ∉ treeShakenClosure h .zedc ∧
+    .replInterpreter ∉ treeShakenClosure h .zedc ∧
+    .shellRuntime ∉ treeShakenClosure h .zedc := by
+  simp [treeShakenClosure]
+
+/-- Theorem 10 (`zedc-cross` Tree-Shaken Separation):
+    `zedc-cross` retains the `ZABI v1` dynamic loader and excludes `zedi`, `zedsh`,
+    and statically linked foreign backends. -/
+theorem zedcCross_tree_shaken_minimal (h : HostPlatform) (isa : IsaBackend) :
+    .zabiDynlibLoader ∈ treeShakenClosure h .zedcCross ∧
+    .foreignBackend isa ∉ treeShakenClosure h .zedcCross ∧
+    .replInterpreter ∉ treeShakenClosure h .zedcCross ∧
+    .shellRuntime ∉ treeShakenClosure h .zedcCross := by
+  simp [treeShakenClosure]
+
+/-- Theorem 11 (`zedi` Tree-Shaken Minimality):
+    `zedi` retains `.replInterpreter` and excludes every AOT/cross backend,
+    the `ZABI v1` loader, `zedsh`, and LSP/MCP. -/
+theorem zedi_tree_shaken_minimal (h : HostPlatform) (isa : IsaBackend) :
+    .replInterpreter ∈ treeShakenClosure h .zedi ∧
+    .hostBackend isa ∉ treeShakenClosure h .zedi ∧
+    .foreignBackend isa ∉ treeShakenClosure h .zedi ∧
+    .zabiDynlibLoader ∉ treeShakenClosure h .zedi ∧
+    .shellRuntime ∉ treeShakenClosure h .zedi ∧
+    .lspMcpServer ∉ treeShakenClosure h .zedi := by
+  simp [treeShakenClosure]
+
+/-- Theorem 12 (`zedsh` Tree-Shaken Minimality):
+    `zedsh` retains `.shellRuntime` and excludes every AOT/cross backend,
+    the `ZABI v1` loader, `zedi`, and LSP/MCP. -/
+theorem zedsh_tree_shaken_minimal (h : HostPlatform) (isa : IsaBackend) :
+    .shellRuntime ∈ treeShakenClosure h .zedsh ∧
+    .hostBackend isa ∉ treeShakenClosure h .zedsh ∧
+    .foreignBackend isa ∉ treeShakenClosure h .zedsh ∧
+    .zabiDynlibLoader ∉ treeShakenClosure h .zedsh ∧
+    .replInterpreter ∉ treeShakenClosure h .zedsh ∧
+    .lspMcpServer ∉ treeShakenClosure h .zedsh := by
+  simp [treeShakenClosure]
+
+/-! ## Section 4: Structural Host Compilation & Cross-Compiler Separation -/
+
+/-- Host-only compilation artifact emitted by `zedc` (`host_main.zed`) or `zedc.wasm`. -/
 structure CompiledArtifact where
   host : HostPlatform
   target : TargetTriple
@@ -275,296 +416,185 @@ structure CompiledArtifact where
   usedDynamicPlugin : Bool
   deriving DecidableEq, Repr
 
-/-- Result of target dispatch in `zedc` or `zedc-cross`. -/
-inductive CompileResult where
-  | accepted (artifact : CompiledArtifact)
-  | rejected (err : CompileError)
+/-- The unique target emitted by host-only `zedc` for host `h` (with `wasi : Bool`
+    selecting WASI Preview 1 vs standalone strictly when `h = .wasm32`).
+    Notice there is NO target-slug parameter at all. -/
+def hostCompiledTarget (h : HostPlatform) (wasi : Bool) : TargetTriple :=
+  match h with
+  | .x86_64Linux    => .x86_64Linux
+  | .x86_64Macos    => .x86_64Macos
+  | .x86_64Windows  => .x86_64Windows
+  | .x86_64Freebsd  => .x86_64Freebsd
+  | .aarch64Linux   => .aarch64Linux
+  | .aarch64Macos   => .aarch64Macos
+  | .aarch64Windows => .aarch64Windows
+  | .aarch64Freebsd => .aarch64Freebsd
+  | .riscv64Linux   => .riscv64Linux
+  | .riscv64Freebsd => .riscv64Freebsd
+  | .wasm32         => if wasi then .wasm32Wasip1 else .wasm32Standalone
+
+/-- Total structural host-only compilation in `zedc`: always emits for
+    `hostCompiledTarget h wasi` using `hostIsa h`, never loads dynamic plugins,
+    and ignores arbitrary external plugin lists. -/
+def zedcCompileHost (h : HostPlatform) (wasi : Bool)
+    (_externalPlugins : List IsaBackend) : CompiledArtifact :=
+  { host := h
+    target := hostCompiledTarget h wasi
+    isa := hostIsa h
+    usedDynamicPlugin := false }
+
+/-- Cross-compiler dispatch errors in `zedc-cross` (`cross_main.zed`). -/
+inductive CrossCompileError where
+  | backendPluginNotFound (host : HostPlatform) (requested : TargetTriple)
   deriving DecidableEq, Repr
 
-/-- Dynamic ZABI v1 plugin loader gate for a packaged compiler binary.
-    Host-only `zedc` unconditionally denies every plugin load attempt. -/
-def loadBackendPlugin (b : CompilerBinary) (isa : IsaBackend) :
-    Except CompileError IsaBackend :=
-  if b.dynamicPluginLoaderEnabled then
-    .ok isa
-  else
-    .error (.E_PLUGIN_FORBIDDEN_IN_HOST_ONLY b.host isa)
+/-- Result of target compilation in `zedc-cross`. -/
+inductive CrossCompileResult where
+  | accepted (artifact : CompiledArtifact)
+  | rejected (err : CrossCompileError)
+  deriving DecidableEq, Repr
 
-/-- General compiler dispatch parameterized by binary packaging and externally
-    supplied ZABI v1 backend plugins (e.g., via CLI or `ZED_BACKEND_PATH`).
-    In `.zedcHostOnly` mode, the compiler checks strictly `b.linkedTargets`
-    and rejects every other target with `E_HOST_ONLY_COMPILER`, ignoring any
-    external plugin list. -/
-def compileWithBinary (b : CompilerBinary) (t : TargetTriple)
-    (availablePlugins : List IsaBackend) : CompileResult :=
-  match b.flavor with
-  | .zedcHostOnly =>
-    if b.linkedTargets.contains t then
-      .accepted
-        { host := b.host
-          target := t
-          isa := targetIsa t
-          usedDynamicPlugin := false }
-    else
-      .rejected (.E_HOST_ONLY_COMPILER b.host t)
-  | .zedcCross =>
-    if b.linkedTargets.contains t then
-      .accepted
-        { host := b.host
-          target := t
-          isa := targetIsa t
-          usedDynamicPlugin := false }
-    else if b.dynamicPluginLoaderEnabled && availablePlugins.contains (targetIsa t) then
-      .accepted
-        { host := b.host
-          target := t
-          isa := targetIsa t
-          usedDynamicPlugin := true }
-    else
-      .rejected (.E_BACKEND_NOT_LINKED b.host t)
-
-/-- Host-only `zedc` entry point for host platform `h`. -/
-def zedcCompile (h : HostPlatform) (t : TargetTriple)
-    (extraPlugins : List IsaBackend) : CompileResult :=
-  compileWithBinary (buildHostOnlyZedc h) t extraPlugins
-
-/-- Full `zedc-cross` entry point for host platform `h`. -/
+/-- Multi-target compilation in `zedc-cross` using `hostTargetSet h` statically
+    and dynamically loaded `ZABI v1` backend plugins for foreign targets. -/
 def zedcCrossCompile (h : HostPlatform) (t : TargetTriple)
-    (availablePlugins : List IsaBackend) : CompileResult :=
-  compileWithBinary (buildZedcCross h) t availablePlugins
-
-/-! ## Section 4: Core Host-Only Confinement Theorems -/
-
-/-- Theorem 5 (Core Bi-Implication): For every host platform `h` (including
-    `wasm32`), every target `t`, and any list of external plugins, `zedc`
-    accepts `t` if and only if `t` belongs to `hostTargetSet h`. -/
-theorem zedc_accepts_iff_mem_hostTargetSet (h : HostPlatform) (t : TargetTriple)
-    (plugins : List IsaBackend) :
-    (∃ a, zedcCompile h t plugins = .accepted a) ↔ t ∈ hostTargetSet h := by
-  by_cases hmem : t ∈ hostTargetSet h
-  · simp [zedcCompile, compileWithBinary, buildHostOnlyZedc, hmem]
-  · simp [zedcCompile, compileWithBinary, buildHostOnlyZedc, hmem]
-
-/-- Theorem 6 (Core Fail-Closed Rejection): For every host platform `h`
-    (including `wasm32`), `zedc` rejects every foreign target
-    (`t ∉ hostTargetSet h`) with `E_HOST_ONLY_COMPILER`. -/
-theorem zedc_rejects_foreign_with_E_HOST_ONLY_COMPILER (h : HostPlatform)
-    (t : TargetTriple) (plugins : List IsaBackend)
-    (hforeign : t ∉ hostTargetSet h) :
-    zedcCompile h t plugins = .rejected (.E_HOST_ONLY_COMPILER h t) := by
-  simp [zedcCompile, compileWithBinary, buildHostOnlyZedc, hforeign]
-
-/-- Theorem 7 (Exact Rejection Characterization): `zedc` returns
-    `E_HOST_ONLY_COMPILER` if and only if `t ∉ hostTargetSet h`. -/
-theorem zedc_rejects_iff_not_mem_hostTargetSet (h : HostPlatform) (t : TargetTriple)
-    (plugins : List IsaBackend) :
-    zedcCompile h t plugins = .rejected (.E_HOST_ONLY_COMPILER h t) ↔
-      t ∉ hostTargetSet h := by
-  constructor
-  · intro hrej hmem
-    have hacc := (zedc_accepts_iff_mem_hostTargetSet h t plugins).mpr hmem
-    rcases hacc with ⟨a, ha⟩
-    rw [ha] at hrej
-    cases hrej
-  · exact zedc_rejects_foreign_with_E_HOST_ONLY_COMPILER h t plugins
-
-/-- Theorem 8 (Total Fail-Closed Partition & Static ISA Guarantee): Every call
-    to `zedc` either produces an artifact for a host target using strictly the
-    host's statically linked ISA without dynamic plugins, or fails closed with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem zedc_total_partition (h : HostPlatform) (t : TargetTriple)
-    (plugins : List IsaBackend) :
-    (∃ a, zedcCompile h t plugins = .accepted a ∧
-          a.host = h ∧
-          a.target = t ∧
-          t ∈ hostTargetSet h ∧
-          a.isa = hostIsa h ∧
-          a.usedDynamicPlugin = false) ∨
-    (zedcCompile h t plugins = .rejected (.E_HOST_ONLY_COMPILER h t) ∧
-          t ∉ hostTargetSet h) := by
-  by_cases hmem : t ∈ hostTargetSet h
-  · left
-    refine ⟨{ host := h, target := t, isa := targetIsa t, usedDynamicPlugin := false }, ?_,
-            rfl, rfl, hmem, hostTargetSet_isa_confined h t hmem, rfl⟩
-    simp [zedcCompile, compileWithBinary, buildHostOnlyZedc, hmem]
-  · right
-    exact ⟨zedc_rejects_foreign_with_E_HOST_ONLY_COMPILER h t plugins hmem, hmem⟩
-
-/-- Theorem 9 (Plugin Non-Interference): Supplying arbitrary external plugin
-    lists (`ZED_BACKEND_PATH`, `--plugin`, etc.) has zero effect on `zedc`
-    dispatch. -/
-theorem zedc_plugin_list_invariant (h : HostPlatform) (t : TargetTriple)
-    (p₁ p₂ : List IsaBackend) :
-    zedcCompile h t p₁ = zedcCompile h t p₂ := by
-  rfl
-
-/-- Theorem 10 (Unconditional Dynamic Plugin Denial): Attempting to load any
-    ZABI v1 backend plugin in host-only `zedc` fails closed with
-    `E_PLUGIN_FORBIDDEN_IN_HOST_ONLY`. -/
-theorem zedc_dynamic_plugin_load_always_denied (h : HostPlatform) (isa : IsaBackend) :
-    loadBackendPlugin (buildHostOnlyZedc h) isa =
-      .error (.E_PLUGIN_FORBIDDEN_IN_HOST_ONLY h isa) := by
-  rfl
-
-/-- Theorem 11 (Cross-Only Target Rejection): Every MCU, FPGA, and GPU target
-    is unconditionally rejected with `E_HOST_ONLY_COMPILER` on every host
-    platform (including `wasm32`). -/
-theorem zedc_cross_only_targets_always_rejected (h : HostPlatform) (t : TargetTriple)
-    (plugins : List IsaBackend) (hcross : isCrossOnlyTarget t = true) :
-    zedcCompile h t plugins = .rejected (.E_HOST_ONLY_COMPILER h t) := by
-  exact zedc_rejects_foreign_with_E_HOST_ONLY_COMPILER h t plugins
-    (crossOnly_not_in_hostTargetSet h t hcross)
-
-/-- Theorem 12 (Exact `wasm32` Host Confinement): The `wasm32` host-only `zedc`
-    binary accepts `t` if and only if `t` is `wasm32Standalone`, `wasm32Wasip1`,
-    or `wasm32Wasip2` (wasm-from-wasm), and rejects every other target with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem wasm32_host_confinement_exact (t : TargetTriple) (plugins : List IsaBackend) :
-    (∃ a, zedcCompile .wasm32 t plugins = .accepted a) ↔
-      (t = .wasm32Standalone ∨ t = .wasm32Wasip1 ∨ t = .wasm32Wasip2) := by
-  rw [zedc_accepts_iff_mem_hostTargetSet]
-  simp [hostTargetSet]
-
-/-- Theorem 13 (General Spec Confinement): Any `CompilerBinary` satisfying
-    `HostOnlyConfinementSpec b h` behaves identically to `zedcCompile h`. -/
-theorem spec_binary_confinement (b : CompilerBinary) (h : HostPlatform)
-    (hspec : HostOnlyConfinementSpec b h) (t : TargetTriple)
-    (plugins : List IsaBackend) :
-    compileWithBinary b t plugins = zedcCompile h t plugins := by
-  unfold zedcCompile compileWithBinary buildHostOnlyZedc
-  rw [hspec.flavor_eq, hspec.targets_eq, hspec.host_eq]
-
-/-- Theorem 14 (Two-Binary Separation): Every target accepted by host-only
-    `zedc` is also accepted by `zedc-cross` without dynamic plugins, AND for
-    every host platform `h` there exists a foreign target accepted by
-    `zedc-cross` (with its ZABI v1 plugin) that `zedc` rejects with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem zedc_strictly_confined_within_zedcCross (h : HostPlatform) :
-    (∀ t a plugins, zedcCompile h t plugins = .accepted a →
-      zedcCrossCompile h t plugins = .accepted a) ∧
-    (∃ t plugins a,
-      zedcCompile h t plugins = .rejected (.E_HOST_ONLY_COMPILER h t) ∧
-      zedcCrossCompile h t plugins = .accepted a ∧
-      a.usedDynamicPlugin = true) := by
-  constructor
-  · intro t a plugins hacc
-    have hmem : t ∈ hostTargetSet h :=
-      (zedc_accepts_iff_mem_hostTargetSet h t plugins).mp ⟨a, hacc⟩
-    simp [zedcCompile, compileWithBinary, buildHostOnlyZedc, hmem] at hacc
-    simp [zedcCrossCompile, compileWithBinary, buildZedcCross, hmem, hacc]
-  · refine ⟨.ptxGpu, [.ptxGpu],
-      { host := h, target := .ptxGpu, isa := .ptxGpu, usedDynamicPlugin := true }, ?_, ?_, rfl⟩
-    · exact zedc_cross_only_targets_always_rejected h .ptxGpu [.ptxGpu] rfl
-    · have hnot : .ptxGpu ∉ hostTargetSet h := crossOnly_not_in_hostTargetSet h .ptxGpu rfl
-      simp [zedcCrossCompile, compileWithBinary, buildZedcCross, hnot, targetIsa]
-
-/-! ## Section 5: Batch Compilation Confinement -/
-
-/-- Collect all artifacts accepted by host-only `zedc` over a batch of targets. -/
-def acceptedBatch (h : HostPlatform) (ts : List TargetTriple)
-    (plugins : List IsaBackend) : List CompiledArtifact :=
-  ts.filterMap fun t =>
-    match zedcCompile h t plugins with
-    | .accepted a => some a
-    | .rejected _ => none
-
-/-- Theorem 15 (Batch Confinement): Every artifact emitted across an arbitrary
-    batch of target requests belongs to `hostTargetSet h`, uses `hostIsa h`,
-    and never loads a dynamic plugin. -/
-theorem acceptedBatch_all_host_confined (h : HostPlatform) (ts : List TargetTriple)
-    (plugins : List IsaBackend) (a : CompiledArtifact)
-    (ha : a ∈ acceptedBatch h ts plugins) :
-    a.host = h ∧ a.target ∈ hostTargetSet h ∧ a.isa = hostIsa h ∧
-      a.usedDynamicPlugin = false := by
-  induction ts with
-  | nil => simp [acceptedBatch] at ha
-  | cons t rest ih =>
-    simp only [acceptedBatch, List.filterMap_cons] at ha
-    rcases zedc_total_partition h t plugins with ⟨a₀, hacc, hhost, htgt, hmem, hisa, hplug⟩ | ⟨hrej, _⟩
-    · rw [hacc] at ha
-      simp only [List.mem_cons] at ha
-      rcases ha with rfl | hrest
-      · exact ⟨hhost, htgt ▸ hmem, hisa, hplug⟩
-      · exact ih hrest
-    · rw [hrej] at ha
-      exact ih ha
-
-/-! ## Section 6: Positive Witnesses, Concrete Rejections & Negative Control -/
-
-/-- Positive witness: `x86_64Linux` host accepts `x86_64Linux` statically. -/
-theorem witness_x86_64Linux_self_accepted :
-    zedcCompile .x86_64Linux .x86_64Linux [] =
-      .accepted { host := .x86_64Linux, target := .x86_64Linux,
-                  isa := .x86_64, usedDynamicPlugin := false } := by
-  rfl
-
-/-- Positive witness: `wasm32` host accepts standalone, WASI Preview 1, and
-    WASI Preview 2 (wasm-from-wasm) statically. -/
-theorem witness_wasm32_family_accepted :
-    (∃ a₁, zedcCompile .wasm32 .wasm32Standalone [] = .accepted a₁) ∧
-    (∃ a₂, zedcCompile .wasm32 .wasm32Wasip1 [] = .accepted a₂) ∧
-    (∃ a₃, zedcCompile .wasm32 .wasm32Wasip2 [] = .accepted a₃) := by
-  exact ⟨⟨_, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
-
-/-- Concrete rejection: `x86_64Linux` host rejects `aarch64Macos` with
-    `E_HOST_ONLY_COMPILER`, even when `aarch64` plugin is supplied. -/
-theorem reject_x86_64Linux_to_aarch64Macos :
-    zedcCompile .x86_64Linux .aarch64Macos [.aarch64] =
-      .rejected (.E_HOST_ONLY_COMPILER .x86_64Linux .aarch64Macos) := by
-  rfl
-
-/-- Concrete rejection: `x86_64Linux` host rejects `wasm32Wasip1` with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem reject_x86_64Linux_to_wasm32Wasip1 :
-    zedcCompile .x86_64Linux .wasm32Wasip1 [.wasm32] =
-      .rejected (.E_HOST_ONLY_COMPILER .x86_64Linux .wasm32Wasip1) := by
-  rfl
-
-/-- Concrete rejection: `wasm32` host rejects `x86_64Linux` with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem reject_wasm32_to_x86_64Linux :
-    zedcCompile .wasm32 .x86_64Linux [.x86_64] =
-      .rejected (.E_HOST_ONLY_COMPILER .wasm32 .x86_64Linux) := by
-  rfl
-
-/-- Concrete rejection: `wasm32` host rejects `ptxGpu` with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem reject_wasm32_to_ptxGpu :
-    zedcCompile .wasm32 .ptxGpu [.ptxGpu] =
-      .rejected (.E_HOST_ONLY_COMPILER .wasm32 .ptxGpu) := by
-  rfl
-
-/-- Concrete rejection: `aarch64Macos` host rejects `armCortexM` with
-    `E_HOST_ONLY_COMPILER`, even when `armCortexM` plugin is supplied. -/
-theorem reject_aarch64Macos_to_armCortexM :
-    zedcCompile .aarch64Macos .armCortexM [.armCortexM] =
-      .rejected (.E_HOST_ONLY_COMPILER .aarch64Macos .armCortexM) := by
-  rfl
-
-/-- Negative-control model: an unsound `zedc` build that accidentally leaves
-    dynamic ZABI v1 plugin fallback enabled when `t ∉ hostTargetSet h`. -/
-def unsoundLeakyZedc (h : HostPlatform) (t : TargetTriple)
-    (extraPlugins : List IsaBackend) : CompileResult :=
+    (availablePlugins : List IsaBackend) : CrossCompileResult :=
   if (hostTargetSet h).contains t then
-    .accepted { host := h, target := t, isa := targetIsa t, usedDynamicPlugin := false }
-  else if extraPlugins.contains (targetIsa t) then
-    .accepted { host := h, target := t, isa := targetIsa t, usedDynamicPlugin := true }
+    .accepted
+      { host := h
+        target := t
+        isa := targetIsa t
+        usedDynamicPlugin := false }
+  else if availablePlugins.contains (targetIsa t) then
+    .accepted
+      { host := h
+        target := t
+        isa := targetIsa t
+        usedDynamicPlugin := true }
   else
-    .rejected (.E_HOST_ONLY_COMPILER h t)
+    .rejected (.backendPluginNotFound h t)
 
-/-- Theorem 16 (Negative-Control Counterexample): Allowing dynamic plugin
-    fallback in `zedc` strictly violates host-only confinement — foreign target
-    `aarch64Linux` is accepted on host `wasm32` instead of being rejected with
-    `E_HOST_ONLY_COMPILER`. -/
-theorem neg_leaky_plugin_fallback_violates_confinement :
-    ∃ (h : HostPlatform) (t : TargetTriple) (plugins : List IsaBackend) (a : CompiledArtifact),
-      t ∉ hostTargetSet h ∧
-      unsoundLeakyZedc h t plugins = .accepted a ∧
-      a.isa ≠ hostIsa h := by
-  refine ⟨.wasm32, .aarch64Linux, [.aarch64],
-    { host := .wasm32, target := .aarch64Linux, isa := .aarch64, usedDynamicPlugin := true },
-    ?_, rfl, ?_⟩
-  · simp [hostTargetSet]
-  · decide
+/-- Theorem 13 (Structural Host Confinement by Construction):
+    Every artifact produced by `zedcCompileHost h wasi plugins` belongs to
+    `hostTargetSet h`, uses strictly `hostIsa h`, matches `targetIsa`, and
+    never loads a dynamic plugin. -/
+theorem zedcCompileHost_always_confined (h : HostPlatform) (wasi : Bool)
+    (plugins : List IsaBackend) :
+    let a := zedcCompileHost h wasi plugins
+    a.host = h ∧
+    a.target ∈ hostTargetSet h ∧
+    a.isa = hostIsa h ∧
+    targetIsa a.target = hostIsa h ∧
+    a.usedDynamicPlugin = false := by
+  cases h <;> cases wasi <;> simp [zedcCompileHost, hostCompiledTarget, hostTargetSet, targetIsa, hostIsa]
+
+/-- Theorem 14 (External Plugin Non-Interference):
+    Supplying arbitrary external plugin lists has zero effect on `zedcCompileHost`. -/
+theorem zedcCompileHost_plugin_invariant (h : HostPlatform) (wasi : Bool)
+    (p₁ p₂ : List IsaBackend) :
+    zedcCompileHost h wasi p₁ = zedcCompileHost h wasi p₂ := by
+  rfl
+
+/-- Theorem 15 (Exact `zedc.wasm` Unconditional WASM32 Emission):
+    `zedc.wasm` compiles unconditionally to `.wasm32Wasip1` (`wasi = true`) or
+    `.wasm32Standalone` (`wasi = false`) with zero target-slug dispatch. -/
+theorem zedc_wasm_unconditional_wasm32 (wasi : Bool) (plugins : List IsaBackend) :
+    (zedcCompileHost .wasm32 wasi plugins).isa = .wasm32 ∧
+    ((zedcCompileHost .wasm32 wasi plugins).target = .wasm32Wasip1 ↔ wasi = true) ∧
+    ((zedcCompileHost .wasm32 wasi plugins).target = .wasm32Standalone ↔ wasi = false) := by
+  cases wasi <;> simp [zedcCompileHost, hostCompiledTarget, hostIsa]
+
+/-- Theorem 16 (Cross-Only Targets Never Emitted by Host `zedc`):
+    No host platform + `wasi` mode ever produces a cross-only target (MCU/FPGA/GPU). -/
+theorem zedcCompileHost_never_emits_crossOnly (h : HostPlatform) (wasi : Bool)
+    (plugins : List IsaBackend) :
+    isCrossOnlyTarget (zedcCompileHost h wasi plugins).target = false := by
+  cases h <;> cases wasi <;> rfl
+
+/-- Theorem 17 (Strict Separation Between `zedc` and `zedc-cross`):
+    Every artifact produced by `zedcCompileHost` is also accepted statically by
+    `zedcCrossCompile`, AND for every host `h` there exists a cross-only target
+    (`ptxGpu`) accepted by `zedc-cross` (via its `ZABI v1` plugin) that no
+    invocation of `zedcCompileHost h` can ever emit. -/
+theorem zedc_strictly_confined_within_zedcCross (h : HostPlatform) :
+    (∀ wasi plugins,
+      zedcCrossCompile h (hostCompiledTarget h wasi) plugins =
+        .accepted (zedcCompileHost h wasi plugins)) ∧
+    (∃ t plugins a,
+      zedcCrossCompile h t plugins = .accepted a ∧
+      a.usedDynamicPlugin = true ∧
+      ∀ wasi p, (zedcCompileHost h wasi p).target ≠ t) := by
+  constructor
+  · intro wasi plugins
+    have hconf := zedcCompileHost_always_confined h wasi plugins
+    have hmem : hostCompiledTarget h wasi ∈ hostTargetSet h := hconf.2.1
+    have hisa : targetIsa (hostCompiledTarget h wasi) = hostIsa h := hconf.2.2.2.1
+    simp [zedcCrossCompile, zedcCompileHost, hmem, hisa]
+  · refine ⟨.ptxGpu, [.ptxGpu],
+      { host := h, target := .ptxGpu, isa := .ptxGpu, usedDynamicPlugin := true }, ?_, rfl, ?_⟩
+    · have hnot : .ptxGpu ∉ hostTargetSet h := crossOnly_not_in_hostTargetSet h .ptxGpu rfl
+      simp [zedcCrossCompile, hnot, targetIsa]
+    · intro wasi p heq
+      have hfalse := zedcCompileHost_never_emits_crossOnly h wasi p
+      rw [heq] at hfalse
+      cases hfalse
+
+/-! ## Section 5: Positive Witnesses & Negative Controls -/
+
+/-- Positive witness: `x86_64Linux` `zedc` emits `x86_64Linux` statically and rejects
+    `--target` as unrecognized option (usage exit code 2). -/
+theorem witness_zedc_x86_64Linux :
+    zedcCompileHost .x86_64Linux false [] =
+      { host := .x86_64Linux, target := .x86_64Linux,
+        isa := .x86_64, usedDynamicPlugin := false } ∧
+    parseCliOption .zedc .optTarget = .unrecognizedOption 2 .optTarget ∧
+    parseCliOption .zedc .optBackendDir = .unrecognizedOption 2 .optBackendDir ∧
+    parseCliOption .zedc .optListBackends = .unrecognizedOption 2 .optListBackends := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Negative control 1: An unsound `zedc` parser that leaves `--target` in `zedc`'s
+    CLI option set breaks CLI option separation. -/
+def unsoundZedcCliWithTarget : List CliOption :=
+  .optTarget :: cliOptionSet .zedc
+
+theorem neg_leaking_target_option_breaks_cli_separation :
+    ∃ opt, isCrossOnlyCliOption opt = true ∧ opt ∈ unsoundZedcCliWithTarget := by
+  exact ⟨.optTarget, rfl, by simp [unsoundZedcCliWithTarget]⟩
+
+/-- Negative control 2: Skipping PE + tree-shaking leaves foreign backends and
+    `zedi`/`zedsh` inside `zedc`'s closure, breaking structural confinement. -/
+def unsoundUntreeShakenZedc (h : HostPlatform) : List Subsystem :=
+  .foreignBackend .ptxGpu :: .replInterpreter :: .shellRuntime :: treeShakenClosure h .zedc
+
+theorem neg_untreeshaken_zedc_leaks_foreign_backend_and_peers (h : HostPlatform) :
+    .foreignBackend .ptxGpu ∈ unsoundUntreeShakenZedc h ∧
+    .replInterpreter ∈ unsoundUntreeShakenZedc h ∧
+    .shellRuntime ∈ unsoundUntreeShakenZedc h := by
+  simp [unsoundUntreeShakenZedc]
+
+/-! ## Section 6: Zero-Trust Kernel Axiom Audit -/
+
+/-- info: 'ZedVerify.HostOnlyConfinement.entrypointOf_injective' depends on axioms: [propext] -/
+#guard_msgs in #print axioms entrypointOf_injective
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedc_rejects_all_cross_cli_options_as_usage_exit2' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedc_rejects_all_cross_cli_options_as_usage_exit2
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedc_tree_shaken_structural_confinement' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedc_tree_shaken_structural_confinement
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedi_tree_shaken_minimal' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedi_tree_shaken_minimal
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedsh_tree_shaken_minimal' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedsh_tree_shaken_minimal
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedcCompileHost_always_confined' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedcCompileHost_always_confined
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedc_wasm_unconditional_wasm32' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedc_wasm_unconditional_wasm32
+
+/-- info: 'ZedVerify.HostOnlyConfinement.zedc_strictly_confined_within_zedcCross' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedc_strictly_confined_within_zedcCross
 
 end ZedVerify.HostOnlyConfinement

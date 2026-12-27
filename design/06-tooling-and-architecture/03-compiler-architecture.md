@@ -138,7 +138,7 @@ flowchart TB
 | **Layer 4** | `zed-rt` | Standalone `< 1 MB` runtime: Perceus RC allocator & in-place reuse, iterative drop, work-stealing scheduler, DBSP deltas, port adapters. | `deny` (audited) |
 | **Layer 4** | `zed-codegen` | Single SSA Cranelift JIT + AOT backend consuming verified typed ZIR, DWARF 5 emission, and LLD object linking. | `deny` (audited) |
 | **Layer 4** | `zed-driver` | End-to-end compilation pipeline, caching, multi-unit orchestration, and 4-way differential oracle harness. | `forbid` |
-| **Layer 4** | `zedc` | Two-binary compiler suite (`zedc` host-only static compiler/LSP/MCP + `zedc.wasm`, `zedc-cross` + `zedc-cross.wasm` orthogonal `libzed_be_*` × `libzed_os_*` `ZABI v1` dynlib cross-compiler) plus multicall `zedi` ("Jedi" interpreter/JIT/REPL) and `zedsh` (shell) exposing all subcommands. | `forbid` |
+| **Layer 4** | `zedc` | Four standalone `main` binaries — `zedc` (`host_main.zed`, host-only static compiler/LSP/MCP + `zedc.wasm`), `zedc-cross` (`cross_main.zed`, + `zedc-cross.wasm`, orthogonal `libzed_be_*` × `libzed_os_*` `ZABI v1` dynlib cross-compiler), `zedi` (`zedi_main.zed`, standalone interpreter/JIT/REPL), and `zedsh` (`zedsh_main.zed`, standalone shell) — each with its own CLI option set and tree-shaken dependency closure. | `forbid` |
 | **Layer 5 (Tooling)** | `zed-benchkit` | Hardware `perf_event` retired-instruction and heap-allocation `1x` vs. `8x` scaling harness. | `deny` (audited) |
 | **Layer 5 (Tooling)** | `xtask` | Automated workspace verification: 6-layer package / legacy Rust bootstrap crate DAG check, lint hygiene, format/clippy/test/doc orchestration. | `forbid` |
 

@@ -101,23 +101,16 @@
               stage_root="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}"
               stage_bin="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}/bin"
               mkdir -p "$out/bin" "$out/lib/zed" "$out/share/zed"
+              test -f "$stage_bin/zedc" && test ! -L "$stage_bin/zedc"
               cp "$stage_bin/zedc" "$out/bin/zedc"
               chmod +x "$out/bin/zedc"
-              if [ -L "$stage_bin/zedc-cross" ]; then
-                cp -P "$stage_bin/zedc-cross" "$out/bin/zedc-cross"
-              elif [ -f "$stage_bin/zedc-cross" ]; then
-                cp "$stage_bin/zedc-cross" "$out/bin/zedc-cross"
-                chmod +x "$out/bin/zedc-cross"
-              fi
+              test -f "$stage_bin/zedc-cross" && test ! -L "$stage_bin/zedc-cross"
+              cp "$stage_bin/zedc-cross" "$out/bin/zedc-cross"
+              chmod +x "$out/bin/zedc-cross"
               for tool in zedi zedsh; do
-                if [ -L "$stage_bin/$tool" ]; then
-                  cp -P "$stage_bin/$tool" "$out/bin/$tool"
-                elif [ -f "$stage_bin/$tool" ]; then
-                  cp "$stage_bin/$tool" "$out/bin/$tool"
-                  chmod +x "$out/bin/$tool"
-                else
-                  ln -s zedc "$out/bin/$tool"
-                fi
+                test -f "$stage_bin/$tool" && test ! -L "$stage_bin/$tool"
+                cp "$stage_bin/$tool" "$out/bin/$tool"
+                chmod +x "$out/bin/$tool"
               done
               cp "$stage_root/lib/zed/rt_shim.o" "$out/lib/zed/rt_shim.o"
               chmod 0644 "$out/lib/zed/rt_shim.o"

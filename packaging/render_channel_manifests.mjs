@@ -58,6 +58,9 @@ function render(srcRel, dstRel) {
   if (/(^|[^A-Za-z0-9_])bin[\\/]lib([\\/]|$)|\/usr\/bin\/lib|%\{_bindir\}\/lib/i.test(txt)) {
     throw new Error(`Forbidden bin/lib path detected in rendered manifest ${srcRel} -> ${dstRel}`);
   }
+  if (/\bln\s+-sf?\s+zedc\b/.test(txt)) {
+    throw new Error(`Forbidden zedc symlink detected in rendered manifest ${srcRel} -> ${dstRel}`);
+  }
   if (dstRel.endsWith(".json")) {
     JSON.parse(txt);
   }

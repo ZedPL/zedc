@@ -2,7 +2,7 @@
 
 # 5. `zedi` ("Jedi") Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`
 
-> **Status:** Normative specification for Zed's **`zedpl`** CLI binaries (**`zedc`** host-only static compiler/LSP/MCP + `zedc.wasm` and **`zedc-cross`** + `zedc-cross.wasm` `ZABI v1` `libzed_be_*` × `libzed_os_*` dynlib cross-compiler, alongside multicall **`zedi`** "Jedi" interpreter/JIT/REPL and **`zedsh`** interactive & scripting shell — `zed/selfhost/zedc_full/multicall.zed` ships the `zedi`/`zedsh`/`zedc` personas, while full backtick/pipe/`=>` shell language extensions are tracked as planned).
+> **Status:** Normative specification for Zed's four standalone **`zedpl`** CLI binaries — **`zedc`** (`host_main.zed`, host-only static compiler/LSP/MCP + `zedc.wasm`), **`zedc-cross`** (`cross_main.zed` + `zedc-cross.wasm`, `ZABI v1` `libzed_be_*` × `libzed_os_*` dynlib cross-compiler), **`zedi`** (`zedi_main.zed`, standalone *"Jedi"* interpreter/JIT/REPL), and **`zedsh`** (`zedsh_main.zed`, standalone interactive & scripting shell) — each with its own dedicated `main` entrypoint, minimal CLI option set, and partial-evaluation/tree-shaken dependency closure (full backtick/pipe/`=>` shell language extensions are tracked as planned).
 
 This chapter specifies:
 1. The standalone **`zedi`** ("Jedi") interpreter, JIT script runner, and interactive REPL binary (`.zir` and shebang `.zed`, zero AOT/compiler surface).
@@ -14,10 +14,10 @@ This chapter specifies:
 
 ## 5.1 The `zedi` ("Jedi") Standalone Interpreter, JIT & REPL Binary
 
-**Normative.** `zedi` (pronounced *"Jedi"*) is the lightweight runtime persona in the `zedpl` toolchain (`zedc`/`zedc-cross`, `zedi`, `zedsh`) containing **only** the parser/checker/ZIR loader, `zed-kernel` interpreter, fast native JIT engine, and interactive REPL — **NOT** the AOT object/linker emitter, LSP, MCP, doc generator, or audit commands of `zedc`.
+**Normative.** `zedi` (pronounced *"Jedi"*, compiled from standalone `zed/selfhost/zedc_full/zedi_main.zed`) is a genuinely separate standalone binary in the `zedpl` toolchain containing **only** the parser/checker/ZIR loader, `zed-kernel` interpreter, fast native JIT engine, and interactive syntax-highlighted multi-line TTY REPL — **NOT** any AOT/cross compiler backends, `zedsh`, LSP, MCP, doc generator, or audit commands of `zedc` (tree-shaken out at compile time).
 
-- **Accepted inputs (`zed/selfhost/zedc_full/multicall.zed`):**
-  - Interactive REPL when invoked with no script (`zedi`, with optional `--batch` and `--json`).
+- **CLI option set (`zed/selfhost/zedc_full/zedi_main.zed`):**
+  - Interactive REPL when invoked with no script (`zedi`, with optional `--batch` and `--json`, plus `--version` / `--help`).
   - Inline expressions or snippets via `zedi -e '<expr>'` / `zedi --eval '<expr>'`, and piped stdin via `zedi -`.
   - Precompiled ZIR artifacts (`.zir` text or binary) — executed immediately without parsing/checking Zed source.
   - Zed source scripts (`.zed`, including shebang-topped scripts starting with `#!/usr/bin/env zedi` or `#!/usr/bin/env zedsh` on line 1; the Zed lexer **MUST** ignore a leading `#!...` line on line 1, byte offset `0`).
@@ -31,7 +31,7 @@ This chapter specifies:
 
 ## 5.2 The `zedsh` Interactive Shell & Non-Interactive Proxy
 
-**Normative.** `zedsh` (`zed/selfhost/zedc_full/multicall.zed`) is the interactive and scripting shell persona of the `zedpl` toolchain built directly over `zedi` / `zedc`:
+**Normative.** `zedsh` (compiled from standalone `zed/selfhost/zedc_full/zedsh_main.zed`) is a genuinely separate standalone interactive and scripting shell binary in the `zedpl` toolchain, defining its own shell CLI option set (`-c`, `<script> [args...]`, `-i`, `-l`/`--login`, `--interp`, `--json`, `--version`, `--help`) and tree-shaking away all compiler backends, `zedi`, LSP, and MCP:
 
 - **Non-interactive proxy invariant:** When invoked non-interactively (`zedsh script.zed [args...]`, `#!/usr/bin/env zedsh`, `zedsh -c '<code...>'`, or non-TTY piped stdin; accepting `-l`/`--login`, `-i`, `--interp`, and `--json`), `zedsh` **SHALL** execute with identical parsing, typing, capabilities, and execution semantics as `zedi` / `zedc run --dot-assign`.
 - **Interactive mode:**

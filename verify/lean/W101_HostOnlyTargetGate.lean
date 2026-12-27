@@ -1,20 +1,34 @@
 /-
   Zero-Trust Lean 4 Formal Verification (`w101_27_lean_host_only_gate`)
-  Repository: ZedPL/zedc (Two-Binary `zedc` / `zedc-cross` Target Gate)
+  Repository: ZedPL/zedc (Four Standalone `main` Binaries: Per-Binary CLI Option Sets,
+  Structural Host-Only `zedc` / `zedc.wasm`, and `zedc-cross` Orthogonal `ZABI v1` Matrix)
   Module: verify/lean/W101_HostOnlyTargetGate.lean
 
-  Formalizes and machine-checks the two-binary `zedc` (host-only static) vs.
-  `zedc-cross` (orthogonal `ZABI v1` dynlib matrix) target gate:
-    1. `zedc` accepts target `t` on host `h` iff `target == host` (including
-       `zedc.wasm` accepting iff `target` is `wasm32`, i.e., `wasm32Wasi` or
-       `wasm32Standalone`), failing closed with `E_HOST_ONLY_COMPILER` on every
-       foreign or bare-metal target regardless of dynamic plugin availability.
-    2. `zedc-cross` accepts target `t` iff its required ISA/accelerator backend
+  Formalizes and machine-checks the four-binary `zedpl` architecture (`zedc`,
+  `zedc-cross`, `zedi`, `zedsh`) with distinct per-binary CLI option sets,
+  structural host-only compilation (zero foreign-target runtime error gates),
+  and orthogonal `ZABI v1` dynlib loading in `zedc-cross`:
+    1. Each of the four binaries (`zedc`, `zedc-cross`, `zedi`, `zedsh`) has a
+       distinct standalone `main` entrypoint and its own minimal CLI flag set:
+         - Host-only `zedc` (`host_main.zed`) does NOT include `--target`,
+           `--backend-dir`, `--list-backends`, `--part`, `--emit`,
+           `--standalone`, or `--wasi` — passing any of them returns
+           `.unrecognized 2 flag` (standard CLI usage exit code `2`).
+         - `zedc-cross` (`cross_main.zed`) owns the multi-target CLI flags and
+           excludes `zedi`/`zedsh` flags.
+         - `zedi` (`zedi_main.zed`) and `zedsh` (`zedsh_main.zed`) own their
+           own REPL/shell flag sets and exclude all cross-target flags and each
+           other's exclusive flags.
+    2. Host-only `zedc` compiles unconditionally for its baked `HostProfile`
+       (and `zedc.wasm` compiles unconditionally to WASM32 parameterized solely
+       by `wasi : Bool`, with zero target-slug parameter), strictly ignoring
+       dynamic plugin registries and never emitting any foreign or MCU target.
+    3. `zedc-cross` accepts target `t` iff its required ISA/accelerator backend
        plugin `libzed_be_*` loads cleanly and — whenever `targetOsPlugin t = some os`
        — its required OS-intrinsic plugin `libzed_os_*` also loads cleanly,
        whereas bare-metal MCU targets require `no-os` (`targetOsPlugin t = none`)
        and succeed iff `libzed_be_mcu` loads cleanly even when all OS plugins fail.
-    3. Concrete positive/rejection witnesses, negative-control counterexamples,
+    4. Concrete positive/rejection witnesses, negative-control counterexamples,
        and `#guard_msgs in #print axioms` zero-trust kernel checks.
 
   Pure Lean 4 core + `Init` (zero Mathlib, zero external imports, zero `sorry`,
@@ -22,11 +36,12 @@
 
   Verify:
     lean --trust=0 -DwarningAsError=true verify/lean/W101_HostOnlyTargetGate.lean
+    bash scripts/check_lean_proofs.sh verify/lean/W101_HostOnlyTargetGate.lean
 -/
 
 namespace ZedVerify.W101HostOnlyTargetGate
 
-/-! ## Section 1: Host Profiles, Full Targets & Orthogonal Plugin Axes -/
+/-! ## Section 1: Host Profiles, Full Targets, Orthogonal Plugin Axes & 4-Binary CLI -/
 
 /-- Static host compiler profile baked into a `zedc` binary or `zedc.wasm`. -/
 inductive HostProfile where
@@ -77,18 +92,17 @@ def targetHostProfile? : FullTarget → Option HostProfile
   | .riscv64LinuxElf | .fpgaKintex7 | .hdlSystemVerilog | .hdlFirrtl
   | .gpuCuda | .gpuSpirv | .mcuCortexM0 | .mcuCortexM4NoFpu | .mcuRv32imac => none
 
-/-- Static host confinement predicate (`host_only_dispatch.zed::target_matches_host`). -/
-def targetMatchesHost (h : HostProfile) (t : FullTarget) : Bool :=
-  match h, t with
-  | .x86_64Linux, .x64LinuxElf => true
-  | .aarch64Linux, .arm64LinuxElf => true
-  | .aarch64Macos, .arm64MacosMacho => true
-  | .x86_64Macos, .x64MacosMacho => true
-  | .x86_64Windows, .x64WindowsPe => true
-  | .aarch64Windows, .arm64WindowsPe => true
-  | .wasm32, .wasm32Wasi => true
-  | .wasm32, .wasm32Standalone => true
-  | _, _ => false
+/-- The unique target compiled by host-only `zedc` on host `h` (with `wasi : Bool`
+    selecting WASI vs standalone strictly for `zedc.wasm`). -/
+def hostOnlyTarget (h : HostProfile) (wasi : Bool) : FullTarget :=
+  match h with
+  | .x86_64Linux    => .x64LinuxElf
+  | .aarch64Linux   => .arm64LinuxElf
+  | .aarch64Macos   => .arm64MacosMacho
+  | .x86_64Macos    => .x64MacosMacho
+  | .x86_64Windows  => .x64WindowsPe
+  | .aarch64Windows => .arm64WindowsPe
+  | .wasm32         => if wasi then .wasm32Wasi else .wasm32Standalone
 
 /-- Orthogonal ISA/accelerator backend plugin required for `t` (`cross_dynlib_dispatch.zed`). -/
 def targetBePlugin : FullTarget → BePlugin
@@ -110,12 +124,70 @@ def targetOsPlugin : FullTarget → Option OsPlugin
   | .wasm32Standalone | .fpgaKintex7 | .hdlSystemVerilog | .hdlFirrtl
   | .gpuCuda | .gpuSpirv | .mcuCortexM0 | .mcuCortexM4NoFpu | .mcuRv32imac => none
 
-/-! ## Section 2: Two-Binary Target Gate Semantics -/
+/-! ## Section 2: Four Standalone Binaries, Per-Binary CLI Flags & Compilation Semantics -/
 
-/-- Release compiler binary selector. -/
+/-- The four genuinely separate standalone toolchain binaries. -/
 inductive BinaryKind where
-  | zedc | zedcCross
+  | zedc
+  | zedcCross
+  | zedi
+  | zedsh
   deriving DecidableEq, Repr
+
+/-- CLI flag universe across the four standalone binaries. -/
+inductive CliFlag where
+  | flagVersion
+  | flagHelp
+  | flagJson
+  | flagOutput
+  | flagStrip
+  | flagTarget
+  | flagBackendDir
+  | flagListBackends
+  | flagPart
+  | flagEmit
+  | flagStandalone
+  | flagWasi
+  | flagEvalE
+  | flagBatch
+  | flagShellC
+  | flagInteractive
+  | flagLogin
+  | flagInterp
+  deriving DecidableEq, Repr
+
+/-- Predicate characterizing cross-compiler-only flags. -/
+def isCrossFlag : CliFlag → Bool
+  | .flagTarget | .flagBackendDir | .flagListBackends
+  | .flagPart | .flagEmit | .flagStandalone | .flagWasi => true
+  | _ => false
+
+/-- Exact CLI flag set defined inside each standalone binary's `main`. -/
+def binaryCliFlags : BinaryKind → List CliFlag
+  | .zedc =>
+      [.flagVersion, .flagHelp, .flagJson, .flagOutput, .flagStrip]
+  | .zedcCross =>
+      [ .flagVersion, .flagHelp, .flagJson, .flagOutput, .flagStrip
+      , .flagTarget, .flagBackendDir, .flagListBackends
+      , .flagPart, .flagEmit, .flagStandalone, .flagWasi ]
+  | .zedi =>
+      [.flagVersion, .flagHelp, .flagJson, .flagEvalE, .flagBatch, .flagInterp]
+  | .zedsh =>
+      [.flagVersion, .flagHelp, .flagJson, .flagShellC, .flagInteractive, .flagLogin, .flagInterp]
+
+/-- Outcome of parsing a CLI flag in a specific standalone binary. -/
+inductive CliFlagOutcome where
+  | accepted (flag : CliFlag)
+  | unrecognized (exitCode : Nat) (flag : CliFlag)
+  deriving DecidableEq, Repr
+
+/-- Per-binary CLI flag parser: any flag not defined in `binaryCliFlags bin`
+    fails with standard usage exit code `2`. -/
+def parseCliFlag (bin : BinaryKind) (flag : CliFlag) : CliFlagOutcome :=
+  if (binaryCliFlags bin).contains flag then
+    .accepted flag
+  else
+    .unrecognized 2 flag
 
 /-- Result of attempting to load and verify a `ZABI v1` dynamic plugin. -/
 inductive PluginLoadStatus where
@@ -127,53 +199,51 @@ structure DynlibRegistry where
   loadBe : BePlugin → PluginLoadStatus
   loadOs : OsPlugin → PluginLoadStatus
 
-/-- Fail-closed target-gate rejection errors. -/
-inductive GateError where
-  | hostOnlyCompiler (host : HostProfile) (target : FullTarget)
+/-- Fail-closed `zedc-cross` dynamic plugin loader errors. -/
+inductive CrossGateError where
   | bePluginFailed (be : BePlugin) (status : PluginLoadStatus)
   | osPluginFailed (os : OsPlugin) (status : PluginLoadStatus)
   deriving DecidableEq, Repr
 
-/-- Certified compilation plan produced when the target gate accepts. -/
-inductive GatePlan where
-  | staticHost (host : HostProfile) (target : FullTarget)
-  | crossDynlib (target : FullTarget) (be : BePlugin) (os : Option OsPlugin)
+/-- Certified compilation plan emitted by host-only `zedc` (unconditional, zero dynlibs). -/
+structure StaticHostPlan where
+  host : HostProfile
+  target : FullTarget
+  usedDynlib : Bool
   deriving DecidableEq, Repr
 
-/-- Outcome of running a compiler target gate. -/
-inductive GateResult where
-  | accepted (plan : GatePlan)
-  | rejected (err : GateError)
+/-- Certified compilation plan emitted by `zedc-cross` after verifying orthogonal plugins. -/
+structure CrossDynlibPlan where
+  target : FullTarget
+  be : BePlugin
+  os : Option OsPlugin
   deriving DecidableEq, Repr
 
-/-- Host-only static `zedc` target gate (ignores dynamic plugins completely). -/
-def gateZedc (h : HostProfile) (t : FullTarget) (_reg : DynlibRegistry) : GateResult :=
-  if targetMatchesHost h t then
-    .accepted (.staticHost h t)
-  else
-    .rejected (.hostOnlyCompiler h t)
+/-- Outcome of running the `zedc-cross` dynamic backend target gate. -/
+inductive CrossGateResult where
+  | accepted (plan : CrossDynlibPlan)
+  | rejected (err : CrossGateError)
+  deriving DecidableEq, Repr
+
+/-- Host-only static `zedc` planner: takes NO target-slug parameter, ignores
+    `DynlibRegistry`, and always emits strictly `hostOnlyTarget h wasi`. -/
+def planHostOnlyZedc (h : HostProfile) (wasi : Bool) (_reg : DynlibRegistry) : StaticHostPlan :=
+  { host := h, target := hostOnlyTarget h wasi, usedDynlib := false }
 
 /-- Orthogonal `ZABI v1` dynamic matrix `zedc-cross` target gate. -/
-def gateZedcCross (reg : DynlibRegistry) (t : FullTarget) : GateResult :=
+def gateZedcCross (reg : DynlibRegistry) (t : FullTarget) : CrossGateResult :=
   match reg.loadBe (targetBePlugin t) with
   | .loaded =>
       match targetOsPlugin t with
-      | none => .accepted (.crossDynlib t (targetBePlugin t) none)
+      | none => .accepted { target := t, be := targetBePlugin t, os := none }
       | some os =>
           match reg.loadOs os with
-          | .loaded => .accepted (.crossDynlib t (targetBePlugin t) (some os))
+          | .loaded => .accepted { target := t, be := targetBePlugin t, os := some os }
           | st => .rejected (.osPluginFailed os st)
   | st => .rejected (.bePluginFailed (targetBePlugin t) st)
 
-/-- Unified two-binary target gate dispatcher. -/
-def runTargetGate (bin : BinaryKind) (h : HostProfile) (reg : DynlibRegistry)
-    (t : FullTarget) : GateResult :=
-  match bin with
-  | .zedc => gateZedc h t reg
-  | .zedcCross => gateZedcCross reg t
-
-/-- Acceptance predicate on `GateResult`. -/
-def GateResult.isAccepted : GateResult → Prop
+/-- Acceptance predicate on `CrossGateResult`. -/
+def CrossGateResult.isAccepted : CrossGateResult → Prop
   | .accepted _ => True
   | .rejected _ => False
 
@@ -187,74 +257,85 @@ def osPluginSatisfied (reg : DynlibRegistry) (t : FullTarget) : Prop :=
   | none => True
   | some os => reg.loadOs os = .loaded
 
-/-! ## Section 3: Host-Only `zedc` Confinement & `zedc.wasm` Theorems -/
+/-! ## Section 3: Per-Binary CLI Separation & Structural Host-Only Theorems -/
 
-/-- Exact equivalence between `targetMatchesHost` and `targetHostProfile? t = some h`. -/
-theorem targetMatchesHost_iff_targetHostProfile (h : HostProfile) (t : FullTarget) :
-    targetMatchesHost h t = true ↔ targetHostProfile? t = some h := by
-  cases h <;> cases t <;> simp [targetMatchesHost, targetHostProfile?]
+/-- Theorem 1 (Host-Only `zedc` Rejects All Cross Flags as Unrecognized Usage Exit 2):
+    `--target`, `--backend-dir`, `--list-backends`, `--part`, `--emit`,
+    `--standalone`, and `--wasi` are absent from `zedc`'s CLI option set. -/
+theorem zedc_rejects_cross_flags_exit2 (f : CliFlag) (hCross : isCrossFlag f = true) :
+    parseCliFlag .zedc f = .unrecognized 2 f := by
+  cases f <;> simp [isCrossFlag, parseCliFlag, binaryCliFlags] at hCross ⊢
 
-/-- Theorem 1 (`zedc` accepts iff `target == host`):
-    Host-only `zedc` accepts target `t` on host `h` if and only if `t`'s host profile
-    equals `h`, regardless of any dynamic plugins present in `reg`. -/
-theorem zedc_accepts_iff_target_eq_host (h : HostProfile) (t : FullTarget)
+/-- Theorem 2 (`zedc-cross` Accepts All Cross Flags and Rejects `zedi`/`zedsh` Flags):
+    Cross-target flags belong exclusively to `zedc-cross`. -/
+theorem zedcCross_owns_cross_flags_and_excludes_peers :
+    (∀ f, isCrossFlag f = true → parseCliFlag .zedcCross f = .accepted f) ∧
+    parseCliFlag .zedcCross .flagEvalE = .unrecognized 2 .flagEvalE ∧
+    parseCliFlag .zedcCross .flagShellC = .unrecognized 2 .flagShellC := by
+  refine ⟨?_, rfl, rfl⟩
+  intro f hCross
+  cases f <;> simp [isCrossFlag, parseCliFlag, binaryCliFlags] at hCross ⊢
+
+/-- Theorem 3 (`zedi` and `zedsh` Reject All Cross Flags & Are Mutually Disjoint):
+    Neither `zedi` nor `zedsh` exposes cross-compiler options, `zedi` rejects `-c`,
+    and `zedsh` rejects `-e` and `--batch`. -/
+theorem zedi_zedsh_cli_separation :
+    (∀ f, isCrossFlag f = true →
+      parseCliFlag .zedi f = .unrecognized 2 f ∧
+      parseCliFlag .zedsh f = .unrecognized 2 f) ∧
+    parseCliFlag .zedi .flagShellC = .unrecognized 2 .flagShellC ∧
+    parseCliFlag .zedsh .flagEvalE = .unrecognized 2 .flagEvalE ∧
+    parseCliFlag .zedsh .flagBatch = .unrecognized 2 .flagBatch := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  intro f hCross
+  cases f <;> simp [isCrossFlag, parseCliFlag, binaryCliFlags] at hCross ⊢
+
+/-- Theorem 4 (Host-Only `zedc` Always Targets `h` Statically):
+    For every host `h`, `wasi` mode, and arbitrary `DynlibRegistry`, `planHostOnlyZedc`
+    emits a target whose host profile is `some h` with `usedDynlib = false`. -/
+theorem hostOnlyZedc_always_matches_host (h : HostProfile) (wasi : Bool)
     (reg : DynlibRegistry) :
-    (gateZedc h t reg).isAccepted ↔ targetHostProfile? t = some h := by
-  unfold gateZedc
-  by_cases hm : targetMatchesHost h t = true
-  · simp [hm, GateResult.isAccepted, (targetMatchesHost_iff_targetHostProfile h t).mp hm]
-  · have hne : targetHostProfile? t ≠ some h := fun heq =>
-      hm ((targetMatchesHost_iff_targetHostProfile h t).mpr heq)
-    simp [hm, GateResult.isAccepted, hne]
+    targetHostProfile? (planHostOnlyZedc h wasi reg).target = some h ∧
+    (planHostOnlyZedc h wasi reg).usedDynlib = false := by
+  cases h <;> cases wasi <;> simp [planHostOnlyZedc, hostOnlyTarget, targetHostProfile?]
 
-/-- Theorem 2 (`zedc.wasm` accepts iff `target == wasm32`):
-    The WebAssembly host-only binary `zedc.wasm` accepts `t` if and only if `t` is a
-    `wasm32` target (`wasm32Wasi` or `wasm32Standalone`). -/
-theorem zedc_wasm_accepts_iff_wasm32 (t : FullTarget) (reg : DynlibRegistry) :
-    (gateZedc .wasm32 t reg).isAccepted ↔ isWasm32Target t = true := by
-  rw [zedc_accepts_iff_target_eq_host]
-  cases t <;> simp [targetHostProfile?, isWasm32Target]
+/-- Theorem 5 (`zedc.wasm` Unconditional WASM32 Emission):
+    `zedc.wasm` takes only `wasi : Bool` (zero target-slug dispatch) and emits
+    `.wasm32Wasi` iff `wasi = true` and `.wasm32Standalone` iff `wasi = false`. -/
+theorem zedc_wasm_unconditional_wasm32 (wasi : Bool) (reg : DynlibRegistry) :
+    isWasm32Target (planHostOnlyZedc .wasm32 wasi reg).target = true ∧
+    ((planHostOnlyZedc .wasm32 wasi reg).target = .wasm32Wasi ↔ wasi = true) ∧
+    ((planHostOnlyZedc .wasm32 wasi reg).target = .wasm32Standalone ↔ wasi = false) := by
+  cases wasi <;> simp [planHostOnlyZedc, hostOnlyTarget, isWasm32Target]
 
-/-- Theorem 3 (Fail-closed `E_HOST_ONLY_COMPILER` rejection):
-    Every foreign or cross-only target is rejected by `zedc` with `hostOnlyCompiler h t`. -/
-theorem zedc_rejects_foreign_target (h : HostProfile) (t : FullTarget)
-    (reg : DynlibRegistry) (hForeign : targetHostProfile? t ≠ some h) :
-    gateZedc h t reg = .rejected (.hostOnlyCompiler h t) := by
-  have hm : targetMatchesHost h t = false := by
-    cases hmatch : targetMatchesHost h t
-    · rfl
-    · exact False.elim (hForeign ((targetMatchesHost_iff_targetHostProfile h t).mp hmatch))
-  simp [gateZedc, hm]
-
-/-- Theorem 4 (Dynamic plugin invariance):
-    `zedc`'s target gate is strictly invariant under arbitrary changes to `DynlibRegistry`. -/
-theorem zedc_ignores_dynlib_registry (h : HostProfile) (t : FullTarget)
+/-- Theorem 6 (Dynamic Plugin Invariance of Host-Only `zedc`):
+    `planHostOnlyZedc` is strictly invariant under arbitrary `DynlibRegistry` changes. -/
+theorem zedc_ignores_dynlib_registry (h : HostProfile) (wasi : Bool)
     (reg₁ reg₂ : DynlibRegistry) :
-    gateZedc h t reg₁ = gateZedc h t reg₂ := by
+    planHostOnlyZedc h wasi reg₁ = planHostOnlyZedc h wasi reg₂ := by
   rfl
 
-/-- Theorem 5 (Host partition disjointness):
-    No target is accepted by two distinct host profiles in `zedc`. -/
-theorem zedc_host_partition_disjoint (h₁ h₂ : HostProfile) (t : FullTarget)
+/-- Theorem 7 (Host Partition Disjointness):
+    Distinct host profiles never emit the same target from `planHostOnlyZedc`. -/
+theorem zedc_host_partition_disjoint (h₁ h₂ : HostProfile) (w₁ w₂ : Bool)
     (reg₁ reg₂ : DynlibRegistry)
-    (hacc₁ : (gateZedc h₁ t reg₁).isAccepted)
-    (hacc₂ : (gateZedc h₂ t reg₂).isAccepted) :
+    (heq : (planHostOnlyZedc h₁ w₁ reg₁).target = (planHostOnlyZedc h₂ w₂ reg₂).target) :
     h₁ = h₂ := by
-  rw [zedc_accepts_iff_target_eq_host] at hacc₁ hacc₂
-  rw [hacc₁] at hacc₂
-  exact Option.some.inj hacc₂
+  have hp₁ := (hostOnlyZedc_always_matches_host h₁ w₁ reg₁).1
+  have hp₂ := (hostOnlyZedc_always_matches_host h₂ w₂ reg₂).1
+  rw [heq] at hp₁
+  rw [hp₁] at hp₂
+  exact Option.some.inj hp₂
 
-/-- Theorem 6 (MCU confinement):
-    Every bare-metal MCU target is unconditionally rejected by `zedc` on every host. -/
-theorem zedc_rejects_all_mcu (h : HostProfile) (t : FullTarget) (reg : DynlibRegistry)
-    (hMcu : isMcuTarget t = true) :
-    gateZedc h t reg = .rejected (.hostOnlyCompiler h t) := by
-  apply zedc_rejects_foreign_target
-  cases t <;> simp_all [isMcuTarget, targetHostProfile?]
+/-- Theorem 8 (MCU Structural Exclusion from Host-Only `zedc`):
+    Host-only `zedc` never emits any bare-metal MCU target on any host. -/
+theorem zedc_never_emits_mcu (h : HostProfile) (wasi : Bool) (reg : DynlibRegistry) :
+    isMcuTarget (planHostOnlyZedc h wasi reg).target = false := by
+  cases h <;> cases wasi <;> rfl
 
 /-! ## Section 4: Orthogonal Dynlib Matrix `zedc-cross` Theorems -/
 
-/-- Theorem 7 (`zedc-cross` accepts iff required `be` and `os` plugins load cleanly):
+/-- Theorem 9 (`zedc-cross` accepts iff required `be` and `os` plugins load cleanly):
     `zedc-cross` accepts `t` if and only if `targetBePlugin t` loads cleanly AND either
     `t` is bare-metal (`targetOsPlugin t = none`) or `targetOsPlugin t = some os` loads cleanly. -/
 theorem zedcCross_accepts_iff_plugins_loaded (reg : DynlibRegistry) (t : FullTarget) :
@@ -263,13 +344,13 @@ theorem zedcCross_accepts_iff_plugins_loaded (reg : DynlibRegistry) (t : FullTar
   cases hbe : reg.loadBe (targetBePlugin t) with
   | loaded =>
       cases hos : targetOsPlugin t with
-      | none => simp [GateResult.isAccepted]
+      | none => simp [CrossGateResult.isAccepted]
       | some os =>
-          cases hload : reg.loadOs os <;> simp [GateResult.isAccepted, hload]
+          cases hload : reg.loadOs os <;> simp [CrossGateResult.isAccepted, hload]
   | missing | badAbiVersion | badBlake3Digest =>
-      simp [GateResult.isAccepted]
+      simp [CrossGateResult.isAccepted]
 
-/-- Theorem 8 (OS-hosted targets require BOTH `be` and `os` plugins):
+/-- Theorem 10 (OS-hosted targets require BOTH `be` and `os` plugins):
     Whenever `targetOsPlugin t = some os`, `zedc-cross` accepts iff both `loadBe` and
     `loadOs` return `.loaded`. -/
 theorem zedcCross_hosted_iff_both_plugins (reg : DynlibRegistry) (t : FullTarget)
@@ -284,7 +365,7 @@ theorem mcu_requires_beMcu_and_no_os (t : FullTarget) (hMcu : isMcuTarget t = tr
     targetBePlugin t = .beMcu ∧ targetOsPlugin t = none := by
   cases t <;> simp_all [isMcuTarget, targetBePlugin, targetOsPlugin]
 
-/-- Theorem 9 (MCU `no-os` acceptance):
+/-- Theorem 11 (MCU `no-os` acceptance):
     For any MCU target, `zedc-cross` accepts if and only if `beMcu` loads cleanly,
     with zero dependency on any OS plugin. -/
 theorem zedcCross_mcu_accepts_iff_beMcu_no_os (reg : DynlibRegistry) (t : FullTarget)
@@ -294,7 +375,7 @@ theorem zedcCross_mcu_accepts_iff_beMcu_no_os (reg : DynlibRegistry) (t : FullTa
   rw [zedcCross_accepts_iff_plugins_loaded]
   simp [bePluginClean, osPluginSatisfied, hbe, hos]
 
-/-- Theorem 10 (MCU invariance under OS plugin failures):
+/-- Theorem 12 (MCU invariance under OS plugin failures):
     Changing `loadOs` arbitrarily never affects `zedc-cross` on MCU targets. -/
 theorem zedcCross_mcu_ignores_os_registry (reg₁ reg₂ : DynlibRegistry) (t : FullTarget)
     (hMcu : isMcuTarget t = true) (hBeEq : reg₁.loadBe .beMcu = reg₂.loadBe .beMcu) :
@@ -303,7 +384,7 @@ theorem zedcCross_mcu_ignores_os_registry (reg₁ reg₂ : DynlibRegistry) (t : 
   unfold gateZedcCross
   simp [hbe, hos, hBeEq]
 
-/-- Theorem 11 (Fail-closed backend plugin error):
+/-- Theorem 13 (Fail-closed backend plugin error):
     If `targetBePlugin t` fails to load, `zedc-cross` rejects with `bePluginFailed`. -/
 theorem zedcCross_rejects_on_be_failure (reg : DynlibRegistry) (t : FullTarget)
     (hFail : reg.loadBe (targetBePlugin t) ≠ .loaded) :
@@ -314,7 +395,7 @@ theorem zedcCross_rejects_on_be_failure (reg : DynlibRegistry) (t : FullTarget)
   | loaded => exact False.elim (hFail hbe)
   | missing | badAbiVersion | badBlake3Digest => rfl
 
-/-- Theorem 12 (Fail-closed OS plugin error):
+/-- Theorem 14 (Fail-closed OS plugin error):
     If `targetBePlugin t` loads cleanly but required `os` fails, `zedc-cross` rejects
     with `osPluginFailed`. -/
 theorem zedcCross_rejects_on_os_failure (reg : DynlibRegistry) (t : FullTarget)
@@ -327,25 +408,6 @@ theorem zedcCross_rejects_on_os_failure (reg : DynlibRegistry) (t : FullTarget)
   | loaded => exact False.elim (hOsFail hload)
   | missing | badAbiVersion | badBlake3Digest => simp [hload]
 
-/-- Theorem 13 (Host independence of `zedc-cross`):
-    `zedc-cross` produces identical gate decisions regardless of the host profile. -/
-theorem zedcCross_host_independent (h₁ h₂ : HostProfile) (reg : DynlibRegistry)
-    (t : FullTarget) :
-    runTargetGate .zedcCross h₁ reg t = runTargetGate .zedcCross h₂ reg t := by
-  rfl
-
-/-- Theorem 14 (Master Two-Binary Target Gate Specification):
-    Characterizes acceptance across both `zedc` and `zedc-cross` in one theorem. -/
-theorem two_binary_target_gate_sound (bin : BinaryKind) (h : HostProfile)
-    (reg : DynlibRegistry) (t : FullTarget) :
-    (runTargetGate bin h reg t).isAccepted ↔
-      match bin with
-      | .zedc => targetHostProfile? t = some h
-      | .zedcCross => bePluginClean reg t ∧ osPluginSatisfied reg t := by
-  cases bin with
-  | zedc => exact zedc_accepts_iff_target_eq_host h t reg
-  | zedcCross => exact zedcCross_accepts_iff_plugins_loaded reg t
-
 /-! ## Section 5: Concrete Witnesses & Negative-Control Counterexamples -/
 
 /-- Registry where every plugin fails to load. -/
@@ -357,47 +419,42 @@ def mcuOnlyRegistry : DynlibRegistry :=
   { loadBe := fun | .beMcu => .loaded | _ => .missing
     loadOs := fun _ => .missing }
 
-/-- Positive witness: `zedc` on `x86_64Linux` accepts `x64LinuxElf` even with zero dynlibs. -/
-theorem witness_zedc_native_linux_accepts :
-    gateZedc .x86_64Linux .x64LinuxElf emptyRegistry =
-      .accepted (.staticHost .x86_64Linux .x64LinuxElf) := by
-  rfl
+/-- Positive witness: `zedc` on `x86_64Linux` emits `x64LinuxElf` with zero dynlibs
+    and rejects `--target` as an unrecognized CLI option (exit code 2). -/
+theorem witness_zedc_native_linux :
+    planHostOnlyZedc .x86_64Linux false emptyRegistry =
+      { host := .x86_64Linux, target := .x64LinuxElf, usedDynlib := false } ∧
+    parseCliFlag .zedc .flagTarget = .unrecognized 2 .flagTarget := by
+  exact ⟨rfl, rfl⟩
 
-/-- Positive witness: `zedc.wasm` accepts both `wasm32Wasi` and `wasm32Standalone`. -/
-theorem witness_zedc_wasm_accepts_both :
-    gateZedc .wasm32 .wasm32Wasi emptyRegistry =
-        .accepted (.staticHost .wasm32 .wasm32Wasi) ∧
-      gateZedc .wasm32 .wasm32Standalone emptyRegistry =
-        .accepted (.staticHost .wasm32 .wasm32Standalone) := by
+/-- Positive witness: `zedc.wasm` emits both `wasm32Wasi` (`wasi = true`) and
+    `wasm32Standalone` (`wasi = false`) unconditionally with zero dynlibs. -/
+theorem witness_zedc_wasm_both_modes :
+    planHostOnlyZedc .wasm32 true emptyRegistry =
+      { host := .wasm32, target := .wasm32Wasi, usedDynlib := false } ∧
+    planHostOnlyZedc .wasm32 false emptyRegistry =
+      { host := .wasm32, target := .wasm32Standalone, usedDynlib := false } := by
   exact ⟨rfl, rfl⟩
 
 /-- Positive witness: `zedc-cross` accepts MCU `mcuRv32imac` with `no-os` when all OS libs fail. -/
 theorem witness_zedcCross_mcu_no_os_accepts :
     gateZedcCross mcuOnlyRegistry .mcuRv32imac =
-      .accepted (.crossDynlib .mcuRv32imac .beMcu none) := by
+      .accepted { target := .mcuRv32imac, be := .beMcu, os := none } := by
   rfl
 
-/-- Negative-control 1: An unsound `zedc` that falls back to `reg.loadBe` violates
-    host-only confinement on `zedc.wasm` (accepting foreign `x64LinuxElf`). -/
-def unsoundLeakyZedc (h : HostProfile) (t : FullTarget) (reg : DynlibRegistry) : GateResult :=
-  if targetMatchesHost h t then
-    .accepted (.staticHost h t)
-  else
-    match reg.loadBe (targetBePlugin t) with
-    | .loaded => .accepted (.crossDynlib t (targetBePlugin t) (targetOsPlugin t))
-    | _ => .rejected (.hostOnlyCompiler h t)
+/-- Negative-control 1: An unsound `zedc` CLI that exposes `--target` leaks cross
+    flags into the host-only binary. -/
+def unsoundLeakyZedcFlags : List CliFlag := .flagTarget :: binaryCliFlags .zedc
 
-theorem neg_leaky_zedc_breaks_wasm_confinement :
-    ∃ (t : FullTarget) (reg : DynlibRegistry),
-      isWasm32Target t = false ∧ (unsoundLeakyZedc .wasm32 t reg).isAccepted := by
-  refine ⟨.x64LinuxElf, { loadBe := fun _ => .loaded, loadOs := fun _ => .missing }, rfl, ?_⟩
-  simp [unsoundLeakyZedc, targetMatchesHost, GateResult.isAccepted]
+theorem neg_leaky_zedc_cli_exposes_target_flag :
+    ∃ f, isCrossFlag f = true ∧ f ∈ unsoundLeakyZedcFlags := by
+  exact ⟨.flagTarget, rfl, by simp [unsoundLeakyZedcFlags]⟩
 
 /-- Negative-control 2: An unsound `zedc-cross` that ignores `loadOs` accepts `arm64LinuxElf`
     even when `libzed_os_linux` fails ABI verification. -/
-def unsoundSkipOsCross (reg : DynlibRegistry) (t : FullTarget) : GateResult :=
+def unsoundSkipOsCross (reg : DynlibRegistry) (t : FullTarget) : CrossGateResult :=
   match reg.loadBe (targetBePlugin t) with
-  | .loaded => .accepted (.crossDynlib t (targetBePlugin t) (targetOsPlugin t))
+  | .loaded => .accepted { target := t, be := targetBePlugin t, os := targetOsPlugin t }
   | st => .rejected (.bePluginFailed (targetBePlugin t) st)
 
 theorem neg_skip_os_cross_accepts_broken_os_plugin :
@@ -407,15 +464,15 @@ theorem neg_skip_os_cross_accepts_broken_os_plugin :
       (unsoundSkipOsCross reg t).isAccepted := by
   refine ⟨{ loadBe := fun _ => .loaded, loadOs := fun _ => .badAbiVersion },
     .arm64LinuxElf, .osLinux, rfl, rfl, ?_⟩
-  simp [unsoundSkipOsCross, GateResult.isAccepted]
+  simp [unsoundSkipOsCross, CrossGateResult.isAccepted]
 
 /-- Negative-control 3: An unsound `zedc-cross` that demands an OS plugin for every target
     wrongly rejects bare-metal `mcuCortexM0` even when `libzed_be_mcu` loads cleanly. -/
-def unsoundAlwaysRequireOsCross (reg : DynlibRegistry) (t : FullTarget) : GateResult :=
+def unsoundAlwaysRequireOsCross (reg : DynlibRegistry) (t : FullTarget) : CrossGateResult :=
   match reg.loadBe (targetBePlugin t), targetOsPlugin t with
   | .loaded, some os =>
       match reg.loadOs os with
-      | .loaded => .accepted (.crossDynlib t (targetBePlugin t) (some os))
+      | .loaded => .accepted { target := t, be := targetBePlugin t, os := some os }
       | st => .rejected (.osPluginFailed os st)
   | .loaded, none => .rejected (.osPluginFailed .osLinux .missing)
   | st, _ => .rejected (.bePluginFailed (targetBePlugin t) st)
@@ -427,15 +484,18 @@ theorem neg_require_os_breaks_mcu_no_os :
       ¬ (unsoundAlwaysRequireOsCross mcuOnlyRegistry t).isAccepted := by
   refine ⟨.mcuCortexM0, rfl, rfl, ?_⟩
   simp [unsoundAlwaysRequireOsCross, mcuOnlyRegistry, targetBePlugin, targetOsPlugin,
-    GateResult.isAccepted]
+    CrossGateResult.isAccepted]
 
 /-! ## Section 6: Zero-Trust Kernel Axiom Audit -/
 
-/-- info: 'ZedVerify.W101HostOnlyTargetGate.zedc_accepts_iff_target_eq_host' depends on axioms: [propext] -/
-#guard_msgs in #print axioms zedc_accepts_iff_target_eq_host
+/-- info: 'ZedVerify.W101HostOnlyTargetGate.zedc_rejects_cross_flags_exit2' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedc_rejects_cross_flags_exit2
 
-/-- info: 'ZedVerify.W101HostOnlyTargetGate.zedc_wasm_accepts_iff_wasm32' depends on axioms: [propext] -/
-#guard_msgs in #print axioms zedc_wasm_accepts_iff_wasm32
+/-- info: 'ZedVerify.W101HostOnlyTargetGate.hostOnlyZedc_always_matches_host' depends on axioms: [propext] -/
+#guard_msgs in #print axioms hostOnlyZedc_always_matches_host
+
+/-- info: 'ZedVerify.W101HostOnlyTargetGate.zedc_wasm_unconditional_wasm32' depends on axioms: [propext] -/
+#guard_msgs in #print axioms zedc_wasm_unconditional_wasm32
 
 /-- info: 'ZedVerify.W101HostOnlyTargetGate.zedcCross_accepts_iff_plugins_loaded' depends on axioms: [propext] -/
 #guard_msgs in #print axioms zedcCross_accepts_iff_plugins_loaded
@@ -443,11 +503,8 @@ theorem neg_require_os_breaks_mcu_no_os :
 /-- info: 'ZedVerify.W101HostOnlyTargetGate.zedcCross_mcu_accepts_iff_beMcu_no_os' depends on axioms: [propext] -/
 #guard_msgs in #print axioms zedcCross_mcu_accepts_iff_beMcu_no_os
 
-/-- info: 'ZedVerify.W101HostOnlyTargetGate.two_binary_target_gate_sound' depends on axioms: [propext] -/
-#guard_msgs in #print axioms two_binary_target_gate_sound
-
-/-- info: 'ZedVerify.W101HostOnlyTargetGate.neg_leaky_zedc_breaks_wasm_confinement' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_leaky_zedc_breaks_wasm_confinement
+/-- info: 'ZedVerify.W101HostOnlyTargetGate.neg_leaky_zedc_cli_exposes_target_flag' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_leaky_zedc_cli_exposes_target_flag
 
 /-- info: 'ZedVerify.W101HostOnlyTargetGate.neg_skip_os_cross_accepts_broken_os_plugin' depends on axioms: [propext] -/
 #guard_msgs in #print axioms neg_skip_os_cross_accepts_broken_os_plugin

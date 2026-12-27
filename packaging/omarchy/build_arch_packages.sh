@@ -2,9 +2,9 @@
 # Single source of truth for building Arch Linux / Omarchy `.pkg.tar.zst` packages
 # (`x86_64` and `aarch64`) and pacman repository databases (`zedpl.db.tar.gz`) (P14).
 #
-# Preserves the two-binary + multicall symlink layout (`zedc` host-only static +
-# `zedc-cross` cross-target compiler + relative symlinks `zedi -> zedc` and
-# `zedsh -> zedc`) plus runtime shims (`usr/lib/zed/rt_shim.o`,
+# Installs all four genuinely separate standalone binaries (`zedc` host-only
+# static compiler, `zedc-cross` cross-target compiler, `zedi` interpreter/JIT/REPL,
+# and `zedsh` shell) plus runtime shims (`usr/lib/zed/rt_shim.o`,
 # `usr/share/zed/rt_shim.c`) and orthogonal backend dynlibs (`usr/lib/zed/backends/libzed_*`).
 #
 # Usage:
@@ -147,21 +147,27 @@ build_pkg() {
   local src="${BUNDLE_DIR}/extracted/${arch}-linux"
   local pkgroot="${ZED_ARCH_TMPDIR}/pkgroot_${arch}"
 
-  [ -f "${src}/bin/zedc" ] || die "missing zedc binary for ${arch}: ${src}/bin/zedc"
+  local bin
+  for bin in zedc zedi zedsh; do
+    [ -f "${src}/bin/${bin}" ] && [ ! -L "${src}/bin/${bin}" ] && [ -s "${src}/bin/${bin}" ] \
+      || die "missing standalone ${bin} binary for ${arch}: ${src}/bin/${bin}"
+  done
   [ ! -e "${src}/bin/lib" ] || die "forbidden bin/lib directory present in ${src}/bin/lib"
 
   rm -rf "$pkgroot"
   mkdir -p "${pkgroot}/usr/bin" "${pkgroot}/usr/share/licenses/zedpl-bin"
   install -m755 "${src}/bin/zedc" "${pkgroot}/usr/bin/zedc"
   local has_cross=0
-  if [ -e "${src}/bin/zedc-cross" ]; then
+  if [ -e "${src}/bin/zedc-cross" ] || [ -L "${src}/bin/zedc-cross" ]; then
+    [ -f "${src}/bin/zedc-cross" ] && [ ! -L "${src}/bin/zedc-cross" ] && [ -s "${src}/bin/zedc-cross" ] \
+      || die "zedc-cross must be a non-empty standalone binary for ${arch}: ${src}/bin/zedc-cross"
     install -m755 "${src}/bin/zedc-cross" "${pkgroot}/usr/bin/zedc-cross"
     has_cross=1
   elif [ "$REQUIRE_CROSS" = "1" ]; then
     die "missing zedc-cross binary for ${arch}: ${src}/bin/zedc-cross"
   fi
-  ln -sf zedc "${pkgroot}/usr/bin/zedi"
-  ln -sf zedc "${pkgroot}/usr/bin/zedsh"
+  install -m755 "${src}/bin/zedi" "${pkgroot}/usr/bin/zedi"
+  install -m755 "${src}/bin/zedsh" "${pkgroot}/usr/bin/zedsh"
   if [ -s "${src}/lib/zed/rt_shim.o" ] || [ -s "${src}/share/zed/rt_shim.c" ] || [ "$REQUIRE_RT_SHIM" = "1" ]; then
     [ -s "${src}/lib/zed/rt_shim.o" ] || die "missing rt_shim.o for ${arch}: ${src}/lib/zed/rt_shim.o"
     [ -s "${src}/share/zed/rt_shim.c" ] || die "missing rt_shim.c for ${arch}: ${src}/share/zed/rt_shim.c"

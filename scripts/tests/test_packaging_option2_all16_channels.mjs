@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Comprehensive Option-2 v0.9.1 two-binary & non-bin/lib libdir verification suite
-// covering ALL 16 ZedPL packaging/installer channels, syntax/parser checks, branding,
-// all 4 binaries (zedc, zedc-cross, zedi, zedsh + zedc.wasm/zedc-cross.wasm),
-// all 12 orthogonal ZABI v1 backend/OS dynlibs, and fail-closed rejection of bin/lib.
+// Comprehensive Option-2 four-standalone-binary (`zedc`, `zedc-cross`, `zedi`, `zedsh`)
+// & non-bin/lib libdir verification suite covering ALL 16 ZedPL packaging/installer channels,
+// syntax/parser checks, branding, all 4 real standalone binaries (+ zedc.wasm/zedc-cross.wasm),
+// all 12 orthogonal ZABI v1 backend/OS dynlibs, zero `ln -sf zedc` symlinks, and zero bin/lib.
 
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -185,7 +185,8 @@ test("1. Syntax, parser, branding, and version-placeholder checks across ALL pac
   const allPkgFiles = walkFilesSync(pkgRoot);
   assert.ok(allPkgFiles.length >= 30, `expected >= 30 files under packaging/, got ${allPkgFiles.length}`);
 
-  // Branding: ZERO disallowed legacy branding anywhere under packaging/** (only @ZedLang handle allowed).
+  // Branding & architectural hygiene: ZERO disallowed legacy branding, ZERO E_HOST_ONLY_COMPILER,
+  // and ZERO `ln -sf? zedc` symlinks across non-test packaging manifests/scripts.
   const badBrandRe = new RegExp("zed" + "lang", "i");
   for (const full of allPkgFiles) {
     const rel = path.relative(REPO_ROOT, full);
@@ -195,6 +196,10 @@ test("1. Syntax, parser, branding, and version-placeholder checks across ALL pac
       if (badBrandRe.test(lines[i]) && !/@ZedLang/i.test(lines[i])) {
         assert.fail(`Disallowed legacy branding in ${rel}:${i + 1}: ${lines[i]}`);
       }
+    }
+    if (!rel.startsWith("packaging/tests/") && rel !== "packaging/render_channel_manifests.mjs") {
+      assert.ok(!txt.includes("E_HOST_ONLY_COMPILER"), `Disallowed E_HOST_ONLY_COMPILER in ${rel}`);
+      assert.ok(!/\bln\s+-sf?\s+zedc\b/.test(txt), `Disallowed zedc symlink in ${rel}`);
     }
   }
 
@@ -386,6 +391,10 @@ test("2. All 16 channels enforce 4 binaries, 12 canonical backends, exact idioma
     for (const rel of ["aur/PKGBUILD", "omarchy/PKGBUILD"]) {
       const txt = await fsp.readFile(path.join(rendered, rel), "utf8");
       assert.ok(!txt.includes('if [ -e "${srcdir}/${dir}/bin/zedc-cross" ]'), `Ch10 ${rel} must install zedc-cross unconditionally`);
+      assert.ok(!/\bln\s+-sf?\s+zedc\b/.test(txt), `Ch10 ${rel} must install 4 real standalone binaries (zero ln -sf zedc symlinks)`);
+      for (const b of FOUR_BINS) {
+        assert.ok(txt.includes(b), `Ch10 ${rel} missing standalone binary ${b}`);
+      }
       assert.ok(txt.includes('/usr/lib/zed/backends'), `Ch10 ${rel} missing /usr/lib/zed/backends`);
       for (const stem of CANONICAL_12_STEMS) {
         assert.ok(txt.includes(stem), `Ch10 ${rel} missing canonical backend ${stem}`);
@@ -395,8 +404,13 @@ test("2. All 16 channels enforce 4 binaries, 12 canonical backends, exact idioma
 
     // Ch 11: Fedora / RHEL / EPEL COPR RPM spec (packaging/copr/zedpl.spec.tmpl)
     const coprSpec = await fsp.readFile(path.join(rendered, "copr/zedpl.spec"), "utf8");
-    assert.ok(coprSpec.includes("ln -sf zedc %{buildroot}%{_bindir}/zedi"), "Ch11 COPR must symlink zedi -> zedc");
-    assert.ok(coprSpec.includes("ln -sf zedc %{buildroot}%{_bindir}/zedsh"), "Ch11 COPR must symlink zedsh -> zedc");
+    assert.ok(!/\bln\s+-sf?\s+zedc\b/.test(coprSpec), "Ch11 COPR must install 4 real standalone binaries (zero ln -sf zedc symlinks)");
+    for (const b of FOUR_BINS) {
+      assert.ok(
+        coprSpec.includes(`install -m 0755 "\${DIR}/bin/${b}" %{buildroot}%{_bindir}/${b}`),
+        `Ch11 COPR must install standalone ${b} binary`,
+      );
+    }
     for (const stem of CANONICAL_12_STEMS) {
       assert.ok(coprSpec.includes(stem), `Ch11 COPR spec missing canonical backend ${stem}`);
     }
@@ -445,6 +459,7 @@ test("2. All 16 channels enforce 4 binaries, 12 canonical backends, exact idioma
     for (const tok of ["$out/bin/zedc", "$out/bin/zedc-cross", "$out/lib/zed/backends", "zedc-cross = {"]) {
       assert.ok(flake.includes(tok), `Ch16 flake.nix missing ${tok}`);
     }
+    assert.ok(!/\bln\s+-sf?\s+zedc\b/.test(flake), "Ch16 flake.nix must install 4 real standalone binaries (zero ln -s zedc)");
     assert.ok(!flake.includes("$out/bin/lib"), "Ch16 flake.nix must never reference $out/bin/lib");
     const vscePkg = JSON.parse(readRepo("packaging/vscode-publish-tools/package.json"));
     assert.ok(vscePkg.devDependencies["@vscode/vsce"] && vscePkg.devDependencies.ovsx);
@@ -566,7 +581,8 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
       assert.match(miseMiss1.stderr, /libzed_os_wasi/);
     });
 
-    // 3d. AUR & Omarchy PKGBUILD package() fail closed when 1 of 12 backends or zedc-cross is missing!
+    // 3d. AUR & Omarchy PKGBUILD package() install 4 real standalone binaries and fail closed on
+    //     missing 1/12 backend, symlinked zedi, or missing zedc-cross!
     const rendered = await renderManifestsTo(tmpDir);
     for (const rel of ["aur/PKGBUILD", "omarchy/PKGBUILD"]) {
       const pkgbuildPath = path.join(rendered, rel);
@@ -578,6 +594,8 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
       await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
       await fsp.writeFile(path.join(top, "bin/zedc"), "ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedc-cross"), "CROSS", { mode: 0o755 });
+      await fsp.writeFile(path.join(top, "bin/zedi"), "ZEDI", { mode: 0o755 });
+      await fsp.writeFile(path.join(top, "bin/zedsh"), "ZEDSH", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), "OBJ");
       await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "C");
       await fsp.writeFile(path.join(top, "LICENSE"), "MIT\n");
@@ -592,8 +610,35 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
       ]);
       assert.notEqual(rMissBe.status, 0, `${rel} package() must fail closed when 1 of 12 backends is missing`);
 
-      // Add 12th backend but remove zedc-cross -> must also fail closed!
+      // Add 12th backend -> positive run installs 4 genuinely separate non-symlink binaries!
       await fsp.writeFile(path.join(top, `lib/zed/backends/${CANONICAL_12_STEMS[11]}.so`), "SO", { mode: 0o755 });
+      const pkgOk = `${pkgMiss}_ok`;
+      const rOk = await runCmd("bash", [
+        "-euo", "pipefail", "-c",
+        'source "$1"; CARCH=x86_64 srcdir="$2" pkgdir="$3" package',
+        "_", pkgbuildPath, srcMiss, pkgOk,
+      ]);
+      assert.equal(rOk.status, 0, `${rel} package() failed with 4 real standalone binaries: ${rOk.stderr}`);
+      for (const [b, body] of [["zedc", "ZEDC"], ["zedc-cross", "CROSS"], ["zedi", "ZEDI"], ["zedsh", "ZEDSH"]]) {
+        const dst = path.join(pkgOk, "usr/bin", b);
+        const st = await fsp.lstat(dst);
+        assert.ok(st.isFile() && !st.isSymbolicLink(), `${rel} must install ${b} as a real standalone file, not a symlink`);
+        assert.equal(await fsp.readFile(dst, "utf8"), body);
+      }
+
+      // Replace zedi with symlink -> must fail closed!
+      await fsp.rm(path.join(top, "bin/zedi"));
+      await fsp.symlink("zedc", path.join(top, "bin/zedi"));
+      const rSymZedi = await runCmd("bash", [
+        "-euo", "pipefail", "-c",
+        'source "$1"; CARCH=x86_64 srcdir="$2" pkgdir="$3" package',
+        "_", pkgbuildPath, srcMiss, `${pkgMiss}_symzedi`,
+      ]);
+      assert.notEqual(rSymZedi.status, 0, `${rel} package() must fail closed when zedi is a symlink`);
+
+      // Restore zedi and remove zedc-cross -> must also fail closed!
+      await fsp.rm(path.join(top, "bin/zedi"));
+      await fsp.writeFile(path.join(top, "bin/zedi"), "ZEDI", { mode: 0o755 });
       await fsp.rm(path.join(top, "bin/zedc-cross"));
       const rMissCross = await runCmd("bash", [
         "-euo", "pipefail", "-c",
@@ -603,10 +648,48 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
       assert.notEqual(rMissCross.status, 0, `${rel} package() must fail closed when zedc-cross is missing`);
     }
 
-    // 3e. build_arch_packages.sh fails closed on missing 1/12 backend AND on forbidden src/bin/lib!
+    // 3e. build_arch_packages.sh fails closed on missing 1/12 backend, symlinked zedi, AND forbidden src/bin/lib!
     const archBundle = path.join(tmpDir, "arch_neg_bundle");
     await fsp.cp(rendered, path.join(archBundle, "dist-channels"), { recursive: true });
     await populateNativeExtracted(path.join(archBundle, "extracted"));
+
+    // Positive check: built Arch .pkg.tar.zst contains 4 regular non-symlink binaries
+    const archOkOut = path.join(tmpDir, "arch_ok_out");
+    const rArchOk = await runCmd("bash", [
+      path.join(REPO_ROOT, "packaging/omarchy/build_arch_packages.sh"),
+      "--mode", "local", "--require-rt-shim", "--require-cross", "--require-backends",
+      "--tag", "v0.9.1", "--bundle-dir", archBundle, "--out-dir", archOkOut,
+      "--license", path.join(REPO_ROOT, "LICENSE"),
+    ]);
+    assert.equal(rArchOk.status, 0, `build_arch_packages.sh positive run failed: ${rArchOk.stderr}`);
+    for (const arch of ["x86_64", "aarch64"]) {
+      const pkgFile = path.join(archOkOut, arch, `zedpl-bin-0.9.1-1-${arch}.pkg.tar.zst`);
+      const listing = execFileSync("tar", ["--zstd", "-tvf", pkgFile], { encoding: "utf8" });
+      for (const b of FOUR_BINS) {
+        assert.match(
+          listing,
+          new RegExp(`^-rwxr-xr-x .*usr/bin/${b}$`, "m"),
+          `Arch ${arch} pkg must contain standalone executable usr/bin/${b}`,
+        );
+      }
+      assert.ok(!listing.includes("usr/bin/zedi ->"), `Arch ${arch} pkg must not symlink zedi`);
+      assert.ok(!listing.includes("usr/bin/zedsh ->"), `Arch ${arch} pkg must not symlink zedsh`);
+    }
+
+    // Replace zedi with symlink -> must fail closed!
+    const zediPath = path.join(archBundle, "extracted/x86_64-linux/bin/zedi");
+    const zediOrig = await fsp.readFile(zediPath);
+    await fsp.rm(zediPath);
+    await fsp.symlink("zedc", zediPath);
+    const rArchSym = await runCmd("bash", [
+      path.join(REPO_ROOT, "packaging/omarchy/build_arch_packages.sh"),
+      "--mode", "local", "--require-rt-shim", "--require-cross", "--require-backends",
+      "--tag", "v0.9.1", "--bundle-dir", archBundle, "--out-dir", path.join(tmpDir, "arch_sym_out"),
+      "--license", path.join(REPO_ROOT, "LICENSE"),
+    ]);
+    assert.notEqual(rArchSym.status, 0, "build_arch_packages.sh must fail closed when zedi is a symlink");
+    await fsp.rm(zediPath);
+    await fsp.writeFile(zediPath, zediOrig, { mode: 0o755 });
 
     // Remove 1 backend from x86_64-linux -> --require-backends must fail closed!
     await fsp.rm(path.join(archBundle, "extracted/x86_64-linux/lib/zed/backends/libzed_os_wasi.so"));
@@ -804,7 +887,7 @@ with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
   }
 });
 
-test("6. render_channel_manifests.mjs fails closed if any rendered manifest contains bin/lib", async () => {
+test("6. render_channel_manifests.mjs fails closed if any rendered manifest contains bin/lib or ln -sf zedc", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-opt2-render-"));
   try {
     // Copy repo packaging/ into sandbox, inject a forbidden bin/lib into homebrew template, verify fail-closed!
@@ -834,6 +917,19 @@ test("6. render_channel_manifests.mjs fails closed if any rendered manifest cont
     );
     assert.notEqual(rBad.status, 0, "render_channel_manifests.mjs must fail closed on bin/lib in rendered manifest");
     assert.match(rBad.stderr, /Forbidden bin\/lib/i);
+
+    // Restore homebrew and inject a forbidden `ln -sf zedc` symlink into AUR PKGBUILD -> must fail closed!
+    await fsp.writeFile(badTmpl, orig, "utf8");
+    const badAur = path.join(fakeRepo, "packaging/aur/PKGBUILD.tmpl");
+    const origAur = await fsp.readFile(badAur, "utf8");
+    await fsp.writeFile(badAur, origAur + '\n# ln -sf zedc "${pkgdir}/usr/bin/zedi"\n', "utf8");
+    const rBadSym = await runCmd(
+      "node",
+      ["packaging/render_channel_manifests.mjs", "v0.9.1", sumsPath, path.join(tmpDir, "out_sym")],
+      { cwd: fakeRepo },
+    );
+    assert.notEqual(rBadSym.status, 0, "render_channel_manifests.mjs must fail closed on ln -sf zedc in rendered manifest");
+    assert.match(rBadSym.stderr, /Forbidden zedc symlink/i);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
