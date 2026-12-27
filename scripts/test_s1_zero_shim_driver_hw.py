@@ -74,12 +74,16 @@ FORBIDDEN_ELF_TOKENS = (
 HOST_HARNESS_C = r"""
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
 extern int64_t z8_hw_ok_elf_bytes(void);
 extern int64_t z8_hw_neg73_elf_bytes(void);
+extern int64_t z8_link_ext_obj_bytes(int64_t obj_arr);
+extern int64_t s1_arr_empty(void);
+extern int64_t s1_arr_push_rc(int64_t arr, int64_t v, int64_t elem_rc);
 extern int64_t s1_arr_get_unchecked(int64_t a_ptr, int64_t idx);
 extern void s1_rc_drop(int64_t p);
 extern int64_t s1_rc_live_objects(void);
@@ -128,8 +132,34 @@ static int write_zed_byte_array(const char *path, int64_t arr, int64_t *out_len)
     return 0;
 }
 
+static int link_ext_obj_file(const char *in_obj, const char *out_elf) {
+    FILE *fp = fopen(in_obj, "rb");
+    if (!fp) {
+        perror("fopen in_obj");
+        return 20;
+    }
+    int64_t arr = s1_arr_empty();
+    int ch;
+    while ((ch = fgetc(fp)) != EOF) {
+        arr = s1_arr_push_rc(arr, (int64_t)(unsigned char)ch, 0);
+    }
+    fclose(fp);
+    int64_t elf = z8_link_ext_obj_bytes(arr);
+    int64_t len = (elf != 0) ? *(const int64_t *)(uintptr_t)elf : 0;
+    if (len <= 0) {
+        s1_rc_drop(elf);
+        return 42;
+    }
+    int64_t out_len = 0;
+    int rc = write_zed_byte_array(out_elf, elf, &out_len);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     s1_init_argv(argc, argv);
+    if (argc == 4 && strcmp(argv[1], "--link-ext") == 0) {
+        return link_ext_obj_file(argv[2], argv[3]);
+    }
     if (argc < 3) {
         fprintf(stderr, "usage: z8_host_harness <out_ok_elf> <out_neg73_elf>\n");
         return 2;
@@ -208,7 +238,7 @@ def compile_run_rtg_and_extract_elves(
     tmp_dir: Path,
     ok_elf: Path,
     neg73_elf: Path,
-) -> None:
+) -> Path:
     rtg_zed = (
         repo_root
         / "zed/selfhost/stage1_driver/zero_shim_driver/s1_zero_shim_driver_rtg_tests.zed"
@@ -270,6 +300,7 @@ def compile_run_rtg_and_extract_elves(
         f"& emitted static ELF64 binaries: ok={ok_elf.stat().st_size}B, "
         f"neg73={neg73_elf.stat().st_size}B"
     )
+    return harness_bin
 
 
 def audit_static_elf(proof_elf: Path, label: str) -> None:
@@ -383,6 +414,68 @@ def execute_live_hw(proof_elf: Path, expected_rc: int, label: str) -> None:
             )
 
 
+
+def verify_e408_external_c_objects(harness_bin: Path, cc_bin: str, tmp_dir: Path) -> None:
+    """E408 live hardware verification: .text.hot, .rela.rodata, 1-arg s1_stdout_write, .data+.bss, TLS reject."""
+    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
+    cases = [
+        (
+            "text_hot",
+            '__attribute__((section(".text.hot"), noinline)) int hot_fn(void) { return 5; }\n'
+            'long zed_main(void) { return hot_fn(); }\n',
+            5,
+            b"",
+        ),
+        (
+            "rodata_tbl",
+            'static int f99(void) { return 99; }\n'
+            'static int (*const tbl[1])(void) = { f99 };\n'
+            'long zed_main(void) { return tbl[0](); }\n',
+            99,
+            b"",
+        ),
+        (
+            "stdout_write_s1str",
+            'extern long s1_stdout_write(const void *s);\n'
+            'static const struct { long len; char bytes[3]; } msg = { 3, {104, 105, 10} };\n'
+            'long zed_main(void) { return s1_stdout_write(&msg); }\n',
+            0,
+            b"hi\n",
+        ),
+        (
+            "data_and_bss",
+            'int g_data = 40;\nint g_bss;\n'
+            'long zed_main(void) { g_bss = 2; return g_data + g_bss; }\n',
+            42,
+            b"",
+        ),
+    ]
+    for label, src, exp_rc, exp_out in cases:
+        c_p = tmp_dir / f"e408_{label}.c"
+        o_p = tmp_dir / f"e408_{label}.o"
+        elf_p = tmp_dir / f"e408_{label}.elf"
+        c_p.write_text(src, encoding="utf-8")
+        run_cmd([cc_bin, "-O1", "-fcf-protection=none", "-fno-asynchronous-unwind-tables", "-fno-pie", "-fno-stack-protector", "-c", str(c_p), "-o", str(o_p)])
+        run_cmd(["objcopy", f"--strip-symbol={c_p.name}", str(o_p)])
+        run_cmd([str(harness_bin), "--link-ext", str(o_p), str(elf_p)], env=strict_env)
+        os.chmod(elf_p, 0o755)
+        proc = subprocess.run([str(elf_p)], env={}, capture_output=True, timeout=10, check=False)
+        if proc.returncode != exp_rc or proc.stdout != exp_out:
+            raise RuntimeError(
+                f"E408 {label} mismatch: rc={proc.returncode} (want {exp_rc}) stdout={proc.stdout!r} (want {exp_out!r})"
+            )
+
+    tls_c = tmp_dir / "e408_tls.c"
+    tls_o = tmp_dir / "e408_tls.o"
+    tls_elf = tmp_dir / "e408_tls.elf"
+    tls_c.write_text("__thread int tls_v = 7;\nlong zed_main(void) { return tls_v; }\n", encoding="utf-8")
+    run_cmd([cc_bin, "-O1", "-fcf-protection=none", "-fno-asynchronous-unwind-tables", "-fno-pie", "-fno-stack-protector", "-c", str(tls_c), "-o", str(tls_o)])
+    run_cmd(["objcopy", f"--strip-symbol={tls_c.name}", str(tls_o)])
+    rej = subprocess.run([str(harness_bin), "--link-ext", str(tls_o), str(tls_elf)], env=strict_env, capture_output=True, text=True, check=False)
+    if rej.returncode != 42 or tls_elf.exists():
+        raise RuntimeError(f"E408 TLS fail-closed violation: rc={rej.returncode} exists={tls_elf.exists()}")
+    print("[3b/4] E408 external C-object hardware proof PASS (.text.hot=5, .rela.rodata=99, s1_stdout_write='hi\\n', .data+.bss=42, SHF_TLS rejected)")
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Stage Z8 Zero-C-Shim Driver live Linux x86-64 hardware proof."
@@ -422,7 +515,7 @@ def main() -> int:
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="z8_driver_hw_", dir="/tmp"))
     try:
-        compile_run_rtg_and_extract_elves(
+        harness_bin = compile_run_rtg_and_extract_elves(
             repo_root, compiler, args.cc, tmp_dir, ok_elf, neg73_elf
         )
         audit_static_elf(ok_elf, "ok_rc0")
@@ -438,6 +531,7 @@ def main() -> int:
             "[3/4] Live Linux x86-64 hardware execution PASS (env -i): "
             f"ok_elf rc=0, neg73_elf rc=73 | banner={EXPECTED_STDOUT.strip()}"
         )
+        verify_e408_external_c_objects(harness_bin, args.cc, tmp_dir)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         if not args.keep_proof:

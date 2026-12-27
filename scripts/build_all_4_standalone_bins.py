@@ -235,6 +235,8 @@ int main(int argc, char **argv) {
 
 SMOKE_CLI_DRIVER_1_C = r"""
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t s1_argv_get(void);
@@ -243,17 +245,39 @@ extern int64_t s1_stderr_write(int64_t s);
 extern void s1_rc_drop(int64_t p);
 extern int64_t SMOKE_DISPATCH_FN(int64_t argv);
 
+/* P59: only implemented metadata/help queries may return 0 in smoke-mode binaries. */
+static int p59_is_supported_smoke_query(int argc, char **argv) {
+    if (argc < 2) return 0;
+    const char *a = argv[1];
+    if (argc == 2 && (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0 || strcmp(a, "version") == 0
+        || strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0 || strcmp(a, "help") == 0
+        || strcmp(a, "targets") == 0 || strcmp(a, "--list-backends") == 0 || strcmp(a, "list-backends") == 0)) {
+        return 1;
+    }
+    if (argc == 3 && (strcmp(a, "targets") == 0 || strcmp(a, "list-backends") == 0)
+        && strcmp(argv[2], "--json") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     s1_init_argv(argc, argv);
     int64_t av = s1_argv_get();
     int64_t out = SMOKE_DISPATCH_FN(av);
     const int64_t *f = (const int64_t *)(uintptr_t)out;
     int64_t rc = f[0], so = f[1], se = f[2];
-    if (so && *(const int64_t *)(uintptr_t)so > 0) {
-        s1_stdout_write(so);
-    }
-    if (se && *(const int64_t *)(uintptr_t)se > 0) {
-        s1_stderr_write(se);
+    if (rc == 0 && !p59_is_supported_smoke_query(argc, argv)) {
+        fprintf(stderr, "error: %s smoke-mode binary cannot execute '%s' (not implemented; rebuild with --bin-mode full)\n",
+                argc > 0 ? argv[0] : "zed", argc > 1 ? argv[1] : "<stdin>");
+        rc = 2;
+    } else {
+        if (so && *(const int64_t *)(uintptr_t)so > 0) {
+            s1_stdout_write(so);
+        }
+        if (se && *(const int64_t *)(uintptr_t)se > 0) {
+            s1_stderr_write(se);
+        }
     }
     s1_rc_drop(out);
     if (SMOKE_DROP_AV) {
@@ -265,6 +289,8 @@ int main(int argc, char **argv) {
 
 SMOKE_CLI_DRIVER_3_C = r"""
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t s1_argv_get(void);
@@ -274,6 +300,14 @@ extern int64_t s1_stderr_write(int64_t s);
 extern void s1_rc_drop(int64_t p);
 extern int64_t SMOKE_DISPATCH_FN(int64_t argv, int64_t is_tty, int64_t stdin_txt);
 
+/* P59: only implemented metadata/help queries may return 0 in smoke-mode binaries. */
+static int p59_is_supported_smoke_query(int argc, char **argv) {
+    if (argc != 2) return 0;
+    const char *a = argv[1];
+    return strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0 || strcmp(a, "version") == 0
+        || strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0 || strcmp(a, "help") == 0;
+}
+
 int main(int argc, char **argv) {
     s1_init_argv(argc, argv);
     int64_t av = s1_argv_get();
@@ -281,11 +315,17 @@ int main(int argc, char **argv) {
     int64_t out = SMOKE_DISPATCH_FN(av, 0, empty);
     const int64_t *f = (const int64_t *)(uintptr_t)out;
     int64_t rc = f[0], so = f[1], se = f[2];
-    if (so && *(const int64_t *)(uintptr_t)so > 0) {
-        s1_stdout_write(so);
-    }
-    if (se && *(const int64_t *)(uintptr_t)se > 0) {
-        s1_stderr_write(se);
+    if (rc == 0 && !p59_is_supported_smoke_query(argc, argv)) {
+        fprintf(stderr, "error: %s smoke-mode binary cannot execute '%s' (not implemented; rebuild with --bin-mode full)\n",
+                argc > 0 ? argv[0] : "zed", argc > 1 ? argv[1] : "<stdin>");
+        rc = 2;
+    } else {
+        if (so && *(const int64_t *)(uintptr_t)so > 0) {
+            s1_stdout_write(so);
+        }
+        if (se && *(const int64_t *)(uintptr_t)se > 0) {
+            s1_stderr_write(se);
+        }
     }
     s1_rc_drop(out);
     if (SMOKE_DROP_AV) {
@@ -1184,6 +1224,21 @@ def verify_live_smoke_cli(bin_dir: Path) -> dict[str, Any]:
     if t_zedsh.returncode != 2 or LEGACY_HOST_ERR_TOKEN in t_zedsh.stderr:
         raise RuntimeError(f"zedsh failed --target rejection (rc={t_zedsh.returncode}): {t_zedsh.stderr}")
     checks.append({"binary": "zedsh", "version_ok": True, "help_isolated": True, "target_reject_rc": 2})
+
+    # P59: smoke binaries must fail closed (rc != 0) for unimplemented commands instead of returning 0.
+    for bname, args in (
+        ("zedc", ["build", "good.zed", "-o", "good.out"]),
+        ("zedc", ["run", "ret5.zed"]),
+        ("zedc", ["check", "missing.zed"]),
+        ("zedi", []),
+        ("zedsh", []),
+        ("zedsh", ["-c", "echo hi; false"]),
+    ):
+        bp = bin_dir / bname
+        r = run_cmd([str(bp), *args], env=env_strict, check=False)
+        if r.returncode == 0:
+            raise RuntimeError(f"P59 regression: smoke binary {bname} {args} returned rc=0")
+        checks.append({"binary": bname, "args": args, "rc": r.returncode, "p59_fail_closed": True})
 
     return {"ok": True, "cli_smoke_checks": checks}
 
