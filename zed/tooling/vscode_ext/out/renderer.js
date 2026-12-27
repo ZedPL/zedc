@@ -136,9 +136,11 @@ function activate() {
   };
 }
 
-module.exports = {
-  STRATUM_PALETTE,
-  activate,
-  formatSketchbookPayload,
-  renderDagMarginSvg,
-};
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    STRATUM_PALETTE,
+    activate,
+    formatSketchbookPayload,
+    renderDagMarginSvg,
+  };
+}

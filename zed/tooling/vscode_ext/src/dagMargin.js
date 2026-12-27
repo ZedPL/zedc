@@ -73,6 +73,9 @@ function promoteWatchProbeToTest(source, probeLine, observedValue) {
   if (probeLine < 0 || probeLine >= lines.length) {
     return { ok: false, targetFn: null, rowText: "", updatedSource: source };
   }
+  if (observedValue === null || observedValue === undefined || String(observedValue).trim() === "") {
+    return { ok: false, targetFn: null, rowText: "", updatedSource: source };
+  }
   const expr = extractWatchProbeExpr(lines[probeLine]);
   if (expr === null) {
     return { ok: false, targetFn: null, rowText: "", updatedSource: source };
@@ -103,7 +106,7 @@ function promoteWatchProbeToTest(source, probeLine, observedValue) {
       }
     }
   }
-  outLines[probeLine] = `// promoted test row: test { ${rowText} }`;
+  outLines[probeLine] = `test {\n    ${rowText},\n}`;
   return { ok: true, targetFn, rowText, updatedSource: outLines.join("\n") };
 }
 

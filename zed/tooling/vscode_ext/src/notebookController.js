@@ -249,10 +249,26 @@ class SketchbookNotebookController {
    */
   async executeCells(cells, notebook) {
     const cellList = Array.isArray(cells) ? cells : [];
-    const graphCells = cellList.map((cell, idx) => ({
-      id: idx,
-      deps: cell.metadata && Array.isArray(cell.metadata.deps) ? cell.metadata.deps : [],
-    }));
+    const idToLocal = new Map();
+    for (let idx = 0; idx < cellList.length; idx += 1) {
+      const cell = cellList[idx];
+      const cid = cell && cell.metadata && Number.isInteger(cell.metadata.cellId)
+        ? cell.metadata.cellId
+        : idx;
+      idToLocal.set(cid, idx);
+    }
+    const graphCells = cellList.map((cell, idx) => {
+      const rawDeps = cell && cell.metadata && Array.isArray(cell.metadata.deps)
+        ? cell.metadata.deps
+        : [];
+      const localDeps = [];
+      for (const d of rawDeps) {
+        if (idToLocal.has(d)) {
+          localDeps.push(idToLocal.get(d));
+        }
+      }
+      return { id: idx, deps: localDeps };
+    });
     const topo = topoSortCells(graphCells);
     if (!topo.ok) {
       return { ok: false, err: topo.err, results: [] };

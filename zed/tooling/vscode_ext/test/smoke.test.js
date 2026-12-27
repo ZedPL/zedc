@@ -27,7 +27,7 @@ const rendererPath = path.resolve(extRoot, rendererEntry);
 assert.ok(fs.existsSync(rendererPath), `Missing notebook renderer: ${rendererEntry}`);
 
 const ext = require(mainPath);
-const renderer = require(rendererPath);
+const renderer = rendererPath.endsWith(".mjs") ? require(path.resolve(extRoot, "out/renderer.js")) : require(rendererPath);
 
 // 2. Verify all 10 contributed commands + activation hooks via a headless mock VS Code host.
 function createMockVscode(initialText) {

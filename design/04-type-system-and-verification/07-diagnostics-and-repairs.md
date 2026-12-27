@@ -151,7 +151,7 @@ Every type printed in a diagnostic, hover, obligation report, or hole **must par
 
 ## 6. Categorized Normative Diagnostic Catalog
 
-The tables below consolidate the normative rejection and warning families across Zed's compiler subsystems, specifying required witnesses and closed repair menus. For the live, machine-checked offline catalog of all **`400`** permanent `E_*`/`W_*`/`R_*` diagnostic rule-contract entries (`zed/selfhost/diag/diag_catalog*.zed`), query `zedc explain <CODE>` (or `zedc explain --json <CODE>`).
+The tables below consolidate the normative rejection and warning families across Zed's compiler subsystems, specifying required witnesses and closed repair menus. For the live, machine-checked offline catalog of all **`423`** permanent `E_*`/`W_*`/`R_*` diagnostic rule-contract entries (`zed/selfhost/diag/diag_catalog*.zed`), query `zedc explain <CODE>` (or `zedc explain --json <CODE>`).
 
 ### 6.1 Types, Domains, Literals, Casts, and Operators
 

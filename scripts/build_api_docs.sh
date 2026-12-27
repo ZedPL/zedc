@@ -1000,11 +1000,23 @@ if errors:
     print(f"error: {len(errors)} validation failure(s) in {out_dir}", file=sys.stderr)
     sys.exit(1)
 
+if unresolved_refs:
+    sample_names = []
+    for _, _, u_sym in unresolved_refs:
+        if u_sym not in sample_names:
+            sample_names.append(u_sym)
+        if len(sample_names) >= 5:
+            break
+    unresolved_note = f", {len(unresolved_refs)} unresolved ref(s) ({', '.join(sample_names)})"
+else:
+    unresolved_note = ", 0 unresolved refs"
+
 print(
     f"==> Link validation PASS: {len(html_files)} HTML pages "
     f"({len(expected_pages) if expected_pages else max(0, len(html_files) - 1)} modules + index.html), "
     f"{total_hrefs} internal/external refs verified, "
-    f"{total_sym_links} [symbol] links, {total_param_links} [param] links, 0 broken links."
+    f"{total_sym_links} [symbol] links, {total_param_links} [param] links, 0 broken links"
+    f"{unresolved_note}."
 )
 PY
 

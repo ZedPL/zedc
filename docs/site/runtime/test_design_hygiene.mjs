@@ -1,4 +1,4 @@
-// Standalone design-document hygiene suite separated from JS/widget runtime regressions (Codex D3).
+// Standalone design-document hygiene suite separated from JS/widget runtime regressions (Codex D3, D173).
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -51,27 +51,37 @@ assert.equal(
   `diag catalog shard count (${catalogCount}) disagrees with diag_catalog.zed header (${declaredCatalogCount})`,
 );
 
-function findStaleDeclaredDiagCounts(txt, expectedCount) {
+function scanDeclaredDiagCounts(txt, expectedCount) {
+  // D173: Strip backticks and asterisks before matching so **`400`** / **`400`-code** are matched.
+  const clean = txt.replace(/[`*]/g, '');
+  const declaredRe =
+    /\b(\d{3,4})(?:-code)?\s+(?:(?:offline|permanent|E_\/W_\/R_)\s+)*(?:diagnostic|rule|cataloged|catalog)\b/gi;
+  let totalMatches = 0;
   const stale = [];
-  const declaredRe = /\b(\d{3,4})\s+(?:offline\s+)?(?:diagnostic|rule|cataloged)\b/gi;
-  for (const m of txt.matchAll(declaredRe)) {
+  for (const m of clean.matchAll(declaredRe)) {
+    totalMatches += 1;
     const declared = Number(m[1]);
     if (declared !== expectedCount) {
       stale.push({ declared, phrase: m[0] });
     }
   }
-  return stale;
+  return { totalMatches, stale };
 }
 
-// Self-check D3 dynamic comparator (not a hardcoded 386/387/393 denylist).
-assert.equal(findStaleDeclaredDiagCounts(`Live catalog has ${catalogCount} diagnostic rules.`, catalogCount).length, 0);
-assert.equal(findStaleDeclaredDiagCounts('Catalog has 393 offline diagnostic rules.', catalogCount).length, 1);
-assert.equal(findStaleDeclaredDiagCounts('Catalog has 399 diagnostic rules and 405 cataloged items.', catalogCount).length, 2);
+// Self-check D3 + D173 dynamic comparator (not a hardcoded denylist).
+assert.equal(
+  scanDeclaredDiagCounts(`Live catalog has **\`${catalogCount}\`-code** permanent diagnostic rules.`, catalogCount).stale
+    .length,
+  0,
+);
+assert.equal(scanDeclaredDiagCounts('Catalog has **`400`** cataloged diagnostic codes.', catalogCount).stale.length, 1);
+assert.equal(scanDeclaredDiagCounts('Catalog has [400-code catalog] and 393 offline diagnostic rules.', catalogCount).stale.length, 2);
 
 const mdFiles = await walkMd(designRoot);
 assert.ok(mdFiles.length >= 44, `expected >= 44 design markdown files, got ${mdFiles.length}`);
 
 const failures = [];
+let totalDiagMentions = 0;
 for (const f of mdFiles) {
   const rel = path.relative(repoRoot, f).split(path.sep).join('/');
   const txt = await fs.readFile(f, 'utf8');
@@ -79,12 +89,16 @@ for (const f of mdFiles) {
   if (rel !== 'design/ZED_AUTHORING_PROMPT.md' && loc > 500) {
     failures.push(`${rel} exceeds 500 LOC (${loc})`);
   }
-  for (const hit of findStaleDeclaredDiagCounts(txt, catalogCount)) {
+  const scan = scanDeclaredDiagCounts(txt, catalogCount);
+  totalDiagMentions += scan.totalMatches;
+  for (const hit of scan.stale) {
     failures.push(
       `${rel} declares stale diagnostic count "${hit.phrase}" (${hit.declared} != live catalog ${catalogCount})`,
     );
   }
 }
 
+// D173: Require at least one match across design/ so the check can never vacuously pass.
+assert.ok(totalDiagMentions > 0, 'D173: expected >= 1 diagnostic rule count mention in design/');
 assert.equal(failures.length, 0, `Design hygiene failures:\n${failures.join('\n')}`);
-console.log(`DESIGN_HYGIENE_OK (files=${mdFiles.length}, diag_rules=${catalogCount})`);
+console.log(`DESIGN_HYGIENE_OK (files=${mdFiles.length}, diag_rules=${catalogCount}, mentions=${totalDiagMentions})`);

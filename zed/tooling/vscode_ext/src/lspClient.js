@@ -252,15 +252,53 @@ function parseFrames(buffer) {
 
 function parseJsonLines(text) {
   const messages = [];
-  let start = 0;
-  while (start < text.length) {
-    const nl = text.indexOf("\n", start);
-    if (nl === -1) { break; }
-    const line = text.slice(start, nl).trim();
-    start = nl + 1;
-    if (line.length > 0) { messages.push(validateRpcMessage(JSON.parse(line))); }
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && /\s/.test(text[i])) { i += 1; }
+    if (i >= n) { return { messages, remainder: "" }; }
+    const start = i;
+    const nl = text.indexOf("\n", i);
+    if (text[i] !== "{") {
+      if (nl === -1) { return { messages, remainder: text.slice(start) }; }
+      const bad = text.slice(start, nl).trim();
+      messages.push(validateRpcMessage(JSON.parse(bad)));
+      i = nl + 1;
+      continue;
+    }
+    const limit = nl === -1 ? n : nl;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let j = i; j < limit; j += 1) {
+      const ch = text[j];
+      if (inStr) {
+        if (esc) { esc = false; }
+        else if (ch === "\\") { esc = true; }
+        else if (ch === '"') { inStr = false; }
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) { end = j + 1; break; }
+      }
+    }
+    if (end === -1) {
+      if (nl !== -1) {
+        // Complete newline-terminated line with malformed/unclosed JSON: fail fast.
+        messages.push(validateRpcMessage(JSON.parse(text.slice(start, nl).trim())));
+        i = nl + 1;
+        continue;
+      }
+      return { messages, remainder: text.slice(start) };
+    }
+    messages.push(validateRpcMessage(JSON.parse(text.slice(start, end))));
+    i = end;
   }
-  return { messages, remainder: text.slice(start) };
+  return { messages, remainder: "" };
 }
 
 class ZedLspClient {

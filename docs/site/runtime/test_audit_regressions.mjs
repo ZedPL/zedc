@@ -1223,13 +1223,10 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(!/remains active on `main`/i.test(bootMd), 'M1: BOOTSTRAP.md must not claim stage0 remains active on main');
   assert.ok(!/658-line/i.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 658-line rt_shim.c count');
   assert.ok(!/13,932/.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 13,932-line rt_shim.c count');
-  const kMatch = bootMd.match(/~(\d+(?:\.\d+)?)K[- ]line/i);
-  assert.ok(kMatch, 'M2: BOOTSTRAP.md must state approximate rt_shim.c line count (~NN.NK-line)');
-  const documentedLines = Math.round(Number(kMatch[1]) * 1000);
-  const relErr = Math.abs(documentedLines - rtShimLines) / rtShimLines;
+  // W20: Do not hardcode a brittle approximate line count (~NN.NK-line / ~NN.NK lines) for rt_shim.c.
   assert.ok(
-    relErr <= 0.1,
-    `M2: BOOTSTRAP.md rt_shim.c line count (~${kMatch[1]}K) drifted >10% from actual (${rtShimLines.toLocaleString('en-US')})`,
+    !/~\d+(?:\.\d+)?K[- ]lines?/i.test(bootMd),
+    `W20: BOOTSTRAP.md must not hardcode a brittle ~NN.NK line count for rt_shim.c (actual: ${rtShimLines})`,
   );
   const ttyLines = (await fs.readFile(path.join(repoRoot, 'zed/selfhost/zedc_full/mcp_tty_bridge.c'), 'utf8'))
     .trimEnd()

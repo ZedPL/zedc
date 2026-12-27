@@ -1499,8 +1499,7 @@ stage_wasi_bundle() {
   if [ -n "$cross_wasm" ] && [ -s "$cross_wasm" ]; then
     cp "$cross_wasm" "$wasi_bundle_dir/bin/zedc-cross.wasm"
   else
-    echo "==> wasi_cross_main.zed not yet present; staging transition bin/zedc-cross.wasm from bin/zedc.wasm..." >&2
-    cp "$zedc_wasm" "$wasi_bundle_dir/bin/zedc-cross.wasm"
+    die "missing zedc-cross.wasm artifact (${cross_wasm:-unset}); refusing to alias zedc.wasm as zedc-cross.wasm"
   fi
   chmod 0644 "$wasi_bundle_dir/bin/zedc-cross.wasm"
 
@@ -1799,8 +1798,7 @@ cmd_build_native() {
     link_cross_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
     final_cross_bin="$build_dir/s2_zedc_cross${ext}"
   else
-    echo "==> cross_main.zed not yet present; staging transition bin/zedc-cross${ext} from bin/zedc${ext}..." >&2
-    final_cross_bin="$final_bin"
+    die "missing cross_main.zed entry file (${staged_cross_main}); refusing to alias zedc${ext} as zedc-cross${ext}"
   fi
 
   local final_zedi_bin=""
@@ -1810,8 +1808,7 @@ cmd_build_native() {
     link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
     final_zedi_bin="$build_dir/s2_zedi${ext}"
   else
-    echo "==> zedi_main.zed not yet present; staging transition bin/zedi${ext} from bin/zedc${ext}..." >&2
-    final_zedi_bin="$final_bin"
+    die "missing zedi_main.zed entry file (${staged_zedi_main}); refusing to alias zedc${ext} as zedi${ext}"
   fi
 
   local final_zedsh_bin=""
@@ -1821,8 +1818,7 @@ cmd_build_native() {
     link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
     final_zedsh_bin="$build_dir/s2_zedsh${ext}"
   else
-    echo "==> zedsh_main.zed not yet present; staging transition bin/zedsh${ext} from bin/zedc${ext}..." >&2
-    final_zedsh_bin="$final_bin"
+    die "missing zedsh_main.zed entry file (${staged_zedsh_main}); refusing to alias zedc${ext} as zedsh${ext}"
   fi
 
   if [ "$target_id" = "$(detect_host_target_id)" ] \

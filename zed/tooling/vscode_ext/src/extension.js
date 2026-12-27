@@ -257,8 +257,10 @@ async function promoteWatchProbeCommand(vs, editor, dagMargin) {
   const uri = doc.uri.toString();
   const cachedMap = dagMargin.probesByUri.get(uri);
   const cached = cachedMap ? cachedMap.get(lineIdx) : null;
-  const observed = cached ? cached.result : "0";
-  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, observed);
+  if (!cached || cached.result === null || cached.result === undefined || String(cached.result).trim() === "") {
+    return { ok: false, targetFn: null, rowText: "", updatedSource: doc.getText() };
+  }
+  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, cached.result);
   if (promoted.ok && typeof editor.edit === "function" && vs.Range && vs.Position) {
     const fullEnd = new vs.Position(Math.max(0, doc.lineCount), 0);
     await editor.edit((eb) => {
