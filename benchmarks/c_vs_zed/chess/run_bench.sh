@@ -4,7 +4,13 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$DIR/../../.." && pwd)"
-STAGE2="${STAGE2:-/tmp/s2/stage2_full}"
+if [ -z "${STAGE2:-}" ]; then
+    if [ -x /tmp/stage2_latest ]; then
+        STAGE2="/tmp/stage2_latest"
+    else
+        STAGE2="/tmp/s2/stage2_full"
+    fi
+fi
 RT_SHIM_O="${RT_SHIM_O:-/tmp/s2/rt_shim.o}"
 OUT_DIR="${OUT_DIR:-/tmp/bench_chess_run}"
 RUNS="${RUNS:-3}"

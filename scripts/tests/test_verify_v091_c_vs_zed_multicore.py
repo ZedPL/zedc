@@ -185,6 +185,7 @@ int main(void) {
                     str(bench_root),
                     "--cores",
                     "1,2,4,8",
+                    "--sweep-all-cores",
                     "--runs",
                     "2",
                     "--json-out",
@@ -225,8 +226,11 @@ int main(void) {
                     r"^c_vs_zed/algorithms/astar_jps$",
                     "--cores",
                     "1,2,4,8",
+                    "--sweep-all-cores",
                     "--runs",
                     "2",
+                    "--timeout",
+                    "15",
                     "--json-out",
                     str(json_out),
                     "--md-out",
@@ -240,6 +244,7 @@ int main(void) {
             self.assertEqual(payload["failed"], 0)
             b = payload["benchmarks"][0]
             self.assertTrue(b["bit_identical"])
+            self.assertEqual(set(b["sha256"]["zed"].keys()), {"1", "2", "4", "8"})
             self.assertEqual(len(set(b["sha256"]["zed"].values())), 1)
             self.assertEqual(b["sha256"]["c"], b["sha256"]["zed"])
 
@@ -267,6 +272,7 @@ int main(void) {
                     str(bench_root),
                     "--cores",
                     "1,2,4,8",
+                    "--sweep-all-cores",
                     "--runs",
                     "1",
                     "--json-out",
@@ -312,6 +318,7 @@ int main(void) {
                     str(bench_root),
                     "--cores",
                     "1,2,4,8",
+                    "--sweep-all-cores",
                     "--runs",
                     "1",
                     "--json-out",
@@ -383,6 +390,7 @@ int main(void) {
                     str(bench_root),
                     "--cores",
                     "1,2,4,8",
+                    "--sweep-all-cores",
                     "--runs",
                     "1",
                     "--json-out",
@@ -394,6 +402,75 @@ int main(void) {
             self.assertEqual(payload["failed"], 1)
             reasons = payload["benchmarks"][0]["failure_reasons"]
             self.assertTrue(any("rc=86" in r and "Perceus RC leak" in r for r in reasons))
+
+    def test_discovery_real_parallel_benchmarks(self) -> None:
+        bench_dir = REPO_ROOT / "benchmarks"
+        pairs = harness.discover_benchmarks([bench_dir])
+        par_names = {p.name for p in pairs if p.declared_mode == "parallel"}
+        for expected in (
+            "c_vs_zed/channel_ring/channel_ring",
+            "c_vs_zed/fork_join/fork_join",
+            "c_vs_zed/parallel_reduce/parallel_reduce",
+            "c_vs_zed/pipeline/pipeline",
+            "c_vs_zed/worksteal/worksteal",
+        ):
+            self.assertIn(expected, par_names)
+
+    def test_compile_timeout_and_disjoint_cpu_pinning(self) -> None:
+        self.assertEqual(harness.resolve_compile_timeout(15.0, None), 120.0)
+        self.assertEqual(harness.resolve_compile_timeout(240.0, None), 240.0)
+        self.assertEqual(harness.resolve_compile_timeout(15.0, 45.0), 45.0)
+        self.assertEqual(harness.main(["--timeout", "0"]), 2)
+        self.assertEqual(harness.main(["--compile-timeout", "0"]), 2)
+
+        cpus = [0, 1, 2, 3, 4, 5, 6, 7]
+        self.assertEqual(
+            harness.build_pinned_cmd(["./a"], 1, "taskset", cpus, cpu_offset=0),
+            ["taskset", "-c", "0", "./a"],
+        )
+        self.assertEqual(
+            harness.build_pinned_cmd(["./a"], 1, "taskset", cpus, cpu_offset=3),
+            ["taskset", "-c", "3", "./a"],
+        )
+        self.assertEqual(
+            harness.build_pinned_cmd(["./a"], 2, "taskset", cpus, cpu_offset=4),
+            ["taskset", "-c", "4-5", "./a"],
+        )
+
+    def test_real_parallel_pair_1_2_4_8_cores_end_to_end(self) -> None:
+        real_compiler = _find_working_real_compiler()
+        if real_compiler is None:
+            self.skipTest("No runnable real stage2/zedc compiler found in environment")
+        with tempfile.TemporaryDirectory(prefix="zed_real_par_") as tmp:
+            t = Path(tmp)
+            json_out = t / "real_par.json"
+            rc = harness.main(
+                [
+                    "--compiler",
+                    str(real_compiler),
+                    "--filter",
+                    r"^c_vs_zed/parallel_reduce/parallel_reduce$",
+                    "--cores",
+                    "1,2,4,8",
+                    "--runs",
+                    "1",
+                    "--timeout",
+                    "15",
+                    "--require-multicore",
+                    "--json-out",
+                    str(json_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            payload = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["passed"], 1)
+            self.assertEqual(payload["truly_parallel"], 1)
+            b = payload["benchmarks"][0]
+            self.assertTrue(b["bit_identical"])
+            self.assertTrue(b["truly_parallel"])
+            self.assertEqual(set(b["sha256"]["zed"].keys()), {"1", "2", "4", "8"})
+            self.assertEqual(len(set(b["sha256"]["zed"].values())), 1)
+            self.assertEqual(b["sha256"]["c"], b["sha256"]["zed"])
 
 
 if __name__ == "__main__":

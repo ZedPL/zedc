@@ -5,7 +5,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-STAGE2="${1:-/tmp/s2/stage2_full}"
+if [ -n "${1:-}" ]; then
+    STAGE2="$1"
+elif [ -x /tmp/stage2_latest ]; then
+    STAGE2="/tmp/stage2_latest"
+else
+    STAGE2="/tmp/s2/stage2_full"
+fi
 BUILD_DIR="${BENCH_BUILD_DIR:-/tmp/s2_nn_train}"
 TOL="1e-10"
 

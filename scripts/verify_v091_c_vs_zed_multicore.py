@@ -44,6 +44,7 @@ import json
 import math
 import os
 import platform
+import queue
 import re
 import shlex
 import shutil
@@ -68,6 +69,7 @@ HELPER_ZED_NAMES = frozenset(
 )
 HELPER_ZED_PREFIXES = ("plot_", "neg_")
 DEFAULT_MAX_RATIO = 5.0
+DEFAULT_COMPILE_TIMEOUT = 120.0
 USER_OVER_WALL_MIN_RATIO = 1.15
 USER_OVER_WALL_MIN_EXCESS_MS = 10.0
 EXIT_CODE_ONLY_MIN_USER_MS = 5.0
@@ -908,12 +910,27 @@ def get_available_cpus() -> List[int]:
     return primary + siblings
 
 
+def resolve_compile_timeout(timeout: float, compile_timeout: Optional[float] = None) -> float:
+    """Resolve compilation timeout so short per-binary execution `--timeout` never truncates rt_shim/emit-obj."""
+    if compile_timeout is not None:
+        return compile_timeout
+    return max(timeout, DEFAULT_COMPILE_TIMEOUT)
+
+
 def build_pinned_cmd(
-    cmd: Sequence[str], cores: int, taskset_bin: Optional[str], avail_cpus: Sequence[int]
+    cmd: Sequence[str],
+    cores: int,
+    taskset_bin: Optional[str],
+    avail_cpus: Sequence[int],
+    *,
+    cpu_offset: int = 0,
 ) -> List[str]:
     if not taskset_bin or not avail_cpus:
         return list(cmd)
-    chosen = list(avail_cpus[: min(cores, len(avail_cpus))])
+    n_avail = len(avail_cpus)
+    count = min(cores, n_avail)
+    start = (cpu_offset % n_avail) if (cpu_offset and n_avail > 0) else 0
+    chosen = [avail_cpus[(start + i) % n_avail] for i in range(count)]
     if len(chosen) >= 2 and chosen == list(range(chosen[0], chosen[-1] + 1)):
         mask = f"{chosen[0]}-{chosen[-1]}"
     else:
@@ -1307,7 +1324,7 @@ class ZedToolchain:
                 str(z_obj),
             ]
         else:
-            emit_cmd = [str(self.compiler), "emit-obj", str(pair.zed_src), str(z_obj)]
+            emit_cmd = [str(self.compiler), "emit-obj", *pair.extra_zed_flags, str(pair.zed_src), str(z_obj)]
 
         rc, out, err, emit_ms = run_subprocess(emit_cmd, cwd=compile_cwd, timeout=self.timeout)
         if rc != 0 or not z_obj.is_file() or z_obj.stat().st_size == 0:
@@ -1411,8 +1428,9 @@ def run_binary_for_cores(
     is_zed: bool = False,
     exit_code_only: bool = False,
     clean_timing: bool = False,
+    cpu_offset: int = 0,
 ) -> CoreRunMetrics:
-    cmd = build_pinned_cmd([str(binary), *run_args], cores, taskset_bin, avail_cpus)
+    cmd = build_pinned_cmd([str(binary), *run_args], cores, taskset_bin, avail_cpus, cpu_offset=cpu_offset)
 
     times_ms: List[float] = []
     users_ms: List[float] = []
@@ -1643,6 +1661,8 @@ def evaluate_benchmark(
     avail_cpus: Sequence[int],
     timeout: float,
     *,
+    compile_timeout: Optional[float] = None,
+    worker_slot: int = 0,
     max_ratio_default: float = DEFAULT_MAX_RATIO,
     require_multicore: bool = False,
     sweep_all_cores: bool = False,
@@ -1691,8 +1711,11 @@ def evaluate_benchmark(
     ratios_min: Dict[int, Optional[float]] = {k: None for k in cores_list}
     speedups_vs_c: Dict[int, Optional[float]] = {k: None for k in cores_list}
 
+    effective_compile_timeout = resolve_compile_timeout(timeout, compile_timeout)
     if not pair.conf_errors:
-        c_ok, c_comp_ms, c_uses_omp, c_err = compile_c_reference(cc_bin, pair, c_bin, timeout=timeout)
+        c_ok, c_comp_ms, c_uses_omp, c_err = compile_c_reference(
+            cc_bin, pair, c_bin, timeout=effective_compile_timeout
+        )
         if not c_ok:
             failures.append(c_err)
 
@@ -1745,6 +1768,7 @@ def evaluate_benchmark(
 
     if c_ok and z_ok and not pair.conf_errors:
         for k in cores_to_run:
+            slot_cpu_offset = worker_slot * k if worker_slot > 0 else 0
             c_m = run_binary_for_cores(
                 c_bin,
                 pair.run_args,
@@ -1756,6 +1780,7 @@ def evaluate_benchmark(
                 is_zed=False,
                 exit_code_only=pair.exit_code_only,
                 clean_timing=False,
+                cpu_offset=slot_cpu_offset,
             )
             z_m = run_binary_for_cores(
                 z_bin,
@@ -1768,6 +1793,7 @@ def evaluate_benchmark(
                 is_zed=True,
                 exit_code_only=pair.exit_code_only,
                 clean_timing=clean_timing,
+                cpu_offset=slot_cpu_offset,
             )
             c_runs[k] = c_m
             zed_runs[k] = z_m
@@ -2293,7 +2319,7 @@ def _prepare_shared_rt_shim(
         zero_c_shim=zero_c_shim,
         rt_archive=rt_archive,
         rt_shim=rt_shim,
-        timeout=timeout,
+        timeout=resolve_compile_timeout(timeout),
     )
     tc.prepare()
     return tc.rt_shim_obj
@@ -2639,7 +2665,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=120.0,
-        help="Per-command timeout in seconds (default: 120)",
+        help="Per-binary execution timeout in seconds (default: 120)",
+    )
+    parser.add_argument(
+        "--compile-timeout",
+        type=float,
+        default=None,
+        help="Per-compilation timeout in seconds for rt_shim/C/Zed emit-obj (default: max(--timeout, 120))",
     )
     parser.add_argument(
         "--json-out",
@@ -2670,7 +2702,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.max_ratio <= 0.0:
         print("error: --max-ratio must be > 0", file=sys.stderr)
         return 2
+    if args.timeout <= 0.0:
+        print("error: --timeout must be > 0", file=sys.stderr)
+        return 2
+    if args.compile_timeout is not None and args.compile_timeout <= 0.0:
+        print("error: --compile-timeout must be > 0", file=sys.stderr)
+        return 2
 
+    effective_compile_timeout = resolve_compile_timeout(args.timeout, args.compile_timeout)
     compiler_path = Path(args.compiler)
 
     if args.self_test:
@@ -2788,7 +2827,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             zero_c_shim=args.zero_c_shim,
             rt_archive=Path(args.rt_archive) if args.rt_archive else None,
             rt_shim=Path(args.rt_shim) if args.rt_shim else None,
-            timeout=args.timeout,
+            timeout=effective_compile_timeout,
         )
         try:
             toolchain.prepare()
@@ -2796,7 +2835,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"error: fail-closed: {exc}", file=sys.stderr)
             return 1
 
-        def _eval_idx(item: Tuple[int, BenchmarkPair]) -> BenchmarkResult:
+        def _eval_idx(item: Tuple[int, BenchmarkPair], worker_slot: int = 0) -> BenchmarkResult:
             idx, pair = item
             return evaluate_benchmark(
                 idx=idx,
@@ -2809,6 +2848,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 taskset_bin=taskset_bin,
                 avail_cpus=avail_cpus,
                 timeout=args.timeout,
+                compile_timeout=effective_compile_timeout,
+                worker_slot=worker_slot,
                 max_ratio_default=args.max_ratio,
                 require_multicore=args.require_multicore,
                 sweep_all_cores=args.sweep_all_cores,
@@ -2817,11 +2858,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
         if args.jobs == 1 or len(pairs) <= 1:
-            results = [_eval_idx((idx, pair)) for idx, pair in enumerate(pairs)]
+            results = [_eval_idx((idx, pair), worker_slot=0) for idx, pair in enumerate(pairs)]
         else:
+            slot_queue: queue.Queue[int] = queue.Queue()
+            for slot in range(args.jobs):
+                slot_queue.put(slot)
+
+            def _eval_pooled(item: Tuple[int, BenchmarkPair]) -> BenchmarkResult:
+                slot = slot_queue.get()
+                try:
+                    return _eval_idx(item, worker_slot=slot)
+                finally:
+                    slot_queue.put(slot)
+
             ordered: List[Optional[BenchmarkResult]] = [None] * len(pairs)
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                fut_map = {pool.submit(_eval_idx, (idx, pair)): idx for idx, pair in enumerate(pairs)}
+                fut_map = {pool.submit(_eval_pooled, (idx, pair)): idx for idx, pair in enumerate(pairs)}
                 for fut in concurrent.futures.as_completed(fut_map):
                     ordered[fut_map[fut]] = fut.result()
             results = [r for r in ordered if r is not None]
