@@ -476,6 +476,7 @@ def resolve_unified_pure_dir(repo_root: Path, work_dir: Path) -> Path:
     # Pre-merge worktree fallback: materialize Stage Z20a rt_unified_pure/ from origin/main or e8c20b504.
     needed = (
         "rt_unified_bigint_abi.zed",
+        "rt_unified_bigint_bit_abi.zed",
         "rt_unified_gap_abi.zed",
         "rt_unified_math_str_abi.zed",
         "rt_unified_elf_stubs.zed",
@@ -685,6 +686,13 @@ def build_unified_archives(
                 "z20a_bigint_abi.o",
                 unified_dir / "rt_unified_bigint_abi.zed",
                 False,
+                (),
+                (),
+            ),
+            (
+                "z20a_bigint_bit_abi.o",
+                unified_dir / "rt_unified_bigint_bit_abi.zed",
+                True,
                 (),
                 (),
             ),

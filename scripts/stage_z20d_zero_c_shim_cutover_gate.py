@@ -158,6 +158,13 @@ Z20A_ARCHIVE_ZED_UNITS: tuple[
         (),
     ),
     (
+        "z20a_bigint_bit_abi.o",
+        "zed/prelude/rt_unified_pure/rt_unified_bigint_bit_abi.zed",
+        True,
+        (),
+        (),
+    ),
+    (
         "z20a_gap_abi.o",
         "zed/prelude/rt_unified_pure/rt_unified_gap_abi.zed",
         False,
