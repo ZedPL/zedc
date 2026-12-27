@@ -1,0 +1,464 @@
+//! Stage Z17 non-circular pure-Zed generational ABA-safe ECS slot pool (`Q279`) & word-granularity `@dense`
+//! bit-packed arrays (`W in 1..63`, `+1` zero guard word) over `RtkMem` (`PortCaps = []`).
+//!
+//! ZERO `Map()`, `Set()`, `.push()`, `++`, or circular stdlib allocations. Every generational handle slot,
+//! lease lock bit, and `@dense` word buffer lives strictly in raw `RtkMem` slab/`SYS_mmap` memory.
+
+PortCaps = [];
+
+import rt_kernel.rtk_mem_slab.{
+    rtk_alloc,
+    rtk_raw_buf_alloc,
+    rtk_rc_audit_live,
+    rtk_rc_drop,
+    rtk_rc_is_unique,
+    rtk_record_trap,
+};
+import rt_kernel.rtk_prim_iface.{
+    ARR_AUX_FLAT,
+    ERR_INVALID_PTR,
+    ERR_OOB,
+    ERR_OOM,
+    ERR_UAF,
+    HDR_SIZE,
+    OFF_META,
+    RTK_OK,
+    RtkMem,
+    RtkRes,
+    TAG_ARR,
+    __rt_load_u64,
+    __rt_memcpy,
+    __rt_store_u64,
+    rtk_meta_aux,
+    rtk_meta_hi48,
+    rtk_meta_kind,
+    rtk_meta_pack,
+};
+
+/// Distinct non-overlapping `S1_KIND_ARR` aux tags for generational pool & `@dense` bit-packed buffers.
+local GD_GEN_POOL_AUX = 2080;
+
+local GD_DENSE_AUX = 2560;
+
+local GD_SLOT_ALIVE = 1;
+
+local GD_SLOT_LEASED = 2;
+
+local gd_join_i64(hi32: int, lo32: int) -> int {
+    (h, l) = (bitAnd(hi32, 0xFFFFFFFF), bitAnd(lo32, 0xFFFFFFFF));
+    if h >= 0x80000000 { shl(h - 0x100000000, 32) + l } else { shl(h, 32) + l }
+}
+
+local gd_lsr64(x: int, s: int) -> int {
+    (lo, hi) = (bitAnd(x, 0xFFFFFFFF), bitAnd(shr(x, 32), 0xFFFFFFFF));
+    if s <= 0 { gd_join_i64(hi, lo) } else if s >= 64 { 0 } else if s >= 32 { shr(hi, s - 32) } else {
+        gd_join_i64(shr(hi, s), bitOr(shr(lo, s), bitAnd(shl(hi, 32 - s), 0xFFFFFFFF)))
+    }
+}
+
+local gd_shl64(x: int, s: int) -> int {
+    (lo, hi) = (bitAnd(x, 0xFFFFFFFF), bitAnd(shr(x, 32), 0xFFFFFFFF));
+    if s <= 0 { gd_join_i64(hi, lo) } else if s >= 64 { 0 } else if s >= 32 {
+        gd_join_i64(bitAnd(shl(lo, s - 32), 0xFFFFFFFF), 0)
+    } else {
+        nh = bitOr(bitAnd(shl(hi, s), 0xFFFFFFFF), shr(lo, 32 - s));
+        gd_join_i64(nh, bitAnd(shl(lo, s), 0xFFFFFFFF))
+    }
+}
+
+local gd_mask64(w: int) -> int = if w <= 0 { 0 } else if w >= 64 { -1 } else if w == 63 {
+    0x7FFFFFFFFFFFFFFF
+} else { shl(1, w) - 1 };
+
+local gd_sext64(u: int, w: int) -> int = if w < 1 || w > 63 { u } else {
+    (v, sb) = (bitAnd(u, gd_mask64(w)), gd_shl64(1, w - 1));
+    if bitAnd(v, sb) == 0 { v } else { v - sb - sb }
+};
+
+local gd_ins_bits(word: int, bo: int, nb: int, val: int) -> int {
+    m = gd_mask64(nb);
+    bitOr(bitAnd(word, bitXor(gd_shl64(m, bo), -1)), gd_shl64(bitAnd(val, m), bo))
+}
+
+local gd_check_aux(mem: RtkMem, ptr: int, want_aux: int, for_drop: bool) -> int = if ptr == 0 {
+    ERR_INVALID_PTR
+} else {
+    aud = rtk_rc_audit_live(mem, ptr, for_drop);
+    if aud != RTK_OK { aud } else {
+        meta = __rt_load_u64(mem, ptr - HDR_SIZE + OFF_META);
+        if rtk_meta_kind(meta) != TAG_ARR || rtk_meta_aux(meta) != want_aux { ERR_INVALID_PTR } else {
+            RTK_OK
+        }
+    }
+};
+
+// =========================================================================
+// 1. Generational Handle & ABA-Safe Swap-Out Slot Pool (`Q279`) in `RtkMem`
+// =========================================================================
+
+/// Packs `(slot, gen)` (`gen >= 1`, `slot >= 0`) into a 64-bit generational handle `(gen << 32) | slot`.
+s1_ecs_handle_pack(slot: int, gen: int) -> int = if slot < 0 || gen <= 0 { 0 } else {
+    gd_join_i64(bitAnd(gen, 0x7FFFFFFF), bitAnd(slot, 0xFFFFFFFF))
+};
+
+/// Extracts the 32-bit slot index from packed generational [handle].
+s1_ecs_handle_slot(handle: int) -> int = bitAnd(handle, 0xFFFFFFFF);
+
+/// Extracts the monotonic generation (`>= 1`) from packed generational [handle].
+s1_ecs_handle_gen(handle: int) -> int = bitAnd(gd_lsr64(handle, 32), 0x7FFFFFFF);
+
+local gd_pool_slot_addr(mem: RtkMem, pool_p: int, handle: int, want_leased: int) -> int {
+    chk = gd_check_aux(mem, pool_p, GD_GEN_POOL_AUX, false);
+    if chk != RTK_OK { chk } else {
+        cap = __rt_load_u64(mem, pool_p + 24);
+        sl = s1_ecs_handle_slot(handle);
+        gn = s1_ecs_handle_gen(handle);
+        if sl < 0 || sl >= cap || gn <= 0 { ERR_OOB } else {
+            data = __rt_load_u64(mem, pool_p + 16);
+            sa = data + shl(sl, 4);
+            st = __rt_load_u64(mem, sa);
+            is_alive = bitAnd(st, GD_SLOT_ALIVE) != 0;
+            is_leased = if bitAnd(st, GD_SLOT_LEASED) != 0 then 1 else 0;
+            cur_gen = gd_lsr64(st, 2);
+            if !is_alive || cur_gen != gn || is_leased != want_leased then ERR_UAF else sa
+        }
+    }
+}
+
+/// Allocates a flat-memory generational ABA-safe ECS slot pool (`cap` in `1..4096`, optional `elem_rc`).
+s1_ecs_gen_pool_new(mem: RtkMem, cap: int, elem_rc: int) -> RtkRes = if cap <= 0 || cap > 4096 {
+    RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB)
+} else {
+    hi_rc = if elem_rc != 0 then 1 else 0;
+    ar = rtk_alloc(mem, 32, rtk_meta_pack(TAG_ARR, GD_GEN_POOL_AUX, hi_rc));
+    if ar.err != RTK_OK { ar } else {
+        cap_w = shl(cap, 1);
+        br = rtk_raw_buf_alloc(ar.mem, shl(cap_w, 3));
+        if br.err != RTK_OK {
+            dr = rtk_rc_drop(br.mem, ar.val);
+            RtkRes(mem: dr.mem, val: 0, err: br.err)
+        } else {
+            m1 = __rt_store_u64(__rt_store_u64(br.mem, ar.val, 0), ar.val + 8, cap_w);
+            m2 = __rt_store_u64(__rt_store_u64(m1, ar.val + 16, br.val), ar.val + 24, cap);
+            RtkRes(mem: m2, val: ar.val, err: RTK_OK)
+        }
+    }
+};
+
+/// Spawns a new entity in the lowest free slot, bumping generation monotonically (`>= 1`) for ABA safety.
+s1_ecs_gen_spawn(mem: RtkMem, pool_p: int, comp_val: int) -> RtkRes {
+    chk = gd_check_aux(mem, pool_p, GD_GEN_POOL_AUX, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        cap = __rt_load_u64(mem, pool_p + 24);
+        data = __rt_load_u64(mem, pool_p + 16);
+        sl = loop i {
+            initial .f = -1;
+            while i < cap && f < 0;
+            f' = if bitAnd(__rt_load_u64(mem, data + shl(i, 4)), GD_SLOT_ALIVE) == 0 then i else -1;
+        }.f;
+        if sl < 0 { RtkRes(mem: rtk_record_trap(mem, ERR_OOM), val: 0, err: ERR_OOM) } else {
+            sa = data + shl(sl, 4);
+            ng = gd_lsr64(__rt_load_u64(mem, sa), 2) + 1;
+            st = bitOr(gd_shl64(ng, 2), GD_SLOT_ALIVE);
+            m1 = __rt_store_u64(__rt_store_u64(mem, sa, st), sa + 8, comp_val);
+            m2 = __rt_store_u64(m1, pool_p, __rt_load_u64(m1, pool_p) + 1);
+            RtkRes(mem: m2, val: s1_ecs_handle_pack(sl, ng), err: RTK_OK)
+        }
+    }
+}
+
+/// Despawns [handle], advancing generation to invalidate stale handles (`ERR_UAF` on stale/ABA/leased).
+s1_ecs_gen_despawn(mem: RtkMem, pool_p: int, handle: int) -> RtkRes {
+    sa = gd_pool_slot_addr(mem, pool_p, handle, 0);
+    if sa < 0 { RtkRes(mem: rtk_record_trap(mem, sa), val: 0, err: sa) } else {
+        erc = rtk_meta_hi48(__rt_load_u64(mem, pool_p - HDR_SIZE + OFF_META));
+        old_v = __rt_load_u64(mem, sa + 8);
+        gn = s1_ecs_handle_gen(handle);
+        m0 = __rt_store_u64(__rt_store_u64(mem, sa, gd_shl64(gn, 2)), sa + 8, 0);
+        m1 = __rt_store_u64(m0, pool_p, __rt_load_u64(m0, pool_p) - 1);
+        m2 = if erc != 0 && old_v != 0 then rtk_rc_drop(m1, old_v).mem else m1;
+        RtkRes(mem: m2, val: 0, err: RTK_OK)
+    }
+}
+
+/// Returns `1` iff [handle] is currently live with an exact matching generation (`0` on stale ABA).
+s1_ecs_gen_is_alive(mem: RtkMem, pool_p: int, handle: int) -> int = if gd_check_aux(
+    mem,
+    pool_p,
+    GD_GEN_POOL_AUX,
+    false,
+)
+    != RTK_OK { 0 } else {
+    cap = __rt_load_u64(mem, pool_p + 24);
+    sl = s1_ecs_handle_slot(handle);
+    gn = s1_ecs_handle_gen(handle);
+    if sl < 0 || sl >= cap || gn <= 0 { 0 } else {
+        st = __rt_load_u64(mem, __rt_load_u64(mem, pool_p + 16) + shl(sl, 4));
+        if bitAnd(st, GD_SLOT_ALIVE) != 0 && gd_lsr64(st, 2) == gn then 1 else 0
+    }
+};
+
+/// Reads the component word of [handle] (rejects stale/ABA or leased handle with `ERR_UAF`).
+s1_ecs_gen_get(mem: RtkMem, pool_p: int, handle: int) -> RtkRes {
+    sa = gd_pool_slot_addr(mem, pool_p, handle, 0);
+    if sa < 0 { RtkRes(mem: rtk_record_trap(mem, sa), val: 0, err: sa) } else {
+        RtkRes(mem:, val: __rt_load_u64(mem, sa + 8), err: RTK_OK)
+    }
+}
+
+/// Overwrites the component word of [handle] (rejects stale/ABA or leased handle with `ERR_UAF`).
+s1_ecs_gen_set(mem: RtkMem, pool_p: int, handle: int, val: int) -> RtkRes {
+    sa = gd_pool_slot_addr(mem, pool_p, handle, 0);
+    if sa < 0 { RtkRes(mem: rtk_record_trap(mem, sa), val: 0, err: sa) } else {
+        erc = rtk_meta_hi48(__rt_load_u64(mem, pool_p - HDR_SIZE + OFF_META));
+        old_v = __rt_load_u64(mem, sa + 8);
+        m1 = __rt_store_u64(mem, sa + 8, val);
+        m2 = if erc != 0 && old_v != 0 then rtk_rc_drop(m1, old_v).mem else m1;
+        RtkRes(mem: m2, val: 0, err: RTK_OK)
+    }
+}
+
+/// Generational ABA-safe swap-out: takes [handle]'s component preserving `RC == 1` and marks slot leased.
+s1_ecs_gen_take_slot(mem: RtkMem, pool_p: int, handle: int) -> RtkRes {
+    sa = gd_pool_slot_addr(mem, pool_p, handle, 0);
+    if sa < 0 { RtkRes(mem: rtk_record_trap(mem, sa), val: 0, err: sa) } else {
+        v = __rt_load_u64(mem, sa + 8);
+        st = bitOr(__rt_load_u64(mem, sa), GD_SLOT_LEASED);
+        m1 = __rt_store_u64(__rt_store_u64(mem, sa, st), sa + 8, 0);
+        RtkRes(mem: m1, val: v, err: RTK_OK)
+    }
+}
+
+/// Generational ABA-safe swap-in: commits [new_val] into leased [handle] (`ERR_UAF` on stale generation).
+s1_ecs_gen_put_slot(mem: RtkMem, pool_p: int, handle: int, new_val: int) -> RtkRes {
+    sa = gd_pool_slot_addr(mem, pool_p, handle, 1);
+    if sa < 0 { RtkRes(mem: rtk_record_trap(mem, sa), val: 0, err: sa) } else {
+        st = bitAnd(__rt_load_u64(mem, sa), bitXor(GD_SLOT_LEASED, -1));
+        m1 = __rt_store_u64(__rt_store_u64(mem, sa, st), sa + 8, new_val);
+        RtkRes(mem: m1, val: 0, err: RTK_OK)
+    }
+}
+
+/// Generational fail-safe error-path restore: returns [orig_val] to leased [handle] if generation matches.
+s1_ecs_gen_restore_slot(mem: RtkMem, pool_p: int, handle: int, orig_val: int) -> RtkRes = s1_ecs_gen_put_slot(
+    mem,
+    pool_p,
+    handle,
+    orig_val,
+);
+
+/// Returns exact count of currently live entities in generational pool [pool_p].
+s1_ecs_gen_live_count(mem: RtkMem, pool_p: int) -> int = if gd_check_aux(mem, pool_p, GD_GEN_POOL_AUX, false)
+    != RTK_OK { 0 } else { __rt_load_u64(mem, pool_p) };
+
+/// Drops generational pool [pool_p], releasing all live `elem_rc` slot values and backing buffer (`0` leaks).
+s1_ecs_gen_drop(mem: RtkMem, pool_p: int) -> RtkRes = if pool_p == 0 {
+    RtkRes(mem:, val: 0, err: RTK_OK)
+} else {
+    chk = gd_check_aux(mem, pool_p, GD_GEN_POOL_AUX, true);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        m1 = if rtk_rc_is_unique(mem, pool_p)
+            && rtk_meta_hi48(__rt_load_u64(mem, pool_p - HDR_SIZE + OFF_META)) != 0 {
+            cap = __rt_load_u64(mem, pool_p + 24);
+            data = __rt_load_u64(mem, pool_p + 16);
+            loop i {
+                initial .m = mem;
+                while i < cap;
+                sa = data + shl(i, 4);
+                st = __rt_load_u64(m, sa);
+                v = __rt_load_u64(m, sa + 8);
+                m' = if bitAnd(st, GD_SLOT_ALIVE) != 0 && bitAnd(st, GD_SLOT_LEASED) == 0 && v != 0 {
+                    rtk_rc_drop(__rt_store_u64(m, sa + 8, 0), v).mem
+                } else { m };
+            }.m
+        } else { mem };
+        rtk_rc_drop(m1, pool_p)
+    }
+};
+
+// =========================================================================
+// 2. Word-Granularity `@dense` Bit-Packed Arrays (`W in 1..63`, `+1` Guard)
+// =========================================================================
+
+/// Returns `1` iff bit-width [w] is a power of two (`1, 2, 4, 8, 16, 32`), else `0`.
+s1_ecs_dense_is_pow2(w: int) -> int = if w > 0 && w <= 63 && bitAnd(w, w - 1) == 0 then 1 else 0;
+
+/// Returns minimum 64-bit data words required for [len] packed `@dense` elements of bit-width [w].
+s1_ecs_dense_data_words(w: int, len: int) -> int = if w >= 1 && w <= 63 && len > 0 {
+    shr(len * w + 63, 6)
+} else { 0 };
+
+/// Returns `+1` trailing zero guard word for non-pow2 `@dense` widths (`0` for pow2 or empty).
+s1_ecs_dense_guard_words(w: int, len: int) -> int = if w >= 1
+    && w <= 63
+    && len > 0
+    && s1_ecs_dense_is_pow2(w) == 0 { 1 } else { 0 };
+
+/// Returns total owned 64-bit backing words (`data_words + guard_words`) for `@dense` `[T]`.
+s1_ecs_dense_alloc_words(w: int, len: int) -> int = s1_ecs_dense_data_words(w, len)
+    + s1_ecs_dense_guard_words(w, len);
+
+local gd_dense_cow_unique(mem: RtkMem, d_ptr: int) -> RtkRes = if rtk_rc_is_unique(mem, d_ptr) {
+    RtkRes(mem:, val: d_ptr, err: RTK_OK)
+} else {
+    meta = __rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META);
+    w = rtk_meta_hi48(meta);
+    len = __rt_load_u64(mem, d_ptr);
+    aw = __rt_load_u64(mem, d_ptr + 8);
+    odata = __rt_load_u64(mem, d_ptr + 16);
+    dw = s1_ecs_dense_data_words(w, len);
+    ar = rtk_alloc(mem, 24, meta);
+    if ar.err != RTK_OK { ar } else if aw <= 0 {
+        m1 = __rt_store_u64(
+            __rt_store_u64(__rt_store_u64(ar.mem, ar.val, len), ar.val + 8, 0),
+            ar.val + 16,
+            0,
+        );
+        dr = rtk_rc_drop(m1, d_ptr);
+        RtkRes(mem: dr.mem, val: ar.val, err: dr.err)
+    } else {
+        br = rtk_raw_buf_alloc(ar.mem, shl(aw, 3));
+        if br.err != RTK_OK {
+            dr = rtk_rc_drop(br.mem, ar.val);
+            RtkRes(mem: dr.mem, val: 0, err: br.err)
+        } else {
+            m1 = if dw > 0 && odata != 0 then __rt_memcpy(br.mem, br.val, odata, shl(dw, 3)) else br.mem;
+            m2 = __rt_store_u64(__rt_store_u64(m1, ar.val, len), ar.val + 8, aw);
+            dr = rtk_rc_drop(__rt_store_u64(m2, ar.val + 16, br.val), d_ptr);
+            RtkRes(mem: dr.mem, val: ar.val, err: dr.err)
+        }
+    }
+};
+
+/// Allocates a zeroed word-granularity `@dense` array (`width in 1..63`, `len >= 0`, `+1` zero guard word).
+s1_ecs_dense_new(mem: RtkMem, width: int, len: int) -> RtkRes = if width < 1 || width > 63 || len < 0 {
+    RtkRes(mem: rtk_record_trap(mem, ERR_INVALID_PTR), val: 0, err: ERR_INVALID_PTR)
+} else {
+    aw = s1_ecs_dense_alloc_words(width, len);
+    ar = rtk_alloc(mem, 24, rtk_meta_pack(TAG_ARR, GD_DENSE_AUX, width));
+    if ar.err != RTK_OK { ar } else if aw == 0 {
+        m1 = __rt_store_u64(
+            __rt_store_u64(__rt_store_u64(ar.mem, ar.val, len), ar.val + 8, 0),
+            ar.val + 16,
+            0,
+        );
+        RtkRes(mem: m1, val: ar.val, err: RTK_OK)
+    } else {
+        br = rtk_raw_buf_alloc(ar.mem, shl(aw, 3));
+        if br.err != RTK_OK {
+            dr = rtk_rc_drop(br.mem, ar.val);
+            RtkRes(mem: dr.mem, val: 0, err: br.err)
+        } else {
+            m1 = __rt_store_u64(__rt_store_u64(br.mem, ar.val, len), ar.val + 8, aw);
+            RtkRes(mem: __rt_store_u64(m1, ar.val + 16, br.val), val: ar.val, err: RTK_OK)
+        }
+    }
+};
+
+/// Returns element length of `@dense` array [d_ptr] (`0` on invalid).
+s1_ecs_dense_len(mem: RtkMem, d_ptr: int) -> int = if gd_check_aux(mem, d_ptr, GD_DENSE_AUX, false)
+    != RTK_OK { 0 } else { __rt_load_u64(mem, d_ptr) };
+
+/// Returns element bit-width (`1..63`) of `@dense` array [d_ptr] (`0` on invalid).
+s1_ecs_dense_width(mem: RtkMem, d_ptr: int) -> int = if gd_check_aux(mem, d_ptr, GD_DENSE_AUX, false)
+    != RTK_OK { 0 } else { rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META)) };
+
+/// Word-granularity unsigned read from `@dense` [d_ptr] at [idx] (never reads past owned `alloc_words`).
+s1_ecs_dense_get_u(mem: RtkMem, d_ptr: int, idx: int) -> RtkRes {
+    chk = gd_check_aux(mem, d_ptr, GD_DENSE_AUX, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+        len = __rt_load_u64(mem, d_ptr);
+        aw = __rt_load_u64(mem, d_ptr + 8);
+        data = __rt_load_u64(mem, d_ptr + 16);
+        if idx < 0 || idx >= len { RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB) } else {
+            (wi, bo) = (shr(idx * w, 6), bitAnd(idx * w, 63));
+            need_i = if s1_ecs_dense_is_pow2(w) != 0 then wi else wi + 1;
+            if need_i >= aw { RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB) } else {
+                w0 = __rt_load_u64(mem, data + shl(wi, 3));
+                comb = if s1_ecs_dense_is_pow2(w) != 0 || bo == 0 { gd_lsr64(w0, bo) } else {
+                    bitOr(gd_lsr64(w0, bo), gd_shl64(__rt_load_u64(mem, data + shl(wi + 1, 3)), 64 - bo))
+                };
+                RtkRes(mem:, val: bitAnd(comb, gd_mask64(w)), err: RTK_OK)
+            }
+        }
+    }
+}
+
+/// Word-granularity sign-extended read from `@dense` [d_ptr] at [idx].
+s1_ecs_dense_get_s(mem: RtkMem, d_ptr: int, idx: int) -> RtkRes {
+    r = s1_ecs_dense_get_u(mem, d_ptr, idx);
+    if r.err != RTK_OK { r } else {
+        w = rtk_meta_hi48(__rt_load_u64(r.mem, d_ptr - HDR_SIZE + OFF_META));
+        RtkRes(mem: r.mem, val: gd_sext64(r.val, w), err: RTK_OK)
+    }
+}
+
+/// Word-granularity CoW write on `@dense` [d_ptr] at [idx] (STRICTLY NEVER touches `+1` zero guard word).
+s1_ecs_dense_set(mem: RtkMem, d_ptr: int, idx: int, val: int) -> RtkRes {
+    chk = gd_check_aux(mem, d_ptr, GD_DENSE_AUX, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+        len = __rt_load_u64(mem, d_ptr);
+        if idx < 0 || idx >= len { RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB) } else {
+            cw = gd_dense_cow_unique(mem, d_ptr);
+            if cw.err != RTK_OK { cw } else {
+                dw = s1_ecs_dense_data_words(w, len);
+                data = __rt_load_u64(cw.mem, cw.val + 16);
+                (wi, bo) = (shr(idx * w, 6), bitAnd(idx * w, 63));
+                (mv, lb) = (bitAnd(val, gd_mask64(w)), if bo + w <= 64 then w else 64 - bo);
+                hb = w - lb;
+                if wi < 0 || wi >= dw || hb > 0 && wi + 1 >= dw {
+                    RtkRes(mem: rtk_record_trap(cw.mem, ERR_OOB), val: cw.val, err: ERR_OOB)
+                } else {
+                    p0 = data + shl(wi, 3);
+                    m1 = __rt_store_u64(cw.mem, p0, gd_ins_bits(__rt_load_u64(cw.mem, p0), bo, lb, mv));
+                    m2 = if hb <= 0 { m1 } else {
+                        __rt_store_u64(
+                            m1,
+                            p0 + 8,
+                            gd_ins_bits(__rt_load_u64(m1, p0 + 8), 0, hb, gd_lsr64(mv, lb)),
+                        )
+                    };
+                    RtkRes(mem: m2, val: cw.val, err: RTK_OK)
+                }
+            }
+        }
+    }
+}
+
+/// Reads the trailing `+1` zero guard word of `@dense` [d_ptr] (`0` for pow2/empty or intact non-pow2).
+s1_ecs_dense_guard_word(mem: RtkMem, d_ptr: int) -> int = if gd_check_aux(mem, d_ptr, GD_DENSE_AUX, false)
+    != RTK_OK { 0 } else {
+    w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+    len = __rt_load_u64(mem, d_ptr);
+    if s1_ecs_dense_guard_words(w, len) == 0 { 0 } else {
+        __rt_load_u64(mem, __rt_load_u64(mem, d_ptr + 16) + shl(s1_ecs_dense_data_words(w, len), 3))
+    }
+};
+
+/// Zero-copy borrowed raw pointer to `@dense` word buffer (`0` on invalid).
+s1_ecs_dense_borrowed_ptr(mem: RtkMem, d_ptr: int) -> int = if gd_check_aux(mem, d_ptr, GD_DENSE_AUX, false)
+    != RTK_OK { 0 } else { __rt_load_u64(mem, d_ptr + 16) };
+
+/// Logical data byte length (`data_words * 8`) of `@dense` word buffer (`0` on invalid).
+s1_ecs_dense_borrowed_byte_len(mem: RtkMem, d_ptr: int) -> int = if gd_check_aux(
+    mem,
+    d_ptr,
+    GD_DENSE_AUX,
+    false,
+)
+    != RTK_OK { 0 } else {
+    w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+    shl(s1_ecs_dense_data_words(w, __rt_load_u64(mem, d_ptr)), 3)
+};
+
+/// Drops one Perceus reference to `@dense` [d_ptr], freeing backing buffer & header at `RC == 1`.
+s1_ecs_dense_drop(mem: RtkMem, d_ptr: int) -> RtkRes = if d_ptr == 0 {
+    RtkRes(mem:, val: 0, err: RTK_OK)
+} else {
+    chk = gd_check_aux(mem, d_ptr, GD_DENSE_AUX, true);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        rtk_rc_drop(mem, d_ptr)
+    }
+};
