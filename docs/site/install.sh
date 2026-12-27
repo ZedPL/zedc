@@ -201,6 +201,19 @@ main() {
       ;;
   esac
 
+  NORM_RT_LIB_CHECK="$(printf '%s' "$RT_LIB_DIR" | tr -s '/')"
+  case "$NORM_RT_LIB_CHECK" in
+    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
+      die "refusing forbidden bin/lib runtime library directory: ${RT_LIB_DIR}"
+      ;;
+  esac
+  NORM_BACKENDS_CHECK="$(printf '%s' "$BACKENDS_DIR" | tr -s '/')"
+  case "$NORM_BACKENDS_CHECK" in
+    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
+      die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
+      ;;
+  esac
+
   mkdir -p "$NORM_INSTALL_DIR"
   STAGE_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-stage.XXXXXX")"
 

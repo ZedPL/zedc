@@ -167,6 +167,17 @@ try {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
 
+  $CheckRtLibDir = $RtLibDir.Trim().Replace('/', '\')
+  while ($CheckRtLibDir.Contains('\\')) { $CheckRtLibDir = $CheckRtLibDir.Replace('\\', '\') }
+  if ($CheckRtLibDir -match '(?i)(^|\\)bin\\lib(\\|$)') {
+    throw "Refusing forbidden bin\lib runtime library directory: $RtLibDir"
+  }
+  $CheckBackendsDir = $BackendsDir.Trim().Replace('/', '\')
+  while ($CheckBackendsDir.Contains('\\')) { $CheckBackendsDir = $CheckBackendsDir.Replace('\\', '\') }
+  if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(\\|$)') {
+    throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
+  }
+
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
   $BackupDir = Join-Path $StageDir "backup"
