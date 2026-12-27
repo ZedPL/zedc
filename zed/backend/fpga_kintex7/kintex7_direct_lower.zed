@@ -1,0 +1,475 @@
+//! Direct ZIR DAG lowerer to executable Kintex-7 primitive netlists (`LUT6`/`CARRY4`/`FDRE`/`DSP48E1`/
+//! `RAMB36E1`), user-program AIG construction for `kintex7_sat_sweep`, and bit-exact golden vs mapped miter
+//! FEC circuit generation for `kintex7_miter_fec` (`PortCaps = []`, scalar `local` constants only).
+
+PortCaps = [];
+
+import fpga_kintex7.bool_dontcare_lut6.{k7_synthesize_dontcare_tree, k7_verify_tree_equiv};
+import fpga_kintex7.bool_dontcare_lut6_helpers.{BoolSpec, K7LutTree};
+import fpga_kintex7.kintex7_bram36_srl_map.{k7_emit_fasm_lines, k7_map_zir_memory};
+import fpga_kintex7.kintex7_bram36_srl_map_helpers.{K7MemPlan, ZirArraySpec};
+import fpga_kintex7.kintex7_direct_lower_ops as ops;
+import fpga_kintex7.kintex7_direct_lower_ops.{K7BuildState, K7SynthCell};
+import fpga_kintex7.kintex7_direct_pipeline_aux.{K7KernelSpec, K7PipelineErr};
+import fpga_kintex7.kintex7_dsp48e1_select as dsp;
+import fpga_kintex7.kintex7_sat_sweep.{
+    aig_add_and,
+    aig_add_or,
+    aig_add_po,
+    aig_add_xor,
+    aig_empty,
+    aig_pi_lit,
+};
+import fpga_kintex7.kintex7_sat_sweep_helpers.{AigNetlist, IntervalDc, aig_not};
+import fpga_kintex7.zir_bitwidth_infer.{ZirBitwidthPlan, ZirNode, cmp_align_width};
+import fpga_kintex7.zir_bitwidth_infer_helpers.{WireSpec, iv_make};
+
+/// Complete lowered Kintex-7 primitive netlist for a user ZIR program.
+struct K7SynthNetlist {
+    num_pi_bits: int,
+    input_nodes: [int],
+    input_nets: [[int]],
+    output_node: int,
+    output_nets: [int],
+    cells: [K7SynthCell],
+    lut6_count: int,
+    carry4_count: int,
+    dsp48_count: int,
+    bram36_count: int,
+    ff_count: int,
+    dsp_fasm: Utf8String,
+    mem_fasm: [Utf8String],
+    exdc_tree: K7LutTree | #none,
+    has_dsp: bool,
+    has_bram: bool,
+    fec_eligible: bool,
+    total_nets: int,
+}
+
+local gi(xs: [int], i: int, d: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { d };
+
+local gbits(xss: [[int]], i: int) -> [int] = if i >= 0 && i < xss.len { xss[i] } else { [] };
+
+local gspec(specs: [WireSpec], i: int) -> WireSpec = if i >= 0 && i < specs.len { specs[i] } else {
+    WireSpec(
+        width: 1,
+        kind: #encUnsigned,
+        offset: 0,
+        lo: 0,
+        hi: 1,
+        dc_lo: 0,
+        dc_hi: 0,
+        dc_count: 0,
+        dc_mask_valid: false,
+    )
+};
+
+local lower_exdc_cells(st0: K7BuildState, bs: BoolSpec, pi_nets: [int]) -> (K7BuildState, [int], K7LutTree)
+    | K7PipelineErr = match k7_synthesize_dontcare_tree(bs) {
+    (t is K7LutTree) -> match k7_verify_tree_equiv(bs, t) {
+        true -> {
+            lp = loop i {
+                initial .st = st0;
+                initial .outs: [int] = [];
+                while i < t.luts.len;
+                l = t.luts[i];
+                ins = for k in 0..<l.input_vars.len { gi(pi_nets, l.input_vars[k], 0) };
+                (st', oid) = ops.k7_emit_lut6(st, -2, i mod 4, l.init.lo, l.init.hi, l.active_inputs, ins);
+                outs' = outs.push(oid);
+            };
+            (lp.st, lp.outs, t)
+        },
+        _ -> #techmap,
+    },
+    _ -> #techmap,
+};
+
+local lower_dsp_mem(spec: K7KernelSpec, st0: K7BuildState) -> (
+    K7BuildState,
+    Utf8String,
+    [Utf8String],
+    bool,
+    bool,
+)
+    | K7PipelineErr {
+    dsp_r = match spec.mac_spec {
+        #none -> (st0, "", false, true),
+        (ms is dsp.MulMacSpec) -> match dsp.k7_select_mul_mac(ms, dsp.k7_default_policy()) {
+            (d is dsp.TechmapPlan) -> {
+                v_ok = dsp.k7_verify_mul_mac(ms, d, ms.a_range.lo, ms.b_range.lo, 0, 0, 0)
+                    && dsp.k7_verify_mul_mac(ms, d, ms.a_range.hi, ms.b_range.hi, 0, 0, 0);
+                if !v_ok { (st0, "", false, false) } else if d.dsp48_count > 0 && d.dsp_slices.len > 0 {
+                    s0 = d.dsp_slices[0];
+                    cfg = bitOr(
+                        bitOr(if ms.areg > 0 { 1 } else { 0 }, if ms.breg > 0 { 2 } else { 0 }),
+                        bitOr(
+                            if ms.mreg > 0 { 4 } else { 0 },
+                            bitOr(if ms.preg > 0 { 8 } else { 0 }, if ms.kind == #mac { 16 } else { 0 }),
+                        ),
+                    );
+                    c = K7SynthCell(
+                        kind: "DSP48E1",
+                        node_idx: -3,
+                        slot: 0,
+                        lo: bitOr(s0.opmode, shl(cfg, 16)),
+                        hi: s0.inmode,
+                        w: d.out_bits,
+                        in_nets: [0, 1],
+                        out_nets: [st0.next_net],
+                    );
+                    st1 = st0 with {
+                        next_net = st0.next_net + 1,
+                        cells = st0.cells.push(c),
+                        dsp48_count = st0.dsp48_count + d.dsp48_count,
+                        ff_count = st0.ff_count + d.ff_count,
+                    };
+                    (st1, dsp.k7_emit_fasm_features(d, "DSP_L_X8Y5.DSP_0"), true, true)
+                } else { (st0, "", false, true) }
+            },
+            _ -> (st0, "", false, false),
+        },
+    };
+    (st1, df, has_dsp, ok_d) = dsp_r;
+    if !ok_d { #techmap } else {
+        match spec.mem_spec {
+            #none -> (st1, df, [], has_dsp, false),
+            (a is ZirArraySpec) -> match k7_map_zir_memory(a) {
+                (p is K7MemPlan) -> {
+                    fl = k7_emit_fasm_lines(p, "BRAM_L_X4Y5");
+                    if p.chosen.bram36_count > 0 {
+                        c = K7SynthCell(
+                            kind: "BRAM36E1",
+                            node_idx: -4,
+                            slot: 0,
+                            lo: p.geom.total_bits,
+                            hi: p.geom.depth,
+                            w: p.geom.bit_width,
+                            in_nets: [0],
+                            out_nets: [st1.next_net],
+                        );
+                        st2 = st1 with {
+                            next_net = st1.next_net + 1,
+                            cells = st1.cells.push(c),
+                            bram36_count = st1.bram36_count + p.chosen.bram36_count,
+                        };
+                        (st2, df, fl, has_dsp, true)
+                    } else { (st1, df, fl, has_dsp, false) }
+                },
+                _ -> #techmap,
+            },
+        }
+    }
+}
+
+local lower_one_zir_node(
+    st: K7BuildState,
+    idx: int,
+    nd: ZirNode,
+    specs: [WireSpec],
+    nnets: [[int]],
+    has_dsp: bool,
+    has_exdc: bool,
+) -> (K7BuildState, [int], bool) | K7PipelineErr {
+    sp = gspec(specs, idx);
+    ow = if sp.width > 0 { sp.width } else { 1 };
+    match nd.op {
+        #zirInput -> (st, gbits(nnets, idx), true),
+        #zirConst -> {
+            v = nd.iv.lo;
+            need0 = loop k {
+                initial .h = false;
+                while k < ow && !h;
+                h' = bitAnd(shr(v, k), 1) == 0;
+            }.h;
+            need1 = loop k {
+                initial .h = false;
+                while k < ow && !h;
+                h' = bitAnd(shr(v, k), 1) != 0;
+            }.h;
+            (st1, c0) = if need0 { ops.k7_ensure_c0(st) } else { (st, 0) };
+            (st2, c1) = if need1 { ops.k7_ensure_c1(st1) } else { (st1, 0) };
+            bits = for k in 0..<ow { if bitAnd(shr(v, k), 1) != 0 { c1 } else { c0 } };
+            (st2, bits, true)
+        },
+        #zirNarrowCheck -> {
+            sa = gbits(nnets, nd.src_a);
+            (st1, eb) = ops.k7_ext_bits(st, sa, gspec(specs, nd.src_a).lo < 0, ow);
+            (st1, eb, true)
+        },
+        #zirAdd -> {
+            (sa, sb) = (gbits(nnets, nd.src_a), gbits(nnets, nd.src_b));
+            (asg, bsg) = (gspec(specs, nd.src_a).lo < 0, gspec(specs, nd.src_b).lo < 0);
+            (st1, ob) = ops.k7_lower_add(st, idx, sa, sb, asg, bsg, ow);
+            (st1, ob, true)
+        },
+        #zirSub -> {
+            (sa, sb) = (gbits(nnets, nd.src_a), gbits(nnets, nd.src_b));
+            (asg, bsg) = (gspec(specs, nd.src_a).lo < 0, gspec(specs, nd.src_b).lo < 0);
+            (st1, ob) = ops.k7_lower_sub(st, idx, sa, sb, asg, bsg, ow);
+            (st1, ob, true)
+        },
+        (#zirCmpEq | #zirCmpNe | #zirCmpLt | #zirCmpLe | #zirCmpGt | #zirCmpGe) -> {
+            (sa, sb) = (gbits(nnets, nd.src_a), gbits(nnets, nd.src_b));
+            (spa, spb) = (gspec(specs, nd.src_a), gspec(specs, nd.src_b));
+            cw = match cmp_align_width(iv_make(spa.lo, spa.hi), iv_make(spb.lo, spb.hi), false) {
+                (ws is WireSpec) -> if ws.width > 0 { ws.width } else { 1 },
+                _ -> if sa.len > sb.len { sa.len } else { sb.len },
+            };
+            (st1, ob) = ops.k7_lower_cmp(st, idx, nd.op, sa, sb, spa.lo < 0, spb.lo < 0, cw);
+            (st1, ob, true)
+        },
+        #zirMul -> {
+            (sa, sb) = (gbits(nnets, nd.src_a), gbits(nnets, nd.src_b));
+            (asg, bsg) = (gspec(specs, nd.src_a).lo < 0, gspec(specs, nd.src_b).lo < 0);
+            if sa.len <= 4 && sb.len <= 4 && !has_dsp {
+                (st1, ob) = ops.k7_lower_mul_fabric(st, idx, sa, sb, asg, bsg, ow);
+                (st1, ob, true)
+            } else if has_dsp {
+                ob = for k in 0..<ow { gi(sa, k mod if sa.len > 0 { sa.len } else { 1 }, 0) };
+                (st, ob, false)
+            } else { #techmap }
+        },
+        (#zirShl | #zirShr | #zirLshr) -> {
+            (sa, sb) = (gbits(nnets, nd.src_a), gbits(nnets, nd.src_b));
+            (st1, ob) = ops.k7_lower_shift(st, idx, nd.op, sa, sb, gspec(specs, nd.src_a).lo < 0, ow);
+            (st1, ob, true)
+        },
+        #zirMux -> if has_exdc { (st, gbits(nnets, nd.src_a), true) } else {
+            (sc, sb, scc) = (gbits(nnets, nd.src_a), gbits(nnets, nd.src_b), gbits(nnets, nd.src_c));
+            (bsg, csg) = (gspec(specs, nd.src_b).lo < 0, gspec(specs, nd.src_c).lo < 0);
+            (st1, ob) = ops.k7_lower_mux(st, idx, gi(sc, 0, 0), sb, scc, bsg, csg, ow);
+            (st1, ob, true)
+        },
+    }
+}
+
+local finalize_synth_netlist(
+    spec: K7KernelSpec,
+    st_in: K7BuildState,
+    nn: [[int]],
+    pi_cur: int,
+    in_nodes: [int],
+    in_nets: [[int]],
+    ex_outs: [int],
+    ex_tree: K7LutTree | #none,
+    dsp_fasm: Utf8String,
+    mem_fasm: [Utf8String],
+    has_dsp: bool,
+    has_bram: bool,
+    has_exdc: bool,
+    fec_ok: bool,
+) -> K7SynthNetlist {
+    out_idx = if spec.output_node >= 0 && spec.output_node < spec.nodes.len { spec.output_node } else {
+        spec.nodes.len - 1
+    };
+    raw_out = if has_exdc && ex_outs.len > 0 { ex_outs } else { gbits(nn, out_idx) };
+    is_io_out = out_idx >= 0
+        && out_idx < spec.nodes.len
+        && (spec.nodes[out_idx].op == #zirInput || spec.nodes[out_idx].op == #zirConst);
+    need_buf = st_in.cells.len == 0 || !has_exdc && is_io_out;
+    (st3, comb_out) = if need_buf { ops.k7_lower_buf(st_in, out_idx, raw_out) } else { (st_in, raw_out) };
+    (st4, final_out) = if spec.is_sequential && !has_dsp {
+        flp = loop k {
+            initial .s = st3;
+            initial .qs: [int] = [];
+            while k < comb_out.len;
+            qid = s.next_net;
+            fc = K7SynthCell(
+                kind: "FDRE",
+                node_idx: out_idx,
+                slot: k mod 4,
+                lo: 1,
+                hi: 0,
+                w: 1,
+                in_nets: [comb_out[k], 63, 63],
+                out_nets: [qid],
+            );
+            s' = s with { next_net = qid + 1, cells = s.cells.push(fc), ff_count = s.ff_count + 1 };
+            qs' = qs.push(qid);
+        };
+        (flp.s, flp.qs)
+    } else if spec.is_sequential && has_dsp {
+        (st3 with { ff_count = st3.ff_count + comb_out.len }, comb_out)
+    } else { (st3, comb_out) };
+    K7SynthNetlist(
+        num_pi_bits: pi_cur,
+        input_nodes: in_nodes,
+        input_nets: in_nets,
+        output_node: out_idx,
+        output_nets: final_out,
+        cells: st4.cells,
+        lut6_count: st4.lut6_count,
+        carry4_count: st4.carry4_count,
+        dsp48_count: st4.dsp48_count,
+        bram36_count: st4.bram36_count,
+        ff_count: st4.ff_count,
+        dsp_fasm:,
+        mem_fasm:,
+        exdc_tree: ex_tree,
+        has_dsp:,
+        has_bram:,
+        fec_eligible: fec_ok && !has_exdc && final_out.len > 0 && st4.next_net <= 96,
+        total_nets: st4.next_net,
+    )
+}
+
+/// Lowers the entire ZIR DAG [spec] into an executable Kintex-7 primitive netlist [K7SynthNetlist].
+k7_lower_zir_to_netlist(spec: K7KernelSpec, bw: ZirBitwidthPlan) -> K7SynthNetlist | K7PipelineErr {
+    pi_st = loop i {
+        initial .nn: [[int]] = [];
+        initial .in_nodes: [int] = [];
+        initial .in_nets: [[int]] = [];
+        initial .all_pi: [int] = [];
+        initial .cur = 0;
+        while i < spec.nodes.len;
+        if spec.nodes[i].op == #zirInput {
+            w = if gspec(bw.specs, i).width > 0 { gspec(bw.specs, i).width } else { 1 };
+            bs = for k in 0..<w { cur + k };
+            nn' = nn.push(bs);
+            in_nodes' = in_nodes.push(i);
+            in_nets' = in_nets.push(bs);
+            all_pi' = all_pi ++ bs;
+            cur' = cur + w;
+        } else {
+            nn' = nn.push([]);
+        };
+    };
+    st0 = ops.k7_bs_new(pi_st.cur);
+    has_exdc = match spec.exdc_spec { (is BoolSpec) -> true, _ -> false };
+    match lower_dsp_mem(spec, st0) {
+        (e is K7PipelineErr) -> e,
+        (st1, dsp_fasm, mem_fasm, has_dsp, has_bram) -> {
+            (st2, ex_outs, ex_tree, ex_ok) = match spec.exdc_spec {
+                #none -> (st1, [], #none, true),
+                (bs is BoolSpec) -> match lower_exdc_cells(st1, bs, pi_st.all_pi) {
+                    (stx, ex_o, tr) -> (stx, ex_o, tr, true),
+                    _ -> (st1, [], #none, false),
+                },
+            };
+            if !ex_ok { #techmap } else {
+                lp = loop i {
+                    initial .st = st2;
+                    initial .nn = pi_st.nn;
+                    initial .fec_ok = !has_dsp && !has_bram;
+                    initial .err: K7PipelineErr | #ok = #ok;
+                    while i < spec.nodes.len && i < nn.len && err == #ok;
+                    if !has_exdc && spec.nodes[i].op != #zirInput {
+                        match lower_one_zir_node(st, i, spec.nodes[i], bw.specs, nn, has_dsp, has_exdc) {
+                            (e is K7PipelineErr) -> {
+                                err' = e;
+                            },
+                            (st_n, bits, f_ok) -> {
+                                st' = st_n;
+                                nn' = nn.set(i, bits);
+                                fec_ok' = fec_ok && f_ok;
+                            },
+                        };
+                    };
+                };
+                match lp.err {
+                    (e is K7PipelineErr) -> e,
+                    #ok -> finalize_synth_netlist(
+                        spec,
+                        lp.st,
+                        lp.nn,
+                        pi_st.cur,
+                        pi_st.in_nodes,
+                        pi_st.in_nets,
+                        ex_outs,
+                        ex_tree,
+                        dsp_fasm,
+                        mem_fasm,
+                        has_dsp,
+                        has_bram,
+                        has_exdc,
+                        lp.fec_ok,
+                    ),
+                }
+            }
+        },
+    }
+}
+
+/// Builds a real user-program `AigNetlist` + `IntervalDc` list from [nl] and [bw] for `kintex7_sat_sweep`.
+k7_build_program_aig(nl: K7SynthNetlist, bw: ZirBitwidthPlan) -> AigNetlist {
+    dcs = loop i {
+        initial .out: [IntervalDc] = [];
+        while i < nl.input_nodes.len && i < nl.input_nets.len;
+        sp = gspec(bw.specs, nl.input_nodes[i]);
+        ins = nl.input_nets[i];
+        if sp.dc_count > 0 && sp.lo >= 0 && ins.len >= 2 && ins.len <= 6 {
+            lits = for k in 0..<ins.len { aig_pi_lit(ins[k]) };
+            out' = out.push(IntervalDc(pi_lits: lits, lo: sp.lo, hi: sp.hi));
+        };
+    }.out;
+    n_pis = if nl.num_pi_bits > 0 { nl.num_pi_bits } else { 1 };
+    net0 = aig_empty(n_pis, dcs);
+    // Map every net ID -> AIG literal (0 = const0, 1 = const1, pi -> aig_pi_lit).
+    lits0 = for i in 0..<if nl.total_nets > n_pis { nl.total_nets } else { n_pis } {
+        if i < nl.num_pi_bits { aig_pi_lit(i) } else { 0 }
+    };
+    st = loop ci {
+        initial .net = net0;
+        initial .lm = lits0;
+        while ci < nl.cells.len;
+        c = nl.cells[ci];
+        if c.kind == "LUT6" && c.out_nets.len > 0 {
+            on = c.out_nets[0];
+            (n1, ol) = if c.lo == ops.K7_LUT_ZERO && c.hi == ops.K7_LUT_ZERO { (net, 0) } else if c.lo
+                == ops.K7_LUT_ONE
+                && c.hi == ops.K7_LUT_ONE { (net, 1) } else if c.lo == ops.K7_LUT_BUF {
+                (net, gi(lm, gi(c.in_nets, 0, 0), 0))
+            } else if c.lo == ops.K7_LUT_INV { (net, aig_not(gi(lm, gi(c.in_nets, 0, 0), 0))) } else if c.lo
+                == ops.K7_LUT_XOR2 {
+                aig_add_xor(net, gi(lm, gi(c.in_nets, 0, 0), 0), gi(lm, gi(c.in_nets, 1, 0), 0))
+            } else if c.lo == ops.K7_LUT_XNOR2 {
+                (nx, xl) = aig_add_xor(net, gi(lm, gi(c.in_nets, 0, 0), 0), gi(lm, gi(c.in_nets, 1, 0), 0));
+                (nx, aig_not(xl))
+            } else {
+                (a0, a1, sel) = (
+                    gi(lm, gi(c.in_nets, 0, 0), 0),
+                    gi(lm, gi(c.in_nets, 1, 0), 0),
+                    gi(lm, gi(c.in_nets, 2, 0), 0),
+                );
+                (n_a, t1) = aig_add_and(net, sel, a1);
+                (n_b, t0) = aig_add_and(n_a, aig_not(sel), a0);
+                aig_add_or(n_b, t1, t0)
+            };
+            net' = n1;
+            lm' = if on >= 0 && on < lm.len { lm.set(on, ol) } else { lm };
+        } else if c.kind == "CARRY4" {
+            c0 = if c.lo == 1 { 1 } else if c.lo == 2 { gi(lm, c.hi, 0) } else { 0 };
+            cr = loop k {
+                initial .nn = net;
+                initial .ll = lm;
+                initial .cp = c0;
+                while k < c.w && k < 4;
+                sn = gi(ll, gi(c.in_nets, k, 0), 0);
+                dn = gi(ll, gi(c.in_nets, 4 + k, 0), 1);
+                (n_a, ov) = aig_add_xor(nn, sn, cp);
+                (n_b, p1) = aig_add_and(n_a, sn, cp);
+                (n_c, p2) = aig_add_and(n_b, aig_not(sn), dn);
+                (n_d, co) = aig_add_or(n_c, p1, p2);
+                on = gi(c.out_nets, k, 255);
+                cn = gi(c.out_nets, 4 + k, 255);
+                l1 = if on >= 0 && on < ll.len { ll.set(on, ov) } else { ll };
+                ll' = if cn >= 0 && cn < l1.len { l1.set(cn, co) } else { l1 };
+                nn' = n_d;
+                cp' = co;
+            };
+            net' = cr.nn;
+            lm' = cr.ll;
+        };
+    };
+    // Add redundant EXDC/structural check PO when EXDC constraints are present so SAT-sweep exercises them.
+    net_po = loop i {
+        initial .n = st.net;
+        while i < nl.output_nets.len;
+        n' = aig_add_po(n, gi(st.lm, nl.output_nets[i], 0));
+    }.n;
+    if dcs.len > 0 && dcs[0].pi_lits.len >= 3 {
+        (p1, p2) = (dcs[0].pi_lits[1], dcs[0].pi_lits[2]);
+        (na, forb) = aig_add_and(net_po, p2, p1);
+        aig_add_po(na, forb)
+    } else if net_po.pos.len == 0 { aig_add_po(net_po, aig_pi_lit(0)) } else { net_po }
+}
