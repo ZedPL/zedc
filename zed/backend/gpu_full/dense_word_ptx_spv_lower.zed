@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) GPU CUDA PTX 8.0 (`sm_80`) and Vulkan 1.3 SPIR-V 1.6 32-bit word-granularity
+//! `@dense` bit-packed array lowerer (`zed/backend/gpu_full/dense_word_ptx_spv_lower.zed`).
+//!
+//! Enforces strictly 4-byte aligned `u32` backing words (`alloc_bytes = alloc_words * 4`, `+1` zero `u32`
+//! guard word for non-pow2 `W in 1..=32` when `len > 0`), PTX `bfe.u32`/`bfe.s32` + `shf.r.wrap.b32`, SPIR-V
+//! `OpBitFieldUExtract`/`OpBitFieldSExtract`/`OpBitFieldInsert`, and `atomicCAS` (`atom.global.cas.b32` /
+//! `OpAtomicCompareExchange`) write paths guarding high-word updates so the guard word is never written.
+
+PortCaps = [];
+
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import kernel_verify_pdom.{SPV_CAP, SPV_EM, SPV_OP};
+import ptx_cuda_verify.{kv_verify_ptx_text};
+import x64_full.bytes_util.{append_ints, si};
+import zir_spv_emit_meta.{SPV_GLSL, SPV_HDR, op_w, w1, w2, w3, w4, w5, w6};
+
+/// Fail-closed error atoms returned by GPU `@dense` word-granularity planning and lowering.
+type DenseGpuErr = #invalidWidth
+    | #invalidLen
+    | #misalignedBacking
+    | #invalidLocalSize
+    | #outOfBounds
+    | #verifyFailed;
+
+/// Normative 32-bit GPU `@dense` word-backing layout (`word_bits = 32`, `word_bytes = 4`).
+struct DenseGpuLayout {
+    width: int,
+    len: int,
+    signed_elem: bool,
+    word_bits: int,
+    word_bytes: int,
+    buffer_align: int,
+    is_pow2_div: bool,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+}
+
+/// Specification for emitting a PTX 8.0 or SPIR-V 1.6 `@dense` word-granularity compute kernel.
+struct DenseGpuSpec {
+    width: int,
+    len: int,
+    signed_elem: bool = false,
+    base_align: int = 4,
+    local_size: int = 64,
+    entry_name: Utf8String = "dense_word_kernel",
+}
+
+/// Instrumented 32-bit word reference buffer modeling GPU `@dense` reads, `atomicCAS` writes, and guard word.
+struct DenseGpuBuf {
+    layout: DenseGpuLayout,
+    words: [int],
+    max_read_word: int,
+    max_write_word: int,
+    guard_touched_on_write: bool,
+    cas_ops: int,
+}
+
+/// Public SPIR-V bitfield and atomic opcodes emitted by this lowerer.
+DENSE_GPU_SPV_OP = {
+    #OpBitFieldInsert -> 201,
+    #OpBitFieldSExtract -> 202,
+    #OpBitFieldUExtract -> 203,
+    #OpAtomicCompareExchange -> 230,
+    #OpAtomicAnd -> 238,
+    #OpAtomicOr -> 239,
+};
+
+local DG_K = { #u32_mask -> 4294967295, #byte_mask -> 255, #max_wg -> 1024, #ascii_0 -> 48 };
+
+/// Fixed SPIR-V IDs for declarations and shared entry SSA values (`gid`, `w`, `sh`, `ptr_lo`).
+local DG_ID = {
+    #glsl -> 1,
+    #main -> 2,
+    #void -> 3,
+    #fn -> 4,
+    #bool -> 5,
+    #u32 -> 6,
+    #v3u -> 7,
+    #pin_v3 -> 8,
+    #rt -> 9,
+    #sb -> 10,
+    #psb -> 11,
+    #pu32 -> 12,
+    #var_gid -> 13,
+    #var_words -> 14,
+    #var_elems -> 15,
+    #c_0 -> 16,
+    #c_1 -> 17,
+    #c_5 -> 18,
+    #c_31 -> 19,
+    #c_32 -> 20,
+    #c_w -> 21,
+    #c_len -> 22,
+    #c_scope -> 23,
+    #c_sem -> 24,
+    #l_ent -> 25,
+    #l_body -> 26,
+    #l_exit -> 27,
+    #s_gv -> 28,
+    #s_gid -> 29,
+    #s_inb -> 30,
+    #s_bp -> 31,
+    #s_w -> 32,
+    #s_sh -> 33,
+    #s_plo -> 34,
+    #dyn -> 35,
+};
+
+local dg_uint_str(n: int) -> Utf8String = if n < 10 { from_codepoint(DG_K[#ascii_0] + n mod 10) } else {
+    dg_uint_str(n div 10) ++ from_codepoint(DG_K[#ascii_0] + n mod 10)
+};
+
+local dg_u32(v: int) -> int = bitAnd(v, DG_K[#u32_mask]);
+
+local dg_w_mask(w: int) -> int = if w >= 32 { DG_K[#u32_mask] } else { shl(1, w) - 1 };
+
+local dg_gw(ws: [int], i: int) -> int = if i >= 0 && i < ws.len { ws[i] else #outOfBounds -> 0 } else { 0 };
+
+local dg_sw(ws: [int], i: int, v: int) -> [int] = if i >= 0 && i < ws.len {
+    ws.set(i, dg_u32(v)) else #outOfBounds -> ws
+} else { ws };
+
+/// Computes the normative 32-bit GPU `@dense` word layout and `+1` guard-word geometry.
+dense_gpu_plan_layout(width: int, len: int, signed_elem: bool, base_align: int) -> DenseGpuLayout
+    | DenseGpuErr {
+    if width < 1 || width > 32 { #invalidWidth } else if len < 0 { #invalidLen } else if base_align < 4
+        || base_align mod 4 != 0 { #misalignedBacking } else {
+        is_pow2 = (32 mod width else #divByZero -> 1) == 0;
+        total_bits = len * width;
+        data_words = if len == 0 { 0 } else { (total_bits + 31) div 32 };
+        guard_words = if len == 0 || is_pow2 { 0 } else { 1 };
+        alloc_words = data_words + guard_words;
+        DenseGpuLayout(
+            width:,
+            len:,
+            signed_elem:,
+            word_bits: 32,
+            word_bytes: 4,
+            buffer_align: 4,
+            is_pow2_div: is_pow2,
+            logical_bytes: shr(total_bits + 7, 3),
+            data_words:,
+            guard_words:,
+            alloc_words:,
+            alloc_bytes: alloc_words * 4,
+        )
+    }
+}
+
+/// Validates [spec] including strictly 4-byte backing alignment and warp-multiple workgroup size.
+dense_gpu_validate_spec(spec: DenseGpuSpec) -> DenseGpuLayout | DenseGpuErr {
+    if spec.local_size < 32 || spec.local_size > DG_K[#max_wg] || spec.local_size mod 32 != 0 {
+        #invalidLocalSize
+    } else { dense_gpu_plan_layout(spec.width, spec.len, spec.signed_elem, spec.base_align) }
+}
+
+local dg_ptx_hdr(entry: Utf8String, pb: Utf8String, xregs: Utf8String) -> Utf8String {
+    hdr = ".version 8.0\n.target sm_80\n.address_size 64\n\n.visible .entry "
+        ++ entry
+        ++ "(.param .u64 p_words, .param .u64 "
+        ++ pb
+        ++ ", .param .u32 p_len) {\n";
+    hdr
+        ++ "  .reg .pred %p_oob, %p_no_hi, %p_retry, %p_retry2;\n"
+        ++ "  .reg .b32 %r_tid, %r_ctaid, %r_ntid, %r_gid, %r_len, %r_bp, %r_w, %r_sh;\n"
+        ++ xregs
+        ++ "  .reg .b64 %rd_words, %rd_other, %rd_off, %rd_addr, %rd_hi, %rd_eoff, %rd_eaddr;\n"
+        ++ "  ld.param.u64 %rd_words, [p_words];\n  ld.param.u64 %rd_other, ["
+        ++ pb
+        ++ "];\n  ld.param.u32 %r_len, [p_len];\n"
+        ++ "  mov.u32 %r_tid, %tid.x;\n  mov.u32 %r_ctaid, %ctaid.x;\n  mov.u32 %r_ntid, %ntid.x;\n"
+        ++ "  mad.lo.u32 %r_gid, %r_ctaid, %r_ntid, %r_tid;\n"
+        ++ "  setp.ge.u32 %p_oob, %r_gid, %r_len;\n  @%p_oob bra L_EXIT;\n"
+}
+
+/// Emits a verified PTX 8.0 (`sm_80`) 32-bit word `@dense` load kernel (`bfe.u32`/`bfe.s32` and
+/// `shf.r.wrap.b32` for non-pow2 widths using the `+1` zero guard word).
+dense_gpu_emit_ptx_load(spec: DenseGpuSpec) -> Utf8String | DenseGpuErr = match dense_gpu_validate_spec(
+    spec,
+) {
+    (lay is DenseGpuLayout) -> {
+        ws = dg_uint_str(lay.width);
+        bfe = if lay.signed_elem { "bfe.s32" } else { "bfe.u32" };
+        sto = if lay.signed_elem { "st.global.s32" } else { "st.global.u32" };
+        ext = if lay.is_pow2_div {
+            "  ld.global.u32 %r_lo, [%rd_addr];\n  " ++ bfe ++ " %r_val, %r_lo, %r_sh, " ++ ws ++ ";\n"
+        } else {
+            "  ld.global.u32 %r_lo, [%rd_addr];\n  ld.global.u32 %r_hi, [%rd_addr + 4];\n"
+                ++ "  shf.r.wrap.b32 %r_comb, %r_lo, %r_hi, %r_sh;\n  "
+                ++ bfe
+                ++ " %r_val, %r_comb, 0, "
+                ++ ws
+                ++ ";\n"
+        };
+        ptx = dg_ptx_hdr(spec.entry_name, "p_out", "  .reg .b32 %r_lo, %r_hi, %r_comb, %r_val;\n")
+            ++ "  mul.lo.u32 %r_bp, %r_gid, "
+            ++ ws
+            ++ ";\n  shr.u32 %r_w, %r_bp, 5;\n  and.b32 %r_sh, %r_bp, 31;\n"
+            ++ "  mul.wide.u32 %rd_off, %r_w, 4;\n  add.u64 %rd_addr, %rd_words, %rd_off;\n"
+            ++ ext
+            ++ "  mul.wide.u32 %rd_eoff, %r_gid, 4;\n  add.u64 %rd_eaddr, %rd_other, %rd_eoff;\n  "
+            ++ sto
+            ++ " [%rd_eaddr], %r_val;\nL_EXIT:\n  ret;\n}\n";
+        match kv_verify_ptx_text(ptx) { (n is int) -> ptx, _ -> #verifyFailed }
+    },
+    (e is DenseGpuErr) -> e,
+};
+
+local dg_ptx_hi_cas(ws: Utf8String) -> Utf8String = "  add.u32 %r_end, %r_sh, "
+    ++ ws
+    ++ ";\n  setp.le.u32 %p_no_hi, %r_end, 32;\n  @%p_no_hi bra L_EXIT;\n"
+    ++ "  sub.u32 %r_hib, %r_end, 32;\n  sub.u32 %r_hsh, 32, %r_sh;\n"
+    ++ "  shl.b32 %r_hm, 1, %r_hib;\n  sub.u32 %r_hm, %r_hm, 1;\n  not.b32 %r_hnm, %r_hm;\n"
+    ++ "  shr.u32 %r_hi, %r_val, %r_hsh;\n  add.u64 %rd_hi, %rd_addr, 4;\n"
+    ++ "  ld.global.u32 %r_o2, [%rd_hi];\nL_CAS_HI:\n  and.b32 %r_c2, %r_o2, %r_hnm;\n"
+    ++ "  or.b32 %r_n2, %r_c2, %r_hi;\n  atom.global.cas.b32 %r_p2, [%rd_hi], %r_o2, %r_n2;\n"
+    ++ "  setp.ne.u32 %p_retry2, %r_p2, %r_o2;\n  mov.b32 %r_o2, %r_p2;\n  @%p_retry2 bra L_CAS_HI;\n";
+
+/// Emits a verified PTX 8.0 (`sm_80`) 32-bit word `@dense` concurrent `atomicCAS` store kernel
+/// (`atom.global.cas.b32`, guarding high-word CAS on `sh + W > 32` so the guard word is never written).
+dense_gpu_emit_ptx_store_cas(spec: DenseGpuSpec) -> Utf8String | DenseGpuErr = match dense_gpu_validate_spec(
+    spec,
+) {
+    (lay is DenseGpuLayout) -> {
+        (ws, wm) = (dg_uint_str(lay.width), dg_uint_str(dg_w_mask(lay.width)));
+        regs = "  .reg .b32 %r_raw, %r_val, %r_lm, %r_nm, %r_li, %r_old, %r_clr, %r_new, %r_prv;\n"
+            ++ "  .reg .b32 %r_end, %r_hib, %r_hsh, %r_hm, %r_hnm, %r_hi, %r_o2, %r_c2, %r_n2, %r_p2;\n";
+        hi = if lay.is_pow2_div { "" } else { dg_ptx_hi_cas(ws) };
+        ptx = dg_ptx_hdr(spec.entry_name, "p_vals", regs)
+            ++ "  mul.wide.u32 %rd_eoff, %r_gid, 4;\n  add.u64 %rd_eaddr, %rd_other, %rd_eoff;\n"
+            ++ "  ld.global.u32 %r_raw, [%rd_eaddr];\n  bfe.u32 %r_val, %r_raw, 0, "
+            ++ ws
+            ++ ";\n  mul.lo.u32 %r_bp, %r_gid, "
+            ++ ws
+            ++ ";\n  shr.u32 %r_w, %r_bp, 5;\n  and.b32 %r_sh, %r_bp, 31;\n"
+            ++ "  mul.wide.u32 %rd_off, %r_w, 4;\n  add.u64 %rd_addr, %rd_words, %rd_off;\n"
+            ++ "  shl.b32 %r_lm, "
+            ++ wm
+            ++ ", %r_sh;\n  not.b32 %r_nm, %r_lm;\n  shl.b32 %r_li, %r_val, %r_sh;\n"
+            ++ "  ld.global.u32 %r_old, [%rd_addr];\nL_CAS_LO:\n  and.b32 %r_clr, %r_old, %r_nm;\n"
+            ++ "  or.b32 %r_new, %r_clr, %r_li;\n  atom.global.cas.b32 %r_prv, [%rd_addr], %r_old, %r_new;\n"
+            ++ "  setp.ne.u32 %p_retry, %r_prv, %r_old;\n  mov.b32 %r_old, %r_prv;\n"
+            ++ "  @%p_retry bra L_CAS_LO;\n"
+            ++ hi
+            ++ "L_EXIT:\n  ret;\n}\n";
+        match kv_verify_ptx_text(ptx) { (n is int) -> ptx, _ -> #verifyFailed }
+    },
+    (e is DenseGpuErr) -> e,
+};
+
+local dg_spv_decls(lay: DenseGpuLayout, ls: int) -> [int] {
+    (id, op, u) = (DG_ID, SPV_OP, DG_ID[#u32]);
+    x0 = w2([SPV_HDR[#magic], SPV_HDR[#ver], SPV_HDR[#gen], 0, 0], op[#OpCapability], SPV_CAP[#Shader]);
+    x1 = w6(x0, op[#OpExtInstImport], id[#glsl], SPV_GLSL[#w0], SPV_GLSL[#w1], SPV_GLSL[#w2], 0);
+    x2 = w6(
+        w3(x1, op[#OpMemoryModel], 0, 1),
+        op[#OpEntryPoint],
+        5,
+        id[#main],
+        SPV_HDR[#main],
+        0,
+        id[#var_gid],
+    );
+    x3 = w6(x2, op[#OpExecutionMode], id[#main], SPV_EM[#LocalSize], ls, 1, 1);
+    x4 = w4(w4(x3, op[#OpDecorate], id[#var_gid], 11, 28), op[#OpDecorate], id[#rt], 6, 4);
+    x5 = w5(w3(x4, op[#OpDecorate], id[#sb], 2), op[#OpMemberDecorate], id[#sb], 0, 35, 0);
+    x6 = w4(w4(x5, op[#OpDecorate], id[#var_words], 34, 0), op[#OpDecorate], id[#var_words], 33, 0);
+    x7 = w4(w4(x6, op[#OpDecorate], id[#var_elems], 34, 0), op[#OpDecorate], id[#var_elems], 33, 1);
+    x8 = w2(
+        w3(w2(x7, op[#OpTypeVoid], id[#void]), op[#OpTypeFunction], id[#fn], id[#void]),
+        op[#OpTypeBool],
+        id[#bool],
+    );
+    x9 = w4(w4(x8, op[#OpTypeInt], u, 32, 0), op[#OpTypeVector], id[#v3u], u, 3);
+    y0 = w3(w4(x9, op[#OpTypePointer], id[#pin_v3], 1, id[#v3u]), op[#OpTypeRuntimeArray], id[#rt], u);
+    y1 = w4(w3(y0, op[#OpTypeStruct], id[#sb], id[#rt]), op[#OpTypePointer], id[#psb], 12, id[#sb]);
+    y2 = w4(y1, op[#OpTypePointer], id[#pu32], 12, u);
+    y3 = w4(y2, op[#OpVariable], id[#pin_v3], id[#var_gid], 1);
+    y4 = w4(y3, op[#OpVariable], id[#psb], id[#var_words], 12);
+    y5 = w4(y4, op[#OpVariable], id[#psb], id[#var_elems], 12);
+    y6 = w4(w4(y5, op[#OpConstant], u, id[#c_0], 0), op[#OpConstant], u, id[#c_1], 1);
+    y7 = w4(w4(y6, op[#OpConstant], u, id[#c_5], 5), op[#OpConstant], u, id[#c_31], 31);
+    y8 = w4(w4(y7, op[#OpConstant], u, id[#c_32], 32), op[#OpConstant], u, id[#c_w], lay.width);
+    y9 = w4(w4(y8, op[#OpConstant], u, id[#c_len], lay.len), op[#OpConstant], u, id[#c_scope], 1);
+    w4(y9, op[#OpConstant], u, id[#c_sem], 0)
+}
+
+local dg_spv_entry(lay: DenseGpuLayout, ls: int) -> [int] {
+    (id, op, u) = (DG_ID, SPV_OP, DG_ID[#u32]);
+    e0 = w5(dg_spv_decls(lay, ls), op[#OpFunction], id[#void], id[#main], 0, id[#fn]);
+    e1 = w4(w2(e0, op[#OpLabel], id[#l_ent]), op[#OpLoad], id[#v3u], id[#s_gv], id[#var_gid]);
+    e2 = w5(e1, op[#OpCompositeExtract], u, id[#s_gid], id[#s_gv], 0);
+    e3 = w3(
+        w5(e2, op[#OpULessThan], id[#bool], id[#s_inb], id[#s_gid], id[#c_len]),
+        op[#OpSelectionMerge],
+        id[#l_exit],
+        0,
+    );
+    e4 = w2(
+        w4(e3, op[#OpBranchConditional], id[#s_inb], id[#l_body], id[#l_exit]),
+        op[#OpLabel],
+        id[#l_body],
+    );
+    e5 = w5(e4, op[#OpIMul], u, id[#s_bp], id[#s_gid], id[#c_w]);
+    e6 = w5(e5, op[#OpShiftRightLogical], u, id[#s_w], id[#s_bp], id[#c_5]);
+    e7 = w5(e6, op[#OpBitwiseAnd], u, id[#s_sh], id[#s_bp], id[#c_31]);
+    w6(e7, op[#OpAccessChain], id[#pu32], id[#s_plo], id[#var_words], id[#c_0], id[#s_w])
+}
+
+local dg_spv_fin(body: [int], bound: int) -> [int] | DenseGpuErr {
+    ws = si(body, 3, bound);
+    match kv_verify_spirv_words(ws) {
+        (a is KvSpirvAudit) -> if a.inst_count > 0 { ws } else { #verifyFailed },
+        _ -> #verifyFailed,
+    }
+}
+
+/// Emits a verified Vulkan 1.3 SPIR-V 1.6 binary 32-bit word `@dense` load shader (`OpBitFieldUExtract` /
+/// `OpBitFieldSExtract`, strictly 4-byte `ArrayStride = 4` SSBO words).
+dense_gpu_emit_spv_load(spec: DenseGpuSpec) -> [int] | DenseGpuErr = match dense_gpu_validate_spec(spec) {
+    (lay is DenseGpuLayout) -> {
+        (id, op, b, u) = (DG_ID, SPV_OP, DG_ID[#dyn], DG_ID[#u32]);
+        ext = if lay.signed_elem { DENSE_GPU_SPV_OP[#OpBitFieldSExtract] } else {
+            DENSE_GPU_SPV_OP[#OpBitFieldUExtract]
+        };
+        f0 = w4(dg_spv_entry(lay, spec.local_size), op[#OpLoad], u, b, id[#s_plo]);
+        (f1, vid, nxt) = if lay.is_pow2_div {
+            (w6(f0, ext, u, b + 1, b, id[#s_sh], id[#c_w]), b + 1, b + 2)
+        } else {
+            k0 = w5(f0, op[#OpIAdd], u, b + 1, id[#s_w], id[#c_1]);
+            k1 = w6(k0, op[#OpAccessChain], id[#pu32], b + 2, id[#var_words], id[#c_0], b + 1);
+            k2 = w4(k1, op[#OpLoad], u, b + 3, b + 2);
+            k3 = w5(k2, op[#OpShiftRightLogical], u, b + 4, b, id[#s_sh]);
+            k4 = w5(k3, op[#OpISub], u, b + 5, id[#c_32], id[#s_sh]);
+            k5 = w5(k4, op[#OpShiftLeftLogical], u, b + 6, b + 3, b + 5);
+            k6 = w5(k5, op[#OpIEqual], id[#bool], b + 7, id[#s_sh], id[#c_0]);
+            k7 = w6(k6, op[#OpSelect], u, b + 8, b + 7, id[#c_0], b + 6);
+            k8 = w5(k7, op[#OpBitwiseOr], u, b + 9, b + 4, b + 8);
+            (w6(k8, ext, u, b + 10, b + 9, id[#c_0], id[#c_w]), b + 10, b + 11)
+        };
+        f2 = w6(f1, op[#OpAccessChain], id[#pu32], nxt, id[#var_elems], id[#c_0], id[#s_gid]);
+        f3 = w2(w3(f2, op[#OpStore], nxt, vid), op[#OpBranch], id[#l_exit]);
+        dg_spv_fin(w1(w1(w2(f3, op[#OpLabel], id[#l_exit]), op[#OpReturn]), op[#OpFunctionEnd]), nxt + 1)
+    },
+    (e is DenseGpuErr) -> e,
+};
+
+local dg_spv_cas(win: [int], b: int, ptr: int, val: int, off: int, cnt: int, ld: int) -> ([int], int) {
+    (id, op, u) = (DG_ID, SPV_OP, DG_ID[#u32]);
+    (lh, lc, cur, nx, prv, eq) = (b, b + 1, b + 2, b + 3, b + 4, b + 5);
+    c0 = w4(w2(w2(win, op[#OpBranch], lh), op[#OpLabel], lh), op[#OpLoad], u, cur, ptr);
+    c1 = append_ints(c0, [op_w(7, DENSE_GPU_SPV_OP[#OpBitFieldInsert]), u, nx, cur, val, off, cnt]);
+    cas_op = op_w(9, DENSE_GPU_SPV_OP[#OpAtomicCompareExchange]);
+    c2 = append_ints(c1, [cas_op, u, prv, ptr, id[#c_scope], id[#c_sem], id[#c_sem], nx, cur]);
+    c3 = w4(w5(c2, op[#OpIEqual], id[#bool], eq, prv, cur), op[#OpLoopMerge], ld, lc, 0);
+    c4 = w2(w2(w4(c3, op[#OpBranchConditional], eq, ld, lc), op[#OpLabel], lc), op[#OpBranch], lh);
+    (w2(c4, op[#OpLabel], ld), b + 6)
+}
+
+/// Emits a verified Vulkan 1.3 SPIR-V 1.6 binary 32-bit word `@dense` concurrent `atomicCAS` store shader
+/// (`OpBitFieldInsert` + `OpAtomicCompareExchange`, guarding high-word CAS on `sh + W > 32`).
+dense_gpu_emit_spv_store_cas(spec: DenseGpuSpec) -> [int] | DenseGpuErr = match dense_gpu_validate_spec(
+    spec,
+) {
+    (lay is DenseGpuLayout) -> {
+        (id, op, b, u) = (DG_ID, SPV_OP, DG_ID[#dyn], DG_ID[#u32]);
+        f0 = w6(
+            dg_spv_entry(lay, spec.local_size),
+            op[#OpAccessChain],
+            id[#pu32],
+            b,
+            id[#var_elems],
+            id[#c_0],
+            id[#s_gid],
+        );
+        f1 = w4(f0, op[#OpLoad], u, b + 1, b);
+        (f2, lcnt, n1) = if lay.is_pow2_div { (f1, id[#c_w], b + 3) } else {
+            t0 = w5(f1, op[#OpISub], u, b + 3, id[#c_32], id[#s_sh]);
+            t1 = w5(t0, op[#OpULessThan], id[#bool], b + 4, id[#c_w], b + 3);
+            (w6(t1, op[#OpSelect], u, b + 5, b + 4, id[#c_w], b + 3), b + 5, b + 6)
+        };
+        (f3, n2) = dg_spv_cas(f2, n1, id[#s_plo], b + 1, id[#s_sh], lcnt, b + 2);
+        (f4, n3) = if lay.is_pow2_div { (w2(f3, op[#OpBranch], id[#l_exit]), n2) } else {
+            h0 = w5(f3, op[#OpIAdd], u, n2, id[#s_sh], id[#c_w]);
+            h1 = w5(h0, op[#OpUGreaterThan], id[#bool], n2 + 1, n2, id[#c_32]);
+            h2 = w4(
+                w3(h1, op[#OpSelectionMerge], id[#l_exit], 0),
+                op[#OpBranchConditional],
+                n2 + 1,
+                n2 + 2,
+                id[#l_exit],
+            );
+            h3 = w5(w2(h2, op[#OpLabel], n2 + 2), op[#OpISub], u, n2 + 4, n2, id[#c_32]);
+            h4 = w5(h3, op[#OpISub], u, n2 + 5, id[#c_32], id[#s_sh]);
+            h5 = w5(h4, op[#OpShiftRightLogical], u, n2 + 6, b + 1, n2 + 5);
+            h6 = w5(h5, op[#OpIAdd], u, n2 + 7, id[#s_w], id[#c_1]);
+            h7 = w6(h6, op[#OpAccessChain], id[#pu32], n2 + 8, id[#var_words], id[#c_0], n2 + 7);
+            (h8, na) = dg_spv_cas(h7, n2 + 9, n2 + 8, n2 + 6, id[#c_0], n2 + 4, n2 + 3);
+            (w2(h8, op[#OpBranch], id[#l_exit]), na)
+        };
+        dg_spv_fin(w1(w1(w2(f4, op[#OpLabel], id[#l_exit]), op[#OpReturn]), op[#OpFunctionEnd]), n3)
+    },
+    (e is DenseGpuErr) -> e,
+};
+
+/// Allocates a zero-initialized 32-bit word `@dense` GPU reference buffer (including `+1` guard word).
+dense_gpu_buf_new(width: int, len: int, signed_elem: bool) -> DenseGpuBuf | DenseGpuErr {
+    match dense_gpu_plan_layout(width, len, signed_elem, 4) {
+        (lay is DenseGpuLayout) -> DenseGpuBuf(
+            layout: lay,
+            words: for _ in 0..<lay.alloc_words { 0 },
+            max_read_word: -1,
+            max_write_word: -1,
+            guard_touched_on_write: false,
+            cas_ops: 0,
+        ),
+        (e is DenseGpuErr) -> e,
+    }
+}
+
+/// Simulates exact GPU 32-bit word `@dense` read (`bfe.u32`/`bfe.s32` + `shf.r.wrap.b32` / SPIR-V extract).
+dense_gpu_word_get(buf: DenseGpuBuf, idx: int) -> (DenseGpuBuf, int) | DenseGpuErr {
+    lay = buf.layout;
+    if idx < 0 || idx >= lay.len { #outOfBounds } else {
+        (w, sh) = (shr(idx * lay.width, 5), bitAnd(idx * lay.width, 31));
+        lo = dg_gw(buf.words, w);
+        (raw, hi_rd) = if lay.is_pow2_div { (bitAnd(shr(lo, sh), dg_w_mask(lay.width)), w) } else {
+            hi = dg_gw(buf.words, w + 1);
+            hp = if sh == 0 { 0 } else { dg_u32(shl(hi, 32 - sh)) };
+            (bitAnd(bitOr(shr(lo, sh), hp), dg_w_mask(lay.width)), w + 1)
+        };
+        val = if lay.signed_elem {
+            sb = shl(1, lay.width - 1);
+            if bitAnd(raw, sb) != 0 { raw - shl(1, lay.width) } else { raw }
+        } else { raw };
+        (buf with { max_read_word = if hi_rd > buf.max_read_word { hi_rd } else { buf.max_read_word } }, val)
+    }
+}
+
+/// Simulates exact GPU 32-bit word `@dense` concurrent `atomicCAS` write (`OpBitFieldInsert` + CAS), guarding
+/// high-word writes on `sh + W > 32` so the `+1` guard word is never written.
+dense_gpu_word_set_cas(buf: DenseGpuBuf, idx: int, val: int) -> DenseGpuBuf | DenseGpuErr {
+    lay = buf.layout;
+    if idx < 0 || idx >= lay.len { #outOfBounds } else {
+        (w, sh, v) = (
+            shr(idx * lay.width, 5),
+            bitAnd(idx * lay.width, 31),
+            bitAnd(val, dg_w_mask(lay.width)),
+        );
+        lo_m = dg_u32(shl(dg_w_mask(lay.width), sh));
+        lo_n = dg_u32(bitOr(bitAnd(dg_gw(buf.words, w), dg_u32(bitNot(lo_m))), shl(v, sh)));
+        (ws1, gt1, mw1) = (
+            dg_sw(buf.words, w, lo_n),
+            buf.guard_touched_on_write || w >= lay.data_words,
+            if w > buf.max_write_word { w } else { buf.max_write_word },
+        );
+        if !lay.is_pow2_div && sh + lay.width > 32 {
+            (hm, hi_ins) = (dg_w_mask(sh + lay.width - 32), shr(v, 32 - sh));
+            hi_n = dg_u32(bitOr(bitAnd(dg_gw(ws1, w + 1), dg_u32(bitNot(hm))), hi_ins));
+            buf with {
+                words = dg_sw(ws1, w + 1, hi_n),
+                max_write_word = if w + 1 > mw1 { w + 1 } else { mw1 },
+                guard_touched_on_write = gt1 || w + 1 >= lay.data_words,
+                cas_ops = buf.cas_ops + 2,
+            }
+        } else {
+            buf with {
+                words = ws1,
+                max_write_word = mw1,
+                guard_touched_on_write = gt1,
+                cas_ops = buf.cas_ops + 1,
+            }
+        }
+    }
+}
+
+/// Checks the canonical tail-zero invariant: all bits `b >= len * W` (including guard word) are `0`.
+dense_gpu_tail_zero_ok(buf: DenseGpuBuf) -> bool {
+    lay = buf.layout;
+    if buf.words.len != lay.alloc_words { false } else if lay.len == 0 { buf.words.len == 0 } else {
+        rem = bitAnd(lay.len * lay.width, 31);
+        t_ok = if rem == 0 { true } else { shr(dg_gw(buf.words, lay.data_words - 1), rem) == 0 };
+        g_ok = if lay.guard_words == 0 { true } else { dg_gw(buf.words, lay.data_words) == 0 };
+        t_ok && g_ok
+    }
+}
+
+/// Exports the first `logical_bytes` of [buf] in canonical little-endian byte order for cross-width parity.
+dense_gpu_to_le_bytes(buf: DenseGpuBuf) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < buf.layout.logical_bytes;
+    b = bitAnd(shr(dg_gw(buf.words, shr(i, 2)), bitAnd(i, 3) * 8), DG_K[#byte_mask]);
+    out*.push(b);
+}.out;
