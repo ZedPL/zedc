@@ -351,13 +351,26 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
   - **Witness-certified bijectivity and strict semantic invariance:** Every non-trivial layout transformation is verified via Witness Catalog Entries 2, 7, 8, or 10 ([Collections and Remapping §3.2](../03-core-calculus-and-semantics/03-collections-and-remapping.md#fixed-spec-versioned-injectivity-witness-catalog)). Because `layout(...)` is strictly a `#hint` facet, physical tiling, striding, or swizzling **never alters logical keypaths, indexing, `==`, or wire serialization**; remapping/transposing axes (`a as (r -> c -> x) into (c -> r -> x)`) updates layout metadata with zero data copy, and FFI/port declarations enforce explicit wire layouts regardless of `layout(...)`.
 - **Certified fast bilinear lowering:** Checked-in finite bilinear reduction schemes carrying `BilinearCert` witnesses (Gauss 3-multiply `complex`, de Groote 8-multiply `quat`, Karatsuba/Toom–Cook below NTT crossover, and Strassen–Winograd $2 \times 2$ recursion above checked-in `@equivalent` crossovers) fire automatically **only** on exact rings (`int`, `rat`, modular integers) where addition and multiplication are exact. On IEEE float carriers (`f64`/`f32`/`f16`/`bf16`), fast bilinear rewrites are strictly forbidden by default (preserving bit-exact IEEE semantics) and admitted **only** under explicit `@approx(...)` with both a `BilinearCert` and a verified `FPTaylor` error-bound proof. Border-rank ($`\varepsilon \to 0`$) degenerations and online tensor-rank search are never admitted.
 
-### 8.5 Packed Unboxed `[f32]` Arrays, Native `f32` Hardware Ops, and SIMD Auto-Vectorization
+### 8.5 Unified Packed Primitive, Hurwitz Algebra, `@unboxed`, and `@dense` Arrays
 
-**Normative.** Single-precision arrays `[f32]` and scalar `f32` expressions lower directly to compact 4-byte storage and native single-precision hardware instructions without widening to 64-bit boxed slots:
+**Normative.** Every primitive numeric type, all three higher Hurwitz normed division algebras (`complex`, `quat`, `oct`), flat `@unboxed` structs, and opt-in `@dense` bit-packed arrays lower directly to contiguous unboxed storage (`elem_rc = 0`, **0 per-element heap allocations and 0 per-element Perceus RC ops**; only the array header is reference-counted):
 
-1. **Packed 4-byte unboxed `[f32]` backing (`S1_ARR_AUX_PACKED_F32`):** Contiguous `[f32]` arrays use the dedicated `S1_ARR_AUX_PACKED_F32` flat backing representation storing IEEE binary32 elements directly at **4 bytes per element** (`2×` cache and memory-bandwidth density versus 8-byte slots). Because `f32` is an unboxed scalar, the backing array carries `elem_rc = 0`, performing **0 per-element heap allocations and 0 per-element Perceus RC operations** on indexing, mutation, cloning, or teardown (only the array header itself is reference-counted). Backing storage is naturally aligned (at least 4-byte aligned, and vector-aligned for SIMD loops), enabling zero-copy `(const float *ptr, size_t len)` borrowing across `@foreign("c", ...)` calls ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
-2. **Native `f32` hardware ops:** Scalar `f32` arithmetic (`+`, `-`, `*`, `/`, `sqrt`, `fma`, comparisons, and conversions) emits native 32-bit IEEE 754 single-precision instructions directly (`addss`/`subss`/`mulss`/`divss`/`sqrtss`/`vfmadd231ss`/`ucomiss` on x86-64; `fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`/`fmadd`/`fcmp` on `s`-registers on ARM64) rather than promoting to `f64` and double-rounding. Unannotated `f32` operations preserve strict IEEE 754 single-precision rounding (ties-to-even, subnormals preserved, boundary-only canonical qNaN).
-3. **Cross-target `f32` SIMD auto-vectorization (ARM64 NEON `f32x4`, x86-64 AVX2 `f32x8`, RISC-V 64 RVV `e32`, and WebAssembly SIMD128 `f32x4`):** Counted loops over contiguous `S1_ARR_AUX_PACKED_F32` buffers with unit-stride access and proven bounds auto-vectorize into native single-precision SIMD lanes (fixed-width vector body + scalar cleanup tail for `len mod VL`, or vector-length-agnostic `vsetvli` strip-mining on RVV `e32`):
+| Array Element Family | Default Stride / Align | Backing Layout & Semantics |
+|---|---|---|
+| Sub-byte (`[bool]`, `[f4]`/`[fp4]`/`[nf4]`, `[u1..u7]`, `[i1..i7]`, `int[lo..=hi]` `<= 8b`) | **1 B** / 1 B | Default byte-addressable flat storage (single-instruction load/store, SIMD byte lanes, direct C FFI) |
+| 8-bit (`[u8]`, `[i8]`, `[f6e2m3]`, `[f6e3m2]`, `[f8*]`, `[e8m0]`) | **1 B** / 1 B | Exact 1-byte flat width; vector-aligned backing buffer |
+| 16-bit (`[u9..u16]`, `[i9..i16]`, `[f16]`, `[bf16]`, `int[lo..=hi]` `9..=16b`) | **2 B** / 2 B | Exact 2-byte flat width; vector-aligned backing buffer |
+| 32-bit (`[u17..u32]`, `[i17..i32]`, `[f32]`, `[tf32]`, `int[lo..=hi]` `17..=32b`) | **4 B** / 4 B | Exact 4-byte width (`S1_ARR_AUX_PACKED_F32` for `[f32]`, `2×` density vs 8 B slots) |
+| 64-bit / 128-bit (`[u33..u64]`, `[i33..i64]`, `[f64]`; `[u65..u128]`, `[i65..i128]`, `[f128]`) | **8 B** / 8 B; **16 B** / 16 B | Exact 8-byte (`S1_ARR_AUX_FLAT`) and 16-byte flat widths (includes `33..=128b` ranged `int`) |
+| Hurwitz `[complex(T)]` (`2×` scalar width) | `2 * sizeof(T)` / `alignof(T)` | Contiguous `(re, im)` pairs: `[complex(f32)]` = 8 B, `[complex(f64)]` = 16 B |
+| Hurwitz `[quat(T)]` (`4×` scalar width) | `4 * sizeof(T)` / `alignof(T)` | Contiguous `(w, i, j, k)`: `[quat(f32)]` = 16 B (128b SIMD), `[quat(f64)]` = 32 B |
+| Hurwitz `[oct(T)]` (`8×` scalar width) | `8 * sizeof(T)` / `alignof(T)` | Contiguous `(e0..e7)`: `[oct(f32)]` = 32 B, **`[oct(f64)]` = 64 B** (exact 64 B cache line) |
+| Flat `@unboxed` struct `[S]` | `sizeof(S)` / `alignof(S)` | Inline AoS (`S1_ARR_AUX_UNBOXED`, transitive non-RC scalar/Hurwitz/unboxed fields only) |
+| Opt-in `@dense [T]` (`@dense [bool]`, `@dense [f4]`, `@dense [int[0..=7]]`, `W`-bit) | Exact **`W` bits** (align 1 B) | Tight LSB-first bit packing: `bit_pos = idx * W`, `backing_bytes = (len * W + 7) >> 3` |
+
+1. **Unified byte-default packing and Hurwitz / `@unboxed` inline AoS:** Default `[T]` over sub-byte primitives (`bool`, `f4`/`fp4`/`nf4`, `u1..u7`, `i1..i7`, and ranged `int[lo..=hi]` fitting in `<= 8` bits) uses a **1-byte** stride so indexing avoids bit-shift/mask overhead and stays directly byte-addressable for SIMD and C FFI; all wider primitives use their exact `1`/`2`/`4`/`8`/`16` B widths. All three higher Hurwitz normed division algebras (`[complex(T)]` `2×`, `[quat(T)]` `4×`, `[oct(T)]` `8×` — e.g. `[oct(f64)]` = 64 B cache line) and `@unboxed` structs pack inline in contiguous AoS buffers with `elem_rc = 0` and natural alignment, enabling zero-copy `(const T *ptr, size_t len)` borrowing across `@foreign("c", ...)` calls ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+2. **Opt-in `@dense` exact bit-width packing:** Writing `@dense [T]` opts into exact bit-width storage (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \lceil \log_2(	ext{hi} - 	ext{lo} + 1) ceil`$ for ranged `int[lo..=hi]`). Element `idx` resides at LSB-first bit offset **`bit_pos = idx * W`** inside a buffer of **`backing_bytes = (len * W + 7) >> 3`** bytes with unused trailing bits in the final byte canonicalized to `0` (`elem_rc = 0`). Borrowing `@dense [T]` across C FFI as a typed element pointer `(const T *, size_t)` is **statically rejected at compile time**; `@borrowed` on `@dense [T]` lowers strictly to a raw-byte read-only slice `(const uint8_t *ptr, size_t byte_len)` ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+3. **Native `f32` hardware ops and cross-target SIMD auto-vectorization:** Scalar `f32` arithmetic emits native 32-bit IEEE 754 instructions (`addss`/`subss`/`mulss`/`divss`/`sqrtss`/`vfmadd231ss`/`ucomiss` on x86-64; `fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`/`fmadd`/`fcmp` on ARM64 `s`-registers) without promoting to `f64` or double-rounding. Counted unit-stride loops over contiguous packed buffers (such as `S1_ARR_AUX_PACKED_F32`) with proven bounds auto-vectorize into native SIMD lanes (vector body + scalar cleanup tail for `len mod VL`, or VLA `vsetvli` strip-mining on RVV):
 
 | Target Architecture | Vector Width | Strict IEEE Vector Ops (`a * b + c` uncontracted) | Explicit `fma` or `@approx`-Gated FMA |
 |---|---|---|---|
@@ -366,22 +379,19 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
 | **RISC-V 64 RVV** | `e32` (`SEW=32`, VLA `vsetvli`) | `vle32.v`, `vfadd.vv`, `vfsub.vv`, `vfmul.vv`, `vfdiv.vv`, `vfsqrt.v`, `vse32.v` | `vfmacc.vv` (fused multiply-add) |
 | **WebAssembly SIMD128** | `f32x4` (4 × 32-bit `v128`) | `v128.load`, `f32x4.splat`, `f32x4.add`, `f32x4.sub`, `f32x4.mul`, `f32x4.div`, `f32x4.sqrt`, `v128.store` | `f32x4.relaxed_madd` (`@approx` + relaxed-SIMD) |
 
-4. **`@approx`-gated FMA contraction discipline:** Under strict IEEE 754 default (§1), auto-vectorizing unannotated `a[i] * b[i] + c[i]` **MUST NOT** contract the multiply and add into a single-rounding FMA, because single-rounding FMA differs from two-rounding `fl(fl(a * b) + c)`; the vectorizer emits separate multiply and add vector instructions (`fmul.4s` + `fadd.4s` on ARM64 NEON, `vmulps` + `vaddps` on x86-64 AVX2, `vfmul.vv` + `vfadd.vv` on RVV `e32`, `f32x4.mul` + `f32x4.add` on WebAssembly SIMD128). Explicit `fma(a[i], b[i], c[i])` lowers directly to single-rounding IEEE FMA where supported (`fmla.4s` / `vfmadd231ps` / `vfmacc.vv`), while contracting written `a[i] * b[i] + c[i]` (or reassociating horizontal reductions) into fused multiply-add is admitted **exclusively under `@approx(...)`** once `zed-verify` discharges the stated error budget (§4).
+4. **`@approx`-gated FMA contraction discipline:** Under strict IEEE 754 default (§1), auto-vectorizing unannotated `a[i] * b[i] + c[i]` **MUST NOT** contract the multiply and add into a single-rounding FMA, because single-rounding FMA differs from two-rounding `fl(fl(a * b) + c)`; the vectorizer emits separate multiply and add vector instructions (`fmul.4s` + `fadd.4s`, `vmulps` + `vaddps`, `vfmul.vv` + `vfadd.vv`, `f32x4.mul` + `f32x4.add`). Explicit `fma(a[i], b[i], c[i])` lowers directly to single-rounding IEEE FMA where supported (`fmla.4s` / `vfmadd231ps` / `vfmacc.vv`), while contracting written `a[i] * b[i] + c[i]` (or reassociating horizontal reductions) is admitted **exclusively under `@approx(...)`** once `zed-verify` discharges the stated error budget (§4).
 
-<pre><code><i>// Packed 4-byte [f32] (`S1_ARR_AUX_PACKED_F32`), strict IEEE vector loop:</i>
-<i>// lowers to NEON `f32x4`, AVX2 `f32x8`, RVV `e32`, or WASM SIMD128 `f32x4` without FMA contraction.</i>
-saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] = <b>for</b> i <b>in</b> 0..&lt;xs::len {
-    a * xs[i] + ys[i]
-};
+<pre><code><i>// Default 1 B byte-addressable [bool], 64 B cache-line [oct(f64)], and opt-in @dense bit packing:</i>
+<b>type</b> MaskBytes  = [<b>bool</b>];                     <i>// 1 B/elem (direct byte loads &amp; SIMD byte lanes)</i>
+<b>type</b> OctCache   = [oct(<b>f64</b>)];                 <i>// 64 B/elem (8 x 8 B = 1 CPU cache line)</i>
+<b>type</b> BitMask    = <b><i>@dense</i></b> [<b>bool</b>];              <i>// W = 1: bit_pos = idx, bytes = (len + 7) &gt;&gt; 3</i>
+<b>type</b> NibbleWts  = <b><i>@dense</i></b> [<b>f4</b>];                <i>// W = 4: bit_pos = idx * 4, bytes = (len * 4 + 7) &gt;&gt; 3</i>
+<b>type</b> OctalCodes = <b><i>@dense</i></b> [<b>int</b>[0..=7]];        <i>// W = 3: bit_pos = idx * 3, bytes = (len * 3 + 7) &gt;&gt; 3</i>
 
-<i>// Opt-in `@approx` permits fused `fmla.4s` (ARM64 NEON) / `vfmadd231ps` (x86-64 AVX2):</i>
-saxpyFast(
-    a: <b>f32</b>[-1024.0..=1024.0],
-    xs: [<b>f32</b>[-1024.0..=1024.0]],
-    ys: [<b>f32</b>[-1024.0..=1024.0]],
-) -&gt; [<b>f32</b>] = <b>for</b> i <b>in</b> 0..&lt;xs::len {
-    <b><i>@approx</i></b>(relErr: 1e-6) (a * xs[i] + ys[i])
-};</code></pre>
+<i>// Packed 4 B [f32] (`S1_ARR_AUX_PACKED_F32`): strict IEEE vector loop vs @approx-gated FMA:</i>
+saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] = <b>for</b> i <b>in</b> 0..&lt;xs::len { a * xs[i] + ys[i] };
+saxpyFast(a: <b>f32</b>[-1024.0..=1024.0], xs: [<b>f32</b>[-1024.0..=1024.0]], ys: [<b>f32</b>[-1024.0..=1024.0]]) -&gt; [<b>f32</b>] =
+    <b>for</b> i <b>in</b> 0..&lt;xs::len { <b><i>@approx</i></b>(relErr: 1e-6) (a * xs[i] + ys[i]) };</code></pre>
 
 ---
 
