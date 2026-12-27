@@ -1,0 +1,441 @@
+//! Shared pure evaluator, virtual-file script runner, shell `exit` parser, and RFC-8259 JSON string escaping
+//! helper for standalone `zedi` and `zedsh` CLI dispatchers (`PortCaps = []`).
+//!
+//! Backed by the real compiler parser (`syntax.parser`), `bins.cli_ast_eval`, `zedc.repl_multiline`, and
+//! `diag.text_util.json_quote_str` (ZERO `stage1_driver`, ZERO `os_dynlib`, ZERO FFI; passes both
+//! `stage2_latest` and strict `stage2_v21_s0`).
+
+PortCaps = [];
+
+import bins.cli_ast_eval.{cli_module_has_main, cli_strip_trailing_semi, eval_cli_module_main};
+import diag.text_util.{json_quote_str, str_trim};
+import intern.interner.{interner_new, interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import span.types.{file_id_new};
+import syntax.ast.{arena_decl};
+import syntax.parser.{parse_module_with_mode};
+import zedc.repl_multiline.{multi_line_buffer_flush_eof, multi_line_buffer_new, multi_line_buffer_push_line};
+import zedc_full.repl_key_decode.{desugar_reduce_for_eval};
+
+local EVAL_ERR_CODE: int[0..=255] = 1;
+
+local EXIT_SYNTAX_CODE: int[0..=255] = 2;
+
+local DQUOTE_BYTE = 34;
+
+local BSLASH_BYTE = 92;
+
+local LPAREN_BYTE = 40;
+
+local RPAREN_BYTE = 41;
+
+local LBRACE_BYTE = 123;
+
+local RBRACE_BYTE = 125;
+
+local LBRACK_BYTE = 91;
+
+local RBRACK_BYTE = 93;
+
+local PIPE_BYTE = 124;
+
+local GT_BYTE = 62;
+
+local SLASH_BYTE = 47;
+
+local STAR_BYTE = 42;
+
+local LF_BYTE = 10;
+
+local CR_BYTE = 13;
+
+local SEMI_BYTE = 59;
+
+local SPACE_BYTE = 32;
+
+local TAB_BYTE = 9;
+
+local MINUS_BYTE = 45;
+
+local ZERO_BYTE = 48;
+
+local NINE_BYTE = 57;
+
+/// Structured outcome produced by evaluating inline code, a virtual script, or a piped REPL session.
+struct PureCliEvalRes { exit_code: int[0..=255], stdout: Utf8String, stderr: Utf8String, used_interp: bool }
+
+/// Parsed result of checking whether a `zedsh` command is an `exit [N]` shell directive.
+type ShellExitDirective = #notExit | #exitStatus(int[0..=255]) | #exitErr(Utf8String);
+
+local struct PureReplSt { defs: [Utf8String], interp: bool }
+
+local slice_bytes(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+local to_exit_u8(n: int) -> int[0..=255] {
+    r = n mod 256;
+    u = if r < 0 then r + 256 else r;
+    if u >= 0 && u <= 255 then u else 0
+}
+
+local join_lines(xs: [Utf8String]) -> Utf8String = loop i {
+    initial .out = "";
+    while i < xs.len;
+    out' = if i == 0 then xs[i] else out ++ "\n" ++ xs[i];
+}.out;
+
+local parse_signed_dec(s: Utf8String) -> #some(int) | #none {
+    t = str_trim(s);
+    n = t.byte_len;
+    if n == 0 { #none } else {
+        neg = t.byte_at(0) == MINUS_BYTE;
+        start = if neg then 1 else 0;
+        if start >= n { #none } else {
+            st = loop i {
+                initial .acc = 0;
+                initial .ok = true;
+                while start + i < n && ok;
+                b = t.byte_at(start + i) else #outOfBounds -> 0;
+                if b >= ZERO_BYTE && b <= NINE_BYTE {
+                    acc' = acc * 10 + (b - ZERO_BYTE);
+                } else {
+                    ok' = false;
+                };
+            };
+            if !st.ok { #none } else { #some(if neg then -st.acc else st.acc) }
+        }
+    }
+}
+
+/// Splits [code] on top-level `|>` shell pipeline tokens outside quotes, comments, and nested delimiters.
+local split_pipes(code: Utf8String) -> [Utf8String] {
+    n = code.byte_len;
+    st = loop {
+        initial .i: int[0..] = 0;
+        initial .seg_start = 0;
+        initial .depth = 0;
+        initial .in_q = false;
+        initial .in_lc = false;
+        initial .bc_depth = 0;
+        initial .parts: [Utf8String] = [];
+        while i < n;
+        b = code.byte_at(i);
+        b1 = if i + 1 < n then code.byte_at(i + 1) else 0;
+        if in_lc {
+            if b == LF_BYTE {
+                in_lc' = false;
+            };
+            i' = i + 1;
+        } else if bc_depth > 0 {
+            if b == SLASH_BYTE && b1 == STAR_BYTE {
+                (bc_depth', i') = (bc_depth + 1, i + 2);
+            } else if b == STAR_BYTE && b1 == SLASH_BYTE {
+                (bc_depth', i') = (bc_depth - 1, i + 2);
+            } else {
+                i' = i + 1;
+            };
+        } else if in_q && b == BSLASH_BYTE && i + 1 < n {
+            i' = i + 2;
+        } else if b == DQUOTE_BYTE {
+            (in_q', i') = (!in_q, i + 1);
+        } else if !in_q && b == SLASH_BYTE && b1 == SLASH_BYTE {
+            (in_lc', i') = (true, i + 2);
+        } else if !in_q && b == SLASH_BYTE && b1 == STAR_BYTE {
+            (bc_depth', i') = (1, i + 2);
+        } else if !in_q && (b == LPAREN_BYTE || b == LBRACE_BYTE || b == LBRACK_BYTE) {
+            (depth', i') = (depth + 1, i + 1);
+        } else if !in_q && (b == RPAREN_BYTE || b == RBRACE_BYTE || b == RBRACK_BYTE) {
+            (depth', i') = (max(0, depth - 1), i + 1);
+        } else if !in_q && depth == 0 && b == PIPE_BYTE && i + 1 < n && b1 == GT_BYTE {
+            parts' = parts.push(str_trim(slice_bytes(code, seg_start, i)));
+            (seg_start', i') = (i + 2, i + 2);
+        } else {
+            i' = i + 1;
+        };
+    };
+    st.parts.push(str_trim(slice_bytes(code, st.seg_start, n)))
+}
+
+/// Desugars top-level shell pipelines (`a |> f |> g`) into nested calls (`g(f(a))`).
+local desugar_pipes(code: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+    stages = split_pipes(code);
+    if stages.len <= 1 { #ok(code) } else if stages[0] == "" {
+        #err("empty left-hand expression before `|>`")
+    } else {
+        res = loop i {
+            initial .acc = stages[0];
+            initial .err = "";
+            while i < stages.len - 1 && err == "";
+            st = stages[i + 1];
+            if st == "" {
+                err' = "empty pipeline stage after `|>`";
+            } else {
+                acc' = st ++ "(" ++ acc ++ ")";
+            };
+        };
+        if res.err != "" then #err(res.err) else #ok(res.acc)
+    }
+}
+
+/// Quotes and escapes [s] as a valid RFC-8259 JSON string literal via `diag.text_util.json_quote_str`,
+/// escaping `\\`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00XX` for every byte below `0x20`.
+bins_json_quote(s: Utf8String) -> Utf8String = json_quote_str(s);
+
+/// Escapes [s] for embedding inside RFC-8259 JSON quotes via `diag.text_util.json_quote_str`.
+bins_json_escape(s: Utf8String) -> Utf8String {
+    q = json_quote_str(s);
+    if q.byte_len >= 2 then slice_bytes(q, 1, q.byte_len - 1) else ""
+}
+
+/// Renders one evaluated result [val_txt] as plain text or RFC-8259 JSON using [bins_json_quote].
+render_bins_eval_out(tool: Utf8String, val_txt: Utf8String, json: bool) -> Utf8String = if json {
+    "{\"tool\":"
+        ++ bins_json_quote(tool)
+        ++ ",\"ok\":true,\"mode\":\"interp\",\"engine\":\"interp\",\"value\":"
+        ++ bins_json_quote(val_txt)
+        ++ "}\n"
+} else { val_txt ++ "\n" };
+
+local eval_snippet(raw_code: Utf8String, defs_src: Utf8String, allow_pipes: bool) -> #ok(Utf8String)
+    | #err(Utf8String) {
+    trimmed = str_trim(desugar_reduce_for_eval(raw_code));
+    if trimmed == "" { #ok("") } else {
+        desug = if allow_pipes then desugar_pipes(trimmed) else #ok(trimmed);
+        match desug {
+            #err(e) -> #err(e),
+            #ok(code) -> {
+                src = if defs_src == "" && cli_module_has_main(code) { code } else {
+                    defs_src ++ "\nmain() {\n" ++ cli_strip_trailing_semi(code) ++ "\n}\n"
+                };
+                eval_cli_module_main(src, [])
+            },
+        }
+    }
+}
+
+/// Checks whether [raw] is a `zedsh` `exit` or `exit <status>` directive and resolves its exit code.
+parse_shell_exit_cmd(raw: Utf8String, defs_src: Utf8String) -> ShellExitDirective {
+    t0 = str_trim(raw);
+    t = if t0.byte_len > 0 && t0.byte_at(t0.byte_len - 1) == SEMI_BYTE {
+        str_trim(slice_bytes(t0, 0, t0.byte_len - 1))
+    } else { t0 };
+    if t == "exit" { #exitStatus(0) } else if t.byte_len > 4
+        && slice_bytes(t, 0, 4) == "exit"
+        && (t.byte_at(4) == SPACE_BYTE || t.byte_at(4) == TAB_BYTE) {
+        arg = str_trim(slice_bytes(t, 4, t.byte_len));
+        if arg == "" { #exitStatus(0) } else {
+            match eval_snippet(arg, defs_src, true) {
+                #err(_) -> #exitErr("exit requires an integer status: " ++ arg),
+                #ok(val_txt) -> match parse_signed_dec(val_txt) {
+                    #none -> #exitErr("exit requires an integer status: " ++ arg),
+                    #some(code) -> #exitStatus(to_exit_u8(code)),
+                },
+            }
+        }
+    } else { #notExit }
+}
+
+local resolve_shell_exit(
+    allow_exit: bool,
+    code: Utf8String,
+    defs_src: Utf8String,
+) -> ShellExitDirective = if allow_exit { parse_shell_exit_cmd(code, defs_src) } else { #notExit };
+
+/// Evaluates inline code [code] for [tool] and renders plain text or RFC-8259 JSON.
+eval_bins_inline(
+    tool: Utf8String,
+    code: Utf8String,
+    allow_pipes: bool,
+    allow_exit: bool,
+    json: bool,
+) -> PureCliEvalRes = match resolve_shell_exit(allow_exit, code, "") {
+    #exitStatus(rc) -> PureCliEvalRes(exit_code: rc, stdout: "", stderr: "", used_interp: true),
+    #exitErr(msg) -> PureCliEvalRes(
+        exit_code: EXIT_SYNTAX_CODE,
+        stdout: "",
+        stderr: "Error: " ++ msg ++ "\n",
+        used_interp: true,
+    ),
+    #notExit -> match eval_snippet(code, "", allow_pipes) {
+        #err(msg) -> PureCliEvalRes(
+            exit_code: EVAL_ERR_CODE,
+            stdout: "",
+            stderr: "Error: " ++ msg ++ "\n",
+            used_interp: true,
+        ),
+        #ok(val_txt) -> PureCliEvalRes(
+            exit_code: 0,
+            stdout: render_bins_eval_out(tool, val_txt, json),
+            stderr: "",
+            used_interp: true,
+        ),
+    },
+};
+
+/// Evaluates script [path] from [files], returning `file not found` with exit code `1` when absent.
+eval_bins_script(
+    tool: Utf8String,
+    path: Utf8String,
+    script_args: [Utf8String],
+    json: bool,
+    files: Map(Utf8String, Utf8String),
+) -> PureCliEvalRes = match files.get(path) {
+    #notFound -> PureCliEvalRes(
+        exit_code: EVAL_ERR_CODE,
+        stdout: "",
+        stderr: "Error: file not found: " ++ path ++ "\n",
+        used_interp: true,
+    ),
+    src -> match eval_cli_module_main(src, script_args) {
+        #err(msg) -> PureCliEvalRes(
+            exit_code: EVAL_ERR_CODE,
+            stdout: "",
+            stderr: "Error: " ++ msg ++ "\n",
+            used_interp: true,
+        ),
+        #ok(val_txt) -> PureCliEvalRes(
+            exit_code: 0,
+            stdout: render_bins_eval_out(tool, val_txt, json),
+            stderr: "",
+            used_interp: true,
+        ),
+    },
+};
+
+local try_commit_decl(tool: Utf8String, json: bool, st: PureReplSt, ln: Utf8String) -> #notDecl
+    | #done(PureReplSt, Utf8String, Utf8String) {
+    cand_src = if ln.byte_len > 0 && ln.byte_at(ln.byte_len - 1) == SEMI_BYTE then ln else ln ++ ";";
+    (it, parsed) = parse_module_with_mode(file_id_new(0), cand_src ++ "\n", interner_new(), #dotAssign);
+    if parsed.errors.len > 0 || parsed.top_decls.len != 1 { #notDecl } else {
+        did = parsed.top_decls[0];
+        match arena_decl(parsed.arena, did) {
+            #bind(db) -> if db.targets.len == 1 {
+                match db.targets[0] {
+                    #name(sym) -> {
+                        nm = interner_resolve_or_empty(it, sym);
+                        next_defs = st.defs.push(cand_src);
+                        match eval_snippet(nm, join_lines(next_defs), false) {
+                            #err(m) -> #done(st, "", "Error: " ++ m ++ "\n"),
+                            #ok(v) -> #done(
+                                st with { defs = next_defs },
+                                render_bins_eval_out(tool, v, json),
+                                "",
+                            ),
+                        }
+                    },
+                    #wild -> #notDecl,
+                }
+            } else { #notDecl },
+            #function(_) -> {
+                next_defs = st.defs.push(ln);
+                match eval_snippet("0", join_lines(next_defs), false) {
+                    #err(m) -> #done(st, "", "Error: " ++ m ++ "\n"),
+                    #ok(_) -> #done(st with { defs = next_defs }, "", ""),
+                }
+            },
+            _ -> #notDecl,
+        }
+    }
+}
+
+local run_one_chunk(tool: Utf8String, is_zedsh: bool, json: bool, st: PureReplSt, raw_chunk: Utf8String) -> (
+    PureReplSt,
+    Utf8String,
+    Utf8String,
+    int[0..=255],
+    bool,
+) {
+    ln = str_trim(raw_chunk);
+    if ln == "" { (st, "", "", 0, false) } else if ln == ":quit" || ln == ":q" {
+        (st, "", "", 0, true)
+    } else if ln == ":help" {
+        (st, "commands: :help :defs :vars :mode <auto|interp|jit> :reset :quit\n", "", 0, false)
+    } else if ln == ":reset" {
+        (PureReplSt(defs: [], interp: st.interp), "reset ok\n", "", 0, false)
+    } else if ln == ":interp" || ln == ":mode interp" {
+        (st with { interp = true }, "mode=interp\n", "", 0, false)
+    } else if ln == ":jit" || ln == ":mode jit" {
+        (st with { interp = false }, "mode=jit\n", "", 0, false)
+    } else if ln == ":mode auto" { (st with { interp = false }, "mode=auto\n", "", 0, false) } else if ln
+        == ":mode" { (st, if st.interp then "mode=interp\n" else "mode=auto\n", "", 0, false) } else if ln
+        == ":defs"
+        || ln == ":vars" {
+        j = join_lines(st.defs);
+        (st, if j == "" then "" else j ++ "\n", "", 0, false)
+    } else if ln.starts_with(":") {
+        (st, "", "Error: unknown REPL command " ++ ln ++ "\n", EVAL_ERR_CODE, false)
+    } else {
+        match resolve_shell_exit(is_zedsh, ln, join_lines(st.defs)) {
+            #exitStatus(rc) -> (st, "", "", rc, true),
+            #exitErr(msg) -> (st, "", "Error: " ++ msg ++ "\n", EXIT_SYNTAX_CODE, true),
+            #notExit -> match try_commit_decl(tool, json, st, ln) {
+                #done(st2, o2, e2) -> (st2, o2, e2, if e2 != "" then EVAL_ERR_CODE else 0, false),
+                #notDecl -> match eval_snippet(ln, join_lines(st.defs), is_zedsh) {
+                    #err(m) -> (st, "", "Error: " ++ m ++ "\n", EVAL_ERR_CODE, false),
+                    #ok(v) -> (st, render_bins_eval_out(tool, v, json), "", 0, false),
+                },
+            },
+        }
+    }
+}
+
+local finish_stdin_res(
+    st: PureReplSt,
+    out: Utf8String,
+    err: Utf8String,
+    rc: int[0..=255],
+) -> PureCliEvalRes = if err != "" {
+    PureCliEvalRes(exit_code: rc, stdout: out, stderr: err, used_interp: st.interp)
+} else { PureCliEvalRes(exit_code: rc, stdout: out, stderr: "", used_interp: st.interp) };
+
+/// Evaluates a piped or batch multi-line REPL session over [stdin_text] using `MultiLineBuffer`, propagating
+/// syntax/runtime errors and `zedsh` `exit [N]` codes.
+eval_bins_stdin_session(
+    tool: Utf8String,
+    stdin_text: Utf8String,
+    is_zedsh: bool,
+    init_interp: bool,
+    json: bool,
+) -> PureCliEvalRes {
+    if str_trim(stdin_text) == "" {
+        out = if json { "{\"tool\":" ++ bins_json_quote(tool) ++ ",\"mode\":\"repl\",\"ok\":true}\n" } else {
+            ""
+        };
+        PureCliEvalRes(exit_code: 0, stdout: out, stderr: "", used_interp: init_interp)
+    } else {
+        raw_lines = stdin_text.split("\n");
+        st = loop i {
+            initial .mlb = multi_line_buffer_new();
+            initial .rs = PureReplSt(defs: [], interp: init_interp);
+            initial .out = "";
+            initial .err = "";
+            initial .rc: int[0..=255] = 0;
+            initial .quit = false;
+            while i < raw_lines.len && err == "" && !quit;
+            rln = raw_lines[i];
+            clean = if rln.byte_len > 0 && rln.byte_at(rln.byte_len - 1) == CR_BYTE {
+                slice_bytes(rln, 0, rln.byte_len - 1)
+            } else { rln };
+            (mlb2, status) = multi_line_buffer_push_line(mlb, clean);
+            mlb' = mlb2;
+            match status {
+                #incomplete -> {},
+                #complete(chunk) -> if str_trim(chunk) != "" {
+                    (r2, o2, e2, rc2, q2) = run_one_chunk(tool, is_zedsh, json, rs, chunk);
+                    (rs', out', err', rc', quit') = (r2, out ++ o2, e2, rc2, q2);
+                },
+            };
+        };
+        if st.err != "" || st.quit { finish_stdin_res(st.rs, st.out, st.err, st.rc) } else {
+            (_, tail) = multi_line_buffer_flush_eof(st.mlb);
+            match tail {
+                #none -> finish_stdin_res(st.rs, st.out, st.err, st.rc),
+                chunk -> {
+                    (r2, o2, e2, rc2, _) = run_one_chunk(tool, is_zedsh, json, st.rs, chunk);
+                    finish_stdin_res(r2, st.out ++ o2, e2, rc2)
+                },
+            }
+        }
+    }
+}
