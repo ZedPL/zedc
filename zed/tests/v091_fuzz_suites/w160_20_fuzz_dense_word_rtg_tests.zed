@@ -1,0 +1,479 @@
+//! Wave 160 (`w160_20`) pre-`v0.9.1` deep fuzzer for `@dense` bit-packed arrays (`PortCaps = []`). Fuzzes
+//! `W in {1,2,3,4,5,6,7,9,10,12,15}` across 64-bit word boundaries: `+1` zero guard word parity
+//! (`rt_packed_dense`, `abi_layout`, `dense_parity_layout`, `s1_dense_word_lower`), straddle isolation, 7-ISA
+//! & Stage1 execution, WASM32 64 KiB page-end bounds, unguarded `#oobMemRead`, and 0 RC leaks.
+
+PortCaps = [];
+
+import abi_layout.{dense_elem_addr, packed_backing_bytes, packed_dense_meta};
+import codegen.dense_arch_parity.dense_parity_exec.{
+    DenseParityMem,
+    dense_parity_check_tail_zero,
+    dense_parity_mem_new,
+    dense_parity_mem_new_unguarded,
+    dense_parity_to_le_bytes,
+    exec_parity_plan,
+};
+import codegen.dense_arch_parity.dense_parity_layout.{
+    DenseParityArch,
+    DenseParityErr,
+    DenseParityLayout,
+    dense_needs_guard_word,
+    dense_parity_all_arches,
+    dense_parity_layout,
+    dense_parity_wasm32_page_check,
+};
+import codegen.dense_arch_parity.dense_parity_lower.{
+    lower_parity_read_signed,
+    lower_parity_read_unsigned,
+    lower_parity_write_unique,
+    verify_parity_plan_invariants,
+};
+import rt_packed_dense.{
+    DenseArray,
+    DenseErr,
+    dense_alloc_bytes,
+    dense_backing_bytes,
+    dense_backing_words,
+    dense_from_array,
+    dense_from_raw_bytes,
+    dense_from_signed_array,
+    dense_get,
+    dense_get_signed,
+    dense_new,
+    dense_pop,
+    dense_pop_signed,
+    dense_popcount,
+    dense_push,
+    dense_push_signed,
+    dense_raw_bytes,
+    dense_set,
+    dense_set_signed,
+    dense_sign_extend,
+    dense_slice,
+    dense_width_mask,
+};
+import stage1_driver.zero_shim.s1_dense_word_lower.{
+    S1DenseErr,
+    S1DenseGeom,
+    S1DenseTarget,
+    S1DenseWordBuf,
+    s1_dense_buf_new,
+    s1_dense_compute_geometry,
+    s1_dense_exec_plan,
+    s1_dense_extract_logical_bytes,
+    s1_dense_guard_word_clean,
+    s1_dense_lower_get,
+    s1_dense_lower_set,
+    s1_dense_tail_zero_clean,
+    s1_dense_verify_plan_safety,
+};
+
+local TARGET_WIDTHS: [int] = [1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 15];
+
+local BOUNDARY_LENS: [int] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 16, 21, 22, 32, 33, 64, 65, 129];
+
+local S1_TARGETS: [S1DenseTarget] = [#s1X64, #s1Arm64, #s1Rv64, #s1Wasm32, #s1CortexM, #s1Rv32, #s1Avr8];
+
+local BAD_DA = DenseArray(width: 0, len: -1, words: []);
+
+local unwrap_da(r: DenseArray | DenseErr) -> DenseArray = match r { (e is DenseErr) -> BAD_DA, a -> a };
+
+local get_u(d: DenseArray, i: int) -> int = match dense_get(d, i) { (e is DenseErr) -> -2, v -> v };
+
+local get_s(d: DenseArray, i: int) -> int = match dense_get_signed(d, i) { (e is DenseErr) -> -999, v -> v };
+
+local mk_vals(n: int, w: int, a: int, b: int, c: int) -> [int] = loop i {
+    initial .vs: [int] = [];
+    while i < n;
+    vs*.push(bitAnd(i * a + w * b + c, dense_width_mask(w)));
+}.vs;
+
+local int_arr_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+    }.ok;
+
+local check_guard_and_tail(d: DenseArray) -> bool = if d.len < 0
+    || d.words.len != dense_backing_words(d.len, d.width) { false } else if d.len == 0 {
+    d.words.len == 0
+} else {
+    tb = d.len * d.width;
+    dw = shr(tb + 63, 6);
+    g_ok = if bitAnd(d.width, d.width - 1) == 0 { d.words.len == dw } else {
+        (d.words[d.words.len - 1] else #outOfBounds -> -1) == 0
+    };
+    rem = bitAnd(tb, 63);
+    g_ok && (rem == 0 || bitAnd(shr(d.words[dw - 1] else #outOfBounds -> -1, rem), shl(1, 64 - rem) - 1) == 0)
+};
+
+local verify_oracle_all(d: DenseArray, oracle: [int]) -> bool = d.len == oracle.len
+    && check_guard_and_tail(d)
+    && {
+        st = loop i {
+            initial .ok = true;
+            initial .pop = 0;
+            while i < oracle.len && ok;
+            ev = oracle[i] else #outOfBounds -> -1;
+            ok' = get_u(d, i) == ev && get_s(d, i) == dense_sign_extend(ev, d.width);
+            pop' = pop + popcount(ev);
+        };
+        st.ok && dense_popcount(d) == st.pop
+    };
+
+local chk_p_rd(l: DenseParityLayout, m: DenseParityMem, i: int, s: bool, e: int) -> bool = match if s {
+    lower_parity_read_signed(l, i)
+} else { lower_parity_read_unsigned(l, i) } {
+    (x is DenseParityErr) -> false,
+    p -> verify_parity_plan_invariants(l, p) is #ok
+        && match exec_parity_plan(m, p, 0) { (x is DenseParityErr) -> false, o -> o.val == e },
+};
+
+local chk_s1_rd(
+    g: S1DenseGeom,
+    b: S1DenseWordBuf,
+    idx: int,
+    is_s: bool,
+    exp: int,
+) -> bool = match s1_dense_lower_get(g, idx, is_s) {
+    (e is S1DenseErr) -> false,
+    p -> s1_dense_verify_plan_safety(g, p) is #ok
+        && match s1_dense_exec_plan(b, p, 0) { (e is S1DenseErr) -> false, o -> o.val == exp },
+};
+
+local test_geometry_and_guard_parity() -> bool = loop wi {
+    initial .ok = true;
+    while wi < TARGET_WIDTHS.len && ok;
+    w = TARGET_WIDTHS[wi] else #outOfBounds -> 1;
+    p2 = bitAnd(w, w - 1) == 0;
+    pm_ok = match packed_dense_meta(w, wi) {
+        #invalidPackedMeta -> false,
+        pm -> loop li {
+            initial .lok = true;
+            while li < BOUNDARY_LENS.len && lok;
+            n = BOUNDARY_LENS[li] else #outOfBounds -> 0;
+            egw = if n > 0 && !p2 { 1 } else { 0 };
+            lok' = dense_needs_guard_word(64, w, n) == (egw == 1)
+                && match dense_parity_layout(#x86_64, w, n) {
+                    (e is DenseParityErr) -> false,
+                    l -> match packed_backing_bytes(pm, n) {
+                        #invalidPackedMeta -> false,
+                        ab -> match s1_dense_compute_geometry(#s1X64, w, n) {
+                            (e is S1DenseErr) -> false,
+                            sg -> l.guard_words == egw
+                                && sg.guard_words == egw
+                                && l.alloc_words == dense_backing_words(n, w)
+                                && sg.alloc_words == l.alloc_words
+                                && l.alloc_bytes == dense_alloc_bytes(n, w)
+                                && ab == l.alloc_bytes
+                                && l.logical_bytes == dense_backing_bytes(n, w),
+                        },
+                    },
+                };
+        }.lok,
+    };
+    st = loop idx {
+        initial .aok = true;
+        initial .saw = false;
+        while idx < 80 && aok;
+        bp = idx * w;
+        bo = bitAnd(bp, 63);
+        sp = bo + w > 64;
+        aok' = match dense_elem_addr(w, idx) {
+            #invalidPackedMeta -> false,
+            a -> a.word_idx == shr(bp, 6)
+                && a.bit_off == bo
+                && a.spans_two_words == sp
+                && a.lo_bits + a.hi_bits == w,
+        };
+        saw' = saw || sp;
+    };
+    ok' = pm_ok && st.aok && if p2 { !st.saw } else { st.saw };
+}.ok;
+
+local fuzz_straddle_isolation(w: int, seed_in: int) -> bool {
+    mask = dense_width_mask(w);
+    n0 = 256 div w + 5;
+    st = loop step {
+        initial .d = unwrap_da(dense_new(w, n0));
+        initial .orc = mk_vals(n0, w, 0, 0, 0);
+        initial .s = seed_in;
+        initial .ok = true;
+        while step < n0 * 3 && ok;
+        s1 = bitAnd(s * 1103515245 + 12345, 2147483647);
+        idx = s1 mod n0;
+        s2 = bitAnd(s1 * 1103515245 + 12345, 2147483647);
+        k = step mod 6;
+        val = if k == 0 { mask } else if k == 1 { 0 } else if k == 2 { bitAnd(21845, mask) } else if k == 3 {
+            bitAnd(43690, mask)
+        } else { bitAnd(s2, mask) };
+        nd = unwrap_da(dense_set(d, idx, val));
+        orc' = loop j {
+            initial .nv: [int] = [];
+            while j < n0;
+            nv*.push(if j == idx { val } else { orc[j] else #outOfBounds -> 0 });
+        }.nv;
+        d' = nd;
+        s' = s2;
+        ok' = nd.len == n0 && check_guard_and_tail(nd);
+    };
+    st.ok
+        && verify_oracle_all(st.d, st.orc)
+        && loop k {
+            initial .d = st.d;
+            initial .ok = true;
+            while k < 3 && ok;
+            bi = 64 * (k + 1) div w;
+            (nd, nok) = if bi <= 0 || bi + 1 >= n0 { (d, true) } else {
+                pv = get_u(d, bi - 1);
+                nv = get_u(d, bi + 1);
+                d1 = unwrap_da(dense_set(d, bi, mask));
+                d2 = unwrap_da(dense_set(d1, bi, 0));
+                (
+                    d2,
+                    get_u(d1, bi - 1) == pv
+                        && get_u(d1, bi + 1) == nv
+                        && get_u(d2, bi - 1) == pv
+                        && get_u(d2, bi + 1) == nv
+                        && check_guard_and_tail(d2),
+                )
+            };
+            d' = nd;
+            ok' = nok;
+        }.ok
+}
+
+local fuzz_lifecycle_and_dirty_bytes(w: int) -> bool {
+    mask = dense_width_mask(w);
+    min_s = -shl(1, w - 1);
+    max_s = shl(1, w - 1) - 1;
+    base_len = 128 div w + 4;
+    vals0 = mk_vals(base_len, w, 37, 13, 7);
+    d0 = unwrap_da(dense_from_array(w, vals0));
+    d3 = unwrap_da(
+        dense_push(unwrap_da(dense_push_signed(unwrap_da(dense_push_signed(d0, min_s)), max_s)), mask),
+    );
+    verify_oracle_all(d0, vals0)
+        && check_guard_and_tail(d3)
+        && match dense_pop(d3) {
+            (e is DenseErr) -> false,
+            p1 -> p1[1] == mask
+                && check_guard_and_tail(p1[0])
+                && match dense_pop_signed(p1[0]) {
+                    (e is DenseErr) -> false,
+                    p2 -> {
+                        lo = 64 div w - 1;
+                        sl_ok = lo < 0
+                            || base_len <= lo
+                            || verify_oracle_all(
+                                unwrap_da(dense_slice(p2[0], lo, base_len)),
+                                loop j {
+                                    initial .sv: [int] = [];
+                                    while j < base_len - lo;
+                                    sv*.push(vals0[lo + j] else #outOfBounds -> 0);
+                                }.sv,
+                            );
+                        raw = dense_raw_bytes(p2[0]);
+                        dirty = loop bi {
+                            initial .bs: [int] = [];
+                            while bi < raw.len;
+                            bs*.push(if bi == raw.len - 1 { 255 } else { raw[bi] else #outOfBounds -> 0 });
+                        }.bs;
+                        dd = unwrap_da(dense_from_raw_bytes(w, p2[0].len, dirty));
+                        p2[1] == max_s
+                            && get_s(p2[0], base_len) == min_s
+                            && check_guard_and_tail(p2[0])
+                            && sl_ok
+                            && check_guard_and_tail(unwrap_da(dense_from_raw_bytes(w, p2[0].len, raw)))
+                            && check_guard_and_tail(dd)
+                            && dense_set(dd, 0, mask + 1) is #valueOutOfRange
+                            && dense_set_signed(dd, 0, min_s - 1) is #valueOutOfRange
+                            && dense_get(dd, dd.len) is #outOfBounds
+                    },
+                },
+        }
+}
+
+local test_word_boundary_straddle_oracle() -> bool = loop wi {
+    initial .ok = true;
+    while wi < TARGET_WIDTHS.len && ok;
+    w = TARGET_WIDTHS[wi] else #outOfBounds -> 1;
+    ok' = fuzz_straddle_isolation(w, 1337 + wi * 97) && fuzz_lifecycle_and_dirty_bytes(w);
+}.ok;
+
+local run_arch_width_parity(
+    arch: DenseParityArch,
+    w: int,
+    n: int,
+    vals: [int],
+    rt_b: [int],
+) -> bool = match dense_parity_layout(arch, w, n) {
+    (e is DenseParityErr) -> false,
+    lay -> match dense_parity_mem_new(arch, w, n, 1) {
+        (e is DenseParityErr) -> false,
+        m0 -> {
+            wr = loop i {
+                initial .m = m0;
+                initial .ok = true;
+                while i < n && ok;
+                (nm, nok) = match lower_parity_write_unique(lay, i) {
+                    (e is DenseParityErr) -> (m, false),
+                    wp -> if !(verify_parity_plan_invariants(lay, wp) is #ok) { (m, false) } else {
+                        match exec_parity_plan(m, wp, vals[i] else #outOfBounds -> 0) {
+                            (e is DenseParityErr) -> (m, false),
+                            o -> (o.mem, true),
+                        }
+                    },
+                };
+                m' = nm;
+                ok' = nok;
+            };
+            rd_ok = wr.ok
+                && loop j {
+                    initial .ok = true;
+                    while j < n && ok;
+                    ev = vals[j] else #outOfBounds -> -1;
+                    ok' = chk_p_rd(lay, wr.m, j, false, ev)
+                        && chk_p_rd(lay, wr.m, j, true, dense_sign_extend(ev, w));
+                }.ok;
+            rc2_ok = match dense_parity_mem_new(arch, w, n, 2) {
+                (e is DenseParityErr) -> false,
+                sh -> match lower_parity_write_unique(lay, 0) {
+                    (e is DenseParityErr) -> false,
+                    wp0 -> exec_parity_plan(sh, wp0, 1) is #nonUniqueRc,
+                },
+            };
+            rd_ok
+                && rc2_ok
+                && wr.m.guard_writes == 0
+                && dense_parity_check_tail_zero(wr.m) is #ok
+                && int_arr_eq(rt_b, dense_parity_to_le_bytes(wr.m))
+        },
+    },
+};
+
+local test_cross_isa_guard_and_negative_oob() -> bool {
+    arches = dense_parity_all_arches();
+    loop wi {
+        initial .ok = true;
+        while wi < TARGET_WIDTHS.len && ok;
+        w = TARGET_WIDTHS[wi] else #outOfBounds -> 1;
+        n = 64 div w + 2;
+        vals = mk_vals(n, w, 29, 17, 5);
+        rt_b = dense_raw_bytes(unwrap_da(dense_from_array(w, vals)));
+        isa_ok = loop ai {
+            initial .aok = true;
+            while ai < arches.len && aok;
+            aok' = run_arch_width_parity(arches[ai] else #outOfBounds -> #x86_64, w, n, vals, rt_b);
+        }.aok;
+        wpc_ok = match dense_parity_wasm32_page_check(w, n, 1) {
+            (e is DenseParityErr) -> false,
+            c -> c.max_read_end <= c.mem_limit && c.max_write_end <= c.mem_limit,
+        };
+        neg_ok = bitAnd(w, w - 1) == 0
+            || loop ui {
+                initial .uok = true;
+                while ui < 3 && uok;
+                arch = arches[ui] else #outOfBounds -> #x86_64;
+                bn = 64 div w;
+                uok' = match dense_parity_layout(arch, w, bn) {
+                    (e is DenseParityErr) -> false,
+                    lay -> match lower_parity_read_unsigned(lay, bn - 1) {
+                        (e is DenseParityErr) -> false,
+                        rp -> match dense_parity_mem_new(arch, w, bn, 1) {
+                            (e is DenseParityErr) -> false,
+                            gm -> match dense_parity_mem_new_unguarded(arch, w, bn, 1) {
+                                (e is DenseParityErr) -> false,
+                                um -> !(exec_parity_plan(gm, rp, 0) is DenseParityErr)
+                                    && exec_parity_plan(um, rp, 0) is #oobMemRead,
+                            },
+                        },
+                    },
+                };
+            }.uok;
+        ok' = isa_ok && wpc_ok && neg_ok;
+    }.ok
+}
+
+local run_s1_target_width(
+    t: S1DenseTarget,
+    w: int,
+    n: int,
+    vals: [int],
+    rt_b: [int],
+) -> bool = match s1_dense_compute_geometry(t, w, n) {
+    (e is S1DenseErr) -> false,
+    geom -> match s1_dense_buf_new(t, w, n, 1) {
+        (e is S1DenseErr) -> false,
+        b0 -> {
+            wr = loop i {
+                initial .b = b0;
+                initial .ok = true;
+                while i < n && ok;
+                (nb, nok) = match s1_dense_lower_set(geom, i) {
+                    (e is S1DenseErr) -> (b, false),
+                    sp -> if !(s1_dense_verify_plan_safety(geom, sp) is #ok) { (b, false) } else {
+                        match s1_dense_exec_plan(b, sp, vals[i] else #outOfBounds -> 0) {
+                            (e is S1DenseErr) -> (b, false),
+                            o -> (o.buf, true),
+                        }
+                    },
+                };
+                b' = nb;
+                ok' = nok;
+            };
+            rd_ok = wr.ok
+                && loop j {
+                    initial .ok = true;
+                    while j < n && ok;
+                    ev = vals[j] else #outOfBounds -> -1;
+                    ok' = chk_s1_rd(geom, wr.b, j, false, ev)
+                        && chk_s1_rd(geom, wr.b, j, true, dense_sign_extend(ev, w));
+                }.ok;
+            rd_ok
+                && s1_dense_guard_word_clean(wr.b)
+                && s1_dense_tail_zero_clean(wr.b)
+                && int_arr_eq(rt_b, s1_dense_extract_logical_bytes(wr.b))
+        },
+    },
+};
+
+local test_s1_lower_and_cow_rc_stress() -> bool = loop wi {
+    initial .ok = true;
+    while wi < TARGET_WIDTHS.len && ok;
+    w = TARGET_WIDTHS[wi] else #outOfBounds -> 1;
+    n = 64 div w + 2;
+    vals = mk_vals(n, w, 19, 11, 3);
+    svals = loop i {
+        initial .sv: [int] = [];
+        while i < n;
+        sv*.push(dense_sign_extend(vals[i] else #outOfBounds -> 0, w));
+    }.sv;
+    orig = unwrap_da(dense_from_signed_array(w, svals));
+    s1_ok = loop ti {
+        initial .tok = true;
+        while ti < S1_TARGETS.len && tok;
+        tok' = run_s1_target_width(
+            S1_TARGETS[ti] else #outOfBounds -> #s1X64,
+            w,
+            n,
+            vals,
+            dense_raw_bytes(orig),
+        );
+    }.tok;
+    mut2 = unwrap_da(dense_push(unwrap_da(dense_set(orig, n - 1, dense_width_mask(w))), 0));
+    ok' = s1_ok
+        && orig.len == n
+        && mut2.len == n + 1
+        && get_s(orig, n - 1) == (svals[n - 1] else #outOfBounds -> -999999)
+        && check_guard_and_tail(orig)
+        && check_guard_and_tail(mut2);
+}.ok;
+
+main() -> int = if !test_geometry_and_guard_parity() { 1 } else if !test_word_boundary_straddle_oracle() {
+    2
+} else if !test_cross_isa_guard_and_negative_oob() { 3 } else if !test_s1_lower_and_cow_rc_stress() {
+    4
+} else { 0 };
