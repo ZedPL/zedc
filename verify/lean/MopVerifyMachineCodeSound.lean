@@ -37,8 +37,8 @@ enforces:
   `step_rsp_delta`, `meets_inst_ok`, `verify_branch_targets`, `is_bad_frame_load`,
   `is_bad_frame_store`)
 - `zed/backend/x64_full/mop_verify.zed` (`VerifyReport`, `VerifySt`, `step_ct_load`,
-  `step_ct_store`, `step_ct_set_reg`, `step_ct_non_mem`, `step_ct_mop`,
-  `step_verify_inst`, `verify_machine_code`)
+  `step_ct_store`, `step_ct_non_mem`, `step_ct_mop`,
+  `step_verify_inst`, `verify_machine_code`; former helper step_ct_set_reg was removed/refactored)
 - `zed/backend/mop_verify/{x64,check,ct,pipeline}.zed`
 
 ## Check with

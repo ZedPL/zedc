@@ -2877,7 +2877,7 @@ inductive FloatBinOp where
   | fadd | fsub | fmul | fdiv | fmin | fmax
   deriving Repr, DecidableEq
 
-/-- IEEE-754 scalar comparison predicates (`zed/selfhost/codegen/ssa_prim.zed` (`float_cmp_cc`)). -/
+/-- IEEE-754 scalar comparison predicates (models `zed/selfhost/codegen/ssa_prim.zed`; former helper float_cmp_cc removed/refactored). -/
 inductive FloatCmpOp where
   | feq | fne | flt | fle | fgt | fge
   deriving Repr, DecidableEq
@@ -36766,7 +36766,7 @@ theorem affine_zero_init_sound (stride base : Int) (n : Nat) :
 #guard_msgs in
 #print axioms affine_zero_init_sound
 
-/-- Mirrors `affine_slot_facts` in `zed/selfhost/opt/theta_licm.zed` (archived `v0.9.0` `iv_mod_sr` pass; see `BOOTSTRAP.md`): adds closed intervals
+/-- Mirrors `affine_slot_facts` in `zed/selfhost/opt/theta_licm.zed` (archived v0.9.0 iv_mod_sr pass; see BOOTSTRAP.md): adds closed intervals
 `[lo, hi] + [slo, shi]` and returns `some` iff both endpoints fit in `i64`. -/
 def affineNextBounds (target stride : I64Interval) : Option I64Interval :=
   let nl := target.lo + stride.lo
@@ -41731,12 +41731,12 @@ end ZedVerify.NicheSlabAndMcuFixedSound
 
   Mirrors:
   - `zed/selfhost/rt/flat_slab.zed` (`FLAT_SLAB_MAX_CAP`, `BUCKET_COUNT`,
-    `BUCKET_POOL_LIMIT`, `bucket_for_cap`, `bucket_for_size`, `try_recycle_flat_cap`,
-    `try_recycle`, `pop_recycled`, `drain_dealloc`)
+    `BUCKET_POOL_LIMIT`, `bucket_for_cap`, `bucket_for_size`, `drain_dealloc`;
+    former helpers try_recycle_flat_cap, try_recycle, pop_recycled were removed/refactored)
   - `zed/selfhost/rt/rc_fast.zed` (`DEAD_SLAB_FLAG`, `DEAD_SLAB_LINK_BIT`,
     `DEAD_SLAB_NONE_RAW`, `slab_push_dead`, `slab_pop_dead`)
-  - `zed/selfhost/rt/heap.zed` (`alloc_raw`, `max_live_bytes` budget check before
-    `pop_recycled`, full `RcHeader` overwrite, `drain_freelists`)
+  - `zed/selfhost/rt/heap.zed` (`max_live_bytes` budget check and full `RcHeader` overwrite;
+    former helpers alloc_raw, pop_recycled, drain_freelists were removed/refactored)
 -/
 
 namespace ZedVerify.FlatSlabBucketReuseSound
@@ -43529,13 +43529,12 @@ end ZedVerify.CombinedCertLocalRc
   in `ssa_theta_fast_loop` & `const_map_lower`.
 
   Matches:
-  - `zed/selfhost/codegen/ssa_theta_fast_loop.zed` (`scan_body_for_fast_arrays`,
-    `record_param_aliases` on `NodeKind::ElseHandle` body vs handler/default arms)
-  - `zed/selfhost/opt/const_map_lower.zed` (`resolve_const_map_bounded`,
-    `ValueOrigin::RegionParam` on `NodeKind::ElseHandle`)
+  - `zed/selfhost/codegen/ssa_theta_fast_loop.zed` (models former scan_body_for_fast_arrays,
+    record_param_aliases on NodeKind::ElseHandle body vs handler/default arms; helpers refactored)
+  - `zed/selfhost/opt/const_map_lower_resolve.zed` (`resolve_const_map_bounded`) & `zed/selfhost/opt/const_map_lower.zed`
   - `zed/selfhost/opt/const_map_lower_key.zed` (`child_capture_regions` returning
     `param_skip = 0` for `body` and `param_skip = 1` for `arms`/`default_arm`)
-  - `zed/selfhost/opt/const_map_lower_emit.zed` (`detach_dead_const_map_captures`)
+  - `zed/selfhost/opt/const_map_lower_dead.zed` (`detach_dead_const_map_captures`) & `zed/selfhost/opt/const_map_lower_emit.zed`
 
   Check with:
     lake env lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify/SsaThetaElseHandleSound.lean
@@ -45300,7 +45299,7 @@ end ZedVerify.CrossProcBorrowSound
   Power-of-Two `Mul -> Shl` & Remap Pruning Soundness
   Zero-trust Lean 4 proofs for ZedPL/zedc Wave 5D-20.
   Mechanizes `zed/selfhost/opt/const_map_lower_key.zed`, `zed/selfhost/opt/const_map_lower.zed`,
-  `zed/selfhost/opt/const_map_lower_emit.zed`, and `zed/selfhost/opt/bv_peephole.zed` (`MulPow2Shl`).
+  `zed/selfhost/opt/const_map_lower_emit.zed`, and `zed/selfhost/opt/bv_peephole.zed` (former MulPow2Shl rule removed/refactored).
 -/
 namespace ZedVerify.ConstMapTupleKey
 
@@ -46391,12 +46390,11 @@ end ZedVerify.DeadElseCowBounds
 
   Mechanized source modules (read-only reference):
   * `zed/selfhost/codegen/ssa_fast_loop_opt.zed` & `zed/selfhost/codegen/ssa_fast_loop_opt_emit.zed`
-    (`ShiftRegPlan`, `ShiftReadAction::UseCarried`, `enter_fast_header_opt`,
-     `and_shift_alias_guards`)
-  * `zed/selfhost/codegen/ssa_fast_loop_2d_skew.zed` & `zed/selfhost/codegen/ssa_fast_loop_2d_skew_step.zed`
-    (`emit_skew_prologue`, `emit_skew_main_step`, `emit_skew_epilogue`, `can_skew_2x`)
+    (models former ShiftRegPlan / enter_fast_header_opt / and_shift_alias_guards shift-register loop header opt; helpers refactored)
+  * `zed/selfhost/codegen/ssa_fast_loop_2d_skew.zed` (`can_skew_2x`) & `zed/selfhost/codegen/ssa_fast_loop_2d_skew_step.zed`
+    (models former emit_skew_prologue / emit_skew_main_step / emit_skew_epilogue skew emitters; helpers refactored)
   * `zed/selfhost/codegen/ssa_slp/mem.zed`
-    (`collect_cg_mem_cands` guard `reg_crypto || !shift_reads.is_empty()`)
+    (models former collect_cg_mem_cands exclusion guard; helper refactored)
 
   All proofs use Lean 4 core only with zero custom trust escapes.
 -/
@@ -46765,7 +46763,7 @@ info: 'ZedVerify.FastLoop2dHeaderShift.skew_2x_levenshtein_equiv' depends on axi
 
 /-! ## Section 4: `ssa_slp` Virtual-Row Exclusion Guard & Stale-Row Counterexample -/
 
-/-- Exact mirror of `zed/selfhost/codegen/ssa_slp/mem.zed` (`collect_cg_mem_cands` exclusion guard). -/
+/-- Models the SLP memory-candidate exclusion guard formerly named collect_cg_mem_cands in `zed/selfhost/codegen/ssa_slp/mem.zed`. -/
 def slpMemAllowed (regCrypto : Bool) (shiftReads : List ((Nat × Int) × Int)) : Bool :=
   !regCrypto && shiftReads.isEmpty
 

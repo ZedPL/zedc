@@ -51,8 +51,8 @@
 
   Aligned with the real Stage 1 implementation in:
     - `zed/selfhost/stage1_driver/lower_interp.zed`
-      (`hole_unit_suffix`, `build_fn_unit_env`, `scan_unit_stmts`,
-       `infer_expr_unit`, `infer_call_unit`, `lower_interp_hole`)
+      (`hole_unit_suffix`, `lower_interp_hole`;
+       former helpers build_fn_unit_env, scan_unit_stmts, infer_expr_unit, infer_call_unit were removed/refactored)
     - `zed/selfhost/stage1_driver/static_units.zed`
       (`unit_parse_exp_map`, `unit_format_exp_map`, `unit_derived_alias`)
     - `zed/selfhost/stage1_driver/static_units_algebra.zed`

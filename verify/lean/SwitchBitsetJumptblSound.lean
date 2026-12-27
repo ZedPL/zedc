@@ -6,12 +6,12 @@
   Module: verify/lean/SwitchBitsetJumptblSound.lean
 
   Mirrors:
-    - `zed/selfhost/codegen/match_gen/interval_set.zed` (`isp_build_bitmask64`, `is_eval_bitmask64_o1`,
-      `isp_build_bsearch_flat`)
+    - `zed/selfhost/codegen/match_gen/interval_set.zed` (models former isp_build_bitmask64, is_eval_bitmask64_o1,
+      isp_build_bsearch_flat; helpers refactored)
     - `zed/backend/x64/interval_set.zed` (`x64_emit_is_bitmask64_fn`, `x64i_tag_guard`,
       `x64i_epilogue`)
-    - `zed/selfhost/codegen/match_gen.zed` (`ms_plan_switch`, `ms_eval_jt_o1`,
-      `ms_eval_bsearch_ologk`)
+    - `zed/selfhost/codegen/match_gen.zed` (models former ms_plan_switch, ms_eval_jt_o1,
+      ms_eval_bsearch_ologk; helpers refactored)
     - `zed/backend/x64/switch_lut.zed` (`x64_emit_rodata_lut_fn`, `x64_emit_jump_table_fn`,
       `x64_emit_bsearch_fn`)
     - `zed/backend/x64_full/x64_switch_opt.zed` & `x64_switch_tail_helpers.zed`

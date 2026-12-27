@@ -8,8 +8,8 @@
   Mirrors:
     - `zed/backend/x64_full/lower_ops.zed` (`emit_const_gpr`, `emit_const_gpr_fast`,
       `emit_const_i64_compact`)
-    - `zed/backend/x64_full/mach_relax.zed` (`run_post_superopt`,
-      `x64_superopt_flags_dead_after`)
+    - `zed/backend/x64_full/mach_relax.zed` (`run_post_superopt`)
+    - `zed/backend/x64_full/superopt.zed` (`x64_superopt_flags_dead_after`)
     - `zed/backend/x64_full/encode.zed` (`enc_gpr_mov_cond`, `xor32_rr`, `mov_ri32`,
       `mov_eax_imm32`, `movabs`)
     - `zed/backend/x64_full/branch_relax.zed` (`x64_disp_fits_rel8`, monotone

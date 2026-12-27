@@ -4,10 +4,10 @@
   Elimination) & `S24` (Unconditional Tagged-Union Failure Propagation on `.len`/`.count`)
 
   Mirrors:
-    - `zed/selfhost/stage1_driver/ir_opt_v2_helpers.zed` (`collect_v2_tags`, `S26`)
-    - `zed/selfhost/stage1_driver/ir_opt_int_range_loops.zed` (`collect_fn_tags`, `S26`)
-    - `zed/selfhost/stage1_driver/ir_opt_bigint_elim_facts.zed` (`eval_load_i64`, `S26`)
-    - `zed/selfhost/stage1_driver/lower_guard.zed` (`open_guarded_field_tagged`, `S24`)
+    - `zed/selfhost/stage1_driver/ir_opt_v2_helpers.zed` (`collect_v2_tags`, audit S26)
+    - `zed/selfhost/stage1_driver/ir_opt_int_range_loops.zed` (`collect_fn_tags`, audit S26)
+    - `zed/selfhost/stage1_driver/ir_opt_bigint_elim_facts.zed` (`eval_load_i64`, audit S26)
+    - `zed/selfhost/stage1_driver/lower_guard.zed` (`open_guarded_field_tagged`, audit S24)
   Scope: Formalizes a mechanized Lean 4 model of the S26 BigInt array-data provenance and S24 tagged-union .len/.count guard passes' invariants.
   Standalone (zero imports beyond Lean 4 `Init`), zero-trust checked with:
     lean --trust=0 -DwarningAsError=true verify/lean/V22S26Field0BigIntAndS24LenGuardSound.lean

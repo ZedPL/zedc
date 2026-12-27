@@ -14,7 +14,7 @@
     (`infer_lambda_body_ret_ty`, `plan_lambda_sig`)
   - `zed/selfhost/stage1_driver/lam_ret_ops.zed`
     (`lam_split_failures`, `lam_attach_atoms`, `lam_binary_res_ty`,
-    `lam_build_atom_ctor_ty`, `lam_math_builtin_ty`, `lam_builtin_call_ty`,
+    `lam_build_atom_ctor_ty`, `lam_builtin_call_ty` (former lam_math_builtin_ty removed/refactored),
     `score_overload_tys`, `lam_resolve_user_ufcs_ty`, `lam_resolve_local_ufcs_ty`,
     `lam_resolve_fn_call_ty`)
   - `zed/selfhost/stage1_driver/lam_ret_guards.zed` (`lam_is_div_rhs_safe`)

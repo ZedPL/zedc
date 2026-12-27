@@ -10,8 +10,8 @@
          `x64_lower_shift_add_lea`, `x64_lower_bmi_idiom`,
          `x64_superopt_is_flag_killer`, `x64_superopt_flags_dead_after`)
     - `zed/backend/x64_full/superopt_peephole_core.zed`
-        (`zero_vreg`, `emit_lea_sib_vreg`, `emit_double_vreg`, `emit_bmi1`,
-         `emit_bmi2`, `try_mul_superopt`)
+        (`zero_vreg`, `emit_lea_sib_vreg`, `emit_double_vreg`,
+         `try_mul_superopt`; former helpers emit_bmi1, emit_bmi2 were removed/refactored)
     - `zed/backend/x64_full/x64_peephole.zed`
         (`flags_dead_after`, `scratch_dead_after`, post-emit rewrite safety)
     - `zed/backend/x64_full/ir_rep_types.zed`

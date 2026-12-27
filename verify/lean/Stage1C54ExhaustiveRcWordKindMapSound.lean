@@ -8,7 +8,7 @@
     - `zed/selfhost/stage1_driver/s1_types.zed` (`S1Type` with `#iset`, `#zset`)
     - `zed/selfhost/stage1_driver/rc_meta.zed` (`s1_type_word_is_rc`)
     - `zed/selfhost/stage1_driver/lower_agg.zed` (`s1_arr_from_words_rc`, `erc`)
-    - `zed/selfhost/stage1_driver/lower_display.zed` (`Map`/`Set` `kvr` flags)
+    - `zed/selfhost/stage1_driver/lower_display.zed` (`Map`/`Set` key/val RC flags; kvr lives in lower_rt_s53.zed)
     - `zed/selfhost/stage1_driver/lower_rt_s53.zed` (`s1_map_set_rc`, `Set.insert`)
     - `zed/selfhost/stage1_driver/lower_box_tuple.zed` (`coerce_map_vals_ir`)
 

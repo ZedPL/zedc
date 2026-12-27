@@ -7,10 +7,10 @@
   Module: verify/lean/IvStrengthReductionStrideSound.lean
   Mirrors:
     - `zed/selfhost/stage1_driver/ir_opt_iv_sr.zed`
-      (`SK`, `RP`, `IvSrStats`, `SrLoop`, `BasicIv`, `SrCand`, `SrEdges`,
-       `analyze_loop`, `phi_src`, `is_inv`, `loop_high_rp`, `find_basic_ivs`,
-       `find_unique_add`, `is_c3`, `collect_cands`, `emit_pre`, `rewrite_loop`,
-       `patch_jmps`, `optimize_iv_sr_fn`, `optimize_iv_sr_workspace`)
+      (`IvSrStats`, `SrLoop`, `BasicIv`, `SrCand`, `SrEdges`,
+       `is_inv`, `find_basic_ivs`, `collect_cands`, `emit_pre`, `rewrite_loop`,
+       `optimize_iv_sr_fn`, `optimize_iv_sr_workspace`;
+       former helpers SK, RP, analyze_loop, phi_src, loop_high_rp, find_unique_add, is_c3, patch_jmps were removed/refactored)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and constructive/standard-kernel

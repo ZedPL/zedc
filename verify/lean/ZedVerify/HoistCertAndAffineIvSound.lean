@@ -238,7 +238,7 @@ theorem affine_zero_init_sound (stride base : Int) (n : Nat) :
 /-- info: 'ZedVerify.W18Hoist.affine_zero_init_sound' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms affine_zero_init_sound
 
-/-- Mirrors `affine_slot_facts` in `zed/selfhost/opt/theta_licm.zed` (archived `v0.9.0` `iv_mod_sr` pass; see `BOOTSTRAP.md`): adds closed intervals
+/-- Mirrors `affine_slot_facts` in `zed/selfhost/opt/theta_licm.zed` (archived v0.9.0 iv_mod_sr pass; see BOOTSTRAP.md): adds closed intervals
 `[lo, hi] + [slo, shi]` and returns `some` iff both endpoints fit in `i64`. -/
 def affineNextBounds (target stride : I64Interval) : Option I64Interval :=
   let nl := target.lo + stride.lo

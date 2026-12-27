@@ -6,8 +6,8 @@ Standalone zero-trust Lean 4.36 formalization of ZedC's `C56` fix across:
   `coerce_eq_pair`, `desc_child_id`, `desc_tagged_child_id`, `build_eq_desc_table`),
 - `zed/selfhost/stage1_driver/lower_surface_sort_eq.zed` (`emit_composite_eq_typed`,
   `emit_arr_eq_typed`), and
-- `zed/selfhost/stage1_driver/rt_shim.c` (`s1_val_eq_desc_id`, `s1_tagged_eq_desc`,
-  `s1_val_eq_scalar_vs_rc`).
+- `zed/selfhost/stage1_driver/rt_shim.c` (`s1_tagged_eq_desc`,
+  `s1_val_eq_scalar_vs_rc`; former helper s1_val_eq_desc_id was removed/refactored).
 
 ## Structure
 - **Section 1 — IEEE-754 Binary64 Bit-Level Equality (`s1_f64_bits_eq`)**:

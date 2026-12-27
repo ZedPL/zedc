@@ -26,7 +26,7 @@
     - `zed/selfhost/stage1_driver/lower_num_fast.zed`
       (`fold_const_f64_to_int`, `emit_const_folded_f2i` -> `#notFinite` tag)
     - `zed/selfhost/stage1_driver/lower_builtins_rt.zed`
-      (`F64_ROUND_OPS`, `lower_f64_bin_round_fma`)
+      (`lower_f64_bin_round_fma`; former constant F64_ROUND_OPS was removed/refactored)
     - `zed/selfhost/stage1_driver/call_arg_reorder.zed`
       (`ArgMapPlan`, `plan_call_arg_slots`, `reorder_arg_words`,
        `E_POSITIONAL_AFTER_NAMED`, `E_CALL_ARITY`, `E_UNKNOWN_ARG`,

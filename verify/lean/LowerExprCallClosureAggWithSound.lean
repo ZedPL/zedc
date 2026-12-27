@@ -8,11 +8,12 @@
 
   Mirrors:
     - `zed/selfhost/stage1_driver/lower_closure.zed` (`lift_clo`, `emit_alloc_words_rc`,
-      `s1_box_pair`, `merge_local_fn_ovl`, `pick_ovl_idx`)
+      `s1_box_pair`, `merge_local_fn_ovl`; former pick_ovl_idx helper was removed/refactored)
     - `zed/selfhost/stage1_driver/lower_agg.zed` (`pack_struct_ctor`, `finish_struct_ctor`,
       `make_struct_agg`, `s1_struct_is_scalarized`, field projection)
-    - `zed/selfhost/stage1_driver/lower_with.zed` (`emit_box_set_fast_scalar`,
-      `field_ty_is_pure_scalar`, `known_unique` multi-field chains, `#agg` updates)
+    - `zed/selfhost/stage1_driver/lower_with.zed` (
+      `field_ty_is_pure_scalar`, `known_unique` multi-field chains, `#agg` updates) and
+      `zed/selfhost/stage1_driver/ir_opt_with_fuse_ext.zed` (`emit_box_set_fast_scalar`)
     - `zed/selfhost/stage1_driver/ir_opt_with_fuse.zed` (multi-field `with` DSE,
       safe-slot in-place fusion, `@cryptosafe` skip guard)
 

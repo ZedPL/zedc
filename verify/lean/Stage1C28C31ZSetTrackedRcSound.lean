@@ -4,9 +4,9 @@
 
   Mirrors:
     - `zed/selfhost/stage1_driver/rt_shim.c`
-      (`g_zset_tab`, `s1_zset_track`, `s1_zset_is_tracked`, `s1_zset_untrack`, `s1_zset_rehash`,
-       `s1_arr_from_words_rc_slow`, `s1_rc_drop_iter`, `s1_rc_drop_zero_fast` leaf guard,
-       `s1_box_slot_is_rc`, `s1_zset_make_kv`, `s1_zset_unpack_kv`, `s1_zset_insert`,
+      (`s1_arr_from_words_rc_slow`, `s1_rc_drop_iter`, `s1_rc_drop_zero_fast` leaf guard,
+       `s1_box_slot_is_rc`, `s1_zset_unpack_kv`, `s1_zset_insert`,
+       -- note: former g_zset_tab, s1_zset_track, s1_zset_is_tracked, s1_zset_untrack, s1_zset_rehash, s1_zset_make_kv were removed/refactored
        `s1_zset_add`, `s1_zset_negate`, `s1_zset_distinct`, `s1_arr_is_zset_stream`,
        `s1_arr_integrate`, `s1_arr_differentiate`, `s1_arr_stream_distinct`, `s1_arr_stream_join`,
        `s1_zset_join_wave_altneu`, `s1_int_drop`)

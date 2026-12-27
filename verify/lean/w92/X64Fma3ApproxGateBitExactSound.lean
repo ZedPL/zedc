@@ -10,8 +10,8 @@
   Mirrors:
     - `zed/backend/x64_full/avx512_swar.zed`
       (`lower_mul_add_pd`, `enc_vfmadd231pd_vex`, `enc_vfmadd231pd_evex`, `#fastMathRequired`)
-    - `zed/backend/x64_full/be_fma_audit_test.zed` & `zed/backend/x64_full/lower_ops_direct.zed`
-      (`IR[#fma]` -> `vfmadd213sd` with `AVX+FMA`, exact `zed_rt_fma_f64` fallback without `FMA`)
+    - `zed/backend/x64_full/be_fma_audit_test.zed` (`vfmadd213sd`, `zed_rt_fma_f64`) &
+      `zed/backend/x64_full/lower_ops_direct.zed` (`IR[#fma]` lowering with AVX+FMA or fallback without FMA)
     - `zed/backend/x64_full/simd_avx2.zed` & `zed/backend/x64_full/simd_avx2_lower.zed`
       (`AVX2_OP[#vfmadd231pd]` gated strictly behind `@approx` / `IR[#fma]`, `vmulpd`+`vaddpd` default)
     - `zed/backend/x64/intrinsics.zed`

@@ -7,7 +7,8 @@
   Module: verify/lean/MultiFieldWithEvalOrderSound.lean
 
   Formalizes the P0-2 fix in `zed/selfhost/stage1_driver/lower_with.zed`
-  (`emit_box_set_fast_scalar`, `step_with_push`) and `rc_pass.zed` / `rc_pass_emit.zed`:
+  (`step_with_push`), `zed/selfhost/stage1_driver/ir_opt_with_fuse_ext.zed` (`emit_box_set_fast_scalar`),
+  and `rc_pass.zed` / `rc_pass_emit.zed`:
 
     Part 1 — Reference-Counted Heap Struct Model & Safe Memory Operations
     Part 2 — Multi-Field `with` Surface Expressions (`e with { f1 = rhs1(e), ... }`)

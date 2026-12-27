@@ -19,10 +19,10 @@
   SCOPE & CODEBASE ALIGNMENT:
   Aligned directly with:
     - `zed/backend/arm64_full/clock_syscall.zed`
-        (`Arm64Os`, `Arm64ClockStrategy`, `Arm64ClockErr`, `A64_LINUX_SYS`,
+        (`Arm64ClockStrategy`, `Arm64ClockErr`, `A64_LINUX_SYS`,
          `A64_CLOCK_ID`, `A64_SYS_ENC`, `arm64_lower_cntvct_read`,
-         `arm64_lower_syscall`, `arm64_lower_monotonic_ns_syscall`,
-         cycle-safe `scan_sys_args` / `pick_stage_regs` / `emit_sys_arg_moves`)
+         cycle-safe `scan_sys_args` / `pick_stage_regs` / `emit_sys_arg_moves`;
+         former Arm64Os / arm64_lower_syscall / arm64_lower_monotonic_ns_syscall helpers were refactored)
     - `zed/backend/abi/spec.zed`
         (`TARGET_ID`, `ABI_PROFILE`, `RELOC_MODEL`, `has_raw_syscall`,
          `x18` reservation on `aarch64-macos` & `aarch64-windows`,
@@ -30,8 +30,8 @@
     - `zed/selfhost/codegen/static_syscall_elf.zed`
         (`STATIC_ELF_BASE_VA = 0x400000`, `CODE_FILE_OFF = 176`,
          `MAX_STATIC_PAYLOAD_BYTES = 16 MiB`, `EM_X86_64 = 62`,
-         `EM_AARCH64 = 183`, `PT_LOAD`/`PT_GNU_STACK`, W^X `PF_RX`/`PF_RW`,
-         zero `PT_INTERP`/zero `PT_DYNAMIC`/zero `DT_RPATH`)
+         `EM_AARCH64 = 183`, `PT_LOAD` + ELF PT_GNU_STACK / W^X PF_RX / PF_RW
+         with zero PT_INTERP / PT_DYNAMIC / DT_RPATH)
     - `zed/backend/riscv64_full/inst.zed`, `isa_tiers.zed`, `elf64_rv64.zed`
         (LP64D `a0..a5`/`a7` Linux `ecall` `0x00000073`, ELF64 `EM_RISCV = 243`)
     - `zed/backend/mcu_rv32/encode.zed`, `elf_static_link.zed`

@@ -3,13 +3,12 @@
   in `ssa_theta_fast_loop` & `const_map_lower`.
 
   Matches:
-  - `zed/selfhost/codegen/ssa_theta_fast_loop.zed` (`scan_body_for_fast_arrays`,
-    `record_param_aliases` on `NodeKind::ElseHandle` body vs handler/default arms)
-  - `zed/selfhost/opt/const_map_lower.zed` (`resolve_const_map_bounded`,
-    `ValueOrigin::RegionParam` on `NodeKind::ElseHandle`)
+  - `zed/selfhost/codegen/ssa_theta_fast_loop.zed` (models former scan_body_for_fast_arrays,
+    record_param_aliases on NodeKind::ElseHandle body vs handler/default arms; helpers refactored)
+  - `zed/selfhost/opt/const_map_lower_resolve.zed` (`resolve_const_map_bounded`) & `zed/selfhost/opt/const_map_lower.zed`
   - `zed/selfhost/opt/const_map_lower_key.zed` (`child_capture_regions` returning
     `param_skip = 0` for `body` and `param_skip = 1` for `arms`/`default_arm`)
-  - `zed/selfhost/opt/const_map_lower_emit.zed` (`detach_dead_const_map_captures`)
+  - `zed/selfhost/opt/const_map_lower_dead.zed` (`detach_dead_const_map_captures`) & `zed/selfhost/opt/const_map_lower_emit.zed`
 
   Check with:
     lake env lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify/SsaThetaElseHandleSound.lean

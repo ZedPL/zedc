@@ -1673,8 +1673,8 @@ info: 'ZedVerify.X64SchedTailcallSound.neg_overlapping_rbp_hazard_reordering_div
 /-! --- Part 2A: Macro-Fusion Pinning (`cmp/test/add/sub/and` + `jcc`) --- -/
 
 /-- Exact x86-64 macro-fusible flag-producer predicate matching `is_macro_fusible` in
-    `zed/backend/x64_full/x64_inst_sched.zed` (`cmp`/`test`, or `add`/`sub`/`and` not
-    targeting `rbp`/`rsp`). -/
+    `zed/backend/x64_full/x64_inst_sched.zed` (cmp/test, or add/sub/and not
+    targeting rbp/rsp). -/
 def isMacroFusible : X64Inst → Bool
   | .cmpRR _ _   => true
   | .cmpRI _ _   => true

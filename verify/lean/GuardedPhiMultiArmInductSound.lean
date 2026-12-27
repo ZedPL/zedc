@@ -8,7 +8,7 @@
   Module: verify/lean/GuardedPhiMultiArmInductSound.lean
   Mirrors:
     - `zed/selfhost/stage1_driver/ir_opt_arr_licm_ext.zed` (`refine_guarded_phi`,
-      per-arm `used_nn` / `used_hi` provenance flags, global cross-arm closure check)
+      per-arm used_nn / used_hi provenance model flags, global cross-arm closure check)
     - `zed/selfhost/stage1_driver/ir_opt_int_range_loops.zed` (`refine_iv_up`,
       `refine_iv_down`, `guard_dominates_blk`, `match_step`)
     - `zed/selfhost/stage1_driver/ir_opt_int_range_guards.zed` (`collect_guards`,

@@ -12,7 +12,7 @@
     - `zed/backend/arm64_full/clock_syscall.zed` (`LinuxArm64Target`, `MacosArm64Target`,
       `WindowsArm64Target`, `Arm64OsTarget`, `arm64_lower_linux_syscall`)
     - `zed/backend/mcu_full/rv64_linux_abi.zed` (`LinuxRv64Target`, `rv64_lower_linux_ecall`)
-    - `zed/backend/mcu_rv32/elf_static_link.zed` (`LinuxRv32Target`, `rv32_bare_metal_target`)
+    - `zed/backend/mcu_rv32/syscall_gate.zed` (`LinuxRv32Target`) and `zed/backend/mcu_rv32/elf_static_link.zed` (`rv32_bare_metal_target`)
     - `zed/selfhost/codegen/static_syscall_elf.zed` (`LinuxX64StaticTarget`,
       `LinuxAarch64StaticTarget`)
     - `zed/backend/mcu_full/tests/req72_static_target_witness_syscalls_rtg_tests.zed`

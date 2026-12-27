@@ -45,8 +45,8 @@
 
   Aligned with the real Stage 1 implementation in:
     - `zed/selfhost/stage1_driver/lower_ret.zed`
-      (`unbox_ret_union`, `check_fn_return_compat`, `emit_fn_return_em`,
-       `emit_cached_const_return_em`)
+      (`check_fn_return_compat`, `emit_fn_return_em`,
+       `emit_cached_const_return_em`; former helper unbox_ret_union was removed/refactored)
     - `zed/selfhost/stage1_driver/lower_call_typecheck.zed`
       (`s1_types_sound_compat`, `s1_types_coerce_compat`, `types_compat_d`,
        `union_members_compat_d`, `atom_compat_d`)

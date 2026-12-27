@@ -18,8 +18,8 @@
     - `zed/selfhost/stage1_driver/lower_fast_v2.zed`
         (`nf_try_fast_div_mod`, `nf_emit_bool_not`, `nf_parse_small_int_ast`)
     - `zed/selfhost/stage1_driver/lower_num_fast.zed`
-        (`fold_const_f64_abs_bits`, `fold_const_f64_exact_sqrt_bits`,
-         `fold_const_f64_neg_bits`)
+        (`fold_const_f64_abs_bits`, `fold_const_f64_exact_sqrt_bits`;
+         former helper fold_const_f64_neg_bits was removed/refactored)
     - `zed/backend/x64_full/lower_ops.zed`
         (`emit_u32_mask_shifts`, `emit_rorx64_fast`, `emit_rotl32_fast`,
          `emit_rotr32_fast`)

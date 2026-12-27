@@ -10,8 +10,9 @@
          `match_x64_cmp_imm`, `try_base_blk`, `has_self_tail`,
          `x64_detect_early_return_prefix`, `x64_emit_early_return_prefix`)
     - `zed/backend/x64_full/x64_shrink_ifconv_helpers.zed`
-        (`CC_SWAP_MAP`, `sw_if_swap_cc`, `sw_classify_i64_ret`, `sw_match_base_ret_ext`,
-         `emit_word_rr_ret`, `sw_emit_ret_value`, `sw_emit_early_prefix_ext`)
+        (`CC_SWAP_MAP`, `sw_if_swap_cc`, `sw_match_base_ret_ext`,
+         `sw_emit_early_prefix_ext`;
+         former helpers sw_classify_i64_ret, emit_word_rr_ret, sw_emit_ret_value were removed/refactored)
     - `zed/backend/x64_full/opt_shrinkwrap_cmov.zed`
         (`X64ShrinkCmovPlan`, `sw_cmov_analyze_impl`, `x64_sw_cmov_emit_early_prefix`,
          `x64_sw_cmov_next_blk`, entry-block exclusivity with `CMOV` and `fused_cmp`)

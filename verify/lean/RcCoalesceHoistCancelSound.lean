@@ -14,9 +14,10 @@
         (`RC_RO_SYMS`, `rc_cfg_safe_cross`, `scan_slice_drop`,
          `rc_cfg_find_drop_frontier`, `rc_cfg_scan_pairs`,
          `rc_cfg_rebuild_edits`)
+    - `zed/selfhost/stage1_driver/ir_opt_rc_coalesce.zed` (`collect_dom_facts`)
     - `zed/selfhost/stage1_driver/ir_opt_rc_coalesce_hoist.zed`
-        (`rc_compute_non_bi`, `collect_dom_facts`, `rc_hoist_mark_trivial`,
-         `loop_single_exit`, `loop_hoist_safe`, `rc_hoist_one_loop_pair`)
+        (`rc_compute_non_bi`, `loop_hoist_safe`, `rc_hoist_one_loop_pair`;
+         former helpers rc_hoist_mark_trivial, loop_single_exit were removed/refactored)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and constructive/standard-kernel

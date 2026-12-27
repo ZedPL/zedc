@@ -14,7 +14,7 @@
   CODEBASE ALIGNMENT (actual pure-Zed FPGA & OpenXC7 RTL backend modules):
     - `zed/backend/hdl_full/openxc7_kintex7_rtl.zed`
         (`BRAM36_BITS = 36864`, `MAX_HW_BITS = 64`, `k7_dsp48_slices`,
-         `k7_bram36_tiles`, `emit_dsp_seq` 3-stage `a_r`/`b_r` -> `prod` -> `acc`
+         `k7_bram36_tiles`, `emit_dsp_seq` 3-stage a_r/b_r -> prod -> acc
          DSP48E1 MAC pipeline with `axis_pipe_ce` and sync active-high `rst`,
          `emit_comb_bram` RAMB36E1 synchronous port semantics, `collect_tel`,
          `verify_openxc7_module`)

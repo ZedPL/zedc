@@ -10,8 +10,9 @@
     * `design/03-core-calculus-and-semantics/04-generations-and-recursion.md` §4.1
     * `design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md`
     * `zed/selfhost/check/gen/dot_loop.zed` (`LoopGenExposure`, `collect_loop_gen_exposure`)
-    * `zed/selfhost/check/block_check/branches_loop.zed` (`E_BLOCK_BARE_WITH_EXPOSED`,
-      `E_DOT_ON_STATE_UPDATE`, `E_RES_DUPLICATE`, `E_GEN_PRIMED_READ`)
+    * `zed/selfhost/check/block_check/branches_loop.zed`, `zed/selfhost/diag/diag_catalog_part3.zed`
+      (`E_BLOCK_BARE_WITH_EXPOSED`, `E_DOT_ON_STATE_UPDATE`), `zed/selfhost/diag/diag_catalog_part2a.zed`
+      (`E_RES_DUPLICATE`), and `zed/selfhost/check/gen/loop_check.zed` (`E_GEN_PRIMED_READ`)
 
   Formalizes and proves:
     1. Scoped key-value store algebra (`storeGet`, `storeSet`, `storeMerge`) with exact

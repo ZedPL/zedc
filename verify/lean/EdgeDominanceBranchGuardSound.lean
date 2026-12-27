@@ -10,9 +10,9 @@
        `eval_guarded_op`, `narrow_block_ops`, `optimize_branch_guards_fn`)
     - `zed/selfhost/stage1_driver/ir_opt_int_range_loops.zed`
       (`guard_dominates_blk` and short-circuit `&&` join-chain dominance)
-    - `zed/selfhost/stage1_driver/ir_opt_arr_licm_ext.zed` /
+    - `zed/selfhost/stage1_driver/ir_opt_arr_licm_ext.zed` (`rg_edge_dom_blk`) and
       `zed/selfhost/stage1_driver/ir_opt_licm_arr_dom.zed`
-      (exact CFG edge-dominance `rg_edge_dom_blk` and predecessor discipline)
+      (exact CFG edge-dominance and predecessor discipline)
     - `zed/backend/x64_full/ir_dom.zed`
       (`DomTree`, `ir_dom_dominates` Euler-tour `O(1)` dominance queries)
     - `zed/selfhost/stage1_driver/ir_opt_bigint_elim_facts.zed`

@@ -4,8 +4,8 @@
   Guard, and `theta_unpack` Escaping `RecordWith` Rejection.
 
   Matches:
-  - `zed/selfhost/verify/law_replay/incremental_commit.zed` (`commit_batch`, `drops_keypath`, `rewrites_keypath`, `commit_tier3`)
-  - `zed/selfhost/verify/law_replay/compact.zed` (`compact_module`, `remap_metadata`)
+  - `zed/selfhost/verify/law_replay/incremental_commit.zed` (`commit_batch`, `commit_tier3`; former helpers drops_keypath, rewrites_keypath were removed/refactored)
+  - `zed/selfhost/verify/law_replay/compact.zed` (`compact_module`; former remap_metadata moved to `zed/selfhost/verify/fuse_check/compact_remap.zed`)
   - `zed/selfhost/opt/carrier_fuse_guards.zed` (`UseDefIndex::mark_metadata_refs`)
   - `zed/selfhost/zir/tree_shake/demand.zed` (`DemandWalker::listed_nodes`)
   - `zed/selfhost/opt/theta_unpack_state.zed`

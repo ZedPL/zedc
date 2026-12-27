@@ -45,9 +45,10 @@
     - `zed/selfhost/stage1_driver/static_range_eval.zed`
       (`eval_expr_iv_meta`, `eval_field_expr_meta`, `eval_match_meta`)
     - `zed/selfhost/stage1_driver/static_range_eval_ext.zed`
-      (`eval_call_iv_vals`, `eval_bit_iv`, `join_meta`)
+      (`join_meta`; former helper eval_call_iv_vals was removed/refactored)
+    - `zed/selfhost/stage1_driver/static_range_types.zed` (`eval_bit_iv`)
     - `zed/selfhost/stage1_driver/static_range_facts.zed`
-      (`bind_ctor_pat_s36`, `bind_match_arm_env_s36`)
+      (`bind_match_arm_env_s36`; former helper bind_ctor_pat_s36 was removed/refactored)
     - `zed/selfhost/stage1_driver/s5_div_check.zed`
       (static `#divByZero` verifier)
     - `zed/selfhost/stage1_driver/lower_compat.zed`

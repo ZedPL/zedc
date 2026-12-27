@@ -211,8 +211,8 @@ theorem FloatWidth.f64_intermediate_no_overflow_underflow (w : FloatWidth)
 
 /-! ## 2. Surface Float Type Resolution & Fail-Closed Sub-16-Bit Rejection (`s1_type_res.zed`) -/
 
-/-- Surface floating-point type names appearing in `zed/selfhost/stage1_driver/s1_type_res.zed`
-    (`is_builtin_f64_ty`, lines 98–116). -/
+/-- Surface floating-point type names modeled from `zed/selfhost/stage1_driver/s1_type_res.zed`
+    (former helper is_builtin_f64_ty was refactored). -/
 inductive SurfaceFloatName where
   -- Supported IEEE-754 widths (≥ 16-bit)
   | sf64

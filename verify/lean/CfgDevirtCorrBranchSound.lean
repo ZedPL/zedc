@@ -5,11 +5,12 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/CfgDevirtCorrBranchSound.lean
   Mirrors:
-    - `zed/selfhost/stage1_driver/ir_opt_corr_branch.zed` (`invert_cc`, `swap_cc`,
-      `cc_implies`, `compute_preds`, `add_branch_fact`, `collect_facts`,
-      `eval_vreg_facts`, `match_cmp_fact`, `intrinsic_bounds`,
+    - `zed/selfhost/stage1_driver/ir_opt_corr_branch.zed` (
+      `cc_implies`, `compute_preds`, `collect_facts`,
+      `eval_vreg_facts`, `match_cmp_fact`,
       `eval_var_const_facts`, `eval_cmp_facts`, `eval_cond_in_block`,
       `compute_reachable`, `compact_reachable`, `run_corr_branch_round`,
+      -- note: modeled helpers invert_cc, swap_cc, add_branch_fact, intrinsic_bounds were removed/refactored
       `optimize_corr_branch_fn`)
     - `zed/selfhost/stage1_driver/ir_opt_sccp_eval.zed` (`sccp_eval_cmp16`,
       `sccp_eval_cmp_range`)

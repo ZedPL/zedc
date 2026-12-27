@@ -10,16 +10,18 @@
   directly aligned with the pure-Zed self-hosted compiler modules:
     1. LSP Doc-Comment `[param]`/`[Symbol]` Lexical Scanner & Resolver:
        - `zed/selfhost/lsp/doc_links_parse.zed`
-         (`classify_doc_line`, `detect_fence_open`, `is_fence_close`,
-          `skip_code_span`, `is_valid_doc_link_target`, `scan_doc_line_links`,
-          `scan_doc_links`, `find_doc_link_at_pos`)
+         (`is_valid_doc_link_target`, `scan_doc_links`, `find_doc_link_at_pos`;
+          former classify_doc_line, scan_doc_line_links were refactored)
+       - `zed/selfhost/lsp/doc_link_scan.zed`
+         (`detect_fence_open`, `is_fence_close`, `skip_code_span`)
        - `zed/selfhost/lsp/doc_links_types.zed` & `doc_links_scope.zed`
          (`DocSymbolEntry`, `DocDeclScope`, `DocImportEntry`, `DocModuleScope`,
           `build_doc_module_scope`, `format_symbol_hover_md`)
-       - `zed/selfhost/lsp/doc_links_resolve.zed` & `zed/selfhost/zedc/lsp_doc_links.zed`
+       - `zed/selfhost/lsp/doc_links_resolve.zed`
          (`find_owner_decl`, `resolve_imported_symbol`, `resolve_qualified_target`,
           `resolve_unqualified_target`, `resolve_atom_target`,
-          `resolve_doc_link_symbol`, `resolve_lsp_symbol_at_pos`, `audit_doc_links`)
+          `resolve_doc_link_symbol`, `resolve_lsp_symbol_at_pos`)
+       - `zed/selfhost/zedc/lsp_doc_links.zed` (`audit_doc_links`)
     2. HTML Docgen Cross-Reference Link Integrity & Anchor Auditor:
        - `zed/selfhost/driver/doc_site/links.zed`
          (`LinkIndex`, `link_index_build`, `link_index_resolve`, `put_sym_entry`,

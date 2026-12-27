@@ -150,8 +150,14 @@ if (explicit.length > 0) {
 
 const rsRe = /\bcrates\/[A-Za-z0-9_./-]+\.rs\b/g;
 const pathRe = /(?<![A-Za-z0-9_/-])((?:zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h)|scripts\/[A-Za-z0-9_./-]+\.(?:sh|mjs|lean|py)|design\/[A-Za-z0-9_./-]+\.md))/g;
-const hdrSymRe = /(?<![A-Za-z0-9_/-])(zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h))\s*\(([^)]{1,600})\)/g;
+// L94: allow optional :line[-line], optional closing backtick, and optional colon before `(...)`.
+const hdrSymRe = /(?<![A-Za-z0-9_/-])(zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h))(?::\d+(?:-\d+)?)?`?\s*:?\s*\(([^)]{1,600})\)/g;
+// L94: direct colon / double-colon symbol citation (`path.zed:sym` or `path.zed::sym`).
+const directColonRe = /(?<![A-Za-z0-9_/-])(zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h)):{1,2}([A-Za-z_][A-Za-z0-9_]*)\b/g;
+// L94: colon followed directly by backticked symbol list (`path.zed`: `sym1`, `sym2`).
+const colonListRe = /(?<![A-Za-z0-9_/-])(zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h))(?::\d+(?:-\d+)?)?`?\s*:\s*(`[A-Za-z_][A-Za-z0-9_]*`(?:\s*(?:,|\/|&|\band\b)\s*`[A-Za-z_][A-Za-z0-9_]*`)*)/g;
 const identRe = /`([A-Za-z_][A-Za-z0-9_]*)`/g;
+const skipColonListLits = new Set(['true', 'false']);
 
 const fileCache = new Map();
 function readSrc(relPath) {
@@ -165,6 +171,18 @@ function readSrc(relPath) {
 const errors = [];
 let checkedFiles = 0;
 let checkedSyms = 0;
+let uncheckedPaths = 0;
+
+function checkSymbolInFile(rel, srcPath, sym, checkedPathSet) {
+  const srcTxt = readSrc(srcPath);
+  if (srcTxt === null) return;
+  checkedSyms += 1;
+  checkedPathSet.add(srcPath);
+  const wordRe = new RegExp(`\\b${sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  if (!wordRe.test(srcTxt)) {
+    errors.push(`${rel}: cited symbol '${sym}' not found in '${srcPath}'`);
+  }
+}
 
 for (const lf of files) {
   if (!fs.existsSync(lf)) {
@@ -180,31 +198,51 @@ for (const lf of files) {
     errors.push(`${rel}: stale Rust path citation '${m[0]}'`);
   }
 
-  const head = fullTxt.split('\n').slice(0, 100).join('\n');
+  const citedPaths = new Set();
+  const checkedPathSet = new Set();
+
+  // Scan the entire file (full header comments and all below-line-100 comments).
   pathRe.lastIndex = 0;
-  while ((m = pathRe.exec(head)) !== null) {
+  while ((m = pathRe.exec(fullTxt)) !== null) {
     const p = m[1].replace(/[.,;:)]+$/, '');
+    citedPaths.add(p);
     if (readSrc(p) === null) {
       errors.push(`${rel}: missing cited source file '${p}'`);
     }
   }
 
   hdrSymRe.lastIndex = 0;
-  while ((m = hdrSymRe.exec(head)) !== null) {
+  while ((m = hdrSymRe.exec(fullTxt)) !== null) {
     const srcPath = m[1];
     const parens = m[2];
-    const srcTxt = readSrc(srcPath);
-    if (srcTxt === null) continue;
+    if (readSrc(srcPath) === null) continue;
     identRe.lastIndex = 0;
     let im;
     while ((im = identRe.exec(parens)) !== null) {
-      const sym = im[1];
-      checkedSyms += 1;
-      const wordRe = new RegExp(`\\b${sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-      if (!wordRe.test(srcTxt)) {
-        errors.push(`${rel}: cited symbol '${sym}' not found in '${srcPath}'`);
-      }
+      checkSymbolInFile(rel, srcPath, im[1], checkedPathSet);
     }
+  }
+
+  directColonRe.lastIndex = 0;
+  while ((m = directColonRe.exec(fullTxt)) !== null) {
+    checkSymbolInFile(rel, m[1], m[2], checkedPathSet);
+  }
+
+  colonListRe.lastIndex = 0;
+  while ((m = colonListRe.exec(fullTxt)) !== null) {
+    const srcPath = m[1];
+    const listStr = m[2];
+    if (readSrc(srcPath) === null) continue;
+    identRe.lastIndex = 0;
+    let im;
+    while ((im = identRe.exec(listStr)) !== null) {
+      if (skipColonListLits.has(im[1])) continue;
+      checkSymbolInFile(rel, srcPath, im[1], checkedPathSet);
+    }
+  }
+
+  for (const cp of citedPaths) {
+    if (!checkedPathSet.has(cp)) uncheckedPaths += 1;
   }
 }
 
@@ -213,10 +251,10 @@ if (errors.length > 0) {
   if (errors.length > 60) {
     console.error(`ERROR: ... and ${errors.length - 60} more citation violation(s)`);
   }
-  console.error(`==> Citation audit FAIL (${errors.length} violation(s) across ${checkedFiles} file(s), ${checkedSyms} symbol(s) checked).`);
+  console.error(`==> Citation audit FAIL (${errors.length} violation(s) across ${checkedFiles} file(s), ${checkedSyms} symbol(s) checked, ${uncheckedPaths} cited path(s) without checked symbols).`);
   process.exit(1);
 }
-console.log(`==> Citation audit PASS (${checkedFiles} file(s), ${checkedSyms} header symbol(s) verified, 0 stale paths/symbols).`);
+console.log(`==> Citation audit PASS (${checkedFiles} file(s), ${checkedSyms} header/comment symbol(s) verified, ${uncheckedPaths} cited path(s) without checked symbols, 0 stale paths/symbols).`);
 NODE_CITATIONS
 }
 
@@ -605,6 +643,34 @@ L4EOF
     fail=$((fail + 1))
   else
     echo "PASS [L4 stale header symbol citation rejected]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  cat > "${tmp_dir}/l94_backtick_sym.lean" <<'L4EOF'
+/-
+  Mirrors: `zed/selfhost/stage1_driver/rc_borrow_analyze.zed` (`no_such_name_a`)
+-/
+theorem l94_ok_bt : 1 = 1 := rfl
+L4EOF
+  if out="$(bash "${checker}" --check-citations "${tmp_dir}/l94_backtick_sym.lean" 2>&1)"; then
+    echo "FAIL [L94 backtick-wrapped stale header symbol rejected]: unexpectedly passed" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L94 backtick-wrapped stale header symbol rejected]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  cat > "${tmp_dir}/l94_colon_sym.lean" <<'L4EOF'
+/-
+  Mirrors: `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`: `no_such_name_b`
+-/
+theorem l94_ok_colon : 1 = 1 := rfl
+L4EOF
+  if out="$(bash "${checker}" --check-citations "${tmp_dir}/l94_colon_sym.lean" 2>&1)"; then
+    echo "FAIL [L94 colon stale header symbol rejected]: unexpectedly passed" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L94 colon stale header symbol rejected]: rejected as expected"
     pass=$((pass + 1))
   fi
 

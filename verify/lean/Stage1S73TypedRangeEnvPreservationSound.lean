@@ -44,8 +44,8 @@
     - `zed/selfhost/stage1_driver/static_facets.zed` (`StaticTypeMeta`, `meta_in_range`)
     - `zed/selfhost/stage1_driver/static_range_eval.zed`
       (`RangeCtx`, `narrow_env_for_cond`, `eval_else_base_meta`, `eval_match_meta`,
-       `verify_loop_typed_var`, `bind_loop_fields`, `eval_field_expr_meta`,
-       `eval_expr_iv_meta`)
+       `bind_loop_fields`, `eval_field_expr_meta`, `eval_expr_iv_meta`;
+       former helper verify_loop_typed_var was removed/refactored)
     - `zed/selfhost/stage1_driver/static_range_facts.zed`
       (`narrow_match_prior_arm`, `for`/`.map` range propagation)
     - `zed/selfhost/stage1_driver/static_range_check_env.zed`

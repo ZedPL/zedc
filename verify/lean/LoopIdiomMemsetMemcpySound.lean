@@ -9,7 +9,7 @@
       `has_counted_loop_cfg`, `body_is_call_free`, `x64_detect_const_fill`,
       `x64_detect_strided_fill`, `x64_detect_block_copy`, `x64_detect_unroll_2x`,
       `x64_emit_const_fill_vmovdqu`, `x64_emit_strided_fill_4x`,
-      `x64_emit_block_copy_xmm`, `x64_emit_unroll_2x`, `match_canonical_fill`,
+      `x64_emit_block_copy_xmm`, `x64_emit_unroll_2x`, former match_canonical_fill (removed/refactored),
       `x64_try_loop_idiom_unit`)
     - `zed/backend/arm64_full/loop_idioms.zed` (`A64_LOOP_IDIOM`, `ALOP`,
       `arm64_detect_const_fill`, `arm64_detect_strided_fill`,

@@ -19,8 +19,8 @@
     - `zed/backend/x64_full/ir_validate.zed`
         (`dom_use_ok`, `ir_propagate_secret`, `ir_check_cryptosafe`, `ir_validate_typed`)
     - `zed/backend/x64_full/rc_verify.zed`
-        (`apply_pair_box`, `apply_rc_op`, `check_exit_live`, `merge_succ`,
-         `verify_perceus_ownership`)
+        (`apply_pair_box`, `apply_rc_op`, `merge_succ`,
+         `verify_perceus_ownership`; former helper check_exit_live was removed/refactored)
     - `zed/backend/x64_full/mop_lower.zed`, `mop_checks.zed`, `mop_verify.zed`
         (`MOp`, `InstFlags`, `VerifySt`, `bit_is_set`, `bit_set`, `is_fp_reg`,
          `allow_rsp_mop`, `ct_fp_mop_ok`, `ct_inst_ok`, `step_rsp_delta`,

@@ -8,8 +8,8 @@
     - `zed/backend/x64_full/regalloc.zed`
         (`GPR_POOL_REG`, `ra_gpr_pool_reg`, `gpr_slot_of`, `alloc_spill_slot`,
          `slot_ok`, `dying_slot`, `expire_before`, `pick_victim`, `pick_gpr_slot`,
-         `commit_slot`, `run_scan`, `run_scan_best`, `regalloc_fn`,
-         `compute_imm_only`, `analyze_fused_cmps`)
+         `commit_slot`, `run_scan`, `run_scan_best`, `regalloc_fn`;
+         former helpers compute_imm_only, analyze_fused_cmps were removed/refactored)
     - `zed/backend/x64_full/par_copy.zed`
         (`spill_disp`, `vreg_loc_id`, `loc_rbp_disp`, `is_alias_reg`,
          `tmp_reg_of`, `emit_loc_move`, `emit_par_copy_2`, cycle-breaking

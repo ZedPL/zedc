@@ -10,7 +10,7 @@
     - `zed/backend/gpu_full/zir_to_ptx_lower.zed` (`ptx_emit_prologue`, `ptx_emit_inst`,
       `zir_lower_to_ptx_named` — `.version 8.0`, `.target sm_80`, `mad.lo.s32` thread ID
       linearization, `setp.ge.u32 %p_oob, %r_gid, %r_n; @%p_oob bra BB_EXIT` entry guard)
-    - `zed/backend/gpu_full/zir_to_spirv_lower.zed` (`spv_emit_meta`, `spv_emit_inst`,
+    - `zed/backend/gpu_full/zir_spv_emit_meta.zed` (`spv_emit_meta`) and `zed/backend/gpu_full/zir_to_spirv_lower.zed` (`spv_emit_inst`,
       `zir_lower_to_spirv_words` — SPIR-V 1.6 magic `0x07230203`, version `0x00010600`,
       `OpEntryPoint GLCompute "main"`, `LocalSize 64 1 1`, `OpArrayLength` +
       `OpULessThan %bnd %g32 %n32` + `OpSelectionMerge` + `OpBranchConditional` entry guard)

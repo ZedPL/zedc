@@ -17,11 +17,12 @@
        `combine_seq_res_cx`, `finish_lam_res`, `finish_cb_lam`,
        `finish_loop_res`, `combine_index_res`),
     - `zed/selfhost/stage1_driver/static_ext_elem.zed`
-      (`infer_e_list`, `infer_match`, `infer_loop`, `infer_ctrl`),
+      (`infer_loop`, `infer_ctrl`; former helpers infer_e_list, infer_match were removed/refactored),
     - `zed/selfhost/stage1_driver/static_taint_tables.zed`
-      (`bind_pat_facet_env`, `load_env_field_facets`),
+      (`bind_pat_facet_env`; former load_env_field_facets was removed/refactored),
     - `zed/selfhost/stage1_driver/static_taint_pure_ext.zed`
-      (`check_callable_taint`, `store_env_field_facets`).
+      (`check_callable_taint`),
+    - `zed/selfhost/stage1_driver/static_taint_cs_interproc.zed` (`store_env_field_facets`).
 
   Pure Lean 4 core (`Init` only — zero Mathlib, zero external dependencies,
   zero `sorry`, zero `admit`, zero `axiom`, zero `unsafe`, zero `partial`,

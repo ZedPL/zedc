@@ -46,7 +46,8 @@
       (`eval_bin_meta` `#pow` branch, `MAX_LEN_BND = 1099511627776`)
     - `zed/selfhost/stage1_driver/static_facets.zed`
       (`StaticTypeMeta`, `meta_hi_incl`, `interval_in_range`, `meta_in_range`,
-       `apply_rg`, `apply_brackets` `#measure`, `extract_type_meta_aliased_with_consts`)
+       `#measure`, `extract_type_meta_aliased_with_consts`;
+       former helpers apply_rg, apply_brackets were removed/refactored)
     - `zed/selfhost/stage1_driver/static_range_const.zed`
       (`checked_pow` with `exp == 0 -> (true, 1)`)
     - `zed/selfhost/stage1_driver/static_ext_calls.zed`

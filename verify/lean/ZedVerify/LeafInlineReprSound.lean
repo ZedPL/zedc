@@ -3,11 +3,10 @@
   `leaf_inline` `ValueRepr` Narrowing Guard & Boundary Representation Preservation.
 
   Matches:
-  - `zed/selfhost/zir/facts.zed` (`ValueRepr`) & `zed/selfhost/codegen/abi_map.zed` (`NichedPtr`)
-  - `zed/selfhost/zir/validate/repr.zed` (`repr_conflict`, `BoundaryReprMismatch`,
-    `Apply` / `Gamma` / `Theta` boundary checks)
+  - `zed/selfhost/zir/facts.zed` (`ValueRepr`), `zed/selfhost/codegen/abi_dual/codec.zed` (`NichedPtr`), & `zed/selfhost/codegen/abi_map.zed`
+  - `zed/selfhost/zir/validate/repr.zed` (Apply / Gamma / Theta boundary checks; former repr_conflict, BoundaryReprMismatch moved/refactored)
   - `zed/selfhost/codegen/leaf_inline.zed` & `zed/selfhost/codegen/leaf_inline_restitute.zed`
-    (`splice_leaf_call`, `resolve_subst`, `apply_subst_in_regions`)
+    (`resolve_subst`; former helpers splice_leaf_call, apply_subst_in_regions were removed/refactored)
 
   Proves:
   1. `ValueRepr` (`Mixed`, `UnboxedScalar`, `HeapRc`, `NichedPtr`) forms a bounded join-semilattice

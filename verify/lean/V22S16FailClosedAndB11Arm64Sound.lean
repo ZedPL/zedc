@@ -4,7 +4,7 @@
   Codex P0 B11 ARM64 Load-Bitcast Fusion Soundness
 
   Mirrors:
-    - `zed/selfhost/stage1_driver/lower_builtins_rt.zed` (`emit_dyn_call_any`, `S16`)
+    - `zed/selfhost/stage1_driver/lower_builtins_rt.zed` (`emit_dyn_call_any`, audit S16)
     - `zed/backend/arm64_full/arm64_direct_regs_ext.zed` (`p1_no_mem_write_between`, `B11`)
   Standalone (zero imports beyond Lean 4 `Init`), zero-trust checked with:
     lean --trust=0 -DwarningAsError=true verify/lean/V22S16FailClosedAndB11Arm64Sound.lean

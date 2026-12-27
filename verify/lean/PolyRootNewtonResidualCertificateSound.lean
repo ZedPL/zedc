@@ -3,9 +3,10 @@
   Polynomial Root-Finder Horner Evaluation & Residual-Certificate Acceptance Soundness
   (CLAUDE_AUDIT N8).
 
-  Standalone zero-trust Lean 4.36 mechanization for `zed/lib/math/poly_roots.zed` and
+  Standalone zero-trust Lean 4.36 mechanization for `zed/lib/math/poly_roots.zed`
+  (`run_root_solver`, `RootsResult`, `PolyErr`) and
   `zed/lib/math/poly_roots_helpers.zed` (`eval_deriv_raw`, `deriv_raw`, `trim_raw`,
-  `deflate_zeros`, `run_root_solver`, `RootsResult`, `PolyErr`).
+  `deflate_zeros`).
 
   Models and proves (using ONLY Lean 4.36 core / `Init`, ZERO external imports):
     1. Canonical ascending-degree polynomial representation `Poly = List Int`

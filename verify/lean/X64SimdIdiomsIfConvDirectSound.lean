@@ -21,7 +21,7 @@
          breaking, and `#secret` / `@cryptosafe` immutability)
     - `zed/backend/x64_full/shrink_wrap.zed` & `zed/backend/x64_full/opt_shrinkwrap_cmov.zed`
         (early-return shrink-wrapping before prologue for closed base-case prefixes,
-         swapped comparison lowering via `CC_SWAP`, SysV AMD64 callee-saved register
+         swapped comparison lowering (former CC_SWAP table refactored), SysV AMD64 callee-saved register
          preservation, 16-byte stack alignment, and zero-stack-write fast path)
     - `zed/backend/x64_full/lower_ops_direct.zed`
         (direct physical-register lowering with non-commutative `dst == u1` aliasing

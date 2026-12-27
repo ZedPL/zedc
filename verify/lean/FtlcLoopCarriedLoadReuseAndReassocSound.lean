@@ -202,8 +202,8 @@ theorem heapSet_self (h : ArrayHeap) (aid : ArrayId) (a : ArrayData) :
   simp [heapSet]
 
 /-- Read-only classification for helper calls inside a loop body, mirroring
-    `arr_ro` in `zed/selfhost/stage1_driver/ir_opt_licm_arr.zed` (`s1_arr_len`,
-    `s1_rc_dup`, `s1_int_dup`, `s1_arr_get*`). -/
+    `arr_ro` in `zed/selfhost/stage1_driver/ir_opt_licm_arr.zed` (runtime helpers such as
+    s1_arr_len, s1_rc_dup, s1_int_dup, s1_arr_get*). -/
 inductive BodyCallKind where
   | none
   | readOnly (cid : CallId)

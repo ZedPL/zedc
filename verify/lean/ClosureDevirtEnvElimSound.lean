@@ -11,7 +11,7 @@
          `@cryptosafe` preservation)
     - `zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed`
         (non-escaping closure environment box escape analysis, scalar replacement of
-         `loadEnvSlot` projections, dead closure/env heap-box elimination, and Perceus RC
+         environment-slot projections, dead closure/env heap-box elimination, and Perceus RC
          cancellation on dead private boxes)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),

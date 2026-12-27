@@ -6,8 +6,8 @@
   Standalone, zero-trust Lean 4.36.0 proof (pure `Init` only; zero Mathlib; zero escape hatches):
   - Mirrors `zed/selfhost/stage1_driver/lower_call_typecheck.zed` (`types_compat_d`,
     `atom_compat_d`, `type_list_compat_d`, `struct_compat_d`, `record_to_record_compat_d`),
-    `zed/selfhost/stage1_driver/lower_union.zed` (`s1_canon_ty_d`, `s1_non_atom_tag_key_env`,
-    `s1_non_atom_tag_id_env`, `s1_union_multi_non_atom`), `zed/selfhost/stage1_driver/s1_types.zed`
+    `zed/selfhost/stage1_driver/lower_union.zed` (`s1_non_atom_tag_key_env`,
+    `s1_non_atom_tag_id_env`, `s1_union_multi_non_atom`; former helper s1_canon_ty_d was removed), `zed/selfhost/stage1_driver/s1_types.zed`
     (`atom_tag_id` 31-bit FNV-1a), and `zed/selfhost/stage1_driver/lower_is.zed` (`emit_type_test`).
   - Proves `S86`:
     * `typesCompat_false_sound`: strict compatibility (`allowStripBnd = false`) preserves runtime

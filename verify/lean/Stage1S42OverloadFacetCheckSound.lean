@@ -43,10 +43,12 @@
 
   Aligned with the real Stage 1 implementation in:
     - `zed/selfhost/stage1_driver/static_ext_calls.zed`
-      (`check_pm`, `arg_kind_sc`, `ovl_env`, `fix_ovl_ctx`, `check_ovl_arg`,
-       `check_call_arg_facets`, `check_fn_ret_facets`)
+      (`check_call_arg_facets`, `check_fn_ret_facets`;
+       former helpers check_pm, arg_kind_sc, ovl_env, fix_ovl_ctx, check_ovl_arg were removed/refactored)
+    - `zed/selfhost/stage1_driver/static_range_check_decl.zed`
+      (`set_ovl_ar`, `add_ovl_fn`, `enrich_ovl_fns`)
     - `zed/selfhost/stage1_driver/static_range_check.zed`
-      (`set_ovl_ar`, `add_ovl_fn`, `enrich_ovl_fns`, `mark_transitive_impure_fns`)
+      (`mark_transitive_impure_fns`)
     - `zed/selfhost/stage1_driver/static_facets.zed`
       (`FnFacetInfo`, `StaticTypeMeta`, `interval_in_range`, `is_tainted`,
        `unit_commensurable`, `meta_hi_incl`)

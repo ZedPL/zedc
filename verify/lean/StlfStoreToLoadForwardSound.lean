@@ -12,17 +12,19 @@
     - `zed/backend/x64_full/stlf.zed`
         (`STLF_OP`, `STLF_K`, `StlfStream`, `StlfTable`, `is_valid_stlf_width`,
          `byte_ranges_overlap`, `bases_may_alias`, `store_conflicts_entry`,
-         `stlf_empty_table`, `stlf_keep_slots`, `stlf_prune_conflicts`,
+         `stlf_empty_table`, `stlf_prune_conflicts` (former stlf_keep_slots removed/refactored),
          `stlf_put_slot`, `stlf_record_store`, `stlf_lookup_load`,
          `is_stream_barrier`, `x64_stlf_analyze_stream`, `stlf_vloc`,
          `is_caller_saved_gpr_loc`, `stlf_prune_clobbered`,
          `x64_stlf_analyze_ir_aliased`, `x64_stlf_analyze_ir_ra`,
          `stlf_find_opt_fwds`, `stlf_compact_ir`, `x64_stlf_optimize_ir`)
     - `zed/backend/x64_full/x64_pmu_opt_helpers.zed`
-        (`MachCfg`, `x64_mach_build_cfg`, `step_kregs`, `scan_const_slots`,
-         `x64_mach_const_slot_remat`, `collect_spill_slots`, `build_blk_ud`,
-         `solve_spill_liveness`, `x64_mach_spill_dse`, `reg_rw_info`,
-         `x64_mach_dead_reg_dce`, `x64_mach_drop_fallthrough_jmps`)
+        (`MachCfg`, `x64_mach_build_cfg`, `collect_spill_slots`, `build_blk_ud`,
+         `solve_spill_liveness`, `x64_mach_spill_dse`, `x64_mach_dead_reg_dce`;
+         former reg_rw_info removed/refactored)
+    - `zed/backend/x64_full/x64_v4_pmu_opt_ext.zed` (`step_kregs`, `x64_mach_const_slot_remat`)
+    - `zed/backend/x64_full/x64_v6_superopt_avx_ext.zed` (`scan_const_slots`)
+    - `zed/backend/x64_full/x64_loop_mach_opt.zed` (`x64_mach_drop_fallthrough_jmps`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and constructive/standard-kernel

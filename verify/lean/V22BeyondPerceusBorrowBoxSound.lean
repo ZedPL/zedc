@@ -6,7 +6,8 @@
   Mirrors:
     - `zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed`
     - `zed/selfhost/stage1_driver/ir_opt_v11_loop_scalarize_licm.zed` (Pass B)
-    - `zed/selfhost/stage1_driver/ir_opt_zero_alias_sroa_helpers.zed` (`UniqueRc1`)
+    - `zed/selfhost/stage1_driver/ir_opt_v11_beyond_perceus.zed` (`UniqueRc1`)
+    - `zed/selfhost/stage1_driver/ir_opt_zero_alias_sroa_helpers.zed`
   Standalone (zero imports beyond Lean 4 `Init`), zero-trust checked with:
     lean --trust=0 -DwarningAsError=true verify/lean/V22BeyondPerceusBorrowBoxSound.lean
 -/

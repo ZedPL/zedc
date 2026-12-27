@@ -5,9 +5,9 @@
   for `@cryptosafe` Non-Interference
 
   Compiler modules formalized:
-    - `zed/backend/gpu_full/gpu_parity_kernels.zed` (`OpGroupNonUniformShuffleDown` = 348,
-      `Capability GroupNonUniformShuffle` = 65 vs `GroupNonUniformShuffleRelative` = 66,
-      `OpEntryPoint` = 15 literal string word packing `"main\0"` vs `0x6E69622F` = `"/bin"`)
+    - `zed/backend/gpu_full/gpu_parity_kernels.zed` (SPIR-V opcodes OpGroupNonUniformShuffleDown = 348,
+      Capability GroupNonUniformShuffle = 65 vs GroupNonUniformShuffleRelative = 66,
+      OpEntryPoint = 15 literal string word packing "main\0" vs 0x6E69622F = "/bin")
     - `zed/backend/gpu_full/kernel_verify.zed` (`#max_fp_iters` = 4 bounded taint fixpoint,
       fail-closed rejection on non-convergence preserving `@cryptosafe` non-interference)
     - Khronos SPIR-V 1.6 Unified Specification §2.2.1 (`LiteralString`), §3.31 (Capabilities),

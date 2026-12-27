@@ -6,8 +6,8 @@
   no `sorry`, no `admit`, no `axiom`, no `unsafe`, no `implemented_by`, no `partial`, no
   `native_decide`).
 
-  Mirrors `zed/selfhost/stage1_driver/lower_union.zed` (`s1_canon_ty_d`, `s1_non_atom_tag_key`,
-  `s1_non_atom_tag_id`), `zed/selfhost/stage1_driver/s1_types.zed` (`atom_tag_id` 31-bit FNV-1a),
+  Mirrors `zed/selfhost/stage1_driver/lower_union.zed` (`s1_non_atom_tag_key`,
+  `s1_non_atom_tag_id`; former helper s1_canon_ty_d was removed), `zed/selfhost/stage1_driver/s1_types.zed` (`atom_tag_id` 31-bit FNV-1a),
   and `zed/selfhost/stage1_driver/lower_is.zed` (`emit_type_test` / `match (a is T)` dispatch).
 
   Main results:

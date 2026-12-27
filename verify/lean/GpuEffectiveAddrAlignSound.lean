@@ -5,7 +5,7 @@
 
   Compiler modules formalized:
     - `zed/backend/gpu_full/zir_to_gpu_helpers.zed` (`GH[#align_8] = 8`,
-      `analyze_ptrs`, `check_mem_and_types`, `#unalignedAccess` gate)
+      `check_mem_and_types`, `#unalignedAccess` gate; former analyze_ptrs helper refactored)
     - `zed/backend/gpu_full/zir_to_ptx_lower.zed` (`ptx_mem_op` byte-addressed
       `[%rd_u0 + im]` effective address `base + offset + disp`)
     - `zed/backend/gpu_full/zir_to_spirv_lower.zed` (`spv_emit_inst` SSBO

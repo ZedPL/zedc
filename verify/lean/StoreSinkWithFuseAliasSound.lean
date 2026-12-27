@@ -12,11 +12,11 @@
        `optimize_store_sink_fn`, `SK[#slot_bytes] = 8`, `@cryptosafe` fail-closed skip)
     - `zed/selfhost/stage1_driver/ir_opt_with_fuse.zed`
       (`step_box_set`, `scan_block`, `emit_rewritten_inst`, `rewrite_ir_func`,
-       `is_fresh_non_rc`, `is_fresh_rc_slot`, `ACT[#dead | #drop_val | #reparent | #store | #rc_store]`,
-       `optimize_with_fuse_fn`)
+       `ACT[#dead | #drop_val | #reparent | #store | #rc_store]`, `optimize_with_fuse_fn`;
+       former helpers is_fresh_non_rc, is_fresh_rc_slot were removed/refactored)
     - `zed/selfhost/stage1_driver/ir_opt_with_fuse_ext.zed`
-      (`match_fast_scalar_diamond`, `is_safe_unique_diamond_ptr`,
-       `with_fuse_collapse_unique_diamonds`)
+      (`with_fuse_collapse_unique_diamonds`;
+       former helpers match_fast_scalar_diamond, is_safe_unique_diamond_ptr were removed/refactored)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and constructive/standard-kernel

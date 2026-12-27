@@ -34,8 +34,8 @@
          - valid-UTF-8 preservation (`revRun_preserves_validUtf8`),
          - exact involutivity on valid UTF-8 streams (`revRun_involutive_on_validUtf8`).
     5. Pure-Zed `grep` fixed-string line-buffered streaming matcher (`GrepStreamState`,
-       `grepMachine`) modeling `zed/lib/coreutils/grep_bmh.zed` (`ignoreCase`, `invertMatch`,
-       `wholeLine`):
+       `grepMachine`) modeling `zed/lib/coreutils/grep_bmh.zed` (ignoreCase, invertMatch,
+       wholeLine options):
          - exact chunk-boundary invariance even when multi-byte UTF-8 patterns span chunks,
          - exact complement conservation (`grep_invert_partition_conservation`).
     6. Pure-Zed `tr` UTF-8-aware streaming translator/deleter/squeezer (`TrStreamState`,

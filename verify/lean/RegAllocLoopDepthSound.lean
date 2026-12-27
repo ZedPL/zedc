@@ -6,8 +6,9 @@
   Module: verify/lean/RegAllocLoopDepthSound.lean
   Mirrors:
     - zed/backend/abi/regalloc.zed
-        (`wimmer_franz_alloc_weighted`, `interval_spill_weight`, `ra_check_fixed_valid`,
-         `ra_query_interval`, `ra_scan_step`, `ra_scan_bank`)
+        (`wimmer_franz_alloc_weighted`, `ra_check_fixed_valid`,
+         `ra_query_interval`, `ra_scan_step`, `ra_scan_bank`;
+         former helper interval_spill_weight was removed/refactored)
     - zed/backend/abi/regalloc_slot.zed
         (`ra_find_weighted_victim`, `ra_pick_weighted_slot`, `ra_commit_slot`)
     - zed/backend/abi/regalloc_coalesce.zed

@@ -4,12 +4,11 @@
 
   Mechanized source modules (read-only reference):
   * `zed/selfhost/codegen/ssa_fast_loop_opt.zed` & `zed/selfhost/codegen/ssa_fast_loop_opt_emit.zed`
-    (`ShiftRegPlan`, `ShiftReadAction::UseCarried`, `enter_fast_header_opt`,
-     `and_shift_alias_guards`)
-  * `zed/selfhost/codegen/ssa_fast_loop_2d_skew.zed` & `zed/selfhost/codegen/ssa_fast_loop_2d_skew_step.zed`
-    (`emit_skew_prologue`, `emit_skew_main_step`, `emit_skew_epilogue`, `can_skew_2x`)
+    (models former ShiftRegPlan / enter_fast_header_opt / and_shift_alias_guards shift-register loop header opt; helpers refactored)
+  * `zed/selfhost/codegen/ssa_fast_loop_2d_skew.zed` (`can_skew_2x`) & `zed/selfhost/codegen/ssa_fast_loop_2d_skew_step.zed`
+    (models former emit_skew_prologue / emit_skew_main_step / emit_skew_epilogue skew emitters; helpers refactored)
   * `zed/selfhost/codegen/ssa_slp/mem.zed`
-    (`collect_cg_mem_cands` guard `reg_crypto || !shift_reads.is_empty()`)
+    (models former collect_cg_mem_cands exclusion guard; helper refactored)
 
   All proofs use Lean 4 core only with zero custom trust escapes.
 -/
@@ -378,7 +377,7 @@ info: 'ZedVerify.FastLoop2dHeaderShift.skew_2x_levenshtein_equiv' depends on axi
 
 /-! ## Section 4: `ssa_slp` Virtual-Row Exclusion Guard & Stale-Row Counterexample -/
 
-/-- Exact mirror of `zed/selfhost/codegen/ssa_slp/mem.zed` (`collect_cg_mem_cands` exclusion guard). -/
+/-- Models the SLP memory-candidate exclusion guard formerly named collect_cg_mem_cands in `zed/selfhost/codegen/ssa_slp/mem.zed`. -/
 def slpMemAllowed (regCrypto : Bool) (shiftReads : List ((Nat × Int) × Int)) : Bool :=
   !regCrypto && shiftReads.isEmpty
 

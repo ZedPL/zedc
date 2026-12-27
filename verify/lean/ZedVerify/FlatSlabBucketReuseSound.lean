@@ -5,12 +5,12 @@
 
   Mirrors:
   - `zed/selfhost/rt/flat_slab.zed` (`FLAT_SLAB_MAX_CAP`, `BUCKET_COUNT`,
-    `BUCKET_POOL_LIMIT`, `bucket_for_cap`, `bucket_for_size`, `try_recycle_flat_cap`,
-    `try_recycle`, `pop_recycled`, `drain_dealloc`)
+    `BUCKET_POOL_LIMIT`, `bucket_for_cap`, `bucket_for_size`, `drain_dealloc`;
+    former helpers try_recycle_flat_cap, try_recycle, pop_recycled were removed/refactored)
   - `zed/selfhost/rt/rc_fast.zed` (`DEAD_SLAB_FLAG`, `DEAD_SLAB_LINK_BIT`,
     `DEAD_SLAB_NONE_RAW`, `slab_push_dead`, `slab_pop_dead`)
-  - `zed/selfhost/rt/heap.zed` (`alloc_raw`, `max_live_bytes` budget check before
-    `pop_recycled`, full `RcHeader` overwrite, `drain_freelists`)
+  - `zed/selfhost/rt/heap.zed` (`max_live_bytes` budget check and full `RcHeader` overwrite;
+    former helpers alloc_raw, pop_recycled, drain_freelists were removed/refactored)
 -/
 
 namespace ZedVerify.FlatSlabBucketReuseSound

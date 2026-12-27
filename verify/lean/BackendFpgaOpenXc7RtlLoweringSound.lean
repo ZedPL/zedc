@@ -8,7 +8,7 @@
     - `zed/backend/hdl/targets.zed`
         (`HDL_TARGET_FPGA_LUT6 = 1`, Kintex-7 / OpenXC7 LUT6 limits:
          `max_depth = 6`, `max_width = 64`, `max_fifo = 4096`, `dsp_width = 25`,
-         exhaustive `PortKind` matrix, fail-closed `hdl_check_admissible`,
+         exhaustive PortKind model matrix, fail-closed `hdl_check_admissible`,
          exact interval bit-width inference)
     - `zed/backend/hdl/graph.zed`
         (`HdlGraph` opcodes `INPUT/CONST/ADD/SUB/MUL/AND/OR/XOR/SHL/SHR/MUX/REG/OUTPUT/CMP_LT`,

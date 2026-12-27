@@ -177,7 +177,7 @@ def execCfg : Nat → CfgFunc → BlockId → X64State → ExecResult
       else execCfg k cfg f st1
 
 /-- Lowered linear-layout terminator matching `fast_emit_jcc_pair` in
-    `zed/backend/x64_full/x64_cold_stubs.zed` (fallthrough elision + inverted `jcc`). -/
+    `zed/backend/x64_full/x64_cold_stubs.zed` (fallthrough elision + inverted jcc). -/
 inductive LinearTerm where
   | ret
   | fallthrough

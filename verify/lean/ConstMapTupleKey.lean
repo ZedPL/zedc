@@ -3,7 +3,7 @@
   Power-of-Two `Mul -> Shl` & Remap Pruning Soundness
   Zero-trust Lean 4 proofs for ZedPL/zedc Wave 5D-20.
   Mechanizes `zed/selfhost/opt/const_map_lower_key.zed`, `zed/selfhost/opt/const_map_lower.zed`,
-  `zed/selfhost/opt/const_map_lower_emit.zed`, and `zed/selfhost/opt/bv_peephole.zed` (`MulPow2Shl`).
+  `zed/selfhost/opt/const_map_lower_emit.zed`, and `zed/selfhost/opt/bv_peephole.zed` (former MulPow2Shl rule removed/refactored).
 -/
 namespace ZedVerify.ConstMapTupleKey
 

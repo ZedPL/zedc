@@ -41,7 +41,7 @@ def BUCKET_POOL_LIMIT : Nat := 64
 /-- Flag bit set in `RcHeader.flags` while a dead block sits inside `FlatSlab`. -/
 def DEAD_SLAB_FLAG : Nat := 0x2000
 
-/-- Object tag discriminant matching `zed/selfhost/rt/heap.zed::ObjTag`. -/
+/-- Object tag discriminant modeling `zed/selfhost/rt/heap.zed` (ObjTag moved to `zed/selfhost/codegen/abi_map.zed::ObjTag`). -/
 inductive ObjTag where
   | flatI64
   | flatF64
@@ -251,7 +251,7 @@ def markDeadInSlab (old : RcHeader) (taggedNextLink : Nat) : RcHeader :=
     refcount := taggedNextLink
     flags := old.flags ||| DEAD_SLAB_FLAG }
 
-/-- Full 24-byte `RcHeader` overwrite (`ptr.as_ptr().write(hdr)` in `zed/selfhost/rt/heap.zed` (`alloc_raw`)). -/
+/-- Full 24-byte `RcHeader` overwrite (modeling former alloc_raw in `zed/selfhost/rt/heap.zed`). -/
 def reinitHeader (_old : RcHeader) (tag : ObjTag) (len cap : Nat) : RcHeader :=
   { refcount := 1
     tag := tag
@@ -423,7 +423,7 @@ def initPoolHeap (limit : Option Nat) : PoolHeapState :=
     totalDeallocs := 0
     nextId := 1 }
 
-/-- Budget check executed BEFORE popping from `FlatSlab` (`zed/selfhost/rt/heap.zed` (`alloc_raw`)). -/
+/-- Budget check executed BEFORE popping from `FlatSlab` (modeling former alloc_raw in `zed/selfhost/rt/heap.zed`). -/
 def budgetAllows (st : PoolHeapState) (bytes : Nat) : Bool :=
   match st.maxLiveBytes with
   | none => true

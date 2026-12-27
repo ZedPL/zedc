@@ -3,8 +3,8 @@
   (`w40_lean_gpuspvg14nestedloopifarmcfgsound`).
 
   Compiler modules formalized:
-    - `zed/backend/gpu_full/zir_spv_cfg_check.zed` (`is_back`, `is_encl_loop_exit`,
-      `sel_cand_valid`, `arm_escapes_dom`, `spv_select_merge`)
+    - `zed/backend/gpu_full/zir_spv_cfg_check.zed` (`is_back`,
+      `sel_cand_valid`, `arm_escapes_dom`, `spv_select_merge`; former helper is_encl_loop_exit was removed/refactored)
     - `zed/backend/gpu_full/zir_to_gpu_helpers.zed` (`init_loops_cfg`, `nat_loop_exit`,
       `zir_build_spv_cfg`)
 

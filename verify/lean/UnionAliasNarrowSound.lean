@@ -7,8 +7,8 @@
   Module: verify/lean/UnionAliasNarrowSound.lean
   Mirrors:
     - zed/selfhost/check/narrow_union.zed
-        (`narrow_disj_branches`, `try_narrow_const_cmp`, `merge_reachable_deltas`,
-         `check_wildcard_else_union_shadow`)
+        (models versioned flow-sensitive CheckEnv, VarEntry, and field/alias narrowing;
+         the original CheckEnv binding helpers modeled here were removed/refactored in later passes)
     - zed/selfhost/check/erased/arrow.zed (`resolve_fn_type_aliases`)
     - zed/selfhost/check/erased/check.zed (`resolve_type_kind`)
 
@@ -1196,7 +1196,7 @@ inductive VarTy where
   | record : VarTy
   deriving DecidableEq, Repr
 
-/-- Versioned variable entry mirroring `zed/selfhost/check/narrow_union.zed` (`ty`, `ver`, `origSym`, `origVer`). -/
+/-- Versioned variable entry modeling former `zed/selfhost/check/narrow_union.zed` CheckEnv entry fields (ty, ver, origSym, origVer; refactored in later passes). -/
 structure VarEntry where
   ty      : VarTy
   ver     : Nat

@@ -8,13 +8,13 @@
   Mirrors:
     - `zed/selfhost/stage1_driver/rt_shim.c`
         (`S1RcHdr`, `S1StrictHdr`, `S1Slab`, `S1Arr`, `S1_NODE_SLAB_CLASSES`,
-         `S1_BUF_SLAB_CLASSES`, `s1_sync_fast_floors`, `s1_node_slab_cls`,
+         `s1_sync_fast_floors`, `s1_node_slab_cls`,
          `s1_buf_slab_cap_ok`, `s1_buf_slab_bi_unchecked`, `s1_flat_buf_alloc`,
          `s1_flat_buf_free`, `s1_slab_alloc_cls`, `s1_rc_alloc_raw`,
          `s1_rc_free_node_cls`, `s1_rc_free_node_cls_nostrict`,
          `s1_try_free_leaf_nostrict`, `s1_exact_live_objects`, `s1_rc_atexit`,
-         `s1_rc_dup`, `s1_rc_drop_iter`, `s1_arr_alloc_flat`, `s1_arr_push_rc`,
-         `s1_arr_set_rc`, `s1_arr_pop_rc`)
+         `s1_rc_dup`, `s1_rc_drop_iter`, `s1_arr_alloc_flat`, `s1_arr_push_rc`;
+         former S1_BUF_SLAB_CLASSES, s1_arr_set_rc, s1_arr_pop_rc were removed/refactored)
     - `zed/selfhost/stage1_driver/tests/rt_shim_fastpath_pmu_tests.zed`
     - `zed/selfhost/stage1_driver/tests/flat_arr_cow_tests.zed`
 

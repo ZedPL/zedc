@@ -9,9 +9,9 @@
       (`OFF`, `FLG`, `SNT`, `ArrUniqStats`, `emit_pre`, `build_rew_tbl`,
        `emit_jmp_paired`, `emit_blk`, `rewrite_plan`, `optimize_arr_uniq_fn`)
     - `zed/selfhost/stage1_driver/ir_opt_arr_uniq_helpers.zed`
-      (`AuSite`, `AuPlan`, `au_loop_ok`, `m_guard`, `match_set_tail`,
+      (`AuSite`, `AuPlan`, `au_loop_ok`, `m_guard`,
        `match_site_at`, `safe_loop`, `prop_lin_bps`, `build_plan_for_bp`,
-       `au_find_plan`)
+       `au_find_plan`; former helper match_set_tail was removed in later refactoring)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and constructive/standard-kernel

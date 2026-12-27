@@ -14,7 +14,7 @@
          `tag_domain_eq`, `ir_rep_eq`, `pair_policy_matches_reps`,
          `phi_rep_check`, `ir_check_typed_ops`, `ir_check_tag_guards`)
     - `zed/backend/x64_full/ir_validate.zed`
-        (`ir_check_jmp_slice`, `ir_validate_typed`)
+        (`ir_validate_typed`; former helper ir_check_jmp_slice was removed/refactored)
     - `zed/backend/x64_full/tests/ir_rc_verify_tests.zed`
     - `zed/selfhost/stage1_driver/ir_opt_phi_simplify.zed`
 

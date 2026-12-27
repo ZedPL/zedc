@@ -7,8 +7,8 @@
   Compiler modules formalized:
     - `zed/backend/wasm_full/superopt_peephole.zed` (`superopt_zir_func`, 2-to-1
       `local.set k; local.get k -> local.tee k` fusion, `@cryptosafe` preservation)
-    - `zed/backend/wasm_full/lower_ops.zed` (`lower_mem_op`, static `u32` memory
-      offset bounds `0 <= offset <= 2^32 - 1`)
+    - `zed/backend/wasm_full/lower_ops.zed` (`lower_mem_op`, static u32 memory
+      offset bounds 0 <= offset <= 2^32 - 1)
     - WebAssembly Core Specification §4.4.7 (unbounded unsigned effective address
       `ea = i.toNat + offset.toNat`, byte-width bounds checking, and non-wrapping
       vs. modulo-`2^32` `i32.add` semantics)

@@ -18,11 +18,11 @@
          remapping, parameter binding, `ret` splicing to continuation block,
          callee `tail_call` detargeting, entry-block-0 target guard)
     - `zed/selfhost/stage1_driver/ir_opt_mem_licm_helpers.zed` &
-      `zed/selfhost/stage1_driver/ir_opt_licm_arr.zed` &
-      `zed/selfhost/codegen/ssa_flat_licm.zed`
-        (`for`-loop invariant read-only memory hoisting into preheader,
-         aliasing-write rejection, 0-trip speculation safety & `flat_licm`
-         header guard verification)
+      `zed/selfhost/stage1_driver/ir_opt_licm_arr.zed`,
+      `zed/selfhost/codegen/ssa_flat_licm.zed`, and
+      `zed/selfhost/codegen/ssa_flat_header_licm_ext.zed` (`flat_licm`
+        for-loop invariant read-only memory hoisting into preheader,
+        aliasing-write rejection, 0-trip speculation safety & header guard verification)
 
   Zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and standard-kernel

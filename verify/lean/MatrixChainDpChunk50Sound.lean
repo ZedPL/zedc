@@ -9,9 +9,10 @@
   Mirrors:
     - `zed/lib/math/matrix_chain.zed`
         (`MAX_CHAIN_WINDOW = 50`, `ChainNode`, `ChainPlan`, `IntMat`,
-         `dims_valid`, `left_to_right_chain_ops`, `solve_window_dp`,
+         `left_to_right_chain_ops`, `solve_window_dp`,
          `build_window_tree`, `reduce_one_level`, `plan_matrix_chain_windowed`,
-         `plan_matrix_chain`, `mul_i64_pair`, `eval_i64_node`, `mat_mul_chain_i64`)
+         `plan_matrix_chain`, `mat_mul_chain_i64`;
+         former helpers dims_valid, mul_i64_pair, eval_i64_node were moved/refactored)
     - `zed/selfhost/opt/matrix_chain_opt.zed`
         (`AlgebraicCarrier`, `OptChainNode`, `OptChainPlan`,
          `MatrixChainOptDecision`, `plan_matmul_chain_opt`)

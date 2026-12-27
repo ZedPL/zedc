@@ -7,7 +7,7 @@
       * `zed/selfhost/check/gen/dot_loop.zed` (`LoopGenExposure`, `collect_loop_gen_exposure`,
         `apply_dot_assign_polarity`, `carry_forward = true` for non-keyed generation accumulators),
       * `zed/selfhost/check/block_check/branches_loop.zed` (`collect_loop_exposed`,
-        `finish_loop_uniform`, `E_BLOCK_BARE_WITH_EXPOSED`),
+        `finish_loop_uniform`) and `zed/selfhost/check/block_check/dot_diags.zed` (`E_BLOCK_BARE_WITH_EXPOSED`),
       * `zed/selfhost/stage1_driver/lower_loop_exposed.zed` (exposed final-frame record extraction).
   - Proves:
       1. Unambiguous resolution: every explicit dot-prefixed read (`.acc`) and write (`.acc'`) of

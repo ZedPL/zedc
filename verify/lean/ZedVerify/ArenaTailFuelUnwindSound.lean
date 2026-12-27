@@ -5,13 +5,11 @@ namespace ZedVerify.ArenaTailFuelUnwindSound
 
 Machine-checked Lean 4 (`--trust=0 -DwarningAsError=true`) formalization and soundness
 proofs mirroring:
-- `zed/selfhost/rt/region_arena.zed` (`ArenaMark`, `RegionArena`, `enter_region`,
-  `alloc_raw_header`, `leave_region`, `leave_region_token`, `is_region_arena_ptr`,
-  `reject_arena_rc_ptr`)
-- `zed/selfhost/codegen/ssa_ump_arena.zed` (`admit_comp`, `enter`, `pop_mark`, `leave`,
-  `emit_arena_leave_all_active`)
-- `zed/selfhost/codegen/tail_return_call.zed` (self-tail jump, direct `return_call`,
-  indirect `return_call_indirect`, and fueled tail cleanup)
+- `zed/selfhost/rt/region_arena.zed` (`ArenaMark`, `RegionArena`,
+  `leave_region`, `leave_region_token`; former helpers enter_region, alloc_raw_header, is_region_arena_ptr, reject_arena_rc_ptr were removed/refactored)
+- `zed/selfhost/codegen/ssa_ump_arena.zed` (`admit_comp`; former helpers enter, pop_mark, leave, emit_arena_leave_all_active were removed/refactored)
+- `zed/selfhost/codegen/tail_return_call.zed` (self-tail jump, direct `return_call`, and fueled tail cleanup) and
+  `zed/selfhost/codegen/tail_return_indirect.zed` (`return_call_indirect`)
 - `zed/selfhost/codegen/ssa_lower_fuel/cleanup.zed` (`@fuel` early-exhaustion cleanup)
 
 Proved guarantees:
