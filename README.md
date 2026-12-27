@@ -244,9 +244,9 @@ cubic(x: <b>f64</b>) -&gt; <b>f64</b> = x * x * x - 3.0 * x;
 ad_totals(x: <b>f64</b>) -&gt; <b>f64</b> {
     g = grad(cubic, x);
     (_, dy_fwd) = jvp(cubic, x, 1.0);
-    (y_rev, pullback) = vjp(cubic, x);
+    (y_rev, dx_rev) = vjp(cubic, x, 1.0);
     h = hvp(cubic, x, 1.0);
-    g + dy_fwd + y_rev + pullback(1.0) + h
+    g + dy_fwd + y_rev + dx_rev + h
 }
 
 main() -&gt; <b>bool</b> = ad_totals(2.0) == 41.0;</code></pre>

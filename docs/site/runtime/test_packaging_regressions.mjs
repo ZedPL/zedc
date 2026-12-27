@@ -60,7 +60,18 @@ async function withServer(handler, fn) {
   const installBin = path.join(repoRoot, 'packaging/mise-asdf/bin/install');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'zed-pk2-'));
   try {
-    const mockInstaller = '#!/usr/bin/env sh\nset -eu\nmkdir -p "$ZED_INSTALL_DIR"\nprintf "%s\\n" "$ZED_VERSION" > "$ZED_INSTALL_DIR/installed.txt"\n';
+    const mockInstaller = [
+      '#!/usr/bin/env sh',
+      'set -eu',
+      'mkdir -p "$ZED_INSTALL_DIR"',
+      'printf "%s\\n" "$ZED_VERSION" > "$ZED_INSTALL_DIR/installed.txt"',
+      'ver="${ZED_VERSION#v}"',
+      'for b in zedc zedi zedsh; do',
+      '  printf \'#!/usr/bin/env sh\\necho "%s %s"\\n\' "$b" "$ver" > "$ZED_INSTALL_DIR/$b"',
+      '  chmod 0755 "$ZED_INSTALL_DIR/$b"',
+      'done',
+      '',
+    ].join('\n');
     const mockSha = sha256Hex(Buffer.from(mockInstaller, 'utf8'));
 
     await withServer((req, res) => {

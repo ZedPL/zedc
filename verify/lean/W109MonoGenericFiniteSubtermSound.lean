@@ -15,12 +15,10 @@ inductive S1Type where
   | atom (nm : String) | atomVal (nm : String) (payload : S1Type)
   | structTy (name : String) | array (elem : S1Type) | set (elem : S1Type)
   | map (k v : S1Type) | union (members : List S1Type) | any
-  deriving Repr
 inductive MonoTypeExpr where
   | concrete (ty : S1Type) | param (nm : String)
   | genericApp (base : String) (args : List MonoTypeExpr)
   | arrayOf (elem : MonoTypeExpr) | unionOf (members : List MonoTypeExpr)
-  deriving Repr
 def MONO_MAX_DEPTH : Nat := 16
 mutual
   def exprDepth : MonoTypeExpr → Nat
@@ -63,7 +61,6 @@ end
 structure MonoStructKey where
   baseName : String
   typeArgs : List MonoTypeExpr
-  deriving Repr
 def monoMangleKey (k : MonoStructKey) : String := mangleExpr (.genericApp k.baseName k.typeArgs)
 structure ActiveFrame where
   baseName : String
@@ -165,7 +162,6 @@ structure SpecializedStruct where
   fields : List String
   fieldTypes : List S1Type
   runtimeShapeKey : RuntimeShapeKey
-  deriving Repr
 def abiLayoutOf (sp : SpecializedStruct) : StructAbiLayout :=
   computeStructAbiLayout (sp.fieldTypes.map s1RuntimeShapeToken)
 def ShapeKeyConsistent (sp : SpecializedStruct) : Prop :=
@@ -222,7 +218,6 @@ structure MonoCache where
   specs : List (String × SpecializedStruct)
   shapeToCanon : List (RuntimeShapeKey × String)
   shapeCount : Nat
-  deriving Repr
 def monoCacheEmpty : MonoCache := ⟨[], [], 0⟩
 def monoCacheCanonicalFor (c : MonoCache) (mg : String) : Option String :=
   match assocGet c.specs mg with | none => none | some sp => assocGet c.shapeToCanon sp.runtimeShapeKey
@@ -295,7 +290,6 @@ structure GenericStructDef where
   typeParams : List String
   fields : List String
   fieldTypes : List MonoTypeExpr
-  deriving Repr
 inductive MonoErr where
   | errUnknownGeneric (name : String) | errArity (name : String) (expected got : Nat)
   | errTypeMismatch (label expected got : String) | errNonFinite (mangled : String) (depth : Nat)
