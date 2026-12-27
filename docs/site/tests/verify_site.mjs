@@ -239,6 +239,12 @@ function verifyTocPagesAndAnchors() {
     assert.ok(!/\bR(?:10|[0-9])(?:-[0-9a-z]+)?\b/.test(text), `Internal ring label in ${rel}`);
     assert.ok(!/\b(?:Step\s+9[A-Z]|Wave\s+O[0-9]|plan_dag|MNM)\b/.test(text), `Internal milestone label in ${rel}`);
     assert.ok(!/\b(?:Evals:|Cutoffs:|Budgets:|Recent Wasm)\b/.test(text), `Internal telemetry clutter in ${rel}`);
+    const retiredHostOnlyRe = new RegExp('E_HOST_ONLY' + '_COMPILER');
+    const retiredArchRe = new RegExp(`\\b(?:multi${'call'}|multi-${'call'}|two-${'binary'}|2-${'binary'})\\b`, 'i');
+    assert.ok(!retiredHostOnlyRe.test(text), `Retired host-only error token in ${rel}`);
+    assert.ok(!retiredArchRe.test(text), `Retired architecture phrasing in ${rel}`);
+    assert.ok(!/\bv[0-9]+\.[0-9]+\.[0-9]+\b/i.test(text), `Non-evergreen version number in ${rel}`);
+    assert.ok(!/\bzedc\s+build\b[^;\n"]*--target\b/.test(text), `Host-only zedc must not document --target (belongs on zedc-cross) in ${rel}`);
   }
   const appSrc = fs.readFileSync(path.join(siteDir, 'app.js'), 'utf8');
   assert.ok(
@@ -286,7 +292,7 @@ function verifyTocPagesAndAnchors() {
     assert.ok(!/\bmain\s*\(/.test(ex.code), `landing/${ex.id}: showcase still contains main(...) boilerplate`);
     checkFailureElseSyntax(ex.code, `landing/${ex.id}`);
   }
-  // Verify flagship v0.0.1 features are showcased across the landing page and interactive curriculum.
+  // Verify flagship features are showcased across the landing page and interactive curriculum.
   const allSiteCopy = userFacingFiles.map((rel) => fs.readFileSync(path.join(siteDir, rel), 'utf8')).join('\n');
   for (const [feature, pattern] of [
     ['unified PE / mix / Futamura', /\bmix\b[\s\S]*Futamura|Futamura[\s\S]*\bmix\b/],
@@ -582,12 +588,13 @@ async function verifyPlaygroundWasm() {
 
   const loopTraceSrc = [
     'total = loop {',
-    '  initial .i = 0;',
-    '  initial .acc = 0;',
+    '  initial i = 0;',
+    '  initial acc = 0;',
     '  while i < 120;',
     "  i' = i + 1;",
     "  acc' = acc + i';",
-    '}.acc;',
+    "  acc'",
+    '};',
     'total',
   ].join('\n');
   const loopTrace = compiler.evaluate(loopTraceSrc);

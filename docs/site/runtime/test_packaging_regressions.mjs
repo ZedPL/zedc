@@ -865,7 +865,7 @@ async function withServer(handler, fn) {
   });
 }
 
-// 11. v0.9.1 two-binary & orthogonal backend dynlib regression check:
+// 11. Four-standalone-binary (zedc, zedc-cross, zedi, zedsh) & orthogonal backend dynlib regression check:
 //     install.sh strips ALL trailing slashes (bin, bin/, bin///), installs all 4 binaries
 //     (zedc, zedc-cross, zedi, zedsh) into .local/bin/ and backends into .local/lib/zed/backends/,
 //     NEVER creates .local/bin/lib, and verifies zedc-cross --version before atomic swap.
