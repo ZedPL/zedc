@@ -264,4 +264,80 @@ else
   echo "SKIP: live zedc integration tests (no executable zedc or libzed found)"
 fi
 
+echo "=== 6. D411/D414/D416/D418 shell harness regression checks ==="
+# D411: safe meta reader must handle pipe/shell metacharacters in SF_EXP_OUT (seed 34: 12.625|102|127|1) without executing commands
+D411_META="$TMP_DIR/sf_34.meta"
+cat >"$D411_META" <<'METAEOF'
+SF_GEN=wasm_c61
+SF_MODE=valid
+SF_EXP=0
+SF_EXP_OUT=12.625|102|127|1
+SF_DIAG=
+METAEOF
+if grep -Eq '^[[:space:]]*source "\$sf_meta"' "$TARGET"; then
+  fail "D411 regression: run_bootstrapped_self_fuzz.sh must not source sf_meta"
+fi
+SF_GEN="" SF_MODE="" SF_EXP="0" SF_EXP_OUT="" SF_DIAG=""
+while IFS='=' read -r _k _v; do
+  case "$_k" in
+    SF_GEN) SF_GEN="$_v" ;;
+    SF_MODE) SF_MODE="$_v" ;;
+    SF_EXP) SF_EXP="$_v" ;;
+    SF_EXP_OUT) SF_EXP_OUT="$_v" ;;
+    SF_DIAG) SF_DIAG="$_v" ;;
+  esac
+done <"$D411_META"
+assert_eq "$SF_EXP_OUT" "12.625|102|127|1" "D411 safe meta read preserves pipe output verbatim"
+
+# D414: missing program else branch and TOTAL_SF_GENERATED < ITERS guard must exist
+grep -Fq "sf_missing_program" "$TARGET" || fail "D414 records sf_missing_program failure"
+grep -Fq 'TOTAL_SF_GENERATED" -lt "$ITERS"' "$TARGET" || fail "D414 fails when sf_emitter emits fewer programs than ITERS"
+grep -Fq "WARN: listed harness missing:" "$TARGET" || fail "D414 warns when a listed harness file is missing"
+
+# D416 & D418: source helper functions directly from TARGET and unit-test classify_fatal_rc, diag_matches_output, stdout_mismatch
+HELPER_EXTRACT="$TMP_DIR/helpers.sh"
+awk '/^is_fatal_rc_or_log\(\)/,/^rng_next\(\)/' "$TARGET" | sed '$d' >"$HELPER_EXTRACT"
+bash -c '
+  set -euo pipefail
+  source "$1"
+  scratch="$2"
+  : >"$scratch/empty.log"
+  [ "$(classify_fatal_rc 139 "$scratch/empty.log")" = "sig:139" ] || exit 11
+  [ "$(classify_fatal_rc 124 "$scratch/empty.log")" = "timeout:124" ] || exit 12
+  [ "$(classify_fatal_rc 86 "$scratch/empty.log")" = "leak:86" ] || exit 13
+  [ "$(classify_fatal_rc 87 "$scratch/empty.log")" = "uaf:87" ] || exit 14
+  [ "$(classify_fatal_rc 1 "$scratch/empty.log")" = "nonfatal" ] || exit 15
+
+  printf "parse error: expected statement (E_EMPTY_STMT: empty ;)\n" >"$scratch/d1.log"
+  diag_matches_output "E_SYN_EMPTY_STMT" "$scratch/d1.log" || exit 21
+  ! diag_matches_output "E_TYPE_MISMATCH" "$scratch/d1.log" || exit 22
+  ! diag_matches_output "E_CAPABILITY_DENIED" "$scratch/d1.log" || exit 23
+  ! diag_matches_output "" "$scratch/d1.log" || exit 24
+
+  printf "check error: [m::main] type mismatch: expected int, got Utf8String\n" >"$scratch/d2.log"
+  diag_matches_output "E_TYPE_MISMATCH" "$scratch/d2.log" || exit 25
+  ! diag_matches_output "E_SYN_EMPTY_STMT" "$scratch/d2.log" || exit 26
+
+  # D416: check_crash shrink predicate must reject normal exit-1 error when original was sig:139
+  ZEDC="$scratch/mock_crash_zedc"
+  cat >"$ZEDC" <<'\''MOCK'\''
+#!/usr/bin/env bash
+if grep -q "trigger_segfault" "$2"; then
+  exit 139
+fi
+echo "check error: workspace defines no functions" >&2
+exit 1
+MOCK
+  chmod +x "$ZEDC"
+  run_strict_timed() { "$@"; }
+  printf "trigger_segfault\n" >"$scratch/c_crash.zed"
+  printf "empty\n" >"$scratch/c_empty.zed"
+  repro_still_fails "check_crash" "$scratch/c_crash.zed" "$scratch" 0 "sig:139" || exit 31
+  ! repro_still_fails "check_crash" "$scratch/c_empty.zed" "$scratch" 0 "sig:139" || exit 32
+' _ "$HELPER_EXTRACT" "$TMP_DIR" || fail "D416/D418 helper unit tests failed (rc=$?)"
+grep -Fq "stdout_mismatch)" "$TARGET" || fail "D416 shrinker supports stdout_mismatch"
+grep -Fq "reject_missing_diag" "$TARGET" || fail "D418 fails closed on missing reject diag"
+echo "PASS: D411/D414/D416/D418 shell harness regression checks passed"
+
 echo "TEST_RUN_BOOTSTRAPPED_SELF_FUZZ_OK"
+

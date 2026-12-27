@@ -189,6 +189,8 @@ declare -a HARNESS_FILES=()
 declare -a HARNESS_LABELS=()
 declare -a SELF_FUZZ_V2_CHECKS=()
 SELF_FUZZ_V2_COUNT=0
+HARNESSES_MISSING=0
+HARNESSES_MISSING_REPO=0
 
 add_harness() {
   local workdir="$1"
@@ -198,6 +200,12 @@ add_harness() {
     HARNESS_DIRS+=("$workdir")
     HARNESS_FILES+=("$rel")
     HARNESS_LABELS+=("$label")
+  else
+    HARNESSES_MISSING=$((HARNESSES_MISSING + 1))
+    if [ "$workdir" = "$ROOT" ]; then
+      HARNESSES_MISSING_REPO=$((HARNESSES_MISSING_REPO + 1))
+    fi
+    echo "WARN: listed harness missing: $workdir/$rel ($label)" >&2
   fi
 }
 
@@ -208,6 +216,8 @@ discover_harnesses() {
   HARNESS_LABELS=()
   SELF_FUZZ_V2_CHECKS=()
   SELF_FUZZ_V2_COUNT=0
+  HARNESSES_MISSING=0
+  HARNESSES_MISSING_REPO=0
 
   # 1. Master v0.9.1 campaign suite + all landed `zed/tooling/self_fuzz/` RTG tests.
   add_harness "$ROOT" "zed/tooling/self_fuzz/v091_self_fuzz_campaign_rtg_tests.zed" \
@@ -732,12 +742,73 @@ is_fatal_rc_or_log() {
   return 1
 }
 
+# Classify fatal exit-code/log signatures so shrinkers preserve exact crash classes (D416).
+classify_fatal_rc() {
+  local rc="$1"
+  local logf="$2"
+  if [ "$rc" -ge 128 ]; then
+    printf 'sig:%s' "$rc"
+  elif [ "$rc" -eq 124 ]; then
+    printf 'timeout:124'
+  elif [ "$rc" -eq 86 ]; then
+    printf 'leak:86'
+  elif [ "$rc" -eq 87 ]; then
+    printf 'uaf:87'
+  elif is_fatal_rc_or_log "$rc" "$logf"; then
+    printf 'log_fatal'
+  else
+    printf 'nonfatal'
+  fi
+}
+
+# Verify compiler diagnostic output matches expected diagnostic code without accepting unrelated parse errors (D418).
+diag_matches_output() {
+  local diag="$1"
+  local logf="$2"
+  [ -n "$diag" ] || return 1
+  [ -f "$logf" ] || return 1
+  if grep -Fq "$diag" "$logf"; then
+    return 0
+  fi
+  case "$diag" in
+    E_SYN_EMPTY_STMT)
+      grep -Eq 'E_(SYN_)?EMPTY_STMT' "$logf"
+      ;;
+    E_SYN_UNDOTTED_FIELD_REF)
+      grep -Eiq 'E_(SYN_)?UNDOTTED_FIELD_REF|undotted' "$logf"
+      ;;
+    E_PARSE_DUPLICATE_ELSE)
+      grep -Eiq 'E_PARSE_DUPLICATE_ELSE|duplicate.*else|unexpected.*else|parse error' "$logf"
+      ;;
+    E_TYPE_MISMATCH)
+      ! grep -Eiq '^parse error:' "$logf" && grep -Eiq 'E_TYPE_MISMATCH|type mismatch|cannot assign|expected.*got|incompatible|check error' "$logf"
+      ;;
+    E_UNREACHABLE_MATCH_ARM)
+      ! grep -Eiq '^parse error:' "$logf" && grep -Eiq 'E_UNREACHABLE_MATCH_ARM|unreachable|redundant.*arm|check error' "$logf"
+      ;;
+    E_CAPABILITY_*)
+      ! grep -Eiq '^parse error:' "$logf" && grep -Eiq 'E_CAPABILITY_|capability|PortCaps|main.*value|check error' "$logf"
+      ;;
+    E_TAINT_*|E_CRYPTOSAFE_*)
+      ! grep -Eiq '^parse error:' "$logf" && grep -Eiq 'E_TAINT_|E_CRYPTOSAFE_|cryptosafe|taint|secret|unbounded|check error' "$logf"
+      ;;
+    E_STATIC_REJECT)
+      ! grep -Eiq '^parse error:' "$logf" && grep -Eiq 'check error|bounds|width|overflow|range|static|E_' "$logf"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 # Save and bounded ddmin-minimize a failing reproducer into OUT_DIR/reproducers/.
 repro_still_fails() {
   local kind="$1"
   local cand="$2"
   local scratch="$3"
   local exp_exit="${4:-0}"
+  local orig_fatal_class="${5:-}"
+  local orig_out_file="${6:-}"
   local out_log="$scratch/m.out"
   local err_log="$scratch/m.err"
   local rc=0
@@ -746,9 +817,11 @@ repro_still_fails() {
     check_fail|check_crash|neg_compiler_crash)
       rc=0
       run_strict_timed "$ZEDC" check "$cand" >"$out_log" 2>"$err_log" || rc=$?
-      if [ "$kind" = "neg_compiler_crash" ]; then
+      if [ "$kind" = "check_crash" ] || [ "$kind" = "neg_compiler_crash" ]; then
         cat "$out_log" "$err_log" >"$scratch/m.both"
-        is_fatal_rc_or_log "$rc" "$scratch/m.both"
+        local cur_cls
+        cur_cls="$(classify_fatal_rc "$rc" "$scratch/m.both")"
+        [ "$cur_cls" != "nonfatal" ] && { [ -z "$orig_fatal_class" ] || [ "$cur_cls" = "$orig_fatal_class" ]; }
       else
         [ "$rc" -ne 0 ]
       fi
@@ -772,7 +845,9 @@ repro_still_fails() {
       run_strict_timed "$ZEDC" fmt "$cand" >"$out_log" 2>"$err_log" || rc=$?
       if [ "$kind" = "fmt_crash" ]; then
         cat "$out_log" "$err_log" >"$scratch/m.both"
-        is_fatal_rc_or_log "$rc" "$scratch/m.both"
+        local cur_cls
+        cur_cls="$(classify_fatal_rc "$rc" "$scratch/m.both")"
+        [ "$cur_cls" != "nonfatal" ] && { [ -z "$orig_fatal_class" ] || [ "$cur_cls" = "$orig_fatal_class" ]; }
       else
         [ "$rc" -ne 0 ]
       fi
@@ -822,6 +897,15 @@ repro_still_fails() {
       run_strict_timed "$scratch/m2.bin" >"$scratch/m2.out" 2>/dev/null || rc2=$?
       [ "$rc1" -ne "$rc2" ] || ! cmp -s "$scratch/m1.out" "$scratch/m2.out"
       ;;
+    stdout_mismatch)
+      [ -n "$orig_out_file" ] && [ -f "$orig_out_file" ] || return 1
+      emit_obj_strict "$cand" "$scratch/m.o" >/dev/null 2>&1 || return 1
+      link_native "$scratch/m.o" "$scratch/m.bin" >/dev/null 2>&1 || return 1
+      rc=0
+      run_strict_timed "$scratch/m.bin" >"$out_log" 2>"$err_log" || rc=$?
+      cat "$out_log" "$err_log" >"$scratch/m.both"
+      [ "$rc" -eq "$exp_exit" ] && ! is_fatal_rc_or_log "$rc" "$scratch/m.both" && cmp -s "$out_log" "$orig_out_file"
+      ;;
     wasm_emit_fail)
       rc=0
       run_strict_timed "$ZEDC" emit-obj --target="$WASM_TARGET" "$cand" "$scratch/m.wasm" \
@@ -858,6 +942,11 @@ minimize_and_save_repro() {
   local cand="$scratch/ddmin_cand.zed"
   cp "$src" "$cur"
 
+  local orig_both="$scratch/ddmin_orig.both"
+  cat "$rdir/stdout.log" "$rdir/stderr.log" >"$orig_both"
+  local orig_fatal_class
+  orig_fatal_class="$(classify_fatal_rc "$exit_code" "$orig_both")"
+
   local orig_lines cur_lines probes=0 max_probes=48
   orig_lines="$(wc -l <"$cur" | tr -d ' ')"
   cur_lines="$orig_lines"
@@ -877,7 +966,7 @@ minimize_and_save_repro() {
         awk -v s="$start" -v e="$end" 'NR < s || NR > e { print }' "$cur" >"$cand"
         if [ -s "$cand" ]; then
           probes=$((probes + 1))
-          if repro_still_fails "$kind" "$cand" "$scratch" "$exp_exit"; then
+          if repro_still_fails "$kind" "$cand" "$scratch" "$exp_exit" "$orig_fatal_class" "$rdir/stdout.log"; then
             mv "$cand" "$cur"
             cur_lines="$(wc -l <"$cur" | tr -d ' ')"
             reduced=1
@@ -1265,6 +1354,7 @@ EOF
 //! modules, `zed/tooling/self_fuzz/fuzz_ecs_4_pillars_gen.zed` (all 5 `@min_aws` ECS & FFI pillars),
 //! and `libzed/src/fuzz_smt/zed_fuzz_gen.zed`.
 
+import self_fuzz.fuzz_common as fc;
 import self_fuzz.fuzz_ecs_4_pillars_gen as g_ecs;
 import self_fuzz.gen_algebraic_pe_mix as g_pe;
 import self_fuzz.gen_array_2d_slice_bounds as g_a2d;
@@ -1395,22 +1485,26 @@ local emit_entry(seed_k: int, gen_name: Str, mode: Str, exp_exit: int, src: Str)
 
 local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej_mask: int) -> Str {
     slot = seed_k mod 16;
+    q = seed_k div 16;
+    qseed = fc.fuzz_rng_seed(q + 1);
     if slot == 0 {
-        cs = g_s76.s76_generate_corpus(seed_k, 6, true);
-        idx = (seed_k div 16) mod cs.len;
+        cs = g_s76.s76_generate_corpus(qseed, 6, true);
+        idx = q mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         md = if c.expect_compile_ok { "valid" } else { "reject" };
-        emit_entry(seed_k, "s76_bounds", md, c.expected_exit, c.source)
+        dc = if md == "reject" { "E_STATIC_REJECT" } else { "" };
+        emit_entry_full(seed_k, "s76_bounds", md, c.expected_exit, "", dc, c.source)
     } else if slot == 1 {
-        v = (seed_k div 16) mod g_s87.gen_map_dense_s87_variant_count();
-        c = g_s87.gen_map_dense_s87_case(seed_k, v);
+        v = q mod g_s87.gen_map_dense_s87_variant_count();
+        c = g_s87.gen_map_dense_s87_case(qseed, v);
         emit_entry(seed_k, "s87_map_set", "valid", 0, c.source)
     } else if slot == 2 {
+        wseed = fc.fuzz_rng_seed((seed_k div 96) + 1);
         cfg = g_wasm.WasmGenConfig(
-            seed: seed_k,
+            seed: wseed,
             max_depth: 3,
             include_trap_cases: true,
-            category_hint: (seed_k div 16) mod 6,
+            category_hint: q mod 6,
         );
         match g_wasm.generate_wasm_c61_case(cfg) {
             (gc is g_wasm.GeneratedWasmCase) ->
@@ -1418,50 +1512,54 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej
             _ -> "",
         }
     } else if slot == 3 {
-        v = (seed_k div 16) mod g_eff.fuzz_variant_count();
-        c = g_eff.gen_async_effect_case(seed_k, v);
+        v = q mod g_eff.fuzz_variant_count();
+        c = g_eff.gen_async_effect_case(qseed, v);
         md = if g_eff.case_is_accept(c) { "valid" } else { "reject" };
         exp = if g_eff.case_is_accept(c) { c.expected_exit } else { 0 };
-        emit_entry(seed_k, "async_effect", md, exp, c.source)
+        dc = if md == "reject" { c.expected_err } else { "" };
+        emit_entry_full(seed_k, "async_effect", md, exp, "", dc, c.source)
     } else if slot == 4 {
-        cs = g_k7.k7w_generate_corpus(seed_k, 6, true);
-        idx = (seed_k div 16) mod cs.len;
+        cs = g_k7.k7w_generate_corpus(qseed, 6, true);
+        idx = q mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         md = if c.expect_compile_ok { "valid" } else { "reject" };
-        emit_entry(seed_k, "kintex7_widths", md, c.expected_exit, c.source)
+        dc = if md == "reject" { "E_STATIC_REJECT" } else { "" };
+        emit_entry_full(seed_k, "kintex7_widths", md, c.expected_exit, "", dc, c.source)
     } else if slot == 5 {
-        cs = g_a2d.a2d_generate_corpus(seed_k, 6, true);
-        idx = (seed_k div 16) mod cs.len;
+        cs = g_a2d.a2d_generate_corpus(qseed, 6, true);
+        idx = q mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         md = if c.expect_compile_ok { "valid" } else { "reject" };
-        emit_entry(seed_k, "array_2d_bounds", md, c.expected_exit, c.source)
+        dc = if md == "reject" { "E_STATIC_REJECT" } else { "" };
+        emit_entry_full(seed_k, "array_2d_bounds", md, c.expected_exit, "", dc, c.source)
     } else if slot == 6 {
-        match g_f64.f64_generate_corpus(seed_k, 6, false) {
+        match g_f64.f64_generate_corpus(qseed, 6, false) {
             (cs is [g_f64.F64GeneratedCase]) -> {
-                idx = (seed_k div 16) mod cs.len;
+                idx = q mod cs.len;
                 c = cs[idx] else #outOfBounds -> cs[0];
                 emit_entry(seed_k, "f64_ieee754", "valid", c.expected_exit, c.source)
             },
             _ -> "",
         }
     } else if slot == 7 {
-        match g_tort.generate_torture_program(g_tort.default_fuzz_config(seed_k)) {
+        match g_tort.generate_torture_program(g_tort.default_fuzz_config(qseed)) {
             (tp is g_tort.GeneratedTorture) -> emit_entry(seed_k, "libzed_torture", "valid", 0, tp.source),
             _ -> "",
         }
     } else if slot == 8 {
-        match g_s80.generate_corpus(g_s80.gen_config_default(seed_k, 14)) {
+        match g_s80.generate_corpus(g_s80.gen_config_default(qseed, 14)) {
             (corp is g_s80.FuzzCorpus) -> {
-                idx = (seed_k div 16) mod corp.cases.len;
+                idx = q mod corp.cases.len;
                 c = corp.cases[idx] else #outOfBounds -> corp.cases[0];
                 md = match c.verdict { #mustPass -> "valid", #mustReject -> "reject" };
-                emit_entry(seed_k, "s80_cryptosafe", md, 0, c.source)
+                dc = if md == "reject" { g_s80.diag_name(c.expected_diag) } else { "" };
+                emit_entry_full(seed_k, "s80_cryptosafe", md, 0, "", dc, c.source)
             },
             _ -> "",
         }
     } else if slot == 9 {
-        cs = g_ecs.ecs_generate_corpus(seed_k, 6, true);
-        idx = ((seed_k div 16) + 1) mod cs.len;
+        cs = g_ecs.ecs_generate_corpus(qseed, 6, true);
+        idx = (q + 1) mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         req = bitAnd(c.pillar_mask, 31);
         md = if c.expect_compile_ok {
@@ -1470,43 +1568,47 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej
             if bitAnd(ecs_rej_mask, req) == req { "reject" } else { "stress" }
         };
         exp = if md == "valid" { c.expected_exit } else { 0 };
-        emit_entry(seed_k, "ecs_" ++ g_ecs.ecs_pillar_name(c.pillar), md, exp, c.source)
+        dc = if md == "reject" { "E_STATIC_REJECT" } else { "" };
+        emit_entry_full(seed_k, "ecs_" ++ g_ecs.ecs_pillar_name(c.pillar), md, exp, "", dc, c.source)
     } else if slot == 10 {
-        match g_rc.generate_perceus_program(g_rc.perceus_config_default(seed_k)) {
+        match g_rc.generate_perceus_program(g_rc.perceus_config_default(qseed)) {
             (gp is g_rc.GeneratedProgram) -> emit_entry(seed_k, "perceus_rc", "valid", 0, gp.source),
             _ -> "",
         }
     } else if slot == 11 {
-        match g_cl.generate_closure_rc_program(g_cl.closure_rc_config_default(seed_k)) {
+        match g_cl.generate_closure_rc_program(g_cl.closure_rc_config_default(qseed)) {
             (cp is g_cl.ClosureRcProgram) -> emit_entry(seed_k, "closure_rc", "valid", 0, cp.source),
             _ -> "",
         }
     } else if slot == 12 {
-        cat_sel = if has_mix { (seed_k div 16) mod 5 } else { 1 + ((seed_k div 16) mod 3) };
-        cfg = g_pe.GenConfig(seed: seed_k, category: cat_sel, depth: 2, include_negative: false, emit_main: true);
+        cat_sel = if has_mix { q mod 5 } else { 1 + (q mod 3) };
+        cfg = g_pe.GenConfig(seed: qseed, category: cat_sel, depth: 2, include_negative: false, emit_main: true);
         match g_pe.generate_program(cfg) {
             (gp is g_pe.GenProgram) -> {
                 md = if gp.expect_check_ok { "valid" } else { "reject" };
-                emit_entry(seed_k, "alg_pe_mix", md, 0, gp.source)
+                dc = if md == "reject" { "E_STATIC_REJECT" } else { "" };
+                emit_entry_full(seed_k, "alg_pe_mix", md, 0, "", dc, gp.source)
             },
             _ -> "",
         }
     } else if slot == 13 {
-        c = g_gram.gen_case(g_gram.edge_config_default(seed_k));
+        c = g_gram.gen_case(g_gram.edge_config_default(qseed));
         uses_dot = has_sub(c.source, ".acc'") || has_sub(c.source, ".s'") || has_sub(c.source, ".d'");
         md = if !dot_acc && uses_dot { "stress" } else if c.expected == #valid { "valid" } else { "reject" };
         dc = if md == "reject" { c.diag_code } else { "" };
         emit_entry_full(seed_k, "v091_grammar", md, 0, "", dc, c.source)
     } else if slot == 14 {
-        c = g_dl.gen_dot_loop_case(g_dl.config_default(seed_k));
+        c = g_dl.gen_dot_loop_case(g_dl.config_default(qseed));
         md = if !dot_acc { "stress" } else if c.verdict == #valid { "valid" } else { "reject" };
-        emit_entry(seed_k, "v091_dot_loop", md, 0, c.source)
+        dc = if md == "reject" { c.diag_code } else { "" };
+        emit_entry_full(seed_k, "v091_dot_loop", md, 0, "", dc, c.source)
     } else {
-        v = (seed_k div 16) mod g_uadt.fuzz_variant_count();
-        c = g_uadt.gen_union_adt_case(seed_k, v);
+        v = q mod g_uadt.fuzz_variant_count();
+        c = g_uadt.gen_union_adt_case(qseed, v);
         md = if g_uadt.case_oracle_is_accept(c) { "valid" } else { "reject" };
         exp = if g_uadt.case_oracle_is_accept(c) { c.expected_exit } else { 0 };
-        emit_entry(seed_k, "s86_s90_uadt", md, exp, c.source)
+        dc = if md == "reject" { c.expected_err } else { "" };
+        emit_entry_full(seed_k, "s86_s90_uadt", md, exp, "", dc, c.source)
     }
 }
 
@@ -1966,8 +2068,16 @@ run_shard() {
     local sf_meta="$sdir/sf_progs/sf_${seed_k}.meta"
     if [ -s "$sf_zed" ] && [ -f "$sf_meta" ]; then
       local SF_GEN="" SF_MODE="" SF_EXP="0" SF_EXP_OUT="" SF_DIAG=""
-      # shellcheck disable=SC1090
-      source "$sf_meta"
+      local _sf_k="" _sf_v=""
+      while IFS='=' read -r _sf_k _sf_v; do
+        case "$_sf_k" in
+          SF_GEN) SF_GEN="$_sf_v" ;;
+          SF_MODE) SF_MODE="$_sf_v" ;;
+          SF_EXP) SF_EXP="$_sf_v" ;;
+          SF_EXP_OUT) SF_EXP_OUT="$_sf_v" ;;
+          SF_DIAG) SF_DIAG="$_sf_v" ;;
+        esac
+      done <"$sf_meta"
       SH_GENERATED=$((SH_GENERATED + 1))
       SH_SF_GENERATED=$((SH_SF_GENERATED + 1))
       if [ "$SF_MODE" = "valid" ]; then
@@ -1997,7 +2107,13 @@ run_shard() {
           SH_SF_BUGS=$((SH_SF_BUGS + 1))
           minimize_and_save_repro "$shard" "$seed_k" "sf_${SF_GEN}" "reject_accepted" "$sf_zed" \
             "$rc_r" "expected static reject on sf_${SF_GEN}" "$sf_out_l" "$sf_err_l" "$scratch" 1 0
-        elif [ -n "$SF_DIAG" ] && ! grep -Fq "$SF_DIAG" "$sf_both"; then
+        elif [ -z "$SF_DIAG" ]; then
+          SH_FAILURES=$((SH_FAILURES + 1))
+          SH_REPROS=$((SH_REPROS + 1))
+          SH_SF_BUGS=$((SH_SF_BUGS + 1))
+          minimize_and_save_repro "$shard" "$seed_k" "sf_${SF_GEN}" "reject_missing_diag" "$sf_zed" \
+            "$rc_r" "missing expected diag metadata on reject case sf_${SF_GEN}" "$sf_out_l" "$sf_err_l" "$scratch" 1 0
+        elif ! diag_matches_output "$SF_DIAG" "$sf_both"; then
           SH_FAILURES=$((SH_FAILURES + 1))
           SH_REPROS=$((SH_REPROS + 1))
           SH_SF_BUGS=$((SH_SF_BUGS + 1))
@@ -2048,6 +2164,14 @@ run_shard() {
           fi
         fi
       fi
+    elif [ "$BOOTSTRAP_SF_EMITTER_OK" -eq 1 ]; then
+      SH_FAILURES=$((SH_FAILURES + 1))
+      SH_REPROS=$((SH_REPROS + 1))
+      SH_SF_BUGS=$((SH_SF_BUGS + 1))
+      local miss_rdir="$OUT_DIR/reproducers/repro_shard${shard}_seed${seed_k}_sf_emitter_missing_program"
+      mkdir -p "$miss_rdir"
+      printf 'shard=%s\nseed=%s\ntag=sf_emitter\nexit_code=1\nkind=sf_missing_program\n' \
+        "$shard" "$seed_k" >"$miss_rdir/meta.txt"
     fi
 
     # (D) Wasm lowering check (`$ZEDC emit-obj --target=$WASM_TARGET` when supported, else native check).
@@ -2456,6 +2580,18 @@ fi
 
 # Fail closed if zero programs AND zero harnesses were actually checked.
 if [ "$TOTAL_CHECKED" -eq 0 ] && [ "$HARNESSES_PASSED" -eq 0 ]; then
+  TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
+fi
+
+# Fail closed if live sf_emitter produced fewer programs than requested seeds (D414).
+if [ "$HARNESSES_ONLY" -eq 0 ] && [ "$BOOTSTRAP_SF_EMITTER_OK" -eq 1 ] && [ "$ITERS" -gt 0 ] && [ "$TOTAL_SF_GENERATED" -lt "$ITERS" ]; then
+  echo "ERROR: sf_emitter produced only $TOTAL_SF_GENERATED/$ITERS live programs" >&2
+  TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
+fi
+
+# Fail closed if any listed repo harness was missing during a non-dry-run harness pass (D414).
+if [ "$DRY_RUN" -eq 0 ] && [ "$SKIP_HARNESSES" -eq 0 ] && [ "$HARNESSES_MISSING_REPO" -gt 0 ]; then
+  echo "ERROR: $HARNESSES_MISSING_REPO listed repo harness(es) missing" >&2
   TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
 fi
 
