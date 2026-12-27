@@ -26,6 +26,7 @@ MODE_CHECK_REACHABILITY=0
 MODE_STRICT_REACHABILITY=0
 MODE_CHECK_EXIT_CODES=0
 MODE_SELF_TEST=0
+MODE_ZERO_C_SHIM=0
 EXIT_CONVENTION=""
 EXPLICIT_FAIL_ON_ZERO_TESTS=0
 SUITE_FILTER="all"
@@ -39,6 +40,10 @@ TARGET_ID=""
 RUNNER_CMD=""
 BIN_EXT=""
 CC_BIN="${CC:-}"
+CC_EXPLICIT=0
+LD_BIN="${ZED_LD:-}"
+PURE_RT_ARCHIVE=""
+PURE_START_OBJ=""
 JOBS="${JOBS:-8}"
 CALLER_PWD="$(pwd)"
 declare -a EXPLICIT_FILES=()
@@ -136,6 +141,12 @@ Options:
   --ext <.exe>                     Optional executable extension for Windows targets
   --rt-shim <path>                 Optional prebuilt rt_shim.o object path for --run-tests/--run-rtg
   --main-shim <path>               Optional prebuilt main_shim.o object path for --run-tests/--run-rtg
+  --zero-c-shim                    Build pure-Zed libzed_rt_pure.a + zed_start.o once into $TMPDIR
+                                   and link/execute tests via ld.lld/ld -static -nostdlib -e _start
+                                   with ZERO rt_shim.c / main_shim.c / mcp_tty_bridge.c / cc / -lc
+  --ld <path>                      Pure static ELF linker for --zero-c-shim (ld.lld or ld; refuses cc)
+  --pure-rt-archive <path>         Optional prebuilt libzed_rt_pure.a for --zero-c-shim
+  --pure-start-obj <path>          Optional prebuilt zed_start.o for --zero-c-shim
   --timeout <secs>                 Per-file timeout in seconds for check/emit-obj/link/run (default: 60)
   --cc <path>                      C99 compiler for linking and shim builds (default: gcc/clang/cc)
   --expected-fail-manifest <f>     Optional manifest of "<relpath> <pattern>" expected-fail entries
@@ -167,6 +178,50 @@ resolve_cc() {
     fi
   done
   die "no C99 compiler found (tried gcc, clang, cc)"
+}
+
+is_forbidden_zero_c_shim_token() {
+  local raw="${1:-}"
+  local norm base
+  [ -n "$raw" ] || return 0
+  norm="$(printf '%s' "$raw" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+  base="$(basename "$norm")"
+  case "$norm" in
+    -l*|*rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*)
+      return 0 ;;
+    -*dynamic-linker*|*-libc*)
+      return 0 ;;
+  esac
+  case "$base" in
+    *.c|*.h|cc|gcc|clang|c++|g++|clang++|tcc|crt0.o|crt1.o|scrt1.o|rcrt1.o|gcrt1.o|crti.o|crtn.o|crtbegin.o|crtend.o|libc.a|libc.so|libc.so.6|libcmt.lib)
+      return 0 ;;
+  esac
+  return 1
+}
+
+resolve_zero_c_shim_ld() {
+  local cand="${LD_BIN:-}"
+  local base
+  if [ -n "$cand" ]; then
+    if is_forbidden_zero_c_shim_token "$cand"; then
+      die "--zero-c-shim forbids C compiler / C-shim linker: $cand (requires ld.lld or ld)"
+    fi
+    base="$(basename "$(printf '%s' "$cand" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')")"
+    case "$base" in
+      ld.lld|ld|ld.bfd|ld.lld-*) ;;
+      *) die "--zero-c-shim requires ld.lld or ld, refusing: $cand" ;;
+    esac
+    command -v "$cand" >/dev/null 2>&1 || die "--zero-c-shim linker not found on PATH: $cand"
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH for --zero-c-shim"
 }
 
 resolve_caller_path() {
@@ -654,12 +709,26 @@ run_suite_driver() {
   local file_list="$TMP_DIR/files.tsv"
   collect_target_files "$file_list" "$action"
 
+  local pure_rt_ar=""
+  local pure_start_o=""
+  local ld_bin=""
   if [ "$action" = "run_tests" ] || [ "$action" = "run_rtg" ]; then
-    build_runtime_shims "$cc_bin" "$TMP_DIR"
-    rt_obj="${RT_SHIM_OBJ:-$TMP_DIR/rt_shim.o}"
-    main_obj="${MAIN_SHIM_OBJ:-$TMP_DIR/main_shim.o}"
-    if [ -f "$TMP_DIR/mcp_tty_bridge.o" ]; then
-      tty_obj="$TMP_DIR/mcp_tty_bridge.o"
+    if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
+      [ -z "$RT_SHIM_OBJ" ] || die "--zero-c-shim forbids --rt-shim: $RT_SHIM_OBJ"
+      [ -z "$MAIN_SHIM_OBJ" ] || die "--zero-c-shim forbids --main-shim: $MAIN_SHIM_OBJ"
+      [ "$CC_EXPLICIT" -eq 0 ] || die "--zero-c-shim forbids --cc: $CC_BIN (use --ld ld.lld or --ld ld)"
+      ld_bin="$cc_bin"
+      cc_bin=""
+      build_pure_rt_runtime "$TMP_DIR"
+      pure_rt_ar="$_BUILT_PURE_RT_ARCHIVE"
+      pure_start_o="$_BUILT_PURE_START_OBJ"
+    else
+      build_runtime_shims "$cc_bin" "$TMP_DIR"
+      rt_obj="${RT_SHIM_OBJ:-$TMP_DIR/rt_shim.o}"
+      main_obj="${MAIN_SHIM_OBJ:-$TMP_DIR/main_shim.o}"
+      if [ -f "$TMP_DIR/mcp_tty_bridge.o" ]; then
+        tty_obj="$TMP_DIR/mcp_tty_bridge.o"
+      fi
     fi
   fi
 
@@ -687,7 +756,11 @@ run_suite_driver() {
     "$SHARD_INDEX" \
     "$SHARD_TOTAL" \
     "$EXIT_CONVENTION" \
-    "$EXPLICIT_FAIL_ON_ZERO_TESTS" <<'PY'
+    "$EXPLICIT_FAIL_ON_ZERO_TESTS" \
+    "$MODE_ZERO_C_SHIM" \
+    "$ld_bin" \
+    "$pure_rt_ar" \
+    "$pure_start_o" <<'PY'
 import collections
 import concurrent.futures
 import json
@@ -724,7 +797,14 @@ import sys
     shard_total_str,
     exit_convention_arg,
     explicit_fail_on_zero_str,
-) = sys.argv[1:25]
+    zero_c_shim_str,
+    ld_bin,
+    pure_rt_archive,
+    pure_start_obj,
+) = sys.argv[1:29]
+
+zero_c_shim = zero_c_shim_str == "1"
+objcopy_bin = shutil.which("objcopy") or shutil.which("llvm-objcopy")
 
 jobs = max(1, int(jobs_str))
 timeout_secs = max(1, int(timeout_str))
@@ -1762,6 +1842,32 @@ def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_e
         hf.write("\n".join(lines) + "\n")
 
 
+def write_contract_harness_zed(harness_zed_path, has_main, main_contract, expected_exit, test_fn_syms):
+    lines = ["PortCaps = [];"]
+    if has_main:
+        lines.append('@foreign("c", "__zed_user_main")')
+        lines.append("local raw_user_main: (m: int) -> int;")
+    for idx_fn, fn in enumerate(test_fn_syms):
+        lines.append(f'@foreign("c", "{fn}")')
+        lines.append(f"local raw_test_fn_{idx_fn}: () -> int;")
+    lines.append("main() -> int {")
+    checks = []
+    if has_main:
+        lines.append("    rc = raw_user_main(0);")
+        if main_contract == "exit_zero":
+            checks.append("rc == 0")
+        elif main_contract == "expect_exact":
+            checks.append(f"rc == {int(expected_exit)}")
+    for idx_fn in range(len(test_fn_syms)):
+        lines.append(f"    t_{idx_fn} = raw_test_fn_{idx_fn}();")
+        checks.append(f"t_{idx_fn} == 1")
+    cond = " && ".join(checks) if checks else "true"
+    lines.append(f"    if {cond} {{ 0 }} else {{ 1 }}")
+    lines.append("}")
+    with open(harness_zed_path, "w", encoding="utf-8") as hf:
+        hf.write("\n".join(lines) + "\n")
+
+
 def run_check_item(item):
     idx, c = item
     path = c["path"]
@@ -1851,6 +1957,7 @@ def run_native_item(item):
 
     obj_path = os.path.join(work_dir, f"t_{idx}.o")
     harness_c = os.path.join(work_dir, f"h_{idx}.c")
+    harness_zed = os.path.join(work_dir, f"h_{idx}.zed")
     harness_o = os.path.join(work_dir, f"h_{idx}.o")
     bin_path = os.path.join(work_dir, f"t_{idx}{'.exe' if is_windows_target else '.bin'}")
     try:
@@ -1895,38 +2002,84 @@ def run_native_item(item):
             if main_contract != "exit_zero" or extra_test_fns:
                 use_custom_harness = True
 
-        entry_obj = main_shim_o
-        if use_custom_harness:
-            write_contract_harness_c(
-                harness_c,
-                has_main=(kind == "runnable_main"),
-                main_contract=main_contract,
-                expected_exit=expected_exit,
-                test_fn_syms=extra_test_fns,
-            )
-            p_hc = run_with_timeout([cc_bin, "-O1", "-g0", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing", "-c", harness_c, "-o", harness_o])
-            if p_hc.returncode in (124, 137):
-                return (idx, "TIMEOUT", f"harness cc exceeded {timeout_secs}s timeout")
-            if p_hc.returncode != 0:
-                out = (p_hc.stdout + "\n" + p_hc.stderr).strip()
-                return (idx, "LINK_FAIL", f"harness compile failed: {out[:200]}")
-            entry_obj = harness_o
+        if zero_c_shim:
+            user_objs = [obj_path]
+            if use_custom_harness:
+                if kind == "runnable_main":
+                    if not objcopy_bin:
+                        return (idx, "LINK_FAIL", "objcopy is required for custom contract harness in --zero-c-shim mode")
+                    p_oc = run_with_timeout([objcopy_bin, "--redefine-sym", "zed_main=__zed_user_main", obj_path])
+                    if p_oc.returncode != 0:
+                        return (idx, "LINK_FAIL", f"objcopy redefine failed: {(p_oc.stdout + p_oc.stderr).strip()[:200]}")
+                write_contract_harness_zed(
+                    harness_zed,
+                    has_main=(kind == "runnable_main"),
+                    main_contract=main_contract,
+                    expected_exit=expected_exit,
+                    test_fn_syms=extra_test_fns,
+                )
+                p_he = run_with_timeout(build_emit_cmd(emit_obj_mode, harness_zed, harness_o))
+                if p_he.returncode in (124, 137):
+                    return (idx, "TIMEOUT", f"pure-Zed harness emit-obj exceeded {timeout_secs}s timeout")
+                if p_he.returncode != 0:
+                    out = (p_he.stdout + "\n" + p_he.stderr).strip()
+                    return (idx, "LINK_FAIL", f"pure-Zed harness emit-obj failed: {out[:200]}")
+                user_objs = [harness_o, obj_path]
+            link_cmd = [
+                ld_bin,
+                "-static",
+                "-nostdlib",
+                "--build-id=none",
+                "-e",
+                "_start",
+                pure_start_obj,
+                *user_objs,
+                "--start-group",
+                pure_rt_archive,
+                "--end-group",
+                "-o",
+                bin_path,
+            ]
+            p_link = run_with_timeout(link_cmd)
+            if p_link.returncode in (124, 137):
+                return (idx, "TIMEOUT", f"zero-c-shim link exceeded {timeout_secs}s timeout")
+            if p_link.returncode != 0:
+                out = (p_link.stdout + "\n" + p_link.stderr).strip()
+                return (idx, "LINK_FAIL", out[:240])
+            os.chmod(bin_path, 0o755)
+        else:
+            entry_obj = main_shim_o
+            if use_custom_harness:
+                write_contract_harness_c(
+                    harness_c,
+                    has_main=(kind == "runnable_main"),
+                    main_contract=main_contract,
+                    expected_exit=expected_exit,
+                    test_fn_syms=extra_test_fns,
+                )
+                p_hc = run_with_timeout([cc_bin, "-O1", "-g0", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing", "-c", harness_c, "-o", harness_o])
+                if p_hc.returncode in (124, 137):
+                    return (idx, "TIMEOUT", f"harness cc exceeded {timeout_secs}s timeout")
+                if p_hc.returncode != 0:
+                    out = (p_hc.stdout + "\n" + p_hc.stderr).strip()
+                    return (idx, "LINK_FAIL", f"harness compile failed: {out[:200]}")
+                entry_obj = harness_o
 
-        link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
-        if not is_macos_target and not is_windows_target:
-            link_cmd.append("-no-pie")
-        link_cmd.extend([entry_obj, rt_shim_o])
-        if tty_bridge_o:
-            link_cmd.append(tty_bridge_o)
-        link_cmd.extend([obj_path, "-o", bin_path])
-        if not is_macos_target and not is_windows_target:
-            link_cmd.extend(["-lpthread", "-ldl", "-lm"])
-        p_link = run_with_timeout(link_cmd)
-        if p_link.returncode in (124, 137):
-            return (idx, "TIMEOUT", f"link exceeded {timeout_secs}s timeout")
-        if p_link.returncode != 0:
-            out = (p_link.stdout + "\n" + p_link.stderr).strip()
-            return (idx, "LINK_FAIL", out[:240])
+            link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
+            if not is_macos_target and not is_windows_target:
+                link_cmd.append("-no-pie")
+            link_cmd.extend([entry_obj, rt_shim_o])
+            if tty_bridge_o:
+                link_cmd.append(tty_bridge_o)
+            link_cmd.extend([obj_path, "-o", bin_path])
+            if not is_macos_target and not is_windows_target:
+                link_cmd.extend(["-lpthread", "-ldl", "-lm"])
+            p_link = run_with_timeout(link_cmd)
+            if p_link.returncode in (124, 137):
+                return (idx, "TIMEOUT", f"link exceeded {timeout_secs}s timeout")
+            if p_link.returncode != 0:
+                out = (p_link.stdout + "\n" + p_link.stderr).strip()
+                return (idx, "LINK_FAIL", out[:240])
 
         exec_cmd = list(runner_parts) + [bin_path]
         p_run = run_with_timeout(exec_cmd)
@@ -1947,7 +2100,7 @@ def run_native_item(item):
 
         return (idx, "PASS", "")
     finally:
-        for p in (obj_path, harness_c, harness_o, bin_path):
+        for p in (obj_path, harness_c, harness_zed, harness_o, bin_path):
             try:
                 if os.path.exists(p):
                     os.unlink(p)
@@ -2211,6 +2364,7 @@ else:
     )
     summary_tag = "RUN_RTG_SUMMARY" if action == "run_rtg" else "RUN_TESTS_SUMMARY"
     flag_label = "--run-rtg" if action == "run_rtg" else "--run-tests"
+    zcs_suffix = " zero_c_shim=1" if zero_c_shim else ""
     print(
         f"{summary_tag}: mode={mode_label} strict_mode={1 if strict_run else 0} "
         f"exit_convention={effective_exit_conv} "
@@ -2219,7 +2373,7 @@ else:
         f"passed={status_counts['PASS']} checked_only={status_counts['CHECKED_ONLY']} "
         f"expected_fail={status_counts['EXPECTED_FAIL']} skipped={totals['skipped']} "
         f"deferred={totals['deferred']} failed={failed_non_timeout} "
-        f"timed_out={status_counts['TIMEOUT']}{shard_suffix}"
+        f"timed_out={status_counts['TIMEOUT']}{shard_suffix}{zcs_suffix}"
     )
     # Fail-closed Q2 non-zero executed count enforcement:
     # checked_only files NEVER satisfy a native test execution run!
@@ -2278,6 +2432,45 @@ EOF
   fi
 }
 
+_BUILT_PURE_RT_ARCHIVE=""
+_BUILT_PURE_START_OBJ=""
+
+build_pure_rt_runtime() {
+  local work_dir="$1"
+  local ar_path="${PURE_RT_ARCHIVE:-${ZED_RT_PURE_ARCHIVE:-}}"
+  local st_path="${PURE_START_OBJ:-${ZED_START_OBJ:-}}"
+
+  if [ -n "$ar_path" ] && is_forbidden_zero_c_shim_token "$ar_path"; then
+    die "--zero-c-shim forbids C-shim/libc archive path: $ar_path"
+  fi
+  if [ -n "$st_path" ] && is_forbidden_zero_c_shim_token "$st_path"; then
+    die "--zero-c-shim forbids C-shim/CRT startup object path: $st_path"
+  fi
+
+  if [ -n "$ar_path" ] || [ -n "$st_path" ]; then
+    if [ -n "$ar_path" ] && [ -z "$st_path" ]; then
+      st_path="$(dirname "$ar_path")/zed_start.o"
+    elif [ -z "$ar_path" ] && [ -n "$st_path" ]; then
+      ar_path="$(dirname "$st_path")/libzed_rt_pure.a"
+    fi
+    [ -s "$ar_path" ] || die "--zero-c-shim missing or empty pure-Zed runtime archive: $ar_path"
+    [ -s "$st_path" ] || die "--zero-c-shim missing or empty pure-Zed startup object: $st_path"
+    _BUILT_PURE_RT_ARCHIVE="$ar_path"
+    _BUILT_PURE_START_OBJ="$st_path"
+    return 0
+  fi
+
+  local release_sh="$REPO_ROOT/scripts/build_pure_zed_release.sh"
+  [ -f "$release_sh" ] || die "missing release script for --zero-c-shim pure-RT build: $release_sh"
+  local rt_stage="$work_dir/pure_rt_stage"
+  mkdir -p "$rt_stage"
+  bash "$release_sh" stage-pure-rt --stage-dir "$rt_stage" --compiler "$COMPILER"
+  _BUILT_PURE_RT_ARCHIVE="$rt_stage/lib/zed/rt/libzed_rt_pure.a"
+  _BUILT_PURE_START_OBJ="$rt_stage/lib/zed/rt/zed_start.o"
+  [ -s "$_BUILT_PURE_RT_ARCHIVE" ] || die "failed to build libzed_rt_pure.a in $rt_stage"
+  [ -s "$_BUILT_PURE_START_OBJ" ] || die "failed to build zed_start.o in $rt_stage"
+}
+
 run_manifest_only() {
   run_suite_driver "manifest" "" "" "" "" "1"
 }
@@ -2291,17 +2484,25 @@ run_check_only() {
 run_native_tests() {
   require_explicit_compiler "--run-tests"
   require_timeout_tool
-  local cc_bin
-  cc_bin="$(resolve_cc)"
-  run_suite_driver "run_tests" "" "" "" "$cc_bin" "$MODE_MANIFEST"
+  local tool_bin
+  if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
+    tool_bin="$(resolve_zero_c_shim_ld)"
+  else
+    tool_bin="$(resolve_cc)"
+  fi
+  run_suite_driver "run_tests" "" "" "" "$tool_bin" "$MODE_MANIFEST"
 }
 
 run_rtg_tests() {
   require_explicit_compiler "--run-rtg"
   require_timeout_tool
-  local cc_bin
-  cc_bin="$(resolve_cc)"
-  run_suite_driver "run_rtg" "" "" "" "$cc_bin" "$MODE_MANIFEST"
+  local tool_bin
+  if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
+    tool_bin="$(resolve_zero_c_shim_ld)"
+  else
+    tool_bin="$(resolve_cc)"
+  fi
+  run_suite_driver "run_rtg" "" "" "" "$tool_bin" "$MODE_MANIFEST"
 }
 
 run_check_reachability() {
@@ -3196,13 +3397,43 @@ while [ $# -gt 0 ]; do
       validate_positive_int "--timeout" "$TIMEOUT_SECS"
       shift
       ;;
+    --zero-c-shim) MODE_ZERO_C_SHIM=1; shift ;;
+    --ld)
+      [ $# -ge 2 ] || die "--ld requires an argument"
+      LD_BIN="$2"
+      shift 2
+      ;;
+    --ld=*)
+      LD_BIN="${1#--ld=}"
+      shift
+      ;;
+    --pure-rt-archive)
+      [ $# -ge 2 ] || die "--pure-rt-archive requires an argument"
+      PURE_RT_ARCHIVE="$(resolve_caller_path "$2")"
+      shift 2
+      ;;
+    --pure-rt-archive=*)
+      PURE_RT_ARCHIVE="$(resolve_caller_path "${1#--pure-rt-archive=}")"
+      shift
+      ;;
+    --pure-start-obj)
+      [ $# -ge 2 ] || die "--pure-start-obj requires an argument"
+      PURE_START_OBJ="$(resolve_caller_path "$2")"
+      shift 2
+      ;;
+    --pure-start-obj=*)
+      PURE_START_OBJ="$(resolve_caller_path "${1#--pure-start-obj=}")"
+      shift
+      ;;
     --cc)
       [ $# -ge 2 ] || die "--cc requires an argument"
       CC_BIN="$2"
+      CC_EXPLICIT=1
       shift 2
       ;;
     --cc=*)
       CC_BIN="${1#--cc=}"
+      CC_EXPLICIT=1
       shift
       ;;
     --expected-fail-manifest)

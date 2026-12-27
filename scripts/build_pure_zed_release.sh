@@ -2,7 +2,8 @@
 # Zero-Rust pure-Zed release build, hermetic Stage 2 -> Stage 3 -> Stage 4 fixpoint
 # verification, four-binary standalone release staging (`bin/{zedc,zedc-cross,zedi,zedsh}`,
 # `lib/zed/backends/libzed_{be,os}_*.{so,dylib,dll}`, plus self-contained
-# `lib/zed/rt_shim.o` & `share/zed/rt_shim.c` runtime shim bundle),
+# `lib/zed/rt_shim.o` & `share/zed/rt_shim.c` legacy shim bundle OR `--zero-c-shim`
+# pure-Zed `lib/zed/rt/{libzed_rt_pure.a,zed_start.o}` static runtime bundle),
 # full pure-Zed test runner (native + riscv64 QEMU), and WASI/WASM bundle builder.
 #
 # Usage:
@@ -12,13 +13,14 @@
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
 #   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>] [--cli-parse-flags-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
-#   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
+#   scripts/build_pure_zed_release.sh stage-pure-rt --stage-dir <dir> [--compiler <bin>] [--v21-compiler <bin>] [--target <id>] [--pure-rt-archive <path>] [--pure-start-obj <path>]
+#   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [--zero-c-shim] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--tag <tag>] [--compiler <bin>]
 #   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> --cross-wasm <path> [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
-#   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>]
+#   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>] [--zero-c-shim]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
-#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--suite <name>] [--shard <K/N>] [--expected-fail-manifest <path>] [--manifest-out <path>]
+#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--zero-c-shim] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--suite <name>] [--shard <K/N>] [--expected-fail-manifest <path>] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>] [--stage-dir <dir>] [--no-archive]
 set -euo pipefail
 
@@ -35,6 +37,9 @@ RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
 BUILD_BACKEND_DYNLIBS_SCRIPT="$REPO_ROOT/scripts/build_backend_dynlibs.sh"
+UNIFIED_PURE_RT_BUILDER="$REPO_ROOT/scripts/build_and_test_unified_libzed_rt_pure.py"
+PURE_RT_GAP_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_gap"
+PURE_RT_ECS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_ecs"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
 
 CANONICAL_BACKEND_DYLIB_STEMS=(
@@ -934,6 +939,413 @@ link_cross_stage_binary() {
   fi
 }
 
+is_forbidden_zero_c_shim_token() {
+  local raw="${1:-}"
+  local norm base
+  [ -n "$raw" ] || return 0
+  norm="$(printf '%s' "$raw" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+  base="$(basename "$norm")"
+  case "$norm" in
+    -l*|*rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*)
+      return 0 ;;
+    -*dynamic-linker*|*-libc*)
+      return 0 ;;
+  esac
+  case "$base" in
+    *.c|*.h|cc|gcc|clang|c++|g++|clang++|tcc|crt0.o|crt1.o|scrt1.o|rcrt1.o|gcrt1.o|crti.o|crtn.o|crtbegin.o|crtend.o|libc.a|libc.so|libc.so.6|libcmt.lib)
+      return 0 ;;
+  esac
+  return 1
+}
+
+assert_not_bin_lib_prefix() {
+  local raw_dir="${1:-}"
+  local norm_dir="$raw_dir"
+  while [ "$norm_dir" != "/" ] && [ "${norm_dir%/}" != "$norm_dir" ]; do
+    norm_dir="${norm_dir%/}"
+  done
+  [ -n "$norm_dir" ] || norm_dir="/"
+  local low_dir
+  low_dir="$(printf '%s' "$norm_dir" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+  case "$low_dir" in
+    bin|./bin|*/bin|*/bin/lib|*/bin/lib/*|*/bin/lib64|*/bin/lib64/*|bin/lib|bin/lib/*|bin/lib64|bin/lib64/*)
+      die "refusing forbidden bin/ or bin/lib/ staging prefix (pass release prefix, not bin/): ${raw_dir}"
+      ;;
+  esac
+}
+
+pick_zero_c_shim_linker() {
+  local override="${1:-${ZED_LD:-}}"
+  local cand base
+  if [ -n "$override" ]; then
+    if is_forbidden_zero_c_shim_token "$override"; then
+      die "--zero-c-shim forbids C compiler / C-shim linker '${override}' (requires ld.lld or ld)"
+    fi
+    base="$(basename "$(printf '%s' "$override" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')")"
+    case "$base" in
+      ld.lld|ld|ld.bfd|ld.lld-*) ;;
+      *) die "--zero-c-shim requires ld.lld or ld, refusing '${override}'" ;;
+    esac
+    command -v "$override" >/dev/null 2>&1 || die "--zero-c-shim linker not found on PATH: ${override}"
+    printf '%s\n' "$override"
+    return 0
+  fi
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH for --zero-c-shim"
+}
+
+pick_pure_rt_compiler() {
+  local override="${1:-}"
+  local cand
+  for cand in "$override" "${ZED_STAGE2_COMPILER:-}" "/tmp/stage2_latest"; do
+    if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  if command -v zedc >/dev/null 2>&1; then
+    command -v zedc
+    return 0
+  fi
+  die "no executable pure-Zed compiler found for stage-pure-rt (pass --compiler <path> or set ZED_STAGE2_COMPILER)"
+}
+
+audit_pure_rt_archive_and_start() {
+  local archive_a="$1"
+  local start_o="$2"
+  if is_forbidden_zero_c_shim_token "$archive_a"; then
+    die "--zero-c-shim forbids C-shim/libc archive path: ${archive_a}"
+  fi
+  if is_forbidden_zero_c_shim_token "$start_o"; then
+    die "--zero-c-shim forbids C-shim/CRT startup object path: ${start_o}"
+  fi
+  [ -s "$archive_a" ] || die "missing or empty pure-Zed runtime archive: ${archive_a}"
+  [ -s "$start_o" ] || die "missing or empty pure-Zed startup object: ${start_o}"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to audit pure-Zed runtime archive"
+  python3 - "$archive_a" "$start_o" <<'PY'
+import subprocess, sys
+from pathlib import Path
+
+archive_a = Path(sys.argv[1])
+start_o = Path(sys.argv[2])
+
+FORBIDDEN_SUBSTRS = (
+    "rt_shim", "main_shim", "mcp_tty_bridge", "libc", "__libc_start_main",
+    "crt1", "scrt1", "glibc", "dlopen",
+)
+FORBIDDEN_EXACT = frozenset({
+    "malloc", "calloc", "realloc", "free", "printf", "fprintf",
+    "puts", "fopen", "fclose", "exit", "_exit", "abort", "main",
+})
+PURE_PREDICATES = frozenset({"rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"})
+
+def run(cmd):
+    p = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if p.returncode != 0:
+        sys.exit(f"audit command failed ({' '.join(cmd)}): {p.stderr.strip()}")
+    return p.stdout
+
+if archive_a.read_bytes()[:8] != b"!<arch>\n":
+    sys.exit(f"invalid archive magic in {archive_a}")
+members = [l.strip() for l in run(["ar", "t", str(archive_a)]).splitlines() if l.strip()]
+if not members:
+    sys.exit(f"empty pure-Zed archive: {archive_a}")
+if "Archive index:" not in run(["nm", "-s", str(archive_a)]):
+    sys.exit(f"missing symbol index in {archive_a}")
+
+hdr = run(["readelf", "-h", str(start_o)])
+for tok in ("ELF64", "REL (Relocatable file)"):
+    if tok not in hdr:
+        sys.exit(f"{start_o}: invalid ELF64 relocatable header (missing {tok})")
+
+owners = {}
+cur = ""
+for line in run(["nm", "-g", "--defined-only", str(archive_a)]).splitlines():
+    s = line.strip()
+    if not s:
+        continue
+    if s.endswith(":"):
+        cur = s[:-1]
+        continue
+    parts = s.split()
+    if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}:
+        owners.setdefault(parts[2], []).append(cur)
+
+dups = {k: v for k, v in owners.items() if len(v) > 1}
+if dups:
+    sys.exit(f"duplicate global definitions in {archive_a}: {dups}")
+
+start_defs = set()
+for line in run(["nm", "-g", "--defined-only", str(start_o)]).splitlines():
+    parts = line.split()
+    if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}:
+        start_defs.add(parts[2])
+if "_start" not in start_defs:
+    sys.exit(f"{start_o}: missing required _start symbol")
+
+overlap = sorted(set(owners) & start_defs)
+if overlap:
+    sys.exit(f"{start_o} overlaps symbols in {archive_a}: {overlap}")
+
+undefs = set()
+for p in (archive_a, start_o):
+    for line in run(["nm", "-u", str(p)]).splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "U":
+            undefs.add(parts[1])
+
+all_syms = set(owners) | start_defs | undefs
+bad = sorted(
+    s for s in all_syms
+    if s not in PURE_PREDICATES
+    and (s in FORBIDDEN_EXACT or any(tok in s.lower() for tok in FORBIDDEN_SUBSTRS))
+)
+if bad:
+    sys.exit(f"forbidden C-shim/libc symbols found in pure-Zed runtime: {bad[:20]}")
+
+req = ("s1_init_argv", "s1_verify_live_zero", "g_s1_live_objects", "s1_int_return_main")
+miss = [r for r in req if r not in owners]
+if miss:
+    sys.exit(f"{archive_a}: missing required pure-Zed runtime symbols: {miss}")
+
+unresolved_internal = sorted((undefs - set(owners) - start_defs) - {"zed_main"})
+if unresolved_internal:
+    sys.exit(f"{archive_a}: unresolved internal runtime symbols: {unresolved_internal[:20]}")
+
+print(
+    f"PURE_RT_AUDIT_OK: members={len(members)} globals={len(owners)} "
+    f"archive_bytes={archive_a.stat().st_size} start_bytes={start_o.stat().st_size} "
+    f"duplicates=0 forbidden_c_shim_syms=0 unresolved_internal=0"
+)
+PY
+}
+
+link_stage_binary_zero_c_shim() {
+  local ld_bin="$1"
+  local target_id="$2"
+  local start_obj="$3"
+  local pure_archive="$4"
+  local zed_obj="$5"
+  local out_exe="$6"
+  local strip_flag="${7:-1}"
+  local tok
+
+  if is_macos_target "$target_id" || is_windows_target "$target_id" || is_wasi_target "$target_id"; then
+    die "--zero-c-shim static ELF linker mode is currently supported on Linux ELF targets (got: ${target_id})"
+  fi
+  ld_bin="$(pick_zero_c_shim_linker "$ld_bin")"
+  for tok in "$start_obj" "$pure_archive" "$zed_obj" "$out_exe"; do
+    if is_forbidden_zero_c_shim_token "$tok"; then
+      die "--zero-c-shim link refused forbidden C-shim/libc argument: ${tok}"
+    fi
+  done
+  [ -s "$start_obj" ] || die "missing pure-Zed startup object for --zero-c-shim link: ${start_obj}"
+  [ -s "$pure_archive" ] || die "missing pure-Zed runtime archive for --zero-c-shim link: ${pure_archive}"
+  [ -s "$zed_obj" ] || die "missing compiled Zed object for --zero-c-shim link: ${zed_obj}"
+
+  local -a ld_args=(-static -nostdlib --build-id=none)
+  if [ "$strip_flag" = "1" ]; then
+    ld_args+=(-s)
+  fi
+  ld_args+=(-e _start "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
+  "$ld_bin" "${ld_args[@]}"
+  chmod 0755 "$out_exe"
+}
+
+stage_pure_rt_bundle() {
+  local stage_dir="$1"
+  local compiler_override="${2:-}"
+  local v21_override="${3:-}"
+  local prebuilt_archive="${4:-}"
+  local prebuilt_start="${5:-}"
+  local norm_stage_dir rt_dir tmp_work
+
+  assert_not_bin_lib_prefix "$stage_dir"
+  norm_stage_dir="$stage_dir"
+  while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
+    norm_stage_dir="${norm_stage_dir%/}"
+  done
+  [ -n "$norm_stage_dir" ] || norm_stage_dir="/"
+  rt_dir="${norm_stage_dir}/lib/zed/rt"
+
+  if [ -n "$prebuilt_archive" ] || [ -n "$prebuilt_start" ]; then
+    if [ -n "$prebuilt_archive" ] && is_forbidden_zero_c_shim_token "$prebuilt_archive"; then
+      die "--zero-c-shim forbids C-shim/libc archive override: ${prebuilt_archive}"
+    fi
+    if [ -n "$prebuilt_start" ] && is_forbidden_zero_c_shim_token "$prebuilt_start"; then
+      die "--zero-c-shim forbids C-shim/CRT startup override: ${prebuilt_start}"
+    fi
+    if [ -n "$prebuilt_archive" ] && [ -z "$prebuilt_start" ]; then
+      prebuilt_start="$(dirname "$prebuilt_archive")/zed_start.o"
+    elif [ -z "$prebuilt_archive" ] && [ -n "$prebuilt_start" ]; then
+      prebuilt_archive="$(dirname "$prebuilt_start")/libzed_rt_pure.a"
+    fi
+    [ -s "$prebuilt_archive" ] || die "missing pure-Zed runtime archive: ${prebuilt_archive}"
+    [ -s "$prebuilt_start" ] || die "missing pure-Zed startup object: ${prebuilt_start}"
+    audit_pure_rt_archive_and_start "$prebuilt_archive" "$prebuilt_start" >&2
+    mkdir -p "$rt_dir"
+    cp "$prebuilt_archive" "${rt_dir}/libzed_rt_pure.a"
+    cp "$prebuilt_start" "${rt_dir}/zed_start.o"
+    chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
+    [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
+    echo "==> Staged verified prebuilt pure-Zed runtime bundle: ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+    return 0
+  fi
+
+  [ -f "$UNIFIED_PURE_RT_BUILDER" ] || die "missing unified pure-Zed RT builder: ${UNIFIED_PURE_RT_BUILDER}"
+  local compiler_bin
+  compiler_bin="$(pick_pure_rt_compiler "$compiler_override")"
+  tmp_work="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_pure_rt.XXXXXX")"
+
+  local base_ar="${tmp_work}/base_libzed_rt_pure.a"
+  local start_o="${tmp_work}/zed_start.o"
+  local final_ar="${tmp_work}/libzed_rt_pure.a"
+  local -a builder_args=(
+    "$UNIFIED_PURE_RT_BUILDER"
+    --compiler "$compiler_bin"
+    --out-archive "$base_ar"
+    --out-start "$start_o"
+  )
+  if [ -n "$v21_override" ]; then
+    builder_args+=(--v21-compiler "$v21_override")
+  fi
+
+  echo "==> Building base pure-Zed runtime archive via scripts/build_and_test_unified_libzed_rt_pure.py..." >&2
+  if ! python3 "${builder_args[@]}" >&2; then
+    rm -rf -- "$tmp_work"
+    die "pure-Zed runtime build failed via ${UNIFIED_PURE_RT_BUILDER}"
+  fi
+
+  if [ -d "$PURE_RT_GAP_DIR" ] || [ -d "$PURE_RT_ECS_DIR" ]; then
+    echo "==> Augmenting libzed_rt_pure.a with pure-Zed rt_exports_s1_gap/ & rt_exports_s1_ecs/ units..." >&2
+    if ! python3 - "$REPO_ROOT" "$compiler_bin" "$base_ar" "$final_ar" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$tmp_work" >&2 <<'PY'
+import concurrent.futures, os, subprocess, sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+compiler = Path(sys.argv[2])
+base_ar = Path(sys.argv[3])
+final_ar = Path(sys.argv[4])
+gap_dir = Path(sys.argv[5])
+ecs_dir = Path(sys.argv[6])
+work_dir = Path(sys.argv[7])
+
+GAP_UNITS = (
+    "s1_gap_fs", "s1_gap_fs_dir", "s1_gap_os_cli", "s1_gap_os_proc",
+    "s1_gap_tty", "s1_gap_f64_core", "s1_gap_f64_trig", "s1_gap_int_math",
+    "s1_gap_str", "s1_gap_str_ops", "s1_gap_arr", "s1_gap_misc",
+)
+ECS_UNITS = (
+    "s1_ecs_v091_abi", "s1_ecs_v091_unboxed", "s1_ecs_v091_aux", "s1_ecs_v091_gen_dense",
+)
+Z14_GAP_REDEFS = (
+    ("s1_argc", "s1_rtk_argc"),
+    ("s1_flush_stdout", "s1_rtk_flush_stdout"),
+    ("s1_clock_now", "s1_rtk_clock_now"),
+    ("s1_io_read_file", "s1_rtk_io_read_file"),
+    ("s1_io_write_file", "s1_rtk_io_write_file"),
+    ("s1_fs_file_exists", "s1_rtk_fs_file_exists"),
+    ("s1_fs_read_file", "s1_rtk_fs_read_file"),
+)
+
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True, check=False)
+    if p.returncode != 0:
+        raise RuntimeError(f"command failed ({' '.join(cmd)}):\n{p.stdout}\n{p.stderr}")
+    return p.stdout
+
+def nm_defined(obj):
+    out = run(["nm", "-g", "--defined-only", str(obj)])
+    return {
+        parts[2] for line in out.splitlines()
+        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    }
+
+obj_dir = work_dir / "merged_objs"
+obj_dir.mkdir(parents=True, exist_ok=True)
+base_members = [l.strip() for l in run(["ar", "t", str(base_ar)]).splitlines() if l.strip()]
+run(["ar", "x", str(base_ar)], cwd=obj_dir)
+
+jobs = []
+has_gap = False
+if gap_dir.is_dir():
+    gap_present = [u for u in GAP_UNITS if (gap_dir / f"{u}.zed").is_file()]
+    if gap_present:
+        has_gap = True
+        z14_obj = obj_dir / "z14_coll_clo_io.o"
+        if z14_obj.is_file():
+            z14_defs = nm_defined(z14_obj)
+            oc_cmd = ["objcopy"]
+            for old, new in Z14_GAP_REDEFS:
+                if old in z14_defs:
+                    oc_cmd.extend(["--redefine-sym", f"{old}={new}"])
+            if len(oc_cmd) > 1:
+                oc_cmd.append(str(z14_obj))
+                run(oc_cmd)
+        for u in gap_present:
+            jobs.append((f"z20b_{u}.o", gap_dir / f"{u}.zed", False))
+
+ecs_count = 0
+if ecs_dir.is_dir():
+    ecs_present = [u for u in ECS_UNITS if (ecs_dir / f"{u}.zed").is_file()]
+    ecs_count = len(ecs_present)
+    for u in ecs_present:
+        jobs.append((f"z17_{u}.o", ecs_dir / f"{u}.zed", True))
+
+def compile_one(spec):
+    oname, zpath, loc_mangled = spec
+    out_o = obj_dir / oname
+    run([str(compiler), "emit-obj", str(zpath), str(out_o)], cwd=repo_root)
+    if loc_mangled:
+        to_loc = sorted(s for s in nm_defined(out_o) if "__" in s)
+        if to_loc:
+            lf = obj_dir / f"{oname}.localize"
+            lf.write_text("\n".join(to_loc) + "\n", encoding="utf-8")
+            run(["objcopy", f"--localize-symbols={lf}", str(out_o)])
+    return oname
+
+extra_members = []
+if jobs:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        extra_members = list(ex.map(compile_one, jobs))
+
+all_members = base_members + extra_members
+run(["ar", "rcs", str(final_ar), *all_members], cwd=obj_dir)
+print(
+    f"==> Merged pure-Zed archive: base={len(base_members)} + gap={len(extra_members) - ecs_count} "
+    f"+ ecs={ecs_count} = {len(all_members)} members ({final_ar.stat().st_size} bytes)"
+)
+PY
+    then
+      rm -rf -- "$tmp_work"
+      die "failed to merge rt_exports_s1_gap/ & rt_exports_s1_ecs/ into libzed_rt_pure.a"
+    fi
+  else
+    cp "$base_ar" "$final_ar"
+  fi
+
+  if ! audit_pure_rt_archive_and_start "$final_ar" "$start_o" >&2; then
+    rm -rf -- "$tmp_work"
+    die "staged pure-Zed runtime audit failed"
+  fi
+
+  mkdir -p "$rt_dir"
+  cp "$final_ar" "${rt_dir}/libzed_rt_pure.a"
+  cp "$start_o" "${rt_dir}/zed_start.o"
+  chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
+  rm -rf -- "$tmp_work"
+
+  [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
+  [ -s "${rt_dir}/libzed_rt_pure.a" ] || die "failed to stage ${rt_dir}/libzed_rt_pure.a"
+  [ -s "${rt_dir}/zed_start.o" ] || die "failed to stage ${rt_dir}/zed_start.o"
+  echo "==> Staged pure-Zed zero-C-shim runtime bundle: ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+}
+
 emit_boot_obj() {
   local compiler_bin="$1"
   local target_id="$2"
@@ -1526,6 +1938,7 @@ package_release_archive() {
   local target_id="$2"
   local tag_name="$3"
   local out_dir="$4"
+  local zero_c_shim="${5:-0}"
   local stage_parent stage_base ext="" dylib_ext archive_path stem
   while [ "$stage_dir" != "/" ] && [ "${stage_dir%/}" != "$stage_dir" ]; do
     stage_dir="${stage_dir%/}"
@@ -1546,8 +1959,15 @@ package_release_archive() {
     [ -s "$stage_dir/bin/zedc-cross${ext}" ] || die "missing bin/zedc-cross${ext} in ${stage_dir}"
     [ -e "$stage_dir/bin/zedi${ext}" ] || die "missing bin/zedi${ext} in ${stage_dir}"
     [ -e "$stage_dir/bin/zedsh${ext}" ] || die "missing bin/zedsh${ext} in ${stage_dir}"
-    [ -s "$stage_dir/lib/zed/rt_shim.o" ] || die "missing lib/zed/rt_shim.o in ${stage_dir}"
-    [ -s "$stage_dir/share/zed/rt_shim.c" ] || die "missing share/zed/rt_shim.c in ${stage_dir}"
+    if [ "$zero_c_shim" -eq 1 ]; then
+      [ -s "$stage_dir/lib/zed/rt/libzed_rt_pure.a" ] || die "missing lib/zed/rt/libzed_rt_pure.a in ${stage_dir} (--zero-c-shim)"
+      [ -s "$stage_dir/lib/zed/rt/zed_start.o" ] || die "missing lib/zed/rt/zed_start.o in ${stage_dir} (--zero-c-shim)"
+      [ ! -e "$stage_dir/lib/zed/rt_shim.o" ] || die "forbidden legacy lib/zed/rt_shim.o present in ${stage_dir} (--zero-c-shim)"
+      [ ! -e "$stage_dir/share/zed/rt_shim.c" ] || die "forbidden legacy share/zed/rt_shim.c present in ${stage_dir} (--zero-c-shim)"
+    else
+      [ -s "$stage_dir/lib/zed/rt_shim.o" ] || die "missing lib/zed/rt_shim.o in ${stage_dir}"
+      [ -s "$stage_dir/share/zed/rt_shim.c" ] || die "missing share/zed/rt_shim.c in ${stage_dir}"
+    fi
     verify_canonical_backends_staged "$stage_dir/lib/zed/backends" "$dylib_ext"
   fi
 
@@ -1592,8 +2012,16 @@ PY
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedi.exe" || die "archive missing bin/zedi.exe: ${archive_path}"
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedsh.exe" || die "archive missing bin/zedsh.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+        if [ "$zero_c_shim" -eq 1 ]; then
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt/libzed_rt_pure.a" || die "archive missing lib/zed/rt/libzed_rt_pure.a: ${archive_path}"
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt/zed_start.o" || die "archive missing lib/zed/rt/zed_start.o: ${archive_path}"
+          if printf '%s\n' "$zip_list" | grep -Eq 'rt_shim\.(o|c)$'; then
+            die "archive contains forbidden legacy C shim in --zero-c-shim mode: ${archive_path}"
+          fi
+        else
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+        fi
         for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
           printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}.dll" \
             || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
@@ -1618,8 +2046,16 @@ PY
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc-cross" || die "archive missing bin/zedc-cross: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedi" || die "archive missing bin/zedi: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedsh" || die "archive missing bin/zedsh: ${archive_path}"
-      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
-      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+      if [ "$zero_c_shim" -eq 1 ]; then
+        printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt/libzed_rt_pure.a" || die "archive missing lib/zed/rt/libzed_rt_pure.a: ${archive_path}"
+        printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt/zed_start.o" || die "archive missing lib/zed/rt/zed_start.o: ${archive_path}"
+        if printf '%s\n' "$tar_list" | grep -Eq 'rt_shim\.(o|c)$'; then
+          die "archive contains forbidden legacy C shim in --zero-c-shim mode: ${archive_path}"
+        fi
+      else
+        printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
+        printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+      fi
       for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
         printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}${dylib_ext}" \
           || die "archive missing canonical backend/OS dylib ${stem}${dylib_ext}: ${archive_path}"
@@ -1658,6 +2094,7 @@ cmd_bootstrap() {
 cmd_build_native() {
   local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" cc_override=""
   local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0 package_archive=0
+  local zero_c_shim=0 ld_override="" pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" pure_start_obj="${ZED_START_OBJ:-}"
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
@@ -1667,6 +2104,10 @@ cmd_build_native() {
       --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
       --allow-latest) allow_latest=1; shift 1 ;;
       --cc) cc_override="$2"; shift 2 ;;
+      --ld) ld_override="$2"; shift 2 ;;
+      --zero-c-shim) zero_c_shim=1; shift 1 ;;
+      --pure-rt-archive) pure_rt_archive="$2"; shift 2 ;;
+      --pure-start-obj) pure_start_obj="$2"; shift 2 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --fixpoint) run_fixpoint=1; shift 1 ;;
@@ -1685,13 +2126,23 @@ cmd_build_native() {
   if [ -z "$stage_dir" ]; then
     stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-${target_id}"
   fi
+  if [ "$zero_c_shim" -eq 1 ]; then
+    assert_not_bin_lib_prefix "$stage_dir"
+    if [ -n "$cc_override" ]; then
+      die "--zero-c-shim forbids --cc '${cc_override}' (use --ld ld.lld or --ld ld)"
+    fi
+  fi
 
-  local artifact_name cc_bin build_dir boot_emit_mode host_tgt
+  local artifact_name cc_bin="" ld_bin="" build_dir boot_emit_mode host_tgt
   local seed_source="" seed_tag="" seed_sha256="" seed_verified=0 seed_version=""
   local fixpoint_obj_sha=""
   host_tgt="$(detect_host_target_id)"
   artifact_name="$(artifact_name_for_target "$target_id")"
-  cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
+  if [ "$zero_c_shim" -eq 1 ]; then
+    ld_bin="$(pick_zero_c_shim_linker "$ld_override")"
+  else
+    cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
+  fi
   build_dir="$REPO_ROOT/dist/pure_zed_build/${target_id}"
   rm -rf "$build_dir"
   mkdir -p "$build_dir" "$stage_dir/bin" "$out_dir"
@@ -1734,9 +2185,16 @@ cmd_build_native() {
   local entry_c="$build_dir/s1_cli_entry.c"
   local rt_obj="$build_dir/rt_shim.o"
   local tty_obj="$build_dir/mcp_tty_bridge.o"
-  write_cli_entry_c "$entry_c"
-  compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
-  compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
+  local staged_pure_ar="" staged_pure_start=""
+  if [ "$zero_c_shim" -eq 1 ]; then
+    stage_pure_rt_bundle "$stage_dir" "$bootstrap_bin" "" "$pure_rt_archive" "$pure_start_obj"
+    staged_pure_ar="$stage_dir/lib/zed/rt/libzed_rt_pure.a"
+    staged_pure_start="$stage_dir/lib/zed/rt/zed_start.o"
+  else
+    write_cli_entry_c "$entry_c"
+    compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
+    compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
+  fi
 
   # R5/P16/B16: Register cleanup path BEFORE staging starts, then build a symlink-overlay
   # source tree inside build_dir and inject the validated release version + build commit
@@ -1763,13 +2221,21 @@ cmd_build_native() {
 
   echo "==> Stage 2: compiling ${zedc_entry_label} for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
   emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode" "$zedc_entry_main"
-  link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
+  if [ "$zero_c_shim" -eq 1 ]; then
+    link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
+  else
+    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
+  fi
   local final_bin="$build_dir/s2_zedc${ext}"
 
   if [ "$run_fixpoint" -eq 1 ]; then
     echo "==> Stage 3 (hermetic): s2_zedc -> s3.o -> s3_zedc (ZED_S1_VERIFY_LIVE_ZERO=1)..."
     emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj" "$zedc_entry_main"
-    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
+    if [ "$zero_c_shim" -eq 1 ]; then
+      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
+    else
+      link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
+    fi
 
     echo "==> Stage 4 (hermetic): s3_zedc -> s4.o (ZED_S1_VERIFY_LIVE_ZERO=1)..."
     emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj" "$zedc_entry_main"
@@ -1798,7 +2264,11 @@ cmd_build_native() {
   if [ -f "$staged_cross_main" ]; then
     echo "==> Compiling cross_main.zed -> zedc-cross${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/cross.o" "$aux_hermetic" "$aux_emit_mode" "$staged_cross_main"
-    link_cross_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
+    if [ "$zero_c_shim" -eq 1 ]; then
+      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
+    else
+      link_cross_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
+    fi
     final_cross_bin="$build_dir/s2_zedc_cross${ext}"
   else
     die "missing cross_main.zed entry file (${staged_cross_main}); refusing to alias zedc${ext} as zedc-cross${ext}"
@@ -1808,7 +2278,11 @@ cmd_build_native() {
   if [ -f "$staged_zedi_main" ]; then
     echo "==> Compiling zedi_main.zed -> zedi${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedi.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedi_main"
-    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
+    if [ "$zero_c_shim" -eq 1 ]; then
+      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
+    else
+      link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
+    fi
     final_zedi_bin="$build_dir/s2_zedi${ext}"
   else
     die "missing zedi_main.zed entry file (${staged_zedi_main}); refusing to alias zedc${ext} as zedi${ext}"
@@ -1818,7 +2292,11 @@ cmd_build_native() {
   if [ -f "$staged_zedsh_main" ]; then
     echo "==> Compiling zedsh_main.zed -> zedsh${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedsh.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedsh_main"
-    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
+    if [ "$zero_c_shim" -eq 1 ]; then
+      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
+    else
+      link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
+    fi
     final_zedsh_bin="$build_dir/s2_zedsh${ext}"
   else
     die "missing zedsh_main.zed entry file (${staged_zedsh_main}); refusing to alias zedc${ext} as zedsh${ext}"
@@ -1831,8 +2309,13 @@ cmd_build_native() {
       echo "==> Verifying B16 stage1 build commit (${expected_commit}) in version output..."
       emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s1_commit_verify.o" 0 "$boot_emit_mode" \
         "$staged_src/zed/selfhost/stage1_driver/main.zed"
-      link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" \
-        "$build_dir/s1_commit_verify.o" "$build_dir/s1_commit_verify${ext}"
+      if [ "$zero_c_shim" -eq 1 ]; then
+        link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" \
+          "$build_dir/s1_commit_verify.o" "$build_dir/s1_commit_verify${ext}"
+      else
+        link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" \
+          "$build_dir/s1_commit_verify.o" "$build_dir/s1_commit_verify${ext}"
+      fi
       verify_stage1_commit_output "$build_dir/s1_commit_verify${ext}" "$expected_commit"
     fi
   fi
@@ -1849,7 +2332,9 @@ cmd_build_native() {
       "$stage_dir/bin/zedi${ext}" "$stage_dir/bin/zedsh${ext}"
   fi
   verify_standalone_four_binaries "$stage_dir/bin" "$target_id"
-  stage_runtime_shim_bundle "$stage_dir" "$rt_obj" "$target_id"
+  if [ "$zero_c_shim" -eq 0 ]; then
+    stage_runtime_shim_bundle "$stage_dir" "$rt_obj" "$target_id"
+  fi
   stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin"
   local staged_archive_ver
   staged_archive_ver="$(infer_expected_ver_from_bin_dir "$stage_dir/bin")"
@@ -1882,9 +2367,13 @@ cmd_build_native() {
   cp "$stage_dir/share/zed/bootstrap_seed.json" "$out_dir/${artifact_name}.seed.json"
   echo "==> Recorded bootstrap seed provenance (${seed_source}/${seed_tag}, sha256=${seed_sha256}): $stage_dir/share/zed/bootstrap_seed.json" >&2
   if [ "$package_archive" -eq 1 ]; then
-    package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" >/dev/null
+    package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" "$zero_c_shim" >/dev/null
   fi
-  ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/" "$stage_dir/lib/zed/backends/" "$stage_dir/share/zed/"
+  if [ "$zero_c_shim" -eq 1 ]; then
+    ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/rt/" "$stage_dir/lib/zed/backends/" "$stage_dir/share/zed/"
+  else
+    ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/" "$stage_dir/lib/zed/backends/" "$stage_dir/share/zed/"
+  fi
 }
 
 # Q1 curated release smoke suite selection (single source of truth shared by
@@ -2289,8 +2778,9 @@ cmd_test_manifest() {
 
 cmd_test_suite() {
   local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
-  local suite_target="" suite_cc="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1 full_suites=0
+  local suite_target="" suite_cc="" suite_ld="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1 full_suites=0
   local suite_name="all" suite_shard="" suite_expected_fail_manifest=""
+  local zero_c_shim=0 suite_pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" suite_pure_start_obj="${ZED_START_OBJ:-}"
   while [ $# -gt 0 ]; do
     case "$1" in
       --bin-dir) bin_dir="$2"; shift 2 ;;
@@ -2299,6 +2789,10 @@ cmd_test_suite() {
       --ext) ext="$2"; shift 2 ;;
       --tag|--expected-version) expected_tag="$2"; shift 2 ;;
       --cc) suite_cc="$2"; shift 2 ;;
+      --ld) suite_ld="$2"; shift 2 ;;
+      --zero-c-shim) zero_c_shim=1; shift 1 ;;
+      --pure-rt-archive) suite_pure_rt_archive="$2"; shift 2 ;;
+      --pure-start-obj) suite_pure_start_obj="$2"; shift 2 ;;
       --timeout) suite_timeout="$2"; shift 2 ;;
       --jobs) suite_jobs="$2"; shift 2 ;;
       --skip-rtg) run_rtg=0; shift 1 ;;
@@ -2311,6 +2805,9 @@ cmd_test_suite() {
     esac
   done
   [ -n "$bin_dir" ] || die "--bin-dir is required"
+  if [ "$zero_c_shim" -eq 1 ] && [ -n "$suite_cc" ]; then
+    die "--zero-c-shim forbids --cc '${suite_cc}' on test-suite (use --ld ld.lld or --ld ld)"
+  fi
   case "$bin_dir" in
     /*) ;;
     *)
@@ -2480,20 +2977,39 @@ cmd_test_suite() {
   done
   [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
 
+  if [ "$zero_c_shim" -eq 1 ]; then
+    local sib_rt_dir
+    sib_rt_dir="$(dirname "$bin_dir")/lib/zed/rt"
+    if [ -z "$suite_pure_rt_archive" ] && [ -s "${sib_rt_dir}/libzed_rt_pure.a" ]; then
+      suite_pure_rt_archive="${sib_rt_dir}/libzed_rt_pure.a"
+    fi
+    if [ -z "$suite_pure_start_obj" ] && [ -s "${sib_rt_dir}/zed_start.o" ]; then
+      suite_pure_start_obj="${sib_rt_dir}/zed_start.o"
+    fi
+  fi
+
   if [ "$full_suites" -eq 1 ]; then
     echo "==> Executing FULL discovered repository test suites via scripts/check_all_test_suites.sh --run-tests --suite ${suite_name} (Q1/T24)..."
-    local suite_cc_bin
-    suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
     local -a full_args=(
       --run-tests
       --suite "$suite_name"
       --manifest
       --compiler "$bin"
       --target "$suite_target"
-      --cc "$suite_cc_bin"
       --timeout "$suite_timeout"
       --jobs "$suite_jobs"
     )
+    if [ "$zero_c_shim" -eq 1 ]; then
+      local suite_ld_bin
+      suite_ld_bin="$(pick_zero_c_shim_linker "$suite_ld")"
+      full_args+=(--zero-c-shim --ld "$suite_ld_bin")
+      [ -n "$suite_pure_rt_archive" ] && full_args+=(--pure-rt-archive "$suite_pure_rt_archive")
+      [ -n "$suite_pure_start_obj" ] && full_args+=(--pure-start-obj "$suite_pure_start_obj")
+    else
+      local suite_cc_bin
+      suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
+      full_args+=(--cc "$suite_cc_bin")
+    fi
     if [ -n "$suite_shard" ]; then
       full_args+=(--shard "$suite_shard")
     fi
@@ -2509,16 +3025,24 @@ cmd_test_suite() {
     bash "$REPO_ROOT/scripts/check_all_test_suites.sh" "${full_args[@]}"
   elif [ "$run_rtg" -eq 1 ]; then
     echo "==> Executing discovered RTG & stdlib regression suites via scripts/check_all_test_suites.sh --run-rtg (B11)..."
-    local suite_cc_bin
-    suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
     local -a rtg_args=(
       --run-rtg
       --compiler "$bin"
       --target "$suite_target"
-      --cc "$suite_cc_bin"
       --timeout "$suite_timeout"
       --jobs "$suite_jobs"
     )
+    if [ "$zero_c_shim" -eq 1 ]; then
+      local suite_ld_bin
+      suite_ld_bin="$(pick_zero_c_shim_linker "$suite_ld")"
+      rtg_args+=(--zero-c-shim --ld "$suite_ld_bin")
+      [ -n "$suite_pure_rt_archive" ] && rtg_args+=(--pure-rt-archive "$suite_pure_rt_archive")
+      [ -n "$suite_pure_start_obj" ] && rtg_args+=(--pure-start-obj "$suite_pure_start_obj")
+    else
+      local suite_cc_bin
+      suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
+      rtg_args+=(--cc "$suite_cc_bin")
+    fi
     if [ -n "$suite_shard" ]; then
       rtg_args+=(--shard "$suite_shard")
     fi
@@ -2753,14 +3277,37 @@ cmd_stage_wasi_bundle() {
   fi
 }
 
+cmd_stage_pure_rt() {
+  local stage_dir="" compiler_bin="" v21_compiler="" target_id=""
+  local pure_rt_archive="" pure_start_obj=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --stage-dir|--out-dir) stage_dir="$2"; shift 2 ;;
+      --compiler) compiler_bin="$2"; shift 2 ;;
+      --v21-compiler) v21_compiler="$2"; shift 2 ;;
+      --target) target_id="$2"; shift 2 ;;
+      --pure-rt-archive) pure_rt_archive="$2"; shift 2 ;;
+      --pure-start-obj) pure_start_obj="$2"; shift 2 ;;
+      *) die "unknown stage-pure-rt argument: $1" ;;
+    esac
+  done
+  [ -n "$stage_dir" ] || die "--stage-dir is required for stage-pure-rt"
+  [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  if is_macos_target "$target_id" || is_windows_target "$target_id" || is_wasi_target "$target_id"; then
+    die "stage-pure-rt ELF64 static archive staging is currently supported on Linux ELF targets (got: ${target_id})"
+  fi
+  stage_pure_rt_bundle "$stage_dir" "$compiler_bin" "$v21_compiler" "$pure_rt_archive" "$pure_start_obj"
+}
+
 cmd_package_archive() {
-  local target_id="" tag_name="" stage_dir="" out_dir="$REPO_ROOT/dist/out"
+  local target_id="" tag_name="" stage_dir="" out_dir="$REPO_ROOT/dist/out" zero_c_shim=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
       --tag) tag_name="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
+      --zero-c-shim) zero_c_shim=1; shift 1 ;;
       *) die "unknown package-archive argument: $1" ;;
     esac
   done
@@ -2770,7 +3317,7 @@ cmd_package_archive() {
   if [ -z "$stage_dir" ]; then
     stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-${target_id}"
   fi
-  package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir"
+  package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" "$zero_c_shim"
 }
 
 cmd_resolve_tag() {
@@ -2964,7 +3511,7 @@ cmd_sync_version() {
 }
 
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | build-native | build-stage1 | stage-backends | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | stage-pure-rt | build-native | build-stage1 | stage-backends | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
@@ -2973,6 +3520,7 @@ case "$SUBCMD" in
   sync-version) cmd_sync_version "$@" ;;
   sync-commit) cmd_sync_commit "$@" ;;
   bootstrap) cmd_bootstrap "$@" ;;
+  stage-pure-rt) cmd_stage_pure_rt "$@" ;;
   build-native) cmd_build_native "$@" ;;
   build-stage1) cmd_build_stage1 "$@" ;;
   stage-backends) cmd_stage_backends "$@" ;;
