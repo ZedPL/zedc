@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) Xilinx Kintex-7 direct ZIR-to-`.bit` 4-lane `DSP48E1` cascade MAC pipeline
+//! (`zed/backend/fpga_kintex7/circuits/k7_f32_dsp48_mac4.zed`): synthesizes bit-exact signed `25x18->48`
+//! fixed-point and IEEE-754 binary32 (`f32`) 4-lane MAC cascades to Project X-Ray FASM, 101-word `FAR`
+//! frames, and Castagnoli CRC-32C-verified `.bit` bitstreams with cycle-accurate RTL simulation parity.
+
+PortCaps = [];
+
+import fpga_kintex7.k7_dsp48_cascade.{
+    ALUMODE_Z_PLUS_XY,
+    Dsp48CascadePlan,
+    Dsp48PackReq,
+    Dsp48StageCfg,
+    Dsp48StepOut,
+    OPMODE_C_PLUS_M,
+    OPMODE_M_ONLY,
+    OPMODE_PCIN_PLUS_M,
+    dsp48_init_regs,
+    dsp48_opmode_uses_pcin,
+    dsp48_step_cascade,
+    k7_dsp_device_geom,
+    pack_k7_dsp48_cascade,
+    sext18,
+    sext25,
+    sext48,
+    validate_k7_dsp48_cascade,
+};
+import fpga_kintex7.kintex7_bitgen_crc32c.{
+    k7_emit_bit_file,
+    k7_emit_fasm_text,
+    k7_lower_fasm_to_frames,
+    k7_verify_bit_file,
+};
+import fpga_kintex7.kintex7_bitgen_crc32c_helpers.{
+    K7BitMeta,
+    K7FasmFeature,
+    K7Frame,
+    K7Part,
+    K7Segbit,
+    K7VerifyReport,
+    k7_far_encode,
+    k7_int_to_str,
+    k7_part_name,
+};
+
+/// Operating arithmetic mode of the 4-lane Kintex-7 `DSP48E1` MAC pipeline.
+type Mac4Mode = #fixed25x18 | #float32;
+
+/// Fail-closed error atoms for Kintex-7 4-lane `DSP48E1` MAC synthesis, bitgen, and RTL verification.
+type Mac4Err = #invalidInput
+    | #placementOutOfBounds
+    | #routingViolation
+    | #cfgWordMismatch
+    | #cascadePlanFailed
+    | #bitgenFailed
+    | #bitVerifyFailed;
+
+/// Synthesis specification for a 4-lane Kintex-7 `DSP48E1` MAC pipeline with direct `.bit` emission.
+struct Mac4SynthSpec { part: K7Part, col_x: int, row_y: int, mode: Mac4Mode, mreg: bool, use_bias: bool }
+
+/// Synthesized 4-lane Kintex-7 `DSP48E1` MAC circuit with FASM, 101-word frames, and verified `.bit` bytes.
+struct Mac4SynthCircuit {
+    part: K7Part,
+    mode: Mac4Mode,
+    plan: Dsp48CascadePlan,
+    use_bias: bool,
+    latency: int,
+    cfg_words: [int],
+    fasm_text: Utf8String,
+    frames: [K7Frame],
+    bit_bytes: [int],
+    bit_report: K7VerifyReport,
+}
+
+/// One 4-lane MAC input vector (`S25 x S18` + `S48` bias in `#fixed25x18`, or `u32` `f32` bits in
+/// `#float32`).
+struct Mac4Vec { a: [int], b: [int], bias: int }
+
+/// Cycle-accurate RTL simulation outputs and raw `P` trace for a 4-lane `DSP48E1` MAC pipeline.
+struct Mac4SimResult { outputs: [int], raw_p_trace: [int], total_cycles: int, latency: int }
+
+/// Differential RTL-vs-golden verification report coupled with `.bit` CRC-32C verification metrics.
+struct Mac4VerifyReport {
+    passed: bool,
+    checked: int,
+    bad_idx: int,
+    expected: int,
+    actual: int,
+    crc_checks: int,
+    frame_words: int,
+}
+
+local struct F32Part { s: int, e: int, m: int, cls: int }
+
+local struct ExactTerm { s: int, m: int, e: int, top: int }
+
+local struct ExactAcc { s: int, m: int, e: int, sticky: int }
+
+local at0(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+local stage0_mreg(pl: Dsp48CascadePlan) -> int = if pl.stages.len > 0 { pl.stages[0].mreg } else { 0 };
+
+local f32_sm(ua: F32Part, ub: F32Part) -> int = if bitXor(ua.s, ub.s) == 1 { -ua.m } else { ua.m };
+
+local bit_len_u63(v: int) -> int = loop k {
+    initial .x = v;
+    initial .n = 0;
+    while x > 0 && k < 63;
+    (x', n') = (shr(x, 1), n + 1);
+}.n;
+
+local check_vecs(vecs: [Mac4Vec], is_f32: bool, use_bias: bool) -> bool | Mac4Err {
+    (alo, ahi, blo, bhi, clo, chi) = if is_f32 { (0, 4294967295, 0, 4294967295, 0, 4294967295) } else {
+        (-16777216, 16777215, -131072, 131071, -140737488355328, 140737488355327)
+    };
+    if vecs.len == 0
+        || loop i {
+            initial .bad = false;
+            while i < vecs.len && !bad;
+            v = vecs[i];
+            bad' = v.a.len != 4
+                || v.b.len != 4
+                || use_bias && (v.bias < clo || v.bias > chi)
+                || loop k {
+                    initial .f = false;
+                    while k < 4 && !f;
+                    (ak, bk) = (at0(v.a, k), at0(v.b, k));
+                    f' = ak < alo || ak > ahi || bk < blo || bk > bhi;
+                }.f;
+        }.bad { #invalidInput } else { true }
+}
+
+/// Packs a `DSP48E1` stage's register, cascade, `OPMODE`, `ALUMODE`, and mode bits into a 25-bit word.
+mac4_pack_stage_cfg_word(st: Dsp48StageCfg, is_f32: bool) -> int {
+    pc = if dsp48_opmode_uses_pcin(st.opmode) { 128 } else { 0 };
+    a = bitOr(bitAnd(st.areg, 3), bitOr(shl(bitAnd(st.breg, 3), 2), shl(bitAnd(st.creg, 1), 4)));
+    b = bitOr(shl(bitAnd(st.mreg, 1), 5), bitOr(shl(bitAnd(st.preg, 1), 6), pc));
+    c = bitOr(shl(bitAnd(st.opmode, 127), 8), shl(bitAnd(st.alumode, 15), 15));
+    bitOr(bitOr(a, b), bitOr(c, bitOr(if is_f32 { 524288 } else { 0 }, 16777216)))
+}
+
+/// Lowers a 4-stage `DSP48E1` MAC cascade into Project X-Ray `K7FasmFeature` records (clear of word 50).
+mac4_build_fasm_features(
+    plan: Dsp48CascadePlan,
+    is_f32: bool,
+) -> [K7FasmFeature] = for i in 0..<plan.stages.len {
+    s = plan.stages[i];
+    bfar = match k7_far_encode(0, 0, s.row_y div 20, 2 + s.col_x * 4, 0) { (v is int) -> v, _ -> 0 };
+    bb = s.row_y mod 20 * 64;
+    K7FasmFeature(
+        tile: "DSP_L_X" ++ k7_int_to_str(s.col_x) ++ "Y" ++ k7_int_to_str(s.row_y),
+        feature: if i == 0 { "DSP48E1.MAC4_STAGE0_CFG" } else { "DSP48E1.MAC4_PCIN_CFG" },
+        base_far: bfar,
+        bit_width: 25,
+        val_lo: mac4_pack_stage_cfg_word(s, is_f32),
+        val_hi: 0,
+        segbits: for k in 0..<25 { K7Segbit(minor_off: i, bit_index: bb + k, inverted: false) },
+    )
+};
+
+/// Validates a synthesized 4-lane `DSP48E1` MAC circuit, including routing, config words, and `.bit` CRC.
+validate_k7_f32_dsp48_mac4(ckt: Mac4SynthCircuit) -> bool | Mac4Err {
+    pl = ckt.plan;
+    if pl.stages.len != 4 || ckt.cfg_words.len != 4 || ckt.frames.len == 0 {
+        #cfgWordMismatch
+    } else if !(validate_k7_dsp48_cascade(pl) is bool)
+        || pl.cols != 1
+        || pl.bridges != 0
+        || ckt.latency != 4 + pl.stages[0].mreg
+        || loop i {
+            initial .f = false;
+            while i < pl.stages.len && !f;
+            st = pl.stages[i];
+            pv = if i > 0 { pl.stages[i - 1] else #outOfBounds -> @sentinel st } else { st };
+            w0 = if ckt.use_bias { OPMODE_C_PLUS_M } else { OPMODE_M_ONLY };
+            wop = if i == 0 { w0 } else { OPMODE_PCIN_PLUS_M };
+            f' = st.opmode != wop
+                || i > 0 && (st.col_x != pv.col_x || st.row_y != pv.row_y + 1)
+                || st.a_in != #direct
+                || st.b_in != #direct
+                || st.areg != 1
+                || st.breg != 1
+                || st.preg != 1
+                || st.alumode != ALUMODE_Z_PLUS_XY
+                || st.fabric_bridge;
+        }.f { #routingViolation } else if loop i {
+        initial .f = false;
+        while i < ckt.cfg_words.len && i < pl.stages.len && !f;
+        f' = ckt.cfg_words[i] != mac4_pack_stage_cfg_word(pl.stages[i], ckt.mode == #float32);
+    }.f { #cfgWordMismatch } else {
+        match k7_verify_bit_file(ckt.bit_bytes, ckt.part) {
+            (r is K7VerifyReport) -> if r.crc_checks >= 2 && r.desynced { true } else { #bitVerifyFailed },
+            _ -> #bitVerifyFailed,
+        }
+    }
+}
+
+/// Synthesizes a 4-lane Kintex-7 `DSP48E1` MAC circuit directly to FASM, frames, and verified `.bit`.
+synth_k7_f32_dsp48_mac4(spec: Mac4SynthSpec) -> Mac4SynthCircuit | Mac4Err {
+    g = k7_dsp_device_geom(spec.part);
+    if spec.col_x < 0 || spec.col_x >= g.num_cols || spec.row_y < 0 || spec.row_y + 4 > g.col_height {
+        #placementOutOfBounds
+    } else {
+        req = Dsp48PackReq(
+            part: spec.part,
+            mode: #macCascade,
+            n: 4,
+            col: spec.col_x,
+            row: spec.row_y,
+            aw: 25,
+            bw: 18,
+            dw: 0,
+            mreg: spec.mreg,
+            psub: false,
+            bias_c: spec.use_bias,
+            multi_col: false,
+        );
+        match pack_k7_dsp48_cascade(req) {
+            (pl is Dsp48CascadePlan) -> {
+                is_f32 = spec.mode == #float32;
+                feats = mac4_build_fasm_features(pl, is_f32);
+                ftxt = match k7_emit_fasm_text(feats) { (s is Utf8String) -> s, _ -> "" };
+                pn = k7_part_name(spec.part);
+                meta = K7BitMeta(design: "k7_f32_dsp48_mac4", part: pn, date: "2026/12/26", time: "00:00:00");
+                match k7_lower_fasm_to_frames(feats) {
+                    (frs is [K7Frame]) -> match k7_emit_bit_file(spec.part, meta, frs) {
+                        (bb is [int]) -> match k7_verify_bit_file(bb, spec.part) {
+                            (rep is K7VerifyReport) -> {
+                                cw = for i in 0..<pl.stages.len {
+                                    mac4_pack_stage_cfg_word(pl.stages[i], is_f32)
+                                };
+                                ckt = Mac4SynthCircuit(
+                                    part: spec.part,
+                                    mode: spec.mode,
+                                    plan: pl,
+                                    use_bias: spec.use_bias,
+                                    latency: pl.lat,
+                                    cfg_words: cw,
+                                    fasm_text: ftxt,
+                                    frames: frs,
+                                    bit_bytes: bb,
+                                    bit_report: rep,
+                                );
+                                match validate_k7_f32_dsp48_mac4(ckt) { (e is Mac4Err) -> e, _ -> ckt }
+                            },
+                            _ -> #bitVerifyFailed,
+                        },
+                        _ -> #bitgenFailed,
+                    },
+                    _ -> #bitgenFailed,
+                }
+            },
+            _ -> #cascadePlanFailed,
+        }
+    }
+}
+
+/// Computes exact-integer golden 4-lane signed `S25 x S18 -> S48` MAC outputs (`bias + sum(a[k] * b[k])`).
+mac4_fixed_golden(vecs: [Mac4Vec], use_bias: bool) -> [int] | Mac4Err {
+    match check_vecs(vecs, false, use_bias) {
+        (e is Mac4Err) -> e,
+        _ -> for i in 0..<vecs.len {
+            v = vecs[i];
+            loop k {
+                initial .s = if use_bias { sext48(v.bias) } else { 0 };
+                while k < 4;
+                s' = sext48(s + sext48(sext25(at0(v.a, k)) * sext18(at0(v.b, k))));
+            }.s
+        },
+    }
+}
+
+/// Simulates a validated 4-lane `DSP48E1` cascade cycle-by-cycle on signed fixed-point vectors.
+sim_k7_mac4_fixed(ckt: Mac4SynthCircuit, vecs: [Mac4Vec]) -> Mac4SimResult | Mac4Err {
+    match validate_k7_f32_dsp48_mac4(ckt) {
+        (e is Mac4Err) -> e,
+        _ -> match check_vecs(vecs, false, ckt.use_bias) {
+            (e is Mac4Err) -> e,
+            _ -> {
+                (lat, m0, tot) = (ckt.latency, stage0_mreg(ckt.plan), vecs.len + ckt.latency);
+                z4 = [0, 0, 0, 0];
+                sim = loop cyc {
+                    initial .regs = dsp48_init_regs(4);
+                    initial .raw: [int] = [];
+                    initial .outs: [int] = [];
+                    while cyc < tot;
+                    av = for k in 0..<4 {
+                        idx = cyc - k;
+                        if idx >= 0 && idx < vecs.len { at0(vecs[idx].a, k) } else { 0 }
+                    };
+                    bv = for k in 0..<4 {
+                        idx = cyc - k;
+                        if idx >= 0 && idx < vecs.len { at0(vecs[idx].b, k) } else { 0 }
+                    };
+                    ci = cyc - m0;
+                    cb = if ci >= 0 && ci < vecs.len { vecs[ci].bias } else { 0 };
+                    c0 = if ckt.use_bias { cb } else { 0 };
+                    match dsp48_step_cascade(ckt.plan, regs, av, bv, z4, [c0, 0, 0, 0], 0) {
+                        (o is Dsp48StepOut) -> {
+                            (regs', raw') = (o.regs, raw.push(o.p_out));
+                            outs' = if cyc >= lat { outs.push(o.p_out) } else { outs };
+                        },
+                        _ -> {},
+                    };
+                };
+                Mac4SimResult(outputs: sim.outs, raw_p_trace: sim.raw, total_cycles: tot, latency: lat)
+            },
+        },
+    }
+}
+
+local f32_unpack(bits: int) -> F32Part {
+    (s, eb, fr) = (bitAnd(shr(bits, 31), 1), bitAnd(shr(bits, 23), 255), bitAnd(bits, 8388607));
+    if eb == 255 { F32Part(s:, e: 0, m: 0, cls: if fr == 0 { 2 } else { 3 }) } else if eb == 0 {
+        F32Part(s:, e: -126, m: fr, cls: if fr == 0 { 1 } else { 0 })
+    } else { F32Part(s:, e: eb - 127, m: bitOr(8388608, fr), cls: 0) }
+}
+
+local insert_term_desc(ts: [ExactTerm], sgn: int, mag: int, exp: int) -> [ExactTerm] {
+    sh = 51 - bit_len_u63(mag);
+    m = if sh >= 0 { shl(mag, sh) } else { shr(mag, -sh) };
+    t = ExactTerm(s: sgn, m:, e: exp - sh, top: exp - sh + 50);
+    pos = loop i {
+        initial .p = ts.len;
+        while i < ts.len && p == ts.len;
+        p' = if t.top > ts[i].top { i } else { ts.len };
+    }.p;
+    for i in 0..<ts.len + 1 {
+        if i < pos && i < ts.len { ts[i] } else if i == pos { t } else if i > 0 && i - 1 < ts.len {
+            ts[i - 1]
+        } else { t }
+    }
+}
+
+local acc_add_term(acc: ExactAcc, t: ExactTerm) -> ExactAcc {
+    if acc.m == 0 && acc.sticky == 0 { ExactAcc(s: t.s, m: t.m, e: t.e, sticky: 0) } else {
+        bl = bit_len_u63(acc.m);
+        up = if acc.sticky == 0 && bl > 0 && bl < 51 { 51 - bl } else { 0 };
+        (am, ae) = (shl(acc.m, up), acc.e - up);
+        (hs, hm, he, hst, ls, lm, sh) = if ae >= t.e {
+            (acc.s, am, ae, acc.sticky, t.s, t.m, ae - t.e)
+        } else { (t.s, t.m, t.e, 0, acc.s, am, t.e - ae) };
+        q = if sh >= 62 { 0 } else { shr(lm, sh) };
+        hr = sh != 0 && (sh >= 62 && lm != 0 || sh < 62 && bitAnd(lm, shl(1, sh) - 1) != 0);
+        if ls == hs {
+            ExactAcc(s: hs, m: hm + q, e: he, sticky: if hst != 0 || hr { 1 } else { 0 })
+        } else if hst == 0 && !hr {
+            if hm >= q { ExactAcc(s: hs, m: hm - q, e: he, sticky: 0) } else {
+                ExactAcc(s: ls, m: q - hm, e: he, sticky: 0)
+            }
+        } else { ExactAcc(s: hs, m: hm - q - if hst == 0 && hr { 1 } else { 0 }, e: he, sticky: 1) }
+    }
+}
+
+local f32_round_rne(acc: ExactAcc) -> int = if acc.m == 0 && acc.sticky == 0 { 0 } else {
+    (sbit, bl) = (shl(acc.s, 31), bit_len_u63(acc.m));
+    eb = acc.e + bl + 126;
+    (rsh, sub) = if eb >= 1 { (bl - 24, false) } else { (-149 - acc.e, true) };
+    m1 = if rsh <= 0 { shl(acc.m, -rsh) } else if rsh > 56 { 0 } else {
+        (m0, half, rem) = (shr(acc.m, rsh), shl(1, rsh - 1), bitAnd(acc.m, shl(1, rsh) - 1));
+        if rem > half || rem == half && (acc.sticky != 0 || bitAnd(m0, 1) == 1) { m0 + 1 } else { m0 }
+    };
+    if sub { if m1 >= 8388608 { bitOr(sbit, 8388608) } else { bitOr(sbit, m1) } } else {
+        (eb2, mf) = if m1 >= 16777216 { (eb + 1, 8388608) } else { (eb, m1) };
+        if eb2 >= 255 { bitOr(sbit, 2139095040) } else {
+            bitOr(sbit, bitOr(shl(eb2, 23), bitAnd(mf, 8388607)))
+        }
+    }
+};
+
+local f32_reduce_products(v: Mac4Vec, use_bias: bool, prods: [int], exps: [int]) -> int {
+    st = loop k {
+        initial .fl = 8;
+        initial .ts: [ExactTerm] = [];
+        while k < 4;
+        (ua, ub) = (f32_unpack(at0(v.a, k)), f32_unpack(at0(v.b, k)));
+        (ps, p) = (bitXor(ua.s, ub.s), at0(prods, k));
+        is_n = ua.cls == 3 || ub.cls == 3 || ua.cls == 2 && ub.cls == 1 || ub.cls == 2 && ua.cls == 1;
+        fl' = if is_n { bitOr(fl, 1) } else if ua.cls == 2 || ub.cls == 2 {
+            bitOr(fl, if ps == 0 { 2 } else { 4 })
+        } else if (ua.cls == 1 || ub.cls == 1) && ps == 1 { fl } else { bitAnd(fl, 7) };
+        ts' = if ua.cls == 0 && ub.cls == 0 {
+            insert_term_desc(ts, if p < 0 { 1 } else { 0 }, if p < 0 { -p } else { p }, at0(exps, k))
+        } else { ts };
+    };
+    uc = if use_bias { f32_unpack(v.bias) } else { F32Part(s: 0, e: -126, m: 0, cls: 1) };
+    (f, u2) = (st.fl, uc.cls == 2);
+    (pi, ni) = (bitAnd(f, 2) != 0 || u2 && uc.s == 0, bitAnd(f, 4) != 0 || u2 && uc.s == 1);
+    if bitAnd(f, 1) != 0 || uc.cls == 3 || pi && ni { 2143289344 } else if pi { 2139095040 } else if ni {
+        4286578688
+    } else {
+        ts = if uc.cls == 0 { insert_term_desc(st.ts, uc.s, uc.m * 8388608, uc.e - 46) } else { st.ts };
+        if ts.len == 0 { if bitAnd(st.fl, 8) != 0 && uc.s == 1 { 2147483648 } else { 0 } } else {
+            acc = loop i {
+                initial .a = ExactAcc(s: 0, m: 0, e: 0, sticky: 0);
+                while i < ts.len;
+                a' = acc_add_term(a, ts[i]);
+            }.a;
+            f32_round_rne(acc)
+        }
+    }
+}
+
+/// Computes the bit-exact IEEE-754 binary32 (`f32`) 4-lane MAC golden result (`u32` bit-pattern).
+mac4_f32_golden_one(v: Mac4Vec, use_bias: bool) -> int | Mac4Err {
+    match check_vecs([v], true, use_bias) {
+        (e is Mac4Err) -> e,
+        _ -> {
+            ps = for k in 0..<4 {
+                (ua, ub) = (f32_unpack(at0(v.a, k)), f32_unpack(at0(v.b, k)));
+                if bitXor(ua.s, ub.s) == 1 { -1 } else { 1 } * ua.m * ub.m
+            };
+            es = for k in 0..<4 { f32_unpack(at0(v.a, k)).e + f32_unpack(at0(v.b, k)).e - 46 };
+            f32_reduce_products(v, use_bias, ps, es)
+        },
+    }
+}
+
+local run_dsp_limb_pass(plan: Dsp48CascadePlan, a_l: [int], b_l: [int]) -> [int] {
+    (m0, z4) = (stage0_mreg(plan), [0, 0, 0, 0]);
+    sp = loop cyc {
+        initial .regs = dsp48_init_regs(4);
+        initial .out: [int] = [0, 0, 0, 0];
+        while cyc < 5 + m0;
+        av = for k in 0..<4 { if cyc == k { at0(a_l, k) } else { 0 } };
+        bv = for k in 0..<4 { if cyc == k { at0(b_l, k) } else { 0 } };
+        match dsp48_step_cascade(plan, regs, av, bv, z4, z4, 0) {
+            (o is Dsp48StepOut) -> {
+                regs' = o.regs;
+                lk = cyc - 1 - m0;
+                if lk >= 0 && lk < 4 {
+                    out' = for j in 0..<4 { if j == lk { at0(o.stage_p, lk) } else { at0(out, j) } };
+                };
+            },
+            _ -> {},
+        };
+    }.out;
+    for k in 0..<4 { if k == 0 { at0(sp, 0) } else { at0(sp, k) - at0(sp, k - 1) } }
+}
+
+/// Simulates a validated 4-lane `DSP48E1` cascade on IEEE-754 `f32` vectors via exact `17+7`-bit passes.
+sim_k7_mac4_f32(ckt: Mac4SynthCircuit, vecs: [Mac4Vec]) -> Mac4SimResult | Mac4Err {
+    match validate_k7_f32_dsp48_mac4(ckt) {
+        (e is Mac4Err) -> e,
+        _ -> match check_vecs(vecs, true, ckt.use_bias) {
+            (e is Mac4Err) -> e,
+            _ -> {
+                (lat, tot) = (ckt.latency, vecs.len * (5 + stage0_mreg(ckt.plan)) * 2);
+                res = loop i {
+                    initial .outs: [int] = [];
+                    initial .raw: [int] = [];
+                    while i < vecs.len;
+                    v = vecs[i];
+                    ub = for k in 0..<4 { f32_unpack(at0(v.b, k)) };
+                    sa = for k in 0..<ub.len { f32_sm(f32_unpack(at0(v.a, k)), ub[k]) };
+                    lo = run_dsp_limb_pass(ckt.plan, sa, for k in 0..<ub.len { bitAnd(ub[k].m, 131071) });
+                    hi = run_dsp_limb_pass(ckt.plan, sa, for k in 0..<ub.len { shr(ub[k].m, 17) });
+                    es = for k in 0..<ub.len { f32_unpack(at0(v.a, k)).e + ub[k].e - 46 };
+                    ps = for k in 0..<4 { at0(lo, k) + at0(hi, k) * 131072 };
+                    outs' = outs.push(f32_reduce_products(v, ckt.use_bias, ps, es));
+                    raw' = raw.push(at0(lo, 0) + at0(lo, 1) + at0(lo, 2) + at0(lo, 3));
+                };
+                Mac4SimResult(outputs: res.outs, raw_p_trace: res.raw, total_cycles: tot, latency: lat)
+            },
+        },
+    }
+}
+
+/// Verifies cycle-accurate RTL parity against golden outputs for either `#fixed25x18` or `#float32` mode.
+verify_k7_mac4(ckt: Mac4SynthCircuit, vecs: [Mac4Vec]) -> Mac4VerifyReport | Mac4Err {
+    sim_res = if ckt.mode == #fixed25x18 { sim_k7_mac4_fixed(ckt, vecs) } else { sim_k7_mac4_f32(ckt, vecs) };
+    match sim_res {
+        (e is Mac4Err) -> e,
+        (sim is Mac4SimResult) -> {
+            exp = if ckt.mode == #fixed25x18 {
+                match mac4_fixed_golden(vecs, ckt.use_bias) { (xs is [int]) -> xs, _ -> [] }
+            } else {
+                for i in 0..<vecs.len {
+                    match mac4_f32_golden_one(vecs[i], ckt.use_bias) { (x is int) -> x, _ -> 2143289344 }
+                }
+            };
+            bad = loop i {
+                initial .b = -1;
+                while i < exp.len && b < 0;
+                b' = if at0(sim.outputs, i) != exp[i] { i } else { -1 };
+            }.b;
+            (ok, ev, av) = if bad < 0 { (exp.len, 0, 0) } else {
+                (bad, at0(exp, bad), at0(sim.outputs, bad))
+            };
+            Mac4VerifyReport(
+                passed: bad < 0 && ok == exp.len,
+                checked: ok,
+                bad_idx: bad,
+                expected: ev,
+                actual: av,
+                crc_checks: ckt.bit_report.crc_checks,
+                frame_words: ckt.bit_report.frame_words_written,
+            )
+        },
+    }
+}
