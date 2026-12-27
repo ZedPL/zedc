@@ -42,6 +42,7 @@
 #if !defined(__wasm__)
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -22382,6 +22383,262 @@ int64_t s1_os_path_exists(int64_t path_ptr) {
     int rc = s1_os_stat_path(cpath);
     if (cpath != stk) free(cpath);
     return rc == 0 ? 1 : 0;
+#endif
+}
+
+int64_t s1_getcwd(void) {
+#if defined(__wasm__)
+    return (int64_t)(uintptr_t)g_empty_str_ptr;
+#elif defined(_WIN32)
+    wchar_t wbuf[4096];
+    if (_wgetcwd(wbuf, 4096) == NULL) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    char stk[4096];
+    char *out = ((size_t)need <= sizeof(stk)) ? stk : (char *)malloc((size_t)need);
+    if (out == NULL) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    int got = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, need, NULL, NULL);
+    int64_t res = (got > 1)
+        ? s1_zabi_str_from_raw((const uint8_t *)out, (int64_t)(got - 1))
+        : (int64_t)(uintptr_t)g_empty_str_ptr;
+    if (out != stk) free(out);
+    return res;
+#else
+    char buf[4096];
+    if (getcwd(buf, sizeof(buf)) == NULL) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    size_t n = strlen(buf);
+    if (n == 0u || n > (size_t)INT64_MAX) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    return s1_zabi_str_from_raw((const uint8_t *)buf, (int64_t)n);
+#endif
+}
+
+int64_t s1_unlink(int64_t path_ptr) {
+#if defined(__wasm__)
+    (void)path_ptr;
+    g_s1_last_io_errno = ENOSYS;
+    return -1;
+#else
+    if (path_ptr == 0) { g_s1_last_io_errno = ENOENT; return -1; }
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        return -1;
+    }
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) { g_s1_last_io_errno = ENOMEM; return -1; }
+#if defined(_WIN32)
+    wchar_t wstk[512];
+    wchar_t *wp = s1_win32_utf8_to_wide(cpath, wstk, 512u);
+    int rc = (wp != NULL) ? _wunlink(wp) : -1;
+    int err = (rc == 0) ? 0 : (wp == NULL ? EINVAL : (errno != 0 ? errno : EIO));
+    if (wp != NULL && wp != wstk) free(wp);
+#else
+    int rc = unlink(cpath);
+    int err = (rc == 0) ? 0 : (errno != 0 ? errno : EIO);
+#endif
+    if (cpath != stk) free(cpath);
+    g_s1_last_io_errno = err;
+    return rc == 0 ? 0 : -1;
+#endif
+}
+
+int64_t s1_rename(int64_t old_ptr, int64_t new_ptr) {
+#if defined(__wasm__)
+    (void)old_ptr;
+    (void)new_ptr;
+    g_s1_last_io_errno = ENOSYS;
+    return -1;
+#else
+    if (old_ptr == 0 || new_ptr == 0) { g_s1_last_io_errno = ENOENT; return -1; }
+    const S1Str *op = s1_as_str(old_ptr);
+    const S1Str *np = s1_as_str(new_ptr);
+    if (op->len <= 0 || np->len <= 0 ||
+        memchr(op->bytes, 0, (size_t)op->len) != NULL ||
+        memchr(np->bytes, 0, (size_t)np->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        return -1;
+    }
+    char ostk[512], nstk[512];
+    char *oc = s1_cpath_copy(op, ostk, sizeof(ostk));
+    char *nc = oc != NULL ? s1_cpath_copy(np, nstk, sizeof(nstk)) : NULL;
+    if (oc == NULL || nc == NULL) {
+        if (nc != NULL && nc != nstk) free(nc);
+        if (oc != NULL && oc != ostk) free(oc);
+        g_s1_last_io_errno = ENOMEM;
+        return -1;
+    }
+#if defined(_WIN32)
+    wchar_t wostk[512], wnstk[512];
+    wchar_t *wo = s1_win32_utf8_to_wide(oc, wostk, 512u);
+    wchar_t *wn = wo != NULL ? s1_win32_utf8_to_wide(nc, wnstk, 512u) : NULL;
+    int rc = (wo != NULL && wn != NULL && MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING)) ? 0 : -1;
+    int err = (rc == 0) ? 0 : EIO;
+    if (wn != NULL && wn != wnstk) free(wn);
+    if (wo != NULL && wo != wostk) free(wo);
+#else
+    int rc = rename(oc, nc);
+    int err = (rc == 0) ? 0 : (errno != 0 ? errno : EIO);
+#endif
+    if (nc != nstk) free(nc);
+    if (oc != ostk) free(oc);
+    g_s1_last_io_errno = err;
+    return rc == 0 ? 0 : -1;
+#endif
+}
+
+int64_t s1_chmod(int64_t path_ptr, int64_t mode) {
+#if defined(__wasm__)
+    (void)path_ptr;
+    (void)mode;
+    g_s1_last_io_errno = ENOSYS;
+    return -1;
+#elif defined(_WIN32)
+    (void)mode;
+    int ok = s1_os_path_exists(path_ptr) == 1;
+    g_s1_last_io_errno = ok ? 0 : ENOENT;
+    return ok ? 0 : -1;
+#else
+    if (path_ptr == 0) { g_s1_last_io_errno = ENOENT; return -1; }
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        return -1;
+    }
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) { g_s1_last_io_errno = ENOMEM; return -1; }
+    int rc = chmod(cpath, (mode_t)(mode & 07777LL));
+    int err = (rc == 0) ? 0 : (errno != 0 ? errno : EIO);
+    if (cpath != stk) free(cpath);
+    g_s1_last_io_errno = err;
+    return rc == 0 ? 0 : -1;
+#endif
+}
+
+int64_t s1_getpid(void) {
+#if defined(_WIN32)
+    return (int64_t)GetCurrentProcessId();
+#elif defined(__wasm__)
+    return 1;
+#else
+    return (int64_t)getpid();
+#endif
+}
+
+int64_t s1_system(int64_t cmd_ptr) {
+#if defined(__wasm__)
+    (void)cmd_ptr;
+    return -1;
+#else
+    if (cmd_ptr == 0) return -1;
+    const S1Str *c = s1_as_str(cmd_ptr);
+    if (c->len < 0 || (c->len > 0 && memchr(c->bytes, 0, (size_t)c->len) != NULL)) return -1;
+    char stk[1024];
+    char *ccmd = s1_cpath_copy(c, stk, sizeof(stk));
+    if (ccmd == NULL) return -1;
+    int st = system(ccmd);
+    if (ccmd != stk) free(ccmd);
+#if defined(_WIN32)
+    return (int64_t)st;
+#else
+    if (st < 0) return -1;
+    if (WIFEXITED(st)) return (int64_t)WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return -(int64_t)WTERMSIG(st);
+    return -1;
+#endif
+#endif
+}
+
+int64_t s1_stat_size(int64_t path_ptr) {
+#if defined(__wasm__)
+    (void)path_ptr;
+    return -1;
+#else
+    if (path_ptr == 0) return -1;
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) return -1;
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) return -1;
+#if defined(_WIN32)
+    wchar_t wstk[512];
+    wchar_t *wp = s1_win32_utf8_to_wide(cpath, wstk, 512u);
+    struct _stat64 st;
+    int rc = (wp != NULL) ? _wstat64(wp, &st) : -1;
+    if (wp != NULL && wp != wstk) free(wp);
+#else
+    struct stat st;
+    int rc = stat(cpath, &st);
+#endif
+    if (cpath != stk) free(cpath);
+    return rc == 0 ? (int64_t)st.st_size : -1;
+#endif
+}
+
+int64_t s1_fs_read_slice(int64_t path_ptr, int64_t offset, int64_t max_len) {
+#if defined(__wasm__)
+    (void)path_ptr;
+    (void)offset;
+    (void)max_len;
+    g_s1_last_io_errno = ENOSYS;
+    return 0;
+#else
+    if (path_ptr == 0 || offset < 0) { g_s1_last_io_errno = EINVAL; return 0; }
+    const S1Str *p = s1_as_str(path_ptr);
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        return 0;
+    }
+    char stk[512];
+    char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
+    if (cpath == NULL) { g_s1_last_io_errno = ENOMEM; return 0; }
+#if defined(_WIN32)
+    wchar_t wstk[512];
+    wchar_t *wp = s1_win32_utf8_to_wide(cpath, wstk, 512u);
+    FILE *fp = (wp != NULL) ? _wfopen(wp, L"rb") : NULL;
+    int oerr = (fp == NULL) ? (wp == NULL ? EINVAL : (errno != 0 ? errno : EIO)) : 0;
+    if (wp != NULL && wp != wstk) free(wp);
+#else
+    FILE *fp = fopen(cpath, "rb");
+    int oerr = (fp == NULL) ? (errno != 0 ? errno : EIO) : 0;
+#endif
+    if (cpath != stk) free(cpath);
+    if (fp == NULL) { g_s1_last_io_errno = oerr; return 0; }
+    if (max_len <= 0) {
+        (void)fclose(fp);
+        g_s1_last_io_errno = 0;
+        return (int64_t)(uintptr_t)g_empty_str_ptr;
+    }
+    size_t want = max_len > 16777216 ? 16777216u : (size_t)max_len;
+#if defined(_WIN32)
+    int seek_rc = _fseeki64(fp, (__int64)offset, SEEK_SET);
+#else
+    int seek_rc = fseeko(fp, (off_t)offset, SEEK_SET);
+#endif
+    if (seek_rc != 0) {
+        g_s1_last_io_errno = errno != 0 ? errno : EIO;
+        (void)fclose(fp);
+        return 0;
+    }
+    uint8_t bstk[4096];
+    uint8_t *buf = want <= sizeof(bstk) ? bstk : (uint8_t *)malloc(want);
+    if (buf == NULL) { (void)fclose(fp); g_s1_last_io_errno = ENOMEM; return 0; }
+    size_t got = 0u;
+    int rerr = 0;
+    while (got < want) {
+        size_t nr = fread(buf + got, 1u, want - got, fp);
+        if (nr == 0u) {
+            if (ferror(fp)) rerr = errno != 0 ? errno : EIO;
+            break;
+        }
+        got += nr;
+    }
+    (void)fclose(fp);
+    int64_t out = rerr != 0 ? 0 : s1_zabi_bytes_from_raw(buf, (int64_t)got);
+    if (buf != bstk) free(buf);
+    g_s1_last_io_errno = rerr;
+    return out;
 #endif
 }
 
