@@ -118,7 +118,7 @@ Options:
                                    all (default), tests, selfhost, backend, lib, corpus,
                                    extended, apps, bootstrap, examples, prelude, tooling,
                                    selfhost-rtg, backend-rtg, lib-tests, lib-rtg,
-                                   extended-rtg, rtg
+                                   extended-rtg, benchmarks-rtg, rtg
   --shard <K/N>                    Run deterministic contiguous shard K of N (1 <= K <= N)
                                    over canonically sorted discovered files (fails closed if
                                    invalid or if shard selects 0 files)
@@ -372,13 +372,25 @@ PYEXT
           ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*' \
           | LC_ALL=C sort -u
         ;;
+      benchmarks-rtg)
+        if [ -d "benchmarks" ]; then
+          assert_no_singular_rtg_test_files "benchmarks"
+          find benchmarks -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        fi
+        ;;
       rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
         assert_no_singular_rtg_test_files "zed"
-        find zed -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        {
+          find zed -type f -name '*_rtg_tests.zed'
+          if [ -d "benchmarks" ]; then
+            assert_no_singular_rtg_test_files "benchmarks"
+            find benchmarks -type f -name '*_rtg_tests.zed'
+          fi
+        } | LC_ALL=C sort -u
         ;;
       *)
-        die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus, extended, apps, bootstrap, examples, prelude, tooling, verify, selfhost-rtg, backend-rtg, lib-tests, lib-rtg, extended-rtg, rtg)"
+        die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus, extended, apps, bootstrap, examples, prelude, tooling, verify, selfhost-rtg, backend-rtg, lib-tests, lib-rtg, extended-rtg, benchmarks-rtg, rtg)"
         ;;
     esac
   )
@@ -404,10 +416,10 @@ collect_target_files() {
   if [ "$SUITE_FILTER" = "all" ]; then
     if [ "$action" = "run_rtg" ]; then
       suites=(selfhost-rtg backend-rtg lib-tests)
-      optional_suites=(extended-rtg)
+      optional_suites=(extended-rtg benchmarks-rtg)
     else
       suites=(tests selfhost backend lib corpus)
-      optional_suites=(extended)
+      optional_suites=(extended benchmarks-rtg)
     fi
   else
     local -a raw_suites=()
