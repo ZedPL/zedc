@@ -530,6 +530,40 @@ def gate_compile_and_pack_ecs_archive(
         [str(compiler), "emit-obj", str(ecs_dir / "s1_ecs_v091_hw_harness.zed"), str(harness_o)],
         cwd=repo_root,
     )
+    # T255: Verify harness_o contains ZERO compiled copies of ECS archive modules and calls archive directly!
+    hw_defs = run_cmd(["nm", "--defined-only", str(harness_o)]).stdout
+    dup_copies = [
+        ln for ln in hw_defs.splitlines()
+        if any(
+            pfx in ln
+            for pfx in (
+                "s1_ecs_v091_abi__",
+                "s1_ecs_v091_aux__",
+                "s1_ecs_v091_unboxed__",
+                "s1_ecs_v091_gen_dense__",
+            )
+        )
+    ]
+    if dup_copies:
+        raise RuntimeError(f"z17_hw_harness.o still contains duplicate archive module copies: {dup_copies[:5]}")
+    hw_undefs = {
+        parts[-1]
+        for ln in run_cmd(["nm", "-u", str(harness_o)]).stdout.splitlines()
+        if (parts := ln.split())
+    }
+    must_call_from_archive = (
+        "rtk_s1_arr_take_slot",
+        "rtk_s1_arr_put_slot",
+        "rtk_s1_arr_unboxed_push_n",
+        "rtk_s1_arr_f32_set_bits",
+        "s1_f32_to_u32_bits",
+        "s1_f32_from_u32_bits",
+        "s1_ecs_gen_spawn",
+        "s1_ecs_dense_new",
+    )
+    missing_calls = [s for s in must_call_from_archive if s not in hw_undefs]
+    if missing_calls:
+        raise RuntimeError(f"z17_hw_harness.o does not call archive symbols directly: {missing_calls}")
     glue_obj = obj_dir / "s1_ecs_v091_elf_glue.o"
     run_cmd(
         [str(compiler), "emit-obj", str(ecs_dir / "s1_ecs_v091_elf_glue.zed"), str(glue_obj)],

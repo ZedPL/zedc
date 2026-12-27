@@ -98,7 +98,7 @@ local dump_mode(mode: int) -> int {
     _ = loop {
         initial i = 0;
         while i < bs.len;
-        b = bs[i];
+        b = bs[i] else #outOfBounds -> 0;
         _ = put_ch(hex_nib(b div 16));
         _ = put_ch(hex_nib(b mod 16));
         i' = i + 1;
@@ -301,6 +301,110 @@ def run_live_wasmtime(wasmtime_bin: str, paths: dict[str, Path]) -> None:
     )
 
 
+
+HOST_WASM_AUDIT_JS = """
+const fs = require("fs");
+const assert = (cond, msg) => {
+  if (!cond) { console.error("HOST_WASM_AUDIT_FAIL:", msg); process.exit(1); }
+};
+(async () => {
+  const bytes = fs.readFileSync(process.argv[2]);
+  const imports = {
+    wasi_snapshot_preview1: {
+      fd_read: () => 0,
+      fd_write: () => 0,
+      clock_time_get: () => 0,
+      proc_exit: () => {},
+      args_sizes_get: () => 0,
+      args_get: () => 0,
+    },
+  };
+  const { instance } = await WebAssembly.instantiate(bytes, imports);
+  const ex = instance.exports;
+  const u32 = () => new Uint32Array(ex.memory.buffer);
+
+  // 1. 16-byte alignment check across odd and 8-byte-odd sizes
+  const a24 = ex.s1_heap_alloc(24);
+  const a40 = ex.s1_heap_alloc(40);
+  const a100 = ex.s1_heap_alloc(100);
+  assert(a24 > 0 && a24 % 16 === 0, `a24 not 16-byte aligned: ${a24}`);
+  assert(a40 > 0 && a40 % 16 === 0, `a40 not 16-byte aligned: ${a40}`);
+  assert(a100 > 0 && a100 % 16 === 0, `a100 not 16-byte aligned: ${a100}`);
+  assert(ex.s1_heap_live_objects() === 3, "live != 3 after 3 allocs");
+  assert(ex.s1_rc_drop(a24) === 1, "drop a24");
+  assert(ex.s1_rc_drop(a40) === 1, "drop a40");
+  assert(ex.s1_rc_drop(a100) === 1, "drop a100");
+  assert(ex.s1_heap_live_objects() === 0, "live != 0 after drops");
+
+  // 2. s1_rc_dup must increment RC (catches no-op s1_rc_dup)
+  const p = ex.s1_heap_alloc(32);
+  u32()[p >>> 2] = 0xCAFEBABE;
+  assert(ex.s1_rc_dup(p) === p, "dup 1 returned wrong ptr");
+  assert(ex.s1_rc_dup(p) === p, "dup 2 returned wrong ptr");
+  assert(ex.s1_rc_drop(p) === 0, "1st drop of rc=3 must not free");
+  assert(ex.s1_heap_live_objects() === 1, "live must remain 1 after 1st drop");
+  const probe = ex.s1_heap_alloc(32);
+  assert(probe !== p, "still-live duped block was prematurely reused");
+  assert(u32()[p >>> 2] === 0xCAFEBABE, "duped block payload corrupted");
+  assert(ex.s1_rc_drop(probe) === 1, "drop probe");
+  assert(ex.s1_rc_drop(p) === 0, "2nd drop of rc=3 must not free");
+  assert(ex.s1_heap_live_objects() === 1, "live must remain 1 after 2nd drop");
+  assert(ex.s1_rc_drop(p) === 1, "3rd drop of rc=3 must free");
+  assert(ex.s1_heap_live_objects() === 0, "live must be 0 after 3rd drop");
+
+  // 3. Multi-block LIFO free-list chaining + class-0 (<=48B) vs class-1 (49..240B) separation
+  const s1 = ex.s1_heap_alloc(32);
+  const s2 = ex.s1_heap_alloc(32);
+  const m1 = ex.s1_heap_alloc(128);
+  const m2 = ex.s1_heap_alloc(128);
+  u32()[s1 >>> 2] = 0x11111111;
+  u32()[s2 >>> 2] = 0x22222222;
+  u32()[m1 >>> 2] = 0x33333333;
+  u32()[m2 >>> 2] = 0x44444444;
+  assert(ex.s1_rc_drop(s1) === 1 && ex.s1_rc_drop(s2) === 1, "drop small pair");
+  assert(ex.s1_rc_drop(m1) === 1 && ex.s1_rc_drop(m2) === 1, "drop med pair");
+  const rm1 = ex.s1_heap_alloc(128);
+  const rm2 = ex.s1_heap_alloc(128);
+  const rs1 = ex.s1_heap_alloc(32);
+  const rs2 = ex.s1_heap_alloc(32);
+  assert(rm1 === m2 && rm2 === m1, `med LIFO/class separation failed: ${rm1},${rm2} vs ${m2},${m1}`);
+  assert(rs1 === s2 && rs2 === s1, `small LIFO/class separation failed: ${rs1},${rs2} vs ${s2},${s1}`);
+  assert(ex.s1_rc_drop(rm1) === 1 && ex.s1_rc_drop(rm2) === 1, "drop reused med");
+  assert(ex.s1_rc_drop(rs1) === 1 && ex.s1_rc_drop(rs2) === 1, "drop reused small");
+
+  // 4. Second free-list upper limit = 256B total (payload <= 240B reused; > 240B NOT reused)
+  const b240 = ex.s1_heap_alloc(240);
+  assert(b240 % 16 === 0, "b240 aligned");
+  assert(ex.s1_rc_drop(b240) === 1, "drop b240");
+  const b240_r = ex.s1_heap_alloc(240);
+  assert(b240_r === b240, "240B payload (total 256B) must reuse class-1 free list");
+  assert(ex.s1_rc_drop(b240_r) === 1, "drop b240_r");
+
+  const b241 = ex.s1_heap_alloc(241);
+  assert(b241 % 16 === 0, "b241 aligned");
+  assert(ex.s1_rc_drop(b241) === 1, "drop b241");
+  const b241_n = ex.s1_heap_alloc(241);
+  assert(b241_n > b241, `241B payload (total 272B > 256B) must NOT reuse free list: ${b241_n} vs ${b241}`);
+  assert(ex.s1_rc_drop(b241_n) === 1, "drop b241_n");
+
+  assert(ex.s1_heap_live_objects() === 0 && ex.s1_verify_live_zero() === 1, "final live_zero");
+  console.log("HOST_WASM_AUDIT_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def run_host_wasm_export_audit(node_bin: str, wasm_path: Path, tmp_dir: Path) -> None:
+    js_path = tmp_dir / "host_wasm_audit.js"
+    js_path.write_text(HOST_WASM_AUDIT_JS, encoding="utf-8")
+    out = run_cmd([node_bin, str(js_path), str(wasm_path)], expect_rc=0).stdout.strip()
+    if out != "HOST_WASM_AUDIT_OK":
+        raise RuntimeError(f"host WASM export audit unexpected output: {out!r}")
+    print(
+        "[7/7] LIVE host WASM export audit PASS "
+        "(16B align, s1_rc_dup RC>1, multi-block LIFO, class-0/1 separation, 256B cap, 0 leaks)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Stage Z14 WASI Preview 1 WASM32 zero-C-shim proof")
     ap.add_argument("--compiler", default=os.environ.get("ZEDC_BIN", "/working_dir/stage2_latest"))
@@ -308,6 +412,7 @@ def main() -> int:
     ap.add_argument("--wasmtime", default=shutil.which("wasmtime") or "wasmtime")
     ap.add_argument("--wasm-validate", default=shutil.which("wasm-validate") or "wasm-validate")
     ap.add_argument("--wasm2wat", default=shutil.which("wasm2wat") or "wasm2wat")
+    ap.add_argument("--node", default=shutil.which("node") or "node")
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -332,11 +437,12 @@ def main() -> int:
             tmp_dir,
         )
         run_live_wasmtime(args.wasmtime, paths)
+        run_host_wasm_export_audit(args.node, paths["ok"], tmp_dir)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     print(
-        "STAGE_Z14_WASI_P1_WASM32_CRT_FREE_PROOF: ALL 6/6 GATES PASS "
+        "STAGE_Z14_WASI_P1_WASM32_CRT_FREE_PROOF: ALL 7/7 GATES PASS "
         "(ZERO rt_shim.c / ZERO wasi-libc / 0 leaks)"
     )
     return 0
