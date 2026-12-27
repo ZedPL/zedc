@@ -10,7 +10,7 @@ This guide documents how to independently reproduce the fast, pure-Zed self-host
 
 ## 1. Pure-Zed Seed Anchor (Zero-Rust Bootstrap)
 
-Compiled executables are never committed to Git history. Rebuilding `zedc` from source requires **no Rust or Cargo toolchain** — only a verified prior pure-Zed `zedc` release binary (or any installed `zedc`) and a C99 compiler for the minimal runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`, compiled with zero `-lm`).
+Compiled executables are never committed to Git history. Rebuilding `zedc` from source requires **no Rust/Cargo toolchain and no C runtime shims** — only a verified prior pure-Zed `zedc` release binary (or any installed `zedc`) and the **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `lib/zed/rt/zed_start.o`, built directly from `zed/prelude/{rt_kernel,rt_kernel_ext,rt_core,rt_os}/`, zero `libc` / `-lm` dependency).
 
 ### Fetch and Verify a Pinned Pure-Zed Seed Binary
 
@@ -45,49 +45,37 @@ lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
 
 ---
 
-## 3. Compile `stage2` (`zedc`) from the Pure-Zed Seed
+## 3. Compile `stage2` (`zedc`) from the Pure-Zed Seed (Zero-C-Shim)
 
-Use the verified seed binary (`seed_zedc`) to compile the pure-Zed self-hosting compiler (`zed/selfhost/zedc_full/boot_main.zed`) and link it with the minimal runtime shim (`zed/selfhost/stage1_driver/rt_shim.c` + `zed/selfhost/zedc_full/mcp_tty_bridge.c`, zero `-lm`):
+Use the verified seed binary (`seed_zedc`) to build the pure-Zed Zero-C-Shim runtime bundle (`libzed_rt_pure.a` + CRT-free `zed_start.o`), compile the pure-Zed self-hosting compiler (`zed/selfhost/zedc_full/boot_main.zed`), and link statically with **zero C runtime shims, zero `libc`, and zero `-lm`**:
 
 ```bash
 mkdir -p build/bootstrap/{dir_a/zed,dir_b/zed,out}
 cp -R zed/prelude zed/lib zed/selfhost zed/backend build/bootstrap/dir_a/zed/
 cp -R zed/prelude zed/lib zed/selfhost zed/backend build/bootstrap/dir_b/zed/
 
-# Emit and compile the 7-line CLI entry stub + minimal C99 runtime shims once (zero -lm)
-cat > build/bootstrap/out/s1_cli_entry.c <<'EOF'
-#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    return (int)zed_main(0);
-}
-EOF
-cc -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c build/bootstrap/out/s1_cli_entry.c \
-  -o build/bootstrap/out/s1_cli_entry.o
-cc -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c zed/selfhost/stage1_driver/rt_shim.c \
-  -o build/bootstrap/out/rt_shim.o
-cc -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c zed/selfhost/zedc_full/mcp_tty_bridge.c \
-  -o build/bootstrap/out/tty_shim.o
+# Build the Zero-C-Shim pure-Zed runtime archive + CRT-free entrypoint (zero C shims, zero libc/-lm)
+python3 scripts/build_and_test_unified_libzed_rt_pure.py \
+  --compiler build/bootstrap/seed_zedc \
+  --out-archive build/bootstrap/out/libzed_rt_pure.a \
+  --out-start build/bootstrap/out/zed_start.o
 
-# Seed binary compiles the pure-Zed compiler -> stage2.o -> stage2
+# Seed binary compiles the pure-Zed compiler -> stage2.o -> stage2 (CRT-free static ELF)
 ZED_S1_VERIFY_LIVE_ZERO=1 build/bootstrap/seed_zedc emit-obj \
   zed/selfhost/zedc_full/boot_main.zed \
   build/bootstrap/out/stage2.o
 
-cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
-  build/bootstrap/out/s1_cli_entry.o \
+ld.lld -static -nostdlib --build-id=none -s \
+  build/bootstrap/out/zed_start.o \
   build/bootstrap/out/stage2.o \
-  build/bootstrap/out/rt_shim.o \
-  build/bootstrap/out/tty_shim.o \
+  build/bootstrap/out/libzed_rt_pure.a \
   -o build/bootstrap/out/stage2
 ```
 
-For automated end-to-end native or WASI release builds (building all four standalone binaries `zedc`, `zedc-cross`, `zedi`, and `zedsh`, plus full test verification), run:
+For automated end-to-end Zero-C-Shim native or WASI release builds (building all four standalone binaries `zedc`, `zedc-cross`, `zedi`, and `zedsh`, all `12` `ZABI v1` plugins, `lib/zed/rt/{libzed_rt_pure.a,zed_start.o}`, and full Stage 3 == Stage 4 fixpoint verification), run:
 
 ```bash
-scripts/build_pure_zed_release.sh build-native --target x86_64-linux --tag <release-tag>
+scripts/build_pure_zed_release.sh build-native --target x86_64-linux --zero-c-shim --fixpoint --tag <release-tag>
 ```
 
 ---
@@ -103,11 +91,10 @@ env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1 \
   build/bootstrap/dir_a/zed/selfhost/zedc_full/boot_main.zed \
   build/bootstrap/out/stage3.o
 
-cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
-  build/bootstrap/out/s1_cli_entry.o \
+ld.lld -static -nostdlib --build-id=none -s \
+  build/bootstrap/out/zed_start.o \
   build/bootstrap/out/stage3.o \
-  build/bootstrap/out/rt_shim.o \
-  build/bootstrap/out/tty_shim.o \
+  build/bootstrap/out/libzed_rt_pure.a \
   -o build/bootstrap/out/stage3
 
 # Stage 3 compiles the identical pure-Zed compiler from dir_b -> stage4.o / stage4
@@ -116,11 +103,10 @@ env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1 \
   build/bootstrap/dir_b/zed/selfhost/zedc_full/boot_main.zed \
   build/bootstrap/out/stage4.o
 
-cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
-  build/bootstrap/out/s1_cli_entry.o \
+ld.lld -static -nostdlib --build-id=none -s \
+  build/bootstrap/out/zed_start.o \
   build/bootstrap/out/stage4.o \
-  build/bootstrap/out/rt_shim.o \
-  build/bootstrap/out/tty_shim.o \
+  build/bootstrap/out/libzed_rt_pure.a \
   -o build/bootstrap/out/stage4
 ```
 
@@ -154,7 +140,7 @@ For the permanent **Trusting-Trust genesis migration plan**, stepping-stone inva
 
 ## 5. Verify Four Standalone Binaries (`zedc`, `zedc-cross`, `zedi`, `zedsh` + `ZABI v1`) & All 7 Zero-SDK Cross-Compilation Targets (+ `riscv64-linux` & Kintex-7 FPGA)
 
-Zed ships **four genuinely separate standalone `main` binaries** across **7 signed distribution targets** and all **16 automated distribution channels** — each defining its own minimal CLI option set and tree-shaking unused subsystems via compile-time partial evaluation: host-only static **`zedc`** (`zed/selfhost/zedc_full/host_main.zed`, containing strictly the host backend with zero `--target`/`--backend-dir`/`--list-backends` options, plus `zedc.wasm` via `docs/site/wasm/zedc_wasm_host.zed` compiling unconditionally to WASM32 with only a `wasi` mode flag), **`zedc-cross`** (`zed/selfhost/zedc_full/cross_main.zed`, owning `--target`/`--list-backends`/`--backend-dir`/`--part`/`--emit`/`--standalone`/`--wasi` and dynamically loading orthogonal `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` `ZABI v1` dynlibs from `<prefix>/lib64/zed/backends/` or `<prefix>/lib/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, enforcing `@export("c")`-only symbol isolation with hidden `__zed_zabi_v1_manifest`, shared `ZedRtContext` Perceus RC conservation, and W^X `.zed_got` + `Zed-RELRO`), standalone REPL/interpreter **`zedi`** (`zed/selfhost/zedc_full/zedi_main.zed`), and standalone shell **`zedsh`** (`zed/selfhost/zedc_full/zedsh_main.zed`) — each bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` and compiled/linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/riscv64_full/`, `zed/backend/wasm_full/`, `zed/backend/fpga_kintex7/`, `zed/backend/link/`) with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
+Zed ships **four genuinely separate standalone `main` binaries** across **7 signed distribution targets** and all **16 automated distribution channels** — each defining its own minimal CLI option set and tree-shaking unused subsystems via compile-time partial evaluation: host-only static **`zedc`** (`zed/selfhost/zedc_full/host_main.zed`, containing strictly the host backend with zero `--target`/`--backend-dir`/`--list-backends` options, plus `zedc.wasm` via `docs/site/wasm/zedc_wasm_host.zed` compiling unconditionally to WASM32 with only a `wasi` mode flag), **`zedc-cross`** (`zed/selfhost/zedc_full/cross_main.zed`, owning `--target`/`--list-backends`/`--backend-dir`/`--part`/`--emit`/`--standalone`/`--wasi` and dynamically loading **`12` orthogonal `ZABI v1` plugins** — `8` `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `4` `libzed_os_{linux,macos,windows,wasi}` — from `<prefix>/lib64/zed/backends/` or `<prefix>/lib/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, enforcing `@export("c")`-only symbol isolation with hidden `__zed_zabi_v1_manifest`, shared `ZedRtContext` Perceus RC conservation, and W^X `.zed_got` + `Zed-RELRO`), standalone REPL/interpreter **`zedi`** (`zed/selfhost/zedc_full/zedi_main.zed`), and standalone shell **`zedsh`** (`zed/selfhost/zedc_full/zedsh_main.zed`) — each bundling the **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `lib/zed/rt/zed_start.o`, zero C shims, zero `libc`) and compiled/linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/riscv64_full/`, `zed/backend/wasm_full/`, `zed/backend/fpga_kintex7/`, `zed/backend/link/`) with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
 
 | # | Target ID | Distribution Artifact | ABI Profile | Binary Format | Native CI Runner |
 | --- | --- | --- | --- | --- | --- |

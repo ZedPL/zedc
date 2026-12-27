@@ -823,6 +823,25 @@ function verifyPostStage0SyncConstructs() {
   }
   assertScope(layoutAnnotToks, "*.", "keyword.operator.accessor.zed", "auto-swapout-op");
   assertScope(layoutAnnotToks, "push", "entity.name.function.method.zed", "auto-swapout-method");
+
+  // Combined highlight check for @dense, Hurwitz algebras, .acc' dotted loop state, >< reduce, and |> pipe.
+  const combinedToks = tokenize(
+    "@dense\nstruct PackedBits { flags: [bool] }\n" +
+    "type HurwitzPack = (complex(f64), quat(f32), oct(f64));\n" +
+    "run(xs: [int]) -> int {\n" +
+    "    reduced = (xs >< (+)) |> abs;\n" +
+    "    loop i { initial .acc = reduced; while i < xs.len; .acc' = .acc + xs[i]; }.acc\n" +
+    "}\n"
+  ).tokens;
+  assertAllNonWsScoped(combinedToks, "combined-highlight-sync");
+  assertScope(combinedToks, "dense", "storage.modifier.annotation.dense.zed", "combined-dense");
+  for (const h of ["complex", "quat", "oct"]) {
+    assertScope(combinedToks, h, "support.type.algebra.hurwitz.zed", `combined-hurwitz-${h}`);
+  }
+  assertScope(combinedToks, "><", "keyword.operator.reduction.zed", "combined-reduce");
+  assertScope(combinedToks, "|>", "keyword.operator.pipe.zed", "combined-pipe");
+  assertScope(combinedToks, "acc", "variable.other.exposed.zed", "combined-dot-acc");
+  assertScope(combinedToks, "'", "punctuation.accessor.prime.zed", "combined-dot-acc-prime");
 }
 
 verifyManifestAndBranding();

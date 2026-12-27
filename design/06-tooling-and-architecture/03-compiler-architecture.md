@@ -326,9 +326,9 @@ flowchart LR
 
 Before any change lands on the main branch, all of the following MUST pass cleanly offline:
 
-1. **Static & formal checks:** `cargo fmt --all -- --check`, `cargo run -p xtask -- check-dag` (6-layer acyclicity, zero `dylib`s, zero interior-mutability exemptions, prose/model-name hygiene), `cargo run -q -p xtask -- check-mathjax` (MathJax TeX and GFM table column/pipe validation), `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, and `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`.
-2. **Tests, coverage & executable docs:** `cargo test --workspace` with `0` failed and `0` `#[ignore]`d tests, `zedc doc --test --document-private --strict-links --dot-assign`, and `>= 95.0%` unrounded per-file `llvm-cov` coverage (regions, functions, lines) on modified production files.
-3. **Hardware-PMU `1x -> 8x` dual-metric scaling:** Pinned `zed-benchkit` and `zedc bench --require-pmu` suites under `--profile bench-test -- --test-threads=1` (`<= 9.0x` preferred, `< 10.5x` hard limit; `<= 2.0x` for `O(log n)`; `<= 1.5x` + `0 -> 0 B` for `O(1)`).
+1. **Static & formal checks:** `zedc fmt --check`, `zedc check --deny-warnings --dot-assign`, acyclic package DAG verification, `node docs/site/check_mathjax.mjs` (MathJax TeX and GFM table column/pipe validation), `python3 scripts/verify_evergreen_docs_and_examples.py`, and `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`.
+2. **Tests, coverage & executable docs:** Pure-Zed test suites (`zedc test`, `scripts/check_all_test_suites.sh --run-rtg --strict`) with `0` failed and `0` ignored tests, `zedc doc --test --document-private --strict-links --dot-assign`, and `>= 95.0%` unrounded per-file coverage (regions, functions, lines) on modified production files.
+3. **Hardware-PMU `1x -> 8x` dual-metric scaling:** Pinned single-core `zedc bench --require-pmu` suites (`<= 9.0x` preferred, `< 10.5x` hard limit; `<= 2.0x` for `O(log n)`; `<= 1.5x` + `0 -> 0 B` for `O(1)`).
 4. **Monotonicity, 4-way oracle & binary hygiene:** Core pre-optimization canonical ZIR snapshot byte-identity, permanent 4-way (and multi-target) differential oracle parity, and standalone stripped AOT binary verification (`< 1 MB`, `0` compiler symbols, `0` RPATHs, `live_objects() == 0`).
 
 ### Independent Peer Audit & Mandatory Regression Discipline

@@ -43,7 +43,7 @@ This chapter specifies:
 
 ## 5.3 Zed-as-a-Shell Language Constructs
 
-Zed extends the core language (across all three binaries: `zedc`, `zedi`, and `zedsh`) with **four orthogonal, minimal mechanisms** that compose cleanly with Zed's existing `with`, `else`, `#atom`, `<-`, and capability-port calculus — avoiding Bash's word-splitting hazards, silent `stderr` swallowing, silent non-zero exits, and ad-hoc `2>&1` / `&>>` punctuation soup.
+Zed extends the core language (across all four standalone binaries: `zedc`, `zedc-cross`, `zedi`, and `zedsh`) with **four orthogonal, minimal mechanisms** that compose cleanly with Zed's existing `with`, `else`, `#atom`, `<-`, and capability-port calculus — avoiding Bash's word-splitting hazards, silent `stderr` swallowing, silent non-zero exits, and ad-hoc `2>&1` / `&>>` punctuation soup.
 
 ### 5.3.1 Backtick System Commands (`` `cmd` `` and `` `cmd`[args] ``)
 

@@ -17,12 +17,18 @@ main(m: <b>MainArgs</b>) {
 
 Streams and files are ordinary morphisms. Pushing a rank-keyed collection into an ordered output port writes its entries in rank order:
 
-<pre><code><i>// Word frequencies grouped and counted over an immutable sequence</i>
+<pre><code><i>// Word frequencies sorted by folded word, emitted one `word count` line per entry</i>
 main(m: <b>MainArgs</b>) {
-  words = ["zed", "fast", "zed"];
-  counts = words.group(w -&gt; w).count;
-  m.stdout &lt;- "unique: ${counts.len}\n";
+    words = m.stdin.concat(" ").split(" ").where(w -&gt; w != "");
+    counts = words.group(w -&gt; w.lower).map(g -&gt; g.count);
+    m.stdout &lt;- <b>for</b> w -&gt; n <b>in</b> counts { "${w} ${n}" };
 }</code></pre>
+
+Keyspace remapping reorders and formats aggregated maps declaratively (`as ... into ...`):
+
+<pre><code><i>// Rekey descending by count, then lexicographically by word</i>
+ranked_lines(counts: <b>Map</b>(<b>Utf8String</b>, <b>int</b>)) =
+  counts <b>as</b> (w -&gt; n) <b>into</b> (<b>desc</b> n -&gt; w -&gt; "${w}: ${n}");</code></pre>
 
 ---
 

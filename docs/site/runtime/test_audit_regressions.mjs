@@ -494,6 +494,17 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(highlightZed('a ~plus~ b').includes('<span class="tok-op">~plus~</span>'));
   assert.ok(highlightZed('"""multi\nline"""').includes('tok-string'));
   assert.ok(highlightZed('a ++ b').includes('<span class="tok-op">++</span>'));
+  assert.ok(highlightZed('@dense [bool]').includes('<span class="tok-ann">@dense</span>'));
+  for (const h of ['complex', 'Complex', 'quat', 'Quat', 'quaternion', 'oct', 'Oct', 'octonion', 'f4']) {
+    assert.ok(
+      highlightZed(`${h}(f64)`).includes(`<span class="tok-type">${h}</span>`),
+      `highlightZed must highlight Option A / Hurwitz type '${h}'`,
+    );
+  }
+  assert.ok(highlightZed(".acc' = .acc + 1;").includes('<span class="tok-primed">.acc\'</span>'));
+  assert.ok(highlightZed(".acc' = .acc + 1;").includes('<span class="tok-dotfield">.acc</span>'));
+  assert.ok(highlightZed('xs >< (+)').includes('<span class="tok-op">&gt;&lt;</span>'));
+  assert.ok(highlightZed('x |> f').includes('<span class="tok-op">|&gt;</span>'));
 }
 
 

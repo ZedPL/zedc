@@ -34,9 +34,9 @@ and snippet package (`zedpl.zed-language`) for the
 
 ## ZedPL Toolchain & Editor Integration
 
-The official `zedpl` toolchain ships three tightly integrated binaries:
+The official `zedpl` toolchain ships **four genuinely separate standalone `main` binaries** — each with its own minimal CLI option set, partial-evaluation/tree-shaken dependency closure, and bundled **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `zed_start.o`, zero C shims, zero `libc`):
 
-- **`zedc`** — Self-hosted compiler, 110-column canonical formatter (`zedc fmt`),
+- **`zedc`** (`host_main.zed`, plus `zedc.wasm`) — Self-contained statically-linked host-only compiler (no `--target`, `--backend-dir`, or `--list-backends` flags), 110-column canonical formatter (`zedc fmt`),
   LSP server (`zedc lsp`, including RP-DAG incremental file watching with `.zedi`
   interface-hash early cutoff, `zed/astSearch`, `zed/reflowComment`,
   `zed/watchProbes`, `zed/livePatch`, and `zed/fastDevLink`), MCP `2024-11-05`
@@ -46,12 +46,19 @@ The official `zedpl` toolchain ships three tightly integrated binaries:
   (`zedc proof --audit` & `zedc kernel-gate`), global bounded-LRU build cache
   inspection (`zedc cache`), and optimizer fallback auditing
   (`zedc opt-audit` / `opt-ledger`).
-- **`zedi` ("Jedi")** — Standalone interpreter, JIT script runner, and
-  interactive REPL (`zedi`, `zedi -e '<expr>'`, `zedi [--interp] script.zed`).
-- **`zedsh`** — Interactive and scripting Zed-syntax shell (`zedsh`,
-  `zedsh -c '<code...>'`, `#!/usr/bin/env zedsh`, `/etc/shells`-compatible)
-  featuring backtick commands, `with prop: val` options, and single-stream `|`
-  pipelines.
+- **`zedc-cross`** (`cross_main.zed`, plus `zedc-cross.wasm`) — Multi-target
+  `ZABI v1` dynamic cross-compiler owning `--target`, `--list-backends`,
+  `--backend-dir`, `--part`, `--emit=bit|fasm|sv`, `--standalone`, and `--wasi`,
+  dynamically loading `12` orthogonal `ZABI v1` plugins (`8` `libzed_be_*` +
+  `4` `libzed_os_*`) from `<prefix>/lib[64]/zed/backends/` with zero
+  `LD_LIBRARY_PATH` (never `bin/lib/`).
+- **`zedi` ("Jedi")** (`zedi_main.zed`) — Standalone interpreter, JIT script
+  runner, and syntax-highlighted multi-line interactive REPL (`zedi`,
+  `zedi -e '<expr>'`, `zedi [--interp] script.zed`, zero compiler backends/LSP/MCP).
+- **`zedsh`** (`zedsh_main.zed`) — Standalone interactive and scripting
+  Zed-syntax shell (`zedsh`, `zedsh -c '<code...>'`, `#!/usr/bin/env zedsh`,
+  `/etc/shells`-compatible, zero compiler backends/LSP/MCP) featuring backtick
+  commands, `with prop: val` options, and single-stream `|` pipelines.
 
 ### VS Code
 
@@ -106,7 +113,7 @@ The package adheres to GitHub Linguist's grammar guidelines:
 | Doc / watch / line / nested block comments | `///`, `//!`, `//>`, `//`, `/* /* */ */` | `comment.line.documentation.zed`, `comment.line.watch-probe.zed`, `comment.line.double-slash.zed`, `comment.block.zed` |
 | Single / triple strings, backtick shell commands & escapes | `"a\n\u{202E}"`, `"""..."""`, `` `grep`["-n", "${p}"] `` | `string.quoted.{double,triple}.zed`, `string.interpolated.shell.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
 | Numbers | `0xFF`, `0o75`, `0b10`, `0.1r`, `1.0f64`, `1_000` | `constant.numeric.{integer.*,rational,float}.zed` |
-| Atoms, `@sentinel` & annotations | `#ok`, `#_`, `else #outOfBounds -> @sentinel -1`, `is #ok(v)`, `@intrinsic`, `@cryptosafe` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.sentinel.zed`, `storage.modifier.annotation.zed`, `entity.name.tag.annotation.zed` |
+| Atoms, `@sentinel`, `@dense`, `@unboxed` & annotations | `#ok`, `#_`, `else #outOfBounds -> @sentinel -1`, `@dense`, `@unboxed`, `@borrowed`, `@intrinsic`, `@cryptosafe` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.{sentinel,dense,unboxed}.zed`, `storage.modifier.annotation.zed`, `entity.name.tag.annotation.zed` |
 | AST structural search slots | `${tag:atom}`, `${opt:with_opt}`, `$lhs:expr`, `$...xs` | `variable.other.ast-slot.zed`, `variable.other.metavariable.zed`, `support.type.ast-slot-kind.zed` |
 | Reserved keywords (36) | `if`, `else`, `match`, `loop`, `initial`, `while`, `test`, `is`, `struct`, `local`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
 | Position-sensitive words & `with prop: val` | `if c then a else b`, `where`, `with carryForward`, `with cwd: "/tmp"`, `>< (+) tree`, `grammar { bytes(0x5A) a sep "," }` | Context-scoped keywords, `variable.parameter.property.zed`, and binary grammar `bytes(...)` without clobbering `outer.then(inner)` or `xs.where(p)` |
@@ -114,18 +121,14 @@ The package adheres to GitHub Linguist's grammar guidelines:
 | Primed state variables | `x'`, `.acc'`, `pos'.x` | `variable.other.primed.zed`, `variable.other.exposed.zed`, `punctuation.accessor.prime.zed` |
 | Infix calls & meta-reads | `a ~plus~ b`, `xs::len`, `main::files` | `entity.name.function.infix.zed`, `support.variable.property.meta.zed` |
 | Operators | `<->`, `<-`, `><`, `\|>`, `*.`, `?.`, `&&&`, `\|\|\|`, `..<`, `..=`, `..`, `->`, `->?`, `\`, `?`, `_` | `keyword.operator.*.zed`, `constant.language.{hole,wildcard}.zed` |
-| Types & type variables | `int`, `f64`, `Utf8String`, `Point`, `T`, `T1` | `support.type.{primitive,builtin}.zed`, `entity.name.type.zed`, `entity.name.type.parameter.zed` |
+| Types, Hurwitz algebras & type variables | `int`, `f64`, `f4`, `Complex(f64)`, `Quat(f32)`, `Oct(f64)`, `complex(f64)`, `quat(f32)`, `oct(f64)`, `Utf8String`, `Point`, `T`, `T1` | `support.type.{primitive,builtin}.zed`, `support.type.algebra.hurwitz.zed`, `entity.name.type.zed`, `entity.name.type.parameter.zed` |
 | Declarations, calls & labels | `struct Point`, `law assoc`, `proof lemma`, `test { 1 -> 2 }`, `Point.origin`, `f(x)`, `label:`, `pl:` | `entity.name.type.*`, `entity.name.function.*`, `variable.parameter.label.zed` |
 
 ## Verification
 
-Run the automated Node.js grammar test suite and Rust + hardware-PMU scaling
-suites:
+Run the automated zero-dependency Node.js grammar, Oniguruma safety, corpus tokenization, VS Code parity, and linear scaling verification suite:
 
 ```bash
 npm --prefix editors/textmate test
 node editors/textmate/verify_grammar.mjs
-cargo test -p zed-driver --test r9_textmate_grammar
-ZED_BENCH_REQUIRE_PMU=1 cargo test --profile bench-test -p zed-driver \
-  --test r9_textmate_grammar_scaling -- --test-threads=1
 ```

@@ -63,7 +63,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 
 ### 3.1 `zedc run`
 
-Compile and execute a `.zed` file or multi-unit package natively via the fast pure-Zed JIT/compiler by default (or selected `--target` / `--backend`, with automatic self-contained `rt_shim` resolution via executable path and `PATH`).
+Compile and execute a `.zed` file or multi-unit package natively via the fast pure-Zed JIT/compiler by default (or selected `--target` / `--backend`, with automatic **Zero-C-Shim pure-Zed runtime** `lib/zed/rt/{libzed_rt_pure.a,zed_start.o}` resolution via executable path and `PATH`).
 
 ```text
 zedc run <FILE> [OPTIONS] [-- <ARGS>...]
@@ -96,7 +96,7 @@ zedc run <FILE> [OPTIONS] [-- <ARGS>...]
 
 ### 3.2 `zedc build`
 
-Compile a `.zed` file or multi-unit package into a standalone native executable (`< 1 MB` stripped), cross-target release binary, `riscv64-linux` ELF, Wasm module (WASI Preview 1 or standalone), GPU kernel, direct Xilinx Kintex-7 FPGA `.bit` bitstream (`--target=kintex7 --part=xc7k70t`), object file, or C-ABI library — with zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK for tiny build times, plus automatic self-contained `rt_shim` discovery via executable path and `PATH`.
+Compile a `.zed` file or multi-unit package into a standalone native executable (`< 1 MB` stripped), cross-target release binary, `riscv64-linux` ELF, Wasm module (WASI Preview 1 or standalone), GPU kernel, direct Xilinx Kintex-7 FPGA `.bit` bitstream (`--target=kintex7 --part=xc7k70t`), object file, or C-ABI library — with zero LLVM, zero Cargo/Rust, zero C++, zero C runtime shims, zero Xcode, and zero Windows SDK for tiny build times, plus automatic **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/{libzed_rt_pure.a,zed_start.o}`) discovery via executable path and `PATH`.
 
 ```text
 zedc build <FILE> [OPTIONS]
@@ -122,6 +122,7 @@ zedc build <FILE> [OPTIONS]
 | `--single-core` | flag | Collapse runtime onto `SchedulerModel::SerialCooperative` (`0 B` scheduler/thread-pool code). |
 | `--no-threads` | flag | Forbid OS threads (`SerialCooperative`). |
 | `--freestanding` | flag | Freestanding target specialization (implies `--no-threads`). |
+| `--zero-c-shim` / `--rt-mode=pure-zed` | default | Link against the pure-Zed Zero-C-Shim runtime archive (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `zed_start.o`) with zero C shims and zero `libc` dependency (fail-closed, zero silent C fallback). |
 | `--json` | flag | Emit deterministic JSON build summary. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
@@ -796,7 +797,7 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 | `ZED_PURE_ZED_BACKEND_BIN` | `zed-driver` | Explicit path to a prebuilt pure-Zed backend executable. |
 | `ZED_PURE_ZED_ALLOW_CWD_ROOT` | `zed-driver` | Set to `1` to allow discovering the pure-Zed backend root from the current working directory. |
 | `ZED_PURE_ZED_CACHE_DIR` | `zed-driver` | Cache directory for `--backend pure-zed` artifacts. |
-| `ZED_PURE_ZED_RT_SHIM` | `zed-driver` | Explicit path to the pure-Zed runtime shim archive. |
+| `ZED_PURE_RT_ARCHIVE` | `zedc`, `zedc-cross` | Explicit path override to the Zero-C-Shim pure-Zed runtime archive (`libzed_rt_pure.a`, paired with sibling `zed_start.o`). |
 | `ZED_CUDA_ARCH` | `zed-codegen` | Override CUDA SM target architecture for `--target gpu --gpu-backend cuda` (default: `sm_86`). |
 | `ZED_FFI_LIB_PATH` | `zed-rt` | Additional search path for `@foreign` shared libraries. |
 | `ZED_FFI_ISOLATE_WORKER_EXE` | `zed-rt` | Override worker executable path for `isolate: true` sandboxed `@foreign` FFI calls. |
@@ -853,7 +854,7 @@ zedc opt-audit --max-fallbacks 0 --strict --json
 
 ## 10. All 16 Package Distribution Channels & Cross-Compilation Platforms
 
-The **`zedpl`** release ships **four genuinely separate standalone `main` binaries** — host-only static **`zedc`** (`host_main.zed`, plus `zedc.wasm` compiling unconditionally to WASM32 with only a `wasi` mode flag), **`zedc-cross`** (`cross_main.zed` + portable **`zedc-cross.wasm`** + `libzed_{be,os}_*.wasm`, loading orthogonal `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` `ZABI v1` dynlibs from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`), standalone REPL/interpreter **`zedi`** (`zedi_main.zed`), and standalone shell **`zedsh`** (`zedsh_main.zed`), all bundling self-contained `lib/zed/rt_shim.o` + `share/zed/rt_shim.c` — shipping signed binaries across **7 distribution targets** (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) — plus out-of-the-box cross-compilation to `riscv64-linux`, `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, and Xilinx Kintex-7 FPGAs (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`) — across all **16 automated distribution channels** (see [`INSTALL.md`](../INSTALL.md) and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
+The **`zedpl`** release ships **four genuinely separate standalone `main` binaries** — host-only static **`zedc`** (`host_main.zed`, plus `zedc.wasm` compiling unconditionally to WASM32 with only a `wasi` mode flag), **`zedc-cross`** (`cross_main.zed` + portable **`zedc-cross.wasm`** + `libzed_{be,os}_*.wasm`, loading **`12` orthogonal `ZABI v1` plugins** — `8` `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `4` `libzed_os_{linux,macos,windows,wasi}` — from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`), standalone REPL/interpreter **`zedi`** (`zedi_main.zed`), and standalone shell **`zedsh`** (`zedsh_main.zed`), all bundling the **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `lib/zed/rt/zed_start.o`, zero C shims, zero `libc`) — shipping signed binaries across **7 distribution targets** (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) — plus out-of-the-box cross-compilation to `riscv64-linux`, `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, and Xilinx Kintex-7 FPGAs (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`) — across all **16 automated distribution channels** (see [`INSTALL.md`](../INSTALL.md) and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
 
 1. **GitHub Releases & SLSA Build Provenance** (`.tar.xz`/`.zip`, `.deb`, `.rpm`, `.pkg.tar.zst`, `zedc-wasm32-wasi.wasm`, `zedc-cross-wasm32-wasi.wasm`, `libzed_{be,os}_*.wasm`, `SHA256SUMS.txt`), plus **Nix Flakes** (`github:ZedPL/zedc`)
 2. **Docker / GHCR Multi-Arch OCI Image** (`ghcr.io/zedpl/zedpl`)

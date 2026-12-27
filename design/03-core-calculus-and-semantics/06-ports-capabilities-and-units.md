@@ -256,7 +256,7 @@ bidirectional translation between canonical Zed Unix paths and Win32 host paths
     env: <b>Map</b>(<b>Utf8String</b>, <b>Utf8String</b>),
 }</code></pre>
 
-- **CLI arguments & raw UTF-8 stdio (`zed/selfhost/stage1_driver/{lower_rt_coll,lower_rt,lower_surface_ext,lower_box_ext,wasm_rt_embed_io}.zed`, `zed/selfhost/stage1_driver/rt_shim.c`):**
+- **CLI arguments & raw UTF-8 stdio (`zed/selfhost/stage1_driver/{lower_rt_coll,lower_rt,lower_surface_ext,lower_box_ext,wasm_rt_embed_io}.zed`, pure-Zed Zero-C-Shim runtime `zed/prelude/rt_os/` & `libzed_rt_pure.a`):**
   - **Live in standalone AOT, WASI, and `zedc`:**
     - `m.args: [Utf8String]` lowers through `s1_main_args_get` (reading POSIX `argc`/`argv` via `s1_argv_get`, with `m.args[0]` = program name and `m.args[1..]` = user arguments, or the synthetic `args` slot from `s1_main_args_new` in tests; invalid UTF-8 releases partial allocations cleanly and exits with status `2`).
     - `m.stdin: [Utf8String]` lowers through `s1_main_stdin_get` and lazily reads & UTF-8-validates live process `stdin` (`fd 0` on native targets via `s1_stdin_lines`, WASI `fd_read` in `wasm_rt_embed_io.zed`), splitting on `\n` (stripping trailing `\r`), or returns the injected `stdin` lines from `s1_main_args_new` in unit tests. Like all fields of `MainArgs`, `m.stdin` carries no default taint facet (`m.stdout <- m.stdin.concat(" ");` is valid without taint annotations; programs opting into taint tracking explicitly tag `m.stdin with taint(#user)` as in `zed/corpus/20-taint.zed`).
