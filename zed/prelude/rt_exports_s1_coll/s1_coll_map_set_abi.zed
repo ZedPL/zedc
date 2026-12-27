@@ -1,0 +1,489 @@
+//! Stage Z14 non-circular pure-Zed `@export_c` `Map`/`Set` & key-comparison ABI (`PortCaps = []`).
+//!
+//! Exports `s1_map_new`, `s1_map_empty`, `s1_map_set`, `s1_map_get`, `s1_map_has`, `s1_map_del`,
+//! `s1_map_len`, `s1_set_new`, `s1_set_empty`, `s1_set_add`, `s1_set_has`, `s1_set_del`, `s1_set_len`, and
+//! `s1_key_cmp` backed strictly by flat `RtkMem` (`rt_kernel`) with Perceus CoW, key-kind-aware hashing and
+//! equality (`kkind`: scalar `0`, `S1Str` `1`, tuple `>=2`, structural `-1`), and ZERO circular allocations.
+
+PortCaps = [];
+
+import rt_kernel.rtk_mem_slab.{
+    rtk_alloc,
+    rtk_kernel_init,
+    rtk_raw_buf_alloc,
+    rtk_raw_buf_free,
+    rtk_rc_audit_live,
+    rtk_rc_drop,
+    rtk_rc_dup,
+    rtk_rc_is_unique,
+    rtk_record_trap,
+    rtk_verify_live_zero,
+};
+import rt_kernel.rtk_prim_iface.{
+    ERR_INVALID_PTR,
+    HDR_SIZE,
+    OFF_META,
+    RTK_OK,
+    RtkMem,
+    RtkRes,
+    TAG_ARR,
+    TAG_STR,
+    __rt_load_u64,
+    __rt_load_u8,
+    __rt_memcpy,
+    __rt_store_u64,
+    __rt_store_u8,
+    rtk_addr_valid,
+    rtk_mem_new,
+    rtk_meta_aux,
+    rtk_meta_kind,
+    rtk_meta_pack,
+};
+
+/// Negative error status returned by `s1_map_get` when [key] is absent (mirrors `#notFound`).
+S1_COLL_ERR_NOT_FOUND = -8;
+
+/// Two-word tagged lookup result mirroring `S1Word { tag, val }` paired with updated [RtkMem].
+struct S1WordRes { mem: RtkMem, tag: int, val: int, err: int }
+
+local MAP_AUX = 2304;
+
+local SET_AUX = 3072;
+
+local TBL_HDR_BYTES = 48;
+
+local TBL_INIT_CAP = 8;
+
+local SLOT_EMPTY = 0;
+
+local SLOT_OCCUPIED = 1;
+
+local SLOT_TOMBSTONE = 2;
+
+local OFF_STR_BYTES = 8;
+
+local struct TblProbe { found: int, ins: int }
+
+local is_valid_str_ptr(mem: RtkMem, ptr: int) -> bool = ptr != 0
+    && rtk_rc_audit_live(mem, ptr, false) == RTK_OK
+    && rtk_meta_kind(__rt_load_u64(mem, ptr - HDR_SIZE + OFF_META)) == TAG_STR;
+
+local str_len_safe(mem: RtkMem, ptr: int) -> int = if !is_valid_str_ptr(mem, ptr) { 0 } else {
+    n = __rt_load_u64(mem, ptr);
+    if n > 0 then n else 0
+};
+
+local cmp_i64(a: int, b: int) -> int = if a < b { -1 } else if a > b { 1 } else { 0 };
+
+local cmp_str_raw(mem: RtkMem, a: int, b: int) -> int = if a == b { 0 } else {
+    la = str_len_safe(mem, a);
+    lb = str_len_safe(mem, b);
+    mn = if la < lb then la else lb;
+    diff = loop i {
+        initial .d = 0;
+        while i < mn && d == 0;
+        ba = __rt_load_u8(mem, a + OFF_STR_BYTES + i);
+        bb = __rt_load_u8(mem, b + OFF_STR_BYTES + i);
+        d' = if ba < bb then -1 else if ba > bb then 1 else 0;
+    }.d;
+    if diff != 0 { diff } else { cmp_i64(la, lb) }
+};
+
+local cmp_tuple_raw(mem: RtkMem, a: int, b: int, nwords: int) -> int = if a == b { 0 } else if a == 0
+    || b == 0 { cmp_i64(a, b) } else if !rtk_addr_valid(mem, a, shl(nwords, 3))
+    || !rtk_addr_valid(mem, b, shl(nwords, 3)) { cmp_i64(a, b) } else {
+    loop i {
+        initial .d = 0;
+        while i < nwords && d == 0;
+        d' = cmp_i64(__rt_load_u64(mem, a + shl(i, 3)), __rt_load_u64(mem, b + shl(i, 3)));
+    }.d
+};
+
+local key_cmp_raw(mem: RtkMem, a: int, b: int, kkind: int) -> int = if kkind == 0 {
+    cmp_i64(a, b)
+} else if kkind == 1 { cmp_str_raw(mem, a, b) } else if kkind >= 2 {
+    cmp_tuple_raw(mem, a, b, kkind)
+} else if kkind == -1 {
+    if is_valid_str_ptr(mem, a) && is_valid_str_ptr(mem, b) { cmp_str_raw(mem, a, b) } else { cmp_i64(a, b) }
+} else { cmp_i64(a, b) };
+
+local hash_mix32(h0: int) -> int {
+    h1 = bitAnd(bitXor(h0, shr(h0, 16)), 0xFFFFFFFF);
+    h2 = bitAnd(h1 + shl(bitAnd(h1, 0x7FFFFF), 9), 0xFFFFFFFF);
+    h3 = bitXor(h2, shr(h2, 11));
+    bitAnd(h3 + shl(bitAnd(h3, 0x3FFFFFF), 5), 0xFFFFFFFF)
+}
+
+local hash_i64(k: int) -> int {
+    lo = bitAnd(k, 0xFFFFFFFF);
+    hi = bitAnd(shr(k, 32), 0xFFFFFFFF);
+    hash_mix32(bitXor(lo, bitXor(hi, 0x9E3779B9)))
+}
+
+local hash_str_raw(mem: RtkMem, ptr: int) -> int {
+    len = str_len_safe(mem, ptr);
+    h = loop i {
+        initial .acc = 2166136261;
+        while i < len;
+        b = __rt_load_u8(mem, ptr + OFF_STR_BYTES + i);
+        x = bitXor(acc, b);
+        acc' = bitAnd(x + shl(bitAnd(x, 0x7FFFFFF), 5) + shl(bitAnd(x, 0x3FFFFF), 10), 0xFFFFFFFF);
+    }.acc;
+    hash_mix32(bitXor(h, len))
+}
+
+local hash_tuple_raw(mem: RtkMem, ptr: int, nwords: int) -> int = if ptr == 0
+    || !rtk_addr_valid(mem, ptr, shl(nwords, 3)) { hash_i64(ptr) } else {
+    loop i {
+        initial .acc = 0x9E3779B9;
+        while i < nwords;
+        w = hash_i64(__rt_load_u64(mem, ptr + shl(i, 3)));
+        acc' = hash_mix32(bitXor(acc, bitAnd(w + i * 2654435761, 0xFFFFFFFF)));
+    }.acc
+};
+
+local hash_key(mem: RtkMem, key: int, kkind: int) -> int = if kkind == 0 { hash_i64(key) } else if kkind
+    == 1 { hash_str_raw(mem, key) } else if kkind >= 2 { hash_tuple_raw(mem, key, kkind) } else if kkind == -1
+    && is_valid_str_ptr(mem, key) { hash_str_raw(mem, key) } else { hash_i64(key) };
+
+local kind_aux_check(mem: RtkMem, ptr: int, want_aux: int, for_drop: bool) -> int {
+    if ptr == 0 { ERR_INVALID_PTR } else {
+        aud = rtk_rc_audit_live(mem, ptr, for_drop);
+        if aud != RTK_OK { aud } else {
+            meta = __rt_load_u64(mem, ptr - HDR_SIZE + OFF_META);
+            if rtk_meta_kind(meta) != TAG_ARR || rtk_meta_aux(meta) != want_aux { ERR_INVALID_PTR } else {
+                RTK_OK
+            }
+        }
+    }
+}
+
+local tbl_alloc(mem: RtkMem, want_aux: int, cap: int, kkind: int) -> RtkRes {
+    ar = rtk_alloc(mem, TBL_HDR_BYTES, rtk_meta_pack(TAG_ARR, want_aux, 0));
+    if ar.err != RTK_OK { ar } else {
+        br = rtk_raw_buf_alloc(ar.mem, shl(cap, 5));
+        if br.err != RTK_OK {
+            dr = rtk_rc_drop(br.mem, ar.val);
+            RtkRes(mem: dr.mem, val: 0, err: br.err)
+        } else {
+            m1 = __rt_store_u64(__rt_store_u64(br.mem, ar.val, 0), ar.val + 8, shl(cap, 2));
+            m2 = __rt_store_u64(__rt_store_u64(m1, ar.val + 16, br.val), ar.val + 24, cap);
+            m3 = __rt_store_u64(__rt_store_u64(m2, ar.val + 32, 0), ar.val + 40, kkind);
+            RtkRes(mem: m3, val: ar.val, err: RTK_OK)
+        }
+    }
+}
+
+local tbl_probe(mem: RtkMem, data: int, cap: int, key: int, h: int, kkind: int) -> TblProbe {
+    mask = cap - 1;
+    s0 = bitAnd(h, mask);
+    st = loop step {
+        initial .found = -1;
+        initial .tomb = -1;
+        initial .empty_s = -1;
+        while step < cap && found < 0 && empty_s < 0;
+        slot = bitAnd(s0 + step, mask);
+        p = data + shl(slot, 5);
+        s = __rt_load_u64(mem, p);
+        if s == SLOT_EMPTY {
+            empty_s' = slot;
+        } else if s == SLOT_OCCUPIED
+            && __rt_load_u64(mem, p + 24) == h
+            && key_cmp_raw(mem, __rt_load_u64(mem, p + 8), key, kkind) == 0 {
+            found' = slot;
+        } else if s == SLOT_TOMBSTONE && tomb < 0 {
+            tomb' = slot;
+        };
+    };
+    ins = if st.tomb >= 0 then st.tomb else st.empty_s;
+    TblProbe(found: st.found, ins:)
+}
+
+local tbl_store_slot(mem: RtkMem, data: int, slot: int, st: int, key: int, val: int, h: int) -> RtkMem {
+    p = data + shl(slot, 5);
+    m1 = __rt_store_u64(__rt_store_u64(mem, p, st), p + 8, key);
+    __rt_store_u64(__rt_store_u64(m1, p + 16, val), p + 24, h)
+}
+
+local tbl_rehash(mem: RtkMem, ptr: int, ncap: int, kkind: int) -> RtkRes {
+    ocap = __rt_load_u64(mem, ptr + 24);
+    odata = __rt_load_u64(mem, ptr + 16);
+    nb = rtk_raw_buf_alloc(mem, shl(ncap, 5));
+    if nb.err != RTK_OK { nb } else {
+        m1 = loop i {
+            initial .m = nb.mem;
+            while i < ocap;
+            op = odata + shl(i, 5);
+            if __rt_load_u64(m, op) == SLOT_OCCUPIED {
+                k = __rt_load_u64(m, op + 8);
+                v = __rt_load_u64(m, op + 16);
+                h = __rt_load_u64(m, op + 24);
+                pr = tbl_probe(m, nb.val, ncap, k, h, kkind);
+                m' = if pr.ins >= 0 then tbl_store_slot(m, nb.val, pr.ins, SLOT_OCCUPIED, k, v, h) else m;
+            };
+        }.m;
+        bf = rtk_raw_buf_free(m1, odata, shl(ocap, 5));
+        m2 = __rt_store_u64(__rt_store_u64(bf.mem, ptr + 8, shl(ncap, 2)), ptr + 16, nb.val);
+        m3 = __rt_store_u64(__rt_store_u64(m2, ptr + 24, ncap), ptr + 32, 0);
+        RtkRes(mem: m3, val: ptr, err: bf.err)
+    }
+}
+
+local tbl_cow_unique(mem: RtkMem, ptr: int, want_aux: int) -> RtkRes {
+    chk = kind_aux_check(mem, ptr, want_aux, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else if rtk_rc_is_unique(
+        mem,
+        ptr,
+    ) { RtkRes(mem:, val: ptr, err: RTK_OK) } else {
+        cap = __rt_load_u64(mem, ptr + 24);
+        len = __rt_load_u64(mem, ptr);
+        odata = __rt_load_u64(mem, ptr + 16);
+        tombs = __rt_load_u64(mem, ptr + 32);
+        kk = __rt_load_u64(mem, ptr + 40);
+        na = tbl_alloc(mem, want_aux, cap, kk);
+        if na.err != RTK_OK { na } else {
+            ndata = __rt_load_u64(na.mem, na.val + 16);
+            m1 = __rt_memcpy(na.mem, ndata, odata, shl(cap, 5));
+            m2 = __rt_store_u64(__rt_store_u64(m1, na.val, len), na.val + 32, tombs);
+            dr = rtk_rc_drop(m2, ptr);
+            RtkRes(mem: dr.mem, val: na.val, err: dr.err)
+        }
+    }
+}
+
+local tbl_put(mem: RtkMem, ptr: int, key: int, val: int, kkind: int, want_aux: int) -> RtkRes {
+    cw = if ptr == 0 then tbl_alloc(mem, want_aux, TBL_INIT_CAP, kkind) else tbl_cow_unique(
+        mem,
+        ptr,
+        want_aux,
+    );
+    if cw.err != RTK_OK { cw } else {
+        len = __rt_load_u64(cw.mem, cw.val);
+        cap = __rt_load_u64(cw.mem, cw.val + 24);
+        tombs = __rt_load_u64(cw.mem, cw.val + 32);
+        m0 = if len == 0 then __rt_store_u64(cw.mem, cw.val + 40, kkind) else cw.mem;
+        rh = if (len + tombs + 1) * 10 >= cap * 7 {
+            ncap = if (len + 1) * 10 >= cap * 7 then shl(cap, 1) else cap;
+            tbl_rehash(m0, cw.val, ncap, kkind)
+        } else { RtkRes(mem: m0, val: cw.val, err: RTK_OK) };
+        if rh.err != RTK_OK { rh } else {
+            cur_cap = __rt_load_u64(rh.mem, rh.val + 24);
+            data = __rt_load_u64(rh.mem, rh.val + 16);
+            h = hash_key(rh.mem, key, kkind);
+            pr = tbl_probe(rh.mem, data, cur_cap, key, h, kkind);
+            if pr.found >= 0 {
+                m1 = __rt_store_u64(rh.mem, data + shl(pr.found, 5) + 16, val);
+                RtkRes(mem: m1, val: rh.val, err: RTK_OK)
+            } else {
+                was_tomb = __rt_load_u64(rh.mem, data + shl(pr.ins, 5)) == SLOT_TOMBSTONE;
+                m1 = tbl_store_slot(rh.mem, data, pr.ins, SLOT_OCCUPIED, key, val, h);
+                m2 = __rt_store_u64(m1, rh.val, __rt_load_u64(m1, rh.val) + 1);
+                m3 = if was_tomb then __rt_store_u64(
+                    m2,
+                    rh.val + 32,
+                    __rt_load_u64(m2, rh.val + 32) - 1,
+                ) else m2;
+                RtkRes(mem: m3, val: rh.val, err: RTK_OK)
+            }
+        }
+    }
+}
+
+local tbl_get_word(mem: RtkMem, ptr: int, key: int, kkind: int, nf_tag: int, want_aux: int) -> S1WordRes {
+    if ptr == 0 { S1WordRes(mem:, tag: nf_tag, val: 0, err: S1_COLL_ERR_NOT_FOUND) } else {
+        chk = kind_aux_check(mem, ptr, want_aux, false);
+        if chk != RTK_OK { S1WordRes(mem: rtk_record_trap(mem, chk), tag: nf_tag, val: 0, err: chk) } else {
+            cap = __rt_load_u64(mem, ptr + 24);
+            data = __rt_load_u64(mem, ptr + 16);
+            pr = tbl_probe(mem, data, cap, key, hash_key(mem, key, kkind), kkind);
+            if pr.found < 0 { S1WordRes(mem:, tag: nf_tag, val: 0, err: S1_COLL_ERR_NOT_FOUND) } else {
+                S1WordRes(mem:, tag: 0, val: __rt_load_u64(mem, data + shl(pr.found, 5) + 16), err: RTK_OK)
+            }
+        }
+    }
+}
+
+local tbl_has(mem: RtkMem, ptr: int, key: int, kkind: int, want_aux: int) -> int {
+    if ptr == 0 || kind_aux_check(mem, ptr, want_aux, false) != RTK_OK { 0 } else {
+        data = __rt_load_u64(mem, ptr + 16);
+        cap = __rt_load_u64(mem, ptr + 24);
+        pr = tbl_probe(mem, data, cap, key, hash_key(mem, key, kkind), kkind);
+        if pr.found >= 0 then 1 else 0
+    }
+}
+
+local tbl_del(mem: RtkMem, ptr: int, key: int, kkind: int, want_aux: int) -> RtkRes {
+    if ptr == 0 { RtkRes(mem:, val: 0, err: RTK_OK) } else {
+        chk = kind_aux_check(mem, ptr, want_aux, false);
+        if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+            cap0 = __rt_load_u64(mem, ptr + 24);
+            data0 = __rt_load_u64(mem, ptr + 16);
+            pr0 = tbl_probe(mem, data0, cap0, key, hash_key(mem, key, kkind), kkind);
+            if pr0.found < 0 { RtkRes(mem:, val: ptr, err: RTK_OK) } else {
+                cw = tbl_cow_unique(mem, ptr, want_aux);
+                if cw.err != RTK_OK { cw } else {
+                    data = __rt_load_u64(cw.mem, cw.val + 16);
+                    m1 = tbl_store_slot(cw.mem, data, pr0.found, SLOT_TOMBSTONE, 0, 0, 0);
+                    m2 = __rt_store_u64(m1, cw.val, __rt_load_u64(m1, cw.val) - 1);
+                    m3 = __rt_store_u64(m2, cw.val + 32, __rt_load_u64(m2, cw.val + 32) + 1);
+                    RtkRes(mem: m3, val: cw.val, err: RTK_OK)
+                }
+            }
+        }
+    }
+}
+
+local tbl_len(mem: RtkMem, ptr: int, want_aux: int) -> int = if ptr == 0
+    || kind_aux_check(mem, ptr, want_aux, false) != RTK_OK { 0 } else { __rt_load_u64(mem, ptr) };
+
+local tbl_drop(mem: RtkMem, ptr: int, want_aux: int) -> RtkRes {
+    if ptr == 0 { RtkRes(mem:, val: 0, err: RTK_OK) } else {
+        chk = kind_aux_check(mem, ptr, want_aux, true);
+        if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+            rtk_rc_drop(mem, ptr)
+        }
+    }
+}
+
+// =========================================================================
+// 1. Exported Compiler-Emitted Key Comparison & Map ABI (`@export_c`)
+// =========================================================================
+
+/// Compares keys [a] and [b] by [kkind] (`0` scalar i64, `1` flat `S1Str`, `>=2` tuple, `-1` structural).
+@export_c("s1_key_cmp")
+s1_key_cmp(mem: RtkMem, a: int, b: int, kkind: int) -> int = key_cmp_raw(mem, a, b, kkind);
+
+/// Allocates a new flat-memory `Map` (`RC = 1`, initial capacity 8 buckets) in [mem].
+@export_c("s1_map_new")
+s1_map_new(mem: RtkMem) -> RtkRes = tbl_alloc(mem, MAP_AUX, TBL_INIT_CAP, 0);
+
+/// Returns the canonical zero-allocation empty `Map` sentinel (`val = 0`) in [mem].
+@export_c("s1_map_empty")
+s1_map_empty(mem: RtkMem) -> RtkRes = RtkRes(mem:, val: 0, err: RTK_OK);
+
+/// Inserts or updates `[key -> val]` in `Map` [m_ptr] (CoW-safe; auto-allocates from empty & rehashes).
+@export_c("s1_map_set")
+s1_map_set(mem: RtkMem, m_ptr: int, key: int, val: int, kkind: int) -> RtkRes = tbl_put(
+    mem,
+    m_ptr,
+    key,
+    val,
+    kkind,
+    MAP_AUX,
+);
+
+/// Looks up [key] in `Map` [m_ptr]; returns `tag = 0` with `.val` on hit, or `tag = nf_tag` on miss.
+@export_c("s1_map_get")
+s1_map_get(mem: RtkMem, m_ptr: int, key: int, kkind: int, nf_tag: int) -> S1WordRes = tbl_get_word(
+    mem,
+    m_ptr,
+    key,
+    kkind,
+    nf_tag,
+    MAP_AUX,
+);
+
+/// Returns `1` iff [key] exists in `Map` [m_ptr], else `0`.
+@export_c("s1_map_has")
+s1_map_has(mem: RtkMem, m_ptr: int, key: int, kkind: int) -> int = tbl_has(mem, m_ptr, key, kkind, MAP_AUX);
+
+/// Deletes [key] from `Map` [m_ptr] if present (CoW-safe; tombstone preserves probe chains).
+@export_c("s1_map_del")
+s1_map_del(mem: RtkMem, m_ptr: int, key: int, kkind: int) -> RtkRes = tbl_del(
+    mem,
+    m_ptr,
+    key,
+    kkind,
+    MAP_AUX,
+);
+
+/// Returns live entry count of `Map` [m_ptr] (`0` on empty/null/invalid).
+@export_c("s1_map_len")
+s1_map_len(mem: RtkMem, m_ptr: int) -> int = tbl_len(mem, m_ptr, MAP_AUX);
+
+// =========================================================================
+// 2. Exported Compiler-Emitted Set ABI (`@export_c`)
+// =========================================================================
+
+/// Allocates a new flat-memory `Set` (`RC = 1`, initial capacity 8 buckets) in [mem].
+@export_c("s1_set_new")
+s1_set_new(mem: RtkMem) -> RtkRes = tbl_alloc(mem, SET_AUX, TBL_INIT_CAP, 0);
+
+/// Returns the canonical zero-allocation empty `Set` sentinel (`val = 0`) in [mem].
+@export_c("s1_set_empty")
+s1_set_empty(mem: RtkMem) -> RtkRes = RtkRes(mem:, val: 0, err: RTK_OK);
+
+/// Adds [key] to `Set` [s_ptr] (idempotent, CoW-safe; auto-allocates from empty & rehashes).
+@export_c("s1_set_add")
+s1_set_add(mem: RtkMem, s_ptr: int, key: int, kkind: int) -> RtkRes = tbl_put(
+    mem,
+    s_ptr,
+    key,
+    1,
+    kkind,
+    SET_AUX,
+);
+
+/// Returns `1` iff [key] exists in `Set` [s_ptr], else `0`.
+@export_c("s1_set_has")
+s1_set_has(mem: RtkMem, s_ptr: int, key: int, kkind: int) -> int = tbl_has(mem, s_ptr, key, kkind, SET_AUX);
+
+/// Removes [key] from `Set` [s_ptr] if present (CoW-safe; tombstone preserves probe chains).
+@export_c("s1_set_del")
+s1_set_del(mem: RtkMem, s_ptr: int, key: int, kkind: int) -> RtkRes = tbl_del(
+    mem,
+    s_ptr,
+    key,
+    kkind,
+    SET_AUX,
+);
+
+/// Returns live element count of `Set` [s_ptr] (`0` on empty/null/invalid).
+@export_c("s1_set_len")
+s1_set_len(mem: RtkMem, s_ptr: int) -> int = tbl_len(mem, s_ptr, SET_AUX);
+
+// =========================================================================
+// 3. Lifecycle & Static-Harness Interop Helpers (Non-Circular)
+// =========================================================================
+
+/// Drops one Perceus reference to `Map` [m_ptr], reclaiming bucket table and header at `RC == 1`.
+s1_coll_map_drop(mem: RtkMem, m_ptr: int) -> RtkRes = tbl_drop(mem, m_ptr, MAP_AUX);
+
+/// Drops one Perceus reference to `Set` [s_ptr], reclaiming bucket table and header at `RC == 1`.
+s1_coll_set_drop(mem: RtkMem, s_ptr: int) -> RtkRes = tbl_drop(mem, s_ptr, SET_AUX);
+
+/// Initializes a fresh Tier-0 `RtkMem` kernel arena of [size_bytes] for zero-C-shim execution.
+s1_coll_mem_init(size_bytes: int, strict: int) -> RtkMem = rtk_kernel_init(
+    rtk_mem_new(size_bytes),
+    strict != 0,
+);
+
+/// Pure scalar 64-bit key comparison (`-1`, `0`, `1`) with zero memory dependency.
+s1_coll_key_cmp_i64(a: int, b: int) -> int = cmp_i64(a, b);
+
+/// Field extractors for `RtkRes` and `S1WordRes` used by static zero-C-shim harnesses.
+s1_coll_res_mem(r: RtkRes) -> RtkMem = r.mem;
+
+s1_coll_res_val(r: RtkRes) -> int = r.val;
+
+s1_coll_res_err(r: RtkRes) -> int = r.err;
+
+s1_coll_wres_mem(r: S1WordRes) -> RtkMem = r.mem;
+
+s1_coll_wres_tag(r: S1WordRes) -> int = r.tag;
+
+s1_coll_wres_val(r: S1WordRes) -> int = r.val;
+
+s1_coll_wres_err(r: S1WordRes) -> int = r.err;
+
+s1_coll_mem_store_u8(mem: RtkMem, addr: int, val: int) -> RtkMem = __rt_store_u8(mem, addr, val);
+
+s1_coll_mem_store_u64(mem: RtkMem, addr: int, val: int) -> RtkMem = __rt_store_u64(mem, addr, val);
+
+s1_coll_mem_base(mem: RtkMem) -> int = mem.base;
+
+s1_coll_mem_dev_base(mem: RtkMem) -> int = mem.dev_base;
+
+s1_coll_rc_dup(mem: RtkMem, ptr: int) -> RtkRes = rtk_rc_dup(mem, ptr);
+
+s1_coll_live_zero(mem: RtkMem) -> int = if rtk_verify_live_zero(mem) then 1 else 0;
