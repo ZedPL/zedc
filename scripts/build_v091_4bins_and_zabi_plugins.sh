@@ -20,16 +20,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 BUILD_DYNLIBS_SCRIPT="${REPO_ROOT}/scripts/build_backend_dynlibs.sh"
+BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
 ENTITLEMENTS_PLIST="${REPO_ROOT}/packaging/macos/entitlements.plist"
-RT_SHIM_C="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
-MCP_TTY_BRIDGE_C="${REPO_ROOT}/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 
 OUT_DIR=""
 TARGET="auto"
 COMPILER_BIN=""
 CC_BIN=""
-RT_SHIM_OBJ=""
-MAIN_SHIM_OBJ=""
+LD_BIN="${ZED_LD:-}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+ZERO_C_SHIM=1
+SKIP_PLUGINS=0
+ALLOW_C_PLUGINS=0
 BUILD_MODE="full"
 LIBDIR_NAME="lib"
 MACOS_SIGNER="auto"
@@ -76,9 +79,14 @@ Options:
   --target <slug>           auto (current host target) | wasm32-wasi (default: auto;
                             native target slugs are accepted only when matching the host)
   --compiler <bin>          Zed compiler path (default: /tmp/stage2_latest or zedc)
-  --cc <bin>                C99 compiler/linker override
-  --rt-shim <path>          Prebuilt rt_shim.o (optional; built from rt_shim.c if omitted)
-  --main-shim <path>        Prebuilt main_shim.o for --mode bins (optional)
+  --zero-c-shim             DEFAULT (mandatory): link pure-Zed binaries via ld.lld/ld -static
+                            -nostdlib against libzed_rt_pure.a + zed_start.o (0 C shims)
+  --ld <bin>                Pure static ELF linker override (ld.lld or ld; refuses C compilers)
+  --pure-rt-archive <path>  Prebuilt pure-Zed libzed_rt_pure.a (or ZED_RT_PURE_ARCHIVE)
+  --pure-start-obj <path>   Prebuilt pure-Zed CRT-free zed_start.o (or ZED_START_OBJ)
+  --skip-plugins            Omit the 12 C-template ZABI v1 plugins (default in Zero-C-Shim)
+  --allow-c-plugins         Explicitly allow C-template compilation of the 12 ZABI v1 plugins
+  --cc <bin>                C99 compiler override (allowed ONLY with --allow-c-plugins for plugins)
   --mode <full|bins>        Entrypoints: full (zedc_full/*_main.zed) or
                             bins (zed/selfhost/bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed)
   --rpm-libdir              Stage dynlibs under <out_dir>/lib64/zed/backends/ (RPM layout)
@@ -509,6 +517,65 @@ apply_macos_hardened_jit_no_xcode() {
   echo "  [macos-jit-signed] ${macho_path} (signer=${MACOS_SIGNER}, zero xcode-tools, allow-jit verified)"
 }
 
+is_forbidden_zero_c_shim_token() {
+  local raw="${1:-}"
+  local norm base
+  [ -n "$raw" ] || return 0
+  norm="$(printf '%s' "$raw" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+  base="$(basename "$norm")"
+  case "$norm" in
+    -l*|-*dynamic-linker*|-*libc*) return 0 ;;
+  esac
+  case "$base" in
+    *rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*) return 0 ;;
+    *.c|*.h|cc|gcc|clang|c++|g++|clang++|tcc|crt0.o|crt1.o|scrt1.o|rcrt1.o|gcrt1.o|crti.o|crtn.o|crtbegin.o|crtend.o) return 0 ;;
+  esac
+  return 1
+}
+
+resolve_zero_c_shim_ld() {
+  local cand="${LD_BIN:-}" base
+  if [ -n "$cand" ]; then
+    if is_forbidden_zero_c_shim_token "$cand"; then
+      die "--zero-c-shim forbids C compiler / C-shim linker '${cand}' (requires ld.lld or ld)"
+    fi
+    base="$(basename "$(printf '%s' "$cand" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')")"
+    case "$base" in
+      ld.lld|ld|ld.bfd|ld.lld-*) ;;
+      *) die "--zero-c-shim requires ld.lld or ld, refusing '${cand}'" ;;
+    esac
+    command -v "$cand" >/dev/null 2>&1 || die "--zero-c-shim linker not found on PATH: ${cand}"
+    printf '%s\n' "$cand"
+    return
+  fi
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return
+    fi
+  done
+  die "no pure static ELF linker (ld.lld or ld) found on PATH for --zero-c-shim"
+}
+
+verify_zero_c_shim_elf_binary() {
+  local exe_path="$1"
+  if command -v readelf >/dev/null 2>&1; then
+    if readelf -d "$exe_path" 2>&1 | grep -Fq "NEEDED"; then
+      die "Zero-C-Shim binary ${exe_path} has forbidden dynamic NEEDED dependencies"
+    fi
+    if readelf -l "$exe_path" 2>&1 | grep -Eq 'INTERP|DYNAMIC'; then
+      die "Zero-C-Shim binary ${exe_path} has forbidden PT_INTERP/PT_DYNAMIC"
+    fi
+  fi
+  if command -v nm >/dev/null 2>&1; then
+    local undefs bad_syms
+    undefs="$(nm -u "$exe_path" 2>/dev/null || true)"
+    [ -z "$undefs" ] || die "Zero-C-Shim binary ${exe_path} has unresolved undefined symbols"
+    bad_syms="$(nm "$exe_path" 2>/dev/null | awk '{print $NF}' | grep -E '(^|_)(rt_shim|mcp_tty_bridge|main_shim)($|_)|^__libc_start_main$' || true)"
+    [ -z "$bad_syms" ] || die "Zero-C-Shim binary ${exe_path} linked forbidden legacy C-shim/libc symbol(s): ${bad_syms}"
+  fi
+}
+
 verify_elf_plugin_exports() {
   local so_path="$1"
   if ! command -v nm >/dev/null 2>&1; then
@@ -531,8 +598,15 @@ while [ "$#" -gt 0 ]; do
     --target) TARGET="$2"; shift 2 ;;
     --compiler) COMPILER_BIN="$2"; shift 2 ;;
     --cc) CC_BIN="$2"; shift 2 ;;
-    --rt-shim) RT_SHIM_OBJ="$2"; shift 2 ;;
-    --main-shim) MAIN_SHIM_OBJ="$2"; shift 2 ;;
+    --ld) LD_BIN="$2"; shift 2 ;;
+    --pure-rt-archive) PURE_RT_ARCHIVE="$2"; shift 2 ;;
+    --pure-start-obj) PURE_START_OBJ="$2"; shift 2 ;;
+    --zero-c-shim) ZERO_C_SHIM=1; shift 1 ;;
+    --skip-plugins) SKIP_PLUGINS=1; shift 1 ;;
+    --allow-c-plugins) ALLOW_C_PLUGINS=1; shift 1 ;;
+    --rt-shim|--main-shim|--legacy-c-shim)
+      die "Zero-C-Shim is mandatory for production 4-bin builds; refusing legacy C-shim option '$1' (use --pure-rt-archive / --pure-start-obj)"
+      ;;
     --mode) BUILD_MODE="$2"; shift 2 ;;
     --rpm-libdir) LIBDIR_NAME="lib64"; shift 1 ;;
     --macos-signer) MACOS_SIGNER="$2"; shift 2 ;;
@@ -544,6 +618,16 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown argument: $1 (use --help)" ;;
   esac
 done
+
+if [ "$SKIP_PLUGINS" -eq 1 ] && [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
+  die "--skip-plugins and --allow-c-plugins cannot be combined"
+fi
+if [ -n "$PURE_RT_ARCHIVE" ] && is_forbidden_zero_c_shim_token "$PURE_RT_ARCHIVE"; then
+  die "--zero-c-shim forbids C-shim/libc archive path: ${PURE_RT_ARCHIVE}"
+fi
+if [ -n "$PURE_START_OBJ" ] && is_forbidden_zero_c_shim_token "$PURE_START_OBJ"; then
+  die "--zero-c-shim forbids C-shim/CRT startup object path: ${PURE_START_OBJ}"
+fi
 
 if [ -n "$SIGN_MACHO_ONLY" ]; then
   [ -f "$SIGN_MACHO_ONLY" ] || die "--sign-macho target not found: $SIGN_MACHO_ONLY"
@@ -626,21 +710,37 @@ for entry in "${BIN_ENTRIES[@]}"; do
 done
 
 BIN_DIR="${OUT_DIR}/bin"
+RT_DIR="${OUT_DIR}/${LIBDIR_NAME}/zed/rt"
 BACKENDS_DIR="${OUT_DIR}/${LIBDIR_NAME}/zed/backends"
+reject_bin_lib_path "$RT_DIR"
 reject_bin_lib_path "$BACKENDS_DIR"
 
+if [ "$DYNLIB_FMT" != "wasm" ] && [ "$TARGET" != "x86_64-linux" ]; then
+  die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux or wasm32-wasi (got: ${TARGET})"
+fi
+if [ -n "$CC_BIN" ] && [ "$ALLOW_C_PLUGINS" -ne 1 ]; then
+  die "--zero-c-shim forbids --cc '${CC_BIN}' for binary linking (use --ld ld.lld/ld; --cc is allowed only with --allow-c-plugins for C-template plugins)"
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "==> [dry-run] target=${TARGET} mode=${BUILD_MODE} out=${OUT_DIR}"
+  echo "==> [dry-run] target=${TARGET} mode=${BUILD_MODE} out=${OUT_DIR} zero_c_shim=${ZERO_C_SHIM} (DEFAULT)"
   echo "    bin_dir=${BIN_DIR}"
+  echo "    pure_rt_dir=${RT_DIR} (libzed_rt_pure.a + zed_start.o; ZERO legacy C shims)"
   echo "    backends_dir=${BACKENDS_DIR}"
   echo "    macos_signer=${MACOS_SIGNER} (zero xcode-tools, entitlements=${ENTITLEMENTS_PLIST})"
   echo "    binaries=4 (zedc${EXE_EXT}, zedc-cross${EXE_EXT}, zedi${EXE_EXT}, zedsh${EXE_EXT})"
-  echo "    plugins=12 (8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; MCUs need zero OS lib)"
+  if [ "$DYNLIB_FMT" = "wasm" ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
+    echo "    plugins=12 (8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; MCUs need zero OS lib)"
+  else
+    echo "    plugins=omitted (0 C compiler invocations; pass --allow-c-plugins to opt in to 12 C-template plugins)"
+  fi
   exit 0
 fi
 
 COMPILER_BIN="$(resolve_compiler)"
-CC_BIN="$(resolve_cc)"
+if [ "$DYNLIB_FMT" != "wasm" ]; then
+  LD_BIN="$(resolve_zero_c_shim_ld)"
+fi
 
 if [ "$VERIFY_ZED" -eq 1 ]; then
   echo "==> Typechecking 4 standalone entrypoints with ${COMPILER_BIN}..."
@@ -657,69 +757,66 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$BIN_DIR" "$BACKENDS_DIR"
+mkdir -p "$BIN_DIR"
 
-# Step 1: Build all 12 orthogonal ZABI v1 plugins into sibling <out>/<lib|lib64>/zed/backends/.
-echo "==> Building all 12 ZABI v1 plugins (format=${DYNLIB_FMT}, arch=${DYNLIB_ARCH})..."
-PLUGIN_STAGE="${WORK_DIR}/plugin_stage"
-BD_ARGS=(--out-dir "$PLUGIN_STAGE" --format "$DYNLIB_FMT" --arch "$DYNLIB_ARCH" --cc "$CC_BIN")
-if [ "$VERIFY_ZED" -eq 1 ]; then
-  BD_ARGS+=(--verify-zed --compiler "$COMPILER_BIN")
-fi
-bash "$BUILD_DYNLIBS_SCRIPT" "${BD_ARGS[@]}"
-
-for stem in "${CANONICAL_12_STEMS[@]}"; do
-  src_lib="${PLUGIN_STAGE}/lib/zed/backends/${stem}${DYLIB_EXT}"
-  dst_lib="${BACKENDS_DIR}/${stem}${DYLIB_EXT}"
-  [ -s "$src_lib" ] || die "missing built ZABI v1 plugin: ${src_lib}"
-  cp "$src_lib" "$dst_lib"
-  if [ "$DYNLIB_FMT" = "wasm" ]; then
-    chmod 0644 "$dst_lib"
-  else
-    chmod 0755 "$dst_lib"
+# Step 1: Build all 12 orthogonal ZABI v1 plugins (WASM always pure; native only with --allow-c-plugins).
+BUILT_PLUGINS=0
+if [ "$DYNLIB_FMT" = "wasm" ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
+  mkdir -p "$BACKENDS_DIR"
+  echo "==> Building all 12 ZABI v1 plugins (format=${DYNLIB_FMT}, arch=${DYNLIB_ARCH})..."
+  PLUGIN_STAGE="${WORK_DIR}/plugin_stage"
+  BD_ARGS=(--out-dir "$PLUGIN_STAGE" --format "$DYNLIB_FMT" --arch "$DYNLIB_ARCH")
+  if [ "$DYNLIB_FMT" != "wasm" ]; then
+    CC_BIN="$(resolve_cc)"
+    BD_ARGS+=(--cc "$CC_BIN")
   fi
-  verify_binary_format_and_arch "$dst_lib" "$DYNLIB_FMT" "$DYNLIB_ARCH"
-  if [ "$VERIFY_PLUGINS" -eq 1 ] && [ "$DYNLIB_FMT" = "elf" ]; then
-    verify_elf_plugin_exports "$dst_lib"
+  if [ "$VERIFY_ZED" -eq 1 ]; then
+    BD_ARGS+=(--verify-zed --compiler "$COMPILER_BIN")
   fi
-done
+  bash "$BUILD_DYNLIBS_SCRIPT" "${BD_ARGS[@]}"
 
-# Step 2: Prepare deterministic C runtime shims (zero -lm bloat for full mode).
-if [ -n "$RT_SHIM_OBJ" ]; then
-  [ -s "$RT_SHIM_OBJ" ] || die "specified --rt-shim not found or empty: $RT_SHIM_OBJ"
+  for stem in "${CANONICAL_12_STEMS[@]}"; do
+    src_lib="${PLUGIN_STAGE}/lib/zed/backends/${stem}${DYLIB_EXT}"
+    dst_lib="${BACKENDS_DIR}/${stem}${DYLIB_EXT}"
+    [ -s "$src_lib" ] || die "missing built ZABI v1 plugin: ${src_lib}"
+    cp "$src_lib" "$dst_lib"
+    if [ "$DYNLIB_FMT" = "wasm" ]; then
+      chmod 0644 "$dst_lib"
+    else
+      chmod 0755 "$dst_lib"
+    fi
+    verify_binary_format_and_arch "$dst_lib" "$DYNLIB_FMT" "$DYNLIB_ARCH"
+    if [ "$VERIFY_PLUGINS" -eq 1 ] && [ "$DYNLIB_FMT" = "elf" ]; then
+      verify_elf_plugin_exports "$dst_lib"
+    fi
+  done
+  BUILT_PLUGINS=1
 else
-  RT_SHIM_OBJ="${WORK_DIR}/rt_shim.o"
-  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$RT_SHIM_OBJ"
+  echo "==> Omitting 12 C-template ZABI v1 plugins under Zero-C-Shim default (0 C compiler invocations; pass --allow-c-plugins to opt in)"
 fi
 
-if [ -n "$MAIN_SHIM_OBJ" ]; then
-  [ -s "$MAIN_SHIM_OBJ" ] || die "specified --main-shim not found or empty: $MAIN_SHIM_OBJ"
-else
-  ENTRY_C="${WORK_DIR}/entry_main.c"
-  cat > "$ENTRY_C" <<'EOF'
-#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    return (int)zed_main(0);
-}
-EOF
-  MAIN_SHIM_OBJ="${WORK_DIR}/entry_main.o"
-  "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "$ENTRY_C" -o "$MAIN_SHIM_OBJ"
+# Step 2: Stage pure-Zed Zero-C-Shim static runtime (libzed_rt_pure.a + zed_start.o).
+STAGED_PURE_AR=""
+STAGED_PURE_START=""
+if [ "$DYNLIB_FMT" != "wasm" ]; then
+  [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: ${BUILD_RELEASE_SCRIPT}"
+  RT_STAGE_PREFIX="${WORK_DIR}/pure_rt_stage"
+  STAGE_ARGS=(stage-pure-rt --stage-dir "$RT_STAGE_PREFIX" --compiler "$COMPILER_BIN")
+  [ -n "$PURE_RT_ARCHIVE" ] && STAGE_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
+  [ -n "$PURE_START_OBJ" ] && STAGE_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
+  bash "$BUILD_RELEASE_SCRIPT" "${STAGE_ARGS[@]}"
+  mkdir -p "$RT_DIR"
+  cp "${RT_STAGE_PREFIX}/lib/zed/rt/libzed_rt_pure.a" "${RT_DIR}/libzed_rt_pure.a"
+  cp "${RT_STAGE_PREFIX}/lib/zed/rt/zed_start.o" "${RT_DIR}/zed_start.o"
+  chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
+  STAGED_PURE_AR="${RT_DIR}/libzed_rt_pure.a"
+  STAGED_PURE_START="${RT_DIR}/zed_start.o"
 fi
 
-EXTRA_OBJS=("$RT_SHIM_OBJ" "$MAIN_SHIM_OBJ")
-if [ -f "$MCP_TTY_BRIDGE_C" ]; then
-  TTY_OBJ="${WORK_DIR}/mcp_tty_bridge.o"
-  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE_C" -o "$TTY_OBJ"
-  EXTRA_OBJS+=("$TTY_OBJ")
-fi
-
-# Step 3: Compile & link all 4 standalone binaries deterministically (NEVER symlinks).
-echo "==> Compiling 4 standalone binaries (mode=${BUILD_MODE}, target=${TARGET})..."
+# Step 3: Compile & link all 4 standalone binaries deterministically via pure-Zed Zero-C-Shim (NEVER symlinks).
+echo "==> Compiling 4 standalone Zero-C-Shim binaries (mode=${BUILD_MODE}, target=${TARGET})..."
 for entry in "${BIN_ENTRIES[@]}"; do
-  IFS='|' read -r bname brel bkind <<< "$entry"
+  IFS='|' read -r bname brel _bkind <<< "$entry"
   src_zed="${REPO_ROOT}/${brel}"
   obj_out="${WORK_DIR}/${bname}.o"
   bin_out="${BIN_DIR}/${bname}${EXE_EXT}"
@@ -730,25 +827,15 @@ for entry in "${BIN_ENTRIES[@]}"; do
   else
     ZED_S1_VERIFY_LIVE_ZERO=1 "$COMPILER_BIN" emit-obj "$src_zed" "$obj_out"
     [ -s "$obj_out" ] || die "emit-obj produced empty object for ${bname}"
-    if [ "$DYNLIB_FMT" = "macho" ]; then
-      LINK_FLAGS=(-O2 -g0 -fno-strict-aliasing)
-      if [ "$bkind" = "cross" ]; then
-        LINK_FLAGS+=(-Wl,-rpath,@executable_path/../lib/zed/backends -Wl,-rpath,@executable_path/../lib64/zed/backends)
+    for tok in "$LD_BIN" "$STAGED_PURE_START" "$STAGED_PURE_AR" "$obj_out" "$bin_out"; do
+      if is_forbidden_zero_c_shim_token "$tok"; then
+        die "Zero-C-Shim link refused forbidden C-shim/libc token: ${tok}"
       fi
-      "$CC_BIN" "${LINK_FLAGS[@]}" "$obj_out" "${EXTRA_OBJS[@]}" -o "$bin_out"
-      strip -x "$bin_out" 2>/dev/null || true
-      apply_macos_hardened_jit_no_xcode "$bin_out" "org.zedpl.${bname}"
-    elif [ "$DYNLIB_FMT" = "pe" ]; then
-      "$CC_BIN" -O2 -g0 -fno-strict-aliasing -s "$obj_out" "${EXTRA_OBJS[@]}" -o "$bin_out"
-    else
-      LINK_FLAGS=(-O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s)
-      LINK_LIBS=(-lm -lpthread -ldl)
-      if [ "$bkind" = "cross" ]; then
-        LINK_FLAGS+=(-Wl,-rpath,'$ORIGIN/../lib/zed/backends:$ORIGIN/../lib64/zed/backends')
-      fi
-      "$CC_BIN" "${LINK_FLAGS[@]}" "$obj_out" "${EXTRA_OBJS[@]}" "${LINK_LIBS[@]}" -o "$bin_out"
-    fi
+    done
+    "$LD_BIN" -static -nostdlib --build-id=none -s -e _start \
+      "$STAGED_PURE_START" "$obj_out" --start-group "$STAGED_PURE_AR" --end-group -o "$bin_out"
     chmod 0755 "$bin_out"
+    verify_zero_c_shim_elf_binary "$bin_out"
   fi
   [ -f "$bin_out" ] && [ ! -L "$bin_out" ] && [ -s "$bin_out" ] \
     || die "failed to produce standalone regular binary: ${bin_out}"
@@ -756,9 +843,12 @@ for entry in "${BIN_ENTRIES[@]}"; do
   echo "  [built] ${bin_out} ($(wc -c < "$bin_out" | tr -d '[:space:]') bytes)"
 done
 
-# Step 4: Enforce final non-bin/lib layout & write deterministic SHA256SUMS.txt.
+# Step 4: Enforce final non-bin/lib & zero-C-shim layout & write deterministic SHA256SUMS.txt.
 [ ! -e "${BIN_DIR}/lib" ] || die "forbidden ${BIN_DIR}/lib directory detected!"
 [ ! -e "${BIN_DIR}/lib64" ] || die "forbidden ${BIN_DIR}/lib64 directory detected!"
+if find "$OUT_DIR" -maxdepth 4 \( -name 'rt_shim.o' -o -name 'rt_shim.c' -o -name 'rt_shim_ecs_v091.h' -o -name 'mcp_tty_bridge.c' \) | grep -q .; then # forbidden legacy C-shim guard
+  die "forbidden legacy C shim artifact detected in ${OUT_DIR}"
+fi
 
 SUMS_FILE="${OUT_DIR}/SHA256SUMS.txt"
 : > "$SUMS_FILE"
@@ -766,13 +856,21 @@ for bname in zedc zedc-cross zedi zedsh; do
   rel="bin/${bname}${EXE_EXT}"
   printf '%s  %s\n' "$(sha256_file "${OUT_DIR}/${rel}")" "$rel" >> "$SUMS_FILE"
 done
-for stem in "${CANONICAL_12_STEMS[@]}"; do
-  rel="${LIBDIR_NAME}/zed/backends/${stem}${DYLIB_EXT}"
-  printf '%s  %s\n' "$(sha256_file "${OUT_DIR}/${rel}")" "$rel" >> "$SUMS_FILE"
-done
+if [ -n "$STAGED_PURE_AR" ]; then
+  for rt_f in libzed_rt_pure.a zed_start.o; do
+    rel="${LIBDIR_NAME}/zed/rt/${rt_f}"
+    printf '%s  %s\n' "$(sha256_file "${OUT_DIR}/${rel}")" "$rel" >> "$SUMS_FILE"
+  done
+fi
+if [ "$BUILT_PLUGINS" -eq 1 ]; then
+  for stem in "${CANONICAL_12_STEMS[@]}"; do
+    rel="${LIBDIR_NAME}/zed/backends/${stem}${DYLIB_EXT}"
+    printf '%s  %s\n' "$(sha256_file "${OUT_DIR}/${rel}")" "$rel" >> "$SUMS_FILE"
+  done
+fi
 
-if [ "$VERIFY_PLUGINS" -eq 1 ]; then
-  echo "==> Build complete: 4 standalone binaries + 12 ZABI v1 plugins verified in ${OUT_DIR}"
+if [ "$BUILT_PLUGINS" -eq 1 ] && [ "$VERIFY_PLUGINS" -eq 1 ]; then
+  echo "==> Build complete: 4 Zero-C-Shim standalone binaries + 12 ZABI v1 plugins verified in ${OUT_DIR}"
 else
-  echo "==> Build complete: 4 standalone binaries + 12 ZABI v1 plugins built (--skip-plugin-verify) in ${OUT_DIR}"
+  echo "==> Build complete: 4 Zero-C-Shim standalone binaries staged in ${OUT_DIR}"
 fi

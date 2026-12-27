@@ -166,9 +166,13 @@ check_zabi_dynlib_modules() {
 
 check_os_dynlib_bridge() {
   local bridge="${REPO_ROOT}/zed/selfhost/zedc_full/os_dynlib.zed"
-  local rt_shim="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
+  local gap_os="${REPO_ROOT}/zed/prelude/rt_exports_s1_gap/s1_gap_os_cli.zed"
+  local gap_fs="${REPO_ROOT}/zed/prelude/rt_exports_s1_gap/s1_gap_fs.zed"
+  local tail_dl="${REPO_ROOT}/zed/prelude/rt_exports_s1_tail/s1_tail_dl_zabi_abi.zed"
   [ -s "$bridge" ] || { echo "missing or empty: zed/selfhost/zedc_full/os_dynlib.zed" >&2; return 1; }
-  [ -s "$rt_shim" ] || { echo "missing or empty: zed/selfhost/stage1_driver/rt_shim.c" >&2; return 1; }
+  [ -s "$gap_os" ] || { echo "missing or empty: ${gap_os}" >&2; return 1; }
+  [ -s "$gap_fs" ] || { echo "missing or empty: ${gap_fs}" >&2; return 1; }
+  [ -s "$tail_dl" ] || { echo "missing or empty: ${tail_dl}" >&2; return 1; }
   local sym
   for sym in \
     s1_self_exe_path \
@@ -181,9 +185,11 @@ check_os_dynlib_bridge() {
     s1_zabi_call_backend_v1 \
     s1_mprotect_ro; do
     grep -Fq "\"${sym}\"" "$bridge" || { echo "os_dynlib.zed missing @foreign binding: ${sym}" >&2; return 1; }
-    grep -Fq "${sym}(" "$rt_shim" || { echo "rt_shim.c missing ZABI v1 primitive: ${sym}" >&2; return 1; }
+    grep -Fq "@export_c(\"${sym}\")" "$gap_os" "$gap_fs" "$tail_dl" || {
+      echo "pure-Zed runtime exports missing ZABI v1 primitive @export_c(\"${sym}\")" >&2
+      return 1
+    }
   done
-  grep -Fq 'typedef struct ZedRtContextV1' "$rt_shim" || { echo "rt_shim.c missing ZedRtContextV1 struct" >&2; return 1; }
   for sym in \
     backend_prefix_from_exe_dir \
     collect_backend_search_dirs_from_exe_dir \
@@ -196,7 +202,12 @@ check_os_dynlib_bridge() {
     'str_ends_with(d, "/bin")'; do
     grep -Fq "$sym" "$bridge" || { echo "os_dynlib.zed missing required ZABI v1 loader symbol/path: ${sym}" >&2; return 1; }
   done
-  echo "verified zed/selfhost/zedc_full/os_dynlib.zed and rt_shim.c ZABI v1 primitives + non-bin/lib search paths"
+  echo "verified zed/selfhost/zedc_full/os_dynlib.zed and pure-Zed rt_exports_s1_{gap,tail} ZABI v1 primitives + non-bin/lib search paths"
+}
+
+check_zero_c_shim_cutover_defaults() {
+  python3 "${REPO_ROOT}/scripts/cutover_delete_c_shims_dryrun.py" --audit-only --compact-entries >/dev/null
+  echo "verified Zero-C-Shim default cutover audit (0 non-test production C-shim callers across zed/selfhost/** and scripts/**)"
 }
 
 check_install_sh_prefix_normalization() {
@@ -236,14 +247,14 @@ check_install_sh_prefix_normalization() {
   target="${arch_tag}-${os_tag}"
   archive_name="zedpl-v0.9.1-${target}.tar.xz"
   local stage_root="${sandbox}/pkg/zedpl-v0.9.1-${target}"
-  mkdir -p "${stage_root}/bin" "${stage_root}/lib/zed/backends" "${stage_root}/share/zed"
+  mkdir -p "${stage_root}/bin" "${stage_root}/lib/zed/backends" "${stage_root}/lib/zed/rt"
   local bin_name
   for bin_name in zedc zedc-cross zedi zedsh; do
     printf '#!/usr/bin/env sh\necho "%s 0.9.1"\n' "$bin_name" > "${stage_root}/bin/${bin_name}"
     chmod 0755 "${stage_root}/bin/${bin_name}"
   done
-  printf 'MOCK_RT_OBJ' > "${stage_root}/lib/zed/rt_shim.o"
-  printf '/* mock rt_shim.c */\n' > "${stage_root}/share/zed/rt_shim.c"
+  printf '!<arch>\nMOCK_PURE_RT_ARCHIVE' > "${stage_root}/lib/zed/rt/libzed_rt_pure.a"
+  printf 'MOCK_PURE_START_OBJ' > "${stage_root}/lib/zed/rt/zed_start.o"
   printf 'MOCK_BE' > "${stage_root}/lib/zed/backends/libzed_be_x64${dylib_ext}"
   printf 'MOCK_OS' > "${stage_root}/lib/zed/backends/libzed_os_linux${dylib_ext}"
   tar -C "${sandbox}/pkg" -cJf "${sandbox}/srv/${archive_name}" "zedpl-v0.9.1-${target}"
@@ -267,12 +278,9 @@ check_install_sh_prefix_normalization() {
     ZED_INSTALL_DIR="$inst_dir" \
     ZED_DOWNLOAD_BASE_URL="file://${sandbox}/srv" \
     ZED_REQUIRE_CROSS=1 \
-    ZED_REQUIRE_RT_SHIM=1 \
     ZED_REQUIRE_BACKENDS=1 \
       sh "$inst_sh" >/dev/null
     [ -x "${expected_prefix}/bin/zedc" ] || { echo "missing installed ${expected_prefix}/bin/zedc" >&2; return 1; }
-    [ -s "${expected_prefix}/lib/zed/rt_shim.o" ] || { echo "missing sibling ${expected_prefix}/lib/zed/rt_shim.o" >&2; return 1; }
-    [ -s "${expected_prefix}/share/zed/rt_shim.c" ] || { echo "missing sibling ${expected_prefix}/share/zed/rt_shim.c" >&2; return 1; }
     [ ! -e "${expected_prefix}/bin/lib" ] || { echo "FORBIDDEN bin/lib directory created under ${expected_prefix}/bin/lib" >&2; return 1; }
     [ ! -e "${expected_prefix}/bin/lib64" ] || { echo "FORBIDDEN bin/lib64 directory created under ${expected_prefix}/bin/lib64" >&2; return 1; }
     if [ -d "${expected_prefix}/lib/zed/backends" ]; then
@@ -565,6 +573,7 @@ run_gate "version-sync:build_pure_zed_release.sh" bash "${REPO_ROOT}/scripts/bui
 run_gate "branding:zedpl-only" check_branding
 run_gate "zabi:zed/lib/dynlib-v1-modules" check_zabi_dynlib_modules
 run_gate "zabi:zed/selfhost/zedc_full/os_dynlib.zed" check_os_dynlib_bridge
+run_gate "zero-c-shim:cutover-defaults-audit" check_zero_c_shim_cutover_defaults
 run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
 run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
 run_gate "option2-e2e:scripts/tests/test_two_binary_release_e2e.sh" check_option2_two_binary_release_e2e_manifest

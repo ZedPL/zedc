@@ -197,144 +197,9 @@ STANDALONE_BIN_SPECS: tuple[dict[str, Any], ...] = (
     },
 )
 
-RTG_MAIN_SHIM_C = r"""
-#include <stdint.h>
-#include <stdio.h>
-
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-extern int64_t s1_rc_live_objects(void);
-
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    int64_t rc = zed_main(0);
-    int64_t live = s1_rc_live_objects();
-    printf("BINS_MATRIX_RTG rc=%lld live=%lld\n", (long long)rc, (long long)live);
-    if (rc != 0) {
-        return (rc >= 1 && rc <= 120) ? (int)rc : 120;
-    }
-    if (live != 0) {
-        fprintf(stderr, "LEAK_DETECTED: live_objects=%lld\n", (long long)live);
-        return 86;
-    }
-    return 0;
-}
-"""
-
-FULL_ENTRY_MAIN_C = r"""
-#include <stdint.h>
-
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    return (int)zed_main(0);
-}
-"""
-
-SMOKE_CLI_DRIVER_1_C = r"""
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t s1_argv_get(void);
-extern int64_t s1_stdout_write(int64_t s);
-extern int64_t s1_stderr_write(int64_t s);
-extern void s1_rc_drop(int64_t p);
-extern int64_t SMOKE_DISPATCH_FN(int64_t argv);
-
-/* P59: only implemented metadata/help queries may return 0 in smoke-mode binaries. */
-static int p59_is_supported_smoke_query(int argc, char **argv) {
-    if (argc < 2) return 0;
-    const char *a = argv[1];
-    if (argc == 2 && (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0 || strcmp(a, "version") == 0
-        || strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0 || strcmp(a, "help") == 0
-        || strcmp(a, "targets") == 0 || strcmp(a, "--list-backends") == 0 || strcmp(a, "list-backends") == 0)) {
-        return 1;
-    }
-    if (argc == 3 && (strcmp(a, "targets") == 0 || strcmp(a, "list-backends") == 0)
-        && strcmp(argv[2], "--json") == 0) {
-        return 1;
-    }
-    return 0;
-}
-
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    int64_t av = s1_argv_get();
-    int64_t out = SMOKE_DISPATCH_FN(av);
-    const int64_t *f = (const int64_t *)(uintptr_t)out;
-    int64_t rc = f[0], so = f[1], se = f[2];
-    if (rc == 0 && !p59_is_supported_smoke_query(argc, argv)) {
-        fprintf(stderr, "error: %s smoke-mode binary cannot execute '%s' (not implemented; rebuild with --bin-mode full)\n",
-                argc > 0 ? argv[0] : "zed", argc > 1 ? argv[1] : "<stdin>");
-        rc = 2;
-    } else {
-        if (so && *(const int64_t *)(uintptr_t)so > 0) {
-            s1_stdout_write(so);
-        }
-        if (se && *(const int64_t *)(uintptr_t)se > 0) {
-            s1_stderr_write(se);
-        }
-    }
-    s1_rc_drop(out);
-    if (SMOKE_DROP_AV) {
-        s1_rc_drop(av);
-    }
-    return (int)rc;
-}
-"""
-
-SMOKE_CLI_DRIVER_3_C = r"""
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t s1_argv_get(void);
-extern int64_t s1_str_empty(void);
-extern int64_t s1_stdout_write(int64_t s);
-extern int64_t s1_stderr_write(int64_t s);
-extern void s1_rc_drop(int64_t p);
-extern int64_t SMOKE_DISPATCH_FN(int64_t argv, int64_t is_tty, int64_t stdin_txt);
-
-/* P59: only implemented metadata/help queries may return 0 in smoke-mode binaries. */
-static int p59_is_supported_smoke_query(int argc, char **argv) {
-    if (argc != 2) return 0;
-    const char *a = argv[1];
-    return strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0 || strcmp(a, "version") == 0
-        || strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0 || strcmp(a, "help") == 0;
-}
-
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    int64_t av = s1_argv_get();
-    int64_t empty = s1_str_empty();
-    int64_t out = SMOKE_DISPATCH_FN(av, 0, empty);
-    const int64_t *f = (const int64_t *)(uintptr_t)out;
-    int64_t rc = f[0], so = f[1], se = f[2];
-    if (rc == 0 && !p59_is_supported_smoke_query(argc, argv)) {
-        fprintf(stderr, "error: %s smoke-mode binary cannot execute '%s' (not implemented; rebuild with --bin-mode full)\n",
-                argc > 0 ? argv[0] : "zed", argc > 1 ? argv[1] : "<stdin>");
-        rc = 2;
-    } else {
-        if (so && *(const int64_t *)(uintptr_t)so > 0) {
-            s1_stdout_write(so);
-        }
-        if (se && *(const int64_t *)(uintptr_t)se > 0) {
-            s1_stderr_write(se);
-        }
-    }
-    s1_rc_drop(out);
-    if (SMOKE_DROP_AV) {
-        s1_rc_drop(av);
-    }
-    s1_rc_drop(empty);
-    return (int)rc;
-}
-"""
+# Pure-Zed Zero-C-Shim is DEFAULT and mandatory for all standalone release binaries
+# (linked strictly against libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib;
+# zero rt_shim.c / mcp_tty_bridge.c / main_shim.c / libc).
 
 
 def run_cmd(
@@ -715,6 +580,26 @@ def verify_static_zero_c_shim_binary(exe_path: Path) -> None:
     ]
     if undefs:
         raise RuntimeError(f"{exe_path}: --zero-c-shim binary has unresolved undefs: {undefs[:10]}")
+    pure_predicates = frozenset({"rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"})
+    forbidden_sym_exact = frozenset(
+        {"malloc", "calloc", "realloc", "free", "printf", "fprintf", "puts", "fopen", "fclose", "exit", "_exit", "abort", "main"}
+    )
+    forbidden_sym_subs = ("rt_shim", "mcp_tty_bridge", "main_shim", "__libc_start_main", "glibc", "crt1", "scrt1")
+    all_syms: set[str] = set()
+    for line in run_cmd(["nm", str(exe_path)]).stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            all_syms.add(parts[2])
+        elif len(parts) == 2:
+            all_syms.add(parts[1])
+    bad_syms = sorted(
+        s
+        for s in all_syms
+        if s not in pure_predicates
+        and (s in forbidden_sym_exact or any(sub in s.lower() for sub in forbidden_sym_subs))
+    )
+    if bad_syms:
+        raise RuntimeError(f"{exe_path}: --zero-c-shim binary linked forbidden legacy C-shim/libc symbols: {bad_syms[:15]}")
 
 
 def resolve_cc() -> str:
@@ -722,18 +607,6 @@ def resolve_cc() -> str:
         if shutil.which(cand):
             return cand
     raise RuntimeError("no C99 compiler found on PATH (tried cc, gcc, clang)")
-
-
-def ensure_rt_shim_obj(repo_root: Path, cc_bin: str, work_dir: Path) -> Path:
-    rt_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-    if not rt_c.is_file():
-        raise RuntimeError(f"missing runtime shim source: {rt_c}")
-    out_o = work_dir / "rt_shim.o"
-    run_cmd(
-        [cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(rt_c), "-o", str(out_o)],
-        cwd=repo_root,
-    )
-    return out_o
 
 
 def check_style_and_dual_compilers(
@@ -1063,47 +936,6 @@ def check_4_entrypoints_and_12_plugins(
     }
 
 
-def run_native_rtg_suite(
-    repo_root: Path,
-    stage2_latest: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
-    work_dir: Path,
-) -> dict[str, Any]:
-    rtg_rel = "zed/selfhost/bins/standalone_verify/bins_matrix_rtg_tests.zed"
-    rtg_o = work_dir / "bins_matrix_rtg.o"
-    main_c = work_dir / "rtg_main.c"
-    main_o = work_dir / "rtg_main.o"
-    rtg_bin = work_dir / "bins_matrix_rtg_bin"
-
-    env_strict = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    run_cmd([str(stage2_latest), "emit-obj", rtg_rel, str(rtg_o)], cwd=repo_root, env=env_strict)
-    main_c.write_text(RTG_MAIN_SHIM_C, encoding="utf-8")
-    run_cmd([cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(main_c), "-o", str(main_o)])
-    run_cmd(
-        [
-            cc_bin,
-            "-O2",
-            "-g0",
-            "-no-pie",
-            "-fno-strict-aliasing",
-            str(rtg_o),
-            str(rt_shim_o),
-            str(main_o),
-            "-lm",
-            "-lpthread",
-            "-ldl",
-            "-o",
-            str(rtg_bin),
-        ]
-    )
-    proc = run_cmd([str(rtg_bin)], env=env_strict)
-    if "BINS_MATRIX_RTG rc=0 live=0" not in proc.stdout:
-        raise RuntimeError(f"unexpected RTG output:\n{proc.stdout}\n{proc.stderr}")
-    print("[3/6] Native RTG bins_matrix_rtg_tests.zed PASS (rc=0, live=0)")
-    return {"ok": True, "stdout": proc.stdout.strip()}
-
-
 def run_native_rtg_suite_zero_c_shim(
     repo_root: Path,
     stage2_latest: Path,
@@ -1348,18 +1180,18 @@ def verify_live_smoke_cli(bin_dir: Path) -> dict[str, Any]:
 def build_and_audit_4_bins(
     repo_root: Path,
     stage2_latest: Path,
-    cc_bin: str | None,
-    rt_shim_o: Path | None,
     work_dir: Path,
     out_prefix: Path | None,
     *,
     build_bins: bool,
     bin_mode: str,
-    zero_c_shim: bool = False,
+    zero_c_shim: bool = True,
     ld_bin: str | None = None,
     pure_rt_a: Path | None = None,
     pure_start_o: Path | None = None,
 ) -> dict[str, Any]:
+    if not zero_c_shim:
+        raise RuntimeError("Zero-C-Shim is mandatory for production 4-bin builds (legacy C shims forbidden)")
     env_strict = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
     target_prefix = out_prefix if (build_bins and out_prefix is not None) else work_dir / "smoke_prefix"
     bin_dir = target_prefix / "bin"
@@ -1374,13 +1206,12 @@ def build_and_audit_4_bins(
     else:
         src_key = "smoke_zed"
 
-    if zero_c_shim:
-        if not ld_bin or pure_rt_a is None or pure_start_o is None:
-            raise RuntimeError("--zero-c-shim requires ld_bin, pure_rt_a, and pure_start_o")
-        # P80: Fail fast BEFORE the long compile step if any entrypoint requires unresolved @foreign("c") symbols.
-        audit_zero_c_shim_precompile_closure(
-            repo_root, STANDALONE_BIN_SPECS, src_key, pure_rt_a, pure_start_o
-        )
+    if not ld_bin or pure_rt_a is None or pure_start_o is None:
+        raise RuntimeError("--zero-c-shim requires ld_bin, pure_rt_a, and pure_start_o")
+    # P80: Fail fast BEFORE the long compile step if any entrypoint requires unresolved @foreign("c") symbols.
+    audit_zero_c_shim_precompile_closure(
+        repo_root, STANDALONE_BIN_SPECS, src_key, pure_rt_a, pure_start_o
+    )
 
     def _emit_one(spec: dict[str, Any]) -> tuple[str, Path]:
         obj_p = work_dir / f"{spec['name']}.o"
@@ -1402,79 +1233,30 @@ def build_and_audit_4_bins(
     cli_result: dict[str, Any] = {"ok": True, "mode": "verify-only-smoke-link"}
     built_bins: list[dict[str, Any]] = []
 
-    if zero_c_shim:
-        if not ld_bin or pure_rt_a is None or pure_start_o is None:
-            raise RuntimeError("--zero-c-shim requires ld_bin, pure_rt_a, and pure_start_o")
-        for spec in STANDALONE_BIN_SPECS:
-            name = spec["name"]
-            exe_out = bin_dir / name
-            user_objs = [obj_paths[name]]
-            if not (build_bins and bin_mode == "full"):
-                drv_zed = work_dir / f"{name}_smoke_drv.zed"
-                drv_o = work_dir / f"{name}_smoke_drv.o"
-                tmpl = SMOKE_CLI_DRIVER_1_ZED if spec["smoke_arity"] == 1 else SMOKE_CLI_DRIVER_3_ZED
-                rendered = tmpl.replace("SMOKE_DISPATCH_FN", spec["smoke_fn"]).replace(
-                    "SMOKE_DROP_AV_BOOL", "true" if spec["smoke_drop_av"] else "false"
-                )
-                drv_zed.write_text(rendered, encoding="utf-8")
-                run_cmd(
-                    [str(stage2_latest), "emit-obj", str(drv_zed), str(drv_o)],
-                    cwd=repo_root,
-                    env=env_strict,
-                )
-                user_objs.append(drv_o)
-            audit_zero_c_shim_obj_closure(user_objs, pure_rt_a, pure_start_o)
-            link_cmd = build_zero_c_shim_link_cmd(ld_bin, pure_start_o, user_objs, pure_rt_a, exe_out)
-            run_cmd(link_cmd, cwd=repo_root)
-            os.chmod(exe_out, 0o755)
-            verify_static_zero_c_shim_binary(exe_out)
-            built_bins.append({"binary": name, "path": str(exe_out), "bytes": exe_out.stat().st_size})
-    else:
-        if not cc_bin or rt_shim_o is None:
-            raise RuntimeError("legacy C-shim mode requires cc_bin and rt_shim_o")
-        extra_objs = [rt_shim_o]
-        if build_bins and bin_mode == "full":
-            tty_c = repo_root / "zed/selfhost/zedc_full/mcp_tty_bridge.c"
-            if tty_c.is_file():
-                tty_o = work_dir / "mcp_tty_bridge.o"
-                run_cmd([cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(tty_c), "-o", str(tty_o)])
-                extra_objs.append(tty_o)
-
-        for spec in STANDALONE_BIN_SPECS:
-            name = spec["name"]
-            drv_c = work_dir / f"{name}_driver.c"
-            drv_o = work_dir / f"{name}_driver.o"
-            if build_bins and bin_mode == "full":
-                drv_c.write_text(FULL_ENTRY_MAIN_C, encoding="utf-8")
-            else:
-                tmpl = SMOKE_CLI_DRIVER_1_C if spec["smoke_arity"] == 1 else SMOKE_CLI_DRIVER_3_C
-                rendered = tmpl.replace("SMOKE_DISPATCH_FN", spec["smoke_fn"]).replace(
-                    "SMOKE_DROP_AV", "1" if spec["smoke_drop_av"] else "0"
-                )
-                drv_c.write_text(rendered, encoding="utf-8")
-            run_cmd([cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(drv_c), "-o", str(drv_o)])
-            exe_out = bin_dir / name
-            link_cmd = [
-                cc_bin,
-                "-O2",
-                "-g0",
-                "-no-pie",
-                "-fno-strict-aliasing",
-                "-Wl,--build-id=none",
-                str(obj_paths[name]),
-                str(drv_o),
-                *(str(o) for o in extra_objs),
-                "-lm",
-                "-lpthread",
-                "-ldl",
-                "-o",
-                str(exe_out),
-            ]
-            if name == "zedc-cross":
-                link_cmd.insert(5, "-Wl,-rpath,$ORIGIN/../lib/zed/backends:$ORIGIN/../lib64/zed/backends")
-            run_cmd(link_cmd)
-            os.chmod(exe_out, 0o755)
-            built_bins.append({"binary": name, "path": str(exe_out), "bytes": exe_out.stat().st_size})
+    for spec in STANDALONE_BIN_SPECS:
+        name = spec["name"]
+        exe_out = bin_dir / name
+        user_objs = [obj_paths[name]]
+        if not (build_bins and bin_mode == "full"):
+            drv_zed = work_dir / f"{name}_smoke_drv.zed"
+            drv_o = work_dir / f"{name}_smoke_drv.o"
+            tmpl = SMOKE_CLI_DRIVER_1_ZED if spec["smoke_arity"] == 1 else SMOKE_CLI_DRIVER_3_ZED
+            rendered = tmpl.replace("SMOKE_DISPATCH_FN", spec["smoke_fn"]).replace(
+                "SMOKE_DROP_AV_BOOL", "true" if spec["smoke_drop_av"] else "false"
+            )
+            drv_zed.write_text(rendered, encoding="utf-8")
+            run_cmd(
+                [str(stage2_latest), "emit-obj", str(drv_zed), str(drv_o)],
+                cwd=repo_root,
+                env=env_strict,
+            )
+            user_objs.append(drv_o)
+        audit_zero_c_shim_obj_closure(user_objs, pure_rt_a, pure_start_o)
+        link_cmd = build_zero_c_shim_link_cmd(ld_bin, pure_start_o, user_objs, pure_rt_a, exe_out)
+        run_cmd(link_cmd, cwd=repo_root)
+        os.chmod(exe_out, 0o755)
+        verify_static_zero_c_shim_binary(exe_out)
+        built_bins.append({"binary": name, "path": str(exe_out), "bytes": exe_out.stat().st_size})
 
     if not (build_bins and bin_mode == "full"):
         cli_result = verify_live_smoke_cli(bin_dir)
@@ -1486,13 +1268,12 @@ def build_and_audit_4_bins(
         cli_result = {"ok": True, "mode": "full-bins-version-help"}
 
     print(
-        f"[5/6] Built & nm-audited 4 standalone binaries ({bin_mode if build_bins else 'smoke-verify'}"
-        f"{', --zero-c-shim' if zero_c_shim else ''}) "
-        f"+ live --version/--help/--target CLI checks PASS (0 forbidden symbols)"
+        f"[5/6] Built & nm-audited 4 standalone binaries ({bin_mode if build_bins else 'smoke-verify'}, "
+        f"--zero-c-shim) + live --version/--help/--target CLI checks PASS (0 forbidden symbols)"
     )
     return {
         "ok": True,
-        "zero_c_shim": zero_c_shim,
+        "zero_c_shim": True,
         "bin_dir": str(bin_dir),
         "built_binaries": built_bins,
         "nm_symbol_audits": nm_audits,
@@ -1706,133 +1487,91 @@ def build_dry_run_plan(repo_root: Path, args: argparse.Namespace) -> dict[str, A
     backends_dir = out_prefix / "lib/zed/backends"
     src_key = "main_zed" if (args.build_bins and args.bin_mode == "full") else "smoke_zed"
 
-    if args.zero_c_shim:
-        ld_bin = resolve_zero_c_shim_linker(args.ld)
-        env_ar = os.environ.get("ZED_RT_PURE_ARCHIVE", "").strip()
-        env_st = os.environ.get("ZED_START_OBJ", "").strip()
-        explicit_ar = args.pure_rt_archive if args.pure_rt_archive is not None else (Path(env_ar) if env_ar else None)
-        explicit_st = args.pure_start_obj if args.pure_start_obj is not None else (Path(env_st) if env_st else None)
-        if explicit_ar is not None and is_forbidden_zero_c_shim_token(str(explicit_ar)):
-            raise RuntimeError(f"--zero-c-shim forbids C-shim/libc archive path: {explicit_ar}")
-        if explicit_st is not None and is_forbidden_zero_c_shim_token(str(explicit_st)):
-            raise RuntimeError(f"--zero-c-shim forbids C-shim/CRT startup path: {explicit_st}")
-        if args.pure_rt_archive is not None and not args.pure_rt_archive.is_file():
-            raise RuntimeError(f"missing --pure-rt-archive: {args.pure_rt_archive}")
-        if args.pure_start_obj is not None and not args.pure_start_obj.is_file():
-            raise RuntimeError(f"missing --pure-start-obj: {args.pure_start_obj}")
+    if not args.zero_c_shim:
+        raise RuntimeError("Zero-C-Shim is mandatory for production 4-bin builds (legacy C shims forbidden)")
 
-        rt_dir = out_prefix / "lib/zed/rt"
-        staged_ar = rt_dir / "libzed_rt_pure.a"
-        staged_st = rt_dir / "zed_start.o"
-        pure_rt_stage_cmd = [
-            "bash",
-            str(repo_root / "scripts/build_pure_zed_release.sh"),
-            "stage-pure-rt",
-            "--stage-dir",
-            str(out_prefix),
-            "--compiler",
-            str(args.stage2_latest),
-        ]
-        if explicit_ar is not None:
-            pure_rt_stage_cmd.extend(["--pure-rt-archive", str(explicit_ar)])
-        if explicit_st is not None:
-            pure_rt_stage_cmd.extend(["--pure-start-obj", str(explicit_st)])
+    ld_bin = resolve_zero_c_shim_linker(args.ld)
+    env_ar = os.environ.get("ZED_RT_PURE_ARCHIVE", "").strip()
+    env_st = os.environ.get("ZED_START_OBJ", "").strip()
+    explicit_ar = args.pure_rt_archive if args.pure_rt_archive is not None else (Path(env_ar) if env_ar else None)
+    explicit_st = args.pure_start_obj if args.pure_start_obj is not None else (Path(env_st) if env_st else None)
+    if explicit_ar is not None and is_forbidden_zero_c_shim_token(str(explicit_ar)):
+        raise RuntimeError(f"--zero-c-shim forbids C-shim/libc archive path: {explicit_ar}")
+    if explicit_st is not None and is_forbidden_zero_c_shim_token(str(explicit_st)):
+        raise RuntimeError(f"--zero-c-shim forbids C-shim/CRT startup path: {explicit_st}")
+    if args.pure_rt_archive is not None and not args.pure_rt_archive.is_file():
+        raise RuntimeError(f"missing --pure-rt-archive: {args.pure_rt_archive}")
+    if args.pure_start_obj is not None and not args.pure_start_obj.is_file():
+        raise RuntimeError(f"missing --pure-start-obj: {args.pure_start_obj}")
 
-        binary_plans: list[dict[str, Any]] = []
-        for spec in STANDALONE_BIN_SPECS:
-            name = spec["name"]
-            obj_p = Path(f"<work>/{name}.o")
-            user_objs = [obj_p]
-            if src_key != "main_zed":
-                user_objs.append(Path(f"<work>/{name}_smoke_drv.o"))
-            link_cmd = build_zero_c_shim_link_cmd(ld_bin, staged_st, user_objs, staged_ar, bin_dir / name)
-            binary_plans.append(
-                {
-                    "binary": name,
-                    "source": spec[src_key],
-                    "emit_cmd": [str(args.stage2_latest), "emit-obj", spec[src_key], str(obj_p)],
-                    "link_cmd": link_cmd,
-                    "staged_path": str(bin_dir / name),
-                }
-            )
+    rt_dir = out_prefix / "lib/zed/rt"
+    staged_ar = rt_dir / "libzed_rt_pure.a"
+    staged_st = rt_dir / "zed_start.o"
+    pure_rt_stage_cmd = [
+        "bash",
+        str(repo_root / "scripts/build_pure_zed_release.sh"),
+        "stage-pure-rt",
+        "--stage-dir",
+        str(out_prefix),
+        "--compiler",
+        str(args.stage2_latest),
+    ]
+    if explicit_ar is not None:
+        pure_rt_stage_cmd.extend(["--pure-rt-archive", str(explicit_ar)])
+    if explicit_st is not None:
+        pure_rt_stage_cmd.extend(["--pure-start-obj", str(explicit_st)])
 
-        plugins_mode = "c_template_explicit" if args.allow_c_plugins else "omitted_zero_c_shim"
-        plugins_note = (
-            "12 ZABI v1 backend plugins explicitly enabled via --allow-c-plugins "
-            "(compiled from C template via scripts/build_backend_dynlibs.sh; requires a C compiler)"
-            if args.allow_c_plugins
-            else "12 ZABI v1 backend plugins omitted under --zero-c-shim "
-            "(0 C compiler invocations; pass --allow-c-plugins to opt in to C-template plugin compilation)"
-        )
-        plan: dict[str, Any] = {
-            "schema": "zedpl.build_all_4_standalone_bins.dry_run.v1",
-            "dry_run": True,
-            "mode": "build-bins" if args.build_bins else "verify-only",
-            "bin_mode": args.bin_mode if args.build_bins else "smoke-verify",
-            "zero_c_shim": True,
-            "zero_c_shim_scope": "pure-Zed/zero-libc programs only (pre-compile @foreign('c') + pre-link nm -u check enforced)",
-            "c_shim_count": 0,
-            "libc_flag_count": 0,
-            "c_compiler_invocations": 12 if args.allow_c_plugins else 0,
-            "plugins_mode": plugins_mode,
-            "plugins_note": plugins_note,
-            "linker": ld_bin,
-            "compiler": str(args.stage2_latest),
-            "stage_prefix": str(out_prefix),
-            "bin_dir": str(bin_dir),
-            "backends_dir": str(backends_dir),
-            "pure_rt_dir": str(rt_dir),
-            "staged_runtime_files": [str(staged_ar), str(staged_st)],
-            "pure_rt_stage_cmd": pure_rt_stage_cmd,
-            "binary_plans": binary_plans,
-            "ok": True,
-        }
-        return plan
-
-    cc_bin = resolve_cc()
-    legacy_plans: list[dict[str, Any]] = []
+    binary_plans: list[dict[str, Any]] = []
     for spec in STANDALONE_BIN_SPECS:
         name = spec["name"]
-        obj_p = f"<work>/{name}.o"
-        drv_o = f"<work>/{name}_driver.o"
-        link_cmd = [
-            cc_bin,
-            "-O2",
-            "-g0",
-            "-no-pie",
-            "-fno-strict-aliasing",
-            "-Wl,--build-id=none",
-            obj_p,
-            drv_o,
-            "<work>/rt_shim.o",
-            "-lm",
-            "-lpthread",
-            "-ldl",
-            "-o",
-            str(bin_dir / name),
-        ]
-        legacy_plans.append(
+        obj_p = Path(f"<work>/{name}.o")
+        user_objs = [obj_p]
+        if src_key != "main_zed":
+            user_objs.append(Path(f"<work>/{name}_smoke_drv.o"))
+        link_cmd = build_zero_c_shim_link_cmd(ld_bin, staged_st, user_objs, staged_ar, bin_dir / name)
+        binary_plans.append(
             {
                 "binary": name,
                 "source": spec[src_key],
-                "emit_cmd": [str(args.stage2_latest), "emit-obj", spec[src_key], obj_p],
+                "emit_cmd": [str(args.stage2_latest), "emit-obj", spec[src_key], str(obj_p)],
                 "link_cmd": link_cmd,
                 "staged_path": str(bin_dir / name),
             }
         )
-    return {
+
+    plugins_mode = "c_template_explicit" if args.allow_c_plugins else "omitted_zero_c_shim"
+    plugins_note = (
+        "12 ZABI v1 backend plugins explicitly enabled via --allow-c-plugins "
+        "(compiled from C template via scripts/build_backend_dynlibs.sh; requires a C compiler)"
+        if args.allow_c_plugins
+        else "12 ZABI v1 backend plugins omitted under --zero-c-shim "
+        "(0 C compiler invocations; pass --allow-c-plugins to opt in to C-template plugin compilation)"
+    )
+    plan: dict[str, Any] = {
         "schema": "zedpl.build_all_4_standalone_bins.dry_run.v1",
         "dry_run": True,
         "mode": "build-bins" if args.build_bins else "verify-only",
         "bin_mode": args.bin_mode if args.build_bins else "smoke-verify",
-        "zero_c_shim": False,
-        "linker": cc_bin,
+        "zero_c_shim": True,
+        "zero_c_shim_default": True,
+        "zero_c_shim_scope": "pure-Zed/zero-libc programs only (pre-compile @foreign('c') + pre-link nm -u check enforced)",
+        "c_shim_count": 0,
+        "libc_flag_count": 0,
+        "c_compiler_invocations": 12 if args.allow_c_plugins else 0,
+        "plugins_mode": plugins_mode,
+        "plugins_note": plugins_note,
+        "linker": ld_bin,
+        "compiler": str(args.stage2_latest),
         "stage_prefix": str(out_prefix),
         "bin_dir": str(bin_dir),
         "backends_dir": str(backends_dir),
-        "binary_plans": legacy_plans,
+        "pure_rt_dir": str(rt_dir),
+        "staged_runtime_files": [str(staged_ar), str(staged_st)],
+        "pure_rt_stage_cmd": pure_rt_stage_cmd,
+        "binary_plans": binary_plans,
         "ok": True,
     }
+    return plan
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1865,7 +1604,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument(
         "--zero-c-shim",
         action="store_true",
-        help="Link pure-Zed/zero-libc standalone binaries directly against libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib and stage lib/zed/rt/{libzed_rt_pure.a,zed_start.o}. Omits the 12 C-template ZABI v1 plugins (0 C compiler invocations) unless --allow-c-plugins is explicitly passed.",
+        default=True,
+        help="DEFAULT (mandatory): link pure-Zed standalone binaries directly against libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib and stage lib/zed/rt/{libzed_rt_pure.a,zed_start.o}. Omits the 12 C-template ZABI v1 plugins (0 C compiler invocations) unless --allow-c-plugins is explicitly passed.",
     )
     ap.add_argument(
         "--skip-plugins",
@@ -1944,15 +1684,10 @@ def main(argv: list[str] | None = None) -> int:
         if shutil.which(tool) is None:
             raise RuntimeError(f"required tool missing on PATH: {tool}")
 
-    cc_bin: str | None = None
-    ld_bin: str | None = None
-    if args.zero_c_shim:
-        ld_bin = resolve_zero_c_shim_linker(args.ld)
-        for tool in ("readelf", "ar", "objcopy"):
-            if shutil.which(tool) is None:
-                raise RuntimeError(f"required tool missing on PATH for --zero-c-shim: {tool}")
-    else:
-        cc_bin = resolve_cc()
+    ld_bin = resolve_zero_c_shim_linker(args.ld)
+    for tool in ("readelf", "ar", "objcopy"):
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"required tool missing on PATH for --zero-c-shim: {tool}")
 
     out_prefix: Path | None = None
     if args.build_bins:
@@ -1968,7 +1703,8 @@ def main(argv: list[str] | None = None) -> int:
             "schema": "zedpl.build_all_4_standalone_bins.v1",
             "mode": "build-bins" if args.build_bins else "verify-only",
             "bin_mode": args.bin_mode if args.build_bins else "smoke-verify",
-            "zero_c_shim": bool(args.zero_c_shim),
+            "zero_c_shim": True,
+            "zero_c_shim_default": True,
             "repo_root": str(repo_root),
         }
         report["standalone_verify_style_and_check"] = check_style_and_dual_compilers(
@@ -1981,34 +1717,24 @@ def main(argv: list[str] | None = None) -> int:
             check_v21_full_mains=args.check_v21_full_mains,
             strict_v21_full_mains=args.strict_v21_full_mains,
         )
-        rt_shim_o: Path | None = None
-        pure_rt_a: Path | None = None
-        pure_start_o: Path | None = None
-        if args.zero_c_shim:
-            pure_rt_a, pure_start_o = ensure_pure_rt_bundle(
-                repo_root,
-                args.stage2_latest,
-                work_dir,
-                out_prefix,
-                pure_rt_archive=args.pure_rt_archive,
-                pure_start_obj=args.pure_start_obj,
-            )
-            report["pure_rt_bundle"] = {
-                "archive": str(pure_rt_a),
-                "start_obj": str(pure_start_o),
-                "linker": ld_bin,
-            }
-            report["native_rtg_suite"] = run_native_rtg_suite_zero_c_shim(
-                repo_root, args.stage2_latest, ld_bin or "ld.lld", pure_rt_a, pure_start_o, work_dir
-            )
-        else:
-            assert cc_bin is not None
-            rt_shim_o = ensure_rt_shim_obj(repo_root, cc_bin, work_dir)
-            report["native_rtg_suite"] = run_native_rtg_suite(
-                repo_root, args.stage2_latest, cc_bin, rt_shim_o, work_dir
-            )
+        pure_rt_a, pure_start_o = ensure_pure_rt_bundle(
+            repo_root,
+            args.stage2_latest,
+            work_dir,
+            out_prefix,
+            pure_rt_archive=args.pure_rt_archive,
+            pure_start_obj=args.pure_start_obj,
+        )
+        report["pure_rt_bundle"] = {
+            "archive": str(pure_rt_a),
+            "start_obj": str(pure_start_o),
+            "linker": ld_bin,
+        }
+        report["native_rtg_suite"] = run_native_rtg_suite_zero_c_shim(
+            repo_root, args.stage2_latest, ld_bin, pure_rt_a, pure_start_o, work_dir
+        )
         plugin_stage = out_prefix if out_prefix is not None else (work_dir / "plugins_prefix")
-        if (args.zero_c_shim and not args.allow_c_plugins) or args.skip_plugins:
+        if (not args.allow_c_plugins) or args.skip_plugins:
             print(
                 "[4/6] Omitted 12 C-template ZABI v1 plugins under --zero-c-shim "
                 "(0 C compiler invocations; pass --allow-c-plugins to opt in)"
@@ -2016,30 +1742,26 @@ def main(argv: list[str] | None = None) -> int:
             report["zabi_12_plugins_build_and_nm"] = {
                 "ok": True,
                 "skipped": True,
-                "reason": "zero_c_shim_no_c_compiler" if args.zero_c_shim else "skip_plugins_flag",
+                "reason": "zero_c_shim_no_c_compiler",
                 "c_compiler_invocations": 0,
             }
         else:
-            plugin_cc = cc_bin
-            if args.zero_c_shim and args.allow_c_plugins:
-                print(
-                    "==> NOTE (--zero-c-shim --allow-c-plugins): compiling 12 ZABI v1 plugins from "
-                    "C template via scripts/build_backend_dynlibs.sh (C compiler required for plugins)"
-                )
-                plugin_cc = resolve_cc()
+            print(
+                "==> NOTE (--zero-c-shim --allow-c-plugins): compiling 12 ZABI v1 plugins from "
+                "C template via scripts/build_backend_dynlibs.sh (C compiler required for plugins)"
+            )
+            plugin_cc = resolve_cc()
             report["zabi_12_plugins_build_and_nm"] = build_and_audit_12_zabi_plugins(
                 repo_root, plugin_cc, plugin_stage
             )
         report["standalone_4_bins_and_nm"] = build_and_audit_4_bins(
             repo_root,
             args.stage2_latest,
-            cc_bin,
-            rt_shim_o,
             work_dir,
             out_prefix,
             build_bins=args.build_bins,
             bin_mode=args.bin_mode,
-            zero_c_shim=bool(args.zero_c_shim),
+            zero_c_shim=True,
             ld_bin=ld_bin,
             pure_rt_a=pure_rt_a,
             pure_start_o=pure_start_o,

@@ -15,15 +15,20 @@
 #   OUT_DIR              Output directory (default: `<repo>/docs/site/api`)
 #   ZED_LIBZED_DIR       Optional path to `libzed` checkout (auto-probed at ../libzed and ~/Work/libzed)
 #   ZED_NO_LIBZED        Set to `1` to disable external `libzed` auto-discovery
-#   CC                   C99 compiler for linking `rt_shim.c` (default: gcc/clang/cc)
+#   ZED_LD               Pure static ELF linker (default: ld.lld or ld; zero C shims)
+#   ZED_RT_PURE_ARCHIVE  Optional prebuilt pure-Zed libzed_rt_pure.a
+#   ZED_START_OBJ        Optional prebuilt pure-Zed CRT-free zed_start.o
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIB_DIR="$REPO_ROOT/zed/lib"
 CLI_SRC="$REPO_ROOT/zed/tooling/doc_cover/gen_api_site_cli.zed"
-RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/docs/site/api}"
 COMPILER="${ZED_COMPILER:-${ZEDC:-}}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-}"
 STRICT_LINKS=0
 SITE_TITLE=""
 CUSTOM_MANIFEST=""
@@ -318,43 +323,48 @@ if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
     echo "error: missing Pure-Zed CLI source: $CLI_SRC" >&2
     exit 1
   fi
-  if [ ! -f "$RT_SHIM" ]; then
-    echo "error: missing runtime shim: $RT_SHIM" >&2
-    exit 1
-  fi
 
-  CC_BIN=""
-  if [ -n "${CC:-}" ] && command -v "$CC" >/dev/null 2>&1; then
-    CC_BIN="$CC"
-  else
-    for cand in gcc clang cc; do
+  if [ -z "$LD_BIN" ]; then
+    for cand in ld.lld ld; do
       if command -v "$cand" >/dev/null 2>&1; then
-        CC_BIN="$cand"
+        LD_BIN="$cand"
         break
       fi
     done
   fi
-  if [ -z "$CC_BIN" ]; then
-    echo "error: no C99 compiler (gcc/clang/cc) found on PATH" >&2
+  if [ -z "$LD_BIN" ] || ! command -v "$LD_BIN" >/dev/null 2>&1; then
+    echo "error: no pure static ELF linker (ld.lld or ld) found on PATH" >&2
     exit 1
   fi
 
-  echo "==> Compiling Pure-Zed CLI ($CLI_SRC) via $COMPILER ..."
+  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+    COMP_SIB_RT="$(cd "$(dirname "$COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${COMP_SIB_RT}/libzed_rt_pure.a" ] && [ -s "${COMP_SIB_RT}/zed_start.o" ]; then
+      PURE_RT_ARCHIVE="${COMP_SIB_RT}/libzed_rt_pure.a"
+      PURE_START_OBJ="${COMP_SIB_RT}/zed_start.o"
+    else
+      bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+        --stage-dir "$STAGE_DIR/pure_rt_stage" \
+        --compiler "$COMPILER"
+      PURE_RT_ARCHIVE="$STAGE_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+      PURE_START_OBJ="$STAGE_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+    fi
+  fi
+  case "$(basename "$PURE_RT_ARCHIVE") $(basename "$PURE_START_OBJ")" in
+    *rt_shim*|*mcp_tty_bridge*|*main_shim*)
+      echo "error: Zero-C-Shim build_api_docs.sh forbids legacy C shims" >&2
+      exit 1
+      ;;
+  esac
+
+  echo "==> Compiling Pure-Zed CLI ($CLI_SRC) via $COMPILER (Zero-C-Shim) ..."
   "$COMPILER" emit-obj "$CLI_SRC" "$STAGE_DIR/gen_api_site_cli.o"
 
-  cat > "$STAGE_DIR/entry.c" <<'EOF'
-#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    return (int)zed_main(0);
-}
-EOF
-
-  "$CC_BIN" -O2 -fno-strict-aliasing \
-    "$STAGE_DIR/entry.c" "$RT_SHIM" "$STAGE_DIR/gen_api_site_cli.o" \
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    "$PURE_START_OBJ" "$STAGE_DIR/gen_api_site_cli.o" \
+    --start-group "$PURE_RT_ARCHIVE" --end-group \
     -o "$STAGE_DIR/gen_api_site_cli"
+  chmod 0755 "$STAGE_DIR/gen_api_site_cli"
 
   WORK_OUT_DIR="$STAGE_DIR/out_stage"
   mkdir -p "$WORK_OUT_DIR"

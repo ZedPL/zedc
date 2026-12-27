@@ -1,40 +1,44 @@
 #!/usr/bin/env bash
-# Clean-machine release tarball & bundle smoke verification (GitHub Issue #18 + Two-Binary Release).
+# Clean-machine release tarball & bundle smoke verification (Pure-Zed Zero-C-Shim Default + Two-Binary Release).
 #
-# Copies ONLY the release bundle (`bin/{zedc,zedc-cross,zedi,zedsh}`, `lib/zed/rt_shim.o`,
-# `share/zed/rt_shim.c`, and optional `lib/zed/backends/` or `lib64/zed/backends/`) into a
-# fresh empty `/tmp` sandbox with ZERO repository checkout, ZERO `ZED_*` environment variables,
-# and ZERO `LD_LIBRARY_PATH` (`env -i PATH=... HOME=... TMPDIR=...`), then verifies:
-#   1. Self-contained release layout (zero `libzed_aot_rt.a`, zero repo checkout, zero `bin/lib`).
+# Copies ONLY the release bundle (`bin/{zedc,zedc-cross,zedi,zedsh}`,
+# `lib/zed/rt/{libzed_rt_pure.a,zed_start.o}`, and optional `lib/zed/backends/` or
+# `lib64/zed/backends/`) into a fresh empty `/tmp` sandbox with ZERO repository checkout,
+# ZERO `ZED_*` environment variables, and ZERO `LD_LIBRARY_PATH`
+# (`env -i PATH=... HOME=... TMPDIR=...`), then verifies:
+#   1. Self-contained Zero-C-Shim release layout (valid `lib/zed/rt/libzed_rt_pure.a` +
+#      `lib/zed/rt/zed_start.o`, zero `libzed_aot_rt.a`, zero legacy C shims, zero `bin/lib`).
 #   2. `zedc build one.zed -o one.bin` (`main(m: MainArgs) { m.stdout <- "hello"; }`) produces a
 #      real native executable (NOT relocatable `ET_REL` / `MH_OBJECT`) that prints `hello`.
-#   3. Fallback linking via `share/zed/rt_shim.c` when `lib/zed/rt_shim.o` is absent.
-#   4. When `bin/zedc-cross` + `lib{,64}/zed/backends/` are present (or `--require-two-binary`):
+#   3. When `bin/zedc-cross` + `lib{,64}/zed/backends/` are present (or `--require-two-binary`):
 #      verifies BOTH host-only static `zedc` (zero `libzed_{be,os}_*` dynamic deps, works even
 #      with backends dir removed) AND bare-PATH `zedc-cross` across BOTH `lib/zed/backends/` and
 #      non-`bin/lib` `lib64/zed/backends/` layouts with ZERO `LD_LIBRARY_PATH`!
-#   5. Zero-SDK cross-target builds (`aarch64-linux`, `aarch64-macos`, `x86_64-windows`,
+#   4. Zero-SDK cross-target builds (`aarch64-linux`, `aarch64-macos`, `x86_64-windows`,
 #      `wasm32-wasi`, `riscv64-linux`) emit non-empty, header-valid target artifacts without any
 #      external source tree, cross-GCC, or Xcode.
 #
 # Usage:
 #   scripts/test_clean_tarball_smoke.sh --tarball <zedpl-*.tar.xz|.tar.gz|.zip> [options]
 #   scripts/test_clean_tarball_smoke.sh --bundle <unpacked-dir> [options]
-#   scripts/test_clean_tarball_smoke.sh --zedc <path> --rt-shim-obj <path> [--rt-shim-c <path>] [--zedc-cross <path>] [--backends-dir <path>] [options]
+#   scripts/test_clean_tarball_smoke.sh --zedc <path> --pure-rt-archive <path> --pure-start-obj <path> [--zedc-cross <path>] [--backends-dir <path>] [options]
 #   scripts/test_clean_tarball_smoke.sh <tarball-or-bundle-path> [options]
 #   scripts/test_clean_tarball_smoke.sh --self-test
 #
 # Options:
-#   --require-bare-path   Fail closed if bare `zedc` via PATH cannot locate `../lib/zed/rt_shim.o`
-#   --require-rt-shim-c   Fail closed if `share/zed/rt_shim.c` is absent from bundle
-#   --require-two-binary  Fail closed unless BOTH `bin/zedc` (host-only static) AND `bin/zedc-cross`
-#                         plus all 12 canonical `libzed_{be,os}_*` dylibs under `lib/zed/backends/`
-#                         or `lib64/zed/backends/` (never `bin/lib/`) pass bare-PATH smoke checks
-#   --zedc-cross <path>   Explicit `zedc-cross` binary path (used with `--zedc`)
-#   --backends-dir <path> Explicit backend dylibs directory path (used with `--zedc`)
-#   --skip-cross          Skip cross-target artifact checks (default: enabled)
-#   --timeout <secs>      Per-command timeout in seconds (default: 120)
-#   --help, -h            Show this help message
+#   --zero-c-shim             DEFAULT (mandatory): verify pure-Zed lib/zed/rt/{libzed_rt_pure.a,zed_start.o}
+#                             and fail closed if any legacy C shim is present in the release bundle
+#   --pure-rt-archive <path>  Explicit pure-Zed libzed_rt_pure.a path (used with `--zedc`)
+#   --pure-start-obj <path>   Explicit pure-Zed CRT-free zed_start.o path (used with `--zedc`)
+#   --require-bare-path       Fail closed if bare `zedc` via PATH cannot locate `../lib/zed/rt/`
+#   --require-two-binary      Fail closed unless BOTH `bin/zedc` (host-only static) AND `bin/zedc-cross`
+#                             plus all 12 canonical `libzed_{be,os}_*` dylibs under `lib/zed/backends/`
+#                             or `lib64/zed/backends/` (never `bin/lib/`) pass bare-PATH smoke checks
+#   --zedc-cross <path>       Explicit `zedc-cross` binary path (used with `--zedc`)
+#   --backends-dir <path>     Explicit backend dylibs directory path (used with `--zedc`)
+#   --skip-cross              Skip cross-target artifact checks (default: enabled)
+#   --timeout <secs>          Per-command timeout in seconds (default: 120)
+#   --help, -h                Show this help message
 set -euo pipefail
 
 SMOKE_ROOT=""
@@ -122,13 +126,17 @@ if kind == "native-exec":
         print(f"verified Mach-O 64 executable (filetype={filetype}, {len(data)} bytes)")
     else:
         print(f"verified native executable ({len(data)} bytes)")
-elif kind == "rt-shim-obj":
+elif kind == "pure-rt-archive":
+    if len(data) < 68 or data[:8] != b"!<arch>\n":
+        sys.exit(f"{kind}: lib/zed/rt/libzed_rt_pure.a is not a valid ar archive (magic={data[:8]!r})")
+    print(f"verified pure-Zed static runtime archive libzed_rt_pure.a ({len(data)} bytes)")
+elif kind == "pure-start-obj":
     ok_elf = len(data) >= 64 and data[:4] == b"\x7fELF" and data[4] == 2 and struct.unpack_from("<H", data, 16)[0] == 1
     ok_macho = len(data) >= 32 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF and struct.unpack_from("<I", data, 12)[0] == 1
     ok_coff = len(data) >= 20 and struct.unpack_from("<H", data, 0)[0] in (0x8664, 0xAA64) and struct.unpack_from("<H", data, 16)[0] == 0
     if not (ok_elf or ok_macho or ok_coff):
-        sys.exit(f"{kind}: lib/zed/rt_shim.o is not a valid ELF64/Mach-O64/COFF object (magic={data[:8].hex()})")
-    print(f"verified precompiled rt_shim.o ({len(data)} bytes)")
+        sys.exit(f"{kind}: lib/zed/rt/zed_start.o is not a valid ELF64/Mach-O64/COFF object (magic={data[:8].hex()})")
+    print(f"verified pure-Zed CRT-free zed_start.o ({len(data)} bytes)")
 elif kind == "aarch64-linux":
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         sys.exit(f"{kind}: expected ELF64 little-endian artifact, got magic={data[:8].hex()}")
@@ -368,15 +376,15 @@ verify_two_binary_layout() {
 
 build_clean_path() {
   local bundle_bin="$1"
-  local cc_bin="" cc_dir=""
-  for cand in cc gcc clang; do
-    if cc_bin="$(command -v "$cand" 2>/dev/null)"; then
-      cc_dir="$(dirname "$cc_bin")"
+  local ld_bin="" ld_dir=""
+  for cand in ld.lld ld; do
+    if ld_bin="$(command -v "$cand" 2>/dev/null)"; then
+      ld_dir="$(dirname "$ld_bin")"
       break
     fi
   done
-  [ -n "$cc_dir" ] || die "no system C compiler (cc/gcc/clang) found on host PATH for native linking"
-  local raw="${bundle_bin}:${cc_dir}:/usr/local/bin:/usr/bin:/bin"
+  [ -n "$ld_dir" ] || die "no pure static ELF linker (ld.lld or ld) found on host PATH for Zero-C-Shim linking"
+  local raw="${bundle_bin}:${ld_dir}:/usr/local/bin:/usr/bin:/bin"
   local out="" part=""
   local IFS=":"
   for part in $raw; do
@@ -389,10 +397,19 @@ build_clean_path() {
   printf '%s\n' "$out"
 }
 
+assert_no_legacy_c_shims_in_bundle() {
+  local root_dir="$1"
+  if find "$root_dir" \( -name 'rt_shim.o' -o -name 'rt_shim.c' -o -name 'rt_shim_ecs_v091.h' -o -name 'mcp_tty_bridge.c' \) | grep -q .; then # forbidden legacy C-shim guard
+    die "Zero-C-Shim release bundle MUST NOT contain legacy C shims (rt_shim.o/rt_shim.c/rt_shim_ecs_v091.h/mcp_tty_bridge.c): ${root_dir}"
+  fi
+}
+
 stage_bundle_from_dir() {
   local src_dir="$1"
   local dst_bundle="$2"
-  local zedc_src="" zedc_cross_src="" rt_o_src="" rt_c_src="" backends_rel=""
+  local zedc_src="" zedc_cross_src="" pure_ar_src="" pure_start_src="" backends_rel=""
+
+  assert_no_legacy_c_shims_in_bundle "$src_dir"
 
   if [ -f "$src_dir/bin/zedc" ]; then
     zedc_src="$src_dir/bin/zedc"
@@ -411,27 +428,30 @@ stage_bundle_from_dir() {
   backends_rel="$(find_backends_dir_in_root "$src_dir")"
 
   for cand in \
-    "$src_dir/lib/zed/rt_shim.o" \
-    "$src_dir/lib64/zed/rt_shim.o" \
-    "$src_dir/lib/rt_shim.o" \
-    "$src_dir/rt_shim.o"; do
+    "$src_dir/lib/zed/rt/libzed_rt_pure.a" \
+    "$src_dir/lib64/zed/rt/libzed_rt_pure.a" \
+    "$src_dir/lib/libzed_rt_pure.a" \
+    "$src_dir/libzed_rt_pure.a"; do
     if [ -s "$cand" ]; then
-      rt_o_src="$cand"
+      pure_ar_src="$cand"
       break
     fi
   done
-  [ -n "$rt_o_src" ] || die "bundle is missing precompiled lib/zed/rt_shim.o (or lib64/zed/rt_shim.o / lib/rt_shim.o / rt_shim.o): ${src_dir}"
+  [ -n "$pure_ar_src" ] || die "Zero-C-Shim bundle is missing lib/zed/rt/libzed_rt_pure.a: ${src_dir}"
 
   for cand in \
-    "$src_dir/share/zed/rt_shim.c" \
-    "$src_dir/rt_shim.c"; do
+    "$src_dir/lib/zed/rt/zed_start.o" \
+    "$src_dir/lib64/zed/rt/zed_start.o" \
+    "$src_dir/lib/zed_start.o" \
+    "$src_dir/zed_start.o"; do
     if [ -s "$cand" ]; then
-      rt_c_src="$cand"
+      pure_start_src="$cand"
       break
     fi
   done
+  [ -n "$pure_start_src" ] || die "Zero-C-Shim bundle is missing lib/zed/rt/zed_start.o: ${src_dir}"
 
-  mkdir -p "$dst_bundle/bin" "$dst_bundle/lib/zed" "$dst_bundle/share/zed"
+  mkdir -p "$dst_bundle/bin" "$dst_bundle/lib/zed/rt" "$dst_bundle/share/zed"
   cp "$zedc_src" "$dst_bundle/bin/zedc"
   chmod 0755 "$dst_bundle/bin/zedc"
   if [ -n "$zedc_cross_src" ]; then
@@ -455,12 +475,9 @@ stage_bundle_from_dir() {
     cp -R "$src_dir/$backends_rel" "$dst_bundle/$backends_rel"
   fi
 
-  cp "$rt_o_src" "$dst_bundle/lib/zed/rt_shim.o"
-  chmod 0644 "$dst_bundle/lib/zed/rt_shim.o"
-  if [ -n "$rt_c_src" ]; then
-    cp "$rt_c_src" "$dst_bundle/share/zed/rt_shim.c"
-    chmod 0644 "$dst_bundle/share/zed/rt_shim.c"
-  fi
+  cp "$pure_ar_src" "$dst_bundle/lib/zed/rt/libzed_rt_pure.a"
+  cp "$pure_start_src" "$dst_bundle/lib/zed/rt/zed_start.o"
+  chmod 0644 "$dst_bundle/lib/zed/rt/libzed_rt_pure.a" "$dst_bundle/lib/zed/rt/zed_start.o"
 }
 
 unpack_tarball_to_dir() {
@@ -617,15 +634,47 @@ PY
   if [ "$(uname -s)" = "Linux" ]; then
     verify_artifact_header "native-exec" "$exec_bin" >/dev/null
   fi
-  verify_artifact_header "rt-shim-obj" "$rel_obj" >/dev/null
+  verify_artifact_header "pure-start-obj" "$rel_obj" >/dev/null
 
-  # 2. Missing lib/zed/rt_shim.o in bundle MUST fail closed
+  local valid_ar="$SMOKE_ROOT/valid_libzed_rt_pure.a"
+  local invalid_ar="$SMOKE_ROOT/invalid_libzed_rt_pure.a"
+  python3 - "$valid_ar" "$invalid_ar" <<'PY'
+import sys
+open(sys.argv[1], "wb").write(b"!<arch>\n" + b" " * 64)
+open(sys.argv[2], "wb").write(b"NOT_AN_ARCHIVE_HEADER" + b"\x00" * 64)
+PY
+  verify_artifact_header "pure-rt-archive" "$valid_ar" >/dev/null
+  if ( verify_artifact_header "pure-rt-archive" "$invalid_ar" ) >/dev/null 2>&1; then
+    die "self-test FAILED: verify_artifact_header pure-rt-archive accepted corrupt archive!"
+  fi
+
+  # 2. Missing lib/zed/rt/{libzed_rt_pure.a,zed_start.o} OR presence of legacy C shims MUST fail closed
   local bad_bundle="$SMOKE_ROOT/bad_bundle"
   mkdir -p "$bad_bundle/bin"
   printf '#!/usr/bin/env sh\necho "zedc 0.9.1"\n' > "$bad_bundle/bin/zedc"
   chmod 0755 "$bad_bundle/bin/zedc"
   if ( stage_bundle_from_dir "$bad_bundle" "$SMOKE_ROOT/out_bad" ) >/dev/null 2>&1; then
-    die "self-test FAILED: bundle missing lib/zed/rt_shim.o was accepted!"
+    die "self-test FAILED: bundle missing lib/zed/rt/libzed_rt_pure.a was accepted!"
+  fi
+
+  local good_pure_bundle="$SMOKE_ROOT/good_pure_bundle"
+  mkdir -p "$good_pure_bundle/bin" "$good_pure_bundle/lib/zed/rt"
+  cp "$bad_bundle/bin/zedc" "$good_pure_bundle/bin/zedc"
+  cp "$valid_ar" "$good_pure_bundle/lib/zed/rt/libzed_rt_pure.a"
+  cp "$rel_obj" "$good_pure_bundle/lib/zed/rt/zed_start.o"
+  stage_bundle_from_dir "$good_pure_bundle" "$SMOKE_ROOT/out_good_pure"
+
+  local legacy_shim_bundle="$SMOKE_ROOT/legacy_shim_bundle"
+  cp -R "$good_pure_bundle" "$legacy_shim_bundle"
+  mkdir -p "$legacy_shim_bundle/share/zed"
+  printf '/* legacy */\n' > "$legacy_shim_bundle/share/zed/rt_shim.c"
+  if ( stage_bundle_from_dir "$legacy_shim_bundle" "$SMOKE_ROOT/out_legacy_fail" ) >/dev/null 2>&1; then
+    die "self-test FAILED: Zero-C-Shim smoke accepted bundle containing legacy rt_shim.c!"
+  fi
+  rm -f "$legacy_shim_bundle/share/zed/rt_shim.c"
+  printf '/* legacy */\n' > "$legacy_shim_bundle/share/zed/mcp_tty_bridge.c"
+  if ( stage_bundle_from_dir "$legacy_shim_bundle" "$SMOKE_ROOT/out_mcp_fail" ) >/dev/null 2>&1; then
+    die "self-test FAILED: Zero-C-Shim smoke accepted bundle containing legacy mcp_tty_bridge.c!"
   fi
 
   # 3. Cross-target header validators reject mismatched architectures and accept valid PE32+
@@ -755,8 +804,9 @@ PY
 }
 
 main() {
-  local tarball_path="" bundle_dir="" zedc_arg="" zedc_cross_arg="" backends_dir_arg="" rt_obj_arg="" rt_c_arg=""
-  local skip_cross=0 require_bare_path=0 require_rt_shim_c=0 require_two_binary=0 self_test=0
+  local tarball_path="" bundle_dir="" zedc_arg="" zedc_cross_arg="" backends_dir_arg=""
+  local pure_ar_arg="" pure_start_arg=""
+  local zero_c_shim=1 skip_cross=0 require_bare_path=0 require_two_binary=0 self_test=0
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -765,11 +815,14 @@ main() {
       --zedc) zedc_arg="$2"; shift 2 ;;
       --zedc-cross) zedc_cross_arg="$2"; shift 2 ;;
       --backends-dir) backends_dir_arg="$2"; shift 2 ;;
-      --rt-shim-obj) rt_obj_arg="$2"; shift 2 ;;
-      --rt-shim-c) rt_c_arg="$2"; shift 2 ;;
+      --pure-rt-archive) pure_ar_arg="$2"; shift 2 ;;
+      --pure-start-obj) pure_start_arg="$2"; shift 2 ;;
+      --zero-c-shim) zero_c_shim=1; shift 1 ;;
+      --rt-shim-obj|--rt-shim-c|--require-rt-shim-c|--legacy-c-shim)
+        die "Zero-C-Shim is mandatory for release tarball smoke verification; refusing legacy option '$1'"
+        ;;
       --skip-cross) skip_cross=1; shift 1 ;;
       --require-bare-path) require_bare_path=1; shift 1 ;;
-      --require-rt-shim-c) require_rt_shim_c=1; shift 1 ;;
       --require-two-binary) require_two_binary=1; shift 1 ;;
       --timeout) SMOKE_TIMEOUT="$2"; shift 2 ;;
       --self-test) self_test=1; shift 1 ;;
@@ -797,9 +850,11 @@ main() {
     return 0
   fi
 
+  [ "$zero_c_shim" -eq 1 ] || die "Zero-C-Shim mode is mandatory"
+
   if [ -z "$tarball_path" ] && [ -z "$bundle_dir" ] && [ -z "$zedc_arg" ]; then
     usage >&2
-    die "one of --tarball, --bundle, or --zedc + --rt-shim-obj is required"
+    die "one of --tarball, --bundle, or --zedc + --pure-rt-archive + --pure-start-obj is required"
   fi
 
   SMOKE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zed_clean_tarball_smoke.XXXXXX")"
@@ -810,19 +865,20 @@ main() {
   mkdir -p "$clean_bundle" "$clean_home" "$clean_work" "$clean_tmp"
 
   if [ -n "$tarball_path" ]; then
-    info "Unpacking release archive: ${tarball_path}"
-    require_rt_shim_c=1
+    info "Unpacking Zero-C-Shim release archive: ${tarball_path}"
     local unpacked_root
     unpacked_root="$(unpack_tarball_to_dir "$tarball_path" "$SMOKE_ROOT/unpack")"
     stage_bundle_from_dir "$unpacked_root" "$clean_bundle"
   elif [ -n "$bundle_dir" ]; then
-    info "Copying isolated release bundle from: ${bundle_dir}"
+    info "Copying isolated Zero-C-Shim release bundle from: ${bundle_dir}"
     stage_bundle_from_dir "$bundle_dir" "$clean_bundle"
   else
-    [ -n "$rt_obj_arg" ] || die "--rt-shim-obj is required when using --zedc"
+    [ -n "$pure_ar_arg" ] || die "--pure-rt-archive is required when using --zedc"
+    [ -n "$pure_start_arg" ] || die "--pure-start-obj is required when using --zedc"
     [ -f "$zedc_arg" ] || die "zedc binary not found: ${zedc_arg}"
-    [ -s "$rt_obj_arg" ] || die "rt_shim.o not found or empty: ${rt_obj_arg}"
-    mkdir -p "$clean_bundle/bin" "$clean_bundle/lib/zed" "$clean_bundle/share/zed"
+    [ -s "$pure_ar_arg" ] || die "libzed_rt_pure.a not found or empty: ${pure_ar_arg}"
+    [ -s "$pure_start_arg" ] || die "zed_start.o not found or empty: ${pure_start_arg}"
+    mkdir -p "$clean_bundle/bin" "$clean_bundle/lib/zed/rt" "$clean_bundle/share/zed"
     cp "$zedc_arg" "$clean_bundle/bin/zedc"
     chmod 0755 "$clean_bundle/bin/zedc"
     if [ -n "$zedc_cross_arg" ]; then
@@ -834,21 +890,19 @@ main() {
       [ -d "$backends_dir_arg" ] || die "backends directory not found: ${backends_dir_arg}"
       cp -R "$backends_dir_arg" "$clean_bundle/lib/zed/backends"
     fi
-    cp "$rt_obj_arg" "$clean_bundle/lib/zed/rt_shim.o"
-    chmod 0644 "$clean_bundle/lib/zed/rt_shim.o"
-    if [ -n "$rt_c_arg" ]; then
-      [ -s "$rt_c_arg" ] || die "rt_shim.c not found or empty: ${rt_c_arg}"
-      cp "$rt_c_arg" "$clean_bundle/share/zed/rt_shim.c"
-      chmod 0644 "$clean_bundle/share/zed/rt_shim.c"
-    fi
+    cp "$pure_ar_arg" "$clean_bundle/lib/zed/rt/libzed_rt_pure.a"
+    cp "$pure_start_arg" "$clean_bundle/lib/zed/rt/zed_start.o"
+    chmod 0644 "$clean_bundle/lib/zed/rt/libzed_rt_pure.a" "$clean_bundle/lib/zed/rt/zed_start.o"
   fi
 
-  # Zero-Rust hygiene & clean-machine isolation assertions
+  # Zero-Rust & Zero-C-Shim hygiene & clean-machine isolation assertions
   if find "$clean_bundle" -name 'libzed_aot_rt.a' | grep -q .; then
     die "release bundle must not ship legacy Rust libzed_aot_rt.a"
   fi
+  assert_no_legacy_c_shims_in_bundle "$clean_bundle"
   [ ! -e "$clean_work/.git" ] && [ ! -e "$clean_work/zed" ] || die "sandbox work dir is not clean"
-  verify_artifact_header "rt-shim-obj" "$clean_bundle/lib/zed/rt_shim.o"
+  verify_artifact_header "pure-rt-archive" "$clean_bundle/lib/zed/rt/libzed_rt_pure.a"
+  verify_artifact_header "pure-start-obj" "$clean_bundle/lib/zed/rt/zed_start.o"
 
   local has_zedc_cross=0 backends_rel="" two_binary_active=0
   [ -x "$clean_bundle/bin/zedc-cross" ] && has_zedc_cross=1
@@ -903,7 +957,7 @@ ZED
   fi
 
   # Native clean-machine build via bundle bin/zedc (zero ZED_* env, zero LD_LIBRARY_PATH, zero repo)
-  info "Testing native build: zedc build one.zed -o one.bin (using bundled lib/zed/rt_shim.o)..."
+  info "Testing native Zero-C-Shim build: zedc build one.zed -o one.bin (using bundled lib/zed/rt/{libzed_rt_pure.a,zed_start.o})..."
   run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
     "$zedc_bin" build one.zed -o one.bin
   verify_artifact_header "native-exec" "$clean_work/one.bin"
@@ -954,28 +1008,6 @@ ZED
       die "one_host_only.bin (host-only static zedc) printed '${ho_out}', expected 'hello'"
     fi
     info "PASS: host-only static zedc compiled and ran one_host_only.bin with zero backend dylibs and zero LD_LIBRARY_PATH"
-  fi
-
-  # Verify share/zed/rt_shim.c fallback when lib/zed/rt_shim.o is removed
-  if [ "$require_rt_shim_c" -eq 1 ] && [ ! -s "$clean_bundle/share/zed/rt_shim.c" ]; then
-    die "release bundle is missing required share/zed/rt_shim.c fallback source"
-  fi
-  if [ -s "$clean_bundle/share/zed/rt_shim.c" ]; then
-    info "Testing share/zed/rt_shim.c fallback (lib/zed/rt_shim.o removed)..."
-    local fb_bundle="$SMOKE_ROOT/bundle_c_fallback"
-    cp -R "$clean_bundle" "$fb_bundle"
-    rm -f "$fb_bundle/lib/zed/rt_shim.o"
-    local fb_path
-    fb_path="$(build_clean_path "$fb_bundle/bin")"
-    run_clean_env "$clean_work" "$fb_path" "$clean_home" "$clean_tmp" \
-      "$fb_bundle/bin/zedc" build one.zed -o one_rt_c.bin
-    verify_artifact_header "native-exec" "$clean_work/one_rt_c.bin"
-    local fb_out
-    fb_out="$(run_clean_env "$clean_work" "$fb_path" "$clean_home" "$clean_tmp" ./one_rt_c.bin | tr -d '\r\n')"
-    if [ "$fb_out" != "hello" ]; then
-      die "one_rt_c.bin (share/zed/rt_shim.c fallback) printed '${fb_out}', expected 'hello'"
-    fi
-    info "PASS: share/zed/rt_shim.c fallback linked real executable and printed 'hello'"
   fi
 
   # Two-binary `zedc-cross` bare-PATH verification (ZERO LD_LIBRARY_PATH, non-bin/lib layout)

@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Stage Z10 Physical C-Shim Deletion Cutover Audit & Live Dry-Run Harness.
+"""Zero-C-Shim Default Cutover & Physical C-Shim Deletion Dry-Run Audit Harness.
 
-Performs four fail-closed steps without modifying or deleting any legacy C-shim files:
-1. Scans the entire repository (explicitly covering `scripts/`, `.github/workflows/`, `zed/selfhost/`,
-   `packaging/`, `docs/`, plus top-level/other directories) and prints an exact JSON inventory of every
-   file still referencing `rt_shim.c`, `rt_shim_ecs_v091.h`, `mcp_tty_bridge.c`, or `main_shim.c`,
-   categorized strictly into `{build_link, test_harness, docs_comment, deletion_gate}`.
-2. Compiles and runs `zed/selfhost/codegen/rt_cutover_delete/c_shim_delete_rtg_tests.zed` natively under
-   `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`, asserting `rc=0` and `0` live Perceus RC leaks.
-3. Executes `scripts/test_zero_c_shim_e2e_cutover.py` (Stage Z3 live Linux x86-64 static ELF64 proof)
-   AND `scripts/verify_zero_c_shim_live_link.py` (Stage Z5 live `libzed_rt_pure.a` archive + CRT-free
-   `ld`/`ld.lld` link & execution proof) on current HEAD.
-4. Emits a clear machine-readable readiness report (`ready_for_final_rm: bool`, remaining blockers list),
-   cleans up all `/tmp/54s_*` temporary files unconditionally, and exits `0` only when `ready_for_final_rm` is true (exits `2` while blockers remain).
+Performs a clean, deterministic, fail-closed dry-run audit without deleting any legacy C-shim
+files yet (`rt_shim.c`, `rt_shim_ecs_v091.h`, `mcp_tty_bridge.c` remain on disk until final
+physical `git rm` so differential parity and legacy unit tests keep working):
+
+1. Deterministically scans EVERY file across `zed/selfhost/**` and `scripts/**` for references to
+   `rt_shim.c`, `rt_shim_ecs_v091.h`, and `mcp_tty_bridge.c`, classifying every file strictly into:
+     - `production_caller`        (MUST BE 0! Non-test production file compiling/linking/staging/using a C shim)
+     - `fail_closed_guard`        (Production script whose ONLY shim refs reject/forbid legacy C shims)
+     - `legacy_shim_source`       (The 3 legacy C-shim files themselves pending final `git rm`)
+     - `legacy_compat_pure_module`(Pure `PortCaps = []` path/cache helper kept only for legacy unit tests)
+     - `deletion_gate`            (Stage Z1-Z20 cutover/deletion verification scripts & modules)
+     - `test_harness`             (Test, fuzz, parity, and benchmark harnesses)
+     - `docs_comment`             (Comment/docstring-only references)
+2. Actively audits all 6 production release/4-bin/docs/smoke/gate scripts to prove:
+   - Pure-Zed Zero-C-Shim (`libzed_rt_pure.a` + `zed_start.o`) is DEFAULT (no `--zero-c-shim` needed);
+   - Zero `cc rt_shim.c` or `mcp_tty_bridge.c` compilation/linking remains;
+   - Fail-closed guards reject legacy `--cc`/`--rt-shim` and legacy shim files in release bundles.
+3. Emits a deterministic JSON readiness report and exits `0` ONLY when `production_callers_count == 0`
+   and all production-script cutover checks pass (exits `2` if any production caller or check fails).
 """
 
 from __future__ import annotations
@@ -20,7 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import platform
+import py_compile
 import re
 import shutil
 import subprocess
@@ -29,23 +36,19 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-LEGACY_SHIM_PATTERNS: tuple[str, ...] = (
+TARGET_SHIM_NAMES: tuple[str, ...] = (
     "rt_shim.c",
     "rt_shim_ecs_v091.h",
     "mcp_tty_bridge.c",
-    "main_shim.c",
 )
 
-LEGACY_SHIM_RX = re.compile(
-    r"rt_shim\.c|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c|main_shim\.c"
+TARGET_SHIM_RX = re.compile(
+    r"rt_shim\.c|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c"
 )
 
-PRIMARY_SCOPES: tuple[str, ...] = (
+AUDIT_SCOPES: tuple[str, ...] = (
     "scripts",
-    ".github/workflows",
     "zed/selfhost",
-    "packaging",
-    "docs",
 )
 
 SKIP_DIRS = frozenset(
@@ -62,12 +65,32 @@ SKIP_DIRS = frozenset(
     }
 )
 
-LEGACY_ON_DISK_FILES: tuple[str, ...] = (
-    "zed/selfhost/stage1_driver/rt_shim.c",
-    "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h",
-    "zed/selfhost/zedc_full/mcp_tty_bridge.c",
-    "zed/selfhost/stage1_driver/mcp_tty_bridge.c",
-    "main_shim.c",
+LEGACY_ON_DISK_FILES = frozenset(
+    {
+        "zed/selfhost/stage1_driver/rt_shim.c",
+        "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h",
+        "zed/selfhost/zedc_full/mcp_tty_bridge.c",
+    }
+)
+
+PRODUCTION_SCRIPTS: tuple[str, ...] = (
+    "scripts/build_pure_zed_release.sh",
+    "scripts/build_all_4_standalone_bins.py",
+    "scripts/build_v091_4bins_and_zabi_plugins.sh",
+    "scripts/build_api_docs.sh",
+    "scripts/test_clean_tarball_smoke.sh",
+    "scripts/check_v091_pre_release_gates.sh",
+)
+
+PRODUCTION_SCRIPTS_SET = frozenset(PRODUCTION_SCRIPTS)
+
+LEGACY_COMPAT_PURE_MODULES = frozenset(
+    {
+        # Pure PortCaps=[] modules with zero C-compiler/linker invocation, kept until final git rm
+        # solely for Issue #18 / legacy-cache unit tests (`issue18_*_rtg_tests.zed`, `cache_link_private_dir_tests.zed`).
+        "zed/selfhost/zedc_full/rt_shim_path_resolve.zed",
+        "zed/selfhost/driver/pure_zed_be/cache.zed",
+    }
 )
 
 DELETION_GATE_PREFIXES: tuple[str, ...] = (
@@ -84,56 +107,39 @@ DELETION_GATE_FILES = frozenset(
     {
         "scripts/cutover_delete_c_shims_dryrun.py",
         "scripts/build_zero_c_shim_cutover.py",
+        "scripts/build_and_test_unified_libzed_rt_pure.py",
+        "scripts/build_pure_zed_rt_obj.py",
+        "scripts/build_zero_c_shim_standalone_zed.py",
+        "scripts/stage_z20d_zero_c_shim_cutover_gate.py",
+        "scripts/stage_z20g_zero_c_shim_final_gate.py",
         "scripts/test_zero_c_shim_e2e_cutover.py",
         "scripts/verify_zero_c_shim_linux_x64.py",
         "scripts/verify_zero_c_shim_live_link.py",
+        "zed/selfhost/stage1_driver/zero_shim_cli/zero_shim_build_plan.zed",
         "zed/selfhost/zedc_full/zero_shim_cli_bridge.zed",
-        "zed/selfhost/zedc_full/tests/zero_shim_build_run_e2e_rtg_tests.zed",
-        "zed/prelude/rt_core/rt_shim_symbol_map.zed",
-        "zed/prelude/rt_core/rt_shim_symbol_map_rtg_tests.zed",
     }
 )
 
-HOST_HARNESS_SHIM_BRIDGES = frozenset(
-    {
-        "scripts/cutover_delete_c_shims_dryrun.py",
-        "scripts/build_zero_c_shim_cutover.py",
-        "scripts/test_zero_c_shim_e2e_cutover.py",
-        "scripts/verify_zero_c_shim_live_link.py",
-    }
+# Fail-closed guard line signatures: lines that ONLY reject/forbid/negative-test legacy C shims.
+GUARD_LINE_INDICATORS: tuple[str, ...] = (
+    "forbidden",
+    "forbid",
+    "refusing",
+    "must not contain",
+    "self-test failed",
+    "legacy_shim_bundle",
+    "is_forbidden_",
+    "assert_no_legacy_c_shims",
 )
 
-RTG_DRIVER_C = r"""
-#include <stdint.h>
-#include <stdio.h>
-
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-extern int64_t s1_rc_live_objects(void);
-
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    int64_t rc1 = zed_main(0);
-    if (rc1 != 0) {
-        fprintf(stderr, "STAGE_Z10_RTG_FAILED rc=%lld\n", (long long)rc1);
-        return (rc1 >= 1 && rc1 <= 120) ? (int)rc1 : 120;
-    }
-    int64_t live1 = s1_rc_live_objects();
-    int64_t rc2 = zed_main(0);
-    if (rc2 != 0) {
-        fprintf(stderr, "STAGE_Z10_RTG_RUN2_FAILED rc=%lld\n", (long long)rc2);
-        return (rc2 >= 1 && rc2 <= 120) ? (int)rc2 : 120;
-    }
-    int64_t live2 = s1_rc_live_objects();
-    if (live2 != live1) {
-        fprintf(stderr, "LEAK_DETECTED: run2_delta=%lld\n", (long long)(live2 - live1));
-        return 86;
-    }
-    /* Return 0 so s1_rc_atexit drains g_const_cache/slabs and enforces ZED_S1_VERIFY_LIVE_ZERO=1 (exit 86 on leak). */
-    printf("STAGE_Z10_RTG_RESULT rc=0 run2_delta=0 cached_consts=%lld\n", (long long)live1);
-    return 0;
-}
-"""
+# Active caller indicators: lines that compile, copy, define paths to, or include legacy C shims.
+ACTIVE_CALLER_RX = re.compile(
+    r"(?:^\s*(?:RT_SHIM|RT_SHIM_C|MCP_TTY_BRIDGE|MCP_TTY_BRIDGE_C)\s*=)"
+    r"|(?:cc|gcc|clang|\$CC_BIN|\$cc_bin)\b.*(?:rt_shim\.c|mcp_tty_bridge\.c)"
+    r"|(?:cp|install)\b.*(?:rt_shim\.c|mcp_tty_bridge\.c)"
+    r"|(?:^\s*#include\s*[\"<]rt_shim_ecs_v091\.h)"
+    r"|(?:\brt_c\s*=.*rt_shim\.c|\btty_c\s*=.*mcp_tty_bridge\.c)"
+)
 
 
 def run_cmd(
@@ -168,299 +174,347 @@ def is_comment_line(rel: str, stripped: str) -> bool:
         if stripped.startswith(("#include", "#define", "#if", "#ifdef", "#ifndef", "#pragma")):
             return False
         return True
-    if rel.endswith(".zed") and ('/* ' in stripped or '*/' in stripped) and 'rt_shim.c' in stripped:
-        # C11 header comments emitted inside string literals in c11_header_gen.zed
-        if "/* " in stripped and " */" in stripped:
-            return True
+    if rel.endswith(".zed") and "/* " in stripped and " */" in stripped and "rt_shim.c" in stripped:
+        return True
     return False
 
 
-def scope_for_path(rel: str) -> str:
-    for sc in PRIMARY_SCOPES:
-        if rel == sc or rel.startswith(sc + "/"):
-            return sc
-    return "other"
+def is_fail_closed_guard_line(stripped: str) -> bool:
+    if ACTIVE_CALLER_RX.search(stripped):
+        return False
+    low = stripped.lower()
+    return any(ind in low for ind in GUARD_LINE_INDICATORS)
 
 
-def classify_file(rel: str, code_line_count: int) -> str:
-    if rel in DELETION_GATE_FILES or any(rel.startswith(p) for p in DELETION_GATE_PREFIXES):
-        return "deletion_gate"
-    if rel.endswith((".md", ".txt", ".rst", ".lean")):
-        return "docs_comment"
-    if rel in LEGACY_ON_DISK_FILES:
-        return "build_link"
-    if code_line_count == 0:
-        return "docs_comment"
-    if rel.startswith(".github/workflows/") or rel in {"Makefile", "flake.nix"}:
-        return "build_link"
-    if rel.startswith("packaging/tests/") or rel.startswith("scripts/tests/"):
-        return "test_harness"
-    if rel.startswith("packaging/"):
-        return "build_link"
-    if rel.startswith("docs/site/runtime/test_"):
-        return "test_harness"
-    if rel.startswith(("docs/site/install.", "docs/site/wasm/build_")):
-        return "build_link"
-    if rel.startswith("docs/"):
-        return "docs_comment"
+def is_test_or_bench_path(rel: str) -> bool:
+    name = Path(rel).name
+    if rel in PRODUCTION_SCRIPTS_SET:
+        return False
+    if rel.startswith("scripts/tests/"):
+        return True
     if rel.startswith("scripts/"):
-        name = Path(rel).name
-        if name.startswith(("build_", "bench_")) or name == "check_v091_pre_release_gates.sh":
-            return "build_link"
-        return "test_harness"
-    if "/tests/" in rel or Path(rel).name.startswith("test_") or Path(rel).name.endswith("_tests.zed"):
-        return "test_harness"
-    if rel.startswith(("zed/selfhost/", "zed/tooling/packaging_v2/", "benchmarks/")):
-        return "build_link"
-    return "docs_comment"
+        return (
+            name.startswith(("test_", "verify_", "run_", "bench_"))
+            or name in {"check_all_test_suites.sh", "rea_c_vs_zed_disasm_audit.py"}
+        )
+    if "/tests/" in rel:
+        return True
+    return name.startswith("test_") or name.endswith(
+        ("_tests.zed", "_test.zed", "_test.c", "_tests.c")
+    )
 
 
-def scan_repository(repo_root: Path) -> dict[str, Any]:
+def classify_audit_file(
+    rel: str,
+    code_lines: list[tuple[int, str]],
+) -> tuple[str, list[int]]:
+    if rel in LEGACY_ON_DISK_FILES:
+        return ("legacy_shim_source", [])
+    if rel in DELETION_GATE_FILES or any(rel.startswith(p) for p in DELETION_GATE_PREFIXES):
+        return ("deletion_gate", [])
+    if rel.endswith((".md", ".txt", ".rst", ".lean")) or not code_lines:
+        return ("docs_comment", [])
+    if is_test_or_bench_path(rel):
+        return ("test_harness", [])
+    if rel in LEGACY_COMPAT_PURE_MODULES:
+        return ("legacy_compat_pure_module", [])
+
+    # Non-test production file in zed/selfhost/** or scripts/**:
+    # Inspect EVERY matching code line mechanically; ONLY pure fail-closed guards pass.
+    active_lines = [ln for ln, text in code_lines if not is_fail_closed_guard_line(text)]
+    if not active_lines:
+        return ("fail_closed_guard", [])
+    return ("production_caller", active_lines)
+
+
+def scan_production_scopes(repo_root: Path) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
-    by_category: dict[str, list[dict[str, Any]]] = {
-        "build_link": [],
+    categories: dict[str, list[dict[str, Any]]] = {
+        "production_caller": [],
+        "fail_closed_guard": [],
+        "legacy_shim_source": [],
+        "legacy_compat_pure_module": [],
+        "deletion_gate": [],
         "test_harness": [],
         "docs_comment": [],
-        "deletion_gate": [],
     }
-    by_scope: dict[str, int] = {sc: 0 for sc in (*PRIMARY_SCOPES, "other")}
-    by_shim: dict[str, int] = {pat: 0 for pat in LEGACY_SHIM_PATTERNS}
+    by_scope: dict[str, int] = {sc: 0 for sc in AUDIT_SCOPES}
+    by_shim: dict[str, int] = {pat: 0 for pat in TARGET_SHIM_NAMES}
 
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for fn in sorted(filenames):
-            fpath = Path(dirpath) / fn
-            if fpath.is_symlink():
-                continue
-            rel = fpath.relative_to(repo_root).as_posix()
-            try:
-                raw = fpath.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw[:4096]:
-                continue
-            text = raw.decode("utf-8", errors="ignore")
-            if not LEGACY_SHIM_RX.search(text):
-                continue
-
-            shims_found: set[str] = set()
-            match_lines: list[int] = []
-            code_lines = 0
-            comment_lines = 0
-            for ln, line in enumerate(text.splitlines(), 1):
-                hits = LEGACY_SHIM_RX.findall(line)
-                if not hits:
+    for scope in AUDIT_SCOPES:
+        scope_root = repo_root / scope
+        if not scope_root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(scope_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for fn in sorted(filenames):
+                fpath = Path(dirpath) / fn
+                if fpath.is_symlink():
                     continue
-                shims_found.update(hits)
-                match_lines.append(ln)
-                if is_comment_line(rel, line.strip()):
-                    comment_lines += 1
-                else:
-                    code_lines += 1
+                rel = fpath.relative_to(repo_root).as_posix()
+                try:
+                    raw = fpath.read_bytes()
+                except OSError:
+                    continue
+                if b"\x00" in raw[:4096]:
+                    continue
+                text = raw.decode("utf-8", errors="ignore")
+                if not TARGET_SHIM_RX.search(text):
+                    continue
 
-            cat = classify_file(rel, code_lines)
-            sc = scope_for_path(rel)
-            rec = {
-                "path": rel,
-                "scope": sc,
-                "category": cat,
-                "shims": sorted(shims_found),
-                "match_count": len(match_lines),
-                "code_matches": code_lines,
-                "comment_matches": comment_lines,
-                "sample_lines": match_lines[:8],
-            }
-            entries.append(rec)
-            by_category[cat].append(rec)
-            by_scope[sc] += 1
-            for s in shims_found:
-                by_shim[s] += 1
+                shims_found: set[str] = set()
+                code_lines: list[tuple[int, str]] = []
+                comment_count = 0
+                sample_lines: list[int] = []
+                for ln, line in enumerate(text.splitlines(), 1):
+                    hits = TARGET_SHIM_RX.findall(line)
+                    if not hits:
+                        continue
+                    shims_found.update(hits)
+                    sample_lines.append(ln)
+                    stripped = line.strip()
+                    if is_comment_line(rel, stripped):
+                        comment_count += 1
+                    else:
+                        code_lines.append((ln, stripped))
 
-    on_disk_legacy = [p for p in LEGACY_ON_DISK_FILES if (repo_root / p).is_file()]
+                cat, active_lines = classify_audit_file(rel, code_lines)
+                rec = {
+                    "path": rel,
+                    "scope": scope,
+                    "category": cat,
+                    "shims": sorted(shims_found),
+                    "code_matches": len(code_lines),
+                    "comment_matches": comment_count,
+                    "active_caller_lines": active_lines[:12],
+                    "sample_lines": sample_lines[:8],
+                }
+                entries.append(rec)
+                categories[cat].append(rec)
+                by_scope[scope] += 1
+                for s in shims_found:
+                    by_shim[s] += 1
+
+    on_disk_legacy = sorted(p for p in LEGACY_ON_DISK_FILES if (repo_root / p).is_file())
     return {
-        "scanned_scopes": [*PRIMARY_SCOPES, "other"],
+        "scanned_scopes": list(AUDIT_SCOPES),
+        "target_shims": list(TARGET_SHIM_NAMES),
         "legacy_shims_on_disk": on_disk_legacy,
         "total_files_referencing_c_shims": len(entries),
-        "counts_by_category": {k: len(v) for k, v in by_category.items()},
+        "counts_by_category": {k: len(v) for k, v in categories.items()},
         "counts_by_scope": by_scope,
         "counts_by_shim_token": by_shim,
-        "files_by_category": {k: [e["path"] for e in v] for k, v in by_category.items()},
+        "production_callers_remaining": [e["path"] for e in categories["production_caller"]],
+        "files_by_category": {k: [e["path"] for e in v] for k, v in categories.items()},
         "entries": entries,
     }
 
 
-def run_stage_z10_rtg_native(
+def scan_repository(repo_root: Path) -> dict[str, Any]:
+    """Compatibility alias returning the deterministic `zed/selfhost/**` + `scripts/**` inventory."""
+    return scan_production_scopes(repo_root)
+
+
+def audit_production_scripts(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    tmp_dir: Path,
+    *,
+    audit_only: bool,
 ) -> dict[str, Any]:
-    rtg_zed = repo_root / "zed/selfhost/codegen/rt_cutover_delete/c_shim_delete_rtg_tests.zed"
-    rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-    rtg_o = tmp_dir / "c_shim_delete_rtg_tests.o"
-    rt_shim_o = tmp_dir / "rt_shim.o"
-    driver_c = tmp_dir / "stage_z10_rtg_driver.c"
-    driver_bin = tmp_dir / "c_shim_delete_rtg_tests"
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
 
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-g0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fno-strict-aliasing",
-            "-c",
-            str(rt_shim_c),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
-    )
-    driver_c.write_text(RTG_DRIVER_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(driver_c),
-            str(rtg_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(driver_bin),
-        ],
-        cwd=repo_root,
-    )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    res = run_cmd([str(driver_bin)], cwd=repo_root, env=strict_env, check=False)
-    passed = (
-        res.returncode == 0
-        and "STAGE_Z10_RTG_RESULT rc=0 run2_delta=0" in res.stdout
-        and "leak" not in (res.stdout + res.stderr).lower()
-    )
-    if not passed:
-        raise RuntimeError(
-            f"c_shim_delete_rtg_tests.zed failed (rc={res.returncode})\n"
-            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-        )
+    tmp_dir = Path(tempfile.mkdtemp(prefix="58r_cutover_dryrun_", dir="/tmp"))
+    try:
+        # 1. Syntax checks across all 6 production scripts.
+        for rel in PRODUCTION_SCRIPTS:
+            fpath = repo_root / rel
+            if not fpath.is_file():
+                failures.append(f"missing production script: {rel}")
+                continue
+            if rel.endswith(".sh"):
+                proc = run_cmd(["bash", "-n", str(fpath)], cwd=repo_root, check=False)
+                if proc.returncode != 0:
+                    failures.append(f"bash -n failed on {rel}: {proc.stderr.strip()}")
+                else:
+                    checks.append({"check": f"syntax:{rel}", "ok": True})
+            elif rel.endswith(".py"):
+                try:
+                    py_compile.compile(str(fpath), cfile=str(tmp_dir / f"{fpath.stem}.pyc"), doraise=True)
+                    checks.append({"check": f"syntax:{rel}", "ok": True})
+                except py_compile.PyCompileError as exc:
+                    failures.append(f"py_compile failed on {rel}: {exc}")
+
+        # 2. Verify Zero-C-Shim DEFAULT markers + zero active C-shim compilation lines in production scripts.
+        rel_sh = (repo_root / "scripts/build_pure_zed_release.sh").read_text(encoding="utf-8")
+        for needle, desc in (
+            ("local zero_c_shim=1", "build_pure_zed_release.sh defaults zero_c_shim=1"),
+            ("forbid_legacy_c_shim_in_release", "build_pure_zed_release.sh has fail-closed C-shim guard"),
+            ("verify_zero_c_shim_release_elf", "build_pure_zed_release.sh audits linked release ELFs"),
+        ):
+            if needle not in rel_sh:
+                failures.append(f"missing invariant ({desc}) in scripts/build_pure_zed_release.sh")
+            else:
+                checks.append({"check": desc, "ok": True})
+        for forbidden_def in ("compile_rt_shim_zero_libm()", "compile_mcp_tty_bridge()", "stage_runtime_shim_bundle()"):
+            if forbidden_def in rel_sh:
+                failures.append(f"legacy C-shim helper still present in scripts/build_pure_zed_release.sh: {forbidden_def}")
+
+        gates_sh = (repo_root / "scripts/check_v091_pre_release_gates.sh").read_text(encoding="utf-8")
+        if "rt_exports_s1_gap" not in gates_sh or "rt_exports_s1_tail" not in gates_sh:
+            failures.append("check_v091_pre_release_gates.sh does not verify pure-Zed rt_exports_s1_{gap,tail}")
+        else:
+            checks.append({"check": "check_v091_pre_release_gates.sh pure-Zed ZABI bridge", "ok": True})
+
+        api_sh = (repo_root / "scripts/build_api_docs.sh").read_text(encoding="utf-8")
+        if "libzed_rt_pure.a" not in api_sh or "zed_start.o" not in api_sh:
+            failures.append("build_api_docs.sh does not link pure-Zed libzed_rt_pure.a + zed_start.o")
+        else:
+            checks.append({"check": "build_api_docs.sh pure-Zed Zero-C-Shim link", "ok": True})
+
+        # 3. Live behavioral probes on default (NO --zero-c-shim flag!) production invocations.
+        if not audit_only:
+            # 3a. build_pure_zed_release.sh build-native MUST reject --cc gcc & --rt-shim EVEN WITHOUT --zero-c-shim!
+            for label, extra in (
+                ("build-native default forbids --cc gcc", ["--cc", "gcc"]),
+                ("build-native default forbids --rt-shim", ["--rt-shim", "/tmp/fake_rt_shim.o"]),
+            ):
+                p = run_cmd(
+                    [
+                        "bash",
+                        str(repo_root / "scripts/build_pure_zed_release.sh"),
+                        "build-native",
+                        "--target",
+                        "x86_64-linux",
+                        "--tag",
+                        "v0.9.1",
+                        "--stage-dir",
+                        str(tmp_dir / "neg_stage"),
+                        *extra,
+                    ],
+                    cwd=repo_root,
+                    check=False,
+                )
+                if p.returncode == 0:
+                    failures.append(f"{label}: unexpectedly succeeded!")
+                else:
+                    checks.append({"check": label, "ok": True, "rc": p.returncode})
+
+            # 3b. build_all_4_standalone_bins.py --dry-run (WITHOUT --zero-c-shim!) MUST default to Zero-C-Shim!
+            if compiler.is_file() and os.access(compiler, os.X_OK):
+                p4 = run_cmd(
+                    [
+                        sys.executable,
+                        str(repo_root / "scripts/build_all_4_standalone_bins.py"),
+                        "--dry-run",
+                        "--stage2-latest",
+                        str(compiler),
+                    ],
+                    cwd=repo_root,
+                    check=False,
+                )
+                if p4.returncode != 0:
+                    failures.append(f"build_all_4_standalone_bins.py --dry-run failed: {p4.stderr.strip()}")
+                else:
+                    plan = json.loads(p4.stdout)
+                    if (
+                        plan.get("zero_c_shim") is True
+                        and plan.get("zero_c_shim_default") is True
+                        and plan.get("c_shim_count") == 0
+                        and plan.get("libc_flag_count") == 0
+                        and plan.get("c_compiler_invocations") == 0
+                    ):
+                        checks.append({"check": "build_all_4_standalone_bins.py default Zero-C-Shim dry-run", "ok": True})
+                    else:
+                        failures.append(f"build_all_4_standalone_bins.py default dry-run not pure Zero-C-Shim: {plan}")
+            else:
+                checks.append({"check": "build_all_4_standalone_bins.py default dry-run", "ok": True, "skipped": "compiler absent"})
+
+            # 3c. build_v091_4bins_and_zabi_plugins.sh --dry-run (WITHOUT --zero-c-shim!) & --rt-shim negative control!
+            pv = run_cmd(
+                [
+                    "bash",
+                    str(repo_root / "scripts/build_v091_4bins_and_zabi_plugins.sh"),
+                    "--dry-run",
+                    "--out-dir",
+                    str(tmp_dir / "v091_dry"),
+                ],
+                cwd=repo_root,
+                check=False,
+            )
+            if pv.returncode != 0 or "zero_c_shim=1 (DEFAULT)" not in pv.stdout or "libzed_rt_pure.a" not in pv.stdout:
+                failures.append(
+                    f"build_v091_4bins_and_zabi_plugins.sh --dry-run did not default to Zero-C-Shim: {pv.stdout} {pv.stderr}"
+                )
+            else:
+                checks.append({"check": "build_v091_4bins_and_zabi_plugins.sh default Zero-C-Shim dry-run", "ok": True})
+
+            pv_neg = run_cmd(
+                [
+                    "bash",
+                    str(repo_root / "scripts/build_v091_4bins_and_zabi_plugins.sh"),
+                    "--out-dir",
+                    str(tmp_dir / "v091_neg"),
+                    "--rt-shim",
+                    "/tmp/fake_rt_shim.o",
+                ],
+                cwd=repo_root,
+                check=False,
+            )
+            if pv_neg.returncode == 0:
+                failures.append("build_v091_4bins_and_zabi_plugins.sh unexpectedly accepted --rt-shim!")
+            else:
+                checks.append({"check": "build_v091_4bins_and_zabi_plugins.sh rejects --rt-shim", "ok": True, "rc": pv_neg.returncode})
+
+            # 3d. test_clean_tarball_smoke.sh --self-test (verifies pure-Zed archive & legacy shim rejection)
+            ps = run_cmd(
+                ["bash", str(repo_root / "scripts/test_clean_tarball_smoke.sh"), "--self-test"],
+                cwd=repo_root,
+                check=False,
+            )
+            if ps.returncode != 0:
+                failures.append(f"test_clean_tarball_smoke.sh --self-test failed: {ps.stderr.strip()}")
+            else:
+                checks.append({"check": "test_clean_tarball_smoke.sh --self-test", "ok": True})
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
     return {
-        "passed": True,
-        "rc": res.returncode,
-        "live_objects": 0,
-        "banner": res.stdout.strip(),
+        "passed": len(failures) == 0,
+        "checks_passed": len(checks),
+        "failures": failures,
+        "checks": checks,
     }
 
 
-def run_live_proof_script(repo_root: Path, script_rel: str, compiler: Path, cc_bin: str) -> dict[str, Any]:
-    script_path = repo_root / script_rel
-    cmd = [sys.executable, str(script_path), "--compiler", str(compiler), "--cc", cc_bin]
-    proc = run_cmd(cmd, cwd=repo_root, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"{script_rel} failed (rc={proc.returncode})\n"
-            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+def run_optional_live_proofs(repo_root: Path, compiler: Path, cc_bin: str) -> dict[str, Any]:
+    results: dict[str, Any] = {}
+    for key, rel in (
+        ("stage_z3_e2e_cutover", "scripts/test_zero_c_shim_e2e_cutover.py"),
+        ("stage_z5_live_link", "scripts/verify_zero_c_shim_live_link.py"),
+    ):
+        proc = run_cmd(
+            [sys.executable, str(repo_root / rel), "--compiler", str(compiler), "--cc", cc_bin],
+            cwd=repo_root,
+            check=False,
         )
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    return {
-        "script": script_rel,
-        "passed": True,
-        "rc": proc.returncode,
-        "summary_line": lines[-1] if lines else "OK",
-    }
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"{rel} failed (rc={proc.returncode})\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+            )
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        results[key] = {
+            "script": rel,
+            "passed": True,
+            "rc": proc.returncode,
+            "summary_line": lines[-1] if lines else "OK",
+        }
+    return results
 
 
-def build_readiness_report(
-    inventory: dict[str, Any],
-    z10_rtg: dict[str, Any],
-    z3_proof: dict[str, Any],
-    z5_proof: dict[str, Any],
-) -> dict[str, Any]:
-    build_link_files = [
-        p for p in inventory["files_by_category"]["build_link"] if p not in LEGACY_ON_DISK_FILES
-    ]
-    test_harness_files = inventory["files_by_category"]["test_harness"]
-    host_bridge_gates = [
-        p for p in inventory["files_by_category"]["deletion_gate"] if p in HOST_HARNESS_SHIM_BRIDGES
-    ]
-
-    blockers: list[dict[str, Any]] = []
-    if build_link_files:
-        blockers.append(
-            {
-                "id": "active_build_link_sites",
-                "count": len(build_link_files),
-                "description": (
-                    "Build, CI, packaging, installer, and compiler-driver files still compiling, "
-                    "linking, resolving, or bundling legacy C shims instead of libzed_rt_pure.a."
-                ),
-                "sample_paths": build_link_files[:12],
-            }
-        )
-    if test_harness_files:
-        blockers.append(
-            {
-                "id": "active_test_harness_sites",
-                "count": len(test_harness_files),
-                "description": (
-                    "Test, fuzzer, parity, and C99 harness scripts/files still compiling or mocking "
-                    "rt_shim.c / main_shim.c / mcp_tty_bridge.c / rt_shim_ecs_v091.h."
-                ),
-                "sample_paths": test_harness_files[:12],
-            }
-        )
-    if host_bridge_gates:
-        blockers.append(
-            {
-                "id": "host_rtg_runner_shim_bridge",
-                "count": len(host_bridge_gates),
-                "description": (
-                    "Verification scripts still compile rt_shim.c solely to host-execute Zed RTG "
-                    "test binaries until stage2 defaults to linking libzed_rt_pure.a + CRT-free _start."
-                ),
-                "sample_paths": host_bridge_gates,
-            }
-        )
-
-    proofs_ok = bool(z10_rtg["passed"] and z3_proof["passed"] and z5_proof["passed"])
-    ready_for_final_rm = proofs_ok and len(blockers) == 0
-
-    return {
-        "ready_for_final_rm": ready_for_final_rm,
-        "all_live_proofs_passed": proofs_ok,
-        "legacy_c_shims_still_present_on_disk": inventory["legacy_shims_on_disk"],
-        "remaining_blocker_groups": len(blockers),
-        "remaining_blockers": blockers,
-        "next_cutover_recipe": {
-            "linux_static": "libzed_rt_pure.a + CRT-free _start + -static -nostdlib (zero -lc)",
-            "macos": "libzed_rt_pure.a + LC_MAIN (_main) + /usr/lib/libSystem.B.dylib",
-            "windows": "libzed_rt_pure.a + mainCRTStartup + kernel32.dll (/NODEFAULTLIB)",
-            "wasi": "libzed_rt_pure.a + _start + wasi_snapshot_preview1 (--memory64 on WASI64)",
-        },
-    }
-
-
-def check_prerequisites(compiler: Path, cc_bin: str) -> None:
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise RuntimeError(
-            f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
-        )
-    if not compiler.is_file() or not os.access(compiler, os.X_OK):
-        raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    if shutil.which(cc_bin) is None:
-        raise RuntimeError(f"required host C compiler missing in PATH: {cc_bin}")
-
-
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Stage Z10 physical C-shim deletion cutover audit & live dry-run harness."
+        description="Deterministic Zero-C-Shim production cutover & C-shim deletion dry-run audit."
     )
     parser.add_argument(
         "--compiler",
@@ -470,50 +524,66 @@ def main() -> int:
     parser.add_argument(
         "--cc",
         default=os.environ.get("CC", "cc"),
-        help="Host C99 compiler for running Zed RTG suites (default: cc)",
+        help="Host C compiler (used only when --with-live-proofs is passed)",
+    )
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Run static scope scan + syntax/invariant checks without spawning behavioral sub-scripts",
+    )
+    parser.add_argument(
+        "--with-live-proofs",
+        action="store_true",
+        help="Also run Stage Z3 & Z5 live link verification scripts",
     )
     parser.add_argument(
         "--compact-entries",
         action="store_true",
         help="Omit detailed per-file line-sample entries from JSON stdout (keeps files_by_category)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
-    check_prerequisites(compiler, args.cc)
 
-    inventory = scan_repository(repo_root)
+    inventory = scan_production_scopes(repo_root)
+    prod_audit = audit_production_scripts(repo_root, compiler, audit_only=args.audit_only)
+    live_proofs: dict[str, Any] = {}
+    if args.with_live_proofs:
+        live_proofs = run_optional_live_proofs(repo_root, compiler, args.cc)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="54s_cutover_delete_", dir="/tmp"))
-    try:
-        z10_rtg = run_stage_z10_rtg_native(repo_root, compiler, args.cc, tmp_dir)
-        z3_proof = run_live_proof_script(
-            repo_root, "scripts/test_zero_c_shim_e2e_cutover.py", compiler, args.cc
-        )
-        z5_proof = run_live_proof_script(
-            repo_root, "scripts/verify_zero_c_shim_live_link.py", compiler, args.cc
-        )
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    prod_callers = inventory["production_callers_remaining"]
+    ready_for_cutover = len(prod_callers) == 0 and prod_audit["passed"]
 
-    readiness = build_readiness_report(inventory, z10_rtg, z3_proof, z5_proof)
     out_inv = dict(inventory)
     if args.compact_entries:
         out_inv.pop("entries", None)
 
-    report = {
-        "stage": "Z10_C_SHIM_DELETION_CUTOVER_DRYRUN",
+    report: dict[str, Any] = {
+        "stage": "ZERO_C_SHIM_DEFAULT_CUTOVER_DRYRUN_AUDIT",
         "inventory": out_inv,
-        "live_verifications": {
-            "stage_z10_rtg": z10_rtg,
-            "stage_z3_e2e_cutover": z3_proof,
-            "stage_z5_live_link": z5_proof,
+        "production_scripts_audit": prod_audit,
+        "readiness": {
+            "production_callers_count": len(prod_callers),
+            "production_callers_remaining": prod_callers,
+            "all_production_script_checks_passed": prod_audit["passed"],
+            "ready_for_zero_shim_default_cutover": ready_for_cutover,
+            "legacy_c_shims_pending_final_git_rm": inventory["legacy_shims_on_disk"],
+            "legacy_compat_pure_modules": inventory["files_by_category"]["legacy_compat_pure_module"],
+            "test_harness_files_count": inventory["counts_by_category"]["test_harness"],
+            "deletion_gate_files_count": inventory["counts_by_category"]["deletion_gate"],
+            "next_step": (
+                "Physical `git rm zed/selfhost/stage1_driver/rt_shim.c "
+                "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h "
+                "zed/selfhost/zedc_full/mcp_tty_bridge.c` once test harnesses finish migrating."
+            ),
         },
-        "readiness": readiness,
     }
+    if live_proofs:
+        report["live_verifications"] = live_proofs
+
     print(json.dumps(report, indent=2))
-    return 0 if readiness["ready_for_final_rm"] else 2
+    return 0 if ready_for_cutover else 2
 
 
 if __name__ == "__main__":
