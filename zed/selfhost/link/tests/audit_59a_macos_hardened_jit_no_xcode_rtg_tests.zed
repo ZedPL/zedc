@@ -1,0 +1,386 @@
+//! Red-Then-Green (RTG) audit suite (`agy59a`, `PortCaps = []`, zero `codesign`/`xcode-tools`):
+//! 1. Verifies pure-Zed Mach-O 64 `LC_CODE_SIGNATURE` magic (`0xFADE0CC0`/`0xFADE0C02`), CDHash, and every 4
+//!    KiB SHA-256 page hash for `aarch64-macos` & `x86_64-macos` executables (`macho64_link` and
+//!    `macho64_link_entitled`), plus tamper, `<false/>` spoofing, and overlapping `hashOffset` rejection.
+//! 2. Verifies pure-Zed Apple Silicon 16 KiB & x86-64 `MH_DYLIB` ad-hoc `LC_CODE_SIGNATURE` emission and
+//!    verification (`macho_emit_signed_dylib`/`macho_verify_signed_dylib`, `execSegFlags == 0`, zero
+//!    `codesign`/`xcode-tools`) plus tamper and wrong-arch negative controls.
+//! 3. Verifies `.github/workflows/release.yml`, `packaging/macos/entitlements.plist`, and
+//!    `packaging/install.sh` contain `com.apple.security.cs.allow-jit` + all Hardened Runtime entitlements
+//!    and ZERO runtime `xcode-tools` dependency (live repo files + fail-closed negative controls).
+
+PortCaps = [];
+
+import dynlib.zabi_macho_dylib_codesign.{macho_emit_signed_dylib, macho_verify_signed_dylib};
+import dynlib.zabi_macho_dylib_emitter.{MachoDylibSpec, macho_dylib_dep};
+import link.link_bytes.{gb, push_str, push_u32_be, read_u32, read_u32_end, sb};
+import link.macho64_codesign.{CS_CFG, codesign_page_hashes, codesign_slots};
+import link.macho64_link.{macho64_link, macho64_link_entitled};
+import link.macho_codesign_entitlements.{
+    MACHO_ENT_CFG,
+    audit_macho_entitled_image,
+    entitled_codesign_blob,
+    verify_entitled_codesign,
+    zedc_jit_entitlements,
+};
+import link.macho_consts.{MACHO_CS, MACHO_HDR, MACHO_LC};
+import link.sha256.{sha256_bytes, sha256_range};
+import link.unit_image.{
+    UI_LIB,
+    UI_SEC,
+    UnitImage,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_root,
+    ui_set_entry,
+    unit_image_new,
+};
+
+@foreign("c", "s1_io_read_file")
+local c_read_file: (path: Utf8String) -> i64 | #lost;
+
+@foreign("c", "s1_last_io_errno")
+local c_last_errno: () -> i64 | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_take_str: (raw: i64, empty: Utf8String) -> Utf8String | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_rc_drop: (p: i64) -> () | #lost;
+
+local PAGE_16K = 16384;
+
+local PAGE_4K = 4096;
+
+local VER_1_0_0 = 0x00010000;
+
+local CS_FLAGS_ADHOC_LINKER = 0x00020002;
+
+local CS_FLAGS_ADHOC_RUNTIME = 0x00010002;
+
+local EXECSEG_JIT_FULL = 0x0051;
+
+local read_utf8_disk(path: Utf8String) -> Utf8String | #missing {
+    raw = c_read_file(path) else #lost -> @sentinel 0;
+    err = c_last_errno() else #lost -> @sentinel -1;
+    if err == 0 && raw != 0 {
+        out = c_take_str(raw, "") else #lost -> @sentinel "";
+        _ = c_rc_drop(raw) else #lost -> @sentinel (());
+        out
+    } else {
+        if raw != 0 {
+            _ = c_rc_drop(raw) else #lost -> @sentinel (());
+        };
+        #missing
+    }
+}
+
+local mk_macos_unit(a64: bool) -> UnitImage {
+    isa = if a64 then #aarch64 else #x86_64;
+    code = if a64 then [0xC0, 0x03, 0x5F, 0xD6] else [0x31, 0xC0, 0xC3];
+    unit_image_new(isa)
+        .ui_add_atom("main", UI_SEC[#text], code, 4, 0)
+        .ui_add_import(UI_LIB[#libsystem], "_exit", 0)
+        .ui_add_root(0)
+        .ui_set_entry(0)
+}
+
+local has_nonzero_byte(xs: [int]) -> bool = loop i {
+    initial .nz = false;
+    while i < xs.len && !nz;
+    nz' = gb(xs, i) != 0;
+}.nz;
+
+local bytes_eq_at(a: [int], ao: int, b: [int], bo: int, n: int) -> bool = ao >= 0
+    && bo >= 0
+    && ao + n <= a.len
+    && bo + n <= b.len
+    && loop i {
+        initial .eq = true;
+        while i < n && eq;
+        eq' = gb(a, ao + i) == gb(b, bo + i);
+    }.eq;
+
+local patch_be32(buf: [int], off: int, v: int) -> [int] = buf
+    .sb(off, bitAnd(shr(v, 24), 0xFF))
+    .sb(off + 1, bitAnd(shr(v, 16), 0xFF))
+    .sb(off + 2, bitAnd(shr(v, 8), 0xFF))
+    .sb(off + 3, bitAnd(v, 0xFF));
+
+local verify_plain_macho_cs(img: [int], expected_cpu: int) -> bool {
+    if img.len < 64 || read_u32(img, 0) != MACHO_HDR[#magic64] || read_u32(img, 4) != expected_cpu {
+        false
+    } else {
+        ncmds = read_u32(img, 16);
+        end_c = 32 + read_u32(img, 20);
+        sc = loop i {
+            initial .off = 32;
+            initial .found = false;
+            initial .doff = 0;
+            initial .dsz = 0;
+            while i < ncmds && !found && off + 8 <= end_c;
+            cmd = read_u32(img, off);
+            csz = read_u32(img, off + 4);
+            if cmd == MACHO_LC[#codeSignature] && csz == 16 {
+                found' = true;
+                doff' = read_u32(img, off + 8);
+                dsz' = read_u32(img, off + 12);
+            };
+            off' = off + csz;
+        };
+        if !sc.found || sc.doff <= 0 || sc.doff + sc.dsz > img.len { false } else {
+            s0 = read_u32_end(img, sc.doff + 16, false);
+            cd = sc.doff + s0;
+            cd_len = read_u32_end(img, cd + 4, false);
+            ho = read_u32_end(img, cd + 16, false);
+            slots = read_u32_end(img, cd + 28, false);
+            hdr_ok = read_u32_end(img, sc.doff, false) == CS_CFG[#magicEmbeddedSignature]
+                && read_u32_end(img, cd, false) == CS_CFG[#magicCodedirectory]
+                && read_u32_end(img, cd + 8, false) == CS_CFG[#cdVersion]
+                && read_u32_end(img, cd + 12, false) == CS_FLAGS_ADHOC_LINKER
+                && slots == codesign_slots(sc.doff)
+                && read_u32_end(img, cd + 32, false) == sc.doff
+                && gb(img, cd + 36) == MACHO_CS[#sha256Len]
+                && gb(img, cd + 37) == MACHO_CS[#hashtypeSha256]
+                && gb(img, cd + 39) == MACHO_CS[#pageShift];
+            want = codesign_page_hashes(img, sc.doff);
+            cdhash = sha256_range(img, cd, cd_len);
+            hdr_ok
+                && bytes_eq_at(img, cd + ho, want, 0, want.len)
+                && cdhash.len == 32
+                && has_nonzero_byte(cdhash)
+        }
+    }
+}
+
+/// Test 1: Pure-Zed `macho64_link` ad-hoc `LC_CODE_SIGNATURE` for ARM64 & x86-64 (zero `codesign`).
+local test_plain_macho_codesign_arm64_x64() -> int {
+    arm_ok = match macho64_link(mk_macos_unit(true), "org.zedpl.user.arm64") {
+        #linkError -> false,
+        img -> verify_plain_macho_cs(img, MACHO_HDR[#cpuTypeArm64])
+            && !verify_plain_macho_cs(sb(img, 0, bitXor(gb(img, 0), 1)), MACHO_HDR[#cpuTypeArm64])
+            && !verify_plain_macho_cs(sb(img, 4096, bitXor(gb(img, 4096), 1)), MACHO_HDR[#cpuTypeArm64]),
+    };
+    x64_ok = match macho64_link(mk_macos_unit(false), "org.zedpl.user.x64") {
+        #linkError -> false,
+        img -> verify_plain_macho_cs(img, MACHO_HDR[#cpuTypeX8664]),
+    };
+    if !arm_ok { 11 } else if !x64_ok { 12 } else { 0 }
+}
+
+/// Test 2: Single-step `macho64_link_entitled` + `<false/>` spoofing & overlapping `hashOffset` rejection.
+local test_entitled_macho_jit_and_neg_controls() -> int {
+    spec = zedc_jit_entitlements();
+    a_ok = match macho64_link_entitled(mk_macos_unit(true), "org.zedpl.zedc", spec) {
+        #linkError -> false,
+        img -> {
+            a = audit_macho_entitled_image(img);
+            bad_code = audit_macho_entitled_image(sb(img, 40, bitXor(gb(img, 40), 0xFF)));
+            a.ok
+                && a.ent_hash_ok
+                && a.code_hashes_ok
+                && a.has_allow_jit
+                && a.has_allow_unsigned_exec_mem
+                && a.has_disable_library_validation
+                && a.cs_flags == CS_FLAGS_ADHOC_RUNTIME
+                && a.execseg_flags == EXECSEG_JIT_FULL
+                && a.n_special_slots == 5
+                && a.cdhash.len == 32
+                && has_nonzero_byte(a.cdhash)
+                && !bad_code.ok
+        },
+    };
+    if !a_ok {
+        return 21;
+    };
+    tiny = [0xCF, 0xFA, 0xED, 0xFE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    b0 = entitled_codesign_blob(tiny, tiny.len, "org.zedpl.spoof", 0, tiny.len, spec);
+    s0 = read_u32_end(b0, 16, false);
+    ho = read_u32_end(b0, s0 + 16, false);
+    // Negative control A: overlapping hashOffset (= 160 < cdHdrLen + 1 + 160) must be rejected.
+    if verify_entitled_codesign(tiny, tiny.len, patch_be32(b0, s0 + 16, 160)).ok {
+        return 22;
+    };
+    // Negative control B: validly hashed XML setting allow-jit to <false/> must NOT report has_allow_jit.
+    xml_f = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+        ++ "<key>com.apple.security.cs.allow-jit</key>\n    <false/>\n</dict></plist>\n";
+    eb = push_u32_be([], MACHO_ENT_CFG[#magicEmbeddedEntitlements])
+        .push_u32_be(8 + xml_f.byte_len)
+        .push_str(xml_f);
+    eh = sha256_bytes(eb);
+    cd_len = read_u32_end(b0, s0 + 4, false);
+    sb0 = push_u32_be([], CS_CFG[#magicEmbeddedSignature])
+        .push_u32_be(28 + cd_len + eb.len)
+        .push_u32_be(2)
+        .push_u32_be(0)
+        .push_u32_be(28)
+        .push_u32_be(5)
+        .push_u32_be(28 + cd_len);
+    sb1 = loop i {
+        initial .out = sb0;
+        while i < cd_len;
+        v = if i >= ho - 160 && i < ho - 128 { gb(eh, i - (ho - 160)) } else { gb(b0, s0 + i) };
+        out*.push(v);
+    }.out;
+    forged = loop i {
+        initial .out = sb1;
+        while i < eb.len;
+        out*.push(gb(eb, i));
+    }.out;
+    af = verify_entitled_codesign(tiny, tiny.len, forged);
+    if !af.ok || af.has_allow_jit {
+        return 23;
+    };
+    0
+}
+
+/// Test 3: Apple Silicon ARM64 16 KiB & x86-64 signed ZABI v1 `MH_DYLIB` (zero `codesign`).
+local test_signed_macho_dylib_arm64_x64() -> int {
+    arm_spec = MachoDylibSpec(
+        arch: #arm64,
+        page_size: PAGE_16K,
+        base_vmaddr: 0,
+        install_name: "@loader_path/../lib/zed/backends/libzed_be_arm64.dylib",
+        current_version: VER_1_0_0,
+        compat_version: VER_1_0_0,
+        deps: [macho_dylib_dep("/usr/lib/libSystem.B.dylib", VER_1_0_0, VER_1_0_0)],
+        text_bytes: [0xC0, 0x03, 0x5F, 0xD6, 0x1F, 0x20, 0x03, 0xD5],
+        got_bytes: [0, 0, 0, 0, 0, 0, 0, 0],
+        abi_bytes: [0x5A, 0x41, 0x42, 0x49, 1, 0, 0, 0],
+        linkedit_bytes: [1, 2, 3, 4],
+    );
+    x64_spec = arm_spec with {
+        arch = #x86_64,
+        page_size = PAGE_4K,
+        install_name = "@loader_path/../lib/zed/backends/libzed_be_x64.dylib",
+    };
+    arm_ok = match macho_emit_signed_dylib(arm_spec) {
+        (img is [int]) -> {
+            a = macho_verify_signed_dylib(img, #arm64);
+            wrong_arch = macho_verify_signed_dylib(img, #x86_64);
+            tampered = macho_verify_signed_dylib(sb(img, PAGE_16K, bitXor(gb(img, PAGE_16K), 1)), #arm64);
+            a.ok
+                && a.cs_flags == CS_FLAGS_ADHOC_LINKER
+                && a.execseg_flags == 0
+                && a.n_code_slots >= 8
+                && a.cdhash.len == 32
+                && has_nonzero_byte(a.cdhash)
+                && !wrong_arch.ok
+                && !tampered.ok
+        },
+        _ -> false,
+    };
+    x64_ok = match macho_emit_signed_dylib(x64_spec) {
+        (img is [int]) -> {
+            a = macho_verify_signed_dylib(img, #x86_64);
+            a.ok && a.cs_flags == CS_FLAGS_ADHOC_LINKER && a.execseg_flags == 0 && a.cdhash.len == 32
+        },
+        _ -> false,
+    };
+    if !arm_ok { 31 } else if !x64_ok { 32 } else { 0 }
+}
+
+local plist_has_true_key(xml: Utf8String, key: Utf8String) -> bool {
+    tag = "<key>" ++ key ++ "</key>";
+    if !xml.contains(tag) { false } else {
+        parts = xml.split(tag);
+        if parts.len < 2 { false } else { parts[1].trim().starts_with("<true/>") }
+    }
+}
+
+/// Validates Apple plist 1.0 XML grants all 3 minimal Hardened Runtime JIT/dylib entitlements.
+local audit_entitlements_plist(xml: Utf8String) -> bool = xml.contains("<plist version=\"1.0\">")
+    && plist_has_true_key(xml, "com.apple.security.cs.allow-jit")
+    && plist_has_true_key(xml, "com.apple.security.cs.allow-unsigned-executable-memory")
+    && plist_has_true_key(xml, "com.apple.security.cs.disable-library-validation");
+
+/// Validates `.github/workflows/release.yml` signs all 4 macOS binaries + all `.dylib` plugins with Hardened
+/// Runtime + entitlements and fails closed in CI if missing.
+local audit_release_yml_macos(yml: Utf8String) -> bool {
+    bin_ref = "\"$STAGE/bin/$" ++ "{bin}\"";
+    zedc_run = "\"$STAGE/bin/zedc$" ++ "{EXT}\" run \"$SMOKE_ZED\"";
+    yml.contains("for bin in zedc zedc-cross zedi zedsh; do")
+        && yml.contains("codesign --force --options runtime --timestamp")
+        && yml.contains("--entitlements packaging/macos/entitlements.plist")
+        && yml.contains("plutil -lint packaging/macos/entitlements.plist")
+        && yml.contains("codesign -d --entitlements :- " ++ bin_ref)
+        && yml.contains("com.apple.security.cs.allow-jit")
+        && yml.contains("com.apple.security.cs.allow-unsigned-executable-memory")
+        && yml.contains("com.apple.security.cs.disable-library-validation")
+        && yml.contains("libzed_be_*.dylib")
+        && yml.contains("libzed_os_*.dylib")
+        && yml.contains("scripts/build_v091_4bins_and_zabi_plugins.sh --sign-macho")
+        && yml.contains(zedc_run)
+        && yml.contains("PATH=\"$NO_XCODE_DIR\"")
+}
+
+/// Validates `packaging/install.sh` installs all 4 binaries + sibling backends on macOS with ZERO
+/// `xcode-tools` / `codesign` / `clang` dependency.
+local audit_install_sh_no_xcode(sh: Utf8String) -> bool = sh.contains("Darwin) OS_TAG=\"macos\"")
+    && sh.contains("zedc-cross")
+    && sh.contains("lib/zed/backends")
+    && !sh.contains("codesign")
+    && !sh.contains("xcode-select")
+    && !sh.contains("xcrun")
+    && !sh.contains("clang");
+
+local read_repo_file(rel: Utf8String) -> Utf8String | #missing = match read_utf8_disk(rel) {
+    #missing -> read_utf8_disk("../../../../" ++ rel),
+    s -> s,
+};
+
+/// Test 4: Live repo + negative-control verification of `entitlements.plist`, `release.yml`, and
+/// `install.sh`.
+local test_release_plist_and_install_audit() -> int {
+    bad_plist = "<plist version=\"1.0\"><dict>"
+        ++ "<key>com.apple.security.cs.allow-jit</key><false/></dict></plist>";
+    if audit_entitlements_plist(bad_plist) {
+        return 41;
+    };
+    bad_yml = "for bin in zedc zedi zedsh; do codesign --force --options runtime \"$STAGE/bin/zedc\"; done";
+    if audit_release_yml_macos(bad_yml) {
+        return 42;
+    };
+    bad_sh = "Darwin) OS_TAG=\"macos\" ;; zedc-cross lib/zed/backends codesign -s -";
+    if audit_install_sh_no_xcode(bad_sh) {
+        return 43;
+    };
+    plist_ok = match read_repo_file("packaging/macos/entitlements.plist") {
+        #missing -> false,
+        s -> audit_entitlements_plist(s),
+    };
+    if !plist_ok {
+        return 44;
+    };
+    yml_ok = match read_repo_file(".github/workflows/release.yml") {
+        #missing -> false,
+        s -> audit_release_yml_macos(s),
+    };
+    if !yml_ok {
+        return 45;
+    };
+    sh_ok = match read_repo_file("packaging/install.sh") {
+        #missing -> false,
+        s -> audit_install_sh_no_xcode(s),
+    };
+    if !sh_ok {
+        return 46;
+    };
+    0
+}
+
+main() -> int {
+    r1 = test_plain_macho_codesign_arm64_x64();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = test_entitled_macho_jit_and_neg_controls();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = test_signed_macho_dylib_arm64_x64();
+    if r3 != 0 {
+        return r3;
+    };
+    test_release_plist_and_install_audit()
+}
