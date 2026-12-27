@@ -922,14 +922,6 @@ def build_full_unified_archive(
         prims_o = obj_dir / "z20a_prims.o"
         tramp_o = obj_dir / "z20a_bi_trampolines.o"
         start_o = work_dir / "z20a_start.o"
-        z13_stubs_rel = "zed/prelude/rt_exports_s1_abi/s1_abi_elf_stubs.zed"
-        m_z13 = re.search(
-            r"Z13_PRIMS_OBJ_BYTES\s*=\s*(\d+)\s*;",
-            (repo_root / z13_stubs_rel).read_text(encoding="utf-8"),
-        )
-        if not m_z13:
-            raise RuntimeError(f"missing Z13_PRIMS_OBJ_BYTES in {z13_stubs_rel}")
-        bi_prims_o = obj_dir / "z13_bi_prims.o"
         fut_prims = ex.submit(
             emit_packed_elf64_from_zed,
             repo_root,
@@ -960,16 +952,6 @@ def build_full_unified_archive(
             work_dir / "run_start.zed",
             start_o,
         )
-        fut_bip = ex.submit(
-            emit_packed_elf64_from_zed,
-            repo_root,
-            compiler,
-            z13_stubs_rel,
-            "emit_z13_prims_obj_packed",
-            int(m_z13.group(1)),
-            work_dir / "run_bi_prims.zed",
-            bi_prims_o,
-        )
 
         for fut in futs:
             oname, undefs = fut.result()
@@ -986,18 +968,8 @@ def build_full_unified_archive(
         fut_prims.result()
         fut_tramp.result()
         fut_start.result()
-        fut_bip.result()
-        run_cmd(
-            [
-                "objcopy",
-                "--keep-global-symbol=__rt_bi_slot",
-                "--keep-global-symbol=__rt_bi_pack",
-                str(bi_prims_o),
-            ],
-            cwd=repo_root,
-        )
-        all_undefs |= nm_undefs(prims_o) | nm_undefs(bi_prims_o) | nm_undefs(tramp_o)
-        member_names.extend([prims_o.name, bi_prims_o.name, tramp_o.name])
+        all_undefs |= nm_undefs(prims_o) | nm_undefs(tramp_o)
+        member_names.extend([prims_o.name, tramp_o.name])
 
     archive_a = work_dir / "libzed_rt_pure_full.a"
     run_cmd(["ar", "rcs", str(archive_a), *member_names], cwd=obj_dir)

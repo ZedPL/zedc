@@ -1596,11 +1596,6 @@ for cn in ("Z20A_PRIMS_OBJ_BYTES", "Z20A_START_OBJ_BYTES", "Z20A_TRAMP_OBJ_BYTES
 tty_o = obj_dir / "z16_tty_linux_x64.o"
 prims_o = obj_dir / "z20a_prims.o"
 tramp_o = obj_dir / "z20a_bi_trampolines.o"
-z13_stubs_rel = "zed/prelude/rt_exports_s1_abi/s1_abi_elf_stubs.zed"
-m_z13 = re.search(r"Z13_PRIMS_OBJ_BYTES\s*=\s*(\d+)\s*;", (repo_root / z13_stubs_rel).read_text(encoding="utf-8"))
-if not m_z13:
-    raise RuntimeError(f"missing Z13_PRIMS_OBJ_BYTES in {z13_stubs_rel}")
-bi_prims_o = obj_dir / "z13_bi_prims.o"
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
     futs = [ex.submit(compile_one, spec) for spec in jobs]
@@ -1608,7 +1603,6 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 
     f_pr = ex.submit(emit_packed_elf64, stubs_rel, "emit_z20a_prims_obj_packed", lens["Z20A_PRIMS_OBJ_BYTES"], work_dir / "run_prims.zed", prims_o)
     f_tr = ex.submit(emit_packed_elf64, stubs_rel, "emit_z20a_tramp_obj_packed", lens["Z20A_TRAMP_OBJ_BYTES"], work_dir / "run_tramp.zed", tramp_o)
     f_st = ex.submit(emit_packed_elf64, stubs_rel, "emit_z20a_start_obj_packed", lens["Z20A_START_OBJ_BYTES"], work_dir / "run_start.zed", start_o)
-    f_bp = ex.submit(emit_packed_elf64, z13_stubs_rel, "emit_z13_prims_obj_packed", int(m_z13.group(1)), work_dir / "run_bi_prims.zed", bi_prims_o)
     compiled_members = [f.result() for f in futs]
     f_tty.result()
     tty_loc = obj_dir / "z16_tty_linux_x64.o.localize"
@@ -1617,10 +1611,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 
     f_pr.result()
     f_tr.result()
     f_st.result()
-    f_bp.result()
-    run(["objcopy", "--keep-global-symbol=__rt_bi_slot", "--keep-global-symbol=__rt_bi_pack", str(bi_prims_o)])
 
-all_members = compiled_members + [tty_o.name, prims_o.name, bi_prims_o.name, tramp_o.name]
+all_members = compiled_members + [tty_o.name, prims_o.name, tramp_o.name]
 run(["ar", "rcs", str(final_ar), *all_members], cwd=obj_dir)
 if tail_paths:
     merged_defs = nm_defined(final_ar)
