@@ -8,15 +8,17 @@ import sim.wal_vfs.{
     WalRecovery,
     WalVfs,
     splitmix64_next,
+    wal_encode_record,
     wal_recover,
     wal_vfs_append,
     wal_vfs_crash,
     wal_vfs_fsync,
     wal_vfs_new,
+    wal_vfs_recover,
 };
 
-/// Simulator scale and full-mask constants.
-local FAULT_C = { #ppmScale -> 1000000, #maskAll -> 511 };
+/// Simulator scale, full-mask, and clock-skew constants.
+local FAULT_C = { #ppmScale -> 1000000, #maskAll -> 511, #clockStepNs -> 1000, #skewRangeNs -> 1000000 };
 
 /// Total constant map from each canonical [FaultKind] to its single-bit mask.
 local FAULT_BITS = {
@@ -82,63 +84,112 @@ struct FaultEvent { step: int, kind: FaultKind, param: int }
 /// - [mask]: Enabled fault bitmask.
 /// - [ppm]: Per-operation fault probability in parts-per-million.
 /// - [step]: Next operation step index.
+/// - [clock_ns]: Simulated wall-clock timestamp in nanoseconds (shifted by `#clockSkew`).
 /// - [vfs]: Underlying [WalVfs].
+/// - [pending_recs]: Unflushed encoded WAL record frames available for `#reorderPending`.
 /// - [events]: Recorded [FaultEvent] schedule.
-struct FaultSim { seed: int, prng: int, mask: int, ppm: int, step: int, vfs: WalVfs, events: [FaultEvent] }
+struct FaultSim {
+    seed: int,
+    prng: int,
+    mask: int,
+    ppm: int,
+    step: int,
+    clock_ns: int,
+    vfs: WalVfs,
+    pending_recs: [[int]],
+    events: [FaultEvent],
+}
 
 /// Returns the single-bit mask for [kind].
-///
-/// ## Params
-/// - [kind]: Target [FaultKind].
-///
-/// ## Returns
-/// Bitmask integer.
 fault_bit(kind: FaultKind) -> int = FAULT_BITS[kind];
 
 /// Returns the mask enabling all nine fault kinds (`511`).
-///
-/// ## Returns
-/// Combined bitmask.
 fault_mask_all() -> int = FAULT_C[#maskAll];
 
 /// Returns `true` iff [kind] is enabled in [mask].
-///
-/// ## Params
-/// - [mask]: Fault bitmask.
-/// - [kind]: Target [FaultKind].
-///
-/// ## Returns
-/// `true` iff enabled.
 fault_enabled(mask: int, kind: FaultKind) -> bool = bitAnd(mask, fault_bit(kind)) != 0;
 
 /// Creates a deterministic [FaultSim] initialized from [seed], [mask], and [ppm].
-///
-/// ## Params
-/// - [seed]: Deterministic SplitMix64 seed.
-/// - [mask]: Enabled fault bitmask.
-/// - [ppm]: Per-operation fault probability in PPM (`0..=1_000_000`).
-///
-/// ## Returns
-/// Initialized [FaultSim].
 fault_sim_new(seed: int, mask: int, ppm: int) -> FaultSim = FaultSim(
     seed:,
     prng: seed,
     mask:,
     ppm:,
     step: 0,
+    clock_ns: 0,
     vfs: wal_vfs_new(),
+    pending_recs: [],
     events: [],
 );
 
+/// Appends encoded byte frames [recs] onto [base] to rebuild a pending image.
+local concat_frames(base: [int], recs: [[int]]) -> [int] = loop i {
+    initial .acc = base;
+    while i < recs.len;
+    fr = recs[i];
+    acc' = loop j {
+        initial .a = acc;
+        while j < fr.len;
+        a' = a.push(fr[j]);
+    }.a;
+}.acc;
+
+/// Reorders [recs] deterministically by moving the newest frame before an earlier pending frame.
+local reorder_frames(recs: [[int]], param: int) -> [[int]] {
+    n = recs.len;
+    if n < 2 { recs } else {
+        target = param mod (n - 1);
+        last = recs[n - 1];
+        prev = recs[target];
+        recs.set(n - 1, prev).set(target, last)
+    }
+}
+
+/// Computes a deterministic non-zero signed wall-clock skew in nanoseconds from [param].
+local skew_delta_ns(param: int) -> int {
+    span = FAULT_C[#skewRangeNs] * 2 + 1;
+    raw = param mod span - FAULT_C[#skewRangeNs];
+    if raw == 0 { 1 } else { raw }
+}
+
+/// Applies one injected fault [kind] to [sim] for [rec] and [do_fsync], returning
+/// `(vfs, pending_recs, clock_ns)`.
+local apply_fault_write(sim: FaultSim, rec: WalRecord, do_fsync: bool, kind: FaultKind, param: int) -> (
+    WalVfs,
+    [[int]],
+    int,
+) {
+    base_clk = sim.clock_ns + FAULT_C[#clockStepNs];
+    match kind {
+        #fsyncDrop -> (wal_vfs_append(sim.vfs, rec), sim.pending_recs.push(wal_encode_record(rec)), base_clk),
+        #tornWrite -> {
+            crashed = wal_vfs_crash(wal_vfs_append(sim.vfs, rec), param, FAULT_BITS[#tornWrite]);
+            (clean, _r) = wal_vfs_recover(crashed);
+            (clean, [], base_clk)
+        },
+        #crashStop -> {
+            crashed = wal_vfs_crash(wal_vfs_append(sim.vfs, rec), param, sim.mask);
+            (clean, _r) = wal_vfs_recover(crashed);
+            (clean, [], base_clk)
+        },
+        #reorderPending -> {
+            recs1 = sim.pending_recs.push(wal_encode_record(rec));
+            recs2 = reorder_frames(recs1, param);
+            p_bytes = concat_frames(sim.vfs.durable, recs2);
+            v1 = sim.vfs with { pending = p_bytes };
+            if do_fsync && recs2.len >= 2 { (wal_vfs_fsync(v1), [], base_clk) } else { (v1, recs2, base_clk) }
+        },
+        #clockSkew -> {
+            v1 = wal_vfs_append(sim.vfs, rec);
+            v2 = if do_fsync then wal_vfs_fsync(v1) else v1;
+            pr2 = if do_fsync then [] else sim.pending_recs.push(wal_encode_record(rec));
+            (v2, pr2, base_clk + skew_delta_ns(param))
+        },
+        (#ioTimeout | #eintr | #permissionDenied | #diskFull) -> (sim.vfs, sim.pending_recs, base_clk),
+    }
+}
+
 /// Runs one deterministic WAL write step on [sim], injecting faults according to `sim.mask`/`sim.ppm`.
-///
-/// ## Params
-/// - [sim]: Active [FaultSim].
-/// - [rec]: [WalRecord] to write.
-/// - [do_fsync]: Whether caller requests `fsync` after appending.
-///
-/// ## Returns
-/// Updated [FaultSim] with recorded fault event (if any).
 fault_sim_write(sim: FaultSim, rec: WalRecord, do_fsync: bool) -> FaultSim {
     cands: [FaultKind] = loop i {
         initial .out: [FaultKind] = [];
@@ -153,7 +204,14 @@ fault_sim_write(sim: FaultSim, rec: WalRecord, do_fsync: bool) -> FaultSim {
     if !fire {
         v1 = wal_vfs_append(sim.vfs, rec);
         v2 = if do_fsync then wal_vfs_fsync(v1) else v1;
-        sim with { prng = s1.state, step = sim.step + 1, vfs = v2 }
+        pr2 = if do_fsync then [] else sim.pending_recs.push(wal_encode_record(rec));
+        sim with {
+            prng = s1.state,
+            step = sim.step + 1,
+            clock_ns = sim.clock_ns + FAULT_C[#clockStepNs],
+            vfs = v2,
+            pending_recs = pr2,
+        }
     } else {
         s2 = splitmix64_next(s1.state);
         s3 = splitmix64_next(s2.state);
@@ -161,34 +219,27 @@ fault_sim_write(sim: FaultSim, rec: WalRecord, do_fsync: bool) -> FaultSim {
         idx = if clen > 0 { s2.value mod clen } else { 0 };
         kind = if idx >= 0 && idx < cands.len { cands[idx] } else { #ioTimeout };
         ev = FaultEvent(step: sim.step, kind:, param: s3.value);
-        v_next = match kind {
-            #fsyncDrop -> wal_vfs_append(sim.vfs, rec),
-            #tornWrite -> wal_vfs_crash(wal_vfs_append(sim.vfs, rec), s3.value, FAULT_BITS[#tornWrite]),
-            #crashStop -> wal_vfs_crash(wal_vfs_append(sim.vfs, rec), s3.value, sim.mask),
-            (#ioTimeout | #eintr | #reorderPending | #permissionDenied | #diskFull | #clockSkew) -> sim.vfs,
-        };
-        evs = sim.events.push(ev);
+        (v_next, pr_next, clk_next) = apply_fault_write(sim, rec, do_fsync, kind, s3.value);
         FaultSim(
             seed: sim.seed,
             prng: s3.state,
             mask: sim.mask,
             ppm: sim.ppm,
             step: sim.step + 1,
+            clock_ns: clk_next,
             vfs: v_next,
-            events: evs,
+            pending_recs: pr_next,
+            events: sim.events.push(ev),
         )
     }
 }
 
 /// Crashes [sim] with [crash_seed] and returns the recovered [WalRecovery].
-///
-/// ## Params
-/// - [sim]: Active [FaultSim].
-/// - [crash_seed]: Deterministic crash seed.
-///
-/// ## Returns
-/// [WalRecovery] decoded from durable storage.
 fault_sim_crash_recover(sim: FaultSim, crash_seed: int) -> WalRecovery {
-    post = wal_vfs_crash(sim.vfs, crash_seed, sim.mask);
+    vfs_pre = if fault_enabled(sim.mask, #reorderPending) && sim.pending_recs.len >= 2 {
+        recs2 = reorder_frames(sim.pending_recs, crash_seed);
+        sim.vfs with { pending = concat_frames(sim.vfs.durable, recs2) }
+    } else { sim.vfs };
+    post = wal_vfs_crash(vfs_pre, crash_seed, sim.mask);
     wal_recover(post.durable)
 }
