@@ -1,0 +1,494 @@
+//! Pure-Zed ad-hoc Mach-O 64 `LC_CODE_SIGNATURE` generator & verifier with embedded Hardened Runtime XML
+//! entitlements (`com.apple.security.cs.allow-jit`, `com.apple.security.cs.allow-unsigned-executable-memory`,
+//! `com.apple.security.cs.disable-library-validation`) and `MAP_JIT` (`CS_EXECSEG_JIT`) flags.
+//!
+//! Pure module (`PortCaps = []`) eliminating any `xcode-tools` / `codesign` dependency on macOS. Emits
+//! big-endian `CS_SuperBlob` (`0xFADE0CC0`, `count = 2`) carrying:
+//! - Slot `0` (`CSSLOT_CODEDIRECTORY`): `CS_CodeDirectory` v`0x20400` (`CS_ADHOC | CS_RUNTIME`,
+//!   `nSpecialSlots = 5`, special slot `-5` = FIPS 180-4 SHA-256 of the entitlements blob, 4 KiB code slots).
+//! - Slot `5` (`CSSLOT_ENTITLEMENTS`): `CS_GenericBlob` (`0xFADE7171`) holding Apple plist 1.0 XML.
+
+PortCaps = [];
+
+import link_bytes.{
+    align_up,
+    append,
+    append_range,
+    gb,
+    pad_to,
+    patch_u32,
+    patch_u64,
+    push_str,
+    push_u32_be,
+    push_u64_be,
+    push_zeros,
+    read_u32,
+    read_u32_end,
+    read_u64_end,
+};
+import macho64_codesign.{CS_CFG, codesign_page_hashes, codesign_slots};
+import macho_consts.{MACHO_CS, MACHO_HDR, MACHO_LC, macho_magic64_le_ok};
+import sha256.{sha256_bytes, sha256_range};
+
+/// Mach-O embedded entitlements magic numbers, slot IDs, header lengths, and Hardened Runtime / JIT flags.
+MACHO_ENT_CFG = {
+    #magicEmbeddedEntitlements -> 0xFADE7171,
+    #magicEmbeddedDerEntitlements -> 0xFADE7172,
+    #slotEntitlements -> 5,
+    #slotDerEntitlements -> 7,
+    #nSpecialSlotsEnt -> 5,
+    #superblobHdr2 -> 28,
+    #genericBlobHdr -> 8,
+    #cdHdrLen -> 88,
+    #flagAdhoc -> 0x00000002,
+    #flagRuntime -> 0x00010000,
+    #flagLinkerSigned -> 0x00020000,
+    #execsegMainBinary -> 0x0001,
+    #execsegAllowUnsigned -> 0x0010,
+    #execsegJit -> 0x0040,
+    #page16k -> 16384,
+};
+
+/// Byte offsets inside `CS_SuperBlob`, `CS_CodeDirectory`, `mach_header_64`, and `LC_SEGMENT_64`.
+local CS_OFF = {
+    #sbLen -> 4,
+    #sbCount -> 8,
+    #sbSlot0Type -> 12,
+    #sbSlot0Off -> 16,
+    #sbSlot1Type -> 20,
+    #sbSlot1Off -> 24,
+    #cdLen -> 4,
+    #cdVer -> 8,
+    #cdFlags -> 12,
+    #cdHashOff -> 16,
+    #cdNSpecial -> 24,
+    #cdNCode -> 28,
+    #cdCodeLimit -> 32,
+    #cdHashSize -> 36,
+    #cdHashType -> 37,
+    #cdPageSize -> 39,
+    #cdExecFlags -> 80,
+    #mhNcmds -> 16,
+    #mhSizeofcmds -> 20,
+    #lcDataoff -> 8,
+    #lcDatasize -> 12,
+    #segName -> 8,
+    #segVmsize -> 32,
+    #segFileoff -> 40,
+    #segFilesize -> 48,
+};
+
+/// Declarative macOS Hardened Runtime and JIT entitlement configuration for ad-hoc Mach-O signing.
+struct MachoEntitlementsSpec {
+    allow_jit: bool,
+    allow_unsigned_exec_mem: bool,
+    disable_library_validation: bool,
+    hardened_runtime: bool,
+    linker_signed: bool,
+    map_jit_execseg: bool,
+}
+
+/// Structured result of auditing an entitled Mach-O `LC_CODE_SIGNATURE` SuperBlob or full executable.
+struct MachoEntitledAudit {
+    ok: bool,
+    code_limit: int,
+    datasize: int,
+    cs_flags: int,
+    execseg_flags: int,
+    n_special_slots: int,
+    n_code_slots: int,
+    has_allow_jit: bool,
+    has_allow_unsigned_exec_mem: bool,
+    has_disable_library_validation: bool,
+    ent_hash_ok: bool,
+    code_hashes_ok: bool,
+    cdhash: [int],
+}
+
+/// Internal scan result for `LC_CODE_SIGNATURE`, `__TEXT`, and `__LINKEDIT` in a Mach-O 64 image.
+local struct MachoScanInfo {
+    valid: bool,
+    has_cs: bool,
+    cs_lc_off: int,
+    cs_dataoff: int,
+    cs_datasize: int,
+    has_text: bool,
+    text_fileoff: int,
+    text_filesize: int,
+    has_linkedit: bool,
+    le_lc_off: int,
+    le_fileoff: int,
+}
+
+/// Default ZedPL macOS Hardened Runtime + JIT entitlement preset matching
+/// `packaging/macos/entitlements.plist`.
+zedc_jit_entitlements() -> MachoEntitlementsSpec = MachoEntitlementsSpec(
+    allow_jit: true,
+    allow_unsigned_exec_mem: true,
+    disable_library_validation: true,
+    hardened_runtime: true,
+    linker_signed: false,
+    map_jit_execseg: true,
+);
+
+/// Minimal Apple Silicon `MAP_JIT` + plugin `dlopen` preset (`allow-jit` + `disable-library-validation`).
+minimal_jit_entitlements() -> MachoEntitlementsSpec = MachoEntitlementsSpec(
+    allow_jit: true,
+    allow_unsigned_exec_mem: false,
+    disable_library_validation: true,
+    hardened_runtime: true,
+    linker_signed: false,
+    map_jit_execseg: true,
+);
+
+/// Computes `CS_CodeDirectory.flags` for [spec] (`CS_ADHOC` always set).
+entitlements_cs_flags(spec: MachoEntitlementsSpec) -> int {
+    f0 = MACHO_ENT_CFG[#flagAdhoc];
+    f1 = if spec.hardened_runtime then bitOr(f0, MACHO_ENT_CFG[#flagRuntime]) else f0;
+    if spec.linker_signed then bitOr(f1, MACHO_ENT_CFG[#flagLinkerSigned]) else f1
+}
+
+/// Computes `CS_CodeDirectory.execSegFlags` for [spec] (`CS_EXECSEG_MAIN_BINARY` always set).
+entitlements_execseg_flags(spec: MachoEntitlementsSpec) -> int {
+    e0 = MACHO_ENT_CFG[#execsegMainBinary];
+    e1 = if spec.map_jit_execseg then bitOr(e0, MACHO_ENT_CFG[#execsegJit]) else e0;
+    if spec.allow_unsigned_exec_mem then bitOr(e1, MACHO_ENT_CFG[#execsegAllowUnsigned]) else e1
+}
+
+/// Renders the canonical Apple Property List 1.0 XML string for [spec].
+entitlements_xml(spec: MachoEntitlementsSpec) -> Utf8String {
+    hdr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        ++ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        ++ "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        ++ "<plist version=\"1.0\">\n<dict>\n";
+    k_jit = if spec.allow_jit { "    <key>com.apple.security.cs.allow-jit</key>\n    <true/>\n" } else { "" };
+    k_uexec = if spec.allow_unsigned_exec_mem {
+        "    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>\n    <true/>\n"
+    } else { "" };
+    k_dlv = if spec.disable_library_validation {
+        "    <key>com.apple.security.cs.disable-library-validation</key>\n    <true/>\n"
+    } else { "" };
+    hdr ++ k_jit ++ k_uexec ++ k_dlv ++ "</dict>\n</plist>\n"
+}
+
+/// Serializes the big-endian `CS_GenericBlob` (`0xFADE7171` + length + UTF-8 XML) for [spec].
+entitlements_blob(spec: MachoEntitlementsSpec) -> [int] {
+    xml = entitlements_xml(spec);
+    total = MACHO_ENT_CFG[#genericBlobHdr] + xml.byte_len;
+    push_u32_be([], MACHO_ENT_CFG[#magicEmbeddedEntitlements]).push_u32_be(total).push_str(xml)
+}
+
+/// Exact 16-byte-aligned byte length of the entitled `LC_CODE_SIGNATURE` SuperBlob.
+entitled_codesign_size(code_limit: int, ident: Utf8String, spec: MachoEntitlementsSpec) -> int {
+    slots = codesign_slots(code_limit);
+    n_spec = MACHO_ENT_CFG[#nSpecialSlotsEnt];
+    cd_len = MACHO_ENT_CFG[#cdHdrLen] + ident.byte_len + 1 + MACHO_CS[#sha256Len] * (n_spec + slots);
+    ent_len = MACHO_ENT_CFG[#genericBlobHdr] + entitlements_xml(spec).byte_len;
+    align_up(MACHO_ENT_CFG[#superblobHdr2] + cd_len + ent_len, MACHO_CS[#align])
+}
+
+/// Builds the full ad-hoc `LC_CODE_SIGNATURE` SuperBlob with CodeDirectory (v`0x20400`, `nSpecialSlots = 5`,
+/// special slot `-5` = `SHA-256(entitlements_blob)`) and embedded XML entitlements (`0xFADE7171`).
+entitled_codesign_blob(
+    file: [int],
+    code_limit: int,
+    ident: Utf8String,
+    exec_base: int,
+    exec_limit: int,
+    spec: MachoEntitlementsSpec,
+) -> [int] {
+    slots = codesign_slots(code_limit);
+    n_spec = MACHO_ENT_CFG[#nSpecialSlotsEnt];
+    ent_blob = entitlements_blob(spec);
+    ent_hash = sha256_bytes(ent_blob);
+    hash_off = MACHO_ENT_CFG[#cdHdrLen] + ident.byte_len + 1 + MACHO_CS[#sha256Len] * n_spec;
+    cd_len = hash_off + MACHO_CS[#sha256Len] * slots;
+    sb_hdr = MACHO_ENT_CFG[#superblobHdr2];
+    head = push_u32_be([], CS_CFG[#magicEmbeddedSignature])
+        .push_u32_be(sb_hdr + cd_len + ent_blob.len)
+        .push_u32_be(2)
+        .push_u32_be(MACHO_CS[#slotCodedirectory])
+        .push_u32_be(sb_hdr)
+        .push_u32_be(MACHO_ENT_CFG[#slotEntitlements])
+        .push_u32_be(sb_hdr + cd_len)
+        .push_u32_be(CS_CFG[#magicCodedirectory])
+        .push_u32_be(cd_len)
+        .push_u32_be(CS_CFG[#cdVersion])
+        .push_u32_be(entitlements_cs_flags(spec))
+        .push_u32_be(hash_off)
+        .push_u32_be(MACHO_ENT_CFG[#cdHdrLen])
+        .push_u32_be(n_spec)
+        .push_u32_be(slots)
+        .push_u32_be(code_limit)
+        .push(MACHO_CS[#sha256Len])
+        .push(MACHO_CS[#hashtypeSha256])
+        .push(0)
+        .push(MACHO_CS[#pageShift])
+        .push_u32_be(0)
+        .push_u32_be(0)
+        .push_u32_be(0)
+        .push_u32_be(0)
+        .push_u64_be(0)
+        .push_u64_be(exec_base)
+        .push_u64_be(exec_limit)
+        .push_u64_be(entitlements_execseg_flags(spec))
+        .push_str(ident)
+        .push(0)
+        .append(ent_hash)
+        .push_zeros(MACHO_CS[#sha256Len] * (n_spec - 1));
+    head.append(codesign_page_hashes(file, code_limit)).append(ent_blob).pad_to(MACHO_CS[#align])
+}
+
+/// Returns `true` when `a[a_off..<a_off + len]` equals `b[b_off..<b_off + len]`.
+local bytes_eq_slice(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool = loop i {
+    initial .eq = a_off >= 0 && b_off >= 0 && a_off + len <= a.len && b_off + len <= b.len;
+    while i < len && eq;
+    eq' = gb(a, a_off + i) == gb(b, b_off + i);
+}.eq;
+
+/// Returns `true` when `buf[off..<off + len]` is entirely zero bytes.
+local range_is_zero(buf: [int], off: int, len: int) -> bool = loop i {
+    initial .z = off >= 0 && off + len <= buf.len;
+    while i < len && z;
+    z' = gb(buf, off + i) == 0;
+}.z;
+
+/// Returns `true` when ASCII entitlement key `<key>[key]</key>` occurs in `buf[start..<start + len]`.
+local has_ent_key(buf: [int], start: int, len: int, key: Utf8String) -> bool {
+    pat = push_str([], "<key>" ++ key ++ "</key>");
+    if len < pat.len || start < 0 || start + len > buf.len { false } else {
+        limit = len - pat.len + 1;
+        loop i {
+            initial .found = false;
+            while i < limit && !found;
+            found' = bytes_eq_slice(buf, start + i, pat, 0, pat.len);
+        }.found
+    }
+}
+
+/// Constructs a failed `MachoEntitledAudit` with the given [code_limit] and [datasize].
+local audit_fail(code_limit: int, datasize: int) -> MachoEntitledAudit = MachoEntitledAudit(
+    ok: false,
+    code_limit:,
+    datasize:,
+    cs_flags: 0,
+    execseg_flags: 0,
+    n_special_slots: 0,
+    n_code_slots: 0,
+    has_allow_jit: false,
+    has_allow_unsigned_exec_mem: false,
+    has_disable_library_validation: false,
+    ent_hash_ok: false,
+    code_hashes_ok: false,
+    cdhash: [],
+);
+
+/// Verifies an entitled `LC_CODE_SIGNATURE` SuperBlob [blob] against `file[0..<code_limit]`.
+verify_entitled_codesign(file: [int], code_limit: int, blob: [int]) -> MachoEntitledAudit {
+    fail = audit_fail(code_limit, blob.len);
+    sb_hdr = MACHO_ENT_CFG[#superblobHdr2];
+    if code_limit <= 0 || code_limit > file.len || blob.len < sb_hdr + MACHO_ENT_CFG[#cdHdrLen] {
+        fail
+    } else {
+        sb_len = read_u32_end(blob, CS_OFF[#sbLen], false);
+        s0_off = read_u32_end(blob, CS_OFF[#sbSlot0Off], false);
+        s1_off = read_u32_end(blob, CS_OFF[#sbSlot1Off], false);
+        sb_ok = read_u32_end(blob, 0, false) == CS_CFG[#magicEmbeddedSignature]
+            && sb_len <= blob.len
+            && read_u32_end(blob, CS_OFF[#sbCount], false) == 2
+            && read_u32_end(blob, CS_OFF[#sbSlot0Type], false) == MACHO_CS[#slotCodedirectory]
+            && read_u32_end(blob, CS_OFF[#sbSlot1Type], false) == MACHO_ENT_CFG[#slotEntitlements]
+            && s0_off >= sb_hdr
+            && s0_off + MACHO_ENT_CFG[#cdHdrLen] <= sb_len
+            && s1_off >= sb_hdr
+            && s1_off + MACHO_ENT_CFG[#genericBlobHdr] <= sb_len;
+        if !sb_ok { fail } else { verify_cd_and_ent(file, code_limit, blob, sb_len, s0_off, s1_off) }
+    }
+}
+
+/// Validates CodeDirectory header, special slot `-5` digest, code page hashes, and embedded XML keys.
+local verify_cd_and_ent(
+    file: [int],
+    code_limit: int,
+    blob: [int],
+    sb_len: int,
+    cd_off: int,
+    ent_off: int,
+) -> MachoEntitledAudit {
+    cd_len = read_u32_end(blob, cd_off + CS_OFF[#cdLen], false);
+    cs_flags = read_u32_end(blob, cd_off + CS_OFF[#cdFlags], false);
+    hash_off = read_u32_end(blob, cd_off + CS_OFF[#cdHashOff], false);
+    n_spec = read_u32_end(blob, cd_off + CS_OFF[#cdNSpecial], false);
+    n_code = read_u32_end(blob, cd_off + CS_OFF[#cdNCode], false);
+    execseg_flags = read_u64_end(blob, cd_off + CS_OFF[#cdExecFlags], false);
+    ent_len = read_u32_end(blob, ent_off + CS_OFF[#sbLen], false);
+    sha_sz = MACHO_CS[#sha256Len];
+    hdr_ok = read_u32_end(blob, cd_off, false) == CS_CFG[#magicCodedirectory]
+        && cd_len >= MACHO_ENT_CFG[#cdHdrLen]
+        && cd_off + cd_len <= sb_len
+        && read_u32_end(blob, cd_off + CS_OFF[#cdVer], false) == CS_CFG[#cdVersion]
+        && bitAnd(cs_flags, MACHO_ENT_CFG[#flagAdhoc]) != 0
+        && n_spec >= MACHO_ENT_CFG[#nSpecialSlotsEnt]
+        && n_code == codesign_slots(code_limit)
+        && read_u32_end(blob, cd_off + CS_OFF[#cdCodeLimit], false) == code_limit
+        && gb(blob, cd_off + CS_OFF[#cdHashSize]) == sha_sz
+        && gb(blob, cd_off + CS_OFF[#cdHashType]) == MACHO_CS[#hashtypeSha256]
+        && gb(blob, cd_off + CS_OFF[#cdPageSize]) == MACHO_CS[#pageShift]
+        && hash_off >= n_spec * sha_sz
+        && hash_off + n_code * sha_sz <= cd_len
+        && read_u32_end(blob, ent_off, false) == MACHO_ENT_CFG[#magicEmbeddedEntitlements]
+        && ent_len >= MACHO_ENT_CFG[#genericBlobHdr]
+        && ent_off + ent_len <= sb_len;
+    if !hdr_ok { audit_fail(code_limit, blob.len) } else {
+        ent_digest = sha256_range(blob, ent_off, ent_len);
+        slot5_off = cd_off + hash_off - MACHO_ENT_CFG[#slotEntitlements] * sha_sz;
+        ent_hash_ok = bytes_eq_slice(blob, slot5_off, ent_digest, 0, sha_sz)
+            && range_is_zero(blob, slot5_off + sha_sz, (MACHO_ENT_CFG[#slotEntitlements] - 1) * sha_sz);
+        expected_code = codesign_page_hashes(file, code_limit);
+        code_hashes_ok = bytes_eq_slice(blob, cd_off + hash_off, expected_code, 0, expected_code.len);
+        xml_off = ent_off + MACHO_ENT_CFG[#genericBlobHdr];
+        xml_len = ent_len - MACHO_ENT_CFG[#genericBlobHdr];
+        ok = ent_hash_ok && code_hashes_ok;
+        MachoEntitledAudit(
+            ok:,
+            code_limit:,
+            datasize: blob.len,
+            cs_flags:,
+            execseg_flags:,
+            n_special_slots: n_spec,
+            n_code_slots: n_code,
+            has_allow_jit: has_ent_key(blob, xml_off, xml_len, "com.apple.security.cs.allow-jit"),
+            has_allow_unsigned_exec_mem: has_ent_key(
+                blob,
+                xml_off,
+                xml_len,
+                "com.apple.security.cs.allow-unsigned-executable-memory",
+            ),
+            has_disable_library_validation: has_ent_key(
+                blob,
+                xml_off,
+                xml_len,
+                "com.apple.security.cs.disable-library-validation",
+            ),
+            ent_hash_ok:,
+            code_hashes_ok:,
+            cdhash: if ok then sha256_range(blob, cd_off, cd_len) else [],
+        )
+    }
+}
+
+/// Checks whether a 16-byte fixed segment name at `img[off..<off + 16]` equals [name] followed by NULs.
+local seg_name_eq(img: [int], off: int, name: Utf8String) -> bool {
+    pat = push_str([], name);
+    if pat.len > MACHO_HDR[#nameLen] || off + MACHO_HDR[#nameLen] > img.len { false } else {
+        bytes_eq_slice(img, off, pat, 0, pat.len)
+            && range_is_zero(img, off + pat.len, MACHO_HDR[#nameLen] - pat.len)
+    }
+}
+
+/// Scans a Mach-O 64 image's load commands for `LC_CODE_SIGNATURE`, `__TEXT`, and `__LINKEDIT`.
+local scan_macho64(img: [int]) -> MachoScanInfo {
+    hdr_ok = img.len >= MACHO_HDR[#hdrSize]
+        && macho_magic64_le_ok(gb(img, 0), gb(img, 1), gb(img, 2), gb(img, 3));
+    ncmds = if hdr_ok then read_u32(img, CS_OFF[#mhNcmds]) else 0;
+    end_cmds = if hdr_ok then MACHO_HDR[#hdrSize] + read_u32(img, CS_OFF[#mhSizeofcmds]) else 0;
+    valid = hdr_ok && end_cmds <= img.len;
+    r = loop i {
+        initial .has_cs = false;
+        initial .cs_lc_off = 0;
+        initial .cs_dataoff = 0;
+        initial .cs_datasize = 0;
+        initial .has_text = false;
+        initial .text_fileoff = 0;
+        initial .text_filesize = 0;
+        initial .has_linkedit = false;
+        initial .le_lc_off = 0;
+        initial .le_fileoff = 0;
+        initial off = MACHO_HDR[#hdrSize];
+        while valid && i < ncmds && off + MACHO_HDR[#lcHdrSize] <= end_cmds;
+        cmd = read_u32(img, off);
+        csz = read_u32(img, off + MACHO_HDR[#lcCmdsizeOff]);
+        valid_c = csz >= MACHO_HDR[#lcHdrSize] && off + csz <= end_cmds;
+        if valid_c && cmd == MACHO_LC[#codeSignature] && csz >= MACHO_LC[#linkeditDataSize] {
+            has_cs' = true;
+            cs_lc_off' = off;
+            cs_dataoff' = read_u32(img, off + CS_OFF[#lcDataoff]);
+            cs_datasize' = read_u32(img, off + CS_OFF[#lcDatasize]);
+        };
+        if valid_c && cmd == MACHO_LC[#segment64] && csz >= MACHO_HDR[#segCmdSize] {
+            if seg_name_eq(img, off + CS_OFF[#segName], "__TEXT") {
+                has_text' = true;
+                text_fileoff' = read_u64_end(img, off + CS_OFF[#segFileoff], true);
+                text_filesize' = read_u64_end(img, off + CS_OFF[#segFilesize], true);
+            };
+            if seg_name_eq(img, off + CS_OFF[#segName], "__LINKEDIT") {
+                has_linkedit' = true;
+                le_lc_off' = off;
+                le_fileoff' = read_u64_end(img, off + CS_OFF[#segFileoff], true);
+            };
+        };
+        off' = if valid_c then off + csz else end_cmds;
+    };
+    MachoScanInfo(
+        valid:,
+        has_cs: r.has_cs,
+        cs_lc_off: r.cs_lc_off,
+        cs_dataoff: r.cs_dataoff,
+        cs_datasize: r.cs_datasize,
+        has_text: r.has_text,
+        text_fileoff: r.text_fileoff,
+        text_filesize: r.text_filesize,
+        has_linkedit: r.has_linkedit,
+        le_lc_off: r.le_lc_off,
+        le_fileoff: r.le_fileoff,
+    )
+}
+
+/// Re-signs a Mach-O 64 executable in pure Zed with ad-hoc SHA-256 `LC_CODE_SIGNATURE` + embedded XML
+/// entitlements (zero `xcode-tools`/`codesign`). Updates `LC_CODE_SIGNATURE.datasize` and
+/// `__LINKEDIT.filesize`/`vmsize` in the header before hashing all 4 KiB pages up to `dataoff`.
+resign_macho_with_entitlements(img: [int], ident: Utf8String, spec: MachoEntitlementsSpec) -> [int]
+    | #invalidMacho {
+    info = scan_macho64(img);
+    if !info.valid
+        || !info.has_cs
+        || !info.has_text
+        || !info.has_linkedit
+        || info.cs_dataoff <= 0
+        || info.cs_dataoff > img.len
+        || info.le_fileoff > info.cs_dataoff
+        || ident.byte_len == 0 { #invalidMacho } else {
+        new_sig_sz = entitled_codesign_size(info.cs_dataoff, ident, spec);
+        new_le_fsz = info.cs_dataoff + new_sig_sz - info.le_fileoff;
+        new_le_vsz = align_up(new_le_fsz, MACHO_ENT_CFG[#page16k]);
+        body = append_range([], img, 0, info.cs_dataoff)
+            .patch_u32(info.cs_lc_off + CS_OFF[#lcDatasize], new_sig_sz)
+            .patch_u64(info.le_lc_off + CS_OFF[#segFilesize], new_le_fsz)
+            .patch_u64(info.le_lc_off + CS_OFF[#segVmsize], new_le_vsz);
+        sig = entitled_codesign_blob(
+            body,
+            info.cs_dataoff,
+            ident,
+            info.text_fileoff,
+            info.text_filesize,
+            spec,
+        );
+        body.append(sig)
+    }
+}
+
+/// Audits a full Mach-O 64 executable's embedded `LC_CODE_SIGNATURE` SuperBlob, special slot `-5`
+/// entitlements hash, XML entitlements keys, and every 4 KiB code page SHA-256 hash.
+audit_macho_entitled_image(img: [int]) -> MachoEntitledAudit {
+    info = scan_macho64(img);
+    if !info.valid
+        || !info.has_cs
+        || info.cs_dataoff <= 0
+        || info.cs_datasize <= 0
+        || info.cs_dataoff + info.cs_datasize > img.len {
+        audit_fail(info.cs_dataoff, info.cs_datasize)
+    } else {
+        sig_blob = append_range([], img, info.cs_dataoff, info.cs_datasize);
+        verify_entitled_codesign(img, info.cs_dataoff, sig_blob)
+    }
+}

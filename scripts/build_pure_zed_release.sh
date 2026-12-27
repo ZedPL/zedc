@@ -729,6 +729,162 @@ compile_mcp_tty_bridge() {
   "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE" -o "$out_obj"
 }
 
+# Zero-xcode-tools ad-hoc Mach-O 64 LC_CODE_SIGNATURE + Hardened Runtime JIT entitlements signer.
+# Mirrors zed/backend/link/macho_codesign_entitlements.zed byte-for-byte so `strip -x` on macOS
+# never leaves an invalid/unentitled signature that triggers SIGKILL on `zedc run` (MAP_JIT).
+sign_macos_macho_adhoc_entitlements() {
+  local macho_path="$1"
+  local ident="${2:-org.zedpl.$(basename "$macho_path")}"
+  local ent_plist="${3:-$REPO_ROOT/packaging/macos/entitlements.plist}"
+  [ -f "$macho_path" ] || die "sign_macos_macho_adhoc_entitlements: missing file: $macho_path"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for zero-xcode ad-hoc Mach-O JIT signing"
+  python3 - "$macho_path" "$ident" "$ent_plist" <<'PY'
+import hashlib, os, stat, struct, sys
+
+macho_path, ident, ent_plist = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(macho_path, "rb") as f:
+    raw = bytearray(f.read())
+
+# Non-Mach-O mock executables in unit tests: no-op gracefully.
+if len(raw) < 32 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
+    sys.exit(0)
+
+if os.path.isfile(ent_plist):
+    with open(ent_plist, "rb") as ef:
+        xml_bytes = ef.read()
+else:
+    xml_bytes = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        b'<plist version="1.0">\n<dict>\n'
+        b'    <key>com.apple.security.cs.allow-jit</key>\n    <true/>\n'
+        b'    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>\n    <true/>\n'
+        b'    <key>com.apple.security.cs.disable-library-validation</key>\n    <true/>\n'
+        b'</dict>\n</plist>\n'
+    )
+
+ncmds, sizeofcmds = struct.unpack_from("<II", raw, 16)
+end_cmds = 32 + sizeofcmds
+if end_cmds > len(raw):
+    sys.exit("invalid Mach-O 64 load commands bounds")
+
+cs_lc_off = None
+cs_dataoff = None
+text_fileoff = 0
+text_filesize = 0
+le_lc_off = None
+le_fileoff = None
+min_sect_off = len(raw)
+
+off = 32
+for _ in range(ncmds):
+    if off + 8 > end_cmds:
+        break
+    cmd, csz = struct.unpack_from("<II", raw, off)
+    if csz < 8 or off + csz > end_cmds:
+        break
+    if cmd == 0x1D and csz >= 16:  # LC_CODE_SIGNATURE
+        cs_lc_off = off
+        cs_dataoff = struct.unpack_from("<I", raw, off + 8)[0]
+    elif cmd == 0x19 and csz >= 72:  # LC_SEGMENT_64
+        segname = bytes(raw[off + 8 : off + 24]).split(b"\x00", 1)[0]
+        fileoff, filesize = struct.unpack_from("<QQ", raw, off + 40)
+        nsects = struct.unpack_from("<I", raw, off + 64)[0]
+        if segname == b"__TEXT":
+            text_fileoff, text_filesize = fileoff, filesize
+            for s in range(nsects):
+                soff = off + 72 + s * 80
+                if soff + 80 <= off + csz:
+                    sec_foff = struct.unpack_from("<I", raw, soff + 48)[0]
+                    if sec_foff > 0 and sec_foff < min_sect_off:
+                        min_sect_off = sec_foff
+        elif segname == b"__LINKEDIT":
+            le_lc_off = off
+            le_fileoff = fileoff
+    off += csz
+
+if le_lc_off is None or le_fileoff is None:
+    sys.exit("Mach-O 64 missing __LINKEDIT segment")
+
+def align_up(v: int, a: int) -> int:
+    return (v + a - 1) // a * a
+
+if cs_lc_off is None:
+    if end_cmds + 16 > min_sect_off:
+        sys.exit("Mach-O 64 has insufficient header padding to append LC_CODE_SIGNATURE")
+    cs_dataoff = align_up(len(raw), 16)
+    if cs_dataoff > len(raw):
+        raw.extend(b"\x00" * (cs_dataoff - len(raw)))
+    cs_lc_off = end_cmds
+    struct.pack_into("<IIII", raw, cs_lc_off, 0x1D, 16, cs_dataoff, 0)
+    struct.pack_into("<II", raw, 16, ncmds + 1, sizeofcmds + 16)
+else:
+    if cs_dataoff <= 0 or cs_dataoff > len(raw):
+        sys.exit("Mach-O 64 invalid LC_CODE_SIGNATURE dataoff")
+    del raw[cs_dataoff:]
+
+code_limit = cs_dataoff
+page_size = 4096
+n_code_slots = (code_limit + page_size - 1) // page_size
+n_special_slots = 5
+ident_bytes = ident.encode("utf-8") + b"\x00"
+ent_blob = struct.pack(">II", 0xFADE7171, 8 + len(xml_bytes)) + xml_bytes
+ent_hash = hashlib.sha256(ent_blob).digest()
+hash_off = 88 + len(ident_bytes) + 32 * n_special_slots
+cd_len = hash_off + 32 * n_code_slots
+sb_hdr = 28
+sb_len = sb_hdr + cd_len + len(ent_blob)
+sig_size = align_up(sb_len, 16)
+
+new_le_fsz = code_limit + sig_size - le_fileoff
+new_le_vsz = align_up(new_le_fsz, 16384)
+struct.pack_into("<I", raw, cs_lc_off + 12, sig_size)
+struct.pack_into("<Q", raw, le_lc_off + 48, new_le_fsz)
+struct.pack_into("<Q", raw, le_lc_off + 32, new_le_vsz)
+
+cs_flags = 0x00010002  # CS_ADHOC | CS_RUNTIME
+execseg_flags = 0x0051  # CS_EXECSEG_MAIN_BINARY | CS_EXECSEG_JIT | CS_EXECSEG_ALLOW_UNSIGNED
+
+sb = bytearray()
+sb += struct.pack(">III", 0xFADE0CC0, sb_len, 2)
+sb += struct.pack(">II", 0, sb_hdr)
+sb += struct.pack(">II", 5, sb_hdr + cd_len)
+sb += struct.pack(
+    ">IIIIIIIIIBBBBIIIIQQQQ",
+    0xFADE0C02, cd_len, 0x00020400, cs_flags,
+    hash_off, 88, n_special_slots, n_code_slots, code_limit,
+    32, 2, 0, 12,
+    0, 0, 0, 0,
+    0, text_fileoff, text_filesize, execseg_flags,
+)
+sb += ident_bytes
+sb += ent_hash
+sb += b"\x00" * (32 * (n_special_slots - 1))
+
+zero_page_sha = hashlib.sha256(b"\x00" * page_size).digest()
+zero_page = b"\x00" * page_size
+for p in range(n_code_slots):
+    start = p * page_size
+    chunk = bytes(raw[start : min(start + page_size, code_limit)])
+    if len(chunk) == page_size and chunk == zero_page:
+        sb += zero_page_sha
+    else:
+        sb += hashlib.sha256(chunk).digest()
+
+sb += ent_blob
+if len(sb) < sig_size:
+    sb += b"\x00" * (sig_size - len(sb))
+
+raw += sb
+tmp_path = f"{macho_path}.zedsign.{os.getpid()}.tmp"
+with open(tmp_path, "wb") as out:
+    out.write(raw)
+os.chmod(tmp_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+os.replace(tmp_path, macho_path)
+PY
+}
+
 link_stage_binary() {
   local cc_bin="$1"
   local target_id="$2"
@@ -742,6 +898,7 @@ link_stage_binary() {
   if is_macos_target "$target_id"; then
     "$cc_bin" -O2 -g0 -fno-strict-aliasing "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
     strip -x "$out_exe"
+    sign_macos_macho_adhoc_entitlements "$out_exe" "org.zedpl.$(basename "$out_exe")"
   elif is_windows_target "$target_id"; then
     "$cc_bin" -O2 -g0 -fno-strict-aliasing -s "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
   else
@@ -767,6 +924,7 @@ link_cross_stage_binary() {
       -Wl,-rpath,@executable_path/../lib64/zed/backends \
       "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
     strip -x "$out_exe"
+    sign_macos_macho_adhoc_entitlements "$out_exe" "org.zedpl.$(basename "$out_exe")"
   elif is_windows_target "$target_id"; then
     "$cc_bin" -O2 -g0 -fno-strict-aliasing -s "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
   else
@@ -2807,5 +2965,6 @@ case "$SUBCMD" in
   test-manifest) cmd_test_manifest "$@" ;;
   test-suite) cmd_test_suite "$@" ;;
   build-wasi) cmd_build_wasi "$@" ;;
+  sign-macos-jit) sign_macos_macho_adhoc_entitlements "$@" ;;
   *) die "unknown subcommand: $SUBCMD" ;;
 esac
