@@ -156,6 +156,11 @@ def audit_non_circular_files(repo_root: Path) -> dict[str, Any]:
         ]
         targets.extend(rt_kernel_files)
 
+    defined_kernel_s1: set[str] = set()
+    fn_def_re = re.compile(r"^(?:local\s+)?(s1_[a-zA-Z0-9_]+)\s*\(", re.M)
+    for path in targets:
+        defined_kernel_s1.update(fn_def_re.findall(path.read_text(encoding="utf-8")))
+
     violations: list[dict[str, Any]] = []
     scanned: list[str] = []
     for path in targets:
@@ -164,7 +169,12 @@ def audit_non_circular_files(repo_root: Path) -> dict[str, Any]:
         cleaned = strip_zed_comments_and_strings(path.read_text(encoding="utf-8"))
         for lineno, line in enumerate(cleaned.splitlines(), start=1):
             for label, pat in FORBIDDEN_CIRCULAR_PATTERNS:
-                if pat.search(line):
+                if label == "s1_call":
+                    for m in pat.finditer(line):
+                        sym = m.group(0).split("(", 1)[0].strip()
+                        if sym not in defined_kernel_s1:
+                            violations.append({"file": rel, "line": lineno, "pattern": f"s1_call:{sym}"})
+                elif pat.search(line):
                     violations.append({"file": rel, "line": lineno, "pattern": label})
 
     rtke_raw_count = len(list((repo_root / "zed/prelude/rt_kernel_ext").glob("rtke_*_raw.zed")))
