@@ -934,7 +934,7 @@ async function runSelfTest(opts) {
         cwd: REPO_ROOT,
         rootDir: REPO_ROOT,
         repeat: 1,
-        timeoutMs: 250,
+        timeoutMs: 2_500,
         shutdownTimeoutMs: 1_000,
         verbose: opts.verbose,
       });

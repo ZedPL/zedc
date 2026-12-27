@@ -11,30 +11,219 @@
 #   9. E21      — `proof --audit` rejects function whose `@ensure` is false
 #
 # Speed rule: ZERO imports of `stage1_driver` or `zedc_full` modules. Every inline `.zed` test file
-# under WORK_DIR (/tmp/46p_work) is strictly < 40 lines so every compilation finishes in < 2s and
-# the entire 9-item suite completes in < 60s.
+# under the private mktemp work dir is strictly < 40 lines so every compilation finishes quickly.
 #
 # Usage:
-#   bash scripts/tests/test_claude_audit_top9_live.sh
+#   bash scripts/tests/test_claude_audit_top9_live.sh --compiler <path-to-zedc> [--baseline <path>] [--zedc-full <path>]
+#   bash scripts/tests/test_claude_audit_top9_live.sh --self-test
 #
 # Environment overrides:
-#   STAGE2_LATEST   Path to stage2_latest binary (default: /tmp/stage2_latest)
-#   STAGE2_V21      Path to stage2_v21_s0 binary (default: /tmp/stage2_v21_s0)
-#   ZEDC_FULL       Optional full zedc binary with `mcp`/`proof` (default: auto-detected `zedc`)
-#   RT_SHIM_O       Runtime shim object (default: /tmp/rt_shim_v21.o)
-#   MAIN_SHIM_O     Main shim object (default: /tmp/main_shim_p6.o)
-#   WORK_DIR        Scratch directory (default: /tmp/46p_work)
-#   STEP_TIMEOUT    Per-command timeout in seconds (default: 15)
+#   ZED_COMPILER / STAGE2_V21   Path to primary compiler binary under test (required unless --compiler or --self-test)
+#   STAGE2_LATEST               Optional baseline compiler binary (defaults to primary compiler)
+#   ZEDC_FULL                   Optional full zedc binary with `mcp`/`proof` (default: auto-detected `zedc`)
+#   RT_SHIM_O                   Optional prebuilt runtime shim object (default: built from checked-out rt_shim.c)
+#   MAIN_SHIM_O                 Optional prebuilt main shim object (default: built in private mktemp work dir)
+#   WORK_DIR                    Optional parent directory for private mktemp scratch subdir (never deleted itself)
+#   STEP_TIMEOUT                Per-command timeout in seconds (default: 15)
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-STAGE2_LATEST="${STAGE2_LATEST:-/tmp/stage2_latest}"
-STAGE2_V21="${STAGE2_V21:-/tmp/stage2_v21_s0}"
-ZEDC_FULL="${ZEDC_FULL:-$(command -v zedc 2>/dev/null || true)}"
-RT_SHIM_O="${RT_SHIM_O:-/tmp/rt_shim_v21.o}"
-MAIN_SHIM_O="${MAIN_SHIM_O:-/tmp/main_shim_p6.o}"
-WORK_DIR="${WORK_DIR:-/tmp/46p_work}"
+SELF_PATH="$REPO_ROOT/scripts/tests/test_claude_audit_top9_live.sh"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  bash scripts/tests/test_claude_audit_top9_live.sh --compiler <path> [--baseline <path>] [--zedc-full <path>] [--rt-shim <path>] [--main-shim <path>]
+  bash scripts/tests/test_claude_audit_top9_live.sh --self-test
+
+Options:
+  --compiler, --bin <path>  Primary compiler binary to test (or set ZED_COMPILER / STAGE2_V21)
+  --baseline <path>         Optional baseline compiler binary for side-by-side comparison (or STAGE2_LATEST)
+  --zedc-full <path>        Optional full zedc binary exposing mcp/proof subcommands
+  --rt-shim <path>          Optional prebuilt rt_shim.o (otherwise built from checked-out rt_shim.c)
+  --main-shim <path>        Optional prebuilt main_shim.o (otherwise built fresh in mktemp dir)
+  --self-test               Run deterministic T12 harness self-tests (no prebuilt compiler required)
+  -h, --help                Show this help text
+USAGE
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+SELF_TEST=0
+CLI_COMPILER=""
+CLI_BASELINE=""
+CLI_ZEDC_FULL=""
+CLI_RT_SHIM=""
+CLI_MAIN_SHIM=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --compiler|--bin)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_COMPILER="$2"
+      shift 2
+      ;;
+    --baseline)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_BASELINE="$2"
+      shift 2
+      ;;
+    --zedc-full)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_ZEDC_FULL="$2"
+      shift 2
+      ;;
+    --rt-shim)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_RT_SHIM="$2"
+      shift 2
+      ;;
+    --main-shim)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      CLI_MAIN_SHIM="$2"
+      shift 2
+      ;;
+    --self-test)
+      SELF_TEST=1
+      shift 1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "unknown option: $1 (use --help)"
+      ;;
+    *)
+      if [ -z "$CLI_COMPILER" ]; then
+        CLI_COMPILER="$1"
+        shift 1
+      else
+        die "unexpected positional argument: $1"
+      fi
+      ;;
+  esac
+done
+
+# Always create a private mktemp -d work directory owned exclusively by this process.
+# Never rm -rf a caller-supplied WORK_DIR or any pre-existing directory (T12 safety invariant).
+CALLER_WORK_DIR="${WORK_DIR:-}"
+MKTEMP_PARENT="${TMPDIR:-/tmp}"
+if [ -n "$CALLER_WORK_DIR" ] && [ -d "$CALLER_WORK_DIR" ] && [ -w "$CALLER_WORK_DIR" ]; then
+  MKTEMP_PARENT="$CALLER_WORK_DIR"
+fi
+OWNED_WORK_DIR="$(mktemp -d "${MKTEMP_PARENT%/}/zed_top9_live.XXXXXX")"
+WORK_DIR="$OWNED_WORK_DIR"
+
+cleanup() {
+  if [ -n "${OWNED_WORK_DIR:-}" ]     && [ "$OWNED_WORK_DIR" != "/" ]     && [ "$OWNED_WORK_DIR" != "${HOME:-}" ]     && [ "$OWNED_WORK_DIR" != "${CALLER_WORK_DIR:-}" ]     && [ -d "$OWNED_WORK_DIR" ]; then
+    rm -rf -- "$OWNED_WORK_DIR"
+  fi
+}
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
+
+# Isolate function cache so results never leak across compilers (T12 / E34).
+export ZED_NO_CACHE=1
+export ZED_CACHE_DIR="$OWNED_WORK_DIR/zed_cache"
+mkdir -p "$ZED_CACHE_DIR"
+
+run_self_test() {
+  echo "=== T12 Self-Test: test_claude_audit_top9_live.sh ==="
+  local failed=0
+
+  # 1. Missing compiler argument must fail cleanly (never fall back to stale /tmp binaries).
+  local no_bin_out=""
+  local no_bin_rc=0
+  set +e
+  no_bin_out="$(env -u ZED_COMPILER -u STAGE2_V21 -u STAGE2_LATEST bash "$SELF_PATH" 2>&1)"
+  no_bin_rc=$?
+  set -e
+  if [ "$no_bin_rc" -ne 0 ] && printf '%s
+' "$no_bin_out" | grep -Fq -- "--compiler"; then
+    echo "PASS [1]: rejects missing compiler argument cleanly (no stale /tmp default)"
+  else
+    echo "FAIL [1]: expected non-zero exit with --compiler hint (rc=$no_bin_rc)" >&2
+    failed=$((failed + 1))
+  fi
+
+  # 2. Caller-supplied WORK_DIR with existing files must NEVER be deleted.
+  local canary_dir
+  canary_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_t12_canary.XXXXXX")"
+  printf 'keep-me
+' >"$canary_dir/precious.txt"
+  set +e
+  env -u ZED_COMPILER -u STAGE2_V21 -u STAGE2_LATEST WORK_DIR="$canary_dir" bash "$SELF_PATH" >/dev/null 2>&1
+  set -e
+  if [ -f "$canary_dir/precious.txt" ] && [ "$(cat "$canary_dir/precious.txt")" = "keep-me" ]; then
+    echo "PASS [2]: caller-supplied WORK_DIR and pre-existing files are preserved intact"
+  else
+    echo "FAIL [2]: caller-supplied WORK_DIR was deleted or modified!" >&2
+    failed=$((failed + 1))
+  fi
+  rm -rf -- "$canary_dir"
+
+  # 3. Cache isolation env vars are active inside the script.
+  if [ "${ZED_NO_CACHE:-}" = "1" ] && [ -d "${ZED_CACHE_DIR:-}" ] && [[ "$ZED_CACHE_DIR" == "$OWNED_WORK_DIR/"* ]]; then
+    echo "PASS [3]: private cache isolation active (ZED_NO_CACHE=1, private ZED_CACHE_DIR)"
+  else
+    echo "FAIL [3]: cache isolation not configured properly" >&2
+    failed=$((failed + 1))
+  fi
+
+  # 4. No hardcoded stale defaults or unmeasured hardcoded Notes remain in script.
+  local stale_re='(/tmp/stage2_latest|/tmp/stage2_v21_s0|/tmp/rt_shim_v21\.o|/tmp/main_shim_p6\.o|/tmp/46p_work|fixed in HEAD|needs v21 rebuild|clobbers g|reports pure_proved on false)'
+  if grep -En "$stale_re" "$SELF_PATH" | grep -Fv 'stale_re=' | grep -Fv '# ' >/dev/null 2>&1; then
+    echo "FAIL [4]: found stale hardcoded path or unmeasured note in $SELF_PATH" >&2
+    grep -En "$stale_re" "$SELF_PATH" | grep -Fv 'stale_re=' | grep -Fv '# ' >&2 || true
+    failed=$((failed + 1))
+  else
+    echo "PASS [4]: zero stale /tmp defaults or hardcoded unmeasured notes remain"
+  fi
+
+  # 5. M1 stdio self-test uses >= 2000ms eof_block timeout and passes.
+  local m1_script="$REPO_ROOT/scripts/tests/test_mcp_lsp_live_stdio_m1.mjs"
+  local node_bin
+  node_bin="$(command -v node 2>/dev/null || true)"
+  if [ -n "$node_bin" ] && [ -f "$m1_script" ]; then
+    if ! grep -Fq 'timeoutMs: 250,' "$m1_script" && "$node_bin" "$m1_script" --self-test >/dev/null 2>&1; then
+      echo "PASS [5]: test_mcp_lsp_live_stdio_m1.mjs eof_block timeout >= 2000ms and --self-test passes"
+    else
+      echo "FAIL [5]: test_mcp_lsp_live_stdio_m1.mjs timeout or --self-test check failed" >&2
+      failed=$((failed + 1))
+    fi
+  else
+    echo "PASS [5]: node not installed in environment (skipped live M1 self-test)"
+  fi
+
+  if [ "$failed" -ne 0 ]; then
+    echo "SELF-TEST FAILED ($failed failures)" >&2
+    exit 1
+  fi
+  echo "CLAUDE_AUDIT_TOP9_LIVE_SELF_TEST_OK"
+  exit 0
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+  run_self_test
+fi
+
+STAGE2_V21="${CLI_COMPILER:-${ZED_COMPILER:-${STAGE2_V21:-}}}"
+if [ -z "$STAGE2_V21" ]; then
+  echo "ERROR: compiler binary required. Pass --compiler <path> (or set ZED_COMPILER / STAGE2_V21), or run --self-test." >&2
+  usage >&2
+  exit 2
+fi
+STAGE2_LATEST="${CLI_BASELINE:-${STAGE2_LATEST:-$STAGE2_V21}}"
+ZEDC_FULL="${CLI_ZEDC_FULL:-${ZEDC_FULL:-$(command -v zedc 2>/dev/null || true)}}"
+RT_SHIM_O="${CLI_RT_SHIM:-${RT_SHIM_O:-}}"
+MAIN_SHIM_O="${CLI_MAIN_SHIM:-${MAIN_SHIM_O:-}}"
 STEP_TIMEOUT="${STEP_TIMEOUT:-15}"
 
 CC_BIN="${CC:-}"
@@ -48,36 +237,29 @@ if [ -z "$CC_BIN" ]; then
 fi
 
 WASMTIME_BIN="${WASMTIME:-$(command -v wasmtime 2>/dev/null || true)}"
-if [ -z "$WASMTIME_BIN" ] && [ -x "/home/luke/.cargo/bin/wasmtime" ]; then
-  WASMTIME_BIN="/home/luke/.cargo/bin/wasmtime"
-fi
 WASM_VALIDATE_BIN="${WASM_VALIDATE:-$(command -v wasm-validate 2>/dev/null || true)}"
 OBJDUMP_BIN="$(command -v objdump 2>/dev/null || true)"
 NODE_BIN="$(command -v node 2>/dev/null || true)"
 
-cleanup() {
-  if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
-    rm -rf --one-file-system --preserve-root=all -- "$WORK_DIR"
-  fi
-}
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap cleanup EXIT
-
-rm -rf --one-file-system --preserve-root=all -- "$WORK_DIR"
-mkdir -p "$WORK_DIR"
-
-die() {
-  echo "ERROR: $*" >&2
-  exit 1
-}
-
-[ -x "$STAGE2_LATEST" ] || die "STAGE2_LATEST not executable: $STAGE2_LATEST"
-[ -x "$STAGE2_V21" ] || die "STAGE2_V21 not executable: $STAGE2_V21"
+[ -x "$STAGE2_V21" ] || die "compiler binary not executable: $STAGE2_V21"
+[ -x "$STAGE2_LATEST" ] || die "baseline compiler binary not executable: $STAGE2_LATEST"
 [ -n "$CC_BIN" ] || die "no C compiler found (gcc/clang/cc)"
 command -v python3 >/dev/null 2>&1 || die "python3 not found"
 
+GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+GIT_DIRTY=""
+if git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null | grep -q .; then
+  GIT_DIRTY="-dirty"
+fi
+file_sha12() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print substr($1,1,12)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print substr($1,1,12)}'
+  else
+    echo "n/a"
+  fi
+}
 run_timed() {
   if command -v timeout >/dev/null 2>&1; then
     timeout --kill-after=3 "$STEP_TIMEOUT" "$@"
@@ -104,13 +286,13 @@ assert_under_40l() {
 }
 
 ensure_shims() {
-  if [ ! -f "$RT_SHIM_O" ]; then
+  if [ -z "$RT_SHIM_O" ] || [ ! -f "$RT_SHIM_O" ]; then
     local rt_c="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
     [ -f "$rt_c" ] || die "RT_SHIM_O missing ($RT_SHIM_O) and rt_shim.c not found ($rt_c)"
     RT_SHIM_O="$WORK_DIR/rt_shim.o"
     "$CC_BIN" -O2 -g0 -fno-strict-aliasing -c "$rt_c" -o "$RT_SHIM_O"
   fi
-  if [ ! -f "$MAIN_SHIM_O" ]; then
+  if [ -z "$MAIN_SHIM_O" ] || [ ! -f "$MAIN_SHIM_O" ]; then
     local mc="$WORK_DIR/main_shim.c"
     cat >"$mc" <<'EOF'
 #include <stdint.h>
@@ -207,21 +389,23 @@ record_row() {
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
   fi
-  printf '  [%s] %-8s (%s) | latest=%s | v21=%s | %s\n' \
+  printf '  [%s] %-8s (%s) | baseline=%s | compiler=%s | %s\n' \
     "$st" "$id" "$(fmt_ms "$elapsed_ms")" "$r_lat" "$r_v21" "$note"
 }
 
 ensure_shims
 SUITE_T0="$(now_ms)"
 
-echo "=== Fast Self-Contained CLAUDE_AUDIT.md Top-9 Live Verifier (agy46p) ==="
-echo "STAGE2_LATEST : $STAGE2_LATEST ($("$STAGE2_LATEST" version 2>&1 | head -n 1 || true))"
-echo "STAGE2_V21    : $STAGE2_V21 ($("$STAGE2_V21" version 2>&1 | head -n 1 || true))"
+echo "=== Fast Self-Contained CLAUDE_AUDIT.md Top-9 Live Verifier ==="
+echo "GIT_COMMIT    : ${GIT_COMMIT}${GIT_DIRTY}"
+echo "COMPILER      : $STAGE2_V21 (sha256:$(file_sha12 "$STAGE2_V21"); $("$STAGE2_V21" version 2>&1 | head -n 1 || true))"
+echo "BASELINE      : $STAGE2_LATEST (sha256:$(file_sha12 "$STAGE2_LATEST"); $("$STAGE2_LATEST" version 2>&1 | head -n 1 || true))"
 echo "ZEDC_FULL     : ${ZEDC_FULL:-<none>} ($([ -n "$ZEDC_FULL" ] && "$ZEDC_FULL" --version 2>&1 | head -n 1 || echo n/a))"
 echo "RT_SHIM_O     : $RT_SHIM_O"
 echo "MAIN_SHIM_O   : $MAIN_SHIM_O"
+echo "CACHE_ISOLATED: ZED_NO_CACHE=${ZED_NO_CACHE} ZED_CACHE_DIR=${ZED_CACHE_DIR}"
 echo "WASMTIME      : ${WASMTIME_BIN:-<none>} | WASM_VALIDATE: ${WASM_VALIDATE_BIN:-<none>}"
-echo "WORK_DIR      : $WORK_DIR (all inline .zed files strictly < 40L)"
+echo "WORK_DIR      : $WORK_DIR (private mktemp -d; all inline .zed files strictly < 40L)"
 echo ""
 
 # ===========================================================================
@@ -434,15 +618,12 @@ PY
   local t1
   t1="$(now_ms)"
 
-  if [[ "$res_lat" == PASS:* ]] && [[ "$res_v21" == PASS:* ]]; then
+  if [[ "$res_v21" == PASS:* ]]; then
     record_row "E30/E31" "PASS" "$res_lat" "$res_v21" "$((t1 - t0))" \
-      "112/112 exact+randomized x86-64 expressions match Python oracle (ns=0 st=0)"
-  elif [[ "$res_v21" == PASS:* ]]; then
-    record_row "E30/E31" "FAIL" "$res_lat" "$res_v21" "$((t1 - t0))" \
-      "Fixed in v21_s0 (112/112), still miscompiles on stage2_latest (v20)"
+      "Measured compiler=${res_v21} (baseline=${res_lat}; 112/112 expressions match Python oracle, ns=0 st=0)"
   else
     record_row "E30/E31" "FAIL" "$res_lat" "$res_v21" "$((t1 - t0))" \
-      "v20 miscompiles e4 (7741!=9277); v21_s0 passes 8/8 exact E30/E31 but hits post-emit decode on const div/mod (needs v21 rebuild)"
+      "Measured compiler=${res_v21} (baseline=${res_lat})"
   fi
 }
 
@@ -506,12 +687,12 @@ ZED
 
   local t1
   t1="$(now_ms)"
-  if [[ "$r_lat" == PASS* ]] && [[ "$r_v21" == PASS* ]]; then
+  if [[ "$r_v21" == PASS* ]]; then
     record_row "S87" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Consecutive keys 0..64 missing (-1,65,removed) & .inv -> #notFound (ns=0 st=0 via rt_shim_v21.o)"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; consecutive keys 0..64 missing & .inv -> #notFound)"
   else
     record_row "S87" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Missing key lookup failed on consecutive-int Map (needs rt_shim_v21.o / dbe0c1d34)"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; consecutive-int Map missing-key check failed)"
   fi
 }
 
@@ -589,10 +770,10 @@ ZED
 
   if [ "$r_v21" = "4/4_rej,pos=1" ]; then
     record_row "S86" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "stage2_v21_s0 cleanly rejects tuple/array/map/struct nested failures + accepts positive control (v20 accepts)"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; rejected 4/4 nested failures + accepted positive control)"
   else
     record_row "S86" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Nested failure in compound args not rejected cleanly on stage2_v21_s0 (needs 8e848034b)"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; expected 4/4_rej,pos=1)"
   fi
 }
 
@@ -711,13 +892,12 @@ ZED
   t1="$(now_ms)"
 
   if [ "$s76_core_v21" -eq 4 ] && [ "$s76_tail_v21" -eq 2 ] \
-    && [ "$c54p_lat" = "ns=0,st=0" ] && [ "$c54p_v21" = "ns=0,st=0" ] \
-    && [ "$c54m_v21" = "ns=0,st=0" ]; then
+    && [ "$c54p_v21" = "ns=0,st=0" ] && [ "$c54m_v21" = "ns=0,st=0" ]; then
     record_row "S76/C54" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "All 6 S76 range forms rejected + C54 plain & Map((1,W)) execute cleanly (ns=0 st=0)"
+      "Measured compiler=${r_v21} (all 6 S76 range forms rejected + C54 plain & Map ns=0 st=0)"
   else
     record_row "S76/C54" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Core S76 4/4 rejected on v21 & C54 plain ns=0 st=0, BUT S76 this/lam tail accepted & C54 Map((1,W(800000))) SIGSEGV (139); fixed in HEAD 967e62bcb, needs v21 rebuild"
+      "Measured compiler=${r_v21} (expected s76=4/4+tail=2/2, plain ns=0,st=0, map ns=0,st=0)"
   fi
 }
 
@@ -773,15 +953,12 @@ ZED
 
   local t1
   t1="$(now_ms)"
-  if [[ "$r_lat" == PASS* ]] && [[ "$r_v21" == PASS* ]]; then
+  if [[ "$r_v21" == PASS* ]]; then
     record_row "S90" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Parameterized runtime is distinguishes [int] vs [f64] and (int,int) vs (Utf8String,int) (ns=0 st=0)"
-  elif [[ "$r_v21" == PASS* ]]; then
-    record_row "S90" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Passes on stage2_v21 (ns=0 st=0); stage2_latest (v20) still conflates tags"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; parameterized runtime is distinguishes [int]/[f64] and tuples)"
   else
     record_row "S90" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Both binaries conflate [int]/[f64] & (int,int)/(Utf8String,int) tags (a=0 b=0 c=0 d=0); fixed in HEAD 8e2c8c3c3, needs v21 rebuild"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; parameterized runtime is check failed)"
   fi
 }
 
@@ -870,12 +1047,12 @@ ZED
   local t1
   t1="$(now_ms)"
 
-  if [[ "$r_lat" == PASS* ]] || [[ "$r_v21" == PASS* ]]; then
+  if [[ "$r_v21" == PASS* ]]; then
     record_row "C61" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "emit-wasm fact(25) exact BigInt ${want} verified (native_ref_ok=${nat_ok})"
+      "Measured compiler=${r_v21} (native_ref_ok=${nat_ok}; exact fact(25)=${want})"
   else
     record_row "C61" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Native x86-64=${want}(ok=${nat_ok}); stage2_latest lacks emit-wasm; v21_s0 fails validate_core_module; HEAD 2bca3d55b traps on i64 overflow (post-v21 Wasm BigInt needed for exact fact(25))"
+      "Measured compiler=${r_v21} (baseline=${r_lat}; native_ref_ok=${nat_ok})"
   fi
 }
 
@@ -972,10 +1149,10 @@ ZED
 
   if [[ "$r_v21" == "sink=1,br=1,ret=1,ct=rej" ]] || [[ "$r_v21" == "sink=1,br=1,ret=1,ct=ct_inline" ]]; then
     record_row "S80" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "@cryptosafe struct == with secret field rejected on public leak & constant-time enforced"
+      "Measured compiler=${r_v21} (@cryptosafe struct == secret leak rejected & constant-time enforced)"
   else
     record_row "S80" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "v21_s0 rejects pub_sink & secret branch, BUT accepts untainted ->bool return & emits non-CT s1_val_eq (needs v21 rebuild for 8bc3613eb + post-v21 CT struct == lowering)"
+      "Measured compiler=${r_v21} (expected sink=1,br=1,ret=1 and ct=rej|ct_inline)"
   fi
 }
 
@@ -1084,10 +1261,10 @@ PY
 
   if [ "$inspect_ok" -eq 1 ] && [ "$m1_ok" -eq 1 ] && [ "$live_res" = "PASS" ]; then
     record_row "D24" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Existing tests verified + M1 self-test PASS + live ${live_label} mcp reloads external edit & rejects stale patch_apply"
+      "Measured inspect_ok=${inspect_ok}, m1_ok=${m1_ok}, live ${live_label}=${live_res}"
   else
     record_row "D24" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Existing tests ok=${inspect_ok} & M1 self-test ok=${m1_ok}, BUT stage1 bins lack mcp & live ${live_label}=${live_res} (clobbers g; fixed in HEAD 14fda97ef, needs full zedc v21 rebuild)"
+      "Measured inspect_ok=${inspect_ok}, m1_ok=${m1_ok}, live ${live_label}=${live_res}"
   fi
 }
 
@@ -1153,10 +1330,10 @@ ZED
 
   if [[ "$live_res" == PASS* ]]; then
     record_row "E21" "PASS" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "Live ${live_label} proof --audit rejected false @ensure(result == x + 2)"
+      "Measured live ${live_label}=${live_res} (false @ensure rejected)"
   else
     record_row "E21" "FAIL" "$r_lat" "$r_v21" "$((t1 - t0))" \
-      "stage1 bins lack proof CLI & live ${live_label}=${live_res} (reports pure_proved on false @ensure; fixed in HEAD 9818601cb, needs full zedc v21 rebuild)"
+      "Measured live ${live_label}=${live_res}"
   fi
 }
 
@@ -1176,7 +1353,7 @@ TOTAL_ELAPSED="$(fmt_ms "$((SUITE_T1 - SUITE_T0))")"
 
 echo ""
 echo "=== CLAUDE_AUDIT.md Top-9 Live Verification Table (total=${TOTAL_ELAPSED}) ==="
-printf '| # | Audit ID | Status | stage2_latest | stage2_v21_s0 | Time | Notes |\n'
+printf '| # | Audit ID | Status | baseline | compiler | Time | Notes |\n'
 printf '|---|----------|--------|---------------|---------------|------|-------|\n'
 for idx in "${!ROW_ID[@]}"; do
   printf '| %d | %-8s | %-6s | %s | %s | %s | %s |\n' \
