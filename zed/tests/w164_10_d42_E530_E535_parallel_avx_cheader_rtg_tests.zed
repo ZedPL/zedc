@@ -1,0 +1,403 @@
+//! Strict Red-Then-Green regression tests for Delta-42 findings E530-E535 (`PortCaps = []`).
+//!
+//! Covers:
+//! - E530: `emit_mlir_forks` thread join safety and Perceus RC cleanup on fork errors.
+//! - E531: `emit_ssa_value_par_fork` `#guarded` join-block output parameter passing and dominance.
+//! - E532: `emit_ssa_par_map` exact runtime length guard matching fixed chunk spans.
+//! - E533: Complete structured SSA lowering for `par_map` / `par [...]` (no undefined names).
+//! - E534: `validate_simd_isa_gate` & `x86_isa_tier_target_kind` refusing AVX2 below `v3Avx2`.
+//! - E535: `emit_c_declarator` placing `const` on pointer/fnPtr elements through array layers.
+
+import codegen.c_abi.emit_declarator.{c_type_reference, emit_c_declarator};
+import codegen.c_abi.types.{c_arena_array, c_arena_fn_ptr, c_arena_prim, c_arena_ptr, c_type_arena_new};
+import codegen.mlir.emit_mlir.{emit_mlir_forks};
+import codegen.mlir.primitive.{MlirFunction, MlirProgram};
+import codegen.par_fork.par_map_lower.{ParMapChunkSpan, ParMapClifSpec, ValueParClifSpec};
+import codegen.par_fork.ssa_value_fork.{emit_ssa_par_map, emit_ssa_value_par_fork};
+import codegen.s1_core.str_util.{str_contains};
+import codegen.s3_core.abi.{SsaVal, ValRepr, ssa_val_regs};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrSig,
+    ir_append_entry_params,
+    ir_create_block,
+    ir_func_new,
+    ir_module_new,
+    ir_switch_to_block,
+    ir_verify_cfg,
+};
+import codegen.simd.plan.{SimdKernelPlan};
+import codegen.ssa_vec_backends.isa_gate.{validate_simd_isa_gate, x86_isa_tier_target_kind};
+import hash.digest.{digest_zero};
+import zir.intrinsics.{
+    cpu_feat_sse2,
+    cpu_feat_x86_v2_plus,
+    cpu_feat_x86_v3,
+    cpu_feat_x86_v3_plus,
+    cpu_feat_x86_v4_plus,
+};
+import zir.ir_ops.{ForkMode};
+
+/// Builds a seeded `IrFunc` with 6 `#i64` entry parameters.
+local mk_ir_fn6() -> IrFunc {
+    sig = IrSig(params: [#i64, #i64, #i64, #i64, #i64, #i64], returns: [#i64, #i64]);
+    f0 = ir_func_new("d42_rtg_fn", sig);
+    (f1, entry) = ir_create_block(f0);
+    f2 = ir_switch_to_block(f1, entry);
+    (f3, _ps) = ir_append_entry_params(f2, entry);
+    f3
+}
+
+/// Checks whether [reg] is defined in [blk_id] (as block param) or in entry block 0.
+local reg_defined_at_or_before_join(f: IrFunc, join_id: int, reg: int) -> bool {
+    in_join = if join_id >= 0 && join_id < f.blocks.len {
+        jb = f.blocks[join_id];
+        loop i {
+            initial .found = false;
+            while i < jb.params.len && !found;
+            (p, _ty) = jb.params[i];
+            if p == reg {
+                found' = true;
+            };
+        }.found
+    } else { false };
+    in_entry = if f.blocks.len > 0 {
+        eb = f.blocks[0];
+        p_hit = loop i {
+            initial .found = false;
+            while i < eb.params.len && !found;
+            (p, _ty) = eb.params[i];
+            if p == reg {
+                found' = true;
+            };
+        }.found;
+        i_hit = loop i {
+            initial .found = false;
+            while i < eb.insts.len && !found;
+            ins = eb.insts[i];
+            found' = loop j {
+                initial .f2 = false;
+                while j < ins.results.len && !f2;
+                if ins.results[j] == reg {
+                    f2' = true;
+                };
+            }.f2;
+        }.found;
+        p_hit || i_hit
+    } else { false };
+    in_join || in_entry
+}
+
+/// Checks that every `jump` targeting [join_id] passes exactly [arity] arguments.
+local all_jumps_to_join_match_arity(f: IrFunc, join_id: int, arity: int) -> bool {
+    st = loop bi {
+        initial .ok = true;
+        initial .cnt = 0;
+        while bi < f.blocks.len;
+        blk = f.blocks[bi];
+        inner = loop ii {
+            initial .ok2 = ok;
+            initial .c2 = cnt;
+            while ii < blk.insts.len;
+            ins = blk.insts[ii];
+            if ins.op == "jump" && ins.imm == join_id {
+                c2' = c2 + 1;
+                if ins.args.len != arity {
+                    ok2' = false;
+                };
+            };
+        };
+        ok' = inner.ok2;
+        cnt' = inner.c2;
+    };
+    st.ok && st.cnt >= 2
+}
+
+/// Checks whether [f] contains an `icmp_imm` with op [cmp_op] and immediate [expected_imm] on [reg].
+local has_icmp_imm(f: IrFunc, reg: int, cmp_op: Utf8String, expected_imm: int) -> bool = loop bi {
+    initial .found = false;
+    while bi < f.blocks.len && !found;
+    blk = f.blocks[bi];
+    found' = loop ii {
+        initial .f2 = false;
+        while ii < blk.insts.len && !f2;
+        ins = blk.insts[ii];
+        if ins.op == "icmp_imm"
+            && ins.sym == cmp_op
+            && ins.imm == expected_imm
+            && ins.args.len == 1
+            && ins.args[0] == reg {
+            f2' = true;
+        };
+    }.f2;
+}.found;
+
+/// Counts `call` instructions targeting [sym] inside [f].
+local count_call_sym(f: IrFunc, sym: Utf8String) -> int = loop bi {
+    initial .cnt = 0;
+    while bi < f.blocks.len;
+    blk = f.blocks[bi];
+    cnt' = loop ii {
+        initial .c = cnt;
+        while ii < blk.insts.len;
+        ins = blk.insts[ii];
+        if ins.op == "call" && ins.sym == sym {
+            c' = c + 1;
+        };
+    }.c;
+}.cnt;
+
+/// Validates E530 C++ fork codegen invariants (no early return before joining started threads, RC cleanup).
+local check_e530_fork_cpp(cpp: Utf8String) -> bool {
+    no_early_create = !str_contains(cpp, "_run,&jobs[i]))return fault();");
+    no_early_join = !str_contains(cpp, "pthread_join(threads[i],nullptr))return fault();");
+    has_started = str_contains(cpp, "started[");
+    has_rc_dec = str_contains(cpp, "z_rc_dec(");
+    no_early_create && no_early_join && has_started && has_rc_dec
+}
+
+/// E530: `emit_mlir_forks` joins all started threads before returning and releases RC values on error.
+local test_e530() -> int {
+    prog = MlirProgram(
+        functions: [MlirFunction(params: [0, 1], slots: 3, ops: [#fork(2, [1, 2], [0, 1], #none), #ret(2)])],
+        entry: 0,
+    );
+    cpp = emit_mlir_forks(prog);
+    pos_ok = check_e530_fork_cpp(cpp);
+    // Negative control: buggy early-return pattern must fail check.
+    bad_cpp = "if(pthread_create(&threads[i],nullptr,fork0_0_run,&jobs[i]))return fault();";
+    neg_ok = !check_e530_fork_cpp(bad_cpp);
+    if pos_ok && neg_ok then 0 else 1
+}
+
+/// E531: `#guarded` `emit_ssa_value_par_fork` passes outputs from both branches into `join_b` params.
+local test_e531() -> int {
+    spec = ValueParClifSpec(
+        node: 7,
+        container: #tupleOut,
+        fork_mode: #guarded,
+        branches: [1, 2, 3],
+        out_types: [#bytes, #int, #f64],
+        out_needs_rc: [true, false, false],
+        env_values: [0],
+        env_needs_rc: [true],
+        in_cryptosafe: false,
+        body_is_pure: true,
+    );
+    out_r: [ValRepr] = [#boxedWord, #unboxedI64, #unboxedF64];
+    res = emit_ssa_value_par_fork(
+        ir_module_new(),
+        mk_ir_fn6(),
+        spec,
+        0,
+        1,
+        2,
+        [#wordReg(3, 4)],
+        out_r,
+        #scheduled(30),
+        false,
+    );
+    join_id = res.func.cur_block;
+    all_defs = loop i {
+        initial .ok = true;
+        while i < res.outputs.len;
+        regs = ssa_val_regs(res.outputs[i]);
+        ok' = loop j {
+            initial .ok2 = ok;
+            while j < regs.len;
+            if !reg_defined_at_or_before_join(res.func, join_id, regs[j]) {
+                ok2' = false;
+            };
+        }.ok2;
+    }.ok;
+    // Join block must carry gathered (2 regs) + boxedWord(2) + i64(1) + f64(1) = 6 params.
+    jb_arity = res.func.blocks[join_id].params.len;
+    jumps_ok = all_jumps_to_join_match_arity(res.func, join_id, jb_arity);
+    cfg_ok = ir_verify_cfg(res.func) is #ok;
+    // Negative control: an unmerged register outside entry/join fails dominance check.
+    neg_ok = !reg_defined_at_or_before_join(res.func, join_id, 99999);
+    if res.lowered_parallel
+        && res.outputs.len == 3
+        && all_defs
+        && jb_arity == 6
+        && jumps_ok
+        && cfg_ok
+        && neg_ok { 0 } else { 2 }
+}
+
+/// Builds a 4-chunk `ParMapClifSpec` spanning `[0..11)`.
+local mk_pm_spec(
+    mode: ForkMode,
+    chunks: [ParMapChunkSpan],
+    min_elems: int,
+) -> ParMapClifSpec = ParMapClifSpec(
+    node: 4,
+    mapper_region: 1,
+    elem_in_ty: #int,
+    elem_out_ty: #int,
+    elem_in_needs_rc: false,
+    elem_out_needs_rc: false,
+    fork_mode: mode,
+    min_par_elems: min_elems,
+    chunks:,
+    env_values: [],
+    env_needs_rc: [],
+    in_cryptosafe: false,
+    body_is_pure: true,
+);
+
+/// E532 & E533: `emit_ssa_par_map` guards fixed chunks on exact length `xs_len == 11` and emits valid SSA.
+local test_e532_e533() -> int {
+    chunks = [
+        ParMapChunkSpan(chunk_idx: 0, start: 0, end: 3),
+        ParMapChunkSpan(chunk_idx: 1, start: 3, end: 6),
+        ParMapChunkSpan(chunk_idx: 2, start: 6, end: 9),
+        ParMapChunkSpan(chunk_idx: 3, start: 9, end: 11),
+    ];
+    r_guard = emit_ssa_par_map(
+        ir_module_new(),
+        mk_ir_fn6(),
+        mk_pm_spec(#guarded, chunks, 6),
+        0,
+        1,
+        #wordReg(2, 3),
+        4,
+        [],
+        #scheduled(30),
+        false,
+    );
+    r_alw = emit_ssa_par_map(
+        ir_module_new(),
+        mk_ir_fn6(),
+        mk_pm_spec(#always, chunks, 6),
+        0,
+        1,
+        #wordReg(2, 3),
+        4,
+        [],
+        #scheduled(30),
+        false,
+    );
+    guard_eq = has_icmp_imm(r_guard.func, 4, "eq", 11)
+        && count_call_sym(r_guard.func, "zed_par_map_seq_loop") == 1
+        && ir_verify_cfg(r_guard.func) is #ok;
+    always_eq = has_icmp_imm(r_alw.func, 4, "eq", 11)
+        && count_call_sym(r_alw.func, "zed_par_map_seq_loop") == 1
+        && ir_verify_cfg(r_alw.func) is #ok;
+    // Negative control: gap in chunks or min_par_elems > total span must fail closed to sequential.
+    bad_chunks = [
+        ParMapChunkSpan(chunk_idx: 0, start: 0, end: 3),
+        ParMapChunkSpan(chunk_idx: 1, start: 4, end: 11),
+    ];
+    r_gap = emit_ssa_par_map(
+        ir_module_new(),
+        mk_ir_fn6(),
+        mk_pm_spec(#always, bad_chunks, 6),
+        0,
+        1,
+        #wordReg(2, 3),
+        4,
+        [],
+        #scheduled(30),
+        false,
+    );
+    r_min = emit_ssa_par_map(
+        ir_module_new(),
+        mk_ir_fn6(),
+        mk_pm_spec(#guarded, chunks, 20),
+        0,
+        1,
+        #wordReg(2, 3),
+        4,
+        [],
+        #scheduled(30),
+        false,
+    );
+    neg_ok = !r_gap.lowered_parallel
+        && count_call_sym(r_gap.func, "zed_rt_par_fork_all") == 0
+        && !r_min.lowered_parallel
+        && count_call_sym(r_min.func, "zed_rt_par_fork_all") == 0
+        && !has_icmp_imm(r_guard.func, 4, "sge", 6);
+    if guard_eq && always_eq && neg_ok then 0 else 3
+}
+
+/// E534: `validate_simd_isa_gate` refuses `#x86_64Avx2` plans on `#baselineSse2` and `#v2Plus`.
+local test_e534() -> int {
+    sse2 = cpu_feat_sse2();
+    v2 = cpu_feat_x86_v2_plus();
+    v3 = cpu_feat_x86_v3();
+    v3p = cpu_feat_x86_v3_plus();
+    v4p = cpu_feat_x86_v4_plus();
+    p_avx2 = SimdKernelPlan(
+        symbol: "k_avx2",
+        target: #x86_64Avx2,
+        op: #axpy(#f32, #scalarEpilogue),
+        is_cryptosafe: false,
+        is_affine_layout: true,
+        plan_digest: digest_zero(),
+    );
+    p_avx512 = p_avx2 with { symbol = "k_avx512", target = #x86_64Avx512 };
+    reject_low = validate_simd_isa_gate(p_avx2, #baselineSse2, 0) is #err(_)
+        && validate_simd_isa_gate(p_avx2, #baselineSse2, sse2) is #err(_)
+        && validate_simd_isa_gate(p_avx2, #v2Plus, v2) is #err(_);
+    accept_v3 = validate_simd_isa_gate(p_avx2, #v3Avx2, v3) is #ok
+        && validate_simd_isa_gate(p_avx2, #v3Plus, v3p) is #ok
+        && validate_simd_isa_gate(p_avx2, #v4Plus, v4p) is #ok;
+    neg_ok = validate_simd_isa_gate(p_avx512, #v3Avx2, v3) is #err(_)
+        && validate_simd_isa_gate(p_avx2, #v3Avx2, 0) is #err(_);
+    tk_ok = x86_isa_tier_target_kind(#baselineSse2) is #none
+        && x86_isa_tier_target_kind(#v2Plus) is #none
+        && x86_isa_tier_target_kind(#v3Avx2) is #some(#x86_64Avx2)
+        && x86_isa_tier_target_kind(#v3Plus) is #some(#x86_64Avx2)
+        && x86_isa_tier_target_kind(#v4Plus) is #some(#x86_64Avx512);
+    if reject_low && accept_v3 && neg_ok && tk_ok then 0 else 4
+}
+
+/// E535: `emit_c_declarator` forwards `const` past array layers to inner pointer/fnPtr layers.
+local test_e535() -> int {
+    (a1, t_i32) = c_arena_prim(c_type_arena_new(), #i32);
+    (a2, t_pi32) = c_arena_ptr(a1, t_i32, false, false);
+    (a3, t_cpi32) = c_arena_ptr(a2, t_i32, true, false);
+    (a4, t_arr3_p) = c_arena_array(a3, t_pi32, 3);
+    (a5, t_cptr_arr3_p) = c_arena_ptr(a4, t_arr3_p, true, false);
+    (a6, t_arr3_cp) = c_arena_array(a5, t_cpi32, 3);
+    (a7, t_cptr_arr3_cp) = c_arena_ptr(a6, t_arr3_cp, true, false);
+    (a8, t_arr2_arr3_p) = c_arena_array(a7, t_arr3_p, 2);
+    (a9, t_cptr_2x3_p) = c_arena_ptr(a8, t_arr2_arr3_p, true, false);
+    (a10, t_fn) = c_arena_fn_ptr(a9, [t_i32], t_i32, false);
+    (a11, t_arr3_fn) = c_arena_array(a10, t_fn, 3);
+    (a12, t_cptr_arr3_fn) = c_arena_ptr(a11, t_arr3_fn, true, false);
+    (a13, t_arr4_i32) = c_arena_array(a12, t_i32, 4);
+    (a14, t_cptr_arr4_i32) = c_arena_ptr(a13, t_arr4_i32, true, false);
+
+    d1 = emit_c_declarator(a14, t_cptr_arr3_p, "x", #c11);
+    d2 = emit_c_declarator(a14, t_cptr_arr3_cp, "x", #c11);
+    d3 = emit_c_declarator(a14, t_cptr_2x3_p, "m", #c11);
+    d4 = emit_c_declarator(a14, t_cptr_arr3_fn, "f", #c11);
+    d5 = emit_c_declarator(a14, t_cptr_arr4_i32, "pa", #c11);
+    d6 = c_type_reference(a14, t_cptr_arr3_p, #c11);
+
+    ok = d1 == "int32_t * const (*x)[3]"
+        && d1 != "const int32_t * (*x)[3]"
+        && d2 == "const int32_t * const (*x)[3]"
+        && d3 == "int32_t * const (*m)[2][3]"
+        && d4 == "int32_t (* const (*f)[3])(int32_t)"
+        && d5 == "const int32_t (*pa)[4]"
+        && d6 == "int32_t * const (*)[3]";
+    if ok then 0 else 5
+}
+
+/// Entry point running all E530-E535 RTG checks (`0` on full pass; non-zero failing test code).
+main() -> int {
+    r0 = test_e530();
+    r1 = test_e531();
+    r2 = test_e532_e533();
+    r3 = test_e534();
+    r4 = test_e535();
+    m0 = if r0 != 0 then 1 else 0;
+    m1 = if r1 != 0 then 2 else 0;
+    m2 = if r2 != 0 then 4 else 0;
+    m3 = if r3 != 0 then 8 else 0;
+    m4 = if r4 != 0 then 16 else 0;
+    m0 + m1 + m2 + m3 + m4
+}
