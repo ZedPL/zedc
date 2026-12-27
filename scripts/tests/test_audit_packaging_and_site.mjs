@@ -297,3 +297,24 @@ test("P10 & P11: postinstall ensures trailing newline and preremove only strips 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("macOS Hardened Runtime JIT entitlements signed in CI (zero xcode-tools on user Macs)", () => {
+  const plistPath = path.join(REPO_ROOT, "packaging/macos/entitlements.plist");
+  assert.ok(fs.existsSync(plistPath), "packaging/macos/entitlements.plist must exist");
+  const plist = fs.readFileSync(plistPath, "utf8");
+  assert.match(plist, /<key>com\.apple\.security\.cs\.allow-jit<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>com\.apple\.security\.cs\.allow-unsigned-executable-memory<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\/>/);
+
+  const releaseYml = readRepo(".github/workflows/release.yml");
+  assert.match(releaseYml, /for bin in zedc zedc-cross zedi zedsh; do[\s\S]*?codesign --force --options runtime --timestamp \\\n\s+--entitlements packaging\/macos\/entitlements\.plist/);
+  assert.match(releaseYml, /codesign -d --entitlements :- "\$STAGE\/bin\/\$\{bin\}"/);
+  assert.match(releaseYml, /com\.apple\.security\.cs\.allow-jit/);
+  assert.match(releaseYml, /\$STAGE\/bin\/zedc\$\{EXT\}" run /);
+  assert.match(releaseYml, /\$STAGE\/bin\/zedi\$\{EXT\}" -e /);
+  assert.match(releaseYml, /\$STAGE\/bin\/zedsh\$\{EXT\}" -c /);
+
+  // User-facing install.sh must NEVER depend on xcode-tools (codesign / codesign_allocate / xcode-select / xcrun / clang).
+  const installSh = readRepo("packaging/install.sh");
+  assert.doesNotMatch(installSh, /\b(codesign|codesign_allocate|xcode-select|xcrun|clang)\b/);
+});
