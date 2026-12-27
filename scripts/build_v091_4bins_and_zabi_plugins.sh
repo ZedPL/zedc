@@ -156,10 +156,27 @@ resolve_cc() {
     printf '%s\n' "$CC_BIN"
     return
   fi
-  if [ "$TARGET" = "riscv64-linux" ]; then
-    command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 || die "riscv64-linux-gnu-gcc not found"
-    printf '%s\n' "riscv64-linux-gnu-gcc"
-    return
+  if [ "$TARGET" != "$HOST_TARGET" ] && [ "$TARGET" != "wasm32-wasi" ]; then
+    case "$TARGET" in
+      aarch64-linux)
+        command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || die "aarch64-linux-gnu-gcc not found for --target aarch64-linux"
+        printf '%s\n' "aarch64-linux-gnu-gcc"
+        return
+        ;;
+      riscv64-linux)
+        command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 || die "riscv64-linux-gnu-gcc not found for --target riscv64-linux"
+        printf '%s\n' "riscv64-linux-gnu-gcc"
+        return
+        ;;
+      x86_64-linux)
+        command -v x86_64-linux-gnu-gcc >/dev/null 2>&1 || die "x86_64-linux-gnu-gcc not found for --target x86_64-linux"
+        printf '%s\n' "x86_64-linux-gnu-gcc"
+        return
+        ;;
+      *)
+        die "no cross C99 compiler configured for --target '${TARGET}' on host '${HOST_TARGET}' (pass --cc)"
+        ;;
+    esac
   fi
   for cand in cc gcc clang; do
     if command -v "$cand" >/dev/null 2>&1; then
@@ -168,6 +185,93 @@ resolve_cc() {
     fi
   done
   die "no C99 compiler found (tried cc, gcc, clang)"
+}
+
+verify_binary_format_and_arch() {
+  local bin_path="$1"
+  local want_fmt="$2"
+  local want_arch="$3"
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 - "$bin_path" "$want_fmt" "$want_arch" <<'PY'
+import struct, sys
+
+path, fmt, arch = sys.argv[1:4]
+with open(path, "rb") as f:
+    raw = f.read(4096)
+
+if fmt == "elf":
+    if len(raw) < 20 or raw[:4] != b"\x7fELF":
+        sys.exit(f"expected ELF binary for {path}, got magic {raw[:4]!r}")
+    if raw[4] != 2 or raw[5] != 1:
+        sys.exit(f"expected 64-bit little-endian ELF for {path}, got class={raw[4]} data={raw[5]}")
+    e_machine = struct.unpack_from("<H", raw, 18)[0]
+    want_map = {"x86_64": 62, "arm64": 183, "riscv64": 243}
+    want = want_map.get(arch)
+    if want is not None and e_machine != want:
+        sys.exit(f"ELF e_machine mismatch for {path}: expected {want} ({arch}), got {e_machine}")
+elif fmt == "pe":
+    if len(raw) < 64 or raw[:2] != b"MZ":
+        sys.exit(f"expected PE/MZ binary for {path}, got magic {raw[:2]!r}")
+    pe_off = struct.unpack_from("<I", raw, 60)[0]
+    if pe_off + 6 > len(raw) or raw[pe_off:pe_off+4] != b"PE\x00\x00":
+        sys.exit(f"missing PE header signature in {path}")
+    machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
+    want_map = {"x86_64": 0x8664, "arm64": 0xAA64}
+    want = want_map.get(arch)
+    if want is not None and machine != want:
+        sys.exit(f"PE Machine mismatch for {path}: expected 0x{want:04x} ({arch}), got 0x{machine:04x}")
+elif fmt == "macho":
+    if len(raw) < 8 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
+        sys.exit(f"expected 64-bit little-endian Mach-O binary for {path}")
+    cputype = struct.unpack_from("<I", raw, 4)[0]
+    want_map = {"x86_64": 0x01000007, "arm64": 0x0100000C}
+    want = want_map.get(arch)
+    if want is not None and cputype != want:
+        sys.exit(f"Mach-O cputype mismatch for {path}: expected 0x{want:08x} ({arch}), got 0x{cputype:08x}")
+elif fmt == "wasm":
+    if len(raw) < 8 or raw[:8] != b"\x00asm\x01\x00\x00\x00":
+        sys.exit(f"expected Wasm v1 module for {path}, got header {raw[:8]!r}")
+else:
+    sys.exit(f"unsupported binary format check: {fmt}")
+PY
+    then
+      rm -f "$bin_path"
+      die "output binary format/architecture mismatch for ${bin_path} (expected format=${want_fmt}, arch=${want_arch})"
+    fi
+  else
+    local hdr
+    hdr="$(od -An -tx1 -N 20 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+    case "$want_fmt" in
+      elf)
+        case "$hdr" in
+          "7f 45 4c 46 02 01 "*) ;;
+          *) rm -f "$bin_path"; die "expected 64-bit LE ELF for ${bin_path}" ;;
+        esac
+        local m_lo m_hi want_lo=""
+        m_lo="$(printf '%s\n' "$hdr" | awk '{print $19}')"
+        m_hi="$(printf '%s\n' "$hdr" | awk '{print $20}')"
+        case "$want_arch" in
+          x86_64)  want_lo="3e" ;;
+          arm64)   want_lo="b7" ;;
+          riscv64) want_lo="f3" ;;
+        esac
+        if [ -n "$want_lo" ] && { [ "$m_lo" != "$want_lo" ] || [ "$m_hi" != "00" ]; }; then
+          rm -f "$bin_path"
+          die "ELF e_machine mismatch for ${bin_path}: expected 0x00${want_lo} (${want_arch}), got 0x${m_hi}${m_lo}"
+        fi
+        ;;
+      wasm)
+        case "$hdr" in
+          "00 61 73 6d 01 00 00 00"*) ;;
+          *) rm -f "$bin_path"; die "expected Wasm v1 module for ${bin_path}" ;;
+        esac
+        ;;
+      *)
+        rm -f "$bin_path"
+        die "python3 required to verify ${want_fmt} header for ${bin_path}"
+        ;;
+    esac
+  fi
 }
 
 sha256_file() {
@@ -431,7 +535,7 @@ apply_macos_hardened_jit_no_xcode() {
 verify_elf_plugin_exports() {
   local so_path="$1"
   if ! command -v nm >/dev/null 2>&1; then
-    return 0
+    die "nm not found on PATH; cannot verify ZABI v1 exports for ${so_path} (install binutils or pass --skip-plugin-verify)"
   fi
   local syms
   syms="$(nm -D --defined-only "$so_path" 2>/dev/null | awk '{print $3}' | sort -u)"
@@ -479,8 +583,9 @@ case "$OUT_DIR" in
 esac
 reject_bin_lib_path "$OUT_DIR"
 
+HOST_TARGET="$(detect_host_target)"
 if [ "$TARGET" = "auto" ]; then
-  TARGET="$(detect_host_target)"
+  TARGET="$HOST_TARGET"
 fi
 
 case "$TARGET" in
@@ -519,7 +624,7 @@ case "$BUILD_MODE" in
     ;;
   bins)
     BIN_ENTRIES=(
-      "zedc|zed/selfhost/bins/zedc_host/zedc_host_rtg_tests.zed|host"
+      "zedc|zed/selfhost/bins/zedc_host/main.zed|host"
       "zedc-cross|zed/selfhost/bins/zedc_cross/main.zed|cross"
       "zedi|zed/selfhost/bins/zedi/main.zed|repl"
       "zedsh|zed/selfhost/bins/zedsh/main.zed|shell"
@@ -550,6 +655,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "    binaries=4 (zedc${EXE_EXT}, zedc-cross${EXE_EXT}, zedi${EXE_EXT}, zedsh${EXE_EXT})"
   echo "    plugins=12 (8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; MCUs need zero OS lib)"
   exit 0
+fi
+
+if [ "$TARGET" != "$HOST_TARGET" ] && [ "$TARGET" != "wasm32-wasi" ]; then
+  die "cross-building native binaries for --target '${TARGET}' from host '${HOST_TARGET}' is not supported (emit-obj emits host objects only; build natively on '${TARGET}' or use zedc-cross)"
 fi
 
 COMPILER_BIN="$(resolve_compiler)"
@@ -591,6 +700,7 @@ for stem in "${CANONICAL_12_STEMS[@]}"; do
   else
     chmod 0755 "$dst_lib"
   fi
+  verify_binary_format_and_arch "$dst_lib" "$DYNLIB_FMT" "$DYNLIB_ARCH"
   if [ "$VERIFY_PLUGINS" -eq 1 ] && [ "$DYNLIB_FMT" = "elf" ]; then
     verify_elf_plugin_exports "$dst_lib"
   fi
@@ -622,7 +732,7 @@ EOF
 fi
 
 EXTRA_OBJS=("$RT_SHIM_OBJ" "$MAIN_SHIM_OBJ")
-if [ "$BUILD_MODE" = "full" ] && [ -f "$MCP_TTY_BRIDGE_C" ]; then
+if [ -f "$MCP_TTY_BRIDGE_C" ]; then
   TTY_OBJ="${WORK_DIR}/mcp_tty_bridge.o"
   "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE_C" -o "$TTY_OBJ"
   EXTRA_OBJS+=("$TTY_OBJ")
@@ -664,6 +774,7 @@ for entry in "${BIN_ENTRIES[@]}"; do
   fi
   [ -f "$bin_out" ] && [ ! -L "$bin_out" ] && [ -s "$bin_out" ] \
     || die "failed to produce standalone regular binary: ${bin_out}"
+  verify_binary_format_and_arch "$bin_out" "$DYNLIB_FMT" "$DYNLIB_ARCH"
   echo "  [built] ${bin_out} ($(wc -c < "$bin_out" | tr -d '[:space:]') bytes)"
 done
 
@@ -682,4 +793,8 @@ for stem in "${CANONICAL_12_STEMS[@]}"; do
   printf '%s  %s\n' "$(sha256_file "${OUT_DIR}/${rel}")" "$rel" >> "$SUMS_FILE"
 done
 
-echo "==> Build complete: 4 standalone binaries + 12 ZABI v1 plugins verified in ${OUT_DIR}"
+if [ "$VERIFY_PLUGINS" -eq 1 ]; then
+  echo "==> Build complete: 4 standalone binaries + 12 ZABI v1 plugins verified in ${OUT_DIR}"
+else
+  echo "==> Build complete: 4 standalone binaries + 12 ZABI v1 plugins built (--skip-plugin-verify) in ${OUT_DIR}"
+fi

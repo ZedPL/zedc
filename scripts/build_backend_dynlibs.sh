@@ -130,17 +130,27 @@ case "$BACKEND_DIR" in
     ;;
 esac
 
-# Resolve format from host OS when --format auto.
+# Resolve format and normalized arch from host OS/CPU.
 HOST_UNAME_S="$(uname -s 2>/dev/null || echo Linux)"
 HOST_UNAME_M="$(uname -m 2>/dev/null || echo x86_64)"
 
+case "$HOST_UNAME_S" in
+  Linux*)                       HOST_FORMAT="elf" ;;
+  Darwin*)                      HOST_FORMAT="macho" ;;
+  MINGW*|MSYS*|CYGWIN*|Windows*) HOST_FORMAT="pe" ;;
+  *)                            HOST_FORMAT="unknown" ;;
+esac
+
+case "$HOST_UNAME_M" in
+  x86_64|amd64|AMD64)   HOST_ARCH="x86_64" ;;
+  aarch64|arm64|ARM64)  HOST_ARCH="arm64" ;;
+  riscv64)              HOST_ARCH="riscv64" ;;
+  *)                    HOST_ARCH="$HOST_UNAME_M" ;;
+esac
+
 if [ "$FORMAT" = "auto" ]; then
-  case "$HOST_UNAME_S" in
-    Linux*)                       FORMAT="elf" ;;
-    Darwin*)                      FORMAT="macho" ;;
-    MINGW*|MSYS*|CYGWIN*|Windows*) FORMAT="pe" ;;
-    *)                            die "unsupported host OS for --format auto: $HOST_UNAME_S" ;;
-  esac
+  [ "$HOST_FORMAT" != "unknown" ] || die "unsupported host OS for --format auto: $HOST_UNAME_S"
+  FORMAT="$HOST_FORMAT"
 fi
 
 case "$FORMAT" in
@@ -152,11 +162,13 @@ case "$FORMAT" in
 esac
 
 if [ "$TARGET_ARCH" = "auto" ]; then
-  case "$HOST_UNAME_M" in
-    x86_64|amd64)   TARGET_ARCH="x86_64" ;;
-    aarch64|arm64)  TARGET_ARCH="arm64" ;;
-    riscv64)        TARGET_ARCH="riscv64" ;;
-    *)              TARGET_ARCH="$HOST_UNAME_M" ;;
+  TARGET_ARCH="$HOST_ARCH"
+else
+  case "$TARGET_ARCH" in
+    x86_64|amd64|AMD64)   TARGET_ARCH="x86_64" ;;
+    aarch64|arm64|ARM64)  TARGET_ARCH="arm64" ;;
+    riscv64)              TARGET_ARCH="riscv64" ;;
+    *)                    die "unsupported --arch '$TARGET_ARCH' (expected: auto|x86_64|arm64|riscv64)" ;;
   esac
 fi
 
@@ -574,6 +586,22 @@ resolve_cc() {
     echo "$CC_OVERRIDE"
     return
   fi
+  if [ "$FORMAT" = "elf" ] && { [ "$HOST_FORMAT" != "elf" ] || [ "$TARGET_ARCH" != "$HOST_ARCH" ]; }; then
+    local cross_cands=""
+    case "$TARGET_ARCH" in
+      arm64)   cross_cands="aarch64-linux-gnu-gcc aarch64-linux-musl-gcc" ;;
+      riscv64) cross_cands="riscv64-linux-gnu-gcc riscv64-linux-musl-gcc" ;;
+      x86_64)  cross_cands="x86_64-linux-gnu-gcc x86_64-linux-musl-gcc" ;;
+    esac
+    local cand
+    for cand in $cross_cands; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        echo "$cand"
+        return
+      fi
+    done
+    die "cross-building ELF ${TARGET_ARCH} plugins on ${HOST_UNAME_S}/${HOST_ARCH} requires a cross C compiler (tried: ${cross_cands}; or pass --cc)"
+  fi
   for cand in clang gcc cc; do
     if command -v "$cand" >/dev/null 2>&1; then
       echo "$cand"
@@ -581,6 +609,97 @@ resolve_cc() {
     fi
   done
   die "no C99 compiler found (tried clang, gcc, cc)"
+}
+
+verify_binary_format_and_arch() {
+  local bin_path="$1"
+  local want_fmt="$2"
+  local want_arch="$3"
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 - "$bin_path" "$want_fmt" "$want_arch" <<'PY'
+import struct, sys
+
+path, fmt, arch = sys.argv[1:4]
+with open(path, "rb") as f:
+    raw = f.read(4096)
+
+if fmt == "elf":
+    if len(raw) < 20 or raw[:4] != b"\x7fELF":
+        sys.exit(f"expected ELF binary for {path}, got magic {raw[:4]!r}")
+    if raw[4] != 2 or raw[5] != 1:
+        sys.exit(f"expected 64-bit little-endian ELF for {path}, got class={raw[4]} data={raw[5]}")
+    e_machine = struct.unpack_from("<H", raw, 18)[0]
+    want_map = {"x86_64": 62, "arm64": 183, "riscv64": 243}
+    want = want_map.get(arch)
+    if want is not None and e_machine != want:
+        sys.exit(f"ELF e_machine mismatch for {path}: expected {want} ({arch}), got {e_machine}")
+elif fmt == "pe":
+    if len(raw) < 64 or raw[:2] != b"MZ":
+        sys.exit(f"expected PE/MZ binary for {path}, got magic {raw[:2]!r}")
+    pe_off = struct.unpack_from("<I", raw, 60)[0]
+    if pe_off + 6 > len(raw) or raw[pe_off:pe_off+4] != b"PE\x00\x00":
+        sys.exit(f"missing PE header signature in {path}")
+    machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
+    want_map = {"x86_64": 0x8664, "arm64": 0xAA64}
+    want = want_map.get(arch)
+    if want is not None and machine != want:
+        sys.exit(f"PE Machine mismatch for {path}: expected 0x{want:04x} ({arch}), got 0x{machine:04x}")
+elif fmt == "macho":
+    if len(raw) < 8 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
+        sys.exit(f"expected 64-bit little-endian Mach-O binary for {path}")
+    cputype = struct.unpack_from("<I", raw, 4)[0]
+    want_map = {"x86_64": 0x01000007, "arm64": 0x0100000C}
+    want = want_map.get(arch)
+    if want is not None and cputype != want:
+        sys.exit(f"Mach-O cputype mismatch for {path}: expected 0x{want:08x} ({arch}), got 0x{cputype:08x}")
+elif fmt == "wasm":
+    if len(raw) < 8 or raw[:8] != b"\x00asm\x01\x00\x00\x00":
+        sys.exit(f"expected Wasm v1 module for {path}, got header {raw[:8]!r}")
+else:
+    sys.exit(f"unsupported binary format check: {fmt}")
+PY
+    then
+      rm -f "$bin_path"
+      die "binary format/architecture verification failed for ${bin_path} (expected format=${want_fmt}, arch=${want_arch})"
+    fi
+  else
+    # POSIX od fallback when python3 is unavailable (never silently skip).
+    local hdr
+    hdr="$(od -An -tx1 -N 20 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+    case "$want_fmt" in
+      elf)
+        case "$hdr" in
+          "7f 45 4c 46 02 01 "*) ;;
+          *) rm -f "$bin_path"; die "expected 64-bit LE ELF for ${bin_path}" ;;
+        esac
+        local m_lo m_hi
+        m_lo="$(printf '%s
+' "$hdr" | awk '{print $19}')"
+        m_hi="$(printf '%s
+' "$hdr" | awk '{print $20}')"
+        local want_lo=""
+        case "$want_arch" in
+          x86_64)  want_lo="3e" ;;
+          arm64)   want_lo="b7" ;;
+          riscv64) want_lo="f3" ;;
+        esac
+        if [ -n "$want_lo" ] && { [ "$m_lo" != "$want_lo" ] || [ "$m_hi" != "00" ]; }; then
+          rm -f "$bin_path"
+          die "ELF e_machine mismatch for ${bin_path}: expected 0x00${want_lo} (${want_arch}), got 0x${m_hi}${m_lo}"
+        fi
+        ;;
+      wasm)
+        case "$hdr" in
+          "00 61 73 6d 01 00 00 00"*) ;;
+          *) rm -f "$bin_path"; die "expected Wasm v1 module for ${bin_path}" ;;
+        esac
+        ;;
+      *)
+        rm -f "$bin_path"
+        die "python3 required to verify ${want_fmt} header for ${bin_path}"
+        ;;
+    esac
+  fi
 }
 
 emit_minimal_wasm_fallback() {
@@ -794,7 +913,7 @@ build_one_plugin() {
       if [ "$HOST_UNAME_S" = "Darwin" ]; then
         local cc_bin
         cc_bin="$(resolve_cc)"
-        "$cc_bin" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding -fno-builtin \
+        "$cc_bin" -arch "$TARGET_ARCH" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding -fno-builtin \
           -Wall -Wextra -Werror "${defines[@]}" \
           -dynamiclib -nostdlib \
           "-Wl,-install_name,@rpath/${stem}.dylib" \
@@ -833,12 +952,16 @@ build_one_plugin() {
         lld-link /nologo /dll /noentry "/machine:${pe_machine}" "/def:${PE_DEF}" \
           "/out:${out_file}" "$obj_file" >/dev/null
         rm -f "${out_file%.dll}.lib" "${out_file%.dll}.exp"
-      elif command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+      elif [ "$TARGET_ARCH" = "x86_64" ] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
         x86_64-w64-mingw32-gcc -std=c99 -O2 -g0 -fvisibility=hidden -ffreestanding -fno-builtin \
           -Wall -Wextra -Werror "${defines[@]}" \
           -shared -nostdlib "$PLUGIN_TMPL" "$PE_DEF" -o "$out_file"
+      elif [ "$TARGET_ARCH" = "arm64" ] && command -v aarch64-w64-mingw32-gcc >/dev/null 2>&1; then
+        aarch64-w64-mingw32-gcc -std=c99 -O2 -g0 -fvisibility=hidden -ffreestanding -fno-builtin \
+          -Wall -Wextra -Werror "${defines[@]}" \
+          -shared -nostdlib "$PLUGIN_TMPL" "$PE_DEF" -o "$out_file"
       else
-        die "--format pe requires clang+lld-link or x86_64-w64-mingw32-gcc"
+        die "--format pe --arch ${TARGET_ARCH} requires clang+lld-link or matching mingw-w64 cross-compiler"
       fi
       chmod 0755 "$out_file"
       ;;
@@ -861,6 +984,7 @@ build_one_plugin() {
   esac
 
   [ -s "$out_file" ] || die "failed to produce non-empty plugin binary: $out_file"
+  verify_binary_format_and_arch "$out_file" "$FORMAT" "$TARGET_ARCH"
   log "  built ${stem}${EXT} (${FORMAT}) -> ${out_file}"
 }
 
