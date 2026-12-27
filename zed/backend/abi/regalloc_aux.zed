@@ -1,0 +1,296 @@
+//! Verification, hint, clobber, and weight helpers for `zed/backend/abi/regalloc.zed`
+//! (`zed/backend/abi/regalloc_aux.zed`).
+//!
+//! Pure module (`PortCaps = []`). Keeps `regalloc.zed` cleanly under the 500-LOC hygiene budget.
+
+PortCaps = [];
+
+import abi.consts.{ABI_GEOM, NO_REG, RA_PACK, RA_WEIGHT};
+import reg_model.{
+    ArchRegModel,
+    OP_CLASS,
+    arch_fixed_clobber_mask,
+    arch_fixed_dst_reg,
+    arch_gpr_is_allocatable,
+    arch_vec_is_allocatable,
+};
+import regalloc_heap.{
+    SpillLayout,
+    range_clobber_mask,
+    range_hits_sorted,
+    spill_layout_valid,
+    spill_slot_offset,
+    spill_slot_valid,
+};
+import regalloc_slot.{ra_callee_mask_ok, ra_collect_merged_clobbers, ra_home_id, ra_use_live_ok};
+import util.{fill_i, gi, mask_has, mask_set, si};
+
+/// Validates that no fixed-register constraint targets a reserved or non-allocatable register.
+ra_check_fixed_valid_raw(model: ArchRegModel, n: int, fixed_reg: [int], is_vec: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < n && ok;
+    fr = gi(fixed_reg, i, NO_REG);
+    if fr >= 0 {
+        iv = gi(is_vec, i, 0) != 0;
+        allowed = if iv then arch_vec_is_allocatable(model, fr) else arch_gpr_is_allocatable(model, fr);
+        if !allowed {
+            ok' = false;
+        };
+    };
+}.ok;
+
+/// Computes loop-depth-weighted spill priority (`0` for constants/remat, `2^(2*depth)` otherwise).
+ra_interval_spill_weight(op_class: [int], loop_depth: [int], is_remat: [int], vid: int) -> int {
+    if gi(is_remat, vid, 0) != 0 || gi(op_class, vid, 0) == OP_CLASS[#const] { 0 } else {
+        raw_d = gi(loop_depth, vid, 0);
+        max_d = RA_WEIGHT[#maxLoopDepth];
+        d = if raw_d < 0 then 0 else if raw_d > max_d then max_d else raw_d;
+        shl(1, d * RA_WEIGHT[#loopWeightShift])
+    }
+}
+
+/// Returns effective call-clobber register bitmask for [vid] (including AArch64 16B vector clobbers).
+ra_call_clobber_mask_raw(model: ArchRegModel, val_bytes: [int], is_vec: bool, vid: int) -> int = if !is_vec {
+    model.call_clobber_gpr_mask
+} else {
+    w = gi(val_bytes, vid, 0);
+    if (if w > 0 then w else model.vec_spill_bytes) > ABI_GEOM[#wordBytes] {
+        model.call_clobber_vec16_mask
+    } else { model.call_clobber_vec_mask }
+};
+
+/// Validates preferred register hint [h] against [model]'s allocatable bank, returning `NO_REG` if invalid.
+ra_sanitize_hint(model: ArchRegModel, scan_vec: bool, h: int) -> int = if h < 0 { NO_REG } else if scan_vec {
+    if arch_vec_is_allocatable(model, h) then h else NO_REG
+} else if arch_gpr_is_allocatable(model, h) { h } else { NO_REG };
+
+/// Computes finalized concrete spill-slot byte offsets for all `n` virtual registers.
+ra_finalize_spill_offsets(layout: SpillLayout, n: int, vs: [int], is_vec: [int]) -> [int] = loop i {
+    initial .out = fill_i(n, NO_REG);
+    while i < n;
+    sl = gi(vs, i, NO_REG);
+    if sl >= 0 {
+        out' = si(out, i, spill_slot_offset(layout, sl, gi(is_vec, i, 0) != 0));
+    };
+}.out;
+
+/// Flat snapshot of program and register-allocation outputs consumed by [ra_verify_core_raw].
+struct RaVerifyView {
+    model: ArchRegModel,
+    n: int,
+    start_pos: [int],
+    end_pos: [int],
+    is_vec: [int],
+    fixed_reg: [int],
+    op_class: [int],
+    src0_vreg: [int],
+    src1_vreg: [int],
+    call_positions: [int],
+    clobber_pos: [int],
+    clobber_mask: [int],
+    out_arg_bytes: int,
+    val_bytes: [int],
+    vreg_phys: [int],
+    vreg_spill: [int],
+    vreg_spill_off: [int],
+    sorted_order: [int],
+    used_callee_gprs: [int],
+    used_callee_vecs: [int],
+    spill_layout: SpillLayout,
+    remat_vregs: [int],
+    is_remat: [int],
+}
+
+/// Validates physical-register or spill-slot home soundness for interval [vid].
+local ra_home_ok_view(
+    v: RaVerifyView,
+    cpos: [int],
+    cmask: [int],
+    cal_g: int,
+    cal_v: int,
+    vid: int,
+    s_pos: int,
+    e_pos: int,
+    is_v: bool,
+    r: int,
+    sl: int,
+) -> bool {
+    fx = gi(v.fixed_reg, vid, NO_REG);
+    crosses = range_hits_sorted(v.call_positions, s_pos, e_pos);
+    if r >= 0 {
+        alloc_ok = if is_v then arch_vec_is_allocatable(v.model, r) else arch_gpr_is_allocatable(v.model, r);
+        cm = if is_v then v.model.abi.callee_saved_vec_mask else v.model.abi.callee_saved_gpr_mask;
+        saved_ok = !mask_has(cm, r) || mask_has(if is_v then cal_v else cal_g, r);
+        call_ok = !crosses
+            || !mask_has(ra_call_clobber_mask_raw(v.model, v.val_bytes, is_v, vid), r)
+                && mask_has(if is_v then cal_v else cal_g, r);
+        clob_ok = is_v || !mask_has(range_clobber_mask(cpos, cmask, s_pos, e_pos), r);
+        alloc_ok && saved_ok && call_ok && clob_ok && (fx < 0 || r == fx)
+    } else {
+        fx < 0 && spill_slot_valid(v.model, v.spill_layout, sl, gi(v.vreg_spill_off, vid, NO_REG), is_v)
+    }
+}
+
+/// Validates source-operand liveness and home-location interference for one interval in [ra_verify_core_raw].
+local ra_verify_interval(
+    v: RaVerifyView,
+    cpos: [int],
+    cmask: [int],
+    cal_g: int,
+    cal_v: int,
+    chk_rm: bool,
+    seen: [int],
+    loc_e: Map(int, int),
+    loc_v: Map(int, int),
+    vid: int,
+    s_pos: int,
+) -> (bool, Map(int, int), Map(int, int)) {
+    (e_pos, is_v) = (gi(v.end_pos, vid, s_pos), gi(v.is_vec, vid, 0) != 0);
+    (r, sl, rm) = (
+        gi(v.vreg_phys, vid, NO_REG),
+        gi(v.vreg_spill, vid, NO_REG),
+        chk_rm && gi(v.remat_vregs, vid, 0) != 0,
+    );
+    u0 = gi(v.src0_vreg, vid, NO_REG);
+    u1 = gi(v.src1_vreg, vid, NO_REG);
+    uses_ok = ra_use_live_ok(
+        v.n,
+        v.is_vec,
+        v.end_pos,
+        v.vreg_phys,
+        v.vreg_spill,
+        v.remat_vregs,
+        seen,
+        loc_v,
+        u0,
+        s_pos,
+    )
+        && ra_use_live_ok(
+            v.n,
+            v.is_vec,
+            v.end_pos,
+            v.vreg_phys,
+            v.vreg_spill,
+            v.remat_vregs,
+            seen,
+            loc_v,
+            u1,
+            s_pos,
+        );
+    if !uses_ok || r >= 0 && sl >= 0 { (false, loc_e, loc_v) } else if rm {
+        rm_ok = r < 0 && sl < 0 && gi(v.fixed_reg, vid, NO_REG) < 0 && gi(v.is_remat, vid, 0) != 0;
+        (rm_ok, loc_e, loc_v)
+    } else {
+        loc = ra_home_id(is_v, r, sl);
+        prev_e = loc_e.get(loc) else #notFound -> @sentinel NO_REG;
+        prev_v = loc_v.get(loc) else #notFound -> @sentinel NO_REG;
+        reuse_s0 = prev_v >= 0 && prev_v == u0 && prev_e == s_pos;
+        hok = ra_home_ok_view(v, cpos, cmask, cal_g, cal_v, vid, s_pos, e_pos, is_v, r, sl);
+        if !hok || loc < 0 || prev_e >= s_pos && !reuse_s0 { (false, loc_e, loc_v) } else {
+            (true, loc_e.set(loc, e_pos), loc_v.set(loc, vid))
+        }
+    }
+}
+
+/// Shared `O(N log N)` core verifier checking order, ABI/clobber/call soundness, spills, and interference.
+ra_verify_core_raw(v: RaVerifyView) -> bool {
+    n = v.n;
+    chk_rm = v.remat_vregs.len > 0;
+    (cg_ok, cal_g) = ra_callee_mask_ok(v.used_callee_gprs, v.model.abi.callee_saved_gpr_mask);
+    (cv_ok, cal_v) = ra_callee_mask_ok(v.used_callee_vecs, v.model.abi.callee_saved_vec_mask);
+    (cpos, cmask) = ra_collect_merged_clobbers(
+        OP_CLASS[#idiv],
+        arch_fixed_clobber_mask(v.model, OP_CLASS[#idiv]),
+        v.is_vec,
+        v.op_class,
+        v.start_pos,
+        v.clobber_pos,
+        v.clobber_mask,
+        v.sorted_order,
+    );
+    hdr_ok = cg_ok
+        && cv_ok
+        && v.vreg_phys.len == n
+        && v.vreg_spill.len == n
+        && v.vreg_spill_off.len == n
+        && v.sorted_order.len == n
+        && (!chk_rm || v.remat_vregs.len == n)
+        && spill_layout_valid(v.model, v.spill_layout, v.out_arg_bytes);
+    loop idx {
+        initial seen = fill_i(shr(n + 31, 5), 0);
+        initial prev_key = NO_REG;
+        initial loc_e: Map(int, int) = Map();
+        initial loc_v: Map(int, int) = Map();
+        initial .ok = hdr_ok;
+        while idx < n && ok;
+        vid = gi(v.sorted_order, idx, NO_REG);
+        s_pos = gi(v.start_pos, vid, 0);
+        key = s_pos * RA_PACK[#vidMult] + vid;
+        (sw, sb) = (shr(vid, 5), bitAnd(vid, 31));
+        seen_w = gi(seen, sw, 0);
+        if vid < 0 || vid >= n || mask_has(seen_w, sb) || key <= prev_key {
+            ok' = false;
+        } else {
+            (step_ok, le2, lv2) = ra_verify_interval(
+                v,
+                cpos,
+                cmask,
+                cal_g,
+                cal_v,
+                chk_rm,
+                seen,
+                loc_e,
+                loc_v,
+                vid,
+                s_pos,
+            );
+            seen' = si(seen, sw, mask_set(seen_w, sb));
+            prev_key' = key;
+            loc_e' = le2;
+            loc_v' = lv2;
+            ok' = step_ok;
+        };
+    }.ok
+}
+
+/// Computes fixed/clobber/call avoidance and preferred register hint for [vid] during linear scan.
+ra_compute_interval_query(
+    model: ArchRegModel,
+    scan_vec: bool,
+    s_pos: int,
+    e_pos: int,
+    opc: int,
+    efix: int,
+    val_bytes: [int],
+    call_positions: [int],
+    cpos: [int],
+    cmask: [int],
+    eff_pref: [int],
+    partner_src: [int],
+    end_pos: [int],
+    src0_vreg: [int],
+    vp: [int],
+    vid: int,
+) -> (int, int, int, bool, int, int, int, int, int) {
+    crosses = range_hits_sorted(call_positions, s_pos, e_pos);
+    clob = if scan_vec { 0 } else { range_clobber_mask(cpos, cmask, s_pos, e_pos) };
+    impl_req = if scan_vec || crosses then NO_REG else arch_fixed_dst_reg(model, opc);
+    req = if efix >= 0 { efix } else if impl_req >= 0 && !mask_has(clob, impl_req) { impl_req } else {
+        NO_REG
+    };
+    call_m = ra_call_clobber_mask_raw(model, val_bytes, scan_vec, vid);
+    op_c = if scan_vec || req >= 0 then 0 else arch_fixed_clobber_mask(model, opc);
+    avoid = if crosses then bitOr(clob, call_m) else bitOr(clob, op_c);
+    ps = gi(partner_src, vid, NO_REG);
+    ps_r = if ps >= 0 && gi(end_pos, ps, s_pos) < s_pos then gi(vp, ps, NO_REG) else NO_REG;
+    s0 = gi(src0_vreg, vid, NO_REG);
+    s0_r = if s0 >= 0 then gi(vp, s0, NO_REG) else NO_REG;
+    s0_e = if s0 >= 0 then gi(end_pos, s0, NO_REG) else NO_REG;
+    h_copy = ra_sanitize_hint(model, scan_vec, ps_r);
+    h_abi = ra_sanitize_hint(model, scan_vec, gi(eff_pref, vid, NO_REG));
+    h_2a = if model.is_two_address && s0 >= 0 && s0_e <= s_pos {
+        ra_sanitize_hint(model, scan_vec, s0_r)
+    } else { NO_REG };
+    hint = if h_copy >= 0 then h_copy else if h_abi >= 0 then h_abi else h_2a;
+    (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, if s0 >= 0 && s0_e > s_pos then 1 else 0)
+}

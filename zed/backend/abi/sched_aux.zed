@@ -1,0 +1,408 @@
+//! Ready-queue, flag-owner, macro-fusion, and `ldp`/`stp` pairing helpers for `zed/backend/abi/sched.zed`
+//! (`zed/backend/abi/sched_aux.zed`).
+//!
+//! Pure module (`PortCaps = []`). Keeps `sched.zed` cleanly under the 500-LOC hygiene budget.
+
+PortCaps = [];
+
+import abi.consts.{ABI_GEOM, NO_REG};
+import regalloc_heap.{iheap_build, iheap_push};
+import sched_model.{
+    ArchSchedModel,
+    DagMeta,
+    SOP,
+    SchedBlock,
+    cp_key,
+    kill_delta,
+    kill_key,
+    mem_reg_class,
+    pack_mem_key,
+    peek_valid_iheap,
+    pop_valid_iheap,
+};
+import util.{fill_i, gi, si};
+
+/// Immutable scheduling context pairing `ArchSchedModel`, `SchedBlock`, `DagMeta`, and closing-branch info.
+struct SchedCtx { model: ArchSchedModel, blk: SchedBlock, meta: DagMeta, cb: int, cmp_cb: int }
+
+/// Decrements remaining use count for operand [p], updating live GPR/Vec pressure and `kill_heap` priority.
+local release_one_use(
+    blk: SchedBlock,
+    meta: DagMeta,
+    ru: [int],
+    scheduled: [int],
+    in_deg: [int],
+    kl_d: [int],
+    kl_l: int,
+    lg: int,
+    lv: int,
+    p: int,
+) -> ([int], [int], int, int, int) {
+    if p < 0 { (ru, kl_d, kl_l, lg, lv) } else {
+        rem = gi(ru, p, 0) - 1;
+        ru1 = si(ru, p, rem);
+        cls = gi(blk.is_vec, p, NO_REG);
+        nlg = if rem == 0 && cls == 0 then lg - 1 else lg;
+        nlv = if rem == 0 && cls == 1 then lv - 1 else lv;
+        if rem == 1 {
+            s_st = gi(meta.succ_start, p, 0);
+            s_ln = gi(meta.succ_len, p, 0);
+            up = loop j {
+                initial .kd = kl_d;
+                initial .kl = kl_l;
+                while j < s_ln;
+                w = gi(meta.succ_to, s_st + j, NO_REG);
+                if w >= 0 && gi(scheduled, w, 1) == 0 && gi(in_deg, w, 1) == 0 {
+                    kd_v = kill_delta(blk, ru1, w);
+                    if kd_v <= 0 {
+                        (nkd, nkl) = iheap_push(kd, kl, kill_key(meta, kd_v, w));
+                        kd' = nkd;
+                        kl' = nkl;
+                    };
+                };
+            };
+            (ru1, up.kd, up.kl, nlg, nlv)
+        } else { (ru1, kl_d, kl_l, nlg, nlv) }
+    }
+}
+
+/// Returns `true` iff every successor of `cmpTest` node [c] has at most one remaining predecessor (`c`).
+cmp_succs_sole_wait(meta: DagMeta, idg: [int], c: int) -> bool {
+    st = gi(meta.succ_start, c, 0);
+    ln = gi(meta.succ_len, c, 0);
+    loop j {
+        initial .ok = true;
+        while j < ln && ok;
+        if gi(idg, gi(meta.succ_to, st + j, NO_REG), 0) > 1 {
+            ok' = false;
+        };
+    }.ok
+}
+
+/// Returns the first ready unscheduled non-`cb` successor of active flag-owner [owner], or `NO_REG`.
+find_ready_flag_user(ctx: SchedCtx, sched: [int], idg: [int], owner: int) -> int {
+    if owner < 0 { NO_REG } else {
+        st = gi(ctx.meta.succ_start, owner, 0);
+        ln = gi(ctx.meta.succ_len, owner, 0);
+        loop j {
+            initial .hit = NO_REG;
+            while j < ln && hit < 0;
+            v = gi(ctx.meta.succ_to, st + j, NO_REG);
+            if v >= 0 && v != ctx.cb && gi(sched, v, 1) == 0 && gi(idg, v, 1) == 0 {
+                hit' = v;
+            };
+        }.hit
+    }
+}
+
+/// Unlocks a deferred `cmpTest` predecessor [p] once all of its successors wait solely on [p].
+local maybe_unlock_cmp(
+    ctx: SchedCtx,
+    idg: [int],
+    ru: [int],
+    def_c: [int],
+    cd: [int],
+    cl: int,
+    kd: [int],
+    kl: int,
+    p: int,
+) -> ([int], [int], int, [int], int) = if p >= 0
+    && gi(def_c, p, 0) != 0
+    && cmp_succs_sole_wait(ctx.meta, idg, p) {
+    (ncd, ncl) = iheap_push(cd, cl, cp_key(ctx.meta, p));
+    kd_v = kill_delta(ctx.blk, ru, p);
+    (nkd, nkl) = if kd_v <= 0 then iheap_push(kd, kl, kill_key(ctx.meta, kd_v, p)) else (kd, kl);
+    (si(def_c, p, 0), ncd, ncl, nkd, nkl)
+} else { (def_c, cd, cl, kd, kl) };
+
+/// Enqueues a newly ready successor [v] into ready heaps, `ldp`/`stp` map, and fusion/guard tracking.
+local enqueue_ready_succ(
+    ctx: SchedCtx,
+    u_op: int,
+    u_ep: int,
+    v: int,
+    idg: [int],
+    ru: [int],
+    dc: [int],
+    cd: [int],
+    cl: int,
+    kd: [int],
+    kl: int,
+    m: Map(int, int),
+    fn_in: int,
+    fu: int,
+    gu: int,
+) -> ([int], [int], int, [int], int, Map(int, int), int, int, int) {
+    blk = ctx.blk;
+    meta = ctx.meta;
+    model = ctx.model;
+    v_op = gi(blk.ops, v, 0);
+    if v_op == SOP[#cmpTest] && gi(meta.succ_len, v, 0) > 0 && !cmp_succs_sole_wait(meta, idg, v) {
+        (si(dc, v, 1), cd, cl, kd, kl, m, fn_in, fu, gu)
+    } else {
+        (cd1, cl1) = iheap_push(cd, cl, cp_key(meta, v));
+        kd_v = kill_delta(blk, ru, v);
+        (kd1, kl1) = if kd_v <= 0 then iheap_push(kd, kl, kill_key(meta, kd_v, v)) else (kd, kl);
+        v_base = gi(blk.base_reg, v, NO_REG);
+        m1 = if model.pair_ldp_stp && (v_op == SOP[#load] || v_op == SOP[#store]) && v_base >= 0 {
+            m.set(
+                pack_mem_key(
+                    v_op,
+                    mem_reg_class(blk, v),
+                    gi(meta.epoch, v, 0),
+                    v_base,
+                    gi(blk.mem_off, v, 0),
+                ),
+                v,
+            )
+        } else { m };
+        same_ep = gi(meta.epoch, v, NO_REG) == u_ep;
+        if same_ep && fn_in < 0 && v_op == SOP[#spectreGuard] {
+            (dc, cd1, cl1, kd1, kl1, m1, v, fu, gu + 1)
+        } else if same_ep
+            && fn_in < 0
+            && model.fuse_cmp_branch
+            && u_op == SOP[#cmpTest]
+            && v_op == SOP[#branch] { (dc, cd1, cl1, kd1, kl1, m1, v, fu + 1, gu) } else {
+            (dc, cd1, cl1, kd1, kl1, m1, fn_in, fu, gu)
+        }
+    }
+}
+
+/// Unlocks any deferred `cmpTest` predecessors (`dep0`, `dep1`, `ord_dep`) of node [v].
+local unlock_node_cmps(
+    ctx: SchedCtx,
+    v: int,
+    idg: [int],
+    ru: [int],
+    dc: [int],
+    cd: [int],
+    cl: int,
+    kd: [int],
+    kl: int,
+) -> ([int], [int], int, [int], int) {
+    (dc1, cd1, cl1, kd1, kl1) = maybe_unlock_cmp(
+        ctx,
+        idg,
+        ru,
+        dc,
+        cd,
+        cl,
+        kd,
+        kl,
+        gi(ctx.blk.dep0, v, NO_REG),
+    );
+    (dc2, cd2, cl2, kd2, kl2) = maybe_unlock_cmp(
+        ctx,
+        idg,
+        ru,
+        dc1,
+        cd1,
+        cl1,
+        kd1,
+        kl1,
+        gi(ctx.blk.dep1, v, NO_REG),
+    );
+    maybe_unlock_cmp(ctx, idg, ru, dc2, cd2, cl2, kd2, kl2, gi(ctx.blk.ord_dep, v, NO_REG))
+}
+
+/// Decrements in-degrees of all CSR successors of [u] and pushes newly ready nodes into both heaps.
+release_succs(
+    ctx: SchedCtx,
+    u: int,
+    in_deg: [int],
+    ru: [int],
+    def_c: [int],
+    cp_d: [int],
+    cp_l: int,
+    kl_d: [int],
+    kl_l: int,
+    mr: Map(int, int),
+    fused: int,
+    guards: int,
+) -> ([int], [int], [int], int, [int], int, Map(int, int), int, int, int) {
+    meta = ctx.meta;
+    u_op = gi(ctx.blk.ops, u, 0);
+    u_ep = gi(meta.epoch, u, 0);
+    s_start = gi(meta.succ_start, u, 0);
+    s_len = gi(meta.succ_len, u, 0);
+    res = loop j {
+        initial .idg = in_deg;
+        initial .dc = def_c;
+        initial .cd = cp_d;
+        initial .cl = cp_l;
+        initial .kd = kl_d;
+        initial .kl = kl_l;
+        initial .m = mr;
+        initial .fn = NO_REG;
+        initial .fu = fused;
+        initial .gu = guards;
+        while j < s_len;
+        v = gi(meta.succ_to, s_start + j, NO_REG);
+        nd = gi(idg, v, 1) - 1;
+        idg' = si(idg, v, nd);
+        if nd == 1 {
+            (dc', cd', cl', kd', kl') = unlock_node_cmps(ctx, v, idg', ru, dc, cd, cl, kd, kl);
+        } else if nd == 0 && v != ctx.cb && v != ctx.cmp_cb {
+            (dc', cd', cl', kd', kl', m', fn', fu', gu') = enqueue_ready_succ(
+                ctx,
+                u_op,
+                u_ep,
+                v,
+                idg',
+                ru,
+                dc,
+                cd,
+                cl,
+                kd,
+                kl,
+                m,
+                fn,
+                fu,
+                gu,
+            );
+        };
+    };
+    (res.idg, res.dc, res.cd, res.cl, res.kd, res.kl, res.m, res.fn, res.fu, res.gu)
+}
+
+/// Builds initial `cp_heap`, `kill_heap`, deferred-cmp mask, and `ldp`/`stp` map for zero-in-degree roots.
+build_init_ready(ctx: SchedCtx, in_deg: [int], rem_uses: [int]) -> ([int], [int], [int], Map(int, int)) {
+    blk = ctx.blk;
+    meta = ctx.meta;
+    model = ctx.model;
+    r0 = loop u {
+        initial .cp: [int] = [];
+        initial .kl: [int] = [];
+        initial .dc = fill_i(blk.num_nodes, 0);
+        initial .mr: Map(int, int) = Map();
+        while u < blk.num_nodes;
+        if gi(in_deg, u, 1) == 0 && u != ctx.cb && u != ctx.cmp_cb {
+            op = gi(blk.ops, u, 0);
+            if op == SOP[#cmpTest] && gi(meta.succ_len, u, 0) > 0 && !cmp_succs_sole_wait(meta, in_deg, u) {
+                dc' = si(dc, u, 1);
+            } else {
+                cp*.push(cp_key(meta, u));
+                kd_v = kill_delta(blk, rem_uses, u);
+                if kd_v <= 0 {
+                    kl*.push(kill_key(meta, kd_v, u));
+                };
+                base = gi(blk.base_reg, u, NO_REG);
+                if model.pair_ldp_stp && (op == SOP[#load] || op == SOP[#store]) && base >= 0 {
+                    mr*.set(
+                        pack_mem_key(
+                            op,
+                            mem_reg_class(blk, u),
+                            gi(meta.epoch, u, 0),
+                            base,
+                            gi(blk.mem_off, u, 0),
+                        ),
+                        u,
+                    );
+                };
+            };
+        };
+    };
+    (iheap_build(r0.cp), iheap_build(r0.kl), r0.dc, r0.mr)
+}
+
+/// Looks up an adjacent `+/- 8 B` ready memory partner of the same class for AArch64 `ldp`/`stp` pairing.
+find_ldp_stp_partner(
+    model: ArchSchedModel,
+    blk: SchedBlock,
+    meta: DagMeta,
+    mr: Map(int, int),
+    scheduled: [int],
+    u: int,
+) -> int {
+    u_op = gi(blk.ops, u, 0);
+    base = gi(blk.base_reg, u, NO_REG);
+    if !model.pair_ldp_stp || u_op != SOP[#load] && u_op != SOP[#store] || base < 0 { NO_REG } else {
+        cls = mem_reg_class(blk, u);
+        u_ep = gi(meta.epoch, u, 0);
+        off = gi(blk.mem_off, u, 0);
+        p_hi = mr.get(pack_mem_key(u_op, cls, u_ep, base, off + ABI_GEOM[#wordBytes]))
+            else #notFound -> @sentinel NO_REG;
+        p_lo = mr.get(pack_mem_key(u_op, cls, u_ep, base, off - ABI_GEOM[#wordBytes]))
+            else #notFound -> @sentinel NO_REG;
+        if p_hi >= 0 && gi(scheduled, p_hi, 1) == 0 then p_hi else if p_lo >= 0
+            && gi(scheduled, p_lo, 1) == 0 then p_lo else NO_REG
+    }
+}
+
+/// Selects the next ready node, honoring barrier epochs during throttling so barriers never jump older nodes.
+pick_next_node(
+    meta: DagMeta,
+    cp_d: [int],
+    cp_l: int,
+    kl_d: [int],
+    kl_l: int,
+    sched: [int],
+    fnext: int,
+    throttled: bool,
+    thr: int,
+) -> ([int], int, [int], int, int, int) = if fnext >= 0 && gi(sched, fnext, 1) == 0 {
+    (cp_d, cp_l, kl_d, kl_l, fnext, thr)
+} else if throttled && kl_l > 0 {
+    (cd1, cl1, uc_pk) = peek_valid_iheap(cp_d, cp_l, sched);
+    (kd1, kl1, uk_pk) = peek_valid_iheap(kl_d, kl_l, sched);
+    if uk_pk >= 0 && (uc_pk < 0 || gi(meta.epoch, uk_pk, 0) <= gi(meta.epoch, uc_pk, 0)) {
+        (nkd, nkl, uk) = pop_valid_iheap(kd1, kl1, sched);
+        (cd1, cl1, nkd, nkl, uk, thr + 1)
+    } else {
+        (ncd, ncl, uc) = pop_valid_iheap(cd1, cl1, sched);
+        (ncd, ncl, kd1, kl1, uc, thr)
+    }
+} else {
+    (ncd, ncl, uc) = pop_valid_iheap(cp_d, cp_l, sched);
+    (ncd, ncl, kl_d, kl_l, uc, thr)
+};
+
+/// Releases both source operands (`dep0`, `dep1`) of scheduled node [u] without double-counting
+/// `dep0 == dep1`.
+release_both_uses(
+    ctx: SchedCtx,
+    ru: [int],
+    sched: [int],
+    idg: [int],
+    kl_d: [int],
+    kl_l: int,
+    lg: int,
+    lv: int,
+    u: int,
+) -> ([int], [int], int, int, int, int, int) {
+    cls = gi(ctx.blk.is_vec, u, NO_REG);
+    uu = gi(ru, u, 0);
+    lg0 = lg + (if cls == 0 && uu > 0 then 1 else 0);
+    lv0 = lv + (if cls == 1 && uu > 0 then 1 else 0);
+    d0 = gi(ctx.blk.dep0, u, NO_REG);
+    d1 = gi(ctx.blk.dep1, u, NO_REG);
+    (ru1, kl2, kll2, lg1, lv1) = release_one_use(ctx.blk, ctx.meta, ru, sched, idg, kl_d, kl_l, lg0, lv0, d0);
+    (ru2, kl3, kll3, lg2, lv2) = release_one_use(
+        ctx.blk,
+        ctx.meta,
+        ru1,
+        sched,
+        idg,
+        kl2,
+        kll2,
+        lg1,
+        lv1,
+        if d1 == d0 then NO_REG else d1,
+    );
+    (ru2, kl3, kll3, lg2, lv2, lg0, lv0)
+}
+
+/// Picks the earliest-epoch deferred `cmpTest` node as a deadlock-free fallback when heaps are empty.
+pick_deferred_cmp(ctx: SchedCtx, def_c: [int], sched: [int]) -> int = loop c {
+    initial .best = NO_REG;
+    initial best_ep = 0;
+    while c < ctx.blk.num_nodes;
+    if gi(def_c, c, 0) != 0 && gi(sched, c, 1) == 0 {
+        ep = gi(ctx.meta.epoch, c, 0);
+        if best < 0 || ep < best_ep {
+            best' = c;
+            best_ep' = ep;
+        };
+    };
+}.best;

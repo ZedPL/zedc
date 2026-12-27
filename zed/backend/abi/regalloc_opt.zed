@@ -15,6 +15,7 @@ import regalloc.{
     RaResult,
     RaScanCfg,
     ra_check_fixed_valid,
+    ra_evicted_fixed_dec,
     ra_finalize_result,
     ra_make_scan_cfg,
     ra_query_interval,
@@ -23,9 +24,9 @@ import regalloc.{
     verify_ra_core,
 };
 import regalloc_coalesce.{RaMoveHints, count_emitted_moves, propagate_hints_bidir};
-import regalloc_heap.{iheap_push, ra_expire_active};
-import regalloc_slot.{ra_pick_weighted_slot};
-import regalloc_split.{RaSpillPolicy, split_at_call_boundaries, vreg_spill_cost};
+import regalloc_heap.{SpillLayout, iheap_push, ra_expire_active, spill_slot_offset, spill_slot_valid};
+import regalloc_slot.{ra_select_slot};
+import regalloc_split.{CallSplitTransfer, RaSpillPolicy, split_at_call_boundaries_planned, vreg_spill_cost};
 import util.{fill_i, gi, si};
 
 /// Optimized register-allocation output with rematerialization, call-splitting, and coalescing metrics.
@@ -40,37 +41,31 @@ struct RaOptResult {
     total_moves: int,
     coalesced_moves: int,
     emitted_moves: int,
+    split_transfers: [CallSplitTransfer] = [],
 }
 
 /// Per-bank allocation summary augmented with rematerialization count and weighted spill cost.
 local struct OptBankMeta { meta: RaBankMeta, rm_cnt: int, wcost: int }
 
-/// Selects a free, coalesced-hint, or minimum-weight eviction slot for one interval in [cfg].
-local pick_opt_slot(
-    cfg: RaScanCfg,
+/// Mutable linear-scan state for [scan_opt_bank].
+local struct OptScanSt {
+    vp: [int],
+    vs: [int],
+    vr: [int],
+    hd: [int],
+    hl: int,
     av: [int],
     ae: [int],
     acost: [int],
-    e_pos: int,
-    cur_c: int,
-    req: int,
-    hint: int,
-    crosses: bool,
-    avoid: int,
-) -> int = ra_pick_weighted_slot(
-    av,
-    ae,
-    acost,
-    cfg.p2s,
-    cfg.pool,
-    cfg.caller_cnt,
-    e_pos,
-    cur_c,
-    req,
-    hint,
-    crosses,
-    avoid,
-);
+    su: [int],
+    ac: int,
+    ml: int,
+    sp: int,
+    rm_cnt: int,
+    wcost: int,
+    two_a: int,
+    fix_ok: int,
+}
 
 /// Records a spilled interval either as rematerializable (`vr[vid] = 1`) or assigned to a new spill slot.
 local spill_or_remat(vs: [int], vr: [int], vid: int, cost: int, sp: int, rm_cnt: int, wcost: int) -> (
@@ -100,6 +95,144 @@ local push_opt_active(
     (hd2, hl2, si(av, slot, vid), si(ae, slot, e_pos), si(acost, slot, cur_c), si(su, slot, 1))
 }
 
+/// Commits allocated [slot] for [vid] in weighted+remat linear scan, spilling or remating any victim.
+local commit_opt_slot(
+    cfg: RaScanCfg,
+    policy: RaSpillPolicy,
+    st: OptScanSt,
+    vid: int,
+    opc: int,
+    req: int,
+    e_pos: int,
+    slot_c: int,
+    s0_r: int,
+    s0_live: int,
+    hd1: [int],
+    hl1: int,
+    av1: [int],
+    ae1: [int],
+    ac1: int,
+    slot: int,
+) -> OptScanSt {
+    phys = gi(cfg.pool, slot, NO_REG);
+    old_v = gi(av1, slot, NO_REG);
+    (hd2, hl2, av2, ae2, ac2, su2) = push_opt_active(
+        hd1,
+        hl1,
+        av1,
+        ae1,
+        st.acost,
+        st.su,
+        slot,
+        vid,
+        e_pos,
+        slot_c,
+    );
+    (t2, fx) = ra_slot_metrics(cfg.model, cfg.prog, cfg.scan_vec, opc, req, phys, s0_r, s0_live, vid);
+    fx_d = if old_v >= 0 then ra_evicted_fixed_dec(cfg.model, cfg.prog, cfg.scan_vec, old_v, phys) else 0;
+    (vp2, vs2, vr2, nac, nml, sp2, rm2, wc2) = if old_v < 0 {
+        c = ac1 + 1;
+        (si(st.vp, vid, phys), st.vs, st.vr, c, if c > st.ml then c else st.ml, st.sp, st.rm_cnt, st.wcost)
+    } else {
+        (vs1, vr1, sp1, rm1, wc1) = spill_or_remat(
+            st.vs,
+            st.vr,
+            old_v,
+            vreg_spill_cost(policy, old_v),
+            st.sp,
+            st.rm_cnt,
+            st.wcost,
+        );
+        (si(si(st.vp, old_v, NO_REG), vid, phys), vs1, vr1, ac1, st.ml, sp1, rm1, wc1)
+    };
+    OptScanSt(
+        vp: vp2,
+        vs: vs2,
+        vr: vr2,
+        hd: hd2,
+        hl: hl2,
+        av: av2,
+        ae: ae2,
+        acost: ac2,
+        su: su2,
+        ac: nac,
+        ml: nml,
+        sp: sp2,
+        rm_cnt: rm2,
+        wcost: wc2,
+        two_a: st.two_a + t2,
+        fix_ok: st.fix_ok + fx - fx_d,
+    )
+}
+
+/// Processes one interval [vid] during weighted + rematerialization-aware linear scan (`O(log N)`).
+local scan_opt_step(cfg: RaScanCfg, policy: RaSpillPolicy, st: OptScanSt, vid: int) -> OptScanSt {
+    (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = ra_query_interval(cfg, st.vp, vid);
+    efix = gi(cfg.prog.fixed_reg, vid, NO_REG);
+    cur_c = vreg_spill_cost(policy, vid);
+    slot_c = if efix >= 0 then RA_WEIGHT[#infCost] else cur_c;
+    (hd1, hl1, av0, ae0, ac0) = ra_expire_active(st.hd, st.hl, st.av, st.ae, st.ac, s_pos);
+    s0 = gi(cfg.prog.src0_vreg, vid, NO_REG);
+    s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, NO_REG) else NO_REG;
+    same_b = s0 >= 0 && (gi(cfg.prog.is_vec, s0, 0) != 0) == cfg.scan_vec;
+    (av1, ae1, ac1, slot) = ra_select_slot(
+        av0,
+        ae0,
+        st.acost,
+        ac0,
+        cfg.p2s,
+        cfg.pool,
+        cfg.caller_cnt,
+        cfg.model.is_two_address,
+        same_b,
+        s0,
+        s0_r,
+        s0_e,
+        s_pos,
+        e_pos,
+        cur_c,
+        efix,
+        req,
+        hint,
+        crosses,
+        avoid,
+    );
+    if slot < 0 {
+        (vs1, vr1, sp1, rm1, wc1) = spill_or_remat(st.vs, st.vr, vid, cur_c, st.sp, st.rm_cnt, st.wcost);
+        st with {
+            vs = vs1,
+            vr = vr1,
+            hd = hd1,
+            hl = hl1,
+            av = av1,
+            ae = ae1,
+            ac = ac1,
+            sp = sp1,
+            rm_cnt = rm1,
+            wcost = wc1,
+        }
+    } else {
+        commit_opt_slot(
+            cfg,
+            policy,
+            st,
+            vid,
+            opc,
+            req,
+            e_pos,
+            slot_c,
+            s0_r,
+            s0_live,
+            hd1,
+            hl1,
+            av1,
+            ae1,
+            ac1,
+            slot,
+        )
+    }
+}
+
 /// Runs one register-bank weighted + rematerialization-aware Wimmer–Franz linear-scan pass in `O(N log N)`.
 local scan_opt_bank(
     cfg: RaScanCfg,
@@ -110,86 +243,32 @@ local scan_opt_bank(
     vr_in: [int],
 ) -> ([int], [int], [int], OptBankMeta) {
     k = cfg.pool.len;
+    st0 = OptScanSt(
+        vp: vp_in,
+        vs: vs_in,
+        vr: vr_in,
+        hd: [],
+        hl: 0,
+        av: fill_i(k, NO_REG),
+        ae: fill_i(k, NO_REG),
+        acost: fill_i(k, RA_WEIGHT[#infCost]),
+        su: fill_i(k, 0),
+        ac: 0,
+        ml: 0,
+        sp: 0,
+        rm_cnt: 0,
+        wcost: 0,
+        two_a: 0,
+        fix_ok: 0,
+    );
     fin = loop idx {
-        initial .vp = vp_in;
-        initial .vs = vs_in;
-        initial .vr = vr_in;
-        initial hd: [int] = [];
-        initial hl = 0;
-        initial av = fill_i(k, NO_REG);
-        initial ae = fill_i(k, NO_REG);
-        initial acost = fill_i(k, RA_WEIGHT[#infCost]);
-        initial .su = fill_i(k, 0);
-        initial ac = 0;
-        initial .ml = 0;
-        initial .sp = 0;
-        initial .rm_cnt = 0;
-        initial .wcost = 0;
-        initial .two_a = 0;
-        initial .fix_ok = 0;
+        initial st = st0;
         while idx < sorted_order.len;
         vid = gi(sorted_order, idx, 0);
         if (gi(cfg.prog.is_vec, vid, 0) != 0) == cfg.scan_vec {
-            (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = ra_query_interval(cfg, vp, vid);
-            cur_c = vreg_spill_cost(policy, vid);
-            (hd1, hl1, av1, ae1, ac1) = ra_expire_active(hd, hl, av, ae, ac, s_pos);
-            slot = pick_opt_slot(cfg, av1, ae1, acost, e_pos, cur_c, req, hint, crosses, avoid);
-            if slot < 0 {
-                (vs', vr', sp', rm_cnt', wcost') = spill_or_remat(vs, vr, vid, cur_c, sp, rm_cnt, wcost);
-                hd' = hd1;
-                hl' = hl1;
-                av' = av1;
-                ae' = ae1;
-                ac' = ac1;
-            } else {
-                phys = gi(cfg.pool, slot, NO_REG);
-                old_v = gi(av1, slot, NO_REG);
-                (hd', hl', av', ae', acost', su') = push_opt_active(
-                    hd1,
-                    hl1,
-                    av1,
-                    ae1,
-                    acost,
-                    su,
-                    slot,
-                    vid,
-                    e_pos,
-                    cur_c,
-                );
-                (t2, fx) = ra_slot_metrics(
-                    cfg.model,
-                    cfg.prog,
-                    cfg.scan_vec,
-                    opc,
-                    req,
-                    phys,
-                    s0_r,
-                    s0_live,
-                    vid,
-                );
-                two_a' = two_a + t2;
-                fix_ok' = fix_ok + fx;
-                if old_v < 0 {
-                    nac = ac1 + 1;
-                    vp' = si(vp, vid, phys);
-                    ac' = nac;
-                    ml' = if nac > ml then nac else ml;
-                } else {
-                    old_c = vreg_spill_cost(policy, old_v);
-                    (vs', vr', sp', rm_cnt', wcost') = spill_or_remat(
-                        vs,
-                        vr,
-                        old_v,
-                        old_c,
-                        sp,
-                        rm_cnt,
-                        wcost,
-                    );
-                    vp' = si(si(vp, old_v, NO_REG), vid, phys);
-                    ac' = ac1;
-                };
-            };
+            st' = scan_opt_step(cfg, policy, st, vid);
         };
+        st'
     };
     (
         fin.vp,
@@ -203,6 +282,57 @@ local scan_opt_bank(
     )
 }
 
+/// Assigns concrete non-overlapping spill slots & byte offsets to call-boundary split transfers.
+local assign_split_slots(
+    xfers: [CallSplitTransfer],
+    lay: SpillLayout,
+    base_g: int,
+    base_v: int,
+) -> [CallSplitTransfer] = loop i {
+    initial .out: [CallSplitTransfer] = [];
+    initial g_i = base_g;
+    initial v_i = base_v;
+    while i < xfers.len;
+    t = xfers[i];
+    sl = if t.is_vec then v_i else g_i;
+    off = spill_slot_offset(lay, sl, t.is_vec);
+    out*.push(t with { spill_slot = sl, spill_off = off });
+    if t.is_vec {
+        v_i' = v_i + 1;
+    } else {
+        g_i' = g_i + 1;
+    };
+}.out;
+
+/// Validates that every call-boundary split transfer has a valid spill slot, offset, and store/reload bounds.
+verify_split_transfers(model: ArchRegModel, opt: RaOptResult) -> bool = opt.split_transfers.len
+    == opt.split_count
+    && loop i {
+        initial .ok = true;
+        initial seen_g: Map(int, int) = Map();
+        initial seen_v: Map(int, int) = Map();
+        while i < opt.split_transfers.len && ok;
+        t = opt.split_transfers[i];
+        n = opt.effective_prog.num_vregs;
+        dup = if t.is_vec then seen_v.contains(t.spill_slot) else seen_g.contains(t.spill_slot);
+        ok' = t.orig_vreg >= 0
+            && t.orig_vreg < n
+            && t.new_vreg >= 0
+            && t.new_vreg < n
+            && t.orig_vreg != t.new_vreg
+            && t.store_pos < t.call_pos
+            && t.reload_pos >= t.call_pos
+            && !dup
+            && spill_slot_valid(model, opt.res.spill_layout, t.spill_slot, t.spill_off, t.is_vec);
+        if ok' {
+            if t.is_vec {
+                seen_v*.set(t.spill_slot, 1);
+            } else {
+                seen_g*.set(t.spill_slot, 1);
+            };
+        };
+    }.ok;
+
 /// Runs loop-depth-weighted, rematerializing, call-splitting, move-coalescing Wimmer–Franz allocation in
 /// `O((N + M) log N)`. Fails closed with `#reservedRegViolation` on reserved fixed-register constraints.
 wimmer_franz_alloc_opt(
@@ -212,7 +342,7 @@ wimmer_franz_alloc_opt(
     policy: RaSpillPolicy,
 ) -> RaOptResult | #reservedRegViolation {
     if !ra_check_fixed_valid(model, prog) { #reservedRegViolation } else {
-        (ep, eh, epol, split_v, split_c) = split_at_call_boundaries(model, prog, hints, policy);
+        (ep, eh, epol, split_v, raw_xfers) = split_at_call_boundaries_planned(model, prog, hints, policy);
         n = ep.num_vregs;
         sord = ra_sort_intervals_min_heap(ep);
         (eff_pref, partner_src) = propagate_hints_bidir(ep, eh);
@@ -227,7 +357,20 @@ wimmer_franz_alloc_opt(
         );
         v_cfg = ra_make_scan_cfg(model, ep, [], [], eff_pref, partner_src, true, true);
         (vp2, vs2, vr2, vm) = scan_opt_bank(v_cfg, epol, sord, vp1, vs1, vr1);
-        ra = ra_finalize_result(model, ep, sord, vp2, vs2, gm.meta, vm.meta);
+        cnt = loop i {
+            initial .g = 0;
+            initial .v = 0;
+            while i < raw_xfers.len;
+            if raw_xfers[i].is_vec {
+                v' = v + 1;
+            } else {
+                g' = g + 1;
+            };
+        };
+        gm_fin = gm.meta with { sp = gm.meta.sp + cnt.g };
+        vm_fin = vm.meta with { sp = vm.meta.sp + cnt.v };
+        ra = ra_finalize_result(model, ep, sord, vp2, vs2, gm_fin, vm_fin);
+        xfers = assign_split_slots(raw_xfers, ra.spill_layout, gm.meta.sp, vm.meta.sp);
         (tot, coal, rem) = count_emitted_moves(ra, eh);
         RaOptResult(
             res: ra,
@@ -235,20 +378,22 @@ wimmer_franz_alloc_opt(
             remat_vregs: vr2,
             remat_count: gm.rm_cnt + vm.rm_cnt,
             split_vregs: split_v,
-            split_count: split_c,
+            split_count: xfers.len,
             weighted_spill_cost: gm.wcost + vm.wcost,
             total_moves: tot,
             coalesced_moves: coal,
             emitted_moves: rem,
+            split_transfers: xfers,
         )
     }
 }
 
-/// Independent `O(N)` verifier checking canonical order, reserved/callee/interference safety, spill
-/// alignment, and rematerialization soundness (`remat => is_remat && no phys && no stack spill slot`).
+/// Independent `O(N log N)` verifier checking canonical order, reserved/callee/fixed/clobber/use/spill
+/// soundness, call-split transfers, and rematerialization soundness.
 verify_ra_opt_result(
     model: ArchRegModel,
     policy: RaSpillPolicy,
     opt: RaOptResult,
 ) -> bool = opt.remat_vregs.len == opt.effective_prog.num_vregs
+    && verify_split_transfers(model, opt)
     && verify_ra_core(model, opt.effective_prog, opt.res, opt.remat_vregs, policy.is_remat);

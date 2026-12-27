@@ -7,7 +7,7 @@
 
 import abi.consts.{NO_REG, RA_WEIGHT};
 import reg_model.{ArchRegModel};
-import regalloc.{RaProgram, ra_auto_remat_mask};
+import regalloc.{RaProgram, ra_auto_remat_mask, ra_call_clobber_mask_for};
 import regalloc_coalesce.{RaMoveHints};
 import regalloc_heap.{first_call_idx_in_range};
 import util.{fill_i, gi, si};
@@ -17,6 +17,18 @@ REMAT_KIND = { #none <-> 0, #const <-> 1, #addr <-> 2 };
 
 /// Maximum loop nesting depth exponent for spill weighting (`5`, giving `8^5 = 32768`).
 RA_MAX_LOOP_DEPTH = RA_WEIGHT[#maxLoopDepth];
+
+/// Planned pre-call spill store and post-call reload for a call-boundary split interval.
+struct CallSplitTransfer {
+    orig_vreg: int,
+    new_vreg: int,
+    call_pos: int,
+    store_pos: int,
+    reload_pos: int,
+    is_vec: bool,
+    spill_slot: int,
+    spill_off: int,
+}
 
 /// Spill-weighting, rematerialization, and call-splitting policy for `wimmer_franz_alloc_opt`.
 struct RaSpillPolicy { loop_depth: [int], is_remat: [int], enable_call_split: bool }
@@ -48,9 +60,22 @@ vreg_spill_cost(policy: RaSpillPolicy, vid: int) -> int = if gi(policy.is_remat,
     spill_weight_for_depth(gi(policy.loop_depth, vid, 0))
 };
 
+/// Effective callee-saved register capacity for interval [i] (`0` for AArch64 16-byte vectors).
+local eff_callee_cap(model: ArchRegModel, prog: RaProgram, i: int, cal_gpr: int, cal_vec: int) -> int {
+    is_v = gi(prog.is_vec, i, 0) != 0;
+    if !is_v { cal_gpr } else if ra_call_clobber_mask_for(model, prog, true, i)
+        == model.abi_allocatable_vec_mask { 0 } else { cal_vec }
+}
+
 /// Checks in `O(N log C)` with zero `O(N)` allocations whether any call site saturates callee-saved
 /// registers.
-local any_call_saturates(prog: RaProgram, policy: RaSpillPolicy, cal_gpr: int, cal_vec: int) -> bool {
+local any_call_saturates(
+    model: ArchRegModel,
+    prog: RaProgram,
+    policy: RaSpillPolicy,
+    cal_gpr: int,
+    cal_vec: int,
+) -> bool {
     n = prog.num_vregs;
     nc = prog.call_positions.len;
     loop i {
@@ -64,7 +89,7 @@ local any_call_saturates(prog: RaProgram, policy: RaSpillPolicy, cal_gpr: int, c
         if c_idx >= 0 && gi(prog.fixed_reg, i, NO_REG) < 0 && gi(policy.is_remat, i, 0) == 0 {
             is_v = gi(prog.is_vec, i, 0) != 0;
             used_c = if is_v then gi(cv, c_idx, 0) else gi(cg, c_idx, 0);
-            cap_c = if is_v then cal_vec else cal_gpr;
+            cap_c = eff_callee_cap(model, prog, i, cal_gpr, cal_vec);
             if used_c >= cap_c {
                 sat' = true;
             } else if is_v {
@@ -76,21 +101,34 @@ local any_call_saturates(prog: RaProgram, policy: RaSpillPolicy, cal_gpr: int, c
     }.sat
 }
 
+/// Splits call-crossing intervals at the first call boundary in `O((N + C) log C)` with planned pre-call
+/// stores, post-call reloads, and post-call operand renaming.
+split_at_call_boundaries_planned(
+    model: ArchRegModel,
+    prog: RaProgram,
+    hints: RaMoveHints,
+    policy: RaSpillPolicy,
+) -> (RaProgram, RaMoveHints, RaSpillPolicy, [int], [CallSplitTransfer]) = if !policy.enable_call_split
+    || prog.call_positions.len == 0 { (prog, hints, policy, [], []) } else {
+    cal_gpr = model.pool_gpr_regs.len - model.pool_gpr_caller_count;
+    cal_vec = model.pool_vec_regs.len - model.pool_vec_caller_count;
+    if !any_call_saturates(model, prog, policy, cal_gpr, cal_vec) { (prog, hints, policy, [], []) } else {
+        run_call_split(model, prog, hints, policy, cal_gpr, cal_vec)
+    }
+};
+
 /// Splits call-crossing intervals at the first call boundary in `O((N + C) log C)` when callee-saved
-/// registers saturate at that call site, enabling caller-saved allocation on pre-call and post-call segments.
+/// registers saturate at that call site, returning `(prog, hints, policy, split_vregs, split_count)`.
 split_at_call_boundaries(model: ArchRegModel, prog: RaProgram, hints: RaMoveHints, policy: RaSpillPolicy) -> (
     RaProgram,
     RaMoveHints,
     RaSpillPolicy,
     [int],
     int,
-) = if !policy.enable_call_split || prog.call_positions.len == 0 { (prog, hints, policy, [], 0) } else {
-    cal_gpr = model.pool_gpr_regs.len - model.pool_gpr_caller_count;
-    cal_vec = model.pool_vec_regs.len - model.pool_vec_caller_count;
-    if !any_call_saturates(prog, policy, cal_gpr, cal_vec) { (prog, hints, policy, [], 0) } else {
-        run_call_split(prog, hints, policy, cal_gpr, cal_vec)
-    }
-};
+) {
+    (ep, eh, epol, sv, xfers) = split_at_call_boundaries_planned(model, prog, hints, policy);
+    (ep, eh, epol, sv, xfers.len)
+}
 
 /// Sorts vreg IDs by descending clamped `loop_depth` (`0..=5`, tie-breaking by ascending `vid`) in `O(N)`.
 local sort_vregs_by_depth_desc(n: int, loop_depth: [int]) -> [int] = loop step {
@@ -108,71 +146,149 @@ local sort_vregs_by_depth_desc(n: int, loop_depth: [int]) -> [int] = loop step {
     }.acc;
 }.order;
 
-/// Executes call-site live-range splitting around call positions using [policy] spill thresholds.
+/// Renames post-call operand uses (`start_pos[k] > split_call[u]`) from split vreg `u` to its reloaded half.
+local rename_post_call_uses(
+    n: int,
+    sp: [int],
+    s0_in: [int],
+    s1_in: [int],
+    split_new: [int],
+    split_call: [int],
+) -> ([int], [int]) {
+    ren = loop k {
+        initial .s0 = s0_in;
+        initial .s1 = s1_in;
+        while k < n;
+        ks = gi(sp, k, 0);
+        u0 = gi(s0, k, NO_REG);
+        if u0 >= 0 {
+            nw0 = gi(split_new, u0, NO_REG);
+            if nw0 >= 0 && ks > gi(split_call, u0, ks) {
+                s0' = si(s0, k, nw0);
+            };
+        };
+        u1 = gi(s1, k, NO_REG);
+        if u1 >= 0 {
+            nw1 = gi(split_new, u1, NO_REG);
+            if nw1 >= 0 && ks > gi(split_call, u1, ks) {
+                s1' = si(s1, k, nw1);
+            };
+        };
+    };
+    (ren.s0, ren.s1)
+}
+
+local mk_xfer(i: int, new_id: int, call_p: int, is_v: bool) -> CallSplitTransfer = CallSplitTransfer(
+    orig_vreg: i,
+    new_vreg: new_id,
+    call_pos: call_p,
+    store_pos: call_p - 1,
+    reload_pos: call_p,
+    is_vec: is_v,
+    spill_slot: NO_REG,
+    spill_off: NO_REG,
+);
+
+/// Loop-carried accumulator for [run_call_split].
+local struct SplitAcc {
+    sp: [int],
+    ep: [int],
+    iv: [int],
+    fx: [int],
+    oc: [int],
+    s0: [int],
+    s1: [int],
+    vb: [int],
+    pr: [int],
+    ld: [int],
+    rm: [int],
+    sv: [int],
+    snew: [int],
+    scall: [int],
+    xfers: [CallSplitTransfer],
+    cg: [int],
+    cv: [int],
+}
+
+/// Processes one vreg [i] during call-boundary splitting, consuming callee capacity or splitting at `call_p`.
+local split_one_vreg(
+    model: ArchRegModel,
+    prog: RaProgram,
+    cal_gpr: int,
+    cal_vec: int,
+    st: SplitAcc,
+    i: int,
+) -> SplitAcc {
+    (s_p, e_p, is_v) = (gi(st.sp, i, 0), gi(st.ep, i, 0), gi(st.iv, i, 0) != 0);
+    c_idx = first_call_idx_in_range(prog.call_positions, s_p, e_p);
+    if c_idx < 0 || gi(st.fx, i, NO_REG) >= 0 || gi(st.rm, i, 0) != 0 { st } else {
+        used_c = if is_v then gi(st.cv, c_idx, 0) else gi(st.cg, c_idx, 0);
+        if used_c < eff_callee_cap(model, prog, i, cal_gpr, cal_vec) {
+            if is_v { st with { cv = si(st.cv, c_idx, used_c + 1) } } else {
+                st with { cg = si(st.cg, c_idx, used_c + 1) }
+            }
+        } else {
+            call_p = gi(prog.call_positions, c_idx, s_p + 1);
+            new_id = st.sp.len;
+            st with {
+                ep = si(st.ep, i, call_p - 1).push(e_p),
+                sp = st.sp.push(call_p),
+                iv = st.iv.push(gi(st.iv, i, 0)),
+                fx = st.fx.push(NO_REG),
+                oc = st.oc.push(gi(st.oc, i, 0)),
+                s0 = st.s0.push(NO_REG),
+                s1 = st.s1.push(NO_REG),
+                vb = if st.vb.len > 0 { st.vb.push(gi(st.vb, i, 0)) } else { st.vb },
+                pr = if st.pr.len > 0 { st.pr.push(gi(st.pr, i, NO_REG)) } else { st.pr },
+                ld = st.ld.push(gi(st.ld, i, 0)),
+                rm = st.rm.push(0),
+                sv = si(st.sv, i, 1).push(1),
+                snew = si(st.snew, i, new_id),
+                scall = si(st.scall, i, call_p),
+                xfers = st.xfers.push(mk_xfer(i, new_id, call_p, is_v)),
+            }
+        }
+    }
+}
+
+/// Executes call-site live-range splitting around call positions with planned store/reload transfers.
 local run_call_split(
+    model: ArchRegModel,
     prog: RaProgram,
     hints: RaMoveHints,
     policy: RaSpillPolicy,
     cal_gpr: int,
     cal_vec: int,
-) -> (RaProgram, RaMoveHints, RaSpillPolicy, [int], int) {
+) -> (RaProgram, RaMoveHints, RaSpillPolicy, [int], [CallSplitTransfer]) {
     n = prog.num_vregs;
     nc = prog.call_positions.len;
     order = sort_vregs_by_depth_desc(n, policy.loop_depth);
+    st0 = SplitAcc(
+        sp: prog.start_pos,
+        ep: prog.end_pos,
+        iv: prog.is_vec,
+        fx: prog.fixed_reg,
+        oc: prog.op_class,
+        s0: prog.src0_vreg,
+        s1: prog.src1_vreg,
+        vb: prog.val_bytes,
+        pr: hints.pref_reg,
+        ld: policy.loop_depth,
+        rm: policy.is_remat,
+        sv: fill_i(n, 0),
+        snew: fill_i(n, NO_REG),
+        scall: fill_i(n, NO_REG),
+        xfers: [],
+        cg: fill_i(nc, 0),
+        cv: fill_i(nc, 0),
+    );
     st = loop idx {
-        initial .sp = prog.start_pos;
-        initial .ep = prog.end_pos;
-        initial .iv = prog.is_vec;
-        initial .fx = prog.fixed_reg;
-        initial .oc = prog.op_class;
-        initial .s0 = prog.src0_vreg;
-        initial .s1 = prog.src1_vreg;
-        initial .cd = hints.copy_dst;
-        initial .cs = hints.copy_src;
-        initial .pr = hints.pref_reg;
-        initial .ld = policy.loop_depth;
-        initial .rm = policy.is_remat;
-        initial .sv = fill_i(n, 0);
-        initial .sc = 0;
-        initial .cg = fill_i(nc, 0);
-        initial .cv = fill_i(nc, 0);
+        initial acc = st0;
         while idx < n;
-        i = gi(order, idx, idx);
-        s_p = gi(sp, i, 0);
-        e_p = gi(ep, i, s_p);
-        is_v = gi(iv, i, 0) != 0;
-        c_idx = first_call_idx_in_range(prog.call_positions, s_p, e_p);
-        if c_idx >= 0 && gi(fx, i, NO_REG) < 0 && gi(rm, i, 0) == 0 {
-            used_c = if is_v then gi(cv, c_idx, 0) else gi(cg, c_idx, 0);
-            cap_c = if is_v then cal_vec else cal_gpr;
-            if used_c < cap_c {
-                if is_v {
-                    cv' = si(cv, c_idx, used_c + 1);
-                } else {
-                    cg' = si(cg, c_idx, used_c + 1);
-                };
-            } else {
-                call_p = gi(prog.call_positions, c_idx, s_p + 1);
-                new_id = sp.len;
-                ep' = si(ep, i, call_p - 1).push(e_p);
-                sp*.push(call_p + 1);
-                iv*.push(gi(iv, i, 0));
-                fx*.push(NO_REG);
-                oc*.push(gi(oc, i, 0));
-                s0*.push(NO_REG);
-                s1*.push(NO_REG);
-                cd*.push(new_id);
-                cs*.push(i);
-                if pr.len > 0 {
-                    pr*.push(gi(pr, i, NO_REG));
-                };
-                ld*.push(gi(ld, i, 0));
-                rm*.push(0);
-                sv' = si(sv, i, 1).push(1);
-                sc' = sc + 1;
-            };
-        };
+        acc' = split_one_vreg(model, prog, cal_gpr, cal_vec, acc, gi(order, idx, idx));
+        acc'
     };
+    (rs0, rs1) = rename_post_call_uses(n, st.sp, st.s0, st.s1, st.snew, st.scall);
     np = prog with {
         num_vregs = st.sp.len,
         start_pos = st.sp,
@@ -180,10 +296,15 @@ local run_call_split(
         is_vec = st.iv,
         fixed_reg = st.fx,
         op_class = st.oc,
-        src0_vreg = st.s0,
-        src1_vreg = st.s1,
+        src0_vreg = rs0,
+        src1_vreg = rs1,
+        val_bytes = st.vb,
     };
-    nh = RaMoveHints(copy_dst: st.cd, copy_src: st.cs, pref_reg: st.pr);
-    npol = policy with { loop_depth = st.ld, is_remat = st.rm };
-    (np, nh, npol, st.sv, st.sc)
+    (
+        np,
+        RaMoveHints(copy_dst: hints.copy_dst, copy_src: hints.copy_src, pref_reg: st.pr),
+        policy with { loop_depth = st.ld, is_remat = st.rm },
+        st.sv,
+        st.xfers,
+    )
 }

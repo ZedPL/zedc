@@ -1,39 +1,36 @@
 //! Parameterized `O(N log N)` Wimmer–Franz SSA Linear-Scan Register Allocator
-//! (`zed/backend/abi/regalloc.zed`, `design/05-04 §7.4`).
-//!
-//! Pure module (`PortCaps = []`). Operates strictly in `O(N log N)` using Floyd `O(N)` bottom-up start-heap
-//! construction + `RC=1` in-place heap extraction and per-bank active-end tracking, parameterized solely by
-//! `ArchRegModel` (`isa_regs & ~abi.reserved_regs`). Enforces reserved-register exclusion (`x18` on Apple
-//! ARM64 / Windows ARM64, `rsp`/`rbp` on x86-64), fixed-register constraints (`idiv` `rax:rdx`, variable
-//! shift `cl`, call clobber masks), Win64 `xmm6..xmm15` callee preservation, two-address x86-64 vs
-//! three-address AArch64 operand handling, loop-depth spill weighting (`8^depth` capped at depth `5`),
-//! `OP_CLASS[#const]` / explicit remat preferred eviction detection, and `8 B`/`16 B` spill layout with Win64
-//! `32 B` shadow space.
+//! (`zed/backend/abi/regalloc.zed`, `design/05-04 §7.4`). Pure module (`PortCaps = []`). Parameterized
+//! solely by `ArchRegModel`, enforcing reserved-register exclusion, fixed-register & call-clobber
+//! constraints, Win64 `xmm6..xmm15` callee preservation, two- vs three-address operand handling, loop-depth
+//! spill weighting, remat eviction, and `8 B`/`16 B` spill layout.
 
-import abi.consts.{ABI_GEOM, NO_REG, RA_PACK, RA_WEIGHT};
+import abi.consts.{NO_REG, RA_PACK, RA_WEIGHT};
 import reg_model.{
     ArchRegModel,
     OP_CLASS,
     arch_fixed_clobber_mask,
     arch_fixed_dst_reg,
     arch_fixed_src1_reg,
-    arch_gpr_is_allocatable,
     arch_is_destructive_op,
-    arch_vec_is_allocatable,
+};
+import regalloc_aux.{
+    RaVerifyView,
+    ra_call_clobber_mask_raw,
+    ra_check_fixed_valid_raw,
+    ra_compute_interval_query,
+    ra_finalize_spill_offsets,
+    ra_interval_spill_weight,
+    ra_verify_core_raw,
 };
 import regalloc_heap.{
     SpillLayout,
     build_phys_to_slot,
     compute_spill_layout,
-    iheap_push,
     ra_collect_used_callee,
     ra_expire_active,
-    range_clobber_mask,
-    range_hits_sorted,
-    spill_slot_offset,
 };
-import regalloc_slot.{iheap_sort_masked_in_place, ra_commit_slot, ra_pick_weighted_slot};
-import util.{fill_i, gi, mask_has, mask_set, si};
+import regalloc_slot.{iheap_sort_masked_in_place, ra_collect_merged_clobbers, ra_commit_slot, ra_select_slot};
+import util.{fill_i, gi, si};
 
 /// Flat-arena SSA interval & constraint program consumed by [wimmer_franz_alloc].
 struct RaProgram {
@@ -49,6 +46,7 @@ struct RaProgram {
     clobber_pos: [int],
     clobber_mask: [int],
     out_arg_bytes: int,
+    val_bytes: [int] = [],
 }
 
 /// Complete register-allocation output and finalized stack-frame spill layout.
@@ -69,18 +67,12 @@ struct RaResult {
 // --- 1. Shared `RC=1` Active-End Heap Expiration, Slot Search & Remat Helpers ---
 
 /// Validates that no fixed-register constraint in [prog] targets a reserved or non-allocatable register.
-ra_check_fixed_valid(model: ArchRegModel, prog: RaProgram) -> bool = loop i {
-    initial .ok = true;
-    while i < prog.num_vregs && ok;
-    fr = gi(prog.fixed_reg, i, NO_REG);
-    if fr >= 0 {
-        iv = gi(prog.is_vec, i, 0) != 0;
-        allowed = if iv then arch_vec_is_allocatable(model, fr) else arch_gpr_is_allocatable(model, fr);
-        if !allowed {
-            ok' = false;
-        };
-    };
-}.ok;
+ra_check_fixed_valid(model: ArchRegModel, prog: RaProgram) -> bool = ra_check_fixed_valid_raw(
+    model,
+    prog.num_vregs,
+    prog.fixed_reg,
+    prog.is_vec,
+);
 
 /// Sorts interval IDs by `(start_pos, vid)` in `O(N log N)` using in-place `RC=1` max-heapsort.
 ra_sort_intervals_min_heap(prog: RaProgram) -> [int] {
@@ -100,18 +92,30 @@ ra_auto_remat_mask(prog: RaProgram) -> [int] = loop i {
     out*.push(if gi(prog.op_class, i, 0) == OP_CLASS[#const] then 1 else 0);
 }.out;
 
-/// Computes loop-depth-weighted spill priority (`0` for constants/rematerializable vregs, `2^(2*depth)`
-/// otherwise).
-local interval_spill_weight(prog: RaProgram, loop_depth: [int], is_remat: [int], vid: int) -> int {
-    if gi(is_remat, vid, 0) != 0 || gi(prog.op_class, vid, 0) == OP_CLASS[#const] { 0 } else {
-        raw_d = gi(loop_depth, vid, 0);
-        max_d = RA_WEIGHT[#maxLoopDepth];
-        d = if raw_d < 0 then 0 else if raw_d > max_d then max_d else raw_d;
-        shl(1, d * RA_WEIGHT[#loopWeightShift])
-    }
-}
-
 // --- 2. Per-Bank Weighted Linear Scan (`O(N log N)`) ---
+
+/// Returns the effective call-clobber register bitmask for [vid] (including AArch64 16B vector clobbers).
+ra_call_clobber_mask_for(
+    model: ArchRegModel,
+    prog: RaProgram,
+    is_vec: bool,
+    vid: int,
+) -> int = ra_call_clobber_mask_raw(model, prog.val_bytes, is_vec, vid);
+
+/// Merges explicit `clobber_pos`/`clobber_mask` with implicit `#idiv` op-class clobbers in sorted order.
+ra_effective_clobbers(model: ArchRegModel, prog: RaProgram, sord: [int]) -> (
+    [int],
+    [int],
+) = ra_collect_merged_clobbers(
+    OP_CLASS[#idiv],
+    arch_fixed_clobber_mask(model, OP_CLASS[#idiv]),
+    prog.is_vec,
+    prog.op_class,
+    prog.start_pos,
+    prog.clobber_pos,
+    prog.clobber_mask,
+    sord,
+);
 
 /// Shared per-bank configuration for base, coalescing, and weighted/remat linear-scan passes.
 struct RaScanCfg {
@@ -125,6 +129,8 @@ struct RaScanCfg {
     pool: [int],
     caller_cnt: int,
     clob_call: int,
+    cpos: [int],
+    cmask: [int],
     scan_vec: bool,
     weighted: bool,
 }
@@ -145,6 +151,9 @@ ra_make_scan_cfg(
     weighted: bool,
 ) -> RaScanCfg {
     pool = if scan_vec then model.pool_vec_regs else model.pool_gpr_regs;
+    (cpos, cmask) = if scan_vec { ([], []) } else {
+        ra_effective_clobbers(model, prog, ra_sort_intervals_min_heap(prog))
+    };
     RaScanCfg(
         model:,
         prog:,
@@ -156,46 +165,34 @@ ra_make_scan_cfg(
         pool:,
         caller_cnt: if scan_vec then model.pool_vec_caller_count else model.pool_gpr_caller_count,
         clob_call: if scan_vec then model.call_clobber_vec_mask else model.call_clobber_gpr_mask,
+        cpos:,
+        cmask:,
         scan_vec:,
         weighted:,
     )
 }
 
-/// Validates preferred register hint [h] against [model]'s allocatable bank, returning `NO_REG` if invalid.
-local sanitize_hint(model: ArchRegModel, scan_vec: bool, h: int) -> int = if h < 0 {
-    NO_REG
-} else if scan_vec {
-    if arch_vec_is_allocatable(model, h) then h else NO_REG
-} else if arch_gpr_is_allocatable(model, h) { h } else { NO_REG };
-
 /// Queries interval endpoints, call-crossing, fixed/clobber constraints, and copy/ABI/2-address hints.
 ra_query_interval(cfg: RaScanCfg, vp: [int], vid: int) -> (int, int, int, bool, int, int, int, int, int) {
     s_pos = gi(cfg.prog.start_pos, vid, 0);
-    e_pos = gi(cfg.prog.end_pos, vid, s_pos);
-    opc = gi(cfg.prog.op_class, vid, 0);
-    crosses = range_hits_sorted(cfg.prog.call_positions, s_pos, e_pos);
-    efix = gi(cfg.prog.fixed_reg, vid, NO_REG);
-    req = if efix >= 0 then efix else if cfg.scan_vec || crosses then NO_REG else arch_fixed_dst_reg(
+    ra_compute_interval_query(
         cfg.model,
-        opc,
-    );
-    clob = if cfg.scan_vec { 0 } else {
-        range_clobber_mask(cfg.prog.clobber_pos, cfg.prog.clobber_mask, s_pos, e_pos)
-    };
-    op_c = if cfg.scan_vec || req >= 0 then 0 else arch_fixed_clobber_mask(cfg.model, opc);
-    avoid = if crosses then bitOr(clob, cfg.clob_call) else bitOr(clob, op_c);
-    ps = gi(cfg.partner_src, vid, NO_REG);
-    ps_r = if ps >= 0 && gi(cfg.prog.end_pos, ps, s_pos) < s_pos then gi(vp, ps, NO_REG) else NO_REG;
-    s0 = gi(cfg.prog.src0_vreg, vid, NO_REG);
-    s0_r = if s0 >= 0 then gi(vp, s0, NO_REG) else NO_REG;
-    s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, NO_REG) else NO_REG;
-    h_copy = sanitize_hint(cfg.model, cfg.scan_vec, ps_r);
-    h_abi = sanitize_hint(cfg.model, cfg.scan_vec, gi(cfg.eff_pref, vid, NO_REG));
-    h_2a = if cfg.model.is_two_address && s0 >= 0 && s0_e <= s_pos {
-        sanitize_hint(cfg.model, cfg.scan_vec, s0_r)
-    } else { NO_REG };
-    hint = if h_copy >= 0 then h_copy else if h_abi >= 0 then h_abi else h_2a;
-    (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, if s0 >= 0 && s0_e > s_pos then 1 else 0)
+        cfg.scan_vec,
+        s_pos,
+        gi(cfg.prog.end_pos, vid, s_pos),
+        gi(cfg.prog.op_class, vid, 0),
+        gi(cfg.prog.fixed_reg, vid, NO_REG),
+        cfg.prog.val_bytes,
+        cfg.prog.call_positions,
+        cfg.cpos,
+        cfg.cmask,
+        cfg.eff_pref,
+        cfg.partner_src,
+        cfg.prog.end_pos,
+        cfg.prog.src0_vreg,
+        vp,
+        vid,
+    )
 }
 
 /// Computes `(two_addr_copy_inc, fixed_constraint_inc)` for assigning [vid] to physical register [phys].
@@ -207,15 +204,23 @@ ra_slot_metrics(
     req: int,
     phys: int,
     s0_r: int,
-    s0_live: int,
+    _s0_live: int,
     vid: int,
 ) -> (int, int) {
-    t2 = if arch_is_destructive_op(model, opc) && s0_live == 1 && phys != s0_r then 1 else 0;
+    s0 = gi(prog.src0_vreg, vid, NO_REG);
+    t2 = if arch_is_destructive_op(model, opc) && s0 >= 0 && phys != s0_r then 1 else 0;
     fx = (if req >= 0 && phys == req then 1 else 0)
         + (if !scan_vec
             && arch_fixed_src1_reg(model, opc) >= 0
             && gi(prog.src1_vreg, vid, NO_REG) >= 0 then 1 else 0);
     (t2, fx)
+}
+
+/// Returns `1` if evicted vreg [old_v] had satisfied a fixed-register destination in [phys], else `0`.
+ra_evicted_fixed_dec(model: ArchRegModel, prog: RaProgram, scan_vec: bool, old_v: int, phys: int) -> int {
+    ef = gi(prog.fixed_reg, old_v, NO_REG);
+    if ef >= 0 { if ef == phys then 1 else 0 } else if !scan_vec
+        && arch_fixed_dst_reg(model, gi(prog.op_class, old_v, 0)) == phys { 1 } else { 0 }
 }
 
 /// Loop-carried linear-scan state for [ra_scan_bank].
@@ -235,20 +240,94 @@ local struct RaScanSt {
     fix_ok: int,
 }
 
-/// Processes one interval [vid] during a single-bank Wimmer–Franz linear scan pass (`O(log N)`).
-local ra_scan_step(cfg: RaScanCfg, st: RaScanSt, vid: int) -> RaScanSt {
-    (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = ra_query_interval(cfg, st.vp, vid);
-    cur_c = if cfg.weighted then interval_spill_weight(cfg.prog, cfg.loop_depth, cfg.is_remat, vid) else 1;
-    (hd1, hl1, av1, ae1, ac1) = ra_expire_active(st.hd, st.hl, st.av, st.ae, st.ac, s_pos);
-    slot = ra_pick_weighted_slot(
+/// Commits selected [slot] for [vid] into [st], updating active-end heap and 2-addr/fixed metrics.
+local ra_commit_scan_slot(
+    cfg: RaScanCfg,
+    st: RaScanSt,
+    vid: int,
+    opc: int,
+    req: int,
+    e_pos: int,
+    slot_c: int,
+    s0_r: int,
+    s0_live: int,
+    hd1: [int],
+    hl1: int,
+    av1: [int],
+    ae1: [int],
+    ac1: int,
+    slot: int,
+) -> RaScanSt {
+    old_v = gi(av1, slot, NO_REG);
+    (vp2, vs2, hd2, hl2, av2, ae2, acost2, su2, ac2, ml2, sp2, phys) = ra_commit_slot(
+        cfg.pool,
+        vid,
+        slot,
+        e_pos,
+        slot_c,
+        st.vp,
+        st.vs,
+        hd1,
+        hl1,
         av1,
         ae1,
         st.acost,
+        st.su,
+        ac1,
+        st.ml,
+        st.sp,
+    );
+    (t2, fx) = ra_slot_metrics(cfg.model, cfg.prog, cfg.scan_vec, opc, req, phys, s0_r, s0_live, vid);
+    fx_dec = if old_v >= 0 then ra_evicted_fixed_dec(cfg.model, cfg.prog, cfg.scan_vec, old_v, phys) else 0;
+    RaScanSt(
+        vp: vp2,
+        vs: vs2,
+        hd: hd2,
+        hl: hl2,
+        av: av2,
+        ae: ae2,
+        acost: acost2,
+        su: su2,
+        ac: ac2,
+        ml: ml2,
+        sp: sp2,
+        two_a: st.two_a + t2,
+        fix_ok: st.fix_ok + fx - fx_dec,
+    )
+}
+
+/// Processes one interval [vid] during a single-bank Wimmer–Franz linear scan pass (`O(log N)`).
+local ra_scan_step(cfg: RaScanCfg, st: RaScanSt, vid: int) -> RaScanSt {
+    (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = ra_query_interval(cfg, st.vp, vid);
+    efix = gi(cfg.prog.fixed_reg, vid, NO_REG);
+    cur_c = if cfg.weighted then ra_interval_spill_weight(
+        cfg.prog.op_class,
+        cfg.loop_depth,
+        cfg.is_remat,
+        vid,
+    ) else 1;
+    slot_c = if efix >= 0 then RA_WEIGHT[#infCost] else cur_c;
+    (hd1, hl1, av0, ae0, ac0) = ra_expire_active(st.hd, st.hl, st.av, st.ae, st.ac, s_pos);
+    s0 = gi(cfg.prog.src0_vreg, vid, NO_REG);
+    s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, NO_REG) else NO_REG;
+    same_b = s0 >= 0 && (gi(cfg.prog.is_vec, s0, 0) != 0) == cfg.scan_vec;
+    (av1, ae1, ac1, slot) = ra_select_slot(
+        av0,
+        ae0,
+        st.acost,
+        ac0,
         cfg.p2s,
         cfg.pool,
         cfg.caller_cnt,
+        cfg.model.is_two_address,
+        same_b,
+        s0,
+        s0_r,
+        s0_e,
+        s_pos,
         e_pos,
         cur_c,
+        efix,
         req,
         hint,
         crosses,
@@ -265,39 +344,22 @@ local ra_scan_step(cfg: RaScanCfg, st: RaScanSt, vid: int) -> RaScanSt {
             sp = st.sp + 1,
         }
     } else {
-        (vp2, vs2, hd2, hl2, av2, ae2, acost2, su2, ac2, ml2, sp2, phys) = ra_commit_slot(
-            cfg.pool,
+        ra_commit_scan_slot(
+            cfg,
+            st,
             vid,
-            slot,
+            opc,
+            req,
             e_pos,
-            cur_c,
-            st.vp,
-            st.vs,
+            slot_c,
+            s0_r,
+            s0_live,
             hd1,
             hl1,
             av1,
             ae1,
-            st.acost,
-            st.su,
             ac1,
-            st.ml,
-            st.sp,
-        );
-        (t2, fx) = ra_slot_metrics(cfg.model, cfg.prog, cfg.scan_vec, opc, req, phys, s0_r, s0_live, vid);
-        RaScanSt(
-            vp: vp2,
-            vs: vs2,
-            hd: hd2,
-            hl: hl2,
-            av: av2,
-            ae: ae2,
-            acost: acost2,
-            su: su2,
-            ac: ac2,
-            ml: ml2,
-            sp: sp2,
-            two_a: st.two_a + t2,
-            fix_ok: st.fix_ok + fx,
+            slot,
         )
     }
 }
@@ -342,16 +404,8 @@ ra_finalize_result(
     gm: RaBankMeta,
     vm: RaBankMeta,
 ) -> RaResult {
-    n = prog.num_vregs;
     layout = compute_spill_layout(model, gm.sp, vm.sp, prog.out_arg_bytes);
-    sp_offs = loop i {
-        initial .out = fill_i(n, NO_REG);
-        while i < n;
-        sl = gi(vs, i, NO_REG);
-        if sl >= 0 {
-            out' = si(out, i, spill_slot_offset(layout, sl, gi(prog.is_vec, i, 0) != 0));
-        };
-    }.out;
+    sp_offs = ra_finalize_spill_offsets(layout, prog.num_vregs, vs, prog.is_vec);
     RaResult(
         vreg_phys: vp,
         vreg_spill: vs,
@@ -367,8 +421,8 @@ ra_finalize_result(
     )
 }
 
-/// Runs loop-depth-weighted `O(N log N)` Wimmer–Franz linear-scan allocation (`#reservedRegViolation` on
-/// bad fixed reg).
+/// Runs loop-depth-weighted `O(N log N)` Wimmer–Franz allocation (`#reservedRegViolation` on bad fixed
+/// reg).
 wimmer_franz_alloc_weighted_remat(
     model: ArchRegModel,
     prog: RaProgram,
@@ -394,88 +448,42 @@ wimmer_franz_alloc_weighted(model: ArchRegModel, prog: RaProgram, loop_depth: [i
 wimmer_franz_alloc(model: ArchRegModel, prog: RaProgram) -> RaResult
     | #reservedRegViolation = wimmer_franz_alloc_weighted_remat(model, prog, [], []);
 
-/// Shared `O(N)` verifier checking canonical start order, reserved/scratch exclusion, callee-saved
-/// preservation across calls, interference, spill alignment, and optional rematerialization soundness (active
-/// whenever [remat_vregs] is non-empty).
+/// Shared `O(N log N)` verifier checking order, ABI/fixed/clobber/call/use/spill/remat soundness.
 verify_ra_core(
     model: ArchRegModel,
     prog: RaProgram,
     res: RaResult,
     remat_vregs: [int],
     is_remat: [int],
-) -> bool {
-    n = prog.num_vregs;
-    check_remat = remat_vregs.len > 0;
-    cal_g = loop i {
-        initial .m = 0;
-        while i < res.used_callee_gprs.len;
-        m' = mask_set(m, gi(res.used_callee_gprs, i, NO_REG));
-    }.m;
-    cal_v = loop i {
-        initial .m = 0;
-        while i < res.used_callee_vecs.len;
-        m' = mask_set(m, gi(res.used_callee_vecs, i, NO_REG));
-    }.m;
-    seen_words = shr(n + 31, 5);
-    loop idx {
-        initial seen = fill_i(seen_words, 0);
-        initial prev_key = NO_REG;
-        initial g_end = fill_i(RA_PACK[#maxPhysRegs], NO_REG);
-        initial v_end = fill_i(RA_PACK[#maxPhysRegs], NO_REG);
-        initial .ok = res.vreg_phys.len == n
-            && res.vreg_spill.len == n
-            && res.sorted_order.len == n
-            && (!check_remat || remat_vregs.len == n)
-            && res.spill_layout.shadow_space_bytes == model.abi.shadow_space_bytes
-            && bitAnd(res.spill_layout.frame_bytes, ABI_GEOM[#stackAlignMask]) == 0;
-        while idx < n && ok;
-        vid = gi(res.sorted_order, idx, NO_REG);
-        s_pos = gi(prog.start_pos, vid, 0);
-        key = s_pos * RA_PACK[#vidMult] + vid;
-        sw = shr(vid, 5);
-        sb = bitAnd(vid, 31);
-        seen_w = gi(seen, sw, 0);
-        if vid < 0 || vid >= n || mask_has(seen_w, sb) || key <= prev_key {
-            ok' = false;
-        } else {
-            seen' = si(seen, sw, mask_set(seen_w, sb));
-            prev_key' = key;
-            e_pos = gi(prog.end_pos, vid, s_pos);
-            is_v = gi(prog.is_vec, vid, 0) != 0;
-            r = gi(res.vreg_phys, vid, NO_REG);
-            sl = gi(res.vreg_spill, vid, NO_REG);
-            rm = check_remat && gi(remat_vregs, vid, 0) != 0;
-            off = gi(res.vreg_spill_off, vid, NO_REG);
-            crosses = range_hits_sorted(prog.call_positions, s_pos, e_pos);
-            if r >= 0 {
-                alloc_ok = if is_v then arch_vec_is_allocatable(model, r) else arch_gpr_is_allocatable(
-                    model,
-                    r,
-                );
-                prev_e = if is_v then gi(v_end, r, NO_REG) else gi(g_end, r, NO_REG);
-                cal_ok = !crosses || (if is_v then mask_has(cal_v, r) else mask_has(cal_g, r));
-                if !alloc_ok || prev_e >= s_pos || !cal_ok || sl >= 0 || rm {
-                    ok' = false;
-                } else if is_v {
-                    v_end' = si(v_end, r, e_pos);
-                } else {
-                    g_end' = si(g_end, r, e_pos);
-                };
-            } else if rm {
-                if sl >= 0 || gi(is_remat, vid, 0) == 0 {
-                    ok' = false;
-                };
-            } else if sl < 0
-                || off < model.abi.shadow_space_bytes
-                || bitAnd(off, if is_v then ABI_GEOM[#stackAlignMask] else ABI_GEOM[#wordAlignMask]) != 0 {
-                ok' = false;
-            };
-        };
-    }.ok
-}
+) -> bool = ra_verify_core_raw(
+    RaVerifyView(
+        model:,
+        n: prog.num_vregs,
+        start_pos: prog.start_pos,
+        end_pos: prog.end_pos,
+        is_vec: prog.is_vec,
+        fixed_reg: prog.fixed_reg,
+        op_class: prog.op_class,
+        src0_vreg: prog.src0_vreg,
+        src1_vreg: prog.src1_vreg,
+        call_positions: prog.call_positions,
+        clobber_pos: prog.clobber_pos,
+        clobber_mask: prog.clobber_mask,
+        out_arg_bytes: prog.out_arg_bytes,
+        val_bytes: prog.val_bytes,
+        vreg_phys: res.vreg_phys,
+        vreg_spill: res.vreg_spill,
+        vreg_spill_off: res.vreg_spill_off,
+        sorted_order: res.sorted_order,
+        used_callee_gprs: res.used_callee_gprs,
+        used_callee_vecs: res.used_callee_vecs,
+        spill_layout: res.spill_layout,
+        remat_vregs:,
+        is_remat:,
+    ),
+);
 
-/// Independent `O(N)` verifier checking canonical start order, reserved/scratch exclusion, callee-saved
-/// preservation across calls, zero overlapping interference, and `8 B`/`16 B` spill alignment.
+/// Independent `O(N)` verifier checking canonical order, ABI/call/spill invariants, and zero interference.
 verify_ra_result(model: ArchRegModel, prog: RaProgram, res: RaResult) -> bool = verify_ra_core(
     model,
     prog,
