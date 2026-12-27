@@ -1,0 +1,499 @@
+//! Pure-Zed (`PortCaps = []`) ECS generational handle & sparse-set packed component store
+//! (`zed/prelude/rt_core/rt_ecs_packed_store.zed`).
+//!
+//! Complete pure-Zed replacement for `zed/selfhost/stage1_driver/rt_shim_ecs_v091.h`:
+//! 1. Generational entity `Handle` + `EntityPool` with LIFO slot recycling and stale-handle rejection.
+//! 2. Sparse-set packed component storage (`PackedStore`) supporting both 4-byte packed `f32` streams and
+//!    flat `@unboxed` multi-word inline value structs (`0` per-element boxes).
+//! 3. O(1) swap-remove preserving packed contiguity and bijective sparse/dense invariants.
+//! 4. Unique-RC in-place mutation (`store_set_*`) + Pillar-3 `take_slot`/`put_slot`/`restore_slot` leases
+//!    + Pillar-4 zero-copy `@borrowed` slice views (`store_borrowed_slice`) with CoW isolation.
+//! 5. Single-store dense `QueryIter` and smallest-driver 2/3-store intersection queries.
+
+PortCaps = [];
+
+import rt_packed_prim_f16_f4.{rt_f32_bits_to_f64, rt_f64_to_f32_bits};
+
+/// Fail-closed error atoms returned by ECS pool, store, slot-lease, and query operations.
+type EcsErr = #staleHandle | #invalidHandle | #notFound | #outOfBounds | #invalidLayout | #empty | #slotTaken;
+
+/// Named constants for sparse sentinels, generation packing, and word geometry.
+local ECS_CFG = {
+    #absent -> -1,
+    #invalidCode -> -2,
+    #staleCode -> -3,
+    #genStart -> 1,
+    #idMask -> 4294967295,
+    #genShift -> 32,
+    #maxElemWords -> 65535,
+    #wordBytes -> 8,
+    #f32Bytes -> 4,
+};
+
+/// Generational entity handle pairing a dense slot index [id] with a monotonic generation [gen] (`>= 1`).
+struct Handle { id: int, gen: int }
+
+/// Generational entity allocator with LIFO free-list slot recycling.
+struct EntityPool { gens: [int], alive: [bool], free_ids: [int], alive_count: int }
+
+/// Result of [entity_spawn] pairing the updated [EntityPool] with the newly allocated [Handle].
+struct SpawnResult { pool: EntityPool, handle: Handle }
+
+/// Sparse-set packed component store mapping generational [Handle]s to contiguous `elem_words`-word data.
+struct PackedStore {
+    elem_words: int,
+    elem_bytes: int,
+    len: int,
+    sparse: [int],
+    dense_ids: [int],
+    dense_gens: [int],
+    data: [int],
+}
+
+/// Auto swap-out lease preserving `rc == 1` ownership during in-place component mutation (Pillar 3).
+struct SlotLease { store: PackedStore, handle: Handle, dense_pos: int, value: [int], taken: bool }
+
+/// Zero-copy `@borrowed` read-only view over contiguous packed component words (Pillar 4).
+struct BorrowedSlice { len: int, elem_words: int, elem_bytes: int, byte_len: int, words: [int] }
+
+/// Cursor over a single [PackedStore]'s contiguous dense range `0..count`.
+struct QueryIter { cursor: int, count: int }
+
+/// Single step produced by [query_iter_next].
+struct QueryStep { iter: QueryIter, handle: Handle, dense_pos: int }
+
+/// Safe integer array read returning [fallback] when [i] is out of bounds.
+local arr_get(xs: [int], i: int, fallback: int) -> int = if i >= 0 && i < xs.len {
+    xs[i] else #outOfBounds -> fallback
+} else { fallback };
+
+/// Safe boolean array read returning `false` when [i] is out of bounds.
+local bool_get(xs: [bool], i: int) -> bool = if i >= 0 && i < xs.len {
+    xs[i] else #outOfBounds -> false
+} else { false };
+
+/// Safe integer array write returning [xs] unchanged when [i] is out of bounds.
+local arr_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+    xs.set(i, v) else #outOfBounds -> xs
+} else { xs };
+
+/// Safe boolean array write returning [xs] unchanged when [i] is out of bounds.
+local bool_set(xs: [bool], i: int, v: bool) -> [bool] = if i >= 0 && i < xs.len {
+    xs.set(i, v) else #outOfBounds -> xs
+} else { xs };
+
+/// Pops the final element of [xs], returning `[]` when empty.
+local pop_int_tail(xs: [int]) -> [int] = match xs.pop() { #empty -> [], pair -> pair[0] };
+
+/// Pops [n] trailing integers from [xs] in O([n]).
+local pop_n_words(xs: [int], n: int) -> [int] = loop i {
+    initial .out = xs;
+    while i < n && out.len > 0;
+    out' = pop_int_tail(out);
+}.out;
+
+/// Extends [sparse] with `-1` sentinels until `sparse.len > id`.
+local grow_sparse(sparse: [int], id: int) -> [int] = loop {
+    initial .out = sparse;
+    while out.len <= id;
+    out*.push(ECS_CFG[#absent]);
+}.out;
+
+/// Copies [w] words from [src] at offset [src_off] into [dst] starting at [dst_off].
+local copy_words(dst: [int], dst_off: int, src: [int], src_off: int, w: int) -> [int] = loop j {
+    initial .out = dst;
+    while j < w;
+    out' = arr_set(out, dst_off + j, arr_get(src, src_off + j, 0));
+}.out;
+
+/// Zeroes [w] words in [dst] starting at [dst_off].
+local zero_words(dst: [int], dst_off: int, w: int) -> [int] = loop j {
+    initial .out = dst;
+    while j < w;
+    out' = arr_set(out, dst_off + j, 0);
+}.out;
+
+/// Appends [w] words from [fields] onto [dst].
+local append_words(dst: [int], fields: [int], w: int) -> [int] = loop j {
+    initial .out = dst;
+    while j < w;
+    out*.push(arr_get(fields, j, 0));
+}.out;
+
+/// Constructs a [PackedStore] from its fields.
+local mk_store(
+    ew: int,
+    eb: int,
+    n: int,
+    sp: [int],
+    ids: [int],
+    gens: [int],
+    d: [int],
+) -> PackedStore = PackedStore(
+    elem_words: ew,
+    elem_bytes: eb,
+    len: n,
+    sparse: sp,
+    dense_ids: ids,
+    dense_gens: gens,
+    data: d,
+);
+
+/// Returns [s] with its backing word buffer replaced by [data1].
+local with_data(s: PackedStore, data1: [int]) -> PackedStore = mk_store(
+    s.elem_words,
+    s.elem_bytes,
+    s.len,
+    s.sparse,
+    s.dense_ids,
+    s.dense_gens,
+    data1,
+);
+
+/// Internal O(1) dense-index lookup returning `>= 0` on match or negative status code (`-1`/`-2`/`-3`).
+local resolve_pos(s: PackedStore, h: Handle) -> int = if !handle_is_valid(h) {
+    ECS_CFG[#invalidCode]
+} else if h.id >= s.sparse.len { ECS_CFG[#absent] } else {
+    pos = arr_get(s.sparse, h.id, ECS_CFG[#absent]);
+    if pos < 0 || pos >= s.len { ECS_CFG[#absent] } else if arr_get(s.dense_ids, pos, -1) != h.id {
+        ECS_CFG[#absent]
+    } else if arr_get(s.dense_gens, pos, 0) != h.gen { ECS_CFG[#staleCode] } else { pos }
+};
+
+/// Maps negative [resolve_pos] codes to canonical [EcsErr] atoms.
+local pos_err(code: int) -> EcsErr = if code == ECS_CFG[#invalidCode] { #invalidHandle } else if code
+    == ECS_CFG[#staleCode] { #staleHandle } else { #notFound };
+
+/// Returns `true` iff [h] has a non-negative slot index and positive generation (`>= 1`).
+handle_is_valid(h: Handle) -> bool = h.id >= 0 && h.gen >= ECS_CFG[#genStart];
+
+/// Returns `true` iff handles [a] and [b] refer to the exact same entity slot and generation.
+handle_eq(a: Handle, b: Handle) -> bool = a.id == b.id && a.gen == b.gen;
+
+/// Bit-packs [h] into a single 64-bit integer `(gen << 32) | (id & 0xFFFF_FFFF)`.
+handle_pack(h: Handle) -> int = bitOr(shl(h.gen, ECS_CFG[#genShift]), bitAnd(h.id, ECS_CFG[#idMask]));
+
+/// Unpacks a 64-bit packed integer produced by [handle_pack] back into a [Handle].
+handle_unpack(raw: int) -> Handle = Handle(
+    id: bitAnd(raw, ECS_CFG[#idMask]),
+    gen: shr(raw, ECS_CFG[#genShift]),
+);
+
+/// Creates an empty generational [EntityPool].
+entity_pool_new() -> EntityPool = EntityPool(gens: [], alive: [], free_ids: [], alive_count: 0);
+
+/// Returns the number of currently live entities in [pool].
+entity_alive_count(pool: EntityPool) -> int = pool.alive_count;
+
+/// Returns the total entity slot capacity allocated so far in [pool].
+entity_capacity(pool: EntityPool) -> int = pool.gens.len;
+
+/// Returns `true` iff [h] is valid, within bounds, marked alive, and matches the slot's current generation.
+entity_is_alive(pool: EntityPool, h: Handle) -> bool = if !handle_is_valid(h) || h.id >= pool.gens.len {
+    false
+} else { bool_get(pool.alive, h.id) && arr_get(pool.gens, h.id, 0) == h.gen };
+
+/// Allocates a new live entity [Handle], recycling a freed slot (LIFO) when available.
+entity_spawn(pool: EntityPool) -> SpawnResult = match pool.free_ids.pop() {
+    #empty -> {
+        id = pool.gens.len;
+        gen = ECS_CFG[#genStart];
+        p1 = EntityPool(
+            gens: pool.gens.push(gen),
+            alive: pool.alive.push(true),
+            free_ids: [],
+            alive_count: pool.alive_count + 1,
+        );
+        SpawnResult(pool: p1, handle: Handle(id:, gen:))
+    },
+    pair -> {
+        id = pair[1];
+        gen = arr_get(pool.gens, id, ECS_CFG[#genStart]);
+        p1 = EntityPool(
+            gens: pool.gens,
+            alive: bool_set(pool.alive, id, true),
+            free_ids: pair[0],
+            alive_count: pool.alive_count + 1,
+        );
+        SpawnResult(pool: p1, handle: Handle(id:, gen:))
+    },
+};
+
+/// Despawns [h], bumping its slot generation to invalidate stale handles and pushing its slot to `free_ids`.
+entity_despawn(pool: EntityPool, h: Handle) -> EntityPool | EcsErr = if !handle_is_valid(h) {
+    #invalidHandle
+} else if h.id >= pool.gens.len { #staleHandle } else if !bool_get(pool.alive, h.id)
+    || arr_get(pool.gens, h.id, 0) != h.gen { #staleHandle } else {
+    next_gen = arr_get(pool.gens, h.id, ECS_CFG[#genStart]) + 1;
+    EntityPool(
+        gens: arr_set(pool.gens, h.id, next_gen),
+        alive: bool_set(pool.alive, h.id, false),
+        free_ids: pool.free_ids.push(h.id),
+        alive_count: pool.alive_count - 1,
+    )
+};
+
+/// Allocates an empty flat `@unboxed` [PackedStore] storing [elem_words] (`1..=65535`) words per component.
+store_new(elem_words: int) -> PackedStore | EcsErr = if elem_words <= 0
+    || elem_words > ECS_CFG[#maxElemWords] { #invalidLayout } else {
+    mk_store(elem_words, elem_words * ECS_CFG[#wordBytes], 0, [], [], [], [])
+};
+
+/// Allocates an empty packed `f32` [PackedStore] (`elem_words = 1`, `elem_bytes = 4` bytes/element).
+store_new_f32() -> PackedStore = mk_store(1, ECS_CFG[#f32Bytes], 0, [], [], [], []);
+
+/// Returns the number of packed components currently stored in [s].
+store_len(s: PackedStore) -> int = s.len;
+
+/// Returns the inline word stride (`elem_words`) per component in [s].
+store_elem_words(s: PackedStore) -> int = s.elem_words;
+
+/// Returns exact logical backing payload size in bytes (`len * elem_bytes`).
+store_backing_bytes(s: PackedStore) -> int = s.len * s.elem_bytes;
+
+/// Resolves [h] to its packed dense index in O(1), rejecting missing or stale-generation handles.
+store_dense_index(s: PackedStore, h: Handle) -> int | EcsErr {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else { pos }
+}
+
+/// Returns `true` iff [s] holds a component for [h] with an exact matching generation.
+store_has(s: PackedStore, h: Handle) -> bool = resolve_pos(s, h) >= 0;
+
+/// Returns the [Handle] stored at packed dense index [dense_pos].
+store_handle_at(s: PackedStore, dense_pos: int) -> Handle | EcsErr = if dense_pos < 0 || dense_pos >= s.len {
+    #outOfBounds
+} else { Handle(id: arr_get(s.dense_ids, dense_pos, -1), gen: arr_get(s.dense_gens, dense_pos, 0)) };
+
+/// Inserts or overwrites component [fields] (`fields.len == elem_words`) for [h] in O(1) amortized time.
+store_insert(s: PackedStore, h: Handle, fields: [int]) -> PackedStore | EcsErr = if !handle_is_valid(h) {
+    #invalidHandle
+} else if fields.len != s.elem_words { #invalidLayout } else {
+    sp0 = grow_sparse(s.sparse, h.id);
+    cur_pos = arr_get(sp0, h.id, ECS_CFG[#absent]);
+    if cur_pos >= 0 && cur_pos < s.len && arr_get(s.dense_ids, cur_pos, -1) == h.id {
+        gens1 = arr_set(s.dense_gens, cur_pos, h.gen);
+        data1 = copy_words(s.data, cur_pos * s.elem_words, fields, 0, s.elem_words);
+        mk_store(s.elem_words, s.elem_bytes, s.len, sp0, s.dense_ids, gens1, data1)
+    } else {
+        pos = s.len;
+        sp1 = arr_set(sp0, h.id, pos);
+        ids1 = s.dense_ids.push(h.id);
+        gens1 = s.dense_gens.push(h.gen);
+        data1 = append_words(s.data, fields, s.elem_words);
+        mk_store(s.elem_words, s.elem_bytes, pos + 1, sp1, ids1, gens1, data1)
+    }
+};
+
+/// Convenience 1-word insert for scalar `int` or raw bit-word components.
+store_insert_word(s: PackedStore, h: Handle, val: int) -> PackedStore | EcsErr = store_insert(s, h, [val]);
+
+/// Convenience packed `f32` insert narrowing IEEE-754 `f64` [val] to canonical `u32` float32 bits.
+store_insert_f32(s: PackedStore, h: Handle, val: f64) -> PackedStore | EcsErr = if s.elem_words != 1
+    || s.elem_bytes != ECS_CFG[#f32Bytes] { #invalidLayout } else {
+    store_insert(s, h, [rt_f64_to_f32_bits(val)])
+};
+
+/// Reads field [field_off] directly at packed dense index [dense_pos] (zero sparse indirection).
+store_get_dense_field(s: PackedStore, dense_pos: int, field_off: int) -> int | EcsErr = if dense_pos < 0
+    || dense_pos >= s.len
+    || field_off < 0
+    || field_off >= s.elem_words { #outOfBounds } else {
+    arr_get(s.data, dense_pos * s.elem_words + field_off, 0)
+};
+
+/// Reads field [field_off] of [h]'s component in O(1).
+store_get_field(s: PackedStore, h: Handle, field_off: int) -> int | EcsErr = if field_off < 0
+    || field_off >= s.elem_words { #outOfBounds } else {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else { arr_get(s.data, pos * s.elem_words + field_off, 0) }
+};
+
+/// Reads all `elem_words` inline fields of [h]'s component in O(`elem_words`).
+store_get_elem(s: PackedStore, h: Handle) -> [int] | EcsErr {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else {
+        base = pos * s.elem_words;
+        loop j {
+            initial .out: [int] = [];
+            while j < s.elem_words;
+            out*.push(arr_get(s.data, base + j, 0));
+        }.out
+    }
+}
+
+/// Reads a packed `f32` component for [h], widened to canonical IEEE-754 `f64`.
+store_get_f32(s: PackedStore, h: Handle) -> f64 | EcsErr = if s.elem_words != 1
+    || s.elem_bytes != ECS_CFG[#f32Bytes] { #invalidLayout } else {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else { rt_f32_bits_to_f64(arr_get(s.data, pos, 0)) }
+};
+
+/// Mutates field [field_off] at packed dense index [dense_pos] (unique-RC in-place, CoW if shared).
+store_set_dense_field(s: PackedStore, dense_pos: int, field_off: int, val: int) -> PackedStore
+    | EcsErr = if dense_pos < 0 || dense_pos >= s.len || field_off < 0 || field_off >= s.elem_words {
+    #outOfBounds
+} else { with_data(s, arr_set(s.data, dense_pos * s.elem_words + field_off, val)) };
+
+/// Mutates field [field_off] of [h]'s component in O(1) (unique-RC in-place, CoW if shared).
+store_set_field(s: PackedStore, h: Handle, field_off: int, val: int) -> PackedStore | EcsErr = if field_off
+    < 0
+    || field_off >= s.elem_words { #outOfBounds } else {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else { store_set_dense_field(s, pos, field_off, val) }
+};
+
+/// Overwrites all `elem_words` fields of [h]'s component in O(`elem_words`).
+store_set_elem(s: PackedStore, h: Handle, fields: [int]) -> PackedStore | EcsErr = if fields.len
+    != s.elem_words { #invalidLayout } else {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else {
+        with_data(s, copy_words(s.data, pos * s.elem_words, fields, 0, s.elem_words))
+    }
+};
+
+/// Mutates a packed `f32` component for [h] (unique-RC in-place, CoW if shared).
+store_set_f32(s: PackedStore, h: Handle, val: f64) -> PackedStore | EcsErr = if s.elem_words != 1
+    || s.elem_bytes != ECS_CFG[#f32Bytes] { #invalidLayout } else {
+    store_set_field(s, h, 0, rt_f64_to_f32_bits(val))
+};
+
+/// O(1) swap-remove of [h]: swaps the last dense component into [h]'s dense slot and shrinks the tail.
+store_remove(s: PackedStore, h: Handle) -> PackedStore | EcsErr {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else {
+        last = s.len - 1;
+        w = s.elem_words;
+        if pos < last {
+            last_id = arr_get(s.dense_ids, last, -1);
+            last_gen = arr_get(s.dense_gens, last, 0);
+            ids1 = pop_int_tail(arr_set(s.dense_ids, pos, last_id));
+            gens1 = pop_int_tail(arr_set(s.dense_gens, pos, last_gen));
+            sp1 = arr_set(arr_set(s.sparse, last_id, pos), h.id, ECS_CFG[#absent]);
+            data1 = pop_n_words(copy_words(s.data, pos * w, s.data, last * w, w), w);
+            mk_store(w, s.elem_bytes, last, sp1, ids1, gens1, data1)
+        } else {
+            sp1 = arr_set(s.sparse, h.id, ECS_CFG[#absent]);
+            mk_store(
+                w,
+                s.elem_bytes,
+                last,
+                sp1,
+                pop_int_tail(s.dense_ids),
+                pop_int_tail(s.dense_gens),
+                pop_n_words(s.data, w),
+            )
+        }
+    }
+}
+
+/// Pillar 3 auto swap-out: extracts [h]'s component words and zeroes its slot to preserve unique RC.
+store_take_slot(s: PackedStore, h: Handle) -> SlotLease | EcsErr {
+    pos = resolve_pos(s, h);
+    if pos < 0 { pos_err(pos) } else {
+        base = pos * s.elem_words;
+        val = loop j {
+            initial .out: [int] = [];
+            while j < s.elem_words;
+            out*.push(arr_get(s.data, base + j, 0));
+        }.out;
+        s1 = with_data(s, zero_words(s.data, base, s.elem_words));
+        SlotLease(store: s1, handle: h, dense_pos: pos, value: val, taken: true)
+    }
+}
+
+/// Pillar 3 slot commit: writes [new_fields] back into [lease]'s dense slot in O(1).
+store_put_slot(lease: SlotLease, new_fields: [int]) -> PackedStore | EcsErr = if !lease.taken {
+    #slotTaken
+} else if new_fields.len != lease.store.elem_words { #invalidLayout } else if lease.dense_pos < 0
+    || lease.dense_pos >= lease.store.len { #outOfBounds } else {
+    s = lease.store;
+    with_data(s, copy_words(s.data, lease.dense_pos * s.elem_words, new_fields, 0, s.elem_words))
+};
+
+/// Pillar 3 fail-safe restore: writes [lease.value] back to [lease.dense_pos] without leaking.
+store_restore_slot(lease: SlotLease) -> PackedStore = if !lease.taken
+    || lease.dense_pos < 0
+    || lease.dense_pos >= lease.store.len { lease.store } else {
+    s = lease.store;
+    with_data(s, copy_words(s.data, lease.dense_pos * s.elem_words, lease.value, 0, s.elem_words))
+};
+
+/// Pillar 4 zero-copy `@borrowed` read-only slice view pinning `s.data` via Perceus RC (CoW on mutation).
+store_borrowed_slice(s: PackedStore) -> BorrowedSlice = BorrowedSlice(
+    len: s.len,
+    elem_words: s.elem_words,
+    elem_bytes: s.elem_bytes,
+    byte_len: s.len * s.elem_bytes,
+    words: s.data,
+);
+
+/// Initializes a sequential dense [QueryIter] over all packed entries in [s].
+query_iter_new(s: PackedStore) -> QueryIter = QueryIter(cursor: 0, count: s.len);
+
+/// Advances [it] by one packed entry in [s], returning `#empty` once exhausted.
+query_iter_next(s: PackedStore, it: QueryIter) -> QueryStep | EcsErr = if it.cursor < 0
+    || it.cursor >= it.count
+    || it.cursor >= s.len { #empty } else {
+    pos = it.cursor;
+    h = Handle(id: arr_get(s.dense_ids, pos, -1), gen: arr_get(s.dense_gens, pos, 0));
+    QueryStep(iter: QueryIter(cursor: pos + 1, count: it.count), handle: h, dense_pos: pos)
+};
+
+/// Collects all [Handle]s present in [driver] that also exist with matching generation in [other].
+local filter_handles_1(driver: PackedStore, other: PackedStore) -> [Handle] = loop i {
+    initial .out: [Handle] = [];
+    while i < driver.len;
+    h = Handle(id: arr_get(driver.dense_ids, i, -1), gen: arr_get(driver.dense_gens, i, 0));
+    if store_has(other, h) { out*.push(h) } else {
+        out' = out;
+    };
+}.out;
+
+/// Collects all [Handle]s present in [driver] that also exist in both [o1] and [o2].
+local filter_handles_2(driver: PackedStore, o1: PackedStore, o2: PackedStore) -> [Handle] = loop i {
+    initial .out: [Handle] = [];
+    while i < driver.len;
+    h = Handle(id: arr_get(driver.dense_ids, i, -1), gen: arr_get(driver.dense_gens, i, 0));
+    if store_has(o1, h) && store_has(o2, h) { out*.push(h) } else {
+        out' = out;
+    };
+}.out;
+
+/// 2-store intersection query scanning the smaller dense store and probing the larger store in O(1).
+query2_handles(a: PackedStore, b: PackedStore) -> [Handle] = if a.len <= b.len {
+    filter_handles_1(a, b)
+} else { filter_handles_1(b, a) };
+
+/// 3-store intersection query scanning the smallest dense store and probing the other two in O(1).
+query3_handles(a: PackedStore, b: PackedStore, c: PackedStore) -> [Handle] = if a.len <= b.len
+    && a.len <= c.len { filter_handles_2(a, b, c) } else if b.len <= c.len {
+    filter_handles_2(b, a, c)
+} else { filter_handles_2(c, a, b) };
+
+/// Verifies all bijective sparse/dense structural invariants of [s].
+query_check_invariants(s: PackedStore) -> bool {
+    ok_sizes = s.elem_words > 0
+        && s.len >= 0
+        && s.dense_ids.len == s.len
+        && s.dense_gens.len == s.len
+        && s.data.len == s.len * s.elem_words;
+    if !ok_sizes { false } else {
+        ok_dense = loop i {
+            initial .ok = true;
+            while i < s.len && ok;
+            id = arr_get(s.dense_ids, i, -1);
+            gen = arr_get(s.dense_gens, i, 0);
+            ok' = id >= 0 && gen >= ECS_CFG[#genStart] && arr_get(s.sparse, id, -1) == i;
+        }.ok;
+        ok_sparse = loop id {
+            initial .ok = ok_dense;
+            while id < s.sparse.len && ok;
+            p = arr_get(s.sparse, id, ECS_CFG[#absent]);
+            ok' = if p == ECS_CFG[#absent] { true } else {
+                p >= 0 && p < s.len && arr_get(s.dense_ids, p, -1) == id
+            };
+        }.ok;
+        ok_sparse
+    }
+}
