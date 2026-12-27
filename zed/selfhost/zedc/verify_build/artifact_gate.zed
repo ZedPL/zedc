@@ -1,0 +1,373 @@
+//! Fail-closed verification-to-artifact binding gate (`zed/selfhost/zedc/verify_build/artifact_gate.zed`,
+//! `PortCaps = []`, lean decoupled imports).
+//!
+//! Enforces `CODEX_AUDIT.md` `C2` (P0) before any binary write can occur:
+//! - Rejects unsupported non-`x86_64-linux` verified targets, unsafe output paths, and invalid snapshots.
+//! - Under `--verified-only`, rejects ANY fallback, non-verified path, zero TCB certs, or non-empty fallback
+//!   ledger BEFORE emitting any artifact.
+//! - Audits ELF64 object & executable headers, `.shstrtab` DWARF sections (`--no-dwarf`/`--strip`),
+//!   `--max-size-bytes`, non-empty `.text`, and exact `.text` code containment from verified `.o` to linked
+//!   `ET_EXEC`.
+//! - Seals a BLAKE3 + SHA-256 [VerifiedArtifactAttestation] binding source snapshot, verified `.o`, and
+//!   emitted output bytes, and independently verifies attestations against raw bytes.
+
+PortCaps = [];
+
+import codegen.s1_core.str_util.{fmt_int};
+import driver.pure_zed_be.link.{validate_x64_elf64_header};
+import hash.hasher.{hasher_with_domain};
+import zedc.verify_build.elf64_audit.{
+    extract_elf64_obj_text,
+    has_dwarf_section_elf64,
+    hash_artifact_blake3_lean,
+};
+import zedc_full.cli_sha256.{sha256_bytes_hex};
+
+local type Str = Utf8String;
+
+/// Domain separation tag for sealed verification-to-artifact attestations.
+local ATTEST_DOMAIN = "zedc.verify_build.attestation.v1";
+
+/// Verified compilation pipeline outcome status fed into the artifact binding gate.
+type VerifiedBuildStatus = #vbVerifiedOk | #vbFallback(Str);
+
+/// Input evidence bundle describing a candidate verified build or `emit-obj` output prior to emission.
+struct VerifiedBuildEvidence {
+    file_name: Str,
+    out_path: Str,
+    target_slug: Str,
+    is_x64_linux: bool,
+    verified_only: bool,
+    is_exec: bool,
+    status: VerifiedBuildStatus,
+    pipeline_path: Str,
+    tcb_certs_verified: int,
+    fallback_count: int,
+    source_snapshot_blake3: Str,
+    obj_bytes: [int],
+    out_bytes: [int],
+    strip: bool,
+    no_dwarf: bool,
+    size_budget: int,
+}
+
+/// Cryptographically sealed binding between immutable source snapshot, verified `.o`, and emitted artifact.
+struct VerifiedArtifactAttestation {
+    file_name: Str,
+    out_path: Str,
+    target_slug: Str,
+    pipeline_path: Str,
+    is_exec: bool,
+    is_verified_ok: bool,
+    tcb_certs_verified: int,
+    obj_bytes_len: int,
+    out_bytes_len: int,
+    source_snapshot_blake3: Str,
+    verified_obj_blake3: Str,
+    verified_obj_sha256: Str,
+    emitted_blake3: Str,
+    emitted_sha256: Str,
+    attestation_digest: Str,
+}
+
+/// Fail-closed rejection taxonomy returned BEFORE any output write callback is invoked.
+type VerifyGateError = #unsupportedVerifiedTarget(Str)
+    | #rejectedTransformation(Str)
+    | #emptyArtifact
+    | #invalidSourceSnapshot(Str)
+    | #digestBindingMismatch(Str)
+    | #artifactAuditFailed(Str)
+    | #unsafeOutputPath(Str)
+    | #emitWriteFailed(Str);
+
+/// Structured outcome of [emit_verified_artifact_gated] explicitly recording whether any write occurred.
+struct GatedEmitOutcome {
+    ok: bool,
+    wrote_output: bool,
+    attestation: VerifiedArtifactAttestation | #none,
+    error: VerifyGateError | #none,
+}
+
+/// Formats [err] into an actionable single-line diagnostic.
+format_verify_gate_error(err: VerifyGateError) -> Str = match err {
+    #unsupportedVerifiedTarget(m) -> "unsupported verified target: " ++ m,
+    #rejectedTransformation(m) -> "rejected verified transformation: " ++ m,
+    #emptyArtifact -> "refusing to emit empty artifact",
+    #invalidSourceSnapshot(m) -> "invalid source snapshot: " ++ m,
+    #digestBindingMismatch(m) -> "verified artifact binding mismatch: " ++ m,
+    #artifactAuditFailed(m) -> "artifact audit failed: " ++ m,
+    #unsafeOutputPath(m) -> "unsafe artifact output path: " ++ m,
+    #emitWriteFailed(m) -> "artifact write failed: " ++ m,
+};
+
+/// Returns `true` iff [s] is a 64-character lowercase hexadecimal digest.
+is_valid_hex64(s: Str) -> bool = s.byte_len == 64
+    && loop i {
+        initial .ok = true;
+        while i < s.byte_len && ok;
+        b = s.byte_at(i);
+        ok' = b >= 48 && b <= 57 || b >= 97 && b <= 102;
+    }.ok;
+
+/// Returns `true` iff byte arrays [a] and [b] are bit-for-bit identical.
+local bytes_equal(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = a[i] == b[i];
+    }.ok;
+
+/// Returns `true` iff every element of [bs] lies in `0..=255`.
+local bytes_in_u8_range(bs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < bs.len && ok;
+    b = bs[i];
+    ok' = b >= 0 && b <= 255;
+}.ok;
+
+/// Returns `true` iff non-empty [needle] occurs contiguously inside [hay].
+local bytes_contains_subseq(hay: [int], needle: [int]) -> bool = if needle.len == 0 || needle.len > hay.len {
+    false
+} else {
+    lim = hay.len - needle.len;
+    loop i {
+        initial .hit = false;
+        while i <= lim && !hit;
+        if hay[i] == needle[0] {
+            m = loop j {
+                initial .ok = true;
+                while j < needle.len && ok;
+                ok' = hay[i + j] == needle[j];
+            }.ok;
+            if m {
+                hit' = true;
+            };
+        };
+    }.hit
+};
+
+/// Validates [out_path] is non-empty, NUL-free, does not overwrite [in_path], and does not target `.zed`.
+validate_safe_artifact_path(in_path: Str, out_path: Str) -> #ok | #err(VerifyGateError) {
+    has_nul = loop i {
+        initial .bad = false;
+        while i < out_path.byte_len && !bad;
+        if out_path.byte_at(i) == 0 {
+            bad' = true;
+        };
+    }.bad;
+    if out_path.byte_len == 0 || has_nul {
+        #err(#unsafeOutputPath("output path is empty or contains NUL"))
+    } else if out_path.lower().ends_with(".zed") {
+        #err(#unsafeOutputPath("refusing to overwrite Zed source file `" ++ out_path ++ "`"))
+    } else if in_path != "" && out_path == in_path {
+        #err(#unsafeOutputPath("refusing to overwrite input path `" ++ out_path ++ "`"))
+    } else { #ok }
+}
+
+/// Validates target, transformation status, TCB certs, and snapshot digest prior to binary auditing.
+local check_evidence_policy(ev: VerifiedBuildEvidence) -> #ok | #err(VerifyGateError) = if !ev.is_x64_linux {
+    #err(
+        #unsupportedVerifiedTarget(
+            "verified pipeline requires `x86_64-linux`, got `" ++ ev.target_slug ++ "`",
+        ),
+    )
+} else {
+    match validate_safe_artifact_path(ev.file_name, ev.out_path) {
+        #err(e) -> #err(e),
+        #ok -> if !is_valid_hex64(ev.source_snapshot_blake3) {
+            #err(#invalidSourceSnapshot("missing or malformed 64-hex source snapshot BLAKE3 digest"))
+        } else if ev.verified_only {
+            match ev.status {
+                #vbFallback(reason) -> #err(
+                    #rejectedTransformation("fallback under --verified-only: " ++ reason),
+                ),
+                #vbVerifiedOk -> if ev.pipeline_path != "verified_x64_full" {
+                    #err(
+                        #rejectedTransformation(
+                            "non-verified pipeline path `" ++ ev.pipeline_path ++ "` under --verified-only",
+                        ),
+                    )
+                } else if ev.tcb_certs_verified <= 0 {
+                    #err(#rejectedTransformation("zero TCB certificates verified under --verified-only"))
+                } else if ev.fallback_count > 0 {
+                    #err(
+                        #rejectedTransformation(
+                            "non-empty fallback ledger ("
+                                ++ fmt_int(ev.fallback_count)
+                                ++ ") under --verified-only",
+                        ),
+                    )
+                } else { #ok },
+            }
+        } else { #ok },
+    }
+};
+
+/// Audits ELF64 object & output bytes, size budget, `.shstrtab` DWARF hygiene, and `.text` binding.
+local audit_verified_elf_binding(ev: VerifiedBuildEvidence) -> #ok | #err(VerifyGateError) {
+    if ev.obj_bytes.len == 0 || ev.out_bytes.len == 0 {
+        return #err(#emptyArtifact);
+    };
+    if !bytes_in_u8_range(ev.obj_bytes) || !bytes_in_u8_range(ev.out_bytes) {
+        return #err(#artifactAuditFailed("artifact contains out-of-range byte"));
+    };
+    if ev.size_budget > 0 && ev.out_bytes.len > ev.size_budget {
+        return #err(
+            #artifactAuditFailed(
+                "emitted binary ("
+                    ++ fmt_int(ev.out_bytes.len)
+                    ++ " bytes) exceeds --max-size-bytes ("
+                    ++ fmt_int(ev.size_budget)
+                    ++ " bytes)",
+            ),
+        );
+    };
+    code = match extract_elf64_obj_text(ev.obj_bytes) {
+        #err(m) -> {
+            return #err(#artifactAuditFailed(m));
+        },
+        #ok(c) -> c,
+    };
+    if !ev.is_exec {
+        if !bytes_equal(ev.obj_bytes, ev.out_bytes) {
+            return #err(#digestBindingMismatch("emit-obj output bytes diverge from verified ELF64 object"));
+        };
+    } else {
+        match validate_x64_elf64_header(ev.out_bytes) {
+            #err(m) -> {
+                return #err(#artifactAuditFailed("linked ELF64 header invalid: " ++ m));
+            },
+            #ok -> if ev.out_bytes[16] != 2 || ev.out_bytes[17] != 0 {
+                return #err(#artifactAuditFailed("linked executable expected e_type ET_EXEC"));
+            } else if !bytes_contains_subseq(ev.out_bytes, code) {
+                return #err(
+                    #digestBindingMismatch(
+                        "linked executable does not contain verified object `.text` bytes",
+                    ),
+                );
+            },
+        };
+    };
+    if ev.no_dwarf || ev.strip {
+        match has_dwarf_section_elf64(ev.out_bytes) {
+            #err(m) -> #err(#artifactAuditFailed("ELF64 DWARF section check failed: " ++ m)),
+            #ok(has_dbg) -> if has_dbg {
+                #err(
+                    #artifactAuditFailed(
+                        "unexpected DWARF `.debug_`/`.zdebug_` section under --no-dwarf/--strip",
+                    ),
+                )
+            } else { #ok },
+        }
+    } else { #ok }
+}
+
+/// Computes the canonical framed BLAKE3 attestation digest over all binding fields of [att].
+compute_attestation_digest(att: VerifiedArtifactAttestation) -> Str = hasher_with_domain(ATTEST_DOMAIN)
+    .write_str(att.file_name)
+    .write_str(att.out_path)
+    .write_str(att.target_slug)
+    .write_str(att.pipeline_path)
+    .write_bool(att.is_exec)
+    .write_bool(att.is_verified_ok)
+    .write_u64(max(0, att.tcb_certs_verified))
+    .write_u64(max(0, att.obj_bytes_len))
+    .write_u64(max(0, att.out_bytes_len))
+    .write_str(att.source_snapshot_blake3)
+    .write_str(att.verified_obj_blake3)
+    .write_str(att.verified_obj_sha256)
+    .write_str(att.emitted_blake3)
+    .write_str(att.emitted_sha256).finish.to_hex;
+
+/// Validates all verification, policy, audit, and `.text` containment invariants on [ev] and seals a
+/// cryptographic [VerifiedArtifactAttestation], failing closed BEFORE any write on any defect.
+validate_and_seal_verified_artifact(ev: VerifiedBuildEvidence) -> #ok(VerifiedArtifactAttestation)
+    | #err(VerifyGateError) = match check_evidence_policy(ev) {
+    #err(e) -> #err(e),
+    #ok -> match audit_verified_elf_binding(ev) {
+        #err(e) -> #err(e),
+        #ok -> {
+            obj_b3 = hash_artifact_blake3_lean(ev.obj_bytes);
+            obj_sha = sha256_bytes_hex(ev.obj_bytes);
+            out_b3 = if ev.is_exec then hash_artifact_blake3_lean(ev.out_bytes) else obj_b3;
+            out_sha = if ev.is_exec then sha256_bytes_hex(ev.out_bytes) else obj_sha;
+            seed = VerifiedArtifactAttestation(
+                file_name: ev.file_name,
+                out_path: ev.out_path,
+                target_slug: ev.target_slug,
+                pipeline_path: ev.pipeline_path,
+                is_exec: ev.is_exec,
+                is_verified_ok: ev.status is #vbVerifiedOk,
+                tcb_certs_verified: ev.tcb_certs_verified,
+                obj_bytes_len: ev.obj_bytes.len,
+                out_bytes_len: ev.out_bytes.len,
+                source_snapshot_blake3: ev.source_snapshot_blake3,
+                verified_obj_blake3: obj_b3,
+                verified_obj_sha256: obj_sha,
+                emitted_blake3: out_b3,
+                emitted_sha256: out_sha,
+                attestation_digest: "",
+            );
+            #ok(seed with { attestation_digest = compute_attestation_digest(seed) })
+        },
+    },
+};
+
+/// Gates artifact emission behind [validate_and_seal_verified_artifact], invoking [write_fn] ONLY when every
+/// verification and audit check passes (NEVER writing bytes on any rejected transformation or audit error).
+emit_verified_artifact_gated(
+    ev: VerifiedBuildEvidence,
+    write_fn: (Str, [int]) -> #ok | #err(Str),
+) -> GatedEmitOutcome = match validate_and_seal_verified_artifact(ev) {
+    #err(ge) -> GatedEmitOutcome(ok: false, wrote_output: false, attestation: #none, error: ge),
+    #ok(att) -> match write_fn(ev.out_path, ev.out_bytes) {
+        #err(werr) -> GatedEmitOutcome(
+            ok: false,
+            wrote_output: false,
+            attestation: #none,
+            error: #emitWriteFailed(werr),
+        ),
+        #ok -> GatedEmitOutcome(ok: true, wrote_output: true, attestation: att, error: #none),
+    },
+};
+
+/// Independently verifies [att] against raw `(obj_bytes, out_bytes, snapshot_b3)`, detecting any single-byte
+/// tampering of the verified object, linked executable, source snapshot, or attestation digest.
+verify_attestation_against_bytes(
+    att: VerifiedArtifactAttestation,
+    obj_bytes: [int],
+    out_bytes: [int],
+    snapshot_b3: Str,
+) -> #ok | #err(VerifyGateError) {
+    if att.source_snapshot_blake3 != snapshot_b3 {
+        #err(#digestBindingMismatch("source snapshot BLAKE3 mismatch"))
+    } else if att.obj_bytes_len != obj_bytes.len || att.out_bytes_len != out_bytes.len {
+        #err(#digestBindingMismatch("artifact byte length mismatch"))
+    } else if att.verified_obj_blake3 != hash_artifact_blake3_lean(obj_bytes)
+        || att.verified_obj_sha256 != sha256_bytes_hex(obj_bytes) {
+        #err(#digestBindingMismatch("verified object digest mismatch"))
+    } else if att.emitted_blake3 != hash_artifact_blake3_lean(out_bytes)
+        || att.emitted_sha256 != sha256_bytes_hex(out_bytes) {
+        #err(#digestBindingMismatch("emitted artifact digest mismatch"))
+    } else if att.attestation_digest != compute_attestation_digest(att) {
+        #err(#digestBindingMismatch("sealed attestation digest mismatch"))
+    } else { #ok }
+}
+
+/// Renders a single deterministic text binding line exposing output path, byte count, verified object digest,
+/// linked output digest, source snapshot digest, and sealed attestation digest (`CODEX_AUDIT C2`).
+render_attestation_binding_line(att: VerifiedArtifactAttestation) -> Str = "artifact-binding: out="
+    ++ att.out_path
+    ++ " kind="
+    ++ (if att.is_exec then "elf64-exec" else "elf64-obj")
+    ++ " bytes="
+    ++ fmt_int(att.out_bytes_len)
+    ++ " blake3="
+    ++ att.emitted_blake3
+    ++ " verified_obj_blake3="
+    ++ att.verified_obj_blake3
+    ++ " source_snapshot_blake3="
+    ++ att.source_snapshot_blake3
+    ++ " attestation="
+    ++ att.attestation_digest
+    ++ "\n";
