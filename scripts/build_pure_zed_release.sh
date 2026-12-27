@@ -457,6 +457,28 @@ dylib_ext_for_target() {
   esac
 }
 
+backend_dynlib_format_for_target() {
+  local tgt="$1"
+  case "$tgt" in
+    *-linux) echo "elf" ;;
+    *-macos) echo "macho" ;;
+    *-windows) echo "pe" ;;
+    wasm32-*|wasm32) echo "wasm" ;;
+    *) die "unsupported backend dynlib format for target: ${tgt}" ;;
+  esac
+}
+
+backend_dynlib_arch_for_target() {
+  local tgt="$1"
+  case "$tgt" in
+    x86_64-*|x64-*) echo "x86_64" ;;
+    aarch64-*|arm64-*) echo "arm64" ;;
+    riscv64-*) echo "riscv64" ;;
+    wasm32-*|wasm32) echo "auto" ;;
+    *) die "unsupported backend dynlib arch for target: ${tgt}" ;;
+  esac
+}
+
 zabi_isa_id_for_target() {
   local tgt="$1"
   case "$tgt" in
@@ -1177,16 +1199,32 @@ stage_backend_dynlibs_bundle() {
   local build_dir="$4"
   local tag_name="${5:-}"
   local compiler_bin="${6:-}"
-  local dylib_ext backends_dir stub_dir stem
+  local dylib_ext norm_stage_dir backends_dir stub_dir stem
+  norm_stage_dir="$stage_dir"
+  while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
+    norm_stage_dir="${norm_stage_dir%/}"
+  done
+  [ -n "$norm_stage_dir" ] || norm_stage_dir="/"
+  case "$norm_stage_dir" in
+    bin|./bin|*/bin)
+      die "refusing to stage backend dynlibs under bin/lib/zed/backends (pass release prefix, not bin/: ${stage_dir})"
+      ;;
+  esac
   dylib_ext="$(dylib_ext_for_target "$target_id")"
-  backends_dir="${stage_dir}/lib/zed/backends"
+  backends_dir="${norm_stage_dir}/lib/zed/backends"
   stub_dir="${build_dir}/backend_dynlibs_src"
   mkdir -p "$backends_dir" "$stub_dir"
 
   if [ -f "$BUILD_BACKEND_DYNLIBS_SCRIPT" ] \
-    && { ! is_wasi_target "$target_id" || grep -q 'wasm32' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; }; then
-    echo "==> Building 12 canonical backend/OS dylibs (${target_id}) via scripts/build_backend_dynlibs.sh..." >&2
-    local -a bd_args=(--target "$target_id" --out-dir "$backends_dir")
+    && { ! is_wasi_target "$target_id" || grep -q -- '--format' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; }; then
+    local bd_format bd_arch
+    bd_format="$(backend_dynlib_format_for_target "$target_id")"
+    bd_arch="$(backend_dynlib_arch_for_target "$target_id")"
+    echo "==> Building 12 canonical backend/OS dylibs (${target_id}, format=${bd_format}, arch=${bd_arch}) via scripts/build_backend_dynlibs.sh..." >&2
+    local -a bd_args=(--out-dir "$norm_stage_dir" --format "$bd_format")
+    if [ "$bd_arch" != "auto" ] && grep -q -- '--arch' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
+      bd_args+=(--arch "$bd_arch")
+    fi
     if [ -n "$cc_bin" ] && grep -q -- '--cc' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
       bd_args+=(--cc "$cc_bin")
     fi
@@ -1196,11 +1234,29 @@ stage_backend_dynlibs_bundle() {
     if [ -n "$tag_name" ] && grep -q -- '--tag' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
       bd_args+=(--tag "$tag_name")
     fi
+    local bd_path="$PATH"
+    local real_clang=""
+    if [ "$bd_format" = "macho" ] && [ "$(uname -s 2>/dev/null || echo Linux)" != "Darwin" ] \
+      && real_clang="$(command -v clang 2>/dev/null)"; then
+      # Upstream Clang enables -fstack-protector by default for *-apple-darwin targets even
+      # under -ffreestanding; inject -fno-stack-protector so freestanding ld64.lld -dylib links
+      # cleanly without libSystem ___stack_chk_{fail,guard}.
+      local wrap_dir="${stub_dir}/macho_clang_wrap"
+      mkdir -p "$wrap_dir"
+      cat > "${wrap_dir}/clang" <<'EOF'
+#!/usr/bin/env sh
+exec "$ZED_REAL_CLANG_FOR_MACHO_DYNLIB" -fno-stack-protector "$@"
+EOF
+      chmod 0755 "${wrap_dir}/clang"
+      bd_path="${wrap_dir}:${PATH}"
+    fi
+    PATH="$bd_path" \
+    ZED_REAL_CLANG_FOR_MACHO_DYNLIB="$real_clang" \
     ZED_TARGET="$target_id" \
     ZED_BACKENDS_OUT_DIR="$backends_dir" \
     ZED_COMPILER="$compiler_bin" \
     CC="$cc_bin" \
-      bash "$BUILD_BACKEND_DYNLIBS_SCRIPT" "${bd_args[@]}"
+      bash "$BUILD_BACKEND_DYNLIBS_SCRIPT" "${bd_args[@]}" >&2
   elif is_wasi_target "$target_id"; then
     echo "==> Staging 12 canonical ZABI v1 .wasm backend/OS modules into ${backends_dir}..." >&2
     for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
@@ -1214,6 +1270,7 @@ stage_backend_dynlibs_bundle() {
     done
   fi
 
+  [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
   verify_canonical_backends_staged "$backends_dir" "$dylib_ext"
   echo "==> Staged 12 canonical backend/OS dylibs (${target_id}): ${backends_dir}/libzed_{be,os}_*${dylib_ext}" >&2
 }
@@ -1258,10 +1315,14 @@ package_release_archive() {
   local target_id="$2"
   local tag_name="$3"
   local out_dir="$4"
-  local stage_parent stage_base ext="" dylib_ext archive_path
-  stage_dir="${stage_dir%/}"
+  local stage_parent stage_base ext="" dylib_ext archive_path stem
+  while [ "$stage_dir" != "/" ] && [ "${stage_dir%/}" != "$stage_dir" ]; do
+    stage_dir="${stage_dir%/}"
+  done
   [ -d "$stage_dir" ] || die "stage directory not found: ${stage_dir}"
+  [ ! -e "$stage_dir/bin/lib" ] || die "forbidden bin/lib directory present in ${stage_dir}"
   mkdir -p "$out_dir"
+  out_dir="$(cd "$out_dir" && pwd)"
 
   dylib_ext="$(dylib_ext_for_target "$target_id")"
   if is_wasi_target "$target_id"; then
@@ -1313,27 +1374,41 @@ PY
       local zip_list
       zip_list="$(unzip -Z1 "$archive_path" 2>/dev/null || true)"
       if [ -n "$zip_list" ]; then
-        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/lib/zed/backends/libzed_be_x64.dll" || die "archive missing backend dylibs: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
+        if printf '%s\n' "$zip_list" | grep -Eq '(^|/)bin/lib(/|$)'; then
+          die "archive contains forbidden bin/lib path: ${archive_path}"
+        fi
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+        for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}.dll" \
+            || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
+        done
       fi
     fi
   else
     local tar_list
     tar_list="$(tar -tJf "$archive_path")"
+    if printf '%s\n' "$tar_list" | grep -Eq '(^|/)bin/lib(/|$)'; then
+      die "archive contains forbidden bin/lib path: ${archive_path}"
+    fi
     if is_wasi_target "$target_id"; then
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc.wasm" || die "archive missing bin/zedc.wasm: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc-cross.wasm" || die "archive missing bin/zedc-cross.wasm: ${archive_path}"
-      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_be_x64.wasm" || die "archive missing backend wasm modules: ${archive_path}"
-      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_os_wasi.wasm" || die "archive missing OS wasm modules: ${archive_path}"
+      for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+        printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}.wasm" \
+          || die "archive missing canonical backend/OS wasm ${stem}.wasm: ${archive_path}"
+      done
     else
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc" || die "archive missing bin/zedc: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc-cross" || die "archive missing bin/zedc-cross: ${archive_path}"
-      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_be_x64${dylib_ext}" || die "archive missing backend dylibs: ${archive_path}"
-      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/libzed_os_linux${dylib_ext}" || die "archive missing OS dylibs: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
+      for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+        printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}${dylib_ext}" \
+          || die "archive missing canonical backend/OS dylib ${stem}${dylib_ext}: ${archive_path}"
+      done
     fi
   fi
   echo "==> Packaged release archive (${target_id}): ${archive_path}" >&2

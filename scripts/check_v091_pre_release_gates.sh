@@ -4,11 +4,12 @@
 # grammar parity, and zedpl branding checks.
 #
 # Usage:
-#   scripts/check_v091_pre_release_gates.sh [--with-lean] [--fail-fast] [--help]
+#   scripts/check_v091_pre_release_gates.sh [--with-lean] [--with-live-e2e] [--fail-fast] [--help]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WITH_LEAN=0
+WITH_LIVE_E2E=0
 FAIL_FAST=0
 
 usage() {
@@ -21,17 +22,19 @@ Runs all non-network pre-v0.9.1 release invariants and CI packaging-and-scripts 
   3. Zero leftover legacy branding outside @ZedLang handle
   4. ZABI v1 dynlib modules (zed/lib/dynlib/), OS dynlib bridge (os_dynlib.zed),
      packaging/install.sh non-bin/lib prefix normalization, & release.yml YAML validity
-  5. Shell script syntax checks (bash -n / sh -n across packaging/ and scripts/)
-  6. Packaging test suites (packaging/tests/test_*.mjs + mise-asdf/test_list_all.sh)
-  7. Script test suites (scripts/tests/test_*.{sh,mjs} + test_codemod_v091_grammar.py)
-  8. TextMate grammar verification & byte-identical VS Code extension sync
-  9. Offline docs/site test suite (ZED_OFFLINE=1 npm test)
- 10. Fail-closed test discovery manifest, exit-code audit, and script self-tests
+  5. v0.9.1 Option-2 E2E harness & Genie W1/W2/W3/L2/ZED-014 RTG static/manifest gates
+  6. Shell script syntax checks (bash -n / sh -n across packaging/ and scripts/)
+  7. Packaging test suites (packaging/tests/test_*.mjs + mise-asdf/test_list_all.sh)
+  8. Script test suites (scripts/tests/test_*.{sh,mjs} + test_codemod_v091_grammar.py)
+  9. TextMate grammar verification & byte-identical VS Code extension sync
+ 10. Offline docs/site test suite (ZED_OFFLINE=1 npm test)
+ 11. Fail-closed test discovery manifest, exit-code audit, and script self-tests
 
 Options:
-  --with-lean   Also execute scripts/tests/test_lean_audit_l2_l3.mjs (requires Lean 4)
-  --fail-fast   Stop immediately on the first failing gate
-  -h, --help    Show this help message and exit
+  --with-lean      Also execute scripts/tests/test_lean_audit_l2_l3.mjs (requires Lean 4)
+  --with-live-e2e  Also execute live-compiler Option-2 E2E harnesses (requires /tmp/stage2_latest)
+  --fail-fast      Stop immediately on the first failing gate
+  -h, --help       Show this help message and exit
 EOF
 }
 
@@ -39,6 +42,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --with-lean)
       WITH_LEAN=1
+      shift
+      ;;
+    --with-live-e2e)
+      WITH_LIVE_E2E=1
       shift
       ;;
     --fail-fast)
@@ -202,7 +209,11 @@ check_install_sh_prefix_normalization() {
   cmp -s "$inst_ps1" "$site_ps1" || { echo "packaging/install.ps1 differs from docs/site/install.ps1" >&2; return 1; }
 
   # Static check: trailing slash stripping + trailing /bin leaf -> dirname prefix (never bin/lib)
-  grep -Fq 'NORM_INSTALL_DIR="${INSTALL_DIR%/}"' "$inst_sh" || { echo "install.sh missing trailing-slash normalization" >&2; return 1; }
+  if ! grep -Fq 'NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"' "$inst_sh" \
+    && ! grep -Fq 'NORM_INSTALL_DIR="${INSTALL_DIR%/}"' "$inst_sh"; then
+    echo "install.sh missing trailing-slash normalization" >&2
+    return 1
+  fi
   grep -Fq 'case "$(basename "$NORM_INSTALL_DIR")" in' "$inst_sh" || { echo "install.sh missing basename bin normalization" >&2; return 1; }
   grep -Fq 'bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;' "$inst_sh" || { echo "install.sh missing dirname prefix extraction for bin" >&2; return 1; }
   grep -Fq '$PrefixDir = Split-Path -Path $TrimmedInstallDir -Parent' "$inst_ps1" || { echo "install.ps1 missing parent prefix extraction for bin" >&2; return 1; }
@@ -247,14 +258,17 @@ check_install_sh_prefix_normalization() {
   local case_spec inst_dir expected_prefix
   for case_spec in \
     "${sandbox}/home/.local/bin:${sandbox}/home/.local" \
-    "${sandbox}/custom/bin/:${sandbox}/custom"; do
+    "${sandbox}/custom/bin/:${sandbox}/custom" \
+    "${sandbox}/multi/bin///:${sandbox}/multi"; do
     inst_dir="${case_spec%%:*}"
     expected_prefix="${case_spec##*:}"
     HOME="${sandbox}/home" \
     ZED_VERSION="v0.9.1" \
     ZED_INSTALL_DIR="$inst_dir" \
     ZED_DOWNLOAD_BASE_URL="file://${sandbox}/srv" \
+    ZED_REQUIRE_CROSS=1 \
     ZED_REQUIRE_RT_SHIM=1 \
+    ZED_REQUIRE_BACKENDS=1 \
       sh "$inst_sh" >/dev/null
     [ -x "${expected_prefix}/bin/zedc" ] || { echo "missing installed ${expected_prefix}/bin/zedc" >&2; return 1; }
     [ -s "${expected_prefix}/lib/zed/rt_shim.o" ] || { echo "missing sibling ${expected_prefix}/lib/zed/rt_shim.o" >&2; return 1; }
@@ -422,7 +436,127 @@ check_docs_site() {
   (cd "${REPO_ROOT}/docs/site" && ZED_OFFLINE=1 npm test)
 }
 
-# 1-5. Core pre-v0.9.1 invariants, ZABI v1 dynlib/prefix/YAML gates & syntax checks
+check_option2_two_binary_release_e2e_manifest() {
+  local script="${REPO_ROOT}/scripts/tests/test_two_binary_release_e2e.sh"
+  local dlopen="${REPO_ROOT}/scripts/tests/test_two_binary_live_dlopen.sh"
+  local builder="${REPO_ROOT}/scripts/build_backend_dynlibs.sh"
+  local f tok
+  for f in "$script" "$dlopen" "$builder"; do
+    [ -s "$f" ] || { echo "missing or empty Option-2 script: ${f}" >&2; return 1; }
+    [ -x "$f" ] || { echo "Option-2 script missing +x permission: ${f}" >&2; return 1; }
+    bash -n "$f"
+  done
+  for tok in \
+    'host_main.zed' \
+    'cross_main.zed' \
+    'scripts/build_backend_dynlibs.sh' \
+    'packaging/install.sh' \
+    'E_HOST_ONLY_COMPILER' \
+    '--list-backends' \
+    'lib/zed/backends' \
+    'bin/lib'; do
+    grep -Fq -- "$tok" "$script" || {
+      echo "test_two_binary_release_e2e.sh missing required Option-2 invariant token: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified scripts/tests/test_two_binary_release_e2e.sh (+ test_two_binary_live_dlopen.sh & build_backend_dynlibs.sh; +x, bash -n clean)"
+}
+
+check_option2_kintex7_circuits_e2e_manifest() {
+  local script="${REPO_ROOT}/scripts/tests/test_kintex7_circuits_e2e.sh"
+  local summary_rtg="${REPO_ROOT}/zed/backend/fpga_kintex7/circuits/tests/k7_all_circuits_summary_rtg_tests.zed"
+  [ -s "$script" ] || { echo "missing or empty: scripts/tests/test_kintex7_circuits_e2e.sh" >&2; return 1; }
+  [ -x "$script" ] || { echo "scripts/tests/test_kintex7_circuits_e2e.sh missing +x permission" >&2; return 1; }
+  [ -s "$summary_rtg" ] || { echo "missing or empty: ${summary_rtg}" >&2; return 1; }
+  bash -n "$script"
+  local tok
+  for tok in \
+    'k7_all_circuits_summary_rtg_tests.zed' \
+    'test_zed_kintex7_to_verilator.sh' \
+    'xc7frames2bit' \
+    'verilator' \
+    'iverilog' \
+    'ZED_S1_VERIFY_LIVE_ZERO=1'; do
+    grep -Fq -- "$tok" "$script" || {
+      echo "test_kintex7_circuits_e2e.sh missing required Kintex-7 E2E token: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified scripts/tests/test_kintex7_circuits_e2e.sh (+ k7_all_circuits_summary_rtg_tests.zed; +x, bash -n clean)"
+}
+
+check_option2_full_matrix_manifest() {
+  local script="${REPO_ROOT}/scripts/tests/test_v091_option2_full_matrix.sh"
+  [ -s "$script" ] || { echo "missing or empty: scripts/tests/test_v091_option2_full_matrix.sh" >&2; return 1; }
+  [ -x "$script" ] || { echo "scripts/tests/test_v091_option2_full_matrix.sh missing +x permission" >&2; return 1; }
+  bash -n "$script"
+  local tok
+  for tok in \
+    'test_two_binary_live_dlopen.sh' \
+    'check_lean_proofs.sh' \
+    'zed/backend/plugins/tests/' \
+    'zed/backend/os_plugins/tests/' \
+    'zed/lib/dynlib_v2/tests/' \
+    'zed/backend/fpga_kintex7/circuits/tests/' \
+    'V091_OPTION2_FULL_MATRIX_SUMMARY:'; do
+    grep -Fq -- "$tok" "$script" || {
+      echo "test_v091_option2_full_matrix.sh missing required matrix token: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified scripts/tests/test_v091_option2_full_matrix.sh (+x, bash -n clean)"
+}
+
+check_genie_w1_w2_wasm_rtg_manifest() {
+  local rtg="${REPO_ROOT}/zed/selfhost/stage1_driver/tests/wasm_embed_map_set_split_f64minmax_rtg_tests.zed"
+  [ -s "$rtg" ] || { echo "missing or empty Genie W1+W2 RTG suite: ${rtg}" >&2; return 1; }
+  local lines
+  lines="$(wc -l < "$rtg" | tr -d '[:space:]')"
+  [ "$lines" -le 495 ] || { echo "Genie W1+W2 RTG suite exceeds 495 lines (${lines}): ${rtg}" >&2; return 1; }
+  local tok
+  for tok in \
+    'PortCaps = [];' \
+    'main() -> int' \
+    'stage1_driver.wasm_rt_embed' \
+    'stage1_driver.wasm_rt_embed_coll' \
+    's1_f64_min' \
+    's1_f64_max' \
+    'validate_core_module' \
+    'validate_wasip1_module'; do
+    grep -Fq -- "$tok" "$rtg" || {
+      echo "wasm_embed_map_set_split_f64minmax_rtg_tests.zed missing required Genie W1+W2 token: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified zed/selfhost/stage1_driver/tests/wasm_embed_map_set_split_f64minmax_rtg_tests.zed (Genie W1+W2, ${lines}L, PortCaps=[])"
+}
+
+check_genie_w3_l2_zed014_rtg_manifest() {
+  local rtg="${REPO_ROOT}/zed/selfhost/stage1_driver/tests/genie_w3_l2_zed014_rtg_tests.zed"
+  [ -s "$rtg" ] || { echo "missing or empty Genie W3+L2+ZED-014 RTG suite: ${rtg}" >&2; return 1; }
+  local lines
+  lines="$(wc -l < "$rtg" | tr -d '[:space:]')"
+  [ "$lines" -le 495 ] || { echo "Genie W3+L2+ZED-014 RTG suite exceeds 495 lines (${lines}): ${rtg}" >&2; return 1; }
+  local tok
+  for tok in \
+    'PortCaps = [];' \
+    'main() -> int' \
+    'zedc_full.stage1_build_route' \
+    'stage1_driver.lower_mix_static_pred' \
+    'os_getcwd' \
+    'test_w3_wasm_standalone_route' \
+    'test_l2_rel_workspace_load' \
+    'test_zed014_static_pred_structs'; do
+    grep -Fq -- "$tok" "$rtg" || {
+      echo "genie_w3_l2_zed014_rtg_tests.zed missing required Genie W3+L2+ZED-014 token: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified zed/selfhost/stage1_driver/tests/genie_w3_l2_zed014_rtg_tests.zed (Genie W3+L2+ZED-014, ${lines}L, PortCaps=[])"
+}
+
+# 1-6. Core pre-v0.9.1 invariants, ZABI v1 dynlib/prefix/YAML, Option-2 E2E/Genie manifests & syntax checks
 run_gate "release-notes:docs/RELEASE_NOTES_v0.9.1.md" check_release_notes
 run_gate "bootstrap-safety:DEFAULT_BOOTSTRAP_TAG=v0.9.0" check_bootstrap_tag_safety
 run_gate "version-sync:build_pure_zed_release.sh" bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" check-version-sync
@@ -431,6 +565,11 @@ run_gate "zabi:zed/lib/dynlib-v1-modules" check_zabi_dynlib_modules
 run_gate "zabi:zed/selfhost/zedc_full/os_dynlib.zed" check_os_dynlib_bridge
 run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
 run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
+run_gate "option2-e2e:scripts/tests/test_two_binary_release_e2e.sh" check_option2_two_binary_release_e2e_manifest
+run_gate "option2-e2e:scripts/tests/test_kintex7_circuits_e2e.sh" check_option2_kintex7_circuits_e2e_manifest
+run_gate "option2-e2e:scripts/tests/test_v091_option2_full_matrix.sh" check_option2_full_matrix_manifest
+run_gate "genie-rtg:wasm_embed_map_set_split_f64minmax_rtg_tests.zed" check_genie_w1_w2_wasm_rtg_manifest
+run_gate "genie-rtg:genie_w3_l2_zed014_rtg_tests.zed" check_genie_w3_l2_zed014_rtg_manifest
 run_gate "shell-syntax:packaging+scripts" check_shell_syntax
 
 # 5. Packaging test suites (dynamic glob)
@@ -446,14 +585,26 @@ for t in "${pkg_tests[@]}"; do
 done
 run_gate "packaging:packaging/mise-asdf/test_list_all.sh" bash "${REPO_ROOT}/packaging/mise-asdf/test_list_all.sh"
 
-# 6. Script test suites (dynamic glob + codemod Python suite)
+# 8. Script test suites (dynamic glob + codemod Python suite)
 sh_tests=("${REPO_ROOT}"/scripts/tests/test_*.sh)
 if [ "${#sh_tests[@]}" -eq 0 ]; then
   echo "error: no scripts/tests/test_*.sh files found" >&2
   exit 1
 fi
 for t in "${sh_tests[@]}"; do
+  base="$(basename "$t")"
   rel="${t#"${REPO_ROOT}/"}"
+  case "$base" in
+    test_two_binary_live_dlopen.sh|\
+    test_two_binary_release_e2e.sh|\
+    test_kintex7_circuits_e2e.sh|\
+    test_v091_option2_full_matrix.sh)
+      if [ "$WITH_LIVE_E2E" -eq 0 ]; then
+        echo "==> [SKIP] ${rel} (live-compiler Option-2 E2E harness; verified statically above, pass --with-live-e2e to execute)"
+        continue
+      fi
+      ;;
+  esac
   run_gate "scripts:${rel}" bash "$t"
 done
 
