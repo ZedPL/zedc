@@ -30,7 +30,12 @@ import tarfile
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
+import shlex
 import zipfile
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -65,6 +70,11 @@ FORBIDDEN_BIN_LIB_RE = re.compile(
     r"(?:^|[^A-Za-z0-9_])(?:usr/)?bin[\\/]lib(?:64)?(?:[\\/]|$)|%\{_bindir\}/lib|\$out/bin/lib",
     re.IGNORECASE,
 )
+BINDIR_ALIAS_RE = re.compile(
+    r"(?:\$\{(?:BINDIR|BIN_DIR|out_bin|ZED_INSTALL_DIR)\}|\$(?:BINDIR|BIN_DIR|out_bin|ZED_INSTALL_DIR)|%\{_bindir\})",
+    re.IGNORECASE,
+)
+INSTALL_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\bthen\s+|\bdo\s+)(?:cp|install|mv|mkdir|ln)\b")
 ZEDLANG_RE = re.compile(r"zedlang", re.IGNORECASE)
 
 
@@ -97,59 +107,257 @@ def run_cmd(
     )
 
 
+def strip_hash_comment_line(line: str) -> str:
+    """Strip `# ...` comments outside single/double quotes (preserving `${#...}` and `$#`)."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if ch == "#" and not in_single and not in_double:
+            prev = line[idx - 1] if idx > 0 else ""
+            if prev == "$" or (idx >= 2 and line[idx - 2 : idx] == "${"):
+                continue
+            return line[:idx]
+    return line
+
+
+def strip_hash_comments(text: str) -> str:
+    return "\n".join(strip_hash_comment_line(ln) for ln in text.splitlines())
+
+
+def strip_nix_comments(text: str) -> str:
+    """Strip Nix `# ...` line comments and `/* ... */` block comments outside strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_dq = False
+    in_indented = False
+    two_sq = "'" * 2
+    three_sq = "'" * 3
+    while i < n:
+        if in_dq:
+            ch = text[i]
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_indented:
+            if text[i : i + 3] == three_sq or text[i : i + 3] == two_sq + "$":
+                out.append(text[i : i + 3])
+                i += 3
+                continue
+            if text[i : i + 2] == two_sq:
+                out.append(two_sq)
+                in_indented = False
+                i += 2
+                continue
+            out.append(text[i])
+            i += 1
+            continue
+        if text[i] == '"':
+            in_dq = True
+            out.append('"')
+            i += 1
+            continue
+        if text[i : i + 2] == two_sq:
+            in_indented = True
+            out.append(two_sq)
+            i += 2
+            continue
+        if text[i : i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append("\n" * text[i : end + 2].count("\n"))
+            i = end + 2
+            continue
+        if text[i] == "#":
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def load_yaml_dict(path: Path, label: str, errors: list[str]) -> dict | None:
+    if yaml is None:
+        errors.append(f"{label}: PyYAML is required for structured YAML validation")
+        return None
+    try:
+        doc = yaml.safe_load(read_text(path))
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"{label}: invalid YAML: {exc}")
+        return None
+    if not isinstance(doc, dict):
+        errors.append(f"{label}: YAML document is empty or not a mapping (possibly commented out)")
+        return None
+    return doc
+
+
+def is_disabled_if(cond: object) -> bool:
+    if cond is None:
+        return False
+    if isinstance(cond, bool):
+        return not cond
+    s = str(cond).strip()
+    if s.startswith("${{") and s.endswith("}}"):
+        s = s[3:-2].strip()
+    low = s.lower()
+    if low in ("false", "0", "no"):
+        return True
+    if re.search(r"(?:^|&&)\s*false\b|\bfalse\s*&&", low):
+        return True
+    return False
+
+
+def get_active_workflow_job(doc: dict, job_id: str, label: str, errors: list[str]) -> dict | None:
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        errors.append(f"{label}: missing top-level 'jobs' mapping")
+        return None
+    job = jobs.get(job_id)
+    if not isinstance(job, dict):
+        errors.append(f"{label}: missing required job {job_id!r}")
+        return None
+    if is_disabled_if(job.get("if")):
+        errors.append(f"{label}: job {job_id!r} is disabled via if: {job.get('if')!r}")
+        return None
+    return job
+
+
+def collect_active_step_runs(steps: object) -> str:
+    if not isinstance(steps, list):
+        return ""
+    chunks: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict) or is_disabled_if(step.get("if")):
+            continue
+        run_val = step.get("run")
+        if isinstance(run_val, str):
+            chunks.append(strip_hash_comments(run_val))
+    return "\n".join(chunks)
+
+
+def assert_wasm_validate_unbypassed(
+    shell_text: str,
+    required_targets: list[str],
+    label: str,
+    errors: list[str],
+) -> None:
+    """Verify `wasm-validate` runs on every target without `true || wasm-validate` or `|| true` bypasses."""
+    valid_lines: list[str] = []
+    for raw_line in strip_hash_comments(shell_text).splitlines():
+        line = raw_line.strip()
+        if not line or "wasm-validate" not in line:
+            continue
+        if re.search(r"\|\|\s*wasm-validate\b", line):
+            errors.append(f"{label}: bypassed wasm-validate (preceded by '||'): {line}")
+            continue
+        if re.search(r"\bwasm-validate\b[^;\n]*\|\|\s*(?:true|:)\b", line):
+            errors.append(f"{label}: bypassed wasm-validate (followed by '|| true'): {line}")
+            continue
+        valid_lines.append(line)
+    joined = "\n".join(valid_lines)
+    if not valid_lines:
+        errors.append(f"{label}: missing active unbypassed 'wasm-validate' invocation")
+        return
+    for tgt in required_targets:
+        if tgt not in joined:
+            errors.append(f"{label}: missing unbypassed wasm-validate for {tgt!r}")
+
+
 def assert_contains_all(text: str, needles: tuple[str, ...] | list[str], label: str, errors: list[str]) -> None:
     for needle in needles:
         if needle not in text:
             errors.append(f"{label}: missing expected token {needle!r}")
 
 
-def assert_no_forbidden_bin_lib_install(text: str, label: str, errors: list[str]) -> None:
-    """Ensure a manifest/template does not install into a forbidden bin/lib path.
-
-    Ignores explicit negative-guard lines (e.g., `test ! -e`, `die`, `throw`, `ERROR`, `refusing`,
-    `NEVER`, `forbidden`, `Disallowed`, comments).
-    """
-    guard_markers = (
-        "test ! -e",
-        "! -e ",
-        "Test-Path",
-        "forbidden",
-        "refusing",
-        "Disallowed",
-        "Unexpected nested",
-        "NEVER",
-        "ERROR:",
-        "grep -Eq",
-        "existsSync",
-        ".Contains(",
-        "*/bin/lib",
-    )
-    for lineno, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith("//"):
-            continue
-        if any(m in line for m in guard_markers):
-            continue
-        if FORBIDDEN_BIN_LIB_RE.search(line):
-            errors.append(f"{label}:{lineno}: forbidden bin/lib path reference: {stripped}")
-
-
 def normalize_posix_path(raw: str) -> str:
-    """Mirror P54 POSIX normalization (collapse slashes, strip trailing slashes)."""
-    collapsed = re.sub(r"/+", "/", raw)
+    """Mirror P54 POSIX normalization (collapse slashes, resolve `/./`, strip trailing slashes)."""
+    s = raw.replace("\\", "/")
+    collapsed = re.sub(r"/+", "/", s)
+    while "/./" in collapsed:
+        collapsed = collapsed.replace("/./", "/")
+    if collapsed.endswith("/."):
+        collapsed = collapsed[:-2] or "/"
     while collapsed != "/" and collapsed.endswith("/"):
         collapsed = collapsed[:-1]
     return collapsed or "/"
 
 
 def is_forbidden_bin_lib_path(raw: str) -> bool:
-    """Return True if a POSIX or Windows path resolves into bin/lib or bin/lib64."""
-    norm = normalize_posix_path(raw.replace("\\", "/")).lower()
+    """Return True if a POSIX, Windows, or variable-prefixed path resolves into bin/lib or bin/lib64."""
+    expanded = BINDIR_ALIAS_RE.sub("bin", raw)
+    norm = normalize_posix_path(expanded).lower()
     parts = [p for p in norm.split("/") if p]
     for i in range(len(parts) - 1):
         if parts[i] == "bin" and parts[i + 1] in ("lib", "lib64"):
             return True
     return False
+
+
+def assert_no_forbidden_bin_lib_install(text: str, label: str, errors: list[str]) -> None:
+    """Ensure a manifest/template does not install into a forbidden bin/lib path.
+
+    Drops comments BEFORE scanning, normalizes paths (collapsing `//`, `/./`, and `${BINDIR}`),
+    and only skips explicit negative-guard statements (never install/copy commands).
+    """
+    guard_markers = (
+        "test ! -e",
+        "! -e ",
+        "Test-Path",
+        "-match ",
+        "grep -Eq",
+        "grep -Fq",
+        "existsSync",
+        ".Contains(",
+        "*/bin/lib",
+        'echo "ERROR:',
+        "echo 'ERROR:",
+        'printf "ERROR:',
+        "printf 'ERROR:",
+        "die ",
+        "throw ",
+    )
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        code_line = strip_hash_comment_line(raw_line)
+        if code_line.lstrip().startswith("//"):
+            continue
+        stripped = code_line.strip()
+        if not stripped:
+            continue
+        is_install_cmd = bool(INSTALL_CMD_RE.search(stripped))
+        if not is_install_cmd and any(m in stripped for m in guard_markers):
+            continue
+        norm_line = normalize_posix_path(BINDIR_ALIAS_RE.sub("bin", stripped))
+        hit = bool(FORBIDDEN_BIN_LIB_RE.search(norm_line))
+        if not hit:
+            for tok in re.split(r"""[\s"'=;,()<>]+""", stripped):
+                if tok and ("/" in tok or "\\" in tok) and is_forbidden_bin_lib_path(tok):
+                    hit = True
+                    break
+        if hit:
+            errors.append(f"{label}:{lineno}: forbidden bin/lib path reference: {stripped}")
 
 
 def detect_host_target() -> tuple[str, str]:
@@ -410,26 +618,48 @@ def render_manifests_to_temp(repo_root: Path, version: str, tmp_dir: Path) -> tu
 def check_ch01_github_release_deb_rpm(repo_root: Path, tmp_dir: Path) -> CheckResult:
     errors: list[str] = []
     details: list[str] = []
-    nfpm = read_text(repo_root / "packaging/nfpm.yaml")
-    release_yml = read_text(repo_root / ".github/workflows/release.yml")
-
-    for tool in BINS_4:
-        assert_contains_all(nfpm, [f'dst: "/usr/bin/{tool}"'], "packaging/nfpm.yaml", errors)
-    assert_contains_all(
-        nfpm,
-        [
-            'dst: "/usr/lib/zed/backends/"',
-            'packager: "deb"',
-            'dst: "/usr/lib64/zed/backends/"',
-            'packager: "rpm"',
-            'dst: "/usr/lib/zed/rt_shim.o"',
-            'dst: "/usr/share/zed/rt_shim.c"',
-        ],
-        "packaging/nfpm.yaml",
-        errors,
-    )
+    nfpm_path = repo_root / "packaging/nfpm.yaml"
+    nfpm = read_text(nfpm_path)
+    nfpm_doc = load_yaml_dict(nfpm_path, "packaging/nfpm.yaml", errors)
+    if nfpm_doc is not None:
+        contents = nfpm_doc.get("contents")
+        if not isinstance(contents, list):
+            errors.append("packaging/nfpm.yaml: missing 'contents' list")
+        else:
+            dst_set = {str(c.get("dst", "")) for c in contents if isinstance(c, dict)}
+            for tool in BINS_4:
+                if f"/usr/bin/{tool}" not in dst_set:
+                    errors.append(f"packaging/nfpm.yaml: missing contents dst '/usr/bin/{tool}'")
+            for req_dst in ("/usr/lib/zed/rt_shim.o", "/usr/share/zed/rt_shim.c"):
+                if req_dst not in dst_set:
+                    errors.append(f"packaging/nfpm.yaml: missing contents dst {req_dst!r}")
+            has_deb_be = any(
+                isinstance(c, dict) and c.get("dst") == "/usr/lib/zed/backends/" and c.get("packager") == "deb"
+                for c in contents
+            )
+            has_rpm_be = any(
+                isinstance(c, dict) and c.get("dst") == "/usr/lib64/zed/backends/" and c.get("packager") == "rpm"
+                for c in contents
+            )
+            if not has_deb_be:
+                errors.append("packaging/nfpm.yaml: missing deb /usr/lib/zed/backends/ entry")
+            if not has_rpm_be:
+                errors.append("packaging/nfpm.yaml: missing rpm /usr/lib64/zed/backends/ entry")
     assert_no_forbidden_bin_lib_install(nfpm, "packaging/nfpm.yaml", errors)
-    assert_contains_all(release_yml, ["publish_github_release:", "SHA256SUMS.txt", "attest-build-provenance"], "release.yml", errors)
+
+    rel_doc = load_yaml_dict(repo_root / ".github/workflows/release.yml", "release.yml", errors)
+    if rel_doc is not None:
+        pub_job = get_active_workflow_job(rel_doc, "publish_github_release", "release.yml", errors)
+        if pub_job is not None:
+            steps = pub_job.get("steps") or []
+            active_runs = collect_active_step_runs(steps)
+            active_uses = "\n".join(
+                str(s.get("uses", "")) for s in steps if isinstance(s, dict) and not is_disabled_if(s.get("if"))
+            )
+            if "SHA256SUMS.txt" not in active_runs:
+                errors.append("release.yml:publish_github_release missing SHA256SUMS.txt in active steps")
+            if "attest-build-provenance" not in active_uses:
+                errors.append("release.yml:publish_github_release missing attest-build-provenance step")
 
     # Dry-run postinstall.sh + preremove.sh
     for script_rel in ("packaging/scripts/postinstall.sh", "packaging/scripts/preremove.sh"):
@@ -456,17 +686,134 @@ def check_ch01_github_release_deb_rpm(repo_root: Path, tmp_dir: Path) -> CheckRe
     return CheckResult("ch01_github_release_deb_rpm", not errors, details, errors)
 
 
+def _parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+    """Parse non-comment Dockerfile instructions with backslash continuations joined."""
+    instructions: list[tuple[str, str]] = []
+    buf = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        full = (buf + stripped).strip()
+        buf = ""
+        parts = full.split(None, 1)
+        if parts:
+            instructions.append((parts[0].upper(), parts[1].strip() if len(parts) > 1 else ""))
+    if buf.strip():
+        parts = buf.strip().split(None, 1)
+        if parts:
+            instructions.append((parts[0].upper(), parts[1].strip() if len(parts) > 1 else ""))
+    return instructions
+
+
+def _parse_copy_src_dst(args: str) -> tuple[list[str], str] | None:
+    raw = args.strip()
+    if raw.startswith("["):
+        try:
+            arr = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(arr, list) and len(arr) >= 2:
+            return [str(x) for x in arr[:-1]], str(arr[-1])
+        return None
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    non_flags = [t for t in toks if not t.startswith("--")]
+    if len(non_flags) < 2:
+        return None
+    return non_flags[:-1], non_flags[-1]
+
+
 def check_ch02_oci_docker(repo_root: Path) -> CheckResult:
     errors: list[str] = []
     dockerfile = read_text(repo_root / "packaging/Dockerfile")
+    instructions = _parse_dockerfile_instructions(dockerfile)
+
+    copied_files: dict[str, str] = {}
+    copied_dirs: list[tuple[str, str]] = []
+    run_scripts: list[str] = []
+    entrypoint_bins: list[str] = []
+
+    for op, rest in instructions:
+        if op == "COPY":
+            parsed = _parse_copy_src_dst(rest)
+            if not parsed:
+                errors.append(f"packaging/Dockerfile: unparseable COPY instruction: {rest}")
+                continue
+            srcs, dst = parsed
+            norm_dst = normalize_posix_path(dst)
+            for s in srcs:
+                norm_s = normalize_posix_path(s)
+                if dst.endswith("/") or norm_s.endswith("/lib/zed") or norm_dst == "/usr/local/lib/zed":
+                    copied_dirs.append((norm_s, norm_dst))
+                    if norm_s.endswith("/rt_shim.c"):
+                        copied_files[f"{norm_dst}/rt_shim.c"] = norm_s
+                else:
+                    copied_files[norm_dst] = norm_s
+        elif op == "RUN":
+            run_scripts.append(strip_hash_comments(rest))
+        elif op == "ENTRYPOINT":
+            if rest.startswith("["):
+                try:
+                    ep = json.loads(rest)
+                except json.JSONDecodeError:
+                    errors.append(f"packaging/Dockerfile: invalid ENTRYPOINT JSON: {rest}")
+                    ep = []
+                if isinstance(ep, list) and ep:
+                    entrypoint_bins.append(normalize_posix_path(str(ep[0])))
+            elif rest:
+                entrypoint_bins.append(normalize_posix_path(rest.split()[0]))
+
     for tool in BINS_4:
-        assert_contains_all(dockerfile, [f"/usr/local/bin/{tool}"], "packaging/Dockerfile", errors)
-    assert_contains_all(dockerfile, ["/usr/local/lib/zed/backends", *CANONICAL_12_STEMS], "packaging/Dockerfile", errors)
-    assert_no_forbidden_bin_lib_install(dockerfile, "packaging/Dockerfile", errors)
+        dst = f"/usr/local/bin/{tool}"
+        if dst not in copied_files:
+            errors.append(f"packaging/Dockerfile: missing COPY for {dst}")
+        else:
+            src_base = copied_files[dst].rsplit("/", 1)[-1]
+            if src_base != tool:
+                errors.append(
+                    f"packaging/Dockerfile: {dst} copied from {copied_files[dst]!r} (expected {tool!r}; aliasing forbidden)"
+                )
+
+    has_lib_zed_copy = any(
+        d == "/usr/local/lib/zed" and (s.endswith("/lib/zed") or s == "lib/zed")
+        for s, d in copied_dirs
+    )
+    if not has_lib_zed_copy:
+        errors.append("packaging/Dockerfile: missing COPY of lib/zed/ (plugins and rt_shim.o) into /usr/local/lib/zed/")
+
+    rt_shim_dsts = [
+        d for d, s in copied_files.items() if s.endswith("/rt_shim.c") or s == "rt_shim.c" or d.endswith("/rt_shim.c")
+    ]
+    if "/usr/local/share/zed/rt_shim.c" not in rt_shim_dsts:
+        errors.append("packaging/Dockerfile: missing COPY of rt_shim.c into /usr/local/share/zed/rt_shim.c")
+    for wrong_dst in rt_shim_dsts:
+        if wrong_dst != "/usr/local/share/zed/rt_shim.c":
+            errors.append(f"packaging/Dockerfile: rt_shim.c copied to wrong folder {wrong_dst!r}")
+
+    if not entrypoint_bins:
+        errors.append("packaging/Dockerfile: missing ENTRYPOINT")
+    else:
+        ep_bin = entrypoint_bins[-1]
+        if ep_bin not in copied_files:
+            errors.append(f"packaging/Dockerfile: ENTRYPOINT {ep_bin!r} does not match any COPY destination")
+
+    all_runs = "\n".join(run_scripts)
+    assert_contains_all(all_runs, ["/usr/local/lib/zed/backends", *CANONICAL_12_STEMS], "packaging/Dockerfile:RUN", errors)
+    for alias_target in ("zedc-cross", "zedi", "zedsh"):
+        if re.search(rf"\b(?:cp|ln)\b[^\n;&|]*/zedc\b[^\n;&|]*/{alias_target}\b", all_runs):
+            errors.append(f"packaging/Dockerfile: RUN aliases zedc to {alias_target}")
+
+    assert_no_forbidden_bin_lib_install(strip_hash_comments(dockerfile), "packaging/Dockerfile", errors)
     return CheckResult(
         "ch02_oci_docker",
         not errors,
-        ["Dockerfile packages 4 bins in /usr/local/bin + 12 canonical plugins in /usr/local/lib/zed/backends"],
+        ["Dockerfile COPY/ENTRYPOINT/RUN structurally verified: 4 standalone bins + 12 plugins + rt_shim in canonical paths"],
         errors,
     )
 
@@ -630,18 +977,36 @@ def check_ch05_universal_installers(repo_root: Path, tmp_dir: Path, version: str
 
 def check_ch06_setup_zed_action(repo_root: Path) -> CheckResult:
     errors: list[str] = []
-    txt = read_text(repo_root / "packaging/setup-zed/action.yml")
-    assert_contains_all(
-        txt,
-        ["zedc", "zedc-cross", "zedi", "zedsh", "lib/zed/backends", r"lib\zed\backends", *CANONICAL_12_STEMS],
-        "packaging/setup-zed/action.yml",
-        errors,
-    )
-    assert_no_forbidden_bin_lib_install(txt, "packaging/setup-zed/action.yml", errors)
+    action_path = repo_root / "packaging/setup-zed/action.yml"
+    doc = load_yaml_dict(action_path, "packaging/setup-zed/action.yml", errors)
+    if doc is not None:
+        runs = doc.get("runs")
+        if not isinstance(runs, dict) or runs.get("using") != "composite":
+            errors.append("packaging/setup-zed/action.yml: expected runs.using == 'composite'")
+        else:
+            steps = runs.get("steps")
+            if not isinstance(steps, list) or not steps:
+                errors.append("packaging/setup-zed/action.yml: missing active runs.steps")
+            else:
+                active_runs = collect_active_step_runs(steps)
+                active_env = "\n".join(
+                    f"{k}={v}"
+                    for st in steps
+                    if isinstance(st, dict) and not is_disabled_if(st.get("if")) and isinstance(st.get("env"), dict)
+                    for k, v in st["env"].items()
+                )
+                combined = active_runs + "\n" + active_env
+                assert_contains_all(
+                    combined,
+                    ["zedc", "zedc-cross", "zedi", "zedsh", "lib/zed/backends", r"lib\zed\backends", *CANONICAL_12_STEMS],
+                    "packaging/setup-zed/action.yml",
+                    errors,
+                )
+                assert_no_forbidden_bin_lib_install(combined, "packaging/setup-zed/action.yml", errors)
     return CheckResult(
         "ch06_setup_zed_action",
         not errors,
-        ["setup-zed action verifies 4 bins + 12 canonical plugins in lib/zed/backends on Unix & Windows"],
+        ["setup-zed action YAML verified: 4 bins + 12 canonical plugins in lib/zed/backends on Unix & Windows"],
         errors,
     )
 
@@ -710,38 +1075,56 @@ def check_ch07_mise_asdf(repo_root: Path, tmp_dir: Path, version: str) -> CheckR
     )
 
 
+def _check_winget_job_steps(job: dict, label: str, errors: list[str], require_zip_checks: bool) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps:
+        errors.append(f"{label}: publish_winget has no steps")
+        return
+    found_releaser = False
+    for step in steps:
+        if not isinstance(step, dict) or is_disabled_if(step.get("if")):
+            continue
+        with_cfg = step.get("with")
+        if isinstance(with_cfg, dict) and with_cfg.get("identifier") == "ZedPL.Zed":
+            regex_val = str(with_cfg.get("installers-regex", ""))
+            if regex_val == r"zedpl-v.*-windows\.zip$":
+                found_releaser = True
+    if not found_releaser:
+        errors.append(
+            f"{label}: publish_winget missing active step with identifier='ZedPL.Zed' and installers-regex='zedpl-v.*-windows\\.zip$'"
+        )
+    if require_zip_checks:
+        active_runs = collect_active_step_runs(steps)
+        assert_contains_all(
+            active_runs,
+            ["bin/zedc.exe", "bin/zedc-cross.exe", "lib/zed/backends/libzed_be_", "lib/zed/backends/libzed_os_"],
+            f"{label}:publish_winget",
+            errors,
+        )
+
+
 def check_ch08_winget(repo_root: Path) -> CheckResult:
     errors: list[str] = []
-    rel = read_text(repo_root / ".github/workflows/release.yml")
-    single = read_text(repo_root / ".github/workflows/publish-single-channel.yml")
-    assert_contains_all(
-        rel,
-        [
-            "publish_winget:",
-            "identifier: ZedPL.Zed",
-            "installers-regex: 'zedpl-v.*-windows\\.zip$'",
-            "bin/zedc.exe",
-            "bin/zedc-cross.exe",
-            "lib/zed/backends/libzed_be_",
-            "lib/zed/backends/libzed_os_",
-        ],
-        "release.yml",
-        errors,
-    )
-    assert_contains_all(
-        single,
-        [
-            "publish_winget:",
-            "identifier: ZedPL.Zed",
-            "installers-regex: 'zedpl-v.*-windows\\.zip$'",
-        ],
+    rel_doc = load_yaml_dict(repo_root / ".github/workflows/release.yml", "release.yml", errors)
+    if rel_doc is not None:
+        job = get_active_workflow_job(rel_doc, "publish_winget", "release.yml", errors)
+        if job is not None:
+            _check_winget_job_steps(job, "release.yml", errors, require_zip_checks=True)
+
+    single_doc = load_yaml_dict(
+        repo_root / ".github/workflows/publish-single-channel.yml",
         "publish-single-channel.yml",
         errors,
     )
+    if single_doc is not None:
+        job = get_active_workflow_job(single_doc, "publish_winget", "publish-single-channel.yml", errors)
+        if job is not None:
+            _check_winget_job_steps(job, "publish-single-channel.yml", errors, require_zip_checks=False)
+
     return CheckResult(
         "ch08_winget",
         not errors,
-        ["WinGet (ZedPL.Zed) validated in release.yml & publish-single-channel.yml with non-bin/lib DLL assertions"],
+        ["WinGet (ZedPL.Zed) YAML-validated in release.yml & publish-single-channel.yml with active jobs and DLL assertions"],
         errors,
     )
 
@@ -968,52 +1351,94 @@ def check_ch13_chocolatey(rendered_dir: Path) -> CheckResult:
 
 def check_ch14_15_vscode_openvsx(repo_root: Path) -> CheckResult:
     errors: list[str] = []
-    wf = read_text(repo_root / ".github/workflows/publish-vscode-extension.yml")
-    rel = read_text(repo_root / ".github/workflows/release.yml")
+    wf_doc = load_yaml_dict(
+        repo_root / ".github/workflows/publish-vscode-extension.yml",
+        "publish-vscode-extension.yml",
+        errors,
+    )
+    rel_doc = load_yaml_dict(repo_root / ".github/workflows/release.yml", "release.yml", errors)
     pkg = json.loads(read_text(repo_root / "zed/tooling/vscode_ext/package.json"))
     if pkg.get("publisher") != "zedpl":
         errors.append(f"VS Code extension publisher expected 'zedpl', got {pkg.get('publisher')!r}")
-    assert_contains_all(wf, ["VSCE_PAT", "OVSX_PAT", "zedpl.zed-language-server"], "publish-vscode-extension.yml", errors)
-    assert_contains_all(rel, ["publish_vscode_extension:", "publish-vscode-extension.yml"], "release.yml", errors)
+
+    if wf_doc is not None:
+        pub_job = get_active_workflow_job(wf_doc, "publish", "publish-vscode-extension.yml", errors)
+        if pub_job is not None:
+            steps = pub_job.get("steps") or []
+            active_runs = collect_active_step_runs(steps)
+            active_env_blob = json.dumps(
+                [s.get("env", {}) for s in steps if isinstance(s, dict) and not is_disabled_if(s.get("if"))]
+            )
+            combined = str(pub_job.get("name", "")) + "\n" + active_runs + "\n" + active_env_blob
+            assert_contains_all(
+                combined,
+                ["VSCE_PAT", "OVSX_PAT", "zedpl.zed-language-server"],
+                "publish-vscode-extension.yml:publish",
+                errors,
+            )
+
+    if rel_doc is not None:
+        vsc_job = get_active_workflow_job(rel_doc, "publish_vscode_extension", "release.yml", errors)
+        if vsc_job is not None:
+            uses_val = str(vsc_job.get("uses", ""))
+            if "publish-vscode-extension.yml" not in uses_val:
+                errors.append(
+                    f"release.yml:publish_vscode_extension expected uses referencing publish-vscode-extension.yml, got {uses_val!r}"
+                )
+
     return CheckResult(
         "ch14_15_vscode_openvsx",
         not errors,
-        ["Channels 14-15 (VS Code Marketplace & Open VSX) verified with publisher=zedpl"],
+        ["Channels 14-15 (VS Code Marketplace & Open VSX) YAML-verified with publisher=zedpl"],
         errors,
     )
 
 
 def check_ch16_docs_playground(repo_root: Path) -> CheckResult:
     errors: list[str] = []
-    rel = read_text(repo_root / ".github/workflows/release.yml")
-    assert_contains_all(
-        rel,
-        [
-            "publish_docs_playground:",
-            "wasm-validate",
-            "zedc-wasm32-wasi.wasm",
-            "zedc-cross-wasm32-wasi.wasm",
-            "scripts/update_docs_site_release.sh",
-        ],
-        "release.yml:publish_docs_playground",
-        errors,
-    )
+    rel_doc = load_yaml_dict(repo_root / ".github/workflows/release.yml", "release.yml", errors)
+    if rel_doc is not None:
+        job = get_active_workflow_job(rel_doc, "publish_docs_playground", "release.yml", errors)
+        if job is not None:
+            active_runs = collect_active_step_runs(job.get("steps") or [])
+            assert_contains_all(
+                active_runs,
+                [
+                    "zedc-wasm32-wasi.wasm",
+                    "zedc-cross-wasm32-wasi.wasm",
+                    "scripts/update_docs_site_release.sh",
+                ],
+                "release.yml:publish_docs_playground",
+                errors,
+            )
+            assert_wasm_validate_unbypassed(
+                active_runs,
+                ["zedc-wasm32-wasi.wasm", "zedc-cross-wasm32-wasi.wasm"],
+                "release.yml:publish_docs_playground",
+                errors,
+            )
     if not (repo_root / "scripts/update_docs_site_release.sh").is_file():
         errors.append("missing scripts/update_docs_site_release.sh")
     return CheckResult(
         "ch16_docs_playground",
         not errors,
-        ["Channel 16 (zedpl.org Playground WASM & API Docs) validates WASI artifacts & updates zedpl.org"],
+        ["Channel 16 (zedpl.org Playground WASM & API Docs) YAML-verified with unbypassed wasm-validate"],
         errors,
     )
 
 
 def check_extra_nix_flake(repo_root: Path) -> CheckResult:
     errors: list[str] = []
-    txt = read_text(repo_root / "flake.nix")
+    raw_txt = read_text(repo_root / "flake.nix")
+    txt = strip_nix_comments(raw_txt)
+    if not txt.strip():
+        errors.append("flake.nix: empty after stripping comments")
     assert_contains_all(
         txt,
         [
+            "outputs =",
+            "installPhase =",
+            "installCheckPhase =",
             "$out/bin/zedc",
             "$out/bin/zedc-cross",
             "for tool in zedi zedsh",
@@ -1022,16 +1447,18 @@ def check_extra_nix_flake(repo_root: Path) -> CheckResult:
             "/bin/zedc-cross",
             "/bin/zedi",
             "/bin/zedsh",
+            "$out/lib/zed/backends",
+            'test ! -e "$out_bin/lib"',
+            *CANONICAL_12_STEMS,
         ],
         "flake.nix",
         errors,
     )
-    assert_contains_all(txt, ["$out/lib/zed/backends", 'test ! -e "$out_bin/lib"', *CANONICAL_12_STEMS], "flake.nix", errors)
     assert_no_forbidden_bin_lib_install(txt, "flake.nix", errors)
     return CheckResult(
         "extra_nix_flake",
         not errors,
-        ["flake.nix installs & installCheck-verifies 4 standalone bins + 12 plugins in $out/lib/zed/backends"],
+        ["flake.nix (comment-stripped) installs & installCheck-verifies 4 standalone bins + 12 plugins in $out/lib/zed/backends"],
         errors,
     )
 
@@ -1051,36 +1478,195 @@ def check_extra_unregistered_channels(repo_root: Path) -> CheckResult:
     return CheckResult("extra_unregistered_channels_hygiene", not errors, details, errors)
 
 
-def check_pillar3_wasi_release_job_p48(repo_root: Path) -> CheckResult:
+def _append_wasm_custom_section(wasm_bytes: bytes, sec_name: str, payload: bytes) -> bytes:
+    """Append a valid WebAssembly custom section (id=0) to produce a distinct valid `.wasm`."""
+    def _uleb(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    name_b = sec_name.encode("utf-8")
+    body = _uleb(len(name_b)) + name_b + payload
+    return wasm_bytes + b"\x00" + _uleb(len(body)) + body
+
+
+def check_pillar3_wasi_release_job_p48(
+    repo_root: Path,
+    tmp_dir: Path | None = None,
+    version: str = "0.9.1",
+) -> CheckResult:
     errors: list[str] = []
-    rel = read_text(repo_root / ".github/workflows/release.yml")
-    assert_contains_all(
-        rel,
-        [
-            "target_id: wasm32-wasi",
-            "is_wasi: true",
-            "build-wasi",
-            "wasm-validate \"dist/out/zedc-wasm32-wasi.wasm\"",
-            "wasm-validate \"dist/out/zedc-cross-wasm32-wasi.wasm\"",
-            "wasmtime run \"dist/out/zedc-wasm32-wasi.wasm\" version",
-            "wasmtime run \"dist/out/zedc-cross-wasm32-wasi.wasm\" version",
-            "libzed_be_*.wasm",
-            "libzed_os_*.wasm",
-            "test ! -e \"${WASI_STAGE}/bin/lib\"",
-        ],
-        "release.yml:WASI(P48)",
-        errors,
-    )
+    rel_doc = load_yaml_dict(repo_root / ".github/workflows/release.yml", "release.yml", errors)
+    if rel_doc is not None:
+        build_job = get_active_workflow_job(rel_doc, "build", "release.yml", errors)
+        if build_job is not None:
+            inc = build_job.get("strategy", {}).get("matrix", {}).get("include", [])
+            has_wasi_matrix = any(
+                isinstance(e, dict) and e.get("target_id") == "wasm32-wasi" and e.get("is_wasi") is True
+                for e in inc
+            )
+            if not has_wasi_matrix:
+                errors.append("release.yml:build missing matrix entry target_id='wasm32-wasi' with is_wasi: true")
+            active_runs = collect_active_step_runs(build_job.get("steps") or [])
+            assert_contains_all(
+                active_runs,
+                [
+                    "build-wasi",
+                    'wasmtime run "dist/out/zedc-wasm32-wasi.wasm" version',
+                    'wasmtime run "dist/out/zedc-cross-wasm32-wasi.wasm" version',
+                    "libzed_be_*.wasm",
+                    "libzed_os_*.wasm",
+                    'test ! -e "${WASI_STAGE}/bin/lib"',
+                ],
+                "release.yml:WASI(P48)",
+                errors,
+            )
+            assert_wasm_validate_unbypassed(
+                active_runs,
+                ['"dist/out/zedc-wasm32-wasi.wasm"', '"dist/out/zedc-cross-wasm32-wasi.wasm"'],
+                "release.yml:WASI(P48)",
+                errors,
+            )
+
     build_sh = repo_root / "scripts/build_pure_zed_release.sh"
     p_syn = run_cmd(["bash", "-n", str(build_sh)])
     if p_syn.returncode != 0:
         errors.append(f"bash -n scripts/build_pure_zed_release.sh failed: {p_syn.stderr.strip()}")
-    if "cmd_build_wasi()" not in read_text(build_sh):
+    if "cmd_build_wasi()" not in strip_hash_comments(read_text(build_sh)):
         errors.append("scripts/build_pure_zed_release.sh missing cmd_build_wasi()")
+
+    required_wasi_files = (
+        "zed/selfhost/stage1_driver/wasi_main.zed",
+        "zed/selfhost/zedc/version_info.zed",
+        "zed/selfhost/stage1_driver/cli_targets.zed",
+        "zed/selfhost/zedc_full/cli_parse_flags.zed",
+        "zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed",
+        "zed/lib/arch/arch_test.zed",
+        "LICENSE",
+        "README.md",
+    )
+    for rel_f in required_wasi_files:
+        if not (repo_root / rel_f).is_file():
+            errors.append(f"WASI build missing required repo file: {rel_f}")
+
+    wasi_cross_candidates = (
+        repo_root / "zed/selfhost/stage1_driver/wasi_cross_main.zed",
+        repo_root / "zed/selfhost/zedc_full/wasi_cross_main.zed",
+    )
+    wasi_cross_path = next((cand for cand in wasi_cross_candidates if cand.is_file()), None)
+    if wasi_cross_path is None:
+        errors.append(
+            "WASI build missing required wasi_cross_main.zed entry file "
+            "(expected zed/selfhost/stage1_driver/wasi_cross_main.zed or zed/selfhost/zedc_full/wasi_cross_main.zed)"
+        )
+    else:
+        wasi_main_path = repo_root / "zed/selfhost/stage1_driver/wasi_main.zed"
+        if wasi_main_path.is_file() and wasi_main_path.read_bytes() == wasi_cross_path.read_bytes():
+            errors.append("wasi_cross_main.zed must not be byte-identical to wasi_main.zed")
+
+    wasm_validate_bin = shutil.which("wasm-validate")
+    if wasm_validate_bin is None:
+        errors.append("wasm-validate not found on PATH; cannot validate built .wasm artifacts")
+    else:
+        playground_wasm = repo_root / "docs/site/wasm/zed_playground.wasm"
+        if not playground_wasm.is_file():
+            errors.append("missing built WASI/WASM artifact docs/site/wasm/zed_playground.wasm")
+        else:
+            rv = run_cmd([wasm_validate_bin, str(playground_wasm)])
+            if rv.returncode != 0:
+                errors.append(f"wasm-validate failed on {playground_wasm}: {rv.stderr.strip()}")
+
+        rel_wasi = repo_root / "release-assets/zedc-wasm32-wasi.wasm"
+        rel_cross = repo_root / "release-assets/zedc-cross-wasm32-wasi.wasm"
+        if rel_wasi.is_file():
+            rv1 = run_cmd([wasm_validate_bin, str(rel_wasi)])
+            if rv1.returncode != 0:
+                errors.append(f"wasm-validate failed on release-assets/zedc-wasm32-wasi.wasm: {rv1.stderr.strip()}")
+        if rel_cross.is_file():
+            rv2 = run_cmd([wasm_validate_bin, str(rel_cross)])
+            if rv2.returncode != 0:
+                errors.append(f"wasm-validate failed on release-assets/zedc-cross-wasm32-wasi.wasm: {rv2.stderr.strip()}")
+            if rel_wasi.is_file() and rel_wasi.read_bytes() == rel_cross.read_bytes():
+                errors.append("release-assets/zedc-cross-wasm32-wasi.wasm is byte-identical to zedc-wasm32-wasi.wasm")
+
+        if playground_wasm.is_file() and not errors:
+            own_td = None
+            work_dir = tmp_dir
+            if work_dir is None:
+                own_td = tempfile.TemporaryDirectory(prefix="zed_wasi_p69_")
+                work_dir = Path(own_td.name)
+            try:
+                wasi_tmp = work_dir / "p69_wasi_stage_test"
+                wasi_tmp.mkdir(parents=True, exist_ok=True)
+                z_wasm = wasi_tmp / "zedc.wasm"
+                c_wasm = wasi_tmp / "zedc-cross.wasm"
+                base_bytes = playground_wasm.read_bytes()
+                z_wasm.write_bytes(base_bytes)
+                c_wasm.write_bytes(_append_wasm_custom_section(base_bytes, "zed.cross.marker", b"wasi-cross"))
+                stage_out = wasi_tmp / f"zedpl-v{version}-wasm32-wasi"
+                r_stage = run_cmd(
+                    [
+                        "bash",
+                        str(build_sh),
+                        "stage-wasi-bundle",
+                        "--tag",
+                        f"v{version}",
+                        "--zedc-wasm",
+                        str(z_wasm),
+                        "--cross-wasm",
+                        str(c_wasm),
+                        "--stage-dir",
+                        str(stage_out),
+                    ],
+                    cwd=repo_root,
+                )
+                if r_stage.returncode != 0:
+                    errors.append(f"stage-wasi-bundle dry-run failed: {r_stage.stderr.strip()}")
+                else:
+                    if (stage_out / "bin/lib").exists():
+                        errors.append("stage-wasi-bundle created forbidden bin/lib")
+                    for stem in CANONICAL_12_STEMS:
+                        mod_p = stage_out / "lib/zed/backends" / f"{stem}.wasm"
+                        if not mod_p.is_file():
+                            errors.append(f"stage-wasi-bundle missing lib/zed/backends/{stem}.wasm")
+                        else:
+                            rm = run_cmd([wasm_validate_bin, str(mod_p)])
+                            if rm.returncode != 0:
+                                errors.append(f"wasm-validate failed on staged {stem}.wasm: {rm.stderr.strip()}")
+
+                r_dup = run_cmd(
+                    [
+                        "bash",
+                        str(build_sh),
+                        "stage-wasi-bundle",
+                        "--tag",
+                        f"v{version}",
+                        "--zedc-wasm",
+                        str(z_wasm),
+                        "--cross-wasm",
+                        str(z_wasm),
+                        "--stage-dir",
+                        str(wasi_tmp / "dup_stage"),
+                    ],
+                    cwd=repo_root,
+                )
+                if r_dup.returncode == 0:
+                    errors.append("stage-wasi-bundle FAILED TO REJECT byte-identical zedc.wasm and zedc-cross.wasm")
+            finally:
+                if own_td is not None:
+                    own_td.cleanup()
+
     return CheckResult(
         "pillar3_wasi_release_job_p48",
         not errors,
-        ["WASI release job (P48) validated: build-wasi + wasm-validate + wasmtime smoke + non-bin/lib WASI bundle"],
+        ["WASI release job (P48/P69) validated: YAML job + required files (incl. wasi_cross_main.zed) + wasm-validate on built .wasm & 12 staged WASI modules"],
         errors,
     )
 
@@ -1128,17 +1714,20 @@ def check_pillar5_macos_jit_adhoc_zero_xcode(repo_root: Path, tmp_dir: Path) -> 
         if f"<key>{key}</key>" not in plist_txt:
             errors.append(f"packaging/macos/entitlements.plist missing {key}")
 
-    rel = read_text(repo_root / ".github/workflows/release.yml")
-    assert_contains_all(
-        rel,
-        [
-            "packaging/macos/entitlements.plist",
-            "scripts/build_v091_4bins_and_zabi_plugins.sh --sign-macho",
-            "zero-xcode ad-hoc Hardened Runtime JIT signatures",
-        ],
-        "release.yml:macOS",
-        errors,
-    )
+    rel_doc = load_yaml_dict(repo_root / ".github/workflows/release.yml", "release.yml", errors)
+    if rel_doc is not None:
+        build_job = get_active_workflow_job(rel_doc, "build", "release.yml", errors)
+        if build_job is not None:
+            active_runs = collect_active_step_runs(build_job.get("steps") or [])
+            assert_contains_all(
+                active_runs,
+                [
+                    "packaging/macos/entitlements.plist",
+                    "scripts/build_v091_4bins_and_zabi_plugins.sh --sign-macho",
+                ],
+                "release.yml:macOS",
+                errors,
+            )
 
     # Live dry-run of pure-zed ad-hoc Mach-O Hardened Runtime JIT signing with ZERO xcode-tools on PATH
     fake_bin = tmp_dir / "zero_xcode_bin"
@@ -1225,7 +1814,29 @@ def run_self_tests() -> list[CheckResult]:
     assert_no_forbidden_bin_lib_install('test ! -e "$out/bin/lib"', "synthetic", e2)
     if e2:
         scan_errs.append(f"falsely flagged negative guard: {e2}")
-    results.append(CheckResult("selftest_bin_lib_manifest_scanner", not scan_errs, ["Manifest scanner catches bin/lib installs and ignores negative guards"], scan_errs))
+    for label_case, bad_line in (
+        ("comment_NEVER_bypass", "cp foo /usr/bin/lib/zed/x.so  # NEVER"),
+        ("double_slash_bin_lib", "cp foo /usr/bin//lib/zed/x.so"),
+        ("dot_segment_bin_lib", "cp foo /usr/bin/./lib/zed/x.so"),
+        ("bindir_var_lib", "cp foo ${BINDIR}/lib/zed/x.so"),
+        ("out_bin_double_slash_lib", 'cp foo "$out/bin//lib/zed/x.so"'),
+    ):
+        e_case: list[str] = []
+        assert_no_forbidden_bin_lib_install(bad_line, label_case, e_case)
+        if not e_case:
+            scan_errs.append(f"failed to catch {label_case}: {bad_line}")
+    results.append(CheckResult("selftest_bin_lib_manifest_scanner", not scan_errs, ["Manifest scanner catches bin/lib installs (incl. #NEVER, bin//lib, bin/./lib, ${BINDIR}/lib) and ignores negative guards"], scan_errs))
+
+    p70_errs: list[str] = []
+    if not is_disabled_if(False) or not is_disabled_if("false") or not is_disabled_if("${{ false }}"):
+        p70_errs.append("is_disabled_if failed to detect false")
+    wv_errs: list[str] = []
+    assert_wasm_validate_unbypassed('true || wasm-validate "dist/out/zedc-wasm32-wasi.wasm"', ['"dist/out/zedc-wasm32-wasi.wasm"'], "selftest", wv_errs)
+    if not wv_errs:
+        p70_errs.append("assert_wasm_validate_unbypassed failed to reject 'true || wasm-validate'")
+    if strip_nix_comments('# "$out/bin/zedc"\n/* "$out/lib/zed/backends" */\n').strip():
+        p70_errs.append("strip_nix_comments failed to strip comments")
+    results.append(CheckResult("selftest_p70_yaml_comment_wasm_guards", not p70_errs, ["P70 guards reject if:false, true||wasm-validate, and commented-out manifests"], p70_errs))
 
     return results
 
@@ -1266,7 +1877,7 @@ def run_all_checks(repo_root: Path, version: str, include_self_test: bool) -> li
         results.append(check_ch16_docs_playground(repo_root))
         results.append(check_extra_nix_flake(repo_root))
         results.append(check_extra_unregistered_channels(repo_root))
-        results.append(check_pillar3_wasi_release_job_p48(repo_root))
+        results.append(check_pillar3_wasi_release_job_p48(repo_root, tmp_dir, version))
         results.append(check_pillar4_zero_zedlang_branding(repo_root))
         results.append(check_pillar5_macos_jit_adhoc_zero_xcode(repo_root, tmp_dir))
 
