@@ -1,10 +1,7 @@
 //! Beyond-Perceus #6 Zero-Copy Dominated-Lifetime BorrowedSlice Analysis & IR Pass (`PortCaps = []`).
 //!
-//! Proves when an array, bytes, or string slice (`s1_arr_slice`, `s1_bytes_slice`, `s1_str_slice`,
-//! `s1_str_slice_cp`) is strictly dominated by its parent buffer's immutable lifetime—zero escaping stores,
-//! returns, phis, or unknown calls, and zero mutating calls, stores, or parent drops while the slice is
-//! live—rewriting slice creation into zero-allocation borrowed `(parent, cl_lo, len)` views with 0 RC
-//! traffic. Skips `@cryptosafe` functions verbatim and validates every rewrite fail-closed via `ir_validate`.
+//! Rewrites strictly parent-dominated `s1_{arr,bytes,str}_slice*` calls into zero-allocation borrowed views
+//! with 0 RC traffic. Skips `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
 
 PortCaps = [];
 
@@ -13,8 +10,11 @@ import inst.{CC};
 import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_bigint_elim_facts.{RangeState, ws_seed_empty};
+import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
 import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
 import stage1_driver.ir_opt_v3_ivsr_slp_ext.{ivsr_use_counts};
+import stage1_driver.lower_frames.{ExtPool};
 
 local KIND = { #none -> 0, #arr -> 1, #bytes -> 2, #str -> 3 };
 
@@ -33,31 +33,26 @@ local RO_CALLS = "|s1_arr_len|s1_arr_get_unchecked|s1_arr_get_checked|s1_bytes_l
 
 /// Summary counters returned by [optimize_borrow_slice_fn] and [optimize_borrow_slice_workspace].
 struct BorrowSliceStats {
-    slices_borrowed: int,
-    reads_rewritten: int,
-    rc_ops_eliminated: int,
-    slices_rejected_escape: int,
-    slices_rejected_mutated: int,
-    fns_skipped_cryptosafe: int,
+    slices_borrowed: int = 0,
+    reads_rewritten: int = 0,
+    rc_ops_eliminated: int = 0,
+    slices_rejected_escape: int = 0,
+    slices_rejected_mutated: int = 0,
+    fns_skipped_cryptosafe: int = 0,
 }
 
-local mk_st(sb: int, rr: int, rc: int, re: int, rm: int, sk: int) -> BorrowSliceStats = BorrowSliceStats(
-    slices_borrowed: sb,
-    reads_rewritten: rr,
-    rc_ops_eliminated: rc,
-    slices_rejected_escape: re,
-    slices_rejected_mutated: rm,
-    fns_skipped_cryptosafe: sk,
-);
+local type BsOut = (IrFunc, BorrowSliceStats);
 
 /// Returns a zeroed [BorrowSliceStats] record.
-borrow_slice_stats_zero() -> BorrowSliceStats = mk_st(0, 0, 0, 0, 0, 0);
+borrow_slice_stats_zero() -> BorrowSliceStats = BorrowSliceStats();
 
 local struct Cand { idx: int, kind: int, parent: int, lo: int, hi: int, len_sym: int }
 
 local struct Analysis { status: int, use_kind: [int], reads: int, rcs: int }
 
 local struct Bld { f: IrFunc, vm: [int] }
+
+local struct View { cl_lo: int = -1, slen: int = -1, plen: int = -1, lo_z: bool = false }
 
 local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
 
@@ -95,8 +90,6 @@ local p_nn(f: IrFunc, d: DomTree, vb: [int], ex: [Utf8String], fc: int, p: int, 
         }.ok
     }
 }
-
-local count_uses(f: IrFunc) -> [int] = ivsr_use_counts(f);
 
 local match_slice_cand(f: IrFunc, d: DomTree, vb: [int], ex: [Utf8String], fc: int, i: int) -> Cand {
     none = Cand(idx: -1, kind: KIND[#none], parent: -1, lo: -1, hi: -1, len_sym: -1);
@@ -307,7 +300,7 @@ local push_cargs(b: Bld, args: [int]) -> (Bld, int, int) {
     (b with { f = f2 }, cs, args.len)
 }
 
-local emit_view(f: IrFunc, b0: Bld, cand: Cand) -> (Bld, int, int, int, bool) {
+local emit_view(f: IrFunc, b0: Bld, cand: Cand) -> (Bld, View) {
     (pn, lon, hin) = (gi(b0.vm, cand.parent, 0), gi(b0.vm, cand.lo, 0), gi(b0.vm, cand.hi, 0));
     lo_z = gop(f, cand.lo) == IR[#const_i64] && gi(f.imm, cand.lo, -1) == 0;
     (b1, plen) = if cand.len_sym >= 0 {
@@ -326,28 +319,18 @@ local emit_view(f: IrFunc, b0: Bld, cand: Cand) -> (Bld, int, int, int, bool) {
     (b9, has_el) = push_op(b8, IR[#cmp], TY[#i64], cl_hi, cl_lo, CC[#g], 0, 0);
     (b10, diff) = if lo_z then (b9, cl_hi) else push_op(b9, IR[#sub], TY[#i64], cl_hi, cl_lo, 0, 0, 0);
     (b11, slen) = push_op(b10, IR[#select], TY[#i64], has_el, diff, z0, 0, 0);
-    (b11 with { vm = si(b11.vm, cand.idx, slen) }, cl_lo, slen, plen, lo_z)
+    (b11 with { vm = si(b11.vm, cand.idx, slen) }, View(cl_lo:, slen:, plen:, lo_z:))
 }
 
-local rw_i(
-    f: IrFunc,
-    c: Bld,
-    cand: Cand,
-    uk: [int],
-    cl_lo: int,
-    slen: int,
-    plen: int,
-    lo_z: bool,
-    i: int,
-) -> Bld {
+local rw_i(f: IrFunc, c: Bld, cand: Cand, uk: [int], vw: View, i: int) -> Bld {
     (op, k) = (gop(f, i), gi(uk, i, USE_K[#none]));
-    if k == USE_K[#rc] { c } else if k == USE_K[#len] { c with { vm = si(c.vm, i, slen) } } else if k
+    if k == USE_K[#rc] { c } else if k == USE_K[#len] { c with { vm = si(c.vm, i, vw.slen) } } else if k
         == USE_K[#get_unchk] {
         (pn, idx_v) = (gi(c.vm, cand.parent, 0), gi(c.vm, gi(f.call_args, g1(f, i) + 1, 0), 0));
-        (c1, adj) = if lo_z then (c, idx_v) else push_op(c, IR[#add], TY[#i64], cl_lo, idx_v, 0, 0, 0);
+        (c1, adj) = if vw.lo_z then (c, idx_v) else push_op(c, IR[#add], TY[#i64], vw.cl_lo, idx_v, 0, 0, 0);
         (c2, idx_f) = if cand.kind == KIND[#arr] { (c1, adj) } else {
-            (ca, in_b) = push_op(c1, IR[#cmp], TY[#i64], idx_v, slen, CC[#b], 0, 0);
-            push_op(ca, IR[#select], TY[#i64], in_b, adj, plen, 0, 0)
+            (ca, in_b) = push_op(c1, IR[#cmp], TY[#i64], idx_v, vw.slen, CC[#b], 0, 0);
+            push_op(ca, IR[#select], TY[#i64], in_b, adj, vw.plen, 0, 0)
         };
         (c3, cs, cl) = push_cargs(c2, [pn, idx_f]);
         (c4, nv) = push_op(c3, IR[#call], gi(f.types, i, TY[#i64]), g0(f, i), cs, cl, 0, gi(f.secret, i, 0));
@@ -355,9 +338,18 @@ local rw_i(
     } else if k == USE_K[#get_chk] {
         (pn, idx_v) = (gi(c.vm, cand.parent, 0), gi(c.vm, gi(f.call_args, g1(f, i) + 1, 0), 0));
         oob_v = gi(c.vm, gi(f.call_args, g1(f, i) + 2, 0), 0);
-        (c1, in_b) = push_op(c, IR[#cmp], TY[#i64], idx_v, slen, CC[#b], 0, 0);
-        (c2, adj) = if lo_z then (c1, idx_v) else push_op(c1, IR[#add], TY[#i64], cl_lo, idx_v, 0, 0, 0);
-        (c3, safe_i) = push_op(c2, IR[#select], TY[#i64], in_b, adj, plen, 0, 0);
+        (c1, in_b) = push_op(c, IR[#cmp], TY[#i64], idx_v, vw.slen, CC[#b], 0, 0);
+        (c2, adj) = if vw.lo_z then (c1, idx_v) else push_op(
+            c1,
+            IR[#add],
+            TY[#i64],
+            vw.cl_lo,
+            idx_v,
+            0,
+            0,
+            0,
+        );
+        (c3, safe_i) = push_op(c2, IR[#select], TY[#i64], in_b, adj, vw.plen, 0, 0);
         (c4, cs, cl) = push_cargs(c3, [pn, safe_i, oob_v]);
         (c5, nv) = push_op(c4, IR[#call_word], TY[#i64], g0(f, i), cs, cl, 0, gi(f.secret, i, 0));
         c5 with { vm = si(c5.vm, i, nv) }
@@ -377,59 +369,61 @@ local rewrite_slice(f: IrFunc, cand: Cand, uk: [int]) -> IrFunc {
     ef = ir_empty_like(f) with { num_blocks = f.num_blocks };
     r = loop b {
         initial .cur = Bld(f: ef, vm: fill_ints(f.ops.len, -1));
-        initial .cl_lo = -1;
-        initial .slen = -1;
-        initial .plen = -1;
-        initial .lo_z = false;
+        initial .vw = View();
         while b < f.num_blocks;
         (st, ln, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), cur.f.ops.len);
         step = loop k {
             initial .c = cur;
-            initial .lo_v = cl_lo;
-            initial .ln_v = slen;
-            initial .pl_v = plen;
-            initial .lz_v = lo_z;
+            initial .v = vw;
             while k < ln;
             i = st + k;
             if i == cand.idx {
-                (c', lo_v', ln_v', pl_v', lz_v') = emit_view(f, c, cand);
+                (c', v') = emit_view(f, c, cand);
             } else {
-                c' = rw_i(f, c, cand, uk, lo_v, ln_v, pl_v, lz_v, i);
+                c' = rw_i(f, c, cand, uk, v, i);
             };
         };
         f_b = step.c.f with {
             block_start = step.c.f.block_start.push(ns),
             block_len = step.c.f.block_len.push(step.c.f.ops.len - ns),
         };
-        (cur', cl_lo', slen', plen', lo_z') = (
-            step.c with { f = f_b },
-            step.lo_v,
-            step.ln_v,
-            step.pl_v,
-            step.lz_v,
-        );
+        (cur', vw') = (step.c with { f = f_b }, step.v);
     };
     pd = for k in 0..<f.phi_dsts.len { gi(r.cur.vm, gi(f.phi_dsts, k, 0), gi(f.phi_dsts, k, 0)) };
     ps = for k in 0..<f.phi_srcs.len { gi(r.cur.vm, gi(f.phi_srcs, k, 0), gi(f.phi_srcs, k, 0)) };
     r.cur.f with { phi_dsts = pd, phi_srcs = ps }
 }
 
+/// Returns `true` iff neither bound of [cand] can be a large-integer handle.
+local bounds_are_words(f: IrFunc, exts: ExtPool, fc: int, cand: Cand) -> bool {
+    rs0 = RangeState(known: [], lo: [], hi: []);
+    (ok, fr, _) = analyze_int_ranges_ext(f, exts, fc, rs0, [], ws_seed_empty());
+    ok && gi(fr.nb, cand.lo, 0) == 1 && gi(fr.nb, cand.hi, 0) == 1
+}
+
+/// Runs [optimize_borrow_slice_fn] for bounds that are plain 64-bit words.
+optimize_borrow_slice_fn(f: IrFunc, fc: int, ex: [Utf8String]) -> BsOut = borrow_slice_fn(f, fc, ex, #none);
+
+/// Runs [optimize_borrow_slice_fn], leaving every slice whose bounds may be large-integer handles.
+optimize_borrow_slice_checked_fn(f: IrFunc, fc: int, ex: ExtPool) -> BsOut = borrow_slice_fn(
+    f,
+    fc,
+    ex.names,
+    ex,
+);
+
 /// Runs dominated-lifetime borrowed-slice analysis and zero-copy rewriting on one [IrFunc], skipping
 /// `@cryptosafe` functions verbatim and validating every rewrite fail-closed via `ir_validate`.
-optimize_borrow_slice_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, BorrowSliceStats) {
-    if irf.cryptosafe { (irf, mk_st(0, 0, 0, 0, 0, 1)) } else {
+local borrow_slice_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String], chk: ExtPool | #none) -> BsOut {
+    if irf.cryptosafe { (irf, BorrowSliceStats(fns_skipped_cryptosafe: 1)) } else {
         st = loop pass_i {
             initial .cur = irf;
-            initial .sb = 0;
-            initial .rr = 0;
-            initial .rc = 0;
-            initial .rej_e = 0;
-            initial .rej_m = 0;
+            initial .acc = BorrowSliceStats();
             initial .done = irf.ops.len == 0;
             while !done && pass_i < cur.ops.len;
             (d, vb) = (ir_build_dom_tree(cur), ir_build_block_map(cur));
             if d is DomTree && vb is [int] {
-                ucnt = count_uses(cur);
+                ucnt = ivsr_use_counts(cur);
                 sc = loop i {
                     initial .out = cur;
                     initial .ch = false;
@@ -445,7 +439,7 @@ optimize_borrow_slice_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
                             re' = re + 1;
                         } else if !parent_ok(cur, d, vb, ext_names, fn_cnt, cand, an.use_kind) {
                             rm' = rm + 1;
-                        } else {
+                        } else if match chk { #none -> true, ex -> bounds_are_words(cur, ex, fn_cnt, cand) } {
                             cand_f = rewrite_slice(cur, cand, an.use_kind);
                             if ir_validate(cand_f) is [int] {
                                 (out', ch', rds', rcs') = (cand_f, true, an.reads, an.rcs);
@@ -454,15 +448,21 @@ optimize_borrow_slice_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
                     };
                 };
                 if sc.ch {
-                    (cur', sb', rr', rc') = (sc.out, sb + 1, rr + sc.rds, rc + sc.rcs);
+                    cur' = sc.out;
+                    acc' = acc with {
+                        slices_borrowed = acc.slices_borrowed + 1,
+                        reads_rewritten = acc.reads_rewritten + sc.rds,
+                        rc_ops_eliminated = acc.rc_ops_eliminated + sc.rcs,
+                    };
                 } else {
-                    (rej_e', rej_m', done') = (sc.re, sc.rm, true);
+                    acc' = acc with { slices_rejected_escape = sc.re, slices_rejected_mutated = sc.rm };
+                    done' = true;
                 };
             } else {
                 done' = true;
             };
         };
-        (st.cur, mk_st(st.sb, st.rr, st.rc, st.rej_e, st.rej_m, 0))
+        (st.cur, st.acc)
     }
 }
 
@@ -474,17 +474,19 @@ optimize_borrow_slice_workspace(fns: [IrFunc], fn_cnt: int, ext_names: [Utf8Stri
 ) {
     st = loop k {
         initial .out: [IrFunc] = [];
-        initial .t = borrow_slice_stats_zero();
+        initial .t = BorrowSliceStats();
         while k < fns.len;
         (f1, s1) = optimize_borrow_slice_fn(fns[k], fn_cnt, ext_names);
-        out' = out.push(f1);
-        t' = mk_st(
-            t.slices_borrowed + s1.slices_borrowed,
-            t.reads_rewritten + s1.reads_rewritten,
-            t.rc_ops_eliminated + s1.rc_ops_eliminated,
-            t.slices_rejected_escape + s1.slices_rejected_escape,
-            t.slices_rejected_mutated + s1.slices_rejected_mutated,
-            t.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe,
+        (out', t') = (
+            out.push(f1),
+            BorrowSliceStats(
+                slices_borrowed: t.slices_borrowed + s1.slices_borrowed,
+                reads_rewritten: t.reads_rewritten + s1.reads_rewritten,
+                rc_ops_eliminated: t.rc_ops_eliminated + s1.rc_ops_eliminated,
+                slices_rejected_escape: t.slices_rejected_escape + s1.slices_rejected_escape,
+                slices_rejected_mutated: t.slices_rejected_mutated + s1.slices_rejected_mutated,
+                fns_skipped_cryptosafe: t.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe,
+            ),
         );
     };
     (st.out, st.t)

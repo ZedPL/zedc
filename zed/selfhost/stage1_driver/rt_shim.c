@@ -19664,12 +19664,13 @@ static void s1_lowfloat_params(int64_t uop, int *exp_bits, int *mant_bits) {
 }
 
 double s1_int_to_lowfloat(int64_t iv, int64_t uop) {
+    int exp_bits = 11, mant_bits = 52;
+    s1_lowfloat_params(uop, &exp_bits, &mant_bits);
+    if (mant_bits == 52 && !s1_is_bi(iv)) return (double)iv;
     S1BiView v;
     s1_bi_view(iv, &v);
     while (v.len > 0u && v.limbs[v.len - 1u] == 0u) v.len -= 1u;
     if (v.sign == 0 || v.len == 0u) return 0.0;
-    int exp_bits = 11, mant_bits = 52;
-    s1_lowfloat_params(uop, &exp_bits, &mant_bits);
     int bias = (1 << (exp_bits - 1)) - 1;
     uint64_t sign = v.sign < 0 ? (1ULL << 63) : 0ULL;
     if (v.len > 64u) return s1_f64_from_bits((int64_t)(sign | (0x7FFULL << 52)));
