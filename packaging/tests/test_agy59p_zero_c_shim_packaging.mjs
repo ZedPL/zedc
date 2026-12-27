@@ -122,6 +122,13 @@ async function stageZeroCShimExtracted(rootDir, { elfStubs = false, includePureR
 // ============================================================================
 {
   const cutoverFiles = [
+    "packaging/Dockerfile",
+    "packaging/nfpm.yaml",
+    "packaging/install.sh",
+    "packaging/install.ps1",
+    "docs/site/install.sh",
+    "docs/site/install.ps1",
+    "flake.nix",
     "packaging/pypi/build_wheels.mjs",
     "packaging/pypi/verify_wheels.mjs",
     "packaging/npm/build_npm_packages.mjs",

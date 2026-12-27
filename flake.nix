@@ -101,7 +101,7 @@
               runHook preInstall
               stage_root="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}"
               stage_bin="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}/bin"
-              mkdir -p "$out/bin" "$out/lib/zed" "$out/share/zed"
+              mkdir -p "$out/bin" "$out/lib/zed/rt"
               test -f "$stage_bin/zedc" && test ! -L "$stage_bin/zedc"
               cp "$stage_bin/zedc" "$out/bin/zedc"
               chmod +x "$out/bin/zedc"
@@ -113,10 +113,12 @@
                 cp "$stage_bin/$tool" "$out/bin/$tool"
                 chmod +x "$out/bin/$tool"
               done
-              cp "$stage_root/lib/zed/rt_shim.o" "$out/lib/zed/rt_shim.o"
-              chmod 0644 "$out/lib/zed/rt_shim.o"
-              cp "$stage_root/share/zed/rt_shim.c" "$out/share/zed/rt_shim.c"
-              chmod 0644 "$out/share/zed/rt_shim.c"
+              test -s "$stage_root/lib/zed/rt/libzed_rt_pure.a" && test ! -L "$stage_root/lib/zed/rt/libzed_rt_pure.a"
+              cp "$stage_root/lib/zed/rt/libzed_rt_pure.a" "$out/lib/zed/rt/libzed_rt_pure.a"
+              chmod 0644 "$out/lib/zed/rt/libzed_rt_pure.a"
+              test -s "$stage_root/lib/zed/rt/zed_start.o" && test ! -L "$stage_root/lib/zed/rt/zed_start.o"
+              cp "$stage_root/lib/zed/rt/zed_start.o" "$out/lib/zed/rt/zed_start.o"
+              chmod 0644 "$out/lib/zed/rt/zed_start.o"
               dylib_ext="${if pkgs.stdenv.isDarwin then ".dylib" else ".so"}"
               mkdir -p "$out/lib/zed/backends"
               for stem in \
@@ -146,8 +148,8 @@
                     ;;
                 esac
               done
-              test -s "$out/lib/zed/rt_shim.o"
-              test -s "$out/share/zed/rt_shim.c"
+              test -s "$out/lib/zed/rt/libzed_rt_pure.a"
+              test -s "$out/lib/zed/rt/zed_start.o"
               dylib_ext="${if pkgs.stdenv.isDarwin then ".dylib" else ".so"}"
               for stem in \
                 libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \

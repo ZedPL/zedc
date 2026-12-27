@@ -391,10 +391,9 @@ def build_synthetic_tarball(
     top_name = f"zedpl-v{version}-{target}"
     stage = out_dir / f"_stage_{top_name}{'_poison' if poison_bin_lib else ''}"
     bin_dir = stage / top_name / "bin"
-    rt_lib = stage / top_name / "lib" / "zed"
-    rt_share = stage / top_name / "share" / "zed"
-    be_dir = rt_lib / "backends"
-    for d in (bin_dir, rt_lib, rt_share, be_dir):
+    rt_dir = stage / top_name / "lib" / "zed" / "rt"
+    be_dir = stage / top_name / "lib" / "zed" / "backends"
+    for d in (bin_dir, rt_dir, be_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     for tool in BINS_4:
@@ -405,8 +404,8 @@ def build_synthetic_tarball(
         )
         p.chmod(0o755)
 
-    (rt_lib / "rt_shim.o").write_bytes(b"\x7fELF" + b"\x00" * 60)
-    (rt_share / "rt_shim.c").write_text("/* synthetic rt_shim.c */\n", encoding="utf-8")
+    (rt_dir / "libzed_rt_pure.a").write_bytes(b"!<arch>\n" + b"\x00" * 56)
+    (rt_dir / "zed_start.o").write_bytes(b"\x7fELF" + b"\x00" * 60)
     (stage / top_name / "LICENSE").write_text("MIT\n", encoding="utf-8")
 
     for stem in CANONICAL_12_STEMS:
@@ -630,7 +629,7 @@ def check_ch01_github_release_deb_rpm(repo_root: Path, tmp_dir: Path) -> CheckRe
             for tool in BINS_4:
                 if f"/usr/bin/{tool}" not in dst_set:
                     errors.append(f"packaging/nfpm.yaml: missing contents dst '/usr/bin/{tool}'")
-            for req_dst in ("/usr/lib/zed/rt_shim.o", "/usr/share/zed/rt_shim.c"):
+            for req_dst in ("/usr/lib/zed/rt/libzed_rt_pure.a", "/usr/lib/zed/rt/zed_start.o"):
                 if req_dst not in dst_set:
                     errors.append(f"packaging/nfpm.yaml: missing contents dst {req_dst!r}")
             has_deb_be = any(
@@ -751,8 +750,6 @@ def check_ch02_oci_docker(repo_root: Path) -> CheckResult:
                 norm_s = normalize_posix_path(s)
                 if dst.endswith("/") or norm_s.endswith("/lib/zed") or norm_dst == "/usr/local/lib/zed":
                     copied_dirs.append((norm_s, norm_dst))
-                    if norm_s.endswith("/rt_shim.c"):
-                        copied_files[f"{norm_dst}/rt_shim.c"] = norm_s
                 else:
                     copied_files[norm_dst] = norm_s
         elif op == "RUN":
@@ -785,16 +782,11 @@ def check_ch02_oci_docker(repo_root: Path) -> CheckResult:
         for s, d in copied_dirs
     )
     if not has_lib_zed_copy:
-        errors.append("packaging/Dockerfile: missing COPY of lib/zed/ (plugins and rt_shim.o) into /usr/local/lib/zed/")
+        errors.append("packaging/Dockerfile: missing COPY of lib/zed/ (pure-Zed rt and plugins) into /usr/local/lib/zed/")
 
-    rt_shim_dsts = [
-        d for d, s in copied_files.items() if s.endswith("/rt_shim.c") or s == "rt_shim.c" or d.endswith("/rt_shim.c")
-    ]
-    if "/usr/local/share/zed/rt_shim.c" not in rt_shim_dsts:
-        errors.append("packaging/Dockerfile: missing COPY of rt_shim.c into /usr/local/share/zed/rt_shim.c")
-    for wrong_dst in rt_shim_dsts:
-        if wrong_dst != "/usr/local/share/zed/rt_shim.c":
-            errors.append(f"packaging/Dockerfile: rt_shim.c copied to wrong folder {wrong_dst!r}")
+    for d, s in copied_files.items():
+        if s.endswith(".c") or d.endswith(".c"):
+            errors.append(f"packaging/Dockerfile: forbidden legacy C source COPY: {s} -> {d}")
 
     if not entrypoint_bins:
         errors.append("packaging/Dockerfile: missing ENTRYPOINT")
@@ -804,7 +796,17 @@ def check_ch02_oci_docker(repo_root: Path) -> CheckResult:
             errors.append(f"packaging/Dockerfile: ENTRYPOINT {ep_bin!r} does not match any COPY destination")
 
     all_runs = "\n".join(run_scripts)
-    assert_contains_all(all_runs, ["/usr/local/lib/zed/backends", *CANONICAL_12_STEMS], "packaging/Dockerfile:RUN", errors)
+    assert_contains_all(
+        all_runs,
+        [
+            "/usr/local/lib/zed/rt/libzed_rt_pure.a",
+            "/usr/local/lib/zed/rt/zed_start.o",
+            "/usr/local/lib/zed/backends",
+            *CANONICAL_12_STEMS,
+        ],
+        "packaging/Dockerfile:RUN",
+        errors,
+    )
     for alias_target in ("zedc-cross", "zedi", "zedsh"):
         if re.search(rf"\b(?:cp|ln)\b[^\n;&|]*/zedc\b[^\n;&|]*/{alias_target}\b", all_runs):
             errors.append(f"packaging/Dockerfile: RUN aliases zedc to {alias_target}")
@@ -813,7 +815,7 @@ def check_ch02_oci_docker(repo_root: Path) -> CheckResult:
     return CheckResult(
         "ch02_oci_docker",
         not errors,
-        ["Dockerfile COPY/ENTRYPOINT/RUN structurally verified: 4 standalone bins + 12 plugins + rt_shim in canonical paths"],
+        ["Dockerfile COPY/ENTRYPOINT/RUN structurally verified: 4 standalone bins + pure-Zed rt + 12 plugins in canonical paths"],
         errors,
     )
 
@@ -873,13 +875,33 @@ def check_ch05_universal_installers(repo_root: Path, tmp_dir: Path, version: str
 
     assert_contains_all(
         sh_txt,
-        ["zedc", "zedc-cross", "zedi", "zedsh", "lib/zed/backends", "tr -s '/'", "bin/lib64"],
+        [
+            "zedc",
+            "zedc-cross",
+            "zedi",
+            "zedsh",
+            "lib/zed/rt/libzed_rt_pure.a",
+            "lib/zed/rt/zed_start.o",
+            "lib/zed/backends",
+            "tr -s '/'",
+            "bin/lib64",
+        ],
         "packaging/install.sh",
         errors,
     )
     assert_contains_all(
         ps1_txt,
-        ["zedc.exe", "zedc-cross.exe", "zedi.exe", "zedsh.exe", r"lib\zed\backends", "\\bin\\lib\\", "\\bin\\lib64\\"],
+        [
+            "zedc.exe",
+            "zedc-cross.exe",
+            "zedi.exe",
+            "zedsh.exe",
+            r"lib\zed\rt\libzed_rt_pure.a",
+            r"lib\zed\rt\zed_start.o",
+            r"lib\zed\backends",
+            "\\bin\\lib\\",
+            "\\bin\\lib64\\",
+        ],
         "packaging/install.ps1",
         errors,
     )
@@ -912,7 +934,7 @@ def check_ch05_universal_installers(repo_root: Path, tmp_dir: Path, version: str
             ZED_DOWNLOAD_BASE_URL=base_url,
             ZED_REQUIRE_CROSS="1",
             ZED_REQUIRE_BACKENDS="1",
-            ZED_REQUIRE_RT_SHIM="1",
+            ZED_REQUIRE_PURE_RT="1",
         )
         env_a.pop("ZED_INSTALL_DIR", None)
         env_a.pop("ZED_LIB_DIR", None)
@@ -923,6 +945,9 @@ def check_ch05_universal_installers(repo_root: Path, tmp_dir: Path, version: str
             for tool in BINS_4:
                 if not (home_a / ".local/bin" / tool).is_file():
                     errors.append(f"install.sh default HOME missing .local/bin/{tool}")
+            for rt_file in ("libzed_rt_pure.a", "zed_start.o"):
+                if not (home_a / ".local/lib/zed/rt" / rt_file).is_file():
+                    errors.append(f"install.sh default HOME missing .local/lib/zed/rt/{rt_file}")
             for stem in CANONICAL_12_STEMS:
                 if not (home_a / ".local/lib/zed/backends" / f"{stem}{dylib_ext}").is_file():
                     errors.append(f"install.sh default HOME missing .local/lib/zed/backends/{stem}{dylib_ext}")
@@ -1145,14 +1170,14 @@ def check_ch09_omarchy_arch_aur(repo_root: Path, rendered_dir: Path, tmp_dir: Pa
     pkgdir = tmp_dir / "aur_pkg"
     top = srcdir / f"zedpl-v{version}-x86_64-linux"
     (top / "bin").mkdir(parents=True, exist_ok=True)
+    (top / "lib/zed/rt").mkdir(parents=True, exist_ok=True)
     (top / "lib/zed/backends").mkdir(parents=True, exist_ok=True)
-    (top / "share/zed").mkdir(parents=True, exist_ok=True)
     for tool in BINS_4:
         p = top / "bin" / tool
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         p.chmod(0o755)
-    (top / "lib/zed/rt_shim.o").write_bytes(b"OBJ")
-    (top / "share/zed/rt_shim.c").write_text("/* rt */\n", encoding="utf-8")
+    (top / "lib/zed/rt/libzed_rt_pure.a").write_bytes(b"!<arch>\n")
+    (top / "lib/zed/rt/zed_start.o").write_bytes(b"\x7fELF")
     (top / "LICENSE").write_text("MIT\n", encoding="utf-8")
     for stem in CANONICAL_12_STEMS:
         (top / "lib/zed/backends" / f"{stem}.so").write_bytes(b"\x7fELF")
@@ -1166,6 +1191,9 @@ def check_ch09_omarchy_arch_aur(repo_root: Path, rendered_dir: Path, tmp_dir: Pa
         for tool in BINS_4:
             if not (pkgdir / "usr/bin" / tool).is_file():
                 errors.append(f"AUR package() missing usr/bin/{tool}")
+        for rt_file in ("libzed_rt_pure.a", "zed_start.o"):
+            if not (pkgdir / "usr/lib/zed/rt" / rt_file).is_file():
+                errors.append(f"AUR package() missing usr/lib/zed/rt/{rt_file}")
         for stem in CANONICAL_12_STEMS:
             if not (pkgdir / "usr/lib/zed/backends" / f"{stem}.so").is_file():
                 errors.append(f"AUR package() missing usr/lib/zed/backends/{stem}.so")
@@ -1206,16 +1234,16 @@ def _stage_all_6_platforms(root: Path, *, poison_linux_x64: bool = False) -> Non
     )
     for slug, ext, dext in platforms:
         bdir = root / slug / "bin"
+        rdir = root / slug / "lib/zed/rt"
         ldir = root / slug / "lib/zed/backends"
-        sdir = root / slug / "share/zed"
-        for d in (bdir, ldir, sdir):
+        for d in (bdir, rdir, ldir):
             d.mkdir(parents=True, exist_ok=True)
         for tool in BINS_4:
             p = bdir / f"{tool}{ext}"
             p.write_bytes(b"\x7fELF" + tool.encode("utf-8"))
             p.chmod(0o755)
-        (root / slug / "lib/zed/rt_shim.o").write_bytes(b"OBJ")
-        (sdir / "rt_shim.c").write_text("/* rt */\n", encoding="utf-8")
+        (rdir / "libzed_rt_pure.a").write_bytes(b"!<arch>\n")
+        (rdir / "zed_start.o").write_bytes(b"\x7fELF")
         for stem in CANONICAL_12_STEMS:
             bp = ldir / f"{stem}{dext}"
             bp.write_bytes(b"\x7fELF" + stem.encode("utf-8"))
@@ -1237,7 +1265,7 @@ def check_ch11_npm(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
             version,
             str(stage),
             str(out_dir),
-            "--require-rt-shim",
+            "--require-pure-rt",
             "--require-cross",
             "--require-backends",
         ],
@@ -1253,6 +1281,9 @@ def check_ch11_npm(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
         for pkg_dir in sorted(out_dir.glob("pkg-cli-*")):
             if (pkg_dir / "bin/lib").exists():
                 errors.append(f"{pkg_dir.name} contains forbidden bin/lib")
+            for rt_file in ("libzed_rt_pure.a", "zed_start.o"):
+                if not (pkg_dir / "lib/zed/rt" / rt_file).is_file():
+                    errors.append(f"{pkg_dir.name} missing lib/zed/rt/{rt_file}")
             dext = ".dll" if "win32" in pkg_dir.name else (".dylib" if "darwin" in pkg_dir.name else ".so")
             for stem in CANONICAL_12_STEMS:
                 if not (pkg_dir / "lib/zed/backends" / f"{stem}{dext}").is_file():
@@ -1271,7 +1302,7 @@ def check_ch11_npm(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
     return CheckResult(
         "ch11_npm",
         not errors,
-        ["npm build_npm_packages.mjs dry-run built @zedpl/cli (4 bins) + 6 platform pkgs (12 plugins each) and rejected bin/lib"],
+        ["npm build_npm_packages.mjs dry-run built @zedpl/cli (4 bins) + 6 platform pkgs (pure-Zed rt + 12 plugins each) and rejected bin/lib"],
         errors,
     )
 
@@ -1289,7 +1320,7 @@ def check_ch12_pypi_wheels(repo_root: Path, tmp_dir: Path, version: str) -> Chec
             version,
             str(stage),
             str(out_dir),
-            "--require-rt-shim",
+            "--require-pure-rt",
             "--require-cross",
             "--require-backends",
         ],
@@ -1312,6 +1343,9 @@ def check_ch12_pypi_wheels(repo_root: Path, tmp_dir: Path, version: str) -> Chec
             for tool in BINS_4:
                 if f"zedpl-{version}.data/scripts/{tool}{ext}" not in names:
                     errors.append(f"{whl.name} missing scripts/{tool}{ext}")
+            for rt_file in ("libzed_rt_pure.a", "zed_start.o"):
+                if f"zedpl-{version}.data/data/lib/zed/rt/{rt_file}" not in names:
+                    errors.append(f"{whl.name} missing data/lib/zed/rt/{rt_file}")
             for stem in CANONICAL_12_STEMS:
                 if f"zedpl-{version}.data/data/lib/zed/backends/{stem}{dext}" not in names:
                     errors.append(f"{whl.name} missing data/lib/zed/backends/{stem}{dext}")
@@ -1447,6 +1481,8 @@ def check_extra_nix_flake(repo_root: Path) -> CheckResult:
             "/bin/zedc-cross",
             "/bin/zedi",
             "/bin/zedsh",
+            "$out/lib/zed/rt/libzed_rt_pure.a",
+            "$out/lib/zed/rt/zed_start.o",
             "$out/lib/zed/backends",
             'test ! -e "$out_bin/lib"',
             *CANONICAL_12_STEMS,

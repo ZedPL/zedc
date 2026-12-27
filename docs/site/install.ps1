@@ -1,6 +1,7 @@
 # ZedPL Universal Installer for Windows (https://zedpl.org/install.ps1)
-# Installs zedc.exe, zedc-cross.exe, zedi.exe, and zedsh.exe plus runtime shims and
-# orthogonal backend dynlibs (lib\zed\backends\libzed_*) with mandatory SHA-256 verification,
+# Installs zedc.exe, zedc-cross.exe, zedi.exe, and zedsh.exe plus pure-Zed runtime
+# (lib\zed\rt\libzed_rt_pure.a, lib\zed\rt\zed_start.o) and orthogonal backend dynlibs
+# (lib\zed\backends\libzed_*) with mandatory SHA-256 verification,
 # preflight check of all binaries, exit-code verification on --version before swap,
 # rollback-safe activation, and exact normalized User PATH entry matching.
 $ErrorActionPreference = "Stop"
@@ -83,8 +84,8 @@ try {
   # Preflight all binaries in the extracted archive before touching $InstallDir.
   $SrcRoot = Join-Path $ExtractDir "zedpl-$Version-$Target"
   $SrcBinDir = Join-Path $SrcRoot "bin"
-  $SrcRtObj = Join-Path $SrcRoot "lib\zed\rt_shim.o"
-  $SrcRtC = Join-Path $SrcRoot "share\zed\rt_shim.c"
+  $SrcPureRtArchive = Join-Path $SrcRoot "lib\zed\rt\libzed_rt_pure.a"
+  $SrcPureStartObj = Join-Path $SrcRoot "lib\zed\rt\zed_start.o"
   $SrcBackendsDir = Join-Path $SrcRoot "lib\zed\backends"
 
   if (Test-Path -Path (Join-Path $SrcBinDir "lib")) {
@@ -107,10 +108,11 @@ try {
       throw "Expected binary missing from archive: $Bin"
     }
   }
-  $HasRtObj = (Test-Path -Path $SrcRtObj -PathType Leaf) -and ((Get-Item $SrcRtObj).Length -gt 0)
-  $HasRtC = (Test-Path -Path $SrcRtC -PathType Leaf) -and ((Get-Item $SrcRtC).Length -gt 0)
-  if ($env:ZED_REQUIRE_RT_SHIM -eq "1" -and (-not $HasRtObj -or -not $HasRtC)) {
-    throw "Expected runtime shim files (lib\zed\rt_shim.o, share\zed\rt_shim.c) missing from archive."
+  $HasPureRtArchive = (Test-Path -Path $SrcPureRtArchive -PathType Leaf) -and ((Get-Item $SrcPureRtArchive).Length -gt 0)
+  $HasPureStartObj = (Test-Path -Path $SrcPureStartObj -PathType Leaf) -and ((Get-Item $SrcPureStartObj).Length -gt 0)
+  $AnyPureRtPresent = (Test-Path -Path $SrcPureRtArchive) -or (Test-Path -Path $SrcPureStartObj)
+  if (($env:ZED_REQUIRE_PURE_RT -eq "1" -or $AnyPureRtPresent) -and (-not $HasPureRtArchive -or -not $HasPureStartObj)) {
+    throw "Expected pure-Zed runtime files (lib\zed\rt\libzed_rt_pure.a, lib\zed\rt\zed_start.o) missing or empty in archive."
   }
 
   $BackendFiles = @()
@@ -139,8 +141,7 @@ try {
   } else {
     $PrefixDir = $TrimmedInstallDir
   }
-  $RtLibDir = Join-Path $PrefixDir "lib\zed"
-  $RtShareDir = Join-Path $PrefixDir "share\zed"
+  $RtPureDir = Join-Path $PrefixDir "lib\zed\rt"
   $DefaultBackendsDir = Join-Path $PrefixDir "lib\zed\backends"
   $BackendsDir = if ($env:ZED_LIB_DIR) {
     $TrimmedLibDir = $env:ZED_LIB_DIR.Trim().Replace('/', '\')
@@ -156,14 +157,14 @@ try {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
 
-  $CheckRtLibDir = $RtLibDir.Trim().Replace('/', '\')
-  while ($CheckRtLibDir.Contains('\\')) { $CheckRtLibDir = $CheckRtLibDir.Replace('\\', '\') }
-  if ($CheckRtLibDir -match '(?i)(^|\\)bin\\lib(\\|$)') {
-    throw "Refusing forbidden bin\lib runtime library directory: $RtLibDir"
+  $CheckRtPureDir = $RtPureDir.Trim().Replace('/', '\')
+  while ($CheckRtPureDir.Contains('\\')) { $CheckRtPureDir = $CheckRtPureDir.Replace('\\', '\') }
+  if ($CheckRtPureDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
+    throw "Refusing forbidden bin\lib pure-Zed runtime directory: $RtPureDir"
   }
   $CheckBackendsDir = $BackendsDir.Trim().Replace('/', '\')
   while ($CheckBackendsDir.Contains('\\')) { $CheckBackendsDir = $CheckBackendsDir.Replace('\\', '\') }
-  if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(\\|$)') {
+  if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
 
@@ -178,11 +179,11 @@ try {
   foreach ($Bin in $Bins) {
     Copy-Item -Path (Join-Path $SrcBinDir $Bin) -Destination (Join-Path $StageDir $Bin) -Force
   }
-  if ($HasRtObj) {
-    Copy-Item -Path $SrcRtObj -Destination (Join-Path $StageDir "rt_shim.o") -Force
+  if ($HasPureRtArchive) {
+    Copy-Item -Path $SrcPureRtArchive -Destination (Join-Path $StageDir "libzed_rt_pure.a") -Force
   }
-  if ($HasRtC) {
-    Copy-Item -Path $SrcRtC -Destination (Join-Path $StageDir "rt_shim.c") -Force
+  if ($HasPureStartObj) {
+    Copy-Item -Path $SrcPureStartObj -Destination (Join-Path $StageDir "zed_start.o") -Force
   }
   if ($BackendFiles.Count -gt 0) {
     New-Item -ItemType Directory -Path $StageBackendsDir -Force | Out-Null
@@ -206,16 +207,16 @@ try {
     }
   }
 
-  # Rollback-safe swap: back up existing binaries, runtime shims, and backend dynlibs first.
+  # Rollback-safe swap: back up existing binaries, pure-Zed runtime, and backend dynlibs first.
   $BackedUp = @()
   $BackedUpRt = @()
   $BackedUpBackends = @()
   $RtSwaps = @()
-  if ($HasRtObj) {
-    $RtSwaps += @{ Name = "rt_shim.o"; Dir = $RtLibDir; Dest = (Join-Path $RtLibDir "rt_shim.o") }
+  if ($HasPureRtArchive) {
+    $RtSwaps += @{ Name = "libzed_rt_pure.a"; Dir = $RtPureDir; Dest = (Join-Path $RtPureDir "libzed_rt_pure.a") }
   }
-  if ($HasRtC) {
-    $RtSwaps += @{ Name = "rt_shim.c"; Dir = $RtShareDir; Dest = (Join-Path $RtShareDir "rt_shim.c") }
+  if ($HasPureStartObj) {
+    $RtSwaps += @{ Name = "zed_start.o"; Dir = $RtPureDir; Dest = (Join-Path $RtPureDir "zed_start.o") }
   }
   try {
     foreach ($Bin in $Bins) {

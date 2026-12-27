@@ -167,7 +167,7 @@ make_mock_archive() {
   local root="${pkg_dir}/zedpl-v0.9.1-${TARGET}"
   local archive="zedpl-v0.9.1-${TARGET}.tar.xz"
   rm -rf "$srv_dir"
-  mkdir -p "${root}/bin" "${root}/lib/zed/backends" "${root}/share/zed"
+  mkdir -p "${root}/bin" "${root}/lib/zed/rt" "${root}/lib/zed/backends"
   local bins=(zedc zedi zedsh)
   if [ "$include_cross" = "1" ]; then
     bins+=(zedc-cross)
@@ -177,8 +177,8 @@ make_mock_archive() {
     printf '#!/usr/bin/env sh\necho "%s 0.9.1"\n' "$b" > "${root}/bin/${b}"
     chmod 0755 "${root}/bin/${b}"
   done
-  printf 'MOCK_RT_SHIM_OBJ\n' > "${root}/lib/zed/rt_shim.o"
-  printf '/* mock rt_shim.c */\n' > "${root}/share/zed/rt_shim.c"
+  printf '!<arch>\nMOCK_PURE_RT_ARCHIVE\n' > "${root}/lib/zed/rt/libzed_rt_pure.a"
+  printf 'MOCK_ZED_START_OBJ\n' > "${root}/lib/zed/rt/zed_start.o"
   local stem
   for stem in "${CANONICAL_STEMS[@]}"; do
     printf 'MOCK_BACKEND_%s\n' "$stem" > "${root}/lib/zed/backends/${stem}${DYLIB_EXT}"
@@ -226,12 +226,12 @@ HOME="$HOME_DEFAULT" \
 ZED_VERSION="v0.9.1" \
 ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
 ZED_REQUIRE_CROSS=1 \
-ZED_REQUIRE_RT_SHIM=1 \
+ZED_REQUIRE_PURE_RT=1 \
 ZED_REQUIRE_BACKENDS=1 \
   sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
 verify_4bin_and_12backends "${HOME_DEFAULT}/.local/bin" "${HOME_DEFAULT}/.local/lib/zed/backends"
-[ -s "${HOME_DEFAULT}/.local/lib/zed/rt_shim.o" ] || fail "missing ~/.local/lib/zed/rt_shim.o"
-[ -s "${HOME_DEFAULT}/.local/share/zed/rt_shim.c" ] || fail "missing ~/.local/share/zed/rt_shim.c"
+[ -s "${HOME_DEFAULT}/.local/lib/zed/rt/libzed_rt_pure.a" ] || fail "missing ~/.local/lib/zed/rt/libzed_rt_pure.a"
+[ -s "${HOME_DEFAULT}/.local/lib/zed/rt/zed_start.o" ] || fail "missing ~/.local/lib/zed/rt/zed_start.o"
 pass "install.sh default install places 4 bins in ~/.local/bin and 12 backends in ~/.local/lib/zed/backends"
 
 # 3b: Trailing slashes custom/bin/// -> custom/lib/zed/backends

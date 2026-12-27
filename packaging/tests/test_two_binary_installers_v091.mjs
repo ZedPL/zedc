@@ -257,6 +257,7 @@ const CANONICAL_BACKEND_STEMS = [
               ZED_INSTALL_DIR: installDirArg,
               ZED_DOWNLOAD_BASE_URL: `${baseUrl}/full`,
               ZED_REQUIRE_CROSS: "1",
+              ZED_REQUIRE_PURE_RT: "1",
               ZED_REQUIRE_BACKENDS: "1",
             },
           });
@@ -268,6 +269,19 @@ const CANONICAL_BACKEND_STEMS = [
             const out = execFileSync(path.join(normBinDir, bin), ["--version"], { encoding: "utf8" }).trim();
             assert.equal(out, `${bin} 0.9.1`, `${label}: wrong --version for ${bin}`);
           }
+
+          // Pure-Zed runtime MUST land in .local/lib/zed/rt/
+          const rtDir = path.join(homeDir, ".local/lib/zed/rt");
+          assert.equal(
+            await fsp.readFile(path.join(rtDir, "libzed_rt_pure.a"), "utf8"),
+            "!<arch>\n",
+            `${label}: libzed_rt_pure.a missing in .local/lib/zed/rt`,
+          );
+          assert.equal(
+            await fsp.readFile(path.join(rtDir, "zed_start.o"), "utf8"),
+            "PURE_START_OBJ_091",
+            `${label}: zed_start.o missing in .local/lib/zed/rt`,
+          );
 
           // Backends MUST land in .local/lib/zed/backends/
           const beDir = path.join(homeDir, ".local/lib/zed/backends");
@@ -679,10 +693,17 @@ const CANONICAL_BACKEND_STEMS = [
     const chocoPs1 = await fsp.readFile(path.join(outChannels, "chocolatey/tools/chocolateyinstall.ps1"), "utf8");
     assert.ok(chocoPs1.includes("zedc-cross.exe") && chocoPs1.includes("lib\\zed\\backends"), "Chocolatey install script missing zedc-cross.exe/backends");
 
-    // 4g. nfpm.yaml: valid YAML, all 4 bins, DEB -> /usr/lib/zed/backends/, RPM -> /usr/lib64/zed/backends/
+    // 4g. nfpm.yaml: valid YAML, all 4 bins, pure-Zed rt, DEB -> /usr/lib/zed/backends/, RPM -> /usr/lib64/zed/backends/
     const nfpm = parseYamlViaPython(path.join(repoRoot, "packaging/nfpm.yaml"));
     const dsts = nfpm.contents.map((c) => c.dst);
-    for (const d of ["/usr/bin/zedc", "/usr/bin/zedc-cross", "/usr/bin/zedi", "/usr/bin/zedsh"]) {
+    for (const d of [
+      "/usr/bin/zedc",
+      "/usr/bin/zedc-cross",
+      "/usr/bin/zedi",
+      "/usr/bin/zedsh",
+      "/usr/lib/zed/rt/libzed_rt_pure.a",
+      "/usr/lib/zed/rt/zed_start.o",
+    ]) {
       assert.ok(dsts.includes(d), `nfpm.yaml missing dst ${d}`);
     }
     const debBe = nfpm.contents.find((c) => c.packager === "deb" && c.dst === "/usr/lib/zed/backends/");
@@ -690,18 +711,27 @@ const CANONICAL_BACKEND_STEMS = [
     assert.ok(debBe && debBe.src.includes("lib/zed/backends/libzed_*"), "nfpm.yaml missing DEB /usr/lib/zed/backends/ entry");
     assert.ok(rpmBe && rpmBe.src.includes("lib/zed/backends/libzed_*"), "nfpm.yaml missing RPM /usr/lib64/zed/backends/ entry");
 
-    // 4h. flake.nix: all 4 bins, $out/lib/zed/backends, apps.zedc-cross, and version sync
+    // 4h. flake.nix: all 4 bins, pure-Zed rt, $out/lib/zed/backends, apps.zedc-cross, and version sync
     const flakeTxt = await fsp.readFile(path.join(repoRoot, "flake.nix"), "utf8");
-    for (const tok of ["$out/bin/zedc", "$out/bin/zedc-cross", "$out/lib/zed/backends", "zedc-cross = {"]) {
+    for (const tok of [
+      "$out/bin/zedc",
+      "$out/bin/zedc-cross",
+      "$out/lib/zed/rt/libzed_rt_pure.a",
+      "$out/lib/zed/rt/zed_start.o",
+      "$out/lib/zed/backends",
+      "zedc-cross = {",
+    ]) {
       assert.ok(flakeTxt.includes(tok), `flake.nix missing ${tok}`);
     }
     execFileSync("bash", [path.join(repoRoot, "scripts/build_pure_zed_release.sh"), "check-version-sync"], {
       stdio: "pipe",
     });
 
-    // 4i. Dockerfile: /usr/local/bin/{zedc,zedc-cross*,zedi,zedsh} + /usr/local/lib/zed/backends/
+    // 4i. Dockerfile: /usr/local/bin/{zedc,zedc-cross,zedi,zedsh} + pure-Zed rt + /usr/local/lib/zed/backends/
     const dockerTxt = await fsp.readFile(path.join(repoRoot, "packaging/Dockerfile"), "utf8");
     assert.ok(dockerTxt.includes("zedc-cross"), "Dockerfile missing zedc-cross");
+    assert.ok(dockerTxt.includes("/usr/local/lib/zed/rt/libzed_rt_pure.a"), "Dockerfile missing /usr/local/lib/zed/rt/libzed_rt_pure.a");
+    assert.ok(dockerTxt.includes("/usr/local/lib/zed/rt/zed_start.o"), "Dockerfile missing /usr/local/lib/zed/rt/zed_start.o");
     assert.ok(dockerTxt.includes("/usr/local/lib/zed/backends"), "Dockerfile missing /usr/local/lib/zed/backends");
     assert.ok(dockerTxt.includes("COPY dist/oci/${TARGETARCH}/lib/zed/ /usr/local/lib/zed/"), "Dockerfile must copy lib/zed/ tree (pure-Zed rt + backends)");
 

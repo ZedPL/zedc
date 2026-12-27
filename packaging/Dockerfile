@@ -1,6 +1,6 @@
 # Multi-arch OCI image (linux/amd64, linux/arm64) for ghcr.io/zedpl/zedpl
-# Expects pre-verified release binaries, runtime shims, and orthogonal backend dynlibs under:
-#   dist/oci/<TARGETARCH>/{zedc,zedc-cross,zedi,zedsh,lib/zed/rt_shim.o,lib/zed/backends/libzed_*,share/zed/rt_shim.c}
+# Expects pre-verified release binaries, pure-Zed runtime, and orthogonal backend dynlibs under:
+#   dist/oci/<TARGETARCH>/{zedc,zedc-cross,zedi,zedsh,lib/zed/rt/{libzed_rt_pure.a,zed_start.o},lib/zed/backends/libzed_*}
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
@@ -21,13 +21,12 @@ COPY dist/oci/${TARGETARCH}/zedc-cross /usr/local/bin/zedc-cross
 COPY dist/oci/${TARGETARCH}/zedi /usr/local/bin/zedi
 COPY dist/oci/${TARGETARCH}/zedsh /usr/local/bin/zedsh
 COPY dist/oci/${TARGETARCH}/lib/zed/ /usr/local/lib/zed/
-COPY dist/oci/${TARGETARCH}/share/zed/rt_shim.c /usr/local/share/zed/rt_shim.c
 
-RUN mkdir -p /usr/local/lib/zed/backends \
+RUN mkdir -p /usr/local/lib/zed/rt /usr/local/lib/zed/backends \
     && chmod 0755 /usr/local/bin/zedc /usr/local/bin/zedc-cross /usr/local/bin/zedi /usr/local/bin/zedsh \
-    && test -s /usr/local/lib/zed/rt_shim.o \
-    && test -s /usr/local/share/zed/rt_shim.c \
-    && chmod 0644 /usr/local/lib/zed/rt_shim.o /usr/local/share/zed/rt_shim.c \
+    && test -s /usr/local/lib/zed/rt/libzed_rt_pure.a \
+    && test -s /usr/local/lib/zed/rt/zed_start.o \
+    && chmod 0644 /usr/local/lib/zed/rt/libzed_rt_pure.a /usr/local/lib/zed/rt/zed_start.o \
     && for stem in \
          libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \
          libzed_be_kintex7 libzed_be_ptx libzed_be_spirv libzed_be_mcu \

@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 # ZedPL Universal Installer for Linux and macOS (https://zedpl.org/install.sh)
 # Installs zedc (host-only static compiler/LSP/MCP), zedc-cross (cross-target driver),
-# zedi (interpreter/JIT/REPL), zedsh (shell), runtime shims (lib/zed/rt_shim.o,
-# share/zed/rt_shim.c), and orthogonal backend dynlibs (lib/zed/backends/libzed_*)
+# zedi (interpreter/JIT/REPL), zedsh (shell), pure-Zed runtime (lib/zed/rt/libzed_rt_pure.a,
+# lib/zed/rt/zed_start.o), and orthogonal backend dynlibs (lib/zed/backends/libzed_*)
 # with mandatory SHA-256 verification against SHA256SUMS.txt and pre-switch
 # verification of all binaries before moving staged artifacts into place.
 set -eu
@@ -72,18 +72,18 @@ rollback_update() {
       rm -f "${NORM_INSTALL_DIR}/${_rb_bin}" 2>/dev/null || true
     fi
   done
-  if [ "${MOVED_RT_OBJ:-0}" -eq 1 ]; then
-    if [ -e "${BACKUP_DIR}/rt_shim.o" ] || [ -L "${BACKUP_DIR}/rt_shim.o" ]; then
-      mv -f "${BACKUP_DIR}/rt_shim.o" "${RT_LIB_DIR}/rt_shim.o" 2>/dev/null || true
+  if [ "${MOVED_PURE_RT_ARCHIVE:-0}" -eq 1 ]; then
+    if [ -e "${BACKUP_DIR}/libzed_rt_pure.a" ] || [ -L "${BACKUP_DIR}/libzed_rt_pure.a" ]; then
+      mv -f "${BACKUP_DIR}/libzed_rt_pure.a" "${RT_PURE_DIR}/libzed_rt_pure.a" 2>/dev/null || true
     else
-      rm -f "${RT_LIB_DIR}/rt_shim.o" 2>/dev/null || true
+      rm -f "${RT_PURE_DIR}/libzed_rt_pure.a" 2>/dev/null || true
     fi
   fi
-  if [ "${MOVED_RT_C:-0}" -eq 1 ]; then
-    if [ -e "${BACKUP_DIR}/rt_shim.c" ] || [ -L "${BACKUP_DIR}/rt_shim.c" ]; then
-      mv -f "${BACKUP_DIR}/rt_shim.c" "${RT_SHARE_DIR}/rt_shim.c" 2>/dev/null || true
+  if [ "${MOVED_PURE_START_OBJ:-0}" -eq 1 ]; then
+    if [ -e "${BACKUP_DIR}/zed_start.o" ] || [ -L "${BACKUP_DIR}/zed_start.o" ]; then
+      mv -f "${BACKUP_DIR}/zed_start.o" "${RT_PURE_DIR}/zed_start.o" 2>/dev/null || true
     else
-      rm -f "${RT_SHARE_DIR}/rt_shim.c" 2>/dev/null || true
+      rm -f "${RT_PURE_DIR}/zed_start.o" 2>/dev/null || true
     fi
   fi
   for _rb_be in $MOVED_BACKENDS; do
@@ -125,8 +125,8 @@ main() {
   STAGE_DIR=""
   BACKUP_DIR=""
   MOVED_BINS=""
-  MOVED_RT_OBJ=0
-  MOVED_RT_C=0
+  MOVED_PURE_RT_ARCHIVE=0
+  MOVED_PURE_START_OBJ=0
   MOVED_BACKENDS=""
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -174,8 +174,8 @@ main() {
 
   SRC_ROOT="${EXTRACT_DIR}/zedpl-${VERSION}-${TARGET}"
   SRC_BIN_DIR="${SRC_ROOT}/bin"
-  SRC_RT_OBJ="${SRC_ROOT}/lib/zed/rt_shim.o"
-  SRC_RT_C="${SRC_ROOT}/share/zed/rt_shim.c"
+  SRC_PURE_RT_ARCHIVE="${SRC_ROOT}/lib/zed/rt/libzed_rt_pure.a"
+  SRC_PURE_START_OBJ="${SRC_ROOT}/lib/zed/rt/zed_start.o"
   SRC_BACKENDS_DIR="${SRC_ROOT}/lib/zed/backends"
 
   if [ -e "${SRC_BIN_DIR}/lib" ] || [ -L "${SRC_BIN_DIR}/lib" ]; then
@@ -196,9 +196,15 @@ main() {
     die "expected cross-compiler binary missing from archive: zedc-cross"
   fi
 
-  if [ "${ZED_REQUIRE_RT_SHIM:-0}" = "1" ]; then
-    [ -s "$SRC_RT_OBJ" ] || die "expected runtime shim missing from archive: lib/zed/rt_shim.o"
-    [ -s "$SRC_RT_C" ] || die "expected runtime shim missing from archive: share/zed/rt_shim.c"
+  HAS_PURE_RT_ARCHIVE=0
+  HAS_PURE_START_OBJ=0
+  if [ "${ZED_REQUIRE_PURE_RT:-0}" = "1" ] \
+    || [ -e "$SRC_PURE_RT_ARCHIVE" ] || [ -L "$SRC_PURE_RT_ARCHIVE" ] \
+    || [ -e "$SRC_PURE_START_OBJ" ] || [ -L "$SRC_PURE_START_OBJ" ]; then
+    [ -s "$SRC_PURE_RT_ARCHIVE" ] || die "expected pure-Zed runtime archive missing or empty in archive: lib/zed/rt/libzed_rt_pure.a"
+    [ -s "$SRC_PURE_START_OBJ" ] || die "expected pure-Zed startup object missing or empty in archive: lib/zed/rt/zed_start.o"
+    HAS_PURE_RT_ARCHIVE=1
+    HAS_PURE_START_OBJ=1
   fi
 
   HAS_BACKENDS=0
@@ -224,19 +230,17 @@ main() {
   esac
   case "$PREFIX_DIR" in
     /)
-      RT_LIB_DIR="/lib/zed"
-      RT_SHARE_DIR="/share/zed"
+      RT_PURE_DIR="/lib/zed/rt"
       DEFAULT_BACKENDS_DIR="/lib/zed/backends"
       ;;
     *)
-      RT_LIB_DIR="${PREFIX_DIR}/lib/zed"
-      RT_SHARE_DIR="${PREFIX_DIR}/share/zed"
+      RT_PURE_DIR="${PREFIX_DIR}/lib/zed/rt"
       DEFAULT_BACKENDS_DIR="${PREFIX_DIR}/lib/zed/backends"
       ;;
   esac
 
   BACKENDS_DIR="$(normalize_path_lexical "${ZED_LIB_DIR:-$DEFAULT_BACKENDS_DIR}")"
-  assert_no_forbidden_bin_lib "runtime library directory" "$RT_LIB_DIR"
+  assert_no_forbidden_bin_lib "pure-Zed runtime directory" "$RT_PURE_DIR"
   assert_no_forbidden_bin_lib "backend directory" "$BACKENDS_DIR"
 
   mkdir -p "$NORM_INSTALL_DIR"
@@ -250,15 +254,11 @@ main() {
       install -m 0755 "$SRC" "${STAGE_DIR}/${bin}"
     fi
   done
-  HAS_RT_OBJ=0
-  HAS_RT_C=0
-  if [ -s "$SRC_RT_OBJ" ]; then
-    install -m 0644 "$SRC_RT_OBJ" "${STAGE_DIR}/rt_shim.o"
-    HAS_RT_OBJ=1
+  if [ "$HAS_PURE_RT_ARCHIVE" -eq 1 ]; then
+    install -m 0644 "$SRC_PURE_RT_ARCHIVE" "${STAGE_DIR}/libzed_rt_pure.a"
   fi
-  if [ -s "$SRC_RT_C" ]; then
-    install -m 0644 "$SRC_RT_C" "${STAGE_DIR}/rt_shim.c"
-    HAS_RT_C=1
+  if [ "$HAS_PURE_START_OBJ" -eq 1 ]; then
+    install -m 0644 "$SRC_PURE_START_OBJ" "${STAGE_DIR}/zed_start.o"
   fi
   if [ "$HAS_BACKENDS" -eq 1 ]; then
     mkdir -p "${STAGE_DIR}/backends"
@@ -298,13 +298,13 @@ main() {
         || die "failed to back up existing ${bin} before swap; active installation untouched"
     fi
   done
-  if [ "$HAS_RT_OBJ" -eq 1 ] && { [ -L "${RT_LIB_DIR}/rt_shim.o" ] || [ -f "${RT_LIB_DIR}/rt_shim.o" ]; }; then
-    cp -P "${RT_LIB_DIR}/rt_shim.o" "${BACKUP_DIR}/rt_shim.o" \
-      || die "failed to back up existing rt_shim.o before swap; active installation untouched"
+  if [ "$HAS_PURE_RT_ARCHIVE" -eq 1 ] && { [ -L "${RT_PURE_DIR}/libzed_rt_pure.a" ] || [ -f "${RT_PURE_DIR}/libzed_rt_pure.a" ]; }; then
+    cp -P "${RT_PURE_DIR}/libzed_rt_pure.a" "${BACKUP_DIR}/libzed_rt_pure.a" \
+      || die "failed to back up existing libzed_rt_pure.a before swap; active installation untouched"
   fi
-  if [ "$HAS_RT_C" -eq 1 ] && { [ -L "${RT_SHARE_DIR}/rt_shim.c" ] || [ -f "${RT_SHARE_DIR}/rt_shim.c" ]; }; then
-    cp -P "${RT_SHARE_DIR}/rt_shim.c" "${BACKUP_DIR}/rt_shim.c" \
-      || die "failed to back up existing rt_shim.c before swap; active installation untouched"
+  if [ "$HAS_PURE_START_OBJ" -eq 1 ] && { [ -L "${RT_PURE_DIR}/zed_start.o" ] || [ -f "${RT_PURE_DIR}/zed_start.o" ]; }; then
+    cp -P "${RT_PURE_DIR}/zed_start.o" "${BACKUP_DIR}/zed_start.o" \
+      || die "failed to back up existing zed_start.o before swap; active installation untouched"
   fi
   if [ "$HAS_BACKENDS" -eq 1 ]; then
     mkdir -p "${BACKUP_DIR}/backends"
@@ -327,21 +327,21 @@ main() {
     fi
     MOVED_BINS="${MOVED_BINS} ${bin}"
   done
-  if [ "$HAS_RT_OBJ" -eq 1 ]; then
-    DST="${RT_LIB_DIR}/rt_shim.o"
-    if ! mkdir -p "$RT_LIB_DIR" || { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/rt_shim.o" "$DST"; then
+  if [ "$HAS_PURE_RT_ARCHIVE" -eq 1 ]; then
+    DST="${RT_PURE_DIR}/libzed_rt_pure.a"
+    if ! mkdir -p "$RT_PURE_DIR" || { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/libzed_rt_pure.a" "$DST"; then
       rollback_update
-      die "failed to install rt_shim.o into ${RT_LIB_DIR}; rolled back previous installation"
+      die "failed to install libzed_rt_pure.a into ${RT_PURE_DIR}; rolled back previous installation"
     fi
-    MOVED_RT_OBJ=1
+    MOVED_PURE_RT_ARCHIVE=1
   fi
-  if [ "$HAS_RT_C" -eq 1 ]; then
-    DST="${RT_SHARE_DIR}/rt_shim.c"
-    if ! mkdir -p "$RT_SHARE_DIR" || { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/rt_shim.c" "$DST"; then
+  if [ "$HAS_PURE_START_OBJ" -eq 1 ]; then
+    DST="${RT_PURE_DIR}/zed_start.o"
+    if ! mkdir -p "$RT_PURE_DIR" || { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/zed_start.o" "$DST"; then
       rollback_update
-      die "failed to install rt_shim.c into ${RT_SHARE_DIR}; rolled back previous installation"
+      die "failed to install zed_start.o into ${RT_PURE_DIR}; rolled back previous installation"
     fi
-    MOVED_RT_C=1
+    MOVED_PURE_START_OBJ=1
   fi
   if [ "$HAS_BACKENDS" -eq 1 ]; then
     if ! mkdir -p "$BACKENDS_DIR"; then

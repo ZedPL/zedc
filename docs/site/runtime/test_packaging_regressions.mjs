@@ -457,16 +457,14 @@ async function withServer(handler, fn) {
     ];
     for (const t of targets) {
       const binDir = path.join(binariesRoot, t.dir, 'bin');
-      const libDir = path.join(binariesRoot, t.dir, 'lib', 'zed');
-      const shareDir = path.join(binariesRoot, t.dir, 'share', 'zed');
+      const rtDir = path.join(binariesRoot, t.dir, 'lib', 'zed', 'rt');
       await fs.mkdir(binDir, { recursive: true });
-      await fs.mkdir(libDir, { recursive: true });
-      await fs.mkdir(shareDir, { recursive: true });
+      await fs.mkdir(rtDir, { recursive: true });
       for (const bin of ['zedc', 'zedi', 'zedsh']) {
         await fs.writeFile(path.join(binDir, `${bin}${t.ext}`), t.data, { mode: 0o755 });
       }
-      await fs.writeFile(path.join(libDir, 'rt_shim.o'), Buffer.from('mock-rt-shim-obj'));
-      await fs.writeFile(path.join(shareDir, 'rt_shim.c'), '/* mock rt_shim.c */\n');
+      await fs.writeFile(path.join(rtDir, 'libzed_rt_pure.a'), Buffer.from('!<arch>\nmock-pure-rt'));
+      await fs.writeFile(path.join(rtDir, 'zed_start.o'), t.data);
     }
 
     const outPypi = path.join(tmpDir, 'dist-pypi');
@@ -892,13 +890,13 @@ async function withServer(handler, fn) {
     const root = path.join(tmpDir, 'arc');
     const top = path.join(root, `zedpl-${ver}-${target}`);
     await fs.mkdir(path.join(top, 'bin'), { recursive: true });
+    await fs.mkdir(path.join(top, 'lib/zed/rt'), { recursive: true });
     await fs.mkdir(path.join(top, 'lib/zed/backends'), { recursive: true });
-    await fs.mkdir(path.join(top, 'share/zed'), { recursive: true });
     for (const bin of ['zedc', 'zedc-cross', 'zedi', 'zedsh']) {
       await fs.writeFile(path.join(top, 'bin', bin), `#!/usr/bin/env sh\necho "${bin} 0.9.1"\n`, { mode: 0o755 });
     }
-    await fs.writeFile(path.join(top, 'lib/zed/rt_shim.o'), 'OBJ');
-    await fs.writeFile(path.join(top, 'share/zed/rt_shim.c'), '/* rt */\n');
+    await fs.writeFile(path.join(top, 'lib/zed/rt/libzed_rt_pure.a'), '!<arch>\nPURE_RT');
+    await fs.writeFile(path.join(top, 'lib/zed/rt/zed_start.o'), 'START_OBJ');
     await fs.writeFile(path.join(top, 'lib/zed/backends/libzed_be_x64.so'), 'BE_X64', { mode: 0o755 });
     const arcPath = path.join(tmpDir, archiveName);
     execFileSync('tar', ['-cJf', arcPath, '-C', root, `zedpl-${ver}-${target}`]);
@@ -924,6 +922,7 @@ async function withServer(handler, fn) {
           ZED_VERSION: ver,
           ZED_INSTALL_DIR: `${home}/.local/bin///`,
           ZED_DOWNLOAD_BASE_URL: baseUrl,
+          ZED_REQUIRE_PURE_RT: '1',
           ZED_REQUIRE_BACKENDS: '1',
           ZED_REQUIRE_CROSS: '1',
         },
@@ -935,6 +934,14 @@ async function withServer(handler, fn) {
           `${bin} 0.9.1`,
         );
       }
+      assert.equal(
+        await fs.readFile(path.join(home, '.local/lib/zed/rt/libzed_rt_pure.a'), 'utf8'),
+        '!<arch>\nPURE_RT',
+      );
+      assert.equal(
+        await fs.readFile(path.join(home, '.local/lib/zed/rt/zed_start.o'), 'utf8'),
+        'START_OBJ',
+      );
       assert.equal(
         await fs.readFile(path.join(home, '.local/lib/zed/backends/libzed_be_x64.so'), 'utf8'),
         'BE_X64',

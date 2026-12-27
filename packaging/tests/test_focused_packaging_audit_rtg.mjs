@@ -77,6 +77,8 @@ async function withServer(handler, fn) {
     assert.ok(flakeTxt.includes(stem), `PK1: flake.nix must verify canonical backend ${stem}`);
   }
   assert.ok(flakeTxt.includes("pkgs.autoPatchelfHook"), "P3: flake.nix must patch Linux bootstrap ELF via autoPatchelfHook");
+  assert.ok(flakeTxt.includes("$out/lib/zed/rt/libzed_rt_pure.a"), "PK1: flake.nix must install pure-Zed libzed_rt_pure.a");
+  assert.ok(flakeTxt.includes("$out/lib/zed/rt/zed_start.o"), "PK1: flake.nix must install pure-Zed zed_start.o");
   assert.ok(!flakeTxt.includes("$out/bin/lib"), "PK1: flake.nix must not reference forbidden $out/bin/lib");
 
   // Also execute the extracted installCheckPhase body in a bash sandbox against a fake $out
@@ -100,16 +102,6 @@ async function withServer(handler, fn) {
     }
     await fsp.writeFile(path.join(outDir, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
     await fsp.writeFile(path.join(outDir, "lib/zed/rt/zed_start.o"), "OBJ");
-    // Support flake.nix pre-cutover installCheckPhase while flake.nix is outside packaging/ scope.
-    const legacyObjRel = "lib/zed/" + "rt_" + "shim.o";
-    const legacyCRel = "share/zed/" + "rt_" + "shim.c";
-    if (checkBody.includes(legacyObjRel)) {
-      await fsp.writeFile(path.join(outDir, legacyObjRel), "OBJ");
-    }
-    if (checkBody.includes(legacyCRel)) {
-      await fsp.mkdir(path.join(outDir, "share/zed"), { recursive: true });
-      await fsp.writeFile(path.join(outDir, legacyCRel), "/* legacy compat fixture */");
-    }
     for (const stem of [
       "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",
       "libzed_be_kintex7", "libzed_be_ptx", "libzed_be_spirv", "libzed_be_mcu",

@@ -153,11 +153,11 @@ async function renderManifestsTo(tmpDir, version = "v0.9.1") {
 async function populateNativeExtracted(rootDir, { elfStubs = false } = {}) {
   for (const p of NATIVE_PLATFORMS) {
     const binDir = path.join(rootDir, p.dir, "bin");
+    const rtDir = path.join(rootDir, p.dir, "lib/zed/rt");
     const beDir = path.join(rootDir, p.dir, "lib/zed/backends");
-    const shareDir = path.join(rootDir, p.dir, "share/zed");
     await fsp.mkdir(binDir, { recursive: true });
+    await fsp.mkdir(rtDir, { recursive: true });
     await fsp.mkdir(beDir, { recursive: true });
-    await fsp.mkdir(shareDir, { recursive: true });
     for (const bin of FOUR_BINS) {
       let body;
       if (elfStubs && p.eMachine) {
@@ -169,8 +169,11 @@ async function populateNativeExtracted(rootDir, { elfStubs = false } = {}) {
       }
       await fsp.writeFile(path.join(binDir, `${bin}${p.ext}`), body, { mode: 0o755 });
     }
-    await fsp.writeFile(path.join(rootDir, p.dir, "lib/zed/rt_shim.o"), Buffer.from("RT_SHIM_OBJ_091"));
-    await fsp.writeFile(path.join(shareDir, "rt_shim.c"), "/* rt_shim.c 0.9.1 */\n", "utf8");
+    await fsp.writeFile(path.join(rtDir, "libzed_rt_pure.a"), Buffer.from("!<arch>\nPURE_RT_091"));
+    await fsp.writeFile(
+      path.join(rtDir, "zed_start.o"),
+      elfStubs && p.eMachine ? makeElfStub(p.eMachine, false) : Buffer.from("ZED_START_OBJ_091"),
+    );
     for (const stem of CANONICAL_12_STEMS) {
       const data = elfStubs && p.eMachine
         ? makeElfStub(p.eMachine, true)
@@ -318,6 +321,8 @@ test("2. All 16 channels enforce 4 binaries, 12 canonical backends, exact idioma
       assert.ok(dockerTxt.includes(`COPY dist/oci/\${TARGETARCH}/${b} /usr/local/bin/${b}`), `Ch2 Dockerfile missing explicit COPY for ${b}`);
     }
     assert.ok(dockerTxt.includes("COPY dist/oci/${TARGETARCH}/lib/zed/ /usr/local/lib/zed/"), "Ch2 Dockerfile missing lib/zed/ COPY");
+    assert.ok(dockerTxt.includes("/usr/local/lib/zed/rt/libzed_rt_pure.a"), "Ch2 Dockerfile missing libzed_rt_pure.a verification");
+    assert.ok(dockerTxt.includes("/usr/local/lib/zed/rt/zed_start.o"), "Ch2 Dockerfile missing zed_start.o verification");
     for (const stem of CANONICAL_12_STEMS) {
       assert.ok(dockerTxt.includes(stem), `Ch2 Dockerfile missing canonical backend verification for ${stem}`);
     }
@@ -432,6 +437,14 @@ test("2. All 16 channels enforce 4 binaries, 12 canonical backends, exact idioma
       assert.ok(nfpm.contents.some((c) => c.dst === `/usr/bin/${b}`), `Ch12 nfpm.yaml missing /usr/bin/${b}`);
     }
     assert.ok(
+      nfpm.contents.some((c) => c.dst === "/usr/lib/zed/rt/libzed_rt_pure.a"),
+      "Ch12 nfpm.yaml missing /usr/lib/zed/rt/libzed_rt_pure.a",
+    );
+    assert.ok(
+      nfpm.contents.some((c) => c.dst === "/usr/lib/zed/rt/zed_start.o"),
+      "Ch12 nfpm.yaml missing /usr/lib/zed/rt/zed_start.o",
+    );
+    assert.ok(
       nfpm.contents.some((c) => c.packager === "deb" && c.dst === "/usr/lib/zed/backends/"),
       "Ch12 nfpm.yaml missing DEB /usr/lib/zed/backends/",
     );
@@ -456,7 +469,14 @@ test("2. All 16 channels enforce 4 binaries, 12 canonical backends, exact idioma
 
     // Ch 16: Nix Flake (flake.nix) + VS Code publish tools
     const flake = readRepo("flake.nix");
-    for (const tok of ["$out/bin/zedc", "$out/bin/zedc-cross", "$out/lib/zed/backends", "zedc-cross = {"]) {
+    for (const tok of [
+      "$out/bin/zedc",
+      "$out/bin/zedc-cross",
+      "$out/lib/zed/rt/libzed_rt_pure.a",
+      "$out/lib/zed/rt/zed_start.o",
+      "$out/lib/zed/backends",
+      "zedc-cross = {",
+    ]) {
       assert.ok(flake.includes(tok), `Ch16 flake.nix missing ${tok}`);
     }
     assert.ok(!/\bln\s+-sf?\s+zedc\b/.test(flake), "Ch16 flake.nix must install 4 real standalone binaries (zero ln -s zedc)");
@@ -480,14 +500,14 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
       const root = path.join(tmpDir, sub);
       const top = path.join(root, `zedpl-${ver}-${HOST_TARGET}`);
       await fsp.mkdir(path.join(top, "bin"), { recursive: true });
+      await fsp.mkdir(path.join(top, "lib/zed/rt"), { recursive: true });
       await fsp.mkdir(path.join(top, "lib/zed/backends"), { recursive: true });
-      await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
       const bins = includeCross ? FOUR_BINS : ["zedc", "zedi", "zedsh"];
       for (const b of bins) {
         await fsp.writeFile(path.join(top, "bin", b), `#!/usr/bin/env sh\necho "${b} 0.9.1"\n`, { mode: 0o755 });
       }
-      await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), "OBJ_091");
-      await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "/* c */\n");
+      await fsp.writeFile(path.join(top, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+      await fsp.writeFile(path.join(top, "lib/zed/rt/zed_start.o"), "ZED_START_OBJ_091");
       for (const s of stems) {
         await fsp.writeFile(path.join(top, `lib/zed/backends/${s}${HOST_DYLIB_EXT}`), `ZABI1_${s}`, { mode: 0o755 });
       }
@@ -530,7 +550,7 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
           ZED_INSTALL_DIR: `${homeDir}/.local/bin///`,
           ZED_DOWNLOAD_BASE_URL: `${baseUrl}/full`,
           ZED_REQUIRE_CROSS: "1",
-          ZED_REQUIRE_RT_SHIM: "1",
+          ZED_REQUIRE_PURE_RT: "1",
           ZED_REQUIRE_BACKENDS: "1",
         },
       });
@@ -541,6 +561,14 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
           `${b} 0.9.1`,
         );
       }
+      assert.equal(
+        await fsp.readFile(path.join(homeDir, ".local/lib/zed/rt/libzed_rt_pure.a"), "utf8"),
+        "!<arch>\n",
+      );
+      assert.equal(
+        await fsp.readFile(path.join(homeDir, ".local/lib/zed/rt/zed_start.o"), "utf8"),
+        "ZED_START_OBJ_091",
+      );
       for (const stem of CANONICAL_12_STEMS) {
         assert.equal(
           await fsp.readFile(path.join(homeDir, `.local/lib/zed/backends/${stem}${HOST_DYLIB_EXT}`), "utf8"),
@@ -590,14 +618,14 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
       const pkgMiss = path.join(tmpDir, `pkg_miss_${rel.replace("/", "_")}`);
       const top = path.join(srcMiss, "zedpl-v0.9.1-x86_64-linux");
       await fsp.mkdir(path.join(top, "bin"), { recursive: true });
+      await fsp.mkdir(path.join(top, "lib/zed/rt"), { recursive: true });
       await fsp.mkdir(path.join(top, "lib/zed/backends"), { recursive: true });
-      await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
       await fsp.writeFile(path.join(top, "bin/zedc"), "ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedc-cross"), "CROSS", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedi"), "ZEDI", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedsh"), "ZEDSH", { mode: 0o755 });
-      await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), "OBJ");
-      await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "C");
+      await fsp.writeFile(path.join(top, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+      await fsp.writeFile(path.join(top, "lib/zed/rt/zed_start.o"), "START_OBJ");
       await fsp.writeFile(path.join(top, "LICENSE"), "MIT\n");
       // Stage only 11 of 12 backends
       for (const stem of CANONICAL_12_STEMS.slice(0, 11)) {
@@ -657,7 +685,7 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
     const archOkOut = path.join(tmpDir, "arch_ok_out");
     const rArchOk = await runCmd("bash", [
       path.join(REPO_ROOT, "packaging/omarchy/build_arch_packages.sh"),
-      "--mode", "local", "--require-rt-shim", "--require-cross", "--require-backends",
+      "--mode", "local", "--require-pure-rt", "--require-cross", "--require-backends",
       "--tag", "v0.9.1", "--bundle-dir", archBundle, "--out-dir", archOkOut,
       "--license", path.join(REPO_ROOT, "LICENSE"),
     ]);
@@ -683,7 +711,7 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
     await fsp.symlink("zedc", zediPath);
     const rArchSym = await runCmd("bash", [
       path.join(REPO_ROOT, "packaging/omarchy/build_arch_packages.sh"),
-      "--mode", "local", "--require-rt-shim", "--require-cross", "--require-backends",
+      "--mode", "local", "--require-pure-rt", "--require-cross", "--require-backends",
       "--tag", "v0.9.1", "--bundle-dir", archBundle, "--out-dir", path.join(tmpDir, "arch_sym_out"),
       "--license", path.join(REPO_ROOT, "LICENSE"),
     ]);
@@ -695,7 +723,7 @@ test("3. Live fail-closed negative controls: install.sh (12 backends + trailing 
     await fsp.rm(path.join(archBundle, "extracted/x86_64-linux/lib/zed/backends/libzed_os_wasi.so"));
     const rArchMiss = await runCmd("bash", [
       path.join(REPO_ROOT, "packaging/omarchy/build_arch_packages.sh"),
-      "--mode", "local", "--require-rt-shim", "--require-cross", "--require-backends",
+      "--mode", "local", "--require-pure-rt", "--require-cross", "--require-backends",
       "--tag", "v0.9.1", "--bundle-dir", archBundle, "--out-dir", path.join(tmpDir, "arch_miss_out"),
       "--license", path.join(REPO_ROOT, "LICENSE"),
     ]);
@@ -730,7 +758,7 @@ test("4. npm (@zedpl/cli + 6 platform packages): 4 bins + 12 backends, fail-clos
     const rOk = await runCmd("bash", [
       path.join(REPO_ROOT, "packaging/npm/pack_and_smoke_test_npm.sh"),
       "v0.9.1", extracted, outNpm, outTgz,
-      "--require-rt-shim", "--require-cross", "--require-backends",
+      "--require-pure-rt", "--require-cross", "--require-backends",
     ]);
     assert.equal(rOk.status, 0, `npm pack+smoke failed: ${rOk.stderr}`);
 
@@ -799,7 +827,7 @@ test("5. PyPI native wheels (6 wheels): 4 bins + 12 backends, fail-closed on mis
     const rBuild = await runCmd("node", [
       path.join(REPO_ROOT, "packaging/pypi/build_wheels.mjs"),
       "v0.9.1", extracted, outPypi,
-      "--require-rt-shim", "--require-cross", "--require-backends",
+      "--require-pure-rt", "--require-cross", "--require-backends",
     ]);
     assert.equal(rBuild.status, 0, `build_wheels.mjs failed: ${rBuild.stderr}`);
 
@@ -816,7 +844,7 @@ test("5. PyPI native wheels (6 wheels): 4 bins + 12 backends, fail-closed on mis
       [
         path.join(REPO_ROOT, "packaging/pypi/verify_wheels.mjs"),
         "v0.9.1", outPypi,
-        "--require-elf", "--require-rt-shim", "--require-cross", "--require-backends",
+        "--require-elf", "--require-pure-rt", "--require-cross", "--require-backends",
       ],
       { env: { ...process.env, PATH: `${mockBin}:${process.env.PATH}` } },
     );
