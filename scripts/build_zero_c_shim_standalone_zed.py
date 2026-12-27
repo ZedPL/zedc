@@ -37,6 +37,7 @@ import os
 import platform
 import pty
 import re
+import resource
 import secrets
 import select
 import shutil
@@ -267,6 +268,35 @@ pow_i(base: int, exp: int) -> int = loop i {
 }.acc;
 
 main() -> int = pow_i(3, 41) mod 1000;
+"""
+
+LIVE_SLAB_MEM_STRESS_PROOF_ZED = """//! Stage Z16 E512 short-lived string + array/record recursive-release memory-cap proof.
+PortCaps = [];
+
+struct SlabBox { tag: int, label: Utf8String, items: [Utf8String] }
+
+make_box(i: int) -> SlabBox {
+    a = from_codepoint(65 + (i mod 26)) ++ "123";
+    b = from_codepoint(97 + (i mod 26)) ++ "456";
+    SlabBox(tag: i, label: a ++ b, items: [a, b])
+}
+
+main() -> int {
+    s_tot = loop i {
+        initial .acc = 0;
+        while i < 300000;
+        s = from_codepoint(65 + (i mod 26)) ++ "yz";
+        acc' = acc + s.len;
+    }.acc;
+    r_tot = loop i {
+        initial .acc = 0;
+        while i < 20000;
+        bx = make_box(i);
+        x0 = bx.items[0] else #outOfBounds -> "";
+        acc' = acc + bx.label.len + x0.len;
+    }.acc;
+    if s_tot == 900000 && r_tot == 240000 { 42 } else { 99 }
+}
 """
 
 REQUIRED_START_EXPORTS: tuple[str, ...] = (
@@ -1506,14 +1536,36 @@ def run_differential_and_overflow_proofs(
             f"E421 int64 overflow check failed: rc={ovf_res.returncode} (expected 134), stderr={ovf_res.stderr!r}"
         )
 
+    mem_zed = work_dir / "z16_slab_mem_stress.zed"
+    mem_zed.write_text(LIVE_SLAB_MEM_STRESS_PROOF_ZED, encoding="utf-8")
+    mem_exe = work_dir / "z16_slab_mem_stress_exe"
+    build_standalone_zed_executable(iso_root, compiler, mem_zed, mem_exe, archive_path, start_obj, work_dir)
+    verify_static_zero_shim_executable(mem_exe, ("_start", "zed_main", "s1_rc_reclaim_zero"))
+    mem_cap_bytes = 32 * 1024 * 1024
+
+    def _cap_as() -> None:
+        resource.setrlimit(resource.RLIMIT_AS, (mem_cap_bytes, mem_cap_bytes))
+
+    mem_res = subprocess.run(
+        [str(mem_exe)], env={}, preexec_fn=_cap_as, capture_output=True, text=True, check=False
+    )
+    if mem_res.returncode != 42:
+        raise RuntimeError(
+            f"E512 slab/reclaim memory-cap stress failed under 32MB RLIMIT_AS: "
+            f"rc={mem_res.returncode} (expected 42), stderr={mem_res.stderr!r}"
+        )
+
     print(
         f"[6b/7] Differential list+record+text+MainArgs parity PASS (pure_rc={pure_res.returncode} == "
-        f"c_rc={c_res.returncode}) + E421 int64 overflow fail-closed PASS (rc=134)"
+        f"c_rc={c_res.returncode}) + E421 int64 overflow fail-closed PASS (rc=134) "
+        f"+ E512 300k-text+20k-box/arr slab-reclaim PASS under 32MB RLIMIT_AS (rc={mem_res.returncode})"
     )
     return {
         "diff_pure_rc": pure_res.returncode,
         "diff_c_rc": c_res.returncode,
         "overflow_3pow41_rc": ovf_res.returncode,
+        "e512_mem_cap_mb": 32,
+        "e512_slab_stress_rc": mem_res.returncode,
     }
 
 
