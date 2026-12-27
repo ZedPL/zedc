@@ -289,7 +289,7 @@ Flat `@unboxed` value structs (`[Vec3]`), monomorphized user generics (`Handle(T
 vec3_dot_sum: (
     <b><i>@borrowed</i></b> a: [Vec3],
     <b><i>@borrowed</i></b> b: [Vec3],
-) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Packed 4-byte `[f32]` loop auto-vectorizes to NEON `f32x4` / AVX2 `f32x8` / RVV `e32` / WASM SIMD128.</i>
 saxpy(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] {
