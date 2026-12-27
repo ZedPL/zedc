@@ -7,12 +7,71 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const FORBID =
-  /(?<![\p{L}\p{N}_])(sorry|sorryAx|admit|axiom|native_decide|partial|unsafe|opaque|implemented_by|run_cmd|run_elab|run_meta|elab|initialize|import|debug\.skipKernelTC|csimp|ofReduceBool|trustCompiler)(?![\p{L}\p{N}_])/u;
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PATTERNS_PATH = path.join(SCRIPT_DIR, "lean_forbidden_patterns.json");
+const PATTERNS_DATA = JSON.parse(fs.readFileSync(PATTERNS_PATH, "utf8"));
 
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const CI_FORBID_TOKENS = [
+  ...PATTERNS_DATA.core_soundness_tokens,
+  ...PATTERNS_DATA.ci_only_tokens,
+];
+const FORBID = new RegExp(
+  `(?<![\\p{L}\\p{N}_])(${CI_FORBID_TOKENS.map(escapeRegExp).join("|")})(?![\\p{L}\\p{N}_])`,
+  "u",
+);
+const FORBID_DECIDE = /(?<![\p{L}\p{N}_])decide(?![\p{L}\p{N}_])/gu;
 const FORBID_EVAL = /(?<![\p{L}\p{N}_])(#eval)(?![\p{L}\p{N}_])/u;
 const FORBID_IO = /(?<![\p{L}\p{N}_])(IO)(?![\p{L}\p{N}_])/u;
+
+function findDecideNative(cleanText) {
+  FORBID_DECIDE.lastIndex = 0;
+  const n = cleanText.length;
+  let m;
+  while ((m = FORBID_DECIDE.exec(cleanText)) !== null) {
+    let j = m.index + m[0].length;
+    while (j < n) {
+      while (j < n && /\s/.test(cleanText[j])) j += 1;
+      if (j >= n) break;
+      const ch = cleanText[j];
+      if (ch === "+" || ch === "-") {
+        j += 1;
+        while (j < n && /\s/.test(cleanText[j])) j += 1;
+        const im = /^[A-Za-z0-9_']+/.exec(cleanText.slice(j));
+        if (!im) break;
+        if (im[0] === "native") {
+          return { token: "decide +native", index: m.index };
+        }
+        j += im[0].length;
+      } else if (ch === "(") {
+        let depth = 1;
+        j += 1;
+        const innerStart = j;
+        while (j < n && depth > 0) {
+          if (cleanText[j] === "(") depth += 1;
+          else if (cleanText[j] === ")") depth -= 1;
+          j += 1;
+        }
+        const inner = cleanText.slice(innerStart, Math.max(innerStart, j - 1));
+        if (/(?<![\p{L}\p{N}_])native\s*:=/u.test(inner)) {
+          return { token: "decide +native", index: m.index };
+        }
+      } else {
+        const im = /^[A-Za-z0-9_']+/.exec(cleanText.slice(j));
+        if (im && im[0] === "native") {
+          return { token: "decide +native", index: m.index };
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
 
 // Legacy standalone proof files under verify/lean/ that contain pure #eval witness checks.
 // All other proof files (and any #eval file referencing IO) are rejected fail-closed.
@@ -39,6 +98,10 @@ function findForbiddenToken(cleanText, filePath) {
   const m = FORBID.exec(cleanText);
   if (m) {
     return { token: m[1], index: m.index };
+  }
+  const md = findDecideNative(cleanText);
+  if (md) {
+    return md;
   }
   const me = FORBID_EVAL.exec(cleanText);
   if (me) {
@@ -778,16 +841,59 @@ function cmdCheckToolchainFiles(repoRoot, leanVersionStr) {
   return 0;
 }
 
+function cmdCheckPatternSync(repoRoot) {
+  const zedPath = path.join(repoRoot, "zed/selfhost/verify/kernel_gate/bypass_scanner.zed");
+  if (!isRegularFile(zedPath)) {
+    console.error(`ERROR: missing Zed bypass scanner: ${zedPath}`);
+    return 1;
+  }
+  const zedSrc = fs.readFileSync(zedPath, "utf8");
+  const expected = PATTERNS_DATA.zed_kernel_gate_patterns;
+  const missing = [];
+  for (const pat of expected) {
+    if (!zedSrc.includes(`"${pat}"`)) {
+      missing.push(pat);
+    }
+  }
+  const mCount = /FORBIDDEN_PATTERN_COUNT\s*=\s*(\d+)\s*;/.exec(zedSrc);
+  const declaredCount = mCount ? Number(mCount[1]) : -1;
+  if (missing.length > 0 || declaredCount !== expected.length) {
+    if (missing.length > 0) {
+      console.error(`ERROR: bypass_scanner.zed missing patterns from lean_forbidden_patterns.json: ${missing.join(", ")}`);
+    }
+    if (declaredCount !== expected.length) {
+      console.error(`ERROR: FORBIDDEN_PATTERN_COUNT=${declaredCount} != lean_forbidden_patterns.json count ${expected.length}`);
+    }
+    return 1;
+  }
+  for (const tok of PATTERNS_DATA.core_soundness_tokens) {
+    const covered = expected.includes(tok) || expected.includes(`@[${tok}`);
+    if (!covered) {
+      console.error(`ERROR: core soundness token '${tok}' is not covered by zed_kernel_gate_patterns`);
+      return 1;
+    }
+  }
+  console.log(`==> Pattern catalog sync PASS (${expected.length} Zed patterns, ${PATTERNS_DATA.core_soundness_tokens.length} shared core tokens).`);
+  return 0;
+}
+
 function main(argv) {
   if (argv.length < 3) {
     console.error(
-      "Usage: lean_audit_common.mjs <token-audit|check-baseline-lock|check-toolchain> ...",
+      "Usage: lean_audit_common.mjs <token-audit|check-baseline-lock|check-toolchain|check-pattern-sync> ...",
     );
     return 2;
   }
   const cmd = argv[2];
   if (cmd === "token-audit") {
     return cmdTokenAudit(argv.slice(3));
+  }
+  if (cmd === "check-pattern-sync") {
+    if (argv.length < 4) {
+      console.error("Usage: lean_audit_common.mjs check-pattern-sync <repo_root>");
+      return 2;
+    }
+    return cmdCheckPatternSync(argv[3]);
   }
   if (cmd === "check-baseline-lock") {
     if (argv.length < 5) {

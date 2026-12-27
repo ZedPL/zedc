@@ -532,13 +532,24 @@ EOF
     "run_elab:run_elab pure ()\ntheorem ok_re : 1 = 1 := rfl" \
     "run_meta:run_meta pure ()\ntheorem ok_rm : 1 = 1 := rfl" \
     "elab:elab \"noop_cmd\" : command => pure ()\ntheorem ok_el : 1 = 1 := rfl" \
-    "initialize:initialize pure ()\ntheorem ok_in : 1 = 1 := rfl"
+    "elab_rules:elab_rules | \`(1) => pure ()\ntheorem ok_er : 1 = 1 := rfl" \
+    "initialize:initialize pure ()\ntheorem ok_in : 1 = 1 := rfl" \
+    "decide_native:theorem bad_dn : (2 : Nat) ^ 10 = 1024 := by decide +native" \
+    "decide_revert_native:theorem bad_drn : 1 = 1 := by decide +revert +native"
   do
     local mtok="${meta_case%%:*}"
     local mbody="${meta_case#*:}"
     printf '%b\n' "${mbody}" > "${tmp_dir}/forbid_meta_${mtok}.lean"
-    assert_reject "L2 forbidden metaprogramming ${mtok}" "${tmp_dir}/forbid_meta_${mtok}.lean"
+    assert_reject "L2/L54 forbidden metaprogramming/bypass ${mtok}" "${tmp_dir}/forbid_meta_${mtok}.lean"
   done
+
+  if out="$(node "${AUDIT_JS}" check-pattern-sync "${REPO_ROOT}" 2>&1)"; then
+    echo "PASS [L54 shared lean_forbidden_patterns.json <-> bypass_scanner.zed sync]: passed as expected"
+    pass=$((pass + 1))
+  else
+    echo "FAIL [L54 shared lean_forbidden_patterns.json <-> bypass_scanner.zed sync]: ${out}" >&2
+    fail=$((fail + 1))
+  fi
 
   # 16. L2 bubblewrap read-only sandbox check (when bwrap is available and working)
   if command -v bwrap >/dev/null 2>&1 &&
