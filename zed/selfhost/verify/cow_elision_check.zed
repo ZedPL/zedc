@@ -3,13 +3,15 @@ PortCaps = [];
 //! Shared independent CoW-elision ownership verifier for `verify.memory_plan_check` and
 //! `verify.bytes_mut_verify`.
 //!
-//! Strictly TCB-isolated: depends only on `zir.*`. Recounts all uses of a candidate buffer directly from
-//! `ZirModule` (without trusting `StaticMemoryPlan` cardinality tables) and rejects in-place mutation
-//! whenever the old value is returned from any region, used at any other node, or aliased in multiple input
-//! slots of the mutating node.
+//! Strictly TCB-isolated: depends only on `zir.*`. Requires BOTH `#unique` static cardinality in
+//! `StaticMemoryPlan` (and owned parameter proof for `#regionParam` values) AND an independent module-wide
+//! recount confirming the buffer is never returned from any region, has no later use in its region, and has
+//! exactly one node-input use across the entire module (namely at the mutating node itself).
 
-import zir.ir.{ZirModule, zir_node_inputs};
-import zir.ir_ids.{NodeId, ValueId};
+import zir.ir.{ZirModule, zir_is_memoized_func, zir_node_inputs};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.memory_plan.{StaticMemoryPlan, static_card_is_unique};
+import zir.rc_model.{ModuleRcPlan, rc_plan_func_params, rc_plan_region};
 
 /// Counts occurrences of [vid] in [xs].
 local count_val_in_slice(xs: [ValueId], vid: ValueId) -> int = loop i {
@@ -29,12 +31,119 @@ local val_used_in_any_region_result(module: ZirModule, vid: ValueId) -> bool = l
     };
 }.used;
 
-/// Independently verifies directly from [module] (without trusting plan cardinality counts) that [vid] is
-/// uniquely consumed as a last use at [nid]: [nid] belongs to its declared region, [vid] is not returned by
-/// any region, [vid] has no later use in its region, and [vid] has exactly one node-input use across the
-/// entire module (namely at [nid] itself).
-cow_elision_unique_last_use(module: ZirModule, nid: NodeId, vid: ValueId) -> bool {
-    if nid < 0 || nid >= module.nodes.len || vid < 0 || vid >= module.values.len { false } else {
+/// Finds the `FuncId` whose `body` equals [rid], or returns `-1` if [rid] is not a function body.
+local find_func_for_region(module: ZirModule, rid: RegionId) -> int = loop fi {
+    initial .found = -1;
+    while fi < module.funcs.len && found < 0;
+    if module.funcs[fi].body == rid {
+        found' = fi;
+    };
+}.found;
+
+/// Returns `true` iff [fi] is an external/entry/exported/memoized root whose callers are unconstrained.
+local func_is_external_root(module: ZirModule, fi: FuncId) -> bool = if fi < 0 || fi >= module.funcs.len {
+    true
+} else {
+    is_ent = match module.entry { #some(ef) -> ef == fi, #none -> false };
+    module.funcs[fi].exported || is_ent || zir_is_memoized_func(module, fi)
+};
+
+/// Returns `true` iff [rc] proves parameter `(prid, pidx)` has `#owned` ownership mode.
+local param_mode_is_owned(
+    rc: ModuleRcPlan,
+    module: ZirModule,
+    prid: RegionId,
+    pidx: int,
+) -> bool = match rc_plan_region(rc, prid) {
+    #some(rp) -> pidx >= 0
+        && pidx < rp.param_modes.len
+        && match rp.param_modes[pidx] { #owned -> true, #borrowed -> false },
+    #none -> {
+        fi = find_func_for_region(module, prid);
+        if fi < 0 { false } else {
+            fms = rc_plan_func_params(rc, fi);
+            pidx >= 0 && pidx < fms.len && match fms[pidx] { #owned -> true, #borrowed -> false }
+        }
+    },
+};
+
+/// Verifies that if [vid] originates from a region parameter, that parameter is owned and uniquely seeded.
+local param_origin_owned_and_unique(
+    module: ZirModule,
+    plan: StaticMemoryPlan,
+    rc_opt: #none | #some(ModuleRcPlan),
+    vid: ValueId,
+) -> bool = if vid < 0 || vid >= module.values.len { false } else {
+    match module.values[vid].origin {
+        #nodeOutput(_, _) -> true,
+        #regionParam(prid, pidx) -> if prid < 0 || prid >= module.regions.len { false } else {
+            preg = module.regions[prid];
+            if pidx < 0 || pidx >= preg.params.len || preg.params[pidx] != vid { false } else {
+                rc_ok = match rc_opt {
+                    #none -> true,
+                    #some(rc) -> param_mode_is_owned(rc, module, prid, pidx),
+                };
+                if !rc_ok { false } else {
+                    match preg.kind {
+                        #function -> {
+                            fi = find_func_for_region(module, prid);
+                            fi >= 0
+                                && !func_is_external_root(module, fi)
+                                && fi < plan.func_param_seeds.len
+                                && pidx < plan.func_param_seeds[fi].len
+                                && static_card_is_unique(plan.func_param_seeds[fi][pidx])
+                        },
+                        #lambda -> false,
+                        _ -> true,
+                    }
+                }
+            }
+        },
+    }
+};
+
+/// Counts node-input uses of [vid] across all regions (`other_uses == 0 && self_uses == 1`).
+local single_node_input_use(module: ZirModule, nid: NodeId, vid: ValueId) -> bool {
+    counts = loop r {
+        initial .self_uses = 0;
+        initial .other_uses = 0;
+        while r < module.regions.len && other_uses == 0 && self_uses <= 1;
+        rn = module.regions[r].nodes;
+        step = loop ni {
+            initial .su = self_uses;
+            initial .ou = other_uses;
+            while ni < rn.len && ou == 0 && su <= 1;
+            cur = rn[ni];
+            k = match zir_node_inputs(module, cur) { #none -> 0, #some(xs) -> count_val_in_slice(xs, vid) };
+            if cur == nid {
+                su' = su + k;
+            } else {
+                ou' = ou + k;
+            };
+        };
+        self_uses' = step.su;
+        other_uses' = step.ou;
+    };
+    counts.other_uses == 0 && counts.self_uses == 1
+}
+
+/// Independently verifies that [vid] is `#unique` in [plan], owned if it is a parameter (checked against
+/// [rc_opt] and `plan.func_param_seeds`), not returned by any region, has no later use in its region, and has
+/// exactly one node-input use across [module] (namely at [nid]).
+cow_elision_unique_last_use_with_rc(
+    module: ZirModule,
+    plan: StaticMemoryPlan,
+    rc_opt: #none | #some(ModuleRcPlan),
+    nid: NodeId,
+    vid: ValueId,
+) -> bool {
+    if nid < 0
+        || nid >= module.nodes.len
+        || vid < 0
+        || vid >= module.values.len
+        || vid >= plan.value_card.len
+        || !static_card_is_unique(plan.value_card[vid])
+        || !param_origin_owned_and_unique(module, plan, rc_opt, vid) { false } else {
         rid = module.nodes[nid].region;
         if rid < 0 || rid >= module.regions.len || val_used_in_any_region_result(module, vid) { false } else {
             reg = module.regions[rid];
@@ -55,32 +164,15 @@ cow_elision_unique_last_use(module: ZirModule, nid: NodeId, vid: ValueId) -> boo
                     };
                 };
             };
-            if !loc.seen || loc.later_use { false } else {
-                counts = loop r {
-                    initial .self_uses = 0;
-                    initial .other_uses = 0;
-                    while r < module.regions.len && other_uses == 0 && self_uses <= 1;
-                    rn = module.regions[r].nodes;
-                    step = loop ni {
-                        initial .su = self_uses;
-                        initial .ou = other_uses;
-                        while ni < rn.len && ou == 0 && su <= 1;
-                        cur = rn[ni];
-                        k = match zir_node_inputs(module, cur) {
-                            #none -> 0,
-                            #some(xs) -> count_val_in_slice(xs, vid),
-                        };
-                        if cur == nid {
-                            su' = su + k;
-                        } else {
-                            ou' = ou + k;
-                        };
-                    };
-                    self_uses' = step.su;
-                    other_uses' = step.ou;
-                };
-                counts.other_uses == 0 && counts.self_uses == 1
-            }
+            loc.seen && !loc.later_use && single_node_input_use(module, nid, vid)
         }
     }
 }
+
+/// Convenience wrapper over [cow_elision_unique_last_use_with_rc] without a separate `ModuleRcPlan`.
+cow_elision_unique_last_use(
+    module: ZirModule,
+    plan: StaticMemoryPlan,
+    nid: NodeId,
+    vid: ValueId,
+) -> bool = cow_elision_unique_last_use_with_rc(module, plan, #none, nid, vid);

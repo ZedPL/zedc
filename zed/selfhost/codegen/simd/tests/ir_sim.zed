@@ -1,0 +1,326 @@
+PortCaps = [];
+
+//! Strictly bounds-checked SSA `IrFunc` interpreter for verifying lowered SIMD IR kernels (E527).
+
+import codegen.s3_core.clif_ir.{IrBlock, IrFunc, IrInst, IrType, ir_verify_cfg};
+import rt.word_atoms.{mask_u32, mask_u64, u64_bits_to_i64};
+
+/// Address stride separating simulated buffers (`src`, `rhs`, `dst`, and stack slots).
+IR_SIM_STRIDE = 1000000;
+
+/// Simulation state with strict byte-bounds checking and uninitialized-read detection.
+struct IrSimState {
+    mem: [[int]],
+    written: [[bool]],
+    sizes: [int],
+    ebytes: [int],
+    oob: bool,
+    ret: int,
+    steps: int,
+}
+
+local wrap_i64(x: int) -> int = u64_bits_to_i64(mask_u64(x));
+
+local wrap_i32(x: int) -> int {
+    u = mask_u32(x);
+    if u >= shl(1, 31) then u - shl(1, 32) else u
+}
+
+local wrap_ty(ty: IrType, x: int) -> int = match ty { (#i32 | #i32x4) -> wrap_i32(x), _ -> wrap_i64(x) };
+
+local ty_lanes_eb(ty: IrType) -> (int, int) = match ty {
+    #i32x4 -> (4, 4),
+    #f32x4 -> (4, 4),
+    #i64x2 -> (2, 8),
+    #f64x2 -> (2, 8),
+    #i32 -> (1, 4),
+    #f32 -> (1, 4),
+    #i8 -> (1, 1),
+    _ -> (1, 8),
+};
+
+local fill_bools_n(n: int, v: bool) -> [bool] = loop i {
+    initial .o: [bool] = [];
+    while i < n;
+    o' = o.push(v);
+}.o;
+
+local fill_ints_n(n: int, v: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o' = o.push(v);
+}.o;
+
+local reg_val(env: Map(int, [int]), r: int) -> [int] = env.get(r) else #notFound -> [0];
+
+local reg_scalar(env: Map(int, [int]), r: int) -> int {
+    vs = reg_val(env, r);
+    vs[0] else #outOfBounds -> @sentinel 0
+}
+
+local sim_load(st: IrSimState, addr: int, ty: IrType) -> (IrSimState, [int]) {
+    (lanes, eb) = ty_lanes_eb(ty);
+    reg = addr div IR_SIM_STRIDE;
+    off = addr - reg * IR_SIM_STRIDE;
+    ri = reg - 1;
+    if ri < 0 || ri >= st.mem.len || off < 0 || off + lanes * eb > st.sizes[ri] {
+        (st with { oob = true }, fill_ints_n(lanes, 0))
+    } else {
+        reb = st.ebytes[ri];
+        idx0 = if reb > 0 then off div reb else 0;
+        buf = st.mem[ri];
+        wbuf = st.written[ri];
+        r = loop l {
+            initial .out: [int] = [];
+            initial .bad = false;
+            while l < lanes && !bad;
+            idx = idx0 + l;
+            if idx < 0 || idx >= buf.len || idx >= wbuf.len || !wbuf[idx] {
+                bad' = true;
+            } else {
+                out' = out.push(wrap_ty(ty, buf[idx]));
+            };
+        };
+        if r.bad { (st with { oob = true }, fill_ints_n(lanes, 0)) } else { (st, r.out) }
+    }
+}
+
+local sim_store(st: IrSimState, addr: int, ty: IrType, vals: [int]) -> IrSimState {
+    (lanes, eb) = ty_lanes_eb(ty);
+    reg = addr div IR_SIM_STRIDE;
+    off = addr - reg * IR_SIM_STRIDE;
+    ri = reg - 1;
+    if ri < 0 || ri >= st.mem.len || off < 0 || off + lanes * eb > st.sizes[ri] {
+        st with { oob = true }
+    } else {
+        reb = st.ebytes[ri];
+        idx0 = if reb > 0 then off div reb else 0;
+        r = loop l {
+            initial .b = st.mem[ri];
+            initial .wb = st.written[ri];
+            initial .bad = false;
+            while l < lanes && !bad;
+            idx = idx0 + l;
+            if idx < 0 || idx >= b.len || idx >= wb.len {
+                bad' = true;
+            } else {
+                v = wrap_ty(ty, vals[l] else #outOfBounds -> @sentinel 0);
+                b' = b.set(idx, v);
+                wb' = wb.set(idx, true);
+            };
+        };
+        if r.bad { st with { oob = true } } else {
+            st with { mem = st.mem.set(ri, r.b), written = st.written.set(ri, r.wb) }
+        }
+    }
+}
+
+local cmp_cc(cc: Utf8String, a: int, b: int) -> bool = if cc == "slt" { a < b } else if cc == "sle" {
+    a <= b
+} else if cc == "sgt" { a > b } else if cc == "sge" { a >= b } else if cc == "eq" { a == b } else { a != b };
+
+local eval_bin_lane(op: Utf8String, ty: IrType, a: int, b: int) -> int = if op == "iadd" {
+    wrap_ty(ty, a + b)
+} else if op == "isub" { wrap_ty(ty, a - b) } else if op == "imul" { wrap_ty(ty, a * b) } else if op
+    == "bxor" { wrap_ty(ty, bitXor(a, b)) } else if op == "bor" { wrap_ty(ty, bitOr(a, b)) } else if op
+    == "ishl" { wrap_ty(ty, shl(a, bitAnd(b, 63))) } else if op == "ushr" {
+    wrap_ty(ty, shr(mask_u64(a), bitAnd(b, 63)))
+} else { 0 };
+
+local exec_arith_or_vec(ins: IrInst, env: Map(int, [int])) -> [int] {
+    op = ins.op;
+    (lanes, _) = ty_lanes_eb(ins.ty);
+    if op == "iconst" || op == "f64const" || op == "f32const" { [wrap_ty(ins.ty, ins.imm)] } else if op
+        == "stack_addr" { [(4 + ins.imm) * IR_SIM_STRIDE] } else if op == "splat" {
+        sv = wrap_ty(ins.ty, reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1));
+        fill_ints_n(lanes, sv)
+    } else if op == "insertlane" {
+        va = reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+        sv = wrap_ty(ins.ty, reg_scalar(env, ins.args[1] else #outOfBounds -> @sentinel -1));
+        if ins.imm >= 0 && ins.imm < va.len { va.set(ins.imm, sv) } else { va }
+    } else if op == "extractlane" {
+        va = reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+        [wrap_ty(ins.ty, va[ins.imm] else #outOfBounds -> @sentinel 0)]
+    } else if op == "icmp" {
+        va = reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+        vb = reg_val(env, ins.args[1] else #outOfBounds -> @sentinel -1);
+        if lanes == 1 {
+            [
+                if cmp_cc(
+                    ins.sym,
+                    va[0] else #outOfBounds -> @sentinel 0,
+                    vb[0] else #outOfBounds -> @sentinel 0,
+                ) { 1 } else { 0 },
+            ]
+        } else {
+            loop l {
+                initial .o: [int] = [];
+                while l < lanes;
+                a = va[l] else #outOfBounds -> @sentinel 0;
+                b = vb[l] else #outOfBounds -> @sentinel 0;
+                o' = o.push(if cmp_cc(ins.sym, a, b) { -1 } else { 0 });
+            }.o
+        }
+    } else if op == "bitselect" {
+        vm = reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+        va = reg_val(env, ins.args[1] else #outOfBounds -> @sentinel -1);
+        vb = reg_val(env, ins.args[2] else #outOfBounds -> @sentinel -1);
+        loop l {
+            initial .o: [int] = [];
+            while l < lanes;
+            m = vm[l] else #outOfBounds -> @sentinel 0;
+            o' = o.push(
+                if m != 0 { va[l] else #outOfBounds -> @sentinel 0 } else {
+                    vb[l] else #outOfBounds -> @sentinel 0
+                },
+            );
+        }.o
+    } else if op == "select" {
+        c = reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+        if c != 0 { reg_val(env, ins.args[1] else #outOfBounds -> @sentinel -1) } else {
+            reg_val(env, ins.args[2] else #outOfBounds -> @sentinel -1)
+        }
+    } else if op == "iadd_imm" {
+        [wrap_ty(ins.ty, reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1) + ins.imm)]
+    } else if op == "imul_imm" {
+        [wrap_ty(ins.ty, reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1) * ins.imm)]
+    } else if op == "ishl_imm" {
+        [wrap_ty(ins.ty, shl(reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1), ins.imm))]
+    } else if op == "band_imm" {
+        [wrap_ty(ins.ty, bitAnd(reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1), ins.imm))]
+    } else if op == "ireduce" {
+        [wrap_i32(reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1))]
+    } else if op == "sextend" {
+        [wrap_i32(reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1))]
+    } else if op == "uextend" {
+        [mask_u32(reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1))]
+    } else if op == "bitcast" { reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1) } else {
+        va = reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+        vb = reg_val(env, ins.args[1] else #outOfBounds -> @sentinel -1);
+        loop l {
+            initial .o: [int] = [];
+            while l < lanes;
+            a = va[l] else #outOfBounds -> @sentinel 0;
+            b = vb[l] else #outOfBounds -> @sentinel 0;
+            o' = o.push(eval_bin_lane(op, ins.ty, a, b));
+        }.o
+    }
+}
+
+local bind_target(f: IrFunc, env: Map(int, [int]), tgt: int, arg_regs: [int], start: int) -> (
+    int,
+    Map(int, [int]),
+) = if tgt < 0 || tgt >= f.blocks.len { (-1, env) } else {
+    ps = f.blocks[tgt].params;
+    e2 = loop k {
+        initial .ee = env;
+        while k < ps.len && start + k < arg_regs.len;
+        (pr, _) = ps[k];
+        ee' = ee.set(pr, reg_val(env, arg_regs[start + k]));
+    }.ee;
+    (tgt, e2)
+};
+
+local run_block_ir(f: IrFunc, bi: int, st0: IrSimState, env0: Map(int, [int])) -> (
+    IrSimState,
+    Map(int, [int]),
+    int,
+    bool,
+) {
+    blk = f.blocks[bi];
+    r = loop j {
+        initial .st = st0;
+        initial .env = env0;
+        initial .nb = -1;
+        initial .fin = false;
+        while j < blk.insts.len && !st.oob && !fin && nb < 0;
+        ins = blk.insts[j];
+        if ins.op == "return" {
+            rv = reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+            st' = st with { ret = rv };
+            fin' = true;
+        } else if ins.op == "jump" {
+            (tbi, e2) = bind_target(f, env, ins.imm, ins.args, 0);
+            if tbi < 0 {
+                st' = st with { oob = true };
+            } else {
+                env' = e2;
+                nb' = tbi;
+            };
+        } else if ins.op == "brif" {
+            cond = reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+            (tbi, e2) = if cond != 0 { bind_target(f, env, ins.imm, ins.args, 1) } else {
+                bind_target(f, env, ins.else_blk, ins.else_args, 0)
+            };
+            if tbi < 0 {
+                st' = st with { oob = true };
+            } else {
+                env' = e2;
+                nb' = tbi;
+            };
+        } else if ins.op == "load" {
+            addr = reg_scalar(env, ins.args[0] else #outOfBounds -> @sentinel -1) + ins.imm;
+            (st2, vs) = sim_load(st, addr, ins.ty);
+            dst_r = ins.results[0] else #outOfBounds -> @sentinel -1;
+            st' = st2;
+            env' = env.set(dst_r, vs);
+        } else if ins.op == "store" {
+            vs = reg_val(env, ins.args[0] else #outOfBounds -> @sentinel -1);
+            addr = reg_scalar(env, ins.args[1] else #outOfBounds -> @sentinel -1) + ins.imm;
+            st' = sim_store(st, addr, ins.ty, vs);
+        } else {
+            vs = exec_arith_or_vec(ins, env);
+            if ins.results.len > 0 {
+                env' = env.set(ins.results[0], vs);
+            };
+        };
+    };
+    (r.st with { steps = r.st.steps + 1 }, r.env, r.nb, r.fin)
+}
+
+/// Runs a 6-arg SIMD kernel [f] on `(src, rhs, dst_len, alpha)` with element width [ebytes].
+run_simd_ir(f: IrFunc, src: [int], rhs: [int], len: int, alpha: int, ebytes: int) -> IrSimState {
+    dst0 = fill_ints_n(len, -999999);
+    w_src = fill_bools_n(src.len, true);
+    w_rhs = fill_bools_n(rhs.len, true);
+    w_dst = fill_bools_n(len, false);
+    base_mem: [[int]] = [src, rhs, dst0];
+    base_w: [[bool]] = [w_src, w_rhs, w_dst];
+    base_sz = [src.len * ebytes, rhs.len * ebytes, len * ebytes];
+    base_eb = [ebytes, ebytes, ebytes];
+    sl = loop i {
+        initial .m = base_mem;
+        initial .w = base_w;
+        initial .sz = base_sz;
+        initial .eb = base_eb;
+        while i < f.slots.len;
+        nwords = (f.slots[i].size + 7) div 8;
+        m' = m.push(fill_ints_n(nwords, 0));
+        w' = w.push(fill_bools_n(nwords, false));
+        sz' = sz.push(nwords * 8);
+        eb' = eb.push(8);
+    };
+    st0 = IrSimState(mem: sl.m, written: sl.w, sizes: sl.sz, ebytes: sl.eb, oob: false, ret: 0, steps: 0);
+    if !(ir_verify_cfg(f) is #ok) || f.blocks.len == 0 { st0 with { oob = true } } else {
+        args = [IR_SIM_STRIDE, 2 * IR_SIM_STRIDE, 3 * IR_SIM_STRIDE, 0, len, alpha];
+        ps = f.blocks[0].params;
+        env0 = loop i {
+            initial .e: Map(int, [int]) = Map();
+            while i < ps.len && i < args.len;
+            (pr, _) = ps[i];
+            e' = e.set(pr, [args[i]]);
+        }.e;
+        loop iter {
+            initial .st = st0;
+            initial .env = env0;
+            initial .bi = 0;
+            initial .done = false;
+            while iter < 4000 && !done && !st.oob;
+            (st2, env2, nb, fin) = run_block_ir(f, bi, st, env);
+            st' = st2;
+            env' = env2;
+            done' = fin;
+            bi' = if nb >= 0 { nb } else { bi };
+        }.st
+    }
+}
