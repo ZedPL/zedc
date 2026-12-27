@@ -33,6 +33,8 @@ struct NativeX64Unit {
     ret_kind: NativeReturnKind,
     inst_count: int,
     has_stdio_writes: bool = false,
+    fn_spans: [(int, int, int)] = [],
+    extra_syms: [(Utf8String, int, int)] = [],
 }
 
 /// Low-ZIR x86-64 bridge opcodes used during constant folding.
@@ -102,33 +104,49 @@ local type FoldVal = #k(int) | #u;
 /// Returns `ks[idx]` when `0 <= idx < ks.len`, else `#u`.
 local known_at(ks: [FoldVal], idx: int) -> FoldVal = if idx >= 0 && idx < ks.len then ks[idx] else #u;
 
-/// Attempts compile-time constant folding over SSA [irf], returning `#some(val)` when `ret` is constant.
+/// Attempts compile-time constant folding over SSA [irf], returning `#some(val)` only when `ret` is constant
+/// and every intermediate constant and ALU result stays within signed 64-bit range (preserving runtime `jo`
+/// overflow traps).
 fold_x64_bridge_const(irf: X64BridgeIrFunc) -> #some(int) | #none {
     n = irf.ops.len;
     st = loop i {
         initial .ks: [FoldVal] = [];
         initial .ret_v: #some(int) | #none = #none;
-        while i < n && ret_v is #none;
+        initial .ovf = false;
+        while i < n && ret_v is #none && !ovf;
         op = irf.ops[i];
         imm_ok = i < irf.imm.len;
         a0 = if i < irf.a0.len then irf.a0[i] else -1;
         a1 = if i < irf.a1.len then irf.a1[i] else -1;
         if op == XOP[#constI64] && imm_ok {
-            ks*.push(#k(irf.imm[i]));
+            v = irf.imm[i];
+            if x64_is_signed_i64(v) {
+                ks*.push(#k(v));
+            } else {
+                ovf' = true;
+            };
         } else if op == XOP[#ret] {
             ret_v' = match known_at(ks, a0) { #k(v) -> #some(v), #u -> #none };
             ks*.push(#u);
         } else if is_bridge_alu_op(op) {
-            fv: FoldVal = match (known_at(ks, a0), known_at(ks, a1)) {
-                (#k(lv), #k(rv)) -> #k(apply_fold_alu(op, lv, rv)),
-                _ -> #u,
+            match (known_at(ks, a0), known_at(ks, a1)) {
+                (#k(lv), #k(rv)) -> {
+                    res = apply_fold_alu(op, lv, rv);
+                    if x64_is_signed_i64(res) {
+                        ks*.push(#k(res));
+                    } else {
+                        ovf' = true;
+                    };
+                },
+                _ -> {
+                    ks*.push(#u);
+                },
             };
-            ks*.push(fv);
         } else {
             ks*.push(#u);
         };
     };
-    st.ret_v
+    if st.ovf then #none else st.ret_v
 }
 
 /// Lowers [irf] into real executable SysV AMD64 machine code fail-closed, rejecting out-of-range 64-bit
@@ -196,11 +214,47 @@ local push_shdr(
 /// Returns the canonical 16-byte ELF64 little-endian `e_ident` prefix (`\x7fELF`, class64, LSB, v1).
 local elf64_ident() -> [int] = push_rep([127, 69, 76, 70, 2, 1, 1], 0, 9);
 
+/// Appends one global `STT_FUNC` `Elf64_Sym` record in `.text` (`shndx = 1`) onto [buf].
+local push_elf64_func_sym(buf: [int], name_off: int, val: int, sz: int) -> [int] = buf_u64_le(
+    buf_u64_le(buf_u16_le(buf_u32_le(buf, name_off).push(ELF_K[#stbGlobalFunc]).push(0), 1), val),
+    sz,
+);
+
+/// Builds `.symtab` and `.strtab` bytes exporting `zed_main` plus all valid global symbols in `extra_syms`.
+local build_reloc_symtab_strtab(unit: NativeX64Unit) -> ([int], [int]) {
+    entry_sz = if unit.extra_syms.len > 0 && unit.fn_spans.len > 0 {
+        (_, _, esz) = unit.fn_spans[0];
+        if esz > 0 && esz <= unit.code.len then esz else unit.code.len
+    } else { unit.code.len };
+    st0 = buf_str_bytes("\u{0000}zed_main\u{0000}");
+    sy0 = push_elf64_func_sym(push_rep([], 0, ELF_K[#symSize]), 1, 0, entry_sz);
+    res = loop i {
+        initial .symtab = sy0;
+        initial .strtab = st0;
+        initial .seen: Map(Utf8String, bool) = Map().set("zed_main", true);
+        while i < unit.extra_syms.len;
+        (nm, off, sz) = unit.extra_syms[i];
+        valid = nm != ""
+            && !seen.contains(nm)
+            && off >= 0
+            && sz >= 0
+            && off <= unit.code.len
+            && off + sz <= unit.code.len;
+        if valid {
+            nm_off = strtab.len;
+            strtab' = buf_append_all(strtab, buf_str_bytes(nm)).push(0);
+            symtab' = push_elf64_func_sym(symtab, nm_off, off, sz);
+            seen' = seen.set(nm, true);
+        };
+    };
+    (res.symtab, res.strtab)
+}
+
 /// Emits a deterministic relocatable Linux x86-64 ELF64 `.o` (`ET_REL`, `EM_X86_64 = 62`) with `.text`,
-/// `.rodata`, `.symtab` exporting global `STT_FUNC` symbol `zed_main`, `.strtab`, `.shstrtab`, and
-/// `.note.GNU-stack`.
+/// `.rodata`, `.symtab` exporting global `STT_FUNC` symbol `zed_main` plus all exported callable symbols,
+/// `.strtab`, `.shstrtab`, and `.note.GNU-stack`.
 emit_x64_reloc_elf64(unit: NativeX64Unit) -> [int] {
-    strtab = buf_str_bytes("\u{0000}zed_main\u{0000}");
+    (symtab, strtab) = build_reloc_symtab_strtab(unit);
     shstr = buf_str_bytes(
         "\u{0000}.text\u{0000}.rodata\u{0000}.symtab\u{0000}"
             ++ ".strtab\u{0000}.shstrtab\u{0000}.note.GNU-stack\u{0000}",
@@ -208,7 +262,7 @@ emit_x64_reloc_elf64(unit: NativeX64Unit) -> [int] {
     text_off = ELF_K[#ehdrSize];
     ro_off = align_up(text_off + unit.code.len, 8);
     sym_off = align_up(ro_off + unit.rodata.len, 8);
-    sym_len = 2 * ELF_K[#symSize];
+    sym_len = symtab.len;
     str_off = sym_off + sym_len;
     shstr_off = str_off + strtab.len;
     sh_off = align_up(shstr_off + shstr.len, 8);
@@ -221,14 +275,9 @@ emit_x64_reloc_elf64(unit: NativeX64Unit) -> [int] {
         ),
         5,
     );
-    sym0 = push_rep([], 0, ELF_K[#symSize]);
-    sym1 = buf_u64_le(
-        buf_u64_le(buf_u16_le(buf_u32_le(sym0, 1).push(ELF_K[#stbGlobalFunc]).push(0), 1), 0),
-        unit.code.len,
-    );
     b1 = buf_append_all(hdr, unit.code);
     b2 = buf_append_all(push_rep(b1, 0, ro_off - b1.len), unit.rodata);
-    b3 = buf_append_all(push_rep(b2, 0, sym_off - b2.len), sym1);
+    b3 = buf_append_all(push_rep(b2, 0, sym_off - b2.len), symtab);
     b4 = buf_append_all(buf_append_all(b3, strtab), shstr);
     body = push_rep(b4, 0, sh_off - b4.len);
     s0 = push_shdr(body, 0, ELF_K[#shtNull], 0, 0, 0, 0, 0, 0, 0, 0);

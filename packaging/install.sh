@@ -57,9 +57,42 @@ fetch_file() {
 
 ZED_TMPDIR=""
 STAGE_DIR=""
+BACKUP_DIR=""
 cleanup_on_exit() {
+  [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR" || true
   [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" || true
   [ -n "$ZED_TMPDIR" ] && rm -rf "$ZED_TMPDIR" || true
+}
+
+rollback_update() {
+  for _rb_bin in $MOVED_BINS; do
+    if [ -e "${BACKUP_DIR}/bin/${_rb_bin}" ] || [ -L "${BACKUP_DIR}/bin/${_rb_bin}" ]; then
+      mv -f "${BACKUP_DIR}/bin/${_rb_bin}" "${NORM_INSTALL_DIR}/${_rb_bin}" 2>/dev/null || true
+    else
+      rm -f "${NORM_INSTALL_DIR}/${_rb_bin}" 2>/dev/null || true
+    fi
+  done
+  if [ "${MOVED_RT_OBJ:-0}" -eq 1 ]; then
+    if [ -e "${BACKUP_DIR}/rt_shim.o" ] || [ -L "${BACKUP_DIR}/rt_shim.o" ]; then
+      mv -f "${BACKUP_DIR}/rt_shim.o" "${RT_LIB_DIR}/rt_shim.o" 2>/dev/null || true
+    else
+      rm -f "${RT_LIB_DIR}/rt_shim.o" 2>/dev/null || true
+    fi
+  fi
+  if [ "${MOVED_RT_C:-0}" -eq 1 ]; then
+    if [ -e "${BACKUP_DIR}/rt_shim.c" ] || [ -L "${BACKUP_DIR}/rt_shim.c" ]; then
+      mv -f "${BACKUP_DIR}/rt_shim.c" "${RT_SHARE_DIR}/rt_shim.c" 2>/dev/null || true
+    else
+      rm -f "${RT_SHARE_DIR}/rt_shim.c" 2>/dev/null || true
+    fi
+  fi
+  for _rb_be in $MOVED_BACKENDS; do
+    if [ -e "${BACKUP_DIR}/backends/${_rb_be}" ] || [ -L "${BACKUP_DIR}/backends/${_rb_be}" ]; then
+      mv -f "${BACKUP_DIR}/backends/${_rb_be}" "${BACKENDS_DIR}/${_rb_be}" 2>/dev/null || true
+    else
+      rm -f "${BACKENDS_DIR}/${_rb_be}" 2>/dev/null || true
+    fi
+  done
 }
 
 main() {
@@ -90,6 +123,11 @@ main() {
 
   ZED_TMPDIR=""
   STAGE_DIR=""
+  BACKUP_DIR=""
+  MOVED_BINS=""
+  MOVED_RT_OBJ=0
+  MOVED_RT_C=0
+  MOVED_BACKENDS=""
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -251,27 +289,80 @@ main() {
     die "pre-install verification failed for zedc --version; active installation untouched"
   fi
 
+  BACKUP_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-backup.XXXXXX")"
+  mkdir -p "${BACKUP_DIR}/bin"
   for bin in $INSTALL_BINS; do
-    mv -f "${STAGE_DIR}/${bin}" "${NORM_INSTALL_DIR}/${bin}"
+    DST="${NORM_INSTALL_DIR}/${bin}"
+    if [ -L "$DST" ] || [ -f "$DST" ]; then
+      cp -P "$DST" "${BACKUP_DIR}/bin/${bin}" \
+        || die "failed to back up existing ${bin} before swap; active installation untouched"
+    fi
   done
-  if [ "$HAS_RT_OBJ" -eq 1 ]; then
-    mkdir -p "$RT_LIB_DIR"
-    mv -f "${STAGE_DIR}/rt_shim.o" "${RT_LIB_DIR}/rt_shim.o"
+  if [ "$HAS_RT_OBJ" -eq 1 ] && { [ -L "${RT_LIB_DIR}/rt_shim.o" ] || [ -f "${RT_LIB_DIR}/rt_shim.o" ]; }; then
+    cp -P "${RT_LIB_DIR}/rt_shim.o" "${BACKUP_DIR}/rt_shim.o" \
+      || die "failed to back up existing rt_shim.o before swap; active installation untouched"
   fi
-  if [ "$HAS_RT_C" -eq 1 ]; then
-    mkdir -p "$RT_SHARE_DIR"
-    mv -f "${STAGE_DIR}/rt_shim.c" "${RT_SHARE_DIR}/rt_shim.c"
+  if [ "$HAS_RT_C" -eq 1 ] && { [ -L "${RT_SHARE_DIR}/rt_shim.c" ] || [ -f "${RT_SHARE_DIR}/rt_shim.c" ]; }; then
+    cp -P "${RT_SHARE_DIR}/rt_shim.c" "${BACKUP_DIR}/rt_shim.c" \
+      || die "failed to back up existing rt_shim.c before swap; active installation untouched"
   fi
   if [ "$HAS_BACKENDS" -eq 1 ]; then
-    mkdir -p "$BACKENDS_DIR"
+    mkdir -p "${BACKUP_DIR}/backends"
     for be_file in "${STAGE_DIR}/backends"/libzed_*; do
       if [ -e "$be_file" ] || [ -L "$be_file" ]; then
         be_name="$(basename "$be_file")"
-        mv -f "$be_file" "${BACKENDS_DIR}/${be_name}"
+        if [ -L "${BACKENDS_DIR}/${be_name}" ] || [ -f "${BACKENDS_DIR}/${be_name}" ]; then
+          cp -P "${BACKENDS_DIR}/${be_name}" "${BACKUP_DIR}/backends/${be_name}" \
+            || die "failed to back up existing ${be_name} before swap; active installation untouched"
+        fi
+      fi
+    done
+  fi
+
+  for bin in $INSTALL_BINS; do
+    DST="${NORM_INSTALL_DIR}/${bin}"
+    if { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/${bin}" "$DST"; then
+      rollback_update
+      die "failed to install ${bin} into ${NORM_INSTALL_DIR}; rolled back previous installation"
+    fi
+    MOVED_BINS="${MOVED_BINS} ${bin}"
+  done
+  if [ "$HAS_RT_OBJ" -eq 1 ]; then
+    DST="${RT_LIB_DIR}/rt_shim.o"
+    if ! mkdir -p "$RT_LIB_DIR" || { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/rt_shim.o" "$DST"; then
+      rollback_update
+      die "failed to install rt_shim.o into ${RT_LIB_DIR}; rolled back previous installation"
+    fi
+    MOVED_RT_OBJ=1
+  fi
+  if [ "$HAS_RT_C" -eq 1 ]; then
+    DST="${RT_SHARE_DIR}/rt_shim.c"
+    if ! mkdir -p "$RT_SHARE_DIR" || { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "${STAGE_DIR}/rt_shim.c" "$DST"; then
+      rollback_update
+      die "failed to install rt_shim.c into ${RT_SHARE_DIR}; rolled back previous installation"
+    fi
+    MOVED_RT_C=1
+  fi
+  if [ "$HAS_BACKENDS" -eq 1 ]; then
+    if ! mkdir -p "$BACKENDS_DIR"; then
+      rollback_update
+      die "failed to create backend directory ${BACKENDS_DIR}; rolled back previous installation"
+    fi
+    for be_file in "${STAGE_DIR}/backends"/libzed_*; do
+      if [ -e "$be_file" ] || [ -L "$be_file" ]; then
+        be_name="$(basename "$be_file")"
+        DST="${BACKENDS_DIR}/${be_name}"
+        if { [ -d "$DST" ] && [ ! -L "$DST" ]; } || ! mv -f "$be_file" "$DST"; then
+          rollback_update
+          die "failed to install backend dynlib ${be_name} into ${BACKENDS_DIR}; rolled back previous installation"
+        fi
+        MOVED_BACKENDS="${MOVED_BACKENDS} ${be_name}"
       fi
     done
     rmdir "${STAGE_DIR}/backends" 2>/dev/null || true
   fi
+  rm -rf "$BACKUP_DIR"
+  BACKUP_DIR=""
   rmdir "$STAGE_DIR" 2>/dev/null || true
   STAGE_DIR=""
 

@@ -688,30 +688,106 @@ download_bootstrap_binary() {
   echo "$out_path"
 }
 
+verify_probe_object_abi() {
+  local obj_path="$1"
+  local target_id="${2:-$(detect_host_target_id)}"
+  [ -s "$obj_path" ] || return 1
+
+  local magic="" etype=""
+  if command -v od >/dev/null 2>&1; then
+    magic="$(od -An -tx1 -N4 "$obj_path" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')"
+  fi
+  if [ -n "$magic" ]; then
+    case "$target_id" in
+      *-linux)
+        [ "$magic" = "7f454c46" ] || return 1
+        etype="$(od -An -tx1 -j16 -N2 "$obj_path" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')"
+        [ "$etype" = "0100" ] || return 1
+        ;;
+      *-macos)
+        case "$magic" in
+          cffaedfe|cefaedfe|feedfacf|feedface) ;;
+          *) return 1 ;;
+        esac
+        ;;
+      x86_64-windows)
+        case "$magic" in
+          6486*) ;;
+          *) return 1 ;;
+        esac
+        ;;
+      aarch64-windows)
+        case "$magic" in
+          64aa*) ;;
+          *) return 1 ;;
+        esac
+        ;;
+    esac
+  fi
+
+  if command -v nm >/dev/null 2>&1; then
+    nm -g "$obj_path" 2>/dev/null | awk '
+      NF >= 3 && ($2 == "T" || $2 == "t") && ($3 == "zed_main" || $3 == "_zed_main") { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' || return 1
+  elif command -v readelf >/dev/null 2>&1; then
+    readelf -Ws "$obj_path" 2>/dev/null | awk '
+      $4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && ($8 == "zed_main" || $8 == "_zed_main") { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' || return 1
+  fi
+  return 0
+}
+
 detect_emit_obj_mode() {
   local compiler_bin="$1"
-  local probe_dir probe_src probe_obj mode=""
+  local target_id="${2:-}"
+  local host_tgt eff_target probe_dir probe_src probe_obj mode="" abi_mismatch=0
 
   [ -f "$compiler_bin" ] || die "bootstrap compiler not found: $compiler_bin"
+  host_tgt="$(detect_host_target_id)"
+  eff_target="${target_id:-$host_tgt}"
   probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_emit_probe.XXXXXX")"
   probe_src="$probe_dir/probe.zed"
   probe_obj="$probe_dir/probe.o"
   printf 'main() -> int = 0;\n' > "$probe_src"
 
-  if "$compiler_bin" emit-obj "$probe_src" "$probe_obj" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
-    mode="emit-obj"
+  local -a emit_args=() build_args=()
+  if [ "$eff_target" = "$host_tgt" ] && [ "$eff_target" = "x86_64-linux" ]; then
+    emit_args=(emit-obj "$probe_src" "$probe_obj")
+    build_args=(build --emit-obj "$probe_src" -o "$probe_obj")
   else
+    emit_args=(emit-obj --target "$eff_target" "$probe_src" "$probe_obj")
+    build_args=(build --emit-obj --target "$eff_target" "$probe_src" -o "$probe_obj")
+  fi
+
+  if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+      mode="emit-obj"
+    else
+      abi_mismatch=1
+    fi
+  fi
+
+  if [ -z "$mode" ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" build --emit-obj "$probe_src" -o "$probe_obj" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
-      mode="build-emit-obj"
+    if "$compiler_bin" "${build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="build-emit-obj"
+      else
+        abi_mismatch=1
+      fi
     fi
   fi
 
   rm -rf -- "$probe_dir"
   if [ -z "$mode" ]; then
-    die "bootstrap compiler ($compiler_bin) supports neither 'emit-obj' nor 'build --emit-obj'; aborting before multi-stage build"
+    if [ "$abi_mismatch" -eq 1 ]; then
+      die "bootstrap compiler ($compiler_bin) emitted an object for ${eff_target} that failed relocatable object / zed_main ABI verification; aborting before multi-stage build"
+    fi
+    die "bootstrap compiler ($compiler_bin) supports neither 'emit-obj' nor 'build --emit-obj' for ${eff_target}; aborting before multi-stage build"
   fi
-  echo "==> Verified bootstrap compiler object emission mode: ${mode}" >&2
+  echo "==> Verified bootstrap compiler object emission mode (${eff_target}, zed_main ABI): ${mode}" >&2
   echo "$mode"
 }
 
@@ -1332,8 +1408,11 @@ stage_pure_rt_bundle() {
   local start_o="${tmp_work}/zed_start.o"
   local final_ar="${tmp_work}/libzed_rt_pure.a"
 
+  local rt_emit_mode
+  rt_emit_mode="$(detect_emit_obj_mode "$compiler_bin" "x86_64-linux")"
+
   echo "==> Building unified pure-Zed runtime archive (Z20a + Z17 ECS + Z20b gap + Z20b-2 tail) directly from pure-Zed sources..." >&2
-  if ! python3 - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$tmp_work" >&2 <<'PY'
+  if ! python3 - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$tmp_work" "$rt_emit_mode" >&2 <<'PY'
 import concurrent.futures, os, re, subprocess, sys
 from pathlib import Path
 
@@ -1348,6 +1427,7 @@ gap_dir = Path(sys.argv[5])
 ecs_dir = Path(sys.argv[6])
 tail_dir = Path(sys.argv[7])
 work_dir = Path(sys.argv[8])
+emit_mode = sys.argv[9]
 
 Z20A_UNITS = (
     (
@@ -1561,7 +1641,10 @@ for zp in tail_paths:
 def compile_one(spec):
     oname, zpath, loc_mangled, redefs, loc_exact = spec
     out_o = obj_dir / oname
-    run([str(compiler), "emit-obj", str(zpath), str(out_o)], cwd=repo_root)
+    if emit_mode == "build-emit-obj":
+        run([str(compiler), "build", "--emit-obj", str(zpath), "-o", str(out_o)], cwd=repo_root)
+    else:
+        run([str(compiler), "emit-obj", str(zpath), str(out_o)], cwd=repo_root)
     to_loc = set(loc_exact)
     if loc_mangled:
         to_loc |= {s for s in nm_defined(out_o) if "__" in s}
@@ -2477,7 +2560,7 @@ cmd_build_native() {
     fi
   fi
 
-  boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin")"
+  boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin" "$target_id")"
   seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 
   local staged_pure_ar="" staged_pure_start=""
@@ -3777,7 +3860,7 @@ cmd_build_stage1() {
       seed_verified=1
     fi
   fi
-  boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin")"
+  boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin" "$target_id")"
   seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 
   local pure_rt_stage="$build_dir/pure_rt_stage"
