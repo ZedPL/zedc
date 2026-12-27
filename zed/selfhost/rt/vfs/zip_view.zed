@@ -18,7 +18,7 @@ import rt.vfs.cache.{
     vfs_cache_insert,
     vfs_cache_key_new,
 };
-import rt.vfs.deflate.{vfs_inflate_deflate_streaming};
+import rt.vfs.deflate.{VfsInflateFail, vfs_inflate_deflate_streaming_tracked};
 import rt.vfs.deflate_huff.{vfs_crc32_ieee};
 import rt.vfs.error.{AccessHint, VfsEntryMeta, VfsError, vfs_entry_is_file};
 import rt.vfs.fd_pool.{vfs_tracked_spill_create};
@@ -41,6 +41,7 @@ import rt.vfs.zip_parse.{
     vfs_zip_read_u32,
     vfs_zip_record_empty,
     vfs_zip_reject_overlapping_spans,
+    vfs_zip_sig_cdh,
     vfs_zip_sig_eocd,
     vfs_zip_sig_lfh,
 };
@@ -86,7 +87,15 @@ vfs_zip_view_open(slice: VfsSlice, max_entries: int) -> VfsZipView | VfsError {
     re = vfs_zip_find_eocd(slice);
     if re is VfsError { re } else if re.entry_count > max_entries { #budgetExceeded } else if re.cd_size
         > vfs_zip_max_cd_bytes() { #corruptContainer } else {
-        rs = vfs_slice_subslice(slice, re.cd_offset, re.cd_size);
+        direct_cd_ok = re.entry_count == 0
+            || match vfs_slice_read_exact_at(slice, re.cd_offset, 4) {
+                (sb is [int]) -> vfs_zip_read_u32(sb, 0) == vfs_zip_sig_cdh(),
+                _ -> false,
+            };
+        cand_cd = re.eocd_offset - re.cd_size;
+        base_off = if direct_cd_ok || cand_cd < re.cd_offset { 0 } else { cand_cd - re.cd_offset };
+        actual_cd_off = re.cd_offset + base_off;
+        rs = vfs_slice_subslice(slice, actual_cd_off, re.cd_size);
         if rs is VfsError { #corruptContainer } else {
             rb = vfs_slice_read_all(rs, vfs_zip_max_cd_bytes());
             if rb is VfsError { rb } else {
@@ -101,7 +110,8 @@ vfs_zip_view_open(slice: VfsSlice, max_entries: int) -> VfsZipView | VfsError {
                         initial .dup = false;
                         while i < sorted_order.len && !dup;
                         it = sorted_order[i];
-                        r = rp[it.idx] else #outOfBounds -> @sentinel vfs_zip_record_empty();
+                        r0 = rp[it.idx] else #outOfBounds -> @sentinel vfs_zip_record_empty();
+                        r = if base_off == 0 then r0 else r0 with { lfh_offset = r0.lfh_offset + base_off };
                         match by_path.get(r.meta.path) {
                             #notFound -> {
                                 by_path' = by_path.set(r.meta.path, i);
@@ -114,7 +124,7 @@ vfs_zip_view_open(slice: VfsSlice, max_entries: int) -> VfsZipView | VfsError {
                         };
                     };
                     if built.dup { #corruptContainer } else {
-                        rc = vfs_zip_reject_overlapping_spans(built.recs, re.cd_offset);
+                        rc = vfs_zip_reject_overlapping_spans(built.recs, actual_cd_off);
                         if rc is VfsError { rc } else {
                             VfsZipView(
                                 backing: slice,
@@ -176,21 +186,24 @@ struct VfsZipOpenResult {
     cache: VfsSliceCache,
 }
 
+/// Structured failure from [vfs_zip_view_open_entry_tracked] preserving spent inflation allowance.
+struct VfsZipOpenFail { err: VfsError, allowance: NestedInflationAllowance }
+
 /// Decompresses a method-8 DEFLATE entry and verifies its declared length and CRC-32.
 local vfs_zip_decompress_entry(
     rec: VfsZipRecord,
     compressed: VfsSlice,
     allowance: NestedInflationAllowance,
     tracker: VfsResourceTracker,
-) -> ([int], NestedInflationAllowance, VfsResourceTracker) | VfsError {
+) -> ([int], NestedInflationAllowance, VfsResourceTracker) | VfsZipOpenFail {
     t1 = vfs_tracker_record_decompression(tracker);
-    if rec.method != 8 { #unsupportedMethod } else {
-        ri = vfs_inflate_deflate_streaming(compressed, allowance);
-        if ri is VfsError { ri } else {
+    if rec.method != 8 { VfsZipOpenFail(err: #unsupportedMethod, allowance:) } else {
+        ri = vfs_inflate_deflate_streaming_tracked(compressed, allowance);
+        if ri is VfsInflateFail { VfsZipOpenFail(err: ri.err, allowance: ri.allowance) } else {
             (bytes, allow1) = ri;
             actual_crc = vfs_crc32_ieee(bytes);
             rv = vfs_zip_verify_entry_integrity(rec, bytes.len, actual_crc);
-            if rv is VfsError { rv } else { (bytes, allow1, t1) }
+            if rv is VfsError { VfsZipOpenFail(err: rv, allowance: allow1) } else { (bytes, allow1, t1) }
         }
     }
 }
@@ -205,9 +218,9 @@ local vfs_zip_materialize_compressed(
     allowance: NestedInflationAllowance,
     policy: VfsCachePolicy,
     cache: VfsSliceCache,
-) -> VfsZipOpenResult | VfsError {
+) -> VfsZipOpenResult | VfsZipOpenFail {
     rr = vfs_allowance_check_declared_ratio(allowance, rec.meta.uncompressed_size, rec.meta.compressed_size);
-    if rr is VfsError { rr } else {
+    if rr is VfsError { VfsZipOpenFail(err: rr, allowance:) } else {
         key = vfs_cache_key_new(view.backing, rec.meta.path);
         cacheable = match plan { #transientMemCache -> true, #spillTempFile -> true, _ -> false };
         (cache1, hit, hit_slice, t1) = if cacheable { vfs_cache_get(cache, key, tracker) } else {
@@ -215,7 +228,7 @@ local vfs_zip_materialize_compressed(
         };
         if hit { VfsZipOpenResult(slice: hit_slice, tracker: t1, allowance:, policy:, cache: cache1) } else {
             rd = vfs_zip_decompress_entry(rec, compressed, allowance, t1);
-            if rd is VfsError { rd } else {
+            if rd is VfsZipOpenFail { rd } else {
                 (bytes, allow1, t2) = rd;
                 is_spill = match plan { #spillTempFile -> policy.has_temp_dir_cap, _ -> false };
                 if is_spill {
@@ -233,7 +246,7 @@ local vfs_zip_materialize_compressed(
                         allow1.config.max_open_fds,
                         policy.max_spill_bytes,
                     );
-                    if rs is VfsError { rs } else {
+                    if rs is VfsError { VfsZipOpenFail(err: rs, allowance: allow1) } else {
                         (spill_fd, cap1, t4) = rs;
                         sl = vfs_slice_from_spill(spill_fd);
                         pol1 = policy with { temp_dir_cap = cap1 };
@@ -259,20 +272,8 @@ local vfs_zip_materialize_compressed(
     }
 }
 
-/// Opens a ZIP entry according to [hint], returning a zero-copy, cached, or spilled `VfsSlice`.
-///
-/// ## Params
-/// - [view]: Mounted [VfsZipView].
-/// - [path]: Relative entry path bytes.
-/// - [hint]: Caller-supplied `AccessHint`.
-/// - [tracker]: Owned `VfsResourceTracker`.
-/// - [allowance]: Owned `NestedInflationAllowance`.
-/// - [policy]: Active `VfsCachePolicy`.
-/// - [cache]: Owned `VfsSliceCache`.
-///
-/// ## Returns
-/// [VfsZipOpenResult] or `VfsError`.
-vfs_zip_view_open_entry(
+/// Opens a ZIP entry according to [hint], preserving spent inflation allowance on error.
+vfs_zip_view_open_entry_tracked(
     view: VfsZipView,
     path: [int],
     hint: AccessHint,
@@ -280,16 +281,18 @@ vfs_zip_view_open_entry(
     allowance: NestedInflationAllowance,
     policy: VfsCachePolicy,
     cache: VfsSliceCache,
-) -> VfsZipOpenResult | VfsError {
+) -> VfsZipOpenResult | VfsZipOpenFail {
     rf = vfs_zip_lookup_file(view, path);
-    if rf is VfsError { rf } else {
+    if rf is VfsError { VfsZipOpenFail(err: rf, allowance:) } else {
         rl = vfs_zip_locate_entry_data(view, rf);
-        if rl is VfsError { rl } else if rf.method == 0 {
-            if rf.meta.compressed_size != rf.meta.uncompressed_size { #corruptContainer } else {
+        if rl is VfsError { VfsZipOpenFail(err: rl, allowance:) } else if rf.method == 0 {
+            if rf.meta.compressed_size != rf.meta.uncompressed_size {
+                VfsZipOpenFail(err: #corruptContainer, allowance:)
+            } else {
                 rb = vfs_slice_read_all(rl, rf.meta.uncompressed_size);
-                if rb is VfsError { rb } else {
+                if rb is VfsError { VfsZipOpenFail(err: rb, allowance:) } else {
                     rv = vfs_zip_verify_entry_integrity(rf, rb.len, vfs_crc32_ieee(rb));
-                    if rv is VfsError { rv } else {
+                    if rv is VfsError { VfsZipOpenFail(err: rv, allowance:) } else {
                         VfsZipOpenResult(
                             slice: rl,
                             tracker: vfs_tracker_record_zero_copy_slice(tracker),
@@ -302,9 +305,31 @@ vfs_zip_view_open_entry(
             }
         } else {
             rp = vfs_cache_policy_decide(policy, false, rf.meta.uncompressed_size, hint);
-            if rp is VfsError { rp } else {
+            if rp is VfsError { VfsZipOpenFail(err: rp, allowance:) } else {
                 vfs_zip_materialize_compressed(view, rf, rl, rp, tracker, allowance, policy, cache)
             }
         }
     }
 }
+
+/// Opens a ZIP entry according to [hint], returning a zero-copy, cached, or spilled `VfsSlice`.
+vfs_zip_view_open_entry(
+    view: VfsZipView,
+    path: [int],
+    hint: AccessHint,
+    tracker: VfsResourceTracker,
+    allowance: NestedInflationAllowance,
+    policy: VfsCachePolicy,
+    cache: VfsSliceCache,
+) -> VfsZipOpenResult | VfsError = match vfs_zip_view_open_entry_tracked(
+    view,
+    path,
+    hint,
+    tracker,
+    allowance,
+    policy,
+    cache,
+) {
+    (f is VfsZipOpenFail) -> f.err,
+    ok -> ok,
+};
