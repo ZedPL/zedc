@@ -288,6 +288,51 @@ main() -> int = if is_pos(5) && !is_pos(-3) then 42 else 0;
 `,
       want: 42n,
     },
+    // W51: block-form `if ... { ... } else { ... }` MUST end at `}` before trailing operators.
+    {
+      name: 'w51_if_block_mul',
+      src: `f(c: int) -> int = if c > 0 { 10 } else { 20 } * 5;
+main() -> int = f(1);
+`,
+      want: 50n,
+    },
+    {
+      name: 'w51_if_block_add_bind',
+      src: `main() -> int {
+    x = if 1 < 2 { 10 } else { 20 } + 5;
+    x
+}
+`,
+      want: 15n,
+    },
+    {
+      name: 'w51_if_block_abs_plus_one',
+      src: `f(n: int) -> int = if n > 0 { n } else { 0 - n } + 1;
+main() -> int = f(4) * 100 + f(-6);
+`,
+      want: 507n,
+    },
+    {
+      name: 'w51_add_if_block_add',
+      src: `f(n: int) -> int = 1 + if n > 0 { n } else { 0 } + 1;
+main() -> int = f(4);
+`,
+      want: 6n,
+    },
+    {
+      name: 'w51_else_if_block_mul',
+      src: `f(c: int) -> int = if c > 1 { 10 } else if c == 1 { 20 } else { 30 } * 5;
+main() -> int = f(2) * 1000 + f(1) * 10 + f(0) div 10;
+`,
+      want: 51015n,
+    },
+    {
+      name: 'w51_then_else_preserves_expr',
+      src: `f(c: int) -> int = if c > 0 then 10 else 20 + 5;
+main() -> int = f(1) * 100 + f(0);
+`,
+      want: 1025n,
+    },
   ];
 
   for (const tc of validCases) {
@@ -419,6 +464,21 @@ main() -> int = pow10(25);
       src: 'import foo.bar;\nmain() -> int = 1;\n',
       wantCode: 'E_UNSUPPORTED_SYNTAX',
     },
+    {
+      name: 'w51_block_if_else_bare_expr',
+      src: 'f(c: int) -> int = if c > 0 { 10 } else 20;\nmain() -> int = f(1);\n',
+      wantCode: 'E_SYNTAX_ERROR',
+    },
+    {
+      name: 'w52_unhandled_add_div',
+      src: 'f(a: int, b: int) -> int = 1 + a div b;\nmain() -> int = f(5, 0);\n',
+      wantCode: 'E_UNHANDLED_FAILURE',
+    },
+    {
+      name: 'w52_unhandled_div_in_fallback',
+      src: 'f(a: int, b: int, c: int) -> int = a div b else #divByZero -> a div c;\nmain() -> int = f(5, 0, 0);\n',
+      wantCode: 'E_UNHANDLED_FAILURE',
+    },
   ];
 
   for (const ic of invalidCases) {
@@ -446,6 +506,86 @@ main() -> int = pow10(25);
         `W15 FAIL: wasm_compiler_driver accepted invalid program ${ic.name}`,
       );
     }
+  }
+
+  // =========================================================================
+  // 3b. W52: Expression-level `else #divByZero -> value` across zedc.wasm,
+  //     zedc-cross.wasm, and libzed_be_wasm.wasm
+  // =========================================================================
+  const beWasmEx = loadWasmExports(path.join(bundleDir, 'lib/zed/backends/libzed_be_wasm.wasm'));
+  function compileInBeWasm(ex, src, wasiMode = false) {
+    const sb = enc.encode(src);
+    const sp = ex.zed_alloc(sb.length) >>> 0;
+    const oCap = 65536;
+    const op = ex.zed_alloc(oCap) >>> 0;
+    assert.ok(sp > 0 && op > 0, 'zed_alloc failed');
+    new Uint8Array(ex.memory.buffer, sp, sb.length).set(sb);
+    const rc = Number(
+      ex.zabi_compile_wasm(BigInt(sp), BigInt(sb.length), BigInt(wasiMode ? 1 : 0), BigInt(op), BigInt(oCap)),
+    );
+    const data =
+      rc >= 0
+        ? Buffer.from(new Uint8Array(ex.memory.buffer, op, rc))
+        : dec.decode(new Uint8Array(ex.memory.buffer, op, -rc));
+    ex.zed_free(op, oCap);
+    ex.zed_free(sp, sb.length);
+    return { rc, data };
+  }
+  const w52Cases = [
+    {
+      name: 'w52_1_plus_div_zero',
+      src: 'f(a: int, b: int) -> int = 1 + a div b else #divByZero -> 7;\nmain() -> int = f(5, 0);\n',
+      want: 7n,
+    },
+    {
+      name: 'w52_1_plus_div_nonzero',
+      src: 'f(a: int, b: int) -> int = 1 + a div b else #divByZero -> 7;\nmain() -> int = f(6, 2);\n',
+      want: 4n,
+    },
+    {
+      name: 'w52_chained_div_zero',
+      src: 'f(a: int, b: int) -> int = a div b div 2 else #divByZero -> 7;\nmain() -> int = f(5, 0);\n',
+      want: 7n,
+    },
+    {
+      name: 'w52_chained_div_nonzero',
+      src: 'f(a: int, b: int) -> int = a div b div 2 else #divByZero -> 7;\nmain() -> int = f(20, 2);\n',
+      want: 5n,
+    },
+    {
+      name: 'w52_two_divs_second_zero',
+      src: 'f(a: int, b: int, c: int) -> int = a div b + 10 div c else #divByZero -> 77;\nmain() -> int = f(10, 2, 0);\n',
+      want: 77n,
+    },
+    {
+      name: 'w52_nested_handlers',
+      src: 'f(a: int, b: int, c: int) -> int = (a div b else #divByZero -> 10) div c else #divByZero -> 99;\nmain() -> int = f(5, 0, 2) * 100 + f(5, 0, 0);\n',
+      want: 599n,
+    },
+    {
+      name: 'w52_overflow_after_failed_div',
+      src: 'f(a: int, b: int) -> int = (a div b) - (-9223372036854775807 - 1) else #divByZero -> 7;\nmain() -> int = f(5, 0);\n',
+      want: 7n,
+    },
+    {
+      name: 'w52_if_block_with_handler',
+      src: 'f(c: bool, a: int, b: int) -> int = if c { a div b } else { 20 } else #divByZero -> 7;\nmain() -> int = f(true, 5, 0) * 100 + f(false, 5, 0);\n',
+      want: 720n,
+    },
+  ];
+
+  for (const wc of w52Cases) {
+    const hr = compileInHostWasm(zedcEx, wc.src, false);
+    assert.ok(hr.rc >= 8, `W52 FAIL zedc.wasm/${wc.name}: ${JSON.stringify(hr)}`);
+    assert.equal(runStandaloneWasmMain(hr.data, `zedc.wasm/${wc.name}`), wc.want, `W52 FAIL zedc.wasm/${wc.name}`);
+
+    const cr = compileInCrossWasm(crossEx, wc.src, 'wasm32-standalone');
+    assert.ok(cr.rc >= 8, `W52 FAIL zedc-cross.wasm/${wc.name}: ${JSON.stringify(cr)}`);
+    assert.equal(runStandaloneWasmMain(cr.data, `zedc-cross.wasm/${wc.name}`), wc.want, `W52 FAIL zedc-cross.wasm/${wc.name}`);
+
+    const br = compileInBeWasm(beWasmEx, wc.src, false);
+    assert.ok(br.rc >= 8, `W52 FAIL libzed_be_wasm.wasm/${wc.name}: ${JSON.stringify(br)}`);
+    assert.equal(runStandaloneWasmMain(br.data, `libzed_be_wasm.wasm/${wc.name}`), wc.want, `W52 FAIL libzed_be_wasm.wasm/${wc.name}`);
   }
 
   // =========================================================================
@@ -556,7 +696,7 @@ main() -> int = pow10(25);
   );
 
   console.log(
-    `W15_ZEDC_WASM_MATRIX_RTG_PASS: valid=${validCases.length}, overflow=${overflowCases.length}, rejected=${invalidCases.length}, foreignTargetsFailClosed=8, stageWasiBundleFailClosed=true`,
+    `W15_ZEDC_WASM_MATRIX_RTG_PASS: valid=${validCases.length}, w52=${w52Cases.length}, overflow=${overflowCases.length}, rejected=${invalidCases.length}, foreignTargetsFailClosed=8, stageWasiBundleFailClosed=true`,
   );
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
