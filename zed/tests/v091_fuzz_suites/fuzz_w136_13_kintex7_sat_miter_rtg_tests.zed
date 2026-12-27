@@ -1,0 +1,470 @@
+//! Concolic and differential fuzz suite (`w136_13`, `PortCaps = []`, `0` leaks) hammering Kintex-7 direct ZIR
+//! -> `LUT6`/`CARRY4`/`DSP48E1`/`BRAM36E1`/`FDRE` -> HeAP P&R -> `router2` -> STA -> FASM/UG470 `.bit`
+//! pipeline alongside bounded-CDCL SAT-sweeping, incremental miter FEC, concolic counterexample-guided
+//! don't-care blocking, deterministic conflict-budget exhaustion, and `.bit` fault injection.
+
+PortCaps = [];
+
+import fpga_kintex7.kintex7_direct_pipeline.{K7KernelSpec, K7PipelineOptions, k7_compile_direct_pipeline};
+import fpga_kintex7.kintex7_miter_fec.{
+    default_fec_config,
+    eval_zir_circuit,
+    fec_verify_counterexample,
+    fec_verify_miter_report,
+};
+import fpga_kintex7.kintex7_miter_fec_helpers.{
+    CdclOutcome,
+    CutPair,
+    FdreCell,
+    FecConfig,
+    K7Carry4,
+    K7Cell,
+    K7Lut6,
+    K7MappedNetlist,
+    ZirNode,
+    ZirSyncCircuit,
+    cdcl_solve,
+};
+import fpga_kintex7.kintex7_sat_sweep.{
+    SatSweepConfig,
+    SatSweepResult,
+    aig_add_and,
+    aig_add_or,
+    aig_add_po,
+    aig_add_xor,
+    aig_empty,
+    aig_eval_lit,
+    aig_eval_pattern,
+    aig_pi_lit,
+    sat_sweep_aig,
+    solve_cnf_bounded,
+};
+import fpga_kintex7.kintex7_sat_sweep_helpers.{
+    AigNetlist,
+    IntervalDc,
+    SatSolveReport,
+    aig_not,
+    build_pigeonhole_cnf,
+};
+import fpga_kintex7.zir_bitwidth_infer_helpers.{iv_make};
+import fuzz_w136_13_kintex7_dsp_bram_helpers.{fuzz_bram36e1_differential, fuzz_dsp48e1_differential};
+import fuzz_w136_13_kintex7_sat_miter_helpers.{
+    fuzz_bitstream_faults,
+    fuzz_exdc_lut6_pipeline,
+    fuzz_zir_dag_direct_pipeline,
+    gi,
+    mk_zn,
+    rng_next,
+};
+
+local LUT_XOR2_LO = 6;
+
+local LUT_AND2_LO = 8;
+
+/// Builds a blocking DIMACS clause forbidding exact PI/PPI assignment `cex` (1-based literals).
+local cex_block_clause(cex: [int]) -> [int] = for i in 0..<cex.len {
+    if gi(cex, i) != 0 { -(i + 1) } else { i + 1 }
+};
+
+/// Compares two integer bit-vectors for exact equality.
+local vec_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .eq = true;
+        while eq && i < a.len;
+        eq' = a[i] == b[i];
+    }.eq
+};
+
+/// Evaluates a single-output `ZirSyncCircuit` exhaustively over `k <= 6` inputs into `(init_lo, init_hi)`.
+local zir_to_lut6_init(zir: ZirSyncCircuit, k: int) -> (int, int) {
+    rows = shl(1, k);
+    r = loop m {
+        initial .lo = 0;
+        initial .hi = 0;
+        while m < rows;
+        bits = for b in 0..<k { bitAnd(shr(m, b), 1) };
+        (po, _) = eval_zir_circuit(zir, bits);
+        if gi(po, 0) != 0 {
+            if m < 32 {
+                lo' = bitOr(lo, shl(1, m));
+            } else {
+                hi' = bitOr(hi, shl(1, m - 32));
+            };
+        };
+    };
+    (r.lo, r.hi)
+}
+
+/// Builds a random `k`-input combinational `ZirSyncCircuit` (`4 <= k <= 6`) with `n_gates` random gates.
+local build_rand_comb_zir(k: int, n_gates: int, seed0: int) -> (ZirSyncCircuit, int) {
+    ns0: [ZirNode] = for i in 0..<k { #zPi(i) };
+    built = loop g {
+        initial .ns = ns0;
+        initial .s = seed0;
+        while g < n_gates;
+        s1 = rng_next(s);
+        s2 = rng_next(s1);
+        s3 = rng_next(s2);
+        s4 = rng_next(s3);
+        s' = s4;
+        n = ns.len;
+        nd: ZirNode = match s4 mod 5 {
+            0 -> #zAnd(s1 mod n, s2 mod n),
+            1 -> #zOr(s1 mod n, s2 mod n),
+            2 -> #zXor(s1 mod n, s2 mod n),
+            3 -> #zNot(s1 mod n),
+            _ -> #zMux(s1 mod n, s2 mod n, s3 mod n),
+        };
+        ns' = ns.push(nd);
+    };
+    zir = ZirSyncCircuit(
+        num_inputs: k,
+        num_regs: 0,
+        nodes: built.ns,
+        outputs: [built.ns.len - 1],
+        next_regs: [],
+        domain_clauses: [],
+    );
+    (zir, built.s)
+}
+
+local flip_lut6_bit(lo: int, hi: int, flip_pos: int) -> (int, int) = if flip_pos < 32 {
+    (bitXor(lo, shl(1, flip_pos)), hi)
+} else { (lo, bitXor(hi, shl(1, flip_pos - 32))) };
+
+/// Campaign 5A: Concolic/differential bounded-CDCL miter FEC over 16 random combinational `LUT6` circuits
+/// with 1-bit mutation, counterexample verification, and concolic don't-care blocking.
+local fuzz_cdcl_miter_concolic_comb() -> bool {
+    cfg = default_fec_config();
+    lut_ok = loop i {
+        initial .ok = true;
+        initial .seed = 136505;
+        while ok && i < 16;
+        k = 4 + i mod 3;
+        (zir, s1) = build_rand_comb_zir(k, 8 + i mod 5, seed);
+        s2 = rng_next(s1);
+        seed' = s2;
+        (lo, hi) = zir_to_lut6_init(zir, k);
+        in_pins = for p in 0..<6 { if p < k { p } else { -1 } };
+        base_cells: [K7Cell] = for p in 0..<k { #kPi(p) };
+        k7_ok = K7MappedNetlist(
+            num_inputs: k,
+            num_regs: 0,
+            cells: base_cells.push(#kLut6(K7Lut6(init_lo: lo, init_hi: hi, inputs: in_pins))),
+            outputs: [k],
+            next_regs: [],
+        );
+        pos_rep = fec_verify_miter_report(zir, k7_ok, [], cfg);
+        pos_ok = match pos_rep.verdict { #provedEquiv -> pos_rep.cuts_proved >= 1, _ -> false };
+        (blo, bhi) = flip_lut6_bit(lo, hi, s2 mod shl(1, k));
+        k7_bug = k7_ok with {
+            cells = base_cells.push(#kLut6(K7Lut6(init_lo: blo, init_hi: bhi, inputs: in_pins))),
+        };
+        concolic_ok = match fec_verify_miter_report(zir, k7_bug, [], cfg).verdict {
+            #counterexample(cex) -> {
+                cex_ok = cex.len == k && fec_verify_counterexample(zir, k7_bug, cex);
+                zir_blk = zir with { domain_clauses = [cex_block_clause(cex)] };
+                cex_ok
+                    && match fec_verify_miter_report(zir_blk, k7_bug, [], cfg).verdict {
+                        #provedEquiv -> true,
+                        _ -> false,
+                    }
+            },
+            _ -> false,
+        };
+        ok' = pos_ok && concolic_ok;
+    }.ok;
+    lut_ok && fuzz_carry4_miter_concolic(cfg)
+}
+
+/// Campaign 5B: 4-bit ZIR ripple-carry adder vs `LUT6`+`CARRY4` miter FEC + concolic multi-cex exploration.
+local fuzz_carry4_miter_concolic(cfg: FecConfig) -> bool {
+    z0: [ZirNode] = for i in 0..<9 { #zPi(i) };
+    zb = loop b {
+        initial .ns = z0;
+        initial .c = 8;
+        initial .outs: [int] = [];
+        while b < 4;
+        p_id = ns.len;
+        ns1 = ns.push(#zXor(b, 4 + b));
+        s_id = ns1.len;
+        ns2 = ns1.push(#zXor(p_id, c));
+        ab_id = ns2.len;
+        ns3 = ns2.push(#zAnd(b, 4 + b));
+        pc_id = ns3.len;
+        ns4 = ns3.push(#zAnd(p_id, c));
+        co_id = ns4.len;
+        ns' = ns4.push(#zOr(ab_id, pc_id));
+        c' = co_id;
+        outs' = outs.push(s_id);
+    };
+    zir = ZirSyncCircuit(
+        num_inputs: 9,
+        num_regs: 0,
+        nodes: zb.ns,
+        outputs: zb.outs.push(zb.c),
+        next_regs: [],
+        domain_clauses: [],
+    );
+    k0: [K7Cell] = for i in 0..<9 { #kPi(i) };
+    k1 = loop b {
+        initial .cs = k0;
+        while b < 4;
+        cs' = cs.push(#kLut6(K7Lut6(init_lo: LUT_XOR2_LO, init_hi: 0, inputs: [b, 4 + b, -1, -1, -1, -1])));
+    }.cs;
+    ci = k1.len;
+    k2 = k1
+        .push(#kCarry4(K7Carry4(ci: -1, cyinit: 8, di: [0, 1, 2, 3], s: [9, 10, 11, 12])))
+        .push(#kCarry4Out(ci, 0))
+        .push(#kCarry4Out(ci, 1))
+        .push(#kCarry4Out(ci, 2))
+        .push(#kCarry4Out(ci, 3))
+        .push(#kCarry4Out(ci, 7));
+    k7 = K7MappedNetlist(
+        num_inputs: 9,
+        num_regs: 0,
+        cells: k2,
+        outputs: [ci + 1, ci + 2, ci + 3, ci + 4, ci + 5],
+        next_regs: [],
+    );
+    cuts = [CutPair(cut_id: 1, zir_node: 9, k7_node: 9), CutPair(cut_id: 2, zir_node: 14, k7_node: 10)];
+    p_rep = fec_verify_miter_report(zir, k7, cuts, cfg);
+    pos_ok = match p_rep.verdict { #provedEquiv -> p_rep.cuts_proved == 7, _ -> false };
+    k7_bad = k7 with {
+        cells = k7.cells.set(
+            11,
+            #kLut6(K7Lut6(init_lo: LUT_AND2_LO, init_hi: 0, inputs: [2, 6, -1, -1, -1, -1])),
+        ),
+    };
+    bug_ok = match fec_verify_miter_report(zir, k7_bad, [], cfg).verdict {
+        #counterexample(cex1) -> {
+            v1 = fec_verify_counterexample(zir, k7_bad, cex1);
+            zir2 = zir with { domain_clauses = [cex_block_clause(cex1)] };
+            match fec_verify_miter_report(zir2, k7_bad, [], cfg).verdict {
+                #counterexample(cex2) -> v1
+                    && fec_verify_counterexample(zir2, k7_bad, cex2)
+                    && !vec_eq(cex1, cex2),
+                _ -> false,
+            }
+        },
+        _ -> false,
+    };
+    pos_ok && bug_ok
+}
+
+local check_seq_fdre_trial(i: int, s2: int, cfg: FecConfig) -> bool {
+    init_v = i mod 2;
+    z_ns: [ZirNode] = [
+        #zPi(0),
+        #zPi(1),
+        #zPi(2),
+        #zPi(3),
+        #zPpi(0),
+        if i mod 3 == 0 { #zXor(0, 4) } else if i mod 3 == 1 { #zAnd(0, 1) } else { #zMux(0, 1, 4) },
+        #zXor(5, 1),
+        #zFdre(FdreCell(d: 6, ce: 2, r: 3, init_val: init_v, q_ppi: 4)),
+    ];
+    zir = ZirSyncCircuit(
+        num_inputs: 4,
+        num_regs: 1,
+        nodes: z_ns,
+        outputs: [6],
+        next_regs: [7],
+        domain_clauses: [],
+    );
+    lut_lo = loop m {
+        initial .acc = 0;
+        while m < 8;
+        bits = [bitAnd(m, 1), bitAnd(shr(m, 1), 1), 0, 0, bitAnd(shr(m, 2), 1)];
+        (po, _) = eval_zir_circuit(zir, bits);
+        if gi(po, 0) != 0 {
+            acc' = bitOr(acc, shl(1, m));
+        };
+    }.acc;
+    k_cs: [K7Cell] = [
+        #kPi(0),
+        #kPi(1),
+        #kPi(2),
+        #kPi(3),
+        #kPpi(0),
+        #kLut6(K7Lut6(init_lo: lut_lo, init_hi: 0, inputs: [0, 1, 4, -1, -1, -1])),
+        #kFdre(FdreCell(d: 5, ce: 2, r: 3, init_val: init_v, q_ppi: 4)),
+    ];
+    k7 = K7MappedNetlist(num_inputs: 4, num_regs: 1, cells: k_cs, outputs: [5], next_regs: [6]);
+    pos_ok = match fec_verify_miter_report(
+        zir,
+        k7,
+        [CutPair(cut_id: 1, zir_node: 6, k7_node: 5)],
+        cfg,
+    ).verdict {
+        #provedEquiv -> true,
+        _ -> false,
+    };
+    k7_bug = if i mod 2 == 0 {
+        k7 with { cells = k_cs.set(6, #kFdre(FdreCell(d: 5, ce: 2, r: 3, init_val: 1 - init_v, q_ppi: 4))) }
+    } else {
+        fb = s2 mod 8;
+        k7 with {
+            cells = k_cs.set(
+                5,
+                #kLut6(
+                    K7Lut6(init_lo: bitXor(lut_lo, shl(1, fb)), init_hi: 0, inputs: [0, 1, 4, -1, -1, -1]),
+                ),
+            ),
+        }
+    };
+    bug_ok = match fec_verify_miter_report(zir, k7_bug, [], cfg).verdict {
+        #counterexample(cex1) -> {
+            v1 = cex1.len == 5 && fec_verify_counterexample(zir, k7_bug, cex1);
+            zir2 = zir with { domain_clauses = [cex_block_clause(cex1)] };
+            match fec_verify_miter_report(zir2, k7_bug, [], cfg).verdict {
+                #provedEquiv -> v1,
+                #counterexample(cex2) -> v1
+                    && fec_verify_counterexample(zir2, k7_bug, cex2)
+                    && !vec_eq(cex1, cex2),
+                _ -> false,
+            }
+        },
+        _ -> false,
+    };
+    pos_ok && bug_ok
+}
+
+/// Campaign 6: Concolic/differential sequential `FDRE` miter FEC over 12 randomized circuits.
+local fuzz_cdcl_miter_concolic_seq_fdre() -> bool {
+    cfg = default_fec_config();
+    loop i {
+        initial .ok = true;
+        initial .seed = 136606;
+        while ok && i < 12;
+        s1 = rng_next(seed);
+        s2 = rng_next(s1);
+        seed' = s2;
+        ok' = check_seq_fdre_trial(i, s2, cfg);
+    }.ok
+}
+
+local build_php_dimacs(pigeons: int, holes: int) -> [[int]] {
+    c1 = loop p {
+        initial .cls: [[int]] = [];
+        while p < pigeons;
+        cls' = cls.push(for h in 0..<holes { p * holes + h + 1 });
+    }.cls;
+    loop h {
+        initial .cls = c1;
+        while h < holes;
+        cls' = loop p1 {
+            initial .a = cls;
+            while p1 < pigeons;
+            a' = loop p2 {
+                initial .b = a;
+                while p2 < pigeons;
+                if p2 > p1 {
+                    b' = b.push([-(p1 * holes + h + 1), -(p2 * holes + h + 1)]);
+                };
+            }.b;
+        }.a;
+    }.cls
+}
+
+local fuzz_sat_sweep_aig_trials() -> bool {
+    loop i {
+        initial .ok = true;
+        initial .seed = 136707;
+        while ok && i < 8;
+        s1 = rng_next(seed);
+        seed' = s1;
+        (a, b, c) = (aig_pi_lit(0), aig_pi_lit(1), aig_pi_lit(2));
+        dcs = if i mod 2 == 0 { [IntervalDc(pi_lits: [a, b, c], lo: 0, hi: 5)] } else { [] };
+        n0 = aig_empty(3, dcs);
+        (n1, ab) = aig_add_and(n0, a, b);
+        (n2, ac) = aig_add_and(n1, a, c);
+        (n3, f1) = aig_add_or(n2, ab, ac);
+        (n4, bc) = aig_add_or(n3, b, c);
+        (n5, f2) = aig_add_and(n4, a, bc);
+        (n6, axb) = aig_add_xor(n5, a, b);
+        (n7, inv_a) = aig_add_xor(n6, axb, b);
+        (n8, dm1) = aig_add_and(n7, a, b);
+        (n9, dm2) = aig_add_or(n8, aig_not(a), aig_not(b));
+        net: AigNetlist = aig_add_po(
+            aig_add_po(aig_add_po(aig_add_po(aig_add_po(n9, f1), f2), inv_a), aig_not(dm1)),
+            dm2,
+        );
+        cfg = SatSweepConfig(conflict_limit: 500, prop_limit: 50000, enable_resub: true, sim_seed: s1);
+        res: SatSweepResult = sat_sweep_aig(net, cfg);
+        merges = res.stats.strash_merges + res.stats.const_merges + res.stats.sat_merges;
+        sim_eq = loop m {
+            initial .eq = true;
+            while eq && m < if i mod 2 == 0 { 6 } else { 8 };
+            pv = [bitAnd(m, 1), bitAnd(shr(m, 1), 1), bitAnd(shr(m, 2), 1)];
+            v_orig = aig_eval_pattern(net, pv);
+            v_sw = aig_eval_pattern(res.netlist, pv);
+            eq' = loop p {
+                initial .peq = net.pos.len == res.netlist.pos.len;
+                while peq && p < net.pos.len;
+                peq' = aig_eval_lit(v_orig, net.pos[p]) == aig_eval_lit(v_sw, res.netlist.pos[p]);
+            }.peq;
+        }.eq;
+        ok' = merges > 0 && res.stats.budget_exceeded == 0 && sim_eq;
+    }.ok
+}
+
+local fuzz_cdcl_budget_exhaustion() -> bool {
+    php_c = build_pigeonhole_cnf(5, 4);
+    php_d = build_php_dimacs(5, 4);
+    bud_ok = loop i {
+        initial .ok = true;
+        while ok && i < 4;
+        lim = if i == 0 { 1 } else if i == 1 { 3 } else if i == 2 { 5 } else { 8 };
+        r1: SatSolveReport = solve_cnf_bounded(php_c, lim, 50000);
+        r2: SatSolveReport = solve_cnf_bounded(php_c, lim, 50000);
+        c1: CdclOutcome = cdcl_solve(20, php_d, lim, 50000);
+        c2: CdclOutcome = cdcl_solve(20, php_d, lim, 50000);
+        s_ok = match (r1.result, r2.result) {
+            (#budgetExceeded, #budgetExceeded) -> r1.conflicts == lim && r2.conflicts == lim,
+            _ -> false,
+        };
+        d_ok = match (c1.status, c2.status) {
+            (#budgetHit, #budgetHit) -> c1.conflicts == c2.conflicts && c1.conflicts <= lim,
+            _ -> false,
+        };
+        ok' = s_ok && d_ok;
+    }.ok;
+    spec_hard = K7KernelSpec(
+        design_name: "k7_fuzz_php",
+        nodes: [
+            mk_zn(#zirInput, iv_make(0, 255), -1, -1, -1),
+            mk_zn(#zirInput, iv_make(0, 255), -1, -1, -1),
+            mk_zn(#zirAdd, iv_make(0, 0), 0, 1, -1),
+        ],
+        octs: [],
+        is_sequential: true,
+        carry_op: #add,
+        exdc_spec: #none,
+        mac_spec: #none,
+        mem_spec: #none,
+        extra_fec_clauses: php_d,
+        inject_fec_bug: true,
+    );
+    o_tight = K7PipelineOptions(part: #xc7k70t, emit_format: #emitBit, fec_conflict_budget: 5);
+    pipe_bud = match k7_compile_direct_pipeline(spec_hard, o_tight) {
+        #satBudgetExceeded -> true,
+        _ -> false,
+    };
+    bud_ok && pipe_bud
+}
+
+/// Runs all 7 Wave 136 Kintex-7 direct-pipeline & bounded-CDCL SAT miter concolic/differential fuzz
+/// campaigns.
+main() -> int {
+    r1 = if fuzz_zir_dag_direct_pipeline() { 0 } else { 1 };
+    r2 = if fuzz_exdc_lut6_pipeline() { 0 } else { 2 };
+    r3 = if fuzz_dsp48e1_differential() { 0 } else { 4 };
+    r4 = if fuzz_bram36e1_differential() { 0 } else { 8 };
+    r5 = if fuzz_cdcl_miter_concolic_comb() { 0 } else { 16 };
+    r6 = if fuzz_cdcl_miter_concolic_seq_fdre() { 0 } else { 32 };
+    r7 = if fuzz_sat_sweep_aig_trials() && fuzz_cdcl_budget_exhaustion() && fuzz_bitstream_faults() {
+        0
+    } else { 64 };
+    r1 + r2 + r3 + r4 + r5 + r6 + r7
+}
