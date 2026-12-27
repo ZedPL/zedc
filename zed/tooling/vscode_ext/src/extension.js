@@ -260,12 +260,15 @@ async function promoteWatchProbeCommand(vs, editor, dagMargin) {
   if (!cached || cached.result === null || cached.result === undefined || String(cached.result).trim() === "") {
     return { ok: false, targetFn: null, rowText: "", updatedSource: doc.getText() };
   }
-  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, cached.result);
+  const docEol = doc.eol === 2 ? "\r\n" : doc.eol === 1 ? "\n" : undefined;
+  const promoted = promoteWatchProbeToTest(doc.getText(), lineIdx, cached.result, { eol: docEol });
   if (promoted.ok && typeof editor.edit === "function" && vs.Range && vs.Position) {
     const fullEnd = new vs.Position(Math.max(0, doc.lineCount), 0);
     await editor.edit((eb) => {
       eb.replace(new vs.Range(new vs.Position(0, 0), fullEnd), promoted.updatedSource);
     });
+  } else if (!promoted.ok && promoted.message && vs.window && typeof vs.window.showWarningMessage === "function") {
+    vs.window.showWarningMessage(promoted.message);
   }
   return promoted;
 }

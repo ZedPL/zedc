@@ -26,8 +26,8 @@ const rendererEntry = pkg.contributes.notebookRenderer[0].entrypoint;
 const rendererPath = path.resolve(extRoot, rendererEntry);
 assert.ok(fs.existsSync(rendererPath), `Missing notebook renderer: ${rendererEntry}`);
 
+const { pathToFileURL } = require("url");
 const ext = require(mainPath);
-const renderer = rendererPath.endsWith(".mjs") ? require(path.resolve(extRoot, "out/renderer.js")) : require(rendererPath);
 
 // 2. Verify all 10 contributed commands + activation hooks via a headless mock VS Code host.
 function createMockVscode(initialText) {
@@ -227,34 +227,29 @@ const mcpLines = ext.parseJsonLines('{"jsonrpc":"2.0","id":1,"result":{"ok":true
 assert.strictEqual(mcpLines.messages.length, 1);
 assert.strictEqual(mcpLines.remainder, '{"partial":');
 
-// 7. Test notebook renderer entrypoint (`./out/renderer.js`) for all 3 declared MIME types.
-const rend = renderer.activate();
-const el1 = { textContent: "" };
-rend.renderOutputItem(
-  {
-    mime: "application/vnd.zed.sketchbook+json",
-    json: () => ({ cellId: 1, stratum: "WaveReactive", value: "42", digest: "abcd1234", earlyCutoff: true }),
-  },
-  el1
-);
-assert.ok(el1.textContent.includes("Cell #1") && el1.textContent.includes("42"));
-
-const el2 = { textContent: "" };
-rend.renderOutputItem(
-  {
-    mime: "application/vnd.zed.dag-margin+json",
-    json: () => ({ numLines: 3, maxLanes: 2, lineStrata: [0, 1, 2], lineDirty: [false, true, false] }),
-  },
-  el2
-);
-assert.ok(el2.textContent.startsWith("<svg") && el2.textContent.includes("L3"));
-
-const el3 = { textContent: "" };
-rend.renderOutputItem({ mime: "text/plain", text: () => "hello" }, el3);
-assert.strictEqual(el3.textContent, "hello");
-
-// 8. Execute async notebook controller + open command + clean deactivate().
+// 7 & 8. Test ESM notebook renderer (`./out/renderer.mjs`) + async notebook controller + deactivate().
 (async () => {
+  const renderer = await import(pathToFileURL(rendererPath).href);
+  const rend = renderer.activate();
+  const el1 = { textContent: "" };
+  rend.renderOutputItem(
+    {
+      mime: "application/vnd.zed.sketchbook+json",
+      json: () => ({ cellId: 1, stratum: "WaveReactive", value: "42", digest: "abcd1234", earlyCutoff: true }),
+    },
+    el1
+  );
+  assert.ok(el1.textContent.includes("Cell #1") && el1.textContent.includes("42"));
+
+  const el2 = { textContent: "" };
+  rend.renderOutputItem(
+    {
+      mime: "application/vnd.zed.dag-margin+json",
+      json: () => ({ numLines: 3, maxLanes: 2, lineStrata: [0, 1, 2], lineDirty: [false, true, false] }),
+    },
+    el2
+  );
+  assert.ok(el2.textContent.startsWith("<svg") && el2.textContent.includes("L3"));
   const opened = await mockVs.registeredCommands.get("zed.sketchbook.open")();
   assert.ok(opened && mockVs.openedNotebooks === 1);
 

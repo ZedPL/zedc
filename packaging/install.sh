@@ -16,6 +16,30 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
+normalize_path_lexical() {
+  # Collapse repeated slashes, remove /./ segments, and strip trailing /. and /
+  _p="$(printf '%s' "$1" | tr -s '/' | sed -e ':a' -e 's|/\./|/|g' -e 't a' -e 's|/\.$||')"
+  while [ "${_p#./}" != "$_p" ] && [ "$_p" != "." ]; do
+    _p="${_p#./}"
+  done
+  while [ "$_p" != "/" ] && [ "${_p%/}" != "$_p" ]; do
+    _p="${_p%/}"
+  done
+  [ -n "$_p" ] || _p="/"
+  printf '%s' "$_p"
+}
+
+assert_no_forbidden_bin_lib() {
+  _label="$1"
+  _raw_path="$2"
+  _norm_path="$(normalize_path_lexical "$_raw_path")"
+  case "$_norm_path" in
+    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*|bin/lib64|bin/lib64/*|*/bin/lib64|*/bin/lib64/*)
+      die "refusing forbidden bin/lib ${_label}: ${_raw_path}"
+      ;;
+  esac
+}
+
 fetch_file() {
   url="$1"
   out="$2"
@@ -152,13 +176,9 @@ main() {
     die "expected backend dynlibs missing from archive: lib/zed/backends/libzed_*"
   fi
 
-  # Strip ALL trailing slashes (POSIX while loop) so ~/.local/bin/ and ~/.local/bin///
-  # normalize to ~/.local/bin and PREFIX_DIR resolves cleanly to ~/.local (NEVER bin/lib).
-  NORM_INSTALL_DIR="$INSTALL_DIR"
-  while [ "$NORM_INSTALL_DIR" != "/" ] && [ "${NORM_INSTALL_DIR%/}" != "$NORM_INSTALL_DIR" ]; do
-    NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"
-  done
-  [ -n "$NORM_INSTALL_DIR" ] || NORM_INSTALL_DIR="/"
+  # Normalize INSTALL_DIR (repeated slashes, /./ segments, trailing slashes) so ~/.local/bin/
+  # and ~/.local/bin/. resolve cleanly to ~/.local/bin and PREFIX_DIR to ~/.local (NEVER bin/lib).
+  NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"
 
   case "$(basename "$NORM_INSTALL_DIR")" in
     bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;
@@ -177,42 +197,9 @@ main() {
       ;;
   esac
 
-  BACKENDS_DIR="${ZED_LIB_DIR:-$DEFAULT_BACKENDS_DIR}"
-  while [ "$BACKENDS_DIR" != "/" ] && [ "${BACKENDS_DIR%/}" != "$BACKENDS_DIR" ]; do
-    BACKENDS_DIR="${BACKENDS_DIR%/}"
-  done
-  [ -n "$BACKENDS_DIR" ] || BACKENDS_DIR="/"
-  case "$BACKENDS_DIR" in
-    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*|bin/lib64|bin/lib64/*|*/bin/lib64|*/bin/lib64/*)
-      die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
-      ;;
-  esac
-
-  NORM_RT_LIB_CHECK="$(printf '%s' "$RT_LIB_DIR" | tr -s '/')"
-  case "$NORM_RT_LIB_CHECK" in
-    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
-      die "refusing forbidden bin/lib runtime library directory: ${RT_LIB_DIR}"
-      ;;
-  esac
-  NORM_BACKENDS_CHECK="$(printf '%s' "$BACKENDS_DIR" | tr -s '/')"
-  case "$NORM_BACKENDS_CHECK" in
-    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
-      die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
-      ;;
-  esac
-
-  NORM_RT_LIB_CHECK="$(printf '%s' "$RT_LIB_DIR" | tr -s '/')"
-  case "$NORM_RT_LIB_CHECK" in
-    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
-      die "refusing forbidden bin/lib runtime library directory: ${RT_LIB_DIR}"
-      ;;
-  esac
-  NORM_BACKENDS_CHECK="$(printf '%s' "$BACKENDS_DIR" | tr -s '/')"
-  case "$NORM_BACKENDS_CHECK" in
-    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*)
-      die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
-      ;;
-  esac
+  BACKENDS_DIR="$(normalize_path_lexical "${ZED_LIB_DIR:-$DEFAULT_BACKENDS_DIR}")"
+  assert_no_forbidden_bin_lib "runtime library directory" "$RT_LIB_DIR"
+  assert_no_forbidden_bin_lib "backend directory" "$BACKENDS_DIR"
 
   mkdir -p "$NORM_INSTALL_DIR"
   STAGE_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-stage.XXXXXX")"

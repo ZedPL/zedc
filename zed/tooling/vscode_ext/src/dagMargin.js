@@ -61,53 +61,183 @@ function formatWatchProbeInlay(expr, result) {
 }
 
 /**
- * Promotes a pure watch probe (`//> fn_name(args)` or `//> expr`) and its
- * observed value into a structured inline `test { input -> expected }` row.
+ * Promotes a pure watch probe (`//> fn_name(args)`) and its observed value
+ * into a structured inline `test { input -> expected, }` block on `fn_name`.
+ * Preserves document EOLs and rejects non-call probes or undeclared functions.
  * @param {string} source
  * @param {number} probeLine
  * @param {string} observedValue
- * @returns {{ ok: boolean, targetFn: string | null, rowText: string, updatedSource: string }}
+ * @param {{ eol?: string }} [options]
+ * @returns {{ ok: boolean, targetFn: string | null, rowText: string, updatedSource: string, message?: string }}
  */
-function promoteWatchProbeToTest(source, probeLine, observedValue) {
+function promoteWatchProbeToTest(source, probeLine, observedValue, options) {
+  const eol =
+    options && typeof options.eol === "string" && options.eol.length > 0
+      ? options.eol
+      : source.includes("\r\n")
+        ? "\r\n"
+        : "\n";
   const lines = source.split(/\r?\n/);
   if (probeLine < 0 || probeLine >= lines.length) {
-    return { ok: false, targetFn: null, rowText: "", updatedSource: source };
+    return { ok: false, targetFn: null, rowText: "", updatedSource: source, message: "Invalid watch probe line." };
   }
   if (observedValue === null || observedValue === undefined || String(observedValue).trim() === "") {
-    return { ok: false, targetFn: null, rowText: "", updatedSource: source };
+    return { ok: false, targetFn: null, rowText: "", updatedSource: source, message: "Watch probe has no observed value." };
   }
   const expr = extractWatchProbeExpr(lines[probeLine]);
   if (expr === null) {
-    return { ok: false, targetFn: null, rowText: "", updatedSource: source };
+    return { ok: false, targetFn: null, rowText: "", updatedSource: source, message: "Line is not a watch probe." };
   }
   const callMatch = /^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$/.exec(expr);
-  const targetFn = callMatch ? callMatch[1] : null;
-  const inputText = callMatch ? callMatch[2].trim() : expr;
+  if (!callMatch) {
+    return {
+      ok: false,
+      targetFn: null,
+      rowText: "",
+      updatedSource: source,
+      message: "Watch probe is not a function call; cannot promote to an inline function test block.",
+    };
+  }
+  const targetFn = callMatch[1];
+  const inputText = callMatch[2].trim();
   const rowText = `${inputText} -> ${String(observedValue).trim()}`;
 
-  // Attach into an existing `test { ... }` block on `targetFn` if present, else replace probe line.
   const outLines = lines.slice();
-  if (targetFn) {
-    const fnRe = new RegExp(`^\\s*${targetFn}\\s*\\(`);
-    for (let i = 0; i < outLines.length; i += 1) {
-      if (!fnRe.test(outLines[i])) {
-        continue;
+  const fnRe = new RegExp(`^\\s*(?:local\\s+)?${targetFn}\\s*\\(`);
+  let declIdx = -1;
+  for (let i = 0; i < outLines.length; i += 1) {
+    if (fnRe.test(outLines[i])) {
+      declIdx = i;
+      break;
+    }
+  }
+  if (declIdx === -1) {
+    return {
+      ok: false,
+      targetFn,
+      rowText: "",
+      updatedSource: source,
+      message: `Function '${targetFn}' is not declared in this file; cannot promote watch probe.`,
+    };
+  }
+
+  // 1. Check for an existing `test { ... }` block (single-line or multi-line) on `targetFn`.
+  const scanLimit = Math.min(outLines.length, declIdx + 16);
+  for (let j = declIdx; j < scanLimit; j += 1) {
+    const testMatch = /\btest\s*\{/.exec(outLines[j]);
+    if (!testMatch) {
+      continue;
+    }
+    const openCol = testMatch.index + testMatch[0].length - 1;
+    let depth = 1;
+    // Search remainder of line j for matching closing brace (single-line test block).
+    for (let c = openCol + 1; c < outLines[j].length; c += 1) {
+      const ch = outLines[j][c];
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const inner = outLines[j].slice(openCol + 1, c).trim();
+          const sep = inner.length === 0 ? " " : inner.endsWith(",") ? " " : ", ";
+          const newInner = inner.length === 0 ? ` ${rowText}, ` : ` ${inner}${sep}${rowText}, `;
+          outLines[j] = outLines[j].slice(0, openCol + 1) + newInner + outLines[j].slice(c);
+          outLines.splice(probeLine, 1);
+          return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
+        }
       }
-      for (let j = i; j < Math.min(outLines.length, i + 8); j += 1) {
-        if (/\btest\s*\{/.test(outLines[j])) {
-          for (let k = j; k < Math.min(outLines.length, j + 32); k += 1) {
-            if (/^\s*\}/.test(outLines[k])) {
-              outLines.splice(k, 0, `    ${rowText},`);
-              outLines.splice(probeLine >= k ? probeLine + 1 : probeLine, 1);
-              return { ok: true, targetFn, rowText, updatedSource: outLines.join("\n") };
-            }
+    }
+    // Multi-line test block: scan forward until matching closing brace.
+    for (let k = j + 1; k < Math.min(outLines.length, j + 64); k += 1) {
+      for (let c = 0; c < outLines[k].length; c += 1) {
+        const ch = outLines[k][c];
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            outLines.splice(k, 0, `    ${rowText},`);
+            outLines.splice(probeLine >= k ? probeLine + 1 : probeLine, 1);
+            return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
           }
         }
       }
     }
   }
-  outLines[probeLine] = `test {\n    ${rowText},\n}`;
-  return { ok: true, targetFn, rowText, updatedSource: outLines.join("\n") };
+
+  // 2. No existing test block: locate the end of `targetFn`'s body (`;` for `= expr;` or
+  //    matching `}` for `{ ... }`) and attach ` test { row, }` right after the body (valid Zed syntax).
+  let parenDepth = 0;
+  let sawOpenParen = false;
+  let paramsClosed = false;
+  let bodyKind = null; // "expr" | "block"
+  let braceDepth = 0;
+  const bodyLimit = Math.min(outLines.length, declIdx + 128);
+  for (let j = declIdx; j < bodyLimit; j += 1) {
+    const line = outLines[j];
+    const commentIdx = line.indexOf("//");
+    const codeEnd = commentIdx >= 0 ? commentIdx : line.length;
+    for (let c = 0; c < codeEnd; c += 1) {
+      const ch = line[c];
+      if (!paramsClosed) {
+        if (ch === "(") {
+          parenDepth += 1;
+          sawOpenParen = true;
+        } else if (ch === ")") {
+          parenDepth -= 1;
+          if (sawOpenParen && parenDepth === 0) {
+            paramsClosed = true;
+          }
+        }
+        continue;
+      }
+      if (bodyKind === null) {
+        const prev = c > 0 ? line[c - 1] : "";
+        const next = c + 1 < codeEnd ? line[c + 1] : "";
+        const isAssignEq =
+          ch === "=" && prev !== "=" && prev !== "!" && prev !== "<" && prev !== ">" && next !== "=" && next !== ">";
+        if (isAssignEq) {
+          bodyKind = "expr";
+        } else if (ch === "{") {
+          bodyKind = "block";
+          braceDepth = 1;
+        }
+        continue;
+      }
+      if (bodyKind === "expr") {
+        if (ch === "{") {
+          braceDepth += 1;
+        } else if (ch === "}" && braceDepth > 0) {
+          braceDepth -= 1;
+        } else if (ch === ";" && braceDepth === 0) {
+          const before = line.slice(0, c).replace(/\s+$/, "");
+          const after = line.slice(c + 1);
+          outLines[j] = `${before} test { ${rowText}, }${after}`;
+          outLines.splice(probeLine, 1);
+          return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
+        }
+      } else if (bodyKind === "block") {
+        if (ch === "{") {
+          braceDepth += 1;
+        } else if (ch === "}") {
+          braceDepth -= 1;
+          if (braceDepth === 0) {
+            const before = line.slice(0, c + 1);
+            const after = line.slice(c + 1);
+            outLines[j] = `${before} test { ${rowText}, }${after}`;
+            outLines.splice(probeLine, 1);
+            return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    targetFn,
+    rowText: "",
+    updatedSource: source,
+    message: `Could not locate body of function '${targetFn}' to attach inline test block.`,
+  };
 }
 
 /**

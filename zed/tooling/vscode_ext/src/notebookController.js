@@ -72,7 +72,16 @@ function topoSortCells(cells) {
  */
 class ZnbSerializer {
   deserializeNotebook(content) {
-    const raw = Buffer.isBuffer(content) ? content.toString("utf8") : String(content || "");
+    let raw = "";
+    if (typeof content === "string") {
+      raw = content;
+    } else if (content instanceof Uint8Array || ArrayBuffer.isView(content)) {
+      raw = new TextDecoder("utf-8").decode(content);
+    } else if (content instanceof ArrayBuffer) {
+      raw = new TextDecoder("utf-8").decode(new Uint8Array(content));
+    } else if (content) {
+      raw = String(content);
+    }
     if (raw.trim().length === 0) {
       return { cells: [] };
     }
@@ -248,15 +257,65 @@ class SketchbookNotebookController {
    * @returns {Promise<{ ok: boolean, err: string | null, results: Array<object> }>}
    */
   async executeCells(cells, notebook) {
-    const cellList = Array.isArray(cells) ? cells : [];
+    const resolveCellId = (cell, fallbackIdx) => {
+      if (cell && cell.metadata && Number.isInteger(cell.metadata.cellId)) {
+        return cell.metadata.cellId;
+      }
+      if (cell && Number.isInteger(cell.index)) {
+        return cell.index;
+      }
+      return fallbackIdx;
+    };
+
+    const initialList = Array.isArray(cells) ? cells : [];
+    const notebookCells =
+      notebook && typeof notebook.getCells === "function"
+        ? notebook.getCells()
+        : notebook && Array.isArray(notebook.cells)
+          ? notebook.cells
+          : [];
+    const notebookById = new Map();
+    for (let i = 0; i < notebookCells.length; i += 1) {
+      const nc = notebookCells[i];
+      notebookById.set(resolveCellId(nc, i), nc);
+    }
+
+    // Expand run list with missing upstream dependencies from the notebook when available,
+    // and track any dependencies that cannot be resolved so they are never silently dropped.
+    const cellList = initialList.slice();
     const idToLocal = new Map();
     for (let idx = 0; idx < cellList.length; idx += 1) {
-      const cell = cellList[idx];
-      const cid = cell && cell.metadata && Number.isInteger(cell.metadata.cellId)
-        ? cell.metadata.cellId
-        : idx;
-      idToLocal.set(cid, idx);
+      idToLocal.set(resolveCellId(cellList[idx], idx), idx);
     }
+    const missingDepSet = new Set();
+    for (let cursor = 0; cursor < cellList.length; cursor += 1) {
+      const cell = cellList[cursor];
+      const rawDeps = cell && cell.metadata && Array.isArray(cell.metadata.deps)
+        ? cell.metadata.deps
+        : [];
+      for (const d of rawDeps) {
+        if (idToLocal.has(d)) {
+          continue;
+        }
+        if (notebookById.has(d)) {
+          const depCell = notebookById.get(d);
+          const newLocal = cellList.length;
+          cellList.push(depCell);
+          idToLocal.set(d, newLocal);
+        } else {
+          missingDepSet.add(d);
+        }
+      }
+    }
+    const missingDeps = Array.from(missingDepSet);
+    const warning =
+      missingDeps.length > 0
+        ? `Missing upstream notebook dependencies outside run list: ${missingDeps.join(", ")}`
+        : null;
+    if (warning && this.vscode && this.vscode.window && typeof this.vscode.window.showWarningMessage === "function") {
+      this.vscode.window.showWarningMessage(warning);
+    }
+
     const graphCells = cellList.map((cell, idx) => {
       const rawDeps = cell && cell.metadata && Array.isArray(cell.metadata.deps)
         ? cell.metadata.deps
@@ -271,7 +330,7 @@ class SketchbookNotebookController {
     });
     const topo = topoSortCells(graphCells);
     if (!topo.ok) {
-      return { ok: false, err: topo.err, results: [] };
+      return { ok: false, err: topo.err, results: [], missingDeps, warning };
     }
 
     const results = [];
@@ -285,7 +344,8 @@ class SketchbookNotebookController {
       }
       const code = cell.document ? cell.document.getText() : String(cell.value || "");
       const meta = cell.metadata || {};
-      const cellKey = `${notebook && notebook.uri ? notebook.uri.toString() : "mem"}#${idx}`;
+      const resolvedId = resolveCellId(cell, idx);
+      const cellKey = `${notebook && notebook.uri ? notebook.uri.toString() : "mem"}#${resolvedId}`;
 
       try {
         const reply = await this._evaluateCode(code);
@@ -301,7 +361,7 @@ class SketchbookNotebookController {
 
         const payload = {
           kind: "sketchbook-cell",
-          cellId: Number.isInteger(meta.cellId) ? meta.cellId : idx,
+          cellId: resolvedId,
           stratum: meta.stratum || "WaveReactive",
           value: valueStr,
           digest,
@@ -327,10 +387,10 @@ class SketchbookNotebookController {
           ]);
           exec.end(false, Date.now());
         }
-        results.push({ cellId: idx, status: "error", error: msg, earlyCutoff: false });
+        results.push({ cellId: resolvedId, status: "error", error: msg, earlyCutoff: false });
       }
     }
-    return { ok: true, err: null, results };
+    return { ok: true, err: null, results, missingDeps, warning };
   }
 
   dispose() {

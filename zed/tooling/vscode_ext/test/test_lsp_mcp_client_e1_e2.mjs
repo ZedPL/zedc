@@ -306,7 +306,9 @@ async function testUnresponsiveShutdownAndBoundedStderr() {
       maxStderrBytes: 128,
     });
     lsp.start();
-    await waitMs(80);
+    for (let w = 0; w < 40 && !lsp.getStderrDiagnostics().includes("TAIL_KEEP_42"); w += 1) {
+      await waitMs(25);
+    }
 
     // Concurrent teardown calls must deduplicate cleanly and finish within bounded deadline.
     const t0 = Date.now();
