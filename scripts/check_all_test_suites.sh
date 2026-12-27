@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fail-closed full test-suite discovery, manifest accounting, corpus smoke check,
-# native compile+link+run harness, exit-code audit, and stage1_driver reachability gate
-# (closes CLAUDE_AUDIT.md B2, B6, B11, B12, B13, Z3 and CODEX_AUDIT.md Q1, Q2).
+# native compile+link+run harness, exit-code contract verification, and stage1_driver
+# reachability gate (closes CLAUDE_AUDIT.md B2, B6, B11, B12, B13, T14, T15, T16, Z3
+# and CODEX_AUDIT.md Q1, Q2).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +26,8 @@ MODE_CHECK_REACHABILITY=0
 MODE_STRICT_REACHABILITY=0
 MODE_CHECK_EXIT_CODES=0
 MODE_SELF_TEST=0
+EXIT_CONVENTION=""
+EXPLICIT_FAIL_ON_ZERO_TESTS=0
 SUITE_FILTER="all"
 EXPECTED_FAIL_MANIFEST=""
 SKIP_MANIFEST=""
@@ -86,10 +89,23 @@ Options:
                                    --check-only)
   --manifest-json <path>           Write structured JSON manifest (implies --manifest)
   --check-only                     Run <compiler> check over discovered suites + corpus
-  --run-tests                      Compile, link (rt_shim.o + main_shim.o), and RUN every
-                                   discovered test with main() -> int, requiring exit 0
-                                   (reject fixtures verify expected diagnostics; non-main
-                                   files are checked and explicitly reported)
+  --run-tests                      Compile, link (rt_shim.o + contract harness), and RUN
+                                   every discovered test with main() -> int OR public 0-arg
+                                   test_*() -> bool functions, enforcing unambiguous exact
+                                   int64_t PASS/FAIL contracts (T14/T15; fail-closed on 0
+                                   executed tests [Q2] or ambiguous return values; reject
+                                   fixtures verify boundary-matched expected diagnostics)
+  --exit-convention <mode>         PASS/FAIL contract mode for --run-tests / --run-rtg:
+                                   auto (default for --run-tests: exact 0 for 0=PASS tests,
+                                     exact N for pass-count/expect-exit tests, direct native
+                                     calls for public 0-arg test_*() -> bool functions,
+                                     fail-closed on ambiguous mains),
+                                   zero (default for --run-rtg: require zed_main()==0),
+                                   strict (require 0=PASS on all mains; reject nonzero-pass
+                                     or ambiguous conventions fail-closed)
+  --fail-on-zero-tests             Explicitly enforce fail-closed non-zero test execution
+                                   (always active for --run-tests/--run-rtg; also enforces
+                                   non-zero test declarations for --check-only/--manifest)
   --run-rtg                        Compile (emit-obj), link with current tree's rt_shim.c +
                                    main_shim.c, and RUN RTG & stdlib regression suites in
                                    parallel with per-test timeout and strict exit-code 0
@@ -642,7 +658,9 @@ run_suite_driver() {
     "$RUNNER_CMD" \
     "$BIN_EXT" \
     "$SHARD_INDEX" \
-    "$SHARD_TOTAL" <<'PY'
+    "$SHARD_TOTAL" \
+    "$EXIT_CONVENTION" \
+    "$EXPLICIT_FAIL_ON_ZERO_TESTS" <<'PY'
 import collections
 import concurrent.futures
 import json
@@ -677,7 +695,9 @@ import sys
     bin_ext,
     shard_index_str,
     shard_total_str,
-) = sys.argv[1:23]
+    exit_convention_arg,
+    explicit_fail_on_zero_str,
+) = sys.argv[1:25]
 
 jobs = max(1, int(jobs_str))
 timeout_secs = max(1, int(timeout_str))
@@ -689,8 +709,11 @@ is_sharded = shard_total > 0
 shard_label = f"{shard_index}/{shard_total}" if is_sharded else ""
 emit_manifest = emit_manifest_str == "1" or bool(manifest_json_out)
 is_native_run_action = action in ("run_tests", "run_rtg")
+effective_exit_conv = exit_convention_arg or ("zero" if action == "run_rtg" else "auto")
+explicit_fail_on_zero = explicit_fail_on_zero_str == "1"
 runner_parts = shlex.split(runner_cmd_str) if runner_cmd_str.strip() else []
 timeout_bin = shutil.which("timeout") or shutil.which("gtimeout")
+nm_bin = shutil.which("nm") or shutil.which("llvm-nm")
 
 def detect_host_target():
     sys_name = platform.system()
@@ -813,12 +836,356 @@ if not entries:
 # exact, order-independent, disjoint partition across all N shards.
 entries.sort(key=lambda item: norm_rel(item[1]))
 
-marker_re = re.compile(r'^\s*//[! ]?\s*expect-(?:check-error|reject)\s*:\s*(.*)$')
+marker_re = re.compile(r'^\s*//[/! ]?\s*expect-(?:check-error|reject)\s*:\s*(.*)$')
+expect_exit_re = re.compile(r'^\s*//[/! ]?\s*expect-exit\s*:\s*(-?\d+)\s*$')
 main_int_re = re.compile(r'(?m)^main\s*\([^)]*\)\s*->\s*int\b')
 main_any_re = re.compile(r'(?m)^main\s*\([^)]*\)')
 test_fn_re = re.compile(r'(?m)^test_[A-Za-z0-9_]*\s*\(\s*\)')
+pub_test_bool_re = re.compile(r'(?m)^(test_[A-Za-z0-9_]*)\s*\(\s*\)\s*->\s*bool\b')
 test_blk_re = re.compile(r'(?m)^test\s+(?:"[^"]*"\s*)?\{')
 bench_fn_re = re.compile(r'(?m)^bench_[A-Za-z0-9_]*\s*\(')
+fn_int_hdr_re = re.compile(r'(?m)^(?:local\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^)]*\)\s*->\s*int(?:\[[^\]]*\])?\s*(?=[={])')
+const_int_re = re.compile(r'(?m)^(?:local\s+)?(?:const\s+)?([A-Z_][A-Z0-9_]*)\s*(?::\s*int(?:\[[^\]]*\])?\s*)?=\s*(-?\d+)\s*;')
+kmap_entry_re = re.compile(r'#([A-Za-z0-9_]+)\s*->\s*(-?\d+)')
+diag_code_re = re.compile(r'^(?:E_[A-Z0-9_]+|#[A-Za-z0-9_]+)$')
+
+
+def parse_reject_marker(raw_text):
+    text = raw_text.strip()
+    if not text:
+        return ("", [])
+    repairs = re.findall(r'\bexpect-repair\s*:\s*([^\s,]+)', text)
+    primary = re.split(r'\s+expect-(?:repair|span|order)\s*:', text, maxsplit=1)[0].strip()
+    return (primary, repairs)
+
+
+def diag_pattern_matches(pat, out):
+    if not pat:
+        return True
+    if diag_code_re.match(pat):
+        return bool(re.search(rf'(?<![A-Za-z0-9_]){re.escape(pat)}(?![A-Za-z0-9_])', out))
+    return pat in out
+
+
+def strip_line_comments(s):
+    return re.sub(r'//[^\n]*', '', s)
+
+
+def extract_fn_body_and_tail(rest):
+    clean = strip_line_comments(rest).strip()
+    if clean.startswith('='):
+        depth = 0
+        in_str = False
+        esc = False
+        end = len(clean)
+        for i, ch in enumerate(clean):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in '([{':
+                depth += 1
+            elif ch in ')]}':
+                depth = max(0, depth - 1)
+            elif ch == ';' and depth == 0:
+                end = i
+                break
+        return clean[1:end].strip(), (clean[end + 1:].strip() if end < len(clean) else "")
+    if clean.startswith('{'):
+        depth = 0
+        in_str = False
+        esc = False
+        end = len(clean)
+        for i, ch in enumerate(clean):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        return clean[:end].strip(), clean[end:].strip()
+    return clean, ""
+
+
+def split_top_level_toks(s, sep):
+    out = []
+    depth = 0
+    in_str = False
+    esc = False
+    cur = []
+    for ch in s:
+        if in_str:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+        elif ch in '([{':
+            depth += 1
+            cur.append(ch)
+        elif ch in ')]}':
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == sep and depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                out.append(part)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def resolve_int_token(tok, consts, kmap):
+    tok = tok.strip()
+    if re.fullmatch(r'-?\d+', tok):
+        return int(tok)
+    if tok in consts:
+        return consts[tok]
+    km = re.search(r'#([A-Za-z0-9_]+)', tok)
+    if km and km.group(1) in kmap:
+        return kmap[km.group(1)]
+    return None
+
+
+def analyze_int_contract(body, tail, consts, kmap, fns, visiting):
+    mt = re.match(r'^test\s*\{\s*\(\s*\)\s*->\s*(-?\d+)\s*,?\s*\}', tail)
+    if mt:
+        v = int(mt.group(1))
+        return ("exit_zero", 0) if v == 0 else ("expect_exact", v)
+
+    inner = body[1:-1].strip() if body.startswith('{') and body.endswith('}') else body
+    stmts = split_top_level_toks(inner, ';')
+    last = stmts[-1] if stmts else ""
+
+    # Bare integer literal (e.g., `main() -> int = 0;` or negative-control `main() -> int = 7;`)
+    # ALWAYS uses exit_zero (0=PASS, nonzero=FAIL) so constant failure fixtures fail closed!
+    if re.fullmatch(r'-?\d+', inner):
+        return ("exit_zero", 0)
+
+    # 1. `count_true([ ... ])` -> expects all N predicates to hold
+    mc = re.search(r'\bcount_true\s*\(\s*\[([^\]]+)\]\s*,?\s*\)', last, re.S)
+    if mc:
+        n = len(split_top_level_toks(mc.group(1), ','))
+        if n > 0:
+            return ("expect_exact", n)
+
+    # 2. `[ ... ].where(...).len` (direct or via local array binding) -> expects all N predicates
+    mw = re.search(r'\[([^\]]+)\]\s*\.\s*where\s*\([^)]*\)\s*\.\s*len', last, re.S)
+    if mw:
+        n = len(split_top_level_toks(mw.group(1), ','))
+        if n > 0:
+            return ("expect_exact", n)
+    mw_var = re.search(r'\b([a-zA-Z_]\w*)\s*\.\s*where\s*\([^)]*\)\s*\.\s*len', last)
+    if mw_var:
+        vname = mw_var.group(1)
+        for st in stmts[:-1]:
+            ma = re.match(rf'^{re.escape(vname)}\s*=\s*\[([^\]]+)\]$', st, re.S)
+            if ma:
+                n = len(split_top_level_toks(ma.group(1), ','))
+                if n > 0:
+                    return ("expect_exact", n)
+
+    # 3. `if total == TARGET then total else 0`
+    mtot = re.search(
+        r'^if\s+[a-zA-Z_]\w*\s*==\s*([A-Z_][A-Z0-9_]*|[A-Z_]+\[#[A-Za-z0-9_]+\]|\d+)\s*'
+        r'(?:then|\{)\s*[a-zA-Z_]\w*\s*\}?\s*else\s*\{?\s*0\s*\}?$',
+        last,
+    )
+    if mtot:
+        v = resolve_int_token(mtot.group(1), consts, kmap)
+        if v is not None and v > 0:
+            return ("expect_exact", v)
+
+    # 4. Standard POSIX zero-on-pass idioms
+    if (
+        re.search(r'\bif\s+[^\n;{}]*!=\s*0\s*\{\s*(?:return\b|[a-zA-Z_]\w*\s*\}\s*else\b)', inner)
+        or re.search(r'\bif\s+![^\n;{}]*\{\s*return\s+[1-9]\d*\s*;?\s*\}', inner)
+        or (re.search(r'\belse\s+if\b', last) and re.search(r'\belse\s*(?:\{\s*0\s*\}|0)\s*$', last))
+        or re.search(r'\bif\s+[^\n;{}]*!=\s*0\s*(?:then|\{)\s*[1-9]\d*\s*\}?\s*else\b', inner)
+        or re.search(r'\bif\s+![^\n;{}]*(?:then|\{)\s*[1-9]\d*\s*\}?\s*else\b', inner)
+        or re.search(r'\bthen\s+0\s+else\s+[1-9]\d*\b', body)
+        or re.search(r'\{\s*0\s*\}\s*else\s*\{\s*[1-9]\d*\s*\}', body)
+        or (
+            re.search(r'initial\s+\.?(?:bad|fail|fails|err|errs|rc|code|status|e)\s*(?::\s*int)?\s*=\s*0\b', body)
+            and (
+                re.search(r'while\s+[^;]*(?:==\s*0|!\s*failed)', body)
+                or re.search(r'\.(?:bad|fail|fails|err|errs|rc|code|status|e)\b', last)
+            )
+        )
+        or re.match(
+            r'^if\s+(?!\s*!)[^;{}]+?(?:then|\{)\s*0\s*\}?\s*else\s*\{?\s*'
+            r'(?:[1-9]\d*|[a-zA-Z_]\w*(?:\s*\+\s*[1-9]\d*)?)\s*\}?$',
+            last,
+            re.S,
+        )
+    ):
+        return ("exit_zero", 0)
+
+    # 5. Weighted pass/fail sum across local bindings (`c1 = if ... then W1 else 0; ...; c1 + c2`)
+    wmap = {}
+    for st in stmts[:-1]:
+        m_asg = re.match(
+            r'^([a-zA-Z_]\w*)\s*=\s*if\s+(?!\s*!)[^;{}]+?(?:'
+            r'then\s+([A-Za-z0-9_#\[\]]+)\s+else\s+([A-Za-z0-9_#\[\]]+)|'
+            r'\{\s*([A-Za-z0-9_#\[\]]+)\s*\}\s*else\s*\{\s*([A-Za-z0-9_#\[\]]+)\s*\})$',
+            st,
+            re.S,
+        )
+        if m_asg:
+            vn = m_asg.group(1)
+            tv = resolve_int_token(m_asg.group(2) or m_asg.group(4), consts, kmap)
+            fv = resolve_int_token(m_asg.group(3) or m_asg.group(5), consts, kmap)
+            if tv is not None and fv is not None:
+                if tv > 0 and fv == 0:
+                    wmap[vn] = ("pass", tv)
+                elif tv == 0 and fv > 0:
+                    wmap[vn] = ("fail", fv)
+    if wmap:
+        parts = [p.strip() for p in split_top_level_toks(last, '+')]
+        if parts and all(p in wmap for p in parts):
+            kinds = {wmap[p][0] for p in parts}
+            if kinds == {"pass"}:
+                return ("expect_exact", sum(wmap[p][1] for p in parts))
+            if kinds == {"fail"}:
+                return ("exit_zero", 0)
+        if re.search(r'\bbitOr\s*\(', last):
+            refs = re.findall(r'\b([a-zA-Z_]\w*)\b', last)
+            fail_refs = [r for r in refs if r in wmap and wmap[r][0] == "fail"]
+            if fail_refs and all(wmap[r][0] == "fail" for r in refs if r in wmap):
+                return ("exit_zero", 0)
+
+    # 6. Inline sum of `(if cond then W else 0) + ...`
+    plus_terms = split_top_level_toks(last, '+')
+    if len(plus_terms) >= 2:
+        t_vals = []
+        ok_terms = True
+        for t in plus_terms:
+            ts = t.strip()
+            if ts.startswith('(') and ts.endswith(')'):
+                ts = ts[1:-1].strip()
+            mi = re.fullmatch(
+                r'if\s+(?!\s*!)[^;{}]+?(?:'
+                r'then\s+([A-Za-z0-9_#\[\]]+)\s+else\s+([A-Za-z0-9_#\[\]]+)|'
+                r'\{\s*([A-Za-z0-9_#\[\]]+)\s*\}\s*else\s*\{\s*([A-Za-z0-9_#\[\]]+)\s*\})',
+                ts,
+                re.S,
+            )
+            if not mi:
+                ok_terms = False
+                break
+            tv = resolve_int_token(mi.group(1) or mi.group(3), consts, kmap)
+            fv = resolve_int_token(mi.group(2) or mi.group(4), consts, kmap)
+            if tv is None or fv is None:
+                ok_terms = False
+                break
+            t_vals.append((tv, fv))
+        if ok_terms and t_vals:
+            if all(tv > 0 and fv == 0 for tv, fv in t_vals):
+                return ("expect_exact", sum(tv for tv, _ in t_vals))
+            if all(tv == 0 and fv > 0 for tv, fv in t_vals):
+                return ("exit_zero", 0)
+
+    # 7. Single non-chained `if <cond> { PASS } else { FAIL }`
+    ms = re.fullmatch(
+        r'if\s+([^;{}]+?)(?:'
+        r'then\s+([A-Za-z0-9_#\[\]-]+)\s+else\s+([A-Za-z0-9_#\[\]-]+)|'
+        r'\{\s*([A-Za-z0-9_#\[\]-]+)\s*\}\s*else\s*\{\s*([A-Za-z0-9_#\[\]-]+)\s*\})',
+        last,
+        re.S,
+    )
+    if ms and "else" not in ms.group(1) and "!=" not in ms.group(1) and not ms.group(1).lstrip().startswith("!"):
+        tv = resolve_int_token(ms.group(2) or ms.group(4), consts, kmap)
+        fv = resolve_int_token(ms.group(3) or ms.group(5), consts, kmap)
+        if tv is not None and fv is not None:
+            if tv == 0 and fv != 0:
+                return ("exit_zero", 0)
+            if tv != 0 and fv == 0:
+                return ("expect_exact", tv)
+            if tv > 0 and fv < 0:
+                return ("expect_exact", tv)
+
+    # 8. Follow same-file `-> int` helper calls
+    mc_single = re.fullmatch(r'([a-zA-Z_]\w*)\s*\([^)]*\)', last)
+    if mc_single and mc_single.group(1) in fns and mc_single.group(1) not in visiting:
+        cname = mc_single.group(1)
+        visiting.add(cname)
+        res = analyze_int_contract(fns[cname][0], fns[cname][1], consts, kmap, fns, visiting)
+        visiting.remove(cname)
+        return res
+
+    callees = re.findall(r'\b([a-zA-Z_]\w*)\s*\(', body)
+    helper_callees = [c for c in callees if c in fns and c != "main" and c not in visiting]
+    if helper_callees:
+        sub_contracts = []
+        for c in set(helper_callees):
+            visiting.add(c)
+            sub_contracts.append(analyze_int_contract(fns[c][0], fns[c][1], consts, kmap, fns, visiting))
+            visiting.remove(c)
+        if sub_contracts and all(k == "exit_zero" for k, _ in sub_contracts):
+            return ("exit_zero", 0)
+
+    return ("ambiguous", None)
+
+
+def classify_main_contract(src):
+    for i, line in enumerate(src.splitlines()[:20]):
+        if i == 0 and line.startswith("\ufeff"):
+            line = line[1:]
+        m = expect_exit_re.match(line)
+        if m:
+            v = int(m.group(1))
+            return ("exit_zero", 0) if v == 0 else ("expect_exact", v)
+    consts = {k: int(v) for k, v in const_int_re.findall(src)}
+    kmap = {k: int(v) for k, v in kmap_entry_re.findall(src)}
+    fns = {}
+    for m in fn_int_hdr_re.finditer(src):
+        fns[m.group(1)] = extract_fn_body_and_tail(src[m.end():])
+    if "main" not in fns:
+        return ("none", None)
+    return analyze_int_contract(fns["main"][0], fns["main"][1], consts, kmap, fns, {"main"})
+
+
+def find_uncalled_pub_test_fns(src, pub_test_fns):
+    if not pub_test_fns:
+        return []
+    no_comments = strip_line_comments(src)
+    # Remove attached `test { ... }` blocks so self-referencing `test { test_foo() -> true }`
+    # does not hide a test_foo() that main() never calls (T17).
+    no_attached = re.sub(r'\btest\s*\{[^{}]*\}', '', no_comments)
+    uncalled = []
+    for name in pub_test_fns:
+        # Count identifier occurrences outside the function definition line itself
+        occ = len(re.findall(rf'\b{re.escape(name)}\b', no_attached))
+        if occ <= 1:
+            uncalled.append(name)
+    return uncalled
 
 
 def package_for(suite_name, path):
@@ -886,7 +1253,12 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "explicit_skip",
             "expected_pattern": "",
+            "extra_patterns": [],
             "test_decls": 0,
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": [],
+            "uncalled_test_fns": [],
             "owner": owner,
             "reason": reason,
         }
@@ -901,20 +1273,26 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "io_error",
             "expected_pattern": str(exc),
+            "extra_patterns": [],
             "test_decls": 0,
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": [],
+            "uncalled_test_fns": [],
             "owner": "io",
             "reason": str(exc),
         }
 
     has_main_int = bool(main_int_re.search(src))
     has_main_any = bool(main_any_re.search(src))
+    pub_test_fns = sorted(set(pub_test_bool_re.findall(src)))
     test_decl_count = len(test_fn_re.findall(src)) + len(test_blk_re.findall(src))
     if has_main_int:
         test_decl_count += 1
 
     # 1. Explicit expected-fail manifest or marker
     if rel in xfail_manifest:
-        pat = xfail_manifest[rel]
+        pat, extra_pats = parse_reject_marker(xfail_manifest[rel])
         return {
             "suite": suite_name,
             "package": pkg,
@@ -922,23 +1300,51 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "compile_fail",
             "expected_pattern": pat,
+            "extra_patterns": extra_pats,
             "test_decls": max(1, test_decl_count),
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": [],
+            "uncalled_test_fns": [],
             "owner": "diagnostics-suite",
             "reason": f"expected-diagnostic compile-fail fixture ({pat or 'any-error'})",
         }
 
     marker = read_head_marker(path)
     if marker is not None:
+        pat, extra_pats = parse_reject_marker(marker)
+        if not pat:
+            return {
+                "suite": suite_name,
+                "package": pkg,
+                "path": path,
+                "rel": rel,
+                "kind": "empty_reject_marker",
+                "expected_pattern": "__EMPTY_MARKER__",
+                "extra_patterns": [],
+                "test_decls": 0,
+                "main_contract": "none",
+                "expected_exit": None,
+                "pub_test_fns": [],
+                "uncalled_test_fns": [],
+                "owner": "diagnostics-suite",
+                "reason": "expect-reject/expect-check-error marker has empty diagnostic code",
+            }
         return {
             "suite": suite_name,
             "package": pkg,
             "path": path,
             "rel": rel,
             "kind": "compile_fail",
-            "expected_pattern": marker,
+            "expected_pattern": pat,
+            "extra_patterns": extra_pats,
             "test_decls": max(1, test_decl_count),
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": [],
+            "uncalled_test_fns": [],
             "owner": "diagnostics-suite",
-            "reason": f"expected-diagnostic compile-fail fixture ({marker or 'any-error'})",
+            "reason": f"expected-diagnostic compile-fail fixture ({pat})",
         }
 
     if "/reject/" in f"/{rel}":
@@ -951,7 +1357,12 @@ def classify_file(suite_name, path):
                 "rel": rel,
                 "kind": "reject_helper_module",
                 "expected_pattern": "",
+                "extra_patterns": [],
                 "test_decls": 0,
+                "main_contract": "none",
+                "expected_exit": None,
+                "pub_test_fns": [],
+                "uncalled_test_fns": [],
                 "owner": "diagnostics-suite",
                 "reason": f"helper unit imported by sibling reject fixture in {parent_rel}",
             }
@@ -962,7 +1373,12 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "missing_reject_marker",
             "expected_pattern": "__MISSING_MARKER__",
+            "extra_patterns": [],
             "test_decls": 0,
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": [],
+            "uncalled_test_fns": [],
             "owner": "diagnostics-suite",
             "reason": "file under reject/ lacks expect-reject/expect-check-error marker",
         }
@@ -983,7 +1399,12 @@ def classify_file(suite_name, path):
                 "rel": rel,
                 "kind": "corpus_helper_module",
                 "expected_pattern": "",
+                "extra_patterns": [],
                 "test_decls": 0,
+                "main_contract": "none",
+                "expected_exit": None,
+                "pub_test_fns": [],
+                "uncalled_test_fns": [],
                 "owner": "corpus-suite",
                 "reason": f"helper module imported by sibling {parent_rel}/main.zed",
             }
@@ -995,13 +1416,20 @@ def classify_file(suite_name, path):
                 "rel": rel,
                 "kind": "corpus_stdin_program",
                 "expected_pattern": "",
+                "extra_patterns": [],
                 "test_decls": 1 if has_main_any else 0,
+                "main_contract": "none",
+                "expected_exit": None,
+                "pub_test_fns": [],
+                "uncalled_test_fns": [],
                 "owner": "corpus-suite",
                 "reason": "stdin/stdout MainArgs corpus smoke fixture verified via compiler check",
             }
 
     # 3. Runnable standalone native tests with `main(...) -> int`
     if has_main_int:
+        m_contract, exp_exit = classify_main_contract(src)
+        uncalled_fns = find_uncalled_pub_test_fns(src, pub_test_fns)
         return {
             "suite": suite_name,
             "package": pkg,
@@ -1009,12 +1437,17 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "runnable_main",
             "expected_pattern": "",
+            "extra_patterns": [],
             "test_decls": test_decl_count,
+            "main_contract": m_contract,
+            "expected_exit": exp_exit,
+            "pub_test_fns": pub_test_fns,
+            "uncalled_test_fns": uncalled_fns,
             "owner": "",
             "reason": "",
         }
 
-    # 4. Non-main fixtures: classify explicitly with owner & reason (Q1)
+    # 4. Non-main fixtures: classify explicitly with owner & reason (Q1/T14)
     if rel.endswith("_bench.zed") or bench_fn_re.search(src):
         return {
             "suite": suite_name,
@@ -1023,9 +1456,31 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "pmu_bench_fixture",
             "expected_pattern": "",
+            "extra_patterns": [],
             "test_decls": test_decl_count,
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": pub_test_fns,
+            "uncalled_test_fns": [],
             "owner": "pmu-bench-harness",
             "reason": "PMU benchmark fixture without main() -> int; executed via zedc bench --require-pmu",
+        }
+    if pub_test_fns:
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "runnable_test_fns",
+            "expected_pattern": "",
+            "extra_patterns": [],
+            "test_decls": test_decl_count,
+            "main_contract": "test_fns",
+            "expected_exit": None,
+            "pub_test_fns": pub_test_fns,
+            "uncalled_test_fns": [],
+            "owner": "",
+            "reason": "",
         }
     if test_decl_count > 0:
         return {
@@ -1035,9 +1490,14 @@ def classify_file(suite_name, path):
             "rel": rel,
             "kind": "unit_test_decls",
             "expected_pattern": "",
+            "extra_patterns": [],
             "test_decls": test_decl_count,
+            "main_contract": "none",
+            "expected_exit": None,
+            "pub_test_fns": [],
+            "uncalled_test_fns": [],
             "owner": "zed-test-runner",
-            "reason": "declares test_*()/test {} without standalone main() -> int; verified via compiler check",
+            "reason": "declares local/parameterized test_*()/test {} without standalone main() -> int; verified via compiler check",
         }
     return {
         "suite": suite_name,
@@ -1046,7 +1506,12 @@ def classify_file(suite_name, path):
         "rel": rel,
         "kind": "support_module_no_main",
         "expected_pattern": "",
+        "extra_patterns": [],
         "test_decls": 0,
+        "main_contract": "none",
+        "expected_exit": None,
+        "pub_test_fns": [],
+        "uncalled_test_fns": [],
         "owner": "suite-fixture-owner",
         "reason": "support/library fixture without main() -> int; verified via compiler check",
     }
@@ -1054,7 +1519,7 @@ def classify_file(suite_name, path):
 
 classified = [classify_file(s, p) for s, p in entries]
 
-missing_markers = [c for c in classified if c["kind"] == "missing_reject_marker"]
+missing_markers = [c for c in classified if c["kind"] in ("missing_reject_marker", "empty_reject_marker")]
 io_errors = [c for c in classified if c["kind"] == "io_error"]
 if action == "manifest" and (missing_markers or io_errors):
     for c in missing_markers + io_errors:
@@ -1098,10 +1563,11 @@ else:
         print(f"[shard] shard={shard_label} selected={len(eligible_idx)} eligible={m_elig} discovered={len(classified)}")
     if limit_count > 0 and limit_count < len(eligible_idx):
         if is_native_run_action:
-            # Prioritize runnable `main() -> int` tests first so bounded smoke runs
-            # execute real native binaries, then fill with remaining eligible files.
-            runnable_idx = [i for i in eligible_idx if classified[i]["kind"] == "runnable_main"]
-            other_idx = [i for i in eligible_idx if classified[i]["kind"] != "runnable_main"]
+            # Prioritize runnable `main() -> int` (and runnable `test_*() -> bool` under --run-tests)
+            # first so bounded smoke runs execute real native binaries, then fill with remaining files.
+            runnable_kinds = ("runnable_main", "runnable_test_fns") if action == "run_tests" else ("runnable_main",)
+            runnable_idx = [i for i in eligible_idx if classified[i]["kind"] in runnable_kinds]
+            other_idx = [i for i in eligible_idx if classified[i]["kind"] not in runnable_kinds]
             chosen = (runnable_idx + other_idx)[:limit_count]
         else:
             chosen = eligible_idx[:limit_count]
@@ -1182,8 +1648,91 @@ def detect_emit_obj_mode():
 
 
 emit_obj_mode = "emit-obj"
-if is_native_run_action and any(classified[i]["kind"] == "runnable_main" for i in selected_indices):
+native_runnable_kinds = ("runnable_main", "runnable_test_fns") if (action == "run_tests" and effective_exit_conv != "zero") else ("runnable_main",)
+if is_native_run_action and any(classified[i]["kind"] in native_runnable_kinds for i in selected_indices):
     emit_obj_mode = detect_emit_obj_mode()
+
+
+def verify_reject_diag(proc, out, c):
+    pat = c["expected_pattern"]
+    extra_pats = c.get("extra_patterns") or []
+    if proc.returncode == 0:
+        return ("UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
+    if pat and not diag_pattern_matches(pat, out):
+        return ("WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
+    for ep in extra_pats:
+        if ep and not diag_pattern_matches(ep, out):
+            return ("WRONG_ERROR", f"expected repair/detail {ep!r} alongside {pat!r}, got: {out[:200]}")
+    return ("EXPECTED_FAIL", pat)
+
+
+def discover_defined_text_symbols(obj_path):
+    if not nm_bin:
+        return set()
+    p_nm = run_with_timeout([nm_bin, "--defined-only", "-g", obj_path])
+    if p_nm.returncode != 0:
+        p_nm = run_with_timeout([nm_bin, "--defined-only", obj_path])
+    if p_nm.returncode != 0:
+        return set()
+    syms = set()
+    for line in p_nm.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[-2] in ("T", "t"):
+            name = parts[-1]
+            if is_macos_target and name.startswith("_"):
+                name = name[1:]
+            syms.add(name)
+        elif len(parts) == 2 and parts[0] in ("T", "t"):
+            name = parts[1]
+            if is_macos_target and name.startswith("_"):
+                name = name[1:]
+            syms.add(name)
+    return syms
+
+
+def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_exit, test_fn_syms):
+    lines = [
+        "#include <stdint.h>",
+        "#include <stdio.h>",
+        "extern void s1_init_argv(int argc, char **argv);",
+    ]
+    if has_main:
+        lines.append("extern int64_t zed_main(int64_t m);")
+    for fn in test_fn_syms:
+        lines.append(f"extern int64_t {fn}(void);")
+    lines.append("int main(int argc, char **argv) {")
+    lines.append("    s1_init_argv(argc, argv);")
+    if has_main:
+        lines.append("    int64_t rc = zed_main(0);")
+        if main_contract == "exit_zero":
+            lines.append("    if (rc != INT64_C(0)) {")
+            lines.append('        fprintf(stderr, "ZED_CONTRACT_FAIL: zed_main returned %lld, expected 0\\n", (long long)rc);')
+            lines.append("        return (rc >= 1 && rc <= 123) ? (int)rc : 123;")
+            lines.append("    }")
+        elif main_contract == "expect_exact":
+            exp_val = int(expected_exit)
+            lines.append(f"    if (rc != INT64_C({exp_val})) {{")
+            lines.append(
+                f'        fprintf(stderr, "ZED_CONTRACT_FAIL: zed_main returned %lld, expected {exp_val}\\n", (long long)rc);'
+            )
+            lines.append("        return 1;")
+            lines.append("    }")
+        else:
+            lines.append("    (void)rc;")
+    for fn in test_fn_syms:
+        lines.append("    {")
+        lines.append(f"        int64_t tv = {fn}();")
+        lines.append("        if (tv != INT64_C(1)) {")
+        lines.append(
+            f'            fprintf(stderr, "ZED_TEST_FN_FAIL: {fn} returned %lld, expected 1\\n", (long long)tv);'
+        )
+        lines.append("            return 1;")
+        lines.append("        }")
+        lines.append("    }")
+    lines.append("    return 0;")
+    lines.append("}")
+    with open(harness_c_path, "w", encoding="utf-8") as hf:
+        hf.write("\n".join(lines) + "\n")
 
 
 def run_check_item(item):
@@ -1192,6 +1741,8 @@ def run_check_item(item):
     kind = c["kind"]
     if kind == "missing_reject_marker":
         return (idx, "MISSING_REJECT_MARKER", c["reason"])
+    if kind == "empty_reject_marker":
+        return (idx, "EMPTY_REJECT_MARKER", c["reason"])
     if kind == "io_error":
         return (idx, "IO_ERROR", c["reason"])
     if kind == "reject_helper_module":
@@ -1202,12 +1753,8 @@ def run_check_item(item):
     if proc.returncode in (124, 137):
         return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
     if kind == "compile_fail":
-        pat = c["expected_pattern"]
-        if proc.returncode == 0:
-            return (idx, "UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
-        if pat and pat not in out:
-            return (idx, "WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
-        return (idx, "EXPECTED_FAIL", pat)
+        st, det = verify_reject_diag(proc, out, c)
+        return (idx, st, det)
     if proc.returncode != 0:
         return (idx, "UNEXPECTED_FAIL", out[:240])
     return (idx, "PASS", "")
@@ -1219,6 +1766,8 @@ def run_native_item(item):
     kind = c["kind"]
     if kind == "missing_reject_marker":
         return (idx, "MISSING_REJECT_MARKER", c["reason"])
+    if kind == "empty_reject_marker":
+        return (idx, "EMPTY_REJECT_MARKER", c["reason"])
     if kind == "io_error":
         return (idx, "IO_ERROR", c["reason"])
     if kind == "reject_helper_module":
@@ -1228,14 +1777,16 @@ def run_native_item(item):
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
             return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
-        pat = c["expected_pattern"]
-        if proc.returncode == 0:
-            return (idx, "UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
-        if pat and pat not in out:
-            return (idx, "WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
-        return (idx, "EXPECTED_FAIL", pat)
+        st, det = verify_reject_diag(proc, out, c)
+        return (idx, st, det)
 
-    if kind != "runnable_main":
+    can_run_test_fns = (
+        kind == "runnable_test_fns"
+        and action == "run_tests"
+        and effective_exit_conv != "zero"
+        and bool(c["pub_test_fns"])
+    )
+    if kind != "runnable_main" and not can_run_test_fns:
         proc = run_with_timeout(compiler_prefix() + ["check", path])
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
@@ -1244,7 +1795,36 @@ def run_native_item(item):
             return (idx, "CHECK_FAIL", out[:240])
         return (idx, "CHECKED_ONLY", "")
 
+    main_contract = c["main_contract"]
+    expected_exit = c["expected_exit"]
+    if kind == "runnable_main":
+        if effective_exit_conv == "zero":
+            main_contract = "exit_zero"
+            expected_exit = 0
+        elif effective_exit_conv == "strict":
+            if main_contract == "expect_exact":
+                return (
+                    idx,
+                    "NONZERO_PASS_CONVENTION",
+                    f"main() expects nonzero return {expected_exit} (violates --exit-convention strict 0=PASS rule)",
+                )
+            if main_contract == "ambiguous":
+                return (
+                    idx,
+                    "CONTRACT_AMBIGUOUS",
+                    "main() -> int has no provable 0=PASS contract under --exit-convention strict",
+                )
+        else:  # auto
+            if main_contract == "ambiguous" and not c["pub_test_fns"]:
+                return (
+                    idx,
+                    "CONTRACT_AMBIGUOUS",
+                    "main() -> int has no statically verifiable PASS/FAIL exit contract and 0 public test_*() -> bool functions (return 0 on pass, add // expect-exit: <N>, or define test_*() -> bool)",
+                )
+
     obj_path = os.path.join(work_dir, f"t_{idx}.o")
+    harness_c = os.path.join(work_dir, f"h_{idx}.c")
+    harness_o = os.path.join(work_dir, f"h_{idx}.o")
     bin_path = os.path.join(work_dir, f"t_{idx}{'.exe' if is_windows_target else '.bin'}")
     try:
         emit_cmd = build_emit_cmd(emit_obj_mode, path, obj_path)
@@ -1257,10 +1837,58 @@ def run_native_item(item):
         if not os.path.isfile(obj_path) or os.path.getsize(obj_path) <= 0:
             return (idx, "EMIT_FAIL", f"emit-obj exited 0 without producing non-empty object: {obj_path}")
 
+        extra_test_fns = []
+        use_custom_harness = False
+        if can_run_test_fns:
+            defined_syms = discover_defined_text_symbols(obj_path)
+            extra_test_fns = [fn for fn in c["pub_test_fns"] if fn in defined_syms]
+            if not extra_test_fns:
+                return (
+                    idx,
+                    "ZERO_TESTS_EXECUTED",
+                    f"emit-obj exported 0 of {len(c['pub_test_fns'])} declared test_*() -> bool symbols",
+                )
+            use_custom_harness = True
+        else:
+            candidate_fns = []
+            if effective_exit_conv != "zero":
+                if main_contract == "ambiguous":
+                    candidate_fns = c["pub_test_fns"]
+                elif c["uncalled_test_fns"]:
+                    candidate_fns = c["uncalled_test_fns"]
+            if candidate_fns:
+                defined_syms = discover_defined_text_symbols(obj_path)
+                extra_test_fns = [fn for fn in candidate_fns if fn in defined_syms]
+            if main_contract == "ambiguous" and not extra_test_fns:
+                return (
+                    idx,
+                    "CONTRACT_AMBIGUOUS",
+                    "main() -> int has ambiguous exit contract and emit-obj exported 0 public test_*() -> bool symbols",
+                )
+            if main_contract != "exit_zero" or extra_test_fns:
+                use_custom_harness = True
+
+        entry_obj = main_shim_o
+        if use_custom_harness:
+            write_contract_harness_c(
+                harness_c,
+                has_main=(kind == "runnable_main"),
+                main_contract=main_contract,
+                expected_exit=expected_exit,
+                test_fn_syms=extra_test_fns,
+            )
+            p_hc = run_with_timeout([cc_bin, "-O1", "-g0", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing", "-c", harness_c, "-o", harness_o])
+            if p_hc.returncode in (124, 137):
+                return (idx, "TIMEOUT", f"harness cc exceeded {timeout_secs}s timeout")
+            if p_hc.returncode != 0:
+                out = (p_hc.stdout + "\n" + p_hc.stderr).strip()
+                return (idx, "LINK_FAIL", f"harness compile failed: {out[:200]}")
+            entry_obj = harness_o
+
         link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
         if not is_macos_target and not is_windows_target:
             link_cmd.append("-no-pie")
-        link_cmd.extend([main_shim_o, rt_shim_o])
+        link_cmd.extend([entry_obj, rt_shim_o])
         if tty_bridge_o:
             link_cmd.append(tty_bridge_o)
         link_cmd.extend([obj_path, "-o", bin_path])
@@ -1292,7 +1920,7 @@ def run_native_item(item):
 
         return (idx, "PASS", "")
     finally:
-        for p in (obj_path, bin_path):
+        for p in (obj_path, harness_c, harness_o, bin_path):
             try:
                 if os.path.exists(p):
                     os.unlink(p)
@@ -1326,6 +1954,7 @@ for i, c in enumerate(classified):
             "suite": c["suite"],
             "discovered": 0,
             "runnable_main": 0,
+            "runnable_test_fns": 0,
             "compile_fail": 0,
             "checked_only": 0,
             "skipped": 0,
@@ -1343,6 +1972,8 @@ for i, c in enumerate(classified):
     kind = c["kind"]
     if kind == "runnable_main":
         st["runnable_main"] += 1
+    elif kind == "runnable_test_fns":
+        st["runnable_test_fns"] += 1
     elif kind == "compile_fail":
         st["compile_fail"] += 1
     elif kind in ("explicit_skip", "reject_helper_module"):
@@ -1420,6 +2051,7 @@ totals = {
     "packages": len(pkg_stats),
     "discovered": sum(v["discovered"] for v in pkg_stats.values()),
     "runnable_main": sum(v["runnable_main"] for v in pkg_stats.values()),
+    "runnable_test_fns": sum(v["runnable_test_fns"] for v in pkg_stats.values()),
     "compile_fail": sum(v["compile_fail"] for v in pkg_stats.values()),
     "checked_only": sum(v["checked_only"] for v in pkg_stats.values()),
     "skipped": sum(v["skipped"] for v in pkg_stats.values()),
@@ -1430,6 +2062,9 @@ totals = {
     "failed": sum(v["failed"] for v in pkg_stats.values()),
     "test_decls": sum(v["test_decls"] for v in pkg_stats.values()),
 }
+contract_counts = collections.Counter(
+    c["main_contract"] for c in classified if c["kind"] == "runnable_main"
+)
 
 mode_label = (
     "manifest-only"
@@ -1441,13 +2076,13 @@ shard_suffix = f" shard={shard_label}" if is_sharded else ""
 if emit_manifest:
     print(f"=== TEST SUITE MANIFEST ({mode_label}{shard_suffix}; Q1 discovered-vs-executed per package) ===")
     print(
-        f"  {'PACKAGE':<34s} {'SUITE':<10s} {'DISC':>5s} {'RUNN':>5s} "
+        f"  {'PACKAGE':<34s} {'SUITE':<10s} {'DISC':>5s} {'RUNN':>5s} {'TFNS':>5s} "
         f"{'XFAIL':>5s} {'CHKO':>5s} {'SKIP':>5s} {'DEFR':>5s} {'EXEC':>5s} {'DECLS':>6s}"
     )
     for st in pkg_stats.values():
         print(
             f"  {st['package']:<34s} {st['suite']:<10s} {st['discovered']:5d} "
-            f"{st['runnable_main']:5d} {st['compile_fail']:5d} {st['checked_only']:5d} "
+            f"{st['runnable_main']:5d} {st['runnable_test_fns']:5d} {st['compile_fail']:5d} {st['checked_only']:5d} "
             f"{st['skipped']:5d} {st['deferred']:5d} {st['executed']:5d} {st['test_decls']:6d}"
         )
     print("=== SKIPPED_AND_NON_RUNNABLE_FIXTURES (explicit owner + reason) ===")
@@ -1461,13 +2096,14 @@ if emit_manifest:
             f"  [{cat}] count={len(paths)} | owner={owner} | reason={reason} | files={sample}"
         )
     if not skipped_records and not category_buckets:
-        print("  (none: 100% of discovered files are runnable main() -> int tests)")
+        print("  (none: 100% of discovered files are runnable main() -> int or test_*() -> bool tests)")
     print(
         f"MANIFEST_SUMMARY: mode={mode_label} packages={totals['packages']} "
         f"discovered={totals['discovered']} runnable_main={totals['runnable_main']} "
         f"compile_fail={totals['compile_fail']} checked_only={totals['checked_only']} "
         f"skipped={totals['skipped']} deferred={totals['deferred']} "
-        f"executed={totals['executed']} test_decls={totals['test_decls']}{shard_suffix}"
+        f"executed={totals['executed']} test_decls={totals['test_decls']} "
+        f"runnable_test_fns={totals['runnable_test_fns']}{shard_suffix}"
     )
 
 if manifest_json_out:
@@ -1475,8 +2111,14 @@ if manifest_json_out:
         "schema": "zed.test_suite_manifest.v1",
         "mode": mode_label,
         "action": action,
+        "exit_convention": effective_exit_conv,
         "shard": {"index": shard_index, "total": shard_total, "selected_files": [classified[i]["rel"] for i in sorted(shard_indices_set)]} if is_sharded else None,
         "totals": totals,
+        "main_contracts": {
+            "exit_zero": contract_counts.get("exit_zero", 0),
+            "expect_exact": contract_counts.get("expect_exact", 0),
+            "ambiguous": contract_counts.get("ambiguous", 0),
+        },
         "packages": list(pkg_stats.values()),
         "explicit_skips": skipped_records,
         "non_runnable_categories": [
@@ -1501,6 +2143,9 @@ if action == "manifest":
     if totals["discovered"] <= 0 or totals["packages"] <= 0:
         print("ERROR: fail-closed: manifest discovered 0 files or 0 packages", file=sys.stderr)
         sys.exit(1)
+    if explicit_fail_on_zero and (totals["runnable_main"] + totals["runnable_test_fns"] + totals["compile_fail"]) <= 0:
+        print("ERROR: fail-closed (Q2): --fail-on-zero-tests: manifest found 0 runnable or compile-fail tests", file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 
 for path, status, detail in failures[:50]:
@@ -1521,10 +2166,14 @@ if action == "check_only":
         f"unexpected_pass={status_counts['UNEXPECTED_PASS']} "
         f"wrong_error={status_counts['WRONG_ERROR']} "
         f"missing_marker={status_counts['MISSING_REJECT_MARKER']} "
+        f"empty_marker={status_counts['EMPTY_REJECT_MARKER']} "
         f"timed_out={status_counts['TIMEOUT']}{shard_suffix}"
     )
     if checked_total <= 0 and not failures:
         print("ERROR: fail-closed (Q2): --check-only verified 0 files", file=sys.stderr)
+        sys.exit(1)
+    if explicit_fail_on_zero and totals["test_decls"] <= 0 and totals["compile_fail"] <= 0:
+        print("ERROR: fail-closed (Q2): --fail-on-zero-tests: --check-only verified 0 test declarations or reject fixtures", file=sys.stderr)
         sys.exit(1)
     if failures:
         sys.exit(1)
@@ -1537,6 +2186,7 @@ else:
     flag_label = "--run-rtg" if action == "run_rtg" else "--run-tests"
     print(
         f"{summary_tag}: mode={mode_label} strict_mode={1 if strict_run else 0} "
+        f"exit_convention={effective_exit_conv} "
         f"total={len(selected_indices)} "
         f"discovered={totals['discovered']} executed={totals['executed']} "
         f"passed={status_counts['PASS']} checked_only={status_counts['CHECKED_ONLY']} "
@@ -1544,14 +2194,17 @@ else:
         f"deferred={totals['deferred']} failed={failed_non_timeout} "
         f"timed_out={status_counts['TIMEOUT']}{shard_suffix}"
     )
-    # Fail-closed Q2 non-zero executed count enforcement.
-    if totals["executed"] + status_counts["CHECKED_ONLY"] <= 0:
-        print(f"ERROR: fail-closed (Q2): {flag_label} processed 0 tests", file=sys.stderr)
+    # Fail-closed Q2 non-zero executed count enforcement:
+    # checked_only files NEVER satisfy a native test execution run!
+    if totals["executed"] <= 0:
+        print(
+            f"ERROR: fail-closed (Q2): {flag_label} executed 0 tests "
+            f"(checked_only={status_counts['CHECKED_ONLY']}, skipped={totals['skipped']}; "
+            f"pass --check-only for compile-only validation)",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    queued_runnable = sum(1 for i in selected_indices if classified[i]["kind"] == "runnable_main")
-    if queued_runnable > 0 and totals["executed"] <= 0:
-        print(f"ERROR: fail-closed (Q2): runnable tests queued for {flag_label} but 0 executed", file=sys.stderr)
-        sys.exit(1)
+    queued_runnable = sum(1 for i in selected_indices if classified[i]["kind"] in native_runnable_kinds)
     if queued_runnable > 0 and status_counts["PASS"] <= 0 and not failures:
         print(f"ERROR: fail-closed (Q2): runnable tests queued for {flag_label} but 0 passed", file=sys.stderr)
         sys.exit(1)
@@ -2372,7 +3025,7 @@ PYSH
 
   local rtg_json="$TMP_DIR/rtg_manifest.json"
   bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite selfhost-rtg,backend-rtg,lib-tests --manifest-json "$rtg_json" >/dev/null
-  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['totals']['discovered']>500 and d['totals']['runnable_main']>500 and d['totals']['checked_only']>=1" "$rtg_json"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['totals']['discovered']>500 and d['totals']['runnable_main']>500 and (d['totals']['checked_only'] + d['totals']['runnable_test_fns'])>=1" "$rtg_json"
 
   echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler/ZEDC + --shard K/N + 100% discovery + --timeout + fail-closed exit-codes/reachability + --run-tests + --run-rtg + --manifest/--skip-manifest/--limit/--rt-shim verified)"
 }
@@ -2395,6 +3048,23 @@ while [ $# -gt 0 ]; do
     --run-tests) MODE_RUN_TESTS=1; shift ;;
     --run-rtg) MODE_RUN_RTG=1; shift ;;
     --strict) MODE_STRICT_RUN=1; shift ;;
+    --fail-on-zero-tests) EXPLICIT_FAIL_ON_ZERO_TESTS=1; shift ;;
+    --exit-convention)
+      [ $# -ge 2 ] || die "--exit-convention requires an argument (auto, zero, or strict)"
+      case "$2" in
+        auto|zero|strict) EXIT_CONVENTION="$2" ;;
+        *) die "--exit-convention must be auto, zero, or strict, got: $2" ;;
+      esac
+      shift 2
+      ;;
+    --exit-convention=*)
+      EXIT_CONVENTION="${1#--exit-convention=}"
+      case "$EXIT_CONVENTION" in
+        auto|zero|strict) ;;
+        *) die "--exit-convention must be auto, zero, or strict, got: $EXIT_CONVENTION" ;;
+      esac
+      shift
+      ;;
     --suite)
       [ $# -ge 2 ] || die "--suite requires an argument"
       SUITE_FILTER="$2"
