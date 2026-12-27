@@ -183,8 +183,12 @@ extern int64_t s1_cstr_to_utf8(int64_t cstr_ptr);
 extern void s1_rc_drop(int64_t p_i64);
 extern int64_t compile_zed_source_to_wasm_raw(int64_t src_str, int64_t standalone);
 extern int64_t compile_zed_bundle_to_wasm_raw(int64_t bundle_str, int64_t standalone);
+extern int64_t compile_zed_source_to_wasm_err(int64_t src_str, int64_t standalone);
+extern int64_t compile_zed_bundle_to_wasm_err(int64_t bundle_str, int64_t standalone);
 extern int64_t wasm_bytes_len(int64_t arr_ptr);
 extern int64_t wasm_bytes_at(int64_t arr_ptr, int64_t idx);
+extern int64_t wasm_err_byte_len(int64_t msg_str);
+extern int64_t wasm_err_byte_at(int64_t msg_str, int64_t idx);
 
 static char *read_all_text(const char *path) {
     FILE *fp = fopen(path, "rb");
@@ -224,7 +228,6 @@ int main(int argc, char **argv) {
         return 1;
     }
     int64_t src_s1 = s1_cstr_to_utf8((int64_t)(uintptr_t)src);
-    free(src);
     int64_t arr = 0;
     if (is_bundle) {
         /* compile_zed_bundle_to_wasm_raw borrows bundle_str under Perceus RC. */
@@ -236,10 +239,20 @@ int main(int argc, char **argv) {
     }
     int64_t len = wasm_bytes_len(arr);
     if (len < 8) {
-        fprintf(stderr, "error: wasm emission failed for %s\n", argv[3]);
+        int64_t err_in = s1_cstr_to_utf8((int64_t)(uintptr_t)src);
+        int64_t err_msg = is_bundle ? compile_zed_bundle_to_wasm_err(err_in, standalone)
+                                    : compile_zed_source_to_wasm_err(err_in, standalone);
+        if (is_bundle) s1_rc_drop(err_in);
+        int64_t elen = wasm_err_byte_len(err_msg);
+        fprintf(stderr, "error: wasm emission failed for %s: ", argv[3]);
+        for (int64_t i = 0; i < elen; ++i) fputc((int)wasm_err_byte_at(err_msg, i), stderr);
+        fputc('\n', stderr);
+        s1_rc_drop(err_msg);
+        free(src);
         s1_rc_drop(arr);
         return 1;
     }
+    free(src);
     uint8_t *out = (uint8_t *)malloc((size_t)len);
     if (!out) {
         s1_rc_drop(arr);
