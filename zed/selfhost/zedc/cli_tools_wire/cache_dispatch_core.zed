@@ -1,0 +1,307 @@
+//! Lean pure-Zed cache index parser and persistent `cache status` / `cache gc` core dispatchers backing
+//! `zedc.cli_tools_wire.trust_and_cache_dispatch` (`PortCaps = []`, zero `lsp_rp_watcher` or `verify`
+//! dependencies).
+
+PortCaps = [];
+
+import diag.text_util.{diag_int_dec};
+import driver.global_cache.cache_key.{
+    CacheKeyInput,
+    ZediInterfaceSummary,
+    build_cache_key,
+    export_sig_unchanged,
+    zedi_export_sig_hash,
+};
+import driver.global_cache.cache_verify as cv;
+import driver.global_cache.lru_index as lru;
+import zedc.core.json_writer.{
+    JsonWriter,
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_bool,
+    jw_field_int,
+    jw_field_raw,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+    jw_str_val,
+};
+
+local type Str = Utf8String;
+
+/// Canonical RFC-8259 schema identifier for `cli_tools_wire` cache reports.
+local CACHE_WIRE_SCHEMA = "zedc.cli_tools_wire.v1";
+
+/// Fail-closed error returned when parsing or loading a cache index fails (`CODEX_AUDIT C4`).
+type CacheIndexError = #corruptCacheIndex(Str);
+
+/// Explicit cache artifact deletion record emitted by GC for callers/OS layer to unlink (`CODEX_AUDIT C4`).
+struct CacheDeletionEntry { key: Str, artifact_rel_path: Str, size_bytes: int, artifact_loaded: bool }
+
+/// Structured cache subcommand exit report carrying exit code, RFC-8259 JSON envelope, and summary line.
+struct CacheToolReport { exit_code: int[0..=255], json_payload: Str, summary_line: Str }
+
+/// Lean flag subset consumed by cache status and persistent cache GC dispatchers.
+struct CacheDispatchFlags { target: Str = "", strict: bool = false, max_bytes: int = -1 }
+
+/// Lean payload envelope for cache status and persistent cache GC dispatchers.
+struct CacheDispatchPayload {
+    index: lru.LruIndex,
+    artifacts: Map(Str, cv.StoredArtifact),
+    key_input: CacheKeyInput | #none = #none,
+    store_entry: lru.CacheEntry | #none = #none,
+    store_artifact: cv.StoredArtifact | #none = #none,
+    verify_expect: cv.VerifyExpectation | #none = #none,
+    prev_zedi: ZediInterfaceSummary | #none = #none,
+    next_zedi: ZediInterfaceSummary | #none = #none,
+}
+
+/// Complete stateful outcome of persistent cache GC including post-eviction index, artifacts, and deletions.
+struct CacheGcCoreOutcome {
+    next_index: lru.LruIndex,
+    next_artifacts: Map(Str, cv.StoredArtifact),
+    deletions: [CacheDeletionEntry],
+    report: CacheToolReport,
+}
+
+local dec(n: int) -> Str = diag_int_dec(n);
+
+local ok_code(pass: bool) -> int[0..=255] = if pass then 0 else 1;
+
+local jw_str_arr(w: JsonWriter, key: Str, xs: [Str]) -> JsonWriter {
+    w0 = jw_begin_field_arr(w, key);
+    w1 = loop i {
+        initial .cur = w0;
+        while i < xs.len;
+        cur' = jw_str_val(cur, xs[i]);
+    }.cur;
+    jw_end_arr(w1)
+}
+
+local jw_lru_stats(w: JsonWriter, s: lru.LruStats) -> JsonWriter {
+    w0 = w.jw_begin_field_obj("stats").jw_field_int("entry_count", s.entry_count);
+    w1 = w0.jw_field_int("total_bytes", s.total_bytes).jw_field_int("max_bytes", s.max_bytes);
+    w2 = w1.jw_field_int("hits", s.hits).jw_field_int("misses", s.misses);
+    w3 = w2.jw_field_int("evictions", s.evictions).jw_field_int("evicted_bytes", s.evicted_bytes);
+    w3.jw_field_int("corrupt_invalidations", s.corrupt_invalidations).jw_end_obj()
+}
+
+/// Constructs a canonical `zedc.cli_tools_wire.v1` [CacheToolReport] wrapping [result_json].
+make_cache_report(
+    subcmd_name: Str,
+    exit_code: int[0..=255],
+    summary_line: Str,
+    result_json: Str,
+) -> CacheToolReport {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", CACHE_WIRE_SCHEMA);
+    w1 = jw_field_bool(jw_field_str(w0, "subcommand", subcmd_name), "ok", exit_code == 0);
+    w2 = jw_field_str(jw_field_int(w1, "exit_code", exit_code), "summary", summary_line);
+    w3 = jw_end_obj(jw_field_raw(w2, "result", result_json));
+    CacheToolReport(exit_code:, json_payload: jw_finish(w3), summary_line:)
+}
+
+/// Constructs a fail-closed `zedc.cli_tools_wire.v1` error [CacheToolReport] with `ok: false`.
+make_cache_error_report(subcmd_name: Str, exit_code: int[1..=255], reason: Str) -> CacheToolReport {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", CACHE_WIRE_SCHEMA);
+    w1 = jw_field_bool(jw_field_str(w0, "subcommand", subcmd_name), "ok", false);
+    w2 = jw_field_str(jw_field_int(w1, "exit_code", exit_code), "summary", reason);
+    w3 = jw_end_obj(jw_field_str(w2, "error", reason));
+    CacheToolReport(exit_code:, json_payload: jw_finish(w3), summary_line: reason)
+}
+
+/// Parses serialized cache index [raw] strictly, failing closed with `#corruptCacheIndex` on any error.
+parse_cache_index_strict(raw: Str) -> #ok(lru.LruIndex) | #err(CacheIndexError) = match lru.lru_parse_index(
+    raw,
+) {
+    #err(e) -> match e {
+        #badHeader -> #err(#corruptCacheIndex("invalid or missing ZED_LRU_INDEX_V1 header")),
+        #badLine -> #err(#corruptCacheIndex("malformed, duplicate, or over-budget cache entry row")),
+        #badInt -> #err(#corruptCacheIndex("non-numeric integer field in cache index")),
+    },
+    idx -> #ok(idx),
+};
+
+local apply_cache_ops(flags: CacheDispatchFlags, payload: CacheDispatchPayload, cache_key: Str) {
+    se = payload.store_entry;
+    (idx1, arts1, .store_err, .evicted_on_store) = if se is #none {
+        (payload.index, payload.artifacts, "", [])
+    } else {
+        (ins_idx, ins_res) = lru.lru_insert(payload.index, se);
+        match ins_res {
+            #err(#invalidSize) -> (payload.index, payload.artifacts, "invalid_size", []),
+            #err(#oversizedEntry) -> (payload.index, payload.artifacts, "oversized_entry", []),
+            #ok(ev) -> {
+                sa = payload.store_artifact;
+                next_arts: Map(Str, cv.StoredArtifact) = if sa is #none { payload.artifacts } else {
+                    payload.artifacts.set(se.key, sa)
+                };
+                (ins_idx, next_arts, "", ev)
+            },
+        }
+    };
+    ve = payload.verify_expect;
+    (.idx, .lookup_status, .lookup_err, .lookup_fail) = if ve is #none || cache_key == "" {
+        (idx1, "skipped", "", false)
+    } else {
+        (ni, chk) = cv.verify_cache_hit(idx1, cache_key, arts1, ve);
+        match chk {
+            #hitVerified(_) -> (ni, "hit_verified", "", false),
+            #missNotFound -> (ni, "miss_not_found", "", flags.strict),
+            #missQuarantined(q) -> (ni, "miss_quarantined", cv.verify_failure_code(q.reason), true),
+        }
+    };
+}
+
+/// Dispatches `cache status` with optional store, verified lookup, and `.zedi` cutoff.
+dispatch_cache_status_core(flags: CacheDispatchFlags, payload: CacheDispatchPayload) -> (
+    lru.LruIndex,
+    CacheToolReport,
+) {
+    ki = payload.key_input;
+    ck = if ki is #none then flags.target else build_cache_key(ki);
+    ops = apply_cache_ops(flags, payload, ck);
+    pz = payload.prev_zedi;
+    nz = payload.next_zedi;
+    (zc, zh, nsig) = if pz is #none || nz is #none { (false, false, "") } else {
+        (true, export_sig_unchanged(pz, nz), zedi_export_sig_hash(nz))
+    };
+    s = lru.lru_stats(ops.idx);
+    w0 = jw_begin_obj(jw_new()).jw_field_str("cache_key", ck).jw_field_str("store_error", ops.store_err);
+    w1 = w0.jw_field_str("lookup_status", ops.lookup_status).jw_field_str("quarantine_code", ops.lookup_err);
+    w2 = w1.jw_field_bool("zedi_cutoff_checked", zc).jw_field_bool("zedi_cutoff_hit", zh);
+    w3 = w2.jw_field_str("zedi_export_sig_hash", nsig);
+    res_json = jw_finish(jw_end_obj(w3.jw_str_arr("evicted_on_store", ops.evicted_on_store).jw_lru_stats(s)));
+    es = if ops.store_err != "" then " store_err=" ++ ops.store_err else "";
+    s0 = "cache-status: entries=" ++ dec(s.entry_count) ++ " bytes=" ++ dec(s.total_bytes);
+    summary = s0 ++ "/" ++ dec(s.max_bytes) ++ " lookup=" ++ ops.lookup_status ++ es;
+    (
+        ops.idx,
+        make_cache_report(
+            "cache-status",
+            ok_code(ops.store_err == "" && !ops.lookup_fail),
+            summary,
+            res_json,
+        ),
+    )
+}
+
+local ordered_keys_from_snapshot(idx: lru.LruIndex) -> [Str] {
+    lines = lru.lru_serialize_index(idx).split("\n");
+    loop i {
+        initial .keys: [Str] = [];
+        while i + 1 < lines.len;
+        parts = lines[i + 1].split("|");
+        if parts.len >= 2 {
+            keys' = keys.push(parts[1]);
+        };
+    }.keys
+}
+
+local count_loaded(idx: lru.LruIndex, arts: Map(Str, cv.StoredArtifact)) -> int {
+    xs = for v in idx.entries.orderedValues where arts.contains(v.key) { 1 };
+    xs.len
+}
+
+local entry_artifact_corrupt(ent: lru.CacheEntry, arts: Map(Str, cv.StoredArtifact)) -> bool {
+    exp = cv.VerifyExpectation(
+        expected_schema_version: cv.ZEDI_SCHEMA_VERSION,
+        expected_compiler_version: ent.compiler_version,
+        expected_export_sig_hash: ent.export_sig_hash,
+    );
+    match arts.get(ent.key) {
+        #notFound -> true,
+        art -> art.payload_bytes.len != ent.size_bytes || cv.verify_stored_artifact(art, exp) is #corrupt(_),
+    }
+}
+
+local gc_evict_pass(idx_in: lru.LruIndex, cap: int, strict: bool, arts: Map(Str, cv.StoredArtifact)) -> (
+    lru.LruIndex,
+    [Str],
+) {
+    keys = ordered_keys_from_snapshot(idx_in);
+    gc0 = loop i {
+        initial .cur = idx_in with { max_bytes = max(0, cap), total_bytes = 0, entries = Map() };
+        initial .ev: [Str] = [];
+        while i < keys.len;
+        k = keys[i];
+        if idx_in.entries.contains(k) {
+            ent = idx_in.entries[k];
+            (ni, res) = lru.lru_insert(cur, ent);
+            match res {
+                #ok(es) -> {
+                    cur' = ni;
+                    ev' = ev.concat(es);
+                },
+                #err(_) -> {
+                    eb = cur.evicted_bytes + max(0, ent.size_bytes);
+                    cur' = cur with { evictions = cur.evictions + 1, evicted_bytes = eb };
+                    ev' = ev.push(ent.key);
+                },
+            };
+        };
+    };
+    if !strict { (gc0.cur, gc0.ev) } else {
+        rem = ordered_keys_from_snapshot(gc0.cur);
+        q = loop i {
+            initial .cur = gc0.cur;
+            initial .ev = gc0.ev;
+            while i < rem.len;
+            k = rem[i];
+            if cur.entries.contains(k) && entry_artifact_corrupt(cur.entries[k], arts) {
+                (ni, _) = lru.lru_invalidate_corrupt(cur, k);
+                cur' = ni;
+                ev*.push(k);
+            };
+        };
+        (q.cur, q.ev)
+    }
+}
+
+/// Dispatches persistent `cache gc` consuming real loaded `payload.artifacts`, returning post-eviction
+/// `LruIndex`, pruned artifact map, explicit `CacheDeletionEntry` list, and fail-closed `CacheToolReport`.
+dispatch_cache_gc_core(flags: CacheDispatchFlags, payload: CacheDispatchPayload) -> CacheGcCoreOutcome {
+    before = lru.lru_stats(payload.index);
+    loaded_before = count_loaded(payload.index, payload.artifacts);
+    cap = if flags.max_bytes >= 0 then flags.max_bytes else payload.index.max_bytes;
+    (final_idx, all_ev) = gc_evict_pass(payload.index, cap, flags.strict, payload.artifacts);
+    del = loop i {
+        initial .dels: [CacheDeletionEntry] = [];
+        initial .ps: [Str] = [];
+        initial .arts = payload.artifacts;
+        while i < all_ev.len;
+        ek = all_ev[i];
+        if payload.index.entries.contains(ek) {
+            ent = payload.index.entries[ek];
+            p = ent.artifact_rel_path;
+            de = CacheDeletionEntry(
+                key: ek,
+                artifact_rel_path: p,
+                size_bytes: ent.size_bytes,
+                artifact_loaded: arts.contains(ek),
+            );
+            dels*.push(de);
+            if p != "" {
+                ps*.push(p);
+            };
+            arts' = arts.remove(ek);
+        };
+    };
+    after = lru.lru_stats(final_idx);
+    rt_ok = parse_cache_index_strict(lru.lru_serialize_index(final_idx)) is #ok(_);
+    recl = max(0, before.total_bytes - after.total_bytes);
+    ret_l = count_loaded(final_idx, del.arts);
+    w0 = jw_begin_obj(jw_new()).jw_field_int("before_entries", before.entry_count);
+    w1 = w0.jw_field_int("after_entries", after.entry_count).jw_field_int("before_bytes", before.total_bytes);
+    w2 = w1.jw_field_int("after_bytes", after.total_bytes).jw_field_int("max_bytes", cap);
+    w3 = w2.jw_field_int("reclaimed_bytes", recl).jw_field_bool("roundtrip_ok", rt_ok);
+    w4 = w3.jw_field_int("loaded_artifacts", loaded_before).jw_field_int("retained_artifacts", ret_l);
+    w5 = w4.jw_field_int("evicted_count", all_ev.len).jw_str_arr("evicted_keys", all_ev);
+    w6 = w5.jw_str_arr("deleted_artifact_keys", all_ev).jw_str_arr("evicted_paths", del.ps);
+    s0 = "cache-gc: evicted=" ++ dec(all_ev.len) ++ " reclaimed=" ++ dec(recl) ++ "B";
+    summary = s0 ++ " remaining=" ++ dec(after.total_bytes) ++ "/" ++ dec(cap) ++ "B";
+    rep = make_cache_report("cache-gc", ok_code(rt_ok), summary, jw_finish(jw_end_obj(w6)));
+    CacheGcCoreOutcome(next_index: final_idx, next_artifacts: del.arts, deletions: del.dels, report: rep)
+}

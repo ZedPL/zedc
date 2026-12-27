@@ -1,0 +1,369 @@
+//! Lean pure-Zed persistent `cache` CLI dispatcher, `.zedi` envelope parser, strict index loader, and atomic
+//! cache-GC persistence backing `zedc_full.cli_tools_trust` (`PortCaps = []`, zero `workspace_loader`,
+//! `cli_parse`, or `verify` dependencies).
+
+PortCaps = [];
+
+import driver.global_cache.cache_verify.{StoredArtifact, VerifyExpectation, ZEDI_SCHEMA_VERSION};
+import driver.global_cache.lru_index.{LruIndex, lru_index_new, lru_parse_index, lru_serialize_index};
+import zedc.cli_tools_wire.cache_dispatch_core as cdc;
+import zedc.core.text.{str_contains, str_slice_bytes_safe, str_to_ascii_lower};
+import zedc_full.path_manifest.{normalize_fs_path};
+
+local type Str = Utf8String;
+
+/// Fail-closed error union returned by [run_cache_gc_with_ops] and `run_cache_gc_with_fs`.
+type CacheGcRunError = #corruptCacheIndex(Str) | #persistErr(Str);
+
+/// Lean injectable filesystem callbacks for pure-Zed cache CLI and atomic GC persistence.
+struct CacheFsOps {
+    read_utf8: Str -> #ok(Str) | #err(Str),
+    exists: Str -> bool,
+    write_bin: (Str, [int]) -> #ok | #err(Str),
+    rename_file: (Str, Str) -> #ok | #err(Str) = (_src, _dst) -> #ok,
+    remove_file: Str -> #ok | #err(Str) = _p -> #ok,
+}
+
+/// Structured outcome returned by [run_cache_cli_ops].
+struct CacheCliOutcome { exit_code: int[0..=255], stdout: Str, stderr: Str }
+
+/// Converts UTF-8 string [s] into its raw byte array `[0..=255]`.
+cache_str_bytes(s: Str) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < s.byte_len;
+    out*.push(s.byte_at(i));
+}.out;
+
+local cfs_read(fs: CacheFsOps, path: Str) -> #ok(Str) | #err(Str) {
+    f = fs.read_utf8;
+    f(path)
+}
+
+local cfs_exists(fs: CacheFsOps, path: Str) -> bool {
+    f = fs.exists;
+    f(path)
+}
+
+local cfs_write(fs: CacheFsOps, path: Str, bs: [int]) -> #ok | #err(Str) {
+    f = fs.write_bin;
+    f(path, bs)
+}
+
+local cfs_rename(fs: CacheFsOps, src: Str, dst: Str) -> #ok | #err(Str) {
+    f = fs.rename_file;
+    f(src, dst)
+}
+
+local cfs_remove(fs: CacheFsOps, path: Str) -> #ok | #err(Str) {
+    f = fs.remove_file;
+    f(path)
+}
+
+/// Builds a pure in-memory [CacheFsOps] over [files] with custom binary writer, renamer, and remover.
+cache_fs_with_ops(
+    files: Map(Str, Str),
+    writer: (Str, [int]) -> #ok | #err(Str),
+    renamer: (Str, Str) -> #ok | #err(Str),
+    remover: Str -> #ok | #err(Str),
+) -> CacheFsOps = CacheFsOps(
+    read_utf8: p -> match files.get(normalize_fs_path(p)) {
+        #notFound -> match files.get(p) { #notFound -> #err("file not found: " ++ p), s -> #ok(s) },
+        s -> #ok(s),
+    },
+    exists: p -> files.contains(normalize_fs_path(p)) || files.contains(p),
+    write_bin: writer,
+    rename_file: renamer,
+    remove_file: remover,
+);
+
+/// Builds a pure in-memory [CacheFsOps] over [files] whose mutating callbacks succeed deterministically.
+cache_fs_from_map(files: Map(Str, Str)) -> CacheFsOps = cache_fs_with_ops(
+    files,
+    (_p, _bs) -> #ok,
+    (_s, _d) -> #ok,
+    _p -> #ok,
+);
+
+local parse_cache_uint(raw: Str) -> int | #none = if raw.byte_len == 0 { #none } else {
+    st = loop i {
+        initial .acc = 0;
+        initial .ok = true;
+        while i < raw.byte_len && ok;
+        b = raw.byte_at(i);
+        if b >= 48 && b <= 57 {
+            acc' = acc * 10 + (b - 48);
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok then st.acc else #none
+};
+
+/// Reads optional file [path] via injectable ops, separating absence (`#ok(#none)`) from read errors
+/// (`#err`).
+read_optional_file_ops(exists_fn: Str -> bool, read_fn: Str -> #ok(Str) | #err(Str), path: Str) -> #ok(
+    #none | #some(Str),
+)
+    | #err(Str) = match read_fn(path) {
+    #ok(txt) -> #ok(#some(txt)),
+    #err(e) -> {
+        low = str_to_ascii_lower(e);
+        missing = !exists_fn(path)
+            && (str_contains(low, "not found")
+                || str_contains(low, "no such file")
+                || str_contains(low, "enoent"));
+        if missing then #ok(#none) else #err(e)
+    },
+};
+
+local is_safe_cache_rel_path(rel: Str) -> bool = rel.byte_len > 0
+    && rel.byte_at(0) != 47
+    && rel.byte_at(0) != 92
+    && !rel.contains("..");
+
+/// Atomically persists an updated LRU cache index via `.tmp` write + atomic rename, then deletes every
+/// evicted artifact file (failing closed before modifying disk on any unsafe relative path).
+persist_cache_gc_ops(
+    exists_fn: Str -> bool,
+    write_fn: (Str, [int]) -> #ok | #err(Str),
+    rename_fn: (Str, Str) -> #ok | #err(Str),
+    remove_fn: Str -> #ok | #err(Str),
+    next_idx: LruIndex,
+    evicted: [Str],
+) -> #ok | #err(Str) {
+    bad_path = loop i {
+        initial .err = "";
+        while i < evicted.len && err == "";
+        rel = evicted[i];
+        if !is_safe_cache_rel_path(rel) {
+            err' = "unsafe cache path `" ++ rel ++ "`";
+        };
+    }.err;
+    if bad_path != "" {
+        return #err(bad_path);
+    };
+    ser = lru_serialize_index(next_idx);
+    if lru_parse_index(ser) is #err(_) {
+        return #err("cache index roundtrip failed");
+    };
+    tmp = ".zed-cache/index.txt.tmp";
+    match write_fn(tmp, cache_str_bytes(ser)) {
+        #err(e) -> #err("cache stage write failed: " ++ e),
+        #ok -> match rename_fn(tmp, ".zed-cache/index.txt") {
+            #err(e) -> {
+                _ = remove_fn(tmp);
+                #err("cache atomic rename failed: " ++ e)
+            },
+            #ok -> loop i {
+                initial .res: #ok | #err(Str) = #ok;
+                initial .rem: Set(Str) = Set();
+                while i < evicted.len && res is #ok;
+                fp = ".zed-cache/" ++ evicted[i];
+                if !rem.contains(fp) && exists_fn(fp) {
+                    rem' = rem.insert(fp);
+                    res' = match remove_fn(fp) { #ok -> #ok, #err(e) -> #err("evict remove failed: " ++ e) };
+                };
+            }.res,
+        },
+    }
+}
+
+local parse_zedi_envelope(raw: Str) -> StoredArtifact {
+    ps = loop i {
+        initial .positions: [int] = [];
+        while i < raw.byte_len && positions.len < 5;
+        if raw.byte_at(i) == 124 {
+            positions*.push(i);
+        };
+    }.positions;
+    if ps.len < 5 {
+        bs = cache_str_bytes(raw);
+        StoredArtifact(
+            magic: bs,
+            schema_version: -1,
+            compiler_version: "",
+            export_sig_hash: "",
+            payload_bytes: bs,
+            stored_payload_hash: "",
+        )
+    } else {
+        mg = cache_str_bytes(str_slice_bytes_safe(raw, 0, ps[0]));
+        sv = match parse_cache_uint(str_slice_bytes_safe(raw, ps[0] + 1, ps[1])) { #none -> -1, n -> n };
+        cv = str_slice_bytes_safe(raw, ps[1] + 1, ps[2]);
+        sg = str_slice_bytes_safe(raw, ps[2] + 1, ps[3]);
+        hs = str_slice_bytes_safe(raw, ps[3] + 1, ps[4]);
+        pl = cache_str_bytes(str_slice_bytes_safe(raw, ps[4] + 1, raw.byte_len));
+        StoredArtifact(
+            magic: mg,
+            schema_version: sv,
+            compiler_version: cv,
+            export_sig_hash: sg,
+            payload_bytes: pl,
+            stored_payload_hash: hs,
+        )
+    }
+}
+
+local read_artifact_opt(fs: CacheFsOps, rel: Str) -> StoredArtifact | #none = if !is_safe_cache_rel_path(
+    rel,
+) { #none } else {
+    match cfs_read(fs, ".zed-cache/" ++ rel) { #ok(raw) -> parse_zedi_envelope(raw), #err(_) -> #none }
+};
+
+/// Loads `.zed-cache/index.txt` strictly, returning `#corruptCacheIndex` on corrupt or unreadable indexes.
+load_cache_index_strict_ops(fs: CacheFsOps) -> #ok(LruIndex) | #err(cdc.CacheIndexError) {
+    match read_optional_file_ops(p -> cfs_exists(fs, p), p -> cfs_read(fs, p), ".zed-cache/index.txt") {
+        #err(e) -> #err(#corruptCacheIndex("unreadable cache index: " ++ e)),
+        #ok(#none) -> #ok(lru_index_new(67108864)),
+        #ok(#some(txt)) -> cdc.parse_cache_index_strict(txt),
+    }
+}
+
+/// Loads every safe on-disk `.zedi` artifact tracked by [index] from [fs] into a real artifact map.
+load_cache_artifacts_map_ops(fs: CacheFsOps, index: LruIndex) -> Map(Str, StoredArtifact) {
+    vals = index.entries.orderedValues;
+    loop i {
+        initial .arts: Map(Str, StoredArtifact) = Map();
+        while i < vals.len;
+        ent = vals[i];
+        match read_artifact_opt(fs, ent.artifact_rel_path) {
+            #none -> {},
+            art -> {
+                arts' = arts.set(ent.key, art);
+            },
+        };
+    }.arts
+}
+
+local build_status_payload_ops(fs: CacheFsOps, index: LruIndex, lookup_key: Str) -> cdc.CacheDispatchPayload {
+    empty_arts: Map(Str, StoredArtifact) = Map();
+    if lookup_key == "" { cdc.CacheDispatchPayload(index:, artifacts: empty_arts) } else {
+        match index.entries.get(lookup_key) {
+            #notFound -> {
+                ve = VerifyExpectation(
+                    expected_schema_version: ZEDI_SCHEMA_VERSION,
+                    expected_compiler_version: "",
+                    expected_export_sig_hash: "",
+                );
+                cdc.CacheDispatchPayload(index:, artifacts: empty_arts, verify_expect: ve)
+            },
+            entry -> {
+                exp = VerifyExpectation(
+                    expected_schema_version: ZEDI_SCHEMA_VERSION,
+                    expected_compiler_version: entry.compiler_version,
+                    expected_export_sig_hash: entry.export_sig_hash,
+                );
+                arts = match read_artifact_opt(fs, entry.artifact_rel_path) {
+                    #none -> empty_arts,
+                    art -> empty_arts.set(lookup_key, art),
+                };
+                cdc.CacheDispatchPayload(index:, artifacts: arts, verify_expect: exp)
+            },
+        }
+    }
+}
+
+/// Runs persistent cache GC against [fs]: fails closed with `#corruptCacheIndex`, loads the real artifact
+/// map, retains/persists the post-eviction index, and deletes evicted files (`CODEX_AUDIT C4`).
+run_cache_gc_with_ops(flags: cdc.CacheDispatchFlags, fs: CacheFsOps) -> #ok(cdc.CacheGcCoreOutcome)
+    | #err(CacheGcRunError) {
+    match load_cache_index_strict_ops(fs) {
+        #err(#corruptCacheIndex(msg)) -> #err(#corruptCacheIndex(msg)),
+        #ok(index) -> {
+            loaded_arts = load_cache_artifacts_map_ops(fs, index);
+            out = cdc.dispatch_cache_gc_core(flags, cdc.CacheDispatchPayload(index:, artifacts: loaded_arts));
+            if out.report.exit_code != 0 { #ok(out) } else {
+                ev_paths = for d in out.deletions where d.artifact_rel_path != "" { d.artifact_rel_path };
+                match persist_cache_gc_ops(
+                    p -> cfs_exists(fs, p),
+                    (p, bs) -> cfs_write(fs, p, bs),
+                    (src, dst) -> cfs_rename(fs, src, dst),
+                    p -> cfs_remove(fs, p),
+                    out.next_index,
+                    ev_paths,
+                ) {
+                    #err(e) -> #err(#persistErr(e)),
+                    #ok -> #ok(out),
+                }
+            }
+        },
+    }
+}
+
+local format_cache_outcome(rep: cdc.CacheToolReport, as_json: bool) -> CacheCliOutcome {
+    body = if as_json then rep.json_payload else rep.summary_line;
+    CacheCliOutcome(exit_code: rep.exit_code, stdout: body ++ "\n", stderr: "")
+}
+
+local fail_cache_outcome(subcmd: Str, msg: Str, as_json: bool) -> CacheCliOutcome = if !as_json {
+    CacheCliOutcome(exit_code: 1, stdout: "", stderr: msg ++ "\n")
+} else {
+    rep = cdc.make_cache_error_report(subcmd, 1, msg);
+    CacheCliOutcome(exit_code: 1, stdout: rep.json_payload ++ "\n", stderr: msg ++ "\n")
+};
+
+/// Dispatches `zedc_full cache [status | gc]` CLI arguments against [fs].
+run_cache_cli_ops(args: [Str], fs: CacheFsOps) -> CacheCliOutcome {
+    action = if args.len > 2 then args[2] else "status";
+    is_gc = action == "gc";
+    start_idx: int[0..] = if action == "status" || action == "gc" then 3 else 2;
+    if start_idx == 2 && action.byte_len > 0 && action.byte_at(0) != 45 {
+        return CacheCliOutcome(
+            exit_code: 2,
+            stdout: "",
+            stderr: "unknown `cache` action `" ++ action ++ "`\n",
+        );
+    };
+    p = loop {
+        initial .idx: int[0..] = start_idx;
+        initial .as_json = false;
+        initial .strict = false;
+        initial .max_bytes = -1;
+        initial .lookup_key = "";
+        initial .err = "";
+        while idx < args.len && err == "";
+        tok = args[idx];
+        if tok == "--json" || tok == "--strict" {
+            as_json' = as_json || tok == "--json";
+            strict' = strict || tok == "--strict";
+            idx' = idx + 1;
+        } else if tok == "--max-bytes" && idx + 1 < args.len {
+            match parse_cache_uint(args[idx + 1]) {
+                #none -> {
+                    err' = "invalid `--max-bytes`";
+                },
+                n -> {
+                    max_bytes' = n;
+                    idx' = idx + 2;
+                },
+            };
+        } else if tok == "--lookup" && idx + 1 < args.len {
+            lookup_key' = args[idx + 1];
+            idx' = idx + 2;
+        } else {
+            err' = "invalid `cache` flag `" ++ tok ++ "`";
+        };
+    };
+    if p.err != "" {
+        return CacheCliOutcome(exit_code: 2, stdout: "", stderr: p.err ++ "\n");
+    };
+    lk = p.lookup_key;
+    aj = p.as_json;
+    flags = cdc.CacheDispatchFlags(target: lk, strict: p.strict, max_bytes: p.max_bytes);
+    if !is_gc {
+        match load_cache_index_strict_ops(fs) {
+            #err(#corruptCacheIndex(m)) -> fail_cache_outcome("cache-status", "corruptCacheIndex: " ++ m, aj),
+            #ok(index) -> {
+                payload = build_status_payload_ops(fs, index, lk);
+                (_, report) = cdc.dispatch_cache_status_core(flags, payload);
+                format_cache_outcome(report, aj)
+            },
+        }
+    } else {
+        match run_cache_gc_with_ops(flags, fs) {
+            #err(#corruptCacheIndex(m)) -> fail_cache_outcome("cache-gc", "corruptCacheIndex: " ++ m, aj),
+            #err(#persistErr(e)) -> fail_cache_outcome("cache-gc", "cache gc persistence failed: " ++ e, aj),
+            #ok(gc_out) -> format_cache_outcome(gc_out.report, aj),
+        }
+    }
+}
