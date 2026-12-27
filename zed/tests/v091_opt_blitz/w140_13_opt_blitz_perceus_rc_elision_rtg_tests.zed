@@ -1,0 +1,495 @@
+//! Pre-`v0.9.1` optimization blitz & differential stress suite (`w140_13_opt_blitz_perceus_rc_elision`):
+//! Perceus stack-local/SROA, borrowed-param RC elision, CoW in-place specialization, and nested swap-out
+//! (`cs[c]*.method(...)`) `RC == 1` preservation & zero-CoW-copy stress tests (`PortCaps = []`).
+
+PortCaps = [];
+
+import check.swapout.auto_swapout_plan.{
+    SwapOutContext,
+    SwapOutElemKind,
+    SwapOutPlan,
+    peel_swapout_path,
+    plan_auto_swapout,
+    plan_auto_swapout_builtin,
+    swapout_classify_builtin_method,
+    swapout_effect_from_outcome,
+    swapout_elem_is_rc,
+};
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new, sym_id};
+import opt.beyond_perceus_escape_sroa.{
+    BP_ESC_ALIASED,
+    BP_ESC_CRYPTOSAFE,
+    BP_ESC_DYN_INDEX,
+    BP_ESC_E1_RETURN,
+    BP_ESC_E2_HEAP_STORE,
+    BP_ESC_E3_CLOSURE,
+    BP_ESC_E4_NON_RO_CALL,
+    BP_ESC_E5_PORT,
+    BP_ESC_E6_LOOP_BACKEDGE,
+    BP_ESC_NONE,
+    BP_ESC_RC_CHILDREN,
+    BP_FLAG_DYN_INDEX,
+    BpAggKind,
+    BpFunc,
+    BpInst,
+    BpModule,
+    BpPromoTier,
+    bp_classify_alloc,
+    bp_nop,
+    bp_optimize_module,
+};
+import opt.cow_inplace.{specialize_cow_inplace, strip_elided_rc_checks};
+import opt.rc_specialize.borrow_elision.{plan_and_elide_borrowed_params, verify_borrow_param_elision};
+import opt.rc_specialize.card1_elision.{S1_RC_HDR_BYTES, plan_card1_elision, verify_card1_plan};
+import opt.rc_specialize.smoke_4way.{unwrap_b, unwrap_fn, unwrap_val, unwrap_vals};
+import span.types.{span_synthetic};
+import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
+import syntax.ast.expr.{ExprField, ExprIndex, ExprMutMethodCall};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import zir.arr.{get_int};
+import zir.builder.{
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim, builder_emit_theta};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.memory_plan.{StaticCard};
+import zir.rc.outcome_disjoint.{outcome_summary_from_parts};
+import zir.rc_insert.{plan_module_rc};
+import zir.rc_swapout_lower.{
+    SwapSimMode,
+    ZIR_SWAPOUT_SENTINEL,
+    ZirSwapOutLowerReq,
+    sim_exec_zir_swapout,
+    swap_sim_alloc,
+    swap_sim_drop,
+    swap_sim_dup,
+    swap_sim_heap_new,
+    swap_sim_live_objects,
+    swap_sim_payload,
+    swap_sim_slot,
+    zir_lower_auto_swapout,
+    zir_verify_swapout_lowered,
+};
+
+local type Str = Utf8String;
+
+local lcg(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+local umod(s: int, m: int) -> int = if m <= 0 { 0 } else { if s < 0 { -s } else { s } mod m };
+
+local chk(ok: bool, code: int) -> int = if ok { 0 } else { code };
+
+local struct BucketState { buckets: [[int]], tag: Str, ops: int }
+
+local struct StackRec { a: int, b: int, c: int, d: int }
+
+local ro_arr_checksum(xs: [int], salt: int) -> int = loop i {
+    initial .acc = salt;
+    while i < xs.len;
+    acc' = (acc * 31 + (xs[i] else #outOfBounds -> 0) + i) mod 1000000007;
+}.acc;
+
+local ro_nested_sum(cs: [[int]]) -> int = loop i {
+    initial .tot = 0;
+    while i < cs.len;
+    tot' = tot + ro_arr_checksum(cs[i] else #outOfBounds -> [], i + 7);
+}.tot;
+
+local oracle_sum_all(cs: [[int]]) -> int = loop i {
+    initial .s = 0;
+    while i < cs.len;
+    row = cs[i] else #outOfBounds -> [];
+    s' = s
+        + loop j {
+            initial .a = 0;
+            while j < row.len;
+            a' = a + (row[j] else #outOfBounds -> 0);
+        }.a;
+}.s;
+
+/// Group 1: Live native Perceus swap-out (`cs[c]*.push/set/pop`, `b.buckets[c]*.push`) differential oracle
+/// and explicit-alias CoW negative control under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+local test_live_swapout_rc1_oracle() -> int {
+    init_cs: [[int]] = for _ in 0..<8 { [] };
+    st = loop step {
+        initial .cs = init_cs;
+        initial .seed = 9001;
+        initial .exp_sum = 0;
+        initial .exp_cnt = 0;
+        while step < 240;
+        s1 = lcg(seed);
+        s2 = lcg(s1);
+        b = umod(s1, 8);
+        val = umod(s2, 97) - 48;
+        op = umod(step, 5);
+        row = cs[b] else #outOfBounds -> [];
+        if op == 3 && row.len > 0 {
+            idx = umod(s2, row.len);
+            old_v = row[idx] else #outOfBounds -> 0;
+            cs[b]*.set(idx, val);
+            exp_sum' = exp_sum - old_v + val;
+        } else if op == 4 && row.len > 1 {
+            last_v = row[row.len - 1] else #outOfBounds -> 0;
+            cs[b]*.pop();
+            exp_sum' = exp_sum - last_v;
+            exp_cnt' = exp_cnt - 1;
+        } else {
+            cs[b]*.push(val);
+            exp_sum' = exp_sum + val;
+            exp_cnt' = exp_cnt + 1;
+        };
+        seed' = s2;
+    };
+    got_cnt = loop i {
+        initial .n = 0;
+        while i < st.cs.len;
+        n' = n + (st.cs[i] else #outOfBounds -> []).len;
+    }.n;
+    snap = st.cs[0] else #outOfBounds -> [];
+    cs_cow = st.cs;
+    cs_cow[0]*.push(12345);
+    cow_ok = ro_arr_checksum(snap, 17) == ro_arr_checksum(st.cs[0] else #outOfBounds -> [], 17)
+        && (cs_cow[0] else #outOfBounds -> []).len == snap.len + 1;
+    bs = loop k {
+        initial .b = BucketState(buckets: [[1], [2], [3], [4]], tag: "rc1", ops: 0);
+        while k < 64;
+        bk = b.buckets;
+        bk[umod(k * 7 + 3, 4)]*.push(k);
+        b' = b with { buckets = bk, ops = b.ops + 1 };
+    }.b;
+    chk(oracle_sum_all(st.cs) == st.exp_sum, 101)
+        + chk(got_cnt == st.exp_cnt, 102)
+        + chk(cow_ok, 103)
+        + chk(bs.ops == 64 && oracle_sum_all(bs.buckets) == 10 + 63 * 64 / 2 && bs.tag == "rc1", 104)
+}
+
+/// Group 2: Live native stack-local aggregate & borrowed read-only parameter stress.
+local test_live_stack_local_and_borrow_stress() -> int {
+    big: [int] = for i in 0..<128 { (i * 19 + 5) mod 251 };
+    nested: [[int]] = for r in 0..<6 { for c in 0..<16 { r * 17 + c } };
+    (exp_big, exp_nest) = (ro_arr_checksum(big, 11), ro_nested_sum(nested));
+    res = loop i {
+        initial .acc = 0;
+        initial .ok = true;
+        while i < 160;
+        sr = StackRec(a: i, b: i + 1, c: i * 2, d: i * 3);
+        loc = [sr.a, sr.b, sr.c, sr.d];
+        l_sum = (loc[0] else #outOfBounds -> 0)
+            + (loc[1] else #outOfBounds -> 0)
+            + (loc[2] else #outOfBounds -> 0)
+            + (loc[3] else #outOfBounds -> 0);
+        h1 = ro_arr_checksum(big, 11);
+        ok' = ok && l_sum == i * 7 + 1 && h1 == exp_big && ro_nested_sum(nested) == exp_nest;
+        acc' = (acc + l_sum + h1) mod 1000000007;
+    };
+    chk(res.ok && res.acc > 0 && big.len == 128 && nested.len == 6, 201)
+}
+
+local mk_arg(eid: ExprId) -> CallArg = CallArg(label: #none, value: eid, span: span_synthetic());
+
+local alloc_nm(a: AstArena, it: StringInterner, nm: Str) -> (AstArena, StringInterner, SymId, ExprId) {
+    (it1, sym) = interner_intern(it, nm);
+    (a1, eid) = arena_alloc_expr(a, #name(sym), span_synthetic());
+    (a1, it1, sym, eid)
+}
+
+local mk_mc(a: AstArena, r: ExprId, m: SymId, args: [CallArg]) -> (AstArena, ExprId) = arena_alloc_expr(
+    a,
+    #mutMethodCall(ExprMutMethodCall(receiver: r, method: m, args:)),
+    span_synthetic(),
+);
+
+/// Group 3: Real `check.swapout.auto_swapout_plan` randomized matrix + negative controls.
+local test_auto_swapout_plan_matrix() -> int {
+    (a1, it1, _, e_cs) = alloc_nm(arena_new(), interner_new(), "cs");
+    (a2, it2, _, e_c) = alloc_nm(a1, it1, "c");
+    (a3, it3, _, e_x) = alloc_nm(a2, it2, "x");
+    (it4, s_len) = interner_intern(it3, "len");
+    (it5, s_push) = interner_intern(it4, "push");
+    (it6, s_set) = interner_intern(it5, "set");
+    sp = span_synthetic();
+    (a4, e_ix) = arena_alloc_expr(a3, #index(ExprIndex(receiver: e_cs, index: e_c)), sp);
+    (a5, e_push) = mk_mc(a4, e_ix, s_push, [mk_arg(e_x)]);
+    (a6, e_set) = mk_mc(a5, e_ix, s_set, [mk_arg(e_c), mk_arg(e_x)]);
+    (a7, e_cslen) = arena_alloc_expr(a6, #field(ExprField(receiver: e_cs, field: s_len)), sp);
+    (a8, e_aa) = mk_mc(a7, e_ix, s_push, [mk_arg(e_cslen)]);
+    (a9, e_aix_r) = arena_alloc_expr(a8, #index(ExprIndex(receiver: e_ix, index: e_cslen)), sp);
+    (a10, e_ai) = mk_mc(a9, e_aix_r, s_push, [mk_arg(e_x)]);
+    ls = Set().insert("cs");
+    gl0: Set(Str) = Set();
+    eks: [SwapOutElemKind] = [
+        #array,
+        #boxedStruct,
+        #map,
+        #set,
+        #bytes,
+        #utf8String,
+        #rcBox,
+        #scalar,
+        #unboxedStruct,
+        #unknown,
+    ];
+    ek_ok = loop i {
+        initial .ok = true;
+        while i < 10 && ok;
+        ek = eks[i] else #outOfBounds -> #unknown;
+        exp_rc = i < 7;
+        p1 = plan_auto_swapout_builtin(a10, it6, e_push, ls, gl0, ek, #fallibleOpaque);
+        p2 = plan_auto_swapout_builtin(a10, it6, e_set, ls, gl0, ek, #fallibleOpaque);
+        ok' = swapout_elem_is_rc(ek) == exp_rc
+            && p1.eligible == exp_rc
+            && !p1.needs_restore_on_err
+            && p2.eligible == exp_rc
+            && if exp_rc { p2.needs_restore_on_err } else { p2.reject_reason is #nonRcElem };
+    }.ok;
+    p_aa = plan_auto_swapout_builtin(a10, it6, e_aa, ls, gl0, #array, #infallible);
+    p_ai = plan_auto_swapout_builtin(a10, it6, e_ai, ls, gl0, #array, #infallible);
+    p_gl = plan_auto_swapout_builtin(a10, it6, e_push, ls, Set().insert("cs"), #array, #infallible);
+    ctx = SwapOutContext(
+        loop_state: ls,
+        module_globals: gl0,
+        elem_kind: #array,
+        method_effect: #fallibleOpaque,
+    );
+    p_op = plan_auto_swapout(a10, it6, e_push, ctx);
+    path = peel_swapout_path(a10, it6, e_ix);
+    eff_ok = swapout_classify_builtin_method("push") is #infallible
+        && swapout_classify_builtin_method("set") is #fallibleRestitutable(_)
+        && swapout_effect_from_outcome(["oob"], false, ["oob"]) is #fallibleRestitutable(_)
+        && swapout_effect_from_outcome(["oob"], true, ["oob"]) is #fallibleOpaque;
+    chk(ek_ok, 301)
+        + chk(!p_aa.eligible && p_aa.reject_reason is #aliasedArg, 302)
+        + chk(!p_ai.eligible && p_ai.reject_reason is #aliasedIndex, 303)
+        + chk(!p_gl.eligible && p_gl.reject_reason is #nonLoopState, 304)
+        + chk(!p_op.eligible && p_op.reject_reason is #unrestorableErr, 305)
+        + chk(path.root_name == "cs" && path.index_depth == 1 && eff_ok, 306)
+}
+
+/// Group 4: Real `zir.rc_swapout_lower` 64-trial randomized differential heap simulator & unwind restitution.
+local test_zir_swapout_lower_sim_fuzz() -> int {
+    res = loop trial {
+        initial .seed = 31337;
+        initial .ok = true;
+        while trial < 64 && ok;
+        s1 = lcg(seed);
+        s2 = lcg(s1);
+        cards: [StaticCard] = [#unique, #dynamic, #knownShared, #borrowed, #scalar];
+        modes: [SwapSimMode] = [#simNormal, #simMethodErr, #simEarlyReturn, #simUnwindDrop];
+        card = cards[umod(s1, 5)] else #outOfBounds -> #scalar;
+        mode = modes[umod(s2, 4)] else #outOfBounds -> #simNormal;
+        need_rest = umod(s1, 2) == 0;
+        aliased = card == #knownShared || umod(trial, 7) == 0;
+        pl = SwapOutPlan(
+            eligible: true,
+            root_name: "cs",
+            method_name: if need_rest { "set" } else { "push" },
+            index_depth: 1,
+            has_field_proj: false,
+            needs_restore_on_err: need_rest,
+            reject_reason: #none,
+        );
+        atom_oob = sym_id(1);
+        no_atoms: [SymId] = [];
+        out_sum = outcome_summary_from_parts(if need_rest { [atom_oob] } else { no_atoms }, false);
+        req = ZirSwapOutLowerReq(
+            region: 0,
+            node: trial,
+            outer_val: 1,
+            idx_val: 2,
+            elem_val: 3,
+            elem_out_val: 4,
+            taken_flag_val: 5,
+            arg_vals: [6],
+            outer_card: card,
+            plan: pl,
+            outcome: out_sum,
+            covered_atoms: [atom_oob],
+            untouched_atoms: [atom_oob],
+            may_early_return: mode == #simEarlyReturn,
+        );
+        lo = zir_lower_auto_swapout(req);
+        (h1, e0) = swap_sim_alloc(swap_sim_heap_new(), false, [], 100 + trial);
+        (h2, e1) = swap_sim_alloc(h1, false, [], 200 + trial);
+        (h3, outer) = swap_sim_alloc(h2, true, [e0, e1], 0);
+        h4 = if aliased { swap_sim_dup(h3, outer) } else { h3 };
+        sim = sim_exec_zir_swapout(h4, lo, outer, 0, 500 + trial, mode);
+        fast_ok = if lo.uses_swapout && !aliased {
+            sim.used_fast_swapout
+                && sim.elem_rc_during_method == 1
+                && sim.slot_during_method == ZIR_SWAPOUT_SENTINEL
+                && sim.heap.cow_copies == 0
+                && !sim.sentinel_observed_after
+        } else { sim.used_cow_fallback && !sim.used_fast_swapout };
+        unw_fast = mode == #simUnwindDrop && sim.used_fast_swapout;
+        got_pay = swap_sim_payload(sim.heap, swap_sim_slot(sim.heap, sim.outer_out_id, 0));
+        pay_ok = if unw_fast { sim.outer_out_id == 0 && sim.heap.sentinel_drops_skipped >= 1 } else if mode
+            == #simNormal { got_pay == 600 + 2 * trial } else {
+            sim.restored_original && got_pay == 100 + trial
+        };
+        h_d1 = if unw_fast { sim.heap } else { swap_sim_drop(sim.heap, sim.outer_out_id) };
+        h_d2 = if aliased { swap_sim_drop(h_d1, outer) } else { h_d1 };
+        ok' = zir_verify_swapout_lowered(lo) && fast_ok && pay_ok && swap_sim_live_objects(h_d2) == 0;
+        seed' = s2;
+    };
+    chk(res.ok, 401)
+}
+
+local build_rc_elision_test_module() -> ZirModule {
+    sp = span_synthetic();
+    (inf, bf, af) = (edge_fact_typed(#int), edge_fact_typed(#bool), edge_fact_typed(#array(#int)));
+    afu = af with { alias = #unique };
+    (it1, s_ro) = interner_intern(interner_new(), "ro_len");
+    (it2, s_main) = interner_intern(it1, "main_lin");
+    (_, s_cs) = interner_intern(it2, "cs_skip");
+    (b1, f0, r0, p0) = unwrap_fn(
+        builder_begin_function(builder_new(), s_ro, [param_spec_new(af)], false, sp),
+    );
+    (b2, l0) = unwrap_val(builder_emit_prim(b1, r0, #arrayLen, [get_int(p0, 0, 0)], inf, sp));
+    b3 = unwrap_b(builder_set_region_results(b2, r0, [l0]));
+    (b4, f1, r1, p1) = unwrap_fn(builder_begin_function(b3, s_main, [param_spec_new(inf)], true, sp));
+    k = get_int(p1, 0, 0);
+    (b5, a0) = unwrap_val(builder_emit_prim(builder_set_entry(b4, f1), r1, #arrayMake, [k], afu, sp));
+    (b6, th, tp) = builder_create_region(b5, #thetaBody, [param_spec_new(afu), param_spec_new(inf)])
+        else #err(_) -> @sentinel ((builder_new(), 0, []));
+    (ta, tk) = (get_int(tp, 0, 0), get_int(tp, 1, 0));
+    (b7, c0) = unwrap_val(builder_emit_const(b6, th, #int(0), inf, sp));
+    (b8, a1) = unwrap_val(builder_emit_prim(b7, th, #arraySet, [ta, c0, tk], afu, sp));
+    (b9, a2) = unwrap_val(builder_emit_prim(b8, th, #arrayPush, [a1, tk], afu, sp));
+    (b10, cf) = unwrap_val(builder_emit_const(b9, th, #bool(false), bf, sp));
+    b11 = unwrap_b(builder_set_region_results(b10, th, [cf, a2, tk]));
+    (b12, _, to) = unwrap_vals(builder_emit_theta(b11, r1, th, [a0, k], [afu, inf], sp));
+    (b13, len1) = unwrap_val(builder_emit_prim(b12, r1, #arrayLen, [get_int(to, 0, 0)], inf, sp));
+    (b14, a_ro) = unwrap_val(builder_emit_prim(b13, r1, #arrayMake, [k], af, sp));
+    (b15, _, co) = unwrap_vals(builder_emit_apply(b14, r1, #direct(f0), [a_ro], [inf], sp));
+    (b16, tot) = unwrap_val(builder_emit_prim(b15, r1, #add, [len1, get_int(co, 0, 0)], inf, sp));
+    b17 = unwrap_b(builder_set_region_results(b16, r1, [tot]));
+    (b18, f2, r2, p2) = unwrap_fn(builder_begin_function(b17, s_cs, [param_spec_new(inf)], false, sp));
+    (b19, a_cs) = unwrap_val(builder_emit_prim(b18, r2, #arrayMake, [get_int(p2, 0, 0)], afu, sp));
+    (b20, l_cs) = unwrap_val(builder_emit_prim(b19, r2, #arrayLen, [a_cs], inf, sp));
+    builder_finish(unwrap_b(builder_set_region_results(b20, r2, [l_cs]))) with { cryptosafe_funcs = [f2] }
+}
+
+/// Group 5: Real `card1_elision`, `borrow_elision`, and `cow_inplace` verification + tamper negative
+/// controls.
+local test_zir_rc_elision_and_cow_inplace() -> int {
+    m = build_rc_elision_test_module();
+    match plan_module_rc(m) {
+        #err(_) -> 500,
+        #ok(rc) -> {
+            c1 = plan_card1_elision(m, rc);
+            c1_v = verify_card1_plan(m, rc, c1);
+            tampered = for s in c1.sites {
+                s with { card = #card1Linear, elide_header = true, header_bytes = 0, decline = #none }
+            };
+            c1_bad = verify_card1_plan(m, rc, c1 with { sites = tampered });
+            bp = plan_and_elide_borrowed_params(m, rc);
+            bp_v = verify_borrow_param_elision(m, rc, bp);
+            cw = specialize_cow_inplace(m, rc);
+            _st = strip_elided_rc_checks(cw);
+            chk(c1_v.ok && S1_RC_HDR_BYTES == 16 && c1.sites.len >= 3, 501)
+                + chk(!c1_bad.ok && c1_bad.errors.len >= 1, 502)
+                + chk(bp_v.ok && bp.stats.readonly_params_proved >= 1, 503)
+                + chk(cw.report.sets_specialized >= 1 && cw.report.pushes_specialized >= 1, 504)
+                + chk(cw.report.skipped_cryptosafe >= 1, 505)
+        },
+    }
+}
+
+local oracle_bp_tier(k: BpAggKind, n: int, m: int) -> BpPromoTier = if n <= 0 { #tierHeap } else if m
+    == BP_ESC_NONE {
+    (reg, stk) = if k == #aggSmallArray { (4, 64) } else { (8, 16) };
+    if n <= reg { #tierRegSroa } else if n <= stk { #tierStackFrame } else { #tierHeap }
+} else if m == BP_ESC_DYN_INDEX {
+    if n <= if k == #aggSmallArray { 64 } else { 16 } { #tierStackFrame } else { #tierHeap }
+} else if m == BP_ESC_E1_RETURN && k != #aggSmallArray && n >= 5 && n <= 16 { #tierSretSlot } else {
+    #tierHeap
+};
+
+local bp_op(k: int, d: int, a: int, b: int, im: int, fl: int, ak: BpAggKind, xs: [int]) -> BpInst = match k {
+    0 -> bp_nop() with { op = #opAllocHeap, dst = d, kind = ak, imm = im, flags = fl, args = xs },
+    1 -> bp_nop() with { op = #opRcDup, a = a },
+    2 -> bp_nop() with { op = #opRcDrop, a = a },
+    3 -> bp_nop() with { op = #opStoreField, a = a, b = b, imm = im, flags = fl },
+    4 -> bp_nop() with { op = #opLoadField, dst = d, a = a, imm = im, flags = fl },
+    _ -> bp_nop() with { op = #opReturn, a = a },
+};
+
+/// Group 6: Real `opt.beyond_perceus_escape_sroa` randomized tier oracle + SROA/stack/escape controls.
+local test_beyond_perceus_escape_sroa_fuzz() -> int {
+    arities = [0, 1, 4, 5, 8, 9, 16, 17, 64, 65];
+    masks = [
+        BP_ESC_NONE,
+        BP_ESC_DYN_INDEX,
+        BP_ESC_E1_RETURN,
+        BP_ESC_E2_HEAP_STORE,
+        BP_ESC_E3_CLOSURE,
+        BP_ESC_E4_NON_RO_CALL,
+        BP_ESC_E5_PORT,
+        BP_ESC_E6_LOOP_BACKEDGE,
+        BP_ESC_ALIASED,
+        BP_ESC_RC_CHILDREN,
+        BP_ESC_CRYPTOSAFE,
+    ];
+    mat_ok = loop i {
+        initial .ok = true;
+        while i < 110 && ok;
+        kind = match umod(i, 3) { 0 -> #aggStruct, 1 -> #aggTuple, _ -> #aggSmallArray };
+        ar = arities[umod(i / 3, arities.len)] else #outOfBounds -> 0;
+        mk = masks[umod(i, masks.len)] else #outOfBounds -> BP_ESC_NONE;
+        ok' = bp_classify_alloc(kind, ar, mk) == oracle_bp_tier(kind, ar, mk);
+    }.ok;
+    f_ok = BpFunc(
+        fn_id: 0,
+        param_count: 0,
+        is_cryptosafe: false,
+        sret_words: 0,
+        insts: [
+            bp_op(0, 0, -1, -1, 3, 0, #aggStruct, [10, 20, 30]),
+            bp_op(1, -1, 0, -1, 0, 0, #aggStruct, []),
+            bp_op(3, -1, 0, 77, 1, 0, #aggStruct, []),
+            bp_op(4, 3, 0, -1, 1, 0, #aggStruct, []),
+            bp_op(2, -1, 0, -1, 0, 0, #aggStruct, []),
+            bp_op(2, -1, 0, -1, 0, 0, #aggStruct, []),
+            bp_op(0, 1, -1, -1, 16, 0, #aggSmallArray, []),
+            bp_op(3, -1, 1, 55, 0, BP_FLAG_DYN_INDEX, #aggSmallArray, []),
+            bp_op(2, -1, 1, -1, 0, 0, #aggSmallArray, []),
+            bp_op(5, -1, 3, -1, 0, 0, #aggStruct, []),
+        ],
+    );
+    f_cs = BpFunc(
+        fn_id: 1,
+        param_count: 0,
+        is_cryptosafe: true,
+        sret_words: 0,
+        insts: [
+            bp_op(0, 0, -1, -1, 3, 0, #aggStruct, [1, 2, 3]),
+            bp_op(4, 1, 0, -1, 0, 0, #aggStruct, []),
+            bp_op(2, -1, 0, -1, 0, 0, #aggStruct, []),
+            bp_op(5, -1, 1, -1, 0, 0, #aggStruct, []),
+        ],
+    );
+    st = bp_optimize_module(BpModule(funcs: [f_ok, f_cs])).stats;
+    chk(mat_ok, 601)
+        + chk(st.verified_ok && st.tier1_reg_sroa == 1 && st.tier2_stack_promoted == 1, 602)
+        + chk(st.heap_allocs_before == 3 && st.heap_allocs_after == 1, 603)
+        + chk(st.rc_dups_before == 1 && st.rc_dups_after == 0, 604)
+        + chk(st.rc_drops_before == 4 && st.rc_drops_after == 1, 605)
+}
+
+/// Runs all 6 Perceus RC elision, stack-local/SROA, borrow, CoW-in-place, and swap-out stress groups.
+main() -> int {
+    test_live_swapout_rc1_oracle()
+        + test_live_stack_local_and_borrow_stress()
+        + test_auto_swapout_plan_matrix()
+        + test_zir_swapout_lower_sim_fuzz()
+        + test_zir_rc_elision_and_cow_inplace()
+        + test_beyond_perceus_escape_sroa_fuzz()
+}
