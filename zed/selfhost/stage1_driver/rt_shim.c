@@ -6864,6 +6864,9 @@ S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
     }
     int uniq = s1_is_unique(a);
     uint64_t meta = s1_chdr(a)->meta;
+    if (__builtin_expect((meta & (S1_ARR_META_PACKED_F32 | S1_ARR_META_UNBOXED)) != 0u, 0)) {
+        s1_rt_fatal("s1_arr_pop_checked", "cannot pop packed f32 or unboxed array via generic s1_arr_pop_checked");
+    }
     if (__builtin_expect((meta & S1_ARR_META_FLAT) != 0u, 1)) {
         int64_t nlen = a->len - 1;
         int64_t last = a->u.f.data[nlen];
@@ -7016,6 +7019,9 @@ S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
 
 int64_t s1_arr_slice(int64_t a_ptr, int64_t lo, int64_t hi) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
+    if (__builtin_expect((s1_chdr(a)->meta & (S1_ARR_META_PACKED_F32 | S1_ARR_META_UNBOXED)) != 0u, 0)) {
+        s1_rt_fatal("s1_arr_slice", "cannot slice packed f32 or unboxed array via generic s1_arr_slice");
+    }
     lo = s1_idx_clamp_i64(lo);
     hi = s1_idx_clamp_i64(hi);
     if (lo < 0) lo = 0;
@@ -7069,6 +7075,12 @@ static int64_t s1_unbox_scalar_pair_val(int64_t v) {
 
 int64_t s1_arr_concat(int64_t a_ptr, int64_t b_ptr) {
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
+    if (__builtin_expect(
+            ((s1_chdr(b)->meta & (S1_ARR_META_PACKED_F32 | S1_ARR_META_UNBOXED)) != 0u) ||
+            (a_ptr != 0 && (s1_chdr((const S1Arr *)(uintptr_t)a_ptr)->meta & (S1_ARR_META_PACKED_F32 | S1_ARR_META_UNBOXED)) != 0u),
+            0)) {
+        s1_rt_fatal("s1_arr_concat", "cannot concat packed f32 or unboxed array via generic s1_arr_concat");
+    }
     if (b->len == 0) {
         int64_t r = a_ptr != 0 ? a_ptr : s1_arr_empty();
         s1_rc_dup(r);
@@ -7168,9 +7180,16 @@ static inline int s1_f64_bits_cmp(int64_t ba, int64_t bb) {
     return 0;
 }
 
+int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr);
 int64_t s1_arr_eq_f64(int64_t a_ptr, int64_t b_ptr) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
+    if (__builtin_expect(
+            s1_arr_is_packed_f32(a) || s1_arr_is_packed_f32(b) ||
+            s1_arr_is_unboxed(a) || s1_arr_is_unboxed(b),
+            0)) {
+        return s1_arr_eq(a_ptr, b_ptr);
+    }
     if (a->len != b->len) return 0;
     for (int64_t i = 0; i < a->len; ++i) {
         if (!s1_f64_bits_eq(s1_arr_at(a, i), s1_arr_at(b, i))) return 0;
@@ -7533,6 +7552,12 @@ int64_t s1_arr_eq_typed(int64_t a_ptr, int64_t b_ptr, int64_t mode) {
     if (mode == 0 || mode == 1 || mode == 3) return s1_arr_eq(a_ptr, b_ptr);
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
+    if (__builtin_expect(
+            s1_arr_is_packed_f32(a) || s1_arr_is_packed_f32(b) ||
+            s1_arr_is_unboxed(a) || s1_arr_is_unboxed(b),
+            0)) {
+        return s1_arr_eq(a_ptr, b_ptr);
+    }
     if (a->len != b->len) return 0;
     uint32_t erc_a = s1_arr_elem_rc(a), erc_b = s1_arr_elem_rc(b);
     if (mode == 2 && !erc_a && !erc_b) return s1_arr_eq_f64(a_ptr, b_ptr);
@@ -17448,12 +17473,14 @@ int64_t s1_arr_stream_join(int64_t a_ptr, int64_t b_ptr) {
 
 static int s1_arr_is_event4_stream(const S1Arr *a) {
     if (a->len <= 0 || !s1_arr_elem_rc(a)) return 0;
-    int64_t v0 = s1_arr_at(a, 0);
-    if (!s1_is_live_heap_obj(v0)) return 0;
-    const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)v0);
-    if (s1_hdr_kind(h) != S1_KIND_BOX || s1_hdr_aux(h) != 4u) return 0;
-    /* Slot 0 (timestamp) and slot 3 (weight) must be non-RC integer words (not text/box/etc.). */
-    if ((s1_hdr_hi48(h) & 9ULL) != 0ULL) return 0;
+    for (int64_t i = 0; i < a->len; ++i) {
+        int64_t vi = s1_arr_at(a, i);
+        if (!s1_is_live_heap_obj(vi)) return 0;
+        const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)vi);
+        if (s1_hdr_kind(h) != S1_KIND_BOX || s1_hdr_aux(h) != 4u) return 0;
+        /* Slot 0 (timestamp) and slot 3 (weight) must be non-RC integer words (not text/box/etc.). */
+        if ((s1_hdr_hi48(h) & 9ULL) != 0ULL) return 0;
+    }
     return 1;
 }
 

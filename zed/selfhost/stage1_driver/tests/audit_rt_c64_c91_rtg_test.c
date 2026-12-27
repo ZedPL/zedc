@@ -1795,6 +1795,100 @@ static void test_c123_c124(void) {
     AUD_CHECK("C123/C124", s1_exact_live_objects() == live0, "C123/C124 zero leaks");
 }
 
+static void c70_pop_unboxed_child(void) {
+    int64_t u = s1_arr_unboxed_new(3, 4);
+    int64_t s0[3] = {100, 101, 102};
+    int64_t s1[3] = {200, 201, 202};
+    u = s1_arr_unboxed_push_n(u, 3, s0);
+    u = s1_arr_unboxed_push_n(u, 3, s1);
+    (void)s1_arr_pop_checked(u, 77);
+}
+
+static void c70_slice_packed_child(void) {
+    int64_t ws[2] = {s1_f64_to_bits(1.5), s1_f64_to_bits(2.5)};
+    int64_t pf = s1_arr_f32_from_f64_words(ws, 2);
+    (void)s1_arr_slice(pf, 0, 1);
+}
+
+static void c70_concat_unboxed_child(void) {
+    int64_t u1 = s1_arr_unboxed_new(3, 2);
+    int64_t u2 = s1_arr_unboxed_new(3, 2);
+    int64_t s0[3] = {10, 20, 30};
+    u1 = s1_arr_unboxed_push_n(u1, 3, s0);
+    u2 = s1_arr_unboxed_push_n(u2, 3, s0);
+    (void)s1_arr_concat(u1, u2);
+}
+
+static void test_c70_c73_w167_gaps(void) {
+    int64_t live0 = s1_exact_live_objects();
+
+    /* C70: s1_arr_eq_f64 & s1_arr_eq_typed on packed [f32] and @unboxed struct arrays */
+    int64_t ws1[2] = {s1_f64_to_bits(1.5), s1_f64_to_bits(2.5)};
+    int64_t ws3[2] = {s1_f64_to_bits(1.5), s1_f64_to_bits(9.5)};
+    int64_t pf1 = s1_arr_f32_from_f64_words(ws1, 2);
+    int64_t pf2 = s1_arr_f32_from_f64_words(ws1, 2);
+    int64_t pf3 = s1_arr_f32_from_f64_words(ws3, 2);
+    AUD_CHECK("C70", s1_arr_eq_f64(pf1, pf2) == 1 && s1_arr_eq_f64(pf1, pf3) == 0,
+              "s1_arr_eq_f64 delegates packed [f32] without crashing");
+    AUD_CHECK("C70", s1_arr_eq_typed(pf1, pf2, 2) == 1 && s1_arr_eq_typed(pf1, pf3, 2) == 0,
+              "s1_arr_eq_typed(mode=2) delegates packed [f32] without crashing");
+    s1_arr_f32_drop(pf1);
+    s1_arr_f32_drop(pf2);
+    s1_arr_f32_drop(pf3);
+
+    int64_t u1 = s1_arr_unboxed_new(3, 2);
+    int64_t u2 = s1_arr_unboxed_new(3, 2);
+    int64_t u3 = s1_arr_unboxed_new(3, 2);
+    int64_t sa[3] = {100, 101, 102};
+    int64_t sb[3] = {200, 201, 202};
+    int64_t sc[3] = {200, 201, 999};
+    u1 = s1_arr_unboxed_push_n(u1, 3, sa);
+    u1 = s1_arr_unboxed_push_n(u1, 3, sb);
+    u2 = s1_arr_unboxed_push_n(u2, 3, sa);
+    u2 = s1_arr_unboxed_push_n(u2, 3, sb);
+    u3 = s1_arr_unboxed_push_n(u3, 3, sa);
+    u3 = s1_arr_unboxed_push_n(u3, 3, sc);
+    AUD_CHECK("C70", s1_arr_eq_f64(u1, u2) == 1 && s1_arr_eq_f64(u1, u3) == 0,
+              "s1_arr_eq_f64 delegates @unboxed struct arrays and compares all fields");
+    AUD_CHECK("C70", s1_arr_eq_typed(u1, u2, 2) == 1 && s1_arr_eq_typed(u1, u3, 2) == 0,
+              "s1_arr_eq_typed(mode=2) delegates @unboxed struct arrays");
+    s1_rc_drop(u1);
+    s1_rc_drop(u2);
+    s1_rc_drop(u3);
+
+    /* C70: fail-closed traps on s1_arr_pop_checked, s1_arr_slice, s1_arr_concat */
+    int ec = 0, sig = 0;
+    run_in_child(c70_pop_unboxed_child, &ec, &sig);
+    AUD_CHECK("C70", sig == SIGABRT || ec != 0, "s1_arr_pop_checked refuses @unboxed array");
+    run_in_child(c70_slice_packed_child, &ec, &sig);
+    AUD_CHECK("C70", sig == SIGABRT || ec != 0, "s1_arr_slice refuses packed [f32] array");
+    run_in_child(c70_concat_unboxed_child, &ec, &sig);
+    AUD_CHECK("C70", sig == SIGABRT || ec != 0, "s1_arr_concat refuses @unboxed array");
+
+    /* C73: heterogeneous event4 array (elem 0 valid event4, elem 1 text timestamp) */
+    int64_t t0 = s1_box_alloc(4, 0);
+    int64_t *p0 = (int64_t *)(uintptr_t)t0;
+    p0[0] = 1; p0[1] = 10; p0[2] = 20; p0[3] = 1;
+    int64_t t1 = s1_box_alloc(4, 1);
+    int64_t *p1 = (int64_t *)(uintptr_t)t1;
+    p1[0] = s1_cstr_to_utf8((int64_t)(uintptr_t)"b1"); p1[1] = 4; p1[2] = 5; p1[3] = 6;
+    int64_t arr = s1_arr_push_rc(s1_arr_push_rc(s1_arr_empty(), t0, 1), t1, 1);
+    const S1Arr *ap = (const S1Arr *)(uintptr_t)arr;
+    AUD_CHECK("C73", s1_arr_is_event4_stream(ap) == 0,
+              "s1_arr_is_event4_stream rejects heterogeneous array with text timestamp at index 1");
+    int64_t w = s1_arr_window_late(arr, 2, 0);
+    int64_t wlen = s1_any_len(w);
+    int64_t first = wlen > 0 ? s1_arr_get_unchecked(w, 0) : 0;
+    uint32_t fkind = first != 0 ? s1_hdr_kind(s1_chdr((const void *)(uintptr_t)first)) : 0u;
+    AUD_CHECK("C73", wlen == 1 && fkind == S1_KIND_ARR,
+              "heterogeneous 4-tuple array chunks into 1 ARR window of 2 elements");
+    if (first != 0) s1_rc_drop(first);
+    s1_rc_drop(w);
+    s1_rc_drop(arr);
+
+    AUD_CHECK("C70/C73", s1_exact_live_objects() == live0, "C70/C73 w167 gap checks zero leaks");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--report") == 0) g_report_only = 1;
     test_c122_cold_bigint_fastpath();
@@ -1821,6 +1915,7 @@ int main(int argc, char **argv) {
     test_s142_small_floats();
     test_c115_c118();
     test_c123_c124();
+    test_c70_c73_w167_gaps();
 
     int64_t live = s1_exact_live_objects();
     AUD_CHECK("FINAL", live == 0, "final s1_exact_live_objects() must be 0");
