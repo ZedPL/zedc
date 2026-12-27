@@ -274,6 +274,14 @@ static void bytes_to_hex(const uint8_t *buf, size_t len, char *out) {
     out[len * 2] = '\0';
 }
 
+static int ct_bytes_eq(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint32_t diff = 0;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (uint32_t)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
 static int verify_nist_tc16(void) {
     static const uint8_t key[32] = {
         0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
@@ -307,7 +315,7 @@ static int verify_nist_tc16(void) {
     bytes_to_hex(ct, sizeof(ct), ct_hex);
     bytes_to_hex(tag, sizeof(tag), tag_hex);
     return strcmp(ct_hex, exp_ct) == 0 && strcmp(tag_hex, exp_tag) == 0 &&
-           memcmp(rt, pt, sizeof(pt)) == 0 && memcmp(rtag, tag, sizeof(tag)) == 0;
+           ct_bytes_eq(rt, pt, sizeof(pt)) && ct_bytes_eq(rtag, tag, sizeof(tag));
 }
 
 int main(int argc, char **argv) {
@@ -351,7 +359,7 @@ int main(int argc, char **argv) {
     aes256_gcm_crypt(key, iv, aad, AAD_BYTES, pt, ct, buf_bytes, 1, tag);
     aes256_gcm_crypt(key, iv, aad, AAD_BYTES, ct, dec, buf_bytes, 0, dtag);
 
-    int rt_ok = (memcmp(pt, dec, buf_bytes) == 0 && memcmp(tag, dtag, TAG_BYTES) == 0) ? 1 : 0;
+    int rt_ok = (ct_bytes_eq(pt, dec, buf_bytes) && ct_bytes_eq(tag, dtag, TAG_BYTES)) ? 1 : 0;
     uint64_t fnv = fnv1a_64_update(FNV64_OFFSET, ct, buf_bytes);
     fnv = fnv1a_64_update(fnv, tag, TAG_BYTES);
 

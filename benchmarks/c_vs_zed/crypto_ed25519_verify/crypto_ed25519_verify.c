@@ -300,18 +300,26 @@ static Sc sc_add_mod_l(Sc a, Sc b) {
         carry = sum >> 32;
     }
     for (int i = 0; i < 8; i++) {
-        uint64_t sub = L_WORDS[i] + borrow;
-        if (s.w[i] >= sub) { d.w[i] = s.w[i] - sub; borrow = 0ULL; }
-        else { d.w[i] = (1ULL << 32) + s.w[i] - sub; borrow = 1ULL; }
+        uint64_t t = (1ULL << 32) + s.w[i] - (L_WORDS[i] + borrow);
+        d.w[i] = t & M32;
+        borrow = 1ULL - (t >> 32);
     }
-    return (borrow == 0ULL) ? d : s;
+    uint64_t keep_s = borrow * M32;
+    for (int i = 0; i < 8; i++) {
+        d.w[i] = d.w[i] ^ (keep_s & (d.w[i] ^ s.w[i]));
+    }
+    return d;
 }
 
 static Sc sc_mul_mod_l(Sc a, Sc b_red) {
     Sc acc = {{0, 0, 0, 0, 0, 0, 0, 0}};
     for (int i = 255; i >= 0; i--) {
-        acc = sc_add_mod_l(acc, acc);
-        if (sc_bit(a, i) == 1) { acc = sc_add_mod_l(acc, b_red); }
+        Sc dbl = sc_add_mod_l(acc, acc);
+        Sc added = sc_add_mod_l(dbl, b_red);
+        uint64_t m = (uint64_t)sc_bit(a, i) * M32;
+        for (int j = 0; j < 8; j++) {
+            acc.w[j] = dbl.w[j] ^ (m & (dbl.w[j] ^ added.w[j]));
+        }
     }
     return acc;
 }
@@ -345,8 +353,9 @@ static uint64_t fnv64_bytes(uint64_t h, const uint8_t bs[32]) {
 }
 
 static int bytes_eq32(const uint8_t a[32], const uint8_t b[32]) {
-    for (int i = 0; i < 32; i++) { if (a[i] != b[i]) { return 0; } }
-    return 1;
+    uint32_t diff = 0;
+    for (int i = 0; i < 32; i++) { diff |= (uint32_t)(a[i] ^ b[i]); }
+    return diff == 0;
 }
 
 static int parse_pos_int(const char *s, int def_val) {
