@@ -1,0 +1,496 @@
+//! Pure-Zed (`PortCaps = []`) OS-independent path normalization, sandbox containment, buffered stdout/stderr
+//! line-buffering state machine, monotonic/wall clock duration arithmetic with ISO-8601 UTC formatting, and
+//! argv/env parser (`zed/prelude/rt_os/os_fs_stdio_clock.zed`).
+
+PortCaps = [];
+
+/// Path normalization and sandbox-containment error union.
+type PathErr = #emptyPath | #nulByte | #invalidUnc | #invalidDrive | #sandboxEscape;
+
+/// Canonical path root classification.
+type PathKind = #posixAbs | #posixRel | #winDrive | #winUnc;
+
+/// Normalized OS-independent path representation.
+struct NormPath { kind: PathKind, prefix: Utf8String, segments: [Utf8String], canonical: Utf8String }
+
+/// Output stream buffering discipline.
+type BufferMode = #unbuffered | #lineBuffered | #blockBuffered;
+
+/// Standard output stream identifier.
+type StreamKind = #stdout | #stderr;
+
+/// Pure state machine for a single buffered stdout/stderr stream.
+struct StreamBuf {
+    kind: StreamKind,
+    mode: BufferMode,
+    cap: int,
+    pending: Utf8String,
+    flushed: [Utf8String],
+    bytes_written: int,
+    flush_count: int,
+}
+
+/// Combined stdout/stderr buffering state.
+struct StdioState { out: StreamBuf, err: StreamBuf }
+
+/// Clock and duration arithmetic error union.
+type ClockErr = #negativeDuration | #clockOverflow | #clockUnderflow | #invalidTimestamp;
+
+/// Non-negative canonical duration (`secs >= 0`, `0 <= nanos < 1_000_000_000`).
+struct Duration { secs: int, nanos: int }
+
+/// Wall-clock instant relative to Unix epoch (`0 <= nanos < 1_000_000_000`).
+struct WallTime { unix_secs: int, nanos: int }
+
+/// Decomposed UTC civil date and time.
+struct UtcDateTime { year: int, month: int, day: int, hour: int, minute: int, second: int, nanos: int }
+
+/// Argv and environment parsing error union.
+type ArgEnvErr = #invalidEnvEntry | #invalidFlag | #missingFlagValue | #nulByte;
+
+/// Parsed command-line arguments (`program`, `(flag, value)` pairs, and `positionals`).
+struct ParsedArgs { program: Utf8String, flags: [(Utf8String, Utf8String)], positionals: [Utf8String] }
+
+/// Single parsed `KEY=VALUE` environment entry.
+struct EnvEntry { key: Utf8String, value: Utf8String }
+
+local NS_PER_SEC = 1000000000;
+
+local I64_MAX_VAL = 9223372036854775807;
+
+local bat(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local ssub(s: Utf8String, a: int, b: int) -> Utf8String = if a < 0
+    || b < a
+    || b > s.byte_len then "" else str_from_bytes(s.bytes().slice(a, b))
+    else #badEncoding -> @sentinel "";
+
+local sget(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local div_pos(a: int, d: int) -> int = a div d else #divByZero -> @sentinel 0;
+
+local mod_pos(a: int, d: int) -> int = a mod d else #divByZero -> @sentinel 0;
+
+local fdiv(a: int, d: int) -> int = div_pos(a, d) - (if mod_pos(a, d) < 0 then 1 else 0);
+
+local fmod(a: int, d: int) -> int = mod_pos(a, d) + (if mod_pos(a, d) < 0 then d else 0);
+
+local find_byte(s: Utf8String, start: int, target: int) -> int = loop i {
+    initial .pos = -1;
+    while start + i < s.byte_len && pos < 0;
+    pos' = if bat(s, start + i) == target then start + i else -1;
+}.pos;
+
+local has_nul(s: Utf8String) -> bool = find_byte(s, 0, 0) >= 0;
+
+local join_segs(segs: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+    initial .acc = "";
+    while i < segs.len;
+    acc' = if i == 0 then sget(segs, i) else acc ++ sep ++ sget(segs, i);
+}.acc;
+
+local split_path_segs(raw: Utf8String, start: int) -> [Utf8String] {
+    n = raw.byte_len;
+    loop i {
+        initial .segs: [Utf8String] = [];
+        initial .seg_start = start;
+        while start + i <= n;
+        idx = start + i;
+        b = if idx == n then 47 else bat(raw, idx);
+        is_cut = b == 47 || b == 92;
+        segs' = if is_cut && idx > seg_start then segs.push(ssub(raw, seg_start, idx)) else segs;
+        seg_start' = if is_cut then idx + 1 else seg_start;
+    }.segs
+}
+
+local build_canon(kind: PathKind, prefix: Utf8String, segs: [Utf8String]) -> Utf8String {
+    body = join_segs(segs, "/");
+    match kind {
+        #posixAbs -> if body.byte_len == 0 then "/" else "/" ++ body,
+        #posixRel -> if body.byte_len == 0 then "." else body,
+        #winDrive -> prefix ++ body,
+        #winUnc -> if body.byte_len == 0 then prefix else prefix ++ "/" ++ body,
+    }
+}
+
+local collapse_norm(kind: PathKind, pfx: Utf8String, raw_segs: [Utf8String], is_abs: bool) -> NormPath
+    | PathErr {
+    st = loop i {
+        initial .out: [Utf8String] = [];
+        initial .escaped = false;
+        while i < raw_segs.len && !escaped;
+        seg = sget(raw_segs, i);
+        is_up = seg == "..";
+        can_pop = out.len > 0 && sget(out, out.len - 1) != "..";
+        escaped' = is_up && !can_pop && is_abs;
+        out' = if seg == "." || escaped' then out else if is_up then if can_pop then for j in 0..<out.len
+            - 1 { sget(out, j) } else out.push("..") else out.push(seg);
+    };
+    if st.escaped { #sandboxEscape } else {
+        NormPath(kind:, prefix: pfx, segments: st.out, canonical: build_canon(kind, pfx, st.out))
+    }
+}
+
+/// Normalizes a POSIX, Windows drive, or Windows UNC path, collapsing `.`/`..` and rejecting root escapes.
+os_path_normalize(raw: Utf8String) -> NormPath | PathErr {
+    n = raw.byte_len;
+    if n == 0 { #emptyPath } else if has_nul(raw) { #nulByte } else {
+        b0 = bat(raw, 0);
+        b1 = if n >= 2 then bat(raw, 1) else 0;
+        b2 = if n >= 3 then bat(raw, 2) else 0;
+        is_unc = n >= 2 && (b0 == 92 && b1 == 92 || b0 == 47 && b1 == 47 && b2 != 47 && b2 != 92);
+        is_drv = n >= 2 && (b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122) && b1 == 58;
+        if is_unc {
+            all = split_path_segs(raw, 2);
+            s0 = sget(all, 0);
+            s1 = sget(all, 1);
+            bad = all.len < 2
+                || s0 == "."
+                || s0 == ".."
+                || s1 == "."
+                || s1 == ".."
+                || find_byte(s0, 0, 58) >= 0
+                || find_byte(s1, 0, 58) >= 0;
+            if bad { #invalidUnc } else {
+                collapse_norm(#winUnc, "//" ++ s0 ++ "/" ++ s1, for i in 2..<all.len { sget(all, i) }, true)
+            }
+        } else if is_drv {
+            if n > 2 && b2 != 47 && b2 != 92 { #invalidDrive } else {
+                u = if b0 >= 97 && b0 <= 122 then b0 - 32 else b0;
+                pfx = (if u >= 65 && u <= 90 then from_codepoint(u) else "") ++ ":/";
+                collapse_norm(#winDrive, pfx, split_path_segs(raw, if n >= 3 then 3 else 2), true)
+            }
+        } else if b0 == 47 || b0 == 92 { collapse_norm(#posixAbs, "/", split_path_segs(raw, 1), true) } else {
+            collapse_norm(#posixRel, "", split_path_segs(raw, 0), false)
+        }
+    }
+}
+
+/// Joins [rel] beneath [root], rejecting absolute/drive/UNC [rel] or `..` traversal escaping [root].
+os_path_sandbox_join(root: Utf8String, rel: Utf8String) -> NormPath | PathErr = match os_path_normalize(
+    root,
+) {
+    #emptyPath -> #emptyPath,
+    #nulByte -> #nulByte,
+    #invalidUnc -> #invalidUnc,
+    #invalidDrive -> #invalidDrive,
+    #sandboxEscape -> #sandboxEscape,
+    r -> match os_path_normalize(rel) {
+        #emptyPath -> #emptyPath,
+        #nulByte -> #nulByte,
+        #invalidUnc -> #invalidUnc,
+        #invalidDrive -> #invalidDrive,
+        #sandboxEscape -> #sandboxEscape,
+        c -> match c.kind {
+            #posixRel -> if c.segments.len > 0 && sget(c.segments, 0) == ".." { #sandboxEscape } else {
+                merged = loop i {
+                    initial .acc = r.segments;
+                    while i < c.segments.len;
+                    acc' = acc.push(sget(c.segments, i));
+                }.acc;
+                NormPath(
+                    kind: r.kind,
+                    prefix: r.prefix,
+                    segments: merged,
+                    canonical: build_canon(r.kind, r.prefix, merged),
+                )
+            },
+            _ -> #sandboxEscape,
+        },
+    },
+};
+
+/// Returns `true` iff normalized [candidate] resides inside or equals normalized [root].
+os_path_is_within(root: Utf8String, candidate: Utf8String) -> bool = match os_path_normalize(root) {
+    #emptyPath -> false,
+    #nulByte -> false,
+    #invalidUnc -> false,
+    #invalidDrive -> false,
+    #sandboxEscape -> false,
+    r -> match os_path_normalize(candidate) {
+        #emptyPath -> false,
+        #nulByte -> false,
+        #invalidUnc -> false,
+        #invalidDrive -> false,
+        #sandboxEscape -> false,
+        c -> if r.prefix != c.prefix || c.segments.len < r.segments.len then false else loop i {
+            initial .ok = true;
+            while i < r.segments.len && ok;
+            ok' = sget(r.segments, i) == sget(c.segments, i);
+        }.ok,
+    },
+};
+
+/// Renders normalized path [p] using Windows backslash separators.
+os_path_format_win(p: NormPath) -> Utf8String {
+    body = join_segs(p.segments, "\\");
+    match p.kind {
+        #posixAbs -> if body.byte_len == 0 then "\\" else "\\" ++ body,
+        #posixRel -> if body.byte_len == 0 then "." else body,
+        #winDrive -> ssub(p.prefix, 0, 2) ++ "\\" ++ body,
+        #winUnc -> {
+            rp = ssub(p.prefix, 2, p.prefix.byte_len);
+            si = find_byte(rp, 0, 47);
+            base = "\\\\" ++ ssub(rp, 0, si) ++ "\\" ++ ssub(rp, si + 1, rp.byte_len);
+            if body.byte_len == 0 then base else base ++ "\\" ++ body
+        },
+    }
+}
+
+/// Creates a new stream buffer with [kind], [mode], and positive capacity [cap].
+stream_buf_new(kind: StreamKind, mode: BufferMode, cap: int) -> StreamBuf = StreamBuf(
+    kind:,
+    mode:,
+    cap: if cap < 1 then 1 else cap,
+    pending: "",
+    flushed: [],
+    bytes_written: 0,
+    flush_count: 0,
+);
+
+/// Creates a default stdio state (line-buffered stdout, unbuffered stderr).
+stdio_new(out_cap: int, err_cap: int) -> StdioState = StdioState(
+    out: stream_buf_new(#stdout, #lineBuffered, out_cap),
+    err: stream_buf_new(#stderr, #unbuffered, err_cap),
+);
+
+/// Flushes any pending bytes in [b] into `b.flushed`.
+stream_buf_flush(b: StreamBuf) -> StreamBuf = if b.pending.byte_len == 0 then b else b with {
+    pending = "",
+    flushed = b.flushed.push(b.pending),
+    flush_count = b.flush_count + 1,
+};
+
+local flush_chunks(b: StreamBuf, buf: Utf8String, line_mode: bool) -> StreamBuf {
+    st = loop i {
+        initial .rem = buf;
+        initial .fl = b.flushed;
+        initial .fc = b.flush_count;
+        initial .done = false;
+        while !done && i <= buf.byte_len;
+        nl = if line_mode then find_byte(rem, 0, 10) else -1;
+        cut = if nl >= 0 then nl + 1 else if rem.byte_len >= b.cap then b.cap else 0;
+        fl' = if cut > 0 then fl.push(ssub(rem, 0, cut)) else fl;
+        rem' = if cut > 0 then ssub(rem, cut, rem.byte_len) else rem;
+        fc' = if cut > 0 then fc + 1 else fc;
+        done' = cut == 0;
+    };
+    b with { pending = st.rem, flushed = st.fl, flush_count = st.fc }
+}
+
+/// Writes [data] into stream buffer [b], advancing the buffering state machine.
+stream_buf_write(b: StreamBuf, data: Utf8String) -> StreamBuf = if data.byte_len == 0 { b } else {
+    b1 = b with { bytes_written = b.bytes_written + data.byte_len };
+    match b1.mode {
+        #unbuffered -> b1 with { flushed = b1.flushed.push(data), flush_count = b1.flush_count + 1 },
+        #lineBuffered -> flush_chunks(b1, b1.pending ++ data, true),
+        #blockBuffered -> flush_chunks(b1, b1.pending ++ data, false),
+    }
+};
+
+/// Writes [data] followed by `\n` into stream buffer [b].
+stream_buf_writeln(b: StreamBuf, data: Utf8String) -> StreamBuf = stream_buf_write(b, data ++ "\n");
+
+/// Writes [data] to `s.out`, `s.err`, or flushes both streams in [s].
+stdio_write_out(s: StdioState, data: Utf8String) -> StdioState = s with {
+    out = stream_buf_write(s.out, data),
+};
+
+stdio_write_err(s: StdioState, data: Utf8String) -> StdioState = s with {
+    err = stream_buf_write(s.err, data),
+};
+
+stdio_flush_all(s: StdioState) -> StdioState = s with {
+    out = stream_buf_flush(s.out),
+    err = stream_buf_flush(s.err),
+};
+
+/// Constructs a canonical `Duration` from total nanoseconds [ns] (`ns >= 0`).
+duration_from_ns(ns: int) -> Duration | ClockErr = if ns < 0 then #negativeDuration else Duration(
+    secs: div_pos(ns, NS_PER_SEC),
+    nanos: mod_pos(ns, NS_PER_SEC),
+);
+
+/// Converts [d] to total nanoseconds, failing with `#clockOverflow` on `i64` overflow.
+duration_to_ns(d: Duration) -> int | ClockErr = if d.secs < 0 || d.nanos < 0 || d.nanos >= NS_PER_SEC {
+    #negativeDuration
+} else {
+    max_secs = div_pos(I64_MAX_VAL - d.nanos, NS_PER_SEC);
+    if d.secs > max_secs then #clockOverflow else d.secs * NS_PER_SEC + d.nanos
+};
+
+/// Adds two durations with carry normalization and `i64` overflow detection.
+duration_add(a: Duration, b: Duration) -> Duration | ClockErr {
+    ns_sum = a.nanos + b.nanos;
+    carry = if ns_sum >= NS_PER_SEC then 1 else 0;
+    rem_ns = if carry == 1 then ns_sum - NS_PER_SEC else ns_sum;
+    if b.secs > I64_MAX_VAL - carry
+        || a.secs > I64_MAX_VAL - (b.secs + carry) then #clockOverflow else Duration(
+        secs: a.secs + b.secs + carry,
+        nanos: rem_ns,
+    )
+}
+
+/// Subtracts duration [b] from [a], returning `#clockUnderflow` if `a < b`.
+duration_sub(a: Duration, b: Duration) -> Duration | ClockErr = if a.secs < b.secs
+    || a.secs == b.secs && a.nanos < b.nanos then #clockUnderflow else if a.nanos >= b.nanos then Duration(
+    secs: a.secs - b.secs,
+    nanos: a.nanos - b.nanos,
+) else Duration(secs: a.secs - b.secs - 1, nanos: a.nanos + NS_PER_SEC - b.nanos);
+
+/// Computes elapsed monotonic duration between [start_ns] and [end_ns].
+mono_elapsed(start_ns: int, end_ns: int) -> Duration | ClockErr = if end_ns < start_ns {
+    #clockUnderflow
+} else { duration_from_ns(end_ns - start_ns) };
+
+/// Splits signed Unix epoch nanoseconds [unix_ns] into canonical `WallTime`.
+wall_from_ns(unix_ns: int) -> WallTime = WallTime(
+    unix_secs: fdiv(unix_ns, NS_PER_SEC),
+    nanos: fmod(unix_ns, NS_PER_SEC),
+);
+
+/// Converts [w] to UTC civil date/time using Howard Hinnant's exact civil-from-days algorithm.
+wall_to_utc(w: WallTime) -> UtcDateTime | #invalidTimestamp = if w.nanos < 0 || w.nanos >= NS_PER_SEC {
+    #invalidTimestamp
+} else {
+    days = fdiv(w.unix_secs, 86400);
+    rem = fmod(w.unix_secs, 86400);
+    min_rem = mod_pos(rem, 3600);
+    z = days + 719468;
+    era = fdiv(z, 146097);
+    doe = z - era * 146097;
+    yoe = div_pos(doe - div_pos(doe, 1460) + div_pos(doe, 36524) - div_pos(doe, 146096), 365);
+    doy = doe - (365 * yoe + div_pos(yoe, 4) - div_pos(yoe, 100));
+    mp = div_pos(5 * doy + 2, 153);
+    day = doy - div_pos(153 * mp + 2, 5) + 1;
+    month = if mp < 10 then mp + 3 else mp - 9;
+    year = if month <= 2 then yoe + era * 400 + 1 else yoe + era * 400;
+    if year < 0 || year > 9999 then #invalidTimestamp else UtcDateTime(
+        year:,
+        month:,
+        day:,
+        hour: div_pos(rem, 3600),
+        minute: div_pos(min_rem, 60),
+        second: mod_pos(min_rem, 60),
+        nanos: w.nanos,
+    )
+};
+
+local pad_uint(v: int, width: int) -> Utf8String = loop i {
+    initial .rem = if v < 0 then 0 else v;
+    initial .acc = "";
+    while i < width;
+    d = mod_pos(rem, 10);
+    acc' = (if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0") ++ acc;
+    rem' = div_pos(rem, 10);
+}.acc;
+
+/// Formats [dt] as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ` or with `.NNNNNNNNNZ`).
+utc_format_iso8601(dt: UtcDateTime, with_nanos: bool) -> Utf8String {
+    d = join_segs([pad_uint(dt.year, 4), pad_uint(dt.month, 2), pad_uint(dt.day, 2)], "-");
+    t = join_segs([pad_uint(dt.hour, 2), pad_uint(dt.minute, 2), pad_uint(dt.second, 2)], ":");
+    if with_nanos then d ++ "T" ++ t ++ "." ++ pad_uint(dt.nanos, 9) ++ "Z" else d ++ "T" ++ t ++ "Z"
+}
+
+/// Formats Unix epoch nanoseconds [unix_ns] directly as ISO-8601 UTC.
+wall_format_iso8601(unix_ns: int, with_nanos: bool) -> Utf8String | #invalidTimestamp = match wall_to_utc(
+    wall_from_ns(unix_ns),
+) {
+    #invalidTimestamp -> #invalidTimestamp,
+    dt -> utc_format_iso8601(dt, with_nanos),
+};
+
+/// Parses `argv` into program name, flags (`--k=v`, `--k v`, `-k v`, `--flag`, `--`), and positionals.
+os_argv_parse(argv: [Utf8String], value_flags: [Utf8String]) -> ParsedArgs | ArgEnvErr {
+    if argv.len == 0 { ParsedArgs(program: "", flags: [], positionals: []) } else if has_nul(sget(argv, 0)) {
+        #nulByte
+    } else {
+        st = loop step {
+            initial .idx = 1;
+            initial .lit = false;
+            initial .flags: [(Utf8String, Utf8String)] = [];
+            initial .pos: [Utf8String] = [];
+            initial .ec = 0;
+            while idx < argv.len && ec == 0 && step <= argv.len;
+            arg = sget(argv, idx);
+            is_dd = !lit && arg == "--";
+            is_long = !lit && !is_dd && arg.byte_len > 2 && bat(arg, 0) == 45 && bat(arg, 1) == 45;
+            is_short = !lit
+                && !is_dd
+                && !is_long
+                && arg.byte_len == 2
+                && bat(arg, 0) == 45
+                && bat(arg, 1) != 45;
+            eq = if is_long then find_byte(arg, 2, 61) else -1;
+            k = if is_long then if eq > 2 then ssub(arg, 2, eq) else ssub(
+                arg,
+                2,
+                arg.byte_len,
+            ) else if is_short then ssub(arg, 1, 2) else "";
+            takes_v = (is_long && eq < 0 || is_short) && value_flags.where(x -> x == k).len > 0;
+            miss_v = takes_v && idx + 1 >= argv.len;
+            nxt = if takes_v && !miss_v then sget(argv, idx + 1) else "";
+            ec' = if has_nul(arg) || has_nul(nxt) then 3 else if is_long
+                && eq == 2 then 1 else if miss_v then 2 else 0;
+            lit' = lit || is_dd;
+            flags' = if ec' != 0 || lit || is_dd || !is_long && !is_short then flags else if is_long
+                && eq > 2 then flags.push(
+                (k, ssub(arg, eq + 1, arg.byte_len)),
+            ) else if takes_v then flags.push((k, nxt)) else flags.push((k, "true"));
+            pos' = if ec' == 0 && (lit || !is_dd && !is_long && !is_short) then pos.push(arg) else pos;
+            idx' = if takes_v && !miss_v then idx + 2 else idx + 1;
+        };
+        if st.ec == 3 then #nulByte else if st.ec == 1 then #invalidFlag else if st.ec
+            == 2 then #missingFlagValue else ParsedArgs(
+            program: sget(argv, 0),
+            flags: st.flags,
+            positionals: st.pos,
+        )
+    }
+}
+
+/// Looks up the last-wins value for flag [name] in [pa].
+os_argv_get_flag(pa: ParsedArgs, name: Utf8String) -> Utf8String | #notFound {
+    st = loop i {
+        initial .found = false;
+        initial .val = "";
+        while i < pa.flags.len;
+        pair = pa.flags[i] else #outOfBounds -> @sentinel (("", ""));
+        hit = pair[0] == name;
+        found' = if hit then true else found;
+        val' = if hit then pair[1] else val;
+    };
+    if st.found then st.val else #notFound
+}
+
+/// Parses `KEY=VALUE` environment entries, rejecting NUL bytes, missing `=`, or empty keys.
+os_env_parse(raw_entries: [Utf8String]) -> [EnvEntry] | ArgEnvErr {
+    st = loop i {
+        initial .out: [EnvEntry] = [];
+        initial .ec = 0;
+        while i < raw_entries.len && ec == 0;
+        raw = sget(raw_entries, i);
+        eq = find_byte(raw, 0, 61);
+        ec' = if has_nul(raw) then 1 else if eq <= 0 then 2 else 0;
+        out' = if ec' == 0 then out.push(
+            EnvEntry(key: ssub(raw, 0, eq), value: ssub(raw, eq + 1, raw.byte_len)),
+        ) else out;
+    };
+    if st.ec == 1 then #nulByte else if st.ec == 2 then #invalidEnvEntry else st.out
+}
+
+/// Retrieves the last-wins environment value for [key] from [entries].
+os_env_get(entries: [EnvEntry], key: Utf8String) -> Utf8String | #notFound = if key.byte_len == 0
+    || has_nul(key)
+    || find_byte(key, 0, 61) >= 0 { #notFound } else {
+    st = loop i {
+        initial .found = false;
+        initial .val = "";
+        while i < entries.len;
+        e = entries[i] else #outOfBounds -> @sentinel EnvEntry(key: "", value: "");
+        hit = e.key == key;
+        found' = if hit then true else found;
+        val' = if hit then e.value else val;
+    };
+    if st.found then st.val else #notFound
+};
