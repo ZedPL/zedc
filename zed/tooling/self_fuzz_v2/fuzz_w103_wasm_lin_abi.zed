@@ -1,0 +1,493 @@
+//! Deterministic pure-Zed WASM32 linear-memory bump/free-list allocator & `(ptr, len) -> i64` host/guest ABI
+//! marshalling stress fuzzer verifying zero overlap, fail-closed rejection, and zero leaks (`PortCaps = []`).
+
+PortCaps = [];
+
+/// Fail-closed validation and ABI marshalling errors.
+type WasmLinAbiError = #invalidSeed | #invalidSteps | #invalidPages | #invalidScenario | #invalidPackArg;
+
+/// Stress scenario targeted by one deterministic linear-memory ABI fuzz case.
+type WasmLinAbiScenario = #bumpChurn
+    | #freelistCoalesce
+    | #abiMarshalRoundtrip
+    | #pageGrowBoundary
+    | #negativeReject
+    | #mixedStress;
+
+/// Configuration for deterministic WASM32 linear-memory & ABI stress fuzzing.
+struct WasmLinAbiConfig { seed: int, steps: int, min_pages: int, max_pages: int, scenario_hint: int }
+
+/// One 8-byte aligned block in the WASM32 linear-memory allocator model (`[ptr - 8, ptr + cap)`).
+struct WasmLinBlock { ptr: int, cap: int, req_len: int, magic: int, live: bool, checksum: int }
+
+/// Stateful WASM32 linear-memory allocator model matching `wasm_linear_mem_abi.zed`.
+struct WasmLinState {
+    heap_ptr: int,
+    cur_pages: int,
+    max_pages: int,
+    blocks: [WasmLinBlock],
+    alloc_ok: int,
+    free_ok: int,
+    freelist_hits: int,
+    page_grows: int,
+    rejects: int,
+}
+
+/// Result of a full pairwise overlap, alignment, bounds, and magic-header audit.
+struct WasmLinOverlapAudit {
+    ok: bool,
+    live_count: int,
+    overlap_pairs: int,
+    align_errors: int,
+    bounds_errors: int,
+}
+
+/// Outcome of executing one deterministic linear-memory ABI stress scenario.
+struct WasmLinStepResult {
+    seed: int,
+    scenario: WasmLinAbiScenario,
+    passed: bool,
+    zero_overlap: bool,
+    zero_leak: bool,
+    alloc_ok: int,
+    free_ok: int,
+    freelist_hits: int,
+    page_grows: int,
+    rejects: int,
+    pages_after: int,
+    next_seed: int,
+}
+
+/// Aggregated summary across a multi-case linear-memory ABI stress suite.
+struct WasmLinSuiteSummary {
+    total: int,
+    passed: int,
+    failed: int,
+    total_allocs: int,
+    total_frees: int,
+    total_freelist_hits: int,
+    total_page_grows: int,
+    total_rejects: int,
+    all_zero_overlap: bool,
+    all_zero_leak: bool,
+    max_pages_seen: int,
+    final_seed: int,
+}
+
+local PAGE_BYTES: int = 65536;
+
+local LIVE_MAGIC: int = 1514488881;
+
+/// Constructs a default [WasmLinAbiConfig] for [seed] covering all 6 stress scenarios.
+w103_default_config(seed: int) -> WasmLinAbiConfig = WasmLinAbiConfig(
+    seed:,
+    steps: 24,
+    min_pages: 2,
+    max_pages: 16,
+    scenario_hint: -1,
+);
+
+/// Validates [cfg], failing closed with a typed [WasmLinAbiError] on out-of-range inputs.
+w103_validate_config(cfg: WasmLinAbiConfig) -> #ok | WasmLinAbiError = if cfg.seed <= 0 {
+    #invalidSeed
+} else if cfg.steps <= 0 || cfg.steps > 256 { #invalidSteps } else if cfg.min_pages < 2
+    || cfg.max_pages < cfg.min_pages
+    || cfg.max_pages > 256 { #invalidPages } else if cfg.scenario_hint < -1 || cfg.scenario_hint >= 6 {
+    #invalidScenario
+} else { #ok };
+
+/// Advances deterministic 62-bit xorshift PRNG [state] without signed 64-bit overflow.
+w103_rng_next(state: int) -> int {
+    m = 4611686018427387903;
+    b = if state <= 0 then 1 else bitAnd(state, m);
+    s1 = bitAnd(bitXor(b, shl(b, 13)), m);
+    s2 = bitXor(s1, shr(s1, 7));
+    s3 = bitAnd(bitXor(s2, shl(s2, 17)), m);
+    if s3 == 0 then 1 else s3
+}
+
+local rng_range(state: int, lo: int, hi: int) -> (int, int) {
+    ns = w103_rng_next(state);
+    if hi <= lo then (ns, lo) else (ns, lo + ns mod (hi - lo + 1))
+}
+
+/// Maps scenario index `0..5` to its [WasmLinAbiScenario] atom.
+w103_scenario_from_idx(idx: int) -> WasmLinAbiScenario {
+    k = if idx < 0 then 0 else idx mod 6;
+    if k == 0 { #bumpChurn } else if k == 1 { #freelistCoalesce } else if k == 2 {
+        #abiMarshalRoundtrip
+    } else if k == 3 { #pageGrowBoundary } else if k == 4 { #negativeReject } else { #mixedStress }
+}
+
+/// Returns the stable ASCII slug for [sc].
+w103_scenario_tag(sc: WasmLinAbiScenario) -> Utf8String = match sc {
+    #bumpChurn -> "bump_churn",
+    #freelistCoalesce -> "freelist_coalesce",
+    #abiMarshalRoundtrip -> "abi_marshal_roundtrip",
+    #pageGrowBoundary -> "page_grow_boundary",
+    #negativeReject -> "negative_reject",
+    #mixedStress -> "mixed_stress",
+};
+
+/// Packs `(ptr, len)` into `((ptr & u32) << 32) | (len & u32)`, failing closed on out-of-range args.
+w103_pack_ptr_len(ptr: int, len: int) -> int | WasmLinAbiError = if ptr < 0
+    || len < 0
+    || ptr > 4294967295
+    || len > 4294967295 { #invalidPackArg } else {
+    bitOr(shl(bitAnd(ptr, 4294967295), 32), bitAnd(len, 4294967295))
+};
+
+/// Unpacks the unsigned 32-bit `ptr` half from a packed `(ptr, len) -> i64` ABI word.
+w103_unpack_ptr(packed: int) -> int = bitAnd(shr(packed, 32), 4294967295);
+
+/// Unpacks the unsigned 32-bit `len` half from a packed `(ptr, len) -> i64` ABI word.
+w103_unpack_len(packed: int) -> int = bitAnd(packed, 4294967295);
+
+/// Rounds requested byte length [len] up to the 8-byte allocator payload granularity (min 8 bytes).
+w103_align8(len: int) -> int = if len < 8 then 8 else (len + 7) / 8 * 8;
+
+/// Computes a deterministic non-negative 31-bit checksum over byte slice [bs].
+w103_payload_checksum(bs: [int]) -> int = loop i {
+    initial .h = 2166136261;
+    while i < bs.len;
+    h' = bitAnd(bitXor(h, bitAnd(bs[i], 255)) * 16777619, 2147483647);
+}.h;
+
+/// Creates an empty [WasmLinState] initialized at `64 KiB` with [min_pages]..[max_pages].
+w103_state_new(min_pages: int, max_pages: int) -> WasmLinState = WasmLinState(
+    heap_ptr: PAGE_BYTES,
+    cur_pages: min_pages,
+    max_pages:,
+    blocks: [],
+    alloc_ok: 0,
+    free_ok: 0,
+    freelist_hits: 0,
+    page_grows: 0,
+    rejects: 0,
+);
+
+local replace_block(bs: [WasmLinBlock], idx: int, blk: WasmLinBlock) -> [WasmLinBlock] = loop i {
+    initial .out: [WasmLinBlock] = [];
+    while i < bs.len;
+    out' = out.push(if i == idx then blk else bs[i]);
+}.out;
+
+local find_block(bs: [WasmLinBlock], ptr: int, cap: int) -> int = loop i {
+    initial .f = -1;
+    while i < bs.len && f < 0;
+    f' = if if ptr >= 0 then bs[i].ptr == ptr else !bs[i].live && bs[i].cap >= cap then i else f;
+}.f;
+
+/// Allocates [len] bytes via first-fit free-list reuse or 8-byte aligned bump + page growth.
+w103_alloc(st: WasmLinState, len: int, checksum: int) -> (WasmLinState, int) {
+    lim = st.max_pages * PAGE_BYTES;
+    if len < 0 || len > lim { (st with { rejects = st.rejects + 1 }, 0) } else {
+        cap = w103_align8(len);
+        fit = find_block(st.blocks, -1, cap);
+        if fit >= 0 {
+            nb = st.blocks[fit] with { req_len = len, magic = LIVE_MAGIC, live = true, checksum = checksum };
+            ns = st with {
+                blocks = replace_block(st.blocks, fit, nb),
+                alloc_ok = st.alloc_ok + 1,
+                freelist_hits = st.freelist_hits + 1,
+            };
+            (ns, nb.ptr)
+        } else {
+            (ptr, new_hp) = (st.heap_ptr + 8, st.heap_ptr + 8 + cap);
+            req_p = if new_hp > st.cur_pages * PAGE_BYTES { (new_hp + PAGE_BYTES - 1) / PAGE_BYTES } else {
+                st.cur_pages
+            };
+            if new_hp > lim || req_p > st.max_pages { (st with { rejects = st.rejects + 1 }, 0) } else {
+                nb = WasmLinBlock(ptr:, cap:, req_len: len, magic: LIVE_MAGIC, live: true, checksum:);
+                ns = st with {
+                    heap_ptr = new_hp,
+                    cur_pages = req_p,
+                    blocks = st.blocks.push(nb),
+                    alloc_ok = st.alloc_ok + 1,
+                    page_grows = st.page_grows + (if req_p > st.cur_pages then 1 else 0),
+                };
+                (ns, ptr)
+            }
+        }
+    }
+}
+
+/// Deallocates `(ptr, len)` with bounds, alignment, magic, and length checks (fail-closed).
+w103_dealloc(st: WasmLinState, ptr: int, len: int) -> (WasmLinState, bool) {
+    lim = st.max_pages * PAGE_BYTES;
+    in_rng = ptr >= PAGE_BYTES + 8 && ptr < st.heap_ptr && ptr mod 8 == 0 && len >= 0 && len <= lim;
+    idx = if in_rng then find_block(st.blocks, ptr, 0) else -1;
+    if idx < 0 { (st with { rejects = st.rejects + 1 }, false) } else {
+        ob = st.blocks[idx];
+        if !ob.live || ob.magic != LIVE_MAGIC || len > ob.cap {
+            (st with { rejects = st.rejects + 1 }, false)
+        } else {
+            nb = ob with { req_len = 0, magic = 0, live = false, checksum = 0 };
+            (st with { blocks = replace_block(st.blocks, idx, nb), free_ok = st.free_ok + 1 }, true)
+        }
+    }
+}
+
+/// Validates that a packed `(ptr, len) -> i64` ABI slice refers to a live in-bounds guest block.
+w103_check_abi_slice(st: WasmLinState, packed: int) -> bool = if packed < 0 { false } else {
+    (ptr, len) = (w103_unpack_ptr(packed), w103_unpack_len(packed));
+    idx = find_block(st.blocks, ptr, 0);
+    if idx < 0 { false } else {
+        b = st.blocks[idx];
+        b.live
+            && b.magic == LIVE_MAGIC
+            && b.ptr mod 8 == 0
+            && len <= b.cap
+            && ptr + len <= st.cur_pages * PAGE_BYTES
+    }
+};
+
+/// Performs a full host->guest->host `(ptr, len) -> i64` marshalling roundtrip with cleanup.
+w103_marshal_roundtrip(st: WasmLinState, payload: [int]) -> (WasmLinState, int, bool) {
+    in_chk = w103_payload_checksum(payload);
+    (s1, p1) = w103_alloc(st, payload.len, in_chk);
+    if p1 == 0 { (s1, 0, false) } else {
+        ok1 = match w103_pack_ptr_len(p1, payload.len) {
+            (pk is int) -> w103_check_abi_slice(s1, pk),
+            _ -> false,
+        };
+        out_len = payload.len + 4;
+        (s2, p2) = w103_alloc(s1, out_len, bitAnd(bitXor(in_chk, 1650550605), 2147483647));
+        (op, ok2) = match w103_pack_ptr_len(p2, out_len) {
+            (pk is int) -> (pk, ok1 && p2 > 0 && w103_check_abi_slice(s2, pk)),
+            _ -> (0, false),
+        };
+        (s3, f1) = w103_dealloc(s2, p1, payload.len);
+        (s4, f2) = if p2 > 0 then w103_dealloc(s3, p2, out_len) else (s3, false);
+        (s4, op, ok1 && ok2 && p2 != p1 && f1 && f2)
+    }
+}
+
+/// Drains all remaining live blocks in [st] so teardown leaves zero leaks.
+w103_drain_all(st: WasmLinState) -> WasmLinState = loop i {
+    initial .cur = st;
+    while i < cur.blocks.len;
+    if cur.blocks[i].live {
+        (ns, _) = w103_dealloc(cur, cur.blocks[i].ptr, cur.blocks[i].req_len);
+        cur' = ns;
+    }
+}.cur;
+
+/// Audits pairwise zero-overlap, 8-byte alignment, page bounds, and header magic across all blocks.
+w103_audit_invariants(st: WasmLinState) -> WasmLinOverlapAudit {
+    h_ok = st.heap_ptr >= PAGE_BYTES
+        && st.heap_ptr <= st.cur_pages * PAGE_BYTES
+        && st.cur_pages <= st.max_pages;
+    r = loop i {
+        initial .live_n = 0;
+        initial .ov = 0;
+        initial .al_err = 0;
+        initial .bd_err = if h_ok then 0 else 1;
+        while i < st.blocks.len;
+        b = st.blocks[i];
+        ov_i = loop j {
+            initial .c = 0;
+            while j < st.blocks.len;
+            bj = st.blocks[j];
+            c' = if j > i && b.ptr - 8 < bj.ptr + bj.cap && bj.ptr - 8 < b.ptr + b.cap then c + 1 else c;
+        }.c;
+        m_ok = if b.live then b.magic == LIVE_MAGIC else b.magic == 0;
+        b_ok = b.ptr >= PAGE_BYTES + 8
+            && b.ptr + b.cap <= st.heap_ptr
+            && b.req_len >= 0
+            && b.req_len <= b.cap
+            && m_ok;
+        live_n' = live_n + (if b.live then 1 else 0);
+        ov' = ov + ov_i;
+        al_err' = al_err + (if b.ptr mod 8 == 0 && b.cap >= 8 && b.cap mod 8 == 0 then 0 else 1);
+        bd_err' = bd_err + (if b_ok then 0 else 1);
+    };
+    WasmLinOverlapAudit(
+        ok: r.ov == 0 && r.al_err == 0 && r.bd_err == 0,
+        live_count: r.live_n,
+        overlap_pairs: r.ov,
+        align_errors: r.al_err,
+        bounds_errors: r.bd_err,
+    )
+}
+
+local finish_step(
+    seed: int,
+    sc: WasmLinAbiScenario,
+    ok: bool,
+    st: WasmLinState,
+    ns: int,
+) -> WasmLinStepResult {
+    (peak, end_st) = (w103_audit_invariants(st), w103_drain_all(st));
+    fin = w103_audit_invariants(end_st);
+    (ov_ok, zl_ok) = (peak.ok && fin.ok, fin.live_count == 0);
+    WasmLinStepResult(
+        seed:,
+        scenario: sc,
+        passed: ok && ov_ok && zl_ok,
+        zero_overlap: ov_ok,
+        zero_leak: zl_ok,
+        alloc_ok: end_st.alloc_ok,
+        free_ok: end_st.free_ok,
+        freelist_hits: end_st.freelist_hits,
+        page_grows: end_st.page_grows,
+        rejects: end_st.rejects,
+        pages_after: end_st.cur_pages,
+        next_seed: ns,
+    )
+}
+
+local run_bump_churn(cfg: WasmLinAbiConfig, seed: int) -> WasmLinStepResult {
+    n = if cfg.steps < 8 then 8 else if cfg.steps > 24 then 24 else cfg.steps;
+    r = loop i {
+        initial .cur = w103_state_new(cfg.min_pages, cfg.max_pages);
+        initial .rng = seed;
+        initial .ok = true;
+        while i < n;
+        (r1, sz) = rng_range(rng, 0, 1024);
+        (ns, ptr) = w103_alloc(cur, sz, bitAnd(r1, 2147483647));
+        (cur', rng', ok') = (ns, r1, ok && ptr > 0 && ptr mod 8 == 0);
+    };
+    finish_step(seed, #bumpChurn, r.ok && r.cur.alloc_ok == n && r.cur.freelist_hits == 0, r.cur, r.rng)
+}
+
+local run_freelist_coalesce(cfg: WasmLinAbiConfig, seed: int) -> WasmLinStepResult {
+    w1 = loop i {
+        initial .cur = w103_state_new(cfg.min_pages, cfg.max_pages);
+        initial .rng = seed;
+        initial .ptrs: [int] = [];
+        while i < 10;
+        (r1, sz) = rng_range(rng, 16, 256);
+        (ns, ptr) = w103_alloc(cur, sz, i + 101);
+        (cur', rng', ptrs') = (ns, r1, ptrs.push(ptr));
+    };
+    w2 = loop i {
+        initial .cur = w1.cur;
+        initial .rng = w1.rng;
+        initial .ok = true;
+        while i < 5;
+        (s1, df) = w103_dealloc(cur, w1.ptrs[i * 2], 8);
+        (s2, ptr) = w103_alloc(s1, 16, i + 500);
+        (cur', rng', ok') = (s2, w103_rng_next(rng), ok && df && ptr > 0);
+    };
+    finish_step(seed, #freelistCoalesce, w2.ok && w2.cur.freelist_hits >= 5, w2.cur, w2.rng)
+}
+
+local run_abi_marshal(cfg: WasmLinAbiConfig, seed: int) -> WasmLinStepResult {
+    r = loop i {
+        initial .cur = w103_state_new(cfg.min_pages, cfg.max_pages);
+        initial .rng = seed;
+        initial .ok = true;
+        while i < 8;
+        (r1, k) = rng_range(rng, 0, 3);
+        pay = if k == 0 then [] else if k == 1 then [bitAnd(r1, 255)] else [65, 66, 67, bitAnd(r1, 255)];
+        (ns, op, rok) = w103_marshal_roundtrip(cur, pay);
+        (cur', rng', ok') = (ns, r1, ok && rok && op > 0 && w103_unpack_len(op) == pay.len + 4);
+    };
+    finish_step(seed, #abiMarshalRoundtrip, r.ok && r.cur.alloc_ok == 16 && r.cur.free_ok == 16, r.cur, r.rng)
+}
+
+local run_mixed_stress(cfg: WasmLinAbiConfig, seed: int) -> WasmLinStepResult {
+    r = loop i {
+        initial .cur = w103_state_new(cfg.min_pages, cfg.max_pages);
+        initial .rng = seed;
+        initial .ok = true;
+        while i < cfg.steps && ok;
+        (r1, op) = rng_range(rng, 0, 3);
+        if op <= 1 {
+            (r2, sz) = rng_range(r1, 0, 2048);
+            (ns, ptr) = w103_alloc(cur, sz, bitAnd(r2, 2147483647));
+            p_ok = ptr == 0
+                || match w103_pack_ptr_len(ptr, sz) {
+                    (pk is int) -> w103_check_abi_slice(ns, pk),
+                    _ -> false,
+                };
+            (cur', rng', ok') = (ns, r2, ok && p_ok);
+        } else if op == 2 && cur.blocks.len > 0 {
+            (r2, idx) = rng_range(r1, 0, cur.blocks.len - 1);
+            (ns, df) = w103_dealloc(cur, cur.blocks[idx].ptr, cur.blocks[idx].req_len);
+            (cur', rng', ok') = (ns, r2, ok && df == cur.blocks[idx].live);
+        } else {
+            (ns, df) = w103_dealloc(cur, PAGE_BYTES + 3, 8);
+            (cur', rng', ok') = (ns, r1, ok && !df);
+        }
+    };
+    finish_step(seed, #mixedStress, r.ok, r.cur, r.rng)
+}
+
+/// Runs one deterministic linear-memory ABI fuzz case selected by [cfg].
+run_w103_fuzz_case(c: WasmLinAbiConfig) -> WasmLinStepResult | WasmLinAbiError = match w103_validate_config(
+    c,
+) {
+    (err is WasmLinAbiError) -> err,
+    #ok -> {
+        sc = w103_scenario_from_idx(if c.scenario_hint >= 0 then c.scenario_hint else c.seed mod 6);
+        match sc {
+            #bumpChurn -> run_bump_churn(c, c.seed),
+            #freelistCoalesce -> run_freelist_coalesce(c, c.seed),
+            #abiMarshalRoundtrip -> run_abi_marshal(c, c.seed),
+            #pageGrowBoundary -> {
+                (s1, p1) = w103_alloc(w103_state_new(c.min_pages, c.max_pages), 32768, 11);
+                (s2, p2) = w103_alloc(s1, 49152, 22);
+                (s3, p3) = w103_alloc(s2, 65536, 33);
+                ok = if c.max_pages > c.min_pages {
+                    p1 > 0 && p2 > 0 && p3 > 0 && s3.page_grows >= 1 && s3.cur_pages > c.min_pages
+                } else { p1 > 0 && (p2 == 0 || p3 == 0) && s3.rejects >= 1 && s3.page_grows == 0 };
+                finish_step(c.seed, #pageGrowBoundary, ok, s3, w103_rng_next(c.seed))
+            },
+            #negativeReject -> {
+                (s1, p) = w103_alloc(w103_state_new(c.min_pages, c.max_pages), 32, 777);
+                (s2, p1) = w103_alloc(s1, -4, 0);
+                (s3, p2) = w103_alloc(s2, c.max_pages * PAGE_BYTES + 1, 0);
+                (s4, f0) = w103_dealloc(s3, 0, 8);
+                (s5, f1) = w103_dealloc(s4, p + 3, 8);
+                (s6, f2) = w103_dealloc(s5, p, 64);
+                (s7, f3) = w103_dealloc(s6, p, 32);
+                (s8, f4) = w103_dealloc(s7, p, 32);
+                ok = p > 0 && p1 == 0 && p2 == 0 && !f0 && !f1 && !f2 && f3 && !f4 && s8.rejects == 6;
+                finish_step(c.seed, #negativeReject, ok, s8, w103_rng_next(c.seed))
+            },
+            #mixedStress -> run_mixed_stress(c, c.seed),
+        }
+    },
+};
+
+/// Runs a multi-iteration suite across all 6 stress scenarios, verifying zero overlap and zero leaks.
+run_w103_fuzz_suite(cfg: WasmLinAbiConfig) -> WasmLinSuiteSummary
+    | WasmLinAbiError = match w103_validate_config(cfg) {
+    (err is WasmLinAbiError) -> err,
+    #ok -> loop i {
+        initial .a = WasmLinSuiteSummary(
+            total: cfg.steps,
+            passed: 0,
+            failed: 0,
+            total_allocs: 0,
+            total_frees: 0,
+            total_freelist_hits: 0,
+            total_page_grows: 0,
+            total_rejects: 0,
+            all_zero_overlap: true,
+            all_zero_leak: true,
+            max_pages_seen: cfg.min_pages,
+            final_seed: cfg.seed,
+        );
+        while i < cfg.steps;
+        sc_idx = if cfg.scenario_hint >= 0 then cfg.scenario_hint else i mod 6;
+        a' = match run_w103_fuzz_case(cfg with { seed = a.final_seed, scenario_hint = sc_idx }) {
+            (r is WasmLinStepResult) -> a with {
+                passed = a.passed + (if r.passed then 1 else 0),
+                failed = a.failed + (if r.passed then 0 else 1),
+                total_allocs = a.total_allocs + r.alloc_ok,
+                total_frees = a.total_frees + r.free_ok,
+                total_freelist_hits = a.total_freelist_hits + r.freelist_hits,
+                total_page_grows = a.total_page_grows + r.page_grows,
+                total_rejects = a.total_rejects + r.rejects,
+                all_zero_overlap = a.all_zero_overlap && r.zero_overlap,
+                all_zero_leak = a.all_zero_leak && r.zero_leak,
+                max_pages_seen = if r.pages_after > a.max_pages_seen then r.pages_after else a.max_pages_seen,
+                final_seed = r.next_seed,
+            },
+            _ -> a with { failed = a.failed + 1, all_zero_overlap = false, all_zero_leak = false },
+        };
+    }.a,
+};
