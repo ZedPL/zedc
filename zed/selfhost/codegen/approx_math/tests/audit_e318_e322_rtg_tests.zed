@@ -1,0 +1,499 @@
+//! Red-Then-Green native tests for E318 (Newton rcp/rsqrt/sqrt IR + scalar tail), E319 (PWL LUT IR
+//! indexing/gather), E320 (bilinear quaternion 8-mul overflow-free halving), E321 (Payne-Hanek
+//! `ref_sincos_f64` for large `|x|`), and E322 (accurate negative `gelu`).
+
+PortCaps = [];
+
+import codegen.approx_math.ir_bilinear.{build_bilinear_kernel_ir};
+import codegen.approx_math.ir_pwl_newton.{
+    build_newton_refine_ir,
+    build_pwl_lut_ir,
+    eval_newton_scalar,
+    eval_pwl_scalar,
+};
+import codegen.approx_math.plan_pwl.{build_pwl_table};
+import codegen.approx_math.reference.{eval_approx_func_exact, eval_de_groote_quat_i64_ref};
+import codegen.approx_math.types.{ApproxDomain, f64_abs, f64_floor, f64_fma, f64_sqrt};
+import codegen.s1_core.clif_ir.{ClifBlock, ClifFunction, ClifInst};
+import num.float.{f64_to_bits, int_to_f64_exact};
+import rt.word_atoms.{i64_to_u64_bits, u64_bits_to_i64};
+
+local wrap64(x: int) -> int = u64_bits_to_i64(i64_to_u64_bits(x));
+
+local parse_int_lit(s: Utf8String) -> int {
+    n = s.byte_len;
+    neg = n > 0 && s.byte_at(0) == 45;
+    st = if neg then 1 else 0;
+    v = loop {
+        initial i = st;
+        initial .acc = 0;
+        while i < n;
+        b = s.byte_at(i);
+        if b >= 48 && b <= 57 {
+            acc' = acc * 10 + (b - 48);
+        };
+        i' = i + 1;
+    }.acc;
+    if neg then -v else v
+}
+
+local parse_f64_lit(s: Utf8String) -> f64 {
+    n = s.byte_len;
+    neg = n > 0 && s.byte_at(0) == 45;
+    st = if neg then 1 else 0;
+    r = loop {
+        initial i = st;
+        initial .int_p = 0.0;
+        initial .frac_p = 0.0;
+        initial .frac_div = 1.0;
+        initial .in_frac = false;
+        initial .exp_i = -1;
+        while i < n && exp_i < 0;
+        b = s.byte_at(i);
+        if b == 46 {
+            in_frac' = true;
+        } else if b == 101 || b == 69 {
+            exp_i' = i;
+        } else if b >= 48 && b <= 57 {
+            d = int_to_f64_exact(b - 48);
+            if !in_frac {
+                int_p' = int_p * 10.0 + d;
+            } else {
+                frac_div' = frac_div * 10.0;
+                frac_p' = frac_p + d / frac_div';
+            };
+        };
+        i' = i + 1;
+    };
+    base = r.int_p + r.frac_p;
+    scaled = if r.exp_i >= 0 {
+        es = s.slice(r.exp_i + 1, n) else #outOfBounds -> @sentinel "0";
+        ev = parse_int_lit(es);
+        if ev >= 0 {
+            loop k {
+                initial .v = base;
+                while k < ev;
+                v' = v * 10.0;
+            }.v
+        } else {
+            loop k {
+                initial .v = base;
+                while k < -ev;
+                v' = v / 10.0;
+            }.v
+        }
+    } else { base };
+    if neg then -scaled else scaled
+}
+
+/// Parses `"v<id>"` or `"v<id>+<off>"` into `(id, off)`.
+local parse_vref(op: Utf8String) -> (int, int) {
+    parts = op.split("+");
+    v0 = parts[0] else #outOfBounds -> @sentinel "v0";
+    id_str = v0.slice(1, v0.byte_len) else #outOfBounds -> @sentinel "0";
+    off = if parts.len >= 2 { parse_int_lit(parts[1] else #outOfBounds -> @sentinel "0") } else { 0 };
+    (parse_int_lit(id_str), off)
+}
+
+local parse_blk_id(op: Utf8String) -> int {
+    s = op.slice(5, op.byte_len) else #outOfBounds -> @sentinel "0";
+    parse_int_lit(s)
+}
+
+struct ClifVmState {
+    iregs: [int],
+    fregs: [f64],
+    v0regs: [f64],
+    v1regs: [f64],
+    ss0: int,
+    buf_a_f: [f64],
+    buf_b_f: [f64],
+    buf_c_f: [f64],
+    buf_a_i: [int],
+    buf_b_i: [int],
+    buf_c_i: [int],
+}
+
+local zeros_i(n: int) -> [int] = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a*.push(0);
+}.a;
+
+local zeros_f(n: int) -> [f64] = loop i {
+    initial .a: [f64] = [];
+    while i < n;
+    a*.push(0.0);
+}.a;
+
+local mk_vm_f64(in_x: [f64], out_len: int, aux: [f64]) -> ClifVmState {
+    ir1 = zeros_i(320).set(0, 0).set(1, 0x100000).set(2, 0x200000).set(4, in_x.len);
+    fr0 = zeros_f(320);
+    ClifVmState(
+        iregs: ir1,
+        fregs: fr0,
+        v0regs: fr0,
+        v1regs: fr0,
+        ss0: 0,
+        buf_a_f: in_x,
+        buf_b_f: zeros_f(out_len),
+        buf_c_f: aux,
+        buf_a_i: [],
+        buf_b_i: [],
+        buf_c_i: [],
+    )
+}
+
+local mk_vm_i64(a_in: [int], b_in: [int], out_len: int, n_items: int) -> ClifVmState {
+    ir1 = zeros_i(320).set(0, 0).set(1, 0x100000).set(2, 0x200000).set(4, n_items);
+    fr0 = zeros_f(320);
+    ClifVmState(
+        iregs: ir1,
+        fregs: fr0,
+        v0regs: fr0,
+        v1regs: fr0,
+        ss0: 0,
+        buf_a_f: [],
+        buf_b_f: [],
+        buf_c_f: [],
+        buf_a_i: a_in,
+        buf_b_i: b_in,
+        buf_c_i: zeros_i(out_len),
+    )
+}
+
+local rd_f64_mem(st: ClifVmState, addr: int) -> f64 {
+    if addr >= 0x200000 { st.buf_c_f[(addr - 0x200000) div 8] else #outOfBounds -> 0.0 } else if addr
+        >= 0x100000 { st.buf_b_f[(addr - 0x100000) div 8] else #outOfBounds -> 0.0 } else {
+        st.buf_a_f[addr div 8] else #outOfBounds -> 0.0
+    }
+}
+
+local wr_f64_mem(st: ClifVmState, addr: int, val: f64) -> ClifVmState {
+    if addr >= 0x100000 && addr < 0x200000 {
+        idx = (addr - 0x100000) div 8;
+        if idx >= 0 && idx < st.buf_b_f.len { st with { buf_b_f = st.buf_b_f.set(idx, val) } } else { st }
+    } else { st }
+}
+
+local rd_i64_mem(st: ClifVmState, addr: int) -> int {
+    if addr >= 0x200000 { st.buf_c_i[(addr - 0x200000) div 8] else #outOfBounds -> 0 } else if addr
+        >= 0x100000 { st.buf_b_i[(addr - 0x100000) div 8] else #outOfBounds -> 0 } else {
+        st.buf_a_i[addr div 8] else #outOfBounds -> 0
+    }
+}
+
+local wr_i64_mem(st: ClifVmState, addr: int, val: int) -> ClifVmState {
+    if addr >= 0x200000 {
+        idx = (addr - 0x200000) div 8;
+        if idx >= 0 && idx < st.buf_c_i.len { st with { buf_c_i = st.buf_c_i.set(idx, val) } } else { st }
+    } else { st }
+}
+
+local f64_min(a: f64, b: f64) -> f64 = if a < b then a else b;
+
+local f64_max(a: f64, b: f64) -> f64 = if a > b then a else b;
+
+local f64_to_i64_sat(x: f64) -> int {
+    fl = f64_floor(x);
+    if fl <= 0.0 { 0 } else {
+        loop {
+            initial .k = 0;
+            while k < 4096 && int_to_f64_exact(k + 1) <= fl;
+            k' = k + 1;
+        }.k
+    }
+}
+
+/// Executes one non-terminator CLIF instruction.
+local step_inst(st: ClifVmState, inst: ClifInst) -> ClifVmState {
+    op = inst.opcode;
+    r = if inst.results.len > 0 then inst.results[0] else -1;
+    a0 = if inst.operands.len > 0 then inst.operands[0] else "";
+    a1 = if inst.operands.len > 1 then inst.operands[1] else "";
+    a2 = if inst.operands.len > 2 then inst.operands[2] else "";
+    if op == "iconst.i64" { st with { iregs = st.iregs.set(r, parse_int_lit(a0)) } } else if op
+        == "stack_store.i64" {
+        (id0, _) = parse_vref(a0);
+        st with { ss0 = st.iregs[id0] }
+    } else if op == "stack_load.i64" { st with { iregs = st.iregs.set(r, st.ss0) } } else if op == "iadd"
+        || op == "iadd.i64" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, wrap64(st.iregs[i0] + st.iregs[i1])) }
+    } else if op == "iadd_imm" {
+        (i0, _) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, wrap64(st.iregs[i0] + parse_int_lit(a1))) }
+    } else if op == "isub.i64" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, wrap64(st.iregs[i0] - st.iregs[i1])) }
+    } else if op == "imul.i64" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, wrap64(st.iregs[i0] * st.iregs[i1])) }
+    } else if op == "imul_imm" {
+        (i0, _) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, wrap64(st.iregs[i0] * parse_int_lit(a1))) }
+    } else if op == "ishl_imm" {
+        (i0, _) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, wrap64(shl(st.iregs[i0], parse_int_lit(a1)))) }
+    } else if op == "sshr_imm" {
+        (i0, _) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, shr(st.iregs[i0], parse_int_lit(a1))) }
+    } else if op == "band.i64" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, bitAnd(st.iregs[i0], st.iregs[i1])) }
+    } else if op == "band_imm" {
+        (i0, _) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, bitAnd(st.iregs[i0], parse_int_lit(a1))) }
+    } else if op == "bxor.i64" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, bitXor(st.iregs[i0], st.iregs[i1])) }
+    } else if op == "icmp slt" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, if st.iregs[i0] < st.iregs[i1] then 1 else 0) }
+    } else if op == "icmp sle" {
+        (i0, _) = parse_vref(a0);
+        (i1, _) = parse_vref(a1);
+        st with { iregs = st.iregs.set(r, if st.iregs[i0] <= st.iregs[i1] then 1 else 0) }
+    } else if op == "load.i64" {
+        (i0, off) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, rd_i64_mem(st, st.iregs[i0] + off)) }
+    } else if op == "store.i64" {
+        (iv, _) = parse_vref(a0);
+        (ip, off) = parse_vref(a1);
+        wr_i64_mem(st, st.iregs[ip] + off, st.iregs[iv])
+    } else { step_float_inst(st, inst) }
+}
+
+local step_float_inst(st: ClifVmState, inst: ClifInst) -> ClifVmState {
+    op = inst.opcode;
+    r = if inst.results.len > 0 then inst.results[0] else -1;
+    a0 = if inst.operands.len > 0 then inst.operands[0] else "";
+    a1 = if inst.operands.len > 1 then inst.operands[1] else "";
+    a2 = if inst.operands.len > 2 then inst.operands[2] else "";
+    if op == "fconst.f64" { st with { fregs = st.fregs.set(r, parse_f64_lit(a0)) } } else if op
+        == "splat.f64x2" {
+        (i0, _) = parse_vref(a0);
+        v = st.fregs[i0];
+        st with { v0regs = st.v0regs.set(r, v), v1regs = st.v1regs.set(r, v) }
+    } else if op == "extractlane" {
+        (i0, _) = parse_vref(a0);
+        ln = parse_int_lit(a1);
+        st with { fregs = st.fregs.set(r, if ln == 0 then st.v0regs[i0] else st.v1regs[i0]) }
+    } else if op == "insertlane" {
+        (iv, _) = parse_vref(a0);
+        (is0, _) = parse_vref(a1);
+        ln = parse_int_lit(a2);
+        v = st.fregs[is0];
+        if ln == 0 {
+            st with { v0regs = st.v0regs.set(r, v), v1regs = st.v1regs.set(r, st.v1regs[iv]) }
+        } else { st with { v0regs = st.v0regs.set(r, st.v0regs[iv]), v1regs = st.v1regs.set(r, v) } }
+    } else if op == "fcvt_to_sint_sat.i64" {
+        (i0, _) = parse_vref(a0);
+        st with { iregs = st.iregs.set(r, f64_to_i64_sat(st.fregs[i0])) }
+    } else if op == "load.f64 notrap" {
+        (ip, off) = parse_vref(a0);
+        st with { fregs = st.fregs.set(r, rd_f64_mem(st, st.iregs[ip] + off)) }
+    } else if op == "store.f64 notrap" {
+        (iv, _) = parse_vref(a0);
+        (ip, off) = parse_vref(a1);
+        wr_f64_mem(st, st.iregs[ip] + off, st.fregs[iv])
+    } else if op == "load.f64x2 notrap" {
+        (ip, off) = parse_vref(a0);
+        addr = st.iregs[ip] + off;
+        st with {
+            v0regs = st.v0regs.set(r, rd_f64_mem(st, addr)),
+            v1regs = st.v1regs.set(r, rd_f64_mem(st, addr + 8)),
+        }
+    } else if op == "store.f64x2 notrap" {
+        (iv, _) = parse_vref(a0);
+        (ip, off) = parse_vref(a1);
+        addr = st.iregs[ip] + off;
+        st1 = wr_f64_mem(st, addr, st.v0regs[iv]);
+        wr_f64_mem(st1, addr + 8, st.v1regs[iv])
+    } else { step_arith_f64(st, op, r, a0, a1, a2) }
+}
+
+local eval_bin_f64(op: Utf8String, x: f64, y: f64) -> f64 = if op == "fadd" { x + y } else if op == "fsub" {
+    x - y
+} else if op == "fmul" { x * y } else if op == "fdiv" { x / y } else if op == "fmin" {
+    f64_min(x, y)
+} else if op == "fmax" { f64_max(x, y) } else { 0.0 };
+
+local eval_un_f64(op: Utf8String, x: f64) -> f64 = if op == "fneg" { -x } else if op == "sqrt" {
+    f64_sqrt(x)
+} else if op == "floor" { f64_floor(x) } else { x };
+
+local step_arith_f64(
+    st: ClifVmState,
+    op: Utf8String,
+    r: int,
+    a0: Utf8String,
+    a1: Utf8String,
+    a2: Utf8String,
+) -> ClifVmState {
+    parts = op.split(".");
+    base = parts[0] else #outOfBounds -> @sentinel "";
+    ty = parts[1] else #outOfBounds -> @sentinel "";
+    (i0, _) = parse_vref(a0);
+    if ty == "f64" {
+        res = if base == "fma" {
+            (i1, _) = parse_vref(a1);
+            (i2, _) = parse_vref(a2);
+            f64_fma(st.fregs[i0], st.fregs[i1], st.fregs[i2])
+        } else if base == "fneg" || base == "sqrt" || base == "floor" {
+            eval_un_f64(base, st.fregs[i0])
+        } else {
+            (i1, _) = parse_vref(a1);
+            eval_bin_f64(base, st.fregs[i0], st.fregs[i1])
+        };
+        st with { fregs = st.fregs.set(r, res) }
+    } else if ty == "f64x2" {
+        (r0, r1) = if base == "fma" {
+            (i1, _) = parse_vref(a1);
+            (i2, _) = parse_vref(a2);
+            (
+                f64_fma(st.v0regs[i0], st.v0regs[i1], st.v0regs[i2]),
+                f64_fma(st.v1regs[i0], st.v1regs[i1], st.v1regs[i2]),
+            )
+        } else if base == "fneg" || base == "sqrt" || base == "floor" {
+            (eval_un_f64(base, st.v0regs[i0]), eval_un_f64(base, st.v1regs[i0]))
+        } else {
+            (i1, _) = parse_vref(a1);
+            (
+                eval_bin_f64(base, st.v0regs[i0], st.v0regs[i1]),
+                eval_bin_f64(base, st.v1regs[i0], st.v1regs[i1]),
+            )
+        };
+        st with { v0regs = st.v0regs.set(r, r0), v1regs = st.v1regs.set(r, r1) }
+    } else { st }
+}
+
+local run_clif(func: ClifFunction, init_st: ClifVmState) -> ClifVmState {
+    loop step {
+        initial .st = init_st;
+        initial .bid = 0;
+        initial .done = false;
+        while !done && step < 200;
+        blk = func.blocks[bid];
+        br = loop ii {
+            initial .cur = st;
+            initial .nb = -1;
+            initial .ret = false;
+            while ii < blk.insts.len && nb < 0 && !ret;
+            inst = blk.insts[ii];
+            if inst.opcode == "jump" {
+                nb' = parse_blk_id(inst.operands[0]);
+            } else if inst.opcode == "brif" {
+                (ci, _) = parse_vref(inst.operands[0]);
+                nb' = if cur.iregs[ci] != 0 { parse_blk_id(inst.operands[1]) } else {
+                    parse_blk_id(inst.operands[2])
+                };
+            } else if inst.opcode == "return" {
+                ret' = true;
+            } else {
+                cur' = step_inst(cur, inst);
+            };
+        };
+        st' = br.cur;
+        done' = br.ret || br.nb < 0;
+        bid' = if br.nb >= 0 then br.nb else bid;
+    }.st
+}
+
+local test_e318_newton_ir_exec() -> bool {
+    xs = [4.0, 9.0, 2.0, 0.25, 16.0];
+    funcs = [#rcp, #rsqrt, #sqrt];
+    loop fi {
+        initial .ok = true;
+        while fi < funcs.len && ok;
+        fn_k = funcs[fi];
+        ok' = loop iters {
+            initial .ok2 = true;
+            while iters <= 2 && ok2;
+            ir_fma = build_newton_refine_ir("n_fma", fn_k, #f64, #refined(iters), true);
+            ir_no = build_newton_refine_ir("n_no", fn_k, #f64, #refined(iters), false);
+            st1 = run_clif(ir_fma, mk_vm_f64(xs, xs.len, []));
+            st2 = run_clif(ir_no, mk_vm_f64(xs, xs.len, []));
+            ok2' = loop xi {
+                initial .ok3 = true;
+                while xi < xs.len && ok3;
+                w = eval_newton_scalar(fn_k, #refined(iters), xs[xi]);
+                ok3' = f64_abs(st1.buf_b_f[xi] - w) <= 1.0e-12 && f64_abs(st2.buf_b_f[xi] - w) <= 1.0e-12;
+            }.ok3;
+        }.ok2;
+    }.ok
+}
+
+local test_e319_pwl_lut_ir_exec() -> bool {
+    tbl = build_pwl_table(#sigmoid, ApproxDomain(lo: -4.0, hi: 4.0), 16);
+    xs = [0.1, 0.5, 1.0, 2.0, 2.9];
+    ir1 = build_pwl_lut_ir("pwl_fma", #sigmoid, #f64, tbl, true);
+    ir2 = build_pwl_lut_ir("pwl_no", #sigmoid, #f64, tbl, false);
+    st1 = run_clif(ir1, mk_vm_f64(xs, xs.len, tbl.entries_f64));
+    st2 = run_clif(ir2, mk_vm_f64(xs, xs.len, tbl.entries_f64));
+    loop i {
+        initial .ok = true;
+        while i < xs.len && ok;
+        w = eval_pwl_scalar(tbl, xs[i]);
+        ok' = f64_abs(st1.buf_b_f[i] - w) <= 1.0e-12 && f64_abs(st2.buf_b_f[i] - w) <= 1.0e-12;
+    }.ok
+}
+
+local test_e320_bilinear_quat_ir_exec() -> bool {
+    ir = build_bilinear_kernel_ir("b_quat", #deGrooteQuatI64);
+    p31 = 2147483648;
+    a_in = [0, p31, 0, 0, 1, p31 - 1, 3, 5];
+    b_in = [0, p31, 0, 0, 7, p31 - 1, 11, 13];
+    st = run_clif(ir, mk_vm_i64(a_in, b_in, 8, 2));
+    ref0 = eval_de_groote_quat_i64_ref([0, p31, 0, 0], [0, p31, 0, 0]);
+    ref1 = eval_de_groote_quat_i64_ref([1, p31 - 1, 3, 5], [7, p31 - 1, 11, 13]);
+    st.buf_c_i[0] == ref0[0]
+        && st.buf_c_i[1] == ref0[1]
+        && st.buf_c_i[2] == ref0[2]
+        && st.buf_c_i[3] == ref0[3]
+        && st.buf_c_i[4] == ref1[0]
+        && st.buf_c_i[5] == ref1[1]
+        && st.buf_c_i[6] == ref1[2]
+        && st.buf_c_i[7] == ref1[3]
+}
+
+local test_e321_payne_hanek_sincos() -> bool {
+    s1 = eval_approx_func_exact(#sin, 1.0e8);
+    s2 = eval_approx_func_exact(#sin, 1.0e20);
+    s3 = eval_approx_func_exact(#sin, 5.0e6);
+    c1 = eval_approx_func_exact(#cos, 1.0e8);
+    s4 = eval_approx_func_exact(#sin, 1.0e100);
+    s5 = eval_approx_func_exact(#sin, -1.0e20);
+    f64_abs(s1 - 0.931639027109726) < 1.0e-13
+        && f64_abs(s2 - -0.6452512852657808) < 1.0e-13
+        && f64_abs(s3 - -0.9765424686570829) < 1.0e-13
+        && f64_abs(c1 - -0.3633850893556905) < 1.0e-13
+        && f64_abs(s4 - -0.3806377310050287) < 1.0e-13
+        && f64_abs(s5 - 0.6452512852657808) < 1.0e-13
+}
+
+local ulp_dist(a: f64, b: f64) -> int {
+    d = f64_to_bits(a) - f64_to_bits(b);
+    if d < 0 then -d else d
+}
+
+local test_e322_gelu_negative_ulp() -> bool = ulp_dist(
+    eval_approx_func_exact(#gelu, -2.82),
+    -0.006771334577213692,
+)
+    <= 16
+    && ulp_dist(eval_approx_func_exact(#gelu, -33.49), -1.12849460519881307e-244) <= 16
+    && ulp_dist(eval_approx_func_exact(#gelu, -5.0), -1.43325785939596951e-6) <= 16
+    && ulp_dist(eval_approx_func_exact(#gelu, -10.0), -7.61985302416052633e-23) <= 16;
+
+main() -> int = if !test_e318_newton_ir_exec() { 1 } else if !test_e319_pwl_lut_ir_exec() {
+    2
+} else if !test_e320_bilinear_quat_ir_exec() { 3 } else if !test_e321_payne_hanek_sincos() {
+    4
+} else if !test_e322_gelu_negative_ulp() { 5 } else { 0 };
