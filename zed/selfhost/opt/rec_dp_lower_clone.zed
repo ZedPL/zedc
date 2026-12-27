@@ -1,0 +1,471 @@
+//! Region cloning, `LowerBuild` builder helpers, and self-call substitution for `opt.rec_dp_lower`.
+
+PortCaps = [];
+
+import ds.bitset.{bitset_with_capacity};
+import ds.id.{get_int};
+import span.types.{Span};
+import zir.builder.{
+    ModuleBuilder,
+    ParamSpec,
+    builder_create_region,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{
+    builder_emit_apply,
+    builder_emit_const,
+    builder_emit_else_handle,
+    builder_emit_gamma,
+    builder_emit_prim,
+    builder_emit_theta,
+};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir.{
+    Region,
+    RegionKind,
+    ZirModule,
+    zir_const_val,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_node_span,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
+
+/// Per-call lag entry `(call_node_id, dim_lags)` for substituting self-calls during body cloning.
+struct RecDpCallLag { nid: NodeId, lags: [int] }
+
+/// Target DP table substitution context used while cloning a recursive body into a `Theta` loop.
+type DpSubstTarget = #ring2d(ValueId, ValueId, ValueId, ValueId) | #table1d(ValueId, ValueId);
+
+/// Threaded `ModuleBuilder` state with fail-closed `ok` latch.
+struct LowerBuild { b: ModuleBuilder, ok: bool }
+
+/// Immutable context shared across region-tree cloning into a DP `Theta` body.
+struct CloneCtx {
+    orig: ZirModule,
+    orders: [[NodeId]],
+    fid: FuncId,
+    call_lags: Map(int, [int]),
+    target: DpSubstTarget,
+    sp: Span,
+}
+
+/// Wraps an existing [ZirModule] into a fresh [LowerBuild].
+lb_from_module(m: ZirModule) -> LowerBuild = LowerBuild(
+    b: ModuleBuilder(
+        module: m,
+        keypath_seen: bitset_with_capacity(m.values.len),
+        remap_seen: bitset_with_capacity(m.nodes.len),
+    ),
+    ok: true,
+);
+
+/// Safe `EdgeFact` lookup on [m] defaulting to `#int`.
+ef_of(m: ZirModule, v: ValueId) -> EdgeFact = match zir_edge_fact(m, v) {
+    #some(ef) -> ef,
+    #none -> edge_fact_typed(#int),
+};
+
+/// Builds `ParamSpec` entries matching `params` of an existing region in [orig].
+param_specs_from(orig: ZirModule, params: [ValueId]) -> [ParamSpec] = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < params.len;
+    v = params[i];
+    nm = match orig.values[v] { #outOfBounds -> #none, vd -> vd.name };
+    out*.push(ParamSpec(name: nm, fact: ef_of(orig, v)));
+}.out;
+
+/// Creates a region on [lb], marking `ok = false` on error.
+lb_reg(lb: LowerBuild, kind: RegionKind, specs: [ParamSpec]) -> (LowerBuild, RegionId, [ValueId]) {
+    if !lb.ok { (lb, -1, []) } else {
+        match builder_create_region(lb.b, kind, specs) {
+            #err(_) -> (lb with { ok = false }, -1, []),
+            (b1, rid, ps) -> (lb with { b = b1 }, rid, ps),
+        }
+    }
+}
+
+/// Sets region results on [lb], marking `ok = false` on error.
+lb_res(lb: LowerBuild, rid: RegionId, vs: [ValueId]) -> LowerBuild = if !lb.ok { lb } else {
+    match builder_set_region_results(lb.b, rid, vs) {
+        #err(_) -> lb with { ok = false },
+        b1 -> lb with { b = b1 },
+    }
+};
+
+/// Emits a constant literal on [lb].
+lb_const(lb: LowerBuild, rid: RegionId, cv: ConstVal, ef: EdgeFact, sp: Span) -> (LowerBuild, ValueId) {
+    if !lb.ok { (lb, -1) } else {
+        match builder_emit_const(lb.b, rid, cv, ef, sp) {
+            #err(_) -> (lb with { ok = false }, -1),
+            (b1, _, v) -> (lb with { b = b1 }, v),
+        }
+    }
+}
+
+/// Emits an integer constant on [lb].
+lb_ci(lb: LowerBuild, rid: RegionId, n: int, sp: Span) -> (LowerBuild, ValueId) = lb_const(
+    lb,
+    rid,
+    #int(n),
+    edge_fact_typed(#int),
+    sp,
+);
+
+/// Emits a primitive operation on [lb].
+lb_prim(lb: LowerBuild, rid: RegionId, op: PrimOp, ins: [ValueId], ef: EdgeFact, sp: Span) -> (
+    LowerBuild,
+    ValueId,
+) = if !lb.ok { (lb, -1) } else {
+    match builder_emit_prim(lb.b, rid, op, ins, ef, sp) {
+        #err(_) -> (lb with { ok = false }, -1),
+        (b1, _, v) -> (lb with { b = b1 }, v),
+    }
+};
+
+/// Emits a direct `#apply` call on [lb].
+lb_call(lb: LowerBuild, rid: RegionId, fid: FuncId, ins: [ValueId], ofs: [EdgeFact], sp: Span) -> (
+    LowerBuild,
+    [ValueId],
+) = if !lb.ok { (lb, []) } else {
+    match builder_emit_apply(lb.b, rid, #direct(fid), ins, ofs, sp) {
+        #err(_) -> (lb with { ok = false }, []),
+        (b1, _, outs) -> (lb with { b = b1 }, outs),
+    }
+};
+
+/// Emits a `#gamma` node on [lb].
+lb_gamma(
+    lb: LowerBuild,
+    rid: RegionId,
+    cond: ValueId,
+    fwd: [ValueId],
+    brs: [RegionId],
+    ofs: [EdgeFact],
+    sp: Span,
+) -> (LowerBuild, [ValueId]) = if !lb.ok { (lb, []) } else {
+    match builder_emit_gamma(lb.b, rid, cond, fwd, brs, ofs, sp) {
+        #err(_) -> (lb with { ok = false }, []),
+        (b1, _, outs) -> (lb with { b = b1 }, outs),
+    }
+};
+
+/// Emits a `#theta` loop node on [lb].
+lb_theta(lb: LowerBuild, rid: RegionId, body: RegionId, ins: [ValueId], ofs: [EdgeFact], sp: Span) -> (
+    LowerBuild,
+    [ValueId],
+) = if !lb.ok { (lb, []) } else {
+    match builder_emit_theta(lb.b, rid, body, ins, ofs, sp) {
+        #err(_) -> (lb with { ok = false }, []),
+        (b1, _, outs) -> (lb with { b = b1 }, outs),
+    }
+};
+
+/// Emits a `#theta`-based prefill loop creating a zero-filled `[int]` array of length [len_v] (`len_v >= 1`).
+lb_zero_row(lb0: LowerBuild, rid: RegionId, len_v: ValueId, sp: Span) -> (LowerBuild, ValueId) {
+    fi = edge_fact_typed(#int);
+    fb = edge_fact_typed(#bool);
+    fa = edge_fact_typed(#array(#int));
+    (lb1, empty_arr) = lb_prim(lb0, rid, #arrayMake, [], fa, sp);
+    (lb2, c0) = lb_ci(lb1, rid, 0, sp);
+    (lb3, tbody, tps) = lb_reg(lb2, #thetaBody, [param_spec_new(fi), param_spec_new(fa)]);
+    (pk, pa) = (get_int(tps, 0), get_int(tps, 1));
+    (lb4, z0) = lb_ci(lb3, tbody, 0, sp);
+    (lb5, c1) = lb_ci(lb4, tbody, 1, sp);
+    (lb6, pa1) = lb_prim(lb5, tbody, #arrayPush, [pa, z0], fa, sp);
+    (lb7, kn) = lb_prim(lb6, tbody, #add, [pk, c1], fi, sp);
+    (lb8, cont) = lb_prim(lb7, tbody, #lt, [kn, len_v], fb, sp);
+    lb9 = lb_res(lb8, tbody, [cont, kn, pa1]);
+    (lb10, outs) = lb_theta(lb9, rid, tbody, [c0, empty_arr], [fi, fa], sp);
+    (lb10, get_int(outs, 1))
+}
+
+/// Maps [vs] through [vmap], marking `lb.ok = false` if any value is unmapped.
+local map_vids(lb: LowerBuild, vmap: int ->? int, vs: [ValueId]) -> (LowerBuild, [ValueId]) {
+    st = loop i {
+        initial .out: [ValueId] = [];
+        initial .ok = lb.ok;
+        while i < vs.len && ok;
+        match vmap.get(vs[i]) {
+            #notFound -> {
+                ok' = false;
+            },
+            nv -> {
+                out*.push(nv);
+            },
+        };
+    };
+    (lb with { ok = st.ok }, st.out)
+}
+
+/// Binds `olds[k] -> news[k]` in [vmap].
+local bind_pairs(vmap: int ->? int, olds: [ValueId], news: [ValueId]) -> int ->? int = loop k {
+    initial .m = vmap;
+    while k < olds.len && k < news.len;
+    m' = m.set(olds[k], news[k]);
+}.m;
+
+/// Emits the DP table lookup replacing a self-call with constant lags [lags].
+local emit_dp_read(ctx: CloneCtx, lb: LowerBuild, dst: RegionId, lags: [int]) -> (LowerBuild, ValueId) {
+    fi = edge_fact_typed(#int);
+    match ctx.target {
+        #ring2d(p_prev, p_jcur, _p_i, p_j) -> {
+            (di, dj) = (get_int(lags, 0), get_int(lags, 1));
+            if di == 1 && dj == 0 { lb_prim(lb, dst, #arrayGet, [p_prev, p_j], fi, ctx.sp) } else if di == 0
+                && dj == 1 {
+                (lb1, c1) = lb_ci(lb, dst, 1, ctx.sp);
+                (lb2, jm1) = lb_prim(lb1, dst, #sub, [p_j, c1], fi, ctx.sp);
+                lb_prim(lb2, dst, #arrayGet, [p_jcur, jm1], fi, ctx.sp)
+            } else if di == 1 && dj == 1 {
+                (lb1, c1) = lb_ci(lb, dst, 1, ctx.sp);
+                (lb2, jm1) = lb_prim(lb1, dst, #sub, [p_j, c1], fi, ctx.sp);
+                lb_prim(lb2, dst, #arrayGet, [p_prev, jm1], fi, ctx.sp)
+            } else { (lb with { ok = false }, -1) }
+        },
+        #table1d(p_dp, p_k) -> {
+            dk = get_int(lags, 0);
+            if dk <= 0 { (lb with { ok = false }, -1) } else {
+                (lb1, cd) = lb_ci(lb, dst, dk, ctx.sp);
+                (lb2, km) = lb_prim(lb1, dst, #sub, [p_k, cd], fi, ctx.sp);
+                lb_prim(lb2, dst, #arrayGet, [p_dp, km], fi, ctx.sp)
+            }
+        },
+    }
+}
+
+/// Clones one child region [old_r] with [kind] into a freshly created region on [lb0].
+local clone_child_reg(
+    ctx: CloneCtx,
+    lb0: LowerBuild,
+    old_r: RegionId,
+    kind: RegionKind,
+    vmap: int ->? int,
+) -> (LowerBuild, RegionId) = match ctx.orig.regions[old_r] {
+    #outOfBounds -> (lb0 with { ok = false }, -1),
+    oreg -> {
+        (lb1, nr, nps) = lb_reg(lb0, kind, param_specs_from(ctx.orig, oreg.params));
+        (lb2, rvs) = clone_region_body(ctx, lb1, old_r, nr, bind_pairs(vmap, oreg.params, nps));
+        (lb_res(lb2, nr, rvs), nr)
+    },
+};
+
+/// Clones a `#gamma` node [nid] and its branches into [dst].
+local clone_gamma(
+    ctx: CloneCtx,
+    lb0: LowerBuild,
+    dst: RegionId,
+    nid: NodeId,
+    brs_span: IdSpan,
+    ins: [ValueId],
+    outs: [ValueId],
+    vmap: int ->? int,
+) -> (LowerBuild, int ->? int) {
+    (lb1, mins) = map_vids(lb0, vmap, ins);
+    match zir_region_pool_slice(ctx.orig, brs_span) {
+        #none -> (lb1 with { ok = false }, vmap),
+        #some(brs) -> if !lb1.ok || mins.len < 1 { (lb1 with { ok = false }, vmap) } else {
+            st = loop i {
+                initial .cur = lb1;
+                initial .nbrs: [RegionId] = [];
+                while i < brs.len && cur.ok;
+                (next_lb, nb) = clone_child_reg(ctx, cur, brs[i], #gammaBranch, vmap);
+                cur' = next_lb;
+                nbrs*.push(nb);
+            };
+            ofs = for k in 0..<outs.len { ef_of(ctx.orig, outs[k]) };
+            sp = match zir_node_span(ctx.orig, nid) { #some(s) -> s, #none -> ctx.sp };
+            (lb2, nouts) = lb_gamma(st.cur, dst, mins[0], mins.slice(1, mins.len), st.nbrs, ofs, sp);
+            (lb2, bind_pairs(vmap, outs, nouts))
+        },
+    }
+}
+
+/// Clones an `#elseHandle` node [nid] and its body/handlers into [dst].
+local clone_else(
+    ctx: CloneCtx,
+    lb0: LowerBuild,
+    dst: RegionId,
+    nid: NodeId,
+    eb: RegionId,
+    arms_span: IdSpan,
+    def_arm: OptRegionId,
+    ins: [ValueId],
+    outs: [ValueId],
+    vmap: int ->? int,
+) -> (LowerBuild, int ->? int) {
+    (lb1, mins) = map_vids(lb0, vmap, ins);
+    match zir_else_arms(ctx.orig, arms_span) {
+        #none -> (lb1 with { ok = false }, vmap),
+        #some(arms) -> {
+            (lb2, neb) = clone_child_reg(ctx, lb1, eb, #elseBody, vmap);
+            ast = loop i {
+                initial .cur = lb2;
+                initial .narms: [ElseArm] = [];
+                while i < arms.len && cur.ok;
+                (next_lb, nh) = clone_child_reg(ctx, cur, arms[i].handler, #elseHandler, vmap);
+                cur' = next_lb;
+                narms*.push(ElseArm(atom: arms[i].atom, handler: nh));
+            };
+            (lb3, ndef) = match def_arm {
+                #none -> (ast.cur, #none),
+                #some(dr) -> {
+                    (nl, nd) = clone_child_reg(ctx, ast.cur, dr, #elseHandler, vmap);
+                    (nl, #some(nd))
+                },
+            };
+            ofs = for k in 0..<outs.len { ef_of(ctx.orig, outs[k]) };
+            sp = match zir_node_span(ctx.orig, nid) { #some(s) -> s, #none -> ctx.sp };
+            if !lb3.ok { (lb3, vmap) } else {
+                match builder_emit_else_handle(lb3.b, dst, neb, ast.narms, ndef, mins, ofs, sp) {
+                    #err(_) -> (lb3 with { ok = false }, vmap),
+                    (b4, _, nouts) -> (lb3 with { b = b4 }, bind_pairs(vmap, outs, nouts)),
+                }
+            }
+        },
+    }
+}
+
+/// Clones one node [nid] from [sreg] into [dst], substituting direct self-calls with DP table reads.
+local clone_one_node(
+    ctx: CloneCtx,
+    lb: LowerBuild,
+    sreg: Region,
+    dst: RegionId,
+    nid: NodeId,
+    vmap: int ->? int,
+) -> (LowerBuild, int ->? int) = match ctx.orig.nodes[nid] {
+    #outOfBounds -> (lb with { ok = false }, vmap),
+    nd -> {
+        ins = match zir_node_inputs(ctx.orig, nid) { #some(xs) -> xs, #none -> [] };
+        outs = match zir_node_outputs(ctx.orig, nid) { #some(xs) -> xs, #none -> [] };
+        sp = match zir_node_span(ctx.orig, nid) { #some(s) -> s, #none -> ctx.sp };
+        match nd.kind {
+            #returnNode -> (lb, vmap),
+            #loadParam(idx) -> if idx < 0 || idx >= sreg.params.len || outs.len != 1 {
+                (lb with { ok = false }, vmap)
+            } else {
+                match vmap.get(sreg.params[idx]) {
+                    #notFound -> (lb with { ok = false }, vmap),
+                    nv -> (lb, vmap.set(outs[0], nv)),
+                }
+            },
+            #constVal(cid) -> if outs.len != 1 { (lb with { ok = false }, vmap) } else {
+                match zir_const_val(ctx.orig, cid) {
+                    #none -> (lb with { ok = false }, vmap),
+                    #some(cv) -> {
+                        (lb1, nv) = lb_const(lb, dst, cv, ef_of(ctx.orig, outs[0]), sp);
+                        (lb1, vmap.set(outs[0], nv))
+                    },
+                }
+            },
+            #prim(op) -> if outs.len != 1 { (lb with { ok = false }, vmap) } else {
+                (lb1, mins) = map_vids(lb, vmap, ins);
+                (lb2, nv) = lb_prim(lb1, dst, op, mins, ef_of(ctx.orig, outs[0]), sp);
+                (lb2, vmap.set(outs[0], nv))
+            },
+            #apply(#direct(callee)) -> if callee != ctx.fid || outs.len != 1 {
+                (lb with { ok = false }, vmap)
+            } else {
+                match ctx.call_lags.get(nid) {
+                    #notFound -> (lb with { ok = false }, vmap),
+                    lags -> {
+                        (lb1, nv) = emit_dp_read(ctx, lb, dst, lags);
+                        (lb1, vmap.set(outs[0], nv))
+                    },
+                }
+            },
+            #gamma(brs) -> clone_gamma(ctx, lb, dst, nid, brs, ins, outs, vmap),
+            #elseHandle(eb, arms, def_arm) -> clone_else(
+                ctx,
+                lb,
+                dst,
+                nid,
+                eb,
+                arms,
+                def_arm,
+                ins,
+                outs,
+                vmap,
+            ),
+            _ -> (lb with { ok = false }, vmap),
+        }
+    },
+};
+
+/// Clones every node of region [src] in topological order into [dst], returning mapped result values.
+clone_region_body(ctx: CloneCtx, lb0: LowerBuild, src: RegionId, dst: RegionId, vmap0: int ->? int) -> (
+    LowerBuild,
+    [ValueId],
+) = match ctx.orig.regions[src] {
+    #outOfBounds -> (lb0 with { ok = false }, []),
+    sreg -> {
+        ord = if src >= 0 && src < ctx.orders.len then ctx.orders[src] else sreg.nodes;
+        st = loop i {
+            initial .cur = lb0;
+            initial .vm = vmap0;
+            while i < ord.len && cur.ok;
+            (next_lb, next_vm) = clone_one_node(ctx, cur, sreg, dst, ord[i], vm);
+            cur' = next_lb;
+            vm' = next_vm;
+        };
+        map_vids(st.cur, st.vm, sreg.results)
+    },
+};
+
+/// Rewrites every direct self-call `#apply(#direct(old_fid))` reachable from [root] to [new_fid].
+redirect_self_calls(m: ZirModule, root: RegionId, old_fid: FuncId, new_fid: FuncId) -> ZirModule {
+    st = loop {
+        initial .stack: [RegionId] = [root];
+        initial .vis: Set(int) = Set();
+        initial .nodes = m.nodes;
+        while stack.len > 0;
+        (rest, rid) = stack.pop();
+        if rid < 0 || rid >= m.regions.len || vis.contains(rid) {
+            stack' = rest;
+        } else {
+            vis' = vis.insert(rid);
+            reg = m.regions[rid];
+            step = loop i {
+                initial .ns = nodes;
+                initial .sk = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < ns.len {
+                    nd = ns[nid];
+                    match nd.kind {
+                        #apply(#direct(c)) -> if c == old_fid {
+                            ns' = ns.set(nid, nd with { kind = #apply(#direct(new_fid)) });
+                        },
+                        #gamma(brs) -> match zir_region_pool_slice(m, brs) {
+                            #none -> {},
+                            #some(xs) -> {
+                                sk' = sk.concat(xs);
+                            },
+                        },
+                        #elseHandle(eb, arms, def_arm) -> {
+                            s1 = sk.push(eb);
+                            s2 = match zir_else_arms(m, arms) {
+                                #none -> s1,
+                                #some(al) -> loop k {
+                                    initial .a = s1;
+                                    while k < al.len;
+                                    a*.push(al[k].handler);
+                                }.a,
+                            };
+                            sk' = match def_arm { #none -> s2, #some(d) -> s2.push(d) };
+                        },
+                        _ -> {},
+                    };
+                };
+            };
+            nodes' = step.ns;
+            stack' = step.sk;
+        };
+    };
+    m with { nodes = st.nodes }
+}
