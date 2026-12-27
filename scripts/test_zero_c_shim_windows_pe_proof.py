@@ -767,6 +767,17 @@ def parse_and_verify_pe32plus(data: bytes, expect_machine: int, label: str) -> N
         raise RuntimeError(f"{label}: imported symbols {imported_syms} != {REQUIRED_KERNEL32_IMPORTS}")
     if pdata_rva != 0x3000 or pdata_sz == 0 or reloc_rva != 0x5000 or reloc_sz != 12:
         raise RuntimeError(f"{label}: invalid .pdata/.reloc directories")
+    if expect_machine == 0xAA64:
+        pd_off = rva_to_off(pdata_rva)
+        fn_rva, xd_rva = struct.unpack_from("<II", data, pd_off)
+        if fn_rva != 0x1000 or xd_rva != 0x2070:
+            raise RuntimeError(f"{label}: unexpected ARM64 .pdata ({fn_rva:#x}, {xd_rva:#x})")
+        xd_off = rva_to_off(xd_rva)
+        want_xd = bytes([0x08, 0x00, 0x60, 0x08, 0xE1, 0x81, 0xE4, 0xE3])
+        if data[xd_off : xd_off + 8] != want_xd:
+            raise RuntimeError(
+                f"{label}: unexpected ARM64 .xdata {data[xd_off : xd_off + 8].hex()} != {want_xd.hex()}"
+            )
 
 
 def run_negative_controls(x64_bytes: bytes) -> None:
@@ -913,6 +924,20 @@ def main() -> int:
         if shutil.which("llvm-readobj"):
             run_cmd(["llvm-readobj", "--file-headers", "--coff-imports", str(x64_exe)], cwd=repo_root)
             run_cmd(["llvm-readobj", "--file-headers", "--coff-imports", str(a64_exe)], cwd=repo_root)
+            a64_uw = run_cmd(["llvm-readobj", "--unwind", str(a64_exe)], cwd=repo_root).stdout
+            for needle in (
+                "FunctionLength: 32",
+                "ExceptionData: No",
+                "EpiloguePacked: Yes",
+                "ByteCodeLength: 4",
+                "mov fp, sp",
+                "stp x29, x30, [sp, #-16]!",
+                "ldp x29, x30, [sp], #16",
+            ):
+                if needle not in a64_uw:
+                    raise RuntimeError(f"ARM64 llvm-readobj --unwind missing `{needle}`:\n{a64_uw}")
+            if "ExceptionHandler" in a64_uw:
+                raise RuntimeError(f"ARM64 llvm-readobj --unwind unexpectedly reports ExceptionHandler:\n{a64_uw}")
         print(
             "[4/7] Independent empty-stub PE32+ format audit PASS "
             "(x86_64 0x8664 & ARM64 0xAA64: KERNEL32.dll ONLY, 12 APIs, 0 CRT DLLs; empty stub only)"
