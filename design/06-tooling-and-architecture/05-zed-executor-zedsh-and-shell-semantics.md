@@ -2,7 +2,7 @@
 
 # 5. `zedi` ("Jedi") Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`
 
-> **Status:** Normative specification for Zed's **`zedpl`** CLI binaries (**`zedc`** host-only static compiler/LSP/MCP + **`zedc-cross`** `ZABI v1` dynlib cross-compiler, alongside multicall **`zedi`** "Jedi" interpreter/JIT/REPL and **`zedsh`** interactive & scripting shell — `zed/selfhost/zedc_full/multicall.zed` ships the `zedi`/`zedsh`/`zedc` personas; full backtick/pipe/`=>` shell language extensions follow in `docs/TODO.md` §9.5.5).
+> **Status:** Normative specification for Zed's **`zedpl`** CLI binaries (**`zedc`** host-only static compiler/LSP/MCP + `zedc.wasm` and **`zedc-cross`** + `zedc-cross.wasm` `ZABI v1` `libzed_be_*` × `libzed_os_*` dynlib cross-compiler, alongside multicall **`zedi`** "Jedi" interpreter/JIT/REPL and **`zedsh`** interactive & scripting shell — `zed/selfhost/zedc_full/multicall.zed` ships the `zedi`/`zedsh`/`zedc` personas, while full backtick/pipe/`=>` shell language extensions are tracked as planned).
 
 This chapter specifies:
 1. The standalone **`zedi`** ("Jedi") interpreter, JIT script runner, and interactive REPL binary (`.zir` and shebang `.zed`, zero AOT/compiler surface).

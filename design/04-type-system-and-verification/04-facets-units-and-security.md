@@ -41,21 +41,21 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
     meet: ((E, E) -&gt; E | <b>#empty</b>) | <b>#none</b>,
     widen: (E, E) -&gt; E = join,
     narrow: (E, E) -&gt; E = (a, b) -&gt; b,
-    law reflexive(a: E) = le(a, a),
-    law antisymmetric(a: E, b: E) = (le(a, b) &amp;&amp; le(b, a)).implies(a == b),
-    law transitive(a: E, b: E, c: E) = (le(a, b) &amp;&amp; le(b, c)).implies(le(a, c)),
-    law topAbove(a: E) = le(a, top),
-    law joinAbove(a: E, b: E) = le(a, join(a, b)) &amp;&amp; le(b, join(a, b)),
-    law joinLeast(a: E, b: E, c: E) = (le(a, c) &amp;&amp; le(b, c)).implies(le(join(a, b), c)),
-    law meetGreatest(a: E, b: E, c: E) = <b>match</b> meet {
+    <b>law</b> reflexive(a: E) = le(a, a),
+    <b>law</b> antisymmetric(a: E, b: E) = (le(a, b) &amp;&amp; le(b, a)).implies(a == b),
+    <b>law</b> transitive(a: E, b: E, c: E) = (le(a, b) &amp;&amp; le(b, c)).implies(le(a, c)),
+    <b>law</b> topAbove(a: E) = le(a, top),
+    <b>law</b> joinAbove(a: E, b: E) = le(a, join(a, b)) &amp;&amp; le(b, join(a, b)),
+    <b>law</b> joinLeast(a: E, b: E, c: E) = (le(a, c) &amp;&amp; le(b, c)).implies(le(join(a, b), c)),
+    <b>law</b> meetGreatest(a: E, b: E, c: E) = <b>match</b> meet {
         <b>#none</b> -&gt; <b>true</b>,
         m -&gt; <b>match</b> m(a, b) {
             <b>#empty</b> -&gt; !(le(c, a) &amp;&amp; le(c, b)),
             d -&gt; le(d, a) &amp;&amp; le(d, b) &amp;&amp; (le(c, a) &amp;&amp; le(c, b)).implies(le(c, d)),
         },
     },
-    law widenAbove(a: E, b: E) = le(a, widen(a, b)) &amp;&amp; le(b, widen(a, b)),
-    law narrowBetween(a: E, b: E) = le(b, a).implies(
+    <b>law</b> widenAbove(a: E, b: E) = le(a, widen(a, b)) &amp;&amp; le(b, widen(a, b)),
+    <b>law</b> narrowBetween(a: E, b: E) = le(b, a).implies(
         le(b, narrow(a, b)) &amp;&amp; le(narrow(a, b), a),
     ),
 }
@@ -85,39 +85,39 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
     typeChange: Type -&gt; Type = t -&gt; t,
     removable: <b>bool</b> = <b>false</b>,
     repeatable: <b>bool</b> <b>where</b> !(repeatable &amp;&amp; removable) = <b>false</b>,
-    law transferMono1(op: UnaryOp, a: E, c: E) = lattice
+    <b>law</b> transferMono1(op: UnaryOp, a: E, c: E) = lattice
         .le(a, c)
         .implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
-    law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c)
+    <b>law</b> transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c)
         &amp;&amp; lattice.le(b, d)).implies(
         lattice.le(transfer(op, (a, b)), transfer(op, (c, d))),
     ),
-    law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: <b>int</b>[0..=1]) = {
+    <b>law</b> projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: <b>int</b>[0..=1]) = {
         le = lattice.le;
         (le(a, c) &amp;&amp; le(r, s)).implies(le(project1(op, (a, r), i), project1(op, (c, s), i)))
     },
-    law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: <b>int</b>[0..=2]) = {
+    <b>law</b> projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: <b>int</b>[0..=2]) = {
         le = lattice.le;
         (le(a, c) &amp;&amp; le(b, d) &amp;&amp; le(r, s)).implies(
             le(project2(op, (a, b, r), i), project2(op, (c, d, s), i)),
         )
     },
-    law topSound(x: V) = <b>match</b> holds { <b>#none</b> -&gt; <b>true</b>, h -&gt; h(lattice.top, x) },
-    law transferSound1(op: UnaryOp, a: E, x: V) = <b>match</b> holds {
+    <b>law</b> topSound(x: V) = <b>match</b> holds { <b>#none</b> -&gt; <b>true</b>, h -&gt; h(lattice.top, x) },
+    <b>law</b> transferSound1(op: UnaryOp, a: E, x: V) = <b>match</b> holds {
         <b>#none</b> -&gt; <b>true</b>,
         h -&gt; h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))),
     },
-    law transferSound2(op: BinaryOp, a: E, b: E, x: V, y: V) = <b>match</b> holds {
+    <b>law</b> transferSound2(op: BinaryOp, a: E, b: E, x: V, y: V) = <b>match</b> holds {
         <b>#none</b> -&gt; <b>true</b>,
         h -&gt; (h(a, x) &amp;&amp; h(b, y)).implies(h(transfer(op, (a, b)), evalBinary(op, x, y))),
     },
-    law projectSound1(op: UnaryOp, a: E, r: E, x: V) = <b>match</b> holds {
+    <b>law</b> projectSound1(op: UnaryOp, a: E, r: E, x: V) = <b>match</b> holds {
         <b>#none</b> -&gt; <b>true</b>,
         h -&gt; (h(a, x) &amp;&amp; h(r, evalUnary(op, x))).implies(
             h(project1(op, (a, r), 0), x) &amp;&amp; h(project1(op, (a, r), 1), evalUnary(op, x)),
         ),
     },
-    law projectSound2(op: BinaryOp, a: E, b: E, r: E, x: V, y: V) = <b>match</b> holds {
+    <b>law</b> projectSound2(op: BinaryOp, a: E, b: E, r: E, x: V, y: V) = <b>match</b> holds {
         <b>#none</b> -&gt; <b>true</b>,
         h -&gt; (h(a, x) &amp;&amp; h(b, y) &amp;&amp; h(r, evalBinary(op, x, y))).implies(
             h(project2(op, (a, b, r), 0), x)
@@ -125,14 +125,14 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
                 &amp;&amp; h(project2(op, (a, b, r), 2), evalBinary(op, x, y)),
         ),
     },
-    law meetSound(a: E, b: E, x: V) = <b>match</b> (holds, lattice.meet) {
+    <b>law</b> meetSound(a: E, b: E, x: V) = <b>match</b> (holds, lattice.meet) {
         (<b>#none</b>, _) -&gt; <b>true</b>,
         (_, <b>#none</b>) -&gt; <b>true</b>,
         (h, m) -&gt; (h(a, x) &amp;&amp; h(b, x)).implies(
             <b>match</b> m(a, b) { <b>#empty</b> -&gt; <b>false</b>, c -&gt; h(c, x) },
         ),
     },
-    law sharesSound(e: E, x: V) = <b>match</b> (holds, shares(e)) {
+    <b>law</b> sharesSound(e: E, x: V) = <b>match</b> (holds, shares(e)) {
         (<b>#none</b>, _) -&gt; <b>true</b>,
         (_, <b>#none</b>) -&gt; <b>true</b>,
         (h, <b>#constant</b>(c)) -&gt; h(e, x).implies(x == c),
@@ -143,9 +143,9 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
     of: <b>Facet</b>(E, V),
     from: <b>Facet</b>(R, V),
     reduce: (E, R) -&gt; E,
-    law reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2)
+    <b>law</b> reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2)
         &amp;&amp; from.lattice.le(r, r2)).implies(of.lattice.le(reduce(e, r), reduce(e2, r2))),
-    law reduceSound(e: E, r: R, x: V) = <b>match</b> (of.holds, from.holds) {
+    <b>law</b> reduceSound(e: E, r: R, x: V) = <b>match</b> (of.holds, from.holds) {
         (<b>#none</b>, _) -&gt; <b>true</b>,
         (_, <b>#none</b>) -&gt; <b>true</b>,
         (h, g) -&gt; (h(e, x) &amp;&amp; g(r, x)).implies(h(reduce(e, r), x)),

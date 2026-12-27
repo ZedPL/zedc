@@ -1,4 +1,4 @@
-# Codegen and Targets (Part 2 (§7.3–§7.7))
+# Codegen and Targets (Part 2 (§7.3–§7.8))
 
 > **Previous:** [Part 1 (§1–§7.2)](./04-codegen-and-targets.md)
 
@@ -108,26 +108,30 @@ Every tagged release executes a deterministic, self-tested 5-stage release pipel
 
 Rather than hard-wiring a single monolithic `main`, `zedc` exposes its compiler driver as a `TargetProfile`-parameterized pure-Zed library with pre-wired CLI entry points (selectable via `zedc build --entry <name> --target <host>`):
 
-<pre><code><b>struct</b> <i>TargetProfile</i> {
-  targets: <i>TargetSet</i>,
-  gpu: <i>GpuTargetSet</i>,
-  mcu: <i>McuTargetSet</i>,
-  jit: <b>bool</b>,
-  lsp: <b>bool</b>,
-  dwarf: <b>bool</b>,
+<pre><code><b>struct</b> TargetProfile {
+    targets: TargetSet,
+    gpu: GpuTargetSet,
+    mcu: McuTargetSet,
+    jit: <b>bool</b>,
+    lsp: <b>bool</b>,
+    dwarf: <b>bool</b>,
 }
 
-<small><i>/// General library entry point specialized at S0 to `profile`.</i></small>
-<b>pub</b> compile_with_profile(p: <i>TargetProfile</i>, req: <i>CompileReq</i>) -&gt; <i>CompileOut</i> | <i>CompileErr</i>
-<b>pub</b> run_cli_with_profile(p: <i>TargetProfile</i>, args: [<b>str</b>]) -&gt; <b>int</b>
+<i>/// General library entry point specialized at S0 to `profile`.</i>
+compile_with_profile(p: TargetProfile, req: CompileReq) -&gt; CompileOut | CompileErr { ... }
 
-<small><i>/// Pre-wired CLI entry points for compact &amp; general zedc builds:</i></small>
-<b>pub</b> main(args: [<b>str</b>]) -&gt; <b>int</b>           = run_cli_with_profile(PROFILE_ALL, args);
-<b>pub</b> main_self(args: [<b>str</b>]) -&gt; <b>int</b>      = run_cli_with_profile(PROFILE_SELF, args);
-<b>pub</b> main_cpu_only(args: [<b>str</b>]) -&gt; <b>int</b>  = run_cli_with_profile(PROFILE_CPU_ONLY, args);
-<b>pub</b> main_wasm_only(args: [<b>str</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_WASM_ONLY, args);
-<b>pub</b> main_mcu_avr(args: [<b>str</b>]) -&gt; <b>int</b>   = run_cli_with_profile(PROFILE_MCU_AVR, args);
-</code></pre>
+run_cli_with_profile(p: TargetProfile, args: [<b>Utf8String</b>]) -&gt; <b>int</b> { ... }
+
+<i>/// Pre-wired CLI entry points for compact &amp; general zedc builds:</i>
+main(args: [<b>Utf8String</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_ALL, args);
+
+main_self(args: [<b>Utf8String</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_SELF, args);
+
+main_cpu_only(args: [<b>Utf8String</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_CPU_ONLY, args);
+
+main_wasm_only(args: [<b>Utf8String</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_WASM_ONLY, args);
+
+main_mcu_avr(args: [<b>Utf8String</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_MCU_AVR, args);</code></pre>
 
 #### Dual-Flavor Release Matrix (`full` + `self` per Native Host + `wasm32-wasi` + Specialized Profiles)
 
@@ -150,7 +154,7 @@ Rather than hard-wiring a single monolithic `main`, `zedc` exposes its compiler 
    - For the WebAssembly host build (`zedc.wasm` / `#wasm32`), host confinement permits strictly `#wasm32Wasi` and `#wasm32Standalone` so `zedc.wasm` self-compiles Zed source directly into validated `.wasm` modules (`zed/lib/dynlib_v2/wasm_selfhost_compiler_abi.zed`).
    - Passing any foreign `--target <slug>`, `--backend-dir <dir>`, or `--list-backends` to host-only `zedc` **MUST** fail closed with **`E_HOST_ONLY_COMPILER`** directing the user to `zedc-cross --target <slug>` (exit code `1` for host confinement, `2` for malformed CLI flags).
 2. **`zedc-cross` (Orthogonal `ZABI v1` Dynamic Cross-Compiler):**
-   - Implemented by `zed/selfhost/zedc_full/{cross_main,cross_dynlib_dispatch}.zed` and `zed/backend/plugins/`: dynamically loads an **orthogonal pair** of `ZABI v1` shared libraries on demand — one ISA/accelerator backend (`libzed_be_*`) crossed with zero or one OS-intrinsic library (`libzed_os_*`, `#none` for bare-metal targets) — and exposes `zedc-cross --list-backends [--json]`, `zedc-cross targets [--json]`, and `--backend-dir <dir>`:
+   - Implemented by `zed/selfhost/zedc_full/{cross_main,cross_dynlib_dispatch}.zed` and `zed/backend/plugins/` (also shipping as portable **`zedc-cross.wasm`** + `libzed_{be,os}_*.wasm`): dynamically loads an **orthogonal pair** of `ZABI v1` shared libraries on demand — one ISA/accelerator backend (`libzed_be_*`, including direct ZIR -> Kintex-7 `.bit` FPGA synthesis with bit-exact `int[0..=N]` / `int[lo..=hi]` hardware bit-widths in `libzed_be_kintex7`) crossed with zero or one OS-intrinsic library (`libzed_os_*`, `#none` for bare-metal targets) — and exposes `zedc-cross --list-backends [--json]`, `zedc-cross targets [--json]`, and `--backend-dir <dir>`:
      - **8 ISA/accelerator backend dynlibs:** `libzed_be_x64`, `libzed_be_arm64`, `libzed_be_riscv64`, `libzed_be_wasm`, `libzed_be_kintex7`, `libzed_be_ptx`, `libzed_be_spirv`, `libzed_be_mcu` (platform suffix `.so` on Linux, `.dylib` on macOS, `.dll` on Windows, `.wasm` for `zedc-cross.wasm`).
      - **4 OS-intrinsic dynlibs:** `libzed_os_linux`, `libzed_os_macos`, `libzed_os_windows`, `libzed_os_wasi` (`#none` for `kintex7`, `ptx`, `spirv`, `mcu`, and `wasm32-standalone`).
    - **Executable-relative backend lookup (NEVER `bin/lib`, zero `LD_LIBRARY_PATH`):** `zed/lib/dynlib_v2/prefix_libdir_resolver.zed` resolves backend directories strictly relative to the live executable path (stripping repeated `/` or `\` separators and any trailing `/bin`, `\bin`, or Windows `shims` segment so `~/.local/bin///` resolves to `~/.local/lib/zed/backends/`, failing closed with `#errBinLibForbidden` if any derived path contains `bin/lib`). Exact search priority:

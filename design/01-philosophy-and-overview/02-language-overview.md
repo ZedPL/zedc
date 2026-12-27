@@ -22,7 +22,7 @@ main(m: <b>MainArgs</b>) {
   fs = main::files;
   text = fs["input.txt"] <b>else</b> (<b>#ioError</b> | <b>#notFound</b>) -&gt; "";
   counts = text.split(" ").group(w -&gt; w.lower).count;
-  lines = counts <b>as</b> (w -&gt; n) <b>into</b> (desc n -&gt; w -&gt; "${w}: ${n}");
+  lines = counts <b>as</b> (w -&gt; n) <b>into</b> (<b>desc</b> n -&gt; w -&gt; "${w}: ${n}");
   m.stdout &lt;- lines.orderedValues;
 }</code></pre>
 
@@ -34,7 +34,7 @@ Bindings are immutable single assignments. Inside blocks (`DotAssign`), bare `x 
 
 <pre><code>x = 42;  <i>// inferred singleton domain int[42..=42]</i>
 
-<b>port</b>: <b>int</b>[1..=65535] = 8080;  <i>// explicit domain refinement</i>
+port: <b>int</b>[1..=65535] = 8080;  <i>// explicit domain refinement</i>
 
 name = "Zed";
 
@@ -138,7 +138,7 @@ y = 5.double.clamp(0, 8);  <i>// clamp(double(5), 0, 8)</i></code></pre>
 
 User binary functions can be written infix with `~name~` without introducing custom operator precedence:
 
-<pre><code>plus(p: Point, v: <b>Vec</b>) = Point(x: p.x + v.dx, y: p.y + v.dy);
+<pre><code>plus(p: Point, v: Vec) = Point(x: p.x + v.dx, y: p.y + v.dy);
 
 moved = origin ~plus~ step;  <i>// identical to plus(origin, step)</i></code></pre>
 
@@ -276,7 +276,7 @@ romanDigit(n: <b>int</b>[1..=9]) -&gt; <b>Utf8String</b> {
 <i>// 16 — Resilient batch pipelines preserve structured per-item failure provenance.</i>
 out = files.map(read).map(parse).map(transform);
 
-bad = out.where(r -&gt; r <b>is</b> not Row);
+bad = out.where(r -&gt; r <b>is</b> <b>not</b> Row);
 
 <i>// 17 — Window-2 recurrence compiles to a two-slot ring when ::frames is not demanded.</i>
 pos[i <b>in</b> 0..&lt;n] = 2 * pos[i - 1] - pos[i - 2] + accel(pos[i - 1]) * dt^2

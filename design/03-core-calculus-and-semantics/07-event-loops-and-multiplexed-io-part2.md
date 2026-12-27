@@ -138,7 +138,7 @@ Zed's live web server engine builds **directly** atop `EventLoop` + the existing
 
 <pre><code><i>// Thread-per-core share-nothing HTTP/1.1 + HTTP/2 server using keyed per-connection</i>
 <i>// pipelining and zero-copy Perceus rc == 1 buffer reuse.</i>
-serve_http(addr: <b>Utf8String</b>, routes: Router, signals: Stream(Signal)) -&gt; <b>int</b> {
+serve_http(addr: <b>Utf8String</b>, routes: Router, signals: <b>Stream</b>(Signal)) -&gt; <b>int</b> {
     listener = SourceSpec.listen(
         tag: <b>#accept</b>,
         addr:,
@@ -187,7 +187,7 @@ serve_http(addr: <b>Utf8String</b>, routes: Router, signals: Stream(Signal)) -&g
                         SourceSpec.socket(
                             tag: <b>#conn</b>(conn.id),
                             socket: conn,
-                            <b>codec</b>: http1_codec(),  <i>// p::bytes.via(http1_codec) framing</i>
+                            codec: http1_codec(),  <i>// p::bytes.via(http1_codec) framing</i>
                             wait: <b>#registered</b>(trigger: <b>#edge</b>),
                             keepAlive: KeepAlivePolicy(
                                 idle: 60 <b>with</b> <b>units</b>("s"),
@@ -238,11 +238,11 @@ run_service(
     addr: <b>Utf8String</b>,
     cfg_path: Path,
     db_url: <b>Utf8String</b>,
-    signals: Stream(Signal),
+    signals: <b>Stream</b>(Signal),
 ) -&gt; <b>int</b> {
     <i>// 1. Pre-allocate typed bounded channels before spawning loops (zero start-order</i>
     <i>//    races).</i>
-    (cfg_tx, cfg_subs): (Sink(ConfigDelta), [Stream(ConfigDelta)]) = channel(
+    (cfg_tx, cfg_subs): (Sink(ConfigDelta), [<b>Stream</b>(ConfigDelta)]) = channel(
         ChannelPolicy(
             topology: <b>#broadcast</b>(subscribers: 2),
             queue: QueueBounds(

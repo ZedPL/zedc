@@ -4,7 +4,7 @@
 
 **Related chapters:** [Kernel Calculus](./01-kernel-calculus.md) · [Streams, Waves & DBSP](./05-streams-waves-and-dbsp.md) · [Ports, Capabilities & Units](./06-ports-capabilities-and-units.md) · [Perceus Resources & `idempotentWrite`](../05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) · [Code Generation & Targets](../05-compilation-and-runtime/04-codegen-and-targets.md) · [Runtime & Parallelism](../05-compilation-and-runtime/05-runtime-and-parallelism.md)
 
-This chapter specifies Zed's first-class **Event Loop** (`EventLoop`) and **Multi-Loop Network** (`LoopGroup` + typed `Channel(T)` / `BiChannel(A, B)`) architecture for multiplexing heterogeneous I/O ports, file watchers, timers, OS signals, sockets, and Zed `Stream(T)` pipelines across one or many concurrently running reactors with isolated lifecycles, bounded backpressure, and zero shared mutable state. It serves as the normative foundation for `libzed.sys.event_loop` and Zed's production HTTP/1.1, HTTP/2, HTTP/3 (QUIC), gRPC, and WebSocket server engine ([`docs/TODO.md` §5](../../docs/TODO.md#5-event-loop-reactor-production-web-server-stack--httparena-benchmarks)).
+This chapter specifies Zed's first-class **Event Loop** (`EventLoop`) and **Multi-Loop Network** (`LoopGroup` + typed `Channel(T)` / `BiChannel(A, B)`) architecture for multiplexing heterogeneous I/O ports, file watchers, timers, OS signals, sockets, and Zed `Stream(T)` pipelines across one or many concurrently running reactors with isolated lifecycles, bounded backpressure, and zero shared mutable state. It serves as the normative foundation for `libzed.sys.event_loop` and Zed's production HTTP/1.1, HTTP/2, HTTP/3 (QUIC), gRPC, and WebSocket server engine.
 
 ---
 
@@ -403,10 +403,10 @@ Channels unify seamlessly with `EventLoop`: every channel read end **is** a firs
 }
 
 <i>// Unidirectional channel: returns uniquely owned (write end, read end).</i>
-channel: (policy: ChannelPolicy) -&gt; (Sink(T), Stream(T));
+channel: (policy: ChannelPolicy) -&gt; (Sink(T), <b>Stream</b>(T));
 
 <i>// Bidirectional duplex channel: two independent bounded rings with independent half-close.</i>
-<b>struct</b> Peer(A, B) { tx: Sink(A), rx: Stream(B) }
+<b>struct</b> Peer(A, B) { tx: Sink(A), rx: <b>Stream</b>(B) }
 
 biChannel: (aToB: ChannelPolicy, bToA: ChannelPolicy) -&gt; (Peer(A, B), Peer(B, A));
 

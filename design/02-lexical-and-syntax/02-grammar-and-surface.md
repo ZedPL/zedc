@@ -107,7 +107,7 @@ Normative reachability, isolation, and refactoring laws:
 
 <pre><code><b>struct</b> Point { x: <b>int</b>, y: <b>int</b> }
 
-Point.norm -&gt; <b>int</b> = this.x + this.y;
+Point.norm -&gt; <b>int</b> = <b>this</b>.x + <b>this</b>.y;
 
 scope_demo(p: Point) -&gt; <b>int</b> {
     inner = {
@@ -254,29 +254,29 @@ Inspired by the Viewpoints Research Institute STEPS TCP/IP stack (Jeff Moser, *"
     version: <b>u8</b> <b>with</b> bits(4) <b>with</b> bitorder(<b>#msb</b>)
     headerSize: <b>u8</b> <b>with</b> bits(4) <b>with</b> bitorder(<b>#msb</b>)
     typeOfService: <b>u8</b>
-    length: <b>u16</b> <b>with</b> endian(<b>#big</b>)
-    identification: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+    length: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    identification: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
     flags: <b>u8</b> <b>with</b> bits(3) <b>with</b> bitorder(<b>#msb</b>)
-    offset: <b>u16</b> <b>with</b> bits(13) <b>with</b> endian(<b>#big</b>) <b>with</b> bitorder(<b>#msb</b>)
+    offset: <b>u16</b> <b>with</b> bits(13) <b>with</b> <b>endian</b>(<b>#big</b>) <b>with</b> bitorder(<b>#msb</b>)
     timeToLive: <b>u8</b>
     protocol: <b>u8</b>
-    checksum: <b>u16</b> <b>with</b> endian(<b>#big</b>)
-    sourceAddress: <b>u32</b> <b>with</b> endian(<b>#big</b>)
-    destinationAddress: <b>u32</b> <b>with</b> endian(<b>#big</b>)
+    checksum: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    sourceAddress: <b>u32</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    destinationAddress: <b>u32</b> <b>with</b> <b>endian</b>(<b>#big</b>)
 }
 
 <b>struct</b> TcpHeader <b>grammar</b> {
-    sourcePort: <b>u16</b> <b>with</b> endian(<b>#big</b>)
-    destinationPort: <b>u16</b> <b>with</b> endian(<b>#big</b>)
-    sequenceNumber: <b>u32</b> <b>with</b> endian(<b>#big</b>)
-    acknowledgementNumber: <b>u32</b> <b>with</b> endian(<b>#big</b>)
+    sourcePort: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    destinationPort: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    sequenceNumber: <b>u32</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    acknowledgementNumber: <b>u32</b> <b>with</b> <b>endian</b>(<b>#big</b>)
     offset: <b>u8</b> <b>with</b> bits(4) <b>with</b> bitorder(<b>#msb</b>)
     reserved: <b>u8</b> <b>with</b> bits(3) <b>with</b> bitorder(<b>#msb</b>)
     ecn: <b>u8</b> <b>with</b> bits(3) <b>with</b> bitorder(<b>#msb</b>)
     controlBits: <b>u8</b> <b>with</b> bits(6) <b>with</b> bitorder(<b>#msb</b>)
-    window: <b>u16</b> <b>with</b> endian(<b>#big</b>)
-    checksum: <b>u16</b> <b>with</b> endian(<b>#big</b>)
-    urgentPointer: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+    window: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    checksum: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
+    urgentPointer: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>)
 }</code></pre>
 
 From those two declarations alone, Zed generates:

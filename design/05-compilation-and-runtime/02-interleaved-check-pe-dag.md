@@ -100,7 +100,7 @@ When a compile-time conditional, `match`, `else #atom -> d` handler, short-circu
 
 ### 2.8 Six-Layer Workspace Placement
 
-The interleaved pipeline obeys Zed's strict acyclic 6-layer package DAG (mirrored 1-to-1 in legacy Rust bootstrap crates under `crates/`, [RUST_STANDARDS.md](../../RUST_STANDARDS.md)):
+The interleaved pipeline obeys Zed's strict acyclic 6-layer package DAG ([Part VI, Chapter 3](../06-tooling-and-architecture/03-compiler-architecture.md), [`docs/ZED_STYLE_GUIDE.md`](../../docs/ZED_STYLE_GUIDE.md)):
 
 - **Layer 2 (`zed-check`):** Exposes barrier-aware per-node check entry points (`CheckOutcome`) and elaborates checked expressions into `PreSpecZir`. Does **not** depend on `zed-stage`.
 - **Layer 3 (`zed-stage`):** Owns `CompileDag`, `PeBarrierScheduler`, metered compile-time evaluation (`mix`), `StageLimits`, and `ResidualZir` builder. Calls into `zed-check` through the `DagExecutor` trait.

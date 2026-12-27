@@ -22,7 +22,7 @@ Core checking never invokes unconstrained SMT search, wall-clock timeouts, or em
 - **Normative** clauses define mandatory behavior for every conforming Zed compiler and toolchain.
 - **Rationale** and **Note** callouts explain design motivation, trade-offs, or cross-references without introducing additional conformance requirements.
 - Formal subtyping notation `S <: T` is metatheory notation (never Zed surface syntax); runtime value membership is written `x is T`.
-- All cross-references resolve within this repository: surface grammar in [`zed/grammar/`](../../zed/grammar/syntax.peg), compiler architecture in [Part VI](../06-tooling-and-architecture/03-compiler-architecture.md), and implementation standards in [`RUST_STANDARDS.md`](../../RUST_STANDARDS.md).
+- All cross-references resolve within this repository: surface grammar in [`zed/grammar/`](../../zed/grammar/syntax.peg), compiler architecture in [Part VI](../06-tooling-and-architecture/03-compiler-architecture.md), and implementation standards in [`docs/ZED_STYLE_GUIDE.md`](../../docs/ZED_STYLE_GUIDE.md).
 
 ## Chapters
 

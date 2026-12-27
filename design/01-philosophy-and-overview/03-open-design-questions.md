@@ -10,7 +10,7 @@ This chapter records the remaining open language-design questions and ecosystem 
 
 | # | Scope | Topic | Options Under Review | Current Working Default |
 |---:|---|---|---|---|
-| **Q3** | **Post-v1 Evaluation** | **Lattice fixpoint syntax for cyclic recursive functions (`with join(op)`)** | Monotone recursive definitions such as shortest-path equations can converge on a finite-height lattice even when call dependencies cycle. Options: **(a)** add an optional `with join(op)` clause on recursive function declarations (requiring a proved semilattice join `op`) that elaborates to lattice `fix`; **(b)** restrict recursive functions to definedness `fix` and guide cyclic monotone computations to `loop` via diagnostic repairs. | **(b)** Keep definedness-only recursion for functions; guide cyclic monotone fixpoints to `loop` via diagnostic repairs unless `with join(op)` is ratified later. |
+| **Q3** | **Future Evaluation** | **Lattice fixpoint syntax for cyclic recursive functions (`with join(op)`)** | Monotone recursive definitions such as shortest-path equations can converge on a finite-height lattice even when call dependencies cycle. Options: **(a)** add an optional `with join(op)` clause on recursive function declarations (requiring a proved semilattice join `op`) that elaborates to lattice `fix`; **(b)** restrict recursive functions to definedness `fix` and guide cyclic monotone computations to `loop` via diagnostic repairs. | **(b)** Keep definedness-only recursion for functions; guide cyclic monotone fixpoints to `loop` via diagnostic repairs unless `with join(op)` is ratified later. |
 
 ---
 
@@ -22,7 +22,7 @@ The following surface-API items remain open for ratification against ecosystem l
 |---:|---|---|---|
 | **S3** | **Prelude & Ecosystem** | **String & untyped JSON prelude helpers** | `stripPrefix` on `Utf8String`, and `JsonValue` helper functions (`field`, `at`, `text`, `number`, `bool`, `entries`, `items`) chained with `?.` for schema-free JSON traversal alongside `Json.decode` for typed decoding. |
 | **S4** | **Prelude & Contracts** | **Short-circuit logical implication (`p.implies(q)`)** | Currently `p.implies(q)` desugars to `if p { q } else { true }` (evaluating `q` only where `p` holds). Ratify whether to keep the prelude method special form or replace it with a dedicated law-context form or operator. |
-| **S7** | **Targets & `libzed`** | **Ecosystem target & library ordering** | Active `release` targets are `cpu` (`cranelift` + `pthreads`, plus `--backend pure-zed`), `wasm` (`wami`), `gpu` (`mlir-llvm`: CUDA PTX + Vulkan SPIR-V), and `c-library`, alongside `--backend mlir-llvm`; `mcu`, `hdl`, and `cluster` remain planned (`TargetBlocker` fail-closed). Confirm priority order for planned targets and `libzed` ecosystem libraries. |
+| **S7** | **Targets & `libzed`** | **Ecosystem target & library ordering** | Active targets are `cpu` (`pure-zed`, `cranelift`, `mlir-llvm` + `pthreads`, via host-only static `zedc` and `zedc-cross` `ZABI v1` dynlibs), `wasm` (`wami`, plus `zedc.wasm` / `zedc-cross.wasm`), `gpu` (CUDA PTX + Vulkan SPIR-V), `kintex7` (direct pure-Zed ZIR -> Kintex-7 `.bit` FPGA synthesis with bit-exact `int[0..=N]` hardware widths), and `c-library`; `mcu`, general `hdl`, and `cluster` remain planned (`TargetBlocker` fail-closed). Confirm priority order for planned targets and `libzed` ecosystem libraries. |
 
 ---
 

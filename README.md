@@ -113,13 +113,14 @@ New to Zed? Here is a complete walkthrough from a blank file to a standalone nat
    zedc build --strip --no-dwarf hello.zed -o hello && ./hello
    ```
 
-4. **Cross-compile out of the box across every OS/ISA pair & FPGA target — zero LLVM, zero Cargo, zero C++, zero Xcode, zero Windows SDK:**
+4. **Cross-compile out of the box with `zedc-cross` across every OS/ISA pair & FPGA target — zero LLVM, zero Cargo, zero C++, zero Xcode, zero Windows SDK:**
    ```bash
-   zedc build --target aarch64-macos --strip --no-dwarf hello.zed -o hello-macos
-   zedc build --target x86_64-windows --strip --no-dwarf hello.zed -o hello.exe
-   zedc build --target riscv64-linux --strip --no-dwarf hello.zed -o hello-rv64
-   zedc build --target wasm32-wasip1 --wasi hello.zed -o hello.wasm
-   zedc build --target=kintex7 --part=xc7k70t design.zed -o design.bit
+   zedc-cross --list-backends
+   zedc-cross build --target aarch64-macos --strip --no-dwarf hello.zed -o hello-macos
+   zedc-cross build --target x86_64-windows --strip --no-dwarf hello.zed -o hello.exe
+   zedc-cross build --target riscv64-linux --strip --no-dwarf hello.zed -o hello-rv64
+   zedc-cross build --target wasm32-wasip1 --wasi hello.zed -o hello.wasm
+   zedc-cross build --target=kintex7 --part=xc7k70t design.zed -o design.bit
    ```
 
 5. **Explore interactively in your browser:** Try the 8-lesson visual showcase and live playground (no install required) at **[zedpl.org](https://zedpl.org/)**, or read the [Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide) on the Wiki.
@@ -276,7 +277,7 @@ parse_and_spin(
 ### Systems, Hardware, Interop &amp; Numerical Highlights
 
 - **Zero-LLVM / Zero-Cargo / Zero-C++ Tiny Build Times &amp; Zero-SDK Cross-Compilation:** Pure-Zed native backends (`x86_64`, `aarch64`, `riscv64`, `wasm32`) and built-in linkers (`zed/backend/link/`: ELF64, Mach-O 64 with built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with Windows unwind and import tables, and Wasm32 WASI) deliver tiny compile times and out-of-the-box cross-compilation across all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) plus `riscv64-linux` and `wasm32-wasip1` / standalone Wasm from any host — with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**, plus self-contained `rt_shim` bundling across all 16 distribution channels for zero-config native compilation.
-- **Native Pure-Zed Kintex-7 Direct Bitstream Backend (`--target=kintex7 --part=xc7k70t`):** Direct pure-Zed ZIR-to-silicon `.bit` compilation (`zed/backend/fpga_kintex7/`) supporting arbitrary bit-exact integer widths (`int[lo..=hi]`, `CARRY4`, `DSP48E1`, `BRAM36`/`SRL`), external don't-care (EXDC) LUT6 truth-table minimization, bounded-conflict incremental CDCL SAT sweeping, CLB packing, and miter formal equivalence checking, silicon-exact `prjxray-db` `xc7k70t` FAR geometry with `.bit` TLV headers, word-50 Hamming ECC, and UG470 startup sequences, a pure-Zed cycle-accurate `.bit` emulator/verifier (`prjxray`/`fasm2bels`/`verilator` harness support), and optional `--emit=fasm` and `--emit=sv` inspection emitters.
+- **Native Pure-Zed Kintex-7 Direct Bitstream Backend (`--target=kintex7 --part=xc7k70t`):** Direct pure-Zed ZIR-to-silicon `.bit` compilation (`zed/backend/fpga_kintex7/`) supporting arbitrary bit-exact integer hardware widths (`int[0..=N]` / `int[lo..=hi]`, `CARRY4`, `DSP48E1`, `BRAM36`/`SRL`), external don't-care (EXDC) LUT6 truth-table minimization, bounded-conflict incremental CDCL SAT sweeping, CLB packing, and miter formal equivalence checking, silicon-exact `prjxray-db` `xc7k70t` FAR geometry with `.bit` TLV headers, word-50 Hamming ECC, and UG470 startup sequences, a pure-Zed cycle-accurate `.bit` emulator/verifier (`prjxray`/`fasm2bels`/`verilator` harness support), and optional `--emit=fasm` and `--emit=sv` inspection emitters.
 - **FFI Child-Crash Containment (`@foreign` `isolate: true`):** Sandboxed foreign C/C++ library calls execute in a dedicated child worker process (`--zed-isolate-worker`) guarded by Landlock/OS sandbox policies, framed inter-process communication (IPC), and resource-handle loss tracking (`zed/selfhost/rt/ffi_isolate_handle/`). If a foreign library crashes, segfaults, or aborts, the failure is contained to the child process and returned as a deterministic `#lost` failure atom without crashing the host process or leaking handles.
 - **Chunked-50 Matrix-Chain Dynamic Programming (`zed/lib/linalg/matrix_chain_dp.zed`):** Computes exact $O(n^3)$ optimal matrix-chain parenthesization up to 50 matrices and automatically scales to $O(n)$ chunked-50 hierarchical dynamic programming (DP) for longer chains, with independent plan verification and zero-leak execution.
 
@@ -293,10 +294,10 @@ zedc check --deny-warnings zed/corpus/01-word-count.zed
 zedc test zed/corpus/01-word-count.zed
 zedc build --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count
 
-# Cross-compile to macOS ARM64, Windows x64, or WASI Preview 1 with zero external SDKs
-zedc build --target aarch64-macos --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count-macos
-zedc build --target x86_64-windows --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count.exe
-zedc build --target wasm32-wasip1 --wasi zed/corpus/01-word-count.zed -o word-count.wasm
+# Cross-compile to macOS ARM64, Windows x64, WASI Preview 1, or Kintex-7 FPGA via `zedc-cross` (zero external SDKs)
+zedc-cross build --target aarch64-macos --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count-macos
+zedc-cross build --target x86_64-windows --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count.exe
+zedc-cross build --target wasm32-wasip1 --wasi zed/corpus/01-word-count.zed -o word-count.wasm
 ```
 
 For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Diverse Double-Compiling (DDC), see **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** on the Wiki (and [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md)).

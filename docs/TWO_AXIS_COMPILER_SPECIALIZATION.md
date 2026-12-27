@@ -10,7 +10,7 @@
 
 ## 1. Executive Architectural Invariant
 
-A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom compiler artifact—from the self-contained statically-linked host-only **`zedc`** (`PROFILE_SELF`, plus `zedc.wasm` targeting `wasm32`) to the **`zedc-cross`** orthogonal **`ZABI v1`** dynamic cross-compiler (loading `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, enforcing `@export("c")`-only isolation, shared `ZedRtContext` Perceus RC, and W^X `.zed_got` + `Zed-RELRO`) and direct pure-Zed Xilinx Kintex-7 `.bit` synthesis (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`, bit-exact `int[lo..=hi]` hardware bit-width synthesis + bounded incremental CDCL SAT LUT6/miter pass)—with **zero C preprocessor `#ifdef` directives, zero LLVM, zero Cargo/Rust, zero C++ toolchain bloat (delivering tiny pure-Zed build times), and zero runtime dispatch overhead for excluded targets**.
+A single pure-Zed compiler codebase (`zed/selfhost/**` + `zed/backend/**` + `zed/lib/arch/**`) produces every official and custom compiler artifact—from the self-contained statically-linked host-only **`zedc`** (`PROFILE_SELF`, plus `zedc.wasm` targeting `wasm32`) to the **`zedc-cross`** orthogonal **`ZABI v1`** dynamic cross-compiler (and portable **`zedc-cross.wasm`** + `libzed_{be,os}_*.wasm`, loading `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `libzed_os_{linux,macos,windows,wasi}` from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`, enforcing `@export("c")`-only isolation, shared `ZedRtContext` Perceus RC, and W^X `.zed_got` + `Zed-RELRO`) and direct pure-Zed Xilinx Kintex-7 `.bit` synthesis (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`, bit-exact `int[0..=N]` / `int[lo..=hi]` hardware bit-width synthesis + bounded incremental CDCL SAT LUT6/miter pass)—with **zero C preprocessor `#ifdef` directives, zero LLVM, zero Cargo/Rust, zero C++ toolchain bloat (delivering tiny pure-Zed build times), and zero runtime dispatch overhead for excluded targets**.
 
 Instead, `zedc` is parameterized by two orthogonal compile-time (stage 0, `S0`) records:
 
@@ -419,17 +419,17 @@ Binary size budgets are grounded in `zed/selfhost/driver/pure_zed_be/audit.zed` 
 Using `zed/backend/link/dispatch.zed` and `zed/selfhost/driver/pure_zed_be/cross.zed` (`CrossLinkerSession`, `build_cross_target_with_session`, `audit_cross_binary`), a single Linux x86-64 CI host builds and structurally audits all 17 release artifacts with **zero** external cross-compilers, **zero** macOS SDKs, and **zero** Windows SDKs:
 
 ```bash
-# Example single-host matrix build (pure-Zed self-hosted zedc):
+# Example single-host matrix build (pure-Zed self-hosted zedc-cross):
 ENTRY=zed/selfhost/zedc/zedc_profiles.zed
 HOSTS="x86_64-linux aarch64-linux x86_64-macos aarch64-macos"
 HOSTS="$HOSTS x86_64-windows aarch64-windows"
 for host in $HOSTS; do
-  zedc build --entry main_full --target "$host" -o "dist/zedc-${host}-full" "$ENTRY"
-  zedc build --entry main_self --target "$host" -o "dist/zedc-${host}-self" "$ENTRY"
+  zedc-cross build --entry main_full --target "$host" -o "dist/zedc-${host}-full" "$ENTRY"
+  zedc-cross build --entry main_self --target "$host" -o "dist/zedc-${host}-self" "$ENTRY"
 done
-zedc build --entry main_full --target wasm32-wasi \
+zedc-cross build --entry main_full --target wasm32-wasi \
   -o dist/zedc-wasm32-wasi-full.wasm "$ENTRY"
-zedc build --entry main_wasm_only --target wasm32-wasi \
+zedc-cross build --entry main_wasm_only --target wasm32-wasi \
   -o dist/zedc-wasm32-wasi-wasm-only.wasm "$ENTRY"
 ```
 

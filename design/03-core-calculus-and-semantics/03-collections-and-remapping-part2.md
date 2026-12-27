@@ -29,7 +29,7 @@ into four invertibility tiers:
   and `lower_remap.rs`. Demand-driven runtime Tier 4 (`Backlinked`) secondary
   index materialization and **Option A** (pure collection/graph-scoped backlinks
   with Perceus reader tracking + wave-scoped QSBR reclamation, zero cycle
-  collector) are **planned** ([`docs/TODO.md` §13](../../docs/TODO.md)).
+  collector) are **planned**.
 
 ### 3.7.1 Auto-Total Map Literals (`{ k -> v }`) and First-Class Bijective Maps (`K <-> V`, `K <->? V`, `.inv`)
 
@@ -95,24 +95,24 @@ exact byte offset in the underlying input.
 
 <pre><code><b>type</b> LossyCodec(W, V) = {
     name: <b>Utf8String</b>,
-    decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
+    decode: <b>Stream</b>(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; <b>Stream</b>(
         V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
     ),
-    encode: Stream(V) -&gt; Stream(W),
+    encode: <b>Stream</b>(V) -&gt; <b>Stream</b>(W),
 };
 
-interface Codec(W, V) {
+<b>interface</b> Codec(W, V) {
     name: <b>Utf8String</b>,
-    decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
+    decode: <b>Stream</b>(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; <b>Stream</b>(
         V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
     ),
-    encode: Stream(V) -&gt; Stream(W),
-    law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
+    encode: <b>Stream</b>(V) -&gt; <b>Stream</b>(W),
+    <b>law</b> roundTrip(vs: <b>Stream</b>(V)) = decode(encode(vs)) == vs,
 }
 
-interface CanonicalCodec(W, V) {
+<b>interface</b> CanonicalCodec(W, V) {
     <b>import</b> Codec(W, V),
-    law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(
+    <b>law</b> canonical(ws: <b>Stream</b>(W), vs: <b>Stream</b>(V)) = (decode(ws) == vs).implies(
         encode(vs) == ws,
     ),
 }</code></pre>
@@ -157,7 +157,7 @@ Every general-purpose Zed `Codec` follows the robustness principle (**be liberal
 
 <b>type</b> RawLine = (s: <b>Utf8String</b> <b>where</b> !s.contains("\n"));
 
-<b>type</b> Lines = Stream(<b>Utf8String</b>);
+<b>type</b> Lines = <b>Stream</b>(<b>Utf8String</b>);
 
 textLines = utf8Text().then(lines());</code></pre>
 
@@ -200,7 +200,7 @@ textLines = utf8Text().then(lines());</code></pre>
 
 ## 3.9 Collection Spread Operators (`...`, Atom-Aware `...?`) and Literal `if`/`for` Elements
 
-> **Status:** Normative specification for pure-Zed implementation (`docs/TODO.md` §9.3, immediately after Rust retirement and §9.2 Core Minimization, strictly before §9.6 full re-fuzzing).
+> **Status:** Normative specification for pure-Zed collection-literal spreads and literal comprehension elements.
 
 **Normative.** Zed collection literals (`[...]`, `{ k -> v }`, `{ k <-> v }`, `{ e }`, and record literals `{ f: v }`) support **spread elements** (`...expr`), **atom-aware spread elements** (`...?expr`), and **collection-literal `if` / `for` elements**, generalizing Dart's collection-literal operators into Zed's set-theoretic atom lattice and Unified Memory Plan (UMP):
 
