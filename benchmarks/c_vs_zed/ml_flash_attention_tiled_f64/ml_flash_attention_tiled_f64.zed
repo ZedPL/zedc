@@ -1,4 +1,4 @@
-//! Exact Online-Softmax Tiled FlashAttention Forward Pass Benchmark (Pure Zed, `PortCaps = [Io]`).
+//! Exact Online-Softmax Tiled FlashAttention Forward Pass Benchmark (Pure Zed, `PortCaps = [#Io]`).
 //!
 //! Implements outer-Q / inner-KV L1-friendly block tiling (`BR=16`, `BC=16`, `HEAD_DIM=64`) with exact online
 //! max/sum softmax rescaling, deferred output normalization, LogSumExp epilogue, multi-layer residual
@@ -7,6 +7,10 @@
 PortCaps = [#Io];
 
 local DEFAULT_SCALE = 1;
+
+local MIN_SCALE = 1;
+
+local MAX_SCALE = 8;
 
 local N_HEADS = 4;
 
@@ -30,9 +34,15 @@ local LSE_ELEMS = 768;
 
 local LAYERS_PER_SCALE = 2;
 
-local S_TILE_ELEMS = 256;
+local WS_O = 16;
 
-local O_TILE_ELEMS = 1024;
+local WS_M = 1040;
+
+local WS_L = 1056;
+
+local WS_LEN = 1072;
+
+local LCG_MASK = 2147483647;
 
 local U32_MASK = 4294967295;
 
@@ -48,98 +58,143 @@ local SQRT_HALF_VAL: f64 = 0.70710678118654752440;
 
 local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
 
-/// Aggregated FlashAttention tile counters, norms, probe errors, and split 64-bit FNV-1a checksum.
-struct Stats {
-    tiles_computed: int = 0,
-    sum_o_sq: f64 = 0.0,
-    sum_lse: f64 = 0.0,
-    max_probe_err: f64 = 0.0,
-    max_lse_err: f64 = 0.0,
-    hi: int = 3421674724,
-    lo: int = 2216829733,
-}
-
-/// Output buffers from one FlashAttention forward pass.
-struct LayerOut { out: [f64] = [], lse: [f64] = [], tiles: int = 0 }
-
 local dabs(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
 
-local round_i64(x: f64) -> int = int(if x >= 0.0 { x + 0.5 } else { x - 0.5 }) else #notFinite -> @sentinel 0;
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
 
-local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
 
-local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+local lcg_next(s: int[0..=2147483647]) -> int[0..=2147483647] = bitAnd(s * 1103515245 + 12345, LCG_MASK);
 
-local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
-
-local zeros_f(n: int) -> [f64] = for _ in 0..<n { 0.0 };
-
-local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
-    k = round_i64(x * 1.4426950408889634);
-    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
-    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
-    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
-    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+local scale_pow2(p: f64, k: int[-512..=512]) -> f64 = if k == 0 { p } else if k == -1 { p * 0.5 } else if k
+    == -2 { p * 0.25 } else if k == -3 { p * 0.125 } else if k == -4 { p * 0.0625 } else {
+    e0: int[0..=512] = if k >= 0 { k } else { 0 - k };
+    b0 = if k >= 0 { 2.0 } else { 0.5 };
     sc = loop {
-        initial .e = if k >= 0 { k } else { 0 - k };
-        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .e: int[0..=512] = e0;
+        initial .base = b0;
         initial .acc = 1.0;
         while e > 0;
         acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
-        ne = shr(e, 1);
+        ne: int[0..=512] = shr(e, 1);
         e' = ne;
         base' = if ne > 0 { base * base } else { base };
     }.acc;
     p * sc
 };
 
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k_raw = round_i64(x * 1.4426950408889634);
+    k: int[-512..=512] = if k_raw < -512 { -512 } else if k_raw > 512 { 512 } else { k_raw };
+    kf = f64(k);
+    r = x - kf * (2977044471.0 / 4294967296.0) - kf * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    scale_pow2(p, k)
+};
+
 local fast_ln(x: f64) -> f64 = if x <= 0.0 { NEG_INF } else {
     dn = loop {
         initial .m = x;
-        initial .k = 0;
-        while m >= SQRT2_VAL;
+        initial .k1: int[0..=1024] = 0;
+        while m >= SQRT2_VAL && k1 < 1024;
         m' = m * 0.5;
-        k' = k + 1;
+        k1' = if k1 < 1024 { k1 + 1 } else { 1024 };
     };
     up = loop {
         initial .m = dn.m;
-        initial .k = dn.k;
-        while m < SQRT_HALF_VAL;
+        initial .k2: int[0..=1024] = 0;
+        while m < SQRT_HALF_VAL && k2 < 1024;
         m' = m * 2.0;
-        k' = k - 1;
+        k2' = if k2 < 1024 { k2 + 1 } else { 1024 };
     };
     u = (up.m - 1.0) / (up.m + 1.0);
     u2 = u * u;
     tail = 1.0 / 13.0 + u2 * (1.0 / 15.0 + u2 * (1.0 / 17.0));
     t1 = 1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * tail));
     poly = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * t1));
-    2.0 * u * poly + f64(up.k) * LN2_VAL
+    2.0 * u * poly + f64(dn.k1 - up.k2) * LN2_VAL
 };
 
-local fnv_fold_i64(hi0: int, lo0: int, v: int) -> (int, int) {
-    r = loop k {
-        initial .hi = hi0;
-        initial .lo = lo0;
-        while k < 8;
-        xlo = bitXor(lo, bitAnd(shr(v, k * 8), 255));
-        plo = xlo * 435;
-        hi' = bitAnd(hi * 435 + shr(plo, 32) + bitAnd(xlo, 16777215) * 256, U32_MASK);
-        lo' = bitAnd(plo, U32_MASK);
+local fnv64_range_sq(hh: int[0..=4294967295], hl: int[0..=4294967295], arr: [f64], len: int[0..=49152]) -> (
+    f64,
+    int[0..=4294967295],
+    int[0..=4294967295],
+) {
+    res = loop i {
+        initial .sum_sq = 0.0;
+        initial .hi: int[0..=4294967295] = hh;
+        initial .lo: int[0..=4294967295] = hl;
+        while i < len && i < arr.len;
+        ov = arr[i];
+        v_raw = round_i64(ov * 1.0e9);
+        v: int[-4611686018427387904..=4611686018427387903] = if v_raw < -4611686018427387904 {
+            -4611686018427387904
+        } else if v_raw > 4611686018427387903 { 4611686018427387903 } else { v_raw };
+        rb = loop b {
+            initial .bh: int[0..=4294967295] = hi;
+            initial .bl: int[0..=4294967295] = lo;
+            while b < 8;
+            byte_v: int[0..=255] = bitAnd(shr(v, b * 8), 255);
+            xl: int[0..=4294967295] = bitXor(bl, byte_v);
+            plo: int[0..=1868310773325] = xl * 435;
+            bl' = bitAnd(plo, U32_MASK);
+            xl_lo24: int[0..=16777215] = bitAnd(xl, 16777215);
+            bh' = bitAnd(bh * 435 + shr(plo, 32) + xl_lo24 * 256, U32_MASK);
+        };
+        sum_sq' = sum_sq + ov * ov;
+        hi' = rb.bh;
+        lo' = rb.bl;
     };
-    (r.hi, r.lo)
+    (res.sum_sq, res.hi, res.lo)
 }
 
-local u32_hex(v: int) -> Utf8String {
-    loop i {
-        initial .s = "";
-        while i < 8;
-        d = bitAnd(shr(v, 28 - i * 4), 15);
-        s' = s ++ (HEX_CH[d] else #outOfBounds -> "0");
-    }.s
+local fnv64_range_sum(hh: int[0..=4294967295], hl: int[0..=4294967295], arr: [f64], len: int[0..=768]) -> (
+    f64,
+    int[0..=4294967295],
+    int[0..=4294967295],
+) {
+    res = loop i {
+        initial .sum_v = 0.0;
+        initial .hi: int[0..=4294967295] = hh;
+        initial .lo: int[0..=4294967295] = hl;
+        while i < len && i < arr.len;
+        lv = arr[i];
+        v_raw = round_i64(lv * 1.0e9);
+        v: int[-4611686018427387904..=4611686018427387903] = if v_raw < -4611686018427387904 {
+            -4611686018427387904
+        } else if v_raw > 4611686018427387903 { 4611686018427387903 } else { v_raw };
+        rb = loop b {
+            initial .bh: int[0..=4294967295] = hi;
+            initial .bl: int[0..=4294967295] = lo;
+            while b < 8;
+            byte_v: int[0..=255] = bitAnd(shr(v, b * 8), 255);
+            xl: int[0..=4294967295] = bitXor(bl, byte_v);
+            plo: int[0..=1868310773325] = xl * 435;
+            bl' = bitAnd(plo, U32_MASK);
+            xl_lo24: int[0..=16777215] = bitAnd(xl, 16777215);
+            bh' = bitAnd(bh * 435 + shr(plo, 32) + xl_lo24 * 256, U32_MASK);
+        };
+        sum_v' = sum_v + lv;
+        hi' = rb.bh;
+        lo' = rb.bl;
+    };
+    (res.sum_v, res.hi, res.lo)
 }
 
-local fmt_fixed(v: f64, scale_f: f64, denom: int[1..], digits: int) -> Utf8String {
-    q = round_i64(v * scale_f);
+local u32_hex(v: int[0..=4294967295]) -> Utf8String = loop i {
+    initial .s = "";
+    while i < 8;
+    d: int[0..=15] = bitAnd(shr(v, 28 - i * 4), 15);
+    s' = s ++ if d < HEX_CH.len { HEX_CH[d] } else { "0" };
+}.s;
+
+local fmt_fixed(v: f64, scale_f: f64, denom: int[1..=1000000000], digits: int[1..=12]) -> Utf8String {
+    q_raw = round_i64(v * scale_f);
+    q: int[-1000000000000000..=1000000000000000] = if q_raw < -1000000000000000 {
+        -1000000000000000
+    } else if q_raw > 1000000000000000 { 1000000000000000 } else { q_raw };
     if q == 0 {
         zeros = loop i {
             initial .z = "";
@@ -148,7 +203,8 @@ local fmt_fixed(v: f64, scale_f: f64, denom: int[1..], digits: int) -> Utf8Strin
         }.z;
         return "0." ++ zeros;
     };
-    (neg, aq) = (q < 0, if q < 0 { 0 - q } else { q });
+    neg = q < 0;
+    aq: int[0..=1000000000000000] = if q < 0 { 0 - q } else { q };
     fs = int_to_dec(aq mod denom);
     pad = loop i {
         initial .z = "";
@@ -159,160 +215,249 @@ local fmt_fixed(v: f64, scale_f: f64, denom: int[1..], digits: int) -> Utf8Strin
     pref ++ int_to_dec(aq div denom) ++ "." ++ pad ++ fs
 }
 
-local init_tensor(seed0: int, amp: f64) -> [f64] {
+local init_tensor(seed0: int[0..=2147483647], amp: f64) -> [f64] = loop i {
+    initial .a = for _k in 0..<TENSOR_ELEMS { 0.0 };
+    initial .s: int[0..=2147483647] = seed0;
+    while i < TENSOR_ELEMS && i < a.len;
+    ns = lcg_next(s);
+    bucket: int[0..=65535] = bitAnd(shr(ns, 15), 65535);
+    u = f64(bucket) / 32768.0 - 1.0;
+    a' = a.set(i, u * amp);
+    s' = ns;
+}.a;
+
+/// Transpose all heads' V once before the layer loop into L1-contiguous tile blocks.
+local pack_v_all(v: [f64]) -> [f64] = loop h {
+    initial .vt = for _i in 0..<TENSOR_ELEMS { 0.0 };
+    while h < N_HEADS;
+    h_base: int[0..=36864] = h * HEAD_ELEMS;
+    vt' = loop kj {
+        initial .vk = vt;
+        while kj < N_KV_TILES;
+        t_off: int[0..=48128] = h_base + kj * 1024;
+        c0: int[0..=176] = kj * BC;
+        vk' = loop c {
+            initial .vc = vk;
+            while c < BC;
+            src_base: int[0..=49088] = h_base + (c0 + c) * HEAD_DIM;
+            vc' = loop d {
+                initial .vd = vc;
+                while d < HEAD_DIM && src_base + d < v.len;
+                val = v[src_base + d] else #outOfBounds -> @sentinel 0.0;
+                dst: int[0..=49151] = t_off + d * BC + c;
+                vd' = vd.set(dst, val) else #outOfBounds -> @sentinel [];
+            }.vd;
+        }.vc;
+    }.vk;
+}.vt;
+
+local init_tile_ws(ws0: [f64]) -> [f64] {
+    w1 = loop i {
+        initial .w = ws0;
+        while i < 1024 && WS_O + i < w.len;
+        w' = w.set(WS_O + i, 0.0) else #outOfBounds -> @sentinel [];
+    }.w;
     loop i {
-        initial .a = zeros_f(TENSOR_ELEMS);
-        initial .s = seed0;
-        while i < TENSOR_ELEMS;
-        ns = lcg_next(s);
-        bucket = bitAnd(shr(ns, 15), 65535);
-        u = f64(bucket) / 32768.0 - 1.0;
-        a' = sf(a, i, u * amp);
-        s' = ns;
-    }.a
+        initial .w = w1;
+        while i < BR && WS_L + i < w.len;
+        w_m = w.set(WS_M + i, NEG_INF) else #outOfBounds -> @sentinel [];
+        w' = w_m.set(WS_L + i, 0.0) else #outOfBounds -> @sentinel [];
+    }.w
 }
 
-local compute_s_tile(q: [f64], k: [f64], s0: [f64], h_base: int, r0: int, c0: int) -> [f64] {
-    loop r {
-        initial .s_tile = s0;
-        while r < BR;
-        q_row = h_base + (r0 + r) * HEAD_DIM;
-        s_row = r * BC;
-        s_tile' = loop c {
-            initial .st = s_tile;
-            while c < BC;
-            k_row = h_base + (c0 + c) * HEAD_DIM;
-            dot = loop d {
-                initial .acc = 0.0;
-                while d < HEAD_DIM;
-                acc' = acc + gf(q, q_row + d) * gf(k, k_row + d);
-            }.acc;
-            st' = sf(st, s_row + c, dot * INV_SQRT_D);
-        }.st;
-    }.s_tile
-}
-
-local update_tile_softmax_pv(
-    v: [f64],
-    s_in: [f64],
-    o_in: [f64],
-    m_in: [f64],
-    l_in: [f64],
-    h_base: int,
-    c0: int,
-    kj: int,
-) -> ([f64], [f64], [f64], [f64]) {
-    res = loop r {
-        initial .s_tile = s_in;
-        initial .o_tile = o_in;
-        initial .m_tile = m_in;
-        initial .l_tile = l_in;
-        while r < BR;
-        s_row = r * BC;
-        m_blk = loop c {
-            initial .mx = gf(s_tile, s_row);
-            while c < BC;
-            sv = gf(s_tile, s_row + c);
-            mx' = if sv > mx { sv } else { mx };
-        }.mx;
-        m_old = gf(m_tile, r);
-        m_new = if m_blk > m_old { m_blk } else { m_old };
-        alpha = if kj == 0 { 0.0 } else { fast_exp(m_old - m_new) };
-        p_res = loop c {
-            initial .st = s_tile;
-            initial .rsum = 0.0;
-            while c < BC;
-            p = fast_exp(gf(st, s_row + c) - m_new);
-            st' = sf(st, s_row + c, p);
-            rsum' = rsum + p;
-        };
-        s_cur = p_res.st;
-        l_tile' = sf(l_tile, r, gf(l_tile, r) * alpha + p_res.rsum);
-        m_tile' = sf(m_tile, r, m_new);
-        o_row = r * HEAD_DIM;
-        o_tile' = loop d {
-            initial .ot = o_tile;
+/// 4-way c-jammed Q * K^T + inlined online softmax rescaling for one row.
+local score_and_rescale_row(
+    q: [f64],
+    k: [f64],
+    ws0: [f64],
+    h_base: int[0..=36864],
+    r_abs: int[0..=191],
+    c0: int[0..=176],
+    r: int[0..=15],
+    kj: int[0..=11],
+) -> ([f64], f64) {
+    q_row: int[0..=49088] = h_base + r_abs * HEAD_DIM;
+    sr = loop cb {
+        initial .w = ws0;
+        initial .mb = NEG_INF;
+        while cb < 4;
+        c: int[0..=12] = cb * 4;
+        kb0: int[0..=48896] = h_base + (c0 + c) * HEAD_DIM;
+        kb1: int[64..=48960] = kb0 + HEAD_DIM;
+        kb2: int[128..=49024] = kb0 + 128;
+        kb3: int[192..=49088] = kb0 + 192;
+        dots = loop d {
+            initial .a0 = 0.0;
+            initial .a1 = 0.0;
+            initial .a2 = 0.0;
+            initial .a3 = 0.0;
             while d < HEAD_DIM;
-            acc = loop c {
-                initial .a = gf(ot, o_row + d) * alpha;
-                while c < BC;
-                v_idx = h_base + (c0 + c) * HEAD_DIM + d;
-                a' = a + gf(s_cur, s_row + c) * gf(v, v_idx);
-            }.a;
-            ot' = sf(ot, o_row + d, acc);
-        }.ot;
-        s_tile' = s_cur;
+            qd = q[q_row + d] else #outOfBounds -> @sentinel 0.0;
+            a0' = a0 + qd * (k[kb0 + d] else #outOfBounds -> @sentinel 0.0);
+            a1' = a1 + qd * (k[kb1 + d] else #outOfBounds -> @sentinel 0.0);
+            a2' = a2 + qd * (k[kb2 + d] else #outOfBounds -> @sentinel 0.0);
+            a3' = a3 + qd * (k[kb3 + d] else #outOfBounds -> @sentinel 0.0);
+        };
+        s0 = dots.a0 * INV_SQRT_D;
+        s1 = dots.a1 * INV_SQRT_D;
+        s2 = dots.a2 * INV_SQRT_D;
+        s3 = dots.a3 * INV_SQRT_D;
+        w1 = w.set(c, s0) else #outOfBounds -> @sentinel [];
+        w2 = w1.set(c + 1, s1) else #outOfBounds -> @sentinel [];
+        w3 = w2.set(c + 2, s2) else #outOfBounds -> @sentinel [];
+        w' = w3.set(c + 3, s3) else #outOfBounds -> @sentinel [];
+        m0 = if cb == 0 { s0 } else if s0 > mb { s0 } else { mb };
+        m1 = if s1 > m0 { s1 } else { m0 };
+        m2 = if s2 > m1 { s2 } else { m1 };
+        mb' = if s3 > m2 { s3 } else { m2 };
     };
-    (res.s_tile, res.o_tile, res.m_tile, res.l_tile)
+    m_old = if WS_M + r < sr.w.len { sr.w[WS_M + r] } else { NEG_INF };
+    l_old = if WS_L + r < sr.w.len { sr.w[WS_L + r] } else { 0.0 };
+    m_new = if sr.mb > m_old { sr.mb } else { m_old };
+    alpha = if kj == 0 { 0.0 } else { fast_exp(m_old - m_new) };
+    pr = loop c {
+        initial .w = sr.w;
+        initial .rsum = 0.0;
+        while c < BC && c < w.len;
+        x = w[c] - m_new;
+        pv = if x < -300.0 { 0.0 } else {
+            kr = f64_to_int(x * 1.4426950408889634 - 0.5);
+            ke: int[-512..=512] = if kr < -512 { -512 } else if kr > 512 { 512 } else { kr };
+            kf = f64(ke);
+            rv = x - kf * (2977044471.0 / 4294967296.0) - kf * 1.9082149292705877e-10;
+            p1 = 1.0 / 362880.0 + rv * (1.0 / 3628800.0 + rv * (1.0 / 39916800.0 + rv * (1.0 / 479001600.0)));
+            p2 = 1.0 / 120.0 + rv * (1.0 / 720.0 + rv * (1.0 / 5040.0 + rv * (1.0 / 40320.0 + rv * p1)));
+            p = 1.0 + rv * (1.0 + rv * (0.5 + rv * (1.0 / 6.0 + rv * (1.0 / 24.0 + rv * p2))));
+            if ke == 0 { p } else if ke == -1 { p * 0.5 } else if ke == -2 { p * 0.25 } else if ke == -3 {
+                p * 0.125
+            } else if ke == -4 { p * 0.0625 } else { scale_pow2(p, ke) }
+        };
+        w' = w.set(c, pv);
+        rsum' = rsum + pv;
+    };
+    wm = pr.w.set(WS_M + r, m_new) else #outOfBounds -> @sentinel [];
+    wl = wm.set(WS_L + r, l_old * alpha + pr.rsum) else #outOfBounds -> @sentinel [];
+    (wl, alpha)
+}
+
+/// 4-way d-jammed O = O * alpha + P * V_T with stride-1 L1-resident vt loads.
+local accum_pv_row_t(vt: [f64], ws0: [f64], t_off: int[0..=48128], r: int[0..=15], alpha: f64) -> [f64] {
+    o_base: int[16..=976] = WS_O + r * HEAD_DIM;
+    loop db {
+        initial .w = ws0;
+        while db < 16;
+        d0: int[0..=60] = db * 4;
+        od: int[16..=1036] = o_base + d0;
+        v0 = (w[od] else #outOfBounds -> @sentinel 0.0) * alpha;
+        v1 = (w[od + 1] else #outOfBounds -> @sentinel 0.0) * alpha;
+        v2 = (w[od + 2] else #outOfBounds -> @sentinel 0.0) * alpha;
+        v3 = (w[od + 3] else #outOfBounds -> @sentinel 0.0) * alpha;
+        b0: int[0..=49088] = t_off + d0 * BC;
+        b1: int[16..=49104] = b0 + BC;
+        b2: int[32..=49120] = b0 + 32;
+        b3: int[48..=49136] = b0 + 48;
+        dots = loop c {
+            initial .o0 = v0;
+            initial .o1 = v1;
+            initial .o2 = v2;
+            initial .o3 = v3;
+            while c < BC;
+            pc = w[c] else #outOfBounds -> @sentinel 0.0;
+            o0' = o0 + pc * (vt[b0 + c] else #outOfBounds -> @sentinel 0.0);
+            o1' = o1 + pc * (vt[b1 + c] else #outOfBounds -> @sentinel 0.0);
+            o2' = o2 + pc * (vt[b2 + c] else #outOfBounds -> @sentinel 0.0);
+            o3' = o3 + pc * (vt[b3 + c] else #outOfBounds -> @sentinel 0.0);
+        };
+        w0 = w.set(od, dots.o0) else #outOfBounds -> @sentinel [];
+        w1 = w0.set(od + 1, dots.o1) else #outOfBounds -> @sentinel [];
+        w2 = w1.set(od + 2, dots.o2) else #outOfBounds -> @sentinel [];
+        w' = w2.set(od + 3, dots.o3) else #outOfBounds -> @sentinel [];
+    }.w
 }
 
 local run_q_tile(
     q: [f64],
     k: [f64],
-    v: [f64],
+    vt: [f64],
     out0: [f64],
     lse0: [f64],
-    h_base: int,
-    lse_base: int,
-    r0: int,
-) -> LayerOut {
-    kv = loop kj {
-        initial .s_tile = zeros_f(S_TILE_ELEMS);
-        initial .o_tile = zeros_f(O_TILE_ELEMS);
-        initial .m_tile = for _ in 0..<BR { NEG_INF };
-        initial .l_tile = zeros_f(BR);
+    ws0: [f64],
+    h_base: int[0..=36864],
+    lse_base: int[0..=576],
+    r0: int[0..=176],
+) -> ([f64], [f64], [f64]) {
+    ws_init = init_tile_ws(ws0);
+    ws_fin = loop kj {
+        initial .ws = ws_init;
         while kj < N_KV_TILES;
-        c0 = kj * BC;
-        s1 = compute_s_tile(q, k, s_tile, h_base, r0, c0);
-        (s2, o2, m2, l2) = update_tile_softmax_pv(v, s1, o_tile, m_tile, l_tile, h_base, c0, kj);
-        (s_tile', o_tile', m_tile', l_tile') = (s2, o2, m2, l2);
-    };
+        c0: int[0..=176] = kj * BC;
+        t_off: int[0..=48128] = h_base + kj * 1024;
+        ws' = loop r {
+            initial .wr = ws;
+            while r < BR;
+            r_abs: int[0..=191] = r0 + r;
+            (w1, alpha) = score_and_rescale_row(q, k, wr, h_base, r_abs, c0, r, kj);
+            wr' = accum_pv_row_t(vt, w1, t_off, r, alpha);
+        }.wr;
+    }.ws;
     ep = loop r {
         initial .out = out0;
         initial .lse = lse0;
         while r < BR;
-        lr = gf(kv.l_tile, r);
+        lr = ws_fin[WS_L + r] else #outOfBounds -> @sentinel 1.0;
+        mr = ws_fin[WS_M + r] else #outOfBounds -> @sentinel 0.0;
         inv_l = 1.0 / lr;
-        lse' = sf(lse, lse_base + r0 + r, gf(kv.m_tile, r) + fast_ln(lr));
-        o_row = r * HEAD_DIM;
-        out_row = h_base + (r0 + r) * HEAD_DIM;
+        lse_idx: int[0..=767] = lse_base + r0 + r;
+        lse' = lse.set(lse_idx, mr + fast_ln(lr)) else #outOfBounds -> @sentinel [];
+        o_row: int[16..=976] = WS_O + r * HEAD_DIM;
+        out_row: int[0..=49088] = h_base + (r0 + r) * HEAD_DIM;
         out' = loop d {
             initial .oa = out;
-            while d < HEAD_DIM;
-            oa' = sf(oa, out_row + d, gf(kv.o_tile, o_row + d) * inv_l);
+            while d < HEAD_DIM && out_row + d < oa.len;
+            ov = ws_fin[o_row + d] else #outOfBounds -> @sentinel 0.0;
+            oa' = oa.set(out_row + d, ov * inv_l) else #outOfBounds -> @sentinel [];
         }.oa;
     };
-    LayerOut(out: ep.out, lse: ep.lse, tiles: N_KV_TILES)
+    (ep.out, ep.lse, ws_fin)
 }
 
-local flash_attn_forward_layer(q: [f64], k: [f64], v: [f64], out0: [f64], lse0: [f64]) -> LayerOut {
+local flash_attn_forward_layer(q: [f64], k: [f64], vt: [f64], out0: [f64], lse0: [f64], ws0: [f64]) -> (
+    [f64],
+    [f64],
+    [f64],
+) {
     res = loop h {
         initial .out = out0;
         initial .lse = lse0;
-        initial .tiles = 0;
+        initial .ws = ws0;
         while h < N_HEADS;
-        h_base = h * HEAD_ELEMS;
-        lse_base = h * SEQ_LEN;
+        h_base: int[0..=36864] = h * HEAD_ELEMS;
+        lse_base: int[0..=576] = h * SEQ_LEN;
         hq = loop qi {
             initial .ho = out;
             initial .hl = lse;
-            initial .ht = tiles;
+            initial .hw = ws;
             while qi < N_Q_TILES;
-            lo = run_q_tile(q, k, v, ho, hl, h_base, lse_base, qi * BR);
-            (ho', hl', ht') = (lo.out, lo.lse, ht + lo.tiles);
+            r0: int[0..=176] = qi * BR;
+            (o1, l1, w1) = run_q_tile(q, k, vt, ho, hl, hw, h_base, lse_base, r0);
+            ho' = o1;
+            hl' = l1;
+            hw' = w1;
         };
-        (out', lse', tiles') = (hq.ho, hq.hl, hq.ht);
+        out' = hq.ho;
+        lse' = hq.hl;
+        ws' = hq.hw;
     };
-    LayerOut(out: res.out, lse: res.lse, tiles: res.tiles)
+    (res.out, res.lse, res.ws)
 }
 
-local residual_update_q(q: [f64], out: [f64]) -> [f64] {
-    loop i {
-        initial .qa = q;
-        while i < TENSOR_ELEMS;
-        qa' = sf(qa, i, 0.75 * gf(qa, i) + 0.25 * gf(out, i));
-    }.qa
-}
+local residual_update_q(q: [f64], out: [f64]) -> [f64] = loop i {
+    initial .qa = q;
+    while i < TENSOR_ELEMS && i < qa.len && i < out.len;
+    qv = qa[i];
+    ov = out[i];
+    qa' = qa.set(i, 0.75 * qv + 0.25 * ov);
+}.qa;
 
 local verify_probe_row(
     q: [f64],
@@ -320,133 +465,117 @@ local verify_probe_row(
     v: [f64],
     out: [f64],
     lse: [f64],
-    h: int,
-    row: int,
+    h: int[0..=3],
+    row: int[0..=191],
     max_o0: f64,
     max_l0: f64,
 ) -> (f64, f64) {
-    h_base = h * HEAD_ELEMS;
-    q_row = h_base + row * HEAD_DIM;
+    h_base: int[0..=36864] = h * HEAD_ELEMS;
+    q_row: int[0..=49088] = h_base + row * HEAD_DIM;
     sc = loop c {
-        initial .arr = zeros_f(SEQ_LEN);
+        initial .arr = for _i in 0..<SEQ_LEN { 0.0 };
         initial .m_ref = NEG_INF;
-        while c < SEQ_LEN;
-        k_row = h_base + c * HEAD_DIM;
+        while c < SEQ_LEN && c < arr.len;
+        k_row: int[0..=49088] = h_base + c * HEAD_DIM;
         dot = loop d {
             initial .acc = 0.0;
             while d < HEAD_DIM;
-            acc' = acc + gf(q, q_row + d) * gf(k, k_row + d);
+            qd = q[q_row + d] else #outOfBounds -> @sentinel 0.0;
+            kd = k[k_row + d] else #outOfBounds -> @sentinel 0.0;
+            acc' = acc + qd * kd;
         }.acc;
         sv = dot * INV_SQRT_D;
-        arr' = sf(arr, c, sv);
+        arr' = arr.set(c, sv);
         m_ref' = if sv > m_ref { sv } else { m_ref };
     };
     wt = loop c {
         initial .arr = sc.arr;
         initial .l_ref = 0.0;
-        while c < SEQ_LEN;
-        w = fast_exp(gf(arr, c) - sc.m_ref);
-        arr' = sf(arr, c, w);
+        while c < SEQ_LEN && c < arr.len;
+        w = fast_exp(arr[c] - sc.m_ref);
+        arr' = arr.set(c, w);
         l_ref' = l_ref + w;
     };
     lse_ref = sc.m_ref + fast_ln(wt.l_ref);
-    lse_err = dabs(gf(lse, h * SEQ_LEN + row) - lse_ref);
+    lse_idx: int[0..=767] = h * SEQ_LEN + row;
+    lse_val = lse[lse_idx] else #outOfBounds -> @sentinel 0.0;
+    lse_err = dabs(lse_val - lse_ref);
     max_l = if lse_err > max_l0 { lse_err } else { max_l0 };
     inv_l = 1.0 / wt.l_ref;
-    out_row = h_base + row * HEAD_DIM;
+    out_row: int[0..=49088] = h_base + row * HEAD_DIM;
     max_o = loop d {
         initial .mo = max_o0;
         while d < HEAD_DIM;
         acc = loop c {
             initial .a = 0.0;
-            while c < SEQ_LEN;
-            a' = a + gf(wt.arr, c) * gf(v, h_base + c * HEAD_DIM + d);
+            while c < SEQ_LEN && c < wt.arr.len;
+            vv = v[h_base + c * HEAD_DIM + d] else #outOfBounds -> @sentinel 0.0;
+            a' = a + wt.arr[c] * vv;
         }.a;
-        err = dabs(gf(out, out_row + d) - acc * inv_l);
+        ov = out[out_row + d] else #outOfBounds -> @sentinel 0.0;
+        err = dabs(ov - acc * inv_l);
         mo' = if err > mo { err } else { mo };
     }.mo;
     (max_o, max_l)
 }
 
-local run_bench(scale: int) -> Utf8String {
-    total_layers = LAYERS_PER_SCALE * scale;
+local parse_scale_arg(args: [Utf8String]) -> int[1..=8] {
+    if args.len <= 1 { DEFAULT_SCALE } else {
+        s = args[1];
+        st = loop i {
+            initial .acc: int[0..=100] = 0;
+            initial .ok = s.byte_len > 0;
+            while i < s.byte_len && ok;
+            b = s.byte_at(i);
+            if b >= 48 && b <= 57 && acc <= 9 {
+                acc' = acc * 10 + (b - 48);
+            } else {
+                ok' = false;
+            };
+        };
+        if st.ok && st.acc >= MIN_SCALE && st.acc <= MAX_SCALE { st.acc } else { DEFAULT_SCALE }
+    }
+}
+
+local run_bench(scale: int[1..=8]) -> Utf8String {
+    total_layers: int[2..=16] = LAYERS_PER_SCALE * scale;
     q0 = init_tensor(135792468, 0.85);
     k = init_tensor(246813579, 0.85);
     v = init_tensor(987654321, 0.75);
+    vt = pack_v_all(v);
     run = loop layer {
         initial .q = q0;
-        initial .out = zeros_f(TENSOR_ELEMS);
-        initial .lse = zeros_f(LSE_ELEMS);
-        initial .tiles = 0;
+        initial .out = for _i in 0..<TENSOR_ELEMS { 0.0 };
+        initial .lse = for _i in 0..<LSE_ELEMS { 0.0 };
+        initial .ws = for _i in 0..<WS_LEN { 0.0 };
         while layer < total_layers;
-        lo = flash_attn_forward_layer(q, k, v, out, lse);
-        nq = if layer + 1 < total_layers { residual_update_q(q, lo.out) } else { q };
-        (q', out', lse', tiles') = (nq, lo.out, lo.lse, tiles + lo.tiles);
+        (o1, l1, w1) = flash_attn_forward_layer(q, k, vt, out, lse, ws);
+        q' = if layer + 1 < total_layers { residual_update_q(q, o1) } else { q };
+        out' = o1;
+        lse' = l1;
+        ws' = w1;
     };
+    tiles_computed: int[0..=16384] = total_layers * 576;
     (e1, l1) = verify_probe_row(run.q, k, v, run.out, run.lse, 0, 0, 0.0, 0.0);
     (e2, l2) = verify_probe_row(run.q, k, v, run.out, run.lse, 0, 96, e1, l1);
     (e3, l3) = verify_probe_row(run.q, k, v, run.out, run.lse, 0, 191, e2, l2);
     (e4, l4) = verify_probe_row(run.q, k, v, run.out, run.lse, 3, 0, e3, l3);
     (e5, l5) = verify_probe_row(run.q, k, v, run.out, run.lse, 3, 96, e4, l4);
     (max_o_err, max_l_err) = verify_probe_row(run.q, k, v, run.out, run.lse, 3, 191, e5, l5);
-    so = loop i {
-        initial .sum_sq = 0.0;
-        initial .hi = 3421674724;
-        initial .lo = 2216829733;
-        while i < TENSOR_ELEMS;
-        ov = gf(run.out, i);
-        sum_sq' = sum_sq + ov * ov;
-        (hi', lo') = fnv_fold_i64(hi, lo, round_i64(ov * 1.0e9));
-    };
-    sl = loop i {
-        initial .sum_lse = 0.0;
-        initial .hi = so.hi;
-        initial .lo = so.lo;
-        while i < LSE_ELEMS;
-        lv = gf(run.lse, i);
-        sum_lse' = sum_lse + lv;
-        (hi', lo') = fnv_fold_i64(hi, lo, round_i64(lv * 1.0e9));
-    };
-    st = Stats(
-        tiles_computed: run.tiles,
-        sum_o_sq: so.sum_sq,
-        sum_lse: sl.sum_lse,
-        max_probe_err: max_o_err,
-        max_lse_err: max_l_err,
-        hi: sl.hi,
-        lo: sl.lo,
-    );
-    s_osq = fmt_fixed(st.sum_o_sq, 1000000.0, 1000000, 6);
-    s_lse = fmt_fixed(st.sum_lse, 1000000.0, 1000000, 6);
-    s_perr = fmt_fixed(st.max_probe_err, 1000000000.0, 1000000000, 9);
-    s_lerr = fmt_fixed(st.max_lse_err, 1000000000.0, 1000000000, 9);
-    hex = u32_hex(st.hi) ++ u32_hex(st.lo);
+    (sum_o_sq, hi1, lo1) = fnv64_range_sq(3421674724, 2216829733, run.out, TENSOR_ELEMS);
+    (sum_lse, hi2, lo2) = fnv64_range_sum(hi1, lo1, run.lse, LSE_ELEMS);
+    s_osq = fmt_fixed(sum_o_sq, 1000000.0, 1000000, 6);
+    s_lse = fmt_fixed(sum_lse, 1000000.0, 1000000, 6);
+    s_perr = fmt_fixed(max_o_err, 1000000000.0, 1000000000, 9);
+    s_lerr = fmt_fixed(max_l_err, 1000000000.0, 1000000000, 9);
+    hex = u32_hex(hi2) ++ u32_hex(lo2);
     "ml_flash_attention_tiled_f64 scale=${scale} heads=${N_HEADS} seq=${SEQ_LEN} "
         ++ "dim=${HEAD_DIM} br=${BR} bc=${BC} layers=${total_layers} "
-        ++ "tiles=${st.tiles_computed} sum_o_sq=${s_osq} sum_lse=${s_lse} "
+        ++ "tiles=${tiles_computed} sum_o_sq=${s_osq} sum_lse=${s_lse} "
         ++ "max_probe_err=${s_perr} max_lse_err=${s_lerr} fnv64=${hex}"
 }
 
 /// Entrypoint for the exact online-softmax tiled FlashAttention f64 benchmark.
-
-local parse_scale_arg(args: [Utf8String]) -> int {
-    if args.len <= 1 { 1 } else {
-        s = args[1];
-        st = loop i {
-            initial .acc = 0;
-            initial .ok = s.byte_len > 0;
-            while i < s.byte_len && ok;
-            b = s.byte_at(i);
-            if b >= 48 && b <= 57 {
-                acc' = acc * 10 + (b - 48);
-            } else {
-                ok' = false;
-            };
-        };
-        if st.ok && st.acc >= 1 { st.acc } else { 1 }
-    }
-}
-
 main(m: MainArgs) -> int {
     _ = writeStdout(run_bench(parse_scale_arg(m.args)) ++ "\n");
     0
