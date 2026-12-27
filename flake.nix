@@ -122,10 +122,10 @@
                 libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \
                 libzed_be_kintex7 libzed_be_ptx libzed_be_spirv libzed_be_mcu \
                 libzed_os_linux libzed_os_macos libzed_os_windows libzed_os_wasi; do
-                be="$stage_root/lib/zed/backends/${stem}${dylib_ext}"
+                be="$stage_root/lib/zed/backends/$stem$dylib_ext"
                 test -s "$be" && test ! -L "$be"
-                cp "$be" "$out/lib/zed/backends/${stem}${dylib_ext}"
-                chmod 0755 "$out/lib/zed/backends/${stem}${dylib_ext}"
+                cp "$be" "$out/lib/zed/backends/$stem$dylib_ext"
+                chmod 0755 "$out/lib/zed/backends/$stem$dylib_ext"
               done
               runHook postInstall
             '';
@@ -152,7 +152,7 @@
                 libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \
                 libzed_be_kintex7 libzed_be_ptx libzed_be_spirv libzed_be_mcu \
                 libzed_os_linux libzed_os_macos libzed_os_windows libzed_os_wasi; do
-                test -s "$out/lib/zed/backends/${stem}${dylib_ext}"
+                test -s "$out/lib/zed/backends/$stem$dylib_ext"
               done
               runHook postInstallCheck
             '';
