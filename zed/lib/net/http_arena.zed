@@ -2,6 +2,8 @@
 //! multipart, gzip), HTTP/2 multiplexed streams, HTTP/3 + QPACK over QUIC, gRPC unary and streaming calls,
 //! and RFC 6455 WebSocket upgrade + room broadcast (`zed/lib/net/http_arena.zed`, `PortCaps = []`).
 
+PortCaps = [];
+
 import net.grpc.{grpc_handle_h2_call};
 import net.http1.{
     http1_find_header,
@@ -25,7 +27,6 @@ import net.http3.{QpackTable, h3_decode_message_quic, h3_encode_message_quic};
 import net.http_arena_endpoints.{
     ArenaDb,
     arena_db_new,
-    arena_dispatch_core,
     arena_dispatch_http,
     arena_resp,
     arena_router,
@@ -36,9 +37,12 @@ import net.http_types.{
     HttpHeader,
     HttpLimits,
     HttpRequestView,
+    HttpResponse,
     http_append_bytes,
     http_append_uint,
     http_bytes_eq_str,
+    http_bytes_starts_with,
+    http_parse_int_bytes,
     http_span_eq_str,
     http_str_bytes,
 };
@@ -60,7 +64,17 @@ import net.websocket.{
 
 local ARENA_ST = { #badReq -> 400, #notFound -> 404, #tooLarge -> 413, #hdrTooLarge -> 431 };
 
-local ARENA_K = { #qm -> 63, #h2Pref -> 24, #wsCloseOk -> 1000, #smokeDb -> 32, #smokeMin -> 40 };
+local ARENA_K = {
+    #qm -> 63,
+    #sl -> 47,
+    #get -> 0,
+    #head -> 4,
+    #h2Pref -> 24,
+    #h2RecvMax -> 16384,
+    #wsCloseOk -> 1000,
+    #smokeDb -> 32,
+    #smokeMin -> 40,
+};
 
 /// Result of handling one HTTP/2 or gRPC wire buffer: updated [conn], outbound [wire], and [handled] count.
 struct ArenaH2Out { conn: H2Conn, wire: [int] = [], handled: int = 0 }
@@ -75,6 +89,43 @@ local arena_err_wire(status: int, msg: Utf8String) -> [int] = http1_serialize_re
 )
     else #badRequest -> @sentinel [];
 
+/// Returns true iff [path] is `/db/<seg>` where `<seg>` is a single non-integer path segment.
+local arena_bad_db_id(path: [int]) -> bool = if path.len > 4 && http_bytes_starts_with(path, "/db/", false) {
+    tail = path.slice(4, path.len);
+    has_sl = loop i {
+        initial .f = false;
+        while i < tail.len && !f;
+        f' = tail[i] == ARENA_K[#sl];
+    }.f;
+    if has_sl { false } else { match http_parse_int_bytes(tail) { #badRequest -> true, _ -> false } }
+} else { false };
+
+/// Dispatches an HTTP/1.1, HTTP/2, or HTTP/3 request across all HttpArena endpoints with `HEAD` and `/db/:id`
+/// validation.
+local arena_dispatch_req(
+    router: Router,
+    files: [StaticEntry],
+    db: ArenaDb,
+    mid: int,
+    path: [int],
+    query: [int],
+    ct: [int],
+    inm: [int],
+    ae: [int],
+    body: [int],
+    keep_alive: bool,
+) -> HttpResponse {
+    eff_mid = if mid == ARENA_K[#head] then ARENA_K[#get] else mid;
+    if eff_mid == ARENA_K[#get] && arena_bad_db_id(path) {
+        arena_resp(
+            ARENA_ST[#badReq],
+            keep_alive,
+            http_str_bytes("text/plain; charset=utf-8"),
+            http_str_bytes("bad db id"),
+        )
+    } else { arena_dispatch_http(router, files, db, eff_mid, path, query, ct, inm, ae, body, keep_alive) }
+}
+
 /// Dispatches one parsed HTTP/1.1 request against the HttpArena router.
 local arena_exec_h1_req(
     router: Router,
@@ -86,11 +137,12 @@ local arena_exec_h1_req(
     ct_sp = http1_find_header(wire, req, "content-type") else #notFound -> @sentinel ByteSpan();
     inm_sp = http1_find_header(wire, req, "if-none-match") else #notFound -> @sentinel ByteSpan();
     ae_sp = http1_find_header(wire, req, "accept-encoding") else #notFound -> @sentinel ByteSpan();
-    resp = arena_dispatch_http(
+    mid = router_method_id(wire, req.method);
+    resp = arena_dispatch_req(
         router,
         files,
         db,
-        router_method_id(wire, req.method),
+        mid,
         wire.slice(req.path.off, req.path.off + req.path.len),
         wire.slice(req.query.off, req.query.off + req.query.len),
         wire.slice(ct_sp.off, ct_sp.off + ct_sp.len),
@@ -99,10 +151,14 @@ local arena_exec_h1_req(
         http1_request_body(wire, req),
         req.keep_alive,
     );
-    http1_serialize_response(resp, false) else #badRequest -> @sentinel []
+    raw = http1_serialize_response(resp, false) else #badRequest -> @sentinel [];
+    if mid == ARENA_K[#head] && raw.len >= resp.body.len { raw.slice(0, raw.len - resp.body.len) } else {
+        raw
+    }
 }
 
-/// Handles a single or pipelined HTTP/1.1 connection buffer [wire] under DoS limits [lim].
+/// Handles a single or pipelined HTTP/1.1 connection buffer [wire] under DoS limits [lim], stopping after any
+/// `Connection: close` request.
 arena_handle_http1(router: Router, files: [StaticEntry], db: ArenaDb, wire: [int], lim: HttpLimits) -> [int] {
     empty_rs: [HttpRequestView] = [];
     (err_st, reqs) = match http1_parse_pipeline(wire, lim) {
@@ -115,12 +171,25 @@ arena_handle_http1(router: Router, files: [StaticEntry], db: ArenaDb, wire: [int
     if err_st != 0 { arena_err_wire(err_st, "request rejected") } else {
         loop i {
             initial .out: [int] = [];
-            while i < reqs.len;
+            initial .closed = false;
+            while i < reqs.len && !closed;
             req = reqs[i];
             out' = http_append_bytes(out, arena_exec_h1_req(router, files, db, wire, req));
+            closed' = !req.keep_alive;
         }.out
     }
 }
+
+/// Looks up the first case-insensitive header value matching [name] in [hs].
+local arena_find_hdr(hs: [HttpHeader], name: Utf8String) -> [int] = loop i {
+    initial .val: [int] = [];
+    initial .found = false;
+    while i < hs.len && !found;
+    if http_bytes_eq_str(hs[i].name, name, true) {
+        val' = hs[i].value;
+        found' = true;
+    };
+}.val;
 
 /// Extracts `(method_id, path, query)` from HTTP/2 or HTTP/3 header list [hs].
 local arena_extract_pseudo(hs: [HttpHeader]) -> (int, [int], [int]) {
@@ -147,7 +216,8 @@ local arena_extract_pseudo(hs: [HttpHeader]) -> (int, [int], [int]) {
     )
 }
 
-/// Generic HTTP/2 multiplexed frame loop invoking [on_stream] for each completed request stream.
+/// Generic HTTP/2 multiplexed frame loop invoking [on_stream] for each completed request stream, enforcing
+/// RFC 9113 §6.5.2 local 16,384-byte inbound frame size limit.
 local arena_h2_run(
     conn: H2Conn,
     wire: [int],
@@ -160,7 +230,7 @@ local arena_h2_run(
         initial .handled = 0;
         initial .stop = false;
         while pos < wire.len && !stop;
-        match h2_decode_frame(wire, pos, c.max_frame_size) {
+        match h2_decode_frame(wire, pos, ARENA_K[#h2RecvMax]) {
             (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> {
                 stop' = true;
             },
@@ -198,14 +268,27 @@ local arena_h2_run(
     ArenaH2Out(conn: lp.c, wire: lp.out, handled: lp.handled)
 }
 
-/// Processes multiplexed HTTP/2 request streams in [wire] over `/baseline11`, `/json`, `/db`, `/queries`.
+/// Processes multiplexed HTTP/2 request streams in [wire] across all HttpArena endpoints.
 arena_handle_http2(router: Router, db: ArenaDb, conn: H2Conn, wire: [int]) -> ArenaH2Out = arena_h2_run(
     conn,
     wire,
     (c, sid, st) -> {
         (mid, path, query) = arena_extract_pseudo(st.headers);
-        hr = arena_dispatch_core(router, db, mid, path, query, st.body, true);
-        h2_encode_response(c, sid, hr.status, hr.headers, hr.body, [])
+        hr = arena_dispatch_req(
+            router,
+            arena_static_files(),
+            db,
+            mid,
+            path,
+            query,
+            arena_find_hdr(st.headers, "content-type"),
+            arena_find_hdr(st.headers, "if-none-match"),
+            arena_find_hdr(st.headers, "accept-encoding"),
+            st.body,
+            true,
+        );
+        body_out = if mid == ARENA_K[#head] then [] else hr.body;
+        h2_encode_response(c, sid, hr.status, hr.headers, body_out, [])
     },
 );
 
@@ -235,11 +318,24 @@ arena_handle_http3(
     #qpackError -> #qpackError,
     msg -> {
         (mid, path, query) = arena_extract_pseudo(msg.headers);
-        hr = arena_dispatch_core(router, db, mid, path, query, msg.body, true);
+        hr = arena_dispatch_req(
+            router,
+            arena_static_files(),
+            db,
+            mid,
+            path,
+            query,
+            arena_find_hdr(msg.headers, "content-type"),
+            arena_find_hdr(msg.headers, "if-none-match"),
+            arena_find_hdr(msg.headers, "accept-encoding"),
+            msg.body,
+            true,
+        );
         rh = [HttpHeader(name: http_str_bytes(":status"), value: http_append_uint([], hr.status))].concat(
             hr.headers,
         );
-        h3_encode_message_quic(dcid, packet_num, msg.stream_id, tbl, rh, hr.body, true)
+        body_out = if mid == ARENA_K[#head] then [] else hr.body;
+        h3_encode_message_quic(dcid, packet_num, msg.stream_id, tbl, rh, body_out, true)
     },
 };
 
