@@ -260,6 +260,15 @@ resolve_corpus_root() {
   fi
 }
 
+assert_no_singular_rtg_test_files() {
+  local root="${1:-zed}"
+  local bad
+  bad="$(find "$root" -type f -name '*_rtg_test.zed' | LC_ALL=C sort -u)"
+  if [ -n "$bad" ]; then
+    die "singular '*_rtg_test.zed' file(s) found (must end in '_rtg_tests.zed' so CI executes them):\n${bad}"
+  fi
+}
+
 discover_suite_files() {
   local suite="$1"
   local corpus_root
@@ -339,10 +348,12 @@ PYEXT
         ;;
       selfhost-rtg)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
+        assert_no_singular_rtg_test_files "zed/selfhost"
         find zed/selfhost -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       backend-rtg)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
+        assert_no_singular_rtg_test_files "zed/backend"
         find zed/backend -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       lib-tests)
@@ -351,16 +362,19 @@ PYEXT
         ;;
       lib-rtg)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
+        assert_no_singular_rtg_test_files "zed/lib"
         find zed/lib -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       extended-rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
+        assert_no_singular_rtg_test_files "zed"
         find zed -type f -name '*_rtg_tests.zed' \
           ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*' \
           | LC_ALL=C sort -u
         ;;
       rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
+        assert_no_singular_rtg_test_files "zed"
         find zed -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       *)
@@ -437,6 +451,7 @@ collect_target_files() {
 }
 
 run_list_counts() {
+  (cd "$REPO_ROOT" && assert_no_singular_rtg_test_files "zed")
   local corpus_root
   corpus_root="$(resolve_corpus_root)"
   cd "$REPO_ROOT"

@@ -18,18 +18,28 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
 
+const EXPECTED_REJECT_EXIT_CODE = 1;
+const DEFAULT_TIMEOUT_MS = 15000;
+
 function parseArgs(argv) {
   let seed = 20261227;
-  let zedcArg = process.env.ZEDC || "";
+  let zedcArg = process.env.ZEDC || process.env.ZEDC_BIN || "";
   let jsonOut = false;
+  let selfTest = false;
+  let timeoutMs = DEFAULT_TIMEOUT_MS;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--seed" && i + 1 < argv.length) {
       seed = Number.parseInt(argv[i + 1], 10);
       i += 1;
-    } else if (a === "--zedc" && i + 1 < argv.length) {
+    } else if ((a === "--zedc" || a === "--bin") && i + 1 < argv.length) {
       zedcArg = argv[i + 1];
       i += 1;
+    } else if (a === "--timeout-ms" && i + 1 < argv.length) {
+      timeoutMs = Number.parseInt(argv[i + 1], 10);
+      i += 1;
+    } else if (a === "--self-test") {
+      selfTest = true;
     } else if (a === "--json") {
       jsonOut = true;
     }
@@ -37,7 +47,10 @@ function parseArgs(argv) {
   if (!Number.isInteger(seed) || seed <= 0) {
     throw new Error(`Invalid --seed value: ${seed}`);
   }
-  return { seed, zedcArg, jsonOut };
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`Invalid --timeout-ms value: ${timeoutMs}`);
+  }
+  return { seed, zedcArg, jsonOut, selfTest, timeoutMs };
 }
 
 function canExecuteZedc(binPath) {
@@ -50,8 +63,6 @@ function resolveZedc(zedcArg) {
   const candidates = [];
   if (zedcArg) candidates.push(zedcArg);
   candidates.push(
-    "/working_dir/zedc",
-    "/working_dir/stage2_latest",
     path.join(repoRoot, "build/zedc"),
     path.join(repoRoot, "zedc"),
     "zedc",
@@ -679,6 +690,79 @@ bad_strip2(s: Utf8String with taint(#untrusted)) -> Utf8String = ("${pfx}" ++ s)
     },
   ];
 
+  // T86: Randomized nested program generator (if, match, loop, helper calls, struct records)
+  // around one #untrusted source and one #clean sink.
+  for (let i = 0; i < 16; i += 1) {
+    const isPass = i % 2 === 0;
+    const depth = rng.range(2, 4);
+    const useRecord = rng.range(0, 1) === 1;
+    const useLoop = rng.range(0, 1) === 1;
+    const useMatch = rng.range(0, 1) === 1;
+    const tagSel = rng.range(0, 2);
+    const id = `fuzz_nested_${String(i + 1).padStart(2, "0")}_${isPass ? "pass" : "reject"}`;
+
+    let innerExpr = "cur";
+    for (let d = 0; d < depth; d += 1) {
+      const kind = (rng.nextInt() + d) % 3;
+      if (kind === 0) {
+        innerExpr = `(if flag == ${d} { ${innerExpr} } else { hop(${innerExpr}) })`;
+      } else if (kind === 1 && useMatch) {
+        innerExpr = `(if (match flag { 0 -> 1, 1 -> 2, _ -> 3 }) > 1 { ${innerExpr} } else { hop(${innerExpr}) })`;
+      } else {
+        innerExpr = `hop(${innerExpr})`;
+      }
+    }
+
+    const loopStep = useLoop
+      ? `    cur = loop k {
+        initial .s = src;
+        while k < ${rng.range(1, 3)};
+        s' = hop(s);
+    }.s;`
+      : `    cur = src;`;
+
+    const recordDecl = useRecord
+      ? `struct Cfg { tag: Utf8String, mode: int }\n`
+      : "";
+    const runSig = useRecord
+      ? `local run_case(src: Utf8String with taint(#untrusted), cfg: Cfg) -> int {\n    flag = cfg.mode;`
+      : `local run_case(src: Utf8String with taint(#untrusted), flag: int) -> int {`;
+    const callArg = useRecord
+      ? `Cfg(tag: "t${i}", mode: ${tagSel})`
+      : `${tagSel}`;
+    const finalExpr = isPass ? `sink(cleanse(${innerExpr}))` : `sink(${innerExpr})`;
+
+    const source = `PortCaps = [];
+${recordDecl}
+@sanitizer
+cleanse(s: Utf8String) -> Utf8String with taint(#clean) = "ok_" ++ s;
+
+local hop(x: Utf8String with taint(#untrusted)) -> Utf8String with taint(#untrusted) = x;
+
+local sink(s: Utf8String with taint(#clean)) -> int = s.len;
+
+${runSig}
+${loopStep}
+    ${finalExpr}
+}
+
+main() -> int {
+    raw: Utf8String with taint(#untrusted) = "seed_${seed}_${i}";
+    run_case(raw, ${callArg})
+}
+`;
+    if (isPass) {
+      cases.push({ id, expect: "pass", acceptedDiags: [], source });
+    } else {
+      cases.push({
+        id,
+        expect: "reject",
+        acceptedDiags: ["E_TAINT_PARAM_VIOLATION", "E_TAINT_SINK_VIOLATION"],
+        source,
+      });
+    }
+  }
+
   return cases;
 }
 
@@ -707,11 +791,30 @@ function evaluateBatch(cases, runner) {
   let falseNegatives = 0;
   let falsePositives = 0;
   let wrongDiag = 0;
+  let crashes = 0;
   const failures = [];
 
   for (const tc of cases) {
-    const { rc, output } = runner(tc);
+    const res = runner(tc);
+    const rc = res.rc;
+    const signal = res.signal || null;
+    const timedOut = Boolean(res.timedOut);
+    const output = res.output || "";
     const diags = extractObservedDiags(output);
+
+    if (timedOut || signal !== null || (rc !== 0 && rc !== EXPECTED_REJECT_EXIT_CODE)) {
+      crashes += 1;
+      failures.push({
+        id: tc.id,
+        reason: timedOut ? "timeout" : "compiler_crash",
+        rc,
+        signal,
+        diags,
+        output: output.trim(),
+      });
+      continue;
+    }
+
     if (tc.expect === "pass") {
       if (rc === 0) {
         truePass += 1;
@@ -743,7 +846,8 @@ function evaluateBatch(cases, runner) {
   }
 
   const certified =
-    cases.length >= 40 &&
+    cases.length >= 60 &&
+    crashes === 0 &&
     falseNegatives === 0 &&
     falsePositives === 0 &&
     wrongDiag === 0 &&
@@ -757,6 +861,7 @@ function evaluateBatch(cases, runner) {
     falseNegatives,
     falsePositives,
     wrongDiag,
+    crashes,
     certified,
     failures,
   };
@@ -796,17 +901,62 @@ function runMetaOracleNegativeControls(cases) {
     cases.filter((c) => c.expect === "pass").length,
     "over-rejecting checker must record every pass case as false_positive",
   );
+
+  // 4. T86: Crashing checker (exit 139 even with valid diagnostic text) MUST NOT count as trueReject.
+  const crashReject = evaluateBatch(cases, (tc) =>
+    tc.expect === "pass"
+      ? { rc: 0, output: "ok" }
+      : { rc: 139, output: `check error: ${tc.acceptedDiags[0] || "E_TAINT_SINK_VIOLATION"}` },
+  );
+  assert.equal(crashReject.certified, false, "crashing checker (rc=139) must NOT be certified");
+  assert.equal(
+    crashReject.crashes,
+    cases.filter((c) => c.expect === "reject").length,
+    "crashing checker must record every reject case as a crash",
+  );
+  assert.equal(crashReject.trueReject, 0, "crashing checker must record 0 trueReject");
+
+  // 5. T86: Signal-killed checker (SIGSEGV) MUST NOT be certified.
+  const sigReject = evaluateBatch(cases, (tc) =>
+    tc.expect === "pass"
+      ? { rc: 0, output: "ok" }
+      : { rc: null, signal: "SIGSEGV", output: `check error: ${tc.acceptedDiags[0] || "E_TAINT_SINK_VIOLATION"}` },
+  );
+  assert.equal(sigReject.certified, false, "SIGSEGV checker must NOT be certified");
+  assert.equal(sigReject.crashes, cases.filter((c) => c.expect === "reject").length);
+
+  // 6. T86: Timed-out checker MUST NOT be certified.
+  const timeoutReject = evaluateBatch(cases, (tc) =>
+    tc.expect === "pass"
+      ? { rc: 0, output: "ok" }
+      : { rc: -1, timedOut: true, output: `check error: ${tc.acceptedDiags[0] || "E_TAINT_SINK_VIOLATION"}` },
+  );
+  assert.equal(timeoutReject.certified, false, "timed-out checker must NOT be certified");
+  assert.equal(timeoutReject.crashes, cases.filter((c) => c.expect === "reject").length);
 }
 
 function main() {
-  const { seed, zedcArg, jsonOut } = parseArgs(process.argv.slice(2));
-  const zedcBin = resolveZedc(zedcArg);
+  const { seed, zedcArg, jsonOut, selfTest, timeoutMs } = parseArgs(process.argv.slice(2));
   const cases = buildCorpus(seed);
-  assert.ok(cases.length >= 40, `Expected >= 40 cases, got ${cases.length}`);
+  assert.ok(cases.length >= 60, `Expected >= 60 cases, got ${cases.length}`);
 
-  // Run D178 meta-oracle negative controls first.
+  // Run D178/T86 meta-oracle negative controls first (including crash/signal/timeout controls).
   runMetaOracleNegativeControls(cases);
 
+  if (selfTest) {
+    const cases2 = buildCorpus(seed + 1);
+    assert.notEqual(
+      cases[cases.length - 1].source,
+      cases2[cases2.length - 1].source,
+      "randomized fuzz generator must vary program structure/content across seeds",
+    );
+    console.log(
+      `[test_fuzz_taint_cryptosafe_oracle] self-test PASS seed=${seed} total=${cases.length} meta_controls=6`,
+    );
+    return;
+  }
+
+  const zedcBin = resolveZedc(zedcArg);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zed_fuzz_taint_cs_"));
   let report;
   try {
@@ -816,24 +966,36 @@ function main() {
       const res = spawnSync(zedcBin, ["check", filePath], {
         cwd: repoRoot,
         encoding: "utf8",
+        timeout: timeoutMs,
       });
       if (res.error) {
-        return { rc: -1, output: `spawn error: ${res.error.message}` };
+        const timedOut = res.error.code === "ETIMEDOUT";
+        return {
+          rc: -1,
+          signal: res.signal || null,
+          timedOut,
+          output: `spawn error: ${res.error.message}`,
+        };
       }
-      return { rc: res.status ?? -1, output: `${res.stdout || ""}\n${res.stderr || ""}` };
+      return {
+        rc: res.status,
+        signal: res.signal || null,
+        timedOut: false,
+        output: `${res.stdout || ""}\n${res.stderr || ""}`,
+      };
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   if (jsonOut) {
-    console.log(JSON.stringify({ seed, zedcBin, ...report }, null, 2));
+    console.log(JSON.stringify({ seed, zedcBin, timeoutMs, ...report }, null, 2));
   } else {
     console.log(
-      `[fuzz_taint_cryptosafe_oracle_rtg] zedc=${zedcBin} seed=${seed} total=${report.total} ` +
+      `[test_fuzz_taint_cryptosafe_oracle] zedc=${zedcBin} seed=${seed} total=${report.total} ` +
         `true_pass=${report.truePass} true_reject=${report.trueReject} ` +
         `fn=${report.falseNegatives} fp=${report.falsePositives} wrong_diag=${report.wrongDiag} ` +
-        `certified=${report.certified}`,
+        `crashes=${report.crashes} certified=${report.certified}`,
     );
     for (const f of report.failures) {
       console.error(`FAIL ${f.id} (${f.reason}): rc=${f.rc} ${JSON.stringify(f)}`);

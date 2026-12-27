@@ -855,6 +855,158 @@ if (mode === 'eof_block') {
 `;
 }
 
+
+function encodeLspFrame(obj) {
+  const body = JSON.stringify(obj);
+  const len = Buffer.byteLength(body, "utf8");
+  return `Content-Length: ${len}\r\n\r\n${body}`;
+}
+
+function mockLspServerScriptSource() {
+  return String.raw`
+let buf = Buffer.alloc(0);
+const docs = new Map();
+function send(msg) {
+  const body = JSON.stringify(msg);
+  process.stdout.write("Content-Length: " + Buffer.byteLength(body, "utf8") + "\r\n\r\n" + body);
+}
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const hdrEnd = buf.indexOf("\r\n\r\n");
+    if (hdrEnd === -1) break;
+    const hdr = buf.subarray(0, hdrEnd).toString("utf8");
+    const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+    if (!m) process.exit(2);
+    const len = Number.parseInt(m[1], 10);
+    const total = hdrEnd + 4 + len;
+    if (buf.length < total) break;
+    const msg = JSON.parse(buf.subarray(hdrEnd + 4, total).toString("utf8"));
+    buf = buf.subarray(total);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { hoverProvider: true, definitionProvider: true, textDocumentSync: 1 } } });
+    } else if (msg.method === "textDocument/didOpen") {
+      docs.set(msg.params.textDocument.uri, msg.params.textDocument.text);
+    } else if (msg.method === "textDocument/didChange") {
+      const ch = msg.params.contentChanges?.[0]?.text ?? "";
+      docs.set(msg.params.textDocument.uri, ch);
+    } else if (msg.method === "textDocument/didClose") {
+      docs.delete(msg.params.textDocument.uri);
+    } else if (msg.method === "textDocument/hover") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { contents: { kind: "markdown", value: "fn helper(x: int) -> int" } } });
+    } else if (msg.method === "textDocument/definition") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { uri: msg.params.textDocument.uri, range: { start: { line: 1, character: 0 }, end: { line: 1, character: 6 } } } });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+`;
+}
+
+async function runInteractiveLspSession({ command, args, cwd, timeoutMs = 5_000, shutdownTimeoutMs = 3_000 }) {
+  const child = spawn(command, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
+  let outBuf = Buffer.alloc(0);
+  let stderrText = "";
+  const replies = new Map();
+  const waiters = new Map();
+
+  child.stderr.on("data", (d) => { stderrText += d.toString("utf8"); });
+  child.stdout.on("data", (chunk) => {
+    outBuf = Buffer.concat([outBuf, chunk]);
+    while (true) {
+      const hdrEnd = outBuf.indexOf("\r\n\r\n");
+      if (hdrEnd === -1) break;
+      const hdr = outBuf.subarray(0, hdrEnd).toString("utf8");
+      const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+      if (!m) break;
+      const len = Number.parseInt(m[1], 10);
+      const total = hdrEnd + 4 + len;
+      if (outBuf.length < total) break;
+      const msg = JSON.parse(outBuf.subarray(hdrEnd + 4, total).toString("utf8"));
+      outBuf = outBuf.subarray(total);
+      if (msg.id !== undefined && msg.id !== null) {
+        replies.set(msg.id, msg);
+        const w = waiters.get(msg.id);
+        if (w) { waiters.delete(msg.id); w(msg); }
+      }
+    }
+  });
+
+  const waitReply = (id) => new Promise((resolve, reject) => {
+    if (replies.has(id)) return resolve(replies.get(id));
+    const t = setTimeout(() => {
+      waiters.delete(id);
+      reject(new Error(`LSP timeout waiting for id=${id} (stderr: ${stderrText.slice(0, 400)})`));
+    }, timeoutMs);
+    waiters.set(id, (msg) => { clearTimeout(t); resolve(msg); });
+  });
+
+  const sampleUri = `file://${path.join(cwd, "t91_lsp_probe.zed")}`;
+  const sampleSrc = "PortCaps = [];\nhelper(x: int) -> int = x + 1;\nmain() -> int = helper(41);\n";
+
+  try {
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { processId: process.pid, rootUri: `file://${cwd}`, capabilities: {} },
+    }));
+    const initRes = await waitReply(1);
+    assert.ok(initRes.result && typeof initRes.result.capabilities === "object", "LSP initialize must return capabilities");
+
+    child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", method: "initialized", params: {} }));
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", method: "textDocument/didOpen",
+      params: { textDocument: { uri: sampleUri, languageId: "zed", version: 1, text: sampleSrc } },
+    }));
+
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", id: 2, method: "textDocument/hover",
+      params: { textDocument: { uri: sampleUri }, position: { line: 2, character: 16 } },
+    }));
+    const hoverRes = await waitReply(2);
+    assert.equal(hoverRes.error, undefined, "LSP hover must not return JSON-RPC error");
+
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", id: 3, method: "textDocument/definition",
+      params: { textDocument: { uri: sampleUri }, position: { line: 2, character: 16 } },
+    }));
+    const defRes = await waitReply(3);
+    assert.equal(defRes.error, undefined, "LSP definition must not return JSON-RPC error");
+
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", method: "textDocument/didChange",
+      params: {
+        textDocument: { uri: sampleUri, version: 2 },
+        contentChanges: [{ text: sampleSrc.replace("41", "42") }],
+      },
+    }));
+    child.stdin.write(encodeLspFrame({
+      jsonrpc: "2.0", method: "textDocument/didClose",
+      params: { textDocument: { uri: sampleUri } },
+    }));
+
+    child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", id: 4, method: "shutdown", params: null }));
+    const sdRes = await waitReply(4);
+    assert.equal(sdRes.error, undefined, "LSP shutdown must not return JSON-RPC error");
+
+    child.stdin.write(encodeLspFrame({ jsonrpc: "2.0", method: "exit", params: null }));
+    child.stdin.end();
+
+    const exitCode = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("LSP exit timeout")); }, shutdownTimeoutMs);
+      child.once("exit", (code, sig) => { clearTimeout(t); resolve(sig ? -1 : (code ?? 0)); });
+    });
+    assert.equal(exitCode, 0, `LSP server must exit cleanly with 0, got ${exitCode}`);
+    return { initialized: true, hoverOk: hoverRes.error === undefined, definitionOk: defRes.error === undefined, cleanShutdown: true };
+  } finally {
+    if (child.exitCode === null && !child.killed) {
+      child.kill("SIGKILL");
+    }
+  }
+}
+
 async function runSelfTest(opts) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zed-m1-selftest-'));
   const mockPath = path.join(tmpDir, 'mock_mcp_server.mjs');
@@ -985,6 +1137,21 @@ async function runSelfTest(opts) {
     assert.equal(missingSkip.ok, true);
     assert.equal(missingSkip.skipped, true);
 
+    // 7. T91: Live Content-Length LSP session self-test (initialize, didOpen, hover, definition, didChange, didClose, shutdown, exit).
+    const mockLspPath = path.join(tmpDir, 'mock_lsp_server.mjs');
+    fs.writeFileSync(mockLspPath, mockLspServerScriptSource(), 'utf8');
+    const lspSelf = await runInteractiveLspSession({
+      command: process.execPath,
+      args: [mockLspPath],
+      cwd: REPO_ROOT,
+      timeoutMs: 3_000,
+      shutdownTimeoutMs: 2_000,
+    });
+    assert.equal(lspSelf.initialized, true);
+    assert.equal(lspSelf.hoverOk, true);
+    assert.equal(lspSelf.definitionOk, true);
+    assert.equal(lspSelf.cleanShutdown, true);
+
     console.log('MCP_LSP_LIVE_STDIO_M1_SELF_TEST_OK');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1017,6 +1184,13 @@ async function runLiveSuite(opts) {
   try {
     const res = await runInteractiveMcpSession(spec);
     await runClientDisconnectCheck(spec);
+    await runInteractiveLspSession({
+      command: binRes.resolved,
+      args: ['lsp'],
+      cwd: opts.root,
+      timeoutMs: opts.timeoutMs,
+      shutdownTimeoutMs: opts.shutdownTimeoutMs,
+    });
     console.log(
       `MCP_LSP_LIVE_STDIO_M1_OK bin=${binRes.resolved} server=${res.summary.serverName ?? 'unknown'} tools=${res.summary.toolCount} repeated=${res.summary.repeatedQueriesCompleted} recoveries=${res.summary.errorRecoveriesCompleted} replies=${res.summary.repliesReceived}`,
     );
