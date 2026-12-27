@@ -18111,7 +18111,7 @@ static int s1_wave_check_acyclic_level(int64_t n, const int64_t *scopes, const S
     int64_t *dfs_e = (int64_t *)malloc((size_t)n * sizeof(int64_t));
     if (!head || (m > 0 && (!to || !nxt)) || !disc || !low || !tarj || !on_stk || !dfs_u || !dfs_e) {
         free(head); free(to); free(nxt); free(disc); free(low); free(tarj); free(on_stk); free(dfs_u); free(dfs_e);
-        return 0;
+        s1_oom_abort("s1_wave_validate_graph_checked");
     }
     for (int64_t i = 0; i < n; ++i) { head[i] = -1; disc[i] = 0; low[i] = 0; }
     int64_t ec = 0;
@@ -18189,7 +18189,7 @@ S1Word s1_wave_validate_graph_checked(int64_t scopes_ptr, int64_t edges_ptr, int
     }
     int64_t *scopes = (int64_t *)malloc((size_t)n * sizeof(int64_t));
     int64_t *levels = (int64_t *)malloc((size_t)n * sizeof(int64_t));
-    if (!scopes || !levels) { free(scopes); free(levels); S1Word w = {inv_tag, 0}; return w; }
+    if (!scopes || !levels) { free(scopes); free(levels); s1_oom_abort("s1_wave_validate_graph_checked"); }
     for (int64_t i = 0; i < n; ++i) {
         int64_t sc = s1_arr_at(sa, i);
         if (s1_is_bi(sc) || sc < 0) {
