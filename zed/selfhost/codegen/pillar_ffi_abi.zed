@@ -1,0 +1,352 @@
+//! Pure-Zed (`PortCaps = []`) codegen end-to-end ABI descriptor and target lowering bridge for all 5
+//! `@min_aws` pillars + unified packed / Hurwitz / `@dense` word-granularity ABI
+//! (`zed/selfhost/codegen/pillar_ffi_abi.zed`).
+//!
+//! Lowers verified Pillar 1 zero-copy `@borrowed` calls directly into `ZirForeignImport` `(ptr, byte_len)`
+//! pairs + binary `ZFFI` wire descriptors (`encode_ffi_desc`) + psABI `ForeignCallLoweringPlan`
+//! (`plan_foreign_import_for_target`), selects exact Chapter 5.9b per-ISA `@dense` word-load lowering
+//! strategies (`x86_64`, `aarch64`, `riscv64`, `wasm32`, `cortexM`, `gpu`), and emits Pillar 4 linear
+//! swap-out runtime shim call sequences (`s1_arr_take_slot` / `s1_arr_put_slot` / `s1_arr_restore_slot`).
+
+PortCaps = [];
+
+import check.borrowed_ffi.borrowed_slice_ffi.{ParamMode};
+import check.pillars.borrowed_dense_ffi.{PillarBorrowedAbiPlan, PillarLoweredBorrowParam};
+import check.pillars.packed_layout.{DenseWordMeta};
+import codegen.c_abi.target.{CAbiTarget};
+import codegen.ffi_call.lower_ssa.{encode_ffi_desc, plan_foreign_import_for_target};
+import codegen.ffi_call.plan_types.{ForeignCallLoweringPlan};
+import codegen.s1_core.clif_ir.{CodegenError};
+import ds.id.{u32_max};
+import zir.ffi_meta.{ZirFfiPrim, ZirForeignImport};
+import zir.ir_ids.{FuncId};
+import zir.pillar_layout_meta.{ZirPillarSideTable, zir_pillar_validate};
+import zir.rc_swapout_lower.{
+    SYM_ARR_PUT_SLOT,
+    SYM_ARR_RESTORE_SLOT,
+    SYM_ARR_TAKE_SLOT,
+    ZIR_SWAPOUT_SENTINEL,
+    ZirSwapOutLowered,
+    ZirSwapOutOp,
+};
+
+local type Str = Utf8String;
+
+/// Backend target ISA class for Chapter 5.9b §5 `@dense` word-granularity codegen lowering.
+type DenseBackendIsa = #isaX8664Bmi2
+    | #isaX8664Base
+    | #isaAarch64
+    | #isaRiscv64
+    | #isaWasm64
+    | #isaCortexM32
+    | #isaAvr8
+    | #isaGpu32;
+
+/// Concrete per-ISA `@dense [T]` element load strategy selected per Chapter 5.9b §5.1.
+type DenseLoadMode = #singleAlignedWord
+    | #singleUnalignedU64
+    | #twoWordAlignedShrd
+    | #twoWordAlignedLdpCsel
+    | #twoWordAlignedStrict
+    | #twoWordAlignedWasmSelect
+    | #twoWordAlignedGpuFunnel
+    | #byteLoopAvr8;
+
+/// Verified per-ISA `@dense` codegen lowering descriptor emitted from ZIR [DenseWordMeta].
+struct DenseIsaLoweringPlan {
+    isa: DenseBackendIsa,
+    word_bits: int,
+    bit_width: int,
+    load_mode: DenseLoadMode,
+    strictly_aligned: bool,
+    uses_guard_word: bool,
+    guards_hi_word_store: bool,
+    uses_gpu_word_atomics: bool,
+    primary_mnemonic: Str,
+}
+
+/// Complete lowered C FFI bundle for a Pillar 1 `@borrowed` call: `ZirForeignImport` + `ZFFI` + psABI plan.
+struct LoweredPillarFfiBundle {
+    symbol: Str,
+    zir_import: ZirForeignImport,
+    zffi_bytes: [int],
+    abi_plan: ForeignCallLoweringPlan,
+    c_abi_arg_count: int,
+    zero_copy_verified: bool,
+    dense_raw_byte_params: int,
+}
+
+/// Lowered native runtime shim sequence emitted for a Pillar 4 ZIR auto swap-out site.
+struct LoweredSwapOutShims {
+    uses_swapout: bool,
+    elided_rc_check: bool,
+    sentinel_imm: int,
+    normal_shims: [Str],
+    unwind_shims: [Str],
+    fallback_shims: [Str],
+}
+
+/// End-to-end codegen verification summary across all 5 `@min_aws` pillars.
+struct PillarCodegenSummary {
+    side_table_valid: bool,
+    ffi_bundles_emitted: int,
+    dense_plans_emitted: int,
+    swapout_sites_emitted: int,
+    zero_copy_all: bool,
+}
+
+/// Maps a Pillar 1 [PillarBorrowedAbiPlan] into a canonical [ZirForeignImport] passing `(ptr, byte_len)`
+/// directly (`#ptr`, `#uSize`) per buffer parameter with zero copies.
+pillar_borrowed_plan_to_zir_import(
+    func_id: FuncId,
+    library: Str,
+    plan: PillarBorrowedAbiPlan,
+    ret_prim: ZirFfiPrim,
+) -> ZirForeignImport {
+    st = loop i {
+        initial .ps: [ZirFfiPrim] = [];
+        initial .cons: [bool] = [];
+        while i < plan.lowered_params.len;
+        lp = plan.lowered_params[i];
+        (ps', cons') = if lp.mode == #modeScalarValue { (ps.push(#i64), cons.push(false)) } else {
+            (ps.push(#ptr).push(#uSize), cons.push(false).push(false))
+        };
+    };
+    ZirForeignImport(
+        func: func_id,
+        library:,
+        symbol: plan.symbol,
+        isolated: false,
+        commutes_all: true,
+        params: st.ps,
+        param_consumes: st.cons,
+        ret: ret_prim,
+        ret_must_consume: false,
+        release_symbol: #none,
+        lost_atom: u32_max(),
+        signal_atom: u32_max(),
+        exit_atom: u32_max(),
+        none_atom: u32_max(),
+        ret_refinement: #none,
+    )
+}
+
+/// Lowers a verified Pillar 1 [PillarBorrowedAbiPlan] end-to-end into `ZirForeignImport`, binary `ZFFI` wire
+/// descriptor (`encode_ffi_desc`), and target psABI [ForeignCallLoweringPlan].
+lower_pillar_borrowed_ffi_codegen(
+    func_id: FuncId,
+    library: Str,
+    plan: PillarBorrowedAbiPlan,
+    ret_prim: ZirFfiPrim,
+    target: CAbiTarget,
+) -> #ok(LoweredPillarFfiBundle) | #err(CodegenError) {
+    if !plan.all_zero_copy || plan.total_copies != 0 || plan.total_rc_mutations != 0 {
+        #err(#backend("Pillar 1 @borrowed plan must be strictly zero-copy with zero RC mutations"))
+    } else {
+        imp = pillar_borrowed_plan_to_zir_import(func_id, library, plan, ret_prim);
+        match encode_ffi_desc(imp) {
+            #err(e) -> #err(e),
+            #ok(zffi) -> match plan_foreign_import_for_target(imp, target) {
+                #err(e) -> #err(e),
+                #ok(abi) -> #ok(
+                    LoweredPillarFfiBundle(
+                        symbol: plan.symbol,
+                        zir_import: imp,
+                        zffi_bytes: zffi,
+                        abi_plan: abi,
+                        c_abi_arg_count: imp.params.len,
+                        zero_copy_verified: true,
+                        dense_raw_byte_params: plan.dense_raw_count,
+                    ),
+                ),
+            },
+        }
+    }
+}
+
+local mk_dense_plan(
+    isa: DenseBackendIsa,
+    word_bits: int,
+    dm: DenseWordMeta,
+    load_mode: DenseLoadMode,
+    strictly_aligned: bool,
+    uses_gpu_word_atomics: bool,
+    primary_mnemonic: Str,
+) -> DenseIsaLoweringPlan = DenseIsaLoweringPlan(
+    isa:,
+    word_bits:,
+    bit_width: dm.bit_width,
+    load_mode:,
+    strictly_aligned:,
+    uses_guard_word: dm.has_guard_word,
+    guards_hi_word_store: true,
+    uses_gpu_word_atomics:,
+    primary_mnemonic:,
+);
+
+/// Selects exact Chapter 5.9b §5 per-ISA `@dense` word-granularity lowering strategy from [dm].
+select_dense_isa_lowering(isa: DenseBackendIsa, dm: DenseWordMeta) -> DenseIsaLoweringPlan {
+    w = dm.bit_width;
+    pow2 = dm.is_pow2_divisor;
+    match isa {
+        #isaX8664Bmi2 -> {
+            lm = if pow2 { #singleAlignedWord } else if w <= 57 { #singleUnalignedU64 } else {
+                #twoWordAlignedShrd
+            };
+            mn = if pow2 { "mov+shrx+bzhi" } else if w <= 57 { "mov_unaligned+shrx+bzhi" } else {
+                "2xmov+shrd+bzhi"
+            };
+            mk_dense_plan(isa, 64, dm, lm, pow2 || w > 57, false, mn)
+        },
+        #isaX8664Base -> {
+            lm = if pow2 { #singleAlignedWord } else if w <= 57 { #singleUnalignedU64 } else {
+                #twoWordAlignedShrd
+            };
+            mn = if pow2 { "mov+shr+and" } else if w <= 57 { "mov_unaligned+shr+and" } else {
+                "2xmov+shrd+and"
+            };
+            mk_dense_plan(isa, 64, dm, lm, pow2 || w > 57, false, mn)
+        },
+        #isaAarch64 -> mk_dense_plan(
+            isa,
+            64,
+            dm,
+            if pow2 { #singleAlignedWord } else { #twoWordAlignedLdpCsel },
+            true,
+            false,
+            if pow2 { "ldr+lsr+ubfx" } else { "ldp+lsr+neg+lsl+csel+orr+ubfx" },
+        ),
+        #isaRiscv64 -> mk_dense_plan(
+            isa,
+            64,
+            dm,
+            if pow2 { #singleAlignedWord } else { #twoWordAlignedStrict },
+            true,
+            false,
+            if pow2 { "ld+srl+andi" } else { "2xld+srl+neg+sll+snez+and+or" },
+        ),
+        #isaWasm64 -> mk_dense_plan(
+            isa,
+            64,
+            dm,
+            if pow2 { #singleAlignedWord } else { #twoWordAlignedWasmSelect },
+            true,
+            false,
+            if pow2 { "i64.load.align8+shr_u+and" } else { "2xi64.load.align8+select+or+and" },
+        ),
+        #isaCortexM32 -> mk_dense_plan(
+            isa,
+            32,
+            dm,
+            if pow2 { #singleAlignedWord } else { #twoWordAlignedStrict },
+            true,
+            false,
+            if pow2 { "ldr.u32+lsr+and" } else { "2xldr.u32+shift_combine" },
+        ),
+        #isaAvr8 -> mk_dense_plan(
+            isa,
+            8,
+            dm,
+            if pow2 { #singleAlignedWord } else { #byteLoopAvr8 },
+            true,
+            false,
+            if pow2 { "ld+shift+andi" } else { "ld_bytes+shift_or" },
+        ),
+        #isaGpu32 -> mk_dense_plan(
+            isa,
+            32,
+            dm,
+            if pow2 { #singleAlignedWord } else { #twoWordAlignedGpuFunnel },
+            true,
+            true,
+            if pow2 { "ld.u32+bfe.u32" } else { "2xld.u32+shf.r.wrap.b32+bfe.u32" },
+        ),
+    }
+}
+
+local op_to_shim_name(op: ZirSwapOutOp) -> Str = match op {
+    #checkUnique(_) -> "s1_rc_is_unique",
+    #takeSlot(_, _, _, _) -> SYM_ARR_TAKE_SLOT,
+    #invokeInPlace(m, _, _, _) -> "inplace_rc1:" ++ m,
+    #putSlot(_, _, _, _) -> SYM_ARR_PUT_SLOT,
+    #restoreSlotOnErr(_, _, _, _) -> SYM_ARR_RESTORE_SLOT,
+    #fallbackCowCall(_, _, m, _) -> "cow_fallback:" ++ m,
+};
+
+local map_ops_to_shims(ops: [ZirSwapOutOp]) -> [Str] = loop i {
+    initial .out: [Str] = [];
+    while i < ops.len;
+    out' = out.push(op_to_shim_name(ops[i]));
+}.out;
+
+/// Lowers a Pillar 4 ZIR [ZirSwapOutLowered] plan into ordered native runtime shim call descriptors.
+lower_swapout_to_runtime_shims(lo: ZirSwapOutLowered) -> LoweredSwapOutShims = LoweredSwapOutShims(
+    uses_swapout: lo.uses_swapout,
+    elided_rc_check: lo.elided_rc_check,
+    sentinel_imm: ZIR_SWAPOUT_SENTINEL,
+    normal_shims: map_ops_to_shims(lo.normal_ops),
+    unwind_shims: map_ops_to_shims(lo.err_unwind_ops),
+    fallback_shims: map_ops_to_shims(lo.fallback_ops),
+);
+
+/// Validates [tbl] and lowers all attached Pillar 1 FFI sites, Pillar 2 `@dense` entries, and Pillar 4
+/// swap-out sites for [c_target] and [dense_isa].
+lower_pillar_module_codegen(
+    tbl: ZirPillarSideTable,
+    swapouts: [ZirSwapOutLowered],
+    c_target: CAbiTarget,
+    dense_isa: DenseBackendIsa,
+) -> #ok(PillarCodegenSummary) | #err(CodegenError) {
+    match zir_pillar_validate(tbl) {
+        #err(_) -> #err(#backend("ZirPillarSideTable failed structural validation")),
+        #ok -> {
+            ffi_res = loop i {
+                initial .cnt = 0;
+                initial .all_zc = true;
+                initial .err: #none | #some(CodegenError) = #none;
+                while i < tbl.borrowed_ffi_sites.len && err is #none;
+                site = tbl.borrowed_ffi_sites[i];
+                match lower_pillar_borrowed_ffi_codegen(site.func, "c", site.abi_plan, #i64, c_target) {
+                    #err(e) -> {
+                        err' = #some(e);
+                    },
+                    #ok(b) -> {
+                        cnt' = cnt + 1;
+                        all_zc' = all_zc && b.zero_copy_verified && b.zffi_bytes.len >= 24;
+                    },
+                };
+            };
+            match ffi_res.err {
+                #some(e) -> #err(e),
+                #none -> {
+                    d_cnt = loop i {
+                        initial .c = 0;
+                        while i < tbl.value_layouts.len;
+                        c' = match tbl.value_layouts[i].dense_meta {
+                            #none -> c,
+                            #some(dm) -> {
+                                _ = select_dense_isa_lowering(dense_isa, dm);
+                                c + 1
+                            },
+                        };
+                    }.c;
+                    s_cnt = loop i {
+                        initial .c = 0;
+                        while i < swapouts.len;
+                        _ = lower_swapout_to_runtime_shims(swapouts[i]);
+                        c' = c + 1;
+                    }.c;
+                    #ok(
+                        PillarCodegenSummary(
+                            side_table_valid: true,
+                            ffi_bundles_emitted: ffi_res.cnt,
+                            dense_plans_emitted: d_cnt,
+                            swapout_sites_emitted: s_cnt,
+                            zero_copy_all: ffi_res.all_zc,
+                        ),
+                    )
+                },
+            }
+        },
+    }
+}

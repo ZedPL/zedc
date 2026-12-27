@@ -1,0 +1,474 @@
+//! Pure-Zed (`PortCaps = []`) Pillar 4 ZIR Perceus Auto Swap-Out (`RC == 1` preservation) lowering pass,
+//! exception/early-return restitution guard verifier, and linear RC reference executor
+//! (`zed/selfhost/zir/rc_swapout_lower.zed`).
+//!
+//! Connects `check.swapout.auto_swapout_plan` with `zir.memory_plan.StaticCard`,
+//! `zir.rc.outcome_disjoint.OutcomeDisjointSummary`, and `zir.rc_model.RcOp`:
+//! - On unique (`RC == 1`) outer containers, lowers nested `cs[c]*.method(args...)` to `s1_arr_take_slot`
+//!   (vacating `cs[c]` with neutral `ZIR_SWAPOUT_SENTINEL = 0`), invokes `method` in place with `RC == 1`
+//!   (zero CoW copies), writes back via `s1_arr_put_slot` on normal exit, and guarantees restoration via
+//!   `s1_arr_restore_slot` on exception, `else #atom`, or early-return/unwind edges.
+//! - On aliased (`RC > 1`) outer containers or rejected call sites, falls back safely to CoW
+//!   clone-mutate-set.
+
+PortCaps = [];
+
+import check.swapout.auto_swapout_plan.{SwapOutPlan, SwapOutRejectReason};
+import intern.interner.{SymId};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.memory_plan.{StaticCard};
+import zir.rc.outcome_disjoint.{OutcomeDisjointSummary, outcome_summary_can_restitute_default};
+import zir.rc_model.{RcOp};
+
+local type Str = Utf8String;
+
+/// Neutral non-RC sentinel written into a vacated slot during linear Perceus auto swap-out.
+ZIR_SWAPOUT_SENTINEL = 0;
+
+/// Runtime shim symbols lowered for linear Perceus swap-out take / put / restore.
+SYM_ARR_TAKE_SLOT = "s1_arr_take_slot";
+
+SYM_ARR_PUT_SLOT = "s1_arr_put_slot";
+
+SYM_ARR_RESTORE_SLOT = "s1_arr_restore_slot";
+
+/// Explicit ZIR Perceus auto swap-out lowering operations.
+type ZirSwapOutOp = #checkUnique(ValueId)
+    | #takeSlot(ValueId, ValueId, ValueId, ValueId)
+    | #invokeInPlace(Str, ValueId, [ValueId], ValueId)
+    | #putSlot(ValueId, ValueId, ValueId, ValueId)
+    | #restoreSlotOnErr(ValueId, ValueId, ValueId, ValueId)
+    | #fallbackCowCall(ValueId, ValueId, Str, [ValueId]);
+
+/// Input request describing one nested `cs[c]*.method(args...)` call site to lower in ZIR Perceus RC.
+struct ZirSwapOutLowerReq {
+    region: RegionId,
+    node: NodeId,
+    outer_val: ValueId,
+    idx_val: ValueId,
+    elem_val: ValueId,
+    elem_out_val: ValueId,
+    taken_flag_val: ValueId,
+    arg_vals: [ValueId],
+    outer_card: StaticCard,
+    plan: SwapOutPlan,
+    outcome: OutcomeDisjointSummary,
+    covered_atoms: [SymId],
+    untouched_atoms: [SymId],
+    may_early_return: bool,
+}
+
+/// Verified ZIR Perceus lowering result for one nested `cs[c]*.method(args...)` call site.
+struct ZirSwapOutLowered {
+    uses_swapout: bool,
+    elided_rc_check: bool,
+    has_restore_guard: bool,
+    fallback_safe: bool,
+    sentinel_val: int,
+    method_name: Str,
+    normal_ops: [ZirSwapOutOp],
+    err_unwind_ops: [ZirSwapOutOp],
+    fallback_ops: [ZirSwapOutOp],
+    rc_ops: [RcOp],
+    reject_reason: SwapOutRejectReason,
+}
+
+/// Simulation exit mode exercising normal return, error/exception, early return, and unwind drop.
+type SwapSimMode = #simNormal | #simMethodErr | #simEarlyReturn | #simUnwindDrop;
+
+/// Tracked RC heap object in the linear ZIR swap-out reference executor.
+struct SwapSimObj { id: int, rc: int, elem_rc: bool, slots: [int], payload: int, live: bool }
+
+/// Linear Perceus RC heap state for verifying swap-out `RC == 1`, zero CoW copies, and zero leaks.
+struct SwapSimHeap {
+    next_id: int,
+    objs: [SwapSimObj],
+    allocs: int,
+    frees: int,
+    cow_copies: int,
+    inplace_rc1_hits: int,
+    restores: int,
+    sentinel_drops_skipped: int,
+}
+
+/// Verification snapshot produced by [sim_exec_zir_swapout].
+struct SwapSimResult {
+    heap: SwapSimHeap,
+    outer_out_id: int,
+    used_fast_swapout: bool,
+    used_cow_fallback: bool,
+    elem_rc_during_method: int,
+    slot_during_method: int,
+    sentinel_observed_after: bool,
+    restored_original: bool,
+}
+
+local mk_fallback(req: ZirSwapOutLowerReq, rr: SwapOutRejectReason) -> ZirSwapOutLowered {
+    fb = #fallbackCowCall(req.outer_val, req.idx_val, req.plan.method_name, req.arg_vals);
+    ZirSwapOutLowered(
+        uses_swapout: false,
+        elided_rc_check: false,
+        has_restore_guard: false,
+        fallback_safe: true,
+        sentinel_val: ZIR_SWAPOUT_SENTINEL,
+        method_name: req.plan.method_name,
+        normal_ops: [fb],
+        err_unwind_ops: [],
+        fallback_ops: [fb],
+        rc_ops: [#dup(req.elem_val), #drop(req.elem_val)],
+        reject_reason: rr,
+    )
+}
+
+/// Lowers [req] into explicit ZIR Perceus swap-out ops with exception/early-return restore guards, failing
+/// closed to safe CoW fallback whenever aliasing, `RC > 1`, or unrestorable outcomes exist.
+zir_lower_auto_swapout(req: ZirSwapOutLowerReq) -> ZirSwapOutLowered {
+    if !req.plan.eligible { mk_fallback(req, req.plan.reject_reason) } else {
+        rest_ok = !req.plan.needs_restore_on_err
+            || outcome_summary_can_restitute_default(req.outcome, req.covered_atoms, req.untouched_atoms);
+        if !rest_ok { mk_fallback(req, #unrestorableErr) } else {
+            match req.outer_card {
+                (#knownShared | #borrowed | #scalar) -> mk_fallback(req, #none),
+                card -> {
+                    elide = card == #unique;
+                    take_op = #takeSlot(req.outer_val, req.idx_val, req.elem_val, req.taken_flag_val);
+                    inv_op = #invokeInPlace(
+                        req.plan.method_name,
+                        req.elem_val,
+                        req.arg_vals,
+                        req.elem_out_val,
+                    );
+                    put_op = #putSlot(req.outer_val, req.idx_val, req.elem_out_val, req.taken_flag_val);
+                    rest_op = #restoreSlotOnErr(req.outer_val, req.idx_val, req.elem_val, req.taken_flag_val);
+                    fb_op = #fallbackCowCall(req.outer_val, req.idx_val, req.plan.method_name, req.arg_vals);
+                    need_guard = req.plan.needs_restore_on_err || req.may_early_return;
+                    n_ops = if elide { [take_op, inv_op, put_op] } else {
+                        [#checkUnique(req.outer_val), take_op, inv_op, put_op]
+                    };
+                    e_ops = if need_guard { [rest_op] } else { [rest_op] };
+                    f_ops = if elide { [] } else { [fb_op] };
+                    ZirSwapOutLowered(
+                        uses_swapout: true,
+                        elided_rc_check: elide,
+                        has_restore_guard: true,
+                        fallback_safe: true,
+                        sentinel_val: ZIR_SWAPOUT_SENTINEL,
+                        method_name: req.plan.method_name,
+                        normal_ops: n_ops,
+                        err_unwind_ops: e_ops,
+                        fallback_ops: f_ops,
+                        rc_ops: [#tryReuse(req.elem_val, req.node)],
+                        reject_reason: #none,
+                    )
+                },
+            }
+        }
+    }
+}
+
+/// Verifies that lowered swap-out plan [lo] satisfies all Perceus sentinel and unwind safety invariants.
+zir_verify_swapout_lowered(lo: ZirSwapOutLowered) -> bool = if !lo.uses_swapout {
+    lo.fallback_safe && lo.fallback_ops.len >= 1
+} else {
+    has_take = loop i {
+        initial .ok = false;
+        while i < lo.normal_ops.len && !ok;
+        ok' = lo.normal_ops[i] is #takeSlot(..);
+    }.ok;
+    has_put = loop i {
+        initial .ok = false;
+        while i < lo.normal_ops.len && !ok;
+        ok' = lo.normal_ops[i] is #putSlot(..);
+    }.ok;
+    has_rest = loop i {
+        initial .ok = false;
+        while i < lo.err_unwind_ops.len && !ok;
+        ok' = lo.err_unwind_ops[i] is #restoreSlotOnErr(..);
+    }.ok;
+    has_chk = lo.elided_rc_check
+        || loop i {
+            initial .ok = false;
+            while i < lo.normal_ops.len && !ok;
+            ok' = lo.normal_ops[i] is #checkUnique(..);
+        }.ok;
+    lo.sentinel_val == ZIR_SWAPOUT_SENTINEL
+        && has_take
+        && has_put
+        && has_rest
+        && has_chk
+        && lo.has_restore_guard
+};
+
+/// Creates a fresh empty [SwapSimHeap].
+swap_sim_heap_new() -> SwapSimHeap = SwapSimHeap(
+    next_id: 1,
+    objs: [],
+    allocs: 0,
+    frees: 0,
+    cow_copies: 0,
+    inplace_rc1_hits: 0,
+    restores: 0,
+    sentinel_drops_skipped: 0,
+);
+
+/// Returns number of currently live heap objects (`allocs - frees`) for zero-leak assertions.
+swap_sim_live_objects(h: SwapSimHeap) -> int = h.allocs - h.frees;
+
+local sim_find(h: SwapSimHeap, id: int) -> int = loop i {
+    initial .hit = -1;
+    while i < h.objs.len && hit < 0;
+    if h.objs[i].id == id {
+        hit' = i;
+    };
+}.hit;
+
+local sim_get_obj(h: SwapSimHeap, pos: int) -> SwapSimObj | #none = if pos < 0 || pos >= h.objs.len {
+    #none
+} else { h.objs[pos] else #outOfBounds -> #none };
+
+local sim_put_obj(h: SwapSimHeap, pos: int, obj: SwapSimObj) -> SwapSimHeap = h with {
+    objs = h.objs.set(pos, obj) else #outOfBounds -> h.objs,
+};
+
+local sim_slot_at(slots: [int], idx: int) -> int = if idx < 0 || idx >= slots.len { -1 } else {
+    slots[idx] else #outOfBounds -> -1
+};
+
+local sim_slot_set(slots: [int], idx: int, v: int) -> [int] = if idx < 0 || idx >= slots.len { slots } else {
+    slots.set(idx, v) else #outOfBounds -> slots
+};
+
+/// Allocates a new `RC == 1` heap object in [h].
+swap_sim_alloc(h: SwapSimHeap, elem_rc: bool, slots: [int], payload: int) -> (SwapSimHeap, int) {
+    oid = h.next_id;
+    obj = SwapSimObj(id: oid, rc: 1, elem_rc:, slots:, payload:, live: true);
+    (h with { next_id = oid + 1, objs = h.objs.push(obj), allocs = h.allocs + 1 }, oid)
+}
+
+/// Increments RC (`s1_rc_dup`) on live object [id].
+swap_sim_dup(h: SwapSimHeap, id: int) -> SwapSimHeap {
+    p = sim_find(h, id);
+    match sim_get_obj(h, p) {
+        #none -> h,
+        obj -> if !obj.live { h } else { sim_put_obj(h, p, obj with { rc = obj.rc + 1 }) },
+    }
+}
+
+/// Reads current payload of live object [id], or `-1`.
+swap_sim_payload(h: SwapSimHeap, id: int) -> int = match sim_get_obj(h, sim_find(h, id)) {
+    #none -> -1,
+    obj -> if obj.live { obj.payload } else { -1 },
+};
+
+/// Reads slot [idx] of live object [id], or `-1`.
+swap_sim_slot(h: SwapSimHeap, id: int, idx: int) -> int = match sim_get_obj(h, sim_find(h, id)) {
+    #none -> -1,
+    obj -> if obj.live { sim_slot_at(obj.slots, idx) } else { -1 },
+};
+
+/// Reads current RC of live object [id], or `0`.
+swap_sim_rc(h: SwapSimHeap, id: int) -> int = match sim_get_obj(h, sim_find(h, id)) {
+    #none -> 0,
+    obj -> if obj.live { obj.rc } else { 0 },
+};
+
+/// Decrements RC (`s1_rc_drop`) iteratively, safely skipping neutral `ZIR_SWAPOUT_SENTINEL = 0` slots.
+swap_sim_drop(h: SwapSimHeap, id: int) -> SwapSimHeap {
+    loop step {
+        initial .cur = h;
+        initial .q = [id];
+        initial .head = 0;
+        while head < q.len && step < 4096;
+        cid = q[head] else #outOfBounds -> ZIR_SWAPOUT_SENTINEL;
+        (cur', q') = if cid == ZIR_SWAPOUT_SENTINEL {
+            (cur with { sentinel_drops_skipped = cur.sentinel_drops_skipped + 1 }, q)
+        } else {
+            p = sim_find(cur, cid);
+            match sim_get_obj(cur, p) {
+                #none -> (cur, q),
+                obj -> if !obj.live { (cur, q) } else if obj.rc > 1 {
+                    (sim_put_obj(cur, p, obj with { rc = obj.rc - 1 }), q)
+                } else {
+                    (nq, sk) = if obj.elem_rc {
+                        r = loop k {
+                            initial .acc = q;
+                            initial .s = 0;
+                            while k < obj.slots.len;
+                            sv = sim_slot_at(obj.slots, k);
+                            acc' = if sv == ZIR_SWAPOUT_SENTINEL { acc } else { acc.push(sv) };
+                            s' = if sv == ZIR_SWAPOUT_SENTINEL { s + 1 } else { s };
+                        };
+                        (r.acc, r.s)
+                    } else { (q, 0) };
+                    c1 = sim_put_obj(cur, p, obj with { rc = 0, live = false, slots = [] });
+                    c2 = c1 with {
+                        frees = c1.frees + 1,
+                        sentinel_drops_skipped = c1.sentinel_drops_skipped + sk,
+                    };
+                    (c2, nq)
+                },
+            }
+        };
+        head' = head + 1;
+    }.cur
+}
+
+local exec_cow_fallback(
+    h0: SwapSimHeap,
+    outer_id: int,
+    idx: int,
+    delta: int,
+    mode: SwapSimMode,
+) -> SwapSimResult {
+    op = sim_find(h0, outer_id);
+    match sim_get_obj(h0, op) {
+        #none -> SwapSimResult(
+            heap: h0,
+            outer_out_id: outer_id,
+            used_fast_swapout: false,
+            used_cow_fallback: true,
+            elem_rc_during_method: 0,
+            slot_during_method: -1,
+            sentinel_observed_after: false,
+            restored_original: true,
+        ),
+        outer -> {
+            orig_eid = sim_slot_at(outer.slots, idx);
+            h1 = swap_sim_dup(h0, orig_eid);
+            erc_mid = swap_sim_rc(h1, orig_eid);
+            match mode {
+                (#simMethodErr | #simEarlyReturn | #simUnwindDrop) -> {
+                    h2 = swap_sim_drop(h1, orig_eid);
+                    SwapSimResult(
+                        heap: h2,
+                        outer_out_id: outer_id,
+                        used_fast_swapout: false,
+                        used_cow_fallback: true,
+                        elem_rc_during_method: erc_mid,
+                        slot_during_method: orig_eid,
+                        sentinel_observed_after: false,
+                        restored_original: true,
+                    )
+                },
+                #simNormal -> {
+                    orig_pay = swap_sim_payload(h1, orig_eid);
+                    (h2, new_eid) = swap_sim_alloc(h1, false, [], orig_pay + delta);
+                    h3 = swap_sim_drop(h2, orig_eid);
+                    h4 = h3 with { cow_copies = h3.cow_copies + 1 };
+                    new_slots = sim_slot_set(outer.slots, idx, new_eid);
+                    h5 = loop k {
+                        initial .hc = h4;
+                        while k < outer.slots.len;
+                        sv = sim_slot_at(outer.slots, k);
+                        hc' = if k != idx && sv != ZIR_SWAPOUT_SENTINEL { swap_sim_dup(hc, sv) } else { hc };
+                    }.hc;
+                    (h6, new_outer) = swap_sim_alloc(h5, true, new_slots, outer.payload);
+                    h7 = swap_sim_drop(h6, outer_id) with { cow_copies = h6.cow_copies + 1 };
+                    SwapSimResult(
+                        heap: h7,
+                        outer_out_id: new_outer,
+                        used_fast_swapout: false,
+                        used_cow_fallback: true,
+                        elem_rc_during_method: erc_mid,
+                        slot_during_method: orig_eid,
+                        sentinel_observed_after: false,
+                        restored_original: false,
+                    )
+                },
+            }
+        },
+    }
+}
+
+local sim_finish_fast(
+    h1: SwapSimHeap,
+    op: int,
+    outer_id: int,
+    idx: int,
+    eid: int,
+    delta: int,
+    erc_mid: int,
+    slot_mid: int,
+    mode: SwapSimMode,
+) -> SwapSimResult = match mode {
+    #simNormal -> {
+        ep = sim_find(h1, eid);
+        h2 = match sim_get_obj(h1, ep) {
+            #none -> h1,
+            eo -> sim_put_obj(h1, ep, eo with { payload = eo.payload + delta }) with {
+                inplace_rc1_hits = h1.inplace_rc1_hits + 1,
+            },
+        };
+        h3 = match sim_get_obj(h2, op) {
+            #none -> h2,
+            o2 -> sim_put_obj(h2, op, o2 with { slots = sim_slot_set(o2.slots, idx, eid) }),
+        };
+        SwapSimResult(
+            heap: h3,
+            outer_out_id: outer_id,
+            used_fast_swapout: true,
+            used_cow_fallback: false,
+            elem_rc_during_method: erc_mid,
+            slot_during_method: slot_mid,
+            sentinel_observed_after: swap_sim_slot(h3, outer_id, idx) == ZIR_SWAPOUT_SENTINEL,
+            restored_original: false,
+        )
+    },
+    (#simMethodErr | #simEarlyReturn) -> {
+        h2 = match sim_get_obj(h1, op) {
+            #none -> h1,
+            o2 -> sim_put_obj(h1, op, o2 with { slots = sim_slot_set(o2.slots, idx, eid) }) with {
+                restores = h1.restores + 1,
+            },
+        };
+        SwapSimResult(
+            heap: h2,
+            outer_out_id: outer_id,
+            used_fast_swapout: true,
+            used_cow_fallback: false,
+            elem_rc_during_method: erc_mid,
+            slot_during_method: slot_mid,
+            sentinel_observed_after: swap_sim_slot(h2, outer_id, idx) == ZIR_SWAPOUT_SENTINEL,
+            restored_original: swap_sim_slot(h2, outer_id, idx) == eid,
+        )
+    },
+    #simUnwindDrop -> {
+        h2 = swap_sim_drop(swap_sim_drop(h1, outer_id), eid);
+        SwapSimResult(
+            heap: h2,
+            outer_out_id: 0,
+            used_fast_swapout: true,
+            used_cow_fallback: false,
+            elem_rc_during_method: erc_mid,
+            slot_during_method: slot_mid,
+            sentinel_observed_after: false,
+            restored_original: false,
+        )
+    },
+};
+
+/// Reference executor simulating [lo] on [h0] for `outer[idx]*.add_inplace(delta)` under [mode].
+sim_exec_zir_swapout(
+    h0: SwapSimHeap,
+    lo: ZirSwapOutLowered,
+    outer_id: int,
+    idx: int,
+    delta: int,
+    mode: SwapSimMode,
+) -> SwapSimResult {
+    outer_rc = swap_sim_rc(h0, outer_id);
+    if !lo.uses_swapout || outer_rc != 1 { exec_cow_fallback(h0, outer_id, idx, delta, mode) } else {
+        op = sim_find(h0, outer_id);
+        match sim_get_obj(h0, op) {
+            #none -> exec_cow_fallback(h0, outer_id, idx, delta, mode),
+            outer -> {
+                eid = sim_slot_at(outer.slots, idx);
+                vac_slots = sim_slot_set(outer.slots, idx, ZIR_SWAPOUT_SENTINEL);
+                h1 = sim_put_obj(h0, op, outer with { slots = vac_slots });
+                slot_mid = swap_sim_slot(h1, outer_id, idx);
+                erc_mid = swap_sim_rc(h1, eid);
+                sim_finish_fast(h1, op, outer_id, idx, eid, delta, erc_mid, slot_mid, mode)
+            },
+        }
+    }
+}
