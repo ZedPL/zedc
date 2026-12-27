@@ -855,9 +855,11 @@ def build_full_unified_archive(
     ] = []
     for oname, zrel, loc_m, redefs, loc_ex in Z20A_ARCHIVE_ZED_UNITS:
         if oname == "z14_coll_clo_io.o" and has_gap:
-            redefs = (*redefs, *Z14_GAP_REDEFS)
+            seen = {old for old, _ in redefs}
+            redefs = (*redefs, *(p for p in Z14_GAP_REDEFS if p[0] not in seen))
         elif oname == "z15_num_bytes_any.o" and has_tail_bytes:
-            redefs = (*redefs, *Z15_BYTES_REDEFS)
+            seen = {old for old, _ in redefs}
+            redefs = (*redefs, *(p for p in Z15_BYTES_REDEFS if p[0] not in seen))
         z20a_adjusted.append((oname, zrel, loc_m, redefs, loc_ex))
 
     all_zed_units = [*z20a_adjusted, *Z17_ECS_ARCHIVE_UNITS, *opt_units]
