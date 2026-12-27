@@ -76,6 +76,37 @@ int64_t s1_tty_leave_raw(void) {
     return SetConsoleMode(hin, g_zed_saved_in_mode) ? 0 : -1;
 }
 
+struct zed_win_pollfd {
+    int fd;
+    short events;
+    short revents;
+};
+
+int poll(void *fds_ptr, unsigned long long nfds, int timeout_ms) {
+    struct zed_win_pollfd *fds = (struct zed_win_pollfd *)fds_ptr;
+    if (fds == NULL || nfds == 0) {
+        return 0;
+    }
+    fds[0].revents = 0;
+    if (fds[0].fd != 0) {
+        return -1;
+    }
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    if (hin == INVALID_HANDLE_VALUE || hin == NULL) {
+        return -1;
+    }
+    DWORD wait_ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+    DWORD w = WaitForSingleObject(hin, wait_ms);
+    if (w == WAIT_OBJECT_0) {
+        fds[0].revents = fds[0].events;
+        return 1;
+    }
+    if (w == WAIT_TIMEOUT) {
+        return 0;
+    }
+    return -1;
+}
+
 int64_t s1_tty_read_byte(void) {
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
     unsigned char ch = 0;
