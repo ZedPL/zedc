@@ -15,6 +15,7 @@ Safely migrates Zed source files to the normative pre-v0.9.1 grammar rules:
 
 Usage:
   python3 scripts/codemod_v091_grammar.py --check [--stats] [--diff] [--jobs N] <paths...>
+  python3 scripts/codemod_v091_grammar.py --dry-run [--stats] [--diff] [--jobs N] <paths...>
   python3 scripts/codemod_v091_grammar.py --write [--stats] [--jobs N] <paths...>
 """
 
@@ -188,11 +189,19 @@ class FileStats:
     dot_mut_calls: int = 0
     dot_unpunned: int = 0
     initial_dot_fields: int = 0
+    continuation_guards: int = 0
     continuation_warnings: int = 0
 
     @property
     def edits_total(self) -> int:
-        return self.semi_stripped + self.dot_reads + self.dot_writes + self.dot_mut_calls + self.dot_unpunned
+        return (
+            self.semi_stripped
+            + self.continuation_guards
+            + self.dot_reads
+            + self.dot_writes
+            + self.dot_mut_calls
+            + self.dot_unpunned
+        )
 
     def add(self, other: FileStats) -> None:
         self.files_scanned += other.files_scanned
@@ -203,6 +212,7 @@ class FileStats:
         self.dot_mut_calls += other.dot_mut_calls
         self.dot_unpunned += other.dot_unpunned
         self.initial_dot_fields += other.initial_dot_fields
+        self.continuation_guards += other.continuation_guards
         self.continuation_warnings += other.continuation_warnings
 
 
@@ -448,22 +458,43 @@ def build_delim_map(tokens: Sequence[Tok]) -> dict[int, int]:
 class CodemodWalker:
     """Scope- and brace-aware Zed token walker emitting non-overlapping migration edits."""
 
-    def __init__(self, tokens: Sequence[Tok]) -> None:
+    def __init__(self, tokens: Sequence[Tok], src: str = "") -> None:
         self.tokens = tokens
+        self.src = src
         self.n = len(tokens)
         self.dmap = build_delim_map(tokens)
         self.edits: list[Edit] = []
-        self.edit_positions: set[tuple[int, int]] = set()
+        self.edit_index_by_pos: dict[tuple[int, int], int] = {}
         self.stats = FileStats(files_scanned=1)
 
     def _add_edit(self, start: int, end: int, replacement: str, tag: str) -> None:
         key = (start, end)
-        if key in self.edit_positions:
-            return
-        self.edit_positions.add(key)
-        self.edits.append(Edit(start=start, end=end, replacement=replacement, tag=tag))
+        if key in self.edit_index_by_pos:
+            idx = self.edit_index_by_pos[key]
+            existing = self.edits[idx]
+            if start == end and existing.tag == "cont_guard" and tag in ("dot_read", "dot_write", "dot_mut"):
+                self.edits[idx] = Edit(
+                    start=start,
+                    end=end,
+                    replacement=existing.replacement + replacement,
+                    tag=f"{existing.tag}+{tag}",
+                )
+            elif start == end and tag == "cont_guard" and existing.tag in ("dot_read", "dot_write", "dot_mut"):
+                self.edits[idx] = Edit(
+                    start=start,
+                    end=end,
+                    replacement=replacement + existing.replacement,
+                    tag=f"{tag}+{existing.tag}",
+                )
+            else:
+                return
+        else:
+            self.edit_index_by_pos[key] = len(self.edits)
+            self.edits.append(Edit(start=start, end=end, replacement=replacement, tag=tag))
         if tag == "semi_strip":
             self.stats.semi_stripped += 1
+        elif tag == "cont_guard":
+            self.stats.continuation_guards += 1
         elif tag == "dot_read":
             self.stats.dot_reads += 1
         elif tag == "dot_write":
@@ -517,8 +548,6 @@ class CodemodWalker:
         tok = self.tokens[pos]
         if tok.kind == "DOT":
             if pos + 1 < hi and self._is_kind(pos + 1, "IDENT"):
-                if self.tokens[pos + 1].primed:
-                    return True
                 if pos + 2 < hi and self._is_op(pos + 2, "*."):
                     return True
             end_i, _ = self._find_stmt_end_semi(pos, hi)
@@ -621,7 +650,7 @@ class CodemodWalker:
                 i += 1
                 prev_was_operand = False
                 continue
-            if k == "KW" and tok.text == "with":
+            if k == "KW" and tok.text in ("with", "without"):
                 i += 1
                 if i < hi and self._is_kind(i, "LBRACE"):
                     i = self._match(i) + 1
@@ -803,7 +832,7 @@ class CodemodWalker:
                 i += 1
                 prev_op = False
                 continue
-            if k == "KW" and tk.text == "with":
+            if k == "KW" and tk.text in ("with", "without"):
                 i += 1
                 if i < hi and self._is_kind(i, "LBRACE"):
                     i = self._match(i) + 1
@@ -1027,15 +1056,11 @@ class CodemodWalker:
                 continue
             if k == "KW":
                 if tok.text == "is":
-                    # `(name is Type)` or `(is Type)` — skip the Type up to `,` or `)` or `|`
+                    # `(name is TypeUnion)` or `(is TypeUnion)` — skip full TypeUnion without leaking types
                     i += 1
                     if i < hi and self._is_kw(i, "not"):
                         i += 1
-                    while i < hi and not self._is_kind(i, "COMMA") and not self._is_op(i, "|"):
-                        if self.tokens[i].kind in ("LPAREN", "LBRACKET", "LBRACE"):
-                            i = self._match(i) + 1
-                        else:
-                            i += 1
+                    i = self._skip_type_in_expr(i, hi, frozenset(), frozenset())
                     continue
                 i += 1
                 continue
@@ -1145,21 +1170,88 @@ class CodemodWalker:
                 i += 1
         return hi
 
-    def _record_semi_strip(self, semi_idx: int, hi: int) -> None:
-        """Strips forbidden trailing `;` at `semi_idx`, recording a warning if followed by bare `(`, `[`, `-`."""
+    def _looks_like_fn_or_method_head(self, head: int, hi: int) -> bool:
+        """Pure predicate checking whether `tokens[head:hi]` begins a function or method declaration."""
+        i = head
+        if self._is_kw(i, "local"):
+            i += 1
+        if i >= hi or not self._is_kind(i, "IDENT"):
+            return False
+        i += 1
+        is_method = False
+        if i + 1 < hi and self._is_kind(i, "DOT") and self._is_kind(i + 1, "IDENT"):
+            is_method = True
+            i += 2
+        if i < hi and self._is_kind(i, "LPAREN"):
+            i = self._match(i) + 1
+        elif not is_method:
+            return False
+        if i < hi and self._is_op(i, "->"):
+            i = self._skip_return_type(i + 1, hi, frozenset(), frozenset())
+        return i < hi and (self._is_kind(i, "LBRACE") or self._is_kind(i, "EQ"))
+
+    def _needs_continuation_guard(
+        self,
+        nxt_idx: int,
+        hi: int,
+        dot_reads: frozenset[str],
+        dot_writes: frozenset[str],
+    ) -> bool:
+        """True iff stripping `;` before `tokens[nxt_idx]` would cause the parser to continue the preceding
+        non-bound `if`/`for` via `(`, `[`, `-`, or a non-binding leading-`.` expression (including after
+        `.acc` / `.acc'` / `.st.field*.m(...)` dotting)."""
+        if nxt_idx >= hi:
+            return False
+        nxt = self.tokens[nxt_idx]
+        if nxt.kind == "LBRACKET" or (nxt.kind == "OP" and nxt.text == "-"):
+            return True
+        if nxt.kind == "LPAREN":
+            end_i, _ = self._find_stmt_end_semi(nxt_idx, hi)
+            return self._find_binding_eq(nxt_idx, end_i) < 0
+        if nxt.kind == "DOT":
+            return not self._looks_like_dot_or_destruct_stmt(nxt_idx, hi)
+        if nxt.kind == "IDENT":
+            end_i, _ = self._find_stmt_end_semi(nxt_idx, hi)
+            if self._find_binding_eq(nxt_idx, end_i) >= 0:
+                return False
+            if nxt.primed:
+                return nxt.base in dot_writes
+            if nxt.base not in dot_reads:
+                return False
+            if nxt_idx + 1 < hi and (
+                self._is_kind(nxt_idx + 1, "COLON")
+                or self._is_op(nxt_idx + 1, "->")
+                or self._is_op(nxt_idx + 1, "*.")
+            ):
+                return False
+            if self._looks_like_fn_or_method_head(nxt_idx, hi):
+                return False
+            return True
+        return False
+
+    def _record_semi_strip(
+        self,
+        semi_idx: int,
+        hi: int,
+        dot_reads: frozenset[str],
+        dot_writes: frozenset[str],
+    ) -> None:
+        """Strips forbidden trailing `;` at `semi_idx`, inserting a clean `_ = ();` separator guard whenever
+        the next item would otherwise be parsed as an expression continuation (`(`, `[`, `-`, or `.expr`)."""
         tok = self.tokens[semi_idx]
         self._add_edit(tok.start, tok.end, "", "semi_strip")
         nxt_idx = semi_idx + 1
-        if nxt_idx >= hi:
+        if not self._needs_continuation_guard(nxt_idx, hi, dot_reads, dot_writes):
             return
         nxt = self.tokens[nxt_idx]
-        if nxt.kind == "LBRACKET" or (nxt.kind == "OP" and nxt.text == "-"):
-            self.stats.continuation_warnings += 1
-        elif nxt.kind == "LPAREN":
-            rp = self._match(nxt_idx)
-            after_rp = rp + 1
-            if not (after_rp < hi and self.tokens[after_rp].kind in ("EQ", "COLON")):
-                self.stats.continuation_warnings += 1
+        guard_text = "_ = (); "
+        if self.src:
+            nl = self.src.rfind("\n", 0, nxt.start)
+            if nl >= tok.end:
+                indent = self.src[nl + 1 : nxt.start]
+                if all(ch in " \t" for ch in indent):
+                    guard_text = f"_ = ();\n{indent}"
+        self._add_edit(nxt.start, nxt.start, guard_text, "cont_guard")
 
     def _scan_braced_if(
         self,
@@ -1198,7 +1290,7 @@ class CodemodWalker:
                     break
             break
         if is_nonbound_stmt and af < hi and self._is_kind(af, "SEMI"):
-            self._record_semi_strip(af, hi)
+            self._record_semi_strip(af, hi, dot_reads, dot_writes)
             return True, af + 1
         return True, af
 
@@ -1221,9 +1313,7 @@ class CodemodWalker:
         for pat_lo, pat_hi, iter_lo, iter_hi in generators:
             # Scan iterable expression BEFORE adding generator binders to shadow set!
             self._scan_expr_range(iter_lo, iter_hi, frozenset(cur_reads), cur_writes)
-            for j in range(pat_lo, pat_hi):
-                if self._is_kind(j, "IDENT"):
-                    cur_reads.discard(self.tokens[j].base)
+            cur_reads -= self._extract_pattern_binders(pat_lo, pat_hi)
 
         inner_r = frozenset(cur_reads)
         inner_w = cur_writes
@@ -1240,7 +1330,7 @@ class CodemodWalker:
             self._scan_block(body_lb + 1, rb, inner_r, inner_w, is_unit=False)
 
         if is_nonbound_stmt and end_idx < hi and self._is_kind(end_idx, "SEMI"):
-            self._record_semi_strip(end_idx, hi)
+            self._record_semi_strip(end_idx, hi, dot_reads, dot_writes)
             return True, end_idx + 1
         return True, end_idx
 
@@ -1576,6 +1666,34 @@ class CodemodWalker:
                         self._scan_with_update(i + 1, rb, dot_reads, dot_writes)
                         i = rb + 1
                         continue
+                    if (
+                        i + 1 < hi
+                        and self._is_kind(i + 1, "IDENT")
+                        and i + 2 < hi
+                        and self._is_kind(i + 2, "LPAREN")
+                    ):
+                        # `expr with FacetCall(args)`: never dot facet name, scan args
+                        rp = self._match(i + 2)
+                        self._scan_call_args(i + 2, rp, dot_reads, dot_writes)
+                        i = rp + 1
+                        continue
+                    i += 1
+                    continue
+                if w == "without":
+                    if i + 1 < hi and self._is_kind(i + 1, "LBRACE"):
+                        # `expr without { field1, field2 }`: never dot dropped field/facet names
+                        i = self._match(i + 1) + 1
+                        continue
+                    if i + 1 < hi and self._is_kind(i + 1, "IDENT"):
+                        if i + 2 < hi and self._is_kind(i + 2, "LPAREN"):
+                            # `expr without FacetCall(args)`: never dot facet name, scan args
+                            rp = self._match(i + 2)
+                            self._scan_call_args(i + 2, rp, dot_reads, dot_writes)
+                            i = rp + 1
+                            continue
+                        # `expr without fieldOrFacet`: never dot name
+                        i += 2
+                        continue
                     i += 1
                     continue
                 if w == "else":
@@ -1586,7 +1704,7 @@ class CodemodWalker:
                     i += 1
                     continue
                 if w == "as":
-                    # Keyspace remap `as (k -> v) into (...)` or `as k -> v into (...)`
+                    # Keyspace remap `as (k -> v) into RemapOutTail` or `as k -> v into RemapOutTail`
                     as_binders: set[str] = set()
                     if i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
                         rp = self._match(i + 1)
@@ -1607,10 +1725,15 @@ class CodemodWalker:
                         else:
                             i += 1
                             continue
-                    if i < hi and self._is_kw(i, "into") and i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
-                        irp = self._match(i + 1)
-                        self._scan_out_pattern(i + 2, irp, dot_reads - as_binders, dot_writes)
-                        i = irp + 1
+                    if i < hi and self._is_kw(i, "into"):
+                        if i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
+                            irp = self._match(i + 1)
+                            self._scan_out_pattern(i + 2, irp, dot_reads - as_binders, dot_writes)
+                            i = irp + 1
+                        else:
+                            end_out = self._find_lambda_body_end(i + 1, hi)
+                            self._scan_out_pattern(i + 1, end_out, dot_reads - as_binders, dot_writes)
+                            i = end_out
                     continue
                 if w == "into":
                     if i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
@@ -1911,7 +2034,18 @@ class CodemodWalker:
         i = pos
         while i < hi and (self._is_kw(i, "test") or self._is_kw(i, "proof")):
             is_test = self._is_kw(i, "test")
-            lb = self._find_shallow_kind(i + 1, hi, "LBRACE")
+            if is_test and i + 1 < hi and self._is_kw(i + 1, "with"):
+                lb, _ = self._find_head_body_brace(i + 2, hi, False)
+                if lb < hi and self._is_kind(lb, "LBRACE"):
+                    pj = i + 2
+                    while pj < lb:
+                        pend = self._skip_to_comma_or_end(pj, lb)
+                        eq = self._find_shallow_kind(pj, pend, "EQ")
+                        if eq < pend:
+                            self._scan_expr_range(eq + 1, pend, dot_reads, dot_writes)
+                        pj = pend + 1 if pend < lb else lb
+            else:
+                lb = self._find_shallow_kind(i + 1, hi, "LBRACE")
             if lb >= hi or not self._is_kind(lb, "LBRACE"):
                 break
             rb = self._match(lb)
@@ -2265,7 +2399,7 @@ def apply_edits(src: str, edits: Sequence[Edit]) -> str:
 def transform_source(src: str) -> tuple[str, FileStats]:
     """Transforms a single Zed source string and returns `(new_source, FileStats)`."""
     tokens = tokenize(src)
-    walker = CodemodWalker(tokens)
+    walker = CodemodWalker(tokens, src)
     edits = walker.run()
     new_src = apply_edits(src, edits)
     if new_src != src:
@@ -2325,7 +2459,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Automated pre-v0.9.1 Zed grammar codemod (non-bound if/for `;` + mandatory `.acc`/`.acc'`)."
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="Check files without modifying (exit 1 if changes needed).")
+    mode.add_argument(
+        "--check",
+        "--dry-run",
+        dest="check",
+        action="store_true",
+        help="Dry-run / check files without modifying (exit 1 if changes needed).",
+    )
     mode.add_argument("--write", action="store_true", help="Rewrite modified files in place.")
     parser.add_argument("--stats", action="store_true", help="Print detailed migration statistics.")
     parser.add_argument("--diff", action="store_true", help="Print unified diffs for changed files.")
@@ -2367,6 +2507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"semi_stripped={total.semi_stripped} dot_reads={total.dot_reads} "
             f"dot_writes={total.dot_writes} dot_mut_calls={total.dot_mut_calls} "
             f"dot_unpunned={total.dot_unpunned} initial_dot_fields={total.initial_dot_fields} "
+            f"continuation_guards={total.continuation_guards} "
             f"continuation_warnings={total.continuation_warnings} elapsed_ms={elapsed_ms:.1f}"
         )
 

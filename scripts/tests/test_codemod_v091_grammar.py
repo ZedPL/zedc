@@ -679,17 +679,19 @@ class TestCodemodV091Grammar(unittest.TestCase):
             self.assertEqual(p_chk2.returncode, 0)
             self.assertIn("changed=0", p_chk2.stdout)
 
-    def test_31_continuation_warning_vs_tuple_destructure(self) -> None:
-        src_warn = "f(c: bool) -> () {\n    if c { g(); };\n    ()\n}\n"
-        exp_warn = "f(c: bool) -> () {\n    if c { g(); }\n    ()\n}\n"
-        st_w = self.assertTransform(src_warn, exp_warn)
+    def test_31_continuation_guard_vs_tuple_destructure(self) -> None:
+        src_guard = "f(c: bool) -> () {\n    if c { g(); };\n    ()\n}\n"
+        exp_guard = "f(c: bool) -> () {\n    if c { g(); }\n    _ = ();\n    ()\n}\n"
+        st_w = self.assertTransform(src_guard, exp_guard)
         self.assertEqual(st_w.semi_stripped, 1)
-        self.assertEqual(st_w.continuation_warnings, 1)
+        self.assertEqual(st_w.continuation_guards, 1)
+        self.assertEqual(st_w.continuation_warnings, 0)
 
         src_destr = "f(c: bool) -> int {\n    if c { g(); };\n    (a, b) = pair();\n    a + b\n}\n"
         exp_destr = "f(c: bool) -> int {\n    if c { g(); }\n    (a, b) = pair();\n    a + b\n}\n"
         st_d = self.assertTransform(src_destr, exp_destr)
         self.assertEqual(st_d.semi_stripped, 1)
+        self.assertEqual(st_d.continuation_guards, 0)
         self.assertEqual(st_d.continuation_warnings, 0)
 
     def test_32_top_level_nonbound_if_for_and_grammar_block_untouched(self) -> None:
@@ -1251,6 +1253,385 @@ class TestCodemodV091Grammar(unittest.TestCase):
             "}.acc;\n"
         )
         self.assertTransform(src, exp)
+
+    # --- Group 4: Pre-v0.9.1 Step 2b 3-repo hardening (agy47a) ---
+
+    def test_51_continuation_guards_tuple_array_minus_and_inline(self) -> None:
+        src = (
+            "f_tup(n: int) -> (int, int) {\n"
+            "    loop i {\n"
+            "        initial a = 0;\n"
+            "        initial b = 0;\n"
+            "        while i < n;\n"
+            "        if i > 0 {\n"
+            "            a' = a + i;\n"
+            "        };\n"
+            "        (a', b')\n"
+            "    }\n"
+            "}\n"
+            "f_arr(c: bool) -> [int] {\n"
+            "    if c {\n"
+            "        return [];\n"
+            "    };\n"
+            "    [1, 2]\n"
+            "}\n"
+            "f_neg(c: bool) -> int {\n"
+            "    if c {\n"
+            "        return 1;\n"
+            "    }; // fallback\n"
+            "    -1\n"
+            "}\n"
+            "f_inline(c: bool) -> () { if c { g(); }; () }\n"
+        )
+        exp = (
+            "f_tup(n: int) -> (int, int) {\n"
+            "    loop i {\n"
+            "        initial a = 0;\n"
+            "        initial b = 0;\n"
+            "        while i < n;\n"
+            "        if i > 0 {\n"
+            "            a' = a + i;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "        (a', b')\n"
+            "    }\n"
+            "}\n"
+            "f_arr(c: bool) -> [int] {\n"
+            "    if c {\n"
+            "        return [];\n"
+            "    }\n"
+            "    _ = ();\n"
+            "    [1, 2]\n"
+            "}\n"
+            "f_neg(c: bool) -> int {\n"
+            "    if c {\n"
+            "        return 1;\n"
+            "    } // fallback\n"
+            "    _ = ();\n"
+            "    -1\n"
+            "}\n"
+            "f_inline(c: bool) -> () { if c { g(); } _ = (); () }\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 4)
+        self.assertEqual(st.continuation_guards, 4)
+        self.assertEqual(st.continuation_warnings, 0)
+
+    def test_52_continuation_guard_before_dotted_loop_expr_and_chained_mut_call(self) -> None:
+        src = (
+            "f(n: int) -> int {\n"
+            "    r1 = loop i {\n"
+            "        initial .st = Box(items: []);\n"
+            "        initial .out: [int] = [];\n"
+            "        initial .acc = 0;\n"
+            "        while i < n;\n"
+            "        if i == 0 {\n"
+            "            st.items*.push(1);\n"
+            "        };\n"
+            "        st.items*.push(2);\n"
+            "        if i == 1 {\n"
+            "            out*.push(3);\n"
+            "        };\n"
+            "        out*.push(4);\n"
+            "        if i == 2 {\n"
+            "            acc' = acc + 1;\n"
+            "        };\n"
+            "        acc' = acc + 2;\n"
+            "    };\n"
+            "    r2 = loop i {\n"
+            "        initial .acc = 0;\n"
+            "        while i < n;\n"
+            "        if i > 0 {\n"
+            "            acc' = acc + i;\n"
+            "        };\n"
+            "        acc'\n"
+            "    };\n"
+            "    r3 = loop i {\n"
+            "        initial .acc = 0;\n"
+            "        while i < n;\n"
+            "        if i > 0 {\n"
+            "            acc' = acc + i;\n"
+            "        };\n"
+            "        acc\n"
+            "    };\n"
+            "    r1.acc + r2 + r3\n"
+            "}\n"
+        )
+        exp = (
+            "f(n: int) -> int {\n"
+            "    r1 = loop i {\n"
+            "        initial .st = Box(items: []);\n"
+            "        initial .out: [int] = [];\n"
+            "        initial .acc = 0;\n"
+            "        while i < n;\n"
+            "        if i == 0 {\n"
+            "            .st.items*.push(1);\n"
+            "        }\n"
+            "        _ = ();\n"
+            "        .st.items*.push(2);\n"
+            "        if i == 1 {\n"
+            "            .out*.push(3);\n"
+            "        }\n"
+            "        .out*.push(4);\n"
+            "        if i == 2 {\n"
+            "            .acc' = .acc + 1;\n"
+            "        }\n"
+            "        .acc' = .acc + 2;\n"
+            "    };\n"
+            "    r2 = loop i {\n"
+            "        initial .acc = 0;\n"
+            "        while i < n;\n"
+            "        if i > 0 {\n"
+            "            .acc' = .acc + i;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "        .acc'\n"
+            "    };\n"
+            "    r3 = loop i {\n"
+            "        initial .acc = 0;\n"
+            "        while i < n;\n"
+            "        if i > 0 {\n"
+            "            .acc' = .acc + i;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "        .acc\n"
+            "    };\n"
+            "    r1.acc + r2 + r3\n"
+            "}\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 5)
+        self.assertEqual(st.continuation_guards, 3)
+        self.assertEqual(st.continuation_warnings, 0)
+
+    def test_53_without_and_with_facet_call_never_dot_field_or_facet_names(self) -> None:
+        src = (
+            "f(r: R, s: R) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    a = r without acc;\n"
+            "    b = r without acc(acc);\n"
+            "    c = r without { acc, other };\n"
+            "    d = r with acc(acc);\n"
+            "    if r without { acc } == s {\n"
+            "        acc' = acc + 1;\n"
+            "    };\n"
+            "    _ = (a, b, c, d);\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(r: R, s: R) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    a = r without acc;\n"
+            "    b = r without acc(.acc);\n"
+            "    c = r without { acc, other };\n"
+            "    d = r with acc(.acc);\n"
+            "    if r without { acc } == s {\n"
+            "        .acc' = .acc + 1;\n"
+            "    }\n"
+            "    _ = (a, b, c, d);\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.dot_reads, 3)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_54_for_record_pattern_label_does_not_shadow_loop_field(self) -> None:
+        src = (
+            "f(xs: [{ acc: int }]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    ys = for { acc: v } in xs { acc + v };\n"
+            "    zs = for { acc: } in xs { acc + 1 };\n"
+            "    acc' = ys.len + zs.len;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(xs: [{ acc: int }]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    ys = for { acc: v } in xs { .acc + v };\n"
+            "    zs = for { acc: } in xs { acc + 1 };\n"
+            "    .acc' = ys.len + zs.len;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_reads, 1)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_55_match_is_type_union_lowercase_type_does_not_shadow_loop_field(self) -> None:
+        src = (
+            "f(x: int | f64 | #none) -> f64 = loop i {\n"
+            "    initial .f64 = 1.0;\n"
+            "    while i < 2;\n"
+            "    v = match x {\n"
+            "        (n is int | f64) -> f64 + 1.0,\n"
+            "        _ -> f64,\n"
+            "    };\n"
+            "    f64' = v;\n"
+            "}.f64;\n"
+        )
+        exp = (
+            "f(x: int | f64 | #none) -> f64 = loop i {\n"
+            "    initial .f64 = 1.0;\n"
+            "    while i < 2;\n"
+            "    v = match x {\n"
+            "        (n is int | f64) -> .f64 + 1.0,\n"
+            "        _ -> .f64,\n"
+            "    };\n"
+            "    .f64' = v;\n"
+            "}.f64;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_reads, 2)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_56_as_into_unparenthesized_out_pattern(self) -> None:
+        src = (
+            "f(m: Map(int, int)) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .v = 10;\n"
+            "    while i < 2;\n"
+            "    m1 = m as (k -> v) into acc -> v + acc;\n"
+            "    _ = m1;\n"
+            "    acc' = acc + v;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(m: Map(int, int)) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .v = 10;\n"
+            "    while i < 2;\n"
+            "    m1 = m as (k -> v) into .acc -> v + .acc;\n"
+            "    _ = m1;\n"
+            "    .acc' = .acc + .v;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_reads, 4)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_57_test_trailer_with_ports_containing_braces(self) -> None:
+        src = (
+            "f() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    g(x: int) -> int { x } test with main::cfg = { acc: } { acc -> acc }\n"
+            "    acc' = g(acc) + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f() -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    g(x: int) -> int { x } test with main::cfg = { acc: .acc } { .acc -> .acc }\n"
+            "    .acc' = g(.acc) + 1;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_unpunned, 1)
+        self.assertEqual(st.dot_reads, 3)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_58_cli_dry_run_flag_alias_and_idempotency(self) -> None:
+        script = str(Path(__file__).resolve().parents[1] / "codemod_v091_grammar.py")
+        with tempfile.TemporaryDirectory(prefix="47a_cli_test_") as td:
+            f1 = Path(td) / "a.zed"
+            f1.write_text("f(c: bool) -> () {\n    if c { g(); };\n    ()\n}\n", encoding="utf-8")
+            p_dry1 = subprocess.run(
+                [sys.executable, script, "--dry-run", "--stats", td],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_dry1.returncode, 1)
+            self.assertIn("CODEMOD_V091_CHECK: files=1 changed=1", p_dry1.stdout)
+            self.assertIn("continuation_guards=1", p_dry1.stdout)
+            self.assertIn("if c { g(); };", f1.read_text(encoding="utf-8"))
+
+            p_wr = subprocess.run(
+                [sys.executable, script, "--write", "--stats", td],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_wr.returncode, 0)
+            self.assertEqual(
+                f1.read_text(encoding="utf-8"),
+                "f(c: bool) -> () {\n    if c { g(); }\n    _ = ();\n    ()\n}\n",
+            )
+
+            p_dry2 = subprocess.run(
+                [sys.executable, script, "--dry-run", "--diff", "--stats", td],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_dry2.returncode, 0)
+            self.assertIn("changed=0", p_dry2.stdout)
+
+    def test_59_nested_block_with_if_followed_by_cont_guard_and_already_dotted_tail(self) -> None:
+        src = (
+            "f(c: bool) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    x = {\n"
+            "        if c {\n"
+            "            acc' = acc + 1;\n"
+            "        };\n"
+            "        .acc'\n"
+            "    };\n"
+            "    _ = x;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(c: bool) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    x = {\n"
+            "        if c {\n"
+            "            .acc' = .acc + 1;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "        .acc'\n"
+            "    };\n"
+            "    _ = x;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.continuation_guards, 1)
+
+    def test_60_preserve_legitimate_continuations_without_semicolon(self) -> None:
+        src = (
+            "f(c: bool, xs: [int], ys: [int]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    if c { f1 } else { f2 }(acc);\n"
+            "    if c { xs } else { ys }[acc];\n"
+            "    if c { 1 } else { 2 } - acc;\n"
+            "    if c { r1 } else { r2 }.foo;\n"
+            "    acc' = acc + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(c: bool, xs: [int], ys: [int]) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 2;\n"
+            "    if c { f1 } else { f2 }(.acc);\n"
+            "    if c { xs } else { ys }[.acc];\n"
+            "    if c { 1 } else { 2 } - .acc;\n"
+            "    if c { r1 } else { r2 }.foo;\n"
+            "    .acc' = .acc + 1;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 0)
+        self.assertEqual(st.continuation_guards, 0)
+        self.assertEqual(st.dot_reads, 4)
+        self.assertEqual(st.dot_writes, 1)
 
 
 if __name__ == "__main__":
