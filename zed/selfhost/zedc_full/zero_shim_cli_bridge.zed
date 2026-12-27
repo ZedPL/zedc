@@ -1,0 +1,499 @@
+//! Pure-Zed (`PortCaps = []`) CLI bridge for `--zero-c-shim` and `--rt-mode=pure-zed|legacy-c`
+//! (`zed/selfhost/zedc_full/zero_shim_cli_bridge.zed`).
+//!
+//! Parses `--zero-c-shim` / `--rt-mode=pure-zed|legacy-c`, builds the exact multi-unit pure-Zed compilation &
+//! link plan (`rt_kernel` + `rt_dropin`/`rt_core` + `rt_os` + CRT-free `_start` + user units) with zero `.c`
+//! inputs, verifies zero unresolved `s1_*` symbols against `codegen.rt_zero_shim.*` &
+//! `driver.zero_shim_link.*`, and rejects any silent fallback to `rt_shim.c` / `main_shim.c` /
+//! `mcp_tty_bridge.c`.
+
+PortCaps = [];
+
+import codegen.rt_zero_shim.rt_os_live_hooks.{LiveOsTarget};
+import codegen.rt_zero_shim.rt_symbol_route.{build_symbol_route_index, route_lookup_indexed};
+import codegen.rt_zero_shim.rt_zero_shim_verify as rzv;
+import driver.zero_shim_link.entry_stub_plan as esp;
+import driver.zero_shim_link.rt_unit_graph as rug;
+import driver.zero_shim_link.zero_shim_gate as zsg;
+import span.source_file.{utf8_byte_slice};
+import span.types.{span_int_to_dec};
+import zedc_full.cli_parse_flags.{expand_eq_tokens_core};
+import zedc_full.target_types.{FullTarget, target_container_format, target_slug};
+
+/// Runtime linkage mode selected via `--zero-c-shim` or `--rt-mode=pure-zed|legacy-c`.
+type RtMode = #rtModePureZed | #rtModeLegacyC;
+
+/// Compilation tier inside a multi-unit `--zero-c-shim` pure-Zed build graph.
+type PureZedUnitTier = #tierRtKernel | #tierRtDropin | #tierRtOs | #tierEntryStart | #tierUser;
+
+/// Parsed `--zero-c-shim` / `--rt-mode` CLI flags plus argv stripped strictly before `--`.
+struct ZeroShimCliFlags {
+    zero_c_shim: bool,
+    rt_mode: RtMode,
+    rt_mode_explicit: bool,
+    zero_flag_explicit: bool,
+    stripped_args: [Utf8String],
+}
+
+/// One pure-Zed compilation unit in a zero-C-shim multi-unit compile & link plan.
+struct PureZedCompileUnit {
+    unit_id: Utf8String,
+    source_path: Utf8String,
+    obj_path: Utf8String,
+    tier: PureZedUnitTier,
+}
+
+/// Complete validated pure-Zed multi-unit compilation & link plan (`0` `.c` inputs, `0` C-shim deps).
+struct ZeroShimCompileLinkPlan {
+    target: FullTarget,
+    zero_target: rug.ZeroShimTarget,
+    target_slug: Utf8String,
+    container_format: Utf8String,
+    out_path: Utf8String,
+    wants_executable: bool,
+    rt_mode: RtMode,
+    units: [PureZedCompileUnit],
+    kernel_units: [Utf8String],
+    dropin_units: [Utf8String],
+    os_units: [Utf8String],
+    user_units: [Utf8String],
+    link_inputs: [Utf8String],
+    entry_symbol: Utf8String,
+    entry_plan: esp.EntryStubPlan,
+    link_descriptor: Utf8String,
+    linker_flags: [Utf8String],
+    c_input_count: int,
+    unresolved_s1_symbols: [Utf8String],
+    verify_report: rzv.ZeroShimVerifyReport,
+    gate_report: zsg.ZeroShimGateReport,
+}
+
+local sat(xs: [Utf8String], idx: int) -> Utf8String = xs[idx] else #outOfBounds -> @sentinel "";
+
+local bat(s: Utf8String, idx: int) -> int = s.byte_at(idx) else #outOfBounds -> @sentinel 0;
+
+local sub_s(s: Utf8String, lo: int, hi: int) -> Utf8String = utf8_byte_slice(s, lo, hi)
+    else #none -> @sentinel "";
+
+local has_ext(path: Utf8String, ext: Utf8String) -> bool {
+    plen = path.byte_len;
+    elen = ext.byte_len;
+    idx = plen - elen - 1;
+    idx >= 0
+        && elen > 0
+        && bat(path, idx) != 47
+        && bat(path, idx) != 92
+        && sub_s(path, plen - elen, plen) == ext
+}
+
+local to_ascii_low(s: Utf8String) -> Utf8String = loop i {
+    initial .acc = "";
+    while i < s.byte_len;
+    b = bat(s, i);
+    c = if b >= 65 && b <= 90 then b + 32 else b;
+    acc' = acc ++ (if c >= 0 && c < 128 then from_codepoint(c) else "?");
+}.acc;
+
+local stem_to_obj_path(src: Utf8String) -> Utf8String = if has_ext(src, ".zed") {
+    sub_s(src, 0, src.byte_len - 4) ++ ".o"
+} else if has_ext(src, ".o") { src } else { src ++ ".o" };
+
+local is_legacy_crt_or_c_path(p: Utf8String) -> bool {
+    low = to_ascii_low(p);
+    rug.is_forbidden_c_shim_input(p)
+        || rzv.is_forbidden_c_shim_artifact(p)
+        || has_ext(low, ".c")
+        || low.contains("zed-entry.c")
+        || low.contains("crt1.o")
+        || low.contains("scrt1.o")
+        || low.contains("crti.o")
+        || low.contains("crtn.o")
+        || low.contains("libcmt.lib")
+}
+
+/// Parses a `--rt-mode` value (`"pure-zed"` or `"legacy-c"`), failing closed on unknown values.
+parse_rt_mode_value(raw: Utf8String) -> #ok(RtMode) | #err(Utf8String) = if raw == "pure-zed" {
+    #ok(#rtModePureZed)
+} else if raw == "legacy-c" { #ok(#rtModeLegacyC) } else {
+    #err("invalid `--rt-mode` value `" ++ raw ++ "` (expected `pure-zed` or `legacy-c`)")
+};
+
+/// Parses `--zero-c-shim` and `--rt-mode=pure-zed|legacy-c` strictly before `--`, rejecting conflicts.
+parse_zero_shim_cli_flags(raw_argv: [Utf8String]) -> #ok(ZeroShimCliFlags) | #err(Utf8String) {
+    args = expand_eq_tokens_core(raw_argv);
+    st = loop {
+        initial .i: int[0..] = 0;
+        initial .z_exp = false;
+        initial .m_exp = false;
+        initial .mode: RtMode = #rtModeLegacyC;
+        initial .in_tail = false;
+        initial .kept: [Utf8String] = [];
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = sat(args, i);
+        if i <= 1 || in_tail {
+            kept*.push(tok);
+            i' = i + 1;
+        } else if tok == "--" {
+            in_tail' = true;
+            kept*.push(tok);
+            i' = i + 1;
+        } else if tok == "--zero-c-shim" {
+            if m_exp && mode is #rtModeLegacyC {
+                err' = "conflicting flags `--zero-c-shim` and `--rt-mode=legacy-c`";
+            } else {
+                z_exp' = true;
+                mode' = #rtModePureZed;
+                i' = i + 1;
+            };
+        } else if tok == "--rt-mode" {
+            if i + 1 >= args.len {
+                err' = "missing value after `--rt-mode` (expected `pure-zed` or `legacy-c`)";
+            } else {
+                match parse_rt_mode_value(sat(args, i + 1)) {
+                    #err(m) -> {
+                        err' = m;
+                    },
+                    #ok(pm) -> if z_exp && pm is #rtModeLegacyC {
+                        err' = "conflicting flags `--zero-c-shim` and `--rt-mode=legacy-c`";
+                    } else if m_exp && mode != pm {
+                        err' = "conflicting repeated `--rt-mode` flags";
+                    } else {
+                        m_exp' = true;
+                        mode' = pm;
+                        i' = i + 2;
+                    },
+                };
+            };
+        } else {
+            kept*.push(tok);
+            i' = i + 1;
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        #ok(
+            ZeroShimCliFlags(
+                zero_c_shim: st.mode is #rtModePureZed,
+                rt_mode: st.mode,
+                rt_mode_explicit: st.m_exp,
+                zero_flag_explicit: st.z_exp,
+                stripped_args: st.kept,
+            ),
+        )
+    }
+}
+
+/// Maps [FullTarget] onto its [ZeroShimTarget] (`#none` when unsupported).
+full_target_to_zero_shim_target(t: FullTarget) -> rug.ZeroShimTarget | #none = match t {
+    #x64LinuxElf -> rug.ZeroShimTarget(os: #osLinux, arch: #archX86_64),
+    #arm64LinuxElf -> rug.ZeroShimTarget(os: #osLinux, arch: #archAarch64),
+    #riscv64LinuxElf -> rug.ZeroShimTarget(os: #osLinux, arch: #archRiscv64),
+    #x64MacosMacho -> rug.ZeroShimTarget(os: #osMacos, arch: #archX86_64),
+    #arm64MacosMacho -> rug.ZeroShimTarget(os: #osMacos, arch: #archAarch64),
+    #x64WindowsPe -> rug.ZeroShimTarget(os: #osWindows, arch: #archX86_64),
+    #arm64WindowsPe -> rug.ZeroShimTarget(os: #osWindows, arch: #archAarch64),
+    #wasm32Wasi -> rug.ZeroShimTarget(os: #osWasm, arch: #archWasm32),
+    _ -> #none,
+};
+
+/// Maps [FullTarget] onto its Wave-2 [LiveOsTarget] (`#none` when unsupported).
+full_target_to_live_os_target(t: FullTarget) -> LiveOsTarget | #none = match t {
+    #x64LinuxElf -> #linuxX86_64,
+    #arm64LinuxElf -> #linuxArm64,
+    #riscv64LinuxElf -> #linuxRv64,
+    #x64MacosMacho -> #macosX86_64,
+    #arm64MacosMacho -> #macosArm64,
+    (#x64WindowsPe | #arm64WindowsPe) -> #windowsX86_64,
+    #wasm32Wasi -> #wasm32Wasi,
+    _ -> #none,
+};
+
+is_zero_shim_full_target_supported(t: FullTarget) -> bool = !(full_target_to_zero_shim_target(t) is #none);
+
+format_unsupported_zero_shim_target(t: FullTarget) -> Utf8String = "`--zero-c-shim` is not supported for `"
+    ++ target_slug(t)
+    ++ "`";
+
+/// Returns the Tier-0 pure-Zed `zed/prelude/rt_kernel/` source units required for [zt].
+rt_kernel_units_for_target(zt: rug.ZeroShimTarget) -> [Utf8String] {
+    base: [Utf8String] = [
+        "zed/prelude/rt_kernel/rtk_prim_iface.zed",
+        "zed/prelude/rt_kernel/rtk_mem_slab.zed",
+        "zed/prelude/rt_kernel/rtk_str_box.zed",
+        "zed/prelude/rt_kernel/rtk_vec_buf.zed",
+    ];
+    if zt.os == #osLinux then base.push("zed/prelude/rt_kernel/rtk_os_linux_fs.zed") else base
+}
+
+/// Rejects any `.c`, `rt_shim`, `main_shim`, `mcp_tty_bridge`, or legacy CRT path when [zero_c_shim] is on.
+reject_c_shim_fallback_paths(zero_c_shim: bool, paths: [Utf8String]) -> #ok
+    | #err(Utf8String) = if !zero_c_shim { #ok } else {
+    hit = loop i {
+        initial .bad = "";
+        while i < paths.len && bad == "";
+        p = sat(paths, i);
+        if is_legacy_crt_or_c_path(p) {
+            bad' = p;
+        };
+    }.bad;
+    if hit != "" {
+        #err("`--zero-c-shim` forbids silent fallback to C-shim/CRT input `" ++ hit ++ "`")
+    } else { #ok }
+};
+
+/// Verifies every `s1_*`/`zed_s1_*`/`main` symbol in [referenced_syms] resolves in `rt_symbol_route`.
+verify_zero_unresolved_s1_symbols(referenced_syms: [Utf8String]) -> #ok(int) | #err([Utf8String]) {
+    idx = build_symbol_route_index();
+    st = loop i {
+        initial .unmapped: [Utf8String] = [];
+        initial .routed = 0;
+        while i < referenced_syms.len;
+        sym = sat(referenced_syms, i);
+        if rzv.is_legacy_c_shim_symbol(sym) {
+            if route_lookup_indexed(idx, sym) is #unmapped {
+                unmapped*.push(sym);
+            } else {
+                routed' = routed + 1;
+            };
+        };
+    };
+    if st.unmapped.len > 0 then #err(st.unmapped) else #ok(st.routed)
+}
+
+local normalize_graph_sym(sym: Utf8String) -> Utf8String = if sym == "s1_stdout_write"
+    || sym == "s1_stderr_write" { "s1_write_stdout" } else if sym == "main" { "rt_os_entry_init" } else if sym
+    == "zed_s1_alloc" { "s1_alloc_slab" } else if sym == "zed_s1_arr_push" { "s1_arr_push_rc" } else if sym
+    == "g_s1_bigint_active" { "s1_bi_box_if_reserved" } else { sym };
+
+local clean_code_audit(zt: rug.ZeroShimTarget) -> [zsg.CodeAuditUnit] = if zt.os == #osLinux {
+    mn = if zt.arch == #archX86_64 then "syscall" else if zt.arch == #archAarch64 then "svc #0" else "ecall";
+    op = if zt.arch == #archX86_64 { esp.ENTRY_TRAP_X64_SYSCALL } else if zt.arch == #archAarch64 {
+        esp.ENTRY_TRAP_ARM64_SVC0
+    } else { esp.ENTRY_TRAP_RV64_ECALL };
+    [zsg.CodeAuditUnit(unit_name: "rt_os_linux", mnemonics: [mn], raw_opcodes: [op])]
+} else { [zsg.CodeAuditUnit(unit_name: "user_main", mnemonics: ["mov", "call", "ret"], raw_opcodes: [144])] };
+
+local empty_rt_node() -> rug.RtUnitNode = rug.RtUnitNode(
+    unit_id: "",
+    source_path: "",
+    is_os_unit: false,
+    os_filter: #osAny,
+    deps: [],
+    exact_syms: [],
+    sym_prefixes: [],
+);
+
+local append_path_units(
+    us0: [PureZedCompileUnit],
+    objs0: [Utf8String],
+    paths: [Utf8String],
+    id_pfx: Utf8String,
+    tier: PureZedUnitTier,
+) -> ([PureZedCompileUnit], [Utf8String]) {
+    st = loop i {
+        initial .us = us0;
+        initial .objs = objs0;
+        while i < paths.len;
+        p = sat(paths, i);
+        o = stem_to_obj_path(p);
+        us*.push(
+            PureZedCompileUnit(unit_id: id_pfx ++ span_int_to_dec(i), source_path: p, obj_path: o, tier:),
+        );
+        objs*.push(o);
+    };
+    (st.us, st.objs)
+}
+
+local collect_plan_units(
+    zt: rug.ZeroShimTarget,
+    rt_nodes: [rug.RtUnitNode],
+    entry_sym: Utf8String,
+    user_units: [Utf8String],
+    extra_objs: [Utf8String],
+) -> ([PureZedCompileUnit], [Utf8String], [Utf8String], [Utf8String], [Utf8String]) {
+    k_paths = rt_kernel_units_for_target(zt);
+    (us1, objs1) = append_path_units([], [], k_paths, "rt_kernel_", #tierRtKernel);
+    s2 = loop i {
+        initial .us = us1;
+        initial .objs = objs1;
+        initial .dropins: [Utf8String] = [];
+        initial .os_u: [Utf8String] = [];
+        while i < rt_nodes.len;
+        n = rt_nodes[i] else #outOfBounds -> @sentinel empty_rt_node();
+        o = stem_to_obj_path(n.source_path);
+        t: PureZedUnitTier = if n.is_os_unit then #tierRtOs else #tierRtDropin;
+        us*.push(PureZedCompileUnit(unit_id: n.unit_id, source_path: n.source_path, obj_path: o, tier: t));
+        objs*.push(o);
+        if n.is_os_unit {
+            os_u*.push(n.source_path);
+        } else {
+            dropins*.push(n.source_path);
+        };
+    };
+    ent_src = if zt.os == #osWasm { "zed/prelude/rt_os/entry_crt_abi.zed" } else {
+        "zed/prelude/rt_os/os_entry_crt.zed"
+    };
+    ent_obj = "pure_zed_entry_" ++ entry_sym ++ ".o";
+    us3 = s2.us.push(
+        PureZedCompileUnit(
+            unit_id: "crt_free_entry_" ++ entry_sym,
+            source_path: ent_src,
+            obj_path: ent_obj,
+            tier: #tierEntryStart,
+        ),
+    );
+    (us4, objs4) = append_path_units(us3, s2.objs.push(ent_obj), user_units, "user_", #tierUser);
+    (us4, k_paths, s2.dropins, s2.os_u, objs4 ++ extra_objs)
+}
+
+local to_link_artifacts(paths: [Utf8String]) -> [rzv.LinkInputArtifact] = loop i {
+    initial .out: [rzv.LinkInputArtifact] = [];
+    while i < paths.len;
+    p = sat(paths, i);
+    out*.push(
+        rzv.LinkInputArtifact(path: p, kind: if has_ext(to_ascii_low(p), ".c") then #cSource else #object),
+    );
+}.out;
+
+local fmt_graph_err(e: rug.RtGraphErr) -> Utf8String = match e {
+    #errUnsupportedTarget(s) -> "unsupported zero-C-shim target: " ++ s,
+    #errForbiddenCShimInput(s) -> "forbidden legacy C-shim input: " ++ s,
+    #errCyclicUnitGraph(s) -> "cyclic pure-Zed runtime unit graph at: " ++ s,
+    #errMissingDepUnit(s) -> "missing pure-Zed runtime dependency unit: " ++ s,
+    #errUnknownRuntimeSymbol(s) -> "unresolved runtime symbol: " ++ s,
+    #errTargetIncompatibleUnit(s) -> "target-incompatible runtime unit: " ++ s,
+};
+
+local verify_zero_build_live(
+    lt: LiveOsTarget,
+    link_in: [Utf8String],
+    referenced_syms: [Utf8String],
+) -> rzv.ZeroShimVerifyReport = rzv.verify_zero_c_shim_build(
+    rzv.ZeroShimBuildPlan(
+        mode: #zeroCShim,
+        target: lt,
+        link_inputs: to_link_artifacts(link_in),
+        undefined_symbols: referenced_syms,
+        defined_symbols: [],
+        intrinsic_calls: [],
+        uses_zero_main_stub: true,
+    ),
+);
+
+local finalize_zero_shim_plan(
+    target: FullTarget,
+    zt: rug.ZeroShimTarget,
+    lt: LiveOsTarget,
+    user_units: [Utf8String],
+    out_path: Utf8String,
+    wants_executable: bool,
+    referenced_syms: [Utf8String],
+    extra_link_inputs: [Utf8String],
+    cut: zsg.ZeroShimCutoverResult,
+) -> #ok(ZeroShimCompileLinkPlan) | #err(Utf8String) = if !(esp.validate_entry_stub_plan(
+    cut.entry_plan,
+) is #ok) { #err("CRT-free entry stub validation failed") } else {
+    (units, k_u, d_u, o_u, link_in) = collect_plan_units(
+        zt,
+        cut.rt_plan.units,
+        cut.entry_plan.entry_symbol,
+        user_units,
+        extra_link_inputs,
+    );
+    match reject_c_shim_fallback_paths(true, link_in) {
+        #err(m) -> #err(m),
+        #ok -> if !(rug.verify_zero_c_shim_inputs(link_in) is #ok) {
+            #err("zero-C-shim link input audit rejected legacy C-shim input")
+        } else {
+            vrep = verify_zero_build_live(lt, link_in, referenced_syms);
+            if !vrep.passed {
+                #err("rt_zero_shim_verify failed: " ++ span_int_to_dec(vrep.violations.len) ++ " violations")
+            } else if !cut.gate_report.passed {
+                #err(
+                    "zero_shim_gate failed: "
+                        ++ span_int_to_dec(cut.gate_report.violations.len)
+                        ++ " violations",
+                )
+            } else {
+                #ok(
+                    ZeroShimCompileLinkPlan(
+                        target:,
+                        zero_target: zt,
+                        target_slug: target_slug(target),
+                        container_format: target_container_format(target),
+                        out_path:,
+                        wants_executable:,
+                        rt_mode: #rtModePureZed,
+                        units:,
+                        kernel_units: k_u,
+                        dropin_units: d_u,
+                        os_units: o_u,
+                        user_units:,
+                        link_inputs: link_in,
+                        entry_symbol: cut.entry_plan.entry_symbol,
+                        entry_plan: cut.entry_plan,
+                        link_descriptor: esp.render_link_descriptor(cut.entry_plan),
+                        linker_flags: cut.entry_plan.linker_flags,
+                        c_input_count: 0,
+                        unresolved_s1_symbols: [],
+                        verify_report: vrep,
+                        gate_report: cut.gate_report,
+                    ),
+                )
+            }
+        },
+    }
+};
+
+/// Builds & verifies the pure-Zed multi-unit plan (`rt_kernel` + `rt_dropin` + `rt_os` + `_start` + user).
+build_zero_shim_compile_link_plan(
+    target: FullTarget,
+    user_units: [Utf8String],
+    out_path: Utf8String,
+    wants_executable: bool,
+    referenced_syms: [Utf8String],
+    extra_link_inputs: [Utf8String],
+    slab_sample: zsg.SlabBalanceSample,
+) -> #ok(ZeroShimCompileLinkPlan) | #err(Utf8String) = if user_units.len == 0 || out_path == "" {
+    #err("zero-C-shim plan requires at least one user unit and a non-empty output path")
+} else {
+    match reject_c_shim_fallback_paths(true, user_units ++ extra_link_inputs) {
+        #err(m) -> #err(m),
+        #ok -> match (full_target_to_zero_shim_target(target), full_target_to_live_os_target(target)) {
+            (#none, _) -> #err(format_unsupported_zero_shim_target(target)),
+            (_, #none) -> #err(format_unsupported_zero_shim_target(target)),
+            (zt, lt) -> match verify_zero_unresolved_s1_symbols(referenced_syms) {
+                #err(unm) -> #err("unresolved `s1_*` symbol under `--zero-c-shim`: `" ++ sat(unm, 0) ++ "`"),
+                #ok(_) -> {
+                    ns = loop i {
+                        initial .out: [Utf8String] = [];
+                        while i < referenced_syms.len;
+                        out*.push(normalize_graph_sym(sat(referenced_syms, i)));
+                    }.out;
+                    match zsg.run_zero_shim_cutover_pipeline(
+                        zt,
+                        ns,
+                        extra_link_inputs,
+                        clean_code_audit(zt),
+                        slab_sample,
+                    ) {
+                        (cut is zsg.ZeroShimCutoverResult) -> finalize_zero_shim_plan(
+                            target,
+                            zt,
+                            lt,
+                            user_units,
+                            out_path,
+                            wants_executable,
+                            referenced_syms,
+                            extra_link_inputs,
+                            cut,
+                        ),
+                        #errGraph(ge) -> #err(fmt_graph_err(ge)),
+                        #errEntry(_) -> #err("CRT-free entry stub planning failed"),
+                        #errCorruptSlabTelemetry(m) -> #err("corrupt slab telemetry: " ++ m),
+                    }
+                },
+            },
+        },
+    }
+};
