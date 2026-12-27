@@ -7548,6 +7548,111 @@ int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
     return 1;
 }
 
+
+static int s1_arr_f32_eq_raw(const S1Arr *a, const S1Arr *b) {
+    if (a->len != b->len) return 0;
+    if (a->len == 0) return 1;
+    if (s1_arr_is_packed_f32(a) != s1_arr_is_packed_f32(b)) return 0;
+    const float *fa = s1_arr_f32_cbuf(a), *fb = s1_arr_f32_cbuf(b);
+    for (int64_t i = 0; i < a->len; ++i) {
+        if (!(fa[i] == fb[i])) return 0;
+    }
+    return 1;
+}
+
+static int s1_f32_bits_cmp(float fa, float fb) {
+    int na = (fa != fa), nb = (fb != fb);
+    if (na || nb) return na - nb;
+    if (fa < fb) return -1;
+    if (fa > fb) return 1;
+    uint32_t ba = 0u, bb = 0u;
+    memcpy(&ba, &fa, sizeof(ba));
+    memcpy(&bb, &fb, sizeof(bb));
+    uint32_t sa = ba >> 31, sb = bb >> 31;
+    if (sa != sb) return sa > sb ? -1 : 1;
+    return 0;
+}
+
+static int s1_arr_f32_cmp_raw(const S1Arr *a, const S1Arr *b) {
+    int pf_a = s1_arr_is_packed_f32(a), pf_b = s1_arr_is_packed_f32(b);
+    if (pf_a != pf_b) return pf_a ? 1 : -1;
+    int64_t m = a->len < b->len ? a->len : b->len;
+    const float *fa = s1_arr_f32_cbuf(a), *fb = s1_arr_f32_cbuf(b);
+    for (int64_t i = 0; i < m; ++i) {
+        int c = s1_f32_bits_cmp(fa[i], fb[i]);
+        if (c != 0) return c;
+    }
+    if (a->len != b->len) return a->len < b->len ? -1 : 1;
+    return 0;
+}
+
+static int s1_arr_unboxed_eq_desc_id(const S1Arr *a, const S1Arr *b, const int64_t *desc, int64_t child_id) {
+    if (a->len != b->len) return 0;
+    if (a->len == 0) return 1;
+    if (s1_arr_is_unboxed(a) != s1_arr_is_unboxed(b)) return 0;
+    int64_t ew = s1_arr_unboxed_elem_words(a);
+    if (ew != s1_arr_unboxed_elem_words(b)) return 0;
+    if (desc != NULL && child_id >= 2) {
+        int64_t nidx = child_id - 2;
+        if (nidx >= 0 && nidx < desc[0]) {
+            int64_t off = desc[1 + nidx];
+            if (desc[off] == 3) {
+                int64_t nf = desc[off + 1];
+                for (int64_t i = 0; i < a->len; ++i) {
+                    const int64_t *pa = a->u.f.data + i * ew;
+                    const int64_t *pb = b->u.f.data + i * ew;
+                    for (int64_t j = 0; j < ew; ++j) {
+                        int64_t fid = j < nf ? desc[off + 2 + j] : 0;
+                        if (fid == 1) {
+                            if (!s1_f64_bits_eq(pa[j], pb[j])) return 0;
+                        } else if (pa[j] != pb[j] && !s1_scalar_eq(pa[j], pb[j])) {
+                            return 0;
+                        }
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+    int64_t total_w = a->len * ew;
+    if (g_s1_bigint_active == 0) {
+        return memcmp(a->u.f.data, b->u.f.data, (size_t)total_w * sizeof(int64_t)) == 0 ? 1 : 0;
+    }
+    for (int64_t i = 0; i < total_w; ++i) {
+        if (a->u.f.data[i] != b->u.f.data[i] && !s1_scalar_eq(a->u.f.data[i], b->u.f.data[i])) return 0;
+    }
+    return 1;
+}
+
+static int s1_arr_unboxed_eq_mode(const S1Arr *a, const S1Arr *b, int64_t mode) {
+    if (a->len != b->len) return 0;
+    if (a->len == 0) return 1;
+    if (s1_arr_is_unboxed(a) != s1_arr_is_unboxed(b)) return 0;
+    int64_t ew = s1_arr_unboxed_elem_words(a);
+    if (ew != s1_arr_unboxed_elem_words(b)) return 0;
+    if ((mode & 15LL) == S1_EQ_MODE_BOX_FMASK) {
+        uint64_t fmask = (uint64_t)mode >> 4;
+        for (int64_t i = 0; i < a->len; ++i) {
+            const int64_t *pa = a->u.f.data + i * ew;
+            const int64_t *pb = b->u.f.data + i * ew;
+            for (int64_t j = 0; j < ew; ++j) {
+                if (j < 48 && (((fmask >> (uint32_t)j) & 1ULL) != 0ULL)) {
+                    if (!s1_f64_bits_eq(pa[j], pb[j])) return 0;
+                } else if (pa[j] != pb[j] && !s1_scalar_eq(pa[j], pb[j])) {
+                    return 0;
+                }
+            }
+        }
+        return 1;
+    }
+    if ((mode & 7LL) == S1_EQ_MODE_DESC_TAG) {
+        return s1_arr_unboxed_eq_desc_id(a, b, (const int64_t *)(uintptr_t)(mode & ~7LL), 2);
+    }
+    return s1_arr_unboxed_eq_desc_id(a, b, NULL, 0);
+}
+
+static int s1_arr_unboxed_cmp_desc_id(const S1Arr *a, const S1Arr *b, const int64_t *desc, int64_t child_id);
+
 int64_t s1_arr_eq_typed(int64_t a_ptr, int64_t b_ptr, int64_t mode) {
     if (mode == 0 || mode == 1 || mode == 3) return s1_arr_eq(a_ptr, b_ptr);
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
@@ -7559,6 +7664,8 @@ int64_t s1_arr_eq_typed(int64_t a_ptr, int64_t b_ptr, int64_t mode) {
         return s1_arr_eq(a_ptr, b_ptr);
     }
     if (a->len != b->len) return 0;
+    if (s1_arr_is_packed_f32(a) || s1_arr_is_packed_f32(b)) return s1_arr_f32_eq_raw(a, b);
+    if (s1_arr_is_unboxed(a) || s1_arr_is_unboxed(b)) return s1_arr_unboxed_eq_mode(a, b, mode);
     uint32_t erc_a = s1_arr_elem_rc(a), erc_b = s1_arr_elem_rc(b);
     if (mode == 2 && !erc_a && !erc_b) return s1_arr_eq_f64(a_ptr, b_ptr);
     for (int64_t i = 0; i < a->len; ++i) {
@@ -7624,6 +7731,41 @@ static inline int s1_scalar_cmp(int64_t a, int64_t b) {
         return 0;
     }
     return a < b ? -1 : 1;
+}
+
+static int s1_arr_unboxed_cmp_desc_id(const S1Arr *a, const S1Arr *b, const int64_t *desc, int64_t child_id) {
+    int ub_a = s1_arr_is_unboxed(a), ub_b = s1_arr_is_unboxed(b);
+    if (ub_a != ub_b) return ub_a ? 1 : -1;
+    int64_t ew_a = s1_arr_unboxed_elem_words(a), ew_b = s1_arr_unboxed_elem_words(b);
+    if (ew_a != ew_b) return ew_a < ew_b ? -1 : 1;
+    int64_t m = a->len < b->len ? a->len : b->len;
+    if (desc != NULL && child_id >= 2) {
+        int64_t nidx = child_id - 2;
+        if (nidx >= 0 && nidx < desc[0]) {
+            int64_t off = desc[1 + nidx];
+            if (desc[off] == 3) {
+                int64_t nf = desc[off + 1];
+                for (int64_t i = 0; i < m; ++i) {
+                    const int64_t *pa = a->u.f.data + i * ew_a;
+                    const int64_t *pb = b->u.f.data + i * ew_a;
+                    for (int64_t j = 0; j < ew_a; ++j) {
+                        int64_t fid = j < nf ? desc[off + 2 + j] : 0;
+                        int c = (fid == 1) ? s1_f64_bits_cmp(pa[j], pb[j]) : s1_scalar_cmp(pa[j], pb[j]);
+                        if (c != 0) return c;
+                    }
+                }
+                if (a->len != b->len) return a->len < b->len ? -1 : 1;
+                return 0;
+            }
+        }
+    }
+    int64_t total_w = m * ew_a;
+    for (int64_t i = 0; i < total_w; ++i) {
+        int c = s1_scalar_cmp(a->u.f.data[i], b->u.f.data[i]);
+        if (c != 0) return c;
+    }
+    if (a->len != b->len) return a->len < b->len ? -1 : 1;
+    return 0;
 }
 
 typedef struct S1MapWalk {
@@ -7829,6 +7971,16 @@ static int s1_val_cmp_rc(int64_t a, int64_t b, int a_rc, int b_rc) {
             if (ka == S1_KIND_ARR) {
                 const S1Arr *aa = (const S1Arr *)(uintptr_t)ca;
                 const S1Arr *ab = (const S1Arr *)(uintptr_t)cb;
+                if (s1_arr_is_packed_f32(aa) || s1_arr_is_packed_f32(ab)) {
+                    int c = s1_arr_f32_cmp_raw(aa, ab);
+                    if (c != 0) { res = c; goto done; }
+                    continue;
+                }
+                if (s1_arr_is_unboxed(aa) || s1_arr_is_unboxed(ab)) {
+                    int c = s1_arr_unboxed_cmp_desc_id(aa, ab, NULL, 0);
+                    if (c != 0) { res = c; goto done; }
+                    continue;
+                }
                 int64_t m = aa->len < ab->len ? aa->len : ab->len;
                 uint32_t erc_a = s1_arr_elem_rc(aa), erc_b = s1_arr_elem_rc(ab);
                 if ((!erc_a && !erc_b) || m == 0) {
@@ -14384,6 +14536,14 @@ static int64_t s1_val_eq_rc(int64_t a, int64_t b, int a_rc, int b_rc) {
                 const S1Arr *ab = (const S1Arr *)(uintptr_t)cb;
                 if (aa->len != ab->len) { res = 0; goto done; }
                 if (aa->len == 0) continue;
+                if (s1_arr_is_packed_f32(aa) || s1_arr_is_packed_f32(ab)) {
+                    if (!s1_arr_f32_eq_raw(aa, ab)) { res = 0; goto done; }
+                    continue;
+                }
+                if (s1_arr_is_unboxed(aa) || s1_arr_is_unboxed(ab)) {
+                    if (!s1_arr_unboxed_eq_desc_id(aa, ab, NULL, 0)) { res = 0; goto done; }
+                    continue;
+                }
                 uint32_t erc_a = s1_arr_elem_rc(aa), erc_b = s1_arr_elem_rc(ab);
                 if (!erc_a && !erc_b) {
                     if (g_s1_bigint_active == 0 && s1_arr_is_flat(aa) && s1_arr_is_flat(ab)) {
@@ -14963,6 +15123,14 @@ static int s1_val_eq_desc_id_rc(
                 const S1Arr *ab = cb != 0 ? (const S1Arr *)(uintptr_t)cb : g_empty_arr_ptr;
                 if (aa->len != ab->len) { res = 0; goto done; }
                 if (aa->len == 0) continue;
+                if (s1_arr_is_packed_f32(aa) || s1_arr_is_packed_f32(ab)) {
+                    if (!s1_arr_f32_eq_raw(aa, ab)) { res = 0; goto done; }
+                    continue;
+                }
+                if (s1_arr_is_unboxed(aa) || s1_arr_is_unboxed(ab)) {
+                    if (!s1_arr_unboxed_eq_desc_id(aa, ab, desc, desc[off + 1])) { res = 0; goto done; }
+                    continue;
+                }
                 S1DescEqFrame *f = s1_df_push(&stk, &sp, &cap, inl_stk);
                 f->kind = 1u;
                 f->flag = (uint8_t)(s1_arr_elem_rc(aa) | (s1_arr_elem_rc(ab) << 1));
@@ -15417,6 +15585,16 @@ static int s1_val_cmp_desc_id_rc(
                 }
                 const S1Arr *aa = ca != 0 ? (const S1Arr *)(uintptr_t)ca : g_empty_arr_ptr;
                 const S1Arr *ab = cb != 0 ? (const S1Arr *)(uintptr_t)cb : g_empty_arr_ptr;
+                if (s1_arr_is_packed_f32(aa) || s1_arr_is_packed_f32(ab)) {
+                    int c = s1_arr_f32_cmp_raw(aa, ab);
+                    if (c != 0) { res = c; goto done; }
+                    continue;
+                }
+                if (s1_arr_is_unboxed(aa) || s1_arr_is_unboxed(ab)) {
+                    int c = s1_arr_unboxed_cmp_desc_id(aa, ab, desc, desc[off + 1]);
+                    if (c != 0) { res = c; goto done; }
+                    continue;
+                }
                 int64_t m = aa->len < ab->len ? aa->len : ab->len;
                 if (m == 0) {
                     if (aa->len != ab->len) { res = aa->len < ab->len ? -1 : 1; goto done; }
