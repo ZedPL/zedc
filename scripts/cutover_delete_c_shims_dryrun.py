@@ -12,7 +12,7 @@ Performs four fail-closed steps without modifying or deleting any legacy C-shim 
    AND `scripts/verify_zero_c_shim_live_link.py` (Stage Z5 live `libzed_rt_pure.a` archive + CRT-free
    `ld`/`ld.lld` link & execution proof) on current HEAD.
 4. Emits a clear machine-readable readiness report (`ready_for_final_rm: bool`, remaining blockers list),
-   cleans up all `/tmp/54s_*` temporary files unconditionally, and exits `0` when all live proofs pass.
+   cleans up all `/tmp/54s_*` temporary files unconditionally, and exits `0` only when `ready_for_final_rm` is true (exits `2` while blockers remain).
 """
 
 from __future__ import annotations
@@ -513,7 +513,7 @@ def main() -> int:
         "readiness": readiness,
     }
     print(json.dumps(report, indent=2))
-    return 0
+    return 0 if readiness["ready_for_final_rm"] else 2
 
 
 if __name__ == "__main__":
