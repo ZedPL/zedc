@@ -1,0 +1,495 @@
+//! Pure-Zed 34-size-class segregated slab allocator (`zed/prelude/rt_core/rt_slab_alloc.zed`).
+//!
+//! Models `rt_shim.c`'s 34-class node slab (`S1_NODE_SLAB_CLASSES = 34`, classes `0..33` spanning `8..264`
+//! bytes) with L1 hot-slot cache, L2 intrusive freelist, explicit backing-arena page carving, empty-page
+//! coalescing/reclamation, `S1_RT_STRICT` `0xDD` payload poisoning, and zero-leak verification.
+
+PortCaps = [];
+
+/// Core geometry, capacity, sentinel, and `S1_RT_STRICT` poison constants for the 34-class slab.
+SLAB_CFG = {
+    #classCount -> 34,
+    #wordBytes -> 8,
+    #maxBytes -> 264,
+    #pageWords -> 512,
+    #classCap -> 1024,
+    #null -> -1,
+    #poison -> 0xDDDD_DDDD,
+    #statLen -> 11,
+};
+
+/// Canonical telemetry counter indices in `SlabArena.stats`.
+SLAB_STAT = {
+    #pagesTotal -> 0,
+    #pagesActive -> 1,
+    #pagesReclaimed -> 2,
+    #liveSlots -> 3,
+    #cachedSlots -> 4,
+    #totalAllocs -> 5,
+    #totalFrees -> 6,
+    #hotHits -> 7,
+    #freelistHits -> 8,
+    #carveHits -> 9,
+    #strictTraps -> 10,
+};
+
+/// Canonical slot lifecycle state codes stored in `SlabSlots.state`.
+SLAB_STATE = { #free -> 0, #live -> 1, #cached -> 2, #reclaimed -> 3 };
+
+/// Canonical status codes returned by slab operations.
+SLAB_STATUS = {
+    #ok -> 0,
+    #invalidSize -> 1,
+    #outOfMemory -> 2,
+    #invalidHandle -> 3,
+    #doubleReturn -> 4,
+    #badClass -> 5,
+    #poisonMismatch -> 6,
+    #outOfBounds -> 7,
+};
+
+/// Per-class L1 hot-slot and L2 freelist heads (`len == 34`).
+struct SlabLists { hot_slot: [int], free_head: [int], free_rem: [int] }
+
+/// Per-page metadata arrays for carved and reclaimed 4 KiB backing pages (`base(p) == p * 512`).
+struct SlabPages { cls: [int], live: [int], cached: [int] }
+
+/// Per-slot metadata arrays for every slot carved across all epochs.
+struct SlabSlots { state: [int], cls: [int], page: [int], next: [int], offset: [int] }
+
+/// Explicit backing-arena state for the 34-size-class segregated slab allocator.
+struct SlabArena {
+    strict: bool,
+    page_cap: int,
+    stats: [int],
+    lists: SlabLists,
+    pages: SlabPages,
+    slots: SlabSlots,
+    words: [int],
+}
+
+/// Unified result returned by slab alloc, free, word access, and page reclaim operations.
+struct SlabRes { arena: SlabArena, handle: int, value: int, status: int }
+
+local arr_get(xs: [int], idx: int, fb: int) -> int = if idx >= 0 && idx < xs.len then (xs[idx]
+    else #outOfBounds -> fb) else fb;
+
+local arr_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len then (xs.set(idx, val)
+    else #outOfBounds -> xs) else xs;
+
+local stat_add(xs: [int], idx: int, delta: int) -> [int] = arr_set(xs, idx, arr_get(xs, idx, 0) + delta);
+
+local mk_a(
+    a: SlabArena,
+    st: [int],
+    ls: SlabLists,
+    pg: SlabPages,
+    sl: SlabSlots,
+    w: [int],
+) -> SlabArena = SlabArena(
+    strict: a.strict,
+    page_cap: a.page_cap,
+    stats: st,
+    lists: ls,
+    pages: pg,
+    slots: sl,
+    words: w,
+);
+
+local mk_l(hs: [int], fh: [int], fr: [int]) -> SlabLists = SlabLists(
+    hot_slot: hs,
+    free_head: fh,
+    free_rem: fr,
+);
+
+local mk_p(c: [int], l: [int], ca: [int]) -> SlabPages = SlabPages(cls: c, live: l, cached: ca);
+
+local mk_s(st: [int], c: [int], p: [int], n: [int], o: [int]) -> SlabSlots = SlabSlots(
+    state: st,
+    cls: c,
+    page: p,
+    next: n,
+    offset: o,
+);
+
+local mk_r(a: SlabArena, h: int, v: int, st: int) -> SlabRes = SlabRes(
+    arena: a,
+    handle: h,
+    value: v,
+    status: st,
+);
+
+/// Reads telemetry counter [stat_idx] (from `SLAB_STAT`) from [arena].
+slab_stat(arena: SlabArena, stat_idx: int) -> int = arr_get(arena.stats, stat_idx, 0);
+
+/// Maps a requested payload size in [bytes] to its segregated size class (`0..33`), or `-1` if invalid.
+slab_class_for(bytes: int) -> int = if bytes < 0
+    || bytes > SLAB_CFG[#maxBytes] then SLAB_CFG[#null] else if bytes == 0 then 0 else shr(bytes + 7, 3);
+
+/// Returns the slot stride in 64-bit words for size class [cls] (`1..33`), or `0` for an invalid class.
+slab_class_words(cls: int) -> int = if cls == 0 then 1 else if cls > 0
+    && cls < SLAB_CFG[#classCount] then cls else 0;
+
+/// Returns the slot stride in bytes for size class [cls] (`8..264`), or `0` for an invalid class.
+slab_class_bytes(cls: int) -> int = slab_class_words(cls) * SLAB_CFG[#wordBytes];
+
+/// Returns the number of slots carved from one 4 KiB page for size class [cls].
+slab_slots_per_page(cls: int) -> int {
+    w = slab_class_words(cls);
+    if w > 0 then (SLAB_CFG[#pageWords] div w else #divByZero -> 0) else 0
+}
+
+/// Creates a fresh 34-size-class `SlabArena` with capacity for up to [max_pages] 4 KiB backing pages.
+slab_arena_new(max_pages: int, strict: bool) -> SlabArena {
+    n = SLAB_CFG[#classCount];
+    nil = SLAB_CFG[#null];
+    ls = mk_l(for _ in 0..<n { nil }, for _ in 0..<n { nil }, for _ in 0..<n { SLAB_CFG[#classCap] });
+    SlabArena(
+        strict:,
+        page_cap: if max_pages > 0 then max_pages else 1,
+        stats: for _ in 0..<SLAB_CFG[#statLen] { 0 },
+        lists: ls,
+        pages: mk_p([], [], []),
+        slots: mk_s([], [], [], [], []),
+        words: [],
+    )
+}
+
+local fill_words(words: [int], base: int, count: int, val: int) -> [int] = loop i {
+    initial .w = words;
+    while i < count;
+    w' = arr_set(w, base + i, val);
+}.w;
+
+local trap_res(a: SlabArena, st: int) -> SlabRes = mk_r(
+    mk_a(a, stat_add(a.stats, SLAB_STAT[#strictTraps], 1), a.lists, a.pages, a.slots, a.words),
+    -1,
+    0,
+    st,
+);
+
+/// Carves one 4 KiB page for size class [cls], reusing a reclaimed page before growing `words`.
+slab_carve_page(arena: SlabArena, cls: int) -> SlabRes {
+    w_per = slab_class_words(cls);
+    n_slots = slab_slots_per_page(cls);
+    nil = SLAB_CFG[#null];
+    if w_per <= 0 || n_slots <= 0 { mk_r(arena, nil, 0, SLAB_STATUS[#invalidSize]) } else {
+        reused = loop i {
+            initial .found = nil;
+            while i < arena.pages.cls.len && found == nil;
+            found' = if arr_get(arena.pages.cls, i, 0) == nil then i else found;
+        }.found;
+        p_tot = slab_stat(arena, SLAB_STAT[#pagesTotal]);
+        if reused == nil && p_tot >= arena.page_cap { mk_r(arena, nil, 0, SLAB_STATUS[#outOfMemory]) } else {
+            p_idx = if reused != nil then reused else p_tot;
+            pw = SLAB_CFG[#pageWords];
+            base = p_idx * pw;
+            w_init = if arena.strict then SLAB_CFG[#poison] else 0;
+            words1 = if reused != nil then fill_words(arena.words, base, pw, w_init) else loop k {
+                initial .w = arena.words;
+                while k < pw;
+                w' = w.push(w_init);
+            }.w;
+            pg = arena.pages;
+            pg1 = mk_p(
+                if reused != nil then arr_set(pg.cls, p_idx, cls) else pg.cls.push(cls),
+                if reused != nil then arr_set(pg.live, p_idx, 0) else pg.live.push(0),
+                if reused != nil then arr_set(pg.cached, p_idx, n_slots) else pg.cached.push(n_slots),
+            );
+            cr = loop i {
+                initial .st = arena.slots.state;
+                initial .sc = arena.slots.cls;
+                initial .sp = arena.slots.page;
+                initial .sn = arena.slots.next;
+                initial .so = arena.slots.offset;
+                initial .hd = arr_get(arena.lists.free_head, cls, nil);
+                while i < n_slots;
+                sid = st.len;
+                st' = st.push(SLAB_STATE[#cached]);
+                sc' = sc.push(cls);
+                sp' = sp.push(p_idx);
+                sn' = sn.push(hd);
+                so' = so.push(base + i * w_per);
+                hd' = sid;
+            };
+            sl1 = mk_s(cr.st, cr.sc, cr.sp, cr.sn, cr.so);
+            rem0 = arr_get(arena.lists.free_rem, cls, 0);
+            ls1 = mk_l(
+                arena.lists.hot_slot,
+                arr_set(arena.lists.free_head, cls, cr.hd),
+                arr_set(arena.lists.free_rem, cls, if rem0 > n_slots then rem0 - n_slots else 0),
+            );
+            st0 = stat_add(arena.stats, SLAB_STAT[#pagesTotal], if reused != nil then 0 else 1);
+            st1 = stat_add(stat_add(st0, SLAB_STAT[#pagesActive], 1), SLAB_STAT[#cachedSlots], n_slots);
+            a1 = mk_a(arena, stat_add(st1, SLAB_STAT[#carveHits], 1), ls1, pg1, sl1, words1);
+            mk_r(a1, p_idx, n_slots, SLAB_STATUS[#ok])
+        }
+    }
+}
+
+local activate_slot(arena: SlabArena, sid: int, cls: int, hot_inc: int, fl_inc: int) -> SlabRes {
+    off = arr_get(arena.slots.offset, sid, 0);
+    p_idx = arr_get(arena.slots.page, sid, 0);
+    if arena.strict && arr_get(arena.words, off, 0) != SLAB_CFG[#poison] {
+        trap_res(arena, SLAB_STATUS[#poisonMismatch])
+    } else {
+        sl = arena.slots;
+        sl1 = mk_s(arr_set(sl.state, sid, SLAB_STATE[#live]), sl.cls, sl.page, sl.next, sl.offset);
+        pg = arena.pages;
+        pg1 = mk_p(
+            pg.cls,
+            arr_set(pg.live, p_idx, arr_get(pg.live, p_idx, 0) + 1),
+            arr_set(pg.cached, p_idx, arr_get(pg.cached, p_idx, 1) - 1),
+        );
+        s1 = stat_add(stat_add(arena.stats, SLAB_STAT[#liveSlots], 1), SLAB_STAT[#cachedSlots], -1);
+        s2 = stat_add(stat_add(s1, SLAB_STAT[#totalAllocs], 1), SLAB_STAT[#hotHits], hot_inc);
+        w1 = fill_words(arena.words, off, slab_class_words(cls), 0);
+        a1 = mk_a(arena, stat_add(s2, SLAB_STAT[#freelistHits], fl_inc), arena.lists, pg1, sl1, w1);
+        mk_r(a1, sid, cls, SLAB_STATUS[#ok])
+    }
+}
+
+local pop_freelist(a: SlabArena, cls: int, fl_inc: int) -> SlabRes {
+    nil = SLAB_CFG[#null];
+    sid = arr_get(a.lists.free_head, cls, nil);
+    if sid == nil { mk_r(a, nil, 0, SLAB_STATUS[#outOfMemory]) } else {
+        rem0 = arr_get(a.lists.free_rem, cls, 0);
+        rem1 = if rem0 < SLAB_CFG[#classCap] then rem0 + 1 else rem0;
+        ls1 = mk_l(
+            a.lists.hot_slot,
+            arr_set(a.lists.free_head, cls, arr_get(a.slots.next, sid, nil)),
+            arr_set(a.lists.free_rem, cls, rem1),
+        );
+        sl = a.slots;
+        sl1 = mk_s(sl.state, sl.cls, sl.page, arr_set(sl.next, sid, nil), sl.offset);
+        activate_slot(mk_a(a, a.stats, ls1, a.pages, sl1, a.words), sid, cls, 0, fl_inc)
+    }
+}
+
+/// Allocates a slot for [bytes] bytes via L1 hot-slot -> L2 freelist -> backing-page carve.
+slab_alloc(arena: SlabArena, bytes: int) -> SlabRes {
+    nil = SLAB_CFG[#null];
+    cls = slab_class_for(bytes);
+    if cls == nil { mk_r(arena, nil, 0, SLAB_STATUS[#invalidSize]) } else {
+        hot = arr_get(arena.lists.hot_slot, cls, nil);
+        if hot != nil {
+            ls1 = mk_l(arr_set(arena.lists.hot_slot, cls, nil), arena.lists.free_head, arena.lists.free_rem);
+            activate_slot(
+                mk_a(arena, arena.stats, ls1, arena.pages, arena.slots, arena.words),
+                hot,
+                cls,
+                1,
+                0,
+            )
+        } else if arr_get(arena.lists.free_head, cls, nil) != nil { pop_freelist(arena, cls, 1) } else {
+            carved = slab_carve_page(arena, cls);
+            if carved.status != SLAB_STATUS[#ok] then carved else pop_freelist(carved.arena, cls, 0)
+        }
+    }
+}
+
+/// Returns slot [handle] to the slab (L1 hot slot -> L2 freelist), enforcing strict double-return checks.
+slab_free(arena: SlabArena, handle: int, expected_cls: int) -> SlabRes {
+    nil = SLAB_CFG[#null];
+    if handle < 0 || handle >= arena.slots.state.len {
+        trap_res(arena, SLAB_STATUS[#invalidHandle])
+    } else if arr_get(arena.slots.state, handle, SLAB_STATE[#free]) != SLAB_STATE[#live] {
+        trap_res(arena, SLAB_STATUS[#doubleReturn])
+    } else {
+        cls = arr_get(arena.slots.cls, handle, nil);
+        if expected_cls >= 0 && cls != expected_cls { trap_res(arena, SLAB_STATUS[#badClass]) } else {
+            p_idx = arr_get(arena.slots.page, handle, 0);
+            off = arr_get(arena.slots.offset, handle, 0);
+            words1 = if arena.strict then fill_words(
+                arena.words,
+                off,
+                slab_class_words(cls),
+                SLAB_CFG[#poison],
+            ) else arena.words;
+            ls = arena.lists;
+            rem = arr_get(ls.free_rem, cls, 0);
+            u_h = arr_get(ls.hot_slot, cls, nil) == nil;
+            u_l = !u_h && rem > 0;
+            cached = u_h || u_l;
+            ls1 = mk_l(
+                if u_h then arr_set(ls.hot_slot, cls, handle) else ls.hot_slot,
+                if u_l then arr_set(ls.free_head, cls, handle) else ls.free_head,
+                if u_l then arr_set(ls.free_rem, cls, rem - 1) else ls.free_rem,
+            );
+            sl = arena.slots;
+            nxt_v = if u_l then arr_get(ls.free_head, cls, nil) else nil;
+            st_v = if cached then SLAB_STATE[#cached] else SLAB_STATE[#reclaimed];
+            sl1 = mk_s(
+                arr_set(sl.state, handle, st_v),
+                sl.cls,
+                sl.page,
+                arr_set(sl.next, handle, nxt_v),
+                sl.offset,
+            );
+            pg = arena.pages;
+            pg1 = mk_p(
+                pg.cls,
+                arr_set(pg.live, p_idx, arr_get(pg.live, p_idx, 1) - 1),
+                if cached then arr_set(pg.cached, p_idx, arr_get(pg.cached, p_idx, 0) + 1) else pg.cached,
+            );
+            s1 = stat_add(stat_add(arena.stats, SLAB_STAT[#liveSlots], -1), SLAB_STAT[#totalFrees], 1);
+            s2 = if cached then stat_add(s1, SLAB_STAT[#cachedSlots], 1) else s1;
+            mk_r(mk_a(arena, s2, ls1, pg1, sl1, words1), handle, cls, SLAB_STATUS[#ok])
+        }
+    }
+}
+
+local unlink_page_freelist(head0: int, rem0: int, st0: [int], sn0: [int], sp: [int], p: int) -> (
+    int,
+    int,
+    [int],
+    [int],
+    int,
+) {
+    nil = SLAB_CFG[#null];
+    cap = SLAB_CFG[#classCap];
+    res = loop step {
+        initial .cur = head0;
+        initial .nhead = nil;
+        initial .ntail = nil;
+        initial .rem = rem0;
+        initial .st = st0;
+        initial .sn = sn0;
+        initial .unlinked = 0;
+        while cur != nil && step <= st0.len;
+        nxt = arr_get(sn, cur, nil);
+        if arr_get(sp, cur, nil) == p {
+            st' = arr_set(st, cur, SLAB_STATE[#reclaimed]);
+            sn' = arr_set(sn, cur, nil);
+            rem' = if rem < cap then rem + 1 else rem;
+            unlinked' = unlinked + 1;
+            cur' = nxt;
+        } else {
+            sn1 = arr_set(sn, cur, nil);
+            sn' = if nhead == nil then sn1 else arr_set(sn1, ntail, cur);
+            nhead' = if nhead == nil then cur else nhead;
+            ntail' = cur;
+            cur' = nxt;
+        }
+    };
+    (res.nhead, res.rem, res.st, res.sn, res.unlinked)
+}
+
+/// Coalesces and reclaims all active pages whose `pages.live[p] == 0` (`handle = pages, value = unlinked`).
+slab_reclaim_empty_pages(arena: SlabArena) -> SlabRes {
+    nil = SLAB_CFG[#null];
+    res = loop p {
+        initial .p_cls = arena.pages.cls;
+        initial .p_cached = arena.pages.cached;
+        initial .hs = arena.lists.hot_slot;
+        initial .fh = arena.lists.free_head;
+        initial .fr = arena.lists.free_rem;
+        initial .st = arena.slots.state;
+        initial .sn = arena.slots.next;
+        initial .reclaimed = 0;
+        initial .unlinked = 0;
+        while p < p_cls.len;
+        cls = arr_get(p_cls, p, nil);
+        if cls != nil && arr_get(arena.pages.live, p, 1) == 0 {
+            h_sid = arr_get(hs, cls, nil);
+            hit_hot = h_sid != nil && arr_get(arena.slots.page, h_sid, nil) == p;
+            hs' = if hit_hot then arr_set(hs, cls, nil) else hs;
+            st1 = if hit_hot then arr_set(st, h_sid, SLAB_STATE[#reclaimed]) else st;
+            (nh, nr, st2, sn2, u_fl) = unlink_page_freelist(
+                arr_get(fh, cls, nil),
+                arr_get(fr, cls, 0),
+                st1,
+                sn,
+                arena.slots.page,
+                p,
+            );
+            fh' = arr_set(fh, cls, nh);
+            fr' = arr_set(fr, cls, nr);
+            st' = st2;
+            sn' = sn2;
+            p_cls' = arr_set(p_cls, p, nil);
+            p_cached' = arr_set(p_cached, p, 0);
+            reclaimed' = reclaimed + 1;
+            unlinked' = unlinked + (if hit_hot then 1 else 0) + u_fl;
+        }
+    };
+    s1 = stat_add(arena.stats, SLAB_STAT[#pagesActive], 0 - res.reclaimed);
+    s1b = stat_add(s1, SLAB_STAT[#pagesReclaimed], res.reclaimed);
+    s2 = stat_add(s1b, SLAB_STAT[#cachedSlots], 0 - res.unlinked);
+    ls1 = mk_l(res.hs, res.fh, res.fr);
+    pg1 = mk_p(res.p_cls, arena.pages.live, res.p_cached);
+    sl1 = mk_s(res.st, arena.slots.cls, arena.slots.page, res.sn, arena.slots.offset);
+    mk_r(mk_a(arena, s2, ls1, pg1, sl1, arena.words), res.reclaimed, res.unlinked, SLAB_STATUS[#ok])
+}
+
+/// Drains all empty pages from [arena] (mirroring `s1_rc_atexit` slab drain).
+slab_drain_all(arena: SlabArena) -> SlabArena = slab_reclaim_empty_pages(arena).arena;
+
+local word_op(arena: SlabArena, handle: int, word_idx: int, is_write: bool, val: int) -> SlabRes {
+    st_h = arr_get(arena.slots.state, handle, SLAB_STATE[#free]);
+    if handle < 0 || handle >= arena.slots.state.len {
+        trap_res(arena, SLAB_STATUS[#invalidHandle])
+    } else if st_h != SLAB_STATE[#live] { trap_res(arena, SLAB_STATUS[#doubleReturn]) } else {
+        w_cnt = slab_class_words(arr_get(arena.slots.cls, handle, SLAB_CFG[#null]));
+        if word_idx < 0 || word_idx >= w_cnt { mk_r(arena, handle, 0, SLAB_STATUS[#outOfBounds]) } else {
+            idx = arr_get(arena.slots.offset, handle, 0) + word_idx;
+            if is_write {
+                w1 = arr_set(arena.words, idx, val);
+                mk_r(mk_a(arena, arena.stats, arena.lists, arena.pages, arena.slots, w1), handle, val, 0)
+            } else { mk_r(arena, handle, arr_get(arena.words, idx, 0), 0) }
+        }
+    }
+}
+
+/// Reads payload word [word_idx] from live slot [handle], trapping UAF or out-of-bounds access.
+slab_read_word(arena: SlabArena, handle: int, word_idx: int) -> SlabRes = word_op(
+    arena,
+    handle,
+    word_idx,
+    false,
+    0,
+);
+
+/// Writes [val] to payload word [word_idx] of live slot [handle], trapping UAF or out-of-bounds access.
+slab_write_word(arena: SlabArena, handle: int, word_idx: int, val: int) -> SlabRes = word_op(
+    arena,
+    handle,
+    word_idx,
+    true,
+    val,
+);
+
+/// Verifies exact slot-state and page-liveness accounting invariants across [arena].
+slab_accounting_ok(arena: SlabArena) -> bool {
+    sl = loop i {
+        initial .live = 0;
+        initial .cached = 0;
+        while i < arena.slots.state.len;
+        s = arr_get(arena.slots.state, i, SLAB_STATE[#free]);
+        live' = if s == SLAB_STATE[#live] then live + 1 else live;
+        cached' = if s == SLAB_STATE[#cached] then cached + 1 else cached;
+    };
+    pg = loop p {
+        initial .pl = 0;
+        initial .pc = 0;
+        initial .pa = 0;
+        while p < arena.pages.cls.len;
+        act = arr_get(arena.pages.cls, p, SLAB_CFG[#null]) != SLAB_CFG[#null];
+        pa' = if act then pa + 1 else pa;
+        pl' = if act then pl + arr_get(arena.pages.live, p, 0) else pl;
+        pc' = if act then pc + arr_get(arena.pages.cached, p, 0) else pc;
+    };
+    lv = slab_stat(arena, SLAB_STAT[#liveSlots]);
+    ca = slab_stat(arena, SLAB_STAT[#cachedSlots]);
+    sl.live == lv
+        && sl.cached == ca
+        && pg.pl == lv
+        && pg.pc == ca
+        && pg.pa == slab_stat(arena, SLAB_STAT[#pagesActive])
+        && slab_stat(arena, SLAB_STAT[#totalAllocs]) - slab_stat(arena, SLAB_STAT[#totalFrees]) == lv
+}
+
+/// Returns `true` iff [arena] has zero live leaks, zero strict traps, and exact slab accounting.
+slab_verify_zero_leaks(arena: SlabArena) -> bool = slab_stat(arena, SLAB_STAT[#liveSlots]) == 0
+    && slab_stat(arena, SLAB_STAT[#strictTraps]) == 0
+    && slab_accounting_ok(arena);
