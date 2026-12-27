@@ -1,0 +1,413 @@
+//! Pure-Zed WebAssembly binary decoder & executor for `@dense` lowering conformance (`PortCaps = []`).
+//!
+//! Decodes emitted core WebAssembly 2.0 (`wasm32` / `wasm64`) binary modules from `emit_dense_wasm_module`,
+//! executes the raw `dense_get` and `dense_set` bytecode instruction-by-instruction against an 8-byte-aligned
+//! 64-bit linear memory buffer, and provides an independent bit-level reference oracle for `W in 1..=64`.
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_OP, WASM_SEC};
+import wasm_full.dense_word_lower.{WasmAddrMode};
+import wasm_full.leb128.{get_byte};
+
+/// Fail-closed execution or decoding error atom for the pure-Zed WebAssembly bytecode runner.
+type WasmExecErr = #badHeader | #badSection | #badOpcode | #stackUnderflow | #memTrap | #badLocal;
+
+/// Parsed raw function bodies and memory page count extracted from an emitted `@dense` WASM binary.
+struct DenseWasmParsed { mem_pages: int, get_body: [int], set_body: [int] }
+
+/// Execution state for one WebAssembly function invocation over 64-bit aligned linear memory words.
+struct WasmExecResult { ret_val: int, mem_words: [int] }
+
+/// Internal VM step state passed between instruction handlers.
+local struct WasmVm { p: int, stk: [int], locs: [int], mem: [int], depth: int, done: bool, err: int }
+
+/// Returns `2^64 - 1` as an arbitrary-precision Zed `int`.
+wasm_u64_mask() -> int = shl(1, 64) - 1;
+
+/// Returns `2^32 - 1`.
+local u32_mask() -> int = shl(1, 32) - 1;
+
+/// Wraps [x] to unsigned 64-bit (`0..=2^64 - 1`).
+wasm_u64(x: int) -> int = bitAnd(x, wasm_u64_mask());
+
+/// Interprets unsigned 64-bit [x] as signed two's-complement `i64` (`-2^63..=2^63 - 1`).
+wasm_s64(x: int) -> int {
+    u = wasm_u64(x);
+    if bitAnd(u, shl(1, 63)) != 0 { bitOr(u, shl(-1, 64)) } else { u }
+}
+
+/// Decodes an unsigned LEB128 integer at [pos] in [bs], returning `(value, next_pos)`.
+local dec_uleb(bs: [int], pos: int) -> (int, int) {
+    res = loop step {
+        initial .p = pos;
+        initial .acc = 0;
+        initial .sh = 0;
+        initial .done = false;
+        while !done && p < bs.len && step < 10;
+        b = get_byte(bs, p, 0);
+        acc' = bitOr(acc, shl(bitAnd(b, 127), sh));
+        p' = p + 1;
+        sh' = sh + 7;
+        done' = bitAnd(b, 128) == 0;
+    };
+    (res.acc, res.p)
+}
+
+/// Decodes a signed LEB128 integer at [pos] in [bs], returning `(value, next_pos)`.
+local dec_sleb(bs: [int], pos: int) -> (int, int) {
+    res = loop step {
+        initial .p = pos;
+        initial .acc = 0;
+        initial .sh = 0;
+        initial .last_b = 0;
+        initial .done = false;
+        while !done && p < bs.len && step < 10;
+        b = get_byte(bs, p, 0);
+        acc' = bitOr(acc, shl(bitAnd(b, 127), sh));
+        p' = p + 1;
+        sh' = sh + 7;
+        last_b' = b;
+        done' = bitAnd(b, 128) == 0;
+    };
+    val = if bitAnd(res.last_b, 64) != 0 { bitOr(res.acc, shl(-1, res.sh)) } else { res.acc };
+    (val, res.p)
+}
+
+/// Slices [bs] from `[s..e)` into a fresh `[int]` byte array.
+local slice_bytes(bs: [int], s: int, e: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while s + i < e && s + i < bs.len;
+    out' = out.push(get_byte(bs, s + i, 0));
+}.out;
+
+/// Parses `\0asm\x01\x00\x00\x00`, Memory section (`min_pages`), and Code section (`dense_get`, `dense_set`).
+parse_dense_wasm_module(bs: [int], mode: WasmAddrMode) -> DenseWasmParsed | WasmExecErr {
+    hdr_ok = bs.len >= 8
+        && get_byte(bs, 0, -1) == 0
+        && get_byte(bs, 1, -1) == 97
+        && get_byte(bs, 2, -1) == 115
+        && get_byte(bs, 3, -1) == 109
+        && get_byte(bs, 4, -1) == 1
+        && get_byte(bs, 5, -1) == 0
+        && get_byte(bs, 6, -1) == 0
+        && get_byte(bs, 7, -1) == 0;
+    if !hdr_ok { #badHeader } else {
+        exp_flag = match mode { #wasm32 -> 0, #wasm64 -> 4 };
+        st = loop step {
+            initial .p = 8;
+            initial .mem_pages = -1;
+            initial .gb: [int] = [];
+            initial .sb: [int] = [];
+            initial .ok = true;
+            while p < bs.len && ok && step < 32;
+            sec_id = get_byte(bs, p, -1);
+            (sec_len, p_pl) = dec_uleb(bs, p + 1);
+            sec_end = p_pl + sec_len;
+            if sec_end > bs.len {
+                ok' = false;
+            } else if sec_id == WASM_SEC[#memory] {
+                (cnt, p1) = dec_uleb(bs, p_pl);
+                flag = get_byte(bs, p1, -1);
+                (mp, _p2) = dec_uleb(bs, p1 + 1);
+                if cnt == 1 && flag == exp_flag {
+                    mem_pages' = mp;
+                } else {
+                    ok' = false;
+                };
+                p' = sec_end;
+            } else if sec_id == WASM_SEC[#code] {
+                (cnt, p1) = dec_uleb(bs, p_pl);
+                if cnt != 2 {
+                    ok' = false;
+                } else {
+                    (l0, b0) = dec_uleb(bs, p1);
+                    (l1, b1) = dec_uleb(bs, b0 + l0);
+                    if b1 + l1 != sec_end {
+                        ok' = false;
+                    } else {
+                        gb' = slice_bytes(bs, b0, b0 + l0);
+                        sb' = slice_bytes(bs, b1, b1 + l1);
+                    };
+                };
+                p' = sec_end;
+            } else {
+                p' = sec_end;
+            };
+        };
+        if !st.ok || st.mem_pages < 1 || st.gb.len == 0 || st.sb.len == 0 { #badSection } else {
+            DenseWasmParsed(mem_pages: st.mem_pages, get_body: st.gb, set_body: st.sb)
+        }
+    }
+}
+
+/// Parses the local declaration header of [body], returning `(num_extra_locals, code_start_pos)`.
+local parse_locals_header(body: [int]) -> (int, int) {
+    (grp_cnt, p0) = dec_uleb(body, 0);
+    st = loop i {
+        initial .p = p0;
+        initial .tot = 0;
+        while i < grp_cnt && p < body.len;
+        (c, p1) = dec_uleb(body, p);
+        tot' = tot + c;
+        p' = p1 + 1;
+    };
+    (st.tot, st.p)
+}
+
+/// Advances [pos] past one instruction inside a skipped `if` block, returning the next byte offset.
+local skip_one_inst(code: [int], pos: int) -> int {
+    op = get_byte(code, pos, -1);
+    if op == WASM_OP[#if] { pos + 2 } else if op == WASM_OP[#localGet]
+        || op == WASM_OP[#localSet]
+        || op == WASM_OP[#localTee] {
+        (_v, p1) = dec_uleb(code, pos + 1);
+        p1
+    } else if op == WASM_OP[#i32Const] || op == WASM_OP[#i64Const] {
+        (_v, p1) = dec_sleb(code, pos + 1);
+        p1
+    } else if op == WASM_OP[#i64Load] || op == WASM_OP[#i64Store] {
+        (_a, p1) = dec_uleb(code, pos + 1);
+        (_o, p2) = dec_uleb(code, p1);
+        p2
+    } else { pos + 1 }
+}
+
+/// Skips forward from [pos] (right after `if <bt>`) to the byte immediately after its matching `end`.
+local skip_if_block(code: [int], pos: int) -> int = loop step {
+    initial .p = pos;
+    initial .d = 1;
+    while d > 0 && p < code.len && step < 4096;
+    op = get_byte(code, p, -1);
+    if op == WASM_OP[#if] {
+        d' = d + 1;
+        p' = p + 2;
+    } else if op == WASM_OP[#end] {
+        d' = d - 1;
+        p' = p + 1;
+    } else {
+        p' = skip_one_inst(code, p);
+    };
+}.p;
+
+/// Pops the top element of stack [stk], returning `(val, rest)`.
+local stk_pop(stk: [int]) -> (int, [int]) {
+    n = stk.len;
+    (get_byte(stk, n - 1, 0), slice_bytes(stk, 0, n - 1))
+}
+
+/// Executes binary `i64`/`i32` arithmetic/bitwise/comparison opcode [op] on `(a, b)`.
+local eval_binop(op: int, a: int, b: int) -> int {
+    ua = wasm_u64(a);
+    ub = wasm_u64(b);
+    sh64 = bitAnd(ub, 63);
+    if op == WASM_OP[#i32Add] { bitAnd(bitAnd(a, u32_mask()) + bitAnd(b, u32_mask()), u32_mask()) } else if op
+        == WASM_OP[#i32Shl] { bitAnd(shl(bitAnd(a, u32_mask()), bitAnd(b, 31)), u32_mask()) } else if op
+        == WASM_OP[#i64Add] { wasm_u64(ua + ub) } else if op == WASM_OP[#i64Sub] {
+        wasm_u64(ua - ub)
+    } else if op == WASM_OP[#i64Mul] { wasm_u64(ua * ub) } else if op == WASM_OP[#i64And] {
+        wasm_u64(bitAnd(ua, ub))
+    } else if op == WASM_OP[#i64Or] { wasm_u64(bitOr(ua, ub)) } else if op == WASM_OP[#i64Xor] {
+        wasm_u64(bitXor(ua, ub))
+    } else if op == WASM_OP[#i64Shl] { wasm_u64(shl(ua, sh64)) } else if op == WASM_OP[#i64ShrU] {
+        wasm_u64(shr(ua, sh64))
+    } else if op == WASM_OP[#i64ShrS] { wasm_u64(shr(wasm_s64(ua), sh64)) } else if op == WASM_OP[#i64GtU] {
+        if ua > ub { 1 } else { 0 }
+    } else { -1 }
+}
+
+/// Returns `true` iff [op] is a supported binary ALU/comparison WebAssembly opcode.
+local is_binop(op: int) -> bool = op == WASM_OP[#i32Add]
+    || op == WASM_OP[#i32Shl]
+    || op == WASM_OP[#i64Add]
+    || op == WASM_OP[#i64Sub]
+    || op == WASM_OP[#i64Mul]
+    || op == WASM_OP[#i64And]
+    || op == WASM_OP[#i64Or]
+    || op == WASM_OP[#i64Xor]
+    || op == WASM_OP[#i64Shl]
+    || op == WASM_OP[#i64ShrU]
+    || op == WASM_OP[#i64ShrS]
+    || op == WASM_OP[#i64GtU];
+
+/// Returns a copy of [vm] with an error code [code] set.
+local vm_err(vm: WasmVm, code: int) -> WasmVm = WasmVm(
+    p: vm.p,
+    stk: vm.stk,
+    locs: vm.locs,
+    mem: vm.mem,
+    depth: vm.depth,
+    done: vm.done,
+    err: code,
+);
+
+/// Returns a copy of [vm] advancing pc to [np] and pushing [val] onto the stack.
+local vm_push(vm: WasmVm, np: int, val: int) -> WasmVm = WasmVm(
+    p: np,
+    stk: vm.stk.push(val),
+    locs: vm.locs,
+    mem: vm.mem,
+    depth: vm.depth,
+    done: false,
+    err: 0,
+);
+
+/// Executes control, local, and constant opcodes for one VM step.
+local step_ctrl_local(body: [int], vm: WasmVm, op: int) -> WasmVm {
+    if op == WASM_OP[#end] {
+        WasmVm(
+            p: vm.p + 1,
+            stk: vm.stk,
+            locs: vm.locs,
+            mem: vm.mem,
+            depth: if vm.depth == 0 { 0 } else { vm.depth - 1 },
+            done: vm.depth == 0,
+            err: 0,
+        )
+    } else if op == WASM_OP[#if] {
+        if vm.stk.len < 1 { vm_err(vm, 2) } else {
+            (c, s1) = stk_pop(vm.stk);
+            np = if c != 0 { vm.p + 2 } else { skip_if_block(body, vm.p + 2) };
+            nd = if c != 0 { vm.depth + 1 } else { vm.depth };
+            WasmVm(p: np, stk: s1, locs: vm.locs, mem: vm.mem, depth: nd, done: false, err: 0)
+        }
+    } else if op == WASM_OP[#select] {
+        if vm.stk.len < 3 { vm_err(vm, 2) } else {
+            (c, s1) = stk_pop(vm.stk);
+            (v2, s2) = stk_pop(s1);
+            (v1, s3) = stk_pop(s2);
+            WasmVm(
+                p: vm.p + 1,
+                stk: s3.push(if c != 0 { v1 } else { v2 }),
+                locs: vm.locs,
+                mem: vm.mem,
+                depth: vm.depth,
+                done: false,
+                err: 0,
+            )
+        }
+    } else if op == WASM_OP[#localGet] {
+        (idx, p1) = dec_uleb(body, vm.p + 1);
+        if idx < 0 || idx >= vm.locs.len { vm_err(vm, 4) } else { vm_push(vm, p1, get_byte(vm.locs, idx, 0)) }
+    } else if op == WASM_OP[#localSet] {
+        (idx, p1) = dec_uleb(body, vm.p + 1);
+        if vm.stk.len < 1 || idx < 0 || idx >= vm.locs.len { vm_err(vm, 4) } else {
+            (v, s1) = stk_pop(vm.stk);
+            nl = vm.locs.set(idx, v) else #outOfBounds -> vm.locs;
+            WasmVm(p: p1, stk: s1, locs: nl, mem: vm.mem, depth: vm.depth, done: false, err: 0)
+        }
+    } else if op == WASM_OP[#localTee] {
+        (idx, p1) = dec_uleb(body, vm.p + 1);
+        if vm.stk.len < 1 || idx < 0 || idx >= vm.locs.len { vm_err(vm, 4) } else {
+            v = get_byte(vm.stk, vm.stk.len - 1, 0);
+            nl = vm.locs.set(idx, v) else #outOfBounds -> vm.locs;
+            WasmVm(p: p1, stk: vm.stk, locs: nl, mem: vm.mem, depth: vm.depth, done: false, err: 0)
+        }
+    } else if op == WASM_OP[#i32Const] {
+        (v, p1) = dec_sleb(body, vm.p + 1);
+        vm_push(vm, p1, bitAnd(v, u32_mask()))
+    } else if op == WASM_OP[#i64Const] {
+        (v, p1) = dec_sleb(body, vm.p + 1);
+        vm_push(vm, p1, wasm_u64(v))
+    } else { vm_err(vm, 1) }
+}
+
+/// Executes memory and ALU opcodes for one VM step.
+local step_mem_alu(body: [int], vm: WasmVm, op: int, mem_limit: int) -> WasmVm {
+    if op == WASM_OP[#i64Load] {
+        (_al, p1) = dec_uleb(body, vm.p + 1);
+        (off, p2) = dec_uleb(body, p1);
+        if vm.stk.len < 1 { vm_err(vm, 2) } else {
+            (addr, s1) = stk_pop(vm.stk);
+            ea = addr + off;
+            if ea < 0 || bitAnd(ea, 7) != 0 || ea + 8 > mem_limit { vm_err(vm, 3) } else {
+                ns = s1.push(wasm_u64(get_byte(vm.mem, shr(ea, 3), 0)));
+                WasmVm(p: p2, stk: ns, locs: vm.locs, mem: vm.mem, depth: vm.depth, done: false, err: 0)
+            }
+        }
+    } else if op == WASM_OP[#i64Store] {
+        (_al, p1) = dec_uleb(body, vm.p + 1);
+        (off, p2) = dec_uleb(body, p1);
+        if vm.stk.len < 2 { vm_err(vm, 2) } else {
+            (val, s1) = stk_pop(vm.stk);
+            (addr, s2) = stk_pop(s1);
+            ea = addr + off;
+            if ea < 0 || bitAnd(ea, 7) != 0 || ea + 8 > mem_limit { vm_err(vm, 3) } else {
+                nm = vm.mem.set(shr(ea, 3), wasm_u64(val)) else #outOfBounds -> vm.mem;
+                WasmVm(p: p2, stk: s2, locs: vm.locs, mem: nm, depth: vm.depth, done: false, err: 0)
+            }
+        }
+    } else if op == WASM_OP[#i32WrapI64] {
+        if vm.stk.len < 1 { vm_err(vm, 2) } else {
+            (v, s1) = stk_pop(vm.stk);
+            ns = s1.push(bitAnd(v, u32_mask()));
+            WasmVm(p: vm.p + 1, stk: ns, locs: vm.locs, mem: vm.mem, depth: vm.depth, done: false, err: 0)
+        }
+    } else if op == WASM_OP[#i64Eqz] {
+        if vm.stk.len < 1 { vm_err(vm, 2) } else {
+            (v, s1) = stk_pop(vm.stk);
+            ns = s1.push(if wasm_u64(v) == 0 { 1 } else { 0 });
+            WasmVm(p: vm.p + 1, stk: ns, locs: vm.locs, mem: vm.mem, depth: vm.depth, done: false, err: 0)
+        }
+    } else if is_binop(op) {
+        if vm.stk.len < 2 { vm_err(vm, 2) } else {
+            (b, s1) = stk_pop(vm.stk);
+            (a, s2) = stk_pop(s1);
+            ns = s2.push(eval_binop(op, a, b));
+            WasmVm(p: vm.p + 1, stk: ns, locs: vm.locs, mem: vm.mem, depth: vm.depth, done: false, err: 0)
+        }
+    } else { step_ctrl_local(body, vm, op) }
+}
+
+/// Executes raw WebAssembly function [body] with parameter [args] against linear memory [mem_words].
+exec_wasm_body(body: [int], args: [int], mem_words: [int], has_ret: bool) -> WasmExecResult | WasmExecErr {
+    (extra, start_p) = parse_locals_header(body);
+    locs0 = loop i {
+        initial .ls = args;
+        while i < extra;
+        ls' = ls.push(0);
+    }.ls;
+    mem_limit = shl(mem_words.len, 3);
+    vm0 = WasmVm(p: start_p, stk: [], locs: locs0, mem: mem_words, depth: 0, done: false, err: 0);
+    fin = loop step {
+        initial .vm = vm0;
+        while !vm.done && vm.err == 0 && vm.p < body.len && step < 4096;
+        op = get_byte(body, vm.p, -1);
+        vm' = step_mem_alu(body, vm, op, mem_limit);
+    }.vm;
+    if fin.err == 1 { #badOpcode } else if fin.err == 2 { #stackUnderflow } else if fin.err == 3 {
+        #memTrap
+    } else if fin.err == 4 { #badLocal } else if !fin.done { #badOpcode } else if has_ret {
+        if fin.stk.len != 1 { #stackUnderflow } else {
+            WasmExecResult(ret_val: get_byte(fin.stk, 0, 0), mem_words: fin.mem)
+        }
+    } else if fin.stk.len != 0 { #stackUnderflow } else { WasmExecResult(ret_val: 0, mem_words: fin.mem) }
+}
+
+/// Independent bit-level reference reader directly over 64-bit little-endian words [words].
+ref_oracle_get(words: [int], base_word: int, width: int, idx: int, signed: bool) -> int {
+    raw = loop b {
+        initial .acc = 0;
+        while b < width;
+        bit_pos = idx * width + b;
+        w = base_word + shr(bit_pos, 6);
+        sh = bitAnd(bit_pos, 63);
+        bit_v = bitAnd(shr(wasm_u64(get_byte(words, w, 0)), sh), 1);
+        acc' = bitOr(acc, shl(bit_v, b));
+    }.acc;
+    if !signed { raw } else if bitAnd(raw, shl(1, width - 1)) != 0 { bitOr(raw, shl(-1, width)) } else { raw }
+}
+
+/// Independent bit-level reference writer directly over 64-bit little-endian words [words].
+ref_oracle_set(words: [int], base_word: int, width: int, idx: int, val: int) -> [int] = loop b {
+    initial .ws = words;
+    while b < width;
+    bit_pos = idx * width + b;
+    w = base_word + shr(bit_pos, 6);
+    sh = bitAnd(bit_pos, 63);
+    bit_v = bitAnd(shr(val, b), 1);
+    old_w = wasm_u64(get_byte(ws, w, 0));
+    clr_w = bitAnd(old_w, wasm_u64(bitXor(shl(1, sh), -1)));
+    new_w = bitOr(clr_w, shl(bit_v, sh));
+    ws' = ws.set(w, new_w) else #outOfBounds -> ws;
+}.ws;
