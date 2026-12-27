@@ -6,7 +6,7 @@ for the `ZedPL/zedc` four-binary architecture (`host_main`, `cross_main`, `zedi_
 `zedsh_main`). Note: this file models the CLI option acceptance tables of
 `zed/selfhost/zedc_full/zedi_cli.zed`, `zed/selfhost/zedc_full/zedsh_cli.zed`, and
 `zed/selfhost/zedc_full/host_only_dispatch.zed` (verified against the live Zed parsers by
-`zed/tests/audit_claude_w115/audit_l38_l42_rtg_test.zed`) together with an abstract
+`zed/tests/audit_claude_w115/audit_l38_l42_rtg_tests.zed`) together with an abstract
 module call-graph model for PE tree-shaking.
 1. Bijective standalone entrypoints (`binaryEntrypoint_injective`, `binaryEntrypoint_surjective`).
 2. Modeled per-binary CLI option tables synced to `zedi_cli.zed` and `zedsh_cli.zed`:

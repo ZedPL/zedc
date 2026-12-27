@@ -4,8 +4,8 @@
   (formalizing `zed/selfhost/zedc_full/rt_shim_path_resolve.zed`).
 
   Covers:
-  - Section 1: Pure `List Char` path model (`PathStr`), zero-axiom string literal
-               macro (`cstr%`), path separator/drive/normalization/join/`PATH`-split
+  - Section 1: Pure `List Char` path model (`PathStr`), zero-axiom `List Char` literals,
+               path separator/drive/normalization/join/`PATH`-split
                primitives, and `IsInfix` character-level substring logic.
   - Section 2: Executable directory resolution (`resolveExeDir`) with strict
                three-tier precedence:
@@ -53,15 +53,6 @@ namespace ZedVerify.Issue18BarePathResolverSound
 
 /-- Character-level path / diagnostic string (transparent `List Char`, zero axioms). -/
 abbrev PathStr := List Char
-
-/-- Elaboration-time string-to-`List Char` literal macro (expands to pure `List Char`). -/
-syntax "cstr% " str : term
-
-macro_rules
-  | `(cstr% $s:str) => do
-    let chars : Array (Lean.TSyntax `term) :=
-      (s.getString.toList.map (fun c => (Lean.Syntax.mkCharLit c : Lean.TSyntax `term))).toArray
-    `([ $[$chars],* ])
 
 /-- Character-level contiguous substring relation (`needle` occurs verbatim in `haystack`). -/
 def IsInfix {α : Type} (needle haystack : List α) : Prop :=
@@ -231,14 +222,14 @@ inductive ExeDirSource where
 
 /-- Predicate determining whether `argv0` already carries a `.exe` or `.EXE` suffix. -/
 def hasExeSuffix (argv0 : PathStr) : Bool :=
-  strEndsWith argv0 (cstr% ".exe") || strEndsWith argv0 (cstr% ".EXE")
+  strEndsWith argv0 (['.', 'e', 'x', 'e']) || strEndsWith argv0 (['.', 'E', 'X', 'E'])
 
 /-- Predicate determining whether directory `dir` contains bare executable `argv0`
     (checking `dir/argv0` first, then `dir/argv0.exe` when `argv0` lacks `.exe`/`.EXE`). -/
 def dirMatchesBareExe (argv0 : PathStr) (existsFn : PathStr → Bool) (dir : PathStr) : Bool :=
   if existsFn (joinCleanPath dir argv0) then
     true
-  else if !hasExeSuffix argv0 && existsFn (joinCleanPath dir (argv0 ++ cstr% ".exe")) then
+  else if !hasExeSuffix argv0 && existsFn (joinCleanPath dir (argv0 ++ ['.', 'e', 'x', 'e'])) then
     true
   else
     false
@@ -259,7 +250,7 @@ def searchExeDirInPath (argv0 pathEnv : PathStr) (existsFn : PathStr → Bool) :
 /-- Returns `true` iff `procSelfExe` is a valid resolved executable path
     (non-empty, not the unresolved literal `"/proc/self/exe"`, and containing a separator). -/
 def isValidProcSelfExe (procSelfExe : PathStr) : Bool :=
-  !procSelfExe.isEmpty && procSelfExe != cstr% "/proc/self/exe" && pathHasSep procSelfExe
+  !procSelfExe.isEmpty && procSelfExe != ['/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e'] && pathHasSep procSelfExe
 
 /-- Resolves the directory containing the running executable:
     1. `procSelfExe` (highest priority, e.g. `readlink("/proc/self/exe")`),
@@ -358,11 +349,11 @@ theorem resolveExeDir_procSelfExe_highest_priority
 /-- Safety guard: the unresolved literal `"/proc/self/exe"` is NEVER accepted as a valid
     executable path (preventing bogus resolution to `"/proc/self"`). -/
 theorem isValidProcSelfExe_rejects_literal :
-    isValidProcSelfExe (cstr% "/proc/self/exe") = false := rfl
+    isValidProcSelfExe (['/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e']) = false := rfl
 
 theorem resolveExeDir_rejects_literal_proc_self_exe
     (argv0 pathEnv : PathStr) (existsFn : PathStr → Bool) :
-    resolveExeDir argv0 (cstr% "/proc/self/exe") pathEnv existsFn =
+    resolveExeDir argv0 (['/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e']) pathEnv existsFn =
       resolveExeDir argv0 [] pathEnv existsFn := by
   unfold resolveExeDir
   simp [isValidProcSelfExe]
@@ -471,7 +462,7 @@ theorem searchExeDirInDirs_empty_iff_none_match (argv0 : PathStr) (existsFn : Pa
 theorem dirMatchesBareExe_exe_fallback (argv0 dir : PathStr) (existsFn : PathStr → Bool)
     (hnoexe : hasExeSuffix argv0 = false)
     (hplain : existsFn (joinCleanPath dir argv0) = false)
-    (hexe : existsFn (joinCleanPath dir (argv0 ++ cstr% ".exe")) = true) :
+    (hexe : existsFn (joinCleanPath dir (argv0 ++ ['.', 'e', 'x', 'e'])) = true) :
     dirMatchesBareExe argv0 existsFn dir = true := by
   simp [dirMatchesBareExe, hnoexe, hplain, hexe]
 
@@ -529,14 +520,14 @@ def pushUniqueCands (acc : List ResolvedRtShim) (items : List ResolvedRtShim) :
     slots 0..2 are precompiled `.o` (`rt_shim.o`, `lib/zed/rt_shim.o`, `lib/rt_shim.o`),
     slots 3..7 are `.c` fallbacks (`share/zed/rt_shim.c` and source-tree locations). -/
 def dirRtCands (cur : PathStr) : List ResolvedRtShim :=
-  [ .rtShimObj (joinCleanPath cur (cstr% "rt_shim.o")),
-    .rtShimObj (joinCleanPath cur (cstr% "lib/zed/rt_shim.o")),
-    .rtShimObj (joinCleanPath cur (cstr% "lib/rt_shim.o")),
-    .rtShimSourceC (joinCleanPath cur (cstr% "share/zed/rt_shim.c")),
-    .rtShimSourceC (joinCleanPath cur (cstr% "zed/selfhost/stage1_driver/rt_shim.c")),
-    .rtShimSourceC (joinCleanPath cur (cstr% "selfhost/stage1_driver/rt_shim.c")),
-    .rtShimSourceC (joinCleanPath cur (cstr% "stage1_driver/rt_shim.c")),
-    .rtShimSourceC (joinCleanPath cur (cstr% "rt_shim.c")) ]
+  [ .rtShimObj (joinCleanPath cur (['r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])),
+    .rtShimObj (joinCleanPath cur (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])),
+    .rtShimObj (joinCleanPath cur (['l', 'i', 'b', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])),
+    .rtShimSourceC (joinCleanPath cur (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])),
+    .rtShimSourceC (joinCleanPath cur (['z', 'e', 'd', '/', 's', 'e', 'l', 'f', 'h', 'o', 's', 't', '/', 's', 't', 'a', 'g', 'e', '1', '_', 'd', 'r', 'i', 'v', 'e', 'r', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])),
+    .rtShimSourceC (joinCleanPath cur (['s', 'e', 'l', 'f', 'h', 'o', 's', 't', '/', 's', 't', 'a', 'g', 'e', '1', '_', 'd', 'r', 'i', 'v', 'e', 'r', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])),
+    .rtShimSourceC (joinCleanPath cur (['s', 't', 'a', 'g', 'e', '1', '_', 'd', 'r', 'i', 'v', 'e', 'r', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])),
+    .rtShimSourceC (joinCleanPath cur (['r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])) ]
 
 /-- Bounded ancestor directory walk (at most `fuel` directories, stopping when `parent`
     is empty or reaches a filesystem root fixed point `par = cur`). -/
@@ -571,7 +562,7 @@ def collectRtShimCandidates
   let exeDir := resolveExeDir argv0 procSelfExe pathEnv exeExistsFn
   let c3 := pushAncestorRtCands c2 exeDir
   let c4 := pushAncestorRtCands c3 (parentDirOfPath inPath)
-  pushAncestorRtCands c4 (if !cwd.isEmpty then cwd else cstr% ".")
+  pushAncestorRtCands c4 (if !cwd.isEmpty then cwd else ['.'])
 
 /-- Extracts ordered path strings from `cands` for diagnostic reporting. -/
 def rtShimCandidatePaths (cands : List ResolvedRtShim) : List PathStr :=
@@ -824,9 +815,9 @@ theorem dirRtCands_obj_before_c (cur : PathStr) :
     (strictly later) in every directory's candidate list. -/
 theorem dirRtCands_lib_zed_obj_before_share_zed_c (cur : PathStr) :
     (dirRtCands cur)[1]'(by simp [dirRtCands]) =
-      .rtShimObj (joinCleanPath cur (cstr% "lib/zed/rt_shim.o")) ∧
+      .rtShimObj (joinCleanPath cur (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) ∧
     (dirRtCands cur)[3]'(by simp [dirRtCands]) =
-      .rtShimSourceC (joinCleanPath cur (cstr% "share/zed/rt_shim.c")) :=
+      .rtShimSourceC (joinCleanPath cur (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])) :=
   ⟨rfl, rfl⟩
 
 /-- Explicit override precedence: when `envRtObj` is non-empty, `.rtShimObj envRtObj` is
@@ -858,7 +849,7 @@ theorem collectRtShimCandidates_envRtObj_first
     (parentDirOfPath inPath) with ⟨s4, hs4⟩
   rw [hs4]
   rcases pushAncestorRtCands_append_only ((([.rtShimObj envRtObj] ++ s2) ++ s3) ++ s4)
-    (if !cwd.isEmpty then cwd else cstr% ".") with ⟨s5, hs5⟩
+    (if !cwd.isEmpty then cwd else ['.']) with ⟨s5, hs5⟩
   rw [hs5]
   exact ⟨s2 ++ s3 ++ s4 ++ s5, by simp [List.append_assoc]⟩
 
@@ -887,7 +878,7 @@ theorem collectRtShimCandidates_exeDir_prefix
   rcases pushAncestorRtCands_append_only c3 (parentDirOfPath inPath) with ⟨s4, hs4⟩
   rw [hs4]
   rcases pushAncestorRtCands_append_only (c3 ++ s4)
-    (if !cwd.isEmpty then cwd else cstr% ".") with ⟨s5, hs5⟩
+    (if !cwd.isEmpty then cwd else ['.']) with ⟨s5, hs5⟩
   rw [hs5]
   exact ⟨s4 ++ s5, by simp [List.append_assoc]⟩
 
@@ -1022,22 +1013,22 @@ theorem findFirstRtShim_append_of_none (xs ys : List ResolvedRtShim) (existsFn :
     `lib/zed/rt_shim.o` is selected ahead of `share/zed/rt_shim.c` even when both exist. -/
 theorem findFirstRtShim_lib_zed_obj_beats_share_zed_c (cur : PathStr)
     (existsFn : PathStr → Bool)
-    (h0 : existsFn (joinCleanPath cur (cstr% "rt_shim.o")) = false)
-    (h1 : existsFn (joinCleanPath cur (cstr% "lib/zed/rt_shim.o")) = true) :
+    (h0 : existsFn (joinCleanPath cur (['r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) = false)
+    (h1 : existsFn (joinCleanPath cur (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) = true) :
     findFirstRtShim (dirRtCands cur) existsFn =
-      some (.rtShimObj (joinCleanPath cur (cstr% "lib/zed/rt_shim.o"))) := by
+      some (.rtShimObj (joinCleanPath cur (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']))) := by
   simp [dirRtCands, findFirstRtShim, ResolvedRtShim.path, h0, h1]
 
 /-- Within a directory `cur`, when all three `.o` slots are absent and `share/zed/rt_shim.c`
     exists, `findFirstRtShim` cleanly falls back to `.rtShimSourceC (cur/share/zed/rt_shim.c)`. -/
 theorem findFirstRtShim_share_zed_c_fallback (cur : PathStr)
     (existsFn : PathStr → Bool)
-    (h0 : existsFn (joinCleanPath cur (cstr% "rt_shim.o")) = false)
-    (h1 : existsFn (joinCleanPath cur (cstr% "lib/zed/rt_shim.o")) = false)
-    (h2 : existsFn (joinCleanPath cur (cstr% "lib/rt_shim.o")) = false)
-    (h3 : existsFn (joinCleanPath cur (cstr% "share/zed/rt_shim.c")) = true) :
+    (h0 : existsFn (joinCleanPath cur (['r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) = false)
+    (h1 : existsFn (joinCleanPath cur (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) = false)
+    (h2 : existsFn (joinCleanPath cur (['l', 'i', 'b', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) = false)
+    (h3 : existsFn (joinCleanPath cur (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])) = true) :
     findFirstRtShim (dirRtCands cur) existsFn =
-      some (.rtShimSourceC (joinCleanPath cur (cstr% "share/zed/rt_shim.c"))) := by
+      some (.rtShimSourceC (joinCleanPath cur (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']))) := by
   simp [dirRtCands, findFirstRtShim, ResolvedRtShim.path, h0, h1, h2, h3]
 
 /-! ============================================================================
@@ -1047,23 +1038,23 @@ theorem findFirstRtShim_share_zed_c_fallback (cur : PathStr)
 
 /-- Exact Issue #18 diagnostic header prefix. -/
 def diagHeaderPrefix : PathStr :=
-  cstr% "error: missing Zed runtime shim (`lib/zed/rt_shim.o` or `share/zed/rt_shim.c`); "
+  ['e', 'r', 'r', 'o', 'r', ':', ' ', 'm', 'i', 's', 's', 'i', 'n', 'g', ' ', 'Z', 'e', 'd', ' ', 'r', 'u', 'n', 't', 'i', 'm', 'e', ' ', 's', 'h', 'i', 'm', ' ', '(', '`', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o', '`', ' ', 'o', 'r', ' ', '`', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c', '`', ')', ';', ' ']
 
 /-- Exact Issue #18 empty-search notice. -/
 def diagEmptySearchedBody : PathStr :=
-  cstr% "searched: (none — executable directory could not be resolved from `/proc/self/exe`, `argv[0]`, or `PATH`)\n"
+  ['s', 'e', 'a', 'r', 'c', 'h', 'e', 'd', ':', ' ', '(', 'n', 'o', 'n', 'e', ' ', '—', ' ', 'e', 'x', 'e', 'c', 'u', 't', 'a', 'b', 'l', 'e', ' ', 'd', 'i', 'r', 'e', 'c', 't', 'o', 'r', 'y', ' ', 'c', 'o', 'u', 'l', 'd', ' ', 'n', 'o', 't', ' ', 'b', 'e', ' ', 'r', 'e', 's', 'o', 'l', 'v', 'e', 'd', ' ', 'f', 'r', 'o', 'm', ' ', '`', '/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e', '`', ',', ' ', '`', 'a', 'r', 'g', 'v', '[', '0', ']', '`', ',', ' ', 'o', 'r', ' ', '`', 'P', 'A', 'T', 'H', '`', ')', '\n']
 
 /-- Exact Issue #18 non-empty search header. -/
 def diagNonEmptySearchedHeader : PathStr :=
-  cstr% "searched:\n"
+  ['s', 'e', 'a', 'r', 'c', 'h', 'e', 'd', ':', '\n']
 
 /-- Exact Issue #18 remediation hint footer. -/
 def diagHintFooter : PathStr :=
-  cstr% "hint: reinstall the full Zed release archive (keeping `bin/zedc`, `lib/zed/rt_shim.o`, and `share/zed/rt_shim.c` together) or set `ZED_RT_SHIM_OBJ` / `ZED_RT_SHIM_C`"
+  ['h', 'i', 'n', 't', ':', ' ', 'r', 'e', 'i', 'n', 's', 't', 'a', 'l', 'l', ' ', 't', 'h', 'e', ' ', 'f', 'u', 'l', 'l', ' ', 'Z', 'e', 'd', ' ', 'r', 'e', 'l', 'e', 'a', 's', 'e', ' ', 'a', 'r', 'c', 'h', 'i', 'v', 'e', ' ', '(', 'k', 'e', 'e', 'p', 'i', 'n', 'g', ' ', '`', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c', '`', ',', ' ', '`', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o', '`', ',', ' ', 'a', 'n', 'd', ' ', '`', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c', '`', ' ', 't', 'o', 'g', 'e', 't', 'h', 'e', 'r', ')', ' ', 'o', 'r', ' ', 's', 'e', 't', ' ', '`', 'Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'O', 'B', 'J', '`', ' ', '/', ' ', '`', 'Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'C', '`']
 
 /-- Renders a single searched-path bullet line (`"  - " ++ p ++ "\n"`). -/
 def renderSearchedBullet (p : PathStr) : PathStr :=
-  cstr% "  - " ++ p ++ cstr% "\n"
+  [' ', ' ', '-', ' '] ++ p ++ ['\n']
 
 /-- Renders all searched-path bullet lines in exact search order. -/
 def renderSearchedBullets : List PathStr → PathStr
@@ -1080,35 +1071,35 @@ def formatMissingRtShimError (searched : List PathStr) : PathStr :=
 
 /-- Helper: `lib/zed/rt_shim.o` is a verbatim infix of `diagHeaderPrefix`. -/
 theorem diagHeaderPrefix_has_lib_zed_obj :
-    IsInfix (cstr% "lib/zed/rt_shim.o") diagHeaderPrefix :=
-  ⟨cstr% "error: missing Zed runtime shim (`",
-   cstr% "` or `share/zed/rt_shim.c`); ",
+    IsInfix (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) diagHeaderPrefix :=
+  ⟨['e', 'r', 'r', 'o', 'r', ':', ' ', 'm', 'i', 's', 's', 'i', 'n', 'g', ' ', 'Z', 'e', 'd', ' ', 'r', 'u', 'n', 't', 'i', 'm', 'e', ' ', 's', 'h', 'i', 'm', ' ', '(', '`'],
+   ['`', ' ', 'o', 'r', ' ', '`', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c', '`', ')', ';', ' '],
    rfl⟩
 
 /-- Helper: `share/zed/rt_shim.c` is a verbatim infix of `diagHeaderPrefix`. -/
 theorem diagHeaderPrefix_has_share_zed_c :
-    IsInfix (cstr% "share/zed/rt_shim.c") diagHeaderPrefix :=
-  ⟨cstr% "error: missing Zed runtime shim (`lib/zed/rt_shim.o` or `",
-   cstr% "`); ",
+    IsInfix (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) diagHeaderPrefix :=
+  ⟨['e', 'r', 'r', 'o', 'r', ':', ' ', 'm', 'i', 's', 's', 'i', 'n', 'g', ' ', 'Z', 'e', 'd', ' ', 'r', 'u', 'n', 't', 'i', 'm', 'e', ' ', 's', 'h', 'i', 'm', ' ', '(', '`', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o', '`', ' ', 'o', 'r', ' ', '`'],
+   ['`', ')', ';', ' '],
    rfl⟩
 
 /-- Helper: `ZED_RT_SHIM_OBJ` is a verbatim infix of `diagHintFooter`. -/
 theorem diagHintFooter_has_env_obj :
-    IsInfix (cstr% "ZED_RT_SHIM_OBJ") diagHintFooter :=
-  ⟨cstr% "hint: reinstall the full Zed release archive (keeping `bin/zedc`, `lib/zed/rt_shim.o`, and `share/zed/rt_shim.c` together) or set `",
-   cstr% "` / `ZED_RT_SHIM_C`",
+    IsInfix (['Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'O', 'B', 'J']) diagHintFooter :=
+  ⟨['h', 'i', 'n', 't', ':', ' ', 'r', 'e', 'i', 'n', 's', 't', 'a', 'l', 'l', ' ', 't', 'h', 'e', ' ', 'f', 'u', 'l', 'l', ' ', 'Z', 'e', 'd', ' ', 'r', 'e', 'l', 'e', 'a', 's', 'e', ' ', 'a', 'r', 'c', 'h', 'i', 'v', 'e', ' ', '(', 'k', 'e', 'e', 'p', 'i', 'n', 'g', ' ', '`', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c', '`', ',', ' ', '`', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o', '`', ',', ' ', 'a', 'n', 'd', ' ', '`', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c', '`', ' ', 't', 'o', 'g', 'e', 't', 'h', 'e', 'r', ')', ' ', 'o', 'r', ' ', 's', 'e', 't', ' ', '`'],
+   ['`', ' ', '/', ' ', '`', 'Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'C', '`'],
    rfl⟩
 
 /-- Helper: `ZED_RT_SHIM_C` is a verbatim infix of `diagHintFooter`. -/
 theorem diagHintFooter_has_env_c :
-    IsInfix (cstr% "ZED_RT_SHIM_C") diagHintFooter :=
-  ⟨cstr% "hint: reinstall the full Zed release archive (keeping `bin/zedc`, `lib/zed/rt_shim.o`, and `share/zed/rt_shim.c` together) or set `ZED_RT_SHIM_OBJ` / `",
-   cstr% "`",
+    IsInfix (['Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'C']) diagHintFooter :=
+  ⟨['h', 'i', 'n', 't', ':', ' ', 'r', 'e', 'i', 'n', 's', 't', 'a', 'l', 'l', ' ', 't', 'h', 'e', ' ', 'f', 'u', 'l', 'l', ' ', 'Z', 'e', 'd', ' ', 'r', 'e', 'l', 'e', 'a', 's', 'e', ' ', 'a', 'r', 'c', 'h', 'i', 'v', 'e', ' ', '(', 'k', 'e', 'e', 'p', 'i', 'n', 'g', ' ', '`', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c', '`', ',', ' ', '`', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o', '`', ',', ' ', 'a', 'n', 'd', ' ', '`', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c', '`', ' ', 't', 'o', 'g', 'e', 't', 'h', 'e', 'r', ')', ' ', 'o', 'r', ' ', 's', 'e', 't', ' ', '`', 'Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'O', 'B', 'J', '`', ' ', '/', ' ', '`'],
+   ['`'],
    rfl⟩
 
 /-- Every diagnostic explicitly names `lib/zed/rt_shim.o` regardless of `searched`. -/
 theorem diag_always_names_lib_zed_obj (searched : List PathStr) :
-    IsInfix (cstr% "lib/zed/rt_shim.o") (formatMissingRtShimError searched) := by
+    IsInfix (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) (formatMissingRtShimError searched) := by
   unfold formatMissingRtShimError
   split
   · rw [List.append_assoc]
@@ -1118,7 +1109,7 @@ theorem diag_always_names_lib_zed_obj (searched : List PathStr) :
 
 /-- Every diagnostic explicitly names `share/zed/rt_shim.c` regardless of `searched`. -/
 theorem diag_always_names_share_zed_c (searched : List PathStr) :
-    IsInfix (cstr% "share/zed/rt_shim.c") (formatMissingRtShimError searched) := by
+    IsInfix (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) (formatMissingRtShimError searched) := by
   unfold formatMissingRtShimError
   split
   · rw [List.append_assoc]
@@ -1128,8 +1119,8 @@ theorem diag_always_names_share_zed_c (searched : List PathStr) :
 
 /-- Every diagnostic explicitly names both `ZED_RT_SHIM_OBJ` and `ZED_RT_SHIM_C`. -/
 theorem diag_always_names_env_overrides (searched : List PathStr) :
-    IsInfix (cstr% "ZED_RT_SHIM_OBJ") (formatMissingRtShimError searched) ∧
-    IsInfix (cstr% "ZED_RT_SHIM_C") (formatMissingRtShimError searched) := by
+    IsInfix (['Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'O', 'B', 'J']) (formatMissingRtShimError searched) ∧
+    IsInfix (['Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'C']) (formatMissingRtShimError searched) := by
   unfold formatMissingRtShimError
   split
   · exact ⟨isInfix_append_right _ diagHintFooter_has_env_obj,
@@ -1139,20 +1130,20 @@ theorem diag_always_names_env_overrides (searched : List PathStr) :
 
 /-- When `searched = []`, the diagnostic explicitly names `/proc/self/exe`, `argv[0]`, and `PATH`. -/
 theorem diag_empty_names_proc_argv0_path :
-    IsInfix (cstr% "/proc/self/exe") (formatMissingRtShimError []) ∧
-    IsInfix (cstr% "argv[0]") (formatMissingRtShimError []) ∧
-    IsInfix (cstr% "PATH") (formatMissingRtShimError []) := by
-  have hproc : IsInfix (cstr% "/proc/self/exe") diagEmptySearchedBody :=
-    ⟨cstr% "searched: (none — executable directory could not be resolved from `",
-     cstr% "`, `argv[0]`, or `PATH`)\n",
+    IsInfix (['/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e']) (formatMissingRtShimError []) ∧
+    IsInfix (['a', 'r', 'g', 'v', '[', '0', ']']) (formatMissingRtShimError []) ∧
+    IsInfix (['P', 'A', 'T', 'H']) (formatMissingRtShimError []) := by
+  have hproc : IsInfix (['/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e']) diagEmptySearchedBody :=
+    ⟨['s', 'e', 'a', 'r', 'c', 'h', 'e', 'd', ':', ' ', '(', 'n', 'o', 'n', 'e', ' ', '—', ' ', 'e', 'x', 'e', 'c', 'u', 't', 'a', 'b', 'l', 'e', ' ', 'd', 'i', 'r', 'e', 'c', 't', 'o', 'r', 'y', ' ', 'c', 'o', 'u', 'l', 'd', ' ', 'n', 'o', 't', ' ', 'b', 'e', ' ', 'r', 'e', 's', 'o', 'l', 'v', 'e', 'd', ' ', 'f', 'r', 'o', 'm', ' ', '`'],
+     ['`', ',', ' ', '`', 'a', 'r', 'g', 'v', '[', '0', ']', '`', ',', ' ', 'o', 'r', ' ', '`', 'P', 'A', 'T', 'H', '`', ')', '\n'],
      rfl⟩
-  have hargv : IsInfix (cstr% "argv[0]") diagEmptySearchedBody :=
-    ⟨cstr% "searched: (none — executable directory could not be resolved from `/proc/self/exe`, `",
-     cstr% "`, or `PATH`)\n",
+  have hargv : IsInfix (['a', 'r', 'g', 'v', '[', '0', ']']) diagEmptySearchedBody :=
+    ⟨['s', 'e', 'a', 'r', 'c', 'h', 'e', 'd', ':', ' ', '(', 'n', 'o', 'n', 'e', ' ', '—', ' ', 'e', 'x', 'e', 'c', 'u', 't', 'a', 'b', 'l', 'e', ' ', 'd', 'i', 'r', 'e', 'c', 't', 'o', 'r', 'y', ' ', 'c', 'o', 'u', 'l', 'd', ' ', 'n', 'o', 't', ' ', 'b', 'e', ' ', 'r', 'e', 's', 'o', 'l', 'v', 'e', 'd', ' ', 'f', 'r', 'o', 'm', ' ', '`', '/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e', '`', ',', ' ', '`'],
+     ['`', ',', ' ', 'o', 'r', ' ', '`', 'P', 'A', 'T', 'H', '`', ')', '\n'],
      rfl⟩
-  have hpath : IsInfix (cstr% "PATH") diagEmptySearchedBody :=
-    ⟨cstr% "searched: (none — executable directory could not be resolved from `/proc/self/exe`, `argv[0]`, or `",
-     cstr% "`)\n",
+  have hpath : IsInfix (['P', 'A', 'T', 'H']) diagEmptySearchedBody :=
+    ⟨['s', 'e', 'a', 'r', 'c', 'h', 'e', 'd', ':', ' ', '(', 'n', 'o', 'n', 'e', ' ', '—', ' ', 'e', 'x', 'e', 'c', 'u', 't', 'a', 'b', 'l', 'e', ' ', 'd', 'i', 'r', 'e', 'c', 't', 'o', 'r', 'y', ' ', 'c', 'o', 'u', 'l', 'd', ' ', 'n', 'o', 't', ' ', 'b', 'e', ' ', 'r', 'e', 's', 'o', 'l', 'v', 'e', 'd', ' ', 'f', 'r', 'o', 'm', ' ', '`', '/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e', '`', ',', ' ', '`', 'a', 'r', 'g', 'v', '[', '0', ']', '`', ',', ' ', 'o', 'r', ' ', '`'],
+     ['`', ')', '\n'],
      rfl⟩
   unfold formatMissingRtShimError
   simp only [List.isEmpty_nil, ↓reduceIte]
@@ -1193,7 +1184,7 @@ theorem diag_complete_every_searched_path (searched : List PathStr) :
     simp only [hne, Bool.false_eq_true, ↓reduceIte]
     exact isInfix_append_left _ (isInfix_append_right _ hbullet)
   have hp_in_bullet : IsInfix p (renderSearchedBullet p) :=
-    isInfix_middle (cstr% "  - ") p (cstr% "\n")
+    isInfix_middle ([' ', ' ', '-', ' ']) p (['\n'])
   exact ⟨hfull, isInfix_trans hp_in_bullet hfull⟩
 
 /-- Exact order preservation: `renderSearchedBullets` decomposes along any index split
@@ -1293,10 +1284,10 @@ theorem resolveRtShim_err_fail_closed_and_complete
     let cands := collectRtShimCandidates
       inPath cwd argv0 procSelfExe pathEnv envRtObj envRtC existsFn
     (∀ c ∈ cands, existsFn c.path = false) ∧
-    IsInfix (cstr% "lib/zed/rt_shim.o") diag ∧
-    IsInfix (cstr% "share/zed/rt_shim.c") diag ∧
-    IsInfix (cstr% "ZED_RT_SHIM_OBJ") diag ∧
-    IsInfix (cstr% "ZED_RT_SHIM_C") diag ∧
+    IsInfix (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) diag ∧
+    IsInfix (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) diag ∧
+    IsInfix (['Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'O', 'B', 'J']) diag ∧
+    IsInfix (['Z', 'E', 'D', '_', 'R', 'T', '_', 'S', 'H', 'I', 'M', '_', 'C']) diag ∧
     (∀ c ∈ cands, IsInfix (renderSearchedBullet c.path) diag ∧ IsInfix c.path diag) := by
   unfold resolveRtShimWithDiagnostics at herr
   dsimp only at herr
@@ -1329,8 +1320,8 @@ theorem resolveRtShim_total_trichotomy
     (∃ diag,
       resolveRtShimWithDiagnostics
         inPath cwd argv0 procSelfExe pathEnv envRtObj envRtC existsFn = .err diag ∧
-      IsInfix (cstr% "lib/zed/rt_shim.o") diag ∧
-      IsInfix (cstr% "share/zed/rt_shim.c") diag ∧
+      IsInfix (['l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) diag ∧
+      IsInfix (['s', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) diag ∧
       ∀ c ∈ collectRtShimCandidates
           inPath cwd argv0 procSelfExe pathEnv envRtObj envRtC existsFn,
         existsFn c.path = false ∧ IsInfix c.path diag) := by
@@ -1361,75 +1352,75 @@ set_option maxRecDepth 8192
     prebuilt `/opt/zedpl/lib/zed/rt_shim.o` over `/opt/zedpl/share/zed/rt_shim.c`. -/
 theorem witness_tarball_proc_self_exe_prefers_obj :
     resolveRtShimWithDiagnostics
-      (cstr% "one.zed")
-      (cstr% "/tmp/work")
-      (cstr% "zedc")
-      (cstr% "/opt/zedpl/bin/zedc")
-      (cstr% "/usr/bin")
+      (['o', 'n', 'e', '.', 'z', 'e', 'd'])
+      (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k'])
+      (['z', 'e', 'd', 'c'])
+      (['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c'])
+      (['/', 'u', 's', 'r', '/', 'b', 'i', 'n'])
       []
       []
-      (fun p => p == cstr% "/opt/zedpl/lib/zed/rt_shim.o" ||
-                p == cstr% "/opt/zedpl/share/zed/rt_shim.c") =
-    .ok (.rtShimObj (cstr% "/opt/zedpl/lib/zed/rt_shim.o")) := rfl
+      (fun p => p == ['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'] ||
+                p == ['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) =
+    .ok (.rtShimObj (['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) := rfl
 
 /-- Witness 2: Same tarball layout when `lib/zed/rt_shim.o` is absent cleanly falls back to
     `/opt/zedpl/share/zed/rt_shim.c`. -/
 theorem witness_tarball_proc_self_exe_c_fallback :
     resolveRtShimWithDiagnostics
-      (cstr% "one.zed")
-      (cstr% "/tmp/work")
-      (cstr% "zedc")
-      (cstr% "/opt/zedpl/bin/zedc")
-      (cstr% "/usr/bin")
+      (['o', 'n', 'e', '.', 'z', 'e', 'd'])
+      (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k'])
+      (['z', 'e', 'd', 'c'])
+      (['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c'])
+      (['/', 'u', 's', 'r', '/', 'b', 'i', 'n'])
       []
       []
-      (fun p => p == cstr% "/opt/zedpl/share/zed/rt_shim.c") =
-    .ok (.rtShimSourceC (cstr% "/opt/zedpl/share/zed/rt_shim.c")) := rfl
+      (fun p => p == ['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) =
+    .ok (.rtShimSourceC (['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c'])) := rfl
 
 /-- Witness 3: Unresolved literal `"/proc/self/exe"` is rejected and falls back to `PATH`,
     resolving `/opt/clean_tarball/lib/zed/rt_shim.o`. -/
 theorem witness_literal_proc_self_exe_falls_back_to_path :
     resolveRtShimWithDiagnostics
-      (cstr% "one.zed")
-      (cstr% "/tmp/work")
-      (cstr% "zedc")
-      (cstr% "/proc/self/exe")
-      (cstr% "/usr/local/bin:/opt/clean_tarball/bin:/usr/bin")
+      (['o', 'n', 'e', '.', 'z', 'e', 'd'])
+      (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k'])
+      (['z', 'e', 'd', 'c'])
+      (['/', 'p', 'r', 'o', 'c', '/', 's', 'e', 'l', 'f', '/', 'e', 'x', 'e'])
+      (['/', 'u', 's', 'r', '/', 'l', 'o', 'c', 'a', 'l', '/', 'b', 'i', 'n', ':', '/', 'o', 'p', 't', '/', 'c', 'l', 'e', 'a', 'n', '_', 't', 'a', 'r', 'b', 'a', 'l', 'l', '/', 'b', 'i', 'n', ':', '/', 'u', 's', 'r', '/', 'b', 'i', 'n'])
       []
       []
-      (fun p => p == cstr% "/opt/clean_tarball/bin/zedc" ||
-                p == cstr% "/opt/clean_tarball/lib/zed/rt_shim.o") =
-    .ok (.rtShimObj (cstr% "/opt/clean_tarball/lib/zed/rt_shim.o")) := rfl
+      (fun p => p == ['/', 'o', 'p', 't', '/', 'c', 'l', 'e', 'a', 'n', '_', 't', 'a', 'r', 'b', 'a', 'l', 'l', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c'] ||
+                p == ['/', 'o', 'p', 't', '/', 'c', 'l', 'e', 'a', 'n', '_', 't', 'a', 'r', 'b', 'a', 'l', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) =
+    .ok (.rtShimObj (['/', 'o', 'p', 't', '/', 'c', 'l', 'e', 'a', 'n', '_', 't', 'a', 'r', 'b', 'a', 'l', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) := rfl
 
 /-- Witness 4: Windows `PATH` (`;`-delimited) with bare `zedc` finds `C:\zedpl\bin/zedc.exe`
     and resolves `C:\zedpl/lib/zed/rt_shim.o`. -/
 theorem witness_windows_path_exe_fallback :
     resolveRtShimWithDiagnostics
-      (cstr% "one.zed")
-      (cstr% "C:\\work")
-      (cstr% "zedc")
+      (['o', 'n', 'e', '.', 'z', 'e', 'd'])
+      (['C', ':', '\\', 'w', 'o', 'r', 'k'])
+      (['z', 'e', 'd', 'c'])
       []
-      (cstr% "C:\\Windows\\System32;C:\\zedpl\\bin")
+      (['C', ':', '\\', 'W', 'i', 'n', 'd', 'o', 'w', 's', '\\', 'S', 'y', 's', 't', 'e', 'm', '3', '2', ';', 'C', ':', '\\', 'z', 'e', 'd', 'p', 'l', '\\', 'b', 'i', 'n'])
       []
       []
-      (fun p => p == cstr% "C:\\zedpl\\bin/zedc.exe" ||
-                p == cstr% "C:\\zedpl/lib/zed/rt_shim.o") =
-    .ok (.rtShimObj (cstr% "C:\\zedpl/lib/zed/rt_shim.o")) := rfl
+      (fun p => p == ['C', ':', '\\', 'z', 'e', 'd', 'p', 'l', '\\', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c', '.', 'e', 'x', 'e'] ||
+                p == ['C', ':', '\\', 'z', 'e', 'd', 'p', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) =
+    .ok (.rtShimObj (['C', ':', '\\', 'z', 'e', 'd', 'p', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) := rfl
 
 /-- Witness 5: Explicit `ZED_RT_SHIM_OBJ` override takes precedence over `/proc/self/exe`
     and `PATH` candidates. -/
 theorem witness_env_override_beats_exe_dir :
     resolveRtShimWithDiagnostics
-      (cstr% "one.zed")
-      (cstr% "/tmp/work")
-      (cstr% "zedc")
-      (cstr% "/opt/zedpl/bin/zedc")
-      (cstr% "/opt/zedpl/bin")
-      (cstr% "/custom/rt_shim.o")
+      (['o', 'n', 'e', '.', 'z', 'e', 'd'])
+      (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k'])
+      (['z', 'e', 'd', 'c'])
+      (['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c'])
+      (['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'b', 'i', 'n'])
+      (['/', 'c', 'u', 's', 't', 'o', 'm', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])
       []
-      (fun p => p == cstr% "/custom/rt_shim.o" ||
-                p == cstr% "/opt/zedpl/lib/zed/rt_shim.o") =
-    .ok (.rtShimObj (cstr% "/custom/rt_shim.o")) := rfl
+      (fun p => p == ['/', 'c', 'u', 's', 't', 'o', 'm', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'] ||
+                p == ['/', 'o', 'p', 't', '/', 'z', 'e', 'd', 'p', 'l', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) =
+    .ok (.rtShimObj (['/', 'c', 'u', 's', 't', 'o', 'm', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o'])) := rfl
 
 /-- Witness 6: Stripped tarball missing both `lib/zed/rt_shim.o` and `share/zed/rt_shim.c`
     fails closed and includes BOTH `/tmp/broken/lib/zed/rt_shim.o` and
@@ -1437,40 +1428,40 @@ theorem witness_env_override_beats_exe_dir :
 theorem witness_stripped_tarball_fail_closed_complete :
     ∃ diag,
       resolveRtShimWithDiagnostics
-        (cstr% "one.zed")
-        (cstr% "/tmp/work")
-        (cstr% "zedc")
-        (cstr% "/tmp/broken/bin/zedc")
+        (['o', 'n', 'e', '.', 'z', 'e', 'd'])
+        (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k'])
+        (['z', 'e', 'd', 'c'])
+        (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c'])
         []
         []
         []
         (fun _ => false) = .err diag ∧
-      IsInfix (cstr% "/tmp/broken/lib/zed/rt_shim.o") diag ∧
-      IsInfix (cstr% "/tmp/broken/share/zed/rt_shim.c") diag := by
+      IsInfix (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) diag ∧
+      IsInfix (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) diag := by
   have herr :
       resolveRtShimWithDiagnostics
-        (cstr% "one.zed") (cstr% "/tmp/work") (cstr% "zedc")
-        (cstr% "/tmp/broken/bin/zedc") [] [] [] (fun _ => false) =
+        (['o', 'n', 'e', '.', 'z', 'e', 'd']) (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k']) (['z', 'e', 'd', 'c'])
+        (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c']) [] [] [] (fun _ => false) =
       .err (formatMissingRtShimError
         (rtShimCandidatePaths
           (collectRtShimCandidates
-            (cstr% "one.zed") (cstr% "/tmp/work") (cstr% "zedc")
-            (cstr% "/tmp/broken/bin/zedc") [] [] [] (fun _ => false)))) := rfl
+            (['o', 'n', 'e', '.', 'z', 'e', 'd']) (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k']) (['z', 'e', 'd', 'c'])
+            (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c']) [] [] [] (fun _ => false)))) := rfl
   have ⟨_, _, _, _, _, hdiag⟩ :=
     resolveRtShim_err_fail_closed_and_complete
-      (cstr% "one.zed") (cstr% "/tmp/work") (cstr% "zedc")
-      (cstr% "/tmp/broken/bin/zedc") [] [] [] (fun _ => false) herr
+      (['o', 'n', 'e', '.', 'z', 'e', 'd']) (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k']) (['z', 'e', 'd', 'c'])
+      (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c']) [] [] [] (fun _ => false) herr
   have hmem_obj :
-      .rtShimObj (cstr% "/tmp/broken/lib/zed/rt_shim.o") ∈
+      .rtShimObj (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'l', 'i', 'b', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'o']) ∈
         collectRtShimCandidates
-          (cstr% "one.zed") (cstr% "/tmp/work") (cstr% "zedc")
-          (cstr% "/tmp/broken/bin/zedc") [] [] [] (fun _ => false) := by
+          (['o', 'n', 'e', '.', 'z', 'e', 'd']) (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k']) (['z', 'e', 'd', 'c'])
+          (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c']) [] [] [] (fun _ => false) := by
     decide
   have hmem_c :
-      .rtShimSourceC (cstr% "/tmp/broken/share/zed/rt_shim.c") ∈
+      .rtShimSourceC (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 's', 'h', 'a', 'r', 'e', '/', 'z', 'e', 'd', '/', 'r', 't', '_', 's', 'h', 'i', 'm', '.', 'c']) ∈
         collectRtShimCandidates
-          (cstr% "one.zed") (cstr% "/tmp/work") (cstr% "zedc")
-          (cstr% "/tmp/broken/bin/zedc") [] [] [] (fun _ => false) := by
+          (['o', 'n', 'e', '.', 'z', 'e', 'd']) (['/', 't', 'm', 'p', '/', 'w', 'o', 'r', 'k']) (['z', 'e', 'd', 'c'])
+          (['/', 't', 'm', 'p', '/', 'b', 'r', 'o', 'k', 'e', 'n', '/', 'b', 'i', 'n', '/', 'z', 'e', 'd', 'c']) [] [] [] (fun _ => false) := by
     decide
   exact ⟨_, herr, (hdiag _ hmem_obj).2, (hdiag _ hmem_c).2⟩
 

@@ -418,7 +418,7 @@ theorem mod_two_add_two_mul_div_mod (x m : Nat) (hm : 0 < m) :
 theorem readBits_writeDenseMasked_aux (bits : Nat → Nat) (idx W val : Nat) :
     ∀ (k d : Nat), d + k = W →
       readBits (writeDenseMasked bits idx W val) (idx * W + d) k = (val / 2 ^ d) % 2 ^ k
-  | 0, d, _ => by simp [readBits]
+  | 0, d, _ => by simp [readBits, Nat.mod_one]
   | k + 1, d, hsum => by
     unfold readBits
     have hlo : idx * W ≤ idx * W + d := by omega
@@ -427,7 +427,7 @@ theorem readBits_writeDenseMasked_aux (bits : Nat → Nat) (idx W val : Nat) :
       omega
     have hbit : writeDenseMasked bits idx W val (idx * W + d) = bitAt val d := by
       unfold writeDenseMasked
-      rw [if_pos ⟨hlo, hhi⟩]
+      rw [ite_eq_left ⟨hlo, hhi⟩]
       have hsub : idx * W + d - idx * W = d := by omega
       rw [hsub]
     rw [hbit]
@@ -467,7 +467,7 @@ theorem writeDenseMasked_preserves_neighbor (bits : Nat → Nat) (idx j W val : 
     · have hgt : idx < j := by omega
       have h1 : (idx + 1) * W ≤ j * W := Nat.mul_le_mul_right W hgt
       omega
-  exact if_neg hout
+  exact ite_eq_right hout
 
 /-- Invariant (4e) (Canonical Tail-Zero Preservation): if all unused bits `b ≥ len * W`
     (in the final data word and trailing guard word) are `0`, writing any valid element
@@ -478,7 +478,7 @@ theorem writeDenseMasked_preserves_tail_zero (bits : Nat → Nat) (len idx W val
   unfold writeDenseMasked
   have hend : (idx + 1) * W ≤ len * W := Nat.mul_le_mul_right W hidx
   have hout : ¬ (idx * W ≤ b ∧ b < (idx + 1) * W) := by omega
-  rw [if_neg hout]
+  rw [ite_eq_right hout]
   exact htail b hb
 
 /-! ## Section 6: Invariant (5) — Little-Endian `u64`/`u32`/`u8` Bit Equivalence -/
