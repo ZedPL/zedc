@@ -812,13 +812,11 @@ inductive Stmt where
   | mutateScalar  (obj : VarId) (valVar : VarId)
   | ite           (cond : VarId) (tBranch fBranch : List Stmt)
   | call          (dst : VarId) (callee : FnId) (args : List VarId)
-  deriving Repr
 
 structure FnDef where
   params : List VarId
   body   : List Stmt
   retVar : VarId
-  deriving Repr
 
 abbrev Program := FnId → Option FnDef
 abbrev ModeMap := FnId → List ParamMode

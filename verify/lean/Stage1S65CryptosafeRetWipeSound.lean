@@ -110,7 +110,6 @@ def IrOp.isRet : IrOp → Bool
     dominated child blocks (mirroring `ir_cfg_cs.zed` dominator-tree DFS). -/
 inductive DomNode where
   | node (bid : BlockId) (ops : List IrOp) (children : List DomNode)
-  deriving Repr
 
 /-! ## 2. Operational Semantics: Checked Abstract Machine & Raw Hardware Model -/
 

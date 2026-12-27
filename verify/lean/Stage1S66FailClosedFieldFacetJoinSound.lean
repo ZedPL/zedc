@@ -161,7 +161,6 @@ def MAX_DEPTH : Nat := 4
 inductive FacetRes where
   | mk (valTaint : Taint) (elemTaint : Taint) (lamTaint : Taint)
        (fieldFacets : List (FieldId × FacetRes))
-  deriving Repr
 
 def FacetRes.valTaint : FacetRes → Taint
   | .mk vt _ _ _ => vt
@@ -584,7 +583,6 @@ inductive Pat where
   | var (x : VarId)
   | recPat (fields : List (FieldId × Pat))
   | tupPat (pats : List Pat)
-  deriving Repr
 
 inductive Expr where
   | lit (n : Nat) (t : Taint)
@@ -605,7 +603,6 @@ inductive Expr where
   | letE (x : VarId) (rhs : Expr) (body : Expr)
   | loopE (cond : Expr) (inits : List (FieldId × Expr))
           (updates : List (FieldId × Expr)) (iters : Nat)
-  deriving Repr
 
 /-- Concrete untagged runtime values (no taint tags inside — non-interference is
     purely semantic over concrete `Nat` payloads!). -/

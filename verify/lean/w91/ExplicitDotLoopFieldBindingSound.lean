@@ -481,7 +481,6 @@ inductive LoopStmt where
   /-- Nested block `{ local1 = e1; ...; innerStmts }` whose bare locals live in an
       isolated inner scope that never escapes to `genPrev`, outer `stepLocals`, or `outer`. -/
   | nestedBlock (blockLocals : List (Ident × Expr)) (innerStmts : List LoopStmt)
-  deriving Repr
 
 /-- Runtime state of a generation loop during step `t`. -/
 structure LoopState where

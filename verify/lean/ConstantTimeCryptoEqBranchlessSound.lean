@@ -135,7 +135,6 @@ inductive TaintShape where
   | scalar (l : SecLevel)
   | structShape (fields : List (String × TaintShape))
   | arrayShape (len : Nat) (lenSec : SecLevel) (elem : TaintShape)
-  deriving Repr
 
 /- S80 recursive taint closure: `.sec` iff any nested field, element, or length is `#secret`. -/
 mutual
@@ -168,7 +167,6 @@ inductive Val where
   | word (w : UInt64)
   | structVal (fields : List (String × Val))
   | arrayVal (elems : List Val)
-  deriving Repr
 
 /- Mathematical structural equality on `Val`. -/
 mutual
@@ -841,7 +839,7 @@ inductive ObsEvent where
   | branch   (pc : PC) (taken : Bool)
   | memLoad  (pc : PC) (addr : Addr)
   | memStore (pc : PC) (addr : Addr)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 abbrev Trace := List ObsEvent
 
@@ -882,7 +880,7 @@ inductive CTInst where
   | ctIsNonZero (dst src : Reg)
   | cmov        (dst cond tReg fReg : Reg)
   | brIf        (cond : Reg) (takenTarget : PC)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Concrete machine state for IR execution. -/
 structure MachState where

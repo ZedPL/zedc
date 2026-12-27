@@ -26,20 +26,20 @@ mutual
     | binop (op : BinOp) (lhs rhs : Expr) | ite (cond thenE elseE : Expr)
     | matchTag (scrut : Expr) (arms : MatchArms) (dflt : Expr)
     | letIn (x : Var) (rhs body : Expr) | effectRead (portId : Nat)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   inductive MatchArms where
     | nil | cons (tag : Nat) (arm : Expr) (rest : MatchArms)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 structure SurfaceFn where
   staticParam : Var
   dynParam : Var
   body : Expr
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 structure ResidualFn where
   dynParam : Var
   body : Expr
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-! ## 2. Reference Big-Step Semantics & Purity Predicate -/
 abbrev Env := Var → Option Val

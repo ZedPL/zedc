@@ -887,7 +887,6 @@ inductive S1Type where
   | tRawPtr (pointee : S1Type)
   | tPort (capId : Nat)
   | tVoid
-  deriving Repr
 
 /-- Structured compile-time error returned by C35 `lowerSerializeText`. -/
 inductive SerErr where
@@ -912,7 +911,6 @@ inductive SerPlan where
   | pAtom
   | pArr (elemPlan : SerPlan)
   | pStruct (name : List UInt8) (fieldPlans : List (List UInt8 × SerPlan))
-  deriving Repr
 
 mutual
   def SerPlan.decEq : (a b : SerPlan) → Decidable (a = b)
@@ -1155,7 +1153,6 @@ inductive S1Val where
   | vArr (elems : List S1Val)
   | vStruct (name : List UInt8) (fields : List (List UInt8 × S1Val))
   | vOpaque (kind : Nat) (rawWord : UInt64)
-  deriving Repr
 
 mutual
   def S1Val.decEq : (a b : S1Val) → Decidable (a = b)
@@ -1839,7 +1836,7 @@ inductive TopKind where
   | kAtom
   | kArr
   | kStruct
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Maps a serializable `S1Type` to its expected canonical `TopKind`. -/
 def typeTopKind : S1Type → Option TopKind

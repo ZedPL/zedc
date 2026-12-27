@@ -48,7 +48,6 @@ abbrev Heap := List Cell
 /-- Deep, address-independent observational value tree. -/
 inductive Value where
   | mk (tag : Nat) (payload : Nat) (kids : List Value)
-  deriving Repr
 
 mutual
   /-- Structural boolean equality on `Value` trees. -/

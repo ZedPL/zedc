@@ -234,13 +234,13 @@ mutual
     | letE (x : Var) (rhs body : Expr)
     | peBarrier (e : Expr)
     | jonesDispatch (scrut : Expr) (cases : CaseList) (defaultBr : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Finite-domain dispatch branch list for Jones's Trick specialization. -/
   inductive CaseList where
     | nil
     | cons (key : Int) (branch : Expr) (rest : CaseList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 mutual
@@ -1000,7 +1000,7 @@ theorem mixExpr_peBarrier_never_lit (σ : Env) (e : Expr) (v : Val) :
 structure Program where
   params : List Var
   body : Expr
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Specialization argument descriptor matching Zed's `SpecArg` (`staticVal` vs `dynamicSlot`). -/
 inductive SpecArg where

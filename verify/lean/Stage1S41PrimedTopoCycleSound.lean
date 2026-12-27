@@ -109,38 +109,31 @@ mutual
     | forExpr (iters : ExprList) (guard : OptExpr) (body : Expr)
     | withExpr (base : Expr) (updates : FieldList)
     | lambda (params : List SymId) (body : Expr)
-    deriving Repr
 
   inductive OptExpr where
     | none
     | some (e : Expr)
-    deriving Repr
 
   inductive ExprList where
     | nil
     | cons (hd : Expr) (tl : ExprList)
-    deriving Repr
 
   inductive FieldList where
     | nil
     | cons (name : SymId) (val : Expr) (tl : FieldList)
-    deriving Repr
 
   inductive MatchArmList where
     | nil
     | cons (patTag : Int) (guard : OptExpr) (body : Expr) (tl : MatchArmList)
-    deriving Repr
 
   /-- Loop-body / block statement (`#bind` with one or more targets, or `#expr`). -/
   inductive Stmt where
     | bind (targets : List VarRef) (value : Expr)
     | exprStmt (e : Expr)
-    deriving Repr
 
   inductive StmtList where
     | nil
     | cons (hd : Stmt) (tl : StmtList)
-    deriving Repr
 end
 
 /-! === PART 2: COMPLETE PRIMED-READ EXTRACTION VS. LEGACY EXTRACTOR === -/

@@ -102,7 +102,6 @@ inductive Val where
   | bool : Bool → Val
   | record : List (FieldId × Val) → Val
   | arr  : List Val → Val
-  deriving Repr
 
 mutual
   def valDecEq : (a b : Val) → Decidable (a = b)
@@ -178,7 +177,7 @@ inductive EvalRes (α : Type) where
   | ok   : α → Trace → EvalRes α
   | ret  : Val → Trace → EvalRes α
   | trap : Nat → Trace → EvalRes α
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Look up a field in an association list of record fields. -/
 def recLookup (fs : List (FieldId × Val)) (k : FieldId) : Option Val :=
@@ -469,7 +468,6 @@ inductive Expr where
   | recLit    : List (FieldId × Expr) → Expr
   | emit      : Nat → Expr → Expr
   | trap      : Nat → Expr
-  deriving Repr
 
 mutual
   def exprBeq : Expr → Expr → Bool
@@ -604,13 +602,13 @@ inductive Stmt where
   | nextBind  : VarId → Expr → Stmt        -- `x' = e;` (outer-scope loop state update)
   | effStmt   : Nat → Expr → Stmt          -- `port <- e;` (statement-level effect)
   | retStmt   : Expr → Stmt                -- `return e;` (early return)
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- A Zed block `{ s_1; ...; s_m; [tail] }`. -/
 structure Block where
   stmts : List Stmt
   tail  : Option Expr
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Zed's Four-Form block classification (`design/03-05 §2.1`) plus fail-closed diagnostics. -/
 inductive BlockForm where
@@ -912,7 +910,7 @@ structure BlockState where
   exposed : List (FieldId × Val)
   nexts   : List (VarId × Val)
   trace   : Trace
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Big-step operational semantics of a single statement inside a block. -/
 def evalStmt (st : BlockState) : Stmt → EvalRes BlockState
@@ -1651,7 +1649,7 @@ structure IfBlock where
   cond    : Expr
   thenBlk : Block
   elseBlk : Block
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Big-step operational semantics of `IfBlock`. -/
 def evalIfBlock (ρ : Env) (ib : IfBlock) : EvalRes (Val × List (VarId × Val)) :=
@@ -1734,7 +1732,7 @@ theorem if_block_dot_sugaring_sound (ρ : Env) (ib ib' : IfBlock)
 structure ForLoop where
   iterVar : VarId
   body    : Block
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Evaluate `for iterVar in xs { body }`, collecting yielded records into `.arr` and
     accumulating observable effect traces left-to-right (propagating early returns & traps). -/
@@ -1788,7 +1786,7 @@ structure InitDecl where
   var      : VarId
   initExpr : Expr
   exposed  : Bool
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- A Zed generation `loop`:
     `loop stepVar { initial ...; while cond; body }`. -/
@@ -1797,7 +1795,7 @@ structure GenLoop where
   stepVar : VarId
   cond    : Expr
   body    : Block
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Evaluate `initial` declarations left-to-right to produce the generation-0 loop state `σ_0`. -/
 def evalInits (ρ : Env) : List InitDecl → EvalRes Env

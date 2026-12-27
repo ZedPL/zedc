@@ -1478,7 +1478,6 @@ theorem exec_preserves_wellFormed (s s' : State) (prog : List Instr)
 inductive SemVal where
   | node (payload : Int) (children : List SemVal)
   | dangling
-  deriving Repr
 
 /-- Fuel-bounded recursive value snapshot evaluation. -/
 def evalVal (h : Heap) : Nat → Nat → SemVal

@@ -1829,7 +1829,6 @@ inductive HighVal where
   | hvRecord  (structId : Nat) (ws : List Word) : HighVal
   | hvClosure (symIdx : SymId) (capEnv : List (VarId × HighVal)) : HighVal
   | hvVoid                                     : HighVal
-  deriving Repr
 
 /-- Refinement relation connecting a high-level value to its lowered representation under heap `h`. -/
 def RefinesVal (h : Heap) : HighVal → LowerVal → Prop

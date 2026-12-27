@@ -103,7 +103,6 @@ inductive Val where
   | vPtr (a : Addr)
   | vRec (fields : List (FieldId × Val))
   | vUnit
-  deriving Repr
 
 -- Structural boolean equality for `Val` and record field lists.
 mutual
@@ -557,7 +556,6 @@ mutual
     | blockExpr (b : Block)
     | forExpr (iterVar : VarId) (count : Nat) (body : Block)
     | loopExpr (stateVar : VarId) (initExpr : Expr) (maxIters : Nat) (body : Block)
-    deriving Repr
 
   /-- Statements inside a Zed block (default-local `x = e;`, dot-exposed `.f = e;`, effects, control flow). -/
   inductive Stmt where
@@ -566,12 +564,10 @@ mutual
     | effectStmt (tag : EffectTag) (rhs : Expr)
     | breakIf (cond : Expr) (val : Expr)
     | returnIf (cond : Expr) (val : Expr)
-    deriving Repr
 
   /-- A Zed block: sequence of statements plus optional bare trailing expression. -/
   inductive Block where
     | mk (stmts : List Stmt) (tail : Option Expr)
-    deriving Repr
 end
 
 def Block.stmts : Block → List Stmt
@@ -786,19 +782,19 @@ inductive EvalOutcome where
   | brk (v : Val)
   | ret (v : Val)
   | err
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Outcome of evaluating a record-literal field list. -/
 inductive FieldsOutcome where
   | ok (vals : List (FieldId × Val)) (h : Heap)
   | exit (out : EvalOutcome) (h : Heap)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Outcome of executing a statement list inside a block. -/
 inductive StmtsOutcome where
   | ok (env : Env) (exposed : List (FieldId × Val)) (h : Heap)
   | exit (out : EvalOutcome) (h : Heap)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Executes a bounded `for iterVar in idx..(idx + remaining)` loop, collecting each iteration's
     value into an indexed record (or exiting early on `break` / `return`). -/

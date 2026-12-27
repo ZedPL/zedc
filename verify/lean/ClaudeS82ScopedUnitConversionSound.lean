@@ -190,7 +190,6 @@ inductive UnitTy where
   | bool     : UnitTy
   | structTy : List (String × UnitTy) → UnitTy
   | arrayTy  : UnitTy → UnitTy
-  deriving Repr
 
 mutual
   def unitTyEq : UnitTy → UnitTy → Bool

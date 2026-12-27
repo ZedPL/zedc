@@ -1031,7 +1031,6 @@ inductive Instr where
   | intRcDrop         (reg : RegId) : Instr
   | nop               : Instr
   | countedLoop2D     (rReg cReg rowsReg colsReg : RegId) (body : List Instr) : Instr
-  deriving Repr
 
 -- Structural boolean equality on `Instr` and `List Instr` for executable witnesses.
 mutual

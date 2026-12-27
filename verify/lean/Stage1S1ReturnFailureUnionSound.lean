@@ -131,7 +131,6 @@ inductive S1Ty where
   | tAtomVal (a : AtomId) (payload : S1Ty)
   | tUnion (members : List S1Ty)
   | tAlias (aid : AliasId)
-  deriving Repr
 
 /-- Exact Boolean predicate for `#any`. -/
 def S1Ty.isAny : S1Ty → Bool
@@ -318,7 +317,6 @@ inductive RVal where
   | vTuple (elems : List RVal)
   | vAtom (a : AtomId)
   | vAtomVal (a : AtomId) (payload : RVal)
-  deriving Repr
 
 /-- Machine-level tagged 2-word pair `(tag, payload)` matching `#tagged(tv, pv, ty)`
     in `zed/selfhost/stage1_driver/lower_frames.zed`.
@@ -329,7 +327,6 @@ structure TaggedWord where
   tag : Nat
   payload : RVal
   isBareAtom : Bool := false
-  deriving Repr
 
 /-- Encodes a semantic runtime value `RVal` into its canonical `TaggedWord`. -/
 def encodeTaggedWord : RVal → TaggedWord
@@ -364,7 +361,6 @@ theorem encodeTaggedWord_atomVal_tag_pos (a : AtomId) (p : RVal) :
 inductive LowerVal where
   | unboxed (v : RVal) (ty : S1Ty)
   | tagged (tw : TaggedWord) (ty : S1Ty)
-  deriving Repr
 
 /-- Static type carried by a `LowerVal`, mirroring `val_type_of` in `lower_box.zed`. -/
 def LowerVal.staticTy : LowerVal → S1Ty
@@ -917,13 +913,11 @@ theorem typesSoundCompat_rejects_atom_in_union_for_nonTagged (aenv : AliasEnv) (
 inductive RetCheckErr where
   | unhandledFailure (a : AtomId)
   | typeMismatch (got want : S1Ty)
-  deriving Repr
 
 /-- Result of `checkFnReturnCompat`. -/
 inductive RetCheckResult where
   | ok
   | err (e : RetCheckErr)
-  deriving Repr
 
 /-- Scans flattened union members `ms` for the first unhandled `#atom` or
     `#atomVal` not compatible with `retTy`, mirroring lines 154-162 of
@@ -1039,7 +1033,6 @@ inductive FnReturnOutcome where
   | returned (v : RVal)
   | rejected (e : RetCheckErr)
   | unsoundTagStripFault (leakedAtom : AtomId)
-  deriving Repr
 
 /-- Evaluates the runtime effect of emitting a non-tagged return after
     `unboxRetUnion`: if the incoming `LowerVal` was `#tagged` with a nonzero
@@ -1634,7 +1627,6 @@ theorem emitFnReturn_catchAll_rejects_uncovered_atom (aenv : AliasEnv) (fuel : N
 structure ConstMap where
   valTy : S1Ty
   entries : List (KeyId × RVal)
-  deriving Repr
 
 /-- Key lookup in a constant map's entry list, mirroring `resolve_const_map_index_key`
     in `const_map.zed:420-436`. Returns `some v` iff key `k` is statically present. -/

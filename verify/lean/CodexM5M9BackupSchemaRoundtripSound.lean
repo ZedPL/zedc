@@ -845,7 +845,6 @@ inductive JsonVal where
   | jStr (s : String)
   | jArr (xs : List JsonVal)
   | jObj (fields : List (String × JsonVal))
-  deriving Repr
 
 /-- Looks up a key in a JSON object's field list. -/
 def jsonGet (fields : List (String × JsonVal)) (key : String) : Option JsonVal :=

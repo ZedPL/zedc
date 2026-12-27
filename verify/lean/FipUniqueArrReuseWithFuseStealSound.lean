@@ -93,7 +93,6 @@ inductive PureVal where
   | pBox (fields : List PureVal)
   | pNull
   | pDangling
-  deriving Repr
 
 /-- Flat array heap object: `rc` is the reference count (`rc == 1` => unique),
     `metaFlat = true` corresponds to `meta == 0` (owned flat buffer, not a slice view),

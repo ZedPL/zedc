@@ -193,7 +193,6 @@ inductive S1Type where
   | atomTy (aid : Nat)
   | atomValTy (aid : Nat) (payload : S1Type)
   | unionTy (members : List S1Type)
-  deriving Repr
 /-- Mirrors `s1_type_is_tagged` in `s1_types.zed`: atoms, payload atoms, and unions use a 2-word
     tagged representation boxed into `S1_KIND_PAIR` when stored in a 1-word AVL key/value slot. -/
 def isTagged : S1Type → Bool
@@ -1139,20 +1138,17 @@ theorem avlDropAll_sound {h : Heap} {rep : KeyReprTag} {vRc : Bool} {t : AvlTree
 structure SetCtorArg where
   elemTy  : S1Type
   elemVal : WordVal
-  deriving Repr
 /-- A single `(k, v)` pair argument passed to `Map((k_0, v_0), ..., (k_{n-1}, v_{n-1}))`. -/
 structure MapCtorArg where
   keyTy  : S1Type
   valTy  : S1Type
   keyVal : WordVal
   valVal : WordVal
-  deriving Repr
 /-- Static compile-time diagnostics emitted by the S33 homogeneity checker. -/
 inductive S33CheckErr where
   | unclassifiedKeyType (ty : S1Type)
   | heterogeneousKeyRepr (expected actual : KeyReprTag)
   | heterogeneousValRc (expected actual : Bool)
-  deriving Repr
 /-- Checks that every type in `rest` classifies to the exact same `KeyReprTag` `expected`. -/
 def checkAllKeyReprEq (expected : KeyReprTag) : List S1Type → Except S33CheckErr Unit
   | [] => .ok ()
@@ -1307,7 +1303,6 @@ inductive CtorOutcome (α : Type) where
   | compileErr (e : S33CheckErr)
   | runtimeFault (f : FaultKind)
   | success (val : α)
-  deriving Repr
 /-- S33-checked `Set(..)` constructor: rejects heterogeneous keys at compile time;
     otherwise builds the AVL tree using the single unified `KeyReprTag`. -/
 def evalSetCtorChecked (h : Heap) (args : List SetCtorArg) :

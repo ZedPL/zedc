@@ -293,7 +293,6 @@ inductive Val where
   | vArr (elems : List Val)
   | vStruct (name : Text)
   | vVoid
-  deriving Repr
 
 /-- Concrete expressions usable inside string interpolation holes. -/
 inductive Expr where

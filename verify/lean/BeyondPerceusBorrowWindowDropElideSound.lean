@@ -278,7 +278,6 @@ inductive WindowInstr where
   | escapeStore (id : ObjId)
   | borrowWindow (id : ObjId) (body : List WindowInstr)
   | branch (cond : Bool) (thenBr : List WindowInstr) (elseBr : List WindowInstr)
-  deriving Repr
 
 /- Count how many `borrowWindow` scopes target `target` (including nested and active branch arms). -/
 mutual

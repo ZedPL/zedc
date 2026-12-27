@@ -96,7 +96,6 @@ inductive Ty where
   | atomVal (tag : Tag) (payload : Ty)
   | tuple (elems : List Ty)
   | union (members : List Ty)
-  deriving Repr
 
 /-- Concrete runtime values inhabiting `Ty`. -/
 inductive Val where
@@ -106,7 +105,6 @@ inductive Val where
   | vAtom (tag : Tag)
   | vAtomVal (tag : Tag) (payload : Val)
   | vTuple (elems : List Val)
-  deriving Repr
 
 /-- Pointwise binary relation over two equal-length lists (zero-import `Init` replacement for `Forall2`). -/
 inductive Forall2 {α β : Type} (R : α → β → Prop) : List α → List β → Prop where
@@ -145,13 +143,11 @@ inductive Pat where
   | pAtomVal (tag : Tag) (sub : Pat)
   | pTuple (subs : List Pat)
   | pOr (alts : List Pat)
-  deriving Repr
 
 /-- A single `match` arm with an optional runtime guard (`guarded = true` means `if cond`). -/
 structure MatchArm where
   pat : Pat
   guarded : Bool
-  deriving Repr
 
 /-- Exact runtime semantics of pattern matching (`PatMatches p v`). -/
 inductive PatMatches : Pat → Val → Prop where

@@ -608,7 +608,6 @@ inductive UnitTy where
   | record (fields : List (Nat × UnitTy))
   | tagged (arms : List (Nat × UnitTy))
   | fn     (params : List UnitTy) (ret : UnitTy)
-  deriving BEq, Repr
 
 -- Exact structural equality decision on `UnitTy`, proved sound and complete
 -- with respect to propositional equality `(=)`.
@@ -736,13 +735,11 @@ inductive UnitErr where
   | missingTagArm (tag : TagId)
   | interpNonPrintable (got : UnitTy)
   | fuelExhausted
-  deriving Repr
 
 /-- Total result monad for static unit inference. -/
 inductive URes (α : Type) where
   | ok (v : α)
   | err (e : UnitErr)
-  deriving Repr
 
 /-- Sound branch unit join: succeeds iff `t1 = t2`, failing closed with
     `branchMismatch` on any unit or structural disagreement. -/
@@ -1009,7 +1006,6 @@ mutual
 inductive InterpPart where
   | lit  (s : String)
   | hole (e : Expr)
-  deriving Repr
 
 /-- Expressions covering SI unit algebra, lexical scoping, compound containers,
     control flow, closures, loops, and `${...}` string interpolation. -/
@@ -1040,7 +1036,6 @@ inductive Expr where
   | call       (callee : Expr) (args : List Expr)
   | loopAcc    (idxVar accVar : VarId) (init step : Expr) (iters : Nat)
   | interp     (parts : List InterpPart)
-  deriving Repr
 
 /-- Sequential statements inside a block (evaluated strictly in source order
     with no forward-statement bleed). -/
@@ -1048,7 +1043,6 @@ inductive Stmt where
   | bind     (x : VarId) (rhs : Expr)
   | localFn  (fnVar : VarId) (params : List (VarId × UnitTy)) (retTy : UnitTy) (body : Expr)
   | exprStmt (e : Expr)
-  deriving Repr
 end
 
 /-! ## 6. Executable Static Unit Inference (`inferExpr`, `checkStmts`) -/
@@ -1354,7 +1348,6 @@ inductive AncestorFrame where
   | lambdaScope   (params : List (VarId × UnitTy))
   | localFnScope  (params : List (VarId × UnitTy))
   | loopScope     (idxVar accVar : VarId) (accTy : UnitTy)
-  deriving Repr
 
 /-- Applies one ancestor frame to the lexical scope stack.
     CRITICAL C52 INVARIANT: `blockPrefix stmts curIdx` scans ONLY `stmts.take curIdx`
@@ -2064,7 +2057,6 @@ inductive Val where
   | vRecord  (fields : List (Nat × Val))
   | vTagged  (tag : Nat) (payload : Val)
   | vClosure (captured : List (List (Nat × Val))) (params : List Nat) (body : Expr)
-  deriving Repr
 
 abbrev DynFrame := List (VarId × Val)
 abbrev DynScope := List DynFrame

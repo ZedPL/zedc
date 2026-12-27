@@ -118,7 +118,7 @@ mutual
   /-- A braced block `{ BlockBody }`. -/
   inductive Block where
     | mk (body : BlockBody)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Possibly empty block body.
       Stratification guarantees LL(2)/LR(1) determinism and zero ambiguity:
@@ -141,7 +141,7 @@ mutual
     | consBind (x : Nat) (e : Expr) (rest : BlockBody)
     | consReturn (e : Expr) (rest : BlockBody)
     | consExprSemi (e : PlainExpr) (rest : BlockBody)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Non-empty block body: guaranteed to start with a valid statement or tail
       expression token (never `}` and never `;`). -/
@@ -152,13 +152,13 @@ mutual
     | consBind (x : Nat) (e : Expr) (rest : BlockBody)
     | consReturn (e : Expr) (rest : BlockBody)
     | consExprSemi (e : PlainExpr) (rest : BlockBody)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Non-bound control-flow statement (`if` or `for`). -/
   inductive CtrlStmt where
     | ctrlIf (i : CtrlIf)
     | ctrlFor (f : CtrlFor)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Braced `if` / `else if` / `else` chain. Because branches are always braced
       blocks, there is zero dangling-else ambiguity. -/
@@ -166,12 +166,12 @@ mutual
     | ifOnly (cond : HeadExpr) (thn : Block)
     | ifElse (cond : HeadExpr) (thn : Block) (els : Block)
     | ifElseIf (cond : HeadExpr) (thn : Block) (els : CtrlIf)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Braced `for x in iter { body }` loop. -/
   inductive CtrlFor where
     | mk (var : Nat) (iter : HeadExpr) (body : Block)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Head expression allowed in `if <cond> { ... }` and `for x in <iter> { ... }`:
       cannot begin with `{`, `if`, `for`, `return`, or `;`, ensuring the opening `{`
@@ -181,7 +181,7 @@ mutual
     | lit (n : Nat)
     | neg (e : HeadExpr)
     | paren (e : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Plain primary expression (does not start with `if` or `for`). -/
   inductive PlainPrimary where
@@ -189,25 +189,25 @@ mutual
     | lit (n : Nat)
     | paren (e : Expr)
     | block (b : Block)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Plain unary expression. -/
   inductive PlainUnary where
     | prim (p : PlainPrimary)
     | neg (u : PlainUnary)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Plain additive expression (right-associated chain for clean LL parsing). -/
   inductive PlainExpr where
     | single (u : PlainUnary)
     | bin (u : PlainUnary) (op : BinOp) (rhs : PlainExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Full expression (control form or plain expression). -/
   inductive Expr where
     | ctrl (c : CtrlStmt)
     | plain (p : PlainExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 /-- Embed a `NonEmptyBody` into `BlockBody`. -/
@@ -359,18 +359,18 @@ mutual
   inductive CanonStmtList where
     | nil
     | cons (hd : CanonStmt) (tl : CanonStmtList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical optional tail expression. -/
   inductive CanonOptExpr where
     | none
     | some (e : CanonExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical block AST: optional `;` on non-bound `if`/`for` statements is erased. -/
   inductive CanonBlock where
     | mk (stmts : CanonStmtList) (tail : CanonOptExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical statement AST. -/
   inductive CanonStmt where
@@ -378,25 +378,25 @@ mutual
     | bind (x : Nat) (e : CanonExpr)
     | ret (e : CanonExpr)
     | expr (e : CanonExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical control statement/expression. -/
   inductive CanonCtrl where
     | cIf (i : CanonIf)
     | cFor (f : CanonFor)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical `if` chain. -/
   inductive CanonIf where
     | ifOnly (cond : CanonExpr) (thn : CanonBlock)
     | ifElse (cond : CanonExpr) (thn : CanonBlock) (els : CanonBlock)
     | ifElseIf (cond : CanonExpr) (thn : CanonBlock) (els : CanonIf)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical `for` loop. -/
   inductive CanonFor where
     | mk (var : Nat) (iter : CanonExpr) (body : CanonBlock)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical expression AST. -/
   inductive CanonExpr where
@@ -406,7 +406,7 @@ mutual
     | bin (lhs : CanonExpr) (op : BinOp) (rhs : CanonExpr)
     | block (b : CanonBlock)
     | ctrl (c : CanonCtrl)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 mutual
@@ -2481,7 +2481,7 @@ inductive LRState where
   | stAfterBind       -- Immediately after completing `x = expr`
   | stAfterReturn     -- Immediately after completing `return expr`
   | stAfterPlainExpr  -- Immediately after completing a `PlainExpr` in block position
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- LR(1) grammar productions reduced at statement boundaries. -/
 inductive LRProd where
@@ -2493,14 +2493,14 @@ inductive LRProd where
   | prodReturnSemi        -- Stmt -> `return` Expr `;`
   | prodExprSemi          -- Stmt -> PlainExpr `;`
   | prodPlainTail         -- BlockBody -> PlainExpr (tail before `}`)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Deterministic LR(1) action table entry (single-valued: zero SR/RR conflicts). -/
 inductive LRAction where
   | shift (next : LRState)
   | reduce (prod : LRProd)
   | reject (err : ParseErr)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Total deterministic LR(1) action table `lrAction(state, lookahead)` for Zed's
     updated semicolon grammar. -/
@@ -3259,7 +3259,7 @@ inductive NaiveBody where
   | emptySemi (rest : NaiveBody)
   | ctrlNoSemi (c : CtrlStmt) (rest : NaiveBody)
   | ctrlWithSemi (c : CtrlStmt) (rest : NaiveBody)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def yieldNaiveBody : NaiveBody → List Tok
   | .empty => []
@@ -3285,7 +3285,7 @@ theorem neg_ctrl_empty_stmt_makes_optional_semi_ambiguous :
 inductive NaiveBoundIf where
   | bindThenNeg (x : Nat) (i : CtrlIf) (y : Nat)
   | bindSub (x : Nat) (i : CtrlIf) (y : Nat)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def yieldNaiveBoundIf : NaiveBoundIf → List Tok
   | .bindThenNeg x i y => [.ident x, .eq] ++ yieldCtrlIf i ++ [.minus, .ident y, .semi]
@@ -3308,7 +3308,7 @@ theorem neg_ctrl_omitted_semi_on_bound_if_ambiguous :
 inductive NaiveNonBoundInfix where
   | stmtThenUnaryNeg (i : CtrlIf) (y : Nat)
   | exprIfMinus (i : CtrlIf) (y : Nat)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def yieldNaiveNonBoundInfix : NaiveNonBoundInfix → List Tok
   | .stmtThenUnaryNeg i y => yieldCtrlIf i ++ [.minus, .ident y, .semi]

@@ -79,7 +79,6 @@ inductive S1Type where
   | atomValTy (a : AtomId) (payload : S1Type)
   | unionTy (members : List S1Type)
   | fnTy (params : List S1Type) (ret : S1Type)
-  deriving Repr
 
 /-- Structural decidable equality for `S1Type` (explicitly defined for nested `List S1Type`). -/
 def beqS1Type : S1Type → S1Type → Bool
@@ -782,7 +781,6 @@ inductive LowerVal where
   | lvRcPtr (addr : Addr) (ty : S1Type)
   | lvTagged (tv : Nat) (pv : WordVal) (ty : S1Type)
   | lvRawPairAddrLeak (pairAddr : Addr) (declTy : S1Type)
-  deriving Repr
 
 /-- Returns `true` iff `lv` is a raw `S1_KIND_PAIR*` heap-address leak. -/
 def isRawPairLeak : LowerVal → Bool

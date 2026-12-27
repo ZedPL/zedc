@@ -889,7 +889,6 @@ inductive Stmt where
   | rcDrop (r : Reg)
   | rcDropTagged (tagR payR : Reg) (mode : TaggedDropMode)
   | ifTagEq (tagR : Reg) (expected : Tag) (thenBranch elseBranch : List Stmt)
-  deriving Repr
 
 /-- Concrete execution state: SSA register file + Perceus RC heap. -/
 structure State where

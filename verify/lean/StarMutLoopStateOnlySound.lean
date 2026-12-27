@@ -95,7 +95,7 @@ mutual
     | forExpr (binder : VarId) (iter : Expr) (guard : OptExpr) (stmts : StmtList) (tail : OptExpr)
     | lambda (param : VarId) (body : Expr)
     | matchExpr (scrut : Expr) (armPat : VarId) (armGuard : OptExpr) (armBody : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Zed statement AST (`bind`, `primedBind`, `initial`, `whileStmt`, `exprStmt`). -/
   inductive Stmt where
@@ -109,19 +109,19 @@ mutual
     | whileStmt (cond : Expr)
     /-- Expression statement `e;`. -/
     | exprStmt (e : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Statement sequence inside a block or loop body. -/
   inductive StmtList where
     | nil
     | cons (hd : Stmt) (tl : StmtList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Optional expression (block tail or guard). -/
   inductive OptExpr where
     | none
     | some (e : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 -- ============================================================================
@@ -201,7 +201,7 @@ inductive PlaceHop where
   | annotated
   | withFacet (arg : Expr)
   | withoutFacet
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Peels projection, facet, and annotation wrappers from a `*.` receiver (`ckmw_peel_mut_root`). -/
 def peelMutRoot : Expr → Expr

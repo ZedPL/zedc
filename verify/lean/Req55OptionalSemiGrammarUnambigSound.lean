@@ -26,16 +26,16 @@ mutual
     | ifStmt (cond : Atom) (thenB : CstStmts) (hasSemi : Bool)
     | forStmt (binder : Nat) (dom : Atom) (body : CstStmts) (hasSemi : Bool)
     | bindStmt (lhs : Nat) (rhs : Expr) | exprStmt (e : Atom)
-    deriving DecidableEq, Repr
-  inductive CstStmts where | nil | cons (hd : CstStmt) (tl : CstStmts) deriving DecidableEq, Repr
+    deriving DecidableEq
+  inductive CstStmts where | nil | cons (hd : CstStmt) (tl : CstStmts) deriving DecidableEq
 end
 
 mutual
   inductive CanonStmt where
     | ifStmt (cond : Atom) (thenB : CanonStmts) | forStmt (binder : Nat) (dom : Atom) (body : CanonStmts)
     | bindStmt (lhs : Nat) (rhs : Expr) | exprStmt (e : Atom)
-    deriving DecidableEq, Repr
-  inductive CanonStmts where | nil | cons (hd : CanonStmt) (tl : CanonStmts) deriving DecidableEq, Repr
+    deriving DecidableEq
+  inductive CanonStmts where | nil | cons (hd : CanonStmt) (tl : CanonStmts) deriving DecidableEq
 end
 
 /-! ## 2. Token Yield, Optional-Semicolon Erasure, and Fuel Measures -/

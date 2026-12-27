@@ -164,7 +164,6 @@ inductive S1Type where
   | tAlias    (id : Nat) : S1Type
   | tVoid     : S1Type
   | tAny      : S1Type
-  deriving Repr
 
 /-- Alias environment mapping `#alias(id)` to its target `S1Type`. -/
 abbrev AliasEnv := Nat → Option S1Type

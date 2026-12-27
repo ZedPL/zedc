@@ -90,7 +90,6 @@ inductive S1Ty where
   | recordTy  (fields : List (FieldName × S1Ty)) : S1Ty
   | unionTy   (members : List S1Ty)            : S1Ty
   | aliasTy   (an : TyName)                    : S1Ty
-  deriving Repr
 
 /- Structural equality decision procedure for nested inductive `S1Ty`. -/
 mutual
@@ -1335,7 +1334,7 @@ structure StructLayout where
   name           : TyName
   fields         : List (FieldName × S1Ty)
   isScalar1Field : Bool
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Module struct table. -/
 abbrev StructEnv := List StructLayout
@@ -1567,7 +1566,7 @@ inductive UniqueFieldState where
   | empty
   | agreed (pos : Nat) (ty : S1Ty)
   | conflict
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Step one struct layout into the unique-field agreement state.
     Rejects 1-field scalarized structs (`isScalar1Field = true`) and any offset or type mismatch. -/
@@ -1809,7 +1808,7 @@ structure PendingClosure where
   capNames   : List VarId
   capTys     : List S1Ty
   retTy      : S1Ty
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Fail-closed static capture type lifting: lifts every free variable `v ∈ caps` from `env`
     and rejects unbound or `#any`-tainted captures instead of falling back to `.any`. -/
@@ -2165,7 +2164,7 @@ inductive RepKind where
   | repRcObj     -- Perceus RC-managed heap object (struct, array, map, str, atomVal, record, union)
   | repRcClosure -- Perceus RC-managed closure pair `(code_ptr, env_ptr)` (`REP_TAG[#rc_closure] = 7`)
   | repTaggedAny -- `#any` dynamic boxed/erased fallback representation (eliminated by v19a!)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Maps a static `S1Ty` to its compiled representation class.
     Crucially, `.any` is the SOLE type that falls back to `.repTaggedAny`. -/
@@ -2247,7 +2246,6 @@ inductive RtVal where
   | vAtomVal (tag : AtomTag) (payload : RtVal)
   | vClosure (cid : ClosureId) (envVals : List RtVal)
   | vRecord  (fields : List (FieldName × RtVal))
-  deriving Repr
 
 /-- Whether a runtime value is an RC-managed heap pointer at runtime. -/
 def RtVal.isRcHeap (senv : StructEnv) : RtVal → Bool
@@ -2462,7 +2460,7 @@ structure AuditSite where
   atomTag      : AtomTag
   recFields    : List FieldName
   inCryptosafe : Bool
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Fail-closed audit finding modeling `AnyLeakSite` in `check_any_audit.zed`. -/
 structure AnyLeakFinding where
@@ -2473,13 +2471,13 @@ structure AnyLeakFinding where
   actualTy     : S1Ty
   suggestedTy  : S1Ty
   inCryptosafe : Bool
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Fail-closed audit verdict modeling `AnyAuditVerdict`. -/
 inductive AuditVerdict where
   | clean
   | findings (fs : List AnyLeakFinding)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Checks whether `ty` is an `#atomVal(_, #record(_))` whose payload remained RC-boxed. -/
 def isAtomRecordPayload (aliases : AliasEnv) (fuel : Nat) (ty : S1Ty) : Bool :=

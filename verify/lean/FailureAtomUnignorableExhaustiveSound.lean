@@ -309,14 +309,12 @@ inductive Expr where
   | coerceToPure (e : Expr) (t : BaseTy)
   | handleElse   (scrut fallback : Expr)
   | handleMatch  (scrut : Expr) (okVar : Nat) (okBody : Expr) (arms : MatchArms)
-  deriving Repr
 
 /-- Sequence of failure-atom `match` arms, optionally terminated by a catch-all wildcard `_ -> body`. -/
 inductive MatchArms where
   | nil
   | cons     (tag : AtomId) (body : Expr) (rest : MatchArms)
   | wildcard (body : Expr)
-  deriving Repr
 end
 
 /-- Explicit failure-atom tags listed in `MatchArms` (before any `wildcard`). -/

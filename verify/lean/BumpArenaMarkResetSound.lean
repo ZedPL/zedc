@@ -259,7 +259,6 @@ inductive ValTree where
   | scalar (v : Int)
   | node (payload : Int) (children : List ValTree)
   | dangling
-  deriving Repr
 
 /-- Fuel-bounded deep dereference of a location into a `ValTree`. -/
 def evalLocTree (h : Heap) (a : BumpArena) : Nat → Loc → ValTree

@@ -84,7 +84,6 @@ inductive S1Type where
   | atomValTy (a : AtomId) (payload : S1Type)
   | unionTy (members : List S1Type)
   | fnTy (params : List S1Type) (ret : S1Type)
-  deriving Repr
 
 mutual
   /-- Decidable structural equality for `S1Type`. -/
@@ -592,7 +591,6 @@ inductive LamExpr where
   | letExpr (x : VarId) (rhs : LamExpr) (body : LamExpr)
   | elseHandle (body : LamExpr) (handledAtom : AtomId) (fallback : LamExpr)
   | lamExpr (params : List (VarId × S1Type)) (body : LamExpr)
-  deriving Repr
 
 /-! ============================================================================
     PART 3: BODY-FIRST LAMBDA RETURN TYPE INFERENCE & FAILURE-ATOM PRESERVATION

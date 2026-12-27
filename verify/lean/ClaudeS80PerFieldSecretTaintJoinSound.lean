@@ -209,7 +209,6 @@ inductive Val where
   | vTuple  (a b : Val)
   | vRecord (f0 f1 : Val)
   | vArray  (elems : List Val)
-  deriving Repr
 
 /-- Structural boolean equality on concrete values (`==` in operational semantics). -/
 def valBeq : Val → Val → Bool

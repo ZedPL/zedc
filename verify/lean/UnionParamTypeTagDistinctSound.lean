@@ -54,7 +54,6 @@ inductive ParamType where
   | tAtom (name : String)
   | tAtomVal (name : String) (payload : ParamType)
   | tUnion (members : List ParamType)
-  deriving Repr
 
 /-- `n`-fold nested array constructor `[... [t] ...]`. -/
 def nestArray : Nat → ParamType → ParamType
@@ -629,7 +628,6 @@ def evalIs (v : TaggedVal) (expectedTag : Nat) : Bool :=
 structure MatchArm (α : Type) where
   targetTy : ParamType
   result : α
-  deriving Repr
 
 /-- Operational semantics of `match (a is T)` returning the first matching arm's result. -/
 def evalMatchIs {α : Type} (tagOf : ParamType → Nat) (v : TaggedVal) :

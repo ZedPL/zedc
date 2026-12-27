@@ -100,7 +100,6 @@ inductive Expr where
   | recordLit : List (FieldId × Expr) → Expr
   | emitExpr  : Nat → Expr → Expr
   | trapExpr  : Nat → Expr
-  deriving Repr
 
 /- Decidable structural equality for `Expr` and `List (FieldId × Expr)`. -/
 mutual
@@ -132,20 +131,17 @@ inductive Stmt where
   | exprStmt   : Expr → Stmt
   | returnStmt : Expr → Stmt
   | breakStmt  : Option Expr → Stmt
-  deriving Repr
 
 /-- Core Zed block: a sequence of statements plus an optional trailing bare expression. -/
 structure Block where
   stmts : List Stmt
   tail  : Option Expr
-  deriving Repr
 
 /-- Core Zed `for x in 0..count { ... }` construct. -/
 structure ForSpec where
   iterVar : VarId
   count   : Nat
   body    : Block
-  deriving Repr
 
 /-- Core Zed `loop i { ... }` construct with explicit initial exposed fields,
     termination guard expression, fuel bound, and per-iteration step block. -/
@@ -155,7 +151,6 @@ structure LoopSpec where
   initFields : List (FieldId × Expr)
   guard      : Expr
   stepBody   : Block
-  deriving Repr
 
 /-- Static four-form block classification aligned with `zed/selfhost/check/block_check/dot_assign.zed`. -/
 inductive BlockForm where
@@ -465,7 +460,6 @@ inductive Val where
   | vUnit : Val
   | vRec  : List (FieldId × Val) → Val
   | vList : List Val → Val
-  deriving Repr
 
 /-- Variable environment mapping `VarId` to `Option Val`. -/
 abbrev Env := VarId → Option Val
@@ -483,13 +477,11 @@ inductive EvalOutcome where
   | ret  : Val → EvalOutcome
   | brk  : Option Val → EvalOutcome
   | trap : Nat → EvalOutcome
-  deriving Repr
 
 /-- Full big-step evaluation result: outcome plus observable effect trace. -/
 structure EvalRes where
   outcome : EvalOutcome
   trace   : Trace
-  deriving Repr
 
 /-! ### Canonical Sorted Record Algebra -/
 

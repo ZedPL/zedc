@@ -1399,7 +1399,7 @@ mutual
     | kHop : PosMatQuery n → Nat → PosMatQuery n
     | boundedStar : PosMatQuery n → Nat → PosMatQuery n
     | diagMask : PosVecQuery n → PosMatQuery n
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Positive vector-valued graph query AST (frontiers, degrees, vertex masks). -/
   inductive PosVecQuery (n : Nat) : Type where
@@ -1414,7 +1414,7 @@ mutual
     | rowSum : PosMatQuery n → PosVecQuery n
     | colSum : PosMatQuery n → PosVecQuery n
     | diagExtract : PosMatQuery n → PosVecQuery n
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 /-- Positive scalar-valued graph query AST (point-to-point, trace, total weight, inner product). -/
@@ -1429,7 +1429,7 @@ inductive PosScalarQuery (n : Nat) : Type where
   | innerProd : PosVecQuery n → PosVecQuery n → PosScalarQuery n
   | sadd : PosScalarQuery n → PosScalarQuery n → PosScalarQuery n
   | smul : PosScalarQuery n → PosScalarQuery n → PosScalarQuery n
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 mutual
   /-- Evaluate a positive matrix query over an arbitrary semiring `α`. -/

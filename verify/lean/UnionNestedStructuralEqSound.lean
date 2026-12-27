@@ -170,7 +170,6 @@ inductive Ty where
   | tuple (fields : List Ty) : Ty
   | array (elem : Ty) : Ty
   | union (members : List Ty) : Ty
-  deriving Repr
 
 -- Structural boolean equality on `Ty` with full `LawfulBEq` proofs.
 mutual
@@ -564,7 +563,6 @@ inductive EqDesc where
   | arr (elem : EqDesc) : EqDesc
   | box (fields : List EqDesc) : EqDesc
   | tag (arms : List (Nat × EqDesc)) : EqDesc
-  deriving Repr
 
 /-- Numeric leaf/kind tag exported into `.rodata` for an `EqDesc`. -/
 def EqDesc.rodataTag : EqDesc → Int
@@ -812,7 +810,6 @@ inductive SemVal where
   | svTuple (fields : List SemVal) : SemVal
   | svArr (elems : List SemVal) : SemVal
   | svTagged (tag : Nat) (payload : SemVal) : SemVal
-  deriving Repr
 
 -- Mathematical structural equality on `SemVal` with IEEE-754 `f64BitsEq` on floats.
 mutual

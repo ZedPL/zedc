@@ -30,9 +30,9 @@ mutual
 inductive Stmt where
   | noop | assign (x : Var) (e : Expr) | writeStdout (e : Expr) | seq (s1 s2 : Stmt)
   | ite (cond : Expr) (tBranch eBranch : Stmt) | matchStmt (scrut : Expr) (arms : MatchArms)
-  | loop (cond : Expr) (body : Stmt) deriving Repr
+  | loop (cond : Expr) (body : Stmt)
 inductive MatchArms where
-  | defaultArm (body : Stmt) | arm (tag : Nat) (body : Stmt) (rest : MatchArms) deriving Repr
+  | defaultArm (body : Stmt) | arm (tag : Nat) (body : Stmt) (rest : MatchArms)
 end
 abbrev SrcLoopStep := Expr → Stmt → Env → Trace → Env × Trace
 mutual
@@ -117,10 +117,10 @@ inductive TokStmt where
   | writeStdout (e : Expr) (tIn tOut : TokVar) | seq (s1 s2 : TokStmt)
   | ite (cond : Expr) (tThen tElse tJoin : TokVar) (bThen bElse : TokStmt)
   | matchStmt (scrut : Expr) (tJoin : TokVar) (arms : TokArms)
-  | loop (tEntry tHdr tBodyOut tExit : TokVar) (cond : Expr) (body : TokStmt) deriving Repr
+  | loop (tEntry tHdr tBodyOut tExit : TokVar) (cond : Expr) (body : TokStmt)
 inductive TokArms where
   | defaultArm (tOut : TokVar) (body : TokStmt)
-  | arm (tag : Nat) (tOut : TokVar) (body : TokStmt) (rest : TokArms) deriving Repr
+  | arm (tag : Nat) (tOut : TokVar) (body : TokStmt) (rest : TokArms)
 end
 abbrev TokLoopStep := TokVar → TokVar → TokVar → TokVar → Expr → TokStmt → TokState → TokState
 mutual

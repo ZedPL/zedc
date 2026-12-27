@@ -128,7 +128,7 @@ inductive Tok where
   | ident (id : VarId)
   | intLit (n : Int)
   | op (o : BinOp)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-! ### Stratified Concrete Syntax Tree (CST)
     The CST is stratified so that:
@@ -153,12 +153,12 @@ mutual
   /-- A braced block `{ <body?> }`. -/
   inductive BlockCST where
     | mk (body : BlockBodyCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Optional block body. -/
   inductive BlockBodyCST where
     | empty
     | nonEmpty (ne : NonEmptyBodyCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Non-empty sequence of statements optionally ending in a tail expression. Crucially, there is NO empty `;` statement constructor. -/
   inductive NonEmptyBodyCST where
     /-- Non-bound `if` or `for` statement with optional trailing `;` (`hasSemi`), followed by the remaining block body (which can NEVER begin with `;`). -/
@@ -179,28 +179,28 @@ mutual
     | recTail (fields : RecFieldsCST)
     /-- Tail block `{ ... }` directly before `}`. -/
     | blockTail (blk : BlockCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Non-bound control statements (`if` / `for`). -/
   inductive CtrlStmtCST where
     | ifStmt (c : CtrlIfCST)
     | forStmt (f : CtrlForCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Braced `if` statement/expression: `if (cond) { thenBlk } [else { elseBlk }]`.
       Requiring parenthesized condition and braced blocks eliminates dangling-else
       and condition-brace ambiguity completely. -/
   inductive CtrlIfCST where
     | ifOnly (cond : PlainExprCST) (thenBlk : BlockCST)
     | ifElse (cond : PlainExprCST) (thenBlk : BlockCST) (elseBlk : BlockCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Braced `for` statement/expression: `for x in (bound) { bodyBlk }`. -/
   inductive CtrlForCST where
     | mk (iter : VarId) (bound : PlainExprCST) (bodyBlk : BlockCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Non-empty comma-separated record literal fields `f1: e1, ..., fn: en`. -/
   inductive RecFieldsCST where
     | single (f : FieldId) (e : ExprCST)
     | cons (f : FieldId) (e : ExprCST) (rest : RecFieldsCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- Plain expressions that never start with `kwIf`, `kwFor`, `lBrace`, `semi`, `rBrace`, `dot`, `kwReturn`, `kwBreak`, or `ident :: eq`. -/
   inductive PlainExprCST where
     | intLit (n : Int)
@@ -209,7 +209,7 @@ mutual
     | bin (op : BinOp) (lhs : PlainExprCST) (rhs : PlainExprCST)
     | alloc (e : PlainExprCST)
     | eff (tag : EffectId) (e : PlainExprCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   /-- General expression (used on RHS of `=`, in `return`, in record fields, in parens). -/
   inductive ExprCST where
     | plain (e : PlainExprCST)
@@ -217,7 +217,7 @@ mutual
     | recLit (fields : RecFieldsCST)
     | ifExpr (c : CtrlIfCST)
     | forExpr (f : CtrlForCST)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 /-! ### Exact Token Yields for CST Nodes -/
@@ -1991,7 +1991,7 @@ inductive LRAction where
   | reduce (prod : LRProd)
   | accept
   | error
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 /-- Total deterministic LR(1) action table at statement boundaries.
     Notice:
     1. In `sBlockStart`, `Tok.semi` maps strictly to `.error` (hard empty-`;` rejection).
@@ -2121,7 +2121,6 @@ mutual
     | recLit (fields : List (FieldId × CanonExpr))
     | ifExpr (cond : CanonExpr) (thenBlk : CanonBlock) (elseBlk : Option CanonBlock)
     | forExpr (iter : VarId) (bound : CanonExpr) (bodyBlk : CanonBlock)
-    deriving Repr
   inductive CanonStmt where
     | localBind (x : VarId) (rhs : CanonExpr)
     | dotSet (f : FieldId) (rhs : CanonExpr)
@@ -2130,10 +2129,8 @@ mutual
     | exprStmt (e : CanonExpr)
     | retStmt (e : CanonExpr)
     | brkStmt
-    deriving Repr
   inductive CanonBlock where
     | mk (stmts : List CanonStmt) (tail : Option CanonExpr)
-    deriving Repr
 end
 
 /-! Erase CST into canonical AST, completely erasing `hasSemi` on non-bound `if`/`for`. -/
@@ -2395,7 +2392,6 @@ inductive Val where
   | vUnit
   | vPtr (addr : Addr)
   | vRec (fields : List (FieldId × Val))
-  deriving Repr
 /-- Lexical environment mapping variable/field identifiers to runtime values. -/
 abbrev Env := List (VarId × Val)
 def Env.lookup : Env → VarId → Option Val
@@ -2454,7 +2450,6 @@ structure HeapObj where
   drops : Nat
   live : Bool
   payload : Val
-  deriving Repr
 /-- Exact Perceus conservation invariant for a single heap object: `rc + drops = 1 + dups` and `live = true ↔ rc > 0`. -/
 def HeapObj.wf (o : HeapObj) : Prop :=
   o.rc + o.drops = 1 + o.dups ∧ (o.live = true ↔ o.rc > 0)
@@ -2462,7 +2457,6 @@ def HeapObj.wf (o : HeapObj) : Prop :=
 structure Heap where
   objs : List HeapObj
   trace : List EffectId
-  deriving Repr
 def Heap.wf (h : Heap) : Prop :=
   ∀ o ∈ h.objs, o.wf
 def Heap.empty : Heap := ⟨[], []⟩
@@ -2538,21 +2532,18 @@ inductive EvalOutcome where
   | brk
   | ret (v : Val)
   | err
-  deriving Repr
 
 inductive FieldsOutcome where
   | ok (fs : List (FieldId × Val))
   | brk
   | ret (v : Val)
   | err
-  deriving Repr
 
 inductive StmtsOutcome where
   | next (env : Env) (dotFields : List (FieldId × Val))
   | brk
   | ret (v : Val)
   | err
-  deriving Repr
 
 /-! Total fuel-indexed big-step operational semantics on `CanonExpr` / `CanonStmt` / `CanonBlock`. -/
 mutual

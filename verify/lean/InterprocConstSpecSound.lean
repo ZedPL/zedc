@@ -559,7 +559,6 @@ inductive Expr where
   | mkClosure (codeId : FuncId) (captures : List Expr) : Expr
   | callDirect (callee : FuncId) (args : List Expr) : Expr
   | callIndirect (fnExpr : Expr) (args : List Expr) : Expr
-  deriving Repr
 
 mutual
   /-- Kernel-reducible structural decidable equality for nested inductive `Expr`. -/
@@ -680,12 +679,12 @@ structure FuncDef where
   isCryptosafe : Bool
   paramSecs    : List SecLevel
   body         : Expr
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Module / program as a list of function definitions. -/
 structure Program where
   funcs : List FuncDef
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Lookup a function definition by `FuncId`. -/
 def Program.lookup (prog : Program) (fid : FuncId) : Option FuncDef :=
@@ -1787,7 +1786,7 @@ structure CanonicalBodyKey where
   survArity    : Nat
   isCryptosafe : Bool
   body         : Expr
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Lookup helper for association lists. -/
 def assocLookup {K V : Type} [DecidableEq K] (k : K) : List (K × V) → Option V
@@ -1812,7 +1811,7 @@ structure CloneTable where
   l2Cache        : List (CanonicalBodyKey × FuncId)
   perCalleeCount : List (FuncId × Nat)
   clones         : List FuncDef
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Empty clone table starting fresh clone IDs at `baseId`. -/
 def CloneTable.empty (baseId : FuncId) : CloneTable :=

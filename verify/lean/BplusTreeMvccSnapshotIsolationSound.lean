@@ -152,7 +152,6 @@ structure LeafSlot where
 inductive BPlusNode where
   | leaf (slots : List LeafSlot)
   | internal (seps : List Key) (children : List BPlusNode)
-  deriving Repr
 
 /-- Find a key's version chain in a list of leaf slots. -/
 def findSlot (k : Key) : List LeafSlot → Option (List Version)
@@ -978,7 +977,6 @@ structure DbState where
   nextTxId : TxId
   txTable : TxTable
   tree : BPlusNode
-  deriving Repr
 
 /-- Initial empty database state. -/
 def DbState.init : DbState :=

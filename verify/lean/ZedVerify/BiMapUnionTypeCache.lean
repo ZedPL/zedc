@@ -67,12 +67,10 @@ inductive TyNode where
   | unit | bool | int | atom (sym : Option Nat) | array (elem : TyNode)
   | map (key val : TyNode) | bimap (key val : TyNode) (total : Bool)
   | union (arms : List TyNode) | unknown
-  deriving Repr
 
 inductive ZirTy where
   | unit | bool | int | atom (sym : Option Nat) | array (elem : ZirTy)
   | map (key val : ZirTy) | union (arms : List ZirTy) | unknown
-  deriving Repr
 
 -- Classifies a `ZirTy` into `ValueRepr`, mirroring `ZirType::value_repr`.
 mutual

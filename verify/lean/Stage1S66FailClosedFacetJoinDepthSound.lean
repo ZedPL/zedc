@@ -459,7 +459,6 @@ inductive FacetTree where
   | mk (valTaint elemTaint lamTaint : Taint)
        (valUnit elemUnit lamUnit : UnitObl)
        (fields : List (FieldId × FacetTree))
-  deriving Repr
 
 def FacetTree.valTaint : FacetTree → Taint
   | .mk vt _ _ _ _ _ _ => vt
@@ -2657,7 +2656,6 @@ inductive Pat where
   | lit (n : Nat)
   | recordPat (ps : List (FieldId × Pat))
   | tuplePat (ps : List Pat)
-  deriving Repr
 
 /-- Core Stage 1 expression IR covering records, nested field projections,
     tuples, tuple projections, `if`, `match`, `let`-pattern destructuring,
@@ -2678,7 +2676,6 @@ inductive Expr where
   | app (fn arg : Expr)
   | array (es : List Expr)
   | index (arr idx : Expr)
-  deriving Repr
 
 /-- Abstract facet environment mapping variables to `FacetTree`. -/
 abbrev AEnv := List (VarId × FacetTree)
@@ -3114,7 +3111,6 @@ inductive OVal where
   | tupVal (sec : Bool) (unit : UnitObl) (es : List OVal)
   | arrVal (sec : Bool) (unit : UnitObl) (es : List OVal)
   | closVal (sec : Bool) (unit : UnitObl) (bodySec : Bool) (bodyUnit : UnitObl)
-  deriving Repr
 
 def OVal.liftObl (sec : Bool) (u : UnitObl) : OVal → OVal
   | .scalar n s u0 => .scalar n (sec || s) (u.join u0)

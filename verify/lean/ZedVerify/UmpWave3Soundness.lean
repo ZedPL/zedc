@@ -31,7 +31,6 @@ inductive ZirTy where
   | atom (tag : Nat)
   | unknown
   | union (arms : List ZirTy)
-  deriving Repr
 
 /-- Value origin classification matching `prim_meta::value_may_be_atom`. -/
 inductive ValOrigin where
@@ -46,7 +45,6 @@ inductive ValOrigin where
 structure ValDesc where
   origin : ValOrigin
   fact : Option ZirTy
-  deriving Repr
 
 -- Structural check mirroring the iterative worklist in `value_may_be_atom`.
 mutual
@@ -615,7 +613,6 @@ inductive ArenaUse where
   | tupleMake (out : Nat)
   | tupleGet (out : Nat) (needsRc : Bool) (outUses : List ArenaUse)
   | other
-  deriving Repr
 
 /-- Non-retaining leaf read predicate for `TupleGet` RC-managed outputs. -/
 def isArrayReadUse : ArenaUse → Bool

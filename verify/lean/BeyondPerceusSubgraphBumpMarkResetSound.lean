@@ -140,7 +140,6 @@ inductive Op where
   | load        (dst ptrReg : Reg)
   | storeLocal  (ptrReg valReg : Reg)
   | nested      (dst : Reg) (body : List Op) (retReg : Reg)
-  deriving Repr
 abbrev RegFile := Reg → Val
 abbrev TyEnv   := Reg → Ty
 

@@ -93,7 +93,6 @@ inductive S1Type where
   | fnTy     (arity : Nat)
   | alias    (name : String)
   | union    (members : List S1Type)
-  deriving Repr
 
 mutual
   /-- Structural boolean equality for `S1Type` (handles nested `List S1Type`). -/
@@ -197,7 +196,7 @@ instance : DecidableEq S1Type := fun a b =>
 inductive LowerVal where
   | scalar (ty : S1Type) (tag : Int)
   | arr    (elemTy : S1Type) (len : Nat) (id : Nat)
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Static type of a `LowerVal`, modeling `val_type_of`. -/
 def valTypeOf : LowerVal → S1Type
@@ -1836,14 +1835,14 @@ structure FnSig where
   paramTypes : List S1Type
   hasDefault : List Bool
   isForeign  : Bool := false
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Stage 1 module environment for call dispatch (`lower_call.zed:461-491`). -/
 structure ModuleEnv where
   aliases  : AliasEnv
   fns      : List FnSig
   foreigns : List FnSig
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Checks that every evaluated argument `avs[i]` at written index `i` is type-compatible
     with the formal parameter slot `plan.argToSlot[i]` of `sig`.
@@ -1905,7 +1904,7 @@ inductive CallDispatchOutcome where
   | callUserFn         (fidx : Nat)
   | callForeignFn      (sig : FnSig)
   | errAmbiguousCall   (cname : String)
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Exact structural mirror of `finish_call_emit` (`lower_call.zed:461-491`). -/
 def finishCallEmit (me : ModuleEnv) (cname : String) (isAtomCtor : Bool)
@@ -2195,7 +2194,6 @@ inductive AstTy where
   | orTy  (members : List AstTy)
   | atom  (tag : String)
   | other
-  deriving Repr
 
 /-- Predicate matching `#atom(_)` / `#atomApply(_)` in `arrow_pns_from_ty`. -/
 def AstTy.isAtom : AstTy → Bool
@@ -2239,7 +2237,6 @@ structure StructFieldMeta where
   structName : String
   fieldName  : String
   fieldTy    : AstTy
-  deriving Repr
 
 /-- Resolves arrow parameter names for struct field `fnm` (optionally scoped to
     `sname`), failing closed (`none`) if two matching structs disagree on parameter
@@ -2269,7 +2266,7 @@ inductive FnValExpr where
   | ifJoin      (thenBr elseBr : FnValExpr)
   | blockTail   (tail : FnValExpr)
   | annotated   (inner : FnValExpr)
-  | opaque
+  | opaqueExpr
   deriving Repr
 
 /-- Lifted closure metadata entry (`PendingClosure` in `lower_call_ambig.zed:462-466`). -/
@@ -2283,7 +2280,6 @@ inductive LocalBindMeta where
   | typedParam (ty : AstTy)
   | exprBind   (annTy : Option AstTy) (rhs : FnValExpr)
   | localFn    (pns : List String)
-  deriving Repr
 
 /-- Environment for function-value parameter-name resolution. -/
 structure FnValEnv where
@@ -2293,7 +2289,6 @@ structure FnValEnv where
   bindings   : List (String × LocalBindMeta)
   fnRetTys   : List (String × AstTy)
   fields     : List StructFieldMeta
-  deriving Repr
 
 def lookupPendingClosure : List PendingClosureMeta → Nat → Option (List String)
   | [], _ => none
@@ -2340,7 +2335,7 @@ def fnvalPnsFromExpr (fenv : FnValEnv) : Nat → FnValExpr → Option (List Stri
       | _, _             => none
   | fuel + 1, .blockTail tail =>
       fnvalPnsFromExpr fenv fuel tail
-  | _ + 1, .opaque => none
+  | _ + 1, .opaqueExpr => none
 
 /-- Full priority-chain resolution of callee parameter names in
     `reorder_fnval_call_args` (`lower_call_ambig.zed:462-472`):

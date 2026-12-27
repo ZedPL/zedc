@@ -1656,7 +1656,6 @@ inductive SroaInst where
   | binOp (dst : RegId) (op : BinOp) (r1 r2 : RegId)
   | ite (condReg : RegId) (thenBranch elseBranch : List SroaInst)
   | repeatLoop (iters : Nat) (body : List SroaInst)
-  deriving Repr
 
 /-- SSA scalar register file. -/
 abbrev RegEnv := RegId → Val

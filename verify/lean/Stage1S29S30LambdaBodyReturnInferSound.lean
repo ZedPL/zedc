@@ -78,7 +78,6 @@ inductive S1Type where
   | atomTy (a : AtomId)
   | atomValTy (a : AtomId) (payload : S1Type)
   | unionTy (members : List S1Type)
-  deriving Repr
 
 /-- Structural boolean equality on `S1Type`. -/
 def s1TypeEq : S1Type → S1Type → Bool
@@ -824,7 +823,6 @@ inductive LamExpr where
   | earlyReturn (val : LamExpr)
   | seq (first : LamExpr) (second : LamExpr)
   | elseHandle (target : LamExpr) (handlers : List (AtomId × LamExpr)) (requireAll : Bool)
-  deriving Repr
 
 /-- Merge an optional remaining type with a list of handler result types. -/
 def mergeOptionalWithList (base : Option S1Type) (hs : List S1Type) : Option S1Type :=
@@ -1286,7 +1284,6 @@ inductive Val where
   | vMap (entries : List (Val × Val))
   | vAtom (a : AtomId)
   | vAtomVal (a : AtomId) (payload : Val)
-  deriving Repr
 
 /-- Static-to-dynamic typing relation `ValHasType v ty`. -/
 inductive ValHasType : Val → S1Type → Prop where
@@ -2133,7 +2130,6 @@ structure LambdaDecl where
   params : List (VarId × S1Type)
   declaredRet : Option S1Type
   body : LamExpr
-  deriving Repr
 
 /-- Extend a `TypeEnv` with lambda parameter bindings. -/
 def extendEnv (base : TypeEnv) : List (VarId × S1Type) → TypeEnv

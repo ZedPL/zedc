@@ -88,7 +88,6 @@ inductive Val where
   | int (n : Int)
   | arr (xs : List Val)
   | pair (a b : Val)
-  deriving Repr
 
 def ValInTy : RangeTy → Val → Prop
   | .int r, .int n => r.contains n = true

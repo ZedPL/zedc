@@ -1032,7 +1032,6 @@ inductive Stmt where
   | whileNz (condReg : Nat) (body : List Stmt)
   | callUnion (dst : Nat) (fid : Nat) (uArg xArg : Nat)
   | callUnboxed (dstTag dstPay : Nat) (fid : Nat) (argTag argPay xArg : Nat)
-  deriving Repr
 
 /-- Function calling convention: either a boxed 1-register union ABI (`paramU -> retU`)
     or a scalarized 2-register `(tag, payload)` ABI (`(paramTag, paramPay) -> (retTag, retPay)`). -/
@@ -1048,7 +1047,6 @@ structure FnDef where
   abi      : FnAbi
   exported : Bool
   body     : List Stmt
-  deriving Repr
 
 abbrev Prog := List FnDef
 

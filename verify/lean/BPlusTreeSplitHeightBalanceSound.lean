@@ -347,7 +347,6 @@ theorem findEntry_insertEntry_other (e : Entry) (k : Nat) (xs : List Entry)
 inductive BNode where
   | leaf (entries : List Entry) : BNode
   | internal (keys : List Nat) (children : List BNode) : BNode
-  deriving Repr
 
 /-- Minimum keys in any non-root node for B+Tree order `t ≥ 2`. -/
 def minKeys (t : Nat) : Nat := t - 1
@@ -465,7 +464,6 @@ def ValidOccupancy (t : Nat) : Bool → BNode → Prop
 structure BPlusTree where
   root : BNode
   height : Nat
-  deriving Repr
 
 /-- The empty B+Tree (single empty root leaf at height 0). -/
 def emptyTree : BPlusTree :=
@@ -732,7 +730,6 @@ structure SplitResult where
   left : BNode
   sep : Nat
   right : BNode
-  deriving Repr
 
 /-- B+Tree leaf split: partitions an overfull leaf (`2 * t` entries) into two halves
     of `t` entries each, copying up the right half's minimum key as the separator. -/
@@ -948,7 +945,6 @@ theorem splitInternal_bounded {t : Nat} {lo hi : Option Nat}
 inductive InsertResult where
   | intact (node : BNode) : InsertResult
   | split (left : BNode) (sep : Nat) (right : BNode) : InsertResult
-  deriving Repr
 
 mutual
   /-- Insert an entry into a B+Tree node, splitting if it becomes overfull (`2 * t` keys). -/

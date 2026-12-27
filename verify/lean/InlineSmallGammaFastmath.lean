@@ -22,10 +22,10 @@ mutual
     | gamma (cond tp : Nat) (tBody : RvsdgBlock) (tRes ep : Nat) (eBody : RvsdgBlock) (eRes out : Nat)
     | theta (init lp : Nat) (body : RvsdgBlock) (condVar nextVar out : Nat)
     | callFastMath (mode : FloatMode) (isPreludeWrapper : Bool) (arg out : Nat)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   inductive RvsdgBlock where
     | nil | cons (head : RvsdgNode) (tail : RvsdgBlock)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 /-! ### 1. Arm-Isolated `val_map` Cloning (`zed/selfhost/opt/inline_small.zed` & `zed/selfhost/opt/inline_small.zed`) -/

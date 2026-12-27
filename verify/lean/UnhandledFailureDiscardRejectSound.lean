@@ -77,7 +77,6 @@ inductive S1Type where
   | atomVal (id : AtomId) (payload : S1Type)
   | tuple (elems : List S1Type)
   | union (members : List S1Type)
-  deriving Repr
 
 /-- Flattens nested union types into their member list (`s1_union_members_env`). -/
 def flattenUnion : S1Type → List S1Type
@@ -553,7 +552,6 @@ inductive Val where
   | vAtom (id : AtomId)
   | vAtomVal (id : AtomId) (payload : Val)
   | vTuple (elems : List Val)
-  deriving Repr
 
 /-- Extracts the runtime atom tag if `v` is an atom value. -/
 def valAtomId? : Val → Option AtomId
@@ -646,7 +644,6 @@ inductive WildStepRes where
   | earlyReturn (v : Val)
   /-- FAULT: a failure atom `a` from a hybrid or multi-atom union was silently dropped! -/
   | silentFailureDrop (a : AtomId)
-  deriving Repr
 
 /--
   Fault-instrumented operational semantics for a wildcard discard `_ = v` of static type `ety`
@@ -760,7 +757,7 @@ theorem execWildDiscard_sound {retTy ety : S1Type} {guard : WildGuard} {v : Val}
 inductive BindTarget where
   | wild
   | name (x : VarId)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Static typing environment mapping bound variables to their full `S1Type`. -/
 abbrev TyEnv := List (VarId × S1Type)
@@ -825,7 +822,6 @@ inductive BindStepRes where
   | earlyReturn (v : Val)
   | silentFailureDrop (a : AtomId)
   | runtimeArityFault
-  deriving Repr
 
 /-- Executes one lowered target `(bt, g)` on value `v` of type `ty`. -/
 def execOneTarget (bt : BindTarget) (g : WildGuard) (ty : S1Type) (v : Val) (env : ValEnv) :
@@ -1172,7 +1168,6 @@ inductive BlockStmt where
   | bareExpr (exprTy : S1Type) (alwaysReturns : Bool)
   | ret (exprTy : S1Type)
   | brk
-  deriving Repr
 
 /-- Extracts loose failure atoms from `ty` strictly by type (`loose_atoms_of`). -/
 def looseAtomsOf (ty : S1Type) : List AtomId :=

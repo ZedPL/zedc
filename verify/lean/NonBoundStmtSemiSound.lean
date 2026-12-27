@@ -123,7 +123,7 @@ mutual
     | empty
     | tail (e : PlainExpr)
     | cons (s : Stmt) (rest : BlockBody)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive Stmt where
     | nonBoundIf (c : CtrlIf)
@@ -131,24 +131,24 @@ mutual
     | bind (name : Nat) (rhs : Expr)
     | ret (val : Expr)
     | plainExpr (e : PlainExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive CtrlIf where
     | ifOnly (cond : HeadExpr) (thenBlk : BlockBody)
     | ifElseBlk (cond : HeadExpr) (thenBlk : BlockBody) (elseBlk : BlockBody)
     | ifElseIf (cond : HeadExpr) (thenBlk : BlockBody) (elseIf : CtrlIf)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive CtrlFor where
     | mk (binder : Nat) (iter : HeadExpr) (body : BlockBody)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive PlainPrimary where
     | ident (n : Nat)
     | intLit (n : Nat)
     | paren (e : Expr)
     | block (b : BlockBody)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive PlainExpr where
     | plainTerm (p : PlainPrimary) (args : CallArgs)
@@ -156,7 +156,7 @@ mutual
     | negTerm (u : UnaryExpr)
     | negBin (u : UnaryExpr) (op : BinOp) (rhs : AddExpr)
     | ifThenElse (cond : HeadExpr) (thenE : HeadExpr) (elseE : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive Primary where
     | ident (n : Nat)
@@ -165,33 +165,33 @@ mutual
     | block (b : BlockBody)
     | ctrlIf (c : CtrlIf)
     | ctrlFor (f : CtrlFor)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive CallArgs where
     | nil
     | cons (arg : Expr) (rest : CallArgs)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive UnaryExpr where
     | call (p : Primary) (args : CallArgs)
     | neg (u : UnaryExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive AddExpr where
     | single (u : UnaryExpr)
     | bin (u : UnaryExpr) (op : BinOp) (rest : AddExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive Expr where
     | add (a : AddExpr)
     | ifThenElse (cond : HeadExpr) (thenE : HeadExpr) (elseE : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive HeadExpr where
     | ident (n : Nat)
     | intLit (n : Nat)
     | paren (e : Expr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 /-! ### Token Yield (CFG Serialization) -/
@@ -2195,7 +2195,7 @@ inductive LRAction where
   | reduce (prod : LRProd)
   | accept
   | error (err : ParseErr)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Total LR(1) action table for statement boundaries:
     - `stBlockStart`: rejects `.semi` fail-closed (`.strayEmptySemi`).
@@ -2341,7 +2341,7 @@ inductive RelaxedBoundNoSemiStmt where
   | bindWithSemi (name : Nat) (rhs : Expr)
   | bindNoSemi (name : Nat) (rhs : Expr)
   | plainExpr (e : PlainExpr)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def yieldRelaxedBoundStmt : RelaxedBoundNoSemiStmt → List Tok
   | .bindWithSemi n rhs => [.ident n, .eq] ++ yieldExpr rhs ++ [.semi]
@@ -2400,7 +2400,7 @@ theorem neg_ctrl_omitted_semi_on_bound_for_call_ambiguous :
 inductive RelaxedNonBoundContStmt where
   | nonBoundIf (c : CtrlIf)
   | anyExprStmt (e : Expr)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def yieldRelaxedNonBoundContStmt : RelaxedNonBoundContStmt → List Tok
   | .nonBoundIf c => yieldCtrlIf c
@@ -2433,7 +2433,7 @@ theorem neg_ctrl_nonbound_if_continuation_ambiguous :
 inductive RelaxedOptSemiStmt where
   | nonBoundIf (c : CtrlIf) (withSemi : Bool)
   | emptySemi
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 def yieldRelaxedOptSemiStmt : RelaxedOptSemiStmt → List Tok
   | .nonBoundIf c false => yieldCtrlIf c

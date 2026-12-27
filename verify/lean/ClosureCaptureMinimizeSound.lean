@@ -109,13 +109,11 @@ mutual
     | fnRef : FnId → Val
     | pair  : Val → Val → Val
     | clos  : VarId → CapEnv → Expr → Val
-    deriving Repr
 
   /-- Flat association list of captured variable bindings. -/
   inductive CapEnv where
     | nil  : CapEnv
     | cons : VarId → Val → CapEnv → CapEnv
-    deriving Repr
 end
 
 /-- Lift a compile-time constant literal to a runtime value. -/

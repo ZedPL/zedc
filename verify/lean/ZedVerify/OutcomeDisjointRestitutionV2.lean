@@ -68,10 +68,10 @@ mutual
   inductive ElseExpr where
     | retCur | setOp (idx : Nat) (val : Int)
     | guardAtom (cond : Bool) (a : Atom) (next : ElseExpr)
-    | elseMulti (body : ElseExpr) (arms : ElseArms) deriving Repr
+    | elseMulti (body : ElseExpr) (arms : ElseArms)
   inductive ElseArms where
     | propagate | defaultArm (d : ElseExpr)
-    | arm (pat : Atom) (handler : ElseExpr) (rest : ElseArms) deriving Repr
+    | arm (pat : Atom) (handler : ElseExpr) (rest : ElseArms)
 end
 
 def ElseArms.lookup : ElseArms → Atom → Option ElseExpr

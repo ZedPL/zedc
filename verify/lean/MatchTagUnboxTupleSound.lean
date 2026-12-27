@@ -1198,7 +1198,6 @@ inductive Stmt where
   | rcDropTagged    : Reg → Reg → UnionSchema → Stmt
   | matchTag        : Reg → List (TagId × List Stmt) → List Stmt → Stmt
   | matchUnboxedTag : Reg → List (TagId × List Stmt) → List Stmt → Stmt
-  deriving Repr
 
 /-- Extract integer from `Val` (0 on non-integer). -/
 def Val.asInt : Val → Int

@@ -130,7 +130,6 @@ inductive FallbackExpr where
   | pairLit (fst snd : FallbackExpr)
   | atomLit (tag : AtomTag)
   | ellipsisPlaceholder
-  deriving Repr
 
 -- Surface syntax renderer for fallback expressions.
 mutual

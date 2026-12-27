@@ -125,12 +125,12 @@ mutual
     | eLet (val : Expr) (body : Expr)
     | ePerform (eff : EffectId) (arg : Expr)
     | eUseCap (cap : CapId) (arg : Expr)
-    deriving Repr, DecidableEq
+    deriving DecidableEq
 
   inductive ExprList where
     | nil
     | cons (hd : Expr) (tl : ExprList)
-    deriving Repr, DecidableEq
+    deriving DecidableEq
 end
 
 /-- A single top-level declaration inside a Zed module. -/
@@ -143,7 +143,7 @@ structure Decl where
   caps : List CapId
   inlineConst : Option ConstVal
   body : Expr
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-- Complete source unit of a Zed module (interface + private helpers + bodies). -/
 structure ModuleSource where
@@ -151,7 +151,7 @@ structure ModuleSource where
   abi : AbiTag
   deps : List ModId
   decls : List Decl
-  deriving Repr, DecidableEq
+  deriving DecidableEq
 
 /-! ## Part 3: Canonical `.zedi` Export-Signature Extraction -/
 

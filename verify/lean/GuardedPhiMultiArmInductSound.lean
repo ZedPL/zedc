@@ -595,7 +595,6 @@ inductive BackedgeTree where
   | leaf (arm : BackedgeArm) : BackedgeTree
   | selectNode (thenBranch elseBranch : BackedgeTree) : BackedgeTree
   | innerPhi (branches : List BackedgeTree) : BackedgeTree
-  deriving Repr
 
 /-- Flattens a nested `BackedgeTree` into a flat list of `BackedgeArm`s. -/
 def flattenBackedgeTree : BackedgeTree → List BackedgeArm

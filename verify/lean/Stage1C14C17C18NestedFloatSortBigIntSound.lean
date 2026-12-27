@@ -975,7 +975,6 @@ inductive SVal where
   | vMap    : (entries : List (SVal × SVal)) → SVal
   | vSet    : (elems : List SVal) → SVal
   | vUnion  : (unionTag : Nat) → (variantTag : Nat) → (payload : SVal) → SVal
-  deriving Repr
 
 /-- Canonicalized structural value representation: every `F64` is projected via `f64Canon`
     (`-0.0 ≡ +0.0`, all `NaN` payloads unified) and every `RatVal` is GCD-reduced via `ratReduce`. -/
@@ -991,7 +990,6 @@ inductive SValCanon where
   | cMap    : (entries : List (SValCanon × SValCanon)) → SValCanon
   | cSet    : (elems : List SValCanon) → SValCanon
   | cUnion  : (unionTag : Nat) → (variantTag : Nat) → (payload : SValCanon) → SValCanon
-  deriving Repr
 
 /-- Constructor discriminant tag of `SValCanon` for total-order comparison. -/
 def SValCanon.tag : SValCanon → Nat

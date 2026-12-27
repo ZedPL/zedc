@@ -505,7 +505,6 @@ inductive WasmInstr where
   | i64RemSRaw
   | i64TruncSatF64S
   | ifElse (thenBody : List WasmInstr) (elseBody : List WasmInstr)
-  deriving Repr
 
 mutual
   def step (instr : WasmInstr) (st : WasmState) : EvalResult WasmState :=

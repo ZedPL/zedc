@@ -1116,7 +1116,6 @@ inductive Cond where
   | not (c : Cond)
   | and (c1 c2 : Cond)
   | or (c1 c2 : Cond)
-  deriving Repr
 
 /-- Stage 1 integer expression AST covering local variables, cross-module imported
     constants, imported function calls, imported struct fields, arithmetic,
@@ -1138,19 +1137,16 @@ inductive Expr where
   | letBind (v : VarId) (rhs body : Expr)
   | elseFallback (primary fallback : Expr)
   | matchInt (scrut : Expr) (arms : MatchArms) (defaultArm : Expr)
-  deriving Repr
 
 /-- Mutual inductive argument list for structural recursion (zero `WellFounded.fix`). -/
 inductive ExprList where
   | nil
   | cons (head : Expr) (tail : ExprList)
-  deriving Repr
 
 /-- Mutual inductive `match` arm list for structural recursion (zero `WellFounded.fix`). -/
 inductive MatchArms where
   | nil
   | cons (pat : Int) (body : Expr) (rest : MatchArms)
-  deriving Repr
 end
 
 /-- Failure-choice oracle for `elseFallback`: `true` takes `primary`, `false` takes `fallback`. -/

@@ -266,7 +266,6 @@ inductive ZType where
   | record (fields : List (FieldId × ZType))
   | union (members : List ZType)
   | fn (param : ZType) (ret : ZType)
-  deriving Repr
 
 /-- Runtime Zed values corresponding to `ZType`.
     A function value `.vFn pSrc rSrc fid` carries its verified closure signature
@@ -281,7 +280,6 @@ inductive ZVal where
   | vMap (entries : List (ZVal × ZVal))
   | vRecord (fields : List (FieldId × ZVal))
   | vFn (paramTy : ZType) (retTy : ZType) (fnId : FnId)
-  deriving Repr
 
 /-- Lookup a field's type in a record/struct type definition. -/
 def lookupFieldType : List (FieldId × ZType) → FieldId → Option ZType
@@ -1405,7 +1403,6 @@ inductive ReceiverKind where
   | builtinMap
   | builtinSet
   | userStruct (fields : List (FieldId × ZType))
-  deriving Repr
 
 /-- Built-in collection length range `[0..=MAX_LEN_BND]`. -/
 def builtinLenRange : IntRange := IntRange.closed 0 MAX_LEN_BND

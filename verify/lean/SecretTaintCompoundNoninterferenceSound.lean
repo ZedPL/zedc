@@ -131,7 +131,6 @@ inductive TShape where
   | struct (fields : List (Nat × TShape))
   | array  (lenLbl : Label) (elem : TShape)
   | map    (domLbl : Label) (keyLbl : Label) (val : TShape)
-  deriving Repr
 
 mutual
   /-- Recursive S80 taint closure: `.sec` iff any nested field, slot, length, key, or value
@@ -507,7 +506,6 @@ inductive Val where
   | vStruct (fields : List (Nat × Val))
   | vArray  (elems : List Val)
   | vMap    (entries : List (Int × Val))
-  deriving Repr
 
 /-- Truthiness coercion for conditionals and loops. -/
 def valTruthy : Val → Bool
@@ -1164,7 +1162,6 @@ inductive Expr where
   | lt        (e1 e2 : Expr)
   | le        (e1 e2 : Expr)
   | ifExpr    (cond eThen eElse : Expr)
-  deriving Repr
 
 /-- Imperative statements with control-flow branches, pattern matching, loops,
     public output emission, and interprocedural calls. -/
@@ -1178,14 +1175,12 @@ inductive Stmt where
   | forArray   (x : VarId) (arr : Expr) (body : Stmt)
   | emitPublic (e : Expr)
   | callStmt   (dst : VarId) (fn : FnId) (arg : Expr)
-  deriving Repr
 
 /-- Concrete function definition for interprocedural calls. -/
 structure FnDef where
   paramVar : VarId
   body     : Stmt
   retExpr  : Expr
-  deriving Repr
 
 /-- Function table mapping function IDs to concrete definitions. -/
 abbrev FnTable := FnId → FnDef

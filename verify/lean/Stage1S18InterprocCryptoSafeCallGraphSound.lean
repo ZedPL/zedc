@@ -875,7 +875,6 @@ inductive Expr where
   | allocFor   (bound body : Expr)
   | letBind    (x : SymId) (rhs body : Expr)
   | call       (kind : CallKind) (recv? : Option Expr) (args : List (Option SymId × Expr))
-  deriving Repr
 
 /-- Multi-module workspace specialized to `Expr` bodies. -/
 abbrev ExprWorkspace := Workspace Expr

@@ -122,7 +122,24 @@ inductive S1Type where
 inductive RtVal where
   | vInt (n : Int) | vF64 (bits : Int) | vStr (id : Nat)
   | vBool (b : Bool) | vAtom (tag : Nat) | vArr (elems : List RtVal)
-  deriving BEq, Repr
+
+mutual
+def RtVal.beq : RtVal → RtVal → Bool
+  | .vInt a, .vInt b => a == b
+  | .vF64 a, .vF64 b => a == b
+  | .vStr a, .vStr b => a == b
+  | .vBool a, .vBool b => a == b
+  | .vAtom a, .vAtom b => a == b
+  | .vArr a, .vArr b => RtVal.beqList a b
+  | _, _ => false
+
+def RtVal.beqList : List RtVal → List RtVal → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => RtVal.beq x y && RtVal.beqList xs ys
+  | _, _ => false
+end
+
+instance : BEq RtVal := ⟨RtVal.beq⟩
 
 def valHasType (v : RtVal) : S1Type → Bool
   | .any              => true
@@ -274,7 +291,7 @@ theorem canUnboxMonomorphic_sound {xs : List RtVal} {scrutTy e : S1Type}
 inductive ExtractRes where
   | matched (binds : List (Nat × RtVal)) (restSlice : Option (Nat × List RtVal))
   | noMatch | runtimeFault
-  deriving BEq, Repr
+  deriving BEq
 
 def extractElemUnderAbi (emitKind : CallEmitKind) (xs : List RtVal) (k : Nat)
     (rdxGarbage : Int) : Option RtVal :=

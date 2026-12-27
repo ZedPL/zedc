@@ -36,7 +36,6 @@ def isSubtype (sub sup : Ty) : Bool :=
 inductive RtVal where
   | vInt (n : Int) | vF64 (bits : Int) | vStr (id : Nat)
   | vBool (b : Bool) | vAtom (tag : Nat) | vArr (elems : List RtVal)
-  deriving BEq, Repr
 def valHasType (v : RtVal) : Ty → Bool
   | .any => true
   | .scalar .int => match v with | .vInt _ => true | _ => false
@@ -91,7 +90,6 @@ theorem valHasType_unionMerge_right {v : RtVal} {a b : Ty}
   · simp [beq_false_of_ne hab, valHasType, h]
 structure BoxedArr where
   elems : List (ReprKind × RtVal)
-  deriving BEq, Repr
 structure ArrShape where
   elemTy : Ty
   staticLen : Option Nat
@@ -283,7 +281,6 @@ inductive ArrExpr where
   | emptyArr | arrLit (elemTy : Ty) (items : List RtVal) | var (idx : Nat)
   | push (recv : ArrExpr) (val : RtVal) (valTy : Ty) (allowMix : Bool)
   | ifElse (cond : Bool) (thenBr elseBr : ArrExpr)
-  deriving Repr
 def checkArrExpr (tenv : List ArrShape) (expected : Option Ty) : ArrExpr → Option ArrShape
   | .emptyArr => some (typeEmptyArr expected)
   | .arrLit et xs => if xs.all (fun x => valHasType x et) then some ⟨et, some xs.length⟩ else none

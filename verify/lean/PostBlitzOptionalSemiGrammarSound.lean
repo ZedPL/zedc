@@ -87,7 +87,6 @@ inductive Stmt where
   | fieldPrime (x : Nat) (rhs : Expr)
   | ifStmt (cond : Expr) (thenB : List Stmt) (elseB : Option (List Stmt))
   | forStmt (var : Nat) (iter : Expr) (body : List Stmt)
-  deriving Repr
 
 /-- Canonical token emitter for expressions. -/
 def emitExpr : Expr → List Tok

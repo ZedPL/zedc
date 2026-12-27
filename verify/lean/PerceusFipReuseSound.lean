@@ -1053,7 +1053,6 @@ def allocFresh (h : Heap) (bound : Nat) (tag : Nat) (fields : List FieldVal) : A
 inductive SemVal where
   | scalar (v : Int)
   | ctor   (tag : Nat) (args : List SemVal)
-  deriving Repr
 
 /-- Helper lifting an optional field evaluator across a list of fields. -/
 def evalFieldList (f : FieldVal → Option SemVal) : List FieldVal → Option (List SemVal)

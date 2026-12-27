@@ -529,7 +529,6 @@ inductive BodyStmt where
   | breakHere (cond : Bool)
   | nestedLoop (innerBody : List BodyStmt)
   | otherStmt
-  deriving Repr
 
 /-- Strictly loop-depth-0 check: returns `true` iff a `breakHere` appears at
     depth `0` BEFORE the first `bindExposed target` (never descending into `nestedLoop`). -/

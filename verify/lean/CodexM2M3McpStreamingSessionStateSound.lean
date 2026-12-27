@@ -477,7 +477,7 @@ def preloadOneFile (fs : FileMap) (rawPath : String) (sess : McpServerSession) :
 
 /-- Typed JSON-RPC 2.0 MCP request variants handled by `run_mcp_stdio_stream`. -/
 inductive McpRequest where
-  | initialize (id : Nat)
+  | initReq (id : Nat)
   | ping (id : Nat)
   | notification (method : String)
   | patchApply (id : Nat) (req : PatchApplyReq)
@@ -517,7 +517,7 @@ def stepMcpRequest (hashFn : String → String) (fs : FileMap) (sess : McpServer
     (req : McpRequest) : McpServerSession × McpResponse :=
   let s1 := preloadRequestFiles fs req sess
   match req with
-  | .initialize id => (s1, .okInit id)
+  | .initReq id => (s1, .okInit id)
   | .ping id => (s1, .okPing id)
   | .notification _ => (s1, .emptyNotification)
   | .malformed => (s1, .err none (-32700) "parse error")

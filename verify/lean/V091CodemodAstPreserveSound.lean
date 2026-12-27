@@ -133,28 +133,28 @@ mutual
     | matchExpr    (scrut : SurfExpr) (tag : TagId) (patVar : Var) (matchArm defaultArm : SurfExpr)
     | loopExpr     (idxVar : Option Var) (inits : LoopInitList) (cond : SurfExpr)
                    (body : SurfStmtList) (resultField : Var)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Record / struct / `with` field entry (either punned `{ acc: }` or explicit `{ acc: e }`). -/
   inductive SurfField where
     | punField      (field : Var)
     | explicitField (field : Var) (val : SurfExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive SurfFieldList where
     | nil
     | cons (hd : SurfField) (tl : SurfFieldList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Single `initial` declaration in a `loop` header. -/
   inductive LoopInit where
     | mk (kind : LoopInitKind) (name : Var) (initExpr : SurfExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive LoopInitList where
     | nil
     | cons (hd : LoopInit) (tl : LoopInitList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Surface statement AST carrying explicit `hasSemi : Bool` flags to model
       trailing `;` stripping on non-bound `if`/`for` vs. mandatory `;` on all other statements. -/
@@ -168,12 +168,12 @@ mutual
     | dotMutCall      (x : Var) (method : MethodId) (arg : SurfExpr) (hasSemi : Bool)
     | returnStmt      (val : SurfExpr) (hasSemi : Bool)
     | exprStmt        (expr : SurfExpr) (hasSemi : Bool)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive SurfStmtList where
     | nil
     | cons (hd : SurfStmt) (tl : SurfStmtList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 /-- Extracts all dotted `initial .f` field names from a `LoopInitList`. -/
@@ -901,17 +901,17 @@ mutual
     | matchExpr    (scrut : CoreExpr) (tag : TagId) (patVar : Var) (matchArm defaultArm : CoreExpr)
     | loopExpr     (idxVar : Option Var) (inits : CoreLoopInitList) (cond : CoreExpr)
                    (body : CoreStmtList) (resultField : Var)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive CoreFieldList where
     | nil
     | cons (field : Var) (val : CoreExpr) (tl : CoreFieldList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive CoreLoopInitList where
     | nil
     | cons (kind : LoopInitKind) (name : Var) (initExpr : CoreExpr) (tl : CoreLoopInitList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   /-- Canonical Core Statement AST:
       - Erases `hasSemi` completely (purely surface punctuation).
@@ -927,12 +927,12 @@ mutual
     | mutPrivLoop  (x : Var) (method : MethodId) (arg : CoreExpr)
     | returnStmt   (val : CoreExpr)
     | exprStmt     (expr : CoreExpr)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 
   inductive CoreStmtList where
     | nil
     | cons (hd : CoreStmt) (tl : CoreStmtList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 mutual

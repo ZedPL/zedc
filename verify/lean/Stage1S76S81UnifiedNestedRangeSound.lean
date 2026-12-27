@@ -960,7 +960,6 @@ inductive UExpr where
   | strInterp (parts : List UExpr)
   | loopCall (varId : Nat) (init step : AExpr) (iters : Nat) (calleeId : Nat)
   | secretGuardCall (condIsSecret : Bool) (arg : AExpr) (calleeId : Nat)
-  deriving Repr
 
 /-- Evaluation outcome distinguishing safe execution from compile-time-preventable faults. -/
 inductive EvalRes where

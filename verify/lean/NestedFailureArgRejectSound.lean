@@ -84,7 +84,6 @@ inductive Ty where
   | tStruct (name : Nat) (fields : List (Nat × Ty))
   | tLambda (params : List Ty) (ret : Ty)
   | tUnion (members : List Ty)
-  deriving Repr
 
 /-- Returns `true` iff a type is one of the 5 boundary failure atom types. -/
 def isBoundaryAtomTy : Ty → Bool
@@ -356,7 +355,6 @@ inductive Val where
   | vMap (entries : List (Val × Val))
   | vStruct (name : Nat) (fields : List (Nat × Val))
   | vLambda (paramTys : List Ty) (retVal : Val)
-  deriving Repr
 
 /-- Outermost call-site boundary coercion (`coerceBoundary`):
     - If the outermost value is a boundary failure atom (`#outOfBounds`, `#notFound`,

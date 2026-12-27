@@ -501,7 +501,6 @@ inductive CsExpr where
   | bin (op : BinArithOp) (lhs rhs : CsExpr)
   | ifExpr (cond : CsExpr) (thenB elseB : CsExpr)
   | matchExpr (sel : CsExpr) (arms : List CsExpr)
-  deriving Repr
 
 /-- Full AST node count. -/
 def astSize : CsExpr → Nat
@@ -1228,7 +1227,6 @@ structure LoopInitBind where
   initExpr      : CsExpr
   isPrimed      : Bool
   updateExpr    : Option CsExpr
-  deriving Repr
 def updateStaticEnv (senv : StaticEnv) (x : VarId) (m : StaticMeta) : StaticEnv :=
   fun y => if y == x then m else senv y
 def updateConcreteEnv (cenv : ConcreteEnv) (x : VarId) (v : Int) : ConcreteEnv :=

@@ -1122,7 +1122,6 @@ inductive NVal where
   | qty  (v : RatQ) (u : AffineUnit)
   | arr  (xs : List NVal)
   | pair (a b : NVal)
-  deriving Repr
 
 /-- Semantic typing relation `ValInTy t v`: every leaf quantity carries the exact
     expected unit and lies within the declared closed interval `[lo, hi]`. -/

@@ -2222,7 +2222,6 @@ inductive S11Expr where
   | ifExpr     (cond thn els : S11Expr)
   | loopExpr   (inits : List (SymId × S11Expr)) (primes : List (SymId × S11Expr))
                (body : S11Expr) (tail : S11Expr)
-  deriving Repr
 
 /-- Binds lambda parameters as unknown/impure function values (`bind_lam_params_p`). -/
 def bindLamParams (fe : FvEnv) (ps : List SymId) : FvEnv :=

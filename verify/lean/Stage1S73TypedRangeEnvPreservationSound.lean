@@ -425,7 +425,6 @@ inductive S1Type where
   | fn (param : S1Type) (ret : S1Type)
   | void
   | any
-  deriving Repr
 
 /-- Runtime value model for Zed expressions. -/
 inductive S1Val where
@@ -439,7 +438,6 @@ inductive S1Val where
   | vTuple (elems : List S1Val)
   | vRecord (fields : List (FieldId × S1Val))
   | vFn (paramTy : S1Type) (retTy : S1Type) (fid : FnId)
-  deriving Repr
 
 /-- Lookup a field value in a runtime record (first matching binding wins). -/
 def lookupFieldVal : List (FieldId × S1Val) → FieldId → Option S1Val
@@ -1048,7 +1046,6 @@ end
 structure TypedRangeEnv where
   bindings : List (VarId × S1Type)
   unreachable : Bool := false
-  deriving Repr
 
 /-- Concrete runtime store mapping variables to runtime values. -/
 abbrev RuntimeEnv := VarId → Option S1Val
@@ -1586,7 +1583,6 @@ inductive Cond where
   | cCmpConst (x : VarId) (op : CmpOp) (k : Int)
   | cCmpVar (x y : VarId) (op : CmpOp)
   | cIsType (x : VarId) (ty : S1Type)
-  deriving Repr
 
 /-- Exact runtime evaluation of `Cond` under runtime store `ρ`. -/
 def evalCond (ρ : RuntimeEnv) : Cond → Option Bool
@@ -2336,7 +2332,6 @@ inductive MatchPat where
   | pAtomVal (tag : TagId) (x : VarId)
   | pTuple (xs : List VarId)
   | pIs (ty : S1Type) (x : VarId)
-  deriving Repr
 
 /-- Exact runtime pattern matching producing an updated store on match. -/
 def evalMatchPat (ρ : RuntimeEnv) (v : S1Val) : MatchPat → Option RuntimeEnv
@@ -2481,7 +2476,6 @@ structure LoopVarSpec where
   var : VarId
   field : FieldId
   ty : S1Type
-  deriving Repr
 
 /-- Bind all loop-carried variables to their declared invariant types in `Γ`. -/
 def bindLoopSpecs : TypedRangeEnv → List LoopVarSpec → TypedRangeEnv

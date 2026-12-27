@@ -307,7 +307,6 @@ inductive CType where
   | structTy (sid : StructId) (fields : List (FieldId × CType))
   | union (members : List CType)
   | fnTy (params : List CType) (ret : CType)
-  deriving Repr
 
 /-- Runtime value universe matching `CType`. -/
 inductive CVal where
@@ -323,7 +322,6 @@ inductive CVal where
   | vRecord (fields : List (FieldId × CVal))
   | vStruct (sid : StructId) (fields : List (FieldId × CVal))
   | vClosure (fid : FnId) (params : List CType) (ret : CType)
-  deriving Repr
 
 /-- Lookup a field type by `FieldId` (first matching binding wins). -/
 def lookupFieldType : List (FieldId × CType) → FieldId → Option CType
@@ -2474,7 +2472,6 @@ inductive Pat where
   | pRecord (fields : List (FieldId × Pat))
   | pStruct (sid : StructId) (fields : List (FieldId × Pat))
   | pOr (p1 p2 : Pat)
-  deriving Repr
 
 /-- Runtime variable-binding environment produced by pattern matching. -/
 abbrev ValBindEnv := List (VarId × CVal)

@@ -429,7 +429,6 @@ inductive CType where
   | array (elem : CType) (len : Nat)
   | structTy (fields : List CType) (minAlign : Nat)
   | unionTy (members : List CType) (minAlign : Nat)
-  deriving Repr
 
 /-- Well-formedness predicate: every `_Alignas` minimum alignment is a power of two. -/
 def WellFormedType : CType → Prop

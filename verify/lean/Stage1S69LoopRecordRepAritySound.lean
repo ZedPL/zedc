@@ -78,7 +78,6 @@ inductive S1Type where
   | structTy (name : StructName) (scalarized : Bool)
       (fieldNames : List FieldName) (fieldTypes : List S1Type)
   | taggedUnion (tagBits : Nat)
-  deriving Repr
 
 /- Constructive decidable equality for nested inductive `S1Type`. -/
 mutual
@@ -169,7 +168,7 @@ inductive SlotKind where
   | heapPtr (ty : S1Type)
   | tagWord
   | payloadWord
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Maps a 1-word `S1Type` to its SSA slot representation class. -/
 def slotKindOfType : S1Type → SlotKind
@@ -205,7 +204,7 @@ inductive RtWord where
   | wPtr (addr : HeapAddr) (ty : S1Type)
   | wTag (tag : Nat)
   | wPayload (bits : Nat)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- True iff a concrete runtime word is a heap pointer. -/
 def RtWord.isHeapPtr : RtWord → Bool
@@ -262,7 +261,7 @@ theorem rtWord_matches_heapPtr_eq (w : RtWord) (ty : S1Type)
 structure HeapObj where
   ty    : S1Type
   words : List RtWord
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Concrete heap as a functional map indexed by `HeapAddr`. -/
 structure Heap where
@@ -336,7 +335,7 @@ structure AggVal where
   slots     : List VReg
   slotTypes : List S1Type
   ty        : S1Type
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Lowered SSA value mirroring `stage1_driver.lower_frames.LowerVal`. -/
 inductive LowerVal where
@@ -347,7 +346,7 @@ inductive LowerVal where
   | arr    (ptr : VReg) (elemTy : S1Type)
   | void
   | term
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Exact mirror of `lower_util.zed:flatten_lower_val`. -/
 def flattenLowerVal : LowerVal → List VReg
@@ -591,7 +590,7 @@ inductive MiniOp where
   | loadField  (dst : VReg) (ptr : VReg) (slotIdx : Nat) (ty : S1Type)
   | allocBox   (dst : VReg) (slots : List VReg) (ty : S1Type)
   | stepAddOne (dst : VReg) (src : VReg)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Lowering emission state tracking fresh vreg allocation, emitted ops, and
     static `SlotKind` typing of every allocated SSA vreg. -/
@@ -915,7 +914,7 @@ inductive S69Error where
   | duplicatePrimedAssign (varName : VarName)
   | unknownLoopVar (varName : VarName)
   | stepVarImmutable (varName : VarName)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Finds the 0-based index of field `fnm` in `names`, or `none`. -/
 def findFieldIdx (names : List FieldName) (fnm : FieldName) : Option Nat :=

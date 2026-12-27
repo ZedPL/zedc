@@ -106,7 +106,7 @@ structure IdentSpec where
   sym      : SymId
   isWild   : Bool
   isPrimed : Bool
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 namespace IdentSpec
 
@@ -179,14 +179,14 @@ inductive SurfaceBindKind where
   | forGenBind
   | paramBind
   | patBind
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Binding target in a `bind` statement or `for` generator, carrying its
     `SurfaceBindKind` metadata alongside `BindTarget` (`#wild` | `#name`). -/
 inductive BindTarget where
   | wild
   | name (id : IdentSpec) (kind : SurfaceBindKind)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 namespace BindTarget
 
@@ -296,7 +296,7 @@ structure CompileErr where
   code : DiagCode
   unit : UnitId
   sym  : SymId
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Canonical `E_RES_DUPLICATE` error constructor mirroring `dup_err(owner, nm)`. -/
 def dupErr (u : UnitId) (s : SymId) : CompileErr :=
@@ -306,7 +306,7 @@ def dupErr (u : UnitId) (s : SymId) : CompileErr :=
 inductive CheckRes (α : Type) where
   | ok  (val : α)
   | err (e : CompileErr)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 namespace CheckRes
 
@@ -449,7 +449,7 @@ theorem symNodup_append_iff {xs ys : List SymId} :
 structure BlkEnv where
   vs : List SymId
   fs : List SymId
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 namespace BlkEnv
 
@@ -880,7 +880,6 @@ inductive Pat where
   | list   (items : List Pat) (rest : Option IdentSpec)
   | isPat  (binder : Option IdentSpec)
   | orPat  (alts : List Pat)
-  deriving Repr
 
 /-- Helper adding a single pattern/parameter binder (always `fs = []`, `lp = false`). -/
 def addPatBinder (u : UnitId) (seen : List SymId) (id : IdentSpec) :
@@ -1218,7 +1217,6 @@ inductive InitTarget where
   | names         (ids : List IdentSpec)
   | indexed       (keys : List Expr)
   | frameBoundary (keys : List Expr)
-  deriving Repr
 
 /-- Block statement AST mirroring `static_dup_bind.step_stmt` & `step_nested_decl`. -/
 inductive Stmt where
@@ -1230,7 +1228,6 @@ inductive Stmt where
   | exprStmt   (e : Expr)
   | retStmt    (es : List Expr)
   | nestedFn   (name : IdentSpec) (params : List IdentSpec) (defaults : List Expr) (body : Expr)
-  deriving Repr
 
 /-- Expression AST mirroring `static_dup_bind.step_expr` & `step_expr_ctrl`. -/
 inductive Expr where
@@ -1247,7 +1244,6 @@ inductive Expr where
   | ifExpr    (cond thenB : Expr) (elseB : Option Expr)
   | matchExpr (scrut : Expr) (arms : List (Pat × Option Expr × Expr))
   | elseExpr  (base : Expr) (arms : List (Option Pat × Expr))
-  deriving Repr
 end
 
 /-- Sequential helper for adding a list of `initial` names with `lp = false`. -/
@@ -2040,7 +2036,6 @@ theorem checkExpr_overloaded_local_fns_ok (u : UnitId) (h a b : SymId) (hne : b 
 inductive DupWork where
   | expr  (e : Expr) (lp : Bool)
   | block (stmts : List Stmt) (tail : Option Expr) (seed : Option IdentSpec) (lp : Bool)
-  deriving Repr
 
 /-- Semantic oracle for a single `DupWork` item. -/
 def checkWorkItem (u : UnitId) : DupWork → CheckRes Unit
@@ -2552,7 +2547,6 @@ inductive TopDecl where
   | pushDecl      (keys : List Expr) (val : Expr)
   | exprDecl      (e : Expr)
   | annotatedDecl (inner : TopDecl)
-  deriving Repr
 
 /-- Strips arbitrary outer `#annotated` wrappers, mirroring `unwrap_decl`. -/
 def unwrapDecl : TopDecl → TopDecl
@@ -2618,12 +2612,10 @@ structure ParsedUnit where
   taintPureErr     : Option CompileErr
   unhandledDivErr  : Option CompileErr
   importedRangeErr : Option CompileErr
-  deriving Repr
 
 /-- Topologically ordered multi-module workspace mirroring `WorkspaceEnv`. -/
 structure WorkspaceEnv where
   units : List ParsedUnit
-  deriving Repr
 
 /-- Mirrors `static_dup_bind.check_workspace_dup_bindings(ws)`. -/
 def checkWorkspaceDupBindings (ws : WorkspaceEnv) : CheckRes Unit :=
@@ -2904,14 +2896,14 @@ inductive OutputArtifact where
   | wasm32Module (byteLen : Nat)
   | checkSummary (unitCount : Nat) (warnCount : Nat)
   | benchLen     (byteLen : Nat)
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Outcome of invoking any compiler entrypoint: exact `CheckRes` paired with
     its `PipelineTrace`. -/
 structure RunOutcome where
   res   : CheckRes OutputArtifact
   trace : PipelineTrace
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Abstract workspace input: either `build_workspace_env` fails (parse error or
     import cycle) or yields a parsed `WorkspaceEnv` plus abstract lowering/emit

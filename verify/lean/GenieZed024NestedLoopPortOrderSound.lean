@@ -82,12 +82,10 @@ inductive Stmt where
   | matchStmt (scrut : Expr) (arms : MatchArms)
   | forRange (iter : Var) (lo hi : Expr) (body : Stmt)
   | loopStmt (cond : Expr) (body : Stmt)
-deriving Repr
 
 inductive MatchArms where
   | defaultArm (body : Stmt)
   | arm (tag : Int) (body : Stmt) (rest : MatchArms)
-deriving Repr
 end
 
 abbrev SrcForStep := Var → Int → Int → Stmt → Env → Trace → Env × Trace × Flow
@@ -277,12 +275,10 @@ inductive LinStmt where
   | matchStmt (scrut : Expr) (sIn sJoin : StateVar) (arms : LinArms)
   | forRange (iter : Var) (lo hi : Expr) (sEntry sHdr sBodyOut sExit : StateVar) (body : LinStmt)
   | loopStmt (cond : Expr) (sEntry sHdr sBodyOut sExit : StateVar) (body : LinStmt)
-deriving Repr
 
 inductive LinArms where
   | defaultArm (sOut : StateVar) (body : LinStmt)
   | arm (tag : Int) (sOut : StateVar) (body : LinStmt) (rest : LinArms)
-deriving Repr
 end
 
 abbrev LinForStep :=
