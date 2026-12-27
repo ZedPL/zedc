@@ -1,0 +1,489 @@
+//! Pure-Zed (`PortCaps = []`) live WASM32/WASM64 linear-memory lowering for Wave-0 `__rt_*` primitives and
+//! WASI Preview 1 (`wasi_snapshot_preview1`) `_start` command-module emission.
+//!
+//! Strictly caller-gated to `zed/prelude/rt_core/**` and `zed/prelude/rt_os/**` (`#forbiddenCaller`), and
+//! STATICALLY REJECTS raw Linux `__rt_syscall6` on WebAssembly (`#rawSyscallForbiddenOnWasm`). Lowers typed
+//! loads/stores, bulk-memory `memory.copy`/`memory.fill`, `memory.grow`, 16B shadow-stack `stack_alloca`,
+//! WebAssembly Threads `0xFE` atomics vs single-threaded WASI RMW, `clock_time_get`, TLS, and `_start`.
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_ALIGN, WASM_EXT, WASM_OP, WASM_VAL};
+import wasm_full.leb128.{WASM_INT_BOUNDS, push_sleb_unchecked, push_uleb_unchecked, str_to_bytes};
+import wasm_full.opcodes_ext.{MISC_OP};
+import wasm_full.sections.{
+    ModuleValidation,
+    emit_code_section,
+    emit_data_section,
+    emit_export_section,
+    emit_function_section,
+    emit_global_section,
+    emit_import_section,
+    emit_memory_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_import,
+    encode_func_type,
+    encode_i32_global,
+    wasm_core_header,
+};
+import wasm_full.wasip1.{
+    WASI_CLOCK_ID,
+    emit_wasip1_clock_time_get_body,
+    validate_wasip1_module,
+    wasip1_encode_import_type,
+    wasip1_module_name,
+};
+
+local WASI_BAN_HEAD: Utf8String = "ZED_ZERO_C_SHIM_WASM32_WASI_OK: ";
+
+local WASI_BAN_TAIL: Utf8String = "start+mem+atomic+fd_write+proc_exit\n";
+
+/// Default stdout banner emitted by the standalone zero-C-shim `wasm32-wasi` `_start` module.
+WASM_WASI_DEFAULT_BANNER: Utf8String = WASI_BAN_HEAD ++ WASI_BAN_TAIL;
+
+/// Linear-memory width, thread mode, CAS return convention, and raw scalar types on WebAssembly.
+type WasmAddrMode = #wasm32 | #wasm64;
+
+type WasmThreadMode = #singleThreaded | #threadsAtomic;
+
+type WasmCasMode = #oldVal | #boolSuccess;
+
+type WasmRtScalarTy = #u8 | #i8 | #u16 | #i16 | #u32 | #i32 | #u64 | #f32 | #f64;
+
+/// Compile-time witness excluding raw Linux `__rt_syscall6` from WASM-permitted lowering kinds.
+type WasmPermittedRtKind = #load(WasmRtScalarTy)
+    | #store(WasmRtScalarTy)
+    | #memcpy
+    | #memmove
+    | #memset
+    | #memGrow
+    | #stackAlloca
+    | #atomicFetchAdd
+    | #atomicCas
+    | #pause
+    | #rdtsc
+    | #tlsBase;
+
+/// Canonical classification of Wave-0 `__rt_*` symbols on WebAssembly (including rejected `#syscall6`).
+type WasmRtKind = WasmPermittedRtKind | #syscall6;
+
+/// Fail-closed errors returned by live WASM32/WASM64 `__rt_*` and WASI `_start` lowering.
+type WasmRtErr = #forbiddenCaller
+    | #unknownIntrinsic
+    | #rawSyscallForbiddenOnWasm
+    | #invalidOffset
+    | #invalidSize
+    | #invalidLocal
+    | #invalidGlobal
+    | #invalidMemIdx
+    | #emptyBanner
+    | #bannerTooLong
+    | #validationFailed;
+
+/// Emitted and validated standalone WASI Preview 1 `_start` binary module.
+struct WasmWasiStartModule {
+    addr_mode: WasmAddrMode,
+    thread_mode: WasmThreadMode,
+    banner: Utf8String,
+    bytes: [int],
+    validation: ModuleValidation,
+    imports: [Utf8String],
+    exports: [Utf8String],
+}
+
+/// Exact WebAssembly core load/store and Threads (`0xFE`) atomic sub-opcode constants.
+WASM_RT_OP = {
+    #i64Load8S -> 0x30,
+    #i64Load8U -> 0x31,
+    #i64Load16S -> 0x32,
+    #i64Load16U -> 0x33,
+    #i64Load32S -> 0x34,
+    #i64Load32U -> 0x35,
+    #i64Store8 -> 0x3C,
+    #i64Store16 -> 0x3D,
+    #prefixAtomic -> 0xFE,
+    #atomicFence -> 0x03,
+    #i64AtomicRmwAdd -> 0x1F,
+    #i64AtomicRmwCmpxchg -> 0x49,
+};
+
+local PRE_CORE = "zed/prelude/rt_core/";
+
+local PRE_OS = "zed/prelude/rt_os/";
+
+local RT_CORE_SELF = "zed/prelude/rt_core/rt_wasm_live.zed";
+
+local bat(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
+
+local has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
+    && loop i {
+        initial .ok = true;
+        while i < pfx.byte_len && ok;
+        ok' = bat(s, i) == bat(pfx, i);
+    }.ok;
+
+local clean_suffix(s: Utf8String, start: int) -> bool {
+    n = s.byte_len;
+    start < n
+        && bat(s, n - 1) != 47
+        && loop {
+            initial .i = start;
+            initial .seg = start;
+            initial .ok = true;
+            while i <= n && ok;
+            b = if i < n then bat(s, i) else 47;
+            if b <= 0 || b == 92 {
+                ok' = false;
+            } else if b == 47 {
+                len = i - seg;
+                dot = bat(s, seg) == 46;
+                ok' = !(len == 0 || len == 1 && dot || len == 2 && dot && bat(s, seg + 1) == 46);
+                seg' = i + 1;
+            };
+            i' = i + 1;
+        }.ok
+}
+
+/// Returns `true` iff [module_path] lies strictly inside `zed/prelude/rt_core/**` or `zed/prelude/rt_os/**`.
+wasm_rt_caller_allowed(module_path: Utf8String) -> bool = if has_prefix(module_path, PRE_CORE) {
+    clean_suffix(module_path, PRE_CORE.byte_len)
+} else if has_prefix(module_path, PRE_OS) { clean_suffix(module_path, PRE_OS.byte_len) } else { false };
+
+/// Fail-closed caller gate returning `#ok` or `#forbiddenCaller`.
+wasm_rt_check_caller(module_path: Utf8String) -> #ok | WasmRtErr = if wasm_rt_caller_allowed(module_path) {
+    #ok
+} else { #forbiddenCaller };
+
+/// Resolves an internal `__rt_*` symbol name, gated strictly to `rt_core/**` and `rt_os/**`.
+wasm_rt_resolve_symbol(caller: Utf8String, sym: Utf8String) -> WasmRtKind
+    | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else {
+    match sym {
+        "__rt_load_u8" -> #load(#u8),
+        "__rt_load_i8" -> #load(#i8),
+        "__rt_load_u16" -> #load(#u16),
+        "__rt_load_i16" -> #load(#i16),
+        "__rt_load_u32" -> #load(#u32),
+        "__rt_load_i32" -> #load(#i32),
+        "__rt_load_u64" -> #load(#u64),
+        "__rt_load_f32" -> #load(#f32),
+        "__rt_load_f64" -> #load(#f64),
+        "__rt_store_u8" -> #store(#u8),
+        "__rt_store_i8" -> #store(#i8),
+        "__rt_store_u16" -> #store(#u16),
+        "__rt_store_i16" -> #store(#i16),
+        "__rt_store_u32" -> #store(#u32),
+        "__rt_store_i32" -> #store(#i32),
+        "__rt_store_u64" -> #store(#u64),
+        "__rt_store_f32" -> #store(#f32),
+        "__rt_store_f64" -> #store(#f64),
+        "__rt_memcpy" -> #memcpy,
+        "__rt_memmove" -> #memmove,
+        "__rt_memset" -> #memset,
+        "__rt_memory_grow" -> #memGrow,
+        "__rt_stack_alloca" -> #stackAlloca,
+        "__rt_syscall6" -> #syscall6,
+        "__rt_atomic_fetch_add" -> #atomicFetchAdd,
+        "__rt_atomic_cas" -> #atomicCas,
+        "__rt_pause" -> #pause,
+        "__rt_rdtsc" -> #rdtsc,
+        "__rt_tls_base" -> #tlsBase,
+        _ -> #unknownIntrinsic,
+    }
+};
+
+/// Projects a resolved [WasmRtKind] onto [WasmPermittedRtKind], statically rejecting `#syscall6`.
+wasm_rt_authorize_kind(kind: WasmRtKind) -> WasmPermittedRtKind | WasmRtErr = match kind {
+    #syscall6 -> #rawSyscallForbiddenOnWasm,
+    (p is WasmPermittedRtKind) -> p,
+};
+
+local ok_off(mode: WasmAddrMode, off: int) -> bool = match mode {
+    #wasm32 -> off >= 0 && off <= WASM_INT_BOUNDS[#maxU32],
+    #wasm64 -> off >= 0 && off <= WASM_INT_BOUNDS[#maxI64],
+};
+
+local ok_idx(idx: int) -> bool = idx >= 0 && idx <= 65535;
+
+local pu(b: [int], op: int, u: int) -> [int] = push_uleb_unchecked(b.push(op), u);
+
+local ps(b: [int], op: int, s: int) -> [int] = push_sleb_unchecked(b.push(op), s);
+
+local ma(b: [int], al: int, off: int) -> [int] = push_uleb_unchecked(push_uleb_unchecked(b, al), off);
+
+local lg(b: [int], idx: int) -> [int] = pu(b, WASM_OP[#localGet], idx);
+
+/// Lowers `__rt_load_{u8..u64,f32,f64}` into linear-memory `i64.load*` / `f32.load` / `f64.load`.
+wasm_lower_rt_load(caller: Utf8String, mode: WasmAddrMode, ty: WasmRtScalarTy, offset: int) -> [int]
+    | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_off(mode, offset) {
+    #invalidOffset
+} else {
+    (op, al) = match ty {
+        #u8 -> (WASM_RT_OP[#i64Load8U], 0),
+        #i8 -> (WASM_RT_OP[#i64Load8S], 0),
+        #u16 -> (WASM_RT_OP[#i64Load16U], 1),
+        #i16 -> (WASM_RT_OP[#i64Load16S], 1),
+        #u32 -> (WASM_RT_OP[#i64Load32U], 2),
+        #i32 -> (WASM_RT_OP[#i64Load32S], 2),
+        #u64 -> (WASM_OP[#i64Load], 3),
+        #f32 -> (WASM_OP[#f32Load], 2),
+        #f64 -> (WASM_OP[#f64Load], 3),
+    };
+    ma([op], al, offset)
+};
+
+/// Lowers `__rt_store_{u8..u64,f32,f64}` into linear-memory `i64.store*` / `f32.store` / `f64.store`.
+wasm_lower_rt_store(caller: Utf8String, mode: WasmAddrMode, ty: WasmRtScalarTy, offset: int) -> [int]
+    | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_off(mode, offset) {
+    #invalidOffset
+} else {
+    (op, al) = match ty {
+        (#u8 | #i8) -> (WASM_RT_OP[#i64Store8], 0),
+        (#u16 | #i16) -> (WASM_RT_OP[#i64Store16], 1),
+        (#u32 | #i32) -> (WASM_OP[#i64Store32], 2),
+        #u64 -> (WASM_OP[#i64Store], 3),
+        #f32 -> (WASM_OP[#f32Store], 2),
+        #f64 -> (WASM_OP[#f64Store], 3),
+    };
+    ma([op], al, offset)
+};
+
+/// Lowers `__rt_memcpy` into bulk-memory `memory.copy 0 0` (`0xFC 0x0A 0x00 0x00`).
+wasm_lower_rt_memcpy(caller: Utf8String, mem_idx: int) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(
+    caller,
+) { #forbiddenCaller } else if mem_idx != 0 { #invalidMemIdx } else {
+    [WASM_OP[#prefixMisc], MISC_OP[#memoryCopy], 0, 0]
+};
+
+/// Lowers overlap-safe `__rt_memmove` into bulk-memory `memory.copy 0 0` (overlap-safe by Wasm spec).
+wasm_lower_rt_memmove(caller: Utf8String, mem_idx: int) -> [int] | WasmRtErr = wasm_lower_rt_memcpy(
+    caller,
+    mem_idx,
+);
+
+/// Lowers `__rt_memset` into bulk-memory `memory.fill 0` (`0xFC 0x0B 0x00`).
+wasm_lower_rt_memset(caller: Utf8String, mem_idx: int) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(
+    caller,
+) { #forbiddenCaller } else if mem_idx != 0 { #invalidMemIdx } else {
+    [WASM_OP[#prefixMisc], MISC_OP[#memoryFill], 0]
+};
+
+/// Lowers slab page growth onto core WebAssembly `memory.grow 0` (`0x40 0x00`).
+wasm_lower_rt_memory_grow(caller: Utf8String, mem_idx: int) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(
+    caller,
+) { #forbiddenCaller } else if mem_idx != 0 { #invalidMemIdx } else { [WASM_OP[#memoryGrow], 0] };
+
+local trap_if(b: [int], cmp_op: int) -> [int] = b
+    .push(cmp_op)
+    .push(WASM_OP[#if])
+    .push(WASM_VAL[#blockVoid])
+    .push(WASM_OP[#unreachable])
+    .push(WASM_OP[#end]);
+
+/// Lowers `__rt_stack_alloca` against mutable shadow-stack global [sp_glob] with 16B alignment & traps.
+wasm_lower_rt_stack_alloca(
+    caller: Utf8String,
+    mode: WasmAddrMode,
+    sp_glob: int,
+    sz_loc: int,
+    tmp_loc: int,
+    max_bytes: int,
+) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_idx(sp_glob) {
+    #invalidGlobal
+} else if !ok_idx(sz_loc) || !ok_idx(tmp_loc) || sz_loc == tmp_loc { #invalidLocal } else if max_bytes <= 0
+    || max_bytes > 16777216 { #invalidSize } else {
+    (c_op, gt_u, add_op, sub_op, and_op) = if mode == #wasm64 {
+        (WASM_OP[#i64Const], WASM_OP[#i64GtU], WASM_OP[#i64Add], WASM_OP[#i64Sub], WASM_OP[#i64And])
+    } else { (WASM_OP[#i32Const], WASM_OP[#i32GtU], WASM_OP[#i32Add], WASM_OP[#i32Sub], WASM_OP[#i32And]) };
+    b0 = trap_if(ps(lg([], sz_loc), c_op, max_bytes), gt_u);
+    b1 = pu(
+        ps(ps(lg(b0, sz_loc), c_op, 15).push(add_op), c_op, -16).push(and_op),
+        WASM_OP[#localSet],
+        tmp_loc,
+    );
+    b2 = pu(lg(pu(b1, WASM_OP[#globalGet], sp_glob), tmp_loc).push(sub_op), WASM_OP[#localTee], tmp_loc);
+    b3 = trap_if(pu(b2, WASM_OP[#globalGet], sp_glob), gt_u);
+    lg(pu(lg(b3, tmp_loc), WASM_OP[#globalSet], sp_glob), tmp_loc)
+};
+
+/// Statically rejects raw Linux `__rt_syscall6` on WebAssembly (`#rawSyscallForbiddenOnWasm`).
+wasm_lower_rt_syscall6(caller: Utf8String) -> WasmRtErr = if !wasm_rt_caller_allowed(caller) {
+    #forbiddenCaller
+} else { #rawSyscallForbiddenOnWasm };
+
+/// Lowers `__rt_atomic_fetch_add`: Threads `i64.atomic.rmw.add` (`0xFE 0x1F`) or single-threaded WASI RMW.
+wasm_lower_rt_atomic_fetch_add(
+    caller: Utf8String,
+    mode: WasmAddrMode,
+    threads: WasmThreadMode,
+    ptr_loc: int,
+    delta_loc: int,
+    old_loc: int,
+    offset: int,
+) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_off(
+    mode,
+    offset,
+) { #invalidOffset } else if !ok_idx(ptr_loc) || !ok_idx(delta_loc) || !ok_idx(old_loc) {
+    #invalidLocal
+} else if threads == #threadsAtomic {
+    b0 = lg(lg([], ptr_loc), delta_loc);
+    ma(b0.push(WASM_RT_OP[#prefixAtomic]).push(WASM_RT_OP[#i64AtomicRmwAdd]), 3, offset)
+} else if old_loc == ptr_loc || old_loc == delta_loc { #invalidLocal } else {
+    b0 = pu(ma(lg([], ptr_loc).push(WASM_OP[#i64Load]), 3, offset), WASM_OP[#localSet], old_loc);
+    b1 = lg(lg(lg(b0, ptr_loc), old_loc), delta_loc).push(WASM_OP[#i64Add]).push(WASM_OP[#i64Store]);
+    lg(ma(b1, 3, offset), old_loc)
+};
+
+/// Lowers `__rt_atomic_cas`: Threads `i64.atomic.rmw.cmpxchg` (`0xFE 0x49`) or single-threaded WASI CAS.
+wasm_lower_rt_atomic_cas(
+    caller: Utf8String,
+    mode: WasmAddrMode,
+    threads: WasmThreadMode,
+    ptr_loc: int,
+    exp_loc: int,
+    des_loc: int,
+    old_loc: int,
+    offset: int,
+    cas_mode: WasmCasMode,
+) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_off(
+    mode,
+    offset,
+) { #invalidOffset } else if !ok_idx(ptr_loc) || !ok_idx(exp_loc) || !ok_idx(des_loc) || !ok_idx(old_loc) {
+    #invalidLocal
+} else if threads == #threadsAtomic {
+    b0 = lg(lg(lg([], ptr_loc), exp_loc), des_loc)
+        .push(WASM_RT_OP[#prefixAtomic])
+        .push(WASM_RT_OP[#i64AtomicRmwCmpxchg]);
+    b1 = ma(b0, 3, offset);
+    match cas_mode {
+        #oldVal -> b1,
+        #boolSuccess -> lg(b1, exp_loc).push(WASM_OP[#i64Eq]).push(WASM_OP[#i64ExtendI32U]),
+    }
+} else if old_loc == ptr_loc || old_loc == exp_loc || old_loc == des_loc { #invalidLocal } else {
+    b0 = lg(pu(ma(lg([], ptr_loc).push(WASM_OP[#i64Load]), 3, offset), WASM_OP[#localTee], old_loc), exp_loc);
+    b1 = lg(lg(b0.push(WASM_OP[#i64Eq]).push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]), ptr_loc), des_loc);
+    b2 = ma(b1.push(WASM_OP[#i64Store]), 3, offset).push(WASM_OP[#end]);
+    match cas_mode {
+        #oldVal -> lg(b2, old_loc),
+        #boolSuccess -> lg(lg(b2, old_loc), exp_loc).push(WASM_OP[#i64Eq]).push(WASM_OP[#i64ExtendI32U]),
+    }
+};
+
+/// Lowers `__rt_pause`: `atomic.fence` (`0xFE 0x03 0x00`) under `#threadsAtomic`, `nop` (`0x01`) otherwise.
+wasm_lower_rt_pause(caller: Utf8String, threads: WasmThreadMode) -> [int]
+    | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if threads == #threadsAtomic {
+    [WASM_RT_OP[#prefixAtomic], WASM_RT_OP[#atomicFence], 0]
+} else { [WASM_OP[#nop]] };
+
+/// Lowers `__rt_rdtsc` onto WASI Preview 1 monotonic `clock_time_get` (`i64` nanoseconds or `-1`).
+wasm_lower_rt_rdtsc(caller: Utf8String, clock_fn_idx: int[0..], out_ptr: int) -> [int]
+    | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else {
+    match emit_wasip1_clock_time_get_body(WASI_CLOCK_ID[#monotonic], 1, out_ptr, clock_fn_idx) {
+        (bs is [int]) -> bs,
+        _ -> #invalidOffset,
+    }
+};
+
+/// Lowers `__rt_tls_base` onto `global.get tls_glob`.
+wasm_lower_rt_tls_base(caller: Utf8String, tls_glob: int) -> [int] | WasmRtErr = if !wasm_rt_caller_allowed(
+    caller,
+) { #forbiddenCaller } else if !ok_idx(tls_glob) { #invalidGlobal } else {
+    pu([], WASM_OP[#globalGet], tls_glob)
+};
+
+local p_i32(b: [int], v: int) -> [int] = ps(b, WASM_OP[#i32Const], v);
+
+local p_i64(b: [int], v: int) -> [int] = ps(b, WASM_OP[#i64Const], v);
+
+local ret_ne64(b: [int], want: int, rc: int) -> [int] = p_i32(
+    p_i64(b, want).push(WASM_OP[#i64Ne]).push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]),
+    rc,
+)
+    .push(WASM_OP[#return])
+    .push(WASM_OP[#end]);
+
+local ret_ne32(b: [int], want: int, rc: int) -> [int] = p_i32(
+    p_i32(b, want).push(WASM_OP[#i32Ne]).push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]),
+    rc,
+)
+    .push(WASM_OP[#return])
+    .push(WASM_OP[#end]);
+
+local ok_bs(res: [int] | WasmRtErr) -> [int] = match res { (bs is [int]) -> bs, _ -> [] };
+
+local build_wasi_zed_main_body(banner_len: int) -> [int] {
+    loc_hdr: [int] = [3, 1, WASM_VAL[#i32], 4, WASM_VAL[#i64], 2, WASM_VAL[#i32]];
+    st_u64 = ok_bs(wasm_lower_rt_store(RT_CORE_SELF, #wasm32, #u64, 0));
+    ld_u64 = ok_bs(wasm_lower_rt_load(RT_CORE_SELF, #wasm32, #u64, 0));
+    ld_u8 = ok_bs(wasm_lower_rt_load(RT_CORE_SELF, #wasm32, #u8, 0));
+    fa_bs = ok_bs(wasm_lower_rt_atomic_fetch_add(RT_CORE_SELF, #wasm32, #singleThreaded, 0, 1, 4, 0));
+    cas_bs = ok_bs(
+        wasm_lower_rt_atomic_cas(RT_CORE_SELF, #wasm32, #singleThreaded, 0, 2, 3, 4, 0, #boolSuccess),
+    );
+    b0 = p_i64(p_i32(loc_hdr, 32), 0) ++ st_u64;
+    b1 = p_i64(p_i32(b0, 32).push(WASM_OP[#localSet]).push(0), 1).push(WASM_OP[#localSet]).push(1);
+    b2 = ret_ne64(b1 ++ fa_bs, 0, 11);
+    b3 = p_i64(p_i64(b2, 1).push(WASM_OP[#localSet]).push(2), 7).push(WASM_OP[#localSet]).push(3);
+    b4 = ret_ne64(b3 ++ cas_bs, 1, 12);
+    b5 = ret_ne64(p_i32(b4, 32) ++ ld_u64, 7, 13);
+    b6 = p_i32(p_i32(p_i32(b5, 256), 90), 16) ++ ok_bs(wasm_lower_rt_memset(RT_CORE_SELF, 0));
+    b7 = p_i32(p_i32(p_i32(b6, 288), 256), 16) ++ ok_bs(wasm_lower_rt_memcpy(RT_CORE_SELF, 0));
+    b8 = ret_ne64(p_i32(b7, 288) ++ ld_u8, 90, 14);
+    al_bs = ok_bs(wasm_lower_rt_stack_alloca(RT_CORE_SELF, #wasm32, 0, 5, 6, 4096));
+    b9 = ret_ne32(p_i32(b8, 24).push(WASM_OP[#localSet]).push(5) ++ al_bs, 65504, 15);
+    b10 = ret_ne32(b9 ++ ok_bs(wasm_lower_rt_tls_base(RT_CORE_SELF, 1)), 4096, 16);
+    b11 = p_i32(p_i32(b10, 48), 128).push(WASM_OP[#i32Store]).push(WASM_ALIGN[#a4]).push(0);
+    b12 = p_i32(p_i32(b11, 52), banner_len).push(WASM_OP[#i32Store]).push(WASM_ALIGN[#a4]).push(0);
+    b13 = p_i32(p_i32(p_i32(p_i32(b12, 1), 48), 1), 64).push(WASM_OP[#call]).push(0);
+    p_i32(ret_ne32(b13, 0, 17), 0).push(WASM_OP[#end])
+}
+
+/// Emits and validates a complete CRT-free `wasm32-wasi` Preview 1 command module exporting `"memory"`,
+/// `"_start"`, and `"zed_main"` and importing ONLY
+/// `wasi_snapshot_preview1.{fd_write,proc_exit,clock_time_get}`.
+wasm_emit_zero_shim_wasi_start_module(caller: Utf8String, banner: Utf8String) -> WasmWasiStartModule
+    | WasmRtErr = if !wasm_rt_caller_allowed(caller) { #forbiddenCaller } else if banner.byte_len == 0 {
+    #emptyBanner
+} else if banner.byte_len > 1024 { #bannerTooLong } else {
+    mn = wasip1_module_name();
+    tys = wasip1_encode_import_type(#fdWrite)
+        ++ wasip1_encode_import_type(#procExit)
+        ++ wasip1_encode_import_type(#clockTimeGet)
+        ++ encode_func_type([], [WASM_VAL[#i32]])
+        ++ encode_func_type([], []);
+    imps = encode_func_import(mn, "fd_write", 0)
+        ++ encode_func_import(mn, "proc_exit", 1)
+        ++ encode_func_import(mn, "clock_time_get", 2);
+    globs = encode_i32_global(true, 65536) ++ encode_i32_global(true, 4096);
+    exps = encode_export_entry("memory", WASM_EXT[#mem], 0)
+        ++ encode_export_entry("_start", WASM_EXT[#func], 4)
+        ++ encode_export_entry("zed_main", WASM_EXT[#func], 3);
+    cds = encode_code_body(build_wasi_zed_main_body(banner.byte_len))
+        ++ encode_code_body([0, WASM_OP[#call], 3, WASM_OP[#call], 1, WASM_OP[#end]]);
+    m3 = wasm_core_header()
+        ++ emit_type_section(5, tys)
+        ++ emit_import_section(3, imps)
+        ++ emit_function_section([3, 4])
+        ++ emit_memory_section(2, 16)
+        ++ emit_global_section(2, globs)
+        ++ emit_export_section(3, exps)
+        ++ emit_code_section(2, cds)
+        ++ emit_data_section(128, str_to_bytes(banner));
+    match validate_wasip1_module(m3) {
+        (v is ModuleValidation) -> WasmWasiStartModule(
+            addr_mode: #wasm32,
+            thread_mode: #singleThreaded,
+            banner:,
+            bytes: m3,
+            validation: v,
+            imports: [
+                "wasi_snapshot_preview1.fd_write",
+                "wasi_snapshot_preview1.proc_exit",
+                "wasi_snapshot_preview1.clock_time_get",
+            ],
+            exports: ["memory", "_start", "zed_main"],
+        ),
+        _ -> #validationFailed,
+    }
+};

@@ -1,0 +1,491 @@
+//! Pure-Zed (`PortCaps = []`) live RV64GC+A lowering for all 12 Wave-0 Zero-C-Shim `__rt_*` primitives.
+//!
+//! Strictly caller-gated to `zed/prelude/rt_core/**` and `zed/prelude/rt_os/**` (`#forbiddenCaller`). Emits
+//! exact 32-bit RV64GC+A instruction words for typed raw loads/stores (`u8..u64`, `f32`, `f64`),
+//! `memcpy`/`memmove`/`memset`, 16B-aligned guard-probed `stack_alloca`, Linux RV64 `ecall` (`a7`, `a0..a5`)
+//! `syscall6`, RV64A `amoadd.d.aqrl` & `lr.d.aqrl`/`sc.d.aqrl` CAS, `pause`, `rdcycle`, CSR probe, and `tp`.
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{gi};
+import riscv64_full.encode_fp_rvv.{enc_fld, enc_fsd};
+import riscv64_full.encode_rv64gc.{RvGcOp, enc_i_type, enc_r_type, enc_s_type, encode_rv64gc, mk_rv_gc};
+import riscv64_full.isa_tiers.{RV64_GPR, feat_a, feat_d, feat_f, feat_rv64i};
+
+/// Fail-closed errors returned by RV64GC+A Zero-C-Shim `__rt_*` live lowering.
+type Rv64RtErr = #forbiddenCaller
+    | #unknownIntrinsic
+    | #unsupportedTarget
+    | #invalidReg
+    | #invalidOffset
+    | #invalidSize
+    | #badArgCount
+    | #encodeErr;
+
+/// Raw scalar memory types, OS target, CAS return mode, and U-mode CSR selectors on RV64.
+type Rv64RtScalarTy = #u8 | #i8 | #u16 | #i16 | #u32 | #i32 | #u64 | #f32 | #f64;
+
+type Rv64RtTarget = #linuxRv64 | #baremetalRv64 | #nonLinuxTarget;
+
+type Rv64CasMode = #oldVal | #boolSuccess;
+
+type Rv64CpuidCsr = #cycle | #time | #instret | #vlenb;
+
+/// Canonical classification of the Wave-0 Zero-C-Shim `__rt_*` intrinsic families on RV64.
+type Rv64RtKind = #load(Rv64RtScalarTy)
+    | #store(Rv64RtScalarTy)
+    | #memcpy
+    | #memmove
+    | #memset
+    | #stackAlloca
+    | #syscall6
+    | #atomicFetchAdd
+    | #atomicCas
+    | #pause
+    | #rdtsc
+    | #cpuid
+    | #tlsBase;
+
+/// Lowered live RV64GC+A machine-code bundle for one `__rt_*` invocation.
+struct Rv64RtLowered { kind: Rv64RtKind, words: [int], bytes: [int], req_feats: int }
+
+/// Architectural RV64A, SYSTEM, `Zihintpause`, and `Zicntr` 32-bit encoding constants.
+RV64_RT_CONST = {
+    #ecall -> 0x00000073,
+    #ebreak -> 0x00100073,
+    #pause -> 0x0100000F,
+    #fenceRwRw -> 0x0330000F,
+};
+
+local PRE_CORE = "zed/prelude/rt_core/";
+
+local PRE_OS = "zed/prelude/rt_os/";
+
+local bat(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
+
+local has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
+    && loop i {
+        initial .ok = true;
+        while i < pfx.byte_len && ok;
+        ok' = bat(s, i) == bat(pfx, i);
+    }.ok;
+
+local clean_suffix(s: Utf8String, start: int) -> bool {
+    n = s.byte_len;
+    start < n
+        && bat(s, n - 1) != 47
+        && loop {
+            initial .i = start;
+            initial .seg = start;
+            initial .ok = true;
+            while i <= n && ok;
+            b = if i < n then bat(s, i) else 47;
+            if b <= 0 || b == 92 {
+                ok' = false;
+            } else if b == 47 {
+                len = i - seg;
+                dot = bat(s, seg) == 46;
+                ok' = !(len == 0 || len == 1 && dot || len == 2 && dot && bat(s, seg + 1) == 46);
+                seg' = i + 1;
+            };
+            i' = i + 1;
+        }.ok
+}
+
+/// Returns `true` iff [module_path] lies strictly inside `zed/prelude/rt_core/**` or `zed/prelude/rt_os/**`.
+rv64_rt_caller_allowed(module_path: Utf8String) -> bool = if has_prefix(module_path, PRE_CORE) {
+    clean_suffix(module_path, PRE_CORE.byte_len)
+} else if has_prefix(module_path, PRE_OS) { clean_suffix(module_path, PRE_OS.byte_len) } else { false };
+
+/// Fail-closed caller gate returning `#ok` or `#forbiddenCaller`.
+rv64_rt_check_caller(module_path: Utf8String) -> #ok | Rv64RtErr = if rv64_rt_caller_allowed(module_path) {
+    #ok
+} else { #forbiddenCaller };
+
+/// Resolves an internal `__rt_*` symbol name, gated strictly to `zed/prelude/rt_core/**` & `rt_os/**`.
+rv64_rt_resolve_symbol(caller: Utf8String, sym: Utf8String) -> Rv64RtKind
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else {
+    match sym {
+        "__rt_load_u8" -> #load(#u8),
+        "__rt_load_i8" -> #load(#i8),
+        "__rt_load_u16" -> #load(#u16),
+        "__rt_load_i16" -> #load(#i16),
+        "__rt_load_u32" -> #load(#u32),
+        "__rt_load_i32" -> #load(#i32),
+        "__rt_load_u64" -> #load(#u64),
+        "__rt_load_f32" -> #load(#f32),
+        "__rt_load_f64" -> #load(#f64),
+        "__rt_store_u8" -> #store(#u8),
+        "__rt_store_i8" -> #store(#i8),
+        "__rt_store_u16" -> #store(#u16),
+        "__rt_store_i16" -> #store(#i16),
+        "__rt_store_u32" -> #store(#u32),
+        "__rt_store_i32" -> #store(#i32),
+        "__rt_store_u64" -> #store(#u64),
+        "__rt_store_f32" -> #store(#f32),
+        "__rt_store_f64" -> #store(#f64),
+        "__rt_memcpy" -> #memcpy,
+        "__rt_memmove" -> #memmove,
+        "__rt_memset" -> #memset,
+        "__rt_stack_alloca" -> #stackAlloca,
+        "__rt_syscall6" -> #syscall6,
+        "__rt_atomic_fetch_add" -> #atomicFetchAdd,
+        "__rt_atomic_cas" -> #atomicCas,
+        "__rt_pause" -> #pause,
+        "__rt_rdtsc" -> #rdtsc,
+        "__rt_cpuid" -> #cpuid,
+        "__rt_tls_base" -> #tlsBase,
+        _ -> #unknownIntrinsic,
+    }
+};
+
+/// Serializes 32-bit RV64 instruction words [ws] to little-endian machine-code bytes.
+rv64_rt_words_to_bytes(ws: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < ws.len;
+    w = gi(ws, i, 0);
+    out' = out
+        .push(bitAnd(w, 255))
+        .push(bitAnd(shr(w, 8), 255))
+        .push(bitAnd(shr(w, 16), 255))
+        .push(bitAnd(shr(w, 24), 255));
+}.out;
+
+local ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+local ok_wr(r: int) -> bool = r >= 1 && r <= 31;
+
+local ok_s12(v: int) -> bool = v >= -2048 && v <= 2047;
+
+local ok_gp(r: int) -> bool = ok_wr(r) && r != 2 && r != 3 && r != 4;
+
+local gc_w(op: RvGcOp, rd: int, rs1: int, rs2: int, imm: int) -> int = match encode_rv64gc(
+    mk_rv_gc(op, rd, rs1, rs2, imm),
+) {
+    #enc32(w) -> w,
+    #encErr(_) -> -1,
+};
+
+local one_w(w: int) -> [int] | Rv64RtErr = if w < 0 then #encodeErr else [w];
+
+local mv_w(dst: int, src: int) -> int = gc_w(#addi, dst, src, 0, 0);
+
+local enc_amo(dst: int, ptr: int, rs2: int, f7: int) -> int = match enc_r_type(0x2F, dst, 3, ptr, rs2, f7) {
+    #enc32(w) -> w,
+    #encErr(_) -> -1,
+};
+
+local enc_csrrs(dst: int, csr: int) -> int = bitOr(
+    bitOr(0x73, shl(dst, 7)),
+    bitOr(shl(2, 12), shl(bitAnd(csr, 4095), 20)),
+);
+
+local reg_in(xs: [int], r: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = gi(xs, i, -1) == r;
+}.hit;
+
+local pick_temps(avoid: [int], count: int) -> [int] {
+    pool: [int] = [5, 6, 7, 28, 29, 30, 31, 16, 15, 14, 13];
+    loop i {
+        initial .out: [int] = [];
+        while i < pool.len && out.len < count;
+        cand = gi(pool, i, 5);
+        if !reg_in(avoid, cand) {
+            out*.push(cand);
+        };
+    }.out
+}
+
+local stage_rv64_moves(dsts: [int], srcs: [int]) -> [int] {
+    n = dsts.len;
+    conflict = loop i {
+        initial .hit = false;
+        while i < n && !hit;
+        di = gi(dsts, i, -1);
+        hit' = loop j {
+            initial .c = false;
+            while j < n && !c;
+            c' = j > i && gi(srcs, j, -2) == di;
+        }.c;
+    }.hit;
+    if !conflict {
+        loop i {
+            initial .out: [int] = [];
+            while i < n;
+            (di, si) = (gi(dsts, i, 0), gi(srcs, i, 0));
+            if di != si {
+                out*.push(mv_w(di, si));
+            };
+        }.out
+    } else {
+        tmps = pick_temps(dsts ++ srcs, n);
+        s1 = for i in 0..<n { mv_w(gi(tmps, i, 5), gi(srcs, i, 0)) };
+        s1 ++ for i in 0..<n { mv_w(gi(dsts, i, 0), gi(tmps, i, 5)) }
+    }
+}
+
+local emit_const_u24(dst: int, val: int) -> [int] {
+    lo_u = bitAnd(val, 4095);
+    lo12 = if lo_u >= 2048 then lo_u - 4096 else lo_u;
+    hi20 = bitAnd(shr(val - lo12, 12), 1048575);
+    if hi20 == 0 { [gc_w(#addi, dst, 0, 0, lo12)] } else if lo12 == 0 { [gc_w(#lui, dst, 0, 0, hi20)] } else {
+        [gc_w(#lui, dst, 0, 0, hi20), gc_w(#addi, dst, dst, 0, lo12)]
+    }
+}
+
+/// Lowers `__rt_load_{u8,i8,u16,i16,u32,i32,u64,f32,f64}` (`dst <- [base + off12]`).
+rv64_lower_rt_load(caller: Utf8String, ty: Rv64RtScalarTy, dst: int, base: int, off12: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_r(base)
+    || match ty { (#f32 | #f64) -> !ok_r(dst), _ -> !ok_wr(dst) } { #invalidReg } else if !ok_s12(off12) {
+    #invalidOffset
+} else {
+    w = match ty {
+        #u8 -> gc_w(#lbu, dst, base, 0, off12),
+        #i8 -> gc_w(#lb, dst, base, 0, off12),
+        #u16 -> gc_w(#lhu, dst, base, 0, off12),
+        #i16 -> gc_w(#lh, dst, base, 0, off12),
+        #u32 -> gc_w(#lwu, dst, base, 0, off12),
+        #i32 -> gc_w(#lw, dst, base, 0, off12),
+        #u64 -> gc_w(#ld, dst, base, 0, off12),
+        #f32 -> match enc_i_type(0x07, dst, 2, base, off12) { #enc32(v) -> v, #encErr(_) -> -1 },
+        #f64 -> match enc_fld(dst, base, off12) { #enc32(v) -> v, #encErr(_) -> -1 },
+    };
+    one_w(w)
+};
+
+/// Lowers `__rt_store_{u8,i8,u16,i16,u32,i32,u64,f32,f64}` (`[base + off12] <- src`).
+rv64_lower_rt_store(caller: Utf8String, ty: Rv64RtScalarTy, base: int, off12: int, src: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_r(base) || !ok_r(src) {
+    #invalidReg
+} else if !ok_s12(off12) { #invalidOffset } else {
+    w = match ty {
+        (#u8 | #i8) -> gc_w(#sb, 0, base, src, off12),
+        (#u16 | #i16) -> gc_w(#sh, 0, base, src, off12),
+        (#u32 | #i32) -> gc_w(#sw, 0, base, src, off12),
+        #u64 -> gc_w(#sd, 0, base, src, off12),
+        #f32 -> match enc_s_type(0x27, 2, base, src, off12) { #enc32(v) -> v, #encErr(_) -> -1 },
+        #f64 -> match enc_fsd(base, src, off12) { #enc32(v) -> v, #encErr(_) -> -1 },
+    };
+    one_w(w)
+};
+
+local fwd_copy_words(td: int, ts_r: int, tl: int, tb: int, dst: int, src: int, len_reg: int) -> [int] = [
+    mv_w(td, dst),
+    mv_w(ts_r, src),
+    mv_w(tl, len_reg),
+    gc_w(#lbu, tb, ts_r, 0, 0),
+    gc_w(#sb, 0, td, tb, 0),
+    gc_w(#addi, ts_r, ts_r, 0, 1),
+    gc_w(#addi, td, td, 0, 1),
+    gc_w(#addi, tl, tl, 0, -1),
+    gc_w(#bne, 0, tl, 0, -20),
+];
+
+/// Lowers `__rt_memcpy(dst, src, len)` into a zero-safe `lbu`/`sb` byte copy loop preserving inputs.
+rv64_lower_rt_memcpy(caller: Utf8String, dst: int, src: int, len_reg: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(dst)
+    || !ok_wr(src)
+    || !ok_wr(len_reg) { #invalidReg } else {
+    ts = pick_temps([dst, src, len_reg], 4);
+    (td, ts_r, tl, tb) = (gi(ts, 0, 5), gi(ts, 1, 6), gi(ts, 2, 7), gi(ts, 3, 28));
+    [gc_w(#beq, 0, len_reg, 0, 40)] ++ fwd_copy_words(td, ts_r, tl, tb, dst, src, len_reg)
+};
+
+/// Lowers overlap-safe `__rt_memmove(dst, src, len)` (forward when `dst <= src`, backward when `dst > src`).
+rv64_lower_rt_memmove(caller: Utf8String, dst: int, src: int, len_reg: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(dst)
+    || !ok_wr(src)
+    || !ok_wr(len_reg) { #invalidReg } else {
+    ts = pick_temps([dst, src, len_reg], 4);
+    (td, ts_r, tl, tb) = (gi(ts, 0, 5), gi(ts, 1, 6), gi(ts, 2, 7), gi(ts, 3, 28));
+    bwd = [
+        gc_w(#beq, 0, len_reg, 0, 84),
+        gc_w(#bgeu, 0, src, dst, 44),
+        gc_w(#add, td, dst, len_reg, 0),
+        gc_w(#add, ts_r, src, len_reg, 0),
+        mv_w(tl, len_reg),
+        gc_w(#addi, ts_r, ts_r, 0, -1),
+        gc_w(#addi, td, td, 0, -1),
+        gc_w(#lbu, tb, ts_r, 0, 0),
+        gc_w(#sb, 0, td, tb, 0),
+        gc_w(#addi, tl, tl, 0, -1),
+        gc_w(#bne, 0, tl, 0, -20),
+        gc_w(#jal, 0, 0, 0, 40),
+    ];
+    bwd ++ fwd_copy_words(td, ts_r, tl, tb, dst, src, len_reg)
+};
+
+/// Lowers `__rt_memset(dst, val, len)` into a zero-safe `sb` fill loop preserving inputs.
+rv64_lower_rt_memset(caller: Utf8String, dst: int, val_reg: int, len_reg: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(dst)
+    || !ok_r(val_reg)
+    || !ok_wr(len_reg) { #invalidReg } else {
+    ts = pick_temps([dst, val_reg, len_reg], 2);
+    (td, tl) = (gi(ts, 0, 5), gi(ts, 1, 6));
+    [
+        gc_w(#beq, 0, len_reg, 0, 28),
+        mv_w(td, dst),
+        mv_w(tl, len_reg),
+        gc_w(#sb, 0, td, val_reg, 0),
+        gc_w(#addi, td, td, 0, 1),
+        gc_w(#addi, tl, tl, 0, -1),
+        gc_w(#bne, 0, tl, 0, -12),
+    ]
+};
+
+/// Lowers `__rt_stack_alloca(dst, size_reg, max_bytes)` with 16B alignment, 4 KiB guard-page probe, & trap.
+rv64_lower_rt_stack_alloca(caller: Utf8String, dst: int, size_reg: int, max_bytes: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_gp(dst)
+    || dst == RV64_GPR[#s0]
+    || !ok_gp(size_reg) { #invalidReg } else if max_bytes <= 0 || max_bytes > 16777216 { #invalidSize } else {
+    ts = pick_temps([dst, size_reg], 3);
+    (t_sz, t_lim, t_pg) = (gi(ts, 0, 5), gi(ts, 1, 6), gi(ts, 2, 7));
+    sp = RV64_GPR[#sp];
+    body: [int] = [
+        gc_w(#bltu, 0, t_lim, size_reg, 48),
+        gc_w(#addi, t_sz, size_reg, 0, 15),
+        gc_w(#andi, t_sz, t_sz, 0, -16),
+        gc_w(#lui, t_pg, 0, 0, 1),
+        gc_w(#bltu, 0, t_sz, t_pg, 20),
+        gc_w(#sub, sp, sp, t_pg, 0),
+        gc_w(#ld, t_lim, sp, 0, 0),
+        gc_w(#sub, t_sz, t_sz, t_pg, 0),
+        gc_w(#jal, 0, 0, 0, -16),
+        gc_w(#sub, sp, sp, t_sz, 0),
+        mv_w(dst, sp),
+        gc_w(#jal, 0, 0, 0, 8),
+        RV64_RT_CONST[#ebreak],
+    ];
+    emit_const_u24(t_lim, max_bytes) ++ body
+};
+
+/// Lowers Linux RV64 `__rt_syscall6(nr, args[0..6])`: stages `a7`, `a0..a5`, emits `ecall` (`0x00000073`).
+rv64_lower_rt_syscall6(caller: Utf8String, target: Rv64RtTarget, nr_reg: int, arg_regs: [int]) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if target != #linuxRv64 {
+    #unsupportedTarget
+} else if arg_regs.len > 6 { #badArgCount } else if !ok_r(nr_reg) { #invalidReg } else {
+    st = loop i {
+        initial .ds: [int] = [RV64_GPR[#a7]];
+        initial .ss: [int] = [nr_reg];
+        initial .ok = true;
+        while i < arg_regs.len && ok;
+        r = gi(arg_regs, i, -1);
+        if !ok_r(r) {
+            ok' = false;
+        } else {
+            ds*.push(RV64_GPR[#a0] + i);
+            ss*.push(r);
+        };
+    };
+    if !st.ok { #invalidReg } else { stage_rv64_moves(st.ds, st.ss).push(RV64_RT_CONST[#ecall]) }
+};
+
+/// Lowers `__rt_atomic_fetch_add(ptr, delta, dst)` directly to RV64A `amoadd.d.aqrl dst, delta, (ptr)`.
+rv64_lower_rt_atomic_fetch_add(caller: Utf8String, ptr: int, delta: int, dst: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(ptr)
+    || !ok_r(delta)
+    || !ok_wr(dst) { #invalidReg } else { one_w(enc_amo(dst, ptr, delta, 0x03)) };
+
+/// Lowers `__rt_atomic_cas(ptr, expected, desired, dst, mode)` to an RV64A `lr.d.aqrl`/`sc.d.aqrl` loop.
+rv64_lower_rt_atomic_cas(
+    caller: Utf8String,
+    ptr: int,
+    expected: int,
+    desired: int,
+    dst: int,
+    mode: Rv64CasMode,
+) -> [int] | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(ptr)
+    || !ok_r(expected)
+    || !ok_r(desired)
+    || !ok_wr(dst) { #invalidReg } else {
+    ts = pick_temps([ptr, expected, desired, dst], 2);
+    (t_old, t_sc) = (gi(ts, 0, 5), gi(ts, 1, 6));
+    (lr_w, sc_w) = (enc_amo(t_old, ptr, 0, 0x0B), enc_amo(t_sc, ptr, desired, 0x0F));
+    if lr_w < 0 || sc_w < 0 { #encodeErr } else {
+        base: [int] = [lr_w, gc_w(#bne, 0, t_old, expected, 12), sc_w, gc_w(#bne, 0, t_sc, 0, -12)];
+        match mode {
+            #oldVal -> base.push(mv_w(dst, t_old)),
+            #boolSuccess -> base
+                .push(gc_w(#xor, t_sc, t_old, expected, 0))
+                .push(gc_w(#sltiu, dst, t_sc, 0, 1)),
+        }
+    }
+};
+
+/// Lowers `__rt_pause()` into canonical `Zihintpause` `pause` (`0x0100000F`).
+rv64_lower_rt_pause(caller: Utf8String) -> [int] | Rv64RtErr = if !rv64_rt_caller_allowed(caller) {
+    #forbiddenCaller
+} else { [RV64_RT_CONST[#pause]] };
+
+/// Lowers `__rt_rdtsc(dst, serialize)` into optional `fence rw, rw` + `Zicntr` `rdcycle dst`.
+rv64_lower_rt_rdtsc(caller: Utf8String, dst: int, serialize: bool) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(dst) {
+    #invalidReg
+} else {
+    w = enc_csrrs(dst, 0xC00);
+    if serialize then [RV64_RT_CONST[#fenceRwRw], w] else [w]
+};
+
+/// Lowers `__rt_cpuid(dst, csr_kind)` into U-mode readable `csrrs dst, cycle/time/instret/vlenb, x0`.
+rv64_lower_rt_cpuid(caller: Utf8String, dst: int, csr_kind: Rv64CpuidCsr) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if !ok_wr(dst) {
+    #invalidReg
+} else {
+    [enc_csrrs(dst, match csr_kind { #cycle -> 0xC00, #time -> 0xC01, #instret -> 0xC02, #vlenb -> 0xC22 })]
+};
+
+/// Lowers `__rt_tls_base(target, dst)` into `mv dst, tp` (`addi dst, x4, 0`) on RV64 Linux/baremetal.
+rv64_lower_rt_tls_base(caller: Utf8String, target: Rv64RtTarget, dst: int) -> [int]
+    | Rv64RtErr = if !rv64_rt_caller_allowed(caller) { #forbiddenCaller } else if target == #nonLinuxTarget {
+    #unsupportedTarget
+} else if !ok_wr(dst) { #invalidReg } else { [mv_w(dst, RV64_GPR[#tp])] };
+
+/// Returns minimum RV64 ISA feature bitmask required for lowered intrinsic kind [kind].
+rv64_rt_kind_features(kind: Rv64RtKind) -> int = match kind {
+    (#load(#f32) | #store(#f32)) -> bitOr(feat_rv64i(), feat_f()),
+    (#load(#f64) | #store(#f64)) -> bitOr(feat_rv64i(), bitOr(feat_f(), feat_d())),
+    (#atomicFetchAdd | #atomicCas) -> bitOr(feat_rv64i(), feat_a()),
+    _ -> feat_rv64i(),
+};
+
+/// Unified live lowering bridge resolving [sym] and emitting exact 32-bit RV64 words + LE bytes.
+rv64_lower_rt_live_bundle(
+    caller: Utf8String,
+    target: Rv64RtTarget,
+    sym: Utf8String,
+    r0: int,
+    r1: int,
+    r2: int,
+    r3: int,
+    imm: int,
+) -> Rv64RtLowered | Rv64RtErr = match rv64_rt_resolve_symbol(caller, sym) {
+    (e is Rv64RtErr) -> e,
+    kind -> {
+        ws_res = match kind {
+            #load(ty) -> rv64_lower_rt_load(caller, ty, r0, r1, imm),
+            #store(ty) -> rv64_lower_rt_store(caller, ty, r0, imm, r1),
+            #memcpy -> rv64_lower_rt_memcpy(caller, r0, r1, r2),
+            #memmove -> rv64_lower_rt_memmove(caller, r0, r1, r2),
+            #memset -> rv64_lower_rt_memset(caller, r0, r1, r2),
+            #stackAlloca -> rv64_lower_rt_stack_alloca(caller, r0, r1, imm),
+            #syscall6 -> rv64_lower_rt_syscall6(caller, target, r0, [r1, r2, r3]),
+            #atomicFetchAdd -> rv64_lower_rt_atomic_fetch_add(caller, r0, r1, r2),
+            #atomicCas -> rv64_lower_rt_atomic_cas(caller, r0, r1, r2, r3, #oldVal),
+            #pause -> rv64_lower_rt_pause(caller),
+            #rdtsc -> rv64_lower_rt_rdtsc(caller, r0, imm != 0),
+            #cpuid -> rv64_lower_rt_cpuid(caller, r0, #cycle),
+            #tlsBase -> rv64_lower_rt_tls_base(caller, target, r0),
+        };
+        match ws_res {
+            (e is Rv64RtErr) -> e,
+            ws -> Rv64RtLowered(
+                kind:,
+                words: ws,
+                bytes: rv64_rt_words_to_bytes(ws),
+                req_feats: rv64_rt_kind_features(kind),
+            ),
+        }
+    },
+};
