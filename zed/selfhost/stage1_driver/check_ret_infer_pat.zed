@@ -1,0 +1,496 @@
+//! Pattern-binder type propagation and `#any` detection helpers (`S589`, `PortCaps = []`) for
+//! `stage1_driver.check_ret_infer`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+import syntax.ast.expr.{ExprElse};
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+import syntax.ast.ty_pat.{PatAtom, PatField};
+import stage1_driver.check_env.{EnvAccum};
+import stage1_driver.check_fast_sym_index.{
+    FastSymIndex,
+    fast_lookup_field_ty,
+    fast_lookup_struct_idx,
+    fast_method_is_recv_preserving,
+};
+import stage1_driver.s1_dual_atom.{s1_atom_cov_key};
+import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_union_members_env, s1_union_merge};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type LMap = Map(Str, S1Type);
+
+local sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Joins two inferred return types preserving tuple and array element refinement.
+ret_merge_ty(a: S1Type, b: S1Type) -> S1Type = match (a, b) {
+    (#tuple(ta), #tuple(tb)) -> if ta.len == tb.len {
+        #tuple(
+            for k in 0..<ta.len {
+                if ta[k] is #any { tb[k] } else if tb[k] is #any { ta[k] } else {
+                    s1_union_merge(ta[k], tb[k])
+                }
+            },
+        )
+    } else { s1_union_merge(a, b) },
+    (#array(ea), #array(eb)) -> if ea is #any { #array(eb) } else if eb is #any { #array(ea) } else {
+        #array(ret_merge_ty(ea, eb))
+    },
+    _ -> s1_union_merge(a, b),
+};
+
+local tys_have_any(ts: [S1Type], d: int) -> bool = loop k {
+    initial .h = false;
+    while k < ts.len && !h;
+    h' = ret_ty_has_any(ts[k], d);
+}.h;
+
+/// Returns `true` iff [ty] is `#any` or recursively contains `#any` within depth [d].
+ret_ty_has_any(ty: S1Type, d: int) -> bool = if d <= 0 { false } else {
+    match ty {
+        #any -> true,
+        (#array(e) | #set(e) | #atomVal(_, e)) -> ret_ty_has_any(e, d - 1),
+        #map(k, v) -> ret_ty_has_any(k, d - 1) || ret_ty_has_any(v, d - 1),
+        (#tuple(ts) | #record(_, ts) | #union(ts)) -> tys_have_any(ts, d - 1),
+        #fn(ps, r) -> ret_ty_has_any(r, d - 1) || tys_have_any(ps, d - 1),
+        _ -> false,
+    }
+};
+
+local pat_atom_irref(a: AstArena, pa: PatAtom) -> bool = loop k {
+    initial .ok = true;
+    while k < pa.ordered.len && ok;
+    ok' = arena_pat(a, pa.ordered[k]) is #wild | #name(_);
+}.ok
+    && loop k {
+        initial .ok = true;
+        while k < pa.fields.len && ok;
+        ok' = match pa.fields[k].pat { #none -> true, sp -> arena_pat(a, sp) is #wild | #name(_) };
+    }.ok;
+
+local pat_atom_key(it: Sym, pa: PatAtom) -> Str = s1_atom_cov_key(
+    sym(it, pa.name),
+    pa.ordered.len > 0 || pa.fields.len > 0,
+);
+
+/// Collects atom coverage keys unconditionally covered by an unguarded match pattern [pid].
+ret_pat_excl_atoms(a: AstArena, it: Sym, pid: PatId, excl: Set(Str)) -> Set(Str) = match arena_pat(a, pid) {
+    #atom(pa) -> if pat_atom_irref(a, pa) then excl.insert(pat_atom_key(it, pa)) else excl,
+    #or(ps) -> loop k {
+        initial .s = excl;
+        while k < ps.len;
+        s' = ret_pat_excl_atoms(a, it, gi(ps, k, -1), s);
+    }.s,
+    _ -> excl,
+};
+
+local strip_union_atoms(aliases: Map(Str, S1Type), ty: S1Type, excl: Set(Str), all: bool) -> S1Type | #none {
+    ms = s1_union_members_env(aliases, ty);
+    loop k {
+        initial .cur: S1Type | #none = #none;
+        while k < ms.len;
+        drop = match ms[k] {
+            #atom(a) -> all || excl.contains(a),
+            #atomVal(a, _) -> all || excl.contains(s1_atom_cov_key(a, true)),
+            _ -> false,
+        };
+        if !drop {
+            cur' = match cur { #none -> ms[k], p -> ret_merge_ty(p, ms[k]) };
+        };
+    }.cur
+}
+
+/// Strips excluded atom coverage keys [excl] from union/alias [ty].
+ret_strip_atoms(aliases: Map(Str, S1Type), ty: S1Type, excl: Set(Str)) -> S1Type = if excl.len == 0 {
+    ty
+} else { match strip_union_atoms(aliases, ty, excl, false) { #none -> #any, t -> t } };
+
+local join_path_str(it: Sym, segs: [SymId]) -> Str = loop k {
+    initial .out = "";
+    while k < segs.len;
+    s = sym(it, segs[k]);
+    out' = if k == 0 then s else out ++ "." ++ s;
+}.out;
+
+local pat_tuple_slot_ty(aliases: Map(Str, S1Type), sty: S1Type, arity: int, slot: int) -> S1Type {
+    ms = s1_union_members_env(aliases, sty);
+    res = loop k {
+        initial .cur: S1Type | #none = #none;
+        initial .bad = false;
+        while k < ms.len && !bad;
+        match s1_expand_alias(aliases, ms[k]) {
+            #tuple(ts) -> if ts.len == arity && slot >= 0 && slot < ts.len {
+                if ts[slot] is #any {
+                    bad' = true;
+                } else {
+                    cur' = match cur { #none -> ts[slot], p -> ret_merge_ty(p, ts[slot]) };
+                };
+            },
+            _ -> {},
+        };
+    };
+    if res.bad then #any else match res.cur { #none -> #any, t -> t }
+}
+
+local pat_list_elem_ty(aliases: Map(Str, S1Type), sty: S1Type) -> S1Type {
+    ms = s1_union_members_env(aliases, sty);
+    res = loop k {
+        initial .cur: S1Type | #none = #none;
+        initial .bad = false;
+        while k < ms.len && !bad;
+        et: S1Type | #none = match s1_expand_alias(aliases, ms[k]) {
+            #array(e) -> e,
+            #bytes -> #int,
+            _ -> #none,
+        };
+        match et {
+            #none -> {},
+            #any -> {
+                bad' = true;
+            },
+            t -> {
+                cur' = match cur { #none -> t, p -> ret_merge_ty(p, t) };
+            },
+        };
+    };
+    if res.bad then #any else match res.cur { #none -> #any, t -> t }
+}
+
+local pat_field_ty(acc: EnvAccum, idx: FastSymIndex, sty: S1Type, fnm: Str) -> S1Type {
+    ms = s1_union_members_env(acc.aliases, sty);
+    res = loop k {
+        initial .cur: S1Type | #none = #none;
+        initial .bad = false;
+        while k < ms.len && !bad;
+        ex = s1_expand_alias(acc.aliases, ms[k]);
+        if ex is #struct(_) || ex is #record(_, _) {
+            ft = fast_lookup_field_ty(acc.aliases, acc.struct_by_name, acc.structs, idx, ex, fnm);
+            if ft is #any {
+                bad' = true;
+            } else {
+                cur' = match cur { #none -> ft, p -> ret_merge_ty(p, ft) };
+            };
+        };
+    };
+    if res.bad then #any else match res.cur { #none -> #any, t -> t }
+}
+
+local pat_atom_payload_ty(aliases: Map(Str, S1Type), sty: S1Type, anm: Str) -> S1Type {
+    ms = s1_union_members_env(aliases, sty);
+    res = loop k {
+        initial .cur: S1Type | #none = #none;
+        initial .bad = false;
+        while k < ms.len && !bad;
+        match s1_expand_alias(aliases, ms[k]) {
+            #atomVal(na, pt) -> if na == anm {
+                if pt is #any {
+                    bad' = true;
+                } else {
+                    cur' = match cur { #none -> pt, p -> ret_merge_ty(p, pt) };
+                };
+            },
+            _ -> {},
+        };
+    };
+    if res.bad then #any else match res.cur { #none -> #any, t -> t }
+}
+
+local pat_atom_field_ty(acc: EnvAccum, idx: FastSymIndex, pty: S1Type, anm: Str, fnm: Str) -> S1Type {
+    if pty is #any { #any } else {
+        af = acc.atom_fields.get(anm) else #notFound -> @sentinel [];
+        pos = loop k {
+            initial .h = -1;
+            while k < af.len && h < 0;
+            if af[k] == fnm {
+                h' = k;
+            };
+        }.h;
+        if pos >= 0 {
+            if af.len == 1 { pty } else { pat_tuple_slot_ty(acc.aliases, pty, af.len, pos) }
+        } else { pat_field_ty(acc, idx, pty, fnm) }
+    }
+}
+
+local bind_name_ty(bm: LMap, rem: Set(Str), nm: Str, ty: S1Type) -> (LMap, Set(Str)) = if nm == "" {
+    (bm, rem)
+} else if ty is #any { (bm.remove(nm), rem.insert(nm)) } else { (bm.set(nm, ty), rem.remove(nm)) };
+
+local resolve_pat_tid(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    tid: TypeId,
+) -> S1Type = match resolve_s1_type_with_names(a, it, acc.struct_canon, acc.aliases, acc.alias_canon, tid) {
+    #unknownType(_) -> #any,
+    t -> t,
+};
+
+local collect_pat_fields(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    fs: [PatField],
+    sty: S1Type,
+    anm: Str,
+    bm0: LMap,
+    rem0: Set(Str),
+    d: int,
+) -> (LMap, Set(Str)) {
+    st = loop k {
+        initial .bm = bm0;
+        initial .rem = rem0;
+        while k < fs.len;
+        fnm = sym(it, fs[k].name);
+        ft = if anm != "" then pat_atom_field_ty(acc, idx, sty, anm, fnm) else pat_field_ty(
+            acc,
+            idx,
+            sty,
+            fnm,
+        );
+        (bm', rem') = match fs[k].pat {
+            #none -> bind_name_ty(bm, rem, fnm, ft),
+            sp -> collect_pat_binds(a, it, acc, idx, sp, ft, Set(), bm, rem, d - 1),
+        };
+    };
+    (st.bm, st.rem)
+}
+
+local collect_or_pat_binds(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    ps: [PatId],
+    sty: S1Type,
+    excl: Set(Str),
+    bm0: LMap,
+    rem0: Set(Str),
+    d: int,
+) -> (LMap, Set(Str)) {
+    st = loop k {
+        initial .bm = bm0;
+        initial .rem = rem0;
+        while k < ps.len;
+        (bk, rk) = collect_pat_binds(a, it, acc, idx, gi(ps, k, -1), sty, excl, Map(), Set(), d - 1);
+        rks = rk.keys();
+        s1 = loop i {
+            initial .b1 = bm;
+            initial .r1 = rem;
+            while i < rks.len;
+            (b1', r1') = (b1.remove(rks[i]), r1.insert(rks[i]));
+        };
+        bks = bk.keys();
+        s2 = loop i {
+            initial .b2 = s1.b1;
+            while i < bks.len;
+            nm = bks[i];
+            if !s1.r1.contains(nm) {
+                nt = bk.get(nm) else #notFound -> @sentinel #any;
+                b2' = match b2.get(nm) {
+                    #notFound -> b2.set(nm, nt),
+                    prev -> b2.set(nm, ret_merge_ty(prev, nt)),
+                };
+            };
+        };
+        (bm', rem') = (s2.b2, s1.r1);
+    };
+    (st.bm, st.rem)
+}
+
+local collect_atom_pat_binds(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    anm: Str,
+    ordered: [PatId],
+    fields: [PatField],
+    sty0: S1Type,
+    bm0: LMap,
+    rem0: Set(Str),
+    d: int,
+) -> (LMap, Set(Str)) {
+    pty = pat_atom_payload_ty(acc.aliases, sty0, anm);
+    st = loop k {
+        initial .bm = bm0;
+        initial .rem = rem0;
+        while k < ordered.len;
+        pt_k = if ordered.len == 1 && fields.len == 0 then pty else pat_tuple_slot_ty(
+            acc.aliases,
+            pty,
+            ordered.len,
+            k,
+        );
+        (bm', rem') = collect_pat_binds(a, it, acc, idx, gi(ordered, k, -1), pt_k, Set(), bm, rem, d - 1);
+    };
+    collect_pat_fields(a, it, acc, idx, fields, pty, anm, st.bm, st.rem, d)
+}
+
+local collect_pat_binds(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    pid: PatId,
+    sty0: S1Type,
+    excl: Set(Str),
+    bm0: LMap,
+    rem0: Set(Str),
+    d: int,
+) -> (LMap, Set(Str)) = if pid < 0 || d <= 0 { (bm0, rem0) } else {
+    match arena_pat(a, pid) {
+        #name(s) -> bind_name_ty(bm0, rem0, sym(it, s), ret_strip_atoms(acc.aliases, sty0, excl)),
+        #tuple(ps) -> {
+            st = loop k {
+                initial .bm = bm0;
+                initial .rem = rem0;
+                while k < ps.len;
+                st_k = pat_tuple_slot_ty(acc.aliases, sty0, ps.len, k);
+                (bm', rem') = collect_pat_binds(a, it, acc, idx, gi(ps, k, -1), st_k, Set(), bm, rem, d - 1);
+            };
+            (st.bm, st.rem)
+        },
+        #list(pl) -> {
+            el = pat_list_elem_ty(acc.aliases, sty0);
+            st = loop k {
+                initial .bm = bm0;
+                initial .rem = rem0;
+                while k < pl.items.len;
+                (bm', rem') = collect_pat_binds(
+                    a,
+                    it,
+                    acc,
+                    idx,
+                    gi(pl.items, k, -1),
+                    el,
+                    Set(),
+                    bm,
+                    rem,
+                    d - 1,
+                );
+            };
+            match pl.rest {
+                #none -> (st.bm, st.rem),
+                rs -> bind_name_ty(st.bm, st.rem, sym(it, rs), if el is #any then #any else #array(el)),
+            }
+        },
+        #ctor(pc) -> {
+            sn = join_path_str(it, pc.path);
+            cn = acc.struct_canon.get(sn) else #notFound -> @sentinel sn;
+            cty: S1Type = if fast_lookup_struct_idx(acc.struct_by_name, acc.structs, idx, cn) >= 0 {
+                #struct(cn)
+            } else { sty0 };
+            collect_pat_fields(a, it, acc, idx, pc.fields, cty, "", bm0, rem0, d)
+        },
+        #record(fs) -> collect_pat_fields(a, it, acc, idx, fs, sty0, "", bm0, rem0, d),
+        #atom(pa) -> collect_atom_pat_binds(
+            a,
+            it,
+            acc,
+            idx,
+            sym(it, pa.name),
+            pa.ordered,
+            pa.fields,
+            sty0,
+            bm0,
+            rem0,
+            d,
+        ),
+        #is(pi) -> match pi.binder {
+            #none -> (bm0, rem0),
+            bs -> bind_name_ty(bm0, rem0, sym(it, bs), resolve_pat_tid(a, it, acc, pi.ty)),
+        },
+        #or(ps) -> collect_or_pat_binds(a, it, acc, idx, ps, sty0, excl, bm0, rem0, d),
+        _ -> (bm0, rem0),
+    }
+};
+
+/// Resolves optional AST type [ty_opt] against [acc], returning `#any` when omitted or unknown.
+ret_resolve_opt_ty(a: AstArena, it: Sym, acc: EnvAccum, ty_opt: TypeId | #none) -> S1Type = match ty_opt {
+    #none -> #any,
+    tid -> resolve_pat_tid(a, it, acc, tid),
+};
+
+/// Peels `#annotated`, `#with`, `#field`, and receiver-preserving `#methodCall` wrappers from [eid].
+ret_peel_expr_fields(a: AstArena, it: Sym, eid: ExprId) -> (ExprId, [Str]) {
+    r = loop {
+        initial .cur = eid;
+        initial .fs: [Str] = [];
+        initial .steps = 0;
+        while steps < 16;
+        (cur', fs', go) = match arena_expr(a, cur) {
+            #annotated(ea) -> (ea.expr, fs, true),
+            #with(ew) -> (ew.base, fs, true),
+            #field(ef) -> (ef.receiver, fs.push(sym(it, ef.field)), true),
+            #methodCall(mc) -> if fast_method_is_recv_preserving(sym(it, mc.method)) {
+                (mc.receiver, fs, true)
+            } else { (cur, fs, false) },
+            _ -> (cur, fs, false),
+        };
+        steps' = if go then steps + 1 else 16;
+    };
+    (r.cur, r.fs)
+}
+
+/// Computes remaining union members of `else`-base type [bt] after removing atoms covered by [ee.arms].
+ret_else_rem_ty(a: AstArena, it: Sym, aliases: Map(Str, S1Type), ee: ExprElse, bt: S1Type) -> S1Type
+    | #none = if bt is #any { #none } else {
+    st_h = loop {
+        initial stk: [int] = for arm in ee.arms { match arm.pat { #none -> -1, p -> p } };
+        initial .hs: Set(Str) = Set();
+        initial .all = false;
+        while stk.len > 0 && !all;
+        (stk', hs', all') = match stk.pop() {
+            #empty -> (stk, hs, all),
+            (rest, pid) -> if pid < 0 { (rest, hs, all) } else {
+                match arena_pat(a, pid) {
+                    #atom(pa) -> (
+                        rest,
+                        if pat_atom_irref(a, pa) then hs.insert(pat_atom_key(it, pa)) else hs,
+                        all,
+                    ),
+                    (#wild | #name(_)) -> (rest, hs, true),
+                    #or(alts) -> (rest ++ alts, hs, all),
+                    _ -> (rest, hs, all),
+                }
+            },
+        };
+    };
+    strip_union_atoms(aliases, bt, st_h.hs, st_h.all)
+};
+
+/// Binds match/else pattern [pid] against scrutinee type [sty0] (minus [excl]) into [loc], removing any
+/// binder whose member type cannot be determined and returning `(new_loc, had_unknown_binder)`.
+ret_bind_pat_loc(
+    a: AstArena,
+    it: Sym,
+    acc: EnvAccum,
+    idx: FastSymIndex,
+    loc: LMap,
+    pid: PatId,
+    sty0: S1Type,
+    excl: Set(Str),
+) -> (LMap, bool) {
+    (bm, rem) = collect_pat_binds(a, it, acc, idx, pid, sty0, excl, Map(), Set(), 16);
+    rks = rem.keys();
+    m1 = loop i {
+        initial .m = loc;
+        while i < rks.len;
+        m' = m.remove(rks[i]);
+    }.m;
+    bks = bm.keys();
+    m2 = loop i {
+        initial .m = m1;
+        while i < bks.len;
+        nm = bks[i];
+        m' = match bm.get(nm) { #notFound -> m, t -> m.set(nm, t) };
+    }.m;
+    (m2, rks.len > 0)
+}
