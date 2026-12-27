@@ -399,4 +399,107 @@ grep -Fq -- "--run-tests" "$SPY_LOG" || fail "Q1 positive: --full-suites did not
 grep -Fq -- "--suite all" "$SPY_LOG" || fail "Q1 positive: --full-suites did not pass --suite all"
 pass "Q1 positive: test-suite --full-suites wires cleanly to scripts/check_all_test_suites.sh --run-tests --suite all"
 
+# ============================================================================
+# 4. P72: test-suite no-op / conflicting option rejection & shard smoke skipping
+# ============================================================================
+
+EFM_FILE="$TMP_ROOT/expected_fail.manifest"
+: > "$EFM_FILE"
+
+# 4a. P72 negative 1: --suite backend --skip-rtg MUST fail closed
+P72_ERR=""
+if P72_ERR="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --suite backend --skip-rtg 2>&1)"; then
+  fail "P72 negative 1: --suite backend --skip-rtg unexpectedly succeeded"
+fi
+printf '%s' "$P72_ERR" | grep -Fq -- "--suite" \
+  || fail "P72 negative 1: expected --suite error message, got: $P72_ERR"
+pass "P72 negative 1: --suite backend --skip-rtg fails closed"
+
+# 4b. P72 negative 2: --suite backend without --full-suites MUST fail closed
+if P72_ERR="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --suite backend 2>&1)"; then
+  fail "P72 negative 2: --suite backend without --full-suites unexpectedly succeeded"
+fi
+printf '%s' "$P72_ERR" | grep -Fq -- "--full-suites" \
+  || fail "P72 negative 2: expected --full-suites error message, got: $P72_ERR"
+pass "P72 negative 2: --suite without --full-suites fails closed"
+
+# 4c. P72 negative 3: --shard with --skip-rtg MUST fail closed
+if P72_ERR="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --shard 1/2 --skip-rtg 2>&1)"; then
+  fail "P72 negative 3: --shard 1/2 --skip-rtg unexpectedly succeeded"
+fi
+printf '%s' "$P72_ERR" | grep -Fq -- "--shard" \
+  || fail "P72 negative 3: expected --shard error message, got: $P72_ERR"
+pass "P72 negative 3: --shard with --skip-rtg fails closed"
+
+# 4d. P72 negative 4: --expected-fail-manifest with --skip-rtg MUST fail closed
+if P72_ERR="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --expected-fail-manifest "$EFM_FILE" --skip-rtg 2>&1)"; then
+  fail "P72 negative 4: --expected-fail-manifest with --skip-rtg unexpectedly succeeded"
+fi
+printf '%s' "$P72_ERR" | grep -Fq -- "--expected-fail-manifest" \
+  || fail "P72 negative 4: expected --expected-fail-manifest error message, got: $P72_ERR"
+pass "P72 negative 4: --expected-fail-manifest with --skip-rtg fails closed"
+
+# 4e. P72 negative 5: --full-suites with --skip-rtg MUST fail closed
+if P72_ERR="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --full-suites --skip-rtg 2>&1)"; then
+  fail "P72 negative 5: --full-suites --skip-rtg unexpectedly succeeded"
+fi
+printf '%s' "$P72_ERR" | grep -Fq -- "--skip-rtg" \
+  || fail "P72 negative 5: expected --skip-rtg conflict error message, got: $P72_ERR"
+pass "P72 negative 5: --full-suites --skip-rtg fails closed"
+
+# 4f. P72 negative 6: invalid --shard specs (3/2, 0/2) MUST fail closed
+for bad_shard in 3/2 0/2 bad; do
+  if bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+    --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --full-suites --shard "$bad_shard" >/dev/null 2>&1; then
+    fail "P72 negative 6: invalid --shard ${bad_shard} unexpectedly succeeded"
+  fi
+done
+pass "P72 negative 6: invalid --shard specs fail closed"
+
+# 4g. P72 positive 1: --full-suites --suite backend --shard 1/2 --expected-fail-manifest forwards all options + runs smoke
+: > "$SPY_LOG"
+P72_S1_OUT="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --full-suites --suite backend \
+  --shard 1/2 --expected-fail-manifest "$EFM_FILE" 2>&1)" \
+  || fail "P72 positive 1: --full-suites --suite backend --shard 1/2 failed"
+grep -Fq -- "--run-tests" "$SPY_LOG" || fail "P72 positive 1: missing --run-tests"
+grep -Fq -- "--suite backend" "$SPY_LOG" || fail "P72 positive 1: missing --suite backend"
+grep -Fq -- "--shard 1/2" "$SPY_LOG" || fail "P72 positive 1: missing --shard 1/2"
+grep -Fq -- "--expected-fail-manifest $EFM_FILE" "$SPY_LOG" || fail "P72 positive 1: missing --expected-fail-manifest"
+printf '%s\n' "$P72_S1_OUT" | grep -Fq "[smoke-suite]" || fail "P72 positive 1: shard 1/2 did not run smoke loops"
+pass "P72 positive 1: shard 1/2 runs smoke loops and forwards --suite, --shard, --expected-fail-manifest"
+
+# 4h. P72 positive 2: secondary shard (2/2) with --full-suites skips redundant smoke & corpus loops
+: > "$SPY_LOG"
+P72_S2_OUT="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --full-suites --suite backend --shard 2/2 2>&1)" \
+  || fail "P72 positive 2: --full-suites --suite backend --shard 2/2 failed"
+grep -Fq -- "--run-tests" "$SPY_LOG" || fail "P72 positive 2: missing --run-tests"
+grep -Fq -- "--suite backend" "$SPY_LOG" || fail "P72 positive 2: missing --suite backend"
+grep -Fq -- "--shard 2/2" "$SPY_LOG" || fail "P72 positive 2: missing --shard 2/2"
+if printf '%s\n' "$P72_S2_OUT" | grep -Fq "[smoke-suite]"; then
+  fail "P72 positive 2: secondary shard 2/2 redundantly ran smoke loops"
+fi
+if printf '%s\n' "$P72_S2_OUT" | grep -Fq "[discover-check]"; then
+  fail "P72 positive 2: secondary shard 2/2 redundantly ran corpus check loop"
+fi
+pass "P72 positive 2: secondary shard 2/2 (--full-suites) skips redundant smoke/corpus loops"
+
+# 4i. P72 positive 3: secondary shard (2/2) in default RTG mode skips redundant smoke loops & passes --shard 2/2
+: > "$SPY_LOG"
+P72_RTG_S2_OUT="$(bash "$FAKE_RUN/scripts/build_pure_zed_release.sh" test-suite \
+  --bin-dir "$MOCK_BIN_DIR" --tag v0.9.1 --shard 2/2 2>&1)" \
+  || fail "P72 positive 3: default RTG --shard 2/2 failed"
+grep -Fq -- "--run-rtg" "$SPY_LOG" || fail "P72 positive 3: missing --run-rtg"
+grep -Fq -- "--shard 2/2" "$SPY_LOG" || fail "P72 positive 3: missing --shard 2/2"
+if printf '%s\n' "$P72_RTG_S2_OUT" | grep -Fq "[smoke-suite]"; then
+  fail "P72 positive 3: secondary shard 2/2 (RTG) redundantly ran smoke loops"
+fi
+pass "P72 positive 3: secondary shard 2/2 (RTG) skips redundant smoke loops and forwards --shard"
+
 echo "ALL_CODEX_D1_D2_Q1_SCRIPTS_TESTS_PASSED"

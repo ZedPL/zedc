@@ -2779,7 +2779,8 @@ cmd_test_manifest() {
 cmd_test_suite() {
   local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
   local suite_target="" suite_cc="" suite_ld="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1 full_suites=0
-  local suite_name="all" suite_shard="" suite_expected_fail_manifest=""
+  local suite_name="all" suite_explicit=0 suite_shard="" suite_shard_idx=0 suite_shard_total=0
+  local suite_expected_fail_manifest=""
   local zero_c_shim=0 suite_pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" suite_pure_start_obj="${ZED_START_OBJ:-}"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2797,9 +2798,25 @@ cmd_test_suite() {
       --jobs) suite_jobs="$2"; shift 2 ;;
       --skip-rtg) run_rtg=0; shift 1 ;;
       --full-suites) full_suites=1; shift 1 ;;
-      --suite) suite_name="$2"; shift 2 ;;
-      --shard) suite_shard="$2"; shift 2 ;;
-      --expected-fail-manifest) suite_expected_fail_manifest="$2"; shift 2 ;;
+      --suite)
+        [ $# -ge 2 ] || die "--suite requires a value"
+        [ -n "$2" ] || die "--suite requires a non-empty value"
+        suite_name="$2"
+        suite_explicit=1
+        shift 2
+        ;;
+      --shard)
+        [ $# -ge 2 ] || die "--shard requires a K/N value"
+        [ -n "$2" ] || die "--shard requires a non-empty K/N value"
+        suite_shard="$2"
+        shift 2
+        ;;
+      --expected-fail-manifest)
+        [ $# -ge 2 ] || die "--expected-fail-manifest requires a path"
+        [ -n "$2" ] || die "--expected-fail-manifest requires a non-empty path"
+        suite_expected_fail_manifest="$2"
+        shift 2
+        ;;
       --manifest-out) manifest_out="$2"; shift 2 ;;
       *) die "unknown test-suite argument: $1" ;;
     esac
@@ -2807,6 +2824,28 @@ cmd_test_suite() {
   [ -n "$bin_dir" ] || die "--bin-dir is required"
   if [ "$zero_c_shim" -eq 1 ] && [ -n "$suite_cc" ]; then
     die "--zero-c-shim forbids --cc '${suite_cc}' on test-suite (use --ld ld.lld or --ld ld)"
+  fi
+  if [ "$full_suites" -eq 1 ] && [ "$run_rtg" -eq 0 ]; then
+    die "--skip-rtg cannot be combined with --full-suites (--full-suites runs scripts/check_all_test_suites.sh --run-tests)"
+  fi
+  if [ "$suite_explicit" -eq 1 ] && [ "$full_suites" -eq 0 ]; then
+    die "--suite '${suite_name}' has no effect without --full-suites (pass --full-suites --suite '${suite_name}')"
+  fi
+  if [ -n "$suite_shard" ] && [ "$full_suites" -eq 0 ] && [ "$run_rtg" -eq 0 ]; then
+    die "--shard '${suite_shard}' has no effect with --skip-rtg (no delegated scripts/check_all_test_suites.sh run to shard)"
+  fi
+  if [ -n "$suite_expected_fail_manifest" ] && [ "$full_suites" -eq 0 ] && [ "$run_rtg" -eq 0 ]; then
+    die "--expected-fail-manifest '${suite_expected_fail_manifest}' has no effect with --skip-rtg (no delegated scripts/check_all_test_suites.sh run)"
+  fi
+  if [ -n "$suite_shard" ]; then
+    if ! printf '%s' "$suite_shard" | grep -Eq '^[1-9][0-9]*/[1-9][0-9]*$'; then
+      die "--shard must be K/N with positive integers 1 <= K <= N, got: '${suite_shard}'"
+    fi
+    suite_shard_idx="${suite_shard%%/*}"
+    suite_shard_total="${suite_shard#*/}"
+    if [ "$suite_shard_idx" -lt 1 ] || [ "$suite_shard_idx" -gt "$suite_shard_total" ]; then
+      die "--shard index K must satisfy 1 <= K <= N, got: '${suite_shard}'"
+    fi
   fi
   case "$bin_dir" in
     /*) ;;
@@ -2941,41 +2980,50 @@ cmd_test_suite() {
     echo "  [manifest] wrote JSON release test manifest to ${manifest_out}"
   fi
 
-  echo "==> Running curated release smoke core ABI, arch, lattices, RV64, and syscall targets..."
+  local run_smoke_loops=1
+  if [ -n "$suite_shard" ] && [ "$suite_shard_idx" -gt 1 ]; then
+    run_smoke_loops=0
+  fi
+
   local core_check_only=0
   local core_check_and_test=0
-  local core_f
-  for core_f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
-    [ -f "$core_f" ] || die "expected core check file missing: $core_f"
-    run_tool_timeout "$bin" check --deny-warnings --dot-assign "$core_f"
-    echo "  checked only: ${core_f}"
-    core_check_only=$((core_check_only + 1))
-  done
-  [ "$core_check_only" -gt 0 ] || die "Q2 fail-closed: core check-only loop ran 0 files"
-  for core_f in "${RELEASE_CORE_CHECK_AND_TEST[@]}"; do
-    [ -f "$core_f" ] || die "expected curated smoke test file missing: $core_f"
-    run_tool_timeout "$bin" check --deny-warnings --dot-assign "$core_f"
-    run_nonzero_test_file "$core_f"
-    core_check_and_test=$((core_check_and_test + 1))
-  done
-  [ "$core_check_and_test" -gt 0 ] || die "Q2 fail-closed: core check+test loop ran 0 files"
-  echo "  [smoke-core] ${core_check_only} checked only + ${core_check_and_test} checked+tested"
+  if [ "$run_smoke_loops" -eq 1 ]; then
+    echo "==> Running curated release smoke core ABI, arch, lattices, RV64, and syscall targets..."
+    local core_f
+    for core_f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
+      [ -f "$core_f" ] || die "expected core check file missing: $core_f"
+      run_tool_timeout "$bin" check --deny-warnings --dot-assign "$core_f"
+      echo "  checked only: ${core_f}"
+      core_check_only=$((core_check_only + 1))
+    done
+    [ "$core_check_only" -gt 0 ] || die "Q2 fail-closed: core check-only loop ran 0 files"
+    for core_f in "${RELEASE_CORE_CHECK_AND_TEST[@]}"; do
+      [ -f "$core_f" ] || die "expected curated smoke test file missing: $core_f"
+      run_tool_timeout "$bin" check --deny-warnings --dot-assign "$core_f"
+      run_nonzero_test_file "$core_f"
+      core_check_and_test=$((core_check_and_test + 1))
+    done
+    [ "$core_check_and_test" -gt 0 ] || die "Q2 fail-closed: core check+test loop ran 0 files"
+    echo "  [smoke-core] ${core_check_only} checked only + ${core_check_and_test} checked+tested"
 
-  echo "==> Running curated release smoke language and selfhost suites..."
-  local suite_dir lang_dirs_run=0
-  for suite_dir in "${RELEASE_SMOKE_LANG_DIRS[@]}"; do
-    run_suite_dir_check_and_test "$suite_dir" "*.zed"
-    lang_dirs_run=$((lang_dirs_run + 1))
-  done
-  [ "$lang_dirs_run" -gt 0 ] || die "Q2 fail-closed: language smoke loop ran 0 directories"
-  run_suite_dir_check_and_test "zed/tests/diagnostics" "repaired_*.zed"
+    echo "==> Running curated release smoke language and selfhost suites..."
+    local suite_dir lang_dirs_run=0
+    for suite_dir in "${RELEASE_SMOKE_LANG_DIRS[@]}"; do
+      run_suite_dir_check_and_test "$suite_dir" "*.zed"
+      lang_dirs_run=$((lang_dirs_run + 1))
+    done
+    [ "$lang_dirs_run" -gt 0 ] || die "Q2 fail-closed: language smoke loop ran 0 directories"
+    run_suite_dir_check_and_test "zed/tests/diagnostics" "repaired_*.zed"
 
-  local selfhost_dir selfhost_dirs_run=0
-  for selfhost_dir in "${RELEASE_SMOKE_SELFHOST_DIRS[@]}"; do
-    run_suite_dir_check_and_test "$selfhost_dir" "*.zed"
-    selfhost_dirs_run=$((selfhost_dirs_run + 1))
-  done
-  [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
+    local selfhost_dir selfhost_dirs_run=0
+    for selfhost_dir in "${RELEASE_SMOKE_SELFHOST_DIRS[@]}"; do
+      run_suite_dir_check_and_test "$selfhost_dir" "*.zed"
+      selfhost_dirs_run=$((selfhost_dirs_run + 1))
+    done
+    [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
+  else
+    echo "==> Skipping curated smoke loops on secondary shard ${suite_shard} (covered by shard 1/${suite_shard_total})"
+  fi
 
   if [ "$zero_c_shim" -eq 1 ]; then
     local sib_rt_dir
@@ -3060,29 +3108,33 @@ cmd_test_suite() {
     echo "==> Skipping inline --run-rtg (--skip-rtg specified; caller invokes scripts/check_all_test_suites.sh --run-rtg separately)"
   fi
 
-  echo "==> Checking discovered corpus entrypoints (checked only: stdin/MainArgs programs)..."
-  [ -d "zed/corpus" ] || die "expected corpus directory is missing: zed/corpus"
-  local corpus_count=0
-  local corpus_file
-  while IFS= read -r corpus_file; do
-    [ -n "$corpus_file" ] || continue
-    run_tool_timeout "$bin" check --deny-warnings --dot-assign "$corpus_file"
-    corpus_count=$((corpus_count + 1))
-  done < <(
-    {
-      find zed/corpus -maxdepth 1 -type f -name '*.zed'
-      find zed/corpus -mindepth 2 -maxdepth 2 -type f -name 'main.zed'
-    } | LC_ALL=C sort
-  )
-  [ "$corpus_count" -gt 0 ] || die "Q2 fail-closed: discovered check loop 'zed/corpus' ran 0 files"
-  echo "  [discover-check] zed/corpus entrypoints: ${corpus_count} files checked only"
-  total_discovered_files=$((total_discovered_files + corpus_count))
+  if [ "$run_smoke_loops" -eq 1 ]; then
+    echo "==> Checking discovered corpus entrypoints (checked only: stdin/MainArgs programs)..."
+    [ -d "zed/corpus" ] || die "expected corpus directory is missing: zed/corpus"
+    local corpus_count=0
+    local corpus_file
+    while IFS= read -r corpus_file; do
+      [ -n "$corpus_file" ] || continue
+      run_tool_timeout "$bin" check --deny-warnings --dot-assign "$corpus_file"
+      corpus_count=$((corpus_count + 1))
+    done < <(
+      {
+        find zed/corpus -maxdepth 1 -type f -name '*.zed'
+        find zed/corpus -mindepth 2 -maxdepth 2 -type f -name 'main.zed'
+      } | LC_ALL=C sort
+    )
+    [ "$corpus_count" -gt 0 ] || die "Q2 fail-closed: discovered check loop 'zed/corpus' ran 0 files"
+    echo "  [discover-check] zed/corpus entrypoints: ${corpus_count} files checked only"
+    total_discovered_files=$((total_discovered_files + corpus_count))
 
-  [ "$total_suite_files" -gt 0 ] || die "Q2 fail-closed: total curated smoke suite files executed == 0"
-  [ "$total_test_invocations" -gt 0 ] || die "Q2 fail-closed: total test invocations executed == 0"
-  [ "$total_discovered_files" -gt 0 ] || die "Q2 fail-closed: total discovered check-only files == 0"
+    [ "$total_suite_files" -gt 0 ] || die "Q2 fail-closed: total curated smoke suite files executed == 0"
+    [ "$total_test_invocations" -gt 0 ] || die "Q2 fail-closed: total test invocations executed == 0"
+    [ "$total_discovered_files" -gt 0 ] || die "Q2 fail-closed: total discovered check-only files == 0"
+  else
+    echo "==> Skipping discovered corpus check loop on secondary shard ${suite_shard} (covered by shard 1/${suite_shard_total})"
+  fi
 
-  echo "==> Release test suite passed! (smoke_tested_files=$((total_suite_files + core_check_and_test)), test_invocations=${total_test_invocations}, rtg_executed=${run_rtg}, corpus_checked_only=${total_discovered_files}, core_checked_only=${core_check_only}; full repo harness: scripts/check_all_test_suites.sh)"
+  echo "==> Release test suite passed! (smoke_tested_files=$((total_suite_files + core_check_and_test)), test_invocations=${total_test_invocations}, rtg_executed=${run_rtg}, corpus_checked_only=${total_discovered_files}, core_checked_only=${core_check_only}, shard=${suite_shard:-none}; full repo harness: scripts/check_all_test_suites.sh)"
 }
 
 cmd_build_wasi() {
