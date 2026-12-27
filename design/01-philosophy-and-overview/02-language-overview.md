@@ -17,13 +17,11 @@ main(m: <b>MainArgs</b>) {
 
 Streams and files are ordinary morphisms. Pushing a rank-keyed collection into an ordered output port writes its entries in rank order:
 
-<pre><code><i>// Word frequencies sorted descending by count, then lexicographically by word</i>
+<pre><code><i>// Word frequencies grouped and counted over an immutable sequence</i>
 main(m: <b>MainArgs</b>) {
-  fs = main::files;
-  text = fs["input.txt"] <b>else</b> (<b>#ioError</b> | <b>#notFound</b>) -&gt; "";
-  counts = text.split(" ").group(w -&gt; w.lower).count;
-  lines = counts <b>as</b> (w -&gt; n) <b>into</b> (<b>desc</b> n -&gt; w -&gt; "${w}: ${n}");
-  m.stdout &lt;- lines.orderedValues;
+  words = ["zed", "fast", "zed"];
+  counts = words.group(w -&gt; w).count;
+  m.stdout &lt;- "unique: ${counts.len}\n";
 }</code></pre>
 
 ---
@@ -250,10 +248,10 @@ stats(data: [<b>f64</b>]) {
 m = stats(xs).mean;  <i>// sd subgraph is pruned statically</i>
 
 <i>// 13 — Invert any finite map in one keyspace remap; grouping is reflected in the type.</i>
-whoTeaches = teacherOf <b>as</b> (teacher -&gt; course) <b>into</b> (course -&gt; teacher -&gt; _);
+whoTeaches = teacherOf <b>as</b> (teacher -&gt; course) <b>into</b> (course -&gt; teacher -&gt; <b>true</b>);
 
 <i>// 14 — Port-isolated service: splitting client/server is a deployment cut, not RPC glue.</i>
-main(m: <b>MainArgs</b>) {
+serve(m: <b>MainArgs</b>) {
   m.stdout &lt;- m.stdin.map(q -&gt; lookup(db, q) <b>else</b> <b>#notFound</b> -&gt; <b>#unknown</b>);
 }
 

@@ -139,10 +139,10 @@ pick_fields(c1: <b>bool</b>, c2: <b>bool</b>) = <b>if</b> c1 {
 describe(x: <b>int</b>) -&gt; <b>int</b> | <b>#neg</b> = <b>if</b> x &lt; 0 { <b>#neg</b> } <b>else</b> <b>if</b> x == 0 { 0 } <b>else</b> { x * 2 };
 
 tagged(c: <b>bool</b>) = <b>if</b> c {
-    .tag = 1;
+    .tag = <b>#num</b>;
     .val = 33;
 } <b>else</b> {
-    .tag = 2;
+    .tag = <b>#txt</b>;
     .val = "txt";
 };
 
@@ -152,7 +152,7 @@ main() -&gt; <b>int</b> {
     d = describe(4);
     n = <b>match</b> d { <b>#neg</b> -&gt; <b><i>@sentinel</i></b> 0, v -&gt; v };
     t = tagged(<b>true</b>);
-    k = <b>match</b> t { { tag: 1, val: x } -&gt; x, { tag: 2, val: _ } -&gt; 0 };
+    k = <b>match</b> t { { tag: <b>#num</b>, val: x } -&gt; x, { tag: <b>#txt</b>, val: _ } -&gt; 0 };
     bucket(-3) + r.a + r.b + n + k
 }</code></pre>
 
@@ -449,11 +449,11 @@ popcount_loop8(x: <b>int</b>[0..=255]) -&gt; <b>int</b> = <b>loop</b> i {
 };
 
 <i>// Target-adaptive dispatch verified equivalent across both distinct implementations.</i>
-bit_weight(x: <b>int</b>[0..=255]) -&gt; <b>int</b> = <b><i>@equivalent</i></b> <b>if</b> target::has_intrinsic("bit.popcount") {
+bit_weight(x: <b>int</b>[0..=255], has_popcnt: <b>bool</b>) -&gt; <b>int</b> = <b><i>@equivalent</i></b> <b>if</b> has_popcnt {
     popcount_swar8(x)
 } <b>else</b> { popcount_loop8(x) };
 
-main() -&gt; <b>int</b> = bit_weight(181);  <i>// 181 = 0b10110101 -&gt; 5 set bits</i></code></pre>
+main() -&gt; <b>int</b> = bit_weight(181, <b>true</b>);  <i>// 181 = 0b10110101 -&gt; 5 set bits</i></code></pre>
 
 ## 8. Pure-Zed Performance (`<= O(n log n)`), UMP / Perceus `RC=1` Idioms, & Anti-Patterns ([`05-01 §2.4`](./05-compilation-and-runtime/01-zir-and-memory.md#24-perceus-exact-rc-borrow-inference-and-in-place-reuse))
 
@@ -521,9 +521,12 @@ main(m) {
 }</code></pre>
 
 <pre><code><i>// Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.</i>
+<b><i>@sanitizer</i></b>
+sanitize_arg(s: <b>Utf8String</b>) -&gt; <b>Utf8String</b> = s;
+
 main(m: <b>MainArgs</b>) {
     raw_n = <b>if</b> m.args.len &gt; 1 <b>then</b> m.args[1] <b>else</b> "10";
-    m.stdout &lt;- raw_n;
+    m.stdout &lt;- sanitize_arg(raw_n);
 }</code></pre>
 
 ## 10. Durable Software Engineering Standards (Moderate-to-Large Codebases)

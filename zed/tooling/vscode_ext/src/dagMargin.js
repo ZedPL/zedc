@@ -103,6 +103,7 @@ function scanZedTokens(lines, startLine, startCol, endLine, endCol) {
       if (inTripleString) {
         if (ch === '"' && line.slice(c, c + 3) === '"""') {
           inTripleString = false;
+          tokens.push({ type: "lit", text: '"""', line: l, col: c, endCol: c + 3 });
           c += 3;
         } else {
           c += 1;
@@ -131,6 +132,7 @@ function scanZedTokens(lines, startLine, startCol, endLine, endCol) {
           c += 3;
           continue;
         }
+        const start = c;
         c += 1;
         while (c < colLimit) {
           if (line[c] === "\\") {
@@ -142,11 +144,12 @@ function scanZedTokens(lines, startLine, startCol, endLine, endCol) {
             c += 1;
           }
         }
+        tokens.push({ type: "lit", text: line.slice(start, c), line: l, col: start, endCol: c });
         continue;
       }
 
       if (ch === "'") {
-        // Skip char literals like 'a', '\n', '\'', '\x7f' without swallowing lifetimes like 'a.
+        // Record char literals like 'a', '\n', '\'', '\x7f' without swallowing lifetimes like 'a.
         let closed = -1;
         if (c + 2 < colLimit && line[c + 1] !== "\\" && line[c + 2] === "'") {
           closed = c + 3;
@@ -159,6 +162,7 @@ function scanZedTokens(lines, startLine, startCol, endLine, endCol) {
           }
         }
         if (closed !== -1) {
+          tokens.push({ type: "lit", text: line.slice(c, closed), line: l, col: c, endCol: closed });
           c = closed;
           continue;
         }
@@ -676,6 +680,12 @@ function promoteWatchProbeToTest(source, probeLine, observedValue, options) {
       outLines[openLine] = line.slice(0, openCol + 1) + newInner + line.slice(closeCol);
       outLines.splice(probeLine, 1);
       return { ok: true, targetFn, rowText, updatedSource: outLines.join(eol) };
+    }
+    const innerTokens = scanZedTokens(outLines, openLine, openCol, closeLine, closeCol);
+    const lastTok = innerTokens.length > 0 ? innerTokens[innerTokens.length - 1] : null;
+    if (lastTok && !(lastTok.type === "punct" && (lastTok.text === "," || lastTok.text === "{"))) {
+      const targetLine = outLines[lastTok.line];
+      outLines[lastTok.line] = `${targetLine.slice(0, lastTok.endCol)},${targetLine.slice(lastTok.endCol)}`;
     }
     outLines.splice(closeLine, 0, `    ${rowText},`);
     outLines.splice(probeLine >= closeLine ? probeLine + 1 : probeLine, 1);

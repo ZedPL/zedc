@@ -238,3 +238,69 @@ test("P68.9: promoteWatchProbeCommand queries document symbols from VS Code prov
   );
   assertZedcCheckPasses(replacedText, "p68_cmd_document_symbols");
 });
+
+test("P68.10 (W63): multi-line test block without trailing comma inserts comma before new row", () => {
+  const src = [
+    "sq(x: int) -> int = x * x test {",
+    "    1 -> 1,",
+    "    2 -> 4",
+    "}",
+    "//> sq(7)",
+    "",
+  ].join("\n");
+  const res = ext.promoteWatchProbeToTest(src, 4, "49");
+  assert.equal(res.ok, true);
+  assert.equal(
+    res.updatedSource,
+    [
+      "sq(x: int) -> int = x * x test {",
+      "    1 -> 1,",
+      "    2 -> 4,",
+      "    7 -> 49,",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  assertZedcCheckPasses(res.updatedSource, "w63_multiline_no_trailing_comma");
+
+  // Also test string literal at end of row + trailing comment + empty multi-line block.
+  const strSrc = [
+    'greet(x: int) -> Utf8String = "hi" test {',
+    '    1 -> "hi" // no comma',
+    "}",
+    "//> greet(2)",
+    "",
+  ].join("\n");
+  const strRes = ext.promoteWatchProbeToTest(strSrc, 3, '"hi"');
+  assert.equal(strRes.ok, true);
+  assert.equal(
+    strRes.updatedSource,
+    [
+      'greet(x: int) -> Utf8String = "hi" test {',
+      '    1 -> "hi", // no comma',
+      '    2 -> "hi",',
+      "}",
+      "",
+    ].join("\n"),
+  );
+  assertZedcCheckPasses(strRes.updatedSource, "w63_multiline_string_and_comment");
+
+  const emptyMulti = [
+    "id(x: int) -> int = x test {",
+    "}",
+    "//> id(5)",
+    "",
+  ].join("\n");
+  const emptyRes = ext.promoteWatchProbeToTest(emptyMulti, 2, "5");
+  assert.equal(emptyRes.ok, true);
+  assert.equal(
+    emptyRes.updatedSource,
+    [
+      "id(x: int) -> int = x test {",
+      "    5 -> 5,",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  assertZedcCheckPasses(emptyRes.updatedSource, "w63_multiline_empty_block");
+});

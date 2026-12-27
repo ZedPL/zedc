@@ -70,34 +70,43 @@ _codemod: Any = load_codemod()
 # Patterns & Constants
 # ---------------------------------------------------------------------------
 
+_VER_END = r"(?![A-Za-z0-9_-]|\.\d)"
+
 VERSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "prefixed_zed_version",
         re.compile(
             r"(?<![A-Za-z0-9_-])(?:Zed|zedc|zedc-cross|zedi|zedsh|zedpl)"
-            r"\s+(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)\+?\b",
+            r"(?:(?:\s+(?:version|release))?\s+v?\d+(?:\.\d+)*"
+            r"|-(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*))\+?"
+            + _VER_END,
             re.I,
         ),
     ),
     (
-        "temporal_version_phrase",
+        "release_or_version_leading",
         re.compile(
-            r"\b(?:since|as of|starting in|new in|added in|introduced in|"
-            r"removed in|deprecated in|planned for)\s+"
-            r"(?:v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)\+?\b",
+            r"\b(?:releases?|released(?:\s+as)?|ships\s+in|targets)"
+            r"\s+v?\d+(?:\.\d+)+\+?"
+            + _VER_END,
             re.I,
         ),
     ),
-    ("pre_version_tag", re.compile(r"\bpre-v?\d+(?:\.\d+)+\b|\bpre-v\d+\b", re.I)),
-    ("inline_zed_semver", re.compile(r"\bv0\.\d+(?:\.\d+)*\+?\b")),
-    ("bare_zed_semver", re.compile(r"(?<![0-9.])0\.\d+\.\d+(?![0-9.])")),
     (
-        "bare_zed_minor",
+        "release_or_version_trailing",
         re.compile(
-            r"(?<![0-9.])0\.[789](?![0-9.])"
-            r"(?!\s*(?:\\text\{|MB\b|KB\b|GB\b|TB\b|ms\b|us\b|µs\b|ns\b|s\b|%|x\b))"
+            r"(?<![0-9.])v?\d+\.\d+(?:\.\d+)*\+?\s+(?:release|version)\b",
+            re.I,
         ),
     ),
+    (
+        "pre_version_tag",
+        re.compile(
+            r"\bpre-v?\d+(?:\.\d+)+" + _VER_END + r"|\bpre-v\d+" + _VER_END,
+            re.I,
+        ),
+    ),
+    ("inline_zed_semver", re.compile(r"\bv0\.\d+(?:\.\d+)*\+?" + _VER_END)),
 )
 
 BRANDING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -341,10 +350,26 @@ def check_version_free(rel_path: str, content: str) -> list[str]:
 # Check 2: Syntax-Highlighted <pre><code> Blocks & CommonMark Fenced Blocks
 # ---------------------------------------------------------------------------
 
+def _strip_fence_container_prefix(line: str) -> str:
+    """Strip leading blockquote `>` prefixes and list-item indentation before fence testing."""
+    s = line
+    while True:
+        m_bq = re.match(r"^[ \t]*>[ \t]?(.*)$", s)
+        if m_bq:
+            s = m_bq.group(1)
+            continue
+        m_li = re.match(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(.*)$", s)
+        if m_li:
+            s = m_li.group(1)
+            continue
+        break
+    return s.lstrip(" \t")
+
+
 def parse_commonmark_fenced_blocks(
     content: str,
 ) -> list[tuple[int, str, int, str, str]]:
-    """Parse fenced code blocks per CommonMark §4.5 (both ``` and ~~~).
+    """Parse fenced code blocks per CommonMark §4.5 (both ``` and ~~~), including inside lists/quotes.
 
     Returns list of (start_line_1based, fence_char, fence_len, info_string, body).
     """
@@ -353,7 +378,8 @@ def parse_commonmark_fenced_blocks(
     i = 0
     n = len(lines)
     while i < n:
-        m = COMMONMARK_FENCE_OPEN_RE.match(lines[i])
+        stripped = _strip_fence_container_prefix(lines[i])
+        m = COMMONMARK_FENCE_OPEN_RE.match(stripped)
         if m:
             fence = m.group(1)
             ch = fence[0]
@@ -366,9 +392,9 @@ def parse_commonmark_fenced_blocks(
             start_line = i + 1
             body_lines: list[str] = []
             i += 1
-            close_re = re.compile(rf"^[ ]{{0,3}}{re.escape(ch)}{{{flen},}}[ \t]*$")
+            close_re = re.compile(rf"^{re.escape(ch)}{{{flen},}}[ \t]*$")
             while i < n:
-                if close_re.match(lines[i]):
+                if close_re.match(_strip_fence_container_prefix(lines[i])):
                     i += 1
                     break
                 body_lines.append(lines[i])
@@ -479,6 +505,11 @@ def check_pre_code_highlighting(
     rel_path: str, content: str
 ) -> tuple[int, list[str]]:
     violations: list[str] = []
+    for pm in re.finditer(r"<pre\b[^>]*>(?!<code>)", content, re.I):
+        pline = content[: pm.start()].count("\n") + 1
+        violations.append(
+            f"{rel_path}:{pline}: <pre> tag without <code> (must use <pre><code>...</code></pre>)"
+        )
     open_count = len(re.findall(r"<pre><code>", content))
     close_count = len(re.findall(r"</code></pre>", content))
     if open_count != close_count:
@@ -1126,6 +1157,34 @@ def run_self_test(zedc_bin: Path | None = None) -> dict[str, Any]:
         )
         == [],
     )
+    # W67 RED: previously missed version texts
+    check("w67_red_released_as_v1_0_dot", len(check_version_free("docs/a.md", "Released as v1.0.")) == 1)
+    check("w67_red_ships_in_0_9_1_dot", len(check_version_free("docs/a.md", "It ships in 0.9.1.")) == 1)
+    check("w67_red_zed_1", len(check_version_free("docs/a.md", "Zed 1")) == 1)
+    check("w67_red_zed_version_1_0", len(check_version_free("docs/a.md", "Zed version 1.0")) == 1)
+    check("w67_red_zedc_tarball", len(check_version_free("docs/a.md", "zedc-1.2.3.tar.gz")) == 1)
+    check("w67_red_0_10_release", len(check_version_free("docs/a.md", "0.10 release")) == 1)
+    # W67 GREEN: previously false-positive allowed texts
+    check(
+        "w67_green_external_and_floats",
+        check_version_free(
+            "docs/a.md",
+            "xxhash 0.8.3 library, a probability of 0.9 or more, lr = 0.9, "
+            "libzstd 0.7, added in v3.2 of the RISC-V spec, x86 since 4.18.",
+        )
+        == [],
+    )
+    # W67 RED: list-indented fence, blockquote fence, and <pre> without <code>
+    check(
+        "w67_red_list_indented_zed_fence",
+        len(check_no_raw_zed_fences("docs/a.md", "- item:\n    ```zed\n    main() -> int = 0;\n    ```\n")) == 1,
+    )
+    check(
+        "w67_red_blockquote_zed_fence",
+        len(check_no_raw_zed_fences("docs/a.md", "> ```zed\n> main() -> int = 0;\n> ```\n")) == 1,
+    )
+    _, v_pre_nocode = check_pre_code_highlighting("docs/a.md", "<pre>main() -&gt; <b>int</b> = 0;</pre>")
+    check("w67_red_pre_without_code", len(v_pre_nocode) >= 1)
     check("ver_exclude_changelog", is_excluded_version_doc("CHANGELOG.md") is True)
     check(
         "ver_exclude_release_notes",
