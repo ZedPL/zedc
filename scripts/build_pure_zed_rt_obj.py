@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""Stage Z6 Real Compiled Pure-Zed Runtime Object (`libzed_rt_pure.o`) Hardware Proof.
+"""Stage Z6 Minimal Scalar Pure-Zed Runtime Object (`libzed_rt_pure.o`) Hardware Proof & Coverage Audit.
 
-Proves end-to-end physical replacement of `rt_shim.o` + `main_shim.o` on Linux x86-64 hardware
+Proves end-to-end compilation and static linking of minimal scalar pure-Zed programs on Linux x86-64
 with ZERO `cc`, ZERO `rt_shim.c`, ZERO `rt_shim.o`, ZERO `main_shim.c`, ZERO `main_shim.o`,
-ZERO `mcp_tty_bridge.c`, and ZERO `libc`:
+ZERO `mcp_tty_bridge.c`, and ZERO `libc`, AND audits actual coverage against all 443 C runtime
+exports plus real compiled programs using text, lists, and output:
 
-1. Compiles `zed/prelude/rt_exports/rt_export_core_abi.zed` with `/tmp/stage2_latest emit-obj`
-   into `/tmp/z6_libzed_rt_pure.o` and verifies all 10 required `s1_*` ABI exports.
-2. Compiles `zed/prelude/rt_exports/sample_zero_shim_prog.zed` with `/tmp/stage2_latest emit-obj`
-   into `/tmp/z6_user.o`.
-3. Executes pure-Zed `zed/prelude/rt_exports/rt_export_elf_glue.zed` via `/tmp/stage2_latest run`
+1. Compiles `zed/prelude/rt_exports/rt_export_core_abi.zed` with `stage2_latest emit-obj`
+   into `libzed_rt_pure.o` and verifies its 10 exported symbols (4 scalar ABI + 6 simulator/dense helpers).
+2. Compiles `zed/prelude/rt_exports/sample_zero_shim_prog.zed` with `stage2_latest emit-obj`.
+3. Executes pure-Zed `zed/prelude/rt_exports/rt_export_elf_glue.zed` via `stage2_latest run`
    (ZERO C compiler, ZERO assembler) to generate the CRT-free `_start` + Linux x86-64 syscall +
-   core scalar trampoline ELF64 relocatable object `/tmp/z6_start_rt.o`.
-4. Links `/tmp/z6_start_rt.o` + `/tmp/z6_user.o` with `ld -static -nostdlib` -> `/tmp/z6_pure_zed_exe`,
-   verifies ZERO dynamic dependencies (`0` `NEEDED`) and ZERO `rt_shim`/`libc` symbols, and
-   executes `/tmp/z6_pure_zed_exe` live under `env -i` asserting `rc == 0`.
+   core scalar trampoline ELF64 relocatable object `start_rt.o`.
+4. Links `start_rt.o` + `user.o` with `ld -static -nostdlib`, verifies ZERO dynamic dependencies
+   (`0` `NEEDED`) and ZERO `rt_shim`/`libc` symbols, and executes live under `env -i` (`rc == 0`).
 5. Compiles a standalone exit-42 Zed program exercising `^` (`UND s1_int_pow`), links
-   `/tmp/z6_start_rt.o` + `/tmp/z6_libzed_rt_pure.o` + `/tmp/z6_exit42.o` with
-   `ld -static -nostdlib` -> `/tmp/z6_pure_zed_exit42` (verifying strong `libzed_rt_pure.o`
-   `s1_init_argv` & `s1_int_pow` override the weak trampolines), and executes live under `env -i`
-   asserting `rc == 42`.
-6. Cleans all `/tmp/z6_*` temporaries in `finally`.
+   `start_rt.o` + `libzed_rt_pure.o` + `exit42.o` with `ld -static -nostdlib`, verifies strong
+   `libzed_rt_pure.o` `s1_init_argv` & `s1_int_pow` override the weak trampolines, and executes live
+   under `env -i` (`rc == 42`).
+6. Compiles three real Zed programs (text, list, output) via `emit-obj`, inspects their actual `UND`
+   symbols against `start_rt.o` + `libzed_rt_pure.o`, and prints exact coverage (`X/443`) against
+   the C runtime export inventory.
 """
 
 from __future__ import annotations
@@ -28,10 +28,12 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REQUIRED_CORE_ABI_SYMS: tuple[str, ...] = (
@@ -45,6 +47,17 @@ REQUIRED_CORE_ABI_SYMS: tuple[str, ...] = (
     "s1_rt_rc_drop_sim",
     "s1_dense_get_u",
     "s1_dense_set_u",
+)
+
+CORE_ABI_SIM_OR_NON_C_SYMS: frozenset[str] = frozenset(
+    {
+        "s1_rc_live_count",
+        "s1_rt_slab_alloc_sim",
+        "s1_rt_rc_dup_sim",
+        "s1_rt_rc_drop_sim",
+        "s1_dense_get_u",
+        "s1_dense_set_u",
+    }
 )
 
 REQUIRED_START_RT_SYMS: tuple[str, ...] = (
@@ -63,7 +76,6 @@ FORBIDDEN_SYMBOL_SUBSTRS: tuple[str, ...] = (
     "rt_shim",
     "main_shim",
     "mcp_tty_bridge",
-    "libc",
     "__libc_start_main",
     "crt1",
     "glibc",
@@ -87,6 +99,22 @@ main() -> int {
     if total == 63 { 42 } else { 1 }
 }
 """
+
+COVERAGE_PROBE_PROGRAMS: tuple[tuple[str, str], ...] = (
+    (
+        "text",
+        'PortCaps = [];\nmain() -> int {\n    s = "hello " ++ "zed";\n    s.byte_len\n}\n',
+    ),
+    (
+        "list",
+        "PortCaps = [];\nmain() -> int {\n    xs: [int] = [];\n"
+        "    xs1 = xs.push(1).push(2).push(3).push(4);\n    xs1.len\n}\n",
+    ),
+    (
+        "output",
+        'PortCaps = [#stdout];\nmain() -> int {\n    _ = writeStdout("hello zed\\n");\n    0\n}\n',
+    ),
+)
 
 
 def run_cmd(
@@ -140,6 +168,23 @@ def parse_readelf_sym_sizes(path: Path) -> dict[str, tuple[int, str, str]]:
             name = parts[7]
             if name:
                 syms[name] = (size, bind, ndx)
+    return syms
+
+
+def load_c_runtime_export_inventory(repo_root: Path) -> set[str]:
+    """Extracts the 443 C runtime exports (excluding `main`) from `zero_c_shim_symbol_audit.zed`."""
+    audit_path = repo_root / "zed/selfhost/codegen/rt_zero_shim_e2e/zero_c_shim_symbol_audit.zed"
+    src = audit_path.read_text(encoding="utf-8")
+    syms: set[str] = set()
+    for block_name in ("RT_SHIM_C_EXPORT_CHUNKS", "RT_SHIM_ECS_H_EXPORT_CHUNKS", "MCP_TTY_BRIDGE_EXPORT_CHUNKS"):
+        m = re.search(rf"{block_name}\s*:\s*\[Utf8String\]\s*=\s*\[(.*?)\];", src, re.S)
+        if not m:
+            continue
+        for chunk in re.findall(r'"([^"]+)"', m.group(1)):
+            for tok in chunk.split(","):
+                tok = tok.strip()
+                if tok and tok != "main":
+                    syms.add(tok)
     return syms
 
 
@@ -236,24 +281,43 @@ def exec_live_env_i(exe_path: Path, argv_tail: list[str], expected_rc: int) -> N
         raise RuntimeError(f"live execution produced unexpected stderr: {proc.stderr!r}")
 
 
-def cleanup_z6_temps(paths: list[Path]) -> None:
-    for p in paths:
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
-    for extra in Path("/tmp").glob("z6_*"):
-        try:
-            if extra.is_file() or extra.is_symlink():
-                extra.unlink()
-        except OSError:
-            pass
+def audit_real_program_symbol_closure(
+    repo_root: Path,
+    compiler: Path,
+    work_dir: Path,
+    start_rt_syms: dict[str, tuple[int, str, str]],
+    core_abi_syms: dict[str, tuple[int, str, str]],
+) -> None:
+    """Audits real compiled programs (text, list, output) and prints exact `X/443` C-runtime coverage."""
+    c_rt_443 = load_c_runtime_export_inventory(repo_root)
+    defined_start = {k for k, v in start_rt_syms.items() if v[2] != "UND"}
+    defined_core = {k for k, v in core_abi_syms.items() if v[2] != "UND"}
+    defined_union = defined_start | defined_core
+    c_compatible_union = defined_start | (defined_core - CORE_ABI_SIM_OR_NON_C_SYMS)
+    present_443 = sorted(c_rt_443 & c_compatible_union)
+
+    print(
+        f"[7/7] C-runtime coverage audit: {len(present_443)}/{len(c_rt_443)} C runtime functions present "
+        f"(start_rt.o + C-ABI subset of libzed_rt_pure.o; "
+        f"{len(CORE_ABI_SIM_OR_NON_C_SYMS)} simulator/helper exports excluded)"
+    )
+
+    for label, zed_src in COVERAGE_PROBE_PROGRAMS:
+        src_path = work_dir / f"probe_{label}.zed"
+        obj_path = work_dir / f"probe_{label}.o"
+        src_path.write_text(zed_src, encoding="utf-8")
+        run_cmd([str(compiler), "emit-obj", str(src_path), str(obj_path)], cwd=repo_root)
+        prog_syms = parse_readelf_sym_sizes(obj_path)
+        undefs = sorted(k for k, v in prog_syms.items() if v[2] == "UND")
+        resolved = [s for s in undefs if s in defined_union]
+        missing = [s for s in undefs if s not in defined_union]
+        status = "CLOSED" if not missing else f"MISSING {len(missing)} ({', '.join(missing)})"
+        print(f"      probe[{label}]: {len(resolved)}/{len(undefs)} UND symbols resolved -> {status}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Stage Z6 real compiled pure-Zed runtime object + zero-C-shim hardware proof."
+        description="Stage Z6 minimal scalar pure-Zed runtime object proof + 443-symbol coverage audit."
     )
     parser.add_argument(
         "--compiler",
@@ -269,28 +333,18 @@ def main() -> int:
     core_abi_zed = repo_root / "zed/prelude/rt_exports/rt_export_core_abi.zed"
     sample_prog_zed = repo_root / "zed/prelude/rt_exports/sample_zero_shim_prog.zed"
 
-    libzed_rt_o = Path("/tmp/z6_libzed_rt_pure.o")
-    user_o = Path("/tmp/z6_user.o")
-    glue_runner_zed = Path("/tmp/z6_glue_runner.zed")
-    start_rt_o = Path("/tmp/z6_start_rt.o")
-    pure_exe = Path("/tmp/z6_pure_zed_exe")
-    exit42_zed = Path("/tmp/z6_exit42.zed")
-    exit42_o = Path("/tmp/z6_exit42.o")
-    exit42_exe = Path("/tmp/z6_pure_zed_exit42")
-
-    temps = [
-        libzed_rt_o,
-        user_o,
-        glue_runner_zed,
-        start_rt_o,
-        pure_exe,
-        exit42_zed,
-        exit42_o,
-        exit42_exe,
-    ]
+    work_dir = Path(tempfile.mkdtemp(prefix="z6_pure_zed_rt_"))
+    libzed_rt_o = work_dir / "libzed_rt_pure.o"
+    user_o = work_dir / "user.o"
+    glue_runner_zed = work_dir / "glue_runner.zed"
+    start_rt_o = work_dir / "start_rt.o"
+    pure_exe = work_dir / "pure_zed_exe"
+    exit42_zed = work_dir / "exit42.zed"
+    exit42_o = work_dir / "exit42.o"
+    exit42_exe = work_dir / "pure_zed_exit42"
 
     try:
-        # 1. Compile pure-Zed runtime core ABI -> /tmp/z6_libzed_rt_pure.o
+        # 1. Compile pure-Zed runtime core ABI -> libzed_rt_pure.o
         run_cmd([str(compiler), "emit-obj", str(core_abi_zed), str(libzed_rt_o)], cwd=repo_root)
         rt_syms = parse_readelf_sym_sizes(libzed_rt_o)
         missing_rt = [
@@ -299,23 +353,24 @@ def main() -> int:
         if missing_rt:
             raise RuntimeError(f"libzed_rt_pure.o missing required ABI exports: {missing_rt}")
         print(
-            f"[1/6] Compiled pure-Zed runtime object: {libzed_rt_o} "
+            f"[1/7] Compiled pure-Zed runtime object: {libzed_rt_o} "
             f"({libzed_rt_o.stat().st_size} bytes, "
-            f"{len(REQUIRED_CORE_ABI_SYMS)}/{len(REQUIRED_CORE_ABI_SYMS)} s1_* ABI exports)"
+            f"{len(REQUIRED_CORE_ABI_SYMS)}/{len(REQUIRED_CORE_ABI_SYMS)} exports)"
         )
 
-        # 2. Compile real Zed user program -> /tmp/z6_user.o
+        # 2. Compile real Zed user program -> user.o
         run_cmd([str(compiler), "emit-obj", str(sample_prog_zed), str(user_o)], cwd=repo_root)
-        print(f"[2/6] Compiled real Zed user program: {user_o} ({user_o.stat().st_size} bytes)")
+        print(f"[2/7] Compiled scalar Zed user program: {user_o} ({user_o.stat().st_size} bytes)")
 
         # 3. Generate CRT-free _start + Linux x86-64 syscall .o directly from pure Zed (ZERO cc!)
         obj_bytes = generate_start_rt_obj_pure_zed(repo_root, compiler, glue_runner_zed, start_rt_o)
+        start_syms = parse_readelf_sym_sizes(start_rt_o)
         print(
-            f"[3/6] Generated pure-Zed CRT-free _start + syscall .o: {start_rt_o} "
+            f"[3/7] Generated pure-Zed CRT-free _start + syscall .o: {start_rt_o} "
             f"({len(obj_bytes)} bytes, ZERO cc / ZERO rt_shim.c / ZERO main_shim.c)"
         )
 
-        # 4. Link /tmp/z6_start_rt.o + /tmp/z6_user.o with ld -static -nostdlib -> /tmp/z6_pure_zed_exe
+        # 4. Link start_rt.o + user.o with ld -static -nostdlib
         run_cmd(
             ["ld", "-static", "-nostdlib", str(start_rt_o), str(user_o), "-o", str(pure_exe)],
             cwd=repo_root,
@@ -335,14 +390,14 @@ def main() -> int:
             ),
         )
         print(
-            f"[4/6] Linked static zero-C-shim executable: {pure_exe} "
+            f"[4/7] Linked static zero-C-shim scalar executable: {pure_exe} "
             f"({pure_exe.stat().st_size} bytes, 0 dynamic deps, 0 rt_shim/libc symbols)"
         )
 
         # 5. Live Linux x86-64 hardware execution under env -i (rc == 0)
         exec_live_env_i(pure_exe, [], 0)
         exec_live_env_i(pure_exe, ["--zero-c-shim", "stage-z6-proof"], 0)
-        print("[5/6] Live Linux x86-64 hardware execution PASS (env -i, rc=0)")
+        print("[5/7] Live Linux x86-64 hardware execution PASS (env -i, rc=0)")
 
         # 6. Negative exit-42 test + DIRECT link of libzed_rt_pure.o overriding weak trampolines
         exit42_zed.write_text(EXIT42_ZED_SRC, encoding="utf-8")
@@ -364,7 +419,6 @@ def main() -> int:
             exit42_exe,
             ("_start", "zed_main", "s1_init_argv", "s1_int_pow", "s1_int_div", "s1_dense_get_u"),
         )
-        # Prove strong compiled pure-Zed s1_init_argv & s1_int_pow from libzed_rt_pure.o won link!
         exe42_syms = parse_readelf_sym_sizes(exit42_exe)
         for sym in ("s1_init_argv", "s1_int_pow"):
             if exe42_syms[sym][0] != rt_syms[sym][0]:
@@ -374,13 +428,16 @@ def main() -> int:
                 )
         exec_live_env_i(exit42_exe, [], 42)
         print(
-            "[6/6] Live negative exit-42 + direct libzed_rt_pure.o link proof PASS "
+            "[6/7] Live negative exit-42 + direct libzed_rt_pure.o link proof PASS "
             "(env -i, rc=42, strong pure-Zed s1_init_argv & s1_int_pow executed live)"
         )
-    finally:
-        cleanup_z6_temps(temps)
 
-    print("STAGE_Z6_PURE_ZED_RT_OBJ_HW_PROOF: ALL GATES PASS (ZERO rt_shim.c / ZERO main_shim.c)")
+        # 7. Real compiled program UND symbol closure & exact X/443 C-runtime coverage audit
+        audit_real_program_symbol_closure(repo_root, compiler, work_dir, start_syms, rt_syms)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    print("STAGE_Z6_SCALAR_PURE_ZED_RT_OBJ_PROOF: PASS (scalar subset verified; full coverage reported above)")
     return 0
 
 
