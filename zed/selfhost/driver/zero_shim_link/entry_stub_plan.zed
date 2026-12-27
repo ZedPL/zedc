@@ -1,0 +1,498 @@
+//! Pure-Zed (`PortCaps = []`) CRT-free entry-point & link script/descriptor builder replacing `main_shim.c`
+//! across ALL OSes (`zed/selfhost/driver/zero_shim_link/entry_stub_plan.zed`).
+//!
+//! - Linux ELF (`x86_64`, `aarch64`, `riscv64`): `_start` reading `(argc, argv, envp)` from initial stack ->
+//!   `rt_os_entry_init` -> `zed_main` -> `rt_os_entry_exit` -> `__rt_syscall6(SYS_exit_group, rc)` (zero
+//!   `libc` / `crt1.o` required).
+//! - macOS Mach-O (`aarch64`, `x86_64`): `LC_MAIN` entry stub calling `libSystem.B.dylib` `_exit` (zero raw
+//!   Linux syscalls).
+//! - Windows PE (`x86_64`, `aarch64`): `mainCRTStartup` calling `kernel32.dll` `GetCommandLineW` /
+//!   `ExitProcess`.
+//! - WASM (`wasm32`): WASI `_start` calling `wasi_snapshot_preview1.proc_exit`.
+
+PortCaps = [];
+
+import driver.zero_shim_link.rt_unit_graph.{
+    TargetArch,
+    TargetOs,
+    ZeroShimTarget,
+    is_supported_zero_shim_target,
+    zero_shim_target_label,
+};
+
+/// Output binary container format for a zero-C-shim entry plan.
+type EntryBinFormat = #elf64 | #macho64 | #peCoff | #wasm32;
+
+/// One structured step in the CRT-free entry-point execution sequence.
+type EntryStubStep = #loadInitialStack(Utf8String, Utf8String)
+    | #loadLcMainArgs(Utf8String, Utf8String)
+    | #allocShadowSpace(int)
+    | #alignStack(int)
+    | #callSymbol(Utf8String, [Utf8String])
+    | #callDynImport(Utf8String, Utf8String)
+    | #rawSyscall(Utf8String, int, Utf8String);
+
+/// Fail-closed validation error taxonomy for CRT-free entry stub plans.
+type EntryPlanErr = #errUnsupportedEntryTarget(Utf8String)
+    | #errForbiddenRawSyscallOnTarget(Utf8String)
+    | #errMissingLinuxExitSyscall(Utf8String)
+    | #errInvalidSyscallNr(int)
+    | #errForbiddenCrtObject(Utf8String)
+    | #errUnexpectedSystemLib(Utf8String)
+    | #errMissingRequiredImport(Utf8String)
+    | #errInvalidEntryCallOrder(Utf8String)
+    | #errLiveZeroHookMissing(Utf8String);
+
+/// Complete CRT-free entry-point & linker descriptor replacing `main_shim.c`.
+struct EntryStubPlan {
+    target: ZeroShimTarget,
+    format: EntryBinFormat,
+    entry_symbol: Utf8String,
+    entry_load_cmd: Utf8String,
+    machine_code: int,
+    stack_align: int,
+    shadow_space: int,
+    page_size: int,
+    initial_stack_reg: Utf8String,
+    arg_regs: [Utf8String],
+    raw_syscall_allowed: bool,
+    syscall_trap: Utf8String,
+    syscall_trap_opcode: int,
+    syscall_nr_reg: Utf8String,
+    exit_syscall_nr: int,
+    exit_symbol: Utf8String,
+    system_libs: [Utf8String],
+    import_symbols: [Utf8String],
+    crt_objects: [Utf8String],
+    linker_flags: [Utf8String],
+    live_zero_hook_wired: bool,
+    steps: [EntryStubStep],
+}
+
+/// Linux `SYS_exit_group` numbers (`x86_64 = 231`, `aarch64/riscv64 asm-generic = 94`).
+ENTRY_SYS_EXIT_GROUP_X64 = 231;
+
+ENTRY_SYS_EXIT_GROUP_GENERIC = 94;
+
+/// Raw syscall trap opcodes (`x86_64 syscall = 0x0F05`, `arm64 svc #0 = 0xD4000001`, `rv64 ecall = 0x73`).
+ENTRY_TRAP_X64_SYSCALL = 3845;
+
+ENTRY_TRAP_ARM64_SVC0 = 3556769793;
+
+ENTRY_TRAP_RV64_ECALL = 115;
+
+/// Binary machine IDs (`EM_X86_64`, `EM_AARCH64`, `EM_RISCV`, Mach-O CPU types, PE machine IDs).
+ENTRY_MACHINE = {
+    #elfX64 -> 62,
+    #elfArm64 -> 183,
+    #elfRv64 -> 243,
+    #machoX64 -> 16777223,
+    #machoArm64 -> 16777228,
+    #peX64 -> 34404,
+    #peArm64 -> 43620,
+    #wasm32 -> 1,
+};
+
+local s_at(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local st_at(xs: [EntryStubStep], i: int) -> EntryStubStep = xs[i]
+    else #outOfBounds -> @sentinel #alignStack(16);
+
+local str_in(xs: [Utf8String], v: Utf8String) -> bool = loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    found' = s_at(xs, i) == v;
+}.found;
+
+local join_strs(xs: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+    initial .acc = "";
+    while i < xs.len;
+    acc' = if i == 0 then s_at(xs, i) else acc ++ sep ++ s_at(xs, i);
+}.acc;
+
+local int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+    neg = n < 0;
+    ds = loop i {
+        initial .v = if neg then 0 - n else n;
+        initial .rev = "";
+        while v > 0 && i < 24;
+        d = v mod 10 else #divByZero -> @sentinel 0;
+        rev' = from_codepoint(48 + d) ++ rev;
+        v' = v div 10 else #divByZero -> @sentinel 0;
+    }.rev;
+    if neg then "-" ++ ds else ds
+};
+
+/// Returns the expected Linux `SYS_exit_group` syscall number for [arch] (`-1` if non-Linux arch).
+linux_exit_group_nr(arch: TargetArch) -> int = match arch {
+    #archX86_64 -> ENTRY_SYS_EXIT_GROUP_X64,
+    #archAarch64 -> ENTRY_SYS_EXIT_GROUP_GENERIC,
+    #archRiscv64 -> ENTRY_SYS_EXIT_GROUP_GENERIC,
+    #archWasm32 -> -1,
+};
+
+local with_exit_steps(
+    head: [EntryStubStep],
+    wire_live_zero: bool,
+    term: EntryStubStep,
+) -> [EntryStubStep] = if wire_live_zero {
+    head.push(#callSymbol("rt_os_entry_exit", ["rc", "live_objects", "slab_cached"])).push(term)
+} else { head.push(term) };
+
+local linux_arch_meta(arch: TargetArch) -> (
+    int,
+    int,
+    Utf8String,
+    [Utf8String],
+    Utf8String,
+    int,
+    Utf8String,
+    int,
+) = match arch {
+    #archX86_64 -> (
+        ENTRY_MACHINE[#elfX64],
+        4096,
+        "rsp",
+        ["rdi", "rsi", "rdx"],
+        "syscall",
+        ENTRY_TRAP_X64_SYSCALL,
+        "rax",
+        ENTRY_SYS_EXIT_GROUP_X64,
+    ),
+    #archAarch64 -> (
+        ENTRY_MACHINE[#elfArm64],
+        65536,
+        "sp",
+        ["x0", "x1", "x2"],
+        "svc #0",
+        ENTRY_TRAP_ARM64_SVC0,
+        "x8",
+        ENTRY_SYS_EXIT_GROUP_GENERIC,
+    ),
+    _ -> (
+        ENTRY_MACHINE[#elfRv64],
+        4096,
+        "sp",
+        ["a0", "a1", "a2"],
+        "ecall",
+        ENTRY_TRAP_RV64_ECALL,
+        "a7",
+        ENTRY_SYS_EXIT_GROUP_GENERIC,
+    ),
+};
+
+local linux_entry_plan(arch: TargetArch, wire_live_zero: bool) -> EntryStubPlan {
+    (mach, pg, sp_reg, arg_rs, trap_s, trap_op, nr_reg, exit_nr) = linux_arch_meta(arch);
+    head: [EntryStubStep] = [
+        #loadInitialStack(sp_reg, "argc=[" ++ sp_reg ++ "], argv=" ++ sp_reg ++ "+8, envp=argv+(argc+1)*8"),
+        #alignStack(16),
+        #callSymbol("rt_os_entry_init", ["argc", "argv", "envp"]),
+        #callSymbol("zed_main", ["argc", "argv"]),
+    ];
+    EntryStubPlan(
+        target: ZeroShimTarget(os: #osLinux, arch:),
+        format: #elf64,
+        entry_symbol: "_start",
+        entry_load_cmd: "ELF64_e_entry",
+        machine_code: mach,
+        stack_align: 16,
+        shadow_space: 0,
+        page_size: pg,
+        initial_stack_reg: sp_reg,
+        arg_regs: arg_rs,
+        raw_syscall_allowed: true,
+        syscall_trap: trap_s,
+        syscall_trap_opcode: trap_op,
+        syscall_nr_reg: nr_reg,
+        exit_syscall_nr: exit_nr,
+        exit_symbol: "__rt_syscall6",
+        system_libs: [],
+        import_symbols: [],
+        crt_objects: [],
+        linker_flags: [
+            "-nostdlib",
+            "-nostartfiles",
+            "-static",
+            "-e",
+            "_start",
+            "-z",
+            "noexecstack",
+            "-z",
+            "relro",
+            "-z",
+            "now",
+        ],
+        live_zero_hook_wired: wire_live_zero,
+        steps: with_exit_steps(head, wire_live_zero, #rawSyscall("SYS_exit_group", exit_nr, "__rt_syscall6")),
+    )
+}
+
+local non_linux_plan(
+    t: ZeroShimTarget,
+    fmt: EntryBinFormat,
+    entry_sym: Utf8String,
+    load_cmd: Utf8String,
+    mach: int,
+    shadow: int,
+    pg: int,
+    sp_reg: Utf8String,
+    arg_rs: [Utf8String],
+    exit_sym: Utf8String,
+    libs: [Utf8String],
+    imps: [Utf8String],
+    flags: [Utf8String],
+    wire_live_zero: bool,
+    steps: [EntryStubStep],
+) -> EntryStubPlan = EntryStubPlan(
+    target: t,
+    format: fmt,
+    entry_symbol: entry_sym,
+    entry_load_cmd: load_cmd,
+    machine_code: mach,
+    stack_align: 16,
+    shadow_space: shadow,
+    page_size: pg,
+    initial_stack_reg: sp_reg,
+    arg_regs: arg_rs,
+    raw_syscall_allowed: false,
+    syscall_trap: "",
+    syscall_trap_opcode: 0,
+    syscall_nr_reg: "",
+    exit_syscall_nr: -1,
+    exit_symbol: exit_sym,
+    system_libs: libs,
+    import_symbols: imps,
+    crt_objects: [],
+    linker_flags: flags,
+    live_zero_hook_wired: wire_live_zero,
+    steps:,
+);
+
+local macos_entry_plan(arch: TargetArch, wire_live_zero: bool) -> EntryStubPlan {
+    a64 = arch == #archAarch64;
+    head: [EntryStubStep] = [
+        #loadLcMainArgs(if a64 then "x0..x3" else "rdi,rsi,rdx,rcx", "argc, argv, envp, apple via LC_MAIN"),
+        #alignStack(16),
+        #callSymbol("rt_os_entry_init", ["argc", "argv", "envp", "apple"]),
+        #callSymbol("zed_main", ["argc", "argv"]),
+    ];
+    non_linux_plan(
+        ZeroShimTarget(os: #osMacos, arch:),
+        #macho64,
+        "_main",
+        "LC_MAIN",
+        if a64 then ENTRY_MACHINE[#machoArm64] else ENTRY_MACHINE[#machoX64],
+        0,
+        if a64 then 16384 else 4096,
+        if a64 then "sp" else "rsp",
+        if a64 then ["x0", "x1", "x2", "x3"] else ["rdi", "rsi", "rdx", "rcx"],
+        "_exit",
+        ["/usr/lib/libSystem.B.dylib"],
+        ["_exit"],
+        ["-e", "_main", "-lSystem", "-Wl,-no_implicit_dylibs", "-Wl,-dead_strip", "-Wl,-adhoc_codesign"],
+        wire_live_zero,
+        with_exit_steps(head, wire_live_zero, #callDynImport("/usr/lib/libSystem.B.dylib", "_exit")),
+    )
+}
+
+local windows_entry_plan(arch: TargetArch, wire_live_zero: bool) -> EntryStubPlan {
+    x64 = arch == #archX86_64;
+    sh = if x64 then 32 else 0;
+    head: [EntryStubStep] = [
+        #allocShadowSpace(sh),
+        #alignStack(16),
+        #callDynImport("kernel32.dll", "GetCommandLineW"),
+        #callSymbol("rt_os_entry_init", ["cmdline_w", "env_w"]),
+        #callSymbol("zed_main", ["argc", "argv"]),
+    ];
+    non_linux_plan(
+        ZeroShimTarget(os: #osWindows, arch:),
+        #peCoff,
+        "mainCRTStartup",
+        "PE32+_AddressOfEntryPoint",
+        if x64 then ENTRY_MACHINE[#peX64] else ENTRY_MACHINE[#peArm64],
+        sh,
+        4096,
+        if x64 then "rsp" else "sp",
+        if x64 then ["rcx", "rdx", "r8", "r9"] else ["x0", "x1", "x2", "x3"],
+        "ExitProcess",
+        ["kernel32.dll"],
+        ["GetCommandLineW", "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "ExitProcess"],
+        [
+            "/NODEFAULTLIB",
+            "/ENTRY:mainCRTStartup",
+            "/SUBSYSTEM:CONSOLE",
+            "/NXCOMPAT",
+            "/DYNAMICBASE",
+            "/HIGHENTROPYVA",
+        ],
+        wire_live_zero,
+        with_exit_steps(head, wire_live_zero, #callDynImport("kernel32.dll", "ExitProcess")),
+    )
+}
+
+local wasm_entry_plan(wire_live_zero: bool) -> EntryStubPlan {
+    head: [EntryStubStep] = [
+        #callDynImport("wasi_snapshot_preview1", "args_sizes_get"),
+        #callSymbol("rt_os_entry_init", ["wasi_args", "wasi_env"]),
+        #callSymbol("zed_main", ["argc", "argv"]),
+    ];
+    non_linux_plan(
+        ZeroShimTarget(os: #osWasm, arch: #archWasm32),
+        #wasm32,
+        "_start",
+        "WASM_EXPORT__start",
+        ENTRY_MACHINE[#wasm32],
+        0,
+        65536,
+        "$__stack_pointer",
+        [],
+        "proc_exit",
+        ["wasi_snapshot_preview1"],
+        ["args_sizes_get", "args_get", "environ_sizes_get", "environ_get", "proc_exit"],
+        ["--export=_start", "--export=memory", "--gc-sections", "--stack-first"],
+        wire_live_zero,
+        with_exit_steps(head, wire_live_zero, #callDynImport("wasi_snapshot_preview1", "proc_exit")),
+    )
+}
+
+/// Builds the CRT-free entry-point & linker descriptor for [target].
+build_entry_stub_plan(target: ZeroShimTarget, wire_live_zero: bool) -> EntryStubPlan | EntryPlanErr {
+    if !is_supported_zero_shim_target(target) {
+        #errUnsupportedEntryTarget(zero_shim_target_label(target))
+    } else {
+        match target.os {
+            #osLinux -> linux_entry_plan(target.arch, wire_live_zero),
+            #osMacos -> macos_entry_plan(target.arch, wire_live_zero),
+            #osWindows -> windows_entry_plan(target.arch, wire_live_zero),
+            #osWasm -> wasm_entry_plan(wire_live_zero),
+        }
+    }
+}
+
+local has_raw_syscall_step(steps: [EntryStubStep]) -> bool = loop i {
+    initial .hit = false;
+    while i < steps.len && !hit;
+    hit' = match st_at(steps, i) { #rawSyscall(_, _, _) -> true, _ -> false };
+}.hit;
+
+local find_call_idx(steps: [EntryStubStep], name: Utf8String) -> int = loop i {
+    initial .pos = -1;
+    while i < steps.len && pos < 0;
+    hit = match st_at(steps, i) { #callSymbol(s, _) -> s == name, _ -> false };
+    if hit {
+        pos' = i;
+    };
+}.pos;
+
+local has_dyn_import_step(steps: [EntryStubStep], lib: Utf8String, sym: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < steps.len && !hit;
+    hit' = match st_at(steps, i) { #callDynImport(l, s) -> l == lib && s == sym, _ -> false };
+}.hit;
+
+/// Validates target ABI invariants, CRT-free purity, call order, and raw-syscall isolation for [plan].
+validate_entry_stub_plan(plan: EntryStubPlan) -> #ok | EntryPlanErr {
+    if !is_supported_zero_shim_target(plan.target) {
+        return #errUnsupportedEntryTarget(zero_shim_target_label(plan.target));
+    };
+    if plan.crt_objects.len > 0 {
+        return #errForbiddenCrtObject(s_at(plan.crt_objects, 0));
+    };
+    init_i = find_call_idx(plan.steps, "rt_os_entry_init");
+    main_i = find_call_idx(plan.steps, "zed_main");
+    exit_i = find_call_idx(plan.steps, "rt_os_entry_exit");
+    if init_i < 0 || main_i < 0 || init_i >= main_i {
+        return #errInvalidEntryCallOrder("rt_os_entry_init must precede zed_main");
+    };
+    if !plan.live_zero_hook_wired || exit_i <= main_i {
+        return #errLiveZeroHookMissing("rt_os_entry_exit must follow zed_main");
+    };
+    if plan.target.os != #osLinux && (plan.raw_syscall_allowed || has_raw_syscall_step(plan.steps)) {
+        return #errForbiddenRawSyscallOnTarget(zero_shim_target_label(plan.target));
+    };
+    match plan.target.os {
+        #osLinux -> {
+            exp_nr = linux_exit_group_nr(plan.target.arch);
+            if plan.system_libs.len > 0 {
+                #errUnexpectedSystemLib(s_at(plan.system_libs, 0))
+            } else if !plan.raw_syscall_allowed || !has_raw_syscall_step(plan.steps) {
+                #errMissingLinuxExitSyscall(zero_shim_target_label(plan.target))
+            } else if plan.exit_syscall_nr != exp_nr { #errInvalidSyscallNr(plan.exit_syscall_nr) } else {
+                #ok
+            }
+        },
+        #osMacos -> if plan.entry_load_cmd != "LC_MAIN"
+            || !str_in(plan.system_libs, "/usr/lib/libSystem.B.dylib")
+            || !has_dyn_import_step(plan.steps, "/usr/lib/libSystem.B.dylib", "_exit") {
+            #errMissingRequiredImport("libSystem.B.dylib:_exit")
+        } else { #ok },
+        #osWindows -> if plan.entry_symbol != "mainCRTStartup"
+            || !str_in(plan.system_libs, "kernel32.dll")
+            || !has_dyn_import_step(plan.steps, "kernel32.dll", "GetCommandLineW")
+            || !has_dyn_import_step(plan.steps, "kernel32.dll", "ExitProcess") {
+            #errMissingRequiredImport("kernel32.dll:GetCommandLineW/ExitProcess")
+        } else { #ok },
+        #osWasm -> if plan.entry_symbol != "_start"
+            || !str_in(plan.system_libs, "wasi_snapshot_preview1")
+            || !has_dyn_import_step(plan.steps, "wasi_snapshot_preview1", "proc_exit") {
+            #errMissingRequiredImport("wasi_snapshot_preview1:proc_exit")
+        } else { #ok },
+    }
+}
+
+local render_step(st: EntryStubStep) -> Utf8String = match st {
+    #loadInitialStack(reg, info) -> "stack_load(" ++ reg ++ ": " ++ info ++ ")",
+    #loadLcMainArgs(regs, info) -> "lc_main_args(" ++ regs ++ ": " ++ info ++ ")",
+    #allocShadowSpace(sz) -> "shadow_space(" ++ int_to_str(sz) ++ ")",
+    #alignStack(a) -> "align_stack(" ++ int_to_str(a) ++ ")",
+    #callSymbol(sym, args) -> "call " ++ sym ++ "(" ++ join_strs(args, ", ") ++ ")",
+    #callDynImport(lib, sym) -> "import_call " ++ lib ++ "!" ++ sym,
+    #rawSyscall(name, nr, sym) -> "raw_syscall " ++ sym ++ "(" ++ name ++ "=" ++ int_to_str(nr) ++ ")",
+};
+
+/// Renders a deterministic CRT-free link script / entry descriptor text for [plan].
+render_link_descriptor(plan: EntryStubPlan) -> Utf8String {
+    steps_s = loop i {
+        initial .acc = "";
+        while i < plan.steps.len;
+        acc' = acc ++ "  step " ++ int_to_str(i) ++ ": " ++ render_step(st_at(plan.steps, i)) ++ "\n";
+    }.acc;
+    lbl = zero_shim_target_label(plan.target);
+    hdr = match plan.format {
+        #elf64 -> "ENTRY("
+            ++ plan.entry_symbol
+            ++ ")\n/* CRT-free Linux ELF64 zero-libc script ("
+            ++ lbl
+            ++ ") */\nSECTIONS { . = 0x400000; .text : { *(.text._start) *(.text*) } "
+            ++ ".rodata : { *(.rodata*) } .data : { *(.data*) } .bss : { *(.bss*) } }\n",
+        #macho64 -> "MACHO64_DESCRIPTOR target="
+            ++ lbl
+            ++ " cmd="
+            ++ plan.entry_load_cmd
+            ++ " entry="
+            ++ plan.entry_symbol
+            ++ " dylib="
+            ++ join_strs(plan.system_libs, ",")
+            ++ "\n",
+        #peCoff -> "PE32PLUS_DESCRIPTOR target="
+            ++ lbl
+            ++ " entry="
+            ++ plan.entry_symbol
+            ++ " dlls="
+            ++ join_strs(plan.system_libs, ",")
+            ++ " imports="
+            ++ join_strs(plan.import_symbols, ",")
+            ++ "\n",
+        #wasm32 -> "WASM32_WASI_DESCRIPTOR target="
+            ++ lbl
+            ++ " export="
+            ++ plan.entry_symbol
+            ++ " module="
+            ++ join_strs(plan.system_libs, ",")
+            ++ " imports="
+            ++ join_strs(plan.import_symbols, ",")
+            ++ "\n",
+    };
+    hdr ++ "FLAGS: " ++ join_strs(plan.linker_flags, " ") ++ "\nSTEPS:\n" ++ steps_s
+}
