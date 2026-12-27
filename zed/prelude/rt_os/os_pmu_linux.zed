@@ -1,0 +1,490 @@
+//! Pure-Zed Linux `perf_event_open` PMU runtime (`PortCaps = []`).
+//!
+//! Replaces all 16 `s1_pmu_*` C runtime shim functions in `zed/selfhost/stage1_driver/rt_shim.c`:
+//! - Bit-exact 128-byte Linux x86_64 `struct perf_event_attr` (`PERF_ATTR_SIZE_VER7`) encoder/decoder.
+//! - `PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING` (24B / 32B) read buffer codec.
+//! - Overflow-safe multiplexing scale correction, sample classification, `1x -> 8x` verifier, & 64-slot
+//!   table.
+
+PortCaps = [];
+
+/// Linux x86_64 `perf_event_open` ABI constants (struct size, syscall, ioctl, type, format, status).
+PMU_ABI = {
+    #attr_size -> 128,
+    #sys_perf_event_open -> 298,
+    #ioc_enable -> 9216,
+    #ioc_disable -> 9217,
+    #ioc_reset -> 9219,
+    #flag_fd_cloexec -> 8,
+    #type_hardware -> 0,
+    #type_software -> 1,
+    #sw_task_clock -> 1,
+    #fmt_time_enabled -> 1,
+    #fmt_time_running -> 2,
+    #fmt_id -> 4,
+    #fmt_default -> 3,
+    #kind_elapsed_ns -> 8,
+    #max_slots -> 64,
+    #ok -> 0,
+    #err_unavailable -> -1,
+    #err_multiplexed -> -2,
+};
+
+/// `PERF_COUNT_HW_*` config codes indexed by runtime PMU kind `0..7` (instr, cycles, br_miss, cache_miss,
+/// cache_ref, br_instr, bus_cycles, ref_cycles).
+PMU_HW_CONFIGS: [int] = [1, 0, 5, 3, 2, 4, 6, 9];
+
+local PMU_INT64_MAX: int = 9223372036854775807;
+
+local PPM_ONE: int = 1000000;
+
+local PMU_GEN_MAX: int = 2147483647;
+
+/// Bit-exact representation of Linux `struct perf_event_attr` (`VER7`, 128 bytes).
+struct PerfEventAttr {
+    ev_type: int,
+    size: int,
+    config: int,
+    sample_period: int,
+    sample_type: int,
+    read_format: int,
+    flags: int,
+    wakeup_events: int,
+    bp_type: int,
+    config1: int,
+    config2: int,
+}
+
+/// Decoded `PERF_FORMAT_TOTAL_TIME_ENABLED | RUNNING` (optional `| ID`) read buffer.
+struct PmuReadSample { raw_value: int, time_enabled: int, time_running: int, event_id: int }
+
+/// Multiplexing-corrected PMU sample with active duty ratio in parts-per-million.
+struct PmuScaledSample {
+    raw_value: int,
+    scaled_value: int,
+    time_enabled: int,
+    time_running: int,
+    active_ppm: int,
+    was_multiplexed: bool,
+}
+
+/// Hardware-PMU sample classification result.
+type PmuSampleClass = #ok(int) | #multiplexed(int) | #unsupported | #permissionDenied;
+
+/// Two-word tagged ABI result mirroring `S1Word` (`{ tag, val }`) in `rt_shim.c`.
+struct PmuWord { tag: int, val: int }
+
+/// Single measurement point for `1x -> 8x` workload scaling verification.
+struct PmuScalePoint { factor: int, value: int, time_enabled: int, time_running: int }
+
+/// Verdict returned by `pmu_verify_scaling_1x_to_8x`.
+type PmuScaleVerdict = #pass(int)
+    | #underScaled(int, int)
+    | #overScaled(int, int)
+    | #multiplexedPoint(int)
+    | #invalidBaseline;
+
+/// Per-counter slot state mirroring `struct S1PmuSlot` in `rt_shim.c`.
+struct PmuSlot {
+    fd: int,
+    running: bool,
+    reset_on_next_start: bool,
+    gen: int,
+    kind: int,
+    base_enabled: int,
+    base_running: int,
+    last_enabled: int,
+    last_running: int,
+}
+
+/// Pure-Zed 64-slot PMU handle table replacing global `g_s1_pmu_slots`.
+struct PmuTable { disabled: bool, slots: [PmuSlot] }
+
+local gb(bs: [int], idx: int) -> int = bs[idx] else #outOfBounds -> @sentinel 0;
+
+local gs(slots: [PmuSlot], idx: int) -> PmuSlot = slots[idx] else #outOfBounds -> @sentinel empty_slot(1);
+
+local ss(slots: [PmuSlot], idx: int, sl: PmuSlot) -> [PmuSlot] = slots.set(idx, sl)
+    else #outOfBounds -> @sentinel slots;
+
+local empty_slot(gen: int) -> PmuSlot = PmuSlot(
+    fd: -1,
+    running: false,
+    reset_on_next_start: false,
+    gen:,
+    kind: -1,
+    base_enabled: 0,
+    base_running: 0,
+    last_enabled: 0,
+    last_running: 0,
+);
+
+local push_u32_le(out: [int], v: int) -> [int] = out
+    .push(bitAnd(v, 255))
+    .push(bitAnd(shr(v, 8), 255))
+    .push(bitAnd(shr(v, 16), 255))
+    .push(bitAnd(shr(v, 24), 255));
+
+local push_u64_le(out: [int], v: int) -> [int] = push_u32_le(push_u32_le(out, v), shr(v, 32));
+
+local read_u32_le(bs: [int], o: int) -> int = bitOr(
+    bitOr(bitAnd(gb(bs, o), 255), shl(bitAnd(gb(bs, o + 1), 255), 8)),
+    bitOr(shl(bitAnd(gb(bs, o + 2), 255), 16), shl(bitAnd(gb(bs, o + 3), 255), 24)),
+);
+
+local read_u64_le_clamped(bs: [int], o: int) -> int {
+    b7 = bitAnd(gb(bs, o + 7), 255);
+    if b7 >= 128 { PMU_INT64_MAX } else {
+        hi = bitOr(
+            bitOr(bitAnd(gb(bs, o + 4), 255), shl(bitAnd(gb(bs, o + 5), 255), 8)),
+            bitOr(shl(bitAnd(gb(bs, o + 6), 255), 16), shl(b7, 24)),
+        );
+        bitOr(read_u32_le(bs, o), shl(hi, 32))
+    }
+}
+
+/// Packs the 8 low Linux `perf_event_attr` bitfield flags at byte offset 40.
+pmu_pack_attr_flags(d: bool, ih: bool, p: bool, x: bool, eu: bool, ek: bool, eh: bool, ei: bool) -> int {
+    lo = (if d then 1 else 0) + (if ih then 2 else 0) + (if p then 4 else 0) + (if x then 8 else 0);
+    lo + (if eu then 16 else 0) + (if ek then 32 else 0) + (if eh then 64 else 0) + (if ei then 128 else 0)
+}
+
+/// Builds a Linux [PerfEventAttr] for runtime counter [kind] (`0..8`), or `#unsupported`.
+pmu_attr_for_kind(kind: int) -> PerfEventAttr | #unsupported = if kind < 0 || kind > 8 { #unsupported } else {
+    is_hw = kind < 8;
+    cfg = if is_hw { PMU_HW_CONFIGS[kind] else #outOfBounds -> @sentinel 0 } else { PMU_ABI[#sw_task_clock] };
+    PerfEventAttr(
+        ev_type: if is_hw then PMU_ABI[#type_hardware] else PMU_ABI[#type_software],
+        size: PMU_ABI[#attr_size],
+        config: cfg,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: PMU_ABI[#fmt_default],
+        flags: pmu_pack_attr_flags(true, false, false, false, false, is_hw, is_hw, false),
+        wakeup_events: 0,
+        bp_type: 0,
+        config1: 0,
+        config2: 0,
+    )
+};
+
+/// Clears `exclude_hv` (bit 6) for kernels returning `EINVAL` on hypervisor exclusion.
+pmu_attr_clear_exclude_hv(attr: PerfEventAttr) -> PerfEventAttr = attr with {
+    flags = if bitAnd(attr.flags, 64) != 0 then attr.flags - 64 else attr.flags,
+};
+
+/// Encodes [attr] into the bit-exact 128-byte Linux x86_64 `struct perf_event_attr` ABI buffer.
+pmu_encode_perf_event_attr(attr: PerfEventAttr) -> [int] {
+    sz = if attr.size > 0 then attr.size else PMU_ABI[#attr_size];
+    b0 = push_u64_le(push_u32_le(push_u32_le([], attr.ev_type), sz), attr.config);
+    b1 = push_u64_le(push_u64_le(push_u64_le(b0, attr.sample_period), attr.sample_type), attr.read_format);
+    b2 = push_u32_le(push_u32_le(push_u64_le(b1, attr.flags), attr.wakeup_events), attr.bp_type);
+    b3 = push_u64_le(push_u64_le(b2, attr.config1), attr.config2);
+    loop i {
+        initial .out = b3;
+        while i < 56;
+        out' = out.push(0);
+    }.out
+}
+
+/// Decodes a 128-byte Linux `struct perf_event_attr` buffer back into [PerfEventAttr].
+pmu_decode_perf_event_attr(buf: [int]) -> PerfEventAttr | #malformedBuffer = if buf.len
+    != PMU_ABI[#attr_size] { #malformedBuffer } else {
+    PerfEventAttr(
+        ev_type: read_u32_le(buf, 0),
+        size: read_u32_le(buf, 4),
+        config: read_u64_le_clamped(buf, 8),
+        sample_period: read_u64_le_clamped(buf, 16),
+        sample_type: read_u64_le_clamped(buf, 24),
+        read_format: read_u64_le_clamped(buf, 32),
+        flags: read_u64_le_clamped(buf, 40),
+        wakeup_events: read_u32_le(buf, 48),
+        bp_type: read_u32_le(buf, 52),
+        config1: read_u64_le_clamped(buf, 56),
+        config2: read_u64_le_clamped(buf, 64),
+    )
+};
+
+/// Encodes [s] as a 24-byte (or 32-byte when [with_id] is `true`) kernel read buffer.
+pmu_encode_read_buf(s: PmuReadSample, with_id: bool) -> [int] {
+    b = push_u64_le(push_u64_le(push_u64_le([], s.raw_value), s.time_enabled), s.time_running);
+    if with_id then push_u64_le(b, s.event_id) else b
+}
+
+/// Decodes a 24-byte or 32-byte `PERF_FORMAT_TOTAL_TIME_ENABLED | RUNNING` kernel read buffer.
+pmu_decode_read_buf(buf: [int]) -> PmuReadSample | #malformedBuffer = if buf.len != 24 && buf.len != 32 {
+    #malformedBuffer
+} else {
+    PmuReadSample(
+        raw_value: read_u64_le_clamped(buf, 0),
+        time_enabled: read_u64_le_clamped(buf, 8),
+        time_running: read_u64_le_clamped(buf, 16),
+        event_id: if buf.len == 32 then read_u64_le_clamped(buf, 24) else 0,
+    )
+};
+
+/// Subtracts reset baseline timestamps from [s], matching `s1_pmu_read_raw` semantics.
+pmu_apply_baseline(s: PmuReadSample, base_en: int, base_rn: int) -> PmuReadSample = PmuReadSample(
+    raw_value: s.raw_value,
+    time_enabled: if s.time_enabled >= base_en then s.time_enabled - base_en else s.time_enabled,
+    time_running: if s.time_running >= base_rn then s.time_running - base_rn else s.time_running,
+    event_id: s.event_id,
+);
+
+local mul_div_round(num: int, mul: int, den: int) -> int = if num <= 0 || mul <= 0 || den <= 0 { 0 } else {
+    q = num div den else #divByZero -> @sentinel 0;
+    r = num mod den else #divByZero -> @sentinel 0;
+    if q > (PMU_INT64_MAX div mul else #divByZero -> @sentinel 0) { PMU_INT64_MAX } else {
+        hi = q * mul;
+        half = shr(den, 1);
+        lim = (PMU_INT64_MAX - half) div mul else #divByZero -> @sentinel 0;
+        rem = if r <= lim { (r * mul + half) div den else #divByZero -> @sentinel 0 } else {
+            mq = mul div den else #divByZero -> @sentinel 0;
+            mr = mul mod den else #divByZero -> @sentinel 0;
+            r * mq + ((r * mr + half) div den else #divByZero -> @sentinel 0)
+        };
+        if hi > PMU_INT64_MAX - rem then PMU_INT64_MAX else hi + rem
+    }
+};
+
+/// Applies Linux `perf` multiplexing scale correction (`raw * time_enabled / time_running`).
+pmu_scale_multiplexed(raw: int, en0: int, rn0: int) -> PmuScaledSample {
+    raw_value = if raw < 0 then 0 else raw;
+    time_enabled = if en0 < 0 then 0 else en0;
+    time_running = if rn0 < 0 then 0 else rn0;
+    (scaled_value, active_ppm, was_multiplexed) = if time_running >= time_enabled {
+        (raw_value, PPM_ONE, false)
+    } else if time_running == 0 { (0, 0, true) } else {
+        (
+            mul_div_round(raw_value, time_enabled, time_running),
+            mul_div_round(time_running, PPM_ONE, time_enabled),
+            true,
+        )
+    };
+    PmuScaledSample(raw_value:, scaled_value:, time_enabled:, time_running:, active_ppm:, was_multiplexed:)
+}
+
+/// Classifies a Linux `perf_event_open` errno into `#permissionDenied` or `#unsupported`.
+pmu_classify_errno(err_no: int) -> PmuSampleClass = if err_no == 1 || err_no == 13 {
+    #permissionDenied
+} else { #unsupported };
+
+/// Classifies a hardware-PMU sample into `#ok`, `#multiplexed`, `#unsupported`, or `#permissionDenied`.
+pmu_classify_sample(fd_ok: bool, err_no: int, raw: int, en: int, rn: int) -> PmuSampleClass = if !fd_ok {
+    pmu_classify_errno(err_no)
+} else if rn < en { #multiplexed(pmu_scale_multiplexed(raw, en, rn).scaled_value) } else {
+    #ok(if raw < 0 then 0 else raw)
+};
+
+/// Replaces `s1_pmu_classify_sample`: returns a 2-word tagged result (`tag=0` on OK).
+pmu_classify_sample_tagged(ok: bool, v: int, en: int, rn: int, u: int, m: int) -> PmuWord = if !ok {
+    PmuWord(tag: u, val: 0)
+} else if rn < en { PmuWord(tag: m, val: 0) } else {
+    PmuWord(tag: 0, val: if v < 0 then PMU_INT64_MAX else v)
+};
+
+local eff_pt(pt: PmuScalePoint, allow_mux: bool) -> int | #multiplexed = if pt.time_running
+    < pt.time_enabled {
+    if !allow_mux then #multiplexed else pmu_scale_multiplexed(
+        pt.value,
+        pt.time_enabled,
+        pt.time_running,
+    ).scaled_value
+} else { pt.value };
+
+/// Verifies `1x -> 8x` linear scaling bounds across [points] within `±tol_ppm` (requires `1x` & `8x`).
+pmu_verify_scaling_1x_to_8x(points: [PmuScalePoint], tol_ppm: int, allow_mux: bool) -> PmuScaleVerdict {
+    tol = if tol_ppm < 0 then 0 else tol_ppm;
+    zpt = PmuScalePoint(factor: 0, value: 0, time_enabled: 0, time_running: 0);
+    bst = loop i {
+        initial .f = false;
+        initial .b = 0;
+        initial .m = false;
+        while i < points.len && !f;
+        pt = points[i] else #outOfBounds -> @sentinel zpt;
+        (f', b', m') = if pt.factor == 1 {
+            match eff_pt(pt, allow_mux) { #multiplexed -> (true, 0, true), v -> (true, v, false) }
+        } else { (f, b, m) };
+    };
+    if bst.m { #multiplexedPoint(1) } else if !bst.f || bst.b <= 0 { #invalidBaseline } else {
+        res = loop i {
+            initial .v: PmuScaleVerdict = #pass(0);
+            initial .md = 0;
+            initial .s8 = false;
+            while i < points.len && v is #pass;
+            pt = points[i] else #outOfBounds -> @sentinel zpt;
+            (v', md', s8') = if pt.factor < 1 || pt.factor > 8 { (#invalidBaseline, md, s8) } else {
+                match eff_pt(pt, allow_mux) {
+                    #multiplexed -> (#multiplexedPoint(pt.factor), md, s8),
+                    val -> {
+                        rat = mul_div_round(val, PPM_ONE, bst.b * pt.factor);
+                        dev = if rat >= PPM_ONE then rat - PPM_ONE else PPM_ONE - rat;
+                        n8 = s8 || pt.factor == 8;
+                        nd = if dev > md then dev else md;
+                        if rat < PPM_ONE - tol then (#underScaled(pt.factor, rat), md, n8) else if rat
+                            > PPM_ONE + tol then (#overScaled(pt.factor, rat), md, n8) else (
+                            #pass(nd),
+                            nd,
+                            n8,
+                        )
+                    },
+                }
+            };
+        };
+        match res.v { #pass(d) -> if res.s8 then #pass(d) else #invalidBaseline, other -> other }
+    }
+}
+
+/// Creates a fresh 64-slot [PmuTable] (`disabled = true` mirrors `ZED_PMU_DISABLE=1`).
+pmu_table_new(disabled: bool) -> PmuTable = PmuTable(
+    disabled:,
+    slots: loop i {
+        initial .xs: [PmuSlot] = [];
+        while i < PMU_ABI[#max_slots];
+        xs' = xs.push(empty_slot(1));
+    }.xs,
+);
+
+/// Packs `(gen, idx0)` into a generational PMU handle `((gen << 16) | (idx0 + 1))`.
+pmu_pack_handle(gen: int, idx0: int) -> int = bitOr(shl(gen, 16), idx0 + 1);
+
+/// Looks up [handle] in [tbl], returning `0..63` on valid open slot with matching generation, else `-1`.
+pmu_lookup_slot(tbl: PmuTable, handle: int) -> int = if handle <= 0 { -1 } else {
+    idx1 = bitAnd(handle, 65535);
+    gen = shr(handle, 16);
+    if idx1 <= 0 || idx1 > PMU_ABI[#max_slots] || gen <= 0 { -1 } else {
+        sl = gs(tbl.slots, idx1 - 1);
+        if sl.fd < 0 || sl.gen != gen then -1 else idx1 - 1
+    }
+};
+
+local snap_base(sl: PmuSlot, buf: [int]) -> (int, int) = match pmu_decode_read_buf(buf) {
+    #malformedBuffer -> (sl.base_enabled, sl.base_running),
+    s -> (s.time_enabled, s.time_running),
+};
+
+/// Replaces `s1_pmu_open`: allocates a slot for [kind] with kernel [opened_fd], returning `(tbl, handle)`.
+pmu_open(tbl: PmuTable, kind: int, opened_fd: int) -> (PmuTable, int) = if tbl.disabled
+    || opened_fd < 0
+    || kind < 0
+    || kind > 8 { (tbl, PMU_ABI[#err_unavailable]) } else {
+    fi = loop i {
+        initial .found = -1;
+        while i < PMU_ABI[#max_slots] && found < 0;
+        found' = if gs(tbl.slots, i).fd < 0 then i else found;
+    }.found;
+    if fi < 0 { (tbl, PMU_ABI[#err_unavailable]) } else {
+        gen = if gs(tbl.slots, fi).gen <= 0 then 1 else gs(tbl.slots, fi).gen;
+        sl = empty_slot(gen) with { fd = opened_fd, kind = kind };
+        (tbl with { slots = ss(tbl.slots, fi, sl) }, pmu_pack_handle(gen, fi))
+    }
+};
+
+/// Replaces `s1_pmu_start`, `s1_pmu_stop`, `s1_pmu_reset`, `s1_pmu_close`, and `s1_pmu_delta`.
+pmu_start(tbl: PmuTable, handle: int, snap_buf: [int]) -> (PmuTable, int) {
+    idx = pmu_lookup_slot(tbl, handle);
+    if idx < 0 { (tbl, PMU_ABI[#err_unavailable]) } else {
+        sl0 = gs(tbl.slots, idx);
+        (be, br) = if sl0.reset_on_next_start then snap_base(sl0, snap_buf) else (
+            sl0.base_enabled,
+            sl0.base_running,
+        );
+        sl1 = sl0 with { running = true, reset_on_next_start = false, base_enabled = be, base_running = br };
+        (tbl with { slots = ss(tbl.slots, idx, sl1) }, PMU_ABI[#ok])
+    }
+}
+
+pmu_stop(tbl: PmuTable, handle: int) -> (PmuTable, int) {
+    idx = pmu_lookup_slot(tbl, handle);
+    if idx < 0 { (tbl, PMU_ABI[#err_unavailable]) } else {
+        sl = gs(tbl.slots, idx) with { running = false, reset_on_next_start = false };
+        (tbl with { slots = ss(tbl.slots, idx, sl) }, PMU_ABI[#ok])
+    }
+}
+
+pmu_reset(t: PmuTable, h: int, snap: [int]) -> (PmuTable, int) {
+    idx = pmu_lookup_slot(t, h);
+    if idx < 0 { (t, PMU_ABI[#err_unavailable]) } else {
+        s0 = gs(t.slots, idx);
+        (be, br) = snap_base(s0, snap);
+        s1 = s0 with { reset_on_next_start = false, base_enabled = be, base_running = br };
+        s2 = s1 with { last_enabled = 0, last_running = 0 };
+        (t with { slots = ss(t.slots, idx, s2) }, PMU_ABI[#ok])
+    }
+}
+
+pmu_close(tbl: PmuTable, handle: int) -> (PmuTable, int) {
+    idx = pmu_lookup_slot(tbl, handle);
+    if idx < 0 { (tbl, PMU_ABI[#err_unavailable]) } else {
+        ng = if gs(tbl.slots, idx).gen >= PMU_GEN_MAX then 1 else gs(tbl.slots, idx).gen + 1;
+        (tbl with { slots = ss(tbl.slots, idx, empty_slot(ng)) }, PMU_ABI[#ok])
+    }
+}
+
+pmu_delta(a: int, b: int) -> int = b - a;
+
+local pmu_read_raw(tbl: PmuTable, handle: int, read_buf: [int]) -> (PmuTable, int, int, int, int) {
+    idx = pmu_lookup_slot(tbl, handle);
+    if idx < 0 { (tbl, PMU_ABI[#err_unavailable], 0, 0, 0) } else {
+        match pmu_decode_read_buf(read_buf) {
+            #malformedBuffer -> (tbl, PMU_ABI[#err_unavailable], 0, 0, 0),
+            s -> {
+                sl0 = gs(tbl.slots, idx);
+                adj = pmu_apply_baseline(s, sl0.base_enabled, sl0.base_running);
+                sl1 = sl0 with { last_enabled = adj.time_enabled, last_running = adj.time_running };
+                st = if adj.time_running < adj.time_enabled then PMU_ABI[#err_multiplexed] else PMU_ABI[#ok];
+                t1 = tbl with { slots = ss(tbl.slots, idx, sl1) };
+                (t1, st, adj.raw_value, adj.time_enabled, adj.time_running)
+            },
+        }
+    }
+}
+
+/// Replaces `s1_pmu_read` and `s1_pmu_stop_read`.
+pmu_read(tbl: PmuTable, handle: int, read_buf: [int]) -> (PmuTable, int) {
+    (t1, st, val, _, _) = pmu_read_raw(tbl, handle, read_buf);
+    (t1, if st == PMU_ABI[#ok] then val else st)
+}
+
+pmu_stop_read(tbl: PmuTable, handle: int, read_buf: [int]) -> (PmuTable, int) {
+    idx = pmu_lookup_slot(tbl, handle);
+    if idx < 0 { (tbl, PMU_ABI[#err_unavailable]) } else {
+        sl = gs(tbl.slots, idx) with { running = false, reset_on_next_start = true };
+        pmu_read(tbl with { slots = ss(tbl.slots, idx, sl) }, handle, read_buf)
+    }
+}
+
+local tu(r: (PmuTable, int), u: int) -> (PmuTable, PmuWord) {
+    (t1, rc) = r;
+    (t1, PmuWord(tag: if rc < 0 then u else 0, val: 0))
+}
+
+/// Replaces all 7 `s1_pmu_*_tagged` C runtime shim functions.
+pmu_open_tagged(t: PmuTable, k: int, fd: int, u: int) -> (PmuTable, PmuWord) {
+    (t1, h) = pmu_open(t, k, fd);
+    (t1, if h < 0 then PmuWord(tag: u, val: 0) else PmuWord(tag: 0, val: h))
+}
+
+pmu_start_tagged(t: PmuTable, h: int, s: [int], u: int) -> (PmuTable, PmuWord) = tu(pmu_start(t, h, s), u);
+
+pmu_stop_tagged(t: PmuTable, h: int, u: int) -> (PmuTable, PmuWord) = tu(pmu_stop(t, h), u);
+
+pmu_reset_tagged(t: PmuTable, h: int, s: [int], u: int) -> (PmuTable, PmuWord) = tu(pmu_reset(t, h, s), u);
+
+pmu_close_tagged(t: PmuTable, h: int, u: int) -> (PmuTable, PmuWord) = tu(pmu_close(t, h), u);
+
+pmu_read_tagged(t: PmuTable, h: int, b: [int], u: int, m: int) -> (PmuTable, PmuWord) {
+    (t1, st, val, en, rn) = pmu_read_raw(t, h, b);
+    w = if st == PMU_ABI[#err_unavailable] { PmuWord(tag: u, val: 0) } else {
+        pmu_classify_sample_tagged(true, val, en, rn, u, m)
+    };
+    (t1, w)
+}
+
+pmu_stop_read_tagged(t: PmuTable, h: int, b: [int], u: int, m: int) -> (PmuTable, PmuWord) {
+    idx = pmu_lookup_slot(t, h);
+    if idx < 0 { (t, PmuWord(tag: u, val: 0)) } else {
+        sl = gs(t.slots, idx) with { running = false, reset_on_next_start = true };
+        pmu_read_tagged(t with { slots = ss(t.slots, idx, sl) }, h, b, u, m)
+    }
+}
