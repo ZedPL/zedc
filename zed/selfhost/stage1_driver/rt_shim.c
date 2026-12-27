@@ -20246,7 +20246,7 @@ int64_t s1_str_from_any(int64_t v) {
             return v;
         }
     }
-    return s1_int_to_dec(v);
+    return s1_str_empty();
 }
 
 static void s1_alg_info(int64_t a_ptr, int *dim_out, int *is_f64_out, const int64_t **data_out) {
