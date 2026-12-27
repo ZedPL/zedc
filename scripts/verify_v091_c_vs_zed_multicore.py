@@ -37,9 +37,11 @@ compiler, and verifies:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -53,17 +55,30 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-HELPER_C_NAMES = frozenset({"zed_entry.c", "main_shim.c", "rt_shim.c"})
+HELPER_C_NAMES = frozenset({"zed_entry.c", "main_shim.c", "rt_shim.c", "pmu_run.c", "neg_controls.c"})
+HELPER_ZED_NAMES = frozenset(
+    {
+        "chart_svg.zed",
+        "plot_svg.zed",
+        "neg_controls.zed",
+        "parity_4way.zed",
+        "pmu_scaling.zed",
+        "kernel_parity.zed",
+    }
+)
+HELPER_ZED_PREFIXES = ("plot_", "neg_")
 DEFAULT_MAX_RATIO = 5.0
 USER_OVER_WALL_MIN_RATIO = 1.15
 USER_OVER_WALL_MIN_EXCESS_MS = 10.0
+EXIT_CODE_ONLY_MIN_USER_MS = 5.0
 
+COMMENT_STRIP_PATTERN = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
 OMP_PATTERN = re.compile(r"(?m)^\s*#\s*(?:include\s*<omp\.h>|pragma\s+omp\b)")
 C_PARALLEL_PATTERN = re.compile(
     r"(?m)(?:^\s*#\s*(?:include\s*<omp\.h>|pragma\s+omp\b)|\bpthread_create\s*\(|\bthrd_create\s*\(|\bfork\s*\(|\bclone\s*\(|\bstd::thread\b)"
 )
 ZED_PARALLEL_PATTERN = re.compile(
-    r'(?:@foreign\s*\(\s*"c"\s*,\s*"(?:pthread_create|thrd_create|fork|clone)"\s*\)|\bpthread_create\s*\(|\bthrd_create\s*\()'
+    r'(?:@foreign\s*\(\s*"c"\s*,\s*"(?:pthread_create|thrd_create|fork|clone)"\s*\)|\bpthread_create\s*\(|\bthrd_create\s*\(|\b[A-Za-z_][A-Za-z0-9_]*\s*><\s*(?:\(|max\b|min\b))'
 )
 
 MAIN_SHIM_SOURCE = """#include <stdint.h>
@@ -405,6 +420,7 @@ class BenchmarkResult:
     zed_runs: Dict[int, CoreRunMetrics]
     ratios: Dict[int, Optional[float]]
     ratios_min: Dict[int, Optional[float]]
+    speedups_vs_c: Dict[int, Optional[float]] = dataclasses.field(default_factory=dict)
 
 
 def default_repo_root() -> Path:
@@ -444,6 +460,7 @@ def _parse_bool_str(raw: str) -> Optional[bool]:
 def load_conf(conf_path: Optional[Path]) -> Dict[str, str]:
     cfg: Dict[str, str] = {
         "SCALE_1X": "",
+        "SCALE_8X": "",
         "EXTRA_CFLAGS": "",
         "EXTRA_ZED_FLAGS": "",
         "MODE": "",
@@ -471,12 +488,42 @@ def load_conf(conf_path: Optional[Path]) -> Dict[str, str]:
     return cfg
 
 
+def load_manifest_scales(root: Path) -> Dict[str, Tuple[Optional[str], Optional[str]]]:
+    """Load optional `manifest.json` (`smoke_n`, `bench_n`) from `root` or `root.parent`."""
+    for cand in (root / "manifest.json", root.parent / "manifest.json"):
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        benches = data.get("benchmarks")
+        if not isinstance(benches, dict):
+            continue
+        out: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        for k, entry in benches.items():
+            if not isinstance(entry, dict):
+                continue
+            smoke = entry.get("smoke_n")
+            bench = entry.get("bench_n")
+            out[str(k)] = (
+                str(smoke) if smoke is not None else None,
+                str(bench) if bench is not None else None,
+            )
+        return out
+    return {}
+
+
+def _strip_comments(text: str) -> str:
+    return COMMENT_STRIP_PATTERN.sub(" ", text)
+
+
 def detect_openmp(c_src: Path) -> bool:
     try:
         text = c_src.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(OMP_PATTERN.search(text))
+    return bool(OMP_PATTERN.search(_strip_comments(text)))
 
 
 def detect_c_parallel_source(c_src: Path) -> bool:
@@ -484,7 +531,7 @@ def detect_c_parallel_source(c_src: Path) -> bool:
         text = c_src.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(C_PARALLEL_PATTERN.search(text))
+    return bool(C_PARALLEL_PATTERN.search(_strip_comments(text)))
 
 
 def detect_zed_parallel_source(zed_src: Path) -> bool:
@@ -492,11 +539,16 @@ def detect_zed_parallel_source(zed_src: Path) -> bool:
         text = zed_src.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(ZED_PARALLEL_PATTERN.search(text))
+    return bool(ZED_PARALLEL_PATTERN.search(_strip_comments(text)))
 
 
 def _is_hidden_rel(rel_path: Path) -> bool:
     return any(part.startswith(".") for part in rel_path.parts if part not in ("", "."))
+
+
+def _is_helper_zed(path: Path) -> bool:
+    name = path.name
+    return name in HELPER_ZED_NAMES or name.startswith(HELPER_ZED_PREFIXES)
 
 
 def _pair_subdir_files(c_dir: Path, z_dir: Path) -> List[Tuple[str, Path, Path]]:
@@ -511,7 +563,7 @@ def _pair_subdir_files(c_dir: Path, z_dir: Path) -> List[Tuple[str, Path, Path]]
     z_files = sorted(
         p
         for p in z_dir.iterdir()
-        if p.is_file() and p.suffix == ".zed" and not p.name.startswith(".")
+        if p.is_file() and p.suffix == ".zed" and not p.name.startswith(".") and not _is_helper_zed(p)
     )
     if not c_files or not z_files:
         return []
@@ -524,8 +576,13 @@ def _pair_subdir_files(c_dir: Path, z_dir: Path) -> List[Tuple[str, Path, Path]]
     if paired:
         return paired
 
-    if len(c_files) == 1 and len(z_files) == 1:
-        return [(c_files[0].stem, c_files[0], z_files[0])]
+    if len(c_files) == 1:
+        if "main" in z_by_stem:
+            return [(c_files[0].stem, c_files[0], z_by_stem["main"])]
+        if len(z_files) == 1:
+            return [(c_files[0].stem, c_files[0], z_files[0])]
+        if "bench_zed" in z_by_stem:
+            return [(c_files[0].stem, c_files[0], z_by_stem["bench_zed"])]
     return []
 
 
@@ -605,10 +662,25 @@ def _make_pair(
     bench_dir: Path,
     root_dir: Path,
     stem: str,
+    *,
+    scale: str = "1x",
+    manifest_scales: Optional[Dict[str, Tuple[Optional[str], Optional[str]]]] = None,
 ) -> BenchmarkPair:
     conf_path = find_conf(bench_dir, stem)
     cfg = load_conf(conf_path)
-    run_args = tuple(shlex.split(cfg["SCALE_1X"])) if cfg["SCALE_1X"] else ()
+    want_large = scale in ("8x", "bench")
+    scale_raw = (cfg["SCALE_8X"] or cfg["SCALE_1X"]) if want_large else cfg["SCALE_1X"]
+    if scale_raw:
+        run_args = tuple(shlex.split(scale_raw))
+    elif manifest_scales:
+        ms = manifest_scales.get(name) or manifest_scales.get(bench_dir.name)
+        if ms is not None:
+            chosen = (ms[1] or ms[0]) if want_large else (ms[0] or ms[1])
+            run_args = (chosen,) if chosen else ()
+        else:
+            run_args = ()
+    else:
+        run_args = ()
     extra_cflags = tuple(shlex.split(cfg["EXTRA_CFLAGS"])) if cfg["EXTRA_CFLAGS"] else ()
     extra_zed_flags = tuple(shlex.split(cfg["EXTRA_ZED_FLAGS"])) if cfg["EXTRA_ZED_FLAGS"] else ()
     declared_mode, mode_source, max_ratio, exit_code_only, conf_errors = _parse_conf_policy(
@@ -636,6 +708,7 @@ def discover_benchmarks(
     search_roots: Sequence[Path],
     name_filter: Optional[str] = None,
     limit: Optional[int] = None,
+    scale: str = "1x",
 ) -> List[BenchmarkPair]:
     """Discover all C-vs-Zed benchmark pairs across `search_roots`.
 
@@ -643,7 +716,8 @@ def discover_benchmarks(
     - Same-directory stem pairs: `<dir>/<stem>.c` + `<dir>/<stem>.zed`
     - Subdir layouts: `<dir>/c/*.c` + `<dir>/zed/*.zed`, `<dir>/ref/*.c` + `<dir>/zed/*.zed`,
       and `<dir>/ref/<stem>.c` + `<dir>/<stem>.zed`
-    - Multi-file benchmark directories (ignoring `zed_entry.c` and helper modules)
+    - Multi-file benchmark directories (ignoring `zed_entry.c`, `pmu_run.c`, `neg_controls.*`, and helper modules)
+    - Optional `manifest.json` (`smoke_n` / `bench_n`) CLI arg wiring when `.conf` is absent
     """
     regex = re.compile(name_filter) if name_filter else None
     discovered: List[BenchmarkPair] = []
@@ -673,6 +747,7 @@ def discover_benchmarks(
         root = raw_root.resolve()
         if not root.is_dir():
             continue
+        manifest_scales = load_manifest_scales(root)
         for dp_str, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             dp = Path(dp_str)
@@ -692,7 +767,18 @@ def discover_benchmarks(
                         bname = f"{rel_prefix}/{stem}"
                     else:
                         bname = stem
-                    register(_make_pair(bname, c_f, z_f, dp, root, stem))
+                    register(
+                        _make_pair(
+                            bname,
+                            c_f,
+                            z_f,
+                            dp,
+                            root,
+                            stem,
+                            scale=scale,
+                            manifest_scales=manifest_scales,
+                        )
+                    )
 
             # 2. Subdir layout: ref/<stem>.c + <dir>/<stem>.zed
             ref_dir = dp / "ref"
@@ -706,7 +792,9 @@ def discover_benchmarks(
                     and p.name not in HELPER_C_NAMES
                 )
                 local_z_files = sorted(
-                    dp / fn for fn in filenames if fn.endswith(".zed") and not fn.startswith(".")
+                    dp / fn
+                    for fn in filenames
+                    if fn.endswith(".zed") and not fn.startswith(".") and not _is_helper_zed(dp / fn)
                 )
                 local_z_by_stem = {p.stem: p for p in local_z_files}
                 matched_ref = False
@@ -714,11 +802,33 @@ def discover_benchmarks(
                     if cf.stem in local_z_by_stem:
                         matched_ref = True
                         bname = f"{rel_prefix}/{cf.stem}" if rel_prefix else cf.stem
-                        register(_make_pair(bname, cf, local_z_by_stem[cf.stem], dp, root, cf.stem))
+                        register(
+                            _make_pair(
+                                bname,
+                                cf,
+                                local_z_by_stem[cf.stem],
+                                dp,
+                                root,
+                                cf.stem,
+                                scale=scale,
+                                manifest_scales=manifest_scales,
+                            )
+                        )
                 if not matched_ref and len(ref_c_files) == 1 and len(local_z_files) == 1:
                     cf, zf = ref_c_files[0], local_z_files[0]
                     bname = rel_prefix if rel_prefix else cf.stem
-                    register(_make_pair(bname, cf, zf, dp, root, cf.stem))
+                    register(
+                        _make_pair(
+                            bname,
+                            cf,
+                            zf,
+                            dp,
+                            root,
+                            cf.stem,
+                            scale=scale,
+                            manifest_scales=manifest_scales,
+                        )
+                    )
 
             # 3. Same-directory stem pairs: <dir>/<stem>.c + <dir>/<stem>.zed
             fn_set = set(filenames)
@@ -731,7 +841,18 @@ def discover_benchmarks(
                     c_f = dp / fn
                     z_f = dp / z_name
                     bname = f"{rel_prefix}/{stem}" if rel_prefix else stem
-                    register(_make_pair(bname, c_f, z_f, dp, root, stem))
+                    register(
+                        _make_pair(
+                            bname,
+                            c_f,
+                            z_f,
+                            dp,
+                            root,
+                            stem,
+                            scale=scale,
+                            manifest_scales=manifest_scales,
+                        )
+                    )
 
     discovered.sort(key=lambda b: b.name)
     if limit is not None:
@@ -756,15 +877,35 @@ def parse_cores(spec: str) -> List[int]:
 
 
 def get_available_cpus() -> List[int]:
+    """Return available logical CPUs ordered with unique physical cores first (avoiding SMT contention)."""
+    cpus: List[int] = []
     if hasattr(os, "sched_getaffinity"):
         try:
             cpus = sorted(os.sched_getaffinity(0))
-            if cpus:
-                return cpus
         except OSError:
-            pass
-    count = os.cpu_count() or 1
-    return list(range(count))
+            cpus = []
+    if not cpus:
+        count = os.cpu_count() or 1
+        cpus = list(range(count))
+    if platform.system() != "Linux":
+        return cpus
+    primary: List[int] = []
+    siblings: List[int] = []
+    seen_cores: set[Tuple[str, str]] = set()
+    for cpu in cpus:
+        topo = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            pkg = (topo / "physical_package_id").read_text(encoding="utf-8").strip()
+            cid = (topo / "core_id").read_text(encoding="utf-8").strip()
+            key = (pkg, cid)
+            if key not in seen_cores:
+                seen_cores.add(key)
+                primary.append(cpu)
+            else:
+                siblings.append(cpu)
+        except OSError:
+            primary.append(cpu)
+    return primary + siblings
 
 
 def build_pinned_cmd(
@@ -1108,20 +1249,18 @@ class ZedToolchain:
             return out_o
 
         env_obj = os.environ.get("RT_SHIM_O")
-        prebuilt_candidates: List[Path] = []
         if env_obj:
-            prebuilt_candidates.append(Path(env_obj))
-        prebuilt_candidates.extend(
-            [
-                self.compiler.parent / "rt_shim.o",
-                Path("/tmp/s2/rt_shim.o"),
-            ]
-        )
-        for cand in prebuilt_candidates:
+            cand = Path(env_obj)
             if cand.is_file() and cand.stat().st_size > 0:
                 return cand
 
         rt_shim_c = self.repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
+        rt_shim_c_mtime = rt_shim_c.stat().st_mtime if rt_shim_c.is_file() else 0.0
+        for cand in (self.compiler.parent / "rt_shim.o", Path("/tmp/s2/rt_shim.o")):
+            if cand.is_file() and cand.stat().st_size > 0:
+                if rt_shim_c_mtime == 0.0 or cand.stat().st_mtime >= rt_shim_c_mtime:
+                    return cand
+
         if not rt_shim_c.is_file():
             raise RuntimeError(f"Cannot locate rt_shim.o or rt_shim.c (checked {rt_shim_c})")
         out_o = self.work_dir / "rt_shim.o"
@@ -1148,9 +1287,10 @@ class ZedToolchain:
         return main_o
 
     def compile_zed(self, pair: BenchmarkPair, z_obj: Path, z_bin: Path) -> Tuple[bool, float, str]:
+        compile_cwd = pair.zed_src.parent
         if self.emit_mode == "direct-build":
             cmd = [str(self.compiler), "build", *pair.extra_zed_flags, "-o", str(z_bin), str(pair.zed_src)]
-            rc, out, err, elapsed_ms = run_subprocess(cmd, timeout=self.timeout)
+            rc, out, err, elapsed_ms = run_subprocess(cmd, cwd=compile_cwd, timeout=self.timeout)
             if rc != 0 or not z_bin.is_file():
                 msg = (out + err).decode("utf-8", "replace").strip()[:300]
                 return False, elapsed_ms, f"zed build failed (rc={rc}): {msg}"
@@ -1169,7 +1309,7 @@ class ZedToolchain:
         else:
             emit_cmd = [str(self.compiler), "emit-obj", str(pair.zed_src), str(z_obj)]
 
-        rc, out, err, emit_ms = run_subprocess(emit_cmd, timeout=self.timeout)
+        rc, out, err, emit_ms = run_subprocess(emit_cmd, cwd=compile_cwd, timeout=self.timeout)
         if rc != 0 or not z_obj.is_file() or z_obj.stat().st_size == 0:
             msg = (out + err).decode("utf-8", "replace").strip()[:300]
             return False, emit_ms, f"zed emit-obj failed (rc={rc}): {msg}"
@@ -1228,20 +1368,35 @@ def compile_c_reference(
     return True, elapsed_ms, uses_omp, ""
 
 
-def _build_run_env(cores: int, is_zed: bool) -> Dict[str, str]:
+def _build_run_env(cores: int, is_zed: bool, *, rt_strict: bool = True) -> Dict[str, str]:
     env = dict(os.environ)
-    env["OMP_NUM_THREADS"] = str(cores)
-    env["C_THREADS"] = str(cores)
-    env["ZED_THREADS"] = str(cores)
-    env["ZED_WORKERS"] = str(cores)
-    env["ZED_RT_WORKERS"] = str(cores)
+    c_str = str(cores)
+    env["OMP_NUM_THREADS"] = c_str
+    env["C_THREADS"] = c_str
+    env["ZED_THREADS"] = c_str
+    env["ZED_WORKERS"] = c_str
+    env["ZED_RT_WORKERS"] = c_str
+    env["ZED_NUM_THREADS"] = c_str
+    env["RAYON_NUM_THREADS"] = c_str
     # Enforce strict zero-leak Perceus RC verification on every Zed run (and expose consistently).
     env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
-    env["ZED_RT_STRICT"] = "1"
+    env["ZED_RT_STRICT"] = "1" if rt_strict else "0"
     if is_zed:
         env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
-        env["ZED_RT_STRICT"] = "1"
+        env["ZED_RT_STRICT"] = "1" if rt_strict else "0"
     return env
+
+
+def _format_rc_note(rc: int) -> str:
+    if rc == 86:
+        return " (Perceus RC leak rc=86)"
+    if rc == 87:
+        return " (ZED_RT_STRICT runtime corruption rc=87)"
+    if rc == 124:
+        return " (TIMEOUT)"
+    if rc < 0:
+        return f" (killed by signal {-rc})"
+    return ""
 
 
 def run_binary_for_cores(
@@ -1255,8 +1410,8 @@ def run_binary_for_cores(
     *,
     is_zed: bool = False,
     exit_code_only: bool = False,
+    clean_timing: bool = False,
 ) -> CoreRunMetrics:
-    env = _build_run_env(cores, is_zed=is_zed)
     cmd = build_pinned_cmd([str(binary), *run_args], cores, taskset_bin, avail_cpus)
 
     times_ms: List[float] = []
@@ -1267,6 +1422,63 @@ def run_binary_for_cores(
     any_parallel = False
     first_digest: Optional[str] = None
     first_stdout_bytes = 0
+
+    # Under --clean-timing, execute a mandatory dedicated ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 audit pass
+    # first, then measure wall-clock runs with ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=0 and verify exact SHA match.
+    if is_zed and clean_timing:
+        strict_env = _build_run_env(cores, is_zed=True, rt_strict=True)
+        rc, out, err, wall_ms, user_ms, sys_ms, max_th, max_conc = run_subprocess_instrumented(
+            cmd, env=strict_env, timeout=timeout
+        )
+        if max_th > peak_threads:
+            peak_threads = max_th
+        if max_conc > peak_concurrency:
+            peak_concurrency = max_conc
+        if is_parallel_observation(cores, max_th, max_conc, user_ms, wall_ms):
+            any_parallel = True
+        if rc != 0:
+            err_msg = err.decode("utf-8", "replace").strip()[:240]
+            return CoreRunMetrics(
+                cores=cores,
+                median_ms=None,
+                min_ms=None,
+                runs_ms=times_ms,
+                user_ms_median=None,
+                sys_ms_median=None,
+                cpu_wall_ratio=None,
+                max_threads=peak_threads,
+                max_concurrency=peak_concurrency,
+                observed_parallel=any_parallel,
+                stdout_bytes=len(out),
+                sha256=None,
+                returncode=rc,
+                error=f"strict audit pass exited with rc={rc}{_format_rc_note(rc)}: {err_msg}",
+            )
+        if not exit_code_only and len(out.strip()) == 0:
+            kind = "empty" if len(out) == 0 else "whitespace-only"
+            return CoreRunMetrics(
+                cores=cores,
+                median_ms=None,
+                min_ms=None,
+                runs_ms=times_ms,
+                user_ms_median=round(user_ms, 3),
+                sys_ms_median=round(sys_ms, 3),
+                cpu_wall_ratio=round(user_ms / wall_ms, 3) if wall_ms > 0 else None,
+                max_threads=peak_threads,
+                max_concurrency=peak_concurrency,
+                observed_parallel=any_parallel,
+                stdout_bytes=len(out),
+                sha256=None,
+                returncode=0,
+                error=(
+                    f"{kind} stdout ({len(out)} bytes) at {cores}c; refusing trivial comparison "
+                    "(set EXIT_CODE_ONLY=1 in .conf if intentional)"
+                ),
+            )
+        first_digest = hashlib.sha256(out).hexdigest()
+        first_stdout_bytes = len(out)
+
+    env = _build_run_env(cores, is_zed=is_zed, rt_strict=(not clean_timing))
 
     for run_idx in range(runs):
         rc, out, err, wall_ms, user_ms, sys_ms, max_th, max_conc = run_subprocess_instrumented(
@@ -1281,16 +1493,7 @@ def run_binary_for_cores(
 
         if rc != 0:
             err_msg = err.decode("utf-8", "replace").strip()[:240]
-            if rc == 86:
-                note = " (Perceus RC leak rc=86)"
-            elif rc == 87:
-                note = " (ZED_RT_STRICT runtime corruption rc=87)"
-            elif rc == 124:
-                note = " (TIMEOUT)"
-            elif rc < 0:
-                note = f" (killed by signal {-rc})"
-            else:
-                note = ""
+            note = _format_rc_note(rc)
             return CoreRunMetrics(
                 cores=cores,
                 median_ms=None,
@@ -1352,7 +1555,7 @@ def run_binary_for_cores(
                 )
         else:
             # Even when explicitly marked EXIT_CODE_ONLY=1, verify positive wall time & real user CPU work.
-            if wall_ms <= 0.0 or user_ms <= 0.0:
+            if wall_ms <= 0.0 or user_ms < EXIT_CODE_ONLY_MIN_USER_MS:
                 return CoreRunMetrics(
                     cores=cores,
                     median_ms=None,
@@ -1442,6 +1645,9 @@ def evaluate_benchmark(
     *,
     max_ratio_default: float = DEFAULT_MAX_RATIO,
     require_multicore: bool = False,
+    sweep_all_cores: bool = False,
+    compile_only: bool = False,
+    clean_timing: bool = False,
 ) -> BenchmarkResult:
     c_bin = work_dir / f"bench_{idx}_c"
     z_obj = work_dir / f"bench_{idx}_z.o"
@@ -1456,7 +1662,7 @@ def evaluate_benchmark(
     c_static_parallel = detect_c_parallel_source(pair.c_src)
     zed_static_parallel = detect_zed_parallel_source(pair.zed_src)
 
-    # T265: serial pairs run ONLY on 1 core unless --require-multicore explicitly demands multicore proof.
+    # T265: serial pairs run ONLY on 1 core unless --require-multicore or --sweep-all-cores is passed.
     if require_multicore:
         effective_mode = "parallel"
         effective_mode_source = (
@@ -1468,18 +1674,22 @@ def evaluate_benchmark(
     elif pair.declared_mode == "serial":
         effective_mode = "serial"
         effective_mode_source = pair.mode_source
-        cores_to_run = [1] if 1 in cores_list else [cores_list[0]]
+        if sweep_all_cores:
+            cores_to_run = list(cores_list)
+        else:
+            cores_to_run = [1] if 1 in cores_list else [cores_list[0]]
     else:
         effective_mode = "parallel"
         effective_mode_source = pair.mode_source
         cores_to_run = list(cores_list)
-        if not any(k >= 2 for k in cores_to_run):
+        if not compile_only and not any(k >= 2 for k in cores_to_run):
             failures.append(
                 f"pair is marked parallel ({pair.mode_source}) but --cores={','.join(str(c) for c in cores_list)} has no k >= 2 to verify parallelism"
             )
 
     ratios: Dict[int, Optional[float]] = {k: None for k in cores_list}
     ratios_min: Dict[int, Optional[float]] = {k: None for k in cores_list}
+    speedups_vs_c: Dict[int, Optional[float]] = {k: None for k in cores_list}
 
     if not pair.conf_errors:
         c_ok, c_comp_ms, c_uses_omp, c_err = compile_c_reference(cc_bin, pair, c_bin, timeout=timeout)
@@ -1496,6 +1706,43 @@ def evaluate_benchmark(
         z_comp_ms = None
         c_uses_omp = detect_openmp(pair.c_src)
 
+    if compile_only:
+        for artifact in (c_bin, z_obj, z_bin):
+            if artifact.exists():
+                try:
+                    artifact.unlink()
+                except OSError:
+                    pass
+        return BenchmarkResult(
+            name=pair.name,
+            c_src=str(pair.c_src),
+            zed_src=str(pair.zed_src),
+            status="PASS" if not failures else "FAIL",
+            bit_identical=False,
+            failure_reasons=failures,
+            slow_reasons=[],
+            c_compile_ms=round(c_comp_ms, 2) if c_comp_ms is not None else None,
+            zed_compile_ms=round(z_comp_ms, 2) if z_comp_ms is not None else None,
+            c_uses_omp=c_uses_omp,
+            c_static_parallel=c_static_parallel,
+            zed_static_parallel=zed_static_parallel,
+            runtime_mode=toolchain.runtime_mode,
+            declared_mode=effective_mode,
+            mode_source=effective_mode_source,
+            cores_executed=[],
+            c_is_parallel=False,
+            zed_is_parallel=False,
+            truly_parallel=False,
+            parallel_classification="compile-only",
+            max_ratio_limit=effective_max_ratio,
+            exit_code_only=pair.exit_code_only,
+            c_runs={},
+            zed_runs={},
+            ratios=ratios,
+            ratios_min=ratios_min,
+            speedups_vs_c=speedups_vs_c,
+        )
+
     if c_ok and z_ok and not pair.conf_errors:
         for k in cores_to_run:
             c_m = run_binary_for_cores(
@@ -1508,6 +1755,7 @@ def evaluate_benchmark(
                 timeout,
                 is_zed=False,
                 exit_code_only=pair.exit_code_only,
+                clean_timing=False,
             )
             z_m = run_binary_for_cores(
                 z_bin,
@@ -1519,6 +1767,7 @@ def evaluate_benchmark(
                 timeout,
                 is_zed=True,
                 exit_code_only=pair.exit_code_only,
+                clean_timing=clean_timing,
             )
             c_runs[k] = c_m
             zed_runs[k] = z_m
@@ -1530,6 +1779,8 @@ def evaluate_benchmark(
 
             if c_m.median_ms is not None and z_m.median_ms is not None and c_m.median_ms > 0:
                 ratios[k] = round(z_m.median_ms / c_m.median_ms, 3)
+            if c_m.median_ms is not None and z_m.median_ms is not None and z_m.median_ms > 0:
+                speedups_vs_c[k] = round(c_m.median_ms / z_m.median_ms, 3)
             if c_m.min_ms is not None and z_m.min_ms is not None and c_m.min_ms > 0:
                 ratios_min[k] = round(z_m.min_ms / c_m.min_ms, 3)
 
@@ -1594,7 +1845,10 @@ def evaluate_benchmark(
     truly_parallel = c_is_parallel and zed_is_parallel
 
     if effective_mode == "serial":
-        parallel_classification = "serial-1c"
+        if sweep_all_cores and len(cores_to_run) > 1:
+            parallel_classification = "parallel-verified" if truly_parallel else "serial-swept"
+        else:
+            parallel_classification = "serial-1c"
     elif truly_parallel:
         parallel_classification = "parallel-verified"
     elif c_is_parallel and not zed_is_parallel:
@@ -1656,7 +1910,15 @@ def evaluate_benchmark(
         zed_runs=zed_runs,
         ratios=ratios,
         ratios_min=ratios_min,
+        speedups_vs_c=speedups_vs_c,
     )
+
+
+def _geomean(vals: Sequence[float]) -> Optional[float]:
+    pos = [v for v in vals if v > 0.0]
+    if not pos:
+        return None
+    return round(math.exp(sum(math.log(v) for v in pos) / len(pos)), 3)
 
 
 def _fmt_ms_series(runs_map: Dict[int, CoreRunMetrics], cores_list: Sequence[int]) -> str:
@@ -1693,34 +1955,50 @@ def _effective_report_cores(results: Sequence[BenchmarkResult], cores_list: Sequ
 
 
 def format_summary_table(results: Sequence[BenchmarkResult], cores_list: Sequence[int]) -> str:
-    display_cores = _effective_report_cores(results, cores_list)
-    cores_hdr = "/".join(f"{k}c" for k in display_cores)
-    headers = (
-        "benchmark",
-        "mode",
-        f"C/Zed thr {cores_hdr}",
-        f"C {cores_hdr} (ms)",
-        f"Zed {cores_hdr} (ms)",
-        f"ratio med ({cores_hdr})",
-        "limit",
-        "status",
-    )
-    rows: List[Tuple[str, ...]] = []
-    for r in results:
-        c_thr = _fmt_threads_series(r.c_runs, display_cores)
-        z_thr = _fmt_threads_series(r.zed_runs, display_cores)
-        rows.append(
+    if results and all(r.parallel_classification == "compile-only" for r in results):
+        headers = ("benchmark", "declared", "omp", "C compile (ms)", "Zed compile (ms)", "status")
+        rows: List[Tuple[str, ...]] = [
             (
                 r.name,
-                r.parallel_classification,
-                f"{c_thr} | {z_thr}",
-                _fmt_ms_series(r.c_runs, display_cores),
-                _fmt_ms_series(r.zed_runs, display_cores),
-                _fmt_ratio_series(r.ratios, display_cores),
-                f"<={r.max_ratio_limit:.2f}x",
+                f"{r.declared_mode} ({r.mode_source})",
+                "yes" if r.c_uses_omp else "no",
+                f"{r.c_compile_ms:.1f}" if r.c_compile_ms is not None else "-",
+                f"{r.zed_compile_ms:.1f}" if r.zed_compile_ms is not None else "-",
                 r.status,
             )
+            for r in results
+        ]
+    else:
+        display_cores = _effective_report_cores(results, cores_list)
+        cores_hdr = "/".join(f"{k}c" for k in display_cores)
+        headers = (
+            "benchmark",
+            "mode",
+            f"C/Zed thr {cores_hdr}",
+            f"C {cores_hdr} (ms)",
+            f"Zed {cores_hdr} (ms)",
+            f"ratio med ({cores_hdr})",
+            f"speedup vs C ({cores_hdr})",
+            "limit",
+            "status",
         )
+        rows = []
+        for r in results:
+            c_thr = _fmt_threads_series(r.c_runs, display_cores)
+            z_thr = _fmt_threads_series(r.zed_runs, display_cores)
+            rows.append(
+                (
+                    r.name,
+                    r.parallel_classification,
+                    f"{c_thr} | {z_thr}",
+                    _fmt_ms_series(r.c_runs, display_cores),
+                    _fmt_ms_series(r.zed_runs, display_cores),
+                    _fmt_ratio_series(r.ratios, display_cores),
+                    _fmt_ratio_series(r.speedups_vs_c, display_cores),
+                    f"<={r.max_ratio_limit:.2f}x",
+                    r.status,
+                )
+            )
 
     widths = [len(h) for h in headers]
     for row in rows:
@@ -1746,6 +2024,9 @@ def build_json_payload(
     *,
     max_ratio_default: float = DEFAULT_MAX_RATIO,
     require_multicore: bool = False,
+    sweep_all_cores: bool = False,
+    compile_only: bool = False,
+    clean_timing: bool = False,
 ) -> Dict[str, Any]:
     passed = sum(1 for r in results if r.status == "PASS")
     slow = sum(1 for r in results if r.status == "SLOW")
@@ -1753,12 +2034,17 @@ def build_json_payload(
     truly_parallel_count = sum(1 for r in results if r.truly_parallel)
     c_parallel_count = sum(1 for r in results if r.c_is_parallel)
     zed_parallel_count = sum(1 for r in results if r.zed_is_parallel)
-    serial_only_count = sum(1 for r in results if r.parallel_classification == "serial-1c")
+    serial_only_count = sum(
+        1 for r in results if r.parallel_classification in ("serial-1c", "serial-swept")
+    )
+    display_cores = _effective_report_cores(results, cores_list)
 
     items = []
     for r in results:
         c_speedup = None
         z_speedup = None
+        c_scaling: Dict[str, Optional[float]] = {}
+        z_scaling: Dict[str, Optional[float]] = {}
         if len(r.cores_executed) >= 2:
             k_min, k_max = r.cores_executed[0], r.cores_executed[-1]
             cm1 = r.c_runs.get(k_min)
@@ -1769,6 +2055,19 @@ def build_json_payload(
                 c_speedup = round(cm1.median_ms / cmn.median_ms, 3)
             if zm1 and zmn and zm1.median_ms and zmn.median_ms and zmn.median_ms > 0:
                 z_speedup = round(zm1.median_ms / zmn.median_ms, 3)
+            for k in r.cores_executed:
+                cmk = r.c_runs.get(k)
+                zmk = r.zed_runs.get(k)
+                c_scaling[str(k)] = (
+                    round(cm1.median_ms / cmk.median_ms, 3)
+                    if (cm1 and cmk and cm1.median_ms and cmk.median_ms and cmk.median_ms > 0)
+                    else None
+                )
+                z_scaling[str(k)] = (
+                    round(zm1.median_ms / zmk.median_ms, 3)
+                    if (zm1 and zmk and zm1.median_ms and zmk.median_ms and zmk.median_ms > 0)
+                    else None
+                )
 
         items.append(
             {
@@ -1795,28 +2094,44 @@ def build_json_payload(
                 "zed_compile_ms": r.zed_compile_ms,
                 "runtime_mode": r.runtime_mode,
                 "zed_strict_rc_enforced": True,
+                "clean_timing": clean_timing,
                 "c_speedup_max_core": c_speedup,
                 "zed_speedup_max_core": z_speedup,
+                "c_scaling_vs_base": c_scaling,
+                "zed_scaling_vs_base": z_scaling,
                 "c_peak_threads": {str(k): r.c_runs[k].max_threads for k in r.cores_executed if k in r.c_runs},
                 "zed_peak_threads": {str(k): r.zed_runs[k].max_threads for k in r.cores_executed if k in r.zed_runs},
                 "c_runs": {str(k): dataclasses.asdict(r.c_runs[k]) for k in r.cores_executed if k in r.c_runs},
                 "zed_runs": {str(k): dataclasses.asdict(r.zed_runs[k]) for k in r.cores_executed if k in r.zed_runs},
                 "ratios_zed_over_c": {str(k): r.ratios.get(k) for k in r.cores_executed},
                 "ratios_min_zed_over_c": {str(k): r.ratios_min.get(k) for k in r.cores_executed},
+                "speedups_vs_c": {str(k): r.speedups_vs_c.get(k) for k in r.cores_executed},
                 "sha256": {
                     "c": {str(k): r.c_runs[k].sha256 for k in r.cores_executed if k in r.c_runs},
                     "zed": {str(k): r.zed_runs[k].sha256 for k in r.cores_executed if k in r.zed_runs},
                 },
             }
         )
+
+    geomean_ratios: Dict[str, Optional[float]] = {}
+    geomean_speedups: Dict[str, Optional[float]] = {}
+    for k in display_cores:
+        r_vals = [r.ratios[k] for r in results if k in r.ratios and r.ratios[k] is not None]
+        s_vals = [r.speedups_vs_c[k] for r in results if k in r.speedups_vs_c and r.speedups_vs_c[k] is not None]
+        geomean_ratios[str(k)] = _geomean(r_vals)
+        geomean_speedups[str(k)] = _geomean(s_vals)
+
     return {
         "schema_version": 2,
         "compiler": str(compiler),
         "cc": cc_bin,
         "runtime_mode": runtime_mode,
         "zed_strict_rc_enforced": True,
+        "clean_timing": clean_timing,
+        "compile_only": compile_only,
+        "sweep_all_cores": sweep_all_cores,
         "cores_requested": list(cores_list),
-        "cores": _effective_report_cores(results, cores_list),
+        "cores": display_cores if not compile_only else [],
         "runs_per_core": runs,
         "max_ratio_default": max_ratio_default,
         "require_multicore": require_multicore,
@@ -1829,6 +2144,8 @@ def build_json_payload(
         "c_parallel": c_parallel_count,
         "zed_parallel": zed_parallel_count,
         "serial_only": serial_only_count,
+        "geomean_ratio_zed_over_c": geomean_ratios,
+        "geomean_speedup_vs_c": geomean_speedups,
         "benchmarks": items,
     }
 
@@ -1843,17 +2160,29 @@ def format_markdown_report(
     *,
     max_ratio_default: float = DEFAULT_MAX_RATIO,
     require_multicore: bool = False,
+    sweep_all_cores: bool = False,
+    compile_only: bool = False,
+    clean_timing: bool = False,
 ) -> str:
     passed = sum(1 for r in results if r.status == "PASS")
     slow = sum(1 for r in results if r.status == "SLOW")
     failed = sum(1 for r in results if r.status == "FAIL")
     truly_parallel_count = sum(1 for r in results if r.truly_parallel)
-    serial_only_count = sum(1 for r in results if r.parallel_classification == "serial-1c")
+    serial_only_count = sum(
+        1 for r in results if r.parallel_classification in ("serial-1c", "serial-swept")
+    )
     display_cores = _effective_report_cores(results, cores_list)
     cores_hdr = "/".join(f"{k}c" for k in display_cores)
 
-    if truly_parallel_count == 0 and serial_only_count == len(results):
+    if compile_only:
+        title = f"# Pre-v0.9.1 C vs Zed Compile-Only Verification Report ({passed}/{len(results)} PASS)"
+    elif truly_parallel_count == 0 and serial_only_count == len(results) and not sweep_all_cores:
         title = "# Pre-v0.9.1 C vs Zed Single-Core (1c) Runtime & Bit-Identical Parity Report (0 Truly Parallel Pairs)"
+    elif truly_parallel_count == 0 and serial_only_count == len(results) and sweep_all_cores:
+        title = (
+            f"# Pre-v0.9.1 C vs Zed All-Core ({cores_hdr}) Determinism & Parity Sweep "
+            f"(0/{len(results)} Truly Parallel, {serial_only_count}/{len(results)} Serial Swept)"
+        )
     elif truly_parallel_count == 0:
         title = f"# Pre-v0.9.1 C vs Zed Multicore Verification Report (0/{len(results)} Truly Parallel — FAILED)"
     elif truly_parallel_count < len(results):
@@ -1867,40 +2196,65 @@ def format_markdown_report(
             f"({truly_parallel_count}/{len(results)} Truly Parallel)"
         )
 
+    strict_note = (
+        "`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` strict audit pass + clean timed runs"
+        if clean_timing
+        else "`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` enforced"
+    )
     lines = [
         title,
         "",
         f"- **Compiler:** `{compiler}`",
         f"- **C Reference Compiler:** `{cc_bin} -O3 -ffp-contract=off -pthread`",
-        f"- **Runtime Mode:** `{runtime_mode}` (`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` enforced)",
-        f"- **Requested Cores:** `{','.join(str(k) for k in cores_list)}` | **Executed Cores:** `{','.join(str(k) for k in display_cores)}` ({runs} runs/core, median ms)",
+        f"- **Runtime Mode:** `{runtime_mode}` ({strict_note})",
+        f"- **Requested Cores:** `{','.join(str(k) for k in cores_list)}` | **Executed Cores:** `{','.join(str(k) for k in display_cores) if not compile_only else 'none (compile-only)'}` ({runs} runs/core, median ms)",
         f"- **Ratio Limit:** default `<={max_ratio_default:.2f}x` (per-benchmark `.conf` `MAX_RATIO` overrides) | `--require-multicore={require_multicore}`",
-        f"- **Truly Parallel Pairs:** **{truly_parallel_count}/{len(results)}** (serial 1-core only: `{serial_only_count}/{len(results)}`)",
+        f"- **Truly Parallel Pairs:** **{truly_parallel_count}/{len(results)}** (serial only: `{serial_only_count}/{len(results)}`)",
         f"- **Summary:** **{passed}/{len(results)} PASS**, `{slow}` SLOW, `{failed}` FAIL",
         "",
-        f"| Benchmark | Parallelism | C/Zed Threads ({cores_hdr}) | C {cores_hdr} (ms) | Zed {cores_hdr} (ms) | Ratio Med ({cores_hdr}) | Ratio Min ({cores_hdr}) | Limit | Status | SHA-256 Digest |",
-        "|---|---|---|---:|---:|---:|---:|---:|:---:|---|",
     ]
-    for r in results:
-        first_k = r.cores_executed[0] if r.cores_executed else display_cores[0]
-        z_sha = r.zed_runs[first_k].sha256 if first_k in r.zed_runs and r.zed_runs[first_k].sha256 else "-"
-        c_sha = r.c_runs[first_k].sha256 if first_k in r.c_runs and r.c_runs[first_k].sha256 else "-"
-        if r.bit_identical and z_sha != "-":
-            sha_cell = f"`{z_sha}`"
-        elif z_sha != "-" or c_sha != "-":
-            sha_cell = f"C:`{c_sha[:16]}` Zed:`{z_sha[:16]}`"
-        else:
-            sha_cell = "-"
-        c_thr = _fmt_threads_series(r.c_runs, display_cores)
-        z_thr = _fmt_threads_series(r.zed_runs, display_cores)
-        lines.append(
-            f"| `{r.name}` | `{r.parallel_classification}` | `{c_thr}` / `{z_thr}` | "
-            f"{_fmt_ms_series(r.c_runs, display_cores)} | "
-            f"{_fmt_ms_series(r.zed_runs, display_cores)} | "
-            f"{_fmt_ratio_series(r.ratios, display_cores)} | "
-            f"{_fmt_ratio_series(r.ratios_min, display_cores)} | "
-            f"<={r.max_ratio_limit:.2f}x | **{r.status}** | {sha_cell} |"
+    if compile_only:
+        lines.extend(
+            [
+                "| Benchmark | Declared Mode | OpenMP | C Compile (ms) | Zed Compile (ms) | Status |",
+                "|---|---|:---:|---:|---:|:---:|",
+            ]
         )
+        for r in results:
+            cm = f"{r.c_compile_ms:.1f}" if r.c_compile_ms is not None else "-"
+            zm = f"{r.zed_compile_ms:.1f}" if r.zed_compile_ms is not None else "-"
+            lines.append(
+                f"| `{r.name}` | `{r.declared_mode}` (`{r.mode_source}`) | "
+                f"{'yes' if r.c_uses_omp else 'no'} | {cm} | {zm} | **{r.status}** |"
+            )
+    else:
+        lines.extend(
+            [
+                f"| Benchmark | Parallelism | C/Zed Threads ({cores_hdr}) | C {cores_hdr} (ms) | Zed {cores_hdr} (ms) | Ratio Med ({cores_hdr}) | Speedup vs C ({cores_hdr}) | Ratio Min ({cores_hdr}) | Limit | Status | SHA-256 Digest |",
+                "|---|---|---|---:|---:|---:|---:|---:|---:|:---:|---|",
+            ]
+        )
+        for r in results:
+            first_k = r.cores_executed[0] if r.cores_executed else display_cores[0]
+            z_sha = r.zed_runs[first_k].sha256 if first_k in r.zed_runs and r.zed_runs[first_k].sha256 else "-"
+            c_sha = r.c_runs[first_k].sha256 if first_k in r.c_runs and r.c_runs[first_k].sha256 else "-"
+            if r.bit_identical and z_sha != "-":
+                sha_cell = f"`{z_sha}`"
+            elif z_sha != "-" or c_sha != "-":
+                sha_cell = f"C:`{c_sha[:16]}` Zed:`{z_sha[:16]}`"
+            else:
+                sha_cell = "-"
+            c_thr = _fmt_threads_series(r.c_runs, display_cores)
+            z_thr = _fmt_threads_series(r.zed_runs, display_cores)
+            lines.append(
+                f"| `{r.name}` | `{r.parallel_classification}` | `{c_thr}` / `{z_thr}` | "
+                f"{_fmt_ms_series(r.c_runs, display_cores)} | "
+                f"{_fmt_ms_series(r.zed_runs, display_cores)} | "
+                f"{_fmt_ratio_series(r.ratios, display_cores)} | "
+                f"{_fmt_ratio_series(r.speedups_vs_c, display_cores)} | "
+                f"{_fmt_ratio_series(r.ratios_min, display_cores)} | "
+                f"<={r.max_ratio_limit:.2f}x | **{r.status}** | {sha_cell} |"
+            )
 
     slow_results = [r for r in results if r.status == "SLOW"]
     if slow_results:
@@ -2202,6 +2556,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Require EVERY benchmark pair to execute across all --cores and prove genuine runtime multi-threading (Threads>1 or user>wall) on both C and Zed",
     )
     parser.add_argument(
+        "--sweep-all-cores",
+        action="store_true",
+        help="Execute ALL benchmarks (including serial pairs) across all --cores to verify bit-identical cross-core determinism and zero leaks while still reporting parallelism honestly",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List all discovered C-vs-Zed benchmark pairs and classification without compiling or executing",
+    )
+    parser.add_argument(
+        "--compile-only",
+        action="store_true",
+        help="Compile all discovered C and Zed benchmarks without running them (fast dry-run compile check)",
+    )
+    parser.add_argument(
+        "--clean-timing",
+        action="store_true",
+        help="Run a mandatory ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 strict audit pass per core count before measuring wall-clock runs with ZED_RT_STRICT=0 (zero-leak check stays ON)",
+    )
+    parser.add_argument(
+        "--scale",
+        choices=("1x", "8x", "smoke", "bench"),
+        default="1x",
+        help="Benchmark input scale selector for .conf (SCALE_1X/SCALE_8X) and manifest.json (smoke_n/bench_n) (default: 1x)",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="Parallel worker count for compilation/evaluation (default: 1 for interference-free timing; use >1 for fast --compile-only)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in end-to-end self-test (real multi-threaded positive control + all negative controls)",
@@ -2275,6 +2661,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.runs < 1:
         print("error: --runs must be >= 1", file=sys.stderr)
         return 2
+    if args.jobs < 1:
+        print("error: --jobs must be >= 1", file=sys.stderr)
+        return 2
     if args.limit is not None and args.limit < 1:
         print("error: --limit must be >= 1", file=sys.stderr)
         return 2
@@ -2313,7 +2702,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     search_roots = [primary_bench_dir] + [Path(d) for d in args.extra_bench_dir]
 
     try:
-        pairs = discover_benchmarks(search_roots, name_filter=args.filter_regex, limit=args.limit)
+        pairs = discover_benchmarks(
+            search_roots,
+            name_filter=args.filter_regex,
+            limit=args.limit,
+            scale=args.scale,
+        )
     except re.error as exc:
         print(f"error: invalid --filter regex: {exc}", file=sys.stderr)
         return 2
@@ -2324,6 +2718,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.list:
+        par_n = sum(1 for p in pairs if p.declared_mode == "parallel")
+        ser_n = len(pairs) - par_n
+        err_n = sum(1 for p in pairs if p.conf_errors)
+        omp_n = sum(1 for p in pairs if detect_openmp(p.c_src))
+        list_items = []
+        for p in pairs:
+            uses_omp = detect_openmp(p.c_src)
+            args_s = " ".join(p.run_args) if p.run_args else "-"
+            err_s = f" CONF_ERR={'; '.join(p.conf_errors)}" if p.conf_errors else ""
+            print(
+                f"{p.name}\tmode={p.declared_mode}({p.mode_source})\tomp={int(uses_omp)}\targs={args_s}{err_s}"
+            )
+            list_items.append(
+                {
+                    "benchmark": p.name,
+                    "declared_mode": p.declared_mode,
+                    "mode_source": p.mode_source,
+                    "c_uses_omp": uses_omp,
+                    "run_args": list(p.run_args),
+                    "max_ratio": p.max_ratio,
+                    "exit_code_only": p.exit_code_only,
+                    "conf_path": str(p.conf_path) if p.conf_path else None,
+                    "conf_errors": list(p.conf_errors),
+                    "c_src": str(p.c_src),
+                    "zed_src": str(p.zed_src),
+                }
+            )
+        print(
+            f"DISCOVERED: {len(pairs)} pairs | parallel={par_n} | serial={ser_n} | "
+            f"omp={omp_n} | conf_errors={err_n} | scale={args.scale} | roots={[str(r) for r in search_roots]}"
+        )
+        if args.json_out:
+            json_path = Path(args.json_out)
+            json_path.parent.mkdir(parents=True, exist_ok=True)
+            json_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "mode": "list",
+                        "scale": args.scale,
+                        "roots": [str(r.resolve()) for r in search_roots],
+                        "total": len(pairs),
+                        "parallel": par_n,
+                        "serial": ser_n,
+                        "omp": omp_n,
+                        "conf_errors": err_n,
+                        "benchmarks": list_items,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return 1 if err_n > 0 else 0
 
     taskset_bin = shutil.which("taskset")
     avail_cpus = get_available_cpus()
@@ -2346,9 +2796,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"error: fail-closed: {exc}", file=sys.stderr)
             return 1
 
-        results: List[BenchmarkResult] = []
-        for idx, pair in enumerate(pairs):
-            res = evaluate_benchmark(
+        def _eval_idx(item: Tuple[int, BenchmarkPair]) -> BenchmarkResult:
+            idx, pair = item
+            return evaluate_benchmark(
                 idx=idx,
                 pair=pair,
                 toolchain=toolchain,
@@ -2361,8 +2811,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 timeout=args.timeout,
                 max_ratio_default=args.max_ratio,
                 require_multicore=args.require_multicore,
+                sweep_all_cores=args.sweep_all_cores,
+                compile_only=args.compile_only,
+                clean_timing=args.clean_timing,
             )
-            results.append(res)
+
+        if args.jobs == 1 or len(pairs) <= 1:
+            results = [_eval_idx((idx, pair)) for idx, pair in enumerate(pairs)]
+        else:
+            ordered: List[Optional[BenchmarkResult]] = [None] * len(pairs)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                fut_map = {pool.submit(_eval_idx, (idx, pair)): idx for idx, pair in enumerate(pairs)}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    ordered[fut_map[fut]] = fut.result()
+            results = [r for r in ordered if r is not None]
 
     passed = [r for r in results if r.status == "PASS"]
     slow = [r for r in results if r.status == "SLOW"]
@@ -2370,22 +2832,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     truly_parallel = sum(1 for r in results if r.truly_parallel)
     c_parallel = sum(1 for r in results if r.c_is_parallel)
     zed_parallel = sum(1 for r in results if r.zed_is_parallel)
-    serial_only = sum(1 for r in results if r.parallel_classification == "serial-1c")
+    serial_only = sum(1 for r in results if r.parallel_classification in ("serial-1c", "serial-swept"))
     display_cores = _effective_report_cores(results, cores_list)
 
-    if truly_parallel == 0 and serial_only == len(results):
+    if args.compile_only:
+        print(f"SCOPE: Compile-only dry-run across {len(results)} pairs (jobs={args.jobs}).")
+    elif truly_parallel == 0 and serial_only == len(results) and not args.sweep_all_cores:
         print("SCOPE: Single-core (1c) parity run — 0 truly parallel pairs verified.")
+    elif truly_parallel == 0 and serial_only == len(results) and args.sweep_all_cores:
+        print(
+            f"SCOPE: All-core ({','.join(str(c) for c in display_cores)}) determinism & parity sweep — "
+            f"0/{len(results)} truly parallel ({serial_only}/{len(results)} serial-swept)."
+        )
     elif truly_parallel == 0:
         print(f"SCOPE: Multicore verification FAILED — 0/{len(results)} truly parallel pairs verified.")
     print(format_summary_table(results, cores_list))
+    geo_parts = []
+    if not args.compile_only:
+        for k in display_cores:
+            gm_r = _geomean([r.ratios[k] for r in results if k in r.ratios and r.ratios[k] is not None])
+            gm_s = _geomean(
+                [r.speedups_vs_c[k] for r in results if k in r.speedups_vs_c and r.speedups_vs_c[k] is not None]
+            )
+            if gm_r is not None and gm_s is not None:
+                geo_parts.append(f"{k}c:ratio={gm_r:.2f}x/spd={gm_s:.2f}x")
+    geo_str = f" | geomean({', '.join(geo_parts)})" if geo_parts else ""
     print(
         f"\nSUMMARY: {len(passed)}/{len(results)} PASS, {len(slow)} SLOW, {len(failures)} FAIL | "
         f"truly_parallel={truly_parallel}/{len(results)} "
         f"(c_parallel={c_parallel}/{len(results)}, zed_parallel={zed_parallel}/{len(results)}, "
         f"serial_1c={serial_only}/{len(results)}) | "
         f"max_ratio={args.max_ratio:.2f}x | "
-        f"cores_executed={','.join(str(c) for c in display_cores)} | "
-        f"runs={args.runs} | runtime_mode={toolchain.runtime_mode}"
+        f"cores_executed={','.join(str(c) for c in display_cores) if not args.compile_only else 'none'} | "
+        f"runs={args.runs} | runtime_mode={toolchain.runtime_mode}{geo_str}"
     )
     for r in slow:
         print(f"  SLOW [{r.name}]: {'; '.join(r.slow_reasons)}", file=sys.stderr)
@@ -2404,6 +2883,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             toolchain.runtime_mode,
             max_ratio_default=args.max_ratio,
             require_multicore=args.require_multicore,
+            sweep_all_cores=args.sweep_all_cores,
+            compile_only=args.compile_only,
+            clean_timing=args.clean_timing,
         )
         json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -2419,12 +2901,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             toolchain.runtime_mode,
             max_ratio_default=args.max_ratio,
             require_multicore=args.require_multicore,
+            sweep_all_cores=args.sweep_all_cores,
+            compile_only=args.compile_only,
+            clean_timing=args.clean_timing,
         )
         md_path.write_text(md_text, encoding="utf-8")
 
     if failures or slow:
         return 1
-    if args.require_multicore and truly_parallel != len(results):
+    if not args.compile_only and args.require_multicore and truly_parallel != len(results):
         return 1
     return 0
 

@@ -17,7 +17,7 @@ fi
 mkdir -p "$BUILD_DIR"
 
 # Compile zero-libm runtime shim and minimal C main shim.
-gcc -O2 -Wall -Wextra -Werror -c \
+gcc -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wextra -Werror -c \
     "$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c" \
     -o "$BUILD_DIR/rt_shim.o"
 
@@ -45,20 +45,26 @@ check_close() {
 extract_kv() {
     local line="$1"
     local key="$2"
-    printf '%s\n' "$line" | awk -v k="$key=" '{
+    local val
+    val="$(printf '%s\n' "$line" | awk -v k="$key=" '{
         for (i = 1; i <= NF; i++) {
             if (index($i, k) == 1) {
                 print substr($i, length(k) + 1);
                 exit;
             }
         }
-    }'
+    }')"
+    if [ -z "$val" ]; then
+        echo "FAIL: missing key '$key=' in output: $line" >&2
+        exit 1
+    fi
+    printf '%s\n' "$val"
 }
 
-echo "=== 1. Compiling C (-O3 C99 -Wall -Wextra -Werror) ==="
-gcc -O3 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/gemm.c" -o "$BUILD_DIR/gemm_c"
-gcc -O3 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/mlp_backprop.c" -lm -o "$BUILD_DIR/mlp_backprop_c"
-gcc -O3 -std=c99 -Wall -Wextra -Werror "$SCRIPT_DIR/attention.c" -lm -o "$BUILD_DIR/attention_c"
+echo "=== 1. Compiling C (-O3 -ffp-contract=off C99 -Wall -Wextra -Werror) ==="
+gcc -O3 -std=c99 -ffp-contract=off -Wall -Wextra -Werror "$SCRIPT_DIR/gemm.c" -o "$BUILD_DIR/gemm_c"
+gcc -O3 -std=c99 -ffp-contract=off -Wall -Wextra -Werror "$SCRIPT_DIR/mlp_backprop.c" -lm -o "$BUILD_DIR/mlp_backprop_c"
+gcc -O3 -std=c99 -ffp-contract=off -Wall -Wextra -Werror "$SCRIPT_DIR/attention.c" -lm -o "$BUILD_DIR/attention_c"
 echo "  C99 builds succeeded with zero warnings."
 
 echo "=== 2. Compiling Pure-Zed (stage2_full check + fmt + emit-obj, zero -lm) ==="
@@ -66,22 +72,22 @@ for name in gemm mlp_backprop attention; do
     "$STAGE2" check "$SCRIPT_DIR/$name.zed"
     "$STAGE2" fmt --check "$SCRIPT_DIR/$name.zed"
     "$STAGE2" emit-obj "$SCRIPT_DIR/$name.zed" "$BUILD_DIR/${name}_z.o"
-    gcc -no-pie "$BUILD_DIR/${name}_z.o" "$BUILD_DIR/rt_shim.o" "$BUILD_DIR/main_shim.c" \
-        -lpthread -o "$BUILD_DIR/${name}_z"
+    gcc -no-pie -ffp-contract=off -fno-strict-aliasing "$BUILD_DIR/${name}_z.o" "$BUILD_DIR/rt_shim.o" "$BUILD_DIR/main_shim.c" \
+        -lpthread -ldl -lm -o "$BUILD_DIR/${name}_z"
 done
 
-echo "=== 3. Running & Verifying Parity (< $TOL) + ZED_S1_VERIFY_LIVE_ZERO=1 ==="
+echo "=== 3. Running & Verifying Parity (< $TOL) + ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 ==="
 
 # --- Benchmark 1: GEMM ---
-gemm_c_out="$("$BUILD_DIR/gemm_c")"
-gemm_z_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$BUILD_DIR/gemm_z")"
-echo "[GEMM C]"
-printf '%s\n' "$gemm_c_out"
-echo "[GEMM Zed]"
-printf '%s\n' "$gemm_z_out"
 for sz in 64 128 256; do
-    lc="$(printf '%s\n' "$gemm_c_out" | grep "N=$sz ")"
-    lz="$(printf '%s\n' "$gemm_z_out" | grep "N=$sz ")"
+    lc="$("$BUILD_DIR/gemm_c" "$sz")"
+    lz="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$BUILD_DIR/gemm_z" "$sz")"
+    echo "[GEMM C N=$sz] $lc"
+    echo "[GEMM Zed N=$sz] $lz"
+    if [ "$lc" != "$lz" ]; then
+        echo "FAIL [gemm_${sz}]: bit-exact stdout mismatch" >&2
+        exit 1
+    fi
     for fld in sum wsum trace; do
         check_close "gemm_${sz}_${fld}" "$(extract_kv "$lc" "$fld")" "$(extract_kv "$lz" "$fld")"
     done
@@ -89,12 +95,16 @@ done
 
 # --- Benchmark 2: Conv1D + MLP Backprop ---
 mlp_c_out="$("$BUILD_DIR/mlp_backprop_c")"
-mlp_z_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$BUILD_DIR/mlp_backprop_z")"
+mlp_z_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$BUILD_DIR/mlp_backprop_z")"
 echo "[MLP_CONV C]"
 printf '%s\n' "$mlp_c_out"
 echo "[MLP_CONV Zed]"
 printf '%s\n' "$mlp_z_out"
-for fld in init_loss grad0_chk adam_loss adam_pchk sgd_loss sgd_pchk; do
+if [ "$mlp_c_out" != "$mlp_z_out" ]; then
+    echo "FAIL [mlp_backprop]: bit-exact stdout mismatch" >&2
+    exit 1
+fi
+for fld in init_loss_e9 grad0_chk_e9 adam_loss_e9 adam_pchk_e9 sgd_loss_e9 sgd_pchk_e9; do
     check_close "mlp_${fld}" "$(extract_kv "$mlp_c_out" "$fld")" "$(extract_kv "$mlp_z_out" "$fld")"
 done
 for fld in adam_acc sgd_acc; do
@@ -109,13 +119,17 @@ done
 
 # --- Benchmark 3: Multi-Head Causal Self-Attention ---
 attn_c_out="$("$BUILD_DIR/attention_c")"
-attn_z_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$BUILD_DIR/attention_z")"
+attn_z_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$BUILD_DIR/attention_z")"
 echo "[ATTN C]"
 printf '%s\n' "$attn_c_out"
 echo "[ATTN Zed]"
 printf '%s\n' "$attn_z_out"
-for fld in loss out_chk dx_chk dwq_chk dwk_chk dwv_chk dwo_chk; do
+if [ "$attn_c_out" != "$attn_z_out" ]; then
+    echo "FAIL [attention]: bit-exact stdout mismatch" >&2
+    exit 1
+fi
+for fld in loss_e9 out_chk_e9 dx_chk_e9 dwq_chk_e9 dwk_chk_e9 dwv_chk_e9 dwo_chk_e9; do
     check_close "attn_${fld}" "$(extract_kv "$attn_c_out" "$fld")" "$(extract_kv "$attn_z_out" "$fld")"
 done
 
-echo "=== ALL 3 BENCHMARKS PASSED (ZERO LEAKS, PARITY < $TOL) ==="
+echo "=== ALL 3 BENCHMARKS PASSED (ZERO LEAKS, BIT-EXACT PARITY) ==="

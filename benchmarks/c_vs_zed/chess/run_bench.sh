@@ -12,21 +12,22 @@ RUNS="${RUNS:-3}"
 mkdir -p "$OUT_DIR"
 
 if [ ! -f "$RT_SHIM_O" ]; then
-    gcc -O2 -Wall -Wextra -c "$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$RT_SHIM_O"
+    mkdir -p "$(dirname "$RT_SHIM_O")"
+    gcc -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wextra -c "$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c" -o "$RT_SHIM_O"
 fi
 
-echo "=== [1/4] Building C99 reference (gcc -O3 -Wall -Wextra -Werror) ==="
-gcc -O3 -Wall -Wextra -Werror "$DIR/chess.c" -o "$OUT_DIR/chess_c"
+echo "=== [1/4] Building C99 reference (gcc -O3 -ffp-contract=off -Wall -Wextra -Werror) ==="
+gcc -O3 -ffp-contract=off -Wall -Wextra -Werror "$DIR/chess.c" -o "$OUT_DIR/chess_c"
 
 echo "=== [2/4] Building Pure-Zed engine (stage2 emit-obj + rt_shim.o) ==="
 "$STAGE2" check "$DIR/chess.zed"
 "$STAGE2" emit-obj "$DIR/chess.zed" "$OUT_DIR/chess_zed.o"
-gcc -O2 -Wall -Wextra -Werror "$DIR/zed_entry.c" "$OUT_DIR/chess_zed.o" "$RT_SHIM_O" -o "$OUT_DIR/chess_zed"
+gcc -O2 -no-pie -ffp-contract=off -fno-strict-aliasing -Wall -Wextra -Werror "$DIR/zed_entry.c" "$OUT_DIR/chess_zed.o" "$RT_SHIM_O" -lpthread -ldl -lm -o "$OUT_DIR/chess_zed"
 
 echo "=== [3/4] Parity & Zero-Leak Verification ==="
 "$OUT_DIR/chess_c" | tee "$OUT_DIR/c_out.txt"
 echo "---"
-ZED_S1_VERIFY_LIVE_ZERO=1 "$OUT_DIR/chess_zed" | tee "$OUT_DIR/zed_out.txt"
+ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$OUT_DIR/chess_zed" | tee "$OUT_DIR/zed_out.txt"
 
 # Strip timing `ms=...` suffix and require exact bit-for-bit parity on all counts, moves, scores, and checksums.
 sed 's/ ms=[0-9]*//' "$OUT_DIR/c_out.txt" > "$OUT_DIR/c_norm.txt"
