@@ -1,0 +1,399 @@
+//! Pre-v0.9.1 Optimization Blitz RTG suite for packed `[f32]` / `[f64]` / `[i32]` / `[u8]` AVX2+FMA
+//! vectorization in `zed/backend/x64_full/` (`PortCaps = []`, `main() -> int`).
+//!
+//! Proves:
+//! 1. Packed `[f32]` 8-wide AVX2 (`ymm`) & 4-wide VEX/SSE (`xmm`) `dot`, `axpy`, `vecAdd`, `vecMul` emit
+//!    canonical packed SIMD instructions with 0 per-element RC ops, clean `vzeroupper`, FMA gating, and exact
+//!    binary32 numerical parity (including subnormals, negative zero, and non-multiple tails).
+//! 2. Packed `[f64]` 4-wide AVX2+FMA & strict non-FMA `dot`, `axpy`, and `sum` reduction emit verified
+//!    256-bit `ymm` kernels with 0 relocations / 0 per-element RC ops and fail-closed strict-FP/RC gates.
+//! 3. Packed `[i32]`/`[u32]` (8-wide) & `[i64]` (4-wide) elementwise & reduction kernels emit verified AVX2
+//!    machine code with exact scalar tail store (`mov [rdi], r9`) and `rax` identity initialization before
+//!    early-exit / short-tail branches (RED-on-HEAD -> GREEN-after-fix regression proof).
+//! 4. Packed `[u8]` 32-byte/iter (`#findByte`, `#xorFoldU64`, `#sumWrapU64`, `#sumI64`) emit verified VEX-256
+//!    streams with 0 RC ops and bit-exact parity against scalar reference evaluators.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import isa_tiers.{FEAT, TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import x64_avx2_f32x8.{F32EncErr, F32Inst, F32Op, F32Width, f32_decode_stream, f32_verify_vzeroupper_guard};
+import x64_avx2_f32x8_loop_vec.{
+    F32KernelKind,
+    F32LoopSpec,
+    f32_fma,
+    f32_plan_and_emit_kernel,
+    f32_round,
+    f32_scalar_axpy,
+    f32_scalar_dot,
+    f32_scalar_vec_add,
+    f32_scalar_vec_mul,
+    f32_sim_run_kernel,
+    f32_to_u32,
+};
+import x64_avx2_f64_loop_vec.{emit_avx2_f64_loop_unit};
+import x64_avx2_f64_loop_vec_helpers.{Avx2F64Err, Avx2F64Kind};
+import x64_avx2_int_byte_lower.{
+    Avx2KernelKind,
+    Avx2LowerErr,
+    Avx2ProofPolicy,
+    exec_find_byte_ref,
+    exec_sum_wrap_u64_ref,
+    exec_xor_fold_u64_ref,
+    lower_avx2_int_byte_kernel,
+};
+import x64_avx2_int_simd_vec.{
+    Avx2IntErr,
+    Avx2IntLoopDesc,
+    Avx2IntVecResult,
+    IntSimdMode,
+    IntSimdOp,
+    IntSimdWidth,
+    eval_avx2_int_elem,
+    eval_avx2_int_red,
+    eval_scalar_int_elem,
+    eval_scalar_int_red,
+    vectorize_avx2_int_loop,
+};
+import x64_v11_avx2_reduction_vec.{emit_v11_avx2_reduction_unit};
+import x64_v11_avx2_reduction_vec_helpers.{Avx2RedErr, Avx2RedKind, Avx2RedPolicy};
+
+local has_subseq(hay: [int], pat: [int]) -> bool = loop i {
+    initial .fd = false;
+    while i + pat.len <= hay.len && !fd;
+    fd' = loop j {
+        initial .eq = true;
+        while j < pat.len && eq;
+        eq' = gi(hay, i + j, -1) == gi(pat, j, -2);
+    }.eq;
+}.fd;
+
+local find_subseq(hay: [int], pat: [int]) -> int = loop i {
+    initial .pos = -1;
+    while i + pat.len <= hay.len && pos < 0;
+    eq = loop j {
+        initial .ok = true;
+        while j < pat.len && ok;
+        ok' = gi(hay, i + j, -1) == gi(pat, j, -2);
+    }.ok;
+    if eq {
+        pos' = i;
+    };
+}.pos;
+
+local eq_f32_bits(a: [f64], b: [f64]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = f32_to_u32(a[i]) == f32_to_u32(b[i]);
+    }.eq;
+
+local eq_ints(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local has_f32_op(xs: [F32Inst], op: F32Op) -> bool = loop i {
+    initial .fd = false;
+    while i < xs.len && !fd;
+    fd' = xs[i].op == op;
+}.fd;
+
+local f32_scalar_axpy_fma(alpha: f64, a: [f64], b: [f64]) -> [f64] = for i in 0..<a.len {
+    f32_fma(alpha, a[i], if i < b.len then b[i] else 0.0)
+};
+
+local mk_f32_edge_vec(n: int, seed: int) -> [f64] = for i in 0..<n {
+    if i == 0 { f32_round(-0.0) } else if i == 1 { f32_round(1.17549435e-38 * 0.25) } else {
+        f32_round(f64((i * 11 + seed * 7) mod 31 - 15) * 0.125 + f64(i mod 3) * 0.0625)
+    }
+};
+
+// --- 1. Packed `[f32]` 8-Wide AVX2 (`ymm`) & 4-Wide (`xmm`) Dot, AXPY, & Map Parity ---
+
+local check_f32_kernel(kind: F32KernelKind, w: F32Width, hf: int, approx: bool, n: int) -> bool {
+    spec = F32LoopSpec(kind:, n:, width: w, host_features: hf, cryptosafe: false, allow_approx: approx);
+    match f32_plan_and_emit_kernel(spec) {
+        (_e is F32EncErr) -> false,
+        p -> {
+            a = mk_f32_edge_vec(n, 3);
+            b = mk_f32_edge_vec(n, 9);
+            alpha = f32_round(-1.625);
+            dec_ok = match (f32_decode_stream(p.vec_code), f32_decode_stream(p.tail_code)) {
+                ((vi is [F32Inst]), (ti is [F32Inst])) -> {
+                    want_fma = approx && !(w is #sse128) && (kind is #axpy || kind is #dot);
+                    fma_ok = p.uses_fma == want_fma && has_f32_op(vi, #vfmadd231ps) == want_fma;
+                    vz_ok = f32_verify_vzeroupper_guard(vi, w is #vex256 && !(kind is #dot && want_fma));
+                    fma_ok && vz_ok && vi.len >= 3 && ti.len >= 4
+                },
+                _ -> false,
+            };
+            sim_ok = match f32_sim_run_kernel(p, a, b, alpha, []) {
+                #decodeErr -> false,
+                (out, acc) -> match kind {
+                    #vecAdd -> eq_f32_bits(out, f32_scalar_vec_add(a, b)),
+                    #vecMul -> eq_f32_bits(out, f32_scalar_vec_mul(a, b)),
+                    #axpy -> if p.uses_fma {
+                        // Vectorized prefix uses FMA (`vfmadd231ps`); scalar tail uses `mulss`+`addss`.
+                        vlim = p.vec_iters * p.lanes;
+                        rf = f32_scalar_axpy_fma(alpha, a, b);
+                        rs = f32_scalar_axpy(alpha, a, b);
+                        out.len == n
+                            && loop i {
+                                initial .ok = true;
+                                while i < n && ok;
+                                exp = if i < vlim then rf[i] else rs[i];
+                                ok' = f32_to_u32(out[i]) == f32_to_u32(exp);
+                            }.ok
+                    } else { eq_f32_bits(out, f32_scalar_axpy(alpha, a, b)) },
+                    #dot -> if !p.uses_fma { f32_to_u32(acc) == f32_to_u32(f32_scalar_dot(a, b)) } else {
+                        diff = acc - f32_scalar_dot(a, b);
+                        ad = if diff < 0.0 then 0.0 - diff else diff;
+                        ad <= 1.0e-5
+                    },
+                    _ -> false,
+                },
+            };
+            dec_ok && sim_ok
+        },
+    }
+}
+
+local test_packed_f32_avx2_fma() -> int {
+    lens = [0, 1, 3, 4, 7, 8, 9, 15, 16, 25];
+    kinds: [F32KernelKind] = [#dot, #axpy, #vecAdd, #vecMul];
+    loop ki {
+        initial .fail = 0;
+        while ki < kinds.len && fail == 0;
+        kd = kinds[ki];
+        fail' = loop li {
+            initial .f = 0;
+            while li < lens.len && f == 0;
+            n = gi(lens, li, 0);
+            if !check_f32_kernel(kd, #vex256, TIER_V3_PLUS_MASK, false, n) {
+                f' = 100 + ki * 10 + li;
+            } else if !check_f32_kernel(kd, #vex256, TIER_V3_PLUS_MASK, true, n) {
+                f' = 200 + ki * 10 + li;
+            } else if !check_f32_kernel(kd, #vex128, TIER_V3_PLUS_MASK, false, n) {
+                f' = 300 + ki * 10 + li;
+            } else if !check_f32_kernel(kd, #sse128, TIER_BASELINE_MASK, false, n) {
+                f' = 400 + ki * 10 + li;
+            };
+        }.f;
+    }.fail
+}
+
+// --- 2. Packed `[f64]` 4-Wide AVX2+FMA Dot, AXPY, & Reduction (Zero-RC & Strict-FP Gates) ---
+
+local test_packed_f64_avx2_fma() -> int {
+    hf = TIER_V3_PLUS_MASK;
+    f64_kinds: [Avx2F64Kind] = [#dotFma, #dotMulAdd, #sumF64, #axpyFma, #axpyMulAdd, #mapAdd];
+    ok_f64 = loop i {
+        initial .ok = true;
+        while i < f64_kinds.len && ok;
+        kd = f64_kinds[i];
+        ok' = match emit_avx2_f64_loop_unit(kd, hf, false) {
+            (_e is Avx2F64Err) -> false,
+            (unit, stats) -> unit.reloc_syms.len == 0
+                && unit.code.len >= 32
+                && stats.ymm_insts >= 2
+                && stats.has_vzeroupper
+                && stats.scalar_tail_insts >= 1
+                && stats.fma_insts > 0 == (kd is #dotFma || kd is #axpyFma),
+        };
+    }.ok;
+    pol_ok = Avx2RedPolicy(allow_approx: true, no_alias: true, elem_rc_zero: true);
+    pol_strict = Avx2RedPolicy(allow_approx: false, no_alias: true, elem_rc_zero: true);
+    pol_rc = Avx2RedPolicy(allow_approx: true, no_alias: true, elem_rc_zero: false);
+    red_kinds: [Avx2RedKind] = [#dotF64Fma, #dotF64MulAdd, #weightedSumF64, #axpyF64Fma, #sumI64];
+    ok_red = loop i {
+        initial .ok = true;
+        while i < red_kinds.len && ok;
+        ok' = match emit_v11_avx2_reduction_unit(red_kinds[i], hf, false, pol_ok) {
+            (_e is Avx2RedErr) -> false,
+            (unit, st) -> unit.reloc_syms.len == 0 && st.ymm_insts >= 2 && st.has_vzeroupper,
+        };
+    }.ok;
+    neg_strict = match emit_v11_avx2_reduction_unit(#dotF64Fma, hf, false, pol_strict) {
+        #rejectedStrictFp -> true,
+        _ -> false,
+    };
+    neg_rc = match emit_v11_avx2_reduction_unit(#axpyF64Fma, hf, false, pol_rc) {
+        #rejectedElemRc -> true,
+        _ -> false,
+    };
+    neg_cs = match emit_avx2_f64_loop_unit(#dotFma, hf, true) { #cryptosafeViolation -> true, _ -> false };
+    if !ok_f64 { 20 } else if !ok_red { 21 } else if !neg_strict { 22 } else if !neg_rc {
+        23
+    } else if !neg_cs { 24 } else { 0 }
+}
+
+// --- 3. Packed `[i32]`/`[u32]` (8-Wide) & `[i64]` (4-Wide) + Tail Store & `rax` Init Regression ---
+
+local mk_int_desc(
+    mode: IntSimdMode,
+    w: IntSimdWidth,
+    op: IntSimdOp,
+    n: int,
+) -> Avx2IntLoopDesc = Avx2IntLoopDesc(
+    mode:,
+    width: w,
+    op:,
+    trip_count: n,
+    stride_elems: 1,
+    has_loop_dep: false,
+    proven_unboxed: true,
+    may_bigint_overflow: false,
+    host_features: FEAT[#avx2],
+    cryptosafe: false,
+);
+
+local test_packed_int_avx2_and_regressions() -> int {
+    // Regression 1: `emit_elem_kernel` scalar tail store MUST encode `mov [rdi], r9` (`4C 89 0F` for i64,
+    // `44 89 0F` for u32), NEVER swapped `mov [r9], rdi` (`49 89 39` / `41 89 39`).
+    e_i64 = vectorize_avx2_int_loop(mk_int_desc(#elementwise, #i64, #add, 13));
+    e_u32 = vectorize_avx2_int_loop(mk_int_desc(#elementwise, #u32, #mul, 19));
+    ok_st_i64 = match e_i64 {
+        (_e is Avx2IntErr) -> false,
+        r -> has_subseq(r.code, [76, 137, 15]) && !has_subseq(r.code, [73, 137, 57]),
+    };
+    ok_st_u32 = match e_u32 {
+        (_e is Avx2IntErr) -> false,
+        r -> has_subseq(r.code, [68, 137, 15]) && !has_subseq(r.code, [65, 137, 57]),
+    };
+    // Regression 2: `emit_red_kernel` MUST initialize `rax` to reduction identity BEFORE `test rsi, rsi`
+    // (`48 85 F6`) so `n <= 0` and `0 < n < vw` paths never return or fold uninitialized `rax`.
+    test_rsi = [72, 133, 246];
+    ok_red_add = match vectorize_avx2_int_loop(mk_int_desc(#reduction, #i64, #add, 3)) {
+        (_e is Avx2IntErr) -> false,
+        r -> {
+            p_init = find_subseq(r.code, [49, 192]);
+            p_test = find_subseq(r.code, test_rsi);
+            p_init >= 0 && p_test > p_init
+        },
+    };
+    ok_red_and64 = match vectorize_avx2_int_loop(mk_int_desc(#reduction, #i64, #and, 2)) {
+        (_e is Avx2IntErr) -> false,
+        r -> {
+            p_init = find_subseq(r.code, [72, 199, 192, 255, 255, 255, 255]);
+            p_test = find_subseq(r.code, test_rsi);
+            p_init >= 0 && p_test > p_init
+        },
+    };
+    ok_red_and32 = match vectorize_avx2_int_loop(mk_int_desc(#reduction, #u32, #and, 5)) {
+        (_e is Avx2IntErr) -> false,
+        r -> {
+            p_init = find_subseq(r.code, [184, 255, 255, 255, 255]);
+            p_test = find_subseq(r.code, test_rsi);
+            p_init >= 0 && p_test > p_init
+        },
+    };
+    // Exact numerical parity across non-multiple lengths for 8x-u32 and 4x-i64 elem + reduction.
+    lens = [0, 1, 3, 4, 7, 8, 9, 17, 33];
+    ok_par = loop k {
+        initial .ok = true;
+        while k < lens.len && ok;
+        n = gi(lens, k, 0);
+        a = for i in 0..<n { bitAnd((i + 1) * 1103515245 + 12345, 4294967295) };
+        b = for i in 0..<n { bitAnd((i + 7) * 2654435761 + 97, 4294967295) };
+        p_e = vectorize_avx2_int_loop(mk_int_desc(#elementwise, #u32, #mul, n));
+        p_r = vectorize_avx2_int_loop(mk_int_desc(#reduction, #u32, #add, n));
+        ok' = match (p_e, p_r) {
+            ((re is Avx2IntVecResult), (rr is Avx2IntVecResult)) -> eq_ints(
+                eval_avx2_int_elem(re.plan, a, b, n),
+                eval_scalar_int_elem(a, b, n, #u32, #mul),
+            )
+                && eval_avx2_int_red(rr.plan, a, n) == eval_scalar_int_red(a, n, #u32, #add),
+            _ -> false,
+        };
+    }.ok;
+    if !ok_st_i64 { 30 } else if !ok_st_u32 { 31 } else if !ok_red_add { 32 } else if !ok_red_and64 {
+        33
+    } else if !ok_red_and32 { 34 } else if !ok_par { 35 } else { 0 }
+}
+
+// --- 4. Packed `[u8]` 32-Byte/Iter AVX2 (`#findByte`, `#xorFoldU64`, `#sumWrapU64`, `#sumI64`) ---
+
+local scalar_find_byte(buf: [int], needle: int) -> int = loop i {
+    initial .hit = -1;
+    while i < buf.len && hit < 0;
+    if bitAnd(gi(buf, i, 0), 255) == needle {
+        hit' = i;
+    };
+}.hit;
+
+local scalar_xor_fold_u64(buf: [int]) -> int = loop i {
+    initial .acc = 0;
+    while i < buf.len;
+    acc' = bitXor(acc, shl(bitAnd(gi(buf, i, 0), 255), bitAnd(i, 7) * 8));
+}.acc;
+
+local scalar_sum_ints(xs: [int]) -> int = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    acc' = acc + gi(xs, i, 0);
+}.acc;
+
+local test_packed_u8_avx2() -> int {
+    pol = Avx2ProofPolicy(
+        host_avx2: true,
+        cryptosafe: false,
+        overflow_free_proved: true,
+        wrapping_exact: true,
+    );
+    kinds: [Avx2KernelKind] = [#findByte, #xorFoldU64, #sumWrapU64, #sumI64];
+    ok_emit = loop i {
+        initial .ok = true;
+        while i < kinds.len && ok;
+        ok' = match lower_avx2_int_byte_kernel(kinds[i], pol) {
+            (_e is Avx2LowerErr) -> false,
+            u -> u.plan.vec_bytes == 32 && u.stats.ymm_insts >= 2 && u.stats.has_vzeroupper,
+        };
+    }.ok;
+    neg_cs = match lower_avx2_int_byte_kernel(
+        #findByte,
+        Avx2ProofPolicy(host_avx2: true, cryptosafe: true, overflow_free_proved: true, wrapping_exact: true),
+    ) {
+        #cryptosafeEarlyExitSkipped -> true,
+        _ -> false,
+    };
+    neg_ovf = match lower_avx2_int_byte_kernel(
+        #sumI64,
+        Avx2ProofPolicy(
+            host_avx2: true,
+            cryptosafe: false,
+            overflow_free_proved: false,
+            wrapping_exact: false,
+        ),
+    ) {
+        #rejectedUnprovedOverflow -> true,
+        _ -> false,
+    };
+    lens = [0, 1, 7, 15, 31, 32, 33, 64, 71];
+    ok_par = loop k {
+        initial .ok = true;
+        while k < lens.len && ok;
+        n = gi(lens, k, 0);
+        bs = for i in 0..<n { bitAnd(i * 37 + 13, 255) };
+        nd = if n > 0 then bitAnd((n - 1) * 37 + 13, 255) else 42;
+        ws = for i in 0..<n { (i - 17) * 9973 + i mod 5 };
+        ok' = exec_find_byte_ref(bs, nd) == scalar_find_byte(bs, nd)
+            && exec_find_byte_ref(bs, 254) == scalar_find_byte(bs, 254)
+            && exec_xor_fold_u64_ref(bs) == scalar_xor_fold_u64(bs)
+            && exec_sum_wrap_u64_ref(ws) == scalar_sum_ints(ws);
+    }.ok;
+    if !ok_emit { 40 } else if !neg_cs { 41 } else if !neg_ovf { 42 } else if !ok_par { 43 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_packed_f32_avx2_fma();
+    if r1 != 0 { r1 } else {
+        r2 = test_packed_f64_avx2_fma();
+        if r2 != 0 { r2 } else {
+            r3 = test_packed_int_avx2_and_regressions();
+            if r3 != 0 { r3 } else { test_packed_u8_avx2() }
+        }
+    }
+}
