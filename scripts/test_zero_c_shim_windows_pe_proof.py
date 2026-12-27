@@ -15,11 +15,14 @@ Honest scope note (P73):
 Gates verified by this script:
 1. Style (`<=500L`, `<=110C`, `<=80L`/fn, `PortCaps = []`), non-circularity, `fmt --check`, `check`.
 2. `rt_exp_win_kernel32.o` (Linux host ELF) exports all 40 unified-header `s1_*`/`zed_s1_alloc`
-   symbols and references all 12 `KERNEL32.dll` APIs with 0 `rt_shim`/`MSVCRT`/`libc` symbols.
+   symbols and every external undefined symbol (`nm -u` minus object-defined symbols) is strictly
+   in the exact allowlist of 12 `KERNEL32.dll` APIs + 10 low-level `__rt_*` helpers + 13
+   non-allocating compiler int/const helpers, failing on any other symbol (P74).
 3. Materializes both 4096B empty-stub PE32+ executables (`x86_64` and `ARM64`) from pure Zed.
 4. Independently audits DOS/PE/COFF/PE32+ headers, `ExitProcess(0)` stub entrypoint, CheckSum,
    `.pdata`, `.reloc`, and `KERNEL32.dll`-only imports (plus `llvm-readobj` when installed).
-5. Verifies fail-closed PE32+ negative controls (injected `msvcrt.dll`, bad checksum, bad entry).
+5. Verifies fail-closed PE32+ & P74 symbol-allowlist negative controls (injected `msvcrt.dll`,
+   bad checksum, bad entry, and unallowlisted `rt_shim.c` undefined symbols rejected by name).
 6. Runs `rt_exp_win_rtg_tests.zed` on Linux against Linux-ABI `KERNEL32.dll` mocks (`0` leaks).
 7. Q396 in-place replacement gate: links `rt_exp_win_kernel32.o` directly in place of the C
    runtime's allocator/RC symbols (ZERO `rt_shim.c`), runs `s1_win_utf8_to_utf16le_buf` on
@@ -95,6 +98,48 @@ REQUIRED_KERNEL32_IMPORTS: tuple[str, ...] = (
     "GetConsoleScreenBufferInfo",
     "GetEnvironmentVariableW",
     "ExitProcess",
+)
+
+# Exact low-level MMIO/state/atomic helpers supplied by the host/lowering harness (P74).
+ALLOWED_RT_LOWLEVEL_HELPERS: frozenset[str] = frozenset(
+    {
+        "__rt_atomic_add_u64",
+        "__rt_load_u8",
+        "__rt_load_u16",
+        "__rt_load_u32",
+        "__rt_load_u64",
+        "__rt_state_base",
+        "__rt_store_u8",
+        "__rt_store_u16",
+        "__rt_store_u32",
+        "__rt_store_u64",
+    }
+)
+
+# Exact non-allocating compiler-emitted int/const/empty-array helpers required by stage2-compiled
+# rt_exp_win_kernel32.o (supplied directly by Q396_INPLACE_HARNESS_C, P74).
+ALLOWED_COMPILER_INT_CONST_HELPERS: frozenset[str] = frozenset(
+    {
+        "g_s1_bigint_active",
+        "s1_arr_empty",
+        "s1_const_cache_get",
+        "s1_const_cache_put",
+        "s1_int_add_slow",
+        "s1_int_bitand",
+        "s1_int_bitor",
+        "s1_int_cmp_slow",
+        "s1_int_drop",
+        "s1_int_dup",
+        "s1_int_shl",
+        "s1_int_shr",
+        "s1_int_sub_slow",
+    }
+)
+
+ALLOWED_K32_EXTERNAL_UNDEFS: frozenset[str] = (
+    frozenset(REQUIRED_KERNEL32_IMPORTS)
+    | ALLOWED_RT_LOWLEVEL_HELPERS
+    | ALLOWED_COMPILER_INT_CONST_HELPERS
 )
 
 FORBIDDEN_SYMBOL_SUBSTRS: tuple[str, ...] = (
@@ -482,33 +527,58 @@ def audit_style_and_check(repo_root: Path, compiler: Path) -> None:
     print(f"[1/7] Style, non-circularity, fmt --check & check PASS ({len(zed_files)} files)")
 
 
+def validate_k32_object_symbols(
+    defs: set[str], undefs: set[str], obj_label: str
+) -> tuple[list[str], list[str]]:
+    """Validates exports and enforces the exact P74 undefined-symbol allowlist."""
+    missing_exp = [s for s in REQUIRED_K32_EXPORTS if s not in defs]
+    if missing_exp:
+        raise RuntimeError(f"missing @export_c exports in {obj_label}: {missing_exp}")
+
+    # Symbols defined in the same object (e.g., self-referenced @export_c wrappers) are resolved
+    # internally; audit every truly external undefined symbol strictly against the exact allowlist.
+    external_undefs = undefs - defs
+    missing_k32 = [s for s in REQUIRED_KERNEL32_IMPORTS if s not in external_undefs]
+    if missing_k32:
+        raise RuntimeError(f"missing KERNEL32.dll imports in {obj_label}: {missing_k32}")
+
+    unexpected_undefs = sorted(external_undefs - ALLOWED_K32_EXTERNAL_UNDEFS)
+    if unexpected_undefs:
+        raise RuntimeError(
+            f"unexpected undefined external symbol(s) in {obj_label} "
+            f"(not in the 12 KERNEL32.dll imports or explicit helper allowlists): {unexpected_undefs}"
+        )
+
+    for sym in sorted(defs | undefs):
+        low = sym.lower()
+        for bad in FORBIDDEN_SYMBOL_SUBSTRS:
+            if bad in low:
+                raise RuntimeError(f"forbidden symbol `{sym}` matched `{bad}` in {obj_label}")
+        if sym in FORBIDDEN_EXACT_SYMS:
+            raise RuntimeError(f"forbidden CRT/libc symbol `{sym}` in {obj_label}")
+
+    used_lowlevel = sorted(external_undefs & ALLOWED_RT_LOWLEVEL_HELPERS)
+    used_compiler = sorted(external_undefs & ALLOWED_COMPILER_INT_CONST_HELPERS)
+    return used_lowlevel, used_compiler
+
+
 def audit_k32_object_symbols(repo_root: Path, compiler: Path, obj_path: Path) -> None:
     k32_zed = repo_root / "zed/prelude/rt_exports_win/rt_exp_win_kernel32.zed"
     run_cmd([str(compiler), "emit-obj", str(k32_zed), str(obj_path)], cwd=repo_root)
 
     defs_out = run_cmd(["nm", "--defined-only", "-g", str(obj_path)], cwd=repo_root).stdout
     defs = {line.split()[-1] for line in defs_out.splitlines() if line.strip()}
-    missing_exp = [s for s in REQUIRED_K32_EXPORTS if s not in defs]
-    if missing_exp:
-        raise RuntimeError(f"missing @export_c exports in {obj_path}: {missing_exp}")
-
     undefs_out = run_cmd(["nm", "-u", str(obj_path)], cwd=repo_root).stdout
     undefs = {line.split()[-1] for line in undefs_out.splitlines() if line.strip()}
-    missing_k32 = [s for s in REQUIRED_KERNEL32_IMPORTS if s not in undefs]
-    if missing_k32:
-        raise RuntimeError(f"missing KERNEL32.dll imports in {obj_path}: {missing_k32}")
 
-    for sym in sorted(defs | undefs):
-        low = sym.lower()
-        for bad in FORBIDDEN_SYMBOL_SUBSTRS:
-            if bad in low:
-                raise RuntimeError(f"forbidden symbol `{sym}` matched `{bad}` in {obj_path}")
-        if sym in FORBIDDEN_EXACT_SYMS:
-            raise RuntimeError(f"forbidden CRT/libc symbol `{sym}` in {obj_path}")
+    used_lowlevel, used_compiler = validate_k32_object_symbols(defs, undefs, str(obj_path))
 
     print(
         f"[2/7] Linux-ELF object symbol audit PASS: {len(REQUIRED_K32_EXPORTS)} unified s1_*/zed_s1_alloc "
-        f"exports, {len(REQUIRED_KERNEL32_IMPORTS)} KERNEL32.dll imports (Linux SysV ELF; not Win64 PE)"
+        f"exports, {len(REQUIRED_KERNEL32_IMPORTS)} KERNEL32.dll imports, "
+        f"{len(used_lowlevel)} low-level __rt_* helpers, "
+        f"{len(used_compiler)} compiler int/const helpers, 0 unexpected undefs "
+        f"(Linux SysV ELF; not Win64 PE)"
     )
 
 
@@ -727,7 +797,22 @@ def run_negative_controls(x64_bytes: bytes) -> None:
         raise AssertionError("Bad-entrypoint PE unexpectedly passed!")
     except RuntimeError:
         pass
-    print("[5/7] Independent PE32+ negative controls PASS (CRT injection, bad checksum, bad entrypoint rejected)")
+    # P74 negative controls: unallowlisted rt_shim.c symbols without "rt_shim"/"libc" in their name
+    # MUST be rejected by validate_k32_object_symbols and explicitly named in the error.
+    base_defs = set(REQUIRED_K32_EXPORTS)
+    base_undefs = set(ALLOWED_K32_EXTERNAL_UNDEFS)
+    for stray in ("s1_print_int", "s1_vec_push", "s1_str_concat"):
+        try:
+            validate_k32_object_symbols(base_defs, base_undefs | {stray}, "neg-p74")
+            raise AssertionError(f"Unallowlisted rt_shim symbol `{stray}` unexpectedly passed!")
+        except RuntimeError as exc:
+            if stray not in str(exc):
+                raise AssertionError(f"P74 error did not name offending symbol `{stray}`: {exc}") from exc
+
+    print(
+        "[5/7] Independent PE32+ & P74 symbol-allowlist negative controls PASS "
+        "(CRT injection, bad checksum, bad entrypoint, and unallowlisted rt_shim symbols rejected)"
+    )
 
 
 def run_native_rtg_suite(
@@ -804,6 +889,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
     work_root = Path(tempfile.mkdtemp(prefix="z13_win_"))
+    succeeded = False
     try:
         audit_style_and_check(repo_root, compiler)
         k32_o = work_root / "k32.o"
@@ -840,8 +926,12 @@ def main() -> int:
 
         run_native_rtg_suite(repo_root, compiler, args.cc, work_root / "rtg", pe_work / "rt_shim.o", mock_o)
         run_q396_inplace_replacement_gate(repo_root, args.cc, k32_o, mock_o, work_root)
+        succeeded = True
     finally:
-        shutil.rmtree(work_root, ignore_errors=True)
+        if succeeded:
+            shutil.rmtree(work_root, ignore_errors=True)
+        else:
+            print(f"Preserving failed-run temp directory for diagnosis: {work_root}", file=sys.stderr)
 
     print(
         "WINDOWS_PE32PLUS_EMPTY_STUB_AND_LINUX_MOCK_K32_CHECK: ALL 7/7 GATES PASS "
