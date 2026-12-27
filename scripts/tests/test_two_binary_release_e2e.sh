@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Real end-to-end two-binary release tarball + packaging/install.sh + live zedc/zedc-cross dlopen test.
+# Real end-to-end four-binary standalone release tarball + packaging/install.sh + live zedc/zedc-cross dlopen test.
 #
 # In an isolated clean temp directory (/tmp/46e_e2e.*, cleaned via trap EXIT):
-#   1. Compiles REAL zed/selfhost/zedc_full/host_main.zed -> bin/zedc and REAL
-#      zed/selfhost/zedc_full/cross_main.zed -> bin/zedc-cross via /tmp/stage2_latest
-#      (fmt --check, check, emit-obj), plus bin/zedi & bin/zedsh multicall symlinks.
+#   1. Compiles FOUR REAL standalone binaries via /tmp/stage2_latest (fmt --check, check, emit-obj):
+#      host_main.zed -> bin/zedc, cross_main.zed -> bin/zedc-cross,
+#      zedi_main.zed -> bin/zedi, and zedsh_main.zed -> bin/zedsh (zero symlinks!).
 #   2. Builds ALL 12 real ELF .so backend/OS dynlibs into lib/zed/backends/ via
 #      scripts/build_backend_dynlibs.sh.
 #   3. Bundles lib/zed/rt_shim.o + share/zed/rt_shim.c + LICENSE and packs
@@ -13,10 +13,11 @@
 #      and executes REAL packaging/install.sh with ZED_INSTALL_DIR="$TMP_HOME/.local/bin/"
 #      (explicit trailing slash!).
 #   5. Verifies:
-#      - $TMP_HOME/.local/bin/{zedc,zedc-cross,zedi,zedsh} all exist and pass --version,
+#      - $TMP_HOME/.local/bin/{zedc,zedc-cross,zedi,zedsh} are 4 real executable files (not symlinks!)
+#        passing --version and printing distinct per-binary --help option sets,
 #      - $TMP_HOME/.local/lib/zed/backends/ contains all 12 libzed_{be,os}_*.so,
 #      - $TMP_HOME/.local/bin/lib DOES NOT EXIST,
-#      - host-only zedc rejects --target aarch64-linux with E_HOST_ONLY_COMPILER pointing to zedc-cross,
+#      - host-only zedc does not recognize --target / --list-backends / --backend-dir (standard usage exit 2),
 #      - zedc-cross --list-backends (text + --json, direct + bare PATH, ns=0 + st=0) with ZERO
 #        LD_LIBRARY_PATH and ZERO ZED_BACKEND_DIR dynamically loads all 12 .so plugins from
 #        $TMP_HOME/.local/lib/zed/backends/ and reports [loaded] with exit code 0!
@@ -28,6 +29,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 ZED_COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
 HOST_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/host_main.zed"
 CROSS_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/cross_main.zed"
+ZEDI_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/zedi_main.zed"
+ZEDSH_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/zedsh_main.zed"
 CROSS_LIVE_LOADER="${REPO_ROOT}/zed/selfhost/zedc_full/cross_live_loader.zed"
 RT_SHIM_C="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE_C="${REPO_ROOT}/zed/selfhost/zedc_full/mcp_tty_bridge.c"
@@ -62,6 +65,8 @@ TMP_ROOT=""
 HTTP_PID=""
 HOST_EMIT_PID=""
 CROSS_EMIT_PID=""
+ZEDI_EMIT_PID=""
+ZEDSH_EMIT_PID=""
 
 die() {
   echo "test_two_binary_release_e2e.sh: FAIL: $*" >&2
@@ -78,7 +83,7 @@ stop_http_server() {
 
 cleanup() {
   stop_http_server
-  for pid in "${HOST_EMIT_PID:-}" "${CROSS_EMIT_PID:-}"; do
+  for pid in "${HOST_EMIT_PID:-}" "${CROSS_EMIT_PID:-}" "${ZEDI_EMIT_PID:-}" "${ZEDSH_EMIT_PID:-}"; do
     if [ -n "$pid" ]; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -102,7 +107,7 @@ esac
 
 # Verify required inputs and host tools.
 [ -x "$ZED_COMPILER" ] || die "missing executable Zed compiler: $ZED_COMPILER"
-for req_f in "$HOST_MAIN" "$CROSS_MAIN" "$CROSS_LIVE_LOADER" "$RT_SHIM_C" "$MCP_TTY_BRIDGE_C" "$LICENSE_FILE" "$BACKEND_BUILDER" "$INSTALL_SH"; do
+for req_f in "$HOST_MAIN" "$CROSS_MAIN" "$ZEDI_MAIN" "$ZEDSH_MAIN" "$CROSS_LIVE_LOADER" "$RT_SHIM_C" "$MCP_TTY_BRIDGE_C" "$LICENSE_FILE" "$BACKEND_BUILDER" "$INSTALL_SH"; do
   [ -f "$req_f" ] || die "missing required repo file: $req_f"
 done
 for tool in python3 curl tar xz sha256sum; do
@@ -136,11 +141,15 @@ bash -n "$BACKEND_BUILDER"
 sh -n "$INSTALL_SH"
 "$ZED_COMPILER" fmt --check "$HOST_MAIN" >/dev/null
 "$ZED_COMPILER" fmt --check "$CROSS_MAIN" >/dev/null
+"$ZED_COMPILER" fmt --check "$ZEDI_MAIN" >/dev/null
+"$ZED_COMPILER" fmt --check "$ZEDSH_MAIN" >/dev/null
 "$ZED_COMPILER" fmt --check "$CROSS_LIVE_LOADER" >/dev/null
+"$ZED_COMPILER" check "$ZEDI_MAIN" >/dev/null
+"$ZED_COMPILER" check "$ZEDSH_MAIN" >/dev/null
 "$ZED_COMPILER" check "$CROSS_LIVE_LOADER" >/dev/null
-echo "    OK: scripts syntax-clean; host_main.zed, cross_main.zed, and cross_live_loader.zed fmt-clean"
+echo "    OK: scripts syntax-clean; host_main, cross_main, zedi_main, zedsh_main, and cross_live_loader fmt-clean"
 
-echo "==> [2/8] Compiling REAL host_main.zed -> bin/zedc and cross_main.zed -> bin/zedc-cross"
+echo "==> [2/8] Compiling 4 REAL standalone binaries (zedc, zedc-cross, zedi, zedsh)"
 ENTRY_C="${BUILD_DIR}/s1_cli_entry.c"
 cat > "$ENTRY_C" <<'EOF'
 #include <stdint.h>
@@ -156,21 +165,31 @@ RT_OBJ="${BUILD_DIR}/rt_shim.o"
 TTY_OBJ="${BUILD_DIR}/mcp_tty_bridge.o"
 HOST_OBJ="${BUILD_DIR}/host_main.o"
 CROSS_OBJ="${BUILD_DIR}/cross_main.o"
+ZEDI_OBJ="${BUILD_DIR}/zedi_main.o"
+ZEDSH_OBJ="${BUILD_DIR}/zedsh_main.o"
 
 # Compile C runtime shims with strict warnings and zero -lm.
 "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$RT_OBJ"
 "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE_C" -o "$TTY_OBJ"
 
-# Emit real host_main.o and cross_main.o in parallel via /tmp/stage2_latest emit-obj.
+# Emit real host_main.o, cross_main.o, zedi_main.o, and zedsh_main.o in parallel via /tmp/stage2_latest emit-obj.
 ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$HOST_MAIN" "$HOST_OBJ" >"${BUILD_DIR}/host_emit.log" 2>&1 &
 HOST_EMIT_PID=$!
 ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$CROSS_MAIN" "$CROSS_OBJ" >"${BUILD_DIR}/cross_emit.log" 2>&1 &
 CROSS_EMIT_PID=$!
+ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$ZEDI_MAIN" "$ZEDI_OBJ" >"${BUILD_DIR}/zedi_emit.log" 2>&1 &
+ZEDI_EMIT_PID=$!
+ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$ZEDSH_MAIN" "$ZEDSH_OBJ" >"${BUILD_DIR}/zedsh_emit.log" 2>&1 &
+ZEDSH_EMIT_PID=$!
 
 HOST_EMIT_RC=0
 CROSS_EMIT_RC=0
+ZEDI_EMIT_RC=0
+ZEDSH_EMIT_RC=0
 wait "$HOST_EMIT_PID" || HOST_EMIT_RC=$?
 wait "$CROSS_EMIT_PID" || CROSS_EMIT_RC=$?
+wait "$ZEDI_EMIT_PID" || ZEDI_EMIT_RC=$?
+wait "$ZEDSH_EMIT_PID" || ZEDSH_EMIT_RC=$?
 if [ "$HOST_EMIT_RC" -ne 0 ]; then
   cat "${BUILD_DIR}/host_emit.log" >&2 || true
   die "emit-obj failed for host_main.zed (exit ${HOST_EMIT_RC})"
@@ -179,19 +198,32 @@ if [ "$CROSS_EMIT_RC" -ne 0 ]; then
   cat "${BUILD_DIR}/cross_emit.log" >&2 || true
   die "emit-obj failed for cross_main.zed (exit ${CROSS_EMIT_RC})"
 fi
+if [ "$ZEDI_EMIT_RC" -ne 0 ]; then
+  cat "${BUILD_DIR}/zedi_emit.log" >&2 || true
+  die "emit-obj failed for zedi_main.zed (exit ${ZEDI_EMIT_RC})"
+fi
+if [ "$ZEDSH_EMIT_RC" -ne 0 ]; then
+  cat "${BUILD_DIR}/zedsh_emit.log" >&2 || true
+  die "emit-obj failed for zedsh_main.zed (exit ${ZEDSH_EMIT_RC})"
+fi
 [ -s "$HOST_OBJ" ] || die "host_main.o is empty"
 [ -s "$CROSS_OBJ" ] || die "cross_main.o is empty"
+[ -s "$ZEDI_OBJ" ] || die "zedi_main.o is empty"
+[ -s "$ZEDSH_OBJ" ] || die "zedsh_main.o is empty"
 
-# Link host-only static zedc (zero -lm, zero backend DT_NEEDED) and cross-dynlib zedc-cross.
+# Link all 4 standalone binaries (zero -lm; zero backend DT_NEEDED on host/zedi/zedsh; rpath on zedc-cross).
 "$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
   "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$HOST_OBJ" -o "${STAGE_ROOT}/bin/zedc" -lpthread -ldl
 "$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none \
   -Wl,-rpath,'$ORIGIN/../lib/zed/backends:$ORIGIN/../lib64/zed/backends' -s \
   "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$CROSS_OBJ" -o "${STAGE_ROOT}/bin/zedc-cross" -lpthread -ldl
+"$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
+  "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$ZEDI_OBJ" -o "${STAGE_ROOT}/bin/zedi" -lpthread
+"$CC_BIN" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
+  "$ENTRY_C" "$RT_OBJ" "$TTY_OBJ" "$ZEDSH_OBJ" -o "${STAGE_ROOT}/bin/zedsh" -lpthread
 
-chmod 0755 "${STAGE_ROOT}/bin/zedc" "${STAGE_ROOT}/bin/zedc-cross"
-ln -sf zedc "${STAGE_ROOT}/bin/zedi"
-ln -sf zedc "${STAGE_ROOT}/bin/zedsh"
+chmod 0755 "${STAGE_ROOT}/bin/zedc" "${STAGE_ROOT}/bin/zedc-cross" \
+  "${STAGE_ROOT}/bin/zedi" "${STAGE_ROOT}/bin/zedsh"
 
 # Confirm host-only static zedc has zero DT_NEEDED entries on libzed_{be,os}_*.
 if command -v readelf >/dev/null 2>&1; then
@@ -199,7 +231,7 @@ if command -v readelf >/dev/null 2>&1; then
     die "host-only static bin/zedc unexpectedly links libzed_{be,os}_* via DT_NEEDED"
   fi
 fi
-echo "    OK: built real bin/zedc ($(stat -c%s "${STAGE_ROOT}/bin/zedc")B), bin/zedc-cross ($(stat -c%s "${STAGE_ROOT}/bin/zedc-cross")B), plus bin/{zedi,zedsh}"
+echo "    OK: built 4 standalone binaries: zedc ($(stat -c%s "${STAGE_ROOT}/bin/zedc")B), zedc-cross ($(stat -c%s "${STAGE_ROOT}/bin/zedc-cross")B), zedi ($(stat -c%s "${STAGE_ROOT}/bin/zedi")B), zedsh ($(stat -c%s "${STAGE_ROOT}/bin/zedsh")B)"
 
 echo "==> [3/8] Building all 12 real ELF .so backend/OS dynlibs via scripts/build_backend_dynlibs.sh"
 bash "$BACKEND_BUILDER" --out-dir "$STAGE_ROOT" --format elf --cc "$CC_BIN" --quiet
@@ -345,7 +377,8 @@ run_clean_strict() {
 
 for tool in zedc zedc-cross zedi zedsh; do
   tpath="${INSTALLED_BIN}/${tool}"
-  [ -e "$tpath" ] || die "missing installed binary: ${tpath}"
+  [ -f "$tpath" ] || die "missing installed binary: ${tpath}"
+  [ ! -L "$tpath" ] || die "installed ${tool} must be a standalone binary, not a symlink"
   [ -x "$tpath" ] || die "installed binary is not executable: ${tpath}"
   v_out="$(run_clean "$tpath" --version | tr -d '\r\n')"
   [ -n "$v_out" ] || die "${tool} --version produced empty output"
@@ -360,9 +393,30 @@ printf '%s\n' "$ZEDC_VER" | grep -Fq "host-only static" \
 CROSS_VER="$(run_clean "${INSTALLED_BIN}/zedc-cross" --version)"
 printf '%s\n' "$CROSS_VER" | grep -Fq "cross-dynlib" \
   || die "zedc-cross --version missing 'cross-dynlib': ${CROSS_VER}"
-echo "    OK: all 4 binaries exist & pass --version; all 12 .so plugins installed in ~/.local/lib/zed/backends/; zero bin/lib"
 
-echo "==> [7/8] Asserting host-only zedc confinement (E_HOST_ONLY_COMPILER -> zedc-cross) & native/multicall checks"
+ZEDC_HELP="$(run_clean "${INSTALLED_BIN}/zedc" --help)"
+printf '%s\n' "$ZEDC_HELP" | grep -Fq -- "--target" \
+  && die "zedc --help must NOT advertise --target"
+printf '%s\n' "$ZEDC_HELP" | grep -Fq -- "--list-backends" \
+  && die "zedc --help must NOT advertise --list-backends"
+CROSS_HELP="$(run_clean "${INSTALLED_BIN}/zedc-cross" --help)"
+printf '%s\n' "$CROSS_HELP" | grep -Fq -- "--target" \
+  || die "zedc-cross --help missing --target"
+printf '%s\n' "$CROSS_HELP" | grep -Fq -- "--list-backends" \
+  || die "zedc-cross --help missing --list-backends"
+ZEDI_HELP="$(run_clean "${INSTALLED_BIN}/zedi" --help)"
+printf '%s\n' "$ZEDI_HELP" | grep -Fq -- "-e, --eval" \
+  || die "zedi --help missing -e, --eval"
+printf '%s\n' "$ZEDI_HELP" | grep -Fq -- "--target" \
+  && die "zedi --help must NOT advertise --target"
+ZEDSH_HELP="$(run_clean "${INSTALLED_BIN}/zedsh" --help)"
+printf '%s\n' "$ZEDSH_HELP" | grep -Fq -- "-c <CODE>" \
+  || die "zedsh --help missing -c <CODE>"
+printf '%s\n' "$ZEDSH_HELP" | grep -Fq -- "--target" \
+  && die "zedsh --help must NOT advertise --target"
+echo "    OK: all 4 standalone binaries exist (zero symlinks) with distinct --version/--help; all 12 .so plugins in ~/.local/lib/zed/backends/; zero bin/lib"
+
+echo "==> [7/8] Asserting distinct 4-binary CLI option isolation & native zedc/zedi/zedsh execution"
 cat > "${CLEAN_WORK}/hello.zed" <<'ZED'
 main(m: MainArgs) { m.stdout <- "hello-46e"; }
 ZED
@@ -370,39 +424,47 @@ cat > "${CLEAN_WORK}/ret42.zed" <<'ZED'
 main() -> int = 42;
 ZED
 
-# 7a. `zedc --target aarch64-linux` (bare flag) MUST fail with E_HOST_ONLY_COMPILER pointing to zedc-cross.
+# 7a. `zedc --target aarch64-linux` (bare flag) MUST fail as an ordinary unrecognized option (exit 2).
 set +e
 REJ_BARE_ERR="$(run_clean "${INSTALLED_BIN}/zedc" --target aarch64-linux 2>&1 >/dev/null)"
 REJ_BARE_RC=$?
 set -e
-[ "$REJ_BARE_RC" -ne 0 ] || die "zedc --target aarch64-linux unexpectedly succeeded"
-printf '%s\n' "$REJ_BARE_ERR" | grep -Fq "E_HOST_ONLY_COMPILER" \
-  || die "zedc --target aarch64-linux stderr missing E_HOST_ONLY_COMPILER: ${REJ_BARE_ERR}"
-printf '%s\n' "$REJ_BARE_ERR" | grep -Fq "zedc-cross" \
-  || die "zedc --target aarch64-linux stderr does not point to zedc-cross: ${REJ_BARE_ERR}"
+[ "$REJ_BARE_RC" -eq 2 ] || die "zedc --target aarch64-linux exited ${REJ_BARE_RC}, expected usage exit 2"
+printf '%s\n' "$REJ_BARE_ERR" | grep -Fq "unrecognized option" \
+  || die "zedc --target aarch64-linux stderr missing 'unrecognized option': ${REJ_BARE_ERR}"
 
-# 7b. `zedc build --target aarch64-linux ...` MUST fail with E_HOST_ONLY_COMPILER pointing to zedc-cross.
+# 7b. `zedc build --target aarch64-linux ...` MUST fail as an ordinary unrecognized option (exit 2).
 set +e
 REJ_BUILD_ERR="$(run_clean "${INSTALLED_BIN}/zedc" build --target aarch64-linux "${CLEAN_WORK}/ret42.zed" -o "${CLEAN_WORK}/bad_arm64.o" 2>&1 >/dev/null)"
 REJ_BUILD_RC=$?
 set -e
-[ "$REJ_BUILD_RC" -ne 0 ] || die "zedc build --target aarch64-linux unexpectedly succeeded"
-printf '%s\n' "$REJ_BUILD_ERR" | grep -Fq "E_HOST_ONLY_COMPILER" \
-  || die "zedc build --target aarch64-linux stderr missing E_HOST_ONLY_COMPILER: ${REJ_BUILD_ERR}"
-printf '%s\n' "$REJ_BUILD_ERR" | grep -Fq "zedc-cross --target aarch64-linux" \
-  || die "zedc build --target aarch64-linux stderr does not point to 'zedc-cross --target aarch64-linux': ${REJ_BUILD_ERR}"
+[ "$REJ_BUILD_RC" -eq 2 ] || die "zedc build --target aarch64-linux exited ${REJ_BUILD_RC}, expected usage exit 2"
+printf '%s\n' "$REJ_BUILD_ERR" | grep -Fq "unrecognized option" \
+  || die "zedc build --target aarch64-linux stderr missing 'unrecognized option': ${REJ_BUILD_ERR}"
 [ ! -e "${CLEAN_WORK}/bad_arm64.o" ] || die "rejected host-only build created output artifact"
 
-# 7c. Native host build via installed zedc (using installed ~/.local/lib/zed/rt_shim.o, zero repo) + zedi/zedsh.
+# 7c. Cross-binary flag isolation: zedc rejects --list-backends, zedi rejects -c, zedsh rejects -e (exit 2).
+for bad_cmd in "zedc --list-backends" "zedc --backend-dir /tmp" "zedi -c 1" "zedsh -e 1"; do
+  set +e
+  # shellcheck disable=SC2086
+  BAD_ERR="$(run_clean $bad_cmd 2>&1 >/dev/null)"
+  BAD_RC=$?
+  set -e
+  [ "$BAD_RC" -eq 2 ] || die "'${bad_cmd}' exited ${BAD_RC}, expected usage exit 2"
+  printf '%s\n' "$BAD_ERR" | grep -Fq "unrecognized option" \
+    || die "'${bad_cmd}' stderr missing 'unrecognized option': ${BAD_ERR}"
+done
+
+# 7d. Native host build via installed zedc (using installed ~/.local/lib/zed/rt_shim.o, zero repo) + standalone zedi/zedsh.
 run_clean zedc build hello.zed -o hello.bin >/dev/null
 HELLO_OUT="$(run_clean_strict "${CLEAN_WORK}/hello.bin" | tr -d '\r\n')"
 [ "$HELLO_OUT" = "hello-46e" ] || die "native zedc build output '${HELLO_OUT}', expected 'hello-46e'"
 
-ZEDI_OUT="$(run_clean zedi -e '20 + 22' | tr -d '\r\n')"
+ZEDI_OUT="$(run_clean_strict zedi -e '20 + 22' | tr -d '\r\n')"
 [ "$ZEDI_OUT" = "42" ] || die "zedi -e '20 + 22' output '${ZEDI_OUT}', expected '42'"
-ZEDSH_OUT="$(run_clean zedsh -c '6 * 7' | tr -d '\r\n')"
+ZEDSH_OUT="$(run_clean_strict zedsh -c '6 * 7' | tr -d '\r\n')"
 [ "$ZEDSH_OUT" = "42" ] || die "zedsh -c '6 * 7' output '${ZEDSH_OUT}', expected '42'"
-echo "    OK: zedc rejects --target aarch64-linux with E_HOST_ONLY_COMPILER -> zedc-cross; host build & zedi/zedsh pass"
+echo "    OK: 4-binary CLI option isolation verified (exit 2 on foreign flags); native zedc build & standalone zedi/zedsh pass"
 
 echo "==> [8/8] Asserting live zedc-cross --list-backends dlopen of all 12 .so plugins (ZERO LD_LIBRARY_PATH, ZERO ZED_BACKEND_DIR)"
 # Direct path invocation (clean env: ZERO LD_LIBRARY_PATH, ZERO ZED_BACKEND_DIR).
@@ -505,4 +567,4 @@ assert e_machine == 183, f"expected EM_AARCH64 (183), got {e_machine}"
 print(f"    OK: zedc-cross build --target aarch64-linux emitted valid ELF64 EM_AARCH64 ({len(data)} bytes)")
 PY
 
-echo "PASS: test_two_binary_release_e2e.sh (real host_main + cross_main tarball -> http.server -> install.sh [trailing /] -> 12/12 live dlopen [loaded], ns=0 st=0)"
+echo "PASS: test_two_binary_release_e2e.sh (4 standalone binaries [zedc, zedc-cross, zedi, zedsh] -> http.server -> install.sh [trailing /] -> 12/12 live dlopen [loaded], ns=0 st=0)"

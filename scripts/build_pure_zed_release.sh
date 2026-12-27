@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zero-Rust pure-Zed release build, hermetic Stage 2 -> Stage 3 -> Stage 4 fixpoint
-# verification, two-binary release staging (`bin/{zedc,zedc-cross,zedi,zedsh}`,
+# verification, four-binary standalone release staging (`bin/{zedc,zedc-cross,zedi,zedsh}`,
 # `lib/zed/backends/libzed_{be,os}_*.{so,dylib,dll}`, plus self-contained
 # `lib/zed/rt_shim.o` & `share/zed/rt_shim.c` runtime shim bundle),
 # full pure-Zed test runner (native + riscv64 QEMU), and WASI/WASM bundle builder.
@@ -26,6 +26,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
 HOST_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/host_main.zed"
 CROSS_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/cross_main.zed"
+ZEDI_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/zedi_main.zed"
+ZEDSH_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/zedsh_main.zed"
 STAGE1_MAIN="$REPO_ROOT/zed/selfhost/stage1_driver/main.zed"
 CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
 CLI_PARSE_FLAGS_ZED="$REPO_ROOT/zed/selfhost/zedc_full/cli_parse_flags.zed"
@@ -778,14 +780,14 @@ emit_boot_obj() {
   local -a emit_args=()
   case "$emit_mode" in
     emit-obj)
-      if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
+      if [ "$target_id" = "$host_tgt" ] && { [ "$target_id" = "x86_64-linux" ] || [ "$hermetic" = "1" ]; }; then
         emit_args=(emit-obj "$boot_main_path" "$out_obj")
       else
         emit_args=(emit-obj --target "$target_id" "$boot_main_path" "$out_obj")
       fi
       ;;
     build-emit-obj)
-      if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
+      if [ "$target_id" = "$host_tgt" ] && { [ "$target_id" = "x86_64-linux" ] || [ "$hermetic" = "1" ]; }; then
         emit_args=(build --emit-obj "$boot_main_path" -o "$out_obj")
       else
         emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
@@ -995,21 +997,61 @@ stage_versioned_source_tree() {
   printf '%s\n' "$stage_root"
 }
 
-install_multicall_links() {
+verify_standalone_four_binaries() {
   local bin_dir="$1"
   local target_id="$2"
-  if is_windows_target "$target_id"; then
-    for alias_bin in zedi zedsh; do
-      rm -f "$bin_dir/${alias_bin}.exe"
-      if ! ln "$bin_dir/zedc.exe" "$bin_dir/${alias_bin}.exe" 2>/dev/null; then
-        cp "$bin_dir/zedc.exe" "$bin_dir/${alias_bin}.exe"
-      fi
-    done
+  local ext="" tool bpath
+  if is_windows_target "$target_id"; then ext=".exe"; fi
+  for tool in zedc zedc-cross zedi zedsh; do
+    bpath="${bin_dir}/${tool}${ext}"
+    [ -f "$bpath" ] || die "missing standalone binary: ${bpath}"
+    [ ! -L "$bpath" ] || die "standalone binary must not be a symlink: ${bpath}"
+    [ -s "$bpath" ] || die "empty standalone binary: ${bpath}"
+    if ! is_windows_target "$target_id"; then
+      [ -x "$bpath" ] || die "standalone binary is not executable: ${bpath}"
+    fi
+  done
+}
+
+verify_standalone_help_isolation() {
+  local bin_dir="$1"
+  local runner_cmd="${2:-}"
+  local ext="${3:-}"
+  local zedc_h cross_h zedi_h zedsh_h
+  if [ -n "$runner_cmd" ]; then
+    # shellcheck disable=SC2086
+    zedc_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "${bin_dir}/zedc${ext}" --help)"
+    # shellcheck disable=SC2086
+    cross_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "${bin_dir}/zedc-cross${ext}" --help)"
+    # shellcheck disable=SC2086
+    zedi_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "${bin_dir}/zedi${ext}" --help)"
+    # shellcheck disable=SC2086
+    zedsh_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "${bin_dir}/zedsh${ext}" --help)"
   else
-    chmod +x "$bin_dir/zedc"
-    ln -sf zedc "$bin_dir/zedi"
-    ln -sf zedc "$bin_dir/zedsh"
+    zedc_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 "${bin_dir}/zedc${ext}" --help)"
+    cross_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 "${bin_dir}/zedc-cross${ext}" --help)"
+    zedi_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 "${bin_dir}/zedi${ext}" --help)"
+    zedsh_h="$(ZED_S1_VERIFY_LIVE_ZERO=1 "${bin_dir}/zedsh${ext}" --help)"
   fi
+  if printf '%s\n' "$zedc_h" | grep -Fq -- "--target"; then
+    die "zedc --help must NOT advertise --target"
+  fi
+  if printf '%s\n' "$zedc_h" | grep -Fq -- "--list-backends"; then
+    die "zedc --help must NOT advertise --list-backends"
+  fi
+  if ! printf '%s\n' "$cross_h" | grep -Fq -- "--target" \
+    || ! printf '%s\n' "$cross_h" | grep -Fq -- "--list-backends"; then
+    die "zedc-cross --help must advertise --target and --list-backends"
+  fi
+  if ! printf '%s\n' "$zedi_h" | grep -Fq -- "-e, --eval" \
+    || printf '%s\n' "$zedi_h" | grep -Fq -- "--target"; then
+    die "zedi --help must advertise -e, --eval and omit --target"
+  fi
+  if ! printf '%s\n' "$zedsh_h" | grep -Fq -- "-c <CODE>" \
+    || printf '%s\n' "$zedsh_h" | grep -Fq -- "--target"; then
+    die "zedsh --help must advertise -c <CODE> and omit --target"
+  fi
+  echo "  [help] verified distinct 4-binary CLI option sets (zedc, zedc-cross, zedi, zedsh)"
 }
 
 stage_runtime_shim_bundle() {
@@ -1379,6 +1421,8 @@ PY
         fi
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedi.exe" || die "archive missing bin/zedi.exe: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedsh.exe" || die "archive missing bin/zedsh.exe: ${archive_path}"
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
         for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
@@ -1403,6 +1447,8 @@ PY
     else
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc" || die "archive missing bin/zedc: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedc-cross" || die "archive missing bin/zedc-cross: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedi" || die "archive missing bin/zedi: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/bin/zedsh" || die "archive missing bin/zedsh: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/zed/rt_shim.o" || die "archive missing lib/zed/rt_shim.o: ${archive_path}"
       printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/share/zed/rt_shim.c" || die "archive missing share/zed/rt_shim.c: ${archive_path}"
       for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
@@ -1527,7 +1573,8 @@ cmd_build_native() {
   # source tree inside build_dir and inject the validated release version + build commit
   # ONLY into the staged copies of version_info.zed and cli_targets.zed so tracked
   # repository files are never mutated.
-  local staged_src staged_boot_main staged_host_main staged_cross_main zedc_entry_main zedc_entry_label
+  local staged_src staged_boot_main staged_host_main staged_cross_main staged_zedi_main staged_zedsh_main
+  local zedc_entry_main zedc_entry_label
   local expected_commit
   expected_commit="$(resolve_build_commit)"
   _CLEANUP_SRC_STAGE="$build_dir/src_stage"
@@ -1535,6 +1582,8 @@ cmd_build_native() {
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
   staged_host_main="$staged_src/zed/selfhost/zedc_full/host_main.zed"
   staged_cross_main="$staged_src/zed/selfhost/zedc_full/cross_main.zed"
+  staged_zedi_main="$staged_src/zed/selfhost/zedc_full/zedi_main.zed"
+  staged_zedsh_main="$staged_src/zed/selfhost/zedc_full/zedsh_main.zed"
   if [ -f "$staged_host_main" ]; then
     zedc_entry_main="$staged_host_main"
     zedc_entry_label="host_main.zed"
@@ -1569,21 +1618,44 @@ cmd_build_native() {
     final_bin="$build_dir/s3_zedc${ext}"
   fi
 
+  local aux_compiler="$bootstrap_bin" aux_hermetic=0 aux_emit_mode="$boot_emit_mode"
+  if [ "$run_fixpoint" -eq 1 ] && [ "$target_id" = "$host_tgt" ]; then
+    aux_compiler="$final_bin"
+    aux_hermetic=1
+    aux_emit_mode="emit-obj"
+  fi
+
   local final_cross_bin=""
   if [ -f "$staged_cross_main" ]; then
-    local cross_compiler="$bootstrap_bin" cross_hermetic=0 cross_emit_mode="$boot_emit_mode"
-    if [ "$run_fixpoint" -eq 1 ] && [ "$target_id" = "$host_tgt" ]; then
-      cross_compiler="$final_bin"
-      cross_hermetic=1
-      cross_emit_mode="emit-obj"
-    fi
     echo "==> Compiling cross_main.zed -> zedc-cross${ext} for ${target_id}..."
-    emit_boot_obj "$cross_compiler" "$target_id" "$build_dir/cross.o" "$cross_hermetic" "$cross_emit_mode" "$staged_cross_main"
+    emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/cross.o" "$aux_hermetic" "$aux_emit_mode" "$staged_cross_main"
     link_cross_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
     final_cross_bin="$build_dir/s2_zedc_cross${ext}"
   else
     echo "==> cross_main.zed not yet present; staging transition bin/zedc-cross${ext} from bin/zedc${ext}..." >&2
     final_cross_bin="$final_bin"
+  fi
+
+  local final_zedi_bin=""
+  if [ -f "$staged_zedi_main" ]; then
+    echo "==> Compiling zedi_main.zed -> zedi${ext} for ${target_id}..."
+    emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedi.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedi_main"
+    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
+    final_zedi_bin="$build_dir/s2_zedi${ext}"
+  else
+    echo "==> zedi_main.zed not yet present; staging transition bin/zedi${ext} from bin/zedc${ext}..." >&2
+    final_zedi_bin="$final_bin"
+  fi
+
+  local final_zedsh_bin=""
+  if [ -f "$staged_zedsh_main" ]; then
+    echo "==> Compiling zedsh_main.zed -> zedsh${ext} for ${target_id}..."
+    emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedsh.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedsh_main"
+    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
+    final_zedsh_bin="$build_dir/s2_zedsh${ext}"
+  else
+    echo "==> zedsh_main.zed not yet present; staging transition bin/zedsh${ext} from bin/zedc${ext}..." >&2
+    final_zedsh_bin="$final_bin"
   fi
 
   if [ "$target_id" = "$(detect_host_target_id)" ] \
@@ -1604,10 +1676,13 @@ cmd_build_native() {
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
   cp "$final_cross_bin" "$stage_dir/bin/zedc-cross${ext}"
+  cp "$final_zedi_bin" "$stage_dir/bin/zedi${ext}"
+  cp "$final_zedsh_bin" "$stage_dir/bin/zedsh${ext}"
   if ! is_windows_target "$target_id"; then
-    chmod 0755 "$stage_dir/bin/zedc${ext}" "$stage_dir/bin/zedc-cross${ext}"
+    chmod 0755 "$stage_dir/bin/zedc${ext}" "$stage_dir/bin/zedc-cross${ext}" \
+      "$stage_dir/bin/zedi${ext}" "$stage_dir/bin/zedsh${ext}"
   fi
-  install_multicall_links "$stage_dir/bin" "$target_id"
+  verify_standalone_four_binaries "$stage_dir/bin" "$target_id"
   stage_runtime_shim_bundle "$stage_dir" "$rt_obj" "$target_id"
   stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin"
   local staged_archive_ver
@@ -1620,6 +1695,9 @@ cmd_build_native() {
       || { [ -f "$HOST_MAIN" ] && grep -q 'zedc_full\.' "$HOST_MAIN"; }; then
       echo "==> Verifying staged CLI & MCP versions match release tag (${expected_ver})..."
       verify_multicall_versions "$stage_dir/bin" "$expected_ver" "" "$ext"
+      if [ -f "$HOST_MAIN" ] && [ -f "$CROSS_MAIN" ] && [ -f "$ZEDI_MAIN" ] && [ -f "$ZEDSH_MAIN" ]; then
+        verify_standalone_help_isolation "$stage_dir/bin" "" "$ext"
+      fi
     fi
   fi
   cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$stage_dir/"
@@ -2088,8 +2166,8 @@ cmd_test_suite() {
   local zedi="$bin_dir/zedi${ext}"
   local zedsh="$bin_dir/zedsh${ext}"
   [ -e "$bin" ] || die "missing zedc binary at $bin"
-  [ -e "$zedi" ] || die "missing zedi multicall link at $zedi"
-  [ -e "$zedsh" ] || die "missing zedsh multicall link at $zedsh"
+  [ -e "$zedi" ] || die "missing zedi binary at $zedi"
+  [ -e "$zedsh" ] || die "missing zedsh binary at $zedsh"
 
   local timeout_cmd=""
   if command -v timeout >/dev/null 2>&1; then
@@ -2342,6 +2420,8 @@ cmd_build_wasi() {
 
   cmd_build_native "${native_args[@]}"
   host_zedc="$host_stage/bin/zedc"
+  local host_zedc_cross="$host_stage/bin/zedc-cross"
+  [ -x "$host_zedc_cross" ] || host_zedc_cross="$host_zedc"
 
   cd "$REPO_ROOT"
   local wasi_src
@@ -2356,7 +2436,7 @@ cmd_build_wasi() {
 
   local out_wasm="$out_dir/zedc-wasm32-wasi.wasm"
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_main"
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
+  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc_cross" build --target wasm32-wasip1 --wasi --dot-assign \
     "$wasi_main" -o "$out_wasm"
   wasm-validate "$out_wasm"
 
@@ -2364,7 +2444,7 @@ cmd_build_wasi() {
   if [ -n "$wasi_cross_main" ]; then
     cross_wasm="$stage_dir/zedc-cross.wasm"
     ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_cross_main"
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
+    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc_cross" build --target wasm32-wasip1 --wasi --dot-assign \
       "$wasi_cross_main" -o "$cross_wasm"
     wasm-validate "$cross_wasm"
   fi
@@ -2397,7 +2477,7 @@ cmd_build_wasi() {
   local wasi_smoke_zed="$stage_dir/wasi_smoke.zed"
   local wasi_smoke_wasm="$stage_dir/wasi_smoke.wasm"
   printf 'main() -> int = bitXor(6 * 7, 0);\n' > "$wasi_smoke_zed"
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
+  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc_cross" build --target wasm32-wasip1 --wasi --dot-assign \
     "$wasi_smoke_zed" -o "$wasi_smoke_wasm"
   wasm-validate "$wasi_smoke_wasm"
   local wasi_smoke

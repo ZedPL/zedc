@@ -449,9 +449,11 @@ check_option2_two_binary_release_e2e_manifest() {
   for tok in \
     'host_main.zed' \
     'cross_main.zed' \
+    'zedi_main.zed' \
+    'zedsh_main.zed' \
     'scripts/build_backend_dynlibs.sh' \
     'packaging/install.sh' \
-    'E_HOST_ONLY_COMPILER' \
+    'unrecognized option' \
     '--list-backends' \
     'lib/zed/backends' \
     'bin/lib'; do

@@ -1,0 +1,233 @@
+//! Compiler-only subcommand dispatcher shared exclusively by `host_main.zed` (`zedc`) and `cross_main.zed`
+//! (`zedc-cross`) (`zed/selfhost/zedc_full/compiler_cli_core.zed`).
+//!
+//! Strictly tree-shaken: ZERO imports of `boot_main`, `main`, `multicall`, `repl_tty`, `repl_editor`, `zedi`,
+//! `zedsh`, `cross_live_loader`, `cross_dynlib_dispatch`, or `os_dynlib`.
+
+import codegen.s1_core.str_util.{fmt_int};
+import diag.text_util.{json_quote_str};
+import zedc.zedc_main.{zedc_main_run};
+import zedc_full.cli_audit_helpers.{render_json_str_array};
+import zedc_full.cli_parse.{
+    FullCliOutcome,
+    cli_fail,
+    cli_ok,
+    expand_eq_tokens,
+    parse_fmt_cli_args,
+    parse_single_file_cli_args,
+};
+import zedc_full.cli_stdio_rpc.{StdioStream, run_lsp_stdio_stream, run_mcp_stdio_stream};
+import zedc_full.cli_tools.{run_lsp_cli_with_fs, run_mcp_cli_with_fs, run_query_cli};
+import zedc_full.cli_tools_sim_opt.{run_opt_audit_cli, run_profile_cli, run_sim_cli};
+import zedc_full.cli_tools_trust.{run_cache_cli, run_proof_cli};
+import zedc_full.compiler_cli_emit.{
+    run_compiler_build,
+    run_compiler_check,
+    run_compiler_emit_obj,
+    run_compiler_run,
+};
+import zedc_full.cover_inv.{CoverWorkspace};
+import zedc_full.cover_runner.{parse_cover_cli_args, run_cover_on_ws};
+import zedc_full.fmt_cmd.{normalize_fmt_argv, run_fmt_cmd_pure};
+import zedc_full.full_pipeline as fp;
+import zedc_full.mcp_install_tty.{run_mcp_install_with_tty};
+import zedc_full.mcp_install_types.{McpCliOutcome, mcp_cli_ok, mcp_install_env_from_os};
+import zedc_full.os_fs as ofs;
+import zedc_full.workspace_loader as wl;
+import zedc_full.workspace_types.{FsBridge};
+
+local CC_ERR_CODE: int[0..=255] = 1;
+
+local CC_USAGE_CODE: int[0..=255] = 2;
+
+/// Local streaming JSON-RPC classification without importing `multicall`.
+local type CompilerStreamKind = #cstreamNone | #cstreamLsp | #cstreamMcp;
+
+/// Raw `MainArgs.stdin` lines alias allowing explicit `with taint(#untrusted)` without `@sanitizer`.
+type CompilerStdinLines = [Utf8String];
+
+local join_compiler_stdin(lines: CompilerStdinLines with taint(#untrusted)) -> Utf8String = loop i {
+    initial .out = "";
+    while i < lines.len;
+    out' = if i == 0 then lines[i] else out ++ "\n" ++ lines[i];
+}.out;
+
+local mk_out(ec: int[0..=255], so: Utf8String, se: Utf8String) -> FullCliOutcome = FullCliOutcome(
+    exit_code: ec,
+    stdout: so,
+    stderr: se,
+    artifact_bytes: [],
+);
+
+local mcp_to_full(o: McpCliOutcome) -> FullCliOutcome = FullCliOutcome(
+    exit_code: o.exit_code,
+    stdout: o.stdout,
+    stderr: o.stderr,
+    artifact_bytes: o.artifact_bytes,
+);
+
+local has_mcp_query_flag(args: [Utf8String]) -> bool = loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    hit' = args[i] == "--symbol" || args[i] == "--unit";
+}.hit;
+
+local classify_stream_kind(args: [Utf8String]) -> CompilerStreamKind {
+    sub = if args.len > 1 then args[1] else "";
+    if sub == "lsp" && !(args.len > 2 && (args[2] == "watch" || args[2] == "--watch")) {
+        #cstreamLsp
+    } else if sub == "mcp" && !(args.len > 2 && args[2] == "install") && !has_mcp_query_flag(args) {
+        #cstreamMcp
+    } else { #cstreamNone }
+}
+
+local run_mcp_install(args: [Utf8String]) -> FullCliOutcome {
+    (os_tag, home, appdata, xdg, cwd) = ofs.os_detect_mcp_env_fields();
+    env = mcp_install_env_from_os(os_tag, home, appdata, xdg, cwd);
+    mcp_to_full(run_mcp_install_with_tty(args, ofs.os_mcp_fs_bridge(), env, ofs.os_mcp_tty_adapter()))
+}
+
+local run_streaming_rpc(kind: CompilerStreamKind, args: [Utf8String]) -> FullCliOutcome {
+    io = StdioStream(
+        read_byte: ofs.os_stdin_read_byte,
+        write_stdout: ofs.os_stdout_write_str,
+        flush_stdout: ofs.os_stdout_flush,
+    );
+    mfs = ofs.os_mcp_fs_bridge();
+    mcp_to_full(
+        match kind {
+            #cstreamLsp -> run_lsp_stdio_stream(args, mfs, io),
+            #cstreamMcp -> run_mcp_stdio_stream(args, mfs, io),
+            #cstreamNone -> mcp_cli_ok(""),
+        },
+    )
+}
+
+local run_test_cmd(args: [Utf8String], fs: FsBridge) -> FullCliOutcome = match parse_single_file_cli_args(
+    "test",
+    args,
+) {
+    #err(msg) -> cli_fail(CC_USAGE_CODE, msg ++ "\n"),
+    #ok(opts) -> match wl.load_full_workspace(opts.in_path, fs, wl.full_package_config_default()) {
+        #err(we) -> cli_fail(CC_ERR_CODE, "error: " ++ wl.format_workspace_load_error(we) ++ "\n"),
+        #ok(ws) -> match fp.run_full_workspace_tests_with_mode(ws, opts.compile_only) {
+            #err(pe) -> cli_fail(CC_ERR_CODE, "error: " ++ fp.format_pipeline_error(pe) ++ "\n"),
+            #ok(sum) -> {
+                denied = opts.deny_warnings && sum.warnings.len > 0;
+                warn_txt = loop wi {
+                    initial .acc = "";
+                    while wi < sum.warnings.len;
+                    acc' = acc ++ "warning: " ++ sum.warnings[wi] ++ "\n";
+                }.acc;
+                body = if opts.json {
+                    h = "{\"schema\":\"zedc_full.test.v1\",\"ok\":" ++ (if denied then "false" else "true");
+                    m = ",\"file\":" ++ json_quote_str(ws.entry_path);
+                    nc = ",\"no_cache\":" ++ (if opts.no_cache then "true" else "false");
+                    c = ",\"total_tests\":" ++ fmt_int(sum.total_tests);
+                    ci = ",\"inline_tests\":" ++ fmt_int(sum.inline_tests);
+                    cf = ",\"fn_tests\":" ++ fmt_int(sum.fn_tests);
+                    cp0 = ",\"prop_tests\":" ++ fmt_int(sum.prop_tests);
+                    eg = ",\"engine\":" ++ json_quote_str(sum.engine);
+                    wr = ",\"warnings\":" ++ render_json_str_array(sum.warnings) ++ "}\n";
+                    h ++ m ++ nc ++ c ++ ci ++ cf ++ cp0 ++ eg ++ wr
+                } else { warn_txt ++ "ok: test passed (" ++ fmt_int(sum.total_tests) ++ " tests)\n" };
+                if denied && sum.warnings.len > 0 {
+                    mk_out(
+                        CC_ERR_CODE,
+                        if opts.json then body else "",
+                        "error: warnings denied (--deny-warnings): " ++ sum.warnings[0] ++ "\n",
+                    )
+                } else { cli_ok(body) }
+            },
+        },
+    },
+};
+
+local run_cover_cmd(args: [Utf8String], fs: FsBridge) -> FullCliOutcome = match parse_cover_cli_args(args) {
+    #err(msg) -> cli_fail(CC_USAGE_CODE, msg ++ "\n"),
+    #ok(opts) -> match wl.load_full_workspace(opts.in_path, fs, wl.full_package_config_default()) {
+        #err(we) -> cli_fail(CC_ERR_CODE, "error: " ++ wl.format_workspace_load_error(we) ++ "\n"),
+        #ok(ws) -> match fp.check_full_workspace(ws) {
+            #err(pe) -> cli_fail(CC_ERR_CODE, "error: " ++ fp.format_pipeline_error(pe) ++ "\n"),
+            #ok(_) -> {
+                cws = CoverWorkspace(
+                    entry_path: ws.entry_path,
+                    entry_mod: ws.entry_mod,
+                    compile_order: ws.compile_order,
+                    sources_by_mod: ws.sources_by_mod,
+                );
+                cov = run_cover_on_ws(cws, opts);
+                mk_out(cov.exit_code, cov.stdout, cov.stderr)
+            },
+        },
+    },
+};
+
+local run_doc_cmd(args: [Utf8String], fs: FsBridge) -> FullCliOutcome = match parse_single_file_cli_args(
+    "doc",
+    args,
+) {
+    #err(msg) -> cli_fail(CC_USAGE_CODE, msg ++ "\n"),
+    #ok(opts) -> match wl.load_full_workspace(opts.in_path, fs, wl.full_package_config_default()) {
+        #err(we) -> cli_fail(CC_ERR_CODE, "error: " ++ wl.format_workspace_load_error(we) ++ "\n"),
+        #ok(ws) -> {
+            out = zedc_main_run(args, ws.files_by_path);
+            mk_out(out.exit_code, out.stdout, out.stderr)
+        },
+    },
+};
+
+local dispatch_other_cmd(args: [Utf8String], fs: FsBridge, stdin_txt: Utf8String) -> FullCliOutcome {
+    tok = if args.len > 1 then args[1] else "";
+    match wl.parse_full_subcommand(tok) {
+        #cmdFmt -> match parse_fmt_cli_args(args) {
+            #err(msg) -> cli_fail(CC_USAGE_CODE, msg ++ "\n"),
+            #ok(opts) -> run_fmt_cmd_pure(opts, fs),
+        },
+        #cmdTest -> run_test_cmd(args, fs),
+        #cmdCover -> run_cover_cmd(args, fs),
+        #cmdDoc -> run_doc_cmd(args, fs),
+        #cmdLsp -> run_lsp_cli_with_fs(args, fs, stdin_txt),
+        #cmdMcp -> run_mcp_cli_with_fs(args, fs, stdin_txt),
+        #cmdQuery -> run_query_cli(args, fs),
+        #cmdProof -> run_proof_cli(args, fs),
+        #cmdCache -> run_cache_cli(args, fs),
+        #cmdSim -> run_sim_cli(args, fs),
+        #cmdProfile -> run_profile_cli(args, fs),
+        #cmdOptAudit -> run_opt_audit_cli(args, fs),
+        (#cmdInfo | #cmdExplain) -> {
+            out = zedc_main_run(args, Map());
+            mk_out(out.exit_code, out.stdout, out.stderr)
+        },
+        _ -> cli_fail(CC_USAGE_CODE, "error: unrecognized command '" ++ tok ++ "'\n"),
+    }
+}
+
+/// Executes a compiler subcommand (`emit-obj`, `build`, `check`, `run`, `fmt`, `test`, `cover`, `doc`, `lsp`,
+/// `mcp`, `query`, `proof`, `cache`, `sim`, `profile`, `opt-audit`, `info`, `explain`) for either
+/// `host_main.zed` (`zedc`) or `cross_main.zed` (`zedc-cross`).
+run_compiler_cli(eff_argv: [Utf8String], m: MainArgs) -> int {
+    norm_args = normalize_fmt_argv(eff_argv);
+    eq_args = expand_eq_tokens(norm_args);
+    cmd = if norm_args.len > 1 then norm_args[1] else "";
+    is_mcp_inst = eq_args.len > 2 && eq_args[1] == "mcp" && eq_args[2] == "install";
+    sk = classify_stream_kind(eq_args);
+    out = if cmd == "emit-obj" { run_compiler_emit_obj(eff_argv) } else if cmd == "build" {
+        run_compiler_build(eff_argv)
+    } else if cmd == "check" { run_compiler_check(eff_argv) } else if cmd == "run" {
+        run_compiler_run(eff_argv)
+    } else if is_mcp_inst { run_mcp_install(eq_args) } else if !(sk is #cstreamNone) {
+        run_streaming_rpc(sk, eq_args)
+    } else {
+        need_in = !(classify_stream_kind(eq_args) is #cstreamNone);
+        stdin_txt = if need_in then join_compiler_stdin(m.stdin) else "";
+        dispatch_other_cmd(norm_args, ofs.os_fs_bridge(), stdin_txt)
+    };
+    if out.stdout != "" {
+        m.stdout <- out.stdout;
+    };
+    if out.stderr != "" {
+        m.stderr <- out.stderr;
+    };
+    out.exit_code
+}

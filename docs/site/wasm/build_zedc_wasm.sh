@@ -13,9 +13,9 @@
 # validates every generated `.wasm` module with `wasm-validate` and Node.js `WebAssembly.validate`,
 # executes BOTH `zedc.wasm` and `zedc-cross.wasm` LIVE taking real Zed source text via linear memory to
 # emit Generation-2 WASM32 binaries (`00 61 73 6d 01 00 00 00`) that themselves validate with
-# `wasm-validate` and execute in `wasmtime` + Node.js returning exact results, proves host-only
-# confinement (`E_HOST_ONLY_COMPILER`) vs modular cross-target dispatch, and atomically promotes the
-# verified bundle only after every check passes.
+# `wasm-validate` and execute in `wasmtime` + Node.js returning exact results, proves tree-shaken
+# WASM32-only `zedc.wasm` (no target selector) vs modular `zedc-cross.wasm` cross-target dispatch, and
+# atomically promotes the verified bundle only after every check passes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -296,13 +296,12 @@ concat_bundle() {
   done
 }
 
-echo "==> Building bin/zedc.wasm (real self-hosting host-only WASM32 compiler)"
+echo "==> Building bin/zedc.wasm (tree-shaken host-only WASM32 compiler; no cross-target module)"
 concat_bundle "$SRC_STAGE/zedc_host_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_lex.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
-  "$SCRIPT_DIR/zedc_wasm_target.zed" \
   "$SCRIPT_DIR/zedc_wasm_host.zed"
 emit_zed_to_wasm bundle standalone "$SRC_STAGE/zedc_host_bundle.zed" "$BUNDLE_STAGE/bin/zedc.wasm"
 
@@ -425,6 +424,32 @@ function loadValidated(wasmPath, expectZeroImports) {
     assert.equal(imps.length, 0, `expected 0 imports in ${wasmPath}, got ${imps.length}`);
   }
   return { bytes, mod, imps };
+}
+
+function invokeHostCompiler(ex, src, wasiMode) {
+  const sBytes = enc.encode(src);
+  const sPtr = ex.zed_alloc(sBytes.length) >>> 0;
+  const oCap = 65536;
+  const oPtr = ex.zed_alloc(oCap) >>> 0;
+  assert.ok(sPtr > 0 && oPtr > 0, "zed_alloc failed");
+  assert.notEqual(sPtr, oPtr);
+  new Uint8Array(ex.memory.buffer, sPtr, sBytes.length).set(sBytes);
+  const res = Number(
+    ex.zedc_compile(
+      BigInt(sPtr),
+      BigInt(sBytes.length),
+      BigInt(wasiMode ? 1 : 0),
+      BigInt(oPtr),
+      BigInt(oCap),
+    ),
+  );
+  const out =
+    res >= 0
+      ? Buffer.from(new Uint8Array(ex.memory.buffer, oPtr, res))
+      : dec.decode(new Uint8Array(ex.memory.buffer, oPtr, -res));
+  ex.zed_free(oPtr, oCap);
+  ex.zed_free(sPtr, sBytes.length);
+  return { res, out, errCode: Number(ex.zedc_last_error_code()) };
 }
 
 function invokeCompiler(ex, fnName, src, target) {
@@ -574,7 +599,33 @@ function verifyGen2Outputs(compilerLabel, ex, targets) {
   }
 }
 
-// 1. Live-verify bin/zedc.wasm (self-hosting host-only compiler)
+function verifyGen2HostOutputs(ex) {
+  for (const prog of samplePrograms) {
+    for (const [slug, isWasi] of [
+      ["wasm32-standalone", false],
+      ["wasm32-wasi", true],
+    ]) {
+      const r = invokeHostCompiler(ex, prog.src, isWasi);
+      assert.ok(r.res >= 8, `zedc failed compiling ${prog.name} for ${slug}: ${JSON.stringify(r)}`);
+      const outPath = path.join(gen2Dir, `zedc_${prog.name}_${slug}.wasm`);
+      fs.writeFileSync(outPath, r.out);
+      const { mod } = loadValidated(outPath, !isWasi);
+      if (!isWasi) {
+        const inst = new WebAssembly.Instance(mod);
+        assert.equal(Number(inst.exports.zed_main()), prog.want, `zedc/${prog.name} zed_main`);
+        prog.extra(inst.exports);
+      } else {
+        assert.equal(runWasiStartNode(outPath), prog.want, `zedc/${prog.name} WASI node exit`);
+        if (hasWasmtime) {
+          assert.equal(runWasiWasmtime(outPath), prog.want, `zedc/${prog.name} WASI wasmtime exit`);
+        }
+      }
+      gen2Count += 1;
+    }
+  }
+}
+
+// 1. Live-verify bin/zedc.wasm (tree-shaken host-only WASM32 compiler; zero cross-target exports)
 const zedcMod = loadValidated(path.join(bundleDir, "bin/zedc.wasm"), true).mod;
 const zedcInst = new WebAssembly.Instance(zedcMod);
 const zedcEx = zedcInst.exports;
@@ -582,23 +633,16 @@ assert.equal(zedcEx.zedc_abi_version(), 1n);
 assert.equal(zedcEx.zedc_is_host_only(), 1n);
 assert.equal(zedcEx.zedc_compile_smoke(10n, 6n), 42n);
 assert.equal(zedcEx.zed_main(), 1n);
+assert.equal(zedcEx.zedc_target_allowed, undefined, "zedc.wasm must not export zedc_target_allowed");
+assert.equal(zedcEx.zedc_resolve_backend, undefined, "zedc.wasm must not export zedc_resolve_backend");
+assert.equal(zedcEx.zedc_cross_backend_id, undefined, "zedc.wasm must not export zedc_cross_backend_id");
 
-verifyGen2Outputs("zedc", zedcEx, [
-  ["wasm32-standalone", false],
-  ["wasm32-wasi", true],
-]);
+verifyGen2HostOutputs(zedcEx);
 
-// Host-only confinement checks on zedc.wasm
-for (const foreign of ["x86_64-linux", "aarch64-macos", "riscv64-linux", "kintex7", "gpu-cuda", "gpu-spirv", "mcu"]) {
-  const rej = invokeCompiler(zedcEx, "zedc_compile", "main() -> int = 1;", foreign);
-  assert.ok(rej.res < 0, `zedc.wasm must reject foreign target ${foreign}`);
-  assert.equal(rej.errCode, -45, `zedc.wasm expected errCode=-45 for ${foreign}`);
-  assert.ok(rej.out.includes("E_HOST_ONLY_COMPILER"), `zedc.wasm missing E_HOST_ONLY_COMPILER for ${foreign}: ${rej.out}`);
-}
 // Fail-closed compile errors on zedc.wasm
-const emptyErr = invokeCompiler(zedcEx, "zedc_compile", "   \n  ", "wasm32-standalone");
+const emptyErr = invokeHostCompiler(zedcEx, "   \n  ", false);
 assert.ok(emptyErr.res < 0 && emptyErr.out.includes("E_EMPTY_SOURCE"));
-const synErr = invokeCompiler(zedcEx, "zedc_compile", "main( -> int = ;", "wasm32-standalone");
+const synErr = invokeHostCompiler(zedcEx, "main( -> int = ;", false);
 assert.ok(synErr.res < 0 && synErr.out.includes("E_SYNTAX_ERROR"));
 
 // 2. Live-verify bin/zedc-cross.wasm (self-hosting modular cross-compiler + backend .wasm plugins)
@@ -665,7 +709,7 @@ for (const [slug, wantBe, wantOs, wantPlan] of crossTargets) {
     assert.equal(osInst.exports.zabi_os_probe(10n), BigInt(170 + wantOs));
   }
 
-  // Non-wasm cross targets validate Zed source and return modular dispatch plan (never E_HOST_ONLY_COMPILER!)
+  // Non-wasm cross targets validate Zed source and return modular dispatch plan
   if (wantBe !== 4) {
     const cc = invokeCompiler(crossEx, "zedc_compile", "main() -> int = 42;", slug);
     assert.ok(cc.res > 0, `zedc-cross must accept cross target ${slug}: ${JSON.stringify(cc)}`);

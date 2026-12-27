@@ -189,7 +189,26 @@ function instantiateZeroImport(p) {
   return new WebAssembly.Instance(mod).exports;
 }
 
-function compileInWasm(ex, src, target) {
+function compileInHostWasm(ex, src, wasiMode) {
+  const sb = enc.encode(src);
+  const sp = ex.zed_alloc(sb.length) >>> 0;
+  const oCap = 65536;
+  const op = ex.zed_alloc(oCap) >>> 0;
+  assert.ok(sp > 0 && op > 0);
+  new Uint8Array(ex.memory.buffer, sp, sb.length).set(sb);
+  const rc = Number(
+    ex.zedc_compile(BigInt(sp), BigInt(sb.length), BigInt(wasiMode ? 1 : 0), BigInt(op), BigInt(oCap)),
+  );
+  const data =
+    rc >= 0
+      ? Buffer.from(new Uint8Array(ex.memory.buffer, op, rc))
+      : dec.decode(new Uint8Array(ex.memory.buffer, op, -rc));
+  ex.zed_free(op, oCap);
+  ex.zed_free(sp, sb.length);
+  return { rc, data, errCode: Number(ex.zedc_last_error_code()) };
+}
+
+function compileInCrossWasm(ex, src, target) {
   const sb = enc.encode(src);
   const tb = enc.encode(target);
   const sp = ex.zed_alloc(sb.length) >>> 0;
@@ -254,13 +273,13 @@ const dynamicCases = [
   },
 ];
 
-for (const [label, ex] of [
-  ["zedc", zedcEx],
-  ["zedc_cross", crossEx],
+for (const [label, isHost, ex] of [
+  ["zedc", true, zedcEx],
+  ["zedc_cross", false, crossEx],
 ]) {
   for (const tc of dynamicCases) {
     // 1. Standalone Gen-2 module -> validate + Node + wasmtime --invoke zed_main
-    const rSa = compileInWasm(ex, tc.src, "wasm32");
+    const rSa = isHost ? compileInHostWasm(ex, tc.src, false) : compileInCrossWasm(ex, tc.src, "wasm32");
     assert.ok(rSa.rc >= 8, `${label}/${tc.name} standalone compile failed: ${JSON.stringify(rSa)}`);
     assert.deepEqual(Array.from(rSa.data.subarray(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
     const saPath = path.join(gen2Dir, `${label}_${tc.name}_sa.wasm`);
@@ -271,7 +290,7 @@ for (const [label, ex] of [
     assert.equal(runWasmtimeInvoke(saPath, "zed_main"), tc.want);
 
     // 2. WASI Preview 1 Gen-2 module -> validate + wasmtime exit code
-    const rWasi = compileInWasm(ex, tc.src, "wasm32-wasi");
+    const rWasi = isHost ? compileInHostWasm(ex, tc.src, true) : compileInCrossWasm(ex, tc.src, "wasm32-wasi");
     assert.ok(rWasi.rc >= 8, `${label}/${tc.name} wasi compile failed: ${JSON.stringify(rWasi)}`);
     const wasiPath = path.join(gen2Dir, `${label}_${tc.name}_wasi.wasm`);
     fs.writeFileSync(wasiPath, rWasi.data);
@@ -280,15 +299,16 @@ for (const [label, ex] of [
   }
 }
 
-// Gate 4: Host-only vs Cross-target modular backend dispatch proof
-const hostRej = compileInWasm(zedcEx, "main() -> int = 42;", "x86_64-linux");
-assert.ok(hostRej.rc < 0 && hostRej.errCode === -45 && hostRej.data.includes("E_HOST_ONLY_COMPILER"));
+// Gate 4: Tree-shaken host-only zedc.wasm (no target selector exports) vs Cross-target modular backend dispatch
+assert.equal(zedcEx.zedc_target_allowed, undefined, "zedc.wasm must not export zedc_target_allowed");
+assert.equal(zedcEx.zedc_resolve_backend, undefined, "zedc.wasm must not export zedc_resolve_backend");
+assert.equal(zedcEx.zedc_cross_backend_id, undefined, "zedc.wasm must not export zedc_cross_backend_id");
 
-const crossOk = compileInWasm(crossEx, "main() -> int = 42;", "x86_64-linux");
+const crossOk = compileInCrossWasm(crossEx, "main() -> int = 42;", "x86_64-linux");
 assert.ok(crossOk.rc > 0, `zedc-cross.wasm must accept x86_64-linux: ${JSON.stringify(crossOk)}`);
 assert.equal(crossOk.data.toString("utf8"), "libzed_be_x64.wasm|libzed_os_linux.wasm");
 
-const crossArm = compileInWasm(crossEx, "main() -> int = 42;", "aarch64-macos");
+const crossArm = compileInCrossWasm(crossEx, "main() -> int = 42;", "aarch64-macos");
 assert.ok(crossArm.rc > 0 && crossArm.data.toString("utf8") === "libzed_be_arm64.wasm|libzed_os_macos.wasm");
 
 const beX64 = instantiateZeroImport(path.join(bundleDir, "lib/zed/backends/libzed_be_x64.wasm"));
