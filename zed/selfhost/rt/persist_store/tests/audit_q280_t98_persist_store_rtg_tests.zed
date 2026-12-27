@@ -1,0 +1,188 @@
+//! RED-then-GREEN native regression tests for Q280 and T98 (`rt/persist_store`).
+
+PortCaps = [];
+
+import hash.blake3.{blake3_hash};
+import rt.memo.framing.{push_le_bytes};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{
+    WalReplayDecoded,
+    WalWriteEntry,
+    compute_frame_hdr_check,
+    encode_wal_commit_frame,
+    encode_wal_header,
+    frame_magic,
+};
+import rt.persist_store.format_codec.{encode_str};
+import rt.persist_store.format_wal.{decode_wal};
+import rt.persist_store.host.{persist_registry_execute, persist_registry_new};
+import rt.persist_store.schema.{VersionedSchema, versioned_schema_new};
+import rt.persist_store.store_schema.{
+    StoreSchema,
+    store_column_new,
+    store_row_new,
+    store_row_set,
+    store_schema_new,
+};
+import rt.persist_store.tests.format_wal_tests.{
+    test_format_codec_full,
+    test_format_snapshot_full,
+    test_format_wal_full,
+};
+import rt.persist_store.tests.host_tests.{
+    test_host_parse_specs_full,
+    test_host_parse_zst_full,
+    test_host_registry_full,
+};
+import rt.persist_store.util.{ps_append_bytes};
+import rt.word_atoms.{mask_u32, mask_u64};
+
+/// Builds a minimal valid `VersionedSchema` for WAL framing tests.
+local mk_schema() -> VersionedSchema {
+    c_id = store_column_new("id", #colInt) with { primary_key = true };
+    base = store_schema_new("items", #file, #transactional, [c_id])
+        else _ -> @sentinel StoreSchema(
+            name: "err",
+            kind: #file,
+            commit_strength: #transactional,
+            columns: [],
+            primary_key_cols: [],
+            unique_cols: [],
+            fingerprint: 0,
+        );
+    versioned_schema_new(1, base, [])
+        else _ -> @sentinel VersionedSchema(
+            version: 1,
+            schema: base,
+            composite_unique_indexes: [],
+            all_unique_indexes: [],
+            schema_hash: [],
+        )
+}
+
+/// Builds a synthetic WAL frame with valid header checksum and valid frame BLAKE3 checksum.
+local mk_raw_frame(kind: int, gen: int, sver: int, prev_hash: [int], payload: [int]) -> [int] {
+    h0 = frame_magic().push(kind);
+    h1 = push_le_bytes(h0, mask_u64(gen), 8);
+    h2 = push_le_bytes(h1, mask_u64(sver), 8);
+    h3 = ps_append_bytes(h2, prev_hash);
+    h4 = push_le_bytes(h3, mask_u32(payload.len), 4);
+    hdr = ps_append_bytes(h4, compute_frame_hdr_check(h4));
+    body = ps_append_bytes(hdr, payload);
+    ps_append_bytes(body, blake3_hash(body))
+}
+
+/// Flips one bit at [idx] in [bs].
+local flip_bit(bs: [int], idx: int) -> [int] = if idx >= 0 && idx < bs.len {
+    bs.set(idx, bitXor(bs[idx], 1))
+} else { bs };
+
+/// Q280: valid-checksum semantic errors on the last frame must NEVER be silently truncated.
+local test_q280_valid_checksum_corrupt_tail_fails() -> bool {
+    vs = mk_schema();
+    (hdr, hhash) = encode_wal_header(1, 0, vs.schema_hash);
+    r1 = store_row_set(store_row_new(), "id", #valInt(1));
+    (f1, fh1) = encode_wal_commit_frame(1, 1, hhash, [WalWriteEntry(key: "k1", op: #walPut(r1))]);
+    prefix = ps_append_bytes(hdr, f1);
+    empty_ops = push_le_bytes([], 0, 4);
+
+    // 1. Non-contiguous generation (gen=5 after gen=1), valid checksums
+    f2_gen = mk_raw_frame(1, 5, 1, fh1, empty_ops);
+    wal_gen = ps_append_bytes(prefix, f2_gen);
+    ok_gen_t = match decode_wal(wal_gen, true) {
+        #pCorruptWalFrame(1, msg) -> msg == "non-contiguous WAL generation",
+        _ -> false,
+    };
+    ok_gen_f = match decode_wal(wal_gen, false) {
+        #pCorruptWalFrame(1, msg) -> msg == "non-contiguous WAL generation",
+        _ -> false,
+    };
+
+    // 2. Broken prev_frame_hash chain on last frame, valid checksums
+    f2_prev = mk_raw_frame(1, 2, 1, blake3_hash([42]), empty_ops);
+    wal_prev = ps_append_bytes(prefix, f2_prev);
+    ok_prev_t = match decode_wal(wal_prev, true) {
+        #pCorruptWalFrame(1, msg) -> msg == "WAL hash chain broken (prev_frame_hash mismatch)",
+        _ -> false,
+    };
+    ok_prev_f = match decode_wal(wal_prev, false) {
+        #pCorruptWalFrame(1, msg) -> msg == "WAL hash chain broken (prev_frame_hash mismatch)",
+        _ -> false,
+    };
+
+    // 3. Unknown frame kind (9) on last frame, valid checksums
+    f2_kind = mk_raw_frame(9, 2, 1, fh1, empty_ops);
+    wal_kind = ps_append_bytes(prefix, f2_kind);
+    ok_kind = match decode_wal(wal_kind, true) {
+        #pCorruptWalFrame(1, msg) -> msg == "unknown WAL frame kind",
+        _ -> false,
+    };
+
+    // 4. Unknown WAL op tag (9) on last frame, valid checksums
+    bad_op_payload = encode_str("k2", push_le_bytes([], 1, 4).push(9));
+    f2_op = mk_raw_frame(1, 2, 1, fh1, bad_op_payload);
+    wal_op = ps_append_bytes(prefix, f2_op);
+    ok_op = match decode_wal(wal_op, true) {
+        #pCorruptWalFrame(1, msg) -> msg == "unknown WAL op tag",
+        _ -> false,
+    };
+
+    ok_gen_t && ok_gen_f && ok_prev_t && ok_prev_f && ok_kind && ok_op
+}
+
+/// Q280 + Q4: bad BLAKE3 checksum at tail still truncates when `truncate_torn_tail = true`, fails otherwise.
+local test_q280_bad_checksum_torn_tail_still_truncates() -> bool {
+    vs = mk_schema();
+    (hdr, hhash) = encode_wal_header(1, 0, vs.schema_hash);
+    r1 = store_row_set(store_row_new(), "id", #valInt(1));
+    r2 = store_row_set(store_row_new(), "id", #valInt(2));
+    (f1, fh1) = encode_wal_commit_frame(1, 1, hhash, [WalWriteEntry(key: "k1", op: #walPut(r1))]);
+    (f2, _fh2) = encode_wal_commit_frame(2, 1, fh1, [WalWriteEntry(key: "k2", op: #walPut(r2))]);
+
+    // Corrupted trailing frame BLAKE3 checksum
+    f2_bad_chk = flip_bit(f2, f2.len - 1);
+    wal_tail_chk = ps_append_bytes(ps_append_bytes(hdr, f1), f2_bad_chk);
+    ok_trunc = match decode_wal(wal_tail_chk, true) {
+        (dec is WalReplayDecoded) -> dec.frames.len == 1
+            && dec.truncated_tail
+            && dec.valid_byte_len == hdr.len + f1.len,
+        _ -> false,
+    };
+    ok_strict = match decode_wal(wal_tail_chk, false) {
+        #pCorruptWalFrame(1, msg) -> msg == "WAL frame BLAKE3 checksum mismatch",
+        _ -> false,
+    };
+
+    // Mid-log frame BLAKE3 checksum corruption must fail even in truncate mode
+    f1_bad_chk = flip_bit(f1, f1.len - 1);
+    wal_mid_chk = ps_append_bytes(ps_append_bytes(hdr, f1_bad_chk), f2);
+    ok_mid = match decode_wal(wal_mid_chk, true) {
+        #pCorruptWalFrame(0, msg) -> msg == "WAL frame BLAKE3 checksum mismatch",
+        _ -> false,
+    };
+
+    ok_trunc && ok_strict && ok_mid
+}
+
+/// T98(1): `#opOpen(":memory:", "bad")` exercises schema parser rather than file-backend path refusal.
+local test_t98_host_open_bad_schema_checked() -> bool {
+    (_, rv) = persist_registry_execute(persist_registry_new(), #opOpen, [#rtStr(":memory:"), #rtStr("bad")]);
+    match rv {
+        #rtAtom(#atomContractMismatch, msg) -> msg != "file backend not implemented" && msg.len > 0,
+        _ -> false,
+    }
+}
+
+/// Runs Q280/T98 regression checks plus full `format_wal_tests` and `host_tests`; returns `0` on pass.
+main() -> int {
+    b0 = if test_q280_valid_checksum_corrupt_tail_fails() then 0 else 1;
+    b1 = if test_q280_bad_checksum_torn_tail_still_truncates() then 0 else 2;
+    b2 = if test_t98_host_open_bad_schema_checked() then 0 else 4;
+    b3 = if test_format_codec_full() then 0 else 8;
+    b4 = if test_format_snapshot_full() then 0 else 16;
+    b5 = if test_format_wal_full() then 0 else 32;
+    b6 = if test_host_parse_zst_full() then 0 else 64;
+    b7 = if test_host_parse_specs_full() then 0 else 128;
+    b8 = if test_host_registry_full() then 0 else 256;
+    b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8
+}
