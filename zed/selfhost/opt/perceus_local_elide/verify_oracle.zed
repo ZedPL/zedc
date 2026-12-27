@@ -1,0 +1,494 @@
+//! Independent verification oracle helpers for `opt.perceus_local_elide.verify`.
+//!
+//! Deliberately shares zero analysis logic with planner modules: independently derives aligned layouts,
+//! structured region closures, per-function use tables, transitive escape chains, RC hazards, `sret` callee
+//! purity, RC filtering, and summary counters directly from `ZirModule` and `ModuleRcPlan`.
+
+import ds.id.{fill_ints};
+import opt.perceus_local_elide.types.{
+    ElideSite,
+    ElideStats,
+    MAX_SRET_BYTES,
+    MAX_STACK_LOCAL_ELEMS,
+    MAX_TYPE_DEPTH,
+    MIN_SRET_BYTES,
+    placement_stack_bytes,
+};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{ZirType};
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, PrimOp};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Independently collected region closure for a function body.
+struct OracleFnRegions {
+    all_regions: [RegionId],
+    else_regions: [RegionId],
+    theta_regions: [RegionId],
+    has_par_or_lam: bool,
+}
+
+/// Independently built per-function value use table (`node_id == -1` indicates a region result).
+struct OracleUseIndex {
+    rids: [RegionId],
+    nids: [NodeId],
+    slots: [int],
+    nexts: [int],
+    keys: [ValueId],
+    heads: [int],
+    mask: int,
+}
+
+/// Independent outcome of checking a candidate's frame-local escape chain.
+struct OracleChainOutcome { ok: bool, derived: [ValueId], alias_escaped: bool }
+
+/// Independent outcome of checking an `sret` callee function.
+struct OracleSretCheck { ok: bool, byte_size: int, return_value: ValueId }
+
+local oracle_pad(offset: int, align: int) -> int = if align <= 1 { offset } else {
+    (offset + align - 1) / align * align
+};
+
+local oracle_step_layout(pos: int, al: int, fsz: int, fal: int, cap_bytes: int) -> (int, int) = if fsz < 0
+    || fal <= 0 { (-1, 0) } else {
+    end_pos = oracle_pad(pos, fal) + fsz;
+    if end_pos > cap_bytes then (-1, 0) else (end_pos, if fal > al then fal else al)
+};
+
+local oracle_finish_layout(pos: int, al: int, cap_bytes: int) -> (int, int) = if pos < 0 { (-1, 0) } else {
+    total = oracle_pad(pos, al);
+    if total > cap_bytes then (-1, 0) else (total, al)
+};
+
+local oracle_type_layout(ty: ZirType, cap_bytes: int, depth: int) -> (int, int) = if depth > MAX_TYPE_DEPTH
+    || cap_bytes <= 0 { (-1, 0) } else {
+    match ty {
+        #unit -> (0, 1),
+        #bool -> (1, 1),
+        #f32 -> (4, 4),
+        #int -> (8, 8),
+        #f64 -> (8, 8),
+        #atomAny -> (8, 8),
+        #atomSym(_) -> (8, 8),
+        #tuple(ts) -> {
+            st = loop i {
+                initial .pos = 0;
+                initial .al = 1;
+                while pos >= 0 && i < ts.len;
+                (fsz, fal) = oracle_type_layout(ts[i], cap_bytes, depth + 1);
+                (pos', al') = oracle_step_layout(pos, al, fsz, fal, cap_bytes);
+            };
+            oracle_finish_layout(st.pos, st.al, cap_bytes)
+        },
+        #record(fs) -> {
+            st = loop i {
+                initial .pos = 0;
+                initial .al = 1;
+                while pos >= 0 && i < fs.len;
+                (fsz, fal) = oracle_type_layout(fs[i].ty, cap_bytes, depth + 1);
+                (pos', al') = oracle_step_layout(pos, al, fsz, fal, cap_bytes);
+            };
+            oracle_finish_layout(st.pos, st.al, cap_bytes)
+        },
+        _ -> (-1, 0),
+    }
+};
+
+local oracle_sum_inputs(m: ZirModule, ins: [ValueId], max_elems: int, cap_bytes: int) -> int = if ins.len == 0
+    || ins.len > max_elems { -1 } else {
+    st = loop i {
+        initial .pos = 0;
+        initial .al = 1;
+        while pos >= 0 && i < ins.len;
+        (fsz, fal) = match zir_edge_fact(m, ins[i]) {
+            #none -> (-1, 0),
+            #some(ef) -> oracle_type_layout(ef.ty, cap_bytes, 0),
+        };
+        (pos', al') = if fsz <= 0 then (-1, 0) else oracle_step_layout(pos, al, fsz, fal, cap_bytes);
+    };
+    (total, _) = oracle_finish_layout(st.pos, st.al, cap_bytes);
+    total
+};
+
+local oracle_agg_bytes(m: ZirModule, nid: NodeId, ins: [ValueId], cap_bytes: int, max_elems: int) -> int {
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    osz = if outs.len == 0 { -1 } else {
+        match zir_edge_fact(m, outs[0]) {
+            #none -> -1,
+            #some(ef) -> {
+                (sz, _) = oracle_type_layout(ef.ty, cap_bytes, 0);
+                sz
+            },
+        }
+    };
+    if osz > 0 then osz else oracle_sum_inputs(m, ins, max_elems, cap_bytes)
+}
+
+/// Independently computes the aligned byte size of an allocation node, or `-1` if ineligible.
+oracle_alloc_bytes(m: ZirModule, nid: NodeId, cap_bytes: int, max_elems: int) -> int = if nid < 0
+    || nid >= m.nodes.len { -1 } else {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    match m.nodes[nid].kind {
+        #prim(#arrayMake) -> oracle_sum_inputs(m, ins, max_elems, cap_bytes),
+        #prim(#tupleMake) -> oracle_agg_bytes(m, nid, ins, cap_bytes, max_elems),
+        #prim(#recordMake) -> oracle_agg_bytes(m, nid, ins, cap_bytes, max_elems),
+        _ -> -1,
+    }
+};
+
+/// Independently traverses all reachable structured regions of a function body.
+oracle_scan_fn_regions(m: ZirModule, root_rid: RegionId) -> OracleFnRegions {
+    st = loop {
+        initial .queue: [RegionId] = [root_rid];
+        initial .head = 0;
+        initial .seen: [RegionId] = [];
+        initial .ers: [RegionId] = [];
+        initial .trs: [RegionId] = [];
+        initial .par = false;
+        while head < queue.len;
+        rid = queue[head];
+        head' = head + 1;
+        if rid >= 0 && rid < m.regions.len && !contains_int(seen, rid) {
+            reg = m.regions[rid];
+            inn = loop i {
+                initial .q = queue;
+                initial .e = ers;
+                initial .t = trs;
+                initial .p = par;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    match m.nodes[nid].kind {
+                        #theta(b) -> {
+                            (q', t') = (q.push(b), t.push(b));
+                        },
+                        #gamma(sp) -> match zir_region_pool_slice(m, sp) {
+                            #none -> {},
+                            #some(rs) -> {
+                                q' = loop k {
+                                    initial .acc = q;
+                                    while k < rs.len;
+                                    acc*.push(rs[k]);
+                                }.acc;
+                            },
+                        },
+                        #elseHandle(b, arms_sp, def_arm) -> {
+                            empty_a: [ElseArm] = [];
+                            arms = match zir_else_arms(m, arms_sp) { #some(xs) -> xs, #none -> empty_a };
+                            a_st = loop k {
+                                initial .aq = q.push(b);
+                                initial .ae = e.push(b);
+                                while k < arms.len;
+                                h = arms[k].handler;
+                                (aq', ae') = (aq.push(h), ae.push(h));
+                            };
+                            (q', e') = match def_arm {
+                                #none -> (a_st.aq, a_st.ae),
+                                #some(dr) -> (a_st.aq.push(dr), a_st.ae.push(dr)),
+                            };
+                        },
+                        #parFork(_, _, _, _) -> {
+                            p' = true;
+                        },
+                        #parBool(_, _, _) -> {
+                            p' = true;
+                        },
+                        #dagSchedule(_, _, _) -> {
+                            p' = true;
+                        },
+                        #lambda(_, _, _) -> {
+                            p' = true;
+                        },
+                        _ -> {},
+                    };
+                };
+            };
+            (queue', seen', ers', trs', par') = (inn.q, seen.push(rid), inn.e, inn.t, inn.p);
+        };
+    };
+    OracleFnRegions(all_regions: st.seen, else_regions: st.ers, theta_regions: st.trs, has_par_or_lam: st.par)
+}
+
+local oracle_probe(keys: [ValueId], vid: ValueId, mask: int) -> int = loop {
+    initial .slot = bitAnd(vid * 1664525, mask);
+    while keys[slot] != -1 && keys[slot] != vid;
+    slot' = bitAnd(slot + 1, mask);
+}.slot;
+
+/// Independently builds a per-function use index across [regs.all_regions].
+oracle_build_use_index(m: ZirModule, regs: OracleFnRegions) -> OracleUseIndex {
+    raw = loop ri {
+        initial .vs: [ValueId] = [];
+        initial .rids: [RegionId] = [];
+        initial .nids: [NodeId] = [];
+        initial .slots: [int] = [];
+        while ri < regs.all_regions.len;
+        rid = regs.all_regions[ri];
+        reg = m.regions[rid];
+        r1 = loop k {
+            initial .v1 = vs;
+            initial .r1 = rids;
+            initial .n1 = nids;
+            initial .s1 = slots;
+            while k < reg.results.len;
+            v1*.push(reg.results[k]);
+            r1*.push(rid);
+            n1*.push(-1);
+            s1*.push(-1);
+        };
+        r2 = loop ni {
+            initial .v2 = r1.v1;
+            initial .r2 = r1.r1;
+            initial .n2 = r1.n1;
+            initial .s2 = r1.s1;
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni];
+            ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            r3 = loop si {
+                initial .v3 = v2;
+                initial .r3 = r2;
+                initial .n3 = n2;
+                initial .s3 = s2;
+                while si < ins.len;
+                v3*.push(ins[si]);
+                r3*.push(rid);
+                n3*.push(nid);
+                s3*.push(si);
+            };
+            (v2', r2', n2', s2') = (r3.v3, r3.r3, r3.n3, r3.s3);
+        };
+        (vs', rids', nids', slots') = (r2.v2, r2.r2, r2.n2, r2.s2);
+    };
+    cap = loop {
+        initial .p = 16;
+        while p < raw.vs.len * 2 + 1;
+        p' = p * 2;
+    }.p;
+    mask = cap - 1;
+    idx = loop i {
+        initial .ks = fill_ints(cap, -1);
+        initial .hs = fill_ints(cap, -1);
+        initial .nx: [int] = [];
+        while i < raw.vs.len;
+        v = raw.vs[i];
+        slot = oracle_probe(ks, v, mask);
+        nx*.push(hs[slot]);
+        ks' = ks.set(slot, v);
+        hs' = hs.set(slot, i);
+    };
+    OracleUseIndex(
+        rids: raw.rids,
+        nids: raw.nids,
+        slots: raw.slots,
+        nexts: idx.nx,
+        keys: idx.ks,
+        heads: idx.hs,
+        mask:,
+    )
+}
+
+local oracle_is_safe_read(op: PrimOp, slot: int) -> bool = slot == 0
+    && match op {
+        #arrayGet -> true,
+        #arrayLen -> true,
+        #recordGet(_) -> true,
+        #tupleGet(_) -> true,
+        _ -> false,
+    };
+
+local oracle_is_safe_update(op: PrimOp, slot: int) -> bool = slot == 0
+    && match op { #arraySet -> true, #recordWith(_) -> true, _ -> false };
+
+/// Independently verifies that [root_vid] and all derived `#arraySet`/`#recordWith` values remain frame-local
+/// using [uidx].
+oracle_verify_escape_chain(m: ZirModule, uidx: OracleUseIndex, root_vid: ValueId) -> OracleChainOutcome {
+    st = loop {
+        initial .derived: [ValueId] = [root_vid];
+        initial .work: [ValueId] = [root_vid];
+        initial .ok = true;
+        initial .alias_esc = false;
+        while work.len > 0 && ok;
+        (rest, cur_v) = work.pop();
+        is_root = cur_v == root_vid;
+        slot0 = oracle_probe(uidx.keys, cur_v, uidx.mask);
+        head0 = if uidx.keys[slot0] == cur_v then uidx.heads[slot0] else -1;
+        inn = loop {
+            initial .u = head0;
+            initial .dr = derived;
+            initial .wk = rest;
+            initial .uok = true;
+            initial .aesc = alias_esc;
+            while u >= 0 && uok;
+            nid = uidx.nids[u];
+            si = uidx.slots[u];
+            if nid < 0 {
+                (uok', aesc') = (false, !is_root);
+            } else {
+                match m.nodes[nid].kind {
+                    #prim(op) -> if oracle_is_safe_read(op, si) {
+                        // Read-only projection on slot 0.
+                    } else if oracle_is_safe_update(op, si) {
+                        outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                        if outs.len != 1 {
+                            (uok', aesc') = (false, true);
+                        } else if !contains_int(dr, outs[0]) {
+                            (dr', wk') = (dr.push(outs[0]), wk.push(outs[0]));
+                        };
+                    } else {
+                        (uok', aesc') = (false, !is_root);
+                    },
+                    _ -> {
+                        (uok', aesc') = (false, !is_root);
+                    },
+                };
+            };
+            u' = uidx.nexts[u];
+        };
+        (derived', work', ok', alias_esc') = (inn.dr, inn.wk, inn.uok, inn.aesc);
+    };
+    OracleChainOutcome(ok: st.ok, derived: st.derived, alias_escaped: st.alias_esc)
+}
+
+local oracle_ops_hazard(ops: [RcOp], vals: [ValueId]) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] {
+        #tryReuse(v, _) -> contains_int(vals, v),
+        #restitute(v, _, _) -> contains_int(vals, v),
+        #dismantleTake(v, _, _, d) -> contains_int(vals, v) || contains_int(vals, d),
+        #dropResidual(v, _) -> contains_int(vals, v),
+        _ -> false,
+    };
+}.hit;
+
+/// Independently checks [regs] in [rc] for any reuse/restitute/dismantle hazard touching [vals].
+oracle_has_rc_hazard(rc: ModuleRcPlan, regs: [RegionId], vals: [ValueId]) -> bool = loop ri {
+    initial .hit = false;
+    while ri < regs.len && !hit;
+    hit' = match rc_plan_region(rc, regs[ri]) {
+        #none -> false,
+        #some(rp) -> oracle_ops_hazard(rp.entry_ops, vals)
+            || oracle_ops_hazard(rp.exit_ops, vals)
+            || loop ni {
+                initial .nh = false;
+                while ni < rp.node_order.len && !nh;
+                nh' = match rc_plan_node(rc, rp.node_order[ni]) {
+                    #none -> false,
+                    #some(np) -> oracle_ops_hazard(np.pre, vals) || oracle_ops_hazard(np.post, vals),
+                };
+            }.nh,
+    };
+}.hit;
+
+/// Independently verifies that [callee] is a sound `sret` target and computes its aligned size.
+oracle_check_sret_callee(m: ZirModule, orig_rc: ModuleRcPlan, callee: FuncId) -> OracleSretCheck {
+    if callee < 0
+        || callee >= m.funcs.len
+        || zir_is_cryptosafe_func(m, callee)
+        || zir_is_memoized_func(m, callee) {
+        OracleSretCheck(ok: false, byte_size: -1, return_value: -1)
+    } else {
+        body = m.funcs[callee].body;
+        if body < 0 || body >= m.regions.len || m.regions[body].results.len != 1 {
+            OracleSretCheck(ok: false, byte_size: -1, return_value: -1)
+        } else {
+            rv = m.regions[body].results[0];
+            def_nid = if rv >= 0 && rv < m.values.len {
+                match m.values[rv].origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 }
+            } else { -1 };
+            sz = oracle_alloc_bytes(m, def_nid, MAX_SRET_BYTES, MAX_STACK_LOCAL_ELEMS * 2);
+            if sz < MIN_SRET_BYTES || sz > MAX_SRET_BYTES {
+                OracleSretCheck(ok: false, byte_size: sz, return_value: rv)
+            } else {
+                regs = oracle_scan_fn_regions(m, body);
+                pure_ok = !regs.has_par_or_lam
+                    && regs.else_regions.len == 0
+                    && !oracle_has_rc_hazard(orig_rc, regs.all_regions, [rv])
+                    && loop ri {
+                        initial .ok = true;
+                        while ri < regs.all_regions.len && ok;
+                        rid = regs.all_regions[ri];
+                        reg = m.regions[rid];
+                        ok' = loop ni {
+                            initial .nok = true;
+                            while ni < reg.nodes.len && nok;
+                            nid = reg.nodes[ni];
+                            nd = m.nodes[nid];
+                            call_ok = match nd.kind {
+                                #apply(#direct(c)) -> c != callee,
+                                #apply(#indirect) -> false,
+                                _ -> true,
+                            };
+                            ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                            use_ok = loop si {
+                                initial .sok = true;
+                                while si < ins.len && sok;
+                                if get_int(ins, si, -1) == rv {
+                                    sok' = match nd.kind {
+                                        #returnNode -> si == 0 && rid == body,
+                                        #prim(op) -> oracle_is_safe_read(op, si),
+                                        _ -> false,
+                                    };
+                                };
+                            }.sok;
+                            nok' = call_ok && use_ok;
+                        }.nok;
+                    }.ok;
+                OracleSretCheck(ok: pure_ok, byte_size: sz, return_value: rv)
+            }
+        }
+    }
+}
+
+/// Independently strips `#dup`/`#drop` of [vals] from [ops].
+oracle_strip_rc_ops(ops: [RcOp], vals: [ValueId]) -> [RcOp] = loop i {
+    initial .out: [RcOp] = [];
+    while i < ops.len;
+    op = ops[i];
+    keep = match op { #dup(v) -> !contains_int(vals, v), #drop(v) -> !contains_int(vals, v), _ -> true };
+    if keep {
+        out*.push(op);
+    };
+}.out;
+
+/// Independently accumulates one [ElideSite] into [st].
+oracle_accum_stats(st: ElideStats, s: ElideSite) -> ElideStats {
+    rc_el = match s.witness { #some(pr) -> pr.dups_elided + pr.drops_elided, #none -> 0 };
+    sb = placement_stack_bytes(s.placement, s.byte_size);
+    match s.placement {
+        #regFrame -> st with {
+            reg_frame_promoted = st.reg_frame_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+        },
+        #stackLocalArray -> st with {
+            stack_arrays_promoted = st.stack_arrays_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+            stack_bytes_committed = st.stack_bytes_committed + sb,
+        },
+        #stackLocalStruct -> st with {
+            stack_structs_promoted = st.stack_structs_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+            stack_bytes_committed = st.stack_bytes_committed + sb,
+        },
+        #sretCallerStack -> st with {
+            sret_calls_promoted = st.sret_calls_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+            stack_bytes_committed = st.stack_bytes_committed + sb,
+        },
+        #heapRcFallback -> st with { declined_sites = st.declined_sites + 1 },
+    }
+}
