@@ -353,25 +353,26 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
 
 ### 8.5 Unified Packed Primitive, Hurwitz Algebra, `@unboxed`, and `@dense` Arrays
 
-**Target Normative Design (Planned — not yet implemented in the current compiler).** *Current compiler status:* the current self-hosted compiler stores `[bool]`, `[u8]`, `[u16]`, `[u32]`, `[f32]`, `[f64]`, and `[int]` elements in uniform 8-byte slots; `@dense`, Hurwitz array types (`[complex(T)]`, `[quat(T)]`, `[oct(T)]`), sub-byte float types (`f4`), float range bounds (`f32[lo..=hi]`), `@borrowed` slice FFI, and diagnostic `E_DENSE_ELEM_PTR_BORROW` are target specifications not yet accepted by the current parser/typechecker.
-
-Under the target lowering model, every primitive numeric type, all three higher Hurwitz normed division algebras (`complex`, `quat`, `oct`), flat `@unboxed` structs, and opt-in `@dense` bit-packed arrays lower directly to contiguous unboxed storage (`elem_rc = 0`, **0 per-element heap allocations and 0 per-element Perceus RC ops**; only the array header is reference-counted):
+**Normative.** Every primitive numeric type, all three higher Hurwitz normed division algebras (`complex`, `quat`, `oct`), flat `@unboxed` structs, and opt-in word-granularity `@dense` bit-packed arrays lower directly to contiguous unboxed storage (`elem_rc = 0`, **0 per-element heap allocations and 0 per-element Perceus RC ops**; only the array header is reference-counted):
 
 | Array Element Family | Default Stride / Align | Backing Layout & Semantics |
 |---|---|---|
-| Sub-byte (`[bool]`, `[f4]`/`[fp4]`/`[nf4]`, `[u1..u7]`, `[i1..i7]`, `int[lo..=hi]` `<= 8b`) | **1 B** / 1 B | Default byte-addressable flat storage (single-instruction load/store, SIMD byte lanes, direct C FFI) |
+| Sub-byte — **Option A default** (`[bool]`, `[f4]`/`[fp4]`/`[nf4]`, `[u1..u7]`, `[i1..i7]`, `int[0..=255]` / `int[lo..=hi]` `<= 8b`) | **1 B** / 1 B | Option A byte-addressable flat storage (single-instruction load/store, SIMD byte lanes, direct C FFI) |
 | 8-bit (`[u8]`, `[i8]`, `[f6e2m3]`, `[f6e3m2]`, `[f8*]`, `[e8m0]`) | **1 B** / 1 B | Exact 1-byte flat width; vector-aligned backing buffer |
 | 16-bit (`[u9..u16]`, `[i9..i16]`, `[f16]`, `[bf16]`, `int[lo..=hi]` `9..=16b`) | **2 B** / 2 B | Exact 2-byte flat width; vector-aligned backing buffer |
 | 32-bit (`[u17..u32]`, `[i17..i32]`, `[f32]`, `[tf32]`, `int[lo..=hi]` `17..=32b`) | **4 B** / 4 B | Exact 4-byte width (`S1_ARR_AUX_PACKED_F32` for `[f32]`, `2×` density vs 8 B slots) |
-| 64-bit / 128-bit (`[u33..u64]`, `[i33..i64]`, `[f64]`; `[u65..u128]`, `[i65..i128]`, `[f128]`) | **8 B** / 8 B; **16 B** / 16 B | Exact 8-byte (`S1_ARR_AUX_FLAT`) and 16-byte flat widths (includes `33..=128b` ranged `int`) |
+| 64-bit / 128-bit (`[u33..u64]`, `[i33..i64]`, `[f64]`, `[int]`; `[u65..u128]`, `[i65..i128]`, `[f128]`) | **8 B** / 8 B; **16 B** / 16 B | Exact 8-byte (`S1_ARR_AUX_FLAT`) and 16-byte flat widths (includes `33..=128b` ranged `int`) |
 | Hurwitz `[complex(T)]` (`2×` scalar width) | `2 * sizeof(T)` / `alignof(T)` | Contiguous `(re, im)` pairs: `[complex(f32)]` = 8 B, `[complex(f64)]` = 16 B |
 | Hurwitz `[quat(T)]` (`4×` scalar width) | `4 * sizeof(T)` / `alignof(T)` | Contiguous `(w, i, j, k)`: `[quat(f32)]` = 16 B (128b SIMD), `[quat(f64)]` = 32 B |
 | Hurwitz `[oct(T)]` (`8×` scalar width) | `8 * sizeof(T)` / `alignof(T)` | Contiguous `(e0..e7)`: `[oct(f32)]` = 32 B, **`[oct(f64)]` = 64 B** (exact 64 B cache line) |
 | Flat `@unboxed` struct `[S]` | `sizeof(S)` / `alignof(S)` | Inline AoS (`S1_ARR_AUX_UNBOXED`, transitive non-RC scalar/Hurwitz/unboxed fields only) |
-| Opt-in `@dense [T]` (`@dense [bool]`, `@dense [f4]`, `@dense [int[0..=7]]`, `W`-bit) | Exact **`W` bits** (align 1 B) | Tight LSB-first bit packing: `bit_pos = idx * W`, `backing_bytes = (len * W + 7) >> 3` |
+| Opt-in word-granularity `@dense [T]` (`@dense [bool]`, `@dense [f4]`, `@dense [int[0..=7]]`, `W`-bit) | Exact **`W` bits** (align `word_bytes`) | LSB-first `bit_pos = idx * W`, `logical_bytes = (len * W + 7) >> 3`, owned word-rounded backing (`data_words` for `W \| word_bits`; `data_words + 1` zero guard word for non-pow2 `W <= word_bits`), canonical tail-zero ([5.9b](../05-compilation-and-runtime/09-dense-bitpacked-word-abi.md)) |
 
-1. **Unified byte-default packing and Hurwitz / `@unboxed` inline AoS:** Default `[T]` over sub-byte primitives (`bool`, `f4`/`fp4`/`nf4`, `u1..u7`, `i1..i7`, and ranged `int[lo..=hi]` fitting in `<= 8` bits) uses a **1-byte** stride so indexing avoids bit-shift/mask overhead and stays directly byte-addressable for SIMD and C FFI; all wider primitives use their exact `1`/`2`/`4`/`8`/`16` B widths. All three higher Hurwitz normed division algebras (`[complex(T)]` `2×`, `[quat(T)]` `4×`, `[oct(T)]` `8×` — e.g. `[oct(f64)]` = 64 B cache line) and `@unboxed` structs pack inline in contiguous AoS buffers with `elem_rc = 0` and natural alignment, enabling zero-copy `(const T *ptr, size_t len)` borrowing across `@foreign("c", ...)` calls ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
-2. **Opt-in `@dense` exact bit-width packing:** Writing `@dense [T]` opts into exact bit-width storage (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \max(1, \lceil \log_2(\text{hi} - \text{lo} + 1) \rceil)`$ for ranged `int[lo..=hi]`). Element `idx` resides at LSB-first bit offset **`bit_pos = idx * W`** inside a buffer of **`backing_bytes = (len * W + 7) >> 3`** bytes with unused trailing bits in the final byte canonicalized to `0` (`elem_rc = 0`). Borrowing `@dense [T]` across C FFI as a typed element pointer `(const T *, size_t)` is **statically rejected at compile time**; `@borrowed` on `@dense [T]` lowers strictly to a raw-byte read-only slice `(const uint8_t *ptr, size_t byte_len)` ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+1. **Option A 1 B sub-byte default, exact `1/2/4/8/16 B` primitives, Hurwitz algebras, and `@unboxed` inline AoS:** Under **Option A**, default `[T]` over sub-byte primitives (`bool`, `f4`/`fp4`/`nf4`, `u1..u7`, `i1..i7`, `int[0..=255]`, and any ranged `int[lo..=hi]` fitting in `<= 8` bits) uses a **1-byte** stride so indexing avoids bit-shift/mask overhead and stays directly byte-addressable for SIMD and C FFI; all wider primitives use their exact `1`/`2`/`4`/`8`/`16` B widths. All three higher Hurwitz normed division algebras (`[complex(T)]` `2×`, `[quat(T)]` `4×`, `[oct(T)]` `8×` — e.g. `[oct(f64)]` = 64 B cache line) and `@unboxed` structs pack inline in contiguous AoS buffers with `elem_rc = 0` and natural alignment, enabling zero-copy `(const T *ptr, size_t len)` borrowing across `@foreign("c", ...)` calls ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+2. **Opt-in word-granularity `@dense [T]` with owned-memory word rounding and `+1` zero guard word:** Writing `@dense [T]` opts into exact bit-width storage (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \max(1, \lceil \log_2(\text{hi} - \text{lo} + 1) \rceil)`$ for ranged `int[lo..=hi]`, `elem_rc = 0`). Element `idx` resides at LSB-first bit offset **`bit_pos = idx * W`** with FFI payload length **`logical_bytes = (len * W + 7) >> 3`**, backed by **owned native words** (`word_bits = 64` on 64-bit CPUs/Wasm, `32` on 32-bit MCUs/GPUs, `8` on AVR8; `word_bytes = word_bits >> 3`; `buffer_align = word_bytes`; `data_words = ceil(len * W / word_bits)`):
+   - **Zero-guard power-of-two widths (`W | word_bits`):** When `len > 0` and `W` divides `word_bits` (e.g. `W = 1` for `@dense [bool]`, `W = 2`, `W = 4` for `@dense [f4]`), `alloc_words = data_words` (`0` guard words) because every element lies strictly inside one aligned word.
+   - **`+1` zero guard word for non-power-of-two widths (`W <= word_bits`):** When `len > 0` and `W` does not divide `word_bits` (e.g. `W = 3` for `@dense [int[0..=7]]`, `W = 5..7, 9..63`), `alloc_words = data_words + 1` (or `data_words + ceil((W - 1) / word_bits)` when `W > word_bits` on narrow-word targets), guaranteeing zero out-of-bounds reads for branchless 2-word aligned loads and single unaligned `u64` loads (`W <= 57`). Stores guard the high-word write on `bit_off + W > word_bits`, so valid writes (`idx < len`) never touch the guard word.
+   - **Canonical tail-zero invariant & raw-byte FFI:** Every bit at global index `b >= len * W` in the final data word and guard word(s) is strictly `0`, enabling mask-free word-wide `==`, `hash`, `popcount`, and bitwise `and`/`or`/`xor`. Borrowing `@dense [T]` across C FFI as a typed element pointer `(const T *, size_t)` is **statically rejected at compile time** (`E_DENSE_ELEM_PTR_BORROW`); `@borrowed` on `@dense [T]` lowers strictly to a raw-byte read-only slice `(const uint8_t *ptr, size_t byte_len)` where `byte_len == logical_bytes` (excluding private word padding and the guard word; full proofs and per-ISA lowering matrix in [5.9b](../05-compilation-and-runtime/09-dense-bitpacked-word-abi.md) and [5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
 3. **Native `f32` hardware ops and cross-target SIMD auto-vectorization:** Scalar `f32` arithmetic emits native 32-bit IEEE 754 instructions (`addss`/`subss`/`mulss`/`divss`/`sqrtss`/`vfmadd231ss`/`ucomiss` on x86-64; `fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`/`fmadd`/`fcmp` on ARM64 `s`-registers) without promoting to `f64` or double-rounding. Counted unit-stride loops over contiguous packed buffers (such as `S1_ARR_AUX_PACKED_F32`) with proven bounds auto-vectorize into native SIMD lanes (vector body + scalar cleanup tail for `len mod VL`, or VLA `vsetvli` strip-mining on RVV):
 
 | Target Architecture | Vector Width | Strict IEEE Vector Ops (`a * b + c` uncontracted) | Explicit `fma` or `@approx`-Gated FMA |
@@ -383,22 +384,22 @@ Under the target lowering model, every primitive numeric type, all three higher 
 
 4. **`@approx`-gated FMA contraction discipline:** Under strict IEEE 754 default (§1), auto-vectorizing unannotated `a[i] * b[i] + c[i]` **MUST NOT** contract the multiply and add into a single-rounding FMA, because single-rounding FMA differs from two-rounding `fl(fl(a * b) + c)`; the vectorizer emits separate multiply and add vector instructions (`fmul.4s` + `fadd.4s`, `vmulps` + `vaddps`, `vfmul.vv` + `vfadd.vv`, `f32x4.mul` + `f32x4.add`). Explicit `fma(a[i], b[i], c[i])` lowers directly to single-rounding IEEE FMA where supported (`fmla.4s` / `vfmadd231ps` / `vfmacc.vv`), while contracting written `a[i] * b[i] + c[i]` (or reassociating horizontal reductions) is admitted **exclusively under `@approx(...)`** once `zed-verify` discharges the stated error budget (§4).
 
-<pre><code><i>// Compiles today (bounds-safe strict IEEE saxpy &amp; [bool] alias):</i>
-<b>type</b> MaskBytes  = [<b>bool</b>];
-saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] {
-    n = <b>if</b> xs.len &lt; ys.len <b>then</b> xs.len <b>else</b> ys.len;
-    <b>for</b> i <b>in</b> 0..&lt;n { a * xs[i] + ys[i] }
-}
+<pre><code><i>// Normative surface types: Option A 1 B [bool], 64 B cache-line [oct(f64)], and word-granularity @dense:</i>
+<b>type</b> MaskBytes  = [<b>bool</b>];                     <i>// Option A: 1 B/elem (direct byte loads &amp; SIMD byte lanes)</i>
+<b>type</b> OctCache   = [oct(<b>f64</b>)];                 <i>// 64 B/elem (8 x 8 B = 1 CPU cache line)</i>
+<b>type</b> BitMask    = <b><i>@dense</i></b> [<b>bool</b>];              <i>// W = 1 (pow2): alloc_words = data_words (0 guard words)</i>
+<b>type</b> NibbleWts  = <b><i>@dense</i></b> [<b>f4</b>];                <i>// W = 4 (pow2): alloc_words = data_words (0 guard words)</i>
+<b>type</b> OctalCodes = <b><i>@dense</i></b> [<b>int</b>[0..=7]];        <i>// W = 3 (non-pow2): alloc_words = data_words + 1 guard word</i>
 
-<i>// Target design syntax (planned — not yet accepted by the current compiler):</i>
-<i>// type OctCache   = [oct(f64)];                 // 64 B/elem (8 x 8 B = 1 CPU cache line)</i>
-<i>// type BitMask    = @dense [bool];              // W = 1: bit_pos = idx, bytes = (len + 7) &gt;&gt; 3</i>
-<i>// type NibbleWts  = @dense [f4];                // W = 4: bit_pos = idx * 4, bytes = (len * 4 + 7) &gt;&gt; 3</i>
-<i>// type OctalCodes = @dense [int[0..=7]];        // W = 3: bit_pos = idx * 3, bytes = (len * 3 + 7) &gt;&gt; 3</i>
-<i>// saxpyFast(a: f32[-1024.0..=1024.0], xs: [f32[-1024.0..=1024.0]], ys: [f32[-1024.0..=1024.0]]) -&gt; [f32] {</i>
-<i>//     n = if xs.len &lt; ys.len then xs.len else ys.len;</i>
-<i>//     for i in 0..&lt;n { @approx(relErr: 1e-6) (a * xs[i] + ys[i]) }</i>
-<i>// }</i></code></pre>
+<i>// Packed 4 B [f32] (`S1_ARR_AUX_PACKED_F32`): shared size `n` proves both `xs[i]` and `ys[i]` total:</i>
+saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>; n], ys: [<b>f32</b>; n]) -&gt; [<b>f32</b>; n] = <b>for</b> i <b>in</b> 0..&lt;n { a * xs[i] + ys[i] };
+saxpyFast(
+    a: <b>f32</b>[-1024.0..=1024.0],
+    xs: [<b>f32</b>[-1024.0..=1024.0]; n],
+    ys: [<b>f32</b>[-1024.0..=1024.0]; n],
+) -&gt; [<b>f32</b>; n] = <b>for</b> i <b>in</b> 0..&lt;n { <b><i>@approx</i></b>(relErr: 1e-6) (a * xs[i] + ys[i]) };</code></pre>
+
+> **Normative Contract vs. Incremental Front-End Lowering:** This section specifies the normative language surface and memory-layout contract. The runtime ABI metadata (`S1_ARR_AUX_PACKED`, `S1_ARR_AUX_DENSE`, `S1_ARR_AUX_UNBOXED`, `S1_ARR_AUX_PACKED_F32`), word-granularity `@dense` bit-pack engine (`zed/prelude/rt_core/abi_layout.zed`, `zed/prelude/rt_core/rt_packed_dense.zed`), and per-ISA word lowering modules (`dense_word*_lower.zed`) implement this layout directly; until full front-end type/parser lowering is wired for every surface form (`@dense [T]`, `[complex(T)]`/`[quat(T)]`/`[oct(T)]`, `[f4]`, float range brackets `f32[lo..=hi]`, `@borrowed`, `E_DENSE_ELEM_PTR_BORROW`, and sub-8-byte default array specialization), bootstrap front-end builds may reject those surface annotations or store unspecialized arrays (`[bool]`, `[u8]`, `[u16]`, `[u32]`, `[f32]`, `[f64]`, `[int]`) in uniform 8-byte slots without altering logical value semantics.
 
 ---
 
