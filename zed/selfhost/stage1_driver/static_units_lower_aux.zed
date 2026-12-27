@@ -1,0 +1,327 @@
+//! Auxiliary helpers for physical-unit lowering, shape equivalence, scalar `.to`/comparison/`min`/`max`
+//! lowering, and small-function AST inlining unit guard (`S308`, `S309`, `S311`, `S319`, `PortCaps = []`,
+//! zero `mod_graph` dep) shared by `static_units_lower_shape.zed` and `static_units_lower.zed`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{ExprId, PatId, TypeId};
+import syntax.ast.side.{arena_type_facets};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.s1_types.{s1_is_int_compat};
+import stage1_driver.static_units_algebra.{
+    alg_emit_unit_cmp,
+    alg_emit_unit_minmax,
+    alg_emit_unit_rescale,
+    alg_extract_unit_text,
+    alg_unit_equiv_key,
+};
+import stage1_driver.static_units_infer.{
+    build_caller_unit_table_for_expr_mt,
+    infer_expr_shape_in_tbl,
+    infer_expr_unit_in_tbl,
+};
+import stage1_driver.static_units_infer_chk.{us_has_units};
+import stage1_driver.static_units_infer_types.{CallerUnitTable, u_opt_i};
+import stage1_driver.static_units_table.{build_unit_mod_tbl};
+import stage1_driver.static_units_table_shape.{
+    UShape,
+    UnitModTbl,
+    u_shape_of_ty_tbl,
+    u_unwrap_decl,
+    us_scalar,
+    us_zero,
+};
+import stage1_driver.types.{CompileErr, FnSig, StructLayout};
+
+local type Str = Utf8String;
+
+/// Returns `true` iff every unit-carrying position in [dst] is already equivalent to [src].
+aux_us_shape_equiv(src: UShape, dst: UShape, d: int) -> bool = if d <= 0 || !us_has_units(dst, d) {
+    true
+} else {
+    d1 = d - 1;
+    match (src, dst) {
+        (#scalar(su), #scalar(du)) -> du == ""
+            || su == ""
+            || alg_unit_equiv_key(su) == alg_unit_equiv_key(du),
+        (#arr(se), #arr(de)) -> aux_us_shape_equiv(se, de, d1),
+        (#map(sk, sv), #map(dk, dv)) -> aux_us_shape_equiv(sk, dk, d1) && aux_us_shape_equiv(sv, dv, d1),
+        (#tuple(ss), #tuple(ds)) -> ss.len == ds.len
+            && loop k {
+                initial .ok = true;
+                while k < ss.len && ok;
+                ok' = aux_us_shape_equiv(ss[k], ds[k], d1);
+            }.ok,
+        (#fields(sf), #fields(df)) -> loop k {
+            initial .ok = true;
+            initial ks = df.keys();
+            while k < ks.len && ok;
+            ok' = match sf.get(ks[k]) {
+                #notFound -> true,
+                sv -> aux_us_shape_equiv(sv, df.get(ks[k]) else #notFound -> us_zero(), d1),
+            };
+        }.ok,
+        (#atoms(sa), #atoms(da)) -> loop k {
+            initial .ok = true;
+            initial ks = sa.keys();
+            while k < ks.len && ok;
+            ok' = match da.get(ks[k]) {
+                #notFound -> true,
+                ds -> {
+                    ss = sa.get(ks[k]) else #notFound -> [];
+                    loop j {
+                        initial .p = true;
+                        while j < ss.len && j < ds.len && p;
+                        p' = aux_us_shape_equiv(ss[j], ds[j], d1);
+                    }.p
+                },
+            };
+        }.ok,
+        (#struct(sa), #struct(sb)) -> sa == sb,
+        _ -> false,
+    }
+};
+
+local body_has_unit_risk(a: AstArena, eid: ExprId, d: int) -> bool = if eid < 0 || d <= 0 { true } else {
+    d1 = d - 1;
+    match arena_expr(a, eid) {
+        (#withFacet(_) | #without(_) | #call(_) | #methodCall(_) | #mutMethodCall(_)) -> true,
+        #annotated(an) -> body_has_unit_risk(a, an.expr, d1),
+        #tuple(es) -> loop k {
+            initial .h = false;
+            while k < es.len && !h;
+            h' = body_has_unit_risk(a, gi(es, k, -1), d1);
+        }.h,
+        #unary(u) -> body_has_unit_risk(a, u.operand, d1),
+        #binary(b) -> body_has_unit_risk(a, b.lhs, d1) || body_has_unit_risk(a, b.rhs, d1),
+        #if(fi) -> body_has_unit_risk(a, fi.cond, d1)
+            || body_has_unit_risk(a, fi.then_branch, d1)
+            || match fi.else_branch { #none -> false, eb -> body_has_unit_risk(a, eb, d1) },
+        #field(f) -> body_has_unit_risk(a, f.receiver, d1),
+        #block(blk) -> loop k {
+            initial .h = match blk.tail { #none -> false, te -> body_has_unit_risk(a, te, d1) };
+            while k < blk.stmts.len && !h;
+            h' = match arena_stmt(a, gi(blk.stmts, k, -1)) {
+                #bind(sb) -> !(sb.ty is #none) || body_has_unit_risk(a, sb.value, d1),
+                _ -> true,
+            };
+        }.h,
+        _ -> false,
+    }
+};
+
+local unwrap_body_name(a: AstArena, it: StringInterner, eid: ExprId) -> Str = match arena_expr(a, eid) {
+    #name(s) -> interner_resolve_or_empty(it, s),
+    #annotated(an) -> unwrap_body_name(a, it, an.expr),
+    #tuple(es) -> if es.len == 1 then unwrap_body_name(a, it, gi(es, 0, -1)) else "",
+    _ -> "",
+};
+
+/// Returns `true` iff direct AST inlining of [sig] (`try_inline_fast_v3_call` / `try_inline_scalar_ctor`)
+/// could bypass physical-unit conversions, comparisons, typed bindings, or struct field units (`S309`).
+/// Preserves trivial bare-parameter identities `f(x) = x` when call-site rescaling already matches `ret_ty`.
+aux_v3_sig_has_unsafe_units(ro: LowerRo, sig: FnSig) -> bool = if ro.unit_scan_skip || sig.decl_id < 0 {
+    false
+} else {
+    ud = u_unwrap_decl(ro.arena, sig.decl_id);
+    (ps, rt_o, bid) = match arena_decl(ro.arena, ud) {
+        #function(f) -> (f.params, f.ret_ty, f.body),
+        #method(m) -> (m.params, m.ret_ty, m.body),
+        _ -> ([], #none, -1),
+    };
+    if bid < 0 { false } else {
+        mt = build_unit_mod_tbl(ro.arena, ro.it, ro.mod_env.struct_canon);
+        ret_s = match rt_o { #none -> us_zero(), rt -> u_shape_of_ty_tbl(ro.arena, ro.it, mt, rt, 12) };
+        bnm = unwrap_body_name(ro.arena, ro.it, bid);
+        is_safe_id = bnm != ""
+            && loop k {
+                initial .ok = false;
+                while k < ps.len && !ok;
+                if interner_resolve_or_empty(ro.it, ps[k].name) == bnm {
+                    pu = u_shape_of_ty_tbl(ro.arena, ro.it, mt, u_opt_i(ps[k].ty), 12);
+                    ru = us_scalar(ret_s);
+                    ok' = pu is #scalar(_)
+                        && (ru == "" || alg_unit_equiv_key(us_scalar(pu)) == alg_unit_equiv_key(ru));
+                };
+            }.ok;
+        if is_safe_id { false } else {
+            p_has = loop k {
+                initial .h = false;
+                while k < ps.len && !h;
+                h' = us_has_units(u_shape_of_ty_tbl(ro.arena, ro.it, mt, u_opt_i(ps[k].ty), 12), 12);
+            }.h;
+            s_has = match ret_s {
+                #struct(sn) -> us_has_units(#fields(mt.struct_fields.get(sn) else #notFound -> Map()), 12),
+                _ -> false,
+            };
+            p_has || us_has_units(ret_s, 12) || s_has || body_has_unit_risk(ro.arena, bid, 24)
+        }
+    }
+};
+
+/// Returns the first non-punned expression ID in [args], or [fallback] if none.
+aux_first_arg_eid(args: [CallArg], fallback: ExprId) -> ExprId = loop k {
+    initial .eid = fallback;
+    while k < args.len && eid < 0;
+    eid' = match args[k].value { #none -> eid, ev -> ev };
+}.eid;
+
+/// Resolves the inferred [UShape] of call argument [arg] (including punned labels) in [tbl].
+aux_arg_shape_in_tbl(ro: LowerRo, tbl: CallerUnitTable, arg: CallArg) -> UShape = match arg.value {
+    #none -> match tbl.pun_u.get(arg.span.start.raw) {
+        #notFound -> match arg.label {
+            #none -> us_zero(),
+            ls -> tbl.top_vu.get(interner_resolve_or_empty(ro.it, ls)) else #notFound -> us_zero(),
+        },
+        u -> u,
+    },
+    ev -> infer_expr_shape_in_tbl(ro, tbl, ev),
+};
+
+local scalar_num_pair(lhs: LowerVal, rhs: LowerVal) -> bool = match (lhs, rhs) {
+    (#val(_, lt), #val(_, rt)) -> (lt is #f64 || s1_is_int_compat(lt))
+        && (rt is #f64 || s1_is_int_compat(rt)),
+    _ -> false,
+};
+
+local ty_may_have_units(oro: LowerRo, t: TypeId, d: int) -> bool = if t < 0 || d <= 0 { false } else {
+    !(arena_type_facets(oro.arena, t) is #none)
+        || match arena_ty(oro.arena, t) {
+            #name(ns) -> ns.len > 1
+                || ns.len == 1
+                    && {
+                        nm = interner_resolve_or_empty(oro.it, ns[0]);
+                        oro.mod_env.aliases.contains(nm) || oro.mod_env.alias_canon.contains(nm)
+                    },
+            (#array(_) | #tuple(_) | #record(_) | #atomApply(_) | #or(_) | #apply(_)) -> true,
+            #range(tr) -> ty_may_have_units(oro, tr.base, d - 1),
+            #diff(df) -> ty_may_have_units(oro, df.base, d - 1),
+            _ -> false,
+        }
+};
+
+/// Fast syntactic guard returning `true` iff any parameter in [ps] may carry a physical unit facet.
+aux_params_may_have_units(oro: LowerRo, ps: [Param]) -> bool = !oro.unit_scan_skip
+    && loop k {
+        initial .h = false;
+        while k < ps.len && !h;
+        h' = match ps[k].ty { #none -> false, t -> ty_may_have_units(oro, t, 4) };
+    }.h;
+
+/// Extracts parallel `(patterns, bodies)` lists from a `#match` or `#else` expression [eid].
+aux_split_match_or_else_arms(ro: LowerRo, eid: ExprId) -> ([PatId], [ExprId]) = match arena_expr(
+    ro.arena,
+    eid,
+) {
+    #match(mm) -> (for k in 0..<mm.arms.len { mm.arms[k].pat }, for k in 0..<mm.arms.len { mm.arms[k].body }),
+    #else(ee) -> (
+        for k in 0..<ee.arms.len { match ee.arms[k].pat { #none -> -1, p -> p } },
+        for k in 0..<ee.arms.len { ee.arms[k].body },
+    ),
+    _ -> ([], []),
+};
+
+/// Seeds present field names and environment bindings from explicit struct constructor arguments
+/// [args]/[avs].
+aux_seed_struct_ctor_env(
+    ro: LowerRo,
+    pe0: Map(Str, LowerVal),
+    sl: StructLayout,
+    args: [CallArg],
+    avs: [LowerVal],
+) -> (Map(Str, LowerVal), Set(Str)) {
+    st = loop k {
+        initial .fe = pe0;
+        initial .pr: Set(Str) = Set();
+        while k < args.len && k < avs.len;
+        fnm = match args[k].label {
+            #none -> if k < sl.fields.len then sl.fields[k] else "",
+            ls -> interner_resolve_or_empty(ro.it, ls),
+        };
+        (fe', pr') = if fnm != "" then (fe.set(fnm, avs[k]), pr.insert(fnm)) else (fe, pr);
+    };
+    (st.fe, st.pr)
+}
+
+/// Binds lambda parameter names [ps] to lowered argument values [avs] on top of [pe0].
+aux_bind_lambda_arg_env(ro: LowerRo, pe0: Map(Str, LowerVal), ps: [Param], avs: [LowerVal]) -> Map(
+    Str,
+    LowerVal,
+) = loop k {
+    initial .e = pe0;
+    while k < ps.len && k < avs.len;
+    e' = e.set(interner_resolve_or_empty(ro.it, ps[k].name), avs[k]);
+}.e;
+
+/// Returns `true` iff [eid] is a direct signed integer literal (`N` or `-N`).
+aux_expr_is_int_lit_ast(ro: LowerRo, eid: ExprId) -> bool = match arena_expr(ro.arena, eid) {
+    #int(_) -> true,
+    #unary(u) -> u.op is #neg && arena_expr(ro.arena, u.operand) is #int(_),
+    _ -> false,
+};
+
+/// Lowers `recv.to("unit")` using prebuilt [mt] (`S308`, `S319`).
+aux_lower_method_to_unit_mt(
+    ro: LowerRo,
+    mt: UnitModTbl,
+    em: Emit,
+    recv_eid: ExprId,
+    recv: LowerVal,
+    args: [CallArg],
+) -> (Emit, LowerVal) | CompileErr {
+    tbl = build_caller_unit_table_for_expr_mt(ro, mt, recv_eid);
+    su = infer_expr_unit_in_tbl(ro, tbl, recv_eid);
+    du = match args[0] {
+        #outOfBounds -> "",
+        ca -> match ca.value { #none -> "", ev -> alg_extract_unit_text(ro.arena, ro.it, ev) },
+    };
+    alg_emit_unit_rescale(em, recv, su, du)
+}
+
+/// Lowers compatible-unit comparison using prebuilt [mt] (`S308`).
+aux_try_lower_unit_cmp_mt(
+    ro: LowerRo,
+    mt: UnitModTbl,
+    em: Emit,
+    cc: int,
+    lhs_eid: ExprId,
+    lhs: LowerVal,
+    rhs_eid: ExprId,
+    rhs: LowerVal,
+) -> (Emit, LowerVal) | #noUnit | CompileErr = if lhs_eid < 0 && rhs_eid < 0 || !scalar_num_pair(lhs, rhs) {
+    #noUnit
+} else {
+    tbl = build_caller_unit_table_for_expr_mt(ro, mt, if lhs_eid >= 0 then lhs_eid else rhs_eid);
+    (lu, ru) = (infer_expr_unit_in_tbl(ro, tbl, lhs_eid), infer_expr_unit_in_tbl(ro, tbl, rhs_eid));
+    if lu == "" || ru == "" || alg_unit_equiv_key(lu) == alg_unit_equiv_key(ru) { #noUnit } else {
+        alg_emit_unit_cmp(em, cc, lhs, lu, rhs, ru)
+    }
+};
+
+/// Lowers compatible-unit `min`/`max` using prebuilt [mt] (`S308`).
+aux_try_lower_unit_minmax_mt(
+    ro: LowerRo,
+    mt: UnitModTbl,
+    em: Emit,
+    is_min: bool,
+    args: [CallArg],
+    avs: [LowerVal],
+) -> (Emit, LowerVal) | #noUnit | CompileErr = if args.len != 2
+    || avs.len != 2
+    || !scalar_num_pair(avs[0], avs[1]) { #noUnit } else {
+    tbl = build_caller_unit_table_for_expr_mt(ro, mt, aux_first_arg_eid(args, -1));
+    (lu, ru) = (
+        us_scalar(aux_arg_shape_in_tbl(ro, tbl, args[0])),
+        us_scalar(aux_arg_shape_in_tbl(ro, tbl, args[1])),
+    );
+    if lu == "" || ru == "" || alg_unit_equiv_key(lu) == alg_unit_equiv_key(ru) { #noUnit } else {
+        match alg_emit_unit_minmax(em, is_min, avs[0], lu, avs[1], ru) {
+            #err(e) -> #err(e),
+            (e1, rv, _) -> (e1, rv),
+        }
+    }
+};

@@ -1,0 +1,346 @@
+//! Cross-module physical-unit table builder, workspace validator, and multi-module caller table entrypoints
+//! (`CLAUDE_AUDIT.md` `S308`, `PortCaps = []`) layered cleanly above `mod_graph` and `static_units_infer`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{ExprId, StmtId, TypeId};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal};
+import stage1_driver.mod_graph.{ParsedUnit};
+import stage1_driver.mod_topo.{ImportSpec};
+import stage1_driver.static_units_infer.{build_caller_unit_table_for_expr_mt, check_fn_units_scoped_with_mt};
+import stage1_driver.static_units_infer_chk.{u_chk_shape_target};
+import stage1_driver.static_units_infer_types.{
+    CallerUnitTable,
+    ScopeEnv,
+    WalkCfg,
+    arena_has_unit_facets,
+    u_bind_params,
+    u_empty_acc,
+    u_opt_i,
+    u_set_var,
+};
+import stage1_driver.static_units_infer_walk.{walk_expr_units};
+import stage1_driver.static_units_lower.{
+    lower_method_to_unit_mt,
+    rescale_bind_unit_mt,
+    rescale_call_args_units_recv_mt,
+    rescale_init_unit_mt,
+    rescale_return_unit_mt,
+    rescale_struct_ctor_args_units_mt,
+    try_lower_unit_cmp_mt,
+    try_lower_unit_minmax_mt,
+};
+import stage1_driver.static_units_merge.{
+    copy_all_methods,
+    copy_all_pub_with_prefix,
+    copy_all_structs_canon,
+    copy_named_item,
+    merge_callee_unit_mod_tbl,
+};
+import stage1_driver.static_units_table.{build_unit_mod_tbl, build_unit_mod_tbl_seeded, empty_unit_mod_tbl};
+import stage1_driver.static_units_table_shape.{
+    FnUnitOvl,
+    UnitModTbl,
+    u_bkind_of_ty_tbl,
+    u_shape_of_ty_tbl,
+    u_unwrap_decl,
+    us_scalar,
+};
+import stage1_driver.types.{CompileErr, StructLayout};
+
+local type Str = Utf8String;
+
+/// Re-exports `merge_callee_unit_mod_tbl` for callers merging two unit tables.
+ws_merge_callee_unit_mod_tbl(dst: UnitModTbl, src: UnitModTbl, unit_aliases: Set(Str)) -> UnitModTbl {
+    merge_callee_unit_mod_tbl(dst, src, unit_aliases)
+}
+
+/// Returns `true` iff any parsed compilation unit in [us] carries `unit`/`units` facets.
+units_have_unit_facets(us: [ParsedUnit]) -> bool = loop i {
+    initial .hit = false;
+    while i < us.len && !hit;
+    hit' = arena_has_unit_facets(us[i].arena, us[i].it);
+}.hit;
+
+local collect_local_decl_names(a: AstArena, it: StringInterner) -> Set(Str) = loop d {
+    initial .locs: Set(Str) = Set();
+    while d < a.decls.len;
+    ud = u_unwrap_decl(a, d);
+    locs' = match arena_decl(a, ud) {
+        #function(f) -> if f.is_local then locs.insert(interner_resolve_or_empty(it, f.name)) else locs,
+        #struct(ds) -> if ds.is_local then locs.insert(interner_resolve_or_empty(it, ds.name)) else locs,
+        #typeAlias(ta) -> if ta.is_local then locs.insert(interner_resolve_or_empty(it, ta.name)) else locs,
+        #bind(db) -> if db.is_local && db.targets.len == 1 {
+            match db.targets[0] { #name(s) -> locs.insert(interner_resolve_or_empty(it, s)), _ -> locs }
+        } else { locs },
+        _ -> locs,
+    };
+}.locs;
+
+local apply_unit_imports_tbl(
+    imps: [ImportSpec],
+    by_mod: Map(Str, UnitModTbl),
+    locs_by_mod: Map(Str, Set(Str)),
+    all_methods: Map(Str, FnUnitOvl),
+) -> UnitModTbl {
+    seed0 = empty_unit_mod_tbl() with { methods = all_methods };
+    loop i {
+        initial .t = seed0;
+        while i < imps.len;
+        imp = imps[i];
+        t' = match by_mod.get(imp.mod_name) {
+            #notFound -> t,
+            dep -> {
+                locs = locs_by_mod.get(imp.mod_name) else #notFound -> Set();
+                if imp.is_selective {
+                    t0 = copy_all_structs_canon(t, dep, "");
+                    loop k {
+                        initial .acc = t0;
+                        while k < imp.names.len;
+                        nm = imp.names[k];
+                        acc' = if locs.contains(nm) then acc else copy_named_item(acc, dep, nm, nm);
+                    }.acc
+                } else {
+                    t0 = t with { unit_aliases = t.unit_aliases.insert(imp.alias) };
+                    copy_all_pub_with_prefix(t0, dep, locs, imp.alias ++ ".")
+                }
+            },
+        };
+    }.t
+}
+
+/// Builds the full cross-module [UnitModTbl] for unit index [cur_idx] inside topological workspace [us].
+build_unit_mod_tbl_in_units(us: [ParsedUnit], cur_idx: int) -> UnitModTbl = if cur_idx < 0
+    || cur_idx >= us.len { empty_unit_mod_tbl() } else {
+    st = loop i {
+        initial .by_mod: Map(Str, UnitModTbl) = Map();
+        initial .locs_by: Map(Str, Set(Str)) = Map();
+        initial .all_m: Map(Str, FnUnitOvl) = Map();
+        initial .target = empty_unit_mod_tbl();
+        while i <= cur_idx && i < us.len;
+        u = us[i];
+        seed = apply_unit_imports_tbl(u.imports, by_mod, locs_by, all_m);
+        mt = build_unit_mod_tbl_seeded(u.arena, u.it, u.scope.struct_canon, seed);
+        locs = collect_local_decl_names(u.arena, u.it);
+        all_m2 = copy_all_methods(empty_unit_mod_tbl() with { methods = all_m }, mt).methods;
+        (by_mod', locs_by', all_m', target') = (
+            by_mod.set(u.name, mt),
+            locs_by.set(u.name, locs),
+            all_m2,
+            if i == cur_idx then mt else target,
+        );
+    };
+    st.target
+};
+
+/// Builds a cross-module [CallerUnitTable] for [ro] using full parsed workspace [us] (`S308`).
+build_caller_unit_table_in_units(ro: LowerRo, us: [ParsedUnit], target_eid: ExprId) -> CallerUnitTable {
+    mt = if ro.unit_idx >= 0 && ro.unit_idx < us.len { build_unit_mod_tbl_in_units(us, ro.unit_idx) } else {
+        build_unit_mod_tbl(ro.arena, ro.it, ro.mod_env.struct_canon)
+    };
+    build_caller_unit_table_for_expr_mt(ro, mt, target_eid)
+}
+
+/// Validates physical units for every function, method, and top-level binding of unit [cur_idx] inside
+/// multi-module workspace [us] (`S308`).
+check_unit_units_in_ws(us: [ParsedUnit], cur_idx: int) -> #ok | CompileErr = if cur_idx < 0
+    || cur_idx >= us.len { #ok } else {
+    u = us[cur_idx];
+    mt = build_unit_mod_tbl_in_units(us, cur_idx);
+    base = ScopeEnv(vu: mt.consts, vb: mt.const_bkinds);
+    st = loop d {
+        initial .err: CompileErr | #none = #none;
+        while d < u.arena.decls.len && err is #none;
+        ud = u_unwrap_decl(u.arena, d);
+        err' = match arena_decl(u.arena, ud) {
+            #function(f) -> match check_fn_units_scoped_with_mt(u.arena, u.it, mt, f, ud) {
+                #ok -> err,
+                e -> e,
+            },
+            #method(md) -> {
+                rn = interner_resolve_or_empty(u.it, md.receiver);
+                cn = u.scope.struct_canon.get(rn) else #notFound -> rn;
+                e0 = u_bind_params(
+                    u.arena,
+                    u.it,
+                    mt,
+                    u_set_var(base, "this", #struct(cn), "nom:" ++ cn),
+                    md.params,
+                    -1,
+                    ud,
+                );
+                rt_id = u_opt_i(md.ret_ty);
+                rs = if md.ret_ty is #none then #ignore else u_shape_of_ty_tbl(u.arena, u.it, mt, rt_id, 12);
+                rb = u_bkind_of_ty_tbl(u.arena, u.it, mt, rt_id, 8);
+                cfg = WalkCfg(
+                    a: u.arena,
+                    it: u.it,
+                    mt:,
+                    chk: true,
+                    ret_u: us_scalar(rs),
+                    ret_shape: rs,
+                    ret_bkind: rb,
+                );
+                (bu, _, a1) = walk_expr_units(cfg, e0, u_empty_acc(), md.body, 96);
+                a2 = if !(md.ret_ty is #none) then u_chk_shape_target(cfg, a1, bu, rs, rb, "return") else a1;
+                a2.err
+            },
+            #bind(db) -> {
+                cfg = WalkCfg(a: u.arena, it: u.it, mt:, chk: true, ret_u: "");
+                (vu, _, a1) = walk_expr_units(cfg, base, u_empty_acc(), db.value, 96);
+                a2 = match db.ty {
+                    #none -> a1,
+                    tid -> u_chk_shape_target(
+                        cfg,
+                        a1,
+                        vu,
+                        u_shape_of_ty_tbl(u.arena, u.it, mt, tid, 12),
+                        u_bkind_of_ty_tbl(u.arena, u.it, mt, tid, 8),
+                        "binding",
+                    ),
+                };
+                a2.err
+            },
+            _ -> err,
+        };
+    };
+    match st.err { #none -> #ok, e -> e }
+};
+
+/// Multi-module call-arg unit rescaling across workspace [us] (`S308`).
+rescale_call_args_units_in_units(
+    ro: LowerRo,
+    oro: LowerRo,
+    us: [ParsedUnit],
+    em: Emit,
+    ps: [Param],
+    off: int,
+    args: [CallArg],
+    slots: [int],
+    vals: [LowerVal],
+    is_m: bool,
+    recv_eid: ExprId,
+) -> (Emit, [LowerVal]) | CompileErr {
+    cmt = if ro.unit_idx >= 0 && ro.unit_idx < us.len then build_unit_mod_tbl_in_units(
+        us,
+        ro.unit_idx,
+    ) else build_unit_mod_tbl(ro.arena, ro.it, ro.mod_env.struct_canon);
+    omt = if oro.unit_idx >= 0 && oro.unit_idx < us.len then build_unit_mod_tbl_in_units(
+        us,
+        oro.unit_idx,
+    ) else build_unit_mod_tbl(oro.arena, oro.it, oro.mod_env.struct_canon);
+    rescale_call_args_units_recv_mt(ro, oro, cmt, omt, em, ps, off, args, slots, vals, is_m, recv_eid)
+}
+
+/// Multi-module struct-ctor field unit rescaling across workspace [us] (`S308`).
+rescale_struct_ctor_args_units_in_units(
+    ro: LowerRo,
+    us: [ParsedUnit],
+    em: Emit,
+    sl: StructLayout,
+    args: [CallArg],
+    vals: [LowerVal],
+) -> (Emit, [LowerVal]) | CompileErr = rescale_struct_ctor_args_units_mt(
+    ro,
+    build_unit_mod_tbl_in_units(us, ro.unit_idx),
+    em,
+    sl,
+    args,
+    vals,
+);
+
+/// Multi-module typed binding / primed update unit rescaling across workspace [us] (`S308`).
+rescale_bind_unit_in_units(
+    ro: LowerRo,
+    us: [ParsedUnit],
+    st: LowerSt,
+    sid: StmtId,
+    ty_opt: TypeId | #none,
+    lv: LowerVal,
+) -> (LowerSt, LowerVal) | CompileErr = rescale_bind_unit_mt(
+    ro,
+    build_unit_mod_tbl_in_units(us, ro.unit_idx),
+    st,
+    sid,
+    ty_opt,
+    lv,
+);
+
+/// Multi-module loop `initial` unit rescaling across workspace [us] (`S308`).
+rescale_init_unit_in_units(
+    ro: LowerRo,
+    us: [ParsedUnit],
+    st: LowerSt,
+    sid: StmtId,
+    ty_opt: TypeId | #none,
+    lv: LowerVal,
+) -> (LowerSt, LowerVal) | CompileErr = rescale_init_unit_mt(
+    ro,
+    build_unit_mod_tbl_in_units(us, ro.unit_idx),
+    st,
+    sid,
+    ty_opt,
+    lv,
+);
+
+/// Multi-module function/method return unit rescaling across workspace [us] (`S308`).
+rescale_return_unit_in_units(ro: LowerRo, us: [ParsedUnit], em: Emit, lv: LowerVal) -> (Emit, LowerVal)
+    | CompileErr = rescale_return_unit_mt(ro, build_unit_mod_tbl_in_units(us, ro.unit_idx), em, lv);
+
+/// Multi-module `.to("unit")` lowering across workspace [us] (`S308`).
+lower_method_to_unit_in_units(
+    ro: LowerRo,
+    us: [ParsedUnit],
+    em: Emit,
+    recv_eid: ExprId,
+    recv: LowerVal,
+    args: [CallArg],
+) -> (Emit, LowerVal) | CompileErr = lower_method_to_unit_mt(
+    ro,
+    build_unit_mod_tbl_in_units(us, ro.unit_idx),
+    em,
+    recv_eid,
+    recv,
+    args,
+);
+
+/// Multi-module unit comparison lowering across workspace [us] (`S308`).
+try_lower_unit_cmp_in_units(
+    ro: LowerRo,
+    us: [ParsedUnit],
+    em: Emit,
+    cc: int,
+    lhs_eid: ExprId,
+    lhs: LowerVal,
+    rhs_eid: ExprId,
+    rhs: LowerVal,
+) -> (Emit, LowerVal) | #noUnit | CompileErr = try_lower_unit_cmp_mt(
+    ro,
+    build_unit_mod_tbl_in_units(us, ro.unit_idx),
+    em,
+    cc,
+    lhs_eid,
+    lhs,
+    rhs_eid,
+    rhs,
+);
+
+/// Multi-module unit `min`/`max` lowering across workspace [us] (`S308`).
+try_lower_unit_minmax_in_units(
+    ro: LowerRo,
+    us: [ParsedUnit],
+    em: Emit,
+    is_min: bool,
+    args: [CallArg],
+    avs: [LowerVal],
+) -> (Emit, LowerVal) | #noUnit | CompileErr = try_lower_unit_minmax_mt(
+    ro,
+    build_unit_mod_tbl_in_units(us, ro.unit_idx),
+    em,
+    is_min,
+    args,
+    avs,
+);
