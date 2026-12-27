@@ -1,0 +1,302 @@
+//! Fail-closed machine-code `.text` decoder and cross-checker binding raw ELF `.text` bytes to `MOpStep`
+//! traces and `@cryptosafe` constant-time rules (`PortCaps = []`).
+//!
+//! Decodes x86-64, AArch64, and RISC-V 64 instruction streams directly from ELF `.text`, rejecting empty
+//! micro-op traces for non-empty `.text`, variable-time hardware division/shift opcodes under `@cryptosafe`,
+//! and conditional branches or syscalls absent from the certificate's `MOpStep` trace.
+
+PortCaps = [];
+
+import cert_format.{CERT_ISA, MOpStep, read_u32_le, read_u8};
+import mop_check.{MOP_OP};
+
+/// Result status returned by [verify_text_bytes_against_mops].
+type TextDecodeStatus = #ok | #emptyMopsForText | #textDecodeError | #textNonCtOp | #textMopMismatch;
+
+/// Summary extracted by decoding the raw `.text` section bytes of an ELF64 image.
+local struct TextDecodeSummary { ok: bool, insns: int, cond_branches: int, vtime_ops: int, syscalls: int }
+
+/// Counts `#branch` and `#sys` entries present in certificate [mops].
+local count_mop_features(mops: [MOpStep]) -> (int, int) {
+    st = loop i {
+        initial .brs = 0;
+        initial .syss = 0;
+        while i < mops.len;
+        k = mops[i].kind;
+        if k == MOP_OP[#branch] {
+            brs' = brs + 1;
+        } else if k == MOP_OP[#sys] {
+            syss' = syss + 1;
+        };
+    };
+    (st.brs, st.syss)
+}
+
+/// Computes total byte length of an x86-64 ModRM (+ optional SIB + displacement) operand sequence starting at
+/// [pos] inside `[base, end_off)`, returning `-1` on truncation.
+local x64_modrm_len(data: [int], pos: int, end_off: int) -> int = if pos >= end_off { -1 } else {
+    mrm = read_u8(data, pos);
+    mod_bits = bitAnd(shr(mrm, 6), 3);
+    rm = bitAnd(mrm, 7);
+    if mod_bits == 3 { 1 } else {
+        has_sib = rm == 4;
+        if has_sib && pos + 1 >= end_off { -1 } else {
+            sib_base = if has_sib then bitAnd(read_u8(data, pos + 1), 7) else 0;
+            disp = if mod_bits == 1 { 1 } else if mod_bits == 2 { 4 } else if rm == 5
+                || has_sib && sib_base == 5 { 4 } else { 0 };
+            total = 1 + (if has_sib then 1 else 0) + disp;
+            if pos + total > end_off then -1 else total
+        }
+    }
+};
+
+/// Returns `true` iff [b] is a legacy or REX x86-64 instruction prefix byte.
+local is_x64_prefix(b: int) -> bool = b == 0x66
+    || b == 0x67
+    || b == 0xF0
+    || b == 0xF2
+    || b == 0xF3
+    || b >= 0x40 && b <= 0x4F;
+
+/// Returns `true` iff [op] is a standard single-byte x86-64 ALU/MOV/LEA ModRM opcode.
+local is_x64_modrm_alu(op: int) -> bool = op >= 0x00 && op <= 0x03
+    || op >= 0x08 && op <= 0x0B
+    || op >= 0x20 && op <= 0x23
+    || op >= 0x28 && op <= 0x2B
+    || op >= 0x30 && op <= 0x33
+    || op >= 0x38 && op <= 0x3B
+    || op == 0x63
+    || op == 0x84
+    || op == 0x85
+    || op >= 0x88 && op <= 0x8B
+    || op == 0x8D;
+
+/// Decodes a two-byte `0x0F`-prefixed x86-64 instruction starting at [op2_pos], returning
+/// `(next_pos, is_cond_branch, is_syscall)`.
+local decode_x64_0f(data: [int], op2_pos: int, end_off: int) -> (int, bool, bool) = if op2_pos >= end_off {
+    (-1, false, false)
+} else {
+    op2 = read_u8(data, op2_pos);
+    if op2 == 0x05 { (op2_pos + 1, false, true) } else if op2 >= 0x80 && op2 <= 0x8F {
+        if op2_pos + 5 <= end_off then (op2_pos + 5, true, false) else (-1, false, false)
+    } else if op2 == 0x1F
+        || op2 == 0xAF
+        || op2 >= 0x40 && op2 <= 0x4F
+        || op2 == 0xB6
+        || op2 == 0xB7
+        || op2 == 0xBE
+        || op2 == 0xBF {
+        ml = x64_modrm_len(data, op2_pos + 1, end_off);
+        if ml < 0 then (-1, false, false) else (op2_pos + 1 + ml, false, false)
+    } else { (-1, false, false) }
+};
+
+/// Decodes one x86-64 instruction at [start] within `[start, end_off)`, returning
+/// `(next_pos, is_cond_br, is_vtime, is_sys)`.
+local decode_x64_one(data: [int], start: int, end_off: int) -> (int, bool, bool, bool) {
+    pfx = loop {
+        initial .p = start;
+        initial .rex_w = false;
+        while p < end_off && is_x64_prefix(read_u8(data, p));
+        b = read_u8(data, p);
+        if b >= 0x48 && b <= 0x4F {
+            rex_w' = true;
+        };
+        p' = p + 1;
+    };
+    if pfx.p >= end_off { (-1, false, false, false) } else {
+        op = read_u8(data, pfx.p);
+        np = pfx.p + 1;
+        if op == 0x90 || op == 0xC3 || op == 0xCC || op == 0xF4 || op >= 0x50 && op <= 0x5F {
+            (np, false, false, false)
+        } else if op >= 0x70 && op <= 0x7F {
+            if np + 1 <= end_off then (np + 1, true, false, false) else (-1, false, false, false)
+        } else if op == 0xEB {
+            if np + 1 <= end_off then (np + 1, false, false, false) else (-1, false, false, false)
+        } else if op == 0xE8 || op == 0xE9 {
+            if np + 4 <= end_off then (np + 4, false, false, false) else (-1, false, false, false)
+        } else if op >= 0xB8 && op <= 0xBF {
+            imm_n = if pfx.rex_w then 8 else 4;
+            if np + imm_n <= end_off then (np + imm_n, false, false, false) else (-1, false, false, false)
+        } else if op == 0xF6 || op == 0xF7 {
+            ml = x64_modrm_len(data, np, end_off);
+            if ml < 0 { (-1, false, false, false) } else {
+                reg_ext = bitAnd(shr(read_u8(data, np), 3), 7);
+                imm_n = if reg_ext == 0 || reg_ext == 1 { if op == 0xF6 then 1 else 4 } else { 0 };
+                vtime = reg_ext == 6 || reg_ext == 7;
+                if np + ml + imm_n <= end_off then (np + ml + imm_n, false, vtime, false) else (
+                    -1,
+                    false,
+                    false,
+                    false,
+                )
+            }
+        } else if op == 0xD2 || op == 0xD3 {
+            ml = x64_modrm_len(data, np, end_off);
+            if ml < 0 then (-1, false, false, false) else (np + ml, false, true, false)
+        } else if op == 0x83 || op == 0xC0 || op == 0xC1 {
+            ml = x64_modrm_len(data, np, end_off);
+            if ml < 0 || np + ml + 1 > end_off then (-1, false, false, false) else (
+                np + ml + 1,
+                false,
+                false,
+                false,
+            )
+        } else if op == 0x81 || op == 0xC7 {
+            ml = x64_modrm_len(data, np, end_off);
+            if ml < 0 || np + ml + 4 > end_off then (-1, false, false, false) else (
+                np + ml + 4,
+                false,
+                false,
+                false,
+            )
+        } else if is_x64_modrm_alu(op) {
+            ml = x64_modrm_len(data, np, end_off);
+            if ml < 0 then (-1, false, false, false) else (np + ml, false, false, false)
+        } else if op == 0x0F {
+            (n2, cbr, sys) = decode_x64_0f(data, np, end_off);
+            (n2, cbr, false, sys)
+        } else { (-1, false, false, false) }
+    }
+}
+
+/// Decodes an x86-64 `.text` slice `[text_off, text_off + text_len)`.
+local decode_x64_text(data: [int], text_off: int, text_len: int) -> TextDecodeSummary {
+    end_off = text_off + text_len;
+    st = loop {
+        initial .pos = text_off;
+        initial .insns = 0;
+        initial .cbrs = 0;
+        initial .vts = 0;
+        initial .syss = 0;
+        initial .ok = true;
+        while pos < end_off && ok;
+        (nx, cbr, vt, sys) = decode_x64_one(data, pos, end_off);
+        if nx <= pos || nx > end_off {
+            ok' = false;
+        } else {
+            pos' = nx;
+            insns' = insns + 1;
+            if cbr {
+                cbrs' = cbrs + 1;
+            };
+            if vt {
+                vts' = vts + 1;
+            };
+            if sys {
+                syss' = syss + 1;
+            };
+        };
+    };
+    TextDecodeSummary(
+        ok: st.ok && st.insns > 0,
+        insns: st.insns,
+        cond_branches: st.cbrs,
+        vtime_ops: st.vts,
+        syscalls: st.syss,
+    )
+}
+
+/// Decodes a fixed-width 32-bit AArch64 `.text` slice `[text_off, text_off + text_len)`.
+local decode_aarch64_text(data: [int], text_off: int, text_len: int) -> TextDecodeSummary = if text_len <= 0
+    || text_len mod 4 != 0 {
+    TextDecodeSummary(ok: false, insns: 0, cond_branches: 0, vtime_ops: 0, syscalls: 0)
+} else {
+    end_off = text_off + text_len;
+    st = loop {
+        initial .pos = text_off;
+        initial .insns = 0;
+        initial .cbrs = 0;
+        initial .vts = 0;
+        initial .syss = 0;
+        while pos + 4 <= end_off;
+        w = read_u32_le(data, pos);
+        is_div = bitAnd(w, 0x7FE0_FC00) == 0x1AC0_0800;
+        is_cbr = bitAnd(w, 0xFF00_0010) == 0x5400_0000
+            || bitAnd(w, 0x7E00_0000) == 0x3400_0000
+            || bitAnd(w, 0x7E00_0000) == 0x3600_0000;
+        is_svc = bitAnd(w, 0xFFE0_001F) == 0xD400_0001;
+        insns' = insns + 1;
+        if is_div {
+            vts' = vts + 1;
+        };
+        if is_cbr {
+            cbrs' = cbrs + 1;
+        };
+        if is_svc {
+            syss' = syss + 1;
+        };
+        pos' = pos + 4;
+    };
+    TextDecodeSummary(
+        ok: st.insns > 0,
+        insns: st.insns,
+        cond_branches: st.cbrs,
+        vtime_ops: st.vts,
+        syscalls: st.syss,
+    )
+};
+
+/// Decodes a fixed-width 32-bit RISC-V 64 `.text` slice `[text_off, text_off + text_len)`.
+local decode_riscv64_text(data: [int], text_off: int, text_len: int) -> TextDecodeSummary = if text_len <= 0
+    || text_len mod 4 != 0 {
+    TextDecodeSummary(ok: false, insns: 0, cond_branches: 0, vtime_ops: 0, syscalls: 0)
+} else {
+    end_off = text_off + text_len;
+    st = loop {
+        initial .pos = text_off;
+        initial .insns = 0;
+        initial .cbrs = 0;
+        initial .vts = 0;
+        initial .syss = 0;
+        while pos + 4 <= end_off;
+        w = read_u32_le(data, pos);
+        opc = bitAnd(w, 0x7F);
+        f3 = bitAnd(shr(w, 12), 7);
+        f7 = bitAnd(shr(w, 25), 0x7F);
+        is_div = (opc == 0x33 || opc == 0x3B) && f7 == 1 && f3 >= 4;
+        is_cbr = opc == 0x63;
+        is_ecall = w == 0x0000_0073;
+        insns' = insns + 1;
+        if is_div {
+            vts' = vts + 1;
+        };
+        if is_cbr {
+            cbrs' = cbrs + 1;
+        };
+        if is_ecall {
+            syss' = syss + 1;
+        };
+        pos' = pos + 4;
+    };
+    TextDecodeSummary(
+        ok: st.insns > 0,
+        insns: st.insns,
+        cond_branches: st.cbrs,
+        vtime_ops: st.vts,
+        syscalls: st.syss,
+    )
+};
+
+/// Decodes ELF `.text` bytes `[text_off .. text_off + text_len)` for [isa] and cross-checks them against
+/// certificate [mops] and `@cryptosafe` policy [need_ct].
+verify_text_bytes_against_mops(
+    isa: int,
+    data: [int],
+    text_off: int,
+    text_len: int,
+    mops: [MOpStep],
+    need_ct: bool,
+) -> TextDecodeStatus = if text_len <= 0 { #ok } else if mops.len == 0 { #emptyMopsForText } else if text_off
+    < 0
+    || text_off + text_len > data.len { #textDecodeError } else {
+    sum = if isa == CERT_ISA[#x86_64] { decode_x64_text(data, text_off, text_len) } else if isa
+        == CERT_ISA[#aarch64] { decode_aarch64_text(data, text_off, text_len) } else if isa
+        == CERT_ISA[#riscv64] { decode_riscv64_text(data, text_off, text_len) } else {
+        TextDecodeSummary(ok: false, insns: 0, cond_branches: 0, vtime_ops: 0, syscalls: 0)
+    };
+    if !sum.ok { #textDecodeError } else if need_ct && sum.vtime_ops > 0 { #textNonCtOp } else {
+        (mop_brs, mop_syss) = count_mop_features(mops);
+        if sum.cond_branches > mop_brs || sum.syscalls > mop_syss { #textMopMismatch } else { #ok }
+    }
+};
