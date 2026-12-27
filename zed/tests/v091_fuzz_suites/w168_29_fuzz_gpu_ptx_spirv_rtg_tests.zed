@@ -1,0 +1,486 @@
+//! Wave 168 GPU PTX 8.0 & Vulkan SPIR-V 1.6 fuzzer + RTG suite (`PortCaps = []`, `0` leaks): B12
+//! base+displacement alignment & 64-bit overflow parity, provenance & `v2.f64` coalescing guards,
+//! `.shared`/`Workgroup` SMEM & uniform barrier verifiers, tiled GEMM + warp/subgroup reductions, and
+//! fail-closed validator invariants on corrupted streams and host-only IR ops.
+
+PortCaps = [];
+
+import gpu_full.gpu_tiled_gemm_warp_reduce.{
+    GpuTiledGemmPtxAudit,
+    GpuTiledGemmSpec,
+    GpuTiledGemmSpvAudit,
+    gpu_emit_tiled_gemm_warp_reduce_ptx,
+    gpu_emit_tiled_gemm_warp_reduce_ptx_raw,
+    gpu_emit_tiled_gemm_warp_reduce_spv,
+    gpu_emit_tiled_gemm_warp_reduce_spv_raw,
+    gpu_ref_tiled_gemm_warp_reduce_f64,
+    gpu_verify_tiled_gemm_ptx,
+    gpu_verify_tiled_gemm_spv,
+};
+import gpu_full.kernel_verify.{
+    KvSpirvAudit,
+    kv_bench_verify_spirv_linear,
+    kv_spirv_r8_self_check,
+    kv_verify_spirv_words,
+};
+import gpu_full.ptx_cuda_verify.{kv_cr4_self_check, kv_verify_ptx_text};
+import gpu_full.zir_gpu_vec_plan.{zir_addr_plus8, zir_analyze_vec_pairs};
+import gpu_full.zir_to_gpu_align.{
+    ZirPtrAlign,
+    align_access_is_16b,
+    align_access_is_8b,
+    align_mask_bin,
+    zir_propagate_ptrs_and_align,
+};
+import gpu_full.zir_to_ptx_lower.{zir_lower_to_ptx};
+import gpu_full.zir_to_spirv_lower.{zir_lower_to_spirv_words};
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{FEAT, TIER_BASELINE_MASK};
+
+/// Named constants for PTX/SPIR-V headers, 64-bit overflow boundaries, and PRNG stepping.
+local K = {
+    #spv_magic -> 119734787,
+    #spv_v16 -> 67072,
+    #i64_max -> 9223372036854775807,
+    #i64_max_m7 -> 9223372036854775800,
+    #i64_max_m15 -> 9223372036854775792,
+    #i64_min -> -9223372036854775808,
+    #i64_half -> 4611686018427387904,
+    #i32_max -> 2147483647,
+    #i32_max_m7 -> 2147483640,
+    #i32_min -> -2147483648,
+    #u32_lim -> 4294967296,
+    #lcg_a -> 1103515245,
+    #lcg_c -> 12345,
+    #lcg_m -> 2147483647,
+    #cr4_all -> 4095,
+    #r8_all -> 63,
+};
+
+local rstep(s: int) -> int = bitAnd(bitAnd(s, K[#lcg_m]) * K[#lcg_a] + K[#lcg_c], K[#lcg_m]);
+
+local mk_tys(n: int, ptrs: [int], f64s: [int]) -> [int] {
+    t1 = loop k {
+        initial .a = fill_ints(n, TY[#i64]);
+        while k < ptrs.len;
+        a' = si(a, gi(ptrs, k, 0), TY[#word_ptr]);
+    }.a;
+    loop k {
+        initial .a = t1;
+        while k < f64s.len;
+        a' = si(a, gi(f64s, k, 0), TY[#f64]);
+    }.a
+}
+
+/// Builds a 1-block non-cryptosafe `IrFunc` with default zero `a2` operands and baseline features.
+local mk_ir1(ops: [int], types: [int], a0: [int], a1: [int], imm: [int]) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types:,
+    a0:,
+    a1:,
+    a2: fill_ints(ops.len, 0),
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+local both_accept(fn: IrFunc) -> bool {
+    p_ok = match zir_lower_to_ptx(fn) {
+        (s is Utf8String) -> match kv_verify_ptx_text(s) { (n is int) -> n >= 0, _ -> false },
+        _ -> false,
+    };
+    s_ok = match zir_lower_to_spirv_words(fn) {
+        (ws is [int]) -> gi(ws, 0, 0) == K[#spv_magic]
+            && gi(ws, 1, 0) == K[#spv_v16]
+            && match kv_verify_spirv_words(ws) {
+                (a is KvSpirvAudit) -> a.local_threads == 64 && a.barrier_count == 0,
+                _ -> false,
+            },
+        _ -> false,
+    };
+    p_ok && s_ok
+}
+
+local both_rej_unaligned(fn: IrFunc) -> bool = match zir_lower_to_ptx(fn) {
+    #unalignedAccess -> true,
+    _ -> false,
+}
+    && match zir_lower_to_spirv_words(fn) { #unalignedAccess -> true, _ -> false };
+
+local both_rej_invalid(fn: IrFunc) -> bool = match zir_lower_to_ptx(fn) { #invalidIr -> true, _ -> false }
+    && match zir_lower_to_spirv_words(fn) { #invalidIr -> true, _ -> false };
+
+local both_rej_bad_base(fn: IrFunc) -> bool = match zir_lower_to_ptx(fn) {
+    #invalidBufferBase -> true,
+    _ -> false,
+}
+    && match zir_lower_to_spirv_words(fn) { #invalidBufferBase -> true, _ -> false };
+
+/// Builds `load/store(base <op> off_imm, disp)` with optional commuted `off_imm + base`.
+local mk_off_disp_ir(
+    op: int,
+    off_imm: int,
+    disp: int,
+    is_f64: bool,
+    is_store: bool,
+    commute: bool,
+) -> IrFunc {
+    ld_op = if is_f64 then IR[#load_f64] else IR[#load_i64];
+    st_op = if is_f64 then IR[#store_f64] else IR[#store_i64];
+    base = if is_store then 1 else 0;
+    (a0_3, a1_3) = if commute then (2, base) else (base, 2);
+    (ld_a, st_a) = if is_store then (0, 3) else (3, 1);
+    (ld_d, st_d) = if is_store then (0, disp) else (disp, 0);
+    mk_ir1(
+        [IR[#param], IR[#param], IR[#const_i64], op, ld_op, st_op, IR[#ret]],
+        mk_tys(7, [0, 1, 3], if is_f64 then [4] else []),
+        [0, 0, 0, a0_3, ld_a, st_a, 2],
+        [0, 0, 0, a1_3, 0, 4, 0],
+        [0, 1, off_imm, 0, ld_d, st_d, 0],
+    )
+}
+
+/// Builds `load(p_in + (idx <scale_op> scale_imm) + add_imm, disp)`.
+local mk_scaled_ir(scale_op: int, scale_imm: int, add_imm: int, disp: int, is_f64: bool) -> IrFunc {
+    ld_op = if is_f64 then IR[#load_f64] else IR[#load_i64];
+    st_op = if is_f64 then IR[#store_f64] else IR[#store_i64];
+    mk_ir1(
+        [
+            IR[#param],
+            IR[#param],
+            IR[#param],
+            IR[#const_i64],
+            scale_op,
+            IR[#add],
+            IR[#const_i64],
+            IR[#add],
+            ld_op,
+            st_op,
+            IR[#ret],
+        ],
+        mk_tys(11, [0, 1, 5, 7], if is_f64 then [8] else []),
+        [0, 0, 0, 0, 2, 0, 0, 5, 7, 1, 2],
+        [0, 0, 0, 0, 3, 4, 0, 6, 0, 8, 0],
+        [0, 1, 2, scale_imm, 0, 0, add_imm, 0, disp, 0, 0],
+    )
+}
+
+/// Builds paired `load_f64` instructions at `(p_in + ca, da)` and `(p_in + cb, db)` to fuzz `v2.f64`.
+local mk_pair_load_ir(ca: int, da: int, cb: int, db: int) -> IrFunc = mk_ir1(
+    [
+        IR[#param],
+        IR[#param],
+        IR[#const_i64],
+        IR[#add],
+        IR[#const_i64],
+        IR[#add],
+        IR[#load_f64],
+        IR[#load_f64],
+        IR[#fadd],
+        IR[#store_f64],
+        IR[#ret],
+    ],
+    mk_tys(11, [0, 1, 3, 5], [6, 7, 8]),
+    [0, 0, 0, 0, 0, 0, 3, 5, 6, 1, 2],
+    [0, 0, 0, 2, 0, 4, 0, 0, 7, 8, 0],
+    [0, 1, ca, 0, cb, 0, da, db, 0, 0, 0],
+);
+
+/// Independent brute-force oracle for `align_mask_bin` over `Z / 16Z`.
+local oracle_mask_bin(ma: int, mb: int, op: int) -> int = loop r1 {
+    initial .out = 0;
+    while r1 < 16;
+    if bitAnd(ma, shl(1, r1)) != 0 {
+        out' = loop r2 {
+            initial .o = out;
+            while r2 < 16;
+            if bitAnd(mb, shl(1, r2)) != 0 {
+                v = if op == IR[#add] then r1 + r2 else if op == IR[#sub] then r1 - r2 else if op
+                    == IR[#mul] then r1 * r2 else if op == IR[#and] then bitAnd(r1, r2) else if op
+                    == IR[#or] then bitOr(r1, r2) else bitXor(r1, r2);
+                o' = bitOr(o, shl(1, bitAnd(v, 15)));
+            };
+        }.o;
+    };
+}.out;
+
+/// Group 1: Fuzzes `Z / 16Z` residue-set algebra and CODEX B12 64-bit base+displacement overflow parity.
+fuzz_align_mask_and_b12_overflow() -> bool {
+    ops6 = [IR[#add], IR[#sub], IR[#mul], IR[#and], IR[#or], IR[#xor]];
+    alg_ok = loop i {
+        initial .ok = true;
+        initial .sd = 16829;
+        while i < 60 && ok;
+        (s1, s2) = (rstep(sd), rstep(rstep(sd)));
+        op = gi(ops6, i mod 6, IR[#add]);
+        ok' = align_mask_bin(bitAnd(s1, 65535), bitAnd(s2, 65535), op)
+            == oracle_mask_bin(bitAnd(s1, 65535), bitAnd(s2, 65535), op);
+        sd' = s2;
+    }.ok;
+    ov_acc = both_accept(mk_off_disp_ir(IR[#add], K[#i64_max_m7], 0, false, false, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_max_m15], 0, true, false, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_min], 0, false, true, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_max_m7], 8, false, false, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_max_m7], K[#i32_max_m7], false, false, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_min] + 4, 4, true, false, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_min] + 4, -4, false, true, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#i64_min], K[#i32_min], false, false, false))
+        && both_accept(mk_off_disp_ir(IR[#add], K[#u32_lim], K[#i32_min], true, false, false));
+    ov_rej = both_rej_unaligned(mk_off_disp_ir(IR[#add], K[#i64_max], 0, false, false, false))
+        && both_rej_unaligned(mk_off_disp_ir(IR[#add], K[#i64_max_m7], 4, false, false, false))
+        && both_rej_unaligned(mk_off_disp_ir(IR[#add], K[#i64_min] + 4, 0, true, false, false))
+        && both_rej_unaligned(mk_off_disp_ir(IR[#add], K[#i32_max], 0, false, true, false))
+        && both_rej_unaligned(mk_off_disp_ir(IR[#sub], K[#i64_max_m7], 2, false, false, false))
+        && both_rej_invalid(mk_off_disp_ir(IR[#add], K[#i64_half], K[#i64_half], false, false, false))
+        && both_rej_invalid(mk_off_disp_ir(IR[#add], K[#u32_lim], -K[#u32_lim], true, false, false));
+    rnd_ok = loop i {
+        initial .ok = true;
+        initial .sd = 9916829;
+        while i < 32 && ok;
+        (s1, s2) = (rstep(sd), rstep(rstep(sd)));
+        (off, disp) = (s1 mod 65 - 32, s2 mod 65 - 32);
+        ir = mk_off_disp_ir(IR[#add], off, disp, bitAnd(s1, 1) != 0, bitAnd(s2, 1) != 0, bitAnd(s1, 2) != 0);
+        ok' = if bitAnd(off + disp, 7) == 0 then both_accept(ir) else both_rej_unaligned(ir);
+        sd' = s2;
+    }.ok;
+    alg_ok && ov_acc && ov_rej && rnd_ok
+}
+
+/// Group 2: Fuzzes scaled address alignment, illegal pointer provenance ops, and `v2.f64` overflow guards.
+fuzz_provenance_and_vec_guards() -> bool {
+    sc_ok = loop i {
+        initial .ok = true;
+        initial .sd = 7716829;
+        while i < 24 && ok;
+        (s1, s2) = (rstep(sd), rstep(rstep(sd)));
+        use_shl = bitAnd(s1, 1) != 0;
+        sc = if use_shl then s1 mod 7 - 1 else s1 mod 17;
+        (add_i, disp) = (s2 mod 17 - 8, rstep(s2) mod 17 - 8);
+        ir = mk_scaled_ir(if use_shl then IR[#shl] else IR[#mul], sc, add_i, disp, bitAnd(s2, 2) != 0);
+        want = (if use_shl then sc >= 3 && sc <= 63 else bitAnd(sc, 7) == 0) && bitAnd(add_i + disp, 7) == 0;
+        ok' = if want then both_accept(ir) else both_rej_unaligned(ir);
+        sd' = s2;
+    }.ok;
+    p_add_p = mk_ir1(
+        [IR[#param], IR[#param], IR[#add], IR[#load_i64], IR[#store_i64], IR[#ret]],
+        mk_tys(6, [0, 1, 2], []),
+        [0, 0, 0, 2, 1, 3],
+        [0, 0, 1, 0, 3, 0],
+        [0, 1, 0, 0, 0, 0],
+    );
+    sel_mix = mk_ir1(
+        [IR[#param], IR[#param], IR[#param], IR[#select], IR[#load_i64], IR[#store_i64], IR[#ret]],
+        mk_tys(7, [0, 1, 3], []),
+        [0, 0, 0, 2, 3, 1, 2],
+        [0, 0, 0, 0, 0, 4, 0],
+        [0, 1, 2, 0, 0, 0, 0],
+    ) with {
+        a2 = [0, 0, 0, 1, 0, 0, 0],
+    };
+    prov_ok = both_rej_bad_base(p_add_p)
+        && both_rej_bad_base(mk_off_disp_ir(IR[#sub], 8, 0, false, false, true))
+        && both_rej_bad_base(sel_mix);
+    pbuf11 = si(si(fill_ints(11, -1), 0, 0), 1, 1);
+    (fn_v16, fn_v8) = (mk_pair_load_ir(0, 0, 8, 0), mk_pair_load_ir(8, 0, 16, 0));
+    fn_vov = mk_pair_load_ir(K[#i64_max_m15], 0, K[#i64_max_m7], 0);
+    fn_vwrap = mk_pair_load_ir(K[#i64_max_m15], 16, 0, K[#i64_min] + 8);
+    vec_ok = match zir_propagate_ptrs_and_align(fn_v16, pbuf11) {
+        (pt is ZirPtrAlign) -> align_access_is_16b(pt.al, 3, 0)
+            && !align_access_is_16b(pt.al, 5, 0)
+            && align_access_is_8b(pt.al, 5, 0)
+            && zir_addr_plus8(fn_v16, pt.al, 3, 0, 5, 0)
+            && zir_analyze_vec_pairs(fn_v16, pt.pb, pt.al).vec_load_pairs == 1,
+        _ -> false,
+    }
+        && match zir_propagate_ptrs_and_align(fn_v8, pbuf11) {
+            (pt is ZirPtrAlign) -> zir_analyze_vec_pairs(fn_v8, pt.pb, pt.al).vec_load_pairs == 0,
+            _ -> false,
+        }
+        && match zir_propagate_ptrs_and_align(fn_vov, pbuf11) {
+            (pt is ZirPtrAlign) -> zir_analyze_vec_pairs(fn_vov, pt.pb, pt.al).vec_load_pairs == 1,
+            _ -> false,
+        }
+        && match zir_propagate_ptrs_and_align(fn_vwrap, pbuf11) {
+            (pt is ZirPtrAlign) -> !zir_addr_plus8(fn_vwrap, pt.al, 3, 16, 5, K[#i64_min] + 8)
+                && zir_analyze_vec_pairs(fn_vwrap, pt.pb, pt.al).vec_load_pairs == 0,
+            _ -> false,
+        };
+    sc_ok && prov_ok && vec_ok
+}
+
+/// Group 3: Fuzzes PTX `.shared` 48 KB limits, uniform/divergent barriers, and SPIR-V R8/linear verifiers.
+fuzz_shared_mem_and_barriers() -> bool {
+    h80 = ".version 8.0\n.target sm_80\n.address_size 64\n.entry k() {\n";
+    h86 = ".version 8.0\n.target sm_86\n.address_size 64\n.entry k() {\n";
+    h70 = ".version 8.0\n.target sm_70\n.address_size 64\n.entry k() {\n";
+    s_ex = h80 ++ "  .shared .align 8 .f64 s[6144];\n  bar.sync 0;\n  ret;\n}\n";
+    s_ov = h80 ++ "  .shared .align 8 .f64 s[6145];\n  bar.sync 0;\n  ret;\n}\n";
+    s_m1 = h86
+        ++ "  .shared .align 8 .f64 a[3072];\n  .shared .align 8 .f64 b[3072];\n"
+        ++ "  bar.sync 0;\n  bar.sync 0;\n  ret;\n}\n";
+    s_m2 = h86
+        ++ "  .shared .align 8 .f64 a[3072];\n  .shared .align 8 .f64 b[3073];\n"
+        ++ "  bar.sync 0;\n  ret;\n}\n";
+    s_dv = h80 ++ "  mov.u32 %r1, %tid.x;\n  setp.lt.u32 %p1, %r1, 16;\n  @%p1 bar.sync 0;\n  ret;\n}\n";
+    p_ok = match kv_verify_ptx_text(s_ex) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(s_ov) { #smemLimitExceeded -> true, _ -> false }
+        && match kv_verify_ptx_text(s_m1) { 2 -> true, _ -> false }
+        && match kv_verify_ptx_text(s_m2) { #smemLimitExceeded -> true, _ -> false }
+        && match kv_verify_ptx_text(s_dv) { #divergentBarrier -> true, _ -> false }
+        && match kv_verify_ptx_text(h70 ++ "  ret;\n}\n") { #invalidPtxTarget -> true, _ -> false };
+    sc_ok = kv_cr4_self_check() == K[#cr4_all] && kv_spirv_r8_self_check() == K[#r8_all];
+    lin_ok = kv_bench_verify_spirv_linear(4) == 46
+        && kv_bench_verify_spirv_linear(16) == 58
+        && kv_bench_verify_spirv_linear(64) == 106;
+    p_ok && sc_ok && lin_ok
+}
+
+/// Fail-closed negative controls for tiled GEMM + warp/subgroup reduction emitters and verifiers.
+local chk_gemm_neg(sp8: GpuTiledGemmSpec, sp_apx: GpuTiledGemmSpec) -> bool {
+    big_sp = GpuTiledGemmSpec(tile_m: 64, tile_n: 16, tile_k: 80, k_tiles: 1, spv_max_wg_threads: 1024);
+    bad_tl = GpuTiledGemmSpec(tile_m: 5, tile_n: 5, tile_k: 4, k_tiles: 1);
+    match gpu_emit_tiled_gemm_warp_reduce_ptx(sp8 with { emit_barriers = false }) {
+        #missingBarrier -> true,
+        _ -> false,
+    }
+        && match gpu_emit_tiled_gemm_warp_reduce_spv(sp8 with { emit_barriers = false }) {
+            #missingBarrier -> true,
+            _ -> false,
+        }
+        && match gpu_emit_tiled_gemm_warp_reduce_ptx(sp8 with { is_cryptosafe = true }) {
+            #cryptosafeSkipped -> true,
+            _ -> false,
+        }
+        && match gpu_emit_tiled_gemm_warp_reduce_spv(sp8 with { is_cryptosafe = true }) {
+            #cryptosafeSkipped -> true,
+            _ -> false,
+        }
+        && match gpu_emit_tiled_gemm_warp_reduce_ptx(big_sp) { #smemLimitExceeded -> true, _ -> false }
+        && match gpu_emit_tiled_gemm_warp_reduce_spv(big_sp) { #smemLimitExceeded -> true, _ -> false }
+        && match gpu_emit_tiled_gemm_warp_reduce_ptx(bad_tl) { #invalidTileSpec -> true, _ -> false }
+        && match gpu_emit_tiled_gemm_warp_reduce_spv(bad_tl) { #invalidTileSpec -> true, _ -> false }
+        && match gpu_verify_tiled_gemm_ptx(gpu_emit_tiled_gemm_warp_reduce_ptx_raw(sp_apx), false, 768) {
+            #ptxForbiddenFma -> true,
+            _ -> false,
+        }
+        && match gpu_verify_tiled_gemm_spv(
+            gpu_emit_tiled_gemm_warp_reduce_spv_raw(sp8 with { emit_nocontr = false }),
+            false,
+        ) {
+            #spvMissingNoContraction -> true,
+            _ -> false,
+        }
+}
+
+/// Group 4: Fuzzes tiled GEMM + warp/subgroup reductions, negative controls, and reference numerical parity.
+fuzz_workgroup_reductions_and_gemm() -> bool {
+    sp8 = GpuTiledGemmSpec(tile_m: 8, tile_n: 8, tile_k: 8, k_tiles: 2);
+    sp16 = GpuTiledGemmSpec(tile_m: 16, tile_n: 16, tile_k: 16, k_tiles: 2, spv_max_wg_threads: 256);
+    sp_apx = GpuTiledGemmSpec(tile_m: 8, tile_n: 4, tile_k: 8, k_tiles: 1, allow_approx: true);
+    ok_ptx = match gpu_emit_tiled_gemm_warp_reduce_ptx(sp8) {
+        (s is Utf8String) -> match gpu_verify_tiled_gemm_ptx(s, false, 1024) {
+            (a is GpuTiledGemmPtxAudit) -> a.mul_rn_f64_count > 0
+                && a.add_rn_f64_count > 0
+                && a.fma_f64_count == 0
+                && a.shfl_down_count >= 10
+                && a.barrier_count >= 2,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    ok_spv = match gpu_emit_tiled_gemm_warp_reduce_spv(sp8) {
+        (ws is [int]) -> match gpu_verify_tiled_gemm_spv(ws, false) {
+            (a is GpuTiledGemmSpvAudit) -> a.local_threads == 64
+                && a.fmul_count > 0
+                && a.fadd_count > 0
+                && a.nocontr_count >= 2
+                && a.group_fadd_count >= 1
+                && a.has_preserve_f64
+                && a.barrier_count >= 2,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    ok_16 = match gpu_emit_tiled_gemm_warp_reduce_ptx(sp16) { (is Utf8String) -> true, _ -> false }
+        && match gpu_emit_tiled_gemm_warp_reduce_spv(sp16) { (is [int]) -> true, _ -> false }
+        && match gpu_emit_tiled_gemm_warp_reduce_ptx(sp_apx) { (is Utf8String) -> true, _ -> false }
+        && match gpu_emit_tiled_gemm_warp_reduce_spv(sp_apx) { (is [int]) -> true, _ -> false };
+    a_mat = for i in 0..<64 { f64((i * 7 + 3) mod 11 - 5) };
+    b_mat = for i in 0..<64 { f64((i * 5 + 1) mod 9 - 4) };
+    (c_out, wsums) = gpu_ref_tiled_gemm_warp_reduce_f64(a_mat, b_mat, 8, 8, 8, 4);
+    num_ok = c_out.len == 64
+        && wsums.len == 2
+        && loop w {
+            initial .ok = true;
+            while w < 2 && ok;
+            s_ref = loop l {
+                initial .acc = 0.0;
+                while l < 32;
+                acc' = acc + (c_out[w * 32 + l] else #outOfBounds -> @sentinel 0.0);
+            }.acc;
+            ok' = abs((wsums[w] else #outOfBounds -> @sentinel -1.0) - s_ref) < 0.000000001;
+        }.ok;
+    ok_ptx && ok_spv && ok_16 && chk_gemm_neg(sp8, sp_apx) && num_ok
+}
+
+/// Group 5: Fuzzes validator fail-closed invariants on corrupted SPIR-V streams & host-only IR ops.
+fuzz_validator_invariants() -> bool {
+    base_ir = mk_off_disp_ir(IR[#add], 16, 0, false, false, false);
+    valid_ws = match zir_lower_to_spirv_words(base_ir) { (ws is [int]) -> ws, _ -> [] };
+    corrupt_ok = valid_ws.len > 20
+        && loop k {
+            initial .ok = true;
+            while k < 12 && ok;
+            mut_ws = if k == 0 { si(valid_ws, 0, 0) } else if k == 1 { si(valid_ws, 1, 131072) } else if k
+                == 2 { si(valid_ws, 1, 67328) } else if k == 3 { si(valid_ws, 3, 0) } else if k == 4 {
+                si(valid_ws, 3, 70000)
+            } else if k == 5 { si(valid_ws, 4, 1) } else if k == 6 {
+                [K[#spv_magic], K[#spv_v16], 0]
+            } else if k == 7 { si(valid_ws, 5, 0) } else if k == 8 {
+                si(valid_ws, 5, shl(9999, 16) + 17)
+            } else if k == 9 { for j in 0..<valid_ws.len - 1 { gi(valid_ws, j, 0) } } else if k == 10 {
+                si(valid_ws, valid_ws.len - 1, 65536)
+            } else { [] };
+            ok' = match kv_verify_spirv_words(mut_ws) { (is KvSpirvAudit) -> false, _ -> true };
+        }.ok;
+    mk_h = (op: int, ty1: int, ft: int) -> mk_ir1(
+        [IR[#param], IR[#const_i64], op, IR[#ret]],
+        [TY[#i64], TY[#i64], ty1, TY[#i64]],
+        [0, 0, 0, 1],
+        [0, 0, 0, 0],
+        [0, 7, 0, 0],
+    ) with {
+        host_features = ft,
+    };
+    rej_op = (fn: IrFunc) -> match zir_lower_to_ptx(fn) { #unsupportedGpuOp -> true, _ -> false }
+        && match zir_lower_to_spirv_words(fn) { #unsupportedGpuOp -> true, _ -> false };
+    h_wipe = rej_op(mk_h(IR[#wipe], TY[#i64], TIER_BASELINE_MASK));
+    h_lz = rej_op(mk_h(IR[#lzcnt], TY[#i64], bitOr(TIER_BASELINE_MASK, FEAT[#lzcnt])));
+    h_sym = match zir_lower_to_ptx(mk_h(IR[#rodata_addr], TY[#word_ptr], TIER_BASELINE_MASK)) {
+        #unsupportedHostSymbol -> true,
+        _ -> false,
+    }
+        && match zir_lower_to_spirv_words(mk_h(IR[#rodata_addr], TY[#word_ptr], TIER_BASELINE_MASK)) {
+            #unsupportedHostSymbol -> true,
+            _ -> false,
+        };
+    corrupt_ok && h_wipe && h_sym && h_lz
+}
+
+/// Standalone RTG entrypoint returning `0` on full pass, or a bitmask of failed fuzzer groups.
+main() -> int {
+    r1 = if fuzz_align_mask_and_b12_overflow() then 0 else 1;
+    r2 = if fuzz_provenance_and_vec_guards() then 0 else 2;
+    r3 = if fuzz_shared_mem_and_barriers() then 0 else 4;
+    r4 = if fuzz_workgroup_reductions_and_gemm() then 0 else 8;
+    r5 = if fuzz_validator_invariants() then 0 else 16;
+    r1 + r2 + r3 + r4 + r5
+}
