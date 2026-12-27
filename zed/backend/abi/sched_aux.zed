@@ -5,7 +5,7 @@
 
 PortCaps = [];
 
-import abi.consts.{ABI_GEOM, NO_REG};
+import abi.consts.{ABI_GEOM, NO_REG, RA_PACK};
 import regalloc_heap.{iheap_build, iheap_push};
 import sched_model.{
     ArchSchedModel,
@@ -24,6 +24,76 @@ import util.{fill_i, gi, si};
 
 /// Immutable scheduling context pairing `ArchSchedModel`, `SchedBlock`, `DagMeta`, and closing-branch info.
 struct SchedCtx { model: ArchSchedModel, blk: SchedBlock, meta: DagMeta, cb: int, cmp_cb: int }
+
+/// Encodes `(epoch, node_idx)` as a min-heap key for deferred `cmpTest` ordering.
+local def_cmp_key(meta: DagMeta, c: int) -> int = gi(meta.epoch, c, 0) * RA_PACK[#vidMult] + c;
+
+/// Pushes [key] onto the deferred-`cmpTest` min-heap stored at `dc[n..]` (`dc[n]` = length).
+local dc_heap_push(dc: [int], n: int, key: int) -> [int] {
+    hl = gi(dc, n, 0);
+    pos = n + 1 + hl;
+    dc1 = si(if pos < dc.len then si(dc, pos, key) else dc.push(key), n, hl + 1);
+    res = loop {
+        initial .d = dc1;
+        initial .i = hl;
+        initial .done = false;
+        while i > 0 && !done;
+        par = (i - 1) / 2;
+        pv = gi(d, n + 1 + par, 0);
+        if pv > key {
+            d' = si(d, n + 1 + i, pv);
+            i' = par;
+        } else {
+            done' = true;
+        };
+    };
+    si(res.d, n + 1 + res.i, key)
+}
+
+/// Pops the minimum key from the deferred-`cmpTest` min-heap stored at `dc[n..]`.
+local dc_heap_pop(dc: [int], n: int) -> [int] {
+    hl = gi(dc, n, 0);
+    if hl <= 0 { dc } else {
+        nhl = hl - 1;
+        last = gi(dc, n + 1 + nhl, 0);
+        dc1 = si(dc, n, nhl);
+        if nhl == 0 { dc1 } else {
+            res = loop {
+                initial .d = dc1;
+                initial .i = 0;
+                initial .done = false;
+                while i * 2 + 1 < nhl && !done;
+                l = i * 2 + 1;
+                r = l + 1;
+                lv = gi(d, n + 1 + l, 0);
+                sm = if r < nhl && gi(d, n + 1 + r, 0) < lv then r else l;
+                sv = gi(d, n + 1 + sm, 0);
+                if sv < last {
+                    d' = si(d, n + 1 + i, sv);
+                    i' = sm;
+                } else {
+                    done' = true;
+                };
+            };
+            si(res.d, n + 1 + res.i, last)
+        }
+    }
+}
+
+/// Lazily removes unlocked or scheduled root entries from the deferred-`cmpTest` min-heap.
+local dc_heap_prune(dc: [int], n: int) -> [int] = if dc.len <= n { dc } else {
+    loop {
+        initial .d = dc;
+        initial .done = false;
+        while gi(d, n, 0) > 0 && !done;
+        top_c = bitAnd(gi(d, n + 1, 0), RA_PACK[#vidMask]);
+        if gi(d, top_c, 0) != 0 {
+            done' = true;
+        } else {
+            d' = dc_heap_pop(d, n);
+        };
+    }.d
+};
 
 /// Decrements remaining use count for operand [p], updating live GPR/Vec pressure and `kill_heap` priority.
 local release_one_use(
@@ -66,18 +136,21 @@ local release_one_use(
     }
 }
 
-/// Returns `true` iff every successor of `cmpTest` node [c] has at most one remaining predecessor (`c`).
-cmp_succs_sole_wait(meta: DagMeta, idg: [int], c: int) -> bool {
+/// Counts successors of `cmpTest` node [c] that still have more than one remaining predecessor.
+local cmp_blocking_succs(meta: DagMeta, idg: [int], c: int) -> int {
     st = gi(meta.succ_start, c, 0);
     ln = gi(meta.succ_len, c, 0);
     loop j {
-        initial .ok = true;
-        while j < ln && ok;
+        initial .cnt = 0;
+        while j < ln;
         if gi(idg, gi(meta.succ_to, st + j, NO_REG), 0) > 1 {
-            ok' = false;
+            cnt' = cnt + 1;
         };
-    }.ok
+    }.cnt
 }
+
+/// Returns `true` iff every successor of `cmpTest` node [c] has at most one remaining predecessor (`c`).
+cmp_succs_sole_wait(meta: DagMeta, idg: [int], c: int) -> bool = cmp_blocking_succs(meta, idg, c) == 0;
 
 /// Returns the first ready unscheduled non-`cb` successor of active flag-owner [owner], or `NO_REG`.
 find_ready_flag_user(ctx: SchedCtx, sched: [int], idg: [int], owner: int) -> int {
@@ -95,10 +168,9 @@ find_ready_flag_user(ctx: SchedCtx, sched: [int], idg: [int], owner: int) -> int
     }
 }
 
-/// Unlocks a deferred `cmpTest` predecessor [p] once all of its successors wait solely on [p].
+/// Decrements deferred `cmpTest` [p]'s blocking-successor refcount and unlocks [p] once it reaches `0`.
 local maybe_unlock_cmp(
     ctx: SchedCtx,
-    idg: [int],
     ru: [int],
     def_c: [int],
     cd: [int],
@@ -106,14 +178,15 @@ local maybe_unlock_cmp(
     kd: [int],
     kl: int,
     p: int,
-) -> ([int], [int], int, [int], int) = if p >= 0
-    && gi(def_c, p, 0) != 0
-    && cmp_succs_sole_wait(ctx.meta, idg, p) {
-    (ncd, ncl) = iheap_push(cd, cl, cp_key(ctx.meta, p));
-    kd_v = kill_delta(ctx.blk, ru, p);
-    (nkd, nkl) = if kd_v <= 0 then iheap_push(kd, kl, kill_key(ctx.meta, kd_v, p)) else (kd, kl);
-    (si(def_c, p, 0), ncd, ncl, nkd, nkl)
-} else { (def_c, cd, cl, kd, kl) };
+) -> ([int], [int], int, [int], int) {
+    cnt = if p >= 0 then gi(def_c, p, 0) else 0;
+    if cnt > 1 { (si(def_c, p, cnt - 1), cd, cl, kd, kl) } else if cnt == 1 {
+        (ncd, ncl) = iheap_push(cd, cl, cp_key(ctx.meta, p));
+        kd_v = kill_delta(ctx.blk, ru, p);
+        (nkd, nkl) = if kd_v <= 0 then iheap_push(kd, kl, kill_key(ctx.meta, kd_v, p)) else (kd, kl);
+        (si(def_c, p, 0), ncd, ncl, nkd, nkl)
+    } else { (def_c, cd, cl, kd, kl) }
+}
 
 /// Enqueues a newly ready successor [v] into ready heaps, `ldp`/`stp` map, and fusion/guard tracking.
 local enqueue_ready_succ(
@@ -137,8 +210,12 @@ local enqueue_ready_succ(
     meta = ctx.meta;
     model = ctx.model;
     v_op = gi(blk.ops, v, 0);
-    if v_op == SOP[#cmpTest] && gi(meta.succ_len, v, 0) > 0 && !cmp_succs_sole_wait(meta, idg, v) {
-        (si(dc, v, 1), cd, cl, kd, kl, m, fn_in, fu, gu)
+    bc = if v_op == SOP[#cmpTest] && gi(meta.succ_len, v, 0) > 0 { cmp_blocking_succs(meta, idg, v) } else {
+        0
+    };
+    if bc > 0 {
+        dc1 = dc_heap_push(si(dc, v, bc), blk.num_nodes, def_cmp_key(meta, v));
+        (dc1, cd, cl, kd, kl, m, fn_in, fu, gu)
     } else {
         (cd1, cl1) = iheap_push(cd, cl, cp_key(meta, v));
         kd_v = kill_delta(blk, ru, v);
@@ -169,11 +246,10 @@ local enqueue_ready_succ(
     }
 }
 
-/// Unlocks any deferred `cmpTest` predecessors (`dep0`, `dep1`, `ord_dep`) of node [v].
+/// Unlocks any deferred `cmpTest` predecessors (`dep0`, `dep1`, `ord_dep`) of node [v] in `O(1)`.
 local unlock_node_cmps(
     ctx: SchedCtx,
     v: int,
-    idg: [int],
     ru: [int],
     dc: [int],
     cd: [int],
@@ -181,29 +257,14 @@ local unlock_node_cmps(
     kd: [int],
     kl: int,
 ) -> ([int], [int], int, [int], int) {
-    (dc1, cd1, cl1, kd1, kl1) = maybe_unlock_cmp(
-        ctx,
-        idg,
-        ru,
-        dc,
-        cd,
-        cl,
-        kd,
-        kl,
-        gi(ctx.blk.dep0, v, NO_REG),
-    );
-    (dc2, cd2, cl2, kd2, kl2) = maybe_unlock_cmp(
-        ctx,
-        idg,
-        ru,
-        dc1,
-        cd1,
-        cl1,
-        kd1,
-        kl1,
-        gi(ctx.blk.dep1, v, NO_REG),
-    );
-    maybe_unlock_cmp(ctx, idg, ru, dc2, cd2, cl2, kd2, kl2, gi(ctx.blk.ord_dep, v, NO_REG))
+    d0 = gi(ctx.blk.dep0, v, NO_REG);
+    d1_r = gi(ctx.blk.dep1, v, NO_REG);
+    od_r = gi(ctx.blk.ord_dep, v, NO_REG);
+    d1 = if d1_r == d0 then NO_REG else d1_r;
+    od = if od_r == d0 || od_r == d1 then NO_REG else od_r;
+    (dc1, cd1, cl1, kd1, kl1) = maybe_unlock_cmp(ctx, ru, dc, cd, cl, kd, kl, d0);
+    (dc2, cd2, cl2, kd2, kl2) = maybe_unlock_cmp(ctx, ru, dc1, cd1, cl1, kd1, kl1, d1);
+    maybe_unlock_cmp(ctx, ru, dc2, cd2, cl2, kd2, kl2, od)
 }
 
 /// Decrements in-degrees of all CSR successors of [u] and pushes newly ready nodes into both heaps.
@@ -242,7 +303,7 @@ release_succs(
         nd = gi(idg, v, 1) - 1;
         idg' = si(idg, v, nd);
         if nd == 1 {
-            (dc', cd', cl', kd', kl') = unlock_node_cmps(ctx, v, idg', ru, dc, cd, cl, kd, kl);
+            (dc', cd', cl', kd', kl') = unlock_node_cmps(ctx, v, ru, dc, cd, cl, kd, kl);
         } else if nd == 0 && v != ctx.cb && v != ctx.cmp_cb {
             (dc', cd', cl', kd', kl', m', fn', fu', gu') = enqueue_ready_succ(
                 ctx,
@@ -263,24 +324,30 @@ release_succs(
             );
         };
     };
-    (res.idg, res.dc, res.cd, res.cl, res.kd, res.kl, res.m, res.fn, res.fu, res.gu)
+    dc_fin = dc_heap_prune(res.dc, ctx.blk.num_nodes);
+    (res.idg, dc_fin, res.cd, res.cl, res.kd, res.kl, res.m, res.fn, res.fu, res.gu)
 }
 
-/// Builds initial `cp_heap`, `kill_heap`, deferred-cmp mask, and `ldp`/`stp` map for zero-in-degree roots.
+/// Builds initial `cp_heap`, `kill_heap`, deferred-cmp heap/mask, and `ldp`/`stp` map for zero-in-degree
+/// roots.
 build_init_ready(ctx: SchedCtx, in_deg: [int], rem_uses: [int]) -> ([int], [int], [int], Map(int, int)) {
     blk = ctx.blk;
     meta = ctx.meta;
     model = ctx.model;
+    n = blk.num_nodes;
     r0 = loop u {
         initial .cp: [int] = [];
         initial .kl: [int] = [];
-        initial .dc = fill_i(blk.num_nodes, 0);
+        initial .dc = fill_i(n + 1, 0);
         initial .mr: Map(int, int) = Map();
-        while u < blk.num_nodes;
+        while u < n;
         if gi(in_deg, u, 1) == 0 && u != ctx.cb && u != ctx.cmp_cb {
             op = gi(blk.ops, u, 0);
-            if op == SOP[#cmpTest] && gi(meta.succ_len, u, 0) > 0 && !cmp_succs_sole_wait(meta, in_deg, u) {
-                dc' = si(dc, u, 1);
+            bc = if op == SOP[#cmpTest] && gi(meta.succ_len, u, 0) > 0 {
+                cmp_blocking_succs(meta, in_deg, u)
+            } else { 0 };
+            if bc > 0 {
+                dc' = dc_heap_push(si(dc, u, bc), n, def_cmp_key(meta, u));
             } else {
                 cp*.push(cp_key(meta, u));
                 kd_v = kill_delta(blk, rem_uses, u);
@@ -306,7 +373,14 @@ build_init_ready(ctx: SchedCtx, in_deg: [int], rem_uses: [int]) -> ([int], [int]
     (iheap_build(r0.cp), iheap_build(r0.kl), r0.dc, r0.mr)
 }
 
-/// Looks up an adjacent `+/- 8 B` ready memory partner of the same class for AArch64 `ldp`/`stp` pairing.
+/// Returns `true` iff candidate memory partner [p] is unscheduled and has no dependence on [u].
+local can_pair_mem(blk: SchedBlock, scheduled: [int], u: int, p: int) -> bool = p >= 0
+    && gi(scheduled, p, 1) == 0
+    && gi(blk.dep0, p, NO_REG) != u
+    && gi(blk.dep1, p, NO_REG) != u
+    && gi(blk.ord_dep, p, NO_REG) != u;
+
+/// Looks up an independent adjacent `+/- 8 B` ready memory partner of the same class for AArch64 `ldp`/`stp`.
 find_ldp_stp_partner(
     model: ArchSchedModel,
     blk: SchedBlock,
@@ -325,8 +399,12 @@ find_ldp_stp_partner(
             else #notFound -> @sentinel NO_REG;
         p_lo = mr.get(pack_mem_key(u_op, cls, u_ep, base, off - ABI_GEOM[#wordBytes]))
             else #notFound -> @sentinel NO_REG;
-        if p_hi >= 0 && gi(scheduled, p_hi, 1) == 0 then p_hi else if p_lo >= 0
-            && gi(scheduled, p_lo, 1) == 0 then p_lo else NO_REG
+        if can_pair_mem(blk, scheduled, u, p_hi) then p_hi else if can_pair_mem(
+            blk,
+            scheduled,
+            u,
+            p_lo,
+        ) then p_lo else NO_REG
     }
 }
 
@@ -393,8 +471,8 @@ release_both_uses(
     (ru2, kl3, kll3, lg2, lv2, lg0, lv0)
 }
 
-/// Picks the earliest-epoch deferred `cmpTest` node as a deadlock-free fallback when heaps are empty.
-pick_deferred_cmp(ctx: SchedCtx, def_c: [int], sched: [int]) -> int = loop c {
+/// Linear fallback for unheaped `def_c` masks passed directly in tests.
+local pick_deferred_cmp_scan(ctx: SchedCtx, def_c: [int], sched: [int]) -> int = loop c {
     initial .best = NO_REG;
     initial best_ep = 0;
     while c < ctx.blk.num_nodes;
@@ -406,3 +484,16 @@ pick_deferred_cmp(ctx: SchedCtx, def_c: [int], sched: [int]) -> int = loop c {
         };
     };
 }.best;
+
+/// Picks the earliest-epoch deferred `cmpTest` node in `O(1)` from the heap at `def_c[n..]`.
+pick_deferred_cmp(ctx: SchedCtx, def_c: [int], sched: [int]) -> int {
+    n = ctx.blk.num_nodes;
+    if def_c.len > n {
+        if gi(def_c, n, 0) <= 0 { NO_REG } else {
+            top_c = bitAnd(gi(def_c, n + 1, 0), RA_PACK[#vidMask]);
+            if gi(def_c, top_c, 0) != 0 && gi(sched, top_c, 1) == 0 { top_c } else {
+                pick_deferred_cmp_scan(ctx, def_c, sched)
+            }
+        }
+    } else { pick_deferred_cmp_scan(ctx, def_c, sched) }
+}
