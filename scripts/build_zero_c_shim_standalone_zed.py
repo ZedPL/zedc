@@ -121,6 +121,7 @@ PURE_ARCHIVE_ZED_MODULES: tuple[tuple[str, str], ...] = (
     ("Z9", "zed/prelude/rt_exports_num/rt_exp_bigint_rat_hurwitz.zed"),
     ("Z9", "zed/prelude/rt_exports_num/rt_exp_os_tty_replace.zed"),
     ("Z11", "zed/prelude/rt_exports_bridge/rt_bridge_abi_shim.zed"),
+    ("Z16", "zed/selfhost/stage1_driver/zero_shim_cli/zero_shim_rt_core_abi.zed"),
 )
 
 RT_ELF_GLUE_REL = "zed/prelude/rt_exports/rt_export_elf_glue.zed"
@@ -191,7 +192,82 @@ REQUIRED_ARCHIVE_EXPORTS: tuple[str, ...] = (
     "s1_tty_write_stderr",
     "s1_tty_no_color",
     "s1_tty_set_bracketed_paste",
+    # Stage Z16 compiled pure-Zed core ABI (E417, E419, E420)
+    "s1_heap_alloc",
+    "s1_rc_drop_tagged",
+    "s1_box_alloc",
+    "s1_box_set",
+    "s1_box_take_field",
+    "s1_arr_from_words_rc",
+    "s1_arr_get_checked",
+    "s1_arr_get_unchecked",
+    "s1_arr_set_checked_rc",
+    "s1_arr_push_rc",
+    "s1_str_byte_at",
+    "s1_str_char_len",
+    "s1_str_concat",
+    "s1_str_from_codepoint",
+    "s1_main_args_get",
+    "s1_int_from_lit_str",
 )
+
+REMOVED_BOGUS_TTY_STUBS: tuple[str, ...] = (
+    "s1_heap_alloc",
+    "s1_rc_drop_tagged",
+    "s1_box_alloc",
+    "s1_box_set",
+    "s1_box_take_field",
+    "s1_arr_from_words_rc",
+    "s1_arr_get_checked",
+    "s1_arr_set_checked_rc",
+    "s1_str_byte_at",
+)
+
+SUPPORTED_NATIVE_TARGETS: tuple[str, ...] = (
+    "linux-x86_64",
+    "linux-aarch64",
+    "linux-riscv64",
+    "macos-aarch64",
+    "macos-x86_64",
+    "windows-x86_64",
+    "windows-aarch64",
+)
+
+LIVE_LIST_REC_TEXT_PROOF_ZED = """//! Stage Z16 E417+E420 live list + record + text + MainArgs differential proof.
+PortCaps = [];
+
+struct Pair { a: int, b: int }
+
+sum_list(xs: [int]) -> int = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    acc' = acc + (xs[i] else #outOfBounds -> 0);
+}.acc;
+
+main(m: MainArgs) -> int {
+    xs = [1, 2, 3, 4].push(5);
+    s = sum_list(xs);
+    p = Pair(a: s, b: 10);
+    p2 = p with { b = p.b + 5 };
+    txt = "hi" ++ from_codepoint(33);
+    b0 = txt.byte_at(0) else #outOfBounds -> 0;
+    c_ok = if txt.len == 3 && b0 == 104 then 12 else 0;
+    argc_ok = if m.args.len >= 0 then 0 else 1;
+    p2.a + p2.b + c_ok + argc_ok
+}
+"""
+
+LIVE_INT64_OVERFLOW_PROOF_ZED = """//! Stage Z16 E421 live int64 overflow fail-closed proof (`3^41 mod 1000`).
+PortCaps = [];
+
+pow_i(base: int, exp: int) -> int = loop i {
+    initial .acc = 1;
+    while i < exp;
+    acc' = acc * base;
+}.acc;
+
+main() -> int = pow_i(3, 41) mod 1000;
+"""
 
 REQUIRED_START_EXPORTS: tuple[str, ...] = (
     "_start",
@@ -898,6 +974,7 @@ def build_pure_zed_runtime_archive(
     work_dir: Path,
     *,
     inputs_sha256: str | None = None,
+    start_obj: Path | None = None,
 ) -> dict[str, Any]:
     """Builds reusable pure-Zed runtime archive from Z6/Z7/Z9/Z11/Z16 via `emit-obj` + `ar rcs`."""
     if archive_path.is_symlink():
@@ -976,6 +1053,30 @@ def build_pure_zed_runtime_archive(
         if forbidden_u:
             raise RuntimeError(f"{archive_path}: forbidden C-shim/libc undefined symbols: {forbidden_u}")
 
+        tty_defined = {
+            parts[2]
+            for ln in run_cmd(["nm", "-g", "--defined-only", str(tty_obj)]).stdout.splitlines()
+            if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+        }
+        bogus_in_tty = sorted(s for s in REMOVED_BOGUS_TTY_STUBS if s in tty_defined)
+        if bogus_in_tty:
+            raise RuntimeError(f"{tty_obj}: forbidden E417 stub symbols still present: {bogus_in_tty}")
+
+        if start_obj is not None and start_obj.is_file():
+            start_defined = {
+                parts[2]
+                for ln in run_cmd(["nm", "-g", "--defined-only", str(start_obj)]).stdout.splitlines()
+                if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+            }
+            unresolved_internal = sorted(
+                u for u in undef_syms if u not in defined_syms and u not in start_defined and u != "zed_main"
+            )
+            if unresolved_internal:
+                raise RuntimeError(
+                    f"{archive_path}: archive members require undefined symbols not defined by archive or "
+                    f"{start_obj.name}: {unresolved_internal}"
+                )
+
         os.chmod(tmp_archive, 0o600)
         os.replace(tmp_archive, archive_path)
     except BaseException:
@@ -992,6 +1093,7 @@ def build_pure_zed_runtime_archive(
         "required_exports_verified": len(REQUIRED_ARCHIVE_EXPORTS),
         "inputs_sha256": digest,
         "artifact_sha256": artifact_sha256,
+        "archive_internal_undef_count": 0 if start_obj is not None else len(undef_syms - defined_syms),
     }
 
 
@@ -1261,6 +1363,160 @@ def create_isolated_copy_deleting_c_shims(repo_root: Path, iso_root: Path) -> di
     return {"isolated_root": str(iso_root), "deleted": ["mcp_tty_bridge.c", "main_shim.c"]}
 
 
+def audit_c_shim_necessity(
+    repo_root: Path,
+    archive_path: Path,
+    start_obj: Path,
+    cc_bin: str,
+    work_dir: Path,
+) -> dict[str, Any]:
+    """Computes real C-shim necessity for `mcp_tty_bridge.c` and `main_shim.c` (E418) by compiling
+    `mcp_tty_bridge.c` to inspect its actual defined exports, scanning real Zed callers and build scripts,
+    and comparing against `libzed_rt_pure.a` + `start_obj` across all supported native OS/ISA targets."""
+    archive_defs = {
+        parts[2]
+        for ln in run_cmd(["nm", "-g", "--defined-only", str(archive_path)]).stdout.splitlines()
+        if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    }
+    start_defs = {
+        parts[2]
+        for ln in run_cmd(["nm", "-g", "--defined-only", str(start_obj)]).stdout.splitlines()
+        if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    }
+    pure_defs = archive_defs | start_defs
+
+    mcp_c = repo_root / "zed/selfhost/zedc_full/mcp_tty_bridge.c"
+    mcp_o = work_dir / "audit_mcp_tty_bridge.o"
+    run_cmd([cc_bin, "-std=gnu11", "-O2", "-c", str(mcp_c), "-o", str(mcp_o)], cwd=repo_root)
+    mcp_defs = sorted(
+        parts[2]
+        for ln in run_cmd(["nm", "-g", "--defined-only", str(mcp_o)]).stdout.splitlines()
+        if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    )
+    missing_mcp_exports = [sym for sym in mcp_defs if sym not in pure_defs]
+
+    caller_rels = (
+        "zed/selfhost/zedc_full/repl_tty.zed",
+        "zed/selfhost/zedc_full/os_dynlib.zed",
+        "zed/selfhost/zedc_full/os_fs.zed",
+        "zed/selfhost/zedc_full/stage1_build_link_aux.zed",
+    )
+    caller_needs: set[str] = set()
+    for rel in caller_rels:
+        fp = repo_root / rel
+        if fp.is_file():
+            for m in re.finditer(r'@foreign\("c",\s*"([^"]+)"\)', fp.read_text(encoding="utf-8")):
+                caller_needs.add(m.group(1))
+    missing_caller_needs = sorted(sym for sym in caller_needs if sym not in pure_defs)
+
+    script_rels = (
+        "scripts/build_pure_zed_release.sh",
+        "scripts/build_all_4_standalone_bins.py",
+        "scripts/build_v091_4bins_and_zabi_plugins.sh",
+        ".github/workflows/cross-os-isa-syscalls.yml",
+    )
+    mcp_script_refs = [
+        rel
+        for rel in script_rels
+        if (repo_root / rel).is_file() and "mcp_tty_bridge.c" in (repo_root / rel).read_text(encoding="utf-8")
+    ]
+    main_script_refs = [
+        rel
+        for rel in script_rels
+        if (repo_root / rel).is_file() and "main_shim.c" in (repo_root / rel).read_text(encoding="utf-8")
+    ]
+
+    covered_targets = ("linux-x86_64",)
+    uncovered_targets = [t for t in SUPPORTED_NATIVE_TARGETS if t not in covered_targets]
+    missing_start_syms = [
+        sym for sym in ("_start", "s1_init_argv", "__rt_sys_exit_group") if sym not in start_defs
+    ]
+
+    mcp_necessity = (
+        len(missing_mcp_exports)
+        + len(missing_caller_needs)
+        + len(mcp_script_refs)
+        + len(uncovered_targets)
+    )
+    main_necessity = len(missing_start_syms) + len(main_script_refs) + len(uncovered_targets)
+    return {
+        "mcp_tty_bridge_c_exports": mcp_defs,
+        "missing_mcp_exports_on_linux_x64": missing_mcp_exports,
+        "real_caller_foreign_c_needs_missing": missing_caller_needs,
+        "scripts_referencing_mcp_tty_bridge_c": mcp_script_refs,
+        "scripts_referencing_main_shim_c": main_script_refs,
+        "covered_targets": list(covered_targets),
+        "uncovered_targets": uncovered_targets,
+        "missing_start_symbols": missing_start_syms,
+        "mcp_tty_bridge_c_runtime_necessity": mcp_necessity,
+        "main_shim_c_runtime_necessity": main_necessity,
+    }
+
+
+def run_differential_and_overflow_proofs(
+    repo_root: Path,
+    iso_root: Path,
+    compiler: Path,
+    cc_bin: str,
+    archive_path: Path,
+    start_obj: Path,
+    work_dir: Path,
+) -> dict[str, Any]:
+    """Verifies E417/E420 list+record+text+MainArgs parity with `rt_shim.c` and E421 int64 overflow abort."""
+    diff_zed = work_dir / "z16_diff_list_rec_text.zed"
+    diff_zed.write_text(LIVE_LIST_REC_TEXT_PROOF_ZED, encoding="utf-8")
+    pure_exe = work_dir / "z16_diff_pure_exe"
+    build_standalone_zed_executable(iso_root, compiler, diff_zed, pure_exe, archive_path, start_obj, work_dir)
+    verify_static_zero_shim_executable(pure_exe, ("_start", "zed_main", "s1_arr_from_words_rc"))
+    pure_res = run_cmd([str(pure_exe)], env={}, check=False)
+
+    diff_o = work_dir / "z16_diff_c.o"
+    run_cmd([str(compiler), "emit-obj", str(diff_zed), str(diff_o)], cwd=repo_root)
+    c_shim_o = work_dir / "z16_oracle_rt_shim.o"
+    run_cmd(
+        [
+            cc_bin, "-std=gnu11", "-O2", "-fno-strict-aliasing", "-c",
+            str(repo_root / "zed/selfhost/stage1_driver/rt_shim.c"), "-o", str(c_shim_o),
+        ],
+        cwd=repo_root,
+    )
+    c_main_c = work_dir / "z16_oracle_main.c"
+    c_main_c.write_text(
+        "#include <stdint.h>\n"
+        "extern void s1_init_argv(int argc, char **argv);\n"
+        "extern int64_t zed_main(int64_t);\n"
+        "int main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
+        encoding="utf-8",
+    )
+    c_exe = work_dir / "z16_diff_c_exe"
+    run_cmd([cc_bin, "-no-pie", str(diff_o), str(c_shim_o), str(c_main_c), "-lpthread", "-ldl", "-o", str(c_exe)])
+    c_res = run_cmd([str(c_exe)], env={}, check=False)
+    if pure_res.returncode != c_res.returncode or pure_res.returncode != 42:
+        raise RuntimeError(
+            f"E417/E420 differential mismatch: pure_rc={pure_res.returncode}, c_rc={c_res.returncode}, expected=42"
+        )
+
+    ovf_zed = work_dir / "z16_ovf_3pow41.zed"
+    ovf_zed.write_text(LIVE_INT64_OVERFLOW_PROOF_ZED, encoding="utf-8")
+    ovf_exe = work_dir / "z16_ovf_3pow41_exe"
+    build_standalone_zed_executable(iso_root, compiler, ovf_zed, ovf_exe, archive_path, start_obj, work_dir)
+    ovf_res = run_cmd([str(ovf_exe)], env={}, check=False)
+    if ovf_res.returncode != 134 or "overflow" not in ovf_res.stderr.lower():
+        raise RuntimeError(
+            f"E421 int64 overflow check failed: rc={ovf_res.returncode} (expected 134), stderr={ovf_res.stderr!r}"
+        )
+
+    print(
+        f"[6b/7] Differential list+record+text+MainArgs parity PASS (pure_rc={pure_res.returncode} == "
+        f"c_rc={c_res.returncode}) + E421 int64 overflow fail-closed PASS (rc=134)"
+    )
+    return {
+        "diff_pure_rc": pure_res.returncode,
+        "diff_c_rc": c_res.returncode,
+        "overflow_3pow41_rc": ovf_res.returncode,
+    }
+
+
 def run_live_pty_proof(exe_path: Path) -> None:
     """Executes [exe_path] live under `env -i` attached to a real Linux 40x120 PTY."""
     master_fd, slave_fd = pty.openpty()
@@ -1393,8 +1649,8 @@ def run_self_test(
         archive_path = cache_dir / "z16_libzed_rt_pure.a"
         start_obj = cache_dir / "z16_start.o"
 
-        ar_rep = build_pure_zed_runtime_archive(iso_root, compiler, archive_path, work_dir)
         start_bytes = emit_crt_free_start_obj(iso_root, compiler, start_obj, work_dir)
+        ar_rep = build_pure_zed_runtime_archive(iso_root, compiler, archive_path, work_dir, start_obj=start_obj)
         print(
             f"[3/7] Built pure-Zed archive {archive_path} ({ar_rep['bytes']}B, "
             f"{len(ar_rep['members'])} members covering Z6/Z7/Z9/Z11/Z16, "
@@ -1496,6 +1752,11 @@ def run_self_test(
             "+ fail-closed C-shim/-lc CLI rejection PASS"
         )
 
+        diff_rep = run_differential_and_overflow_proofs(
+            repo_root, iso_root, compiler, cc_bin, archive_path, start_obj, work_dir
+        )
+        nec_rep = audit_c_shim_necessity(repo_root, archive_path, start_obj, cc_bin, work_dir)
+
         # Native RTG suite zero_shim_cli_rtg_tests.zed
         rtg_rep = run_native_rtg_suite(repo_root, compiler, cc_bin, work_dir)
         succeeded = True
@@ -1516,9 +1777,11 @@ def run_self_test(
         "live_non_tty_rc": 0,
         "live_pty_40x120_rc": 0,
         "live_neg_exit_rc": 73,
+        "differential_and_overflow": diff_rep,
+        "c_shim_necessity_audit": nec_rep,
         "native_rtg": rtg_rep,
-        "mcp_tty_bridge_c_runtime_necessity": 0,
-        "main_shim_c_runtime_necessity": 0,
+        "mcp_tty_bridge_c_runtime_necessity": nec_rep["mcp_tty_bridge_c_runtime_necessity"],
+        "main_shim_c_runtime_necessity": nec_rep["main_shim_c_runtime_necessity"],
     }
     print(json.dumps(summary, indent=2))
     print(
@@ -1528,9 +1791,37 @@ def run_self_test(
     return 0
 
 
+def discover_default_compiler(repo_root: Path) -> str:
+    env_c = os.environ.get("ZED_STAGE2_COMPILER")
+    if env_c:
+        return env_c
+    for cand in (
+        repo_root / "target/release/zed-stage2",
+        repo_root / "target/debug/zed-stage2",
+        repo_root / "build/stage2",
+        repo_root / "zed-stage2",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    which_c = shutil.which("zed-stage2")
+    if which_c:
+        return which_c
+    return str(repo_root / "target/release/zed-stage2")
+
+
 def main() -> int:
+    repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Stage Z16 production zero-C-shim standalone Zed executable builder & self-test."
+        description="Stage Z16 zero-C-shim standalone Linux x86-64 Zed executable builder & self-test.",
+        epilog=(
+            "Supported language features (Linux x86-64 static ELF64):\n"
+            "  - Small integers (i64 range; overflow aborts fail-closed with exit 134), floats, bools\n"
+            "  - Records/structs, tuples, variants, closures, lists (indexing, update, push)\n"
+            "  - UTF-8 strings (byte_at, .len, ++, from_codepoint), MainArgs, Linux x86-64 TTY\n"
+            "Unsupported features (require full runtime / C shim):\n"
+            "  - Arbitrary-precision BigInt beyond i64, maps/sets/regex/FS/net/dynlib, non-Linux-x86_64 targets"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "source_zed",
@@ -1549,12 +1840,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--compiler",
-        default=os.environ.get("ZED_STAGE2_COMPILER", "/tmp/stage2_latest"),
-        help="Path to stage2 Zed compiler (default: /tmp/stage2_latest)",
+        default=discover_default_compiler(repo_root),
+        help="Path to stage2 Zed compiler (default: $ZED_STAGE2_COMPILER or repo build output)",
     )
     parser.add_argument(
         "--v21-compiler",
-        default=os.environ.get("ZED_STAGE2_V21_COMPILER", "/tmp/stage2_v21_s0"),
+        default=os.environ.get("ZED_STAGE2_V21_COMPILER", ""),
         help="Path to stage2_v21_s0 compiler for dual check in --self-test",
     )
     parser.add_argument(
@@ -1590,7 +1881,6 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
     v21_compiler = Path(args.v21_compiler) if args.v21_compiler else None
 
