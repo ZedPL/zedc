@@ -1,0 +1,276 @@
+//! Resilience target selection (`retry`/`hedge`) and expression idempotency summary helpers backing
+//! `check.effects.idempotent_wire`.
+
+import check.effects.idempotent.{idemp_summary_pure, idemp_summary_unknown_non_idempotent};
+import check.effects.idempotent_compose.{IdempotentWriteSummary};
+import check.effects.idempotent_ops.{ResiliencePolicyKind, check_retry_or_hedge_idempotency};
+import check.effects.types.{EffectTable, et_def_idempotency_summary, et_expr_effects, et_lambda_effects};
+import check.s3_core.env.{CheckEnv, ResolvedView, check_env_push_diag, rv_decl_def, rv_expr_resolution};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import span.types.{Span};
+
+/// Returns `true` when [name] is a conventional operation parameter label.
+local is_op_label(name: Utf8String) -> bool = name == "op"
+    || name == "fn"
+    || name == "f"
+    || name == "action"
+    || name == "body"
+    || name == "task";
+
+/// Unwraps `#annotated` wrappers around [id] to reach the underlying declaration.
+local unwrap_decl(ast: AstArena, id: DeclId) -> DeclId = loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+        #annotated(a) -> {
+            cur' = a.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Indexes parameter lists of top-level functions and methods by raw `DefId`.
+index_fn_params(ast: AstArena, top_decls: [DeclId], resolved: ResolvedView) -> Map(int, [Param]) = loop i {
+    initial .out: Map(int, [Param]) = Map();
+    while i < top_decls.len;
+    raw_id = top_decls[i];
+    inner_id = unwrap_decl(ast, raw_id);
+    def_opt = rv_decl_def(resolved, inner_id) else #none -> @sentinel rv_decl_def(resolved, raw_id);
+    out' = match def_opt {
+        #none -> out,
+        d -> match arena_decl(ast, inner_id) {
+            #function(f) -> out.set(d.raw, f.params),
+            #method(m) -> out.set(d.raw, m.params),
+            _ -> out,
+        },
+    };
+}.out;
+
+/// Summarizes external-write idempotency of [root], reading `et_lambda_effects` for lambdas and
+/// `et_def_idempotency_summary` for resolved function names and calls.
+expr_idempotency_summary(
+    effects: EffectTable,
+    ast: AstArena,
+    root: ExprId,
+    resolved: ResolvedView,
+) -> IdempotentWriteSummary = loop {
+    initial cur = root;
+    initial seen_w = false;
+    initial .out: IdempotentWriteSummary | #none = #none;
+    while out is #none;
+    ew = et_expr_effects(effects, cur).writes_external;
+    match arena_expr(ast, cur) {
+        #annotated(a) -> {
+            seen_w' = seen_w || ew;
+            cur' = a.expr;
+        },
+        #lambda(lm) -> {
+            lw = et_lambda_effects(effects, cur).writes_external;
+            seen_w' = seen_w || ew || lw;
+            cur' = lm.body;
+        },
+        #block(blk) -> if blk.stmts.len == 0 {
+            match blk.tail {
+                #none -> {
+                    out' = if seen_w || ew { idemp_summary_unknown_non_idempotent() } else {
+                        idemp_summary_pure()
+                    };
+                },
+                t -> {
+                    seen_w' = seen_w || ew;
+                    cur' = t;
+                },
+            }
+        } else {
+            out' = if seen_w || ew { idemp_summary_unknown_non_idempotent() } else { idemp_summary_pure() };
+        },
+        #name(_) -> {
+            out' = match rv_expr_resolution(resolved, cur) {
+                #resSingle(def_id) -> {
+                    s = et_def_idempotency_summary(effects, def_id);
+                    if s.writes_external { s } else if seen_w || ew {
+                        idemp_summary_unknown_non_idempotent()
+                    } else { idemp_summary_pure() }
+                },
+                _ -> if seen_w || ew { idemp_summary_unknown_non_idempotent() } else { idemp_summary_pure() },
+            };
+        },
+        #call(c) -> {
+            out' = match rv_expr_resolution(resolved, c.callee) {
+                #resSingle(def_id) -> {
+                    s = et_def_idempotency_summary(effects, def_id);
+                    if s.writes_external { s } else if seen_w || ew {
+                        idemp_summary_unknown_non_idempotent()
+                    } else { idemp_summary_pure() }
+                },
+                _ -> if seen_w || ew { idemp_summary_unknown_non_idempotent() } else { idemp_summary_pure() },
+            };
+        },
+        _ -> {
+            out' = if seen_w || ew { idemp_summary_unknown_non_idempotent() } else { idemp_summary_pure() };
+        },
+    };
+}.out
+    else #none -> @sentinel idemp_summary_pure();
+
+/// Extracts a human-readable operation label from [eid].
+local expr_op_label(ast: AstArena, eid: ExprId, interner: StringInterner) -> Utf8String = match arena_expr(
+    ast,
+    eid,
+) {
+    #call(c) -> match arena_expr(ast, c.callee) {
+        #name(s) -> interner_resolve(interner, s) else #none -> @sentinel "op",
+        _ -> "op",
+    },
+    #name(s) -> interner_resolve(interner, s) else #none -> @sentinel "op",
+    _ -> "op",
+};
+
+/// Finds the parameter index representing the operation callback on a declared `retry`/`hedge` function.
+local find_op_param_idx(ast: AstArena, params: [Param], interner: StringInterner) -> int = loop i {
+    initial .idx = -1;
+    while i < params.len && idx < 0;
+    p = params[i];
+    by_name = match interner_resolve(interner, p.name) { #none -> false, n -> is_op_label(n) };
+    by_ty = match p.ty { #none -> false, tid -> match arena_ty(ast, tid) { #arrow(_) -> true, _ -> false } };
+    if by_name || by_ty {
+        idx' = i;
+    };
+}.idx;
+
+/// Binds [args] against [params] to locate the argument passed to parameter [op_idx].
+local bind_param_arg(params: [Param], op_idx: int, args: [CallArg]) -> ExprId | #none {
+    op_sym = params[op_idx].name;
+    st = loop i {
+        initial .labeled: ExprId | #none = #none;
+        initial .filled: Set(int) = Set();
+        initial .pos: [ExprId] = [];
+        while i < args.len;
+        a = args[i];
+        match a.label {
+            #none -> {
+                pos*.push(a.value);
+            },
+            ls -> {
+                if ls.raw == op_sym.raw {
+                    labeled' = a.value;
+                };
+                filled*.insert(ls.raw);
+            },
+        };
+    };
+    match st.labeled {
+        #none -> loop i {
+            initial pos_i = 0;
+            initial .found: ExprId | #none = #none;
+            while i < params.len && found is #none;
+            if !st.filled.contains(params[i].name.raw) {
+                if i == op_idx && pos_i < st.pos.len {
+                    found' = st.pos[pos_i];
+                };
+                pos_i' = pos_i + 1;
+            };
+        }.found,
+        v -> v,
+    }
+}
+
+/// Selects target argument expression(s) for a `retry`/`hedge` call, or `#undetermined` if ambiguous.
+local select_resilience_targets(
+    ast: AstArena,
+    callee: ExprId,
+    args: [CallArg],
+    resolved: ResolvedView,
+    fn_params: Map(int, [Param]),
+    interner: StringInterner,
+) -> [ExprId] | #undetermined = if args.len == 0 { [] } else {
+    decl_ps: [Param] | #none = match rv_expr_resolution(resolved, callee) {
+        #resSingle(d) -> match fn_params.get(d.raw) { #notFound -> #none, ps -> ps },
+        _ -> #none,
+    };
+    match decl_ps {
+        #none -> {
+            st = loop i {
+                initial .labeled: ExprId | #none = #none;
+                initial .pos: [ExprId] = [];
+                while i < args.len && labeled is #none;
+                a = args[i];
+                lbl = match a.label {
+                    #none -> "",
+                    s -> interner_resolve(interner, s) else #none -> @sentinel "",
+                };
+                if is_op_label(lbl) {
+                    labeled' = a.value;
+                } else if lbl == "" {
+                    pos*.push(a.value);
+                };
+            };
+            match st.labeled { #none -> if st.pos.len > 0 then st.pos else #undetermined, v -> [v] }
+        },
+        ps -> {
+            op_idx = find_op_param_idx(ast, ps, interner);
+            if op_idx < 0 { #undetermined } else {
+                match bind_param_arg(ps, op_idx, args) { #none -> #undetermined, v -> [v] }
+            }
+        },
+    }
+};
+
+/// Checks idempotency of a `retry`/`hedge` call, refusing non-idempotent or undetermined targets.
+check_resilience_call(
+    env: CheckEnv,
+    effects: EffectTable,
+    ast: AstArena,
+    resolved: ResolvedView,
+    fn_params: Map(int, [Param]),
+    interner: StringInterner,
+    kind: ResiliencePolicyKind,
+    callee: ExprId,
+    args: [CallArg],
+    span: Span,
+) -> CheckEnv {
+    has_key = loop i {
+        initial .hit = false;
+        while i < args.len && !hit;
+        hit' = match args[i].label {
+            #none -> false,
+            s -> match interner_resolve(interner, s) {
+                #none -> false,
+                l -> l == "key" || l == "idempotencyKey",
+            },
+        };
+    }.hit;
+    match select_resilience_targets(ast, callee, args, resolved, fn_params, interner) {
+        #undetermined -> match check_retry_or_hedge_idempotency(
+            idemp_summary_unknown_non_idempotent(),
+            kind,
+            has_key,
+            "op",
+            span,
+        ) {
+            #ok -> env,
+            #err(d) -> check_env_push_diag(env, d),
+        },
+        targets -> loop i {
+            initial .e = env;
+            initial emitted = false;
+            while i < targets.len && !emitted;
+            t = targets[i];
+            summary = expr_idempotency_summary(effects, ast, t, resolved);
+            op_name = expr_op_label(ast, t, interner);
+            match check_retry_or_hedge_idempotency(summary, kind, has_key, op_name, span) {
+                #ok -> {},
+                #err(d) -> {
+                    e' = check_env_push_diag(e, d);
+                    emitted' = true;
+                },
+            };
+        }.e,
+    }
+}
