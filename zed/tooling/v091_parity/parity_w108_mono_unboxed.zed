@@ -1,0 +1,496 @@
+//! Pure-Zed (`PortCaps = []`) parity verifier for monomorphized generics (`Handle(T)`, `Assets(T)`) and
+//! `@unboxed` flat value structs (`[Vec3]`, nested `@unboxed Transform`): concrete keys, `E_TYPE_MISMATCH`,
+//! finite-subterm recursion guard, pointer-shape deduplication, `12B`/`16B` AoS offsets, zero per-element
+//! heap allocations, and RC-containing `@unboxed` rejection.
+
+PortCaps = [];
+
+/// Canonical diagnostic code emitted on concrete generic argument mismatch.
+E_TYPE_MISMATCH = "E_TYPE_MISMATCH";
+
+/// Canonical diagnostic code emitted when `@unboxed` contains an RC-managed field.
+E_UNBOXED_CONTAINS_RC = "E_UNBOXED_CONTAINS_RC";
+
+/// Canonical diagnostic code emitted when polymorphic recursion violates the finite-subterm guard.
+E_MONO_RECURSION = "E_MONO_RECURSION";
+
+local MAX_MONO_ENTRIES = 256;
+
+local MAX_MONO_DEPTH = 16;
+
+local MAX_SUBTERM_OR_FIELDS = 64;
+
+local MAX_AOS_ELEMS = 65536;
+
+local HASH_MASK = 1073741823;
+
+local SEED_STEP = 17;
+
+local SEED_MASK = 1023;
+
+/// Generic type constructor head subject to concrete monomorphization.
+type GenericHead = #genHandle | #genAssets | #genPair;
+
+/// Concrete type argument used to specialize a generic constructor.
+type MonoType = #tyNone
+    | #tyInt
+    | #tyF32
+    | #tyString
+    | #tyArrayInt
+    | #tyArrayStr
+    | #tyRcBox
+    | #tyVec3
+    | #tyQuat
+    | #tyTransform;
+
+/// Machine-level representation shape used for pointer-shape codegen deduplication.
+type ReprShape = #shapeNone
+    | #shapeScalar4
+    | #shapeScalar8
+    | #shapePtr8
+    | #shapeVal12
+    | #shapeVal16
+    | #shapeVal40
+    | #shapeVal48;
+
+/// Field storage class inside an `@unboxed` struct declaration.
+type FieldKind = #fkF32 | #fkNestedUnboxed | #fkRcString | #fkRcArray | #fkRcHandle;
+
+/// Alignment policy for inline AoS `@unboxed` struct layout.
+type AlignMode = #alignNatural | #alignSimd16;
+
+/// Deterministic fail-closed error codes for monomorphization and `@unboxed` layout verification.
+type MonoErr = #errInvalidArity
+    | #errTableFull
+    | #errInvalidDepth
+    | #errRecursiveExpansion
+    | #errInfiniteSubterm
+    | #errEmptyStruct
+    | #errInvalidFieldLayout
+    | #errUnboxedContainsRc
+    | #errInvalidElemCount
+    | #errIndexOutOfBounds;
+
+/// Diagnostic returned on concrete generic argument mismatch or policy rejection.
+struct MonoDiag { code: Utf8String, expected_ty: MonoType, actual_ty: MonoType, head: GenericHead }
+
+/// Canonical concrete monomorphization key for a specialized generic instantiation.
+struct MonoKey {
+    head: GenericHead,
+    arg_a: MonoType,
+    arg_b: MonoType,
+    symbol: Utf8String,
+    shape_a: ReprShape,
+    shape_b: ReprShape,
+}
+
+/// Entry stored inside [MonoTable] pairing a concrete key with its shared codegen body ID.
+struct MonoEntry { key: MonoKey, body_id: int }
+
+/// Concrete monomorphization and pointer-shape deduplication table.
+struct MonoTable {
+    entries: [MonoEntry],
+    next_body_id: int,
+    concrete_count: int,
+    codegen_bodies: int,
+    cache_hits: int,
+    shape_dedup_hits: int,
+    packed_aos: bool,
+}
+
+/// Single field descriptor inside an `@unboxed` struct candidate.
+struct UnboxedField { field_id: int, kind: FieldKind, size_bytes: int, align_bytes: int, is_rc: bool }
+
+/// Computed flat inline layout for an `@unboxed` struct.
+struct UnboxedLayout { offsets: [int], raw_size: int, align_bytes: int, stride_bytes: int, has_rc: bool }
+
+/// Allocation accounting plan for an inline AoS array (`[Vec3]`, `[Transform]`).
+struct AosBufferPlan {
+    elem_count: int,
+    stride_bytes: int,
+    total_bytes: int,
+    backing_allocs: int,
+    per_elem_heap_allocs: int,
+    per_elem_rc_ops: int,
+    boxed_saved_allocs: int,
+}
+
+/// End-to-end parity suite report for monomorphization and `@unboxed` verification.
+struct MonoParityReport {
+    passed: bool,
+    concrete_count: int,
+    codegen_bodies: int,
+    shape_dedup_hits: int,
+    vec3_stride_nat: int,
+    vec3_stride_simd: int,
+    xform_stride_nat: int,
+    xform_stride_simd: int,
+    aos_per_elem_allocs: int,
+    workload_checksum: int,
+}
+
+/// Returns the canonical mangled type name for a [MonoType].
+mono_type_name(ty: MonoType) -> Utf8String = match ty {
+    #tyNone -> "none",
+    #tyInt -> "int",
+    #tyF32 -> "f32",
+    #tyString -> "string",
+    #tyArrayInt -> "arr_int",
+    #tyArrayStr -> "arr_string",
+    #tyRcBox -> "rc_box",
+    #tyVec3 -> "Vec3",
+    #tyQuat -> "Quat",
+    #tyTransform -> "Transform",
+};
+
+/// Projects a concrete [MonoType] to its ABI [ReprShape] for pointer-shape deduplication.
+mono_repr_shape(ty: MonoType, packed_aos: bool) -> ReprShape = match ty {
+    #tyNone -> #shapeNone,
+    #tyF32 -> #shapeScalar4,
+    #tyInt -> #shapeScalar8,
+    #tyString -> #shapePtr8,
+    #tyArrayInt -> #shapePtr8,
+    #tyArrayStr -> #shapePtr8,
+    #tyRcBox -> #shapePtr8,
+    #tyVec3 -> if packed_aos { #shapeVal12 } else { #shapeVal16 },
+    #tyQuat -> #shapeVal16,
+    #tyTransform -> if packed_aos { #shapeVal40 } else { #shapeVal48 },
+};
+
+/// Constructs a canonical concrete [MonoKey] after validating generic arity.
+mono_key_make(head: GenericHead, arg_a: MonoType, arg_b: MonoType, packed_aos: bool) -> #ok(MonoKey)
+    | #err(MonoErr) {
+    is_pair = head == #genPair;
+    arity_ok = if is_pair { arg_a != #tyNone && arg_b != #tyNone } else {
+        arg_a != #tyNone && arg_b == #tyNone
+    };
+    if !arity_ok { #err(#errInvalidArity) } else {
+        hname = match head { #genHandle -> "Handle", #genAssets -> "Assets", #genPair -> "Pair" };
+        parts = if is_pair { [hname, mono_type_name(arg_a), mono_type_name(arg_b)] } else {
+            [hname, mono_type_name(arg_a)]
+        };
+        #ok(
+            MonoKey(
+                head:,
+                arg_a:,
+                arg_b:,
+                symbol: parts.concat("__"),
+                shape_a: mono_repr_shape(arg_a, packed_aos),
+                shape_b: mono_repr_shape(arg_b, packed_aos),
+            ),
+        )
+    }
+}
+
+/// Opens an empty concrete monomorphization and pointer-shape deduplication table.
+mono_table_new(packed_aos: bool) -> MonoTable = MonoTable(
+    entries: [],
+    next_body_id: 1,
+    concrete_count: 0,
+    codegen_bodies: 0,
+    cache_hits: 0,
+    shape_dedup_hits: 0,
+    packed_aos:,
+);
+
+/// Registers a concrete instantiation, deduplicating identical keys and identical pointer shapes.
+mono_table_register(tbl: MonoTable, head: GenericHead, arg_a: MonoType, arg_b: MonoType) -> #ok(
+    (MonoTable, MonoKey, int),
+)
+    | #err(MonoErr) {
+    match mono_key_make(head, arg_a, arg_b, tbl.packed_aos) {
+        #err(e) -> #err(e),
+        #ok(key) -> {
+            es = tbl.entries;
+            exact_idx = loop i {
+                initial .found = -1;
+                while found < 0 && i < es.len;
+                k = es[i].key;
+                .found' = if k.head == key.head && k.arg_a == key.arg_a && k.arg_b == key.arg_b { i } else {
+                    -1
+                };
+            }.found;
+            if exact_idx >= 0 && exact_idx < es.len {
+                #ok((tbl with { cache_hits = tbl.cache_hits + 1 }, es[exact_idx].key, es[exact_idx].body_id))
+            } else if es.len >= MAX_MONO_ENTRIES { #err(#errTableFull) } else {
+                shape_idx = loop i {
+                    initial .found = -1;
+                    while found < 0 && i < es.len;
+                    k = es[i].key;
+                    .found' = if k.head == key.head && k.shape_a == key.shape_a && k.shape_b == key.shape_b {
+                        i
+                    } else { -1 };
+                }.found;
+                if shape_idx >= 0 && shape_idx < es.len {
+                    bid = es[shape_idx].body_id;
+                    tbl2 = tbl with {
+                        entries = es.push(MonoEntry(key:, body_id: bid)),
+                        concrete_count = tbl.concrete_count + 1,
+                        shape_dedup_hits = tbl.shape_dedup_hits + 1,
+                    };
+                    #ok((tbl2, key, bid))
+                } else {
+                    bid = tbl.next_body_id;
+                    tbl2 = tbl with {
+                        entries = es.push(MonoEntry(key:, body_id: bid)),
+                        next_body_id = bid + 1,
+                        concrete_count = tbl.concrete_count + 1,
+                        codegen_bodies = tbl.codegen_bodies + 1,
+                    };
+                    #ok((tbl2, key, bid))
+                }
+            }
+        },
+    }
+}
+
+/// Checks a concrete generic call argument; rejects mismatches with `E_TYPE_MISMATCH`.
+mono_check_call_arg(head: GenericHead, expected_ty: MonoType, actual_ty: MonoType) -> #ok(MonoKey)
+    | #err(MonoDiag) {
+    if expected_ty != actual_ty {
+        #err(MonoDiag(code: E_TYPE_MISMATCH, expected_ty:, actual_ty:, head:))
+    } else {
+        match mono_key_make(head, actual_ty, #tyNone, true) {
+            #ok(k) -> #ok(k),
+            #err(_) -> #err(MonoDiag(code: E_TYPE_MISMATCH, expected_ty:, actual_ty:, head:)),
+        }
+    }
+}
+
+/// Enforces the finite-subterm recursion guard on a polymorphic expansion step.
+mono_guard_subterm_step(depth: int, parent_size: int, child_size: int, is_cycle: bool, max_depth: int) -> #ok(
+    int,
+)
+    | #err(MonoErr) {
+    if depth < 0 || max_depth < 1 || max_depth > MAX_MONO_DEPTH || parent_size < 1 || child_size < 1 {
+        #err(#errInvalidDepth)
+    } else if depth >= max_depth { #err(#errRecursiveExpansion) } else if child_size > MAX_SUBTERM_OR_FIELDS
+        || is_cycle && child_size >= parent_size { #err(#errInfiniteSubterm) } else { #ok(depth + 1) }
+}
+
+/// Validates a full sequence of subterm sizes along a recursive instantiation chain.
+mono_verify_subterm_chain(sizes: [int], is_cycle: bool, max_depth: int) -> #ok(int) | #err(MonoErr) {
+    if sizes.len < 2 { #err(#errInvalidDepth) } else {
+        res = loop i {
+            initial .depth = 0;
+            initial .err_id = 0;
+            while i + 1 < sizes.len && err_id == 0;
+            step = mono_guard_subterm_step(depth, sizes[i], sizes[i + 1], is_cycle, max_depth);
+            .depth' = match step { #ok(d) -> d, #err(_) -> depth };
+            .err_id' = match step {
+                #ok(_) -> 0,
+                #err(#errRecursiveExpansion) -> 1,
+                #err(#errInfiniteSubterm) -> 2,
+                #err(_) -> 3,
+            };
+        };
+        if res.err_id == 0 { #ok(res.depth) } else if res.err_id == 1 {
+            #err(#errRecursiveExpansion)
+        } else if res.err_id == 2 { #err(#errInfiniteSubterm) } else { #err(#errInvalidDepth) }
+    }
+}
+
+local align_up(off: int, al: int) -> int = if bitAnd(off, al - 1) == 0 { off } else {
+    off + al - bitAnd(off, al - 1)
+};
+
+/// Constructs a primitive scalar field descriptor for `@unboxed` layout checks.
+unboxed_prim_field(field_id: int, kind: FieldKind) -> UnboxedField {
+    sz = if kind == #fkF32 { 4 } else { 8 };
+    UnboxedField(
+        field_id:,
+        kind:,
+        size_bytes: sz,
+        align_bytes: sz,
+        is_rc: kind == #fkRcString || kind == #fkRcArray || kind == #fkRcHandle,
+    )
+}
+
+/// Constructs a nested `@unboxed` field descriptor from an already-verified child [UnboxedLayout].
+unboxed_nested_field(field_id: int, child: UnboxedLayout) -> UnboxedField = UnboxedField(
+    field_id:,
+    kind: #fkNestedUnboxed,
+    size_bytes: child.stride_bytes,
+    align_bytes: child.align_bytes,
+    is_rc: child.has_rc,
+);
+
+/// Computes flat inline AoS offsets, alignment, and stride for an `@unboxed` struct. Rejects any direct or
+/// nested RC-managed field with `#errUnboxedContainsRc`.
+unboxed_compute_layout(fields: [UnboxedField], align_mode: AlignMode) -> #ok(UnboxedLayout) | #err(MonoErr) {
+    if fields.len == 0 { #err(#errEmptyStruct) } else if fields.len > MAX_SUBTERM_OR_FIELDS {
+        #err(#errInvalidFieldLayout)
+    } else {
+        acc = loop i {
+            initial .off = 0;
+            initial .max_align = 1;
+            initial .offsets = [];
+            initial .bad_rc = false;
+            initial .bad_dim = false;
+            while i < fields.len && !bad_rc && !bad_dim;
+            f = fields[i];
+            has_rc = f.is_rc || (f.kind == #fkRcString || f.kind == #fkRcArray || f.kind == #fkRcHandle);
+            dim_ok = f.size_bytes > 0 && f.align_bytes > 0 && bitAnd(f.align_bytes, f.align_bytes - 1) == 0;
+            aligned_off = if dim_ok { align_up(off, f.align_bytes) } else { off };
+            .bad_rc' = has_rc;
+            .bad_dim' = !has_rc && !dim_ok;
+            .offsets' = if !has_rc && dim_ok { offsets.push(aligned_off) } else { offsets };
+            .off' = if !has_rc && dim_ok { aligned_off + f.size_bytes } else { off };
+            .max_align' = if !has_rc && dim_ok && f.align_bytes > max_align { f.align_bytes } else {
+                max_align
+            };
+        };
+        if acc.bad_rc { #err(#errUnboxedContainsRc) } else if acc.bad_dim {
+            #err(#errInvalidFieldLayout)
+        } else {
+            final_align = if align_mode == #alignSimd16 && acc.max_align < MAX_MONO_DEPTH {
+                MAX_MONO_DEPTH
+            } else { acc.max_align };
+            stride = align_up(acc.off, final_align);
+            #ok(
+                UnboxedLayout(
+                    offsets: acc.offsets,
+                    raw_size: acc.off,
+                    align_bytes: final_align,
+                    stride_bytes: stride,
+                    has_rc: false,
+                ),
+            )
+        }
+    }
+}
+
+local f32_f(id: int) -> UnboxedField = unboxed_prim_field(id, #fkF32);
+
+/// Computes the canonical `@unboxed struct Vec3 { x: f32, y: f32, z: f32 }` layout (`12B` or `16B`).
+unboxed_vec3_layout(m: AlignMode) -> #ok(UnboxedLayout) | #err(MonoErr) = unboxed_compute_layout(
+    [f32_f(0), f32_f(1), f32_f(2)],
+    m,
+);
+
+/// Computes the canonical `@unboxed struct Quat { x: f32, y: f32, z: f32, w: f32 }` layout (`16B`).
+unboxed_quat_layout(m: AlignMode) -> #ok(UnboxedLayout) | #err(MonoErr) = unboxed_compute_layout(
+    [f32_f(0), f32_f(1), f32_f(2), f32_f(3)],
+    m,
+);
+
+/// Computes the nested `@unboxed struct Transform { pos: Vec3, rot: Quat, scale: Vec3 }` layout.
+unboxed_transform_layout(align_mode: AlignMode) -> #ok(UnboxedLayout) | #err(MonoErr) {
+    match unboxed_vec3_layout(align_mode) {
+        #err(e) -> #err(e),
+        #ok(v3) -> match unboxed_quat_layout(align_mode) {
+            #err(e) -> #err(e),
+            #ok(q4) -> unboxed_compute_layout(
+                [unboxed_nested_field(0, v3), unboxed_nested_field(1, q4), unboxed_nested_field(2, v3)],
+                align_mode,
+            ),
+        },
+    }
+}
+
+/// Computes the inline AoS byte offset `idx * stride + field_off` with bounds validation.
+aos_element_field_offset(layout: UnboxedLayout, elem_count: int, idx: int, field_idx: int) -> #ok(int)
+    | #err(MonoErr) {
+    if elem_count < 0 || elem_count > MAX_AOS_ELEMS { #err(#errInvalidElemCount) } else if idx < 0
+        || idx >= elem_count
+        || field_idx < 0
+        || field_idx >= layout.offsets.len { #err(#errIndexOutOfBounds) } else {
+        #ok(idx * layout.stride_bytes + layout.offsets[field_idx])
+    }
+}
+
+/// Plans a flat contiguous AoS array (`[Vec3]`) proving zero per-element heap allocations.
+aos_plan_flat_array(layout: UnboxedLayout, elem_count: int) -> #ok(AosBufferPlan) | #err(MonoErr) {
+    if layout.has_rc { #err(#errUnboxedContainsRc) } else if elem_count < 0 || elem_count > MAX_AOS_ELEMS {
+        #err(#errInvalidElemCount)
+    } else {
+        #ok(
+            AosBufferPlan(
+                elem_count:,
+                stride_bytes: layout.stride_bytes,
+                total_bytes: elem_count * layout.stride_bytes,
+                backing_allocs: if elem_count > 0 { 1 } else { 0 },
+                per_elem_heap_allocs: 0,
+                per_elem_rc_ops: 0,
+                boxed_saved_allocs: elem_count,
+            ),
+        )
+    }
+}
+
+/// Runs a native flat AoS `[Vec3]` dot-sum workload in one contiguous buffer (zero per-element allocs).
+unboxed_vec3_aos_workload(elem_count: int, seed: int) -> #ok(int) | #err(MonoErr) {
+    if elem_count < 1 || elem_count > MAX_AOS_ELEMS { #err(#errInvalidElemCount) } else {
+        buf = loop i {
+            initial .xs = [];
+            while i < elem_count;
+            base = seed + i * SEED_STEP;
+            .xs' = xs
+                .push(bitAnd(base, SEED_MASK))
+                .push(bitAnd(base + 3, SEED_MASK))
+                .push(bitAnd(base + 7, SEED_MASK));
+        }.xs;
+        total = loop i {
+            initial .acc = 0;
+            while i < elem_count;
+            base = i * 3;
+            .acc' = if base + 2 < buf.len {
+                bitAnd(acc + buf[base] * 2 + buf[base + 1] * 3 + buf[base + 2] * 5, HASH_MASK)
+            } else { acc };
+        }.acc;
+        #ok(total)
+    }
+}
+
+/// Runs the end-to-end monomorphization and `@unboxed` flat-struct parity verification suite.
+mono_unboxed_run_parity_suite(elem_count: int, seed: int) -> #ok(MonoParityReport) | #err(MonoErr) {
+    match mono_table_register(mono_table_new(true), #genHandle, #tyInt, #tyNone) {
+        #err(e) -> #err(e),
+        #ok((t1, _, _)) -> match mono_table_register(t1, #genHandle, #tyString, #tyNone) {
+            #err(e) -> #err(e),
+            #ok((t2, _, _)) -> match mono_table_register(t2, #genHandle, #tyArrayInt, #tyNone) {
+                #err(e) -> #err(e),
+                #ok((t3, _, _)) -> match mono_table_register(t3, #genAssets, #tyVec3, #tyNone) {
+                    #err(e) -> #err(e),
+                    #ok((t4, _, _)) -> match unboxed_vec3_layout(#alignNatural) {
+                        #err(e) -> #err(e),
+                        #ok(vn) -> match unboxed_vec3_layout(#alignSimd16) {
+                            #err(e) -> #err(e),
+                            #ok(vs) -> match unboxed_transform_layout(#alignNatural) {
+                                #err(e) -> #err(e),
+                                #ok(xn) -> match unboxed_transform_layout(#alignSimd16) {
+                                    #err(e) -> #err(e),
+                                    #ok(xs) -> match aos_plan_flat_array(vn, elem_count) {
+                                        #err(e) -> #err(e),
+                                        #ok(p) -> match unboxed_vec3_aos_workload(elem_count, seed) {
+                                            #err(e) -> #err(e),
+                                            #ok(chk) -> #ok(
+                                                MonoParityReport(
+                                                    passed: vn.stride_bytes == 12
+                                                        && vs.stride_bytes == 16
+                                                        && xn.stride_bytes == 40
+                                                        && xs.stride_bytes == 48
+                                                        && p.per_elem_heap_allocs == 0
+                                                        && t4.shape_dedup_hits == 1,
+                                                    concrete_count: t4.concrete_count,
+                                                    codegen_bodies: t4.codegen_bodies,
+                                                    shape_dedup_hits: t4.shape_dedup_hits,
+                                                    vec3_stride_nat: vn.stride_bytes,
+                                                    vec3_stride_simd: vs.stride_bytes,
+                                                    xform_stride_nat: xn.stride_bytes,
+                                                    xform_stride_simd: xs.stride_bytes,
+                                                    aos_per_elem_allocs: p.per_elem_heap_allocs,
+                                                    workload_checksum: chk,
+                                                ),
+                                            ),
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}

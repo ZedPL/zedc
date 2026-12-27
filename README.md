@@ -274,7 +274,45 @@ parse_and_spin(
     (n, s.norm_total)
 }</code></pre>
 
+Flat `@unboxed` value structs (`[Vec3]`), monomorphized user generics (`Handle(T)` / `Assets(T)`), zero-copy `@borrowed` `(ptr, len)` slice FFI, packed 4-byte `[f32]` SIMD auto-vectorization (`NEON f32x4` / `AVX2 f32x8` / `RVV e32` / `WASM SIMD128`), and nested container `RC == 1` auto swap-out (`cs[c]*.method(...)`) compose seamlessly with zero per-element heap allocation:
+
+<pre><code><i>// `@unboxed` flat value structs, monomorphized generics, `@borrowed` zero-copy `(ptr, len)`</i>
+<i>// slice FFI, packed `[f32]` SIMD auto-vectorization, and nested `RC == 1` auto swap-out.</i>
+<b><i>@unboxed</i></b>
+<b>struct</b> Vec3 { x: <b>f32</b>, y: <b>f32</b>, z: <b>f32</b> }
+
+<b>struct</b> Handle(T) { id: <b>int</b>, payload: T }
+
+<b>struct</b> Assets(T) { items: [T], root: Handle(T) }
+
+<b><i>@foreign</i></b>("c", "vec3_dot_sum")
+vec3_dot_sum: (
+    <b><i>@borrowed</i></b> a: [Vec3],
+    <b><i>@borrowed</i></b> b: [Vec3],
+) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+
+<i>// Packed 4-byte `[f32]` loop auto-vectorizes to NEON `f32x4` / AVX2 `f32x8` / RVV `e32` / WASM SIMD128.</i>
+saxpy(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] {
+    n = min(xs.len, ys.len);
+    <b>for</b> i <b>in</b> 0..&lt;n { a * xs[i] + ys[i] }
+}
+
+<i>// Nested `cs[c]*.push(v)` auto swap-out preserves inner `RC == 1` in-place Perceus reuse.</i>
+append_sample(cs: [[<b>f64</b>]], c: <b>int</b>, v: <b>f64</b>) -&gt; [[<b>f64</b>]] = <b>loop</b> i {
+    <b>initial</b> .grid = cs;
+    <b>while</b> i &lt; 1;
+    <b>if</b> c &gt;= 0 &amp;&amp; c &lt; .grid.len {
+        .grid[c]*.push(v);
+    }
+}.grid;</code></pre>
+
 ### Systems, Hardware, Interop &amp; Numerical Highlights
+
+- **Zero-Copy `@borrowed` `(ptr, len)` Slice FFI:** `@borrowed` parameters in `@foreign("c", ...)` declarations lower contiguous `Bytes`, `Utf8String`, `[f64]`, `[int]`/`[i64]`, packed `[f32]`, and `@unboxed [T]` buffers directly to read-only `(const T *ptr, size_t len)` C slice pairs with zero heap copies and exact Perceus RC invariance — transparently auto-flattening persistent wide-trie views and pairing with fresh `RC == 1` unique out-buffers ([`05-06 §3.2`](design/05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+- **Packed 4-Byte `[f32]` &amp; Cross-Target SIMD (`NEON f32x4` / `AVX2 f32x8` / `RVV e32` / `WASM SIMD128`):** Contiguous `[f32]` arrays use 4-byte unboxed flat storage (`S1_ARR_AUX_PACKED_F32`, zero per-element heap allocations or RC ops) with native single-precision scalar instructions and strict-IEEE auto-vectorization across ARM64 NEON `f32x4` (`.4s`), x86-64 AVX2 `f32x8` (`*ps`), RISC-V 64 RVV `e32` (`vsetvli` strip-mining), and WebAssembly SIMD128 `f32x4` (`@approx`-gated FMA contraction; [`04-05 §8.5`](design/04-type-system-and-verification/05-numerics-and-approx.md#85-packed-unboxed-f32-arrays-native-f32-hardware-ops-and-simd-auto-vectorization)).
+- **Nested Container Auto Swap-Out (`RC == 1` In-Place Reuse for `cs[c]*.method(...)`):** Nested mutating method calls on `[[f64]]`, `[Struct]`, and other RC-element arrays automatically lower through slot take/put/restore (`s1_arr_take_slot` / `s1_arr_put_slot` / `s1_arr_restore_slot`) under static non-aliasing and failure-restitution proofs, keeping the inner element at `RC == 1` for in-place Perceus reuse instead of triggering `RC == 2` copy-on-write clones ([`05-09 §5`](design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md#5-nested-container-auto-swap-out-for-perceus-rc--1-in-place-reuse)).
+- **Monomorphized User Generics (`Handle(T)` / `Assets(T)`):** Parenthesized parametric structs (`struct Handle(T)`, `struct Assets(T)`) specialize to canonical monomorphic layouts with strict type-argument invariance (`E_TYPE_MISMATCH`), finite-subterm recursion guards, and pointer-shape codegen deduplication across uniform RC pointer types ([`02-02 §2.6`](design/02-lexical-and-syntax/02-grammar-and-surface.md#26-flat-value-structs-unboxed-generic-struct-declarations-and-borrowed-ffi-parameters-normative)).
+- **`@unboxed` Flat Value Structs (`[Vec3]`):** `@unboxed struct` declarations enforce transitive non-RC scalar fields and pack nested value aggregates (`Vec3`, `Quat`, `Transform`) inline into contiguous AoS `[Vec3]` buffers with deterministic `12B` natural or `16B` SIMD-aligned strides, zero per-element heap allocations, and zero per-element Perceus RC operations ([`02-02 §2.6`](design/02-lexical-and-syntax/02-grammar-and-surface.md#26-flat-value-structs-unboxed-generic-struct-declarations-and-borrowed-ffi-parameters-normative)).
 
 - **Zero-LLVM / Zero-Cargo / Zero-C++ Tiny Build Times &amp; Zero-SDK Cross-Compilation:** Pure-Zed native backends (`x86_64`, `aarch64`, `riscv64`, `wasm32`) and built-in linkers (`zed/backend/link/`: ELF64, Mach-O 64 with built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with Windows unwind and import tables, and Wasm32 WASI) deliver tiny compile times and out-of-the-box cross-compilation across all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) plus `riscv64-linux` and `wasm32-wasip1` / standalone Wasm from any host — with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**, plus self-contained `rt_shim` bundling across all 16 distribution channels for zero-config native compilation.
 - **Native Pure-Zed Kintex-7 Direct Bitstream Backend (`--target=kintex7 --part=xc7k70t`):** Direct pure-Zed ZIR-to-silicon `.bit` compilation (`zed/backend/fpga_kintex7/`) supporting arbitrary bit-exact integer hardware widths (`int[0..=N]` / `int[lo..=hi]`, `CARRY4`, `DSP48E1`, `BRAM36`/`SRL`), external don't-care (EXDC) LUT6 truth-table minimization, bounded-conflict incremental CDCL SAT sweeping, CLB packing, and miter formal equivalence checking, silicon-exact `prjxray-db` `xc7k70t` FAR geometry with `.bit` TLV headers, word-50 Hamming ECC, and UG470 startup sequences, a pure-Zed cycle-accurate `.bit` emulator/verifier (`prjxray`/`fasm2bels`/`verilator` harness support), and optional `--emit=fasm` and `--emit=sv` inspection emitters.
@@ -312,7 +350,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 2. **[Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)** — Approachable first-principles introduction to static value-dependency DAGs, automatic parallelization, and GC-free memory management.
 3. **[Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide)** — Authoritative quick-reference for writing idiomatic, compiler-verified Zed (canonical `.field = val;` dot-assignment syntax).
 4. **[Features](https://github.com/ZedPL/zedc/wiki/Features)** — Complete inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, partial evaluation, numerics, units, automatic differentiation (AD), static verification, and hardware targets.
-5. **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** — Full switch, subcommand, and environment-variable reference for `zedc`, `zedi`, and `zedsh`.
+5. **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** — Full switch, subcommand, and environment-variable reference for `zedc`, `zedc-cross`, `zedi`, and `zedsh`.
 6. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, compile-time target specialization and runtime tree-shaking (`< 1 MB` standalone binaries), units, and ML compiler-pushdown.
 7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified reference-count specialization, inter-procedural scalar replacement of aggregates (SROA), scoped bump arenas (`RegionArena`), and allocation-eliding fusion.
 8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, three-tier acyclic data-dependency graphs (DDGs), deterministic Perceus resource management, set-theoretic refinement types, effect-oriented programming (EOP) without monads, and static vulnerability-class (CWE/CVE) elimination.

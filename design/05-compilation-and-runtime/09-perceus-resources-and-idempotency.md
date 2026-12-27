@@ -130,14 +130,13 @@ Body.step(dt: <b>f64</b>) -&gt; Body {
     <b>this</b> <b>with</b> { pos = next_pos }
 }
 
-appendSample(cs: [[<b>f64</b>]], c: <b>int</b>, v: <b>f64</b>) -&gt; [[<b>f64</b>]] {
-    <b>loop</b> i {
-        <b>initial</b> .grid = cs;
-        <b>while</b> i &lt; 1;
+appendSample(cs: [[<b>f64</b>]], c: <b>int</b>, v: <b>f64</b>) -&gt; [[<b>f64</b>]] = <b>loop</b> i {
+    <b>initial</b> .grid = cs;
+    <b>while</b> i &lt; 1;
+    <b>if</b> c &gt;= 0 &amp;&amp; c &lt; .grid.len {
         .grid[c]*.push(v);  <i>// auto swap-out keeps inner `[f64]` at `rc == 1`</i>
-        i' = i + 1;
     }
-}</code></pre>
+}.grid;</code></pre>
 
 ### 5.2 Non-Aliasing and Failure-Restitution Invariants (Normative)
 
