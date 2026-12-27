@@ -310,6 +310,13 @@ function stripLeanCommentsAndStrings(src, options = {}) {
         continue;
       }
 
+      // Subtype bar token `//` must be consumed before `/-` so `//-x` cannot open a block comment (L128).
+      if (src.startsWith("//", i)) {
+        out.push("//");
+        i += 2;
+        continue;
+      }
+
       // Block comment: /- ... -/ (nestable)
       if (src.startsWith("/-", i)) {
         depth = 1;
@@ -370,10 +377,14 @@ function stripLeanCommentsAndStrings(src, options = {}) {
               continue;
             }
           }
-        } else if (i + 2 < n && src[i + 1] !== "'" && src[i + 1] !== "\n" && src[i + 2] === "'") {
-          out.push("   ");
-          i += 3;
-          continue;
+        } else if (i + 2 < n && src[i + 1] !== "'" && src[i + 1] !== "\n") {
+          const cp = src.codePointAt(i + 1);
+          const cpLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+          if (i + 1 + cpLen < n && src[i + 1 + cpLen] === "'") {
+            out.push(" ".repeat(cpLen + 2));
+            i += cpLen + 2;
+            continue;
+          }
         }
       }
 

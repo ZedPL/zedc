@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
-"""Stage Z13 Windows x64 & ARM64 KERNEL32.dll CRT-Free Bridge & PE32+ Proof.
+"""Windows x64 & ARM64 PE32+ Empty-Stub Format & Linux-Mock KERNEL32 Bridge Check.
 
-Verifies end-to-end that `zed/prelude/rt_exports_win/`:
-1. Passes style (`<=500L`, `<=110C`, `<=80L`/fn, `PortCaps = []`), non-circularity,
-   `stage2 fmt --check`, and `stage2 check`.
-2. Compiles `rt_exp_win_kernel32.zed` via `stage2 emit-obj` exporting all 26 required
-   `@export_c("s1_*")` symbols directly over `KERNEL32.dll` (including full `mcp_tty_bridge.c`
-   Windows replacement) with ZERO `rt_shim.c` / `mcp_tty_bridge.c` / `MSVCRT` / `ucrtbase` / `libc`.
-3. Materializes both `x86_64-windows` (`0x8664`) and `aarch64-windows` (`0xAA64`) PE32+ (`0x020B`)
-   executables directly from pure-Zed `rt_exp_win_pe_image.zed` via `stage2 run`.
-4. Independently parses and verifies DOS/PE/COFF/PE32+ headers, CRT-free entrypoint in `.text`
-   (including exact x64 Win64 shadow-space + `ExitProcess` IAT call and ARM64 AAPCS64 + `adrp/ldr/blr`),
-   PE CheckSum, SEH `.pdata`, ASLR `.reloc`, and `KERNEL32.dll`-only IDT/ILT/IAT (12 APIs, 0 CRT DLLs).
-5. Verifies fail-closed negative controls (injected `msvcrt.dll`, bad checksum, bad entrypoint).
-6. Compiles and runs standalone native RTG suite `rt_exp_win_rtg_tests.zed` under
-   `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` (`rc=0`, `0` leaks) and cleans all `/tmp/z13_win_*` temps.
+Honest scope note (P73):
+- The 4096-byte `x86_64` (`0x8664`) and `ARM64` (`0xAA64`) PE32+ images built by
+  `rt_exp_win_pe_image.zed` are EMPTY STUB PROGRAMS containing only a fixed `ExitProcess(0)`
+  start routine and 12 uncalled `KERNEL32.dll` IAT jump thunks; they contain NONE of the
+  compiled Zed runtime functions.
+- `rt_exp_win_kernel32.zed` is compiled by the host compiler into a Linux SysV ELF object
+  and exercised on Linux against Linux-ABI C mocks of `KERNEL32.dll` — NOT run on Windows
+  or under Wine, and NOT linked into the PE32+ images.
+- Claiming CRT-free Windows execution requires Win64/ARM64-Windows ABI codegen, linking
+  the compiled runtime into a PE32+ image, and running it on Windows (`windows-latest`) or Wine.
+
+Gates verified by this script:
+1. Style (`<=500L`, `<=110C`, `<=80L`/fn, `PortCaps = []`), non-circularity, `fmt --check`, `check`.
+2. `rt_exp_win_kernel32.o` (Linux host ELF) exports all 40 unified-header `s1_*`/`zed_s1_alloc`
+   symbols and references all 12 `KERNEL32.dll` APIs with 0 `rt_shim`/`MSVCRT`/`libc` symbols.
+3. Materializes both 4096B empty-stub PE32+ executables (`x86_64` and `ARM64`) from pure Zed.
+4. Independently audits DOS/PE/COFF/PE32+ headers, `ExitProcess(0)` stub entrypoint, CheckSum,
+   `.pdata`, `.reloc`, and `KERNEL32.dll`-only imports (plus `llvm-readobj` when installed).
+5. Verifies fail-closed PE32+ negative controls (injected `msvcrt.dll`, bad checksum, bad entry).
+6. Runs `rt_exp_win_rtg_tests.zed` on Linux against Linux-ABI `KERNEL32.dll` mocks (`0` leaks).
+7. Q396 in-place replacement gate: links `rt_exp_win_kernel32.o` directly in place of the C
+   runtime's allocator/RC symbols (ZERO `rt_shim.c`), runs `s1_win_utf8_to_utf16le_buf` on
+   2,000,000 chars twice (`0` live objects, `0` leaks), tests recursive multi-kind child release
+   and >352-child worklist spill, and proves unknown-header `s1_rc_drop` aborts (`rc=134`).
 """
 
 from __future__ import annotations
@@ -26,15 +36,30 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REQUIRED_K32_EXPORTS: tuple[str, ...] = (
     "s1_heap_alloc",
+    "s1_box_alloc",
+    "s1_box_alloc_big",
+    "zed_s1_alloc",
+    "s1_box_pair",
+    "s1_box_pair_rc",
+    "s1_box_pair_taglist",
+    "s1_box_clone",
+    "s1_box_set",
+    "s1_box_take_field",
     "s1_heap_alloc_bytes",
     "s1_heap_live_objects",
     "s1_rc_live_objects",
     "s1_rc_dup",
+    "s1_rc_inc",
     "s1_rc_drop",
+    "s1_rc_dup_tagged",
+    "s1_rc_drop_tagged",
+    "s1_rc_dup_taglist",
+    "s1_rc_drop_taglist",
     "s1_verify_live_zero",
     "s1_win_utf8_to_utf16le_buf",
     "s1_win_create_file_w",
@@ -287,6 +312,136 @@ int64_t GetEnvironmentVariableW(int64_t name_w, int64_t buf_w, int64_t cap_w) {
 int64_t ExitProcess(int64_t code) { exit((int)code); return 0; }
 """
 
+Q396_INPLACE_HARNESS_C = r"""
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+/* Minimal non-allocating integer/const stubs so rt_exp_win_kernel32.o links with ZERO rt_shim.c. */
+int64_t g_s1_bigint_active = 0;
+int64_t s1_int_dup(int64_t v) { return v; }
+void s1_int_drop(int64_t v) { (void)v; }
+int64_t s1_int_add_slow(int64_t a, int64_t b) { return a + b; }
+int64_t s1_int_sub_slow(int64_t a, int64_t b) { return a - b; }
+int64_t s1_int_cmp_slow(int64_t a, int64_t b) { return (a > b) - (a < b); }
+int64_t s1_int_bitand(int64_t a, int64_t b) { return a & b; }
+int64_t s1_int_bitor(int64_t a, int64_t b) { return a | b; }
+int64_t s1_int_shl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a << (b & 63)); }
+int64_t s1_int_shr(int64_t a, int64_t b) { return (int64_t)((uint64_t)a >> (b & 63)); }
+int64_t s1_arr_empty(void) { return 0; }
+int64_t s1_const_cache_get(int64_t s) { (void)s; return 0; }
+int64_t s1_const_cache_put(int64_t s, int64_t v) { (void)s; return v; }
+
+extern int64_t __win_mock_valloc_live(void);
+extern int64_t s1_heap_alloc(int64_t nbytes);
+extern int64_t s1_box_alloc(int64_t nwords, int64_t ptr_mask48);
+extern int64_t s1_box_alloc_big(int64_t nwords, int64_t rodata_bm_ptr);
+extern int64_t s1_box_pair_rc(int64_t a, int64_t b, int64_t rc_enc);
+extern int64_t s1_box_clone(int64_t src_ptr, int64_t nwords);
+extern int64_t s1_box_set(int64_t src_ptr, int64_t nwords, int64_t fpos, int64_t val_w);
+extern int64_t s1_box_take_field(int64_t box_ptr, int64_t fpos);
+extern int64_t s1_rc_dup(int64_t p);
+extern int64_t s1_rc_drop(int64_t p);
+extern int64_t s1_heap_live_objects(void);
+extern int64_t s1_verify_live_zero(void);
+extern int64_t s1_win_utf8_to_utf16le_buf(int64_t src, int64_t len, int64_t dst, int64_t cap);
+
+static long read_rss_kib(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    long rss = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            rss = strtol(line + 6, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return rss;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--bad-header") == 0) {
+        /* Foreign allocator block lacking WIN_HDR_MAGIC -> MUST stop with exit code 134. */
+        uint64_t *raw = (uint64_t *)calloc(8, sizeof(uint64_t));
+        raw[1] = 0xDEADBEEFCAFEBABEULL; /* wrong magic */
+        raw[2] = 1ULL;                  /* rc = 1 */
+        raw[3] = 5ULL;                  /* meta = BOX */
+        int64_t p = (int64_t)(uintptr_t)(raw + 4);
+        int64_t rc = s1_rc_drop(p);
+        fprintf(stderr, "ERROR: s1_rc_drop returned %lld on unknown header instead of stopping!\n", (long long)rc);
+        return 1;
+    }
+
+    /* 1. Exact Q396 2,000,000-char UTF-8 -> UTF-16LE stress run (twice) proving 0 leaks & ~0 KiB RSS delta. */
+    const int64_t N = 2000000;
+    char *src = (char *)malloc((size_t)N);
+    uint16_t *dst = (uint16_t *)malloc((size_t)(N + 2) * sizeof(uint16_t));
+    if (!src || !dst) return 2;
+    memset(src, 'A', (size_t)N);
+
+    int64_t n1 = s1_win_utf8_to_utf16le_buf((int64_t)(uintptr_t)src, N, (int64_t)(uintptr_t)dst, N + 2);
+    long rss1 = read_rss_kib();
+    int64_t n2 = s1_win_utf8_to_utf16le_buf((int64_t)(uintptr_t)src, N, (int64_t)(uintptr_t)dst, N + 2);
+    long rss2 = read_rss_kib();
+    free(src);
+    free(dst);
+    if (n1 != N || n2 != N) { fprintf(stderr, "utf16 len mismatch %lld %lld\n", (long long)n1, (long long)n2); return 3; }
+    if (s1_heap_live_objects() != 0 || s1_verify_live_zero() != 1 || __win_mock_valloc_live() != 0) {
+        fprintf(stderr, "Q396 leak after 2M chars: live=%lld valloc=%lld\n",
+                (long long)s1_heap_live_objects(), (long long)__win_mock_valloc_live());
+        return 4;
+    }
+    if (rss2 - rss1 > 4096) {
+        fprintf(stderr, "Q396 RSS grew by %ld KiB across repeated 2M runs\n", rss2 - rss1);
+        return 5;
+    }
+
+    /* 2. Recursive multi-kind child release (BOX -> PAIR -> BOX_BIG -> STR leaves) + CoW set/clone/take. */
+    int64_t c0 = s1_heap_alloc(16);
+    int64_t c1 = s1_heap_alloc(16);
+    int64_t c2 = s1_heap_alloc(16);
+    int64_t pr = s1_box_pair_rc(c1, c2, 3);
+    int64_t bx = s1_box_alloc(3, 3);
+    ((int64_t *)(uintptr_t)bx)[0] = c0;
+    ((int64_t *)(uintptr_t)bx)[1] = pr;
+    ((int64_t *)(uintptr_t)bx)[2] = 99;
+    int64_t cl = s1_box_clone(bx, 3);
+    int64_t c3 = s1_heap_alloc(16);
+    int64_t cl2 = s1_box_set(cl, 3, 0, c3);
+    int64_t taken = s1_box_take_field(cl2, 0);
+    if (cl2 != cl || taken != c3) return 6;
+    s1_rc_drop(taken);
+    s1_rc_drop(cl2);
+    int64_t f_tree = s1_rc_drop(bx);
+    if (f_tree != 5 || s1_heap_live_objects() != 0 || __win_mock_valloc_live() != 0) {
+        fprintf(stderr, "Q396 tree release mismatch f=%lld live=%lld valloc=%lld\n",
+                (long long)f_tree, (long long)s1_heap_live_objects(), (long long)__win_mock_valloc_live());
+        return 7;
+    }
+
+    /* 3. Worklist spill (>352 children): 400-word BOX_BIG holding 400 RC leaves. */
+    uint64_t bm[7];
+    memset(bm, 0xFF, sizeof(bm));
+    int64_t big = s1_box_alloc_big(400, (int64_t)(uintptr_t)bm);
+    for (int i = 0; i < 400; ++i) {
+        ((int64_t *)(uintptr_t)big)[i] = s1_heap_alloc(16);
+    }
+    int64_t f_big = s1_rc_drop(big);
+    if (f_big != 401 || s1_heap_live_objects() != 0 || __win_mock_valloc_live() != 0) {
+        fprintf(stderr, "Q396 spill release mismatch f=%lld live=%lld valloc=%lld\n",
+                (long long)f_big, (long long)s1_heap_live_objects(), (long long)__win_mock_valloc_live());
+        return 8;
+    }
+
+    printf("Q396_INPLACE_OK: 2M_x2_rss_delta=%ldKiB live=0 valloc=0 tree_freed=5 spill400_freed=401\n",
+           rss2 - rss1);
+    return 0;
+}
+"""
+
 
 def run_cmd(
     argv: list[str], cwd: Path, env: dict[str, str] | None = None
@@ -315,7 +470,7 @@ def audit_style_and_check(repo_root: Path, compiler: Path) -> None:
                 raise RuntimeError(f"{zf}:{ln}: {len(line)} cols exceeds 110-col cap")
         if "PortCaps = [];" not in text:
             raise RuntimeError(f"{zf}: missing `PortCaps = [];`")
-        if zf.name == "rt_exp_win_kernel32.zed":
+        if zf.name in ("rt_exp_win_kernel32.zed", "rt_exp_win_rc_helpers.zed"):
             code_only = "\n".join(
                 ln for ln in lines if not ln.lstrip().startswith("//")
             )
@@ -324,7 +479,7 @@ def audit_style_and_check(repo_root: Path, compiler: Path) -> None:
                     raise RuntimeError(f"{zf}: forbidden circular pattern `{label}`")
         run_cmd([str(compiler), "fmt", "--check", str(zf)], cwd=repo_root)
         run_cmd([str(compiler), "check", str(zf)], cwd=repo_root)
-    print(f"[1/6] Style, non-circularity, fmt --check & check PASS ({len(zed_files)} files)")
+    print(f"[1/7] Style, non-circularity, fmt --check & check PASS ({len(zed_files)} files)")
 
 
 def audit_k32_object_symbols(repo_root: Path, compiler: Path, obj_path: Path) -> None:
@@ -352,8 +507,8 @@ def audit_k32_object_symbols(repo_root: Path, compiler: Path, obj_path: Path) ->
             raise RuntimeError(f"forbidden CRT/libc symbol `{sym}` in {obj_path}")
 
     print(
-        f"[2/6] Object symbol audit PASS: {len(REQUIRED_K32_EXPORTS)} s1_* exports, "
-        f"{len(REQUIRED_KERNEL32_IMPORTS)} KERNEL32.dll imports, 0 rt_shim/MSVCRT/libc symbols"
+        f"[2/7] Linux-ELF object symbol audit PASS: {len(REQUIRED_K32_EXPORTS)} unified s1_*/zed_s1_alloc "
+        f"exports, {len(REQUIRED_KERNEL32_IMPORTS)} KERNEL32.dll imports (Linux SysV ELF; not Win64 PE)"
     )
 
 
@@ -492,7 +647,6 @@ def parse_and_verify_pe32plus(data: bytes, expect_machine: int, label: str) -> N
     if (text_sec[5] & 0x20000020) != 0x20000020:
         raise RuntimeError(f"{label}: .text missing CNT_CODE|MEM_EXECUTE")
 
-    # Verify entrypoint machine code calls ExitProcess IAT slot (0x2058)
     ep_off = rva_to_off(entry_rva)
     if expect_machine == 0x8664:
         if data[ep_off : ep_off + 8] != bytes([0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0xFF, 0x15]):
@@ -506,7 +660,6 @@ def parse_and_verify_pe32plus(data: bytes, expect_machine: int, label: str) -> N
         if insns[0] != 0xA9BF7BFD or insns[3] != 0xB0000010 or insns[4] != 0xF9402E10 or insns[5] != 0xD63F0200:
             raise RuntimeError(f"{label}: unexpected ARM64 AAPCS64 entrypoint instructions {[hex(x) for x in insns]}")
 
-    # Verify IDT / ILT / IAT: ONLY KERNEL32.dll and all 12 required APIs, ZERO CRT DLLs!
     if idt_rva == 0 or idt_sz < 40 or iat_rva == 0 or iat_sz < 104:
         raise RuntimeError(f"{label}: invalid import/IAT directories")
     idt_off = rva_to_off(idt_rva)
@@ -547,7 +700,6 @@ def parse_and_verify_pe32plus(data: bytes, expect_machine: int, label: str) -> N
 
 
 def run_negative_controls(x64_bytes: bytes) -> None:
-    # 1. Inject msvcrt.dll + recompute checksum -> MUST fail
     mut_crt = bytearray(x64_bytes)
     pos = mut_crt.find(b"KERNEL32.dll")
     assert pos > 0
@@ -559,7 +711,6 @@ def run_negative_controls(x64_bytes: bytes) -> None:
     except RuntimeError:
         pass
 
-    # 2. Bad checksum -> MUST fail
     mut_ck = bytearray(x64_bytes)
     mut_ck[216] ^= 0xFF
     try:
@@ -568,7 +719,6 @@ def run_negative_controls(x64_bytes: bytes) -> None:
     except RuntimeError:
         pass
 
-    # 3. Entrypoint outside .text -> MUST fail
     mut_ep = bytearray(x64_bytes)
     struct.pack_into("<I", mut_ep, 128 + 24 + 16, 0x4000)
     struct.pack_into("<I", mut_ep, 216, compute_pe_checksum(bytes(mut_ep)))
@@ -577,25 +727,20 @@ def run_negative_controls(x64_bytes: bytes) -> None:
         raise AssertionError("Bad-entrypoint PE unexpectedly passed!")
     except RuntimeError:
         pass
-    print("[5/6] Independent PE32+ negative controls PASS (CRT injection, bad checksum, bad entrypoint rejected)")
+    print("[5/7] Independent PE32+ negative controls PASS (CRT injection, bad checksum, bad entrypoint rejected)")
 
 
-def run_native_rtg_suite(repo_root: Path, compiler: Path, cc_bin: str, rtg_dir: Path) -> None:
+def run_native_rtg_suite(
+    repo_root: Path, compiler: Path, cc_bin: str, rtg_dir: Path, rt_shim_o: Path, mock_o: Path
+) -> None:
     rtg_dir.mkdir(parents=True, exist_ok=True)
     rtg_zed = repo_root / "zed/prelude/rt_exports_win/rt_exp_win_rtg_tests.zed"
-    rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
     rtg_o = rtg_dir / "rt_exp_win_rtg_tests.o"
-    rt_shim_o = rtg_dir / "rt_shim.o"
-    mock_c = rtg_dir / "mock_k32.c"
-    mock_o = rtg_dir / "mock_k32.o"
     main_c = rtg_dir / "main_shim.c"
     main_o = rtg_dir / "main_shim.o"
     rtg_bin = rtg_dir / "z13_win_rtg_bin"
 
     run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    run_cmd([cc_bin, "-O2", "-ffp-contract=off", "-c", str(rt_shim_c), "-o", str(rt_shim_o)], cwd=repo_root)
-    mock_c.write_text(MOCK_KERNEL32_HARNESS_C, encoding="utf-8")
-    run_cmd([cc_bin, "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(mock_c), "-o", str(mock_o)], cwd=repo_root)
     main_c.write_text(
         "extern void s1_init_argv(int,char**);\n"
         "extern long long zed_main(void);\n"
@@ -611,57 +756,97 @@ def run_native_rtg_suite(repo_root: Path, compiler: Path, cc_bin: str, rtg_dir: 
     proc = run_cmd([str(rtg_bin)], cwd=repo_root, env=strict_env)
     if "leak" in (proc.stdout + proc.stderr).lower():
         raise RuntimeError(f"leak diagnostic reported:\n{proc.stdout}\n{proc.stderr}")
-    print("[6/6] Standalone native RTG suite rt_exp_win_rtg_tests.zed PASS (ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, 0 leaks)")
+    print(
+        "[6/7] Linux-mock RTG suite rt_exp_win_rtg_tests.zed PASS "
+        "(Linux host ABI mocks, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, 0 leaks)"
+    )
 
 
-def cleanup_temps() -> None:
-    for p in Path("/tmp").glob("z13_win_*"):
-        try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-        except OSError:
-            pass
+def run_q396_inplace_replacement_gate(
+    repo_root: Path, cc_bin: str, k32_o: Path, mock_o: Path, work_dir: Path
+) -> None:
+    """Links rt_exp_win_kernel32.o IN PLACE OF rt_shim.c (ZERO rt_shim.c) and verifies Q396."""
+    harness_c = work_dir / "q396_inplace.c"
+    harness_o = work_dir / "q396_inplace.o"
+    q396_bin = work_dir / "q396_inplace_bin"
+    harness_c.write_text(Q396_INPLACE_HARNESS_C, encoding="utf-8")
+    run_cmd([cc_bin, "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(harness_c), "-o", str(harness_o)], cwd=repo_root)
+    run_cmd([cc_bin, "-O2", "-no-pie", str(harness_o), str(k32_o), str(mock_o), "-o", str(q396_bin)], cwd=repo_root)
+
+    proc = run_cmd([str(q396_bin)], cwd=repo_root)
+    if "Q396_INPLACE_OK:" not in proc.stdout:
+        raise RuntimeError(f"Q396 in-place replacement check missing OK banner:\n{proc.stdout}")
+
+    bad_proc = subprocess.run([str(q396_bin), "--bad-header"], cwd=repo_root, text=True, capture_output=True)
+    if bad_proc.returncode != 134:
+        raise RuntimeError(
+            f"Q396 unknown-header abort failed: expected rc=134, got rc={bad_proc.returncode}\n"
+            f"stdout={bad_proc.stdout}\nstderr={bad_proc.stderr}"
+        )
+    print(f"[7/7] Q396 in-place replacement gate PASS (ZERO rt_shim.c): {proc.stdout.strip()}; bad-hdr rc=134")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Stage Z13 Windows x64 & ARM64 KERNEL32 PE32+ CRT-free proof.")
-    parser.add_argument("--compiler", default=os.environ.get("ZED_STAGE2_COMPILER", (os.environ.get("ZEDC") or ("/tmp/stage2_latest" if os.path.exists("/tmp/stage2_latest") else "/working_dir/stage2_latest"))))
+    parser = argparse.ArgumentParser(
+        description="Windows x64/ARM64 empty-stub PE32+ format & Linux-mock KERNEL32 bridge check."
+    )
+    parser.add_argument(
+        "--compiler",
+        default=os.environ.get(
+            "ZED_STAGE2_COMPILER",
+            os.environ.get("ZEDC")
+            or ("/tmp/stage2_latest" if os.path.exists("/tmp/stage2_latest") else "/working_dir/stage2_latest"),
+        ),
+    )
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
-    cleanup_temps()
+    work_root = Path(tempfile.mkdtemp(prefix="z13_win_"))
     try:
         audit_style_and_check(repo_root, compiler)
-        audit_k32_object_symbols(repo_root, compiler, Path("/tmp/z13_win_k32.o"))
-        pe_work = Path("/tmp/z13_win_pe_work")
+        k32_o = work_root / "k32.o"
+        audit_k32_object_symbols(repo_root, compiler, k32_o)
+
+        pe_work = work_root / "pe_work"
+        x64_exe = work_root / "empty_stub_x64.exe"
+        a64_exe = work_root / "empty_stub_arm64.exe"
         x64_bytes = emit_pe_from_pure_zed(
-            repo_root, compiler, args.cc, "WIN_PE_MACHINE_AMD64", pe_work, Path("/tmp/z13_win_x64.exe")
+            repo_root, compiler, args.cc, "WIN_PE_MACHINE_AMD64", pe_work, x64_exe
         )
         a64_bytes = emit_pe_from_pure_zed(
-            repo_root, compiler, args.cc, "WIN_PE_MACHINE_ARM64", pe_work, Path("/tmp/z13_win_arm64.exe")
+            repo_root, compiler, args.cc, "WIN_PE_MACHINE_ARM64", pe_work, a64_exe
         )
         print(
-            f"[3/6] Pure-Zed PE32+ emission PASS: x86_64 ({len(x64_bytes)}B) + ARM64 ({len(a64_bytes)}B) "
-            f"(ZERO cc/as/Windows SDK/link.exe)"
+            f"[3/7] Pure-Zed empty-stub PE32+ emission PASS: x86_64 ({len(x64_bytes)}B) + "
+            f"ARM64 ({len(a64_bytes)}B) (ExitProcess(0) stub + 12 uncalled IAT thunks; no Zed runtime embedded)"
         )
-        parse_and_verify_pe32plus(x64_bytes, 0x8664, "x86_64-windows")
-        parse_and_verify_pe32plus(a64_bytes, 0xAA64, "aarch64-windows")
+        parse_and_verify_pe32plus(x64_bytes, 0x8664, "x86_64-windows-stub")
+        parse_and_verify_pe32plus(a64_bytes, 0xAA64, "aarch64-windows-stub")
+        if shutil.which("llvm-readobj"):
+            run_cmd(["llvm-readobj", "--file-headers", "--coff-imports", str(x64_exe)], cwd=repo_root)
+            run_cmd(["llvm-readobj", "--file-headers", "--coff-imports", str(a64_exe)], cwd=repo_root)
         print(
-            "[4/6] Independent PE32+ IAT/entrypoint/SEH/reloc/checksum audit PASS "
-            "(x86_64 0x8664 & ARM64 0xAA64: KERNEL32.dll ONLY, 12 APIs, 0 CRT DLLs)"
+            "[4/7] Independent empty-stub PE32+ format audit PASS "
+            "(x86_64 0x8664 & ARM64 0xAA64: KERNEL32.dll ONLY, 12 APIs, 0 CRT DLLs; empty stub only)"
         )
         run_negative_controls(x64_bytes)
-        run_native_rtg_suite(repo_root, compiler, args.cc, Path("/tmp/z13_win_rtg"))
+
+        mock_c = work_root / "mock_k32.c"
+        mock_o = work_root / "mock_k32.o"
+        mock_c.write_text(MOCK_KERNEL32_HARNESS_C, encoding="utf-8")
+        run_cmd([args.cc, "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(mock_c), "-o", str(mock_o)], cwd=repo_root)
+
+        run_native_rtg_suite(repo_root, compiler, args.cc, work_root / "rtg", pe_work / "rt_shim.o", mock_o)
+        run_q396_inplace_replacement_gate(repo_root, args.cc, k32_o, mock_o, work_root)
     finally:
-        cleanup_temps()
+        shutil.rmtree(work_root, ignore_errors=True)
 
     print(
-        "STAGE_Z13_WINDOWS_X64_ARM64_KERNEL32_PE_CRT_FREE_PROOF: ALL 6/6 GATES PASS "
-        "(ZERO rt_shim.c / ZERO mcp_tty_bridge.c / ZERO MSVCRT, 0 leaks)"
+        "WINDOWS_PE32PLUS_EMPTY_STUB_AND_LINUX_MOCK_K32_CHECK: ALL 7/7 GATES PASS "
+        "(empty ExitProcess(0) PE32+ stubs validated on Linux + Linux-ELF k32 runtime tested in-place "
+        "against C mocks with 0 leaks; Win64 ABI codegen & Windows/Wine execution NOT yet implemented)"
     )
     return 0
 
