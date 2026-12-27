@@ -306,8 +306,8 @@ validate_staged_api_docs() {
       const ids = new Set();
       for (const m of txt.matchAll(idRe)) ids.add(m[1]);
       idsByFile.set(file, ids);
-      const refs = [];
-      for (const m of txt.matchAll(refRe)) refs.push(m[1]);
+      const refs = new Set();
+      for (const m of txt.matchAll(refRe)) refs.add(m[1]);
       refsByFile.set(file, refs);
     }
 
@@ -321,10 +321,17 @@ validate_staged_api_docs() {
     }
     if (refsByFile.has(rootIndexPath)) {
       const rootRefs = refsByFile.get(rootIndexPath);
-      if (!rootRefs.some((r) => r === "../index.html" || r.startsWith("../index.html#"))) {
+      let hasBackLink = false;
+      for (const r of rootRefs) {
+        if (r === "../index.html" || r.startsWith("../index.html#")) {
+          hasBackLink = true;
+          break;
+        }
+      }
+      if (!hasBackLink) {
         errors.push("index.html: missing link back to Playground (../index.html)");
       }
-      if (mode === "staged" && hasLibzed && !rootRefs.includes("./libzed/index.html")) {
+      if (mode === "staged" && hasLibzed && !rootRefs.has("./libzed/index.html")) {
         errors.push("index.html: missing ./libzed/index.html link");
       }
     }
@@ -332,9 +339,26 @@ validate_staged_api_docs() {
       errors.push(`${mode} docs/site/api/ contains 0 clickable [symbol] doc-sym-link hyperlinks`);
     }
 
+    const existsCache = new Map();
+    const resolveCacheByDir = new Map();
+    const checkExists = (target) => {
+      if (idsByFile.has(target)) return true;
+      let ex = existsCache.get(target);
+      if (ex === undefined) {
+        ex = fs.existsSync(target);
+        existsCache.set(target, ex);
+      }
+      return ex;
+    };
+
     for (const [file, refs] of refsByFile.entries()) {
       const relSrc = path.relative(stageDir, file).split(path.sep).join("/");
       const fileDir = path.dirname(file);
+      let dirCache = resolveCacheByDir.get(fileDir);
+      if (!dirCache) {
+        dirCache = new Map();
+        resolveCacheByDir.set(fileDir, dirCache);
+      }
       for (const rawRef of refs) {
         const low = rawRef.trim().toLowerCase();
         if (!low) {
@@ -357,14 +381,18 @@ validate_staged_api_docs() {
           }
           continue;
         }
-        let target = path.resolve(fileDir, pathPart);
-        const relToStage = path.relative(stageDir, target);
-        if (relToStage.startsWith("..")) {
-          // Links escaping docs/site/api/ (e.g. ../styles.css, ../index.html) resolve against docs/site/.
-          const postSwapDir = path.join(siteDir, "api", path.relative(stageDir, fileDir));
-          target = path.resolve(postSwapDir, pathPart);
+        let target = dirCache.get(pathPart);
+        if (target === undefined) {
+          target = path.resolve(fileDir, pathPart);
+          const relToStage = path.relative(stageDir, target);
+          if (relToStage.startsWith("..")) {
+            // Links escaping docs/site/api/ (e.g. ../styles.css, ../index.html) resolve against docs/site/.
+            const postSwapDir = path.join(siteDir, "api", path.relative(stageDir, fileDir));
+            target = path.resolve(postSwapDir, pathPart);
+          }
+          dirCache.set(pathPart, target);
         }
-        if (!fs.existsSync(target)) {
+        if (!checkExists(target)) {
           errors.push(`${relSrc}: broken relative link ${rawRef} (missing ${target})`);
           continue;
         }

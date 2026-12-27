@@ -124,6 +124,10 @@ if [ -f "$ROOT/zed/tooling/self_fuzz_v2/fuzz_w101_param_type_test.zed" ]; then
   fi
   assert_contains "$dry1" "[sfv2_fuzz_w101_param_type_test_rtg_tests]" \
     "fuzz_w101_param_type_test_rtg_tests discovered as runnable harness"
+  assert_contains "$dry1" "fuzz_ecs_4_pillars_gen.zed" \
+    "16-generator live emitter includes fuzz_ecs_4_pillars_gen.zed"
+  assert_contains "$dry1" "[sf_fuzz_ecs_4_pillars_gen_rtg_tests]" \
+    "fuzz_ecs_4_pillars_gen_rtg_tests discovered as runnable harness"
 fi
 echo "PASS: deterministic seed partitioning & --dry-run verified"
 
@@ -234,7 +238,8 @@ EOF
   smoke_summary="$(cat "$SMOKE_OUT/summary.txt")"
   assert_contains "$smoke_summary" "bootstrap_fuzz_cli_ok=1" "zed_fuzz_cli bootstrapped"
   assert_contains "$smoke_summary" "bootstrap_ucr_ok=1" "unified_corpus_runner bootstrapped"
-  assert_contains "$smoke_summary" "bootstrap_sf_emitter_ok=1" "15-generator sf_emitter bootstrapped"
+  assert_contains "$smoke_summary" "bootstrap_sf_emitter_ok=1" "16-generator sf_emitter bootstrapped"
+  assert_contains "$smoke_summary" "dialect_ecs_pillars_mask=" "ECS 5-pillar dialect mask recorded"
   assert_contains "$smoke_summary" "harnesses_failed=0" "zero pure-Zed harness failures"
   h_disc="$(awk -F= '/^harnesses_discovered=/{print $2}' "$SMOKE_OUT/summary.txt")"
   h_pass="$(awk -F= '/^harnesses_passed=/{print $2}' "$SMOKE_OUT/summary.txt")"

@@ -4,8 +4,9 @@
 #      `zed/tooling/self_fuzz_v2/` (auto-discovered if present), domain v0.9.1 harnesses
 #      (`ZABI v1`, `Wasm32 linear memory`, `Kintex-7 ECC`), and `libzed/src/fuzz_smt/tests/`, AND
 #   2. Live multi-core compiler self-fuzzing via bootstrapped `zed_fuzz_cli.zed`,
-#      `unified_corpus_runner.zed`, and all 15 pure-Zed generators (`zed/tooling/self_fuzz/gen_*.zed`
-#      + `libzed/src/fuzz_smt/zed_fuzz_gen.zed`) against `${ZEDC_BIN:-/tmp/stage2_latest}`.
+#      `unified_corpus_runner.zed`, and all 16 pure-Zed generators (`zed/tooling/self_fuzz/gen_*.zed`
+#      + `zed/tooling/self_fuzz/fuzz_ecs_4_pillars_gen.zed` + `libzed/src/fuzz_smt/zed_fuzz_gen.zed`)
+#      against `${ZEDC_BIN:-/tmp/stage2_latest}`.
 #
 # Usage:
 #   [ZEDC_BIN=/tmp/stage2_latest] [FUZZ_ITERS=200] bash scripts/run_bootstrapped_self_fuzz.sh \
@@ -41,7 +42,7 @@ HARNESSES_ONLY=0
 UCR_BUDGET="32"
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -327,7 +328,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "    - $LIBZED_DIR/src/fuzz_smt/zed_fuzz_cli.zed"
   echo "    - $LIBZED_DIR/src/fuzz_smt/unified_corpus_runner.zed"
   if [ -d "$ROOT/zed/tooling/self_fuzz" ]; then
-    echo "    - $ROOT/zed/tooling/self_fuzz/ (15-generator live corpus emitter)"
+    echo "    - $ROOT/zed/tooling/self_fuzz/ (16-generator live corpus emitter, incl. fuzz_ecs_4_pillars_gen.zed)"
   fi
   echo "  pure_zed_harnesses: ${#HARNESS_FILES[@]} (self_fuzz_v2_files=$SELF_FUZZ_V2_COUNT)"
   for ((j = 0; j < ${#HARNESS_FILES[@]}; j++)); do
@@ -455,6 +456,8 @@ EMIT_MODE="emit-obj"
 DIALECT_DOT_ACC=0
 DIALECT_FORBID_CTRL_SEMI=0
 DIALECT_HAS_MIX=0
+DIALECT_ECS_PILLARS_MASK=0
+DIALECT_ECS_REJECT_MASK=0
 WASM_EMIT_SUPPORTED=0
 
 check_wasm_magic() {
@@ -546,6 +549,140 @@ EOF
     DIALECT_HAS_MIX=1
   else
     DIALECT_HAS_MIX=0
+  fi
+
+  # Probe each of the 5 `@min_aws` / ECS & FFI pillars (valid + static-reject enforcement)
+  # so `fuzz_ecs_4_pillars_gen.zed` runs full valid/reject verification on supported pillars
+  # and crash/leak-free stress verification on not-yet-landed bootstrap dialect pillars.
+  DIALECT_ECS_PILLARS_MASK=0
+  DIALECT_ECS_REJECT_MASK=0
+  local ecs_p0="$WORK_DIR/probe/ecs_p0_generic.zed"
+  local ecs_p0r="$WORK_DIR/probe/ecs_p0_generic_rej.zed"
+  cat >"$ecs_p0" <<'EOF'
+PortCaps = [];
+struct Handle(T) { id: int, payload: T }
+struct Assets(T) { count: int, root: Handle(T) }
+main() -> int {
+    h: Handle(int) = Handle(id: 1, payload: 2);
+    a: Assets(int) = Assets(count: 1, root: h);
+    if a.root.id == 1 { 0 } else { 1 }
+}
+EOF
+  cat >"$ecs_p0r" <<'EOF'
+PortCaps = [];
+struct Handle(T) { id: int, payload: T }
+main() -> int {
+    h: Handle(int) = Handle(id: 1, payload: 2);
+    bad: Handle(Utf8String) = h;
+    bad.id
+}
+EOF
+  if run_strict_timed "$ZEDC" check "$ecs_p0" >/dev/null 2>&1; then
+    DIALECT_ECS_PILLARS_MASK=$((DIALECT_ECS_PILLARS_MASK | 1))
+    if ! run_strict_timed "$ZEDC" check "$ecs_p0r" >/dev/null 2>&1; then
+      DIALECT_ECS_REJECT_MASK=$((DIALECT_ECS_REJECT_MASK | 1))
+    fi
+  fi
+
+  local ecs_p1="$WORK_DIR/probe/ecs_p1_unboxed.zed"
+  local ecs_p1r="$WORK_DIR/probe/ecs_p1_unboxed_rej.zed"
+  cat >"$ecs_p1" <<'EOF'
+PortCaps = [];
+@unboxed
+struct Vec3 { x: f32, y: f32, z: f32 }
+main() -> int {
+    v = Vec3(x: 1.0, y: 2.0, z: 3.0);
+    pts: [Vec3] = [v];
+    if pts.len == 1 { 0 } else { 1 }
+}
+EOF
+  cat >"$ecs_p1r" <<'EOF'
+PortCaps = [];
+@unboxed
+struct Vec3 { x: f32, y: f32, z: f32 }
+@unboxed
+struct BadUnboxed { label: Utf8String, v: Vec3 }
+main() -> int = 0;
+EOF
+  if run_strict_timed "$ZEDC" check "$ecs_p1" >/dev/null 2>&1; then
+    DIALECT_ECS_PILLARS_MASK=$((DIALECT_ECS_PILLARS_MASK | 2))
+    if ! run_strict_timed "$ZEDC" check "$ecs_p1r" >/dev/null 2>&1; then
+      DIALECT_ECS_REJECT_MASK=$((DIALECT_ECS_REJECT_MASK | 2))
+    fi
+  fi
+
+  local ecs_p2="$WORK_DIR/probe/ecs_p2_f32.zed"
+  local ecs_p2r="$WORK_DIR/probe/ecs_p2_f32_rej.zed"
+  cat >"$ecs_p2" <<'EOF'
+PortCaps = [];
+main() -> int {
+    xs: [f32] = loop i { initial .a: [f32] = []; while i < 2; a' = a.push((1 + i) as f32); }.a;
+    if xs.len == 2 { 0 } else { 1 }
+}
+EOF
+  cat >"$ecs_p2r" <<'EOF'
+PortCaps = [];
+main() -> int {
+    xs: [f32] = ["oops"];
+    xs.len
+}
+EOF
+  if run_strict_timed "$ZEDC" check "$ecs_p2" >/dev/null 2>&1; then
+    DIALECT_ECS_PILLARS_MASK=$((DIALECT_ECS_PILLARS_MASK | 4))
+    if ! run_strict_timed "$ZEDC" check "$ecs_p2r" >/dev/null 2>&1; then
+      DIALECT_ECS_REJECT_MASK=$((DIALECT_ECS_REJECT_MASK | 4))
+    fi
+  fi
+
+  local ecs_p3="$WORK_DIR/probe/ecs_p3_swapout.zed"
+  local ecs_p3r="$WORK_DIR/probe/ecs_p3_swapout_rej.zed"
+  cat >"$ecs_p3" <<'EOF'
+PortCaps = [];
+struct ChunkRec { vals: [f64], gen: int }
+ChunkRec.bump(self, d: int) -> ChunkRec = self with { gen = self.gen + d };
+main() -> int {
+    cs: [[f64]] = [[1.0, 2.0]];
+    recs: [ChunkRec] = [ChunkRec(vals: [1.0], gen: 0)];
+    cs[0]*.push(3.0);
+    recs[0]*.bump(1);
+    fb = cs[4]*.set(0, 9.0) else #outOfBounds -> 0;
+    if cs.len == 1 && fb == 0 { 0 } else { 1 }
+}
+EOF
+  cat >"$ecs_p3r" <<'EOF'
+PortCaps = [];
+main() -> int {
+    cs: [[f64]] = [[1.0, 2.0]];
+    cs[4]*.set(0, 9.0);
+    0
+}
+EOF
+  if run_strict_timed "$ZEDC" check "$ecs_p3" >/dev/null 2>&1; then
+    DIALECT_ECS_PILLARS_MASK=$((DIALECT_ECS_PILLARS_MASK | 8))
+    if ! run_strict_timed "$ZEDC" check "$ecs_p3r" >/dev/null 2>&1; then
+      DIALECT_ECS_REJECT_MASK=$((DIALECT_ECS_REJECT_MASK | 8))
+    fi
+  fi
+
+  local ecs_p4="$WORK_DIR/probe/ecs_p4_borrowed.zed"
+  local ecs_p4r="$WORK_DIR/probe/ecs_p4_borrowed_rej.zed"
+  cat >"$ecs_p4" <<'EOF'
+PortCaps = [];
+@foreign("c", "c_f32_dot_slice")
+f32DotSlice: (@borrowed a: [f32], @borrowed b: [f32]) -> f32 with commutes(#all);
+main() -> int = 0;
+EOF
+  cat >"$ecs_p4r" <<'EOF'
+PortCaps = [];
+@foreign("c", "c_bad_borrowed_ret")
+badRet: (@borrowed a: [f32]) -> @borrowed [f32] with commutes(#all);
+main() -> int = 0;
+EOF
+  if run_strict_timed "$ZEDC" check "$ecs_p4" >/dev/null 2>&1; then
+    DIALECT_ECS_PILLARS_MASK=$((DIALECT_ECS_PILLARS_MASK | 16))
+    if ! run_strict_timed "$ZEDC" check "$ecs_p4r" >/dev/null 2>&1; then
+      DIALECT_ECS_REJECT_MASK=$((DIALECT_ECS_REJECT_MASK | 16))
+    fi
   fi
 
   if [ "$WASM_TARGET" != "none" ]; then
@@ -1108,7 +1245,7 @@ EOF
   esac
 }
 
-# Build & bootstrap the 15-generator unified pure-Zed corpus emitter (`self_fuzz_emitter.zed`).
+# Build & bootstrap the 16-generator unified pure-Zed corpus emitter (`self_fuzz_emitter.zed`).
 build_self_fuzz_emitter() {
   local emit_dir="$WORK_DIR/sf_emit"
   local emit_log="$WORK_DIR/boot_sf_emitter.log"
@@ -1124,9 +1261,11 @@ grants = "sf_emitter: stdio;";
 EOF
 
   cat >"$emit_dir/sf_emitter.zed" <<'EOF'
-//! Bootstrapped 15-generator live corpus emitter driving all landed `zed/tooling/self_fuzz/gen_*.zed`
-//! modules plus `libzed/src/fuzz_smt/zed_fuzz_gen.zed`.
+//! Bootstrapped 16-generator live corpus emitter driving all landed `zed/tooling/self_fuzz/gen_*.zed`
+//! modules, `zed/tooling/self_fuzz/fuzz_ecs_4_pillars_gen.zed` (all 5 `@min_aws` ECS & FFI pillars),
+//! and `libzed/src/fuzz_smt/zed_fuzz_gen.zed`.
 
+import self_fuzz.fuzz_ecs_4_pillars_gen as g_ecs;
 import self_fuzz.gen_algebraic_pe_mix as g_pe;
 import self_fuzz.gen_array_2d_slice_bounds as g_a2d;
 import self_fuzz.gen_async_effect_rows as g_eff;
@@ -1145,7 +1284,14 @@ import src.fuzz_smt.zed_fuzz_gen as g_tort;
 
 local type Str = Utf8String;
 
-struct EmitArgs { seed: int, count: int, dot_acc: bool, has_mix: bool }
+struct EmitArgs {
+    seed: int,
+    count: int,
+    dot_acc: bool,
+    has_mix: bool,
+    ecs_mask: int,
+    ecs_rej_mask: int,
+}
 
 local parse_int(s: Str) -> int {
     n = s.byte_len;
@@ -1171,6 +1317,8 @@ local parse_args(args: [Str]) -> EmitArgs {
         initial .count = 1;
         initial .dot_acc = false;
         initial .has_mix = false;
+        initial .ecs_mask = 0;
+        initial .ecs_rej_mask = 0;
         while i < args.len;
         a = args[i] else #outOfBounds -> "";
         nxt = args[i + 1] else #outOfBounds -> "";
@@ -1184,9 +1332,22 @@ local parse_args(args: [Str]) -> EmitArgs {
             dot_acc' = nxt == "1";
         } else if a == "--has-mix" && i + 1 < args.len {
             has_mix' = nxt == "1";
+        } else if a == "--ecs-mask" && i + 1 < args.len {
+            v = parse_int(nxt);
+            ecs_mask' = if v >= 0 { v } else { ecs_mask };
+        } else if a == "--ecs-rej-mask" && i + 1 < args.len {
+            v = parse_int(nxt);
+            ecs_rej_mask' = if v >= 0 { v } else { ecs_rej_mask };
         }
     };
-    EmitArgs(seed: st.seed, count: st.count, dot_acc: st.dot_acc, has_mix: st.has_mix)
+    EmitArgs(
+        seed: st.seed,
+        count: st.count,
+        dot_acc: st.dot_acc,
+        has_mix: st.has_mix,
+        ecs_mask: st.ecs_mask,
+        ecs_rej_mask: st.ecs_rej_mask,
+    )
 }
 
 local has_sub(hay: Str, needle: Str) -> bool {
@@ -1219,16 +1380,16 @@ local emit_entry(seed_k: int, gen_name: Str, mode: Str, exp_exit: int, src: Str)
         ++ src
         ++ "\n===SF_END===\n";
 
-local emit_one(seed_k: int, dot_acc: bool, has_mix: bool) -> Str {
-    slot = seed_k mod 15;
+local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej_mask: int) -> Str {
+    slot = seed_k mod 16;
     if slot == 0 {
         cs = g_s76.s76_generate_corpus(seed_k, 6, true);
-        idx = (seed_k div 15) mod cs.len;
+        idx = (seed_k div 16) mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         md = if c.expect_compile_ok { "valid" } else { "reject" };
         emit_entry(seed_k, "s76_bounds", md, c.expected_exit, c.source)
     } else if slot == 1 {
-        v = (seed_k div 15) mod g_s87.gen_map_dense_s87_variant_count();
+        v = (seed_k div 16) mod g_s87.gen_map_dense_s87_variant_count();
         c = g_s87.gen_map_dense_s87_case(seed_k, v);
         emit_entry(seed_k, "s87_map_set", "valid", 0, c.source)
     } else if slot == 2 {
@@ -1236,33 +1397,34 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool) -> Str {
             seed: seed_k,
             max_depth: 3,
             include_trap_cases: false,
-            category_hint: (seed_k div 15) mod 6,
+            category_hint: (seed_k div 16) mod 6,
         );
         match g_wasm.generate_wasm_c61_case(cfg) {
             (gc is g_wasm.GeneratedWasmCase) -> emit_entry(seed_k, "wasm_c61", "valid", 0, gc.source),
             _ -> "",
         }
     } else if slot == 3 {
-        match g_rc.generate_perceus_program(g_rc.perceus_config_default(seed_k)) {
-            (gp is g_rc.GeneratedProgram) -> emit_entry(seed_k, "perceus_rc", "valid", 0, gp.source),
-            _ -> "",
-        }
+        v = (seed_k div 16) mod g_eff.fuzz_variant_count();
+        c = g_eff.gen_async_effect_case(seed_k, v);
+        md = if g_eff.case_is_accept(c) { "valid" } else { "reject" };
+        exp = if g_eff.case_is_accept(c) { c.expected_exit } else { 0 };
+        emit_entry(seed_k, "async_effect", md, exp, c.source)
     } else if slot == 4 {
         cs = g_k7.k7w_generate_corpus(seed_k, 6, true);
-        idx = (seed_k div 15) mod cs.len;
+        idx = (seed_k div 16) mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         md = if c.expect_compile_ok { "valid" } else { "reject" };
         emit_entry(seed_k, "kintex7_widths", md, c.expected_exit, c.source)
     } else if slot == 5 {
         cs = g_a2d.a2d_generate_corpus(seed_k, 6, true);
-        idx = (seed_k div 15) mod cs.len;
+        idx = (seed_k div 16) mod cs.len;
         c = cs[idx] else #outOfBounds -> cs[0];
         md = if c.expect_compile_ok { "valid" } else { "reject" };
         emit_entry(seed_k, "array_2d_bounds", md, c.expected_exit, c.source)
     } else if slot == 6 {
         match g_f64.f64_generate_corpus(seed_k, 6, false) {
             (cs is [g_f64.F64GeneratedCase]) -> {
-                idx = (seed_k div 15) mod cs.len;
+                idx = (seed_k div 16) mod cs.len;
                 c = cs[idx] else #outOfBounds -> cs[0];
                 emit_entry(seed_k, "f64_ieee754", "valid", c.expected_exit, c.source)
             },
@@ -1276,7 +1438,7 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool) -> Str {
     } else if slot == 8 {
         match g_s80.generate_corpus(g_s80.gen_config_default(seed_k, 14)) {
             (corp is g_s80.FuzzCorpus) -> {
-                idx = (seed_k div 15) mod corp.cases.len;
+                idx = (seed_k div 16) mod corp.cases.len;
                 c = corp.cases[idx] else #outOfBounds -> corp.cases[0];
                 md = match c.verdict { #mustPass -> "valid", #mustReject -> "reject" };
                 emit_entry(seed_k, "s80_cryptosafe", md, 0, c.source)
@@ -1284,24 +1446,29 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool) -> Str {
             _ -> "",
         }
     } else if slot == 9 {
-        v = (seed_k div 15) mod g_eff.fuzz_variant_count();
-        c = g_eff.gen_async_effect_case(seed_k, v);
-        md = if g_eff.case_is_accept(c) { "valid" } else { "reject" };
-        exp = if g_eff.case_is_accept(c) { c.expected_exit } else { 0 };
-        emit_entry(seed_k, "async_effect", md, exp, c.source)
+        cs = g_ecs.ecs_generate_corpus(seed_k, 6, true);
+        idx = ((seed_k div 16) + 1) mod cs.len;
+        c = cs[idx] else #outOfBounds -> cs[0];
+        req = bitAnd(c.pillar_mask, 31);
+        md = if c.expect_compile_ok {
+            if bitAnd(ecs_mask, req) == req { "valid" } else { "stress" }
+        } else {
+            if bitAnd(ecs_rej_mask, req) == req { "reject" } else { "stress" }
+        };
+        exp = if md == "valid" { c.expected_exit } else { 0 };
+        emit_entry(seed_k, "ecs_" ++ g_ecs.ecs_pillar_name(c.pillar), md, exp, c.source)
     } else if slot == 10 {
-        v = (seed_k div 15) mod g_uadt.fuzz_variant_count();
-        c = g_uadt.gen_union_adt_case(seed_k, v);
-        md = if g_uadt.case_oracle_is_accept(c) { "valid" } else { "reject" };
-        exp = if g_uadt.case_oracle_is_accept(c) { c.expected_exit } else { 0 };
-        emit_entry(seed_k, "s86_s90_uadt", md, exp, c.source)
+        match g_rc.generate_perceus_program(g_rc.perceus_config_default(seed_k)) {
+            (gp is g_rc.GeneratedProgram) -> emit_entry(seed_k, "perceus_rc", "valid", 0, gp.source),
+            _ -> "",
+        }
     } else if slot == 11 {
         match g_cl.generate_closure_rc_program(g_cl.closure_rc_config_default(seed_k)) {
             (cp is g_cl.ClosureRcProgram) -> emit_entry(seed_k, "closure_rc", "valid", 0, cp.source),
             _ -> "",
         }
     } else if slot == 12 {
-        cat_sel = if has_mix { (seed_k div 15) mod 5 } else { 1 + ((seed_k div 15) mod 3) };
+        cat_sel = if has_mix { (seed_k div 16) mod 5 } else { 1 + ((seed_k div 16) mod 3) };
         cfg = g_pe.GenConfig(seed: seed_k, category: cat_sel, depth: 2, include_negative: false, emit_main: true);
         match g_pe.generate_program(cfg) {
             (gp is g_pe.GenProgram) -> {
@@ -1315,10 +1482,16 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool) -> Str {
         uses_dot = has_sub(c.source, ".acc'") || has_sub(c.source, ".s'") || has_sub(c.source, ".d'");
         md = if !dot_acc && uses_dot { "stress" } else if c.expected == #valid { "valid" } else { "reject" };
         emit_entry(seed_k, "v091_grammar", md, 0, c.source)
-    } else {
+    } else if slot == 14 {
         c = g_dl.gen_dot_loop_case(g_dl.config_default(seed_k));
         md = if !dot_acc { "stress" } else if c.verdict == #valid { "valid" } else { "reject" };
         emit_entry(seed_k, "v091_dot_loop", md, 0, c.source)
+    } else {
+        v = (seed_k div 16) mod g_uadt.fuzz_variant_count();
+        c = g_uadt.gen_union_adt_case(seed_k, v);
+        md = if g_uadt.case_oracle_is_accept(c) { "valid" } else { "reject" };
+        exp = if g_uadt.case_oracle_is_accept(c) { c.expected_exit } else { 0 };
+        emit_entry(seed_k, "s86_s90_uadt", md, exp, c.source)
     }
 }
 
@@ -1327,7 +1500,7 @@ main(m: MainArgs) -> int {
     out = loop i {
         initial .chunks: [Str] = [];
         while i < a.count;
-        chunks' = chunks.push(emit_one(a.seed + i, a.dot_acc, a.has_mix));
+        chunks' = chunks.push(emit_one(a.seed + i, a.dot_acc, a.has_mix, a.ecs_mask, a.ecs_rej_mask));
     }.chunks.concat("");
     m.stdout <- out;
     0
@@ -1688,7 +1861,7 @@ run_shard() {
     chunk_idx=$((chunk_idx + 1))
   done
 
-  # Step 2b: Run bootstrapped 15-generator `sf_emitter` for this shard's seed range.
+  # Step 2b: Run bootstrapped 16-generator `sf_emitter` for this shard's seed range.
   if [ "$BOOTSTRAP_SF_EMITTER_OK" -eq 1 ] && [ "$SKIP_LIVE_GENS" -eq 0 ]; then
     local sf_out="$sdir/sf_batch.out"
     local sf_err="$sdir/sf_batch.err"
@@ -1696,6 +1869,7 @@ run_shard() {
     run_strict_harness_timed "$WORK_DIR/bin/sf_emitter" \
       --seed "$s_start" --count "$s_count" \
       --dot-acc "$DIALECT_DOT_ACC" --has-mix "$DIALECT_HAS_MIX" \
+      --ecs-mask "$DIALECT_ECS_PILLARS_MASK" --ecs-rej-mask "$DIALECT_ECS_REJECT_MASK" \
       >"$sf_out" 2>"$sf_err" || sf_rc=$?
     if [ "$sf_rc" -ne 0 ]; then
       SH_FAILURES=$((SH_FAILURES + 1))
@@ -1756,7 +1930,7 @@ run_shard() {
     SH_GENERATED=$((SH_GENERATED + 1))
     verify_valid_program "$shard" "$seed_k" "mut" "$mut_zed" "$scratch" 0 "mut" || true
 
-    # (C) Bootstrapped 15-generator `self_fuzz` + `libzed_torture` live program.
+    # (C) Bootstrapped 16-generator `self_fuzz` (incl. `fuzz_ecs_4_pillars_gen.zed`) + `libzed_torture` live program.
     local sf_zed="$sdir/sf_progs/sf_${seed_k}.zed"
     local sf_meta="$sdir/sf_progs/sf_${seed_k}.meta"
     if [ -s "$sf_zed" ] && [ -f "$sf_meta" ]; then
@@ -1999,7 +2173,7 @@ ensure_shims
 detect_compiler_dialect
 
 echo "==> Bootstrapped Self-Fuzz Orchestrator"
-echo "    zedc=$ZEDC (emit_mode=$EMIT_MODE, dot_acc=$DIALECT_DOT_ACC, forbid_ctrl_semi=$DIALECT_FORBID_CTRL_SEMI, has_mix=$DIALECT_HAS_MIX, wasm_emit=$WASM_EMIT_SUPPORTED)"
+echo "    zedc=$ZEDC (emit_mode=$EMIT_MODE, dot_acc=$DIALECT_DOT_ACC, forbid_ctrl_semi=$DIALECT_FORBID_CTRL_SEMI, has_mix=$DIALECT_HAS_MIX, ecs_pillars_mask=$DIALECT_ECS_PILLARS_MASK, ecs_reject_mask=$DIALECT_ECS_REJECT_MASK, wasm_emit=$WASM_EMIT_SUPPORTED)"
 echo "    libzed_dir=$LIBZED_DIR"
 echo "    shards=$ACTIVE_JOBS iters=$ITERS seed=$SEED wasm_target=$WASM_TARGET harnesses=${#HARNESS_FILES[@]} out_dir=$OUT_DIR"
 
@@ -2109,9 +2283,9 @@ else
   echo "bootstrapped-self-fuzz: ERROR: failed to bootstrap/run unified_corpus_runner.zed" >&2
 fi
 
-# Stage 1c: Bootstrap unified 15-generator live corpus emitter (`zed/tooling/self_fuzz/gen_*.zed` + `zed_fuzz_gen.zed`).
+# Stage 1c: Bootstrap unified 16-generator live corpus emitter (`zed/tooling/self_fuzz/gen_*.zed` + `fuzz_ecs_4_pillars_gen.zed` + `zed_fuzz_gen.zed`).
 if [ "$HARNESSES_ONLY" -eq 0 ] && [ "$SKIP_LIVE_GENS" -eq 0 ] && [ -d "$ROOT/zed/tooling/self_fuzz" ]; then
-  echo "==> Stage 1c: Compiling 15-generator live self-fuzz corpus emitter with bootstrapped zedc..."
+  echo "==> Stage 1c: Compiling 16-generator live self-fuzz corpus emitter with bootstrapped zedc..."
   if build_self_fuzz_emitter; then
     BOOTSTRAP_SF_EMITTER_OK=1
   else
@@ -2262,6 +2436,8 @@ wasm_emit_supported=$WASM_EMIT_SUPPORTED
 dialect_dot_acc=$DIALECT_DOT_ACC
 dialect_forbid_ctrl_semi=$DIALECT_FORBID_CTRL_SEMI
 dialect_has_mix=$DIALECT_HAS_MIX
+dialect_ecs_pillars_mask=$DIALECT_ECS_PILLARS_MASK
+dialect_ecs_reject_mask=$DIALECT_ECS_REJECT_MASK
 bootstrap_fuzz_cli_ok=$BOOTSTRAP_FUZZ_CLI_OK
 bootstrap_ucr_ok=$BOOTSTRAP_UCR_OK
 bootstrap_sf_emitter_ok=$BOOTSTRAP_SF_EMITTER_OK

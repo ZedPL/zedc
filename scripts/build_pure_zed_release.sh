@@ -428,6 +428,15 @@ artifact_name_for_target() {
   esac
 }
 
+cross_artifact_name_for_target() {
+  local tgt="$1"
+  case "$tgt" in
+    x86_64-windows|aarch64-windows) echo "zedc-cross-${tgt}.exe" ;;
+    wasm32-wasi) echo "zedc-cross-wasm32-wasi.wasm" ;;
+    *) echo "zedc-cross-${tgt}" ;;
+  esac
+}
+
 is_windows_target() {
   case "$1" in
     *-windows) return 0 ;;
@@ -1702,6 +1711,9 @@ cmd_build_native() {
   fi
   cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$stage_dir/"
   cp "$stage_dir/bin/zedc${ext}" "$out_dir/${artifact_name}"
+  local cross_artifact_name
+  cross_artifact_name="$(cross_artifact_name_for_target "$target_id")"
+  cp "$stage_dir/bin/zedc-cross${ext}" "$out_dir/${cross_artifact_name}"
   local out_sha256
   out_sha256="$(sha256_file "$out_dir/${artifact_name}" | tr '[:upper:]' '[:lower:]')"
   record_bootstrap_seed_provenance \
@@ -2501,6 +2513,10 @@ cmd_build_wasi() {
   fi
 
   stage_wasi_bundle "$wasi_bundle_stage" "$out_wasm" "$cross_wasm" "$tag_name" "$stage_dir" "${out_wasm}.seed.json"
+  local out_cross_wasm="$out_dir/zedc-cross-wasm32-wasi.wasm"
+  cp "$wasi_bundle_stage/bin/zedc-cross.wasm" "$out_cross_wasm"
+  chmod 0644 "$out_cross_wasm"
+  wasm-validate "$out_cross_wasm"
   if [ "$no_archive" -eq 0 ] && command -v tar >/dev/null 2>&1; then
     package_release_archive "$wasi_bundle_stage" "wasm32-wasi" "$tag_name" "$out_dir" >/dev/null
   fi

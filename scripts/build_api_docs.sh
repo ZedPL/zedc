@@ -349,7 +349,8 @@ EOF
     -o "$STAGE_DIR/gen_api_site_cli"
 
   mkdir -p "$OUT_DIR"
-  rm -f "$OUT_DIR"/*.html "$OUT_DIR/style.css" "$OUT_DIR/api.js"
+  find "$OUT_DIR" -maxdepth 1 -type f -name '*.html' -delete
+  rm -f "$OUT_DIR/style.css" "$OUT_DIR/api.js"
 
   CLI_CMD=("$STAGE_DIR/gen_api_site_cli" --out "$OUT_DIR" --manifest "$MANIFEST" --title "$SITE_TITLE")
   RUN_ROOT="$REPO_ROOT"

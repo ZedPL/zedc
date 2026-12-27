@@ -164,6 +164,8 @@ assertBashSyntax(updateReleaseScript);
 
   // Verify ZERO broken local links or anchors across every page in docs/site/api/
   let verifiedLocalRefs = 0;
+  const existsCache = new Map();
+  const extIdsCache = new Map();
   for (const [fname, refs] of refsByFile.entries()) {
     for (const rawRef of refs) {
       const low = rawRef.trim().toLowerCase();
@@ -181,9 +183,21 @@ assertBashSyntax(updateReleaseScript);
       const fragPart = hashIdx >= 0 ? rawRef.slice(hashIdx + 1) : '';
       if (!pathPart) {
         assert.ok(idsByFile.get(fname).has(fragPart), `docs/site/api/${fname}: broken same-page anchor #${fragPart}`);
+      } else if (idsByFile.has(pathPart)) {
+        if (fragPart) {
+          assert.ok(
+            idsByFile.get(pathPart).has(fragPart),
+            `docs/site/api/${fname}: broken cross-page anchor ${rawRef}`,
+          );
+        }
       } else {
         const target = path.resolve(apiDir, pathPart);
-        assert.ok(fs.existsSync(target), `docs/site/api/${fname}: broken local link ${rawRef} (missing ${target})`);
+        let exists = existsCache.get(target);
+        if (exists === undefined) {
+          exists = fs.existsSync(target);
+          existsCache.set(target, exists);
+        }
+        assert.ok(exists, `docs/site/api/${fname}: broken local link ${rawRef} (missing ${target})`);
         if (fragPart && target.endsWith('.html')) {
           if (path.dirname(target) === apiDir) {
             const tbase = path.basename(target);
@@ -192,8 +206,12 @@ assertBashSyntax(updateReleaseScript);
               `docs/site/api/${fname}: broken cross-page anchor ${rawRef}`,
             );
           } else {
-            const extTxt = fs.readFileSync(target, 'utf8');
-            const extIds = new Set([...extTxt.matchAll(idRe)].map((m) => m[1]));
+            let extIds = extIdsCache.get(target);
+            if (!extIds) {
+              const extTxt = fs.readFileSync(target, 'utf8');
+              extIds = new Set([...extTxt.matchAll(idRe)].map((m) => m[1]));
+              extIdsCache.set(target, extIds);
+            }
             assert.ok(extIds.has(fragPart), `docs/site/api/${fname}: broken external anchor ${rawRef}`);
           }
         }

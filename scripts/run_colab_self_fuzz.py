@@ -239,8 +239,8 @@ def _add_tree_files(
     return added
 
 
-def discover_payload_inventory(repo_root: Path, libzed_dir: Path) -> dict[str, int]:
-    """Summarize wired `self_fuzz`, `self_fuzz_v2`, domain harness, and `libzed/src/fuzz_smt` counts."""
+def discover_payload_inventory(repo_root: Path, libzed_dir: Path) -> dict[str, Any]:
+    """Summarize wired `self_fuzz`, `self_fuzz_v2`, ECS 5-pillar generator, domain harness, and `libzed/src/fuzz_smt` counts."""
     def count_zed(p: Path) -> int:
         if not p.is_dir():
             return 0
@@ -248,6 +248,8 @@ def discover_payload_inventory(repo_root: Path, libzed_dir: Path) -> dict[str, i
 
     sf_dir = repo_root / "zed" / "tooling" / "self_fuzz"
     sf2_dir = repo_root / "zed" / "tooling" / "self_fuzz_v2"
+    ecs_gen = sf_dir / "fuzz_ecs_4_pillars_gen.zed"
+    ecs_rtg = sf_dir / "tests" / "fuzz_ecs_4_pillars_gen_rtg_tests.zed"
     domain_tests = [
         repo_root / "zed" / "lib" / "dynlib" / "tests" / "zabi_header_v1_tests.zed",
         repo_root / "zed" / "lib" / "dynlib" / "tests" / "zabi_dynlib_e2e_rtg_tests.zed",
@@ -259,6 +261,9 @@ def discover_payload_inventory(repo_root: Path, libzed_dir: Path) -> dict[str, i
     return {
         "self_fuzz_zed_files": count_zed(sf_dir),
         "self_fuzz_v2_zed_files": count_zed(sf2_dir),
+        "ecs_4_pillars_gen_wired": ecs_gen.is_file(),
+        "ecs_4_pillars_rtg_tests_wired": ecs_rtg.is_file(),
+        "live_generators": 16 if ecs_gen.is_file() else 15,
         "domain_harnesses": sum(1 for item in domain_tests if item.is_file()),
         "libzed_fuzz_smt_zed_files": count_zed(libzed_dir / "src" / "fuzz_smt"),
     }
@@ -270,11 +275,12 @@ def build_payload_tar_xz(
     zedc_path: Path,
     libzed_dir: Path,
 ) -> bytes:
-    """Create a compressed tar.xz payload with zedc, runner, rt_shim.c, self_fuzz/v2, domain harnesses, and libzed/src/fuzz_smt."""
+    """Create a compressed tar.xz payload with zedc, runner, rt_shim.c, self_fuzz/v2 (incl. fuzz_ecs_4_pillars_gen.zed), domain harnesses, and libzed/src/fuzz_smt."""
     runner = repo_root / "scripts" / "run_bootstrapped_self_fuzz.sh"
     rt_shim = repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
+    ecs_gen = repo_root / "zed" / "tooling" / "self_fuzz" / "fuzz_ecs_4_pillars_gen.zed"
     fuzz_smt_dir = libzed_dir / "src" / "fuzz_smt"
-    for req in (zedc_path, runner, rt_shim, fuzz_smt_dir):
+    for req in (zedc_path, runner, rt_shim, ecs_gen, fuzz_smt_dir):
         if not req.exists():
             raise FileNotFoundError(f"missing required payload input: {req}")
 
@@ -594,7 +600,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--skip-live-generators",
         action="store_true",
-        help="Skip 15-generator self_fuzz live corpus emitter on Colab shards",
+        help="Skip 16-generator self_fuzz live corpus emitter (incl. fuzz_ecs_4_pillars_gen.zed) on Colab shards",
     )
     ap.add_argument("--fleet-dir", default=None, help="Path to gemini-fleet directory or fleet_resources.py")
     ap.add_argument("--json", action="store_true", help="Print structured JSON output")
@@ -768,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  payload_inventory: self_fuzz={payload_inventory['self_fuzz_zed_files']} "
                 f"self_fuzz_v2={payload_inventory['self_fuzz_v2_zed_files']} "
+                f"ecs_4_pillars_gen={int(bool(payload_inventory['ecs_4_pillars_gen_wired']))} "
+                f"live_generators={payload_inventory['live_generators']} "
                 f"domain_harnesses={payload_inventory['domain_harnesses']} "
                 f"libzed_fuzz_smt={payload_inventory['libzed_fuzz_smt_zed_files']}"
             )
@@ -814,26 +822,78 @@ def main(argv: list[str] | None = None) -> int:
     )
     payload_b64 = base64.b64encode(payload_bytes).decode("ascii")
 
+    # Snapshot any pre-existing sessions with this prefix so failed/interrupted provisioning
+    # can immediately force-reap only newly created VMs (strict zero-standby billing).
+    pre_existing_sessions: set[tuple[str, str]] = set()
+    try:
+        pre_st = query_colab_status(fleet_script)
+        for entry in pre_st.get("profiles") or []:
+            if not isinstance(entry, dict):
+                continue
+            pname = str(entry.get("profile") or "")
+            for s in entry.get("sessions") or []:
+                sname = str(s.get("session") if isinstance(s, dict) else s)
+                if pname and sname.startswith(f"{args.prefix}-"):
+                    pre_existing_sessions.add((pname, sname))
+    except Exception:
+        pass
+
+    def reap_partial_provision(stdout_text: str = "") -> None:
+        to_reap: set[tuple[str, str]] = set()
+        if stdout_text:
+            try:
+                parsed = json.loads(stdout_text)
+                for item in parsed.get("created") or []:
+                    if isinstance(item, dict) and item.get("profile") and item.get("session"):
+                        to_reap.add((str(item["profile"]), str(item["session"])))
+            except Exception:
+                pass
+        try:
+            cur_st = query_colab_status(fleet_script)
+            for entry in cur_st.get("profiles") or []:
+                if not isinstance(entry, dict):
+                    continue
+                pname = str(entry.get("profile") or "")
+                for s in entry.get("sessions") or []:
+                    sname = str(s.get("session") if isinstance(s, dict) else s)
+                    if pname and sname.startswith(f"{args.prefix}-") and (pname, sname) not in pre_existing_sessions:
+                        to_reap.add((pname, sname))
+        except Exception:
+            pass
+        for prof, sess in sorted(to_reap):
+            force_reap_session(fleet_script, prof, sess)
+
     # 3. Provision High-Mem VMs (`--high-mem` is the default of `fleet_resources.py colab provision`).
-    prov = subprocess.run(
-        [
-            sys.executable,
-            str(fleet_script),
-            "colab",
-            "provision",
-            "--count",
-            str(len(shard_specs)),
-            "--max-hm-per-acct",
-            str(args.max_hm_per_acct),
-            "--prefix",
-            args.prefix,
-        ],
-        env=fleet_subprocess_env(),
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    try:
+        prov = subprocess.run(
+            [
+                sys.executable,
+                str(fleet_script),
+                "colab",
+                "provision",
+                "--count",
+                str(len(shard_specs)),
+                "--max-hm-per-acct",
+                str(args.max_hm_per_acct),
+                "--prefix",
+                args.prefix,
+            ],
+            env=fleet_subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (subprocess.TimeoutExpired, KeyboardInterrupt, Exception) as exc:
+        reap_partial_provision(getattr(exc, "stdout", "") or "")
+        print(
+            f"run_colab_self_fuzz: ERROR: colab provision aborted (all partial VMs reaped): "
+            f"{scrub_colab_output(str(exc))}",
+            file=sys.stderr,
+        )
+        return 1
+
     if prov.returncode != 0:
+        reap_partial_provision(prov.stdout or "")
         print(
             f"run_colab_self_fuzz: ERROR: colab provision failed (rc={prov.returncode}): "
             f"{scrub_colab_output(prov.stderr or prov.stdout)}",
@@ -841,11 +901,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    prov_data = json.loads(prov.stdout)
+    try:
+        prov_data = json.loads(prov.stdout)
+    except Exception as exc:
+        reap_partial_provision(prov.stdout or "")
+        print(
+            f"run_colab_self_fuzz: ERROR: invalid JSON from colab provision (partial VMs reaped): {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
     created: list[dict[str, Any]] = [
         item for item in (prov_data.get("created") or []) if isinstance(item, dict) and item.get("session")
     ]
     if not created:
+        reap_partial_provision(prov.stdout or "")
         print("run_colab_self_fuzz: ERROR: zero Colab High-Mem VMs were provisioned", file=sys.stderr)
         return 1
 
