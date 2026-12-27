@@ -9,9 +9,12 @@ import opt.codec_fuse.types.{
     CodecCarrier,
     NO_IDX,
     ProducerPlan,
+    empty_buffer_init,
+    is_const_zero,
     neutralize_1out_node,
     node_tree_uses_val,
     origin_node_id,
+    region_tree_has_impure_or_call,
 };
 import opt.cross_fn_fuse_ir.ir_util.{
     collect_subtree_regions,
@@ -24,7 +27,7 @@ import opt.cross_fn_fuse_ir.ir_util.{
     rewrite_value_in_regions,
 };
 import zir.facts.{ZirType, edge_fact_typed};
-import zir.arr.{contains_int, get_int};
+import zir.arr.{get_int};
 import zir.ir.{ZirModule, zir_const_val};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.ir_ops.{NodeKind, PrimOp, id_span_empty};
@@ -194,18 +197,168 @@ local set_val_ty(m: ZirModule, vid: ValueId, ty: ZirType) -> ZirModule {
     } else { m }
 }
 
-/// Returns `true` when [init_val] is used exclusively by [outer_node] in [enclosing] and not returned.
-init_buf_exclusive(m: ZirModule, enclosing: RegionId, outer_node: NodeId, init_val: ValueId) -> bool {
-    reg = get_region_at(m, enclosing);
-    if contains_int(reg.results, init_val) { false } else {
-        loop i {
-            initial .ok = true;
-            while i < reg.nodes.len && ok;
-            nid = reg.nodes[i];
-            if nid != outer_node && node_tree_uses_val(m, nid, init_val) {
-                ok' = false;
+local is_tracked_init(v: ValueId, init_val: ValueId, tb_a: ValueId, fb_a: ValueId) -> bool = v == init_val
+    || tb_a != NO_IDX && v == tb_a
+    || fb_a != NO_IDX && v == fb_a;
+
+/// Returns `true` when [init_val] and its branch aliases are used ONLY by the producer's init slot and
+/// optional false-branch empty return across the entire defining region subtree.
+init_buf_exclusive_all(
+    m: ZirModule,
+    init_buf_node: NodeId,
+    outer_node: NodeId,
+    f_br: #none | #some(RegionId),
+    t_br: #none | #some(RegionId),
+    theta_node: NodeId,
+    slot: int,
+    raw_init: ValueId,
+    init_val: ValueId,
+    out_idx: int,
+    g_in: #none | #some(int),
+) -> bool {
+    regs = collect_subtree_regions(m, get_node_at(m, init_buf_node).region);
+    tb_a = if raw_init != init_val then raw_init else NO_IDX;
+    fb_a = match f_br {
+        #some(fb) -> {
+            v = get_int(get_region_at(m, fb).results, out_idx, NO_IDX);
+            if v != init_val then v else NO_IDX
+        },
+        #none -> NO_IDX,
+    };
+    is_g = match (f_br, t_br) { (#some(_), #some(_)) -> true, _ -> false };
+    loop r_i {
+        initial .ok = true;
+        while r_i < regs.len && ok;
+        rid = regs[r_i];
+        reg = get_region_at(m, rid);
+        res_ok = loop j {
+            initial .rok = true;
+            while j < reg.results.len && rok;
+            if is_tracked_init(reg.results[j], init_val, tb_a, fb_a) {
+                rok' = is_g && match f_br { #some(fb) -> fb == rid, #none -> false } && j == out_idx;
             };
-        }.ok
+        }.rok;
+        ok' = res_ok
+            && loop n_i {
+                initial .nok = true;
+                while n_i < reg.nodes.len && nok;
+                nid = reg.nodes[n_i];
+                ins = node_ins(m, nid);
+                nok' = loop ii {
+                    initial .iok = true;
+                    while ii < ins.len && iok;
+                    iv = ins[ii];
+                    if is_tracked_init(iv, init_val, tb_a, fb_a) {
+                        iok' = nid == theta_node && ii == slot
+                            || is_g
+                                && nid == outer_node
+                                && iv == init_val
+                                && match g_in { #some(gi) -> gi == ii, #none -> false };
+                    };
+                }.iok;
+            }.nok;
+    }.ok
+}
+
+local is_array_len_of(m: ZirModule, val: ValueId, buf_val: ValueId) -> bool {
+    nid = origin_node_id(m, val);
+    ins = if nid != NO_IDX then node_ins(m, nid) else [];
+    nid != NO_IDX
+        && match get_node_at(m, nid).kind { #prim(#arrayLen) -> true, _ -> false }
+        && ins.len == 1
+        && ins[0] == buf_val
+}
+
+local is_nonempty_buf_pred(m: ZirModule, buf_val: ValueId, pred: ValueId) -> bool {
+    nid = origin_node_id(m, pred);
+    ins = if nid != NO_IDX then node_ins(m, nid) else [];
+    nid != NO_IDX
+        && ins.len == 2
+        && match get_node_at(m, nid).kind {
+            #prim(#lt) -> is_const_zero(m, ins[0]) && is_array_len_of(m, ins[1], buf_val),
+            #prim(#gt) -> is_array_len_of(m, ins[0], buf_val) && is_const_zero(m, ins[1]),
+            #prim(#ne) -> is_const_zero(m, ins[0]) && is_array_len_of(m, ins[1], buf_val)
+                || is_array_len_of(m, ins[0], buf_val) && is_const_zero(m, ins[1]),
+            _ -> false,
+        }
+}
+
+/// Verifies the 3-level fold `#gamma` nest's predicates, pure fallback branches, empty-array result, and
+/// single-theta non-empty branch, returning `(theta_nid, fbody, fb0_carrier, outer_out)`.
+verify_fold_gamma_shape(m: ZirModule, buf_val: ValueId, is_atom_node: NodeId, outer_gamma: NodeId) -> #none
+    | #some((NodeId, RegionId, CodecCarrier, ValueId)) {
+    ia_o = node_outs(m, is_atom_node);
+    og_i = node_ins(m, outer_gamma);
+    og_o = node_outs(m, outer_gamma);
+    if ia_o.len == 0 || og_i.len != 1 || og_o.len != 1 || og_i[0] != ia_o[0] { #none } else {
+        match gamma_branch2(m, outer_gamma) {
+            #some((ob0, ob1)) -> {
+                ob0_r = get_region_at(m, ob0);
+                ig_n = get_int(ob0_r.nodes, 1, NO_IDX);
+                ig_i = if ig_n != NO_IDX then node_ins(m, ig_n) else [];
+                ig_o = if ig_n != NO_IDX then node_outs(m, ig_n) else [];
+                if ob0_r.nodes.len < 2
+                    || region_tree_has_impure_or_call(m, ob1)
+                    || ig_i.len != 1
+                    || ig_i[0] != ia_o[0]
+                    || ig_o.len != 1
+                    || ob0_r.results.len != 1
+                    || ob0_r.results[0] != ig_o[0] { #none } else {
+                    match gamma_branch2(m, ig_n) {
+                        #some((ib0, ib1)) -> {
+                            ib0_r = get_region_at(m, ib0);
+                            fg_n = get_int(ib0_r.nodes, ib0_r.nodes.len - 1, NO_IDX);
+                            fg_i = if fg_n != NO_IDX then node_ins(m, fg_n) else [];
+                            fg_o = if fg_n != NO_IDX then node_outs(m, fg_n) else [];
+                            if fg_n == NO_IDX
+                                || region_tree_has_impure_or_call(m, ib1)
+                                || fg_i.len < 1
+                                || !is_nonempty_buf_pred(m, buf_val, fg_i[0])
+                                || fg_o.len != 1
+                                || ib0_r.results.len != 1
+                                || ib0_r.results[0] != fg_o[0] { #none } else {
+                                match gamma_branch2(m, fg_n) {
+                                    #some((fb0, fb1)) -> verify_fold_leaves(m, fg_n, fb0, fb1, og_o[0]),
+                                    #none -> #none,
+                                }
+                            }
+                        },
+                        #none -> #none,
+                    }
+                }
+            },
+            #none -> #none,
+        }
+    }
+}
+
+/// Verifies the empty-array branch [fb0] returns an empty carrier and [fb1] runs one fold `#theta`.
+local verify_fold_leaves(
+    m: ZirModule,
+    fg_n: NodeId,
+    fb0: RegionId,
+    fb1: RegionId,
+    outer_out: ValueId,
+) -> #none | #some((NodeId, RegionId, CodecCarrier, ValueId)) {
+    fb0_r = get_region_at(m, fb0);
+    fb1_r = get_region_at(m, fb1);
+    if region_tree_has_impure_or_call(m, fb0)
+        || fb0_r.results.len != 1
+        || fb1_r.nodes.len != 1
+        || fb1_r.results.len != 1 { #none } else {
+        match empty_buffer_init(m, resolve_gamma_arg(m, #some(fg_n), #some(fb0), fb0_r.results[0])) {
+            #some((_, fb0_c)) -> {
+                tn = fb1_r.nodes[0];
+                t_outs = node_outs(m, tn);
+                if t_outs.len < 2 || fb1_r.results[0] != t_outs[1] { #none } else {
+                    match get_node_at(m, tn).kind {
+                        #theta(fbody) -> #some((tn, fbody, fb0_c, outer_out)),
+                        _ -> #none,
+                    }
+                }
+            },
+            #none -> #none,
+        }
     }
 }
 
