@@ -2,17 +2,19 @@
 # Flat-Array vs. 8-Way Persistent `wtrie` Semantic Equivalence Under COW Demotion Hysteresis
 Standalone zero-trust Lean 4 formalization (zero `import`, `sorry`, `admit`, `axiom`,
 `native_decide`, `unsafe`, `partial`, warnings) of Zed's dual flat-array / 8-way persistent
-`wtrie` representation and delayed COW demotion hysteresis (`rt_shim.c`: `s1_arr_flat_to_wtrie`,
-`s1_wtrie_at_meta`, `s1_wtrie_set_slow`, `s1_arr_decay_shared_cow`, `s1_arr_set_checked_rc_slow`,
-`s1_arr_trie_to_flat_inplace`).
+`wtrie` representation and delayed COW demotion hysteresis (`rt_shim.c`: `S1_WLEAF_BITS = 7`,
+`S1_WLEAF_N = 128`, `S1_ARR_COW_HYST_MAX_LEN = 8192`, `S1_ARR_COW_HYST_STRIKES = 3`,
+`s1_arr_cow_should_promote`, `s1_arr_cow_record_strike`, `s1_arr_flat_to_wtrie`).
 -/
-
 namespace W106WtrieHysteresisEquivSound
-
 /-! ## 1. Runtime Constants & Delayed COW Hysteresis Parameters -/
-
-def WLEAF_N : Nat := 512   -- 2^9 scalar int64 slots per wide leaf (4 KiB page)
-def WINNER_N : Nat := 8    -- 2^3 children per inner node (64 B cache line)
+def WLEAF_BITS : Nat := 7            -- S1_WLEAF_BITS = 7u
+def WLEAF_N : Nat := 128             -- S1_WLEAF_N = 1 << 7 (128 scalar int64s per wide leaf)
+def WINNER_N : Nat := 8              -- S1_WINNER_N = 8 (2^3 children per inner node)
+def COW_PROMOTE_MIN_LEN : Nat := 512 -- flat arrays <= 512 never promote to wtrie
+def COW_HYST_MAX_LEN : Nat := 8192   -- S1_ARR_COW_HYST_MAX_LEN = 8192LL
+def COW_HYST_STRIKES : Nat := 3      -- S1_ARR_COW_HYST_STRIKES = 3u
+theorem wleaf_n_eq_pow : WLEAF_N = 2 ^ WLEAF_BITS := rfl
 def subCap (steps : Nat) : Nat := WLEAF_N * WINNER_N ^ steps
 theorem subCap_zero : subCap 0 = WLEAF_N := by simp [subCap]
 theorem subCap_succ (s : Nat) : subCap (s + 1) = subCap s * WINNER_N := by
@@ -26,6 +28,10 @@ theorem cowProbation_bounds (len : Nat) : 16 ≤ cowProbation len ∧ cowProbati
   · omega
   · split <;> omega
 def initFlattenCd (len : Nat) : Nat := cowProbation len
+def cowStrikeLimit (len : Nat) (elemRc : Bool) : Nat := if !elemRc && len ≤ COW_HYST_MAX_LEN then COW_HYST_STRIKES else 1
+def cowShouldPromote (len : Nat) (sc : Bool) (strikes : Nat) (elemRc : Bool) : Bool :=
+  if len ≤ COW_PROMOTE_MIN_LEN || !sc then false else decide (strikes ≥ cowStrikeLimit len elemRc)
+def recordStrike (prev : Nat) : Nat := if prev < 15 then prev + 1 else 15
 def decaySharedCow (sc : Bool) (prob : Nat) : Bool × Nat :=
   if sc then if prob ≥ 2 then (true, prob - 1) else (false, 0) else (false, 0)
 def decaySharedCowN : Nat → Bool → Nat → Bool × Nat
@@ -40,9 +46,7 @@ theorem decaySharedCowN_clears (prob : Nat) (h : 0 < prob) :
     | succ m =>
         have hs : decaySharedCow true (m + 2) = (true, m + 1) := by simp [decaySharedCow]
         rw [decaySharedCowN, hs]; exact ih (Nat.succ_pos m)
-
 /-! ## 2. Chunking & 8-Way Persistent Wide-Trie (`WNode`) -/
-
 def chunksOfAux (k : Nat) : Nat → List Int → List (List Int)
   | 0, _ => [] | _, [] => []
   | fuel + 1, xs => if k = 0 then [xs] else xs.take k :: chunksOfAux k fuel (xs.drop k)
@@ -320,63 +324,62 @@ private theorem stepsForLenAux_le (len fuel s : Nat) (h : len ≤ s + fuel + 1) 
                  · exact ih (s + 1) (by omega)
 theorem len_le_subCap_stepsForLen (len : Nat) : len ≤ subCap (stepsForLen len) :=
   stepsForLenAux_le len len 0 (by omega)
-
 /-! ## 3. Dual Flat / 8-Way `wtrie` State Machine Under COW Hysteresis -/
-
 inductive ArrRep where
-  | flat (data : List Int) (sharedCow : Bool) (probation : Nat)
+  | flat (data : List Int) (sharedCow : Bool) (probation : Nat) (strikes : Nat)
   | wtrie (len : Nat) (steps : Nat) (root : WNode) (flattenCd : Nat)
 def ArrRep.model : ArrRep → List Int
-  | .flat data _ _ => data | .wtrie _ _ root _ => root.toList
+  | .flat data _ _ _ => data | .wtrie _ _ root _ => root.toList
 def ArrRep.wf : ArrRep → Prop
-  | .flat _ _ _ => True | .wtrie len steps root _ => WNodeWf steps root ∧ root.toList.length = len
+  | .flat _ _ _ _ => True | .wtrie len steps root _ => WNodeWf steps root ∧ root.toList.length = len
 def ArrRep.len : ArrRep → Nat
-  | .flat data _ _ => data.length | .wtrie len _ _ _ => len
+  | .flat data _ _ _ => data.length | .wtrie len _ _ _ => len
 def ArrRep.at : ArrRep → Nat → Option Int
-  | .flat data _ _, idx => data[idx]? | .wtrie _ steps root _, idx => root.at steps idx
+  | .flat data _ _ _, idx => data[idx]? | .wtrie _ steps root _, idx => root.at steps idx
 def ArrRep.isFlat : ArrRep → Bool
-  | .flat _ _ _ => true | .wtrie _ _ _ _ => false
+  | .flat _ _ _ _ => true | .wtrie _ _ _ _ => false
 def flatToWtrie (data : List Int) : ArrRep :=
   let s := stepsForLen data.length; .wtrie data.length s (buildNode s data) (initFlattenCd data.length)
-def wtrieToFlat (root : WNode) : ArrRep := .flat root.toList false 0
+def wtrieToFlat (root : WNode) : ArrRep := .flat root.toList false 0 0
 theorem flatToWtrie_wf (data : List Int) : (flatToWtrie data).wf := by
   have h := buildNode_wf_and_toList (stepsForLen data.length) data (len_le_subCap_stepsForLen data.length)
   exact ⟨h.1, by rw [h.2]⟩
 theorem flatToWtrie_model (data : List Int) : (flatToWtrie data).model = data :=
   (buildNode_wf_and_toList (stepsForLen data.length) data (len_le_subCap_stepsForLen data.length)).2
-def ArrRep.set (r : ArrRep) (rc idx : Nat) (val : Int) : ArrRep :=
+def ArrRep.set (r : ArrRep) (rc idx : Nat) (val : Int) (elemRc : Bool := false) : ArrRep :=
   match r with
-  | .flat data sc prob =>
-      if idx ≥ data.length then .flat data sc prob
+  | .flat data sc prob strikes =>
+      if idx ≥ data.length then .flat data sc prob strikes
       else if data[idx]? = some val then
-        if rc = 1 then let p := decaySharedCow sc prob; .flat data p.1 p.2 else .flat data sc prob
-      else if rc = 1 then let p := decaySharedCow sc prob; .flat (data.set idx val) p.1 p.2
-      else if data.length > WLEAF_N ∧ sc = true then
+        if rc = 1 then let p := decaySharedCow sc prob; .flat data p.1 p.2 (if p.1 then strikes else 0)
+        else .flat data sc prob strikes
+      else if rc = 1 then let p := decaySharedCow sc prob; .flat (data.set idx val) p.1 p.2 (if p.1 then strikes else 0)
+      else if cowShouldPromote data.length sc strikes elemRc then
         let s := stepsForLen data.length
         .wtrie data.length s ((buildNode s data).set s idx val) (initFlattenCd data.length)
-      else .flat (data.set idx val) (decide (data.length > WLEAF_N))
-        (if data.length > WLEAF_N then cowProbation data.length else 0)
+      else let big := data.length > COW_PROMOTE_MIN_LEN
+        .flat (data.set idx val) (decide big) (if big then cowProbation data.length else 0)
+          (if big then recordStrike (if sc then strikes else 0) else 0)
   | .wtrie len steps root cd =>
       if idx ≥ len then .wtrie len steps root cd
-      else if rc = 1 ∧ cd = 0 then .flat (root.toList.set idx val) false 0
+      else if rc = 1 ∧ cd = 0 then .flat (root.toList.set idx val) false 0 0
       else .wtrie len steps (root.set steps idx val) (if rc = 1 then cd - 1 else initFlattenCd len)
-
 /-! ## 4. Semantic Equivalence, Trace Refinement & Hysteresis Modes -/
-
 theorem ArrRep.len_eq_model {r : ArrRep} (hwf : r.wf) : r.len = r.model.length := by
-  cases r with | flat _ _ _ => rfl | wtrie _ _ _ _ => exact hwf.2.symm
+  cases r with | flat _ _ _ _ => rfl | wtrie _ _ _ _ => exact hwf.2.symm
 theorem ArrRep.at_eq_model {r : ArrRep} (hwf : r.wf) (idx : Nat) : r.at idx = r.model[idx]? := by
-  cases r with | flat _ _ _ => rfl | wtrie _ _ _ _ => exact WNode.at_eq_toList hwf.1 idx
+  cases r with | flat _ _ _ _ => rfl | wtrie _ _ _ _ => exact WNode.at_eq_toList hwf.1 idx
 private theorem list_set_eq_self_of_getElem? {xs : List Int} {idx : Nat} {val : Int}
     (h : xs[idx]? = some val) : xs.set idx val = xs := by
   apply List.ext_getElem (by simp); intro j _ hj2; by_cases hjeq : j = idx
   · subst hjeq; rw [List.getElem_set_self]
     rw [List.getElem?_eq_getElem hj2] at h; exact (Option.some.inj h).symm
   · rw [List.getElem_set_ne (Ne.symm hjeq)]
-theorem ArrRep.set_wf_and_model {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) :
-    (r.set rc idx val).wf ∧ (r.set rc idx val).model = r.model.set idx val := by
+theorem ArrRep.set_wf_and_model {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int)
+    (elemRc : Bool := false) :
+    (r.set rc idx val elemRc).wf ∧ (r.set rc idx val elemRc).model = r.model.set idx val := by
   cases r with
-  | flat data sc prob =>
+  | flat data sc prob strikes =>
       simp only [ArrRep.set]; split
       · next hge => exact ⟨trivial, (List.set_eq_of_length_le hge).symm⟩
       · split
@@ -397,22 +400,20 @@ theorem ArrRep.set_wf_and_model {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : 
         · exact ⟨trivial, rfl⟩
         · have hs := WNode.set_wf_and_toList hw idx val
           exact ⟨⟨hs.1, by rw [hs.2, List.length_set, hlen]⟩, hs.2⟩
-theorem ArrRep.set_wf {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) :
-    (r.set rc idx val).wf := (ArrRep.set_wf_and_model hwf rc idx val).1
-theorem ArrRep.set_model {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) :
-    (r.set rc idx val).model = r.model.set idx val := (ArrRep.set_wf_and_model hwf rc idx val).2
-theorem ArrRep.set_len {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) :
-    (r.set rc idx val).len = r.len := by
-  rw [ArrRep.len_eq_model (ArrRep.set_wf hwf rc idx val),
-      ArrRep.set_model hwf rc idx val, List.length_set, ← ArrRep.len_eq_model hwf]
+theorem ArrRep.set_wf {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) (e : Bool := false) : (r.set rc idx val e).wf := (ArrRep.set_wf_and_model hwf rc idx val e).1
+theorem ArrRep.set_model {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) (e : Bool := false) : (r.set rc idx val e).model = r.model.set idx val := (ArrRep.set_wf_and_model hwf rc idx val e).2
+theorem ArrRep.set_len {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int) (elemRc : Bool := false) :
+    (r.set rc idx val elemRc).len = r.len := by
+  rw [ArrRep.len_eq_model (ArrRep.set_wf hwf rc idx val elemRc),
+      ArrRep.set_model hwf rc idx val elemRc, List.length_set, ← ArrRep.len_eq_model hwf]
 theorem ArrRep.set_at_same {r : ArrRep} (hwf : r.wf) (rc idx : Nat) (val : Int)
-    (hlt : idx < r.len) : (r.set rc idx val).at idx = some val := by
-  rw [ArrRep.at_eq_model (ArrRep.set_wf hwf rc idx val), ArrRep.set_model hwf]
+    (hlt : idx < r.len) (elemRc : Bool := false) : (r.set rc idx val elemRc).at idx = some val := by
+  rw [ArrRep.at_eq_model (ArrRep.set_wf hwf rc idx val elemRc), ArrRep.set_model hwf rc idx val elemRc]
   have hlt' : idx < r.model.length := by rw [← ArrRep.len_eq_model hwf]; exact hlt
   rw [List.getElem?_eq_getElem (by simpa [List.length_set] using hlt'), List.getElem_set_self]
 theorem ArrRep.set_at_other {r : ArrRep} (hwf : r.wf) (rc idx j : Nat) (val : Int)
-    (hne : j ≠ idx) : (r.set rc idx val).at j = r.at j := by
-  rw [ArrRep.at_eq_model (ArrRep.set_wf hwf rc idx val), ArrRep.set_model hwf, ArrRep.at_eq_model hwf]
+    (hne : j ≠ idx) (elemRc : Bool := false) : (r.set rc idx val elemRc).at j = r.at j := by
+  rw [ArrRep.at_eq_model (ArrRep.set_wf hwf rc idx val elemRc), ArrRep.set_model hwf rc idx val elemRc, ArrRep.at_eq_model hwf]
   by_cases hj : j < r.model.length
   · rw [List.getElem?_eq_getElem (by simpa [List.length_set] using hj),
         List.getElem?_eq_getElem hj, List.getElem_set_ne (Ne.symm hne)]
@@ -438,23 +439,43 @@ theorem execTrace_refines_spec (r : ArrRep) (ops : List TraceOp) (hwf : r.wf) :
       exact ⟨h2.1, by rw [execTrace, h2.2.1, h1.2, specTrace],
              by rw [execTrace, h2.2.2, ArrRep.set_len hwf op.rc op.idx op.val]⟩
 theorem transient_rc2_stays_flat (data : List Int) (idx : Nat) (val : Int)
-    (hbig : data.length > WLEAF_N) (hlt : idx < data.length) (hdiff : data[idx]? ≠ some val) :
-    (ArrRep.flat data false 0).set 2 idx val =
-      ArrRep.flat (data.set idx val) true (cowProbation data.length) := by
-  have hnotge : ¬ idx ≥ data.length := Nat.not_le_of_lt hlt; simp [ArrRep.set, hnotge, hdiff, hbig]
-theorem sustained_shared_demotes_wtrie (data : List Int) (prob rc idx : Nat) (val : Int)
-    (hbig : data.length > WLEAF_N) (hlt : idx < data.length) (hrc : rc ≥ 2)
+    (hbig : data.length > COW_PROMOTE_MIN_LEN) (hlt : idx < data.length) (hdiff : data[idx]? ≠ some val) :
+    (ArrRep.flat data false 0 0).set 2 idx val false =
+      ArrRep.flat (data.set idx val) true (cowProbation data.length) 1 := by
+  have hnotge : ¬ idx ≥ data.length := Nat.not_le_of_lt hlt
+  simp [ArrRep.set, cowShouldPromote, recordStrike, hnotge, hdiff, hbig]
+/-- Scalar flat arrays in `(512, 8192]` stay flat while `strikes < COW_HYST_STRIKES` (3). -/
+theorem scalar_hysteresis_stays_flat (data : List Int) (prob strikes rc idx : Nat) (val : Int)
+    (hbig : data.length > COW_PROMOTE_MIN_LEN) (hcap : data.length ≤ COW_HYST_MAX_LEN)
+    (hstr : strikes < COW_HYST_STRIKES) (hlt : idx < data.length) (hrc : rc ≥ 2)
     (hdiff : data[idx]? ≠ some val) :
-    ((ArrRep.flat data true prob).set rc idx val).isFlat = false ∧
-    ((ArrRep.flat data true prob).set rc idx val).model = data.set idx val := by
+    ((ArrRep.flat data true prob strikes).set rc idx val false).isFlat = true := by
   have hnotge : ¬ idx ≥ data.length := Nat.not_le_of_lt hlt
   have hrc1 : rc ≠ 1 := by omega
-  refine ⟨by simp [ArrRep.set, hnotge, hdiff, hrc1, hbig, ArrRep.isFlat],
-          ArrRep.set_model (r := ArrRep.flat data true prob) trivial rc idx val⟩
+  have hnp : cowShouldPromote data.length true strikes false = false := by
+    unfold cowShouldPromote cowStrikeLimit COW_PROMOTE_MIN_LEN COW_HYST_MAX_LEN COW_HYST_STRIKES at *
+    have h1 : ¬ data.length ≤ 512 := by omega
+    have h2 : ¬ strikes ≥ 3 := by omega
+    simp [h1, hcap, h2]
+  simp [ArrRep.set, hnotge, hdiff, hrc1, hnp, ArrRep.isFlat]
+/-- Once `strikes ≥ cowStrikeLimit len elemRc`, the next shared write promotes to `wtrie`. -/
+theorem sustained_shared_demotes_wtrie (data : List Int) (prob strikes rc idx : Nat) (val : Int)
+    (elemRc : Bool) (hbig : data.length > COW_PROMOTE_MIN_LEN)
+    (hstr : strikes ≥ cowStrikeLimit data.length elemRc) (hlt : idx < data.length) (hrc : rc ≥ 2)
+    (hdiff : data[idx]? ≠ some val) :
+    ((ArrRep.flat data true prob strikes).set rc idx val elemRc).isFlat = false ∧
+    ((ArrRep.flat data true prob strikes).set rc idx val elemRc).model = data.set idx val := by
+  have hnotge : ¬ idx ≥ data.length := Nat.not_le_of_lt hlt
+  have hrc1 : rc ≠ 1 := by omega
+  have hp : cowShouldPromote data.length true strikes elemRc = true := by
+    unfold cowShouldPromote; have h1 : ¬ data.length ≤ COW_PROMOTE_MIN_LEN := by omega
+    simp [h1, hstr]
+  refine ⟨by simp [ArrRep.set, hnotge, hdiff, hrc1, hp, ArrRep.isFlat],
+          ArrRep.set_model (r := ArrRep.flat data true prob strikes) trivial rc idx val elemRc⟩
 theorem wtrie_reflatten_restores_flat (len steps : Nat) (root : WNode) (idx : Nat) (val : Int)
     (hlt : idx < len) :
     (ArrRep.wtrie len steps root 0).set 1 idx val =
-      ArrRep.flat (root.toList.set idx val) false 0 := by
+      ArrRep.flat (root.toList.set idx val) false 0 0 := by
   have hnotge : ¬ idx ≥ len := Nat.not_le_of_lt hlt; simp [ArrRep.set, hnotge]
 theorem persistent_branch_noninterference {r : ArrRep} (hwf : r.wf) (i1 i2 j : Nat) (v1 v2 : Int) :
     (r.set 2 i1 v1).at j = (r.model.set i1 v1)[j]? ∧
@@ -462,9 +483,7 @@ theorem persistent_branch_noninterference {r : ArrRep} (hwf : r.wf) (i1 i2 j : N
   refine ⟨?_, ?_, ArrRep.at_eq_model hwf j⟩
   · rw [ArrRep.at_eq_model (ArrRep.set_wf hwf 2 i1 v1), ArrRep.set_model hwf]
   · rw [ArrRep.at_eq_model (ArrRep.set_wf hwf 2 i2 v2), ArrRep.set_model hwf]
-
 /-! ## 5. Negative-Control Counterexamples -/
-
 theorem neg_underfilled_child_breaks_lookup :
     ∃ n : WNode, ¬ WNodeWf 1 n ∧ n.at 1 1 ≠ n.toList[1]? := by
   refine ⟨WNode.inner [WNode.leaf [10], WNode.leaf [20]], ?_, ?_⟩
@@ -473,5 +492,6 @@ theorem neg_underfilled_child_breaks_lookup :
 theorem neg_wrong_steps_breaks_lookup :
     ∃ n : WNode, WNodeWf 0 n ∧ n.at 1 0 ≠ n.toList[0]? := by
   refine ⟨WNode.leaf [42], by simp [WNodeWf, WLEAF_N], by simp [WNode.at, WNode.toList]⟩
-
+/-- Counterexample for the L35 bug: len=1000, sc=true, strikes=1 does NOT promote scalar arrays. -/
+theorem neg_l35_len1000_strike1_no_promote : cowShouldPromote 1000 true 1 false = false ∧ cowShouldPromote 1000 true 3 false = true ∧ cowShouldPromote 9000 true 1 false = true := by decide
 end W106WtrieHysteresisEquivSound
