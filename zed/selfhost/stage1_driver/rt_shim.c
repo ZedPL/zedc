@@ -10376,6 +10376,18 @@ drop_act:;
     s1_int_drop_slow(v);
 }
 
+/* Polymorphic #any RC dup/drop for generic type-variable values (C106). */
+void s1_any_rc_dup(int64_t w) {
+    if (s1_is_bi(w)) { s1_int_dup(w); return; }
+    if (s1_is_live_heap_obj(w)) { s1_rc_dup(w); }
+}
+
+void s1_any_rc_drop(int64_t w) {
+    if (s1_is_bi(w)) { s1_int_drop(w); return; }
+    if (s1_is_live_heap_obj(w)) { s1_rc_drop(w); }
+}
+
+
 static S1_NOINLINE void s1_bi_too_many_abort(void) {
     fprintf(stderr, "zed-s1-rt: too many big integers\n");
     fflush(stdout);
@@ -13333,8 +13345,10 @@ int64_t s1_arr_where_map_rc(int64_t arr_ptr, int64_t clo_ptr, int64_t none_tag, 
                 && !(s1_hdr_aux(rh) == S1_PAIR_NONE && s1_hdr_hi48(rh) == S1_PAIR_HI_RANGE)) {
                 const int64_t *pw = (const int64_t *)(uintptr_t)res;
                 if (pw[0] != none_tag) {
-                    int64_t v = pw[0] == 0 ? pw[1] : res;
-                    int v_rc = (pw[0] == 0) ? ((out_rc != 0) || s1_pair_w1_is_rc(rh, pw)) : 1;
+                    int keep_boxed = (out_rc & 2) != 0;
+                    int64_t v = (!keep_boxed && pw[0] == 0) ? pw[1] : res;
+                    int v_rc = (!keep_boxed && pw[0] == 0)
+                        ? (((out_rc & 1) != 0) || s1_pair_w1_is_rc(rh, pw)) : 1;
                     s1_dup_elem(v, (uint32_t)v_rc);
                     out = s1_arr_push_rc(out, v, v_rc);
                 }
