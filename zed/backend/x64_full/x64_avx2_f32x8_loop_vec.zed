@@ -1,0 +1,494 @@
+//! Pure-Zed x86-64 AVX2 8-wide (`ymm`) & SSE2 4-wide (`xmm`) packed `f32` loop auto-vectorizer, kernel
+//! emitter, and bit-exact software `f32` simulator (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Plans and emits verified machine bytes for `axpy`, `dot`, `vec_add`, `vec_mul`, and `transform_vec4`
+//! across 8-wide AVX2 (`ymm`), 4-wide VEX/SSE (`xmm`), and scalar `*ss` (`movss`/`addss`/`mulss`) `n mod 8`
+//! epilogues, then executes decoded machine bytes in a software IEEE-754 binary32 simulator.
+
+PortCaps = [];
+
+import inst.{REG};
+import isa_tiers.{FEAT, isa_has_features};
+import x64_avx2_f32x8.{
+    F32EncErr,
+    F32Inst,
+    F32Width,
+    f32_decode_stream,
+    f32_encode_seq,
+    f32_mem,
+    f32_rrr,
+    f32_ss_mem,
+    f32_ss_rr,
+    f32_vzeroupper,
+};
+
+// --- 1. IEEE-754 Binary32 (`f32`) Rounding, Bit Conversion, & Arithmetic ---
+
+local F32B = {
+    #qnan -> 2143289344,
+    #pos_inf -> 2139095040,
+    #sign_bit -> 2147483648,
+    #exp_shift -> 23,
+    #exp_mask -> 255,
+    #mant_mask -> 8388607,
+    #hidden_bit -> 8388608,
+    #carry_bit -> 16777216,
+    #exp_bias -> 127,
+    #exp_max -> 127,
+    #exp_min -> -126,
+    #sub_min -> -149,
+    #lanes8 -> 8,
+    #lanes4 -> 4,
+    #reg_slots -> 128,
+    #f32_bytes -> 4,
+    #sqrt_iters -> 10,
+};
+
+local pow2_f64(exp: int) -> f64 {
+    (n, step) = if exp >= 0 then (exp, 2.0) else (0 - exp, 0.5);
+    loop i {
+        initial .v = 1.0;
+        while i < n;
+        v' = v * step;
+    }.v
+}
+
+local rne_u24(scaled: f64) -> int {
+    q = int(scaled);
+    rem = scaled - f64(q);
+    if rem > 0.5 || rem == 0.5 && bitAnd(q, 1) == 1 then q + 1 else q
+}
+
+/// Converts an `f64` to its exact IEEE-754 binary32 (`u32`) bit pattern (round-to-nearest-even).
+f32_to_u32(x: f64) -> int = if x != x { F32B[#qnan] } else if x == 0.0 {
+    if 1.0 / x < 0.0 then F32B[#sign_bit] else 0
+} else {
+    sb = if x < 0.0 then F32B[#sign_bit] else 0;
+    ax = if x < 0.0 then 0.0 - x else x;
+    if ax == 1.0 / 0.0 { bitOr(sb, F32B[#pos_inf]) } else {
+        st2 = loop k {
+            initial .m = ax;
+            initial .e = 0;
+            while (m >= 2.0 || m < 1.0) && k < 1024;
+            m' = if m >= 2.0 then m * 0.5 else m * 2.0;
+            e' = if m >= 2.0 then e + 1 else e - 1;
+        };
+        if st2.e > F32B[#exp_max] { bitOr(sb, F32B[#pos_inf]) } else if st2.e < F32B[#exp_min] {
+            if st2.e < F32B[#sub_min] - 1 { sb } else {
+                q = rne_u24(ax * pow2_f64(0 - F32B[#sub_min]));
+                if q >= F32B[#hidden_bit] then bitOr(sb, shl(1, F32B[#exp_shift])) else bitOr(sb, q)
+            }
+        } else {
+            q0 = rne_u24(st2.m * 8388608.0);
+            (q1, e1) = if q0 >= F32B[#carry_bit] then (F32B[#hidden_bit], st2.e + 1) else (q0, st2.e);
+            if e1 > F32B[#exp_max] { bitOr(sb, F32B[#pos_inf]) } else {
+                bitOr(sb, bitOr(shl(e1 + F32B[#exp_bias], F32B[#exp_shift]), bitAnd(q1, F32B[#mant_mask])))
+            }
+        }
+    }
+};
+
+/// Reconstructs the exact `f64` value represented by an IEEE-754 binary32 (`u32`) bit pattern.
+f32_from_u32(bits: int) -> f64 {
+    neg = bitAnd(bits, F32B[#sign_bit]) != 0;
+    exp = bitAnd(shr(bits, F32B[#exp_shift]), F32B[#exp_mask]);
+    frac = bitAnd(bits, F32B[#mant_mask]);
+    if exp == F32B[#exp_mask] {
+        if frac != 0 then 0.0 / 0.0 else if neg then -1.0 / 0.0 else 1.0 / 0.0
+    } else if exp == 0 {
+        v = f64(frac) * pow2_f64(F32B[#sub_min]);
+        if neg then 0.0 - v else v
+    } else {
+        v = f64(F32B[#hidden_bit] + frac) * pow2_f64(exp - F32B[#exp_bias] - F32B[#exp_shift]);
+        if neg then 0.0 - v else v
+    }
+}
+
+/// Rounds [x] to exact IEEE-754 single-precision `f32`.
+f32_round(x: f64) -> f64 = f32_from_u32(f32_to_u32(x));
+
+f32_add(a: f64, b: f64) -> f64 = f32_round(f32_round(a) + f32_round(b));
+
+f32_sub(a: f64, b: f64) -> f64 = f32_round(f32_round(a) - f32_round(b));
+
+f32_mul(a: f64, b: f64) -> f64 = f32_round(f32_round(a) * f32_round(b));
+
+f32_div(a: f64, b: f64) -> f64 = f32_round(f32_round(a) / f32_round(b));
+
+f32_fma(a: f64, b: f64, c: f64) -> f64 = f32_round(f32_round(a) * f32_round(b) + f32_round(c));
+
+f32_sqrt(x: f64) -> f64 {
+    r = f32_round(x);
+    if r < 0.0 || r != r { 0.0 / 0.0 } else if r == 0.0 || r == 1.0 / 0.0 { r } else {
+        f32_round(
+            loop i {
+                initial .g = if r > 1.0 then r * 0.5 else 1.0;
+                while i < F32B[#sqrt_iters];
+                g' = 0.5 * (g + r / g);
+            }.g,
+        )
+    }
+}
+
+// --- 2. Kernel Spec, Auto-Vectorizer Planner, & Machine-Byte Emitter ---
+
+/// Packed `f32` loop kernels supported by `x64_avx2_f32x8_loop_vec.zed`.
+type F32KernelKind = #axpy | #dot | #vecAdd | #vecMul | #transformVec4;
+
+/// Auto-vectorization input descriptor for packed `f32` loops.
+struct F32LoopSpec {
+    kind: F32KernelKind,
+    n: int,
+    width: F32Width,
+    host_features: int,
+    cryptosafe: bool,
+    allow_approx: bool,
+}
+
+/// Planned and byte-encoded packed `f32` loop kernel with vector body and scalar `*ss` epilogue.
+struct F32KernelPlan {
+    kind: F32KernelKind,
+    width: F32Width,
+    lanes: int,
+    vec_iters: int,
+    tail_iters: int,
+    uses_fma: bool,
+    needs_vzeroupper: bool,
+    vec_insts: [F32Inst],
+    tail_insts: [F32Inst],
+    vec_code: [int],
+    tail_code: [int],
+}
+
+local build_xform_vec(w: F32Width, fma: bool) -> [F32Inst] {
+    s = if w is #vex256 then 32 else 16;
+    init = [
+        f32_mem(#vmovupsLd, w, 4, REG[#rcx], 0),
+        f32_mem(#vmovupsLd, w, 0, REG[#rsi], 0),
+        f32_rrr(#vmulps, w, 0, 0, 4),
+    ];
+    body = loop c {
+        initial .xs = init;
+        while c < 3;
+        off = (c + 1) * s;
+        ld = xs
+            .push(f32_mem(#vmovupsLd, w, 5 + c, REG[#rcx], off))
+            .push(f32_mem(#vmovupsLd, w, 1 + c, REG[#rsi], off));
+        xs' = if fma { ld.push(f32_rrr(#vfmadd231ps, w, 0, 1 + c, 5 + c)) } else {
+            ld.push(f32_rrr(#vmulps, w, 1 + c, 1 + c, 5 + c)).push(f32_rrr(#vaddps, w, 0, 0, 1 + c))
+        };
+    }.xs;
+    body.push(f32_mem(#vmovupsSt, w, 0, REG[#rdi], 0))
+}
+
+local build_vec_insts(kind: F32KernelKind, w: F32Width, fma: bool) -> [F32Inst] {
+    is_vex = w is #vex256 || w is #vex128;
+    core = if kind is #vecAdd || kind is #vecMul {
+        [
+            f32_mem(#vmovupsLd, w, 0, REG[#rsi], 0),
+            f32_mem(#vmovupsLd, w, 1, REG[#rdx], 0),
+            f32_rrr(if kind is #vecAdd then #vaddps else #vmulps, w, 0, 0, 1),
+            f32_mem(#vmovupsSt, w, 0, REG[#rdi], 0),
+        ]
+    } else {
+        match kind {
+            #axpy -> {
+                a_ld = f32_mem(if is_vex then #vbroadcastssMem else #vmovupsLd, w, 2, REG[#rcx], 0);
+                if fma {
+                    [
+                        a_ld,
+                        f32_mem(#vmovupsLd, w, 1, REG[#rsi], 0),
+                        f32_mem(#vmovupsLd, w, 0, REG[#rdx], 0),
+                        f32_rrr(#vfmadd231ps, w, 0, 2, 1),
+                        f32_mem(#vmovupsSt, w, 0, REG[#rdi], 0),
+                    ]
+                } else {
+                    [
+                        a_ld,
+                        f32_mem(#vmovupsLd, w, 0, REG[#rsi], 0),
+                        f32_rrr(#vmulps, w, 0, 0, 2),
+                        f32_mem(#vmovupsLd, w, 1, REG[#rdx], 0),
+                        f32_rrr(#vaddps, w, 0, 0, 1),
+                        f32_mem(#vmovupsSt, w, 0, REG[#rdi], 0),
+                    ]
+                }
+            },
+            #dot -> if fma {
+                [
+                    f32_mem(#vmovupsLd, w, 1, REG[#rsi], 0),
+                    f32_mem(#vmovupsLd, w, 2, REG[#rdx], 0),
+                    f32_rrr(#vfmadd231ps, w, 0, 1, 2),
+                ]
+            } else {
+                [
+                    f32_mem(#vmovupsLd, w, 1, REG[#rsi], 0),
+                    f32_mem(#vmovupsLd, w, 2, REG[#rdx], 0),
+                    f32_rrr(#vmulps, w, 1, 1, 2),
+                    f32_mem(#vmovupsSt, w, 1, REG[#rdi], 0),
+                ]
+            },
+            _ -> build_xform_vec(w, fma),
+        }
+    };
+    if w is #vex256 then core.push(f32_vzeroupper()) else core
+}
+
+local build_tail_insts(kind: F32KernelKind) -> [F32Inst] = if kind is #vecAdd || kind is #vecMul {
+    [
+        f32_ss_mem(#movssLd, 0, REG[#rsi], 0),
+        f32_ss_mem(#movssLd, 1, REG[#rdx], 0),
+        f32_ss_rr(if kind is #vecAdd then #addss else #mulss, 0, 1),
+        f32_ss_mem(#movssSt, 0, REG[#rdi], 0),
+    ]
+} else {
+    match kind {
+        #axpy -> [
+            f32_ss_mem(#movssLd, 2, REG[#rcx], 0),
+            f32_ss_mem(#movssLd, 0, REG[#rsi], 0),
+            f32_ss_rr(#mulss, 0, 2),
+            f32_ss_mem(#movssLd, 1, REG[#rdx], 0),
+            f32_ss_rr(#addss, 0, 1),
+            f32_ss_mem(#movssSt, 0, REG[#rdi], 0),
+        ],
+        #dot -> [
+            f32_ss_mem(#movssLd, 1, REG[#rsi], 0),
+            f32_ss_mem(#movssLd, 2, REG[#rdx], 0),
+            f32_ss_rr(#mulss, 1, 2),
+            f32_ss_rr(#addss, 0, 1),
+        ],
+        _ -> {
+            init = [
+                f32_ss_mem(#movssLd, 0, REG[#rsi], 0),
+                f32_ss_mem(#movssLd, 1, REG[#rcx], 0),
+                f32_ss_rr(#mulss, 0, 1),
+            ];
+            loop c {
+                initial .xs = init;
+                while c < 3;
+                xs' = xs
+                    .push(f32_ss_mem(#movssLd, 2, REG[#rsi], (c + 1) * 4))
+                    .push(f32_ss_mem(#movssLd, 3, REG[#rcx], (c + 1) * 16))
+                    .push(f32_ss_rr(#mulss, 2, 3))
+                    .push(f32_ss_rr(#addss, 0, 2));
+            }.xs.push(f32_ss_mem(#movssSt, 0, REG[#rdi], 0))
+        },
+    }
+};
+
+/// Plans and encodes a packed `f32` loop kernel (`ymm` 8-wide or `xmm` 4-wide) with scalar `*ss` epilogue.
+f32_plan_and_emit_kernel(spec: F32LoopSpec) -> F32KernelPlan | F32EncErr {
+    if spec.width is #scalarSs || spec.n < 0 { #invalidInst } else {
+        lanes = if spec.width is #vex256 then F32B[#lanes8] else F32B[#lanes4];
+        is_vex = spec.width is #vex256 || spec.width is #vex128;
+        uses_fma = spec.allow_approx
+            && is_vex
+            && isa_has_features(spec.host_features, FEAT[#fma])
+            && (spec.kind is #axpy || spec.kind is #dot || spec.kind is #transformVec4);
+        vi = build_vec_insts(spec.kind, spec.width, uses_fma);
+        ti = build_tail_insts(spec.kind);
+        match f32_encode_seq([], vi, spec.host_features, spec.cryptosafe, spec.allow_approx) {
+            (e is F32EncErr) -> e,
+            vc -> match f32_encode_seq([], ti, spec.host_features, spec.cryptosafe, spec.allow_approx) {
+                (e2 is F32EncErr) -> e2,
+                tc -> {
+                    step = if spec.kind is #transformVec4 then lanes div F32B[#lanes4] else lanes;
+                    F32KernelPlan(
+                        kind: spec.kind,
+                        width: spec.width,
+                        lanes:,
+                        vec_iters: spec.n div step,
+                        tail_iters: spec.n mod step,
+                        uses_fma:,
+                        needs_vzeroupper: spec.width is #vex256,
+                        vec_insts: vi,
+                        tail_insts: ti,
+                        vec_code: vc,
+                        tail_code: tc,
+                    )
+                },
+            },
+        }
+    }
+}
+
+// --- 3. Software `f32` Machine Simulator Executing Decoded Bytes ---
+
+local struct SimEnv { ma: [f64], mb: [f64], mc: [f64], oa: int, ob: int, oc: int, oo: int }
+
+local gf(xs: [f64], i: int) -> f64 = if i >= 0 && i < xs.len then xs[i] else 0.0;
+
+local sf(xs: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < xs.len {
+    xs.set(i, v) else #outOfBounds -> @sentinel xs
+} else { xs };
+
+local copy_f32(dst: [f64], d0: int, src: [f64], s0: int, n: int, rnd: bool) -> [f64] = loop k {
+    initial .o = dst;
+    while k < n;
+    v = gf(src, s0 + k);
+    o' = sf(o, d0 + k, if rnd then f32_round(v) else v);
+}.o;
+
+local splat_reg(r0: [f64], d0: int, n: int, v: f64) -> [f64] = loop k {
+    initial .r = r0;
+    while k < n;
+    r' = sf(r, d0 + k, v);
+}.r;
+
+local hsum_f32(s0: f64, xs: [f64], n: int) -> f64 = loop k {
+    initial .s = s0;
+    while k < n;
+    s' = f32_add(s, gf(xs, k));
+}.s;
+
+local fill_f64(n: int, v: f64) -> [f64] = for _ in 0..<n { v };
+
+local sim_alu(ins: F32Inst, regs: [f64], lanes: int) -> [f64] = loop k {
+    initial .r = regs;
+    while k < lanes;
+    x = gf(r, ins.src1 * F32B[#lanes8] + k);
+    y = gf(r, ins.src2 * F32B[#lanes8] + k);
+    z = gf(r, ins.dst * F32B[#lanes8] + k);
+    v = match ins.op {
+        #vaddps -> f32_add(x, y),
+        #vsubps -> f32_sub(x, y),
+        #vmulps -> f32_mul(x, y),
+        #vdivps -> f32_div(x, y),
+        #vsqrtps -> f32_sqrt(x),
+        #vfmadd231ps -> f32_fma(x, y, z),
+        _ -> z,
+    };
+    r' = sf(r, ins.dst * F32B[#lanes8] + k, v);
+}.r;
+
+local sim_exec_one(regs: [f64], out: [f64], ins: F32Inst, env: SimEnv) -> ([f64], [f64]) {
+    lanes = if ins.width is #vex256 { F32B[#lanes8] } else if ins.width is #scalarSs { 1 } else {
+        F32B[#lanes4]
+    };
+    doff = ins.disp div F32B[#f32_bytes];
+    sm = if ins.src1 == REG[#rsi] then env.ma else if ins.src1 == REG[#rdx] then env.mb else env.mc;
+    so = (if ins.src1 == REG[#rsi] then env.oa else if ins.src1 == REG[#rdx] then env.ob else env.oc) + doff;
+    d0 = ins.dst * F32B[#lanes8];
+    s0 = ins.src1 * F32B[#lanes8];
+    match ins.op {
+        #vzeroupper -> (regs, out),
+        #vmovupsLd -> (copy_f32(regs, d0, sm, so, lanes, true), out),
+        #movssLd -> (sf(regs, d0, f32_round(gf(sm, so))), out),
+        #vmovupsSt -> (regs, copy_f32(out, env.oo + doff, regs, d0, lanes, false)),
+        #movssSt -> (regs, sf(out, env.oo + doff, gf(regs, d0))),
+        #vbroadcastssMem -> (splat_reg(regs, d0, lanes, f32_round(gf(sm, so))), out),
+        #vbroadcastssRr -> (splat_reg(regs, d0, lanes, gf(regs, s0)), out),
+        #movssRr -> (sf(regs, d0, gf(regs, s0)), out),
+        #addss -> (sf(regs, d0, f32_add(gf(regs, d0), gf(regs, s0))), out),
+        #mulss -> (sf(regs, d0, f32_mul(gf(regs, d0), gf(regs, s0))), out),
+        _ -> (sim_alu(ins, regs, lanes), out),
+    }
+}
+
+local sim_exec_stream(regs: [f64], out: [f64], insts: [F32Inst], env: SimEnv) -> ([f64], [f64]) {
+    st = loop i {
+        initial .r = regs;
+        initial .o = out;
+        while i < insts.len;
+        (r', o') = sim_exec_one(r, o, insts[i], env);
+    };
+    (st.r, st.o)
+}
+
+local sim_transform_vec4(p: F32KernelPlan, vi: [F32Inst], ti: [F32Inst], vecs: [f64], mat4: [f64]) -> [f64] {
+    is8 = p.lanes == F32B[#lanes8];
+    mat_v = if is8 { for j in 0..<32 { f32_round(gf(mat4, j div 8 * 4 + j mod 4)) } } else { mat4 };
+    n_vecs = p.vec_iters * (if is8 then 2 else 1) + p.tail_iters;
+    st1 = loop it {
+        initial .regs = fill_f64(F32B[#reg_slots], 0.0);
+        initial .out = fill_f64(n_vecs * 4, 0.0);
+        while it < p.vec_iters;
+        base = it * p.lanes;
+        splat = if is8 { for j in 0..<32 { f32_round(gf(vecs, base + j mod 8 div 4 * 4 + j div 8)) } } else {
+            for j in 0..<16 { f32_round(gf(vecs, base + j div 4)) }
+        };
+        env = SimEnv(ma: splat, mb: [], mc: mat_v, oa: 0, ob: 0, oc: 0, oo: base);
+        (regs', out') = sim_exec_stream(regs, out, vi, env);
+    };
+    loop t {
+        initial .regs = st1.regs;
+        initial .out = st1.out;
+        while t < p.tail_iters;
+        vb = (p.vec_iters * (if is8 then 2 else 1) + t) * 4;
+        sr = loop row {
+            initial .r = regs;
+            initial .o = out;
+            while row < 4;
+            env = SimEnv(ma: vecs, mb: [], mc: mat4, oa: vb, ob: 0, oc: row, oo: vb + row);
+            (r', o') = sim_exec_stream(r, o, ti, env);
+        };
+        (regs', out') = (sr.r, sr.o);
+    }.out
+}
+
+/// Decodes `plan.vec_code` and `plan.tail_code` and executes them in the software IEEE-754 `f32` simulator.
+f32_sim_run_kernel(p: F32KernelPlan, a: [f64], b: [f64], alpha: f64, mat4: [f64]) -> ([f64], f64)
+    | #decodeErr = match f32_decode_stream(p.vec_code) {
+    #decodeErr -> #decodeErr,
+    vi -> match f32_decode_stream(p.tail_code) {
+        #decodeErr -> #decodeErr,
+        ti -> if p.kind is #transformVec4 { (sim_transform_vec4(p, vi, ti, a, mat4), 0.0) } else {
+            n = p.vec_iters * p.lanes + p.tail_iters;
+            mc = fill_f64(p.lanes, f32_round(alpha));
+            st1 = loop it {
+                initial .regs = fill_f64(F32B[#reg_slots], 0.0);
+                initial .out = fill_f64(if p.kind is #dot then p.lanes else n, 0.0);
+                initial .acc = 0.0;
+                while it < p.vec_iters;
+                off = it * p.lanes;
+                env = SimEnv(
+                    ma: a,
+                    mb: b,
+                    mc:,
+                    oa: off,
+                    ob: off,
+                    oc: 0,
+                    oo: if p.kind is #dot then 0 else off,
+                );
+                (r1, o1) = sim_exec_stream(regs, out, vi, env);
+                regs' = r1;
+                out' = o1;
+                acc' = if p.kind is #dot && !p.uses_fma then hsum_f32(acc, o1, p.lanes) else acc;
+            };
+            acc0 = if p.kind is #dot && p.uses_fma then hsum_f32(0.0, st1.regs, p.lanes) else st1.acc;
+            st2 = loop t {
+                initial .regs = sf(st1.regs, 0, acc0);
+                initial .out = st1.out;
+                while t < p.tail_iters;
+                off = p.vec_iters * p.lanes + t;
+                env = SimEnv(ma: a, mb: b, mc:, oa: off, ob: off, oc: 0, oo: off);
+                (regs', out') = sim_exec_stream(regs, out, ti, env);
+            };
+            (st2.out, gf(st2.regs, 0))
+        },
+    },
+};
+
+// --- 4. Scalar IEEE-754 `f32` Reference Kernels ---
+
+f32_scalar_vec_add(a: [f64], b: [f64]) -> [f64] = for i in 0..<a.len { f32_add(a[i], gf(b, i)) };
+
+f32_scalar_vec_mul(a: [f64], b: [f64]) -> [f64] = for i in 0..<a.len { f32_mul(a[i], gf(b, i)) };
+
+f32_scalar_axpy(alpha: f64, a: [f64], b: [f64]) -> [f64] = for i in 0..<a.len {
+    f32_add(f32_mul(alpha, a[i]), gf(b, i))
+};
+
+f32_scalar_dot(a: [f64], b: [f64]) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < a.len;
+    acc' = f32_add(acc, f32_mul(a[i], gf(b, i)));
+}.acc;
+
+f32_scalar_transform_vec4(mat4: [f64], vecs: [f64], n: int) -> [f64] = for idx in 0..<n * 4 {
+    (b, r) = (idx div 4 * 4, idx mod 4);
+    t0 = f32_mul(gf(vecs, b), gf(mat4, r));
+    t1 = f32_mul(gf(vecs, b + 1), gf(mat4, 4 + r));
+    t2 = f32_mul(gf(vecs, b + 2), gf(mat4, 8 + r));
+    t3 = f32_mul(gf(vecs, b + 3), gf(mat4, 12 + r));
+    f32_add(f32_add(f32_add(t0, t1), t2), t3)
+};

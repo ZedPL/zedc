@@ -1,0 +1,493 @@
+//! Pure-Zed ARM64 NEON 4-wide single-precision `f32x4` (`.4s`) inner-loop auto-vectorizer and exact
+//! architectural IEEE-754 `f32` software simulator (`PortCaps = []`).
+//!
+//! Emits verified AArch64 32-bit machine code for packed `[f32]` kernels (`axpy`, `dot`, `vec_add`,
+//! `vec_mul`, and 2x-unrolled `mat4_vec4` at 8 `f32`s/iter via `LDP Q`/`STP Q`) with exact `n mod 4` scalar
+//! `S` tail, strict `-ffp-contract=off` vs `@approx` `FMLA.4S` gating, and bit-identical scalar `f32`
+//! verification.
+
+PortCaps = [];
+
+import arm64_neon_f32x4.{
+    NeonF32Err,
+    NeonF32Inst,
+    NeonF32Kind,
+    dec_f32x4_word,
+    enc_add_imm_x,
+    enc_b_cond,
+    enc_cbz_x,
+    enc_cmp_imm_x,
+    enc_dup_4s,
+    enc_dup_4s_lane,
+    enc_dup_s_lane,
+    enc_eor_16b,
+    enc_fadd_4s,
+    enc_fadd_s,
+    enc_faddp_4s,
+    enc_fmadd_s,
+    enc_fmla_4s,
+    enc_fmul_4s,
+    enc_fmul_s,
+    enc_ldp_q,
+    enc_ldr_q,
+    enc_ldr_s,
+    enc_ret_x30,
+    enc_stp_q,
+    enc_str_q,
+    enc_str_s,
+    enc_sub_imm_x,
+    enc_subs_imm_x,
+    f32x4_stream_has_fma,
+    f32x4_words_to_le32,
+    neon_f32_feat_mask,
+    verify_f32x4_stream,
+};
+
+local COND = { #ge -> 0xA, #lt -> 0xB, #gt -> 0xC, #le -> 0xD };
+
+local MAX_SIM_STEPS = 8192;
+
+// --- 1. Public Types ---
+
+/// Supported packed `[f32]` NEON `.4S` auto-vectorized inner-loop kernels.
+type NeonF32KernelKind = #axpyF32 | #dotF32 | #vecAddF32 | #vecMulF32 | #mat4Vec4F32;
+
+/// Verified AArch64 NEON `f32x4` machine-code image with instruction mix and contraction audit metrics.
+struct NeonF32LoopImage {
+    kind: NeonF32KernelKind,
+    words: [int],
+    bytes: [int],
+    allow_approx: bool,
+    has_fma: bool,
+    v8_step_pc: int,
+    v4_step_pc: int,
+    ldp_q_count: int,
+    stp_q_count: int,
+    ldr_q_count: int,
+    str_q_count: int,
+    fmla_4s_count: int,
+    faddp_4s_count: int,
+    scalar_tail_ops: int,
+}
+
+/// Result of architectural IEEE-754 `f32` software execution over emitted AArch64 machine words.
+struct NeonF32SimResult {
+    ok: bool,
+    ret_s0: f32,
+    mem: [f32],
+    vec8_iters: int,
+    vec4_iters: int,
+    scalar_iters: int,
+    steps: int,
+}
+
+// --- 2. Stream Helpers & Shared 8-Wide / 4-Wide / Scalar-Tail Loop Assembler ---
+
+local uw(r: int | NeonF32Err) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local append_w(a: [int], b: [int]) -> [int] = loop i {
+    initial .out = a;
+    while i < b.len;
+    .out' = out.push(b[i]);
+}.out;
+
+local count_k(ws: [int], want: NeonF32Kind) -> int = loop i {
+    initial .n = 0;
+    while i < ws.len;
+    .n' = n + if dec_f32x4_word(ws[i]).kind == want { 1 } else { 0 };
+}.n;
+
+local assemble_f32x4_loop(
+    r_n: int,
+    init: [int],
+    pre: [int],
+    v8_step: int,
+    v8b: [int],
+    v4_step: int,
+    v4b: [int],
+    post: [int],
+    tb: [int],
+) -> ([int], int, int) {
+    v8_chk_pc = init.len + 2 + pre.len;
+    v8_step_pc = v8_chk_pc + 2 + v8b.len;
+    v4_chk_pc = v8_step_pc + 3;
+    v4_step_pc = v4_chk_pc + 2 + v4b.len;
+    post_pc = v4_step_pc + 1;
+    tail_pc = post_pc + post.len;
+    ret_pc = if tb.len > 0 { tail_pc + tb.len + 3 } else { tail_pc };
+    w0 = append_w(init.push(enc_cmp_imm_x(r_n, 0)).push(enc_b_cond(COND[#le], ret_pc - init.len - 1)), pre);
+    w1 = append_w(
+        w0.push(enc_cmp_imm_x(r_n, v8_step)).push(enc_b_cond(COND[#lt], v4_chk_pc - v8_chk_pc - 1)),
+        v8b,
+    )
+        .push(enc_sub_imm_x(r_n, r_n, v8_step))
+        .push(enc_cmp_imm_x(r_n, v8_step))
+        .push(enc_b_cond(COND[#ge], 0 - v8b.len - 2));
+    w2 = append_w(
+        append_w(
+            w1.push(enc_cmp_imm_x(r_n, v4_step)).push(enc_b_cond(COND[#lt], post_pc - v4_chk_pc - 1)),
+            v4b,
+        ).push(enc_sub_imm_x(r_n, r_n, v4_step)),
+        post,
+    );
+    w3 = if tb.len > 0 {
+        append_w(w2.push(enc_cbz_x(r_n, ret_pc - tail_pc)), tb)
+            .push(enc_subs_imm_x(r_n, r_n, 1))
+            .push(enc_b_cond(COND[#gt], 0 - tb.len - 1))
+    } else { w2 };
+    (w3.push(enc_ret_x30()), v8_step_pc, v4_step_pc)
+}
+
+// --- 3. Kernel Emitters (AXPY, DOT, VEC_ADD, VEC_MUL, 2x-Unrolled MAT4*VEC4) ---
+
+local emit_axpy_f32(allow_approx: bool) -> ([int], int, int) {
+    v8c = if allow_approx { [uw(enc_fmla_4s(3, 1, 8, true)), uw(enc_fmla_4s(4, 2, 8, true))] } else {
+        [
+            uw(enc_fmul_4s(5, 1, 8)),
+            uw(enc_fmul_4s(6, 2, 8)),
+            uw(enc_fadd_4s(3, 3, 5)),
+            uw(enc_fadd_4s(4, 4, 6)),
+        ]
+    };
+    v8b = append_w([uw(enc_ldp_q(1, 2, 0, 32, #postIndex)), uw(enc_ldp_q(3, 4, 1, 0, #signedOff))], v8c).push(
+        uw(enc_stp_q(3, 4, 1, 32, #postIndex)),
+    );
+    v4c = if allow_approx { [uw(enc_fmla_4s(3, 1, 8, true))] } else {
+        [uw(enc_fmul_4s(5, 1, 8)), uw(enc_fadd_4s(3, 3, 5))]
+    };
+    v4b = append_w([uw(enc_ldr_q(1, 0, 0)), uw(enc_ldr_q(3, 1, 0))], v4c)
+        .push(uw(enc_str_q(3, 1, 0)))
+        .push(enc_add_imm_x(0, 0, 16))
+        .push(enc_add_imm_x(1, 1, 16));
+    tc = if allow_approx { [uw(enc_fmadd_s(3, 1, 0, 3, true))] } else {
+        [uw(enc_fmul_s(5, 1, 0)), uw(enc_fadd_s(3, 3, 5))]
+    };
+    tb = append_w([uw(enc_ldr_s(1, 0, 0)), uw(enc_ldr_s(3, 1, 0))], tc)
+        .push(uw(enc_str_s(3, 1, 0)))
+        .push(enc_add_imm_x(0, 0, 4))
+        .push(enc_add_imm_x(1, 1, 4));
+    assemble_f32x4_loop(2, [], [uw(enc_dup_4s(8, 0))], 8, v8b, 4, v4b, [], tb)
+}
+
+local push_strict_red4(ws: [int], vsrc: int) -> [int] = loop k {
+    initial .o = ws.push(uw(enc_fadd_s(0, 0, vsrc)));
+    while k < 3;
+    .o' = o.push(uw(enc_dup_s_lane(5, vsrc, k + 1))).push(uw(enc_fadd_s(0, 0, 5)));
+}.o;
+
+local emit_dot_f32(allow_approx: bool) -> ([int], int, int) {
+    init = if allow_approx { [uw(enc_eor_16b(0, 0, 0)), uw(enc_eor_16b(7, 7, 7))] } else {
+        [uw(enc_eor_16b(0, 0, 0))]
+    };
+    v8_ld = [uw(enc_ldp_q(1, 2, 0, 32, #postIndex)), uw(enc_ldp_q(3, 4, 1, 32, #postIndex))];
+    v8b = if allow_approx {
+        v8_ld.push(uw(enc_fmla_4s(0, 1, 3, true))).push(uw(enc_fmla_4s(7, 2, 4, true)))
+    } else {
+        push_strict_red4(
+            push_strict_red4(v8_ld.push(uw(enc_fmul_4s(1, 1, 3))).push(uw(enc_fmul_4s(2, 2, 4))), 1),
+            2,
+        )
+    };
+    v4_ld = [uw(enc_ldr_q(1, 0, 0)), uw(enc_ldr_q(3, 1, 0))];
+    v4b = if allow_approx { v4_ld.push(uw(enc_fmla_4s(0, 1, 3, true))) } else {
+        push_strict_red4(v4_ld.push(uw(enc_fmul_4s(1, 1, 3))), 1)
+    }
+        .push(enc_add_imm_x(0, 0, 16))
+        .push(enc_add_imm_x(1, 1, 16));
+    post = if allow_approx {
+        [uw(enc_fadd_4s(0, 0, 7)), uw(enc_faddp_4s(0, 0, 0)), uw(enc_faddp_4s(0, 0, 0))]
+    } else { [] };
+    tc = if allow_approx { [uw(enc_fmadd_s(0, 1, 3, 0, true))] } else {
+        [uw(enc_fmul_s(1, 1, 3)), uw(enc_fadd_s(0, 0, 1))]
+    };
+    tb = append_w([uw(enc_ldr_s(1, 0, 0)), uw(enc_ldr_s(3, 1, 0))], tc)
+        .push(enc_add_imm_x(0, 0, 4))
+        .push(enc_add_imm_x(1, 1, 4));
+    assemble_f32x4_loop(2, init, [], 8, v8b, 4, v4b, post, tb)
+}
+
+local emit_vec_binop_f32(is_mul: bool) -> ([int], int, int) {
+    op1 = if is_mul { uw(enc_fmul_4s(1, 1, 3)) } else { uw(enc_fadd_4s(1, 1, 3)) };
+    op2 = if is_mul { uw(enc_fmul_4s(2, 2, 4)) } else { uw(enc_fadd_4s(2, 2, 4)) };
+    ops = if is_mul { uw(enc_fmul_s(1, 1, 3)) } else { uw(enc_fadd_s(1, 1, 3)) };
+    v8b = [
+        uw(enc_ldp_q(1, 2, 1, 32, #postIndex)),
+        uw(enc_ldp_q(3, 4, 2, 32, #postIndex)),
+        op1,
+        op2,
+        uw(enc_stp_q(1, 2, 0, 32, #postIndex)),
+    ];
+    v4b = [
+        uw(enc_ldr_q(1, 1, 0)),
+        uw(enc_ldr_q(3, 2, 0)),
+        op1,
+        uw(enc_str_q(1, 0, 0)),
+        enc_add_imm_x(0, 0, 16),
+        enc_add_imm_x(1, 1, 16),
+        enc_add_imm_x(2, 2, 16),
+    ];
+    tb = [
+        uw(enc_ldr_s(1, 1, 0)),
+        uw(enc_ldr_s(3, 2, 0)),
+        ops,
+        uw(enc_str_s(1, 0, 0)),
+        enc_add_imm_x(0, 0, 4),
+        enc_add_imm_x(1, 1, 4),
+        enc_add_imm_x(2, 2, 4),
+    ];
+    assemble_f32x4_loop(3, [], [], 8, v8b, 4, v4b, [], tb)
+}
+
+local push_mat4_mul(ws: [int], vin: int, vout: int, allow_approx: bool) -> [int] {
+    w0 = ws.push(uw(enc_dup_4s_lane(2, vin, 0))).push(uw(enc_fmul_4s(vout, 8, 2)));
+    loop k {
+        initial .out = w0;
+        while k < 3;
+        lane = k + 1;
+        w1 = out.push(uw(enc_dup_4s_lane(2, vin, lane)));
+        .out' = if allow_approx { w1.push(uw(enc_fmla_4s(vout, 8 + lane, 2, true))) } else {
+            w1.push(uw(enc_fmul_4s(3, 8 + lane, 2))).push(uw(enc_fadd_4s(vout, vout, 3)))
+        };
+    }.out
+}
+
+local emit_mat4_vec4_f32(allow_approx: bool) -> ([int], int, int) {
+    init = [uw(enc_ldp_q(8, 9, 1, 0, #signedOff)), uw(enc_ldp_q(10, 11, 1, 32, #signedOff))];
+    v8a = push_mat4_mul([uw(enc_ldp_q(0, 1, 2, 32, #postIndex))], 0, 4, allow_approx);
+    v8b = push_mat4_mul(v8a, 1, 5, allow_approx).push(uw(enc_stp_q(4, 5, 0, 32, #postIndex)));
+    v4b = push_mat4_mul([uw(enc_ldr_q(0, 2, 0))], 0, 4, allow_approx)
+        .push(uw(enc_str_q(4, 0, 0)))
+        .push(enc_add_imm_x(0, 0, 16))
+        .push(enc_add_imm_x(2, 2, 16));
+    assemble_f32x4_loop(3, init, [], 2, v8b, 1, v4b, [], [])
+}
+
+/// Emits and self-verifies an AArch64 NEON `.4S` loop kernel (`axpy`, `dot`, `vec_add`, `vec_mul`, or
+/// 2x-unrolled `mat4_vec4`), failing closed on `@cryptosafe`, missing NEON, aliasing, or FMA violations.
+emit_neon_f32x4_loop(
+    kind: NeonF32KernelKind,
+    allow_approx: bool,
+    isa_features: int,
+    is_cryptosafe: bool,
+    alias_free: bool,
+) -> NeonF32LoopImage | NeonF32Err {
+    feat = neon_f32_feat_mask();
+    if is_cryptosafe { #cryptosafeSkipped } else if bitAnd(isa_features, feat) != feat {
+        #unsupportedFeature
+    } else if !alias_free { #aliasingHazard } else {
+        (ws, v8p, v4p) = match kind {
+            #axpyF32 -> emit_axpy_f32(allow_approx),
+            #dotF32 -> emit_dot_f32(allow_approx),
+            #vecAddF32 -> emit_vec_binop_f32(false),
+            #vecMulF32 -> emit_vec_binop_f32(true),
+            #mat4Vec4F32 -> emit_mat4_vec4_f32(allow_approx),
+        };
+        bs = f32x4_words_to_le32(ws);
+        if !verify_f32x4_stream(ws, bs, allow_approx) { #strictFpContractForbidden } else {
+            NeonF32LoopImage(
+                kind:,
+                words: ws,
+                bytes: bs,
+                allow_approx:,
+                has_fma: f32x4_stream_has_fma(ws),
+                v8_step_pc: v8p,
+                v4_step_pc: v4p,
+                ldp_q_count: count_k(ws, #ldpQ),
+                stp_q_count: count_k(ws, #stpQ),
+                ldr_q_count: count_k(ws, #ldrQ),
+                str_q_count: count_k(ws, #strQ),
+                fmla_4s_count: count_k(ws, #fmla4s),
+                faddp_4s_count: count_k(ws, #faddp4s),
+                scalar_tail_ops: count_k(ws, #ldrS)
+                    + count_k(ws, #strS)
+                    + count_k(ws, #faddS)
+                    + count_k(ws, #fmulS)
+                    + count_k(ws, #fmaddS),
+            )
+        }
+    }
+}
+
+// --- 4. Exact IEEE-754 `f32` Software Simulator over Emitted 32-Bit Machine Words ---
+
+/// Packed sim flags `fl = [s_cmp, v8_it, v4_it, sc_it, done, ok]`.
+local struct F32Sim { pc: int, rs: [int], l0: [f32], l1: [f32], l2: [f32], l3: [f32], mem: [f32], fl: [int] }
+
+local fill_i(n: int, v: int) -> [int] = loop i {
+    initial .o = [];
+    while i < n;
+    .o' = o.push(v);
+}.o;
+
+local fill_f(n: int, v: f32) -> [f32] = loop i {
+    initial .o = [];
+    while i < n;
+    .o' = o.push(v);
+}.o;
+
+local gi(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+local si(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local gf(xs: [f32], i: int) -> f32 = xs[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(xs: [f32], i: int, v: f32) -> [f32] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local set_q(s: F32Sim, r: int, a: f32, b: f32, c: f32, d: f32) -> F32Sim = s with {
+    l0 = sf(s.l0, r, a),
+    l1 = sf(s.l1, r, b),
+    l2 = sf(s.l2, r, c),
+    l3 = sf(s.l3, r, d),
+};
+
+local ldq(s: F32Sim, r: int, i: int) -> F32Sim {
+    (m0, m1, m2, m3) = (gf(s.mem, i), gf(s.mem, i + 1), gf(s.mem, i + 2), gf(s.mem, i + 3));
+    set_q(s, r, m0, m1, m2, m3)
+}
+
+local stq(s: F32Sim, r: int, idx: int) -> F32Sim = s with {
+    mem = sf(
+        sf(sf(sf(s.mem, idx, gf(s.l0, r)), idx + 1, gf(s.l1, r)), idx + 2, gf(s.l2, r)),
+        idx + 3,
+        gf(s.l3, r),
+    ),
+};
+
+local lane_f(s: F32Sim, r: int, l: int) -> f32 = gf(
+    if l == 0 { s.l0 } else if l == 1 { s.l1 } else if l == 2 { s.l2 } else { s.l3 },
+    r,
+);
+
+local alu_f(k: NeonF32Kind, acc: f32, a: f32, b: f32) -> f32 = if k == #fadd4s { a + b } else if k
+    == #fsub4s { a - b } else if k == #fmul4s { a * b } else if k == #fdiv4s { a / b } else { acc + a * b };
+
+local step_mem(s: F32Sim, d: NeonF32Inst) -> F32Sim {
+    (k, p1, base) = (d.kind, s.pc + 1, gi(s.rs, d.rn));
+    if k == #ldrQ { ldq(s, d.rd, (base + d.imm) div 4) with { pc = p1 } } else if k == #strQ {
+        stq(s, d.rd, (base + d.imm) div 4) with { pc = p1 }
+    } else if k == #ldpQ || k == #stpQ {
+        idx = if d.am == #postIndex { base } else { base + d.imm } div 4;
+        s1 = if k == #ldpQ { ldq(ldq(s, d.rd, idx), d.rt2, idx + 4) } else {
+            stq(stq(s, d.rd, idx), d.rt2, idx + 4)
+        };
+        s1 with { pc = p1, rs = if d.am == #signedOff { s1.rs } else { si(s1.rs, d.rn, base + d.imm) } }
+    } else if k == #ldrS { s with { pc = p1, l0 = sf(s.l0, d.rd, gf(s.mem, (base + d.imm) div 4)) } } else {
+        s with { pc = p1, mem = sf(s.mem, (base + d.imm) div 4, gf(s.l0, d.rd)) }
+    }
+}
+
+local step_alu(s: F32Sim, d: NeonF32Inst) -> F32Sim {
+    (k, p1) = (d.kind, s.pc + 1);
+    if k == #fadd4s || k == #fsub4s || k == #fmul4s || k == #fdiv4s || k == #fmla4s {
+        r0 = alu_f(k, gf(s.l0, d.rd), gf(s.l0, d.rn), gf(s.l0, d.rm));
+        r1 = alu_f(k, gf(s.l1, d.rd), gf(s.l1, d.rn), gf(s.l1, d.rm));
+        r2 = alu_f(k, gf(s.l2, d.rd), gf(s.l2, d.rn), gf(s.l2, d.rm));
+        r3 = alu_f(k, gf(s.l3, d.rd), gf(s.l3, d.rn), gf(s.l3, d.rm));
+        set_q(s, d.rd, r0, r1, r2, r3) with { pc = p1 }
+    } else if k == #faddp4s {
+        set_q(
+            s,
+            d.rd,
+            gf(s.l0, d.rn) + gf(s.l1, d.rn),
+            gf(s.l2, d.rn) + gf(s.l3, d.rn),
+            gf(s.l0, d.rm) + gf(s.l1, d.rm),
+            gf(s.l2, d.rm) + gf(s.l3, d.rm),
+        ) with {
+            pc = p1,
+        }
+    } else if k == #dup4s {
+        v = lane_f(s, d.rn, d.imm);
+        set_q(s, d.rd, v, v, v, v) with { pc = p1 }
+    } else if k == #dupS { s with { pc = p1, l0 = sf(s.l0, d.rd, lane_f(s, d.rn, d.imm)) } } else if k
+        == #eor16b
+        && d.rd == d.rn
+        && d.rn == d.rm { set_q(s, d.rd, 0.0, 0.0, 0.0, 0.0) with { pc = p1 } } else if k == #faddS
+        || k == #fsubS
+        || k == #fmulS
+        || k == #fdivS
+        || k == #fmaddS {
+        (a, b) = (gf(s.l0, d.rn), gf(s.l0, d.rm));
+        v = if k == #faddS { a + b } else if k == #fsubS { a - b } else if k == #fmulS { a * b } else if k
+            == #fdivS { a / b } else { gf(s.l0, d.ra) + a * b };
+        s with { pc = p1, l0 = sf(s.l0, d.rd, v) }
+    } else { s with { fl = si(s.fl, 5, 0) } }
+}
+
+local step_ctrl(s: F32Sim, d: NeonF32Inst, v8p: int, v4p: int) -> F32Sim {
+    (k, p1, fl) = (d.kind, s.pc + 1, s.fl);
+    if k == #addImm { s with { pc = p1, rs = si(s.rs, d.rd, gi(s.rs, d.rn) + d.imm) } } else if k == #subImm {
+        f1 = if s.pc == v8p { si(fl, 1, gi(fl, 1) + 1) } else if s.pc == v4p {
+            si(fl, 2, gi(fl, 2) + 1)
+        } else { fl };
+        s with { pc = p1, rs = si(s.rs, d.rd, gi(s.rs, d.rn) - d.imm), fl = f1 }
+    } else if k == #subsImm {
+        v = gi(s.rs, d.rn) - d.imm;
+        if d.rd == 31 { s with { pc = p1, fl = si(fl, 0, v) } } else {
+            s with { pc = p1, rs = si(s.rs, d.rd, v), fl = si(si(fl, 0, v), 3, gi(fl, 3) + 1) }
+        }
+    } else if k == #bCond {
+        sc = gi(fl, 0);
+        tk = d.rd == COND[#le] && sc <= 0
+            || d.rd == COND[#lt] && sc < 0
+            || d.rd == COND[#ge] && sc >= 0
+            || d.rd == COND[#gt] && sc > 0;
+        s with { pc = if tk { s.pc + d.imm } else { p1 } }
+    } else if k == #cbz || k == #cbnz {
+        rv = gi(s.rs, d.rd);
+        s with { pc = if if k == #cbz { rv == 0 } else { rv != 0 } { s.pc + d.imm } else { p1 } }
+    } else if k == #ret { s with { fl = si(fl, 4, 1) } } else { s with { fl = si(fl, 5, 0) } }
+}
+
+/// Architecturally executes emitted NEON `f32x4` machine words over flat IEEE-754 `[f32]` memory.
+sim_neon_f32x4_exec(
+    img: NeonF32LoopImage,
+    mem: [f32],
+    x0: int,
+    x1: int,
+    x2: int,
+    x3: int,
+    s0_in: f32,
+) -> NeonF32SimResult {
+    s0 = F32Sim(
+        pc: 0,
+        rs: si(si(si(si(fill_i(32, 0), 0, x0), 1, x1), 2, x2), 3, x3),
+        l0: sf(fill_f(16, 0.0), 0, s0_in),
+        l1: fill_f(16, 0.0),
+        l2: fill_f(16, 0.0),
+        l3: fill_f(16, 0.0),
+        mem:,
+        fl: [0, 0, 0, 0, 0, 1],
+    );
+    st = loop {
+        initial .s = s0;
+        initial .steps = 0;
+        while gi(s.fl, 4) == 0 && gi(s.fl, 5) != 0 && steps < MAX_SIM_STEPS;
+        d = dec_f32x4_word(gi(img.words, s.pc));
+        is_m = d.kind == #ldrQ
+            || d.kind == #strQ
+            || d.kind == #ldpQ
+            || d.kind == #stpQ
+            || d.kind == #ldrS
+            || d.kind == #strS;
+        is_c = d.kind == #addImm
+            || d.kind == #subImm
+            || d.kind == #subsImm
+            || d.kind == #bCond
+            || d.kind == #cbz
+            || d.kind == #cbnz
+            || d.kind == #ret;
+        .steps' = steps + 1;
+        .s' = if is_m { step_mem(s, d) } else if is_c {
+            step_ctrl(s, d, img.v8_step_pc, img.v4_step_pc)
+        } else { step_alu(s, d) };
+    };
+    NeonF32SimResult(
+        ok: gi(st.s.fl, 5) != 0 && gi(st.s.fl, 4) != 0,
+        ret_s0: gf(st.s.l0, 0),
+        mem: st.s.mem,
+        vec8_iters: gi(st.s.fl, 1),
+        vec4_iters: gi(st.s.fl, 2),
+        scalar_iters: gi(st.s.fl, 3),
+        steps: st.steps,
+    )
+}

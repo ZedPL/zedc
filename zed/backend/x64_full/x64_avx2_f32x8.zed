@@ -1,0 +1,497 @@
+//! Pure-Zed x86-64 AVX2 8-wide (`ymm`) & SSE2/VEX 4-wide (`xmm`) single-precision `f32` (`*ps` / `*ss`)
+//! machine-byte encoder and round-trip decoder for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Encodes shortest canonical 2-byte (`0xC5`) and 3-byte (`0xC4`) VEX prefixes
+//! for 256-bit `ymm` (`8x f32`) and 128-bit `xmm` (`4x f32`), legacy SSE 128-bit `*ps`, and scalar `*ss`
+//! epilogue instructions (`movss`, `addss`, `mulss`). Strictly gates `vfmadd231ps` on `allow_approx == true`
+//! (fail-closed `#fmaApproxForbidden` otherwise) and enforces CPU feature masks and `@cryptosafe` DOIT rules.
+
+PortCaps = [];
+
+import bytes_util.{fits_i32, gi};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, push_opt_rex, reg_ok};
+import isa_tiers.{FEAT, isa_has_features};
+import x64_enc_consts.{EVEX, MODRM, PFX, REGBITS, REX, SIB, VEX, WIDTH};
+
+// --- 1. Packed & Scalar `f32` Opcode Tags, Width Modes, & Instruction Struct ---
+
+/// Packed `*ps` and scalar `*ss` x86-64 single-precision floating-point opcodes.
+type F32Op = #vmovupsLd
+    | #vmovupsSt
+    | #vbroadcastssRr
+    | #vbroadcastssMem
+    | #vaddps
+    | #vsubps
+    | #vmulps
+    | #vdivps
+    | #vsqrtps
+    | #vfmadd231ps
+    | #vzeroupper
+    | #movssLd
+    | #movssSt
+    | #movssRr
+    | #addss
+    | #mulss;
+
+/// Encoding width and prefix tier for [F32Inst].
+type F32Width = #vex256 | #vex128 | #sse128 | #scalarSs;
+
+/// Canonical single-precision SIMD or scalar SSE instruction record.
+struct F32Inst { op: F32Op, width: F32Width, dst: int, src1: int, src2: int, disp: int }
+
+/// Fail-closed encoding error tags for checked `f32` SIMD emission.
+type F32EncErr = #invalidInst | #unsupportedFeature | #cryptosafeViolation | #fmaApproxForbidden;
+
+/// Wire opcode bytes and bitfield constants for `f32` VEX/SSE encoding and decoding.
+local F32K = {
+    #opc_movups_ld -> 16,
+    #opc_movups_st -> 17,
+    #opc_bcastss -> 24,
+    #opc_sqrtps -> 81,
+    #opc_addps -> 88,
+    #opc_mulps -> 89,
+    #opc_subps -> 92,
+    #opc_divps -> 94,
+    #opc_vzeroupper -> 119,
+    #opc_vfmadd231ps -> 184,
+    #vzu_p1 -> 248,
+    #l128 -> 0,
+    #l256 -> 1,
+    #w0 -> 0,
+    #bit_on -> 1,
+    #kind_vzu -> 0,
+    #kind_mem -> 1,
+    #kind_rr -> 2,
+    #kind_rrr -> 3,
+    #none -> -1,
+    #no_feat -> 0,
+    #off1 -> 1,
+    #off2 -> 2,
+    #off3 -> 3,
+    #off4 -> 4,
+    #u8_sign -> 128,
+    #u8_radix -> 256,
+};
+
+/// Constructs a 3-operand register-register packed `f32` instruction (`dst, src1, src2`).
+f32_rrr(op: F32Op, w: F32Width, d: int, s1: int, s2: int) -> F32Inst = F32Inst(
+    op:,
+    width: w,
+    dst: d,
+    src1: s1,
+    src2: s2,
+    disp: 0,
+);
+
+/// Constructs a 2-operand register-register `f32` instruction (`dst, src1`).
+f32_rr(op: F32Op, w: F32Width, d: int, s1: int) -> F32Inst = F32Inst(
+    op:,
+    width: w,
+    dst: d,
+    src1: s1,
+    src2: 0,
+    disp: 0,
+);
+
+/// Constructs a memory load/store `f32` instruction (`reg`, `[base + disp]`).
+f32_mem(op: F32Op, w: F32Width, r: int, b: int, disp: int) -> F32Inst = F32Inst(
+    op:,
+    width: w,
+    dst: r,
+    src1: b,
+    src2: 0,
+    disp:,
+);
+
+/// Constructs a canonical `vzeroupper` instruction (`C5 F8 77`).
+f32_vzeroupper() -> F32Inst = F32Inst(op: #vzeroupper, width: #vex256, dst: 0, src1: 0, src2: 0, disp: 0);
+
+/// Constructs a scalar SSE `*ss` register-register instruction (`dst, src`).
+f32_ss_rr(op: F32Op, d: int, s: int) -> F32Inst = F32Inst(
+    op:,
+    width: #scalarSs,
+    dst: d,
+    src1: s,
+    src2: 0,
+    disp: 0,
+);
+
+/// Constructs a scalar SSE `movss` memory load/store instruction (`reg`, `[base + disp]`).
+f32_ss_mem(op: F32Op, r: int, b: int, disp: int) -> F32Inst = F32Inst(
+    op:,
+    width: #scalarSs,
+    dst: r,
+    src1: b,
+    src2: 0,
+    disp:,
+);
+
+// --- 2. ISA Feature Mask, `allow_approx`, & `@cryptosafe` DOIT Predicates ---
+
+local is_scalar_op(op: F32Op) -> bool = op is #movssLd
+    || op is #movssSt
+    || op is #movssRr
+    || op is #addss
+    || op is #mulss;
+
+/// Returns `true` iff [inst] has a valid `(op, width)` combination.
+f32_inst_mode_ok(inst: F32Inst) -> bool = match inst.width {
+    #scalarSs -> is_scalar_op(inst.op),
+    #sse128 -> !is_scalar_op(inst.op)
+        && !(inst.op is #vbroadcastssRr)
+        && !(inst.op is #vbroadcastssMem)
+        && !(inst.op is #vfmadd231ps)
+        && !(inst.op is #vzeroupper),
+    #vex128 -> !is_scalar_op(inst.op),
+    #vex256 -> !is_scalar_op(inst.op),
+};
+
+/// Returns the required CPUID feature bitmask for [inst], or `-1` if invalid.
+f32_op_req_features(inst: F32Inst) -> int = if !f32_inst_mode_ok(inst) {
+    F32K[#none]
+} else if inst.width is #sse128 || inst.width is #scalarSs {
+    F32K[#no_feat]
+} else if inst.op is #vfmadd231ps { bitOr(FEAT[#avx], FEAT[#fma]) } else if inst.op is #vbroadcastssRr {
+    FEAT[#avx2]
+} else { FEAT[#avx] };
+
+/// Returns `true` iff [op] is permitted under `@cryptosafe` (Intel DOIT constant-time transfers only).
+f32_op_is_doit_safe(op: F32Op) -> bool = op is #vmovupsLd
+    || op is #vmovupsSt
+    || op is #vbroadcastssRr
+    || op is #vbroadcastssMem
+    || op is #vzeroupper
+    || op is #movssLd
+    || op is #movssSt
+    || op is #movssRr;
+
+/// Returns `true` iff [inst] dirties upper 128-bit YMM lanes (requiring `vzeroupper` before scalar SSE).
+f32_op_uses_ymm(inst: F32Inst) -> bool = inst.width is #vex256 && !(inst.op is #vzeroupper);
+
+// --- 3. Shortest Canonical VEX2/VEX3 & Legacy SSE/Scalar `*ss` Encoders ---
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix.
+f32_emit_vex(b: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: int, pp: int) -> [int] {
+    r_inv = F32K[#bit_on] - reg div REGBITS[#hi_step];
+    b_inv = F32K[#bit_on] - rm div REGBITS[#hi_step];
+    v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+    l_bit = l * EVEX[#p1_fixed_bit];
+    if map == VEX[#map_0f] && w == F32K[#w0] && b_inv == F32K[#bit_on] {
+        b.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp)
+    } else {
+        p1 = r_inv * VEX[#bit7] + F32K[#bit_on] * VEX[#bit6] + b_inv * VEX[#bit5] + map;
+        p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp;
+        b.push(VEX[#vex3]).push(p1).push(p2)
+    }
+}
+
+/// Maps an [F32Op] to `(kind, map, pp, opc)` for VEX/SSE encoding.
+local f32_op_meta(op: F32Op) -> (int, int, int, int) = match op {
+    #vzeroupper -> (F32K[#kind_vzu], VEX[#map_0f], VEX[#pp_none], F32K[#opc_vzeroupper]),
+    #vmovupsLd -> (F32K[#kind_mem], VEX[#map_0f], VEX[#pp_none], F32K[#opc_movups_ld]),
+    #vmovupsSt -> (F32K[#kind_mem], VEX[#map_0f], VEX[#pp_none], F32K[#opc_movups_st]),
+    #vbroadcastssMem -> (F32K[#kind_mem], VEX[#map_0f38], VEX[#pp_66], F32K[#opc_bcastss]),
+    #vbroadcastssRr -> (F32K[#kind_rr], VEX[#map_0f38], VEX[#pp_66], F32K[#opc_bcastss]),
+    #vsqrtps -> (F32K[#kind_rr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_sqrtps]),
+    #vaddps -> (F32K[#kind_rrr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_addps]),
+    #vsubps -> (F32K[#kind_rrr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_subps]),
+    #vmulps -> (F32K[#kind_rrr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_mulps]),
+    #vdivps -> (F32K[#kind_rrr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_divps]),
+    #vfmadd231ps -> (F32K[#kind_rrr], VEX[#map_0f38], VEX[#pp_66], F32K[#opc_vfmadd231ps]),
+    #movssLd -> (F32K[#kind_mem], VEX[#map_0f], VEX[#pp_none], F32K[#opc_movups_ld]),
+    #movssSt -> (F32K[#kind_mem], VEX[#map_0f], VEX[#pp_none], F32K[#opc_movups_st]),
+    #movssRr -> (F32K[#kind_rr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_movups_ld]),
+    #addss -> (F32K[#kind_rr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_addps]),
+    #mulss -> (F32K[#kind_rr], VEX[#map_0f], VEX[#pp_none], F32K[#opc_mulps]),
+};
+
+/// Encodes legacy 128-bit SSE (`*ps`) or scalar SSE (`*ss`) instruction into [buf].
+local enc_sse_legacy(buf: [int], inst: F32Inst, kd: int, opc: int) -> [int] | #invalidInst {
+    b0 = if inst.width is #scalarSs then buf.push(PFX[#pf3]) else buf;
+    if !reg_ok(inst.dst) || !reg_ok(inst.src1) { #invalidInst } else if kd == F32K[#kind_mem] {
+        if !fits_i32(inst.disp) { #invalidInst } else {
+            b1 = push_opt_rex(b0, 0, inst.dst, 0, inst.src1, false).push(PFX[#esc_0f]).push(opc);
+            emit_modrm_mem(b1, inst.dst, inst.src1, inst.disp)
+        }
+    } else if kd == F32K[#kind_rr] {
+        push_opt_rex(b0, 0, inst.dst, 0, inst.src1, false)
+            .push(PFX[#esc_0f])
+            .push(opc)
+            .push(calc_modrm_rr(inst.dst, inst.src1))
+    } else if !reg_ok(inst.src2) || inst.dst != inst.src1 { #invalidInst } else {
+        push_opt_rex(b0, 0, inst.dst, 0, inst.src2, false)
+            .push(PFX[#esc_0f])
+            .push(opc)
+            .push(calc_modrm_rr(inst.dst, inst.src2))
+    }
+}
+
+/// Encodes one canonical VEX-256 (`ymm`), VEX-128 (`xmm`), SSE-128, or scalar `*ss` instruction.
+f32_encode_inst(buf: [int], inst: F32Inst) -> [int] | #invalidInst {
+    if !f32_inst_mode_ok(inst) { #invalidInst } else {
+        (kd, mp, pp, opc) = f32_op_meta(inst.op);
+        if kd == F32K[#kind_vzu] {
+            buf.push(VEX[#vex2]).push(F32K[#vzu_p1]).push(F32K[#opc_vzeroupper])
+        } else if inst.width is #sse128 || inst.width is #scalarSs {
+            enc_sse_legacy(buf, inst, kd, opc)
+        } else if !reg_ok(inst.dst) || !reg_ok(inst.src1) { #invalidInst } else {
+            l = if inst.width is #vex256 then F32K[#l256] else F32K[#l128];
+            if kd == F32K[#kind_mem] {
+                if !fits_i32(inst.disp) { #invalidInst } else {
+                    emit_modrm_mem(
+                        f32_emit_vex(buf, inst.dst, 0, inst.src1, mp, F32K[#w0], l, pp).push(opc),
+                        inst.dst,
+                        inst.src1,
+                        inst.disp,
+                    )
+                }
+            } else if kd == F32K[#kind_rr] {
+                f32_emit_vex(buf, inst.dst, 0, inst.src1, mp, F32K[#w0], l, pp)
+                    .push(opc)
+                    .push(calc_modrm_rr(inst.dst, inst.src1))
+            } else if !reg_ok(inst.src2) { #invalidInst } else {
+                f32_emit_vex(buf, inst.dst, inst.src1, inst.src2, mp, F32K[#w0], l, pp)
+                    .push(opc)
+                    .push(calc_modrm_rr(inst.dst, inst.src2))
+            }
+        }
+    }
+}
+
+/// Fail-closed checked `f32` SIMD encoder enforcing `allow_approx` FMA gate, CPU features, and `@cryptosafe`.
+f32_encode_checked(buf: [int], inst: F32Inst, hf: int, cs: bool, approx: bool) -> [int] | F32EncErr {
+    req = f32_op_req_features(inst);
+    if req < 0 { #invalidInst } else if inst.op is #vfmadd231ps && !approx {
+        #fmaApproxForbidden
+    } else if !isa_has_features(hf, req) { #unsupportedFeature } else if cs && !f32_op_is_doit_safe(inst.op) {
+        #cryptosafeViolation
+    } else { f32_encode_inst(buf, inst) }
+}
+
+/// Encodes a sequence of [F32Inst] ops fail-closed under [hf], [cs], and [approx].
+f32_encode_seq(buf: [int], insts: [F32Inst], hf: int, cs: bool, approx: bool) -> [int] | F32EncErr {
+    st = loop i {
+        initial .out = buf;
+        initial .err: #ok | F32EncErr = #ok;
+        while i < insts.len && err is #ok;
+        match f32_encode_checked(out, insts[i], hf, cs, approx) {
+            (e is F32EncErr) -> {
+                err' = e;
+            },
+            nb -> {
+                out' = nb;
+            },
+        };
+    };
+    match st.err { #ok -> st.out, (e is F32EncErr) -> e }
+}
+
+/// Verifies that any stream touching 256-bit YMM lanes emits `vzeroupper` before transitioning to SSE.
+f32_verify_vzeroupper_guard(insts: [F32Inst], transitions_to_sse: bool) -> bool = if !transitions_to_sse {
+    true
+} else {
+    !loop i {
+        initial .dirty = false;
+        while i < insts.len;
+        cur = insts[i];
+        if cur.op is #vzeroupper {
+            dirty' = false;
+        } else if f32_op_uses_ymm(cur) {
+            dirty' = true;
+        };
+    }.dirty
+};
+
+// --- 4. Exact Round-Trip Machine-Byte Decoder ---
+
+local read_le_i32(code: [int], off: int) -> int {
+    u = gi(code, off, 0)
+        + shl(gi(code, off + F32K[#off1], 0), WIDTH[#shift_byte1])
+        + shl(gi(code, off + F32K[#off2], 0), WIDTH[#shift_byte2])
+        + shl(gi(code, off + F32K[#off3], 0), WIDTH[#shift_byte3]);
+    if u > WIDTH[#i32_max] then u - WIDTH[#u32_radix] else u
+}
+
+/// Decodes ModRM + optional canonical SIB (`rsp`/`r12`) + `disp8`/`disp32` at [off].
+local dec_modrm(code: [int], off: int, r_hi: int, b_hi: int) -> (int, int, int, int, int) | #decodeErr {
+    if off >= code.len { #decodeErr } else {
+        mrm = gi(code, off, 0);
+        md = shr(mrm, MODRM[#mod_shift]);
+        reg = r_hi + bitAnd(shr(mrm, MODRM[#reg_shift]), REGBITS[#low3_mask]);
+        rm_lo = bitAnd(mrm, REGBITS[#low3_mask]);
+        if md == MODRM[#mod_reg_val] { (md, reg, b_hi + rm_lo, 0, off + F32K[#off1]) } else {
+            (base, p1, sib_ok) = if rm_lo == MODRM[#rm_sib] {
+                if off + F32K[#off1] >= code.len { (0, off, false) } else {
+                    sb = gi(code, off + F32K[#off1], 0);
+                    idx_lo = bitAnd(shr(sb, MODRM[#reg_shift]), REGBITS[#low3_mask]);
+                    (b_hi + bitAnd(sb, REGBITS[#low3_mask]), off + F32K[#off2], idx_lo == SIB[#index_none])
+                }
+            } else { (b_hi + rm_lo, off + F32K[#off1], true) };
+            if !sib_ok { #decodeErr } else if md == 0 {
+                if rm_lo == MODRM[#rm_rip] then #decodeErr else (md, reg, base, 0, p1)
+            } else if md == F32K[#bit_on] {
+                if p1 >= code.len { #decodeErr } else {
+                    d8 = gi(code, p1, 0);
+                    (
+                        md,
+                        reg,
+                        base,
+                        if d8 >= F32K[#u8_sign] then d8 - F32K[#u8_radix] else d8,
+                        p1 + F32K[#off1],
+                    )
+                }
+            } else if p1 + F32K[#off4] > code.len { #decodeErr } else {
+                (md, reg, base, read_le_i32(code, p1), p1 + F32K[#off4])
+            }
+        }
+    }
+}
+
+/// Maps `0F` packed single-precision reg-reg arithmetic opcode to [F32Op].
+local dec_0f_alu(opc: int) -> F32Op | #decodeErr = if opc == F32K[#opc_addps] { #vaddps } else if opc
+    == F32K[#opc_subps] { #vsubps } else if opc == F32K[#opc_mulps] { #vmulps } else if opc
+    == F32K[#opc_divps] { #vdivps } else { #decodeErr };
+
+/// Decodes a VEX-prefixed (`0xC5`/`0xC4`) packed `f32` instruction after its prefix bytes.
+local dec_vex_body(
+    code: [int],
+    opc_off: int,
+    r_hi: int,
+    b_hi: int,
+    vv: int,
+    mp: int,
+    w: int,
+    l: int,
+    pp: int,
+) -> (F32Inst, int) | #decodeErr {
+    if opc_off >= code.len || w != F32K[#w0] { #decodeErr } else {
+        opc = gi(code, opc_off, 0);
+        wd: F32Width = if l == F32K[#l256] then #vex256 else #vex128;
+        match dec_modrm(code, opc_off + F32K[#off1], r_hi, b_hi) {
+            #decodeErr -> #decodeErr,
+            (md, reg, rm, disp, nxt) -> {
+                is_reg = md == MODRM[#mod_reg_val];
+                if mp == VEX[#map_0f38] && pp == VEX[#pp_66] {
+                    if opc == F32K[#opc_bcastss] && vv == 0 {
+                        op: F32Op = if is_reg then #vbroadcastssRr else #vbroadcastssMem;
+                        (F32Inst(op:, width: wd, dst: reg, src1: rm, src2: 0, disp:), nxt)
+                    } else if opc == F32K[#opc_vfmadd231ps] && is_reg {
+                        (F32Inst(op: #vfmadd231ps, width: wd, dst: reg, src1: vv, src2: rm, disp: 0), nxt)
+                    } else { #decodeErr }
+                } else if mp != VEX[#map_0f] || pp != VEX[#pp_none] { #decodeErr } else if !is_reg
+                    && vv == 0
+                    && (opc == F32K[#opc_movups_ld] || opc == F32K[#opc_movups_st]) {
+                    op: F32Op = if opc == F32K[#opc_movups_ld] then #vmovupsLd else #vmovupsSt;
+                    (F32Inst(op:, width: wd, dst: reg, src1: rm, src2: 0, disp:), nxt)
+                } else if is_reg && vv == 0 && opc == F32K[#opc_sqrtps] {
+                    (F32Inst(op: #vsqrtps, width: wd, dst: reg, src1: rm, src2: 0, disp: 0), nxt)
+                } else if !is_reg { #decodeErr } else {
+                    match dec_0f_alu(opc) {
+                        #decodeErr -> #decodeErr,
+                        op -> (F32Inst(op:, width: wd, dst: reg, src1: vv, src2: rm, disp: 0), nxt),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Decodes a legacy 128-bit SSE (`*ps`) or scalar SSE (`*ss`) instruction at [off].
+local dec_sse_legacy(code: [int], off: int, is_ss: bool) -> (F32Inst, int) | #decodeErr {
+    p0 = if is_ss then off + F32K[#off1] else off;
+    b = gi(code, p0, 0);
+    has_rex = p0 < code.len && b >= REX[#base] && b <= REX[#max];
+    r_hi = if has_rex && bitAnd(b, REX[#r_bit]) != 0 then REGBITS[#hi_step] else 0;
+    b_hi = if has_rex && bitAnd(b, REX[#b_bit]) != 0 then REGBITS[#hi_step] else 0;
+    p1 = if has_rex then p0 + F32K[#off1] else p0;
+    if p1 + F32K[#off1] >= code.len || gi(code, p1, 0) != PFX[#esc_0f] { #decodeErr } else {
+        opc = gi(code, p1 + F32K[#off1], 0);
+        match dec_modrm(code, p1 + F32K[#off2], r_hi, b_hi) {
+            #decodeErr -> #decodeErr,
+            (md, reg, rm, disp, nxt) -> {
+                is_reg = md == MODRM[#mod_reg_val];
+                if is_ss {
+                    if !is_reg && (opc == F32K[#opc_movups_ld] || opc == F32K[#opc_movups_st]) {
+                        op: F32Op = if opc == F32K[#opc_movups_ld] then #movssLd else #movssSt;
+                        (F32Inst(op:, width: #scalarSs, dst: reg, src1: rm, src2: 0, disp:), nxt)
+                    } else if is_reg && opc == F32K[#opc_movups_ld] {
+                        (F32Inst(op: #movssRr, width: #scalarSs, dst: reg, src1: rm, src2: 0, disp: 0), nxt)
+                    } else if is_reg && (opc == F32K[#opc_addps] || opc == F32K[#opc_mulps]) {
+                        op: F32Op = if opc == F32K[#opc_addps] then #addss else #mulss;
+                        (F32Inst(op:, width: #scalarSs, dst: reg, src1: rm, src2: 0, disp: 0), nxt)
+                    } else { #decodeErr }
+                } else if !is_reg && (opc == F32K[#opc_movups_ld] || opc == F32K[#opc_movups_st]) {
+                    op: F32Op = if opc == F32K[#opc_movups_ld] then #vmovupsLd else #vmovupsSt;
+                    (F32Inst(op:, width: #sse128, dst: reg, src1: rm, src2: 0, disp:), nxt)
+                } else if is_reg && opc == F32K[#opc_sqrtps] {
+                    (F32Inst(op: #vsqrtps, width: #sse128, dst: reg, src1: rm, src2: 0, disp: 0), nxt)
+                } else if !is_reg { #decodeErr } else {
+                    match dec_0f_alu(opc) {
+                        #decodeErr -> #decodeErr,
+                        op -> (F32Inst(op:, width: #sse128, dst: reg, src1: reg, src2: rm, disp: 0), nxt),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Decodes one VEX-256, VEX-128, SSE-128, or scalar `*ss` instruction at [off] in [code].
+f32_decode_inst(code: [int], off: int) -> (F32Inst, int) | #decodeErr {
+    if off < 0 || off >= code.len { #decodeErr } else {
+        b0 = gi(code, off, 0);
+        if b0 == VEX[#vex2] {
+            if off + F32K[#off2] >= code.len { #decodeErr } else {
+                p1 = gi(code, off + F32K[#off1], 0);
+                opc = gi(code, off + F32K[#off2], 0);
+                if p1 == F32K[#vzu_p1] && opc == F32K[#opc_vzeroupper] {
+                    (f32_vzeroupper(), off + F32K[#off3])
+                } else {
+                    r_hi = (F32K[#bit_on] - shr(p1, VEX[#bit7_shift])) * REGBITS[#hi_step];
+                    vv = REGBITS[#reg4_mask] - bitAnd(shr(p1, VEX[#vvvv_shift]), REGBITS[#reg4_mask]);
+                    l = bitAnd(shr(p1, VEX[#l_shift]), F32K[#bit_on]);
+                    pp = bitAnd(p1, VEX[#pp_mask]);
+                    dec_vex_body(code, off + F32K[#off2], r_hi, 0, vv, VEX[#map_0f], F32K[#w0], l, pp)
+                }
+            }
+        } else if b0 == VEX[#vex3] {
+            if off + F32K[#off3] >= code.len { #decodeErr } else {
+                p1 = gi(code, off + F32K[#off1], 0);
+                p2 = gi(code, off + F32K[#off2], 0);
+                r_hi = (F32K[#bit_on] - shr(p1, VEX[#bit7_shift])) * REGBITS[#hi_step];
+                x_inv = bitAnd(shr(p1, VEX[#x_shift]), F32K[#bit_on]);
+                b_hi = (F32K[#bit_on] - bitAnd(shr(p1, VEX[#b_shift]), F32K[#bit_on])) * REGBITS[#hi_step];
+                mp = bitAnd(p1, VEX[#map_mask]);
+                w = shr(p2, VEX[#bit7_shift]);
+                vv = REGBITS[#reg4_mask] - bitAnd(shr(p2, VEX[#vvvv_shift]), REGBITS[#reg4_mask]);
+                l = bitAnd(shr(p2, VEX[#l_shift]), F32K[#bit_on]);
+                pp = bitAnd(p2, VEX[#pp_mask]);
+                if x_inv != F32K[#bit_on] { #decodeErr } else {
+                    dec_vex_body(code, off + F32K[#off3], r_hi, b_hi, vv, mp, w, l, pp)
+                }
+            }
+        } else if b0 == PFX[#pf3] { dec_sse_legacy(code, off, true) } else {
+            dec_sse_legacy(code, off, false)
+        }
+    }
+}
+
+/// Decodes a complete stream of packed/scalar `f32` instructions from [code].
+f32_decode_stream(code: [int]) -> [F32Inst] | #decodeErr {
+    st = loop k {
+        initial .off = 0;
+        initial .out: [F32Inst] = [];
+        initial .ok = true;
+        while off < code.len && ok;
+        match f32_decode_inst(code, off) {
+            #decodeErr -> {
+                ok' = false;
+            },
+            (ins, nxt) -> {
+                out*.push(ins);
+                off' = nxt;
+            },
+        };
+    };
+    if st.ok then st.out else #decodeErr
+}
