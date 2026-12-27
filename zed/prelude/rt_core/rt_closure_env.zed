@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) Perceus-tracked closure env frame, partial-application curry builder, thunk
+//! memoization, and O(1)-stack trampoline tail-call driver replacing `rt_shim.c` closure helpers.
+
+PortCaps = [];
+
+import rt_perceus_rc.{
+    RC_STATUS,
+    RcHeap,
+    rc_alloc,
+    rc_drop,
+    rc_drop_reuse,
+    rc_dup,
+    rc_is_unique,
+    rc_live_objects,
+    rc_read_word,
+    rc_refcount,
+    rc_write_word,
+};
+import rt_slab_alloc.{slab_class_for, slab_write_word};
+
+/// Geometry limits and null sentinel for closure environments, curry frames, and thunks.
+CLO_CFG = { #null -> -1, #maxSlots -> 28, #envHdr -> 4, #curHdr -> 5, #thWords -> 6, #wordB -> 8 };
+
+/// `RcHeap` object kind tags mirroring `S1_KIND_BOX`, `S1_KIND_PAIR`, and `S1_KIND_BOX_BIG`.
+CLO_KIND = { #env -> 5, #curry -> 6, #thunk -> 7 };
+
+/// Canonical status codes returned by closure env, curry, thunk, trampoline, and op helpers.
+CLO_STATUS = {
+    #ok -> 0,
+    #partial -> 1,
+    #saturated -> 2,
+    #cached -> 3,
+    #evaluated -> 4,
+    #reusedInPlace -> 5,
+    #reallocated -> 6,
+    #invalidHandle -> 7,
+    #outOfBounds -> 8,
+    #overApplied -> 9,
+    #blackholeCycle -> 10,
+    #sharedWrite -> 11,
+    #stepLimit -> 12,
+    #divByZero -> 13,
+    #unknownOp -> 14,
+    #rcError -> 15,
+    #wrongKind -> 16,
+};
+
+/// Call-by-need thunk lifecycle states (with `#evaluating` acting as a blackhole cycle guard).
+THUNK_STATE = { #unevaluated -> 0, #evaluating -> 1, #evaluated -> 2 };
+
+/// Discriminant tags for `TrampStep.tag` in the iterative tail-call trampoline driver.
+TRAMP_TAG = { #done -> 0, #bounce -> 1, #error -> 2 };
+
+/// Pure-Zed operator closure dispatch codes mirroring `s1_op_trampoline` in `rt_shim.c`.
+OP_CODE = {
+    #intAdd -> 0,
+    #intSub -> 1,
+    #intMul -> 2,
+    #intDiv -> 3,
+    #intMin -> 4,
+    #intMax -> 5,
+    #boolAnd -> 6,
+    #boolOr -> 7,
+    #bitAnd -> 8,
+    #bitOr -> 9,
+    #bitXor -> 10,
+};
+
+/// Unified result returned by closure environment and drop operations.
+struct CloRes { heap: RcHeap, handle: int, value: int, flag: bool, status: int }
+
+/// Decoded metadata header for a live closure environment frame.
+struct CloHeader { fn_id: int, arity: int, cap_len: int, ptr_mask: int, rc: int, status: int }
+
+/// Result returned by partial application curry steps (`#partial`, `#saturated`, or error).
+struct CurryRes { heap: RcHeap, handle: int, fn_id: int, env_handle: int, args: [int], status: int }
+
+/// Context passed into a thunk's pure evaluator callback.
+struct ThunkCtx { heap: RcHeap, fn_id: int, env_handle: int }
+
+/// Result returned by a thunk's evaluator callback.
+struct ThunkEval { heap: RcHeap, value: int, status: int }
+
+/// Result returned by call-by-need thunk force operations.
+struct ThunkRes { heap: RcHeap, value: int, eval_count: int, status: int }
+
+/// Single step value threaded through the iterative tail-call trampoline driver.
+struct TrampStep {
+    heap: RcHeap,
+    tag: int,
+    fn_id: int,
+    env_handle: int,
+    args: [int],
+    result: int,
+    status: int,
+}
+
+/// Final telemetry and result returned by `tramp_run`.
+struct TrampRes { heap: RcHeap, result: int, steps: int, bounces: int, peak_live: int, status: int }
+
+/// Result returned by `op_trampoline_eval`.
+struct OpRes { value: int, status: int }
+
+local gi(xs: [int], i: int, fb: int) -> int = if i >= 0 && i < xs.len then (xs[i]
+    else #outOfBounds -> fb) else fb;
+
+local mhas(m: int, i: int) -> bool = i >= 0 && i < 62 && bitAnd(shr(m, i), 1) != 0;
+
+local rw(h: RcHeap, id: int, i: int) -> int = rc_read_word(h, id, i).value;
+
+local r_ok(heap: RcHeap, handle: int, value: int, flag: bool, status: int) -> CloRes {
+    CloRes(heap:, handle:, value:, flag:, status:)
+}
+
+local r_er(heap: RcHeap, handle: int, status: int) -> CloRes {
+    CloRes(heap:, handle:, value: 0, flag: false, status:)
+}
+
+local mk_c(heap: RcHeap, handle: int, fn_id: int, env_handle: int, args: [int], status: int) -> CurryRes {
+    CurryRes(heap:, handle:, fn_id:, env_handle:, args:, status:)
+}
+
+local mk_t(heap: RcHeap, value: int, eval_count: int, status: int) -> ThunkRes {
+    ThunkRes(heap:, value:, eval_count:, status:)
+}
+
+local cat(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(gi(src, i, CLO_CFG[#null]));
+}.out;
+
+local spatch(h: RcHeap, id: int, idx: int, v: int) -> RcHeap {
+    RcHeap(strict: h.strict, slab: slab_write_word(h.slab, id, idx, v).arena, stats: h.stats, meta: h.meta)
+}
+
+local check_kd(h: RcHeap, id: int, kd: int) -> CloRes {
+    r0 = rc_read_word(h, id, 0);
+    if r0.status != RC_STATUS[#ok] { r_er(r0.heap, id, CLO_STATUS[#rcError]) } else if gi(h.meta.kind, id, 0)
+        != kd { r_er(r0.heap, id, CLO_STATUS[#wrongKind]) } else {
+        r_ok(r0.heap, id, r0.value, true, CLO_STATUS[#ok])
+    }
+}
+
+local dup_mask(h: RcHeap, xs: [int], mask: int) -> CloRes {
+    r = loop i {
+        initial .hp = h;
+        initial .dp: [int] = [];
+        initial .ok = true;
+        while i < xs.len && ok;
+        v = gi(xs, i, CLO_CFG[#null]);
+        do_d = mhas(mask, i) && v >= 0;
+        d = if do_d then rc_dup(hp, v) else rc_is_unique(hp, v);
+        hp' = if do_d then d.heap else hp;
+        ok' = if do_d then d.status == RC_STATUS[#ok] else true;
+        dp' = if do_d && ok' then dp.push(v) else dp;
+    };
+    if r.ok { r_ok(r.hp, CLO_CFG[#null], 0, true, CLO_STATUS[#ok]) } else {
+        r_er(drop_xs(r.hp, r.dp), CLO_CFG[#null], CLO_STATUS[#rcError])
+    }
+}
+
+local wr_all(h: RcHeap, id: int, base: int, xs: [int]) -> CloRes {
+    r = loop i {
+        initial .hp = h;
+        initial .ok = true;
+        while i < xs.len && ok;
+        wr = rc_write_word(hp, id, base + i, gi(xs, i, 0));
+        hp' = wr.heap;
+        ok' = wr.status == RC_STATUS[#ok];
+    };
+    r_ok(r.hp, id, 0, r.ok, if r.ok then CLO_STATUS[#ok] else CLO_STATUS[#rcError])
+}
+
+local read_masked(h: RcHeap, id: int, base: int, n: int, mask: int, init: [int]) -> [int] = loop i {
+    initial .o = init;
+    while i < n;
+    v = rw(h, id, base + i);
+    o' = if mhas(mask, i) && v >= 0 then o.push(v) else o;
+}.o;
+
+local kids_of(h: RcHeap, id: int, kd: int) -> [int] {
+    eh = rw(h, id, 2);
+    if kd == CLO_KIND[#env] { read_masked(h, id, CLO_CFG[#envHdr], eh, rw(h, id, 3), []) } else if kd
+        == CLO_KIND[#curry] {
+        read_masked(h, id, CLO_CFG[#curHdr], rw(h, id, 3), rw(h, id, 4), if eh >= 0 then [eh] else [])
+    } else if kd == CLO_KIND[#thunk] {
+        cv = rw(h, id, 3);
+        q0: [int] = if eh >= 0 then [eh] else [];
+        if rw(h, id, 0) == THUNK_STATE[#evaluated] && rw(h, id, 4) != 0 && cv >= 0 then q0.push(cv) else q0
+    } else { [] }
+}
+
+/// Iteratively drops [handle] and cascades Perceus drops to all RC-tracked children in O(1) stack space.
+clo_drop_any(heap: RcHeap, handle: int) -> CloRes {
+    if handle < 0 { r_er(heap, handle, CLO_STATUS[#invalidHandle]) } else {
+        r = loop step {
+            initial .h = heap;
+            initial .q = [handle];
+            initial .hd = 0;
+            initial .ok = true;
+            while hd < q.len && ok;
+            cur = gi(q, hd, CLO_CFG[#null]);
+            u = rc_is_unique(h, cur);
+            ok_u = u.status == RC_STATUS[#ok];
+            kd = gi(u.heap.meta.kind, cur, 0);
+            q' = if ok_u && u.flag then cat(q, kids_of(u.heap, cur, kd)) else q;
+            dr = if ok_u then rc_drop(u.heap, cur) else u;
+            h' = dr.heap;
+            hd' = hd + 1;
+            ok' = ok_u && dr.status <= RC_STATUS[#freed];
+        };
+        r_ok(r.h, handle, 0, r.ok, if r.ok then CLO_STATUS[#ok] else CLO_STATUS[#rcError])
+    }
+}
+
+local drop_xs(h: RcHeap, xs: [int]) -> RcHeap = loop i {
+    initial .hp = h;
+    while i < xs.len;
+    hp' = clo_drop_any(hp, gi(xs, i, CLO_CFG[#null])).heap;
+}.hp;
+
+local filter_mask(xs: [int], mask: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < xs.len;
+    v = gi(xs, i, CLO_CFG[#null]);
+    o' = if mhas(mask, i) && v >= 0 then o.push(v) else o;
+}.o;
+
+/// Allocates a Perceus-tracked closure environment frame (`S1_KIND_BOX`) capturing [caps] with RC [ptr_mask].
+clo_env_new(heap: RcHeap, fn_id: int, arity: int, caps: [int], ptr_mask: int) -> CloRes {
+    if arity < 0 || caps.len > CLO_CFG[#maxSlots] {
+        r_er(heap, CLO_CFG[#null], CLO_STATUS[#outOfBounds])
+    } else {
+        dp = dup_mask(heap, caps, ptr_mask);
+        if dp.status != CLO_STATUS[#ok] { dp } else {
+            al = rc_alloc(dp.heap, (CLO_CFG[#envHdr] + caps.len) * CLO_CFG[#wordB], CLO_KIND[#env]);
+            if al.status != RC_STATUS[#ok] {
+                r_er(drop_xs(al.heap, filter_mask(caps, ptr_mask)), CLO_CFG[#null], CLO_STATUS[#rcError])
+            } else {
+                wr = wr_all(al.heap, al.handle, 0, cat([fn_id, arity, caps.len, ptr_mask], caps));
+                r_ok(wr.heap, al.handle, caps.len, wr.flag, wr.status)
+            }
+        }
+    }
+}
+
+/// Increments the Perceus reference count of closure, curry, or thunk handle [handle].
+clo_env_dup(heap: RcHeap, handle: int) -> CloRes {
+    d = rc_dup(heap, handle);
+    st = if d.status == RC_STATUS[#ok] then CLO_STATUS[#ok] else CLO_STATUS[#rcError];
+    r_ok(d.heap, handle, d.value, st == CLO_STATUS[#ok], st)
+}
+
+/// Decodes header metadata (`fn_id`, `arity`, `cap_len`, `ptr_mask`, `rc`) of closure env [id].
+clo_env_header(h: RcHeap, id: int) -> CloHeader {
+    ck = check_kd(h, id, CLO_KIND[#env]);
+    if ck.status != CLO_STATUS[#ok] {
+        CloHeader(fn_id: 0, arity: 0, cap_len: 0, ptr_mask: 0, rc: 0, status: ck.status)
+    } else {
+        CloHeader(
+            fn_id: ck.value,
+            arity: rw(h, id, 1),
+            cap_len: rw(h, id, 2),
+            ptr_mask: rw(h, id, 3),
+            rc: rc_refcount(h, id),
+            status: CLO_STATUS[#ok],
+        )
+    }
+}
+
+/// Reads captured slot [idx] from live closure environment [handle].
+clo_env_get_cap(heap: RcHeap, handle: int, idx: int) -> CloRes {
+    ck = check_kd(heap, handle, CLO_KIND[#env]);
+    if ck.status != CLO_STATUS[#ok] { ck } else if idx < 0 || idx >= rw(ck.heap, handle, 2) {
+        r_er(ck.heap, handle, CLO_STATUS[#outOfBounds])
+    } else { r_ok(ck.heap, handle, rw(ck.heap, handle, CLO_CFG[#envHdr] + idx), true, CLO_STATUS[#ok]) }
+}
+
+/// Updates capture slot [idx] in place when [handle] is uniquely owned (`rc == 1`), preserving RC balance.
+clo_env_set_cap(heap: RcHeap, handle: int, idx: int, val: int) -> CloRes {
+    ck = check_kd(heap, handle, CLO_KIND[#env]);
+    if ck.status != CLO_STATUS[#ok] { ck } else {
+        u = rc_is_unique(ck.heap, handle);
+        if !u.flag { r_er(u.heap, handle, CLO_STATUS[#sharedWrite]) } else if idx < 0
+            || idx >= rw(u.heap, handle, 2) { r_er(u.heap, handle, CLO_STATUS[#outOfBounds]) } else {
+            is_rc = mhas(rw(u.heap, handle, 3), idx);
+            ov = rw(u.heap, handle, CLO_CFG[#envHdr] + idx);
+            h1 = if is_rc && val >= 0 then rc_dup(u.heap, val).heap else u.heap;
+            wr = rc_write_word(h1, handle, CLO_CFG[#envHdr] + idx, val);
+            h2 = if is_rc && ov >= 0 then clo_drop_any(wr.heap, ov).heap else wr.heap;
+            r_ok(h2, handle, val, wr.status == RC_STATUS[#ok], CLO_STATUS[#ok])
+        }
+    }
+}
+
+/// Perceus `drop_reuse` for closure env frames: reuses [handle] in place when unique & same slab class,
+/// safely handling self-aliased RC captures; otherwise drops/splits and reallocates.
+clo_env_reuse(heap: RcHeap, handle: int, fn_id: int, arity: int, caps: [int], ptr_mask: int) -> CloRes {
+    ck = check_kd(heap, handle, CLO_KIND[#env]);
+    if ck.status != CLO_STATUS[#ok] { ck } else if arity < 0 || caps.len > CLO_CFG[#maxSlots] {
+        r_er(ck.heap, handle, CLO_STATUS[#outOfBounds])
+    } else {
+        u = rc_is_unique(ck.heap, handle);
+        dp = dup_mask(u.heap, caps, ptr_mask);
+        if dp.status != CLO_STATUS[#ok] { dp } else {
+            nb = (CLO_CFG[#envHdr] + caps.len) * CLO_CFG[#wordB];
+            words = cat([fn_id, arity, caps.len, ptr_mask], caps);
+            if u.flag && slab_class_for(gi(dp.heap.meta.bytes, handle, 0)) == slab_class_for(nb) {
+                okids = kids_of(dp.heap, handle, CLO_KIND[#env]);
+                re = rc_drop_reuse(dp.heap, handle, nb, CLO_KIND[#env]);
+                wr = wr_all(re.heap, re.handle, 0, words);
+                r_ok(drop_xs(wr.heap, okids), re.handle, caps.len, true, CLO_STATUS[#reusedInPlace])
+            } else {
+                al = rc_alloc(clo_drop_any(dp.heap, handle).heap, nb, CLO_KIND[#env]);
+                wr = wr_all(al.heap, al.handle, 0, words);
+                r_ok(wr.heap, al.handle, caps.len, false, CLO_STATUS[#reallocated])
+            }
+        }
+    }
+}
+
+/// Creates an empty Perceus-tracked partial application curry builder for [fn_id]/[arity]/[env_handle].
+curry_new(heap: RcHeap, fn_id: int, arity: int, env_handle: int) -> CloRes {
+    if arity < 0 || arity > CLO_CFG[#maxSlots] { r_er(heap, CLO_CFG[#null], CLO_STATUS[#outOfBounds]) } else {
+        h1 = if env_handle >= 0 then rc_dup(heap, env_handle).heap else heap;
+        al = rc_alloc(h1, CLO_CFG[#curHdr] * CLO_CFG[#wordB], CLO_KIND[#curry]);
+        if al.status != RC_STATUS[#ok] { r_er(al.heap, CLO_CFG[#null], CLO_STATUS[#rcError]) } else {
+            wr = wr_all(al.heap, al.handle, 0, [fn_id, arity, env_handle, 0, 0]);
+            r_ok(wr.heap, al.handle, arity, wr.flag, wr.status)
+        }
+    }
+}
+
+local cur_app(h: RcHeap, id: int, args: [int], am: int, cons: bool) -> CurryRes {
+    ck = check_kd(h, id, CLO_KIND[#curry]);
+    if ck.status != CLO_STATUS[#ok] { mk_c(ck.heap, id, 0, CLO_CFG[#null], [], ck.status) } else {
+        fid = ck.value;
+        ar = rw(ck.heap, id, 1);
+        eh = rw(ck.heap, id, 2);
+        ol = rw(ck.heap, id, 3);
+        om = rw(ck.heap, id, 4);
+        tot = ol + args.len;
+        if tot > ar { mk_c(ck.heap, id, fid, eh, [], CLO_STATUS[#overApplied]) } else if tot
+            > CLO_CFG[#maxSlots] { mk_c(ck.heap, id, fid, eh, [], CLO_STATUS[#outOfBounds]) } else {
+            oa = loop i {
+                initial .o: [int] = [];
+                while i < ol;
+                o' = o.push(rw(ck.heap, id, CLO_CFG[#curHdr] + i));
+            }.o;
+            all = cat(oa, args);
+            if tot == ar { mk_c(ck.heap, id, fid, eh, all, CLO_STATUS[#saturated]) } else {
+                dp = dup_mask(ck.heap, args, am);
+                if dp.status != CLO_STATUS[#ok] {
+                    mk_c(dp.heap, id, fid, eh, [], CLO_STATUS[#rcError])
+                } else {
+                    u = rc_is_unique(dp.heap, id);
+                    nb = (CLO_CFG[#curHdr] + tot) * CLO_CFG[#wordB];
+                    ws = cat([fid, ar, eh, tot, bitOr(om, shl(am, ol))], all);
+                    if cons && u.flag && slab_class_for(gi(u.heap.meta.bytes, id, 0)) == slab_class_for(nb) {
+                        mk_c(wr_all(u.heap, id, 0, ws).heap, id, fid, eh, all, CLO_STATUS[#partial])
+                    } else {
+                        h1 = dup_mask(if eh >= 0 then rc_dup(u.heap, eh).heap else u.heap, oa, om).heap;
+                        al = rc_alloc(if cons then clo_drop_any(h1, id).heap else h1, nb, CLO_KIND[#curry]);
+                        mk_c(
+                            wr_all(al.heap, al.handle, 0, ws).heap,
+                            al.handle,
+                            fid,
+                            eh,
+                            all,
+                            CLO_STATUS[#partial],
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies [xs] functionally to curry frame [id] (non-consuming; returns `#partial` or `#saturated`).
+curry_apply(h: RcHeap, id: int, xs: [int], m: int) -> CurryRes = cur_app(h, id, xs, m, false);
+
+/// Applies [xs] consuming [id] on `#partial` (Perceus reuse when unique); `#saturated` leaves [id] live.
+curry_apply_owned(h: RcHeap, id: int, xs: [int], m: int) -> CurryRes = cur_app(h, id, xs, m, true);
+
+/// Allocates an `#unevaluated` call-by-need memoizing thunk capturing [env_handle] (`val_is_rc` tracks RC).
+thunk_new(heap: RcHeap, fn_id: int, env_handle: int, val_is_rc: bool) -> CloRes {
+    h1 = if env_handle >= 0 then rc_dup(heap, env_handle).heap else heap;
+    al = rc_alloc(h1, CLO_CFG[#thWords] * CLO_CFG[#wordB], CLO_KIND[#thunk]);
+    if al.status != RC_STATUS[#ok] { r_er(al.heap, CLO_CFG[#null], CLO_STATUS[#rcError]) } else {
+        ws = [THUNK_STATE[#unevaluated], fn_id, env_handle, 0, if val_is_rc then 1 else 0, 0];
+        wr = wr_all(al.heap, al.handle, 0, ws);
+        r_ok(wr.heap, al.handle, THUNK_STATE[#unevaluated], wr.flag, wr.status)
+    }
+}
+
+/// Queries the current `THUNK_STATE` of live thunk [handle].
+thunk_state(heap: RcHeap, handle: int) -> CloRes = check_kd(heap, handle, CLO_KIND[#thunk]);
+
+/// Begins forcing thunk [id]: returns `#cached` if memoized, `#blackholeCycle` on re-entry, or `#ok`.
+thunk_begin_force(h: RcHeap, id: int) -> ThunkRes {
+    ck = check_kd(h, id, CLO_KIND[#thunk]);
+    if ck.status != CLO_STATUS[#ok] { mk_t(ck.heap, 0, 0, ck.status) } else {
+        ec = rw(ck.heap, id, 5);
+        if ck.value == THUNK_STATE[#evaluated] {
+            mk_t(ck.heap, rw(ck.heap, id, 3), ec, CLO_STATUS[#cached])
+        } else if ck.value == THUNK_STATE[#evaluating] {
+            mk_t(ck.heap, 0, ec, CLO_STATUS[#blackholeCycle])
+        } else { mk_t(spatch(ck.heap, id, 0, THUNK_STATE[#evaluating]), 0, ec, CLO_STATUS[#ok]) }
+    }
+}
+
+/// Completes forcing thunk [id], memoizing [val] and immediately dropping its captured env frame.
+thunk_complete_force(h: RcHeap, id: int, val: int) -> ThunkRes {
+    ck = check_kd(h, id, CLO_KIND[#thunk]);
+    if ck.status != CLO_STATUS[#ok] { mk_t(ck.heap, 0, 0, ck.status) } else if ck.value
+        != THUNK_STATE[#evaluating] { mk_t(ck.heap, 0, 0, CLO_STATUS[#wrongKind]) } else {
+        eh = rw(ck.heap, id, 2);
+        ec = rw(ck.heap, id, 5) + 1;
+        h1 = if rw(ck.heap, id, 4) != 0 && val >= 0 then rc_dup(ck.heap, val).heap else ck.heap;
+        h2 = spatch(spatch(h1, id, 0, THUNK_STATE[#evaluated]), id, 2, CLO_CFG[#null]);
+        h3 = spatch(spatch(h2, id, 3, val), id, 5, ec);
+        mk_t(if eh >= 0 then clo_drop_any(h3, eh).heap else h3, val, ec, CLO_STATUS[#evaluated])
+    }
+}
+
+/// Forces call-by-need thunk [id] via [eval_fn], memoizing on first force and guarding blackhole cycles.
+thunk_force_with(h: RcHeap, id: int, eval_fn: ThunkCtx -> ThunkEval) -> ThunkRes {
+    bg = thunk_begin_force(h, id);
+    if bg.status != CLO_STATUS[#ok] { bg } else {
+        ev = eval_fn(ThunkCtx(heap: bg.heap, fn_id: rw(bg.heap, id, 1), env_handle: rw(bg.heap, id, 2)));
+        if ev.status != CLO_STATUS[#ok] {
+            mk_t(spatch(ev.heap, id, 0, THUNK_STATE[#unevaluated]), 0, bg.eval_count, ev.status)
+        } else { thunk_complete_force(ev.heap, id, ev.value) }
+    }
+}
+
+/// Constructs a terminal `#done` trampoline step with final [result].
+tramp_done(heap: RcHeap, result: int) -> TrampStep {
+    n = CLO_CFG[#null];
+    TrampStep(heap:, tag: TRAMP_TAG[#done], fn_id: 0, env_handle: n, args: [], result:, status: 0)
+}
+
+/// Constructs a tail-call `#bounce` trampoline step targeting [fn_id]/[env_handle]/[args].
+tramp_bounce(heap: RcHeap, fn_id: int, env_handle: int, args: [int]) -> TrampStep {
+    TrampStep(heap:, tag: TRAMP_TAG[#bounce], fn_id:, env_handle:, args:, result: 0, status: 0)
+}
+
+/// Constructs a terminal `#error` trampoline step with status [status].
+tramp_error(heap: RcHeap, status: int) -> TrampStep {
+    n = CLO_CFG[#null];
+    TrampStep(heap:, tag: TRAMP_TAG[#error], fn_id: 0, env_handle: n, args: [], result: 0, status:)
+}
+
+/// Runs an O(1)-stack iterative tail-call trampoline until `#done`, `#error`, or [lim] step limit.
+tramp_run(h: RcHeap, fid: int, env: int, args: [int], lim: int, f: TrampStep -> TrampStep) -> TrampRes {
+    r = loop si {
+        initial .cur = tramp_bounce(h, fid, env, args);
+        initial .steps = 0;
+        initial .bounces = 0;
+        initial .peak = rc_live_objects(h);
+        while cur.tag == TRAMP_TAG[#bounce] && steps < lim;
+        nxt = f(cur);
+        lv = rc_live_objects(nxt.heap);
+        cur' = nxt;
+        steps' = steps + 1;
+        bounces' = if nxt.tag == TRAMP_TAG[#bounce] then bounces + 1 else bounces;
+        peak' = if lv > peak then lv else peak;
+    };
+    c = r.cur;
+    st = if c.tag == TRAMP_TAG[#done] then CLO_STATUS[#ok] else if c.tag
+        == TRAMP_TAG[#error] then c.status else CLO_STATUS[#stepLimit];
+    TrampRes(
+        heap: c.heap,
+        result: c.result,
+        steps: r.steps,
+        bounces: r.bounces,
+        peak_live: r.peak,
+        status: st,
+    )
+}
+
+/// Pure-Zed operator closure trampoline evaluator mirroring `s1_op_trampoline` in `rt_shim.c`.
+op_trampoline_eval(op: int, a: int, b: int) -> OpRes = if op == OP_CODE[#intDiv] && b == 0 {
+    OpRes(value: 0, status: CLO_STATUS[#divByZero])
+} else if op < OP_CODE[#intAdd] || op > OP_CODE[#bitXor] {
+    OpRes(value: 0, status: CLO_STATUS[#unknownOp])
+} else {
+    v = if op == OP_CODE[#intAdd] then a + b else if op == OP_CODE[#intSub] then a - b else if op
+        == OP_CODE[#intMul] then a * b else if op == OP_CODE[#intDiv] then (a div b
+        else #divByZero -> 0) else if op == OP_CODE[#intMin] then if a <= b then a else b else if op
+        == OP_CODE[#intMax] then if a >= b then a else b else if op == OP_CODE[#boolAnd] then if a != 0
+        && b != 0 then 1 else 0 else if op == OP_CODE[#boolOr] then if a != 0
+        || b != 0 then 1 else 0 else if op == OP_CODE[#bitAnd] then bitAnd(a, b) else if op
+        == OP_CODE[#bitOr] then bitOr(a, b) else bitXor(a, b);
+    OpRes(value: v, status: CLO_STATUS[#ok])
+};
