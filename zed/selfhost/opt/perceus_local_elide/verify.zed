@@ -1,0 +1,304 @@
+//! Independent fail-closed proof verifier for [PerceusLocalElidePlan] (`opt.perceus_local_elide.verify`).
+//!
+//! Independently re-derives every site's defining output, placement kind, exact byte size, transitive
+//! frame-local escape chain, `sret` callee purity, per-function stack budget, zero remaining `#dup`/`#drop`
+//! ops on promoted values, exact RC-op non-interference on all unrelated values, and summary stats.
+
+import opt.perceus_local_elide.escape.{
+    alloc_exact_bytes,
+    analyze_sret_callee,
+    collect_fn_regions_full,
+    rc_ops_have_hazard,
+    trace_frame_local_chain,
+};
+import opt.perceus_local_elide.pass.{accumulate_site_stats, strip_vals_rc_ops};
+import opt.perceus_local_elide.types.{
+    ElideSite,
+    ElideStats,
+    ElideVerifyError,
+    ElideVerifyErrorKind,
+    ElideVerifyResult,
+    MAX_FRAME_STACK_BYTES,
+    MAX_REG_FRAME_BYTES,
+    MAX_STACK_LOCAL_BYTES,
+    MAX_STACK_LOCAL_ELEMS,
+    PerceusLocalElidePlan,
+    elide_stats_empty,
+    placement_is_promoted,
+    placement_stack_bytes,
+};
+import zir.arr.{contains_int};
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_is_memoized_func, zir_node_outputs};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+local mk_err(
+    fid: FuncId,
+    nid: NodeId,
+    vid: ValueId,
+    kind: ElideVerifyErrorKind,
+) -> ElideVerifyError = ElideVerifyError(func_id: fid, node_id: nid, value: vid, kind:);
+
+/// Returns `true` iff two [RcOp] values are structurally identical.
+local rc_op_eq(a: RcOp, b: RcOp) -> bool = match (a, b) {
+    (#dup(x), #dup(y)) -> x == y,
+    (#drop(x), #drop(y)) -> x == y,
+    (#tryReuse(x, n1), #tryReuse(y, n2)) -> x == y && n1 == n2,
+    (#restitute(x, n1, t1), #restitute(y, n2, t2)) -> x == y && n1 == n2 && t1.raw == t2.raw,
+    (#dismantleTake(x, f1, m1, d1), #dismantleTake(y, f2, m2, d2)) -> x == y
+        && f1 == f2
+        && m1 == m2
+        && d1 == d2,
+    (#dropResidual(x, m1), #dropResidual(y, m2)) -> x == y && m1 == m2,
+    _ -> false,
+};
+
+local rc_ops_eq(xs: [RcOp], ys: [RcOp]) -> bool = xs.len == ys.len
+    && loop i {
+        initial .ok = true;
+        while i < xs.len && ok;
+        ok' = rc_op_eq(xs[i], ys[i]);
+    }.ok;
+
+local count_vals_rc_in_ops(ops: [RcOp], vals: [ValueId]) -> int = loop i {
+    initial .c = 0;
+    while i < ops.len;
+    c' = match ops[i] {
+        #dup(v) -> if contains_int(vals, v) then c + 1 else c,
+        #drop(v) -> if contains_int(vals, v) then c + 1 else c,
+        _ -> c,
+    };
+}.c;
+
+local count_vals_rc_in_regions(rc: ModuleRcPlan, regs: [RegionId], vals: [ValueId]) -> int = loop ri {
+    initial .tot = 0;
+    while ri < regs.len;
+    tot' = tot
+        + match rc_plan_region(rc, regs[ri]) {
+            #none -> 0,
+            #some(rp) -> count_vals_rc_in_ops(rp.entry_ops, vals)
+                + count_vals_rc_in_ops(rp.exit_ops, vals)
+                + loop ni {
+                    initial .nc = 0;
+                    while ni < rp.node_order.len;
+                    nc' = nc
+                        + match rc_plan_node(rc, rp.node_order[ni]) {
+                            #none -> 0,
+                            #some(np) -> count_vals_rc_in_ops(np.pre, vals)
+                                + count_vals_rc_in_ops(np.post, vals),
+                        };
+                }.nc,
+        };
+}.tot;
+
+/// Verifies placement-kind and exact byte-size agreement for one promoted [ElideSite].
+local verify_site_shape(m: ZirModule, orig_rc: ModuleRcPlan, s: ElideSite) -> #none
+    | #some(ElideVerifyErrorKind) = match s.placement {
+    #heapRcFallback -> #none,
+    #sretCallerStack -> match m.nodes[s.node_id].kind {
+        #apply(#direct(callee)) -> {
+            info = analyze_sret_callee(m, orig_rc, callee);
+            if !info.eligible { #some(#calleeUnsafeForSret) } else if info.byte_size != s.byte_size {
+                #some(#sizeMismatch)
+            } else { #none }
+        },
+        _ -> #some(#placementMismatch),
+    },
+    #regFrame -> {
+        (sz, _) = alloc_exact_bytes(m, s.node_id, MAX_STACK_LOCAL_BYTES, MAX_STACK_LOCAL_ELEMS);
+        if sz <= 0 { #some(#placementMismatch) } else if sz > MAX_REG_FRAME_BYTES || sz != s.byte_size {
+            #some(#sizeMismatch)
+        } else { #none }
+    },
+    #stackLocalArray -> match m.nodes[s.node_id].kind {
+        #prim(#arrayMake) -> {
+            (sz, _) = alloc_exact_bytes(m, s.node_id, MAX_STACK_LOCAL_BYTES, MAX_STACK_LOCAL_ELEMS);
+            if sz <= 0 || sz > MAX_STACK_LOCAL_BYTES || sz != s.byte_size { #some(#sizeMismatch) } else {
+                #none
+            }
+        },
+        _ -> #some(#placementMismatch),
+    },
+    #stackLocalStruct -> match m.nodes[s.node_id].kind {
+        #prim(#recordMake) -> {
+            (sz, _) = alloc_exact_bytes(m, s.node_id, MAX_STACK_LOCAL_BYTES, MAX_STACK_LOCAL_ELEMS);
+            if sz <= 0 || sz > MAX_STACK_LOCAL_BYTES || sz != s.byte_size { #some(#sizeMismatch) } else {
+                #none
+            }
+        },
+        #prim(#tupleMake) -> {
+            (sz, _) = alloc_exact_bytes(m, s.node_id, MAX_STACK_LOCAL_BYTES, MAX_STACK_LOCAL_ELEMS);
+            if sz <= 0 || sz > MAX_STACK_LOCAL_BYTES || sz != s.byte_size { #some(#sizeMismatch) } else {
+                #none
+            }
+        },
+        _ -> #some(#placementMismatch),
+    },
+};
+
+/// Independently checks one promoted [ElideSite] against [m], [orig_rc], and [plan.rc_plan].
+local verify_promoted_site(
+    m: ZirModule,
+    orig_rc: ModuleRcPlan,
+    plan: PerceusLocalElidePlan,
+    s: ElideSite,
+) -> #none | #some(ElideVerifyErrorKind) {
+    if s.func_id < 0 || s.func_id >= m.funcs.len || s.node_id < 0 || s.node_id >= m.nodes.len {
+        #some(#invalidRef)
+    } else if m.nodes[s.node_id].region != s.region_id { #some(#invalidRef) } else if zir_is_cryptosafe_func(
+        m,
+        s.func_id,
+    )
+        || zir_is_memoized_func(m, s.func_id) { #some(#cryptoSafeOrMemoized) } else {
+        outs: [ValueId] = match zir_node_outputs(m, s.node_id) { #some(xs) -> xs, #none -> [] };
+        if outs.len == 0 || outs[0] != s.value { #some(#outputMismatch) } else {
+            match verify_site_shape(m, orig_rc, s) {
+                #some(ek) -> #some(ek),
+                #none -> {
+                    scan = collect_fn_regions_full(m, m.funcs[s.func_id].body);
+                    if scan.has_parallel_or_closure { #some(#parallelOrClosure) } else {
+                        ch = trace_frame_local_chain(m, scan, s.value);
+                        if !ch.ok {
+                            match ch.decline {
+                                #some(#derivedAliasEscapes) -> #some(#derivedAliasEscapes),
+                                _ -> #some(#escapesFrame),
+                            }
+                        } else if rc_ops_have_hazard(orig_rc, scan.regions, ch.derived_values) {
+                            #some(#reuseOrDismantleHazard)
+                        } else {
+                            match s.witness {
+                                #none -> #some(#missingProof),
+                                #some(pr) -> {
+                                    rem = count_vals_rc_in_regions(
+                                        plan.rc_plan,
+                                        scan.regions,
+                                        ch.derived_values,
+                                    );
+                                    want_sb = placement_stack_bytes(s.placement, s.byte_size);
+                                    if pr.value != s.value
+                                        || pr.heap_allocs_after != 0
+                                        || pr.remaining_rc_ops != 0
+                                        || pr.stack_bytes_used != want_sb { #some(#missingProof) } else if rem
+                                        != 0 { #some(#remainingRcOps) } else { #none }
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Verifies exact RC non-interference across all regions and nodes: `plan.rc_plan` must equal `orig_rc` with
+/// ONLY `#dup`/`#drop` of [promoted_vals] removed.
+local verify_rc_non_interference(
+    m: ZirModule,
+    orig_rc: ModuleRcPlan,
+    new_rc: ModuleRcPlan,
+    promoted_vals: [ValueId],
+) -> bool = loop rid {
+    initial .ok = true;
+    while rid < m.regions.len && ok;
+    ok' = match (rc_plan_region(orig_rc, rid), rc_plan_region(new_rc, rid)) {
+        (#none, #none) -> true,
+        (#some(r0), #some(r1)) -> {
+            (e0, _, _) = strip_vals_rc_ops(r0.entry_ops, promoted_vals);
+            (x0, _, _) = strip_vals_rc_ops(r0.exit_ops, promoted_vals);
+            rc_ops_eq(e0, r1.entry_ops)
+                && rc_ops_eq(x0, r1.exit_ops)
+                && loop ni {
+                    initial .nok = true;
+                    while ni < r0.node_order.len && nok;
+                    nid = r0.node_order[ni];
+                    nok' = match (rc_plan_node(orig_rc, nid), rc_plan_node(new_rc, nid)) {
+                        (#none, #none) -> true,
+                        (#some(n0), #some(n1)) -> {
+                            (p0, _, _) = strip_vals_rc_ops(n0.pre, promoted_vals);
+                            (q0, _, _) = strip_vals_rc_ops(n0.post, promoted_vals);
+                            rc_ops_eq(p0, n1.pre) && rc_ops_eq(q0, n1.post)
+                        },
+                        _ -> false,
+                    };
+                }.nok
+        },
+        _ -> false,
+    };
+}.ok;
+
+local stats_eq(a: ElideStats, b: ElideStats) -> bool = a.reg_frame_promoted == b.reg_frame_promoted
+    && a.stack_arrays_promoted == b.stack_arrays_promoted
+    && a.stack_structs_promoted == b.stack_structs_promoted
+    && a.sret_calls_promoted == b.sret_calls_promoted
+    && a.heap_allocs_elided == b.heap_allocs_elided
+    && a.rc_ops_elided == b.rc_ops_elided
+    && a.stack_bytes_committed == b.stack_bytes_committed
+    && a.declined_sites == b.declined_sites
+    && a.cryptosafe_skipped == b.cryptosafe_skipped;
+
+/// Independently verifies [plan] against [m] and [orig_rc]; fails closed on any unsound promotion, remaining
+/// RC op, unrelated RC mutation, frame-budget overflow, or stats mismatch.
+verify_perceus_local_elide(
+    m: ZirModule,
+    orig_rc: ModuleRcPlan,
+    plan: PerceusLocalElidePlan,
+) -> ElideVerifyResult {
+    site_st = loop i {
+        initial .es: [ElideVerifyError] = [];
+        initial .pvals: [ValueId] = [];
+        initial .recalc = elide_stats_empty();
+        while i < plan.sites.len;
+        s = plan.sites[i];
+        recalc' = accumulate_site_stats(recalc, s);
+        if placement_is_promoted(s.placement) {
+            match verify_promoted_site(m, orig_rc, plan, s) {
+                #none -> {
+                    match s.witness {
+                        #some(pr) -> {
+                            pvals' = loop j {
+                                initial .acc = pvals;
+                                while j < pr.derived_values.len;
+                                v = pr.derived_values[j];
+                                if !contains_int(acc, v) {
+                                    acc*.push(v);
+                                };
+                            }.acc;
+                        },
+                        #none -> {},
+                    };
+                },
+                #some(ek) -> {
+                    es*.push(mk_err(s.func_id, s.node_id, s.value, ek));
+                },
+            };
+        };
+    };
+    es1 = loop fid {
+        initial .es = site_st.es;
+        while fid < m.funcs.len;
+        fbytes = loop si {
+            initial .tot = 0;
+            while si < plan.sites.len;
+            s = plan.sites[si];
+            if s.func_id == fid && placement_is_promoted(s.placement) {
+                tot' = tot + placement_stack_bytes(s.placement, s.byte_size);
+            };
+        }.tot;
+        if fbytes > MAX_FRAME_STACK_BYTES {
+            es*.push(mk_err(fid, -1, -1, #frameBudgetExceeded));
+        };
+    }.es;
+    es2 = if !verify_rc_non_interference(m, orig_rc, plan.rc_plan, site_st.pvals) {
+        es1.push(mk_err(-1, -1, -1, #unrelatedRcMutated))
+    } else { es1 };
+    cs_cnt = loop fid {
+        initial .c = 0;
+        while fid < m.funcs.len;
+        if zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) {
+            c' = c + 1;
+        };
+    }.c;
+    want_stats = site_st.recalc with { cryptosafe_skipped = cs_cnt };
+    es3 = if !stats_eq(want_stats, plan.stats) { es2.push(mk_err(-1, -1, -1, #statsMismatch)) } else { es2 };
+    ElideVerifyResult(ok: es3.len == 0, errors: es3)
+}

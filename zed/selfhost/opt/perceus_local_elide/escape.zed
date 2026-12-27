@@ -1,0 +1,417 @@
+//! Sound structured-region scan, transitive derived-alias escape analysis, RC-hazard checks, and `sret`
+//! callee verification (`opt.perceus_local_elide.escape`).
+//!
+//! Fixes all soundness blind spots in legacy `tier2_stack_sret`:
+//! 1. Walks `#elseHandle` (body, arms, default arm), `#theta`, `#gamma`, and flags `#parFork`, `#parBool`,
+//!    `#dagSchedule`, and `#lambda`.
+//! 2. Transitively tracks `#arraySet` and `#recordWith` derived outputs so escaping updates are declined.
+//! 3. Computes exact scalar aggregate sizes up to `256` B without the `64` B bump-frame ceiling.
+//! 4. Rejects `#tryReuse`/`#restitute`/`#dismantleTake`/`#dropResidual` hazards and unsafe `sret` callees.
+
+import opt.perceus_local_elide.types.{
+    ChainEscapeResult,
+    ElideDeclineReason,
+    FnRegionScan,
+    MAX_SRET_BYTES,
+    MAX_STACK_LOCAL_ELEMS,
+    MAX_TYPE_DEPTH,
+    MIN_SRET_BYTES,
+    SretCalleeInfo,
+};
+import opt.rc_specialize.card1_elision.{is_container_payload_slot};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{ZirType};
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, PrimOp};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Computes unboxed byte size of [ty] up to [max_bytes] with zero heap pointers, or `-1` if ineligible.
+scalar_type_size_bytes(ty: ZirType, max_bytes: int, depth: int) -> int = if depth > MAX_TYPE_DEPTH
+    || max_bytes <= 0 { -1 } else {
+    match ty {
+        #unit -> 0,
+        #bool -> 1,
+        #f32 -> 4,
+        #int -> 8,
+        #f64 -> 8,
+        #atomAny -> 8,
+        #atomSym(_) -> 8,
+        #tuple(ts) -> loop i {
+            initial .tot = 0;
+            while tot >= 0 && i < ts.len;
+            s = scalar_type_size_bytes(ts[i], max_bytes, depth + 1);
+            tot' = if s < 0 || tot + s > max_bytes then -1 else tot + s;
+        }.tot,
+        #record(fs) -> loop i {
+            initial .tot = 0;
+            while tot >= 0 && i < fs.len;
+            s = scalar_type_size_bytes(fs[i].ty, max_bytes, depth + 1);
+            tot' = if s < 0 || tot + s > max_bytes then -1 else tot + s;
+        }.tot,
+        _ -> -1,
+    }
+};
+
+/// Sums unboxed scalar sizes of [ins] (bounded by `max_elems` and `max_bytes`), or returns `-1`.
+local sum_scalar_inputs_bounded(
+    m: ZirModule,
+    ins: [ValueId],
+    max_elems: int,
+    max_bytes: int,
+) -> int = if ins.len == 0 || ins.len > max_elems { -1 } else {
+    loop i {
+        initial .tot = 0;
+        while tot >= 0 && i < ins.len;
+        sz = match zir_edge_fact(m, ins[i]) {
+            #none -> -1,
+            #some(ef) -> scalar_type_size_bytes(ef.ty, max_bytes, 0),
+        };
+        tot' = if sz <= 0 || tot + sz > max_bytes then -1 else tot + sz;
+    }.tot
+};
+
+/// Returns `(byte_size, is_array)` for `#arrayMake`/`#tupleMake`/`#recordMake` up to [max_bytes].
+alloc_exact_bytes(m: ZirModule, nid: NodeId, max_bytes: int, max_elems: int) -> (int, bool) = if nid < 0
+    || nid >= m.nodes.len { (-1, false) } else {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    match m.nodes[nid].kind {
+        #prim(#arrayMake) -> (sum_scalar_inputs_bounded(m, ins, max_elems, max_bytes), true),
+        #prim(#tupleMake) -> {
+            outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            out_sz = if outs.len == 0 { -1 } else {
+                match zir_edge_fact(m, outs[0]) {
+                    #none -> -1,
+                    #some(ef) -> scalar_type_size_bytes(ef.ty, max_bytes, 0),
+                }
+            };
+            if out_sz > 0 { (out_sz, false) } else {
+                (sum_scalar_inputs_bounded(m, ins, max_elems, max_bytes), false)
+            }
+        },
+        #prim(#recordMake) -> {
+            outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            out_sz = if outs.len == 0 { -1 } else {
+                match zir_edge_fact(m, outs[0]) {
+                    #none -> -1,
+                    #some(ef) -> scalar_type_size_bytes(ef.ty, max_bytes, 0),
+                }
+            };
+            if out_sz > 0 { (out_sz, false) } else {
+                (sum_scalar_inputs_bounded(m, ins, max_elems, max_bytes), false)
+            }
+        },
+        _ -> (-1, false),
+    }
+};
+
+/// Pushes every region in [rs] onto [stk] and optionally onto [tag_list].
+local push_region_ids(dst: [RegionId], rs: [RegionId]) -> [RegionId] = loop i {
+    initial .acc = dst;
+    while i < rs.len;
+    acc*.push(rs[i]);
+}.acc;
+
+/// Scans one node for child regions and parallel/closure constructs.
+local scan_node_regions(
+    m: ZirModule,
+    nid: NodeId,
+    stk: [RegionId],
+    er: [RegionId],
+    tr: [RegionId],
+    pl: bool,
+) -> ([RegionId], [RegionId], [RegionId], bool) = if nid < 0 || nid >= m.nodes.len {
+    (stk, er, tr, pl)
+} else {
+    match m.nodes[nid].kind {
+        #theta(body) -> (stk.push(body), er, tr.push(body), pl),
+        #gamma(sp) -> match zir_region_pool_slice(m, sp) {
+            #none -> (stk, er, tr, pl),
+            #some(rs) -> (push_region_ids(stk, rs), er, tr, pl),
+        },
+        #elseHandle(body, arms_sp, def_arm) -> {
+            empty_a: [ElseArm] = [];
+            arms = match zir_else_arms(m, arms_sp) { #some(xs) -> xs, #none -> empty_a };
+            st = loop i {
+                initial .s = stk.push(body);
+                initial .e = er.push(body);
+                while i < arms.len;
+                h = arms[i].handler;
+                (s', e') = (s.push(h), e.push(h));
+            };
+            match def_arm {
+                #none -> (st.s, st.e, tr, pl),
+                #some(dr) -> (st.s.push(dr), st.e.push(dr), tr, pl),
+            }
+        },
+        #parFork(_, _, _, _) -> (stk, er, tr, true),
+        #parBool(_, _, _) -> (stk, er, tr, true),
+        #dagSchedule(_, _, _) -> (stk, er, tr, true),
+        #lambda(_, _, _) -> (stk, er, tr, true),
+        _ -> (stk, er, tr, pl),
+    }
+};
+
+/// Collects all structured descendant regions reachable from [root_rid] and flags parallel/closure nodes.
+collect_fn_regions_full(m: ZirModule, root_rid: RegionId) -> FnRegionScan {
+    st = loop {
+        initial .stk: [RegionId] = [root_rid];
+        initial .seen: [RegionId] = [];
+        initial .er: [RegionId] = [];
+        initial .tr: [RegionId] = [];
+        initial .pl = false;
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        if rid < 0 || rid >= m.regions.len || contains_int(seen, rid) {
+            stk' = rest;
+        } else {
+            reg = m.regions[rid];
+            inn = loop i {
+                initial .s = rest;
+                initial .e = er;
+                initial .t = tr;
+                initial .p = pl;
+                while i < reg.nodes.len;
+                (s', e', t', p') = scan_node_regions(m, reg.nodes[i], s, e, t, p);
+            };
+            (stk', seen', er', tr', pl') = (inn.s, seen.push(rid), inn.e, inn.t, inn.p);
+        };
+    };
+    FnRegionScan(regions: st.seen, else_regions: st.er, theta_regions: st.tr, has_parallel_or_closure: st.pl)
+}
+
+/// Returns `true` iff `(op, slot)` is a pure read-only scalar projection of the aggregate.
+local is_readonly_agg_prim(op: PrimOp, slot: int) -> bool = match op {
+    #arrayGet -> slot == 0,
+    #arrayLen -> slot == 0,
+    #recordGet(_) -> slot == 0,
+    #tupleGet(_) -> slot == 0,
+    _ -> false,
+};
+
+/// Returns `true` iff `(op, slot)` is a fixed-size functional update producing a derived alias value.
+local is_fixed_update_prim(op: PrimOp, slot: int) -> bool = match op {
+    #arraySet -> slot == 0,
+    #recordWith(_) -> slot == 0,
+    _ -> false,
+};
+
+/// Checks all uses of [vid] across [scan.regions]; appends derived `#arraySet`/`#recordWith` outputs to
+/// [work] when safe, or returns a concrete [ElideDeclineReason].
+local inspect_value_uses(
+    m: ZirModule,
+    scan: FnRegionScan,
+    vid: ValueId,
+    is_root: bool,
+    tracked: [ValueId],
+    work: [ValueId],
+) -> ([ValueId], [ValueId], #none | #some(ElideDeclineReason)) {
+    st = loop ri {
+        initial .tr = tracked;
+        initial .wk = work;
+        initial .dec: #none | #some(ElideDeclineReason) = #none;
+        while ri < scan.regions.len && dec is #none;
+        rid = scan.regions[ri];
+        reg = m.regions[rid];
+        if contains_int(reg.results, vid) {
+            dec' = if contains_int(scan.else_regions, rid) { #some(#elseHandlerEscape) } else if contains_int(
+                scan.theta_regions,
+                rid,
+            ) { #some(#loopCarriedHazard) } else if is_root { #some(#escapesFrame) } else {
+                #some(#derivedAliasEscapes)
+            };
+        } else {
+            nst = loop ni {
+                initial .ntr = tr;
+                initial .nwk = wk;
+                initial .ndec: #none | #some(ElideDeclineReason) = #none;
+                while ni < reg.nodes.len && ndec is #none;
+                nid = reg.nodes[ni];
+                ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                sst = loop si {
+                    initial .str = ntr;
+                    initial .swk = nwk;
+                    initial .sdec: #none | #some(ElideDeclineReason) = #none;
+                    while si < ins.len && sdec is #none;
+                    if get_int(ins, si, -1) == vid {
+                        match m.nodes[nid].kind {
+                            #prim(op) -> if is_readonly_agg_prim(op, si)
+                                && !is_container_payload_slot(op, si) {
+                                // Safe read-only projection.
+                            } else if is_fixed_update_prim(op, si) && !is_container_payload_slot(op, si) {
+                                outs: [ValueId] = match zir_node_outputs(m, nid) {
+                                    #some(xs) -> xs,
+                                    #none -> [],
+                                };
+                                if outs.len != 1 {
+                                    sdec' = #some(#derivedAliasEscapes);
+                                } else {
+                                    ov = outs[0];
+                                    if !contains_int(str, ov) {
+                                        (str', swk') = (str.push(ov), swk.push(ov));
+                                    };
+                                };
+                            } else {
+                                sdec' = if contains_int(scan.else_regions, rid) {
+                                    #some(#elseHandlerEscape)
+                                } else if is_root { #some(#escapesFrame) } else {
+                                    #some(#derivedAliasEscapes)
+                                };
+                            },
+                            _ -> {
+                                sdec' = if contains_int(scan.else_regions, rid) {
+                                    #some(#elseHandlerEscape)
+                                } else if is_root { #some(#escapesFrame) } else {
+                                    #some(#derivedAliasEscapes)
+                                };
+                            },
+                        };
+                    };
+                };
+                (ntr', nwk', ndec') = (sst.str, sst.swk, sst.sdec);
+            };
+            (tr', wk', dec') = (nst.ntr, nst.nwk, nst.ndec);
+        };
+    };
+    (st.tr, st.wk, st.dec)
+}
+
+/// Transitively verifies that [root_vid] and all derived `#arraySet`/`#recordWith` values stay frame-local.
+trace_frame_local_chain(m: ZirModule, scan: FnRegionScan, root_vid: ValueId) -> ChainEscapeResult {
+    st = loop {
+        initial .tracked: [ValueId] = [root_vid];
+        initial .work: [ValueId] = [root_vid];
+        initial .dec: #none | #some(ElideDeclineReason) = #none;
+        while work.len > 0 && dec is #none;
+        (rest, cur_v) = work.pop();
+        (tracked', work', dec') = inspect_value_uses(m, scan, cur_v, cur_v == root_vid, tracked, rest);
+    };
+    ChainEscapeResult(ok: st.dec is #none, derived_values: st.tracked, decline: st.dec)
+}
+
+/// Returns `true` iff any op in [ops] is a reuse/restitute/dismantle hazard touching [vals].
+local ops_have_hazard(ops: [RcOp], vals: [ValueId]) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] {
+        #tryReuse(v, _) -> contains_int(vals, v),
+        #restitute(v, _, _) -> contains_int(vals, v),
+        #dismantleTake(v, _, _, dst) -> contains_int(vals, v) || contains_int(vals, dst),
+        #dropResidual(v, _) -> contains_int(vals, v),
+        _ -> false,
+    };
+}.hit;
+
+/// Returns `true` iff any region/node RC plan in [regs] contains a reuse/restitute/dismantle hazard on
+/// [vals].
+rc_ops_have_hazard(rc: ModuleRcPlan, regs: [RegionId], vals: [ValueId]) -> bool = loop ri {
+    initial .hit = false;
+    while ri < regs.len && !hit;
+    hit' = match rc_plan_region(rc, regs[ri]) {
+        #none -> false,
+        #some(rp) -> ops_have_hazard(rp.entry_ops, vals)
+            || ops_have_hazard(rp.exit_ops, vals)
+            || loop ni {
+                initial .nh = false;
+                while ni < rp.node_order.len && !nh;
+                nh' = match rc_plan_node(rc, rp.node_order[ni]) {
+                    #none -> false,
+                    #some(np) -> ops_have_hazard(np.pre, vals) || ops_have_hazard(np.post, vals),
+                };
+            }.nh,
+    };
+}.hit;
+
+/// Returns `true` iff [rv] is used inside [scan.regions] only by `#returnNode` or read-only projections, and
+/// the callee contains no calls to itself or indirect calls.
+local callee_return_is_pure_sret(
+    m: ZirModule,
+    callee: FuncId,
+    scan: FnRegionScan,
+    rv: ValueId,
+) -> bool = loop ri {
+    initial .ok = true;
+    while ri < scan.regions.len && ok;
+    rid = scan.regions[ri];
+    reg = m.regions[rid];
+    ok' = loop ni {
+        initial .nok = true;
+        while ni < reg.nodes.len && nok;
+        nid = reg.nodes[ni];
+        nd = m.nodes[nid];
+        no_rec = match nd.kind { #apply(#direct(c)) -> c != callee, #apply(#indirect) -> false, _ -> true };
+        ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        uses_ok = loop si {
+            initial .sok = true;
+            while si < ins.len && sok;
+            if get_int(ins, si, -1) == rv {
+                sok' = match nd.kind {
+                    #returnNode -> si == 0 && rid == m.funcs[callee].body,
+                    #prim(op) -> is_readonly_agg_prim(op, si) && !is_container_payload_slot(op, si),
+                    _ -> false,
+                };
+            };
+        }.sok;
+        nok' = no_rec && uses_ok;
+    }.nok;
+}.ok;
+
+/// Independently verifies whether [callee] is sound for caller-stack `sret` promotion.
+analyze_sret_callee(m: ZirModule, rc: ModuleRcPlan, callee: FuncId) -> SretCalleeInfo {
+    if callee < 0 || callee >= m.funcs.len {
+        SretCalleeInfo(eligible: false, byte_size: -1, return_value: -1, decline: #some(#invalidRef))
+    } else if zir_is_cryptosafe_func(m, callee) || zir_is_memoized_func(m, callee) {
+        SretCalleeInfo(
+            eligible: false,
+            byte_size: -1,
+            return_value: -1,
+            decline: #some(#cryptoSafeOrMemoized),
+        )
+    } else {
+        body = m.funcs[callee].body;
+        if body < 0 || body >= m.regions.len || m.regions[body].results.len != 1 {
+            SretCalleeInfo(
+                eligible: false,
+                byte_size: -1,
+                return_value: -1,
+                decline: #some(#calleeUnsafeForSret),
+            )
+        } else {
+            rv = m.regions[body].results[0];
+            def_nid = if rv >= 0 && rv < m.values.len {
+                match m.values[rv].origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 }
+            } else { -1 };
+            (sz, _) = alloc_exact_bytes(m, def_nid, MAX_SRET_BYTES, MAX_STACK_LOCAL_ELEMS * 2);
+            if sz < MIN_SRET_BYTES || sz > MAX_SRET_BYTES {
+                SretCalleeInfo(
+                    eligible: false,
+                    byte_size: sz,
+                    return_value: rv,
+                    decline: #some(#sizeOrTypeIneligible),
+                )
+            } else {
+                scan = collect_fn_regions_full(m, body);
+                if scan.has_parallel_or_closure
+                    || scan.else_regions.len > 0
+                    || !callee_return_is_pure_sret(m, callee, scan, rv)
+                    || rc_ops_have_hazard(rc, scan.regions, [rv]) {
+                    SretCalleeInfo(
+                        eligible: false,
+                        byte_size: sz,
+                        return_value: rv,
+                        decline: #some(#calleeUnsafeForSret),
+                    )
+                } else { SretCalleeInfo(eligible: true, byte_size: sz, return_value: rv, decline: #none) }
+            }
+        }
+    }
+}

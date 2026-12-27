@@ -1,0 +1,364 @@
+//! Hardened register-frame, stack-local array/struct, and caller-stack `sret` Perceus RC elision pass
+//! (`opt.perceus_local_elide.pass`).
+//!
+//! Promotes verified non-escaping scalar aggregates into:
+//! - `#regFrame`: `<= 16` B, zero stack bytes, zero heap allocs, zero RC ops;
+//! - `#stackLocalArray` / `#stackLocalStruct`: `<= 128` B within `MAX_FRAME_STACK_BYTES` (`1024` B);
+//! - `#sretCallerStack`: `17..256` B direct calls with independently verified pure `sret` callees. Strips
+//!   `#dup`/`#drop` for both root and derived `#arraySet`/`#recordWith` chain values and emits a per-site
+//!   [RcElisionProof].
+
+import opt.perceus_local_elide.escape.{
+    alloc_exact_bytes,
+    analyze_sret_callee,
+    collect_fn_regions_full,
+    rc_ops_have_hazard,
+    trace_frame_local_chain,
+};
+import opt.perceus_local_elide.types.{
+    ElideDeclineReason,
+    ElideSite,
+    ElideStats,
+    FnRegionScan,
+    LocalPlacement,
+    MAX_FRAME_STACK_BYTES,
+    MAX_REG_FRAME_BYTES,
+    MAX_STACK_LOCAL_BYTES,
+    MAX_STACK_LOCAL_ELEMS,
+    PerceusLocalElidePlan,
+    RcElisionProof,
+    elide_stats_empty,
+    placement_stack_bytes,
+};
+import zir.arr.{contains_int};
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_is_memoized_func, zir_node_outputs};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.rc_borrow.{value_needs_rc};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+local set_node_ops(rc: ModuleRcPlan, nid: NodeId, nops: NodeRcOps) -> ModuleRcPlan = if nid >= 0
+    && nid < rc.node_ops.len { rc with { node_ops = rc.node_ops.set(nid, nops) } } else { rc };
+
+local set_region_ops(rc: ModuleRcPlan, rid: RegionId, rp: RegionRcPlan) -> ModuleRcPlan = if rid >= 0
+    && rid < rc.regions.len { rc with { regions = rc.regions.set(rid, rp) } } else { rc };
+
+/// Strips `#dup(v)` and `#drop(v)` for any `v` in [vals], returning
+/// `(filtered, dups_removed, drops_removed)`.
+strip_vals_rc_ops(ops: [RcOp], vals: [ValueId]) -> ([RcOp], int, int) {
+    st = loop i {
+        initial .out: [RcOp] = [];
+        initial .dups = 0;
+        initial .drops = 0;
+        while i < ops.len;
+        op = ops[i];
+        match op {
+            #dup(v) -> if contains_int(vals, v) {
+                dups' = dups + 1;
+            } else {
+                out*.push(op);
+            },
+            #drop(v) -> if contains_int(vals, v) {
+                drops' = drops + 1;
+            } else {
+                out*.push(op);
+            },
+            _ -> {
+                out*.push(op);
+            },
+        };
+    };
+    (st.out, st.dups, st.drops)
+}
+
+/// Strips `#dup`/`#drop` for all values in [vals] across [regs], returning `(rc', dups, drops)`.
+local strip_chain_rc_across_regions(rc: ModuleRcPlan, regs: [RegionId], vals: [ValueId]) -> (
+    ModuleRcPlan,
+    int,
+    int,
+) {
+    st = loop ri {
+        initial .cur = rc;
+        initial .dups = 0;
+        initial .drops = 0;
+        while ri < regs.len;
+        rid = regs[ri];
+        match rc_plan_region(cur, rid) {
+            #none -> {},
+            #some(rp) -> {
+                (e1, de, xe) = strip_vals_rc_ops(rp.entry_ops, vals);
+                (x1, dx, xx) = strip_vals_rc_ops(rp.exit_ops, vals);
+                nst = loop ni {
+                    initial .nrc = cur;
+                    initial .nd = de + dx;
+                    initial .nx = xe + xx;
+                    while ni < rp.node_order.len;
+                    nid = rp.node_order[ni];
+                    (nrc', nd', nx') = match rc_plan_node(nrc, nid) {
+                        #none -> (nrc, nd, nx),
+                        #some(np) -> {
+                            (p1, d1, r1) = strip_vals_rc_ops(np.pre, vals);
+                            (q1, d2, r2) = strip_vals_rc_ops(np.post, vals);
+                            if d1 + r1 + d2 + r2 > 0 {
+                                (
+                                    set_node_ops(nrc, nid, np with { pre = p1, post = q1 }),
+                                    nd + d1 + d2,
+                                    nx + r1 + r2,
+                                )
+                            } else { (nrc, nd, nx) }
+                        },
+                    };
+                };
+                cur' = set_region_ops(nst.nrc, rid, rp with { entry_ops = e1, exit_ops = x1 });
+                (dups', drops') = (dups + nst.nd, drops + nst.nx);
+            },
+        };
+    };
+    (st.cur, st.dups, st.drops)
+}
+
+local mk_declined(
+    fid: FuncId,
+    rid: RegionId,
+    nid: NodeId,
+    vid: ValueId,
+    sz: int,
+    reason: ElideDeclineReason,
+) -> ElideSite = ElideSite(
+    func_id: fid,
+    region_id: rid,
+    node_id: nid,
+    value: vid,
+    placement: #heapRcFallback,
+    byte_size: sz,
+    witness: #none,
+    decline: #some(reason),
+);
+
+local mk_promoted(
+    fid: FuncId,
+    rid: RegionId,
+    nid: NodeId,
+    vid: ValueId,
+    pl: LocalPlacement,
+    sz: int,
+    derived: [ValueId],
+    dups: int,
+    drops: int,
+) -> ElideSite = ElideSite(
+    func_id: fid,
+    region_id: rid,
+    node_id: nid,
+    value: vid,
+    placement: pl,
+    byte_size: sz,
+    witness: #some(
+        RcElisionProof(
+            value: vid,
+            derived_values: derived,
+            dups_elided: dups,
+            drops_elided: drops,
+            remaining_rc_ops: 0,
+            stack_bytes_used: placement_stack_bytes(pl, sz),
+            heap_allocs_after: 0,
+        ),
+    ),
+    decline: #none,
+);
+
+local eval_local_alloc(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    fid: FuncId,
+    scan: FnRegionScan,
+    frame_used: int,
+    nid: NodeId,
+    vid: ValueId,
+) -> (ModuleRcPlan, int, #none | #some(ElideSite)) {
+    rid = m.nodes[nid].region;
+    if !value_needs_rc(m, vid) { (rc, frame_used, #none) } else if scan.has_parallel_or_closure {
+        (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, 0, #parallelOrClosure)))
+    } else {
+        (sz, is_arr) = alloc_exact_bytes(m, nid, MAX_STACK_LOCAL_BYTES, MAX_STACK_LOCAL_ELEMS);
+        if sz <= 0 || sz > MAX_STACK_LOCAL_BYTES {
+            (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, sz, #sizeOrTypeIneligible)))
+        } else {
+            ch = trace_frame_local_chain(m, scan, vid);
+            if !ch.ok {
+                dec = match ch.decline { #some(r) -> r, #none -> #escapesFrame };
+                (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, sz, dec)))
+            } else if rc_ops_have_hazard(rc, scan.regions, ch.derived_values) {
+                (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, sz, #reuseOrDismantleHazard)))
+            } else {
+                pl: LocalPlacement = if sz <= MAX_REG_FRAME_BYTES && ch.derived_values.len == 1 {
+                    #regFrame
+                } else if is_arr { #stackLocalArray } else { #stackLocalStruct };
+                need_stack = placement_stack_bytes(pl, sz);
+                if frame_used + need_stack > MAX_FRAME_STACK_BYTES {
+                    (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, sz, #frameStackBudgetExceeded)))
+                } else {
+                    (rc1, d_el, x_el) = strip_chain_rc_across_regions(rc, scan.regions, ch.derived_values);
+                    site = mk_promoted(fid, rid, nid, vid, pl, sz, ch.derived_values, d_el, x_el);
+                    (rc1, frame_used + need_stack, #some(site))
+                }
+            }
+        }
+    }
+}
+
+local eval_sret_call(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    fid: FuncId,
+    scan: FnRegionScan,
+    frame_used: int,
+    nid: NodeId,
+    callee: FuncId,
+    vid: ValueId,
+) -> (ModuleRcPlan, int, #none | #some(ElideSite)) {
+    rid = m.nodes[nid].region;
+    info = analyze_sret_callee(m, rc, callee);
+    if !info.eligible {
+        match info.decline {
+            #some(#calleeUnsafeForSret) -> (
+                rc,
+                frame_used,
+                #some(mk_declined(fid, rid, nid, vid, info.byte_size, #calleeUnsafeForSret)),
+            ),
+            _ -> (rc, frame_used, #none),
+        }
+    } else if scan.has_parallel_or_closure {
+        (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, info.byte_size, #parallelOrClosure)))
+    } else {
+        ch = trace_frame_local_chain(m, scan, vid);
+        if !ch.ok {
+            dec = match ch.decline { #some(r) -> r, #none -> #escapesFrame };
+            (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, info.byte_size, dec)))
+        } else if rc_ops_have_hazard(rc, scan.regions, ch.derived_values) {
+            (rc, frame_used, #some(mk_declined(fid, rid, nid, vid, info.byte_size, #reuseOrDismantleHazard)))
+        } else if frame_used + info.byte_size > MAX_FRAME_STACK_BYTES {
+            (
+                rc,
+                frame_used,
+                #some(mk_declined(fid, rid, nid, vid, info.byte_size, #frameStackBudgetExceeded)),
+            )
+        } else {
+            (rc1, d_el, x_el) = strip_chain_rc_across_regions(rc, scan.regions, ch.derived_values);
+            site = mk_promoted(
+                fid,
+                rid,
+                nid,
+                vid,
+                #sretCallerStack,
+                info.byte_size,
+                ch.derived_values,
+                d_el,
+                x_el,
+            );
+            (rc1, frame_used + info.byte_size, #some(site))
+        }
+    }
+}
+
+local eval_node(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    fid: FuncId,
+    scan: FnRegionScan,
+    frame_used: int,
+    nid: NodeId,
+) -> (ModuleRcPlan, int, #none | #some(ElideSite)) {
+    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    if outs.len == 0 { (rc, frame_used, #none) } else {
+        vid = outs[0];
+        match m.nodes[nid].kind {
+            #prim(#arrayMake) -> eval_local_alloc(m, rc, fid, scan, frame_used, nid, vid),
+            #prim(#recordMake) -> eval_local_alloc(m, rc, fid, scan, frame_used, nid, vid),
+            #prim(#tupleMake) -> eval_local_alloc(m, rc, fid, scan, frame_used, nid, vid),
+            #apply(#direct(callee)) -> eval_sret_call(m, rc, fid, scan, frame_used, nid, callee, vid),
+            _ -> (rc, frame_used, #none),
+        }
+    }
+}
+
+/// Accumulates one [ElideSite] into [st].
+accumulate_site_stats(st: ElideStats, s: ElideSite) -> ElideStats {
+    rc_el = match s.witness { #some(pr) -> pr.dups_elided + pr.drops_elided, #none -> 0 };
+    sb = placement_stack_bytes(s.placement, s.byte_size);
+    match s.placement {
+        #regFrame -> st with {
+            reg_frame_promoted = st.reg_frame_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+        },
+        #stackLocalArray -> st with {
+            stack_arrays_promoted = st.stack_arrays_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+            stack_bytes_committed = st.stack_bytes_committed + sb,
+        },
+        #stackLocalStruct -> st with {
+            stack_structs_promoted = st.stack_structs_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+            stack_bytes_committed = st.stack_bytes_committed + sb,
+        },
+        #sretCallerStack -> st with {
+            sret_calls_promoted = st.sret_calls_promoted + 1,
+            heap_allocs_elided = st.heap_allocs_elided + 1,
+            rc_ops_elided = st.rc_ops_elided + rc_el,
+            stack_bytes_committed = st.stack_bytes_committed + sb,
+        },
+        #heapRcFallback -> st with { declined_sites = st.declined_sites + 1 },
+    }
+}
+
+local process_func(m: ZirModule, rc: ModuleRcPlan, sites0: [ElideSite], stats0: ElideStats, fid: FuncId) -> (
+    ModuleRcPlan,
+    [ElideSite],
+    ElideStats,
+) {
+    scan = collect_fn_regions_full(m, m.funcs[fid].body);
+    st = loop ri {
+        initial .crc = rc;
+        initial .ss = sites0;
+        initial .sts = stats0;
+        initial .fbytes = 0;
+        while ri < scan.regions.len;
+        reg = m.regions[scan.regions[ri]];
+        nst = loop ni {
+            initial .nrc = crc;
+            initial .nss = ss;
+            initial .nsts = sts;
+            initial .nf = fbytes;
+            while ni < reg.nodes.len;
+            (nrc2, nf2, s_opt) = eval_node(m, nrc, fid, scan, nf, reg.nodes[ni]);
+            (nrc', nf') = (nrc2, nf2);
+            match s_opt {
+                #none -> {},
+                #some(s) -> {
+                    nss*.push(s);
+                    nsts' = accumulate_site_stats(nsts, s);
+                },
+            };
+        };
+        (crc', ss', sts', fbytes') = (nst.nrc, nst.nss, nst.nsts, nst.nf);
+    };
+    (st.crc, st.ss, st.sts)
+}
+
+/// Runs hardened register-frame, stack-local array/struct, and `sret` Perceus RC elision across [m].
+plan_perceus_local_elide(m: ZirModule, rc: ModuleRcPlan) -> PerceusLocalElidePlan {
+    st = loop fid {
+        initial .cur_rc = rc;
+        initial .sites: [ElideSite] = [];
+        initial .stats = elide_stats_empty();
+        while fid < m.funcs.len;
+        if zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) {
+            stats' = stats with { cryptosafe_skipped = stats.cryptosafe_skipped + 1 };
+        } else {
+            (rc2, ss2, st2) = process_func(m, cur_rc, sites, stats, fid);
+            (cur_rc', sites', stats') = (rc2, ss2, st2);
+        };
+    };
+    PerceusLocalElidePlan(rc_plan: st.cur_rc, sites: st.sites, stats: st.stats)
+}

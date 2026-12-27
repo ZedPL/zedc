@@ -1,0 +1,272 @@
+//! Deterministic concolic & differential fuzz suite for `opt.perceus_local_elide` (`PortCaps = []`).
+//!
+//! Systematically generates 180 ZIR modules spanning:
+//! - 3 allocation kinds (`#arrayMake`, `#tupleMake`, `#recordMake`),
+//! - 4 element counts (`1` -> 8B `#regFrame`, `2` -> 16B `#regFrame`, `4` -> 32B stack, `17` -> 136B
+//!   oversize),
+//! - 5 escape modes (frame-local, direct return, `#arraySet` local chain, `#arraySet` escaping derived alias,
+//!   `#elseHandle` handler escape),
+//! - 3 policy/hazard modes (normal, `@cryptosafe`, `#tryReuse` hazard). For every module, checks: (1)
+//!   fail-closed verifier PASS, (2) exact RC conservation, (3) `0` heap allocs & `0` remaining RC ops on
+//!   every promoted site, (4) differential oracle agreement, and (5) pass idempotency.
+
+import ds.id.{fill_bools};
+import intern.interner.{sym_id};
+import opt.ad_opt.builder.{
+    AdBuilder,
+    ad_builder_begin_function,
+    ad_builder_create_region,
+    ad_builder_emit_const,
+    ad_builder_emit_else_handle,
+    ad_builder_emit_prim,
+    ad_builder_emit_return,
+    ad_builder_finish,
+    ad_builder_new,
+    ad_builder_set_entry,
+    ad_builder_set_region_results,
+};
+import opt.perceus_local_elide.lib.{plan_and_verify_perceus_local_elide};
+import opt.perceus_local_elide.pass.{plan_perceus_local_elide};
+import opt.perceus_local_elide.types.{placement_is_promoted};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{ParamSpec};
+import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.ir_ops.{ElseArm};
+import zir.rc_model.{
+    ModuleRcPlan,
+    NodeRcOps,
+    RcOp,
+    RegionRcPlan,
+    module_rc_plan_empty,
+    node_rc_ops_empty,
+    rc_plan_op_counts,
+};
+import zir.rc_plan.{OwnershipMode};
+
+local pspec(fact: EdgeFact) -> ParamSpec = ParamSpec(name: #none, fact:);
+
+local def_node(m: ZirModule, vid: int) -> int = if vid >= 0 && vid < m.values.len {
+    match m.values[vid].origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 }
+} else { -1 };
+
+local close_fn(b: AdBuilder, rid: int, res: int) -> AdBuilder = ad_builder_set_region_results(
+    ad_builder_emit_return(b, rid, [res], span_synthetic()),
+    rid,
+    [res],
+);
+
+local empty_plan_for(m: ZirModule) -> ModuleRcPlan {
+    ns = loop i {
+        initial .xs: [NodeRcOps] = [];
+        while i < m.nodes.len;
+        xs*.push(node_rc_ops_empty());
+    }.xs;
+    rs = loop rid {
+        initial .xs: [RegionRcPlan] = [];
+        while rid < m.regions.len;
+        reg = m.regions[rid];
+        pm = loop j {
+            initial .ms: [OwnershipMode] = [];
+            while j < reg.params.len;
+            ms*.push(#borrowed);
+        }.ms;
+        xs*.push(
+            RegionRcPlan(region: rid, node_order: reg.nodes, entry_ops: [], exit_ops: [], param_modes: pm),
+        );
+    }.xs;
+    module_rc_plan_empty() with {
+        node_ops = ns,
+        node_ops_present = fill_bools(m.nodes.len, true),
+        regions = rs,
+        regions_present = fill_bools(m.regions.len, true),
+    }
+}
+
+local total_dup_drop(rc: ModuleRcPlan) -> int {
+    (dups, drops, _) = rc_plan_op_counts(rc);
+    dups + drops
+}
+
+local rep_vals(v: int, n: int) -> [int] = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs*.push(v);
+}.xs;
+
+local alloc_edge_fact(kind: int, n: int) -> EdgeFact = if kind == 0 {
+    edge_fact_typed(#array(#int))
+} else if kind == 1 {
+    ts = loop i {
+        initial .xs: [ZirType] = [];
+        while i < n;
+        xs*.push(#int);
+    }.xs;
+    edge_fact_typed(#tuple(ts))
+} else {
+    fs = loop i {
+        initial .xs: [ZirRecordField] = [];
+        while i < n;
+        xs*.push(ZirRecordField(field: sym_id(300 + i), ty: #int));
+    }.xs;
+    edge_fact_typed(#record(fs))
+};
+
+local emit_alloc(b: AdBuilder, rid: int, kind: int, x: int, n: int) -> { builder: AdBuilder, val: int } {
+    sp = span_synthetic();
+    ef = alloc_edge_fact(kind, n);
+    ins = rep_vals(x, n);
+    if kind == 0 { ad_builder_emit_prim(b, rid, #arrayMake, ins, ef, sp) } else if kind == 1 {
+        ad_builder_emit_prim(b, rid, #tupleMake, ins, ef, sp)
+    } else { ad_builder_emit_prim(b, rid, #recordMake, ins, ef, sp) }
+}
+
+local emit_read(b: AdBuilder, rid: int, kind: int, v: int, c0: int) -> { builder: AdBuilder, val: int } {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    if kind == 0 { ad_builder_emit_prim(b, rid, #arrayGet, [v, c0], ef_i, sp) } else if kind == 1 {
+        ad_builder_emit_prim(b, rid, #tupleGet(0), [v], ef_i, sp)
+    } else { ad_builder_emit_prim(b, rid, #recordGet(sym_id(300)), [v], ef_i, sp) }
+}
+
+/// Builds one concolic ZIR case and checks all 5 differential/proof/idempotency invariants.
+local run_fuzz_case(kind: int, n: int, esc_mode: int, pol: int) -> bool {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_alloc = alloc_edge_fact(kind, n);
+    f = ad_builder_begin_function(ad_builder_new(), sym_id(50), [pspec(ef_i)], true, sp);
+    x = get_int(f.params, 0, 0);
+    c0 = ad_builder_emit_const(f.builder, f.body_region, #int(0), ef_i, sp);
+    al = emit_alloc(c0.builder, f.body_region, kind, x, n);
+    // Construct escape pattern
+    (b_end, out_v, rc_target_v, use_v) = if esc_mode == 0 {
+        rd = emit_read(al.builder, f.body_region, kind, al.val, c0.val);
+        (rd.builder, rd.val, rd.val, al.val)
+    } else if esc_mode == 1 {
+        rd = emit_read(al.builder, f.body_region, kind, al.val, c0.val);
+        (rd.builder, al.val, rd.val, al.val)
+    } else if esc_mode == 2 {
+        if kind == 0 {
+            st = ad_builder_emit_prim(
+                al.builder,
+                f.body_region,
+                #arraySet,
+                [al.val, c0.val, x],
+                ef_alloc,
+                sp,
+            );
+            rd = emit_read(st.builder, f.body_region, 0, st.val, c0.val);
+            (rd.builder, rd.val, rd.val, st.val)
+        } else {
+            rd = emit_read(al.builder, f.body_region, kind, al.val, c0.val);
+            (rd.builder, rd.val, rd.val, al.val)
+        }
+    } else if esc_mode == 3 {
+        if kind == 0 {
+            st = ad_builder_emit_prim(
+                al.builder,
+                f.body_region,
+                #arraySet,
+                [al.val, c0.val, x],
+                ef_alloc,
+                sp,
+            );
+            (st.builder, st.val, st.val, al.val)
+        } else {
+            bx = ad_builder_emit_prim(al.builder, f.body_region, #tupleMake, [al.val], ef_i, sp);
+            (bx.builder, bx.val, bx.val, al.val)
+        }
+    } else {
+        eb = ad_builder_create_region(al.builder, #elseBody, []);
+        k1 = ad_builder_emit_const(eb.builder, eb.region_id, #int(1), ef_i, sp);
+        eb2 = ad_builder_set_region_results(k1.builder, eb.region_id, [k1.val]);
+        eh = ad_builder_create_region(eb2, #elseHandler, []);
+        es = ad_builder_emit_prim(eh.builder, eh.region_id, #tupleMake, [al.val], ef_i, sp);
+        eh2 = ad_builder_set_region_results(es.builder, eh.region_id, [es.val]);
+        arms = [ElseArm(atom: sym_id(9), handler: eh.region_id)];
+        ehn = ad_builder_emit_else_handle(eh2, f.body_region, eb.region_id, arms, #none, [], [ef_i], sp);
+        rv = get_int(ehn.outs, 0, 0);
+        (ehn.builder, rv, rv, al.val)
+    };
+    match ad_builder_finish(ad_builder_set_entry(close_fn(b_end, f.body_region, out_v), f.func_id)) {
+        #err(_) -> false,
+        m0 -> {
+            m = if pol == 1 then m0 with { cryptosafe_funcs = [f.func_id] } else m0;
+            tn = def_node(m, rc_target_v);
+            rc0 = empty_plan_for(m);
+            pre_ops: [RcOp] = if pol == 2 { [#dup(al.val), #tryReuse(al.val, def_node(m, al.val))] } else {
+                [#dup(al.val), #dup(x)]
+            };
+            post_ops: [RcOp] = [#drop(use_v), #drop(x)];
+            rc1 = if tn >= 0 && tn < rc0.node_ops.len {
+                rc0 with {
+                    node_ops = rc0.node_ops.set(
+                        tn,
+                        NodeRcOps(pre: pre_ops, post: post_ops, input_modes: [#borrowed]),
+                    ),
+                }
+            } else { rc0 };
+            (p1, vr1) = plan_and_verify_perceus_local_elide(m, rc1);
+            // 1) Verifier PASS
+            ok_v = vr1.ok;
+            // 2) Exact RC conservation
+            ok_rc = total_dup_drop(rc1) - p1.stats.rc_ops_elided == total_dup_drop(p1.rc_plan);
+            // 3) Zero heap allocs & zero remaining RC ops on every promoted site
+            ok_zero = loop i {
+                initial .z = true;
+                while i < p1.sites.len && z;
+                s = p1.sites[i];
+                if placement_is_promoted(s.placement) {
+                    z' = match s.witness {
+                        #some(pr) -> pr.heap_allocs_after == 0 && pr.remaining_rc_ops == 0,
+                        #none -> false,
+                    };
+                };
+            }.z;
+            // 4) Differential oracle agreement
+            expect_prom = pol == 0 && n <= 16 && (esc_mode == 0 || esc_mode == 2);
+            got_prom = p1.stats.heap_allocs_elided == 1;
+            ok_oracle = got_prom == expect_prom;
+            // 5) Pass idempotency
+            p2 = plan_perceus_local_elide(m, p1.rc_plan);
+            ok_idem = p2.stats.rc_ops_elided == 0
+                && p2.stats.heap_allocs_elided == p1.stats.heap_allocs_elided;
+            ok_v && ok_rc && ok_zero && ok_oracle && ok_idem
+        },
+    }
+}
+
+main() -> int {
+    ns = [1, 2, 4, 17];
+    st = loop k {
+        initial .passed = 0;
+        initial .failed = 0;
+        while k < 3;
+        inn = loop ni {
+            initial .p = passed;
+            initial .f = failed;
+            while ni < ns.len;
+            n = ns[ni];
+            inn2 = loop em {
+                initial .p2 = p;
+                initial .f2 = f;
+                while em < 5;
+                inn3 = loop pol {
+                    initial .p3 = p2;
+                    initial .f3 = f2;
+                    while pol < 3;
+                    if run_fuzz_case(k, n, em, pol) {
+                        p3' = p3 + 1;
+                    } else {
+                        f3' = f3 + 1;
+                    };
+                };
+                (p2', f2') = (inn3.p3, inn3.f3);
+            };
+            (p', f') = (inn2.p2, inn2.f2);
+        };
+        (passed', failed') = (inn.p, inn.f);
+    };
+    if st.failed == 0 && st.passed == 180 { 0 } else { st.failed + 1 }
+}
