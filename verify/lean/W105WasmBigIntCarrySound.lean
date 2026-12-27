@@ -424,4 +424,159 @@ theorem neg_untrimmed_breaks_uniqueness :
 /-- info: 'ZedVerify.W105WasmBigIntCarrySound.canonical_unique' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms canonical_unique
 
+
+/-! ## Section 5: Base-10 Decimal Text Extraction (`s1_bi_to_dec`, L81) -/
+
+def div10Limbs (xs : List Nat) : List Nat × Nat :=
+  let (qs, r) := divMod10 xs
+  (trimZeros qs, r)
+
+theorem divMod10_limbsBounded {xs : List Nat} (hb : LimbsBounded xs) :
+    LimbsBounded (divMod10 xs).1 := by
+  induction xs with
+  | nil => intro d hd; simp [divMod10] at hd
+  | cons d ds ih =>
+    intro x hx
+    simp only [divMod10, List.mem_cons] at hx
+    rcases hx with rfl | hmem
+    · have hds := divMod10_spec ds
+      have hr : (divMod10 ds).2 < 10 := hds.2
+      have hd' : d < BASE := hb d (List.mem_cons_self ..)
+      unfold BASE at hd' ⊢; omega
+    · exact ih (fun y hy => hb y (List.mem_cons_of_mem d hy)) x hmem
+
+theorem div10Limbs_canonical {xs : List Nat} (hb : LimbsBounded xs) :
+    IsCanonical (div10Limbs xs).1 :=
+  isCanonical_trimZeros (divMod10_limbsBounded hb)
+
+theorem div10Limbs_spec (xs : List Nat) :
+    evalLimbs (div10Limbs xs).1 * 10 + (div10Limbs xs).2 = evalLimbs xs ∧
+    (div10Limbs xs).2 < 10 := by
+  unfold div10Limbs
+  simpa only [evalLimbs_trimZeros] using divMod10_spec xs
+
+theorem div10Limbs_lt {xs : List Nat} (hpos : 0 < evalLimbs xs) :
+    evalLimbs (div10Limbs xs).1 < evalLimbs xs := by
+  have ⟨heq, _⟩ := div10Limbs_spec xs
+  omega
+
+def evalDecLE : List Nat → Nat
+  | [] => 0
+  | d :: ds => d + 10 * evalDecLE ds
+
+def evalDecBE (ds : List Nat) : Nat := evalDecLE ds.reverse
+
+theorem evalDecLE_append (xs ys : List Nat) :
+    evalDecLE (xs ++ ys) = evalDecLE xs + 10 ^ xs.length * evalDecLE ys := by
+  induction xs with
+  | nil => simp [evalDecLE]
+  | cons d ds ih =>
+    simp only [List.cons_append, List.length_cons, evalDecLE, ih, Nat.pow_succ]
+    rw [Nat.mul_add, ← Nat.mul_assoc, Nat.mul_comm 10 (10 ^ ds.length), Nat.add_assoc]
+
+theorem evalDecBE_reverse (ds : List Nat) : evalDecBE ds.reverse = evalDecLE ds := by
+  simp [evalDecBE]
+
+theorem evalDecBE_append (xs ys : List Nat) :
+    evalDecBE (xs ++ ys) = evalDecBE xs * 10 ^ ys.length + evalDecBE ys := by
+  unfold evalDecBE
+  rw [List.reverse_append, evalDecLE_append, List.length_reverse, Nat.add_comm, Nat.mul_comm]
+
+def extractDecDigitsFuel : Nat → List Nat → List Nat
+  | 0, _ => []
+  | fuel + 1, xs =>
+    let (q, r) := div10Limbs xs
+    match q with
+    | [] => [r]
+    | _ :: _ => r :: extractDecDigitsFuel fuel q
+
+def extractDecDigits (xs : List Nat) : List Nat :=
+  (extractDecDigitsFuel (evalLimbs xs + 1) xs).reverse
+
+private theorem evalLimbs_pos_of_getLast_ne_zero :
+    ∀ (xs : List Nat), xs ≠ [] → xs.getLast? ≠ some 0 → 0 < evalLimbs xs
+  | [], hne, _ => absurd rfl hne
+  | [a], _, hlast => by
+    simp only [List.getLast?_singleton, ne_eq, Option.some.injEq] at hlast
+    simp only [evalLimbs]; omega
+  | a :: b :: bs, _, hlast => by
+    have hlast' : (b :: bs).getLast? ≠ some 0 := by simpa [List.getLast?_cons_cons] using hlast
+    have ih := evalLimbs_pos_of_getLast_ne_zero (b :: bs) (by simp) hlast'
+    have hbp : 0 < BASE := base_pos
+    change 0 < a + BASE * evalLimbs (b :: bs)
+    have hmul : 0 < BASE * evalLimbs (b :: bs) := Nat.mul_pos hbp ih
+    omega
+
+theorem extractDecDigitsFuel_spec :
+    ∀ (fuel : Nat) (xs : List Nat),
+      evalLimbs xs < fuel → evalDecLE (extractDecDigitsFuel fuel xs) = evalLimbs xs
+  | 0, _, h => by omega
+  | fuel + 1, xs, h => by
+    simp only [extractDecDigitsFuel]
+    have ⟨heq, _⟩ := div10Limbs_spec xs
+    cases hq : (div10Limbs xs).1 with
+    | nil =>
+      simp only [evalDecLE, Nat.mul_zero, Nat.add_zero]
+      rw [hq, evalLimbs, Nat.zero_mul, Nat.zero_add] at heq
+      exact heq
+    | cons q0 qs =>
+      simp only [evalDecLE]
+      have hlt : evalLimbs (q0 :: qs) < fuel := by
+        rw [hq] at heq
+        have hlast : (q0 :: qs).getLast? ≠ some 0 := by
+          have h0 : (div10Limbs xs).1.getLast? ≠ some 0 := by
+            unfold div10Limbs
+            exact trimZeros_getLast_ne_zero _
+          rwa [hq] at h0
+        have hqpos : 0 < evalLimbs (q0 :: qs) := evalLimbs_pos_of_getLast_ne_zero (q0 :: qs) (by simp) hlast
+        omega
+      rw [extractDecDigitsFuel_spec fuel (q0 :: qs) hlt]
+      rw [hq] at heq
+      omega
+
+theorem extractDecDigitsFuel_digits_lt_10 :
+    ∀ (fuel : Nat) (xs : List Nat) (d : Nat),
+      d ∈ extractDecDigitsFuel fuel xs → d < 10
+  | 0, _, _, hd => by simp [extractDecDigitsFuel] at hd
+  | fuel + 1, xs, d, hd => by
+    simp only [extractDecDigitsFuel] at hd
+    have hr : (div10Limbs xs).2 < 10 := (div10Limbs_spec xs).2
+    cases hq : (div10Limbs xs).1 with
+    | nil =>
+      rw [hq] at hd
+      simp only [List.mem_singleton] at hd
+      subst hd; exact hr
+    | cons q0 qs =>
+      rw [hq] at hd
+      simp only [List.mem_cons] at hd
+      rcases hd with rfl | hmem
+      · exact hr
+      · exact extractDecDigitsFuel_digits_lt_10 fuel (q0 :: qs) d hmem
+
+theorem extractDecDigits_evalDecBE (xs : List Nat) :
+    evalDecBE (extractDecDigits xs) = evalLimbs xs := by
+  unfold extractDecDigits
+  rw [evalDecBE_reverse]
+  exact extractDecDigitsFuel_spec (evalLimbs xs + 1) xs (Nat.lt_succ_self _)
+
+theorem extractDecDigits_digits_lt_10 (xs : List Nat) (d : Nat)
+    (hd : d ∈ extractDecDigits xs) : d < 10 := by
+  unfold extractDecDigits at hd
+  rw [List.mem_reverse] at hd
+  exact extractDecDigitsFuel_digits_lt_10 (evalLimbs xs + 1) xs d hd
+
+theorem factBigInt_decimal_exact (n : Nat) :
+    evalDecBE (extractDecDigits (factBigInt n)) = mathFact n := by
+  rw [extractDecDigits_evalDecBE, evalLimbs_factBigInt]
+
+theorem fact25_decimal_be_witness :
+    evalDecBE [1, 5, 5, 1, 1, 2, 1, 0, 0, 4, 3, 3, 3, 0, 9, 8, 5, 9, 8, 4, 0, 0, 0, 0, 0, 0] =
+      evalLimbs (factBigInt 25) := by
+  rw [fact25_exact_base32_witness.2]; decide
+
+/-- info: 'ZedVerify.W105WasmBigIntCarrySound.extractDecDigits_evalDecBE' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms extractDecDigits_evalDecBE
+/-- info: 'ZedVerify.W105WasmBigIntCarrySound.factBigInt_decimal_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms factBigInt_decimal_exact
+
 end ZedVerify.W105WasmBigIntCarrySound

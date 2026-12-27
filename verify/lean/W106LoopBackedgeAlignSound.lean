@@ -485,4 +485,110 @@ theorem witness_cold_header_unaligned :
 #guard_msgs in #print axioms emitNopSled_length
 /-- info: 'W106LoopBackedgeAlignSound.cfgReach_iff' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms cfgReach_iff
+
+/-! ## 7. Exact Step-Count Preservation for Acyclic / Straight-Line & Diamond Code (L81) -/
+
+abbrev ExecState := Nat × (Nat → Nat)
+
+def execStep (p : Program) (st : ExecState) : Option ExecState :=
+  let (pc, regs) := st
+  match p[pc]? with
+  | none => none
+  | some (.nop _) => some (pc + 1, regs)
+  | some (.alu dst delta _) =>
+    some (pc + 1, fun r => if r = dst then regs r + delta else regs r)
+  | some (.jmp tgt _) => some (tgt, regs)
+  | some (.brz reg tgt _) => some (if regs reg = 0 then tgt else pc + 1, regs)
+  | some (.halt _) => none
+
+def execN (p : Program) : Nat → ExecState → Option ExecState
+  | 0, st => some st
+  | n + 1, st =>
+    match execStep p st with
+    | none => none
+    | some st' => execN p n st'
+
+theorem relocPc_eq_self_when_no_backedge (pol : AlignPolicy) (p : Program)
+    (hacyc : ∀ k, k < p.length → ¬ isBackedgeHeader p k) {k : Nat} (hk : k < p.length) :
+    relocPc pol p k = k := by
+  have hspan := backedge_free_span_no_growth pol p 0 k (Nat.zero_le k)
+    (fun j _ hj => hacyc j (Nat.lt_trans hj hk))
+  simp [endPc] at hspan
+  have hnop : nopCount pol p k = 0 := nopCount_eq_zero_of_not_backedge pol p k (hacyc k hk)
+  unfold relocPc
+  omega
+
+theorem alignBackedges_getElem?_eq_when_no_backedge (pol : AlignPolicy) (p : Program)
+    (hwf : WFTargets p) (hacyc : ∀ k, k < p.length → ¬ isBackedgeHeader p k) (k : Nat) :
+    (alignBackedges pol p)[k]? = p[k]? := by
+  by_cases hk : k < p.length
+  · have hget : p[k]? = some p[k] := List.getElem?_eq_getElem hk
+    have hrel := alignBackedges_get_reloc pol p hget
+    rw [relocPc_eq_self_when_no_backedge pol p hacyc hk] at hrel
+    rw [hrel, hget]
+    congr 1
+    cases hpk : p[k] with
+    | nop _ | alu _ _ _ | halt _ => rfl
+    | jmp t l =>
+      have ht : t < p.length := hwf k (.jmp t l) t (by simpa [hpk] using hget) rfl
+      simp [Instr.remapTarget, relocPc_eq_self_when_no_backedge pol p hacyc ht]
+    | brz r t l =>
+      have ht : t < p.length := hwf k (.brz r t l) t (by simpa [hpk] using hget) rfl
+      simp [Instr.remapTarget, relocPc_eq_self_when_no_backedge pol p hacyc ht]
+  · have hge : p.length ≤ k := Nat.le_of_not_lt hk
+    have hlen : (alignBackedges pol p).length = p.length := acyclic_no_nops pol p hacyc
+    rw [List.getElem?_eq_none (by omega), List.getElem?_eq_none hge]
+
+theorem execStep_exact_when_no_backedge (pol : AlignPolicy) (p : Program)
+    (hwf : WFTargets p) (hacyc : ∀ k, k < p.length → ¬ isBackedgeHeader p k) (st : ExecState) :
+    execStep (alignBackedges pol p) st = execStep p st := by
+  rcases st with ⟨pc, regs⟩
+  simp only [execStep, alignBackedges_getElem?_eq_when_no_backedge pol p hwf hacyc pc]
+
+theorem exec_straight_line_exact_steps (pol : AlignPolicy) (p : Program)
+    (hwf : WFTargets p) (hacyc : ∀ k, k < p.length → ¬ isBackedgeHeader p k)
+    (n : Nat) (st : ExecState) :
+    execN (alignBackedges pol p) n st = execN p n st := by
+  induction n generalizing st with
+  | zero => rfl
+  | succ k ih =>
+    simp only [execN, execStep_exact_when_no_backedge pol p hwf hacyc st]
+    cases execStep p st with
+    | none => rfl
+    | some st' => exact ih st'
+
+def diamondProg : Program :=
+  [ .brz 0 3 6, .alu 1 10 4, .jmp 4 5, .alu 1 20 4, .halt 1 ]
+
+theorem diamondProg_wf : WFTargets diamondProg := by
+  intro k ins t hget hbr
+  have hk : k < 5 := lt_len_of_getElem?_some hget
+  match k, hk with
+  | 0, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr; subst hbr; decide
+  | 1, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr
+  | 2, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr; subst hbr; decide
+  | 3, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr
+  | 4, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr
+
+theorem diamondProg_no_backedge : ∀ k, k < diamondProg.length → ¬ isBackedgeHeader diamondProg k := by
+  intro k hk ⟨b, ins, hget, hbr, hlt⟩
+  have hb : b < 5 := lt_len_of_getElem?_some hget
+  match b, hb with
+  | 0, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr; omega
+  | 1, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr
+  | 2, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr; omega
+  | 3, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr
+  | 4, _ => simp [diamondProg] at hget; subst hget; simp [Instr.branchTarget?] at hbr
+
+theorem diamond_merge_no_nops (pol : AlignPolicy) (n : Nat) (st : ExecState) :
+    (alignBackedges pol diamondProg).length = diamondProg.length ∧
+    execN (alignBackedges pol diamondProg) n st = execN diamondProg n st :=
+  ⟨acyclic_no_nops pol diamondProg diamondProg_no_backedge,
+   exec_straight_line_exact_steps pol diamondProg diamondProg_wf diamondProg_no_backedge n st⟩
+
+/-- info: 'W106LoopBackedgeAlignSound.exec_straight_line_exact_steps' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms exec_straight_line_exact_steps
+/-- info: 'W106LoopBackedgeAlignSound.diamond_merge_no_nops' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms diamond_merge_no_nops
+
 end W106LoopBackedgeAlignSound
