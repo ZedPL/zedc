@@ -188,6 +188,7 @@ c_memset: (p: i64, v: i32, n: i64) -> i64 | #lost;
 @foreign("c", "memcmp")
 c_memcmp: (a: i64, b: i64, n: i64) -> i32 | #lost;
 
+@export_c("par_worker")
 par_worker(arg: i64) -> i64 {
     sid = arg / 100000000;
     iters = arg mod 100000000;
@@ -286,8 +287,16 @@ main(m: MainArgs) -> int {
         0
     } else {
         sym_s = cstr("par_worker");
-        fn_ptr = c_dlsym(0, sym_s) else #lost -> @sentinel 0;
+        fn_ptr0 = c_dlsym(0, sym_s) else #lost -> @sentinel 0;
         _ = c_free(sym_s) else #lost -> @sentinel ();
+        fn_ptr = if fn_ptr0 != 0 {
+            fn_ptr0
+        } else {
+            sym_e = cstr("zed$entry$par_worker");
+            p_e = c_dlsym(0, sym_e) else #lost -> @sentinel 0;
+            _ = c_free(sym_e) else #lost -> @sentinel ();
+            p_e
+        };
         if fn_ptr == 0 {
             m.stdout <- "ERR_NO_SYM\n";
             1

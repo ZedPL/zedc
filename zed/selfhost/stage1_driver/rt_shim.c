@@ -13706,6 +13706,10 @@ int64_t s1_from_codepoint(int64_t cp) {
 }
 
 int64_t s1_arr_domain(int64_t ap) {
+    if (ap != 0 && s1_is_live_heap_obj(ap)) {
+        const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)ap);
+        if (s1_hdr_kind(h) == S1_KIND_MAP_NODE) return s1_map_to_keys_arr(ap);
+    }
     int64_t n = ap ? *(const int64_t *)(uintptr_t)ap : 0;
     if (n < 0) n = 0;
     int64_t out = s1_arr_empty();
@@ -19724,7 +19728,18 @@ int64_t s1_math_is_even(int64_t x) {
 }
 int64_t s1_math_is_odd(int64_t x) { return s1_math_is_even(x) ? 0 : 1; }
 int64_t s1_bit_not(int64_t x) { return s1_is_bi(x) ? s1_int_sub_slow(-1, x) : s1_bi_sanitize_i64(~x); }
+static void s1_alg_info(int64_t a_ptr, int *dim_out, int *is_f64_out, const int64_t **data_out);
+int64_t s1_alg_unary(int64_t op, int64_t a_ptr);
+int64_t s1_alg_binary(int64_t op, int64_t a_ptr, int64_t b_ptr);
+
 int64_t s1_math_alg_div(int64_t a, int64_t b) {
+    if (s1_is_live_heap_obj(a) && s1_is_live_heap_obj(b)) {
+        int da = 0, ia = 0, db = 0, ib = 0;
+        const int64_t *wa = NULL, *wb = NULL;
+        s1_alg_info(a, &da, &ia, &wa);
+        s1_alg_info(b, &db, &ib, &wb);
+        if (da > 0 && ia && db == da && ib) return s1_alg_binary(6, a, b);
+    }
     if (s1_int_cmp_slow(b, 0, 4)) return 0;
     return s1_int_div_slow(a, b);
 }
@@ -19920,6 +19935,11 @@ double s1_int_to_lowfloat(int64_t iv, int64_t uop) {
 }
 
 int64_t s1_f64_bits_unary(int64_t op, int64_t x_bits) {
+    if (op == 13 && s1_is_live_heap_obj(x_bits)) {
+        int d = 0, isf = 0; const int64_t *wa = NULL;
+        s1_alg_info(x_bits, &d, &isf, &wa);
+        if (d > 0 && isf) return s1_alg_unary(3, x_bits);
+    }
     double x = s1_f64_from_bits(x_bits);
     double r = x;
     switch (op) {

@@ -168,6 +168,7 @@ c_memset: (p: i64, v: i32, n: i64) -> i64 | #lost;
 @foreign("c", "memcmp")
 c_memcmp: (a: i64, b: i64, n: i64) -> i32 | #lost;
 
+@export_c("par_worker")
 par_worker(sid: i64) -> i64 {
     st = loop i {
         initial .acc = 0;
@@ -245,8 +246,20 @@ main(m: MainArgs) -> int {
         }.t
     } else {
         sym_s = cstr("par_worker");
-        fn_ptr = c_dlsym(0, sym_s) else #lost -> @sentinel 0;
+        fn_ptr0 = c_dlsym(0, sym_s) else #lost -> @sentinel 0;
         _ = c_free(sym_s) else #lost -> @sentinel ();
+        fn_ptr = if fn_ptr0 != 0 {
+            fn_ptr0
+        } else {
+            sym_e = cstr("zed$entry$par_worker");
+            p_e = c_dlsym(0, sym_e) else #lost -> @sentinel 0;
+            _ = c_free(sym_e) else #lost -> @sentinel ();
+            p_e
+        };
+        if fn_ptr == 0 {
+            m.stdout <- "ERR_NO_SYM\n";
+            return 1;
+        };
         tids = c_malloc(to_i64(nt * 8)) else #lost -> @sentinel 0;
         rets = c_malloc(to_i64(nt * 8)) else #lost -> @sentinel 0;
         tmp = c_malloc(8) else #lost -> @sentinel 0;
@@ -760,8 +773,9 @@ def test_8_negative_cross_core_nondeterminism(ctx: TestContext) -> str:
     b = p["benchmarks"][0]
     _assert(b["status"] == "FAIL" and b["bit_identical"] is False, f"Expected FAIL: {b}")
     _assert(
-        any("multicore nondeterminism" in r for r in b["failure_reasons"]),
-        f"Missing nondeterminism reason: {b['failure_reasons']}",
+        any("Zed multicore nondeterminism" in r for r in b["failure_reasons"])
+        and any("C multicore nondeterminism" in r for r in b["failure_reasons"]),
+        f"Missing both C & Zed nondeterminism reasons: {b['failure_reasons']}",
     )
     return f"rc={rc} caught 1c!=4c nondeterminism"
 
@@ -863,8 +877,12 @@ def test_10_unit_conf_validation_cli_guards_and_discovery(ctx: TestContext) -> s
     pairs = harness.discover_benchmarks([REPO_ROOT / "benchmarks"])
     _assert(len(pairs) > 500, f"Expected >500 real benchmark pairs, found {len(pairs)}")
     serial_cnt = sum(1 for p in pairs if p.declared_mode == "serial")
-    _assert(serial_cnt == len(pairs), f"Expected all current benchmarks/ pairs classified serial ({serial_cnt}/{len(pairs)})")
-    return f"bad_conf=FAIL, cli_guards=rc2, discovered={len(pairs)} (all classified serial-1c)"
+    parallel_cnt = sum(1 for p in pairs if p.declared_mode == "parallel")
+    _assert(
+        serial_cnt + parallel_cnt == len(pairs) and serial_cnt > 500,
+        f"Expected valid serial/parallel modes ({serial_cnt} serial, {parallel_cnt} parallel / {len(pairs)})",
+    )
+    return f"bad_conf=FAIL, cli_guards=rc2, discovered={len(pairs)} ({serial_cnt} serial, {parallel_cnt} parallel)"
 
 
 def test_11_builtin_self_test_cli(ctx: TestContext) -> str:
