@@ -3,26 +3,22 @@
 
 PortCaps = [];
 
-import bytes_util.{align_pad, fill_ints, fits_i32, gi, si};
+import bytes_util.{align_pad, fill_ints, gi, si};
 import copy_coalesce.{compute_fwd_phi_hints};
-import ir.{
-    IR,
-    IrFunc,
-    RegAllocPlan,
-    TY,
-    ir_is_call,
-    ir_produces_val,
-    ir_uses_a0,
-    ir_uses_a1,
-    ir_uses_a2,
-    ra_sysv_gpr_arg,
-};
-import isa_tiers.{FEAT};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_produces_val, ra_sysv_gpr_arg};
 import liveness.{LiveInfo, compute_liveness, count_cold_save_slots};
 import lower_bigint.{BI_RELOC, is_checked_int_op};
 import regalloc_call_edge.{CallEdgePlan, ra_analyze_call_edges};
+import regalloc_cold_call_helpers.{
+    ra_analyze_cold_pressure,
+    ra_analyze_fused_cmps,
+    ra_compute_cal_reservation,
+    ra_compute_imm_only,
+    ra_compute_prios,
+    ra_has_spilled_cc1_gpr,
+    ra_selective_prespill,
+};
 import x64_abi_consts.{ABI};
-import x64_enc_consts.{WIDTH};
 import x64_v2_opt_helpers_ext.{ra_compute_loop_use_weights};
 
 local RA_K = { #hot -> 10, #ldef -> 16, #inf -> 1000000000 };
@@ -47,6 +43,8 @@ local struct ScanCtx {
     pref_cal: [int],
     ce: CallEdgePlan,
     pre_sp: [int],
+    cal_live: [int],
+    cal_res: [int],
     k_cal: int,
     k_clr: int,
     k_xmm: int,
@@ -107,119 +105,29 @@ local alloc_spill_slot(sh: MinHeap, next_sp: int, s_pos: int, e_pos: int) -> (Mi
     (heap_push(heap_pop(sh), 0, e_pos, sl), next_sp, sl)
 } else { (heap_push(sh, 0, e_pos, next_sp), next_sp + 1, next_sp) };
 
-local clear_flag(a: [int], v: int) -> [int] = if v >= 0 && v < a.len then si(a, v, 0) else a;
-
-local clear_all(a0: [int], vs: [int]) -> [int] = loop k {
-    initial .a = a0;
-    while k < vs.len;
-    a' = clear_flag(a, gi(vs, k, -1));
-}.a;
-
-local depth_w(d: int) -> int = if d <= 0 then 1 else if d == 1 then 10 else if d == 2 then 100 else 1000;
-
-/// Clears `cand[u]` for any operand of [i] that cannot fold inline as an x86-64 immediate.
-local filter_inst_imm_uses(fn: IrFunc, cand: [int], i: int, no_bmi: bool) -> [int] {
-    (op, u0, u1, u2) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
-    c0 = u0 >= 0 && gi(fn.ops, u0, -1) == IR[#const_i64];
-    c1 = u1 >= 0 && gi(fn.ops, u1, -1) == IR[#const_i64];
-    (v0, v1) = (if c0 then gi(fn.imm, u0, 0) else 0, if c1 then gi(fn.imm, u1, 0) else 0);
-    is_chk = gi(fn.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
-    and_ok = op == IR[#and] && (no_bmi || gi(fn.ops, u0, -1) != IR[#xor] && gi(fn.ops, u1, -1) != IR[#xor]);
-    sh_ok = op == IR[#sar] || op == IR[#shr] || op == IR[#shl] && (no_bmi || !(c0 && v0 == 1));
-    if !is_chk && op == IR[#cmp] {
-        sw = u2 >= 2 && u2 <= 7 || u2 >= 12 && u2 <= 15;
-        f1 = c1 && v1 == 0 || !(c0 && v0 == 0 && sw) && c1 && fits_i32(v1);
-        f0 = !(c1 && v1 == 0) && (c0 && v0 == 0 && sw || !(c1 && fits_i32(v1)) && c0 && fits_i32(v0) && sw);
-        c_a = if f0 then cand else clear_flag(cand, u0);
-        if f1 then c_a else clear_flag(c_a, u1)
-    } else if !is_chk && (op == IR[#add] || op == IR[#xor] || and_ok) {
-        c_a = if !c1 && c0 && fits_i32(v0) then cand else clear_flag(cand, u0);
-        if c1 && fits_i32(v1) then c_a else clear_flag(c_a, u1)
-    } else if !is_chk && op == IR[#sub] {
-        if c0 && v0 == 0 { clear_flag(cand, u1) } else {
-            c_a = clear_flag(cand, u0);
-            if c1 && fits_i32(v1) then c_a else clear_flag(c_a, u1)
-        }
-    } else if !is_chk && sh_ok {
-        c_a = clear_flag(cand, u0);
-        if c1 && v1 >= 0 && v1 <= WIDTH[#shift_mask_64] then c_a else clear_flag(c_a, u1)
-    } else if op == IR[#store_i64] && c1 && v1 == 0 { clear_flag(cand, u0) } else {
-        c_a = if ir_uses_a0(op) then clear_flag(cand, u0) else cand;
-        c_b = if ir_uses_a1(op) then clear_flag(c_a, u1) else c_a;
-        if ir_uses_a2(op) then clear_flag(c_b, u2) else c_b
-    }
-}
-
-/// Identifies `IR_CONST_I64` vregs (`!cryptosafe`, `fits_i32`) whose every use folds inline as an immediate.
-local compute_imm_only(fn: IrFunc) -> [int] = if fn.cryptosafe { fill_ints(fn.ops.len, 0) } else {
-    no_bmi = bitAnd(fn.host_features, bitOr(FEAT[#bmi1], FEAT[#bmi2])) == 0;
-    c0 = for i in 0..<fn.ops.len {
-        if gi(fn.ops, i, -1) == IR[#const_i64] && fits_i32(gi(fn.imm, i, 0)) then 1 else 0
-    };
-    c2 = clear_all(clear_all(c0, fn.call_args), fn.phi_srcs);
-    loop i {
-        initial .a = c2;
-        while i < fn.ops.len;
-        a' = filter_inst_imm_uses(fn, a, i, no_bmi);
-    }.a
-};
-
-/// Extends `live.end_pos` for same-block `IR_CMP -> IR_BR_IF` operands and marks fused `IR_CMP` vregs.
-local analyze_fused_cmps(fn: IrFunc, live: LiveInfo, u: [int], dp: [int], cl: [int], pr: [int]) -> (
-    LiveInfo,
-    [int],
-) {
-    n = fn.ops.len;
-    st = loop b {
-        initial .e = live.end_pos;
-        initial .fc = fill_ints(n, 0);
-        while b < fn.num_blocks;
-        (bs, ln) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
-        ti = bs + ln - 1;
-        cv = if ln >= 2 && gi(fn.ops, ti, -1) == IR[#br_if] then gi(fn.a0, ti, -1) else -1;
-        if cv >= bs && cv < ti && gi(fn.ops, cv, -1) == IR[#cmp] {
-            (u0, u1) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1));
-            e1 = if u0 >= 0 && u0 < n && gi(e, u0, 0) < ti then si(e, u0, ti) else e;
-            e' = if u1 >= 0 && u1 < n && gi(e1, u1, 0) < ti then si(e1, u1, ti) else e1;
-            bw0 = if gi(cl, b, 0) != 0 then 1 else depth_w(gi(dp, b, 0));
-            bw = if gi(pr, b, 0) != 0 then bw0 * 4 else bw0;
-            adj_ok = cv == ti - 1
-                || gi(fn.imm, cv, 0) != BI_RELOC[#ir_int_checked]
-                    && loop k {
-                        initial .s = true;
-                        while cv + 1 + k < ti && s;
-                        kop = gi(fn.ops, cv + 1 + k, -1);
-                        kc = gi(fn.imm, cv + 1 + k, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(kop);
-                        s' = !(ir_is_call(kop) || kop == IR[#fma] || kc);
-                    }.s;
-            fc_v = if cv == ti - 1 && gi(fn.imm, cv, 0) != BI_RELOC[#ir_int_checked] then 2 else 1;
-            fc' = if !fn.cryptosafe && gi(u, cv, 0) == bw && adj_ok then si(fc, cv, fc_v) else fc;
-        };
-    };
-    (live with { end_pos = st.e }, st.fc)
-}
-
-local slot_ok(cx: ScanCtx, sl: int, cc: int) -> bool = sl >= 0
-    && (sl < cx.k_cal
+local slot_ok(cx: ScanCtx, sl: int, cc: int, cal_lo: int) -> bool = sl >= 0
+    && (sl >= cal_lo && sl < cx.k_cal
         || cc == 0 && sl >= ABI[#ra_max_callee_gprs] && sl < ABI[#ra_max_callee_gprs] + cx.k_clr);
 
 local dying_slot(cx: ScanCtx, st: PoolState, vr: [int], u: int, i: int, cc: int, xm: bool) -> int = if u < 0
     || u >= i
     || gi(cx.live.end_pos, u, -1) != i { -1 } else {
     sl = if xm then gi(vr, u, -1) else gpr_slot_of(gi(vr, u, -1));
-    ok = if xm then sl >= 0 && sl < cx.k_xmm else slot_ok(cx, sl, cc);
+    cal_lo = if cc == 0 then gi(cx.cal_res, i, 0) else 0;
+    ok = if xm then sl >= 0 && sl < cx.k_xmm else slot_ok(cx, sl, cc, cal_lo);
     if ok && gi(st.av, sl, -1) == u then sl else -1
 };
 
 local gpr_hint_slot(cx: ScanCtx, st: PoolState, vr: [int], i: int, cc: int) -> int {
     (fn, op, cm) = (cx.fn, gi(cx.fn.ops, i, -1), ABI[#ra_max_callee_gprs]);
+    cal_lo = if cc == 0 then gi(cx.cal_res, i, 0) else 0;
     if op == IR[#param] {
         sl = gpr_slot_of(ra_sysv_gpr_arg(gi(fn.imm, i, -1)));
         if cc == 0 && sl >= cm && sl < cm + cx.k_clr && gi(st.av, sl, -1) < 0 then sl else -1
     } else {
         fh = gi(cx.fwd_h, i, -1);
         r_fh = if fh >= 0 && fh < i then gpr_slot_of(gi(vr, fh, -1)) else -1;
-        f0 = if slot_ok(cx, r_fh, cc) && gi(st.av, r_fh, -1) < 0 then r_fh else -1;
+        f0 = if slot_ok(cx, r_fh, cc, cal_lo) && gi(st.av, r_fh, -1) < 0 then r_fh else -1;
         ch = if f0 < 0 && cc == 0 && !fn.cryptosafe then gpr_slot_of(gi(cx.ce.gpr_hint, i, -1)) else -1;
         fsl = if f0 >= 0 then f0 else if ch >= cm
             && ch < cm + cx.k_clr
@@ -280,19 +188,29 @@ local pick_gpr_slot(cx: ScanCtx, st: PoolState, i: int, hsl: int, nnc: bool) -> 
 } else {
     (cm, ei) = (ABI[#ra_max_callee_gprs], gi(cx.live.end_pos, i, i));
     (pi, cc) = (gi(cx.prios, i, 2), gi(cx.live.crosses_call, i, 0));
-    f_sl = if cc == 0 && !nnc && gi(cx.pref_cal, i, 0) != 0 && gi(cx.ce.call_dead, i, 0) == 0 {
-        fc = find_free_slot(st, false, 0, cx.k_cal);
+    cal_lo = if cc == 0 then gi(cx.cal_res, i, 0) else 0;
+    cal_sat = gi(cx.cal_live, i, 0) >= cx.k_cal;
+    f_sl = if cc == 0
+        && !nnc
+        && !cal_sat
+        && cal_lo < cx.k_cal
+        && gi(cx.pref_cal, i, 0) != 0
+        && gi(cx.ce.call_dead, i, 0) == 0 {
+        fc = find_free_slot(st, false, cal_lo, cx.k_cal);
         if fc >= 0 then fc else find_free_slot(st, false, cm, cm + cx.k_clr)
     } else {
         f_clr = if cc == 0 then find_free_slot(st, false, cm, cm + cx.k_clr) else -1;
-        if f_clr >= 0 then f_clr else find_free_slot(st, nnc, 0, cx.k_cal)
+        if f_clr >= 0 then f_clr else find_free_slot(st, nnc, cal_lo, cx.k_cal)
     };
     if f_sl >= 0 { f_sl } else {
-        vc = if nnc then -1 else pick_victim(st, 0, cx.k_cal, ei, pi);
+        vc = if nnc then -1 else pick_victim(st, cal_lo, cx.k_cal, ei, pi);
         vr = if cc == 0 then pick_victim(st, cm, cm + cx.k_clr, ei, pi) else -1;
         if vc < 0 { vr } else if vr < 0 { vc } else {
             (pc, pr) = (gi(st.ap, vc, RA_K[#inf]), gi(st.ap, vr, RA_K[#inf]));
-            if pr < pc || pr == pc && gi(st.ae, vr, -1) > gi(st.ae, vc, -1) then vr else vc
+            ov_c = gi(st.av, vc, -1);
+            c_cc1 = !cx.fn.cryptosafe && ov_c >= 0 && gi(cx.live.crosses_call, ov_c, 0) != 0;
+            pc_e = if c_cc1 && cal_sat then pc * 2 else pc;
+            if pr < pc_e || pr == pc_e && (c_cc1 || gi(st.ae, vr, -1) > gi(st.ae, vc, -1)) then vr else vc
         }
     }
 };
@@ -377,27 +295,68 @@ local spill_cost(cx: ScanCtx, vs: [int], is_xmm: bool) -> int = loop i {
     };
 }.tot;
 
-/// Runs up to 3 linear-scan passes pre-spilling ghost-evicted victims and picks the minimum spill-cost plan.
-local run_scan_best(cx: ScanCtx, vr0: [int], vs0: [int], sc0: int, sh0: MinHeap, is_xmm: bool) -> StepSt {
+local pick_better(cx: ScanCtx, a: StepSt, ac: int, b: StepSt, is_xmm: bool) -> (StepSt, int) {
+    bc = spill_cost(cx, b.vs, is_xmm);
+    if bc < ac || bc == ac && b.spills < a.spills then (b, bc) else (a, ac)
+}
+
+/// Runs linear-scan passes with ghost-eviction cleanup, selective priority pre-spilling, and exact `cc == 1`
+/// callee-saved reservation, always selecting the minimum spill-cost plan.
+local run_scan_best(
+    cx: ScanCtx,
+    cal_need: [int],
+    vr0: [int],
+    vs0: [int],
+    sc0: int,
+    sh0: MinHeap,
+    is_xmm: bool,
+) -> StepSt {
     p0 = run_scan(cx, vr0, vs0, sc0, sh0, is_xmm);
-    if cx.fn.cryptosafe || !(cx.k_cal > 0 && cx.k_clr > 1) || p0.ev_cnt == 0 { p0 } else {
-        loop pass {
-            initial .best = p0;
-            initial .bc = spill_cost(cx, p0.vs, is_xmm);
-            initial .psp = p0.ev;
-            initial .go = true;
-            while pass < 2 && go;
-            cand = run_scan(cx with { pre_sp = psp }, vr0, vs0, sc0, sh0, is_xmm);
-            cc = spill_cost(cx, cand.vs, is_xmm);
-            if cc < bc || cc == bc && cand.spills < best.spills {
-                (best', bc') = (cand, cc);
+    if cx.fn.cryptosafe || !(cx.k_cal > 0 && cx.k_clr > 1) { p0 } else {
+        (b0, c0) = (p0, spill_cost(cx, p0.vs, is_xmm));
+        (b1, c1) = if p0.ev_cnt == 0 { (b0, c0) } else {
+            lp = loop pass {
+                initial .best = b0;
+                initial .bc = c0;
+                initial .psp = p0.ev;
+                initial .go = true;
+                while pass < 2 && go;
+                cand = run_scan(cx with { pre_sp = psp }, vr0, vs0, sc0, sh0, is_xmm);
+                (best', bc') = pick_better(cx, best, bc, cand, is_xmm);
+                if cand.ev_cnt == 0 {
+                    go' = false;
+                } else {
+                    psp' = for k in 0..<psp.len {
+                        if gi(psp, k, 0) != 0 || gi(cand.ev, k, 0) != 0 then 1 else 0
+                    };
+                };
             };
-            if cand.ev_cnt == 0 {
-                go' = false;
-            } else {
-                psp' = for k in 0..<psp.len { if gi(psp, k, 0) != 0 || gi(cand.ev, k, 0) != 0 then 1 else 0 };
-            };
-        }.best
+            (sel_p, has_sel) = ra_selective_prespill(cx.prios, p0.ev);
+            if has_sel {
+                pick_better(
+                    cx,
+                    lp.best,
+                    lp.bc,
+                    run_scan(cx with { pre_sp = sel_p }, vr0, vs0, sc0, sh0, is_xmm),
+                    is_xmm,
+                )
+            } else { (lp.best, lp.bc) }
+        };
+        if !is_xmm && ra_has_spilled_cc1_gpr(cx.fn, cx.live, b1.vs) {
+            cx_r = cx with { cal_res = cal_need };
+            r0 = run_scan(cx_r, vr0, vs0, sc0, sh0, false);
+            (b2, c2) = pick_better(cx, b1, c1, r0, false);
+            if r0.ev_cnt > 0 {
+                (b3, _) = pick_better(
+                    cx,
+                    b2,
+                    c2,
+                    run_scan(cx_r with { pre_sp = r0.ev }, vr0, vs0, sc0, sh0, false),
+                    false,
+                );
+                b3
+            } else { b2 }
+        } else { b1 }
     }
 }
 
@@ -418,31 +377,20 @@ regalloc_fn(fn: IrFunc, vblk: [int], max_callee: int, max_caller: int, max_xmm: 
     k_cal = if max_callee < 0 then 0 else if max_callee > mc then mc else max_callee;
     k_clr = if max_caller < 0 then 0 else if max_caller > mr then mr else max_caller;
     k_xmm = if max_xmm < 0 then 0 else if max_xmm > mx then mx else max_xmm;
-    imm_only = compute_imm_only(fn);
+    imm_only = ra_compute_imm_only(fn);
     (uses, depths, is_cold, pure) = ra_compute_loop_use_weights(fn, vblk);
-    (live, fused_cmp) = analyze_fused_cmps(fn, compute_liveness(fn, vblk), uses, depths, is_cold, pure);
+    (live, fused_cmp) = ra_analyze_fused_cmps(fn, compute_liveness(fn, vblk), uses, depths, is_cold, pure);
     fwd_h = compute_fwd_phi_hints(fn, vblk, live);
     ce = ra_analyze_call_edges(fn, vblk, live, imm_only);
-    prios = for i in 0..<fn.ops.len {
-        (op, uc, b) = (gi(fn.ops, i, -1), gi(uses, i, 0), gi(vblk, i, 0));
-        dd = gi(depths, b, 0);
-        c32 = op == IR[#const_i64] && fits_i32(gi(fn.imm, i, 0));
-        f0 = op == IR[#const_f64] && gi(fn.imm, i, 1) == 0;
-        skip_cal = !fn.cryptosafe && c32 && gi(live.crosses_call, i, 0) != 0 && uc <= 2;
-        if uc == 0
-            || gi(imm_only, i, 0) != 0
-            || gi(ce.single_imm, i, 0) != 0
-            || gi(fused_cmp, i, 0) != 0
-            || skip_cal { 0 } else if c32 || f0 { 1 } else {
-            is_c = op == IR[#const_i64] || op == IR[#const_f64];
-            bp_m = if gi(pure, b, 0) != 0 then 24 else 6;
-            boost = if op == IR[#block_param] { if dd > 0 then depth_w(dd) * bp_m else RA_K[#hot] } else if op
-                == IR[#param] { RA_K[#hot] } else { 0 };
-            2 + uc * 2 + boost + (if is_c then 0 else dd * RA_K[#ldef])
-        }
-    };
+    cp = ra_analyze_cold_pressure(fn, vblk, depths, pure);
+    prios = ra_compute_prios(fn, vblk, live, uses, depths, pure, imm_only, ce.single_imm, fused_cmp, cp);
+    (cal_live, cal_need) = ra_compute_cal_reservation(fn, live, prios, k_cal);
     pref_cal = compute_pref_cal(fn, live, fwd_h);
-    (z, eh) = (fill_ints(fn.ops.len, -1), MinHeap(vregs: [], ends: [], slots: [], len: 0));
+    (z, z0, eh) = (
+        fill_ints(fn.ops.len, -1),
+        fill_ints(fn.ops.len, 0),
+        MinHeap(vregs: [], ends: [], slots: [], len: 0),
+    );
     elide_v = for i in 0..<fn.ops.len {
         if gi(imm_only, i, 0) != 0 || gi(ce.single_imm, i, 0) != 0 || gi(fused_cmp, i, 0) == 2 then 1 else 0
     };
@@ -454,13 +402,15 @@ regalloc_fn(fn: IrFunc, vblk: [int], max_callee: int, max_caller: int, max_xmm: 
         fwd_h:,
         pref_cal:,
         ce:,
-        pre_sp: fill_ints(fn.ops.len, 0),
+        pre_sp: z0,
+        cal_live:,
+        cal_res: z0,
         k_cal:,
         k_clr:,
         k_xmm:,
     );
-    g_done = run_scan_best(cx, z, z, 0, eh, false);
-    x_done = run_scan_best(cx, g_done.vr, g_done.vs, g_done.spills, g_done.sh, true);
+    g_done = run_scan_best(cx, cal_need, z, z, 0, eh, false);
+    x_done = run_scan_best(cx, cal_need, g_done.vr, g_done.vs, g_done.spills, g_done.sh, true);
     fin = loop i {
         initial .gu = fill_ints(ABI[#ra_gpr_pool_size], 0);
         initial .xu = fill_ints(ABI[#ra_max_xmms], 0);
