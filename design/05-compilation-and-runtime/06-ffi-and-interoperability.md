@@ -109,7 +109,7 @@ After `rc = submitRead(ring:, fd:, offset: 0, page:)`, the binding `page` ends i
 
 ### 3.2 Zero-Copy `@borrowed` Read-Only Slice FFI
 
-**Target Normative Design (Planned — not yet implemented in the current `v0.9.1` compiler).** *Current compiler status:* `@borrowed` parameter annotations, `@dense` bit-packed buffers, Hurwitz `[complex(T)]`/`[quat(T)]`/`[oct(T)]` array types, sub-byte `f4` types, sub-8-byte packed primitive array layouts, and diagnostic `E_DENSE_ELEM_PTR_BORROW` are planned target FFI lowerings not yet accepted by the current `v0.9.1` compiler.
+**Target Normative Design (Planned — not yet implemented in the current compiler).** *Current compiler status:* `@borrowed` parameter annotations, `@dense` bit-packed buffers, Hurwitz `[complex(T)]`/`[quat(T)]`/`[oct(T)]` array types, sub-byte `f4` types, sub-8-byte packed primitive array layouts, and diagnostic `E_DENSE_ELEM_PTR_BORROW` are planned target FFI lowerings not yet accepted by the current compiler.
 
 Under the target FFI lowering, marking a buffer parameter `@borrowed` in a `@foreign("c", ...)` declaration lowers contiguous primitive, Hurwitz algebra, and `@unboxed` struct arrays to a read-only C slice pair **`(const T *ptr, size_t len)`**, and lowers opt-in `@dense` bit-packed arrays to a raw-byte slice **`(const uint8_t *ptr, size_t byte_len)`**, with zero serialization boilerplate and zero heap copies on flat backing buffers ([4.5 §8.5](../04-type-system-and-verification/05-numerics-and-approx.md#85-unified-packed-primitive-hurwitz-algebra-unboxed-and-dense-arrays)):
 
@@ -137,31 +137,31 @@ Normative guarantees for `@borrowed` slice FFI:
 3. **Unique out-buffer pattern:** Because `@borrowed` slices are strictly read-only, foreign kernels that produce output buffers never mutate a potentially shared Zed input in place. Instead, the FFI bridge allocates a fresh, disjoint, naturally aligned output buffer with **`rc == 1`** and zero retained borrows, passes its writable `(T *out_ptr, size_t out_len)` to the C callee, and returns the completed buffer to Zed as a uniquely owned value. Because the returned buffer is guaranteed single-owner (`rc == 1`, zero aliasing with any live heap cell), subsequent Zed code can immediately reuse it in place under Perceus without defensive copying.
 4. **Strict `@dense` raw-byte FFI and static rejection of element-pointer borrows:** Because `@dense [T]` packs elements tightly at `bit_pos = idx * W` into `backing_bytes = (len * W + 7) >> 3` bytes (e.g., `@dense [bool]`, `@dense [f4]`, `@dense [int[0..=7]]`), individual elements are not byte-addressable. Declaring or passing `@dense [T]` to a foreign signature expecting a typed element pointer `(const T *ptr, size_t len)` is **statically rejected at compile time** (`E_DENSE_ELEM_PTR_BORROW`). `@borrowed` on `@dense [T]` lowers exclusively to the raw-byte read-only slice `(const uint8_t *ptr, size_t byte_len)` with trailing unused bits in the final byte guaranteed zeroed; callers pass `xs::len` explicitly as a separate `size_t` argument when the C kernel needs the logical element count.
 
-<pre><code><i>// Target design syntax (planned — `@borrowed`, `[oct(f64)]`, `@dense`, and `f4` are not yet accepted in v0.9.1):</i>
+<pre><code><i>// Target design syntax (planned — `@borrowed`, `[oct(f64)]`, `@dense`, and `f4` are not yet accepted by the current compiler):</i>
 <b><i>@unboxed</i></b>
 <b>struct</b> Vec3 { x: <b>f32</b>, y: <b>f32</b>, z: <b>f32</b> }
 
 <i>// Read-only zero-copy `@borrowed` input slices (`const T *ptr, size_t len`):</i>
 <b><i>@foreign</i></b>("c", "c_crc32")
-crc32: (<b><i>@borrowed</i></b> data: <b>Bytes</b>) -&gt; <b>u32</b> <b>with</b> commutes(<b>#all</b>);
+crc32: (<b><i>@borrowed</i></b> data: <b>Bytes</b>) -&gt; <b>u32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <b><i>@foreign</i></b>("c", "c_f32_dot")
-f32Dot: (<b><i>@borrowed</i></b> a: [<b>f32</b>], <b><i>@borrowed</i></b> b: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+f32Dot: (<b><i>@borrowed</i></b> a: [<b>f32</b>], <b><i>@borrowed</i></b> b: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Contiguous 64 B cache-line Hurwitz `[oct(f64)]` slice (`const struct { double e[8]; } *, size_t`):</i>
 <b><i>@foreign</i></b>("c", "c_oct_norm_sum")
-octNormSum: (<b><i>@borrowed</i></b> xs: [oct(<b>f64</b>)]) -&gt; <b>f64</b> <b>with</b> commutes(<b>#all</b>);
+octNormSum: (<b><i>@borrowed</i></b> xs: [oct(<b>f64</b>)]) -&gt; <b>f64</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Opt-in `@dense [f4]` lowers strictly as raw bytes `(const uint8_t *, size_t byte_len)`:</i>
 <b><i>@foreign</i></b>("c", "c_unpack_fp4_dot")
-unpackFp4Dot: (<b><i>@borrowed</i></b> w: <b><i>@dense</i></b> [<b>f4</b>], n: <b>u64</b>, <b><i>@borrowed</i></b> x: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+unpackFp4Dot: (<b><i>@borrowed</i></b> w: <b><i>@dense</i></b> [<b>f4</b>], n: <b>u64</b>, <b><i>@borrowed</i></b> x: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
 <i>// Unique out-buffer pattern: `@borrowed` read-only inputs + fresh `rc == 1` output `[Vec3]`:</i>
 <b><i>@foreign</i></b>("c", "c_transform_vec3")
 transformVec3: (
     <b><i>@borrowed</i></b> pts: [Vec3],
     <b><i>@borrowed</i></b> mat: [<b>f32</b>],
-) -&gt; [Vec3] <b>with</b> commutes(<b>#all</b>);</code></pre>
+) -&gt; [Vec3] <b>with</b> <b>commutes</b>(<b>#all</b>);</code></pre>
 
 ---
 

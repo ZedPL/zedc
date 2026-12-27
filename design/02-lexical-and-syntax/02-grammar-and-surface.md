@@ -153,7 +153,7 @@ Three surface declaration forms in `syntax.peg` support zero-overhead value layo
 vec3DotSum: (
     <b><i>@borrowed</i></b> a: [Vec3],
     <b><i>@borrowed</i></b> b: [Vec3],
-) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);</code></pre>
+) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);</code></pre>
 
 ---
 

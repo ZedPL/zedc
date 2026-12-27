@@ -353,7 +353,7 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
 
 ### 8.5 Unified Packed Primitive, Hurwitz Algebra, `@unboxed`, and `@dense` Arrays
 
-**Target Normative Design (Planned — not yet implemented in the current `v0.9.1` compiler).** *Current compiler status:* the `v0.9.1` self-hosted compiler stores `[bool]`, `[u8]`, `[u16]`, `[u32]`, `[f32]`, `[f64]`, and `[int]` elements in uniform 8-byte slots; `@dense`, Hurwitz array types (`[complex(T)]`, `[quat(T)]`, `[oct(T)]`), sub-byte float types (`f4`), float range bounds (`f32[lo..=hi]`), `@borrowed` slice FFI, and diagnostic `E_DENSE_ELEM_PTR_BORROW` are target specifications not yet accepted by the current parser/typechecker.
+**Target Normative Design (Planned — not yet implemented in the current compiler).** *Current compiler status:* the current self-hosted compiler stores `[bool]`, `[u8]`, `[u16]`, `[u32]`, `[f32]`, `[f64]`, and `[int]` elements in uniform 8-byte slots; `@dense`, Hurwitz array types (`[complex(T)]`, `[quat(T)]`, `[oct(T)]`), sub-byte float types (`f4`), float range bounds (`f32[lo..=hi]`), `@borrowed` slice FFI, and diagnostic `E_DENSE_ELEM_PTR_BORROW` are target specifications not yet accepted by the current parser/typechecker.
 
 Under the target lowering model, every primitive numeric type, all three higher Hurwitz normed division algebras (`complex`, `quat`, `oct`), flat `@unboxed` structs, and opt-in `@dense` bit-packed arrays lower directly to contiguous unboxed storage (`elem_rc = 0`, **0 per-element heap allocations and 0 per-element Perceus RC ops**; only the array header is reference-counted):
 
@@ -390,7 +390,7 @@ saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>
     <b>for</b> i <b>in</b> 0..&lt;n { a * xs[i] + ys[i] }
 }
 
-<i>// Target design syntax (planned — not yet accepted by the v0.9.1 compiler):</i>
+<i>// Target design syntax (planned — not yet accepted by the current compiler):</i>
 <i>// type OctCache   = [oct(f64)];                 // 64 B/elem (8 x 8 B = 1 CPU cache line)</i>
 <i>// type BitMask    = @dense [bool];              // W = 1: bit_pos = idx, bytes = (len + 7) &gt;&gt; 3</i>
 <i>// type NibbleWts  = @dense [f4];                // W = 4: bit_pos = idx * 4, bytes = (len * 4 + 7) &gt;&gt; 3</i>

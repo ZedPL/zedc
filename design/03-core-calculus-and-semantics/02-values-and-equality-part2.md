@@ -106,7 +106,8 @@ fail:
 
 **Normative.** Whereas `&&` and `||` serialize operands in strict left-to-right source order, Zed provides parallel **temporal short-circuit** Boolean operators **`&&&`** (parallel AND) and **`|||`** (parallel OR):
 
-<pre><code>ok = checkFast(x) &amp;&amp;&amp; checkHeavyA(x) &amp;&amp;&amp; checkHeavyB(x);
+<pre><code><i>// Parallel temporal short-circuit AND (&amp;&amp;&amp;) and OR (|||):</i>
+ok = checkFast(x) &amp;&amp;&amp; checkHeavyA(x) &amp;&amp;&amp; checkHeavyB(x);
 
 found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);</code></pre>
 
