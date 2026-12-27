@@ -1,0 +1,381 @@
+//! Pure-Zed (`PortCaps = []`) native 8-bit `@dense` lowering for AVR8 microcontrollers (`ATmega328P`,
+//! `ATmega2560`, `ATtiny85`).
+//!
+//! Uses native 8-bit byte accesses (`word_bits = 8`, `word_bytes = 1`, 1-byte alignment) via `lds`/`sts`,
+//! `lsr`/`asr`/`swap`/`andi`/`ori`/`add`/`or`:
+//! - Pow2 `W` in `{1, 2, 4, 8}`: single native 8-bit load, `0` guard bytes (`alloc_bytes == logical_bytes`).
+//! - Non-pow2 `W <= 8` (`W` in `{3, 5, 6, 7}`): 2 native 8-bit loads with `+1` zero guard byte.
+//! - `W > 8` (`9..=64`): bounded byte sequence with `+ceil((W-1)/8)` zero guard bytes. Enforces canonical
+//!   tail-zero invariants, strict guard-byte write isolation, and bit-exact little-endian parity with 32-bit
+//!   Cortex-M/RV32 and 64-bit host `@dense` layouts.
+
+PortCaps = [];
+
+import encode.{AvrEncErr, AvrInst, encode_avr_program};
+
+/// Element signedness for bitfield extraction.
+type AvrDenseSign = #unsigned | #signed;
+
+/// Selected 8-bit native lowering path.
+type AvrDensePath = #pow2SingleByte | #nonPow2TwoByte | #multiByteOver8;
+
+/// Fail-closed errors for AVR8 `@dense` lowering and verification.
+type AvrDenseErr = #invalidWidth
+    | #invalidLen
+    | #outOfBounds
+    | #invalidBitOff
+    | #sramOutOfRange
+    | #encodeFailed
+    | #guardByteDirty
+    | #tailBitsDirty;
+
+/// Normative 8-bit AVR8 allocation geometry for `@dense [T]`.
+struct AvrDenseLayout {
+    width: int,
+    len: int,
+    word_bits: int,
+    word_bytes: int,
+    logical_bytes: int,
+    data_bytes: int,
+    guard_bytes: int,
+    alloc_bytes: int,
+    path: AvrDensePath,
+}
+
+/// Lowered AVR8 `@dense` native 8-bit instruction plan.
+struct AvrDensePlan {
+    width: int,
+    is_store: bool,
+    sign: AvrDenseSign,
+    path: AvrDensePath,
+    base_sram: int,
+    insts: [AvrInst],
+}
+
+/// Executable 8-bit native byte-backed `@dense` buffer modeling AVR8 SRAM.
+struct AvrDenseBuf { width: int, len: int, data_bytes: int, guard_bytes: int, bytes: [int] }
+
+/// Architectural constants and AVR8 upper-register assignments (`r16..r23`) for `@dense` lowering.
+local AVR_D = {
+    #minW -> 1,
+    #maxW -> 64,
+    #wordBits -> 8,
+    #wordBytes -> 1,
+    #byteShift -> 3,
+    #byteMask -> 7,
+    #u8Mask -> 255,
+    #u63Mask -> 9223372036854775807,
+    #sramMax -> 65535,
+    #r16 -> 16,
+    #r17 -> 17,
+    #r18 -> 18,
+    #r19 -> 19,
+    #r20 -> 20,
+};
+
+/// Returns `true` iff [w] divides `8` (zero cross-byte straddling on AVR8).
+avr8_dense_divides_8(w: int) -> bool = w == 1 || w == 2 || w == 4 || w == 8;
+
+/// Returns the low-bit mask for [w] (`1..=8`) as an unsigned 8-bit value.
+local avr8_mask8(w: int) -> int = if w <= 0 { 0 } else if w >= AVR_D[#wordBits] { AVR_D[#u8Mask] } else {
+    shl(1, w) - 1
+};
+
+/// Returns the low-bit mask for [w] (`1..=64`).
+local avr8_mask64(w: int) -> int = if w <= 0 { 0 } else if w >= AVR_D[#maxW] { -1 } else if w == 63 {
+    AVR_D[#u63Mask]
+} else { shl(1, w) - 1 };
+
+/// Sign-extends an unsigned [w]-bit value (`1..=64`) to signed 64-bit `int`.
+avr8_dense_sign_extend(raw: int, w: int) -> int = if w < AVR_D[#minW] || w > AVR_D[#maxW] { 0 } else if w
+    == AVR_D[#maxW] { raw } else {
+    v = bitAnd(raw, avr8_mask64(w));
+    sign_bit = shl(1, w - 1);
+    if bitAnd(v, sign_bit) == 0 { v } else { v - sign_bit - sign_bit }
+};
+
+/// Computes the normative 8-bit AVR8 allocation geometry for `@dense [T]` (`W in 1..=64`).
+avr8_dense_layout(len: int, width: int) -> AvrDenseLayout | AvrDenseErr = if width < AVR_D[#minW]
+    || width > AVR_D[#maxW] { #invalidWidth } else if len < 0 { #invalidLen } else {
+    total_bits = len * width;
+    logical_bytes = if len == 0 { 0 } else { shr(total_bits + AVR_D[#byteMask], AVR_D[#byteShift]) };
+    is_pow2 = avr8_dense_divides_8(width);
+    guard_bytes = if len == 0 || is_pow2 { 0 } else if width <= AVR_D[#wordBits] { 1 } else {
+        shr(width - 1 + AVR_D[#byteMask], AVR_D[#byteShift])
+    };
+    alloc_bytes = logical_bytes + guard_bytes;
+    path = if is_pow2 { #pow2SingleByte } else if width <= AVR_D[#wordBits] { #nonPow2TwoByte } else {
+        #multiByteOver8
+    };
+    AvrDenseLayout(
+        width:,
+        len:,
+        word_bits: AVR_D[#wordBits],
+        word_bytes: AVR_D[#wordBytes],
+        logical_bytes:,
+        data_bytes: logical_bytes,
+        guard_bytes:,
+        alloc_bytes:,
+        path:,
+    )
+};
+
+/// Appends [cnt] logical right shifts on AVR register [reg] (using `swap` when `cnt >= 4`).
+local avr8_append_lsr(insts: [AvrInst], reg: int, cnt: int) -> [AvrInst] {
+    out = if cnt >= 4 { insts.push(#unary(#swap, reg)).push(#imm(#andi, reg, 15)) } else { insts };
+    rem = if cnt >= 4 { cnt - 4 } else { cnt };
+    loop {
+        initial .r = rem;
+        initial .acc = out;
+        while r > 0;
+        acc*.push(#unary(#lsr, reg));
+        r' = r - 1;
+    }.acc
+}
+
+/// Appends [cnt] left shifts (`add reg, reg`) on AVR register [reg].
+local avr8_append_lsl(insts: [AvrInst], reg: int, cnt: int) -> [AvrInst] = loop {
+    initial .r = cnt;
+    initial .acc = insts;
+    while r > 0;
+    acc*.push(#rr(#add, reg, reg));
+    r' = r - 1;
+}.acc;
+
+/// Appends 8-bit signed extension of a [width]-bit (`1..=7`) value in [reg].
+local avr8_append_sext8(insts: [AvrInst], reg: int, width: int) -> [AvrInst] {
+    sh = AVR_D[#wordBits] - width;
+    shifted = avr8_append_lsl(insts, reg, sh);
+    loop {
+        initial .r = sh;
+        initial .acc = shifted;
+        while r > 0;
+        acc*.push(#unary(#asr, reg));
+        r' = r - 1;
+    }.acc
+}
+
+/// Lowers an AVR8 native 8-bit `@dense` load at `(base_sram + byte_off, bit_off)` into `r16` (or `r16..`).
+avr8_dense_lower_load(
+    width: int,
+    sign: AvrDenseSign,
+    base_sram: int,
+    byte_off: int,
+    bit_off: int,
+) -> AvrDensePlan | AvrDenseErr = if width < AVR_D[#minW] || width > AVR_D[#maxW] {
+    #invalidWidth
+} else if bit_off < 0 || bit_off > AVR_D[#byteMask] { #invalidBitOff } else if base_sram < 0 || byte_off < 0 {
+    #sramOutOfRange
+} else {
+    is_pow2 = avr8_dense_divides_8(width);
+    path = if is_pow2 { #pow2SingleByte } else if width <= AVR_D[#wordBits] { #nonPow2TwoByte } else {
+        #multiByteOver8
+    };
+    span = if path == #pow2SingleByte { 1 } else if path == #nonPow2TwoByte { 2 } else {
+        shr(bit_off + width + AVR_D[#byteMask], AVR_D[#byteShift])
+    };
+    addr0 = base_sram + byte_off;
+    if addr0 + span - 1 > AVR_D[#sramMax] { #sramOutOfRange } else {
+        insts = if path == #pow2SingleByte {
+            seed0: [AvrInst] = [#mem32(#lds, AVR_D[#r16], addr0)];
+            b0 = avr8_append_lsr(seed0, AVR_D[#r16], bit_off);
+            if width < AVR_D[#wordBits] {
+                if sign == #signed { avr8_append_sext8(b0, AVR_D[#r16], width) } else {
+                    b0.push(#imm(#andi, AVR_D[#r16], avr8_mask8(width)))
+                }
+            } else { b0 }
+        } else if path == #nonPow2TwoByte {
+            seed1: [AvrInst] = [#mem32(#lds, AVR_D[#r16], addr0), #mem32(#lds, AVR_D[#r17], addr0 + 1)];
+            b0 = avr8_append_lsr(seed1, AVR_D[#r16], bit_off);
+            b1 = if bit_off > 0 {
+                avr8_append_lsl(b0, AVR_D[#r17], AVR_D[#wordBits] - bit_off).push(
+                    #rr(#or, AVR_D[#r16], AVR_D[#r17]),
+                )
+            } else { b0 };
+            if sign == #signed { avr8_append_sext8(b1, AVR_D[#r16], width) } else {
+                b1.push(#imm(#andi, AVR_D[#r16], avr8_mask8(width)))
+            }
+        } else {
+            b0 = loop k {
+                initial .acc: [AvrInst] = [];
+                while k < span;
+                dst_reg = AVR_D[#r16] + bitAnd(k, 7);
+                acc*.push(#mem32(#lds, dst_reg, addr0 + k));
+            }.acc;
+            if bit_off > 0 { avr8_append_lsr(b0, AVR_D[#r16], bit_off) } else { b0 }
+        };
+        AvrDensePlan(width:, is_store: false, sign:, path:, base_sram:, insts:)
+    }
+};
+
+/// Lowers an AVR8 native 8-bit `@dense` store at `(base_sram + byte_off, bit_off)`. Emits `sts` ONLY for
+/// bytes spanned by `[bit_off, bit_off + width)` — never writing any guard byte.
+avr8_dense_lower_store(width: int, base_sram: int, byte_off: int, bit_off: int) -> AvrDensePlan
+    | AvrDenseErr = if width < AVR_D[#minW] || width > AVR_D[#maxW] { #invalidWidth } else if bit_off < 0
+    || bit_off > AVR_D[#byteMask] { #invalidBitOff } else if base_sram < 0 || byte_off < 0 {
+    #sramOutOfRange
+} else {
+    is_pow2 = avr8_dense_divides_8(width);
+    path = if is_pow2 { #pow2SingleByte } else if width <= AVR_D[#wordBits] { #nonPow2TwoByte } else {
+        #multiByteOver8
+    };
+    touched = shr(bit_off + width + AVR_D[#byteMask], AVR_D[#byteShift]);
+    addr0 = base_sram + byte_off;
+    if addr0 + touched - 1 > AVR_D[#sramMax] { #sramOutOfRange } else {
+        insts = loop {
+            initial .acc: [AvrInst] = [];
+            initial .rem = width;
+            initial .cur_off = bit_off;
+            initial .k = 0;
+            while rem > 0;
+            avail = AVR_D[#wordBits] - cur_off;
+            take = if rem < avail { rem } else { avail };
+            clear_m = AVR_D[#u8Mask] - bitAnd(shl(avr8_mask8(take), cur_off), AVR_D[#u8Mask]);
+            acc*.push(#mem32(#lds, AVR_D[#r18], addr0 + k));
+            acc*.push(#imm(#andi, AVR_D[#r18], clear_m));
+            acc*.push(#rr(#or, AVR_D[#r18], AVR_D[#r20]));
+            acc*.push(#mem32(#sts, AVR_D[#r18], addr0 + k));
+            rem' = rem - take;
+            cur_off' = 0;
+            k' = k + 1;
+        }.acc;
+        AvrDensePlan(width:, is_store: true, sign: #unsigned, path:, base_sram:, insts:)
+    }
+};
+
+/// Verifies and encodes [plan] through `encode_avr_program`, returning encoded 16-bit AVR words.
+avr8_dense_verify_plan(plan: AvrDensePlan) -> [int] | AvrDenseErr = match encode_avr_program(plan.insts) {
+    (e is AvrEncErr) -> #encodeFailed,
+    ws -> ws,
+};
+
+/// Safe 8-bit byte read from [bs] at [i], returning `0` if out of bounds.
+local avr8_safe_byte(bs: [int], i: int) -> int = if i >= 0 && i < bs.len {
+    bitAnd(bs[i] else #outOfBounds -> 0, AVR_D[#u8Mask])
+} else { 0 };
+
+/// Safe 8-bit byte write into [bs] at [i], masking to `0..=255`.
+local avr8_safe_set_byte(bs: [int], i: int, v: int) -> [int] = if i >= 0 && i < bs.len {
+    bs.set(i, bitAnd(v, AVR_D[#u8Mask])) else #outOfBounds -> bs
+} else { bs };
+
+/// Allocates a zero-initialized native 8-bit AVR8 `@dense` buffer with guard bytes.
+avr8_dense_buf_new(width: int, len: int) -> AvrDenseBuf | AvrDenseErr = match avr8_dense_layout(len, width) {
+    (e is AvrDenseErr) -> e,
+    lay -> {
+        bs = loop i {
+            initial .out: [int] = [];
+            while i < lay.alloc_bytes;
+            out*.push(0);
+        }.out;
+        AvrDenseBuf(width:, len:, data_bytes: lay.data_bytes, guard_bytes: lay.guard_bytes, bytes: bs)
+    },
+};
+
+/// Reads element [idx] using native 8-bit AVR8 lowering (1 byte pow2, 2 bytes non-pow2 `<= 8`, loop `> 8`).
+avr8_dense_buf_get(buf: AvrDenseBuf, idx: int, sign: AvrDenseSign) -> int | AvrDenseErr = if idx < 0
+    || idx >= buf.len { #outOfBounds } else {
+    w = buf.width;
+    bit_pos = idx * w;
+    b_idx = shr(bit_pos, AVR_D[#byteShift]);
+    sh = bitAnd(bit_pos, AVR_D[#byteMask]);
+    raw = if avr8_dense_divides_8(w) {
+        bitAnd(shr(avr8_safe_byte(buf.bytes, b_idx), sh), avr8_mask8(w))
+    } else if w <= AVR_D[#wordBits] {
+        lo = avr8_safe_byte(buf.bytes, b_idx);
+        hi = avr8_safe_byte(buf.bytes, b_idx + 1);
+        hi_part = if sh == 0 { 0 } else { bitAnd(shl(hi, AVR_D[#wordBits] - sh), AVR_D[#u8Mask]) };
+        bitAnd(bitOr(shr(lo, sh), hi_part), avr8_mask8(w))
+    } else {
+        loop {
+            initial .acc = 0;
+            initial .dst_sh = 0;
+            initial .rem = w;
+            initial .cur_b = b_idx;
+            initial .cur_sh = sh;
+            while rem > 0;
+            avail = AVR_D[#wordBits] - cur_sh;
+            take = if rem < avail { rem } else { avail };
+            chunk = bitAnd(shr(avr8_safe_byte(buf.bytes, cur_b), cur_sh), avr8_mask8(take));
+            acc' = bitOr(acc, shl(chunk, dst_sh));
+            dst_sh' = dst_sh + take;
+            rem' = rem - take;
+            cur_b' = cur_b + 1;
+            cur_sh' = 0;
+        }.acc
+    };
+    if sign == #signed { avr8_dense_sign_extend(raw, w) } else { raw }
+};
+
+/// Writes element [idx] using native 8-bit byte RMW, never writing to any guard byte.
+avr8_dense_buf_set(buf: AvrDenseBuf, idx: int, val: int) -> AvrDenseBuf | AvrDenseErr = if idx < 0
+    || idx >= buf.len { #outOfBounds } else {
+    w = buf.width;
+    masked = bitAnd(val, avr8_mask64(w));
+    bit_pos = idx * w;
+    b_idx = shr(bit_pos, AVR_D[#byteShift]);
+    sh = bitAnd(bit_pos, AVR_D[#byteMask]);
+    bs = loop {
+        initial .out = buf.bytes;
+        initial .rem = w;
+        initial .src_sh = 0;
+        initial .cur_b = b_idx;
+        initial .cur_sh = sh;
+        while rem > 0;
+        avail = AVR_D[#wordBits] - cur_sh;
+        take = if rem < avail { rem } else { avail };
+        chunk_mask = avr8_mask8(take);
+        chunk = bitAnd(shr(masked, src_sh), chunk_mask);
+        old_b = avr8_safe_byte(out, cur_b);
+        clear_m = AVR_D[#u8Mask] - bitAnd(shl(chunk_mask, cur_sh), AVR_D[#u8Mask]);
+        new_b = bitOr(bitAnd(old_b, clear_m), bitAnd(shl(chunk, cur_sh), AVR_D[#u8Mask]));
+        out' = avr8_safe_set_byte(out, cur_b, new_b);
+        src_sh' = src_sh + take;
+        rem' = rem - take;
+        cur_b' = cur_b + 1;
+        cur_sh' = 0;
+    }.out;
+    AvrDenseBuf(
+        width: buf.width,
+        len: buf.len,
+        data_bytes: buf.data_bytes,
+        guard_bytes: buf.guard_bytes,
+        bytes: bs,
+    )
+};
+
+/// Verifies canonical tail-zero and zero guard-byte invariants on [buf].
+avr8_dense_buf_verify_invariants(buf: AvrDenseBuf) -> bool | AvrDenseErr = match avr8_dense_layout(
+    buf.len,
+    buf.width,
+) {
+    (e is AvrDenseErr) -> e,
+    lay -> if buf.bytes.len != lay.alloc_bytes { #invalidLen } else {
+        guard_dirty = loop {
+            initial .i = lay.data_bytes;
+            initial .dirty = false;
+            while i < lay.alloc_bytes && !dirty;
+            if avr8_safe_byte(buf.bytes, i) != 0 {
+                dirty' = true;
+            };
+            i' = i + 1;
+        }.dirty;
+        if guard_dirty { #guardByteDirty } else if lay.data_bytes == 0 { true } else {
+            rem_bits = bitAnd(buf.len * buf.width, AVR_D[#byteMask]);
+            if rem_bits == 0 { true } else {
+                last_b = avr8_safe_byte(buf.bytes, lay.data_bytes - 1);
+                if shr(last_b, rem_bits) != 0 { #tailBitsDirty } else { true }
+            }
+        }
+    },
+};
+
+/// Exports the first `logical_bytes` of [buf] in canonical little-endian byte order.
+avr8_dense_buf_to_le_bytes(buf: AvrDenseBuf) -> [int] = match avr8_dense_layout(buf.len, buf.width) {
+    (e is AvrDenseErr) -> [],
+    lay -> loop i {
+        initial .out: [int] = [];
+        while i < lay.logical_bytes;
+        out*.push(avr8_safe_byte(buf.bytes, i));
+    }.out,
+};

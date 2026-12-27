@@ -1,0 +1,393 @@
+//! Pure-Zed (`PortCaps = []`) 32-bit word-granularity `@dense` lowering for RISC-V Embedded (`RV32IMAC`,
+//! `RV32E`, `RV32IMAC+Zba+Zbb`, `RV32E+Zba+Zbb`).
+//!
+//! Enforces strictly 4-byte aligned `lw`/`sw` accesses (zero `lb`/`lbu`/`lh`/`lhu`/`sb`/`sh` and zero
+//! unaligned word accesses), 4-byte multiple backing storage, `+1` zero 32-bit guard word for non-pow2
+//! `W <= 32` (`+ceil((W-1)/32)` for `33 <= W <= 64`), RV32E-compatible register allocation (`x0..x15`),
+//! canonical tail-zero invariants, and strict guard-word write isolation.
+
+PortCaps = [];
+
+import encode.{encode_program};
+import isa.{RvEncErr, RvInst, RvProfile, mk_rv, rv_has_bitmanip};
+
+/// Element signedness for bitfield extraction.
+type Rv32DenseSign = #unsigned | #signed;
+
+/// Selected 32-bit word-granularity lowering path.
+type Rv32DensePath = #pow2SingleWord | #nonPow2TwoWord | #multiWord33To64;
+
+/// Fail-closed errors for RV32 `@dense` lowering and verification.
+type Rv32DenseErr = #invalidWidth
+    | #invalidLen
+    | #outOfBounds
+    | #misalignedBase
+    | #misalignedAccess
+    | #byteOrHalfwordAccess
+    | #encodeFailed
+    | #guardWordDirty
+    | #tailBitsDirty;
+
+/// Normative 32-bit backing allocation geometry for `@dense [T]`.
+struct Rv32DenseLayout {
+    width: int,
+    len: int,
+    word_bits: int,
+    word_bytes: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    path: Rv32DensePath,
+}
+
+/// Lowered RV32 `@dense` instruction plan.
+struct Rv32DensePlan {
+    profile: RvProfile,
+    width: int,
+    is_store: bool,
+    sign: Rv32DenseSign,
+    path: Rv32DensePath,
+    insts: [RvInst],
+}
+
+/// Executable 32-bit word-backed `@dense` buffer modeling strictly aligned RV32 memory.
+struct Rv32DenseBuf { width: int, len: int, data_words: int, guard_words: int, words: [int] }
+
+/// Architectural constants and RV32E-safe register assignments (`x0..x15`) for `@dense` lowering.
+local RV32_K = {
+    #minW -> 1,
+    #maxW -> 64,
+    #wordBits -> 32,
+    #wordBytes -> 4,
+    #wordShift -> 5,
+    #wordMask -> 31,
+    #byteShift -> 3,
+    #byteMask -> 7,
+    #u8Mask -> 255,
+    #u32Mask -> 4294967295,
+    #u63Mask -> 9223372036854775807,
+    #maxAndiW -> 11,
+    #x0 -> 0,
+    #t0 -> 5,
+    #t1 -> 6,
+    #t2 -> 7,
+    #a0 -> 10,
+    #a1 -> 11,
+    #a2 -> 12,
+    #a3 -> 13,
+    #a4 -> 14,
+    #a5 -> 15,
+};
+
+/// Returns `true` iff [w] divides `32` (zero cross-word straddling on RV32).
+rv32_dense_divides_32(w: int) -> bool = w == 1 || w == 2 || w == 4 || w == 8 || w == 16 || w == 32;
+
+/// Returns the low-bit mask for [w] (`1..=32`) as an unsigned 32-bit value.
+local rv32_mask32(w: int) -> int = if w <= 0 { 0 } else if w >= RV32_K[#wordBits] { RV32_K[#u32Mask] } else {
+    shl(1, w) - 1
+};
+
+/// Returns the low-bit mask for [w] (`1..=64`).
+local rv32_mask64(w: int) -> int = if w <= 0 { 0 } else if w >= RV32_K[#maxW] { -1 } else if w == 63 {
+    RV32_K[#u63Mask]
+} else { shl(1, w) - 1 };
+
+/// Sign-extends an unsigned [w]-bit value (`1..=64`) to signed 64-bit `int`.
+rv32_dense_sign_extend(raw: int, w: int) -> int = if w < RV32_K[#minW] || w > RV32_K[#maxW] { 0 } else if w
+    == RV32_K[#maxW] { raw } else {
+    v = bitAnd(raw, rv32_mask64(w));
+    sign_bit = shl(1, w - 1);
+    if bitAnd(v, sign_bit) == 0 { v } else { v - sign_bit - sign_bit }
+};
+
+/// Computes the normative 32-bit RV32 allocation geometry for `@dense [T]` (`W in 1..=64`).
+rv32_dense_layout(len: int, width: int) -> Rv32DenseLayout | Rv32DenseErr = if width < RV32_K[#minW]
+    || width > RV32_K[#maxW] { #invalidWidth } else if len < 0 { #invalidLen } else {
+    total_bits = len * width;
+    logical_bytes = if len == 0 { 0 } else { shr(total_bits + RV32_K[#byteMask], RV32_K[#byteShift]) };
+    data_words = if len == 0 { 0 } else { shr(total_bits + RV32_K[#wordMask], RV32_K[#wordShift]) };
+    is_pow2 = rv32_dense_divides_32(width);
+    guard_words = if len == 0 || is_pow2 { 0 } else if width <= RV32_K[#wordBits] { 1 } else {
+        shr(width - 1 + RV32_K[#wordMask], RV32_K[#wordShift])
+    };
+    alloc_words = data_words + guard_words;
+    alloc_bytes = alloc_words * RV32_K[#wordBytes];
+    path = if is_pow2 { #pow2SingleWord } else if width <= RV32_K[#wordBits] { #nonPow2TwoWord } else {
+        #multiWord33To64
+    };
+    Rv32DenseLayout(
+        width:,
+        len:,
+        word_bits: RV32_K[#wordBits],
+        word_bytes: RV32_K[#wordBytes],
+        logical_bytes:,
+        data_words:,
+        guard_words:,
+        alloc_words:,
+        alloc_bytes:,
+        path:,
+    )
+};
+
+/// Appends 4-byte aligned word address computation `t0 = a0 + (a1 << 2)`.
+local rv32_append_word_addr(insts: [RvInst], profile: RvProfile) -> [RvInst] = if rv_has_bitmanip(profile) {
+    insts.push(mk_rv(#sh2add, RV32_K[#t0], RV32_K[#a1], RV32_K[#a0], 0))
+} else {
+    insts
+        ++ [
+            mk_rv(#slli, RV32_K[#t0], RV32_K[#a1], 0, 2),
+            mk_rv(#add, RV32_K[#t0], RV32_K[#a0], RV32_K[#t0], 0),
+        ]
+};
+
+/// Appends unsigned masking or signed sign-extension of `a0` for `1 <= width <= 32`.
+local rv32_append_extract32(insts: [RvInst], width: int, sign: Rv32DenseSign) -> [RvInst] = if width
+    >= RV32_K[#wordBits] { insts } else if sign == #unsigned && width <= RV32_K[#maxAndiW] {
+    insts.push(mk_rv(#andi, RV32_K[#a0], RV32_K[#a0], 0, rv32_mask32(width)))
+} else {
+    sh_left = RV32_K[#wordBits] - width;
+    insts
+        ++ [
+            mk_rv(#slli, RV32_K[#a0], RV32_K[#a0], 0, sh_left),
+            mk_rv(if sign == #signed { #srai } else { #srli }, RV32_K[#a0], RV32_K[#a0], 0, sh_left),
+        ]
+};
+
+/// Lowers an RV32 `@dense` load (`a0 = base`, `a1 = word_idx`, `a2 = bit_sh`, result in `a0` / `a0:a1`).
+rv32_dense_lower_load(profile: RvProfile, width: int, sign: Rv32DenseSign) -> Rv32DensePlan
+    | Rv32DenseErr = if width < RV32_K[#minW] || width > RV32_K[#maxW] { #invalidWidth } else {
+    is_pow2 = rv32_dense_divides_32(width);
+    path = if is_pow2 { #pow2SingleWord } else if width <= RV32_K[#wordBits] { #nonPow2TwoWord } else {
+        #multiWord33To64
+    };
+    base = rv32_append_word_addr([], profile);
+    insts = if path == #pow2SingleWord {
+        b0 = base
+            ++ [
+                mk_rv(#lw, RV32_K[#a0], RV32_K[#t0], 0, 0),
+                mk_rv(#srl, RV32_K[#a0], RV32_K[#a0], RV32_K[#a2], 0),
+            ];
+        rv32_append_extract32(b0, width, sign)
+    } else if path == #nonPow2TwoWord {
+        b0 = base
+            ++ [
+                mk_rv(#lw, RV32_K[#a0], RV32_K[#t0], 0, 0),
+                mk_rv(#lw, RV32_K[#t1], RV32_K[#t0], 0, 4),
+                mk_rv(#srl, RV32_K[#a0], RV32_K[#a0], RV32_K[#a2], 0),
+                mk_rv(#sub, RV32_K[#t2], RV32_K[#x0], RV32_K[#a2], 0),
+                mk_rv(#sll, RV32_K[#t1], RV32_K[#t1], RV32_K[#t2], 0),
+                mk_rv(#sltu, RV32_K[#a3], RV32_K[#x0], RV32_K[#a2], 0),
+                mk_rv(#sub, RV32_K[#a3], RV32_K[#x0], RV32_K[#a3], 0),
+                mk_rv(#and, RV32_K[#t1], RV32_K[#t1], RV32_K[#a3], 0),
+                mk_rv(#or, RV32_K[#a0], RV32_K[#a0], RV32_K[#t1], 0),
+            ];
+        rv32_append_extract32(b0, width, sign)
+    } else {
+        base
+            ++ [
+                mk_rv(#lw, RV32_K[#a0], RV32_K[#t0], 0, 0),
+                mk_rv(#lw, RV32_K[#a1], RV32_K[#t0], 0, 4),
+                mk_rv(#lw, RV32_K[#t1], RV32_K[#t0], 0, 8),
+                mk_rv(#srl, RV32_K[#a0], RV32_K[#a0], RV32_K[#a2], 0),
+                mk_rv(#sub, RV32_K[#t2], RV32_K[#x0], RV32_K[#a2], 0),
+                mk_rv(#sll, RV32_K[#a3], RV32_K[#a1], RV32_K[#t2], 0),
+                mk_rv(#or, RV32_K[#a0], RV32_K[#a0], RV32_K[#a3], 0),
+                mk_rv(#srl, RV32_K[#a1], RV32_K[#a1], RV32_K[#a2], 0),
+                mk_rv(#sll, RV32_K[#t1], RV32_K[#t1], RV32_K[#t2], 0),
+                mk_rv(#or, RV32_K[#a1], RV32_K[#a1], RV32_K[#t1], 0),
+            ]
+    };
+    Rv32DensePlan(profile:, width:, is_store: false, sign:, path:, insts:)
+};
+
+/// Lowers an RV32 `@dense` store (`a0 = base`, `a1 = word_idx`, `a2 = bit_sh`, `a3 = val`,
+/// `a4 = lo_clear_mask`, `a5 = hi_clear_mask`). High-word store at `4(t0)` is strictly guarded on
+/// `hi_clear_mask != 0` so the guard word is never written.
+rv32_dense_lower_store(profile: RvProfile, width: int) -> Rv32DensePlan | Rv32DenseErr = if width
+    < RV32_K[#minW]
+    || width > RV32_K[#maxW] { #invalidWidth } else {
+    is_pow2 = rv32_dense_divides_32(width);
+    path = if is_pow2 { #pow2SingleWord } else if width <= RV32_K[#wordBits] { #nonPow2TwoWord } else {
+        #multiWord33To64
+    };
+    lo_insts = rv32_append_word_addr([], profile)
+        ++ [
+            mk_rv(#lw, RV32_K[#t1], RV32_K[#t0], 0, 0),
+            mk_rv(#and, RV32_K[#t1], RV32_K[#t1], RV32_K[#a4], 0),
+            mk_rv(#sll, RV32_K[#t2], RV32_K[#a3], RV32_K[#a2], 0),
+            mk_rv(#or, RV32_K[#t1], RV32_K[#t1], RV32_K[#t2], 0),
+            mk_rv(#sw, 0, RV32_K[#t0], RV32_K[#t1], 0),
+        ];
+    insts = if is_pow2 { lo_insts } else {
+        lo_insts
+            ++ [
+                mk_rv(#beq, 0, RV32_K[#a5], RV32_K[#x0], 24),
+                mk_rv(#lw, RV32_K[#t1], RV32_K[#t0], 0, 4),
+                mk_rv(#and, RV32_K[#t1], RV32_K[#t1], RV32_K[#a5], 0),
+                mk_rv(#sub, RV32_K[#t2], RV32_K[#x0], RV32_K[#a2], 0),
+                mk_rv(#srl, RV32_K[#t2], RV32_K[#a3], RV32_K[#t2], 0),
+                mk_rv(#or, RV32_K[#t1], RV32_K[#t1], RV32_K[#t2], 0),
+                mk_rv(#sw, 0, RV32_K[#t0], RV32_K[#t1], 4),
+            ]
+    };
+    Rv32DensePlan(profile:, width:, is_store: true, sign: #unsigned, path:, insts:)
+};
+
+/// Checks strict 4-byte alignment, zero byte/halfword memory ops, and full RV32 binary encoding.
+rv32_dense_verify_plan(plan: Rv32DensePlan, base_addr: int) -> [int] | Rv32DenseErr = if base_addr < 0
+    || bitAnd(base_addr, 3) != 0 { #misalignedBase } else {
+    check_err = loop i {
+        initial .err = 0;
+        while i < plan.insts.len && err == 0;
+        ins = plan.insts[i] else #outOfBounds -> mk_rv(#add, 0, 0, 0, 0);
+        is_subword = ins.op == #lb
+            || ins.op == #lbu
+            || ins.op == #lh
+            || ins.op == #lhu
+            || ins.op == #sb
+            || ins.op == #sh;
+        if is_subword {
+            err' = 1;
+        } else if (ins.op == #lw || ins.op == #sw) && bitAnd(ins.imm, 3) != 0 {
+            err' = 2;
+        };
+    }.err;
+    if check_err == 1 { #byteOrHalfwordAccess } else if check_err == 2 { #misalignedAccess } else {
+        match encode_program(plan.insts, plan.profile) { #encErr(_) -> #encodeFailed, bs -> bs }
+    }
+};
+
+/// Safe 32-bit word read from [ws] at [i], returning `0` if out of bounds.
+local rv32_safe_word(ws: [int], i: int) -> int = if i >= 0 && i < ws.len {
+    bitAnd(ws[i] else #outOfBounds -> 0, RV32_K[#u32Mask])
+} else { 0 };
+
+/// Safe 32-bit word write into [ws] at [i], masking to 32 bits.
+local rv32_safe_set_word(ws: [int], i: int, v: int) -> [int] = if i >= 0 && i < ws.len {
+    ws.set(i, bitAnd(v, RV32_K[#u32Mask])) else #outOfBounds -> ws
+} else { ws };
+
+/// Allocates a zero-initialized 32-bit word-backed RV32 `@dense` buffer with guard words.
+rv32_dense_buf_new(width: int, len: int) -> Rv32DenseBuf | Rv32DenseErr = match rv32_dense_layout(
+    len,
+    width,
+) {
+    (e is Rv32DenseErr) -> e,
+    lay -> {
+        ws = loop i {
+            initial .out: [int] = [];
+            while i < lay.alloc_words;
+            out*.push(0);
+        }.out;
+        Rv32DenseBuf(width:, len:, data_words: lay.data_words, guard_words: lay.guard_words, words: ws)
+    },
+};
+
+/// Reads element [idx] using the exact 32-bit aligned RV32 word-granularity lowering.
+rv32_dense_buf_get(buf: Rv32DenseBuf, idx: int, sign: Rv32DenseSign) -> int | Rv32DenseErr = if idx < 0
+    || idx >= buf.len { #outOfBounds } else {
+    w = buf.width;
+    bit_pos = idx * w;
+    w_idx = shr(bit_pos, RV32_K[#wordShift]);
+    sh = bitAnd(bit_pos, RV32_K[#wordMask]);
+    raw = if rv32_dense_divides_32(w) {
+        bitAnd(shr(rv32_safe_word(buf.words, w_idx), sh), rv32_mask32(w))
+    } else if w <= RV32_K[#wordBits] {
+        lo = rv32_safe_word(buf.words, w_idx);
+        hi = rv32_safe_word(buf.words, w_idx + 1);
+        hi_mask = if sh == 0 { 0 } else { RV32_K[#u32Mask] };
+        hi_part = bitAnd(bitAnd(shl(hi, RV32_K[#wordBits] - sh), RV32_K[#u32Mask]), hi_mask);
+        bitAnd(bitOr(shr(lo, sh), hi_part), rv32_mask32(w))
+    } else {
+        w0 = rv32_safe_word(buf.words, w_idx);
+        w1 = rv32_safe_word(buf.words, w_idx + 1);
+        w2 = rv32_safe_word(buf.words, w_idx + 2);
+        lo32 = bitOr(
+            shr(w0, sh),
+            if sh == 0 { 0 } else { bitAnd(shl(w1, RV32_K[#wordBits] - sh), RV32_K[#u32Mask]) },
+        );
+        hi32 = bitOr(
+            shr(w1, sh),
+            if sh == 0 { 0 } else { bitAnd(shl(w2, RV32_K[#wordBits] - sh), RV32_K[#u32Mask]) },
+        );
+        bitAnd(bitOr(lo32, shl(hi32, RV32_K[#wordBits])), rv32_mask64(w))
+    };
+    if sign == #signed { rv32_dense_sign_extend(raw, w) } else { raw }
+};
+
+/// Writes element [idx] using strictly aligned 32-bit RMW, never writing to any guard word.
+rv32_dense_buf_set(buf: Rv32DenseBuf, idx: int, val: int) -> Rv32DenseBuf | Rv32DenseErr = if idx < 0
+    || idx >= buf.len { #outOfBounds } else {
+    w = buf.width;
+    masked = bitAnd(val, rv32_mask64(w));
+    bit_pos = idx * w;
+    w_idx = shr(bit_pos, RV32_K[#wordShift]);
+    sh = bitAnd(bit_pos, RV32_K[#wordMask]);
+    ws = loop {
+        initial .out = buf.words;
+        initial .rem = w;
+        initial .src_sh = 0;
+        initial .cur_w = w_idx;
+        initial .cur_sh = sh;
+        while rem > 0;
+        avail = RV32_K[#wordBits] - cur_sh;
+        take = if rem < avail { rem } else { avail };
+        chunk_mask = rv32_mask32(take);
+        chunk = bitAnd(shr(masked, src_sh), chunk_mask);
+        old_w = rv32_safe_word(out, cur_w);
+        clear_m = RV32_K[#u32Mask] - bitAnd(shl(chunk_mask, cur_sh), RV32_K[#u32Mask]);
+        new_w = bitOr(bitAnd(old_w, clear_m), bitAnd(shl(chunk, cur_sh), RV32_K[#u32Mask]));
+        out' = rv32_safe_set_word(out, cur_w, new_w);
+        src_sh' = src_sh + take;
+        rem' = rem - take;
+        cur_w' = cur_w + 1;
+        cur_sh' = 0;
+    }.out;
+    Rv32DenseBuf(
+        width: buf.width,
+        len: buf.len,
+        data_words: buf.data_words,
+        guard_words: buf.guard_words,
+        words: ws,
+    )
+};
+
+/// Verifies canonical tail-zero and zero guard-word invariants on [buf].
+rv32_dense_buf_verify_invariants(buf: Rv32DenseBuf) -> bool | Rv32DenseErr = match rv32_dense_layout(
+    buf.len,
+    buf.width,
+) {
+    (e is Rv32DenseErr) -> e,
+    lay -> if buf.words.len != lay.alloc_words { #invalidLen } else {
+        guard_dirty = loop {
+            initial .i = lay.data_words;
+            initial .dirty = false;
+            while i < lay.alloc_words && !dirty;
+            if rv32_safe_word(buf.words, i) != 0 {
+                dirty' = true;
+            };
+            i' = i + 1;
+        }.dirty;
+        if guard_dirty { #guardWordDirty } else if lay.data_words == 0 { true } else {
+            rem_bits = bitAnd(buf.len * buf.width, RV32_K[#wordMask]);
+            if rem_bits == 0 { true } else {
+                last_w = rv32_safe_word(buf.words, lay.data_words - 1);
+                if shr(last_w, rem_bits) != 0 { #tailBitsDirty } else { true }
+            }
+        }
+    },
+};
+
+/// Exports the first `logical_bytes` of [buf] in canonical little-endian byte order.
+rv32_dense_buf_to_le_bytes(buf: Rv32DenseBuf) -> [int] = match rv32_dense_layout(buf.len, buf.width) {
+    (e is Rv32DenseErr) -> [],
+    lay -> loop i {
+        initial .out: [int] = [];
+        while i < lay.logical_bytes;
+        w = rv32_safe_word(buf.words, shr(i, 2));
+        byte_sh = shl(bitAnd(i, 3), 3);
+        out*.push(bitAnd(shr(w, byte_sh), RV32_K[#u8Mask]));
+    }.out,
+};

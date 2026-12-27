@@ -1,0 +1,487 @@
+//! Pure-Zed (`PortCaps = []`) 32-bit word-granularity `@dense` lowering for ARM Cortex-M (`Cortex-M0`,
+//! `Cortex-M0+`, `Cortex-M3`, `Cortex-M4`, `Cortex-M7`).
+//!
+//! Enforces strictly 4-byte aligned `ldr`/`str` accesses (`word_bits = 32`, `word_bytes = 4`), 4-byte
+//! multiple backing storage, `+1` zero 32-bit guard word for non-pow2 `W <= 32` (`+ceil((W-1)/32)` for
+//! `33 <= W <= 64`), Thumb-2 `ubfx`/`sbfx` only on `Cortex-M3+` (with Thumb-16 `lsrs`/`lsls`/`asrs`/`ands`
+//! fallback on `Cortex-M0`/`M0+`), canonical tail-zero invariants, and strict guard-word write isolation.
+
+PortCaps = [];
+
+/// Supported ARM Cortex-M profiles for `@dense` lowering.
+type CmDenseProfile = #cortexM0 | #cortexM0Plus | #cortexM3 | #cortexM4 | #cortexM7;
+
+/// Element signedness for bitfield extraction.
+type CmDenseSign = #unsigned | #signed;
+
+/// Selected 32-bit word-granularity lowering path.
+type CmDensePath = #pow2SingleWord | #nonPow2TwoWord | #multiWord33To64;
+
+/// Fail-closed errors for Cortex-M `@dense` lowering and verification.
+type CmDenseErr = #invalidWidth
+    | #invalidLen
+    | #outOfBounds
+    | #misalignedBase
+    | #misalignedOffset
+    | #thumb2OnM0
+    | #guardWordDirty
+    | #tailBitsDirty;
+
+/// Normative 32-bit backing allocation geometry for `@dense [T]`.
+struct CmDenseLayout {
+    width: int,
+    len: int,
+    word_bits: int,
+    word_bytes: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    path: CmDensePath,
+}
+
+/// Encoded ARM Thumb-16 (`is_thumb2 = false`) or Thumb-2 (`is_thumb2 = true`) instruction.
+struct CmDenseInst { is_thumb2: bool, hw1: int, hw2: int, is_mem: bool, is_store: bool, aligned_off: int }
+
+/// Lowered Cortex-M `@dense` access plan.
+struct CmDensePlan {
+    profile: CmDenseProfile,
+    width: int,
+    is_store: bool,
+    sign: CmDenseSign,
+    path: CmDensePath,
+    uses_ubfx: bool,
+    insts: [CmDenseInst],
+}
+
+/// Executable 32-bit word-backed `@dense` buffer modeling Cortex-M aligned memory.
+struct CmDenseBuf { width: int, len: int, data_words: int, guard_words: int, words: [int] }
+
+/// Architectural constants for Cortex-M 32-bit `@dense` lowering and Thumb encoding.
+local CM_K = {
+    #minW -> 1,
+    #maxW -> 64,
+    #wordBits -> 32,
+    #wordBytes -> 4,
+    #wordShift -> 5,
+    #wordMask -> 31,
+    #byteShift -> 3,
+    #byteMask -> 7,
+    #u8Mask -> 255,
+    #u32Mask -> 4294967295,
+    #u63Mask -> 9223372036854775807,
+    #r0 -> 0,
+    #r1 -> 1,
+    #r2 -> 2,
+    #r3 -> 3,
+    #r4 -> 4,
+    #r5 -> 5,
+    #t16LdrImm -> 26624,
+    #t16StrImm -> 24576,
+    #t16LslsImm -> 0,
+    #t16LsrsImm -> 2048,
+    #t16AsrsImm -> 4096,
+    #t16SubsReg -> 6656,
+    #t16MovsImm -> 8192,
+    #t16CmpImm -> 10240,
+    #t16AndsReg -> 16384,
+    #t16LslsReg -> 16512,
+    #t16LsrsReg -> 16576,
+    #t16OrrsReg -> 17152,
+    #t16BicsReg -> 17280,
+    #t16BeqSkip1 -> 53249,
+    #t16BeqSkip4 -> 53252,
+    #t2UbfxHw1 -> 62400,
+    #t2SbfxHw1 -> 62272,
+    #t16ShiftImm -> 6,
+    #t16ShiftRn -> 3,
+    #t16ShiftRd -> 8,
+    #t2ShiftImm3 -> 12,
+    #t2ShiftRd -> 8,
+    #t2ShiftImm2 -> 6,
+};
+
+/// Returns `true` iff [w] divides `32` (zero cross-word straddling on 32-bit MCUs).
+cm_dense_divides_32(w: int) -> bool = w == 1 || w == 2 || w == 4 || w == 8 || w == 16 || w == 32;
+
+/// Returns `true` iff [profile] supports Thumb-2 `ubfx`/`sbfx` bitfield extraction.
+cm_dense_has_ubfx(profile: CmDenseProfile) -> bool = match profile {
+    #cortexM0 -> false,
+    #cortexM0Plus -> false,
+    #cortexM3 -> true,
+    #cortexM4 -> true,
+    #cortexM7 -> true,
+};
+
+/// Returns the low-bit mask for [w] (`1..=32`) as an unsigned 32-bit value.
+local cm_mask32(w: int) -> int = if w <= 0 { 0 } else if w >= CM_K[#wordBits] { CM_K[#u32Mask] } else {
+    shl(1, w) - 1
+};
+
+/// Returns the low-bit mask for [w] (`1..=64`).
+local cm_mask64(w: int) -> int = if w <= 0 { 0 } else if w >= CM_K[#maxW] { -1 } else if w == 63 {
+    CM_K[#u63Mask]
+} else { shl(1, w) - 1 };
+
+/// Sign-extends an unsigned [w]-bit value (`1..=64`) to signed 64-bit `int`.
+cm_dense_sign_extend(raw: int, w: int) -> int = if w < CM_K[#minW] || w > CM_K[#maxW] { 0 } else if w
+    == CM_K[#maxW] { raw } else {
+    v = bitAnd(raw, cm_mask64(w));
+    sign_bit = shl(1, w - 1);
+    if bitAnd(v, sign_bit) == 0 { v } else { v - sign_bit - sign_bit }
+};
+
+/// Computes the normative 32-bit MCU allocation geometry for `@dense [T]` (`W in 1..=64`).
+cm_dense_layout(len: int, width: int) -> CmDenseLayout | CmDenseErr = if width < CM_K[#minW]
+    || width > CM_K[#maxW] { #invalidWidth } else if len < 0 { #invalidLen } else {
+    total_bits = len * width;
+    logical_bytes = if len == 0 { 0 } else { shr(total_bits + CM_K[#byteMask], CM_K[#byteShift]) };
+    data_words = if len == 0 { 0 } else { shr(total_bits + CM_K[#wordMask], CM_K[#wordShift]) };
+    is_pow2 = cm_dense_divides_32(width);
+    guard_words = if len == 0 || is_pow2 { 0 } else if width <= CM_K[#wordBits] { 1 } else {
+        shr(width - 1 + CM_K[#wordMask], CM_K[#wordShift])
+    };
+    alloc_words = data_words + guard_words;
+    alloc_bytes = alloc_words * CM_K[#wordBytes];
+    path = if is_pow2 { #pow2SingleWord } else if width <= CM_K[#wordBits] { #nonPow2TwoWord } else {
+        #multiWord33To64
+    };
+    CmDenseLayout(
+        width:,
+        len:,
+        word_bits: CM_K[#wordBits],
+        word_bytes: CM_K[#wordBytes],
+        logical_bytes:,
+        data_words:,
+        guard_words:,
+        alloc_words:,
+        alloc_bytes:,
+        path:,
+    )
+};
+
+/// Encodes a Thumb-16 3-operand/immediate instruction.
+local cm_t16_imm5(base: int, imm5: int, rn: int, rt: int) -> CmDenseInst = CmDenseInst(
+    is_thumb2: false,
+    hw1: bitOr(
+        base,
+        bitOr(
+            shl(bitAnd(imm5, 31), CM_K[#t16ShiftImm]),
+            bitOr(shl(bitAnd(rn, 7), CM_K[#t16ShiftRn]), bitAnd(rt, 7)),
+        ),
+    ),
+    hw2: 0,
+    is_mem: false,
+    is_store: false,
+    aligned_off: 0,
+);
+
+/// Encodes a strictly 4-byte aligned Thumb-16 `ldr rt, [rn, #off]` or `str rt, [rn, #off]`.
+local cm_t16_mem32(is_store: bool, rt: int, rn: int, byte_off: int) -> CmDenseInst {
+    base = if is_store { CM_K[#t16StrImm] } else { CM_K[#t16LdrImm] };
+    imm5 = shr(byte_off, 2);
+    hw1 = bitOr(
+        base,
+        bitOr(
+            shl(bitAnd(imm5, 31), CM_K[#t16ShiftImm]),
+            bitOr(shl(bitAnd(rn, 7), CM_K[#t16ShiftRn]), bitAnd(rt, 7)),
+        ),
+    );
+    CmDenseInst(is_thumb2: false, hw1:, hw2: 0, is_mem: true, is_store:, aligned_off: byte_off)
+}
+
+/// Encodes a Thumb-16 2-register ALU instruction (`ands`, `orrs`, `bics`, `lsrs`, `lsls`).
+local cm_t16_alu2(base: int, rdn: int, rm: int) -> CmDenseInst = CmDenseInst(
+    is_thumb2: false,
+    hw1: bitOr(base, bitOr(shl(bitAnd(rm, 7), CM_K[#t16ShiftRn]), bitAnd(rdn, 7))),
+    hw2: 0,
+    is_mem: false,
+    is_store: false,
+    aligned_off: 0,
+);
+
+/// Encodes a Thumb-16 `movs rd, #imm8` or `cmp rd, #imm8` instruction.
+local cm_t16_imm8(base: int, rd: int, imm8: int) -> CmDenseInst = CmDenseInst(
+    is_thumb2: false,
+    hw1: bitOr(base, bitOr(shl(bitAnd(rd, 7), CM_K[#t16ShiftRd]), bitAnd(imm8, CM_K[#u8Mask]))),
+    hw2: 0,
+    is_mem: false,
+    is_store: false,
+    aligned_off: 0,
+);
+
+/// Encodes a Thumb-16 raw control-flow instruction.
+local cm_t16_raw(hw1: int) -> CmDenseInst = CmDenseInst(
+    is_thumb2: false,
+    hw1:,
+    hw2: 0,
+    is_mem: false,
+    is_store: false,
+    aligned_off: 0,
+);
+
+/// Encodes a Thumb-2 `ubfx rd, rn, #lsb, #width` or `sbfx rd, rn, #lsb, #width` (Cortex-M3+ only).
+local cm_t2_bfx(is_signed: bool, rd: int, rn: int, lsb: int, width: int) -> CmDenseInst {
+    base1 = if is_signed { CM_K[#t2SbfxHw1] } else { CM_K[#t2UbfxHw1] };
+    hw1 = bitOr(base1, bitAnd(rn, 15));
+    imm3 = bitAnd(shr(lsb, 2), 7);
+    imm2 = bitAnd(lsb, 3);
+    widthm1 = bitAnd(width - 1, 31);
+    hw2 = bitOr(
+        shl(imm3, CM_K[#t2ShiftImm3]),
+        bitOr(shl(bitAnd(rd, 15), CM_K[#t2ShiftRd]), bitOr(shl(imm2, CM_K[#t2ShiftImm2]), widthm1)),
+    );
+    CmDenseInst(is_thumb2: true, hw1:, hw2:, is_mem: false, is_store: false, aligned_off: 0)
+}
+
+/// Appends width-masking or sign-extension instructions for `1 <= width <= 32` in `r0`.
+local cm_append_extract32(
+    insts: [CmDenseInst],
+    use_bfx: bool,
+    width: int,
+    sign: CmDenseSign,
+    lsb: int,
+) -> [CmDenseInst] {
+    is_signed = sign == #signed;
+    if width >= CM_K[#wordBits] { insts } else if use_bfx {
+        insts.push(cm_t2_bfx(is_signed, CM_K[#r0], CM_K[#r0], lsb, width))
+    } else {
+        sh_left = CM_K[#wordBits] - width;
+        s0 = if lsb > 0 { insts.push(cm_t16_imm5(CM_K[#t16LsrsImm], lsb, CM_K[#r0], CM_K[#r0])) } else {
+            insts
+        };
+        s1 = s0.push(cm_t16_imm5(CM_K[#t16LslsImm], sh_left, CM_K[#r0], CM_K[#r0]));
+        s1.push(
+            cm_t16_imm5(
+                if is_signed { CM_K[#t16AsrsImm] } else { CM_K[#t16LsrsImm] },
+                sh_left,
+                CM_K[#r0],
+                CM_K[#r0],
+            ),
+        )
+    }
+}
+
+/// Lowers a Cortex-M `@dense` load (`r4 = &words[w]`, `r2 = bit_sh`, result in `r0` or `r0:r1`). Pass
+/// `static_sh in 0..=31` when the bit offset is statically known, or `-1` for dynamic shifts.
+cm_dense_lower_load(profile: CmDenseProfile, width: int, sign: CmDenseSign, static_sh: int) -> CmDensePlan
+    | CmDenseErr = if width < CM_K[#minW] || width > CM_K[#maxW] { #invalidWidth } else {
+    use_bfx = cm_dense_has_ubfx(profile) && width < CM_K[#wordBits];
+    is_pow2 = cm_dense_divides_32(width);
+    path = if is_pow2 { #pow2SingleWord } else if width <= CM_K[#wordBits] { #nonPow2TwoWord } else {
+        #multiWord33To64
+    };
+    insts = if path == #pow2SingleWord {
+        b0 = [cm_t16_mem32(false, CM_K[#r0], CM_K[#r4], 0)];
+        if static_sh >= 0 && static_sh + width <= CM_K[#wordBits] {
+            cm_append_extract32(b0, use_bfx, width, sign, static_sh)
+        } else {
+            cm_append_extract32(
+                b0.push(cm_t16_alu2(CM_K[#t16LsrsReg], CM_K[#r0], CM_K[#r2])),
+                use_bfx,
+                width,
+                sign,
+                0,
+            )
+        }
+    } else if path == #nonPow2TwoWord {
+        b0 = [
+            cm_t16_mem32(false, CM_K[#r0], CM_K[#r4], 0),
+            cm_t16_mem32(false, CM_K[#r1], CM_K[#r4], 4),
+            cm_t16_alu2(CM_K[#t16LsrsReg], CM_K[#r0], CM_K[#r2]),
+            cm_t16_imm8(CM_K[#t16MovsImm], CM_K[#r3], CM_K[#wordBits]),
+            cm_t16_imm5(CM_K[#t16SubsReg], CM_K[#r2], CM_K[#r3], CM_K[#r3]),
+            cm_t16_alu2(CM_K[#t16LslsReg], CM_K[#r1], CM_K[#r3]),
+            cm_t16_imm8(CM_K[#t16CmpImm], CM_K[#r2], 0),
+            cm_t16_raw(CM_K[#t16BeqSkip1]),
+            cm_t16_alu2(CM_K[#t16OrrsReg], CM_K[#r0], CM_K[#r1]),
+        ];
+        cm_append_extract32(b0, use_bfx, width, sign, 0)
+    } else {
+        [
+            cm_t16_mem32(false, CM_K[#r0], CM_K[#r4], 0),
+            cm_t16_mem32(false, CM_K[#r1], CM_K[#r4], 4),
+            cm_t16_mem32(false, CM_K[#r3], CM_K[#r4], 8),
+            cm_t16_alu2(CM_K[#t16LsrsReg], CM_K[#r0], CM_K[#r2]),
+            cm_t16_alu2(CM_K[#t16OrrsReg], CM_K[#r0], CM_K[#r1]),
+            cm_t16_alu2(CM_K[#t16LsrsReg], CM_K[#r1], CM_K[#r2]),
+            cm_t16_alu2(CM_K[#t16OrrsReg], CM_K[#r1], CM_K[#r3]),
+        ]
+    };
+    CmDensePlan(profile:, width:, is_store: false, sign:, path:, uses_ubfx: use_bfx, insts:)
+};
+
+/// Lowers a Cortex-M `@dense` store (`r4 = &words[w]`, `r2 = bit_sh`, `r5 = val`). High-word store at
+/// `[r4, #4]` is guarded so the guard word is never written.
+cm_dense_lower_store(profile: CmDenseProfile, width: int) -> CmDensePlan | CmDenseErr = if width < CM_K[#minW]
+    || width > CM_K[#maxW] { #invalidWidth } else {
+    is_pow2 = cm_dense_divides_32(width);
+    path = if is_pow2 { #pow2SingleWord } else if width <= CM_K[#wordBits] { #nonPow2TwoWord } else {
+        #multiWord33To64
+    };
+    lo_insts = [
+        cm_t16_mem32(false, CM_K[#r0], CM_K[#r4], 0),
+        cm_t16_alu2(CM_K[#t16BicsReg], CM_K[#r0], CM_K[#r3]),
+        cm_t16_alu2(CM_K[#t16OrrsReg], CM_K[#r0], CM_K[#r5]),
+        cm_t16_mem32(true, CM_K[#r0], CM_K[#r4], 0),
+    ];
+    insts = if is_pow2 { lo_insts } else {
+        lo_insts
+            ++ [
+                cm_t16_imm8(CM_K[#t16CmpImm], CM_K[#r1], 0),
+                cm_t16_raw(CM_K[#t16BeqSkip4]),
+                cm_t16_mem32(false, CM_K[#r0], CM_K[#r4], 4),
+                cm_t16_alu2(CM_K[#t16BicsReg], CM_K[#r0], CM_K[#r1]),
+                cm_t16_alu2(CM_K[#t16OrrsReg], CM_K[#r0], CM_K[#r3]),
+                cm_t16_mem32(true, CM_K[#r0], CM_K[#r4], 4),
+            ]
+    };
+    CmDensePlan(profile:, width:, is_store: true, sign: #unsigned, path:, uses_ubfx: false, insts:)
+};
+
+/// Verifies alignment (`base_addr % 4 == 0`, every memory offset `% 4 == 0`) and M0 Thumb-2 legality.
+cm_dense_verify_plan(plan: CmDensePlan, base_addr: int) -> bool | CmDenseErr = if base_addr < 0
+    || bitAnd(base_addr, 3) != 0 { #misalignedBase } else {
+    allow_t2 = cm_dense_has_ubfx(plan.profile);
+    res = loop i {
+        initial .err = 0;
+        while i < plan.insts.len && err == 0;
+        ins = plan.insts[i] else #outOfBounds -> cm_t16_raw(0);
+        if ins.is_thumb2 && !allow_t2 {
+            err' = 1;
+        } else if ins.is_mem && bitAnd(ins.aligned_off, 3) != 0 {
+            err' = 2;
+        };
+    }.err;
+    if res == 1 { #thumb2OnM0 } else if res == 2 { #misalignedOffset } else { true }
+};
+
+/// Safe 32-bit word read from [ws] at [i], returning `0` if out of bounds.
+local cm_safe_word(ws: [int], i: int) -> int = if i >= 0 && i < ws.len {
+    bitAnd(ws[i] else #outOfBounds -> 0, CM_K[#u32Mask])
+} else { 0 };
+
+/// Safe 32-bit word write into [ws] at [i], masking to 32 bits.
+local cm_safe_set_word(ws: [int], i: int, v: int) -> [int] = if i >= 0 && i < ws.len {
+    ws.set(i, bitAnd(v, CM_K[#u32Mask])) else #outOfBounds -> ws
+} else { ws };
+
+/// Allocates a zero-initialized 32-bit word-backed Cortex-M `@dense` buffer with guard words.
+cm_dense_buf_new(width: int, len: int) -> CmDenseBuf | CmDenseErr = match cm_dense_layout(len, width) {
+    (e is CmDenseErr) -> e,
+    lay -> {
+        ws = loop i {
+            initial .out: [int] = [];
+            while i < lay.alloc_words;
+            out*.push(0);
+        }.out;
+        CmDenseBuf(width:, len:, data_words: lay.data_words, guard_words: lay.guard_words, words: ws)
+    },
+};
+
+/// Reads element [idx] using the exact 32-bit aligned word-granularity lowering.
+cm_dense_buf_get(buf: CmDenseBuf, idx: int, sign: CmDenseSign) -> int | CmDenseErr = if idx < 0
+    || idx >= buf.len { #outOfBounds } else {
+    w = buf.width;
+    bit_pos = idx * w;
+    w_idx = shr(bit_pos, CM_K[#wordShift]);
+    sh = bitAnd(bit_pos, CM_K[#wordMask]);
+    raw = if cm_dense_divides_32(w) {
+        bitAnd(shr(cm_safe_word(buf.words, w_idx), sh), cm_mask32(w))
+    } else if w <= CM_K[#wordBits] {
+        lo = cm_safe_word(buf.words, w_idx);
+        hi = cm_safe_word(buf.words, w_idx + 1);
+        hi_part = if sh == 0 { 0 } else { bitAnd(shl(hi, CM_K[#wordBits] - sh), CM_K[#u32Mask]) };
+        bitAnd(bitOr(shr(lo, sh), hi_part), cm_mask32(w))
+    } else {
+        w0 = cm_safe_word(buf.words, w_idx);
+        w1 = cm_safe_word(buf.words, w_idx + 1);
+        w2 = cm_safe_word(buf.words, w_idx + 2);
+        lo32 = bitOr(
+            shr(w0, sh),
+            if sh == 0 { 0 } else { bitAnd(shl(w1, CM_K[#wordBits] - sh), CM_K[#u32Mask]) },
+        );
+        hi32 = bitOr(
+            shr(w1, sh),
+            if sh == 0 { 0 } else { bitAnd(shl(w2, CM_K[#wordBits] - sh), CM_K[#u32Mask]) },
+        );
+        bitAnd(bitOr(lo32, shl(hi32, CM_K[#wordBits])), cm_mask64(w))
+    };
+    if sign == #signed { cm_dense_sign_extend(raw, w) } else { raw }
+};
+
+/// Writes element [idx] using strictly aligned 32-bit RMW, never writing to any guard word.
+cm_dense_buf_set(buf: CmDenseBuf, idx: int, val: int) -> CmDenseBuf | CmDenseErr = if idx < 0
+    || idx >= buf.len { #outOfBounds } else {
+    w = buf.width;
+    masked = bitAnd(val, cm_mask64(w));
+    bit_pos = idx * w;
+    w_idx = shr(bit_pos, CM_K[#wordShift]);
+    sh = bitAnd(bit_pos, CM_K[#wordMask]);
+    ws = loop {
+        initial .out = buf.words;
+        initial .rem = w;
+        initial .src_sh = 0;
+        initial .cur_w = w_idx;
+        initial .cur_sh = sh;
+        while rem > 0;
+        avail = CM_K[#wordBits] - cur_sh;
+        take = if rem < avail { rem } else { avail };
+        chunk_mask = cm_mask32(take);
+        chunk = bitAnd(shr(masked, src_sh), chunk_mask);
+        old_w = cm_safe_word(out, cur_w);
+        clear_m = CM_K[#u32Mask] - bitAnd(shl(chunk_mask, cur_sh), CM_K[#u32Mask]);
+        new_w = bitOr(bitAnd(old_w, clear_m), bitAnd(shl(chunk, cur_sh), CM_K[#u32Mask]));
+        out' = cm_safe_set_word(out, cur_w, new_w);
+        src_sh' = src_sh + take;
+        rem' = rem - take;
+        cur_w' = cur_w + 1;
+        cur_sh' = 0;
+    }.out;
+    CmDenseBuf(
+        width: buf.width,
+        len: buf.len,
+        data_words: buf.data_words,
+        guard_words: buf.guard_words,
+        words: ws,
+    )
+};
+
+/// Verifies canonical tail-zero and zero guard-word invariants on [buf].
+cm_dense_buf_verify_invariants(buf: CmDenseBuf) -> bool | CmDenseErr = match cm_dense_layout(
+    buf.len,
+    buf.width,
+) {
+    (e is CmDenseErr) -> e,
+    lay -> if buf.words.len != lay.alloc_words { #invalidLen } else {
+        guard_dirty = loop {
+            initial .i = lay.data_words;
+            initial .dirty = false;
+            while i < lay.alloc_words && !dirty;
+            if cm_safe_word(buf.words, i) != 0 {
+                dirty' = true;
+            };
+            i' = i + 1;
+        }.dirty;
+        if guard_dirty { #guardWordDirty } else if lay.data_words == 0 { true } else {
+            rem_bits = bitAnd(buf.len * buf.width, CM_K[#wordMask]);
+            if rem_bits == 0 { true } else {
+                last_w = cm_safe_word(buf.words, lay.data_words - 1);
+                if shr(last_w, rem_bits) != 0 { #tailBitsDirty } else { true }
+            }
+        }
+    },
+};
+
+/// Exports the first `logical_bytes` of [buf] in canonical little-endian byte order.
+cm_dense_buf_to_le_bytes(buf: CmDenseBuf) -> [int] = match cm_dense_layout(buf.len, buf.width) {
+    (e is CmDenseErr) -> [],
+    lay -> loop i {
+        initial .out: [int] = [];
+        while i < lay.logical_bytes;
+        w = cm_safe_word(buf.words, shr(i, 2));
+        byte_sh = shl(bitAnd(i, 3), 3);
+        out*.push(bitAnd(shr(w, byte_sh), CM_K[#u8Mask]));
+    }.out,
+};
