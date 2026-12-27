@@ -1,7 +1,8 @@
 //! Beyond-Perceus zero-alias `rc_pass` optimizations (`PortCaps = []`):
-//! 1. Trivial loop-invariant RC `IR_BLOCK_PARAM` simplification (`rza_simplify_inv_rc_phis`) before Perceus
-//!    liveness, enabling read-only loop-carried containers to elide per-loop phi RC and infer borrowed
-//!    parameters cleanly while failing closed on COW mutations (`xs' = xs.push(...)`).
+//! 1. Trivial loop-invariant RC `IR_BLOCK_PARAM` simplification (`rza_simplify_inv_rc_phis_ext`) before
+//!    Perceus liveness, enabling read-only loop-carried containers to elide per-loop phi RC and infer
+//!    borrowed parameters cleanly while failing closed on COW mutations (`xs' = xs.push(...)`) and
+//!    ownership-transfer phis (`load [v - 16]` or `s1_box_take_field`).
 //! 2. Whole-function multi-block borrowed-load RC elision (`rza_elide_multiblock_loads`) eliminating
 //!    `s1_rc_dup`/`s1_rc_drop` across multi-block checked array/string/field reads whenever the owning
 //!    container stays strictly live, unmutated, and unconsumed across the loaded value's entire lifetime.
@@ -11,9 +12,12 @@ PortCaps = [];
 import bytes_util.{fill_ints, gi, si};
 import ir.{
     IR_BLOCK_PARAM,
+    IR_CALL,
     IR_CALL_INDIRECT,
+    IR_CALL_WORD,
     IR_CONST_I64,
     IR_JMP,
+    IR_LOAD_I64,
     IR_RODATA_ADDR,
     IR_TAIL_CALL_INDIRECT,
     TY_I64,
@@ -35,8 +39,9 @@ import stage1_driver.ir_build.{
     irb_patch_jmp_phi,
     irb_push_call_args,
 };
-import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_new};
 import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_meta_syms.{rc_ext_nm};
 import stage1_driver.rc_pass.{RcAnalysis};
 import stage1_driver.rc_pass_live.{compute_block_live_after};
 import stage1_driver.rc_zero_alias_pass_helpers.{
@@ -45,6 +50,8 @@ import stage1_driver.rc_zero_alias_pass_helpers.{
     rza_owner_covers_v_liveness,
     rza_resolve_load_owner,
 };
+
+local RC_HDR_OFF = -16;
 
 local collect_tag_refs(b: IrBuilder) -> Set(int) = loop v {
     initial .s: Set(int) = Set();
@@ -55,9 +62,30 @@ local collect_tag_refs(b: IrBuilder) -> Set(int) = loop v {
     };
 }.s;
 
-local find_inv_phi_repl(b: IrBuilder, vb: [int], dom: DomTree) -> [int] {
+/// Collects pointer vregs pinned as ownership boundaries (`load [v - 16]` or `s1_box_take_field` arg).
+local collect_pinned_own_phis(b: IrBuilder, fn_cnt: int, exts: ExtPool) -> Set(int) = loop i {
+    initial .s: Set(int) = Set();
+    while i < b.ops.len;
+    op = gi(b.ops, i, -1);
+    if op == IR_LOAD_I64 && gi(b.imm, i, 0) == RC_HDR_OFF {
+        u0 = gi(b.a0, i, -1);
+        s' = if u0 >= 0 then s.insert(u0) else s;
+    } else if (op == IR_CALL || op == IR_CALL_WORD)
+        && rc_ext_nm(exts, fn_cnt, gi(b.a0, i, -1)) == "s1_box_take_field" {
+        (cs, cl) = (gi(b.a1, i, 0), gi(b.a2, i, 0));
+        s' = loop k {
+            initial .cur = s;
+            while k < cl;
+            arg = gi(b.call_args, cs + k, -1);
+            cur' = if arg >= 0 then cur.insert(arg) else cur;
+        }.cur;
+    };
+}.s;
+
+local find_inv_phi_repl(b: IrBuilder, vb: [int], dom: DomTree, fn_cnt: int, exts: ExtPool) -> [int] {
     n = b.ops.len;
     tag_refs = collect_tag_refs(b);
+    pinned = collect_pinned_own_phis(b, fn_cnt, exts);
     in_src = loop k {
         initial .src = fill_ints(n, -1);
         initial .bad = fill_ints(n, 0);
@@ -85,6 +113,7 @@ local find_inv_phi_repl(b: IrBuilder, vb: [int], dom: DomTree) -> [int] {
             && gi(b.secret, v, 0) == 0
             && gi(b.secret, s, 0) == 0
             && !tag_refs.contains(v)
+            && !pinned.contains(v)
             && gi(b.types, v, TY_I64) == gi(b.types, s, TY_I64) {
             (bv, bs) = (gi(vb, v, -1), gi(vb, s, -1));
             (kv, ks) = (gi(b.vreg_rc, v, 0), gi(b.vreg_rc, s, 0));
@@ -189,9 +218,10 @@ local rebuild_inv_phi_builder(b0: IrBuilder, rep: [int]) -> IrBuilder {
     }
 }
 
-/// Simplifies trivial dominating loop-invariant `IR_BLOCK_PARAM`s in [b0] before `rc_analyze_fn`. Skips
-/// `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
-rza_simplify_inv_rc_phis(b0: IrBuilder) -> IrBuilder {
+/// Simplifies trivial dominating loop-invariant `IR_BLOCK_PARAM`s in [b0] before `rc_analyze_fn`, preserving
+/// ownership-boundary phis read by `load [v - 16]` or passed to `s1_box_take_field`. Skips `@cryptosafe`
+/// functions verbatim and fails closed via `ir_validate`.
+rza_simplify_inv_rc_phis_ext(b0: IrBuilder, fn_cnt: int, exts: ExtPool) -> IrBuilder {
     if b0.cryptosafe
         || b0.ops.len == 0
         || b0.block_start.len <= 1
@@ -202,7 +232,7 @@ rza_simplify_inv_rc_phis(b0: IrBuilder) -> IrBuilder {
     f0 = irb_finish(b0);
     match (ir_build_block_map(f0), ir_build_dom_tree(f0)) {
         ((vb is [int]), (dom is DomTree)) -> {
-            rep = find_inv_phi_repl(b0, vb, dom);
+            rep = find_inv_phi_repl(b0, vb, dom, fn_cnt, exts);
             any = loop i {
                 initial .h = false;
                 while i < rep.len && !h;
@@ -216,6 +246,9 @@ rza_simplify_inv_rc_phis(b0: IrBuilder) -> IrBuilder {
         _ -> b0,
     }
 }
+
+/// Simplifies trivial dominating loop-invariant `IR_BLOCK_PARAM`s in [b0] without an external symbol table.
+rza_simplify_inv_rc_phis(b0: IrBuilder) -> IrBuilder = rza_simplify_inv_rc_phis_ext(b0, 0, ext_pool_new());
 
 /// Whole-function multi-block borrowed-load RC elision wired into `rc_finish_fn`. Marks provably
 /// non-escaping, owner-covered `IR_LOAD_I64` vregs in `skip_rc` and filters them from `all_rc` (preventing
