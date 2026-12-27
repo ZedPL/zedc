@@ -1,0 +1,489 @@
+//! Pure-Zed (`PortCaps = []`) live AArch64 (`arm64_full`) `__rt_*` lowering dispatch & register marshaler.
+//!
+//! Bridges Wave-0 `__rt_*` operations (`__rt_load_*`, `__rt_store_*`, `__rt_memcpy`, `__rt_memmove`,
+//! `__rt_memset`, `__rt_stack_alloca`, `__rt_syscall6` [Linux ARM64 `svc #0` ONLY — statically gated via
+//! `LinuxArm64Target` and rejected on macOS/Windows ARM64], `__rt_atomic_fetch_add`, `__rt_atomic_cas`,
+//! `__rt_pause`, `__rt_rdtsc`, `__rt_cpuid`, `__rt_tls_base`) onto `arm64_rt_intrinsics.zed` 32-bit machine
+//! words with caller gating, `x18` protection, register/spill marshaling, and `arm64_full.decode` auditing.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_ENC, A64_OP, A64_REG};
+import arm64_rt_intrinsics as rti;
+import clock_syscall as cs;
+import coff64_arm64_emit.{arm64_win64_inst_reads_x18, arm64_win64_inst_writes_x18};
+import decode.{decode_word};
+import encode.{encode_inst, mk_inst};
+import encode_clever.{A64_CLEVER_OP};
+import encode_ext.{ok_r30};
+import isa_tiers.{append_i, gi};
+import regalloc.{RegAllocResult};
+
+/// Fail-closed error taxonomy for live AArch64 `__rt_*` lowering and stream verification.
+type Arm64RtLiveErr = rti.Arm64RtErr | #syscallForbiddenOnTarget | #x18Reserved | #invalidVreg | #invalidInsn;
+
+/// Classification of one 32-bit AArch64 word via `arm64_full.decode` plus Wave-0 RT extended ISA families.
+type Arm64RtWordClass = #coreOp(int)
+    | #extLoad(bool)
+    | #extStore(bool)
+    | #extByteIdx(bool)
+    | #extSubSp
+    | #extSvc
+    | #extAtom(int)
+    | #extMrs
+    | #extHint
+    | #invalidWord;
+
+/// Target and lowering policy configuration for live AArch64 `__rt_*` dispatch.
+struct Arm64RtLiveCfg {
+    caller_path: Utf8String,
+    target: cs.Arm64OsTarget,
+    use_lse: bool,
+    serialize_rdtsc: bool,
+    cas_mode: rti.Arm64CasMode,
+    cpuid_reg: rti.Arm64CpuidReg,
+    alloca_max_bytes: int,
+}
+
+/// Physical-register invocation descriptor for one live `__rt_*` operation.
+struct Arm64RtLiveCall { sym: Utf8String, dst_reg: int, arg_regs: [int], imm_off: int }
+
+/// RegAlloc SSA vreg invocation descriptor for one live `__rt_*` operation (supports spilled slots).
+struct Arm64RtVregCall { sym: Utf8String, dst_vreg: int, arg_vregs: [int], imm_off: int }
+
+/// Verified machine-word output produced by live AArch64 `__rt_*` lowering.
+struct Arm64RtLiveResult {
+    kind: rti.Arm64RtKind,
+    words: [int],
+    bytes: [int],
+    has_svc: bool,
+    writes_x18: bool,
+    reads_x18: bool,
+    core_decoded: int,
+    ext_decoded: int,
+}
+
+/// Constructs a live `__rt_*` lowering configuration for an explicit `Arm64OsTarget`.
+arm64_rt_live_cfg(caller: Utf8String, target: cs.Arm64OsTarget, lse: bool) -> Arm64RtLiveCfg = Arm64RtLiveCfg(
+    caller_path: caller,
+    target:,
+    use_lse: lse,
+    serialize_rdtsc: true,
+    cas_mode: #oldVal,
+    cpuid_reg: #midrEl1,
+    alloca_max_bytes: 65536,
+);
+
+/// Builds a Linux ARM64 live `__rt_*` config (`svc #0` permitted).
+arm64_rt_live_cfg_linux(c: Utf8String, l: bool) -> Arm64RtLiveCfg = arm64_rt_live_cfg(
+    c,
+    #linux(cs.arm64_linux_target()),
+    l,
+);
+
+/// Builds a macOS ARM64 live `__rt_*` config (`svc #0` forbidden, `x18` reserved).
+arm64_rt_live_cfg_macos(c: Utf8String, l: bool) -> Arm64RtLiveCfg = arm64_rt_live_cfg(
+    c,
+    #macos(cs.arm64_macos_target()),
+    l,
+);
+
+/// Builds a Windows ARM64 live `__rt_*` config (`svc #0` forbidden, `x18` TEB-only).
+arm64_rt_live_cfg_windows(c: Utf8String, l: bool) -> Arm64RtLiveCfg = arm64_rt_live_cfg(
+    c,
+    #windows(cs.arm64_windows_target()),
+    l,
+);
+
+/// Extracts the flat `Arm64RtTarget` tag from nominal `Arm64OsTarget`.
+arm64_rt_target_of(t: cs.Arm64OsTarget) -> rti.Arm64RtTarget = match t {
+    #linux(_) -> #linuxArm64,
+    #macos(_) -> #macosArm64,
+    #windows(_) -> #windowsArm64,
+};
+
+/// Returns `true` iff 32-bit word [w] is any ARMv8 `SVC #imm16` instruction (`0xD4000001 | imm16<<5`).
+arm64_rt_word_is_svc(w: int) -> bool = w >= 0
+    && w <= A64_ENC[#u32_max]
+    && bitAnd(w, 0xFFE0001F) == 0xD4000001;
+
+local lift_rt(r: [int] | rti.Arm64RtErr) -> [int] | Arm64RtLiveErr = match r {
+    #unsupportedTarget -> #syscallForbiddenOnTarget,
+    (e is rti.Arm64RtErr) -> e,
+    ws -> ws,
+};
+
+local mov_rr_w(dst: int, src: int) -> int = encode_inst(
+    mk_inst(A64_OP[#orr_reg], dst, A64_REG[#zr], src, 0, 0, 0, 0),
+);
+
+local is_fp_scalar(ty: rti.Arm64RtScalarTy) -> bool = match ty { (#f32 | #f64) -> true, _ -> false };
+
+local in_list(xs: [int], v: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = gi(xs, i, -1) == v;
+}.hit;
+
+/// Classifies Wave-0 extended AArch64 RT words not covered by core `arm64_full.decode.decode_word`.
+local classify_ext_word(w: int) -> Arm64RtWordClass {
+    (mu, mi, ma, mm) = (
+        bitAnd(w, 0xFFC00000),
+        bitAnd(w, 0xFFFFFC00),
+        bitAnd(w, 0xFFE0FC00),
+        bitAnd(w, 0xFFFFFFE0),
+    );
+    if arm64_rt_word_is_svc(w) { #extSvc } else if in_list([0xD503203F, 0xD5033FDF, 0xD5033F5F], w) {
+        #extHint
+    } else if in_list(
+        [0xD53BE040, 0xD5380000, 0xD5380600, 0xD5380400, 0xD53B0020, 0xD53BD040, 0xD53BD060],
+        mm,
+    ) { #extMrs } else if ma == 0xF8E00000 { #extAtom(0) } else if ma == 0xC8E0FC00 || ma == 0xC800FC00 {
+        #extAtom(1)
+    } else if mi == 0xC85FFC00 { #extAtom(2) } else if bitAnd(w, 0xFF000000) == 0x35000000 {
+        #extAtom(3)
+    } else if bitAnd(w, 0xFFE0FFFF) == 0xCB2063FF { #extSubSp } else if mi == 0x38401400 || mi == 0x385FFC00 {
+        #extByteIdx(true)
+    } else if mi == 0x38001400 || mi == 0x381FFC00 { #extByteIdx(false) } else if mu == 0xBD400000 {
+        #extLoad(true)
+    } else if mu == 0xBD000000 { #extStore(true) } else if in_list(
+        [0x39400000, 0x39800000, 0x79400000, 0x79800000, 0xB9400000, 0xB9800000],
+        mu,
+    ) { #extLoad(false) } else if in_list([0x39000000, 0x79000000, 0xB9000000], mu) {
+        #extStore(false)
+    } else { #invalidWord }
+}
+
+/// Decodes and classifies 32-bit word [w] via `arm64_full.decode.decode_word` first, then Wave-0 RT masks.
+arm64_rt_classify_word(w: int) -> Arm64RtWordClass = if w < 0 || w > A64_ENC[#u32_max] { #invalidWord } else {
+    ins = decode_word(w);
+    if ins.op >= 0 { #coreOp(ins.op) } else { classify_ext_word(w) }
+};
+
+/// Audits a single 32-bit AArch64 word [w] for reserved platform register `x18` reads or writes.
+arm64_rt_word_x18_status(w: int) -> #clean | #readsX18 | #writesX18 | #invalidWord {
+    x18 = A64_REG[#x18];
+    (rt, rn, rm) = (bitAnd(w, 31), bitAnd(shr(w, 5), 31), bitAnd(shr(w, 16), 31));
+    match arm64_rt_classify_word(w) {
+        #invalidWord -> #invalidWord,
+        #coreOp(op) -> {
+            cwr = op >= A64_CLEVER_OP[#and_imm] && op <= A64_CLEVER_OP[#smulh] && rt == x18;
+            if cwr || arm64_win64_inst_writes_x18(w) { #writesX18 } else if arm64_win64_inst_reads_x18(w) {
+                #readsX18
+            } else { #clean }
+        },
+        #extLoad(fp) -> if !fp && rt == x18 { #writesX18 } else if rn == x18 { #readsX18 } else { #clean },
+        #extStore(fp) -> if rn == x18 || !fp && rt == x18 { #readsX18 } else { #clean },
+        #extByteIdx(ld) -> if rn == x18 || ld && rt == x18 { #writesX18 } else if rt == x18 {
+            #readsX18
+        } else { #clean },
+        #extSubSp -> if rm == x18 { #readsX18 } else { #clean },
+        #extAtom(k) -> if k == 0 && rt == x18 || k == 1 && rm == x18 || k == 2 && rt == x18 {
+            #writesX18
+        } else if k == 3 && rt == x18 || k != 3 && (rn == x18 || k == 0 && rm == x18 || k == 1 && rt == x18) {
+            #readsX18
+        } else { #clean },
+        #extMrs -> if rt == x18 { #writesX18 } else { #clean },
+        (#extSvc | #extHint) -> #clean,
+    }
+}
+
+local audit_words_stats(ws: [int]) -> {
+    ok: bool,
+    has_svc: bool,
+    writes_x18: bool,
+    reads_x18: bool,
+    core_n: int,
+    ext_n: int,
+} = loop i {
+    initial .ok = ws.len > 0;
+    initial .has_svc = false;
+    initial .writes_x18 = false;
+    initial .reads_x18 = false;
+    initial .core_n = 0;
+    initial .ext_n = 0;
+    while i < ws.len && ok;
+    w = gi(ws, i, -1);
+    (wc, x18s) = (arm64_rt_classify_word(w), arm64_rt_word_x18_status(w));
+    bad = wc == #invalidWord || x18s == #invalidWord;
+    is_core = match wc { #coreOp(_) -> true, _ -> false };
+    ok' = !bad;
+    core_n' = core_n + (if !bad && is_core then 1 else 0);
+    ext_n' = ext_n + (if !bad && !is_core then 1 else 0);
+    has_svc' = has_svc || !bad && wc == #extSvc;
+    writes_x18' = writes_x18 || x18s == #writesX18;
+    reads_x18' = reads_x18 || x18s == #readsX18;
+};
+
+local check_audit_policy(
+    st: { ok: bool, has_svc: bool, writes_x18: bool, reads_x18: bool, core_n: int, ext_n: int },
+    target: rti.Arm64RtTarget,
+    allow_win_teb: bool,
+) -> #ok | Arm64RtLiveErr = if !st.ok { #invalidInsn } else if target != #linuxArm64 && st.has_svc {
+    #syscallForbiddenOnTarget
+} else if target == #macosArm64 && (st.writes_x18 || st.reads_x18) { #x18Reserved } else if target
+    == #windowsArm64
+    && (st.writes_x18 || !allow_win_teb && st.reads_x18) { #x18Reserved } else { #ok };
+
+/// Audits an emitted AArch64 word stream against target raw-syscall and `x18` reservation invariants.
+arm64_rt_stream_audit(ws: [int], target: rti.Arm64RtTarget, allow_win_teb: bool) -> #ok
+    | Arm64RtLiveErr = check_audit_policy(audit_words_stats(ws), target, allow_win_teb);
+
+local finalize_live(
+    kind: rti.Arm64RtKind,
+    ws: [int],
+    target: rti.Arm64RtTarget,
+    allow_win_teb: bool,
+) -> Arm64RtLiveResult | Arm64RtLiveErr {
+    st = audit_words_stats(ws);
+    match check_audit_policy(st, target, allow_win_teb) {
+        (e is Arm64RtLiveErr) -> e,
+        #ok -> Arm64RtLiveResult(
+            kind:,
+            words: ws,
+            bytes: rti.arm64_rt_words_to_bytes(ws),
+            has_svc: st.has_svc,
+            writes_x18: st.writes_x18,
+            reads_x18: st.reads_x18,
+            core_decoded: st.core_n,
+            ext_decoded: st.ext_n,
+        ),
+    }
+}
+
+/// Picks a caller-saved scratch GPR in `x9..x17` (strictly `< x18`) avoiding [avoid].
+local pick_safe_scratch(avoid: [int]) -> int = loop c {
+    initial .picked = -1;
+    while c < 9 && picked < 0;
+    picked' = if !in_list(avoid, 9 + c) then 9 + c else -1;
+}.picked;
+
+local check_x18_operands(target: rti.Arm64RtTarget, kind: rti.Arm64RtKind, dst: int, args: [int]) -> #ok
+    | Arm64RtLiveErr = if target == #linuxArm64 { #ok } else {
+    x18 = A64_REG[#x18];
+    fp_dst = match kind { #load(ty) -> is_fp_scalar(ty), _ -> false };
+    fp_val_i = match kind { #store(ty) -> if is_fp_scalar(ty) then args.len - 1 else -1, _ -> -1 };
+    arg_bad = loop i {
+        initial .hit = false;
+        while i < args.len && !hit;
+        hit' = i != fp_val_i && gi(args, i, -1) == x18;
+    }.hit;
+    if !fp_dst && dst == x18 || arg_bad { #x18Reserved } else { #ok }
+};
+
+/// Statically target-gated Linux ARM64 `__rt_syscall6` live lowering (`svc #0`, `x8=nr`, `x0..x5=args`,
+/// optional return-value move `dst_reg <- x0`). Uncallable with `MacosArm64Target` or `WindowsArm64Target`.
+arm64_rt_lower_syscall6_linux(
+    caller: Utf8String,
+    target: cs.LinuxArm64Target,
+    dst_reg: int,
+    nr_reg: int,
+    arg_regs: [int],
+) -> Arm64RtLiveResult | Arm64RtLiveErr = match target.witness {
+    #linuxArm64 -> if dst_reg >= 0 && !ok_r30(dst_reg) { #invalidReg } else {
+        match lift_rt(rti.arm64_lower_rt_syscall6(caller, #linuxArm64, nr_reg, arg_regs)) {
+            (e is Arm64RtLiveErr) -> e,
+            ws -> {
+                out = if dst_reg >= 0 && dst_reg != A64_REG[#x0] {
+                    ws.push(mov_rr_w(dst_reg, A64_REG[#x0]))
+                } else { ws };
+                finalize_live(#syscall6, out, #linuxArm64, false)
+            },
+        }
+    },
+};
+
+local prepend_add_off(b: int, o: int, sc: int, inner: [int] | Arm64RtLiveErr) -> [int]
+    | Arm64RtLiveErr = match inner {
+    (e is Arm64RtLiveErr) -> e,
+    ws -> append_i([encode_inst(mk_inst(A64_OP[#add_reg], sc, b, o, 0, 0, 0, 0))], ws),
+};
+
+local lower_load_store_live(
+    c: Utf8String,
+    is_ld: bool,
+    ty: rti.Arm64RtScalarTy,
+    call: Arm64RtLiveCall,
+) -> [int] | Arm64RtLiveErr {
+    ar = call.arg_regs;
+    if is_ld && ar.len == 1 {
+        lift_rt(rti.arm64_lower_rt_load(c, ty, call.dst_reg, gi(ar, 0, -1), call.imm_off))
+    } else if !is_ld && ar.len == 2 {
+        lift_rt(rti.arm64_lower_rt_store(c, ty, gi(ar, 0, -1), call.imm_off, gi(ar, 1, -1)))
+    } else if call.imm_off == 0 && (is_ld && ar.len == 2 || !is_ld && ar.len == 3) {
+        (b, o) = (gi(ar, 0, -1), gi(ar, 1, -1));
+        v = if is_ld then call.dst_reg else gi(ar, 2, -1);
+        sc = pick_safe_scratch([b, o, v]);
+        if !ok_r30(b) || !ok_r30(o) || sc < 0 { #invalidReg } else {
+            inner = if is_ld then lift_rt(rti.arm64_lower_rt_load(c, ty, call.dst_reg, sc, 0)) else lift_rt(
+                rti.arm64_lower_rt_store(c, ty, sc, 0, v),
+            );
+            prepend_add_off(b, o, sc, inner)
+        }
+    } else { #badArgCount }
+}
+
+local lower_mem_bulk_live(c: Utf8String, kind: rti.Arm64RtKind, call: Arm64RtLiveCall) -> [int]
+    | Arm64RtLiveErr = if call.arg_regs.len != 3 { #badArgCount } else if call.dst_reg >= 0
+    && !ok_r30(call.dst_reg) { #invalidReg } else {
+    (a0, a1, a2) = (gi(call.arg_regs, 0, -1), gi(call.arg_regs, 1, -1), gi(call.arg_regs, 2, -1));
+    r = match kind {
+        #memcpy -> rti.arm64_lower_rt_memcpy(c, a0, a1, a2),
+        #memmove -> rti.arm64_lower_rt_memmove(c, a0, a1, a2),
+        _ -> rti.arm64_lower_rt_memset(c, a0, a1, a2),
+    };
+    match lift_rt(r) {
+        (e is Arm64RtLiveErr) -> e,
+        ws -> if call.dst_reg >= 0 && call.dst_reg != a0 { ws.push(mov_rr_w(call.dst_reg, a0)) } else { ws },
+    }
+};
+
+local lower_non_syscall_live(cfg: Arm64RtLiveCfg, kind: rti.Arm64RtKind, call: Arm64RtLiveCall) -> [int]
+    | Arm64RtLiveErr {
+    (c, tgt, ar, d) = (cfg.caller_path, arm64_rt_target_of(cfg.target), call.arg_regs, call.dst_reg);
+    match kind {
+        #load(ty) -> lower_load_store_live(c, true, ty, call),
+        #store(ty) -> lower_load_store_live(c, false, ty, call),
+        (#memcpy | #memmove | #memset) -> lower_mem_bulk_live(c, kind, call),
+        #stackAlloca -> if ar.len != 1 then #badArgCount else lift_rt(
+            rti.arm64_lower_rt_stack_alloca(
+                c,
+                d,
+                gi(ar, 0, -1),
+                if call.imm_off > 0 then call.imm_off else cfg.alloca_max_bytes,
+            ),
+        ),
+        #atomicFetchAdd -> if ar.len != 2 then #badArgCount else lift_rt(
+            rti.arm64_lower_rt_atomic_fetch_add(c, gi(ar, 0, -1), gi(ar, 1, -1), d, cfg.use_lse),
+        ),
+        #atomicCas -> if ar.len != 3 then #badArgCount else lift_rt(
+            rti.arm64_lower_rt_atomic_cas(
+                c,
+                gi(ar, 0, -1),
+                gi(ar, 1, -1),
+                gi(ar, 2, -1),
+                d,
+                cfg.use_lse,
+                cfg.cas_mode,
+            ),
+        ),
+        (#pause | #rdtsc | #cpuid | #tlsBase) -> if ar.len != 0 { #badArgCount } else {
+            lift_rt(
+                match kind {
+                    #pause -> rti.arm64_lower_rt_pause(c),
+                    #rdtsc -> rti.arm64_lower_rt_rdtsc(c, d, cfg.serialize_rdtsc),
+                    #cpuid -> rti.arm64_lower_rt_cpuid(c, d, cfg.cpuid_reg),
+                    _ -> rti.arm64_lower_rt_tls_base(c, tgt, d),
+                },
+            )
+        },
+        #syscall6 -> #syscallForbiddenOnTarget,
+    }
+}
+
+/// Live AArch64 `__rt_*` dispatch bridging all 29 internal symbols onto `arm64_rt_intrinsics.zed` 32-bit
+/// machine words with full caller-path gating, static OS target gating, `x18` protection, and word auditing.
+arm64_rt_lower_live_call(cfg: Arm64RtLiveCfg, call: Arm64RtLiveCall) -> Arm64RtLiveResult
+    | Arm64RtLiveErr = if !rti.arm64_rt_caller_allowed(cfg.caller_path) { #forbiddenCaller } else {
+    match rti.arm64_rt_resolve_symbol(cfg.caller_path, call.sym) {
+        (e is rti.Arm64RtErr) -> match lift_rt(e) { (le is Arm64RtLiveErr) -> le, _ -> #encodeErr },
+        kind -> {
+            tgt = arm64_rt_target_of(cfg.target);
+            match check_x18_operands(tgt, kind, call.dst_reg, call.arg_regs) {
+                (xe is Arm64RtLiveErr) -> xe,
+                #ok -> match kind {
+                    #syscall6 -> match cs.arm64_as_linux_raw_syscall_target(cfg.target) {
+                        #none -> #syscallForbiddenOnTarget,
+                        lin_w -> if call.arg_regs.len < 1 || call.arg_regs.len > 7 { #badArgCount } else {
+                            tail = call.arg_regs.slice(1, call.arg_regs.len) else #outOfBounds -> [];
+                            arm64_rt_lower_syscall6_linux(
+                                cfg.caller_path,
+                                lin_w,
+                                call.dst_reg,
+                                gi(call.arg_regs, 0, -1),
+                                tail,
+                            )
+                        },
+                    },
+                    _ -> match lower_non_syscall_live(cfg, kind, call) {
+                        (le is Arm64RtLiveErr) -> le,
+                        ws -> finalize_live(kind, ws, tgt, kind == #tlsBase),
+                    },
+                },
+            }
+        },
+    }
+};
+
+local spill_xfer_w(ra: RegAllocResult, vid: int, reg: int, is_fp: bool, is_ld: bool) -> int {
+    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_ENC[#word_bytes];
+    op = if is_ld { if is_fp then A64_OP[#ldr_d_uoff] else A64_OP[#ldr_uoff] } else if is_fp {
+        A64_OP[#str_d_uoff]
+    } else { A64_OP[#str_uoff] };
+    encode_inst(mk_inst(op, reg, A64_REG[#sp], 0, 0, off, 0, 0))
+}
+
+local marshal_vreg_args(ra: RegAllocResult, vregs: [int]) -> { pre: [int], phys: [int], ok: bool } = loop i {
+    initial .pre: [int] = [];
+    initial .phys: [int] = [];
+    initial used: [int] = [];
+    initial .ok = true;
+    while i < vregs.len && ok;
+    v = gi(vregs, i, -1);
+    in_b = v >= 0 && v < ra.vreg_phys.len;
+    (p, fp) = if in_b then (gi(ra.vreg_phys, v, -1), gi(ra.vreg_is_fp, v, 0) != 0) else (-1, false);
+    sc = if !in_b || p >= 0 { p } else if fp { A64_REG[#fp_scratch0] } else { pick_safe_scratch(used) };
+    ok' = in_b && sc >= 0;
+    pre' = if ok' && p < 0 then pre.push(spill_xfer_w(ra, v, sc, fp, true)) else pre;
+    phys' = if ok' then phys.push(sc) else phys;
+    used' = if ok' && !fp then used.push(sc) else used;
+};
+
+/// Marshals regalloc'd / spilled SSA vregs into physical registers (avoiding `x18` on macOS/Windows), lowers
+/// the `__rt_*` call, and spills the destination register back if `dst_vreg` is stack-allocated.
+arm64_rt_lower_live_vreg_call(
+    cfg: Arm64RtLiveCfg,
+    ra: RegAllocResult,
+    call: Arm64RtVregCall,
+) -> Arm64RtLiveResult | Arm64RtLiveErr = if !rti.arm64_rt_caller_allowed(cfg.caller_path) {
+    #forbiddenCaller
+} else {
+    st = marshal_vreg_args(ra, call.arg_vregs);
+    if !st.ok || call.dst_vreg >= ra.vreg_phys.len { #invalidVreg } else {
+        dst_fp = call.dst_vreg >= 0 && gi(ra.vreg_is_fp, call.dst_vreg, 0) != 0;
+        dst_p = if call.dst_vreg < 0 { -1 } else { gi(ra.vreg_phys, call.dst_vreg, -1) };
+        dst_r = if call.dst_vreg < 0 { -1 } else if dst_p >= 0 { dst_p } else if dst_fp {
+            A64_REG[#fp_scratch0]
+        } else { A64_REG[#x16] };
+        pc = Arm64RtLiveCall(sym: call.sym, dst_reg: dst_r, arg_regs: st.phys, imm_off: call.imm_off);
+        match arm64_rt_lower_live_call(cfg, pc) {
+            (le is Arm64RtLiveErr) -> le,
+            res -> {
+                post: [int] = if call.dst_vreg >= 0 && dst_p < 0 {
+                    [spill_xfer_w(ra, call.dst_vreg, dst_r, dst_fp, false)]
+                } else { [] };
+                finalize_live(
+                    res.kind,
+                    append_i(append_i(st.pre, res.words), post),
+                    arm64_rt_target_of(cfg.target),
+                    res.kind == #tlsBase,
+                )
+            },
+        }
+    }
+};
+
+/// Lowers a sequence of live `__rt_*` operations into one concatenated, verified 32-bit AArch64 word stream.
+arm64_rt_lower_live_batch(cfg: Arm64RtLiveCfg, calls: [Arm64RtLiveCall]) -> [int] | Arm64RtLiveErr {
+    st = loop i {
+        initial .out: [int] = [];
+        initial .err: Arm64RtLiveErr | #ok = #ok;
+        while i < calls.len && err == #ok;
+        c = calls[i]
+            else #outOfBounds -> @sentinel Arm64RtLiveCall(sym: "", dst_reg: -1, arg_regs: [], imm_off: 0);
+        r = arm64_rt_lower_live_call(cfg, c);
+        err' = match r { (le is Arm64RtLiveErr) -> le, _ -> #ok };
+        out' = match r { (res is Arm64RtLiveResult) -> append_i(out, res.words), _ -> out };
+    };
+    match st.err { (e is Arm64RtLiveErr) -> e, #ok -> st.out }
+}

@@ -1,0 +1,445 @@
+//! Pure-Zed (`PortCaps = []`) CRT-free AArch64 entry-stub & standalone executable emitter.
+//!
+//! Emits real zero-C-shim AArch64 entry stubs and linked executables across all three native OSes:
+//! - Linux ARM64 ELF64 `_start`: reads `argc = [sp]`, `argv = sp + 8`, `envp = argv + (argc + 1) * 8`, calls
+//!   `zed_main`, issues `mov x8, #94; svc #0` (`SYS_exit_group`) — ZERO `crt1.o`, `libc`, `main_shim.c`.
+//! - macOS ARM64 Mach-O `LC_MAIN`: calls `zed_main`, branches to `/usr/lib/libSystem.B.dylib` `_exit` stub
+//!   — ZERO raw `svc #0` and ZERO `x18` usage.
+//! - Windows ARM64 PE `mainCRTStartup`: calls `zed_main`, calls `kernel32.dll` `ExitProcess` IAT thunk —
+//!   ZERO `x18` clobber (`E205` safe) and ZERO raw syscalls.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_ENC, A64_OP, A64_REG};
+import arm64_rt_intrinsics.{Arm64RtTarget, arm64_lower_rt_syscall6, arm64_rt_words_to_bytes};
+import arm64_rt_lower_live.{Arm64RtLiveErr, arm64_rt_stream_audit, arm64_rt_word_is_svc};
+import clock_syscall.{A64_LINUX_SYS, LinuxArm64Target};
+import coff64.{arm64_build_seh_pdata_xdata, arm64_coff_unwind_default};
+import coff64_arm64_emit.{arm64_win64_x18_ok};
+import decode.{decode_word};
+import encode.{ArmInst, encode_inst, mk_inst};
+import isa_tiers.{append_i, gi, read_u32_le, set_i};
+import link.elf64_link.{ELF_LAYOUT, elf64_link};
+import link.elf_consts.{ELF_HDR};
+import link.link_bytes.{align_up, pad_len, push_str, push_u32, push_zeros};
+import link.macho64_link.{macho64_link};
+import link.macho_consts.{MACHO_HDR, MACHO_LC};
+import link.pe_consts.{PE_DIR, PE_HDR};
+import link.reloc_apply.{import_stub};
+import link.unit_image as ui;
+import link.unit_image.{UI_LIB, UI_RELOC, UI_SEC, UI_TGT, UnitImage};
+import macho64_emit_helpers.{read_u64_le, validate_darwin_stack_align, validate_darwin_x18};
+
+local ENTRY_CRT_CALLER = "zed/prelude/rt_os/os_entry_crt.zed";
+
+local PE_IMG_BASE = 5368709120;
+
+/// Fail-closed error taxonomy for CRT-free AArch64 entry-stub emission and binary verification.
+type Arm64StartErr = #emptyMain
+    | #badFrameAlign
+    | #forbiddenRawSyscall
+    | #x18Clobber
+    | #invalidInsn
+    | #linkFailed
+    | #badBinaryHeader
+    | #badEntryStub
+    | #badImportStub;
+
+/// Emitted CRT-free AArch64 entry stub (`_start`, `_main`, or `mainCRTStartup`).
+struct Arm64StartStub {
+    target: Arm64RtTarget,
+    entry_symbol: Utf8String,
+    words: [int],
+    bytes: [int],
+    bl_main_off: int,
+    exit_reloc_off: int,
+    uses_raw_svc: bool,
+    x18_clean: bool,
+    import_lib: Utf8String,
+    import_sym: Utf8String,
+}
+
+/// Complete CRT-free linked AArch64 executable image (`ELF64`, `Mach-O 64`, or `PE32+`).
+struct Arm64ZeroShimExe {
+    target: Arm64RtTarget,
+    entry_symbol: Utf8String,
+    entry_stub: Arm64StartStub,
+    exe_bytes: [int],
+    entry_addr_or_off: int,
+    has_crt_dep: bool,
+    has_c_shim_dep: bool,
+    has_raw_svc: bool,
+}
+
+local ew(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, sh: int) -> int = encode_inst(
+    mk_inst(op, rd, rn, rm, ra, imm, 0, sh),
+);
+
+local u32(b: [int], o: int) -> int = read_u32_le(b, o);
+
+local u16(b: [int], o: int) -> int = if o < 0 || o + 2 > b.len then -1 else gi(b, o, 0)
+    + gi(b, o + 1, 0) * 256;
+
+local dw(b: [int], o: int) -> ArmInst = decode_word(u32(b, o));
+
+local push_u32s(b: [int], xs: [int]) -> [int] = loop i {
+    initial .o = b;
+    while i < xs.len;
+    o' = o.push_u32(gi(xs, i, 0));
+}.o;
+
+local has_asc(b: [int], s: Utf8String) -> bool = s.byte_len > 0
+    && b.len >= s.byte_len
+    && loop i {
+        initial .hit = false;
+        while i + s.byte_len <= b.len && !hit;
+        hit' = loop j {
+            initial .ok = true;
+            while j < s.byte_len && ok;
+            ok' = gi(b, i + j, -2) == (s.byte_at(j) else #outOfBounds -> -1);
+        }.ok;
+    }.hit;
+
+/// Emits a minimal leaf `zed_main` body (`movz x0, #code; ret`) for `0 <= code <= 65535`.
+arm64_sample_zed_main_exit(code: int) -> [int] = [
+    ew(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, bitAnd(code, 65535), 0),
+    ew(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0),
+];
+
+local linux_start_words() -> [int] {
+    svc = match arm64_lower_rt_syscall6(ENTRY_CRT_CALLER, #linuxArm64, A64_REG[#x8], []) {
+        (ws is [int]) -> gi(ws, 0, 0xD4000001),
+        _ -> 0xD4000001,
+    };
+    [
+        ew(A64_OP[#orr_reg], A64_REG[#fp], A64_REG[#zr], A64_REG[#zr], 0, 0, 0),
+        ew(A64_OP[#ldr_uoff], A64_REG[#x0], A64_REG[#sp], 0, 0, 0, 0),
+        ew(A64_OP[#add_imm], A64_REG[#x1], A64_REG[#sp], 0, 0, 8, 0),
+        ew(A64_OP[#add_imm], A64_REG[#x2], A64_REG[#x0], 0, 0, 1, 0),
+        ew(A64_OP[#add_reg], A64_REG[#x2], A64_REG[#x1], A64_REG[#x2], 0, 0, 3),
+        ew(A64_OP[#bl], 0, 0, 0, 0, 0, 0),
+        ew(A64_OP[#movz], A64_REG[#x8], 0, 0, 0, A64_LINUX_SYS[#exitGroup], 0),
+        svc,
+        ew(A64_OP[#brk], 0, 0, 0, 0, 105, 0),
+    ]
+}
+
+local non_linux_start_words(is_macos: bool) -> [int] {
+    (fp, sp, lr) = (A64_REG[#fp], A64_REG[#sp], A64_REG[#lr]);
+    p = [ew(A64_OP[#stp_pre], fp, sp, 0, lr, -16, 0), ew(A64_OP[#add_imm], fp, sp, 0, 0, 0, 0)];
+    bl0 = ew(A64_OP[#bl], 0, 0, 0, 0, 0, 0);
+    ep = ew(A64_OP[#ldp_post], fp, sp, 0, lr, 16, 0);
+    if is_macos { p.push(bl0).push(ep).push(ew(A64_OP[#b], 0, 0, 0, 0, 0, 0)) } else {
+        p.push(bl0).push(bl0).push(ep).push(ew(A64_OP[#ret], 0, lr, 0, 0, 0, 0))
+    }
+}
+
+/// Emits the CRT-free entry stub (`_start`, `_main`, or `mainCRTStartup`) for [target].
+arm64_emit_start_stub(target: Arm64RtTarget) -> Arm64StartStub {
+    ws = match target {
+        #linuxArm64 -> linux_start_words(),
+        #macosArm64 -> non_linux_start_words(true),
+        #windowsArm64 -> non_linux_start_words(false),
+    };
+    bs = arm64_rt_words_to_bytes(ws);
+    (sym, bl_o, ex_o, svc, x18_ok, lib, isym) = match target {
+        #linuxArm64 -> ("_start", 20, -1, true, true, "", ""),
+        #macosArm64 -> (
+            "_main",
+            8,
+            16,
+            false,
+            validate_darwin_x18(bs).ok && validate_darwin_stack_align(bs, 16).ok,
+            "/usr/lib/libSystem.B.dylib",
+            "_exit",
+        ),
+        #windowsArm64 -> (
+            "mainCRTStartup",
+            8,
+            12,
+            false,
+            arm64_win64_x18_ok(bs, false),
+            "kernel32.dll",
+            "ExitProcess",
+        ),
+    };
+    Arm64StartStub(
+        target:,
+        entry_symbol: sym,
+        words: ws,
+        bytes: bs,
+        bl_main_off: bl_o,
+        exit_reloc_off: ex_o,
+        uses_raw_svc: svc,
+        x18_clean: x18_ok,
+        import_lib: lib,
+        import_sym: isym,
+    )
+}
+
+/// Emits the CRT-free Linux ARM64 ELF64 `_start` stub (`argc=[sp]`, `argv=sp+8`, `bl zed_main`, `svc #0`).
+arm64_emit_linux_elf_start_stub() -> Arm64StartStub = arm64_emit_start_stub(#linuxArm64);
+
+/// Statically target-gated Linux ARM64 `_start` stub requiring a `LinuxArm64Target` witness.
+arm64_emit_linux_elf_start_stub_gated(t: LinuxArm64Target) -> Arm64StartStub = match t.witness {
+    #linuxArm64 -> arm64_emit_start_stub(#linuxArm64),
+};
+
+/// Emits the CRT-free macOS ARM64 Mach-O `LC_MAIN` stub (`_main` -> `zed_main` -> `libSystem` `_exit`).
+arm64_emit_macos_lc_main_stub() -> Arm64StartStub = arm64_emit_start_stub(#macosArm64);
+
+/// Emits the CRT-free Windows ARM64 PE `mainCRTStartup` stub (`zed_main` -> `kernel32` `ExitProcess`).
+arm64_emit_windows_pe_start_stub() -> Arm64StartStub = arm64_emit_start_stub(#windowsArm64);
+
+local validate_main(t: Arm64RtTarget, ws: [int], fb: int, teb: bool) -> #ok | Arm64StartErr = if ws.len == 0 {
+    #emptyMain
+} else if fb < 0 || fb mod A64_ENC[#stack_align] != 0 { #badFrameAlign } else {
+    match arm64_rt_stream_audit(ws, t, teb) {
+        #syscallForbiddenOnTarget -> #forbiddenRawSyscall,
+        #x18Reserved -> #x18Clobber,
+        #ok -> #ok,
+        _ -> #invalidInsn,
+    }
+};
+
+/// Builds a relocatable `UnitImage(#aarch64)` wiring the CRT-free entry stub to `zed_main` (and OS exit
+/// import on macOS/Windows), failing closed on raw syscalls or `x18` clobbers on macOS/Windows.
+arm64_build_zero_shim_unit_image(
+    target: Arm64RtTarget,
+    zed_main_words: [int],
+    zed_main_frame_bytes: int,
+    allow_win_teb_read: bool,
+) -> UnitImage | Arm64StartErr = match validate_main(
+    target,
+    zed_main_words,
+    zed_main_frame_bytes,
+    allow_win_teb_read,
+) {
+    (e is Arm64StartErr) -> e,
+    #ok -> {
+        s = arm64_emit_start_stub(target);
+        u0 = ui.ui_add_atom(ui.unit_image_new(#aarch64), s.entry_symbol, UI_SEC[#text], s.bytes, 16, 0);
+        u1 = ui.ui_add_atom(u0, "zed_main", UI_SEC[#text], arm64_rt_words_to_bytes(zed_main_words), 16, 0);
+        u2 = ui.ui_set_entry(
+            ui.ui_add_reloc(u1, 0, s.bl_main_off, UI_RELOC[#a64Call26], 1, UI_TGT[#atom], 0),
+            0,
+        );
+        if target == #linuxArm64 { u2 } else {
+            (lib, rk) = if target == #macosArm64 then (UI_LIB[#libsystem], UI_RELOC[#a64Jump26]) else (
+                UI_LIB[#kernel32],
+                UI_RELOC[#a64Call26],
+            );
+            u3 = ui.ui_add_import(u2, lib, s.import_sym, 0);
+            ui.ui_add_unwind(ui.ui_add_reloc(u3, 0, s.exit_reloc_off, rk, 0, UI_TGT[#import], 0), 0, 8, 16, 1)
+        }
+    },
+};
+
+local emit_pe_shdr(b: [int], nm: Utf8String, vsz: int, va: int, rsz: int, rptr: int, ch: int) -> [int] = b
+    .push_str(nm)
+    .pad_len(b.len + 8)
+    .push_u32s([vsz, va, rsz, rptr, 0, 0, 0, ch]);
+
+local emit_pe_hdrs(t_sz: int, t_raw: int, r_sz: int, r_va: int, p_sz: int, p_va: int) -> [int] {
+    b0 = [PE_HDR[#dosMagicM], PE_HDR[#dosMagicZ]].pad_len(60).push_u32(128).pad_len(128);
+    b1 = b0.push_u32s([0x00004550, 0x0003AA64, 0, 0, 0, 0x002200F0, 0x000E020B]);
+    b2 = b1.push_u32s([t_raw, 1024, 0, 4096, 4096, 0x40000000, 1, 4096, 512]);
+    b3 = b2.push_u32s([0x00020006, 0, 0x00020006, 0, p_va + 4096, 512, 0, 0x81000003]);
+    b4 = b3.push_u32s([1048576, 0, 4096, 0, 1048576, 0, 4096, 0, 0, 16, 0, 0]);
+    b5 = b4.push_u32s([r_va + 32, 40, 0, 0, p_va, p_sz]).push_zeros(64).push_u32s([r_va, 16]).push_zeros(24);
+    b5
+        .emit_pe_shdr(".text", t_sz, 4096, t_raw, 512, PE_DIR[#scnText])
+        .emit_pe_shdr(".rdata", r_sz, r_va, 512, 512 + t_raw, PE_DIR[#scnRdata])
+        .emit_pe_shdr(".pdata", p_sz, p_va, 512, 1024 + t_raw, PE_DIR[#scnRdata])
+        .pad_len(512)
+}
+
+local emit_win_arm64_pe_exe(zed_main_ws: [int]) -> [int] | Arm64StartErr {
+    main_bs = arm64_rt_words_to_bytes(zed_main_ws);
+    th_off = align_up(32 + main_bs.len, 16);
+    (t_sz, t_raw) = (th_off + 12, align_up(th_off + 12, 512));
+    (r_va, p_va) = (4096 + align_up(t_sz, 4096), 8192 + align_up(t_sz, 4096));
+    match import_stub(true, PE_IMG_BASE + 4096 + th_off, PE_IMG_BASE + r_va) {
+        #relocOverflow -> #linkFailed,
+        th_bs -> {
+            st = arm64_emit_windows_pe_start_stub();
+            ew_s = set_i(
+                set_i(st.words, 2, ew(A64_OP[#bl], 0, 0, 0, 0, 24, 0)),
+                3,
+                ew(A64_OP[#bl], 0, 0, 0, 0, th_off - 12, 0),
+            );
+            txt = arm64_rt_words_to_bytes(ew_s).pad_len(32).append_i(main_bs).pad_len(th_off).append_i(th_bs);
+            rd = []
+                .push_u32s([r_va + 88, 0, 0, 0, r_va + 88, 0, 0, 0, r_va + 16, 0, 0, r_va + 72, r_va])
+                .push_zeros(20)
+                .push_str("kernel32.dll")
+                .pad_len(88)
+                .push_zeros(2)
+                .push_str("ExitProcess")
+                .pad_len(104);
+            (_, pd, _) = arm64_build_seh_pdata_xdata(4096, 24, 0, arm64_coff_unwind_default(16));
+            emit_pe_hdrs(t_sz, t_raw, rd.len, r_va, pd.len, p_va)
+                .append_i(txt.pad_len(t_raw))
+                .append_i(rd.pad_len(512))
+                .append_i(pd.pad_len(512))
+        },
+    }
+}
+
+local find_macho_lc_main_off(exe: [int]) -> int {
+    nc = u32(exe, MACHO_HDR[#hdrNcmdsOff]);
+    loop i {
+        initial .off = MACHO_HDR[#hdrSize];
+        initial .ent = -1;
+        while i < nc && ent < 0 && off + 8 <= exe.len;
+        (cmd, sz) = (u32(exe, off), u32(exe, off + 4));
+        ent' = if cmd == MACHO_LC[#main] && off + 16 <= exe.len then read_u64_le(exe, off + 8) else -1;
+        off' = if sz >= 8 then off + sz else exe.len;
+    }.ent
+}
+
+/// Emits a complete standalone CRT-free AArch64 executable (`ELF64` / `Mach-O 64` / `PE32+`) for [target]
+/// calling [zed_main_words] with zero `crt1.o`, zero `libc`, and zero `main_shim.c`.
+arm64_emit_zero_shim_executable(
+    target: Arm64RtTarget,
+    zed_main_words: [int],
+    zed_main_frame_bytes: int,
+    allow_win_teb_read: bool,
+) -> Arm64ZeroShimExe | Arm64StartErr = match arm64_build_zero_shim_unit_image(
+    target,
+    zed_main_words,
+    zed_main_frame_bytes,
+    allow_win_teb_read,
+) {
+    (e is Arm64StartErr) -> e,
+    img -> {
+        res: [int] | Arm64StartErr = match target {
+            #linuxArm64 -> match elf64_link(img) { #linkError -> #linkFailed, bs -> bs },
+            #macosArm64 -> match macho64_link(img, "zed.arm64.zero_shim") {
+                #linkError -> #linkFailed,
+                bs -> bs,
+            },
+            #windowsArm64 -> emit_win_arm64_pe_exe(zed_main_words),
+        };
+        match res {
+            (pe is Arm64StartErr) -> pe,
+            bs -> {
+                stub = arm64_emit_start_stub(target);
+                ent = match target {
+                    #linuxArm64 -> read_u64_le(bs, 24),
+                    #macosArm64 -> find_macho_lc_main_off(bs),
+                    #windowsArm64 -> u32(bs, u32(bs, PE_HDR[#dosLfanewOff]) + 40),
+                };
+                Arm64ZeroShimExe(
+                    target:,
+                    entry_symbol: stub.entry_symbol,
+                    entry_stub: stub,
+                    exe_bytes: bs,
+                    entry_addr_or_off: ent,
+                    has_crt_dep: false,
+                    has_c_shim_dep: false,
+                    has_raw_svc: target == #linuxArm64,
+                )
+            },
+        }
+    },
+};
+
+local verify_a64_imp_stub(bs: [int], off: int) -> bool {
+    (i0, i1, i2, x16) = (dw(bs, off), dw(bs, off + 4), dw(bs, off + 8), A64_REG[#x16]);
+    (i0.op, i0.rd, i1.op, i1.rd, i1.rn, i2.op, i2.rn)
+        == (A64_OP[#adrp], x16, A64_OP[#ldr_uoff], x16, x16, A64_OP[#br], x16)
+}
+
+local no_svc_in_range(bs: [int], off: int, n: int) -> bool = loop k {
+    initial .ok = true;
+    while k < n && ok;
+    ok' = !arm64_rt_word_is_svc(u32(bs, off + k * 4));
+}.ok;
+
+local verify_linux_elf_exe(exe: Arm64ZeroShimExe) -> #ok | Arm64StartErr {
+    bs = exe.exe_bytes;
+    hdr = bs.len >= 320 && (u32(bs, 0), u16(bs, 16), u16(bs, 18)) == (0x464C457F, ELF_HDR[#etExec], 183);
+    (phoff, phent, phnum) = (read_u64_le(bs, 32), u16(bs, 54), u16(bs, 56));
+    ph = loop i {
+        initial .no_dyn = true;
+        initial .nx = false;
+        while i < phnum && no_dyn;
+        (pt, pf) = (u32(bs, phoff + i * phent), u32(bs, phoff + i * phent + 4));
+        no_dyn' = pt != 2 && pt != 3;
+        nx' = nx || pt == ELF_HDR[#ptGnuStack] && pf == ELF_HDR[#pfRw];
+    };
+    e = exe.entry_addr_or_off - ELF_LAYOUT[#base];
+    if !hdr || !ph.no_dyn || !ph.nx || e < 64 || e + 36 > bs.len { #badBinaryHeader } else {
+        (da, dv, db, dn) = (dw(bs, e + 4), dw(bs, e + 8), dw(bs, e + 20), dw(bs, e + 24));
+        ok = (da.op, da.rd, da.rn, da.imm) == (A64_OP[#ldr_uoff], 0, A64_REG[#sp], 0)
+            && (dv.op, dv.rd, dv.rn, dv.imm) == (A64_OP[#add_imm], 1, A64_REG[#sp], 8)
+            && (dn.op, dn.rd, dn.imm) == (A64_OP[#movz], 8, A64_LINUX_SYS[#exitGroup])
+            && (db.op, u32(bs, e + 28)) == (A64_OP[#bl], 0xD4000001)
+            && db.imm > 0;
+        if ok then #ok else #badEntryStub
+    }
+}
+
+local verify_macos_macho_exe(exe: Arm64ZeroShimExe) -> #ok | Arm64StartErr {
+    (bs, e) = (exe.exe_bytes, exe.entry_addr_or_off);
+    hdr = bs.len >= 4096
+        && (u32(bs, 0), u32(bs, 4), u32(bs, 12))
+            == (MACHO_HDR[#magic64], MACHO_HDR[#cpuTypeArm64], MACHO_HDR[#mhExecute])
+        && e > 0
+        && e + 20 <= bs.len
+        && has_asc(bs, "/usr/lib/libSystem.B.dylib");
+    if !hdr { #badBinaryHeader } else {
+        (d0, d2, d4) = (dw(bs, e), dw(bs, e + 8), dw(bs, e + 16));
+        so = e + 16 + d4.imm;
+        sl = bs.slice(e, e + 20) else #outOfBounds -> [];
+        st_ok = (d0.op, d2.op, d4.op) == (A64_OP[#stp_pre], A64_OP[#bl], A64_OP[#b])
+            && d2.imm > 0
+            && d4.imm > 0
+            && no_svc_in_range(bs, e, 5)
+            && validate_darwin_x18(sl).ok;
+        if !st_ok { #badEntryStub } else if so < 0 || so + 12 > bs.len || !verify_a64_imp_stub(bs, so) {
+            #badImportStub
+        } else { #ok }
+    }
+}
+
+local verify_windows_pe_exe(exe: Arm64ZeroShimExe) -> #ok | Arm64StartErr {
+    bs = exe.exe_bytes;
+    lf = u32(bs, PE_HDR[#dosLfanewOff]);
+    hdr = bs.len >= 2048
+        && (u16(bs, 0), lf, u32(bs, lf), u16(bs, lf + 4), u16(bs, lf + 24))
+            == (0x5A4D, 128, 0x00004550, PE_HDR[#machineArm64], PE_HDR[#pe32PlusMagic])
+        && u32(bs, lf + 144) > 0
+        && u32(bs, lf + 160) > 0
+        && u32(bs, lf + 232) > 0
+        && has_asc(bs, "kernel32.dll")
+        && has_asc(bs, "ExitProcess");
+    e = u32(bs, lf + 284) + (exe.entry_addr_or_off - u32(bs, lf + 276));
+    if !hdr || e < 512 || e + 24 > bs.len { #badBinaryHeader } else {
+        (d0, d2, d3, d5) = (dw(bs, e), dw(bs, e + 8), dw(bs, e + 12), dw(bs, e + 20));
+        th = e + 12 + d3.imm;
+        sb = bs.slice(e, e + 24) else #outOfBounds -> [];
+        tb = bs.slice(th, th + 12) else #outOfBounds -> [];
+        st_ok = (d0.op, d2.op, d3.op, d5.op) == (A64_OP[#stp_pre], A64_OP[#bl], A64_OP[#bl], A64_OP[#ret])
+            && d2.imm > 0
+            && d3.imm > 0
+            && no_svc_in_range(bs, e, 6)
+            && arm64_win64_x18_ok(sb, false);
+        if !st_ok { #badEntryStub } else if th < 512
+            || th + 12 > bs.len
+            || !verify_a64_imp_stub(bs, th)
+            || !arm64_win64_x18_ok(tb, false) { #badImportStub } else { #ok }
+    }
+}
+
+/// Independently verifies emitted ELF64 / Mach-O 64 / PE32+ headers, patched entry instructions via
+/// `arm64_full.decode`, import stubs/thunks, zero-`svc` non-Linux hygiene, and `x18` safety.
+arm64_verify_zero_shim_exe(exe: Arm64ZeroShimExe) -> #ok | Arm64StartErr = if exe.has_crt_dep
+    || exe.has_c_shim_dep { #badBinaryHeader } else {
+    match exe.target {
+        #linuxArm64 -> verify_linux_elf_exe(exe),
+        #macosArm64 -> verify_macos_macho_exe(exe),
+        #windowsArm64 -> verify_windows_pe_exe(exe),
+    }
+};
