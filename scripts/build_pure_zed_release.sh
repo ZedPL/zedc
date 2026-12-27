@@ -15,10 +15,10 @@
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--tag <tag>] [--compiler <bin>]
-#   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> [--cross-wasm <path>] [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
+#   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> --cross-wasm <path> [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
 #   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
-#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--manifest-out <path>]
+#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--cc <bin>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--suite <name>] [--shard <K/N>] [--expected-fail-manifest <path>] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>] [--stage-dir <dir>] [--no-archive]
 set -euo pipefail
 
@@ -2287,6 +2287,7 @@ cmd_test_manifest() {
 cmd_test_suite() {
   local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
   local suite_target="" suite_cc="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1 full_suites=0
+  local suite_name="all" suite_shard="" suite_expected_fail_manifest=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --bin-dir) bin_dir="$2"; shift 2 ;;
@@ -2299,6 +2300,9 @@ cmd_test_suite() {
       --jobs) suite_jobs="$2"; shift 2 ;;
       --skip-rtg) run_rtg=0; shift 1 ;;
       --full-suites) full_suites=1; shift 1 ;;
+      --suite) suite_name="$2"; shift 2 ;;
+      --shard) suite_shard="$2"; shift 2 ;;
+      --expected-fail-manifest) suite_expected_fail_manifest="$2"; shift 2 ;;
       --manifest-out) manifest_out="$2"; shift 2 ;;
       *) die "unknown test-suite argument: $1" ;;
     esac
@@ -2474,12 +2478,12 @@ cmd_test_suite() {
   [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
 
   if [ "$full_suites" -eq 1 ]; then
-    echo "==> Executing FULL discovered repository test suites via scripts/check_all_test_suites.sh --run-tests --suite all (Q1)..."
+    echo "==> Executing FULL discovered repository test suites via scripts/check_all_test_suites.sh --run-tests --suite ${suite_name} (Q1/T24)..."
     local suite_cc_bin
     suite_cc_bin="$(pick_c_compiler "$suite_cc" "$suite_target")"
     local -a full_args=(
       --run-tests
-      --suite all
+      --suite "$suite_name"
       --manifest
       --compiler "$bin"
       --target "$suite_target"
@@ -2487,6 +2491,12 @@ cmd_test_suite() {
       --timeout "$suite_timeout"
       --jobs "$suite_jobs"
     )
+    if [ -n "$suite_shard" ]; then
+      full_args+=(--shard "$suite_shard")
+    fi
+    if [ -n "$suite_expected_fail_manifest" ]; then
+      full_args+=(--expected-fail-manifest "$suite_expected_fail_manifest")
+    fi
     if [ -n "$runner" ]; then
       full_args+=(--runner "$runner")
     fi
@@ -2506,6 +2516,12 @@ cmd_test_suite() {
       --timeout "$suite_timeout"
       --jobs "$suite_jobs"
     )
+    if [ -n "$suite_shard" ]; then
+      rtg_args+=(--shard "$suite_shard")
+    fi
+    if [ -n "$suite_expected_fail_manifest" ]; then
+      rtg_args+=(--expected-fail-manifest "$suite_expected_fail_manifest")
+    fi
     if [ -n "$runner" ]; then
       rtg_args+=(--runner "$runner")
     fi
@@ -2606,14 +2622,14 @@ cmd_build_wasi() {
     "$wasi_main" -o "$out_wasm"
   wasm-validate "$out_wasm"
 
-  local cross_wasm=""
-  if [ -n "$wasi_cross_main" ]; then
-    cross_wasm="$stage_dir/zedc-cross.wasm"
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_cross_main"
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc_cross" build --target wasm32-wasip1 --wasi --dot-assign \
-      "$wasi_cross_main" -o "$cross_wasm"
-    wasm-validate "$cross_wasm"
+  if [ -z "$wasi_cross_main" ]; then
+    die "missing required wasi_cross_main.zed entry file; refusing to alias zedc.wasm as zedc-cross.wasm"
   fi
+  local cross_wasm="$stage_dir/zedc-cross.wasm"
+  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_cross_main"
+  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc_cross" build --target wasm32-wasip1 --wasi --dot-assign \
+    "$wasi_cross_main" -o "$cross_wasm"
+  wasm-validate "$cross_wasm"
 
   local expected_ver wasi_ver wasi_ver_json
   expected_ver="$(validate_release_tag "$tag_name")"
@@ -2718,6 +2734,7 @@ cmd_stage_wasi_bundle() {
   done
   [ -n "$tag_name" ] || die "--tag is required"
   [ -n "$zedc_wasm" ] || die "--zedc-wasm is required"
+  [ -n "$cross_wasm" ] || die "--cross-wasm is required"
   validate_release_tag "$tag_name" >/dev/null
   if [ -z "$stage_dir" ]; then
     stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-wasm32-wasi"
