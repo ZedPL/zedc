@@ -116,11 +116,23 @@ assert_contains "$dry_smoke" "active_shards: 2" "--smoke defaults to 2 shards"
 assert_contains "$dry_smoke" "iters: 6" "--smoke defaults to 6 iters"
 assert_contains "$dry_smoke" "shard=0 seed_start=77 count=3 seed_end=79" "--smoke shard 0"
 assert_contains "$dry_smoke" "shard=1 seed_start=80 count=3 seed_end=82" "--smoke shard 1"
+
+# Verify self_fuzz_v2 library modules ending in `_test` (no `main()`) are not misclassified as harnesses
+if [ -f "$ROOT/zed/tooling/self_fuzz_v2/fuzz_w101_param_type_test.zed" ]; then
+  if printf '%s\n' "$dry1" | grep -Fq "[sfv2_fuzz_w101_param_type_test]"; then
+    fail "library module fuzz_w101_param_type_test.zed must not be classified as a runnable harness"
+  fi
+  assert_contains "$dry1" "[sfv2_fuzz_w101_param_type_test_rtg_tests]" \
+    "fuzz_w101_param_type_test_rtg_tests discovered as runnable harness"
+fi
 echo "PASS: deterministic seed partitioning & --dry-run verified"
 
-# Resolve real zedc for integration & negative reproducer capture tests.
-REAL_ZEDC="${ZEDC:-}"
-if [ -z "$REAL_ZEDC" ] && [ -x /home/luke/.local/bin/zedc ]; then
+# Resolve real zedc for integration & negative reproducer capture tests
+# (mirrors `scripts/run_bootstrapped_self_fuzz.sh`: prefer `/tmp/stage2_latest`).
+REAL_ZEDC="${ZEDC_BIN:-${ZEDC:-}}"
+if [ -z "$REAL_ZEDC" ] && [ -x /tmp/stage2_latest ]; then
+  REAL_ZEDC="/tmp/stage2_latest"
+elif [ -z "$REAL_ZEDC" ] && [ -x /home/luke/.local/bin/zedc ]; then
   REAL_ZEDC="/home/luke/.local/bin/zedc"
 elif [ -z "$REAL_ZEDC" ] && command -v zedc >/dev/null 2>&1; then
   REAL_ZEDC="$(command -v zedc)"
@@ -146,6 +158,7 @@ EOF
     --zedc "$MOCK_LEAK_ZEDC" \
     --libzed-dir "$LIBZED_DIR" \
     --jobs 1 --iters 1 --seed 300 --no-wasm \
+    --skip-harnesses --skip-live-generators \
     --out-dir "$LEAK_OUT" >"$TMP_DIR/leak_run.out" 2>"$TMP_DIR/leak_run.err" || leak_rc=$?
   if [ "$leak_rc" -eq 0 ]; then
     fail "expected non-zero exit when compiler leaks on seed=300"
@@ -186,6 +199,7 @@ EOF
     --zedc "$MOCK_FMT_ZEDC" \
     --libzed-dir "$LIBZED_DIR" \
     --jobs 2 --iters 2 --seed 200 --no-wasm \
+    --skip-harnesses --skip-live-generators \
     --out-dir "$FMT_OUT" >"$TMP_DIR/fmt_run.out" 2>"$TMP_DIR/fmt_run.err" || fmt_rc=$?
   if [ "$fmt_rc" -eq 0 ]; then
     fail "expected non-zero exit on fmt-idempotency failure for seed=201"
@@ -198,21 +212,49 @@ EOF
   echo "PASS: fmt-idempotency failure captured cleanly with non-zero exit"
 
   echo "=== 5. Positive end-to-end bootstrapped self-fuzz run ==="
+  SMOKE_JOBS=4
+  if command -v nproc >/dev/null 2>&1; then
+    nproc_v="$(nproc 2>/dev/null || echo 4)"
+    if [[ "$nproc_v" =~ ^[1-9][0-9]*$ ]]; then
+      SMOKE_JOBS="$nproc_v"
+      if [ "$SMOKE_JOBS" -gt 8 ]; then
+        SMOKE_JOBS=8
+      fi
+    fi
+  fi
   SMOKE_OUT="$TMP_DIR/smoke_pass_out"
   bash "$TARGET" \
     --zedc "$REAL_ZEDC" \
     --libzed-dir "$LIBZED_DIR" \
-    --jobs 2 --iters 2 --seed 400 \
+    --jobs "$SMOKE_JOBS" --iters 2 --seed 1337 \
     --out-dir "$SMOKE_OUT" >"$TMP_DIR/smoke_ok.out" 2>&1 || {
       cat "$TMP_DIR/smoke_ok.out" >&2
       fail "positive bootstrapped self-fuzz run failed"
     }
-  assert_contains "$(cat "$SMOKE_OUT/summary.txt")" "bootstrap_fuzz_cli_ok=1" "zed_fuzz_cli bootstrapped"
-  assert_contains "$(cat "$SMOKE_OUT/summary.txt")" "bootstrap_ucr_ok=1" "unified_corpus_runner bootstrapped"
-  assert_contains "$(cat "$SMOKE_OUT/summary.txt")" "failures=0" "zero failures"
-  assert_contains "$(cat "$SMOKE_OUT/summary.txt")" "wasm_emitted_ok=2" "wasm lowering passed on 2/2 seeds"
-  assert_contains "$(cat "$SMOKE_OUT/summary.txt")" "negative_mutants_checked=2" "negative stress passed on 2/2 seeds"
-  echo "PASS: end-to-end bootstrapped self-fuzz passed with 0 failures"
+  smoke_summary="$(cat "$SMOKE_OUT/summary.txt")"
+  assert_contains "$smoke_summary" "bootstrap_fuzz_cli_ok=1" "zed_fuzz_cli bootstrapped"
+  assert_contains "$smoke_summary" "bootstrap_ucr_ok=1" "unified_corpus_runner bootstrapped"
+  assert_contains "$smoke_summary" "bootstrap_sf_emitter_ok=1" "15-generator sf_emitter bootstrapped"
+  assert_contains "$smoke_summary" "harnesses_failed=0" "zero pure-Zed harness failures"
+  h_disc="$(awk -F= '/^harnesses_discovered=/{print $2}' "$SMOKE_OUT/summary.txt")"
+  h_pass="$(awk -F= '/^harnesses_passed=/{print $2}' "$SMOKE_OUT/summary.txt")"
+  if [ -z "$h_disc" ] || [ "$h_disc" -le 0 ]; then
+    fail "expected positive harnesses_discovered (got='$h_disc')"
+  fi
+  assert_eq "$h_pass" "$h_disc" "all discovered pure-Zed harnesses must pass"
+  assert_contains "$smoke_summary" "sf_live_generated=2" "sf_emitter generated 2 live cases"
+  assert_contains "$smoke_summary" "sf_live_passed=2" "sf_emitter live cases passed 2/2"
+  assert_contains "$smoke_summary" "sf_live_bugs=0" "zero sf_emitter live bugs"
+  assert_contains "$smoke_summary" "failures=0" "zero failures"
+  if printf '%s\n' "$smoke_summary" | grep -Fq "wasm_emit_supported=1"; then
+    assert_contains "$smoke_summary" "wasm_emitted_ok=2" "wasm lowering passed on 2/2 seeds"
+  else
+    assert_contains "$smoke_summary" "wasm_emit_supported=0" "wasm probe recorded unsupported dialect"
+    assert_contains "$smoke_summary" "native_executed_ok=8" "native fallback executed 8/8 valid programs"
+    assert_contains "$smoke_summary" "diff_parity_ok=8" "differential fmt parity passed 8/8"
+  fi
+  assert_contains "$smoke_summary" "negative_mutants_checked=2" "negative stress passed on 2/2 seeds"
+  echo "PASS: end-to-end bootstrapped self-fuzz passed with 0 failures ($h_pass/$h_disc harnesses)"
 else
   echo "SKIP: live zedc integration tests (no executable zedc or libzed found)"
 fi

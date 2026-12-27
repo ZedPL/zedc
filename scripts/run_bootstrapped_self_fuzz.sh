@@ -227,12 +227,26 @@ discover_harnesses() {
       rel="${f#"$ROOT/"}"
       base="$(basename "$f" .zed)"
       SELF_FUZZ_V2_COUNT=$((SELF_FUZZ_V2_COUNT + 1))
-      case "$base" in
-        *_tests|*_rtg_tests|*_test)
+      case "$rel" in
+        zed/tooling/self_fuzz_v2/tests/*)
           add_harness "$ROOT" "$rel" "sfv2_${base}"
           ;;
         *)
-          SELF_FUZZ_V2_CHECKS+=("$rel")
+          case "$base" in
+            *_tests|*_rtg_tests)
+              add_harness "$ROOT" "$rel" "sfv2_${base}"
+              ;;
+            *_test)
+              if grep -Eq '^[[:space:]]*main[[:space:]]*\(' "$f"; then
+                add_harness "$ROOT" "$rel" "sfv2_${base}"
+              else
+                SELF_FUZZ_V2_CHECKS+=("$rel")
+              fi
+              ;;
+            *)
+              SELF_FUZZ_V2_CHECKS+=("$rel")
+              ;;
+          esac
           ;;
       esac
     done < <(find "$ROOT/zed/tooling/self_fuzz_v2" -maxdepth 2 -type f -name '*.zed' | LC_ALL=C sort)
