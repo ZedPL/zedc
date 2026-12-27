@@ -1,0 +1,444 @@
+//! Pure-Zed (`PortCaps = []`) `stage1_driver` lowering for the 12 internal-only Zero-C-Shim `__rt_*` backend
+//! intrinsics (`zed/selfhost/stage1_driver/zero_shim/s1_zero_shim_intrinsics.zed`).
+//!
+//! Lowers `__rt_load_{u8,i8,u16,i16,u32,i32,u64,f32,f64}`, `__rt_store_*`, `__rt_memcpy`, `__rt_memmove`,
+//! `__rt_memset`, `__rt_stack_alloca`, `__rt_syscall6` (Linux x64/ARM64/RV64 ONLY), `__rt_atomic_fetch_add`,
+//! `__rt_atomic_cas`, `__rt_pause`, `__rt_rdtsc`, and `__rt_tls_base` into `stage1_driver` IR/machine-code
+//! descriptors, strictly gating callers to `zed/prelude/rt_core/**` & `zed/prelude/rt_os/**`.
+
+PortCaps = [];
+
+import ir.{IR, TY};
+import span.source_file.{utf8_byte_slice};
+
+local type Str = Utf8String;
+
+/// Permanent diagnostic codes for Zero-C-Shim caller gating, non-Linux syscall, unknown symbol, and arity.
+e_zero_shim_caller_gate() -> Utf8String = "e_zero_shim_caller_gate()";
+
+e_zero_shim_syscall_unavailable() -> Utf8String = "e_zero_shim_syscall_unavailable()";
+
+e_zero_shim_unknown_intrinsic() -> Utf8String = "e_zero_shim_unknown_intrinsic()";
+
+e_zero_shim_arity() -> Utf8String = "e_zero_shim_arity()";
+
+ZERO_SHIM_INTRINSIC_FAMILY_COUNT = 12;
+
+/// Target platform + ISA triple for Zero-C-Shim intrinsic lowering.
+type S1ZeroShimTarget = #linuxX64
+    | #linuxArm64
+    | #linuxRv64
+    | #macosX64
+    | #macosArm64
+    | #windowsX64
+    | #windowsArm64
+    | #wasm32;
+
+/// Scalar memory width/sign/float variant for `__rt_load_*` and `__rt_store_*`.
+type S1MemScalar = #u8 | #i8 | #u16 | #i16 | #u32 | #i32 | #u64 | #f32 | #f64;
+
+/// Closed enumeration of all 12 Zero-C-Shim `__rt_*` intrinsic families.
+type S1ZeroShimIntrinsic = #rtLoad(S1MemScalar)
+    | #rtStore(S1MemScalar)
+    | #rtMemcpy
+    | #rtMemmove
+    | #rtMemset
+    | #rtStackAlloca
+    | #rtSyscall6
+    | #rtAtomicFetchAdd
+    | #rtAtomicCas
+    | #rtPause
+    | #rtRdtsc
+    | #rtTlsBase;
+
+/// Lowered `stage1_driver` IR operation class for a Zero-C-Shim intrinsic.
+type S1ZeroShimIrOp = #irMemLoad
+    | #irMemStore
+    | #irBulkMem
+    | #irStackAlloca
+    | #irLinuxSyscall6
+    | #irAtomicRmw
+    | #irCpuHint
+    | #irCpuCycle
+    | #irTlsBase;
+
+/// Fail-closed diagnostic returned when gating, target, or arity checks reject an intrinsic call.
+struct S1ZeroShimErr { code: Str, symbol: Str, caller_path: Str, detail: Str }
+
+/// Verified `stage1_driver` IR + machine-code lowering descriptor for one `__rt_*` intrinsic call.
+struct S1ZeroShimLowerDesc {
+    intrinsic: S1ZeroShimIntrinsic,
+    family_id: int,
+    symbol: Str,
+    target: S1ZeroShimTarget,
+    ir_op: S1ZeroShimIrOp,
+    base_x64_ir_op: int,
+    arity: int,
+    ret_ir_ty: int,
+    mem_bytes: int,
+    is_signed: bool,
+    is_float: bool,
+    has_side_effect: bool,
+    clobbers_flags: bool,
+    arg_regs: [Str],
+    ret_reg: Str,
+    clobber_regs: [Str],
+    mnemonic: Str,
+    enc_bytes: [int],
+    caller_verified: bool,
+}
+
+local mk_err(code: Str, symbol: Str, caller_path: Str, detail: Str) -> S1ZeroShimErr = S1ZeroShimErr(
+    code:,
+    symbol:,
+    caller_path:,
+    detail:,
+);
+
+local starts_with(s: Str, pfx: Str) -> bool = s.byte_len >= pfx.byte_len
+    && (utf8_byte_slice(s, 0, pfx.byte_len) else #none -> @sentinel "") == pfx;
+
+local ends_with(s: Str, sfx: Str) -> bool = s.byte_len >= sfx.byte_len
+    && (utf8_byte_slice(s, s.byte_len - sfx.byte_len, s.byte_len) else #none -> @sentinel "") == sfx;
+
+local path_clean(p: Str) -> bool {
+    bad_b = loop i {
+        initial .bad = false;
+        while i < p.byte_len && !bad;
+        b = p.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if b == 92 || b == 0 {
+            bad' = true;
+        };
+    }.bad;
+    parts = p.split("/");
+    !bad_b
+        && parts.len >= 4
+        && loop i {
+            initial .ok = true;
+            while i < parts.len && ok;
+            seg = parts[i];
+            if seg == "" || seg == "." || seg == ".." {
+                ok' = false;
+            };
+        }.ok
+}
+
+/// Returns `true` iff [caller_path] is a clean canonical path strictly inside `zed/prelude/rt_core/**` or
+/// `zed/prelude/rt_os/**` (rejects traversal, backslashes, prefix spoofing, and user/compiler code).
+s1_zero_shim_caller_allowed(caller_path: Str) -> bool = (starts_with(caller_path, "zed/prelude/rt_core/")
+    || starts_with(caller_path, "zed/prelude/rt_os/"))
+    && ends_with(caller_path, ".zed")
+    && path_clean(caller_path);
+
+/// Returns `true` iff [target] is Linux native (`x86_64`, `aarch64`, or `riscv64`).
+s1_target_allows_raw_syscall(target: S1ZeroShimTarget) -> bool = target is #linuxX64
+    || target is #linuxArm64
+    || target is #linuxRv64;
+
+local is_x64(t: S1ZeroShimTarget) -> bool = t is #linuxX64 || t is #macosX64 || t is #windowsX64;
+
+local is_arm64(t: S1ZeroShimTarget) -> bool = t is #linuxArm64 || t is #macosArm64 || t is #windowsArm64;
+
+/// Resolves an internal Zero-C-Shim symbol name to its typed [S1ZeroShimIntrinsic], or `#none`.
+s1_parse_zero_shim_intrinsic(symbol: Str) -> #none | #some(S1ZeroShimIntrinsic) = match symbol {
+    "__rt_load_u8" -> #some(#rtLoad(#u8)),
+    "__rt_load_i8" -> #some(#rtLoad(#i8)),
+    "__rt_load_u16" -> #some(#rtLoad(#u16)),
+    "__rt_load_i16" -> #some(#rtLoad(#i16)),
+    "__rt_load_u32" -> #some(#rtLoad(#u32)),
+    "__rt_load_i32" -> #some(#rtLoad(#i32)),
+    "__rt_load_u64" -> #some(#rtLoad(#u64)),
+    "__rt_load_f32" -> #some(#rtLoad(#f32)),
+    "__rt_load_f64" -> #some(#rtLoad(#f64)),
+    "__rt_store_u8" -> #some(#rtStore(#u8)),
+    "__rt_store_i8" -> #some(#rtStore(#i8)),
+    "__rt_store_u16" -> #some(#rtStore(#u16)),
+    "__rt_store_i16" -> #some(#rtStore(#i16)),
+    "__rt_store_u32" -> #some(#rtStore(#u32)),
+    "__rt_store_i32" -> #some(#rtStore(#i32)),
+    "__rt_store_u64" -> #some(#rtStore(#u64)),
+    "__rt_store_f32" -> #some(#rtStore(#f32)),
+    "__rt_store_f64" -> #some(#rtStore(#f64)),
+    "__rt_memcpy" -> #some(#rtMemcpy),
+    "__rt_memmove" -> #some(#rtMemmove),
+    "__rt_memset" -> #some(#rtMemset),
+    "__rt_stack_alloca" -> #some(#rtStackAlloca),
+    "__rt_syscall6" -> #some(#rtSyscall6),
+    "__rt_atomic_fetch_add" -> #some(#rtAtomicFetchAdd),
+    "__rt_atomic_cas" -> #some(#rtAtomicCas),
+    "__rt_pause" -> #some(#rtPause),
+    "__rt_rdtsc" -> #some(#rtRdtsc),
+    "__rt_tls_base" -> #some(#rtTlsBase),
+    _ -> #none,
+};
+
+/// Returns the canonical 1-based family ID (`1..=12`) for [intr].
+s1_zero_shim_family_id(intr: S1ZeroShimIntrinsic) -> int = match intr {
+    #rtLoad(_) -> 1,
+    #rtStore(_) -> 2,
+    #rtMemcpy -> 3,
+    #rtMemmove -> 4,
+    #rtMemset -> 5,
+    #rtStackAlloca -> 6,
+    #rtSyscall6 -> 7,
+    #rtAtomicFetchAdd -> 8,
+    #rtAtomicCas -> 9,
+    #rtPause -> 10,
+    #rtRdtsc -> 11,
+    #rtTlsBase -> 12,
+};
+
+/// Returns the required argument count for [intr].
+s1_zero_shim_arity(intr: S1ZeroShimIntrinsic) -> int = match intr {
+    (#rtLoad(_) | #rtStackAlloca) -> 1,
+    (#rtStore(_) | #rtAtomicFetchAdd) -> 2,
+    (#rtMemcpy | #rtMemmove | #rtMemset | #rtAtomicCas) -> 3,
+    #rtSyscall6 -> 7,
+    (#rtPause | #rtRdtsc | #rtTlsBase) -> 0,
+};
+
+local scalar_bytes(s: S1MemScalar) -> int = match s {
+    (#u8 | #i8) -> 1,
+    (#u16 | #i16) -> 2,
+    (#u32 | #i32 | #f32) -> 4,
+    (#u64 | #f64) -> 8,
+};
+
+local std_arg_regs(t: S1ZeroShimTarget, n: int) -> [Str] {
+    pool = match t {
+        (#linuxX64 | #macosX64) -> ["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        #windowsX64 -> ["rcx", "rdx", "r8", "r9", "rsp+40", "rsp+48"],
+        (#linuxArm64 | #macosArm64 | #windowsArm64) -> ["x0", "x1", "x2", "x3", "x4", "x5"],
+        #linuxRv64 -> ["a0", "a1", "a2", "a3", "a4", "a5"],
+        #wasm32 -> ["p0", "p1", "p2", "p3", "p4", "p5"],
+    };
+    for i in 0..<if n < pool.len { n } else { pool.len } { pool[i] else #outOfBounds -> "" }
+}
+
+local std_ret_reg(t: S1ZeroShimTarget, is_fp: bool, is_void: bool) -> Str = if is_void {
+    "void"
+} else if is_x64(t) { if is_fp { "xmm0" } else { "rax" } } else if is_arm64(t) {
+    if is_fp { "d0" } else { "x0" }
+} else if t == #linuxRv64 { if is_fp { "fa0" } else { "a0" } } else if is_fp { "f64.tos" } else { "i64.tos" };
+
+local mem_mn(t: S1ZeroShimTarget, s: S1MemScalar, st: bool) -> Str {
+    (sz, fp, sg) = (scalar_bytes(s), s is #f32 || s is #f64, s is #i8 || s is #i16 || s is #i32);
+    tag = if fp { if sz == 4 { "f32" } else { "f64" } } else if sz == 1 {
+        if sg { "i8" } else { "u8" }
+    } else if sz == 2 { if sg { "i16" } else { "u16" } } else if sz == 4 {
+        if sg { "i32" } else { "u32" }
+    } else { "u64" };
+    isa = if is_x64(t) { "x64" } else if is_arm64(t) { "arm64" } else if t == #linuxRv64 { "rv64" } else {
+        "wasm32"
+    };
+    isa ++ if st { ".store_" } else { ".load_" } ++ tag
+}
+
+local lower_mem(
+    intr: S1ZeroShimIntrinsic,
+    sym: Str,
+    t: S1ZeroShimTarget,
+    s: S1MemScalar,
+    st: bool,
+) -> S1ZeroShimLowerDesc {
+    (fp, sg) = (s is #f32 || s is #f64, s is #i8 || s is #i16 || s is #i32);
+    bop = if st { if fp { IR[#store_f64] } else { IR[#store_i64] } } else if fp { IR[#load_f64] } else {
+        IR[#load_i64]
+    };
+    S1ZeroShimLowerDesc(
+        intrinsic: intr,
+        family_id: s1_zero_shim_family_id(intr),
+        symbol: sym,
+        target: t,
+        ir_op: if st { #irMemStore } else { #irMemLoad },
+        base_x64_ir_op: bop,
+        arity: if st { 2 } else { 1 },
+        ret_ir_ty: if st { -1 } else if fp { TY[#f64] } else { TY[#i64] },
+        mem_bytes: scalar_bytes(s),
+        is_signed: sg,
+        is_float: fp,
+        has_side_effect: st,
+        clobbers_flags: false,
+        arg_regs: std_arg_regs(t, if st { 2 } else { 1 }),
+        ret_reg: std_ret_reg(t, fp, st),
+        clobber_regs: [],
+        mnemonic: mem_mn(t, s, st),
+        enc_bytes: [],
+        caller_verified: true,
+    )
+}
+
+local lower_syscall6(t: S1ZeroShimTarget) -> S1ZeroShimLowerDesc {
+    (ar, rr, cl, mn, eb) = match t {
+        #linuxX64 -> (
+            ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"],
+            "rax",
+            ["rcx", "r11", "rax"],
+            "syscall",
+            [15, 5],
+        ),
+        #linuxArm64 -> (["x8", "x0", "x1", "x2", "x3", "x4", "x5"], "x0", ["x0"], "svc #0", [1, 0, 0, 212]),
+        _ -> (["a7", "a0", "a1", "a2", "a3", "a4", "a5"], "a0", ["a0"], "ecall", [115, 0, 0, 0]),
+    };
+    S1ZeroShimLowerDesc(
+        intrinsic: #rtSyscall6,
+        family_id: 7,
+        symbol: "__rt_syscall6",
+        target: t,
+        ir_op: #irLinuxSyscall6,
+        base_x64_ir_op: -1,
+        arity: 7,
+        ret_ir_ty: TY[#i64],
+        mem_bytes: 0,
+        is_signed: true,
+        is_float: false,
+        has_side_effect: true,
+        clobbers_flags: is_x64(t),
+        arg_regs: ar,
+        ret_reg: rr,
+        clobber_regs: cl,
+        mnemonic: mn,
+        enc_bytes: eb,
+        caller_verified: true,
+    )
+}
+
+local tls_mn(t: S1ZeroShimTarget) -> (Str, [int]) = match t {
+    #linuxX64 -> ("mov rax, qword ptr fs:[0]", [100, 72, 139, 4, 37, 0, 0, 0, 0]),
+    #macosX64 -> ("mov rax, qword ptr gs:[0]", [101, 72, 139, 4, 37, 0, 0, 0, 0]),
+    #windowsX64 -> ("mov rax, qword ptr gs:[0x58]", [101, 72, 139, 4, 37, 88, 0, 0, 0]),
+    #linuxArm64 -> ("mrs x0, tpidr_el0", [64, 208, 59, 213]),
+    #macosArm64 -> ("mrs x0, tpidrro_el0", [96, 208, 59, 213]),
+    #windowsArm64 -> ("mov x0, x18", [224, 3, 18, 170]),
+    #linuxRv64 -> ("mv a0, tp", [19, 5, 4, 0]),
+    #wasm32 -> ("global.get $__tls_base", [35, 1]),
+};
+
+local other_spec(intr: S1ZeroShimIntrinsic, t: S1ZeroShimTarget) -> (
+    S1ZeroShimIrOp,
+    int,
+    bool,
+    bool,
+    Str,
+    [int],
+    [Str],
+) = match intr {
+    #rtMemcpy -> {
+        (m, e) = if is_x64(t) { ("rep movsb", [243, 164]) } else if t == #wasm32 {
+            ("memory.copy", [252, 10, 0, 0])
+        } else { ("word_bulk_copy", []) };
+        (#irBulkMem, 0, true, is_x64(t), m, e, [])
+    },
+    #rtMemmove -> {
+        (m, e) = if t == #wasm32 { ("memory.copy", [252, 10, 0, 0]) } else { ("overlap_fwd_bwd_copy", []) };
+        (#irBulkMem, 0, true, is_x64(t), m, e, [])
+    },
+    #rtMemset -> {
+        (m, e) = if is_x64(t) { ("rep stosb", [243, 170]) } else if t == #wasm32 {
+            ("memory.fill", [252, 11, 0])
+        } else { ("word_splat_fill", []) };
+        (#irBulkMem, 0, true, is_x64(t), m, e, [])
+    },
+    #rtStackAlloca -> (
+        #irStackAlloca,
+        0,
+        true,
+        is_x64(t),
+        if is_x64(t) { "align16_sub_rsp_probe4k" } else if is_arm64(t) { "align16_sub_sp" } else if t
+            == #linuxRv64 { "addi+andi_-16; sub sp, sp, a0; mv a0, sp" } else { "shadow_sp_sub_align16" },
+        [],
+        [],
+    ),
+    #rtAtomicFetchAdd -> {
+        (m, e) = if is_x64(t) { ("lock xadd qword ptr [arg0], arg1", [240, 72, 15, 193]) } else if is_arm64(
+            t,
+        ) { ("ldaddal x1, x0, [x0]", []) } else if t == #linuxRv64 {
+            ("amoadd.d.aqrl a0, a1, (a0)", [])
+        } else { ("i64.atomic.rmw.add", [254, 31]) };
+        (#irAtomicRmw, 8, true, true, m, e, [])
+    },
+    #rtAtomicCas -> {
+        (m, e, cl) = if is_x64(t) {
+            ("lock cmpxchg qword ptr [arg0], arg2", [240, 72, 15, 177], ["rax"])
+        } else if is_arm64(t) { ("casal x1, x2, [x0]", [], []) } else if t == #linuxRv64 {
+            ("lr.d.aqrl+sc.d.aqrl", [], [])
+        } else { ("i64.atomic.rmw.cmpxchg", [254, 73], []) };
+        (#irAtomicRmw, 8, true, true, m, e, cl)
+    },
+    #rtPause -> {
+        (m, e) = if is_x64(t) { ("pause", [243, 144]) } else if is_arm64(t) {
+            ("yield", [63, 32, 3, 213])
+        } else if t == #linuxRv64 { ("pause", [15, 0, 0, 1]) } else { ("nop", [1]) };
+        (#irCpuHint, 0, true, false, m, e, [])
+    },
+    #rtRdtsc -> {
+        (m, e, cl) = if is_x64(t) {
+            ("rdtsc; shl rdx, 32; or rax, rdx", [15, 49], ["rax", "rdx"])
+        } else if is_arm64(t) { ("mrs x0, cntvct_el0", [64, 224, 59, 213], []) } else if t == #linuxRv64 {
+            ("rdcycle a0", [115, 37, 0, 192], [])
+        } else { ("wasi_clock_time_get", [], []) };
+        (#irCpuCycle, 0, false, false, m, e, cl)
+    },
+    _ -> {
+        (m, e) = tls_mn(t);
+        (#irTlsBase, 0, false, false, m, e, [])
+    },
+};
+
+/// Lowers internal Zero-C-Shim intrinsic [symbol] called from [caller_path] with [arg_count] arguments on
+/// [target], failing closed on non-prelude callers, non-Linux `__rt_syscall6`, unknown symbols, or bad arity.
+s1_lower_zero_shim_intrinsic(caller_path: Str, symbol: Str, arg_count: int, target: S1ZeroShimTarget) -> #ok(
+    S1ZeroShimLowerDesc,
+)
+    | #err(S1ZeroShimErr) = if !s1_zero_shim_caller_allowed(caller_path) {
+    #err(mk_err(e_zero_shim_caller_gate(), symbol, caller_path, "caller outside rt_core/rt_os"))
+} else {
+    match s1_parse_zero_shim_intrinsic(symbol) {
+        #none -> #err(mk_err(e_zero_shim_unknown_intrinsic(), symbol, caller_path, "unknown __rt_*")),
+        #some(intr) -> if arg_count != s1_zero_shim_arity(intr) {
+            #err(mk_err(e_zero_shim_arity(), symbol, caller_path, "argument count mismatch"))
+        } else {
+            match intr {
+                #rtLoad(s) -> #ok(lower_mem(intr, symbol, target, s, false)),
+                #rtStore(s) -> #ok(lower_mem(intr, symbol, target, s, true)),
+                #rtSyscall6 -> if !s1_target_allows_raw_syscall(target) {
+                    #err(
+                        mk_err(
+                            e_zero_shim_syscall_unavailable(),
+                            symbol,
+                            caller_path,
+                            "__rt_syscall6 unavailable on macOS/Windows/WASM",
+                        ),
+                    )
+                } else { #ok(lower_syscall6(target)) },
+                _ -> {
+                    (op, mb, se, cf, mn, eb, cl) = other_spec(intr, target);
+                    (ar, vd) = (s1_zero_shim_arity(intr), intr == #rtPause);
+                    #ok(
+                        S1ZeroShimLowerDesc(
+                            intrinsic: intr,
+                            family_id: s1_zero_shim_family_id(intr),
+                            symbol:,
+                            target:,
+                            ir_op: op,
+                            base_x64_ir_op: -1,
+                            arity: ar,
+                            ret_ir_ty: if vd { -1 } else { TY[#i64] },
+                            mem_bytes: mb,
+                            is_signed: false,
+                            is_float: false,
+                            has_side_effect: se,
+                            clobbers_flags: cf,
+                            arg_regs: std_arg_regs(target, ar),
+                            ret_reg: std_ret_reg(target, false, vd),
+                            clobber_regs: cl,
+                            mnemonic: mn,
+                            enc_bytes: eb,
+                            caller_verified: true,
+                        ),
+                    )
+                },
+            }
+        },
+    }
+};

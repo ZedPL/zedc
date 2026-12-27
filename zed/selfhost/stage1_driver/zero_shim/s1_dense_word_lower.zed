@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) `stage1_driver` word-granularity `@dense [T]` (`W in 1..63`) lowering pass,
+//! static memory-safety verifier, and guard-word-auditing reference executor
+//! (`zed/selfhost/stage1_driver/zero_shim/s1_dense_word_lower.zed`).
+//!
+//! Enforces Chapter 5.9b word-granularity backing invariants:
+//! - `word_bits`: `64` (x64/ARM64/RV64), `32` (WASM32/Cortex-M/RV32), `8` (AVR8).
+//! - Pow2 divisor widths (`W in {1,2,4}` on all targets): `alloc_words = data_words`, `guard_words = 0`.
+//! - Non-pow2 widths: `alloc_words = data_words + 1` (zero guard word) so straddling word reads NEVER read
+//!   unowned memory and writes NEVER touch the guard word.
+
+PortCaps = [];
+
+local type Str = Utf8String;
+
+S1_DENSE_AUX_COMBINED = 2688;
+
+/// Target ISA class for `stage1_driver` `@dense [T]` word-granularity lowering.
+type S1DenseTarget = #s1X64 | #s1Arm64 | #s1Rv64 | #s1Wasm32 | #s1CortexM | #s1Rv32 | #s1Avr8;
+
+/// Selected word-granularity memory access strategy for `(target, elem_bits)`.
+type S1DenseAccessMode = #alignedSingleWord
+    | #unalignedU64Fast
+    | #alignedTwoWordShrd
+    | #alignedTwoWordLdp
+    | #alignedMultiWordStrict
+    | #nativeByteWord;
+
+/// Exact Chapter 5.9b backing geometry and ABI metadata for `@dense [T]`.
+struct S1DenseGeom {
+    target: S1DenseTarget,
+    elem_bits: int,
+    len: int,
+    word_bits: int,
+    word_bytes: int,
+    total_bits: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    has_guard_word: bool,
+    is_pow2_divisor: bool,
+    buffer_align: int,
+    elem_rc: int,
+    aux_flags: int,
+    access_mode: S1DenseAccessMode,
+}
+
+/// Lowered `stage1_driver` word-granularity IR/machine micro-op kind for `@dense` get/set.
+type S1DenseOpKind = #opCheckUniqueRc1
+    | #opLoadWord
+    | #opLoadUnaligned64
+    | #opLoadPair64
+    | #opStoreWord
+    | #opShrU
+    | #opShl
+    | #opShrS
+    | #opShrd64
+    | #opOrShl
+    | #opMaskW
+    | #opSignExtW
+    | #opBitInsert;
+
+/// One lowered word-granularity micro-op over virtual registers `r0..r3` (`r3` = incoming write value).
+struct S1DenseMicroOp { kind: S1DenseOpKind, dst: int, src0: int, src1: int, imm0: int, imm1: int }
+
+/// Lowered word-granularity read or write plan for one `@dense [T]` element access.
+struct S1DenseLowerPlan {
+    target: S1DenseTarget,
+    is_write: bool,
+    is_signed: bool,
+    elem_bits: int,
+    idx: int,
+    access_mode: S1DenseAccessMode,
+    mnemonic_summary: Str,
+    ops: [S1DenseMicroOp],
+}
+
+/// Fail-closed error atoms for `@dense` geometry, lowering, static audit, and execution.
+type S1DenseErr = #errInvalidDenseWidth
+    | #errInvalidDenseLen
+    | #errOutOfBounds
+    | #errNonUniqueRc
+    | #errOobWordAccess
+    | #errGuardWordWrite
+    | #errInvalidReg;
+
+/// Owned backing word buffer with strict guard-word write & OOB read auditing.
+struct S1DenseWordBuf {
+    geom: S1DenseGeom,
+    rc: int,
+    words: [int],
+    word_reads: int,
+    word_writes: int,
+    guard_reads: int,
+    guard_writes: int,
+}
+
+/// Result of executing a lowered [S1DenseLowerPlan] against an [S1DenseWordBuf].
+struct S1DenseExecOut { val: int, buf: S1DenseWordBuf }
+
+local struct ExecSt { regs: [int], buf: S1DenseWordBuf }
+
+local I64_MAX = 9223372036854775807;
+
+local DC_MIN_W = 1;
+
+local DC_MAX_W = 63;
+
+local DC_W64 = 64;
+
+local DC_W32 = 32;
+
+local DC_W8 = 8;
+
+local DC_U64_MAX_W = 57;
+
+local REG_R0 = 0;
+
+local REG_R1 = 1;
+
+local REG_R2 = 2;
+
+local REG_RV = 3;
+
+local lsr64(x: int, s: int) -> int = if s <= 0 { x } else if s >= DC_W64 { 0 } else {
+    bitAnd(shr(x, s), shr(I64_MAX, s - 1))
+};
+
+local asr64(x: int, s: int) -> int = if s <= 0 { x } else if s >= DC_W64 {
+    if x < 0 { -1 } else { 0 }
+} else if x < 0 { bitOr(shr(x, s), bitXor(shr(I64_MAX, s - 1), -1)) } else {
+    bitAnd(shr(x, s), shr(I64_MAX, s - 1))
+};
+
+local shl64(x: int, s: int) -> int = if s <= 0 { x } else if s >= DC_W64 { 0 } else { shl(x, s) };
+
+/// Returns a bitmask with the low [w] (`0..=64`) bits set without signed 64-bit overflow.
+s1_dense_mask(w: int) -> int = if w <= 0 { 0 } else if w >= DC_W64 { -1 } else {
+    shr(I64_MAX, DC_W64 - 1 - w)
+};
+
+/// Sign-extends the low [w] (`1..=63`) bits of [u] to a signed 64-bit integer.
+s1_dense_sign_extend(u: int, w: int) -> int {
+    cw = if w < 1 { 1 } else if w > DC_MAX_W { DC_MAX_W } else { w };
+    m = s1_dense_mask(cw);
+    mu = bitAnd(u, m);
+    if bitAnd(mu, shl64(1, cw - 1)) != 0 { bitOr(mu, bitXor(m, -1)) } else { mu }
+}
+
+/// Returns native backing `word_bits` (`64` x64/ARM64/RV64, `32` WASM32/Cortex-M/RV32, `8` AVR8).
+s1_dense_target_word_bits(target: S1DenseTarget) -> int = match target {
+    (#s1X64 | #s1Arm64 | #s1Rv64) -> DC_W64,
+    (#s1Wasm32 | #s1CortexM | #s1Rv32) -> DC_W32,
+    #s1Avr8 -> DC_W8,
+};
+
+local target_word_shift(target: S1DenseTarget) -> int = match target {
+    (#s1X64 | #s1Arm64 | #s1Rv64) -> 6,
+    (#s1Wasm32 | #s1CortexM | #s1Rv32) -> 5,
+    #s1Avr8 -> 3,
+};
+
+local is_pow2_divisor(w: int, wb: int) -> bool = w > 0 && w <= wb && bitAnd(w, w - 1) == 0;
+
+local pick_access_mode(target: S1DenseTarget, w: int, wb: int) -> S1DenseAccessMode = match target {
+    #s1Avr8 -> if is_pow2_divisor(w, DC_W8) { #alignedSingleWord } else { #nativeByteWord },
+    _ -> if is_pow2_divisor(w, wb) { #alignedSingleWord } else {
+        match target {
+            #s1X64 -> if w <= DC_U64_MAX_W { #unalignedU64Fast } else { #alignedTwoWordShrd },
+            #s1Arm64 -> #alignedTwoWordLdp,
+            _ -> #alignedMultiWordStrict,
+        }
+    },
+};
+
+/// Computes exact Chapter 5.9b word-granularity backing geometry for `(target, elem_bits, len)`.
+s1_dense_compute_geometry(target: S1DenseTarget, elem_bits: int, len: int) -> S1DenseGeom | S1DenseErr {
+    if elem_bits < DC_MIN_W || elem_bits > DC_MAX_W { #errInvalidDenseWidth } else if len < 0 {
+        #errInvalidDenseLen
+    } else {
+        (wb, wsh) = (s1_dense_target_word_bits(target), target_word_shift(target));
+        (wbytes, total_bits) = (shr(wb, 3), len * elem_bits);
+        logical_bytes = if total_bits == 0 { 0 } else { shr(total_bits + 7, 3) };
+        data_words = if total_bits == 0 { 0 } else { shr(total_bits + wb - 1, wsh) };
+        pow2 = is_pow2_divisor(elem_bits, wb);
+        guard_words = if len == 0 || pow2 { 0 } else { 1 };
+        alloc_words = data_words + guard_words;
+        S1DenseGeom(
+            target:,
+            elem_bits:,
+            len:,
+            word_bits: wb,
+            word_bytes: wbytes,
+            total_bits:,
+            logical_bytes:,
+            data_words:,
+            guard_words:,
+            alloc_words:,
+            alloc_bytes: alloc_words * wbytes,
+            has_guard_word: guard_words > 0,
+            is_pow2_divisor: pow2,
+            buffer_align: wbytes,
+            elem_rc: 0,
+            aux_flags: S1_DENSE_AUX_COMBINED,
+            access_mode: pick_access_mode(target, elem_bits, wb),
+        )
+    }
+}
+
+local mk_op(k: S1DenseOpKind, d: int, s0: int, s1: int, i0: int, i1: int) -> S1DenseMicroOp = S1DenseMicroOp(
+    kind: k,
+    dst: d,
+    src0: s0,
+    src1: s1,
+    imm0: i0,
+    imm1: i1,
+);
+
+local lower_multi_word_read(wi: int, bo: int, w: int, wb: int, wsh: int) -> [S1DenseMicroOp] {
+    (r0, r1, span) = (REG_R0, REG_R1, shr(bo + w + wb - 1, wsh));
+    ops = loop k {
+        initial .out = [mk_op(#opLoadWord, r0, 0, 0, wi, 0), mk_op(#opShrU, r0, r0, 0, bo, 0)];
+        while k + 1 < span;
+        kk = k + 1;
+        out*.push(mk_op(#opLoadWord, r1, 0, 0, wi + kk, 0));
+        out*.push(mk_op(#opOrShl, r0, r0, r1, kk * wb - bo, 0));
+    }.out;
+    ops.push(mk_op(#opMaskW, r0, r0, 0, w, 0))
+}
+
+local read_mnemonic_summary(target: S1DenseTarget, mode: S1DenseAccessMode) -> Str = match mode {
+    #alignedSingleWord -> match target {
+        #s1X64 -> "mov+shr+and",
+        #s1Arm64 -> "ldr+lsr+ubfx",
+        #s1Rv64 -> "ld+srl+andi",
+        #s1Wasm32 -> "i32.load.align4+shr_u+and",
+        #s1CortexM -> "ldr.u32+lsr+and",
+        #s1Rv32 -> "lw+srl+and",
+        #s1Avr8 -> "ld+lsr+andi",
+    },
+    #unalignedU64Fast -> "mov_unaligned_u64+shrx+bzhi",
+    #alignedTwoWordShrd -> "2xmov_u64+shrd+bzhi",
+    #alignedTwoWordLdp -> "ldp_u64+lsr+neg+lsl+csel+orr+ubfx",
+    #alignedMultiWordStrict -> "multi_word_aligned+shift_or+and",
+    #nativeByteWord -> "multi_ld_u8+shift_or+andi",
+};
+
+/// Lowers a `@dense [T]` element read (`unsigned` or `signed` two's-complement) at [idx].
+s1_dense_lower_get(geom: S1DenseGeom, idx: int, is_signed: bool) -> S1DenseLowerPlan | S1DenseErr {
+    if idx < 0 || idx >= geom.len { #errOutOfBounds } else {
+        (w, wb, wsh) = (geom.elem_bits, geom.word_bits, target_word_shift(geom.target));
+        bp = idx * w;
+        (wi, bo, r0, r1) = (shr(bp, wsh), bitAnd(bp, wb - 1), REG_R0, REG_R1);
+        base_ops: [S1DenseMicroOp] = match geom.access_mode {
+            #alignedSingleWord -> [
+                mk_op(#opLoadWord, r0, 0, 0, wi, 0),
+                mk_op(#opShrU, r0, r0, 0, bo, 0),
+                mk_op(#opMaskW, r0, r0, 0, w, 0),
+            ],
+            #unalignedU64Fast -> [
+                mk_op(#opLoadUnaligned64, r0, 0, 0, shr(bp, 3), 0),
+                mk_op(#opShrU, r0, r0, 0, bitAnd(bp, 7), 0),
+                mk_op(#opMaskW, r0, r0, 0, w, 0),
+            ],
+            #alignedTwoWordShrd -> [
+                mk_op(#opLoadWord, r0, 0, 0, wi, 0),
+                mk_op(#opLoadWord, r1, 0, 0, wi + 1, 0),
+                mk_op(#opShrd64, r0, r0, r1, bo, 0),
+                mk_op(#opMaskW, r0, r0, 0, w, 0),
+            ],
+            #alignedTwoWordLdp -> [
+                mk_op(#opLoadPair64, r0, r1, 0, wi, 0),
+                mk_op(#opShrd64, r0, r0, r1, bo, 0),
+                mk_op(#opMaskW, r0, r0, 0, w, 0),
+            ],
+            (#alignedMultiWordStrict | #nativeByteWord) -> lower_multi_word_read(wi, bo, w, wb, wsh),
+        };
+        ops = if is_signed { base_ops.push(mk_op(#opSignExtW, r0, r0, 0, w, 0)) } else { base_ops };
+        S1DenseLowerPlan(
+            target: geom.target,
+            is_write: false,
+            is_signed:,
+            elem_bits: w,
+            idx:,
+            access_mode: geom.access_mode,
+            mnemonic_summary: read_mnemonic_summary(geom.target, geom.access_mode),
+            ops:,
+        )
+    }
+}
+
+/// Lowers a unique-owner (`RC == 1`) `@dense [T]` write at [idx], never emitting a store to a guard word.
+s1_dense_lower_set(geom: S1DenseGeom, idx: int) -> S1DenseLowerPlan | S1DenseErr {
+    if idx < 0 || idx >= geom.len { #errOutOfBounds } else {
+        (w, wb, wsh) = (geom.elem_bits, geom.word_bits, target_word_shift(geom.target));
+        bp = idx * w;
+        (wi, bo, r0, r2, rv) = (shr(bp, wsh), bitAnd(bp, wb - 1), REG_R0, REG_R2, REG_RV);
+        ops = loop k {
+            initial .out = [mk_op(#opCheckUniqueRc1, 0, 0, 0, 1, 0)];
+            initial .rem = w;
+            initial .wr = 0;
+            while rem > 0;
+            co = if k == 0 { bo } else { 0 };
+            ch = if rem < wb - co { rem } else { wb - co };
+            sr = if wr == 0 { rv } else { r2 };
+            out1 = if wr > 0 { out.push(mk_op(#opShrU, r2, rv, 0, wr, 0)) } else { out };
+            out' = out1
+                .push(mk_op(#opLoadWord, r0, 0, 0, wi + k, 0))
+                .push(mk_op(#opBitInsert, r0, r0, sr, co, ch))
+                .push(mk_op(#opStoreWord, 0, r0, 0, wi + k, 0));
+            rem' = rem - ch;
+            wr' = wr + ch;
+        }.out;
+        S1DenseLowerPlan(
+            target: geom.target,
+            is_write: true,
+            is_signed: false,
+            elem_bits: w,
+            idx:,
+            access_mode: geom.access_mode,
+            mnemonic_summary: "rc1_guard+aligned_word_rmw_no_guard_store",
+            ops:,
+        )
+    }
+}
+
+/// Statically verifies that [plan] never reads past `geom.alloc_words` and NEVER stores into a guard word.
+s1_dense_verify_plan_safety(geom: S1DenseGeom, plan: S1DenseLowerPlan) -> #ok | S1DenseErr = loop i {
+    initial .res: #ok | S1DenseErr = #ok;
+    while i < plan.ops.len && res is #ok;
+    op = plan.ops[i];
+    res' = match op.kind {
+        #opLoadWord -> if op.imm0 < 0 || op.imm0 >= geom.alloc_words { #errOobWordAccess } else { #ok },
+        #opLoadPair64 -> if op.imm0 < 0 || op.imm0 + 1 >= geom.alloc_words { #errOobWordAccess } else { #ok },
+        #opLoadUnaligned64 -> if op.imm0 < 0 || op.imm0 + 8 > geom.alloc_bytes { #errOobWordAccess } else {
+            #ok
+        },
+        #opStoreWord -> if op.imm0 < 0 || op.imm0 >= geom.alloc_words { #errOobWordAccess } else if op.imm0
+            >= geom.data_words { #errGuardWordWrite } else { #ok },
+        _ -> #ok,
+    };
+}.res;
+
+/// Allocates a zero-initialized [S1DenseWordBuf] with exact owned length `geom.alloc_words` and [rc].
+s1_dense_buf_new(target: S1DenseTarget, elem_bits: int, len: int, rc: int) -> S1DenseWordBuf
+    | S1DenseErr = match s1_dense_compute_geometry(target, elem_bits, len) {
+    (e is S1DenseErr) -> e,
+    geom -> S1DenseWordBuf(
+        geom:,
+        rc:,
+        words: loop i {
+            initial .out: [int] = [];
+            while i < geom.alloc_words;
+            out*.push(0);
+        }.out,
+        word_reads: 0,
+        word_writes: 0,
+        guard_reads: 0,
+        guard_writes: 0,
+    ),
+};
+
+local buf_rd(buf: S1DenseWordBuf, wi: int) -> S1DenseExecOut | S1DenseErr {
+    if wi < 0 || wi >= buf.geom.alloc_words || wi >= buf.words.len { #errOobWordAccess } else {
+        v = bitAnd(buf.words[wi], s1_dense_mask(buf.geom.word_bits));
+        g = if wi >= buf.geom.data_words { 1 } else { 0 };
+        S1DenseExecOut(
+            val: v,
+            buf: buf with { word_reads = buf.word_reads + 1, guard_reads = buf.guard_reads + g },
+        )
+    }
+}
+
+local buf_rd_u64(buf: S1DenseWordBuf, bo: int) -> S1DenseExecOut | S1DenseErr {
+    if bo < 0 || bo + 8 > buf.geom.alloc_bytes { #errOobWordAccess } else {
+        (w0, bi) = (shr(bo, 3), bitAnd(bo, 7));
+        sh = shl(bi, 3);
+        if w0 < 0 || w0 >= buf.words.len { #errOobWordAccess } else if bi == 0 { buf_rd(buf, w0) } else if w0
+            + 1
+            >= buf.words.len { #errOobWordAccess } else {
+            v = bitOr(lsr64(buf.words[w0], sh), shl64(buf.words[w0 + 1], DC_W64 - sh));
+            g = if w0 + 1 >= buf.geom.data_words { 1 } else { 0 };
+            S1DenseExecOut(
+                val: v,
+                buf: buf with { word_reads = buf.word_reads + 1, guard_reads = buf.guard_reads + g },
+            )
+        }
+    }
+}
+
+local buf_wr(buf: S1DenseWordBuf, wi: int, v: int) -> S1DenseWordBuf | S1DenseErr = if wi < 0
+    || wi >= buf.geom.alloc_words
+    || wi >= buf.words.len { #errOobWordAccess } else if wi >= buf.geom.data_words {
+    #errGuardWordWrite
+} else {
+    buf with {
+        words = buf.words.set(wi, bitAnd(v, s1_dense_mask(buf.geom.word_bits))),
+        word_writes = buf.word_writes + 1,
+    }
+};
+
+local exec_alu(regs: [int], op: S1DenseMicroOp) -> [int] | S1DenseErr {
+    n = regs.len;
+    if op.src0 < 0 || op.src0 >= n || op.src1 < 0 || op.src1 >= n || op.dst < 0 || op.dst >= n {
+        #errInvalidReg
+    } else {
+        (a, b) = (regs[op.src0], regs[op.src1]);
+        res = match op.kind {
+            #opShrU -> lsr64(a, op.imm0),
+            #opShl -> shl64(a, op.imm0),
+            #opShrS -> asr64(a, op.imm0),
+            #opShrd64 -> bitOr(lsr64(a, op.imm0), shl64(b, DC_W64 - op.imm0)),
+            #opOrShl -> bitOr(a, shl64(b, op.imm0)),
+            #opMaskW -> bitAnd(a, s1_dense_mask(op.imm0)),
+            #opSignExtW -> s1_dense_sign_extend(a, op.imm0),
+            #opBitInsert -> {
+                m = s1_dense_mask(op.imm1);
+                bitOr(bitAnd(a, bitXor(shl64(m, op.imm0), -1)), shl64(bitAnd(b, m), op.imm0))
+            },
+            _ -> a,
+        };
+        regs.set(op.dst, res)
+    }
+}
+
+local commit_rd(st: ExecSt, dst: int, r: S1DenseExecOut | S1DenseErr) -> ExecSt | S1DenseErr = match r {
+    (e is S1DenseErr) -> e,
+    ok -> if dst >= 0 && dst < st.regs.len { ExecSt(regs: st.regs.set(dst, ok.val), buf: ok.buf) } else {
+        #errInvalidReg
+    },
+};
+
+local step_op(st: ExecSt, op: S1DenseMicroOp) -> ExecSt | S1DenseErr = match op.kind {
+    #opCheckUniqueRc1 -> if st.buf.rc == op.imm0 { st } else { #errNonUniqueRc },
+    #opLoadWord -> commit_rd(st, op.dst, buf_rd(st.buf, op.imm0)),
+    #opLoadUnaligned64 -> commit_rd(st, op.dst, buf_rd_u64(st.buf, op.imm0)),
+    #opLoadPair64 -> match commit_rd(st, op.dst, buf_rd(st.buf, op.imm0)) {
+        (e is S1DenseErr) -> e,
+        st1 -> commit_rd(st1, op.src0, buf_rd(st1.buf, op.imm0 + 1)),
+    },
+    #opStoreWord -> if op.src0 < 0 || op.src0 >= st.regs.len { #errInvalidReg } else {
+        match buf_wr(st.buf, op.imm0, st.regs[op.src0]) { (e is S1DenseErr) -> e, b1 -> st with { buf = b1 } }
+    },
+    _ -> match exec_alu(st.regs, op) { (e is S1DenseErr) -> e, nr -> st with { regs = nr } },
+};
+
+/// Executes lowered [plan] on [buf] with [write_val] in `r3`, enforcing guard-word & bounds safety.
+s1_dense_exec_plan(buf: S1DenseWordBuf, plan: S1DenseLowerPlan, write_val: int) -> S1DenseExecOut
+    | S1DenseErr {
+    fin = loop i {
+        initial .st: ExecSt | S1DenseErr = ExecSt(regs: [0, 0, 0, write_val], buf:);
+        while i < plan.ops.len;
+        st' = match st { (e is S1DenseErr) -> e, ok -> step_op(ok, plan.ops[i]) };
+    }.st;
+    match fin {
+        (e is S1DenseErr) -> e,
+        ok -> S1DenseExecOut(val: ok.regs[REG_R0] else #outOfBounds -> 0, buf: ok.buf),
+    }
+}
+
+/// Returns `true` iff every guard word in [buf] is strictly `0` and `guard_writes == 0`.
+s1_dense_guard_word_clean(buf: S1DenseWordBuf) -> bool = buf.guard_writes == 0
+    && loop i {
+        initial .ok = true;
+        initial .wi = buf.geom.data_words;
+        while wi < buf.geom.alloc_words && wi < buf.words.len && ok;
+        if (buf.words[wi] else #outOfBounds -> 1) != 0 {
+            ok' = false;
+        };
+        wi' = wi + 1;
+    }.ok;
+
+/// Returns `true` iff unused tail bits beyond `total_bits` and all guard words are canonically zero.
+s1_dense_tail_zero_clean(buf: S1DenseWordBuf) -> bool {
+    g = buf.geom;
+    if !s1_dense_guard_word_clean(buf) { false } else if g.data_words == 0 { true } else {
+        rem = bitAnd(g.total_bits, g.word_bits - 1);
+        tw = buf.words[g.data_words - 1] else #outOfBounds -> 0;
+        rem == 0 || lsr64(bitAnd(tw, s1_dense_mask(g.word_bits)), rem) == 0
+    }
+}
+
+/// Extracts canonical little-endian `[0..logical_bytes)` bytes (identical across 64b, 32b, and 8b words).
+s1_dense_extract_logical_bytes(buf: S1DenseWordBuf) -> [int] {
+    g = buf.geom;
+    loop bi {
+        initial .out: [int] = [];
+        while bi < g.logical_bytes;
+        wi = bi div g.word_bytes else #divByZero -> 0;
+        bo = bi mod g.word_bytes else #divByZero -> 0;
+        wval = if wi >= 0 && wi < buf.words.len { buf.words[wi] else #outOfBounds -> 0 } else { 0 };
+        out*.push(bitAnd(lsr64(wval, shl(bo, 3)), 255));
+    }.out
+}
