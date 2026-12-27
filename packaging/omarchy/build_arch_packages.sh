@@ -127,18 +127,36 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'rm -rf "$ZED_ARCH_TMPDIR"' EXIT
 
+CANONICAL_BACKEND_STEMS=(
+  libzed_be_x64
+  libzed_be_arm64
+  libzed_be_riscv64
+  libzed_be_wasm
+  libzed_be_kintex7
+  libzed_be_ptx
+  libzed_be_spirv
+  libzed_be_mcu
+  libzed_os_linux
+  libzed_os_macos
+  libzed_os_windows
+  libzed_os_wasi
+)
+
 build_pkg() {
   local arch="$1"
   local src="${BUNDLE_DIR}/extracted/${arch}-linux"
   local pkgroot="${ZED_ARCH_TMPDIR}/pkgroot_${arch}"
 
   [ -f "${src}/bin/zedc" ] || die "missing zedc binary for ${arch}: ${src}/bin/zedc"
+  [ ! -e "${src}/bin/lib" ] || die "forbidden bin/lib directory present in ${src}/bin/lib"
 
   rm -rf "$pkgroot"
   mkdir -p "${pkgroot}/usr/bin" "${pkgroot}/usr/share/licenses/zedpl-bin"
   install -m755 "${src}/bin/zedc" "${pkgroot}/usr/bin/zedc"
+  local has_cross=0
   if [ -e "${src}/bin/zedc-cross" ]; then
     install -m755 "${src}/bin/zedc-cross" "${pkgroot}/usr/bin/zedc-cross"
+    has_cross=1
   elif [ "$REQUIRE_CROSS" = "1" ]; then
     die "missing zedc-cross binary for ${arch}: ${src}/bin/zedc-cross"
   fi
@@ -165,31 +183,41 @@ build_pkg() {
       fi
     done
   fi
-  if [ "$REQUIRE_BACKENDS" = "1" ] && [ "$has_backends" -ne 1 ]; then
-    die "missing backend dynlibs for ${arch}: ${src}/lib/zed/backends/libzed_*"
+  if [ "$REQUIRE_BACKENDS" = "1" ]; then
+    [ "$has_backends" -eq 1 ] || die "missing backend dynlibs for ${arch}: ${src}/lib/zed/backends/libzed_*"
+    local stem
+    for stem in "${CANONICAL_BACKEND_STEMS[@]}"; do
+      [ -s "${pkgroot}/usr/lib/zed/backends/${stem}.so" ] \
+        || die "missing canonical backend dynlib for ${arch}: ${src}/lib/zed/backends/${stem}.so"
+    done
   fi
+  [ ! -e "${pkgroot}/usr/bin/lib" ] || die "forbidden usr/bin/lib created in pkgroot for ${arch}"
   install -m644 "$LICENSE_PATH" "${pkgroot}/usr/share/licenses/zedpl-bin/LICENSE"
 
   local sz
   sz="$(du -sb "$pkgroot" | cut -f1)"
-  printf '%s\n' \
-    "pkgname = zedpl-bin" \
-    "pkgbase = zedpl-bin" \
-    "pkgver = ${VER}-1" \
-    "pkgdesc = Zed programming language toolchain (zedc, zedc-cross, zedi interpreter/JIT, zedsh shell)" \
-    "url = https://zedpl.org/" \
-    "builddate = $(date +%s)" \
-    "packager = ZedPL Release Bot <release-bot@zedpl.org>" \
-    "size = ${sz}" \
-    "arch = ${arch}" \
-    "license = MIT" \
-    "provides = zedpl" \
-    "provides = zedc" \
-    "provides = zedc-cross" \
-    "provides = zedi" \
-    "provides = zedsh" \
-    "conflict = zedpl" \
-    > "${pkgroot}/.PKGINFO"
+  {
+    printf '%s\n' \
+      "pkgname = zedpl-bin" \
+      "pkgbase = zedpl-bin" \
+      "pkgver = ${VER}-1" \
+      "pkgdesc = Zed programming language toolchain (zedc, zedc-cross, zedi interpreter/JIT, zedsh shell)" \
+      "url = https://zedpl.org/" \
+      "builddate = $(date +%s)" \
+      "packager = ZedPL Release Bot <release-bot@zedpl.org>" \
+      "size = ${sz}" \
+      "arch = ${arch}" \
+      "license = MIT" \
+      "provides = zedpl" \
+      "provides = zedc"
+    if [ "$has_cross" -eq 1 ]; then
+      printf '%s\n' "provides = zedc-cross"
+    fi
+    printf '%s\n' \
+      "provides = zedi" \
+      "provides = zedsh" \
+      "conflict = zedpl"
+  } > "${pkgroot}/.PKGINFO"
 
   cp "$INSTALL_HOOK" "${pkgroot}/.INSTALL"
   local pkgfile="${OUT_DIR}/${arch}/zedpl-bin-${VER}-1-${arch}.pkg.tar.zst"

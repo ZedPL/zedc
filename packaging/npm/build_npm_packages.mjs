@@ -24,19 +24,39 @@ if (!versionArg || !binariesRoot || !outDir) {
   process.exit(2);
 }
 
+const CANONICAL_BACKEND_STEMS = [
+  "libzed_be_x64",
+  "libzed_be_arm64",
+  "libzed_be_riscv64",
+  "libzed_be_wasm",
+  "libzed_be_kintex7",
+  "libzed_be_ptx",
+  "libzed_be_spirv",
+  "libzed_be_mcu",
+  "libzed_os_linux",
+  "libzed_os_macos",
+  "libzed_os_windows",
+  "libzed_os_wasi",
+];
+
 const version = versionArg.replace(/^v/, "");
 const PLATFORMS = [
-  { pkg: "@zedpl/cli-linux-x64", dir: "x86_64-linux", os: "linux", cpu: "x64", ext: "" },
-  { pkg: "@zedpl/cli-linux-arm64", dir: "aarch64-linux", os: "linux", cpu: "arm64", ext: "" },
-  { pkg: "@zedpl/cli-darwin-x64", dir: "x86_64-macos", os: "darwin", cpu: "x64", ext: "" },
-  { pkg: "@zedpl/cli-darwin-arm64", dir: "aarch64-macos", os: "darwin", cpu: "arm64", ext: "" },
-  { pkg: "@zedpl/cli-win32-x64", dir: "x86_64-windows", os: "win32", cpu: "x64", ext: ".exe" },
-  { pkg: "@zedpl/cli-win32-arm64", dir: "aarch64-windows", os: "win32", cpu: "arm64", ext: ".exe" },
+  { pkg: "@zedpl/cli-linux-x64", dir: "x86_64-linux", os: "linux", cpu: "x64", ext: "", dylibExt: ".so" },
+  { pkg: "@zedpl/cli-linux-arm64", dir: "aarch64-linux", os: "linux", cpu: "arm64", ext: "", dylibExt: ".so" },
+  { pkg: "@zedpl/cli-darwin-x64", dir: "x86_64-macos", os: "darwin", cpu: "x64", ext: "", dylibExt: ".dylib" },
+  { pkg: "@zedpl/cli-darwin-arm64", dir: "aarch64-macos", os: "darwin", cpu: "arm64", ext: "", dylibExt: ".dylib" },
+  { pkg: "@zedpl/cli-win32-x64", dir: "x86_64-windows", os: "win32", cpu: "x64", ext: ".exe", dylibExt: ".dll" },
+  { pkg: "@zedpl/cli-win32-arm64", dir: "aarch64-windows", os: "win32", cpu: "arm64", ext: ".exe", dylibExt: ".dll" },
 ];
 
 const optionalDependencies = {};
 
 for (const p of PLATFORMS) {
+  const srcBinLib = path.join(binariesRoot, p.dir, "bin", "lib");
+  if (fs.existsSync(srcBinLib)) {
+    console.error(`build_npm_packages: ERROR: forbidden bin/lib directory present for ${p.pkg}: ${srcBinLib}`);
+    process.exit(1);
+  }
   const pkgDir = path.join(outDir, p.pkg.replace("@zedpl/", "pkg-"));
   const binDir = path.join(pkgDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
@@ -101,6 +121,12 @@ for (const p of PLATFORMS) {
     const backendsDstDir = path.join(pkgDir, "lib", "zed", "backends");
     fs.mkdirSync(backendsDstDir, { recursive: true });
     for (const name of backendEntries) {
+      if (!name.endsWith(p.dylibExt)) {
+        console.error(
+          `build_npm_packages: ERROR: backend dynlib ${name} for ${p.pkg} must end with ${p.dylibExt}`,
+        );
+        process.exit(1);
+      }
       const src = path.join(backendsSrcDir, name);
       const dst = path.join(backendsDstDir, name);
       const st = fs.lstatSync(src);
@@ -115,6 +141,22 @@ for (const p of PLATFORMS) {
         if (!p.ext) fs.chmodSync(dst, 0o755);
       }
     }
+    if (requireBackends) {
+      const stagedSet = new Set(backendEntries);
+      for (const stem of CANONICAL_BACKEND_STEMS) {
+        const expectedFile = `${stem}${p.dylibExt}`;
+        if (!stagedSet.has(expectedFile)) {
+          console.error(
+            `build_npm_packages: ERROR: missing canonical backend dynlib ${expectedFile} for ${p.pkg} in ${backendsSrcDir}`,
+          );
+          process.exit(1);
+        }
+      }
+    }
+  }
+  if (fs.existsSync(path.join(pkgDir, "bin", "lib"))) {
+    console.error(`build_npm_packages: ERROR: forbidden bin/lib created in ${pkgDir}`);
+    process.exit(1);
   }
 
   const manifest = {

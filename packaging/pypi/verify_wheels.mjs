@@ -36,14 +36,29 @@ if (!versionArg || !wheelsDir) {
   process.exit(2);
 }
 
+const CANONICAL_BACKEND_STEMS = [
+  "libzed_be_x64",
+  "libzed_be_arm64",
+  "libzed_be_riscv64",
+  "libzed_be_wasm",
+  "libzed_be_kintex7",
+  "libzed_be_ptx",
+  "libzed_be_spirv",
+  "libzed_be_mcu",
+  "libzed_os_linux",
+  "libzed_os_macos",
+  "libzed_os_windows",
+  "libzed_os_wasi",
+];
+
 const version = versionArg.replace(/^v/, "");
 const EXPECTED = [
-  { tag: "manylinux_2_34_x86_64", ext: "", linuxArch: "x86_64", eMachine: 0x3e, maxGlibc: [2, 34] },
-  { tag: "manylinux_2_34_aarch64", ext: "", linuxArch: "aarch64", eMachine: 0xb7, maxGlibc: [2, 34] },
-  { tag: "macosx_11_0_x86_64", ext: "" },
-  { tag: "macosx_11_0_arm64", ext: "" },
-  { tag: "win_amd64", ext: ".exe" },
-  { tag: "win_arm64", ext: ".exe" },
+  { tag: "manylinux_2_34_x86_64", ext: "", dylibExt: ".so", linuxArch: "x86_64", eMachine: 0x3e, maxGlibc: [2, 34] },
+  { tag: "manylinux_2_34_aarch64", ext: "", dylibExt: ".so", linuxArch: "aarch64", eMachine: 0xb7, maxGlibc: [2, 34] },
+  { tag: "macosx_11_0_x86_64", ext: "", dylibExt: ".dylib" },
+  { tag: "macosx_11_0_arm64", ext: "", dylibExt: ".dylib" },
+  { tag: "win_amd64", ext: ".exe", dylibExt: ".dll" },
+  { tag: "win_arm64", ext: ".exe", dylibExt: ".dll" },
 ];
 
 const CRC_TABLE = new Uint32Array(256);
@@ -257,6 +272,9 @@ try {
     }
     for (const entName of entries.keys()) {
       if (!seenInRecord.has(entName)) fail(`${whlName}: file ${entName} missing from RECORD`);
+      if (/(^|\/)(bin|scripts)\/lib(\/|$)/i.test(entName)) {
+        fail(`${whlName}: forbidden bin/lib or scripts/lib path in wheel: ${entName}`);
+      }
     }
 
     let maxGlibc = null;
@@ -298,7 +316,13 @@ try {
     if (requireBackends && backendEntries.length === 0) {
       fail(`${whlName}: missing packaged orthogonal backend dynlibs under ${dataRoot}/lib/zed/backends/`);
     }
+    const foundBackendNames = new Set();
     for (const beEnt of backendEntries) {
+      const beBase = path.posix.basename(beEnt.name);
+      if (!beBase.endsWith(spec.dylibExt)) {
+        fail(`${whlName}: packaged backend dynlib ${beEnt.name} must end with ${spec.dylibExt}`);
+      }
+      foundBackendNames.add(beBase);
       if (beEnt.data.length === 0) {
         fail(`${whlName}: empty packaged backend dynlib ${beEnt.name}`);
       }
@@ -308,6 +332,14 @@ try {
       if (spec.linuxArch) {
         const ver = checkElfGlibc(whlName, beEnt.name, beEnt.data, spec, tmpDir);
         if (ver && (!maxGlibc || cmpVer(ver, maxGlibc) > 0)) maxGlibc = ver;
+      }
+    }
+    if (requireBackends) {
+      for (const stem of CANONICAL_BACKEND_STEMS) {
+        const expectedFile = `${stem}${spec.dylibExt}`;
+        if (!foundBackendNames.has(expectedFile)) {
+          fail(`${whlName}: missing canonical packaged backend dynlib ${dataRoot}/lib/zed/backends/${expectedFile}`);
+        }
       }
     }
 

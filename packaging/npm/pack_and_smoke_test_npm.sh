@@ -63,8 +63,8 @@ ls -lh "${OUT_TARBALLS_ABS}/platforms" "${OUT_TARBALLS_ABS}/cli"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_OS" in
-  Linux)  NPM_OS="linux"; HOST_OS_TAG="linux" ;;
-  Darwin) NPM_OS="darwin"; HOST_OS_TAG="macos" ;;
+  Linux)  NPM_OS="linux"; HOST_OS_TAG="linux"; HOST_DYLIB_EXT=".so" ;;
+  Darwin) NPM_OS="darwin"; HOST_OS_TAG="macos"; HOST_DYLIB_EXT=".dylib" ;;
   *)      die "unsupported host OS for npm tarball smoke test: ${HOST_OS}" ;;
 esac
 case "$HOST_ARCH" in
@@ -81,6 +81,28 @@ HOST_TGZ_LIST=("${OUT_TARBALLS_ABS}/platforms"/zedpl-cli-"${NPM_OS}"-"${NPM_ARCH
 
 CLI_TGZ="${CLI_TGZ_LIST[0]}"
 HOST_TGZ="${HOST_TGZ_LIST[0]}"
+
+CANONICAL_BACKEND_STEMS=(
+  libzed_be_x64
+  libzed_be_arm64
+  libzed_be_riscv64
+  libzed_be_wasm
+  libzed_be_kintex7
+  libzed_be_ptx
+  libzed_be_spirv
+  libzed_be_mcu
+  libzed_os_linux
+  libzed_os_macos
+  libzed_os_windows
+  libzed_os_wasi
+)
+
+# Verify zero forbidden package/bin/lib entries across ALL 6 packed platform tarballs.
+for plat_tgz in "${OUT_TARBALLS_ABS}/platforms"/*.tgz; do
+  if tar -tzf "$plat_tgz" | grep -Eq '^package/bin/lib(/|$)'; then
+    die "forbidden package/bin/lib path present in ${plat_tgz}"
+  fi
+done
 
 # Verify 0755 execute permission bits are preserved in the packed platform tarball.
 TAR_LISTING="$(tar -tvzf "$HOST_TGZ")"
@@ -111,8 +133,15 @@ CHECK_BACKENDS=0
 HOST_BACKENDS=("${HOST_BIN_DIR}/lib/zed/backends"/libzed_*)
 if [ "$REQUIRE_BACKENDS" = "1" ] || [ "${#HOST_BACKENDS[@]}" -gt 0 ]; then
   CHECK_BACKENDS=1
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/backends/libzed_"; then
-    die "expected package/lib/zed/backends/libzed_* in ${HOST_TGZ}"
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/lib/zed/backends/libzed_"; then
+    die "expected 0755 package/lib/zed/backends/libzed_* in ${HOST_TGZ}"
+  fi
+  if [ "$REQUIRE_BACKENDS" = "1" ]; then
+    for stem in "${CANONICAL_BACKEND_STEMS[@]}"; do
+      if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/lib/zed/backends/${stem}\\${HOST_DYLIB_EXT}$"; then
+        die "expected 0755 package/lib/zed/backends/${stem}${HOST_DYLIB_EXT} in ${HOST_TGZ}"
+      fi
+    done
   fi
 fi
 
@@ -130,6 +159,7 @@ fi
 "$SMOKE_DIR/node_modules/.bin/zedi" --version
 "$SMOKE_DIR/node_modules/.bin/zedsh" --version
 HOST_PKG_DIR="${SMOKE_DIR}/node_modules/@zedpl/cli-${NPM_OS}-${NPM_ARCH}"
+[ ! -e "${HOST_PKG_DIR}/bin/lib" ] || die "installed npm package contains forbidden bin/lib"
 if [ "$CHECK_RT_SHIM" -eq 1 ]; then
   [ -s "${HOST_PKG_DIR}/lib/zed/rt_shim.o" ] || die "installed npm package missing lib/zed/rt_shim.o"
   [ -s "${HOST_PKG_DIR}/share/zed/rt_shim.c" ] || die "installed npm package missing share/zed/rt_shim.c"
@@ -149,5 +179,11 @@ if [ "$CHECK_BACKENDS" -eq 1 ]; then
   for be in "${INSTALLED_BACKENDS[@]}"; do
     [ -s "$be" ] || [ -L "$be" ] || die "installed npm package has empty backend dynlib: ${be}"
   done
+  if [ "$REQUIRE_BACKENDS" = "1" ]; then
+    for stem in "${CANONICAL_BACKEND_STEMS[@]}"; do
+      [ -s "${HOST_PKG_DIR}/lib/zed/backends/${stem}${HOST_DYLIB_EXT}" ] \
+        || die "installed npm package missing canonical backend dynlib: ${stem}${HOST_DYLIB_EXT}"
+    done
+  fi
 fi
 echo "==> Packed and smoke-tested npm tarballs for ${TAG_NAME} (${NPM_OS}-${NPM_ARCH})" >&2

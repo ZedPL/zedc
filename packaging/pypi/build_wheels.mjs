@@ -27,14 +27,29 @@ if (!versionArg || !binariesRoot || !outDir) {
   process.exit(2);
 }
 
+const CANONICAL_BACKEND_STEMS = [
+  "libzed_be_x64",
+  "libzed_be_arm64",
+  "libzed_be_riscv64",
+  "libzed_be_wasm",
+  "libzed_be_kintex7",
+  "libzed_be_ptx",
+  "libzed_be_spirv",
+  "libzed_be_mcu",
+  "libzed_os_linux",
+  "libzed_os_macos",
+  "libzed_os_windows",
+  "libzed_os_wasi",
+];
+
 const version = versionArg.replace(/^v/, "");
 const WHEELS = [
-  { dir: "x86_64-linux", tag: "manylinux_2_34_x86_64", ext: "" },
-  { dir: "aarch64-linux", tag: "manylinux_2_34_aarch64", ext: "" },
-  { dir: "x86_64-macos", tag: "macosx_11_0_x86_64", ext: "" },
-  { dir: "aarch64-macos", tag: "macosx_11_0_arm64", ext: "" },
-  { dir: "x86_64-windows", tag: "win_amd64", ext: ".exe" },
-  { dir: "aarch64-windows", tag: "win_arm64", ext: ".exe" },
+  { dir: "x86_64-linux", tag: "manylinux_2_34_x86_64", ext: "", dylibExt: ".so" },
+  { dir: "aarch64-linux", tag: "manylinux_2_34_aarch64", ext: "", dylibExt: ".so" },
+  { dir: "x86_64-macos", tag: "macosx_11_0_x86_64", ext: "", dylibExt: ".dylib" },
+  { dir: "aarch64-macos", tag: "macosx_11_0_arm64", ext: "", dylibExt: ".dylib" },
+  { dir: "x86_64-windows", tag: "win_amd64", ext: ".exe", dylibExt: ".dll" },
+  { dir: "aarch64-windows", tag: "win_arm64", ext: ".exe", dylibExt: ".dll" },
 ];
 
 const CRC_TABLE = new Uint32Array(256);
@@ -151,6 +166,11 @@ const initPy = Buffer.from(
 );
 
 for (const w of WHEELS) {
+  const srcBinLib = path.join(binariesRoot, w.dir, "bin", "lib");
+  if (fs.existsSync(srcBinLib)) {
+    console.error(`build_wheels: ERROR: forbidden bin/lib directory present for ${w.dir}: ${srcBinLib}`);
+    process.exit(1);
+  }
   const tags = w.tag.split(".").map((t) => `Tag: py3-none-${t}`);
   const wheelMeta = Buffer.from(
     ["Wheel-Version: 1.0", "Generator: zedpl-build-wheels", "Root-Is-Purelib: false", ...tags, ""].join("\n"),
@@ -220,6 +240,10 @@ for (const w of WHEELS) {
     process.exit(1);
   }
   for (const name of backendFiles) {
+    if (!name.endsWith(w.dylibExt)) {
+      console.error(`build_wheels: ERROR: backend dynlib ${name} for ${w.dir} must end with ${w.dylibExt}`);
+      process.exit(1);
+    }
     const src = path.join(backendsSrcDir, name);
     const data = fs.readFileSync(src);
     if (data.length === 0) {
@@ -231,6 +255,18 @@ for (const w of WHEELS) {
       data,
       mode: w.ext ? 0o100644 : 0o100755,
     });
+  }
+  if (requireBackends) {
+    const stagedSet = new Set(backendFiles);
+    for (const stem of CANONICAL_BACKEND_STEMS) {
+      const expectedFile = `${stem}${w.dylibExt}`;
+      if (!stagedSet.has(expectedFile)) {
+        console.error(
+          `build_wheels: ERROR: missing canonical backend dynlib ${expectedFile} for ${w.dir} in ${backendsSrcDir}`,
+        );
+        process.exit(1);
+      }
+    }
   }
 
   const recordLines = entries.map((e) => `${e.name},sha256=${sha256B64Url(e.data)},${e.data.length}`);
