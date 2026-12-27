@@ -31,17 +31,20 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import platform
 import pty
 import re
+import secrets
 import select
 import shutil
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 from pathlib import Path
 from typing import Any
@@ -49,8 +52,66 @@ from typing import Any
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(65536)
 
-DEFAULT_ARCHIVE_PATH = Path("/tmp/z16_libzed_rt_pure.a")
-DEFAULT_START_OBJ_PATH = Path("/tmp/z16_start.o")
+CACHE_MANIFEST_SCHEMA = "zed-zero-shim-cache-v1"
+
+RUNTIME_SOURCE_DIRS: tuple[str, ...] = (
+    "zed/prelude/rt_exports",
+    "zed/prelude/rt_exports_full",
+    "zed/prelude/rt_exports_num",
+    "zed/prelude/rt_exports_bridge",
+    "zed/prelude/rt_kernel",
+    "zed/prelude/rt_kernel_ext",
+    "zed/selfhost/stage1_driver/zero_shim_cli",
+)
+
+ALLOWED_EXTRA_LD_FLAGS: frozenset[str] = frozenset(
+    {
+        "-s",
+        "--strip-all",
+        "-S",
+        "--strip-debug",
+        "--gc-sections",
+        "--no-gc-sections",
+        "--build-id=none",
+        "--as-needed",
+        "--no-as-needed",
+    }
+)
+
+
+def default_private_cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "zed-zero-shim"
+    try:
+        home = Path.home()
+        if home.is_dir() and os.access(home, os.W_OK):
+            return home / ".cache" / "zed-zero-shim"
+    except RuntimeError:
+        pass
+    return Path(tempfile.gettempdir()) / f"zed-zero-shim-{os.getuid()}"
+
+
+def ensure_private_dir(path: Path) -> Path:
+    if path.is_symlink():
+        raise RuntimeError(f"unsafePrivateCacheDir: refusing symlink cache directory `{path}`")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"unsafePrivateCacheDir: `{path}` is not a directory")
+    if st.st_uid != os.getuid():
+        raise RuntimeError(
+            f"unsafePrivateCacheDir: `{path}` owned by uid {st.st_uid}, expected {os.getuid()}"
+        )
+    if (st.st_mode & 0o077) != 0:
+        raise RuntimeError(f"unsafePrivateCacheDir: `{path}` has non-private mode {oct(st.st_mode)}")
+    return path
+
+
+DEFAULT_CACHE_DIR = default_private_cache_dir()
+DEFAULT_ARCHIVE_PATH = DEFAULT_CACHE_DIR / "z16_libzed_rt_pure.a"
+DEFAULT_START_OBJ_PATH = DEFAULT_CACHE_DIR / "z16_start.o"
 
 # Canonical pure-Zed `.zed` runtime modules compiled via `emit-obj` into `libzed_rt_pure.a` (Z6/Z7/Z9/Z11).
 PURE_ARCHIVE_ZED_MODULES: tuple[tuple[str, str], ...] = (
@@ -507,7 +568,13 @@ def is_forbidden_cli_token(token: str) -> bool:
     base = full.rsplit("/", 1)[-1]
     if not full:
         return True
+    if full.startswith("@"):
+        return True
+    if full == "-l" or full.startswith("-l") or full == "--library" or full.startswith("--library="):
+        return True
     if any(sub in base for sub in FORBIDDEN_INPUT_SUBSTRS):
+        return True
+    if "libc_" in base or base == "libm.a" or base.startswith("libm.so"):
         return True
     if full.startswith("-") and (
         "dynamic-linker" in full
@@ -526,6 +593,183 @@ def reject_forbidden_tokens(tokens: list[str]) -> None:
     for tok in tokens:
         if is_forbidden_cli_token(tok):
             raise RuntimeError(f"forbiddenCShimInput: rejected legacy C-shim/libc token `{tok}`")
+
+
+def validate_extra_ld_flags(flags: list[str]) -> None:
+    for tok in flags:
+        if is_forbidden_cli_token(tok):
+            raise RuntimeError(f"forbiddenCShimInput: rejected legacy C-shim/libc token `{tok}`")
+        if tok not in ALLOWED_EXTRA_LD_FLAGS:
+            raise RuntimeError(
+                f"forbiddenLinkerFlag: rejected `{tok}` (only pure non-input linker flags "
+                f"{sorted(ALLOWED_EXTRA_LD_FLAGS)} are permitted)"
+            )
+
+
+def hash_sidecar_path(artifact_path: Path) -> Path:
+    return artifact_path.with_name(artifact_path.name + ".sha256.json")
+
+
+def compute_runtime_inputs_sha256(root: Path, compiler: Path) -> str:
+    h = hashlib.sha256()
+    h.update(f"{CACHE_MANIFEST_SCHEMA}\n".encode("utf-8"))
+    comp_bytes = compiler.resolve().read_bytes()
+    h.update(f"compiler:{len(comp_bytes)}\n".encode("utf-8"))
+    h.update(comp_bytes)
+    for stage, rel in PURE_ARCHIVE_ZED_MODULES:
+        h.update(f"mod:{stage}:{rel}\n".encode("utf-8"))
+    h.update(f"glue:{RT_ELF_GLUE_REL}\ntty:{RT_TTY_EMIT_REL}\n".encode("utf-8"))
+    seen: set[str] = set()
+    zed_files: list[tuple[str, Path]] = []
+    for rel_dir in RUNTIME_SOURCE_DIRS:
+        d = root / rel_dir
+        if not d.is_dir():
+            continue
+        for f in sorted(d.rglob("*.zed")):
+            if f.is_file():
+                rel = f.relative_to(root).as_posix()
+                if rel not in seen:
+                    seen.add(rel)
+                    zed_files.append((rel, f))
+    zed_files.sort(key=lambda item: item[0])
+    for rel, f in zed_files:
+        raw = f.read_bytes()
+        h.update(f"src:{rel}:{len(raw)}\n".encode("utf-8"))
+        h.update(raw)
+    return h.hexdigest()
+
+
+def write_artifact_manifest(artifact_path: Path, inputs_sha256: str) -> str:
+    artifact_sha256 = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    sidecar = hash_sidecar_path(artifact_path)
+    if sidecar.is_symlink():
+        raise RuntimeError(f"unsafeSymlinkPath: refusing to write sidecar symlink `{sidecar}`")
+    payload = json.dumps(
+        {
+            "schema": CACHE_MANIFEST_SCHEMA,
+            "inputs_sha256": inputs_sha256,
+            "artifact_sha256": artifact_sha256,
+        },
+        indent=2,
+    ) + "\n"
+    tmp_sidecar = sidecar.parent / f".{sidecar.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    try:
+        tmp_sidecar.write_text(payload, encoding="utf-8")
+        os.chmod(tmp_sidecar, 0o600)
+        os.replace(tmp_sidecar, sidecar)
+    except BaseException:
+        tmp_sidecar.unlink(missing_ok=True)
+        raise
+    return artifact_sha256
+
+
+def is_cached_artifact_fresh(artifact_path: Path, expected_inputs_sha256: str) -> bool:
+    if artifact_path.is_symlink() or not artifact_path.is_file():
+        return False
+    sidecar = hash_sidecar_path(artifact_path)
+    if sidecar.is_symlink() or not sidecar.is_file():
+        return False
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("schema") != CACHE_MANIFEST_SCHEMA:
+        return False
+    if meta.get("inputs_sha256") != expected_inputs_sha256:
+        return False
+    actual_sha256 = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    return meta.get("artifact_sha256") == actual_sha256
+
+
+def _same_target_path(a: Path, b: Path) -> bool:
+    try:
+        if os.path.realpath(str(a)) == os.path.realpath(str(b)):
+            return True
+    except OSError:
+        pass
+    try:
+        if a.resolve() == b.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def validate_distinct_paths(
+    user_zed: Path,
+    out_exe: Path,
+    archive_path: Path,
+    start_obj: Path,
+    compiler: Path,
+) -> None:
+    if out_exe.is_symlink():
+        raise RuntimeError(f"invalidOutputPath: refusing to overwrite symlink `{out_exe}`")
+    if out_exe.exists() and out_exe.is_dir():
+        raise RuntimeError(f"invalidOutputPath: output path is a directory `{out_exe}`")
+    if archive_path.is_symlink():
+        raise RuntimeError(f"unsafeSymlinkPath: refusing symlink archive path `{archive_path}`")
+    if start_obj.is_symlink():
+        raise RuntimeError(f"unsafeSymlinkPath: refusing symlink start object path `{start_obj}`")
+    protected = (
+        ("user .zed source", user_zed),
+        ("runtime archive", archive_path),
+        ("runtime archive hash sidecar", hash_sidecar_path(archive_path)),
+        ("start object", start_obj),
+        ("start object hash sidecar", hash_sidecar_path(start_obj)),
+        ("compiler", compiler),
+    )
+    for label, target in protected:
+        if _same_target_path(out_exe, target):
+            raise RuntimeError(
+                f"outputPathCollision: output `{out_exe}` must not overwrite {label} `{target}`"
+            )
+    if _same_target_path(archive_path, user_zed):
+        raise RuntimeError(
+            f"outputPathCollision: archive `{archive_path}` must not overwrite user .zed source `{user_zed}`"
+        )
+    if _same_target_path(start_obj, user_zed):
+        raise RuntimeError(
+            f"outputPathCollision: start object `{start_obj}` must not overwrite user .zed source `{user_zed}`"
+        )
+    if _same_target_path(archive_path, start_obj):
+        raise RuntimeError(
+            f"outputPathCollision: archive `{archive_path}` and start object `{start_obj}` must be distinct"
+        )
+
+
+def collect_defined_symbols(obj_path: Path) -> frozenset[str]:
+    syms: set[str] = set()
+    for ln in run_cmd(["nm", "--defined-only", str(obj_path)]).stdout.splitlines():
+        parts = ln.split()
+        if len(parts) >= 3 and parts[1] != "U":
+            syms.add(parts[2])
+    return frozenset(syms)
+
+
+def verify_linker_map_provenance(map_path: Path, allowed_inputs: set[Path]) -> list[str]:
+    loaded: list[str] = []
+    allowed_resolved = {p.resolve() for p in allowed_inputs}
+    for ln in map_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = ln.strip()
+        if stripped.startswith("LOAD "):
+            raw_path = stripped[5:].strip()
+            resolved = Path(raw_path).resolve()
+            if resolved not in allowed_resolved:
+                raise RuntimeError(
+                    f"forbiddenLinkerInput: ld loaded unapproved input `{raw_path}` "
+                    f"(allowed: {sorted(str(p) for p in allowed_resolved)})"
+                )
+            loaded.append(str(resolved))
+    if not loaded:
+        raise RuntimeError(f"forbiddenLinkerInput: linker map `{map_path}` recorded no LOAD entries")
+    return loaded
 
 
 def check_build_prerequisites(compiler: Path, *, require_cc: bool = False, cc_bin: str = "cc") -> None:
@@ -581,19 +825,38 @@ def emit_packed_elf64_via_pure_zed(
     return obj_bytes
 
 
-def emit_crt_free_start_obj(root: Path, compiler: Path, start_obj: Path, work_dir: Path) -> bytes:
+def emit_crt_free_start_obj(
+    root: Path,
+    compiler: Path,
+    start_obj: Path,
+    work_dir: Path,
+    *,
+    inputs_sha256: str | None = None,
+) -> bytes:
+    if start_obj.is_symlink():
+        raise RuntimeError(f"unsafeSymlinkPath: refusing symlink start object `{start_obj}`")
     runner = work_dir / "z16_start_glue_runner.zed"
-    obj_bytes = emit_packed_elf64_via_pure_zed(
-        root, compiler, RT_ELF_GLUE_REL, "emit_start_rt_obj_packed", None, runner, start_obj
-    )
-    defs = {
-        parts[2]
-        for line in run_cmd(["nm", "-g", "--defined-only", str(start_obj)]).stdout.splitlines()
-        if len(parts := line.split()) >= 3
-    }
-    missing = [s for s in REQUIRED_START_EXPORTS if s not in defs]
-    if missing:
-        raise RuntimeError(f"{start_obj}: missing required CRT-free _start symbols: {missing}")
+    start_obj.parent.mkdir(parents=True, exist_ok=True)
+    tmp_start = start_obj.parent / f".{start_obj.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    try:
+        obj_bytes = emit_packed_elf64_via_pure_zed(
+            root, compiler, RT_ELF_GLUE_REL, "emit_start_rt_obj_packed", None, runner, tmp_start
+        )
+        defs = {
+            parts[2]
+            for line in run_cmd(["nm", "-g", "--defined-only", str(tmp_start)]).stdout.splitlines()
+            if len(parts := line.split()) >= 3
+        }
+        missing = [s for s in REQUIRED_START_EXPORTS if s not in defs]
+        if missing:
+            raise RuntimeError(f"{start_obj}: missing required CRT-free _start symbols: {missing}")
+        os.chmod(tmp_start, 0o600)
+        os.replace(tmp_start, start_obj)
+    except BaseException:
+        tmp_start.unlink(missing_ok=True)
+        raise
+    digest = inputs_sha256 or compute_runtime_inputs_sha256(root, compiler)
+    write_artifact_manifest(start_obj, digest)
     return obj_bytes
 
 
@@ -602,8 +865,12 @@ def build_pure_zed_runtime_archive(
     compiler: Path,
     archive_path: Path,
     work_dir: Path,
+    *,
+    inputs_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Builds reusable `/tmp/z16_libzed_rt_pure.a` from Z6/Z7/Z9/Z11/Z16 via `emit-obj` + `ar rcs`."""
+    """Builds reusable pure-Zed runtime archive from Z6/Z7/Z9/Z11/Z16 via `emit-obj` + `ar rcs`."""
+    if archive_path.is_symlink():
+        raise RuntimeError(f"unsafeSymlinkPath: refusing symlink archive path `{archive_path}`")
     obj_dir = work_dir / "archive_objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
     member_paths: list[Path] = []
@@ -638,56 +905,67 @@ def build_pure_zed_runtime_archive(
     member_paths.append(tty_obj)
 
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    if archive_path.exists():
-        archive_path.unlink()
-    run_cmd(["ar", "rcs", str(archive_path), *[str(p) for p in member_paths]], cwd=root)
+    tmp_archive = archive_path.parent / f".{archive_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    try:
+        run_cmd(["ar", "rcs", str(tmp_archive), *[str(p) for p in member_paths]], cwd=root)
 
-    if archive_path.read_bytes()[:8] != b"!<arch>\n":
-        raise RuntimeError(f"{archive_path}: invalid ar magic")
-    members = [
-        ln.strip() for ln in run_cmd(["ar", "t", str(archive_path)]).stdout.splitlines() if ln.strip()
-    ]
-    expected_members = [p.name for p in member_paths]
-    if members != expected_members:
-        raise RuntimeError(f"{archive_path}: ar t mismatch expected={expected_members} got={members}")
-    nm_s = run_cmd(["nm", "-s", str(archive_path)]).stdout
-    if "Archive index:" not in nm_s:
-        raise RuntimeError(f"{archive_path}: missing archive symbol index")
+        if tmp_archive.read_bytes()[:8] != b"!<arch>\n":
+            raise RuntimeError(f"{archive_path}: invalid ar magic")
+        members = [
+            ln.strip() for ln in run_cmd(["ar", "t", str(tmp_archive)]).stdout.splitlines() if ln.strip()
+        ]
+        expected_members = [p.name for p in member_paths]
+        if members != expected_members:
+            raise RuntimeError(f"{archive_path}: ar t mismatch expected={expected_members} got={members}")
+        nm_s = run_cmd(["nm", "-s", str(tmp_archive)]).stdout
+        if "Archive index:" not in nm_s:
+            raise RuntimeError(f"{archive_path}: missing archive symbol index")
 
-    defined_syms = {
-        parts[2]
-        for ln in run_cmd(["nm", "-g", "--defined-only", str(archive_path)]).stdout.splitlines()
-        if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
-    }
-    missing = [s for s in REQUIRED_ARCHIVE_EXPORTS if s not in defined_syms]
-    if missing:
-        raise RuntimeError(f"{archive_path}: missingPureExport: {missing}")
+        defined_syms = {
+            parts[2]
+            for ln in run_cmd(["nm", "-g", "--defined-only", str(tmp_archive)]).stdout.splitlines()
+            if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+        }
+        missing = [s for s in REQUIRED_ARCHIVE_EXPORTS if s not in defined_syms]
+        if missing:
+            raise RuntimeError(f"{archive_path}: missingPureExport: {missing}")
 
-    undef_syms = {
-        parts[1]
-        for ln in run_cmd(["nm", "-u", str(archive_path)]).stdout.splitlines()
-        if len(parts := ln.split()) == 2 and parts[0] == "U"
-    }
-    forbidden_u = sorted(
-        s
-        for s in undef_syms
-        if s in FORBIDDEN_ELF_EXACT_SYMS or any(tok in s.lower() for tok in FORBIDDEN_ELF_SYMBOL_SUBSTRS)
-    )
-    if forbidden_u:
-        raise RuntimeError(f"{archive_path}: forbidden C-shim/libc undefined symbols: {forbidden_u}")
+        undef_syms = {
+            parts[1]
+            for ln in run_cmd(["nm", "-u", str(tmp_archive)]).stdout.splitlines()
+            if len(parts := ln.split()) == 2 and parts[0] == "U"
+        }
+        forbidden_u = sorted(
+            s
+            for s in undef_syms
+            if s in FORBIDDEN_ELF_EXACT_SYMS or any(tok in s.lower() for tok in FORBIDDEN_ELF_SYMBOL_SUBSTRS)
+        )
+        if forbidden_u:
+            raise RuntimeError(f"{archive_path}: forbidden C-shim/libc undefined symbols: {forbidden_u}")
 
+        os.chmod(tmp_archive, 0o600)
+        os.replace(tmp_archive, archive_path)
+    except BaseException:
+        tmp_archive.unlink(missing_ok=True)
+        raise
+
+    digest = inputs_sha256 or compute_runtime_inputs_sha256(root, compiler)
+    artifact_sha256 = write_artifact_manifest(archive_path, digest)
     return {
         "archive_path": str(archive_path),
         "bytes": archive_path.stat().st_size,
         "members": members,
         "defined_global_count": len(defined_syms),
         "required_exports_verified": len(REQUIRED_ARCHIVE_EXPORTS),
+        "inputs_sha256": digest,
+        "artifact_sha256": artifact_sha256,
     }
 
 
 def verify_static_zero_shim_executable(
     exe_path: Path,
     required_syms: tuple[str, ...] = ("_start", "zed_main"),
+    allowed_user_syms: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     hdr = run_cmd(["readelf", "-h", str(exe_path)]).stdout
     for tok in ("ELF64", "EXEC (Executable file)", "X86-64"):
@@ -726,10 +1004,12 @@ def verify_static_zero_shim_executable(
     if missing:
         raise RuntimeError(f"{exe_path}: missing required pure-Zed symbols: {missing}")
 
+    user_syms = allowed_user_syms or frozenset()
     forbidden = sorted(
         s
         for s in all_syms
         if s not in PURE_ZED_AUDIT_PREDICATES
+        and s not in user_syms
         and (
             s in FORBIDDEN_ELF_EXACT_SYMS
             or any(tok in s.lower() for tok in FORBIDDEN_ELF_SYMBOL_SUBSTRS)
@@ -767,23 +1047,34 @@ def build_standalone_zed_executable(
 ) -> dict[str, Any]:
     """Compiles user `.zed` -> `.o` and links static executable with ZERO `cc` / ZERO C shims / ZERO `libc`."""
     flags = list(extra_ld_flags or [])
-    reject_forbidden_tokens(
-        [str(user_zed), str(out_exe), str(archive_path), str(start_obj), *flags]
-    )
+    reject_forbidden_tokens([str(user_zed), str(out_exe), str(archive_path), str(start_obj)])
+    validate_extra_ld_flags(flags)
+    validate_distinct_paths(user_zed, out_exe, archive_path, start_obj, compiler)
     if not user_zed.is_file():
         raise RuntimeError(f"user .zed source not found: {user_zed}")
 
+    if _same_target_path(archive_path.parent, DEFAULT_CACHE_DIR):
+        ensure_private_dir(archive_path.parent)
+    if _same_target_path(start_obj.parent, DEFAULT_CACHE_DIR):
+        ensure_private_dir(start_obj.parent)
+
+    inputs_sha256 = compute_runtime_inputs_sha256(root, compiler)
     ar_info: dict[str, Any] | None = None
-    if rebuild_archive or not archive_path.is_file():
-        ar_info = build_pure_zed_runtime_archive(root, compiler, archive_path, work_dir)
-    if rebuild_archive or not start_obj.is_file():
-        emit_crt_free_start_obj(root, compiler, start_obj, work_dir)
+    if rebuild_archive or not is_cached_artifact_fresh(archive_path, inputs_sha256):
+        ar_info = build_pure_zed_runtime_archive(
+            root, compiler, archive_path, work_dir, inputs_sha256=inputs_sha256
+        )
+    if rebuild_archive or not is_cached_artifact_fresh(start_obj, inputs_sha256):
+        emit_crt_free_start_obj(root, compiler, start_obj, work_dir, inputs_sha256=inputs_sha256)
 
     user_o = work_dir / (user_zed.stem + ".o")
     user_o.parent.mkdir(parents=True, exist_ok=True)
     run_cmd([str(compiler), "emit-obj", str(user_zed), str(user_o)], cwd=root)
+    user_defined_syms = collect_defined_symbols(user_o)
 
     out_exe.parent.mkdir(parents=True, exist_ok=True)
+    tmp_exe = out_exe.parent / f".{out_exe.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    link_map = work_dir / "link.map"
     ld_cmd = [
         "ld",
         "-static",
@@ -792,6 +1083,7 @@ def build_standalone_zed_executable(
         "muldefs",
         "-e",
         "_start",
+        f"-Map={link_map}",
         str(start_obj),
         str(user_o),
         "--start-group",
@@ -799,11 +1091,21 @@ def build_standalone_zed_executable(
         "--end-group",
         *flags,
         "-o",
-        str(out_exe),
+        str(tmp_exe),
     ]
-    run_cmd(ld_cmd, cwd=root)
-    out_exe.chmod(out_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    audit = verify_static_zero_shim_executable(out_exe)
+    try:
+        run_cmd(ld_cmd, cwd=root)
+        loaded_inputs = verify_linker_map_provenance(
+            link_map, {start_obj.resolve(), user_o.resolve(), archive_path.resolve()}
+        )
+        tmp_exe.chmod(tmp_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        audit = verify_static_zero_shim_executable(tmp_exe, allowed_user_syms=user_defined_syms)
+        os.replace(tmp_exe, out_exe)
+    except BaseException:
+        tmp_exe.unlink(missing_ok=True)
+        raise
+    audit["exe"] = str(out_exe)
+    audit["loaded_inputs"] = loaded_inputs
     return {"ld_cmd": ld_cmd, "archive": ar_info, "audit": audit}
 
 
@@ -1035,16 +1337,17 @@ def run_self_test(
     keep_temps: bool,
 ) -> int:
     check_build_prerequisites(compiler, require_cc=True, cc_bin=cc_bin)
-    cleanup_z16_temps()
+    selftest_root = Path(tempfile.mkdtemp(prefix="z16_selftest_"))
     try:
         style_rep = audit_zero_shim_cli_sources(repo_root, compiler, v21_compiler)
 
-        iso_root = Path("/tmp/z16_isolated_repo")
+        iso_root = selftest_root / "isolated_repo"
         iso_rep = create_isolated_copy_deleting_c_shims(repo_root, iso_root)
 
-        work_dir = Path("/tmp/z16_work")
-        archive_path = DEFAULT_ARCHIVE_PATH
-        start_obj = DEFAULT_START_OBJ_PATH
+        work_dir = selftest_root / "work"
+        cache_dir = ensure_private_dir(selftest_root / "cache")
+        archive_path = cache_dir / "z16_libzed_rt_pure.a"
+        start_obj = cache_dir / "z16_start.o"
 
         ar_rep = build_pure_zed_runtime_archive(iso_root, compiler, archive_path, work_dir)
         start_bytes = emit_crt_free_start_obj(iso_root, compiler, start_obj, work_dir)
@@ -1057,7 +1360,7 @@ def run_self_test(
 
         # Build & verify live zed_tty_* + s1_tty_* + Z6/Z9/Z11 proof binary (rc=0)
         tty_zed = work_dir / "z16_live_tty_proof.zed"
-        tty_exe = Path("/tmp/z16_live_tty_proof")
+        tty_exe = selftest_root / "z16_live_tty_proof"
         tty_zed.write_text(LIVE_TTY_PROOF_ZED, encoding="utf-8")
         tty_build = build_standalone_zed_executable(
             iso_root, compiler, tty_zed, tty_exe, archive_path, start_obj, work_dir
@@ -1110,7 +1413,7 @@ def run_self_test(
             )
 
         pty_zed = work_dir / "z16_live_pty_proof.zed"
-        pty_exe = Path("/tmp/z16_live_pty_proof")
+        pty_exe = selftest_root / "z16_live_pty_proof"
         pty_zed.write_text(LIVE_PTY_PROOF_ZED, encoding="utf-8")
         build_standalone_zed_executable(
             iso_root, compiler, pty_zed, pty_exe, archive_path, start_obj, work_dir
@@ -1126,7 +1429,7 @@ def run_self_test(
 
         # Negative exit-code proof binary (rc=73) + fail-closed CLI negative controls
         neg_zed = work_dir / "z16_live_neg73_proof.zed"
-        neg_exe = Path("/tmp/z16_live_neg73_proof")
+        neg_exe = selftest_root / "z16_live_neg73_proof"
         neg_zed.write_text(LIVE_NEG73_PROOF_ZED, encoding="utf-8")
         build_standalone_zed_executable(
             iso_root, compiler, neg_zed, neg_exe, archive_path, start_obj, work_dir
@@ -1153,7 +1456,7 @@ def run_self_test(
         rtg_rep = run_native_rtg_suite(repo_root, compiler, cc_bin, work_dir)
     finally:
         if not keep_temps:
-            cleanup_z16_temps()
+            shutil.rmtree(selftest_root, ignore_errors=True)
 
     summary = {
         "stage": "Z16_PURE_ZED_STANDALONE_BUILD_DRIVER",
@@ -1212,12 +1515,12 @@ def main() -> int:
     parser.add_argument(
         "--archive",
         default=str(DEFAULT_ARCHIVE_PATH),
-        help="Reusable pure-Zed runtime archive path (default: /tmp/z16_libzed_rt_pure.a)",
+        help="Reusable pure-Zed runtime archive path (default: private per-user cache dir)",
     )
     parser.add_argument(
         "--start-obj",
         default=str(DEFAULT_START_OBJ_PATH),
-        help="Pure-Zed CRT-free _start object path (default: /tmp/z16_start.o)",
+        help="Pure-Zed CRT-free _start object path (default: private per-user cache dir)",
     )
     parser.add_argument(
         "--rebuild-archive",
@@ -1248,7 +1551,7 @@ def main() -> int:
         parser.error("provide <source_zed> and -o <out>, or pass --self-test")
 
     check_build_prerequisites(compiler, require_cc=False)
-    work_dir = Path("/tmp/z16_cli_work")
+    work_dir = Path(tempfile.mkdtemp(prefix="z16_cli_work_"))
     try:
         res = build_standalone_zed_executable(
             repo_root,
