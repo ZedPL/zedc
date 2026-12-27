@@ -1,0 +1,276 @@
+//! Compiler binary identity hashing, cache-hit `mop_verify` + UAF checks, and `ZED_CACHE_VERIFY=1` comparison
+//! helpers (`PortCaps = []`) for `stage1_driver.s1_incr_cache` (`E34`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import lower.{UnitImage};
+import mop_verify.{verify_machine_code};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_interior_borrow.{ir_verify_no_interior_uaf};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.s1_incr_cache_io.{Hash120};
+import stage1_driver.types.{CompileErr, FnSig, err_backend};
+
+@foreign("c", "malloc")
+v_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+v_free: (p: i64) -> () | #lost;
+
+@foreign("c", "memset")
+v_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "fopen")
+v_fopen: (path: i64, mode: i64) -> i64 | #lost;
+
+@foreign("c", "fseek")
+v_fseek: (fp: i64, off: i64, whence: i32) -> i32 | #lost;
+
+@foreign("c", "ftell")
+v_ftell: (fp: i64) -> i64 | #lost;
+
+@foreign("c", "fgetc")
+v_fgetc: (fp: i64) -> i32 | #lost;
+
+@foreign("c", "fclose")
+v_fclose: (fp: i64) -> i32 | #lost;
+
+@foreign("c", "s1_self_exe_path")
+v_self_exe: () -> i64 | #lost;
+
+local V_I64_MAX = 9223372036854775807;
+
+local V_I64_NEG_MAX = -9223372036854775807;
+
+local V_U8_MAX = 255;
+
+local V_FULL_HASH_MAX = 262144;
+
+local V_EDGE_WIN = 16384;
+
+local V_SAMPLE_N = 32;
+
+local V_SAMPLE_WIN = 512;
+
+local V_FALLBACK_WIN = 65536;
+
+local clamp_i64(x: int) -> i64 = if x >= V_I64_NEG_MAX && x <= V_I64_MAX then x else 0;
+
+local clamp_u8(b: int) -> i32 = if b >= 0 && b <= V_U8_MAX then b else 0;
+
+local free_nz(p: i64) -> () {
+    if p != 0 {
+        _ = v_free(p) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+/// Allocates a NUL-terminated C string copy of [s] (`0` on allocation failure).
+local alloc_cstr(s: Utf8String) -> i64 {
+    n = s.byte_len;
+    sz = clamp_i64(n + 1);
+    p = if sz <= 0 then 0 else (v_malloc(sz) else #lost -> @sentinel 0);
+    if p <= 0 || p > V_I64_MAX - n {
+        _ = free_nz(p);
+        0
+    } else {
+        ok = loop i {
+            initial .ok = true;
+            while i < n && ok;
+            if (v_memset(clamp_i64(p + i), clamp_u8(s.byte_at(i)), 1) else #lost -> @sentinel 0) == 0 {
+                ok' = false;
+            };
+        }.ok;
+        if !ok {
+            _ = free_nz(p);
+            0
+        } else {
+            _ = v_memset(clamp_i64(p + n), 0, 1) else #lost -> @sentinel 0;
+            p
+        }
+    }
+}
+
+/// Seeks [fp] to [off] and mixes up to [limit] bytes into [st0].
+local hash_fp_window(fp: i64, st0: Hash120, off: int, limit: int) -> Hash120 {
+    if (v_fseek(fp, clamp_i64(off), 0) else #lost -> @sentinel -1) != 0 { st0 } else {
+        loop i {
+            initial .h = st0;
+            initial .eof = false;
+            while i < limit && !eof;
+            ch = v_fgetc(fp) else #lost -> @sentinel -1;
+            if ch < 0 {
+                eof' = true;
+            } else {
+                h' = cio.h120_mix_int(h, ch);
+            };
+        }.h
+    }
+}
+
+/// Opens the running compiler executable binary for reading (`0` if unavailable).
+local open_self_exe_fp() -> i64 {
+    pbuf = alloc_cstr("/proc/self/exe");
+    mbuf = if pbuf == 0 then 0 else alloc_cstr("rb");
+    fp0 = if pbuf != 0 && mbuf != 0 then (v_fopen(pbuf, mbuf) else #lost -> @sentinel 0) else 0;
+    fp = if fp0 != 0 || mbuf == 0 { fp0 } else {
+        ep = v_self_exe() else #lost -> @sentinel 0;
+        if ep > 0 then (v_fopen(ep, mbuf) else #lost -> @sentinel 0) else 0
+    };
+    _ = free_nz(mbuf);
+    _ = free_nz(pbuf);
+    fp
+}
+
+/// Computes a deterministic 120-bit identity hash of the running compiler executable binary (`E34`).
+cache_binary_id_hash() -> Hash120 {
+    fp = open_self_exe_fp();
+    if fp == 0 { cio.h120_mix_str(cio.h120_init(), "zed-self-exe-unavailable") } else {
+        _ = v_fseek(fp, 0, 2) else #lost -> @sentinel -1;
+        fsize = v_ftell(fp) else #lost -> @sentinel -1;
+        h0 = cio.h120_mix_int(cio.h120_mix_str(cio.h120_init(), "zed-self-exe-v1"), fsize);
+        h_fin = if fsize > 0 && fsize <= V_FULL_HASH_MAX { hash_fp_window(fp, h0, 0, fsize) } else if fsize
+            > V_FULL_HASH_MAX {
+            h1 = hash_fp_window(fp, h0, 0, V_EDGE_WIN);
+            span = fsize - V_EDGE_WIN * 2;
+            h2 = loop k {
+                initial .h = h1;
+                while k < V_SAMPLE_N;
+                off = V_EDGE_WIN + span * k div V_SAMPLE_N;
+                h' = hash_fp_window(fp, h, off, V_SAMPLE_WIN);
+            }.h;
+            hash_fp_window(fp, h2, fsize - V_EDGE_WIN, V_EDGE_WIN)
+        } else { hash_fp_window(fp, h0, 0, V_FALLBACK_WIN) };
+        _ = v_fclose(fp) else #lost -> @sentinel -1;
+        h_fin
+    }
+}
+
+/// Returns `true` iff `ZED_CACHE_VERIFY` is set to `"1"`, `"true"`, or `"TRUE"`.
+cache_env_verify() -> bool {
+    v = cio.cache_getenv("ZED_CACHE_VERIFY");
+    v == "1" || v == "true" || v == "TRUE"
+}
+
+/// Verifies a cache-loaded [UnitImage] [u] via `mop_verify` (`verify_machine_code`) before use (`E34`).
+cache_verify_loaded_unit(u: UnitImage, sig: FnSig) -> bool = if sig.is_cryptosafe && !u.cryptosafe {
+    false
+} else {
+    match verify_machine_code(u.code, u.reloc_offs, u.host_features, false, 0, 0) {
+        (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+        _ -> true,
+    }
+};
+
+/// Returns `true` iff two `[int]` arrays have identical length and element values.
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        if gi(a, i, -1) != gi(b, i, -2) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Returns `true` iff two `UnitImage`s are bit-for-bit identical across code, relocs, and metadata.
+cache_unit_images_eq(a: UnitImage, b: UnitImage) -> bool = a.callee_count == b.callee_count
+    && a.spill_slots == b.spill_slots
+    && a.sub_rsp == b.sub_rsp
+    && a.cryptosafe == b.cryptosafe
+    && a.host_features == b.host_features
+    && ints_eq(a.code, b.code)
+    && ints_eq(a.reloc_offs, b.reloc_offs)
+    && ints_eq(a.reloc_kinds, b.reloc_kinds)
+    && ints_eq(a.reloc_syms, b.reloc_syms)
+    && ints_eq(a.reloc_addends, b.reloc_addends);
+
+/// Runs `ir_verify_no_interior_uaf` on every function in `[irs]` so cache hits never bypass UAF checks.
+cache_verify_ws_uaf(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> #ok | CompileErr {
+    st = loop i {
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && i < fns.len && err is #none;
+        if !ir_verify_no_interior_uaf(irs[i], exts, fns.len) {
+            err' = err_backend("interior-pointer UAF detected in `" ++ fns[i].name ++ "`");
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> #ok }
+}
+
+/// Evaluates a cache-hit `.zfc` unit [u] against `mop_verify` and optional `ZED_CACHE_VERIFY=1` fresh
+/// compile.
+cache_check_hit_unit(
+    u: UnitImage,
+    sig: FnSig,
+    verify_mode: bool,
+    fresh_fn: () -> UnitImage | CompileErr,
+) -> UnitImage | #corrupt | CompileErr = if !cache_verify_loaded_unit(u, sig) {
+    #corrupt
+} else if !verify_mode { u } else {
+    match fresh_fn() {
+        #err(e) -> #err(e),
+        fresh -> if cache_unit_images_eq(u, fresh) { u } else {
+            err_backend("ZED_CACHE_VERIFY mismatch for `" ++ sig.name ++ "`")
+        },
+    }
+};
+
+/// Mixes every external symbol referenced by [irf] into [st0].
+local hash_extern_syms_for_fn(st0: Hash120, irf: IrFunc, exts: ExtPool, fns_len: int) -> Hash120 {
+    ext_n = exts.names.len;
+    loop i {
+        initial .h = cio.h120_mix_int(st0, fns_len);
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        is_call = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+        is_sym = op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32];
+        if is_call || is_sym {
+            sym = if is_call then gi(irf.a0, i, -1) else gi(irf.imm, i, -1);
+            eidx = sym - fns_len;
+            if eidx >= 0 && eidx < ext_n {
+                h' = cio.h120_mix_str(cio.h120_mix_int(h, eidx), exts.names[eidx]);
+            };
+        };
+    }.h
+}
+
+/// Computes the deterministic 120-bit content hash for one function [irf] + [sig] at [stage_tag], mixing
+/// [commit_tag], running compiler binary identity [bin_h], target/opt IDs, and RA budgets (`E34`).
+cache_fn_key_hash_ex(
+    commit_tag: Utf8String,
+    target_id: Utf8String,
+    opt_mode: Utf8String,
+    ra_callee: int,
+    ra_caller: int,
+    ra_xmm: int,
+    bin_h: Hash120,
+    stage_tag: Utf8String,
+    irf: IrFunc,
+    sig: FnSig,
+    exts: ExtPool,
+    fns_len: int,
+) -> Hash120 {
+    h0 = cio.h120_mix_int(
+        cio.h120_mix_int(cio.h120_mix_str(cio.h120_init(), commit_tag), bin_h.h0),
+        bin_h.h1,
+    );
+    h1 = cio.h120_mix_str(cio.h120_mix_str(cio.h120_mix_str(h0, target_id), opt_mode), stage_tag);
+    h2 = cio.h120_mix_int(cio.h120_mix_int(cio.h120_mix_int(h1, ra_callee), ra_caller), ra_xmm);
+    h3 = cio.h120_mix_int(
+        cio.h120_mix_int(cio.h120_mix_int(h2, if sig.is_cryptosafe then 1 else 0), sig.init_sec_gpr),
+        sig.init_sec_xmm,
+    );
+    h4 = cio.h120_mix_int(
+        cio.h120_mix_int(cio.h120_mix_int(h3, if irf.cryptosafe then 1 else 0), irf.host_features),
+        irf.num_blocks,
+    );
+    h5 = cio.h120_mix_ints(cio.h120_mix_ints(cio.h120_mix_ints(h4, irf.block_start), irf.block_len), irf.ops);
+    h6 = cio.h120_mix_ints(cio.h120_mix_ints(cio.h120_mix_ints(h5, irf.types), irf.a0), irf.a1);
+    h7 = cio.h120_mix_ints(cio.h120_mix_ints(cio.h120_mix_ints(h6, irf.a2), irf.imm), irf.secret);
+    h8 = cio.h120_mix_ints(
+        cio.h120_mix_ints(cio.h120_mix_ints(h7, irf.call_args), irf.phi_dsts),
+        irf.phi_srcs,
+    );
+    hash_extern_syms_for_fn(h8, irf, exts, fns_len)
+}
