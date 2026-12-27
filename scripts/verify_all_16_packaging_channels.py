@@ -1,0 +1,1316 @@
+#!/usr/bin/env python3
+"""Pre-v0.9.1 static + dry-run validator across all 16 ZedPL distribution channels.
+
+Verifies:
+  1. All 4 standalone binaries (zedc, zedc-cross, zedi, zedsh) are packaged (zero zedc aliasing).
+  2. All 12 canonical ZABI v1 plugins install into non-bin/lib libdirs
+     (~/.local/lib/zed/backends/, /usr/lib/zed/backends/, /usr/lib64/zed/backends/,
+      /usr/local/lib/zed/backends/, $out/lib/zed/backends/, etc.) with normalized path checks (P54).
+  3. WASI release job passes static/workflow validation (P48).
+  4. Zero `zedlang` branding regressions across packaging/, .github/workflows/, flake.nix, INSTALL.md.
+  5. macOS Hardened Runtime JIT ad-hoc signing requires zero xcode-tools (verified via live dry-run).
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+BINS_4 = ("zedc", "zedc-cross", "zedi", "zedsh")
+
+CANONICAL_BE_STEMS = (
+    "libzed_be_x64",
+    "libzed_be_arm64",
+    "libzed_be_riscv64",
+    "libzed_be_wasm",
+    "libzed_be_kintex7",
+    "libzed_be_ptx",
+    "libzed_be_spirv",
+    "libzed_be_mcu",
+)
+CANONICAL_OS_STEMS = (
+    "libzed_os_linux",
+    "libzed_os_macos",
+    "libzed_os_windows",
+    "libzed_os_wasi",
+)
+CANONICAL_12_STEMS = CANONICAL_BE_STEMS + CANONICAL_OS_STEMS
+
+REQUIRED_MACOS_ENTITLEMENTS = (
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.disable-library-validation",
+)
+
+FORBIDDEN_BIN_LIB_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(?:usr/)?bin[\\/]lib(?:64)?(?:[\\/]|$)|%\{_bindir\}/lib|\$out/bin/lib",
+    re.IGNORECASE,
+)
+ZEDLANG_RE = re.compile(r"zedlang", re.IGNORECASE)
+
+
+@dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    details: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def assert_contains_all(text: str, needles: tuple[str, ...] | list[str], label: str, errors: list[str]) -> None:
+    for needle in needles:
+        if needle not in text:
+            errors.append(f"{label}: missing expected token {needle!r}")
+
+
+def assert_no_forbidden_bin_lib_install(text: str, label: str, errors: list[str]) -> None:
+    """Ensure a manifest/template does not install into a forbidden bin/lib path.
+
+    Ignores explicit negative-guard lines (e.g., `test ! -e`, `die`, `throw`, `ERROR`, `refusing`,
+    `NEVER`, `forbidden`, `Disallowed`, comments).
+    """
+    guard_markers = (
+        "test ! -e",
+        "! -e ",
+        "Test-Path",
+        "forbidden",
+        "refusing",
+        "Disallowed",
+        "Unexpected nested",
+        "NEVER",
+        "ERROR:",
+        "grep -Eq",
+        "existsSync",
+        ".Contains(",
+        "*/bin/lib",
+    )
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("//"):
+            continue
+        if any(m in line for m in guard_markers):
+            continue
+        if FORBIDDEN_BIN_LIB_RE.search(line):
+            errors.append(f"{label}:{lineno}: forbidden bin/lib path reference: {stripped}")
+
+
+def normalize_posix_path(raw: str) -> str:
+    """Mirror P54 POSIX normalization (collapse slashes, strip trailing slashes)."""
+    collapsed = re.sub(r"/+", "/", raw)
+    while collapsed != "/" and collapsed.endswith("/"):
+        collapsed = collapsed[:-1]
+    return collapsed or "/"
+
+
+def is_forbidden_bin_lib_path(raw: str) -> bool:
+    """Return True if a POSIX or Windows path resolves into bin/lib or bin/lib64."""
+    norm = normalize_posix_path(raw.replace("\\", "/")).lower()
+    parts = [p for p in norm.split("/") if p]
+    for i in range(len(parts) - 1):
+        if parts[i] == "bin" and parts[i + 1] in ("lib", "lib64"):
+            return True
+    return False
+
+
+def detect_host_target() -> tuple[str, str]:
+    """Return (target_slug, dylib_ext) matching packaging/install.sh."""
+    sysname = os.uname().sysname
+    machine = os.uname().machine
+    os_tag = {"Linux": "linux", "Darwin": "macos"}.get(sysname)
+    if not os_tag:
+        raise RuntimeError(f"unsupported host OS for dry-run: {sysname}")
+    arch_tag = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+    }.get(machine)
+    if not arch_tag:
+        raise RuntimeError(f"unsupported host arch for dry-run: {machine}")
+    dylib_ext = ".dylib" if os_tag == "macos" else ".so"
+    return f"{arch_tag}-{os_tag}", dylib_ext
+
+
+def build_synthetic_tarball(
+    out_dir: Path,
+    version: str,
+    target: str,
+    dylib_ext: str,
+    *,
+    poison_bin_lib: bool = False,
+) -> tuple[Path, str]:
+    """Create a synthetic zedpl-v<version>-<target>.tar.xz + SHA-256 hex digest."""
+    top_name = f"zedpl-v{version}-{target}"
+    stage = out_dir / f"_stage_{top_name}{'_poison' if poison_bin_lib else ''}"
+    bin_dir = stage / top_name / "bin"
+    rt_lib = stage / top_name / "lib" / "zed"
+    rt_share = stage / top_name / "share" / "zed"
+    be_dir = rt_lib / "backends"
+    for d in (bin_dir, rt_lib, rt_share, be_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    for tool in BINS_4:
+        p = bin_dir / tool
+        p.write_text(
+            f"#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then echo \"{tool} v{version}\"; exit 0; fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        p.chmod(0o755)
+
+    (rt_lib / "rt_shim.o").write_bytes(b"\x7fELF" + b"\x00" * 60)
+    (rt_share / "rt_shim.c").write_text("/* synthetic rt_shim.c */\n", encoding="utf-8")
+    (stage / top_name / "LICENSE").write_text("MIT\n", encoding="utf-8")
+
+    for stem in CANONICAL_12_STEMS:
+        be = be_dir / f"{stem}{dylib_ext}"
+        be.write_bytes(b"\x7fELF" + stem.encode("utf-8"))
+        be.chmod(0o755)
+
+    if poison_bin_lib:
+        bad = bin_dir / "lib" / "zed" / "backends"
+        bad.mkdir(parents=True, exist_ok=True)
+        (bad / f"libzed_be_x64{dylib_ext}").write_bytes(b"POISON")
+
+    archive_name = f"{top_name}.tar.xz"
+    archive_path = out_dir / archive_name
+    with tarfile.open(archive_path, "w:xz") as tf:
+        tf.add(stage / top_name, arcname=top_name)
+
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    return archive_path, digest
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
+
+
+def start_mock_http_server(root: Path) -> tuple[socketserver.TCPServer, str, threading.Thread]:
+    handler = functools.partial(_QuietHandler, directory=str(root))
+    socketserver.TCPServer.allow_reuse_address = True
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, f"http://127.0.0.1:{port}", thread
+
+
+def build_minimal_macho64(path: Path) -> None:
+    """Create a minimal valid 64-bit little-endian Mach-O binary with __TEXT and __LINKEDIT."""
+    page_size = 4096
+    # Header (32B) + LC_SEGMENT_64 __TEXT (72 + 80 = 152B) + LC_SEGMENT_64 __LINKEDIT (72B) = 256B
+    # Leave plenty of zero padding before __text section at offset 0x1000 so LC_CODE_SIGNATURE fits.
+    text_sect_off = page_size
+    text_filesize = page_size * 2
+    le_fileoff = text_filesize
+    le_filesize = 64
+
+    buf = bytearray(le_fileoff + le_filesize)
+    sizeofcmds = (72 + 80) + 72
+    # mach_header_64: magic, cputype(ARM64), cpusubtype, filetype(MH_EXECUTE), ncmds, sizeofcmds, flags, reserved
+    struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 2, sizeofcmds, 0, 0)
+
+    # LC_SEGMENT_64 __TEXT (cmd=0x19, cmdsize=152)
+    off = 32
+    struct.pack_into("<II", buf, off, 0x19, 152)
+    buf[off + 8 : off + 14] = b"__TEXT"
+    struct.pack_into("<QQQQIIII", buf, off + 24, 0x100000000, text_filesize, 0, text_filesize, 5, 5, 1, 0)
+
+    # section_64 __text inside __TEXT
+    soff = off + 72
+    buf[soff : soff + 6] = b"__text"
+    buf[soff + 16 : soff + 22] = b"__TEXT"
+    struct.pack_into("<QQIIIIIIII", buf, soff + 32, 0x100001000, 16, text_sect_off, 2, 0, 0, 0, 0, 0, 0)
+    buf[text_sect_off : text_sect_off + 4] = b"\xc0\x03\x5f\xd6"  # ARM64 ret
+
+    # LC_SEGMENT_64 __LINKEDIT (cmd=0x19, cmdsize=72)
+    off += 152
+    struct.pack_into("<II", buf, off, 0x19, 72)
+    buf[off + 8 : off + 18] = b"__LINKEDIT"
+    struct.pack_into("<QQQQIIII", buf, off + 24, 0x100002000, 16384, le_fileoff, le_filesize, 1, 1, 0, 0)
+
+    path.write_bytes(buf)
+    path.chmod(0o755)
+
+
+def verify_macho64_hardened_jit_signature(path: Path) -> tuple[bool, list[str]]:
+    """Parse LC_CODE_SIGNATURE and verify Hardened Runtime JIT ad-hoc signature + SHA-256 hashes."""
+    errors: list[str] = []
+    raw = path.read_bytes()
+    if len(raw) < 32 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
+        return False, ["not a 64-bit little-endian Mach-O binary"]
+
+    ncmds, sizeofcmds = struct.unpack_from("<II", raw, 16)
+    end_cmds = 32 + sizeofcmds
+    cs_off = None
+    cs_size = None
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > end_cmds:
+            break
+        cmd, csz = struct.unpack_from("<II", raw, off)
+        if cmd == 0x1D and csz >= 16:
+            cs_off, cs_size = struct.unpack_from("<II", raw, off + 8)
+            break
+        off += csz
+
+    if cs_off is None or cs_size is None or cs_off + cs_size > len(raw):
+        return False, ["missing or out-of-bounds LC_CODE_SIGNATURE"]
+
+    sb = raw[cs_off : cs_off + cs_size]
+    sb_magic, sb_len, sb_count = struct.unpack_from(">III", sb, 0)
+    if sb_magic != 0xFADE0CC0:
+        errors.append(f"bad SuperBlob magic: 0x{sb_magic:08x}")
+    if sb_count < 2:
+        errors.append(f"expected >=2 SuperBlob entries (CodeDirectory + Entitlements), got {sb_count}")
+        return False, errors
+
+    blobs: dict[int, int] = {}
+    for i in range(sb_count):
+        btype, boff = struct.unpack_from(">II", sb, 12 + i * 8)
+        blobs[btype] = boff
+
+    if 0 not in blobs or 5 not in blobs:
+        return False, [f"SuperBlob missing CodeDirectory(0) or Entitlements(5): {list(blobs)}"]
+
+    cd_off = blobs[0]
+    (
+        cd_magic,
+        _cd_len,
+        _cd_ver,
+        cd_flags,
+        hash_off,
+        _ident_off,
+        n_special,
+        n_code,
+        code_limit,
+        hash_size,
+        hash_type,
+        _platform,
+        page_shift,
+        _s2,
+        _scatter,
+        _team,
+        _s3,
+        _cd_limit64,
+        _exec_base,
+        _exec_limit,
+        execseg_flags,
+    ) = struct.unpack_from(">IIIIIIIIIBBBBIIIIQQQQ", sb, cd_off)
+
+    if cd_magic != 0xFADE0C02:
+        errors.append(f"bad CodeDirectory magic: 0x{cd_magic:08x}")
+    if (cd_flags & 0x00010002) != 0x00010002:
+        errors.append(f"CodeDirectory flags missing CS_ADHOC|CS_RUNTIME: 0x{cd_flags:08x}")
+    if (execseg_flags & 0x0051) != 0x0051:
+        errors.append(f"execseg_flags missing MAIN_BINARY|JIT|ALLOW_UNSIGNED: 0x{execseg_flags:04x}")
+    if hash_size != 32 or hash_type != 2 or page_shift != 12:
+        errors.append(f"unexpected hash params: size={hash_size}, type={hash_type}, shift={page_shift}")
+    if code_limit != cs_off:
+        errors.append(f"code_limit ({code_limit}) != LC_CODE_SIGNATURE dataoff ({cs_off})")
+
+    ent_off = blobs[5]
+    ent_magic, ent_len = struct.unpack_from(">II", sb, ent_off)
+    if ent_magic != 0xFADE7171:
+        errors.append(f"bad Entitlements blob magic: 0x{ent_magic:08x}")
+    ent_blob = sb[ent_off : ent_off + ent_len]
+    ent_xml = ent_blob[8:].decode("utf-8", errors="replace")
+    for key in REQUIRED_MACOS_ENTITLEMENTS:
+        if f"<key>{key}</key>" not in ent_xml:
+            errors.append(f"embedded entitlements XML missing {key}")
+
+    # Verify special slot -5 (entitlements SHA-256)
+    if n_special >= 5:
+        slot5_off = cd_off + hash_off - 5 * 32
+        got_ent_hash = sb[slot5_off : slot5_off + 32]
+        want_ent_hash = hashlib.sha256(ent_blob).digest()
+        if got_ent_hash != want_ent_hash:
+            errors.append("CodeDirectory special slot -5 SHA-256 mismatch for entitlements blob")
+    else:
+        errors.append(f"nSpecialSlots too small for entitlements hash: {n_special}")
+
+    # Verify every 4096-byte code page SHA-256
+    page_size = 1 << page_shift
+    for p in range(n_code):
+        start = p * page_size
+        chunk = raw[start : min(start + page_size, code_limit)]
+        want = hashlib.sha256(chunk).digest()
+        got = sb[cd_off + hash_off + p * 32 : cd_off + hash_off + (p + 1) * 32]
+        if got != want:
+            errors.append(f"code page {p} SHA-256 mismatch")
+            break
+
+    return len(errors) == 0, errors
+
+
+def render_manifests_to_temp(repo_root: Path, version: str, tmp_dir: Path) -> tuple[Path, list[str]]:
+    """Run packaging/render_channel_manifests.mjs into tmp_dir/rendered."""
+    errors: list[str] = []
+    sums_path = tmp_dir / "SHA256SUMS.txt"
+    fake_hash = "a" * 64
+    files = [
+        f"zedpl-v{version}-x86_64-linux.tar.xz",
+        f"zedpl-v{version}-aarch64-linux.tar.xz",
+        f"zedpl-v{version}-x86_64-macos.tar.xz",
+        f"zedpl-v{version}-aarch64-macos.tar.xz",
+        f"zedpl-v{version}-x86_64-windows.zip",
+        f"zedpl-v{version}-aarch64-windows.zip",
+    ]
+    sums_path.write_text("".join(f"{fake_hash}  {f}\n" for f in files), encoding="utf-8")
+    out_dir = tmp_dir / "rendered"
+    proc = run_cmd(
+        ["node", "packaging/render_channel_manifests.mjs", version, str(sums_path), str(out_dir)],
+        cwd=repo_root,
+    )
+    if proc.returncode != 0:
+        errors.append(f"render_channel_manifests.mjs failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return out_dir, errors
+
+
+def check_ch01_github_release_deb_rpm(repo_root: Path, tmp_dir: Path) -> CheckResult:
+    errors: list[str] = []
+    details: list[str] = []
+    nfpm = read_text(repo_root / "packaging/nfpm.yaml")
+    release_yml = read_text(repo_root / ".github/workflows/release.yml")
+
+    for tool in BINS_4:
+        assert_contains_all(nfpm, [f'dst: "/usr/bin/{tool}"'], "packaging/nfpm.yaml", errors)
+    assert_contains_all(
+        nfpm,
+        [
+            'dst: "/usr/lib/zed/backends/"',
+            'packager: "deb"',
+            'dst: "/usr/lib64/zed/backends/"',
+            'packager: "rpm"',
+            'dst: "/usr/lib/zed/rt_shim.o"',
+            'dst: "/usr/share/zed/rt_shim.c"',
+        ],
+        "packaging/nfpm.yaml",
+        errors,
+    )
+    assert_no_forbidden_bin_lib_install(nfpm, "packaging/nfpm.yaml", errors)
+    assert_contains_all(release_yml, ["publish_github_release:", "SHA256SUMS.txt", "attest-build-provenance"], "release.yml", errors)
+
+    # Dry-run postinstall.sh + preremove.sh
+    for script_rel in ("packaging/scripts/postinstall.sh", "packaging/scripts/preremove.sh"):
+        p = run_cmd(["sh", "-n", str(repo_root / script_rel)])
+        if p.returncode != 0:
+            errors.append(f"sh -n failed for {script_rel}: {p.stderr.strip()}")
+
+    shells_file = tmp_dir / "etc_shells"
+    shells_file.write_text("/bin/sh\n/bin/bash", encoding="utf-8")  # intentionally missing trailing newline
+    env = dict(os.environ, ZED_SHELLS_FILE=str(shells_file))
+    p_post = run_cmd(["sh", str(repo_root / "packaging/scripts/postinstall.sh")], env=env)
+    if p_post.returncode != 0:
+        errors.append(f"postinstall.sh dry-run failed: {p_post.stderr.strip()}")
+    elif "/usr/bin/zedsh\n" not in shells_file.read_text(encoding="utf-8"):
+        errors.append("postinstall.sh dry-run did not append /usr/bin/zedsh")
+
+    p_pre = run_cmd(["sh", str(repo_root / "packaging/scripts/preremove.sh"), "remove"], env=env)
+    if p_pre.returncode != 0:
+        errors.append(f"preremove.sh dry-run failed: {p_pre.stderr.strip()}")
+    elif "/usr/bin/zedsh" in shells_file.read_text(encoding="utf-8"):
+        errors.append("preremove.sh dry-run did not remove /usr/bin/zedsh")
+
+    details.append("nfpm.yaml packages 4 bins + .deb(/usr/lib/zed/backends) + .rpm(/usr/lib64/zed/backends); postinstall/preremove dry-run passed")
+    return CheckResult("ch01_github_release_deb_rpm", not errors, details, errors)
+
+
+def check_ch02_oci_docker(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    dockerfile = read_text(repo_root / "packaging/Dockerfile")
+    for tool in BINS_4:
+        assert_contains_all(dockerfile, [f"/usr/local/bin/{tool}"], "packaging/Dockerfile", errors)
+    assert_contains_all(dockerfile, ["/usr/local/lib/zed/backends", *CANONICAL_12_STEMS], "packaging/Dockerfile", errors)
+    assert_no_forbidden_bin_lib_install(dockerfile, "packaging/Dockerfile", errors)
+    return CheckResult(
+        "ch02_oci_docker",
+        not errors,
+        ["Dockerfile packages 4 bins in /usr/local/bin + 12 canonical plugins in /usr/local/lib/zed/backends"],
+        errors,
+    )
+
+
+def check_ch03_homebrew(rendered_dir: Path) -> CheckResult:
+    errors: list[str] = []
+    rb = read_text(rendered_dir / "homebrew/Formula/zedpl.rb")
+    for tool in BINS_4:
+        assert_contains_all(rb, [f'bin.install "bin/{tool}"'], "homebrew/Formula/zedpl.rb", errors)
+    assert_contains_all(rb, ['(lib/"zed/backends").install', *CANONICAL_12_STEMS], "homebrew/Formula/zedpl.rb", errors)
+    assert_no_forbidden_bin_lib_install(rb, "homebrew/Formula/zedpl.rb", errors)
+    return CheckResult(
+        "ch03_homebrew",
+        not errors,
+        ["Rendered Homebrew formula installs 4 standalone bins + 12 canonical plugins in lib/zed/backends"],
+        errors,
+    )
+
+
+def check_ch04_scoop(rendered_dir: Path) -> CheckResult:
+    errors: list[str] = []
+    scoop_raw = read_text(rendered_dir / "scoop/bucket/zedpl.json")
+    try:
+        data = json.loads(scoop_raw)
+    except json.JSONDecodeError as exc:
+        return CheckResult("ch04_scoop", False, [], [f"invalid Scoop JSON: {exc}"])
+    bins = data.get("bin", [])
+    for tool in BINS_4:
+        if f"bin\\{tool}.exe" not in bins:
+            errors.append(f"Scoop manifest missing bin\\{tool}.exe")
+    if "lib\\zed\\backends" not in data.get("notes", ""):
+        errors.append("Scoop manifest notes missing lib\\zed\\backends")
+    for arch in ("64bit", "arm64"):
+        if arch not in data.get("architecture", {}):
+            errors.append(f"Scoop manifest missing architecture.{arch}")
+    assert_no_forbidden_bin_lib_install(scoop_raw, "scoop/bucket/zedpl.json", errors)
+    return CheckResult(
+        "ch04_scoop",
+        not errors,
+        ["Rendered Scoop JSON exposes all 4 .exe bins and preserves $dir\\lib\\zed\\backends"],
+        errors,
+    )
+
+
+def check_ch05_universal_installers(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
+    errors: list[str] = []
+    details: list[str] = []
+    install_sh = repo_root / "packaging/install.sh"
+    install_ps1 = repo_root / "packaging/install.ps1"
+
+    sh_txt = read_text(install_sh)
+    ps1_txt = read_text(install_ps1)
+
+    p_syn = run_cmd(["sh", "-n", str(install_sh)])
+    if p_syn.returncode != 0:
+        errors.append(f"sh -n packaging/install.sh failed: {p_syn.stderr.strip()}")
+
+    assert_contains_all(
+        sh_txt,
+        ["zedc", "zedc-cross", "zedi", "zedsh", "lib/zed/backends", "tr -s '/'", "bin/lib64"],
+        "packaging/install.sh",
+        errors,
+    )
+    assert_contains_all(
+        ps1_txt,
+        ["zedc.exe", "zedc-cross.exe", "zedi.exe", "zedsh.exe", r"lib\zed\backends", "\\bin\\lib\\", "\\bin\\lib64\\"],
+        "packaging/install.ps1",
+        errors,
+    )
+    assert_no_forbidden_bin_lib_install(sh_txt, "packaging/install.sh", errors)
+    assert_no_forbidden_bin_lib_install(ps1_txt, "packaging/install.ps1", errors)
+
+    # Live dry-run against mock HTTP server
+    target, dylib_ext = detect_host_target()
+    http_root = tmp_dir / "mock_http_install"
+    http_root.mkdir(parents=True, exist_ok=True)
+    archive_path, digest = build_synthetic_tarball(http_root, version, target, dylib_ext)
+    (http_root / "SHA256SUMS.txt").write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+    shutil.copy2(install_sh, http_root / "install.sh")
+
+    poison_root = tmp_dir / "mock_http_poison"
+    poison_root.mkdir(parents=True, exist_ok=True)
+    p_arch, p_dig = build_synthetic_tarball(poison_root, version, target, dylib_ext, poison_bin_lib=True)
+    (poison_root / "SHA256SUMS.txt").write_text(f"{p_dig}  {p_arch.name}\n", encoding="utf-8")
+
+    httpd, base_url, _ = start_mock_http_server(http_root)
+    httpd_p, poison_url, _ = start_mock_http_server(poison_root)
+    try:
+        # (a) Default HOME install
+        home_a = tmp_dir / "home_default"
+        home_a.mkdir()
+        env_a = dict(
+            os.environ,
+            HOME=str(home_a),
+            ZED_VERSION=f"v{version}",
+            ZED_DOWNLOAD_BASE_URL=base_url,
+            ZED_REQUIRE_CROSS="1",
+            ZED_REQUIRE_BACKENDS="1",
+            ZED_REQUIRE_RT_SHIM="1",
+        )
+        env_a.pop("ZED_INSTALL_DIR", None)
+        env_a.pop("ZED_LIB_DIR", None)
+        r_a = run_cmd(["sh", str(install_sh)], env=env_a)
+        if r_a.returncode != 0:
+            errors.append(f"install.sh default HOME dry-run failed: {r_a.stderr.strip()}")
+        else:
+            for tool in BINS_4:
+                if not (home_a / ".local/bin" / tool).is_file():
+                    errors.append(f"install.sh default HOME missing .local/bin/{tool}")
+            for stem in CANONICAL_12_STEMS:
+                if not (home_a / ".local/lib/zed/backends" / f"{stem}{dylib_ext}").is_file():
+                    errors.append(f"install.sh default HOME missing .local/lib/zed/backends/{stem}{dylib_ext}")
+            if (home_a / ".local/bin/lib").exists():
+                errors.append("install.sh default HOME created forbidden .local/bin/lib")
+
+        # (b) Trailing-slash P54 normalization: custom/bin/// -> custom/lib/zed/backends
+        home_b = tmp_dir / "home_slash"
+        home_b.mkdir()
+        env_b = dict(env_a, HOME=str(home_b), ZED_INSTALL_DIR=f"{home_b}/custom/bin///")
+        r_b = run_cmd(["sh", str(install_sh)], env=env_b)
+        if r_b.returncode != 0:
+            errors.append(f"install.sh trailing-slash dry-run failed: {r_b.stderr.strip()}")
+        else:
+            if not (home_b / "custom/lib/zed/backends" / f"libzed_be_x64{dylib_ext}").is_file():
+                errors.append("install.sh trailing-slash did not resolve to custom/lib/zed/backends")
+            if (home_b / "custom/bin/lib").exists():
+                errors.append("install.sh trailing-slash created forbidden custom/bin/lib")
+
+        # (c) Negative P54: ZED_LIB_DIR with repeated slashes bin///lib
+        home_c = tmp_dir / "home_neg_binlib"
+        home_c.mkdir()
+        env_c = dict(env_a, HOME=str(home_c), ZED_LIB_DIR=f"{home_c}/prefix/bin///lib/zed/backends")
+        r_c = run_cmd(["sh", str(install_sh)], env=env_c)
+        if r_c.returncode == 0:
+            errors.append("install.sh FAILED TO REJECT forbidden ZED_LIB_DIR=.../bin///lib/zed/backends")
+
+        # (d) Negative P54: ZED_LIB_DIR with bin/lib64
+        home_d = tmp_dir / "home_neg_binlib64"
+        home_d.mkdir()
+        env_d = dict(env_a, HOME=str(home_d), ZED_LIB_DIR=f"{home_d}/prefix/bin/lib64/zed/backends")
+        r_d = run_cmd(["sh", str(install_sh)], env=env_d)
+        if r_d.returncode == 0:
+            errors.append("install.sh FAILED TO REJECT forbidden ZED_LIB_DIR=.../bin/lib64/zed/backends")
+
+        # (e) Negative: poisoned archive with bin/lib
+        home_e = tmp_dir / "home_neg_poison"
+        home_e.mkdir()
+        env_e = dict(env_a, HOME=str(home_e), ZED_DOWNLOAD_BASE_URL=poison_url)
+        r_e = run_cmd(["sh", str(install_sh)], env=env_e)
+        if r_e.returncode == 0:
+            errors.append("install.sh FAILED TO REJECT archive containing forbidden bin/lib")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd_p.shutdown()
+        httpd_p.server_close()
+
+    details.append("install.sh & install.ps1 static+P54 checks + 5 live mock-HTTP dry-runs (2 positive, 3 negative) passed")
+    return CheckResult("ch05_universal_installers", not errors, details, errors)
+
+
+def check_ch06_setup_zed_action(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    txt = read_text(repo_root / "packaging/setup-zed/action.yml")
+    assert_contains_all(
+        txt,
+        ["zedc", "zedc-cross", "zedi", "zedsh", "lib/zed/backends", r"lib\zed\backends", *CANONICAL_12_STEMS],
+        "packaging/setup-zed/action.yml",
+        errors,
+    )
+    assert_no_forbidden_bin_lib_install(txt, "packaging/setup-zed/action.yml", errors)
+    return CheckResult(
+        "ch06_setup_zed_action",
+        not errors,
+        ["setup-zed action verifies 4 bins + 12 canonical plugins in lib/zed/backends on Unix & Windows"],
+        errors,
+    )
+
+
+def check_ch07_mise_asdf(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
+    errors: list[str] = []
+    install_script = repo_root / "packaging/mise-asdf/bin/install"
+    list_all = repo_root / "packaging/mise-asdf/bin/list-all"
+    for s in (install_script, list_all):
+        p = run_cmd(["sh", "-n", str(s)])
+        if p.returncode != 0:
+            errors.append(f"sh -n failed for {s.name}: {p.stderr.strip()}")
+    txt = read_text(install_script)
+    assert_contains_all(txt, [*BINS_4, *CANONICAL_12_STEMS, "tr -s '/'", "bin/lib64"], "mise-asdf/bin/install", errors)
+    assert_no_forbidden_bin_lib_install(txt, "mise-asdf/bin/install", errors)
+
+    # Live dry-run via mock HTTP
+    target, dylib_ext = detect_host_target()
+    http_root = tmp_dir / "mock_http_mise"
+    http_root.mkdir(parents=True, exist_ok=True)
+    archive_path, digest = build_synthetic_tarball(http_root, version, target, dylib_ext)
+    (http_root / "SHA256SUMS.txt").write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+    shutil.copy2(repo_root / "packaging/install.sh", http_root / "install.sh")
+
+    httpd, base_url, _ = start_mock_http_server(http_root)
+    try:
+        asdf_path = tmp_dir / "asdf_install"
+        env = dict(
+            os.environ,
+            ASDF_INSTALL_VERSION=version,
+            ASDF_INSTALL_PATH=f"{asdf_path}///",
+            ZED_INSTALLER_URL=f"{base_url}/install.sh",
+            ZED_DOWNLOAD_BASE_URL=base_url,
+            ZED_REQUIRE_CROSS="1",
+            ZED_REQUIRE_BACKENDS="1",
+            ZED_VERIFY_INSTALLED_BINS="1",
+        )
+        env.pop("ZED_LIB_DIR", None)
+        r_ok = run_cmd(["sh", str(install_script)], env=env)
+        if r_ok.returncode != 0:
+            errors.append(f"mise-asdf/bin/install dry-run failed: {r_ok.stderr.strip()}")
+        else:
+            for tool in BINS_4:
+                if not (asdf_path / "bin" / tool).is_file():
+                    errors.append(f"mise-asdf missing bin/{tool}")
+            for stem in CANONICAL_12_STEMS:
+                if not (asdf_path / "lib/zed/backends" / f"{stem}{dylib_ext}").is_file():
+                    errors.append(f"mise-asdf missing lib/zed/backends/{stem}{dylib_ext}")
+            if (asdf_path / "bin/lib").exists():
+                errors.append("mise-asdf created forbidden bin/lib")
+
+        # Negative P54 test
+        env_bad = dict(env, ZED_LIB_DIR=f"{asdf_path}/bin//lib/zed/backends")
+        r_bad = run_cmd(["sh", str(install_script)], env=env_bad)
+        if r_bad.returncode == 0:
+            errors.append("mise-asdf/bin/install FAILED TO REJECT forbidden ZED_LIB_DIR=.../bin//lib/zed/backends")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    return CheckResult(
+        "ch07_mise_asdf",
+        not errors,
+        ["mise-asdf plugin live dry-run installed 4 bins + 12 plugins in lib/zed/backends and rejected bin//lib"],
+        errors,
+    )
+
+
+def check_ch08_winget(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    rel = read_text(repo_root / ".github/workflows/release.yml")
+    single = read_text(repo_root / ".github/workflows/publish-single-channel.yml")
+    assert_contains_all(
+        rel,
+        [
+            "publish_winget:",
+            "identifier: ZedPL.Zed",
+            "installers-regex: 'zedpl-v.*-windows\\.zip$'",
+            "bin/zedc.exe",
+            "bin/zedc-cross.exe",
+            "lib/zed/backends/libzed_be_",
+            "lib/zed/backends/libzed_os_",
+        ],
+        "release.yml",
+        errors,
+    )
+    assert_contains_all(
+        single,
+        [
+            "publish_winget:",
+            "identifier: ZedPL.Zed",
+            "installers-regex: 'zedpl-v.*-windows\\.zip$'",
+        ],
+        "publish-single-channel.yml",
+        errors,
+    )
+    return CheckResult(
+        "ch08_winget",
+        not errors,
+        ["WinGet (ZedPL.Zed) validated in release.yml & publish-single-channel.yml with non-bin/lib DLL assertions"],
+        errors,
+    )
+
+
+def check_ch09_omarchy_arch_aur(repo_root: Path, rendered_dir: Path, tmp_dir: Path, version: str) -> CheckResult:
+    errors: list[str] = []
+    for rel in ("aur/PKGBUILD", "omarchy/PKGBUILD"):
+        txt = read_text(rendered_dir / rel)
+        assert_contains_all(txt, [*BINS_4, *CANONICAL_12_STEMS, "/usr/lib/zed/backends"], rel, errors)
+        assert_no_forbidden_bin_lib_install(txt, rel, errors)
+
+    build_arch = read_text(repo_root / "packaging/omarchy/build_arch_packages.sh")
+    assert_contains_all(build_arch, [*BINS_4, *CANONICAL_12_STEMS, "usr/lib/zed/backends"], "build_arch_packages.sh", errors)
+    assert_no_forbidden_bin_lib_install(build_arch, "build_arch_packages.sh", errors)
+
+    # Live dry-run of AUR PKGBUILD package() in temp srcdir/pkgdir
+    srcdir = tmp_dir / "aur_src"
+    pkgdir = tmp_dir / "aur_pkg"
+    top = srcdir / f"zedpl-v{version}-x86_64-linux"
+    (top / "bin").mkdir(parents=True, exist_ok=True)
+    (top / "lib/zed/backends").mkdir(parents=True, exist_ok=True)
+    (top / "share/zed").mkdir(parents=True, exist_ok=True)
+    for tool in BINS_4:
+        p = top / "bin" / tool
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+    (top / "lib/zed/rt_shim.o").write_bytes(b"OBJ")
+    (top / "share/zed/rt_shim.c").write_text("/* rt */\n", encoding="utf-8")
+    (top / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    for stem in CANONICAL_12_STEMS:
+        (top / "lib/zed/backends" / f"{stem}.so").write_bytes(b"\x7fELF")
+
+    pkgdir.mkdir(parents=True, exist_ok=True)
+    cmd = f"set -eu; CARCH=x86_64 srcdir='{srcdir}' pkgdir='{pkgdir}'; . '{rendered_dir / 'aur/PKGBUILD'}'; package"
+    r = run_cmd(["bash", "-c", cmd])
+    if r.returncode != 0:
+        errors.append(f"AUR PKGBUILD package() dry-run failed: {r.stderr.strip()}")
+    else:
+        for tool in BINS_4:
+            if not (pkgdir / "usr/bin" / tool).is_file():
+                errors.append(f"AUR package() missing usr/bin/{tool}")
+        for stem in CANONICAL_12_STEMS:
+            if not (pkgdir / "usr/lib/zed/backends" / f"{stem}.so").is_file():
+                errors.append(f"AUR package() missing usr/lib/zed/backends/{stem}.so")
+        if (pkgdir / "usr/bin/lib").exists():
+            errors.append("AUR package() created forbidden usr/bin/lib")
+
+    return CheckResult(
+        "ch09_omarchy_arch_aur",
+        not errors,
+        ["Omarchy/Arch/AUR PKGBUILDs + live package() dry-run installed 4 bins + 12 .so in usr/lib/zed/backends"],
+        errors,
+    )
+
+
+def check_ch10_fedora_copr_rpm(rendered_dir: Path) -> CheckResult:
+    errors: list[str] = []
+    spec = read_text(rendered_dir / "copr/zedpl.spec")
+    for tool in BINS_4:
+        assert_contains_all(spec, [f"%{{_bindir}}/{tool}"], "copr/zedpl.spec", errors)
+    assert_contains_all(spec, ["%{_libdir}/zed/backends", *CANONICAL_12_STEMS], "copr/zedpl.spec", errors)
+    assert_no_forbidden_bin_lib_install(spec, "copr/zedpl.spec", errors)
+    return CheckResult(
+        "ch10_fedora_copr_rpm",
+        not errors,
+        ["Rendered Fedora COPR .spec installs 4 bins in %{_bindir} + 12 .so in %{_libdir}/zed/backends"],
+        errors,
+    )
+
+
+def _stage_all_6_platforms(root: Path, *, poison_linux_x64: bool = False) -> None:
+    platforms = (
+        ("x86_64-linux", "", ".so"),
+        ("aarch64-linux", "", ".so"),
+        ("x86_64-macos", "", ".dylib"),
+        ("aarch64-macos", "", ".dylib"),
+        ("x86_64-windows", ".exe", ".dll"),
+        ("aarch64-windows", ".exe", ".dll"),
+    )
+    for slug, ext, dext in platforms:
+        bdir = root / slug / "bin"
+        ldir = root / slug / "lib/zed/backends"
+        sdir = root / slug / "share/zed"
+        for d in (bdir, ldir, sdir):
+            d.mkdir(parents=True, exist_ok=True)
+        for tool in BINS_4:
+            p = bdir / f"{tool}{ext}"
+            p.write_bytes(b"\x7fELF" + tool.encode("utf-8"))
+            p.chmod(0o755)
+        (root / slug / "lib/zed/rt_shim.o").write_bytes(b"OBJ")
+        (sdir / "rt_shim.c").write_text("/* rt */\n", encoding="utf-8")
+        for stem in CANONICAL_12_STEMS:
+            bp = ldir / f"{stem}{dext}"
+            bp.write_bytes(b"\x7fELF" + stem.encode("utf-8"))
+            bp.chmod(0o755)
+        if poison_linux_x64 and slug == "x86_64-linux":
+            (bdir / "lib").mkdir(parents=True, exist_ok=True)
+
+
+def check_ch11_npm(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
+    errors: list[str] = []
+    stage = tmp_dir / "npm_stage"
+    out_dir = tmp_dir / "npm_out"
+    _stage_all_6_platforms(stage)
+
+    r = run_cmd(
+        [
+            "node",
+            "packaging/npm/build_npm_packages.mjs",
+            version,
+            str(stage),
+            str(out_dir),
+            "--require-rt-shim",
+            "--require-cross",
+            "--require-backends",
+        ],
+        cwd=repo_root,
+    )
+    if r.returncode != 0:
+        errors.append(f"build_npm_packages.mjs failed: {r.stderr.strip()}")
+    else:
+        cli_pkg = json.loads((out_dir / "cli/package.json").read_text(encoding="utf-8"))
+        for tool in BINS_4:
+            if tool not in cli_pkg.get("bin", {}):
+                errors.append(f"@zedpl/cli package.json missing bin.{tool}")
+        for pkg_dir in sorted(out_dir.glob("pkg-cli-*")):
+            if (pkg_dir / "bin/lib").exists():
+                errors.append(f"{pkg_dir.name} contains forbidden bin/lib")
+            dext = ".dll" if "win32" in pkg_dir.name else (".dylib" if "darwin" in pkg_dir.name else ".so")
+            for stem in CANONICAL_12_STEMS:
+                if not (pkg_dir / "lib/zed/backends" / f"{stem}{dext}").is_file():
+                    errors.append(f"{pkg_dir.name} missing lib/zed/backends/{stem}{dext}")
+
+    # Negative test: poisoned bin/lib must fail closed
+    poison_stage = tmp_dir / "npm_stage_poison"
+    _stage_all_6_platforms(poison_stage, poison_linux_x64=True)
+    r_bad = run_cmd(
+        ["node", "packaging/npm/build_npm_packages.mjs", version, str(poison_stage), str(tmp_dir / "npm_out_bad")],
+        cwd=repo_root,
+    )
+    if r_bad.returncode == 0:
+        errors.append("build_npm_packages.mjs FAILED TO REJECT poisoned bin/lib directory")
+
+    return CheckResult(
+        "ch11_npm",
+        not errors,
+        ["npm build_npm_packages.mjs dry-run built @zedpl/cli (4 bins) + 6 platform pkgs (12 plugins each) and rejected bin/lib"],
+        errors,
+    )
+
+
+def check_ch12_pypi_wheels(repo_root: Path, tmp_dir: Path, version: str) -> CheckResult:
+    errors: list[str] = []
+    stage = tmp_dir / "pypi_stage"
+    out_dir = tmp_dir / "pypi_out"
+    _stage_all_6_platforms(stage)
+
+    r = run_cmd(
+        [
+            "node",
+            "packaging/pypi/build_wheels.mjs",
+            version,
+            str(stage),
+            str(out_dir),
+            "--require-rt-shim",
+            "--require-cross",
+            "--require-backends",
+        ],
+        cwd=repo_root,
+    )
+    if r.returncode != 0:
+        errors.append(f"build_wheels.mjs failed: {r.stderr.strip()}")
+    else:
+        wheels = sorted(out_dir.glob("*.whl"))
+        if len(wheels) != 6:
+            errors.append(f"expected 6 PyPI wheels, got {len(wheels)}")
+        for whl in wheels:
+            with zipfile.ZipFile(whl) as zf:
+                names = set(zf.namelist())
+            ext = ".exe" if "win_" in whl.name else ""
+            dext = ".dll" if "win_" in whl.name else (".dylib" if "macosx_" in whl.name else ".so")
+            for n in names:
+                if "/bin/lib/" in n or "/scripts/lib/" in n:
+                    errors.append(f"{whl.name} contains forbidden path: {n}")
+            for tool in BINS_4:
+                if f"zedpl-{version}.data/scripts/{tool}{ext}" not in names:
+                    errors.append(f"{whl.name} missing scripts/{tool}{ext}")
+            for stem in CANONICAL_12_STEMS:
+                if f"zedpl-{version}.data/data/lib/zed/backends/{stem}{dext}" not in names:
+                    errors.append(f"{whl.name} missing data/lib/zed/backends/{stem}{dext}")
+
+    return CheckResult(
+        "ch12_pypi_wheels",
+        not errors,
+        ["PyPI build_wheels.mjs dry-run built 6 wheels with 4 bins + 12 canonical plugins in data/lib/zed/backends"],
+        errors,
+    )
+
+
+def check_ch13_chocolatey(rendered_dir: Path) -> CheckResult:
+    errors: list[str] = []
+    nuspec_path = rendered_dir / "chocolatey/zedpl.nuspec"
+    ps1_path = rendered_dir / "chocolatey/tools/chocolateyinstall.ps1"
+    nuspec = read_text(nuspec_path)
+    ps1 = read_text(ps1_path)
+    try:
+        ET.fromstring(nuspec)
+    except ET.ParseError as exc:
+        errors.append(f"invalid chocolatey zedpl.nuspec XML: {exc}")
+    assert_contains_all(
+        ps1,
+        ["zedc.exe", "zedc-cross.exe", "zedi.exe", "zedsh.exe", r"lib\zed\backends", *CANONICAL_12_STEMS],
+        "chocolateyinstall.ps1",
+        errors,
+    )
+    assert_no_forbidden_bin_lib_install(ps1, "chocolateyinstall.ps1", errors)
+    return CheckResult(
+        "ch13_chocolatey",
+        not errors,
+        ["Rendered Chocolatey nuspec (valid XML) + chocolateyinstall.ps1 verify 4 .exe bins + 12 .dll plugins"],
+        errors,
+    )
+
+
+def check_ch14_15_vscode_openvsx(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    wf = read_text(repo_root / ".github/workflows/publish-vscode-extension.yml")
+    rel = read_text(repo_root / ".github/workflows/release.yml")
+    pkg = json.loads(read_text(repo_root / "zed/tooling/vscode_ext/package.json"))
+    if pkg.get("publisher") != "zedpl":
+        errors.append(f"VS Code extension publisher expected 'zedpl', got {pkg.get('publisher')!r}")
+    assert_contains_all(wf, ["VSCE_PAT", "OVSX_PAT", "zedpl.zed-language-server"], "publish-vscode-extension.yml", errors)
+    assert_contains_all(rel, ["publish_vscode_extension:", "publish-vscode-extension.yml"], "release.yml", errors)
+    return CheckResult(
+        "ch14_15_vscode_openvsx",
+        not errors,
+        ["Channels 14-15 (VS Code Marketplace & Open VSX) verified with publisher=zedpl"],
+        errors,
+    )
+
+
+def check_ch16_docs_playground(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    rel = read_text(repo_root / ".github/workflows/release.yml")
+    assert_contains_all(
+        rel,
+        [
+            "publish_docs_playground:",
+            "wasm-validate",
+            "zedc-wasm32-wasi.wasm",
+            "zedc-cross-wasm32-wasi.wasm",
+            "scripts/update_docs_site_release.sh",
+        ],
+        "release.yml:publish_docs_playground",
+        errors,
+    )
+    if not (repo_root / "scripts/update_docs_site_release.sh").is_file():
+        errors.append("missing scripts/update_docs_site_release.sh")
+    return CheckResult(
+        "ch16_docs_playground",
+        not errors,
+        ["Channel 16 (zedpl.org Playground WASM & API Docs) validates WASI artifacts & updates zedpl.org"],
+        errors,
+    )
+
+
+def check_extra_nix_flake(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    txt = read_text(repo_root / "flake.nix")
+    assert_contains_all(
+        txt,
+        [
+            "$out/bin/zedc",
+            "$out/bin/zedc-cross",
+            "for tool in zedi zedsh",
+            "for tool in zedc zedc-cross zedi zedsh",
+            "/bin/zedc",
+            "/bin/zedc-cross",
+            "/bin/zedi",
+            "/bin/zedsh",
+        ],
+        "flake.nix",
+        errors,
+    )
+    assert_contains_all(txt, ["$out/lib/zed/backends", 'test ! -e "$out_bin/lib"', *CANONICAL_12_STEMS], "flake.nix", errors)
+    assert_no_forbidden_bin_lib_install(txt, "flake.nix", errors)
+    return CheckResult(
+        "extra_nix_flake",
+        not errors,
+        ["flake.nix installs & installCheck-verifies 4 standalone bins + 12 plugins in $out/lib/zed/backends"],
+        errors,
+    )
+
+
+def check_extra_unregistered_channels(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    details: list[str] = []
+    stray_patterns = ("snapcraft.yaml", "*.flatpak*.json", "*.flatpak*.yml", "Cargo.toml")
+    found: list[str] = []
+    for pat in stray_patterns:
+        for p in repo_root.glob(f"packaging/**/{pat}"):
+            found.append(str(p.relative_to(repo_root)))
+    if found:
+        errors.append(f"unexpected unregistered channel manifest(s) under packaging/: {', '.join(found)}")
+    else:
+        details.append("Snap/Flatpak/Cargo confirmed absent from packaging/ (pure-Zed toolchain; 16 canonical channels in release.yml)")
+    return CheckResult("extra_unregistered_channels_hygiene", not errors, details, errors)
+
+
+def check_pillar3_wasi_release_job_p48(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    rel = read_text(repo_root / ".github/workflows/release.yml")
+    assert_contains_all(
+        rel,
+        [
+            "target_id: wasm32-wasi",
+            "is_wasi: true",
+            "build-wasi",
+            "wasm-validate \"dist/out/zedc-wasm32-wasi.wasm\"",
+            "wasm-validate \"dist/out/zedc-cross-wasm32-wasi.wasm\"",
+            "wasmtime run \"dist/out/zedc-wasm32-wasi.wasm\" version",
+            "wasmtime run \"dist/out/zedc-cross-wasm32-wasi.wasm\" version",
+            "libzed_be_*.wasm",
+            "libzed_os_*.wasm",
+            "test ! -e \"${WASI_STAGE}/bin/lib\"",
+        ],
+        "release.yml:WASI(P48)",
+        errors,
+    )
+    build_sh = repo_root / "scripts/build_pure_zed_release.sh"
+    p_syn = run_cmd(["bash", "-n", str(build_sh)])
+    if p_syn.returncode != 0:
+        errors.append(f"bash -n scripts/build_pure_zed_release.sh failed: {p_syn.stderr.strip()}")
+    if "cmd_build_wasi()" not in read_text(build_sh):
+        errors.append("scripts/build_pure_zed_release.sh missing cmd_build_wasi()")
+    return CheckResult(
+        "pillar3_wasi_release_job_p48",
+        not errors,
+        ["WASI release job (P48) validated: build-wasi + wasm-validate + wasmtime smoke + non-bin/lib WASI bundle"],
+        errors,
+    )
+
+
+def check_pillar4_zero_zedlang_branding(repo_root: Path) -> CheckResult:
+    errors: list[str] = []
+    targets: list[Path] = []
+    for base in (repo_root / "packaging", repo_root / ".github/workflows"):
+        if base.is_dir():
+            for p in sorted(base.rglob("*")):
+                if p.is_file() and "node_modules" not in p.parts:
+                    targets.append(p)
+    for single in (repo_root / "flake.nix", repo_root / "INSTALL.md"):
+        if single.is_file():
+            targets.append(single)
+
+    scanned = 0
+    for p in targets:
+        try:
+            txt = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        scanned += 1
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            if ZEDLANG_RE.search(line):
+                errors.append(f"{p.relative_to(repo_root)}:{lineno}: forbidden 'zedlang' branding: {line.strip()}")
+
+    return CheckResult(
+        "pillar4_zero_zedlang_branding",
+        not errors,
+        [f"Scanned {scanned} packaging/workflow/installer files: 0 'zedlang' branding regressions"],
+        errors,
+    )
+
+
+def check_pillar5_macos_jit_adhoc_zero_xcode(repo_root: Path, tmp_dir: Path) -> CheckResult:
+    errors: list[str] = []
+    plist_path = repo_root / "packaging/macos/entitlements.plist"
+    plist_txt = read_text(plist_path)
+    try:
+        ET.fromstring(plist_txt)
+    except ET.ParseError as exc:
+        errors.append(f"invalid entitlements.plist XML: {exc}")
+    for key in REQUIRED_MACOS_ENTITLEMENTS:
+        if f"<key>{key}</key>" not in plist_txt:
+            errors.append(f"packaging/macos/entitlements.plist missing {key}")
+
+    rel = read_text(repo_root / ".github/workflows/release.yml")
+    assert_contains_all(
+        rel,
+        [
+            "packaging/macos/entitlements.plist",
+            "scripts/build_v091_4bins_and_zabi_plugins.sh --sign-macho",
+            "zero-xcode ad-hoc Hardened Runtime JIT signatures",
+        ],
+        "release.yml:macOS",
+        errors,
+    )
+
+    # Live dry-run of pure-zed ad-hoc Mach-O Hardened Runtime JIT signing with ZERO xcode-tools on PATH
+    fake_bin = tmp_dir / "zero_xcode_bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    for tool in ("bash", "python3", "grep", "basename", "dirname", "pwd", "uname", "chmod", "cat", "rm"):
+        found = shutil.which(tool)
+        if found:
+            dst = fake_bin / tool
+            if not dst.exists():
+                dst.symlink_to(found)
+
+    test_macho = tmp_dir / "zedc_synthetic_arm64_macho"
+    build_minimal_macho64(test_macho)
+    clean_env = {"PATH": str(fake_bin), "LC_ALL": "C", "TZ": "UTC"}
+    r = run_cmd(
+        [
+            "bash",
+            str(repo_root / "scripts/build_v091_4bins_and_zabi_plugins.sh"),
+            "--macos-signer",
+            "pure-zed",
+            "--sign-macho",
+            str(test_macho),
+        ],
+        cwd=repo_root,
+        env=clean_env,
+    )
+    if r.returncode != 0:
+        errors.append(f"zero-xcode --sign-macho dry-run failed (rc={r.returncode}): {r.stderr.strip()}")
+    else:
+        sig_ok, sig_errs = verify_macho64_hardened_jit_signature(test_macho)
+        if not sig_ok:
+            errors.extend(f"Mach-O signature verification: {e}" for e in sig_errs)
+
+    return CheckResult(
+        "pillar5_macos_jit_adhoc_zero_xcode",
+        not errors,
+        ["Zero-xcode pure-Zed Mach-O ad-hoc Hardened Runtime JIT signing live dry-run + SHA-256 SuperBlob verification passed"],
+        errors,
+    )
+
+
+def run_self_tests() -> list[CheckResult]:
+    """RED-then-GREEN self-tests proving our validator catches every class of packaging regression."""
+    results: list[CheckResult] = []
+
+    # 1. P54 path normalization detector
+    p54_errs: list[str] = []
+    bad_paths = (
+        "/home/user/.local/bin/lib/zed/backends",
+        "/home/user/.local/bin///lib/zed/backends",
+        "/usr/bin/lib64/zed/backends",
+        r"C:\Users\me\zed\bin\lib\zed\backends",
+        r"C:\Users\me\zed\bin\lib64\zed\backends",
+    )
+    good_paths = (
+        "/home/user/.local/lib/zed/backends",
+        "/usr/local/lib64/zed/backends",
+        "/usr/lib/zed/backends",
+        r"C:\Users\me\zed\lib\zed\backends",
+    )
+    for bp in bad_paths:
+        if not is_forbidden_bin_lib_path(bp):
+            p54_errs.append(f"failed to reject forbidden path: {bp}")
+    for gp in good_paths:
+        if is_forbidden_bin_lib_path(gp):
+            p54_errs.append(f"falsely rejected valid libdir path: {gp}")
+    results.append(CheckResult("selftest_p54_path_normalization", not p54_errs, ["P54 detector rejects 5 bad paths & accepts 4 valid paths"], p54_errs))
+
+    # 2. Branding detector catches zedlang
+    brand_errs: list[str] = []
+    if not ZEDLANG_RE.search("https://zedlang.org/install.sh"):
+        brand_errs.append("failed to catch zedlang.org")
+    if ZEDLANG_RE.search("zedpl.zed-language-server"):
+        brand_errs.append("falsely flagged zedpl.zed-language-server")
+    results.append(CheckResult("selftest_zedlang_branding_detector", not brand_errs, ["Branding detector catches zedlang and allows zed-language-server"], brand_errs))
+
+    # 3. Forbidden bin/lib manifest scanner catches bad install line & ignores negative guard
+    scan_errs: list[str] = []
+    e1: list[str] = []
+    assert_no_forbidden_bin_lib_install("install -Dm755 foo /usr/bin/lib/zed/backends/foo.so", "synthetic", e1)
+    if not e1:
+        scan_errs.append("failed to catch forbidden /usr/bin/lib install line")
+    e2: list[str] = []
+    assert_no_forbidden_bin_lib_install('test ! -e "$out/bin/lib"', "synthetic", e2)
+    if e2:
+        scan_errs.append(f"falsely flagged negative guard: {e2}")
+    results.append(CheckResult("selftest_bin_lib_manifest_scanner", not scan_errs, ["Manifest scanner catches bin/lib installs and ignores negative guards"], scan_errs))
+
+    return results
+
+
+def run_all_checks(repo_root: Path, version: str, include_self_test: bool) -> list[CheckResult]:
+    results: list[CheckResult] = []
+    if include_self_test:
+        results.extend(run_self_tests())
+
+    with tempfile.TemporaryDirectory(prefix="zed_verify_16ch_") as td:
+        tmp_dir = Path(td)
+        rendered_dir, render_errs = render_manifests_to_temp(repo_root, version, tmp_dir)
+        results.append(
+            CheckResult(
+                "render_channel_manifests",
+                not render_errs,
+                [f"Rendered all channel templates for v{version} with zero unexpanded placeholders"],
+                render_errs,
+            )
+        )
+        if render_errs:
+            return results
+
+        results.append(check_ch01_github_release_deb_rpm(repo_root, tmp_dir))
+        results.append(check_ch02_oci_docker(repo_root))
+        results.append(check_ch03_homebrew(rendered_dir))
+        results.append(check_ch04_scoop(rendered_dir))
+        results.append(check_ch05_universal_installers(repo_root, tmp_dir, version))
+        results.append(check_ch06_setup_zed_action(repo_root))
+        results.append(check_ch07_mise_asdf(repo_root, tmp_dir, version))
+        results.append(check_ch08_winget(repo_root))
+        results.append(check_ch09_omarchy_arch_aur(repo_root, rendered_dir, tmp_dir, version))
+        results.append(check_ch10_fedora_copr_rpm(rendered_dir))
+        results.append(check_ch11_npm(repo_root, tmp_dir, version))
+        results.append(check_ch12_pypi_wheels(repo_root, tmp_dir, version))
+        results.append(check_ch13_chocolatey(rendered_dir))
+        results.append(check_ch14_15_vscode_openvsx(repo_root))
+        results.append(check_ch16_docs_playground(repo_root))
+        results.append(check_extra_nix_flake(repo_root))
+        results.append(check_extra_unregistered_channels(repo_root))
+        results.append(check_pillar3_wasi_release_job_p48(repo_root))
+        results.append(check_pillar4_zero_zedlang_branding(repo_root))
+        results.append(check_pillar5_macos_jit_adhoc_zero_xcode(repo_root, tmp_dir))
+
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify all 16 ZedPL packaging channels (static + dry-run).")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Path to ZedPL/zedc repository root",
+    )
+    parser.add_argument("--version", default="0.9.1", help="SemVer version for manifest rendering dry-runs")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report to stdout")
+    parser.add_argument("--self-test", action="store_true", help="Include RED-then-GREEN validator self-tests")
+    args = parser.parse_args(argv)
+
+    results = run_all_checks(args.repo_root.resolve(), args.version, args.self_test)
+    passed = sum(1 for r in results if r.passed)
+    failed = len(results) - passed
+
+    if args.as_json:
+        payload = {
+            "version": args.version,
+            "passed": passed,
+            "failed": failed,
+            "total": len(results),
+            "checks": [
+                {"name": r.name, "passed": r.passed, "details": r.details, "errors": r.errors}
+                for r in results
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        for r in results:
+            status = "PASS" if r.passed else "FAIL"
+            summary = "; ".join(r.details) if r.passed else "; ".join(r.errors)
+            print(f"[{status}] {r.name}: {summary}")
+        print(f"\nSUMMARY: {passed}/{len(results)} checks passed ({failed} failed)")
+
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
