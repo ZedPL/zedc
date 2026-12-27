@@ -547,4 +547,142 @@ describe("CODEX E2: MCP single-init deduplication, retry on failure, and wire pa
     assert.equal(notifications.filter((m) => m === "notifications/initialized").length, 1);
     await mcp.close(120);
   });
+
+  it("CODEX E1 pi58b: initialized write failure, closed-session fail-fast, post-parse teardown await, safe Content-Length, split UTF-8", async () => {
+    // 1. LSP initialize() broken pipe on 'initialized' notification must reject & stay uninitialized.
+    {
+      const proc = createFakeProc();
+      let rx = Buffer.alloc(0);
+      proc.stdin.on("data", (chunk) => {
+        rx = Buffer.concat([rx, chunk]);
+        const parsed = parseFrames(rx);
+        rx = parsed.remainder;
+        for (const msg of parsed.messages) {
+          if (msg.method === "initialize") {
+            proc.stdin.destroy();
+            proc.stdout.write(frameMessage({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } }));
+          }
+        }
+      });
+      const lsp = new ZedLspClient("zedc", { spawn: () => proc, shutdownTimeoutMs: 40 });
+      await assert.rejects(lsp.initialize(), /Failed to send LSP initialized/i);
+      assert.equal(lsp.initialized, false);
+      assert.equal(lsp.proc, null);
+    }
+
+    // 2. Closed-session _requestOnTarget fails fast (well under 5000ms request timeout).
+    {
+      const proc = createFakeProc();
+      const lsp = new ZedLspClient("zedc", { spawn: () => proc, requestTimeoutMs: 5000, shutdownTimeoutMs: 40 });
+      lsp.start();
+      const s = lsp._session;
+      proc.emit("exit", 1, null);
+      const t0 = Date.now();
+      await assert.rejects(lsp._requestOnTarget(proc, s, "zed/late", {}), /session is closed/i);
+      assert.ok(Date.now() - t0 < 500);
+    }
+    {
+      const proc = createFakeProc();
+      const mcp = new ZedMcpClient("zedc", { spawn: () => proc, requestTimeoutMs: 5000, shutdownTimeoutMs: 40 });
+      mcp.start();
+      const s = mcp._session;
+      proc.emit("exit", 1, null);
+      const t0 = Date.now();
+      await assert.rejects(mcp._requestOnTarget(proc, s, "ping", {}), /session is closed/i);
+      assert.ok(Date.now() - t0 < 500);
+    }
+
+    // 3. shutdownAndExit() / close() after parse failure awaits the detached child's bounded teardown.
+    {
+      const proc = createFakeProc();
+      const lsp = new ZedLspClient("zedc", { spawn: () => proc, shutdownTimeoutMs: 60 });
+      const p1 = lsp.request("zed/bad", {});
+      proc.stdout.write(Buffer.from("Content-Length: 99999999999999999999\r\n\r\n{}", "utf8"));
+      await assert.rejects(p1, /Content-Length/i);
+      assert.equal(lsp.proc, null);
+      await lsp.shutdownAndExit(60);
+      assert.deepEqual(proc.killSignals, ["SIGTERM", "SIGKILL"]);
+    }
+    {
+      const proc = createFakeProc();
+      const mcp = new ZedMcpClient("zedc", { spawn: () => proc, shutdownTimeoutMs: 60 });
+      const p1 = mcp.request("ping", {});
+      proc.stdout.write("{bad_json\n");
+      await assert.rejects(p1, /JSON|Unexpected|Expected/i);
+      assert.equal(mcp.proc, null);
+      await mcp.close(60);
+      assert.deepEqual(proc.killSignals, ["SIGTERM", "SIGKILL"]);
+    }
+
+    // 4. LSP shutdownAndExit() detaches before postWait so replacement starts clean child2.
+    {
+      const procs = [createFakeProc(), createFakeProc()];
+      let idx = 0;
+      let rx0 = Buffer.alloc(0);
+      procs[0].stdin.on("data", (chunk) => {
+        rx0 = Buffer.concat([rx0, chunk]);
+        const parsed = parseFrames(rx0);
+        rx0 = parsed.remainder;
+        for (const msg of parsed.messages) {
+          if (msg.method === "shutdown") {
+            procs[0].stdout.write(frameMessage({ jsonrpc: "2.0", id: msg.id, result: null }));
+          }
+        }
+      });
+      const sent1 = [];
+      procs[1].stdin.on("data", (c) => sent1.push(c));
+      const lsp = new ZedLspClient("zedc", { spawn: () => procs[idx++], shutdownTimeoutMs: 120 });
+      lsp.start();
+      const sdP = lsp.shutdownAndExit(120);
+      await waitMs(15);
+      const p2 = lsp.request("zed/new", {});
+      assert.equal(lsp.proc, procs[1]);
+      const req2 = parseFrames(Buffer.concat(sent1)).messages[0];
+      procs[1].stdout.write(frameMessage({ jsonrpc: "2.0", id: req2.id, result: { ok: 42 } }));
+      assert.deepEqual(await p2, { ok: 42 });
+      await sdP;
+      assert.equal(lsp.proc, procs[1]);
+      procs[1].emit("exit", 0, null);
+    }
+
+    // 5. MCP decodes multi-byte UTF-8 split across raw Buffer chunks & isolates across restart.
+    {
+      const mkRawProc = () => {
+        const p = createFakeProc();
+        p.stdout = new EventEmitter();
+        return p;
+      };
+      const procs = [mkRawProc(), mkRawProc()];
+      let idx = 0;
+      const mcp = new ZedMcpClient("zedc", { spawn: () => procs[idx++], shutdownTimeoutMs: 40 });
+      const msgs0 = attachJsonlRecorder(procs[0].stdin);
+      const p0 = mcp.request("echo", {});
+      await waitMs(10);
+      const full0 = Buffer.from(
+        JSON.stringify({ jsonrpc: "2.0", id: msgs0[0].id, result: { txt: "café 🎉" } }) + "\n",
+        "utf8"
+      );
+      const emojiIdx = full0.indexOf(0xf0);
+      procs[0].stdout.emit("data", full0.subarray(0, emojiIdx + 2));
+      procs[0].stdout.emit("data", full0.subarray(emojiIdx + 2));
+      const r0 = await p0;
+      assert.equal(r0.txt, "café 🎉");
+
+      // Leave incomplete multi-byte lead byte on child0, crash child0, verify child1 clean.
+      const pBad = mcp.request("echo", {});
+      procs[0].stdout.emit("data", Buffer.from([0xf0, 0x9f]));
+      procs[0].emit("exit", 1, null);
+      await assert.rejects(pBad, /exited \(code 1\)/);
+
+      const msgs1 = attachJsonlRecorder(procs[1].stdin);
+      const p1 = mcp.request("echo", {});
+      await waitMs(10);
+      procs[1].stdout.emit("data", Buffer.from(
+        JSON.stringify({ jsonrpc: "2.0", id: msgs1[0].id, result: { txt: "clean" } }) + "\n",
+        "utf8"
+      ));
+      assert.deepEqual(await p1, { txt: "clean" });
+      procs[1].emit("exit", 0, null);
+    }
+  });
 });
