@@ -1,0 +1,494 @@
+//! Pure-Zed Auto Swap-Out (`RC == 1` Preservation) static analysis and lowering plan for nested indexed
+//! mutating method calls (`cs[c]*.method(args)`, `s.cs[c]*.method(args)`, `a[i][j]*.method(args)`).
+//!
+//! Pure module (`PortCaps = []`) with zero `stage1_driver` imports so `stage1_driver` (`try_ix_mut` /
+//! `ix_mut`) can call [plan_auto_swapout] directly without dependency cycles. Verifies all four linear slot
+//! take/put/restore (`s1_arr_take_slot` / `s1_arr_put_slot` / `s1_arr_restore_slot`) safety preconditions
+//! fail-closed: (a) root is active loop-carried `initial` state (not a module global), (b) root does not
+//! appear free in call arguments or inner indices of multi-level indexing, (c) method is infallible or
+//! fallible with explicit `OutcomeDisjointRestitution`, and (d) indexed element type is RC-managed.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.gen_keys.{IndexKey};
+import syntax.ast.ids.{ExprId, PatId};
+import syntax.ast.remap.{remap_child_exprs};
+import syntax.ast.ty_pat.{PatField};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+/// Classification of the indexed slot element type (`cs[c]`) for Perceus RC swap-out eligibility.
+type SwapOutElemKind = #array
+    | #boxedStruct
+    | #map
+    | #set
+    | #bytes
+    | #utf8String
+    | #rcBox
+    | #scalar
+    | #unboxedStruct
+    | #unknown;
+
+/// Fallibility and `OutcomeDisjointRestitution` classification for the invoked mutating method.
+type SwapOutMethodEffect = #infallible | #fallibleRestitutable([Str]) | #fallibleOpaque;
+
+/// Fail-closed skip or rejection reason when linear slot swap-out cannot be emitted safely.
+type SwapOutRejectReason = #none
+    | #notMutMethodCall
+    | #notIndexed
+    | #nonNameRoot
+    | #nonLoopState
+    | #aliasedArg
+    | #aliasedIndex
+    | #unrestorableErr
+    | #nonRcElem;
+
+/// Peeled receiver path for an indexed mutating call (`cs[c]`, `s.cs[c]`, `a[i][j]`).
+struct SwapOutPath {
+    root_eid: ExprId,
+    root_name: Str,
+    index_exprs: [ExprId],
+    index_depth: int,
+    has_field_proj: bool,
+}
+
+/// Call-site static context supplied by `stage1_driver` (`try_ix_mut` / `ix_mut`) or a checker pass.
+struct SwapOutContext {
+    loop_state: Set(Str),
+    module_globals: Set(Str),
+    elem_kind: SwapOutElemKind,
+    method_effect: SwapOutMethodEffect,
+}
+
+/// Verified lowering plan for linear slot take/put (`s1_arr_take_slot` / `s1_arr_put_slot` /
+/// `s1_arr_restore_slot`) emitted for `stage1_driver` (`try_ix_mut` / `ix_mut`).
+struct SwapOutPlan {
+    eligible: bool,
+    root_name: Str,
+    method_name: Str,
+    index_depth: int,
+    has_field_proj: bool,
+    needs_restore_on_err: bool,
+    reject_reason: SwapOutRejectReason,
+}
+
+local NO_ID = -1;
+
+local sym_eq(it: Sym, s: SymId, target: Str) -> bool = interner_resolve_or_empty(it, s) == target;
+
+/// Returns `true` iff [elem] is an RC-managed heap element that benefits from linear slot swap-out.
+swapout_elem_is_rc(elem: SwapOutElemKind) -> bool = match elem {
+    (#array | #boxedStruct | #map | #set | #bytes | #utf8String | #rcBox) -> true,
+    (#scalar | #unboxedStruct | #unknown) -> false,
+};
+
+local str_list_has(xs: [Str], needle: Str) -> bool = loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    found' = xs[i] == needle;
+}.found;
+
+/// Classifies built-in container mutating methods into infallible or `OutcomeDisjointRestitution` fallible
+/// effects, returning `#userMethod` for user-defined methods.
+swapout_classify_builtin_method(nm: Str) -> SwapOutMethodEffect | #userMethod = match nm {
+    ("push" | "append" | "clear" | "reverse" | "sort" | "insert") -> #infallible,
+    ("remove" | "extend" | "reserve" | "truncate" | "push_byte" | "push_bytes") -> #infallible,
+    ("set" | "swap" | "remove_at" | "insert_at") -> #fallibleRestitutable(["outOfBounds"]),
+    ("pop" | "pop_front") -> #fallibleRestitutable(["empty"]),
+    _ -> #userMethod,
+};
+
+/// Derives a [SwapOutMethodEffect] from an `OutcomeDisjointRestitution` summary, failing closed to
+/// `#fallibleOpaque` whenever unknown atoms may escape or any error atom is not receiver-untouched.
+swapout_effect_from_outcome(
+    possible_atoms: [Str],
+    may_return_unknown: bool,
+    untouched_atoms: [Str],
+) -> SwapOutMethodEffect = if may_return_unknown { #fallibleOpaque } else if possible_atoms.len == 0 {
+    #infallible
+} else {
+    ok = loop i {
+        initial .all_ok = true;
+        while i < possible_atoms.len && all_ok;
+        all_ok' = str_list_has(untouched_atoms, possible_atoms[i]);
+    }.all_ok;
+    if ok then #fallibleRestitutable(possible_atoms) else #fallibleOpaque
+};
+
+/// Peels `#index`, `#field`, `#safeField`, `#annotated`, `#withFacet`, and `#without` projections from
+/// [receiver] to match `check_mut_state.peel_mut_root`, returning the root and outer-to-inner indices.
+peel_swapout_path(a: AstArena, it: Sym, receiver: ExprId) -> SwapOutPath {
+    st = loop {
+        initial .cur = receiver;
+        initial .idxs_rev: [ExprId] = [];
+        initial .has_fld = false;
+        initial .done = false;
+        while !done;
+        (cur', idxs_rev', has_fld', done') = match arena_expr(a, cur) {
+            #annotated(an) -> (an.expr, idxs_rev, has_fld, false),
+            #index(ix) -> (ix.receiver, idxs_rev.push(ix.index), has_fld, false),
+            #field(ef) -> (ef.receiver, idxs_rev, true, false),
+            #safeField(sf) -> (sf.receiver, idxs_rev, true, false),
+            #withFacet(wf) -> (wf.base, idxs_rev, has_fld, false),
+            #without(wo) -> (wo.base, idxs_rev, has_fld, false),
+            _ -> (cur, idxs_rev, has_fld, true),
+        };
+    };
+    rnm = match arena_expr(a, st.cur) { #name(s) -> interner_resolve_or_empty(it, s), _ -> "" };
+    idxs = loop i {
+        initial .out: [ExprId] = [];
+        while i < st.idxs_rev.len;
+        out' = out.push(gi(st.idxs_rev, st.idxs_rev.len - 1 - i, NO_ID));
+    }.out;
+    SwapOutPath(
+        root_eid: st.cur,
+        root_name: rnm,
+        index_exprs: idxs,
+        index_depth: idxs.len,
+        has_field_proj: st.has_fld,
+    )
+}
+
+local targets_shadow(it: Sym, ts: [BindTarget], target: Str) -> bool = loop i {
+    initial .hit = false;
+    while i < ts.len && !hit;
+    hit' = match ts[i] { #wild -> false, #name(s) -> sym_eq(it, s, target) };
+}.hit;
+
+local pat_fields_shadow(it: Sym, stk: [PatId], fs: [PatField], target: Str) -> ([PatId], bool) {
+    st = loop i {
+        initial .s = stk;
+        initial .hit = false;
+        while i < fs.len && !hit;
+        (s', hit') = match fs[i].pat {
+            #none -> (s, sym_eq(it, fs[i].name, target)),
+            pid -> (s.push(pid), false),
+        };
+    };
+    (st.s, st.hit)
+}
+
+local push_ids(stk: [int], xs: [int]) -> [int] = loop i {
+    initial .s = stk;
+    while i < xs.len;
+    e = gi(xs, i, NO_ID);
+    s' = if e >= 0 then s.push(e) else s;
+}.s;
+
+local push_opt(stk: [ExprId], oe: ExprId | #none) -> [ExprId] = match oe {
+    #none -> stk,
+    e -> if e >= 0 then stk.push(e) else stk,
+};
+
+local pat_shadows(a: AstArena, it: Sym, root_pid: PatId, target: Str) -> bool = loop {
+    initial .stk: [PatId] = [root_pid];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, pid) = match stk.pop() { #empty -> ([], NO_ID), p -> p };
+    (stk', hit') = match arena_pat(a, pid) {
+        #name(s) -> (rest, sym_eq(it, s, target)),
+        #is(pi) -> (rest, match pi.binder { #none -> false, s -> sym_eq(it, s, target) }),
+        #atom(pa) -> pat_fields_shadow(it, push_ids(rest, pa.ordered), pa.fields, target),
+        #ctor(pc) -> pat_fields_shadow(it, rest, pc.fields, target),
+        #record(rfs) -> pat_fields_shadow(it, rest, rfs, target),
+        #list(pl) -> (push_ids(rest, pl.items), match pl.rest { #none -> false, s -> sym_eq(it, s, target) }),
+        (#tuple(ps) | #or(ps)) -> (push_ids(rest, ps), false),
+        _ -> (rest, false),
+    };
+}.hit;
+
+local push_args(it: Sym, stk: [ExprId], args: [CallArg], target: Str) -> ([ExprId], bool) {
+    st = loop i {
+        initial .s = stk;
+        initial .hit = false;
+        while i < args.len && !hit;
+        (s', hit') = match args[i].value {
+            #none -> (s, match args[i].label { #none -> false, s -> sym_eq(it, s, target) }),
+            e -> (if e >= 0 then s.push(e) else s, false),
+        };
+    };
+    (st.s, st.hit)
+}
+
+local push_keys(stk: [ExprId], ks: [IndexKey]) -> [ExprId] = loop i {
+    initial .s = stk;
+    while i < ks.len;
+    s' = match ks[i] { #bound(bk) -> s.push(bk.iter), #expr(ek) -> s.push(ek.expr) };
+}.s;
+
+local push_blk(
+    a: AstArena,
+    it: Sym,
+    stmts: [int],
+    tail: ExprId | #none,
+    target: Str,
+    stk0: [ExprId],
+) -> [ExprId] {
+    acc = loop i {
+        initial .s = stk0;
+        initial .sh = false;
+        while i < stmts.len && !sh;
+        (s', sh') = match arena_stmt(a, gi(stmts, i, NO_ID)) {
+            #bind(sb) -> (s.push(sb.value), targets_shadow(it, sb.targets, target)),
+            #initial(si) -> (
+                s.push(si.value),
+                match si.target {
+                    #typed(t) -> sym_eq(it, t.name, target),
+                    #names(ns) -> loop k {
+                        initial .h = false;
+                        while k < ns.len && !h;
+                        h' = sym_eq(it, ns[k], target);
+                    }.h,
+                    #indexed(ix) -> sym_eq(it, ix.name, target),
+                    #frameBoundary(fb) -> sym_eq(it, fb.field, target),
+                },
+            ),
+            (#while(c) | #until(c) | #expr(c)) -> (s.push(c), false),
+            #indexedDef(id) -> (
+                loop k {
+                    initial .q = push_keys(s, id.keys).push(id.value);
+                    while k < id.boundaries.len;
+                    q' = push_keys(q, id.boundaries[k].keys).push(id.boundaries[k].value);
+                }.q,
+                sym_eq(it, id.name, target),
+            ),
+            #return(es) -> (push_ids(s, es), false),
+            #push(sp) -> (push_ids(s, sp.target.keys).push(sp.value), false),
+            #emit(se) -> (s.push(se.value), false),
+            #decl(did) -> match arena_decl(a, did) {
+                #bind(db) -> (s.push(db.value), targets_shadow(it, db.targets, target)),
+                #function(f) -> (s, sym_eq(it, f.name, target)),
+                #expr(e) -> (s.push(e), false),
+                _ -> (s, false),
+            },
+            _ -> (s, false),
+        };
+    };
+    if acc.sh then acc.s else push_opt(acc.s, tail)
+}
+
+local fv_step_misc(a: AstArena, it: Sym, eid: ExprId, target: Str, rest: [ExprId]) -> (
+    [ExprId],
+    bool,
+) = match arena_expr(a, eid) {
+    #with(w) -> (
+        loop i {
+            initial .s = rest.push(w.base);
+            while i < w.updates.len;
+            s' = s.push(w.updates[i].value);
+        }.s,
+        false,
+    ),
+    #withFacet(wf) -> push_args(it, rest.push(wf.base), wf.args, target),
+    #without(wo) -> match wo.args {
+        #none -> (rest.push(wo.base), false),
+        args -> push_args(it, rest.push(wo.base), args, target),
+    },
+    #record(rfs) -> {
+        st = loop i {
+            initial .s = rest;
+            initial .hit = false;
+            while i < rfs.len && !hit;
+            (s', hit') = match rfs[i].value {
+                #none -> (s, sym_eq(it, rfs[i].name, target)),
+                e -> (if e >= 0 then s.push(e) else s, false),
+            };
+        };
+        (st.s, st.hit)
+    },
+    #display(d) -> match d {
+        #empty -> (rest, false),
+        #set(es) -> (push_ids(rest, es), false),
+        #map(kvs) -> (
+            loop i {
+                initial .s = rest;
+                while i < kvs.len;
+                (k, v) = kvs[i];
+                s' = s.push(k).push(v);
+            }.s,
+            false,
+        ),
+    },
+    #stringInterp(si) -> (
+        loop i {
+            initial .s = rest;
+            while i < si.parts.len;
+            s' = match si.parts[i] { #hole(he) -> s.push(he), _ -> s };
+        }.s,
+        false,
+    ),
+    #parBool(pb) -> (push_ids(rest, pb.operands), false),
+    #annotated(an) -> {
+        st = loop i {
+            initial .s = rest.push(an.expr);
+            initial .hit = false;
+            while i < an.annots.len && !hit;
+            (s', hit') = push_args(it, s, an.annots[i].args, target);
+        };
+        (st.s, st.hit)
+    },
+    #remap(rm) -> (push_ids(rest, remap_child_exprs(rm)), false),
+    _ -> (rest, false),
+};
+
+local fv_step_ctrl(a: AstArena, it: Sym, eid: ExprId, target: Str, rest: [ExprId]) -> (
+    [ExprId],
+    bool,
+) = match arena_expr(a, eid) {
+    #block(blk) -> (push_blk(a, it, blk.stmts, blk.tail, target, rest), false),
+    #loop(lp) -> (rest.push(lp.body), false),
+    #lambda(lam) -> {
+        st = loop i {
+            initial .s = rest;
+            initial .sh = false;
+            while i < lam.params.len;
+            (s', sh') = (push_opt(s, lam.params[i].default), sh || sym_eq(it, lam.params[i].name, target));
+        };
+        (if st.sh then st.s else st.s.push(lam.body), false)
+    },
+    #for(fr) -> {
+        acc = loop i {
+            initial .s = rest;
+            initial .sh = false;
+            while i < fr.gens.len && !sh;
+            (s', sh') = (s.push(fr.gens[i].iter), targets_shadow(it, fr.gens[i].binders, target));
+        };
+        (if acc.sh then acc.s else push_opt(acc.s, fr.guard).push(fr.body), false)
+    },
+    #if(ief) -> (push_opt(rest.push(ief.cond).push(ief.then_branch), ief.else_branch), false),
+    #match(em) -> (
+        loop i {
+            initial .s = rest.push(em.scrutinee);
+            while i < em.arms.len;
+            arm = em.arms[i];
+            s' = if pat_shadows(a, it, arm.pat, target) then s else push_opt(s, arm.guard).push(arm.body);
+        }.s,
+        false,
+    ),
+    #else(ee) -> (
+        loop i {
+            initial .s = rest.push(ee.expr);
+            while i < ee.arms.len;
+            arm = ee.arms[i];
+            sh = match arm.pat { #none -> false, p -> pat_shadows(a, it, p, target) };
+            s' = if sh then s else s.push(arm.body);
+        }.s,
+        false,
+    ),
+    _ -> fv_step_misc(a, it, eid, target, rest),
+};
+
+local fv_worklist(a: AstArena, it: Sym, init_stk: [ExprId], target: Str) -> bool = if target == "" {
+    false
+} else {
+    loop {
+        initial .stk = init_stk;
+        initial .hit = false;
+        while stk.len > 0 && !hit;
+        (rest, eid) = match stk.pop() { #empty -> ([], NO_ID), p -> p };
+        (stk', hit') = if eid < 0 { (rest, false) } else {
+            match arena_expr(a, eid) {
+                #name(s) -> (rest, sym_eq(it, s, target)),
+                #unary(u) -> (rest.push(u.operand), false),
+                #binary(b) -> (rest.push(b.lhs).push(b.rhs), false),
+                #is(ie) -> (rest.push(ie.expr), false),
+                #range(rg) -> (push_opt(rest.push(rg.start), rg.end), false),
+                #call(ec) -> push_args(it, rest.push(ec.callee), ec.args, target),
+                #infixCall(ic) -> (rest.push(ic.lhs).push(ic.rhs), false),
+                #methodCall(mc) -> push_args(it, rest.push(mc.receiver), mc.args, target),
+                #mutMethodCall(mc) -> push_args(it, rest.push(mc.receiver), mc.args, target),
+                #field(ef) -> (rest.push(ef.receiver), false),
+                #safeField(sf) -> (rest.push(sf.receiver), false),
+                #readFacet(rf) -> (rest.push(rf.receiver), false),
+                #index(ix) -> (rest.push(ix.receiver).push(ix.index), false),
+                (#tuple(es) | #array(es)) -> (push_ids(rest, es), false),
+                _ -> fv_step_ctrl(a, it, eid, target, rest),
+            }
+        };
+    }.hit
+};
+
+/// Iteratively returns `true` iff variable [target] appears free anywhere in expression [root_eid].
+expr_has_free_var(a: AstArena, it: Sym, root_eid: ExprId, target: Str) -> bool = if root_eid < 0 {
+    false
+} else { fv_worklist(a, it, [root_eid], target) };
+
+/// Returns `true` iff [root_name] appears free in any call argument of [args] (explicit or punned).
+args_alias_root(a: AstArena, it: Sym, args: [CallArg], root_name: Str) -> bool {
+    (stk, pun_hit) = push_args(it, [], args, root_name);
+    pun_hit || fv_worklist(a, it, stk, root_name)
+}
+
+local mk_p(p: SwapOutPath, mn: Str, el: bool, re: bool, rr: SwapOutRejectReason) -> SwapOutPlan = SwapOutPlan(
+    eligible: el,
+    root_name: p.root_name,
+    method_name: mn,
+    index_depth: p.index_depth,
+    has_field_proj: p.has_field_proj,
+    needs_restore_on_err: re,
+    reject_reason: rr,
+);
+
+/// Analyzes `#mutMethodCall` [call_eid] against [ctx] and returns a verified [SwapOutPlan] for
+/// `stage1_driver` (`try_ix_mut` / `ix_mut`).
+plan_auto_swapout(
+    a: AstArena,
+    it: Sym,
+    call_eid: ExprId,
+    ctx: SwapOutContext,
+) -> SwapOutPlan = match arena_expr(a, call_eid) {
+    #mutMethodCall(mc) -> {
+        mn = interner_resolve_or_empty(it, mc.method);
+        p = peel_swapout_path(a, it, mc.receiver);
+        in_al = p.index_depth > 1 && fv_worklist(a, it, p.index_exprs.slice(1, p.index_depth), p.root_name);
+        if p.index_depth == 0 { mk_p(p, mn, false, false, #notIndexed) } else if p.root_name == "" {
+            mk_p(p, mn, false, false, #nonNameRoot)
+        } else if !ctx.loop_state.contains(p.root_name) || ctx.module_globals.contains(p.root_name) {
+            mk_p(p, mn, false, false, #nonLoopState)
+        } else if args_alias_root(a, it, mc.args, p.root_name) {
+            mk_p(p, mn, false, false, #aliasedArg)
+        } else if in_al { mk_p(p, mn, false, false, #aliasedIndex) } else {
+            match ctx.method_effect {
+                #fallibleOpaque -> mk_p(p, mn, false, false, #unrestorableErr),
+                eff -> if !swapout_elem_is_rc(ctx.elem_kind) { mk_p(p, mn, false, false, #nonRcElem) } else {
+                    rest = match eff { #fallibleRestitutable(atoms) -> atoms.len > 0, _ -> false };
+                    mk_p(p, mn, true, rest, #none)
+                },
+            }
+        }
+    },
+    _ -> mk_p(peel_swapout_path(a, it, NO_ID), "", false, false, #notMutMethodCall),
+};
+
+/// Convenience entry point for `stage1_driver` (`try_ix_mut` / `ix_mut`) that auto-classifies built-in
+/// container mutating methods and falls back to [fallback_effect] for user-defined methods.
+plan_auto_swapout_builtin(
+    a: AstArena,
+    it: Sym,
+    call_eid: ExprId,
+    loop_state: Set(Str),
+    module_globals: Set(Str),
+    elem_kind: SwapOutElemKind,
+    fallback_effect: SwapOutMethodEffect,
+) -> SwapOutPlan {
+    eff = match arena_expr(a, call_eid) {
+        #mutMethodCall(mc) -> {
+            mn = interner_resolve_or_empty(it, mc.method);
+            match swapout_classify_builtin_method(mn) { #userMethod -> fallback_effect, b -> b }
+        },
+        _ -> fallback_effect,
+    };
+    plan_auto_swapout(
+        a,
+        it,
+        call_eid,
+        SwapOutContext(loop_state:, module_globals:, elem_kind:, method_effect: eff),
+    )
+}
