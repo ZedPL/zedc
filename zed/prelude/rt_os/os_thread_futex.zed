@@ -1,0 +1,495 @@
+//! Pure-Zed Zero-C-Shim OS synchronization & thread descriptor ABI (`PortCaps = []`).
+//!
+//! Covers Linux `futex(2)` wait/wake, macOS Darwin `__ulock_wait`/`__ulock_wake`, Windows
+//! `WaitOnAddress`/`WakeByAddress`, 64-byte LE `ThreadDesc` ABI, Vyukov lock-free bounded MPSC ring buffer,
+//! atomic FIFO ticket lock, and reusable generation barrier.
+
+PortCaps = [];
+
+/// Linux `futex(2)` syscall numbers, `<linux/futex.h>` ops, and positive `errno` constants.
+LINUX_FUTEX_SYS = { #x64 -> 202, #arm64 -> 98, #rv64 -> 98 };
+
+LINUX_FUTEX_OP = {
+    #wait -> 0,
+    #wake -> 1,
+    #waitBitset -> 9,
+    #wakeBitset -> 10,
+    #waitPrivate -> 128,
+    #wakePrivate -> 129,
+    #bitsetMatchAny -> 4294967295,
+};
+
+LINUX_FUTEX_ERR = {
+    #eintr -> 4,
+    #eagain -> 11,
+    #efault -> 14,
+    #einval -> 22,
+    #enosys -> 38,
+    #etimedout -> 110,
+};
+
+/// macOS Darwin BSD syscall numbers, `<sys/ulock.h>` ops, and `errno` constants.
+DARWIN_ULOCK_SYS = { #ulockWait -> 515, #ulockWake -> 516 };
+
+DARWIN_ULOCK_OP = {
+    #compareAndWait -> 1,
+    #unfairLock -> 2,
+    #compareAndWaitShared -> 3,
+    #compareAndWait64 -> 5,
+    #wakeAll -> 256,
+    #wakeThread -> 512,
+};
+
+DARWIN_ULOCK_ERR = { #eintr -> 4, #efault -> 14, #einval -> 22, #eagain -> 35, #etimedout -> 60 };
+
+/// Windows `WaitOnAddress` and 64-byte `ThreadDesc` ABI constants.
+WIN_SYNC_ABI = {
+    #infinite -> 4294967295,
+    #errorInvalidParam -> 87,
+    #errorTimeout -> 1460,
+    #pageSize -> 4096,
+    #minStack -> 16384,
+    #threadDescSize -> 64,
+};
+
+/// Target OS selector, wait outcome, and thread lifecycle state.
+type SyncOs = #linuxX64 | #linuxArm64 | #linuxRv64 | #macos | #windows;
+
+type SyncWaitStatus = #parked | #mismatch | #timedOut | #invalidArg | #badAddr;
+
+type ThreadState = #created | #running | #parked | #exited | #joined | #detached;
+
+/// Per-OS synchronization ABI descriptor and pure-Zed futex table types.
+struct SyncAbiInfo {
+    os: SyncOs,
+    wait_nr: int,
+    wake_nr: int,
+    symbol_wait: Utf8String,
+    symbol_wake: Utf8String,
+}
+
+struct FutexWaiter { tid: int, addr: int, expected: int, bitset: int, timeout_ns: int }
+
+struct FutexWord { addr: int, val: int, waiters: [FutexWaiter] }
+
+struct FutexTable { words: [FutexWord] }
+
+struct FutexWaitRes { tbl: FutexTable, status: SyncWaitStatus, raw_rc: int }
+
+struct FutexWakeRes { tbl: FutexTable, woken_tids: [int], woken_count: int, raw_rc: int }
+
+/// OS thread descriptor ABI (encodes to bit-exact 64-byte little-endian header).
+struct ThreadDesc {
+    tid: int,
+    os_handle: int,
+    stack_base: int,
+    stack_size: int,
+    guard_size: int,
+    tls_base: int,
+    entry_fn: int,
+    state: ThreadState,
+    exit_code: int,
+}
+
+/// Vyukov lock-free bounded MPSC ring buffer types (power-of-two capacity).
+struct MpscSlot { seq: int, val: int }
+
+struct MpscRing { cap: int, mask: int, head: int, tail: int, slots: [MpscSlot] }
+
+struct MpscPushRes { ring: MpscRing, ok: bool, ticket: int }
+
+struct MpscPopRes { ring: MpscRing, has_val: bool, val: int }
+
+/// Atomic FIFO ticket lock and reusable generation-counted barrier types.
+struct TicketLock { next_ticket: int, now_serving: int, owner_tid: int, acquisitions: int }
+
+struct TicketAcquireRes { lock: TicketLock, acquired: bool, ticket: int }
+
+struct SyncBarrier { parties: int, arrived: int, generation: int }
+
+struct BarrierWaitRes { barrier: SyncBarrier, released: bool, is_leader: bool, generation: int }
+
+local gb(bs: [int], i: int) -> int = bs[i] else #outOfBounds -> @sentinel 0;
+
+local gw(xs: [FutexWord], i: int) -> FutexWord = xs[i]
+    else #outOfBounds -> @sentinel FutexWord(addr: 0, val: 0, waiters: []);
+
+local sw(xs: [FutexWord], i: int, v: FutexWord) -> [FutexWord] = xs.set(i, v)
+    else #outOfBounds -> @sentinel xs;
+
+local g_sl(xs: [MpscSlot], i: int) -> MpscSlot = xs[i]
+    else #outOfBounds -> @sentinel MpscSlot(seq: 0, val: 0);
+
+local s_sl(xs: [MpscSlot], i: int, v: MpscSlot) -> [MpscSlot] = xs.set(i, v)
+    else #outOfBounds -> @sentinel xs;
+
+local is_aligned(a: int, al: int) -> bool = a > 0
+    && al > 0
+    && (a mod al else #divByZero -> @sentinel -1) == 0;
+
+local p32(o: [int], v: int) -> [int] = o
+    .push(bitAnd(v, 255))
+    .push(bitAnd(shr(v, 8), 255))
+    .push(bitAnd(shr(v, 16), 255))
+    .push(bitAnd(shr(v, 24), 255));
+
+local p64(o: [int], v: int) -> [int] = p32(p32(o, v), shr(v, 32));
+
+local r32(b: [int], o: int) -> int = bitOr(
+    bitOr(bitAnd(gb(b, o), 255), shl(bitAnd(gb(b, o + 1), 255), 8)),
+    bitOr(shl(bitAnd(gb(b, o + 2), 255), 16), shl(bitAnd(gb(b, o + 3), 255), 24)),
+);
+
+local r64(b: [int], o: int) -> int = bitOr(r32(b, o), shl(r32(b, o + 4), 32));
+
+local w_res(t: FutexTable, s: SyncWaitStatus, rc: int) -> FutexWaitRes = FutexWaitRes(
+    tbl: t,
+    status: s,
+    raw_rc: rc,
+);
+
+local k_empty(t: FutexTable, rc: int) -> FutexWakeRes = FutexWakeRes(
+    tbl: t,
+    woken_tids: [],
+    woken_count: 0,
+    raw_rc: rc,
+);
+
+local find_word(words: [FutexWord], addr: int) -> int = loop i {
+    initial .hit = -1;
+    while i < words.len && hit < 0;
+    hit' = if gw(words, i).addr == addr then i else -1;
+}.hit;
+
+local park_wt(t: FutexTable, idx: int, wt: FutexWaiter, rc: int) -> FutexWaitRes {
+    w = gw(t.words, idx);
+    nw = FutexWord(addr: w.addr, val: w.val, waiters: w.waiters.push(wt));
+    w_res(FutexTable(words: sw(t.words, idx, nw)), #parked, rc)
+}
+
+local wake_core(t: FutexTable, idx: int, max_w: int, tid_f: int, rc_m: int) -> FutexWakeRes {
+    w = gw(t.words, idx);
+    res = loop i {
+        initial .woken: [int] = [];
+        initial .rem: [FutexWaiter] = [];
+        while i < w.waiters.len;
+        wt = w.waiters[i]
+            else #outOfBounds -> @sentinel FutexWaiter(
+                tid: 0,
+                addr: 0,
+                expected: 0,
+                bitset: 0,
+                timeout_ns: 0,
+            );
+        take = if tid_f > 0 then woken.len == 0 && wt.tid == tid_f else woken.len < max_w;
+        woken' = if take then woken.push(wt.tid) else woken;
+        rem' = if take then rem else rem.push(wt);
+    };
+    nt = FutexTable(words: sw(t.words, idx, FutexWord(addr: w.addr, val: w.val, waiters: res.rem)));
+    c = res.woken.len;
+    FutexWakeRes(
+        tbl: nt,
+        woken_tids: res.woken,
+        woken_count: c,
+        raw_rc: if rc_m == 1 then c else if rc_m == 2 then 1 else 0,
+    )
+}
+
+local mask_width(v: int, sz: int) -> int = if sz == 1 then bitAnd(v, 255) else if sz == 2 then bitAnd(
+    v,
+    65535,
+) else if sz == 4 then bitAnd(v, 4294967295) else v;
+
+local tag_st(t: int) -> ThreadState | #invalidState = if t == 0 then #created else if t
+    == 1 then #running else if t == 2 then #parked else if t == 3 then #exited else if t
+    == 4 then #joined else if t == 5 then #detached else #invalidState;
+
+local mk_abi(os: SyncOs, w: int, k: int, sw_s: Utf8String, sk_s: Utf8String) -> SyncAbiInfo = SyncAbiInfo(
+    os:,
+    wait_nr: w,
+    wake_nr: k,
+    symbol_wait: sw_s,
+    symbol_wake: sk_s,
+);
+
+/// Returns OS-specific wait/wake syscall numbers, symbols, and Windows width predicate.
+sync_abi_info(os: SyncOs) -> SyncAbiInfo = match os {
+    #linuxX64 -> mk_abi(os, 202, 202, "futex", "futex"),
+    #linuxArm64 -> mk_abi(os, 98, 98, "futex", "futex"),
+    #linuxRv64 -> mk_abi(os, 98, 98, "futex", "futex"),
+    #macos -> mk_abi(os, 515, 516, "__ulock_wait", "__ulock_wake"),
+    #windows -> mk_abi(os, 0, 0, "WaitOnAddress", "WakeByAddressSingle"),
+};
+
+win_wait_size_valid(sz: int) -> bool = sz == 1 || sz == 2 || sz == 4 || sz == 8;
+
+/// Pure-Zed futex table lifecycle: construct, register, store, load, and waiter count.
+futex_table_new() -> FutexTable = FutexTable(words: []);
+
+futex_register(t: FutexTable, a: int, v: int) -> FutexTable | #badAddr {
+    idx = find_word(t.words, a);
+    if !is_aligned(a, 4) { #badAddr } else if idx >= 0 {
+        FutexTable(words: sw(t.words, idx, FutexWord(addr: a, val: v, waiters: gw(t.words, idx).waiters)))
+    } else { FutexTable(words: t.words.push(FutexWord(addr: a, val: v, waiters: []))) }
+}
+
+futex_store(t: FutexTable, a: int, v: int) -> FutexTable | #badAddr {
+    idx = find_word(t.words, a);
+    if idx < 0 { #badAddr } else {
+        FutexTable(words: sw(t.words, idx, FutexWord(addr: a, val: v, waiters: gw(t.words, idx).waiters)))
+    }
+}
+
+futex_load(t: FutexTable, a: int) -> int | #badAddr {
+    idx = find_word(t.words, a);
+    if idx < 0 { #badAddr } else { gw(t.words, idx).val }
+}
+
+futex_waiter_count(t: FutexTable, a: int) -> int {
+    idx = find_word(t.words, a);
+    if idx < 0 { 0 } else { gw(t.words, idx).waiters.len }
+}
+
+/// Linux `futex(2)` wait/wake model (`FUTEX_WAIT*` / `FUTEX_WAKE*`).
+linux_futex_wait(t: FutexTable, a: int, exp: int, tid: int, to_ns: int, op: int) -> FutexWaitRes {
+    base = bitAnd(op, 127);
+    idx = find_word(t.words, a);
+    if !is_aligned(a, 4) || idx < 0 { w_res(t, #badAddr, -LINUX_FUTEX_ERR[#efault]) } else if base != 0
+        && base != 9 { w_res(t, #invalidArg, -LINUX_FUTEX_ERR[#enosys]) } else if to_ns < -1 || tid <= 0 {
+        w_res(t, #invalidArg, -LINUX_FUTEX_ERR[#einval])
+    } else if gw(t.words, idx).val != exp { w_res(t, #mismatch, -LINUX_FUTEX_ERR[#eagain]) } else if to_ns
+        == 0 { w_res(t, #timedOut, -LINUX_FUTEX_ERR[#etimedout]) } else {
+        park_wt(t, idx, FutexWaiter(tid:, addr: a, expected: exp, bitset: 4294967295, timeout_ns: to_ns), 0)
+    }
+}
+
+linux_futex_wake(t: FutexTable, a: int, max_w: int, op: int) -> FutexWakeRes {
+    base = bitAnd(op, 127);
+    idx = find_word(t.words, a);
+    if !is_aligned(a, 4) { k_empty(t, -LINUX_FUTEX_ERR[#efault]) } else if base != 1 && base != 10 {
+        k_empty(t, -LINUX_FUTEX_ERR[#enosys])
+    } else if max_w < 0 { k_empty(t, -LINUX_FUTEX_ERR[#einval]) } else if idx < 0 { k_empty(t, 0) } else {
+        wake_core(t, idx, max_w, 0, 1)
+    }
+}
+
+/// macOS Darwin `__ulock_wait` / `__ulock_wake` model (`ULF_WAKE_ALL`, `ULF_WAKE_THREAD`).
+macos_ulock_wait(t: FutexTable, op: int, a: int, exp: int, tid: int, to_us: int) -> FutexWaitRes {
+    b = bitAnd(op, 255);
+    al = if b == 5 then 8 else 4;
+    idx = find_word(t.words, a);
+    if b != 1 && b != 2 && b != 3 && b != 5 || to_us < 0 || tid <= 0 {
+        w_res(t, #invalidArg, -DARWIN_ULOCK_ERR[#einval])
+    } else if !is_aligned(a, al) || idx < 0 { w_res(t, #badAddr, -DARWIN_ULOCK_ERR[#efault]) } else if gw(
+        t.words,
+        idx,
+    ).val
+        != exp { w_res(t, #mismatch, 0) } else {
+        park_wt(t, idx, FutexWaiter(tid:, addr: a, expected: exp, bitset: 0, timeout_ns: to_us * 1000), 0)
+    }
+}
+
+macos_ulock_wake(t: FutexTable, op: int, a: int, wake_tid: int) -> FutexWakeRes {
+    b = bitAnd(op, 255);
+    idx = find_word(t.words, a);
+    if b != 1 && b != 2 && b != 3 && b != 5 { k_empty(t, -DARWIN_ULOCK_ERR[#einval]) } else if idx < 0 {
+        k_empty(t, 0)
+    } else if bitAnd(op, 512) != 0 { wake_core(t, idx, 1, wake_tid, 0) } else {
+        wake_core(t, idx, if bitAnd(op, 256) != 0 then gw(t.words, idx).waiters.len else 1, 0, 0)
+    }
+}
+
+/// Windows `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll` model.
+win_wait_on_address(t: FutexTable, a: int, exp: int, sz: int, tid: int, to_ms: int) -> FutexWaitRes {
+    idx = find_word(t.words, a);
+    if !win_wait_size_valid(sz) || tid <= 0 || to_ms < 0 {
+        w_res(t, #invalidArg, WIN_SYNC_ABI[#errorInvalidParam])
+    } else if !is_aligned(a, sz) || idx < 0 {
+        w_res(t, #badAddr, WIN_SYNC_ABI[#errorInvalidParam])
+    } else if mask_width(gw(t.words, idx).val, sz) != mask_width(exp, sz) {
+        w_res(t, #mismatch, 1)
+    } else if to_ms == 0 { w_res(t, #timedOut, WIN_SYNC_ABI[#errorTimeout]) } else {
+        park_wt(t, idx, FutexWaiter(tid:, addr: a, expected: exp, bitset: sz, timeout_ns: to_ms * 1000000), 1)
+    }
+}
+
+win_wake_by_address(t: FutexTable, a: int, wake_all: bool) -> FutexWakeRes {
+    idx = find_word(t.words, a);
+    if idx < 0 { k_empty(t, 0) } else {
+        wake_core(t, idx, if wake_all then gw(t.words, idx).waiters.len else 1, 0, 2)
+    }
+}
+
+/// Thread descriptor validation, lifecycle transitions, and 64-byte LE codec.
+thread_desc_validate(d: ThreadDesc) -> #ok | #badTid | #badStack | #badAlignment {
+    ps = WIN_SYNC_ABI[#pageSize];
+    g_ok = (d.guard_size mod ps else #divByZero -> @sentinel -1) == 0;
+    if d.tid <= 0 { #badTid } else if d.stack_size < WIN_SYNC_ABI[#minStack] || d.guard_size < 0 {
+        #badStack
+    } else if !is_aligned(d.stack_base, ps) || !is_aligned(d.stack_size, ps) || !g_ok { #badAlignment } else {
+        #ok
+    }
+}
+
+thread_transition(d: ThreadDesc, next: ThreadState, exit_code: int) -> ThreadDesc | #invalidTransition {
+    ok = match d.state {
+        #created -> match next { (#running | #detached) -> true, _ -> false },
+        #running -> match next { (#parked | #exited | #detached) -> true, _ -> false },
+        #parked -> match next { (#running | #exited) -> true, _ -> false },
+        #exited -> match next { #joined -> true, _ -> false },
+        (#joined | #detached) -> false,
+    };
+    if !ok { #invalidTransition } else {
+        ec = match next { #exited -> exit_code, _ -> d.exit_code };
+        ThreadDesc(
+            tid: d.tid,
+            os_handle: d.os_handle,
+            stack_base: d.stack_base,
+            stack_size: d.stack_size,
+            guard_size: d.guard_size,
+            tls_base: d.tls_base,
+            entry_fn: d.entry_fn,
+            state: next,
+            exit_code: ec,
+        )
+    }
+}
+
+encode_thread_desc(d: ThreadDesc) -> [int] {
+    tg = match d.state {
+        #created -> 0,
+        #running -> 1,
+        #parked -> 2,
+        #exited -> 3,
+        #joined -> 4,
+        #detached -> 5,
+    };
+    pk = bitOr(shl(tg, 32), bitAnd(d.exit_code, 4294967295));
+    o0 = p64(p64(p64(p64([], d.tid), d.os_handle), d.stack_base), d.stack_size);
+    p64(p64(p64(p64(o0, d.guard_size), d.tls_base), d.entry_fn), pk)
+}
+
+decode_thread_desc(bs: [int]) -> ThreadDesc | #badStructSize | #invalidState {
+    if bs.len != WIN_SYNC_ABI[#threadDescSize] { #badStructSize } else {
+        pk = r64(bs, 56);
+        u = bitAnd(pk, 4294967295);
+        ec = if u >= 2147483648 then u - 4294967296 else u;
+        match tag_st(bitAnd(shr(pk, 32), 4294967295)) {
+            #invalidState -> #invalidState,
+            st -> ThreadDesc(
+                tid: r64(bs, 0),
+                os_handle: r64(bs, 8),
+                stack_base: r64(bs, 16),
+                stack_size: r64(bs, 24),
+                guard_size: r64(bs, 32),
+                tls_base: r64(bs, 40),
+                entry_fn: r64(bs, 48),
+                state: st,
+                exit_code: ec,
+            ),
+        }
+    }
+}
+
+/// Vyukov lock-free bounded MPSC ring buffer (`cap` power of two, `>= 2`).
+mpsc_new(cap: int) -> MpscRing | #badCapacity {
+    if cap < 2 || bitAnd(cap, cap - 1) != 0 { #badCapacity } else {
+        slots = loop i {
+            initial .xs: [MpscSlot] = [];
+            while i < cap;
+            xs' = xs.push(MpscSlot(seq: i, val: 0));
+        }.xs;
+        MpscRing(cap:, mask: cap - 1, head: 0, tail: 0, slots:)
+    }
+}
+
+mpsc_len(r: MpscRing) -> int = r.tail - r.head;
+
+mpsc_is_empty(r: MpscRing) -> bool = r.tail == r.head;
+
+mpsc_is_full(r: MpscRing) -> bool = r.tail - r.head >= r.cap;
+
+mpsc_reserve(r: MpscRing) -> MpscPushRes {
+    pos = r.tail;
+    if g_sl(r.slots, bitAnd(pos, r.mask)).seq != pos || r.tail - r.head >= r.cap {
+        MpscPushRes(ring: r, ok: false, ticket: -1)
+    } else {
+        nr = MpscRing(cap: r.cap, mask: r.mask, head: r.head, tail: pos + 1, slots: r.slots);
+        MpscPushRes(ring: nr, ok: true, ticket: pos)
+    }
+}
+
+mpsc_commit(r: MpscRing, ticket: int, val: int) -> MpscRing | #invalidTicket {
+    idx = bitAnd(ticket, r.mask);
+    if ticket < r.head || ticket >= r.tail || g_sl(r.slots, idx).seq != ticket { #invalidTicket } else {
+        ns = s_sl(r.slots, idx, MpscSlot(seq: ticket + 1, val:));
+        MpscRing(cap: r.cap, mask: r.mask, head: r.head, tail: r.tail, slots: ns)
+    }
+}
+
+mpsc_try_push(r: MpscRing, val: int) -> MpscPushRes {
+    res = mpsc_reserve(r);
+    if !res.ok { res } else {
+        match mpsc_commit(res.ring, res.ticket, val) {
+            #invalidTicket -> MpscPushRes(ring: r, ok: false, ticket: -1),
+            nr -> MpscPushRes(ring: nr, ok: true, ticket: res.ticket),
+        }
+    }
+}
+
+mpsc_try_pop(r: MpscRing) -> MpscPopRes {
+    pos = r.head;
+    idx = bitAnd(pos, r.mask);
+    sl = g_sl(r.slots, idx);
+    if sl.seq != pos + 1 { MpscPopRes(ring: r, has_val: false, val: 0) } else {
+        ns = s_sl(r.slots, idx, MpscSlot(seq: pos + r.cap, val: 0));
+        nr = MpscRing(cap: r.cap, mask: r.mask, head: pos + 1, tail: r.tail, slots: ns);
+        MpscPopRes(ring: nr, has_val: true, val: sl.val)
+    }
+}
+
+local mk_lk(nt: int, ns: int, ow: int, ac: int) -> TicketLock = TicketLock(
+    next_ticket: nt,
+    now_serving: ns,
+    owner_tid: ow,
+    acquisitions: ac,
+);
+
+/// Atomic FIFO ticket lock (`acquire`, `try_enter`, `unlock`).
+ticket_lock_new() -> TicketLock = mk_lk(0, 0, 0, 0);
+
+ticket_lock_acquire(lk: TicketLock, tid: int) -> TicketAcquireRes {
+    if tid <= 0 { TicketAcquireRes(lock: lk, acquired: false, ticket: -1) } else {
+        t = lk.next_ticket;
+        now = t == lk.now_serving && lk.owner_tid == 0;
+        ow = if now then tid else lk.owner_tid;
+        ac = if now then lk.acquisitions + 1 else lk.acquisitions;
+        TicketAcquireRes(lock: mk_lk(t + 1, lk.now_serving, ow, ac), acquired: now, ticket: t)
+    }
+}
+
+ticket_lock_try_enter(lk: TicketLock, tid: int, ticket: int) -> TicketAcquireRes {
+    if tid > 0 && lk.owner_tid == 0 && ticket == lk.now_serving {
+        nl = mk_lk(lk.next_ticket, lk.now_serving, tid, lk.acquisitions + 1);
+        TicketAcquireRes(lock: nl, acquired: true, ticket:)
+    } else { TicketAcquireRes(lock: lk, acquired: false, ticket:) }
+}
+
+ticket_lock_unlock(lk: TicketLock, tid: int) -> TicketLock | #notLocked | #notOwner {
+    if lk.owner_tid == 0 { #notLocked } else if lk.owner_tid != tid { #notOwner } else {
+        mk_lk(lk.next_ticket, lk.now_serving + 1, 0, lk.acquisitions)
+    }
+}
+
+/// Reusable generation-counted synchronization barrier (`parties >= 1`).
+barrier_new(parties: int) -> SyncBarrier | #badParties {
+    if parties < 1 { #badParties } else { SyncBarrier(parties:, arrived: 0, generation: 0) }
+}
+
+barrier_arrive(b: SyncBarrier) -> BarrierWaitRes {
+    n = b.arrived + 1;
+    rel = n >= b.parties;
+    ng = if rel then b.generation + 1 else b.generation;
+    nb = SyncBarrier(parties: b.parties, arrived: if rel then 0 else n, generation: ng);
+    BarrierWaitRes(barrier: nb, released: rel, is_leader: rel, generation: ng)
+}
