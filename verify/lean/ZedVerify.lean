@@ -29762,8 +29762,10 @@ info: 'ZedVerify.InnerLicmAffineIvSr.neg_rc_or_impure_rejected' does not depend 
 end ZedVerify.InnerLicmAffineIvSr
 
 /-
-  @cryptosafe Fail-Closed Hoisting & 1-Op SWAR AsciiOnly Soundness
-  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 12.
+  Abstract SWAR ASCII Predicates and Fixed-Trace Examples
+  Zero-trust Lean 4 proofs for self-contained UInt8/list definitions.
+  This file does not prove production @cryptosafe hoisting, machine-code constant-time
+  behavior, or a refinement from compiler/runtime SWAR implementations to these models.
 -/
 namespace ZedVerify.CryptosafeHoistSwarAscii
 
@@ -29772,15 +29774,19 @@ structure CryptoTrace where
   branches : List Bool
 deriving DecidableEq, Repr
 
+/-- Synthetic one-slot record; it is independent of inputs and not an execution trace. -/
 def hoistLenTrace (slot : Nat) : CryptoTrace :=
   { memSlots := [slot], branches := [] }
 
+/-- Pure selector model; it does not establish branchless emitted instructions or public control. -/
 def branchlessRead (isSmall : Bool) (smallVal leafVal : UInt8) : UInt8 :=
   if isSmall then smallVal else leafVal
 
+/-- Synthetic fixed trace record, not a trace derived from `branchlessRead`. -/
 def branchlessReadTrace (slotA slotB : Nat) : CryptoTrace :=
   { memSlots := [slotA, slotB], branches := [] }
 
+/-- Synthetic negative-control trace that records a branch predicate computed from the input byte. -/
 def leakyBranchTrace (secretByte : UInt8) : CryptoTrace :=
   { memSlots := [0], branches := [secretByte < 128] }
 
@@ -29838,7 +29844,7 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_non_ascii_sets_high_bit' depends 
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_non_ascii_sets_high_bit
 
-/-- Theorem 3: Packing 8 zero bytes passes 1-op SWAR `AsciiOnly`. -/
+/-- Example 3: this packed all-zero word passes the local high-bit mask predicate. -/
 theorem swar_ascii_zero_word :
     swarAsciiOnly64 (pack8 0 0 0 0 0 0 0 0) = true := by
   decide
@@ -29849,7 +29855,7 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_zero_word' depends on axiom
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_zero_word
 
-/-- Theorem 4: Packing 8 max ASCII bytes (`0x7F`) passes 1-op SWAR `AsciiOnly`. -/
+/-- Example 4: this packed all-`0x7F` word passes the local high-bit mask predicate. -/
 theorem swar_ascii_max_word :
     swarAsciiOnly64 (pack8 0x7F 0x7F 0x7F 0x7F 0x7F 0x7F 0x7F 0x7F) = true := by
   decide
@@ -29860,7 +29866,8 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_max_word' depends on axioms
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.swar_ascii_max_word
 
-/-- Theorem 5: Lane-wise SWAR `all8Ascii` equals `listAsciiOnly` on the 8-byte slice. -/
+/-- Theorem 5: the local eight Boolean lane checks equal `List.all` on the same bytes; this is
+    not a packed-word SWAR refinement theorem. -/
 theorem all8_ascii_eq_list (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) :
     all8Ascii b0 b1 b2 b3 b4 b5 b6 b7 = listAsciiOnly [b0, b1, b2, b3, b4, b5, b6, b7] := by
   simp [all8Ascii, listAsciiOnly, Bool.and_assoc]
@@ -29882,7 +29889,8 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.list_ascii_append' depends on axioms: 
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.list_ascii_append
 
-/-- Theorem 7: Hoisted `BytesLen`/`StrByteLen` trace is oblivious to secret byte contents. -/
+/-- Theorem 7: the fixed trace expression equals itself. This tautology does not relate trace to
+    `BytesLen`/`StrByteLen` execution or establish secret-independent behavior. -/
 theorem hoist_len_trace_oblivious (slot : Nat) (s1 s2 : List UInt8)
     (_hLen : s1.length = s2.length) :
     hoistLenTrace slot = hoistLenTrace slot := by
@@ -29894,7 +29902,7 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.hoist_len_trace_oblivious' does not de
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.hoist_len_trace_oblivious
 
-/-- Theorem 8: Branchless `SmallString`/`RopeLeaf` read selects `smallVal` when `isSmall = true`. -/
+/-- Theorem 8: the pure selector returns `smallVal` for a true selector. -/
 theorem branchless_read_small (a b : UInt8) :
     branchlessRead true a b = a := by
   rfl
@@ -29905,7 +29913,7 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.branchless_read_small' does not depend
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.branchless_read_small
 
-/-- Theorem 9: Branchless `SmallString`/`RopeLeaf` read selects `leafVal` when `isSmall = false`. -/
+/-- Theorem 9: the pure selector returns `leafVal` for a false selector. -/
 theorem branchless_read_leaf (a b : UInt8) :
     branchlessRead false a b = b := by
   rfl
@@ -29916,7 +29924,8 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.branchless_read_leaf' does not depend 
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.branchless_read_leaf
 
-/-- Theorem 10: Branchless read emits identical trace with zero secret branches. -/
+/-- Theorem 10: the separately constructed synthetic trace contains no branch entries. It is not
+    derived from the pure selector or from emitted code. -/
 theorem branchless_read_trace_zero_branches (slotA slotB : Nat) :
     (branchlessReadTrace slotA slotB).branches = [] := by
   rfl
@@ -29927,7 +29936,7 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.branchless_read_trace_zero_branches' d
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.branchless_read_trace_zero_branches
 
-/-- Theorem 11 (Negative Control 1): UTF-8 lead byte `0xC3` in lane 3 fails SWAR `AsciiOnly`. -/
+/-- Example 11: a word containing UTF-8 lead byte `0xC3` in lane 3 fails the local mask predicate. -/
 theorem neg_utf8_lead_byte_fails_swar :
     swarAsciiOnly64 (pack8 0x41 0x42 0x43 0xC3 0x45 0x46 0x47 0x48) = false := by
   decide
@@ -29940,7 +29949,7 @@ info: 'ZedVerify.CryptosafeHoistSwarAscii.neg_utf8_lead_byte_fails_swar' depends
 #guard_msgs in
 #print axioms ZedVerify.CryptosafeHoistSwarAscii.neg_utf8_lead_byte_fails_swar
 
-/-- Theorem 12 (Negative Control 2): Secret-dependent branching leaks distinct traces. -/
+/-- Synthetic negative control: the two selected byte values produce different recorded branch lists. -/
 theorem neg_secret_branch_leaks_trace :
     leakyBranchTrace 0x41 ≠ leakyBranchTrace 0x80 := by
   decide
