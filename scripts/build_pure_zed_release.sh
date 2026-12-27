@@ -1494,6 +1494,9 @@ stage_wasi_bundle() {
   [ -s "$zedc_wasm" ] || die "missing zedc.wasm artifact: ${zedc_wasm}"
   mkdir -p "$wasi_bundle_dir/bin" "$wasi_bundle_dir/lib/zed/backends" "$wasi_bundle_dir/share/zed"
 
+  if cmp -s "$zedc_wasm" "$cross_wasm"; then
+    die "zedc-cross.wasm (${cross_wasm}) is byte-identical to zedc.wasm (${zedc_wasm}); refusing to stage duplicate binary"
+  fi
   cp "$zedc_wasm" "$wasi_bundle_dir/bin/zedc.wasm"
   chmod 0644 "$wasi_bundle_dir/bin/zedc.wasm"
   if [ -n "$cross_wasm" ] && [ -s "$cross_wasm" ]; then

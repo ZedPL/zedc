@@ -1,13 +1,19 @@
-//! Linear-memory allocator builders, WASM intrinsic/constant helpers, and multi-module bundle splitter
-//! backing `zedc_full.wasm_compiler_driver` (`PortCaps = []`, scalar constants only).
+//! Linear-memory allocator builders, checked WASM arithmetic/Euclidean `div`/`mod` ZIR emitters, scalar type
+//! checks, function collection, and multi-module bundle splitter backing `zedc_full.wasm_compiler_driver`
+//! (`PortCaps = []`, scalar constants only).
 
 PortCaps = [];
 
-import intern.interner.{StringInterner, interner_resolve_or_empty};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
 import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, zb_finish, zb_new, zb_op, zb_op1, zb_push_code};
-import syntax.ast.{AstArena, arena_expr};
-import syntax.ast.expr_ops.{BinOp};
-import syntax.ast.ids.{ExprId};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_ty};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr_ops.{BinOp, ElseArm};
+import syntax.ast.ids.{ExprId, TypeId};
+import syntax.ast.side.{arena_type_facets};
+import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
+import syntax.parser.{parse_module_with_mode};
 
 local WASM_VAL_I32: int = 127;
 
@@ -16,7 +22,19 @@ local WASM_VAL_VOID: int = 64;
 /// Default standalone linear memory size in 64 KiB pages (`16` pages = `1 MiB`).
 WASM_DRIVER_MEM_PAGES: int = 16;
 
-/// Parses an unsigned decimal integer literal with optional `_` separators.
+/// Parsed Zed top-level function retained with its AST arena and string interner for Wasm lowering.
+struct ParsedWasmFn {
+    arena: AstArena,
+    it: StringInterner,
+    name: Utf8String,
+    exp: Utf8String,
+    df: DeclFunction,
+    consts: Map(Utf8String, int),
+    ptys: [int],
+    rty: int,
+}
+
+/// Parses an unsigned decimal integer literal with optional `_` separators, failing on `i64` overflow.
 parse_wasm_int_lit(raw: Utf8String) -> int | #badInt {
     st = loop i {
         initial .a = 0;
@@ -24,7 +42,12 @@ parse_wasm_int_lit(raw: Utf8String) -> int | #badInt {
         initial .ok = true;
         while i < raw.byte_len && ok;
         b = raw.byte_at(i);
-        (a', d', ok') = if b >= 48 && b <= 57 { (a * 10 + b - 48, d + 1, ok) } else { (a, d, b == 95) };
+        (a', d', ok') = if b >= 48 && b <= 57 {
+            dig = b - 48;
+            if a > 922337203685477580 || a == 922337203685477580 && dig > 7 { (a, d, false) } else {
+                (a * 10 + dig, d + 1, ok)
+            }
+        } else { (a, d, b == 95) };
     };
     if st.ok && st.d > 0 then st.a else #badInt
 }
@@ -54,6 +77,104 @@ eval_wasm_const_int(ast: AstArena, it: StringInterner, cs: Map(Utf8String, int),
         _ -> #badConst,
     }
 };
+
+/// Checks a parameter/return type annotation (`1=int`, `2=bool`, `0=unsupported`, rejecting refined ranges).
+check_wasm_scalar_type(ast: AstArena, it: StringInterner, tid_opt: TypeId | #none) -> int = match tid_opt {
+    #none -> 1,
+    tid -> if arena_type_bracket_refines(ast, tid) is not #none
+        || arena_type_where_refines(ast, tid) is not #none
+        || arena_type_facets(ast, tid) is not #none { 0 } else {
+        match arena_ty(ast, tid) {
+            #name(path) -> if path.len != 1 { 0 } else {
+                nm = interner_resolve_or_empty(it, path[0]);
+                if nm == "int" then 1 else if nm == "bool" then 2 else 0
+            },
+            _ -> 0,
+        }
+    },
+};
+
+/// Returns `true` iff [eid] is statically known to evaluate to a non-zero integer.
+expr_is_nonzero(
+    ast: AstArena,
+    it: StringInterner,
+    nz: Set(Utf8String),
+    consts: Map(Utf8String, int),
+    eid: ExprId,
+    d: int,
+) -> bool = if d <= 0 { false } else {
+    match arena_expr(ast, eid) {
+        #int(sym) -> match parse_wasm_int_lit(interner_resolve_or_empty(it, sym)) {
+            #badInt -> false,
+            v -> v != 0,
+        },
+        #unary(u) -> if u.op is #neg then expr_is_nonzero(ast, it, nz, consts, u.operand, d - 1) else false,
+        #annotated(a) -> expr_is_nonzero(ast, it, nz, consts, a.expr, d - 1),
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(it, sym);
+            if nz.contains(nm) { true } else { match consts.get(nm) { #notFound -> false, cv -> cv != 0 } }
+        },
+        _ -> false,
+    }
+};
+
+local expr_is_zero_lit(ast: AstArena, it: StringInterner, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+    #int(sym) -> match parse_wasm_int_lit(interner_resolve_or_empty(it, sym)) {
+        #badInt -> false,
+        v -> v == 0,
+    },
+    #annotated(a) -> expr_is_zero_lit(ast, it, a.expr),
+    _ -> false,
+};
+
+local expr_bare_name(ast: AstArena, it: StringInterner, eid: ExprId) -> Utf8String = match arena_expr(
+    ast,
+    eid,
+) {
+    #name(sym) -> interner_resolve_or_empty(it, sym),
+    #annotated(a) -> expr_bare_name(ast, it, a.expr),
+    _ -> "",
+};
+
+/// Extracts `(then_nz_var, else_nz_var)` proven non-zero by condition [eid].
+cond_nonzero_vars(ast: AstArena, it: StringInterner, eid: ExprId) -> (
+    Utf8String,
+    Utf8String,
+) = match arena_expr(ast, eid) {
+    #binary(bi) -> {
+        lnm = expr_bare_name(ast, it, bi.lhs);
+        rnm = expr_bare_name(ast, it, bi.rhs);
+        vn = if lnm != "" && expr_is_zero_lit(ast, it, bi.rhs) { lnm } else if rnm != ""
+            && expr_is_zero_lit(ast, it, bi.lhs) { rnm } else { "" };
+        if vn == "" { ("", "") } else if bi.op is #ne || bi.op is #gt || bi.op is #lt {
+            (vn, "")
+        } else if bi.op is #eq { ("", vn) } else { ("", "") }
+    },
+    #unary(u) -> if u.op is #not {
+        (t, e) = cond_nonzero_vars(ast, it, u.operand);
+        (e, t)
+    } else { ("", "") },
+    #annotated(a) -> cond_nonzero_vars(ast, it, a.expr),
+    _ -> ("", ""),
+};
+
+/// Finds the fallback expression of a `#divByZero` or wildcard arm inside [arms], or `#none`.
+find_div_zero_fallback(ast: AstArena, it: StringInterner, arms: [ElseArm]) -> ExprId | #none = loop i {
+    initial .hit: ExprId | #none = #none;
+    while i < arms.len && hit is #none;
+    arm = arms[i];
+    ok = match arm.pat {
+        #none -> false,
+        pid -> match arena_pat(ast, pid) {
+            #wild -> true,
+            #atom(pa) -> interner_resolve_or_empty(it, pa.name) == "divByZero",
+            _ -> false,
+        },
+    };
+    if ok {
+        hit' = arm.body;
+    };
+}.hit;
 
 /// Returns `true` iff [nm] is a pure-Zed linear-memory/shift intrinsic stub omitted from emitted Wasm funcs.
 is_wasm_intrinsic_stub(nm: Utf8String) -> bool = nm == "wasm_load_u8"
@@ -86,13 +207,63 @@ emit_wasm_intrinsic_tail(b: ZirBuilder, nm: Utf8String) -> ZirBuilder = if nm ==
     zb_op(b, op)
 };
 
-/// Emits a non-short-circuit binary arithmetic or comparison Low-ZIR op onto [b].
-emit_wasm_binop(b: ZirBuilder, op: BinOp) -> ZirBuilder | Utf8String = match op {
-    #add -> zb_op(b, ZIR_OP[#i64Add]),
-    #sub -> zb_op(b, ZIR_OP[#i64Sub]),
-    #mul -> zb_op(b, ZIR_OP[#i64Mul]),
-    (#intDiv | #div) -> zb_op(b, ZIR_OP[#i64DivS]),
-    #mod -> zb_op(b, ZIR_OP[#i64RemS]),
+/// Emits signed-overflow-checked `i64.add` or `i64.sub` using scratch locals `(sa, sa+1, sa+2)`.
+emit_wasm_checked_add_sub(b: ZirBuilder, is_add: bool, sa: int) -> ZirBuilder {
+    sb = sa + 1;
+    sr = sa + 2;
+    wop = if is_add then 10 else 11;
+    l1 = if is_add then sr else sb;
+    r0 = if is_add then sb else sa;
+    code = "5 ${sb} 5 ${sa} 4 ${sa} 4 ${sb} ${wop} 0 5 ${sr} "
+        ++ "4 ${sa} 4 ${l1} 17 0 4 ${r0} 4 ${sr} 17 0 15 0 2 0 24 0 56 64 "
+        ++ "2 1 2 0 13 0 7 0 58 0 4 ${sr}";
+    zb_push_code(b, code)
+}
+
+/// Emits signed-overflow-checked `i64.mul` using scratch locals `(sa, sa+1, sa+2)`.
+emit_wasm_checked_mul(b: ZirBuilder, sa: int) -> ZirBuilder {
+    sb = sa + 1;
+    sr = sa + 2;
+    code = "5 ${sb} 5 ${sa} 4 ${sa} 4 ${sb} 12 0 5 ${sr} 4 ${sa} 2 0 23 0 56 64 "
+        ++ "4 ${sa} 2 -1 22 0 4 ${sb} 2 1 2 63 18 0 22 0 31 0 56 64 "
+        ++ "2 1 2 0 13 0 7 0 57 0 4 ${sr} 4 ${sa} 13 0 4 ${sb} 23 0 56 64 "
+        ++ "2 1 2 0 13 0 7 0 58 0 58 0 58 0 4 ${sr}";
+    zb_push_code(b, code)
+}
+
+/// Opens `if sb == 0 (result i64)` after saving `(sa, sa+1)` for guarded Euclidean `div`/`mod`.
+emit_wasm_div_guard_open(b: ZirBuilder, sa: int) -> ZirBuilder {
+    sb = sa + 1;
+    zb_push_code(b, "5 ${sb} 5 ${sa} 4 ${sb} 21 0 56 126")
+}
+
+/// Emits `i64`-typed trap `1 / 0` (lowered to deterministic `unreachable` trap).
+emit_wasm_trap_i64(b: ZirBuilder) -> ZirBuilder = zb_push_code(b, "2 1 2 0 13 0");
+
+/// Emits Euclidean/floor `div` (`is_div`) or `mod` (`!is_div`) body with `(sa, sa+1)` preloaded (`sb != 0`).
+emit_wasm_euclid_div_mod_body(b: ZirBuilder, is_div: bool, sa: int) -> ZirBuilder {
+    sb = sa + 1;
+    sr = sa + 2;
+    hdr = "4 ${sb} 2 -1 22 0 4 ${sa} 2 1 2 63 18 0 22 0 31 0 56 126 ";
+    code = if is_div {
+        hdr
+            ++ "2 1 2 0 13 0 57 0 4 ${sa} 4 ${sb} 13 0 5 ${sr} "
+            ++ "4 ${sa} 4 ${sb} 14 0 2 0 24 0 56 126 4 ${sb} 2 0 25 0 56 126 "
+            ++ "4 ${sr} 2 1 11 0 57 0 4 ${sr} 2 1 10 0 58 0 57 0 4 ${sr} 58 0 58 0"
+    } else {
+        hdr
+            ++ "2 0 57 0 4 ${sa} 4 ${sb} 14 0 6 ${sr} "
+            ++ "2 0 24 0 56 126 4 ${sb} 2 0 25 0 56 126 "
+            ++ "4 ${sr} 4 ${sb} 10 0 57 0 4 ${sr} 4 ${sb} 11 0 58 0 57 0 4 ${sr} 58 0 58 0"
+    };
+    zb_push_code(b, code)
+}
+
+/// Emits a checked non-div binary arithmetic or comparison Low-ZIR op onto [b].
+emit_wasm_binop(b: ZirBuilder, op: BinOp, sa: int) -> ZirBuilder | Utf8String = match op {
+    #add -> emit_wasm_checked_add_sub(b, true, sa),
+    #sub -> emit_wasm_checked_add_sub(b, false, sa),
+    #mul -> emit_wasm_checked_mul(b, sa),
     #eq -> zb_op(zb_op(b, ZIR_OP[#i64Eq]), ZIR_OP[#i64ExtendI32U]),
     #ne -> zb_op(zb_op(b, ZIR_OP[#i64Ne]), ZIR_OP[#i64ExtendI32U]),
     #lt -> zb_op(zb_op(b, ZIR_OP[#i64LtS]), ZIR_OP[#i64ExtendI32U]),
@@ -101,6 +272,96 @@ emit_wasm_binop(b: ZirBuilder, op: BinOp) -> ZirBuilder | Utf8String = match op 
     #ge -> zb_op(zb_op(b, ZIR_OP[#i64GeS]), ZIR_OP[#i64ExtendI32U]),
     _ -> "E_UNSUPPORTED_BINOP",
 };
+
+local collect_one_fn(
+    ast: AstArena,
+    it: StringInterner,
+    is_entry: bool,
+    df: DeclFunction,
+    cs: Map(Utf8String, int),
+    out: [ParsedWasmFn],
+    seen: Set(Utf8String),
+) -> ([ParsedWasmFn], Set(Utf8String), Utf8String) {
+    nm = interner_resolve_or_empty(it, df.name);
+    if is_wasm_intrinsic_stub(nm) { (out, seen, "") } else {
+        rty = check_wasm_scalar_type(ast, it, df.ret_ty);
+        pt_st = loop j {
+            initial .ts: [int] = [];
+            initial .ok = rty != 0;
+            while j < df.params.len && ok;
+            pt = check_wasm_scalar_type(ast, it, df.params[j].ty);
+            if pt == 0 {
+                ok' = false;
+            } else {
+                ts' = ts.push(pt);
+            };
+        };
+        if !pt_st.ok { (out, seen, "E_UNSUPPORTED_TYPE") } else if seen.contains(nm) {
+            (out, seen, "E_DUP_FN:" ++ nm)
+        } else {
+            exp = if is_entry && nm == "main" then "zed_main" else if df.is_local then "" else nm;
+            pfn = ParsedWasmFn(arena: ast, it:, name: nm, exp:, df:, consts: cs, ptys: pt_st.ts, rty:);
+            (out.push(pfn), seen.insert(nm), "")
+        }
+    }
+}
+
+/// Parses Zed module source [src] and appends its top-level functions to [acc0], validating scalar types.
+collect_wasm_fns(src: Utf8String, is_entry: bool, acc0: [ParsedWasmFn], seen0: Set(Utf8String)) -> (
+    [ParsedWasmFn],
+    Set(Utf8String),
+)
+    | Utf8String {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 { "E_SYNTAX_ERROR: syntax error parsing Zed source" } else {
+        tdecls = parsed.top_decls;
+        st = loop i {
+            initial .out = acc0;
+            initial .seen = seen0;
+            initial .cs: Map(Utf8String, int) = Map();
+            initial .err = "";
+            while i < tdecls.len && err == "";
+            did = loop {
+                initial .cur = tdecls[i];
+                initial .done = false;
+                while !done;
+                match arena_decl(parsed.arena, cur) {
+                    #annotated(a) -> {
+                        cur' = a.decl;
+                    },
+                    _ -> {
+                        done' = true;
+                    },
+                };
+            }.cur;
+            match arena_decl(parsed.arena, did) {
+                #function(df) -> {
+                    (o2, s2, e2) = collect_one_fn(parsed.arena, it, is_entry, df, cs, out, seen);
+                    (out', seen', err') = (o2, s2, e2);
+                },
+                #bind(db) -> {
+                    dts = db.targets;
+                    if dts.len == 1 {
+                        match dts[0] {
+                            #name(sym) -> match eval_wasm_const_int(parsed.arena, it, cs, db.value, 16) {
+                                #badConst -> {},
+                                cv -> {
+                                    cs' = cs.set(interner_resolve_or_empty(it, sym), cv);
+                                },
+                            },
+                            _ -> {},
+                        };
+                    };
+                },
+                (#import(_) | #typeAlias(_) | #struct(_)) -> {},
+                _ -> {
+                    err' = "E_UNSUPPORTED_DECL";
+                },
+            };
+        };
+        if st.err != "" then st.err else (st.out, st.seen)
+    }
+}
 
 /// Builds a real 8-byte-aligned linear-memory bump allocator `zed_alloc(size: i32) -> i32` over
 /// `[262144..1048576)` (reserving `[0..262144)` for internal self-hosting compiler scratchpad).
@@ -162,3 +423,12 @@ split_zed_bundle_sources(bundle: Utf8String) -> [Utf8String] {
     tail = str_from_bytes(bundle.bytes().slice(st.start, bundle.byte_len)) else #badEncoding -> @sentinel "";
     st.out.push(tail)
 }
+
+/// Syncs loop next-state shadow locals.
+sync_loop_pairs(b0: ZirBuilder, pairs: [(int, int)], to_shadow: bool) -> ZirBuilder = loop i {
+    initial .b = b0;
+    while i < pairs.len;
+    (sl, nxt) = pairs[i];
+    (src, dst) = if to_shadow then (sl, nxt) else (nxt, sl);
+    b' = zb_op1(zb_op1(b, ZIR_OP[#localGet], src), ZIR_OP[#localSet], dst);
+}.b;

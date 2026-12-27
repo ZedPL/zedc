@@ -29,6 +29,7 @@ RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 SELFHOST_MODS=(
   "$SCRIPT_DIR/zedc_wasm_lex.zed"
   "$SCRIPT_DIR/zedc_wasm_emit.zed"
+  "$SCRIPT_DIR/zedc_wasm_ops.zed"
   "$SCRIPT_DIR/zedc_wasm_expr.zed"
   "$SCRIPT_DIR/zedc_wasm_parse.zed"
   "$SCRIPT_DIR/zedc_wasm_target.zed"
@@ -300,6 +301,7 @@ echo "==> Building bin/zedc.wasm (tree-shaken host-only WASM32 compiler; no cros
 concat_bundle "$SRC_STAGE/zedc_host_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_lex.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
+  "$SCRIPT_DIR/zedc_wasm_ops.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
   "$SCRIPT_DIR/zedc_wasm_host.zed"
@@ -309,6 +311,7 @@ echo "==> Building bin/zedc-cross.wasm (real self-hosting modular cross-compiler
 concat_bundle "$SRC_STAGE/zedc_cross_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_lex.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
+  "$SCRIPT_DIR/zedc_wasm_ops.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
   "$SCRIPT_DIR/zedc_wasm_target.zed" \
@@ -319,6 +322,7 @@ echo "==> Building lib/zed/backends/libzed_be_wasm.wasm (real modular WASM32 bac
 concat_bundle "$SRC_STAGE/be_wasm_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_lex.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
+  "$SCRIPT_DIR/zedc_wasm_ops.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
   "$SCRIPT_DIR/zedc_wasm_be_wasm.zed"
@@ -709,11 +713,13 @@ for (const [slug, wantBe, wantOs, wantPlan] of crossTargets) {
     assert.equal(osInst.exports.zabi_os_probe(10n), BigInt(170 + wantOs));
   }
 
-  // Non-wasm cross targets validate Zed source and return modular dispatch plan
+  // Non-wasm cross targets validate Zed source and fail closed with E_UNSUPPORTED_TARGET
   if (wantBe !== 4) {
     const cc = invokeCompiler(crossEx, "zedc_compile", "main() -> int = 42;", slug);
-    assert.ok(cc.res > 0, `zedc-cross must accept cross target ${slug}: ${JSON.stringify(cc)}`);
-    assert.equal(cc.out.toString("utf8"), wantPlan);
+    assert.ok(
+      cc.res < 0 && cc.out.includes("E_UNSUPPORTED_TARGET"),
+      `zedc-cross must fail closed with E_UNSUPPORTED_TARGET for ${slug}: ${JSON.stringify(cc)}`,
+    );
     const badSrc = invokeCompiler(crossEx, "zedc_compile", "main( -> int = ;", slug);
     assert.ok(badSrc.res < 0 && badSrc.out.includes("E_SYNTAX_ERROR"));
   }

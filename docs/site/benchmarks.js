@@ -5,6 +5,18 @@
   const RAW = 'https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/';
   const REPO = 'https://github.com/ZedPL/zed-benchmarks/tree/main/benchmarks/';
 
+  const SUITE_METHODOLOGY = {
+    curatedCount: 8,
+    repoSuiteCount: 370,
+    repoMeasuredCount: 191,
+    processor: 'AMD Ryzen 9 5950X 16-Core x86-64',
+    compilerRevision: '5d930f53',
+    auditDate: 'December 2026',
+    medianCycles: '3.76x-4.10x C',
+    medianInsns: '5.88x-5.91x C',
+    statusNote: 'General-purpose programs are under active optimization toward parity with C.',
+  };
+
   const BENCHMARKS = [
     { id: 'fannkuch_redux', title: 'Fannkuch-Redux', cat: 'numeric', desc: 'Integer permutation flipping & tight indexed loop swaps.' },
     { id: 'nbody', title: 'N-Body Simulation', cat: 'numeric', desc: 'Double-precision pairwise gravitational integration.' },
@@ -61,6 +73,21 @@
     img.addEventListener('click', () => openLightbox(img.src, img.alt));
   });
 
+  const methodologyNote = document.getElementById('bench-methodology-note');
+  if (methodologyNote) {
+    methodologyNote.innerHTML =
+      `<strong>Methodology &amp; Scope Disclosure:</strong> `
+      + `These ${escapeHtml(SUITE_METHODOLOGY.curatedCount)} core benchmarks measure curated shootout kernels `
+      + `in <code>ZedPL/zed-benchmarks</code> specifically targeted by compiler optimization passes. `
+      + `Across the broader ${escapeHtml(SUITE_METHODOLOGY.repoSuiteCount)}-program in-repo `
+      + `<code>benchmarks/c_vs_zed</code> parity suite (${escapeHtml(SUITE_METHODOLOGY.repoMeasuredCount)} measured `
+      + `against GCC <code>-O3</code> C on <strong>${escapeHtml(SUITE_METHODOLOGY.processor)}</strong>, `
+      + `compiler revision <code>${escapeHtml(SUITE_METHODOLOGY.compilerRevision)}</code>, `
+      + `${escapeHtml(SUITE_METHODOLOGY.auditDate)}), ordinary untuned programs currently average `
+      + `${escapeHtml(SUITE_METHODOLOGY.medianCycles)} cycles and ${escapeHtml(SUITE_METHODOLOGY.medianInsns)} `
+      + `instructions with 0 output mismatches. ${escapeHtml(SUITE_METHODOLOGY.statusNote)}`;
+  }
+
   const grid = document.getElementById('bench-grid');
   const cards = [];
   if (grid) {
@@ -78,7 +105,7 @@
         <div class="bench-img-frame">
           <img src="${escapeHtml(src)}" alt="${escapeHtml(b.title)} pure-Zed SVG benchmark comparison across languages" loading="${loading}">
         </div>
-        <figcaption>${escapeHtml(b.desc)}</figcaption>
+        <figcaption>${escapeHtml(b.desc)} <span class="bench-tag">Curated shootout (ZedPL/zed-benchmarks)</span></figcaption>
       `;
       const img = fig.querySelector('img');
       img?.addEventListener('click', () => openLightbox(src, `${b.title} — Language Comparison`));

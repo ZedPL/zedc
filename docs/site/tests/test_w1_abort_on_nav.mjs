@@ -1,19 +1,16 @@
-// Focused W1 residual regression test: leaving a lesson or starting a new
-// evaluation in docs/site/app.js immediately cancels & terminates any running
-// slow/hung worker evaluation via { signal, terminateOnAbort: true }.
+// Focused W1 behavioral regression test: drives createCoalescedEvaluator,
+// createWorkerPlaygroundRunner, and initApp with a stand-in Worker to verify
+// which evaluations abort vs complete across edits, sliders, check fallbacks,
+// queued requests, and lesson navigation (zero fragile app.js string searches).
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import {
+  EDITOR_DEBOUNCE_MS,
   PLAYGROUND_TIMEOUT_MS,
+  createCoalescedEvaluator,
   createWorkerPlaygroundRunner,
   init as initApp,
 } from '../app.js';
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const siteRoot = path.resolve(here, '..');
 
 function makeMockEl(id = '', docRef = null) {
   const listeners = new Map();
@@ -92,21 +89,142 @@ function makeMockEl(id = '', docRef = null) {
   };
 }
 
-// 1. Source check: runEval passes terminateOnAbort: true and cleanupTopic calls cancelPending.
+// 1. Behavioral scheduler + worker runner tests (no fragile source-string searches on app.js).
 {
-  const appSrc = await fs.readFile(path.join(siteRoot, 'app.js'), 'utf8');
-  assert.ok(
-    appSrc.includes('playground.evaluate(sourceCode, { signal, terminateOnAbort: true })'),
-    'W1: runEval must pass { signal, terminateOnAbort: true } to playground.evaluate',
-  );
-  assert.ok(
-    appSrc.includes('playground.check(sourceCode, { signal, terminateOnAbort: true })'),
-    'W1: runEval must pass { signal, terminateOnAbort: true } to playground.check',
-  );
-  assert.ok(
-    appSrc.includes('cancelPending?.()'),
-    'W1: cleanupTopic must invoke cancelPending so no queued requests linger across lessons',
-  );
+  let moduleLoads = 0;
+  let workerSpawns = 0;
+  let workerTerminates = 0;
+  const posted = [];
+  const completed = [];
+  const canceled = [];
+
+  const runner = createWorkerPlaygroundRunner({
+    timeoutMs: PLAYGROUND_TIMEOUT_MS,
+    moduleLoader: async () => {
+      moduleLoads += 1;
+      return { __cachedWasmMod: true };
+    },
+    workerFactory() {
+      workerSpawns += 1;
+      let alive = true;
+      const listeners = new Map();
+      return {
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        postMessage(msg) {
+          if (!alive) return;
+          if (msg?.type === 'init') {
+            setTimeout(() => {
+              if (!alive) return;
+              for (const fn of listeners.get('message') || []) {
+                fn({ data: { type: 'ready', ok: true } });
+              }
+            }, 1);
+            return;
+          }
+          posted.push({ op: msg.op, source: msg.source });
+          if (msg.source.includes('hang_')) {
+            return;
+          }
+          const delay = msg.source.includes('medium_') ? 35 : 5;
+          setTimeout(() => {
+            if (!alive) return;
+            for (const fn of listeners.get('message') || []) {
+              fn({
+                data: {
+                  id: msg.id,
+                  ok: true,
+                  result: { ok: true, value: msg.source.trim(), fields: {}, symbols: [], lines: [], inlays: [] },
+                },
+              });
+            }
+          }, delay);
+        },
+        terminate() {
+          alive = false;
+          workerTerminates += 1;
+        },
+      };
+    },
+  });
+
+  try {
+    const scheduler = createCoalescedEvaluator(
+      async (source, { signal } = {}) => {
+        const res = await runner.evaluate(source, { signal, terminateOnAbort: true });
+        if (res?.canceled) {
+          canceled.push(source);
+        } else if (res?.ok) {
+          completed.push(source);
+        }
+      },
+      { debounceMs: 15 },
+    );
+
+    // 1A: abortInFlight: true immediately aborts a hung evaluation and completes the newest one.
+    const t0 = Date.now();
+    scheduler.schedule('hang_first', { immediate: true, abortInFlight: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(workerSpawns, 1, 'W1-1A: first hung eval spawns worker 1');
+    assert.equal(workerTerminates, 0, 'W1-1A: worker 1 still active before replacement');
+
+    scheduler.schedule('fast_second', { immediate: true, abortInFlight: true });
+    await new Promise((r) => setTimeout(r, 40));
+    const dt = Date.now() - t0;
+    assert.ok(dt < 500, `W1-1A: replacement eval must abort hung worker immediately, took ${dt}ms`);
+    assert.equal(workerTerminates, 1, 'W1-1A: hung worker must be terminated once');
+    assert.equal(workerSpawns, 2, 'W1-1A: replacement eval respawns worker 2');
+    assert.equal(moduleLoads, 1, 'W1-1A: cached WASM module must not reload');
+    assert.deepEqual(canceled, ['hang_first'], 'W1-1A: hung eval must be recorded as canceled');
+    assert.deepEqual(completed, ['fast_second'], 'W1-1A: only replacement eval must complete');
+
+    // 1B: Slider-style updates (abortInFlight: false) let in-flight finish and coalesce intermediate values.
+    completed.length = 0;
+    canceled.length = 0;
+    posted.length = 0;
+    const termsBeforeSlider = workerTerminates;
+    scheduler.schedule('medium_s1', { immediate: true, abortInFlight: false });
+    await new Promise((r) => setTimeout(r, 10));
+    scheduler.schedule('slider_s2', { delayMs: 5, abortInFlight: false });
+    scheduler.schedule('slider_s3', { delayMs: 5, abortInFlight: false });
+    scheduler.schedule('slider_s4', { delayMs: 5, abortInFlight: false });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(
+      workerTerminates,
+      termsBeforeSlider,
+      'W1-1B: slider updates (abortInFlight: false) must not terminate an in-flight worker',
+    );
+    assert.deepEqual(
+      completed,
+      ['medium_s1', 'slider_s4'],
+      'W1-1B: in-flight eval and final coalesced slider value must complete; intermediates dropped',
+    );
+    assert.equal(
+      posted.some((p) => p.source === 'slider_s2' || p.source === 'slider_s3'),
+      false,
+      'W1-1B: superseded intermediate slider values must never be posted to the worker',
+    );
+
+    // 1C: cancelPending() + scheduler.cancel() aborts hung eval and cancels queued work cleanly.
+    completed.length = 0;
+    canceled.length = 0;
+    scheduler.schedule('hang_before_nav', { immediate: true, abortInFlight: true });
+    await new Promise((r) => setTimeout(r, 20));
+    const queuedFmt = runner.format('queued_before_nav');
+    scheduler.schedule('debounced_after_nav', { delayMs: 25, abortInFlight: true });
+    runner.cancelPending();
+    scheduler.cancel();
+    await new Promise((r) => setTimeout(r, 50));
+    const fmtRes = await queuedFmt;
+    assert.equal(fmtRes.canceled, true, 'W1-1C: queued format request must be canceled');
+    assert.equal(workerTerminates, termsBeforeSlider + 1, 'W1-1C: cancel must terminate hung worker');
+    assert.deepEqual(canceled, ['hang_before_nav'], 'W1-1C: hung eval must abort on cancel');
+    assert.deepEqual(completed, [], 'W1-1C: neither hung nor debounced eval may complete after cancel');
+  } finally {
+    runner.terminate();
+  }
 }
 
 // 2. End-to-end navigation & new-evaluation abort tests against real createWorkerPlaygroundRunner.
@@ -143,11 +261,32 @@ function makeMockEl(id = '', docRef = null) {
             }, 1);
             return;
           }
-          postedSources.push(msg.source);
-          if (msg.source.includes('hang_eval')) {
+          postedSources.push(`${msg.op}:${msg.source}`);
+          if (msg.op === 'evaluate' && msg.source.includes('hang_eval')) {
             return;
           }
-          const value = msg.source.includes('77') ? '77' : '42';
+          if (msg.op === 'evaluate' && msg.source.includes('hang_check')) {
+            setTimeout(() => {
+              for (const fn of listeners.get('message') || []) {
+                fn({
+                  data: {
+                    id: msg.id,
+                    ok: true,
+                    result: { ok: false, error: 'runtime failure', diagnostics: [] },
+                  },
+                });
+              }
+            }, 3);
+            return;
+          }
+          if (msg.op === 'check' && msg.source.includes('hang_check')) {
+            return;
+          }
+          const value = msg.source.includes('99')
+            ? '99'
+            : msg.source.includes('77')
+              ? '77'
+              : '42';
           setTimeout(() => {
             for (const fn of listeners.get('message') || []) {
               fn({
@@ -286,10 +425,41 @@ function makeMockEl(id = '', docRef = null) {
       'W1: new eval must render 77 immediately',
     );
 
-    // B: Reset back to hung code, queue a stray format request, then navigate away to Lesson 2.
+    // B: Trigger a hung playground.check() fallback, then abort it via an editor edit (debounced abortInFlight).
+    const textarea = byId
+      .get('topic-view')
+      .querySelector('[data-editor-host]')
+      .querySelector('.zed-editor-input');
+    assert.ok(textarea, 'W1: mounted editor must expose .zed-editor-input textarea');
+    textarea.value = 'hang_check_code();\n';
+    byId.get('topic-view').querySelector('[data-run]').dispatch('click', {});
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(
+      postedSources.some((s) => s.startsWith('check:hang_check_code')),
+      'W1: failed evaluate without diagnostics must fall through to playground.check',
+    );
+    const termsBeforeCheckAbort = workerTerminates;
+    const tEdit0 = Date.now();
+    textarea.value = '.ans = 99;\n';
+    textarea.dispatch('input', {});
+    await new Promise((r) => setTimeout(r, EDITOR_DEBOUNCE_MS + 50));
+    const editMs = Date.now() - tEdit0;
+    assert.equal(
+      workerTerminates,
+      termsBeforeCheckAbort + 1,
+      'W1: editing while playground.check is hung must terminate the hung worker immediately',
+    );
+    assert.ok(editMs < 600, `W1: edit abort of hung check must not wait for 2000ms timeout, took ${editMs}ms`);
+    assert.ok(
+      byId.get('topic-view').querySelector('[data-output-panel]').innerHTML.includes('99'),
+      'W1: edited evaluation must render 99 cleanly after aborting hung check',
+    );
+
+    // C: Reset back to hung code, queue a stray format request, then navigate away to Lesson 2.
+    const termsBeforeNav = workerTerminates;
     byId.get('topic-view').querySelector('[data-reset]').dispatch('click', {});
     await new Promise((r) => setTimeout(r, 25));
-    assert.equal(workerTerminates, 1, 'W1: fast eval finished cleanly before reset');
+    assert.equal(workerTerminates, termsBeforeNav, 'W1: fast eval finished cleanly before reset');
     const strayFormatPromise = runner.format('queued_format();\n');
 
     const tNav0 = Date.now();
@@ -299,7 +469,7 @@ function makeMockEl(id = '', docRef = null) {
 
     const strayFormatRes = await strayFormatPromise;
     assert.equal(strayFormatRes.canceled, true, 'W1: cleanupTopic must cancel queued requests via cancelPending');
-    assert.equal(workerTerminates, 2, 'W1: navigating away must immediately terminate hung worker');
+    assert.equal(workerTerminates, termsBeforeNav + 1, 'W1: navigating away must immediately terminate hung worker');
     assert.ok(navMs < 500, `W1: navigation must abort hung worker immediately (<500ms), took ${navMs}ms`);
     assert.equal(moduleLoads, 1, 'W1: navigation respawn must reuse cached WASM module');
     assert.ok(

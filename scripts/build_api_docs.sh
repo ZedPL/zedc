@@ -412,7 +412,7 @@ if os.path.isfile(css_path):
 BUILTINS = {
     "Utf8String": "Built-in immutable UTF-8 string value.",
     "Bytes": "Built-in immutable byte buffer ([int[0..=255]]).",
-    "int": "Built-in signed 64-bit integer.",
+    "int": "Built-in arbitrary-precision signed integer (inline 64-bit fast path with transparent BigInt promotion).",
     "f64": "Built-in IEEE-754 binary64 floating-point number.",
     "f32": "Built-in IEEE-754 binary32 floating-point number.",
     "bool": "Built-in boolean (true | false).",
@@ -435,7 +435,7 @@ script_re = re.compile(r'<script>((?:(?!</script>).)*)</script>', re.S)
 # escaped brackets (\[), and Markdown links ([text](url)); matches intra-doc [symbol] refs
 # including dotted and :: qualified paths (matching LSP F12 / hover semantics).
 tok_re = re.compile(
-    r'(<a\b[^>]*>.*?</a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())',
+    r'(<a\b[^>]*>.*?</a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![A-Za-z0-9_)\]])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())',
     re.S,
 )
 seg_re = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
@@ -663,25 +663,25 @@ def link_doc_body(fname, item_id, item_params, param_types, body):
                 pt = param_types.get(norm)
                 ptip = f"param {norm}: {pt}" if pt else f"param {norm}"
                 return make_sym_anchor(raw_sym, f"#{item_id}-param-{norm}", ptip, "doc-param")
-            # 2. Same-module declaration first, then unambiguous global declaration.
+            # 2. Same-module `local` declaration directly after parameters (before other modules' public symbols).
+            if local_syms and norm in local_syms:
+                tip = html.escape(local_syms[norm], quote=True)
+                return f'<code class="doc-local-sym" title="{tip}">{html.escape(raw_sym)}</code>'
+            # 3. Same-module public declaration first, then unambiguous global declaration.
             hit = pick_candidate(global_syms.get(norm), fname)
             if hit:
                 target_page, target_id, sig_txt = hit
                 href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
                 return make_sym_anchor(raw_sym, href, sig_txt)
-            # 3. Built-in prelude type.
+            # 4. Built-in prelude type.
             if norm in BUILTINS:
                 used_builtins.add(norm)
                 return make_sym_anchor(raw_sym, f"index.html#builtin-{norm}", BUILTINS[norm])
-            # 4. Unambiguous module short name.
+            # 5. Unambiguous module short name.
             mhit = pick_candidate(module_pages.get(norm), fname)
             if mhit:
                 target_page, mtip = mhit
                 return make_sym_anchor(raw_sym, target_page, mtip)
-            # 5. Same-module `local` declaration (rendered with hover tooltip, zero broken anchor).
-            if local_syms and norm in local_syms:
-                tip = html.escape(local_syms[norm], quote=True)
-                return f'<code class="doc-local-sym" title="{tip}">{html.escape(raw_sym)}</code>'
             unresolved_refs.append((fname, item_id, raw_sym))
             return full
 
