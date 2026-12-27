@@ -15963,22 +15963,29 @@ static const struct { S1RcHdr hdr; int64_t len; } g_empty_iset_obj = {
     0
 };
 
-/* C117 + Q154: OS-independent immortal `.rodata` string recognition via compiler-emitted
- * `s1_rodata_start`/`s1_rodata_end` symbol bounds + dynamic registration for DSOs/C tests.
- * Zero OS syscalls when compiler bounds are present; works on Linux x64/ARM64/RV64 (even
- * at low -no-pie addresses 0x10000+ and under QEMU), macOS, Windows, and bare-metal. */
+/* C117 + Q154 + E445: OS-independent immortal rodata string recognition across arbitrary
+ * multi-object links via linker-synthesized section bounds (`__start_s1_rodata`/`__stop_s1_rodata`
+ * on ELF, `section$start$`/`section$end$` on Mach-O, grouped `.rdata$1`/`.rdata$2`/`.rdata$3` on
+ * COFF) plus weak legacy `s1_rodata_start`/`s1_rodata_end` fallback and dynamic DSO registration. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+extern const uint8_t __start_s1_rodata[] __attribute__((weak));
+extern const uint8_t __stop_s1_rodata[] __attribute__((weak));
 extern const uint8_t s1_rodata_start[] __attribute__((weak));
 extern const uint8_t s1_rodata_end[] __attribute__((weak));
+#elif defined(__APPLE__) && (defined(__GNUC__) || defined(__clang__))
+extern const uint8_t s1_rodata_start[] __asm("section$start$__TEXT$__const");
+extern const uint8_t s1_rodata_end[] __asm("section$end$__TEXT$__const");
+#elif defined(_MSC_VER)
+#pragma section(".rdata$1", read)
+#pragma section(".rdata$3", read)
+__declspec(allocate(".rdata$1")) static const uint8_t s1_rodata_start[1] = { 0u };
+__declspec(allocate(".rdata$3")) static const uint8_t s1_rodata_end[1]   = { 0u };
+#elif defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((section(".rdata$1"), used)) static const uint8_t s1_rodata_start[1] = { 0u };
+__attribute__((section(".rdata$3"), used)) static const uint8_t s1_rodata_end[1]   = { 0u };
 #elif defined(__GNUC__) || defined(__clang__)
 __attribute__((weak)) const uint8_t s1_rodata_start[1] = { 0u };
 __attribute__((weak)) const uint8_t s1_rodata_end[1]   = { 0u };
-#elif defined(_MSC_VER)
-static const uint8_t g_s1_rodata_weak_empty[1] = { 0u };
-extern const uint8_t s1_rodata_start[];
-extern const uint8_t s1_rodata_end[];
-#pragma comment(linker, "/alternatename:s1_rodata_start=g_s1_rodata_weak_empty")
-#pragma comment(linker, "/alternatename:s1_rodata_end=g_s1_rodata_weak_empty")
 #else
 static const uint8_t s1_rodata_start[1] = { 0u };
 static const uint8_t s1_rodata_end[1]   = { 0u };
@@ -16009,8 +16016,19 @@ static inline uintptr_t s1_opaque_sym_addr(const void *p) {
 
 static void s1_ro_sym_init(void) {
     g_s1_ro_sym_init = 1;
-    uintptr_t lo = s1_opaque_sym_addr(s1_rodata_start);
-    uintptr_t hi = s1_opaque_sym_addr(s1_rodata_end);
+    uintptr_t lo = 0u;
+    uintptr_t hi = 0u;
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    lo = s1_opaque_sym_addr(__start_s1_rodata);
+    hi = s1_opaque_sym_addr(__stop_s1_rodata);
+    if (!(lo != 0u && hi > lo)) {
+        lo = s1_opaque_sym_addr(s1_rodata_start);
+        hi = s1_opaque_sym_addr(s1_rodata_end);
+    }
+#else
+    lo = s1_opaque_sym_addr(s1_rodata_start);
+    hi = s1_opaque_sym_addr(s1_rodata_end);
+#endif
     if (lo != 0u && hi > lo && (hi - lo) >= sizeof(S1RcHdr) + sizeof(int64_t)) {
         g_s1_ro_sym_lo = lo;
         g_s1_ro_sym_hi = hi;
