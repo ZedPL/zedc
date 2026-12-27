@@ -116,18 +116,45 @@
               chmod 0644 "$out/lib/zed/rt_shim.o"
               cp "$stage_root/share/zed/rt_shim.c" "$out/share/zed/rt_shim.c"
               chmod 0644 "$out/share/zed/rt_shim.c"
-              if [ -d "$stage_root/lib/zed/backends" ]; then
-                mkdir -p "$out/lib/zed/backends"
-                for be in "$stage_root/lib/zed/backends"/libzed_*; do
-                  if [ -L "$be" ]; then
-                    cp -P "$be" "$out/lib/zed/backends/$(basename "$be")"
-                  elif [ -f "$be" ]; then
-                    cp "$be" "$out/lib/zed/backends/$(basename "$be")"
-                    chmod 0755 "$out/lib/zed/backends/$(basename "$be")"
-                  fi
-                done
-              fi
+              dylib_ext="${if pkgs.stdenv.isDarwin then ".dylib" else ".so"}"
+              mkdir -p "$out/lib/zed/backends"
+              for stem in \
+                libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \
+                libzed_be_kintex7 libzed_be_ptx libzed_be_spirv libzed_be_mcu \
+                libzed_os_linux libzed_os_macos libzed_os_windows libzed_os_wasi; do
+                be="$stage_root/lib/zed/backends/${stem}${dylib_ext}"
+                test -s "$be" && test ! -L "$be"
+                cp "$be" "$out/lib/zed/backends/${stem}${dylib_ext}"
+                chmod 0755 "$out/lib/zed/backends/${stem}${dylib_ext}"
+              done
               runHook postInstall
+            '';
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              out_bin="$out/bin"
+              test ! -e "$out_bin/lib"
+              for tool in zedc zedc-cross zedi zedsh; do
+                test -x "$out_bin/$tool" && test ! -L "$out_bin/$tool"
+                ver_out="$("$out_bin/$tool" --version)"
+                case "$ver_out" in
+                  *"${version}"*) ;;
+                  *)
+                    echo "flake installCheckPhase: $tool --version mismatch (expected ${version}, got $ver_out)" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+              test -s "$out/lib/zed/rt_shim.o"
+              test -s "$out/share/zed/rt_shim.c"
+              dylib_ext="${if pkgs.stdenv.isDarwin then ".dylib" else ".so"}"
+              for stem in \
+                libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \
+                libzed_be_kintex7 libzed_be_ptx libzed_be_spirv libzed_be_mcu \
+                libzed_os_linux libzed_os_macos libzed_os_windows libzed_os_wasi; do
+                test -s "$out/lib/zed/backends/${stem}${dylib_ext}"
+              done
+              runHook postInstallCheck
             '';
             meta = with pkgs.lib; {
               description = "Zed programming language pure-Zed compiler (zedc, zedc-cross), interpreter/JIT (zedi), and shell (zedsh)";

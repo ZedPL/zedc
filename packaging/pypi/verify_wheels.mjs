@@ -189,6 +189,10 @@ function checkElfGlibc(whlName, scriptName, data, spec, tmpDir) {
       continue;
     }
     if (!inVerneed) continue;
+    const priv = line.match(/Name:\s+GLIBC_PRIVATE\s+Flags:\s+(.+?)\s+Version:/);
+    if (priv && !/\bWEAK\b/i.test(priv[1])) {
+      fail(`${whlName}: ${scriptName} requires non-weak GLIBC_PRIVATE which is not portable across glibc releases`);
+    }
     const m = line.match(/Name:\s+GLIBC_(\d+)\.(\d+)(?:\.(\d+))?\s+Flags:\s+(.+?)\s+Version:/);
     if (!m) continue;
     const flags = m[4];
