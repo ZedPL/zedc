@@ -1,0 +1,495 @@
+//! Pure-Zed `@export_c("s1_*")` runtime unit compiler & link-cutover planner (`PortCaps = []`).
+//!
+//! Enumerates every `s1_*` / runtime symbol needed by a compiled Zed program (from `IrFunc` + `ExtPool` names
+//! or explicit symbol sets), binds each symbol to its pure-Zed Tier-0 (`rt_kernel`), Tier-1 (`rt_dropin` +
+//! `rt_dropin_sys`), OS (`rt_os`), or CRT-free `_start` unit, plans the minimal acyclic link closure, and
+//! verifies ZERO `.c` shim files (`rt_shim.c`, `rt_shim_ecs_v091.h`, `mcp_tty_bridge.c`, `main_shim.c`)
+//! appear anywhere in the link closure.
+
+PortCaps = [];
+
+import ir.{IR, IrFunc};
+import stage1_driver.zero_shim_cutover.s1_rt_builtin_lower.{
+    RtLowerTarget,
+    RtTargetArch,
+    RtTargetOs,
+    is_valid_rt_target,
+};
+
+/// Pure-Zed runtime architectural tier and OS compatibility scope for `@export_c("s1_*")` units.
+type RtModuleTier = #tier0Kernel | #tier1Dropin | #tier1DropinSys | #osLayer | #crtStartUnit;
+
+type UnitOsScope = #anyOs | #linuxOnly | #macosOnly | #windowsOnly | #wasiOnly | #nativeOnly;
+
+/// Binding of one `@export_c("s1_*")` symbol to its owning pure-Zed runtime module and function.
+struct ExportCSymBinding {
+    export_c_name: Utf8String,
+    tier: RtModuleTier,
+    unit_id: Utf8String,
+    source_path: Utf8String,
+    zed_fn_name: Utf8String,
+}
+
+/// One pure-Zed runtime compilation unit scheduled into the zero-C-shim link closure.
+struct RtCompileUnit {
+    unit_id: Utf8String,
+    tier: RtModuleTier,
+    os_scope: UnitOsScope,
+    source_path: Utf8String,
+    obj_path: Utf8String,
+    deps: [Utf8String],
+    exact_syms: [Utf8String],
+    sym_prefixes: [Utf8String],
+    exported_c_syms: [Utf8String],
+    is_crt_start: bool,
+}
+
+/// Complete `@export_c("s1_*")` runtime compilation & link-cutover plan for one Zed binary.
+struct ExportCRtPlan {
+    target: RtLowerTarget,
+    entry_symbol: Utf8String,
+    program_obj: Utf8String,
+    needed_symbols: [Utf8String],
+    bindings: [ExportCSymBinding],
+    compile_units: [RtCompileUnit],
+    link_inputs: [Utf8String],
+    c_shim_file_count: int,
+    unresolved_symbols: [Utf8String],
+    zero_c_shim_verified: bool,
+}
+
+/// Fail-closed planning and audit errors for pure-Zed `@export_c("s1_*")` cutover.
+type ExportCPlanErr = #unsupportedTarget(RtTargetOs, RtTargetArch)
+    | #forbiddenCShimInput(Utf8String)
+    | #unresolvedRuntimeSymbols([Utf8String])
+    | #targetIncompatibleSymbol(Utf8String, RtTargetOs)
+    | #duplicateExportCSymbol(Utf8String)
+    | #missingCrtStartUnit
+    | #cyclicUnitDependency(Utf8String)
+    | #invalidLinkClosure(Utf8String);
+
+local struct BindOut { binds: [ExportCSymBinding], roots: [Utf8String], unres: [Utf8String] }
+
+local struct ClosedUnits { units: [RtCompileUnit] }
+
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
+
+local gs(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local bat(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local split_p(s: Utf8String) -> [Utf8String] = if s.byte_len == 0 then [] else s.split("|");
+
+local sort_dedup(xs: [Utf8String]) -> [Utf8String] {
+    s = xs.sort();
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < s.len;
+        v = gs(s, i);
+        out' = if v != "" && (out.len == 0 || gs(out, out.len - 1) != v) then out.push(v) else out;
+    }.out
+}
+
+local first_missing(have: [Utf8String], req: [Utf8String]) -> Utf8String = loop i {
+    initial .m = "";
+    while i < req.len && m == "";
+    s = gs(req, i);
+    m' = if !have.contains(s) then s else "";
+}.m;
+
+local first_forbidden(t: RtLowerTarget, xs: [Utf8String]) -> Utf8String = loop i {
+    initial .hit = "";
+    while i < xs.len && hit == "";
+    p = gs(xs, i);
+    hit' = if is_forbidden_c_shim_path(t, p) then p else "";
+}.hit;
+
+/// Returns `true` iff [path] refers to a forbidden C shim (`rt_shim.c`, `rt_shim_ecs_v091.h`,
+/// `mcp_tty_bridge.c`, `main_shim.c`, any `.c`/`.h` source, or Linux C CRT objects).
+is_forbidden_c_shim_path(target: RtLowerTarget, path: Utf8String) -> bool {
+    ps = path.replace("\\", "/").split("/");
+    low = (if ps.len > 0 then gs(ps, ps.len - 1) else path).lower();
+    low.contains("rt_shim")
+        || low.contains("mcp_tty_bridge")
+        || low.contains("main_shim")
+        || low.ends_with(".c")
+        || low.ends_with(".h")
+        || target.os == #linux && (low == "crt1.o" || low == "scrt1.o" || low == "crti.o" || low == "crtn.o")
+}
+
+/// Canonical CRT-free entry symbol replacing `main_shim.c` for [target].
+crt_free_entry_symbol(target: RtLowerTarget) -> Utf8String = match target.os {
+    #linux -> "_start",
+    #macos -> "LC_MAIN",
+    #windows -> "mainCRTStartup",
+    #wasi -> "_start",
+};
+
+/// Returns `true` iff [sym] belongs to the Zed runtime ABI symbol namespace.
+is_zed_rt_symbol(sym: Utf8String) -> bool = sym.starts_with("s1_")
+    || sym.starts_with("zed_s1_")
+    || sym.starts_with("g_s1_")
+    || sym.starts_with("rt_os_")
+    || sym == "main";
+
+/// Scans every `IrFunc` in [funcs] and resolves every referenced runtime symbol from `ext_names`.
+enumerate_program_rt_symbols(funcs: [IrFunc], fn_count: int, ext_names: [Utf8String]) -> [Utf8String] {
+    raw = loop fi {
+        initial .acc: [Utf8String] = [];
+        while fi < funcs.len;
+        (ops, a0s, ims) = (funcs[fi].ops, funcs[fi].a0, funcs[fi].imm);
+        acc' = loop ii {
+            initial .cur = acc;
+            while ii < ops.len;
+            op = gi(ops, ii, -1);
+            sidx = if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+                gi(a0s, ii, -1)
+            } else if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] { gi(ims, ii, -1) } else { -1 };
+            nm = if sidx >= fn_count && sidx - fn_count < ext_names.len then gs(
+                ext_names,
+                sidx - fn_count,
+            ) else "";
+            cur' = if nm != "" && is_zed_rt_symbol(nm) && !cur.contains(nm) then cur.push(nm) else cur;
+        }.cur;
+    }.acc;
+    sort_dedup(raw)
+}
+
+local mk_u(
+    t: RtLowerTarget,
+    ti: RtModuleTier,
+    sc: UnitOsScope,
+    h: Utf8String,
+    sy: Utf8String,
+) -> RtCompileUnit {
+    hp = h.split(";");
+    (uid, st0, dp) = (gs(hp, 0), gs(hp, 1), gs(hp, 2));
+    dir = match ti {
+        #tier0Kernel -> "zed/prelude/rt_kernel/",
+        #tier1Dropin -> "zed/prelude/rt_dropin/",
+        #tier1DropinSys -> "zed/prelude/rt_dropin_sys/",
+        (#osLayer | #crtStartUnit) -> "zed/prelude/rt_os/",
+    };
+    toks = split_p(sy);
+    ex = for tk in toks where bat(tk, 0) == 61 { tk.slice(1, tk.byte_len) else #outOfBounds -> @sentinel "" };
+    px = for tk in toks where bat(tk, 0) != 61 { tk };
+    RtCompileUnit(
+        unit_id: uid,
+        tier: ti,
+        os_scope: sc,
+        source_path: dir ++ (if st0 != "" then st0 else uid) ++ ".zed",
+        obj_path: "build/zero_shim/" ++ uid ++ (if t.os == #wasi then ".wasm.o" else ".o"),
+        deps: split_p(dp),
+        exact_syms: ex,
+        sym_prefixes: px,
+        exported_c_syms: [],
+        is_crt_start: ti == #crtStartUnit,
+    )
+}
+
+local tier0_and_tier1_units(t: RtLowerTarget) -> [RtCompileUnit] {
+    sm = "=zed_s1_alloc|=s1_int_dup|=s1_int_drop|=s1_rt_strict_enabled|=s1_rt_context_ptr"
+        ++ "|=g_s1_bigint_active|=s1_bi_box_if_reserved|s1_rc_|s1_heap_|s1_slab_|s1_memo1_|s1_const_cache_";
+    ss = "=s1_str_empty|=s1_str_len|=s1_str_is_ascii|=s1_str_from_bytes|=s1_str_from_i64|=s1_str_byte_at"
+        ++ "|=s1_str_byte_at_unchecked|=s1_str_concat|=s1_str_eq|=s1_str_cmp|=s1_str_slice|=s1_cstr_to_utf8"
+        ++ "|=s1_bytes_empty|=s1_bytes_single|=s1_bytes_from_words|=s1_rt_pair|=s1_rt_triple"
+        ++ "|=s1_unbox_any_tagged|=s1_op_closure|=s1_compile_partial|s1_box_|s1_pair_|s1_clo_|s1_dyn_call";
+    sv = "=s1_arr_new|=s1_arr_empty|=s1_arr_with_cap|=s1_arr_len|=s1_arr_cap|=s1_arr_slice|=s1_arr_concat"
+        ++ "|=s1_arr_unbox_tagged_rc|=s1_arr_take_slot|=s1_arr_put_slot|=s1_arr_restore_slot|=zed_s1_arr_push"
+        ++ "|s1_arr_get|s1_arr_set|s1_arr_push|s1_arr_pop|s1_arr_from_words|s1_arr_borrowed_|s1_arr_unboxed_"
+        ++ "|s1_bytes_borrowed_";
+    sc = "=s1_arr_reduce|=s1_arr_any|=s1_arr_all|=s1_arr_none|=s1_arr_count_pred|=s1_arr_flat_map"
+        ++ "|=s1_arr_partition|=s1_arr_zip|=s1_arr_take|=s1_arr_drop|=s1_arr_reverse|=s1_arr_group"
+        ++ "|=s1_arr_contains|=s1_arr_domain|=s1_nested_fix_checked|s1_map_|s1_set_|s1_iset_|s1_interval_"
+        ++ "|s1_range_|s1_int_in_ranges|s1_zset_|s1_wave_|s1_coll_|s1_arr_sort|s1_arr_fold|s1_arr_scan"
+        ++ "|s1_arr_sum_|s1_arr_find|s1_arr_only|s1_arr_map|s1_arr_where|s1_arr_dedup|s1_arr_delay"
+        ++ "|s1_arr_differentiate|s1_arr_integrate|s1_arr_window|s1_arr_sliding_window|s1_arr_stream_";
+    sn = "=s1_bit_not|s1_bigint_|s1_int_|s1_math_|s1_rat_|s1_f64_|s1_ad_|s1_dec_|s1_linalg_";
+    st = "=s1_from_codepoint|=s1_bytes_slice|=s1_bytes_to_hex|=s1_byte_to_hex|=s1_bool_to_str|s1_str_"
+        ++ "|s1_text_|s1_char32_|s1_hex_|s1_regex_|s1_codec_|s1_bin_|s1_hash_|s1_fmt_|s1_serialize_"
+        ++ "|s1_packed_|s1_arr_f32_|s1_hurwitz_|s1_alg_|s1_dense_|s1_ecs_";
+    sio = "=s1_open|=s1_last_io_errno|=s1_stdout_write|=s1_stderr_write|=s1_flush_stdout|=s1_port_push_lines"
+        ++ "|=s1_self_exe_path|=s1_init_argv|=s1_main_stdin_get|s1_fs_|s1_io_|s1_clock_|s1_os_|s1_argv_"
+        ++ "|s1_main_args_|s1_read_line|s1_stdin_lines";
+    (sveq, sdl) = ("s1_val_|s1_any_|s1_tagged_eq_|s1_arr_eq", "=s1_mprotect_ro|s1_dl_|s1_zabi_");
+    iod = if t.os
+        == #wasi then "rtk_str_box|os_fs_stdio_clock" else "rtk_str_box|os_fs_stdio_clock|os_tty_raw";
+    dld = if t.os
+        == #linux then "rtk_str_box|os_dynlib_relro|os_pmu_linux" else "rtk_str_box|os_dynlib_relro";
+    [
+        mk_u(t, #tier0Kernel, #anyOs, "rtk_prim_iface;;", ""),
+        mk_u(t, #tier0Kernel, #anyOs, "rtk_mem_slab;;rtk_prim_iface", sm),
+        mk_u(t, #tier0Kernel, #anyOs, "rtk_str_box;;rtk_mem_slab", ss),
+        mk_u(t, #tier0Kernel, #anyOs, "rtk_vec_buf;;rtk_mem_slab", sv),
+        mk_u(t, #tier0Kernel, #linuxOnly, "rtk_os_linux_fs;;rtk_prim_iface", ""),
+        mk_u(t, #tier1Dropin, #anyOs, "dropin_coll_map_set;;rtk_vec_buf|rtk_str_box", sc),
+        mk_u(t, #tier1Dropin, #anyOs, "dropin_num_bigint_rat_ad;;rtk_vec_buf|rtk_str_box", sn),
+        mk_u(t, #tier1Dropin, #anyOs, "dropin_text_regex_packed;;rtk_str_box|rtk_vec_buf", st),
+        mk_u(t, #tier1DropinSys, #anyOs, "dropin_sys_val_eq;;rtk_str_box|rtk_vec_buf", sveq),
+        mk_u(t, #tier1DropinSys, #anyOs, "dropin_sys_io_fs_tty;;" ++ iod, sio),
+        mk_u(t, #tier1DropinSys, #nativeOnly, "dropin_sys_pmu_dl;;" ++ dld, sdl),
+    ]
+}
+
+/// Builds the canonical pure-Zed runtime compilation unit catalog for [t] (ZERO `.c` files).
+pure_zed_rt_unit_catalog(t: RtLowerTarget) -> [RtCompileUnit] {
+    be = match t.os {
+        #linux -> "os_linux_backend",
+        #macos -> "os_macos_libsystem",
+        #windows -> "os_windows_win32",
+        #wasi -> "os_wasi_preview1",
+    };
+    lx = "os_linux_backend;os_linux_arm64_rv64;rtk_os_linux_fs";
+    crt_s = "=main|=s1_rc_atexit|rt_os_entry_";
+    tier0_and_tier1_units(t)
+        ++ [
+            mk_u(t, #osLayer, #linuxOnly, lx, "s1_linux_"),
+            mk_u(t, #osLayer, #macosOnly, "os_macos_libsystem;;", "s1_macos_"),
+            mk_u(t, #osLayer, #windowsOnly, "os_windows_win32;entry_crt_abi;", "s1_win32_"),
+            mk_u(t, #osLayer, #wasiOnly, "os_wasi_preview1;entry_crt_abi;", "s1_wasi_"),
+            mk_u(t, #osLayer, #anyOs, "os_fs_stdio_clock;;" ++ be, ""),
+            mk_u(t, #osLayer, #nativeOnly, "os_tty_raw;;os_fs_stdio_clock", "s1_tty_"),
+            mk_u(t, #osLayer, #nativeOnly, "os_dynlib_relro;;" ++ be, ""),
+            mk_u(t, #osLayer, #linuxOnly, "os_pmu_linux;;os_linux_backend", "s1_pmu_"),
+            mk_u(t, #crtStartUnit, #anyOs, "os_entry_crt_start;os_entry_crt;rtk_mem_slab|" ++ be, crt_s),
+        ]
+}
+
+local unit_allows_os(sc: UnitOsScope, os: RtTargetOs) -> bool = match sc {
+    #anyOs -> true,
+    #linuxOnly -> os == #linux,
+    #macosOnly -> os == #macos,
+    #windowsOnly -> os == #windows,
+    #wasiOnly -> os == #wasi,
+    #nativeOnly -> os != #wasi,
+};
+
+local find_unit(cat: [RtCompileUnit], id: Utf8String) -> int = loop i {
+    initial .pos = -1;
+    while i < cat.len && pos < 0;
+    pos' = if cat[i].unit_id == id then i else -1;
+}.pos;
+
+/// Resolves [sym] to its owning unit index in [cat] (exact match first, then longest prefix match).
+resolve_export_c_owner_idx(cat: [RtCompileUnit], sym: Utf8String) -> int {
+    ex = loop i {
+        initial .hit = -1;
+        while i < cat.len && hit < 0;
+        hit' = if cat[i].exact_syms.contains(sym) then i else -1;
+    }.hit;
+    if ex >= 0 { ex } else {
+        loop i {
+            initial .best = -1;
+            initial .blen = -1;
+            while i < cat.len;
+            pxs = cat[i].sym_prefixes;
+            ml = loop j {
+                initial .m = -1;
+                while j < pxs.len;
+                p = gs(pxs, j);
+                m' = if sym.starts_with(p) && p.byte_len > m then p.byte_len else m;
+            }.m;
+            (best', blen') = if ml > blen then (i, ml) else (best, blen);
+        }.best
+    }
+}
+
+/// Maps one runtime symbol [sym] to its owning pure-Zed unit ID for [t] (`""` if unknown).
+resolve_export_c_unit_id(t: RtLowerTarget, sym: Utf8String) -> Utf8String {
+    cat = pure_zed_rt_unit_catalog(t);
+    idx = resolve_export_c_owner_idx(cat, sym);
+    if idx >= 0 && idx < cat.len then cat[idx].unit_id else ""
+}
+
+local bind_all_symbols(cat: [RtCompileUnit], t: RtLowerTarget, syms: [Utf8String]) -> BindOut
+    | #err(ExportCPlanErr) {
+    st = loop i {
+        initial .binds: [ExportCSymBinding] = [];
+        initial .roots: [Utf8String] = ["os_entry_crt_start"];
+        initial .unres: [Utf8String] = [];
+        initial .err: ExportCPlanErr | #none = #none;
+        while i < syms.len && err is #none;
+        sym = gs(syms, i);
+        idx = resolve_export_c_owner_idx(cat, sym);
+        if idx < 0 || idx >= cat.len {
+            unres' = unres.push(sym);
+        } else {
+            u0 = cat[idx];
+            if !unit_allows_os(u0.os_scope, t.os) {
+                err' = #targetIncompatibleSymbol(sym, t.os);
+            } else {
+                binds' = binds.push(
+                    ExportCSymBinding(
+                        export_c_name: sym,
+                        tier: u0.tier,
+                        unit_id: u0.unit_id,
+                        source_path: u0.source_path,
+                        zed_fn_name: if sym == "main" then crt_free_entry_symbol(t) else sym,
+                    ),
+                );
+                roots' = if roots.contains(u0.unit_id) then roots else roots.push(u0.unit_id);
+            };
+        };
+    };
+    match st.err { #none -> BindOut(binds: st.binds, roots: st.roots, unres: st.unres), e -> #err(e) }
+}
+
+local close_and_topo_units(
+    cat: [RtCompileUnit],
+    t: RtLowerTarget,
+    root_ids: [Utf8String],
+    binds: [ExportCSymBinding],
+) -> ClosedUnits | #err(ExportCPlanErr) {
+    cl = loop {
+        initial .ids = root_ids;
+        initial .head = 0;
+        initial .err: ExportCPlanErr | #none = #none;
+        while head < ids.len && err is #none;
+        cur = gs(ids, head);
+        idx = find_unit(cat, cur);
+        if idx < 0 || idx >= cat.len {
+            err' = #invalidLinkClosure("missing dep `" ++ cur ++ "`");
+        } else if !unit_allows_os(cat[idx].os_scope, t.os) {
+            err' = #invalidLinkClosure("unit `" ++ cur ++ "` incompatible with OS");
+        } else {
+            deps = cat[idx].deps;
+            ids' = loop j {
+                initial .a = ids;
+                while j < deps.len;
+                d = gs(deps, j);
+                a' = if a.contains(d) then a else a.push(d);
+            }.a;
+        };
+        head' = head + 1;
+    };
+    match cl.err {
+        #none -> {
+            sids = sort_dedup(cl.ids);
+            ord = loop step {
+                initial .out: [RtCompileUnit] = [];
+                initial .done: [Utf8String] = [];
+                while step < sids.len;
+                pick = loop i {
+                    initial .p = "";
+                    while i < sids.len && p == "";
+                    id = gs(sids, i);
+                    ui = find_unit(cat, id);
+                    p' = if ui >= 0
+                        && ui < cat.len
+                        && !done.contains(id)
+                        && first_missing(done, cat[ui].deps) == "" then id else "";
+                }.p;
+                pui = if pick != "" then find_unit(cat, pick) else -1;
+                if pui >= 0 && pui < cat.len {
+                    exps = for b in binds where b.unit_id == pick { b.export_c_name };
+                    (out', done') = (out.push(cat[pui] with { exported_c_syms = exps }), done.push(pick));
+                };
+            };
+            if ord.out.len != sids.len then #err(#cyclicUnitDependency(gs(sids, 0))) else ClosedUnits(
+                units: ord.out,
+            )
+        },
+        e -> #err(e),
+    }
+}
+
+/// Plans the complete zero-C-shim `@export_c("s1_*")` runtime compilation and link closure for [needed_syms].
+plan_export_c_rt_cutover(
+    target: RtLowerTarget,
+    program_obj: Utf8String,
+    needed_syms: [Utf8String],
+    extra_link_inputs: [Utf8String],
+) -> ExportCRtPlan | #err(ExportCPlanErr) = if !is_valid_rt_target(target) {
+    #err(#unsupportedTarget(target.os, target.arch))
+} else {
+    bad_in = first_forbidden(target, [program_obj] ++ extra_link_inputs);
+    if bad_in != "" { #err(#forbiddenCShimInput(bad_in)) } else {
+        syms = sort_dedup(needed_syms);
+        cat = pure_zed_rt_unit_catalog(target);
+        match bind_all_symbols(cat, target, syms) {
+            #err(e) -> #err(e),
+            bo -> if bo.unres.len > 0 { #err(#unresolvedRuntimeSymbols(bo.unres)) } else {
+                match close_and_topo_units(cat, target, bo.roots, bo.binds) {
+                    #err(e) -> #err(e),
+                    ClosedUnits(units:) -> {
+                        li = [program_obj]
+                            ++ extra_link_inputs
+                            ++ for i in 0..<units.len { units[i].obj_path };
+                        plan = ExportCRtPlan(
+                            target:,
+                            entry_symbol: crt_free_entry_symbol(target),
+                            program_obj:,
+                            needed_symbols: syms,
+                            bindings: bo.binds,
+                            compile_units: units,
+                            link_inputs: li,
+                            c_shim_file_count: 0,
+                            unresolved_symbols: [],
+                            zero_c_shim_verified: true,
+                        );
+                        match verify_export_c_rt_plan(plan) { #err(e) -> #err(e), #ok -> plan }
+                    },
+                }
+            },
+        }
+    }
+};
+
+/// Enumerates all `s1_*` symbols from compiled `IrFunc`s + `ExtPool` names and plans the closure.
+plan_export_c_rt_from_ir(
+    t: RtLowerTarget,
+    prog_obj: Utf8String,
+    funcs: [IrFunc],
+    fn_cnt: int,
+    exts: [Utf8String],
+    extra: [Utf8String],
+) -> ExportCRtPlan | #err(ExportCPlanErr) = plan_export_c_rt_cutover(
+    t,
+    prog_obj,
+    enumerate_program_rt_symbols(funcs, fn_cnt, exts),
+    extra,
+);
+
+/// Independently verifies ZERO `.c` shim files, ZERO unresolved `s1_*` symbols, ZERO duplicate exports, an
+/// acyclic OS-compatible closure, and a CRT-free `_start` unit.
+verify_export_c_rt_plan(plan: ExportCRtPlan) -> #ok | #err(ExportCPlanErr) = if !is_valid_rt_target(
+    plan.target,
+) { #err(#unsupportedTarget(plan.target.os, plan.target.arch)) } else if plan.unresolved_symbols.len > 0 {
+    #err(#unresolvedRuntimeSymbols(plan.unresolved_symbols))
+} else if plan.c_shim_file_count != 0 { #err(#forbiddenCShimInput("nonzero c_shim_file_count")) } else {
+    bad_li = first_forbidden(plan.target, plan.link_inputs);
+    if bad_li != "" { #err(#forbiddenCShimInput(bad_li)) } else {
+        st = loop i {
+            initial .seen_u: [Utf8String] = [];
+            initial .seen_s: [Utf8String] = [];
+            initial .has_crt = false;
+            initial .err: ExportCPlanErr | #none = #none;
+            while i < plan.compile_units.len && err is #none;
+            u0 = plan.compile_units[i];
+            bad_p = first_forbidden(plan.target, [u0.source_path, u0.obj_path]);
+            if bad_p != "" {
+                err' = #forbiddenCShimInput(bad_p);
+            } else if !unit_allows_os(u0.os_scope, plan.target.os) {
+                err' = #invalidLinkClosure("incompatible OS unit `" ++ u0.unit_id ++ "`");
+            } else {
+                dep_bad = first_missing(seen_u, u0.deps);
+                dups = for s in u0.exported_c_syms where seen_s.contains(s) { s };
+                if dep_bad != "" {
+                    err' = #cyclicUnitDependency(dep_bad);
+                } else if dups.len > 0 {
+                    err' = #duplicateExportCSymbol(gs(dups, 0));
+                } else {
+                    (seen_s', seen_u') = (seen_s ++ u0.exported_c_syms, seen_u.push(u0.unit_id));
+                    has_crt' = has_crt || u0.is_crt_start;
+                };
+            };
+        };
+        match st.err {
+            #none -> if !st.has_crt { #err(#missingCrtStartUnit) } else {
+                miss = for s in plan.needed_symbols where !st.seen_s.contains(s) { s };
+                if miss.len > 0 then #err(#unresolvedRuntimeSymbols(miss)) else #ok
+            },
+            e -> #err(e),
+        }
+    }
+};
