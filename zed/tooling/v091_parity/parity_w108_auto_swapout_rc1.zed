@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) Auto Swap-Out / `RC == 1` Preservation parity suite
+//! (`zed/tooling/v091_parity/parity_w108_auto_swapout_rc1.zed`).
+//!
+//! Verifies linear `s1_arr_take_slot` / `s1_arr_put_slot` / `s1_arr_restore_slot` Perceus RC across
+//! `[[f64]]`, `[Chunk]`, `a.b[c]*.m()`, shared fallback (`rc == 2`), aliasing rejection, sentinel `0` drops,
+//! and error restitution with zero leaks and zero CoW copies on unique `[[f64]]`.
+
+PortCaps = [];
+
+/// Neutral non-RC sentinel written into a vacated flat array slot during auto swap-out.
+SENTINEL_SLOT = 0;
+
+/// Metadata bitmasks matching flat, RC-element, packed-f32, unboxed, and trie header flags.
+META_FLAT = 1;
+
+META_ELEM_RC = 8;
+
+META_PACKED_F32 = 16;
+
+META_UNBOXED = 32;
+
+META_TRIE = 64;
+
+local HASH_MASK = 1073741823;
+
+/// Heap container kinds exercised by the auto swap-out state machine.
+type ContainerKind = #kindF64Grid | #kindChunkArr | #kindNestedFieldArr | #kindF64Col | #kindChunkBox;
+
+/// Static and dynamic gating outcomes for `cs[c]*.method(args...)` lowering.
+type CallSiteGate = #gateSwapOut | #gateFallbackAlias | #gateFallbackShared | #gateFallbackLayout;
+
+/// Fail-closed error codes for auto swap-out RC state machine verification.
+type SwapErr = #outOfBounds | #objNotFound | #useAfterFree | #sentinelObserved | #leakDetected;
+
+/// Tracked heap object in the linear Perceus RC state machine.
+struct HeapObj { id: int, kind: ContainerKind, rc: int, meta: int, slots: [int], live: bool }
+
+/// Linear token produced by `s1_arr_take_slot` and consumed by `put_slot` or `restore_slot`.
+struct TakeToken { outer_id: int, idx: int, elem_id: int, taken_flag: int }
+
+/// Linear RC heap state machine tracking take/put/restore, CoW copies, and sentinel drops.
+struct SwapMachine {
+    next_id: int,
+    objs: [HeapObj],
+    allocs: int,
+    frees: int,
+    cow_copies: int,
+    inplace_updates: int,
+    take_fast_hits: int,
+    take_fallbacks: int,
+    restores_taken: int,
+    restores_fallback: int,
+    sentinel_drops_skipped: int,
+    alias_rejects: int,
+}
+
+/// Native value struct for `[Chunk]` and nested `a.b[c]*.m()` zero-leak workloads.
+struct Chunk { id: int, energy: f64, ticks: int, vals: [f64] }
+
+/// Native outer record holding nested `[Chunk]` container for `a.b[c]*.m()` workloads.
+struct WorldBox { tag: int, chunks: [Chunk] }
+
+/// Summary report returned by `swap_run_full_parity_suite`.
+struct SwapParityReport {
+    passed: bool,
+    live_objects: int,
+    cow_copies_unique: int,
+    take_fast_hits: int,
+    restores_taken: int,
+    sentinel_drops_skipped: int,
+    alias_rejects: int,
+    digest: int,
+}
+
+/// Returns a fresh empty `SwapMachine` with object IDs starting at `1`.
+swap_machine_new() -> SwapMachine = SwapMachine(
+    next_id: 1,
+    objs: [],
+    allocs: 0,
+    frees: 0,
+    cow_copies: 0,
+    inplace_updates: 0,
+    take_fast_hits: 0,
+    take_fallbacks: 0,
+    restores_taken: 0,
+    restores_fallback: 0,
+    sentinel_drops_skipped: 0,
+    alias_rejects: 0,
+);
+
+local is_flat_ok(meta: int) -> bool = bitAnd(meta, META_FLAT) != 0 && bitAnd(meta, 112) == 0;
+
+local find_obj_idx(m: SwapMachine, id: int) -> int = if id <= 0 { -1 } else {
+    loop i {
+        initial .found = -1;
+        while i < m.objs.len && found < 0;
+        .found' = if m.objs[i].id == id { i } else { found };
+    }.found
+};
+
+local live_pair(m: SwapMachine, id: int) -> #ok((int, HeapObj)) | #err(SwapErr) {
+    pos = find_obj_idx(m, id);
+    if pos < 0 || pos >= m.objs.len { #err(#objNotFound) } else if !m.objs[pos].live {
+        #err(#useAfterFree)
+    } else { #ok((pos, m.objs[pos])) }
+}
+
+local put_obj(xs: [HeapObj], p: int, o: HeapObj) -> [HeapObj] = if p >= 0 && p < xs.len {
+    xs.set(p, o)
+} else { xs };
+
+local set_slot(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+/// Queries the live reference count of object `id`, failing closed on missing or freed IDs.
+swap_obj_rc(m: SwapMachine, id: int) -> #ok(int) | #err(SwapErr) = match live_pair(m, id) {
+    #err(e) -> #err(e),
+    #ok((_, obj)) -> #ok(obj.rc),
+};
+
+/// Queries slot `idx` of object `id` (raw value, including `SENTINEL_SLOT`).
+swap_obj_slot(m: SwapMachine, id: int, idx: int) -> #ok(int) | #err(SwapErr) = match live_pair(m, id) {
+    #err(e) -> #err(e),
+    #ok((_, obj)) -> if idx < 0 || idx >= obj.slots.len { #err(#outOfBounds) } else { #ok(obj.slots[idx]) },
+};
+
+/// Allocates a new uniquely-owned (`rc == 1`) heap object in `m`.
+swap_alloc_obj(m: SwapMachine, kind: ContainerKind, meta: int, slots: [int]) -> (SwapMachine, int) {
+    oid = m.next_id;
+    obj = HeapObj(id: oid, kind:, rc: 1, meta:, slots:, live: true);
+    (m with { next_id = oid + 1, objs = m.objs.push(obj), allocs = m.allocs + 1 }, oid)
+}
+
+/// Increments the reference count of live object `id` (`s1_rc_dup`).
+swap_rc_dup(m: SwapMachine, id: int) -> #ok(SwapMachine) | #err(SwapErr) = match live_pair(m, id) {
+    #err(e) -> #err(e),
+    #ok((p, obj)) -> #ok(m with { objs = put_obj(m.objs, p, obj with { rc = obj.rc + 1 }) }),
+};
+
+local drop_one_step(cur: SwapMachine, queue: [int], cid: int) -> (SwapMachine, [int], int) {
+    if cid == SENTINEL_SLOT {
+        (cur with { sentinel_drops_skipped = cur.sentinel_drops_skipped + 1 }, queue, 0)
+    } else {
+        pos = find_obj_idx(cur, cid);
+        if pos < 0 || pos >= cur.objs.len { (cur, queue, 1) } else if !cur.objs[pos].live {
+            (cur, queue, 2)
+        } else {
+            obj = cur.objs[pos];
+            if obj.rc > 1 {
+                (cur with { objs = cur.objs.set(pos, obj with { rc = obj.rc - 1 }) }, queue, 0)
+            } else {
+                (nq, sk) = if bitAnd(META_ELEM_RC, obj.meta) != 0 {
+                    r = loop k {
+                        initial .q = queue;
+                        initial .s = 0;
+                        while k < obj.slots.len;
+                        sv = obj.slots[k];
+                        .q' = if sv == SENTINEL_SLOT { q } else { q.push(sv) };
+                        .s' = if sv == SENTINEL_SLOT { s + 1 } else { s };
+                    };
+                    (r.q, r.s)
+                } else { (queue, 0) };
+                c1 = cur with {
+                    objs = cur.objs.set(pos, obj with { rc = 0, live = false, slots = [] }),
+                    frees = cur.frees + 1,
+                    sentinel_drops_skipped = cur.sentinel_drops_skipped + sk,
+                };
+                (c1, nq, 0)
+            }
+        }
+    }
+}
+
+/// Decrements `id` (`s1_rc_drop`) with iterative child teardown and sentinel `0` drop safety.
+swap_rc_drop(m: SwapMachine, id: int) -> #ok(SwapMachine) | #err(SwapErr) {
+    res = loop step {
+        initial .cur = m;
+        initial .queue = [id];
+        initial .head = 0;
+        initial .err_code = 0;
+        while head < queue.len && err_code == 0 && step < 4096;
+        (nc, nq, ne) = drop_one_step(cur, queue, queue[head]);
+        .cur' = nc;
+        .queue' = nq;
+        .head' = head + 1;
+        .err_code' = ne;
+    };
+    if res.err_code == 1 { #err(#objNotFound) } else if res.err_code == 2 { #err(#useAfterFree) } else {
+        #ok(res.cur)
+    }
+}
+
+/// Evaluates the static non-aliasing and dynamic uniqueness gate for `cs[c]*.method(args...)`.
+swap_check_callsite_gate(m: SwapMachine, oid: int, alias_arg: bool, pure_idx: bool) -> #ok(CallSiteGate)
+    | #err(SwapErr) = match live_pair(m, oid) {
+    #err(e) -> #err(e),
+    #ok((_, obj)) -> if alias_arg || !pure_idx { #ok(#gateFallbackAlias) } else if !is_flat_ok(obj.meta) {
+        #ok(#gateFallbackLayout)
+    } else if obj.rc == 1 { #ok(#gateSwapOut) } else { #ok(#gateFallbackShared) },
+};
+
+/// Simulates `s1_arr_take_slot`: atomic swap-out (`taken_flag = 1`) or fallback dup (`taken_flag = 0`).
+s1_arr_take_slot(m: SwapMachine, arr_id: int, idx: int) -> #ok((SwapMachine, TakeToken))
+    | #err(SwapErr) = match live_pair(m, arr_id) {
+    #err(e) -> #err(e),
+    #ok((pos, obj)) -> if idx < 0 || idx >= obj.slots.len { #err(#outOfBounds) } else {
+        val = obj.slots[idx];
+        if val == SENTINEL_SLOT && bitAnd(META_ELEM_RC, obj.meta) != 0 {
+            #err(#sentinelObserved)
+        } else if obj.rc == 1 && is_flat_ok(obj.meta) {
+            o1 = obj with { slots = obj.slots.set(idx, SENTINEL_SLOT) };
+            m1 = m with { objs = put_obj(m.objs, pos, o1), take_fast_hits = m.take_fast_hits + 1 };
+            #ok((m1, TakeToken(outer_id: arr_id, idx:, elem_id: val, taken_flag: 1)))
+        } else {
+            m_dup = if bitAnd(META_ELEM_RC, obj.meta) != 0 && val != SENTINEL_SLOT {
+                swap_rc_dup(m, val)
+            } else { #ok(m) };
+            match m_dup {
+                #err(e) -> #err(e),
+                #ok(m1) -> {
+                    tok = TakeToken(outer_id: arr_id, idx:, elem_id: val, taken_flag: 0);
+                    #ok((m1 with { take_fallbacks = m1.take_fallbacks + 1 }, tok))
+                },
+            }
+        }
+    },
+};
+
+local put_slot_cow_clone(m: SwapMachine, obj: HeapObj, tok: TakeToken, new_val_id: int) -> #ok(
+    (SwapMachine, int),
+)
+    | #err(SwapErr) {
+    (m_sib, failed) = if bitAnd(META_ELEM_RC, obj.meta) != 0 {
+        r = loop k {
+            initial .cur = m;
+            initial .bad = false;
+            while k < obj.slots.len && !bad;
+            sv = obj.slots[k];
+            (nc, nf) = if k == tok.idx || sv == SENTINEL_SLOT { (cur, false) } else {
+                match swap_rc_dup(cur, sv) { #ok(c1) -> (c1, false), #err(_) -> (cur, true) }
+            };
+            .cur' = nc;
+            .bad' = nf;
+        };
+        (r.cur, r.bad)
+    } else { (m, false) };
+    if failed { #err(#useAfterFree) } else {
+        (m2, cid) = swap_alloc_obj(m_sib, obj.kind, obj.meta, set_slot(obj.slots, tok.idx, new_val_id));
+        match swap_rc_drop(m2, tok.outer_id) {
+            #err(e) -> #err(e),
+            #ok(m3) -> #ok((m3 with { cow_copies = m3.cow_copies + 1 }, cid)),
+        }
+    }
+}
+
+/// Simulates `s1_arr_put_slot`: O(1) direct write-back when `taken == 1` & `rc == 1`, else CoW-safe `set`.
+s1_arr_put_slot(m: SwapMachine, tok: TakeToken, new_val_id: int) -> #ok((SwapMachine, int))
+    | #err(SwapErr) = match live_pair(m, tok.outer_id) {
+    #err(e) -> #err(e),
+    #ok((pos, obj)) -> if tok.idx < 0 || tok.idx >= obj.slots.len { #err(#outOfBounds) } else if obj.rc != 1 {
+        put_slot_cow_clone(m, obj, tok, new_val_id)
+    } else if tok.taken_flag == 1 && is_flat_ok(obj.meta) {
+        o1 = obj with { slots = obj.slots.set(tok.idx, new_val_id) };
+        #ok((m with { objs = put_obj(m.objs, pos, o1) }, tok.outer_id))
+    } else {
+        old_v = obj.slots[tok.idx];
+        m_drop = if bitAnd(META_ELEM_RC, obj.meta) != 0 && old_v != SENTINEL_SLOT {
+            swap_rc_drop(m, old_v)
+        } else { #ok(m) };
+        match m_drop {
+            #err(e) -> #err(e),
+            #ok(m1) -> match live_pair(m1, tok.outer_id) {
+                #err(e) -> #err(e),
+                #ok((p1, ob1)) -> {
+                    o2 = ob1 with { slots = set_slot(ob1.slots, tok.idx, new_val_id) };
+                    #ok((m1 with { objs = put_obj(m1.objs, p1, o2) }, tok.outer_id))
+                },
+            },
+        }
+    },
+};
+
+/// Simulates `s1_arr_restore_slot`: restores vacated slot (`taken == 1`) or drops extra ref (`taken == 0`).
+s1_arr_restore_slot(m: SwapMachine, tok: TakeToken) -> #ok(SwapMachine) | #err(SwapErr) = match live_pair(
+    m,
+    tok.outer_id,
+) {
+    #err(e) -> #err(e),
+    #ok((pos, obj)) -> if tok.taken_flag == 1
+        && is_flat_ok(obj.meta)
+        && tok.idx >= 0
+        && tok.idx < obj.slots.len {
+        o1 = obj with { slots = obj.slots.set(tok.idx, tok.elem_id) };
+        #ok(m with { objs = put_obj(m.objs, pos, o1), restores_taken = m.restores_taken + 1 })
+    } else if bitAnd(META_ELEM_RC, obj.meta) != 0 && tok.elem_id != SENTINEL_SLOT {
+        match swap_rc_drop(m, tok.elem_id) {
+            #err(e) -> #err(e),
+            #ok(m1) -> #ok(m1 with { restores_fallback = m1.restores_fallback + 1 }),
+        }
+    } else { #ok(m with { restores_fallback = m.restores_fallback + 1 }) },
+};
+
+/// Simulates an inner `.method(...)` mutation: in-place when `rc == 1`, CoW clone when `rc > 1`.
+swap_mutate_elem(m: SwapMachine, elem_id: int, delta: int) -> #ok((SwapMachine, int))
+    | #err(SwapErr) = match live_pair(m, elem_id) {
+    #err(e) -> #err(e),
+    #ok((pos, obj)) -> {
+        ns = if obj.slots.len > 0 { obj.slots.set(0, obj.slots[0] + delta) } else { [delta] };
+        if obj.rc == 1 {
+            m1 = m with {
+                objs = put_obj(m.objs, pos, obj with { slots = ns }),
+                inplace_updates = m.inplace_updates + 1,
+            };
+            #ok((m1, elem_id))
+        } else {
+            (m1, cid) = swap_alloc_obj(m, obj.kind, obj.meta, ns);
+            match swap_rc_drop(m1, elem_id) {
+                #err(e) -> #err(e),
+                #ok(m2) -> #ok((m2 with { cow_copies = m2.cow_copies + 1 }, cid)),
+            }
+        }
+    },
+};
+
+local finish_taken_call(m: SwapMachine, tok: TakeToken, delta: int, fail_method: bool) -> #ok(
+    (SwapMachine, int),
+)
+    | #err(SwapErr) = if fail_method {
+    match s1_arr_restore_slot(m, tok) { #err(e) -> #err(e), #ok(m1) -> #ok((m1, tok.outer_id)) }
+} else {
+    match swap_mutate_elem(m, tok.elem_id, delta) {
+        #err(e) -> #err(e),
+        #ok((m1, elem2)) -> s1_arr_put_slot(m1, tok, elem2),
+    }
+};
+
+/// Executes a gated `cs[c]*.method(args...)` step with aliasing rejection and error restitution.
+swap_execute_nested_call(
+    m: SwapMachine,
+    outer_id: int,
+    idx: int,
+    delta: int,
+    arg_aliases_outer: bool,
+    fail_method: bool,
+) -> #ok((SwapMachine, int)) | #err(SwapErr) = match swap_check_callsite_gate(
+    m,
+    outer_id,
+    arg_aliases_outer,
+    true,
+) {
+    #err(e) -> #err(e),
+    #ok(#gateFallbackAlias) -> match live_pair(m, outer_id) {
+        #err(e) -> #err(e),
+        #ok((_, obj)) -> if idx < 0 || idx >= obj.slots.len { #err(#outOfBounds) } else {
+            elem = obj.slots[idx];
+            tok = TakeToken(outer_id:, idx:, elem_id: elem, taken_flag: 0);
+            match swap_rc_dup(m with { alias_rejects = m.alias_rejects + 1 }, elem) {
+                #err(e) -> #err(e),
+                #ok(m1) -> finish_taken_call(m1, tok, delta, fail_method),
+            }
+        },
+    },
+    #ok(_) -> match s1_arr_take_slot(m, outer_id, idx) {
+        #err(e) -> #err(e),
+        #ok((m1, tok)) -> finish_taken_call(m1, tok, delta, fail_method),
+    },
+};
+
+/// Counts currently live heap objects in `m`.
+swap_live_objects(m: SwapMachine) -> int = loop i {
+    initial .cnt = 0;
+    while i < m.objs.len;
+    .cnt' = if m.objs[i].live { cnt + 1 } else { cnt };
+}.cnt;
+
+/// Verifies `live_objects == 0` and exact `allocs == frees` conservation.
+swap_verify_live_zero(m: SwapMachine) -> #ok(int) | #err(SwapErr) = if swap_live_objects(m) != 0
+    || m.allocs != m.frees { #err(#leakDetected) } else { #ok(0) };
+
+/// Native method advancing a `Chunk` in place when uniquely owned.
+Chunk.tick(dv: f64) -> Chunk = this with {
+    energy = this.energy + dv,
+    ticks = this.ticks + 1,
+    vals = if this.vals.len > 0 { this.vals.set(0, this.vals[0] + dv) } else { [dv] },
+};
+
+/// Native nested `a.b[c]*.m()` update on `WorldBox.chunks`.
+WorldBox.step_chunk(c: int, dv: f64) -> WorldBox = if c < 0 || c >= this.chunks.len { this } else {
+    this with { chunks = this.chunks.set(c, this.chunks[c].tick(dv)) }
+};
+
+/// Native zero-leak workload exercising `[[f64]]` nested updates.
+swap_run_native_f64_grid_workload(ncols: int, col_len: int, ticks: int) -> #ok(int) | #err(SwapErr) {
+    if ncols < 1 || ncols > 32 || col_len < 1 || col_len > 64 || ticks < 1 || ticks > 512 {
+        #err(#outOfBounds)
+    } else {
+        row0 = loop j {
+            initial .xs = [];
+            while j < col_len;
+            .xs' = xs.push(0.0);
+        }.xs;
+        grid0 = loop c {
+            initial .g = [];
+            while c < ncols;
+            .g' = g.push(row0);
+        }.g;
+        g1 = loop t {
+            initial .g = grid0;
+            initial .c = 0;
+            while t < ticks;
+            .g' = if c >= 0 && c < g.len {
+                col = g[c];
+                if col.len > 0 { g.set(c, col.set(0, col[0] + 1.0)) } else { g }
+            } else { g };
+            .c' = if c + 1 == ncols { 0 } else { c + 1 };
+        }.g;
+        if g1.len == 0 { #err(#outOfBounds) } else {
+            #ok(bitAnd(g1.len * 131 + g1[0].len * 17 + ticks, HASH_MASK))
+        }
+    }
+}
+
+/// Native zero-leak workload exercising `[Chunk]` and nested `WorldBox.chunks[c]`.
+swap_run_native_chunk_world_workload(nchunks: int, ticks: int) -> #ok(int) | #err(SwapErr) {
+    if nchunks < 1 || nchunks > 32 || ticks < 1 || ticks > 256 { #err(#outOfBounds) } else {
+        cs0 = loop c {
+            initial .cs = [];
+            while c < nchunks;
+            .cs' = cs.push(Chunk(id: c, energy: 0.0, ticks: 0, vals: [0.0, 1.0]));
+        }.cs;
+        w1 = loop t {
+            initial .w = WorldBox(tag: 7, chunks: cs0);
+            initial .c = 0;
+            while t < ticks;
+            .w' = w.step_chunk(c, 1.5);
+            .c' = if c + 1 == nchunks { 0 } else { c + 1 };
+        }.w;
+        if w1.chunks.len == 0 { #err(#outOfBounds) } else {
+            tot = w1.chunks[0].ticks + w1.chunks[w1.chunks.len - 1].ticks + ticks;
+            #ok(bitAnd(tot * 31 + w1.tag, HASH_MASK))
+        }
+    }
+}
+
+/// Runs the end-to-end auto swap-out parity suite (0 leaks, 0 CoW on unique `[[f64]]`).
+swap_run_full_parity_suite(seed: int) -> #ok(SwapParityReport) | #err(SwapErr) {
+    (m1, c0) = swap_alloc_obj(swap_machine_new(), #kindF64Col, META_FLAT, [seed, seed + 1]);
+    (m2, c1) = swap_alloc_obj(m1, #kindF64Col, META_FLAT, [seed + 2, seed + 3]);
+    (m3, out) = swap_alloc_obj(m2, #kindF64Grid, META_FLAT + META_ELEM_RC, [c0, c1]);
+    match swap_execute_nested_call(m3, out, 0, 5, false, false) {
+        #err(e) -> #err(e),
+        #ok((m4, o4)) -> match swap_execute_nested_call(m4, o4, 1, 7, false, true) {
+            #err(e) -> #err(e),
+            #ok((m5, o5)) -> match swap_execute_nested_call(m5, o5, 0, 3, true, false) {
+                #err(e) -> #err(e),
+                #ok((m6, o6)) -> match swap_rc_dup(m6, o6) {
+                    #err(e) -> #err(e),
+                    #ok(m7) -> match swap_execute_nested_call(m7, o6, 1, 9, false, false) {
+                        #err(e) -> #err(e),
+                        #ok((m8, o_cow)) -> match swap_rc_drop(m8, o_cow) {
+                            #err(e) -> #err(e),
+                            #ok(m9) -> match s1_arr_take_slot(m9, o6, 0) {
+                                #err(e) -> #err(e),
+                                #ok((m10, tok)) -> match swap_rc_drop(m10, o6) {
+                                    #err(e) -> #err(e),
+                                    #ok(m11) -> match swap_rc_drop(m11, tok.elem_id) {
+                                        #err(e) -> #err(e),
+                                        #ok(m12) -> match swap_verify_live_zero(m12) {
+                                            #err(e) -> #err(e),
+                                            #ok(_) -> build_report(m12, m4.cow_copies, seed),
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+local build_report(m: SwapMachine, cow_u: int, seed: int) -> #ok(SwapParityReport)
+    | #err(SwapErr) = match swap_run_native_f64_grid_workload(4, 8, 32) {
+    #err(e) -> #err(e),
+    #ok(dg) -> match swap_run_native_chunk_world_workload(4, 24) {
+        #err(e) -> #err(e),
+        #ok(dc) -> #ok(
+            SwapParityReport(
+                passed: cow_u == 0 && m.sentinel_drops_skipped >= 1,
+                live_objects: 0,
+                cow_copies_unique: cow_u,
+                take_fast_hits: m.take_fast_hits,
+                restores_taken: m.restores_taken,
+                sentinel_drops_skipped: m.sentinel_drops_skipped,
+                alias_rejects: m.alias_rejects,
+                digest: bitAnd(dg * 17 + dc * 31 + seed * 7 + m.take_fast_hits, HASH_MASK),
+            ),
+        ),
+    },
+};
