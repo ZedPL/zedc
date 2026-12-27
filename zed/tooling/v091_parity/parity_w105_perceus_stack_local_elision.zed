@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) Perceus reference-count elision & escape-analysis verifier
+//! (`zed/tooling/v091_parity/parity_w105_perceus_stack_local_elision.zed`).
+//!
+//! Proves non-escaping stack-local scalars, small structs, and unique-owner (`RC == 1`) in-place
+//! `*.set`/`*.push` updates preserve exact `live_objects == 0`, while escaping, aliased (`RC > 1`),
+//! borrow-active, or `@cryptosafe` values fail closed to safe heap/COW paths.
+
+PortCaps = [];
+
+local MAX_ALLOC_SLOTS = 256;
+
+local MAX_SMALL_STRUCT_WORDS = 8;
+
+local MAX_RC_SHARES = 65535;
+
+local HASH_MASK = 1073741823;
+
+/// Escape lattice bitmasks (E1..E6 + aliasing & `@cryptosafe` flags).
+ESC_NONE = 0;
+
+ESC_RETURN = 1;
+
+ESC_HEAP_STORE = 2;
+
+ESC_CLOSURE_CAP = 4;
+
+ESC_NON_RO_CALL = 8;
+
+ESC_PORT_SEND = 16;
+
+ESC_LOOP_CARRY = 32;
+
+ESC_ALIASED = 64;
+
+ESC_CRYPTOSAFE = 128;
+
+/// Value shape analyzed by the Perceus stack-local elision gate.
+type ValShape = #valScalar | #valSmallStruct | #valLargeStruct | #valArray;
+
+/// Storage and reference-counting tier assigned to an allocation.
+type StorageTier = #tierRegScalar | #tierStackLocal | #tierHeapUnique | #tierHeapShared;
+
+/// Update path taken for array `*.set` and `*.push` operations.
+type UpdateMode = #updInPlaceSet | #updInPlacePush | #updCowCloneSet | #updCowClonePush;
+
+/// Deterministic fail-closed error codes for Perceus elision verification.
+type ElisionErr = #invalidConfig
+    | #invalidWords
+    | #slotNotFound
+    | #useAfterFree
+    | #capacityExceeded
+    | #rcOverflow
+    | #borrowActive
+    | #borrowUnderflow
+    | #cryptoSafeViolation
+    | #escapeElisionViolation
+    | #cowUniqueViolation
+    | #leakDetected;
+
+/// Policy governing stack-local promotion and unique-owner in-place updates.
+struct ElisionPolicy {
+    max_struct_words: int,
+    allow_stack_local: bool,
+    allow_unique_inplace: bool,
+    is_cryptosafe: bool,
+}
+
+/// Small stack-local aggregate exercised by native zero-leak workloads.
+struct SmallPair { x: int, y: int, tag: int }
+
+/// Per-allocation tracking slot in the Perceus elision ledger.
+struct AllocSlot {
+    slot_id: int,
+    shape: ValShape,
+    words: int,
+    escape_mask: int,
+    tier: StorageTier,
+    rc: int,
+    borrows: int,
+    live: bool,
+    payload_hash: int,
+}
+
+/// Accounting ledger tracking heap vs. elided stack-local allocations and RC operations.
+struct ElisionLedger {
+    policy: ElisionPolicy,
+    next_id: int,
+    slots: [AllocSlot],
+    heap_allocs: int,
+    heap_frees: int,
+    stack_elided_allocs: int,
+    rc_ops_elided: int,
+    inplace_sets: int,
+    inplace_pushes: int,
+    cow_clones: int,
+}
+
+/// Summary report proving exact `live_objects == 0` and deterministic parity digest.
+struct ElisionReport {
+    passed: bool,
+    exit_code: int,
+    live_objects: int,
+    heap_allocs: int,
+    heap_frees: int,
+    stack_elided_allocs: int,
+    rc_ops_elided: int,
+    inplace_sets: int,
+    inplace_pushes: int,
+    cow_clones: int,
+    digest: int,
+}
+
+/// Returns the canonical `v0.9.1` Perceus elision policy.
+perceus_default_policy() -> ElisionPolicy = ElisionPolicy(
+    max_struct_words: MAX_SMALL_STRUCT_WORDS,
+    allow_stack_local: true,
+    allow_unique_inplace: true,
+    is_cryptosafe: false,
+);
+
+/// Maps an [ElisionErr] to a deterministic non-zero exit code in `1..120`.
+perceus_err_code(err: ElisionErr) -> int = match err {
+    #invalidConfig -> 11,
+    #invalidWords -> 12,
+    #slotNotFound -> 13,
+    #useAfterFree -> 14,
+    #capacityExceeded -> 15,
+    #rcOverflow -> 16,
+    #borrowActive -> 17,
+    #borrowUnderflow -> 18,
+    #cryptoSafeViolation -> 19,
+    #escapeElisionViolation -> 20,
+    #cowUniqueViolation -> 21,
+    #leakDetected -> 22,
+};
+
+/// Validates an [ElisionPolicy] fail-closed.
+perceus_validate_policy(p: ElisionPolicy) -> #ok(bool) | #err(ElisionErr) = if p.max_struct_words < 1
+    || p.max_struct_words > MAX_SMALL_STRUCT_WORDS { #err(#invalidConfig) } else { #ok(true) };
+
+/// Classifies an allocation into register scalar, stack-local elided, or heap RC tier.
+perceus_classify_tier(p: ElisionPolicy, shape: ValShape, words: int, escape_mask: int) -> #ok(StorageTier)
+    | #err(ElisionErr) {
+    match perceus_validate_policy(p) {
+        #err(e) -> #err(e),
+        #ok(_) -> if words < 1 || escape_mask < 0 { #err(#invalidWords) } else {
+            has_cs = p.is_cryptosafe || bitAnd(escape_mask, ESC_CRYPTOSAFE) != 0;
+            heap_t = if bitAnd(escape_mask, ESC_ALIASED) != 0 { #tierHeapShared } else { #tierHeapUnique };
+            match shape {
+                #valScalar -> if words != 1 { #err(#invalidWords) } else { #ok(#tierRegScalar) },
+                #valSmallStruct -> if !has_cs
+                    && p.allow_stack_local
+                    && words <= p.max_struct_words
+                    && escape_mask == ESC_NONE { #ok(#tierStackLocal) } else { #ok(heap_t) },
+                #valLargeStruct -> #ok(heap_t),
+                #valArray -> #ok(heap_t),
+            }
+        },
+    }
+}
+
+/// Opens a verified Perceus RC elision accounting ledger.
+perceus_ledger_open(p: ElisionPolicy) -> #ok(ElisionLedger)
+    | #err(ElisionErr) = match perceus_validate_policy(p) {
+    #err(e) -> #err(e),
+    #ok(_) -> #ok(
+        ElisionLedger(
+            policy: p,
+            next_id: 1,
+            slots: [],
+            heap_allocs: 0,
+            heap_frees: 0,
+            stack_elided_allocs: 0,
+            rc_ops_elided: 0,
+            inplace_sets: 0,
+            inplace_pushes: 0,
+            cow_clones: 0,
+        ),
+    ),
+};
+
+local is_elided_tier(t: StorageTier) -> bool = t == #tierRegScalar || t == #tierStackLocal;
+
+local require_live_slot(led: ElisionLedger, slot_id: int) -> #ok((int, AllocSlot)) | #err(ElisionErr) {
+    slots = led.slots;
+    idx = loop i {
+        initial .found = -1;
+        while found < 0 && i < slots.len;
+        .found' = if slots[i].slot_id == slot_id { i } else { -1 };
+    }.found;
+    if idx < 0 || idx >= slots.len { #err(#slotNotFound) } else if !slots[idx].live {
+        #err(#useAfterFree)
+    } else { #ok((idx, slots[idx])) }
+}
+
+/// Allocates a value in the ledger, eliding heap allocation when non-escaping stack-local.
+perceus_alloc(led: ElisionLedger, shape: ValShape, words: int, escape_mask: int, payload_hash: int) -> #ok(
+    (ElisionLedger, int, StorageTier),
+)
+    | #err(ElisionErr) {
+    if led.slots.len >= MAX_ALLOC_SLOTS { #err(#capacityExceeded) } else {
+        match perceus_classify_tier(led.policy, shape, words, escape_mask) {
+            #err(e) -> #err(e),
+            #ok(tier) -> {
+                sid = led.next_id;
+                el = is_elided_tier(tier);
+                slot = AllocSlot(
+                    slot_id: sid,
+                    shape:,
+                    words:,
+                    escape_mask:,
+                    tier:,
+                    rc: if el { 0 } else { 1 },
+                    borrows: 0,
+                    live: true,
+                    payload_hash:,
+                );
+                led2 = led with {
+                    next_id = sid + 1,
+                    slots = led.slots.push(slot),
+                    heap_allocs = led.heap_allocs + if el { 0 } else { 1 },
+                    stack_elided_allocs = led.stack_elided_allocs + if el { 1 } else { 0 },
+                    rc_ops_elided = led.rc_ops_elided + if el { 1 } else { 0 },
+                };
+                #ok((led2, sid, tier))
+            },
+        }
+    }
+}
+
+/// Duplicates a reference; elides RC dup on stack-local scalars/structs and shares heap objects.
+perceus_dup(led: ElisionLedger, slot_id: int) -> #ok(ElisionLedger)
+    | #err(ElisionErr) = match require_live_slot(led, slot_id) {
+    #err(e) -> #err(e),
+    #ok((idx, s)) -> if is_elided_tier(s.tier) {
+        if led.policy.is_cryptosafe && s.tier == #tierStackLocal { #err(#cryptoSafeViolation) } else {
+            #ok(led with { rc_ops_elided = led.rc_ops_elided + 1 })
+        }
+    } else if s.rc >= MAX_RC_SHARES { #err(#rcOverflow) } else {
+        slots = led.slots;
+        if idx >= 0 && idx < slots.len {
+            #ok(led with { slots = slots.set(idx, s with { rc = s.rc + 1, tier = #tierHeapShared }) })
+        } else { #err(#slotNotFound) }
+    },
+};
+
+local adjust_borrow(led: ElisionLedger, slot_id: int, delta: int) -> #ok(ElisionLedger)
+    | #err(ElisionErr) = match require_live_slot(led, slot_id) {
+    #err(e) -> #err(e),
+    #ok((idx, s)) -> {
+        nb = s.borrows + delta;
+        slots = led.slots;
+        if nb < 0 { #err(#borrowUnderflow) } else if idx >= 0 && idx < slots.len {
+            #ok(led with { slots = slots.set(idx, s with { borrows = nb }) })
+        } else { #err(#slotNotFound) }
+    },
+};
+
+/// Begins a read-only borrow on a live slot.
+perceus_begin_borrow(led: ElisionLedger, slot_id: int) -> #ok(ElisionLedger)
+    | #err(ElisionErr) = adjust_borrow(led, slot_id, 1);
+
+/// Ends a read-only borrow on a live slot, failing closed on borrow underflow.
+perceus_end_borrow(led: ElisionLedger, slot_id: int) -> #ok(ElisionLedger) | #err(ElisionErr) = adjust_borrow(
+    led,
+    slot_id,
+    -1,
+);
+
+/// Performs an array `*.set` or `*.push` update: in-place when `RC == 1`, COW clone when shared.
+perceus_update_array(led: ElisionLedger, slot_id: int, is_push: bool, new_hash: int) -> #ok(
+    (ElisionLedger, int, UpdateMode),
+)
+    | #err(ElisionErr) = match require_live_slot(led, slot_id) {
+    #err(e) -> #err(e),
+    #ok((idx, s)) -> if s.shape != #valArray { #err(#cowUniqueViolation) } else if s.borrows > 0 {
+        #err(#borrowActive)
+    } else {
+        slots = led.slots;
+        if idx < 0 || idx >= slots.len { #err(#slotNotFound) } else if s.rc == 1
+            && led.policy.allow_unique_inplace
+            && !led.policy.is_cryptosafe {
+            mode = if is_push { #updInPlacePush } else { #updInPlaceSet };
+            led2 = led with {
+                slots = slots.set(idx, s with { payload_hash = new_hash }),
+                rc_ops_elided = led.rc_ops_elided + 1,
+                inplace_sets = led.inplace_sets + if is_push { 0 } else { 1 },
+                inplace_pushes = led.inplace_pushes + if is_push { 1 } else { 0 },
+            };
+            #ok((led2, slot_id, mode))
+        } else if slots.len >= MAX_ALLOC_SLOTS { #err(#capacityExceeded) } else {
+            orc = s.rc - 1;
+            alive = orc > 0;
+            ot = if orc == 1 { #tierHeapUnique } else { s.tier };
+            nid = led.next_id;
+            s_new = AllocSlot(
+                slot_id: nid,
+                shape: #valArray,
+                words: s.words,
+                escape_mask: ESC_NONE,
+                tier: #tierHeapUnique,
+                rc: 1,
+                borrows: 0,
+                live: true,
+                payload_hash: new_hash,
+            );
+            mode = if is_push { #updCowClonePush } else { #updCowCloneSet };
+            led2 = led with {
+                next_id = nid + 1,
+                slots = slots.set(idx, s with { rc = orc, live = alive, tier = ot }).push(s_new),
+                heap_allocs = led.heap_allocs + 1,
+                heap_frees = led.heap_frees + if alive { 0 } else { 1 },
+                cow_clones = led.cow_clones + 1,
+            };
+            #ok((led2, nid, mode))
+        }
+    },
+};
+
+/// Drops one reference; elides RC drop on stack-local values and frees heap slots at `RC == 0`.
+perceus_drop(led: ElisionLedger, slot_id: int) -> #ok(ElisionLedger)
+    | #err(ElisionErr) = match require_live_slot(led, slot_id) {
+    #err(e) -> #err(e),
+    #ok((idx, s)) -> {
+        slots = led.slots;
+        if s.borrows > 0 { #err(#borrowActive) } else if idx < 0 || idx >= slots.len {
+            #err(#slotNotFound)
+        } else if is_elided_tier(s.tier) {
+            #ok(
+                led with {
+                    slots = slots.set(idx, s with { live = false }),
+                    rc_ops_elided = led.rc_ops_elided + 1,
+                },
+            )
+        } else {
+            nrc = s.rc - 1;
+            alive = nrc > 0;
+            nt = if nrc == 1 { #tierHeapUnique } else { s.tier };
+            #ok(
+                led with {
+                    slots = slots.set(idx, s with { rc = nrc, live = alive, tier = nt }),
+                    heap_frees = led.heap_frees + if alive { 0 } else { 1 },
+                },
+            )
+        }
+    },
+};
+
+/// Verifies fail-closed elision soundness for a single slot (rejects escaping stack-locals).
+perceus_assert_elision_sound(led: ElisionLedger, slot_id: int) -> #ok(bool)
+    | #err(ElisionErr) = match require_live_slot(led, slot_id) {
+    #err(e) -> #err(e),
+    #ok((_, s)) -> if s.tier == #tierStackLocal {
+        if led.policy.is_cryptosafe { #err(#cryptoSafeViolation) } else if s.escape_mask != ESC_NONE
+            || s.words > led.policy.max_struct_words
+            || s.rc != 0 { #err(#escapeElisionViolation) } else { #ok(true) }
+    } else { #ok(true) },
+};
+
+/// Verifies exact `live_objects == 0` across all heap and stack-local slots.
+perceus_verify_live_zero(led: ElisionLedger, digest: int) -> #ok(ElisionReport) | #err(ElisionErr) {
+    slots = led.slots;
+    live_cnt = loop i {
+        initial .live = 0;
+        while i < slots.len;
+        .live' = live + if slots[i].live { 1 } else { 0 };
+    }.live;
+    if live_cnt != 0 || led.heap_allocs != led.heap_frees { #err(#leakDetected) } else {
+        #ok(
+            ElisionReport(
+                passed: true,
+                exit_code: 0,
+                live_objects: 0,
+                heap_allocs: led.heap_allocs,
+                heap_frees: led.heap_frees,
+                stack_elided_allocs: led.stack_elided_allocs,
+                rc_ops_elided: led.rc_ops_elided,
+                inplace_sets: led.inplace_sets,
+                inplace_pushes: led.inplace_pushes,
+                cow_clones: led.cow_clones,
+                digest:,
+            ),
+        )
+    }
+}
+
+/// Native workload exercising non-escaping stack-local scalars and `SmallPair` structs.
+perceus_run_scalar_struct_workload(seed: int, iters: int) -> #ok(int) | #err(ElisionErr) {
+    if iters < 1 || iters > 4096 { #err(#invalidWords) } else {
+        acc = loop i {
+            initial .h = bitAnd(seed * 31 + 7, HASH_MASK);
+            while i < iters;
+            p = SmallPair(x: i + seed, y: i * 3 + 11, tag: bitAnd(i, 7) + 1);
+            p2 = p with { x = p.x + p.tag, y = p.y - p.tag };
+            .h' = bitAnd(h * 131 + p2.x * 17 + p2.y * 5, HASH_MASK);
+        }.h;
+        #ok(acc)
+    }
+}
+
+/// Native workload exercising unique-owner (`RC == 1`) `*.push` and in-place `*.set` array updates.
+perceus_run_unique_array_workload(seed: int, n: int) -> #ok((int, int)) | #err(ElisionErr) {
+    if n < 1 || n > 4096 { #err(#invalidWords) } else {
+        arr0 = loop i {
+            initial .xs = [];
+            while i < n;
+            .xs' = xs.push(bitAnd(seed + i * 13, 1023));
+        }.xs;
+        arr1 = loop i {
+            initial .xs = arr0;
+            while i < xs.len;
+            .xs' = xs.set(i, bitAnd(xs[i] * 3 + i + 1, 1023));
+        }.xs;
+        sum = loop i {
+            initial .acc = 0;
+            while i < arr1.len;
+            .acc' = bitAnd(acc * 31 + arr1[i], HASH_MASK);
+        }.acc;
+        #ok((sum, arr1.len))
+    }
+}
+
+local run_stack_and_escape_steps(led: ElisionLedger, seed: int) -> #ok(ElisionLedger) | #err(ElisionErr) {
+    match perceus_alloc(led, #valScalar, 1, ESC_NONE, seed) {
+        #err(e) -> #err(e),
+        #ok((l1, s_id, _)) -> match perceus_alloc(l1, #valSmallStruct, 4, ESC_NONE, seed + 1) {
+            #err(e) -> #err(e),
+            #ok((l2, st_id, _)) -> match perceus_alloc(l2, #valSmallStruct, 4, ESC_RETURN, seed + 2) {
+                #err(e) -> #err(e),
+                #ok((l3, esc_id, _)) -> match perceus_drop(l3, s_id) {
+                    #err(e) -> #err(e),
+                    #ok(l4) -> match perceus_drop(l4, st_id) {
+                        #err(e) -> #err(e),
+                        #ok(l5) -> perceus_drop(l5, esc_id),
+                    },
+                },
+            },
+        },
+    }
+}
+
+local run_array_unique_and_cow_steps(led: ElisionLedger, seed: int) -> #ok((ElisionLedger, int))
+    | #err(ElisionErr) {
+    match perceus_alloc(led, #valArray, 6, ESC_NONE, seed + 3) {
+        #err(e) -> #err(e),
+        #ok((l1, u_id, _)) -> match perceus_update_array(l1, u_id, true, seed + 4) {
+            #err(e) -> #err(e),
+            #ok((l2, u2, _)) -> match perceus_update_array(l2, u2, false, seed + 6) {
+                #err(e) -> #err(e),
+                #ok((l3, u3, _)) -> match perceus_drop(l3, u3) {
+                    #err(e) -> #err(e),
+                    #ok(l4) -> match perceus_alloc(l4, #valArray, 8, ESC_NONE, seed + 5) {
+                        #err(e) -> #err(e),
+                        #ok((l5, aid, _)) -> match perceus_dup(l5, aid) {
+                            #err(e) -> #err(e),
+                            #ok(l6) -> match perceus_update_array(l6, aid, false, seed + 9) {
+                                #err(e) -> #err(e),
+                                #ok((l7, cid, _)) -> match perceus_drop(l7, aid) {
+                                    #err(e) -> #err(e),
+                                    #ok(l8) -> match perceus_drop(l8, cid) {
+                                        #err(e) -> #err(e),
+                                        #ok(l9) -> #ok((l9, cid)),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Executes the full Perceus stack-local elision & unique-owner `*.set`/`*.push` parity suite.
+perceus_run_full_parity_suite(seed: int) -> #ok(ElisionReport) | #err(ElisionErr) {
+    match perceus_ledger_open(perceus_default_policy()) {
+        #err(e) -> #err(e),
+        #ok(l0) -> match run_stack_and_escape_steps(l0, seed) {
+            #err(e) -> #err(e),
+            #ok(l1) -> match run_array_unique_and_cow_steps(l1, seed) {
+                #err(e) -> #err(e),
+                #ok((l2, cid)) -> match perceus_run_scalar_struct_workload(seed, 64) {
+                    #err(e) -> #err(e),
+                    #ok(w_s) -> match perceus_run_unique_array_workload(seed, 32) {
+                        #err(e) -> #err(e),
+                        #ok((w_a, w_n)) -> perceus_verify_live_zero(
+                            l2,
+                            bitAnd(w_s + w_a * 7 + w_n * 13 + cid, HASH_MASK),
+                        ),
+                    },
+                },
+            },
+        },
+    }
+}
