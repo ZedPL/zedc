@@ -1,0 +1,295 @@
+//! Pure host-only x86-64 ELF64 `stage1_driver` compilation & Low-ZIR lowering backend for standalone `zedc`
+//! (`zed/selfhost/bins/zedc_host/host_x64_emit.zed`, `PortCaps = []`).
+//!
+//! Strictly tree-shaken: imports ONLY host x86-64 `stage1_driver` lowering, Low-ZIR optimization, `.zfc`
+//! incremental caching, and ELF64 emission. ZERO arm64/riscv64/wasm/gpu/fpga/mcu/cross backends.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import elf64.{ComposedText, Elf64Input, compose_units, elf64_emit_object};
+import ir.{IrFunc};
+import ir_validate.{ir_validate};
+import lower.{RELOC_SYM_RODATA};
+import lower_bigint.{RELOC_SYM_BI_MIN};
+import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
+import stage1_driver.compiler_static_gate as csg;
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full};
+import stage1_driver.ir_opt_v4_inline_batch.{fast_opt_workspace_tier};
+import stage1_driver.lower_closure.{emit_fnref_thunk_ir};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, ext_pool_new};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+import stage1_driver.s1_incr_cache.{CachedUnitsOut, cache_resolve_jobs, compile_x64_units_cached_jobs};
+import stage1_driver.types.{CheckSummary, CompileErr, FnSig, compile_err_message, err_backend, err_crypto};
+
+local RELOC_SLOT_BYTES: int = 4;
+
+local U8_MAX: int = 255;
+
+local struct DrainOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
+
+local drain_pending_closures(
+    ws: WorkspaceEnv,
+    ir0: Map(int, IrFunc),
+    q0: [PendingClosure],
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> DrainOut | CompileErr {
+    st = loop {
+        initial .ir_m = ir0;
+        initial .q = q0;
+        initial head = 0;
+        initial .exts = exts0;
+        initial .rd = rd0;
+        initial .err: CompileErr | #none = #none;
+        while head >= 0 && head < q.len && err is #none;
+        pc = q[head];
+        match csg.validate_pending_closure(ws, pc) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (unit, cs) -> match lower_closure_to_ir_full(unit.arena, unit.it, unit.scope, pc, exts, rd) {
+                #err(e) -> {
+                    err' = #err(e with { msg = "[" ++ unit.name ++ "::" ++ cs.name ++ "] " ++ e.msg });
+                },
+                out -> {
+                    ir_m' = ir_m.set(pc.sym_idx, out.irf);
+                    exts' = out.exts;
+                    rd' = out.rd;
+                    head' = head + 1;
+                    q' = q ++ out.closures;
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> DrainOut(ir_m: st.ir_m, exts: st.exts, rd: st.rd) }
+}
+
+local emit_all_fnref_thunks(
+    ws: WorkspaceEnv,
+    fnrefs: [FnRefPlan],
+    ir0: Map(int, IrFunc),
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> DrainOut | CompileErr {
+    st = loop k {
+        initial .ir_m = ir0;
+        initial .exts = exts0;
+        initial .rd = rd0;
+        initial .err: CompileErr | #none = #none;
+        while k < fnrefs.len && err is #none;
+        fp = fnrefs[k];
+        match csg.lookup_fn_sig_checked(ws.fns, fp.orig_fidx, "function-ref thunk") {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            orig_sig -> match ws.units[orig_sig.unit_idx] {
+                #outOfBounds -> {
+                    err' = err_backend("missing unit for function-ref thunk `" ++ orig_sig.name ++ "`");
+                },
+                unit -> match emit_fnref_thunk_ir(unit.scope, orig_sig, exts, rd) {
+                    #err(e) -> {
+                        err' = #err(
+                            e with { msg = "[" ++ unit.name ++ "::" ++ orig_sig.name ++ "] " ++ e.msg },
+                        );
+                    },
+                    th -> {
+                        ir_m' = ir_m.set(fp.sym_idx, th.irf);
+                        exts' = th.exts;
+                        rd' = th.rd;
+                    },
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> DrainOut(ir_m: st.ir_m, exts: st.exts, rd: st.rd) }
+}
+
+/// Lowers all user functions, closures, and fn-ref thunks in [ws0] to Low-ZIR.
+lower_host_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, RodataPool) | CompileErr {
+    orig_fc = ws0.fns.len;
+    plan = plan_workspace_closures(ws0);
+    match csg.lower_workspace_user_fns(plan.ws, orig_fc, ext_pool_new(), rodata_pool_new()) {
+        #err(e) -> #err(e),
+        (ws, ir_by_sym, queue, exts, rd) -> match drain_pending_closures(ws, ir_by_sym, queue, exts, rd) {
+            #err(e) -> #err(e),
+            dr -> match emit_all_fnref_thunks(ws, plan.fnrefs, dr.ir_m, dr.exts, dr.rd) {
+                #err(e) -> #err(e),
+                tk -> match csg.assemble_ordered_irs(ws.fns, orig_fc, tk.ir_m) {
+                    #err(e) -> #err(e),
+                    ordered -> (ws.fns, ordered, tk.exts, tk.rd),
+                },
+            },
+        },
+    }
+}
+
+local to_u8_bytes_checked(raw: [int]) -> [int[0..=255]] | CompileErr {
+    st = loop i {
+        initial .out: [int[0..=255]] = [];
+        initial .ok = true;
+        while i < raw.len && ok;
+        b = gi(raw, i, -1);
+        if b >= 0 && b <= U8_MAX {
+            out' = out.push(b);
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok then st.out else err_backend("emitted ELF64 byte out of 0..=255 range")
+}
+
+local validate_composed_relocs(comp: ComposedText, total_global_syms: int) -> bool {
+    n = comp.reloc_offs.len;
+    bad_sym = RELOC_SYM_BI_MIN - 1;
+    comp.reloc_syms.len == n
+        && comp.reloc_kinds.len == n
+        && comp.reloc_addends.len == n
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            roff = gi(comp.reloc_offs, i, -1);
+            rsym = gi(comp.reloc_syms, i, bad_sym);
+            sym_ok = rsym >= RELOC_SYM_BI_MIN && rsym <= RELOC_SYM_RODATA
+                || rsym >= 0 && rsym < total_global_syms;
+            if roff < 0 || roff + RELOC_SLOT_BYTES > comp.code.len || !sym_ok {
+                ok' = false;
+            };
+        }.ok
+}
+
+local emit_elf64_from_units(out: CachedUnitsOut, exts: ExtPool, rd: RodataPool) -> [int[0..=255]]
+    | CompileErr {
+    comp = compose_units(out.units);
+    total_g = out.names.len + exts.names.len;
+    if !validate_composed_relocs(comp, total_g) {
+        err_backend("invalid composed relocation offset or symbol index")
+    } else {
+        inp = Elf64Input(
+            code: comp.code,
+            rodata: rd.bytes,
+            fn_offs: comp.fn_offs,
+            fn_lens: comp.fn_lens,
+            fn_names: out.names,
+            ext_names: exts.names,
+            ro_sym_names: [],
+            ro_sym_offs: [],
+            ro_sym_lens: [],
+            reloc_offs: comp.reloc_offs,
+            reloc_kinds: comp.reloc_kinds,
+            reloc_syms: comp.reloc_syms,
+            reloc_addends: comp.reloc_addends,
+        );
+        match elf64_emit_object(inp) {
+            #elfError -> err_backend("elf64_emit_object rejected composed object"),
+            elf -> to_u8_bytes_checked(elf),
+        }
+    }
+}
+
+/// Compiles workspace [sources] from [entry_name] strictly for the host x86-64 ELF64 target.
+compile_host_x64_elf64_obj(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    no_cache: bool,
+    jobs_in: int,
+    opt_tier: int,
+) -> #ok([int[0..=255]]) | #err(Utf8String) {
+    jobs = if jobs_in > 0 then jobs_in else cache_resolve_jobs();
+    raw = match build_workspace_env(sources, entry_name) {
+        #err(e) -> #err(e),
+        ws -> match csg.run_workspace_static_checks(ws) {
+            #err(e) -> #err(e),
+            #ok -> match lower_host_workspace_fns(ws) {
+                #err(e) -> #err(e),
+                (all_fns, irs, exts, rd) -> {
+                    res = if opt_tier <= 1 {
+                        compile_x64_units_cached_jobs(
+                            all_fns,
+                            irs,
+                            exts,
+                            true,
+                            jobs,
+                            (_f: [FnSig], xs: [IrFunc], ex: ExtPool) -> fast_opt_workspace_tier(
+                                xs,
+                                ex,
+                                opt_tier,
+                            ),
+                        )
+                    } else {
+                        compile_x64_units_cached_jobs(
+                            all_fns,
+                            irs,
+                            exts,
+                            no_cache,
+                            jobs,
+                            (f: [FnSig], xs: [IrFunc], ex: ExtPool) -> optimize_workspace_full(f, xs, ex),
+                        )
+                    };
+                    match res { #err(e) -> #err(e), out -> emit_elf64_from_units(out, exts, rd) }
+                },
+            },
+        },
+    };
+    match raw { #err(d) -> #err(compile_err_message(#err(d))), bs -> #ok(bs) }
+}
+
+/// Validates Low-ZIR for all functions in [ws] and returns its [CheckSummary].
+validate_host_checked_ir(ws: WorkspaceEnv, all_fns: [FnSig], irs: [IrFunc]) -> CheckSummary | CompileErr {
+    st = loop i {
+        initial .blks = 0;
+        initial .insts = 0;
+        initial .cs = 0;
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && err is #none;
+        step = match csg.lookup_fn_sig_checked(all_fns, i, "IR validation") {
+            #err(e) -> (blks, insts, cs, #err(e)),
+            sig -> {
+                irf = irs[i];
+                match ir_validate(irf) {
+                    #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
+                    #cryptoViolation -> (
+                        blks,
+                        insts,
+                        cs,
+                        err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+                    ),
+                    _ -> (
+                        blks + irf.num_blocks,
+                        insts + irf.ops.len,
+                        cs + (if sig.is_cryptosafe then 1 else 0),
+                        err,
+                    ),
+                }
+            },
+        };
+        (blks', insts', cs', err') = step;
+    };
+    match st.err {
+        #none -> CheckSummary(
+            fn_count: ws.fns.len,
+            struct_count: ws.structs.len,
+            const_count: ws.total_consts,
+            total_blocks: st.blks,
+            total_insts: st.insts,
+            cryptosafe_count: st.cs,
+            has_main: ws.entry_has_main,
+        ),
+        e -> e,
+    }
+}
+
+/// Runs pure `stage1_driver` workspace static check + lowering + Low-ZIR validation (host x86-64 only).
+check_host_stage1_ir(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
+    | CompileErr = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(e),
+    ws -> match csg.run_workspace_static_checks(ws) {
+        #err(e) -> #err(e),
+        #ok -> match lower_host_workspace_fns(ws) {
+            #err(e) -> #err(e),
+            (all_fns, irs, _, _) -> validate_host_checked_ir(ws, all_fns, irs),
+        },
+    },
+};
