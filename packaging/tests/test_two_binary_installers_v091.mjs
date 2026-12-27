@@ -145,7 +145,7 @@ const CANONICAL_BACKEND_STEMS = [
     const archiveName = `zedpl-${ver}-${hostTarget}.tar.xz`;
     const installer = path.join(repoRoot, "packaging/install.sh");
 
-    async function makeReleaseArchive(sub, { bins, rtShim = true, backends = null }) {
+    async function makeReleaseArchive(sub, { bins, pureRt = true, backends = null }) {
       const root = path.join(sandboxRoot, sub);
       const top = path.join(root, `zedpl-${ver}-${hostTarget}`);
       const binDir = path.join(top, "bin");
@@ -153,11 +153,10 @@ const CANONICAL_BACKEND_STEMS = [
       for (const [name, body] of Object.entries(bins)) {
         await fsp.writeFile(path.join(binDir, name), body, { mode: 0o755 });
       }
-      if (rtShim) {
-        await fsp.mkdir(path.join(top, "lib/zed"), { recursive: true });
-        await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
-        await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), Buffer.from("RT_SHIM_OBJ_091"));
-        await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "/* rt_shim.c 0.9.1 */\n");
+      if (pureRt) {
+        await fsp.mkdir(path.join(top, "lib/zed/rt"), { recursive: true });
+        await fsp.writeFile(path.join(top, "lib/zed/rt/libzed_rt_pure.a"), Buffer.from("!<arch>\n"));
+        await fsp.writeFile(path.join(top, "lib/zed/rt/zed_start.o"), Buffer.from("PURE_START_OBJ_091"));
       }
       if (backends) {
         const beDir = path.join(top, "lib/zed/backends");
@@ -178,7 +177,7 @@ const CANONICAL_BACKEND_STEMS = [
         zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
         zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
       },
-      rtShim: true,
+      pureRt: true,
       backends: {
         "libzed_be_x64.so": Buffer.from("DYNLIB_BE_X64_091"),
         "libzed_be_arm64.so": Buffer.from("DYNLIB_BE_ARM64_091"),
@@ -193,7 +192,7 @@ const CANONICAL_BACKEND_STEMS = [
         zedi: '#!/usr/bin/env sh\necho "zedi 0.9.2"\n',
         zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.2"\n',
       },
-      rtShim: true,
+      pureRt: true,
       backends: {
         "libzed_be_x64.so": Buffer.from("DYNLIB_BE_X64_BROKEN_092"),
       },
@@ -206,7 +205,7 @@ const CANONICAL_BACKEND_STEMS = [
         zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
         zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
       },
-      rtShim: true,
+      pureRt: true,
       backends: null,
     });
 
@@ -216,7 +215,7 @@ const CANONICAL_BACKEND_STEMS = [
         zedi: '#!/usr/bin/env sh\necho "zedi 0.9.0"\n',
         zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.0"\n',
       },
-      rtShim: true,
+      pureRt: true,
       backends: null,
     });
 
@@ -257,7 +256,6 @@ const CANONICAL_BACKEND_STEMS = [
               ZED_VERSION: ver,
               ZED_INSTALL_DIR: installDirArg,
               ZED_DOWNLOAD_BASE_URL: `${baseUrl}/full`,
-              ZED_REQUIRE_RT_SHIM: "1",
               ZED_REQUIRE_CROSS: "1",
               ZED_REQUIRE_BACKENDS: "1",
             },
@@ -282,15 +280,6 @@ const CANONICAL_BACKEND_STEMS = [
             await fsp.readFile(path.join(beDir, "libzed_os_linux.so"), "utf8"),
             "DYNLIB_OS_LINUX_091",
             `${label}: libzed_os_linux.so missing in .local/lib/zed/backends`,
-          );
-          assert.equal(
-            await fsp.readFile(path.join(homeDir, ".local/lib/zed/rt_shim.o"), "utf8"),
-            "RT_SHIM_OBJ_091",
-            `${label}: rt_shim.o missing in .local/lib/zed`,
-          );
-          assert.ok(
-            (await fsp.readFile(path.join(homeDir, ".local/share/zed/rt_shim.c"), "utf8")).includes("0.9.1"),
-            `${label}: rt_shim.c missing in .local/share/zed`,
           );
 
           // CRITICAL INVARIANT: .local/bin/lib MUST NOT EXIST!
@@ -419,13 +408,13 @@ const CANONICAL_BACKEND_STEMS = [
     const root = path.join(tmpDir, "arc_root");
     const top = path.join(root, `zedpl-${ver}-${hostTarget}`);
     await fsp.mkdir(path.join(top, "bin"), { recursive: true });
+    await fsp.mkdir(path.join(top, "lib/zed/rt"), { recursive: true });
     await fsp.mkdir(path.join(top, "lib/zed/backends"), { recursive: true });
-    await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
     for (const bin of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
       await fsp.writeFile(path.join(top, "bin", bin), `#!/usr/bin/env sh\necho "${bin} 0.9.1"\n`, { mode: 0o755 });
     }
-    await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), "RT_OBJ");
-    await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "/* rt */\n");
+    await fsp.writeFile(path.join(top, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+    await fsp.writeFile(path.join(top, "lib/zed/rt/zed_start.o"), "START_OBJ");
     for (const stem of CANONICAL_BACKEND_STEMS) {
       await fsp.writeFile(path.join(top, `lib/zed/backends/${stem}${hostDylibExt}`), `MISE_${stem}`, { mode: 0o755 });
     }
@@ -525,7 +514,7 @@ const CANONICAL_BACKEND_STEMS = [
       assert.equal(txt.match(/__[A-Z][A-Z0-9_]+__/g), null, `unexpanded placeholder found in ${f}`);
     }
 
-    // 4a. COPR spec: %{_bindir}/{zedc,zedc-cross,zedi,zedsh} + %{_libdir}/zed/backends/
+    // 4a. COPR spec: %{_bindir}/{zedc,zedc-cross,zedi,zedsh} + %{_prefix}/lib/zed/rt/{libzed_rt_pure.a,zed_start.o} + %{_libdir}/zed/backends/
     const coprSpec = await fsp.readFile(path.join(outChannels, "copr/zedpl.spec"), "utf8");
     for (const req of [
       "%{_bindir}/zedc",
@@ -533,8 +522,8 @@ const CANONICAL_BACKEND_STEMS = [
       "%{_bindir}/zedi",
       "%{_bindir}/zedsh",
       "%{_libdir}/zed/backends",
-      "%{_prefix}/lib/zed/rt_shim.o",
-      "%{_datadir}/zed/rt_shim.c",
+      "%{_prefix}/lib/zed/rt/libzed_rt_pure.a",
+      "%{_prefix}/lib/zed/rt/zed_start.o",
     ]) {
       assert.ok(coprSpec.includes(req), `COPR spec missing ${req}`);
     }
@@ -561,14 +550,14 @@ const CANONICAL_BACKEND_STEMS = [
       const fakePkg = path.join(tmpDir, `pkg_${rel.replace("/", "_")}`);
       const top = path.join(fakeSrc, "zedpl-v0.9.1-x86_64-linux");
       await fsp.mkdir(path.join(top, "bin"), { recursive: true });
+      await fsp.mkdir(path.join(top, "lib/zed/rt"), { recursive: true });
       await fsp.mkdir(path.join(top, "lib/zed/backends"), { recursive: true });
-      await fsp.mkdir(path.join(top, "share/zed"), { recursive: true });
       await fsp.writeFile(path.join(top, "bin/zedc"), "BIN_ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedc-cross"), "BIN_CROSS", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedi"), "BIN_ZEDI", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedsh"), "BIN_ZEDSH", { mode: 0o755 });
-      await fsp.writeFile(path.join(top, "lib/zed/rt_shim.o"), "OBJ");
-      await fsp.writeFile(path.join(top, "share/zed/rt_shim.c"), "C");
+      await fsp.writeFile(path.join(top, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+      await fsp.writeFile(path.join(top, "lib/zed/rt/zed_start.o"), "START_OBJ");
       for (const stem of CANONICAL_BACKEND_STEMS) {
         await fsp.writeFile(path.join(top, `lib/zed/backends/${stem}.so`), `PKG_${stem}`, { mode: 0o755 });
       }
@@ -594,23 +583,25 @@ const CANONICAL_BACKEND_STEMS = [
       for (const stem of CANONICAL_BACKEND_STEMS) {
         assert.equal(await fsp.readFile(path.join(fakePkg, `usr/lib/zed/backends/${stem}.so`), "utf8"), `PKG_${stem}`);
       }
+      assert.equal(await fsp.readFile(path.join(fakePkg, "usr/lib/zed/rt/libzed_rt_pure.a"), "utf8"), "!<arch>\n");
+      assert.equal(await fsp.readFile(path.join(fakePkg, "usr/lib/zed/rt/zed_start.o"), "utf8"), "START_OBJ");
       await assert.rejects(() => fsp.access(path.join(fakePkg, "usr/bin/lib")), `${rel} must NEVER create usr/bin/lib`);
     }
 
-    // 4c. build_arch_packages.sh local build with 4 bins + all 12 backends + --require-cross --require-backends
+    // 4c. build_arch_packages.sh local build with 4 bins + pure-Zed RT + all 12 backends + --require-pure-rt --require-cross --require-backends
     const archBundle = path.join(tmpDir, "arch_bundle");
     await fsp.cp(outChannels, path.join(archBundle, "dist-channels"), { recursive: true });
     for (const arch of ["x86_64", "aarch64"]) {
       const base = path.join(archBundle, "extracted", `${arch}-linux`);
       await fsp.mkdir(path.join(base, "bin"), { recursive: true });
+      await fsp.mkdir(path.join(base, "lib/zed/rt"), { recursive: true });
       await fsp.mkdir(path.join(base, "lib/zed/backends"), { recursive: true });
-      await fsp.mkdir(path.join(base, "share/zed"), { recursive: true });
       await fsp.writeFile(path.join(base, "bin/zedc"), "ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(base, "bin/zedc-cross"), "CROSS", { mode: 0o755 });
       await fsp.writeFile(path.join(base, "bin/zedi"), "ZEDI", { mode: 0o755 });
       await fsp.writeFile(path.join(base, "bin/zedsh"), "ZEDSH", { mode: 0o755 });
-      await fsp.writeFile(path.join(base, "lib/zed/rt_shim.o"), "OBJ");
-      await fsp.writeFile(path.join(base, "share/zed/rt_shim.c"), "C");
+      await fsp.writeFile(path.join(base, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+      await fsp.writeFile(path.join(base, "lib/zed/rt/zed_start.o"), "START_OBJ");
       for (const stem of CANONICAL_BACKEND_STEMS) {
         await fsp.writeFile(path.join(base, `lib/zed/backends/${stem}.so`), `ARCH_${stem}`, { mode: 0o755 });
       }
@@ -619,7 +610,7 @@ const CANONICAL_BACKEND_STEMS = [
     const rArch = await runCmd("bash", [
       path.join(repoRoot, "packaging/omarchy/build_arch_packages.sh"),
       "--mode", "local",
-      "--require-rt-shim",
+      "--require-pure-rt",
       "--require-cross",
       "--require-backends",
       "--tag", "v0.9.1",
@@ -637,8 +628,8 @@ const CANONICAL_BACKEND_STEMS = [
       assert.ok(!list.includes("usr/bin/zedi ->"), `Arch ${arch} pkg must not symlink zedi`);
       assert.ok(!list.includes("usr/bin/zedsh ->"), `Arch ${arch} pkg must not symlink zedsh`);
       for (const p of [
-        "usr/lib/zed/rt_shim.o",
-        "usr/share/zed/rt_shim.c",
+        "usr/lib/zed/rt/libzed_rt_pure.a",
+        "usr/lib/zed/rt/zed_start.o",
         ...CANONICAL_BACKEND_STEMS.map((s) => `usr/lib/zed/backends/${s}.so`),
       ]) {
         assert.ok(list.includes(p), `Arch ${arch} pkg missing ${p}`);
@@ -691,7 +682,7 @@ const CANONICAL_BACKEND_STEMS = [
     // 4g. nfpm.yaml: valid YAML, all 4 bins, DEB -> /usr/lib/zed/backends/, RPM -> /usr/lib64/zed/backends/
     const nfpm = parseYamlViaPython(path.join(repoRoot, "packaging/nfpm.yaml"));
     const dsts = nfpm.contents.map((c) => c.dst);
-    for (const d of ["/usr/bin/zedc", "/usr/bin/zedc-cross", "/usr/bin/zedi", "/usr/bin/zedsh", "/usr/lib/zed/rt_shim.o", "/usr/share/zed/rt_shim.c"]) {
+    for (const d of ["/usr/bin/zedc", "/usr/bin/zedc-cross", "/usr/bin/zedi", "/usr/bin/zedsh"]) {
       assert.ok(dsts.includes(d), `nfpm.yaml missing dst ${d}`);
     }
     const debBe = nfpm.contents.find((c) => c.packager === "deb" && c.dst === "/usr/lib/zed/backends/");
@@ -712,7 +703,7 @@ const CANONICAL_BACKEND_STEMS = [
     const dockerTxt = await fsp.readFile(path.join(repoRoot, "packaging/Dockerfile"), "utf8");
     assert.ok(dockerTxt.includes("zedc-cross"), "Dockerfile missing zedc-cross");
     assert.ok(dockerTxt.includes("/usr/local/lib/zed/backends"), "Dockerfile missing /usr/local/lib/zed/backends");
-    assert.ok(dockerTxt.includes("COPY dist/oci/${TARGETARCH}/lib/zed/ /usr/local/lib/zed/"), "Dockerfile must copy lib/zed/ tree (rt_shim.o + backends)");
+    assert.ok(dockerTxt.includes("COPY dist/oci/${TARGETARCH}/lib/zed/ /usr/local/lib/zed/"), "Dockerfile must copy lib/zed/ tree (pure-Zed rt + backends)");
 
     // 4j. setup-zed/action.yml: valid YAML, all 4 bins, lib/zed/backends, verifies zedc & zedc-cross
     const actionYaml = parseYamlViaPython(path.join(repoRoot, "packaging/setup-zed/action.yml"));
@@ -748,23 +739,23 @@ const CANONICAL_BACKEND_STEMS = [
     ];
     for (const p of platforms) {
       const binDir = path.join(extracted, p.dir, "bin");
+      const rtDir = path.join(extracted, p.dir, "lib/zed/rt");
       const beDir = path.join(extracted, p.dir, "lib/zed/backends");
-      const shareDir = path.join(extracted, p.dir, "share/zed");
       await fsp.mkdir(binDir, { recursive: true });
+      await fsp.mkdir(rtDir, { recursive: true });
       await fsp.mkdir(beDir, { recursive: true });
-      await fsp.mkdir(shareDir, { recursive: true });
       for (const name of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
         const body = p.ext ? "MZ_MOCK" : `#!/usr/bin/env sh\necho "${name} 0.9.1"\n`;
         await fsp.writeFile(path.join(binDir, `${name}${p.ext}`), body, { mode: 0o755 });
       }
-      await fsp.writeFile(path.join(extracted, p.dir, "lib/zed/rt_shim.o"), "RT_OBJ");
-      await fsp.writeFile(path.join(shareDir, "rt_shim.c"), "/* rt */\n");
+      await fsp.writeFile(path.join(rtDir, "libzed_rt_pure.a"), "!<arch>\n");
+      await fsp.writeFile(path.join(rtDir, "zed_start.o"), "START_OBJ");
       for (const stem of CANONICAL_BACKEND_STEMS) {
         await fsp.writeFile(path.join(beDir, `${stem}${p.dylibExt}`), `${stem}_${p.dir}`, { mode: 0o755 });
       }
     }
 
-    // 5a. npm pack_and_smoke_test_npm.sh with --require-rt-shim --require-cross --require-backends
+    // 5a. npm pack_and_smoke_test_npm.sh with --require-pure-rt --require-cross --require-backends
     const outNpm = path.join(tmpDir, "dist-npm");
     const outTgz = path.join(tmpDir, "dist-npm-tarballs");
     const rNpm = await runCmd("bash", [
@@ -773,7 +764,7 @@ const CANONICAL_BACKEND_STEMS = [
       extracted,
       outNpm,
       outTgz,
-      "--require-rt-shim",
+      "--require-pure-rt",
       "--require-cross",
       "--require-backends",
     ]);
@@ -800,17 +791,17 @@ const CANONICAL_BACKEND_STEMS = [
     const elfExtracted = path.join(tmpDir, "extracted_elf");
     for (const p of platforms) {
       const binDir = path.join(elfExtracted, p.dir, "bin");
+      const rtDir = path.join(elfExtracted, p.dir, "lib/zed/rt");
       const beDir = path.join(elfExtracted, p.dir, "lib/zed/backends");
-      const shareDir = path.join(elfExtracted, p.dir, "share/zed");
       await fsp.mkdir(binDir, { recursive: true });
+      await fsp.mkdir(rtDir, { recursive: true });
       await fsp.mkdir(beDir, { recursive: true });
-      await fsp.mkdir(shareDir, { recursive: true });
       for (const name of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
         const data = p.eMachine ? makeElfStub(p.eMachine, false) : Buffer.from(`BIN_${name}_${p.dir}`);
         await fsp.writeFile(path.join(binDir, `${name}${p.ext}`), data, { mode: 0o755 });
       }
-      await fsp.writeFile(path.join(elfExtracted, p.dir, "lib/zed/rt_shim.o"), Buffer.from("RT_OBJ"));
-      await fsp.writeFile(path.join(shareDir, "rt_shim.c"), "/* rt */\n");
+      await fsp.writeFile(path.join(rtDir, "libzed_rt_pure.a"), Buffer.from("!<arch>\n"));
+      await fsp.writeFile(path.join(rtDir, "zed_start.o"), p.eMachine ? makeElfStub(p.eMachine, false) : Buffer.from("START_OBJ"));
       for (const stem of CANONICAL_BACKEND_STEMS) {
         const beName = `${stem}${p.dylibExt}`;
         const data = p.eMachine ? makeElfStub(p.eMachine, true) : Buffer.from(`BE_${beName}_${p.dir}`);
@@ -824,13 +815,13 @@ const CANONICAL_BACKEND_STEMS = [
       "v0.9.1",
       elfExtracted,
       outPypi,
-      "--require-rt-shim",
+      "--require-pure-rt",
       "--require-cross",
       "--require-backends",
     ]);
     assert.equal(rWhl.status, 0, `build_wheels.mjs v0.9.1 failed: ${rWhl.stderr}`);
 
-    // Verify wheel zip contents include scripts/zedc-cross and data/lib/zed/backends/libzed_*
+    // Verify wheel zip contents include scripts/zedc-cross, lib/zed/rt/{libzed_rt_pure.a,zed_start.o}, and data/lib/zed/backends/libzed_*
     const whlEntries = execFileSync(
       "python3",
       [
@@ -846,14 +837,14 @@ const CANONICAL_BACKEND_STEMS = [
       "zedpl-0.9.1.data/scripts/zedc-cross",
       "zedpl-0.9.1.data/scripts/zedi",
       "zedpl-0.9.1.data/scripts/zedsh",
-      "zedpl-0.9.1.data/data/lib/zed/rt_shim.o",
-      "zedpl-0.9.1.data/data/share/zed/rt_shim.c",
+      "zedpl-0.9.1.data/data/lib/zed/rt/libzed_rt_pure.a",
+      "zedpl-0.9.1.data/data/lib/zed/rt/zed_start.o",
       ...CANONICAL_BACKEND_STEMS.map((s) => `zedpl-0.9.1.data/data/lib/zed/backends/${s}.so`),
     ]) {
       assert.ok(names.includes(req), `Linux wheel missing ${req}`);
     }
 
-    // Mock readelf reporting GLIBC_2.34 -> verify_wheels.mjs --require-elf --require-cross --require-backends PASSES!
+    // Mock readelf reporting GLIBC_2.34 -> verify_wheels.mjs --require-elf --require-pure-rt --require-cross --require-backends PASSES!
     const mockOkBin = path.join(tmpDir, "mock_readelf_ok");
     await fsp.mkdir(mockOkBin, { recursive: true });
     await fsp.writeFile(
@@ -876,7 +867,7 @@ const CANONICAL_BACKEND_STEMS = [
         "v0.9.1",
         outPypi,
         "--require-elf",
-        "--require-rt-shim",
+        "--require-pure-rt",
         "--require-cross",
         "--require-backends",
       ],

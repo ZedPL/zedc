@@ -130,8 +130,18 @@ cross = docs["cross-os-isa-syscalls.yml"]
 cross_on = cross.get("on") or cross.get(True)
 assert cross_on.get("schedule") and cross_on["schedule"][0].get("cron"), "P8: missing nightly schedule"
 pr_paths = (cross_on.get("pull_request") or {}).get("paths") or []
-for req_p in ("zed/backend/**", "zed/selfhost/stage1_driver/**", "zed/selfhost/stage1_driver/rt_shim.c"):
+for req_p in (
+    "zed/backend/**",
+    "zed/prelude/rt_core/**",
+    "zed/selfhost/codegen/rt_zero_shim/**",
+    "zed/selfhost/stage1_driver/**",
+    "zed/selfhost/zedc_full/zero_shim_cli_bridge.zed",
+    "scripts/build_and_test_unified_libzed_rt_pure.py",
+):
     assert req_p in pr_paths, f"P8: pull_request paths missing {req_p}"
+assert not any("rt_shim" in p or "mcp_tty_bridge" in p for p in pr_paths), (
+    f"P8: pull_request paths must not keep legacy C-shim paths: {pr_paths}"
+)
 assert "v0.9.1" not in raws["cross-os-isa-syscalls.yml"], "P8: hardcoded v0.9.1 found"
 assert raws["cross-os-isa-syscalls.yml"].count("scripts/build_pure_zed_release.sh resolve-tag") == 3, "P8: expected 3 resolve-tag calls"
 

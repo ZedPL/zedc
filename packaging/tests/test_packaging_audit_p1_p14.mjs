@@ -328,7 +328,14 @@ function parseYamlViaPython(filePath) {
   const onBlock = wfYaml.on || wfYaml.true;
   assert.ok(Array.isArray(onBlock?.schedule) && onBlock.schedule.length > 0 && onBlock.schedule[0].cron, "P8: must have nightly schedule cron");
   assert.ok(onBlock?.pull_request?.paths?.includes("zed/backend/**"), "P8: must trigger on zed/backend/**");
-  assert.ok(onBlock?.pull_request?.paths?.includes("zed/selfhost/stage1_driver/rt_shim.c"), "P8: must trigger on rt_shim.c");
+  assert.ok(onBlock?.pull_request?.paths?.includes("zed/prelude/rt_core/**"), "P8: must trigger on zed/prelude/rt_core/**");
+  assert.ok(onBlock?.pull_request?.paths?.includes("zed/selfhost/codegen/rt_zero_shim/**"), "P8: must trigger on zed/selfhost/codegen/rt_zero_shim/**");
+  assert.ok(onBlock?.pull_request?.paths?.includes("zed/selfhost/stage1_driver/**"), "P8: must trigger on zed/selfhost/stage1_driver/**");
+  assert.ok(onBlock?.pull_request?.paths?.includes("zed/selfhost/zedc_full/zero_shim_cli_bridge.zed"), "P8: must trigger on zero_shim_cli_bridge.zed");
+  assert.ok(
+    !(onBlock?.pull_request?.paths || []).some((p) => p.includes("rt_" + "shim") || p.includes("mcp_tty_" + "bridge")),
+    "P8: pull_request.paths must not retain deleted legacy C-shim paths",
+  );
   assert.ok(!wfText.includes("v0.9.1"), "P8: must not hardcode v0.9.1");
   console.log("PASS: P8 cross-os-isa-syscalls.yml triggers & dynamic version");
 }

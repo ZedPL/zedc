@@ -295,13 +295,22 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     const paths = trigger?.paths || [];
     for (const requiredPath of [
       "zed/backend/**",
+      "zed/prelude/rt_core/**",
+      "zed/prelude/rt_exports_linux_alt/**",
+      "zed/selfhost/codegen/rt_archive/**",
+      "zed/selfhost/codegen/rt_zero_shim/**",
+      "zed/selfhost/codegen/rt_zero_shim_e2e/**",
       "zed/selfhost/stage1_driver/**",
-      "zed/selfhost/stage1_driver/rt_shim.c",
-      "zed/selfhost/zedc_full/mcp_tty_bridge.c",
+      "zed/selfhost/zedc_full/zero_shim_cli_bridge.zed",
       "scripts/build_pure_zed_release.sh",
+      "scripts/build_and_test_unified_libzed_rt_pure.py",
     ]) {
       assert.ok(paths.includes(requiredPath), `P8: cross-os-isa-syscalls.yml trigger missing path ${requiredPath}`);
     }
+    assert.ok(
+      !paths.some((p) => p.includes("rt_" + "shim") || p.includes("mcp_tty_" + "bridge")),
+      `P8: cross-os-isa-syscalls.yml trigger must not keep deleted legacy C-shim paths: ${JSON.stringify(paths)}`,
+    );
   }
   const crossRaw = rawWorkflows.get("cross-os-isa-syscalls.yml");
   assert.ok(!crossRaw.includes("sed -n"), "P8: cross-os-isa-syscalls.yml must not duplicate inline flake.nix sed parsing");
@@ -543,9 +552,9 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     const rMissing = await runCmd("bash", [buildScript, "sync-version", "--tag", "v0.9.1", "--version-file", badFile]);
     assert.notEqual(rMissing.status, 0, "R5: file missing ZED_TOOL_VERSION must fail closed");
 
-    // 5b. End-to-end sandboxed build-native test proving build-native injects
-    //     ZED_TOOL_VERSION BEFORE compiling boot_main.zed and restores the original
-    //     version_info.zed on BOTH success and failure!
+    // 5b. End-to-end sandboxed Zero-C-Shim build-native test proving build-native injects
+    //     ZED_TOOL_VERSION BEFORE compiling boot_main.zed and leaves tracked
+    //     version_info.zed untouched on BOTH success and failure!
     const fakeRepo = path.join(tmpDir, "fake_repo");
     await fsp.mkdir(path.join(fakeRepo, "scripts"), { recursive: true });
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc"), { recursive: true });
@@ -560,14 +569,45 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/cross_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedi_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedsh_main.zed"), "main() -> int = 0;\n");
+
+    const pureRtDir = path.join(tmpDir, "pure_rt_r5");
+    await fsp.mkdir(pureRtDir, { recursive: true });
     await fsp.writeFile(
-      path.join(fakeRepo, "zed/selfhost/stage1_driver/rt_shim.c"),
-      "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n",
+      path.join(pureRtDir, "zed_start.c"),
+      [
+        "#include <stdint.h>",
+        "extern int64_t zed_main(int64_t m);",
+        "void _start(void) {",
+        "  int64_t rc = zed_main(0);",
+        "  long code = (rc == 0) ? 0 : 1;",
+        '  __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");',
+        "  __builtin_unreachable();",
+        "}",
+        "",
+      ].join("\n"),
     );
     await fsp.writeFile(
-      path.join(fakeRepo, "zed/selfhost/zedc_full/mcp_tty_bridge.c"),
-      "int mcp_tty_stub(void) { return 0; }\n",
+      path.join(pureRtDir, "rt_stub.c"),
+      [
+        "long g_s1_live_objects = 0;",
+        "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }",
+        "long s1_verify_live_zero(void) { return 0; }",
+        "long s1_int_return_main(long v) { return v; }",
+        "",
+      ].join("\n"),
     );
+    const pureStartObj = path.join(pureRtDir, "zed_start.o");
+    const pureRtStubObj = path.join(pureRtDir, "rt_stub.o");
+    const pureRtArchive = path.join(pureRtDir, "libzed_rt_pure.a");
+    execFileSync("cc", [
+      "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-fno-asynchronous-unwind-tables",
+      "-c", path.join(pureRtDir, "zed_start.c"), "-o", pureStartObj,
+    ], { stdio: "pipe" });
+    execFileSync("cc", [
+      "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-fno-asynchronous-unwind-tables",
+      "-c", path.join(pureRtDir, "rt_stub.c"), "-o", pureRtStubObj,
+    ], { stdio: "pipe" });
+    execFileSync("ar", ["rcs", pureRtArchive, pureRtStubObj], { stdio: "pipe" });
 
     const observedFile = path.join(tmpDir, "observed_version_info.zed");
     const mockBoot = path.join(tmpDir, "mock_boot_zedc");
@@ -577,7 +617,7 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         'if [ "${1:-}" = "emit-obj" ]; then',
-        '  shift',
+        "  shift",
         '  if [ "${1:-}" = "--target" ]; then shift 2; fi',
         '  src="$1"; out="$2"',
         '  if [[ "$src" == *boot_main.zed ]]; then',
@@ -586,20 +626,13 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "  fi",
         '  c_tmp="$(mktemp --suffix=.c)"',
         '  printf "#include <stdint.h>\\nint64_t zed_main(int64_t m) { (void)m; return 0; }\\n" > "$c_tmp"',
-        '  cc -c "$c_tmp" -o "$out"',
+        '  cc -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$c_tmp" -o "$out"',
         '  rm -f "$c_tmp"',
         "  exit 0",
         "fi",
         'echo "mock-boot 0.9.0"',
         "",
       ].join("\n"),
-      { mode: 0o755 },
-    );
-
-    const fakeCc = path.join(tmpDir, "mock_cc");
-    await fsp.writeFile(
-      fakeCc,
-      '#!/usr/bin/env bash\nexec cc "$@"\n',
       { mode: 0o755 },
     );
 
@@ -611,7 +644,9 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       "--target", "x86_64-linux",
       "--tag", "v0.9.1",
       "--bootstrap-bin", mockBoot,
-      "--cc", fakeCc,
+      "--pure-rt-archive", pureRtArchive,
+      "--pure-start-obj", pureStartObj,
+      "--skip-plugins",
       "--out-dir", path.join(tmpDir, "out_ok"),
       "--stage-dir", path.join(tmpDir, "stage_ok"),
     ]);
@@ -623,15 +658,25 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     );
     const restoredAfterOk = await fsp.readFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), "utf8");
     assert.equal(restoredAfterOk, realVersionInfoBefore, "R5: version_info.zed must be restored after successful build-native");
+    assert.ok(
+      (await fsp.stat(path.join(tmpDir, "stage_ok/lib/zed/rt/libzed_rt_pure.a"))).size > 0,
+      "R5: Zero-C-Shim build-native must stage lib/zed/rt/libzed_rt_pure.a",
+    );
+    assert.ok(
+      (await fsp.stat(path.join(tmpDir, "stage_ok/lib/zed/rt/zed_start.o"))).size > 0,
+      "R5: Zero-C-Shim build-native must stage lib/zed/rt/zed_start.o",
+    );
 
-    // Failure case: if emit-obj fails mid-build, EXIT trap MUST STILL restore version_info.zed!
+    // Failure case: if emit-obj fails mid-build, EXIT trap MUST STILL preserve tracked version_info.zed!
     const rBuildFail = await runCmd("bash", [
       path.join(fakeRepo, "scripts/build_pure_zed_release.sh"),
       "build-native",
       "--target", "x86_64-linux",
       "--tag", "v0.9.99",
       "--bootstrap-bin", mockBoot,
-      "--cc", fakeCc,
+      "--pure-rt-archive", pureRtArchive,
+      "--pure-start-obj", pureStartObj,
+      "--skip-plugins",
       "--out-dir", path.join(tmpDir, "out_fail"),
       "--stage-dir", path.join(tmpDir, "stage_fail"),
     ], { env: { ...process.env, MOCK_BOOT_FAIL: "1" } });
@@ -728,14 +773,45 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/cross_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedi_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedsh_main.zed"), "main() -> int = 0;\n");
+
+    const pureRtDir = path.join(tmpDir, "pure_rt_p16");
+    await fsp.mkdir(pureRtDir, { recursive: true });
     await fsp.writeFile(
-      path.join(fakeRepo, "zed/selfhost/stage1_driver/rt_shim.c"),
-      "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n",
+      path.join(pureRtDir, "zed_start.c"),
+      [
+        "#include <stdint.h>",
+        "extern int64_t zed_main(int64_t m);",
+        "void _start(void) {",
+        "  int64_t rc = zed_main(0);",
+        "  long code = (rc == 0) ? 0 : 1;",
+        '  __asm__ volatile("syscall" :: "a"(231L), "D"(code) : "rcx", "r11", "memory");',
+        "  __builtin_unreachable();",
+        "}",
+        "",
+      ].join("\n"),
     );
     await fsp.writeFile(
-      path.join(fakeRepo, "zed/selfhost/zedc_full/mcp_tty_bridge.c"),
-      "int mcp_tty_stub(void) { return 0; }\n",
+      path.join(pureRtDir, "rt_stub.c"),
+      [
+        "long g_s1_live_objects = 0;",
+        "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }",
+        "long s1_verify_live_zero(void) { return 0; }",
+        "long s1_int_return_main(long v) { return v; }",
+        "",
+      ].join("\n"),
     );
+    const pureStartObj = path.join(pureRtDir, "zed_start.o");
+    const pureRtStubObj = path.join(pureRtDir, "rt_stub.o");
+    const pureRtArchive = path.join(pureRtDir, "libzed_rt_pure.a");
+    execFileSync("cc", [
+      "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-fno-asynchronous-unwind-tables",
+      "-c", path.join(pureRtDir, "zed_start.c"), "-o", pureStartObj,
+    ], { stdio: "pipe" });
+    execFileSync("cc", [
+      "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-fno-asynchronous-unwind-tables",
+      "-c", path.join(pureRtDir, "rt_stub.c"), "-o", pureRtStubObj,
+    ], { stdio: "pipe" });
+    execFileSync("ar", ["rcs", pureRtArchive, pureRtStubObj], { stdio: "pipe" });
 
     const trackedObserved = path.join(tmpDir, "tracked_during_emit.zed");
     const stagedObserved = path.join(tmpDir, "staged_during_emit.zed");
@@ -760,7 +836,7 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "  fi",
         '  c_tmp="$(mktemp --suffix=.c)"',
         '  printf "#include <stdint.h>\\nint64_t zed_main(int64_t m) { (void)m; return 0; }\\n" > "$c_tmp"',
-        '  cc -c "$c_tmp" -o "$out"',
+        '  cc -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "$c_tmp" -o "$out"',
         '  rm -f "$c_tmp"',
         "  exit 0",
         "fi",
@@ -770,9 +846,11 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       { mode: 0o755 },
     );
 
-    const mockCc = path.join(tmpDir, "mock_cc");
+    const mockLdDir = path.join(tmpDir, "mock_ld_bin");
+    await fsp.mkdir(mockLdDir, { recursive: true });
+    const mockLd = path.join(mockLdDir, "ld");
     await fsp.writeFile(
-      mockCc,
+      mockLd,
       [
         "#!/usr/bin/env bash",
         'for a in "$@"; do',
@@ -780,7 +858,8 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         `    touch "${stage3RanMarker}"`,
         "  fi",
         "done",
-        'exec cc "$@"',
+        'if command -v ld.lld >/dev/null 2>&1; then exec ld.lld "$@"; fi',
+        'exec /usr/bin/ld "$@"',
         "",
       ].join("\n"),
       { mode: 0o755 },
@@ -795,7 +874,10 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "--target", "x86_64-linux",
         "--tag", "v0.9.2",
         "--bootstrap-bin", mockBoot,
-        "--cc", mockCc,
+        "--pure-rt-archive", pureRtArchive,
+        "--pure-start-obj", pureStartObj,
+        "--ld", mockLd,
+        "--skip-plugins",
         "--out-dir", path.join(tmpDir, "out_term"),
         "--stage-dir", path.join(tmpDir, "stage_term"),
       ],

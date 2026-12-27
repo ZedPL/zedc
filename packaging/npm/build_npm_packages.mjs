@@ -6,20 +6,22 @@ import fs from "node:fs";
 import path from "node:path";
 
 const rawArgs = process.argv.slice(2);
-let requireRtShim = process.env.ZED_REQUIRE_RT_SHIM === "1";
+let requirePureRt = process.env.ZED_REQUIRE_PURE_RT === "1";
 let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
 let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
 const positional = [];
 for (const a of rawArgs) {
-  if (a === "--require-rt-shim") requireRtShim = true;
-  else if (a === "--require-cross") requireCross = true;
+  if (a === "--require-pure-rt") requirePureRt = true;
+  else if (a === "--require-rt-shim") {
+    // Deprecated compatibility flag accepted as no-op after Zero-C-Shim cutover.
+  } else if (a === "--require-cross") requireCross = true;
   else if (a === "--require-backends") requireBackends = true;
   else positional.push(a);
 }
 const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
   console.error(
-    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim] [--require-cross] [--require-backends]",
+    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-pure-rt] [--require-cross] [--require-backends]",
   );
   process.exit(2);
 }
@@ -78,29 +80,27 @@ for (const p of PLATFORMS) {
     process.exit(1);
   }
 
-  const rtObjSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt_shim.o");
-  const rtCSrc = path.join(binariesRoot, p.dir, "share", "zed", "rt_shim.c");
-  const hasRtObj = fs.existsSync(rtObjSrc) && fs.statSync(rtObjSrc).size > 0;
-  const hasRtC = fs.existsSync(rtCSrc) && fs.statSync(rtCSrc).size > 0;
-  if (requireRtShim || hasRtObj || hasRtC) {
-    if (!hasRtObj) {
-      console.error(`build_npm_packages: ERROR: missing lib/zed/rt_shim.o for ${p.pkg}: ${rtObjSrc}`);
+  const pureRtArchiveSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt", "libzed_rt_pure.a");
+  const pureStartObjSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt", "zed_start.o");
+  const hasPureRtArchive = fs.existsSync(pureRtArchiveSrc) && fs.statSync(pureRtArchiveSrc).size > 0;
+  const hasPureStartObj = fs.existsSync(pureStartObjSrc) && fs.statSync(pureStartObjSrc).size > 0;
+  if (requirePureRt || hasPureRtArchive || hasPureStartObj) {
+    if (!hasPureRtArchive) {
+      console.error(`build_npm_packages: ERROR: missing lib/zed/rt/libzed_rt_pure.a for ${p.pkg}: ${pureRtArchiveSrc}`);
       process.exit(1);
     }
-    if (!hasRtC) {
-      console.error(`build_npm_packages: ERROR: missing share/zed/rt_shim.c for ${p.pkg}: ${rtCSrc}`);
+    if (!hasPureStartObj) {
+      console.error(`build_npm_packages: ERROR: missing lib/zed/rt/zed_start.o for ${p.pkg}: ${pureStartObjSrc}`);
       process.exit(1);
     }
-    const libZedDir = path.join(pkgDir, "lib", "zed");
-    const shareZedDir = path.join(pkgDir, "share", "zed");
-    fs.mkdirSync(libZedDir, { recursive: true });
-    fs.mkdirSync(shareZedDir, { recursive: true });
-    const rtObjDst = path.join(libZedDir, "rt_shim.o");
-    const rtCDst = path.join(shareZedDir, "rt_shim.c");
-    fs.copyFileSync(rtObjSrc, rtObjDst);
-    fs.chmodSync(rtObjDst, 0o644);
-    fs.copyFileSync(rtCSrc, rtCDst);
-    fs.chmodSync(rtCDst, 0o644);
+    const libZedRtDir = path.join(pkgDir, "lib", "zed", "rt");
+    fs.mkdirSync(libZedRtDir, { recursive: true });
+    const pureRtArchiveDst = path.join(libZedRtDir, "libzed_rt_pure.a");
+    const pureStartObjDst = path.join(libZedRtDir, "zed_start.o");
+    fs.copyFileSync(pureRtArchiveSrc, pureRtArchiveDst);
+    fs.chmodSync(pureRtArchiveDst, 0o644);
+    fs.copyFileSync(pureStartObjSrc, pureStartObjDst);
+    fs.chmodSync(pureStartObjDst, 0o644);
   }
 
   const backendsSrcDir = path.join(binariesRoot, p.dir, "lib", "zed", "backends");
@@ -172,7 +172,7 @@ for (const p of PLATFORMS) {
     repository: { type: "git", url: "git+https://github.com/ZedPL/zedc.git" },
     os: [p.os],
     cpu: [p.cpu],
-    files: ["bin/", "lib/", "share/"],
+    files: ["bin/", "lib/"],
     publishConfig: { access: "public" },
   };
   fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");

@@ -4,7 +4,7 @@
 #
 # Usage:
 #   packaging/npm/pack_and_smoke_test_npm.sh <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> \
-#     [--require-rt-shim] [--require-cross] [--require-backends]
+#     [--require-pure-rt] [--require-cross] [--require-backends]
 set -euo pipefail
 
 die() {
@@ -12,20 +12,21 @@ die() {
   exit 1
 }
 
-REQUIRE_RT_SHIM="${ZED_REQUIRE_RT_SHIM:-0}"
+REQUIRE_PURE_RT="${ZED_REQUIRE_PURE_RT:-0}"
 REQUIRE_CROSS="${ZED_REQUIRE_CROSS:-0}"
 REQUIRE_BACKENDS="${ZED_REQUIRE_BACKENDS:-0}"
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --require-rt-shim) REQUIRE_RT_SHIM=1; shift ;;
+    --require-pure-rt) REQUIRE_PURE_RT=1; shift ;;
+    --require-rt-shim) shift ;; # deprecated compat flag (no-op after Zero-C-Shim cutover)
     --require-cross) REQUIRE_CROSS=1; shift ;;
     --require-backends) REQUIRE_BACKENDS=1; shift ;;
     *) POSITIONAL+=("$1"); shift ;;
   esac
 done
 
-[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-rt-shim] [--require-cross] [--require-backends]"
+[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-pure-rt] [--require-cross] [--require-backends]"
 
 TAG_NAME="${POSITIONAL[0]}"
 BINARIES_ROOT="${POSITIONAL[1]}"
@@ -35,8 +36,8 @@ OUT_TARBALLS_DIR="${POSITIONAL[3]}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 BUILD_ARGS=("$TAG_NAME" "$BINARIES_ROOT" "$OUT_NPM_DIR")
-if [ "$REQUIRE_RT_SHIM" = "1" ]; then
-  BUILD_ARGS+=(--require-rt-shim)
+if [ "$REQUIRE_PURE_RT" = "1" ]; then
+  BUILD_ARGS+=(--require-pure-rt)
 fi
 if [ "$REQUIRE_CROSS" = "1" ]; then
   BUILD_ARGS+=(--require-cross)
@@ -118,14 +119,14 @@ for bin in "${CHECK_BINS[@]}"; do
   fi
 done
 
-CHECK_RT_SHIM=0
-if [ "$REQUIRE_RT_SHIM" = "1" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt_shim.o" ] || [ -s "${HOST_BIN_DIR}/share/zed/rt_shim.c" ]; then
-  CHECK_RT_SHIM=1
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/rt_shim\.o$"; then
-    die "expected package/lib/zed/rt_shim.o in ${HOST_TGZ}"
+CHECK_PURE_RT=0
+if [ "$REQUIRE_PURE_RT" = "1" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt/libzed_rt_pure.a" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt/zed_start.o" ]; then
+  CHECK_PURE_RT=1
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/rt/libzed_rt_pure\.a$"; then
+    die "expected package/lib/zed/rt/libzed_rt_pure.a in ${HOST_TGZ}"
   fi
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/share/zed/rt_shim\.c$"; then
-    die "expected package/share/zed/rt_shim.c in ${HOST_TGZ}"
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/rt/zed_start\.o$"; then
+    die "expected package/lib/zed/rt/zed_start.o in ${HOST_TGZ}"
   fi
 fi
 
@@ -160,9 +161,9 @@ fi
 "$SMOKE_DIR/node_modules/.bin/zedsh" --version
 HOST_PKG_DIR="${SMOKE_DIR}/node_modules/@zedpl/cli-${NPM_OS}-${NPM_ARCH}"
 [ ! -e "${HOST_PKG_DIR}/bin/lib" ] || die "installed npm package contains forbidden bin/lib"
-if [ "$CHECK_RT_SHIM" -eq 1 ]; then
-  [ -s "${HOST_PKG_DIR}/lib/zed/rt_shim.o" ] || die "installed npm package missing lib/zed/rt_shim.o"
-  [ -s "${HOST_PKG_DIR}/share/zed/rt_shim.c" ] || die "installed npm package missing share/zed/rt_shim.c"
+if [ "$CHECK_PURE_RT" -eq 1 ]; then
+  [ -s "${HOST_PKG_DIR}/lib/zed/rt/libzed_rt_pure.a" ] || die "installed npm package missing lib/zed/rt/libzed_rt_pure.a"
+  [ -s "${HOST_PKG_DIR}/lib/zed/rt/zed_start.o" ] || die "installed npm package missing lib/zed/rt/zed_start.o"
   # If installed zedc is a real native binary (not a mock shell script), smoke-test native build.
   if [ "$(head -c 2 "${HOST_PKG_DIR}/bin/zedc" 2>/dev/null || true)" != "#!" ]; then
     WORK_DIR="${SMOKE_DIR}/work"

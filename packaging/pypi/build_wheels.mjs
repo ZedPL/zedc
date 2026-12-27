@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency PEP 427 native binary wheel builder for PyPI (`uv tool install zedpl` / `pipx install zedpl`).
 // Produces 6 platform wheels shipping zedc, zedc-cross, zedi, and zedsh native executables in
-// zedpl.data/scripts/ plus runtime shims in zedpl.data/data/{lib/zed/rt_shim.o,share/zed/rt_shim.c}
+// zedpl.data/scripts/ plus the pure-Zed runtime in zedpl.data/data/lib/zed/rt/{libzed_rt_pure.a,zed_start.o}
 // and orthogonal backend dynlibs in zedpl.data/data/lib/zed/backends/libzed_*.
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -9,20 +9,22 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 const rawArgs = process.argv.slice(2);
-let requireRtShim = process.env.ZED_REQUIRE_RT_SHIM === "1";
+let requirePureRt = process.env.ZED_REQUIRE_PURE_RT === "1";
 let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
 let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
 const positional = [];
 for (const a of rawArgs) {
-  if (a === "--require-rt-shim") requireRtShim = true;
-  else if (a === "--require-cross") requireCross = true;
+  if (a === "--require-pure-rt") requirePureRt = true;
+  else if (a === "--require-rt-shim") {
+    // Deprecated compatibility flag accepted as no-op after Zero-C-Shim cutover.
+  } else if (a === "--require-cross") requireCross = true;
   else if (a === "--require-backends") requireBackends = true;
   else positional.push(a);
 }
 const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
   console.error(
-    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim] [--require-cross] [--require-backends]",
+    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-pure-rt] [--require-cross] [--require-backends]",
   );
   process.exit(2);
 }
@@ -201,27 +203,27 @@ for (const w of WHEELS) {
     process.exit(1);
   }
 
-  const rtObjSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt_shim.o");
-  const rtCSrc = path.join(binariesRoot, w.dir, "share", "zed", "rt_shim.c");
-  const hasRtObj = fs.existsSync(rtObjSrc) && fs.statSync(rtObjSrc).size > 0;
-  const hasRtC = fs.existsSync(rtCSrc) && fs.statSync(rtCSrc).size > 0;
-  if (requireRtShim || hasRtObj || hasRtC) {
-    if (!hasRtObj) {
-      console.error(`build_wheels: ERROR: missing lib/zed/rt_shim.o for ${w.dir}: ${rtObjSrc}`);
+  const pureRtArchiveSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt", "libzed_rt_pure.a");
+  const pureStartObjSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt", "zed_start.o");
+  const hasPureRtArchive = fs.existsSync(pureRtArchiveSrc) && fs.statSync(pureRtArchiveSrc).size > 0;
+  const hasPureStartObj = fs.existsSync(pureStartObjSrc) && fs.statSync(pureStartObjSrc).size > 0;
+  if (requirePureRt || hasPureRtArchive || hasPureStartObj) {
+    if (!hasPureRtArchive) {
+      console.error(`build_wheels: ERROR: missing lib/zed/rt/libzed_rt_pure.a for ${w.dir}: ${pureRtArchiveSrc}`);
       process.exit(1);
     }
-    if (!hasRtC) {
-      console.error(`build_wheels: ERROR: missing share/zed/rt_shim.c for ${w.dir}: ${rtCSrc}`);
+    if (!hasPureStartObj) {
+      console.error(`build_wheels: ERROR: missing lib/zed/rt/zed_start.o for ${w.dir}: ${pureStartObjSrc}`);
       process.exit(1);
     }
     entries.push({
-      name: `${dataRoot}/lib/zed/rt_shim.o`,
-      data: fs.readFileSync(rtObjSrc),
+      name: `${dataRoot}/lib/zed/rt/libzed_rt_pure.a`,
+      data: fs.readFileSync(pureRtArchiveSrc),
       mode: 0o100644,
     });
     entries.push({
-      name: `${dataRoot}/share/zed/rt_shim.c`,
-      data: fs.readFileSync(rtCSrc),
+      name: `${dataRoot}/lib/zed/rt/zed_start.o`,
+      data: fs.readFileSync(pureStartObjSrc),
       mode: 0o100644,
     });
   }

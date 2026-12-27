@@ -4,13 +4,13 @@
 #
 # Installs all four genuinely separate standalone binaries (`zedc` host-only
 # static compiler, `zedc-cross` cross-target compiler, `zedi` interpreter/JIT/REPL,
-# and `zedsh` shell) plus runtime shims (`usr/lib/zed/rt_shim.o`,
-# `usr/share/zed/rt_shim.c`) and orthogonal backend dynlibs (`usr/lib/zed/backends/libzed_*`).
+# and `zedsh` shell) plus the pure-Zed runtime (`usr/lib/zed/rt/libzed_rt_pure.a`,
+# `usr/lib/zed/rt/zed_start.o`) and orthogonal backend dynlibs (`usr/lib/zed/backends/libzed_*`).
 #
 # Usage:
 #   packaging/omarchy/build_arch_packages.sh --tag <tag> --bundle-dir <dir> --out-dir <dir> \
 #     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] \
-#     [--require-repo-add] [--require-rt-shim] [--require-cross] [--require-backends]
+#     [--require-repo-add] [--require-pure-rt] [--require-cross] [--require-backends]
 #
 # Environment:
 #   ARCH_IMAGE_REF     Pinned Arch Linux container image reference with a full @sha256:<64-hex>
@@ -30,7 +30,7 @@ OUT_DIR=""
 LICENSE_PATH=""
 MODE="docker"
 REQUIRE_REPO_ADD=0
-REQUIRE_RT_SHIM="${ZED_REQUIRE_RT_SHIM:-0}"
+REQUIRE_PURE_RT="${ZED_REQUIRE_PURE_RT:-0}"
 REQUIRE_CROSS="${ZED_REQUIRE_CROSS:-0}"
 REQUIRE_BACKENDS="${ZED_REQUIRE_BACKENDS:-0}"
 # P7: Pinned official library/archlinux base image (2026-12-20 OCI index digest)
@@ -48,7 +48,8 @@ while [ $# -gt 0 ]; do
     --arch-image) ARCH_IMAGE_REF="$2"; shift 2 ;;
     --arch-archive-date) ARCH_ARCHIVE_DATE="$2"; shift 2 ;;
     --require-repo-add) REQUIRE_REPO_ADD=1; shift 1 ;;
-    --require-rt-shim) REQUIRE_RT_SHIM=1; shift 1 ;;
+    --require-pure-rt) REQUIRE_PURE_RT=1; shift 1 ;;
+    --require-rt-shim) shift 1 ;; # deprecated compat flag (no-op after Zero-C-Shim cutover)
     --require-cross) REQUIRE_CROSS=1; shift 1 ;;
     --require-backends) REQUIRE_BACKENDS=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
@@ -95,6 +96,7 @@ if [ "$MODE" = "docker" ]; then
   LICENSE_ABS="$(cd "$(dirname "$LICENSE_PATH")" && pwd)/$(basename "$LICENSE_PATH")"
 
   docker run --rm \
+    -e "ZED_REQUIRE_PURE_RT=${REQUIRE_PURE_RT}" \
     -e "ZED_REQUIRE_CROSS=${REQUIRE_CROSS}" \
     -e "ZED_REQUIRE_BACKENDS=${REQUIRE_BACKENDS}" \
     -v "${BUNDLE_ABS}:/work/bundle:ro" \
@@ -107,7 +109,7 @@ if [ "$MODE" = "docker" ]; then
       exec bash /work/build_arch_packages.sh \
         --mode local \
         --require-repo-add \
-        --require-rt-shim \
+        --require-pure-rt \
         --tag "$1" \
         --bundle-dir /work/bundle \
         --license /work/LICENSE \
@@ -169,11 +171,11 @@ build_pkg() {
   fi
   install -m755 "${src}/bin/zedi" "${pkgroot}/usr/bin/zedi"
   install -m755 "${src}/bin/zedsh" "${pkgroot}/usr/bin/zedsh"
-  if [ -s "${src}/lib/zed/rt_shim.o" ] || [ -s "${src}/share/zed/rt_shim.c" ] || [ "$REQUIRE_RT_SHIM" = "1" ]; then
-    [ -s "${src}/lib/zed/rt_shim.o" ] || die "missing rt_shim.o for ${arch}: ${src}/lib/zed/rt_shim.o"
-    [ -s "${src}/share/zed/rt_shim.c" ] || die "missing rt_shim.c for ${arch}: ${src}/share/zed/rt_shim.c"
-    install -Dm644 "${src}/lib/zed/rt_shim.o" "${pkgroot}/usr/lib/zed/rt_shim.o"
-    install -Dm644 "${src}/share/zed/rt_shim.c" "${pkgroot}/usr/share/zed/rt_shim.c"
+  if [ -s "${src}/lib/zed/rt/libzed_rt_pure.a" ] || [ -s "${src}/lib/zed/rt/zed_start.o" ] || [ "$REQUIRE_PURE_RT" = "1" ]; then
+    [ -s "${src}/lib/zed/rt/libzed_rt_pure.a" ] || die "missing libzed_rt_pure.a for ${arch}: ${src}/lib/zed/rt/libzed_rt_pure.a"
+    [ -s "${src}/lib/zed/rt/zed_start.o" ] || die "missing zed_start.o for ${arch}: ${src}/lib/zed/rt/zed_start.o"
+    install -Dm644 "${src}/lib/zed/rt/libzed_rt_pure.a" "${pkgroot}/usr/lib/zed/rt/libzed_rt_pure.a"
+    install -Dm644 "${src}/lib/zed/rt/zed_start.o" "${pkgroot}/usr/lib/zed/rt/zed_start.o"
   fi
   local has_backends=0
   if [ -d "${src}/lib/zed/backends" ]; then

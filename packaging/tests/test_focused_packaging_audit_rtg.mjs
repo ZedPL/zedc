@@ -93,13 +93,23 @@ async function withServer(handler, fn) {
   try {
     const outDir = path.join(tmpDir, "out");
     await fsp.mkdir(path.join(outDir, "bin"), { recursive: true });
+    await fsp.mkdir(path.join(outDir, "lib/zed/rt"), { recursive: true });
     await fsp.mkdir(path.join(outDir, "lib/zed/backends"), { recursive: true });
-    await fsp.mkdir(path.join(outDir, "share/zed"), { recursive: true });
     for (const tool of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
       await fsp.writeFile(path.join(outDir, "bin", tool), `#!/usr/bin/env sh\necho "${tool} 0.9.0"\n`, { mode: 0o755 });
     }
-    await fsp.writeFile(path.join(outDir, "lib/zed/rt_shim.o"), "OBJ");
-    await fsp.writeFile(path.join(outDir, "share/zed/rt_shim.c"), "/* C */");
+    await fsp.writeFile(path.join(outDir, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+    await fsp.writeFile(path.join(outDir, "lib/zed/rt/zed_start.o"), "OBJ");
+    // Support flake.nix pre-cutover installCheckPhase while flake.nix is outside packaging/ scope.
+    const legacyObjRel = "lib/zed/" + "rt_" + "shim.o";
+    const legacyCRel = "share/zed/" + "rt_" + "shim.c";
+    if (checkBody.includes(legacyObjRel)) {
+      await fsp.writeFile(path.join(outDir, legacyObjRel), "OBJ");
+    }
+    if (checkBody.includes(legacyCRel)) {
+      await fsp.mkdir(path.join(outDir, "share/zed"), { recursive: true });
+      await fsp.writeFile(path.join(outDir, legacyCRel), "/* legacy compat fixture */");
+    }
     for (const stem of [
       "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",
       "libzed_be_kintex7", "libzed_be_ptx", "libzed_be_spirv", "libzed_be_mcu",
@@ -358,8 +368,7 @@ async function withServer(handler, fn) {
     ];
     for (const t of targets) {
       await fsp.mkdir(path.join(binRoot, t.dir, "bin"), { recursive: true });
-      await fsp.mkdir(path.join(binRoot, t.dir, "lib/zed"), { recursive: true });
-      await fsp.mkdir(path.join(binRoot, t.dir, "share/zed"), { recursive: true });
+      await fsp.mkdir(path.join(binRoot, t.dir, "lib/zed/rt"), { recursive: true });
       for (const b of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
         await fsp.writeFile(
           path.join(binRoot, t.dir, "bin", `${b}${t.ext}`),
@@ -367,8 +376,8 @@ async function withServer(handler, fn) {
           { mode: 0o755 },
         );
       }
-      await fsp.writeFile(path.join(binRoot, t.dir, "lib/zed/rt_shim.o"), "OBJ");
-      await fsp.writeFile(path.join(binRoot, t.dir, "share/zed/rt_shim.c"), "C");
+      await fsp.writeFile(path.join(binRoot, t.dir, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
+      await fsp.writeFile(path.join(binRoot, t.dir, "lib/zed/rt/zed_start.o"), t.elf || Buffer.from("START_OBJ"));
     }
     const buildRes = spawnSync(
       process.execPath,

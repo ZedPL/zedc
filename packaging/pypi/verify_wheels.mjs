@@ -5,7 +5,7 @@
 // and that no required non-weak GLIBC_X.Y symbol version exceeds the declared manylinux_<major>_<minor> wheel tag.
 //
 // Usage:
-//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim] [--require-cross] [--require-backends]
+//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends]
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,23 +15,24 @@ import { execFileSync } from "node:child_process";
 
 const args = process.argv.slice(2);
 let requireElf = false;
-let requireRtShimFlag = process.env.ZED_REQUIRE_RT_SHIM === "1";
+let requirePureRt = process.env.ZED_REQUIRE_PURE_RT === "1";
 let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
 let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
 const positional = [];
 for (const a of args) {
   if (a === "--require-elf") requireElf = true;
-  else if (a === "--require-rt-shim") requireRtShimFlag = true;
-  else if (a === "--require-cross") requireCross = true;
+  else if (a === "--require-pure-rt") requirePureRt = true;
+  else if (a === "--require-rt-shim") {
+    // Deprecated compatibility flag accepted as no-op after Zero-C-Shim cutover.
+  } else if (a === "--require-cross") requireCross = true;
   else if (a === "--require-backends") requireBackends = true;
   else positional.push(a);
 }
-const requireRtShim = requireRtShimFlag || requireElf;
 
 const [versionArg, wheelsDir] = positional;
 if (!versionArg || !wheelsDir) {
   console.error(
-    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim] [--require-cross] [--require-backends]",
+    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends]",
   );
   process.exit(2);
 }
@@ -302,16 +303,23 @@ try {
         if (ver && (!maxGlibc || cmpVer(ver, maxGlibc) > 0)) maxGlibc = ver;
       }
     }
-    const rtObjName = `${dataRoot}/lib/zed/rt_shim.o`;
-    const rtCName = `${dataRoot}/share/zed/rt_shim.c`;
-    const rtObjEnt = entries.get(rtObjName);
-    const rtCEnt = entries.get(rtCName);
-    if (requireRtShim || rtObjEnt || rtCEnt) {
-      if (!rtObjEnt || rtObjEnt.data.length === 0) {
-        fail(`${whlName}: missing or empty packaged runtime shim ${rtObjName}`);
+    const pureRtArchiveName = `${dataRoot}/lib/zed/rt/libzed_rt_pure.a`;
+    const pureStartObjName = `${dataRoot}/lib/zed/rt/zed_start.o`;
+    const pureRtArchiveEnt = entries.get(pureRtArchiveName);
+    const pureStartObjEnt = entries.get(pureStartObjName);
+    if (requirePureRt || pureRtArchiveEnt || pureStartObjEnt) {
+      if (!pureRtArchiveEnt || pureRtArchiveEnt.data.length === 0) {
+        fail(`${whlName}: missing or empty packaged pure-Zed runtime archive ${pureRtArchiveName}`);
       }
-      if (!rtCEnt || rtCEnt.data.length === 0) {
-        fail(`${whlName}: missing or empty packaged runtime shim ${rtCName}`);
+      if (!pureStartObjEnt || pureStartObjEnt.data.length === 0) {
+        fail(`${whlName}: missing or empty packaged pure-Zed startup object ${pureStartObjName}`);
+      }
+    }
+    if (requirePureRt) {
+      for (const entName of entries.keys()) {
+        if (/(?:^|\/)share\/zed\/[^/]+\.c$/i.test(entName)) {
+          fail(`${whlName}: legacy C runtime source forbidden under --require-pure-rt: ${entName}`);
+        }
       }
     }
 
