@@ -3973,6 +3973,8 @@ int64_t s1_bytes_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
         ? (const S1Str *)(uintptr_t)s_ptr
         : s1_as_str(s_ptr);
     if (s->len <= 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    lo = s1_idx_clamp_i64(lo);
+    hi = s1_idx_clamp_i64(hi);
     if (lo < 0) lo = 0;
     if (hi > s->len) hi = s->len;
     if (lo >= hi) return (int64_t)(uintptr_t)g_empty_str_ptr;
@@ -9537,6 +9539,8 @@ static void s1_h120_mix_obj_range(
     int64_t end
 ) {
     if (obj_ptr == 0) return;
+    start = s1_idx_clamp_i64(start);
+    end = s1_idx_clamp_i64(end);
     const S1RcHdr *bh = s1_chdr((const void *)(uintptr_t)obj_ptr);
     uint32_t kind = s1_hdr_kind(bh);
     uint64_t h0 = *h0p;
@@ -18805,6 +18809,16 @@ int64_t s1_zset_count(int64_t z_ptr) {
     return s1_zset_sum_rec((const S1MapNode *)(uintptr_t)z_ptr, 0);
 }
 
+static int64_t s1_int_emod_pos(int64_t a, int64_t m) {
+    int64_t r = s1_int_mod_slow(a, m);
+    if (s1_scalar_cmp(r, 0) < 0) {
+        int64_t r2 = s1_int_add_slow(r, m);
+        s1_int_drop(r);
+        r = r2;
+    }
+    return r;
+}
+
 static int64_t s1_zset_filter_rec(
     const S1MapNode *n,
     int64_t acc,
@@ -18822,11 +18836,17 @@ static int64_t s1_zset_filter_rec(
     int keep = 0;
     switch (pred_tag) {
         case 0: keep = 1; break;
-        case 1: keep = (!kv_vrc && v > param); break;
-        case 2: keep = (!kv_vrc && v < param); break;
-        case 3: keep = (!kv_krc && k >= param); break;
-        case 4: keep = (!kv_krc && k < param); break;
-        case 5: keep = (!kv_vrc && param > 0 && (((v % param) + param) % param) == 0); break;
+        case 1: keep = (!kv_vrc && s1_scalar_cmp(v, param) > 0); break;
+        case 2: keep = (!kv_vrc && s1_scalar_cmp(v, param) < 0); break;
+        case 3: keep = (!kv_krc && s1_scalar_cmp(k, param) >= 0); break;
+        case 4: keep = (!kv_krc && s1_scalar_cmp(k, param) < 0); break;
+        case 5:
+            if (!kv_vrc && s1_scalar_cmp(param, 0) > 0) {
+                int64_t rem = s1_int_mod_slow(v, param);
+                keep = (s1_scalar_cmp(rem, 0) == 0);
+                s1_int_drop(rem);
+            }
+            break;
         case 6: keep = s1_zset_weight_is_pos(n->val); break;
         default: keep = 0; break;
     }
@@ -18861,18 +18881,21 @@ static int64_t s1_zset_map_rec(
     acc = s1_zset_map_rec(n->left, acc, kkind, kv_krc, kv_vrc, map_tag, param);
     int64_t k = 0, v = 0;
     s1_zset_unpack_kv(n->key, kkind, &k, &v);
+    int k_owned = 0, v_owned = 0;
     switch (map_tag) {
         case 0: break;
-        case 1: if (!kv_vrc) v = v + param; break;
-        case 2: if (!kv_vrc) v = v * param; break;
-        case 3: if (!kv_krc) k = k + param; break;
-        case 4: if (!kv_krc) k = k * param; break;
-        case 5: if (!kv_krc && param > 0) k = ((k % param) + param) % param; break;
+        case 1: if (!kv_vrc) { v = s1_int_add_slow(v, param); v_owned = 1; } break;
+        case 2: if (!kv_vrc) { v = s1_int_mul_slow(v, param); v_owned = 1; } break;
+        case 3: if (!kv_krc) { k = s1_int_add_slow(k, param); k_owned = 1; } break;
+        case 4: if (!kv_krc) { k = s1_int_mul_slow(k, param); k_owned = 1; } break;
+        case 5: if (!kv_krc && s1_scalar_cmp(param, 0) > 0) { k = s1_int_emod_pos(k, param); k_owned = 1; } break;
         default: break;
     }
     int64_t next = (kkind == 2)
         ? s1_zset_insert_kv_pair_rc(acc, k, v, n->val, kv_krc, kv_vrc)
         : s1_zset_insert(acc, k, n->val);
+    if (k_owned) s1_int_drop(k);
+    if (v_owned) s1_int_drop(v);
     s1_rc_drop(acc);
     return s1_zset_map_rec(n->right, next, kkind, kv_krc, kv_vrc, map_tag, param);
 }
@@ -19744,10 +19767,12 @@ int64_t s1_bin_uleb128_size(int64_t x) {
     if (s1_is_bi(x)) {
         S1BiView v;
         s1_bi_view(x, &v);
-        if (v.sign <= 0 || v.len == 0u) return 1;
+        if (v.sign < 0) return -1;
+        if (v.sign == 0 || v.len == 0u) return 1;
         int64_t bits = (int64_t)(v.len - 1u) * 32 + (32 - __builtin_clz(v.limbs[v.len - 1u]));
         return (bits + 6) / 7;
     }
+    if (x < 0) return -1;
     uint64_t u = (uint64_t)x;
     int64_t n = 1;
     while (u >= 0x80u) { u >>= 7; n += 1; }
@@ -19790,9 +19815,20 @@ int64_t s1_text_tsv_needs_escape(int64_t s_ptr) {
     return 0;
 }
 
+static inline uint8_t s1_int_low_u8(int64_t x) {
+    if (s1_is_bi(x)) {
+        S1BiView v;
+        s1_bi_view(x, &v);
+        if (v.len == 0u || v.sign == 0) return 0u;
+        uint32_t lo = v.limbs[0];
+        return (uint8_t)((v.sign < 0 ? (0u - lo) : lo) & 0xFFu);
+    }
+    return (uint8_t)((uint64_t)x & 0xFFu);
+}
+
 int64_t s1_byte_to_hex(int64_t b) {
     static const char HEX[] = "0123456789abcdef";
-    uint8_t u = (uint8_t)(b & 0xFF);
+    uint8_t u = s1_int_low_u8(b);
     S1Str *s = s1_str_alloc_ascii(2);
     s->bytes[0] = (uint8_t)HEX[u >> 4];
     s->bytes[1] = (uint8_t)HEX[u & 0x0Fu];
@@ -19802,14 +19838,14 @@ int64_t s1_byte_to_hex(int64_t b) {
 int64_t s1_hex_nibble(int64_t n) {
     static const char HEX[] = "0123456789abcdef";
     S1Str *s = s1_str_alloc_ascii(1);
-    s->bytes[0] = (uint8_t)HEX[(uint64_t)n & 0x0Fu];
+    s->bytes[0] = (uint8_t)HEX[s1_int_low_u8(n) & 0x0Fu];
     return (int64_t)(uintptr_t)s;
 }
 
 int64_t s1_hex_nibble_upper(int64_t n) {
     static const char HEX[] = "0123456789ABCDEF";
     S1Str *s = s1_str_alloc_ascii(1);
-    s->bytes[0] = (uint8_t)HEX[(uint64_t)n & 0x0Fu];
+    s->bytes[0] = (uint8_t)HEX[s1_int_low_u8(n) & 0x0Fu];
     return (int64_t)(uintptr_t)s;
 }
 
