@@ -1367,7 +1367,15 @@ local has_sub(hay: Str, needle: Str) -> bool {
     }
 }
 
-local emit_entry(seed_k: int, gen_name: Str, mode: Str, exp_exit: int, src: Str) -> Str =
+local emit_entry_full(
+    seed_k: int,
+    gen_name: Str,
+    mode: Str,
+    exp_exit: int,
+    exp_out: Str,
+    diag_code: Str,
+    src: Str,
+) -> Str =
     "===SF_CASE seed="
         ++ g_rc.perceus_int_to_str(seed_k)
         ++ " gen="
@@ -1376,9 +1384,14 @@ local emit_entry(seed_k: int, gen_name: Str, mode: Str, exp_exit: int, src: Str)
         ++ mode
         ++ " exp="
         ++ g_rc.perceus_int_to_str(exp_exit)
+        ++ (if exp_out.byte_len > 0 { " exp_out=" ++ exp_out } else { "" })
+        ++ (if diag_code.byte_len > 0 { " diag=" ++ diag_code } else { "" })
         ++ "===\n"
         ++ src
         ++ "\n===SF_END===\n";
+
+local emit_entry(seed_k: int, gen_name: Str, mode: Str, exp_exit: int, src: Str) -> Str =
+    emit_entry_full(seed_k, gen_name, mode, exp_exit, "", "", src);
 
 local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej_mask: int) -> Str {
     slot = seed_k mod 16;
@@ -1396,11 +1409,12 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej
         cfg = g_wasm.WasmGenConfig(
             seed: seed_k,
             max_depth: 3,
-            include_trap_cases: false,
+            include_trap_cases: true,
             category_hint: (seed_k div 16) mod 6,
         );
         match g_wasm.generate_wasm_c61_case(cfg) {
-            (gc is g_wasm.GeneratedWasmCase) -> emit_entry(seed_k, "wasm_c61", "valid", 0, gc.source),
+            (gc is g_wasm.GeneratedWasmCase) ->
+                emit_entry_full(seed_k, "wasm_c61", "valid", 0, gc.expected_output, "", gc.source),
             _ -> "",
         }
     } else if slot == 3 {
@@ -1481,7 +1495,8 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej
         c = g_gram.gen_case(g_gram.edge_config_default(seed_k));
         uses_dot = has_sub(c.source, ".acc'") || has_sub(c.source, ".s'") || has_sub(c.source, ".d'");
         md = if !dot_acc && uses_dot { "stress" } else if c.expected == #valid { "valid" } else { "reject" };
-        emit_entry(seed_k, "v091_grammar", md, 0, c.source)
+        dc = if md == "reject" { c.diag_code } else { "" };
+        emit_entry_full(seed_k, "v091_grammar", md, 0, "", dc, c.source)
     } else if slot == 14 {
         c = g_dl.gen_dot_loop_case(g_dl.config_default(seed_k));
         md = if !dot_acc { "stress" } else if c.verdict == #valid { "valid" } else { "reject" };
@@ -1619,6 +1634,7 @@ verify_valid_program() {
   local scratch="$5"
   local exp_exit="${6:-0}"
   local bucket_key="${7:-$tag}"
+  local exp_out="${8:-}"
 
   local out_log="$scratch/${tag}.out"
   local err_log="$scratch/${tag}.err"
@@ -1745,6 +1761,19 @@ verify_valid_program() {
       "ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 $bin1 (exp=$exp_exit)" "$run1_out" "$err_log" \
       "$scratch" "$exp_exit" "$should_ddmin"
     return 1
+  fi
+  if [ -n "$exp_out" ]; then
+    local got_out
+    got_out=$(tr -d '\r\n' <"$run1_out")
+    if [ "$got_out" != "$exp_out" ]; then
+      SH_FAILURES=$((SH_FAILURES + 1))
+      SH_REPROS=$((SH_REPROS + 1))
+      mark_ddmin_bucket "stdout_mismatch"
+      minimize_and_save_repro "$shard" "$seed_k" "$tag" "stdout_mismatch" "$src" 1 \
+        "stdout mismatch (exp=$exp_out got=$got_out)" "$run1_out" "$err_log" \
+        "$scratch" "$exp_exit" "$should_ddmin"
+      return 1
+    fi
   fi
   SH_NATIVE_EXEC_OK=$((SH_NATIVE_EXEC_OK + 1))
 
@@ -1884,7 +1913,7 @@ run_shard() {
       awk -v outdir="$sdir/sf_progs" '
         /^===SF_CASE / {
           if (out != "") close(out);
-          s=""; g=""; m=""; e="0";
+          s=""; g=""; m=""; e="0"; eo=""; dg="";
           for (i = 2; i <= NF; i++) {
             tok = $i;
             sub(/===$/, "", tok);
@@ -1892,11 +1921,13 @@ run_shard() {
             else if (tok ~ /^gen=/) g = substr(tok, 5);
             else if (tok ~ /^mode=/) m = substr(tok, 6);
             else if (tok ~ /^exp=/) e = substr(tok, 5);
+            else if (tok ~ /^exp_out=/) eo = substr(tok, 9);
+            else if (tok ~ /^diag=/) dg = substr(tok, 6);
           }
           if (s != "") {
             out = outdir "/sf_" s ".zed";
             meta = outdir "/sf_" s ".meta";
-            printf "SF_GEN=%s\nSF_MODE=%s\nSF_EXP=%s\n", g, m, e > meta;
+            printf "SF_GEN=%s\nSF_MODE=%s\nSF_EXP=%s\nSF_EXP_OUT=%s\nSF_DIAG=%s\n", g, m, e, eo, dg > meta;
             close(meta);
           }
           next;
@@ -1934,14 +1965,14 @@ run_shard() {
     local sf_zed="$sdir/sf_progs/sf_${seed_k}.zed"
     local sf_meta="$sdir/sf_progs/sf_${seed_k}.meta"
     if [ -s "$sf_zed" ] && [ -f "$sf_meta" ]; then
-      local SF_GEN="" SF_MODE="" SF_EXP="0"
+      local SF_GEN="" SF_MODE="" SF_EXP="0" SF_EXP_OUT="" SF_DIAG=""
       # shellcheck disable=SC1090
       source "$sf_meta"
       SH_GENERATED=$((SH_GENERATED + 1))
       SH_SF_GENERATED=$((SH_SF_GENERATED + 1))
       if [ "$SF_MODE" = "valid" ]; then
         if verify_valid_program "$shard" "$seed_k" "sf_${SF_GEN}" "$sf_zed" "$scratch" \
-          "$SF_EXP" "sf_${SF_GEN}"; then
+          "$SF_EXP" "sf_${SF_GEN}" "$SF_EXP_OUT"; then
           SH_SF_PASSED=$((SH_SF_PASSED + 1))
         else
           SH_SF_BUGS=$((SH_SF_BUGS + 1))
@@ -1966,6 +1997,12 @@ run_shard() {
           SH_SF_BUGS=$((SH_SF_BUGS + 1))
           minimize_and_save_repro "$shard" "$seed_k" "sf_${SF_GEN}" "reject_accepted" "$sf_zed" \
             "$rc_r" "expected static reject on sf_${SF_GEN}" "$sf_out_l" "$sf_err_l" "$scratch" 1 0
+        elif [ -n "$SF_DIAG" ] && ! grep -Fq "$SF_DIAG" "$sf_both"; then
+          SH_FAILURES=$((SH_FAILURES + 1))
+          SH_REPROS=$((SH_REPROS + 1))
+          SH_SF_BUGS=$((SH_SF_BUGS + 1))
+          minimize_and_save_repro "$shard" "$seed_k" "sf_${SF_GEN}" "reject_wrong_diag" "$sf_zed" \
+            "$rc_r" "expected diagnostic $SF_DIAG on sf_${SF_GEN}" "$sf_out_l" "$sf_err_l" "$scratch" 1 0
         else
           # Also check `fmt` does not crash or leak on rejected case.
           rc_r=0
@@ -2425,6 +2462,10 @@ fi
 # ==============================================================================
 # Stage 3: Summary & Deduplicated Crash Triage Report
 # ==============================================================================
+TOTAL_DISTINCT_PROGRAMS=0
+if [ -d "$WORK_DIR" ]; then
+  TOTAL_DISTINCT_PROGRAMS=$(find "$WORK_DIR" -path '*/sf_progs/sf_*.zed' -type f -print0 2>/dev/null     | xargs -0 -r sha256sum 2>/dev/null | awk '{print $1}' | sort -u | wc -l | tr -d ' ')
+fi
 cat >"$OUT_DIR/summary.txt" <<EOF
 zedc=$ZEDC
 libzed_dir=$LIBZED_DIR
@@ -2447,6 +2488,7 @@ harnesses_failed=$HARNESSES_FAILED
 self_fuzz_v2_discovered=$SELF_FUZZ_V2_COUNT
 cli_oracle_ok=$TOTAL_CLI_ORACLE_OK
 sf_live_generated=$TOTAL_SF_GENERATED
+distinct_programs=$TOTAL_DISTINCT_PROGRAMS
 sf_live_passed=$TOTAL_SF_PASSED
 sf_live_bugs=$TOTAL_SF_BUGS
 generated=$TOTAL_GENERATED
