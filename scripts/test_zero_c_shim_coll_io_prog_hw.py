@@ -34,6 +34,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 EXPECTED_BANNER = (
@@ -609,13 +610,14 @@ class X64Builder:
         return bytes(buf)
 
 
-def emit_rt0_slab_and_os_obj(out_path: Path) -> bytes:
-    """Emits `/tmp/z14_rt0_slab.o` (SYS_mmap slab/box/arr/RC + live kernel OS proof, ZERO cc/as)."""
+def emit_rt0_slab_and_os_obj(out_path: Path, io_test_path: Path | None = None) -> bytes:
+    """Emits `z14_rt0_slab.o` (SYS_mmap slab/box/arr/RC + live kernel OS proof, ZERO cc/as)."""
     b = X64Builder()
     b.add_data_qword("z14_arena_cur", 0)
     b.add_data_qword("z14_arena_end", 0)
     banner_bs = EXPECTED_BANNER.encode("ascii")
-    path_bs = LIVE_IO_TEST_PATH.encode("ascii") + b"\x00"
+    io_path_str = str(io_test_path) if io_test_path is not None else LIVE_IO_TEST_PATH
+    path_bs = io_path_str.encode("ascii") + b"\x00"
     b.add_rodata("z14_hw_banner", banner_bs)
     b.add_rodata("z14_hw_io_path", path_bs)
     b.add_rodata("z14_hw_io_pay", LIVE_IO_PAYLOAD)
@@ -979,7 +981,7 @@ def check_prerequisites(compiler: Path, cc_bin: str) -> None:
         raise RuntimeError(f"Linux x86_64 host required, got {platform.system()} {platform.machine()}")
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in ("ar", "ld", "readelf", "nm", "ldd", "objdump", cc_bin):
+    for tool in ("ar", "ld", "objcopy", "readelf", "nm", "ldd", "objdump", cc_bin):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -1036,6 +1038,11 @@ def strip_zed_comments_and_strings(src: str) -> str:
 def gate_style_non_circular_and_dual_checks(
     repo_root: Path, compiler: Path, v21_compiler: Path | None
 ) -> None:
+    v21_available = (
+        v21_compiler is not None
+        and v21_compiler.is_file()
+        and os.access(v21_compiler, os.X_OK)
+    )
     pkg_dir = repo_root / "zed/prelude/rt_exports_s1_coll"
     files = (
         ("s1_coll_map_set_abi.zed", 500, True),
@@ -1076,13 +1083,25 @@ def gate_style_non_circular_and_dual_checks(
 
         run_cmd([str(compiler), "fmt", "--check", str(path)], cwd=repo_root)
         run_cmd([str(compiler), "check", str(path)], cwd=repo_root)
-        if v21_compiler is not None and v21_compiler.is_file() and os.access(v21_compiler, os.X_OK):
+        if v21_available:
             run_cmd([str(v21_compiler), "check", str(path)], cwd=repo_root)
 
-    print(
-        "[1/6] Style, non-circularity & dual-compiler checks PASS: "
-        "3/3 files <=500L(<=480L RTG)/<=110C/<=80L, PortCaps=[], fmt --check + stage2_latest + stage2_v21_s0"
-    )
+    if not v21_available:
+        print(
+            f"[1/6] stage2_v21_s0 cross-check: skipped "
+            f"({v21_compiler} not found or not executable)"
+        )
+        print(
+            "[1/6] Style, non-circularity & compiler checks PASS: "
+            "3/3 files <=500L(<=480L RTG)/<=110C/<=80L, PortCaps=[], "
+            "fmt --check + stage2_latest (stage2_v21_s0 skipped)"
+        )
+    else:
+        print(
+            "[1/6] Style, non-circularity & dual-compiler checks PASS: "
+            "3/3 files <=500L(<=480L RTG)/<=110C/<=80L, PortCaps=[], "
+            "fmt --check + stage2_latest + stage2_v21_s0"
+        )
 
 
 def gate_compile_and_pack_archive(
@@ -1093,6 +1112,21 @@ def gate_compile_and_pack_archive(
 
     run_cmd([str(compiler), "emit-obj", str(map_zed), str(map_o)], cwd=repo_root)
     run_cmd([str(compiler), "emit-obj", str(clo_zed), str(clo_o)], cwd=repo_root)
+
+    # Localize transitive internal module helpers (non-s1_* symbols) emitted into both .o files
+    # so `ld -static -nostdlib` links cleanly WITHOUT `-z muldefs` while still failing on any
+    # duplicate `s1_*` ABI export.
+    for obj_path in (map_o, clo_o):
+        keep_syms = sorted(
+            parts[2]
+            for ln in run_cmd(["nm", "-g", "--defined-only", str(obj_path)]).stdout.splitlines()
+            if len(parts := ln.split()) >= 3
+            and parts[1] in {"T", "D", "R", "B", "W"}
+            and parts[2].startswith("s1_")
+        )
+        keep_file = obj_path.with_suffix(".keep_syms")
+        keep_file.write_text("\n".join(keep_syms) + "\n", encoding="utf-8")
+        run_cmd(["objcopy", f"--keep-global-symbols={keep_file}", str(obj_path)], cwd=repo_root)
 
     if archive_a.exists():
         archive_a.unlink()
@@ -1153,6 +1187,15 @@ def generate_pure_zed_start_obj(
         raise RuntimeError(f"invalid pure-Zed ELF64 sentinel (len={len(raw)})")
     obj = raw[:-1]
     start_o.write_bytes(obj)
+    run_cmd(
+        [
+            "objcopy",
+            "--localize-symbol=s1_rc_dup",
+            "--localize-symbol=s1_rc_drop",
+            str(start_o),
+        ],
+        cwd=repo_root,
+    )
     return obj
 
 
@@ -1210,13 +1253,15 @@ def gate_link_and_exec_live_hw(
     archive_a: Path,
     start_o: Path,
     rt0_slab_o: Path,
+    work_dir: Path,
+    io_test_path: Path,
 ) -> None:
-    harness_zed = Path("/tmp/z14_hw_prog.zed")
-    harness_o = Path("/tmp/z14_hw_prog.o")
-    hw_exe = Path("/tmp/z14_hw_prog")
-    exit42_zed = Path("/tmp/z14_exit42.zed")
-    exit42_o = Path("/tmp/z14_exit42.o")
-    exit42_exe = Path("/tmp/z14_exit42")
+    harness_zed = work_dir / "z14_hw_prog.zed"
+    harness_o = work_dir / "z14_hw_prog.o"
+    hw_exe = work_dir / "z14_hw_prog"
+    exit42_zed = work_dir / "z14_exit42.zed"
+    exit42_o = work_dir / "z14_exit42.o"
+    exit42_exe = work_dir / "z14_exit42"
 
     harness_zed.write_text(Z14_HW_HARNESS_ZED, encoding="utf-8")
     run_cmd([str(compiler), "emit-obj", str(harness_zed), str(harness_o)], cwd=repo_root)
@@ -1226,8 +1271,6 @@ def gate_link_and_exec_live_hw(
             "ld",
             "-static",
             "-nostdlib",
-            "-z",
-            "muldefs",
             str(rt0_slab_o),
             str(start_o),
             str(harness_o),
@@ -1245,7 +1288,7 @@ def gate_link_and_exec_live_hw(
 
     hw_exe.chmod(hw_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     for argv_extra in ([], ["--zero-c-shim", "stage-z14"]):
-        io_file = Path(LIVE_IO_TEST_PATH)
+        io_file = io_test_path
         io_file.unlink(missing_ok=True)
         proc = run_cmd([str(hw_exe), *argv_extra], env={}, check=False)
         if proc.returncode != 0:
@@ -1269,8 +1312,6 @@ def gate_link_and_exec_live_hw(
             "ld",
             "-static",
             "-nostdlib",
-            "-z",
-            "muldefs",
             str(rt0_slab_o),
             str(start_o),
             str(exit42_o),
@@ -1356,15 +1397,9 @@ def gate_native_rtg_suite(repo_root: Path, compiler: Path, cc_bin: str, rtg_dir:
     )
 
 
-def cleanup_z14_temps() -> None:
-    for p in Path("/tmp").glob("z14_*"):
-        try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-        except OSError:
-            pass
+def cleanup_z14_temps(work_dir: Path) -> None:
+    if work_dir.exists() and not work_dir.is_symlink():
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def main() -> int:
@@ -1393,33 +1428,44 @@ def main() -> int:
     v21_compiler = Path(args.v21_compiler) if args.v21_compiler else None
     check_prerequisites(compiler, args.cc)
 
-    map_o = Path("/tmp/z14_s1_coll_map_set_abi.o")
-    clo_o = Path("/tmp/z14_s1_coll_clo_io_abi.o")
-    archive_a = Path("/tmp/z14_libzed_s1_coll.a")
-    glue_runner_zed = Path("/tmp/z14_glue_runner.zed")
-    start_o = Path("/tmp/z14_start.o")
-    rt0_slab_o = Path("/tmp/z14_rt0_slab.o")
-    rtg_dir = Path("/tmp/z14_rtg_work")
+    work_dir = Path(tempfile.mkdtemp(prefix="z14_"))
+    map_o = work_dir / "z14_s1_coll_map_set_abi.o"
+    clo_o = work_dir / "z14_s1_coll_clo_io_abi.o"
+    archive_a = work_dir / "z14_libzed_s1_coll.a"
+    glue_runner_zed = work_dir / "z14_glue_runner.zed"
+    start_o = work_dir / "z14_start.o"
+    rt0_slab_o = work_dir / "z14_rt0_slab.o"
+    rtg_dir = work_dir / "z14_rtg_work"
+    io_test_path = work_dir / "z14_hw_io_live.txt"
 
-    cleanup_z14_temps()
+    succeeded = False
     try:
         gate_style_non_circular_and_dual_checks(repo_root, compiler, v21_compiler)
         gate_compile_and_pack_archive(repo_root, compiler, map_o, clo_o, archive_a)
         start_bs = generate_pure_zed_start_obj(repo_root, compiler, glue_runner_zed, start_o)
-        rt0_bs = emit_rt0_slab_and_os_obj(rt0_slab_o)
+        rt0_bs = emit_rt0_slab_and_os_obj(rt0_slab_o, io_test_path=io_test_path)
         print(
             f"[3/6] Emitted pure-Zed CRT-free _start ({len(start_bs)}B) + "
             f"Tier-0 SYS_mmap slab/box/arr/OS .o ({len(rt0_bs)}B, ZERO cc / ZERO as)"
         )
-        gate_link_and_exec_live_hw(repo_root, compiler, archive_a, start_o, rt0_slab_o)
+        gate_link_and_exec_live_hw(
+            repo_root, compiler, archive_a, start_o, rt0_slab_o, work_dir, io_test_path
+        )
         gate_native_rtg_suite(repo_root, compiler, args.cc, rtg_dir)
+        succeeded = True
     finally:
-        cleanup_z14_temps()
+        if succeeded:
+            cleanup_z14_temps(work_dir)
+        else:
+            print(
+                f"NOTE: preserving failed Stage Z14 workdir for debugging: {work_dir}",
+                file=sys.stderr,
+            )
 
     print(
-        "STAGE_Z14_S1_COLL_CLO_IO_ZERO_C_SHIM_HW_PROOF: ALL GATES PASS "
-        "(ZERO rt_shim.c / ZERO main_shim.c / ZERO mcp_tty_bridge.c / ZERO libc in static binaries, "
-        "0 leaks, /tmp/z14_* cleaned)"
+        f"STAGE_Z14_S1_COLL_CLO_IO_ZERO_C_SHIM_HW_PROOF: ALL GATES PASS "
+        f"(ZERO rt_shim.c / ZERO main_shim.c / ZERO mcp_tty_bridge.c / ZERO libc in static binaries, "
+        f"0 leaks, {work_dir} cleaned)"
     )
     return 0
 

@@ -37,6 +37,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REQUIRED_SLAB_RC_EXPORTS: tuple[str, ...] = (
@@ -569,15 +570,9 @@ def run_rtg_suite_native(
     )
 
 
-def cleanup_z13_temps() -> None:
-    for p in Path("/tmp").glob("z13_*"):
-        try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-        except OSError:
-            pass
+def cleanup_z13_temps(work_dir: Path) -> None:
+    if work_dir.exists() and not work_dir.is_symlink():
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def main() -> int:
@@ -606,23 +601,24 @@ def main() -> int:
     v21_compiler = Path(args.v21_compiler)
     check_prerequisites(compiler, v21_compiler, args.cc)
 
-    user_o = Path("/tmp/z13_user.o")
-    slab_o = Path("/tmp/z13_s1_abi_slab_rc.o")
-    arr_o = Path("/tmp/z13_s1_abi_arr_str_math.o")
-    archive_a = Path("/tmp/z13_libzed_s1_pure.a")
-    runner_zed = Path("/tmp/z13_stub_runner.zed")
-    prims_o = Path("/tmp/z13_prims.o")
-    start_o = Path("/tmp/z13_start.o")
-    real_prog = Path("/tmp/z13_real_zed_prog")
-    exit42_zed = Path("/tmp/z13_exit42.zed")
-    exit42_o = Path("/tmp/z13_exit42.o")
-    exit42_exe = Path("/tmp/z13_real_zed_exit42")
-    leak_zed = Path("/tmp/z13_leak_ctrl.zed")
-    leak_o = Path("/tmp/z13_leak_ctrl.o")
-    leak_exe = Path("/tmp/z13_leak_ctrl")
-    rtg_dir = Path("/tmp/z13_rtg_work")
+    work_dir = Path(tempfile.mkdtemp(prefix="z13_"))
+    user_o = work_dir / "z13_user.o"
+    slab_o = work_dir / "z13_s1_abi_slab_rc.o"
+    arr_o = work_dir / "z13_s1_abi_arr_str_math.o"
+    archive_a = work_dir / "z13_libzed_s1_pure.a"
+    runner_zed = work_dir / "z13_stub_runner.zed"
+    prims_o = work_dir / "z13_prims.o"
+    start_o = work_dir / "z13_start.o"
+    real_prog = work_dir / "z13_real_zed_prog"
+    exit42_zed = work_dir / "z13_exit42.zed"
+    exit42_o = work_dir / "z13_exit42.o"
+    exit42_exe = work_dir / "z13_real_zed_exit42"
+    leak_zed = work_dir / "z13_leak_ctrl.zed"
+    leak_o = work_dir / "z13_leak_ctrl.o"
+    leak_exe = work_dir / "z13_leak_ctrl"
+    rtg_dir = work_dir / "z13_rtg_work"
 
-    cleanup_z13_temps()
+    succeeded = False
     try:
         # 1. Style, non-circularity, purity & dual-compiler checks
         audit_sources_style_and_purity(repo_root, compiler, v21_compiler)
@@ -641,7 +637,7 @@ def main() -> int:
             f"[2/8] Compiled real unmodified Zed app: {user_o} ({user_o.stat().st_size} bytes, "
             f"{len(user_s1_undefs)} undefined s1_*/g_s1_* symbols):"
         )
-        print("      nm -u /tmp/z13_user.o -> " + ", ".join(user_s1_undefs))
+        print(f"      nm -u {user_o} -> " + ", ".join(user_s1_undefs))
 
         # 3. Compile s1_abi_slab_rc.zed + s1_abi_arr_str_math.zed -> /tmp/z13_libzed_s1_pure.a
         slab_zed = repo_root / "zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed"
@@ -751,7 +747,7 @@ def main() -> int:
         exec_live_env_i(real_prog, ["--zero-c-shim", "stage-z13-real-zed"], 0)
         print(
             "[6/8] Live Linux x86-64 hardware execution PASS: "
-            "/tmp/z13_real_zed_prog (env -i, rc=0, g_s1_live_objects == 0 verified in _start)"
+            f"{real_prog} (env -i, rc=0, g_s1_live_objects == 0 verified in _start)"
         )
 
         # 7. Negative controls: real Zed exit-42 (whole-archive, rc=42) + leak-trap control (rc=86)
@@ -810,13 +806,20 @@ def main() -> int:
 
         # 8. Standalone native RTG test suite (ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, 0 leaks)
         run_rtg_suite_native(repo_root, compiler, args.cc, prims_o, rtg_dir)
+        succeeded = True
     finally:
-        cleanup_z13_temps()
+        if succeeded:
+            cleanup_z13_temps(work_dir)
+        else:
+            print(
+                f"NOTE: preserving failed Stage Z13 workdir for debugging: {work_dir}",
+                file=sys.stderr,
+            )
 
     print(
-        "STAGE_Z13_REAL_UNMODIFIED_ZED_PROG_S1_ABI_HW_PROOF: ALL GATES PASS "
-        "(ZERO rt_shim.c / ZERO main_shim.c / ZERO libc in pure-Zed binaries, "
-        "g_s1_live_objects == 0, /tmp/z13_* cleaned)"
+        f"STAGE_Z13_REAL_UNMODIFIED_ZED_PROG_S1_ABI_HW_PROOF: ALL GATES PASS "
+        f"(ZERO rt_shim.c / ZERO main_shim.c / ZERO libc in pure-Zed binaries, "
+        f"g_s1_live_objects == 0, {work_dir} cleaned)"
     )
     return 0
 

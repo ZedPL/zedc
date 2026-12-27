@@ -835,6 +835,7 @@ def emit_crt_free_start_obj(
 ) -> bytes:
     if start_obj.is_symlink():
         raise RuntimeError(f"unsafeSymlinkPath: refusing symlink start object `{start_obj}`")
+    assert_safe_overwrite_elf_object(start_obj)
     runner = work_dir / "z16_start_glue_runner.zed"
     start_obj.parent.mkdir(parents=True, exist_ok=True)
     tmp_start = start_obj.parent / f".{start_obj.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
@@ -860,6 +861,36 @@ def emit_crt_free_start_obj(
     return obj_bytes
 
 
+def assert_safe_overwrite_ar_archive(archive_path: Path) -> None:
+    """Refuses to delete or replace an existing path unless it is a regular `ar` archive (`!<arch>\n`)."""
+    if archive_path.is_symlink():
+        raise RuntimeError(f"refusing to replace symlink as ar archive: {archive_path}")
+    if archive_path.exists():
+        if not archive_path.is_file():
+            raise RuntimeError(f"refusing to replace non-file as ar archive: {archive_path}")
+        magic = archive_path.read_bytes()[:8]
+        if magic != b"!<arch>\n":
+            raise RuntimeError(
+                f"refusing to replace non-ar file {archive_path}: "
+                f"expected '!<arch>\\n' magic, got {magic!r}"
+            )
+
+
+def assert_safe_overwrite_elf_object(obj_path: Path) -> None:
+    """Refuses to delete or replace an existing path unless it is a regular ELF object (`\x7fELF`)."""
+    if obj_path.is_symlink():
+        raise RuntimeError(f"refusing to replace symlink as ELF object: {obj_path}")
+    if obj_path.exists():
+        if not obj_path.is_file():
+            raise RuntimeError(f"refusing to replace non-file as ELF object: {obj_path}")
+        magic = obj_path.read_bytes()[:4]
+        if magic != b"\x7fELF":
+            raise RuntimeError(
+                f"refusing to replace non-ELF file {obj_path}: "
+                f"expected '\\x7fELF' magic, got {magic!r}"
+            )
+
+
 def build_pure_zed_runtime_archive(
     root: Path,
     compiler: Path,
@@ -871,6 +902,7 @@ def build_pure_zed_runtime_archive(
     """Builds reusable pure-Zed runtime archive from Z6/Z7/Z9/Z11/Z16 via `emit-obj` + `ar rcs`."""
     if archive_path.is_symlink():
         raise RuntimeError(f"unsafeSymlinkPath: refusing symlink archive path `{archive_path}`")
+    assert_safe_overwrite_ar_archive(archive_path)
     obj_dir = work_dir / "archive_objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
     member_paths: list[Path] = []
@@ -904,6 +936,7 @@ def build_pure_zed_runtime_archive(
     )
     member_paths.append(tty_obj)
 
+    assert_safe_overwrite_ar_archive(archive_path)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_archive = archive_path.parent / f".{archive_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     try:
@@ -1116,6 +1149,11 @@ def audit_zero_shim_cli_sources(
     files = sorted(cli_dir.glob("*.zed"))
     if len(files) < 2:
         raise RuntimeError(f"expected >= 2 .zed files in {cli_dir}, found {len(files)}")
+    v21_available = (
+        v21_compiler is not None
+        and v21_compiler.is_file()
+        and os.access(v21_compiler, os.X_OK)
+    )
     fn_re = re.compile(r"^(?:local\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(")
     reports: list[dict[str, Any]] = []
     for path in files:
@@ -1141,7 +1179,7 @@ def audit_zero_shim_cli_sources(
         run_cmd([str(compiler), "fmt", "--check", str(path)], cwd=repo_root)
         run_cmd([str(compiler), "check", str(path)], cwd=repo_root)
         v21_ok = False
-        if v21_compiler is not None and v21_compiler.is_file() and os.access(v21_compiler, os.X_OK):
+        if v21_available:
             run_cmd([str(v21_compiler), "check", str(path)], cwd=repo_root)
             v21_ok = True
         reports.append(
@@ -1153,9 +1191,20 @@ def audit_zero_shim_cli_sources(
                 "v21_check": v21_ok,
             }
         )
-    print(
-        f"[1/7] Style, fmt --check & dual-compiler checks PASS ({len(reports)} files in zero_shim_cli/)"
-    )
+    if not v21_available:
+        print(
+            f"[1/7] stage2_v21_s0 cross-check: skipped "
+            f"({v21_compiler} not found or not executable)"
+        )
+        print(
+            f"[1/7] Style, fmt --check & compiler checks PASS "
+            f"({len(reports)} files in zero_shim_cli/, stage2_v21_s0 skipped)"
+        )
+    else:
+        print(
+            f"[1/7] Style, fmt --check & dual-compiler checks PASS "
+            f"({len(reports)} files in zero_shim_cli/)"
+        )
     return {"files": reports}
 
 
@@ -1318,15 +1367,9 @@ def run_native_rtg_suite(
     return {"rc": 0, "live_objects": 0}
 
 
-def cleanup_z16_temps() -> None:
-    for p in Path("/tmp").glob("z16_*"):
-        try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-        except OSError:
-            pass
+def cleanup_z16_temps(work_dir: Path) -> None:
+    if work_dir.exists() and not work_dir.is_symlink():
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def run_self_test(
@@ -1338,6 +1381,7 @@ def run_self_test(
 ) -> int:
     check_build_prerequisites(compiler, require_cc=True, cc_bin=cc_bin)
     selftest_root = Path(tempfile.mkdtemp(prefix="z16_selftest_"))
+    succeeded = False
     try:
         style_rep = audit_zero_shim_cli_sources(repo_root, compiler, v21_compiler)
 
@@ -1454,9 +1498,15 @@ def run_self_test(
 
         # Native RTG suite zero_shim_cli_rtg_tests.zed
         rtg_rep = run_native_rtg_suite(repo_root, compiler, cc_bin, work_dir)
+        succeeded = True
     finally:
-        if not keep_temps:
-            shutil.rmtree(selftest_root, ignore_errors=True)
+        if succeeded and not keep_temps:
+            cleanup_z16_temps(selftest_root)
+        elif not succeeded:
+            print(
+                f"NOTE: preserving failed Stage Z16 self-test workdir for debugging: {selftest_root}",
+                file=sys.stderr,
+            )
 
     summary = {
         "stage": "Z16_PURE_ZED_STANDALONE_BUILD_DRIVER",
@@ -1552,22 +1602,31 @@ def main() -> int:
 
     check_build_prerequisites(compiler, require_cc=False)
     work_dir = Path(tempfile.mkdtemp(prefix="z16_cli_work_"))
+    archive_path = Path(args.archive)
+    start_obj = Path(args.start_obj)
+    succeeded = False
     try:
         res = build_standalone_zed_executable(
             repo_root,
             compiler,
             Path(args.source_zed).resolve(),
             Path(args.out).resolve(),
-            Path(args.archive),
-            Path(args.start_obj),
+            archive_path,
+            start_obj,
             work_dir,
             extra_ld_flags=args.ld_flag,
             rebuild_archive=args.rebuild_archive,
         )
         print(json.dumps(res, indent=2))
+        succeeded = True
     finally:
-        if work_dir.exists() and not args.keep_temps:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        if succeeded and not args.keep_temps:
+            cleanup_z16_temps(work_dir)
+        elif not succeeded:
+            print(
+                f"NOTE: preserving failed Stage Z16 CLI workdir for debugging: {work_dir}",
+                file=sys.stderr,
+            )
     return 0
 
 
