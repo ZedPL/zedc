@@ -82,7 +82,13 @@ make_sandbox_repo() {
     > "$dst/zed/selfhost/zedc/version_info.zed"
   printf 'ZED_BUILD_COMMIT: Utf8String = "unknown";\n' \
     > "$dst/zed/selfhost/stage1_driver/cli_targets.zed"
+  printf 'ZEDC_FULL_BUILD_COMMIT: Utf8String = "unknown";\n' \
+    > "$dst/zed/selfhost/zedc_full/cli_parse_flags.zed"
   printf 'main() -> int = 0;\n' > "$dst/zed/selfhost/zedc_full/boot_main.zed"
+  printf 'main() -> int = 1;\n' > "$dst/zed/selfhost/zedc_full/host_main.zed"
+  printf 'main() -> int = 2;\n' > "$dst/zed/selfhost/zedc_full/cross_main.zed"
+  printf 'main() -> int = 3;\n' > "$dst/zed/selfhost/zedc_full/zedi_main.zed"
+  printf 'main() -> int = 4;\n' > "$dst/zed/selfhost/zedc_full/zedsh_main.zed"
   printf 'main() -> int = 0;\n' > "$dst/zed/selfhost/stage1_driver/main.zed"
   printf 'void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n' \
     > "$dst/zed/selfhost/stage1_driver/rt_shim.c"
@@ -382,6 +388,9 @@ if [ -n "$OFFLINE_BOOT" ] && [ ! -e "$NET_MARKER" ] \
     fail "R2.7: Offline pinned build invoked curl!"
   elif [ ! -s "$SEED_STAGE_JSON" ] || [ ! -s "$SEED_OUT_JSON" ]; then
     fail "R2.7: Missing recorded seed provenance JSON ($SEED_STAGE_JSON / $SEED_OUT_JSON)"
+  elif [ ! -x "$OFFLINE_STAGE/bin/zedc" ] || [ ! -x "$OFFLINE_STAGE/bin/zedc-cross" ] \
+    || [ ! -x "$OFFLINE_STAGE/bin/zedi" ] || [ ! -x "$OFFLINE_STAGE/bin/zedsh" ]; then
+    fail "R2.7: Staged bin/ missing one of zedc, zedc-cross, zedi, zedsh"
   elif python3 - "$SEED_STAGE_JSON" "$SEED_OUT_JSON" "$HOST_TGT" "$SHA_A" "$OFFLINE_OUT/$HOST_ASSET" <<'PY'
 import hashlib, json, sys
 s1, s2, host, want_sha, out_bin = sys.argv[1:6]
@@ -449,6 +458,26 @@ else
   else
     fail "R2.10: ZED_BOOTSTRAP_BIN verified match failed ($(cat "$TMP_ROOT/env_ok_sha.err" 2>/dev/null || true))"
   fi
+fi
+
+# Verify ZED_BOOTSTRAP_BIN + unpinned --bootstrap-tag honestly records seed_sha256_verified=false (not true)
+UNPIN_STAGE="$TMP_ROOT/unpin_stage/zedpl-v0.9.1-${HOST_TGT}"
+UNPIN_OUT="$TMP_ROOT/unpin_out"
+if ZED_BOOTSTRAP_BIN="$GOOD_A" bash "$SB_ID/scripts/build_pure_zed_release.sh" build-native \
+  --target "$HOST_TGT" --tag v0.9.1 --bootstrap-tag v9.9.9-unpinned \
+  --stage-dir "$UNPIN_STAGE" --out-dir "$UNPIN_OUT" >/dev/null 2>"$TMP_ROOT/unpin.err" \
+  && python3 - "$UNPIN_STAGE/share/zed/bootstrap_seed.json" "$SHA_A" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["seed_source"] == "env-bin", d
+assert d["seed_tag"] == "v9.9.9-unpinned", d
+assert d["seed_sha256"] == sys.argv[2], d
+assert d["seed_sha256_verified"] is False, f"expected seed_sha256_verified=False for unpinned tag, got {d}"
+PY
+then
+  pass "R2.11: ZED_BOOTSTRAP_BIN with unpinned --bootstrap-tag honestly records seed_sha256_verified=false"
+else
+  fail "R2.11: ZED_BOOTSTRAP_BIN unpinned tag provenance check failed ($(cat "$TMP_ROOT/unpin.err" 2>/dev/null || true))"
 fi
 
 # ---------------------------------------------------------------------------

@@ -2517,7 +2517,8 @@ cmd_build_native() {
     if [ -n "${ZED_BOOTSTRAP_BIN:-}" ]; then
       seed_source="env-bin"
       seed_tag="${bootstrap_tag:-local}"
-      if [ -n "${bootstrap_sha256:-${ZED_BOOTSTRAP_SHA256:-}}" ] || [ -n "$bootstrap_tag" ]; then
+      if [ -n "${bootstrap_sha256:-${ZED_BOOTSTRAP_SHA256:-}}" ] \
+        || { [ -n "$bootstrap_tag" ] && pinned_bootstrap_sha256 "$bootstrap_tag" "$host_tgt" >/dev/null 2>&1; }; then
         seed_verified=1
       fi
     elif [ "$allow_latest" -eq 1 ]; then
@@ -3840,7 +3841,8 @@ cmd_build_stage1() {
     if [ -n "${ZED_BOOTSTRAP_BIN:-}" ]; then
       seed_source="env-bin"
       seed_tag="${bootstrap_tag:-local}"
-      if [ -n "${bootstrap_sha256:-${ZED_BOOTSTRAP_SHA256:-}}" ] || [ -n "$bootstrap_tag" ]; then
+      if [ -n "${bootstrap_sha256:-${ZED_BOOTSTRAP_SHA256:-}}" ] \
+        || { [ -n "$bootstrap_tag" ] && pinned_bootstrap_sha256 "$bootstrap_tag" "$host_tgt" >/dev/null 2>&1; }; then
         seed_verified=1
       fi
     elif [ "$allow_latest" -eq 1 ]; then
