@@ -1,0 +1,496 @@
+//! Stage Z8 Live `stage1_driver` Zero-C-Shim x86-64 `IR_RT_*` & `IrFunc` Emitter (`PortCaps = []`).
+//!
+//! Bridges `stage1_driver`'s `IrFunc` directly to `x64_rt_intrinsics.zed`, CRT-free Linux x86-64 `_start`,
+//! `@export_c("s1_*")` symbol validation, and relocatable ELF64 `ET_REL` `.o` emission with zero C-shim or
+//! `libc` dependencies.
+
+PortCaps = [];
+
+import bytes_util as bu;
+import codegen.rt_archive.rt_archive_elf as arelf;
+import codegen.rt_cutover.cutover_export_c_abi as abi;
+import elf64_consts.{emit_shdr, emit_sym};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc};
+import x64_rt_intrinsics as xrt;
+
+/// ELF64 x86-64 relocation type constants (`R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`).
+REL_X64 = { #abs64 -> 1, #pc32 -> 2, #plt32 -> 4 };
+
+/// Section indices inside emitted relocatable ELF64 `.o` objects.
+SEC_KIND = { #undef -> 0, #text -> 1, #rodata -> 2, #data -> 3 };
+
+/// Canonical prelude caller paths authorized for Wave-0 `IR_RT_*` lowering.
+IR_RT_CORE_CALLER: Utf8String = "zed/prelude/rt_core/rt_slab_alloc.zed";
+
+IR_RT_OS_CALLER: Utf8String = "zed/prelude/rt_os/os_linux_syscall.zed";
+
+/// Live `stage1_driver` `IR_RT_*` operation lowered directly via `x64_rt_intrinsics.zed`.
+type IrRtOp = #rtLoad(xrt.X64RtScalarTy, int, int, int)
+    | #rtStore(xrt.X64RtScalarTy, int, int, int)
+    | #rtMemcpy(int, int, int)
+    | #rtMemmove(int, int, int)
+    | #rtMemset(int, int, int)
+    | #rtStackAlloca(int, int, int)
+    | #rtSyscall6(xrt.X64RtTarget, int, [int])
+    | #rtAtomicFetchAdd(int, int, int)
+    | #rtAtomicCas(int, int, int, int, xrt.X64CasMode)
+    | #rtPause
+    | #rtRdtsc(int, bool)
+    | #rtCpuid(int, int, int)
+    | #rtTlsBase(xrt.X64RtTarget, int, bool);
+
+/// Fail-closed error taxonomy for x86-64 `IR_RT_*`, `IrFunc`, and ELF64 `.o` emission.
+type X64EmitErr = #forbiddenCShim(Utf8String)
+    | #forbiddenCaller(Utf8String)
+    | #rtLowerErr(xrt.X64RtErr)
+    | #invalidIr(Utf8String)
+    | #unmappedExportC(Utf8String)
+    | #encodeErr;
+
+/// One `.rela.text` relocation record inside an emitted relocatable ELF64 `.o` object.
+struct X64ObjReloc { offset: int, rtype: int, sym_name: Utf8String, addend: int }
+
+/// One global symbol definition inside an emitted relocatable ELF64 `.o` object.
+struct X64ObjSym { name: Utf8String, section: int, value: int, size: int, is_func: bool }
+
+/// Compiled x86-64 machine code and external relocations for one `stage1_driver` `IrFunc`.
+struct X64CompiledFn { name: Utf8String, code: [int], relocs: [X64ObjReloc], ext_syms: [Utf8String] }
+
+/// Complete section, symbol, and relocation specification for one ELF64 `ET_REL` `.o` unit.
+struct X64RelObjSpec {
+    unit_name: Utf8String,
+    text: [int],
+    rodata: [int],
+    data: [int],
+    defined_syms: [X64ObjSym],
+    undef_syms: [Utf8String],
+    relocs: [X64ObjReloc],
+}
+
+/// Accumulator for streaming encoded x86-64 machine instructions, `IR_RT_*` bytes, and relocations.
+struct X64CodeBuf { code: [int], rels: [X64ObjReloc], exts: [Utf8String], ok: bool }
+
+local struct IrEmitSt { cb: X64CodeBuf, fix_offs: [int], fix_blks: [int], err_msg: Utf8String }
+
+local SYSV_ARGS: [int] = [REG[#rdi], REG[#rsi], REG[#rdx], REG[#rcx], REG[#r8], REG[#r9]];
+
+local gi(xs: [int], i: int) -> int = bu.gi(xs, i, 0);
+
+local rr(op: int, d: int, s: int) -> X64Inst = inst_rr(op, d, s);
+
+local ri(op: int, d: int, im: int) -> X64Inst = inst_ri(op, d, im);
+
+local push_r(r: int) -> X64Inst = mk_inst(OP[#push_r], 0, r, 0, 0, 0, 0, 0);
+
+local pop_r(r: int) -> X64Inst = mk_inst(OP[#pop_r], r, 0, 0, 0, 0, 0, 0);
+
+local ld_s(r: int, v: int) -> X64Inst = inst_mem(OP[#load_mem], r, REG[#rbp], 0 - (v + 1) * 8);
+
+local st_s(v: int, r: int) -> X64Inst = inst_mem(OP[#store_mem], REG[#rbp], r, 0 - (v + 1) * 8);
+
+/// Returns `true` iff [name] references any forbidden legacy C-shim, CRT, `.c`, or `libc` artifact.
+is_forbidden_shim_name(name: Utf8String) -> bool {
+    low = arelf.to_lower_ascii(name);
+    n = low.byte_len;
+    is_c = n >= 2 && arelf.bat(low, n - 2) == 46 && arelf.bat(low, n - 1) == 99;
+    abi.is_forbidden_c_shim_sym(name) || arelf.is_forbidden_c_shim_name(name) || is_c
+}
+
+/// Appends raw UTF-8 bytes of [s] onto [dst].
+push_str_bytes(dst: [int], s: Utf8String) -> [int] = arelf.b_str(dst, s);
+
+/// Builds a NUL-separated `.shstrtab` byte vector from `;`-delimited section names [csv].
+shstr_from_semi(csv: Utf8String) -> [int] = loop i {
+    initial .out: [int] = [0];
+    while i < csv.byte_len;
+    out*.push(if arelf.bat(csv, i) == 59 then 0 else arelf.bat(csv, i));
+}.out;
+
+local add_ext(es: [Utf8String], nm: Utf8String) -> [Utf8String] {
+    hit = loop i {
+        initial .h = false;
+        while i < es.len && !h;
+        h' = arelf.s_at(es, i) == nm;
+    }.h;
+    if hit then es else es.push(nm)
+}
+
+/// Returns an empty [X64CodeBuf].
+cb_new() -> X64CodeBuf = X64CodeBuf(code: [], rels: [], exts: [], ok: true);
+
+/// Encodes x86-64 instructions [xs] onto [cb] via `zed/backend/x64_full/encode.zed`.
+cb_ins(cb: X64CodeBuf, xs: [X64Inst]) -> X64CodeBuf = if !cb.ok { cb } else {
+    st = loop i {
+        initial .b = cb.code;
+        initial .ok = true;
+        while i < xs.len && ok;
+        match encode_inst_into(b, xs[i] else #outOfBounds -> @sentinel inst_zero(OP[#nop])) {
+            #invalidInst -> {
+                ok' = false;
+            },
+            nb -> {
+                b' = nb;
+            },
+        };
+    };
+    cb with { code = st.b, ok = st.ok }
+};
+
+/// Records one relocation located [back] bytes before the end of [cb.code].
+cb_rel(cb: X64CodeBuf, back: int, rtype: int, sym: Utf8String, addend: int) -> X64CodeBuf = cb with {
+    rels = cb.rels.push(X64ObjReloc(offset: cb.code.len - back, rtype:, sym_name: sym, addend:)),
+    exts = add_ext(cb.exts, sym),
+};
+
+/// Lowers one `IR_RT_*` operation directly via `x64_rt_intrinsics.zed`, strictly caller-gated.
+emit_ir_rt_op(caller: Utf8String, op: IrRtOp) -> [int] | X64EmitErr = if !xrt.x64_rt_caller_allowed(caller) {
+    #forbiddenCaller(caller)
+} else {
+    res = match op {
+        #rtLoad(ty, d, b, disp) -> xrt.x64_lower_rt_load(caller, ty, d, b, disp),
+        #rtStore(ty, b, disp, s) -> xrt.x64_lower_rt_store(caller, ty, b, disp, s),
+        #rtMemcpy(d, s, l) -> xrt.x64_lower_rt_memcpy(caller, d, s, l),
+        #rtMemmove(d, s, l) -> xrt.x64_lower_rt_memmove(caller, d, s, l),
+        #rtMemset(d, v, l) -> xrt.x64_lower_rt_memset(caller, d, v, l),
+        #rtStackAlloca(d, sz, mx) -> xrt.x64_lower_rt_stack_alloca(caller, d, sz, mx),
+        #rtSyscall6(tgt, nr, args) -> xrt.x64_lower_rt_syscall6(caller, tgt, nr, args),
+        #rtAtomicFetchAdd(p, dl, d) -> xrt.x64_lower_rt_atomic_fetch_add(caller, p, dl, d),
+        #rtAtomicCas(p, ex, ds, d, md) -> xrt.x64_lower_rt_atomic_cas(caller, p, ex, ds, d, md),
+        #rtPause -> xrt.x64_lower_rt_pause(caller),
+        #rtRdtsc(d, ser) -> xrt.x64_lower_rt_rdtsc(caller, d, ser),
+        #rtCpuid(lf, sl, op2) -> xrt.x64_lower_rt_cpuid(caller, lf, sl, op2),
+        #rtTlsBase(tgt, d, fs) -> xrt.x64_lower_rt_tls_base(caller, tgt, d, fs),
+    };
+    match res { (e is xrt.X64RtErr) -> #rtLowerErr(e), bs -> bs }
+};
+
+/// Appends lowered `IR_RT_*` machine bytes onto [cb] via [emit_ir_rt_op].
+cb_rt(cb: X64CodeBuf, caller: Utf8String, op: IrRtOp) -> X64CodeBuf = if !cb.ok { cb } else {
+    match emit_ir_rt_op(caller, op) {
+        (e is X64EmitErr) -> cb with { ok = false },
+        nb -> cb with { code = bu.append_ints(cb.code, nb) },
+    }
+};
+
+/// Validates an `@export_c("s1_*")` symbol export against `cutover_export_c_abi` on `#linuxX86_64`.
+validate_s1_export_c(sym: Utf8String) -> abi.ExportCSymWrapper | X64EmitErr = if is_forbidden_shim_name(sym) {
+    #forbiddenCShim(sym)
+} else {
+    idx = abi.build_cutover_wrapper_index(#linuxX86_64);
+    match abi.resolve_export_c_wrapper(#linuxX86_64, idx, sym) {
+        (w is abi.ExportCSymWrapper) -> w,
+        _ -> #unmappedExportC(sym),
+    }
+};
+
+local st_ins(st: IrEmitSt, xs: [X64Inst]) -> IrEmitSt {
+    cb2 = cb_ins(st.cb, xs);
+    if cb2.ok then st with { cb = cb2 } else st with { cb = cb2, err_msg = "x64 encode failed" }
+}
+
+local emit_ir_alu(st: IrEmitSt, op: int, i: int, a0: int, a1: int, a2: int) -> IrEmitSt {
+    (ax, cx, dx) = (REG[#rax], REG[#rcx], REG[#rdx]);
+    if op == IR[#neg] {
+        st_ins(st, [ld_s(ax, a0), mk_inst(OP[#neg_r], ax, 0, 0, 0, 0, 0, 0), st_s(i, ax)])
+    } else if op == IR[#cmp] {
+        sc = mk_inst(OP[#setcc], ax, 0, 0, 0, a2, 0, 0);
+        z = rr(OP[#movzx_r64_r8], ax, ax);
+        st_ins(st, [ld_s(ax, a0), ld_s(cx, a1), rr(OP[#cmp_rr], ax, cx), sc, z, st_s(i, ax)])
+    } else if op == IR[#select] {
+        cm = mk_inst(OP[#cmovcc], ax, dx, 0, 0, CC[#ne], 0, 0);
+        st_ins(st, [ld_s(cx, a0), rr(OP[#test_rr], cx, cx), ld_s(ax, a2), ld_s(dx, a1), cm, st_s(i, ax)])
+    } else if op >= IR[#shl] && op <= IR[#shr] {
+        sop = if op == IR[#shl] then OP[#shl_cl] else if op == IR[#sar] then OP[#sar_cl] else OP[#shr_cl];
+        st_ins(st, [ld_s(ax, a0), ld_s(cx, a1), mk_inst(sop, ax, 0, 0, 0, 0, 0, 0), st_s(i, ax)])
+    } else {
+        bop = if op == IR[#add] then OP[#add_rr] else if op == IR[#sub] then OP[#sub_rr] else if op
+            == IR[#mul] then OP[#imul_rr] else if op == IR[#and] then OP[#and_rr] else if op
+            == IR[#or] then OP[#or_rr] else OP[#xor_rr];
+        st_ins(st, [ld_s(ax, a0), ld_s(cx, a1), rr(bop, ax, cx), st_s(i, ax)])
+    }
+}
+
+local emit_ir_sym_call(st: IrEmitSt, fn: IrFunc, cs: [Utf8String], i: int, op: int) -> IrEmitSt {
+    (a0, a1, a2, im) = (bu.gi(fn.a0, i, 0), bu.gi(fn.a1, i, 0), bu.gi(fn.a2, i, 0), bu.gi(fn.imm, i, 0));
+    sym = arelf.s_at(cs, a0);
+    ax = REG[#rax];
+    if a0 < 0 || a0 >= cs.len {
+        st with { cb = st.cb with { ok = false }, err_msg = "invalid symbol index" }
+    } else if is_forbidden_shim_name(sym) {
+        st with { cb = st.cb with { ok = false }, err_msg = "forbidden:" ++ sym }
+    } else if op == IR[#sym_addr_abs64] {
+        s1 = st_ins(st, [ri(OP[#movabs], ax, 0)]);
+        st_ins(s1 with { cb = cb_rel(s1.cb, 8, REL_X64[#abs64], sym, im) }, [st_s(i, ax)])
+    } else if op == IR[#sym_addr_pc32] || op == IR[#rodata_addr] {
+        s1 = st_ins(st, [inst_mem(OP[#lea_rip], ax, 0, 0)]);
+        st_ins(s1 with { cb = cb_rel(s1.cb, 4, REL_X64[#pc32], sym, im - 4) }, [st_s(i, ax)])
+    } else if a2 < 0 || a2 > 6 {
+        st with { cb = st.cb with { ok = false }, err_msg = "invalid IR_CALL arity" }
+    } else {
+        s1 = loop k {
+            initial .cur = st;
+            while k < a2 && cur.cb.ok;
+            cur' = st_ins(cur, [ld_s(bu.gi(SYSV_ARGS, k, REG[#rdi]), bu.gi(fn.call_args, a1 + k, -1))]);
+        }.cur;
+        s2 = st_ins(s1, [mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0)]);
+        st_ins(s2 with { cb = cb_rel(s2.cb, 4, REL_X64[#plt32], sym, -4) }, [st_s(i, ax)])
+    }
+}
+
+local emit_ir_term(st: IrEmitSt, fn: IrFunc, op: int, a0: int, a1: int, a2: int) -> IrEmitSt {
+    ax = REG[#rax];
+    jmp0 = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0);
+    if op == IR[#ret] {
+        st_ins(
+            st,
+            [ld_s(ax, a0), rr(OP[#mov_rr], REG[#rsp], REG[#rbp]), pop_r(REG[#rbp]), inst_zero(OP[#ret])],
+        )
+    } else if op == IR[#jmp] {
+        s1 = loop k {
+            initial .cur = st;
+            while k < a2 && cur.cb.ok;
+            cur' = st_ins(cur, [ld_s(ax, gi(fn.phi_srcs, a1 + k)), push_r(ax)]);
+        }.cur;
+        s2 = loop k {
+            initial .cur = s1;
+            while k < a2 && cur.cb.ok;
+            cur' = st_ins(cur, [pop_r(ax), st_s(gi(fn.phi_dsts, a1 + a2 - 1 - k), ax)]);
+        }.cur;
+        s3 = st_ins(s2, [jmp0]);
+        s3 with { fix_offs = s3.fix_offs.push(s3.cb.code.len - 4), fix_blks = s3.fix_blks.push(a0) }
+    } else if op == IR[#br_if] {
+        jne0 = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0);
+        s1 = st_ins(st, [ld_s(ax, a0), rr(OP[#test_rr], ax, ax), jne0]);
+        pt = s1.cb.code.len - 4;
+        s2 = st_ins(s1, [jmp0]);
+        s2 with {
+            fix_offs = s2.fix_offs.push(pt).push(s2.cb.code.len - 4),
+            fix_blks = s2.fix_blks.push(a1).push(a2),
+        }
+    } else { st with { cb = st.cb with { ok = false }, err_msg = "unsupported IR terminator" } }
+}
+
+local emit_ir_inst(st: IrEmitSt, fn: IrFunc, cs: [Utf8String], i: int) -> IrEmitSt {
+    op = bu.gi(fn.ops, i, -1);
+    (a0, a1, a2, im) = (bu.gi(fn.a0, i, 0), bu.gi(fn.a1, i, 0), bu.gi(fn.a2, i, 0), bu.gi(fn.imm, i, 0));
+    (ax, cx) = (REG[#rax], REG[#rcx]);
+    if op == IR[#param] { st_ins(st, [st_s(i, bu.gi(SYSV_ARGS, a0, REG[#rdi]))]) } else if op
+        == IR[#block_param] { st } else if op == IR[#const_i64] {
+        st_ins(st, [ri(if bu.fits_i32(im) then OP[#mov_ri32] else OP[#movabs], ax, im), st_s(i, ax)])
+    } else if op >= IR[#add] && op <= IR[#select] && op != IR[#div] && op != IR[#mod] {
+        emit_ir_alu(st, op, i, a0, a1, a2)
+    } else if op == IR[#load_i64] {
+        st_ins(st, [ld_s(cx, a0), inst_mem(OP[#load_mem], ax, cx, im), st_s(i, ax)])
+    } else if op == IR[#store_i64] {
+        st_ins(st, [ld_s(cx, a0), ld_s(ax, a1), inst_mem(OP[#store_mem], cx, ax, im)])
+    } else if op == IR[#sym_addr_abs64]
+        || op == IR[#sym_addr_pc32]
+        || op == IR[#rodata_addr]
+        || op == IR[#call] { emit_ir_sym_call(st, fn, cs, i, op) } else {
+        emit_ir_term(st, fn, op, a0, a1, a2)
+    }
+}
+
+/// Compiles one `stage1_driver` `IrFunc` directly into SysV AMD64 x86-64 machine code and relocations.
+compile_s1_ir_func_x64(name: Utf8String, fn: IrFunc, call_syms: [Utf8String]) -> X64CompiledFn | X64EmitErr {
+    if is_forbidden_shim_name(name) {
+        return #forbiddenCShim(name);
+    };
+    if fn.num_blocks <= 0 || fn.ops.len == 0 {
+        return #invalidIr(name);
+    };
+    frame = fn.ops.len * 8 + bu.align_pad(fn.ops.len * 8, 16);
+    pro = [push_r(REG[#rbp]), rr(OP[#mov_rr], REG[#rbp], REG[#rsp]), ri(OP[#sub_ri], REG[#rsp], frame)];
+    res = loop b {
+        initial .st = st_ins(IrEmitSt(cb: cb_new(), fix_offs: [], fix_blks: [], err_msg: ""), pro);
+        initial .boffs: [int] = [];
+        while b < fn.num_blocks && st.cb.ok;
+        boffs*.push(st.cb.code.len);
+        (bs, bl) = (bu.gi(fn.block_start, b, 0), bu.gi(fn.block_len, b, 0));
+        st' = loop k {
+            initial .cur = st;
+            while k < bl && cur.cb.ok;
+            cur' = emit_ir_inst(cur, fn, call_syms, bs + k);
+        }.cur;
+    };
+    if !res.st.cb.ok {
+        return if res.st.err_msg.starts_with("forbidden:") {
+            #forbiddenCShim(res.st.err_msg.slice(10, res.st.err_msg.byte_len) else #outOfBounds -> "")
+        } else { #invalidIr(res.st.err_msg) };
+    };
+    patched = loop f {
+        initial .c = res.st.cb.code;
+        while f < res.st.fix_offs.len;
+        fo = bu.gi(res.st.fix_offs, f, 0);
+        c' = bu.patch_i32(c, fo, bu.gi(res.boffs, bu.gi(res.st.fix_blks, f, 0), 0) - (fo + 4));
+    }.c;
+    X64CompiledFn(name:, code: patched, relocs: res.st.cb.rels, ext_syms: res.st.cb.exts)
+}
+
+/// Composes compiled functions, `.rodata`, and `.data` into one [X64RelObjSpec] ready for ELF64 emission.
+compose_compiled_fns_spec(
+    unit_name: Utf8String,
+    fns: [X64CompiledFn],
+    rodata: [int],
+    ro_syms: [X64ObjSym],
+    data: [int],
+    data_syms: [X64ObjSym],
+) -> X64RelObjSpec {
+    st = loop i {
+        initial .tx: [int] = [];
+        initial .defs: [X64ObjSym] = [];
+        initial .rels: [X64ObjReloc] = [];
+        initial .exts: [Utf8String] = [];
+        while i < fns.len;
+        f = fns[i];
+        t0 = bu.append_ints(tx, bu.fill_ints(bu.align_pad(tx.len, 16), 0x90));
+        fo = t0.len;
+        tx' = bu.append_ints(t0, f.code);
+        defs' = defs.push(X64ObjSym(name: f.name, section: 1, value: fo, size: f.code.len, is_func: true));
+        rels' = rels.concat(
+            for r in 0..<f.relocs.len { f.relocs[r] with { offset = fo + f.relocs[r].offset } },
+        );
+        exts' = loop e {
+            initial .out = exts;
+            while e < f.ext_syms.len;
+            out' = add_ext(out, arelf.s_at(f.ext_syms, e));
+        }.out;
+    };
+    all_defs = st.defs.concat(ro_syms).concat(data_syms);
+    dset = loop i {
+        initial .s: Set(Utf8String) = {};
+        while i < all_defs.len;
+        s' = s.insert(all_defs[i].name);
+    }.s;
+    undefs = loop i {
+        initial .u: [Utf8String] = [];
+        while i < st.exts.len;
+        nm = arelf.s_at(st.exts, i);
+        if !dset.contains(nm) {
+            u*.push(nm);
+        };
+    }.u;
+    X64RelObjSpec(
+        unit_name:,
+        text: st.tx,
+        rodata:,
+        data:,
+        defined_syms: all_defs,
+        undef_syms: undefs,
+        relocs: st.rels,
+    )
+}
+
+local build_obj_symtab(spec: X64RelObjSpec) -> ([int], [int], Map(Utf8String, int)) {
+    s0 = loop k {
+        initial .b = emit_sym([], 0, 0, 0, 0, 0);
+        while k < 3;
+        b' = emit_sym(b, 0, 3, k + 1, 0, 0);
+    }.b;
+    st1 = loop i {
+        initial .sym = s0;
+        initial .str: [int] = [0];
+        initial .idx: Map(Utf8String, int) = Map();
+        while i < spec.defined_syms.len;
+        d = spec.defined_syms[i];
+        sym' = emit_sym(sym, str.len, if d.is_func then 0x12 else 0x11, d.section, d.value, d.size);
+        str' = arelf.b_cstr(str, d.name);
+        idx' = idx.set(d.name, 4 + i);
+    };
+    st2 = loop i {
+        initial .sym = st1.sym;
+        initial .str = st1.str;
+        initial .idx = st1.idx;
+        while i < spec.undef_syms.len;
+        nm = arelf.s_at(spec.undef_syms, i);
+        sym' = emit_sym(sym, str.len, 0x10, 0, 0, 0);
+        str' = arelf.b_cstr(str, nm);
+        idx' = idx.set(nm, 4 + spec.defined_syms.len + i);
+    };
+    (st2.sym, st2.str, st2.idx)
+}
+
+local emit_rel_ehdr(sh_o: int) -> [int] {
+    e0 = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    e1 = bu.push_u64(bu.push_u64(bu.push_u32(bu.push_u16(bu.push_u16(e0, 1), 62), 1), 0), 0);
+    e2 = bu.push_u16(bu.push_u32(bu.push_u64(e1, sh_o), 0), 64);
+    bu.push_u16(bu.push_u16(bu.push_u16(bu.push_u16(bu.push_u16(e2, 0), 0), 64), 9), 7)
+}
+
+/// Emits a complete, standards-compliant relocatable Linux x86-64 ELF64 `.o` (`ET_REL`) from [spec].
+emit_elf64_rel_obj(spec: X64RelObjSpec) -> [int] | X64EmitErr {
+    if is_forbidden_shim_name(spec.unit_name) {
+        return #forbiddenCShim(spec.unit_name);
+    };
+    (sym_bs, str_bs, sym_idx) = build_obj_symtab(spec);
+    rela_bs = loop i {
+        initial .out: [int] = [];
+        while i < spec.relocs.len;
+        r = spec.relocs[i];
+        si = sym_idx.get(r.sym_name) else #notFound -> 0;
+        out' = bu.push_u64(bu.push_u64(bu.push_u64(out, r.offset), bitOr(shl(si, 32), r.rtype)), r.addend);
+    }.out;
+    sh_bs = shstr_from_semi(".text;.rodata;.data;.rela.text;.symtab;.strtab;.shstrtab;.note.GNU-stack;");
+    tp = bu.align_pad(64 + spec.text.len, 8);
+    (ro_o, rp) = (64 + spec.text.len + tp, bu.align_pad(spec.rodata.len, 8));
+    (da_o, dp) = (ro_o + spec.rodata.len + rp, bu.align_pad(spec.data.len, 8));
+    (rl_o, sy_o) = (da_o + spec.data.len + dp, da_o + spec.data.len + dp + rela_bs.len);
+    (st_o, ss_o) = (sy_o + sym_bs.len, sy_o + sym_bs.len + str_bs.len);
+    sp = bu.align_pad(ss_o + sh_bs.len, 8);
+    sh_o = ss_o + sh_bs.len + sp;
+    ch1 = [emit_rel_ehdr(sh_o), spec.text, bu.fill_ints(tp, 0), spec.rodata, bu.fill_ints(rp, 0)];
+    ch2 = [spec.data, bu.fill_ints(dp, 0), rela_bs, sym_bs, str_bs, sh_bs, bu.fill_ints(sp, 0)];
+    rows = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 6, 64, spec.text.len, 0, 0, 16, 0],
+        [7, 1, 2, ro_o, spec.rodata.len, 0, 0, 8, 0],
+        [15, 1, 3, da_o, spec.data.len, 0, 0, 8, 0],
+        [21, 4, 64, rl_o, rela_bs.len, 5, 1, 8, 24],
+        [32, 2, 0, sy_o, sym_bs.len, 6, 4, 8, 24],
+        [40, 3, 0, st_o, str_bs.len, 0, 0, 1, 0],
+        [48, 3, 0, ss_o, sh_bs.len, 0, 0, 1, 0],
+        [58, 1, 0, sh_o, 0, 0, 0, 1, 0],
+    ];
+    loop k {
+        initial .b = bu.concat_chunks(ch1.concat(ch2));
+        while k < rows.len;
+        r = rows[k];
+        b' = emit_shdr(
+            b,
+            gi(r, 0),
+            gi(r, 1),
+            gi(r, 2),
+            gi(r, 3),
+            gi(r, 4),
+            gi(r, 5),
+            gi(r, 6),
+            gi(r, 7),
+            gi(r, 8),
+        );
+    }.b
+}
+
+/// Emits CRT-free Linux x86-64 `_start` ELF64 `.o` using `x64_rt_intrinsics.zed` (`SYS_exit_group` = 231).
+emit_crt_free_start_obj(entry_target: Utf8String) -> [int] | X64EmitErr = if is_forbidden_shim_name(
+    entry_target,
+) { #forbiddenCShim(entry_target) } else {
+    ins0 = [
+        inst_mem(OP[#load_mem], REG[#rdi], REG[#rsp], 0),
+        inst_mem(OP[#lea_mem], REG[#rsi], REG[#rsp], 8),
+        rr(OP[#xor_rr], REG[#rbp], REG[#rbp]),
+        ri(OP[#and_ri], REG[#rsp], -16),
+        mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+    ];
+    b0 = cb_rel(cb_ins(cb_new(), ins0), 4, REL_X64[#plt32], entry_target, -4);
+    b1 = cb_ins(b0, [rr(OP[#mov_rr], REG[#rdi], REG[#rax]), ri(OP[#mov_ri32], REG[#r11], 231)]);
+    b2 = cb_ins(
+        cb_rt(b1, IR_RT_OS_CALLER, #rtSyscall6(#linuxX64, REG[#r11], [REG[#rdi]])),
+        [inst_zero(OP[#ud2])],
+    );
+    if !b2.ok { #encodeErr } else {
+        fn = X64CompiledFn(name: "_start", code: b2.code, relocs: b2.rels, ext_syms: b2.exts);
+        emit_elf64_rel_obj(compose_compiled_fns_spec("crt_free_start.o", [fn], [], [], [], []))
+    }
+};
