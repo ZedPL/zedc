@@ -1,0 +1,238 @@
+//! Standalone native RTG regression suite for Delta-42 E526, E527, E528, E529 (`PortCaps = []`).
+//!
+//! Covers:
+//! - E526: single-rounded IEEE-754 f64 FMA in AVX2 (`#vfmadd231pd`) and NEON (`#fmla2d`) simulators.
+//! - E527: SIMD vector loop builders (`ir_vec`, `ir_reduce_evl`) verified via `ir_sim` for lengths `0..=9`.
+//! - E528: `quant_simd` CLIF builders have real loops, defined SSA values, wrapping vs saturating fixed mul,
+//!   and `emit_qs` removes hardcoded fake `vcode`.
+//! - E529: MLIR unboxed `f64` inequality (`ne`) emits `arith.cmpf une`, keeping `oeq` for `eq`.
+
+PortCaps = [];
+
+import codegen.mlir.primitive.{MlirArg};
+import codegen.mlir.scalar_unbox.{scalar_ty_tag, try_emit_unboxed_eval};
+import codegen.quant_simd.emit_qs.{contains_fpu_op, contains_hw_div_op, inspect_quant_kernel_codegen};
+import codegen.quant_simd.ir_bits_i8.{build_i8_wide_dot_ir};
+import codegen.quant_simd.ir_fixed.{build_fixed_simd_binop_ir};
+import codegen.quant_simd.ir_i1.{build_i1_xnor_dot_ir};
+import codegen.quant_simd.ir_lut.{build_quant_lut_dot_ir};
+import codegen.quant_simd.ir_lut_matvec.{build_quant_lut_matvec_ir};
+import codegen.quant_simd.plan.{quant_kernel_plan_new};
+import codegen.quant_simd.types.{fixed_q16_16, fixed_q1_15};
+import codegen.s2_core.bits.{str_contains};
+import codegen.s2_core.clif.{ClifFunc, clif_render_func};
+import codegen.simd.ir_reduce_evl.{build_canonical_tree_reduce_ir, build_masked_evl_ir};
+import codegen.simd.ir_vec.{build_axpy_ir, build_map_affine_ir, build_stencil_1d_ir};
+import codegen.simd.tests.ir_sim.{run_simd_ir};
+import opt.simd_packed_blitz.avx2_vec_codegen.{emit_avx2_packed_kernel, sim_avx2_packed_kernel};
+import opt.simd_packed_blitz.neon_vec_codegen.{emit_neon_packed_kernel, sim_neon_packed_kernel};
+import opt.simd_packed_blitz.packed_sr_ir.{PackedLoopDesc, SimdTarget, plan_packed_loop_sr, sr_get_f};
+
+local mk_f64_dot_desc(tgt: SimdTarget, n: int) -> PackedLoopDesc = PackedLoopDesc(
+    kernel: #kDot,
+    elem: #elemF64,
+    target: tgt,
+    n:,
+    m_dim: 0,
+    k_dim: 0,
+    n_dim: 0,
+    stride_a: 1,
+    stride_b: 1,
+    stride_c: 1,
+    elem_rc: 0,
+    aliased_out: false,
+    is_cryptosafe: false,
+    allow_approx: true,
+    force_fma: true,
+    hoist_rc_drop_unsafe: false,
+);
+
+local test_e526_fma_single_round() -> int {
+    e = 1.0 + 1.0 / 134217728.0;
+    expected = 1.0 / 67108864.0 + 1.0 / 18014398509481984.0;
+    // Negative control: double-rounded `e * e + (-1.0)` must differ from single-rounded FMA.
+    if e * e + -1.0 == expected { 101 } else {
+        a = [-1.0, 0.0, 0.0, 0.0, e, 0.0, 0.0, 0.0];
+        b = [1.0, 0.0, 0.0, 0.0, e, 0.0, 0.0, 0.0];
+        p_avx = plan_packed_loop_sr(mk_f64_dot_desc(#isaAvx2, 8));
+        img_avx = emit_avx2_packed_kernel(p_avx);
+        out_avx = sim_avx2_packed_kernel(img_avx, p_avx, a, b, []);
+        avx_v = sr_get_f(out_avx.acc, 0);
+        // NEON uses 2-lane f64 vectors, so put -1 and e in lane 0 of iterations 0 and 1 (indices 0 and 2).
+        a_n = [-1.0, 0.0, e, 0.0, 0.0, 0.0, 0.0, 0.0];
+        b_n = [1.0, 0.0, e, 0.0, 0.0, 0.0, 0.0, 0.0];
+        p_neo = plan_packed_loop_sr(mk_f64_dot_desc(#isaNeon, 8));
+        img_neo = emit_neon_packed_kernel(p_neo);
+        out_neo = sim_neon_packed_kernel(img_neo, p_neo, a_n, b_n, []);
+        neo_v = sr_get_f(out_neo.acc, 0);
+        if !out_avx.ok || avx_v != expected { 102 } else if !out_neo.ok || neo_v != expected { 103 } else {
+            0
+        }
+    }
+}
+
+local seq_arr(n: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o' = o.push((i + 1) * 10);
+}.o;
+
+local check_arr_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while ok && i < a.len;
+        ok' = a[i] == b[i];
+    }.ok
+};
+
+local check_all_written(w: [bool]) -> bool = loop i {
+    initial .ok = true;
+    while ok && i < w.len;
+    ok' = w[i];
+}.ok;
+
+local test_e527_simd_vec_builders() -> int {
+    f_map64 = build_map_affine_ir("m64", #i64, 2, 1);
+    f_ax64 = build_axpy_ir("a64", #i64);
+    f_st64 = build_stencil_1d_ir("s64", #i64, 1, 2, 1);
+    f_red64 = build_canonical_tree_reduce_ir("r64", #i64);
+    f_evl64 = build_masked_evl_ir("e64", #i64, 3);
+    f_red32 = build_canonical_tree_reduce_ir("r32", #i32);
+    f_evl32 = build_masked_evl_ir("e32", #i32, 3);
+    rc = loop n {
+        initial .err = 0;
+        while err == 0 && n <= 9;
+        src = seq_arr(n);
+        rhs = loop i {
+            initial .o: [int] = [];
+            while i < n;
+            o' = o.push(i + 1);
+        }.o;
+        st_m = run_simd_ir(f_map64, src, [], n, 0, 8);
+        exp_m = loop i {
+            initial .o: [int] = [];
+            while i < n;
+            o' = o.push(2 * src[i] + 1);
+        }.o;
+        st_a = run_simd_ir(f_ax64, src, rhs, n, 7, 8);
+        exp_a = loop i {
+            initial .o: [int] = [];
+            while i < n;
+            o' = o.push(7 * src[i] + rhs[i]);
+        }.o;
+        st_s = run_simd_ir(f_st64, src, [], n, 0, 8);
+        exp_s = loop i {
+            initial .o: [int] = [];
+            while i < n;
+            l = if i == 0 then src[0] else src[i - 1];
+            c = src[i];
+            r = if i + 1 >= n then src[n - 1] else src[i + 1];
+            o' = o.push(l + 2 * c + r);
+        }.o;
+        st_r = run_simd_ir(f_red64, src, [], n, 0, 8);
+        exp_r = loop i {
+            initial .s = 0;
+            while i < n;
+            s' = s + src[i];
+        }.s;
+        st_e = run_simd_ir(f_evl64, src, [], n, 0, 8);
+        exp_e = loop i {
+            initial .o: [int] = [];
+            while i < n;
+            o' = o.push(3 * src[i]);
+        }.o;
+        st_r32 = run_simd_ir(f_red32, src, [], n, 0, 4);
+        st_e32 = run_simd_ir(f_evl32, src, [], n, 0, 4);
+        if st_m.oob || !check_all_written(st_m.written[2]) || !check_arr_eq(st_m.mem[2], exp_m) {
+            err' = 201;
+        } else if st_a.oob || !check_all_written(st_a.written[2]) || !check_arr_eq(st_a.mem[2], exp_a) {
+            err' = 202;
+        } else if st_s.oob || !check_all_written(st_s.written[2]) || !check_arr_eq(st_s.mem[2], exp_s) {
+            err' = 203;
+        } else if st_r.oob || st_r.ret != exp_r || st_r32.oob || st_r32.ret != exp_r {
+            err' = 204;
+        } else if st_e.oob
+            || !check_all_written(st_e.written[2])
+            || !check_arr_eq(st_e.mem[2], exp_e)
+            || st_e32.oob
+            || !check_all_written(st_e32.written[2])
+            || !check_arr_eq(st_e32.mem[2], exp_e) {
+            err' = 205;
+        };
+    }.err;
+    // Negative control: corrupting expected output must fail check_arr_eq.
+    if rc != 0 { rc } else if check_arr_eq([21, 41], [10, 41]) { 206 } else { 0 }
+}
+
+local clif_has_loop_structure(f: ClifFunc) -> bool {
+    txt = clif_render_func(f);
+    str_contains(txt, "brif ") && str_contains(txt, "icmp ")
+}
+
+local test_e528_quant_simd_ir_and_inspect() -> int {
+    f_l2 = build_quant_lut_dot_ir("ql2", #t158Pair);
+    f_l4 = build_quant_lut_dot_ir("ql4", #i4);
+    f_mv = build_quant_lut_matvec_ir("qmv");
+    f_i8 = build_i8_wide_dot_ir("qi8", #unsignedUnsigned);
+    f_i1 = build_i1_xnor_dot_ir("qi1");
+    f_fw = build_fixed_simd_binop_ir("qfw", fixed_q16_16(), #mul, #wrappingExact);
+    f_fs = build_fixed_simd_binop_ir("qfs", fixed_q1_15(), #mul, #saturating);
+    t_l2 = clif_render_func(f_l2);
+    t_l4 = clif_render_func(f_l4);
+    t_fw = clif_render_func(f_fw);
+    t_fs = clif_render_func(f_fs);
+    if !clif_has_loop_structure(f_l2)
+        || !clif_has_loop_structure(f_l4)
+        || !clif_has_loop_structure(f_mv)
+        || !clif_has_loop_structure(f_i8)
+        || !clif_has_loop_structure(f_i1)
+        || !clif_has_loop_structure(f_fw) { 301 } else if !str_contains(t_l2, "byte_off = ")
+        || !str_contains(t_l2, "lut_even = ")
+        || !str_contains(t_l2, "lut_odd = ")
+        || !str_contains(t_l4, "lut_nib = ") { 302 } else if str_contains(t_fw, "snarrow")
+        || !str_contains(t_fs, "snarrow") { 303 } else {
+        insp_ok = match quant_kernel_plan_new(
+            "q_uu",
+            #x8664Avx2,
+            #int8WideDot(#unsignedUnsigned, false),
+            false,
+            true,
+        ) {
+            #ok(p) -> match inspect_quant_kernel_codegen(p, #speed) {
+                #ok(rep) -> rep.vcode == ""
+                    && !rep.has_vnni_or_sdot_vcode
+                    && !rep.has_fpu_op
+                    && !rep.has_hw_div_op,
+                #err(_) -> false,
+            },
+            #err(_) -> false,
+        };
+        // Negative controls for FPU/div detection.
+        neg_ok = contains_fpu_op("  v1 = fadd.f64 v0, v0", "")
+            && contains_hw_div_op("  v1 = sdiv v0, v1", "");
+        if !insp_ok { 304 } else if !neg_ok { 305 } else { 0 }
+    }
+}
+
+local test_e529_mlir_f64_ne_une() -> int {
+    f64_ty = scalar_ty_tag(#f64);
+    bool_ty = scalar_ty_tag(#bool);
+    tys = [f64_ty, f64_ty, bool_ty];
+    args: [MlirArg] = [#reg(0), #reg(1)];
+    ne_txt = match try_emit_unboxed_eval("", 0, tys, 2, "ne", args) { #some((s, _)) -> s, #none -> "" };
+    eq_txt = match try_emit_unboxed_eval("", 0, tys, 2, "eq", args) { #some((s, _)) -> s, #none -> "" };
+    if !str_contains(ne_txt, "arith.cmpf une,") { 401 } else if str_contains(ne_txt, "arith.cmpf one,") {
+        402
+    } else if !str_contains(eq_txt, "arith.cmpf oeq,") { 403 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_e526_fma_single_round();
+    if r1 != 0 { r1 } else {
+        r2 = test_e527_simd_vec_builders();
+        if r2 != 0 { r2 } else {
+            r3 = test_e528_quant_simd_ir_and_inspect();
+            if r3 != 0 { r3 } else { test_e529_mlir_f64_ne_une() }
+        }
+    }
+}
