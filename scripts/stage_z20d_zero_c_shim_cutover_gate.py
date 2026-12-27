@@ -100,7 +100,15 @@ Z20A_ARCHIVE_ZED_UNITS: tuple[
         "z14_coll_clo_io.o",
         "zed/prelude/rt_exports_s1_coll/s1_coll_clo_io_abi.zed",
         True,
-        (),
+        (
+            ("s1_argc", "s1_rtk_argc"),
+            ("s1_flush_stdout", "s1_rtk_flush_stdout"),
+            ("s1_clock_now", "s1_rtk_clock_now"),
+            ("s1_io_read_file", "s1_rtk_io_read_file"),
+            ("s1_io_write_file", "s1_rtk_io_write_file"),
+            ("s1_fs_file_exists", "s1_rtk_fs_file_exists"),
+            ("s1_fs_read_file", "s1_rtk_fs_read_file"),
+        ),
         ("sys_retry",),
     ),
     (
@@ -128,10 +136,7 @@ Z20A_ARCHIVE_ZED_UNITS: tuple[
         "z15_num_bytes_any.o",
         "zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed",
         True,
-        (
-            ("s1_const_cache_get", "s1_rtk_const_cache_get"),
-            ("s1_const_cache_put", "s1_rtk_const_cache_put"),
-        ),
+        (),
         ("ba_fl", "ba_ld", "ba_ok", "ba_st"),
     ),
     (
@@ -195,6 +200,41 @@ Z17_ECS_ARCHIVE_UNITS: tuple[
         (),
         (),
     ),
+    (
+        "z17_ecs_cabi_p1.o",
+        "zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_cabi_p1.zed",
+        True,
+        (),
+        (),
+    ),
+    (
+        "z17_ecs_cabi_p2.o",
+        "zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_cabi_p2.zed",
+        True,
+        (),
+        (),
+    ),
+    (
+        "z17_ecs_cabi_p34.o",
+        "zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_cabi_p34.zed",
+        True,
+        (),
+        (),
+    ),
+)
+
+SHOWCASE_RTK_ECS_REDEFS: tuple[str, ...] = (
+    "s1_arr_f32_new",
+    "s1_arr_f32_push_bits",
+    "s1_arr_f32_get_bits",
+    "s1_arr_f32_drop",
+    "s1_arr_unboxed_new",
+    "s1_arr_unboxed_elem_words",
+    "s1_arr_unboxed_drop",
+    "s1_arr_borrowed_acquire",
+    "s1_arr_borrowed_len",
+    "s1_arr_borrowed_byte_len",
+    "s1_arr_borrowed_release",
 )
 
 AUTO_DISCOVER_DIRS: tuple[tuple[str, str], ...] = (
@@ -647,7 +687,7 @@ def audit_z20d_and_ecs_sources(
 
     log_msg(
         f"[1/7] Style, non-circularity, purity & compiler checks PASS "
-        f"(z20d_ecs_dense_showcase_app.zed <=250L + 4 rt_exports_s1_ecs/ ABI units <=500L, "
+        f"(z20d_ecs_dense_showcase_app.zed <=250L + {len(Z17_ECS_ARCHIVE_UNITS)} rt_exports_s1_ecs/ ABI units <=500L, "
         f"<=110C, <=80L/fn, PortCaps=[], fmt --check, stage2_latest"
         f"{' + stage2_v21_s0' if v21_ok else ''})",
         json_mode=json_mode,
@@ -914,7 +954,7 @@ def build_full_unified_archive(
     )
     log_msg(
         f"[2/7] Built zero-duplicate {archive_a.name} ({archive_a.stat().st_size} bytes, "
-        f"{len(member_names)} members [15 Z20a + 4 Z17 ECS + {len(opt_units)} auto-discovered: {opt_summary}], "
+        f"{len(member_names)} members [15 Z20a + {len(Z17_ECS_ARCHIVE_UNITS)} Z17 ECS + {len(opt_units)} auto-discovered: {opt_summary}], "
         f"{len(defined_set)} unique globals, {s1_count} s1_*/g_s1_* exports, "
         f"0 duplicates, 0 internal undefs, 0 C-shim/libc undefs) + {start_o.name} ({start_o.stat().st_size}B)",
         json_mode=json_mode,
@@ -1752,14 +1792,24 @@ def main() -> int:
         unresolved = sorted(set(app_undefs) - defined_all)
         if unresolved:
             raise RuntimeError(f"100% link closure failed: unresolved showcase undefs: {unresolved}")
+        # Remap legacy RtkMem-signature ECS calls in z20d_ecs_dense_showcase_app.o -> rtk_s1_*
+        # so exact s1_* symbols in libzed_rt_pure_full.a expose true rt_shim_ecs_v091.h C ABI (Q428).
+        redef_app = ["objcopy"]
+        for sym in SHOWCASE_RTK_ECS_REDEFS:
+            redef_app.extend(["--redefine-sym", f"{sym}=rtk_{sym}"])
+        redef_app.append(str(app_o))
+        run_cmd(redef_app, cwd=repo_root)
         log_msg(
             f"[5/7] Compiled {app_zed.name}: {app_o.stat().st_size}B, "
-            f"{len(app_undefs)} total undefs (standard Map/Set/BigInt/closures/CLI + all 4 ECS/ABA/@dense "
+            f"{len(app_undefs)} total undefs (standard Map/Set/BigInt/closures/CLI + all ECS/ABA/@dense "
             f"archive members), 100% link closure",
             json_mode=json_mode,
         )
 
         # 6. Link via BOTH ld AND ld.lld -static -nostdlib (normal + --whole-archive, NO -z muldefs!)
+        mapped_showcase = tuple(
+            f"rtk_{s}" if s in SHOWCASE_RTK_ECS_REDEFS else s for s in REQUIRED_SHOWCASE_UNDEFS
+        )
         base_req_syms = (
             "_start",
             "zed_main",
@@ -1768,10 +1818,11 @@ def main() -> int:
             "s1_init_argv",
             "s1_verify_live_zero",
             "s1_int_return_main",
-            *REQUIRED_SHOWCASE_UNDEFS,
+            *mapped_showcase,
         )
         whole_req_syms = (
             *base_req_syms,
+            *SHOWCASE_RTK_ECS_REDEFS,
             *REQUIRED_MCP_TTY_SYMS,
             *REQUIRED_ECS_GEN_DENSE_SYMS,
             "s1_bi_cmp_i64_cc",
@@ -1852,6 +1903,36 @@ def main() -> int:
             cwd=repo_root,
         )
         exec_live_env(leak_exe, [], 86, "")
+
+        # Q428 live C-ABI proof directly against libzed_rt_pure_full.a (ZERO rt_shim.c!)
+        cc_bin = shutil.which(os.environ.get("CC", "cc"))
+        if cc_bin is not None:
+            c_ecs = work_dir / "z20d_q428_c_caller.c"
+            c_ecs_bin = work_dir / "z20d_q428_c_caller"
+            c_ecs.write_text(
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                "extern int64_t s1_arr_f32_new(int64_t cap);\n"
+                "extern int64_t s1_arr_f32_push_bits(int64_t a, int64_t bits);\n"
+                "extern int64_t s1_arr_f32_get_bits(int64_t a, int64_t idx);\n"
+                "extern int64_t s1_arr_f32_backing_bytes(int64_t a);\n"
+                "extern void s1_arr_f32_drop(int64_t a);\n"
+                "extern int64_t s1_rc_live_objects(void);\n"
+                "int main(void) {\n"
+                "    int64_t a = s1_arr_f32_new(4);\n"
+                "    a = s1_arr_f32_push_bits(a, 0x3f800000);\n"
+                "    printf(\"pushed\\n%08x\\n%lld\\n\",\n"
+                "           (unsigned)s1_arr_f32_get_bits(a, 0),\n"
+                "           (long long)s1_arr_f32_backing_bytes(a));\n"
+                "    s1_arr_f32_drop(a);\n"
+                "    return s1_rc_live_objects() == 0 ? 0 : 86;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            run_cmd([cc_bin, "-O1", "-no-pie", str(c_ecs), str(archive_a), "-o", str(c_ecs_bin)], cwd=repo_root)
+            q428_proc = run_cmd([str(c_ecs_bin)], cwd=repo_root)
+            if q428_proc.stdout != "pushed\n3f800000\n16\n":
+                raise RuntimeError(f"Q428 C caller against libzed_rt_pure_full.a mismatch: {q428_proc.stdout!r}")
 
         hw_proof: dict[str, Any] = {
             "passed": True,

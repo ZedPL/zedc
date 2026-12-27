@@ -60,6 +60,9 @@ ECS_ARCHIVE_UNITS: tuple[str, ...] = (
     "s1_ecs_v091_unboxed",
     "s1_ecs_v091_aux",
     "s1_ecs_v091_gen_dense",
+    "s1_ecs_v091_cabi_p1",
+    "s1_ecs_v091_cabi_p2",
+    "s1_ecs_v091_cabi_p34",
 )
 
 NON_CIRCULAR_UNITS: tuple[str, ...] = (
@@ -67,6 +70,9 @@ NON_CIRCULAR_UNITS: tuple[str, ...] = (
     "s1_ecs_v091_unboxed",
     "s1_ecs_v091_aux",
     "s1_ecs_v091_gen_dense",
+    "s1_ecs_v091_cabi_p1",
+    "s1_ecs_v091_cabi_p2",
+    "s1_ecs_v091_cabi_p34",
     "s1_ecs_v091_hw_harness",
 )
 
@@ -75,10 +81,28 @@ STYLE_LINE_LIMITS: dict[str, int] = {
     "s1_ecs_v091_unboxed.zed": 500,
     "s1_ecs_v091_aux.zed": 500,
     "s1_ecs_v091_gen_dense.zed": 500,
+    "s1_ecs_v091_cabi_p1.zed": 500,
+    "s1_ecs_v091_cabi_p2.zed": 500,
+    "s1_ecs_v091_cabi_p34.zed": 500,
     "s1_ecs_v091_hw_harness.zed": 500,
     "s1_ecs_v091_elf_glue.zed": 500,
     "s1_ecs_v091_rtg_tests.zed": 480,
 }
+
+Z17_START_RTK_REDEFS: tuple[str, ...] = (
+    "s1_arr_f32_new",
+    "s1_arr_f32_push_bits",
+    "s1_arr_f32_get_bits",
+    "s1_arr_f32_backing_bytes",
+    "s1_arr_f32_drop",
+    "s1_arr_unboxed_new",
+    "s1_arr_unboxed_elem_words",
+    "s1_arr_unboxed_drop",
+    "s1_arr_borrowed_acquire",
+    "s1_arr_borrowed_len",
+    "s1_arr_borrowed_byte_len",
+    "s1_arr_borrowed_release",
+)
 
 REQUIRED_EXTRA_GEN_DENSE_SYMS: tuple[str, ...] = (
     "s1_ecs_mem_init",
@@ -126,23 +150,23 @@ REQUIRED_LINKED_EXE_SYMS: tuple[str, ...] = (
     "z17_hw_banner",
     "zed_main",
     "ecs_hw_run",
-    # Member 1: s1_ecs_v091_abi.o
+    # Member 1: s1_ecs_v091_abi.o (RtkMem core)
     "s1_ecs_mem_init",
-    "s1_arr_f32_new",
-    "s1_arr_f32_push_bits",
-    "s1_arr_f32_get_bits",
-    "s1_arr_f32_backing_bytes",
-    "s1_arr_f32_drop",
+    "rtk_s1_arr_f32_new",
+    "rtk_s1_arr_f32_push_bits",
+    "rtk_s1_arr_f32_get_bits",
+    "rtk_s1_arr_f32_backing_bytes",
+    "rtk_s1_arr_f32_drop",
     "s1_ecs_verify_live_zero",
     # Member 2: s1_ecs_v091_unboxed.o
-    "s1_arr_unboxed_new",
-    "s1_arr_unboxed_elem_words",
-    "s1_arr_unboxed_drop",
+    "rtk_s1_arr_unboxed_new",
+    "rtk_s1_arr_unboxed_elem_words",
+    "rtk_s1_arr_unboxed_drop",
     # Member 3: s1_ecs_v091_aux.o
-    "s1_arr_borrowed_len",
-    "s1_arr_borrowed_byte_len",
-    "s1_arr_borrowed_acquire",
-    "s1_arr_borrowed_release",
+    "rtk_s1_arr_borrowed_len",
+    "rtk_s1_arr_borrowed_byte_len",
+    "rtk_s1_arr_borrowed_acquire",
+    "rtk_s1_arr_borrowed_release",
     # Member 4: s1_ecs_v091_gen_dense.o
     "s1_ecs_dense_guard_words",
     "s1_ecs_dense_alloc_words",
@@ -494,9 +518,11 @@ def gate_compile_and_pack_ecs_archive(
     bad_undef = sorted(s for s in undef_syms if is_forbidden_sym(s))
     if bad_undef:
         raise RuntimeError(f"{archive_path} has forbidden C-shim/libc undefs: {bad_undef}")
-    hdr_self_undef = sorted(s for s in undef_syms if s in set(api_syms) or s in set(static_syms))
+    hdr_self_undef = sorted(
+        s for s in (undef_syms - set(arch_sym_owners.keys())) if s in set(api_syms) or s in set(static_syms)
+    )
     if hdr_self_undef:
-        raise RuntimeError(f"{archive_path} depends on C-header ECS symbols: {hdr_self_undef}")
+        raise RuntimeError(f"{archive_path} depends on external C-header ECS symbols: {hdr_self_undef}")
 
     # Compile standalone pure-Zed HW harness + ELF glue module to prove every .zed unit emits ELF64 .o
     harness_o = work_dir / "z17_hw_harness.o"
@@ -511,8 +537,8 @@ def gate_compile_and_pack_ecs_archive(
     )
 
     print(
-        f"[3/7] Compiled & packed {archive_path} ({archive_path.stat().st_size} bytes, "
-        f"4 pure-Zed units, {len(arch_sym_owners)} unique globals, 0 duplicates): "
+        f"[3/8] Compiled & packed {archive_path} ({archive_path.stat().st_size} bytes, "
+        f"{len(ECS_ARCHIVE_UNITS)} pure-Zed units, {len(arch_sym_owners)} unique globals, 0 duplicates): "
         f"100% coverage {len(api_syms)}/{len(api_syms)} S1_ECS_V091_API + "
         f"{len(static_syms)}/{len(static_syms)} static inline + "
         f"{len(REQUIRED_EXTRA_GEN_DENSE_SYMS)}/{len(REQUIRED_EXTRA_GEN_DENSE_SYMS)} ABA/@dense symbols "
@@ -523,8 +549,8 @@ def gate_compile_and_pack_ecs_archive(
 
 def gate_generate_pure_zed_start_obj(
     repo_root: Path, compiler: Path, work_dir: Path, start_o: Path
-) -> bytes:
-    """Executes pure-Zed `s1_ecs_v091_elf_glue.zed` via `stage2_latest run` (ZERO cc/as/.c!)."""
+) -> tuple[bytes, Path]:
+    """Executes pure-Zed `s1_ecs_v091_elf_glue.zed` + Tier-0 prims via `stage2_latest run` (ZERO cc/as!)."""
     glue_zed = repo_root / "zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_elf_glue.zed"
     runner_zed = work_dir / "z17_glue_runner.zed"
     runner_zed.write_text(
@@ -546,6 +572,53 @@ def gate_generate_pure_zed_start_obj(
     obj_bytes = raw[:-1]
     start_o.write_bytes(obj_bytes)
 
+    # Remap legacy RtkMem calls in z17_start_rt.o to rtk_s1_* (exact s1_* now have true C ABI per Q428).
+    redef_cmd = ["objcopy"]
+    for sym in Z17_START_RTK_REDEFS:
+        redef_cmd.extend(["--redefine-sym", f"{sym}=rtk_{sym}"])
+    redef_cmd.append(str(start_o))
+    run_cmd(redef_cmd, cwd=repo_root)
+
+    # Emit pure-Zed Tier-0 raw load/store/state prims for C-ABI whole-archive link (ZERO cc/as/.c!).
+    stubs_zed = repo_root / "zed/prelude/rt_unified_pure/rt_unified_elf_stubs.zed"
+    stubs_txt = stubs_zed.read_text(encoding="utf-8")
+    m_len = re.search(r"Z20A_PRIMS_OBJ_BYTES\s*=\s*(\d+)\s*;", stubs_txt)
+    if not m_len:
+        raise RuntimeError("missing Z20A_PRIMS_OBJ_BYTES in rt_unified_elf_stubs.zed")
+    prims_len = int(m_len.group(1))
+    prims_runner = work_dir / "z17_prims_runner.zed"
+    prims_runner.write_text(
+        stubs_txt + "\nmain() -> int = emit_z20a_prims_obj_packed();\n",
+        encoding="utf-8",
+    )
+    pproc = run_cmd([str(compiler), "run", str(prims_runner)], cwd=repo_root)
+    pline = pproc.stdout.strip()
+    if not pline.startswith("ok: main() => "):
+        raise RuntimeError(f"unexpected pure-Zed prims emitter output: {pline!r}")
+    pval = int(pline.split("=>", 1)[1].strip())
+    praw = pval.to_bytes((pval.bit_length() + 7) // 8, "little")
+    if len(praw) < prims_len + 1 or praw[-1] != 1:
+        raise RuntimeError(f"invalid MSB sentinel in pure-Zed prims .o (len={len(praw)})")
+    prims_o = work_dir / "z17_tier0_prims.o"
+    prims_o.write_bytes(praw[:prims_len])
+    prims_loc_o = work_dir / "z17_tier0_prims_for_start.o"
+    shutil.copy2(prims_o, prims_loc_o)
+    loc_syscalls = work_dir / "z17_prims_syscalls.loc"
+    loc_syscalls.write_text(
+        "\n".join(
+            (
+                "__rt_syscall6",
+                "__rt_sys_mmap",
+                "__rt_sys_munmap",
+                "__rt_sys_write",
+                "__rt_sys_exit_group",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    run_cmd(["objcopy", f"--localize-symbols={loc_syscalls}", str(prims_loc_o)], cwd=repo_root)
+
     hdr = run_cmd(["readelf", "-h", str(start_o)]).stdout
     for tok in ("ELF64", "REL (Relocatable file)", "X86-64"):
         if tok not in hdr:
@@ -561,10 +634,10 @@ def gate_generate_pure_zed_start_obj(
             raise RuntimeError(f"{start_o} missing required pure-Zed CRT/syscall symbol {req!r}")
 
     print(
-        f"[4/7] Generated pure-Zed CRT-free _start + syscall .o: {start_o} "
-        f"({len(obj_bytes)} bytes, ZERO cc / ZERO as / ZERO .c files)"
+        f"[4/8] Generated pure-Zed CRT-free _start + syscall .o ({len(obj_bytes)}B) "
+        f"+ Tier-0 prims .o ({prims_len}B) (ZERO cc / ZERO as / ZERO .c files)"
     )
-    return obj_bytes
+    return obj_bytes, prims_loc_o
 
 
 def verify_static_ecs_elf(
@@ -623,6 +696,7 @@ def verify_static_ecs_elf(
 def gate_link_and_exec_live(
     repo_root: Path,
     start_o: Path,
+    prims_loc_o: Path,
     harness_o: Path,
     archive_path: Path,
     all_hdr_syms: tuple[str, ...],
@@ -630,7 +704,7 @@ def gate_link_and_exec_live(
     targets: list[tuple[str, list[str], Path, tuple[str, ...]]] = [
         (
             "ld",
-            ["ld", "-static", "-nostdlib", str(start_o), str(harness_o), str(archive_path)],
+            ["ld", "-static", "-nostdlib", str(start_o), str(harness_o), str(archive_path), str(prims_loc_o)],
             Path("/tmp/z17_pure_ecs_hw"),
             REQUIRED_LINKED_EXE_SYMS,
         ),
@@ -645,6 +719,7 @@ def gate_link_and_exec_live(
                 "--whole-archive",
                 str(archive_path),
                 "--no-whole-archive",
+                str(prims_loc_o),
             ],
             Path("/tmp/z17_pure_ecs_hw_whole"),
             (*REQUIRED_LINKED_EXE_SYMS, *all_hdr_syms),
@@ -654,7 +729,15 @@ def gate_link_and_exec_live(
         targets.append(
             (
                 "ld.lld",
-                ["ld.lld", "-static", "-nostdlib", str(start_o), str(harness_o), str(archive_path)],
+                [
+                    "ld.lld",
+                    "-static",
+                    "-nostdlib",
+                    str(start_o),
+                    str(harness_o),
+                    str(archive_path),
+                    str(prims_loc_o),
+                ],
                 Path("/tmp/z17_pure_ecs_hw_lld"),
                 REQUIRED_LINKED_EXE_SYMS,
             )
@@ -764,8 +847,268 @@ def gate_native_rtg_suite(
     if "leak" in (res.stdout + res.stderr).lower():
         raise RuntimeError(f"RTG leak diagnostic detected:\n{res.stdout}\n{res.stderr}")
     print(
-        "[7/7] Native RTG suite s1_ecs_v091_rtg_tests.zed PASS "
+        "[7/8] Native RTG suite s1_ecs_v091_rtg_tests.zed PASS "
         "(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, 7/7 suites, rc=0, live=0, 0 leaks)"
+    )
+
+
+def gate_c_header_caller_abi_parity(
+    repo_root: Path, compiler: Path, cc_bin: str, work_dir: Path, archive_path: Path
+) -> None:
+    """Q428: Compiles a real C99 caller directly from `rt_shim_ecs_v091.h` prototypes, runs it against
+    `rt_shim.c` AND links the EXACT SAME `.o` against the pure-Zed ECS archive (ZERO `rt_shim.c`!),
+    asserting byte-for-byte identical output (`pushed`, `3f800000`, `16`, Pillars 1-4, `live=0`)."""
+    hdr_path = repo_root / "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h"
+    hdr_txt = hdr_path.read_text(encoding="utf-8")
+    # Extract every S1_ECS_V091_API prototype directly from rt_shim_ecs_v091.h so signatures can never drift.
+    proto_rx = re.compile(r"S1_ECS_V091_API\s+([^{;]+?)\s*\{", re.DOTALL)
+    protos = [
+        "extern " + re.sub(r"\s+", " ", m.group(1)).strip() + ";"
+        for m in proto_rx.finditer(hdr_txt)
+    ]
+    if len(protos) != 28:
+        raise RuntimeError(f"Q428 header parser expected 28 API prototypes, got {len(protos)}")
+
+    caller_c = work_dir / "z17_c_header_caller.c"
+    caller_c.write_text(
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "typedef struct S1Word { int64_t tag; int64_t val; } S1Word;\n"
+        "typedef struct S1BorrowedSlice {\n"
+        "    const void *ptr; int64_t len; int64_t byte_len; int64_t view;\n"
+        "} S1BorrowedSlice;\n"
+        "extern int64_t s1_str_lit(const char *p, int64_t n);\n"
+        "extern int64_t s1_arr_empty(void);\n"
+        "extern int64_t s1_arr_push_rc(int64_t a, int64_t v, int64_t erc);\n"
+        "extern S1Word s1_arr_get_checked(int64_t a, int64_t idx, int64_t oob);\n"
+        "extern int64_t s1_rc_dup(int64_t p);\n"
+        "extern void s1_rc_drop(int64_t p);\n"
+        "extern int64_t s1_int_add_slow(int64_t a, int64_t b);\n"
+        "extern int64_t s1_rc_live_objects(void);\n"
+        + "\n".join(protos)
+        + "\n"
+        + r"""
+int main(int argc, char **argv) {
+    (void)argv;
+    /* Exact Q428 reproducer: s1_arr_f32_new(4) -> push 0x3f800000 -> get -> backing_bytes */
+    int64_t a = s1_arr_f32_new(4);
+    a = s1_arr_f32_push_bits(a, 0x3f800000);
+    printf("pushed\n");
+    printf("%08x\n", (unsigned)s1_arr_f32_get_bits(a, 0));
+    printf("%lld\n", (long long)s1_arr_f32_backing_bytes(a));
+    /* Pillar 1 CoW + f64 conversion + checked get + from_f64_words */
+    a = s1_arr_f32_push_f64_bits(a, 0x4004000000000000LL);
+    s1_rc_dup(a);
+    S1Word cw = s1_arr_f32_set_bits(a, 0, 0x40000000, 999);
+    S1Word gc = s1_arr_f32_get_checked_bits(cw.val, 0, 999);
+    S1Word goob = s1_arr_f32_get_checked_bits(cw.val, 9, 999);
+    int64_t ws[2] = {0x3ff0000000000000LL, 0x4004000000000000LL};
+    int64_t fw = s1_arr_f32_from_f64_words(ws, 2);
+    printf("p1=%08x,%08x,%lld,%lld,%08x,%lld\n",
+           (unsigned)s1_arr_f32_get_bits(a, 0),
+           (unsigned)gc.val,
+           (long long)goob.tag,
+           (long long)s1_arr_f32_get_f64_bits(fw, 1),
+           (unsigned)s1_arr_f32_get_bits(fw, 0),
+           (long long)s1_arr_f32_backing_bytes(fw));
+    s1_arr_f32_drop(cw.val);
+    s1_arr_f32_drop(fw);
+    /* Pillar 4 borrowed slice on packed [f32] (dereferences real C float* + sret struct!) */
+    S1BorrowedSlice fsl = s1_arr_borrowed_slice(a);
+    const float *fp = (const float *)fsl.ptr;
+    printf("p4_f32=%lld,%lld,%.1f,%.1f\n",
+           (long long)fsl.len, (long long)fsl.byte_len, (double)fp[0], (double)fp[1]);
+    s1_arr_borrowed_release(a, fsl.view);
+    s1_arr_f32_drop(a);
+    /* Pillar 2 @unboxed inline structs + BigInt fields (Q429.2) */
+    int64_t u = s1_arr_unboxed_new(2, 2);
+    int64_t bi1 = s1_int_add_slow(9223372036854775807LL, 1);
+    int64_t bi2 = s1_int_add_slow(9223372036854775807LL, 2);
+    int64_t e0[2] = {bi1, 42};
+    u = s1_arr_unboxed_push_n(u, 2, e0);
+    s1_rc_dup(u);
+    S1Word uc = s1_arr_unboxed_set_field(u, 0, 2, 1, 99, 999);
+    S1Word u2 = s1_arr_unboxed_set_field(uc.val, 0, 2, 0, bi2, 999);
+    S1Word gf = s1_arr_unboxed_get_field(u, 0, 2, 1, 999);
+    S1Word gf2 = s1_arr_unboxed_get_field(u2.val, 0, 2, 1, 999);
+    int64_t e1[2] = {7, 8};
+    S1Word ue = s1_arr_unboxed_set_elem(u2.val, 0, 2, e1, 999);
+    printf("p2=%lld,%lld,%lld\n",
+           (long long)gf.val, (long long)gf2.val,
+           (long long)s1_arr_unboxed_get_field(ue.val, 0, 2, 0, 999).val);
+    s1_arr_unboxed_drop(ue.val);
+    s1_arr_unboxed_drop(u);
+    /* Pillar 3 swap-out take/put/restore on flat (len >= 3) array */
+    int64_t in0 = s1_arr_push_rc(s1_arr_empty(), 123, 0);
+    int64_t in1 = s1_arr_push_rc(s1_arr_empty(), 456, 0);
+    int64_t in2 = s1_arr_push_rc(s1_arr_empty(), 789, 0);
+    int64_t outer = s1_arr_push_rc(s1_arr_empty(), in0, 1);
+    outer = s1_arr_push_rc(outer, in1, 1);
+    outer = s1_arr_push_rc(outer, in2, 1);
+    int64_t taken = -1;
+    S1Word tw = s1_arr_take_slot(outer, 0, 999, &taken);
+    if (argc > 1) {
+        /* Q429.3 Zed fix check: second owner arrives after take -> put_slot closes hole! */
+        s1_rc_dup(outer);
+        S1Word pw = s1_arr_put_slot(outer, 0, tw.val, taken, 999, 1);
+        S1Word rd = s1_arr_get_checked(outer, 0, 999);
+        int64_t iv = rd.val != 0 ? s1_arr_get_checked(rd.val, 0, 999).val : -1;
+        s1_rc_drop(rd.val);
+        s1_rc_drop(pw.val);
+        s1_rc_drop(outer);
+        printf("q429_3=%lld,%lld\n", (long long)(pw.val == outer ? 1 : 0), (long long)iv);
+    } else {
+        S1Word pw = s1_arr_put_slot(outer, 0, tw.val, taken, 999, 1);
+        S1Word rd = s1_arr_get_checked(pw.val, 0, 999);
+        int64_t inner_val = s1_arr_get_checked(rd.val, 0, 999).val;
+        s1_rc_drop(rd.val);
+        s1_rc_drop(pw.val);
+        /* Pillar 4 borrowed bytes */
+        int64_t st = s1_str_lit("Zed!", 4);
+        const char *sp = (const char *)s1_bytes_borrowed_ptr(st);
+        printf("p3=%lld,%lld p4_str=%lld,%c%c\n",
+               (long long)taken, (long long)inner_val,
+               (long long)s1_bytes_borrowed_len(st), sp[0], sp[3]);
+        s1_rc_drop(st);
+    }
+    int64_t live = s1_rc_live_objects();
+    printf("live=%lld\n", (long long)live);
+    return live == 0 ? 0 : 86;
+}
+""",
+        encoding="utf-8",
+    )
+    caller_o = work_dir / "z17_c_header_caller.o"
+    run_cmd(
+        [cc_bin, "-O1", "-Wall", "-Wextra", "-Werror", "-c", str(caller_c), "-o", str(caller_o)],
+        cwd=repo_root,
+    )
+
+    # 1. C reference binary linked against rt_shim.o (compiled from rt_shim.c + rt_shim_ecs_v091.h)
+    c_str_lit_c = work_dir / "z17_c_ref_str_lit.c"
+    c_str_lit_c.write_text(
+        "#include <stdint.h>\n"
+        "extern int64_t s1_bytes_from_words(int64_t buf_ptr, int64_t len);\n"
+        "int64_t s1_str_lit(const char *p, int64_t n) {\n"
+        "    int64_t w[32];\n"
+        "    int64_t m = n < 0 ? 0 : (n > 32 ? 32 : n);\n"
+        "    for (int64_t i = 0; i < m; ++i) w[i] = (unsigned char)p[i];\n"
+        "    return s1_bytes_from_words((int64_t)(uintptr_t)w, m);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    c_str_lit_o = work_dir / "z17_c_ref_str_lit.o"
+    run_cmd([cc_bin, "-O1", "-c", str(c_str_lit_c), "-o", str(c_str_lit_o)], cwd=repo_root)
+    rt_shim_o = work_dir / "z17_host_rt_shim.o"
+    c_ref_bin = work_dir / "z17_c_ref_bin"
+    run_cmd(
+        [
+            cc_bin,
+            "-O1",
+            "-no-pie",
+            str(caller_o),
+            str(c_str_lit_o),
+            str(rt_shim_o),
+            "-lpthread",
+            "-ldl",
+            "-lm",
+            "-o",
+            str(c_ref_bin),
+        ],
+        cwd=repo_root,
+    )
+    c_res = run_cmd([str(c_ref_bin)], cwd=repo_root)
+
+    # 2. Pure-Zed binary: EXACT SAME caller_o linked against z17_libzed_ecs_pure.a + pure-Zed core (ZERO rt_shim.c!)
+    core_dir = work_dir / "cabi_core"
+    core_dir.mkdir(parents=True, exist_ok=True)
+    prims_o = work_dir / "z17_tier0_prims.o"
+    stubs_txt = (repo_root / "zed/prelude/rt_unified_pure/rt_unified_elf_stubs.zed").read_text(encoding="utf-8")
+    m_tr = re.search(r"Z20A_TRAMP_OBJ_BYTES\s*=\s*(\d+)\s*;", stubs_txt)
+    if not m_tr:
+        raise RuntimeError("missing Z20A_TRAMP_OBJ_BYTES")
+    tr_len = int(m_tr.group(1))
+    tr_runner = core_dir / "tr_run.zed"
+    tr_runner.write_text(stubs_txt + "\nmain() -> int = emit_z20a_tramp_obj_packed();\n", encoding="utf-8")
+    tproc = run_cmd([str(compiler), "run", str(tr_runner)], cwd=repo_root)
+    tval = int(tproc.stdout.strip().split("=>", 1)[1].strip())
+    traw = tval.to_bytes((tval.bit_length() + 7) // 8, "little")
+    tramp_o = core_dir / "z20a_bi_trampolines.o"
+    tramp_o.write_bytes(traw[:tr_len])
+
+    slab_o = core_dir / "z13_slab_rc.o"
+    arr_o = core_dir / "z13_arr_str_math.o"
+    bi_o = core_dir / "z20a_bigint_abi.o"
+    run_cmd(
+        [str(compiler), "emit-obj", str(repo_root / "zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed"), str(slab_o)],
+        cwd=repo_root,
+    )
+    run_cmd(
+        [
+            "objcopy",
+            "--redefine-sym",
+            "s1_int_dup=s1_z13_int_dup",
+            "--redefine-sym",
+            "s1_int_drop=s1_z13_int_drop",
+            "--redefine-sym",
+            "s1_int_return_main=s1_z13_int_return_main",
+            str(slab_o),
+        ],
+        cwd=repo_root,
+    )
+    run_cmd(
+        [
+            str(compiler),
+            "emit-obj",
+            str(repo_root / "zed/prelude/rt_exports_s1_abi/s1_abi_arr_str_math.zed"),
+            str(arr_o),
+        ],
+        cwd=repo_root,
+    )
+    run_cmd(["objcopy", "--redefine-sym", "s1_int_pow=s1_z13_int_pow", str(arr_o)], cwd=repo_root)
+    run_cmd(
+        [
+            str(compiler),
+            "emit-obj",
+            str(repo_root / "zed/prelude/rt_unified_pure/rt_unified_bigint_abi.zed"),
+            str(bi_o),
+        ],
+        cwd=repo_root,
+    )
+    zed_bin = work_dir / "z17_zed_c_caller_bin"
+    run_cmd(
+        [
+            cc_bin,
+            "-O1",
+            "-no-pie",
+            str(caller_o),
+            str(archive_path),
+            str(slab_o),
+            str(arr_o),
+            str(tramp_o),
+            str(bi_o),
+            str(prims_o),
+            "-o",
+            str(zed_bin),
+        ],
+        cwd=repo_root,
+    )
+    zed_res = run_cmd([str(zed_bin)], cwd=repo_root)
+    zed_q429 = run_cmd([str(zed_bin), "--q429"], cwd=repo_root)
+
+    if not zed_res.stdout.startswith("pushed\n3f800000\n16\n"):
+        raise RuntimeError(f"Q428 C caller bad output:\n{zed_res.stdout!r}")
+    if zed_res.stdout != c_res.stdout:
+        raise RuntimeError(
+            f"Q428 C-vs-Zed ABI parity mismatch!\nC stdout:\n{c_res.stdout}\nZed stdout:\n{zed_res.stdout}"
+        )
+    if "live=0\n" not in zed_res.stdout:
+        raise RuntimeError(f"Q428 C caller leaked objects:\n{zed_res.stdout!r}")
+    if "q429_3=1,123\nlive=0\n" not in zed_q429.stdout:
+        raise RuntimeError(f"Q429.3 C-ABI shared-after-take check failed:\n{zed_q429.stdout!r}")
+    print(
+        "[8/8] Q428 Real C99 header caller ABI parity PASS (28/28 S1_ECS_V091_API prototypes from "
+        "rt_shim_ecs_v091.h, ZERO rt_shim.c in Zed link, exact C==Zed output `pushed/3f800000/16` + Pillars 1-4, live=0)"
     )
 
 
@@ -818,18 +1161,19 @@ def main() -> int:
         harness_o = gate_compile_and_pack_ecs_archive(
             repo_root, compiler, work_dir, archive_path, api_syms, static_syms
         )
-        gate_generate_pure_zed_start_obj(repo_root, compiler, work_dir, start_o)
+        _, prims_loc_o = gate_generate_pure_zed_start_obj(repo_root, compiler, work_dir, start_o)
         gate_link_and_exec_live(
-            repo_root, start_o, harness_o, archive_path, tuple(api_syms + static_syms)
+            repo_root, start_o, prims_loc_o, harness_o, archive_path, tuple(api_syms + static_syms)
         )
         gate_native_rtg_suite(repo_root, compiler, args.cc, work_dir)
+        gate_c_header_caller_abi_parity(repo_root, compiler, args.cc, work_dir, archive_path)
     finally:
         cleanup_z17_temps()
 
     print(
-        "STAGE_Z17_ECS_V091_PURE_ZED_HW_PROOF: ALL 7/7 GATES PASS "
-        "(38/38 rt_shim_ecs_v091.h symbols replaced, ZERO cc/rt_shim/libc in pure-Zed ELF, "
-        "env -i rc=0 & neg rc=42, RTG live=0, /tmp/z17_* cleaned)"
+        "STAGE_Z17_ECS_V091_PURE_ZED_HW_PROOF: ALL 8/8 GATES PASS "
+        "(38/38 rt_shim_ecs_v091.h symbols replaced with exact C ABI, real C header caller parity PASS, "
+        "ZERO cc/rt_shim/libc in pure-Zed ELF, env -i rc=0 & neg rc=42, RTG live=0, /tmp/z17_* cleaned)"
     )
     return 0
 

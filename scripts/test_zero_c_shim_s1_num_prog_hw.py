@@ -50,10 +50,22 @@ ABI_MODULES: tuple[str, ...] = (
 )
 
 ALL_ZED_FILES: tuple[tuple[str, int], ...] = (
+    ("s1_num_alg_math.zed", 500),
+    ("s1_num_alg_ops.zed", 500),
+    ("s1_num_map_tree.zed", 500),
     ("s1_num_bigint_alg_abi.zed", 498),
     ("s1_num_ad_zset_abi.zed", 500),
     ("s1_num_bytes_any_abi.zed", 500),
     ("s1_num_abi_rtg_tests.zed", 500),
+)
+
+NON_CIRCULAR_FILES: tuple[str, ...] = (
+    "s1_num_alg_math.zed",
+    "s1_num_alg_ops.zed",
+    "s1_num_map_tree.zed",
+    "s1_num_bigint_alg_abi.zed",
+    "s1_num_ad_zset_abi.zed",
+    "s1_num_bytes_any_abi.zed",
 )
 
 REQUIRED_S1_EXPORTS: tuple[str, ...] = (
@@ -102,12 +114,10 @@ REQUIRED_S1_EXPORTS: tuple[str, ...] = (
     "s1_zset_weight",
     "s1_zset_add",
     "s1_zset_insert",
-    # Bytes / Const-Cache (6)
+    # Bytes / Const-Cache (4; Q412: rtk_const_cache_get/put replace conflicting s1_const_cache_get/put)
     "s1_bytes_empty",
     "s1_bytes_single",
     "s1_bytes_from_words",
-    "s1_const_cache_get",
-    "s1_const_cache_put",
     "s1_const_cache_drain",
     # Polymorphic Any (6)
     "s1_any_len",
@@ -355,17 +365,30 @@ def gate_style_and_dual_checks(
         if v21_compiler is not None and v21_compiler.is_file() and os.access(v21_compiler, os.X_OK):
             run_cmd([str(v21_compiler), "check", str(path)], cwd=repo_root)
 
-    for mod in ABI_MODULES:
-        path = pkg_dir / f"{mod}.zed"
+    for fname in NON_CIRCULAR_FILES:
+        path = pkg_dir / fname
         cleaned = strip_zed_comments_and_strings(path.read_text(encoding="utf-8"))
         for lineno, line in enumerate(cleaned.splitlines(), start=1):
             for label, pat in FORBIDDEN_CIRCULAR_PATTERNS:
                 if pat.search(line):
                     raise RuntimeError(f"{path.name}:{lineno} violates non-circularity ({label})")
 
+    # Q413: verify S1_BI_TAG_VAL in Zed matches C runtime rt_shim.c bit-for-bit.
+    c_src = (repo_root / "zed/selfhost/stage1_driver/rt_shim.c").read_text(encoding="utf-8")
+    z_src = (pkg_dir / "s1_num_bigint_alg_abi.zed").read_text(encoding="utf-8")
+    mc = re.search(r"#define\s+S1_BI_TAG_VAL\s+(0x[0-9A-Fa-f]+)ULL", c_src)
+    mz = re.search(r"S1_BI_TAG_VAL\s*=\s*(\d+)\s*;", z_src)
+    if not mc or not mz:
+        raise RuntimeError("Q413 check: missing S1_BI_TAG_VAL in rt_shim.c or s1_num_bigint_alg_abi.zed")
+    if int(mc.group(1), 16) != int(mz.group(1), 10):
+        raise RuntimeError(
+            f"Q413 tag mismatch: rt_shim.c={mc.group(1)} != Zed={hex(int(mz.group(1), 10))}"
+        )
+
     print(
-        "[1/5] Style, non-circularity & dual-compiler check PASS: "
-        "4/4 files within line/col/fn limits, PortCaps=[], fmt --check + stage2_latest + stage2_v21_s0"
+        f"[1/5] Style, non-circularity, Q413 BigInt tag & dual-compiler check PASS: "
+        f"{len(ALL_ZED_FILES)}/{len(ALL_ZED_FILES)} files within line/col/fn limits, PortCaps=[], "
+        f"S1_BI_TAG_VAL=={mc.group(1)}, fmt --check + stage2_latest + stage2_v21_s0"
     )
 
 
@@ -402,12 +425,21 @@ def gate_compile_archive_and_symbols(
 
     nm_def = run_cmd(["nm", "-g", "--defined-only", str(archive_a)]).stdout
     exported_s1: list[str] = []
+    all_defined: set[str] = set()
     for line in nm_def.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}:
             sym = parts[2]
+            all_defined.add(sym)
             if sym.startswith("s1_") and not sym.startswith("s1_num_"):
                 exported_s1.append(sym)
+
+    for bad_cc in ("s1_const_cache_get", "s1_const_cache_put"):
+        if bad_cc in all_defined:
+            raise RuntimeError(f"{archive_a}: Q412 regression: must NOT define {bad_cc}")
+    for req_cc in ("rtk_const_cache_get", "rtk_const_cache_put", "rtk_const_cache_drain"):
+        if req_cc not in all_defined:
+            raise RuntimeError(f"{archive_a}: missing required Q412 export {req_cc}")
 
     counts = Counter(exported_s1)
     dups = sorted(sym for sym, c in counts.items() if c > 1)
