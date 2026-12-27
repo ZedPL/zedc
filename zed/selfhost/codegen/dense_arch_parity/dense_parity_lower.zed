@@ -1,0 +1,269 @@
+//! Pure-Zed (`PortCaps = []`) `@dense` Word-Granularity Per-ISA Lowering & Static Invariant Verifier
+//! (`zed/selfhost/codegen/dense_arch_parity/dense_parity_lower.zed`).
+//!
+//! Lowers unsigned reads, signed reads, and unique-owner (`rc == 1`) word-RMW writes across all 7
+//! architectures (`x86_64`, `aarch64`, `riscv64`, `wasm32`, `rv32`, `cortex_m`, `avr8`) for all widths
+//! `W = 1..=64`, and statically audits every emitted plan for alignment, word-size, shift-bound,
+//! owned-read-window, and guard-word write-isolation invariants.
+
+PortCaps = [];
+
+import codegen.dense_arch_parity.dense_parity_layout.{
+    DenseParityArch,
+    DenseParityErr,
+    DenseParityLayout,
+    DenseWordStrategy,
+    dense_parity_strict_align,
+};
+
+/// Kind of lowered `@dense` operation plan.
+type DenseParityPlanKind = #readUnsigned | #readSigned | #writeUniqueRc1;
+
+/// Lowered per-ISA word-granularity micro-op opcode.
+type DenseParityOpKind = #assertUniqueRc
+    | #loadWord
+    | #loadPair64
+    | #loadUnaligned64
+    | #storeWord
+    | #shrU
+    | #shl
+    | #shrS
+    | #shrd64
+    | #extr64
+    | #sbfx
+    | #andMask
+    | #shlOr
+    | #bitInsert;
+
+/// One lowered micro-op operating on virtual registers `r0..r3` (`r3` holds write value on stores).
+struct DenseParityMicroOp { kind: DenseParityOpKind, dst: int, src0: int, src1: int, imm0: int, imm1: int }
+
+/// Lowered per-ISA micro-op sequence for one `@dense` element read or unique-owner write.
+struct DenseParityPlan {
+    arch: DenseParityArch,
+    plan_kind: DenseParityPlanKind,
+    strategy: DenseWordStrategy,
+    elem_bits: int,
+    idx: int,
+    ops: [DenseParityMicroOp],
+}
+
+local MAX_WIDTH = 64;
+
+local X64_UNALIGNED_MAX_W = 57;
+
+local mop(
+    k: DenseParityOpKind,
+    d: int,
+    s0: int,
+    s1: int,
+    i0: int,
+    i1: int,
+) -> DenseParityMicroOp = DenseParityMicroOp(kind: k, dst: d, src0: s0, src1: s1, imm0: i0, imm1: i1);
+
+local ld_w(d: int, wi: int) -> DenseParityMicroOp = mop(#loadWord, d, 0, 0, wi, 0);
+
+/// Lowers 32-bit multi-word (`W in 33..=64`) unsigned read for `wasm32`, `rv32`, and `cortex_m`.
+///
+/// For `W == 64` (`bo == 0` always), emits 2 aligned 32-bit loads (`wi`, `wi + 1`). For `33 <= W <= 63`,
+/// emits branchless 3 aligned 32-bit loads (`wi`, `wi + 1`, `wi + 2`) safe via the `+1` W32 guard word (since
+/// `wi <= data_words - 2`, so `wi + 2 <= data_words < alloc_words`).
+local lower_read_u32_multi(wi: int, bo: int, w: int) -> [DenseParityMicroOp] {
+    if bo == 0 {
+        [ld_w(0, wi), ld_w(1, wi + 1), mop(#shlOr, 0, 0, 1, 32, 0), mop(#andMask, 0, 0, 0, w, 0)]
+    } else {
+        [
+            ld_w(0, wi),
+            ld_w(1, wi + 1),
+            ld_w(2, wi + 2),
+            mop(#shrU, 0, 0, 0, bo, 0),
+            mop(#shlOr, 0, 0, 1, 32 - bo, 0),
+            mop(#shlOr, 0, 0, 2, 64 - bo, 0),
+            mop(#andMask, 0, 0, 0, w, 0),
+        ]
+    }
+}
+
+/// Lowers 32-bit 2-word (`W in 3..=31`, non-pow2) unsigned read for `wasm32`, `rv32`, and `cortex_m`.
+local lower_read_u32_two(wi: int, bo: int, w: int) -> [DenseParityMicroOp] = if bo == 0 {
+    [ld_w(0, wi), ld_w(1, wi + 1), mop(#andMask, 0, 0, 0, w, 0)]
+} else {
+    [
+        ld_w(0, wi),
+        ld_w(1, wi + 1),
+        mop(#shrU, 0, 0, 0, bo, 0),
+        mop(#shlOr, 0, 0, 1, 32 - bo, 0),
+        mop(#andMask, 0, 0, 0, w, 0),
+    ]
+};
+
+/// Lowers AVR8 native 8-bit multi-byte unsigned read (`W not dividing 8`).
+///
+/// For `W mod 8 == 0` (`bo == 0`), loads exact `W / 8` bytes (`0` guard bytes needed). For `W < 8` (non-pow2:
+/// `3, 5, 6, 7`), emits branchless 2-byte load (`wi`, `wi + 1`). For `W > 8` with `W mod 8 != 0`, emits
+/// bounded `ceil(W / 8) + 1` byte loads safe via `+1` guard byte.
+local lower_read_avr8_multi(wi: int, bo: int, w: int) -> [DenseParityMicroOp] {
+    span = if bitAnd(w, 7) == 0 { shr(w, 3) } else if w < 8 { 2 } else { shr(w + 7, 3) + 1 };
+    seed: [DenseParityMicroOp] = if bo == 0 { [ld_w(0, wi)] } else {
+        [ld_w(0, wi), mop(#shrU, 0, 0, 0, bo, 0)]
+    };
+    ops = loop k {
+        initial .out = seed;
+        while k + 1 < span;
+        kk = k + 1;
+        sh = kk * 8 - bo;
+        out' = if sh < MAX_WIDTH { out.push(ld_w(1, wi + kk)).push(mop(#shlOr, 0, 0, 1, sh, 0)) } else {
+            out.push(ld_w(1, wi + kk))
+        };
+    }.out;
+    ops.push(mop(#andMask, 0, 0, 0, w, 0))
+}
+
+/// Lowers an unsigned `@dense` read at [idx] into a per-ISA [DenseParityPlan].
+lower_parity_read_unsigned(layout: DenseParityLayout, idx: int) -> DenseParityPlan | DenseParityErr = if idx
+    < 0
+    || idx >= layout.len { #outOfBounds } else {
+    w = layout.elem_bits;
+    wb = layout.word_bits;
+    bp = idx * w;
+    wi = shr(bp, layout.word_shift);
+    bo = bitAnd(bp, wb - 1);
+    ops: [DenseParityMicroOp] = match layout.strategy {
+        #alignedSingleWord -> if bo == 0 { [ld_w(0, wi), mop(#andMask, 0, 0, 0, w, 0)] } else {
+            [ld_w(0, wi), mop(#shrU, 0, 0, 0, bo, 0), mop(#andMask, 0, 0, 0, w, 0)]
+        },
+        #unalignedSingleU64 -> {
+            byte_off = shr(bp, 3);
+            bit_in_byte = bitAnd(bp, 7);
+            if bit_in_byte == 0 {
+                [mop(#loadUnaligned64, 0, 0, 0, byte_off, 0), mop(#andMask, 0, 0, 0, w, 0)]
+            } else {
+                [
+                    mop(#loadUnaligned64, 0, 0, 0, byte_off, 0),
+                    mop(#shrU, 0, 0, 0, bit_in_byte, 0),
+                    mop(#andMask, 0, 0, 0, w, 0),
+                ]
+            }
+        },
+        #alignedTwoWordShrd -> [
+            ld_w(0, wi),
+            ld_w(1, wi + 1),
+            mop(#shrd64, 0, 0, 1, bo, 0),
+            mop(#andMask, 0, 0, 0, w, 0),
+        ],
+        #alignedTwoWordLdp -> [
+            mop(#loadPair64, 0, 1, 0, wi, 0),
+            mop(#extr64, 0, 1, 0, bo, 0),
+            mop(#andMask, 0, 0, 0, w, 0),
+        ],
+        #alignedTwoWordStrict -> if wb == 32 { lower_read_u32_two(wi, bo, w) } else if bo == 0 {
+            [ld_w(0, wi), ld_w(1, wi + 1), mop(#andMask, 0, 0, 0, w, 0)]
+        } else {
+            [
+                ld_w(0, wi),
+                ld_w(1, wi + 1),
+                mop(#shrU, 0, 0, 0, bo, 0),
+                mop(#shlOr, 0, 0, 1, MAX_WIDTH - bo, 0),
+                mop(#andMask, 0, 0, 0, w, 0),
+            ]
+        },
+        #alignedMultiWord32 -> lower_read_u32_multi(wi, bo, w),
+        #nativeByteSingle -> if bo == 0 { [ld_w(0, wi), mop(#andMask, 0, 0, 0, w, 0)] } else {
+            [ld_w(0, wi), mop(#shrU, 0, 0, 0, bo, 0), mop(#andMask, 0, 0, 0, w, 0)]
+        },
+        #nativeByteMulti -> lower_read_avr8_multi(wi, bo, w),
+    };
+    DenseParityPlan(
+        arch: layout.arch,
+        plan_kind: #readUnsigned,
+        strategy: layout.strategy,
+        elem_bits: w,
+        idx:,
+        ops:,
+    )
+};
+
+/// Lowers a signed two's-complement `@dense` read at [idx] using ISA-native sign extension.
+lower_parity_read_signed(layout: DenseParityLayout, idx: int) -> DenseParityPlan
+    | DenseParityErr = match lower_parity_read_unsigned(layout, idx) {
+    (e is DenseParityErr) -> e,
+    uplan -> {
+        w = layout.elem_bits;
+        sh = MAX_WIDTH - w;
+        ops = if w >= MAX_WIDTH { uplan.ops } else {
+            match layout.arch {
+                #aarch64 -> uplan.ops.push(mop(#sbfx, 0, 0, 0, w, 0)),
+                #cortex_m -> uplan.ops.push(mop(#sbfx, 0, 0, 0, w, 0)),
+                _ -> uplan.ops.push(mop(#shl, 0, 0, 0, sh, 0)).push(mop(#shrS, 0, 0, 0, sh, 0)),
+            }
+        };
+        uplan with { plan_kind = #readSigned, ops = ops }
+    },
+};
+
+/// Lowers a unique-owner (`rc == 1`) word-granularity RMW write at [idx].
+///
+/// Touches ONLY data words `[0 ..< layout.data_words)` — NEVER writes the guard word.
+lower_parity_write_unique(layout: DenseParityLayout, idx: int) -> DenseParityPlan | DenseParityErr = if idx
+    < 0
+    || idx >= layout.len { #outOfBounds } else {
+    w = layout.elem_bits;
+    wb = layout.word_bits;
+    bp = idx * w;
+    wi = shr(bp, layout.word_shift);
+    bo = bitAnd(bp, wb - 1);
+    hdr = [mop(#assertUniqueRc, 0, 0, 0, 1, 0)];
+    ops = loop k {
+        initial .acc = hdr;
+        initial .rem = w;
+        initial .wr = 0;
+        while rem > 0;
+        co = if k == 0 { bo } else { 0 };
+        avail = wb - co;
+        ch = if rem < avail { rem } else { avail };
+        sr = if wr == 0 { 3 } else { 2 };
+        acc1 = if wr > 0 { acc.push(mop(#shrU, 2, 3, 0, wr, 0)) } else { acc };
+        acc' = acc1
+            .push(ld_w(0, wi + k))
+            .push(mop(#bitInsert, 0, 0, sr, co, ch))
+            .push(mop(#storeWord, 0, 0, 0, wi + k, 0));
+        rem' = rem - ch;
+        wr' = wr + ch;
+    }.acc;
+    DenseParityPlan(
+        arch: layout.arch,
+        plan_kind: #writeUniqueRc1,
+        strategy: layout.strategy,
+        elem_bits: w,
+        idx:,
+        ops:,
+    )
+};
+
+/// Verifies a single micro-op against target alignment, word-size, shift-range, and ownership bounds.
+local verify_one_op(layout: DenseParityLayout, op: DenseParityMicroOp) -> #ok | DenseParityErr {
+    strict = dense_parity_strict_align(layout.arch);
+    match op.kind {
+        #loadUnaligned64 -> if strict { #misalignedAccess } else if layout.elem_bits > X64_UNALIGNED_MAX_W {
+            #misalignedAccess
+        } else if op.imm0 < 0 || op.imm0 + 8 > layout.alloc_bytes { #oobMemRead } else { #ok },
+        #loadWord -> if op.imm0 < 0 || op.imm0 >= layout.alloc_words { #oobMemRead } else { #ok },
+        #loadPair64 -> if layout.word_bits != MAX_WIDTH { #subWordAccess } else if op.imm0 < 0
+            || op.imm0 + 1 >= layout.alloc_words { #oobMemRead } else { #ok },
+        #storeWord -> if op.imm0 < 0 || op.imm0 >= layout.data_words { #guardWordWrite } else { #ok },
+        (#shrU | #shl | #shrS | #shlOr | #shrd64 | #extr64) -> if op.imm0 < 0 || op.imm0 >= MAX_WIDTH {
+            #invalidShift
+        } else { #ok },
+        _ -> #ok,
+    }
+}
+
+/// Statically audits a lowered [DenseParityPlan] for alignment, shift-bound, and guard-word safety.
+verify_parity_plan_invariants(layout: DenseParityLayout, plan: DenseParityPlan) -> #ok | DenseParityErr {
+    loop i {
+        initial .err: #ok | DenseParityErr = #ok;
+        while i < plan.ops.len && err == #ok;
+        op = plan.ops[i] else #outOfBounds -> mop(#andMask, 0, 0, 0, 0, 0);
+        err' = verify_one_op(layout, op);
+    }.err
+}

@@ -1,0 +1,253 @@
+//! Pure-Zed (`PortCaps = []`) `@dense` Word-Granularity Bit-Packed Array Layout & W32 Guard-Word Parity
+//! Engine across 64-bit (`x86_64`, `aarch64`, `riscv64`), 32-bit (`wasm32`, `rv32`, `cortex_m`), and 8-bit
+//! (`avr8`) targets (`zed/selfhost/codegen/dense_arch_parity/dense_parity_layout.zed`).
+//!
+//! Enforces the exact W32 guard-word rule from Chapter 5.9b (`09-dense-bitpacked-word-abi.md`):
+//! - `guard_words = 0` iff `len == 0` OR `W` divides `word_bits` OR `W mod word_bits == 0`.
+//! - `guard_words = 1` otherwise (strictly the widths needing cross-word straddle).
+//! - Zero unowned-memory reads on every target for all `W in 1..=64` and all `0 <= idx < len`.
+
+PortCaps = [];
+
+/// Target ISA covered by the `@dense` word-granularity codegen parity suite.
+type DenseParityArch = #x86_64 | #aarch64 | #riscv64 | #wasm32 | #rv32 | #cortex_m | #avr8;
+
+/// Word-granularity memory access strategy selected for `(arch, elem_bits)`.
+type DenseWordStrategy = #alignedSingleWord
+    | #unalignedSingleU64
+    | #alignedTwoWordShrd
+    | #alignedTwoWordLdp
+    | #alignedTwoWordStrict
+    | #alignedMultiWord32
+    | #nativeByteSingle
+    | #nativeByteMulti;
+
+/// Canonical backing allocation geometry and access strategy for `(arch, elem_bits, len)`.
+struct DenseParityLayout {
+    arch: DenseParityArch,
+    elem_bits: int,
+    len: int,
+    word_bits: int,
+    word_bytes: int,
+    word_shift: int,
+    align_bytes: int,
+    total_bits: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    strategy: DenseWordStrategy,
+}
+
+/// Verified WASM32 linear-memory 64 KiB page-end flush placement report.
+struct DenseWasm32PageCheck {
+    width: int,
+    len: int,
+    base_addr: int,
+    alloc_bytes: int,
+    mem_limit: int,
+    max_read_end: int,
+    max_write_end: int,
+}
+
+/// Fail-closed error atoms for layout, lowering, static verification, and execution.
+type DenseParityErr = #invalidWidth
+    | #invalidLen
+    | #outOfBounds
+    | #oobMemRead
+    | #guardWordWrite
+    | #misalignedAccess
+    | #subWordAccess
+    | #nonUniqueRc
+    | #invalidReg
+    | #invalidShift
+    | #pageBoundsTrap
+    | #tailBitsDirty;
+
+/// Signed 63-bit maximum mask (`2^63 - 1`) used for overflow-free 64-bit shift and mask helpers.
+local I64_MAX = 0x7FFFFFFFFFFFFFFF;
+
+/// Minimum and maximum supported `@dense` element bit-widths (`1..=64`).
+local MIN_WIDTH = 1;
+
+local MAX_WIDTH = 64;
+
+/// Maximum non-pow2 width covered by a single unaligned 64-bit load on `x86_64` (`7 + 57 == 64`).
+local X64_UNALIGNED_MAX_W = 57;
+
+/// Standard WebAssembly 32-bit linear-memory page size (`64 KiB`) and max page count (`2^16`).
+local WASM32_PAGE_BYTES = 65536;
+
+local WASM32_MAX_PAGES = 65536;
+
+/// Returns all 7 target architectures in canonical parity-matrix order.
+dense_parity_all_arches() -> [DenseParityArch] = [
+    #x86_64,
+    #aarch64,
+    #riscv64,
+    #wasm32,
+    #rv32,
+    #cortex_m,
+    #avr8,
+];
+
+/// Returns the log2 of the target's native backing word width in bits (`6` -> 64, `5` -> 32, `3` -> 8).
+dense_parity_word_shift(arch: DenseParityArch) -> int = match arch {
+    (#x86_64 | #aarch64 | #riscv64) -> 6,
+    (#wasm32 | #rv32 | #cortex_m) -> 5,
+    #avr8 -> 3,
+};
+
+/// Returns the target's native backing word width in bits (`64`, `32`, or `8`).
+dense_parity_word_bits(arch: DenseParityArch) -> int = shl(1, dense_parity_word_shift(arch));
+
+/// Returns `true` iff [arch] strictly forbids unaligned word memory accesses.
+dense_parity_strict_align(arch: DenseParityArch) -> bool = match arch { #x86_64 -> false, _ -> true };
+
+/// Returns a bitmask with the low [w] (`0..=64`) bits set (`-1` for `w >= 64`).
+dense_parity_bit_mask(w: int) -> int = if w <= 0 { 0 } else if w >= MAX_WIDTH { -1 } else {
+    shr(I64_MAX, MAX_WIDTH - 1 - w)
+};
+
+/// Truncates [x] to signed two's-complement 64-bit representation.
+dense_parity_trunc64_s(x: int) -> int = if bitAnd(shr(x, 63), 1) == 0 { bitAnd(x, I64_MAX) } else {
+    bitAnd(x, I64_MAX) - I64_MAX - 1
+};
+
+/// Masks [x] to unsigned [w]-bit value (`1..=64`; returns signed 64-bit two's-complement bits for `w=64`).
+dense_parity_mask_w(x: int, w: int) -> int = if w >= MAX_WIDTH { dense_parity_trunc64_s(x) } else {
+    bitAnd(x, dense_parity_bit_mask(w))
+};
+
+/// Logical right shift of a 64-bit value [x] by [s] (`0..=63`).
+dense_parity_lsr64(x: int, s: int) -> int = if s <= 0 { dense_parity_trunc64_s(x) } else if s >= MAX_WIDTH {
+    0
+} else { bitAnd(shr(x, s), shr(I64_MAX, s - 1)) };
+
+/// Arithmetic right shift of a 64-bit signed value [x] by [s] (`0..=63`).
+dense_parity_asr64(x: int, s: int) -> int {
+    v = dense_parity_trunc64_s(x);
+    if s <= 0 { v } else if s >= MAX_WIDTH { if v < 0 { -1 } else { 0 } } else if v < 0 {
+        bitOr(shr(v, s), bitXor(shr(I64_MAX, s - 1), -1))
+    } else { bitAnd(shr(v, s), shr(I64_MAX, s - 1)) }
+}
+
+/// Logical left shift of a 64-bit value [x] by [s] (`0..=63`) wrapped to signed 64-bit representation.
+dense_parity_shl64(x: int, s: int) -> int = if s <= 0 { dense_parity_trunc64_s(x) } else if s >= MAX_WIDTH {
+    0
+} else {
+    rem = MAX_WIDTH - 1 - s;
+    lo = if rem == 0 { 0 } else { shl(bitAnd(x, dense_parity_bit_mask(rem)), s) };
+    if bitAnd(shr(x, rem), 1) == 0 { lo } else { lo - I64_MAX - 1 }
+};
+
+/// Sign-extends the low [w] (`1..=64`) bits of [u] to a signed 64-bit integer.
+dense_parity_sign_extend(u: int, w: int) -> int {
+    cw = if w < MIN_WIDTH { MIN_WIDTH } else if w > MAX_WIDTH { MAX_WIDTH } else { w };
+    if cw >= MAX_WIDTH { dense_parity_trunc64_s(u) } else {
+        dense_parity_asr64(dense_parity_shl64(u, MAX_WIDTH - cw), MAX_WIDTH - cw)
+    }
+}
+
+/// Returns `true` iff [w] is a power-of-two divisor of [wb] (`w | wb`).
+dense_is_pow2_divisor(w: int, wb: int) -> bool = w >= MIN_WIDTH && w <= wb && bitAnd(w, w - 1) == 0;
+
+/// Exact W32 guard-word predicate: returns `true` iff `(word_bits, elem_bits, len)` needs a `+1` guard word.
+///
+/// Only non-empty arrays whose width neither divides `word_bits` nor is an exact multiple of `word_bits` can
+/// straddle a word boundary on read and therefore require `+1` trailing zero guard word.
+dense_needs_guard_word(word_bits: int, elem_bits: int, len: int) -> bool = len > 0
+    && !dense_is_pow2_divisor(elem_bits, word_bits)
+    && bitAnd(elem_bits, word_bits - 1) != 0;
+
+/// Selects the normative per-ISA word-granularity memory access strategy for `(arch, elem_bits)`.
+local select_word_strategy(arch: DenseParityArch, w: int, wb: int) -> DenseWordStrategy = match arch {
+    #avr8 -> if dense_is_pow2_divisor(w, wb) { #nativeByteSingle } else { #nativeByteMulti },
+    #x86_64 -> if dense_is_pow2_divisor(w, wb) { #alignedSingleWord } else if w <= X64_UNALIGNED_MAX_W {
+        #unalignedSingleU64
+    } else { #alignedTwoWordShrd },
+    #aarch64 -> if dense_is_pow2_divisor(w, wb) { #alignedSingleWord } else { #alignedTwoWordLdp },
+    #riscv64 -> if dense_is_pow2_divisor(w, wb) { #alignedSingleWord } else { #alignedTwoWordStrict },
+    (#wasm32 | #rv32 | #cortex_m) -> if dense_is_pow2_divisor(w, wb) { #alignedSingleWord } else if w <= wb {
+        #alignedTwoWordStrict
+    } else { #alignedMultiWord32 },
+};
+
+/// Computes canonical W32 word-granularity backing geometry and access strategy for `(arch, elem_bits, len)`.
+dense_parity_layout(arch: DenseParityArch, elem_bits: int, len: int) -> DenseParityLayout
+    | DenseParityErr = if elem_bits < MIN_WIDTH || elem_bits > MAX_WIDTH { #invalidWidth } else if len < 0 {
+    #invalidLen
+} else {
+    wsh = dense_parity_word_shift(arch);
+    wb = shl(1, wsh);
+    wbytes = shr(wb, 3);
+    total_bits = len * elem_bits;
+    logical_bytes = if total_bits == 0 { 0 } else { shr(total_bits + 7, 3) };
+    data_words = if total_bits == 0 { 0 } else { shr(total_bits + wb - 1, wsh) };
+    guard_words = if dense_needs_guard_word(wb, elem_bits, len) { 1 } else { 0 };
+    alloc_words = data_words + guard_words;
+    DenseParityLayout(
+        arch:,
+        elem_bits:,
+        len:,
+        word_bits: wb,
+        word_bytes: wbytes,
+        word_shift: wsh,
+        align_bytes: wbytes,
+        total_bits:,
+        logical_bytes:,
+        data_words:,
+        guard_words:,
+        alloc_words:,
+        alloc_bytes: alloc_words * wbytes,
+        strategy: select_word_strategy(arch, elem_bits, wb),
+    )
+};
+
+/// Verifies that placing a 32-bit `wasm32` `@dense` buffer flush against the end of [mem_pages] 64 KiB linear
+/// memory pages is 4-byte aligned, trap-free on reads, and guard-isolated on writes.
+dense_parity_wasm32_page_check(width: int, len: int, mem_pages: int) -> DenseWasm32PageCheck
+    | DenseParityErr = if mem_pages < 1 || mem_pages > WASM32_MAX_PAGES { #pageBoundsTrap } else {
+    match dense_parity_layout(#wasm32, width, len) {
+        (e is DenseParityErr) -> e,
+        lay -> {
+            mem_limit = mem_pages * WASM32_PAGE_BYTES;
+            if lay.alloc_bytes > mem_limit { #pageBoundsTrap } else {
+                base_addr = mem_limit - lay.alloc_bytes;
+                if bitAnd(base_addr, lay.align_bytes - 1) != 0 { #misalignedAccess } else if len == 0 {
+                    DenseWasm32PageCheck(
+                        width:,
+                        len:,
+                        base_addr:,
+                        alloc_bytes: 0,
+                        mem_limit:,
+                        max_read_end: base_addr,
+                        max_write_end: base_addr,
+                    )
+                } else {
+                    last_wi = shr((len - 1) * width, lay.word_shift);
+                    span_w = match lay.strategy {
+                        #alignedSingleWord -> 1,
+                        #alignedTwoWordStrict -> 2,
+                        #alignedMultiWord32 -> if width == MAX_WIDTH { 2 } else { 3 },
+                        _ -> 1,
+                    };
+                    max_read_end = base_addr + (last_wi + span_w) * lay.word_bytes;
+                    max_write_end = base_addr + lay.data_words * lay.word_bytes;
+                    if max_read_end > mem_limit || max_write_end > mem_limit { #pageBoundsTrap } else {
+                        DenseWasm32PageCheck(
+                            width:,
+                            len:,
+                            base_addr:,
+                            alloc_bytes: lay.alloc_bytes,
+                            mem_limit:,
+                            max_read_end:,
+                            max_write_end:,
+                        )
+                    }
+                }
+            }
+        },
+    }
+};
