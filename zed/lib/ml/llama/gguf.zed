@@ -19,15 +19,18 @@ import gguf_wire.{
     gguf_zero_pad,
 };
 
-/// Auto-total map of GGUF v3 header size and 64-bit FNV-1a checksum constants.
+/// Auto-total map of GGUF v3 header size and 32-bit split FNV-1a checksum constants.
 local GGUF_C = {
     #hdrBytes -> 24,
-    #fnvOffset -> 0xcbf2_9ce4_8422_2325,
-    #fnvPrime -> 0x0000_0100_0000_01b3,
-    #u64Mask -> 0xFFFF_FFFF_FFFF_FFFF,
+    #fnvInitHi -> 0xCBF2_9CE4,
+    #fnvInitLo -> 0x8422_2325,
+    #fnvPrimeLo -> 0x1B3,
+    #u32Mask -> 0xFFFF_FFFF,
+    #u24Mask -> 0xFF_FFFF,
 };
 
-/// Parsed and validated GGUF v3 container with aligned [tensor_data] slice and 64-bit FNV-1a [checksum].
+/// Parsed and validated GGUF v3 container with aligned [tensor_data] slice and optional FNV-1a [checksum]
+/// (`0` unless verified via [gguf_parse_verified]).
 struct GgufFile {
     version: int,
     alignment: int,
@@ -35,7 +38,7 @@ struct GgufFile {
     tensors: [GgufTensorInfo],
     data_offset: int,
     tensor_data: Bytes,
-    checksum: int,
+    checksum: int = 0,
 }
 
 /// Returns `true` iff [n] is a positive power of two.
@@ -48,27 +51,107 @@ gguf_align_up(off: int[0..], align: int[1..]) -> int[0..] {
     if res is int[0..] { res } else { 0 }
 }
 
-/// Computes deterministic 64-bit FNV-1a checksum over `raw[lo..hi]`.
+/// Computes deterministic 64-bit FNV-1a checksum over `raw[lo..hi]` using 32-bit split arithmetic (keeping
+/// all loop intermediates below `2^41` with zero per-byte BigInt allocations).
 gguf_fnv1a_64(raw: Bytes, lo: int, hi: int) -> int {
     end = if hi > raw.len then raw.len else hi;
     start = if lo < 0 then 0 else lo;
-    loop i {
-        initial .h = GGUF_C[#fnvOffset];
+    st = loop i {
+        initial .h_hi = GGUF_C[#fnvInitHi];
+        initial .h_lo = GGUF_C[#fnvInitLo];
         while start + i < end;
         idx = start + i;
         b = if idx >= 0 && idx < raw.len { raw[idx] } else { 0 };
-        h' = bitAnd(bitXor(h, b) * GGUF_C[#fnvPrime], GGUF_C[#u64Mask]);
-    }.h
+        lo0 = bitXor(h_lo, b);
+        lo_prod = lo0 * GGUF_C[#fnvPrimeLo];
+        carry = shr(lo_prod, 32);
+        hi_add = shl(bitAnd(lo0, GGUF_C[#u24Mask]), 8);
+        h_lo' = bitAnd(lo_prod, GGUF_C[#u32Mask]);
+        h_hi' = bitAnd(h_hi * GGUF_C[#fnvPrimeLo] + carry + hi_add, GGUF_C[#u32Mask]);
+    };
+    bitOr(shl(st.h_hi, 32), st.h_lo)
 }
 
-/// Validates every tensor descriptor in [tensors] against [alignment] and [data_len].
-local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len: int) -> bool = tensors.all(
-    t -> t.dims.len is int[1..=4]
-        && t.dims.all(d -> d > 0)
-        && t.offset >= 0
-        && t.offset < data_len
-        && t.offset mod alignment == 0,
-);
+/// Computes byte size of tensor [t] from its dimensions and GGML type; returns `-1` on invalid dims or
+/// `data_len + 1` when element count already exceeds what can fit in [data_len] bytes.
+local tensor_byte_size(t: GgufTensorInfo, data_len: int) -> int {
+    if !(t.dims.len is int[1..=4]) || data_len < 0 { -1 } else {
+        known = !(t.ggml_type is #other(_));
+        lim = data_len * 2;
+        lp = loop i {
+            initial .elems = 1;
+            initial .bad = false;
+            initial .over = false;
+            while i < t.dims.len && !bad && !over;
+            d = t.dims[i] else #outOfBounds -> 0;
+            if d <= 0 {
+                bad' = true;
+            } else if known && (d > lim || elems > lim) {
+                over' = true;
+            } else {
+                elems' = elems * d;
+            };
+        };
+        if lp.bad { -1 } else if lp.over { data_len + 1 } else {
+            n = lp.elems;
+            match t.ggml_type {
+                #f32 -> n * 4,
+                #f16 -> n * 2,
+                #bf16 -> n * 2,
+                #q8_0 -> (n + 31) div 32 * 34,
+                #q4_0 -> (n + 31) div 32 * 18,
+                #q4_k -> (n + 255) div 256 * 144,
+                #mxfp4 -> (n + 31) div 32 * 17,
+                #other(_) -> 1,
+            }
+        }
+    }
+}
+
+/// Validates tensor dimensions, byte-size bounds, alignment, unique names, and non-overlapping byte spans.
+local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len: int) -> bool {
+    loop i {
+        initial .ok = true;
+        initial .sizes: [int] = [];
+        while i < tensors.len && ok;
+        ti = tensors[i];
+        sz = tensor_byte_size(ti, data_len);
+        fits = sz > 0 && ti.offset >= 0 && ti.offset + sz <= data_len && ti.offset mod alignment == 0;
+        if !fits {
+            ok' = false;
+        } else {
+            dup_or_ovlp = loop j {
+                initial .bad = false;
+                while j < i && !bad;
+                tj = tensors[j];
+                sj = sizes[j] else #outOfBounds -> 0;
+                ovlp = ti.offset < tj.offset + sj && tj.offset < ti.offset + sz;
+                if ti.name == tj.name || ovlp {
+                    bad' = true;
+                };
+            }.bad;
+            if dup_or_ovlp {
+                ok' = false;
+            } else {
+                sizes*.push(sz);
+            };
+        };
+    }.ok
+}
+
+/// Returns `true` iff any two KV entries in [kvs] share the same key.
+local has_dup_kv_keys(kvs: [GgufKv]) -> bool = loop i {
+    initial .dup = false;
+    while i < kvs.len && !dup;
+    ki = kvs[i].key;
+    dup' = loop j {
+        initial .hit = false;
+        while j < i && !hit;
+        if kvs[j].key == ki {
+            hit' = true;
+        };
+    }.hit;
+}.dup;
 
 /// Serializes metadata [kvs], tensor index [tensors], and raw [tensor_data] into canonical GGUF v3 bytes
 /// aligned to [alignment] (must be a power of two in `1..=GGUF_SPEC[#maxAlign]`).
@@ -80,7 +163,11 @@ gguf_serialize(
 ) -> Bytes | GgufError {
     if !(alignment is int[1..]) || alignment > GGUF_SPEC[#maxAlign] || !gguf_is_pow2(alignment) {
         #ggufBadAlignment
-    } else if !validate_tensors(tensors, alignment, tensor_data.len) { #ggufBadOffset } else {
+    } else if has_dup_kv_keys(kvs) { #ggufBadValueType } else if !validate_tensors(
+        tensors,
+        alignment,
+        tensor_data.len,
+    ) { #ggufBadOffset } else {
         hdr = gguf_encode_header(
             GgufHeader(
                 magic: GGUF_SPEC[#magic],
@@ -137,7 +224,7 @@ local parse_gguf_tensors(raw: Bytes, hdr: GgufHeader, kvs: [GgufKv], cur0: int, 
                         tensors: t_lp.ts,
                         data_offset: data_off,
                         tensor_data: td,
-                        checksum: gguf_fnv1a_64(raw, 0, raw.len),
+                        checksum: 0,
                     )
                 }
             }
@@ -175,16 +262,16 @@ local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
         };
         al = kv_lp.align;
         kerr = kv_lp.err;
-        if kerr is GgufError { kerr } else if !(al is int[1..])
-            || al > GGUF_SPEC[#maxAlign]
-            || !gguf_is_pow2(al) { #ggufBadAlignment } else {
-            parse_gguf_tensors(raw, hdr, kv_lp.kvs, kv_lp.cur, al)
-        }
+        if kerr is GgufError { kerr } else if has_dup_kv_keys(kv_lp.kvs) {
+            #ggufBadValueType
+        } else if !(al is int[1..]) || al > GGUF_SPEC[#maxAlign] || !gguf_is_pow2(al) {
+            #ggufBadAlignment
+        } else { parse_gguf_tensors(raw, hdr, kv_lp.kvs, kv_lp.cur, al) }
     }
 }
 
 /// Parses and validates a complete GGUF v3 binary buffer [raw], returning [GgufFile] or a fail-closed
-/// `GgufError`.
+/// `GgufError` (does not compute a full-file checksum; use [gguf_parse_verified] for integrity checks).
 gguf_parse(raw: Bytes) -> GgufFile | GgufError = if raw.len < GGUF_C[#hdrBytes] { #ggufTruncated } else {
     match gguf_parse_header(raw) {
         #ggufTruncated -> #ggufTruncated,
@@ -193,13 +280,14 @@ gguf_parse(raw: Bytes) -> GgufFile | GgufError = if raw.len < GGUF_C[#hdrBytes] 
     }
 };
 
-/// Parses [raw] and verifies its full-buffer 64-bit FNV-1a checksum equals [expected_checksum].
-gguf_parse_verified(raw: Bytes, expected_checksum: int) -> GgufFile | GgufError = if gguf_fnv1a_64(
-    raw,
-    0,
-    raw.len,
-)
-    != expected_checksum { #ggufChecksumMismatch } else { gguf_parse(raw) };
+/// Verifies the full-buffer 64-bit FNV-1a checksum of [raw] once against [expected_checksum] and parses
+/// [raw], populating `GgufFile.checksum` on success.
+gguf_parse_verified(raw: Bytes, expected_checksum: int) -> GgufFile | GgufError {
+    ck = gguf_fnv1a_64(raw, 0, raw.len);
+    if ck != expected_checksum { #ggufChecksumMismatch } else {
+        match gguf_parse(raw) { (f is GgufFile) -> f with { checksum = ck }, e -> e }
+    }
+}
 
 /// Looks up metadata entry [key] in [file], returning `#notFound` when absent.
 gguf_get_kv(file: GgufFile, key: Utf8String) -> GgufKv | #notFound = file.kvs.find(kv -> kv.key == key)
