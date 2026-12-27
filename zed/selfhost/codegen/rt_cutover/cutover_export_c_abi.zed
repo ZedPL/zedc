@@ -1,0 +1,491 @@
+//! Stage Z3 Live `@export_c("s1_*")` C-ABI Wrapper & ELF64/Mach-O/COFF Symbol-Table Emitter
+//! (`PortCaps = []`).
+//!
+//! Maps 100% of legacy `s1_*` / `zed_s1_*` / `g_s1_*` / `main` runtime symbols onto verified pure-Zed modules
+//! across Tier-0 non-circular `zed/prelude/rt_kernel/*` (`rtk_mem_slab`, `rtk_vec_buf`, `rtk_str_box`,
+//! Linux-gated `rtk_os_linux_fs`), Tier-1 `zed/prelude/rt_core/*` and `zed/prelude/rt_os/*`, and Wave-0
+//! `__rt_*` intrinsics, plus CRT-free entrypoints (`_start` ELF64, `LC_MAIN` Mach-O, `mainCRTStartup` COFF),
+//! emitting binary symbol tables (`Elf64_Sym`, `nlist_64`, `IMAGE_SYMBOL`) with zero C-shim deps.
+
+PortCaps = [];
+
+import codegen.rt_zero_shim.rt_os_live_hooks.{LiveOsTarget, target_permits_raw_linux_syscall};
+import codegen.rt_zero_shim.rt_symbol_route.{
+    RT_CORE_MODULES,
+    RT_OS_MODULES,
+    RtSymbolRoute,
+    all_rt_symbol_routes,
+    is_wave0_intrinsic,
+};
+import codegen.rt_zero_shim_e2e.zero_c_shim_symbol_audit.{all_legacy_c_exports};
+import driver.zero_shim_link.entry_stub_plan.{EntryStubPlan, build_entry_stub_plan, validate_entry_stub_plan};
+import driver.zero_shim_link.rt_unit_graph.{ZeroShimTarget, is_forbidden_c_shim_input};
+
+/// Native object/executable container format emitted by the Stage Z3 cutover driver.
+type CutoverObjFormat = #elf64 | #macho64 | #coffPe;
+
+/// Target platforms supported by the Stage Z3 `@export_c("s1_*")` C-ABI cutover emitter.
+type CutoverTarget = #linuxX86_64 | #linuxArm64 | #linuxRv64 | #macosArm64 | #macosX86_64 | #windowsX86_64;
+
+/// Pure-Zed runtime resolution tier for an exported `s1_*` C-ABI wrapper.
+type CutoverLayer = #tier0RtKernel | #tier1RtCore | #tier1RtOs | #wave0Intrinsic;
+
+/// Hardware C-ABI calling convention for exported `s1_*` symbols.
+type CutoverCallConv = #sysvAmd64 | #aapcs64 | #riscvLp64d | #win64Fastcall;
+
+/// Fail-closed error taxonomy for `@export_c("s1_*")` resolution and symbol-table emission.
+type CutoverAbiErr = #errForbiddenCShimSymbol(Utf8String)
+    | #errForbiddenCShimInput(Utf8String)
+    | #errUnmappedRuntimeSymbol(Utf8String)
+    | #errInvalidPureZedTarget(Utf8String)
+    | #errLinuxKernelOnNonLinux(Utf8String)
+    | #errEmptySymbolSet;
+
+/// CRT-free native entrypoint specification replacing `main_shim.c` across ELF64, Mach-O, and COFF.
+struct CutoverEntrySpec {
+    target: CutoverTarget,
+    format: CutoverObjFormat,
+    entry_symbol: Utf8String,
+    entry_mechanism: Utf8String,
+    sym_prefix: Utf8String,
+    calling_conv: CutoverCallConv,
+    raw_syscall_allowed: bool,
+    exit_syscall_nr: int,
+    system_lib: Utf8String,
+    forbids_c_main_shim: bool,
+}
+
+/// Complete `@export_c("s1_*")` C-ABI wrapper mapping one exported symbol to a verified pure-Zed target.
+struct ExportCSymWrapper {
+    export_sym: Utf8String,
+    obj_sym: Utf8String,
+    layer: CutoverLayer,
+    zed_module: Utf8String,
+    zed_mod_stem: Utf8String,
+    zed_fn: Utf8String,
+    calling_conv: CutoverCallConv,
+    export_attr: Utf8String,
+}
+
+/// Emitted native binary symbol-table + string-table payload (ELF64 `.symtab`, Mach-O `nlist_64`, COFF).
+struct ObjSymTableImage {
+    format: CutoverObjFormat,
+    target: CutoverTarget,
+    entry_symbol: Utf8String,
+    symbol_count: int,
+    entry_stride_bytes: int,
+    symtab_bytes: [int],
+    strtab_bytes: [int],
+    symbols: [Utf8String],
+}
+
+/// Verification audit report for a `--zero-c-shim` `@export_c("s1_*")` symbol cutover plan.
+struct CutoverAuditReport {
+    target: CutoverTarget,
+    total_symbols: int,
+    tier0_kernel_count: int,
+    tier1_core_count: int,
+    tier1_os_count: int,
+    wave0_count: int,
+    entry_symbol: Utf8String,
+    entry_mechanism: Utf8String,
+    zero_c_shim_verified: bool,
+    unmapped_symbols: [Utf8String],
+    forbidden_inputs: [Utf8String],
+    invalid_modules: [Utf8String],
+    wrappers: [ExportCSymWrapper],
+}
+
+/// Verified Tier-0 non-circular pure-Zed kernel modules under `zed/prelude/rt_kernel/`.
+RT_KERNEL_MODULES: Set(Utf8String) = {
+    "rtk_prim_iface",
+    "rtk_mem_slab",
+    "rtk_vec_buf",
+    "rtk_str_box",
+    "rtk_os_linux_fs",
+};
+
+/// All 6 native Stage Z3 cutover targets (Linux ELF64 x64/ARM64/RV64, macOS Mach-O ARM64/x64, Win64 COFF).
+ALL_CUTOVER_TARGETS: [CutoverTarget] = [
+    #linuxX86_64,
+    #linuxArm64,
+    #linuxRv64,
+    #macosArm64,
+    #macosX86_64,
+    #windowsX86_64,
+];
+
+local s_at(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local b_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local ssl(s: Utf8String, lo: int, hi: int) -> Utf8String = if lo < 0 || hi < lo || hi > s.byte_len {
+    ""
+} else { s.slice(lo, hi) else #outOfBounds -> @sentinel "" };
+
+local find_b(s: Utf8String, ch: int, pos: int) -> int = loop i {
+    initial .hit = -1;
+    while pos + i < s.byte_len && hit < 0;
+    if b_at(s, pos + i) == ch {
+        hit' = pos + i;
+    };
+}.hit;
+
+local lower_ascii(s: Utf8String) -> Utf8String = loop i {
+    initial .acc = "";
+    while i < s.byte_len;
+    c = b_at(s, i);
+    acc' = acc ++ from_codepoint(if c >= 65 && c <= 90 then c + 32 else c);
+}.acc;
+
+local to_graph_target(t: CutoverTarget) -> ZeroShimTarget = match t {
+    #linuxX86_64 -> ZeroShimTarget(os: #osLinux, arch: #archX86_64),
+    #linuxArm64 -> ZeroShimTarget(os: #osLinux, arch: #archAarch64),
+    #linuxRv64 -> ZeroShimTarget(os: #osLinux, arch: #archRiscv64),
+    #macosArm64 -> ZeroShimTarget(os: #osMacos, arch: #archAarch64),
+    #macosX86_64 -> ZeroShimTarget(os: #osMacos, arch: #archX86_64),
+    #windowsX86_64 -> ZeroShimTarget(os: #osWindows, arch: #archX86_64),
+};
+
+/// Returns `true` iff [t] is a Linux ELF64 target allowing direct Tier-0 `rtk_os_linux_fs` syscalls.
+cutover_target_is_linux(t: CutoverTarget) -> bool = target_permits_raw_linux_syscall(t);
+
+/// Returns the verified CRT-free entrypoint specification for [target] (replacing `main_shim.c`).
+cutover_entry_spec(target: CutoverTarget) -> CutoverEntrySpec {
+    ok = match build_entry_stub_plan(to_graph_target(target), true) {
+        (p is EntryStubPlan) -> match validate_entry_stub_plan(p) { #ok -> true, _ -> false },
+        _ -> false,
+    };
+    is_lin = cutover_target_is_linux(target);
+    is_mac = target == #macosArm64 || target == #macosX86_64;
+    fmt = if is_lin then #elf64 else if is_mac then #macho64 else #coffPe;
+    esym = if is_lin then "_start" else if is_mac then "_main" else "mainCRTStartup";
+    mech = if is_lin then "ELF64_e_entry" else if is_mac then "LC_MAIN" else "PE32+_AddressOfEntryPoint";
+    cc = match target {
+        (#linuxX86_64 | #macosX86_64) -> #sysvAmd64,
+        (#linuxArm64 | #macosArm64) -> #aapcs64,
+        #linuxRv64 -> #riscvLp64d,
+        #windowsX86_64 -> #win64Fastcall,
+    };
+    CutoverEntrySpec(
+        target:,
+        format: fmt,
+        entry_symbol: esym,
+        entry_mechanism: mech,
+        sym_prefix: if is_mac then "_" else "",
+        calling_conv: cc,
+        raw_syscall_allowed: is_lin,
+        exit_syscall_nr: if target == #linuxX86_64 then 231 else if is_lin then 94 else -1,
+        system_lib: if is_mac then "/usr/lib/libSystem.B.dylib" else if is_lin then "" else "kernel32.dll",
+        forbids_c_main_shim: ok,
+    )
+}
+
+/// Applies container-specific C-ABI symbol mangling (`_` prefix on Mach-O, verbatim on ELF64/COFF).
+cutover_obj_sym_name(target: CutoverTarget, c_sym: Utf8String) -> Utf8String = cutover_entry_spec(
+    target,
+).sym_prefix
+    ++ c_sym;
+
+/// Returns `true` iff [sym] references any forbidden legacy C-shim or `libc` startup symbol.
+is_forbidden_c_shim_sym(sym: Utf8String) -> bool {
+    low = lower_ascii(sym);
+    low.contains("rt_shim")
+        || low.contains("main_shim")
+        || low.contains("mcp_tty_bridge")
+        || low.contains("libc_start_main")
+        || low.contains("crt1")
+}
+
+local tier0_core_packed() -> Utf8String {
+    "@rtk_mem_slab;s1_heap_alloc=rtk_alloc;s1_rc_dup=rtk_rc_dup;s1_rc_inc=rtk_rc_dup;"
+        ++ "s1_rc_dup_tagged=rtk_rc_dup;s1_rc_dup_taglist=rtk_rc_dup;s1_rc_drop=rtk_rc_drop;"
+        ++ "s1_rc_drop_tagged=rtk_rc_drop;s1_rc_drop_taglist=rtk_rc_drop;"
+        ++ "s1_rc_live_objects=rtk_live_objects;s1_heap_live_objects=rtk_live_objects;"
+        ++ "s1_rc_is_unique=rtk_rc_is_unique;@rtk_vec_buf;s1_arr_new=s1_arr_new;s1_arr_empty=s1_arr_new;"
+        ++ "s1_arr_get_unchecked=s1_arr_get_unchecked;s1_arr_get_checked=s1_arr_get;"
+        ++ "s1_arr_set_checked=s1_arr_set;s1_arr_set_checked_rc=s1_arr_set;"
+        ++ "s1_arr_push_rc=s1_arr_push_rc;zed_s1_arr_push=s1_arr_push;s1_arr_pop_checked=s1_arr_pop;"
+        ++ "s1_arr_slice=s1_arr_slice;s1_arr_concat=s1_arr_concat;@rtk_str_box;"
+        ++ "s1_str_empty=s1_str_empty;s1_str_from_bytes=s1_str_from_bytes;s1_str_byte_at=s1_str_byte_at;"
+        ++ "s1_str_byte_at_unchecked=s1_str_byte_at;s1_str_concat=s1_str_concat;s1_str_eq=s1_str_eq;"
+        ++ "s1_str_cmp=s1_str_cmp;s1_str_slice=s1_str_slice;s1_int_to_dec=s1_str_from_i64;"
+        ++ "s1_box_alloc=s1_box_alloc;zed_s1_alloc=s1_box_alloc;s1_box_set=s1_box_set;"
+        ++ "s1_box_take_field=s1_box_get;s1_box_pair=s1_pair_alloc;s1_box_pair_rc=s1_pair_alloc;"
+        ++ "s1_rt_pair=s1_pair_alloc;s1_op_closure=s1_clo_alloc;s1_compile_partial=s1_clo_alloc;"
+        ++ "s1_pair_fst_or=s1_pair_fst;s1_pair_snd_or=s1_pair_snd;"
+}
+
+local build_tier0_map(is_linux: bool) -> Map(Utf8String, Utf8String) {
+    lin = "@rtk_os_linux_fs;s1_stdout_write=os_write_stdout;s1_tty_write_stdout=os_write_stdout;"
+        ++ "s1_stderr_write=os_write_stderr;s1_tty_write_stderr=os_write_stderr;s1_open=os_open_ro;"
+        ++ "s1_tty_is_tty=os_tty_is_tty;s1_tty_enter_raw=os_tty_enter_raw;"
+        ++ "s1_tty_leave_raw=os_tty_leave_raw;s1_tty_rows=os_tty_winsize;s1_tty_cols=os_tty_winsize;"
+        ++ "s1_clock_now=os_clock_monotonic_ns;s1_clock_wall_ns=os_clock_wall_ns;"
+        ++ "s1_argv_get=os_argv_ptr_at;s1_int_return_main=os_exit_group;";
+    raw = if is_linux then tier0_core_packed() ++ lin else tier0_core_packed();
+    n = raw.byte_len;
+    loop step {
+        initial .pos = 0;
+        initial .cur = "";
+        initial .m: Map(Utf8String, Utf8String) = Map();
+        while pos < n && step < 256;
+        semi = find_b(raw, 59, pos);
+        end_i = if semi < 0 then n else semi;
+        if b_at(raw, pos) == 64 {
+            cur' = ssl(raw, pos + 1, end_i);
+        } else {
+            eq = find_b(raw, 61, pos);
+            if eq > pos && eq < end_i {
+                m*.set(ssl(raw, pos, eq), cur ++ ":" ++ ssl(raw, eq + 1, end_i));
+            };
+        };
+        pos' = end_i + 1;
+    }.m
+}
+
+local mk_w(
+    spec: CutoverEntrySpec,
+    sym: Utf8String,
+    layer: CutoverLayer,
+    stem: Utf8String,
+    f: Utf8String,
+) -> ExportCSymWrapper {
+    zm = match layer {
+        #tier0RtKernel -> "zed/prelude/rt_kernel/" ++ stem ++ ".zed",
+        #tier1RtCore -> "zed/prelude/rt_core/" ++ stem ++ ".zed",
+        #tier1RtOs -> "zed/prelude/rt_os/" ++ stem ++ ".zed",
+        #wave0Intrinsic -> "zed/backend/wave0/__rt_intrinsics",
+    };
+    ExportCSymWrapper(
+        export_sym: sym,
+        obj_sym: spec.sym_prefix ++ sym,
+        layer:,
+        zed_module: zm,
+        zed_mod_stem: stem,
+        zed_fn: f,
+        calling_conv: spec.calling_conv,
+        export_attr: "@export_c(\"" ++ sym ++ "\")",
+    )
+}
+
+local route_to_wrapper(
+    spec: CutoverEntrySpec,
+    t0: Map(Utf8String, Utf8String),
+    r: RtSymbolRoute,
+) -> ExportCSymWrapper = match t0.get(r.symbol) {
+    #notFound -> match r.target {
+        #rtCore(m, f) -> mk_w(spec, r.symbol, #tier1RtCore, m, f),
+        #rtOs(m, f) -> mk_w(spec, r.symbol, #tier1RtOs, m, f),
+        #wave0Intrinsic(intr) -> mk_w(spec, r.symbol, #wave0Intrinsic, "wave0_backend", intr),
+    },
+    pair -> {
+        col = find_b(pair, 58, 0);
+        stem = if col > 0 then ssl(pair, 0, col) else pair;
+        fn_nm = if col > 0 then ssl(pair, col + 1, pair.byte_len) else r.symbol;
+        mk_w(spec, r.symbol, #tier0RtKernel, stem, fn_nm)
+    },
+};
+
+/// Builds the complete `O(log N)` `@export_c("s1_*")` cutover wrapper index for [target] across Tier-0
+/// `rt_kernel`, Tier-1 `rt_core`/`rt_os`, Wave-0 intrinsics, and the CRT-free process entry stub.
+build_cutover_wrapper_index(target: CutoverTarget) -> Map(Utf8String, ExportCSymWrapper) {
+    spec = cutover_entry_spec(target);
+    t0 = build_tier0_map(spec.raw_syscall_allowed);
+    routes = all_rt_symbol_routes();
+    loop i {
+        initial .m: Map(Utf8String, ExportCSymWrapper) = Map();
+        while i < routes.len;
+        r = routes[i];
+        m*.set(r.symbol, route_to_wrapper(spec, t0, r));
+    }.m
+}
+
+/// Returns `true` iff [w] points to a verified pure-Zed disk module and obeys target syscall isolation.
+wrapper_target_is_valid(target: CutoverTarget, w: ExportCSymWrapper) -> bool {
+    linux_ok = cutover_target_is_linux(target);
+    if is_forbidden_c_shim_sym(w.export_sym) || w.zed_fn == "" { false } else {
+        match w.layer {
+            #tier0RtKernel -> RT_KERNEL_MODULES.contains(w.zed_mod_stem)
+                && (linux_ok || w.zed_mod_stem != "rtk_os_linux_fs"),
+            #tier1RtCore -> RT_CORE_MODULES.contains(w.zed_mod_stem),
+            #tier1RtOs -> RT_OS_MODULES.contains(w.zed_mod_stem),
+            #wave0Intrinsic -> is_wave0_intrinsic(w.zed_fn),
+        }
+    }
+}
+
+/// Resolves [sym] in [idx] for [target], rejecting C-shim, unmapped, or target-incompatible symbols.
+resolve_export_c_wrapper(
+    target: CutoverTarget,
+    idx: Map(Utf8String, ExportCSymWrapper),
+    sym: Utf8String,
+) -> ExportCSymWrapper | CutoverAbiErr = if is_forbidden_c_shim_sym(sym) {
+    #errForbiddenCShimSymbol(sym)
+} else {
+    match idx.get(sym) {
+        #notFound -> #errUnmappedRuntimeSymbol(sym),
+        w -> if !cutover_target_is_linux(target) && w.zed_mod_stem == "rtk_os_linux_fs" {
+            #errLinuxKernelOnNonLinux(sym)
+        } else if !wrapper_target_is_valid(target, w) { #errInvalidPureZedTarget(w.zed_module) } else { w },
+    }
+};
+
+/// Renders the exact pure-Zed `@export_c("s1_*")` C-ABI wrapper declaration for [w].
+render_export_c_wrapper_zed(w: ExportCSymWrapper) -> Utf8String = w.export_attr
+    ++ " "
+    ++ w.export_sym
+    ++ " -> "
+    ++ w.zed_mod_stem
+    ++ "."
+    ++ w.zed_fn;
+
+local push_le(dst: [int], v: int, n: int) -> [int] = loop i {
+    initial .out = dst;
+    while i < n;
+    out*.push(bitAnd(shr(v, shl(i, 3)), 255));
+}.out;
+
+local push_cstr(dst: [int], s: Utf8String) -> [int] = loop i {
+    initial .out = dst;
+    while i < s.byte_len;
+    out*.push(b_at(s, i));
+}.out.push(0);
+
+local emit_fmt_symtab(fmt: CutoverObjFormat, syms: [Utf8String]) -> ([int], [int]) {
+    st = loop i {
+        initial .sym: [int] = if fmt == #elf64 then for _ in 0..<24 { 0 } else [];
+        initial .str: [int] = match fmt { #elf64 -> [0], #macho64 -> [32, 0], #coffPe -> [0, 0, 0, 0] };
+        while i < syms.len;
+        nm = s_at(syms, i);
+        off = str.len;
+        is_short_coff = fmt == #coffPe && nm.byte_len <= 8;
+        str' = if is_short_coff then str else push_cstr(str, nm);
+        sym' = match fmt {
+            #elf64 -> push_le(
+                push_le(push_le(push_le(sym, off, 4).push(0x12).push(0), 1, 2), 0x400100 + shl(i, 6), 8),
+                64,
+                8,
+            ),
+            #macho64 -> push_le(
+                push_le(push_le(sym, off, 4).push(0x0F).push(1), 0, 2),
+                0x100004000 + shl(i, 6),
+                8,
+            ),
+            #coffPe -> {
+                s_hdr = if is_short_coff {
+                    loop j {
+                        initial .b = sym;
+                        while j < 8;
+                        b*.push(if j < nm.byte_len then b_at(nm, j) else 0);
+                    }.b
+                } else { push_le(push_le(sym, 0, 4), off, 4) };
+                push_le(push_le(push_le(s_hdr, shl(i, 6), 4), 1, 2), 0x20, 2).push(2).push(0)
+            },
+        };
+    };
+    out_str = if fmt != #coffPe { st.str } else {
+        loop k {
+            initial .d = st.str;
+            while k < 4;
+            d' = d.set(k, bitAnd(shr(st.str.len, shl(k, 3)), 255)) else #outOfBounds -> d;
+        }.d
+    };
+    (st.sym, out_str)
+}
+
+/// Emits native ELF64 `.symtab`, Mach-O `nlist_64`, or COFF `IMAGE_SYMBOL` binary tables for [wrappers].
+emit_obj_symbol_table(
+    target: CutoverTarget,
+    wrappers: [ExportCSymWrapper],
+    include_entry: bool,
+) -> ObjSymTableImage | CutoverAbiErr = if wrappers.len == 0 && !include_entry { #errEmptySymbolSet } else {
+    spec = cutover_entry_spec(target);
+    syms = loop i {
+        initial .out: [Utf8String] = if include_entry then [spec.entry_symbol] else [];
+        while i < wrappers.len;
+        out' = out.push(wrappers[i].obj_sym);
+    }.out;
+    (sym_bs, str_bs) = emit_fmt_symtab(spec.format, syms);
+    stride = match spec.format { #elf64 -> 24, #macho64 -> 16, #coffPe -> 18 };
+    ObjSymTableImage(
+        format: spec.format,
+        target:,
+        entry_symbol: spec.entry_symbol,
+        symbol_count: syms.len,
+        entry_stride_bytes: stride,
+        symtab_bytes: sym_bs,
+        strtab_bytes: str_bs,
+        symbols: syms,
+    )
+};
+
+/// Verifies a `--zero-c-shim` link plan for [target], rejecting C-shim inputs or unmapped `s1_*` symbols.
+verify_cutover_link_plan(
+    target: CutoverTarget,
+    required_syms: [Utf8String],
+    link_inputs: [Utf8String],
+) -> CutoverAuditReport {
+    spec = cutover_entry_spec(target);
+    idx = build_cutover_wrapper_index(target);
+    bad_in = loop i {
+        initial .bad: [Utf8String] = [];
+        while i < link_inputs.len;
+        inp = s_at(link_inputs, i);
+        bad' = if is_forbidden_c_shim_input(inp) then bad.push(inp) else bad;
+    }.bad;
+    st = loop i {
+        initial .t0 = 0;
+        initial .tc = 0;
+        initial .to = 0;
+        initial .tw = 0;
+        initial .unm: [Utf8String] = [];
+        initial .inv: [Utf8String] = [];
+        initial .ws: [ExportCSymWrapper] = [];
+        while i < required_syms.len;
+        sym = s_at(required_syms, i);
+        match resolve_export_c_wrapper(target, idx, sym) {
+            (w is ExportCSymWrapper) -> {
+                ws' = ws.push(w);
+                t0' = t0 + (if w.layer == #tier0RtKernel then 1 else 0);
+                tc' = tc + (if w.layer == #tier1RtCore then 1 else 0);
+                to' = to + (if w.layer == #tier1RtOs then 1 else 0);
+                tw' = tw + (if w.layer == #wave0Intrinsic then 1 else 0);
+            },
+            (#errInvalidPureZedTarget(m) | #errLinuxKernelOnNonLinux(m)) -> {
+                inv' = inv.push(m);
+            },
+            _ -> {
+                unm' = unm.push(sym);
+            },
+        };
+    };
+    ok = required_syms.len > 0
+        && bad_in.len == 0
+        && st.unm.len == 0
+        && st.inv.len == 0
+        && spec.forbids_c_main_shim;
+    CutoverAuditReport(
+        target:,
+        total_symbols: required_syms.len,
+        tier0_kernel_count: st.t0,
+        tier1_core_count: st.tc,
+        tier1_os_count: st.to,
+        wave0_count: st.tw,
+        entry_symbol: spec.entry_symbol,
+        entry_mechanism: spec.entry_mechanism,
+        zero_c_shim_verified: ok,
+        unmapped_symbols: st.unm,
+        forbidden_inputs: bad_in,
+        invalid_modules: st.inv,
+        wrappers: st.ws,
+    )
+}
+
+/// Audits 100% of all 444 legacy C-shim exports (`rt_shim.c`, `rt_shim_ecs_v091.h`, `mcp_tty_bridge.c`,
+/// `main_shim.c`) for [target], asserting zero C-shim dependencies.
+audit_complete_444_cutover(target: CutoverTarget) -> CutoverAuditReport = verify_cutover_link_plan(
+    target,
+    all_legacy_c_exports(),
+    ["zed_user_app.o", "libzed_rt_pure.a"],
+);
