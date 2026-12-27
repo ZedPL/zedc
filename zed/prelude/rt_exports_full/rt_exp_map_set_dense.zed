@@ -1,0 +1,494 @@
+//! Stage Z7 non-circular pure-Zed flat-memory open-addressed Hash Map, Hash Set, and word-granularity
+//! `@dense` (`W in 1..63`, `+1` guard word) ABI over `RtkMem` (`rtk_mem_slab`, `PortCaps = []`).
+//!
+//! ZERO `Map()`, `Set()`, `.push()`, `++`, or circular stdlib allocations. All headers and backing buffers
+//! live strictly in raw slab/`SYS_mmap` bytes with Perceus CoW and verified `live_objects == 0` after drops.
+
+PortCaps = [];
+
+import rt_kernel.rtk_mem_slab.{
+    rtk_alloc,
+    rtk_raw_buf_alloc,
+    rtk_raw_buf_free,
+    rtk_rc_audit_live,
+    rtk_rc_drop,
+    rtk_rc_is_unique,
+    rtk_record_trap,
+};
+import rt_kernel.rtk_prim_iface.{
+    ERR_INVALID_PTR,
+    ERR_OOB,
+    HDR_SIZE,
+    OFF_META,
+    RTK_OK,
+    RtkMem,
+    RtkRes,
+    TAG_ARR,
+    __rt_load_u64,
+    __rt_memcpy,
+    __rt_store_u64,
+    rtk_meta_aux,
+    rtk_meta_hi48,
+    rtk_meta_kind,
+    rtk_meta_pack,
+};
+
+ERR_NOT_FOUND = -8;
+
+local MAP_AUX = 2304;
+
+local SET_AUX = 3072;
+
+local DENSE_AUX = 2560;
+
+local TBL_HDR_BYTES = 40;
+
+local TBL_INIT_CAP = 8;
+
+local SLOT_EMPTY = 0;
+
+local SLOT_OCCUPIED = 1;
+
+local SLOT_TOMBSTONE = 2;
+
+local struct TblProbe { found: int, ins: int }
+
+local join_i64(hi32: int, lo32: int) -> int {
+    (h, l) = (bitAnd(hi32, 0xFFFFFFFF), bitAnd(lo32, 0xFFFFFFFF));
+    if h >= 0x80000000 { shl(h - 0x100000000, 32) + l } else { shl(h, 32) + l }
+}
+
+local lsr64(x: int, s: int) -> int {
+    (lo, hi) = (bitAnd(x, 0xFFFFFFFF), bitAnd(shr(x, 32), 0xFFFFFFFF));
+    if s <= 0 { join_i64(hi, lo) } else if s >= 64 { 0 } else if s >= 32 { shr(hi, s - 32) } else {
+        join_i64(shr(hi, s), bitOr(shr(lo, s), bitAnd(shl(hi, 32 - s), 0xFFFFFFFF)))
+    }
+}
+
+local shl64(x: int, s: int) -> int {
+    (lo, hi) = (bitAnd(x, 0xFFFFFFFF), bitAnd(shr(x, 32), 0xFFFFFFFF));
+    if s <= 0 { join_i64(hi, lo) } else if s >= 64 { 0 } else if s >= 32 {
+        join_i64(bitAnd(shl(lo, s - 32), 0xFFFFFFFF), 0)
+    } else {
+        nh = bitOr(bitAnd(shl(hi, s), 0xFFFFFFFF), shr(lo, 32 - s));
+        join_i64(nh, bitAnd(shl(lo, s), 0xFFFFFFFF))
+    }
+}
+
+local mask64(w: int) -> int = if w <= 0 { 0 } else if w >= 64 { -1 } else if w == 63 {
+    0x7FFFFFFFFFFFFFFF
+} else { shl(1, w) - 1 };
+
+local sext64(u: int, w: int) -> int = if w < 1 || w > 63 { u } else {
+    (v, sb) = (bitAnd(u, mask64(w)), shl64(1, w - 1));
+    if bitAnd(v, sb) == 0 { v } else { v - sb - sb }
+};
+
+local hash_i64(k: int) -> int {
+    lo = bitAnd(k, 0xFFFFFFFF);
+    hi = bitAnd(shr(k, 32), 0xFFFFFFFF);
+    h0 = bitXor(lo, bitXor(hi, 0x9E3779B9));
+    h1 = bitAnd(bitXor(h0, shr(h0, 16)), 0xFFFFFFFF);
+    h2 = bitAnd(h1 + shl(bitAnd(h1, 0x7FFFFF), 9), 0xFFFFFFFF);
+    h3 = bitXor(h2, shr(h2, 11));
+    bitAnd(h3 + shl(bitAnd(h3, 0x3FFFFFF), 5), 0xFFFFFFFF)
+}
+
+local kind_aux_check(mem: RtkMem, ptr: int, want_aux: int, for_drop: bool) -> int {
+    if ptr == 0 { ERR_INVALID_PTR } else {
+        aud = rtk_rc_audit_live(mem, ptr, for_drop);
+        if aud != RTK_OK { aud } else {
+            meta = __rt_load_u64(mem, ptr - HDR_SIZE + OFF_META);
+            if rtk_meta_kind(meta) != TAG_ARR || rtk_meta_aux(meta) != want_aux { ERR_INVALID_PTR } else {
+                RTK_OK
+            }
+        }
+    }
+}
+
+local tbl_alloc(mem: RtkMem, want_aux: int, cap: int) -> RtkRes {
+    ar = rtk_alloc(mem, TBL_HDR_BYTES, rtk_meta_pack(TAG_ARR, want_aux, 0));
+    if ar.err != RTK_OK { ar } else {
+        br = rtk_raw_buf_alloc(ar.mem, shl(cap, 5));
+        if br.err != RTK_OK {
+            dr = rtk_rc_drop(br.mem, ar.val);
+            RtkRes(mem: dr.mem, val: 0, err: br.err)
+        } else {
+            m1 = __rt_store_u64(__rt_store_u64(br.mem, ar.val, 0), ar.val + 8, shl(cap, 2));
+            m2 = __rt_store_u64(__rt_store_u64(m1, ar.val + 16, br.val), ar.val + 24, cap);
+            RtkRes(mem: __rt_store_u64(m2, ar.val + 32, 0), val: ar.val, err: RTK_OK)
+        }
+    }
+}
+
+local tbl_probe(mem: RtkMem, data: int, cap: int, key: int, h: int) -> TblProbe {
+    mask = cap - 1;
+    s0 = bitAnd(h, mask);
+    st = loop step {
+        initial .found = -1;
+        initial .tomb = -1;
+        initial .empty_s = -1;
+        while step < cap && found < 0 && empty_s < 0;
+        slot = bitAnd(s0 + step, mask);
+        p = data + shl(slot, 5);
+        s = __rt_load_u64(mem, p);
+        if s == SLOT_EMPTY {
+            empty_s' = slot;
+        } else if s == SLOT_OCCUPIED && __rt_load_u64(mem, p + 8) == key {
+            found' = slot;
+        } else if s == SLOT_TOMBSTONE && tomb < 0 {
+            tomb' = slot;
+        };
+    };
+    ins = if st.tomb >= 0 then st.tomb else st.empty_s;
+    TblProbe(found: st.found, ins:)
+}
+
+local tbl_store_slot(mem: RtkMem, data: int, slot: int, st: int, key: int, val: int, h: int) -> RtkMem {
+    p = data + shl(slot, 5);
+    m1 = __rt_store_u64(__rt_store_u64(mem, p, st), p + 8, key);
+    __rt_store_u64(__rt_store_u64(m1, p + 16, val), p + 24, h)
+}
+
+local tbl_rehash(mem: RtkMem, ptr: int, ncap: int) -> RtkRes {
+    ocap = __rt_load_u64(mem, ptr + 24);
+    odata = __rt_load_u64(mem, ptr + 16);
+    nb = rtk_raw_buf_alloc(mem, shl(ncap, 5));
+    if nb.err != RTK_OK { nb } else {
+        m1 = loop i {
+            initial .m = nb.mem;
+            while i < ocap;
+            op = odata + shl(i, 5);
+            if __rt_load_u64(m, op) == SLOT_OCCUPIED {
+                k = __rt_load_u64(m, op + 8);
+                v = __rt_load_u64(m, op + 16);
+                h = __rt_load_u64(m, op + 24);
+                pr = tbl_probe(m, nb.val, ncap, k, h);
+                m' = if pr.ins >= 0 then tbl_store_slot(m, nb.val, pr.ins, SLOT_OCCUPIED, k, v, h) else m;
+            };
+        }.m;
+        bf = rtk_raw_buf_free(m1, odata, shl(ocap, 5));
+        m2 = __rt_store_u64(__rt_store_u64(bf.mem, ptr + 8, shl(ncap, 2)), ptr + 16, nb.val);
+        m3 = __rt_store_u64(__rt_store_u64(m2, ptr + 24, ncap), ptr + 32, 0);
+        RtkRes(mem: m3, val: ptr, err: bf.err)
+    }
+}
+
+local tbl_cow_unique(mem: RtkMem, ptr: int, want_aux: int) -> RtkRes {
+    chk = kind_aux_check(mem, ptr, want_aux, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else if rtk_rc_is_unique(
+        mem,
+        ptr,
+    ) { RtkRes(mem:, val: ptr, err: RTK_OK) } else {
+        cap = __rt_load_u64(mem, ptr + 24);
+        len = __rt_load_u64(mem, ptr);
+        odata = __rt_load_u64(mem, ptr + 16);
+        tombs = __rt_load_u64(mem, ptr + 32);
+        na = tbl_alloc(mem, want_aux, cap);
+        if na.err != RTK_OK { na } else {
+            ndata = __rt_load_u64(na.mem, na.val + 16);
+            m1 = __rt_memcpy(na.mem, ndata, odata, shl(cap, 5));
+            m2 = __rt_store_u64(__rt_store_u64(m1, na.val, len), na.val + 32, tombs);
+            dr = rtk_rc_drop(m2, ptr);
+            RtkRes(mem: dr.mem, val: na.val, err: dr.err)
+        }
+    }
+}
+
+local tbl_put(mem: RtkMem, ptr: int, key: int, val: int, want_aux: int) -> RtkRes {
+    cw = tbl_cow_unique(mem, ptr, want_aux);
+    if cw.err != RTK_OK { cw } else {
+        len = __rt_load_u64(cw.mem, cw.val);
+        cap = __rt_load_u64(cw.mem, cw.val + 24);
+        tombs = __rt_load_u64(cw.mem, cw.val + 32);
+        rh = if (len + tombs + 1) * 10 >= cap * 7 {
+            ncap = if (len + 1) * 10 >= cap * 7 then shl(cap, 1) else cap;
+            tbl_rehash(cw.mem, cw.val, ncap)
+        } else { cw };
+        if rh.err != RTK_OK { rh } else {
+            cur_cap = __rt_load_u64(rh.mem, rh.val + 24);
+            data = __rt_load_u64(rh.mem, rh.val + 16);
+            h = hash_i64(key);
+            pr = tbl_probe(rh.mem, data, cur_cap, key, h);
+            if pr.found >= 0 {
+                m1 = __rt_store_u64(rh.mem, data + shl(pr.found, 5) + 16, val);
+                RtkRes(mem: m1, val: rh.val, err: RTK_OK)
+            } else {
+                was_tomb = __rt_load_u64(rh.mem, data + shl(pr.ins, 5)) == SLOT_TOMBSTONE;
+                m1 = tbl_store_slot(rh.mem, data, pr.ins, SLOT_OCCUPIED, key, val, h);
+                m2 = __rt_store_u64(m1, rh.val, __rt_load_u64(m1, rh.val) + 1);
+                m3 = if was_tomb then __rt_store_u64(
+                    m2,
+                    rh.val + 32,
+                    __rt_load_u64(m2, rh.val + 32) - 1,
+                ) else m2;
+                RtkRes(mem: m3, val: rh.val, err: RTK_OK)
+            }
+        }
+    }
+}
+
+local tbl_get(mem: RtkMem, ptr: int, key: int, want_aux: int) -> RtkRes {
+    chk = kind_aux_check(mem, ptr, want_aux, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        cap = __rt_load_u64(mem, ptr + 24);
+        data = __rt_load_u64(mem, ptr + 16);
+        pr = tbl_probe(mem, data, cap, key, hash_i64(key));
+        if pr.found < 0 { RtkRes(mem:, val: 0, err: ERR_NOT_FOUND) } else {
+            RtkRes(mem:, val: __rt_load_u64(mem, data + shl(pr.found, 5) + 16), err: RTK_OK)
+        }
+    }
+}
+
+local tbl_del(mem: RtkMem, ptr: int, key: int, want_aux: int) -> RtkRes {
+    chk = kind_aux_check(mem, ptr, want_aux, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        cap0 = __rt_load_u64(mem, ptr + 24);
+        data0 = __rt_load_u64(mem, ptr + 16);
+        pr0 = tbl_probe(mem, data0, cap0, key, hash_i64(key));
+        if pr0.found < 0 { RtkRes(mem:, val: ptr, err: RTK_OK) } else {
+            cw = tbl_cow_unique(mem, ptr, want_aux);
+            if cw.err != RTK_OK { cw } else {
+                data = __rt_load_u64(cw.mem, cw.val + 16);
+                m1 = tbl_store_slot(cw.mem, data, pr0.found, SLOT_TOMBSTONE, 0, 0, 0);
+                m2 = __rt_store_u64(m1, cw.val, __rt_load_u64(m1, cw.val) - 1);
+                m3 = __rt_store_u64(m2, cw.val + 32, __rt_load_u64(m2, cw.val + 32) + 1);
+                RtkRes(mem: m3, val: cw.val, err: RTK_OK)
+            }
+        }
+    }
+}
+
+local tbl_contains(mem: RtkMem, ptr: int, key: int, want_aux: int) -> int {
+    if kind_aux_check(mem, ptr, want_aux, false) != RTK_OK { 0 } else {
+        pr = tbl_probe(mem, __rt_load_u64(mem, ptr + 16), __rt_load_u64(mem, ptr + 24), key, hash_i64(key));
+        if pr.found >= 0 then 1 else 0
+    }
+}
+
+local tbl_len(mem: RtkMem, ptr: int, want_aux: int) -> int = if kind_aux_check(mem, ptr, want_aux, false)
+    != RTK_OK { 0 } else { __rt_load_u64(mem, ptr) };
+
+local tbl_drop(mem: RtkMem, ptr: int, want_aux: int) -> RtkRes {
+    if ptr == 0 { RtkRes(mem:, val: 0, err: RTK_OK) } else {
+        chk = kind_aux_check(mem, ptr, want_aux, true);
+        if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+            rtk_rc_drop(mem, ptr)
+        }
+    }
+}
+
+// =========================================================================
+// 1. Flat-Memory Open-Addressed Hash Map Exports (`rt_exp_map_*`)
+// =========================================================================
+
+/// Allocates a new empty flat-memory Hash Map (`RC = 1`, initial capacity 8 buckets).
+rt_exp_map_new(mem: RtkMem) -> RtkRes = tbl_alloc(mem, MAP_AUX, TBL_INIT_CAP);
+
+/// Inserts or updates `[key -> val]` in Map [m_ptr] (CoW-safe; auto-rehashes at 70% load).
+rt_exp_map_set(mem: RtkMem, m_ptr: int, key: int, val: int) -> RtkRes = tbl_put(
+    mem,
+    m_ptr,
+    key,
+    val,
+    MAP_AUX,
+);
+
+/// Looks up [key] in Map [m_ptr] (`err = RTK_OK` with `.val`, or `err = ERR_NOT_FOUND`).
+rt_exp_map_get(mem: RtkMem, m_ptr: int, key: int) -> RtkRes = tbl_get(mem, m_ptr, key, MAP_AUX);
+
+/// Returns `1` iff [key] exists in Map [m_ptr], else `0`.
+rt_exp_map_contains(mem: RtkMem, m_ptr: int, key: int) -> int = tbl_contains(mem, m_ptr, key, MAP_AUX);
+
+/// Removes [key] from Map [m_ptr] if present (CoW-safe; leaves tombstone for probe integrity).
+rt_exp_map_delete(mem: RtkMem, m_ptr: int, key: int) -> RtkRes = tbl_del(mem, m_ptr, key, MAP_AUX);
+
+/// Returns live entry count of Map [m_ptr] (`0` on null/invalid).
+rt_exp_map_len(mem: RtkMem, m_ptr: int) -> int = tbl_len(mem, m_ptr, MAP_AUX);
+
+/// Drops one Perceus reference to Map [m_ptr], releasing buckets and header at `RC == 1`.
+rt_exp_map_drop(mem: RtkMem, m_ptr: int) -> RtkRes = tbl_drop(mem, m_ptr, MAP_AUX);
+
+// =========================================================================
+// 2. Flat-Memory Open-Addressed Hash Set Exports (`rt_exp_set_*`)
+// =========================================================================
+
+/// Allocates a new empty flat-memory Hash Set (`RC = 1`, initial capacity 8 buckets).
+rt_exp_set_new(mem: RtkMem) -> RtkRes = tbl_alloc(mem, SET_AUX, TBL_INIT_CAP);
+
+/// Inserts [key] into Set [s_ptr] (idempotent, CoW-safe; auto-rehashes at 70% load).
+rt_exp_set_insert(mem: RtkMem, s_ptr: int, key: int) -> RtkRes = tbl_put(mem, s_ptr, key, 1, SET_AUX);
+
+/// Removes [key] from Set [s_ptr] if present (CoW-safe).
+rt_exp_set_remove(mem: RtkMem, s_ptr: int, key: int) -> RtkRes = tbl_del(mem, s_ptr, key, SET_AUX);
+
+/// Returns `1` iff [key] exists in Set [s_ptr], else `0`.
+rt_exp_set_contains(mem: RtkMem, s_ptr: int, key: int) -> int = tbl_contains(mem, s_ptr, key, SET_AUX);
+
+/// Returns live element count of Set [s_ptr] (`0` on null/invalid).
+rt_exp_set_len(mem: RtkMem, s_ptr: int) -> int = tbl_len(mem, s_ptr, SET_AUX);
+
+/// Drops one Perceus reference to Set [s_ptr], releasing buckets and header at `RC == 1`.
+rt_exp_set_drop(mem: RtkMem, s_ptr: int) -> RtkRes = tbl_drop(mem, s_ptr, SET_AUX);
+
+// =========================================================================
+// 3. Word-Granularity `@dense` Bit-Packed Exports (`rt_exp_dense_*`)
+// =========================================================================
+
+local dense_is_pow2(w: int) -> bool = w > 0 && w <= 63 && bitAnd(w, w - 1) == 0;
+
+local dense_data_words(w: int, len: int) -> int = if w >= 1 && w <= 63 && len > 0 {
+    shr(len * w + 63, 6)
+} else { 0 };
+
+local dense_guard_words(w: int, len: int) -> int = if w >= 1 && w <= 63 && len > 0 && !dense_is_pow2(w) {
+    1
+} else { 0 };
+
+local ins_bits(word: int, bo: int, nb: int, val: int) -> int {
+    m = mask64(nb);
+    bitOr(bitAnd(word, bitXor(shl64(m, bo), -1)), shl64(bitAnd(val, m), bo))
+}
+
+local dense_cow_unique(mem: RtkMem, d_ptr: int) -> RtkRes {
+    if rtk_rc_is_unique(mem, d_ptr) { RtkRes(mem:, val: d_ptr, err: RTK_OK) } else {
+        meta = __rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META);
+        w = rtk_meta_hi48(meta);
+        len = __rt_load_u64(mem, d_ptr);
+        aw = __rt_load_u64(mem, d_ptr + 8);
+        odata = __rt_load_u64(mem, d_ptr + 16);
+        dw = dense_data_words(w, len);
+        ar = rtk_alloc(mem, 24, meta);
+        if ar.err != RTK_OK { ar } else if aw <= 0 {
+            m1 = __rt_store_u64(
+                __rt_store_u64(__rt_store_u64(ar.mem, ar.val, len), ar.val + 8, 0),
+                ar.val + 16,
+                0,
+            );
+            dr = rtk_rc_drop(m1, d_ptr);
+            RtkRes(mem: dr.mem, val: ar.val, err: dr.err)
+        } else {
+            br = rtk_raw_buf_alloc(ar.mem, shl(aw, 3));
+            if br.err != RTK_OK {
+                dr = rtk_rc_drop(br.mem, ar.val);
+                RtkRes(mem: dr.mem, val: 0, err: br.err)
+            } else {
+                m1 = if dw > 0 && odata != 0 then __rt_memcpy(br.mem, br.val, odata, shl(dw, 3)) else br.mem;
+                m2 = __rt_store_u64(__rt_store_u64(m1, ar.val, len), ar.val + 8, aw);
+                m3 = __rt_store_u64(m2, ar.val + 16, br.val);
+                dr = rtk_rc_drop(m3, d_ptr);
+                RtkRes(mem: dr.mem, val: ar.val, err: dr.err)
+            }
+        }
+    }
+}
+
+/// Allocates a zeroed word-granularity `@dense` array (`width in 1..63`, `len >= 0`, `+1` guard word).
+rt_exp_dense_new(mem: RtkMem, width: int, len: int) -> RtkRes {
+    if width < 1 || width > 63 || len < 0 {
+        RtkRes(mem: rtk_record_trap(mem, ERR_INVALID_PTR), val: 0, err: ERR_INVALID_PTR)
+    } else {
+        aw = dense_data_words(width, len) + dense_guard_words(width, len);
+        ar = rtk_alloc(mem, 24, rtk_meta_pack(TAG_ARR, DENSE_AUX, width));
+        if ar.err != RTK_OK { ar } else if aw == 0 {
+            m1 = __rt_store_u64(
+                __rt_store_u64(__rt_store_u64(ar.mem, ar.val, len), ar.val + 8, 0),
+                ar.val + 16,
+                0,
+            );
+            RtkRes(mem: m1, val: ar.val, err: RTK_OK)
+        } else {
+            br = rtk_raw_buf_alloc(ar.mem, shl(aw, 3));
+            if br.err != RTK_OK {
+                dr = rtk_rc_drop(br.mem, ar.val);
+                RtkRes(mem: dr.mem, val: 0, err: br.err)
+            } else {
+                m1 = __rt_store_u64(__rt_store_u64(br.mem, ar.val, len), ar.val + 8, aw);
+                RtkRes(mem: __rt_store_u64(m1, ar.val + 16, br.val), val: ar.val, err: RTK_OK)
+            }
+        }
+    }
+}
+
+/// Returns element length of `@dense` array [d_ptr] (`0` on null/invalid).
+rt_exp_dense_len(mem: RtkMem, d_ptr: int) -> int = if kind_aux_check(mem, d_ptr, DENSE_AUX, false) != RTK_OK {
+    0
+} else { __rt_load_u64(mem, d_ptr) };
+
+/// Returns element bit-width (`1..63`) of `@dense` array [d_ptr] (`0` on null/invalid).
+rt_exp_dense_width(mem: RtkMem, d_ptr: int) -> int = if kind_aux_check(mem, d_ptr, DENSE_AUX, false)
+    != RTK_OK { 0 } else { rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META)) };
+
+/// Word-granularity unsigned read from `@dense` [d_ptr] at [idx] (`ERR_OOB` on out-of-bounds).
+rt_exp_dense_get(mem: RtkMem, d_ptr: int, idx: int) -> RtkRes {
+    chk = kind_aux_check(mem, d_ptr, DENSE_AUX, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+        len = __rt_load_u64(mem, d_ptr);
+        aw = __rt_load_u64(mem, d_ptr + 8);
+        data = __rt_load_u64(mem, d_ptr + 16);
+        if idx < 0 || idx >= len { RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB) } else {
+            (wi, bo) = (shr(idx * w, 6), bitAnd(idx * w, 63));
+            need_i = if dense_is_pow2(w) then wi else wi + 1;
+            if need_i >= aw { RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB) } else {
+                w0 = __rt_load_u64(mem, data + shl(wi, 3));
+                comb = if dense_is_pow2(w) || bo == 0 { lsr64(w0, bo) } else {
+                    bitOr(lsr64(w0, bo), shl64(__rt_load_u64(mem, data + shl(wi + 1, 3)), 64 - bo))
+                };
+                RtkRes(mem:, val: bitAnd(comb, mask64(w)), err: RTK_OK)
+            }
+        }
+    }
+}
+
+/// Word-granularity sign-extended read from `@dense` [d_ptr] at [idx].
+rt_exp_dense_get_signed(mem: RtkMem, d_ptr: int, idx: int) -> RtkRes {
+    r = rt_exp_dense_get(mem, d_ptr, idx);
+    if r.err != RTK_OK { r } else {
+        w = rtk_meta_hi48(__rt_load_u64(r.mem, d_ptr - HDR_SIZE + OFF_META));
+        RtkRes(mem: r.mem, val: sext64(r.val, w), err: RTK_OK)
+    }
+}
+
+/// Word-granularity CoW write on `@dense` [d_ptr] at [idx] (NEVER touches the `+1` guard word).
+rt_exp_dense_set(mem: RtkMem, d_ptr: int, idx: int, val: int) -> RtkRes {
+    chk = kind_aux_check(mem, d_ptr, DENSE_AUX, false);
+    if chk != RTK_OK { RtkRes(mem: rtk_record_trap(mem, chk), val: 0, err: chk) } else {
+        w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+        len = __rt_load_u64(mem, d_ptr);
+        if idx < 0 || idx >= len { RtkRes(mem: rtk_record_trap(mem, ERR_OOB), val: 0, err: ERR_OOB) } else {
+            cw = dense_cow_unique(mem, d_ptr);
+            if cw.err != RTK_OK { cw } else {
+                dw = dense_data_words(w, len);
+                data = __rt_load_u64(cw.mem, cw.val + 16);
+                (wi, bo) = (shr(idx * w, 6), bitAnd(idx * w, 63));
+                (mv, lb) = (bitAnd(val, mask64(w)), if bo + w <= 64 then w else 64 - bo);
+                hb = w - lb;
+                if wi < 0 || wi >= dw || hb > 0 && wi + 1 >= dw {
+                    RtkRes(mem: rtk_record_trap(cw.mem, ERR_OOB), val: cw.val, err: ERR_OOB)
+                } else {
+                    p0 = data + shl(wi, 3);
+                    m1 = __rt_store_u64(cw.mem, p0, ins_bits(__rt_load_u64(cw.mem, p0), bo, lb, mv));
+                    m2 = if hb <= 0 { m1 } else {
+                        __rt_store_u64(m1, p0 + 8, ins_bits(__rt_load_u64(m1, p0 + 8), 0, hb, lsr64(mv, lb)))
+                    };
+                    RtkRes(mem: m2, val: cw.val, err: RTK_OK)
+                }
+            }
+        }
+    }
+}
+
+/// Reads the `+1` trailing guard word of `@dense` [d_ptr] (always `0` for valid non-pow2 arrays).
+rt_exp_dense_guard_word(mem: RtkMem, d_ptr: int) -> int {
+    if kind_aux_check(mem, d_ptr, DENSE_AUX, false) != RTK_OK { 0 } else {
+        w = rtk_meta_hi48(__rt_load_u64(mem, d_ptr - HDR_SIZE + OFF_META));
+        len = __rt_load_u64(mem, d_ptr);
+        if dense_guard_words(w, len) == 0 { 0 } else {
+            __rt_load_u64(mem, __rt_load_u64(mem, d_ptr + 16) + shl(dense_data_words(w, len), 3))
+        }
+    }
+}
+
+/// Drops one Perceus reference to `@dense` [d_ptr], freeing backing word buffer + header at `RC == 1`.
+rt_exp_dense_drop(mem: RtkMem, d_ptr: int) -> RtkRes = tbl_drop(mem, d_ptr, DENSE_AUX);
