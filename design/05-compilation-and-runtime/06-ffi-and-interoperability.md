@@ -160,7 +160,7 @@ transformVec3: (
     <b><i>@borrowed</i></b> mat: [<b>f32</b>],
 ) -&gt; [Vec3] <b>with</b> <b>commutes</b>(<b>#all</b>);</code></pre>
 
-> **Normative Contract vs. Incremental Front-End Lowering:** The C ABI slice pairs, unique out-buffer protocol, and `E_DENSE_ELEM_PTR_BORROW` rejection rule define the normative `@borrowed` FFI contract. Runtime slice-borrow primitives and word-granularity `@dense` ABI layouts (`zed/prelude/rt_core/abi_layout.zed`, `zed/prelude/rt_core/rt_packed_dense.zed`) implement the underlying buffer contracts; bootstrap front-end builds may reject `@borrowed`, `@dense`, Hurwitz (`[complex(T)]`/`[quat(T)]`/`[oct(T)]`), sub-byte `f4`, or sub-8-byte packed primitive parameter annotations in `@foreign` signatures until full front-end FFI lowering is enabled.
+> **Normative Contract vs. Incremental Backend Lowering:** The C ABI slice pairs, unique out-buffer protocol, and `E_DENSE_ELEM_PTR_BORROW` rejection rule define the normative `@borrowed` FFI contract. The selfhost lexer, parser, and `zedc_full` checker accept `@dense [T]`, `@unboxed [T]`, `@borrowed`, Hurwitz (`[complex(T)]`/`[quat(T)]`/`[oct(T)]`), and `[f4]`/`1.0f4` surface forms and statically emit `E_DENSE_ELEM_PTR_BORROW`, while runtime slice-borrow primitives and word-granularity `@dense` ABI layouts (`zed/prelude/rt_core/abi_layout.zed`, `zed/prelude/rt_core/rt_packed_dense.zed`) implement the underlying buffer contracts; full native packed-storage codegen lowering remains incremental.
 
 ---
 

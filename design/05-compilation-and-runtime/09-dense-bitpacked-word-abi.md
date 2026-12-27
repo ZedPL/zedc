@@ -147,7 +147,7 @@ When a `@dense [T]` array is passed to a `@foreign("c", ...)` function with `@bo
 1. The ABI passes `(const uint8_t *ptr, size_t byte_len)` where `ptr` is the aligned backing buffer base and `byte_len == logical_bytes == (len * W + 7) >> 3`.
 2. Any padding bytes in `[logical_bytes, alloc_bytes)` (including the guard word) remain private to the Zed runtime and are NOT included in `byte_len`.
 3. Trailing unused bits in byte `logical_bytes - 1` are guaranteed `0` by the canonical tail-zero invariant.
-4. Attempting to borrow `@dense [T]` as a typed element pointer `(const T *, size_t)` is statically rejected at compile time under the normative contract (`E_DENSE_ELEM_PTR_BORROW`, planned; not yet emitted by the bootstrap front-end until full `@dense` + `@borrowed` surface lowering is wired).
+4. Attempting to borrow `@dense [T]` as a typed element pointer `(const T *, size_t)` is statically rejected at compile time with `E_DENSE_ELEM_PTR_BORROW` (enforced in the selfhost checker `zed/selfhost/zedc_full/boot_dense_borrow.zed`).
 
 ---
 
