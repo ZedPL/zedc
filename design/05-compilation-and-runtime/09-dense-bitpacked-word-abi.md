@@ -6,22 +6,22 @@ This chapter specifies the memory layout, word-granularity backing invariants, c
 
 ## 1. Why Native Word Loads Beat Byte Loads
 
-A `@dense [T]` array packs elements of exact bit-width $`W \ge 1`$ contiguously at LSB-first bit offsets `bit_pos = idx * W` (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \lceil \log_2(\text{hi} - \text{lo} + 1) \rceil`$ for ranged `int[lo..=hi]`). Although the logical FFI byte length is `logical_bytes = (len * W + 7) >> 3`, lowering element accesses through byte-granularity (`u8`) loads and stores is strictly inferior on modern hardware for four reasons:
+A `@dense [T]` array packs elements of exact bit-width $`W \ge 1`$ contiguously at LSB-first bit offsets `bit_pos = idx * W` (`W = 1` for `@dense [bool]`, `W = 4` for `@dense [f4]`/`[fp4]`/`[nf4]`, `W = 3` for `@dense [int[0..=7]]`, or $`W = \max(1, \lceil \log_2(\text{hi} - \text{lo} + 1) \rceil)`$ for ranged `int[lo..=hi]`). Although the logical FFI byte length is `logical_bytes = (len * W + 7) >> 3`, lowering element accesses through byte-granularity (`u8`) loads and stores is strictly inferior on modern hardware for four reasons:
 
 1. **Hardware already fetches full words and masks to bytes:** L1 data caches and load/store units read 32-bit or 64-bit aligned words (within 64-byte cache lines) and apply an internal alignment-network shift and zero-extension to produce an 8-bit register value. Issuing a byte load forces the hardware to discard the neighboring bits, only for user code to immediately shift and mask again to isolate `W` bits.
 2. **Non-power-of-two `W` straddles byte boundaries constantly:** For any width $`W \notin \{1, 2, 4, 8\}`$ (such as `W = 3, 5, 6, 7, 9..63`), elements routinely cross 8-bit boundaries. A byte-oriented implementation must load between 2 and 9 bytes per element, stitch them with shift-OR chains, and perform symmetric multi-byte read-modify-write loops on stores. A native 64-bit word load covers every `W <= 64` element in at most two aligned word loads (or a single unaligned 64-bit load for `W <= 57`).
 3. **Power-of-two sub-byte widths never straddle a native word:** When $`W \mid \text{word\_bits}`$ (specifically `W` in `{1, 2, 4}` for sub-byte widths, and `{8, 16, 32, 64}` where applicable), every element `[idx * W, (idx + 1) * W)` lies strictly inside a single aligned native word with zero cross-word straddling and zero control-flow branches.
-4. **Full-word bandwidth for bulk operations:** Backing storage rounded to native words enables word-wide equality (`memcmp` / SIMD), word-wide hashing, bitwise vector kernels, and hardware `popcount` directly over the backing words without per-byte edge loops.
+4. **Full-word bandwidth for bulk operations:** Backing storage rounded to native words enables word-wide equality (`memcmp` / SIMD) and word-wide hashing for discrete types (`bool`, integers, ranges), bitwise vector kernels, and hardware `popcount` directly over the backing words without per-byte edge loops.
 
 ---
 
 ## 2. Owned-Memory Word Rounding & Guard-Word Invariant
 
-Let `word_bits` be the target's native backing word width (`64` on 64-bit CPUs and Wasm, `32` on 32-bit MCUs and GPUs, `8` on 8-bit MCUs), `word_bytes = word_bits >> 3`, `len >= 0` be the logical element count, and `W >= 1` be the element bit-width (`hi48.elem_bits`).
+Let `word_bits` be the target's native backing word width (`64` on 64-bit CPUs and Wasm, `32` on 32-bit MCUs and GPUs, `8` on 8-bit MCUs), `word_bytes = word_bits >> 3`, `len >= 0` be the logical element count, and `W` be the element bit-width (`hi48.elem_bits`). In the runtime layout (`zed/prelude/rt_core/abi_layout.zed`, `zed/prelude/rt_core/rt_packed_dense.zed`), `@dense [T]` covers sub-64-bit widths `1 <= W <= 63`; `W = 64` elements (`u64`, `i64`, `f64`, `int`) are **not** `@dense` and lower directly to flat 8-byte arrays (`S1_ARR_AUX_FLAT`, `0` guard words), while the per-ISA lowering engine (`zed/backend/abi/dense_word_lower.zed`) also accepts `W = 64` uniformly with `0` guard words on 64-, 32-, and 8-bit targets.
 
 ### 2.1 Normative Allocation Geometry
 
-Every heap-backed flat `@dense [T]` buffer (header `S1RcHdr` + `S1Arr` with `S1_ARR_AUX_PACKED | S1_ARR_AUX_DENSE | S1_ARR_AUX_FLAT`, `elem_rc = 0`) MUST satisfy the following sizing and alignment equations:
+Every heap-backed `@dense [T]` buffer (header `S1RcHdr` + `S1Arr` with `S1_ARR_AUX_PACKED | S1_ARR_AUX_DENSE`, `S1_ARR_AUX_FLAT = 0`, `S1_ARR_AUX_SHARED_COW = 0`, `elem_rc = 0`; see §2.3 for C runtime integration) MUST satisfy the following single normative sizing and alignment contract (shared by `abi_layout.zed`, `rt_packed_dense.zed`, `dense_word_lower.zed`, and [4.5 §8.5](../04-type-system-and-verification/05-numerics-and-approx.md#85-unified-packed-primitive-hurwitz-algebra-unboxed-and-dense-arrays)):
 
 ```
 total_bits    = len * W
@@ -29,9 +29,8 @@ logical_bytes = (total_bits + 7) >> 3
 data_words    = (total_bits + word_bits - 1) / word_bits      // ceil(len * W / word_bits); 0 when len == 0
 
 alloc_words   = 0                  if len == 0
-              = data_words         if len > 0 and (W divides word_bits)    // pow2 W in {1, 2, 4, ...}: zero straddling
-              = data_words + 1     if len > 0 and !(W divides word_bits) and W <= word_bits
-              = data_words + ceil((W - 1) / word_bits)   if len > 0 and W > word_bits
+              = data_words         if len > 0 and ((W divides word_bits) or (W mod word_bits == 0))
+              = data_words + 1     if len > 0 otherwise       // +1 zero guard word (all straddling widths)
 
 alloc_bytes   = alloc_words * word_bytes
 buffer_align  = word_bytes         // 8 B on 64-bit, 4 B on 32-bit, 1 B on 8-bit
@@ -39,10 +38,10 @@ buffer_align  = word_bytes         // 8 B on 64-bit, 4 B on 32-bit, 1 B on 8-bit
 
 | Width Class (`len > 0`) | Examples (`word_bits = 64`) | `alloc_words` | Guard Word? | Max Words Touched per Read |
 |---|---|---|---|---|
-| Power-of-two divisor (`W \| word_bits`) | `W = 1` (`bool`), `W = 2`, `W = 4` (`f4`/`fp4`/`nf4`) | `data_words` | No (`0`) | `1` aligned word |
+| Exact divisor/multiple (`W \| word_bits` or `word_bits \| W`) | `W = 1` (`bool`), `W = 2`, `W = 4` (`f4`/`fp4`/`nf4`), `W = 8, 16, 32` | `data_words` | No (`0`) | `max(1, W / word_bits)` aligned word(s) |
 | Non-divisor, `W <= 57` | `W = 3, 5, 6, 7, 9..57` | `data_words + 1` | Yes (`+1`) | `1` unaligned `u64` OR `2` aligned `u64` |
 | Non-divisor, `58 <= W <= 63` | `W = 58..63` | `data_words + 1` | Yes (`+1`) | `2` aligned `u64` (branchless) |
-| Narrow-word target with `W > word_bits` | `W = 33..64` on 32-bit MCU (`word_bits = 32`) | `data_words + ceil((W-1)/32)` | Yes (`+1` or `+2`) | `ceil((W - 1) / 32) + 1` aligned `u32` |
+| Narrow-word target, `W > word_bits` | `W = 33..63` on 32-bit MCU (`word_bits = 32`); `W = 64` uses `0` guard words | `data_words + 1` (`W mod wb != 0`), `data_words` (`W mod wb == 0`) | `+1` (or `0` for multiples) | `ceil(W / word_bits) + 1` (or `W / word_bits` for multiples) |
 
 ### 2.2 Memory-Safety Proof: Zero Out-of-Bounds Reads
 
@@ -59,7 +58,16 @@ On 64-bit targets (`word_bits = 64`, `alloc_words = data_words + 1` for non-pow2
 2. **Owned-memory bound:** Because `idx < len`, `idx * W <= len * W - W <= len * W - 1`, hence `byte_off <= ((len * W - 1) >> 3) = logical_bytes - 1 <= data_words * 8 - 1`.
 3. Adding 8 yields `byte_off + 8 <= data_words * 8 + 7 < (data_words + 1) * 8 = alloc_bytes`.
 4. Therefore, a single unaligned 64-bit load at `base + byte_off` NEVER reads past `alloc_bytes`, even on the final element `idx = len - 1`.
-5. **Why `58 <= W <= 63` cannot use a single unaligned `u64` load:** When `bit_in_byte = 7` and `W = 58`, `bit_in_byte + W = 65 > 64`, so the top bit spills into byte `byte_off + 8`. Widths `58 <= W <= 63` MUST use the branchless 2-word aligned load path.
+5. **Why `58 <= W <= 63` route to the 2-word aligned load path:** Because `bit_in_byte = (idx * W) & 7` is always a multiple of `gcd(W, 8)`, its maximum reachable value is `8 - gcd(W, 8)`. Thus `W = 58` (`gcd = 2`, max `bit_in_byte = 6`, `6 + 58 = 64`) and `W = 60` (`gcd = 4`, max `bit_in_byte = 4`, `4 + 60 = 64`) actually fit inside a single unaligned `u64` load; only `W in {59, 61, 62, 63}` can spill into byte `byte_off + 8` (`bit_in_byte + W > 64`). Routing all `58 <= W <= 63` to the branchless 2-word aligned path is a conservative simplification that avoids per-width parity special cases while keeping `59, 61, 62, 63` sound.
+
+### 2.3 Runtime Header Flags & `rt_shim.c` Integration Requirements
+
+In the bootstrap C runtime (`zed/selfhost/stage1_driver/rt_shim.c:285-300`), `S1Arr` (`S1_KIND_ARR = 1u`) currently assigns `aux` bits as follows: bit 0 (`0x001`) = `elem_rc`, bits 1–6 (`0x002..0x040`) = **free**, bit 7 (`0x080`) = `S1_ARR_AUX_PACKED_F32`, bit 8 (`0x100`) = `S1_ARR_AUX_UNBOXED`, bit 9 (`0x200`) = `S1_ARR_AUX_WIDE_TRIE`, bit 10 (`0x400`) = `S1_ARR_AUX_SHARED_COW`, and bit 11 (`0x800`) = `S1_ARR_AUX_FLAT`. Moreover, `rt_shim.c:922-924` traps under `ZED_RT_STRICT=1` with `"invalid S1_ARR_AUX_PACKED_F32 flags"` whenever `0x080` is combined with `S1_ARR_AUX_FLAT | S1_ARR_AUX_WIDE_TRIE | S1_ARR_AUX_UNBOXED | 1u`, and `S1_ARR_COW_PROB_MASK` (`meta[31:16]`) / `S1_ARR_COW_STRIKE_SHIFT` (`meta[35:32]`) occupy the lower bits of `hi48` (`meta[63:16]`).
+
+Accordingly, before any backend emits live heap-allocated `@dense` arrays against `rt_shim.c`, the runtime MUST satisfy three integration rules:
+1. **No `S1_ARR_AUX_FLAT` and no `S1_ARR_AUX_SHARED_COW` on `@dense`:** `@dense` arrays MUST leave `S1_ARR_AUX_FLAT = 0` and `S1_ARR_AUX_SHARED_COW = 0` (so `hi48` exclusively encodes `elem_bits` without colliding with `S1_ARR_COW_PROB_MASK` / `S1_ARR_COW_STRIKE_SHIFT`).
+2. **Disjoint aux-bit assignment:** Either allocate `@dense` a dedicated free bit from `0x002..0x040` (disjoint from `0x080` `S1_ARR_AUX_PACKED_F32` and `0x200` `S1_ARR_AUX_WIDE_TRIE`), or update `rt_shim.c` so `(aux & (S1_ARR_AUX_PACKED | S1_ARR_AUX_DENSE)) == (S1_ARR_AUX_PACKED | S1_ARR_AUX_DENSE)` is dispatched ahead of both `S1_ARR_AUX_PACKED_F32` and `S1_ARR_AUX_WIDE_TRIE`.
+3. **Required `rt_shim.c` update sites:** Flag constants & `hi48` accessors (`:285-300`), strict flag validator (`:922-924`), layout/COW clone guards (`:976`), element get/set & indexing dispatch (`:1686-1705`, `:1871-1907`, `:1982-2060`), and deallocation/equality/hashing (`:2529-2550`), backed by a native strict-mode runtime test constructing and freeing a `@dense` `S1Arr`.
 
 ---
 
@@ -77,8 +85,9 @@ Because unused tail bits and guard words are canonically zero, whole-array opera
 
 | Operation | Canonical Word-Level Implementation | Tail Mask Needed? |
 |---|---|---|
-| Structural equality (`a == b`) | Compare `a.len == b.len` and `words[0 .. data_words - 1]` (`memcmp` / SIMD) | **No** |
-| Structural hash (`hash(a)`) | Feed `len` and `words[0 .. data_words - 1]` directly into word-wide hasher | **No** |
+| Structural equality (`a == b`, discrete `bool`/`int`/`uW`/`iW`/range) | Compare `a.len == b.len` and `words[0 .. data_words - 1]` (`memcmp` / SIMD) | **No** |
+| Structural hash (`hash(a)`, discrete `bool`/`int`/`uW`/`iW`/range) | Feed `len` and `words[0 .. data_words - 1]` directly into word-wide hasher | **No** |
+| Float equality & hash (`f4`/`fp4`/`f16`/`bf16`/`f32`) | Element-wise IEEE equality (`-0.0 == +0.0`, `NaN != NaN`); canonicalize `-0.0 -> +0.0` (and NaN) before hashing | N/A (element-wise) |
 | Population count (`popcount`) | Sum `popcnt(words[i])` for `0 <= i < data_words` | **No** |
 | Bitwise `and` / `or` / `xor` | Word-wise op over `0 <= i < data_words` (`0 op 0 == 0` preserves invariant) | **No** |
 | Bitwise `not` / `fill(nonzero)` | Word-wise op over `0 <= i < data_words`, then mask `words[data_words - 1]` | Final data word only |
@@ -95,6 +104,10 @@ For any valid write `set(idx, val)` with `0 <= idx < len` and `1 <= W <= word_bi
 
 **Normative Store Rule (No Spurious Guard-Word Stores):**
 Although a masked read-modify-write of `words[w + 1]` with `hi_mask == 0` would preserve `0` in single-threaded code, codegen MUST guard the high-word store on `bit_off + W > word_bits` (never issuing a store to `words[data_words]`). Guarding the store prevents false sharing, satisfies strict data-race freedom for concurrent readers on disjoint slices, and guarantees the guard word stays read-only zero for the entire lifetime of the buffer.
+
+### 3.4 Slicing Semantics (`slice(start, end)`)
+
+Because `@dense [T]` elements are bit-packed rather than byte-addressed, `slice(start, end)` (`0 <= start <= end <= len`) produces a **repacked owning `@dense [T]` copy** whose elements begin at bit `0` (`new_len = end - start`), rather than a borrowed bit-offset view into the parent buffer. The repacked slice preserves natural `word_bytes` alignment, allocates the required guard word when `new_len > 0` and `W` straddles words, and enforces the canonical tail-zero invariant on `words[0 .. alloc_words - 1]` (implemented in `zed/prelude/rt_core/rt_packed_dense.zed`).
 
 ---
 
@@ -129,7 +142,7 @@ When a `@dense [T]` array is passed to a `@foreign("c", ...)` function with `@bo
 1. The ABI passes `(const uint8_t *ptr, size_t byte_len)` where `ptr` is the aligned backing buffer base and `byte_len == logical_bytes == (len * W + 7) >> 3`.
 2. Any padding bytes in `[logical_bytes, alloc_bytes)` (including the guard word) remain private to the Zed runtime and are NOT included in `byte_len`.
 3. Trailing unused bits in byte `logical_bytes - 1` are guaranteed `0` by the canonical tail-zero invariant.
-4. Attempting to borrow `@dense [T]` as a typed element pointer `(const T *, size_t)` is statically rejected at compile time (`E_DENSE_ELEM_PTR_BORROW`).
+4. Attempting to borrow `@dense [T]` as a typed element pointer `(const T *, size_t)` is statically rejected at compile time under the normative contract (`E_DENSE_ELEM_PTR_BORROW`, planned; not yet emitted by the bootstrap front-end until full `@dense` + `@borrowed` surface lowering is wired).
 
 ---
 
@@ -145,9 +158,9 @@ All backends enforce the same logical semantics (`bit_pos = idx * W`, canonical 
 | **`aarch64`** | `64` (`u64`) | Aligned `ldr`/`ldp` (or unaligned `ldr` `W <= 57`) | `ldr` + `lsr`+`and` (`ubfx`/`sbfx` if static) | `ldp` + `lsr`/`neg`/`lsl`/`csel`/`orr` + `ubfx`/`sbfx`/`and` | `1` (`8` B) |
 | **`riscv64`** | `64` (`u64`) | **Strictly 8-byte aligned** (never unaligned `ld`) | `ld` + `srl`+`andi` (`Zbs`: `bext` for `W=1`) | 2 aligned `ld` + shift-combine (guard `sh==0`) + mask | `1` (`8` B) |
 | **`wasm32` / `wasm64`** | `64` (`i64`) | Aligned `i64.load align=8` (trap-free via guard) | `i64.load align=8` + `i64.shr_u` + `i64.and` | 2 `i64.load align=8` (`offset=0,8`) + `select` combine (or `align=1` `W <= 57`) | `1` (`8` B) |
-| **32-bit MCUs (`Cortex-M0..M7`, `RV32`)** | `32` (`u32`) | **Strictly 4-byte aligned** (`ldr`/`lw` only) | `ldr`/`lw` + `lsr`/`srl` + `and` (`ubfx` M3+) | 2 aligned `u32` `ldr`/`lw` (`W <= 32`) + shift-combine | `1` (`4` B) for `W <= 32`; `ceil((W-1)/32)` for `W > 32` |
-| **`AVR8`** | `8` (`u8`) | Native 8-bit `ld` / `ldd` (align 1 B) | `ld` + shift + `andi` | `W <= 8`: 2 `ld` + shift-combine; `W > 8`: byte loop | `1` (`1` B) for `W <= 8`; `ceil((W-1)/8)` for `W > 8` |
-| **GPU (`PTX` / `SPIR-V`)** | `32` (`u32`) | **Strictly 4-byte aligned** coalesced `u32` | `ld.u32` + `bfe.u32`/`bfe.s32` / `OpBitFieldExtract` | 2 aligned `u32` + `shf.r.wrap.b32` (PTX) / shift-OR + `OpBitFieldExtract` | `1` (`4` B) for `W <= 32` |
+| **32-bit MCUs (`Cortex-M0..M7`, `RV32`)** | `32` (`u32`) | **Strictly 4-byte aligned** (`ldr`/`lw` only) | `ldr`/`lw` + `lsr`/`srl` + `and` (`ubfx` M3+) | 2 aligned `u32` `ldr`/`lw` (`W <= 32`) + shift-combine | `1` (`4` B) when `W mod 32 != 0`; `0` when `W mod 32 == 0` |
+| **`AVR8`** | `8` (`u8`) | Native 8-bit `ld` / `ldd` (align 1 B) | `ld` + shift + `andi` | `W <= 8`: 2 `ld` + shift-combine; `W > 8`: byte loop | `1` (`1` B) when `W mod 8 != 0`; `0` when `W mod 8 == 0` |
+| **GPU (`PTX` / `SPIR-V`)** | `32` (`u32`) | **Strictly 4-byte aligned** coalesced `u32` | `ld.u32` + `bfe.u32`/`bfe.s32` / `OpBitFieldUExtract`/`OpBitFieldSExtract` | 2 aligned `u32` + `shf.r.wrap.b32` (PTX) / shift-OR + `OpBitFieldUExtract`/`OpBitFieldSExtract` | `1` (`4` B) for `W <= 32` |
 | **`Kintex-7` FPGA** | Exact `W` | Native `W`-bit wires / `BRAM36E1` port slice | Direct `wire [W-1:0]` / `RAMB36E1` slice | Direct `wire [W-1:0]` / `RAMB36E1` slice (no packing shift) | `0` on-chip; host DMA uses canonical LE ABI |
 
 ---
@@ -245,13 +258,13 @@ All backends enforce the same logical semantics (`bit_pos = idx * W`, canonical 
 
 - **32-bit MCUs (`word_bits = 32`, strictly 4-byte aligned):**
   - `Cortex-M0`/`M0+` raise `HardFault` on unaligned `ldr`/`str`, and many `RV32` cores trap on unaligned `lw`/`sw`. All accesses MUST use strictly 4-byte aligned `u32` `ldr`/`str` (`Cortex-M`) or `lw`/`sw` (`RV32`).
-  - `alloc_words` uses `word_bits = 32` (`+1` guard `u32` for non-pow2 `W <= 32`; `+ceil((W-1)/32)` guard `u32` words for `33 <= W <= 64`).
+  - `alloc_words` uses `word_bits = 32` (`0` guard words when `W | 32` or `W mod 32 == 0`, including `W = 64`; `+1` guard `u32` word for all other `W` in `1..=63`).
   - Pow2 `W` in `{1, 2, 4}`: single aligned `ldr`/`lw` + `lsr`/`srl` + `and` (or `ubfx`/`sbfx` on `Cortex-M3/M4/M7` when bit offset is static).
   - Non-pow2 `W <= 32`: 2 aligned `u32` loads (`words[w]`, `words[w + 1]`) + branchless shift-combine (using `sh == 0` mask, since 32-bit shift by 32 is UB/zero-wrapped differently across ARM/RV32).
 - **`AVR8` (`word_bits = 8`, 1-byte aligned):**
   - Native 8-bit register file means byte loads (`ld`/`ldd`) ARE native word loads.
   - Pow2 `W` in `{1, 2, 4}`: single `ld` + shift + `andi` (`alloc_bytes = logical_bytes`, 0 guard bytes).
-  - Non-pow2 `W <= 8`: 2 `ld` bytes with `+1` guard byte; `W > 8`: bounded byte loop over `ceil((bit_in_byte + W) / 8)` bytes with `ceil((W - 1) / 8)` guard bytes.
+  - Non-pow2 `W <= 8`: 2 `ld` bytes with `+1` guard byte; `W > 8`: bounded byte loop over `ceil((bit_in_byte + W) / 8)` bytes (`0` guard bytes when `W mod 8 == 0`, `+1` guard byte when `W mod 8 != 0`).
 
 ---
 
@@ -285,6 +298,6 @@ Every runtime implementation and backend lowering of `@dense [T]` MUST satisfy t
 
 1. **Exact sizing & alignment:** For every `W` in `1..=64` and `len` in `{0, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129}`, `alloc_words` and `logical_bytes` match §2.1, and `base_ptr % word_bytes == 0`.
 2. **Guard-word redzone test:** Under strict page-guard / ASan / Wasm linear-memory boundary placement (placing `base_ptr + alloc_bytes` at an unmapped page boundary), reading `idx = len - 1` succeeds with zero faults and writing `idx = len - 1` leaves `words[data_words] == 0` with zero stores to `words[data_words]`.
-3. **Canonical tail-zero audit:** After construction, arbitrary writes, COW clones, and truncations, all bits `b >= len * W` in `words[0 .. alloc_words - 1]` are strictly `0`, and word-level `==`, `hash`, and `popcount` match element-wise reference semantics.
+3. **Canonical tail-zero audit:** After construction, arbitrary writes, COW clones, and truncations, all bits `b >= len * W` in `words[0 .. alloc_words - 1]` are strictly `0`, and word-level `popcount` (plus word-level `==` and `hash` for discrete `bool`/integer/range elements; element-wise IEEE `==` and `-0.0`-canonicalized `hash` for float elements) match reference semantics.
 4. **Cross-width bit-exact parity:** Serializing the first `logical_bytes` produced by `u64`, `u32`, and `u8` lowerings yields identical byte sequences for every `(W, len)` pair.
 5. **Zero-leak Perceus conservation:** `elem_rc = 0` performs zero per-element RC operations; freeing a `@dense [T]` array releases its backing word slab in $O(1)$ with `live_objects() == 0`.
