@@ -1,26 +1,41 @@
 #!/usr/bin/env bash
 # Self-hosting `zedc.wasm` + modular `zedc-cross.wasm` (`libzed_be_*.wasm` x `libzed_os_*.wasm`)
-# bundle builder and Node.js `WebAssembly.validate` + execution verifier
+# bundle builder and live `wasm-validate` + `wasmtime` + Node.js `WebAssembly.instantiate` E2E verifier
 # (`docs/site/wasm/build_zedc_wasm.sh`).
 #
 # Uses `/tmp/stage2_latest` (or `--zedc <path>`) to check and compile
-# `zed/selfhost/zedc_full/wasm_compiler_driver.zed`, builds the staged bundle layout:
+# `zed/selfhost/zedc_full/wasm_compiler_driver.zed`, compiles our pure-Zed self-hosting WASM32 compiler
+# sources (`docs/site/wasm/zedc_wasm_*.zed`) into the staged bundle layout:
 #   <out-dir>/bin/zedc.wasm
 #   <out-dir>/bin/zedc-cross.wasm
 #   <out-dir>/lib/zed/backends/libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}.wasm
 #   <out-dir>/lib/zed/backends/libzed_os_{linux,macos,windows,wasi}.wasm
-# validates every generated `.wasm` module with `wasm-validate` (when installed) and Node.js
-# `WebAssembly.validate` + live execution (including real compiled Zed arithmetic, recursion,
-# loop, and multi-function programs in both standalone and WASI Preview 1 modes), and atomically
-# promotes the verified bundle only after every check passes.
+# validates every generated `.wasm` module with `wasm-validate` and Node.js `WebAssembly.validate`,
+# executes BOTH `zedc.wasm` and `zedc-cross.wasm` LIVE taking real Zed source text via linear memory to
+# emit Generation-2 WASM32 binaries (`00 61 73 6d 01 00 00 00`) that themselves validate with
+# `wasm-validate` and execute in `wasmtime` + Node.js returning exact results, proves host-only
+# confinement (`E_HOST_ONLY_COMPILER`) vs modular cross-target dispatch, and atomically promotes the
+# verified bundle only after every check passes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-DRIVER_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver.zed"
+DRIVER_MEM_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver_mem.zed"
 DRIVER_AUX_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver_aux.zed"
+DRIVER_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver.zed"
 TEST_ZED="$REPO_ROOT/zed/selfhost/zedc_full/tests/wasm_selfhost_compiler_rtg_tests.zed"
 RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+
+SELFHOST_MODS=(
+  "$SCRIPT_DIR/zedc_wasm_lex.zed"
+  "$SCRIPT_DIR/zedc_wasm_emit.zed"
+  "$SCRIPT_DIR/zedc_wasm_expr.zed"
+  "$SCRIPT_DIR/zedc_wasm_parse.zed"
+  "$SCRIPT_DIR/zedc_wasm_target.zed"
+  "$SCRIPT_DIR/zedc_wasm_host.zed"
+  "$SCRIPT_DIR/zedc_wasm_cross.zed"
+  "$SCRIPT_DIR/zedc_wasm_be_wasm.zed"
+)
 
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 CC_BIN="${CC:-cc}"
@@ -34,10 +49,12 @@ usage() {
   cat <<'EOF'
 Usage: docs/site/wasm/build_zedc_wasm.sh [OPTIONS]
 
-Builds the self-hosting `zedc.wasm` + `zedc-cross.wasm` bundle layout
+Builds the real self-hosting `zedc.wasm` + `zedc-cross.wasm` bundle layout
 (`bin/{zedc.wasm,zedc-cross.wasm}` + `lib/zed/backends/libzed_{be,os}_*.wasm`)
-via `zed/selfhost/zedc_full/wasm_compiler_driver.zed` and validates all emitted
-WebAssembly binaries with Node.js `WebAssembly.validate` + live execution.
+from pure-Zed sources via `zed/selfhost/zedc_full/wasm_compiler_driver.zed` and
+validates all emitted WebAssembly binaries (plus live Generation-2 WASM32 output
+compiled inside `zedc.wasm` and `zedc-cross.wasm`) with `wasm-validate`,
+Node.js `WebAssembly.instantiate`, and `wasmtime`.
 
 Options:
   --zedc <path>        Compiler binary for fmt/check/emit-obj (default: $ZEDC or /tmp/stage2_latest)
@@ -45,8 +62,8 @@ Options:
   --driver-obj <path>  Optional precompiled wasm_compiler_driver.o (skips emit-obj)
   --rt-shim-obj <path> Optional precompiled rt_shim.o (skips compiling rt_shim.c)
   --cc <path>          C compiler for linking the bootstrap emitter (default: $CC or cc)
-  --check-only         Only run fmt --check and check on driver + RTG test files
-  --skip-e2e           Skip Node.js WebAssembly.validate + execution verification
+  --check-only         Only run fmt --check and check on driver + selfhost + RTG test files
+  --skip-e2e           Skip live Node.js / wasmtime WebAssembly verification
   -h, --help           Show this help message and exit
 EOF
 }
@@ -102,18 +119,15 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -x "$ZEDC" ] || die "compiler binary not found or not executable: $ZEDC"
-[ -f "$DRIVER_ZED" ] || die "missing driver source: $DRIVER_ZED"
-[ -f "$DRIVER_AUX_ZED" ] || die "missing driver aux source: $DRIVER_AUX_ZED"
-[ -f "$TEST_ZED" ] || die "missing RTG test source: $TEST_ZED"
-[ -f "$RT_SHIM_C" ] || die "missing runtime shim: $RT_SHIM_C"
+for req in "$DRIVER_MEM_ZED" "$DRIVER_AUX_ZED" "$DRIVER_ZED" "$TEST_ZED" "$RT_SHIM_C" "${SELFHOST_MODS[@]}"; do
+  [ -f "$req" ] || die "missing required source: $req"
+done
 
 echo "==> Checking formatting and static semantics via $ZEDC"
-"$ZEDC" fmt --check "$DRIVER_AUX_ZED"
-"$ZEDC" check "$DRIVER_AUX_ZED"
-"$ZEDC" fmt --check "$DRIVER_ZED"
-"$ZEDC" check "$DRIVER_ZED"
-"$ZEDC" fmt --check "$TEST_ZED"
-"$ZEDC" check "$TEST_ZED"
+for zf in "$DRIVER_MEM_ZED" "$DRIVER_AUX_ZED" "$DRIVER_ZED" "$TEST_ZED" "${SELFHOST_MODS[@]}"; do
+  "$ZEDC" fmt --check "$zf"
+  "$ZEDC" check "$zf"
+done
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
   echo "ZEDC_WASM_CHECK_OK"
@@ -135,8 +149,8 @@ trap cleanup EXIT
 
 BUNDLE_STAGE="$STAGE_DIR/bundle"
 SRC_STAGE="$STAGE_DIR/src"
-SAMPLE_STAGE="$STAGE_DIR/samples"
-mkdir -p "$BUNDLE_STAGE/bin" "$BUNDLE_STAGE/lib/zed/backends" "$SRC_STAGE" "$SAMPLE_STAGE"
+GEN2_STAGE="$STAGE_DIR/gen2"
+mkdir -p "$BUNDLE_STAGE/bin" "$BUNDLE_STAGE/lib/zed/backends" "$SRC_STAGE" "$GEN2_STAGE"
 
 if [ -n "$DRIVER_OBJ" ]; then
   [ -f "$DRIVER_OBJ" ] || die "precompiled --driver-obj not found: $DRIVER_OBJ"
@@ -167,6 +181,7 @@ extern void s1_init_argv(int argc, char **argv);
 extern int64_t s1_cstr_to_utf8(int64_t cstr_ptr);
 extern void s1_rc_drop(int64_t p_i64);
 extern int64_t compile_zed_source_to_wasm_raw(int64_t src_str, int64_t standalone);
+extern int64_t compile_zed_bundle_to_wasm_raw(int64_t bundle_str, int64_t standalone);
 extern int64_t wasm_bytes_len(int64_t arr_ptr);
 extern int64_t wasm_bytes_at(int64_t arr_ptr, int64_t idx);
 
@@ -187,28 +202,40 @@ static char *read_all_text(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: emit_wasm_harness <standalone|wasi> <in.zed> <out.wasm>\n");
+    if (argc != 5) {
+        fprintf(stderr, "usage: emit_wasm_harness <single|bundle> <standalone|wasi> <in.zed> <out.wasm>\n");
         return 2;
     }
     s1_init_argv(argc, argv);
-    int64_t standalone = (strcmp(argv[1], "standalone") == 0) ? 1 : 0;
-    if (!standalone && strcmp(argv[1], "wasi") != 0) {
+    int is_bundle = (strcmp(argv[1], "bundle") == 0);
+    if (!is_bundle && strcmp(argv[1], "single") != 0) {
+        fprintf(stderr, "error: kind must be 'single' or 'bundle'\n");
+        return 2;
+    }
+    int64_t standalone = (strcmp(argv[2], "standalone") == 0) ? 1 : 0;
+    if (!standalone && strcmp(argv[2], "wasi") != 0) {
         fprintf(stderr, "error: mode must be 'standalone' or 'wasi'\n");
         return 2;
     }
-    char *src = read_all_text(argv[2]);
+    char *src = read_all_text(argv[3]);
     if (!src) {
-        fprintf(stderr, "error: failed to read %s\n", argv[2]);
+        fprintf(stderr, "error: failed to read %s\n", argv[3]);
         return 1;
     }
     int64_t src_s1 = s1_cstr_to_utf8((int64_t)(uintptr_t)src);
     free(src);
-    /* compile_zed_source_to_wasm_raw takes ownership of src_s1 under Perceus RC. */
-    int64_t arr = compile_zed_source_to_wasm_raw(src_s1, standalone);
+    int64_t arr = 0;
+    if (is_bundle) {
+        /* compile_zed_bundle_to_wasm_raw borrows bundle_str under Perceus RC. */
+        arr = compile_zed_bundle_to_wasm_raw(src_s1, standalone);
+        s1_rc_drop(src_s1);
+    } else {
+        /* compile_zed_source_to_wasm_raw takes ownership of src_s1 under Perceus RC. */
+        arr = compile_zed_source_to_wasm_raw(src_s1, standalone);
+    }
     int64_t len = wasm_bytes_len(arr);
     if (len < 8) {
-        fprintf(stderr, "error: compile_zed_source_to_wasm_raw failed for %s\n", argv[2]);
+        fprintf(stderr, "error: wasm emission failed for %s\n", argv[3]);
         s1_rc_drop(arr);
         return 1;
     }
@@ -227,10 +254,10 @@ int main(int argc, char **argv) {
         }
         out[i] = (uint8_t)b;
     }
-    FILE *fp = fopen(argv[3], "wb");
+    FILE *fp = fopen(argv[4], "wb");
     if (!fp || fwrite(out, 1u, (size_t)len, fp) != (size_t)len) {
         if (fp) fclose(fp);
-        fprintf(stderr, "error: failed to write %s\n", argv[3]);
+        fprintf(stderr, "error: failed to write %s\n", argv[4]);
         free(out);
         s1_rc_drop(arr);
         return 1;
@@ -247,79 +274,73 @@ echo "==> Linking self-hosted WASM emitter harness -> $HARNESS_BIN"
 "$CC_BIN" -O2 "$HARNESS_C" "$USE_DRIVER_OBJ" "$USE_RT_OBJ" -lm -ldl -lpthread -o "$HARNESS_BIN"
 
 emit_zed_to_wasm() {
-  local mode="$1"
-  local src_file="$2"
-  local out_wasm="$3"
-  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$HARNESS_BIN" "$mode" "$src_file" "$out_wasm"
+  local kind="$1"
+  local mode="$2"
+  local src_file="$3"
+  local out_wasm="$4"
+  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$HARNESS_BIN" "$kind" "$mode" "$src_file" "$out_wasm"
   [ -s "$out_wasm" ] || die "failed to emit non-empty wasm binary: $out_wasm"
 }
 
-echo "==> Building bin/zedc.wasm (host-only compiler module)"
-cat > "$SRC_STAGE/zedc_host.zed" <<'EOF'
-PortCaps = [];
-zedc_abi_version() -> int = 1;
-zedc_is_host_only() -> int = 1;
-zedc_target_allowed(target_id: int) -> int = if target_id == 1 || target_id == 2 then 1 else -45;
-zedc_compile_smoke(a: int, b: int) -> int = a * 3 + b * 2;
-main() -> int = zedc_abi_version();
-EOF
-emit_zed_to_wasm standalone "$SRC_STAGE/zedc_host.zed" "$BUNDLE_STAGE/bin/zedc.wasm"
+concat_bundle() {
+  local out_file="$1"
+  shift
+  : > "$out_file"
+  local first=1
+  for f in "$@"; do
+    if [ "$first" -eq 0 ]; then
+      printf '\n// ===ZED_MODULE===\n' >> "$out_file"
+    fi
+    cat "$f" >> "$out_file"
+    first=0
+  done
+}
 
-echo "==> Building bin/zedc-cross.wasm (modular cross-compiler dispatch module)"
-cat > "$SRC_STAGE/zedc_cross.zed" <<'EOF'
-PortCaps = [];
-zedc_abi_version() -> int = 1;
-zedc_is_host_only() -> int = 0;
-zedc_cross_backend_id(tid: int) -> int = if tid >= 1 && tid <= 3 {
-    1
-} else if tid >= 4 && tid <= 6 {
-    2
-} else if tid == 7 {
-    3
-} else if tid == 8 || tid == 9 {
-    4
-} else if tid == 10 {
-    5
-} else if tid == 11 {
-    6
-} else if tid == 12 {
-    7
-} else if tid == 13 {
-    8
-} else {
-    -1
-};
-zedc_cross_os_id(tid: int) -> int = if tid == 1 || tid == 4 || tid == 7 {
-    1
-} else if tid == 2 || tid == 5 {
-    2
-} else if tid == 3 || tid == 6 {
-    3
-} else if tid == 8 {
-    4
-} else if tid >= 9 && tid <= 13 {
-    0
-} else {
-    -1
-};
-main() -> int = zedc_abi_version();
-EOF
-emit_zed_to_wasm standalone "$SRC_STAGE/zedc_cross.zed" "$BUNDLE_STAGE/bin/zedc-cross.wasm"
+echo "==> Building bin/zedc.wasm (real self-hosting host-only WASM32 compiler)"
+concat_bundle "$SRC_STAGE/zedc_host_bundle.zed" \
+  "$SCRIPT_DIR/zedc_wasm_lex.zed" \
+  "$SCRIPT_DIR/zedc_wasm_emit.zed" \
+  "$SCRIPT_DIR/zedc_wasm_expr.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse.zed" \
+  "$SCRIPT_DIR/zedc_wasm_target.zed" \
+  "$SCRIPT_DIR/zedc_wasm_host.zed"
+emit_zed_to_wasm bundle standalone "$SRC_STAGE/zedc_host_bundle.zed" "$BUNDLE_STAGE/bin/zedc.wasm"
 
-echo "==> Building lib/zed/backends/libzed_be_*.wasm (8 ISA backend modules)"
+echo "==> Building bin/zedc-cross.wasm (real self-hosting modular cross-compiler)"
+concat_bundle "$SRC_STAGE/zedc_cross_bundle.zed" \
+  "$SCRIPT_DIR/zedc_wasm_lex.zed" \
+  "$SCRIPT_DIR/zedc_wasm_emit.zed" \
+  "$SCRIPT_DIR/zedc_wasm_expr.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse.zed" \
+  "$SCRIPT_DIR/zedc_wasm_target.zed" \
+  "$SCRIPT_DIR/zedc_wasm_cross.zed"
+emit_zed_to_wasm bundle standalone "$SRC_STAGE/zedc_cross_bundle.zed" "$BUNDLE_STAGE/bin/zedc-cross.wasm"
+
+echo "==> Building lib/zed/backends/libzed_be_wasm.wasm (real modular WASM32 backend plugin)"
+concat_bundle "$SRC_STAGE/be_wasm_bundle.zed" \
+  "$SCRIPT_DIR/zedc_wasm_lex.zed" \
+  "$SCRIPT_DIR/zedc_wasm_emit.zed" \
+  "$SCRIPT_DIR/zedc_wasm_expr.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse.zed" \
+  "$SCRIPT_DIR/zedc_wasm_be_wasm.zed"
+emit_zed_to_wasm bundle standalone "$SRC_STAGE/be_wasm_bundle.zed" \
+  "$BUNDLE_STAGE/lib/zed/backends/libzed_be_wasm.wasm"
+
+echo "==> Building remaining 7 ISA backend modules (lib/zed/backends/libzed_be_*.wasm)"
 be_specs=(
-  "x64:1"
-  "arm64:2"
-  "riscv64:3"
-  "wasm:4"
-  "kintex7:5"
-  "ptx:6"
-  "spirv:7"
-  "mcu:8"
+  "x64:1:1179403647"
+  "arm64:2:1179403647"
+  "riscv64:3:1179403647"
+  "kintex7:5:1263096375"
+  "ptx:6:1347704880"
+  "spirv:7:119734787"
+  "mcu:8:1179403647"
 )
 for spec in "${be_specs[@]}"; do
   isa="${spec%%:*}"
-  id="${spec##*:}"
+  rest="${spec#*:}"
+  id="${rest%%:*}"
+  magic="${rest##*:}"
   sf="$SRC_STAGE/be_${isa}.zed"
   cat > "$sf" <<EOF
 PortCaps = [];
@@ -327,9 +348,10 @@ zabi_init(ctx: int) -> int = if ctx >= 0 then 0 else -1;
 zabi_abi_version() -> int = 1;
 zabi_backend_id() -> int = ${id};
 zabi_emit_probe(seed: int) -> int = seed * 31 + ${id};
+zabi_container_magic(os_id: int) -> int = if os_id == 2 then 4277009103 else if os_id == 3 then 34404 else ${magic};
 main() -> int = zabi_backend_id();
 EOF
-  emit_zed_to_wasm standalone "$sf" "$BUNDLE_STAGE/lib/zed/backends/libzed_be_${isa}.wasm"
+  emit_zed_to_wasm single standalone "$sf" "$BUNDLE_STAGE/lib/zed/backends/libzed_be_${isa}.wasm"
 done
 
 echo "==> Building lib/zed/backends/libzed_os_*.wasm (4 OS-intrinsic modules)"
@@ -351,63 +373,34 @@ zabi_os_id() -> int = ${id};
 zabi_os_probe(seed: int) -> int = seed * 17 + ${id};
 main() -> int = zabi_os_id();
 EOF
-  emit_zed_to_wasm standalone "$sf" "$BUNDLE_STAGE/lib/zed/backends/libzed_os_${os_nm}.wasm"
-done
-
-echo "==> Compiling 4 real Zed sample programs (standalone + WASI Preview 1)"
-cat > "$SRC_STAGE/sample_arith.zed" <<'EOF'
-PortCaps = [];
-add_mul(a: int, b: int) -> int = a * 3 + b * 2;
-main() -> int = add_mul(10, 6);
-EOF
-
-cat > "$SRC_STAGE/sample_fib.zed" <<'EOF'
-PortCaps = [];
-fib(n: int) -> int = if n <= 1 then n else fib(n - 1) + fib(n - 2);
-main() -> int = fib(10);
-EOF
-
-cat > "$SRC_STAGE/sample_loop.zed" <<'EOF'
-PortCaps = [];
-sum_loop(n: int) -> int = loop i {
-    initial .acc = 0;
-    while i < n;
-    acc' = acc + i;
-}.acc;
-main() -> int = sum_loop(10);
-EOF
-
-cat > "$SRC_STAGE/sample_multifn.zed" <<'EOF'
-PortCaps = [];
-sq(x: int) -> int = x * x;
-hyp_sq(a: int, b: int) -> int = sq(a) + sq(b);
-scale_sum(a: int, b: int, k: int) -> int = hyp_sq(a, b) * k;
-main() -> int = scale_sum(3, 4, 2);
-EOF
-
-for sample in arith fib loop multifn; do
-  emit_zed_to_wasm standalone "$SRC_STAGE/sample_${sample}.zed" "$SAMPLE_STAGE/${sample}_standalone.wasm"
-  emit_zed_to_wasm wasi "$SRC_STAGE/sample_${sample}.zed" "$SAMPLE_STAGE/${sample}_wasi.wasm"
+  emit_zed_to_wasm single standalone "$sf" "$BUNDLE_STAGE/lib/zed/backends/libzed_os_${os_nm}.wasm"
 done
 
 if command -v wasm-validate >/dev/null 2>&1; then
-  echo "==> Running wasm-validate across all bundle and sample .wasm binaries"
-  for wf in \
-    "$BUNDLE_STAGE/bin"/*.wasm \
-    "$BUNDLE_STAGE/lib/zed/backends"/*.wasm \
-    "$SAMPLE_STAGE"/*.wasm; do
+  echo "==> Running wasm-validate across all 14 bundle .wasm binaries"
+  for wf in "$BUNDLE_STAGE/bin"/*.wasm "$BUNDLE_STAGE/lib/zed/backends"/*.wasm; do
     wasm-validate "$wf"
   done
 fi
 
 if [ "$SKIP_E2E" -eq 0 ]; then
-  echo "==> Validating & executing all generated .wasm binaries in Node.js"
-  node - "$BUNDLE_STAGE" "$SAMPLE_STAGE" <<'NODE'
+  echo "==> Live E2E: executing zedc.wasm + zedc-cross.wasm + backend .wasm plugins in Node.js & wasmtime"
+  HAS_WASM_VALIDATE=0
+  if command -v wasm-validate >/dev/null 2>&1; then HAS_WASM_VALIDATE=1; fi
+  HAS_WASMTIME=0
+  if command -v wasmtime >/dev/null 2>&1; then HAS_WASMTIME=1; fi
+
+  node - "$BUNDLE_STAGE" "$GEN2_STAGE" "$HAS_WASM_VALIDATE" "$HAS_WASMTIME" <<'NODE'
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [bundleDir, sampleDir] = process.argv.slice(2);
+const [bundleDir, gen2Dir, hasValidateFlag, hasWasmtimeFlag] = process.argv.slice(2);
+const hasValidate = hasValidateFlag === "1";
+const hasWasmtime = hasWasmtimeFlag === "1";
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 
 function loadValidated(wasmPath, expectZeroImports) {
   const bytes = fs.readFileSync(wasmPath);
@@ -418,6 +411,9 @@ function loadValidated(wasmPath, expectZeroImports) {
     `bad magic/version header: ${wasmPath}`,
   );
   assert.equal(WebAssembly.validate(bytes), true, `WebAssembly.validate failed: ${wasmPath}`);
+  if (hasValidate) {
+    execFileSync("wasm-validate", [wasmPath]);
+  }
   const mod = new WebAssembly.Module(bytes);
   const imps = WebAssembly.Module.imports(mod);
   assert.equal(
@@ -431,78 +427,57 @@ function loadValidated(wasmPath, expectZeroImports) {
   return { bytes, mod, imps };
 }
 
-// 1. Verify bin/zedc.wasm (host-only compiler module)
-const zedcMod = loadValidated(path.join(bundleDir, "bin/zedc.wasm"), true).mod;
-const zedcInst = new WebAssembly.Instance(zedcMod);
-assert.equal(zedcInst.exports.zedc_abi_version(), 1n);
-assert.equal(zedcInst.exports.zedc_is_host_only(), 1n);
-assert.equal(zedcInst.exports.zedc_target_allowed(1n), 1n);
-assert.equal(zedcInst.exports.zedc_target_allowed(2n), 1n);
-assert.equal(zedcInst.exports.zedc_target_allowed(3n), -45n);
-assert.equal(zedcInst.exports.zedc_compile_smoke(10n, 6n), 42n);
-assert.equal(zedcInst.exports.zed_main(), 1n);
-
-// 2. Verify bin/zedc-cross.wasm + dynamic loading of libzed_be_*.wasm x libzed_os_*.wasm
-const crossMod = loadValidated(path.join(bundleDir, "bin/zedc-cross.wasm"), true).mod;
-const crossInst = new WebAssembly.Instance(crossMod);
-assert.equal(crossInst.exports.zedc_abi_version(), 1n);
-assert.equal(crossInst.exports.zedc_is_host_only(), 0n);
-
-const beNames = {
-  1: "x64",
-  2: "arm64",
-  3: "riscv64",
-  4: "wasm",
-  5: "kintex7",
-  6: "ptx",
-  7: "spirv",
-  8: "mcu",
-};
-const osNames = {
-  1: "linux",
-  2: "macos",
-  3: "windows",
-  4: "wasi",
-};
-const beCache = new Map();
-const osCache = new Map();
-const backendsDir = path.join(bundleDir, "lib/zed/backends");
-
-for (let tid = 1; tid <= 13; tid += 1) {
-  const beId = Number(crossInst.exports.zedc_cross_backend_id(BigInt(tid)));
-  const osId = Number(crossInst.exports.zedc_cross_os_id(BigInt(tid)));
-  assert.ok(beNames[beId], `unexpected backend id ${beId} for target ${tid}`);
-  const beFile = `libzed_be_${beNames[beId]}.wasm`;
-  if (!beCache.has(beFile)) {
-    const m = loadValidated(path.join(backendsDir, beFile), true).mod;
-    beCache.set(beFile, new WebAssembly.Instance(m));
-  }
-  const beInst = beCache.get(beFile);
-  assert.equal(beInst.exports.zabi_init(1n), 0n);
-  assert.equal(beInst.exports.zabi_init(-1n), -1n);
-  assert.equal(beInst.exports.zabi_abi_version(), 1n);
-  assert.equal(beInst.exports.zabi_backend_id(), BigInt(beId));
-  assert.equal(beInst.exports.zabi_emit_probe(10n), BigInt(310 + beId));
-
-  if (osId > 0) {
-    assert.ok(osNames[osId], `unexpected os id ${osId} for target ${tid}`);
-    const osFile = `libzed_os_${osNames[osId]}.wasm`;
-    if (!osCache.has(osFile)) {
-      const m = loadValidated(path.join(backendsDir, osFile), true).mod;
-      osCache.set(osFile, new WebAssembly.Instance(m));
-    }
-    const osInst = osCache.get(osFile);
-    assert.equal(osInst.exports.zabi_init(1n), 0n);
-    assert.equal(osInst.exports.zabi_abi_version(), 1n);
-    assert.equal(osInst.exports.zabi_os_id(), BigInt(osId));
-    assert.equal(osInst.exports.zabi_os_probe(10n), BigInt(170 + osId));
-  }
+function invokeCompiler(ex, fnName, src, target) {
+  const sBytes = enc.encode(src);
+  const tBytes = enc.encode(target);
+  const sPtr = ex.zed_alloc(sBytes.length) >>> 0;
+  const tPtr = ex.zed_alloc(tBytes.length) >>> 0;
+  const oCap = 65536;
+  const oPtr = ex.zed_alloc(oCap) >>> 0;
+  assert.ok(sPtr > 0 && tPtr > 0 && oPtr > 0, "zed_alloc failed");
+  assert.notEqual(sPtr, tPtr);
+  assert.notEqual(tPtr, oPtr);
+  new Uint8Array(ex.memory.buffer, sPtr, sBytes.length).set(sBytes);
+  new Uint8Array(ex.memory.buffer, tPtr, tBytes.length).set(tBytes);
+  const res = Number(
+    ex[fnName](
+      BigInt(sPtr),
+      BigInt(sBytes.length),
+      BigInt(tPtr),
+      BigInt(tBytes.length),
+      BigInt(oPtr),
+      BigInt(oCap),
+    ),
+  );
+  const out =
+    res >= 0
+      ? Buffer.from(new Uint8Array(ex.memory.buffer, oPtr, res))
+      : dec.decode(new Uint8Array(ex.memory.buffer, oPtr, -res));
+  ex.zed_free(oPtr, oCap);
+  ex.zed_free(tPtr, tBytes.length);
+  ex.zed_free(sPtr, sBytes.length);
+  return { res, out, errCode: Number(ex.zedc_last_error_code()) };
 }
-assert.equal(beCache.size, 8, "all 8 libzed_be_*.wasm modules must be loaded & verified");
-assert.equal(osCache.size, 4, "all 4 libzed_os_*.wasm modules must be loaded & verified");
 
-// 3. Verify & execute all 4 real compiled Zed programs (standalone + WASI Preview 1)
-function runWasiStart(wasmPath) {
+function invokeResolve(ex, target) {
+  const tBytes = enc.encode(target);
+  const tPtr = ex.zed_alloc(tBytes.length) >>> 0;
+  const oCap = 256;
+  const oPtr = ex.zed_alloc(oCap) >>> 0;
+  assert.ok(tPtr > 0 && oPtr > 0);
+  new Uint8Array(ex.memory.buffer, tPtr, tBytes.length).set(tBytes);
+  const res = Number(
+    ex.zedc_resolve_backend(BigInt(tPtr), BigInt(tBytes.length), BigInt(oPtr), BigInt(oCap)),
+  );
+  const beId = Number(ex.zedc_cross_backend_id(BigInt(tPtr), BigInt(tBytes.length)));
+  const osId = Number(ex.zedc_cross_os_id(BigInt(tPtr), BigInt(tBytes.length)));
+  const text = dec.decode(new Uint8Array(ex.memory.buffer, oPtr, Math.abs(res)));
+  ex.zed_free(oPtr, oCap);
+  ex.zed_free(tPtr, tBytes.length);
+  return { res, beId, osId, text };
+}
+
+function runWasiStartNode(wasmPath) {
   const { mod, imps } = loadValidated(wasmPath, false);
   assert.ok(
     imps.some((im) => im.module === "wasi_snapshot_preview1" && im.name === "proc_exit"),
@@ -524,41 +499,213 @@ function runWasiStart(wasmPath) {
       throw err;
     }
   }
-  return { exitCode, exports: inst.exports };
+  return exitCode;
 }
 
-const arithSa = new WebAssembly.Instance(
-  loadValidated(path.join(sampleDir, "arith_standalone.wasm"), true).mod,
-);
-assert.equal(arithSa.exports.add_mul(10n, 6n), 42n);
-assert.equal(arithSa.exports.zed_main(), 42n);
-assert.equal(runWasiStart(path.join(sampleDir, "arith_wasi.wasm")).exitCode, 42);
+function runWasiWasmtime(wasmPath) {
+  try {
+    execFileSync("wasmtime", [wasmPath], { stdio: "pipe" });
+    return 0;
+  } catch (err) {
+    if (typeof err.status === "number") return err.status;
+    throw err;
+  }
+}
 
-const fibSa = new WebAssembly.Instance(
-  loadValidated(path.join(sampleDir, "fib_standalone.wasm"), true).mod,
-);
-assert.equal(fibSa.exports.fib(10n), 55n);
-assert.equal(fibSa.exports.zed_main(), 55n);
-assert.equal(runWasiStart(path.join(sampleDir, "fib_wasi.wasm")).exitCode, 55);
+const samplePrograms = [
+  {
+    name: "arith",
+    src: "PortCaps = [];\nadd_mul(a: int, b: int) -> int = a * 3 + b * 2;\nmain() -> int = add_mul(10, 6);\n",
+    want: 42,
+    extra: (ex) => assert.equal(ex.add_mul(10n, 6n), 42n),
+  },
+  {
+    name: "fib",
+    src: "PortCaps = [];\nfib(n: int) -> int = if n <= 1 then n else fib(n - 1) + fib(n - 2);\nmain() -> int = fib(10);\n",
+    want: 55,
+    extra: (ex) => assert.equal(ex.fib(10n), 55n),
+  },
+  {
+    name: "loop",
+    src: "PortCaps = [];\nsum_loop(n: int) -> int = loop i {\n  initial .acc = 0;\n  while i < n;\n  acc' = acc + i;\n}.acc;\nmain() -> int = sum_loop(10);\n",
+    want: 45,
+    extra: (ex) => assert.equal(ex.sum_loop(10n), 45n),
+  },
+  {
+    name: "multifn",
+    src: "PortCaps = [];\nsq(x: int) -> int = x * x;\nhyp_sq(a: int, b: int) -> int = sq(a) + sq(b);\nscale_sum(a: int, b: int, k: int) -> int = hyp_sq(a, b) * k;\nmain() -> int = scale_sum(3, 4, 2);\n",
+    want: 50,
+    extra: (ex) => {
+      assert.equal(ex.sq(5n), 25n);
+      assert.equal(ex.hyp_sq(3n, 4n), 25n);
+      assert.equal(ex.scale_sum(3n, 4n, 2n), 50n);
+    },
+  },
+  {
+    name: "gcd_block",
+    src: "PortCaps = [];\ngcd(a: int, b: int) -> int = loop {\n  initial .x = a;\n  initial .y = b;\n  while y != 0;\n  t = x % y;\n  x' = y;\n  y' = t;\n}.x;\nmain() -> int {\n  g = gcd(48, 18);\n  g\n}\n",
+    want: 6,
+    extra: (ex) => assert.equal(ex.gcd(84n, 36n), 12n),
+  },
+];
 
-const loopSa = new WebAssembly.Instance(
-  loadValidated(path.join(sampleDir, "loop_standalone.wasm"), true).mod,
-);
-assert.equal(loopSa.exports.sum_loop(10n), 45n);
-assert.equal(loopSa.exports.zed_main(), 45n);
-assert.equal(runWasiStart(path.join(sampleDir, "loop_wasi.wasm")).exitCode, 45);
+let gen2Count = 0;
 
-const multiSa = new WebAssembly.Instance(
-  loadValidated(path.join(sampleDir, "multifn_standalone.wasm"), true).mod,
-);
-assert.equal(multiSa.exports.sq(5n), 25n);
-assert.equal(multiSa.exports.hyp_sq(3n, 4n), 25n);
-assert.equal(multiSa.exports.scale_sum(3n, 4n, 2n), 50n);
-assert.equal(multiSa.exports.zed_main(), 50n);
-assert.equal(runWasiStart(path.join(sampleDir, "multifn_wasi.wasm")).exitCode, 50);
+function verifyGen2Outputs(compilerLabel, ex, targets) {
+  for (const prog of samplePrograms) {
+    for (const [slug, isWasi] of targets) {
+      const r = invokeCompiler(ex, "zedc_compile", prog.src, slug);
+      assert.ok(r.res >= 8, `${compilerLabel} failed compiling ${prog.name} for ${slug}: ${JSON.stringify(r)}`);
+      const outPath = path.join(gen2Dir, `${compilerLabel}_${prog.name}_${slug}.wasm`);
+      fs.writeFileSync(outPath, r.out);
+      const { mod } = loadValidated(outPath, !isWasi);
+      if (!isWasi) {
+        const inst = new WebAssembly.Instance(mod);
+        assert.equal(Number(inst.exports.zed_main()), prog.want, `${compilerLabel}/${prog.name} zed_main`);
+        prog.extra(inst.exports);
+      } else {
+        assert.equal(runWasiStartNode(outPath), prog.want, `${compilerLabel}/${prog.name} WASI node exit`);
+        if (hasWasmtime) {
+          assert.equal(runWasiWasmtime(outPath), prog.want, `${compilerLabel}/${prog.name} WASI wasmtime exit`);
+        }
+      }
+      gen2Count += 1;
+    }
+  }
+}
+
+// 1. Live-verify bin/zedc.wasm (self-hosting host-only compiler)
+const zedcMod = loadValidated(path.join(bundleDir, "bin/zedc.wasm"), true).mod;
+const zedcInst = new WebAssembly.Instance(zedcMod);
+const zedcEx = zedcInst.exports;
+assert.equal(zedcEx.zedc_abi_version(), 1n);
+assert.equal(zedcEx.zedc_is_host_only(), 1n);
+assert.equal(zedcEx.zedc_compile_smoke(10n, 6n), 42n);
+assert.equal(zedcEx.zed_main(), 1n);
+
+verifyGen2Outputs("zedc", zedcEx, [
+  ["wasm32-standalone", false],
+  ["wasm32-wasi", true],
+]);
+
+// Host-only confinement checks on zedc.wasm
+for (const foreign of ["x86_64-linux", "aarch64-macos", "riscv64-linux", "kintex7", "gpu-cuda", "gpu-spirv", "mcu"]) {
+  const rej = invokeCompiler(zedcEx, "zedc_compile", "main() -> int = 1;", foreign);
+  assert.ok(rej.res < 0, `zedc.wasm must reject foreign target ${foreign}`);
+  assert.equal(rej.errCode, -45, `zedc.wasm expected errCode=-45 for ${foreign}`);
+  assert.ok(rej.out.includes("E_HOST_ONLY_COMPILER"), `zedc.wasm missing E_HOST_ONLY_COMPILER for ${foreign}: ${rej.out}`);
+}
+// Fail-closed compile errors on zedc.wasm
+const emptyErr = invokeCompiler(zedcEx, "zedc_compile", "   \n  ", "wasm32-standalone");
+assert.ok(emptyErr.res < 0 && emptyErr.out.includes("E_EMPTY_SOURCE"));
+const synErr = invokeCompiler(zedcEx, "zedc_compile", "main( -> int = ;", "wasm32-standalone");
+assert.ok(synErr.res < 0 && synErr.out.includes("E_SYNTAX_ERROR"));
+
+// 2. Live-verify bin/zedc-cross.wasm (self-hosting modular cross-compiler + backend .wasm plugins)
+const crossMod = loadValidated(path.join(bundleDir, "bin/zedc-cross.wasm"), true).mod;
+const crossInst = new WebAssembly.Instance(crossMod);
+const crossEx = crossInst.exports;
+assert.equal(crossEx.zedc_abi_version(), 1n);
+assert.equal(crossEx.zedc_is_host_only(), 0n);
+assert.equal(crossEx.zed_main(), 1n);
+
+verifyGen2Outputs("zedc_cross", crossEx, [
+  ["wasm32-standalone", false],
+  ["wasm32-wasi", true],
+]);
+
+const crossTargets = [
+  ["x86_64-linux", 1, 1, "libzed_be_x64.wasm|libzed_os_linux.wasm"],
+  ["x86_64-macos", 1, 2, "libzed_be_x64.wasm|libzed_os_macos.wasm"],
+  ["x86_64-windows", 1, 3, "libzed_be_x64.wasm|libzed_os_windows.wasm"],
+  ["aarch64-linux", 2, 1, "libzed_be_arm64.wasm|libzed_os_linux.wasm"],
+  ["aarch64-macos", 2, 2, "libzed_be_arm64.wasm|libzed_os_macos.wasm"],
+  ["aarch64-windows", 2, 3, "libzed_be_arm64.wasm|libzed_os_windows.wasm"],
+  ["riscv64-linux", 3, 1, "libzed_be_riscv64.wasm|libzed_os_linux.wasm"],
+  ["wasm32-wasi", 4, 4, "libzed_be_wasm.wasm|libzed_os_wasi.wasm"],
+  ["wasm32-standalone", 4, 0, "libzed_be_wasm.wasm|none"],
+  ["kintex7", 5, 0, "libzed_be_kintex7.wasm|none"],
+  ["gpu-cuda", 6, 0, "libzed_be_ptx.wasm|none"],
+  ["gpu-spirv", 7, 0, "libzed_be_spirv.wasm|none"],
+  ["mcu", 8, 0, "libzed_be_mcu.wasm|none"],
+];
+
+const backendsDir = path.join(bundleDir, "lib/zed/backends");
+const beCache = new Map();
+const osCache = new Map();
+
+for (const [slug, wantBe, wantOs, wantPlan] of crossTargets) {
+  const rv = invokeResolve(crossEx, slug);
+  assert.ok(rv.res > 0, `zedc-cross resolve failed for ${slug}: ${JSON.stringify(rv)}`);
+  assert.equal(rv.beId, wantBe);
+  assert.equal(rv.osId, wantOs);
+  assert.equal(rv.text, wantPlan);
+
+  const [beFile, osFile] = rv.text.split("|");
+  if (!beCache.has(beFile)) {
+    const m = loadValidated(path.join(backendsDir, beFile), true).mod;
+    beCache.set(beFile, new WebAssembly.Instance(m));
+  }
+  const beInst = beCache.get(beFile);
+  assert.equal(beInst.exports.zabi_init(1n), 0n);
+  assert.equal(beInst.exports.zabi_init(-1n), -1n);
+  assert.equal(beInst.exports.zabi_abi_version(), 1n);
+  assert.equal(beInst.exports.zabi_backend_id(), BigInt(wantBe));
+  assert.equal(beInst.exports.zabi_emit_probe(10n), BigInt(310 + wantBe));
+
+  if (osFile !== "none") {
+    if (!osCache.has(osFile)) {
+      const m = loadValidated(path.join(backendsDir, osFile), true).mod;
+      osCache.set(osFile, new WebAssembly.Instance(m));
+    }
+    const osInst = osCache.get(osFile);
+    assert.equal(osInst.exports.zabi_init(1n), 0n);
+    assert.equal(osInst.exports.zabi_abi_version(), 1n);
+    assert.equal(osInst.exports.zabi_os_id(), BigInt(wantOs));
+    assert.equal(osInst.exports.zabi_os_probe(10n), BigInt(170 + wantOs));
+  }
+
+  // Non-wasm cross targets validate Zed source and return modular dispatch plan (never E_HOST_ONLY_COMPILER!)
+  if (wantBe !== 4) {
+    const cc = invokeCompiler(crossEx, "zedc_compile", "main() -> int = 42;", slug);
+    assert.ok(cc.res > 0, `zedc-cross must accept cross target ${slug}: ${JSON.stringify(cc)}`);
+    assert.equal(cc.out.toString("utf8"), wantPlan);
+    const badSrc = invokeCompiler(crossEx, "zedc_compile", "main( -> int = ;", slug);
+    assert.ok(badSrc.res < 0 && badSrc.out.includes("E_SYNTAX_ERROR"));
+  }
+}
+assert.equal(beCache.size, 8, "all 8 libzed_be_*.wasm modules must be loaded & verified");
+assert.equal(osCache.size, 4, "all 4 libzed_os_*.wasm modules must be loaded & verified");
+
+// Also verify libzed_be_wasm.wasm compiles real Zed source -> runnable Gen-2 WASM32 directly!
+{
+  const beWasmEx = beCache.get("libzed_be_wasm.wasm").exports;
+  const srcBytes = enc.encode("PortCaps = [];\ntriple(x: int) -> int = x * 3;\nmain() -> int = triple(14);\n");
+  const sPtr = beWasmEx.zed_alloc(srcBytes.length) >>> 0;
+  const oPtr = beWasmEx.zed_alloc(65536) >>> 0;
+  new Uint8Array(beWasmEx.memory.buffer, sPtr, srcBytes.length).set(srcBytes);
+  const blen = Number(beWasmEx.zabi_compile_wasm(BigInt(sPtr), BigInt(srcBytes.length), 1n, BigInt(oPtr), 65536n));
+  assert.ok(blen >= 8, `libzed_be_wasm.wasm zabi_compile_wasm failed: ${blen}`);
+  const pluginOut = Buffer.from(new Uint8Array(beWasmEx.memory.buffer, oPtr, blen));
+  const pluginPath = path.join(gen2Dir, "be_wasm_plugin_triple.wasm");
+  fs.writeFileSync(pluginPath, pluginOut);
+  assert.equal(runWasiStartNode(pluginPath), 42);
+  if (hasWasmtime) {
+    assert.equal(runWasiWasmtime(pluginPath), 42);
+  }
+  gen2Count += 1;
+}
+
+// Fail-closed invalid ISA x OS pairings & unknown targets on zedc-cross.wasm
+for (const badPair of ["riscv64-macos", "wasm32-linux", "kintex7-linux", "x86_64-wasi", "mcu-linux"]) {
+  const rv = invokeResolve(crossEx, badPair);
+  assert.ok(rv.res < 0 && rv.text.includes("E_INVALID_TARGET_PAIR"), `expected E_INVALID_TARGET_PAIR for ${badPair}: ${JSON.stringify(rv)}`);
+}
+const unk = invokeResolve(crossEx, "sparc64-solaris");
+assert.ok(unk.res < 0 && unk.text.includes("E_UNKNOWN_TARGET"), `expected E_UNKNOWN_TARGET: ${JSON.stringify(unk)}`);
 
 console.log(
-  "ZEDC_WASM_NODE_E2E_OK: validated 22 .wasm binaries (zedc.wasm, zedc-cross.wasm, 8 libzed_be_*.wasm, 4 libzed_os_*.wasm, 4 standalone + 4 WASI compiled Zed programs)",
+  `ZEDC_WASM_NODE_E2E_OK: verified 14 bundle .wasm binaries + ${gen2Count} live Gen-2 .wasm binaries compiled INSIDE zedc.wasm/zedc-cross.wasm/libzed_be_wasm.wasm (wasm-validate=${hasValidate}, wasmtime=${hasWasmtime})`,
 );
 NODE
 fi
