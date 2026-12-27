@@ -107,6 +107,44 @@ unregisterPages: (ring: Ptr(Ring) <b>with</b> dropsHeld()) -&gt; <b>i32</b> | <b
 
 After `rc = submitRead(ring:, fd:, offset: 0, page:)`, the binding `page` ends immediately (preventing use-after-submit). A matching `waitRead(ring:)` hands the `Page` back to Zed ownership; any page whose completion is never waited for is freed strictly **after** `ring`'s release runs `cancelAll(ring)` and `ringExit(ring)`.
 
+### 3.2 Zero-Copy `@borrowed` Read-Only Slice FFI
+
+**Normative.** Marking a buffer parameter `@borrowed` in a `@foreign("c", ...)` declaration lowers the argument to a read-only C slice pair **`(const T *ptr, size_t len)`** with zero serialization boilerplate and zero heap copies on flat backing buffers:
+
+| Zed Parameter Type | Lowered C ABI Slice Pair | Element Size / Align | Backing Buffer Notes |
+|---|---|---|---|
+| `@borrowed b: Bytes` | `(const uint8_t *ptr, size_t len)` | 1 B / 1 B | Direct pointer to contiguous byte buffer (`0` copies). |
+| `@borrowed s: Utf8String` | `(const char *ptr, size_t len)` | 1 B / 1 B | Direct pointer to UTF-8 byte buffer (`len` bytes, NUL-terminated at `ptr[len]`). |
+| `@borrowed xs: [f64]` | `(const double *ptr, size_t len)` | 8 B / 8 B | Direct pointer to flat `S1_ARR_AUX_FLAT` `f64` buffer (`0` copies). |
+| `@borrowed xs: [i64]` / `[int]` | `(const int64_t *ptr, size_t len)` | 8 B / 8 B | Direct pointer to flat `S1_ARR_AUX_FLAT` 64-bit integer buffer (`0` copies). |
+| `@borrowed xs: [f32]` | `(const float *ptr, size_t len)` | 4 B / 4 B | Direct pointer to packed `S1_ARR_AUX_PACKED_F32` buffer ([4.5 §8.5](../04-type-system-and-verification/05-numerics-and-approx.md#85-packed-unboxed-f32-arrays-native-f32-hardware-ops-and-simd-auto-vectorization)). |
+| `@borrowed xs: [T]` (`@unboxed T`) | `(const T *ptr, size_t len)` | `sizeof(T)` / `alignof(T)` | Direct pointer to contiguous inline `@unboxed` struct buffer (`0` per-element RC). |
+
+Normative guarantees for `@borrowed` slice FFI:
+
+1. **Flat-buffer guarantee and transparent wide-trie auto-flattening:** Whenever the Zed argument already resides in a contiguous flat buffer (`S1_ARR_AUX_FLAT`, `S1_ARR_AUX_PACKED_F32`, inline `@unboxed [T]`, `Bytes`, or `Utf8String`), the FFI bridge passes the backing `(ptr, len)` directly with **0 element copies and 0 temporary allocations**. If an array is currently backed by a persistent wide-trie view (`S1_ARR_AUX_WIDE_TRIE`), the bridge transparently auto-flattens it into a temporary contiguous buffer carrying the identical logical element sequence (`ptr[i] == logical[i]` for all `0 <= i < len`) and frees that temporary immediately on return.
+2. **Read-only immutability, alignment, bounds, and RC invariance:**
+   - Every borrowed slice satisfies `len >= 0`, `ptr` aligned to `alignof(T)` (so every element address `ptr + i * sizeof(T)` is aligned to `alignof(T)`), and strict bounds `[0, len)`.
+   - The foreign callee **MUST NOT** write through `const T *ptr` or retain `ptr` after returning. The bridge pins the backing buffer across the call and unpins upon return, preserving exact Perceus RC invariance (`rc_after == rc_before`), immutability of shared (`rc >= 2`) aliases, and zero post-return retained borrows.
+3. **Unique out-buffer pattern:** Because `@borrowed` slices are strictly read-only, foreign kernels that produce output buffers never mutate a potentially shared Zed input in place. Instead, the FFI bridge allocates a fresh, disjoint, naturally aligned output buffer with **`rc == 1`** and zero retained borrows, passes its writable `(T *out_ptr, size_t out_len)` to the C callee, and returns the completed buffer to Zed as a uniquely owned value. Because the returned buffer is guaranteed single-owner (`rc == 1`, zero aliasing with any live heap cell), subsequent Zed code can immediately reuse it in place under Perceus without defensive copying.
+
+<pre><code><b><i>@unboxed</i></b>
+<b>struct</b> Vec3 { x: <b>f32</b>, y: <b>f32</b>, z: <b>f32</b> }
+
+<i>// Read-only zero-copy `@borrowed` input slices (`const T *ptr, size_t len`):</i>
+<b><i>@foreign</i></b>("c", "c_crc32")
+crc32: (<b><i>@borrowed</i></b> data: <b>Bytes</b>) -&gt; <b>u32</b> <b>with</b> commutes(<b>#all</b>);
+
+<b><i>@foreign</i></b>("c", "c_f32_dot")
+f32Dot: (<b><i>@borrowed</i></b> a: [<b>f32</b>], <b><i>@borrowed</i></b> b: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);
+
+<i>// Unique out-buffer pattern: `@borrowed` read-only inputs + fresh `rc == 1` output `[Vec3]`:</i>
+<b><i>@foreign</i></b>("c", "c_transform_vec3")
+transformVec3: (
+    <b><i>@borrowed</i></b> pts: [Vec3],
+    <b><i>@borrowed</i></b> mat: [<b>f32</b>],
+) -&gt; [Vec3] <b>with</b> commutes(<b>#all</b>);</code></pre>
+
 ---
 
 ## 4. Resource Tokens and Library-State Tokens

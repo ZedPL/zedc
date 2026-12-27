@@ -117,6 +117,44 @@ scope_demo(p: Point) -&gt; <b>int</b> {
     inner
 }</code></pre>
 
+### 2.6 Flat Value Structs (`@unboxed`), Generic Struct Declarations, and `@borrowed` FFI Parameters (Normative)
+
+Three surface declaration forms in `syntax.peg` support zero-overhead value layouts, parametric data structures, and zero-copy C interoperability without introducing new keywords or angle-bracket syntax:
+
+1. **Flat value structs (`@unboxed struct`):** Attaching `@unboxed` to a `struct` declaration requests a flat, inline, non-reference-counted value layout with deterministic fixed stride:
+   - **Transitive non-RC scalar constraint:** Every field of an `@unboxed struct` **MUST** resolve to a flat non-RC scalar (`int`, `f64`, `f32`, `bool`, fixed-width integers/floats) or another transitively valid `@unboxed struct`. Including any heap-allocated or Perceus-managed field (`Utf8String`, `Bytes`, `[T]`, boxed struct, or closure) or forming a recursive/mutually recursive `@unboxed` cycle is rejected fail-closed at compile time.
+   - **Contiguous inline array storage:** Arrays `[Vec3]` of an `@unboxed struct` store element fields contiguously inline inside a flat backing buffer with **zero per-element heap boxes** and **zero per-element Perceus RC operations**, disjoint element spans, and value-preserving field round-trip and frame preservation on indexing and updates.
+2. **Monomorphized generic struct declarations (`struct Name(T)`):** Following `Struct = 'struct' Name TypeParams? '{' ... '}'` with parenthesized `TypeParams = '(' Name % ',' ','? ')'` (never angle brackets), user structs may declare one or more type parameters:
+   - **Canonical specialization & substitution equivalence:** Each ground instantiation `S(A1, ..., Ak)` elaborates to a unique canonical monomorphic layout whose field types satisfy exact substitution equivalence (`field_ty(S(A), f) = subst(T -> A, field_ty(S(T), f))`).
+   - **Strict type-argument invariance:** Distinct ground instantiations (e.g., `Handle(int)` vs. `Handle(Utf8String)`) are distinct nominal types; passing a mismatched instantiation or bare primitive fails closed at type check.
+   - **Finite-subterm termination & pointer-shape deduplication:** Monomorphization terminates over finite reachable ground type subterms. Specializations sharing an identical runtime word and RC-slot shape (such as `Handle(int)` and `Handle(f64)`) may share deduplicated monomorphic method machine code while remaining statically distinct types; specializations with differing RC shapes (such as `Handle(int)` vs. `Handle(Utf8String)`) never deduplicate.
+3. **`@borrowed` parameter qualifier in `@foreign("c", ...)` signatures:** Following `Param = ANNOT? Name (':' Type)? ('=' Expr)?`, parameters in `@foreign("c", ...)` declarations may carry the `@borrowed` qualifier directly before the parameter name:
+   - **Placement constraint:** `@borrowed` is valid strictly on parameters of `@foreign` signatures and is rejected on return types or ordinary local bindings.
+   - **Read-only scoped loan:** On sliceable buffer types (`Bytes`, `Utf8String`, `[f64]`, `[i64]`/`[int]`, packed `[f32]`, and `@unboxed [T]`), `@borrowed` lowers to a read-only `(const T *ptr, size_t len)` loan valid strictly for the duration of the foreign call with zero pointer retention and exact Perceus RC invariance ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+
+<pre><code><b><i>@unboxed</i></b>
+<b>struct</b> Vec3 {
+    x: <b>f32</b>,
+    y: <b>f32</b>,
+    z: <b>f32</b>,
+}
+
+<b>struct</b> Handle(T) {
+    id: <b>int</b>,
+    payload: T,
+}
+
+<b>struct</b> Assets(T) {
+    count: <b>int</b>,
+    root: Handle(T),
+}
+
+<b><i>@foreign</i></b>("c", "vec3_dot_sum")
+vec3DotSum: (
+    <b><i>@borrowed</i></b> a: [Vec3],
+    <b><i>@borrowed</i></b> b: [Vec3],
+) -&gt; <b>f32</b> <b>with</b> commutes(<b>#all</b>);</code></pre>
+
 ---
 
 ## 3. Expression Precedence and Associativity Ladder
@@ -405,7 +443,7 @@ Unknown `@name` annotations are always compile errors (`@name is not an annotati
 | Conceptual Stratum | Built-In Annotations | Built-In Facets (`with ...`) | Key Surface & Prelude Forms |
 |---|---|---|---|
 | **Pure Expressions & Primitives** | — | — | `main(m: MainArgs) -> int`, `MainArgs`, `main::files`, `Never`, `Utf8String`, `Bytes`, `char32`, `i8`..`i128`, `u8`..`u128`, bit ops (`bitAnd`..`shr`), `if` / `if..then..else`, single-`else` failure arms (`else #atom ->`, comma-separated, braced `else { ... }`, `#_`), functions, tuples, arrays, `DotAssign` default-local/dot-exposed blocks, `IntervalSet`, 7 bounded `Utf8String` primitives (`from_codepoint`, `char_at`, `slice`, `byte_at`, `len`/`count`/`byte_len`, `bytes`, `str_from_bytes`), typed `?` holes (`E_TYPED_HOLE`), `test { ... }` |
-| **Data Modeling, Match & Modules** | `@hash`, `@nonblocking`, `@deprecated`, `@docHidden`, `@name` | — | `struct`, `type`, `local` (unit & struct-field visibility), `import`, `match`, `with { field = e }`, `T.m`, `~f~`, `else (#a \| #b) ->`, `build`, prelude `core`/`math` |
+| **Data Modeling, Match & Modules** | `@hash`, `@nonblocking`, `@deprecated`, `@docHidden`, `@name`, `@unboxed` | — | `struct`, `struct Name(T)`, `type`, `local` (unit & struct-field visibility), `import`, `match`, `with { field = e }`, `T.m`, `~f~`, `else (#a \| #b) ->`, `build`, prelude `core`/`math` |
 | **Collections, Remapping & Joins** | — | — | `Set`, `Seq`, `map`, `where`, `foldl`, `foldr`, `reduce`, `any`, `all`, `find`, `rekey`, `group`, `flatMap`, `image`, `tag`, `sort`, `orderedValues`, `scan`, `zip`, `join`, `diff`, `first`, `last`, `slice`, `take`, `drop`, `chunkBy`, `as`/`into`/`><` (`tree`/`compensated`/`unordered`), `::domain`/`::card`/`::len`, `#collision`, `#assertEmpty` |
 | **Generations, Loops & Recursion** | `@fuel` | `reducer`, `bound` | `loop`, `initial` (automatic carry-forward; legacy `with carryForward` compatibility-only), `while`, `until`, `break;`, `x'`, `*.`, `f[i in D] = e`, `::frames`, `patch`, `splice`, `Edit`, `#skippedByBreak`, recursive unions `.fold` |
 | **Streams, Waves, Ports & Codecs** | `@log`, `@memoized`, `@after`, `@timeout`, `@durable`, `@retry`, `@recovery`, `@concurrency`, `@idempotentWrite`, `@onAbort` | `commutes`, `timeout`, `failure`, `order`, `finite`, `concurrency`, `period`, `priority`, `coalesce`, `cancel`, `kill`, `limits`, `restrict`, `handles`, `names`, `store`, `retry`, `hedge`, `breaker`, `rate`, `peers`, `mustConsume`, `idempotentWrite` | `Stream`, `window`, `merge`, `latest`, `Instant`, `Duration`, `now`, `clock`, `randomBytes`, `readFile`/`writeFile`, `readBytes`/`writeBytes` (`readFileBytes`/`writeFileBytes`), `readStdinBytes`, `fileExists`, `readDir`, `spawn`, `run`, `Process`, `connect`, `listen`, `Signal`, `IoReason`, `Pmu` port (`pmu_open`..`heap_live_objects`), `ResourceSpec`, `::bytes`, `Codec`, `CanonicalCodec`, `utf8Text`, `lines`, `delimited`, `lengthPrefixed`, `fixedSize`, `#badEncoding`, `#unavailable`, `#late` |

@@ -351,6 +351,36 @@ cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0
   - **Witness-certified bijectivity and strict semantic invariance:** Every non-trivial layout transformation is verified via Witness Catalog Entries 2, 7, 8, or 10 ([Collections and Remapping §3.2](../03-core-calculus-and-semantics/03-collections-and-remapping.md#fixed-spec-versioned-injectivity-witness-catalog)). Because `layout(...)` is strictly a `#hint` facet, physical tiling, striding, or swizzling **never alters logical keypaths, indexing, `==`, or wire serialization**; remapping/transposing axes (`a as (r -> c -> x) into (c -> r -> x)`) updates layout metadata with zero data copy, and FFI/port declarations enforce explicit wire layouts regardless of `layout(...)`.
 - **Certified fast bilinear lowering:** Checked-in finite bilinear reduction schemes carrying `BilinearCert` witnesses (Gauss 3-multiply `complex`, de Groote 8-multiply `quat`, Karatsuba/Toom–Cook below NTT crossover, and Strassen–Winograd $2 \times 2$ recursion above checked-in `@equivalent` crossovers) fire automatically **only** on exact rings (`int`, `rat`, modular integers) where addition and multiplication are exact. On IEEE float carriers (`f64`/`f32`/`f16`/`bf16`), fast bilinear rewrites are strictly forbidden by default (preserving bit-exact IEEE semantics) and admitted **only** under explicit `@approx(...)` with both a `BilinearCert` and a verified `FPTaylor` error-bound proof. Border-rank ($`\varepsilon \to 0`$) degenerations and online tensor-rank search are never admitted.
 
+### 8.5 Packed Unboxed `[f32]` Arrays, Native `f32` Hardware Ops, and SIMD Auto-Vectorization
+
+**Normative.** Single-precision arrays `[f32]` and scalar `f32` expressions lower directly to compact 4-byte storage and native single-precision hardware instructions without widening to 64-bit boxed slots:
+
+1. **Packed 4-byte unboxed `[f32]` backing (`S1_ARR_AUX_PACKED_F32`):** Contiguous `[f32]` arrays use the dedicated `S1_ARR_AUX_PACKED_F32` flat backing representation storing IEEE binary32 elements directly at **4 bytes per element** (`2×` cache and memory-bandwidth density versus 8-byte slots). Because `f32` is an unboxed scalar, the backing array carries `elem_rc = 0`, performing **0 per-element heap allocations and 0 per-element Perceus RC operations** on indexing, mutation, cloning, or teardown (only the array header itself is reference-counted). Backing storage is naturally aligned (at least 4-byte aligned, and vector-aligned for SIMD loops), enabling zero-copy `(const float *ptr, size_t len)` borrowing across `@foreign("c", ...)` calls ([5.6 §3.2](../05-compilation-and-runtime/06-ffi-and-interoperability.md#32-zero-copy-borrowed-read-only-slice-ffi)).
+2. **Native `f32` hardware ops:** Scalar `f32` arithmetic (`+`, `-`, `*`, `/`, `sqrt`, `fma`, comparisons, and conversions) emits native 32-bit IEEE 754 single-precision instructions directly (`addss`/`subss`/`mulss`/`divss`/`sqrtss`/`vfmadd231ss`/`ucomiss` on x86-64; `fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`/`fmadd`/`fcmp` on `s`-registers on ARM64) rather than promoting to `f64` and double-rounding. Unannotated `f32` operations preserve strict IEEE 754 single-precision rounding (ties-to-even, subnormals preserved, boundary-only canonical qNaN).
+3. **ARM64 NEON `f32x4` (`.4s`) and x86-64 AVX2 `f32x8` (`*ps`) auto-vectorization:** Counted loops over contiguous `S1_ARR_AUX_PACKED_F32` buffers with unit-stride access and proven bounds auto-vectorize into native single-precision SIMD lanes with a scalar cleanup tail for `len mod VL`:
+
+| Target Architecture | Vector Width | Strict IEEE Vector Ops (`a * b + c` uncontracted) | Explicit `fma` or `@approx`-Gated FMA |
+|---|---|---|---|
+| **ARM64 NEON** | `f32x4` (4 × 32-bit, `.4s`) | `ld1`/`ldr q`, `fadd.4s`, `fsub.4s`, `fmul.4s`, `fdiv.4s`, `fsqrt.4s`, `st1`/`str q` | `fmla.4s` (fused multiply-add) |
+| **x86-64 AVX2** | `f32x8` (8 × 32-bit, `*ps`) | `vmovups`, `vaddps`, `vsubps`, `vmulps`, `vdivps`, `vsqrtps` | `vfmadd231ps` (fused multiply-add) |
+
+4. **`@approx`-gated FMA contraction discipline:** Under strict IEEE 754 default (§1), auto-vectorizing unannotated `a[i] * b[i] + c[i]` **MUST NOT** contract the multiply and add into a single-rounding FMA, because single-rounding FMA differs from two-rounding `fl(fl(a * b) + c)`; the vectorizer emits separate `fmul.4s` + `fadd.4s` (ARM64 NEON) or `vmulps` + `vaddps` (x86-64 AVX2). Explicit `fma(a[i], b[i], c[i])` always lowers to `fmla.4s` / `vfmadd231ps` with exact single-rounding IEEE FMA semantics, while contracting written `a[i] * b[i] + c[i]` (or reassociating horizontal reductions) into `fmla.4s` / `vfmadd231ps` is admitted **exclusively under `@approx(...)`** once `zed-verify` discharges the stated error budget (§4).
+
+<pre><code><i>// Packed 4-byte [f32] (`S1_ARR_AUX_PACKED_F32`), strict IEEE vector loop:</i>
+<i>// lowers to `fmul.4s` + `fadd.4s` (ARM64 NEON) or `vmulps` + `vaddps` (x86-64 AVX2).</i>
+saxpyStrict(a: <b>f32</b>, xs: [<b>f32</b>], ys: [<b>f32</b>]) -&gt; [<b>f32</b>] = <b>for</b> i <b>in</b> 0..&lt;xs::len {
+    a * xs[i] + ys[i]
+};
+
+<i>// Opt-in `@approx` permits fused `fmla.4s` (ARM64 NEON) / `vfmadd231ps` (x86-64 AVX2):</i>
+saxpyFast(
+    a: <b>f32</b>[-1024.0..=1024.0],
+    xs: [<b>f32</b>[-1024.0..=1024.0]],
+    ys: [<b>f32</b>[-1024.0..=1024.0]],
+) -&gt; [<b>f32</b>] = <b>for</b> i <b>in</b> 0..&lt;xs::len {
+    <b><i>@approx</i></b>(relErr: 1e-6) (a * xs[i] + ys[i])
+};</code></pre>
+
 ---
 
 ## 9. Symbolic Algebra and Automatic Differentiation over `::zir`

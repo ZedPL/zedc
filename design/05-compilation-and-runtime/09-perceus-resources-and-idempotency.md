@@ -101,3 +101,53 @@ Wherever an operation is guaranteed to execute **at least once** (or has already
    - Inside a loop proved non-empty ($`t_{\min} \ge 1`$) with loop-invariant arguments and no intervening conflicting writes on the same port, $N \ge 1$ identical writes coalesce to a single write (never hoisting unconditionally out of a $`t_{\min} = 0`$ loop).
 8. **Zero-Cost Auditability & Remarks (`--remarks=effects`):**
    - The compiler publishes `idempotentWrite` alongside `readsExternal`/`writesExternal` in `EffectSummary`, `DiagDoc` JSON, LSP hover cards, and `LivePatchReport` telemetry so users and tooling see immediately why a retry, hedge, loop coalesce, or Tier-2 live rewind was accepted or refused.
+
+---
+
+## 5. Nested Container Auto Swap-Out for Perceus `RC == 1` In-Place Reuse
+
+### 5.1 The Nested `RC == 2` Copy-on-Write Trap and Compiler Auto Swap-Out
+
+In functional code updating an element inside a nested container — such as `cs[c]*.push(v);` on `cs: [[f64]]` or `bodies[i]*.step(dt);` on `bodies: [Struct]` — naively loading `elem = cs[c]` increments `elem`'s Perceus reference count from `1` to `2` (one reference retained inside slot `c` of `cs`, plus one live reference passed as `this` to `.method(...)`). Entering `.method(...)` with `rc == 2` defeats Perceus in-place reuse and forces an $O(N)$ copy-on-write clone on every nested update.
+
+**Normative:** Whenever the outer container is uniquely owned (`rc == 1`, or after `arr_uniq` isolates it) and the compiler proves the non-aliasing preconditions in §5.2, the compiler automatically lowers nested mutating method updates `cs[c]*.method(args...)` on `[[f64]]`, `[Struct]`, and other RC-element arrays into a three-step **auto swap-out** protocol:
+
+| Runtime Operation | Role in Lowered `cs[c]*.method(args...)` | Perceus RC Effect |
+|---|---|---|
+| `s1_arr_take_slot(cs, c)` | Moves the element handle out of slot `c` into the receiver register and writes a neutral non-RC sentinel into slot `c`. | `0` increments: element enters `.method(...)` with **`rc == 1`**, enabling in-place buffer/record reuse. |
+| `s1_arr_put_slot(cs, c, elem')` | Normal-exit commit: stores the updated element `elem'` back into slot `c`, overwriting the sentinel. | Exact RC conservation (`rc(elem') == 1`); slot `c` is fully populated before `cs` is next observed. |
+| `s1_arr_restore_slot(cs, c, saved)` | Failure/unwind restitution: restores a valid element into slot `c` whenever `.method(...)` exits via a failure atom or unwind path without returning a replacement `elem'`. | Eliminates dangling sentinels, leaks, and double-frees across error and stop-release paths. |
+
+<pre><code><i>// Nested `[[f64]]` and `[Struct]` updates preserve `rc == 1` in-place reuse</i>
+<i>// via compiler auto swap-out (`s1_arr_take_slot` / `s1_arr_put_slot` / `s1_arr_restore_slot`):</i>
+<b>struct</b> Body {
+    pos: [<b>f64</b>],
+    vel: [<b>f64</b>],
+}
+
+Body.step(dt: <b>f64</b>) -&gt; Body {
+    next_pos = <b>this</b>.pos.set(0, <b>this</b>.pos[0] + <b>this</b>.vel[0] * dt);
+    <b>this</b> <b>with</b> { pos = next_pos }
+}
+
+appendSample(cs: [[<b>f64</b>]], c: <b>int</b>, v: <b>f64</b>) -&gt; [[<b>f64</b>]] {
+    <b>loop</b> i {
+        <b>initial</b> .grid = cs;
+        <b>while</b> i &lt; 1;
+        .grid[c]*.push(v);  <i>// auto swap-out keeps inner `[f64]` at `rc == 1`</i>
+        i' = i + 1;
+    }
+}</code></pre>
+
+### 5.2 Non-Aliasing and Failure-Restitution Invariants (Normative)
+
+Compiler auto swap-out is sound **if and only if** both invariants below are statically guaranteed at the lowered call site; whenever either precondition cannot be proved, lowering fails closed to standard read-clone-write (preserving semantics at the cost of a defensive copy):
+
+1. **Non-aliasing invariant:**
+   - The index expression `c` is pure and evaluated once prior to `s1_arr_take_slot(cs, c)` (so bounds checking and slot addressing cannot diverge between take and put/restore).
+   - No argument expression in `args...` and no binding reachable inside `.method(...)` aliases the outer container `cs` or reads slot `cs[c]` while slot `c` holds the vacated sentinel.
+   - Multi-level chains (such as `grid[r][c]*.push(v)`) evaluate and swap out strictly inside-out with distinct index temporaries and disjoint alias proofs, so no intermediate vacated slot is ever observable.
+2. **Failure-restitution invariant:**
+   - Every control-flow path leaving the swap-out region — normal return, `else #atom -> ...` failure-arm transfer, early `return`/`break`, or abnormal stop-release unwind — **MUST** execute either `s1_arr_put_slot` (normal path) or `s1_arr_restore_slot` (failure/unwind path) before `cs` is read, returned, or dropped.
+   - **Zero observable sentinel:** Neither user code, FFI boundaries, nor iterative `DropQueue` teardown ever observes a vacated sentinel slot.
+   - **Exact RC conservation:** Across both normal and failure exits, total reference counts of the outer container and every element remain balanced (`live_objects() == 0` on teardown, with zero leaks and zero double-frees).
