@@ -21,6 +21,8 @@ import net.http2.{
     h2_decode_frame,
     h2_encode_frame,
     h2_encode_response,
+    h2_flush_pending,
+    h2_goaway_frame,
     h2_has_preface,
 };
 import net.http3.{QpackTable, h3_decode_message_quic, h3_encode_message_quic};
@@ -77,8 +79,21 @@ local ARENA_K = {
     #smokeMin -> 40,
 };
 
-/// Result of handling one HTTP/2 or gRPC wire buffer: updated [conn], outbound [wire], and [handled] count.
-struct ArenaH2Out { conn: H2Conn, wire: [int] = [], handled: int = 0 }
+local H2_ERR = { #proto -> 1, #flow -> 3, #closed -> 5, #fsize -> 6, #comp -> 9 };
+
+/// Pending unsent response body octets for one HTTP/2 stream blocked on flow-control windows.
+struct ArenaH2Pending { stream_id: int = 0, body: [int] = [] }
+
+/// Result of handling one HTTP/2 or gRPC wire buffer: updated [conn], outbound [wire], [handled] count,
+/// [consumed] byte offset, RFC 9113 [error] code (`0` = ok), and flow-control [pending] unsent bodies.
+struct ArenaH2Out {
+    conn: H2Conn,
+    wire: [int] = [],
+    handled: int = 0,
+    consumed: int = 0,
+    error: int = 0,
+    pending: [ArenaH2Pending] = [],
+}
 
 /// Result of handling one WebSocket frame inside a room: updated [room], direct [reply], and [broadcasts].
 struct ArenaWsOut { room: WsRoom, reply: [int] = [], broadcasts: [WsDelivery] = [] }
@@ -217,37 +232,73 @@ local arena_extract_pseudo(hs: [HttpHeader]) -> (int, [int], [int]) {
     )
 }
 
+local arena_h2_goaway(out: [int], c: H2Conn, code: int) -> [int] {
+    gf = h2_goaway_frame(c.last_client_stream_id, code, []);
+    enc = h2_encode_frame(gf, c.max_frame_size) else (#h2FrameSizeError | #h2ProtocolError) -> @sentinel [];
+    http_append_bytes(out, enc)
+}
+
+local arena_h2_pending(c: H2Conn) -> [ArenaH2Pending] = loop i {
+    initial .acc: [ArenaH2Pending] = [];
+    while i < c.streams.len;
+    st = c.streams[i];
+    if st.pending_body.len > 0 {
+        acc*.push(ArenaH2Pending(stream_id: st.stream_id, body: st.pending_body));
+    };
+}.acc;
+
 /// Generic HTTP/2 multiplexed frame loop invoking [on_stream] for each completed request stream, enforcing
-/// RFC 9113 §6.5.2 local 16,384-byte inbound frame size limit.
+/// RFC 9113 §6.5.2 local 16,384-byte inbound frame size limit, emitting GOAWAY on errors, and flushing
+/// flow-controlled pending response bodies after WINDOW_UPDATE/SETTINGS.
+local arena_h2_replies(out: [int], rs: [H2Frame], mfs: int) -> [int] = loop j {
+    initial .acc = out;
+    while j < rs.len;
+    enc = h2_encode_frame(rs[j], mfs) else (#h2FrameSizeError | #h2ProtocolError) -> @sentinel [];
+    acc' = http_append_bytes(acc, enc);
+}.acc;
+
+local arena_h2_err_code(
+    e: #h2ProtocolError | #h2FlowControlError | #h2StreamClosed | #h2FrameSizeError | #h2CompressionError,
+) -> int = match e {
+    #h2ProtocolError -> H2_ERR[#proto],
+    #h2FlowControlError -> H2_ERR[#flow],
+    #h2StreamClosed -> H2_ERR[#closed],
+    #h2FrameSizeError -> H2_ERR[#fsize],
+    #h2CompressionError -> H2_ERR[#comp],
+};
+
 local arena_h2_run(
     conn: H2Conn,
     wire: [int],
     on_stream: (H2Conn, int, H2Stream) -> H2RespFramesOut,
 ) -> ArenaH2Out {
     lp = loop {
-        initial pos = if h2_has_preface(wire, 0) then ARENA_K[#h2Pref] else 0;
+        initial .pos = if h2_has_preface(wire, 0) then ARENA_K[#h2Pref] else 0;
         initial .c = conn;
         initial .out: [int] = [];
         initial .handled = 0;
+        initial .err = 0;
         initial .stop = false;
         while pos < wire.len && !stop;
         match h2_decode_frame(wire, pos, ARENA_K[#h2RecvMax]) {
-            (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> {
+            #incomplete -> {
+                stop' = true;
+            },
+            (e is #h2FrameSizeError | #h2ProtocolError) -> {
+                code = arena_h2_err_code(e);
+                err' = code;
+                out' = arena_h2_goaway(out, c, code);
                 stop' = true;
             },
             dec -> match h2_conn_step(c, dec.frame) {
-                (#h2ProtocolError | #h2FlowControlError | #h2StreamClosed | #h2CompressionError) -> {
+                (e is #h2ProtocolError | #h2FlowControlError | #h2StreamClosed | #h2CompressionError) -> {
+                    code = arena_h2_err_code(e);
+                    err' = code;
+                    out' = arena_h2_goaway(out, c, code);
                     stop' = true;
                 },
                 step -> {
-                    o1 = loop j {
-                        initial .acc = out;
-                        while j < step.replies.len;
-                        rf = step.replies[j];
-                        enc = h2_encode_frame(rf, step.conn.max_frame_size)
-                            else (#h2FrameSizeError | #h2ProtocolError) -> @sentinel [];
-                        acc' = http_append_bytes(acc, enc);
-                    }.acc;
+                    o1 = arena_h2_replies(out, step.replies, step.conn.max_frame_size);
                     if step.ready_stream_id > 0 {
                         slot = step.conn.stream_idx.get(step.ready_stream_id) else #notFound -> @sentinel -1;
                         st = if slot >= 0
@@ -258,15 +309,23 @@ local arena_h2_run(
                         handled' = handled + 1;
                         pos' = dec.next_off;
                     } else {
-                        c' = step.conn;
-                        out' = o1;
+                        fl = h2_flush_pending(step.conn);
+                        c' = fl.conn;
+                        out' = http_append_bytes(o1, fl.wire);
                         pos' = dec.next_off;
                     };
                 },
             },
         };
     };
-    ArenaH2Out(conn: lp.c, wire: lp.out, handled: lp.handled)
+    ArenaH2Out(
+        conn: lp.c,
+        wire: lp.out,
+        handled: lp.handled,
+        consumed: lp.pos,
+        error: lp.err,
+        pending: arena_h2_pending(lp.c),
+    )
 }
 
 /// Processes multiplexed HTTP/2 request streams in [wire] across all HttpArena endpoints.
