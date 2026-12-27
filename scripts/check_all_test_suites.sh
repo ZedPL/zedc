@@ -192,13 +192,15 @@ is_forbidden_zero_c_shim_token() {
   [ -n "$raw" ] || return 0
   norm="$(printf '%s' "$raw" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
   base="$(basename "$norm")"
+  # P84(1): Match linker flags only on tokens starting with '-', and forbidden names on basename only
+  # so a build directory like `/work/x-libc/` never rejects clean inputs.
   case "$norm" in
-    -l*|*rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*)
-      return 0 ;;
-    -*dynamic-linker*|*-libc*)
+    -l*|-*dynamic-linker*|-*libc*)
       return 0 ;;
   esac
   case "$base" in
+    *rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*)
+      return 0 ;;
     *.c|*.h|cc|gcc|clang|c++|g++|clang++|tcc|crt0.o|crt1.o|scrt1.o|rcrt1.o|gcrt1.o|crti.o|crtn.o|crtbegin.o|crtend.o|libc.a|libc.so|libc.so.6|libcmt.lib)
       return 0 ;;
   esac
@@ -3760,6 +3762,29 @@ if [ "$MODE_SELF_TEST" -eq 0 ] \
   && [ "$MODE_REPORT_UNRUN_MAINS" -eq 0 ] \
   && [ "$MODE_CHECK_T224_PROBES" -eq 0 ]; then
   die "no action mode selected (pass --list-counts, --manifest, --check-only, --run-tests, --run-rtg, --check-reachability, --check-exit-codes, or --self-test)"
+fi
+
+if [ "$MODE_ZERO_C_SHIM" -eq 1 ]; then
+  # P84(4): Refuse option pairs where --zero-c-shim has no effect or targets unsupported architectures.
+  if [ "$MODE_CHECK_ONLY" -eq 1 ]; then
+    die "--zero-c-shim cannot be combined with --check-only (--check-only does not link or run tests)"
+  fi
+  if [ "$MODE_RUN_TESTS" -eq 0 ] && [ "$MODE_RUN_RTG" -eq 0 ]; then
+    die "--zero-c-shim requires --run-tests or --run-rtg (has no effect with --list-counts / --manifest / audit-only modes)"
+  fi
+  [ -z "$RT_SHIM_OBJ" ] || die "--zero-c-shim forbids --rt-shim: $RT_SHIM_OBJ"
+  [ -z "$MAIN_SHIM_OBJ" ] || die "--zero-c-shim forbids --main-shim: $MAIN_SHIM_OBJ"
+  [ "$CC_EXPLICIT" -eq 0 ] || die "--zero-c-shim forbids --cc: $CC_BIN (use --ld ld.lld or --ld ld)"
+  eff_zero_target="$TARGET_ID"
+  if [ -z "$eff_zero_target" ]; then
+    case "$(uname -s):$(uname -m)" in
+      Linux:x86_64|Linux:amd64) eff_zero_target="x86_64-linux" ;;
+      *) eff_zero_target="$(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')" ;;
+    esac
+  fi
+  if [ "$eff_zero_target" != "x86_64-linux" ]; then
+    die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only, refusing target: ${eff_zero_target}"
+  fi
 fi
 
 [ "$MODE_SELF_TEST" -eq 1 ] && run_self_test

@@ -490,11 +490,112 @@ def is_forbidden_zero_c_shim_token(tok: str) -> bool:
     base = norm.rsplit("/", 1)[-1]
     if norm.startswith("-l") or base.endswith((".c", ".h")):
         return True
-    if any(sub in norm for sub in FORBIDDEN_ZERO_SHIM_SUBSTRS):
+    # P84(1): Compare forbidden file-name patterns against basename only so a build directory
+    # such as `/work/x-libc/` or `/tmp/rt_shim_test/` never falsely rejects valid pure inputs.
+    if any(sub in base for sub in FORBIDDEN_ZERO_SHIM_SUBSTRS):
         return True
     if norm.startswith("-") and ("dynamic-linker" in norm or "libc" in norm):
         return True
     return norm in FORBIDDEN_ZERO_SHIM_EXACT or base in FORBIDDEN_ZERO_SHIM_EXACT
+
+
+def nm_defined_globals(path: Path) -> set[str]:
+    out = run_cmd(["nm", "-g", "--defined-only", str(path)]).stdout
+    return {
+        parts[2]
+        for line in out.splitlines()
+        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    }
+
+
+def nm_undefs(path: Path) -> set[str]:
+    out = run_cmd(["nm", "-u", str(path)]).stdout
+    return {
+        parts[1]
+        for line in out.splitlines()
+        if len(parts := line.split()) == 2 and parts[0] == "U"
+    }
+
+
+def walk_transitive_foreign_c_syms(repo_root: Path, entry_rel: str) -> set[str]:
+    comment_re = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+    import_re = re.compile(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)")
+    foreign_re = re.compile(r'@foreign\s*\(\s*"c"\s*,\s*"([^"]+)"\s*\)')
+    entry = (repo_root / entry_rel).resolve()
+    if not entry.is_file():
+        return set()
+    visited: set[Path] = set()
+    stack: list[Path] = [entry]
+    foreigns: set[str] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in visited or not cur.is_file():
+            continue
+        visited.add(cur)
+        txt = comment_re.sub("", cur.read_text(encoding="utf-8", errors="ignore"))
+        foreigns.update(foreign_re.findall(txt))
+        for mod in import_re.findall(txt):
+            parts = mod.rstrip(".").split(".")
+            if not parts:
+                continue
+            for base in (
+                repo_root / "zed/selfhost",
+                repo_root / "zed/prelude",
+                cur.parent,
+                repo_root / "zed/lib",
+            ):
+                cand = base.joinpath(*parts).with_suffix(".zed")
+                if cand.is_file():
+                    rc = cand.resolve()
+                    if rc not in visited:
+                        stack.append(rc)
+                    break
+    return foreigns
+
+
+def audit_zero_c_shim_precompile_closure(
+    repo_root: Path,
+    specs: tuple[dict[str, Any], ...],
+    src_key: str,
+    pure_rt_a: Path,
+    pure_start_o: Path,
+) -> None:
+    provided = nm_defined_globals(pure_rt_a) | nm_defined_globals(pure_start_o)
+    failures: list[tuple[str, str, list[str]]] = []
+    for spec in specs:
+        foreigns = walk_transitive_foreign_c_syms(repo_root, spec[src_key])
+        missing = sorted(foreigns - provided)
+        if missing:
+            failures.append((spec["name"], spec[src_key], missing))
+    if failures:
+        lines = [
+            "P80 pre-compile --zero-c-shim symbol audit FAILED before compilation:",
+            "  --zero-c-shim currently links pure-Zed/zero-libc programs only; the target binary source(s)",
+            f"  require @foreign('c') symbols missing from {pure_rt_a.name} + {pure_start_o.name}:",
+        ]
+        for bname, rel, miss in failures:
+            lines.append(f"  - {bname} ({rel}): {len(miss)} missing: {', '.join(miss)}")
+        raise RuntimeError("\n".join(lines))
+
+
+def audit_zero_c_shim_obj_closure(
+    user_objs: list[Path],
+    pure_rt_a: Path,
+    pure_start_o: Path,
+) -> None:
+    provided = nm_defined_globals(pure_rt_a) | nm_defined_globals(pure_start_o)
+    needed: set[str] = set()
+    for uo in user_objs:
+        provided |= nm_defined_globals(uo)
+        needed |= nm_undefs(uo)
+    missing = sorted(needed - provided)
+    if missing:
+        names = ", ".join(u.name for u in user_objs)
+        raise RuntimeError(
+            f"P80 pre-link --zero-c-shim symbol audit FAILED ({names}): "
+            f"{len(missing)} undefined symbol(s) missing from {pure_rt_a.name} + {pure_start_o.name}: "
+            f"{', '.join(missing)}"
+        )
 
 
 def resolve_zero_c_shim_linker(override: str | None) -> str:
@@ -1017,6 +1118,7 @@ def run_native_rtg_suite_zero_c_shim(
 
     env_strict = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
     run_cmd([str(stage2_latest), "emit-obj", rtg_rel, str(rtg_o)], cwd=repo_root, env=env_strict)
+    audit_zero_c_shim_obj_closure([rtg_o], pure_rt_a, pure_start_o)
     link_cmd = build_zero_c_shim_link_cmd(ld_bin, pure_start_o, [rtg_o], pure_rt_a, rtg_bin)
     run_cmd(link_cmd, cwd=repo_root)
     os.chmod(rtg_bin, 0o755)
@@ -1272,6 +1374,14 @@ def build_and_audit_4_bins(
     else:
         src_key = "smoke_zed"
 
+    if zero_c_shim:
+        if not ld_bin or pure_rt_a is None or pure_start_o is None:
+            raise RuntimeError("--zero-c-shim requires ld_bin, pure_rt_a, and pure_start_o")
+        # P80: Fail fast BEFORE the long compile step if any entrypoint requires unresolved @foreign("c") symbols.
+        audit_zero_c_shim_precompile_closure(
+            repo_root, STANDALONE_BIN_SPECS, src_key, pure_rt_a, pure_start_o
+        )
+
     def _emit_one(spec: dict[str, Any]) -> tuple[str, Path]:
         obj_p = work_dir / f"{spec['name']}.o"
         run_cmd(
@@ -1313,6 +1423,7 @@ def build_and_audit_4_bins(
                     env=env_strict,
                 )
                 user_objs.append(drv_o)
+            audit_zero_c_shim_obj_closure(user_objs, pure_rt_a, pure_start_o)
             link_cmd = build_zero_c_shim_link_cmd(ld_bin, pure_start_o, user_objs, pure_rt_a, exe_out)
             run_cmd(link_cmd, cwd=repo_root)
             os.chmod(exe_out, 0o755)
@@ -1574,6 +1685,13 @@ def audit_all_installer_channels(repo_root: Path) -> dict[str, Any]:
 
 
 def build_dry_run_plan(repo_root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    # P84(3): Validate that the requested compiler binary actually exists and is executable even in --dry-run.
+    if not args.stage2_latest.is_file() or not os.access(args.stage2_latest, os.X_OK):
+        raise RuntimeError(f"executable stage2 compiler not found: {args.stage2_latest}")
+    if args.stage2_v21 is not None and (
+        not args.stage2_v21.is_file() or not os.access(args.stage2_v21, os.X_OK)
+    ):
+        raise RuntimeError(f"executable stage2 v21 compiler not found: {args.stage2_v21}")
     out_prefix = (
         args.out_dir.resolve()
         if args.out_dir is not None
@@ -1638,15 +1756,28 @@ def build_dry_run_plan(repo_root: Path, args: argparse.Namespace) -> dict[str, A
                 }
             )
 
+        plugins_mode = "c_template_explicit" if args.allow_c_plugins else "omitted_zero_c_shim"
+        plugins_note = (
+            "12 ZABI v1 backend plugins explicitly enabled via --allow-c-plugins "
+            "(compiled from C template via scripts/build_backend_dynlibs.sh; requires a C compiler)"
+            if args.allow_c_plugins
+            else "12 ZABI v1 backend plugins omitted under --zero-c-shim "
+            "(0 C compiler invocations; pass --allow-c-plugins to opt in to C-template plugin compilation)"
+        )
         plan: dict[str, Any] = {
             "schema": "zedpl.build_all_4_standalone_bins.dry_run.v1",
             "dry_run": True,
             "mode": "build-bins" if args.build_bins else "verify-only",
             "bin_mode": args.bin_mode if args.build_bins else "smoke-verify",
             "zero_c_shim": True,
+            "zero_c_shim_scope": "pure-Zed/zero-libc programs only (pre-compile @foreign('c') + pre-link nm -u check enforced)",
             "c_shim_count": 0,
             "libc_flag_count": 0,
+            "c_compiler_invocations": 12 if args.allow_c_plugins else 0,
+            "plugins_mode": plugins_mode,
+            "plugins_note": plugins_note,
             "linker": ld_bin,
+            "compiler": str(args.stage2_latest),
             "stage_prefix": str(out_prefix),
             "bin_dir": str(bin_dir),
             "backends_dir": str(backends_dir),
@@ -1734,7 +1865,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument(
         "--zero-c-shim",
         action="store_true",
-        help="Link standalone binaries directly against pure-Zed libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib and stage lib/zed/rt/{libzed_rt_pure.a,zed_start.o}.",
+        help="Link pure-Zed/zero-libc standalone binaries directly against libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib and stage lib/zed/rt/{libzed_rt_pure.a,zed_start.o}. Omits the 12 C-template ZABI v1 plugins (0 C compiler invocations) unless --allow-c-plugins is explicitly passed.",
+    )
+    ap.add_argument(
+        "--skip-plugins",
+        action="store_true",
+        help="Omit building the 12 C-template ZABI v1 backend plugins (default when --zero-c-shim is set).",
+    )
+    ap.add_argument(
+        "--allow-c-plugins",
+        action="store_true",
+        help="With --zero-c-shim, explicitly allow compiling the 12 ZABI v1 backend plugins from C template via scripts/build_backend_dynlibs.sh (requires a C compiler).",
     )
     ap.add_argument(
         "--pure-rt-archive",
@@ -1760,7 +1901,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Validate configuration and print the JSON build/link/staging plan without executing commands.",
     )
     ap.add_argument("--stage2-latest", type=Path, default=Path("/tmp/stage2_latest"))
-    ap.add_argument("--stage2-v21", type=Path, default=Path("/tmp/stage2_v21_s0"))
+    ap.add_argument("--stage2-v21", type=Path, default=None)
     ap.add_argument(
         "--check-v21-full-mains",
         action="store_true",
@@ -1775,6 +1916,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if not args.verify_only and not args.build_bins:
         args.verify_only = True
+    if args.skip_plugins and args.allow_c_plugins:
+        ap.error("--skip-plugins and --allow-c-plugins cannot be combined")
     if args.build_bins and args.out_dir is None and not args.dry_run:
         ap.error("--build-bins requires --out-dir <prefix>")
     return args
@@ -1793,7 +1936,8 @@ def main(argv: list[str] | None = None) -> int:
         print(rendered)
         return 0
 
-    for comp in (args.stage2_latest, args.stage2_v21):
+    stage2_v21 = args.stage2_v21 if args.stage2_v21 is not None else Path("/tmp/stage2_v21_s0")
+    for comp in (args.stage2_latest, stage2_v21):
         if not comp.is_file() or not os.access(comp, os.X_OK):
             raise RuntimeError(f"executable stage2 compiler not found: {comp}")
     for tool in ("nm", "bash", "sh"):
@@ -1828,12 +1972,12 @@ def main(argv: list[str] | None = None) -> int:
             "repo_root": str(repo_root),
         }
         report["standalone_verify_style_and_check"] = check_style_and_dual_compilers(
-            repo_root, args.stage2_latest, args.stage2_v21
+            repo_root, args.stage2_latest, stage2_v21
         )
         report["entrypoints_and_12_plugins_check"] = check_4_entrypoints_and_12_plugins(
             repo_root,
             args.stage2_latest,
-            args.stage2_v21,
+            stage2_v21,
             check_v21_full_mains=args.check_v21_full_mains,
             strict_v21_full_mains=args.strict_v21_full_mains,
         )
@@ -1864,9 +2008,28 @@ def main(argv: list[str] | None = None) -> int:
                 repo_root, args.stage2_latest, cc_bin, rt_shim_o, work_dir
             )
         plugin_stage = out_prefix if out_prefix is not None else (work_dir / "plugins_prefix")
-        report["zabi_12_plugins_build_and_nm"] = build_and_audit_12_zabi_plugins(
-            repo_root, cc_bin, plugin_stage
-        )
+        if (args.zero_c_shim and not args.allow_c_plugins) or args.skip_plugins:
+            print(
+                "[4/6] Omitted 12 C-template ZABI v1 plugins under --zero-c-shim "
+                "(0 C compiler invocations; pass --allow-c-plugins to opt in)"
+            )
+            report["zabi_12_plugins_build_and_nm"] = {
+                "ok": True,
+                "skipped": True,
+                "reason": "zero_c_shim_no_c_compiler" if args.zero_c_shim else "skip_plugins_flag",
+                "c_compiler_invocations": 0,
+            }
+        else:
+            plugin_cc = cc_bin
+            if args.zero_c_shim and args.allow_c_plugins:
+                print(
+                    "==> NOTE (--zero-c-shim --allow-c-plugins): compiling 12 ZABI v1 plugins from "
+                    "C template via scripts/build_backend_dynlibs.sh (C compiler required for plugins)"
+                )
+                plugin_cc = resolve_cc()
+            report["zabi_12_plugins_build_and_nm"] = build_and_audit_12_zabi_plugins(
+                repo_root, plugin_cc, plugin_stage
+            )
         report["standalone_4_bins_and_nm"] = build_and_audit_4_bins(
             repo_root,
             args.stage2_latest,

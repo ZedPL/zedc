@@ -158,6 +158,84 @@ RTG_FAIL_ZED_SRC = """PortCaps = [];
 main() -> int = 7;
 """
 
+BYTES_LIVE_ZED_SRC = """PortCaps = [];
+
+@foreign("c", "s1_bytes_empty")
+local raw_bytes_empty: () -> int;
+
+@foreign("c", "s1_bytes_single")
+local raw_bytes_single: (b: int) -> int;
+
+@foreign("c", "s1_rc_drop")
+local raw_rc_drop: (p: int) -> int;
+
+@foreign("c", "__rt_load_u64")
+local raw_ld64: (addr: int) -> int;
+
+@foreign("c", "__rt_load_u8")
+local raw_ld8: (addr: int) -> int;
+
+local inspect_and_drop(p: int, want_byte: int, want_ascii: int) -> bool {
+    ok = p != 0
+        && raw_ld64(p) == 1
+        && raw_ld8(p + 8) == want_byte
+        && raw_ld8(p + 9) == 0
+        && bitAnd(raw_ld64(p - 8), 32768) == want_ascii;
+    _d = raw_rc_drop(p);
+    ok
+}
+
+main() -> int {
+    b0 = Bytes();
+    b_asc = Bytes(65);
+    b_hi = Bytes(255);
+    ok_hi = b0.len == 0 && b_asc.len == 1 && b_hi.len == 1;
+    em = raw_bytes_empty();
+    s_asc = raw_bytes_single(65);
+    s_hi = raw_bytes_single(-1);
+    ok = ok_hi
+        && em != 0
+        && raw_ld64(em) == 0
+        && inspect_and_drop(s_asc, 65, 32768)
+        && inspect_and_drop(s_hi, 255, 0);
+    _w = writeStdout("Z20E_BYTES_EMPTY_SINGLE_OK\\n");
+    if ok { 0 } else { 19 }
+}
+"""
+
+CROSS_SMOKE_DRV_ZED_SRC = """PortCaps = [];
+
+@foreign("c", "s1_argv_get")
+local raw_argv_get: () -> int;
+
+@foreign("c", "s1_stdout_write")
+local raw_stdout_write: (s: int) -> int;
+
+@foreign("c", "s1_stderr_write")
+local raw_stderr_write: (s: int) -> int;
+
+@foreign("c", "s1_rc_drop")
+local raw_rc_drop: (p: int) -> int;
+
+@foreign("c", "__rt_load_u64")
+local raw_load_u64: (addr: int) -> int;
+
+@foreign("c", "dispatch_zedc_cross_smoke")
+local raw_dispatch: (av: int) -> int;
+
+main() -> int {
+    av = raw_argv_get();
+    out = raw_dispatch(av);
+    rc = raw_load_u64(out);
+    so = raw_load_u64(out + 8);
+    se = raw_load_u64(out + 16);
+    _w1 = if so != 0 && raw_load_u64(so) > 0 { raw_stdout_write(so) } else { 0 };
+    _w2 = if se != 0 && raw_load_u64(se) > 0 { raw_stderr_write(se) } else { 0 };
+    _d1 = raw_rc_drop(out);
+    rc
+}
+"""
+
 
 def run_cmd(
     cmd: list[str],
@@ -220,17 +298,18 @@ def gate_1_syntax_checks(repo_root: Path, work_dir: Path) -> None:
             "-m",
             "py_compile",
             str(repo_root / "scripts/build_all_4_standalone_bins.py"),
+            str(repo_root / "scripts/stage_z20d_zero_c_shim_cutover_gate.py"),
             str(repo_root / "scripts/test_stage_z20e_release_zero_c_shim.py"),
         ],
         cwd=repo_root,
         env=pyc_env,
     )
-    print("[1/6] Syntax checks PASS (bash -n on release + test harness; py_compile on 4-bin + z20e test)")
+    print("[1/6] Syntax checks PASS (bash -n on release + test harness; py_compile on 4-bin + z20d + z20e)")
 
 
 def gate_2_stage_pure_rt(repo_root: Path, compiler: Path, stage_dir: Path) -> tuple[Path, Path]:
     release_sh = repo_root / "scripts/build_pure_zed_release.sh"
-    run_cmd(
+    stage_proc = run_cmd(
         [
             "bash",
             str(release_sh),
@@ -242,6 +321,10 @@ def gate_2_stage_pure_rt(repo_root: Path, compiler: Path, stage_dir: Path) -> tu
         ],
         cwd=repo_root,
     )
+    if "sha256=" not in stage_proc.stderr or str(compiler) not in stage_proc.stderr:
+        raise RuntimeError(
+            f"P81 regression: stage-pure-rt did not log chosen compiler + sha256 checksum:\n{stage_proc.stderr}"
+        )
 
     rt_dir = stage_dir / "lib/zed/rt"
     archive_a = rt_dir / "libzed_rt_pure.a"
@@ -317,6 +400,24 @@ def gate_2_stage_pure_rt(repo_root: Path, compiler: Path, stage_dir: Path) -> tu
         req_syms.extend(["s1_read_file", "s1_f64_sin", "mcp_tty_is_tty", "s1_str_split"])
     if (repo_root / "zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_abi.zed").is_file():
         req_syms.extend(["s1_arr_f32_new", "s1_arr_unboxed_new", "s1_ecs_gen_pool_new"])
+    if (repo_root / "zed/prelude/rt_exports_s1_tail/s1_tail_bytes_abi.zed").is_file():
+        req_syms.extend(
+            [
+                "s1_bytes_empty",
+                "s1_bytes_single",
+                "s1_dl_open",
+                "s1_dl_sym",
+                "s1_dl_close",
+                "s1_dl_last_error",
+                "s1_zabi_call_init",
+                "s1_zabi_call_backend_v1",
+                "s1_arr_all",
+                "s1_arr_any",
+                "s1_arr_find",
+                "s1_arr_map_rc",
+                "s1_int_in_ranges",
+            ]
+        )
     missing = [s for s in req_syms if s not in owners]
     if missing:
         raise RuntimeError(f"staged libzed_rt_pure.a missing required exports: {missing}")
@@ -440,14 +541,87 @@ def gate_3_live_link_and_exec(
     if plk.returncode != 86:
         raise RuntimeError(f"slab leak-trap negative control expected rc=86, got rc={plk.returncode}")
 
+    # Live s1_bytes_empty / s1_bytes_single static zero-C-shim proof under env -i (0 leaks)
+    by_zed = work_dir / "z20e_bytes_live.zed"
+    by_o = work_dir / "z20e_bytes_live.o"
+    by_exe = work_dir / "z20e_bytes_live"
+    by_zed.write_text(BYTES_LIVE_ZED_SRC, encoding="utf-8")
+    run_cmd([str(compiler), "emit-obj", str(by_zed), str(by_o)], cwd=repo_root)
+    run_cmd(
+        [
+            linkers[0],
+            "-static",
+            "-nostdlib",
+            "--build-id=none",
+            "-e",
+            "_start",
+            str(start_o),
+            str(by_o),
+            "--start-group",
+            str(archive_a),
+            "--end-group",
+            "-o",
+            str(by_exe),
+        ],
+        cwd=repo_root,
+    )
+    by_exe.chmod(0o755)
+    verify_static_elf_binary(by_exe)
+    pby = run_cmd([str(by_exe)], env={}, check=False)
+    if pby.returncode != 0 or pby.stdout != "Z20E_BYTES_EMPTY_SINGLE_OK\n" or pby.stderr != "":
+        raise RuntimeError(
+            f"live s1_bytes_empty/single execution failed: rc={pby.returncode} out={pby.stdout!r} err={pby.stderr!r}"
+        )
+
+    # P80: Real static zero-C-shim link & live env -i execution of zedc-cross smoke CLI
+    cross_o = work_dir / "z20e_cross_smoke.o"
+    cross_drv_zed = work_dir / "z20e_cross_drv.zed"
+    cross_drv_o = work_dir / "z20e_cross_drv.o"
+    cross_exe = work_dir / "zedc-cross"
+    cross_drv_zed.write_text(CROSS_SMOKE_DRV_ZED_SRC, encoding="utf-8")
+    run_cmd(
+        [str(compiler), "emit-obj", "zed/selfhost/bins/standalone_verify/smoke_cross_cli.zed", str(cross_o)],
+        cwd=repo_root,
+    )
+    run_cmd([str(compiler), "emit-obj", str(cross_drv_zed), str(cross_drv_o)], cwd=repo_root)
+    run_cmd(
+        [
+            linkers[0],
+            "-static",
+            "-nostdlib",
+            "--build-id=none",
+            "-e",
+            "_start",
+            str(start_o),
+            str(cross_o),
+            str(cross_drv_o),
+            "--start-group",
+            str(archive_a),
+            "--end-group",
+            "-o",
+            str(cross_exe),
+        ],
+        cwd=repo_root,
+    )
+    cross_exe.chmod(0o755)
+    verify_static_elf_binary(cross_exe)
+    pc_ver = run_cmd([str(cross_exe), "--version"], env={}, check=False)
+    pc_tgts = run_cmd([str(cross_exe), "targets", "--json"], env={}, check=False)
+    if pc_ver.returncode != 0 or "zedc-cross" not in pc_ver.stdout:
+        raise RuntimeError(f"live zero-C-shim zedc-cross --version failed: rc={pc_ver.returncode} out={pc_ver.stdout!r}")
+    tgts_obj = json.loads(pc_tgts.stdout)
+    if pc_tgts.returncode != 0 or tgts_obj.get("count", 0) < 17:
+        raise RuntimeError(f"live zero-C-shim zedc-cross targets --json failed: rc={pc_tgts.returncode} out={pc_tgts.stdout!r}")
+
     print(
         f"[3/6] Live zero-C-shim link & env -i execution PASS via {' + '.join(linkers)} "
-        "(rc=0, g_s1_live_objects == 0, exit-73 rc=73, leak-trap rc=86, 0 NEEDED/PT_INTERP/C-shim syms)"
+        "(rc=0, g_s1_live_objects == 0, s1_bytes_empty+single live PASS, zedc-cross live static link PASS, "
+        "exit-73 rc=73, leak-trap rc=86, 0 NEEDED/PT_INTERP/C-shim syms)"
     )
 
 
 def gate_4_release_script_controls(
-    repo_root: Path, archive_a: Path, start_o: Path, work_dir: Path
+    repo_root: Path, compiler: Path, archive_a: Path, start_o: Path, work_dir: Path
 ) -> None:
     release_sh = repo_root / "scripts/build_pure_zed_release.sh"
     neg_stage = work_dir / "neg_stage"
@@ -544,6 +718,166 @@ def gate_4_release_script_controls(
         ],
         cwd=repo_root,
         expect_substr="forbids",
+    )
+
+    # P81: Wrong --compiler path must fail closed naming the missing file (never fall back to /tmp/stage2_latest)
+    assert_fails_closed(
+        "P81 stage-pure-rt wrong --compiler fails closed",
+        [
+            "bash",
+            str(release_sh),
+            "stage-pure-rt",
+            "--stage-dir",
+            str(neg_stage),
+            "--compiler",
+            "/no/such/zedc_p81_missing",
+        ],
+        cwd=repo_root,
+        expect_substr="/no/such/zedc_p81_missing",
+    )
+    # P84(3): stage-pure-rt --dry-run must also reject nonexistent --compiler
+    assert_fails_closed(
+        "P84(3) stage-pure-rt --dry-run wrong --compiler fails closed",
+        [
+            "bash",
+            str(release_sh),
+            "stage-pure-rt",
+            "--dry-run",
+            "--stage-dir",
+            str(neg_stage),
+            "--compiler",
+            "/no/such/zedc_dry_missing",
+        ],
+        cwd=repo_root,
+        expect_substr="/no/such/zedc_dry_missing",
+    )
+    # P82: --zero-c-shim explicitly refuses silent C-template plugin compilation
+    assert_fails_closed(
+        "P82 stage-backends --zero-c-shim refuses C-template plugins",
+        [
+            "bash",
+            str(release_sh),
+            "stage-backends",
+            "--target",
+            "x86_64-linux",
+            "--stage-dir",
+            str(neg_stage),
+            "--zero-c-shim",
+        ],
+        cwd=repo_root,
+        expect_substr="refuses c-template backend plugin",
+    )
+    assert_fails_closed(
+        "P82 build-native --zero-c-shim refuses silent C-template plugins without --skip-plugins/--allow-c-plugins",
+        [
+            "bash",
+            str(release_sh),
+            "build-native",
+            "--target",
+            "x86_64-linux",
+            "--tag",
+            "v0.9.1",
+            "--zero-c-shim",
+            "--stage-dir",
+            str(neg_stage),
+        ],
+        cwd=repo_root,
+        expect_substr="refuses silent c-template",
+    )
+    # P80: build-native --zero-c-shim --skip-plugins stops BEFORE compilation with exact missing @foreign("c") list
+    assert_fails_closed(
+        "P80 build-native --zero-c-shim pre-compile undef check stops before compiling",
+        [
+            "bash",
+            str(release_sh),
+            "build-native",
+            "--target",
+            "x86_64-linux",
+            "--tag",
+            "v0.9.1",
+            "--zero-c-shim",
+            "--skip-plugins",
+            "--bootstrap-bin",
+            str(compiler),
+            "--pure-rt-archive",
+            str(archive_a),
+            "--pure-start-obj",
+            str(start_o),
+            "--stage-dir",
+            str(work_dir / "p80_precompile_stage"),
+            "--out-dir",
+            str(work_dir / "p80_precompile_out"),
+        ],
+        cwd=repo_root,
+        expect_substr="malloc",
+    )
+    # P84(1): Directory names containing `x-libc` or `rt_shim` must NOT reject valid pure archive/start basenames
+    tricky_dir = work_dir / "x-libc" / "rt_shim_build_dir"
+    tricky_dir.mkdir(parents=True, exist_ok=True)
+    tricky_ar = tricky_dir / "libzed_rt_pure.a"
+    tricky_st = tricky_dir / "zed_start.o"
+    shutil.copy2(archive_a, tricky_ar)
+    shutil.copy2(start_o, tricky_st)
+    tricky_stage = work_dir / "tricky_stage_ok"
+    run_cmd(
+        [
+            "bash",
+            str(release_sh),
+            "stage-pure-rt",
+            "--stage-dir",
+            str(tricky_stage),
+            "--pure-rt-archive",
+            str(tricky_ar),
+            "--pure-start-obj",
+            str(tricky_st),
+        ],
+        cwd=repo_root,
+    )
+    if not (tricky_stage / "lib/zed/rt/libzed_rt_pure.a").is_file():
+        raise RuntimeError("P84(1) regression: x-libc directory path failed stage-pure-rt")
+
+    # P84(2): Failing audit leaves ZERO orphaned zed_stage_pure_rt.* temp directories
+    bad_ar = work_dir / "corrupt_libzed_rt_pure.a"
+    bad_ar.write_bytes(b"NOT_AN_ARCHIVE")
+    audit_tmp = work_dir / "p84_audit_tmp"
+    audit_tmp.mkdir(parents=True, exist_ok=True)
+    assert_fails_closed(
+        "P84(2) stage-pure-rt corrupt archive fails closed with clean TMPDIR",
+        [
+            "bash",
+            str(release_sh),
+            "stage-pure-rt",
+            "--stage-dir",
+            str(neg_stage),
+            "--pure-rt-archive",
+            str(bad_ar),
+            "--pure-start-obj",
+            str(start_o),
+        ],
+        cwd=repo_root,
+        env=dict(os.environ, TMPDIR=str(audit_tmp)),
+        expect_substr="invalid archive magic",
+    )
+    leaked_tmps = list(audit_tmp.glob("zed_stage_pure_rt.*"))
+    if leaked_tmps:
+        raise RuntimeError(f"P84(2) regression: leaked temp dirs after audit failure: {leaked_tmps}")
+
+    # P84(4): stage-pure-rt refuses aarch64-linux and riscv64-linux targets
+    assert_fails_closed(
+        "P84(4) stage-pure-rt refuses aarch64-linux",
+        [
+            "bash",
+            str(release_sh),
+            "stage-pure-rt",
+            "--target",
+            "aarch64-linux",
+            "--stage-dir",
+            str(neg_stage),
+            "--compiler",
+            str(compiler),
+        ],
+        cwd=repo_root,
+        expect_substr="x86_64-linux only",
     )
 
     # package-archive --zero-c-shim positive & negative controls
@@ -648,24 +982,27 @@ def gate_4_release_script_controls(
         if "rt_shim" in line or "bin/lib" in line:
             raise RuntimeError(f"packaged zero-C-shim tarball contains forbidden entry: {line}")
 
-    print("[4/6] Release script negative + positive controls PASS (missing archive, C-shim rejection, bin/ rejection, package-archive --zero-c-shim)")
+    print("[4/6] Release script negative + positive controls PASS (P80 pre-compile audit, P81 compiler check, P82 plugin refusal, P84 basename/cleanup/target, package-archive --zero-c-shim)")
 
 
 def gate_5_four_bin_dry_run_and_controls(
-    repo_root: Path, archive_a: Path, start_o: Path, work_dir: Path
+    repo_root: Path, compiler: Path, archive_a: Path, start_o: Path, work_dir: Path
 ) -> None:
     bins_py = repo_root / "scripts/build_all_4_standalone_bins.py"
 
     help_out = run_cmd([sys.executable, str(bins_py), "--help"], cwd=repo_root).stdout
-    for flag in ("--zero-c-shim", "--pure-rt-archive", "--pure-start-obj", "--ld", "--dry-run"):
+    for flag in ("--zero-c-shim", "--pure-rt-archive", "--pure-start-obj", "--ld", "--dry-run", "--allow-c-plugins"):
         if flag not in help_out:
             raise RuntimeError(f"build_all_4_standalone_bins.py --help missing {flag}")
 
     stage_out = work_dir / "four_bin_stage"
+    tricky_dir = work_dir / "x-libc" / "rt_shim_build_dir"
+    tricky_ar = tricky_dir / "libzed_rt_pure.a"
+    tricky_st = tricky_dir / "zed_start.o"
     for label, extra in (
-        ("verify-only dry-run", ["--dry-run", "--zero-c-shim"]),
+        ("verify-only dry-run", ["--dry-run", "--zero-c-shim", "--stage2-latest", str(compiler)]),
         (
-            "build-bins full dry-run",
+            "build-bins full dry-run (with x-libc parent dir P84(1))",
             [
                 "--build-bins",
                 "--bin-mode",
@@ -674,22 +1011,22 @@ def gate_5_four_bin_dry_run_and_controls(
                 str(stage_out),
                 "--dry-run",
                 "--zero-c-shim",
+                "--stage2-latest",
+                str(compiler),
                 "--pure-rt-archive",
-                str(archive_a),
+                str(tricky_ar),
                 "--pure-start-obj",
-                str(start_o),
+                str(tricky_st),
             ],
         ),
     ):
         proc = run_cmd([sys.executable, str(bins_py), *extra], cwd=repo_root)
         raw_out = proc.stdout
-        low = raw_out.lower()
-        for bad in FORBIDDEN_PLAN_SUBSTRS:
-            if bad in low:
-                raise RuntimeError(f"[{label}] forbidden C-shim/libc token {bad!r} appeared in plan:\n{raw_out}")
         plan = json.loads(raw_out)
         if not plan.get("zero_c_shim") or plan.get("c_shim_count") != 0 or plan.get("libc_flag_count") != 0:
             raise RuntimeError(f"[{label}] unexpected zero_c_shim counters in plan: {plan}")
+        if plan.get("plugins_mode") != "omitted_zero_c_shim" or plan.get("c_compiler_invocations") != 0:
+            raise RuntimeError(f"[{label}] P82 regression: expected omitted_zero_c_shim plugins mode: {plan}")
         if "/bin/lib" in plan.get("pure_rt_dir", "").lower():
             raise RuntimeError(f"[{label}] forbidden bin/lib in pure_rt_dir: {plan['pure_rt_dir']}")
         if not plan.get("pure_rt_dir", "").endswith("/lib/zed/rt"):
@@ -704,8 +1041,12 @@ def gate_5_four_bin_dry_run_and_controls(
             for req_flag in ("-static", "-nostdlib", "-e", "_start"):
                 if req_flag not in lcmd:
                     raise RuntimeError(f"[{label}] binary {bp['binary']} link_cmd missing {req_flag}: {lcmd}")
+            for tok in lcmd:
+                tbase = Path(tok).name.lower()
+                if any(bad in tbase for bad in FORBIDDEN_PLAN_SUBSTRS) or tok.startswith("-l"):
+                    raise RuntimeError(f"[{label}] forbidden C-shim/libc token {tok!r} in link_cmd: {lcmd}")
 
-    # Negative controls on build_all_4_standalone_bins.py
+    # Negative controls on build_all_4_standalone_bins.py (P84(5): exact expected error messages!)
     assert_fails_closed(
         "4-bin --dry-run --zero-c-shim missing archive",
         [
@@ -713,10 +1054,26 @@ def gate_5_four_bin_dry_run_and_controls(
             str(bins_py),
             "--dry-run",
             "--zero-c-shim",
+            "--stage2-latest",
+            str(compiler),
             "--pure-rt-archive",
             str(work_dir / "missing_libzed_rt_pure.a"),
         ],
         cwd=repo_root,
+        expect_substr="missing --pure-rt-archive",
+    )
+    assert_fails_closed(
+        "P84(3) 4-bin --dry-run --zero-c-shim nonexistent compiler",
+        [
+            sys.executable,
+            str(bins_py),
+            "--dry-run",
+            "--zero-c-shim",
+            "--stage2-latest",
+            "/no/such/zedc_4bin_missing",
+        ],
+        cwd=repo_root,
+        expect_substr="executable stage2 compiler not found",
     )
     assert_fails_closed(
         "4-bin --dry-run --zero-c-shim forbidden rt_shim.o",
@@ -725,6 +1082,8 @@ def gate_5_four_bin_dry_run_and_controls(
             str(bins_py),
             "--dry-run",
             "--zero-c-shim",
+            "--stage2-latest",
+            str(compiler),
             "--pure-rt-archive",
             str(work_dir / "rt_shim.o"),
         ],
@@ -733,7 +1092,16 @@ def gate_5_four_bin_dry_run_and_controls(
     )
     assert_fails_closed(
         "4-bin --dry-run --zero-c-shim forbidden --ld cc",
-        [sys.executable, str(bins_py), "--dry-run", "--zero-c-shim", "--ld", "cc"],
+        [
+            sys.executable,
+            str(bins_py),
+            "--dry-run",
+            "--zero-c-shim",
+            "--stage2-latest",
+            str(compiler),
+            "--ld",
+            "cc",
+        ],
         cwd=repo_root,
         expect_substr="forbids",
     )
@@ -747,12 +1115,14 @@ def gate_5_four_bin_dry_run_and_controls(
             str(work_dir / "prefix/bin"),
             "--dry-run",
             "--zero-c-shim",
+            "--stage2-latest",
+            str(compiler),
         ],
         cwd=repo_root,
         expect_substr="bin/lib",
     )
 
-    print("[5/6] build_all_4_standalone_bins.py --help + --dry-run --zero-c-shim + negative controls PASS (0 C-shim cmds)")
+    print("[5/6] build_all_4_standalone_bins.py --help + --dry-run --zero-c-shim + P82/P84 negative controls PASS (0 C-shim cmds)")
 
 
 def gate_6_check_all_test_suites_zero_c_shim(
@@ -899,21 +1269,80 @@ def gate_6_check_all_test_suites_zero_c_shim(
         cwd=repo_root,
         expect_substr="forbids",
     )
+    # P84(4): Refuse --zero-c-shim with --check-only or non-x86_64 targets
+    assert_fails_closed(
+        "P84(4) check_all_test_suites --zero-c-shim refuses --check-only",
+        [
+            "bash",
+            str(harness),
+            "--check-only",
+            "--zero-c-shim",
+            "--compiler",
+            str(compiler),
+            "--file",
+            str(rtg_pass),
+        ],
+        cwd=repo_root,
+        expect_substr="cannot be combined with --check-only",
+    )
+    for bad_tgt in ("aarch64-linux", "riscv64-linux"):
+        assert_fails_closed(
+            f"P84(4) check_all_test_suites --zero-c-shim refuses {bad_tgt}",
+            [
+                "bash",
+                str(harness),
+                "--run-rtg",
+                "--zero-c-shim",
+                "--target",
+                bad_tgt,
+                "--compiler",
+                str(compiler),
+                "--file",
+                str(rtg_pass),
+            ],
+            cwd=repo_root,
+            expect_substr="x86_64-linux only",
+        )
+    # P84(1): Pure archive inside x-libc/rt_shim_build_dir works in check_all_test_suites.sh
+    tricky_ar = work_dir / "x-libc" / "rt_shim_build_dir" / "libzed_rt_pure.a"
+    tricky_st = work_dir / "x-libc" / "rt_shim_build_dir" / "zed_start.o"
+    ok_tricky = run_cmd(
+        [
+            "bash",
+            str(harness),
+            "--run-rtg",
+            "--zero-c-shim",
+            "--compiler",
+            str(compiler),
+            "--pure-rt-archive",
+            str(tricky_ar),
+            "--pure-start-obj",
+            str(tricky_st),
+            "--file",
+            str(rtg_pass),
+        ],
+        cwd=repo_root,
+    )
+    if "executed=1 passed=1" not in ok_tricky.stdout:
+        raise RuntimeError(f"P84(1) regression in check_all_test_suites.sh:\n{ok_tricky.stdout}")
 
-    print("[6/6] check_all_test_suites.sh --run-rtg --zero-c-shim live exec + negative controls PASS")
+    print("[6/6] check_all_test_suites.sh --run-rtg --zero-c-shim live exec + P84 negative controls PASS")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Stage Z20e live verification for zero-C-shim release, 4-bin, and test harness scripts."
     )
+    env_comp = os.environ.get("ZED_STAGE2_COMPILER", "").strip()
     ap.add_argument(
         "--compiler",
         type=Path,
-        default=Path(os.environ.get("ZED_STAGE2_COMPILER", "/tmp/stage2_latest")),
-        help="Path to executable stage2 Zed compiler (default: /tmp/stage2_latest).",
+        default=Path(env_comp) if env_comp else None,
+        help="Path to executable stage2 Zed compiler (required unless ZED_STAGE2_COMPILER is set; no fixed /tmp default).",
     )
     args = ap.parse_args(argv)
+    if args.compiler is None:
+        ap.error("--compiler <path> is required (or set ZED_STAGE2_COMPILER; refusing fixed /tmp/stage2_latest default)")
     repo_root = Path(__file__).resolve().parent.parent
 
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -927,8 +1356,8 @@ def main(argv: list[str] | None = None) -> int:
         stage_dir = work_dir / "pure_rt_stage"
         archive_a, start_o = gate_2_stage_pure_rt(repo_root, args.compiler, stage_dir)
         gate_3_live_link_and_exec(repo_root, args.compiler, archive_a, start_o, work_dir)
-        gate_4_release_script_controls(repo_root, archive_a, start_o, work_dir)
-        gate_5_four_bin_dry_run_and_controls(repo_root, archive_a, start_o, work_dir)
+        gate_4_release_script_controls(repo_root, args.compiler, archive_a, start_o, work_dir)
+        gate_5_four_bin_dry_run_and_controls(repo_root, args.compiler, archive_a, start_o, work_dir)
         gate_6_check_all_test_suites_zero_c_shim(repo_root, args.compiler, archive_a, start_o, work_dir)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

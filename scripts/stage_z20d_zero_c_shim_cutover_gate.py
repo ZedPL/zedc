@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import platform
@@ -54,6 +55,9 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+DEFAULT_CMD_TIMEOUT_SECS = 120
+_CMD_TIMEOUT_SECS = DEFAULT_CMD_TIMEOUT_SECS
 
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(65536)
@@ -164,7 +168,10 @@ Z20A_ARCHIVE_ZED_UNITS: tuple[
         "z20a_math_str_abi.o",
         "zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed",
         False,
-        (),
+        (
+            ("s1_rc_dup_taglist", "s1_z20a_rc_dup_taglist"),
+            ("s1_rc_drop_taglist", "s1_z20a_rc_drop_taglist"),
+        ),
         (),
     ),
 )
@@ -240,6 +247,21 @@ SHOWCASE_RTK_ECS_REDEFS: tuple[str, ...] = (
 AUTO_DISCOVER_DIRS: tuple[tuple[str, str], ...] = (
     ("gap", "zed/prelude/rt_exports_s1_gap"),
     ("tail", "zed/prelude/rt_exports_s1_tail"),
+)
+
+Z14_GAP_REDEFS: tuple[tuple[str, str], ...] = (
+    ("s1_argc", "s1_rtk_argc"),
+    ("s1_flush_stdout", "s1_rtk_flush_stdout"),
+    ("s1_clock_now", "s1_rtk_clock_now"),
+    ("s1_io_read_file", "s1_rtk_io_read_file"),
+    ("s1_io_write_file", "s1_rtk_io_write_file"),
+    ("s1_fs_file_exists", "s1_rtk_fs_file_exists"),
+    ("s1_fs_read_file", "s1_rtk_fs_read_file"),
+)
+
+Z15_BYTES_REDEFS: tuple[tuple[str, str], ...] = (
+    ("s1_bytes_empty", "s1_rtk_bytes_empty"),
+    ("s1_bytes_single", "s1_rtk_bytes_single"),
 )
 
 AUTO_DISCOVER_SKIP_SUFFIXES: tuple[str, ...] = (
@@ -529,15 +551,23 @@ def run_cmd(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     check: bool = True,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    eff_timeout = _CMD_TIMEOUT_SECS if timeout is None else timeout
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=eff_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"command timed out after {eff_timeout}s: {' '.join(cmd)}"
+        ) from exc
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
@@ -546,16 +576,29 @@ def run_cmd(
     return proc
 
 
-def check_prerequisites(compiler: Path) -> None:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_prerequisites(compiler: Path, v21_compiler: Path | None = None) -> str:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
+    if v21_compiler is not None and (
+        not v21_compiler.is_file() or not os.access(v21_compiler, os.X_OK)
+    ):
+        raise RuntimeError(f"explicit --v21-compiler not found or not executable: {v21_compiler}")
     for tool in ("ar", "ld", "ld.lld", "objcopy", "readelf", "nm", "ldd", "objdump"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
+    return sha256_file(compiler)
 
 
 def strip_zed_comments(src: str, *, strip_strings: bool) -> str:
@@ -719,7 +762,12 @@ def discover_optional_runtime_units(
                 continue
             rel = path.relative_to(repo_root).as_posix()
             oname = f"z20d_{tag}_{stem}.o"
-            discovered.append((oname, rel, True, (), ()))
+            redefs: tuple[tuple[str, str], ...] = (
+                (("s1_box_pair_taglist", "s1_z20b_box_pair_taglist"),)
+                if tag == "gap" and stem == "s1_gap_misc"
+                else ()
+            )
+            discovered.append((oname, rel, True, redefs, ()))
             chosen.append(rel)
         meta[rel_dir] = {"present": True, "units": chosen}
     return discovered, meta
@@ -798,7 +846,21 @@ def build_full_unified_archive(
     obj_dir.mkdir(parents=True, exist_ok=True)
 
     opt_units, opt_meta = discover_optional_runtime_units(repo_root)
-    all_zed_units = [*Z20A_ARCHIVE_ZED_UNITS, *Z17_ECS_ARCHIVE_UNITS, *opt_units]
+    has_gap = bool(opt_meta.get("zed/prelude/rt_exports_s1_gap", {}).get("units"))
+    tail_units_list = opt_meta.get("zed/prelude/rt_exports_s1_tail", {}).get("units", [])
+    has_tail_bytes = any(u.endswith("/s1_tail_bytes_abi.zed") for u in tail_units_list)
+
+    z20a_adjusted: list[
+        tuple[str, str, bool, tuple[tuple[str, str], ...], tuple[str, ...]]
+    ] = []
+    for oname, zrel, loc_m, redefs, loc_ex in Z20A_ARCHIVE_ZED_UNITS:
+        if oname == "z14_coll_clo_io.o" and has_gap:
+            redefs = (*redefs, *Z14_GAP_REDEFS)
+        elif oname == "z15_num_bytes_any.o" and has_tail_bytes:
+            redefs = (*redefs, *Z15_BYTES_REDEFS)
+        z20a_adjusted.append((oname, zrel, loc_m, redefs, loc_ex))
+
+    all_zed_units = [*z20a_adjusted, *Z17_ECS_ARCHIVE_UNITS, *opt_units]
 
     all_undefs: set[str] = set()
     member_names: list[str] = []
@@ -840,6 +902,14 @@ def build_full_unified_archive(
         prims_o = obj_dir / "z20a_prims.o"
         tramp_o = obj_dir / "z20a_bi_trampolines.o"
         start_o = work_dir / "z20a_start.o"
+        z13_stubs_rel = "zed/prelude/rt_exports_s1_abi/s1_abi_elf_stubs.zed"
+        m_z13 = re.search(
+            r"Z13_PRIMS_OBJ_BYTES\s*=\s*(\d+)\s*;",
+            (repo_root / z13_stubs_rel).read_text(encoding="utf-8"),
+        )
+        if not m_z13:
+            raise RuntimeError(f"missing Z13_PRIMS_OBJ_BYTES in {z13_stubs_rel}")
+        bi_prims_o = obj_dir / "z13_bi_prims.o"
         fut_prims = ex.submit(
             emit_packed_elf64_from_zed,
             repo_root,
@@ -870,6 +940,16 @@ def build_full_unified_archive(
             work_dir / "run_start.zed",
             start_o,
         )
+        fut_bip = ex.submit(
+            emit_packed_elf64_from_zed,
+            repo_root,
+            compiler,
+            z13_stubs_rel,
+            "emit_z13_prims_obj_packed",
+            int(m_z13.group(1)),
+            work_dir / "run_bi_prims.zed",
+            bi_prims_o,
+        )
 
         for fut in futs:
             oname, undefs = fut.result()
@@ -886,8 +966,18 @@ def build_full_unified_archive(
         fut_prims.result()
         fut_tramp.result()
         fut_start.result()
-        all_undefs |= nm_undefs(prims_o) | nm_undefs(tramp_o)
-        member_names.extend([prims_o.name, tramp_o.name])
+        fut_bip.result()
+        run_cmd(
+            [
+                "objcopy",
+                "--keep-global-symbol=__rt_bi_slot",
+                "--keep-global-symbol=__rt_bi_pack",
+                str(bi_prims_o),
+            ],
+            cwd=repo_root,
+        )
+        all_undefs |= nm_undefs(prims_o) | nm_undefs(bi_prims_o) | nm_undefs(tramp_o)
+        member_names.extend([prims_o.name, bi_prims_o.name, tramp_o.name])
 
     archive_a = work_dir / "libzed_rt_pure_full.a"
     run_cmd(["ar", "rcs", str(archive_a), *member_names], cwd=obj_dir)
@@ -1073,45 +1163,69 @@ def audit_c_shim_coverage(
     rt_only_pct = (100.0 * len(rt_only_cov) / len(rt_only_syms)) if rt_only_syms else 0.0
     rt_comb_pct = (100.0 * len(rt_comb_cov) / len(rt_combined_syms)) if rt_combined_syms else 0.0
 
+    ecs_api_cov = len(ecs_api_syms) - len(ecs_miss_api)
+    ecs_static_cov = len(ecs_static_syms) - len(ecs_miss_static)
+    ecs_all_cov = len(ecs_all_hdr) - len(set(ecs_miss_api) | set(ecs_miss_static))
+    ecs_aba_cov = len(REQUIRED_ECS_GEN_DENSE_SYMS) - len(ecs_miss_extra)
+    mcp_cov = len(mcp_syms) - len(mcp_gaps)
+    main_cov = 1 if main_shim_ok else 0
+
+    step3_complete = (
+        len(rt_comb_gaps) == 0
+        and len(rt_only_gaps) == 0
+        and not ecs_miss_api
+        and not ecs_miss_static
+        and not ecs_miss_extra
+        and not mcp_gaps
+        and main_shim_ok
+    )
+    step3_status = "PASS" if step3_complete else "INCOMPLETE"
+    gap_tail = (
+        ", ".join(f"{k}={v}" for k, v in gap_cats.most_common(12))
+        if gap_cats
+        else "none (0 missing)"
+    )
+
     log_msg(
-        f"[3/7] C-shim symbol coverage audit PASS:\n"
-        f"      - rt_shim_ecs_v091.h : {len(ecs_all_hdr)}/{len(ecs_all_hdr)} (100.0%) covered "
-        f"[{len(ecs_api_syms)}/28 API + {len(ecs_static_syms)}/10 static inline] "
-        f"+ {len(REQUIRED_ECS_GEN_DENSE_SYMS)}/{len(REQUIRED_ECS_GEN_DENSE_SYMS)} ABA/@dense symbols\n"
-        f"      - mcp_tty_bridge.c   : {len(mcp_syms)}/{len(mcp_syms)} (100.0%) covered "
+        f"[3/7] C-shim symbol coverage audit {step3_status}:\n"
+        f"      - rt_shim_ecs_v091.h : {ecs_all_cov}/{len(ecs_all_hdr)} "
+        f"({100.0 * ecs_all_cov / len(ecs_all_hdr):.1f}%) covered "
+        f"[{ecs_api_cov}/{len(ecs_api_syms)} API + {ecs_static_cov}/{len(ecs_static_syms)} static inline] "
+        f"+ {ecs_aba_cov}/{len(REQUIRED_ECS_GEN_DENSE_SYMS)} ABA/@dense symbols\n"
+        f"      - mcp_tty_bridge.c   : {mcp_cov}/{len(mcp_syms)} "
+        f"({100.0 * mcp_cov / len(mcp_syms):.1f}%) covered "
         f"(+ {len(zed_tty_aliases)} zed_tty_* aliases)\n"
-        f"      - main_shim.c        : 1/1 (100.0%) replaced by CRT-free pure-Zed _start\n"
+        f"      - main_shim.c        : {main_cov}/1 ({100.0 * main_cov:.1f}%) replaced by CRT-free pure-Zed _start\n"
         f"      - rt_shim.c (+ecs)   : {len(rt_comb_cov)}/{len(rt_combined_syms)} ({rt_comb_pct:.1f}%) "
         f"[rt_shim.c standalone: {len(rt_only_cov)}/{len(rt_only_syms)} ({rt_only_pct:.1f}%)]\n"
-        f"      - Remaining rt_shim.c gap ({len(rt_comb_gaps)}) by prefix: "
-        + ", ".join(f"{k}={v}" for k, v in gap_cats.most_common(12)),
+        f"      - Remaining rt_shim.c gap ({len(rt_comb_gaps)}) by prefix: {gap_tail}",
         json_mode=json_mode,
     )
 
     return {
         "rt_shim_ecs_v091_h": {
-            "api_covered": len(ecs_api_syms),
+            "api_covered": ecs_api_cov,
             "api_total": len(ecs_api_syms),
-            "static_inline_covered": len(ecs_static_syms),
+            "static_inline_covered": ecs_static_cov,
             "static_inline_total": len(ecs_static_syms),
-            "total_covered": len(ecs_all_hdr),
+            "total_covered": ecs_all_cov,
             "total": len(ecs_all_hdr),
-            "aba_dense_covered": len(REQUIRED_ECS_GEN_DENSE_SYMS),
+            "aba_dense_covered": ecs_aba_cov,
             "aba_dense_total": len(REQUIRED_ECS_GEN_DENSE_SYMS),
-            "pct": 100.0,
-            "missing": [],
+            "pct": round(100.0 * ecs_all_cov / len(ecs_all_hdr), 2) if ecs_all_hdr else 0.0,
+            "missing": sorted(set(ecs_miss_api) | set(ecs_miss_static) | set(ecs_miss_extra)),
         },
         "mcp_tty_bridge_c": {
-            "covered": len(mcp_syms),
+            "covered": mcp_cov,
             "total": len(mcp_syms),
             "zed_tty_aliases": len(zed_tty_aliases),
-            "pct": 100.0,
-            "missing": [],
+            "pct": round(100.0 * mcp_cov / len(mcp_syms), 2) if mcp_syms else 0.0,
+            "missing": mcp_gaps,
         },
         "main_shim_c": {
-            "covered": 1,
+            "covered": main_cov,
             "total": 1,
-            "pct": 100.0,
+            "pct": 100.0 if main_shim_ok else 0.0,
             "replaced_by": "_start -> s1_init_argv -> zed_main -> s1_int_return_main -> s1_verify_live_zero -> SYS_exit_group",
         },
         "rt_shim_c_standalone": {
@@ -1192,18 +1306,12 @@ def walk_transitive_foreign_c_syms(repo_root: Path, entry_rel: str) -> tuple[int
 
 def scan_compiled_stage2_s1_refs(compiler: Path) -> set[str]:
     """Extracts every `s1_*`/`g_s1_*` symbol referenced by compiled Zed functions in `compiler`."""
-    proc = subprocess.Popen(
-        ["objdump", "-d", str(compiler)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    proc = run_cmd(["objdump", "-d", str(compiler)])
     fn_re = re.compile(r"^[0-9a-f]+ <([^>]+)>:$")
     ref_re = re.compile(r"<((?:s1_|g_s1_)[A-Za-z0-9_]+)(?:\+0x[0-9a-f]+)?>")
     in_zed = False
     refs: set[str] = set()
-    assert proc.stdout is not None
-    for line in proc.stdout:
+    for line in proc.stdout.splitlines():
         m = fn_re.match(line)
         if m:
             name = m.group(1)
@@ -1218,9 +1326,6 @@ def scan_compiled_stage2_s1_refs(compiler: Path) -> set[str]:
         if in_zed:
             for sym in ref_re.findall(line):
                 refs.add(sym)
-    proc.wait()
-    if proc.returncode != 0:
-        raise RuntimeError(f"objdump -d {compiler} failed with rc={proc.returncode}")
     return refs
 
 
@@ -1340,8 +1445,11 @@ def audit_selfhost_compiler_link_gaps(
             f"[{', '.join(missing_libc)}]"
         )
 
+    step4_missing_total = sum(r["missing_total"] for r in results.values())
+    step4_status = "PASS" if step4_missing_total == 0 else "INCOMPLETE"
     log_msg(
-        "[4/7] Selfhost compiler nm -u link-gap audit PASS:\n" + "\n".join(lines_out),
+        f"[4/7] Selfhost compiler nm -u link-gap audit {step4_status} "
+        f"(missing_total={step4_missing_total}):\n" + "\n".join(lines_out),
         json_mode=json_mode,
     )
     return results
@@ -1679,13 +1787,19 @@ def main() -> int:
     )
     parser.add_argument(
         "--compiler",
-        default=os.environ.get("ZED_STAGE2_COMPILER", "/tmp/stage2_latest"),
-        help="Path to stage2 Zed compiler binary (default: /tmp/stage2_latest)",
+        required=True,
+        help="Path to stage2 Zed compiler binary (required; refusing fixed /tmp/stage2_latest default)",
     )
     parser.add_argument(
         "--v21-compiler",
-        default=os.environ.get("ZED_STAGE2_V21_COMPILER", "/tmp/stage2_v21_s0"),
-        help="Optional stage2_v21_s0 compiler path for dual check (default: /tmp/stage2_v21_s0)",
+        default=None,
+        help="Optional stage2_v21_s0 compiler path for dual check (omitted by default; no fixed /tmp default)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_CMD_TIMEOUT_SECS,
+        help=f"Per-command subprocess timeout in seconds (default: {DEFAULT_CMD_TIMEOUT_SECS})",
     )
     parser.add_argument(
         "--jobs",
@@ -1731,9 +1845,19 @@ def main() -> int:
     parser.add_argument(
         "--fail-if-not-ready",
         action="store_true",
-        help="With --check-ready-for-deletion, exit 2 if ready_for_deletion is false",
+        help="With --check-ready-for-deletion, exit 2 (instead of default exit 1) if ready_for_deletion is false",
+    )
+    parser.add_argument(
+        "--allow-not-ready",
+        action="store_true",
+        help="Exit 0 even when deletion readiness or symbol closure is incomplete (default exits 1 when not ready)",
     )
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
+
+    global _CMD_TIMEOUT_SECS
+    _CMD_TIMEOUT_SECS = args.timeout
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
@@ -1742,7 +1866,11 @@ def main() -> int:
     zedc_host_obj = Path(args.zedc_host_obj) if args.zedc_host_obj else None
     json_mode = bool(args.check_ready_for_deletion)
 
-    check_prerequisites(compiler)
+    compiler_sha256 = check_prerequisites(compiler, v21_compiler)
+    log_msg(
+        f"[0/7] Using explicit compiler: {compiler} (sha256={compiler_sha256}, timeout={args.timeout}s)",
+        json_mode=json_mode,
+    )
 
     work_dir = Path(tempfile.mkdtemp(prefix="z20d_cutover_gate_"))
     try:
@@ -1756,16 +1884,7 @@ def main() -> int:
         start_defs = nm_defined_globals(start_o)
         defined_all = arch_defs | start_defs
 
-        if args.out_archive:
-            out_ar = Path(args.out_archive)
-            out_ar.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(archive_a, out_ar)
-        if args.out_start:
-            out_st = Path(args.out_start)
-            out_st.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(start_o, out_st)
-
-        # 3. Verify 100% coverage of rt_shim_ecs_v091.h, mcp_tty_bridge.c, main_shim.c + live rt_shim.c stats
+        # 3. Verify coverage of rt_shim_ecs_v091.h, mcp_tty_bridge.c, main_shim.c + live rt_shim.c stats
         coverage = audit_c_shim_coverage(repo_root, arch_defs, start_defs, json_mode=json_mode)
 
         # 4. Exact nm -u link gap for zed/selfhost/stage1_driver/main.zed & zed/selfhost/bins/zedc_host/main.zed
@@ -1951,6 +2070,16 @@ def main() -> int:
             json_mode=json_mode,
         )
 
+        # Q452(d): Write output archive/start files ONLY AFTER all verification steps 3..7 succeed.
+        if args.out_archive:
+            out_ar = Path(args.out_archive)
+            out_ar.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(archive_a, out_ar)
+        if args.out_start:
+            out_st = Path(args.out_start)
+            out_st.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(start_o, out_st)
+
         if args.check_ready_for_deletion:
             repo_audit = audit_repo_c_shim_references(repo_root)
             report = build_deletion_readiness_report(
@@ -1961,22 +2090,45 @@ def main() -> int:
                 hw_proof,
                 compact_entries=args.compact_entries,
             )
+            report["compiler"] = {"path": str(compiler), "sha256": compiler_sha256}
             print(json.dumps(report, indent=2))
-            if args.fail_if_not_ready and not report["ready_for_deletion"]:
-                return 2
+            if not report["ready_for_deletion"]:
+                if args.allow_not_ready:
+                    return 0
+                return 2 if args.fail_if_not_ready else 1
             return 0
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
+    ecs_c = coverage["rt_shim_ecs_v091_h"]
+    mcp_c = coverage["mcp_tty_bridge_c"]
+    main_c = coverage["main_shim_c"]
+    rt_c = coverage["rt_shim_c_plus_ecs"]
+    sh_missing_rt = sum(g["missing_rt_s1_count"] for g in selfhost_gaps.values())
+    sh_missing_libc = sum(g["missing_c_ffi_libc_count"] for g in selfhost_gaps.values())
+    all_complete = (
+        rt_c["missing_count"] == 0
+        and sh_missing_rt == 0
+        and sh_missing_libc == 0
+        and ecs_c["pct"] == 100.0
+        and mcp_c["pct"] == 100.0
+        and main_c["pct"] == 100.0
+    )
+    gate_verdict = "ALL 7 GATES PASS" if all_complete else "INCOMPLETE"
     print(
-        f"STAGE_Z20D_ZERO_C_SHIM_CUTOVER_GATE: ALL 7 GATES PASS "
+        f"STAGE_Z20D_ZERO_C_SHIM_CUTOVER_GATE: {gate_verdict} "
         f"({arch_info['member_count']}-member libzed_rt_pure_full.a, "
         f"{arch_info['unique_global_count']} unique globals, 0 duplicates, NO -z muldefs, "
-        f"100% rt_shim_ecs_v091.h [38/38+33/33], 100% mcp_tty_bridge.c [10/10], "
-        f"100% main_shim.c [1/1], rt_shim.c(+ecs)={coverage['rt_shim_c_plus_ecs']['covered']}/"
-        f"{coverage['rt_shim_c_plus_ecs']['total']} ({coverage['rt_shim_c_plus_ecs']['pct']}%), "
+        f"rt_shim_ecs_v091.h [{ecs_c['total_covered']}/{ecs_c['total']}+"
+        f"{ecs_c['aba_dense_covered']}/{ecs_c['aba_dense_total']}], "
+        f"mcp_tty_bridge.c [{mcp_c['covered']}/{mcp_c['total']}], "
+        f"main_shim.c [{main_c['covered']}/{main_c['total']}], "
+        f"rt_shim.c(+ecs)={rt_c['covered']}/{rt_c['total']} ({rt_c['pct']}%, missing={rt_c['missing_count']}), "
+        f"selfhost_missing_rt_s1={sh_missing_rt}, selfhost_missing_foreign_c={sh_missing_libc}, "
         f"ld + ld.lld -static -nostdlib --whole-archive, env -i rc=0, g_s1_live_objects == 0, temp cleaned)"
     )
+    if not all_complete and not args.allow_not_ready:
+        return 1
     return 0
 
 
