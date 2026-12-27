@@ -11,6 +11,13 @@
 #ifndef S1_RT_SHIM_ECS_V091_H
 #define S1_RT_SHIM_ECS_V091_H
 
+/* Linkage qualifier for exported ECS runtime entrypoints:
+ * - Default (`static inline`) when included standalone as a header-only utility.
+ * - Defined empty by `rt_shim.c` so `rt_shim.o` directly exports all public symbols. */
+#ifndef S1_ECS_V091_API
+#define S1_ECS_V091_API static inline
+#endif
+
 /* Compile-time ABI & layout invariants (zero ABI breakage). */
 typedef char s1_ecs_v091_arr_size_check[(sizeof(S1Arr) == 24u) ? 1 : -1];
 typedef char s1_ecs_v091_hdr_size_check[(sizeof(S1RcHdr) == 16u) ? 1 : -1];
@@ -81,7 +88,7 @@ static inline S1Arr *s1_arr_f32_alloc_hdr(int64_t len, int64_t cap, float *fdata
 }
 
 /* Allocate an empty packed `[f32]` array with capacity for `cap` floats (`4 * cap` bytes). */
-static inline int64_t s1_arr_f32_new(int64_t cap) {
+S1_ECS_V091_API int64_t s1_arr_f32_new(int64_t cap) {
     if (cap < 0) cap = 0;
     float *fdata = s1_f32_raw_alloc(cap);
     S1Arr *a = s1_arr_f32_alloc_hdr(0, cap, fdata);
@@ -89,7 +96,7 @@ static inline int64_t s1_arr_f32_new(int64_t cap) {
 }
 
 /* Convert `n` IEEE-754 `f64` bit words into a tightly packed `[f32]` array (`4 * n` bytes). */
-static inline int64_t s1_arr_f32_from_f64_words(const int64_t *ws, int64_t n) {
+S1_ECS_V091_API int64_t s1_arr_f32_from_f64_words(const int64_t *ws, int64_t n) {
     if (n <= 0) return s1_arr_f32_new(0);
     float *fdata = s1_f32_raw_alloc(n);
     for (int64_t i = 0; i < n; ++i) {
@@ -100,10 +107,13 @@ static inline int64_t s1_arr_f32_from_f64_words(const int64_t *ws, int64_t n) {
 }
 
 /* Release a packed `[f32]` array: single `free()` for the `float *` buffer, 0 per-element RC. */
-static inline void s1_arr_f32_drop(int64_t arr_p) {
+S1_ECS_V091_API void s1_arr_f32_drop(int64_t arr_p) {
     if (arr_p == 0) return;
     S1Arr *a = (S1Arr *)(uintptr_t)arr_p;
     s1_strict_check_kind(arr_p, S1_KIND_ARR, "s1_arr_f32_drop");
+    if (__builtin_expect(s1_rt_strict_on() && !s1_arr_is_packed_f32(a), 0)) {
+        s1_strict_trap("s1_arr_f32_drop", "expected S1_ARR_AUX_PACKED_F32", (uintptr_t)arr_p, s1_chdr(a)->meta);
+    }
     S1RcHdr *h = s1_hdr(a);
     if (__builtin_expect(h->rc == S1_RC_IMMORTAL, 0)) return;
     if (__builtin_expect(h->rc > 1u, 0)) {
@@ -123,7 +133,7 @@ static inline void s1_arr_f32_drop(int64_t arr_p) {
 }
 
 /* Read raw zero-extended uint32 IEEE-754 float32 bits at `idx` (returns 0 if OOB). */
-static inline int64_t s1_arr_f32_get_bits(int64_t arr_p, int64_t idx) {
+S1_ECS_V091_API int64_t s1_arr_f32_get_bits(int64_t arr_p, int64_t idx) {
     if (__builtin_expect(arr_p == 0, 0)) return 0;
     const S1Arr *a = (const S1Arr *)(uintptr_t)arr_p;
     if (__builtin_expect((uint64_t)idx >= (uint64_t)a->len, 0)) return 0;
@@ -131,7 +141,7 @@ static inline int64_t s1_arr_f32_get_bits(int64_t arr_p, int64_t idx) {
 }
 
 /* Read `f32` element widened to canonical IEEE-754 `f64` bits (returns 0.0 bits if OOB). */
-static inline int64_t s1_arr_f32_get_f64_bits(int64_t arr_p, int64_t idx) {
+S1_ECS_V091_API int64_t s1_arr_f32_get_f64_bits(int64_t arr_p, int64_t idx) {
     if (__builtin_expect(arr_p == 0, 0)) return 0;
     const S1Arr *a = (const S1Arr *)(uintptr_t)arr_p;
     if (__builtin_expect((uint64_t)idx >= (uint64_t)a->len, 0)) return 0;
@@ -139,7 +149,7 @@ static inline int64_t s1_arr_f32_get_f64_bits(int64_t arr_p, int64_t idx) {
 }
 
 /* Bounds-checked read returning `S1Word{0, u32_bits}` or `S1Word{oob_tag, 0}`. */
-static inline S1Word s1_arr_f32_get_checked_bits(int64_t arr_p, int64_t idx, int64_t oob_tag) {
+S1_ECS_V091_API S1Word s1_arr_f32_get_checked_bits(int64_t arr_p, int64_t idx, int64_t oob_tag) {
     if (__builtin_expect(arr_p != 0, 1)) {
         const S1Arr *a = (const S1Arr *)(uintptr_t)arr_p;
         if (__builtin_expect((uint64_t)idx < (uint64_t)a->len, 1)) {
@@ -153,7 +163,7 @@ static inline S1Word s1_arr_f32_get_checked_bits(int64_t arr_p, int64_t idx, int
 
 /* Set `f32` element from low-32-bit IEEE-754 float32 `bits`.
  * Ownership: `arr_p` OWNED; in-place when `rc == 1`, CoW clone when `rc > 1`. */
-static inline S1Word s1_arr_f32_set_bits(int64_t arr_p, int64_t idx, int64_t bits, int64_t oob_tag) {
+S1_ECS_V091_API S1Word s1_arr_f32_set_bits(int64_t arr_p, int64_t idx, int64_t bits, int64_t oob_tag) {
     if (__builtin_expect(arr_p == 0, 0)) {
         S1Word oob = {oob_tag, 0};
         return oob;
@@ -183,14 +193,14 @@ static inline S1Word s1_arr_f32_set_bits(int64_t arr_p, int64_t idx, int64_t bit
 }
 
 /* Convenience wrapper accepting IEEE-754 `f64` bits and narrowing to `float`. */
-static inline S1Word s1_arr_f32_set_f64_bits(int64_t arr_p, int64_t idx, int64_t f64_bits, int64_t oob_tag) {
+S1_ECS_V091_API S1Word s1_arr_f32_set_f64_bits(int64_t arr_p, int64_t idx, int64_t f64_bits, int64_t oob_tag) {
     float fv = (float)s1_f64_from_bits(f64_bits);
     return s1_arr_f32_set_bits(arr_p, idx, (int64_t)(uint64_t)s1_f32_to_u32_bits(fv), oob_tag);
 }
 
 /* Push low-32-bit IEEE-754 float32 `bits` onto a packed `[f32]` array.
  * Ownership: `arr_p` OWNED; in-place when `rc == 1`, CoW clone when `rc > 1`. */
-static inline int64_t s1_arr_f32_push_bits(int64_t arr_p, int64_t bits) {
+S1_ECS_V091_API int64_t s1_arr_f32_push_bits(int64_t arr_p, int64_t bits) {
     float fv = s1_f32_from_u32_bits((uint32_t)(uint64_t)bits);
     if (__builtin_expect(arr_p == 0, 0)) {
         arr_p = s1_arr_f32_new(8);
@@ -227,13 +237,13 @@ static inline int64_t s1_arr_f32_push_bits(int64_t arr_p, int64_t bits) {
     return (int64_t)(uintptr_t)na;
 }
 
-static inline int64_t s1_arr_f32_push_f64_bits(int64_t arr_p, int64_t f64_bits) {
+S1_ECS_V091_API int64_t s1_arr_f32_push_f64_bits(int64_t arr_p, int64_t f64_bits) {
     float fv = (float)s1_f64_from_bits(f64_bits);
     return s1_arr_f32_push_bits(arr_p, (int64_t)(uint64_t)s1_f32_to_u32_bits(fv));
 }
 
 /* Exact backing buffer size in bytes (`4 * cap`, `4 bytes/elem` when tightly sized). */
-static inline int64_t s1_arr_f32_backing_bytes(int64_t arr_p) {
+S1_ECS_V091_API int64_t s1_arr_f32_backing_bytes(int64_t arr_p) {
     if (arr_p == 0) return 0;
     const S1Arr *a = (const S1Arr *)(uintptr_t)arr_p;
     return a->u.f.cap * (int64_t)sizeof(float);
@@ -265,7 +275,7 @@ static inline S1Arr *s1_arr_unboxed_alloc_hdr(int64_t elem_words, int64_t len, i
 
 /* Allocate a flat `@unboxed` value-struct array with `elem_words` int64 fields/elem and initial `cap` elements.
  * `a->u.f.cap` stores power-of-two word capacity so both `s1_arr_unboxed_drop` and `s1_rc_drop` free cleanly. */
-static inline int64_t s1_arr_unboxed_new(int64_t elem_words, int64_t cap) {
+S1_ECS_V091_API int64_t s1_arr_unboxed_new(int64_t elem_words, int64_t cap) {
     if (elem_words <= 0 || elem_words > 65535) abort();
     if (cap < 0) cap = 0;
     int64_t cap_words = 0;
@@ -280,13 +290,13 @@ static inline int64_t s1_arr_unboxed_new(int64_t elem_words, int64_t cap) {
     return (int64_t)(uintptr_t)a;
 }
 
-static inline void s1_arr_unboxed_drop(int64_t arr_p) {
+S1_ECS_V091_API void s1_arr_unboxed_drop(int64_t arr_p) {
     s1_rc_drop(arr_p);
 }
 
 /* Push an inline `elem_words`-word struct onto a flat `@unboxed` array.
  * Ownership: `arr_p` OWNED; in-place when `rc == 1`, CoW clone when `rc > 1`. */
-static inline int64_t s1_arr_unboxed_push_n(int64_t arr_p, int64_t elem_words, const int64_t *fields) {
+S1_ECS_V091_API int64_t s1_arr_unboxed_push_n(int64_t arr_p, int64_t elem_words, const int64_t *fields) {
     if (elem_words <= 0 || elem_words > 65535 || fields == NULL) abort();
     if (__builtin_expect(arr_p == 0, 0)) {
         arr_p = s1_arr_unboxed_new(elem_words, 4);
@@ -329,7 +339,7 @@ static inline int64_t s1_arr_unboxed_push_n(int64_t arr_p, int64_t elem_words, c
 }
 
 /* Read field `field_off` of element `idx` from a flat `@unboxed` array (borrowed, O(1)). */
-static inline S1Word s1_arr_unboxed_get_field(
+S1_ECS_V091_API S1Word s1_arr_unboxed_get_field(
     int64_t arr_p,
     int64_t idx,
     int64_t elem_words,
@@ -352,7 +362,7 @@ static inline S1Word s1_arr_unboxed_get_field(
 
 /* Write field `field_off` of element `idx` in a flat `@unboxed` array.
  * Ownership: `arr_p` OWNED; in-place when `rc == 1`, CoW clone when `rc > 1`. */
-static inline S1Word s1_arr_unboxed_set_field(
+S1_ECS_V091_API S1Word s1_arr_unboxed_set_field(
     int64_t arr_p,
     int64_t idx,
     int64_t elem_words,
@@ -395,7 +405,7 @@ static inline S1Word s1_arr_unboxed_set_field(
 
 /* Overwrite all `elem_words` fields of element `idx` in a flat `@unboxed` array.
  * Ownership: `arr_p` OWNED; in-place when `rc == 1`, CoW clone when `rc > 1`. */
-static inline S1Word s1_arr_unboxed_set_elem(
+S1_ECS_V091_API S1Word s1_arr_unboxed_set_elem(
     int64_t arr_p,
     int64_t idx,
     int64_t elem_words,
@@ -440,7 +450,7 @@ static inline S1Word s1_arr_unboxed_set_elem(
  * replacing the slot with non-RC sentinel `0` and setting `*out_taken_flag = 1`.
  * Preserves `rc(inner) == 1` for both `[[f64]]` and `[Struct]`!
  * Falls back to `s1_arr_get_checked` (`*out_taken_flag = 0`) when shared, trie, or OOB. */
-static inline S1Word s1_arr_take_slot(
+S1_ECS_V091_API S1Word s1_arr_take_slot(
     int64_t arr_p,
     int64_t idx,
     int64_t oob_tag,
@@ -471,7 +481,7 @@ static inline S1Word s1_arr_take_slot(
 /* Put updated `new_val` back into `arr_p[idx]`.
  * When `taken_flag == 1`, directly stores `data[idx] = new_val` in O(1) without dropping
  * sentinel `0` or reallocating `arr_p`; otherwise delegates to `s1_arr_set_checked_rc`. */
-static inline S1Word s1_arr_put_slot(
+S1_ECS_V091_API S1Word s1_arr_put_slot(
     int64_t arr_p,
     int64_t idx,
     int64_t new_val,
@@ -499,7 +509,7 @@ static inline S1Word s1_arr_put_slot(
 /* Fail-safe error-path restore: when `taken_flag == 1`, writes `orig_val` back to `data[idx]`,
  * restoring container ownership without leaks; when `taken_flag == 0`, releases the extra
  * RC reference acquired by the fallback read if `elem_rc == 1`. */
-static inline void s1_arr_restore_slot(
+S1_ECS_V091_API void s1_arr_restore_slot(
     int64_t arr_p,
     int64_t idx,
     int64_t orig_val,
@@ -524,13 +534,13 @@ static inline void s1_arr_restore_slot(
  * ========================================================================= */
 
 /* Zero-copy read-only byte pointer for `Bytes` / `Str` (`S1Str`). */
-static inline const void *s1_bytes_borrowed_ptr(int64_t b) {
+S1_ECS_V091_API const void *s1_bytes_borrowed_ptr(int64_t b) {
     const S1Str *s = s1_as_str(b);
     return (const void *)s->bytes;
 }
 
 /* Exact byte length for `Bytes` / `Str` (`S1Str`). */
-static inline int64_t s1_bytes_borrowed_len(int64_t b) {
+S1_ECS_V091_API int64_t s1_bytes_borrowed_len(int64_t b) {
     const S1Str *s = s1_as_str(b);
     return s->len;
 }
@@ -540,7 +550,7 @@ static inline int64_t s1_bytes_borrowed_len(int64_t b) {
  * - Unique (`rc == 1`) wide-trie or 8-way trie: auto-flattens in place and returns `a_ptr`.
  * - Shared (`rc > 1`) wide-trie or 8-way trie: allocates a pinned temporary flat copy; caller MUST
  *   release it via `s1_arr_borrowed_release(orig, view)`. */
-static inline int64_t s1_arr_borrowed_acquire(int64_t a_ptr) {
+S1_ECS_V091_API int64_t s1_arr_borrowed_acquire(int64_t a_ptr) {
     if (__builtin_expect(a_ptr == 0, 0)) return (int64_t)(uintptr_t)g_empty_arr_ptr;
     S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
     s1_strict_check_kind(a_ptr, S1_KIND_ARR, "s1_arr_borrowed_acquire");
@@ -581,7 +591,7 @@ static inline int64_t s1_arr_borrowed_acquire(int64_t a_ptr) {
 }
 
 /* Release a view acquired by `s1_arr_borrowed_acquire` if a temporary flatten occurred. */
-static inline void s1_arr_borrowed_release(int64_t orig, int64_t view) {
+S1_ECS_V091_API void s1_arr_borrowed_release(int64_t orig, int64_t view) {
     if (__builtin_expect(view != 0 && view != orig, 0)) {
         s1_rc_drop(view);
     }
@@ -589,7 +599,7 @@ static inline void s1_arr_borrowed_release(int64_t orig, int64_t view) {
 
 /* Zero-copy read-only data pointer for `[f64]`, `[int]`, packed `[f32]`, `@unboxed [T]`,
  * inline `<=2`, or unique (`rc == 1`) wide-trie (auto-flattened in place). */
-static inline const void *s1_arr_borrowed_ptr(int64_t a_ptr) {
+S1_ECS_V091_API const void *s1_arr_borrowed_ptr(int64_t a_ptr) {
     if (__builtin_expect(a_ptr == 0, 0)) return NULL;
     S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
     s1_strict_check_kind(a_ptr, S1_KIND_ARR, "s1_arr_borrowed_ptr");
@@ -611,14 +621,14 @@ static inline const void *s1_arr_borrowed_ptr(int64_t a_ptr) {
 }
 
 /* Element length for any `S1Arr` (`[f64]`, `[int]`, packed `[f32]`, `@unboxed [T]`, trie). */
-static inline int64_t s1_arr_borrowed_len(int64_t a_ptr) {
+S1_ECS_V091_API int64_t s1_arr_borrowed_len(int64_t a_ptr) {
     if (__builtin_expect(a_ptr == 0, 0)) return 0;
     const S1Arr *a = (const S1Arr *)(uintptr_t)a_ptr;
     return a->len;
 }
 
 /* Byte length of the contiguous payload for any `S1Arr`. */
-static inline int64_t s1_arr_borrowed_byte_len(int64_t a_ptr) {
+S1_ECS_V091_API int64_t s1_arr_borrowed_byte_len(int64_t a_ptr) {
     if (__builtin_expect(a_ptr == 0, 0)) return 0;
     const S1Arr *a = (const S1Arr *)(uintptr_t)a_ptr;
     const S1RcHdr *h = s1_chdr(a);
@@ -640,7 +650,7 @@ typedef struct S1BorrowedSlice {
 } S1BorrowedSlice;
 
 /* One-shot borrowed view acquisition for FFI calls (handles flat, packed f32, unboxed, and shared tries). */
-static inline S1BorrowedSlice s1_arr_borrowed_slice(int64_t a_ptr) {
+S1_ECS_V091_API S1BorrowedSlice s1_arr_borrowed_slice(int64_t a_ptr) {
     int64_t view = s1_arr_borrowed_acquire(a_ptr);
     S1BorrowedSlice s;
     s.ptr = s1_arr_borrowed_ptr(view);

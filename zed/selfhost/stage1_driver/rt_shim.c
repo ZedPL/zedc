@@ -250,7 +250,11 @@ typedef struct S1Word { int64_t tag; int64_t val; } S1Word;
 #define S1_AUX_ISET       2u  /* S1_KIND_STR aux tag for normalized sorted closed int64 interval set */
 #define S1_AUX_RAT        3u  /* S1_KIND_STR aux tag for exact normalized rational (num / den) */
 #define S1_MAP_FLAG_CONST_CACHED 16u /* S1MapNode aux bit: pinned immutable in g_const_cache */
-#define S1_KIND_ARR       1u  /* S1Arr header; aux bit 0 = elem_rc, bit 10 = shared_cow, bit 11 = flat */
+#define S1_KIND_ARR       1u  /* S1Arr header; aux bit 0 = elem_rc, bit 7 = packed_f32, bit 8 = unboxed, bit 9 = wide_trie, bit 10 = shared_cow, bit 11 = flat */
+#define S1_ARR_AUX_PACKED_F32  0x080u  /* aux bit 7 (meta bit 10 = 1024): packed 4-byte float32 buffer */
+#define S1_ARR_META_PACKED_F32 ((uint64_t)S1_ARR_AUX_PACKED_F32 << 3)
+#define S1_ARR_AUX_UNBOXED     0x100u  /* aux bit 8 (meta bit 11 = 2048): flat inline @unboxed structs */
+#define S1_ARR_META_UNBOXED    ((uint64_t)S1_ARR_AUX_UNBOXED << 3)
 #define S1_ARR_AUX_WIDE_TRIE  0x200u  /* aux bit 9 (meta bit 12 = 4096): tail-free scalar wide-leaf trie */
 #define S1_ARR_META_WIDE_TRIE ((uint64_t)S1_ARR_AUX_WIDE_TRIE << 3)
 #define S1_ARR_AUX_SHARED_COW 0x400u  /* aux bit 10 (meta bit 13 = 8192): shared CoW observed on len > 512 */
@@ -744,6 +748,57 @@ static void s1_strict_audit_ptr(int64_t p_i64, const char *ctx) {
     }
     if (kind == S1_KIND_PAIR && aux > S1_PAIR_TAG_NOTIN) {
         s1_strict_trap(ctx, "unknown S1_KIND_PAIR rc policy", (uintptr_t)p_i64, (uint64_t)aux);
+    }
+    if (kind == S1_KIND_ARR) {
+        if ((aux & S1_ARR_AUX_PACKED_F32) != 0u) {
+            if ((aux & (S1_ARR_AUX_FLAT | S1_ARR_AUX_WIDE_TRIE | S1_ARR_AUX_UNBOXED | 1u)) != 0u) {
+                s1_strict_trap(ctx, "invalid S1_ARR_AUX_PACKED_F32 flags", (uintptr_t)p_i64, (uint64_t)aux);
+            }
+            if (sh->payload_bytes != 24u) {
+                s1_strict_trap(ctx, "wrong payload_bytes for packed f32 S1Arr", (uintptr_t)p_i64, sh->payload_bytes);
+            }
+            int64_t len = ((const int64_t *)p)[0];
+            int64_t cap = ((const int64_t *)p)[1];
+            const void *data = *(const void *const *)(((const int64_t *)p) + 2);
+            if (len < 0 || cap < len) {
+                s1_strict_trap(ctx, "corrupt packed f32 len/cap", (uintptr_t)p_i64, (uint64_t)cap);
+            }
+            if ((cap > 0 && data == NULL) || (cap == 0 && data != NULL)) {
+                s1_strict_trap(ctx, "corrupt packed f32 buffer", (uintptr_t)p_i64, (uint64_t)(uintptr_t)data);
+            }
+        } else if ((aux & S1_ARR_AUX_UNBOXED) != 0u) {
+            if ((aux & S1_ARR_AUX_FLAT) == 0u || (aux & (S1_ARR_AUX_WIDE_TRIE | 1u)) != 0u) {
+                s1_strict_trap(ctx, "invalid S1_ARR_AUX_UNBOXED flags", (uintptr_t)p_i64, (uint64_t)aux);
+            }
+            if (sh->payload_bytes != 24u) {
+                s1_strict_trap(ctx, "wrong payload_bytes for unboxed S1Arr", (uintptr_t)p_i64, sh->payload_bytes);
+            }
+            uint64_t ew = s1_hdr_hi48(h);
+            if (ew == 0u || ew > 65535u) {
+                s1_strict_trap(ctx, "corrupt unboxed elem_words", (uintptr_t)p_i64, ew);
+            }
+            int64_t len = ((const int64_t *)p)[0];
+            int64_t cap = ((const int64_t *)p)[1];
+            const void *data = *(const void *const *)(((const int64_t *)p) + 2);
+            if (len < 0 || cap < 0) {
+                s1_strict_trap(ctx, "corrupt unboxed len/cap", (uintptr_t)p_i64, (uint64_t)cap);
+            }
+            if (cap == 0) {
+                if (len != 0 || data != NULL) {
+                    s1_strict_trap(ctx, "corrupt empty unboxed buffer", (uintptr_t)p_i64, (uint64_t)len);
+                }
+            } else {
+                if (data == NULL) {
+                    s1_strict_trap(ctx, "null unboxed buffer with cap > 0", (uintptr_t)p_i64, (uint64_t)cap);
+                }
+                if (cap < 4 || (((uint64_t)cap & ((uint64_t)cap - 1u)) != 0u)) {
+                    s1_strict_trap(ctx, "non-power-of-two unboxed buffer cap", (uintptr_t)p_i64, (uint64_t)cap);
+                }
+                if ((uint64_t)len > (uint64_t)cap / ew) {
+                    s1_strict_trap(ctx, "unboxed len*elem_words exceeds cap", (uintptr_t)p_i64, (uint64_t)len);
+                }
+            }
+        }
     }
     if (h->rc == 1u) {
         if (kind == S1_KIND_BOX && aux >= 2u && aux < S1_NODE_SLAB_CLASSES && g_s1_node_hot[aux] == p) {
@@ -1441,7 +1496,7 @@ S1_INLINE int s1_try_free_leaf_nostrict(void *cp, S1RcHdr *ch) {
     if (ck == S1_KIND_PAIR && ca == S1_PAIR_NONE) {
         return s1_node_cache_push_norm(2u, cp, 0);
     }
-    if (ck == S1_KIND_ARR && (ca & (S1_ARR_AUX_FLAT | S1_ARR_AUX_WIDE_TRIE | 1u)) == 0u
+    if (ck == S1_KIND_ARR && (ca & (S1_ARR_AUX_FLAT | S1_ARR_AUX_WIDE_TRIE | S1_ARR_AUX_PACKED_F32 | 1u)) == 0u
         && ((const S1Arr *)cp)->len <= 2) {
         return s1_node_cache_push_norm((uint32_t)(sizeof(S1Arr) / 8u), cp, 0);
     }
@@ -1625,17 +1680,33 @@ static inline void s1_drop_push_child(
         return;
     }
     if (__builtin_expect(g_s1_bigint_active == 0, 1)) {
-        if (ck == S1_KIND_ARR && g_nf_streams_len == 0u && (ca & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
-            S1Arr *ar = (S1Arr *)cp;
-            if (s1_try_free_farr_any(ar, ch)) return;
-            int64_t *data = ar->u.f.data;
-            if (data != NULL) {
-                s1_flat_buf_free(data, ar->u.f.cap);
-                ar->u.f.data = NULL;
-                ar->u.f.cap = 0;
+        if (ck == S1_KIND_ARR && g_nf_streams_len == 0u) {
+            if ((ca & S1_ARR_AUX_PACKED_F32) != 0u) {
+                S1Arr *ar = (S1Arr *)cp;
+                float *fdata = (float *)(void *)ar->u.f.data;
+                if (fdata != NULL) {
+                    if (__builtin_expect(g_s1_rt_strict == 1, 0) && ar->u.f.cap > 0) {
+                        memset(fdata, 0xDD, (size_t)ar->u.f.cap * sizeof(float));
+                    }
+                    free(fdata);
+                    ar->u.f.data = NULL;
+                    ar->u.f.cap = 0;
+                }
+                s1_rc_free_node_cls(cp, (uint32_t)(sizeof(S1Arr) / 8u));
+                return;
             }
-            s1_rc_free_node_cls(cp, (uint32_t)(sizeof(S1Arr) / 8u));
-            return;
+            if ((ca & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
+                S1Arr *ar = (S1Arr *)cp;
+                if (s1_try_free_farr_any(ar, ch)) return;
+                int64_t *data = ar->u.f.data;
+                if (data != NULL) {
+                    s1_flat_buf_free(data, ar->u.f.cap);
+                    ar->u.f.data = NULL;
+                    ar->u.f.cap = 0;
+                }
+                s1_rc_free_node_cls(cp, (uint32_t)(sizeof(S1Arr) / 8u));
+                return;
+            }
         }
         if (ck == S1_KIND_BOX && (cm >> 16) == 0u) {
             s1_rc_free_node_cls(cp, ca);
@@ -1715,17 +1786,29 @@ static S1_NOINLINE void s1_rc_drop_iter(void *root_p) {
         } else if (kind == S1_KIND_ARR) {
             if (g_nf_streams_len != 0u) s1_nf_stream_untrack((int64_t)(uintptr_t)p);
             S1Arr *a = (S1Arr *)p;
-            if ((aux & S1_ARR_AUX_FLAT) != 0u) {
+            if ((aux & S1_ARR_AUX_PACKED_F32) != 0u) {
+                float *fdata = (float *)(void *)a->u.f.data;
+                if (fdata != NULL) {
+                    if (__builtin_expect(g_s1_rt_strict == 1, 0) && a->u.f.cap > 0) {
+                        memset(fdata, 0xDD, (size_t)a->u.f.cap * sizeof(float));
+                    }
+                    free(fdata);
+                    a->u.f.data = NULL;
+                    a->u.f.cap = 0;
+                }
+            } else if ((aux & S1_ARR_AUX_FLAT) != 0u) {
                 int64_t *data = a->u.f.data;
                 if (data != NULL) {
-                    int64_t len = a->len;
-                    if ((aux & 1u) != 0u) {
-                        for (int64_t i = 0; i < len; ++i) {
-                            s1_drop_push_child(data[i], &next, small_wl, &sp, &use_heap);
-                        }
-                    } else if (g_s1_bigint_active != 0) {
-                        for (int64_t i = 0; i < len; ++i) {
-                            s1_drop_push_bi(data[i], &next, small_wl, &sp, &use_heap);
+                    if ((aux & S1_ARR_AUX_UNBOXED) == 0u) {
+                        int64_t len = a->len;
+                        if ((aux & 1u) != 0u) {
+                            for (int64_t i = 0; i < len; ++i) {
+                                s1_drop_push_child(data[i], &next, small_wl, &sp, &use_heap);
+                            }
+                        } else if (g_s1_bigint_active != 0) {
+                            for (int64_t i = 0; i < len; ++i) {
+                                s1_drop_push_bi(data[i], &next, small_wl, &sp, &use_heap);
+                            }
                         }
                     }
                     if (s1_try_free_farr_any(a, h)) goto next_item;
@@ -2243,6 +2326,16 @@ static S1_NOINLINE void s1_rc_drop_zero_other(void *root_p, uint64_t meta0) {
     uint32_t a0 = (uint32_t)((meta0 >> 3) & 0xFFFu);
     if (k0 == S1_KIND_ARR) {
         S1Arr *ar = (S1Arr *)root_p;
+        if ((a0 & S1_ARR_AUX_PACKED_F32) != 0u) {
+            float *fdata = (float *)(void *)ar->u.f.data;
+            if (fdata != NULL) {
+                free(fdata);
+                ar->u.f.data = NULL;
+                ar->u.f.cap = 0;
+            }
+            s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
+            return;
+        }
         if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
             if (s1_try_free_farr_any(ar, h0)) return;
             int64_t *data = ar->u.f.data;
@@ -2311,7 +2404,7 @@ static S1_NOINLINE void s1_rc_drop_zero_other(void *root_p, uint64_t meta0) {
             s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
             return;
         }
-        if ((a0 & (S1_ARR_AUX_FLAT | S1_ARR_AUX_WIDE_TRIE | 1u)) == 0u && ar->len <= 2) {
+        if ((a0 & (S1_ARR_AUX_FLAT | S1_ARR_AUX_WIDE_TRIE | S1_ARR_AUX_PACKED_F32 | 1u)) == 0u && ar->len <= 2) {
             s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
             return;
         }
@@ -2475,7 +2568,7 @@ static S1_NOINLINE void s1_rc_drop_zero_nonscalar(void *root_p, uint64_t meta0) 
                 s1_rc_drop_wtrie((S1Arr *)root_p, h0, meta0);
                 return;
             }
-            if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == 0u && ((const S1Arr *)root_p)->len > 2) {
+            if ((a0 & (S1_ARR_AUX_FLAT | S1_ARR_AUX_PACKED_F32 | 1u)) == 0u && ((const S1Arr *)root_p)->len > 2) {
                 s1_rc_drop_trie_scalar((S1Arr *)root_p, h0);
                 return;
             }
@@ -6094,6 +6187,11 @@ S1Word s1_arr_set_checked_rc(int64_t a_ptr, int64_t idx, int64_t val, int64_t oo
 S1Word s1_arr_set_checked(int64_t a_ptr, int64_t idx, int64_t val, int64_t oob_tag) {
     return s1_arr_set_checked_rc(a_ptr, idx, val, oob_tag, 0);
 }
+
+/* --- 3b. @min_aws ECS v0.9.1 Runtime Primitives (packed [f32], @unboxed, swap-out, @borrowed) --- */
+#define S1_ECS_V091_API
+#include "rt_shim_ecs_v091.h"
+#undef S1_ECS_V091_API
 
 static S1_NOINLINE S1Word s1_wtrie_pop_owned(S1Arr *a) {
     int64_t len = a->len;

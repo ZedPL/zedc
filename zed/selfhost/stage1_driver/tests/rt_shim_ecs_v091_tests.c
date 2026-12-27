@@ -11,7 +11,9 @@
  *   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 /tmp/ecs_v091_san
  */
 #include "../rt_shim.c"
+#ifndef S1_RT_SHIM_ECS_V091_H
 #include "../rt_shim_ecs_v091.h"
+#endif
 
 #include <math.h>
 
@@ -142,6 +144,34 @@ static void test_packed_f32(void) {
     free(f64_ws);
     s1_arr_f32_drop(pf32);
 
+    /* Generic `s1_rc_drop` on standalone empty, small (len<=2), and large packed `[f32]` + nested box/array. */
+    {
+        int64_t f_empty = s1_arr_f32_new(0);
+        int64_t f_small = s1_arr_f32_push_f64_bits(s1_arr_f32_new(2), s1_f64_to_bits(1.5));
+        int64_t f_large = s1_arr_f32_new(16);
+        for (int64_t i = 0; i < 16; ++i) {
+            f_large = s1_arr_f32_push_f64_bits(f_large, s1_f64_to_bits((double)i));
+        }
+        s1_rc_drop(f_empty);
+        s1_rc_drop(f_small);
+        s1_rc_drop(f_large);
+
+        int64_t f_nested1 = s1_arr_f32_push_f64_bits(s1_arr_f32_new(2), s1_f64_to_bits(2.5));
+        int64_t f_nested2 = s1_arr_f32_new(8);
+        for (int64_t i = 0; i < 8; ++i) {
+            f_nested2 = s1_arr_f32_push_f64_bits(f_nested2, s1_f64_to_bits((double)(i + 1)));
+        }
+        int64_t *bx = (int64_t *)s1_slab_alloc_cls(2u, s1_meta_pack(S1_KIND_BOX, 2u, 3u));
+        bx[0] = f_nested1;
+        bx[1] = f_nested2;
+        s1_rc_drop((int64_t)(uintptr_t)bx);
+
+        int64_t outer_arr = s1_arr_empty();
+        outer_arr = s1_arr_push_rc(outer_arr, s1_arr_f32_push_f64_bits(s1_arr_f32_new(1), s1_f64_to_bits(3.0)), 1);
+        outer_arr = s1_arr_push_rc(outer_arr, s1_arr_f32_new(0), 1);
+        s1_rc_drop(outer_arr);
+    }
+
     ECS_CHECK(s1_exact_live_objects() == live0, "test_packed_f32 must leak 0 objects");
     printf("[PASS] Pillar 1 packed [f32]: N=%lld backing=%lld B (4 B/elem, 2.00x smaller than [f64]=%lld B), 0 leaks\n",
            (long long)N, (long long)f32_bytes, (long long)f64_bytes);
@@ -209,6 +239,26 @@ static void test_unboxed_structs(void) {
     ECS_CHECK(s1_arr_unboxed_set_field(u2, N, W, 0, 1, ECS_OOB_TAG).tag == ECS_OOB_TAG, "unboxed OOB set_field");
 
     s1_arr_unboxed_drop(u);
+
+    /* Generic `s1_rc_drop` on empty + non-empty `@unboxed` arrays standalone and nested inside a box. */
+    {
+        int64_t u_empty = s1_arr_unboxed_new(W, 0);
+        int64_t u_small = s1_arr_unboxed_new(W, 1);
+        int64_t fs0[4] = { 1, 2, 3, 4 };
+        u_small = s1_arr_unboxed_push_n(u_small, W, fs0);
+        s1_rc_drop(u_empty);
+        s1_rc_drop(u_small);
+
+        int64_t u_in1 = s1_arr_unboxed_new(2, 0);
+        int64_t u_in2 = s1_arr_unboxed_new(2, 4);
+        int64_t fs2[2] = { 42, 99 };
+        u_in2 = s1_arr_unboxed_push_n(u_in2, 2, fs2);
+        int64_t *bx = (int64_t *)s1_slab_alloc_cls(2u, s1_meta_pack(S1_KIND_BOX, 2u, 3u));
+        bx[0] = u_in1;
+        bx[1] = u_in2;
+        s1_rc_drop((int64_t)(uintptr_t)bx);
+    }
+
     ECS_CHECK(s1_exact_live_objects() == live0, "test_unboxed_structs must leak 0 objects");
     printf("[PASS] Pillar 2 @unboxed [Struct]: N=%lld x %lld words, live_objects_delta=%lld (0 per-elem boxes), 0 leaks\n",
            (long long)N, (long long)W, (long long)live_delta);
