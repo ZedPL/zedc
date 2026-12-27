@@ -435,7 +435,7 @@ script_re = re.compile(r'<script>((?:(?!</script>).)*)</script>', re.S)
 # escaped brackets (\[), and Markdown links ([text](url)); matches intra-doc [symbol] refs
 # including dotted and :: qualified paths (matching LSP F12 / hover semantics).
 tok_re = re.compile(
-    r'(<a\b[^>]*>.*?</a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![A-Za-z0-9_)\]])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())',
+    r'(<a\b[^>]*>.*?</a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![\w)\]\'"\}?;])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())',
     re.S,
 )
 seg_re = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')

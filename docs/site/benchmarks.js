@@ -5,17 +5,82 @@
   const RAW = 'https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/';
   const REPO = 'https://github.com/ZedPL/zed-benchmarks/tree/main/benchmarks/';
 
+  // BEGIN:BENCH_AUDIT_DATA
   const SUITE_METHODOLOGY = {
-    curatedCount: 8,
-    repoSuiteCount: 370,
-    repoMeasuredCount: 191,
-    processor: 'AMD Ryzen 9 5950X 16-Core x86-64',
-    compilerRevision: '5d930f53',
-    auditDate: 'December 2026',
-    medianCycles: '3.76x-4.10x C',
-    medianInsns: '5.88x-5.91x C',
-    statusNote: 'General-purpose programs are under active optimization toward parity with C.',
+    "curatedCount": 8,
+    "repoSuiteCount": 370,
+    "repoMeasuredCount": 191,
+    "repoMismatches": 0,
+    "processor": "AMD Ryzen 9 5950X 16-Core x86-64",
+    "compilerRevision": "5d930f53",
+    "auditDate": "December 2026",
+    "medianCycles": "3.76x-4.10x C",
+    "medianInsns": "5.88x-5.91x C",
+    "statusNote": "General-purpose programs are under active optimization toward parity with C."
   };
+  const AUDIT_METRICS = [
+    {
+      "id": "instructions_size_1",
+      "label": "Instructions, size 1",
+      "median": "5.88x",
+      "smallest": "1.73x",
+      "p90": "10.84x",
+      "largest": "51.39x",
+      "zed_below_c": 0,
+      "measured": 191
+    },
+    {
+      "id": "cycles_size_1",
+      "label": "Cycles, size 1",
+      "median": "3.76x",
+      "smallest": "1.32x",
+      "p90": "8.36x",
+      "largest": "40.21x",
+      "zed_below_c": 0,
+      "measured": 191
+    },
+    {
+      "id": "heap_size_1",
+      "label": "Heap, size 1",
+      "median": "7.19x",
+      "smallest": "0.26x",
+      "p90": "766x",
+      "largest": "72,037x",
+      "zed_below_c": 5,
+      "measured": 191
+    },
+    {
+      "id": "instructions_size_8",
+      "label": "Instructions, size 8",
+      "median": "5.91x",
+      "smallest": "1.73x",
+      "p90": "10.90x",
+      "largest": "53.48x",
+      "zed_below_c": 0,
+      "measured": 191
+    },
+    {
+      "id": "cycles_size_8",
+      "label": "Cycles, size 8",
+      "median": "4.10x",
+      "smallest": "1.30x",
+      "p90": "8.85x",
+      "largest": "41.11x",
+      "zed_below_c": 0,
+      "measured": 191
+    },
+    {
+      "id": "heap_size_8",
+      "label": "Heap, size 8",
+      "median": "9.10x",
+      "smallest": "0.03x",
+      "p90": "4,146x",
+      "largest": "104,470x",
+      "zed_below_c": 7,
+      "measured": 191
+    }
+  ];
+  // END:BENCH_AUDIT_DATA
 
   const BENCHMARKS = [
     { id: 'fannkuch_redux', title: 'Fannkuch-Redux', cat: 'numeric', desc: 'Integer permutation flipping & tight indexed loop swaps.' },
@@ -82,10 +147,26 @@
       + `Across the broader ${escapeHtml(SUITE_METHODOLOGY.repoSuiteCount)}-program in-repo `
       + `<code>benchmarks/c_vs_zed</code> parity suite (${escapeHtml(SUITE_METHODOLOGY.repoMeasuredCount)} measured `
       + `against GCC <code>-O3</code> C on <strong>${escapeHtml(SUITE_METHODOLOGY.processor)}</strong>, `
-      + `compiler revision <code>${escapeHtml(SUITE_METHODOLOGY.compilerRevision)}</code>, `
-      + `${escapeHtml(SUITE_METHODOLOGY.auditDate)}), ordinary untuned programs currently average `
+      + `${escapeHtml(SUITE_METHODOLOGY.auditDate)}), ordinary untuned programs had a median of `
       + `${escapeHtml(SUITE_METHODOLOGY.medianCycles)} cycles and ${escapeHtml(SUITE_METHODOLOGY.medianInsns)} `
-      + `instructions with 0 output mismatches. ${escapeHtml(SUITE_METHODOLOGY.statusNote)}`;
+      + `instructions at <code>${escapeHtml(SUITE_METHODOLOGY.compilerRevision)}</code> with `
+      + `${escapeHtml(SUITE_METHODOLOGY.repoMismatches)} / ${escapeHtml(SUITE_METHODOLOGY.repoMeasuredCount)} `
+      + `output mismatches. ${escapeHtml(SUITE_METHODOLOGY.statusNote)}`;
+  }
+
+  const auditTbody = document.getElementById('full-suite-audit-tbody');
+  if (auditTbody && Array.isArray(AUDIT_METRICS)) {
+    const fmtTimes = (v) => escapeHtml(String(v)).replace(/x$/, '&times;');
+    auditTbody.innerHTML = AUDIT_METRICS.map((m) => (
+      `<tr>`
+      + `<td><strong>${escapeHtml(m.label)}</strong></td>`
+      + `<td>${fmtTimes(m.median)}</td>`
+      + `<td>${fmtTimes(m.smallest)}</td>`
+      + `<td>${fmtTimes(m.p90)}</td>`
+      + `<td>${fmtTimes(m.largest)}</td>`
+      + `<td>${escapeHtml(m.zed_below_c)} of ${escapeHtml(m.measured)}</td>`
+      + `</tr>`
+    )).join('');
   }
 
   const grid = document.getElementById('bench-grid');
