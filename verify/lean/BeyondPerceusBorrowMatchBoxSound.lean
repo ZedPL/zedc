@@ -8,9 +8,10 @@
 
   Mirrors:
     - zed/selfhost/stage1_driver/rc_borrow_analyze.zed
-      (`init_borrow_mask`, `inst_forces_owned`, `refine_fn_mask`, `enforce_tail_calls`,
-       `rc_infer_borrow_masks`, `plan_fn_rewrite`, `apply_rewrite`,
-       `rc_borrow_analyze_workspace`)
+      (`init_direct_masks`, `seed_trans_masks`, `refine_fn_masks`, `enforce_call_barriers`,
+       `rc_infer_borrow_masks`, `rc_borrow_analyze_workspace`)
+    - zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed
+      (`plan_fn_rewrite`)
     - zed/selfhost/stage1_driver/rc_pass.zed & rc_pass_emit.zed & rc_pass_live.zed
       (`RC_KIND`, `single_br_pred`, `select_arm_owner`, tag-guided arm RC narrowing)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed,

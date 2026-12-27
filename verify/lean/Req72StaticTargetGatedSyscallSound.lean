@@ -13,7 +13,7 @@
       `WindowsArm64Target`, `Arm64OsTarget`, `arm64_lower_linux_syscall`)
     - `zed/backend/mcu_full/rv64_linux_abi.zed` (`LinuxRv64Target`, `rv64_lower_linux_ecall`)
     - `zed/backend/mcu_rv32/elf_static_link.zed` (`LinuxRv32Target`, `rv32_bare_metal_target`)
-    - `zed/backend/codegen/static_syscall_elf.zed` (`LinuxX64StaticTarget`,
+    - `zed/selfhost/codegen/static_syscall_elf.zed` (`LinuxX64StaticTarget`,
       `LinuxAarch64StaticTarget`)
     - `zed/backend/mcu_full/tests/req72_static_target_witness_syscalls_rtg_tests.zed`
 

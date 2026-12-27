@@ -9,10 +9,10 @@
       (`check_fip_inplace_contract`, `match_perceus_reuse_pairs`,
        `drop_compat`, `pair_drops_allocs`, `optimize_fip_reuse_fn`)
     - zed/selfhost/stage1_driver/ir_opt_fip_ext.zed
-      (`hoist_drop_before_alloc`, `find_inline_fip_in_blk`, `fip_reuse_inline_fn`)
+      (`hoist_drop_before_alloc`, `find_same_blk_fip`, `fip_reuse_inline_fn`)
     - zed/selfhost/stage1_driver/ir_opt_fip_splice.zed
-      (`scan_stolen_mask`, `fip_slot_masks`, `emit_fip_fast_body`,
-       `emit_fip_hdr_and_paths`)
+      (`scan_stolen_mask`, `fip_slot_masks`, `fip_splice_same_blk`,
+       `fip_splice_cross_blk`)
     - zed/selfhost/stage1_driver/ir_opt_field_steal.zed
       (`optimize_field_steal_fn`, `steal_inline_with_summary`)
     - zed/selfhost/stage1_driver/ir_opt_field_steal_helpers.zed

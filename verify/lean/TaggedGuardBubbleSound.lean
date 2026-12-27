@@ -8,7 +8,7 @@
     - zed/selfhost/stage1_driver/lower_call.zed     (commit 3f4fb9d: builtin/bitwise/struct-ctor guarding)
     - zed/selfhost/stage1_driver/lower_ops_ext.zed  (commit 3f4fb9d: `++` concat guarding)
     - zed/selfhost/stage1_driver/lower_for.zed      (commit 1990d84: `step_for_body_done` total-index unwrapping)
-    - zed/selfhost/stage1_driver/lower_display.zed  (commit 1990d84: `unwrap_total_index_arg`)
+    - zed/selfhost/stage1_driver/lower_display_s53.zed (`unwrap_total_index_arg`)
     - zed/selfhost/stage1_driver/lower_ad_ext.zed   (commit 1990d84: `s1_arr_unbox_tagged_rc` before `s1_str_join`)
     - zed/selfhost/stage1_driver/lower_ret.zed      (commit 1990d84: `#record` return coercion via `coerce_and_box_word`)
     - zed/selfhost/stage1_driver/lower_box.zed      (commit 1990d84: `extract_coerced_fields`, `coerce_field_word`)

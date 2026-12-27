@@ -5,9 +5,12 @@
   Module: verify/lean/BorrowParamElideRcSound.lean
   Mirrors:
     - zed/selfhost/stage1_driver/rc_borrow_analyze.zed
-      (`init_borrow_mask`, `inst_forces_owned`, `refine_fn_mask`, `enforce_tail_calls`,
-       `rc_infer_borrow_masks`, `find_prev_dup`, `plan_fn_rewrite`, `apply_rewrite`,
-       `rc_borrow_analyze_workspace`)
+      (`init_direct_masks`, `seed_trans_masks`, `refine_fn_masks`, `enforce_call_barriers`,
+       `rc_infer_borrow_masks`, `rc_borrow_analyze_workspace`)
+    - zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed
+      (`plan_fn_rewrite`)
+    - zed/selfhost/stage1_driver/ir_opt_rc_borrow_param_helpers.zed
+      (`rc_bp_find_prev_dup`)
     - zed/selfhost/stage1_driver/rc_pass_live.zed
       (`load_owner_info`, `select_arm_owner`, `resolve_elide_owners`, `can_elide_load`,
        `find_elided_block_loads`)

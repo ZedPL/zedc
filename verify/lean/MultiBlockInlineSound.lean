@@ -5,7 +5,9 @@
   Module: verify/lean/MultiBlockInlineSound.lean
   Mirrors:
     zed/selfhost/stage1_driver/ir_opt_inline.zed (`inline_multi_block_call`,
-      `callee_targets_blk0`, `emit_mapped_inst`, `call_site_ok`, `inline_body_ok`)
+      `call_site_ok`, `inline_body_ok`)
+    zed/selfhost/stage1_driver/ir_opt_inline_multi.zed
+      (`inline_callee_targets_blk0`, `emit_mapped_inst`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs establishing exact semantic preservation of

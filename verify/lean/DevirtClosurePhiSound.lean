@@ -11,7 +11,7 @@
          `classify_non_escaping_alloc`, `is_clobber_for_base`, `devirt_run`,
          `DevirtStats`, `@cryptosafe` verbatim skip, `ir_validate` fail-closed gate)
     - zed/selfhost/stage1_driver/lower_closure.zed
-        (`s1_box_pair`, `s1_box_pair_rc`, `s1_box_alloc`, slot-0 code pointer and
+        (`s1_box_pair`, `emit_closure_params_box`, slot-0 code pointer and
          slot-1 captured environment layout)
 
   Standalone (`Init` only), kernel-checked (`--trust=0 -DwarningAsError=true`)

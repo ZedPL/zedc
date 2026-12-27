@@ -7,8 +7,8 @@
   Module: verify/lean/UnionAliasNarrowSound.lean
   Mirrors:
     - zed/selfhost/check/narrow_union.zed
-        (`CheckEnv`, `env_bind_var`, `env_bind_alias`, `env_bind_field`,
-         `narrow_var_and_preimage`, `narrow_target`, `narrow_env`, `elab_leaf`)
+        (`narrow_disj_branches`, `try_narrow_const_cmp`, `merge_reachable_deltas`,
+         `check_wildcard_else_union_shadow`)
     - zed/selfhost/check/erased/arrow.zed (`resolve_fn_type_aliases`)
     - zed/selfhost/check/erased/check.zed (`resolve_type_kind`)
 

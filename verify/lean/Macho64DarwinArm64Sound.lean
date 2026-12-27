@@ -9,18 +9,17 @@
   Mirrors:
     - zed/backend/arm64_full/arm64_opt_regalloc_31.zed
         (`RegAlloc31Config.reserve_x18`, `gpr_no_x18_budget = 28`,
-         `validPhysReg` check `p >= 0 && p <= 28 && !(cfg.reserve_x18 && p == 18)`)
+         `arm64_regalloc_31_enforce_os`, `arm64_os_requires_reserved_x18`)
     - zed/backend/arm64_full/arm64_opt_regalloc_31_helpers.zed
         (`gpr31_slot_to_phys`, `RA31_K[#gpr_no_x18_budget]`, `RA31_K[#gpr_max_budget]`)
     - zed/backend/arm64_full/encode.zed
-        (`enc_sel_mov_adr` for `ADRP` `immlo[30:29]` / `immhi[23:5]`,
-         `ADD` immediate `imm12[21:10]`, `B`/`BL` `imm26[25:0]`)
+        (`enc_sel_mov_adr`, `encode_inst` -- ADRP immlo/immhi, ADD imm12, B/BL imm26)
     - zed/backend/arm64_full/lower_ctrl.zed
         (`apply_fixups` for `FX_KIND[#adrp]`, `FX_KIND[#add12]`, `FX_KIND[#b]`)
     - zed/backend/arm64_full/obj_emit.zed & zed/backend/arm64/macho64.zed
-        (`MH_MAGIC_64 = 0xFEEDFACF`, `CPU_TYPE_ARM64 = 0x0100000C`,
-         `ARM64_RELOC_BRANCH26`, `ARM64_RELOC_PAGE21`, `ARM64_RELOC_PAGEOFF12`,
-         `ARM64_RELOC_ADDEND`, `arm64_patch_bl26`, `macho_addends_valid`)
+        (`MO`, `arm64_patch_bl26`, `mo_inputs_valid`, `arm64_emit_macho64`)
+    - zed/backend/abi/spec.zed
+        (`ARM64_RELOC_PAGE21`, `ARM64_RELOC_PAGEOFF12`)
 
   Standalone zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formalization (pure total definitions and standard-kernel proofs

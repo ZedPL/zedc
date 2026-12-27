@@ -9,8 +9,7 @@
         (`S1_CONST_IMM_CAP`, `S1_RC_IMMORTAL`, `S1_MAP_FLAG_CONST_CACHED`,
          `g_const_cache`, `g_const_cache_imm`, `g_const_immortal`,
          `s1_const_is_immortal_leaf`, `s1_const_cache_get`, `s1_const_cache_get_slow`,
-         `s1_const_cache_put`, `s1_rc_dup`, `s1_rc_drop`, `s1_rc_atexit`,
-         `s1_arr_set`, `s1_arr_push`)
+         `s1_const_cache_put`, `s1_rc_dup`, `s1_rc_drop`, `s1_rc_atexit`)
     - zed/selfhost/stage1_driver/lower_ret.zed
         (`is_cacheable_const_getter`, `emit_const_cache_prologue`,
          `emit_cached_const_return_em`)

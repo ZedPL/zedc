@@ -8,7 +8,7 @@
   Mirrors:
     - zed/selfhost/stage1_driver/ir_opt_loop_tco.zed (`optimize_loop_tco_fn`, `IR_TAIL_CALL` -> back-edge)
     - zed/selfhost/codegen/tail_lower.zed (`tail_lower`, parallel param reassignment & Perceus cleanup)
-    - zed/backend/x64_full/tailcall_opt.zed (`tailcall_opt`, sibling tail-call `jmp` & `@cryptosafe` gate)
+    - zed/backend/x64_full/tailcall_opt.zed (`optimize_tailcalls`, `analyze_tailcall_eligibility`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (zero `sorry`, zero custom `axiom`, zero `admit`,

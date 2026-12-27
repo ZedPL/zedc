@@ -24,6 +24,7 @@ fi
 
 STRICT_AXIOMS=1
 CHECK_BASELINE_LOCK=0
+CHECK_CITATIONS=0
 SELF_TEST=0
 BASELINE_LOCK_PATH="${REPO_ROOT}/verify/lean/baseline.lock"
 BASELINE_FILE_OVERRIDE=""
@@ -38,6 +39,8 @@ Options:
   --no-strict-axioms         Debug-only local syntax/type check (refused in CI; NOT A PROOF CHECK)
   --check-baseline-lock      Verify verify/lean/baseline.lock against verify/lean/ZedVerify.lean
                              (if no FILE.lean arguments are given, runs baseline-lock check only)
+  --check-citations          Verify cited source file paths and header symbols in verify/lean/**/*.lean
+                             (if no FILE.lean arguments are given, runs citation check only)
   --baseline-lock <PATH>     Override baseline lockfile path (default: verify/lean/baseline.lock)
   --baseline-file <PATH>     Override target Lean file for baseline lock check
   --self-test                Run built-in negative & positive zero-trust verification self-tests
@@ -57,6 +60,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --check-baseline-lock)
       CHECK_BASELINE_LOCK=1
+      shift
+      ;;
+    --check-citations)
+      CHECK_CITATIONS=1
       shift
       ;;
     --baseline-lock)
@@ -114,6 +121,103 @@ run_baseline_lock_check() {
   local lock_path="$1"
   local file_override="$2"
   node "${AUDIT_JS}" check-baseline-lock "${REPO_ROOT}" "${lock_path}" "${file_override}"
+}
+
+run_citation_check() {
+  node - "${REPO_ROOT}" "$@" <<'NODE_CITATIONS'
+const fs = require('fs');
+const path = require('path');
+
+const repoRoot = process.argv[2];
+const explicit = process.argv.slice(3);
+
+function walkLean(dir, out) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === '.lake' || ent.name === 'build') continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkLean(full, out);
+    else if (ent.isFile() && ent.name.endsWith('.lean')) out.push(full);
+  }
+}
+
+let files = [];
+if (explicit.length > 0) {
+  files = explicit.map((f) => (path.isAbsolute(f) ? f : path.resolve(repoRoot, f)));
+} else {
+  walkLean(path.join(repoRoot, 'verify', 'lean'), files);
+  files.sort();
+}
+
+const rsRe = /\bcrates\/[A-Za-z0-9_./-]+\.rs\b/g;
+const pathRe = /(?<![A-Za-z0-9_/-])((?:zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h)|scripts\/[A-Za-z0-9_./-]+\.(?:sh|mjs|lean|py)|design\/[A-Za-z0-9_./-]+\.md))/g;
+const hdrSymRe = /(?<![A-Za-z0-9_/-])(zed\/[A-Za-z0-9_./-]+\.(?:zed|c|h))\s*\(([^)]{1,600})\)/g;
+const identRe = /`([A-Za-z_][A-Za-z0-9_]*)`/g;
+
+const fileCache = new Map();
+function readSrc(relPath) {
+  if (!fileCache.has(relPath)) {
+    const full = path.join(repoRoot, relPath);
+    fileCache.set(relPath, fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : null);
+  }
+  return fileCache.get(relPath);
+}
+
+const errors = [];
+let checkedFiles = 0;
+let checkedSyms = 0;
+
+for (const lf of files) {
+  if (!fs.existsSync(lf)) {
+    errors.push(`MISSING LEAN FILE: ${lf}`);
+    continue;
+  }
+  checkedFiles += 1;
+  const rel = path.relative(repoRoot, lf);
+  const fullTxt = fs.readFileSync(lf, 'utf8');
+  let m;
+  rsRe.lastIndex = 0;
+  while ((m = rsRe.exec(fullTxt)) !== null) {
+    errors.push(`${rel}: stale Rust path citation '${m[0]}'`);
+  }
+
+  const head = fullTxt.split('\n').slice(0, 100).join('\n');
+  pathRe.lastIndex = 0;
+  while ((m = pathRe.exec(head)) !== null) {
+    const p = m[1].replace(/[.,;:)]+$/, '');
+    if (readSrc(p) === null) {
+      errors.push(`${rel}: missing cited source file '${p}'`);
+    }
+  }
+
+  hdrSymRe.lastIndex = 0;
+  while ((m = hdrSymRe.exec(head)) !== null) {
+    const srcPath = m[1];
+    const parens = m[2];
+    const srcTxt = readSrc(srcPath);
+    if (srcTxt === null) continue;
+    identRe.lastIndex = 0;
+    let im;
+    while ((im = identRe.exec(parens)) !== null) {
+      const sym = im[1];
+      checkedSyms += 1;
+      const wordRe = new RegExp(`\\b${sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+      if (!wordRe.test(srcTxt)) {
+        errors.push(`${rel}: cited symbol '${sym}' not found in '${srcPath}'`);
+      }
+    }
+  }
+}
+
+if (errors.length > 0) {
+  for (const e of errors.slice(0, 60)) console.error(`ERROR: ${e}`);
+  if (errors.length > 60) {
+    console.error(`ERROR: ... and ${errors.length - 60} more citation violation(s)`);
+  }
+  console.error(`==> Citation audit FAIL (${errors.length} violation(s) across ${checkedFiles} file(s), ${checkedSyms} symbol(s) checked).`);
+  process.exit(1);
+}
+console.log(`==> Citation audit PASS (${checkedFiles} file(s), ${checkedSyms} header symbol(s) verified, 0 stale paths/symbols).`);
+NODE_CITATIONS
 }
 
 cleanup_self_test() {
@@ -450,6 +554,57 @@ EOF
     fi
   fi
 
+  # 17. L4 citation audit self-tests (stale Rust path, missing Zed file, stale header symbol, clean repo)
+  cat > "${tmp_dir}/l4_stale_rust.lean" <<'L4EOF'
+/-
+  Models `crates/zed-num/src/rat.rs`
+-/
+theorem l4_ok_rust : 1 = 1 := rfl
+L4EOF
+  if out="$(bash "${checker}" --check-citations "${tmp_dir}/l4_stale_rust.lean" 2>&1)"; then
+    echo "FAIL [L4 stale Rust path citation rejected]: unexpectedly passed" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L4 stale Rust path citation rejected]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  cat > "${tmp_dir}/l4_missing_file.lean" <<'L4EOF'
+/-
+  Mirrors: zed/backend/codegen/does_not_exist_l4.zed (`foo`)
+-/
+theorem l4_ok_missing : 1 = 1 := rfl
+L4EOF
+  if out="$(bash "${checker}" --check-citations "${tmp_dir}/l4_missing_file.lean" 2>&1)"; then
+    echo "FAIL [L4 missing cited Zed file rejected]: unexpectedly passed" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L4 missing cited Zed file rejected]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  cat > "${tmp_dir}/l4_missing_sym.lean" <<'L4EOF'
+/-
+  Mirrors: zed/selfhost/stage1_driver/rc_borrow_analyze.zed (`nonexistent_renamed_fn_l4`)
+-/
+theorem l4_ok_sym : 1 = 1 := rfl
+L4EOF
+  if out="$(bash "${checker}" --check-citations "${tmp_dir}/l4_missing_sym.lean" 2>&1)"; then
+    echo "FAIL [L4 stale header symbol citation rejected]: unexpectedly passed" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L4 stale header symbol citation rejected]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  if out="$(bash "${checker}" --check-citations 2>&1)"; then
+    echo "PASS [L4 --check-citations on verify/lean]: passed as expected"
+    pass=$((pass + 1))
+  else
+    echo "FAIL [L4 --check-citations on verify/lean]: rejected unexpectedly: ${out}" >&2
+    fail=$((fail + 1))
+  fi
+
   echo "==> Self-test summary: PASS=${pass}, FAIL=${fail}"
   [ "${fail}" -eq 0 ]
 }
@@ -460,8 +615,14 @@ if [ "${SELF_TEST}" -eq 1 ]; then
 fi
 
 # If --check-baseline-lock was requested with no explicit files, run only the baseline lock check.
-if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] && [ "${#EXPLICIT_FILES[@]}" -eq 0 ]; then
+if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] && [ "${CHECK_CITATIONS}" -eq 0 ] && [ "${#EXPLICIT_FILES[@]}" -eq 0 ]; then
   run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
+  exit 0
+fi
+
+# If --check-citations was requested (standalone), run citation check and exit.
+if [ "${CHECK_CITATIONS}" -eq 1 ] && [ "${CHECK_BASELINE_LOCK}" -eq 0 ]; then
+  run_citation_check "${EXPLICIT_FILES[@]}"
   exit 0
 fi
 
@@ -496,7 +657,8 @@ if [ "${#EXPLICIT_FILES[@]}" -gt 0 ]; then
 else
   cd "${REPO_ROOT}"
   run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
-  mapfile -d '' -t PROOF_FILES < <(find verify/lean -type f -name '*.lean' -print0 | LC_ALL=C sort -z)
+  run_citation_check
+  mapfile -d '' -t PROOF_FILES < <(find verify/lean -not -path '*/.lake/*' -type f -name '*.lean' -print0 | LC_ALL=C sort -z)
   if [ "${#PROOF_FILES[@]}" -eq 0 ]; then
     echo "ERROR: no Lean proof files found under verify/lean/" >&2
     exit 1

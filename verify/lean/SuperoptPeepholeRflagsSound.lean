@@ -14,7 +14,7 @@
          `emit_lea_sib_vreg`, `emit_double_vreg`, `cryptosafe` gates)
     - zed/backend/x64_full/x64_peephole.zed
     - zed/backend/x64_full/x64_peephole_ext.zed
-        (post-emit `test` elision, SIB fusion, `@cryptosafe` verbatim skip)
+        (`x64_peephole_ext_stream`, `try_rule_b`, `try_rule_c`, `try_rule_d`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (zero `sorry`, zero `admit`, zero custom `axiom`,

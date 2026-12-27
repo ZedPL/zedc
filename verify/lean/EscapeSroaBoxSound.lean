@@ -8,12 +8,12 @@
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed
         (`optimize_escape_sroa_fn`, `run_sroa_step`, `compact_sroa`)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa_helpers.zed
-        (`match_alloc`, `step_use`, `verify_drops`, `check_slot_steal`,
-         `finish_rc`, `sroa_analyze_box`)
+        (`sroa_match_alloc`, `step_use`, `scan_has_bi_slot`, `rcs_has_dup`,
+         `sroa_analyze_box`)
     - zed/selfhost/stage1_driver/ir_opt_fip_reuse.zed
         (`sroa_bfs_avoid_mask`, `sroa_can_reach_exit_avoid`)
     - zed/selfhost/stage1_driver/rt_shim.c
-        (`S1_KIND_BOX`, `s1_box_alloc`, `s1_box_alloc_rc`, `s1_box_pair`,
+        (`S1_KIND_BOX`, `s1_box_alloc`, `s1_box_pair`,
          `s1_rc_dup`, `s1_rc_drop`, `s1_int_dup`, `s1_int_drop`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),

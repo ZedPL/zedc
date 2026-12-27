@@ -11,7 +11,7 @@
                                                              `s1_pair_enc_from_tagged`, `s1_tagged_mode_enc`)
     - zed/selfhost/stage1_driver/rc_lower.zed               (`emit_box_pair_for_ty`, `emit_load_tagged_pair`)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed     (`optimize_escape_sroa_fn`, `compact_sroa`)
-    - zed/selfhost/stage1_driver/ir_opt_escape_sroa_helpers.zed (`match_alloc`, `step_use`)
+    - zed/selfhost/stage1_driver/ir_opt_escape_sroa_helpers.zed (`sroa_match_alloc`, `step_use`)
     - zed/backend/x64_full/ir_rep_types.zed                 (`PairRcPolicy`, `pair_policy_matches_reps`)
   Module: verify/lean/TaggedUnionScalarizeSound.lean
 

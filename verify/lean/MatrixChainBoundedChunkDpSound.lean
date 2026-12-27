@@ -5,11 +5,11 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/MatrixChainBoundedChunkDpSound.lean
   Mirrors:
-    - zed/lib/math/matrix_chain.zed (`MAX_CHAIN_WINDOW = 50`, `CHAIN_CONST`,
-      `ChainNode`, `ChainPlan`, `IntMat`, `dims_valid`, `left_to_right_chain_ops`,
+    - zed/lib/math/matrix_chain.zed (`MAX_CHAIN_WINDOW`,
+      `ChainNode`, `ChainPlan`, `IntMat`, `left_to_right_chain_ops`,
       `solve_window_dp`, `build_window_tree`, `reduce_one_level`,
-      `plan_matrix_chain_windowed`, `plan_matrix_chain`, `mul_i64_pair`,
-      `eval_i64_node`, `mat_mul_chain_i64`)
+      `plan_matrix_chain_windowed`, `plan_matrix_chain`,
+      `eval_chain_plan_i64`, `mat_mul_chain_i64`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (pure total definitions and constructive/standard-kernel

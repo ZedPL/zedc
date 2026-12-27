@@ -9,10 +9,10 @@
     - zed/selfhost/stage1_driver/ir_opt_devirt.zed (`resolve_target`, `resolve_slot0_load`,
       `resolve_slot0_preds`, `resolve_block_param`, `classify_non_escaping_alloc`,
       `is_clobber_for_base`, `devirt_run`)
-    - zed/selfhost/stage1_driver/lower_closure.zed (`s1_box_pair`, `s1_box_pair_rc`,
+    - zed/selfhost/stage1_driver/lower_closure.zed (`s1_box_pair`, `emit_closure_params_box`,
       slot-0 code pointer + slot-1 captured environment layout)
-    - zed/selfhost/stage1_driver/rt_shim.c (`S1_KIND_PAIR`, `S1_PAIR_NONE`, `S1_PAIR_FIRST`,
-      `S1_PAIR_SECOND`, `S1_PAIR_BOTH`, `s1_box_pair`, `s1_box_pair_rc`, `s1_rc_dup`, `s1_rc_drop`)
+    - zed/selfhost/stage1_driver/rt_shim.c (`S1_KIND_PAIR`, `S1_PAIR_NONE`, `S1_PAIR_W0_RC`,
+      `S1_PAIR_W1_RC`, `S1_PAIR_BOTH_RC`, `s1_box_pair`, `s1_box_pair_rc`, `s1_rc_dup`, `s1_rc_drop`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (zero `sorry`, zero `admit`, zero custom `axiom`,

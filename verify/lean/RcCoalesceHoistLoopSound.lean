@@ -6,7 +6,7 @@
   Module: verify/lean/RcCoalesceHoistLoopSound.lean
   Mirrors:
     - zed/selfhost/stage1_driver/ir_opt_rc_coalesce.zed
-        (`safe_cross`, `scan_pairs`, `rc_has_uncounted_alias`, `optimize_rc_coalesce_fn`)
+        (`can_cross`, `rc_has_uncounted_alias`, `optimize_rc_coalesce_fn`)
     - zed/selfhost/opt/loop_rc_hoist.zed
         (`is_readonly_borrow_prim`, `node_is_readonly_for`, `scan_rc_ops_for`,
          `strip_rc_ops_for`, `cancel_node_dup_drop`, `theta_val_eligible_for_rc_hoist`,

@@ -5,8 +5,10 @@
   Module: verify/lean/BorrowedParamRcElideSound.lean
   Mirrors:
     - zed/selfhost/stage1_driver/rc_borrow_analyze.zed
-      (`init_borrow_mask`, `inst_forces_owned`, `refine_fn_mask`,
-       `rc_infer_borrow_masks`, `plan_fn_rewrite`, `apply_rewrite`)
+      (`init_direct_masks`, `seed_trans_masks`, `refine_fn_masks`,
+       `rc_infer_borrow_masks`, `rc_borrow_analyze_workspace`)
+    - zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed
+      (`plan_fn_rewrite`)
     - zed/selfhost/stage1_driver/rc_pass_live.zed
 
   Pure Lean 4 core (`Init` only — zero Mathlib, zero external imports).

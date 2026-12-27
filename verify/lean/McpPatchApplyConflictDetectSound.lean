@@ -8,7 +8,7 @@
   Mirrors:
     - zed/selfhost/zedc/mcp_patch_rpc.zed (`apply_verified_patch`, `expect_hash` guard)
     - zed/selfhost/zedc_full/cli_stdio_frame.zed (`sync_existing_session_files`, `sync_one_mcp_file`)
-    - zed/selfhost/zedc_full/cli_stdio_rpc.zed (`step_mcp_session_line_synced`, `persist_session_writes`)
+    - zed/selfhost/zedc_full/cli_stdio_rpc.zed (`step_mcp_session_line_synced`, `persist_session_writes_checked`)
     - zed/selfhost/zedc/mcp_lsp_bridge.zed (`sync_virtual_disk_entry` mtime + content-hash sync)
     - zed/selfhost/zedc_full/tests/audit_claude_d24_d22_d23_mcp_sync_yaml_rtg_tests.zed
 

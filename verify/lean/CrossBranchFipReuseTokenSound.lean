@@ -11,7 +11,7 @@
        `scan_fip_sites`, `drop_compat`, `pair_drops_allocs`,
        `compute_path_deltas`, `optimize_fip_reuse_fn`)
     - zed/selfhost/stage1_driver/ir_opt_fip_ext.zed
-      (`hoist_drop_before_alloc`, `find_inline_fip_in_blk`,
+      (`hoist_drop_before_alloc`, `find_same_blk_fip`,
        `fip_reuse_inline_fn`, `fip_rewrite_try_reuse`)
     - zed/selfhost/stage1_driver/ir_opt_fip_splice.zed
       (`fip_slot_masks`, `fip_splice_same_blk`)

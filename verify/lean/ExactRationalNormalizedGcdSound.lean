@@ -6,7 +6,7 @@
   zero `axiom`, zero `admit`, zero `unsafe`, zero `implemented_by`.
 
   Models Zed's exact rational representation (`zed/selfhost/domains/core_rat.zed`,
-  `crates/zed-num/src/rat.rs`):
+  `zed/lib/math/big_rat_exact.zed`):
     struct Rat { num: int, den: int }
   and proves that the canonical reduced-form invariant:
     1. `r.den > 0`

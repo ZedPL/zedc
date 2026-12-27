@@ -4,7 +4,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/SlabFreelistPerceusSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c (`agy6a` slab fast paths):
+    - zed/selfhost/stage1_driver/rt_shim.c (agy6a slab fast paths):
         `S1_NODE_SLAB_CLASSES`, `S1_NODE_SLAB_CAP`,
         `S1_BUF_SLAB_CLASSES`, `S1_BUF_SLAB_CAP`, `S1_BUF_SLAB_BIG_CAP`,
         `S1Slab`, `g_s1_node_hot`, `g_s1_node_slab`, `g_s1_buf_hot`, `g_s1_buf_slab`,

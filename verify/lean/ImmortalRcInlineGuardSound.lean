@@ -10,7 +10,7 @@
         (`S1_RC_IMMORTAL`, `S1_STRICT_MAGIC`, `S1_STRICT_TOMBSTONE`,
          `S1_STRICT_EXIT_CODE`, `g_s1_rt_strict_nz`, `g_s1_slow_flags`,
          `s1_strict_audit_ptr`, `s1_rc_dup`, `s1_rc_dup_slow_mode`,
-         `s1_rc_drop`, `s1_rc_drop_slow_mode`, `s1_rc_drop_dec_rc`)
+         `s1_rc_drop`, `s1_rc_drop_slow_mode`, `s1_rc_drop_iter`, `s1_rc_drop_zero_fast`)
     - zed/backend/x64_full/x64_cold_stubs.zed
         (`fast_emit_rc_dup_inline`, `fast_emit_rc_drop_inline`, `lower_call_fast`)
 

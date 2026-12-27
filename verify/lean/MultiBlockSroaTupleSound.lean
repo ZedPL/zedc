@@ -10,10 +10,10 @@
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed
         (`optimize_escape_sroa_fn`, `run_sroa_step`, `compact_sroa`)
     - zed/selfhost/stage1_driver/ir_opt_sroa_phi_analyze.zed
-        (`PhiEdge`, `PhiPlan`, `sroa_slot_is_im`, `scan_local_edge`,
-         `collect_phi_edges`, `scan_phi_merge`, `sroa_analyze_phi_merge`)
+        (`PhiEdge`, `PhiPlan`, `sroa_slot_is_im`, `sroa_scan_local_edge`,
+         `collect_phi_edges`, `sroa_analyze_phi_merge`)
     - zed/selfhost/stage1_driver/ir_opt_sroa_ext.zed
-        (`emit_phi_edge`, `plan_phi_vreg_map`, `emit_phi_jmp`,
+        (`emit_phi_edge`, `plan_phi_vreg_map`, `emit_jmp_rewired`,
          `rewrite_phi_sroa`, `sroa_run_phi_step`)
     - zed/selfhost/stage1_driver/ir_opt_sroa_rc.zed
         (`sroa_is_non_bi`, `check_slot_steal`, `verify_drops`, `sroa_finish_rc`)

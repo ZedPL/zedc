@@ -6,7 +6,7 @@
   Module: verify/lean/MatchTagUnboxTupleSound.lean
   Mirrors:
     - zed/selfhost/stage1_driver/lower_match.zed
-        (`lower_match_step`, tag-dispatch decision chains, arm narrowing)
+        (`step_match_arm`, tag-dispatch decision chains, arm narrowing)
     - zed/selfhost/stage1_driver/lower_box_tuple.zed
         (`lbt_rt_call`, tuple / tagged-atom payload coercion & unboxing)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed

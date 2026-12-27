@@ -7,8 +7,8 @@
   Module: verify/lean/BlockRecordDotWarningSound.lean
   Mirrors:
     - zed/selfhost/syntax/ast/dot_assign.zed
-        (`da_diag_bare_with_exposed`, `da_diag_branch_exposed_mismatch`,
-         `da_diag_branch_shape_mismatch`, `da_diag_empty_block_value`, `da_diag_dup_def`)
+        (`DotBindMeta`, `dot_bind_meta_plain`, `dot_bind_meta_single`,
+         `dot_bind_meta_any_exposed`, `dot_bind_meta_target_exposed`, `DotAssignTables`)
     - zed/selfhost/check/block_check/analyze_forms.zed
         (Form 1 bare-tail vs Form 2 dot-exposed closed-record synthesis)
     - zed/selfhost/check/block_check/dot_assign.zed

@@ -9,7 +9,7 @@
   Source Reference:
     - zed/backend/arm64_full/lower_ops.zed (`emit_mov_imm64`, `ew_k`)
     - zed/backend/arm64/interval_set.zed (`a64i_movz`, `a64i_movk`, 4-chunk emitter)
-    - zed/backend/abi/inst_arm64.zed (`arm64_encode_word`, `MOVZ`/`MOVK` range & `hw` shift checks)
+    - zed/backend/abi/inst_arm64.zed (`arm64_encode_word`, `ARM_OP`) -- MOVZ/MOVK range & hw shift checks
 
   Formalizes and machine-proves with zero trust (`--trust=0 -DwarningAsError=true`):
     1. AArch64 64-bit GPR architectural state (`RegIdx`, `XZR` semantics, `RegFile`),

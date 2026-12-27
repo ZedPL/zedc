@@ -10,8 +10,7 @@
          `prune_unreachable_blocks`, `merge_single_pred_blocks`,
          `optimize_cfg_simplify_fn`, `@cryptosafe` & `#secret` gates)
     - zed/selfhost/stage1_driver/ir_opt_corr_branch.zed
-        (`invert_cc`, `swap_cc`, `cc_implies`, `add_branch_fact`,
-         `collect_facts`, `match_cmp_fact`, `intrinsic_bounds`,
+        (`cc_implies`, `add_fact`, `collect_facts`, `match_cmp_fact`,
          `eval_var_const_facts`, `eval_cmp_facts`, `eval_cond_in_block`,
          `run_corr_branch_round`, `optimize_corr_branch_fn`)
 

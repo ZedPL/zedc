@@ -7,7 +7,7 @@
   Grounded in:
     - zed/selfhost/stage1_driver/s1_types.zed (`S1Type`, `atom_tag_id`, `s1_union_members_env`, `s1_union_merge`)
     - zed/selfhost/stage1_driver/lower_surface.zed (`lower_map_index` -> `s1_map_index_get`, static `V | #notFound`)
-    - zed/selfhost/stage1_driver/lower_rt.zed (`Map.get` -> `s1_map_get`, static `V | #notFound`)
+    - zed/selfhost/stage1_driver/lower_rt.zed (`lower_map_method` -- Map.get -> static V | #notFound)
     - zed/selfhost/stage1_driver/lower_display.zed (contiguous literal-int display maps marked with aux bit 4)
     - zed/selfhost/stage1_driver/rt_shim.c (`s1_map_get`, `s1_map_index_get` aux & 4u -> oob_tag vs nf_tag)
     - zed/selfhost/stage1_driver/lower_match.zed (`step_match_arm`, static atom-tag classification)
