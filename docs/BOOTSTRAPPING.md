@@ -28,6 +28,8 @@ build/bootstrap/seed_zedc info --json
 
 You can also verify any downloaded release archive independently against `SHA256SUMS.txt` and its cryptographic SLSA (Supply-chain Levels for Software Artifacts) build provenance attestation (`gh attestation verify <archive> --repo ZedPL/zedc`).
 
+> **Pure-Zed Seed Contract:** Self-hosting builds of `main` strictly require a SHA-256-verified pure-Zed `zedc` seed supporting `emit-obj` (supplied via `--bootstrap-bin` / `ZED_BOOTSTRAP_BIN` or `--bootstrap-tag <pure-zed-tag>`). The retired Rust genesis binary has no `emit-obj` subcommand, rejects bare `build --emit-obj` without `--backend pure-zed`, and predates the current `boot_main.zed` module graph.
+
 ---
 
 ## 2. Verify Workspace Formatting, Type Safety, & Formal Lean 4 Soundness
@@ -48,14 +50,25 @@ lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
 Use the verified seed binary (`seed_zedc`) to compile the pure-Zed self-hosting compiler (`zed/selfhost/zedc_full/boot_main.zed`) and link it with the minimal runtime shim (`zed/selfhost/stage1_driver/rt_shim.c` + `zed/selfhost/zedc_full/mcp_tty_bridge.c`, zero `-lm`):
 
 ```bash
-mkdir -p build/bootstrap/{dir_a,dir_b,out}
-cp -R zed/selfhost zed/backend build/bootstrap/dir_a/
-cp -R zed/selfhost zed/backend build/bootstrap/dir_b/
+mkdir -p build/bootstrap/{dir_a/zed,dir_b/zed,out}
+cp -R zed/prelude zed/lib zed/selfhost zed/backend build/bootstrap/dir_a/zed/
+cp -R zed/prelude zed/lib zed/selfhost zed/backend build/bootstrap/dir_b/zed/
 
-# Compile the minimal C runtime shims once (zero -lm)
-cc -O2 -Wall -Wextra -Werror -c zed/selfhost/stage1_driver/rt_shim.c \
+# Emit and compile the 7-line CLI entry stub + minimal C99 runtime shims once (zero -lm)
+cat > build/bootstrap/out/s1_cli_entry.c <<'EOF'
+#include <stdint.h>
+extern void s1_init_argv(int argc, char **argv);
+extern int64_t zed_main(int64_t m);
+int main(int argc, char **argv) {
+    s1_init_argv(argc, argv);
+    return (int)zed_main(0);
+}
+EOF
+cc -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c build/bootstrap/out/s1_cli_entry.c \
+  -o build/bootstrap/out/s1_cli_entry.o
+cc -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c zed/selfhost/stage1_driver/rt_shim.c \
   -o build/bootstrap/out/rt_shim.o
-cc -O2 -Wall -Wextra -Werror -c zed/selfhost/zedc_full/mcp_tty_bridge.c \
+cc -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c zed/selfhost/zedc_full/mcp_tty_bridge.c \
   -o build/bootstrap/out/tty_shim.o
 
 # Seed binary compiles the pure-Zed compiler -> stage2.o -> stage2
@@ -64,6 +77,7 @@ ZED_S1_VERIFY_LIVE_ZERO=1 build/bootstrap/seed_zedc emit-obj \
   build/bootstrap/out/stage2.o
 
 cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/s1_cli_entry.o \
   build/bootstrap/out/stage2.o \
   build/bootstrap/out/rt_shim.o \
   build/bootstrap/out/tty_shim.o \
@@ -86,10 +100,11 @@ Every self-compilation step runs under a completely cleared environment (`env -i
 # Stage 2 compiles the pure-Zed compiler from dir_a -> stage3.o / stage3
 env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1 \
   ./build/bootstrap/out/stage2 emit-obj \
-  build/bootstrap/dir_a/selfhost/zedc_full/boot_main.zed \
+  build/bootstrap/dir_a/zed/selfhost/zedc_full/boot_main.zed \
   build/bootstrap/out/stage3.o
 
 cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/s1_cli_entry.o \
   build/bootstrap/out/stage3.o \
   build/bootstrap/out/rt_shim.o \
   build/bootstrap/out/tty_shim.o \
@@ -98,10 +113,11 @@ cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
 # Stage 3 compiles the identical pure-Zed compiler from dir_b -> stage4.o / stage4
 env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ZED_S1_VERIFY_LIVE_ZERO=1 \
   ./build/bootstrap/out/stage3 emit-obj \
-  build/bootstrap/dir_b/selfhost/zedc_full/boot_main.zed \
+  build/bootstrap/dir_b/zed/selfhost/zedc_full/boot_main.zed \
   build/bootstrap/out/stage4.o
 
 cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/s1_cli_entry.o \
   build/bootstrap/out/stage4.o \
   build/bootstrap/out/rt_shim.o \
   build/bootstrap/out/tty_shim.o \
@@ -164,7 +180,7 @@ Run the built compiler's own checks and tests directly on the target OS/architec
 ./zedc-x86_64-linux test --no-cache --dot-assign zed/tests/syntax/dot_assign_blocks.zed
 
 # Run all 15 pure-Zed selfhost verification suites (95 modules), selfhost_bench_suite (15 modules),
-# pure_zed_gap_closure (11 modules, t01..t11, PortCaps=[]), and pure_zed_pre_retire_parity (25 modules)
+# pure_zed_gap_closure (11 modules, t01..t11, PortCaps=[]), and pure_zed_pre_retire_parity (30 modules)
 for dir in \
   zed/tests/selfhost_suite \
   zed/tests/selfhost_suite_part2 \
@@ -221,7 +237,7 @@ Verify zero ambient SDK, C-compiler, or system-linker reliance:
    A build that attempts to shell out to `gcc`, `clang`, `ld`, `lld`, `link.exe`, Apple `ld64`, `codesign`, or `wasm-ld` fails immediately when `PATH=/nonexistent`.
 2. **Standalone binary hygiene audit:**
    ```bash
-   ./zedc-x86_64-linux check-exe path/to/built_user_binary path/to/source.zed
+   ./zedc-x86_64-linux check-exe path/to/built_user_binary
    readelf -d path/to/built_user_binary   # verify zero DT_RPATH / DT_RUNPATH
    readelf -S path/to/built_user_binary   # verify zero .debug_* sections
    readelf -l path/to/built_user_binary   # verify zero RWX PT_LOAD segments and non-exec GNU_STACK
