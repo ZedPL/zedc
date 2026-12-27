@@ -1,0 +1,440 @@
+//! Wave 153 (`w153_22`) pre-`v0.9.1` concolic fuzzer for `@dense` bit-packed arrays (`PortCaps = []`).
+//!
+//! Differentially & concolically tests `@dense` bit-packed arrays across all 17 widths
+//! `W in {1,2,3,4,5,6,7,9,11,13,15,17,24,31,33,48,63}` with:
+//! 1. Word-granularity reads/writes (unsigned, signed two's-complement, push/pop/slice/bytes roundtrips).
+//! 2. `+1` guard word boundary safety (`rt_packed_dense` + `abi_layout` geometry parity, guard word == 0
+//!    invariance across grow/shrink/dirty-padding imports, and strict 64-bit word range `0 <= w <= 2^64-1`).
+//! 3. Exact `dense_popcount` and canonical structural equality across all constructors & slices.
+//! 4. Cross-ISA (`x86_64`, `aarch64`, `riscv64`, `wasm32`, `rv32`, `cortex_m`, `avr8`) guarded vs unguarded
+//!    negative-control `#oobMemRead` and zero-guard-write verification under `ZED_S1_VERIFY_LIVE_ZERO=1`.
+
+PortCaps = [];
+
+import abi_layout.{DenseBitAddr, dense_elem_addr, packed_backing_bytes, packed_dense_meta};
+import codegen.dense_arch_parity.dense_parity_exec.{
+    DenseParityMem,
+    dense_parity_check_tail_zero,
+    dense_parity_mem_new,
+    dense_parity_mem_new_unguarded,
+    dense_parity_to_le_bytes,
+    exec_parity_plan,
+};
+import codegen.dense_arch_parity.dense_parity_layout.{
+    DenseParityArch,
+    DenseParityErr,
+    dense_needs_guard_word,
+    dense_parity_all_arches,
+    dense_parity_layout,
+};
+import codegen.dense_arch_parity.dense_parity_lower.{
+    lower_parity_read_signed,
+    lower_parity_read_unsigned,
+    lower_parity_write_unique,
+};
+import rt_packed_dense.{
+    DenseArray,
+    DenseErr,
+    dense_alloc_bytes,
+    dense_backing_bytes,
+    dense_backing_words,
+    dense_borrowed_bytes,
+    dense_empty,
+    dense_fits_signed,
+    dense_fits_unsigned,
+    dense_from_array,
+    dense_from_bools,
+    dense_from_bytes,
+    dense_from_raw_bytes,
+    dense_get,
+    dense_get_signed,
+    dense_new,
+    dense_pop,
+    dense_popcount,
+    dense_push,
+    dense_push_signed,
+    dense_raw_bytes,
+    dense_set,
+    dense_set_signed,
+    dense_sign_extend,
+    dense_slice,
+    dense_to_array,
+    dense_width_mask,
+};
+
+local FUZZ_WIDTHS = [1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15, 17, 24, 31, 33, 48, 63];
+
+local BOUNDARY_LENS = [0, 1, 2, 3, 7, 8, 9, 21, 22, 63, 64, 65];
+
+local PARITY_LENS = [1, 2, 7, 21, 65];
+
+local U64_MAX = 18446744073709551615;
+
+local LCG_A = 1103515245;
+
+local LCG_C = 12345;
+
+local LCG_M = 2147483647;
+
+local ALT_A = 0x5555555555555555;
+
+local ALT_B = 0x2AAAAAAAAAAAAAAA;
+
+local BAD_ARR = DenseArray(width: 0, len: -1, words: []);
+
+/// Deterministic 31-bit LCG step (overflow-free in signed 64-bit `int`).
+local rng_next(s: int) -> int = bitAnd(s * LCG_A + LCG_C, LCG_M);
+
+/// Draws a full-range unsigned `w`-bit value (`w in 1..=63`) mixing concolic boundary patterns & LCG bits.
+local draw_val_w(seed: int, w: int, step: int) -> (int, int) {
+    s1 = rng_next(seed);
+    s2 = rng_next(s1);
+    s3 = rng_next(s2);
+    m = dense_width_mask(w);
+    sb = shl(1, w - 1);
+    sel = bitAnd(step, 7);
+    raw = if sel == 0 { 0 } else if sel == 1 { m } else if sel == 2 { sb } else if sel == 3 {
+        if sb > 0 { sb - 1 } else { 0 }
+    } else if sel == 4 { bitAnd(ALT_A, m) } else if sel == 5 { bitAnd(ALT_B, m) } else {
+        bitOr(shl(bitAnd(s1, 0x7FFFFFFF), 32), bitOr(shl(bitAnd(s2, 0xFFFF), 16), bitAnd(s3, 0xFFFF)))
+    };
+    (bitAnd(raw, m), s3)
+}
+
+/// Unwraps a [DenseArray] result, returning sentinel `BAD_ARR` on [DenseErr].
+local unwrap_da(r: DenseArray | DenseErr) -> DenseArray = match r { (e is DenseErr) -> BAD_ARR, a -> a };
+
+/// Independent bit-count oracle for an unsigned `[int]` array masked to `w` bits.
+local ref_popcount_arr(vals: [int], w: int) -> int {
+    m = dense_width_mask(w);
+    loop i {
+        initial .acc = 0;
+        while i < vals.len;
+        v = bitAnd(vals[i] else #outOfBounds -> 0, m);
+        acc' = acc + popcount(v);
+    }.acc
+}
+
+/// Independent two's-complement sign-extension oracle (`w in 1..=63`).
+local ref_sext(u: int, w: int) -> int {
+    sb = shl(1, w - 1);
+    if u >= sb { u - sb - sb } else { u }
+}
+
+/// Checks backing geometry, word range (`0 <= word <= U64_MAX`), tail padding zero, and guard word == 0.
+local check_guard_and_words(arr: DenseArray) -> bool = if arr.len < 0
+    || arr.words.len != dense_backing_words(arr.len, arr.width) { false } else {
+    total_bits = arr.len * arr.width;
+    dw = if total_bits == 0 { 0 } else { shr(total_bits + 63, 6) };
+    words_ok = loop i {
+        initial .ok = true;
+        while i < arr.words.len && ok;
+        wd = arr.words[i] else #outOfBounds -> -1;
+        ok' = wd >= 0 && wd <= U64_MAX && (i < dw || wd == 0);
+    }.ok;
+    rem = bitAnd(total_bits, 63);
+    tail_ok = if dw > 0 && rem > 0 {
+        last_w = arr.words[dw - 1] else #outOfBounds -> -1;
+        bitAnd(last_w, dense_width_mask(rem)) == last_w
+    } else { true };
+    words_ok && tail_ok
+};
+
+/// Checks structural equality between two `[int]` arrays.
+local int_arr_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        va = a[i] else #outOfBounds -> -1;
+        vb = b[i] else #outOfBounds -> -2;
+        ok' = va == vb;
+    }.ok
+};
+
+/// Suite 1: Exact layout & `+1` guard word parity between `rt_packed_dense` and `abi_layout`.
+local test_layout_guard_parity() -> bool = loop wi {
+    initial .ok = true;
+    while wi < FUZZ_WIDTHS.len && ok;
+    w = FUZZ_WIDTHS[wi] else #outOfBounds -> 1;
+    pow2 = bitAnd(w, w - 1) == 0;
+    ok' = match packed_dense_meta(w, wi) {
+        #invalidPackedMeta -> false,
+        pm -> loop li {
+            initial .lok = true;
+            while li < BOUNDARY_LENS.len && lok;
+            n = BOUNDARY_LENS[li] else #outOfBounds -> 0;
+            dw = if n == 0 { 0 } else { shr(n * w + 63, 6) };
+            gw = if n == 0 || pow2 { 0 } else { 1 };
+            bw = dense_backing_words(n, w);
+            ab = dense_alloc_bytes(n, w);
+            abi_b = match packed_backing_bytes(pm, n) { #invalidPackedMeta -> -1, b -> b };
+            addr_ok = if n == 0 { true } else {
+                match dense_elem_addr(w, n - 1) {
+                    #invalidPackedMeta -> false,
+                    (a is DenseBitAddr) -> a.word_idx < dw && (!a.spans_two_words || a.word_idx + 1 < dw),
+                }
+            };
+            lok' = bw == dw + gw && ab == shl(bw, 3) && abi_b == ab && addr_ok;
+        }.lok,
+    };
+}.ok;
+
+/// Helper verifying pack, push, dirty-padding byte imports, popcount, and slice for one width `w`.
+local verify_pack_canon_for_width(w: int, seed: int) -> (bool, int) {
+    n = 67;
+    gen = loop i {
+        initial .vs: [int] = [];
+        initial .s = seed + w * 997;
+        while i < n;
+        (v, ns) = draw_val_w(s, w, i);
+        vs*.push(v);
+        s' = ns;
+    };
+    vals = gen.vs;
+    a_pack = unwrap_da(dense_from_array(w, vals));
+    a_push = loop i {
+        initial .cur = unwrap_da(dense_empty(w));
+        while i < n;
+        cur' = unwrap_da(dense_push(cur, vals[i] else #outOfBounds -> 0));
+    }.cur;
+    raw_b = dense_raw_bytes(a_pack);
+    need_b = dense_backing_bytes(n, w);
+    dirty_b = if need_b > 0 && bitAnd(n * w, 7) != 0 {
+        last_i = need_b - 1;
+        prev = raw_b[last_i] else #outOfBounds -> 0;
+        mask_hi = bitAnd(shl(255, bitAnd(n * w, 7)), 255);
+        raw_b.set(last_i, bitOr(prev, mask_hi)) else #outOfBounds -> raw_b
+    } else { raw_b };
+    a_raw = unwrap_da(dense_from_raw_bytes(w, n, dirty_b));
+    a_bytes = unwrap_da(dense_from_bytes(w, n, dense_borrowed_bytes(a_pack)));
+    ref_pc = ref_popcount_arr(vals, w);
+    canon_ok = check_guard_and_words(a_pack)
+        && check_guard_and_words(a_push)
+        && check_guard_and_words(a_raw)
+        && check_guard_and_words(a_bytes)
+        && dense_popcount(a_pack) == ref_pc
+        && dense_popcount(a_push) == ref_pc
+        && dense_popcount(a_raw) == ref_pc
+        && dense_popcount(a_bytes) == ref_pc
+        && int_arr_eq(a_pack.words, a_push.words)
+        && int_arr_eq(a_pack.words, a_raw.words)
+        && int_arr_eq(a_pack.words, a_bytes.words)
+        && int_arr_eq(dense_to_array(a_pack), vals);
+    sl = unwrap_da(dense_slice(a_pack, 13, 61));
+    sl_ref = vals.slice(13, 61) else #outOfBounds -> [];
+    sl_ok = check_guard_and_words(sl)
+        && dense_popcount(sl) == ref_popcount_arr(sl_ref, w)
+        && int_arr_eq(dense_to_array(sl), sl_ref);
+    (canon_ok && sl_ok, gen.s)
+}
+
+/// Suite 2: Word-granularity packing, popcount, canonical equality, dirty-padding masking, & slices.
+local test_pack_slice_popcount_canon() -> bool = loop wi {
+    initial .ok = true;
+    initial .seed = 1530221;
+    while wi < FUZZ_WIDTHS.len && ok;
+    w = FUZZ_WIDTHS[wi] else #outOfBounds -> 1;
+    (wok, ns) = verify_pack_canon_for_width(w, seed);
+    ok' = wok;
+    seed' = ns;
+}.ok;
+
+/// Helper fuzzing random unsigned/signed set + push + pop drain back to empty for one width `w`.
+local fuzz_rw_push_pop_width(w: int, seed: int) -> (bool, int) {
+    init_n = 41;
+    st = loop i {
+        initial .arr = unwrap_da(dense_new(w, init_n));
+        initial .ref = loop j {
+            initial .o: [int] = [];
+            while j < init_n;
+            o*.push(0);
+        }.o;
+        initial .s = seed + w * 131;
+        initial .lok = true;
+        while i < 96 && lok;
+        s1 = rng_next(s);
+        idx = s1 mod init_n else #divByZero -> 0;
+        (v, s2) = draw_val_w(s1, w, i);
+        arr1 = unwrap_da(dense_set(arr, idx, v));
+        ref1 = ref.set(idx, v) else #outOfBounds -> ref;
+        got_u = dense_get(arr1, idx) else _ -> -1;
+        got_s = dense_get_signed(arr1, idx) else _ -> 0;
+        exp_s = ref_sext(v, w);
+        arr2 = if bitAnd(i, 3) == 0 { unwrap_da(dense_set_signed(arr1, idx, exp_s)) } else { arr1 };
+        arr' = arr2;
+        ref' = ref1;
+        s' = s2;
+        lok' = got_u == v
+            && got_s == exp_s
+            && (dense_get(arr2, idx) else _ -> -1) == v
+            && check_guard_and_words(arr2);
+    };
+    grown = loop k {
+        initial .a = st.arr;
+        initial .r = st.ref;
+        initial .s = st.s;
+        initial .gok = st.lok && int_arr_eq(dense_to_array(st.arr), st.ref);
+        while k < 25 && gok;
+        (v, ns) = draw_val_w(s, w, k + 100);
+        a1 = if bitAnd(k, 1) == 0 { unwrap_da(dense_push(a, v)) } else {
+            unwrap_da(dense_push_signed(a, ref_sext(v, w)))
+        };
+        a' = a1;
+        r' = r.push(v);
+        s' = ns;
+        gok' = check_guard_and_words(a1);
+    };
+    drained = loop k {
+        initial .a = grown.a;
+        initial .dok = grown.gok && dense_popcount(grown.a) == ref_popcount_arr(grown.r, w);
+        while k < grown.r.len && dok;
+        exp_v = grown.r[grown.r.len - 1 - k] else #outOfBounds -> -1;
+        (na, popped, pok) = match dense_pop(a) {
+            (e is DenseErr) -> (BAD_ARR, -1, false),
+            p -> (p[0], p[1], true),
+        };
+        a' = na;
+        dok' = pok && popped == exp_v && check_guard_and_words(na);
+    };
+    (drained.dok && drained.a.len == 0 && drained.a.words.len == 0, grown.s)
+}
+
+/// Suite 3: Concolic random read/write/signed/push/pop mutations with guard-word & zero-corruption checks.
+local test_concolic_rw_push_pop() -> bool = loop wi {
+    initial .ok = true;
+    initial .seed = 2026153;
+    while wi < FUZZ_WIDTHS.len && ok;
+    w = FUZZ_WIDTHS[wi] else #outOfBounds -> 1;
+    (wok, ns) = fuzz_rw_push_pop_width(w, seed);
+    ok' = wok;
+    seed' = ns;
+}.ok;
+
+/// Suite 4: Fail-closed error boundaries (`#invalidWidth`, `#invalidLen`, `#outOfBounds`,
+/// `#valueOutOfRange`).
+local test_fail_closed_boundaries() -> bool {
+    e_w0 = dense_new(0, 4) is #invalidWidth;
+    e_w64 = dense_new(64, 4) is #invalidWidth;
+    e_ln = dense_new(7, -1) is #invalidLen;
+    a7 = unwrap_da(dense_new(7, 5));
+    e_oob = dense_get(a7, -1) is #outOfBounds
+        && dense_get(a7, 5) is #outOfBounds
+        && dense_set(a7, 5, 1) is #outOfBounds;
+    e_vor = dense_set(a7, 0, 128) is #valueOutOfRange
+        && dense_set(a7, 0, -1) is #valueOutOfRange
+        && dense_set_signed(a7, 0, 64) is #valueOutOfRange
+        && dense_set_signed(a7, 0, -65) is #valueOutOfRange;
+    e_rng = dense_slice(a7, 4, 2) is #invalidRange;
+    e_emp = match dense_empty(7) { (e is DenseErr) -> false, empty_a -> dense_pop(empty_a) is #empty };
+    b_arr = dense_from_bools([true, false, true, true, false, true, false, true]);
+    b_ok = check_guard_and_words(b_arr)
+        && dense_popcount(b_arr) == 5
+        && dense_fits_unsigned(127, 7)
+        && !dense_fits_unsigned(128, 7)
+        && dense_fits_signed(-64, 7)
+        && !dense_fits_signed(-65, 7)
+        && dense_sign_extend(127, 7) == -1;
+    a7.len == 5 && e_w0 && e_w64 && e_ln && e_oob && e_vor && e_rng && e_emp && b_ok
+}
+
+/// Helper verifying one `(arch, w, n)` instance for writes, readback, guard isolation, and negative control.
+local verify_arch_instance(arch: DenseParityArch, w: int, n: int, vals: [int]) -> (bool, [int]) {
+    match dense_parity_layout(arch, w, n) {
+        (e is DenseParityErr) -> (false, []),
+        lay -> match dense_parity_mem_new(arch, w, n, 1) {
+            (e is DenseParityErr) -> (false, []),
+            mem0 -> {
+                wr_st = loop idx {
+                    initial .m: DenseParityMem = mem0;
+                    initial .wok = true;
+                    while idx < n && wok;
+                    (nm, step_ok) = match lower_parity_write_unique(lay, idx) {
+                        (e is DenseParityErr) -> (m, false),
+                        wp -> match exec_parity_plan(m, wp, vals[idx] else #outOfBounds -> 0) {
+                            (e is DenseParityErr) -> (m, false),
+                            out -> (out.mem, true),
+                        },
+                    };
+                    m' = nm;
+                    wok' = step_ok;
+                };
+                rd_ok = loop idx {
+                    initial .rok = wr_st.wok;
+                    while idx < n && rok;
+                    exp_u = vals[idx] else #outOfBounds -> 0;
+                    got_u = match lower_parity_read_unsigned(lay, idx) {
+                        (e is DenseParityErr) -> -1,
+                        rp -> match exec_parity_plan(wr_st.m, rp, 0) {
+                            (e is DenseParityErr) -> -1,
+                            out -> out.val,
+                        },
+                    };
+                    got_s = match lower_parity_read_signed(lay, idx) {
+                        (e is DenseParityErr) -> 0,
+                        sp -> match exec_parity_plan(wr_st.m, sp, 0) {
+                            (e is DenseParityErr) -> 0,
+                            out -> out.val,
+                        },
+                    };
+                    rok' = got_u == exp_u && got_s == ref_sext(exp_u, w);
+                }.rok;
+                last_bp = (n - 1) * w;
+                must_trap = dense_needs_guard_word(lay.word_bits, w, n)
+                    && lay.word_bits == 64
+                    && if arch == #x86_64 && w <= 57 { shr(last_bp, 3) + 8 > shl(lay.data_words, 3) } else {
+                        shr(last_bp, 6) + 1 >= lay.data_words
+                    };
+                neg_ok = if !must_trap { true } else {
+                    match dense_parity_mem_new_unguarded(arch, w, n, 1) {
+                        (e is DenseParityErr) -> false,
+                        ug -> match lower_parity_read_unsigned(lay, n - 1) {
+                            (e is DenseParityErr) -> false,
+                            last_rp -> exec_parity_plan(ug, last_rp, 0) is #oobMemRead,
+                        },
+                    }
+                };
+                tz_ok = dense_parity_check_tail_zero(wr_st.m) is #ok;
+                (wr_st.m.guard_writes == 0 && rd_ok && neg_ok && tz_ok, dense_parity_to_le_bytes(wr_st.m))
+            },
+        },
+    }
+}
+
+/// Suite 5: Cross-ISA (`7` arches x `17` widths) guarded vs unguarded negative-control & byte-stream parity.
+local test_cross_isa_guard_word_safety() -> bool {
+    arches = dense_parity_all_arches();
+    loop wi {
+        initial .ok = true;
+        while wi < FUZZ_WIDTHS.len && ok;
+        w = FUZZ_WIDTHS[wi] else #outOfBounds -> 1;
+        ok' = loop li {
+            initial .lok = true;
+            while li < PARITY_LENS.len && lok;
+            n = PARITY_LENS[li] else #outOfBounds -> 1;
+            vals = loop k {
+                initial .vs: [int] = [];
+                initial .s = 9001 + w * 37 + n * 13;
+                while k < n;
+                (v, ns) = draw_val_w(s, w, k);
+                vs*.push(v);
+                s' = ns;
+            }.vs;
+            lok' = loop ai {
+                initial .aok = true;
+                initial .ref_bytes: [int] = [];
+                while ai < arches.len && aok;
+                arch = arches[ai] else #outOfBounds -> #x86_64;
+                (inst_ok, le_b) = verify_arch_instance(arch, w, n, vals);
+                par_ok = if ai == 0 { true } else { int_arr_eq(ref_bytes, le_b) };
+                ref_bytes' = if ai == 0 { le_b } else { ref_bytes };
+                aok' = inst_ok && par_ok;
+            }.aok;
+        }.lok;
+    }.ok
+}
+
+main() -> int = if !test_layout_guard_parity() { 1 } else if !test_pack_slice_popcount_canon() {
+    2
+} else if !test_concolic_rw_push_pop() { 3 } else if !test_fail_closed_boundaries() {
+    4
+} else if !test_cross_isa_guard_word_safety() { 5 } else { 0 };
