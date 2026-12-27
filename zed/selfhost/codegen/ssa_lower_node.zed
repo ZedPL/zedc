@@ -9,52 +9,50 @@ import codegen.s3_core.clif_ir.{
     convert_repr_ir,
     func_val_map_get,
     func_val_map_insert,
+    ir_append_block_param,
+    ir_brif,
+    ir_create_block,
     ir_jump,
     ir_seal_block,
     ir_switch_to_block,
 };
 import codegen.s3_core.error.{CodegenError};
 import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node, module_opt_plan_repr};
-import codegen.s3_core.zir_nav.{s3_else_arms, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+import codegen.s3_core.zir_nav.{
+    s3_branches,
+    s3_else_arms,
+    s3_node_at,
+    s3_node_ins,
+    s3_node_outs,
+    s3_region_at,
+};
 import codegen.ssa_ctrl.{
     append_repr_block_params,
     bind_region_params,
-    emit_direct_apply,
     emit_else_dispatch_skeleton,
     emit_gamma_skeleton,
     emit_theta_skeleton,
     ssa_vals_to_regs,
 };
 import codegen.ssa_ctrl_branch.{emit_theta_cond_branch_with_exit};
-import codegen.ssa_lower_ext.{LowerExtState, lower_lambda_node};
-import codegen.ssa_lower_frame.{emit_box_alloc_zeroed, emit_write_hole_slot};
+import codegen.ssa_lower_ext.{LowerExtState};
 import codegen.ssa_lower_fuel.ledger.{FuelRcLedger, fuel_rc_ledger_after_node, fuel_rc_ledger_before_node};
-import codegen.ssa_lower_par_bool.{ParBoolLowerState, emit_par_bool_dispatch};
-import codegen.ssa_ports.{emit_port_call};
-import codegen.ssa_prim.{emit_const, emit_const_scalar, emit_prim};
+import codegen.ssa_lower_node_leaf.{
+    LowerEnv,
+    LowerSt,
+    NodeCtx,
+    collect_val_reprs,
+    dispatch_leaf_node,
+    lookup_vids,
+};
+import codegen.ssa_lower_par_bool.{ParBoolLowerState, emit_par_bool_dispatch, emit_par_bool_thunk_call};
+import codegen.ssa_prim.{emit_const_scalar};
 import codegen.ssa_share.{ShareLowerIndex, emit_node_promotions};
+import num.error.{int_dec_str};
 import zir.ir.{ZirModule, zir_region_pool_slice};
 import zir.ir_ids.{NodeId, RegionId};
-import zir.ir_ops.{IdSpan, OptRegionId};
+import zir.ir_ops.{IdSpan, OptRegionId, ParBoolOp};
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
-
-/// Immutable per-function lowering environment threaded into recursive subregion lowering.
-local struct LowerEnv {
-    zir: ZirModule,
-    rc: ModuleRcPlan,
-    opt: ModuleOptPlan,
-    share: ShareLowerIndex,
-    atoms: AtomTable,
-    pb: ParBoolLowerState,
-    ctx_reg: int,
-    atoms_reg: int,
-}
-
-/// Mutable lowering accumulator threaded across nodes and nested control-flow regions.
-local struct LowerSt { f: IrFunc, ext: LowerExtState, ledger: FuelRcLedger, hl: bool, hi: bool }
-
-/// Per-node lowering inputs shared across live-node and control-flow dispatch helpers.
-local struct NodeCtx { vmap: FuncValMap, ins: [int], outs: [int], out_repr: ValRepr, depth: int }
 
 /// Invariant context shared across `#elseHandle` handler blocks.
 local struct ElseCtx {
@@ -100,20 +98,6 @@ unpack_entry_vals(raw_ps: [int], p_reprs: [ValRepr]) -> [SsaVal] {
         };
     }.out
 }
-
-/// Looks up [vids] starting at [start] in [vmap], defaulting missing entries to `#unit`.
-local lookup_vids(vmap: FuncValMap, vids: [int], start: int) -> [SsaVal] = loop i {
-    initial .acc: [SsaVal] = [];
-    while start + i < vids.len;
-    acc' = acc.push(match func_val_map_get(vmap, vids[start + i]) { #some(sv) -> sv, #none -> #unit });
-}.acc;
-
-/// Collects planned [ValRepr]s for [vids].
-local collect_val_reprs(opt: ModuleOptPlan, vids: [int]) -> [ValRepr] = loop i {
-    initial .acc: [ValRepr] = [];
-    while i < vids.len;
-    acc' = acc.push(module_opt_plan_repr(opt, vids[i]));
-}.acc;
 
 /// Lowers every scheduled node inside subregion [sub_rid] bound to [arg_vals], yielding its result values.
 local lower_subregion(
@@ -279,6 +263,124 @@ local lower_else_handle_node(
     }
 }
 
+/// Lowers `full_scan == true` `ParBool` branches eagerly and combines them via `emit_par_bool_dispatch`.
+local lower_par_bool_full_scan(
+    env: LowerEnv,
+    op: ParBoolOp,
+    br_ids: [RegionId],
+    fwd_vals: [SsaVal],
+    nc: NodeCtx,
+    st0: LowerSt,
+) -> #ok((LowerSt, [SsaVal])) | #err(CodegenError) {
+    ev = loop i {
+        initial .cur = st0;
+        initial .vals: [SsaVal] = [];
+        initial .err: #none | #some(CodegenError) = #none;
+        while i < br_ids.len && err is #none;
+        match lower_subregion(env, br_ids[i], fwd_vals, nc.vmap, cur, nc.depth) {
+            #err(e) -> {
+                err' = #some(e);
+            },
+            #ok((nst, rvs)) -> {
+                cur' = nst;
+                vals*.push(if rvs.len > 0 then rvs[0] else #unit);
+            },
+        };
+    };
+    match ev.err {
+        #some(e) -> #err(e),
+        #none -> {
+            (f1, sv) = emit_par_bool_dispatch(
+                ev.cur.f,
+                env.ctx_reg,
+                op,
+                true,
+                ev.vals,
+                br_ids.len,
+                nc.out_repr,
+                false,
+            );
+            #ok((ev.cur with { f = f1 }, [sv]))
+        },
+    }
+}
+
+/// Lowers inline short-circuit `ParBool` branches into structured short-circuiting basic blocks.
+local lower_par_bool_short_circuit(
+    env: LowerEnv,
+    op: ParBoolOp,
+    br_ids: [RegionId],
+    fwd_vals: [SsaVal],
+    nc: NodeCtx,
+    st0: LowerSt,
+) -> #ok((LowerSt, [SsaVal])) | #err(CodegenError) {
+    (f0, merge_blk) = ir_create_block(st0.f);
+    (f1, res_b) = ir_append_block_param(f0, merge_blk, #i8);
+    sc = loop i {
+        initial .cur = st0 with { f = f1 };
+        initial .err: #none | #some(CodegenError) = #none;
+        while i < br_ids.len && err is #none;
+        match lower_subregion(env, br_ids[i], fwd_vals, nc.vmap, cur, nc.depth) {
+            #err(e) -> {
+                err' = #some(e);
+            },
+            #ok((nst, rvs)) -> {
+                bsv = if rvs.len > 0 then rvs[0] else #unit;
+                (fb, bool_sv) = convert_repr_ir(nst.f, bsv, #unboxedBool);
+                br_b = match bool_sv { #boolReg(x) -> x, _ -> 0 };
+                if i + 1 == br_ids.len {
+                    cur' = nst with { f = ir_jump(fb, merge_blk, [br_b]) };
+                } else {
+                    (fc, next_blk) = ir_create_block(fb);
+                    fd = match op {
+                        #and -> ir_brif(fc, br_b, next_blk, [], merge_blk, [br_b]),
+                        #or -> ir_brif(fc, br_b, merge_blk, [br_b], next_blk, []),
+                    };
+                    cur' = nst with { f = ir_seal_block(ir_switch_to_block(fd, next_blk), next_blk) };
+                };
+            },
+        };
+    };
+    match sc.err {
+        #some(e) -> #err(e),
+        #none -> {
+            fm = ir_seal_block(ir_switch_to_block(sc.cur.f, merge_blk), merge_blk);
+            (fout, sv) = convert_repr_ir(fm, #boolReg(res_b), nc.out_repr);
+            #ok((sc.cur with { f = fout }, [sv]))
+        },
+    }
+}
+
+/// Lowers `NodeKind::ParBool` via outlined thunk pointers, eager full-scan, or short-circuit CFG.
+local lower_par_bool_node(
+    env: LowerEnv,
+    nid: NodeId,
+    op: ParBoolOp,
+    full_scan: bool,
+    brs: IdSpan,
+    nc: NodeCtx,
+    st0: LowerSt,
+) -> #ok((LowerSt, [SsaVal])) | #err(CodegenError) {
+    br_ids = s3_branches(env.zir, brs);
+    fwd_vals = lookup_vids(nc.vmap, nc.ins, 0);
+    if !full_scan && env.pb.by_node.contains(nid) {
+        meta_idx = env.pb.by_node.get(nid) else #notFound -> @sentinel 0;
+        meta = env.pb.list[meta_idx];
+        env_vals = lookup_vids(nc.vmap, meta.env_values, 0);
+        lane_syms = loop i {
+            initial .acc: [Utf8String] = [];
+            while i < meta.lanes.len;
+            acc*.push("zed_par_bool_" ++ int_dec_str(meta.node) ++ "_" ++ int_dec_str(i));
+        }.acc;
+        (f1, sv) = emit_par_bool_thunk_call(st0.f, env.ctx_reg, op, env_vals, lane_syms, nc.out_repr);
+        #ok((st0 with { f = f1 }, [sv]))
+    } else if full_scan { lower_par_bool_full_scan(env, op, br_ids, fwd_vals, nc, st0) } else if br_ids.len
+        == 0 {
+        (f1, sv) = emit_par_bool_dispatch(st0.f, env.ctx_reg, op, false, [], 0, nc.out_repr, false);
+        #ok((st0 with { f = f1 }, [sv]))
+    } else { lower_par_bool_short_circuit(env, op, br_ids, fwd_vals, nc, st0) }
+}
+
 /// Lowers one control-flow node (`Gamma`, `Theta`, `ElseHandle`, `ParBool`).
 local lower_ctrl_node(env: LowerEnv, nid: NodeId, nc: NodeCtx, st0: LowerSt) -> #ok((LowerSt, [SsaVal]))
     | #err(CodegenError) {
@@ -290,121 +392,8 @@ local lower_ctrl_node(env: LowerEnv, nid: NodeId, nc: NodeCtx, st0: LowerSt) -> 
         },
         #theta(body_rid) -> lower_theta_node(env, body_rid, nc, st0, orps),
         #elseHandle(body_rid, arms, def_arm) -> lower_else_handle_node(env, body_rid, arms, def_arm, nc, st0),
-        #parBool(op, full_scan, brs) -> {
-            (nf, sv) = emit_par_bool_dispatch(
-                st0.f,
-                env.ctx_reg,
-                op,
-                full_scan,
-                [],
-                brs.len,
-                nc.out_repr,
-                env.pb.by_node.contains(nid),
-            );
-            #ok((st0 with { f = nf }, [sv]))
-        },
+        #parBool(op, full_scan, brs) -> lower_par_bool_node(env, nid, op, full_scan, brs, nc, st0),
         _ -> #ok((st0, [#unit])),
-    }
-}
-
-/// Lowers call, closure, port-call, or structured control-flow nodes.
-local lower_call_or_ctrl(env: LowerEnv, nid: NodeId, nc: NodeCtx, st0: LowerSt) -> #ok((LowerSt, [SsaVal]))
-    | #err(CodegenError) = match s3_node_at(env.zir, nid).kind {
-    #apply(#direct(cfid)) -> {
-        (nf, svs) = emit_direct_apply(
-            st0.f,
-            env.zir,
-            env.opt,
-            nc.vmap,
-            env.ctx_reg,
-            cfid,
-            nc.ins,
-            nc.outs,
-            -1,
-        );
-        #ok((st0 with { f = nf }, svs))
-    },
-    #apply(#indirect) -> {
-        (nf, svs) = emit_direct_apply(st0.f, env.zir, env.opt, nc.vmap, env.ctx_reg, 0, nc.ins, nc.outs, -1);
-        #ok((st0 with { f = nf, hi = true }, svs))
-    },
-    #lambda(_, arity, _) -> {
-        (fa, ex2, sv) = lower_lambda_node(
-            st0.f,
-            st0.ext,
-            nc.vmap,
-            env.ctx_reg,
-            env.atoms_reg,
-            nid,
-            nid,
-            arity,
-            nc.ins,
-        );
-        #ok((st0 with { f = fa, ext = ex2, hl = true }, [sv]))
-    },
-    #portCall(port, pop) -> match emit_port_call(
-        st0.f,
-        env.zir,
-        env.opt,
-        env.share,
-        env.atoms,
-        nc.vmap,
-        env.ctx_reg,
-        env.atoms_reg,
-        port,
-        pop,
-        nc.ins,
-        nc.outs,
-    ) {
-        #err(e) -> #err(e),
-        #ok((nf, svs)) -> #ok((st0 with { f = nf }, svs)),
-    },
-    _ -> lower_ctrl_node(env, nid, nc, st0),
-};
-
-/// Dispatches one live non-const-folded node [nid] inside [lower_node_inner].
-local dispatch_live_node(env: LowerEnv, rid: RegionId, nid: NodeId, nc: NodeCtx, st0: LowerSt) -> #ok(
-    (LowerSt, [SsaVal]),
-)
-    | #err(CodegenError) {
-    nopt = module_opt_plan_node(env.opt, nid);
-    match s3_node_at(env.zir, nid).kind {
-        #constVal(cid) -> match emit_const(st0.f, env.zir, env.ctx_reg, env.atoms_reg, cid, nc.out_repr) {
-            #err(e) -> #err(e),
-            #ok((nf, sv)) -> #ok((st0 with { f = nf }, [sv])),
-        },
-        #loadParam(idx) -> {
-            rps = s3_region_at(env.zir, rid).params;
-            pv = if idx >= 0 && idx < rps.len then rps[idx] else -1;
-            sv = match func_val_map_get(nc.vmap, pv) { #some(v) -> v, #none -> #unit };
-            (nf, cv) = convert_repr_ir(st0.f, sv, nc.out_repr);
-            #ok((st0 with { f = nf }, [cv]))
-        },
-        #returnNode -> #ok((st0, [])),
-        #prim(#boxAllocZeroed) -> {
-            (nf, sv) = emit_box_alloc_zeroed(st0.f, nc.vmap, env.ctx_reg, env.atoms_reg, nc.ins);
-            #ok((st0 with { f = nf }, [sv]))
-        },
-        #prim(#writeHoleSlot) -> {
-            (nf, sv) = emit_write_hole_slot(st0.f, nc.vmap, env.ctx_reg, env.atoms_reg, nc.ins);
-            #ok((st0 with { f = nf }, [sv]))
-        },
-        #prim(op) -> match emit_prim(
-            st0.f,
-            env.rc,
-            nc.vmap,
-            env.ctx_reg,
-            env.atoms_reg,
-            nid,
-            op,
-            nc.ins,
-            nopt,
-            nc.out_repr,
-        ) {
-            #err(e) -> #err(e),
-            #ok((nf, sv)) -> #ok((st0 with { f = nf }, [sv])),
-        },
-        _ -> lower_call_or_ctrl(env, nid, nc, st0),
     }
 }
 
@@ -431,7 +420,11 @@ local lower_node_inner(
                 (nf, sv) = emit_const_scalar(st_pre.f, cs, out_repr);
                 #ok((st_pre with { f = nf }, [sv]))
             },
-            #none -> dispatch_live_node(env, rid, nid, nc, st_pre),
+            #none -> match dispatch_leaf_node(env, rid, nid, nc, st_pre) {
+                #ctrl -> lower_ctrl_node(env, nid, nc, st_pre),
+                #err(e) -> #err(e),
+                #ok(res) -> #ok(res),
+            },
         };
         match step_res {
             #err(e) -> #err(e),

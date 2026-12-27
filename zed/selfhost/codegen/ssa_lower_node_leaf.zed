@@ -1,0 +1,164 @@
+//! Shared lowering context types and non-control-flow leaf node dispatch backing `codegen.ssa_lower_node`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower.rs
+
+import codegen.s3_core.abi.{AtomTable, SsaVal, ValRepr};
+import codegen.s3_core.clif_ir.{FuncValMap, IrFunc, convert_repr_ir, func_val_map_get};
+import codegen.s3_core.error.{CodegenError};
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node, module_opt_plan_repr};
+import codegen.s3_core.zir_nav.{s3_node_at, s3_region_at};
+import codegen.ssa_ctrl.{emit_direct_apply};
+import codegen.ssa_lower_ext.{LowerExtState, lower_ext_lambda_func_id, lower_lambda_node};
+import codegen.ssa_lower_frame.{emit_box_alloc_zeroed, emit_write_hole_slot};
+import codegen.ssa_lower_fuel.ledger.{FuelRcLedger};
+import codegen.ssa_lower_par_bool.{ParBoolLowerState};
+import codegen.ssa_ports.{emit_port_call};
+import codegen.ssa_prim.{emit_const, emit_prim};
+import codegen.ssa_share.{ShareLowerIndex};
+import codegen.tail_return_indirect.{emit_indirect_apply};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Immutable per-function lowering environment threaded into recursive subregion lowering.
+struct LowerEnv {
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    opt: ModuleOptPlan,
+    share: ShareLowerIndex,
+    atoms: AtomTable,
+    pb: ParBoolLowerState,
+    ctx_reg: int,
+    atoms_reg: int,
+}
+
+/// Mutable lowering accumulator threaded across nodes and nested control-flow regions.
+struct LowerSt { f: IrFunc, ext: LowerExtState, ledger: FuelRcLedger, hl: bool, hi: bool }
+
+/// Per-node lowering inputs shared across leaf and control-flow dispatch helpers.
+struct NodeCtx { vmap: FuncValMap, ins: [int], outs: [int], out_repr: ValRepr, depth: int }
+
+/// Looks up [vids] starting at [start] in [vmap], defaulting missing entries to `#unit`.
+lookup_vids(vmap: FuncValMap, vids: [int], start: int) -> [SsaVal] = loop i {
+    initial .acc: [SsaVal] = [];
+    while start + i < vids.len;
+    acc' = acc.push(match func_val_map_get(vmap, vids[start + i]) { #some(sv) -> sv, #none -> #unit });
+}.acc;
+
+/// Collects planned [ValRepr]s for [vids].
+collect_val_reprs(opt: ModuleOptPlan, vids: [int]) -> [ValRepr] = loop i {
+    initial .acc: [ValRepr] = [];
+    while i < vids.len;
+    acc' = acc.push(module_opt_plan_repr(opt, vids[i]));
+}.acc;
+
+/// Dispatches non-control-flow call, closure, or port-call nodes, returning `#ctrl` for structured CFG nodes.
+local dispatch_leaf_call(env: LowerEnv, nid: NodeId, nc: NodeCtx, st0: LowerSt) -> #ctrl
+    | #ok((LowerSt, [SsaVal]))
+    | #err(CodegenError) = match s3_node_at(env.zir, nid).kind {
+    #apply(#direct(cfid)) -> {
+        (nf, svs) = emit_direct_apply(
+            st0.f,
+            env.zir,
+            env.opt,
+            nc.vmap,
+            env.ctx_reg,
+            cfid,
+            nc.ins,
+            nc.outs,
+            -1,
+        );
+        #ok((st0 with { f = nf }, svs))
+    },
+    #apply(#indirect) -> {
+        (fa, sv) = emit_indirect_apply(
+            st0.f,
+            env.zir,
+            env.share,
+            env.atoms,
+            nc.vmap,
+            env.ctx_reg,
+            nc.ins,
+            nc.out_repr,
+        );
+        #ok((st0 with { f = fa, hi = true }, [sv]))
+    },
+    #lambda(_, arity, _) -> {
+        lam_fn_id = lower_ext_lambda_func_id(env.zir, st0.ext, nid);
+        (fa, ex2, sv) = lower_lambda_node(
+            st0.f,
+            st0.ext,
+            nc.vmap,
+            env.ctx_reg,
+            env.atoms_reg,
+            nid,
+            lam_fn_id,
+            arity,
+            nc.ins,
+        );
+        #ok((st0 with { f = fa, ext = ex2, hl = true }, [sv]))
+    },
+    #portCall(port, pop) -> match emit_port_call(
+        st0.f,
+        env.zir,
+        env.opt,
+        env.share,
+        env.atoms,
+        nc.vmap,
+        env.ctx_reg,
+        env.atoms_reg,
+        port,
+        pop,
+        nc.ins,
+        nc.outs,
+    ) {
+        #err(e) -> #err(e),
+        #ok((nf, svs)) -> #ok((st0 with { f = nf }, svs)),
+    },
+    _ -> #ctrl,
+};
+
+/// Dispatches one live non-control-flow leaf node [nid], or returns `#ctrl` for recursive control flow.
+dispatch_leaf_node(env: LowerEnv, rid: RegionId, nid: NodeId, nc: NodeCtx, st0: LowerSt) -> #ctrl
+    | #ok((LowerSt, [SsaVal]))
+    | #err(CodegenError) {
+    nopt = module_opt_plan_node(env.opt, nid);
+    match s3_node_at(env.zir, nid).kind {
+        #constVal(cid) -> match emit_const(st0.f, env.zir, env.ctx_reg, env.atoms_reg, cid, nc.out_repr) {
+            #err(e) -> #err(e),
+            #ok((nf, sv)) -> #ok((st0 with { f = nf }, [sv])),
+        },
+        #loadParam(idx) -> {
+            rps = s3_region_at(env.zir, rid).params;
+            pv = if idx >= 0 && idx < rps.len then rps[idx] else -1;
+            sv = match func_val_map_get(nc.vmap, pv) { #some(v) -> v, #none -> #unit };
+            (nf, cv) = convert_repr_ir(st0.f, sv, nc.out_repr);
+            #ok((st0 with { f = nf }, [cv]))
+        },
+        #returnNode -> #ok((st0, [])),
+        #prim(#boxAllocZeroed) -> {
+            (nf, sv) = emit_box_alloc_zeroed(st0.f, nc.vmap, env.ctx_reg, env.atoms_reg, nc.ins);
+            #ok((st0 with { f = nf }, [sv]))
+        },
+        #prim(#writeHoleSlot) -> {
+            (nf, sv) = emit_write_hole_slot(st0.f, nc.vmap, env.ctx_reg, env.atoms_reg, nc.ins);
+            #ok((st0 with { f = nf }, [sv]))
+        },
+        #prim(op) -> match emit_prim(
+            st0.f,
+            env.rc,
+            nc.vmap,
+            env.ctx_reg,
+            env.atoms_reg,
+            nid,
+            op,
+            nc.ins,
+            nopt,
+            nc.out_repr,
+        ) {
+            #err(e) -> #err(e),
+            #ok((nf, sv)) -> #ok((st0 with { f = nf }, [sv])),
+        },
+        _ -> dispatch_leaf_call(env, nid, nc, st0),
+    }
+}

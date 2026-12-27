@@ -36,6 +36,7 @@ EXPECTED_FAIL_MANIFEST=""
 SKIP_MANIFEST=""
 MANIFEST_JSON_OUT=""
 REACHABILITY_ALLOWLIST=""
+UNRUN_MAINS_ALLOWLIST=""
 REACHABILITY_ROOT=""
 EXIT_CODES_DIR=""
 TARGET_ID=""
@@ -160,7 +161,10 @@ Options:
   --reachability-allowlist <f>     Newline-separated list of accepted unreachable repo-relative paths
   --strict-reachability            Exit non-zero if ANY non-test stage1_driver/*.zed is unreachable
   --report-unrun-mains             Report zed/tests/*.zed files with numeric main() not
-                                   imported elsewhere and lacking *_rtg_tests.zed (T225).
+                                   imported elsewhere and lacking *_rtg_tests.zed (T225/T397);
+                                   fails closed unless every reported file is listed in
+                                   --unrun-mains-allowlist and no *_rtg_tests.zed duplicate exists.
+  --unrun-mains-allowlist <f>      Newline-separated list of known unrun-main exception paths.
   --check-t224-probes              Run literal S409/S410/C129 compiler probes (T224);
                                    fails until all three compiler faults are repaired.
   --check-exit-codes               Fail-closed audit of zed/lib test main() exit codes (0 pass, 1..125 fail)
@@ -366,14 +370,31 @@ assert_rtg_test_file_hygiene() {
 }
 
 report_unrun_zed_tests_mains() {
+  local fail_on_unlisted="${1:-1}"
   cd "$REPO_ROOT"
-  python3 - <<'PY'
+  if [ -n "$UNRUN_MAINS_ALLOWLIST" ] && [ ! -f "$UNRUN_MAINS_ALLOWLIST" ]; then
+    die "unrun-mains allowlist file not found: $UNRUN_MAINS_ALLOWLIST"
+  fi
+  python3 - "$fail_on_unlisted" "$UNRUN_MAINS_ALLOWLIST" <<'PY'
 import glob
 import os
 import re
+import sys
+
+fail_on_unlisted = sys.argv[1] == "1"
+allowlist_path = sys.argv[2]
+
+allowed = set()
+if allowlist_path:
+    with open(allowlist_path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                allowed.add(line.replace(os.sep, "/"))
 
 all_tests = sorted(glob.glob(os.path.join("zed", "tests", "**", "*.zed"), recursive=True))
 all_repo = sorted(glob.glob(os.path.join("zed", "**", "*.zed"), recursive=True))
+test_set = set(p.replace(os.sep, "/") for p in all_tests)
 
 import_re = re.compile(r'^\s*import\s+([A-Za-z0-9_.]+)', re.M)
 imported_stems = set()
@@ -389,8 +410,10 @@ main_re = re.compile(
 )
 
 unrun = []
+duplicates = []
 for path in all_tests:
-    base = os.path.basename(path)
+    norm = path.replace(os.sep, "/")
+    base = os.path.basename(norm)
     if base.endswith("_rtg_tests.zed"):
         continue
     stem = os.path.splitext(base)[0]
@@ -398,11 +421,29 @@ for path in all_tests:
         continue
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         if main_re.search(fh.read()):
-            unrun.append(path.replace(os.sep, "/"))
+            unrun.append(norm)
+            twin = os.path.join(os.path.dirname(norm), stem + "_rtg_tests.zed").replace(os.sep, "/")
+            if twin in test_set:
+                duplicates.append((norm, twin))
 
 print(f"=== Unrun zed/tests/ files with numeric main() lacking *_rtg_tests.zed ({len(unrun)}) ===")
 for item in unrun:
     print(f"  UNRUN_MAIN  {item}")
+
+for dup, twin in duplicates:
+    print(f"  UNRUN_DUPLICATE_OF_RTG  {dup} (duplicates {twin})", file=sys.stderr)
+
+if fail_on_unlisted:
+    unexpected = [item for item in unrun if item not in allowed]
+    if duplicates or unexpected:
+        for item in unexpected:
+            print(f"  UNRUN_MAIN_UNEXPECTED  {item}", file=sys.stderr)
+        print(
+            f"ERROR: --report-unrun-mains found {len(unexpected)} unlisted unrun main(s) "
+            f"and {len(duplicates)} duplicate(s) of *_rtg_tests.zed (T397)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 PY
 }
 
@@ -725,7 +766,7 @@ run_list_counts() {
   done < <(find zed/tests -type d | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/tests/"
   printf '  SUBTOTAL zed/tests/: %d files across %d leaf directories\n' "$suite_total" "$dir_count"
-  report_unrun_zed_tests_mains
+  report_unrun_zed_tests_mains 0
   grand_total=$((grand_total + suite_total))
 
   echo "=== [2/5] zed/selfhost/**/tests/ (+ package *_test.zed / *_tests.zed / tests.zed) ==="
@@ -3766,6 +3807,11 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --report-unrun-mains) MODE_REPORT_UNRUN_MAINS=1; shift ;;
+    --unrun-mains-allowlist)
+      [ $# -ge 2 ] || die "--unrun-mains-allowlist requires an argument"
+      UNRUN_MAINS_ALLOWLIST="$(resolve_caller_path "$2")"
+      shift 2
+      ;;
     --check-t224-probes) MODE_CHECK_T224_PROBES=1; shift ;;
     --check-exit-codes) MODE_CHECK_EXIT_CODES=1; shift ;;
     --exit-codes-dir)
@@ -3825,6 +3871,6 @@ fi
 [ "$MODE_RUN_RTG" -eq 1 ] && run_rtg_tests
 [ "$MODE_CHECK_REACHABILITY" -eq 1 ] && run_check_reachability
 [ "$MODE_CHECK_EXIT_CODES" -eq 1 ] && run_check_exit_codes
-[ "$MODE_REPORT_UNRUN_MAINS" -eq 1 ] && report_unrun_zed_tests_mains
+[ "$MODE_REPORT_UNRUN_MAINS" -eq 1 ] && report_unrun_zed_tests_mains 1
 [ "$MODE_CHECK_T224_PROBES" -eq 1 ] && run_t224_compiler_probes
 exit 0

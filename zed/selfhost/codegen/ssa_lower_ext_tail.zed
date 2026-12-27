@@ -1,0 +1,368 @@
+//! Tail-call argument lambda reachability analysis backing `codegen.ssa_lower_ext`.
+//!
+//! Mirrors: crates/zed-codegen/src/tail_borrow.rs (`disable_tail_arg_lambdas`)
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_node};
+import codegen.s3_core.zir_nav.{
+    s3_branches,
+    s3_else_arms,
+    s3_func_at,
+    s3_node_at,
+    s3_node_ins,
+    s3_node_outs,
+    s3_push_child_regions,
+    s3_region_at,
+    s3_vdef_at,
+};
+import codegen.ssa_lower_fuel.scc.{FuelSccPlan};
+import codegen.tail_borrow.{TailBorrowPlan, can_direct_tail_call, can_indirect_tail_call};
+import codegen.tail_call.{FuncTailPlan, analyze_func_tail_calls, func_tail_plan_is_self_tail};
+import ds.id.{set_bool};
+import zir.arr.{contains_int};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Returns `true` iff every op in [ops] is a pure non-output drop.
+local ops_only_non_out_drops(ops: [RcOp], outs: [ValueId]) -> bool = loop i {
+    initial .ok = true;
+    while i < ops.len && ok;
+    ok' = match ops[i] {
+        #drop(v) -> !contains_int(outs, v),
+        #dropResidual(v, _) -> !contains_int(outs, v),
+        _ -> false,
+    };
+}.ok;
+
+/// Finds the tail-position node of [rid] using verified [rc] and optional [opt].
+local tail_node_with_rc(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    opt_opt: #none | #some(ModuleOptPlan),
+    rid: RegionId,
+) -> #none | #some(NodeId) = match rc_plan_region(rc, rid) {
+    #none -> #none,
+    #some(rp) -> {
+        cand = loop {
+            initial idx = rp.node_order.len - 1;
+            initial .hit: #none | #some(NodeId) = #none;
+            while idx >= 0 && hit is #none;
+            nid = rp.node_order[idx];
+            dead = match opt_opt { #some(o) -> module_opt_plan_node(o, nid).is_dead, #none -> false };
+            hit' = if !dead then #some(nid) else hit;
+            idx' = idx - 1;
+        }.hit;
+        match cand {
+            #none -> #none,
+            #some(nid) -> {
+                outs = s3_node_outs(zir, nid);
+                post = match rc_plan_node(rc, nid) { #some(no) -> no.post, #none -> [] };
+                if outs == s3_region_at(zir, rid).results
+                    && ops_only_non_out_drops(post, outs)
+                    && ops_only_non_out_drops(rp.exit_ops, outs) { #some(nid) } else { #none }
+            },
+        }
+    },
+};
+
+/// Finds the structural tail-position node of [rid] when no `ModuleRcPlan` is available.
+local tail_node_structural(zir: ZirModule, rid: RegionId) -> #none | #some(NodeId) {
+    reg = s3_region_at(zir, rid);
+    cand = loop {
+        initial idx = reg.nodes.len - 1;
+        initial .hit: #none | #some(NodeId) = #none;
+        while idx >= 0 && hit is #none;
+        nid = reg.nodes[idx];
+        hit' = if nid >= 0 && nid < zir.nodes.len && !(s3_node_at(zir, nid).kind is #returnNode) {
+            #some(nid)
+        } else { hit };
+        idx' = idx - 1;
+    }.hit;
+    match cand {
+        #none -> #none,
+        #some(nid) -> if s3_node_outs(zir, nid) == reg.results then #some(nid) else #none,
+    }
+}
+
+/// Immutable analysis context threaded through tail-apply scanning.
+local struct TailScanCtx {
+    zir: ZirModule,
+    rc_opt: #none | #some(ModuleRcPlan),
+    opt_opt: #none | #some(ModuleOptPlan),
+    borrow_opt: #none | #some(TailBorrowPlan),
+    fuel_scc_opt: #none | #some(FuelSccPlan),
+}
+
+/// Checks whether tail-position direct apply [nid] to [tfid] lowers as a tail call.
+local direct_tail_ok(
+    sc: TailScanCtx,
+    self_plan: #none | #some(FuncTailPlan),
+    caller_fid: #none | #some(FuncId),
+    root_res: [ValueId],
+    nid: NodeId,
+    tfid: FuncId,
+) -> bool {
+    ins = s3_node_ins(sc.zir, nid);
+    outs = s3_node_outs(sc.zir, nid);
+    match (self_plan, sc.rc_opt, sc.borrow_opt) {
+        (#some(sp), #some(rc), #some(br)) -> func_tail_plan_is_self_tail(sp, nid)
+            || can_direct_tail_call(
+                sc.zir,
+                rc,
+                sc.opt_opt,
+                br,
+                sc.fuel_scc_opt,
+                caller_fid,
+                root_res,
+                nid,
+                tfid,
+                ins,
+                outs,
+            ),
+        (_, #some(rc), #some(br)) -> can_direct_tail_call(
+            sc.zir,
+            rc,
+            sc.opt_opt,
+            br,
+            sc.fuel_scc_opt,
+            caller_fid,
+            root_res,
+            nid,
+            tfid,
+            ins,
+            outs,
+        ),
+        _ -> true,
+    }
+}
+
+/// Appends [items] onto [dst] in order.
+local push_all_ints(dst: [int], items: [int]) -> [int] = loop i {
+    initial .acc = dst;
+    while i < items.len;
+    acc*.push(items[i]);
+}.acc;
+
+/// Collects all tail-position apply `NodeId`s reachable from [root_rid] (self, direct cross-fn, and
+/// indirect).
+local collect_tail_applies_in_root(
+    sc: TailScanCtx,
+    caller_fid: #none | #some(FuncId),
+    root_rid: RegionId,
+) -> Map(int, bool) {
+    zir = sc.zir;
+    root_res = s3_region_at(zir, root_rid).results;
+    self_plan = match (caller_fid, sc.rc_opt, sc.opt_opt) {
+        (#some(fid), #some(rc), #some(opt)) -> #some(analyze_func_tail_calls(zir, rc, opt, fid, root_rid)),
+        _ -> #none,
+    };
+    loop {
+        initial .work: [RegionId] = [root_rid];
+        initial .vis: Set(int) = Set();
+        initial .applies: Map(int, bool) = Map();
+        while work.len > 0;
+        (rest, rid) = work.pop();
+        if vis.contains(rid) || rid < 0 || rid >= zir.regions.len {
+            work' = rest;
+        } else {
+            vis' = vis.insert(rid);
+            tail_opt = match sc.rc_opt {
+                #some(rc) -> tail_node_with_rc(zir, rc, sc.opt_opt, rid),
+                #none -> tail_node_structural(zir, rid),
+            };
+            match tail_opt {
+                #none -> {
+                    work' = rest;
+                },
+                #some(nid) -> match s3_node_at(zir, nid).kind {
+                    #apply(#direct(tfid)) -> {
+                        applies' = if direct_tail_ok(sc, self_plan, caller_fid, root_res, nid, tfid) {
+                            applies.set(nid, true)
+                        } else { applies };
+                        work' = rest;
+                    },
+                    #apply(#indirect) -> {
+                        ok = match sc.opt_opt {
+                            #some(_) -> can_indirect_tail_call(
+                                sc.opt_opt,
+                                sc.fuel_scc_opt,
+                                caller_fid,
+                                root_res,
+                                s3_node_ins(zir, nid),
+                                s3_node_outs(zir, nid),
+                            ),
+                            #none -> true,
+                        };
+                        applies' = if ok then applies.set(nid, true) else applies;
+                        work' = rest;
+                    },
+                    #gamma(brs) -> {
+                        work' = push_all_ints(rest, s3_branches(zir, brs));
+                    },
+                    #elseHandle(_, arms, def_arm) -> {
+                        alist = s3_else_arms(zir, arms);
+                        w1 = loop k {
+                            initial .w = rest;
+                            while k < alist.len;
+                            w*.push(alist[k].handler);
+                        }.w;
+                        work' = match def_arm { #some(d) -> w1.push(d), #none -> w1 };
+                    },
+                    _ -> {
+                        work' = rest;
+                    },
+                },
+            };
+        };
+    }.applies
+}
+
+/// Walks all nested non-lambda regions from [root_rid], building `parent_node` and collecting tail-call args.
+local collect_root_tail_args(zir: ZirModule, root_rid: RegionId, tail_applies: Map(int, bool)) -> (
+    Map(int, int),
+    [ValueId],
+) {
+    st = loop {
+        initial .work: [RegionId] = [root_rid];
+        initial .vis: Set(int) = Set();
+        initial .pnode: Map(int, int) = Map();
+        initial .args: [ValueId] = [];
+        while work.len > 0;
+        (rest, rid) = work.pop();
+        if vis.contains(rid) || rid < 0 || rid >= zir.regions.len {
+            work' = rest;
+        } else {
+            vis' = vis.insert(rid);
+            reg = s3_region_at(zir, rid);
+            step = loop i {
+                initial .wk = rest;
+                initial .pn = pnode;
+                initial .va = args;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < zir.nodes.len {
+                    va' = if tail_applies.contains(nid) { push_all_ints(va, s3_node_ins(zir, nid)) } else {
+                        va
+                    };
+                    kids = s3_push_child_regions(zir, s3_node_at(zir, nid).kind, []);
+                    kres = loop k {
+                        initial .w2 = wk;
+                        initial .p2 = pn;
+                        while k < kids.len;
+                        ch = kids[k];
+                        w2*.push(ch);
+                        p2' = p2.set(ch, nid);
+                    };
+                    wk' = kres.w2;
+                    pn' = kres.p2;
+                };
+            };
+            work' = step.wk;
+            pnode' = step.pn;
+            args' = step.va;
+        };
+    };
+    (st.pnode, st.args)
+}
+
+/// Traces [init_vals] backwards through `zir.values[v].origin` and disables `FrameCallable` on reaching
+/// lambdas.
+local mark_reaching_lambdas(
+    zir: ZirModule,
+    pnode: Map(int, int),
+    init_vals: [ValueId],
+    is_frame: [bool],
+) -> [bool] = loop {
+    initial .work = init_vals;
+    initial .seen: Set(int) = Set();
+    initial .flags = is_frame;
+    while work.len > 0;
+    (rest, vid) = work.pop();
+    if vid < 0 || vid >= zir.values.len || seen.contains(vid) {
+        work' = rest;
+    } else {
+        seen' = seen.insert(vid);
+        match s3_vdef_at(zir, vid).origin {
+            #nodeOutput(nid, _) -> if nid < 0 || nid >= zir.nodes.len {
+                work' = rest;
+            } else {
+                nd = s3_node_at(zir, nid);
+                if nd.kind is #lambda(_, _, _) {
+                    flags' = set_bool(flags, nid, false);
+                    work' = rest;
+                } else {
+                    w1 = push_all_ints(rest, s3_node_ins(zir, nid));
+                    w2 = match nd.kind {
+                        #loadParam(idx) -> {
+                            ps = s3_region_at(zir, nd.region).params;
+                            if idx >= 0 && idx < ps.len then w1.push(ps[idx]) else w1
+                        },
+                        _ -> w1,
+                    };
+                    kids = s3_push_child_regions(zir, nd.kind, []);
+                    work' = loop k {
+                        initial .w = w2;
+                        while k < kids.len;
+                        w' = push_all_ints(w, s3_region_at(zir, kids[k]).results);
+                    }.w;
+                };
+            },
+            #regionParam(reg_id, _) -> match pnode.get(reg_id) {
+                #notFound -> {
+                    work' = rest;
+                },
+                pnid -> {
+                    w1 = push_all_ints(rest, s3_node_ins(zir, pnid));
+                    work' = if s3_node_at(zir, pnid).kind is #theta(_) {
+                        push_all_ints(w1, s3_region_at(zir, reg_id).results)
+                    } else { w1 };
+                },
+            },
+        };
+    };
+}.flags;
+
+/// Disables `FrameCallable` for any lambda flowing into a tail-call argument across functions and lambdas.
+disable_tail_arg_lambdas_core(
+    zir: ZirModule,
+    rc_opt: #none | #some(ModuleRcPlan),
+    opt_opt: #none | #some(ModuleOptPlan),
+    borrow_opt: #none | #some(TailBorrowPlan),
+    fuel_scc_opt: #none | #some(FuelSccPlan),
+    is_frame: [bool],
+) -> [bool] {
+    any_on = loop i {
+        initial .hit = false;
+        while i < is_frame.len && !hit;
+        if is_frame[i] {
+            hit' = true;
+        };
+    }.hit;
+    if !any_on { is_frame } else {
+        sc = TailScanCtx(zir:, rc_opt:, opt_opt:, borrow_opt:, fuel_scc_opt:);
+        after_fns = loop fid {
+            initial .flags = is_frame;
+            while fid < zir.funcs.len;
+            body = s3_func_at(zir, fid).body;
+            taps = collect_tail_applies_in_root(sc, #some(fid), body);
+            if taps.len > 0 {
+                (pn, args) = collect_root_tail_args(zir, body, taps);
+                flags' = mark_reaching_lambdas(zir, pn, args, flags);
+            };
+        }.flags;
+        loop nid {
+            initial .flags = after_fns;
+            while nid < zir.nodes.len;
+            match s3_node_at(zir, nid).kind {
+                #lambda(body, _, _) -> {
+                    taps = collect_tail_applies_in_root(sc, #none, body);
+                    if taps.len > 0 {
+                        (pn, args) = collect_root_tail_args(zir, body, taps);
+                        flags' = mark_reaching_lambdas(zir, pn, args, flags);
+                    };
+                },
+                _ -> {},
+            };
+        }.flags
+    }
+}
