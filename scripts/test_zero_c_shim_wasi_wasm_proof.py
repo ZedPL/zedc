@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Stage Z14 Zero-C-Shim WASI Preview 1 WASM32 CRT-Free Runtime Bridge Proof.
+"""Stage Z14 Hand-Assembled WASI Preview 1 WASM32 Demonstration Proof.
 
 End-to-end verification of `zed/prelude/rt_exports_wasi/`:
 1. Audits style (`<=500L`, `<=110C`, `<=80L`/fn, `PortCaps = []`), `fmt --check`, and `check`
    across every `.zed` file in `zed/prelude/rt_exports_wasi/`.
-2. Compiles `rt_exp_wasi_p1.zed` via `stage2 emit-obj` and audits `nm` for all 14 `@export_c("s1_*")`
-   exports and ZERO `wasi-libc` / CRT / `rt_shim.c` dependencies.
+2. Compiles `rt_exp_wasi_p1.zed` via `stage2 emit-obj` and audits `nm` for all 14 `wasi_model_*`
+   reference-model symbols and ZERO ABI-incompatible `s1_*` C exports (Q426).
 3. Compiles and runs standalone native RTG suite `rt_exp_wasi_rtg_tests.zed` under
    `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` (`rc=0`, `0` leaks).
-4. Extracts all 4 CRT-free WASM32 WASI Preview 1 `.wasm` binaries emitted by pure-Zed
-   `rt_exp_wasi_wasm_emit.zed` and validates each with `wasm-validate`.
+4. Extracts all 4 hand-assembled WASM32 WASI Preview 1 demonstration `.wasm` binaries emitted by
+   `rt_exp_wasi_wasm_emit.zed` (not compiler-emitted Zed programs) and validates with `wasm-validate`.
 5. Audits `wasm2wat` disassembly: ONLY `wasi_snapshot_preview1` imports (`fd_read`, `fd_write`,
    `clock_time_get`, `proc_exit`, `args_sizes_get`, `args_get`), ZERO `env`/`wasi-libc`/`rt_shim`
-   imports/exports, real `memory.grow` + `memory.size`, `"memory"` + `"_start"` + 11 `"s1_*"` exports.
+   imports/exports, real `memory.grow` + `memory.size`, `"memory"` + `"_start"` + 12 `"s1_*"` exports.
 6. Executes all 4 `.wasm` binaries LIVE under `wasmtime` (mode 0 happy path + slab reuse + stdout
    `rc=0`; mode 1 `rc=42`; mode 2 leak-trap `rc=86`; mode 3 70 KiB `memory.grow` + `fd_read` echo
    `rc=0`) and cleans up all temporary files unconditionally.
@@ -29,21 +29,21 @@ import sys
 import tempfile
 from pathlib import Path
 
-REQUIRED_S1_C_EXPORTS: tuple[str, ...] = (
-    "s1_wasi_memory_size",
-    "s1_wasi_memory_grow",
-    "s1_heap_alloc",
-    "s1_heap_alloc_bytes",
-    "s1_rc_dup",
-    "s1_rc_drop",
-    "s1_heap_live_objects",
-    "s1_verify_live_zero",
-    "s1_stdout_write",
-    "s1_stdin_read",
-    "s1_clock_now",
-    "s1_argc",
-    "s1_argv",
-    "s1_proc_exit",
+REQUIRED_WASI_MODEL_FUNCS: tuple[str, ...] = (
+    "wasi_model_memory_size",
+    "wasi_model_memory_grow",
+    "wasi_model_heap_alloc",
+    "wasi_model_heap_alloc_bytes",
+    "wasi_model_rc_dup",
+    "wasi_model_rc_drop",
+    "wasi_model_heap_live_objects",
+    "wasi_model_verify_live_zero",
+    "wasi_model_stdout_write",
+    "wasi_model_stdin_read",
+    "wasi_model_clock_now",
+    "wasi_model_argc",
+    "wasi_model_argv",
+    "wasi_model_proc_exit",
 )
 
 REQUIRED_WASI_IMPORTS: tuple[str, ...] = (
@@ -68,6 +68,7 @@ REQUIRED_WASM_S1_EXPORTS: tuple[str, ...] = (
     "s1_clock_now",
     "s1_argc",
     "s1_argv_buf_size",
+    "s1_argv",
     "s1_proc_exit",
 )
 
@@ -174,10 +175,16 @@ def audit_c_exports(repo_root: Path, compiler: Path, tmp_dir: Path) -> None:
     run_cmd([str(compiler), "emit-obj", str(src), str(obj)], cwd=repo_root)
     nm_out = run_cmd(["nm", str(obj)]).stdout
     defined = set(re.findall(r"\bT\s+([A-Za-z0-9_]+)", nm_out))
-    missing = [sym for sym in REQUIRED_S1_C_EXPORTS if sym not in defined]
+    bad_s1 = sorted(sym for sym in defined if sym.startswith("s1_"))
+    if bad_s1:
+        raise RuntimeError(f"rt_exp_wasi_p1.o must not export ABI-incompatible s1_* symbols (Q426): {bad_s1}")
+    missing = [sym for sym in REQUIRED_WASI_MODEL_FUNCS if sym not in defined]
     if missing:
-        raise RuntimeError(f"rt_exp_wasi_p1.o missing @export_c symbols: {missing}")
-    print(f"[2/6] Pure-Zed @export_c('s1_*') symbol audit PASS ({len(REQUIRED_S1_C_EXPORTS)}/14 exports)")
+        raise RuntimeError(f"rt_exp_wasi_p1.o missing wasi_model_* symbols: {missing}")
+    print(
+        f"[2/6] Pure-Zed WasiRt reference-model audit PASS "
+        f"({len(REQUIRED_WASI_MODEL_FUNCS)}/14 wasi_model_* funcs, 0 ABI-incompatible s1_* exports)"
+    )
 
 
 def build_native_shims(repo_root: Path, cc_bin: str, tmp_dir: Path) -> tuple[Path, Path]:
