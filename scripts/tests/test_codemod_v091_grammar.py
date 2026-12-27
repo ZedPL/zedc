@@ -1633,6 +1633,235 @@ class TestCodemodV091Grammar(unittest.TestCase):
         self.assertEqual(st.dot_reads, 4)
         self.assertEqual(st.dot_writes, 1)
 
+    # --- Group 5: Pre-v0.9.1 final flip prep (stray `;` E_SYN_EMPTY_STMT, ZED-010 labels, ok/acc loops) ---
+
+    def test_61_parse_digits_while_ok_acc_and_nested_if_rewrite(self) -> None:
+        src = (
+            "parse_u64(s: Utf8String) -> int | #err {\n"
+            "    r = loop i {\n"
+            "        initial .acc = 0;\n"
+            "        initial .ok = true;\n"
+            "        while i < s.byte_len && ok;\n"
+            "        b = s.byte_at(i);\n"
+            "        if b >= 48 && b <= 57 {\n"
+            "            acc' = acc * 10 + (b - 48);\n"
+            "        } else {\n"
+            "            ok' = false;\n"
+            "        };\n"
+            "    };\n"
+            "    if r.ok then r.acc else #err\n"
+            "}\n"
+        )
+        exp = (
+            "parse_u64(s: Utf8String) -> int | #err {\n"
+            "    r = loop i {\n"
+            "        initial .acc = 0;\n"
+            "        initial .ok = true;\n"
+            "        while i < s.byte_len && .ok;\n"
+            "        b = s.byte_at(i);\n"
+            "        if b >= 48 && b <= 57 {\n"
+            "            .acc' = .acc * 10 + (b - 48);\n"
+            "        } else {\n"
+            "            .ok' = false;\n"
+            "        }\n"
+            "    };\n"
+            "    if r.ok then r.acc else #err\n"
+            "}\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.empty_semi_stripped, 0)
+        self.assertEqual(st.dot_reads, 2)
+        self.assertEqual(st.dot_writes, 2)
+
+    def test_62_stray_empty_semicolons_caught_and_stripped_e_syn_empty_stmt(self) -> None:
+        src = (
+            ";\n"
+            "struct S { x: int };\n"
+            "interface I { y: int };\n"
+            "f(c: bool) -> int {\n"
+            "    ;\n"
+            "    x = 1;;\n"
+            "    if c {\n"
+            "        g();;\n"
+            "    };;\n"
+            "    x\n"
+            "};\n"
+            "proof p { 1 == 1 };\n"
+        )
+        exp = (
+            "\n"
+            "struct S { x: int }\n"
+            "interface I { y: int }\n"
+            "f(c: bool) -> int {\n"
+            "    \n"
+            "    x = 1;\n"
+            "    if c {\n"
+            "        g();\n"
+            "    }\n"
+            "    x\n"
+            "}\n"
+            "proof p { 1 == 1 }\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.empty_semi_stripped, 9)
+
+    def test_63_double_semi_after_nonbound_if_keeps_continuation_guard(self) -> None:
+        src = (
+            "f(c: bool) -> (int, int) {\n"
+            "    if c {\n"
+            "        g();\n"
+            "    };;\n"
+            "    (1, 2)\n"
+            "}\n"
+        )
+        exp = (
+            "f(c: bool) -> (int, int) {\n"
+            "    if c {\n"
+            "        g();\n"
+            "    }\n"
+            "    _ = ();\n"
+            "    (1, 2)\n"
+            "}\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.empty_semi_stripped, 1)
+        self.assertEqual(st.continuation_guards, 1)
+
+    def test_64_unit_annot_and_zed001_test_trailer_preserve_one_semi_strip_stray_second(self) -> None:
+        src = (
+            "@log(#off);\n"
+            "@cost(#required);;\n"
+            "sq(x: int) -> int = x * x test { 2 -> 4 };\n"
+            "cb(x: int) -> int = x * x * x test { 2 -> 8 };;\n"
+            "id_p(x: int) -> int = x proof { x == x };\n"
+            "blk(x: int) -> int { x } test { 1 -> 1 };\n"
+        )
+        exp = (
+            "@log(#off);\n"
+            "@cost(#required);\n"
+            "sq(x: int) -> int = x * x test { 2 -> 4 };\n"
+            "cb(x: int) -> int = x * x * x test { 2 -> 8 };\n"
+            "id_p(x: int) -> int = x proof { x == x }\n"
+            "blk(x: int) -> int { x } test { 1 -> 1 }\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.empty_semi_stripped, 4)
+
+    def test_65_contextual_kw_field_labels_zed010_shadow_and_unpun(self) -> None:
+        src = (
+            "f(rs: [{ desc: int, test: int, emit: int }], k: int) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < rs.len;\n"
+            "    r = rs[i];\n"
+            "    v1 = { desc: acc, test: 1, emit: acc + 2 };\n"
+            "    v2 = match k {\n"
+            "        0 -> { desc: 1, acc: },\n"
+            "        _ -> { desc: 0, acc: 0 },\n"
+            "    };\n"
+            "    v3 = {\n"
+            "        { desc: acc } = r;\n"
+            "        acc + v1.desc + v2.acc\n"
+            "    };\n"
+            "    if k == 1 {\n"
+            "        { emit: acc' } = r;\n"
+            "    } else {\n"
+            "        acc' = acc + v3;\n"
+            "    };\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(rs: [{ desc: int, test: int, emit: int }], k: int) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < rs.len;\n"
+            "    r = rs[i];\n"
+            "    v1 = { desc: .acc, test: 1, emit: .acc + 2 };\n"
+            "    v2 = match k {\n"
+            "        0 -> { desc: 1, acc: .acc },\n"
+            "        _ -> { desc: 0, acc: 0 },\n"
+            "    };\n"
+            "    v3 = {\n"
+            "        { desc: acc } = r;\n"
+            "        acc + v1.desc + v2.acc\n"
+            "    };\n"
+            "    if k == 1 {\n"
+            "        { emit: .acc' } = r;\n"
+            "    } else {\n"
+            "        .acc' = .acc + v3;\n"
+            "    }\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.dot_unpunned, 1)
+        self.assertEqual(st.dot_reads, 3)
+        self.assertEqual(st.dot_writes, 2)
+
+    def test_66_initial_typed_with_colon_colon_not_mistaken_for_frame_boundary(self) -> None:
+        src = (
+            "f(n: int) -> int = loop i {\n"
+            "    initial .acc: mod::MyInt = 0;\n"
+            "    while i < n;\n"
+            "    acc' = acc + i;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(n: int) -> int = loop i {\n"
+            "    initial .acc: mod::MyInt = 0;\n"
+            "    while i < n;\n"
+            "    .acc' = .acc + i;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_reads, 1)
+        self.assertEqual(st.dot_writes, 1)
+
+    def test_67_preserve_struct_field_literals_and_shadowed_block_locals(self) -> None:
+        src = (
+            "struct Rec { acc: int, ok: bool }\n"
+            "f(xs: [int]) -> Rec = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .ok = true;\n"
+            "    while i < xs.len && ok;\n"
+            "    lit = Rec(acc: 42, ok: false);\n"
+            "    live = Rec(acc: acc + 1, ok: ok);\n"
+            "    pun = Rec(acc:, ok:);\n"
+            "    upd = lit with { acc = acc + 2, ok = !ok };\n"
+            "    shadowed = {\n"
+            "        acc = acc + 10;\n"
+            "        ok = false;\n"
+            "        Rec(acc: acc, ok: ok)\n"
+            "    };\n"
+            "    acc' = acc + live.acc + pun.acc + upd.acc + shadowed.acc;\n"
+            "    ok' = ok && !shadowed.ok;\n"
+            "};\n"
+        )
+        exp = (
+            "struct Rec { acc: int, ok: bool }\n"
+            "f(xs: [int]) -> Rec = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .ok = true;\n"
+            "    while i < xs.len && .ok;\n"
+            "    lit = Rec(acc: 42, ok: false);\n"
+            "    live = Rec(acc: .acc + 1, ok: .ok);\n"
+            "    pun = Rec(acc: .acc, ok: .ok);\n"
+            "    upd = lit with { acc = .acc + 2, ok = !.ok };\n"
+            "    shadowed = {\n"
+            "        acc = .acc + 10;\n"
+            "        ok = false;\n"
+            "        Rec(acc: acc, ok: ok)\n"
+            "    };\n"
+            "    .acc' = .acc + live.acc + pun.acc + upd.acc + shadowed.acc;\n"
+            "    .ok' = .ok && !shadowed.ok;\n"
+            "};\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.dot_unpunned, 2)
+        self.assertEqual(st.dot_reads, 8)
+        self.assertEqual(st.dot_writes, 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

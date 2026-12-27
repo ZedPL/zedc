@@ -321,6 +321,8 @@ UnitDecl      = ~UnitLocal                                                      
               | ~Push                                                               L1
               | ~UnitBinding                                                        L1
               | ~Signature                                                          L7
+              | ~IfStmt                                                             L1
+              | ~ForStmt                                                            L3
               | ~ExprStmt                                                           L1
 UnitLocal     = 'local' UnitDecl                                                    L2
 UnitBinding   = Name ':' Type '=' Expr ';'                                          L1
@@ -366,6 +368,7 @@ DotFieldRef   = '.' Name                                                        
 # --- 3. Loop `initial` with opt-in `.` exposure ---
 Initial       = 'initial' InitTarget '=' Expr Carry? ';'                            L6
 InitTarget    = '.'? Name ':' Type                                                  L6
+              | Name '::' Name ('[' nest(IndexKey) ']')+ '.' Name                   L6
               | '.'? Name ('[' nest(IndexKey) ']')+                                 L6
               | InitBindElem % ','                                                  L6
 InitBindElem  = '.'? Name                                                           L6
@@ -391,7 +394,7 @@ RecBindField  = Name ':' BindTarget                                             
 
 # --- 5. Brace-less expression-`if` (`if cond then expr1 else expr2`) + `AnnotEnd` ---
 # `then` is a position-sensitive word (design/02-01 §3.3), not a globally reserved keyword.
-AnnotEnd      = ')' | ']' | '}' | ',' | ';' | 'then' | 'else' | '{' | END           L7
+AnnotEnd      = ')' | ']' | '}' | ',' | ';' | 'then' | 'else' | '->' | '{' | END    L7
 If            = ~IfThenElse                                                         L1
               | ~IfBlock                                                            L1
 IfThenElse    = 'if' head(Expr12) 'then' IfExprArm ('else' 'if' head(Expr12) 'then' IfExprArm)* 'else' IfExprArm  L1

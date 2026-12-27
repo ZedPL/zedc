@@ -2,10 +2,12 @@
 """Automated pre-v0.9.1 Zed grammar migration codemod (lexical + brace/scope-aware).
 
 Safely migrates Zed source files to the normative pre-v0.9.1 grammar rules:
-  1. Strips trailing `;` ONLY after non-bound braced `if { ... }` / `if ... { ... } else { ... }`
+  1. Strips trailing `;` after non-bound braced `if { ... }` / `if ... { ... } else { ... }`
      and `for ... { ... }` statements (NEVER stripping `;` after bound `x = if ...;`,
      `ys = for ...;`, `if c then a else b;`, `loop { ... };`, `match ... { ... };`,
-     record literals `{ a: 1 };`, `return`/`emit`/`<-`/`while`/`until`, or continuations).
+     record literals `{ a: 1 };`, `return`/`emit`/`<-`/`while`/`until`, or continuations)
+     and strips stray empty `;` statements (`E_SYN_EMPTY_STMT`: standalone `;`, `;;`,
+     `{ ; ... }`, trailing `;` after `struct`/`interface`/braced-`fn`/`proof`).
   2. Rewrites bare `acc` / `acc'` / `acc*.method(...)` (and punned `Foo(acc:)` / `{ acc: }` /
      `r with { acc }`) inside any `loop` declaring `initial .acc` into explicit `.acc` /
      `.acc'` / `.acc*.method(...)` (NEVER touching comments, strings, struct/record/arg labels
@@ -140,6 +142,8 @@ CONTINUATION_KWS: frozenset[str] = frozenset(
     {"as", "div", "mod", "is", "in", "not", "with", "without", "else", "into", "matching"}
 )
 
+CONTEXTUAL_FIELD_KWS: frozenset[str] = frozenset({"desc", "test", "emit"})
+
 DEFAULT_EXCLUDES: frozenset[str] = frozenset(
     {".git", ".zed-cache", "target", "dist", "node_modules", "__pycache__"}
 )
@@ -184,6 +188,7 @@ class FileStats:
     files_scanned: int = 0
     files_changed: int = 0
     semi_stripped: int = 0
+    empty_semi_stripped: int = 0
     dot_reads: int = 0
     dot_writes: int = 0
     dot_mut_calls: int = 0
@@ -196,6 +201,7 @@ class FileStats:
     def edits_total(self) -> int:
         return (
             self.semi_stripped
+            + self.empty_semi_stripped
             + self.continuation_guards
             + self.dot_reads
             + self.dot_writes
@@ -207,6 +213,7 @@ class FileStats:
         self.files_scanned += other.files_scanned
         self.files_changed += other.files_changed
         self.semi_stripped += other.semi_stripped
+        self.empty_semi_stripped += other.empty_semi_stripped
         self.dot_reads += other.dot_reads
         self.dot_writes += other.dot_writes
         self.dot_mut_calls += other.dot_mut_calls
@@ -493,6 +500,8 @@ class CodemodWalker:
             self.edits.append(Edit(start=start, end=end, replacement=replacement, tag=tag))
         if tag == "semi_strip":
             self.stats.semi_stripped += 1
+        elif tag == "empty_semi_strip":
+            self.stats.empty_semi_stripped += 1
         elif tag == "cont_guard":
             self.stats.continuation_guards += 1
         elif tag == "dot_read":
@@ -515,6 +524,17 @@ class CodemodWalker:
 
     def _is_kind(self, idx: int, kind: str) -> bool:
         return 0 <= idx < self.n and self.tokens[idx].kind == kind
+
+    def _is_field_label_tok(self, idx: int, allow_else: bool = False) -> bool:
+        """True iff `tokens[idx]` is a valid unprimed record/struct/named-arg field label (incl. ZED-010)."""
+        if idx < 0 or idx >= self.n:
+            return False
+        tok = self.tokens[idx]
+        if tok.kind == "IDENT" and not tok.primed:
+            return True
+        if tok.kind == "KW" and (tok.text in CONTEXTUAL_FIELD_KWS or (allow_else and tok.text == "else")):
+            return True
+        return False
 
     def _ends_head_operand(self, idx: int) -> bool:
         """Reports whether `tokens[idx]` ends a complete operand inside a control head."""
@@ -723,11 +743,7 @@ class CodemodWalker:
             return False
         if self._looks_like_block_in_expr(lb, rb):
             return False
-        return (
-            self._is_kind(lb + 1, "IDENT")
-            and not self.tokens[lb + 1].primed
-            and self._is_kind(lb + 2, "COLON")
-        )
+        return self._is_field_label_tok(lb + 1) and self._is_kind(lb + 2, "COLON")
 
     def _skip_ctrl_chain_only(self, head: int, hi: int) -> int | None:
         """Fast structural skip over a braced `if` chain or `for` header+body, returning index after `}`."""
@@ -954,10 +970,12 @@ class CodemodWalker:
                 continue
             if self._is_kw(i, "initial"):
                 eq = self._find_shallow_kind(i + 1, hi, "EQ")
-                # Check frame boundary `initial w::frames[-2].p = ...` (has `::` before `=`)
+                # Check frame boundary `initial w::frames[-2].p = ...` (has `::` before `:` or `=`)
                 has_meta = False
                 j = i + 1
                 while j < eq:
+                    if self._is_kind(j, "COLON"):
+                        break
                     if self._is_op(j, "::"):
                         has_meta = True
                         break
@@ -1061,6 +1079,10 @@ class CodemodWalker:
                     if i < hi and self._is_kw(i, "not"):
                         i += 1
                     i = self._skip_type_in_expr(i, hi, frozenset(), frozenset())
+                    continue
+                # ZED-010 contextual field label `desc: subpat` / `test: subpat` / `emit: subpat`
+                if tok.text in CONTEXTUAL_FIELD_KWS and i + 1 < hi and self._is_kind(i + 1, "COLON"):
+                    i += 2
                     continue
                 i += 1
                 continue
@@ -1241,6 +1263,8 @@ class CodemodWalker:
         tok = self.tokens[semi_idx]
         self._add_edit(tok.start, tok.end, "", "semi_strip")
         nxt_idx = semi_idx + 1
+        while nxt_idx < hi and self._is_kind(nxt_idx, "SEMI"):
+            nxt_idx += 1
         if not self._needs_continuation_guard(nxt_idx, hi, dot_reads, dot_writes):
             return
         nxt = self.tokens[nxt_idx]
@@ -1458,16 +1482,15 @@ class CodemodWalker:
         while i < rb:
             entry_end = self._skip_to_comma_or_end(i, rb)
             if i < entry_end:
-                # Record entry `name: expr` or punned `name:`
+                # Record entry `name: expr` or punned `name:` (including ZED-010 contextual labels)
                 if (
-                    self._is_kind(i, "IDENT")
-                    and not self.tokens[i].primed
+                    self._is_field_label_tok(i)
                     and i + 1 < entry_end
                     and self._is_kind(i + 1, "COLON")
                 ):
                     if i + 2 == entry_end:
                         # Punned `{ acc: }` -> `{ acc: .acc }` when `acc` is an active loop dot-field
-                        if self.tokens[i].base in dot_reads:
+                        if self._is_kind(i, "IDENT") and self.tokens[i].base in dot_reads:
                             ctok = self.tokens[i + 1]
                             self._add_edit(ctok.end, ctok.end, f" .{self.tokens[i].text}", "dot_unpun")
                     else:
@@ -1498,9 +1521,9 @@ class CodemodWalker:
         while i < rp:
             arg_end = self._skip_to_comma_or_end(i, rp)
             if i < arg_end:
-                # Named arg `(name | else) ':' Expr?`
+                # Named arg `(name | else | desc | test | emit) ':' Expr?`
                 if (
-                    (self._is_kind(i, "IDENT") and not self.tokens[i].primed or self._is_kw(i, "else"))
+                    self._is_field_label_tok(i, allow_else=True)
                     and i + 1 < arg_end
                     and self._is_kind(i + 1, "COLON")
                 ):
@@ -2004,7 +2027,7 @@ class CodemodWalker:
             rb = self._match(i)
             self._scan_block(i + 1, rb, body_r, body_w, is_unit=False)
             pos = rb + 1
-            pos = self._scan_trailers(pos, hi, body_r, body_w)
+            pos, _ = self._scan_trailers(pos, hi, body_r, body_w)
             return True, pos
         # Equation body `= expr (';' | Trailer+)`
         eq_pos = i
@@ -2016,8 +2039,10 @@ class CodemodWalker:
                 return True, j + 1
             if self._is_kw(j, "test") or self._is_kw(j, "proof"):
                 self._scan_expr_range(eq_pos + 1, j, body_r, body_w)
-                pos = self._scan_trailers(j, hi, body_r, body_w)
-                if pos < hi and self._is_kind(pos, "SEMI"):
+                pos, saw_test = self._scan_trailers(j, hi, body_r, body_w)
+                # ZED-001: Allow at most one optional trailing `;` after an inline `test { ... }` trailer
+                # on expression-bodied functions; any second `;` or `;` after bare `proof` is stray.
+                if saw_test and pos < hi and self._is_kind(pos, "SEMI"):
                     pos += 1
                 return True, pos
             if k in ("LBRACE", "LPAREN", "LBRACKET", "INTERP_START"):
@@ -2029,11 +2054,17 @@ class CodemodWalker:
 
     def _scan_trailers(
         self, pos: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]
-    ) -> int:
-        """Scans zero or more `test [with ...] { ... }` / `proof { ... }` trailers."""
+    ) -> tuple[int, bool]:
+        """Scans zero or more `test [with ...] { ... }` / `proof { ... }` trailers.
+
+        Returns `(next_pos, saw_test_trailer)`.
+        """
         i = pos
+        saw_test = False
         while i < hi and (self._is_kw(i, "test") or self._is_kw(i, "proof")):
             is_test = self._is_kw(i, "test")
+            if is_test:
+                saw_test = True
             if is_test and i + 1 < hi and self._is_kw(i + 1, "with"):
                 lb, _ = self._find_head_body_brace(i + 2, hi, False)
                 if lb < hi and self._is_kind(lb, "LBRACE"):
@@ -2070,7 +2101,7 @@ class CodemodWalker:
             else:
                 self._scan_block(lb + 1, rb, dot_reads, dot_writes, is_unit=False)
             i = rb + 1
-        return i
+        return i, saw_test
 
     def _scan_binding_lhs(
         self,
@@ -2154,11 +2185,12 @@ class CodemodWalker:
         while i < hi:
             end = self._skip_to_comma_or_end(i, hi)
             if i < end:
-                # `field: target` vs punned `field:`
-                if self._is_kind(i, "IDENT") and i + 1 < end and self._is_kind(i + 1, "COLON"):
+                # `field: target` vs punned `field:` (including ZED-010 contextual labels `desc`/`test`/`emit`)
+                if self._is_field_label_tok(i) and i + 1 < end and self._is_kind(i + 1, "COLON"):
                     if i + 2 == end:
                         # Punned `{ acc: } = r;` binds `acc`!
-                        self._walk_lhs_targets(i, i + 1, cur_reads, cur_writes, group_dotted)
+                        if self._is_kind(i, "IDENT"):
+                            self._walk_lhs_targets(i, i + 1, cur_reads, cur_writes, group_dotted)
                     else:
                         self._walk_lhs_targets(i + 2, end, cur_reads, cur_writes, group_dotted)
                 else:
@@ -2236,6 +2268,9 @@ class CodemodWalker:
         pos = lo
         while pos < hi:
             if self._is_kind(pos, "SEMI"):
+                # Stray empty `;` statement (`E_SYN_EMPTY_STMT`): strip cleanly!
+                st_tok = self.tokens[pos]
+                self._add_edit(st_tok.start, st_tok.end, "", "empty_semi_strip")
                 pos += 1
                 continue
             head = self._skip_annots(pos, hi)
@@ -2284,7 +2319,7 @@ class CodemodWalker:
                             j += 1
                     self._scan_expr_range(eq + 1, j, frozenset(), frozenset())
                     if j < hi and self._is_kw(j, "proof"):
-                        pos = self._scan_trailers(j, hi, frozenset(), frozenset())
+                        pos, _ = self._scan_trailers(j, hi, frozenset(), frozenset())
                     else:
                         pos = j + 1 if j < hi else hi
                     continue
@@ -2504,7 +2539,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         action = "WRITE" if ns.write else "CHECK"
         print(
             f"CODEMOD_V091_{action}: files={total.files_scanned} changed={total.files_changed} "
-            f"semi_stripped={total.semi_stripped} dot_reads={total.dot_reads} "
+            f"semi_stripped={total.semi_stripped} empty_semi_stripped={total.empty_semi_stripped} "
+            f"dot_reads={total.dot_reads} "
             f"dot_writes={total.dot_writes} dot_mut_calls={total.dot_mut_calls} "
             f"dot_unpunned={total.dot_unpunned} initial_dot_fields={total.initial_dot_fields} "
             f"continuation_guards={total.continuation_guards} "
