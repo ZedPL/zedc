@@ -146,6 +146,13 @@ main() -> int {
 }
 """
 
+POW_OVERFLOW_ZED_SRC = """PortCaps = [];
+
+p(b: int, e: int[0..]) -> int = b ^ e;
+
+main() -> int = p(3, 50) mod 1000;
+"""
+
 RTG_LEAK_CHECK_MAIN_C = r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -297,9 +304,39 @@ def parse_readelf_sym_sizes(path: Path) -> dict[str, tuple[int, str, str]]:
     return syms
 
 
+def generate_pow_trap_obj_pure_zed(
+    repo_root: Path, compiler: Path, runner_zed: Path, out_obj: Path
+) -> bytes:
+    """Runs pure-Zed `rt_bridge_pow_trap.zed` via `stage2_latest run` (ZERO cc/as/rt_shim)."""
+    trap_zed = repo_root / "zed/prelude/rt_exports_bridge/rt_bridge_pow_trap.zed"
+    src = trap_zed.read_text(encoding="utf-8")
+    runner_zed.write_text(
+        src + "\nmain() -> int = emit_z11_pow_trap_obj_packed();\n",
+        encoding="utf-8",
+    )
+    proc = run_cmd([str(compiler), "run", str(runner_zed)], cwd=repo_root)
+    line = proc.stdout.strip()
+    if not line.startswith("ok: main() => "):
+        raise RuntimeError(f"unexpected pure-Zed pow trap runner output: {line!r}")
+
+    if hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(65536)
+    packed_val = int(line.split("=>", 1)[1].strip())
+    raw = packed_val.to_bytes((packed_val.bit_length() + 7) // 8, "little")
+    if len(raw) < 65 or raw[-1] != 1:
+        raise RuntimeError(f"invalid MSB sentinel in pure-Zed pow trap ELF64 .o (len={len(raw)})")
+    obj_bytes = raw[:-1]
+    out_obj.write_bytes(obj_bytes)
+    syms = parse_readelf_sym_sizes(out_obj)
+    if "s1_int_pow" not in syms or syms["s1_int_pow"][2] == "UND":
+        raise RuntimeError(f"{out_obj}: missing strong s1_int_pow symbol")
+    return obj_bytes
+
+
 def build_and_verify_pure_archive(
     repo_root: Path,
     compiler: Path,
+    pow_trap_o: Path,
     core_o: Path,
     shim_o: Path,
     archive_a: Path,
@@ -312,7 +349,7 @@ def build_and_verify_pure_archive(
 
     if archive_a.exists():
         archive_a.unlink()
-    run_cmd(["ar", "rcs", str(archive_a), str(core_o), str(shim_o)], cwd=repo_root)
+    run_cmd(["ar", "rcs", str(archive_a), str(pow_trap_o), str(core_o), str(shim_o)], cwd=repo_root)
 
     magic = archive_a.read_bytes()[:8]
     if magic != b"!<arch>\n":
@@ -323,7 +360,7 @@ def build_and_verify_pure_archive(
         for line in run_cmd(["ar", "t", str(archive_a)]).stdout.splitlines()
         if line.strip()
     ]
-    expected_members = [core_o.name, shim_o.name]
+    expected_members = [pow_trap_o.name, core_o.name, shim_o.name]
     if members != expected_members:
         raise RuntimeError(f"{archive_a}: ar t mismatch expected={expected_members} actual={members}")
 
@@ -359,9 +396,11 @@ def build_and_verify_pure_archive(
         raise RuntimeError(f"{archive_a}: forbidden undefined symbols: {bad_undef}")
 
     core_syms = parse_readelf_sym_sizes(core_o)
+    trap_syms = parse_readelf_sym_sizes(pow_trap_o)
+    core_syms["s1_int_pow"] = trap_syms["s1_int_pow"]
     print(
         f"[2/7] Built pure-Zed archive: {archive_a} ({archive_a.stat().st_size} bytes, "
-        f"2 members, {len(REQUIRED_CORE_ABI_SYMS)}/10 s1_* + "
+        f"3 members incl. overflow-trapping s1_int_pow, {len(REQUIRED_CORE_ABI_SYMS)}/10 s1_* + "
         f"{len(REQUIRED_BRIDGE_SYMS)}/{len(REQUIRED_BRIDGE_SYMS)} rt_br_* exports, 0 C-shim/heap undefs)"
     )
     return core_syms
@@ -560,6 +599,8 @@ def main() -> int:
     compiler = Path(args.compiler)
     check_prerequisites(compiler, args.cc)
 
+    pow_trap_runner_zed = Path("/tmp/z11_pow_trap_runner.zed")
+    pow_trap_o = Path("/tmp/z11_pow_trap.o")
     core_o = Path("/tmp/z11_rt_export_core_abi.o")
     shim_o = Path("/tmp/z11_rt_bridge_abi_shim.o")
     archive_a = Path("/tmp/z11_libzed_rt_pure.a")
@@ -571,6 +612,9 @@ def main() -> int:
     exit42_zed = Path("/tmp/z11_exit42.zed")
     exit42_o = Path("/tmp/z11_exit42.o")
     pure_exit42 = Path("/tmp/z11_pure_exit42")
+    ovf_zed = Path("/tmp/z11_pow_ovf.zed")
+    ovf_o = Path("/tmp/z11_pow_ovf.o")
+    pure_ovf = Path("/tmp/z11_pure_pow_ovf")
     rtg_dir = Path("/tmp/z11_rtg_work")
 
     cleanup_z11_temps()
@@ -578,8 +622,11 @@ def main() -> int:
         # 1. Audit non-circularity of Stage Z11 bridge & app modules
         audit_non_circular_bridge(repo_root)
 
-        # 2. Compile rt_export_core_abi.zed + rt_bridge_abi_shim.zed -> /tmp/z11_libzed_rt_pure.a
-        core_syms = build_and_verify_pure_archive(repo_root, compiler, core_o, shim_o, archive_a)
+        # 2. Generate pure-Zed overflow-trapping s1_int_pow .o + build /tmp/z11_libzed_rt_pure.a
+        generate_pow_trap_obj_pure_zed(repo_root, compiler, pow_trap_runner_zed, pow_trap_o)
+        core_syms = build_and_verify_pure_archive(
+            repo_root, compiler, pow_trap_o, core_o, shim_o, archive_a
+        )
 
         # 3. Compile multi-function Zed application module -> /tmp/z11_app.o
         app_zed = repo_root / "zed/prelude/rt_exports_bridge/rt_bridge_app_prog.zed"
@@ -603,15 +650,21 @@ def main() -> int:
             f"({len(obj_bytes)} bytes, ZERO cc / ZERO rt_shim.c / ZERO main_shim.c)"
         )
 
-        # 5. Link /tmp/z11_start.o + /tmp/z11_app.o + /tmp/z11_libzed_rt_pure.a (NO -lc!)
+        # 5. Link /tmp/z11_app.o + /tmp/z11_libzed_rt_pure.a + /tmp/z11_start.o (NO -lc!)
+        # Placing libzed_rt_pure.a before start.o lets strong archive members (incl. overflow-trapping
+        # s1_int_pow) satisfy app undefs before start.o weak fallbacks are consulted.
         run_cmd(
             [
                 "ld",
                 "-static",
                 "-nostdlib",
-                str(start_o),
+                "-z",
+                "muldefs",
+                "-e",
+                "_start",
                 str(app_o),
                 str(archive_a),
+                str(start_o),
                 "-o",
                 str(pure_app_plain),
             ],
@@ -622,11 +675,15 @@ def main() -> int:
                 "ld",
                 "-static",
                 "-nostdlib",
-                str(start_o),
+                "-z",
+                "muldefs",
+                "-e",
+                "_start",
                 str(app_o),
                 "-u",
                 "s1_int_div",
                 str(archive_a),
+                str(start_o),
                 "-o",
                 str(pure_app),
             ],
@@ -676,11 +733,15 @@ def main() -> int:
                 "ld",
                 "-static",
                 "-nostdlib",
-                str(start_o),
+                "-z",
+                "muldefs",
+                "-e",
+                "_start",
                 str(exit42_o),
                 "--whole-archive",
                 str(archive_a),
                 "--no-whole-archive",
+                str(start_o),
                 "-o",
                 str(pure_exit42),
             ],
@@ -691,9 +752,32 @@ def main() -> int:
             ("_start", "zed_main", *REQUIRED_CORE_ABI_SYMS, *REQUIRED_BRIDGE_SYMS),
         )
         exec_live_env_i(pure_exit42, [], 42)
+        ovf_zed.write_text(POW_OVERFLOW_ZED_SRC, encoding="utf-8")
+        run_cmd([str(compiler), "emit-obj", str(ovf_zed), str(ovf_o)], cwd=repo_root)
+        run_cmd(
+            [
+                "ld",
+                "-static",
+                "-nostdlib",
+                "-e",
+                "_start",
+                str(ovf_o),
+                str(archive_a),
+                str(start_o),
+                "-o",
+                str(pure_ovf),
+            ],
+            cwd=repo_root,
+        )
+        pure_ovf.chmod(pure_ovf.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ovf_proc = run_cmd([str(pure_ovf)], env={}, check=False)
+        if ovf_proc.returncode != 125 or "s1_int_pow: 64-bit integer overflow" not in ovf_proc.stderr:
+            raise RuntimeError(
+                f"Q357 pow overflow trap failed: rc={ovf_proc.returncode} stderr={ovf_proc.stderr!r}"
+            )
         print(
             "[6/7] Live Linux x86-64 hardware execution PASS: "
-            "/tmp/z11_pure_app (env -i, rc=0) + whole-archive exit-42 control (env -i, rc=42)"
+            "/tmp/z11_pure_app (env -i, rc=0) + exit-42 (rc=42) + 3^50 overflow trap (rc=125 + stderr msg)"
         )
 
         # 7. Run rt_bridge_rtg_tests.zed natively under strict 0-leak verification
