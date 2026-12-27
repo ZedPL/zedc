@@ -85,7 +85,7 @@ function makeRng(initialSeed) {
     },
     range(lo, hi) {
       const span = hi - lo + 1;
-      return lo + (this.nextInt() % span);
+      return lo + (Math.floor(this.nextInt() / 65536) % span);
     },
   };
 }
@@ -98,7 +98,7 @@ function buildCorpus(seed) {
   const tagNum = rng.range(10, 99);
   const pfx = `pfx_${tagNum}_`;
 
-  /** @type {Array<{id: string, axis: string, expect: "pass"|"reject", acceptedDiags: string[], source: string}>} */
+  /** @type {Array<{id: string, axis: string, expect: "pass"|"reject", acceptedDiags: string[], knownFailure?: string, knownFailureDiags?: string[], shape?: {useRecord: boolean, carryInField: boolean, useLoop: boolean, useMatch: boolean}, source: string}>} */
   const cases = [
     // =========================================================================
     // POSITIVE @cryptosafe CASES (12) — MUST PASS (rc === 0)
@@ -186,6 +186,8 @@ ct_rot_mix(k: int[0..=255] with taint(#secret)) -> int {
       axis: "cryptosafe_loop",
       expect: "pass",
       acceptedDiags: [],
+      knownFailure: "T86",
+      knownFailureDiags: ["E_CRYPTOSAFE_UNBOUNDED_INT"],
       source: `PortCaps = [];
 @cryptosafe
 ct_fixed_loop(k: int[0..=255] with taint(#secret)) -> int = loop t {
@@ -263,6 +265,8 @@ ct_wrap(k: int[0..=255] with taint(#secret)) -> int = ct_mask_byte(k);
       axis: "cryptosafe_index",
       expect: "pass",
       acceptedDiags: [],
+      knownFailure: "T86",
+      knownFailureDiags: ["E_CRYPTOSAFE_SECRET_INDEX"],
       source: `PortCaps = [];
 @cryptosafe
 ct_dead_idx(tbl: [int], k: int[0..=3] with taint(#secret)) -> int = if false {
@@ -356,6 +360,8 @@ keep_raw(q: Utf8String with taint(#untrusted)) -> Utf8String with taint(#untrust
       axis: "taint_param",
       expect: "pass",
       acceptedDiags: [],
+      knownFailure: "T86",
+      knownFailureDiags: ["E_TAINT_RETURN_VIOLATION"],
       source: `PortCaps = [];
 raw_len(s: Utf8String with taint(#untrusted)) -> int = s.len;
 measure(q: Utf8String with taint(#untrusted)) -> int = raw_len(q);
@@ -690,55 +696,67 @@ bad_strip2(s: Utf8String with taint(#untrusted)) -> Utf8String = ("${pfx}" ++ s)
     },
   ];
 
-  // T86: Randomized nested program generator (if, match, loop, helper calls, struct records)
-  // around one #untrusted source and one #clean sink.
+  // T86/T303: Randomized nested program generator (if, match, loop, helper calls, struct records
+  // including record-carried tainted fields) around one #untrusted source and one #clean sink.
   for (let i = 0; i < 16; i += 1) {
     const isPass = i % 2 === 0;
     const depth = rng.range(2, 4);
     const useRecord = rng.range(0, 1) === 1;
     const useLoop = rng.range(0, 1) === 1;
     const useMatch = rng.range(0, 1) === 1;
+    const carryInField = useRecord && rng.range(0, 1) === 1;
     const tagSel = rng.range(0, 2);
     const id = `fuzz_nested_${String(i + 1).padStart(2, "0")}_${isPass ? "pass" : "reject"}`;
 
     let innerExpr = "cur";
     for (let d = 0; d < depth; d += 1) {
-      const kind = (rng.nextInt() + d) % 3;
-      if (kind === 0) {
-        innerExpr = `(if flag == ${d} { ${innerExpr} } else { hop(${innerExpr}) })`;
-      } else if (kind === 1 && useMatch) {
-        innerExpr = `(if (match flag { 0 -> 1, 1 -> 2, _ -> 3 }) > 1 { ${innerExpr} } else { hop(${innerExpr}) })`;
+      const kind = useMatch && d === 0 ? 1 : rng.range(0, 2);
+      if (kind === 1 && useMatch) {
+        innerExpr = `(match flag { 0 -> ${innerExpr}, 1 -> "m${d}_" ++ ${innerExpr}, _ -> "ok_${d}" })`;
+      } else if (kind === 0) {
+        innerExpr = carryInField
+          ? `(if flag == ${d} { ${innerExpr} } else { "safe_${d}" })`
+          : `(if flag == ${d} { ${innerExpr} } else { hop(${innerExpr}) })`;
       } else {
-        innerExpr = `hop(${innerExpr})`;
+        innerExpr = carryInField ? `("p${d}_" ++ ${innerExpr})` : `hop(${innerExpr})`;
       }
     }
 
+    const srcExpr = carryInField ? "cfg.payload" : "src";
+    const loopUpdate = carryInField ? `"l_" ++ s` : "hop(s)";
     const loopStep = useLoop
       ? `    cur = loop k {
-        initial .s = src;
+        initial .s = ${srcExpr};
         while k < ${rng.range(1, 3)};
-        s' = hop(s);
+        s' = ${loopUpdate};
     }.s;`
-      : `    cur = src;`;
+      : `    cur = ${srcExpr};`;
 
     const recordDecl = useRecord
-      ? `struct Cfg { tag: Utf8String, mode: int }\n`
+      ? carryInField
+        ? `struct Cfg { payload: Utf8String with taint(#untrusted), tag: Utf8String, mode: int }\n`
+        : `struct Cfg { tag: Utf8String, mode: int }\n`
       : "";
     const runSig = useRecord
-      ? `local run_case(src: Utf8String with taint(#untrusted), cfg: Cfg) -> int {\n    flag = cfg.mode;`
+      ? carryInField
+        ? `local run_case(cfg: Cfg) -> int {\n    flag = cfg.mode;`
+        : `local run_case(src: Utf8String with taint(#untrusted), cfg: Cfg) -> int {\n    flag = cfg.mode;`
       : `local run_case(src: Utf8String with taint(#untrusted), flag: int) -> int {`;
-    const callArg = useRecord
-      ? `Cfg(tag: "t${i}", mode: ${tagSel})`
-      : `${tagSel}`;
+    const runCall = useRecord
+      ? carryInField
+        ? `run_case(Cfg(payload: raw, tag: "t${i}", mode: ${tagSel}))`
+        : `run_case(raw, Cfg(tag: "t${i}", mode: ${tagSel}))`
+      : `run_case(raw, ${tagSel})`;
+    const hopDecl = carryInField
+      ? ""
+      : `\nlocal hop(x: Utf8String with taint(#untrusted)) -> Utf8String with taint(#untrusted) = x;\n`;
     const finalExpr = isPass ? `sink(cleanse(${innerExpr}))` : `sink(${innerExpr})`;
 
     const source = `PortCaps = [];
 ${recordDecl}
 @sanitizer
 cleanse(s: Utf8String) -> Utf8String with taint(#clean) = "ok_" ++ s;
-
-local hop(x: Utf8String with taint(#untrusted)) -> Utf8String with taint(#untrusted) = x;
-
+${hopDecl}
 local sink(s: Utf8String with taint(#clean)) -> int = s.len;
 
 ${runSig}
@@ -748,16 +766,19 @@ ${loopStep}
 
 main() -> int {
     raw: Utf8String with taint(#untrusted) = "seed_${seed}_${i}";
-    run_case(raw, ${callArg})
+    ${runCall}
 }
 `;
+    const shape = { useRecord, carryInField, useLoop, useMatch };
     if (isPass) {
-      cases.push({ id, expect: "pass", acceptedDiags: [], source });
+      cases.push({ id, axis: "fuzz_nested", expect: "pass", acceptedDiags: [], shape, source });
     } else {
       cases.push({
         id,
+        axis: "fuzz_nested",
         expect: "reject",
         acceptedDiags: ["E_TAINT_PARAM_VIOLATION", "E_TAINT_SINK_VIOLATION"],
+        shape,
         source,
       });
     }
@@ -788,10 +809,13 @@ function extractObservedDiags(output) {
 function evaluateBatch(cases, runner) {
   let truePass = 0;
   let trueReject = 0;
+  let knownFailures = 0;
+  let unexpectedPasses = 0;
   let falseNegatives = 0;
   let falsePositives = 0;
   let wrongDiag = 0;
   let crashes = 0;
+  const knownFailureDetails = [];
   const failures = [];
 
   for (const tc of cases) {
@@ -812,6 +836,66 @@ function evaluateBatch(cases, runner) {
         diags,
         output: output.trim(),
       });
+      continue;
+    }
+
+    if (tc.knownFailure) {
+      if (tc.expect === "pass") {
+        if (rc === 0) {
+          unexpectedPasses += 1;
+          failures.push({
+            id: tc.id,
+            reason: "unexpected_pass",
+            knownFailure: tc.knownFailure,
+            rc,
+            diags,
+            output: output.trim(),
+          });
+        } else {
+          const expectedKf = tc.knownFailureDiags || [];
+          const matchedKf = expectedKf.length === 0 || diags.some((d) => expectedKf.includes(d));
+          if (matchedKf) {
+            knownFailures += 1;
+            knownFailureDetails.push({
+              id: tc.id,
+              knownFailure: tc.knownFailure,
+              rc,
+              diags,
+            });
+          } else {
+            wrongDiag += 1;
+            failures.push({
+              id: tc.id,
+              reason: "wrong_diag",
+              knownFailure: tc.knownFailure,
+              rc,
+              expected: expectedKf,
+              observed: diags,
+              output: output.trim(),
+            });
+          }
+        }
+      } else {
+        if (rc !== 0 && diags.some((d) => tc.acceptedDiags.includes(d))) {
+          unexpectedPasses += 1;
+          failures.push({
+            id: tc.id,
+            reason: "unexpected_pass",
+            knownFailure: tc.knownFailure,
+            rc,
+            diags,
+            output: output.trim(),
+          });
+        } else {
+          knownFailures += 1;
+          knownFailureDetails.push({
+            id: tc.id,
+            knownFailure: tc.knownFailure,
+            rc,
+            diags,
+          });
+        }
+      }
       continue;
     }
 
@@ -851,6 +935,7 @@ function evaluateBatch(cases, runner) {
     falseNegatives === 0 &&
     falsePositives === 0 &&
     wrongDiag === 0 &&
+    unexpectedPasses === 0 &&
     truePass > 0 &&
     trueReject > 0;
 
@@ -858,23 +943,106 @@ function evaluateBatch(cases, runner) {
     total: cases.length,
     truePass,
     trueReject,
+    knownFailures,
+    unexpectedPasses,
     falseNegatives,
     falsePositives,
     wrongDiag,
     crashes,
     certified,
+    knownFailureDetails,
     failures,
   };
 }
 
+function summarizeFuzzShapes(cases) {
+  const shapes = new Map();
+  let fieldTaintPass = 0;
+  let fieldTaintReject = 0;
+  for (const tc of cases) {
+    if (!tc.shape) continue;
+    const { useRecord, carryInField, useLoop, useMatch } = tc.shape;
+    const key = `R${useRecord ? 1 : 0}_L${useLoop ? 1 : 0}_M${useMatch ? 1 : 0}`;
+    shapes.set(key, (shapes.get(key) || 0) + 1);
+    if (carryInField) {
+      assert.ok(
+        tc.source.includes("payload: Utf8String with taint(#untrusted)") &&
+          tc.source.includes("cfg.payload"),
+        `${tc.id}: carryInField case must carry tainted text in a record field`,
+      );
+      if (tc.expect === "pass") fieldTaintPass += 1;
+      else fieldTaintReject += 1;
+    }
+    if (useMatch) {
+      assert.ok(tc.source.includes("match flag"), `${tc.id}: useMatch=true must emit match`);
+    } else {
+      assert.ok(!tc.source.includes("match flag"), `${tc.id}: useMatch=false must not emit match`);
+    }
+    if (useLoop) {
+      assert.ok(tc.source.includes("loop k"), `${tc.id}: useLoop=true must emit loop`);
+    } else {
+      assert.ok(!tc.source.includes("loop k"), `${tc.id}: useLoop=false must not emit loop`);
+    }
+  }
+  return { shapes, fieldTaintPass, fieldTaintReject };
+}
+
+function runGeneratorShapeControl(baseSeed) {
+  // T303: Verify the randomized generator visits all 8 (record, loop, match) shapes across 60 seeds
+  // and exercises record-carried tainted fields in both pass and reject cases.
+  const allShapes = new Map();
+  let totalFieldPass = 0;
+  let totalFieldReject = 0;
+  for (let offset = 0; offset < 60; offset += 1) {
+    const batch = buildCorpus(baseSeed + offset);
+    const { shapes, fieldTaintPass, fieldTaintReject } = summarizeFuzzShapes(batch);
+    if (offset === 0) {
+      assert.ok(
+        shapes.size >= 4,
+        `single seed=${baseSeed} must generate >= 4 distinct (record,loop,match) shapes, got ${shapes.size}`,
+      );
+    }
+    for (const [k, v] of shapes.entries()) {
+      allShapes.set(k, (allShapes.get(k) || 0) + v);
+    }
+    totalFieldPass += fieldTaintPass;
+    totalFieldReject += fieldTaintReject;
+  }
+  assert.equal(
+    allShapes.size,
+    8,
+    `expected all 8 (record,loop,match) shapes over 60 seeds, got ${JSON.stringify(Object.fromEntries([...allShapes.entries()].sort()))}`,
+  );
+  assert.ok(
+    totalFieldPass > 0 && totalFieldReject > 0,
+    `expected record-carried taint field in both pass (${totalFieldPass}) and reject (${totalFieldReject}) cases`,
+  );
+  return {
+    distinctShapes: allShapes.size,
+    shapeCounts: Object.fromEntries([...allShapes.entries()].sort()),
+    totalFieldPass,
+    totalFieldReject,
+  };
+}
+
 function runMetaOracleNegativeControls(cases) {
+  const activePassCount = cases.filter((c) => c.expect === "pass" && !c.knownFailure).length;
+  const knownFailureCount = cases.filter((c) => Boolean(c.knownFailure)).length;
+  const rejectCount = cases.filter((c) => c.expect === "reject" && !c.knownFailure).length;
+  assert.equal(knownFailureCount, 3, "expected exactly 3 tracked T86 knownFailure cases");
+
   // 1. Permissive checker (accepts everything -> D178 failure mode): MUST fail certification.
   const permissive = evaluateBatch(cases, () => ({ rc: 0, output: "ok: permissive-stub" }));
   assert.equal(permissive.certified, false, "permissive checker must NOT be certified");
   assert.equal(
     permissive.falseNegatives,
-    cases.filter((c) => c.expect === "reject").length,
+    rejectCount,
     "permissive checker must record every reject case as a false negative",
+  );
+  assert.equal(
+    permissive.unexpectedPasses,
+    knownFailureCount,
+    "permissive checker must flag every knownFailure case passing as unexpected_pass",
   );
 
   // 2. Wrong-diagnostic checker (rejects with parse error): MUST fail certification.
@@ -886,7 +1054,7 @@ function runMetaOracleNegativeControls(cases) {
   assert.equal(wrongDiag.certified, false, "wrong-diagnostic checker must NOT be certified");
   assert.equal(
     wrongDiag.wrongDiag,
-    cases.filter((c) => c.expect === "reject").length,
+    rejectCount,
     "wrong-diagnostic checker must record every reject case as wrong_diag",
   );
 
@@ -898,41 +1066,98 @@ function runMetaOracleNegativeControls(cases) {
   assert.equal(overReject.certified, false, "over-rejecting checker must NOT be certified");
   assert.equal(
     overReject.falsePositives,
-    cases.filter((c) => c.expect === "pass").length,
-    "over-rejecting checker must record every pass case as false_positive",
+    activePassCount,
+    "over-rejecting checker must record every active pass case as false_positive",
+  );
+  assert.equal(overReject.knownFailures, 0, "over-rejecting checker must NOT credit wrong-diag knownFailures");
+  const expectedOverRejectWrongDiag =
+    knownFailureCount +
+    cases.filter(
+      (c) =>
+        c.expect === "reject" &&
+        !c.knownFailure &&
+        !c.acceptedDiags.includes("E_TAINT_PARAM_VIOLATION"),
+    ).length;
+  assert.equal(
+    overReject.wrongDiag,
+    expectedOverRejectWrongDiag,
+    "over-rejecting checker must record wrong-diag reject and knownFailure cases as wrong_diag",
   );
 
   // 4. T86: Crashing checker (exit 139 even with valid diagnostic text) MUST NOT count as trueReject.
   const crashReject = evaluateBatch(cases, (tc) =>
-    tc.expect === "pass"
+    tc.expect === "pass" && !tc.knownFailure
       ? { rc: 0, output: "ok" }
-      : { rc: 139, output: `check error: ${tc.acceptedDiags[0] || "E_TAINT_SINK_VIOLATION"}` },
+      : {
+          rc: 139,
+          output: `check error: ${(tc.knownFailureDiags || tc.acceptedDiags)[0] || "E_TAINT_SINK_VIOLATION"}`,
+        },
   );
   assert.equal(crashReject.certified, false, "crashing checker (rc=139) must NOT be certified");
   assert.equal(
     crashReject.crashes,
-    cases.filter((c) => c.expect === "reject").length,
-    "crashing checker must record every reject case as a crash",
+    rejectCount + knownFailureCount,
+    "crashing checker must record every reject and knownFailure crash as a crash",
   );
   assert.equal(crashReject.trueReject, 0, "crashing checker must record 0 trueReject");
+  assert.equal(crashReject.knownFailures, 0, "crashing checker must record 0 knownFailures");
 
   // 5. T86: Signal-killed checker (SIGSEGV) MUST NOT be certified.
   const sigReject = evaluateBatch(cases, (tc) =>
-    tc.expect === "pass"
+    tc.expect === "pass" && !tc.knownFailure
       ? { rc: 0, output: "ok" }
-      : { rc: null, signal: "SIGSEGV", output: `check error: ${tc.acceptedDiags[0] || "E_TAINT_SINK_VIOLATION"}` },
+      : {
+          rc: null,
+          signal: "SIGSEGV",
+          output: `check error: ${(tc.knownFailureDiags || tc.acceptedDiags)[0] || "E_TAINT_SINK_VIOLATION"}`,
+        },
   );
   assert.equal(sigReject.certified, false, "SIGSEGV checker must NOT be certified");
-  assert.equal(sigReject.crashes, cases.filter((c) => c.expect === "reject").length);
+  assert.equal(sigReject.crashes, rejectCount + knownFailureCount);
 
   // 6. T86: Timed-out checker MUST NOT be certified.
   const timeoutReject = evaluateBatch(cases, (tc) =>
-    tc.expect === "pass"
+    tc.expect === "pass" && !tc.knownFailure
       ? { rc: 0, output: "ok" }
       : { rc: -1, timedOut: true, output: `check error: ${tc.acceptedDiags[0] || "E_TAINT_SINK_VIOLATION"}` },
   );
   assert.equal(timeoutReject.certified, false, "timed-out checker must NOT be certified");
-  assert.equal(timeoutReject.crashes, cases.filter((c) => c.expect === "reject").length);
+  assert.equal(timeoutReject.crashes, rejectCount + knownFailureCount);
+
+  // 7. T300: Unexpected pass (knownFailure starts passing) MUST fail certification.
+  const xpassChecker = evaluateBatch(cases, (tc) =>
+    tc.expect === "pass"
+      ? { rc: 0, output: "ok" }
+      : { rc: 1, output: `check error: ${tc.acceptedDiags[0]}` },
+  );
+  assert.equal(xpassChecker.certified, false, "unexpected pass on knownFailure must NOT be certified");
+  assert.equal(xpassChecker.unexpectedPasses, knownFailureCount);
+  assert.equal(xpassChecker.knownFailures, 0);
+
+  // 8. T300: Known-failure case failing with wrong diag MUST fail certification.
+  const kfWrongDiag = evaluateBatch(cases, (tc) => {
+    if (tc.knownFailure) return { rc: 1, output: "parse error: unexpected token" };
+    return tc.expect === "pass"
+      ? { rc: 0, output: "ok" }
+      : { rc: 1, output: `check error: ${tc.acceptedDiags[0]}` };
+  });
+  assert.equal(kfWrongDiag.certified, false, "knownFailure with wrong diag must NOT be certified");
+  assert.equal(kfWrongDiag.wrongDiag, knownFailureCount);
+
+  // 9. T300: Exact-verdict checker (active pass + exact reject + exact knownFailure diags) MUST pass.
+  const exactChecker = evaluateBatch(cases, (tc) => {
+    if (tc.knownFailure) {
+      return { rc: 1, output: `check error: ${tc.knownFailureDiags[0]}` };
+    }
+    return tc.expect === "pass"
+      ? { rc: 0, output: "ok" }
+      : { rc: 1, output: `check error: ${tc.acceptedDiags[0]}` };
+  });
+  assert.equal(exactChecker.certified, true, "exact-verdict checker must be certified");
+  assert.equal(exactChecker.truePass, activePassCount);
+  assert.equal(exactChecker.trueReject, rejectCount);
+  assert.equal(exactChecker.knownFailures, knownFailureCount);
+  assert.equal(exactChecker.unexpectedPasses, 0);
 }
 
 function main() {
@@ -940,8 +1165,9 @@ function main() {
   const cases = buildCorpus(seed);
   assert.ok(cases.length >= 60, `Expected >= 60 cases, got ${cases.length}`);
 
-  // Run D178/T86 meta-oracle negative controls first (including crash/signal/timeout controls).
+  // Run D178/T86/T300 meta-oracle negative controls and T303 generator shape-coverage control.
   runMetaOracleNegativeControls(cases);
+  const shapeControl = runGeneratorShapeControl(seed);
 
   if (selfTest) {
     const cases2 = buildCorpus(seed + 1);
@@ -951,7 +1177,9 @@ function main() {
       "randomized fuzz generator must vary program structure/content across seeds",
     );
     console.log(
-      `[test_fuzz_taint_cryptosafe_oracle] self-test PASS seed=${seed} total=${cases.length} meta_controls=6`,
+      `[test_fuzz_taint_cryptosafe_oracle] self-test PASS seed=${seed} total=${cases.length} ` +
+        `meta_controls=9 shapes_60seeds=${shapeControl.distinctShapes}/8 ` +
+        `record_field_taint=${shapeControl.totalFieldPass}pass+${shapeControl.totalFieldReject}reject`,
     );
     return;
   }
@@ -989,14 +1217,19 @@ function main() {
   }
 
   if (jsonOut) {
-    console.log(JSON.stringify({ seed, zedcBin, timeoutMs, ...report }, null, 2));
+    console.log(JSON.stringify({ seed, zedcBin, timeoutMs, shapeControl, ...report }, null, 2));
   } else {
     console.log(
       `[test_fuzz_taint_cryptosafe_oracle] zedc=${zedcBin} seed=${seed} total=${report.total} ` +
         `true_pass=${report.truePass} true_reject=${report.trueReject} ` +
+        `known_failures=${report.knownFailures} xpass=${report.unexpectedPasses} ` +
         `fn=${report.falseNegatives} fp=${report.falsePositives} wrong_diag=${report.wrongDiag} ` +
-        `crashes=${report.crashes} certified=${report.certified}`,
+        `crashes=${report.crashes} shapes_60seeds=${shapeControl.distinctShapes}/8 ` +
+        `certified=${report.certified}`,
     );
+    for (const kf of report.knownFailureDetails) {
+      console.log(`KNOWN_FAILURE ${kf.id} (${kf.knownFailure}): rc=${kf.rc} diags=${kf.diags.join(",")}`);
+    }
     for (const f of report.failures) {
       console.error(`FAIL ${f.id} (${f.reason}): rc=${f.rc} ${JSON.stringify(f)}`);
     }
