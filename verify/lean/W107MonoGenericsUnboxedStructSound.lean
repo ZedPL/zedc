@@ -21,7 +21,6 @@ namespace W107MonoGenericsUnboxedStruct
 inductive PrimTy where | int | f64 | f32 | bool | utf8String deriving Repr, DecidableEq
 inductive Ty where
   | prim (p : PrimTy) | tvar (idx : Nat) | structApp (name : String) (args : List Ty)
-  deriving Repr
 def Ty.beq : Ty → Ty → Bool
   | .prim p₁, .prim p₂ => p₁ == p₂ | .tvar i₁, .tvar i₂ => i₁ == i₂
   | .structApp n₁ a₁, .structApp n₂ a₂ => n₁ == n₂ && beqList a₁ a₂
@@ -97,12 +96,12 @@ where mangleToksList : List Ty → List String
   | [] => [] | t :: ts => t.mangleToks ++ mangleToksList ts
 def canonicalSpecName (name : String) : List Ty → String
   | [] => name | a :: as => String.intercalate "__" (name :: Ty.mangleToks.mangleToksList (a :: as))
-structure MonoKey where (name : String) (args : List Ty) deriving Repr, DecidableEq
-structure FieldDecl where (fname : String) (fty : Ty) deriving Repr, DecidableEq
+structure MonoKey where (name : String) (args : List Ty) deriving DecidableEq
+structure FieldDecl where (fname : String) (fty : Ty) deriving DecidableEq
 structure StructDecl where
-  (name : String) (arity : Nat) (unboxed : Bool) (fields : List FieldDecl) deriving Repr, DecidableEq
+  (name : String) (arity : Nat) (unboxed : Bool) (fields : List FieldDecl) deriving DecidableEq
 structure SpecStruct where
-  (key : MonoKey) (specName : String) (unboxed : Bool) (fields : List FieldDecl) deriving Repr, DecidableEq
+  (key : MonoKey) (specName : String) (unboxed : Bool) (fields : List FieldDecl) deriving DecidableEq
 def lookupFieldTy : List FieldDecl → String → Option Ty
   | [], _ => none | fd :: r, f => if fd.fname == f then some fd.fty else lookupFieldTy r f
 def instantiateStruct (decl : StructDecl) (args : List Ty) : Option SpecStruct :=

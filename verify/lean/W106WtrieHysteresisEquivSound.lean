@@ -90,7 +90,6 @@ private theorem chunksOfAux_spec (k fuel : Nat) (hk : 0 < k) (xs : List Int) (hf
 inductive WNode where
   | leaf (elems : List Int)
   | inner (children : List WNode)
-  deriving Repr
 mutual
   def WNode.toList : WNode → List Int
     | .leaf elems => elems | .inner cs => WNode.toListList cs
@@ -327,7 +326,6 @@ theorem len_le_subCap_stepsForLen (len : Nat) : len ≤ subCap (stepsForLen len)
 inductive ArrRep where
   | flat (data : List Int) (sharedCow : Bool) (probation : Nat)
   | wtrie (len : Nat) (steps : Nat) (root : WNode) (flattenCd : Nat)
-  deriving Repr
 def ArrRep.model : ArrRep → List Int
   | .flat data _ _ => data | .wtrie _ _ root _ => root.toList
 def ArrRep.wf : ArrRep → Prop

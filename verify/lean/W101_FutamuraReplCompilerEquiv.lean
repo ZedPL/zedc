@@ -264,7 +264,6 @@ inductive Instr where
   | branch (thenCode elseCode : List Instr)
   | bindLocal (x : String)
   | unbindLocal
-  deriving Repr
 
 /-- Compile an `Expr` into a structured stack-machine instruction sequence. -/
 def compile : Expr → List Instr

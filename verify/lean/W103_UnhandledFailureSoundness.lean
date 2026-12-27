@@ -90,8 +90,8 @@ end UnionTy
 
 /-! ## 3. Runtime Values & Semantic Typing -/
 
-inductive PureVal where | int (n : Int) | bool (b : Bool) | arr (xs : List PureVal) deriving Repr
-inductive RuntimeVal where | ok (v : PureVal) | fail (e : FailAtom) deriving Repr
+inductive PureVal where | int (n : Int) | bool (b : Bool) | arr (xs : List PureVal)
+inductive RuntimeVal where | ok (v : PureVal) | fail (e : FailAtom)
 
 inductive PureVal.HasBaseTy : PureVal → BaseTy → Prop where
   | int (n : Int) : PureVal.HasBaseTy (.int n) .int

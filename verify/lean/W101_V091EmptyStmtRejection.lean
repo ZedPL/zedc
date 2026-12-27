@@ -38,21 +38,21 @@ mutual
     | atom (a : Atom)
     | ifExpr (cond : Expr) (thenB : Block) (elseB : Block)
     | forExpr (var : Nat) (iter : Expr) (body : Block)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   inductive ElseBranch where
     | noElse | elseBlock (b : Block) | elseIf (cond : Expr) (thenB : Block) (next : ElseBranch)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   inductive Stmt where
     | bind (lhs : Nat) (rhs : Expr) | exprStmt (a : Atom)
     | nonBoundIf (cond : Expr) (thenB : Block) (elseB : ElseBranch)
     | nonBoundFor (var : Nat) (iter : Expr) (body : Block)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   inductive StmtList where
     | nil | cons (head : Stmt) (tail : StmtList)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
   inductive Block where
     | mk (stmts : StmtList) (tail : Option Atom)
-    deriving DecidableEq, Repr
+    deriving DecidableEq
 end
 
 def yieldAtom : Atom → List Tok | .var id => [.ident id] | .num n => [.lit n]
