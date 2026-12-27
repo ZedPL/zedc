@@ -43,7 +43,7 @@ from typing import Any
 
 HIGH_MEM_CU_PER_HR = 0.26
 HIGH_MEM_VCPUS = 8
-PMU_FORBIDDEN_RE = re.compile(r"ZED_BENCH_REQUIRE_PMU\s*=\s*(?:1|true|yes)", re.I)
+PMU_FORBIDDEN_RE = re.compile(r"""ZED_BENCH_REQUIRE_PMU\s*=\s*['"]?(?:1|true|yes|on)['"]?""", re.I)
 REPRO_B64_START = "===ZED_FUZZ_REPRO_TGZ_B64_BEGIN==="
 REPRO_B64_END = "===ZED_FUZZ_REPRO_TGZ_B64_END==="
 
@@ -74,7 +74,7 @@ def scrub_colab_output(text: str) -> str:
 def assert_no_pmu(env: dict[str, str], text: str = "") -> None:
     """Fail-closed guard: NEVER allow hardware-PMU runs on Colab."""
     val = (env.get("ZED_BENCH_REQUIRE_PMU") or "").strip().lower()
-    if val in ("1", "true", "yes"):
+    if val not in ("", "0", "false", "no", "off"):
         raise RuntimeError(
             "REFUSED: ZED_BENCH_REQUIRE_PMU is enabled in environment — "
             "hardware-PMU workloads are strictly forbidden on Colab."
@@ -325,6 +325,8 @@ def build_payload_tar_xz(
 
 def build_remote_shard_script(spec: ShardSpec, payload_b64: str) -> str:
     """Render the self-contained bash script executed on one Colab High-Mem VM via ``colab exec``."""
+    if spec.wasm_target not in ("wasm32-wasi", "wasm32-standalone", "none"):
+        raise ValueError(f"invalid wasm_target: {spec.wasm_target!r}")
     # Per-shard command timeout leaves 20s headroom for reproducer archive emission & cleanup.
     cmd_budget = max(20, spec.budget_secs - 20)
     extra_flags: list[str] = []
@@ -350,7 +352,7 @@ cleanup_remote() {{
 trap cleanup_remote EXIT
 
 if ! command -v gcc >/dev/null 2>&1; then
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq gcc binutils >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc binutils >/dev/null
 fi
 
 base64 -d <<'__PAYLOAD_B64__' | tar -xJf - -C "$WORK"
@@ -371,7 +373,8 @@ timeout --kill-after=10 {cmd_budget} bash "$WORK/payload/repo/scripts/run_bootst
 
 if [ -d "$WORK/out/reproducers" ] && [ -n "$(ls -A "$WORK/out/reproducers" 2>/dev/null)" ]; then
   echo "{REPRO_B64_START}"
-  TAR_ITEMS=(summary.txt reproducers)
+  TAR_ITEMS=(reproducers)
+  [ -f "$WORK/out/summary.txt" ] && TAR_ITEMS+=(summary.txt)
   [ -f "$WORK/out/triage.txt" ] && TAR_ITEMS+=(triage.txt)
   tar -czf - -C "$WORK/out" "${{TAR_ITEMS[@]}}" | base64 -w 76
   echo "{REPRO_B64_END}"
@@ -412,21 +415,33 @@ def build_colab_exec_argv(
 
 def extract_reproducer_archive(stdout_text: str, dest_dir: Path) -> bool:
     """Extract base64-encoded reproducer tar.gz emitted between sentinel markers, if present."""
-    if REPRO_B64_START not in stdout_text or REPRO_B64_END not in stdout_text:
+    if REPRO_B64_START not in stdout_text:
         return False
     after = stdout_text.split(REPRO_B64_START, 1)[1]
+    if REPRO_B64_END not in after:
+        return False
     b64_chunk = after.split(REPRO_B64_END, 1)[0].strip()
     if not b64_chunk:
         return False
     raw_tgz = base64.b64decode(b64_chunk)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
     with tarfile.open(fileobj=io.BytesIO(raw_tgz), mode="r:gz") as tf:
-        # Safe extraction rejecting absolute paths or path traversal.
-        for member in tf.getmembers():
+        # Fail-closed extraction: allow only regular files/dirs strictly within dest_dir (no symlinks/links/dev).
+        members = tf.getmembers()
+        for member in members:
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"unsafe non-file archive member rejected: {member.name}")
             member_path = Path(member.name)
             if member_path.is_absolute() or ".." in member_path.parts:
                 raise RuntimeError(f"unsafe archive member rejected: {member.name}")
-        tf.extractall(path=str(dest_dir))
+            target = (dest_root / member_path).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise RuntimeError(f"unsafe archive member escape rejected: {member.name}")
+        try:
+            tf.extractall(path=str(dest_dir), members=members, filter="data")
+        except TypeError:
+            tf.extractall(path=str(dest_dir), members=members)
     return True
 
 
@@ -500,12 +515,25 @@ def run_one_shard(
         )
         rc = proc.returncode
         stdout_raw = proc.stdout or ""
-        repro_extracted = extract_reproducer_archive(stdout_raw, shard_dir)
         stdout_clean = scrub_colab_output(stdout_raw)
         stderr_clean = scrub_colab_output(proc.stderr or "")
+        try:
+            repro_extracted = extract_reproducer_archive(stdout_raw, shard_dir)
+        except Exception as exc:
+            rc = rc or 1
+            err_note = scrub_colab_output(f"reproducer archive rejected: {exc}")
+            stderr_clean = f"{stderr_clean}\n{err_note}".strip()
     except subprocess.TimeoutExpired as exc:
         rc = 124
+        raw_out = exc.stdout or ""
+        if isinstance(raw_out, bytes):
+            raw_out = raw_out.decode("utf-8", errors="replace")
+        stdout_clean = scrub_colab_output(raw_out)
         stderr_clean = scrub_colab_output(f"shard timed out after {spec.budget_secs}s: {exc}")
+        try:
+            repro_extracted = extract_reproducer_archive(raw_out, shard_dir)
+        except Exception:
+            pass
     finally:
         script_path.unlink(missing_ok=True)
         # Belt-and-suspenders zero-standby teardown (even though `colab exec` auto-stops without `--keep`).
@@ -912,7 +940,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     created: list[dict[str, Any]] = [
-        item for item in (prov_data.get("created") or []) if isinstance(item, dict) and item.get("session")
+        item
+        for item in (prov_data.get("created") or [])
+        if isinstance(item, dict) and item.get("profile") and item.get("session")
     ]
     if not created:
         reap_partial_provision(prov.stdout or "")
