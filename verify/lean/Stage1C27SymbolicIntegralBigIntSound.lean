@@ -1739,7 +1739,7 @@ theorem witness_logAbs_negative_component_definite :
 /-! ## 6. Flat-Arena `SymAst` DAG Memoization Equivalence & Exponential Blowup Refutation (C26) -/
 
 /-- Symbolic expression node in the flat append-only `SymAst` arena, mirroring
-    `SymNode` in `zed/selfhost/stage1_driver/lower_ad_sym_diff.zed`. -/
+    `SymNode` in `zed/selfhost/opt/symbolic/arena_node.zed`. -/
 inductive DagNode where
   | sRat (q : RatQ)
   | sVar (v : String)

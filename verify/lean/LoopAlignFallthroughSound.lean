@@ -875,7 +875,7 @@ def rewriteMachInst (prog : InstStream) (isHeader : Nat → Bool) (alignBytes ma
   | _ => inst
 
 /-- Predicate asserting that every branch in `prog` fits its encoding width after alignment
-    padding (models `branches_fit_plan` in `zed/backend/x64_full/loop_align.zed`). -/
+    padding (models former helper branches_fit_plan (refactored/removed from `zed/backend/x64_full/loop_align.zed`)). -/
 def BranchesFitPlan (prog : InstStream) (isHeader : Nat → Bool)
     (alignBytes maxPad : Nat) : Prop :=
   ∀ k (inst : MachInst), prog[k]? = some inst →

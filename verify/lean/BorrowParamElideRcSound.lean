@@ -1186,7 +1186,7 @@ theorem HeapRcShifted.cowWrite_both_unborrowed {δ : RcShift} {hOwned hOwned' hO
     ============================================================================ -/
 
 /-- Function ABI and security boundary flags mirroring `init_borrow_mask` in
-    `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`. -/
+    `zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed`. -/
 structure FnFlags where
   isForeign : Bool := false
   isCryptosafe : Bool := false
@@ -1199,8 +1199,7 @@ structure FnFlags where
 def FnFlags.canBorrow (fl : FnFlags) : Bool :=
   !fl.isForeign && !fl.isCryptosafe && !fl.isMain && !fl.isAddrTaken
 
-/-- External runtime call signature mirroring `rt_call_rc_sig` and `is_disq_rt` in
-    `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`. -/
+/-- External runtime call signature mirroring `rt_call_rc_sig` and former helper is_disq_rt (refactored/removed from `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`). -/
 structure RtSig where
   ownedMask : List Bool
   isDisq : Bool := false
@@ -1620,7 +1619,7 @@ def isRodataReg (body : List Instr) (u : Reg) : Bool :=
   body.any (fun ins => match ins with | .loadRodata dst _ => dst == u | _ => false)
 
 /-- Initial optimistic borrow mask for a function, mirroring `init_borrow_mask` in
-    `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`:
+    `zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed`:
     - All `false` if `!fn.flags.canBorrow` (foreign, `@cryptosafe`, `main`, or addr-taken).
     - Otherwise bit `p` is `true` iff `bodyDropsReg fn.body p = true`. -/
 def initFnMask (fn : FnDef) : List Bool :=
@@ -1649,7 +1648,7 @@ def rtArgsForceOwned (sig : RtSig) (args : List Reg) (p : ParamIdx) : Bool :=
     | a :: rest => (a == p && sig.forcesOwned k) || go (k + 1) rest
   go 0 args
 
-/-- Exact formal mirror of `inst_forces_owned` in `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`.
+/-- Exact formal mirror of `inst_forces_owned` in `zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed`.
     Returns `true` iff instruction `ins` requires parameter `p` to be owned (prevents borrowing):
     - `IR_RET`: returns `p`
     - `IR_STORE_I64` (`storeField`): stores `p` into a heap container
@@ -1678,7 +1677,7 @@ def fnBodyForcesOwned (bt : BorrowTable) (fn : FnDef) (p : ParamIdx) : Bool :=
 
 /-- Checks whether every tail-call site in `prog` targeting `(g, k)` passes either an
     immortal `.rodata` register or a borrowed parameter of the caller.
-    Mirrors `enforce_tail_calls` in `zed/selfhost/stage1_driver/rc_borrow_analyze.zed`. -/
+    Mirrors `enforce_tail_calls` in `zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed`. -/
 def tailCallSlotSafeInFn (bt : BorrowTable) (callerId : FuncId) (callerFn : FnDef)
     (g : FuncId) (k : ParamIdx) : Bool :=
   callerFn.body.all (fun ins =>

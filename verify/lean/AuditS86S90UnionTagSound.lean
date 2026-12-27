@@ -1247,7 +1247,7 @@ def joinComma : List String → String
   | [s] => s
   | s :: s' :: rest => s ++ "," ++ joinComma (s' :: rest)
 
-/-- Exact string serializer matching `s1_canon_ty_d` in `zed/selfhost/stage1_driver/lower_union.zed`
+/-- Exact string serializer matching former helper s1_canon_ty_d (refactored/removed from `zed/selfhost/stage1_driver/lower_union.zed`)
     (structurally recursive on `d : Nat` so it reduces directly in the Lean 4 kernel). -/
 def s1CanonTyStrD (al : AliasEnv) : Nat → S1Type → String
   | 0, _ => "?"

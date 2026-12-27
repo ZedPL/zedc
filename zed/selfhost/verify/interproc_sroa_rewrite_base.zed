@@ -1,0 +1,386 @@
+//! Independent certificate-driven rewriter and node-by-node equivalence checker for
+//! `verify.interproc_sroa_check` (L121).
+//!
+//! Strictly TCB-isolated and acyclic: depends only on `intern` and `zir`. Verifies that `after` is the exact
+//! result of applying the certified SROA entries to `before`, checking every node's opcode, operands, call
+//! target, outputs, region results, and nested regions.
+
+import intern.interner.{SymId};
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind};
+
+/// Module-local constants.
+
+PortCaps = [];
+
+K = { #maxRegionDepth -> 64, #invalidVal -> -1, #slotStride -> 65536 };
+
+/// Constant scalar map key for rewrite verification.
+type RewriteMapKey = #rIntKey(int) | #rBoolKey(bool) | #rAtomKey(SymId) | #rStrKey(Utf8String);
+
+/// Static aggregate shape for rewrite verification.
+type RewriteAggShape = #rRecordShape([SymId]) | #rTupleShape(int) | #rMapShape([RewriteMapKey]);
+
+/// Normalized SROA entry for rewrite verification.
+struct RewriteEntry { func: FuncId, is_return: bool, slot: int, shape: RewriteAggShape }
+
+/// Map from packed `(FuncId, slot)` or output index to [RewriteAggShape].
+type RewriteShapeMap = Map(int, RewriteAggShape);
+
+/// Scalarized aggregate binding mapping a `before` aggregate `ValueId` to its `after` scalar `ValueId`s.
+struct AggScalarBinding { shape: RewriteAggShape, scalars: [ValueId] }
+
+/// Environment threaded through region and node equivalence verification.
+struct EquivEnv { val_map: Map(int, ValueId), agg_map: Map(int, AggScalarBinding) }
+
+/// Indexed parameter and return SROA shape maps built from certificate entries.
+struct SroaMaps { param_shapes: RewriteShapeMap, return_shapes: RewriteShapeMap }
+
+/// Packs `(fid, slot)` into a unique integer map key.
+pack_key(fid: FuncId, slot: int) -> int = fid * K[#slotStride] + slot;
+
+/// Returns the number of scalarized fields in [shape].
+shape_len(shape: RewriteAggShape) -> int = match shape {
+    #rRecordShape(fs) -> fs.len,
+    #rTupleShape(ar) -> ar,
+    #rMapShape(ks) -> ks.len,
+};
+
+/// Unwraps an optional `ValueId` slice, defaulting to `[]`.
+io_or_empty(opt: #none | #some([ValueId])) -> [ValueId] = match opt { #none -> [], #some(x) -> x };
+
+/// Bounded integer lookup returning `-1` when out of bounds.
+at_or_neg1(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { -1 };
+
+/// Builds [SroaMaps] from normalized certificate [entries].
+build_sroa_maps(entries: [RewriteEntry]) -> SroaMaps {
+    st = loop i {
+        initial .pm: RewriteShapeMap = {};
+        initial .rm: RewriteShapeMap = {};
+        while i < entries.len;
+        e = entries[i];
+        k = pack_key(e.func, e.slot);
+        if e.is_return {
+            rm*.set(k, e.shape);
+        } else {
+            pm*.set(k, e.shape);
+        };
+    };
+    SroaMaps(param_shapes: st.pm, return_shapes: st.rm)
+}
+
+/// Structural equality for [RewriteMapKey].
+local key_eq(a: RewriteMapKey, b: RewriteMapKey) -> bool = match (a, b) {
+    (#rIntKey(x), #rIntKey(y)) -> x == y,
+    (#rBoolKey(x), #rBoolKey(y)) -> x == y,
+    (#rAtomKey(x), #rAtomKey(y)) -> x.raw == y.raw,
+    (#rStrKey(x), #rStrKey(y)) -> x == y,
+    _ -> false,
+};
+
+/// Extracts a constant scalar [RewriteMapKey] from [vid] in [m], or `#none`.
+local extract_const_key(m: ZirModule, vid: ValueId) -> #none | #some(RewriteMapKey) = match m.values[vid] {
+    #outOfBounds -> #none,
+    vd -> match vd.origin {
+        #nodeOutput(nid, _) -> match m.nodes[nid] {
+            #outOfBounds -> #none,
+            nd -> match nd.kind {
+                #constVal(cid) -> match m.consts[cid] {
+                    #int(v) -> #some(#rIntKey(v)),
+                    #bool(b) -> #some(#rBoolKey(b)),
+                    #atom(s) -> #some(#rAtomKey(s)),
+                    #str(s) -> #some(#rStrKey(s)),
+                    _ -> #none,
+                },
+                _ -> #none,
+            },
+        },
+        _ -> #none,
+    },
+};
+
+/// Structural equality for `ConstVal` literals across `before` and `after`.
+const_val_eq(a: ConstVal, b: ConstVal) -> bool = match (a, b) {
+    (#unit, #unit) -> true,
+    (#bool(x), #bool(y)) -> x == y,
+    (#int(x), #int(y)) -> x == y,
+    (#str(x), #str(y)) -> x == y,
+    (#atom(x), #atom(y)) -> x.raw == y.raw,
+    (#f64(x), #f64(y)) -> x.bits == y.bits,
+    (#f32(x), #f32(y)) -> x.bits == y.bits,
+    (#rat(x), #rat(y)) -> x.num == y.num && x.den == y.den,
+    (#bytes(xs), #bytes(ys)) -> xs.len == ys.len
+        && loop i {
+            initial .ok = true;
+            while i < xs.len && ok;
+            ok' = xs[i] == ys[i];
+        }.ok,
+    _ -> false,
+};
+
+/// Returns all direct child region IDs owned by structured control-flow node [k].
+child_regions(m: ZirModule, k: NodeKind) -> [RegionId] = match k {
+    #theta(b) -> [b],
+    #lambda(b, _, _) -> [b],
+    #gamma(sp) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #parBool(_, _, sp) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #parFork(_, _, _, sp) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #dagSchedule(_, sp, _) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #elseHandle(b, arms, da) -> {
+        r2: [RegionId] = match zir_else_arms(m, arms) {
+            #none -> [b],
+            #some(al) -> loop i {
+                initial .a: [RegionId] = [b];
+                while i < al.len;
+                a*.push(al[i].handler);
+            }.a,
+        };
+        match da { #none -> r2, #some(dr) -> r2.push(dr) }
+    },
+    _ -> [],
+};
+
+/// Returns `true` iff [nid] in [m] is a neutralized `#constVal(#unit)` node with zero inputs.
+is_neutralized_unit_node(m: ZirModule, nid: NodeId) -> bool = match m.nodes[nid] {
+    #outOfBounds -> false,
+    nd -> nd.inputs.len == 0
+        && match nd.kind { #constVal(cid) -> match m.consts[cid] { #unit -> true, _ -> false }, _ -> false },
+};
+
+/// Looks up a `before` `ValueId` in `env.val_map`, returning `-1` if unbound.
+lookup_val(env: EquivEnv, bv: ValueId) -> ValueId = if env.val_map.contains(bv) { env.val_map[bv] } else {
+    K[#invalidVal]
+};
+
+/// Checks that `b_ins` maps 1-to-1 to `a_ins` under `env.val_map`.
+inputs_match(env: EquivEnv, b_ins: [ValueId], a_ins: [ValueId]) -> bool = b_ins.len == a_ins.len
+    && loop i {
+        initial .ok = true;
+        while i < b_ins.len && ok;
+        ok' = lookup_val(env, b_ins[i]) == a_ins[i];
+    }.ok;
+
+/// Binds `b_outs[i] -> a_outs[i]` in `env.val_map`.
+bind_outputs(env: EquivEnv, b_outs: [ValueId], a_outs: [ValueId]) -> #none | #some(EquivEnv) = if b_outs.len
+    != a_outs.len { #none } else {
+    vm = loop i {
+        initial .m = env.val_map;
+        while i < b_outs.len;
+        m*.set(b_outs[i], a_outs[i]);
+    }.m;
+    #some(env with { val_map = vm })
+};
+
+/// Extracts canonical field `ValueId`s from a `#tupleMake`, `#recordMake`, or `#mapMake` node in [m].
+extract_make_fields(m: ZirModule, nid: NodeId, shape: RewriteAggShape) -> #none
+    | #some([ValueId]) = match m.nodes[nid] {
+    #outOfBounds -> #none,
+    nd -> match (nd.kind, shape) {
+        (#prim(#tupleMake), #rTupleShape(ar)) -> match zir_node_inputs(m, nid) {
+            #some(ins) -> if ins.len == ar { #some(ins) } else { #none },
+            #none -> #none,
+        },
+        (#prim(#recordMake), #rRecordShape(fs)) -> match zir_node_inputs(m, nid) {
+            #some(ins) -> extract_record_fields(m, ins, fs),
+            #none -> #none,
+        },
+        (#prim(#mapMake), #rMapShape(ks)) -> match zir_node_inputs(m, nid) {
+            #some(ins) -> extract_map_fields(m, ins, ks),
+            #none -> #none,
+        },
+        _ -> #none,
+    },
+};
+
+/// Extracts record field values in canonical [fs] order from alternating `(atom_key, val)` [ins].
+local extract_record_fields(m: ZirModule, ins: [ValueId], fs: [SymId]) -> #none
+    | #some([ValueId]) = if ins.len != fs.len * 2 { #none } else {
+    st = loop fi {
+        initial .out: [ValueId] = [];
+        initial .ok = true;
+        while fi < fs.len && ok;
+        want = fs[fi];
+        found = loop pi {
+            initial .v = K[#invalidVal];
+            while pi * 2 < ins.len && v < 0;
+            match extract_const_key(m, ins[pi * 2]) {
+                #some(#rAtomKey(sym)) -> if sym.raw == want.raw {
+                    v' = ins[pi * 2 + 1];
+                },
+                _ -> {},
+            };
+        }.v;
+        if found < 0 {
+            ok' = false;
+        } else {
+            out*.push(found);
+        };
+    };
+    if st.ok { #some(st.out) } else { #none }
+};
+
+/// Extracts map values in canonical [ks] order from alternating `(const_key, val)` [ins].
+local extract_map_fields(m: ZirModule, ins: [ValueId], ks: [RewriteMapKey]) -> #none
+    | #some([ValueId]) = if ins.len != ks.len * 2 { #none } else {
+    st = loop ki {
+        initial .out: [ValueId] = [];
+        initial .ok = true;
+        while ki < ks.len && ok;
+        want = ks[ki];
+        found = loop pi {
+            initial .v = K[#invalidVal];
+            while pi * 2 < ins.len && v < 0;
+            match extract_const_key(m, ins[pi * 2]) {
+                #some(k) -> if key_eq(k, want) {
+                    v' = ins[pi * 2 + 1];
+                },
+                #none -> {},
+            };
+        }.v;
+        if found < 0 {
+            ok' = false;
+        } else {
+            out*.push(found);
+        };
+    };
+    if st.ok { #some(st.out) } else { #none }
+};
+
+/// Maps a `before` aggregate `ValueId` [bv] of [shape] to its expected `after` scalar `ValueId`s.
+resolve_agg_to_after_scalars(before: ZirModule, bv: ValueId, shape: RewriteAggShape, env: EquivEnv) -> #none
+    | #some([ValueId]) {
+    want_k = shape_len(shape);
+    if env.agg_map.contains(bv) {
+        sc = env.agg_map[bv].scalars;
+        if sc.len == want_k { #some(sc) } else { #none }
+    } else {
+        match before.values[bv] {
+            #outOfBounds -> #none,
+            vd -> match vd.origin {
+                #nodeOutput(src_nid, _) -> match extract_make_fields(before, src_nid, shape) {
+                    #none -> #none,
+                    #some(b_fields) -> {
+                        st = loop i {
+                            initial .out: [ValueId] = [];
+                            initial .ok = true;
+                            while i < b_fields.len && ok;
+                            av = lookup_val(env, b_fields[i]);
+                            if av < 0 {
+                                ok' = false;
+                            } else {
+                                out*.push(av);
+                            };
+                        };
+                        if st.ok { #some(st.out) } else { #none }
+                    },
+                },
+                _ -> #none,
+            },
+        }
+    }
+}
+
+/// Resolves the canonical field index projected by `(bk, b_ins)` from [shape], or `-1`.
+projection_field_index(
+    before: ZirModule,
+    bk: NodeKind,
+    b_ins: [ValueId],
+    shape: RewriteAggShape,
+) -> int = match (bk, shape) {
+    (#prim(#tupleGet(ix)), #rTupleShape(ar)) -> if b_ins.len == 1 && ix >= 0 && ix < ar { ix } else { -1 },
+    (#prim(#recordGet(sym)), #rRecordShape(fs)) -> if b_ins.len != 1 { -1 } else {
+        loop i {
+            initial .found = -1;
+            while i < fs.len && found < 0;
+            if fs[i].raw == sym.raw {
+                found' = i;
+            };
+        }.found
+    },
+    (#prim(#mapGet), #rMapShape(ks)) -> if b_ins.len != 2 { -1 } else {
+        match extract_const_key(before, b_ins[1]) {
+            #none -> -1,
+            #some(k) -> loop i {
+                initial .found = -1;
+                while i < ks.len && found < 0;
+                if key_eq(ks[i], k) {
+                    found' = i;
+                };
+            }.found,
+        }
+    },
+    _ -> -1,
+};
+
+/// Checks a direct `#apply(#direct(callee))` node, verifying target, expanded inputs, and expanded outputs.
+check_direct_call_node(
+    before: ZirModule,
+    callee: FuncId,
+    ak: NodeKind,
+    b_ins: [ValueId],
+    a_ins: [ValueId],
+    b_outs: [ValueId],
+    a_outs: [ValueId],
+    maps: SroaMaps,
+    env: EquivEnv,
+) -> #none | #some(EquivEnv) = match ak {
+    #apply(#direct(a_callee)) -> if a_callee != callee { #none } else {
+        in_st = loop slot {
+            initial .ai = 0;
+            initial .ok = true;
+            while slot < b_ins.len && ok;
+            pk = pack_key(callee, slot);
+            if maps.param_shapes.contains(pk) {
+                match resolve_agg_to_after_scalars(before, b_ins[slot], maps.param_shapes[pk], env) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some(fs) -> {
+                        ok' = ai + fs.len <= a_ins.len
+                            && loop j {
+                                initial .eq = true;
+                                while j < fs.len && eq;
+                                eq' = a_ins[ai + j] == fs[j];
+                            }.eq;
+                        ai' = ai + fs.len;
+                    },
+                };
+            } else {
+                ok' = ai < a_ins.len && lookup_val(env, b_ins[slot]) == a_ins[ai];
+                ai' = ai + 1;
+            };
+        };
+        if !in_st.ok || in_st.ai != a_ins.len { #none } else {
+            out_st = loop slot {
+                initial .ao = 0;
+                initial .vm = env.val_map;
+                initial .am = env.agg_map;
+                initial .ok = true;
+                while slot < b_outs.len && ok;
+                rk = pack_key(callee, slot);
+                if maps.return_shapes.contains(rk) {
+                    sh = maps.return_shapes[rk];
+                    k = shape_len(sh);
+                    if ao + k <= a_outs.len {
+                        am*.set(b_outs[slot], AggScalarBinding(shape: sh, scalars: a_outs.slice(ao, ao + k)));
+                        ao' = ao + k;
+                    } else {
+                        ok' = false;
+                    };
+                } else if ao < a_outs.len {
+                    vm*.set(b_outs[slot], a_outs[ao]);
+                    ao' = ao + 1;
+                } else {
+                    ok' = false;
+                };
+            };
+            if out_st.ok && out_st.ao == a_outs.len {
+                #some(EquivEnv(val_map: out_st.vm, agg_map: out_st.am))
+            } else { #none }
+        }
+    },
+    _ -> #none,
+};
+
+/// Checks structural `NodeKind` compatibility (ignoring region IDs) for nodes with child regions.

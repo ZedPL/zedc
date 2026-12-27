@@ -17,7 +17,7 @@ structure Interval where
 
 def contains (iv : Interval) (x : Int) : Prop := iv.lo ≤ x ∧ x ≤ iv.hi
 
-/-- Mirrors `bounds_fit_i64` in `zed/selfhost/codegen/ssa_prim_small_int.zed` (and `zed/selfhost/codegen/proof_opts_prim.zed`; archived `v0.9.0` pass, see `BOOTSTRAP.md`). -/
+/-- Mirrors former helper bounds_fit_i64 (refactored/removed from `zed/selfhost/codegen/ssa_prim_small_int.zed`) (and `zed/selfhost/codegen/proof_opts_prim.zed`; archived `v0.9.0` pass, see `BOOTSTRAP.md`). -/
 def boundsFitI64 (iv : Interval) : Bool :=
   decide (iv.lo ≤ iv.hi ∧ i64Min ≤ iv.lo ∧ iv.hi ≤ i64Max)
 

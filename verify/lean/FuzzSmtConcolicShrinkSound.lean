@@ -164,7 +164,7 @@ private theorem omitSliceLoopAux_shift {α : Type} (start endIdx i : Nat) (xs : 
           simp [omitSlice, h1, h2, h3]
 
 /-- Exact behavioral equivalence between the declarative `omitSlice` and the imperative
-    index-filtering loop `omitSliceLoop` from `zed/lib/sim/shrink.zed`. -/
+    index-filtering loop former helper omitSliceLoop (refactored/removed from `zed/lib/sim/shrink.zed`). -/
 theorem omitSliceLoop_eq_omitSlice {α : Type} (xs : List α) (start endIdx : Nat)
     (hse : start ≤ endIdx) :
     omitSliceLoop xs start endIdx = omitSlice xs start endIdx := by

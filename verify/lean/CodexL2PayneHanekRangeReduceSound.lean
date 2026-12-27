@@ -13,8 +13,7 @@
        - Constructive, axiom-free exact rational arithmetic with decidable equivalence and
          ordering (`eqv`, `le`, `lt`), exact negation, addition, subtraction, multiplication,
          and absolute value (`abs_le_iff`).
-       - Exact formalization of `trig_poly_alt`, `sinKernel`, and `cosKernel` from
-         `zed/lib/ml/llama/num.zed`:
+       - Exact formalization of `trig_poly_alt`, `sinKernel`, and former helper cosKernel (refactored/removed from `zed/lib/ml/llama/num.zed`):
            - `sinKernel (-r) = -sinKernel r` (oddness proved by algebraic invariance of `r^2`),
            - `cosKernel (-r) = cosKernel r` (evenness proved by algebraic invariance of `r^2`),
            - `sinKernel 0 = 0` and `cosKernel 0 = 1`.

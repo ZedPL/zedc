@@ -908,8 +908,7 @@ theorem typesSoundCompat_rejects_atom_in_union_for_nonTagged (aenv : AliasEnv) (
 
 /-! ## 4. Fail-Closed Return Compatibility Gate (`checkFnReturnCompat`) & `unboxRetUnion` Soundness -/
 
-/-- Diagnostic error category produced by `checkFnReturnCompat` in
-    `zed/selfhost/stage1_driver/lower_ret.zed:149-175`. -/
+/-- Diagnostic error category produced by former helper checkFnReturnCompat (refactored/removed from `zed/selfhost/stage1_driver/lower_ret.zed`). -/
 inductive RetCheckErr where
   | unhandledFailure (a : AtomId)
   | typeMismatch (got want : S1Ty)
@@ -1017,7 +1016,7 @@ theorem checkFnReturnCompat_reports_unhandled_failure (aenv : AliasEnv) (fuel : 
       (unionMembers aenv fuel gotTy) mk a hmem ha hnc with ⟨a', ha'⟩
   exact ⟨a', by simp [ha']⟩
 
-/-- Models `unbox_ret_union` in `zed/selfhost/stage1_driver/lower_ret.zed:56-64`:
+/-- Models former helper unbox_ret_union (refactored/removed from `zed/selfhost/stage1_driver/lower_ret.zed`):
     unboxes a `#tagged` union or union-alias value into non-tagged `retTy` by
     dropping `tw.tag` and returning `tw.payload` with type `retTy`. -/
 def unboxRetUnion (retTy : S1Ty) (lv : LowerVal) : LowerVal :=

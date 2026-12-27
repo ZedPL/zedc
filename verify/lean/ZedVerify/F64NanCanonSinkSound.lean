@@ -39,7 +39,7 @@ inductive ZirTy where
   | union (arms : List ZirPrimTy)
   deriving Repr, DecidableEq
 
-/-- Mirrors `zir_type_is_f64_only` in `zed/selfhost/codegen/ssa_prim_f64.zed`. -/
+/-- Mirrors former helper zir_type_is_f64_only (refactored/removed from `zed/selfhost/codegen/ssa_prim_f64.zed`). -/
 def zirTypeIsF64Only : ZirTy → Bool
   | .prim .f64 => true
   | .union arms =>

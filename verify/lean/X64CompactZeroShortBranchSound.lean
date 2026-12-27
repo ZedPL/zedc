@@ -842,7 +842,7 @@ theorem stepInst_flagWrite_syncs_full_state (i : X64Inst) (h : flagEffectOf i = 
   cases i <;> simp [flagEffectOf] at h <;> rfl
 
 /-- Conservative forward-scanning dead-flag analyzer mirroring `x64_superopt_flags_dead_after`
-    in `zed/backend/x64_full/mach_relax.zed`.
+    in `zed/backend/x64_full/superopt.zed`.
     Returns `true` iff `RFLAGS` is guaranteed overwritten or discarded (`ret`/`callDirect`)
     before any flag-reading instruction, branch, label, or block exit. -/
 def flagsDeadInTail : List MachItem → Bool

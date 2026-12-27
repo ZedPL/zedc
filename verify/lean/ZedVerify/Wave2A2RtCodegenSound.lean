@@ -30,11 +30,11 @@ def bucketForSize (bytes : Nat) : Option Nat :=
     else none
   else none
 
-/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `zed/selfhost/rt/flat_slab.zed`. -/
+/-- Mirrors `bucket_for_cap` / `flat_slab_try_recycle` in `zed/selfhost/rt/flat_slab.zed`. -/
 def bucketForCap (cap : Nat) : Option Nat :=
   if 1 ≤ cap ∧ cap ≤ bucketCount then some (cap - 1) else none
 
-/-- Mirrors `grown_cap` in `zed/selfhost/rt/flat_vec.zed`. -/
+/-- Mirrors `flat_grown_cap` in `zed/selfhost/rt/flat_vec.zed`. -/
 def grownCap (len : Nat) : Nat := max 4 (max (len * 2) (len + 1))
 
 /-- Mutation dispatch decision for `FlatVec` set/push under Perceus refcount `rc`. -/

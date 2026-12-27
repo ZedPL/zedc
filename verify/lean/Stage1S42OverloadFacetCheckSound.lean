@@ -518,7 +518,7 @@ inductive FacetErr where
   | compileSecretRefused
   deriving DecidableEq, Repr
 
-/-- Exact mirror of `check_pm` in `zed/selfhost/stage1_driver/static_ext_calls.zed:188-214`.
+/-- Exact mirror of former helper check_pm (refactored/removed from `zed/selfhost/stage1_driver/static_ext_calls.zed`).
     Checks secret/custom taint, physical unit commensurability, strict integer
     range containment (fail-closed when `pm.range = some r` and `arg.range = none`),
     and unproved `where` refinements. -/
@@ -1411,8 +1411,7 @@ def bestScore (decls : List FnFacetInfo) (cn : FnName)
       | none => some sc
       | some b => some (if sc > b then sc else b)) none
 
-/-- Stateful accumulator matching the exact loop in `check_ovl_arg`
-    (`zed/selfhost/stage1_driver/static_ext_calls.zed:267-303`):
+/-- Stateful accumulator matching the exact loop in former helper check_ovl_arg (refactored/removed from `zed/selfhost/stage1_driver/static_ext_calls.zed`):
     - `best : Option Nat` (`none` corresponds to `best = -1`)
     - `err : Option FacetErr` (`none` corresponds to `#none`)
     When a candidate has `sc > best`: resets `(best, err)` to `(some sc, e2)`.
@@ -2106,8 +2105,7 @@ theorem checkOvlArg_higher_score_dominates
 /-- Parameter metadata environment inside a function body (`EnvMap`). -/
 abbrev EnvMap := List (ParamName × StaticTypeMeta)
 
-/-- Bind every parameter of `fi` into `baseEnv`, mirroring `ovl_env` in
-    `zed/selfhost/stage1_driver/static_ext_calls.zed:236-244`. -/
+/-- Bind every parameter of `fi` into `baseEnv`, mirroring former helper ovl_env (refactored/removed from `zed/selfhost/stage1_driver/static_ext_calls.zed`). -/
 def ovlEnv (baseEnv : EnvMap) (fi : FnFacetInfo) : EnvMap :=
   fi.params.foldl (fun env p => assocSet env p.name p.facetMeta) baseEnv
 

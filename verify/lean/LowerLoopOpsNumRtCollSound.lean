@@ -1236,7 +1236,7 @@ def f64SignBit (bits : BitVec 64) : Bool :=
 def f64IsNaN (bits : BitVec 64) : Bool :=
   f64ExpField bits == F64_EXP_MAX && f64FracField bits != 0
 
-/-- Mirrors `fold_const_f64_neg_bits` in `zed/selfhost/stage1_driver/lower_num_fast.zed`:
+/-- Mirrors former helper fold_const_f64_neg_bits (refactored/removed from `zed/selfhost/stage1_driver/lower_num_fast.zed`):
     flips bit 63 via XOR with `0x8000000000000000`. -/
 def foldConstF64NegBits (bits : BitVec 64) : BitVec 64 :=
   bits ^^^ F64_SIGN_BIT

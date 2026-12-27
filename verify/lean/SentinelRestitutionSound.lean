@@ -2,7 +2,7 @@
   ZedVerify.SentinelRestitutionSound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
   for Zed's explicit `@sentinel` failure-handling discipline (`zed/selfhost/check/sentinel_lint.zed`,
   `design/04-type-system-and-verification/03-checking-and-narrowing.md` §4) and its
-  erasure-transparent integration with `OutcomeDisjointRestitution` (`zed/selfhost/zir/rc_restitute_else.zed`):
+  erasure-transparent integration with `OutcomeDisjointRestitution` (`zed/selfhost/verify/outcome_disjoint_verify.zed`):
   1. Carrier & refined-domain partition: `isDisjointFailureAtom` vs `leafOverlapsOk` are
      mutually exclusive; same-carrier refined domains (e.g. `int[10..=30]` vs `-1`) still
      register as overlapping.

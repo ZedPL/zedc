@@ -749,7 +749,7 @@ structure SsaProg where
 def findDefInst (insts : List IrInst) (v : VReg) : Option IrInst :=
   insts.find? (fun ins => ins.defVReg == some v)
 
-/-- Mirrors `rc_mem_base_owners` in `zed/selfhost/stage1_driver/rc_pass_live.zed`:
+/-- Mirrors `rc_mem_base_owners` in `zed/selfhost/stage1_driver/rc_interior_borrow.zed`:
     recursively resolves all root `RC_PTR` owner vregs whose heap allocation may
     back address vreg `v` (up to bounded SSA depth `fuel`).
     Handles:

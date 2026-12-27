@@ -1693,7 +1693,7 @@ def evalJccTaken (cc : Nat) (s : X64State) : Bool :=
 
 /-- Schedules a basic block `pre ++ [fusible, jcc]` by permuting only `pre` via `π`
     while pinning `(fusible, jcc)` strictly adjacent at the end of the block, matching
-    `schedule_inst_indices` in `zed/backend/x64_full/x64_inst_sched.zed`. -/
+    `schedule_decoded_indices` in `zed/backend/x64_full/x64_inst_sched.zed`. -/
 def scheduleWithFusionPin (pre : List X64Inst) (π : List Nat)
     (fusible : X64Inst) (cc : Nat) (disp : Int) : List X64Inst :=
   applyPerm pre π ++ [fusible, .jcc cc disp]

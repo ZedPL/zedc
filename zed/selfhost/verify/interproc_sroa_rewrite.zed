@@ -1,0 +1,461 @@
+//! Independent certificate-driven rewriter and node-by-node equivalence checker for
+//! `verify.interproc_sroa_check` (L121).
+//!
+//! Strictly TCB-isolated and acyclic: depends only on `intern` and `zir`. Verifies that `after` is the exact
+//! result of applying the certified SROA entries to `before`, checking every node's opcode, operands, call
+//! target, outputs, region results, and nested regions.
+
+import intern.interner.{SymId};
+import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind};
+/// Module-local constants.
+
+import verify.interproc_sroa_rewrite_base.{
+    AggScalarBinding,
+    EquivEnv,
+    RewriteShapeMap,
+    K,
+    RewriteAggShape,
+    RewriteEntry,
+    RewriteMapKey,
+    SroaMaps,
+    at_or_neg1,
+    bind_outputs,
+    build_sroa_maps,
+    check_direct_call_node,
+    child_regions,
+    const_val_eq,
+    extract_make_fields,
+    inputs_match,
+    io_or_empty,
+    is_neutralized_unit_node,
+    lookup_val,
+    pack_key,
+    projection_field_index,
+    resolve_agg_to_after_scalars,
+    shape_len,
+};
+
+PortCaps = [];
+
+local ctrl_kind_compatible(before: ZirModule, after: ZirModule, bk: NodeKind, ak: NodeKind) -> bool = match (
+    bk,
+    ak,
+) {
+    (#theta(_), #theta(_)) -> true,
+    (#lambda(_, bc, bf), #lambda(_, ac, af)) -> bc == ac && bf == af,
+    (#gamma(_), #gamma(_)) -> true,
+    (#parBool(bo, bm, _), #parBool(ao, am, _)) -> bo == ao && bm == am,
+    (#parFork(bj, bf, bw, _), #parFork(aj, af, aw, _)) -> bj == aj && bf == af && bw == aw,
+    (#dagSchedule(bs, _, bw), #dagSchedule(as0, _, aw)) -> bs == as0 && bw == aw,
+    (#elseHandle(_, ba, bd), #elseHandle(_, aa, ad)) -> bd is #some == ad is #some
+        && match (zir_else_arms(before, ba), zir_else_arms(after, aa)) {
+            (#some(xs), #some(ys)) -> xs.len == ys.len
+                && loop i {
+                    initial .ok = true;
+                    while i < xs.len && ok;
+                    ok' = xs[i].atom.raw == ys[i].atom.raw;
+                }.ok,
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// Checks whether a `#gamma`/`#elseHandle` node's outputs are expanded for return-SROA.
+local find_expanded_ctrl_shapes(
+    before: ZirModule,
+    fid: FuncId,
+    is_func_body: bool,
+    b_outs: [ValueId],
+    maps: SroaMaps,
+) -> RewriteShapeMap {
+    empty: RewriteShapeMap = {};
+    if !is_func_body { empty } else {
+        breg = before.regions[before.funcs[fid].body];
+        loop oi {
+            initial .out: RewriteShapeMap = {};
+            while oi < b_outs.len;
+            ov = b_outs[oi];
+            hit = loop ri {
+                initial .found: #none | #some(RewriteAggShape) = #none;
+                while ri < breg.results.len && found is #none;
+                rk = pack_key(fid, ri);
+                if breg.results[ri] == ov && maps.return_shapes.contains(rk) {
+                    found' = #some(maps.return_shapes[rk]);
+                };
+            }.found;
+            match hit {
+                #some(sh) -> {
+                    out*.set(oi, sh);
+                },
+                #none -> {},
+            };
+        }.out
+    }
+}
+
+/// Binds outputs of an expanded `#gamma`/`#elseHandle` control node.
+local bind_ctrl_outputs(
+    env: EquivEnv,
+    exp_ret: RewriteShapeMap,
+    b_outs: [ValueId],
+    a_outs: [ValueId],
+) -> #none | #some(EquivEnv) = if exp_ret.len == 0 { bind_outputs(env, b_outs, a_outs) } else {
+    st = loop oi {
+        initial .ao = 0;
+        initial .vm = env.val_map;
+        initial .am = env.agg_map;
+        initial .ok = true;
+        while oi < b_outs.len && ok;
+        if exp_ret.contains(oi) {
+            sh = exp_ret[oi];
+            k = shape_len(sh);
+            if ao + k <= a_outs.len {
+                am*.set(b_outs[oi], AggScalarBinding(shape: sh, scalars: a_outs.slice(ao, ao + k)));
+                ao' = ao + k;
+            } else {
+                ok' = false;
+            };
+        } else if ao < a_outs.len {
+            vm*.set(b_outs[oi], a_outs[ao]);
+            ao' = ao + 1;
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok && st.ao == a_outs.len { #some(EquivEnv(val_map: st.vm, agg_map: st.am)) } else { #none }
+};
+
+/// Verifies a structured control-flow node and all its child regions.
+local check_ctrl_node(
+    before: ZirModule,
+    after: ZirModule,
+    fid: FuncId,
+    is_func_body: bool,
+    bk: NodeKind,
+    ak: NodeKind,
+    b_ins: [ValueId],
+    a_ins: [ValueId],
+    b_outs: [ValueId],
+    a_outs: [ValueId],
+    maps: SroaMaps,
+    env: EquivEnv,
+    depth: int,
+) -> #none | #some(EquivEnv) {
+    if !ctrl_kind_compatible(before, after, bk, ak) || !inputs_match(env, b_ins, a_ins) { #none } else {
+        b_ch = child_regions(before, bk);
+        a_ch = child_regions(after, ak);
+        if b_ch.len != a_ch.len { #none } else {
+            exp_ret = if a_outs.len != b_outs.len {
+                find_expanded_ctrl_shapes(before, fid, is_func_body, b_outs, maps)
+            } else { {} };
+            ch_ok = loop ci {
+                initial .ok = true;
+                while ci < b_ch.len && ok;
+                ok' = verify_region_equiv(
+                    before,
+                    after,
+                    fid,
+                    false,
+                    b_ch[ci],
+                    a_ch[ci],
+                    maps,
+                    exp_ret,
+                    env,
+                    depth + 1,
+                );
+            }.ok;
+            if !ch_ok { #none } else { bind_ctrl_outputs(env, exp_ret, b_outs, a_outs) }
+        }
+    }
+}
+
+/// Verifies a single node pair `(bnid, anid)` and returns the updated [EquivEnv] on match.
+local check_node_pair(
+    before: ZirModule,
+    after: ZirModule,
+    fid: FuncId,
+    is_func_body: bool,
+    param_offs: [int],
+    bnid: NodeId,
+    anid: NodeId,
+    areg_results: [ValueId],
+    maps: SroaMaps,
+    env: EquivEnv,
+    depth: int,
+) -> #none | #some(EquivEnv) {
+    if bnid < 0 || bnid >= before.nodes.len || anid < 0 || anid >= after.nodes.len { #none } else {
+        bk = before.nodes[bnid].kind;
+        ak = after.nodes[anid].kind;
+        b_ins = io_or_empty(zir_node_inputs(before, bnid));
+        a_ins = io_or_empty(zir_node_inputs(after, anid));
+        b_outs = io_or_empty(zir_node_outputs(before, bnid));
+        a_outs = io_or_empty(zir_node_outputs(after, anid));
+        match bk {
+            #apply(#direct(callee)) -> check_direct_call_node(
+                before,
+                callee,
+                ak,
+                b_ins,
+                a_ins,
+                b_outs,
+                a_outs,
+                maps,
+                env,
+            ),
+            (#prim(#tupleGet(_)) | #prim(#recordGet(_)) | #prim(#mapGet)) -> if b_ins.len >= 1
+                && env.agg_map.contains(b_ins[0]) {
+                bind = env.agg_map[b_ins[0]];
+                fidx = projection_field_index(before, bk, b_ins, bind.shape);
+                if fidx >= 0
+                    && fidx < bind.scalars.len
+                    && b_outs.len == 1
+                    && is_neutralized_unit_node(after, anid) {
+                    #some(env with { val_map = env.val_map.set(b_outs[0], bind.scalars[fidx]) })
+                } else { #none }
+            } else if bk == ak && inputs_match(env, b_ins, a_ins) { bind_outputs(env, b_outs, a_outs) } else {
+                #none
+            },
+            (#prim(#tupleMake) | #prim(#recordMake) | #prim(#mapMake)) -> if is_neutralized_unit_node(
+                after,
+                anid,
+            ) { #some(env) } else if bk == ak && inputs_match(env, b_ins, a_ins) {
+                bind_outputs(env, b_outs, a_outs)
+            } else { #none },
+            #loadParam(idx) -> match ak {
+                #loadParam(a_idx) -> {
+                    exp_idx = if is_func_body { at_or_neg1(param_offs, idx) } else { idx };
+                    if a_idx == exp_idx && b_ins.len == 0 && a_ins.len == 0 {
+                        bind_outputs(env, b_outs, a_outs)
+                    } else { #none }
+                },
+                _ -> #none,
+            },
+            #returnNode -> match ak {
+                #returnNode -> {
+                    ok_ret = if is_func_body {
+                        a_ins.len == areg_results.len
+                            && loop i {
+                                initial .eq = true;
+                                while i < a_ins.len && eq;
+                                eq' = a_ins[i] == areg_results[i];
+                            }.eq
+                    } else { inputs_match(env, b_ins, a_ins) };
+                    if ok_ret { bind_outputs(env, b_outs, a_outs) } else { #none }
+                },
+                _ -> #none,
+            },
+            #constVal(bcid) -> match ak {
+                #constVal(acid) -> if bcid >= 0
+                    && bcid < before.consts.len
+                    && acid >= 0
+                    && acid < after.consts.len
+                    && const_val_eq(before.consts[bcid], after.consts[acid])
+                    && inputs_match(env, b_ins, a_ins) { bind_outputs(env, b_outs, a_outs) } else { #none },
+                _ -> #none,
+            },
+            (#theta(_)
+            | #lambda(_, _, _)
+            | #gamma(_)
+            | #parBool(_, _, _)
+            | #parFork(_, _, _, _)
+            | #dagSchedule(_, _, _)
+            | #elseHandle(_, _, _)) -> check_ctrl_node(
+                before,
+                after,
+                fid,
+                is_func_body,
+                bk,
+                ak,
+                b_ins,
+                a_ins,
+                b_outs,
+                a_outs,
+                maps,
+                env,
+                depth,
+            ),
+            _ -> if bk == ak && inputs_match(env, b_ins, a_ins) { bind_outputs(env, b_outs, a_outs) } else {
+                #none
+            },
+        }
+    }
+}
+
+/// Binds region entry parameters (expanding `#paramSroa` slots when [is_func_body]) and records offsets.
+local bind_region_params(
+    fid: FuncId,
+    is_func_body: bool,
+    breg: Region,
+    areg: Region,
+    maps: SroaMaps,
+    outer_env: EquivEnv,
+) -> #none | #some((EquivEnv, [int])) {
+    st = loop slot {
+        initial .ap = 0;
+        initial .offs: [int] = [];
+        initial .vm = outer_env.val_map;
+        initial .am = outer_env.agg_map;
+        initial .ok = true;
+        while slot < breg.params.len && ok;
+        offs*.push(ap);
+        pk = pack_key(fid, slot);
+        if is_func_body && maps.param_shapes.contains(pk) {
+            sh = maps.param_shapes[pk];
+            k = shape_len(sh);
+            if ap + k <= areg.params.len {
+                am*.set(
+                    breg.params[slot],
+                    AggScalarBinding(shape: sh, scalars: areg.params.slice(ap, ap + k)),
+                );
+                ap' = ap + k;
+            } else {
+                ok' = false;
+            };
+        } else if ap < areg.params.len {
+            vm*.set(breg.params[slot], areg.params[ap]);
+            ap' = ap + 1;
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok && st.ap == areg.params.len { #some((EquivEnv(val_map: st.vm, agg_map: st.am), st.offs)) } else {
+        #none
+    }
+}
+
+/// Checks region exit results against expected scalarized or 1-to-1 mapped values.
+local check_region_results(
+    before: ZirModule,
+    fid: FuncId,
+    is_func_body: bool,
+    breg: Region,
+    areg: Region,
+    maps: SroaMaps,
+    local_ret_shapes: RewriteShapeMap,
+    env: EquivEnv,
+) -> bool {
+    r_st = loop slot {
+        initial .ar = 0;
+        initial .ok = true;
+        while slot < breg.results.len && ok;
+        rk = pack_key(fid, slot);
+        ret_sh: #none | #some(RewriteAggShape) = if is_func_body && maps.return_shapes.contains(rk) {
+            #some(maps.return_shapes[rk])
+        } else if !is_func_body && local_ret_shapes.contains(slot) { #some(local_ret_shapes[slot]) } else {
+            #none
+        };
+        match ret_sh {
+            #some(sh) -> match resolve_agg_to_after_scalars(before, breg.results[slot], sh, env) {
+                #none -> {
+                    ok' = false;
+                },
+                #some(fs) -> {
+                    ok' = ar + fs.len <= areg.results.len
+                        && loop j {
+                            initial .eq = true;
+                            while j < fs.len && eq;
+                            eq' = areg.results[ar + j] == fs[j];
+                        }.eq;
+                    ar' = ar + fs.len;
+                },
+            },
+            #none -> {
+                ok' = ar < areg.results.len && lookup_val(env, breg.results[slot]) == areg.results[ar];
+                ar' = ar + 1;
+            },
+        };
+    };
+    r_st.ok && r_st.ar == areg.results.len
+}
+
+/// Verifies region `(brid, arid)` node-by-node, including params, nested regions, and results.
+local verify_region_equiv(
+    before: ZirModule,
+    after: ZirModule,
+    fid: FuncId,
+    is_func_body: bool,
+    brid: RegionId,
+    arid: RegionId,
+    maps: SroaMaps,
+    local_ret_shapes: RewriteShapeMap,
+    outer_env: EquivEnv,
+    depth: int,
+) -> bool {
+    if depth > K[#maxRegionDepth]
+        || brid < 0
+        || brid >= before.regions.len
+        || arid < 0
+        || arid >= after.regions.len { false } else {
+        breg = before.regions[brid];
+        areg = after.regions[arid];
+        if breg.kind != areg.kind || breg.nodes.len != areg.nodes.len { false } else {
+            match bind_region_params(fid, is_func_body, breg, areg, maps, outer_env) {
+                #none -> false,
+                #some((p_env, offs)) -> {
+                    n_st = loop ni {
+                        initial .env = p_env;
+                        initial .ok = true;
+                        while ni < breg.nodes.len && ok;
+                        match check_node_pair(
+                            before,
+                            after,
+                            fid,
+                            is_func_body,
+                            offs,
+                            breg.nodes[ni],
+                            areg.nodes[ni],
+                            areg.results,
+                            maps,
+                            env,
+                            depth,
+                        ) {
+                            #some(nxt) -> {
+                                env' = nxt;
+                            },
+                            #none -> {
+                                ok' = false;
+                            },
+                        };
+                    };
+                    n_st.ok
+                        && check_region_results(
+                            before,
+                            fid,
+                            is_func_body,
+                            breg,
+                            areg,
+                            maps,
+                            local_ret_shapes,
+                            n_st.env,
+                        )
+                },
+            }
+        }
+    }
+}
+
+/// Independently verifies that every function body (including all operands, call targets, projections, and
+/// nested regions) in [after] matches the certificate-driven SROA rewrite of [before].
+verify_sroa_module_equiv(before: ZirModule, after: ZirModule, entries: [RewriteEntry]) -> bool {
+    maps = build_sroa_maps(entries);
+    empty_ret: RewriteShapeMap = {};
+    empty_env = EquivEnv(val_map: {}, agg_map: {});
+    loop fid {
+        initial .ok = true;
+        while fid < before.funcs.len && ok;
+        ok' = verify_region_equiv(
+            before,
+            after,
+            fid,
+            true,
+            before.funcs[fid].body,
+            after.funcs[fid].body,
+            maps,
+            empty_ret,
+            empty_env,
+            0,
+        );
+    }.ok
+}

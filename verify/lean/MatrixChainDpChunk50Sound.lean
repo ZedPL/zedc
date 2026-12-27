@@ -345,7 +345,7 @@ def dmatEmpty {α : Type} (R : RingOps α) : DMat α :=
 def getMat {α : Type} (R : RingOps α) (mats : List (DMat α)) (idx : Nat) : DMat α :=
   mats.getD idx (dmatEmpty R)
 
-/-- Dimension vector validity predicate mirroring `dims_valid` in `zed/lib/math/matrix_chain.zed`:
+/-- Dimension vector validity predicate mirroring `dims_valid` in `zed/lib/math/matrix_chain_dp.zed`:
     at least 2 dimensions (`>= 1` matrix) and every dimension strictly positive. -/
 def dimsValid (dims : List Nat) : Prop :=
   dims.length ≥ 2 ∧ ∀ i, i < dims.length → dims.getD i 0 > 0
@@ -1066,7 +1066,7 @@ theorem optCost_le_leftToRightOps (dims : List Nat) (hValid : dimsValid dims) :
 
 /-! ### Executable Bottom-Up Flat `m * m` Table DP Mirroring `solve_window_dp` -/
 
-/-- Total list update `xs[i] := v` (matching `set_i` in `zed/lib/math/matrix_chain.zed`). -/
+/-- Total list update `xs[i] := v` (matching former helper set_i (refactored/removed from `zed/lib/math/matrix_chain.zed`)). -/
 def setNat (xs : List Nat) (i v : Nat) : List Nat :=
   xs.set i v
 
@@ -2529,7 +2529,7 @@ def flatDot (A B : FlatIntMat) (r c : Nat) : Int :=
   sumFin IntRingOps A.cols (fun k => A.get r k * B.get k c)
 
 /-- Concrete row-major matrix multiplication mirroring `mul_i64_pair` in
-    `zed/lib/math/matrix_chain.zed`: builds a flat `A.rows * B.cols` list in row-major order. -/
+    `zed/lib/tensor/matmul_chain.zed`: builds a flat `A.rows * B.cols` list in row-major order. -/
 def mulFlatIntMat (A B : FlatIntMat) : FlatIntMat :=
   let data :=
     (List.range (A.rows * B.cols)).map (fun idx =>

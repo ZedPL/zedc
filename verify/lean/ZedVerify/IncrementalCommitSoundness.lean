@@ -119,11 +119,11 @@ inductive CommitTier where
   | tier3Compact
   deriving Repr, DecidableEq
 
-/-- Mirrors `rewrites_keypath` in `zed/selfhost/verify/law_replay/incremental_commit.zed`. -/
+/-- Mirrors former helper rewrites_keypath (refactored/removed from `zed/selfhost/verify/law_replay/incremental_commit.zed`). -/
 def rewritesKeypath (m : ZirMod) (b : ReplayBatch) : Bool :=
   b.substOld.any (fun v => m.keypathDeps.contains v)
 
-/-- Mirrors `drops_keypath` in `zed/selfhost/verify/law_replay/incremental_commit.zed` (Wave 4 Bug #5 fix). -/
+/-- Mirrors former helper drops_keypath (refactored/removed from `zed/selfhost/verify/law_replay/incremental_commit.zed`) (Wave 4 Bug #5 fix). -/
 def dropsKeypath (m : ZirMod) (b : ReplayBatch) : Bool :=
   !m.keypaths.isEmpty &&
     b.deadNodes.any (fun nid =>

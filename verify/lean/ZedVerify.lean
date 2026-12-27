@@ -15011,8 +15011,7 @@ end ZedVerify.BoundsRemFlags
   * Lemire's 2-instruction direct remainder `fastmod` (`compute_lemire_fastmod` in
     `zed/selfhost/codegen/ssa_fast_div.zed`),
   * Non-negative power-of-two Euclidean division/modulo shift-and-mask lowering,
-  * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, `sub_neg` in
-    `zed/selfhost/opt/bv_peephole.zed`),
+  * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, former helper sub_neg (refactored/removed from `zed/selfhost/opt/bv_peephole.zed`)),
   * Concrete divisor witnesses (`d = 3, 7, 10, 100`) and negative-control boundary failure.
 
   All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
@@ -16834,7 +16833,7 @@ info: 'ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback' depends on axi
 #guard_msgs in
 #print axioms ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback
 
-/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `zed/selfhost/codegen/ssa_flat_else.zed`. -/
+/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `zed/selfhost/codegen/ssa_flat_else_prefix.zed`. -/
 structure PrefixNodeFlags where
   hasPreRc : Bool
   hasSharePromotion : Bool
@@ -22610,10 +22609,10 @@ def maxBoundedAcyclicDepth : Nat := 16
 def guardedDepthSentinel : Nat := 1000000
 
 /-- Taint bitmask bit reserved for untracked / `#stackOverflow` runtime failures
-    (`UNTRACKED_BIT` in `zed/selfhost/codegen/proof_taint.zed`). -/
+    (`UNTRACKED_BIT` in `zed/selfhost/codegen/proof_taint_mask.zed`). -/
 def untrackedBit : Nat := 1
 
-/-- Per-SCC summary produced by `eval_scc` in `zed/selfhost/codegen/tree_shake_cg.zed`. -/
+/-- Per-SCC summary produced by `eval_scc` in `zed/selfhost/codegen/tree_shake_cg_scc.zed`. -/
 structure SccSummary where
   compSize : Nat
   hasSelfLoop : Bool
@@ -22771,7 +22770,7 @@ structure FuncTaintState where
 def forceGuardedReturnAbi (st : FuncTaintState) : Bool :=
   !st.isForeign && st.isGuarded
 
-/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `zed/selfhost/codegen/proof_taint.zed`. -/
+/-- Caller `Apply Direct(f)` taint mask seeded by former helper seed_tainted_nodes (refactored/removed from `zed/selfhost/codegen/proof_taint.zed`). -/
 def callerApplyMask (callee : FuncTaintState) : Nat :=
   if callee.isGuarded && !callee.isNativeIntrinsic then
     callee.bodyMask ||| untrackedBit
@@ -33126,7 +33125,7 @@ inductive ZirTy where
   | union (arms : List ZirPrimTy)
   deriving Repr, DecidableEq
 
-/-- Mirrors `zir_type_is_f64_only` in `zed/selfhost/codegen/ssa_prim_f64.zed`. -/
+/-- Mirrors former helper zir_type_is_f64_only (refactored/removed from `zed/selfhost/codegen/ssa_prim_f64.zed`). -/
 def zirTypeIsF64Only : ZirTy → Bool
   | .prim .f64 => true
   | .union arms =>
@@ -33637,7 +33636,7 @@ structure Interval where
 
 def contains (iv : Interval) (x : Int) : Prop := iv.lo ≤ x ∧ x ≤ iv.hi
 
-/-- Mirrors `bounds_fit_i64` in `zed/selfhost/codegen/ssa_prim_small_int.zed` (and `zed/selfhost/codegen/proof_opts_prim.zed`; archived `v0.9.0` pass, see `BOOTSTRAP.md`). -/
+/-- Mirrors former helper bounds_fit_i64 (refactored/removed from `zed/selfhost/codegen/ssa_prim_small_int.zed`) (and `zed/selfhost/codegen/proof_opts_prim.zed`; archived `v0.9.0` pass, see `BOOTSTRAP.md`). -/
 def boundsFitI64 (iv : Interval) : Bool :=
   decide (iv.lo ≤ iv.hi ∧ i64Min ≤ iv.lo ∧ iv.hi ≤ i64Max)
 
@@ -36766,7 +36765,7 @@ theorem affine_zero_init_sound (stride base : Int) (n : Nat) :
 #guard_msgs in
 #print axioms affine_zero_init_sound
 
-/-- Mirrors `affine_slot_facts` in `zed/selfhost/opt/theta_licm.zed` (archived v0.9.0 iv_mod_sr pass; see BOOTSTRAP.md): adds closed intervals
+/-- Mirrors former helper affine_slot_facts (refactored/removed from `zed/selfhost/opt/theta_licm.zed`) (archived v0.9.0 iv_mod_sr pass; see BOOTSTRAP.md): adds closed intervals
 `[lo, hi] + [slo, shi]` and returns `some` iff both endpoints fit in `i64`. -/
 def affineNextBounds (target stride : I64Interval) : Option I64Interval :=
   let nl := target.lo + stride.lo
@@ -37858,11 +37857,11 @@ def bucketForSize (bytes : Nat) : Option Nat :=
     else none
   else none
 
-/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `zed/selfhost/rt/flat_slab.zed`. -/
+/-- Mirrors `bucket_for_cap` / `flat_slab_try_recycle` in `zed/selfhost/rt/flat_slab.zed`. -/
 def bucketForCap (cap : Nat) : Option Nat :=
   if 1 ≤ cap ∧ cap ≤ bucketCount then some (cap - 1) else none
 
-/-- Mirrors `grown_cap` in `zed/selfhost/rt/flat_vec.zed`. -/
+/-- Mirrors `flat_grown_cap` in `zed/selfhost/rt/flat_vec.zed`. -/
 def grownCap (len : Nat) : Nat := max 4 (max (len * 2) (len + 1))
 
 /-- Mutation dispatch decision for `FlatVec` set/push under Perceus refcount `rc`. -/
@@ -48882,7 +48881,7 @@ end ZedVerify.Ump8CarrierCodecFuse
   ZedVerify.SentinelRestitutionSound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
   for Zed's explicit `@sentinel` failure-handling discipline (`zed/selfhost/check/sentinel_lint.zed`,
   `design/04-type-system-and-verification/03-checking-and-narrowing.md` §4) and its
-  erasure-transparent integration with `OutcomeDisjointRestitution` (`zed/selfhost/zir/rc_restitute_else.zed`):
+  erasure-transparent integration with `OutcomeDisjointRestitution` (`zed/selfhost/verify/outcome_disjoint_verify.zed`):
   1. Carrier & refined-domain partition: `isDisjointFailureAtom` vs `leafOverlapsOk` are
      mutually exclusive; same-carrier refined domains (e.g. `int[10..=30]` vs `-1`) still
      register as overlapping.

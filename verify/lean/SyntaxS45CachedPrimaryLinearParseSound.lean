@@ -123,7 +123,7 @@ def tokToBinOp : Tok → Option BinOp
   | _ => none
 
 /-- Reports whether a token can continue a preceding expression via postfix or infix syntax.
-    Mirrors `is_expr_continuation_tok` in `zed/selfhost/syntax/parser/stmt.zed`. -/
+    Mirrors former helper is_expr_continuation_tok (refactored/removed from `zed/selfhost/syntax/parser/stmt.zed`). -/
 def isExprContinuationTok : Tok → Bool
   | .lParen | .lBracket | .dot | .plus | .minus | .star | .eqEq => true
   | _ => false

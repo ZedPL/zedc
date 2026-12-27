@@ -46,7 +46,7 @@ namespace ZedVerify.X64AbiColdSound
     ============================================================================ -/
 
 /-- Decoded instruction terminator classification matching `is_uncond_term` in
-    `zed/backend/x64_full/loop_align.zed`. -/
+    `zed/backend/x64_full/loop_align_cfg.zed`. -/
 inductive TermKind where
   | fallthrough  -- normal instruction or conditional branch
   | uncondDirect -- `ret`, `jmp_rel32`, or `ud2` (no fall-through, direct/none)
@@ -96,7 +96,7 @@ def maxPredPc (stream : List DecInst) (tgtPc : Nat) : Option Nat :=
         acc
     | none => acc) none
 
-/-- Exact `cap1` transition from `find_loop_headers` in `zed/backend/x64_full/loop_align.zed`. -/
+/-- Exact `cap1` transition from former helper find_loop_headers (refactored/removed from `zed/backend/x64_full/loop_align.zed`). -/
 def stepCap (cap : PredCap) (prevTerm prevInd : Bool) (pc : Nat) (mp : Option Nat) : PredCap :=
   if prevTerm then
     match mp with

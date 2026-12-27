@@ -756,7 +756,7 @@ inductive IrInst where
   deriving DecidableEq, Repr
 
 /-- CFG block terminator mirroring `IR_JMP`, `IR_BR_IF`, and `IR_RET` in
-    `zed/backend/x64_full/ir_validate.zed`. -/
+    `zed/backend/x64_full/ir.zed`. -/
 inductive IrTerm where
   | jmp (target : BlockId) (phis : List PhiEdge)
   | brIf (cond : VReg) (tTarget : BlockId) (fTarget : BlockId)

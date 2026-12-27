@@ -118,7 +118,7 @@ info: 'ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback' depends on axi
 #guard_msgs in
 #print axioms ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback
 
-/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `zed/selfhost/codegen/ssa_flat_else.zed`. -/
+/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `zed/selfhost/codegen/ssa_flat_else_prefix.zed`. -/
 structure PrefixNodeFlags where
   hasPreRc : Bool
   hasSharePromotion : Bool

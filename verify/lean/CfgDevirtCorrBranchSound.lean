@@ -10,9 +10,9 @@
       `eval_vreg_facts`, `match_cmp_fact`,
       `eval_var_const_facts`, `eval_cmp_facts`, `eval_cond_in_block`,
       `compute_reachable`, `compact_reachable`, `run_corr_branch_round`,
-      -- note: modeled helpers invert_cc, swap_cc, add_branch_fact, intrinsic_bounds were removed/refactored
       `optimize_corr_branch_fn`)
-    - `zed/selfhost/stage1_driver/ir_opt_sccp_eval.zed` (`sccp_eval_cmp16`,
+      (note: modeled helpers `invert_cc`, `add_branch_fact`, `intrinsic_bounds` were removed/refactored)
+    - `zed/selfhost/stage1_driver/ir_opt_sccp_eval.zed` (`swap_cc`, `sccp_eval_cmp16`,
       `sccp_eval_cmp_range`)
     - `zed/selfhost/stage1_driver/ir_opt_devirt.zed` (`build_preds`,
       `base_is_non_escaping`, `classify_non_escaping_alloc`,

@@ -377,7 +377,7 @@ def applyVerifiedPatch (hashFn : String → String) (ps : McpPatchSession)
         }
         .ok ps2 out nextFiles
 
-/-- Stateful LSP bridge backing `McpServerSession` (`zed/selfhost/zedc/mcp_lsp_bridge.zed`). -/
+/-- Stateful LSP bridge backing `McpServerSession` (`zed/selfhost/zedc/protocol_commands.zed`). -/
 structure LspBridgeState where
   workspaceRoot : Option String := none
   virtualFiles : FileMap := []

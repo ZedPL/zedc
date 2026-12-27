@@ -355,8 +355,7 @@ theorem evalLinearChain_strictlyAsc_hit (cs : List SwitchCase) (defTgt : BlockId
       rw [hne]
       exact ih (strictlyAsc_tail hasc) htail
 
-/-- First-arm-wins deduplication over a weakly sorted case list, mirroring `mp_dedup_sorted`
-    in `zed/selfhost/codegen/match_plan.zed`: skips any subsequent entry whose key equals the
+/-- First-arm-wins deduplication over a weakly sorted case list, mirroring former helper mp_dedup_sorted (refactored/removed from `zed/selfhost/codegen/match_plan.zed`): skips any subsequent entry whose key equals the
     immediately kept predecessor's key. -/
 def dedupSortedAux (prev : Word64) : List SwitchCase → List SwitchCase
   | [] => []

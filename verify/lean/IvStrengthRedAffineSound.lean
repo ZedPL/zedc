@@ -1121,8 +1121,7 @@ theorem rcDupArr_rcDropArr_preserves_rc (m : MemState) (arrIdx : Nat) (a : ArrOb
     Part 4: Register-Pressure Cap (`RP` Gate + `MAX_DERIVED_IV = 2`) & Selection
     ============================================================================ -/
 
-/-- Register-pressure metrics of a loop header, mirroring `loop_high_rp` in
-    `zed/selfhost/stage1_driver/ir_opt_iv_sr.zed`. -/
+/-- Register-pressure metrics of a loop header, mirroring former helper loop_high_rp (refactored/removed from `zed/selfhost/stage1_driver/ir_opt_iv_sr.zed`). -/
 structure RpMetrics where
   headerPhis : Nat
   liveIns    : Nat

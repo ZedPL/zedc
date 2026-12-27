@@ -257,7 +257,7 @@ def planGammaMovedOuter (spec : GammaOuterSpec) : TransferPlan :=
 /-! ## 3. Perceus Branch & Whole-Path Trace Compilation (`zed/selfhost/zir/rc_insert.zed`) -/
 
 /-- Branch-local Perceus trace for `ov`, matching `zed/selfhost/zir/rc_insert/region.zed`
-    (entry `Drop` for unused `owned_outer`) and `is_borrowed_in_region` (`zed/selfhost/zir/rc_insert.zed`). -/
+    (entry `Drop` for unused `owned_outer`) and `is_borrowed_in_region` (`zed/selfhost/zir/rc_insert/node.zed`). -/
 def branchTrace (ownedInBranch : Bool) (b : BranchProfile) : List RcOp :=
   if ownedInBranch then
     match b.ownedUses with

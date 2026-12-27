@@ -45,7 +45,7 @@ def reprJoin (a b : ValueRepr) : ValueRepr :=
 def narrowsRepr (old new : ValueRepr) : Bool :=
   decide (new ≠ .mixed) && decide (new ≠ old)
 
-/-- Boundary representation conflict (mirrors `repr_conflict` in `zed/selfhost/zir/validate/repr.zed`,
+/-- Boundary representation conflict (mirrors former helper repr_conflict (refactored/removed from `zed/selfhost/zir/validate/repr.zed`),
     extended to `NichedPtr`): two distinct non-`Mixed` representations conflict. -/
 def reprConflict (outer inner : ValueRepr) : Bool :=
   decide (outer ≠ .mixed) && decide (inner ≠ .mixed) && decide (outer ≠ inner)

@@ -67,8 +67,7 @@ namespace CleanTarballRtShimPathResolve
 
 /-! ## 1. Canonical POSIX Path Algebra & Well-Formedness -/
 
-/-- Maximum ancestor directories walked per root, matching `AUX_MAX_ANCESTORS`
-    in `zed/selfhost/zedc_full/stage1_build_link_aux.zed`. -/
+/-- Maximum ancestor directories walked per root, matching former helper AUX_MAX_ANCESTORS (refactored/removed from `zed/selfhost/zedc_full/stage1_build_link_aux.zed`). -/
 def AUX_MAX_ANCESTORS : Nat := 8
 
 /-- Non-zero CLI failure exit code (`BL_ERR_CODE = 1`) for fail-closed diagnostics. -/

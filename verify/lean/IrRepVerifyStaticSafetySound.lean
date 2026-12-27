@@ -17,7 +17,8 @@
     - `zed/backend/x64_full/ir_dom.zed`
         (`DomTree`, `ir_dom_dominates`, `cfg_edges_rpo_reducible`, `ir_build_dom_tree`)
     - `zed/backend/x64_full/ir_validate.zed`
-        (`dom_use_ok`, `ir_propagate_secret`, `ir_check_cryptosafe`, `ir_validate_typed`)
+        (`dom_use_ok`, `ir_propagate_secret`, `ir_validate_typed`)
+        -- note: former helper ir_check_cryptosafe was refactored/removed
     - `zed/backend/x64_full/rc_verify.zed`
         (`apply_pair_box`, `apply_rc_op`, `merge_succ`,
          `verify_perceus_ownership`; former helper check_exit_live was removed/refactored)
@@ -1294,7 +1295,7 @@ def applyRcOp (reps : Nat → IrRep) (st : OwnState) (op : RcOp) : VerifyRes Own
     else .ok st
 
 /-- Verifies no unreturned `#owned` vregs remain live at a return or tail-call exit.
-    Mirrors `check_exit_live` in `zed/backend/x64_full/rc_verify.zed`. -/
+    Mirrors former helper check_exit_live (refactored/removed from `zed/backend/x64_full/rc_verify.zed`). -/
 def checkExitLive (numInsts : Nat) (ret0 ret1 : Option Nat) (st : OwnState) : VerifyRes Unit :=
   if (List.range numInsts).all (fun v =>
       decide (some v = ret0) || decide (some v = ret1) || decide (st v ≠ .owned)) then
@@ -2148,7 +2149,7 @@ def stepCtStore (st : VerifySt) (op : X64Op) (m : MOp) : VerifySt :=
       dirtyCount := newDirty }
 
 /-- Updates register `#secret` taint and variable-shift public-count rules for one `mSetReg`.
-    Mirrors `step_ct_set_reg` in `zed/backend/x64_full/mop_verify.zed`. -/
+    Mirrors former helper step_ct_set_reg (refactored/removed from `zed/backend/x64_full/mop_verify.zed`). -/
 def stepCtSetReg (st : VerifySt) (m : MOp) : VerifySt :=
   if m.flag = .mfConst then
     if m.isXmm then { st with xmmSec := maskSet st.xmmSec m.dst false }
@@ -2474,7 +2475,7 @@ def emptyInstFlags : InstFlags :=
     rbpInit := false, rbpPopM := false, pushRbp := false }
 
 /-- Initial `VerifySt` seeded with caller `#secret` GPR/XMM masks.
-    Mirrors `mk_init_st` in `zed/backend/x64_full/mop_verify.zed`. -/
+    Mirrors former helper mk_init_st (refactored/removed from `zed/backend/x64_full/mop_verify.zed`). -/
 def mkInitVerifySt (initGpr initXmm : RegMask) : VerifySt :=
   { okIsa := true, okMeets := true, okCt := true,
     rspDelta := 0, frameDepth := 0, frameLocked := false,

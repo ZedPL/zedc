@@ -305,7 +305,7 @@ def allocLocToId : AllocLoc → LocId
   | .reg _ r   => r
   | .spill sl  => REG_COUNT + sl
 
-/-- Loop-depth priority weight matching `depth_w` in `zed/backend/x64_full/regalloc.zed`. -/
+/-- Loop-depth priority weight matching `depth_w` in `zed/backend/x64_full/regalloc_cold_call_helpers.zed`. -/
 def depthWeight (d : Nat) : Nat :=
   if d == 0 then 1
   else if d == 1 then 10

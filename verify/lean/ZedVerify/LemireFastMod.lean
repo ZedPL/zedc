@@ -3,8 +3,7 @@
   * Lemire's 2-instruction direct remainder `fastmod` (`compute_lemire_fastmod` in
     `zed/selfhost/codegen/ssa_fast_div.zed`),
   * Non-negative power-of-two Euclidean division/modulo shift-and-mask lowering,
-  * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, `sub_neg` in
-    `zed/selfhost/opt/bv_peephole.zed`),
+  * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, former helper sub_neg (refactored/removed from `zed/selfhost/opt/bv_peephole.zed`)),
   * Concrete divisor witnesses (`d = 3, 7, 10, 100`) and negative-control boundary failure.
 
   All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).

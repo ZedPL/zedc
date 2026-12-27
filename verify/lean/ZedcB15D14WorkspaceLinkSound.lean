@@ -2,8 +2,7 @@
   Wave 53 — Standalone Zero-Trust Lean 4.36 Formal Soundness Proof:
   CLAUDE_AUDIT B15, D14, and D15 — Multi-File Workspace Linking Soundness.
 
-  Models and formally verifies the three workspace-linking invariants of `zedc`
-  (`zed/selfhost/zedc_full/workspace_link.zed`, `workspace_link_spans.zed`,
+  Models and formally verifies the three workspace-linking invariants of former helper zedc (refactored/removed from `zed/selfhost/zedc_full/workspace_link.zed`, `workspace_link_spans.zed`,
   `workspace_link_scope.zed`, `workspace_link_walk.zed`, and `stage1_driver/compiler.zed`):
 
   1. CLAUDE_AUDIT B15 — Multi-File Workspace Linking & Exact Source Location Diagnostics:

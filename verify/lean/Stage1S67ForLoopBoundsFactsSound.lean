@@ -1100,7 +1100,7 @@ theorem propagateHiLtMargins_sound {st : RuntimeState}
       exact hgf
 
 /-- Main S67 `for i in lo..<hi` / `lo..=hi` fact propagation pass
-    (mirrors `add_for_range_guard_facts` in `zed/selfhost/stage1_driver/lower_for_s53.zed`). -/
+    (mirrors `attach_for_range_guard_facts` in `zed/selfhost/stage1_driver/lower_for_s53.zed`). -/
 def addForRangeFacts (gf0 : GuardFactTable) (spec : ForRangeSpec) : GuardFactTable :=
   let g1 := match inferLoBound gf0 spec.loExpr with
     | some loV => recordLo gf0 spec.iterVar loV

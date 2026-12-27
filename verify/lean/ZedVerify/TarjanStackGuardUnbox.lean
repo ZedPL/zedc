@@ -27,10 +27,10 @@ def maxBoundedAcyclicDepth : Nat := 16
 def guardedDepthSentinel : Nat := 1000000
 
 /-- Taint bitmask bit reserved for untracked / `#stackOverflow` runtime failures
-    (`UNTRACKED_BIT` in `zed/selfhost/codegen/proof_taint.zed`). -/
+    (`UNTRACKED_BIT` in `zed/selfhost/codegen/proof_taint_mask.zed`). -/
 def untrackedBit : Nat := 1
 
-/-- Per-SCC summary produced by `eval_scc` in `zed/selfhost/codegen/tree_shake_cg.zed`. -/
+/-- Per-SCC summary produced by `eval_scc` in `zed/selfhost/codegen/tree_shake_cg_scc.zed`. -/
 structure SccSummary where
   compSize : Nat
   hasSelfLoop : Bool
@@ -188,7 +188,7 @@ structure FuncTaintState where
 def forceGuardedReturnAbi (st : FuncTaintState) : Bool :=
   !st.isForeign && st.isGuarded
 
-/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `zed/selfhost/codegen/proof_taint.zed`. -/
+/-- Caller `Apply Direct(f)` taint mask seeded by former helper seed_tainted_nodes (refactored/removed from `zed/selfhost/codegen/proof_taint.zed`). -/
 def callerApplyMask (callee : FuncTaintState) : Nat :=
   if callee.isGuarded && !callee.isNativeIntrinsic then
     callee.bodyMask ||| untrackedBit
