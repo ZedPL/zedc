@@ -1,0 +1,286 @@
+//! Typed indexed-family (`t[k in a..<b] = ...`) cell pre-inference, RC-exact table writes (`ix_set_impl`),
+//! and typed indexed mutating updates (`ix_mut_impl`) (`CLAUDE_AUDIT.md` `C147`, `PortCaps = []`).
+
+PortCaps = [];
+
+import inst.{CC_E};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import ir.{IR_CMP, TY_I64};
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lam_ret_body.{eval_lam_body_ret_ty};
+import stage1_driver.lam_ret_guards.{LamEnv, lam_env_bind, lam_env_empty, lam_unwrap_ann};
+import stage1_driver.lower_box.{coerce_and_box_word, emit_rt_call, emit_rt_call_word, val_type_of};
+import stage1_driver.lower_box_tuple.{coerce_map_vals_ir};
+import stage1_driver.lower_cond_guard.{check_non_tagged_arg};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
+import stage1_driver.lower_guard.{unpack_ix_mut_ret};
+import stage1_driver.lower_util.{expect_int_vreg, unwrap_tagged_single_val};
+import stage1_driver.rc_meta.{RC_KIND, s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_assignable_env, s1_expand_alias, s1_union_merge};
+import stage1_driver.static_units_table_shape.{u_unwrap_decl};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Builds the 1D or 2D `#map` type for an indexed family with cell value type [vty].
+ix_map_ty(dim: int, vty: S1Type) -> S1Type = if dim == 2 then #map(#int, #map(#int, vty)) else #map(
+    #int,
+    vty,
+);
+
+/// Extracts `(map_vreg, map_ty)` for indexed table [nm] of dimension [dim] from [env].
+ix_env_val(env: Map(Utf8String, LowerVal), nm: Utf8String, dim: int) -> (int, S1Type) = match env.get(nm) {
+    #val(v, t) -> (v, t),
+    _ -> (0, ix_map_ty(dim, #any)),
+};
+
+/// Extracts the current cell value type stored for indexed table [nm] of dimension [dim] in [env].
+ix_extract_val_ty(env: Map(Utf8String, LowerVal), nm: Utf8String, dim: int) -> S1Type = match env.get(nm) {
+    #val(_, #map(_, #map(_, vt))) -> if dim == 2 then vt else #map(#int, vt),
+    #val(_, #map(_, vt)) -> if dim == 1 then vt else #any,
+    _ -> #any,
+};
+
+local bind_ix_keys_env(ro: LowerRo, env0: LamEnv, ks: [IndexKey]) -> LamEnv = loop k {
+    initial .e = env0;
+    while k < ks.len;
+    e' = match ks[k] {
+        #bound(bk) -> lam_env_bind(e, interner_resolve_or_empty(ro.it, bk.name), #int, -1),
+        _ -> e,
+    };
+}.e;
+
+local merge_ix_ty(aliases: Map(Utf8String, S1Type), prev: S1Type, got: S1Type) -> S1Type {
+    pe = s1_expand_alias(aliases, prev);
+    ge = s1_expand_alias(aliases, got);
+    if pe is #any { got } else if ge is #any { prev } else if s1_assignable_env(aliases, got, prev) {
+        prev
+    } else if s1_assignable_env(aliases, prev, got) { got } else { s1_union_merge(prev, got) }
+}
+
+local seed_branch_ty(ro: LowerRo, env: LamEnv, eid: ExprId) -> S1Type = match arena_expr(
+    ro.arena,
+    lam_unwrap_ann(ro, eid),
+) {
+    #if(ie) -> {
+        t1 = eval_lam_body_ret_ty(ro, env, ie.then_branch);
+        if !(s1_expand_alias(ro.mod_env.aliases, t1) is #any) { t1 } else {
+            match ie.else_branch { #none -> #any, eb -> eval_lam_body_ret_ty(ro, env, eb) }
+        }
+    },
+    #match(mm) -> loop k {
+        initial .hit: S1Type = #any;
+        while k < mm.arms.len && s1_expand_alias(ro.mod_env.aliases, hit) is #any;
+        hit' = eval_lam_body_ret_ty(ro, env, mm.arms[k].body);
+    }.hit,
+    #else(ee) -> loop k {
+        initial .hit: S1Type = #any;
+        while k < ee.arms.len && s1_expand_alias(ro.mod_env.aliases, hit) is #any;
+        hit' = eval_lam_body_ret_ty(ro, env, ee.arms[k].body);
+    }.hit,
+    _ -> #any,
+};
+
+/// Infers the concrete cell type of `#indexedDef` statement [sid] from boundaries and main rule before
+/// lowering begins so self-referential reads (`st[k - 1]`) are typed and RC-marked (`C147`).
+ix_preinfer_val_ty(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    sid: int,
+    nm: Utf8String,
+    dim: int,
+) -> S1Type {
+    al = ro.mod_env.aliases;
+    base0 = loop k {
+        initial .le = lam_env_empty();
+        initial .ks = env.keys();
+        while k < ks.len;
+        le' = match env.get(ks[k]) { #notFound -> le, lv -> lam_env_bind(le, ks[k], val_type_of(lv), -1) };
+    }.le;
+    ix_o: ([IndexKey], ExprId, [BoundaryItem]) | #none = match arena_stmt(ro.arena, sid) {
+        #indexedDef(id) -> (id.keys, id.value, id.boundaries),
+        #decl(did) -> match arena_decl(ro.arena, u_unwrap_decl(ro.arena, did)) {
+            #indexedDef(id) -> (id.keys, id.value, id.boundaries),
+            _ -> #none,
+        },
+        _ -> #none,
+    };
+    match ix_o {
+        #none -> #any,
+        (mkeys, mval, bnds) -> {
+            bt = loop i {
+                initial .acc: S1Type = #any;
+                while i < bnds.len;
+                eb = bind_ix_keys_env(ro, lam_env_bind(base0, nm, ix_map_ty(dim, acc), -1), bnds[i].keys);
+                acc' = merge_ix_ty(al, acc, eval_lam_body_ret_ty(ro, eb, bnds[i].value));
+            }.acc;
+            em = bind_ix_keys_env(ro, lam_env_bind(base0, nm, ix_map_ty(dim, bt), -1), mkeys);
+            mt0 = eval_lam_body_ret_ty(ro, em, mval);
+            if !(s1_expand_alias(al, mt0) is #any) { merge_ix_ty(al, bt, mt0) } else if !(s1_expand_alias(
+                al,
+                bt,
+            ) is #any) { bt } else {
+                sd = seed_branch_ty(ro, em, mval);
+                if s1_expand_alias(al, sd) is #any { #any } else {
+                    em2 = bind_ix_keys_env(ro, lam_env_bind(base0, nm, ix_map_ty(dim, sd), -1), mkeys);
+                    mt2 = eval_lam_body_ret_ty(ro, em2, mval);
+                    if !(s1_expand_alias(al, mt2) is #any) then mt2 else sd
+                }
+            }
+        },
+    }
+}
+
+local map_get_or_new(fc: int, em: Emit, mp: int, kw: int, z0: int) -> (Emit, int) {
+    (b2, tnf) = irb_const_i64(em.b, atom_tag_id("notFound"));
+    (e1, tv, pv) = emit_rt_call_word(fc, em with { b = b2 }, "s1_map_get", [mp, kw, z0, tnf]);
+    (b3, nf) = irb_emit(irb_mark_rc(e1.b, pv, RC_KIND[#ptr]), IR_CMP, TY_I64, tv, tnf, CC_E, 0, 0);
+    (b4, br) = irb_emit_br_placeholder(b3, nf, b3.block_start.len);
+    (b5, _) = irb_open_block(b4);
+    (e2, fr) = emit_rt_call(fc, e1 with { b = b5 }, "s1_map_new", []);
+    (b6, jt) = irb_emit_jmp_placeholder(e2.b);
+    (b8, _) = irb_open_block(irb_patch_br_else(b6, br, b6.block_start.len));
+    (b9, je) = irb_emit_jmp_placeholder(b8);
+    (b10, mb) = irb_open_block(b9);
+    (b11, res) = irb_block_param(b10);
+    b13 = irb_patch_jmp_phi(irb_mark_rc(b11, res, RC_KIND[#ptr]), jt, mb, [res], [fr]);
+    (e2 with { b = irb_patch_jmp_phi(b13, je, mb, [res], [pv]) }, res)
+}
+
+/// Lowers indexed table cell assignment using static type RC classification (`s1_type_word_is_rc`), retaining
+/// the concrete cell value type on the map binding and rejecting unknown `#any` cells (`C147`).
+ix_set_impl(ro: LowerRo, m: Machine, nm: Utf8String, dim: int, k0: int, k1: int) -> Machine | CompileErr {
+    mvs = m.vals;
+    if mvs.len < 1 { err_lower("internal value stack underflow") } else {
+        (lv, vs, me) = (mvs[mvs.len - 1], mvs.slice(0, mvs.len - 1), ro.mod_env);
+        match check_non_tagged_arg(lv, "indexed assignment") {
+            #err(e) -> #err(e),
+            #ok -> {
+                got_ty = val_type_of(lv);
+                if s1_expand_alias(me.aliases, got_ty) is #any {
+                    err_check("E_TYPE_MISMATCH: indexed table cell value has unknown type")
+                } else {
+                    prev_vt = ix_extract_val_ty(m.st.env, nm, dim);
+                    cell_ty = merge_ix_ty(me.aliases, prev_vt, got_ty);
+                    prev_is_any = s1_expand_alias(me.aliases, prev_vt) is #any;
+                    rc_diff = !prev_is_any
+                        && s1_type_word_is_rc(me, prev_vt) != s1_type_word_is_rc(me, cell_ty);
+                    if dim == 2 && rc_diff {
+                        err_check("E_TYPE_MISMATCH: incompatible cell value types in 2D indexed table")
+                    } else {
+                        mp0 = match m.st.env.get(nm) { #val(v, _) -> v, _ -> 0 };
+                        em0 = Emit(b: m.st.b, exts: m.st.exts);
+                        upgraded: (Emit, int) | CompileErr = if dim == 1
+                            && !prev_is_any
+                            && !s1_assignable_env(me.aliases, got_ty, prev_vt) {
+                            coerce_map_vals_ir(me, em0, mp0, #int, prev_vt, cell_ty)
+                        } else { (em0, mp0) };
+                        match upgraded {
+                            #err(e) -> #err(e),
+                            (em_u, mp) -> match coerce_and_box_word(me, em_u, lv, cell_ty) {
+                                #err(e) -> #err(e),
+                                (em1, vw) -> {
+                                    (b1, z0) = irb_const_i64(em1.b, 0);
+                                    kvr_i = if s1_type_word_is_rc(me, cell_ty) then 2 else 0;
+                                    (b2, kvr) = irb_const_i64(b1, kvr_i);
+                                    (em_k, fc) = (Emit(b: b2, exts: em1.exts), me.fns.len);
+                                    (ef, mp1) = if dim == 2 {
+                                        (e2, row) = map_get_or_new(fc, em_k, mp, k0, z0);
+                                        (e3, r1) = emit_rt_call(
+                                            fc,
+                                            e2,
+                                            "s1_map_set_rc",
+                                            [row, k1, vw, z0, kvr],
+                                        );
+                                        (b3, two) = irb_const_i64(e3.b, 2);
+                                        emit_rt_call(
+                                            fc,
+                                            Emit(b: b3, exts: e3.exts),
+                                            "s1_map_set_rc",
+                                            [mp, k0, r1, z0, two],
+                                        )
+                                    } else { emit_rt_call(fc, em_k, "s1_map_set_rc", [mp, k0, vw, z0, kvr]) };
+                                    ty = ix_map_ty(dim, cell_ty);
+                                    st1 = m.st with {
+                                        b = ef.b,
+                                        exts = ef.exts,
+                                        env = m.st.env.set(nm, #val(mp1, ty)),
+                                    };
+                                    m with { st = st1, vals = vs }
+                                },
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Lowers indexed mutating array method update (`arr[i]*.m(...)`) using static element type RC flag (`C147`).
+ix_mut_impl(ro: LowerRo, m: Machine, asym: int) -> Machine | CompileErr {
+    mvs = m.vals;
+    if mvs.len < 2 { err_lower("internal value stack underflow") } else {
+        (rv, il, vs) = (mvs[mvs.len - 1], mvs[mvs.len - 2], mvs.slice(0, mvs.len - 2));
+        (nm, me) = (interner_resolve_or_empty(ro.it, SymId(raw: asym)), ro.mod_env);
+        match m.st.env.get(nm) {
+            #arr(ap, ety, _) -> match expect_int_vreg(il, "mut index") {
+                #err(e) -> #err(e),
+                iv -> {
+                    (em0, rv0) = unwrap_tagged_single_val(ro, Emit(b: m.st.b, exts: m.st.exts), rv);
+                    got_ety = match rv0 {
+                        #boxed(_, #tuple(ts)) -> if ts.len > 0 then ts[0] else #any,
+                        #agg(ag) -> match ag.ty {
+                            #tuple(ts) -> if ts.len > 0 then ts[0] else #any,
+                            _ -> val_type_of(rv0),
+                        },
+                        _ -> val_type_of(rv0),
+                    };
+                    ety2 = if s1_expand_alias(me.aliases, ety) is #any then got_ety else ety;
+                    if s1_expand_alias(me.aliases, ety2) is #any {
+                        err_check("E_TYPE_MISMATCH: indexed mutating element has unknown type")
+                    } else {
+                        match unpack_ix_mut_ret(me, em0, rv0) {
+                            #err(e) -> #err(e),
+                            (em1, nw, out) -> {
+                                (b3, tb) = irb_const_i64(em1.b, atom_tag_id("outOfBounds"));
+                                rcf = if s1_type_word_is_rc(me, ety2) then 1 else 0;
+                                (b4, rc) = irb_const_i64(b3, rcf);
+                                (e, fc) = (Emit(b: b4, exts: em1.exts), me.fns.len);
+                                (e4, _, a1) = emit_rt_call_word(
+                                    fc,
+                                    e,
+                                    "s1_arr_set_checked_rc",
+                                    [ap, iv, nw, tb, rc],
+                                );
+                                (al, bm) = (#arr(a1, ety2, -1), irb_mark_rc(e4.b, a1, RC_KIND[#ptr]));
+                                (e2, p2) = (m.st.env.set(nm, al), m.st.primed.set(nm, al));
+                                pw = m.st.primed_written.insert(nm);
+                                s1 = m.st with {
+                                    b = bm,
+                                    exts = e4.exts,
+                                    env = e2,
+                                    primed = p2,
+                                    primed_written = pw,
+                                };
+                                m with { st = s1, vals = vs.push(out) }
+                            },
+                        }
+                    }
+                },
+            },
+            _ -> err_check("indexed mutating method requires array binding"),
+        }
+    }
+}
