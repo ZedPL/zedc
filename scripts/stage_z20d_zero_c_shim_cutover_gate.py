@@ -175,10 +175,7 @@ Z20A_ARCHIVE_ZED_UNITS: tuple[
         "z20a_math_str_abi.o",
         "zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed",
         False,
-        (
-            ("s1_rc_dup_taglist", "s1_z20a_rc_dup_taglist"),
-            ("s1_rc_drop_taglist", "s1_z20a_rc_drop_taglist"),
-        ),
+        (),
         (),
     ),
 )
