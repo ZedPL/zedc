@@ -1,0 +1,285 @@
+//! Pure ELF64 `.o` and Low-ZIR refcount-op auditor across x64, ARM64, and RV64
+//! (`opt.perceus_elide_verify.elf_rc_audit`, `PortCaps = []`).
+//!
+//! Parses standard ELF64 relocatable objects (`EM_X86_64 = 62`, `EM_AARCH64 = 183`, `EM_RISCV = 243`), walks
+//! `.rela.text` -> `.symtab` -> `.strtab`, and counts exact relocation hits for `s1_rc_dup`, `s1_rc_drop`,
+//! `s1_rc_drop_tagged`, and heap-allocation runtime helpers. Also audits Low-ZIR `IrFunc` call instructions
+//! directly.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+
+/// Standard ELF64 machine IDs and header/section offsets.
+ELF_CONST = {
+    #ehdr_sz -> 64,
+    #shdr_sz -> 64,
+    #et_rel -> 1,
+    #em_x86_64 -> 62,
+    #em_aarch64 -> 183,
+    #em_riscv -> 243,
+    #sht_symtab -> 2,
+    #sht_strtab -> 3,
+    #sht_rela -> 4,
+    #sym_ent -> 24,
+    #rela_ent -> 24,
+};
+
+/// Byte sequences for runtime RC and heap-allocation symbol names in `.strtab`.
+local SYM_RC_DUP = [115, 49, 95, 114, 99, 95, 100, 117, 112];
+
+local SYM_RC_DROP = [115, 49, 95, 114, 99, 95, 100, 114, 111, 112];
+
+local SYM_RC_DROP_TAG = [115, 49, 95, 114, 99, 95, 100, 114, 111, 112, 95, 116, 97, 103, 103, 101, 100];
+
+local SYM_HEAP_ALLOC = [115, 49, 95, 104, 101, 97, 112, 95, 97, 108, 108, 111, 99];
+
+local SYM_BOX_ALLOC = [115, 49, 95, 98, 111, 120, 95, 97, 108, 108, 111, 99];
+
+local SYM_ARR_WORDS_RC = [
+    115,
+    49,
+    95,
+    97,
+    114,
+    114,
+    95,
+    102,
+    114,
+    111,
+    109,
+    95,
+    119,
+    111,
+    114,
+    100,
+    115,
+    95,
+    114,
+    99,
+];
+
+/// Summary of RC and heap-allocation relocations parsed from an emitted ELF64 `.o` object.
+struct ElfRcAudit {
+    ok: bool,
+    e_machine: int,
+    text_sz: int,
+    rela_cnt: int,
+    rc_dup_relocs: int,
+    rc_drop_relocs: int,
+    rc_drop_tagged_relocs: int,
+    heap_alloc_relocs: int,
+}
+
+/// Summary of RC and heap-allocation calls audited directly in Low-ZIR `[IrFunc]`.
+struct IrRcAudit {
+    ok: bool,
+    fn_cnt: int,
+    rc_dup_calls: int,
+    rc_drop_calls: int,
+    rc_drop_tagged_calls: int,
+    heap_alloc_calls: int,
+}
+
+local u8_at(bs: [int[0..=255]], off: int) -> int = bs[off] else #outOfBounds -> @sentinel 0;
+
+local u16_le(bs: [int[0..=255]], off: int) -> int = u8_at(bs, off) + u8_at(bs, off + 1) * 256;
+
+local u32_le(bs: [int[0..=255]], off: int) -> int = u16_le(bs, off) + u16_le(bs, off + 2) * 65536;
+
+local u64_le(bs: [int[0..=255]], off: int) -> int = u32_le(bs, off) + u32_le(bs, off + 4) * 4294967296;
+
+local bad_elf_audit() -> ElfRcAudit = ElfRcAudit(
+    ok: false,
+    e_machine: 0,
+    text_sz: 0,
+    rela_cnt: 0,
+    rc_dup_relocs: 0,
+    rc_drop_relocs: 0,
+    rc_drop_tagged_relocs: 0,
+    heap_alloc_relocs: 0,
+);
+
+local strtab_eq(bs: [int[0..=255]], str_off: int, str_sz: int, name_off: int, pat: [int]) -> bool {
+    if name_off < 0 || name_off + pat.len >= str_sz { false } else {
+        term_ok = u8_at(bs, str_off + name_off + pat.len) == 0;
+        term_ok
+            && loop i {
+                initial .eq = true;
+                while i < pat.len && eq;
+                eq' = u8_at(bs, str_off + name_off + i) == gi(pat, i, -1);
+            }.eq
+    }
+}
+
+/// Scans `.rela.text` entries resolving symbol names in `.symtab`/`.strtab`.
+local scan_elf_rc_relas(
+    bs: [int[0..=255]],
+    e_mach: int,
+    t_sz: int,
+    r_off: int,
+    r_sz: int,
+    s_off: int,
+    s_sz: int,
+    st_off: int,
+    st_sz: int,
+) -> ElfRcAudit {
+    if r_sz mod ELF_CONST[#rela_ent] != 0
+        || s_sz mod ELF_CONST[#sym_ent] != 0
+        || r_off + r_sz > bs.len
+        || s_off + s_sz > bs.len
+        || st_off + st_sz > bs.len { bad_elf_audit() } else {
+        rcnt = r_sz / ELF_CONST[#rela_ent];
+        scnt = s_sz / ELF_CONST[#sym_ent];
+        cnts = loop k {
+            initial .dups = 0;
+            initial .drops = 0;
+            initial .tdrops = 0;
+            initial .heaps = 0;
+            initial .ok = true;
+            while k < rcnt && ok;
+            rb = r_off + k * ELF_CONST[#rela_ent];
+            sym_idx = u32_le(bs, rb + 12);
+            if sym_idx >= scnt {
+                ok' = false;
+            } else {
+                st_name = u32_le(bs, s_off + sym_idx * ELF_CONST[#sym_ent]);
+                is_dup = strtab_eq(bs, st_off, st_sz, st_name, SYM_RC_DUP);
+                is_drop = strtab_eq(bs, st_off, st_sz, st_name, SYM_RC_DROP);
+                is_tdrop = strtab_eq(bs, st_off, st_sz, st_name, SYM_RC_DROP_TAG);
+                is_heap = strtab_eq(bs, st_off, st_sz, st_name, SYM_HEAP_ALLOC)
+                    || strtab_eq(bs, st_off, st_sz, st_name, SYM_BOX_ALLOC)
+                    || strtab_eq(bs, st_off, st_sz, st_name, SYM_ARR_WORDS_RC);
+                dups' = dups + (if is_dup then 1 else 0);
+                drops' = drops + (if is_drop then 1 else 0);
+                tdrops' = tdrops + (if is_tdrop then 1 else 0);
+                heaps' = heaps + (if is_heap then 1 else 0);
+            };
+        };
+        ElfRcAudit(
+            ok: cnts.ok,
+            e_machine: e_mach,
+            text_sz: t_sz,
+            rela_cnt: rcnt,
+            rc_dup_relocs: cnts.dups,
+            rc_drop_relocs: cnts.drops,
+            rc_drop_tagged_relocs: cnts.tdrops,
+            heap_alloc_relocs: cnts.heaps,
+        )
+    }
+}
+
+/// Parses an ELF64 `.o` byte buffer and counts RC/heap relocations against [expected_machine].
+audit_elf64_rc_relocs(bs: [int[0..=255]], expected_machine: int) -> ElfRcAudit {
+    if bs.len < ELF_CONST[#ehdr_sz] + ELF_CONST[#shdr_sz] * 4 { bad_elf_audit() } else {
+        magic_ok = u8_at(bs, 0) == 127
+            && u8_at(bs, 1) == 69
+            && u8_at(bs, 2) == 76
+            && u8_at(bs, 3) == 70
+            && u8_at(bs, 4) == 2
+            && u8_at(bs, 5) == 1
+            && u8_at(bs, 6) == 1;
+        e_type = u16_le(bs, 16);
+        e_mach = u16_le(bs, 18);
+        shoff = u64_le(bs, 40);
+        shnum = u16_le(bs, 60);
+        hdr_ok = magic_ok
+            && e_type == ELF_CONST[#et_rel]
+            && e_mach == expected_machine
+            && shnum >= 6
+            && shoff >= ELF_CONST[#ehdr_sz]
+            && shoff + shnum * ELF_CONST[#shdr_sz] <= bs.len;
+        if !hdr_ok { bad_elf_audit() } else {
+            s1 = shoff + ELF_CONST[#shdr_sz];
+            t_sz = u64_le(bs, s1 + 32);
+            align_ok = expected_machine == ELF_CONST[#em_x86_64] || t_sz mod 4 == 0;
+            sec = loop i {
+                initial .rela_i = -1;
+                initial .sym_i = -1;
+                while i < shnum;
+                st = u32_le(bs, shoff + i * ELF_CONST[#shdr_sz] + 4);
+                if st == ELF_CONST[#sht_rela] && rela_i < 0 {
+                    rela_i' = i;
+                };
+                if st == ELF_CONST[#sht_symtab] && sym_i < 0 {
+                    sym_i' = i;
+                };
+            };
+            if t_sz <= 0 || !align_ok || sec.rela_i < 0 || sec.sym_i < 0 { bad_elf_audit() } else {
+                r_sh = shoff + sec.rela_i * ELF_CONST[#shdr_sz];
+                s_sh = shoff + sec.sym_i * ELF_CONST[#shdr_sz];
+                str_i = u32_le(bs, s_sh + 40);
+                if str_i <= 0 || str_i >= shnum { bad_elf_audit() } else {
+                    st_sh = shoff + str_i * ELF_CONST[#shdr_sz];
+                    scan_elf_rc_relas(
+                        bs,
+                        e_mach,
+                        t_sz,
+                        u64_le(bs, r_sh + 24),
+                        u64_le(bs, r_sh + 32),
+                        u64_le(bs, s_sh + 24),
+                        u64_le(bs, s_sh + 32),
+                        u64_le(bs, st_sh + 24),
+                        u64_le(bs, st_sh + 32),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Returns total RC relocations (`s1_rc_dup` + `s1_rc_drop` + `s1_rc_drop_tagged`) in [a].
+elf_rc_total(a: ElfRcAudit) -> int = a.rc_dup_relocs + a.rc_drop_relocs + a.rc_drop_tagged_relocs;
+
+/// Audits all functions in [irs] with `ir_validate` and counts RC and heap-alloc calls against [exts].
+audit_ws_ir_rc_calls(irs: [IrFunc], fn_cnt: int, exts: [Utf8String]) -> IrRcAudit {
+    st = loop fi {
+        initial .ok = irs.len > 0;
+        initial .dups = 0;
+        initial .drops = 0;
+        initial .tdrops = 0;
+        initial .heaps = 0;
+        while fi < irs.len && ok;
+        f = irs[fi];
+        if !(ir_validate(f) is [int]) {
+            ok' = false;
+        } else {
+            fc = loop i {
+                initial .d1 = 0;
+                initial .d2 = 0;
+                initial .d3 = 0;
+                initial .hp = 0;
+                while i < f.ops.len;
+                op = gi(f.ops, i, -1);
+                if op == IR[#call] || op == IR[#call_word] {
+                    es = gi(f.a0, i, -1) - fn_cnt;
+                    if es >= 0 && es < exts.len {
+                        nm = exts[es];
+                        d1' = d1 + (if nm == "s1_rc_dup" then 1 else 0);
+                        d2' = d2 + (if nm == "s1_rc_drop" then 1 else 0);
+                        d3' = d3 + (if nm == "s1_rc_drop_tagged" then 1 else 0);
+                        is_hp = nm == "s1_heap_alloc" || nm == "s1_box_alloc" || nm == "s1_arr_from_words_rc";
+                        hp' = hp + (if is_hp then 1 else 0);
+                    };
+                };
+            };
+            dups' = dups + fc.d1;
+            drops' = drops + fc.d2;
+            tdrops' = tdrops + fc.d3;
+            heaps' = heaps + fc.hp;
+        };
+    };
+    IrRcAudit(
+        ok: st.ok,
+        fn_cnt: irs.len,
+        rc_dup_calls: st.dups,
+        rc_drop_calls: st.drops,
+        rc_drop_tagged_calls: st.tdrops,
+        heap_alloc_calls: st.heaps,
+    )
+}
+
+/// Returns total RC calls (`s1_rc_dup` + `s1_rc_drop` + `s1_rc_drop_tagged`) in [a].
+ir_rc_total(a: IrRcAudit) -> int = a.rc_dup_calls + a.rc_drop_calls + a.rc_drop_tagged_calls;
