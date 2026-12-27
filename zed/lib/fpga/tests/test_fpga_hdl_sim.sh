@@ -6,18 +6,13 @@
 # Skips cleanly (exit 0) when iverilog, vvp, or yosys is not installed (per Z435).
 set -uo pipefail
 
-if ! command -v iverilog >/dev/null 2>&1 || ! command -v vvp >/dev/null 2>&1 || ! command -v yosys >/dev/null 2>&1; then
-  echo "SKIP: iverilog, vvp, or yosys not found in PATH"
+if ! command -v iverilog >/dev/null 2>&1 || ! command -v vvp >/dev/null 2>&1; then
+  echo "SKIP: iverilog or vvp not found in PATH"
   exit 0
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 ZEDC="${ZEDC:-/working_dir/stage2_latest}"
-CELLS_SIM="${XILINX_CELLS_SIM:-/usr/share/yosys/xilinx/cells_sim.v}"
-if [ ! -f "$CELLS_SIM" ]; then
-  echo "SKIP: Xilinx cells_sim.v not found at $CELLS_SIM"
-  exit 0
-fi
 
 WORKDIR="$(mktemp -d /tmp/w125_07_hdl_sim.XXXXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -817,11 +812,255 @@ endmodule
 EOF
 run_case "Z459_uart8n1_oversample_override_sim" bash -c "iverilog -g2005 -o '$WORKDIR/sim_uart8n1' '$WORKDIR/uart8n1.v' '$WORKDIR/tb_uart8n1.v' && vvp '$WORKDIR/sim_uart8n1'"
 
-# --- Yosys parse/hierarchy sanity check on emitted RTL ---
-run_case "yosys_parse_all_emitted_rtl" yosys -q -p "
-  read_verilog $WORKDIR/u16550.v $WORKDIR/fft16.v $WORKDIR/eth_gmii.v $WORKDIR/spi4.v $WORKDIR/aes_ctr.v $WORKDIR/uart8n1.v;
-  hierarchy -check;
-"
+# --- Z545: GMII TX underflow discard + mandatory IFG gap before next frame ---
+cat > "$WORKDIR/tb_z545_eth_underflow.v" << 'EOF'
+`timescale 1ns/1ps
+module tb_z545_eth_underflow;
+  reg gtx_clk = 0, rst_n = 0;
+  reg [7:0] tx_data = 0;
+  reg tx_valid = 0, tx_last = 0;
+  wire tx_ready, gmii_tx_en, gmii_tx_er, rx_valid, rx_last, rx_error, rx_fcs_ok;
+  wire [7:0] gmii_txd, rx_data;
+  always #4 gtx_clk = ~gtx_clk;
+  sim_eth_gmii dut (
+    .gtx_clk(gtx_clk), .gmii_rx_clk(gtx_clk), .rst_n(rst_n),
+    .tx_data(tx_data), .tx_valid(tx_valid), .tx_last(tx_last), .tx_ready(tx_ready),
+    .gmii_rx_dv(gmii_tx_en), .gmii_rx_er(gmii_tx_er), .gmii_rxd(gmii_txd),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .rx_data(rx_data), .rx_valid(rx_valid), .rx_last(rx_last),
+    .rx_error(rx_error), .rx_fcs_ok(rx_fcs_ok)
+  );
+  integer i, saw_er, idle_cyc, rx_done, rx_ok, rx_err_seen;
+  always @(posedge gtx_clk) begin
+    if (!rst_n) begin saw_er <= 0; rx_done <= 0; rx_ok <= 0; rx_err_seen <= 0; end
+    else begin
+      if (gmii_tx_er) saw_er <= 1;
+      if (rx_valid && rx_last) begin rx_done <= rx_done + 1; rx_ok <= rx_fcs_ok; rx_err_seen <= rx_error; end
+    end
+  end
+  initial begin
+    repeat (4) @(posedge gtx_clk); rst_n = 1; repeat (4) @(posedge gtx_clk);
+    @(negedge gtx_clk); tx_valid = 1; tx_data = 8'hAA; tx_last = 0;
+    while (!tx_ready) @(posedge gtx_clk);
+    @(posedge gtx_clk); @(negedge gtx_clk); tx_valid = 0;
+    repeat (2) @(posedge gtx_clk);
+    @(negedge gtx_clk); tx_valid = 1; tx_data = 8'hBB; tx_last = 1;
+    @(posedge gtx_clk); @(negedge gtx_clk); tx_valid = 0; tx_last = 0;
+    idle_cyc = 0;
+    @(negedge gtx_clk); tx_valid = 1; tx_data = 8'h55; tx_last = 0;
+    while (!gmii_tx_en) begin @(posedge gtx_clk); idle_cyc = idle_cyc + 1; end
+    if (!saw_er || idle_cyc < 10) begin
+      $display("Z545 FAIL: saw_er=%0d idle_cyc=%0d (expected er=1, IFG>=10)", saw_er, idle_cyc);
+      $fatal(1);
+    end
+    i = 0;
+    while (i < 60) begin
+      @(posedge gtx_clk);
+      if (tx_ready) begin
+        i = i + 1;
+        @(negedge gtx_clk);
+        if (i < 60) begin tx_data = 8'h30 + i[7:0]; tx_last = (i == 59); end
+        else begin tx_valid = 0; tx_last = 0; end
+      end
+    end
+    repeat (40) @(posedge gtx_clk);
+    if (!rx_ok || rx_err_seen) begin
+      $display("Z545 FAIL: recovery frame bad rx_ok=%0d rx_err=%0d", rx_ok, rx_err_seen);
+      $fatal(1);
+    end
+    $display("Z545 OK: TX underflow asserted tx_er, enforced IFG=%0d, and recovered cleanly", idle_cyc);
+    $finish;
+  end
+endmodule
+EOF
+run_case "Z545_eth_gmii_tx_underflow_ifg_sim" bash -c "iverilog -g2005 -o '$WORKDIR/sim_z545' '$WORKDIR/eth_gmii.v' '$WORKDIR/tb_z545_eth_underflow.v' && vvp '$WORKDIR/sim_z545'"
+
+# --- Z546: SDF FFT single-frame flush drains all 16 bins cleanly ---
+cat > "$WORKDIR/tb_z546_fft_flush.v" << 'EOF'
+`timescale 1ns/1ps
+module tb_z546_fft_flush;
+  reg clk = 0, rst = 1, in_valid = 0, flush = 0;
+  reg signed [15:0] in_re = 0, in_im = 0;
+  wire out_valid;
+  wire [3:0] bitrev_rd_addr;
+  wire signed [15:0] out_re, out_im;
+  always #5 clk = ~clk;
+  sim_fft16 dut (
+    .clk(clk), .rst(rst), .in_valid(in_valid), .flush(flush),
+    .in_re(in_re), .in_im(in_im),
+    .out_valid(out_valid), .bitrev_rd_addr(bitrev_rd_addr),
+    .out_re(out_re), .out_im(out_im)
+  );
+  integer i, got_n;
+  reg signed [15:0] bins_re [0:15];
+  initial begin
+    got_n = 0;
+    repeat (3) @(posedge clk); rst <= 0;
+    for (i = 0; i < 16; i = i + 1) begin
+      @(negedge clk); in_valid = 1; flush = 0; in_re = 16'sd800; in_im = 16'sd0;
+      @(posedge clk); #1;
+      if (out_valid && got_n < 16) begin bins_re[got_n] = out_re; got_n = got_n + 1; end
+    end
+    for (i = 0; i < 40; i = i + 1) begin
+      @(negedge clk); in_valid = 0; flush = 1; in_re = 0; in_im = 0;
+      @(posedge clk); #1;
+      if (out_valid && got_n < 16) begin bins_re[got_n] = out_re; got_n = got_n + 1; end
+    end
+    if (got_n != 16 || bins_re[0] < 790 || bins_re[0] > 810) begin
+      $display("Z546 FAIL: got_n=%0d bin0=%0d", got_n, bins_re[0]);
+      $fatal(1);
+    end
+    $display("Z546 OK: single-frame flush emitted 16 bins (bin0=%0d)", bins_re[0]);
+    $finish;
+  end
+endmodule
+EOF
+run_case "Z546_fft_sdf_single_frame_flush_sim" bash -c "iverilog -g2005 -o '$WORKDIR/sim_z546' '$WORKDIR/fft16.v' '$WORKDIR/tb_z546_fft_flush.v' && vvp '$WORKDIR/sim_z546'"
+
+# --- Z547: GMII RX counter saturates at 14'h3FFF (16460-byte jabber frame rejected as oversize) ---
+cat > "$WORKDIR/tb_z547_rx_cnt_sat.v" << 'EOF'
+`timescale 1ns/1ps
+module tb_z547_rx_cnt_sat;
+  reg gtx_clk = 0, rst_n = 0;
+  reg gmii_rx_dv = 0, gmii_rx_er = 0;
+  reg [7:0] gmii_rxd = 0;
+  wire tx_ready, gmii_tx_en, gmii_tx_er, rx_valid, rx_last, rx_error, rx_fcs_ok;
+  wire [7:0] gmii_txd, rx_data;
+  always #4 gtx_clk = ~gtx_clk;
+  sim_eth_gmii dut (
+    .gtx_clk(gtx_clk), .gmii_rx_clk(gtx_clk), .rst_n(rst_n),
+    .tx_data(8'd0), .tx_valid(1'b0), .tx_last(1'b0), .tx_ready(tx_ready),
+    .gmii_rx_dv(gmii_rx_dv), .gmii_rx_er(gmii_rx_er), .gmii_rxd(gmii_rxd),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .rx_data(rx_data), .rx_valid(rx_valid), .rx_last(rx_last),
+    .rx_error(rx_error), .rx_fcs_ok(rx_fcs_ok)
+  );
+  integer i, got_last, got_err, got_fcs;
+  always @(posedge gtx_clk) begin
+    if (!rst_n) begin got_last <= 0; got_err <= 0; got_fcs <= 0; end
+    else if (rx_valid && rx_last) begin got_last <= 1; got_err <= rx_error; got_fcs <= rx_fcs_ok; end
+  end
+  initial begin
+    repeat (4) @(posedge gtx_clk); rst_n = 1; repeat (4) @(posedge gtx_clk);
+    for (i = 0; i < 7; i = i + 1) begin @(negedge gtx_clk); gmii_rx_dv = 1; gmii_rxd = 8'h55; @(posedge gtx_clk); end
+    @(negedge gtx_clk); gmii_rxd = 8'hD5; @(posedge gtx_clk);
+    for (i = 0; i < 16460; i = i + 1) begin @(negedge gtx_clk); gmii_rxd = 8'h42; @(posedge gtx_clk); end
+    @(negedge gtx_clk); gmii_rx_dv = 0; gmii_rxd = 0;
+    repeat (10) @(posedge gtx_clk);
+    if (!got_last || !got_err || got_fcs) begin
+      $display("Z547 FAIL: last=%0d err=%0d fcs=%0d", got_last, got_err, got_fcs);
+      $fatal(1);
+    end
+    $display("Z547 OK: 16460-byte RX jabber saturated rx_cnt and reported rx_error=1");
+    $finish;
+  end
+endmodule
+EOF
+run_case "Z547_eth_gmii_rx_cnt_sat_sim" bash -c "iverilog -g2005 -o '$WORKDIR/sim_z547' '$WORKDIR/eth_gmii.v' '$WORKDIR/tb_z547_rx_cnt_sat.v' && vvp '$WORKDIR/sim_z547'"
+
+# --- Z548: GMII TX oversize frame (> MAX_FRAME_BYTES - 4) aborts with gmii_tx_er ---
+cat > "$WORKDIR/tb_z548_tx_oversize.v" << 'EOF'
+`timescale 1ns/1ps
+module tb_z548_tx_oversize;
+  reg gtx_clk = 0, rst_n = 0, tx_valid = 0, tx_last = 0;
+  reg [7:0] tx_data = 0;
+  wire tx_ready, gmii_tx_en, gmii_tx_er, rx_valid, rx_last, rx_error, rx_fcs_ok;
+  wire [7:0] gmii_txd, rx_data;
+  always #4 gtx_clk = ~gtx_clk;
+  sim_eth_gmii dut (
+    .gtx_clk(gtx_clk), .gmii_rx_clk(gtx_clk), .rst_n(rst_n),
+    .tx_data(tx_data), .tx_valid(tx_valid), .tx_last(tx_last), .tx_ready(tx_ready),
+    .gmii_rx_dv(gmii_tx_en), .gmii_rx_er(gmii_tx_er), .gmii_rxd(gmii_txd),
+    .gmii_txd(gmii_txd), .gmii_tx_en(gmii_tx_en), .gmii_tx_er(gmii_tx_er),
+    .rx_data(rx_data), .rx_valid(rx_valid), .rx_last(rx_last),
+    .rx_error(rx_error), .rx_fcs_ok(rx_fcs_ok)
+  );
+  integer i, er_at, in_pl, wire_pl;
+  always @(posedge gtx_clk) begin
+    if (!rst_n) begin er_at <= -1; in_pl <= 0; wire_pl <= 0; end
+    else begin
+      if (gmii_tx_er && er_at < 0) er_at <= wire_pl;
+      else if (gmii_tx_en && !in_pl && gmii_txd == 8'hD5) in_pl <= 1;
+      else if (gmii_tx_en && in_pl && !gmii_tx_er) wire_pl <= wire_pl + 1;
+    end
+  end
+  initial begin
+    repeat (4) @(posedge gtx_clk); rst_n = 1; repeat (4) @(posedge gtx_clk);
+    i = 0;
+    @(negedge gtx_clk); tx_valid = 1; tx_data = 8'h11; tx_last = 0;
+    while (i < 1525) begin
+      @(posedge gtx_clk);
+      if (tx_ready) begin
+        i = i + 1;
+        @(negedge gtx_clk);
+        if (i < 1525) begin tx_data = 8'h11; tx_last = (i == 1524); end
+        else begin tx_valid = 0; tx_last = 0; end
+      end
+    end
+    repeat (30) @(posedge gtx_clk);
+    if (er_at != 1514) begin
+      $display("Z548 FAIL: expected tx_er at payload byte 1514, got er_at=%0d", er_at);
+      $fatal(1);
+    end
+    $display("Z548 OK: TX oversize aborted with tx_er at exact limit byte 1514");
+    $finish;
+  end
+endmodule
+EOF
+run_case "Z548_eth_gmii_tx_oversize_sim" bash -c "iverilog -g2005 -o '$WORKDIR/sim_z548' '$WORKDIR/eth_gmii.v' '$WORKDIR/tb_z548_tx_oversize.v' && vvp '$WORKDIR/sim_z548'"
+
+# --- Z549: 16550 UART simultaneous LSR read and RX framing error preserves new error ---
+cat > "$WORKDIR/tb_z549_uart_lsr.v" << 'EOF'
+`timescale 1ns/1ps
+module tb_z549_uart_lsr;
+  reg clk = 0, rst_n = 0, reg_wr = 0, reg_rd = 0, rx_line = 1;
+  reg [2:0] reg_addr = 0;
+  reg [7:0] reg_wdata = 0;
+  wire [7:0] reg_rdata, lsr_out;
+  wire tx_line, irq;
+  always #5 clk = ~clk;
+  sim_u16550 #(.DIVISOR(1)) dut (
+    .clk(clk), .rst_n(rst_n), .reg_addr(reg_addr), .reg_wr(reg_wr), .reg_rd(reg_rd),
+    .reg_wdata(reg_wdata), .reg_rdata(reg_rdata), .tx_line(tx_line), .rx_line(rx_line),
+    .irq(irq), .lsr_out(lsr_out)
+  );
+  integer b, cyc, saw_fe;
+  initial begin
+    saw_fe = 0;
+    repeat (4) @(posedge clk); rst_n = 1; repeat (4) @(posedge clk);
+    @(negedge clk); rx_line = 0;
+    for (cyc = 0; cyc < 16; cyc = cyc + 1) @(posedge clk);
+    for (b = 0; b < 8; b = b + 1) begin
+      @(negedge clk); rx_line = (b == 0);
+      for (cyc = 0; cyc < 16; cyc = cyc + 1) @(posedge clk);
+    end
+    @(negedge clk); rx_line = 0; reg_addr = 3'd5; reg_rd = 1;
+    for (cyc = 0; cyc < 20; cyc = cyc + 1) begin
+      @(posedge clk); #1;
+      if (lsr_out[3] || reg_rdata[3]) saw_fe = 1;
+    end
+    @(negedge clk); rx_line = 1; reg_rd = 0;
+    repeat (4) @(posedge clk);
+    if (!saw_fe) begin
+      $display("Z549 FAIL: framing error lost under concurrent LSR read");
+      $fatal(1);
+    end
+    $display("Z549 OK: framing error preserved despite concurrent LSR read");
+    $finish;
+  end
+endmodule
+EOF
+run_case "Z549_uart16550_lsr_clear_order_sim" bash -c "iverilog -g2005 -o '$WORKDIR/sim_z549' '$WORKDIR/u16550.v' '$WORKDIR/tb_z549_uart_lsr.v' && vvp '$WORKDIR/sim_z549'"
+
+# --- Optional Yosys parse/hierarchy sanity check on emitted RTL ---
+if command -v yosys >/dev/null 2>&1; then
+  run_case "yosys_parse_all_emitted_rtl" yosys -q -p "
+    read_verilog $WORKDIR/u16550.v $WORKDIR/fft16.v $WORKDIR/eth_gmii.v $WORKDIR/spi4.v $WORKDIR/aes_ctr.v $WORKDIR/uart8n1.v;
+    hierarchy -check;
+  "
+else
+  echo "SKIP: yosys not installed (iverilog/vvp simulations completed)"
+fi
 
 echo "SUMMARY: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
