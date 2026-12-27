@@ -1,0 +1,495 @@
+//! Per-architecture `@dense` word-granularity bit-packed array lowering planner, micro-op emitter, and
+//! executable interpreter (`zed/backend/abi/dense_word_lower.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+/// Target architecture tag for `@dense` word-access lowering (all 11 ISAs).
+type DenseArch = #x86_64
+    | #aarch64
+    | #riscv64
+    | #wasm32
+    | #wasm64
+    | #cortex_m
+    | #rv32
+    | #avr8
+    | #ptx
+    | #spirv
+    | #kintex7;
+
+/// Per-ISA `@dense` memory access strategy selected by [dense_arch_layout].
+type AccessStrategy = #alignedSingleWord
+    | #unalignedSingleWord64
+    | #alignedTwoWordShrd
+    | #alignedTwoWordLdp
+    | #alignedTwoWordStrict
+    | #alignedTwoWordGpuBfe
+    | #nativeByte
+    | #fpgaWireSlice;
+
+/// Exact backing buffer layout and access strategy for a `@dense` array on one target architecture.
+struct DenseArchLayout {
+    arch: DenseArch,
+    elem_bits: int,
+    len: int,
+    word_bits: int,
+    word_bytes: int,
+    align_bytes: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    access_strategy: AccessStrategy,
+}
+
+/// Kind of lowered `@dense` operation plan.
+type DensePlanKind = #readUnsigned | #readSigned | #writeUniqueRc1;
+
+/// Lowered per-ISA micro-op opcode.
+type DenseOpKind = #assertUniqueRc
+    | #loadWord
+    | #loadPair64
+    | #loadUnaligned64
+    | #storeWord
+    | #storeUnaligned64
+    | #shrU
+    | #shl
+    | #shrS
+    | #shrd64
+    | #extr64
+    | #gpuBfeU
+    | #gpuBfeS
+    | #sbfx
+    | #andMask
+    | #shlOr
+    | #bitInsert
+    | #fpgaWireRead
+    | #fpgaWireWrite;
+
+/// One lowered micro-op instruction operating on virtual registers `r0..r3`.
+struct DenseMicroOp { kind: DenseOpKind, dst: int, src0: int, src1: int, imm0: int, imm1: int }
+
+/// Lowered micro-op plan for one `@dense` element read or unique-owner write.
+struct DenseLowerPlan {
+    arch: DenseArch,
+    plan_kind: DensePlanKind,
+    strategy: AccessStrategy,
+    elem_bits: int,
+    idx: int,
+    ops: [DenseMicroOp],
+}
+
+/// Failure tags for `@dense` lowering and bounds-checked micro-op execution.
+type DenseExecErr = #oobMemAccess | #nonUniqueRc | #invalidReg | #outOfBounds;
+
+/// Owned backing memory image for executing lowered `@dense` micro-op plans.
+struct DenseMem { layout: DenseArchLayout, rc: int, words: [int], mem_reads: int, mem_writes: int }
+
+/// Result of executing a [DenseLowerPlan] against a [DenseMem].
+struct DenseExecResult { val: int, mem: DenseMem }
+
+local struct ExecState { regs: [int], mem: DenseMem }
+
+local I64_MAX = 0x7FFFFFFFFFFFFFFF;
+
+local BITS = { #w64 -> 64, #w32 -> 32, #w8 -> 8, #uMax -> 57 };
+
+local SH = { #w64 -> 6, #w32 -> 5, #w8 -> 3 };
+
+local REG = { #r0 -> 0, #r1 -> 1, #r2 -> 2, #rv -> 3 };
+
+local lsr64(x: int, s: int) -> int = if s <= 0 { x } else if s >= BITS[#w64] { 0 } else {
+    bitAnd(shr(x, s), shr(I64_MAX, s - 1))
+};
+
+local asr64(x: int, s: int) -> int = if s <= 0 { x } else if s >= BITS[#w64] {
+    if x < 0 { -1 } else { 0 }
+} else if x < 0 { bitOr(shr(x, s), bitXor(shr(I64_MAX, s - 1), -1)) } else {
+    bitAnd(shr(x, s), shr(I64_MAX, s - 1))
+};
+
+local shl64(x: int, s: int) -> int = if s <= 0 { x } else if s >= BITS[#w64] { 0 } else { shl(x, s) };
+
+/// Returns a bitmask with the low [w] bits set (`0..=64`).
+dense_bit_mask(w: int) -> int = if w <= 0 { 0 } else if w >= BITS[#w64] { -1 } else {
+    shr(I64_MAX, BITS[#w64] - 1 - w)
+};
+
+/// Sign-extends the low [w] bits of [u] (`1..=64`) to a signed 64-bit integer.
+dense_sign_extend(u: int, w: int) -> int {
+    cw = if w < 1 { 1 } else if w > BITS[#w64] { BITS[#w64] } else { w };
+    if cw >= BITS[#w64] { u } else { asr64(shl64(u, BITS[#w64] - cw), BITS[#w64] - cw) }
+}
+
+local is_pow2_div(w: int, wb: int) -> bool = w > 0 && w <= wb && bitAnd(w, w - 1) == 0;
+
+local arch_word_shift(arch: DenseArch) -> int = match arch {
+    (#x86_64 | #aarch64 | #riscv64 | #wasm32 | #wasm64 | #kintex7) -> SH[#w64],
+    (#cortex_m | #rv32 | #ptx | #spirv) -> SH[#w32],
+    #avr8 -> SH[#w8],
+};
+
+local select_strategy(arch: DenseArch, w: int, wb: int) -> AccessStrategy = match arch {
+    #kintex7 -> #fpgaWireSlice,
+    #avr8 -> if w == BITS[#w8] || !is_pow2_div(w, BITS[#w8]) { #nativeByte } else { #alignedSingleWord },
+    _ -> if is_pow2_div(w, wb) { #alignedSingleWord } else {
+        match arch {
+            #x86_64 -> if w <= BITS[#uMax] { #unalignedSingleWord64 } else { #alignedTwoWordShrd },
+            #aarch64 -> #alignedTwoWordLdp,
+            (#wasm32 | #wasm64) -> if w <= BITS[#uMax] { #unalignedSingleWord64 } else {
+                #alignedTwoWordStrict
+            },
+            (#ptx | #spirv) -> #alignedTwoWordGpuBfe,
+            _ -> #alignedTwoWordStrict,
+        }
+    },
+};
+
+/// Computes exact word-granularity backing layout and access strategy for `(arch, elem_bits, len)`.
+dense_arch_layout(arch: DenseArch, elem_bits: int, len: int) -> DenseArchLayout {
+    w = if elem_bits < 1 { 1 } else if elem_bits > BITS[#w64] { BITS[#w64] } else { elem_bits };
+    n = if len < 0 { 0 } else { len };
+    wsh = arch_word_shift(arch);
+    wb = shl(1, wsh);
+    wbytes = shr(wb, SH[#w8]);
+    total_bits = n * w;
+    logical_bytes = if total_bits == 0 { 0 } else { shr(total_bits + 7, SH[#w8]) };
+    data_words = if total_bits == 0 { 0 } else { shr(total_bits + wb - 1, wsh) };
+    guard_words = if n == 0 || is_pow2_div(w, wb) { 0 } else { 1 };
+    alloc_words = data_words + guard_words;
+    DenseArchLayout(
+        arch:,
+        elem_bits: w,
+        len: n,
+        word_bits: wb,
+        word_bytes: wbytes,
+        align_bytes: wbytes,
+        logical_bytes:,
+        data_words:,
+        guard_words:,
+        alloc_words:,
+        alloc_bytes: alloc_words * wbytes,
+        access_strategy: select_strategy(arch, w, wb),
+    )
+}
+
+/// Allocates a zero-initialized [DenseMem] with exact owned word count `layout.alloc_words` and [rc].
+dense_mem_new(arch: DenseArch, elem_bits: int, len: int, rc: int) -> DenseMem {
+    layout = dense_arch_layout(arch, elem_bits, len);
+    words = loop i {
+        initial .out: [int] = [];
+        while i < layout.alloc_words;
+        out*.push(0);
+    }.out;
+    DenseMem(layout:, rc:, words:, mem_reads: 0, mem_writes: 0)
+}
+
+local mop(k: DenseOpKind, d: int, s0: int, s1: int, i0: int, i1: int) -> DenseMicroOp = DenseMicroOp(
+    kind: k,
+    dst: d,
+    src0: s0,
+    src1: s1,
+    imm0: i0,
+    imm1: i1,
+);
+
+local ld_w(d: int, wi: int) -> DenseMicroOp = mop(#loadWord, d, 0, 0, wi, 0);
+
+local mk_plan(
+    l: DenseArchLayout,
+    k: DensePlanKind,
+    idx: int,
+    ops: [DenseMicroOp],
+) -> DenseLowerPlan = DenseLowerPlan(
+    arch: l.arch,
+    plan_kind: k,
+    strategy: l.access_strategy,
+    elem_bits: l.elem_bits,
+    idx:,
+    ops:,
+);
+
+local lower_read_u32(strat: AccessStrategy, wi: int, bo: int, w: int) -> [DenseMicroOp] {
+    (r0, r1, r2) = (REG[#r0], REG[#r1], REG[#r2]);
+    if strat == #alignedTwoWordGpuBfe && w <= BITS[#w32] {
+        [ld_w(r0, wi), ld_w(r1, wi + 1), mop(#gpuBfeU, r0, r0, r1, bo, w)]
+    } else {
+        ops0 = [
+            ld_w(r0, wi),
+            ld_w(r1, wi + 1),
+            mop(#shrU, r0, r0, 0, bo, 0),
+            mop(#shlOr, r0, r0, r1, BITS[#w32] - bo, 0),
+        ];
+        if w <= BITS[#w32] { ops0.push(mop(#andMask, r0, r0, 0, w, 0)) } else {
+            tail = if strat == #alignedTwoWordGpuBfe { mop(#gpuBfeU, r0, r0, r0, 0, w) } else {
+                mop(#andMask, r0, r0, 0, w, 0)
+            };
+            ops0.push(ld_w(r2, wi + 2)).push(mop(#shlOr, r0, r0, r2, BITS[#w64] - bo, 0)).push(tail)
+        }
+    }
+}
+
+local lower_read_bytes(wi: int, bo: int, w: int) -> [DenseMicroOp] {
+    (r0, r1, span) = (REG[#r0], REG[#r1], shr(bo + w + 7, SH[#w8]));
+    ops = loop k {
+        initial .out = [ld_w(r0, wi), mop(#shrU, r0, r0, 0, bo, 0)];
+        while k + 1 < span;
+        kk = k + 1;
+        out*.push(ld_w(r1, wi + kk));
+        out*.push(mop(#shlOr, r0, r0, r1, kk * BITS[#w8] - bo, 0));
+    }.out;
+    ops.push(mop(#andMask, r0, r0, 0, w, 0))
+}
+
+/// Lowers an unsigned `@dense` read at [idx] into a per-ISA [DenseLowerPlan].
+lower_dense_read_unsigned(layout: DenseArchLayout, idx: int) -> DenseLowerPlan | DenseExecErr {
+    if idx < 0 || idx >= layout.len { #outOfBounds } else {
+        (w, wb, bp) = (layout.elem_bits, layout.word_bits, idx * layout.elem_bits);
+        (wi, bo) = (shr(bp, arch_word_shift(layout.arch)), bitAnd(bp, wb - 1));
+        (r0, r1) = (REG[#r0], REG[#r1]);
+        ops: [DenseMicroOp] = match layout.access_strategy {
+            #alignedSingleWord -> [
+                ld_w(r0, wi),
+                mop(#shrU, r0, r0, 0, bo, 0),
+                mop(#andMask, r0, r0, 0, w, 0),
+            ],
+            #unalignedSingleWord64 -> [
+                mop(#loadUnaligned64, r0, 0, 0, shr(bp, SH[#w8]), 0),
+                mop(#shrU, r0, r0, 0, bitAnd(bp, 7), 0),
+                mop(#andMask, r0, r0, 0, w, 0),
+            ],
+            #alignedTwoWordShrd -> [
+                ld_w(r0, wi),
+                ld_w(r1, wi + 1),
+                mop(#shrd64, r0, r0, r1, bo, 0),
+                mop(#andMask, r0, r0, 0, w, 0),
+            ],
+            #alignedTwoWordLdp -> [
+                mop(#loadPair64, r0, r1, 0, wi, 0),
+                mop(#extr64, r0, r1, r0, bo, 0),
+                mop(#andMask, r0, r0, 0, w, 0),
+            ],
+            #fpgaWireSlice -> [mop(#fpgaWireRead, r0, 0, 0, bp, w)],
+            #nativeByte -> lower_read_bytes(wi, bo, w),
+            (#alignedTwoWordStrict | #alignedTwoWordGpuBfe) -> if wb == BITS[#w32] {
+                lower_read_u32(layout.access_strategy, wi, bo, w)
+            } else {
+                [
+                    ld_w(r0, wi),
+                    ld_w(r1, wi + 1),
+                    mop(#shrU, r0, r0, 0, bo, 0),
+                    mop(#shlOr, r0, r0, r1, BITS[#w64] - bo, 0),
+                    mop(#andMask, r0, r0, 0, w, 0),
+                ]
+            },
+        };
+        mk_plan(layout, #readUnsigned, idx, ops)
+    }
+}
+
+/// Lowers a signed `@dense` read at [idx] with ISA-native sign extension (2-shift / `sbfx` / `bfe.s32`).
+lower_dense_read_signed(layout: DenseArchLayout, idx: int) -> DenseLowerPlan
+    | DenseExecErr = match lower_dense_read_unsigned(layout, idx) {
+    (e is DenseExecErr) -> e,
+    uplan -> {
+        (w, r0) = (layout.elem_bits, REG[#r0]);
+        sh = BITS[#w64] - w;
+        ops = if w >= BITS[#w64] { uplan.ops } else {
+            match layout.arch {
+                #aarch64 -> uplan.ops.push(mop(#sbfx, r0, r0, 0, w, 0)),
+                (#ptx | #spirv) -> uplan.ops.push(mop(#gpuBfeS, r0, r0, 0, w, 0)),
+                _ -> uplan.ops.push(mop(#shl, r0, r0, 0, sh, 0)).push(mop(#shrS, r0, r0, 0, sh, 0)),
+            }
+        };
+        uplan with { plan_kind = #readSigned, ops = ops }
+    },
+};
+
+/// Lowers a unique-owner (`rc==1`) `@dense` word-RMW write at [idx] into a per-ISA [DenseLowerPlan].
+lower_dense_write_unique(layout: DenseArchLayout, idx: int) -> DenseLowerPlan | DenseExecErr {
+    if idx < 0 || idx >= layout.len { #outOfBounds } else {
+        (w, wb, bp) = (layout.elem_bits, layout.word_bits, idx * layout.elem_bits);
+        (wi, bo) = (shr(bp, arch_word_shift(layout.arch)), bitAnd(bp, wb - 1));
+        (r0, r2, rv) = (REG[#r0], REG[#r2], REG[#rv]);
+        hdr = [mop(#assertUniqueRc, 0, 0, 0, 1, 0)];
+        ops: [DenseMicroOp] = match layout.access_strategy {
+            #unalignedSingleWord64 -> {
+                (byo, sb) = (shr(bp, SH[#w8]), bitAnd(bp, 7));
+                hdr
+                    .push(mop(#loadUnaligned64, r0, 0, 0, byo, 0))
+                    .push(mop(#bitInsert, r0, r0, rv, sb, w))
+                    .push(mop(#storeUnaligned64, 0, r0, 0, byo, 0))
+            },
+            #fpgaWireSlice -> hdr.push(mop(#fpgaWireWrite, 0, rv, 0, bp, w)),
+            _ -> loop k {
+                initial .ops = hdr;
+                initial .rem = w;
+                initial .wr = 0;
+                while rem > 0;
+                co = if k == 0 { bo } else { 0 };
+                ch = if rem < wb - co { rem } else { wb - co };
+                sr = if wr == 0 { rv } else { r2 };
+                ops1 = if wr > 0 { ops.push(mop(#shrU, r2, rv, 0, wr, 0)) } else { ops };
+                ops' = ops1
+                    .push(ld_w(r0, wi + k))
+                    .push(mop(#bitInsert, r0, r0, sr, co, ch))
+                    .push(mop(#storeWord, 0, r0, 0, wi + k, 0));
+                rem' = rem - ch;
+                wr' = wr + ch;
+            }.ops,
+        };
+        mk_plan(layout, #writeUniqueRc1, idx, ops)
+    }
+}
+
+local mem_read_word(mem: DenseMem, wi: int) -> DenseExecResult | DenseExecErr {
+    if wi < 0 || wi >= mem.layout.alloc_words || wi >= mem.words.len { #oobMemAccess } else {
+        v = bitAnd(mem.words[wi], dense_bit_mask(mem.layout.word_bits));
+        DenseExecResult(val: v, mem: mem with { mem_reads = mem.mem_reads + 1 })
+    }
+}
+
+local mem_write_word(mem: DenseMem, wi: int, v: int) -> DenseMem | DenseExecErr {
+    if wi < 0 || wi >= mem.layout.alloc_words || wi >= mem.words.len { #oobMemAccess } else {
+        m = bitAnd(v, dense_bit_mask(mem.layout.word_bits));
+        mem with { words = mem.words.set(wi, m), mem_writes = mem.mem_writes + 1 }
+    }
+}
+
+local mem_read_u64_unaligned(mem: DenseMem, bo: int) -> DenseExecResult | DenseExecErr {
+    if bo < 0 || bo + BITS[#w8] > mem.layout.alloc_bytes { #oobMemAccess } else {
+        (w0, bi) = (shr(bo, SH[#w8]), bitAnd(bo, 7));
+        sh = shl(bi, SH[#w8]);
+        if w0 < 0 || w0 >= mem.words.len { #oobMemAccess } else if bi == 0 {
+            DenseExecResult(val: mem.words[w0], mem: mem with { mem_reads = mem.mem_reads + 1 })
+        } else if w0 + 1 >= mem.words.len { #oobMemAccess } else {
+            v = bitOr(lsr64(mem.words[w0], sh), shl64(mem.words[w0 + 1], BITS[#w64] - sh));
+            DenseExecResult(val: v, mem: mem with { mem_reads = mem.mem_reads + 1 })
+        }
+    }
+}
+
+local mem_write_u64_unaligned(mem: DenseMem, bo: int, v: int) -> DenseMem | DenseExecErr {
+    if bo < 0 || bo + BITS[#w8] > mem.layout.alloc_bytes { #oobMemAccess } else {
+        (w0, bi) = (shr(bo, SH[#w8]), bitAnd(bo, 7));
+        sh = shl(bi, SH[#w8]);
+        if w0 < 0 || w0 >= mem.words.len { #oobMemAccess } else if bi == 0 {
+            mem with { words = mem.words.set(w0, v), mem_writes = mem.mem_writes + 1 }
+        } else if w0 + 1 >= mem.words.len { #oobMemAccess } else {
+            lm = dense_bit_mask(sh);
+            nw0 = bitOr(bitAnd(mem.words[w0], lm), shl64(v, sh));
+            nw1 = bitOr(bitAnd(mem.words[w0 + 1], bitXor(lm, -1)), lsr64(v, BITS[#w64] - sh));
+            ws = mem.words.set(w0, nw0);
+            ws2 = if w0 + 1 < ws.len { ws.set(w0 + 1, nw1) } else { ws };
+            mem with { words = ws2, mem_writes = mem.mem_writes + 1 }
+        }
+    }
+}
+
+local word_insert(mem: DenseMem, wi: int, off: int, w: int, v: int) -> DenseMem
+    | DenseExecErr = match mem_read_word(mem, wi) {
+    (e is DenseExecErr) -> e,
+    r -> {
+        m = dense_bit_mask(w);
+        mem_write_word(r.mem, wi, bitOr(bitAnd(r.val, bitXor(shl64(m, off), -1)), shl64(bitAnd(v, m), off)))
+    },
+};
+
+local exec_fpga_read(mem: DenseMem, bp: int, w: int) -> DenseExecResult | DenseExecErr {
+    (wi, bo) = (shr(bp, SH[#w64]), bitAnd(bp, BITS[#w64] - 1));
+    if wi < 0 || wi >= mem.layout.alloc_words || wi >= mem.words.len { #oobMemAccess } else if bo + w
+        <= BITS[#w64] {
+        DenseExecResult(
+            val: bitAnd(lsr64(mem.words[wi], bo), dense_bit_mask(w)),
+            mem: mem with { mem_reads = mem.mem_reads + 1 },
+        )
+    } else if wi + 1 >= mem.layout.alloc_words || wi + 1 >= mem.words.len { #oobMemAccess } else {
+        comb = bitOr(lsr64(mem.words[wi], bo), shl64(mem.words[wi + 1], BITS[#w64] - bo));
+        DenseExecResult(val: bitAnd(comb, dense_bit_mask(w)), mem: mem with { mem_reads = mem.mem_reads + 2 })
+    }
+}
+
+local exec_fpga_write(mem: DenseMem, bp: int, w: int, v: int) -> DenseMem | DenseExecErr {
+    (wi, bo) = (shr(bp, SH[#w64]), bitAnd(bp, BITS[#w64] - 1));
+    lw = if w < BITS[#w64] - bo { w } else { BITS[#w64] - bo };
+    match word_insert(mem, wi, bo, lw, v) {
+        (e is DenseExecErr) -> e,
+        m1 -> if w - lw <= 0 { m1 } else { word_insert(m1, wi + 1, 0, w - lw, lsr64(v, lw)) },
+    }
+}
+
+local step_alu(regs: [int], op: DenseMicroOp) -> [int] | DenseExecErr {
+    n = regs.len;
+    if op.src0 < 0 || op.src0 >= n || op.src1 < 0 || op.src1 >= n || op.dst < 0 || op.dst >= n {
+        #invalidReg
+    } else {
+        (a, b) = (regs[op.src0], regs[op.src1]);
+        res = match op.kind {
+            #shrU -> lsr64(a, op.imm0),
+            #shl -> shl64(a, op.imm0),
+            #shrS -> asr64(a, op.imm0),
+            #shrd64 -> bitOr(lsr64(a, op.imm0), shl64(b, BITS[#w64] - op.imm0)),
+            #extr64 -> bitOr(lsr64(b, op.imm0), shl64(a, BITS[#w64] - op.imm0)),
+            #gpuBfeU -> {
+                src = if op.src1 == op.src0 { a } else { bitOr(a, shl64(b, BITS[#w32])) };
+                bitAnd(lsr64(src, op.imm0), dense_bit_mask(op.imm1))
+            },
+            (#gpuBfeS | #sbfx) -> dense_sign_extend(a, op.imm0),
+            #andMask -> bitAnd(a, dense_bit_mask(op.imm0)),
+            #shlOr -> bitOr(a, shl64(b, op.imm0)),
+            #bitInsert -> {
+                m = dense_bit_mask(op.imm1);
+                bitOr(bitAnd(a, bitXor(shl64(m, op.imm0), -1)), shl64(bitAnd(b, m), op.imm0))
+            },
+            _ -> a,
+        };
+        regs.set(op.dst, res)
+    }
+}
+
+local commit_load(st: ExecState, dst: int, res: DenseExecResult | DenseExecErr) -> ExecState
+    | DenseExecErr = match res {
+    (e is DenseExecErr) -> e,
+    r -> if dst >= 0 && dst < st.regs.len { ExecState(regs: st.regs.set(dst, r.val), mem: r.mem) } else {
+        #invalidReg
+    },
+};
+
+local step_op(st: ExecState, op: DenseMicroOp) -> ExecState | DenseExecErr = match op.kind {
+    #assertUniqueRc -> if st.mem.rc == op.imm0 { st } else { #nonUniqueRc },
+    #loadWord -> commit_load(st, op.dst, mem_read_word(st.mem, op.imm0)),
+    #loadUnaligned64 -> commit_load(st, op.dst, mem_read_u64_unaligned(st.mem, op.imm0)),
+    #fpgaWireRead -> commit_load(st, op.dst, exec_fpga_read(st.mem, op.imm0, op.imm1)),
+    #loadPair64 -> match commit_load(st, op.dst, mem_read_word(st.mem, op.imm0)) {
+        (e is DenseExecErr) -> e,
+        st1 -> commit_load(st1, op.src0, mem_read_word(st1.mem, op.imm0 + 1)),
+    },
+    (#storeWord | #storeUnaligned64 | #fpgaWireWrite) -> if op.src0 < 0 || op.src0 >= st.regs.len {
+        #invalidReg
+    } else {
+        v = st.regs[op.src0];
+        nm = match op.kind {
+            #storeWord -> mem_write_word(st.mem, op.imm0, v),
+            #storeUnaligned64 -> mem_write_u64_unaligned(st.mem, op.imm0, v),
+            _ -> exec_fpga_write(st.mem, op.imm0, op.imm1, v),
+        };
+        match nm { (e is DenseExecErr) -> e, m -> st with { mem = m } }
+    },
+    _ -> match step_alu(st.regs, op) { (e is DenseExecErr) -> e, nr -> st with { regs = nr } },
+};
+
+/// Executes a lowered [DenseLowerPlan] on [mem] with [write_val] (in `r3`), returning `r0` and updated
+/// [DenseMem] or a [DenseExecErr].
+exec_dense_plan(mem: DenseMem, plan: DenseLowerPlan, write_val: int) -> DenseExecResult | DenseExecErr {
+    final_st = loop i {
+        initial .st: ExecState | DenseExecErr = ExecState(regs: [0, 0, 0, write_val], mem:);
+        while i < plan.ops.len;
+        st' = match st { (e is DenseExecErr) -> e, ok -> step_op(ok, plan.ops[i]) };
+    }.st;
+    match final_st {
+        (e is DenseExecErr) -> e,
+        ok -> if REG[#r0] < ok.regs.len { DenseExecResult(val: ok.regs[REG[#r0]], mem: ok.mem) } else {
+            #invalidReg
+        },
+    }
+}
