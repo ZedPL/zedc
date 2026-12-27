@@ -1,0 +1,327 @@
+//! Nested integer-range `is` type-test lowering (`S327`: `x is [int[0..=255]]`, `(U8, U8)`, `[[U8]]`, and
+//! `[int] | #none is By`) (`PortCaps = []`) for `zed/selfhost/stage1_driver/lower_is.zed`.
+//!
+//! Wiring into `lower_is.zed` (`emit_type_test`) is a 2-line call to `try_emit_nested_range_type_test`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E, CC_L};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import ir.{IR_ADD, IR_AND, IR_CMP, TY_I64};
+import syntax.ast.{arena_decl, arena_expr, arena_ty};
+import syntax.ast.ids.{TypeId};
+import stage1_driver.ir_build.{
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_block_param_ty};
+import stage1_driver.lower_box.{emit_rt_call, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_is_ranges.{extract_int_range_union, lookup_alias_int_ranges};
+import stage1_driver.lower_union.{s1_non_atom_tag_id_env, s1_union_multi_non_atom};
+import stage1_driver.lower_v4_pat_union_ext.{v4_emit_int_ranges_test};
+import stage1_driver.rc_lower.{emit_load_typed_word, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_LAYOUT};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_is_tagged, s1_union_members_env};
+import stage1_driver.s1_union_tag.{s1_is_member_match};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+/// Recursive structural description of integer-range refinements nested below top-level types.
+type RangeElemShape = #anyOk
+    | #intRanges([int])
+    | #arrOf(RangeElemShape, S1Type)
+    | #tupOf([RangeElemShape], [S1Type]);
+
+local join_path(ro: LowerRo, segs: [SymId]) -> Str = if segs.len == 0 { "" } else if segs.len == 1 {
+    interner_resolve_or_empty(ro.it, segs[0])
+} else { for s in segs { interner_resolve_or_empty(ro.it, s) }.concat(".") };
+
+local unwrap_decl(ro: LowerRo, d0: int) -> int = loop {
+    initial .d = d0;
+    while arena_decl(ro.arena, d) is #annotated(_);
+    d' = match arena_decl(ro.arena, d) { #annotated(an) -> an.decl, _ -> d };
+}.d;
+
+local find_type_alias_rhs(ro: LowerRo, nm: Str) -> TypeId = loop i {
+    initial .hit = -1;
+    while i < ro.arena.decls.len && hit < 0;
+    hit' = match arena_decl(ro.arena, unwrap_decl(ro, i)) {
+        #typeAlias(ta) -> if interner_resolve_or_empty(ro.it, ta.name) == nm then ta.ty else -1,
+        _ -> -1,
+    };
+}.hit;
+
+local resolve_s1_or_any(ro: LowerRo, tid: TypeId) -> S1Type {
+    me = ro.mod_env;
+    match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, tid) {
+        #unknownType(_) -> #any,
+        t -> t,
+    }
+}
+
+local extract_or_nested(ro: LowerRo, tid: TypeId, ms: [TypeId], d: int) -> RangeElemShape | CompileErr {
+    me = ro.mod_env;
+    ps = extract_int_range_union(ro.arena, ro.it, me.consts, me.alias_canon, me.alias_int_ranges, tid);
+    if ps.len > 0 { #intRanges(ps) } else {
+        st = loop k {
+            initial .has = false;
+            initial .err: CompileErr | #none = #none;
+            while k < ms.len && err is #none && !has;
+            match extract_nested_range_shape(ro, gi(ms, k, -1), d - 1) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                #anyOk -> {},
+                _ -> {
+                    has' = true;
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> if st.has {
+                err_check("E_UNSUPPORTED_IS: nested range inside union `is` target is unsupported")
+            } else { #anyOk },
+        }
+    }
+}
+
+local extract_tup_nested(ro: LowerRo, ts: [TypeId], d: int) -> RangeElemShape | CompileErr {
+    st = loop k {
+        initial .ss: [RangeElemShape] = [];
+        initial .tys: [S1Type] = [];
+        initial .any_r = false;
+        initial .err: CompileErr | #none = #none;
+        while k < ts.len && err is #none;
+        tk = gi(ts, k, -1);
+        match extract_nested_range_shape(ro, tk, d - 1) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            sk -> {
+                (ss', tys', any_r') = (
+                    ss.push(sk),
+                    tys.push(resolve_s1_or_any(ro, tk)),
+                    any_r || !(sk is #anyOk),
+                );
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> if st.any_r then #tupOf(st.ss, st.tys) else #anyOk }
+}
+
+/// Extracts the nested integer-range shape of AST type [tid] up to depth [d].
+extract_nested_range_shape(ro: LowerRo, tid: TypeId, d: int) -> RangeElemShape | CompileErr = if tid < 0
+    || d <= 0 { #anyOk } else {
+    me = ro.mod_env;
+    match arena_ty(ro.arena, tid) {
+        #range(_) -> {
+            ps = extract_int_range_union(
+                ro.arena,
+                ro.it,
+                me.consts,
+                me.alias_canon,
+                me.alias_int_ranges,
+                tid,
+            );
+            if ps.len > 0 then #intRanges(ps) else err_check("unsupported range bound in nested `is` test")
+        },
+        #or(ms) -> extract_or_nested(ro, tid, ms, d),
+        #name(path) -> match lookup_alias_int_ranges(ro, tid) {
+            #none -> {
+                rhs = find_type_alias_rhs(ro, join_path(ro, path));
+                if rhs >= 0 then extract_nested_range_shape(ro, rhs, d - 1) else #anyOk
+            },
+            ps -> #intRanges(ps),
+        },
+        #array(et) -> match extract_nested_range_shape(ro, et, d - 1) {
+            #err(e) -> #err(e),
+            #anyOk -> #anyOk,
+            es -> #arrOf(es, resolve_s1_or_any(ro, et)),
+        },
+        #tuple(ts) -> extract_tup_nested(ro, ts, d),
+        _ -> #anyOk,
+    }
+};
+
+/// Returns `true` iff [tid] carries an integer range refinement below the top level (`[U8]`, `(U8, U8)`,
+/// ...).
+type_has_nested_int_range(ro: LowerRo, tid: TypeId) -> bool = match extract_nested_range_shape(ro, tid, 16) {
+    (#arrOf(_, _) | #tupOf(_, _)) -> true,
+    _ -> false,
+};
+
+local emit_const_bool(em: Emit, v: int) -> (Emit, int) {
+    (b1, r) = irb_const_i64(em.b, v);
+    (Emit(b: b1, exts: em.exts), r)
+}
+
+local emit_arr_shape_test(ro: LowerRo, em: Emit, val: LowerVal, es: RangeElemShape, ety: S1Type) -> (
+    Emit,
+    int,
+)
+    | CompileErr {
+    ap = match val { (#arr(p, _, _) | #val(p, #array(_)) | #val(p, #any) | #boxed(p, _)) -> p, _ -> -1 };
+    if ap < 0 { emit_const_bool(em, 0) } else {
+        (me, fc) = (ro.mod_env, ro.mod_env.fns.len);
+        (b0, len_v) = irb_load_i64(em.b, ap, 0);
+        (b1, z0) = irb_const_i64(b0, 0);
+        (b2, one) = irb_const_i64(b1, 1);
+        (b3, j_pre) = irb_emit_jmp_placeholder(b2);
+        (b4, hdr_blk) = irb_open_block(b3);
+        (b5, i_v) = irb_block_param_ty(b4, TY_I64);
+        (b6, ok_v) = irb_block_param_ty(b5, TY_I64);
+        b7 = irb_patch_jmp_phi(b6, j_pre, hdr_blk, [i_v, ok_v], [z0, one]);
+        (b8, in_b) = irb_emit(b7, IR_CMP, TY_I64, i_v, len_v, CC_L, 0, 0);
+        (b9, keep) = irb_emit(b8, IR_AND, TY_I64, ok_v, in_b, 0, 0, 0);
+        (b10, br_h) = irb_emit_br_placeholder(b9, keep, b9.block_start.len);
+        (b11, _body_blk) = irb_open_block(b10);
+        (em_g, ew) = emit_rt_call(fc, Emit(b: b11, exts: em.exts), "s1_arr_get_unchecked", [ap, i_v]);
+        b_m = emit_mark_word_ty(me, em_g.b, ew, ety);
+        (em_u, elv) = unbox_word_to_val(me, Emit(b: b_m, exts: em_g.exts), ew, ety);
+        match emit_shape_test(ro, em_u, elv, es) {
+            #err(e) -> #err(e),
+            (em_el, el_ok) -> {
+                (b12, i_nxt) = irb_emit(em_el.b, IR_ADD, TY_I64, i_v, one, 0, 0, 0);
+                (b13, j_back) = irb_emit_jmp_placeholder(b12);
+                b14 = irb_patch_jmp_phi(b13, j_back, hdr_blk, [i_v, ok_v], [i_nxt, el_ok]);
+                (b15, done_blk) = irb_open_block(b14);
+                b16 = irb_patch_br_else(b15, br_h, done_blk);
+                (Emit(b: b16, exts: em_el.exts), ok_v)
+            },
+        }
+    }
+}
+
+local load_tup_slot_val(ro: LowerRo, em: Emit, val: LowerVal, idx: int, sty: S1Type) -> (Emit, LowerVal)
+    | CompileErr = match val {
+    #agg(ag) -> unbox_word_to_val(ro.mod_env, em, gi(ag.slots, idx, 0), sty),
+    (#boxed(ptr, _) | #val(ptr, #tuple(_)) | #val(ptr, #any)) -> {
+        (b1, wv) = emit_load_typed_word(ro.mod_env, em.b, ptr, idx * RC_LAYOUT[#wordBytes], sty);
+        unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: em.exts), wv, sty)
+    },
+    _ -> err_check("E_TYPE_MISMATCH: expected tuple value in nested `is` test"),
+};
+
+local emit_tup_shape_test(ro: LowerRo, em: Emit, val: LowerVal, ss: [RangeElemShape], stys: [S1Type]) -> (
+    Emit,
+    int,
+)
+    | CompileErr {
+    st = loop k {
+        initial .cur = em;
+        initial .acc = -1;
+        initial .err: CompileErr | #none = #none;
+        while k < ss.len && err is #none;
+        if !(ss[k] is #anyOk) {
+            sty = if k < stys.len then stys[k] else #any;
+            match load_tup_slot_val(ro, cur, val, k, sty) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (e1, slv) -> match emit_shape_test(ro, e1, slv, ss[k]) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (e2, pk) -> if acc < 0 {
+                        (cur', acc') = (e2, pk);
+                    } else {
+                        (b1, a2) = irb_emit(e2.b, IR_AND, TY_I64, acc, pk, 0, 0, 0);
+                        (cur', acc') = (Emit(b: b1, exts: e2.exts), a2);
+                    },
+                },
+            };
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> if st.acc >= 0 then (st.cur, st.acc) else emit_const_bool(st.cur, 1),
+    }
+}
+
+local emit_shape_test(ro: LowerRo, em: Emit, val: LowerVal, shape: RangeElemShape) -> (Emit, int)
+    | CompileErr = match shape {
+    #anyOk -> emit_const_bool(em, 1),
+    #intRanges(pairs) -> v4_emit_int_ranges_test(ro, em, val, pairs),
+    #arrOf(es, ety) -> emit_arr_shape_test(ro, em, val, es, ety),
+    #tupOf(ss, stys) -> emit_tup_shape_test(ro, em, val, ss, stys),
+};
+
+local tagged_union_has_member(ro: LowerRo, bty: S1Type, want_ty: S1Type) -> bool {
+    bms = s1_union_members_env(ro.mod_env.aliases, bty);
+    loop k {
+        initial .hit = false;
+        while k < bms.len && !hit;
+        hit' = !s1_type_is_tagged(bms[k]) && s1_is_member_match(ro.mod_env, bms[k], want_ty);
+    }.hit
+}
+
+local emit_tagged_nested_test(
+    ro: LowerRo,
+    em: Emit,
+    tv: int,
+    pv: int,
+    bty: S1Type,
+    want_ty: S1Type,
+    shape: RangeElemShape,
+) -> (Emit, int) | CompileErr = if !tagged_union_has_member(ro, bty, want_ty) {
+    emit_const_bool(em, 0)
+} else {
+    me = ro.mod_env;
+    et = if s1_union_multi_non_atom(me.aliases, bty) then s1_non_atom_tag_id_env(me.aliases, want_ty) else 0;
+    (b0, ev) = irb_const_i64(em.b, et);
+    (b1, tok) = irb_emit(b0, IR_CMP, TY_I64, tv, ev, CC_E, 0, 0);
+    (b2, br_t) = irb_emit_br_placeholder(b1, tok, b1.block_start.len);
+    (b3, _tb) = irb_open_block(b2);
+    inner_v: LowerVal = match s1_expand_alias(me.aliases, want_ty) {
+        #array(et_s) -> #arr(pv, et_s, -1),
+        wt -> #boxed(pv, wt),
+    };
+    match emit_shape_test(ro, Emit(b: b3, exts: em.exts), inner_v, shape) {
+        #err(e) -> #err(e),
+        (em_t, tres) -> {
+            (b4, jt) = irb_emit_jmp_placeholder(em_t.b);
+            (b5, eblk) = irb_open_block(b4);
+            b6 = irb_patch_br_else(b5, br_t, eblk);
+            (b7, z0) = irb_const_i64(b6, 0);
+            (b8, je) = irb_emit_jmp_placeholder(b7);
+            (b9, jblk) = irb_open_block(b8);
+            (b10, out_v) = irb_block_param_ty(b9, TY_I64);
+            b11 = irb_patch_jmp_phi(b10, jt, jblk, [out_v], [tres]);
+            b12 = irb_patch_jmp_phi(b11, je, jblk, [out_v], [z0]);
+            (Emit(b: b12, exts: em_t.exts), out_v)
+        },
+    }
+};
+
+/// Emits a full runtime element/slot range check when [tid] contains integer ranges below the top level
+/// (`[int[0..=255]]`, `[U8]`, `(U8, U8)`, `[[U8]]`, and `[int] | #none is By`), else returns
+/// `#notNestedRange`.
+try_emit_nested_range_type_test(ro: LowerRo, em: Emit, val: LowerVal, tid: TypeId) -> (Emit, int)
+    | #notNestedRange
+    | CompileErr = match extract_nested_range_shape(ro, tid, 16) {
+    #err(e) -> #err(e),
+    (#anyOk | #intRanges(_)) -> #notNestedRange,
+    shape -> {
+        me = ro.mod_env;
+        match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, tid) {
+            #unknownType(u) -> err_check("unknown type `" ++ u ++ "` in `is` test"),
+            want_ty -> match val {
+                #tagged(tv, pv, bty) -> emit_tagged_nested_test(ro, em, tv, pv, bty, want_ty, shape),
+                _ -> if !s1_is_member_match(me, val_type_of(val), want_ty) { emit_const_bool(em, 0) } else {
+                    emit_shape_test(ro, em, val, shape)
+                },
+            },
+        }
+    },
+};
