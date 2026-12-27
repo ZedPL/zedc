@@ -1,0 +1,442 @@
+//! Pre-v0.9.1 Kintex-7 + HDL + GPU-Verify `s1_v25` Audit RTG Suite (`agy60b`, `PortCaps = []`, `0` leaks).
+//! Proves: (1) exact narrow bit-width synthesis (`int[0..=7]` -> 3-bit `CARRY4`, `int[0..=255]` -> 8-bit
+//! `CARRY4`, `int[0..=5]` EXDC LUT6); (2) direct `.bit`/`.fasm`/`.sv` + golden vs mapped miter FEC & fault
+//! CEX; (3) bounded CDCL SAT conflict/prop budget cap on pathological UNSAT `PHP(7,6)`/`PHP(8,7)`; and (4)
+//! HDL wavefront hyperplane invariants, clocked retiming verifier, BLAKE3-256 digest, and GPU cert guard.
+
+PortCaps = [];
+
+import fpga_kintex7.bool_dontcare_lut6.{k7_synthesize_dontcare_tree, k7_verify_tree_equiv};
+import fpga_kintex7.bool_dontcare_lut6_helpers.{BoolSpec, IntRangeField, K7LutTree, k7_spec_from_ranges};
+import fpga_kintex7.k7_bitstream_verifier as bv;
+import fpga_kintex7.kintex7_carry4_arbwidth as c4;
+import fpga_kintex7.kintex7_direct_fec_zir.{k7_netlist_to_fec_k7, k7_spec_to_fec_zir};
+import fpga_kintex7.kintex7_direct_lower.{K7SynthNetlist, k7_lower_zir_to_netlist};
+import fpga_kintex7.kintex7_direct_pipeline as dp;
+import fpga_kintex7.kintex7_miter_fec as mf;
+import fpga_kintex7.kintex7_miter_fec_helpers as mfh;
+import fpga_kintex7.kintex7_sat_clb_pack_helpers.{SatBudget, sat_solve_budgeted};
+import fpga_kintex7.kintex7_sat_sweep as sw;
+import fpga_kintex7.kintex7_sat_sweep_helpers.{build_pigeonhole_cnf};
+import fpga_kintex7.zir_bitwidth_infer.{ZirBitwidthPlan, ZirNode, ZirOpKind, infer_zir_graph_bitwidths};
+import fpga_kintex7.zir_bitwidth_infer_helpers.{
+    WireSpec,
+    ZirInterval,
+    check_no_truncation,
+    infer_wire_spec,
+    iv_make,
+};
+import gpu_verify.ozaki_cert.{VerifiedOzakiCert, ozaki_cert_verify_builtin};
+import hdl.circuits as hc;
+import hdl.digest as hd;
+import hdl.graph.{HdlGraph, hdl_get_i, hdl_graph_validate_code};
+import hdl.pipeline as hp;
+import hdl.targets.{HDL_TARGET_ASIC_STDCELL, HDL_TARGET_FPGA_LUT6, hdl_min_bit_width};
+
+local mk_zn(op: ZirOpKind, iv: ZirInterval, a: int, b: int, c: int) -> ZirNode = ZirNode(
+    op:,
+    iv:,
+    src_a: a,
+    src_b: b,
+    src_c: c,
+    target_width: 0,
+    target_signed: false,
+    target_offset: 0,
+);
+
+local mk_arith_spec(
+    name: Utf8String,
+    op: ZirOpKind,
+    hi: int,
+    extra: [[int]],
+    bug: bool,
+) -> dp.K7KernelSpec = dp.K7KernelSpec(
+    design_name: name,
+    nodes: [
+        mk_zn(#zirInput, iv_make(0, hi), -1, -1, -1),
+        mk_zn(#zirInput, iv_make(0, hi), -1, -1, -1),
+        mk_zn(op, iv_make(0, 0), 0, 1, -1),
+    ],
+    octs: [],
+    output_node: 2,
+    is_sequential: false,
+    carry_op: if op == #zirSub { #sub } else { #add },
+    exdc_spec: #none,
+    mac_spec: #none,
+    mem_spec: #none,
+    extra_fec_clauses: extra,
+    inject_fec_bug: bug,
+);
+
+local run_pipe(sp: dp.K7KernelSpec, fmt: dp.K7EmitFormat, bud: int) -> dp.K7PipelineResult
+    | dp.K7PipelineErr = dp.k7_compile_direct_pipeline(
+    sp,
+    dp.K7PipelineOptions(emit_format: fmt, design_name: sp.design_name, fec_conflict_budget: bud),
+);
+
+local build_php_dimacs(pigeons: int, holes: int) -> [[int]] {
+    c1 = for p in 0..<pigeons { for h in 0..<holes { p * holes + h + 1 } };
+    loop h {
+        initial .cls = c1;
+        while h < holes;
+        cls' = loop p1 {
+            initial .a = cls;
+            while p1 < pigeons;
+            a' = loop p2 {
+                initial .b = a;
+                while p2 < pigeons;
+                if p2 > p1 { b*.push([-(p1 * holes + h + 1), -(p2 * holes + h + 1)]) };
+            }.b;
+        }.a;
+    }.cls
+}
+
+local verify_carry4_exact_range(lo: int, hi: int, want_w: int, want_c4: int, want_dc: int) -> bool {
+    c4_ok = match c4.carry4_width_for_range(lo, hi) {
+        (wi is c4.Carry4WidthInfo) -> wi.width == want_w
+            && wi.is_signed == lo < 0
+            && wi.carry4_count == want_c4
+            && wi.unused_top_lanes == want_c4 * 4 - want_w
+            && wi.dont_care_states == want_dc,
+        _ -> false,
+    };
+    zir_ok = match infer_wire_spec(iv_make(lo, hi)) {
+        (sp is WireSpec) -> sp.width == want_w && sp.dc_count == want_dc,
+        _ -> false,
+    };
+    hdl_ok = match hdl_min_bit_width(lo, hi) { (w is int) -> w == want_w, _ -> false };
+    c4_ok && zir_ok && hdl_ok
+}
+
+local verify_carry4_op_exhaustive(op: c4.Carry4ArbOp, w: int, dyn: bool, want_c4: int) -> bool {
+    exp_cases = shl(1, w) * shl(1, w) * if dyn { 2 } else { 1 };
+    match c4.carry4_lower_arbwidth(op, w, 2, 4, dyn) {
+        (p is c4.Carry4ChainPlan) -> {
+            v_ok = match c4.carry4_validate_plan(p) { (b is bool) -> b, _ -> false };
+            e_ok = match c4.carry4_verify_exhaustive(p) {
+                (s is c4.Carry4VerifySummary) -> s.passed
+                    && s.mismatches == 0
+                    && s.cases_checked == exp_cases,
+                _ -> false,
+            };
+            v_ok && e_ok && p.total_carry4 == want_c4 && p.total_active_luts == w
+        },
+        _ -> false,
+    }
+}
+
+/// 1. Proves exact narrow bit-width synthesis (`int[0..=7]` -> 3-bit 1xCARRY4, `int[0..=255]` -> 8-bit
+///    2xCARRY4, `int[0..=5]` EXDC LUT6, signed `int[-4..=3]`, boundary 4/5-bit, and fail-closed guards).
+local test_narrow_bitwidth_and_carry4() -> int {
+    r_ok = verify_carry4_exact_range(0, 7, 3, 1, 0)
+        && verify_carry4_exact_range(0, 255, 8, 2, 0)
+        && verify_carry4_exact_range(0, 5, 3, 1, 2)
+        && verify_carry4_exact_range(-4, 3, 3, 1, 0)
+        && verify_carry4_exact_range(0, 15, 4, 1, 0)
+        && verify_carry4_exact_range(0, 16, 5, 2, 15);
+    c3_ok = verify_carry4_op_exhaustive(#add, 3, true, 1)
+        && verify_carry4_op_exhaustive(#sub, 3, true, 1)
+        && verify_carry4_op_exhaustive(#slt, 3, false, 1);
+    av = [0, 1, 127, 128, 200, 254, 255];
+    bv = [0, 255, 128, 127, 56, 2, 255];
+    cv = [0, 1, 0, 1, 0, 1, 1];
+    c8_ok = match (
+        c4.carry4_lower_arbwidth(#add, 8, 2, 8, true),
+        c4.carry4_lower_arbwidth(#sub, 8, 2, 8, true),
+    ) {
+        ((pa is c4.Carry4ChainPlan), (ps is c4.Carry4ChainPlan)) -> pa.total_carry4 == 2
+            && ps.total_carry4 == 2
+            && pa.unused_top_lanes == 0
+            && match c4.carry4_verify_vectors(pa, av, bv, cv) {
+                (s is c4.Carry4VerifySummary) -> s.passed && s.mismatches == 0 && s.cases_checked == 7,
+                _ -> false,
+            }
+            && match c4.carry4_verify_vectors(ps, av, bv, cv) {
+                (s is c4.Carry4VerifySummary) -> s.passed && s.mismatches == 0 && s.cases_checked == 7,
+                _ -> false,
+            },
+        _ -> false,
+    };
+    exdc_ok = match k7_spec_from_ranges(
+        3,
+        [12],
+        [IntRangeField(bit_offset: 0, bit_width: 3, min_val: 0, max_val: 5)],
+    ) {
+        (sp is BoolSpec) -> match k7_synthesize_dontcare_tree(sp) {
+            (tr is K7LutTree) -> tr.kind == #lut6
+                && tr.support_mask == 2
+                && match k7_verify_tree_equiv(sp, tr) { (b is bool) -> b, _ -> false },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    neg_ok = check_no_truncation(iv_make(0, 8), 3, false, 0) == #bwSilentTruncation
+        && c4.carry4_width_for_range(7, 0) == #invalidRange
+        && c4.carry4_lower_arbwidth(#add, 0, 0, 0, false) == #invalidWidth
+        && c4.carry4_lower_arbwidth(#add, 65, 0, 0, false) == #invalidWidth;
+    if !r_ok { 10 } else if !c3_ok { 11 } else if !c8_ok { 12 } else if !exdc_ok { 13 } else if !neg_ok {
+        14
+    } else { 0 }
+}
+
+local verify_direct_kernel(name: Utf8String, hi: int, w_in: int, w_out: int, want_c4: int) -> bool {
+    sp = mk_arith_spec(name, #zirAdd, hi, [], false);
+    bud = dp.K7_DEFAULT_FEC_CONFLICTS;
+    b_ok = match run_pipe(sp, #emitBit, bud) {
+        (r is dp.K7PipelineResult) -> {
+            ws = r.inferred_widths;
+            w_ok = ws.len == 3 && ws[0] == w_in && ws[1] == w_in && ws[2] == w_out;
+            v_ok = match bv.k7_verify_bitstream_id(r.bit_bytes, dp.K7_IDCODE_XC7K70T) {
+                (rep is bv.BitVerifyReport) -> rep.idcode == dp.K7_IDCODE_XC7K70T
+                    && rep.crc_checks >= 2
+                    && rep.frame_count >= 3
+                    && rep.desynced,
+                _ -> false,
+            };
+            w_ok
+                && r.metrics.carry4 == want_c4
+                && r.metrics.lut6 == w_in
+                && r.fec_cuts_proved > 0
+                && r.routed_pips > 0
+                && r.sta_fmax_mhz > 0
+                && v_ok
+                && dp.k7_verify_bit_bytes(r.bit_bytes, dp.K7_IDCODE_XC7K70T)
+        },
+        _ -> false,
+    };
+    f_ok = match run_pipe(sp, #emitFasm, bud) {
+        (r is dp.K7PipelineResult) -> r.fasm_text.contains("PRECYINIT.C0")
+            && r.fasm_text.contains("LUT.INIT[63:0]=64'h"),
+        _ -> false,
+    };
+    s_ok = match run_pipe(sp, #emitSv, bud) {
+        (r is dp.K7PipelineResult) -> r.sv_text.contains("module " ++ name)
+            && r.sv_text.contains("CARRY4=")
+            && r.sv_text.contains("endmodule"),
+        _ -> false,
+    };
+    b_ok && f_ok && s_ok
+}
+
+local verify_miter_pair(op: ZirOpKind, hi: int) -> bool {
+    sp = mk_arith_spec("k7_fec", op, hi, [], false);
+    match infer_zir_graph_bitwidths(sp.nodes, sp.octs, false) {
+        (bw is ZirBitwidthPlan) -> match k7_lower_zir_to_netlist(sp, bw) {
+            (nl is K7SynthNetlist) -> {
+                zc = k7_spec_to_fec_zir(sp, bw, nl);
+                kc = k7_netlist_to_fec_k7(nl, false, false);
+                kb = k7_netlist_to_fec_k7(nl, false, true);
+                cfg = mf.default_fec_config();
+                eq_ok = mf.fec_verify_miter_report(zc, kc, [], cfg).verdict is #provedEquiv;
+                cex_ok = match mf.fec_verify_miter_report(zc, kb, [], cfg).verdict {
+                    #counterexample(cex) -> mf.fec_verify_counterexample(zc, kb, cex),
+                    _ -> false,
+                };
+                eq_ok && cex_ok
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// 2. Proves direct `.bit`/`.fasm`/`.sv` synthesis + miter FEC equivalence, 1-bit fault CEX, and EXDC
+///    domain-constrained equivalence for 3-bit and 8-bit circuits.
+local test_direct_pipeline_and_miter_fec() -> int {
+    p3 = verify_direct_kernel("k7_60b_add3", 7, 3, 4, 1);
+    p8 = verify_direct_kernel("k7_60b_add8", 255, 8, 9, 2);
+    m_ok = verify_miter_pair(#zirAdd, 7)
+        && verify_miter_pair(#zirSub, 7)
+        && verify_miter_pair(#zirAdd, 255)
+        && verify_miter_pair(#zirSub, 255);
+    bug_rej = run_pipe(
+        mk_arith_spec("k7_60b_bug", #zirAdd, 7, [], true),
+        #emitBit,
+        dp.K7_DEFAULT_FEC_CONFLICTS,
+    )
+        == #fecFail;
+    // Domain-constrained miter: XOR3 with bit-7 flipped fails unconstrained, passes with `(!x0 | !x1)`.
+    z_ns: [mfh.ZirNode] = [#zPi(0), #zPi(1), #zPi(2), #zXor(0, 1), #zXor(3, 2)];
+    z_free = mfh.ZirSyncCircuit(
+        num_inputs: 3,
+        num_regs: 0,
+        nodes: z_ns,
+        outputs: [4],
+        next_regs: [],
+        domain_clauses: [],
+    );
+    k_cs: [mfh.K7Cell] = [
+        #kPi(0),
+        #kPi(1),
+        #kPi(2),
+        #kLut6(mfh.K7Lut6(init_lo: bitXor(150, 128), init_hi: 0, inputs: [0, 1, 2, -1, -1, -1])),
+    ];
+    k_dc = mfh.K7MappedNetlist(num_inputs: 3, num_regs: 0, cells: k_cs, outputs: [3], next_regs: []);
+    cfg = mf.default_fec_config();
+    dc_ok = match mf.fec_verify_miter(z_free, k_dc, [], cfg) {
+        #counterexample(b) -> mf.fec_verify_counterexample(z_free, k_dc, b),
+        _ -> false,
+    }
+        && mf.fec_verify_miter(z_free with { domain_clauses = [[-1, -2]] }, k_dc, [], cfg) is #provedEquiv;
+    if !p3 { 20 } else if !p8 { 21 } else if !m_ok { 22 } else if !bug_rej { 23 } else if !dc_ok { 24 } else {
+        0
+    }
+}
+
+/// 3. Proves strict conflict- and propagation-budget enforcement across all 3 bounded CDCL SAT solvers on
+///    pathological UNSAT `PHP(7,6)` and `PHP(8,7)` (never pegs, bit-exact deterministic).
+local test_bounded_cdcl_sat_budget_cap() -> int {
+    php76 = build_php_dimacs(7, 6);
+    php87 = build_php_dimacs(8, 7);
+    z_ok = {
+        o0 = mfh.cdcl_solve(42, php76, 0, 50000);
+        s0 = sw.solve_cnf_bounded(build_pigeonhole_cnf(7, 6), 0, 50000);
+        c0 = sat_solve_budgeted(42, php76, [], SatBudget(conflict_limit: 0, prop_limit: 50000));
+        o0.status is #budgetHit
+            && o0.conflicts == 0
+            && s0.result is #budgetExceeded
+            && s0.conflicts == 0
+            && c0.status == #budgetExceeded
+            && c0.conflicts == 0
+    };
+    fec_cap = {
+        a1 = mfh.cdcl_solve(42, php76, 8, 100000);
+        a2 = mfh.cdcl_solve(42, php76, 8, 100000);
+        a8 = mfh.cdcl_solve(56, php87, 10, 100000);
+        ap = mfh.cdcl_solve(42, php76, 500, 12);
+        a1.status is #budgetHit
+            && a2.status is #budgetHit
+            && a1.conflicts == 8
+            && a1.conflicts == a2.conflicts
+            && a1.propagations == a2.propagations
+            && a8.status is #budgetHit
+            && a8.conflicts == 10
+            && ap.status is #budgetHit
+            && ap.propagations == 12
+    };
+    sw_cap = {
+        p76 = build_pigeonhole_cnf(7, 6);
+        p87 = build_pigeonhole_cnf(8, 7);
+        r1 = sw.solve_cnf_bounded(p76, 9, 100000);
+        r2 = sw.solve_cnf_bounded(p76, 9, 100000);
+        r8 = sw.solve_cnf_bounded(p87, 7, 100000);
+        rp = sw.solve_cnf_bounded(p76, 500, 12);
+        r1.result is #budgetExceeded
+            && r2.result is #budgetExceeded
+            && r1.conflicts == 9
+            && r1.conflicts == r2.conflicts
+            && r1.props == r2.props
+            && r8.result is #budgetExceeded
+            && r8.conflicts == 7
+            && rp.result is #budgetExceeded
+            && rp.props == 12
+    };
+    clb_cap = {
+        c1 = sat_solve_budgeted(42, php76, [], SatBudget(conflict_limit: 5, prop_limit: 50000));
+        c2 = sat_solve_budgeted(42, php76, [], SatBudget(conflict_limit: 5, prop_limit: 50000));
+        c1.status == #budgetExceeded
+            && c2.status == #budgetExceeded
+            && c1.conflicts == 5
+            && c1.propagations == c2.propagations
+    };
+    pipe_cap = {
+        php54 = build_php_dimacs(5, 4);
+        sp_h = mk_arith_spec("k7_60b_php", #zirAdd, 255, php54, true) with { is_sequential = true };
+        r_fec = run_pipe(sp_h, #emitBit, 5);
+        r_sw0 = dp.k7_compile_direct_pipeline(
+            mk_arith_spec("k7_60b_sw0", #zirAdd, 7, [], false),
+            dp.K7PipelineOptions(
+                emit_format: #emitBit,
+                design_name: "k7_60b_sw0",
+                sat_sweep_conflict_budget: 0,
+            ),
+        );
+        r_fec == #satBudgetExceeded && r_sw0 == #satBudgetExceeded
+    };
+    if !z_ok { 30 } else if !fec_cap { 31 } else if !sw_cap { 32 } else if !clb_cap { 33 } else if !pipe_cap {
+        34
+    } else { 0 }
+}
+
+local check_wf_monotone(normal: [int], x: [int], d: [int], want_delta: int) -> bool {
+    xd = for i in 0..<x.len { x[i] + if i < d.len { d[i] } else { 0 } };
+    match (hp.hdl_wavefront_time(normal, x), hp.hdl_wavefront_time(normal, xd)) {
+        ((t0 is int), (t1 is int)) -> t1 - t0 == want_delta && t1 > t0,
+        _ -> false,
+    }
+}
+
+/// 4. Proves HDL hyperplane wavefront invariants (`t(x) = w . x`, `w . d_k >= 1`, FIFO depths, monotonic
+///    schedule), clocked retiming verification, refactored BLAKE3-256 digest, and GPU Ozaki cert guard.
+local test_hdl_wavefront_and_gpu_verify() -> int {
+    t_fpga = HDL_TARGET_FPGA_LUT6();
+    t_asic = HDL_TARGET_ASIC_STDCELL();
+    wf2_ok = match hp.hdl_verify_hyperplane_wavefront(t_fpga, 2, [2, 1], [1, 0, 0, 1], 2) {
+        (f is [int]) -> f.len == 2 && hdl_get_i(f, 0, 0) == 4 && hdl_get_i(f, 1, 0) == 2,
+        _ -> false,
+    }
+        && check_wf_monotone([2, 1], [3, 5], [1, 0], 2)
+        && check_wf_monotone([2, 1], [3, 5], [0, 1], 1);
+    wf3_ok = match hp.hdl_verify_hyperplane_wavefront(
+        t_fpga,
+        3,
+        [3, 2, 1],
+        [1, 0, 0, 0, 1, 0, 0, 0, 1, 1, -1, 0],
+        1,
+    ) {
+        (f is [int]) -> f.len == 4
+            && hdl_get_i(f, 0, 0) == 3
+            && hdl_get_i(f, 1, 0) == 2
+            && hdl_get_i(f, 2, 0) == 1
+            && hdl_get_i(f, 3, 0) == 1,
+        _ -> false,
+    }
+        && check_wf_monotone([3, 2, 1], [1, 2, 3], [1, -1, 0], 1);
+    wf_neg = hp.hdl_verify_hyperplane_wavefront(t_fpga, 2, [1, -1], [1, 1], 1) == #invalidWavefront
+        && hp.hdl_verify_hyperplane_wavefront(t_fpga, 2, [1, 1], [1, 0, 0], 1) == #invalidWavefront
+        && hp.hdl_verify_hyperplane_wavefront(t_asic, 2, [1, 1], [1, 0], 3000) == #queueBoundExceeded
+        && hp.hdl_verify_hyperplane_wavefront(99, 2, [1, 1], [1, 0], 1) == #invalidHdlTarget;
+    sched_ok = match hc.hdl_build_systolic_stencil_2d(t_fpga, [2, 1], [1, 0, 0, 1], 2) {
+        (g is HdlGraph) -> hdl_graph_validate_code(g, t_fpga) == 0
+            && match hp.hdl_schedule_pipeline(g, t_fpga, 3) {
+                (s is hp.HdlSchedule) -> match hp.hdl_verify_schedule(g, s, t_fpga, 3) {
+                    (ns is int) -> ns == s.num_stages && ns >= 1,
+                    _ -> false,
+                }
+                    && hp.hdl_verify_schedule(g, s with { num_stages = 99 }, t_fpga, 3) == #scheduleMismatch,
+                _ -> false,
+            },
+        _ -> false,
+    }
+        && hp.hdl_schedule_pipeline(hc.hdl_build_comb_loop(), t_fpga, 4) == #combinationalLoopRejected;
+    d_empty = hd.hdl_blake3_bytes([]);
+    msg_lg = for i in 0..<1100 { i mod 251 };
+    d_lg1 = hd.hdl_blake3_bytes(msg_lg);
+    d_lg2 = hd.hdl_blake3_bytes(msg_lg);
+    dig_ok = d_empty.len == 32
+        && hdl_get_i(d_empty, 0, 0) == 175
+        && hdl_get_i(d_empty, 1, 0) == 19
+        && hd.hdl_digest_self_check() == 226
+        && d_lg1.len == 32
+        && d_lg1 == d_lg2;
+    gpu_ok = match ozaki_cert_verify_builtin(1, 2) {
+        (vc is VerifiedOzakiCert) -> vc.accum_bits == 24,
+        _ -> false,
+    }
+        && match ozaki_cert_verify_builtin(1, 4) {
+            (vc is VerifiedOzakiCert) -> vc.modulus_count == 23,
+            _ -> false,
+        }
+        && ozaki_cert_verify_builtin(1, 3) == #targetBlocker;
+    if !wf2_ok || !wf3_ok || !wf_neg { 40 } else if !sched_ok { 41 } else if !dig_ok { 42 } else if !gpu_ok {
+        43
+    } else { 0 }
+}
+
+/// Runs all Pre-v0.9.1 `agy60b` Kintex-7 + HDL + GPU-Verify `s1_v25` audit checks (`0` = pass, `0` leaks).
+main() -> int {
+    r1 = test_narrow_bitwidth_and_carry4();
+    r2 = if r1 != 0 { r1 } else { test_direct_pipeline_and_miter_fec() };
+    r3 = if r2 != 0 { r2 } else { test_bounded_cdcl_sat_budget_cap() };
+    if r3 != 0 { r3 } else { test_hdl_wavefront_and_gpu_verify() }
+}
